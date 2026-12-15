@@ -26,9 +26,9 @@ import (
 	"github.com/zclconf/go-cty/cty/convert"
 	"github.com/zclconf/go-cty/cty/gocty"
 
-	"github.com/pimlicolabs/tend/pkg/facts"
-	"github.com/pimlicolabs/tend/pkg/graph"
-	"github.com/pimlicolabs/tend/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 // Options says what to load and with which inputs.

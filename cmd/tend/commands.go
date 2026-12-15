@@ -15,9 +15,9 @@ import (
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/spf13/cobra"
 
-	"github.com/pimlicolabs/tend/pkg/agent"
-	"github.com/pimlicolabs/tend/pkg/engine"
-	"github.com/pimlicolabs/tend/pkg/resources"
+	"github.com/pimlicolabs/tendctl/pkg/agent"
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/resources"
 )
 
 func validateCmd() *cobra.Command {

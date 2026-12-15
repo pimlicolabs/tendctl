@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"github.com/pimlicolabs/tend/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
 // DefaultDir is where state, the lock and backups live on a host.

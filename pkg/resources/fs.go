@@ -14,7 +14,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/pimlicolabs/tend/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 // meta is the ownership and permissions of a path.

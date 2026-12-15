@@ -15,10 +15,10 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/pimlicolabs/tend/pkg/agent"
-	"github.com/pimlicolabs/tend/pkg/engine"
-	"github.com/pimlicolabs/tend/pkg/facts"
-	"github.com/pimlicolabs/tend/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/agent"
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
 // AgentBinary returns the path of a tend binary built for a host's OS and

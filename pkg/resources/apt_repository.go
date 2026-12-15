@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/pimlicolabs/tend/pkg/resource"
-	"github.com/pimlicolabs/tend/pkg/state"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // AptRepositorySpec is a third-party apt repository with its signing key.

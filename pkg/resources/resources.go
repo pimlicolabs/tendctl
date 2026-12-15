@@ -1,7 +1,7 @@
 // Package resources implements tend's built-in resource types.
 package resources
 
-import "github.com/pimlicolabs/tend/pkg/resource"
+import "github.com/pimlicolabs/tendctl/pkg/resource"
 
 // Registry returns every built-in resource type.
 func Registry() resource.Registry {

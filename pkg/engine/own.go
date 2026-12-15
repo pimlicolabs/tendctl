@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/pimlicolabs/tend/pkg/state"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // Own marks adopted resources as owned, as if tend had created them:

@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/pimlicolabs/tend/pkg/graph"
-	"github.com/pimlicolabs/tend/pkg/resource"
-	"github.com/pimlicolabs/tend/pkg/state"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // ErrPlanChanged means the host changed between the plan that was approved

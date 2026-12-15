@@ -13,11 +13,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pimlicolabs/tend/pkg/config"
-	"github.com/pimlicolabs/tend/pkg/engine"
-	"github.com/pimlicolabs/tend/pkg/graph"
-	"github.com/pimlicolabs/tend/pkg/resources"
-	"github.com/pimlicolabs/tend/pkg/target"
+	"github.com/pimlicolabs/tendctl/pkg/config"
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resources"
+	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
 var agentBinary string

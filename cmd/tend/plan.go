@@ -12,9 +12,9 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/pimlicolabs/tend/pkg/engine"
-	"github.com/pimlicolabs/tend/pkg/graph"
-	"github.com/pimlicolabs/tend/pkg/target"
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
 // prepare connects to the target, gathers facts and evaluates the config.

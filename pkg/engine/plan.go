@@ -8,9 +8,9 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/pimlicolabs/tend/pkg/graph"
-	"github.com/pimlicolabs/tend/pkg/resource"
-	"github.com/pimlicolabs/tend/pkg/state"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // Action is what a plan does to one resource.

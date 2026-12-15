@@ -6,8 +6,8 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/pimlicolabs/tend/pkg/resource"
-	"github.com/pimlicolabs/tend/pkg/state"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // UserSpec is a user account.

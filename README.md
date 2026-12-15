@@ -1,4 +1,4 @@
-# tend
+# tendctl (`tend`): declarative host configuration in HCL
 
 Declarative, stateful configuration for Linux hosts. Like Terraform, tend
 keeps state: a resource removed from the config is removed from the host.
@@ -107,6 +107,10 @@ The SDK is the product: everything the CLI does is a call into `pkg/`.
 ```sh
 CGO_ENABLED=0 go build -o bin/tend ./cmd/tend
 ```
+
+The project is published as `tendctl`; the command is `tend`. Packages also
+install a `tendctl` link to the same binary, for hosts where another `tend`
+is already installed.
 
 Build static (`CGO_ENABLED=0`): the same binary is copied to hosts as the
 agent. To manage a host of another architecture, build for it and pass

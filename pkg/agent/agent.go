@@ -11,11 +11,11 @@ import (
 	"io"
 	"os"
 
-	"github.com/pimlicolabs/tend/pkg/engine"
-	"github.com/pimlicolabs/tend/pkg/facts"
-	"github.com/pimlicolabs/tend/pkg/graph"
-	"github.com/pimlicolabs/tend/pkg/resources"
-	"github.com/pimlicolabs/tend/pkg/state"
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resources"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // Input is what the controller sends for plan and apply.

@@ -14,11 +14,11 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/pimlicolabs/tend/pkg/config"
-	"github.com/pimlicolabs/tend/pkg/facts"
-	"github.com/pimlicolabs/tend/pkg/graph"
-	"github.com/pimlicolabs/tend/pkg/resources"
-	"github.com/pimlicolabs/tend/pkg/target"
+	"github.com/pimlicolabs/tendctl/pkg/config"
+	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resources"
+	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
 // exitError ends the program with a status code after its message.

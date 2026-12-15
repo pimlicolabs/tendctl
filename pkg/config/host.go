@@ -7,7 +7,7 @@ import (
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 
-	"github.com/pimlicolabs/tend/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/facts"
 )
 
 // hostType is the type of the `host` object: facts.Facts as its JSON names

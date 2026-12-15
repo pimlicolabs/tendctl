@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pimlicolabs/tend/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
 // A small service: python's HTTP server, serving a directory with a file

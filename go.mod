@@ -1,4 +1,4 @@
-module github.com/pimlicolabs/tend
+module github.com/pimlicolabs/tendctl
 
 go 1.27.5
 
