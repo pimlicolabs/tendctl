@@ -44,6 +44,9 @@ type Record struct {
 	// Data is resource-type-specific undo information, such as a backup path.
 	Data      json.RawMessage `json:"data,omitempty"`
 	DependsOn []string        `json:"depends_on,omitempty"`
+	// Triggers is the resource's triggers as of the last apply: removing
+	// one of them fires the resource's trigger action.
+	Triggers  []string        `json:"triggers,omitempty"`
 	Lifecycle graph.Lifecycle `json:"lifecycle"`
 }
 

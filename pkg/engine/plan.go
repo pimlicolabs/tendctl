@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/pimlicolabs/tend/pkg/graph"
@@ -108,7 +109,8 @@ type item struct {
 type planned struct {
 	plan    *Plan
 	items   []*item           // desired resources in dependency order
-	deletes []*state.Record   // records to delete or forget, in order
+	orphans []*state.Record   // records that left the config: removed before items
+	late    []*state.Record   // replaced and deposed records: removed after items
 	actions map[string]Action // delete/forget action per record key
 	deleted map[*state.Record]bool
 }
@@ -145,6 +147,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	byAddr := map[string]*item{}
 	for _, it := range items {
 		byAddr[it.res.Address()] = it
+	}
+	// A path whose record leaves the config is deleted (or forgotten) by
+	// that record, before anything else: a purging directory leaves it to
+	// the record.
+	for addr, rec := range st.Resources {
+		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath && byAddr[addr] == nil {
+			c.Managed[rec.ID] = true
+		}
 	}
 	// Records that leave the config, by type and identity and by path: a
 	// desired resource that manages the same thing takes them over.
@@ -235,29 +245,6 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 
-	// Triggers fire when a resource they list is created, updated or
-	// replaced. A resource that is itself being created or replaced starts
-	// fresh and needs no trigger.
-	for _, it := range items {
-		if !it.typ.Triggerable() || len(it.res.Triggers) == 0 {
-			continue
-		}
-		var by []string
-		for _, src := range it.res.Triggers {
-			if byAddr[src].change != nil {
-				by = append(by, src)
-			}
-		}
-		if len(by) == 0 {
-			continue
-		}
-		switch {
-		case it.change == nil:
-			it.change = &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Trigger, TriggeredBy: by}
-		case it.change.Action == Update || it.change.Action == Move:
-			it.change.TriggeredBy = by
-		}
-	}
 	actions := map[string]Action{}
 	removal := func(rec *state.Record) (Action, error) {
 		a := Delete
@@ -271,6 +258,72 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		actions[recKey(rec)] = a
 		return a, nil
 	}
+
+	// Records that leave the config are deleted first, dependents before
+	// what they depend on, so what replaces them finds the host clear and a
+	// resource they triggered reacts to their removal. Replaced records, and
+	// records deposed by an interrupted run, are deleted last, once their
+	// replacements exist.
+	var orphanRecs, late []*state.Record
+	for addr, rec := range st.Resources {
+		if taken[rec] {
+			continue
+		}
+		it, ok := byAddr[addr]
+		switch {
+		case !ok:
+			orphanRecs = append(orphanRecs, rec)
+		case it.change != nil && it.change.Action == Replace:
+			late = append(late, rec)
+		}
+	}
+	late = deleteOrder(append(late, st.Deposed...))
+	orphanRecs = deleteOrder(orphanRecs)
+	deleting := map[string]bool{}
+	for _, rec := range orphanRecs {
+		a, err := removal(rec)
+		if err != nil {
+			return nil, err
+		}
+		p.Changes = append(p.Changes, Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: a})
+		if a == Delete {
+			deleting[rec.Address] = true
+		}
+	}
+
+	// Triggers fire when a resource they list, now or at the last apply, is
+	// created, updated, replaced, triggered or deleted. A resource that is
+	// itself being created or replaced starts fresh and needs no trigger.
+	for _, it := range items {
+		if !it.typ.Triggerable() {
+			continue
+		}
+		sources := slices.Clone(it.res.Triggers)
+		if it.rec != nil {
+			for _, src := range it.rec.Triggers {
+				if !slices.Contains(sources, src) {
+					sources = append(sources, src)
+				}
+			}
+		}
+		var by []string
+		for _, src := range sources {
+			s := byAddr[src]
+			if deleting[src] || (s != nil && s.change != nil && s.change.Action != Move) {
+				by = append(by, src)
+			}
+		}
+		if len(by) == 0 {
+			continue
+		}
+		switch {
+		case it.change == nil:
+			it.change = &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Trigger, TriggeredBy: by}
+		case it.change.Action == Update || it.change.Action == Move:
+			it.change.TriggeredBy = by
+		}
+	}
+
 	for _, it := range items {
 		if rec := it.deleteFirst; rec != nil {
 			a, err := removal(rec)
@@ -283,33 +336,19 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			p.Changes = append(p.Changes, *it.change)
 		}
 	}
-
-	// Deletes: records no longer in the graph, records replaced in this
-	// plan, and records deposed by an earlier, interrupted run.
-	var gone []*state.Record
-	for addr, rec := range st.Resources {
-		if taken[rec] {
-			continue
-		}
-		it, ok := byAddr[addr]
-		if !ok || (it.change != nil && it.change.Action == Replace) {
-			gone = append(gone, rec)
-		}
-	}
-	gone = append(gone, st.Deposed...)
-	gone = deleteOrder(gone)
-	for _, rec := range gone {
-		a, err := removal(rec)
-		if err != nil {
+	for _, rec := range late {
+		if _, err := removal(rec); err != nil {
 			return nil, err
 		}
+		// A replace change already announces the delete of the record it
+		// replaces; a deposed record is announced here.
 		if it, ok := byAddr[rec.Address]; ok && it.rec == rec {
-			continue // the replace change already announces this delete
+			continue
 		}
-		p.Changes = append(p.Changes, Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: a})
+		p.Changes = append(p.Changes, Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: actions[recKey(rec)]})
 	}
 
-	return &planned{plan: p, items: items, deletes: gone, actions: actions, deleted: map[*state.Record]bool{}}, nil
+	return &planned{plan: p, items: items, orphans: orphanRecs, late: late, actions: actions, deleted: map[*state.Record]bool{}}, nil
 }
 
 // recKey identifies a record among current and deposed ones.

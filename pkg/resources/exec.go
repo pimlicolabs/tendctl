@@ -106,7 +106,7 @@ func (execImpl) Trigger(c *resource.Ctx, s *ExecSpec) error {
 }
 
 func shell(s *ExecSpec, command string) resource.Command {
-	cmd := resource.Command{Name: "sh", Args: []string{"-c", command}, User: s.User}
+	cmd := resource.Command{Name: "sh", Args: []string{"-c", command}}
 	keys := make([]string, 0, len(s.Env))
 	for k := range s.Env {
 		keys = append(keys, k)
@@ -115,10 +115,17 @@ func shell(s *ExecSpec, command string) resource.Command {
 	for _, k := range keys {
 		cmd.Env = append(cmd.Env, k+"="+s.Env[k])
 	}
-	if u, err := user.Current(); err == nil && u.Username == s.User {
-		cmd.User = "" // already that user
-	}
+	cmd.User = asUser(s.User)
 	return cmd
+}
+
+// currentUser is the name of the user tend runs as.
+func currentUser() (string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	return u.Username, nil
 }
 
 // expandHome replaces a leading ~/ with the user's home directory.

@@ -125,14 +125,34 @@ func (r *Remote) Facts(ctx context.Context) (facts.Facts, error) {
 }
 
 func (r *Remote) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error) {
-	return r.run(ctx, "plan", agent.Input{Graph: g}, nil)
+	m, err := r.run(ctx, "plan", agent.Input{Graph: g}, nil)
+	if err != nil {
+		return nil, err
+	}
+	return m.Plan, nil
 }
 
 func (r *Remote) Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan, onEvent func(engine.Event)) (*engine.Plan, error) {
-	return r.run(ctx, "apply", agent.Input{Graph: g, Approved: approved}, onEvent)
+	m, err := r.run(ctx, "apply", agent.Input{Graph: g, Approved: approved}, onEvent)
+	if err != nil {
+		return nil, err
+	}
+	return m.Plan, nil
 }
 
-func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEvent func(engine.Event)) (*engine.Plan, error) {
+func (r *Remote) Own(ctx context.Context, addrs []string) ([]string, error) {
+	m, err := r.run(ctx, "own", agent.Input{Own: addrs}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if m.Owned == nil {
+		return nil, errors.New("agent did not answer the own command")
+	}
+	return *m.Owned, nil
+}
+
+// run executes an agent command as root and returns its final message.
+func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEvent func(engine.Event)) (*agent.Message, error) {
 	if err := r.prepare(ctx); err != nil {
 		return nil, err
 	}
@@ -165,7 +185,7 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 		r.output(ctx, "rm -f "+input, nil)
 		return nil, err
 	}
-	return m.Plan, nil
+	return m, nil
 }
 
 // agent runs an agent command, forwards its events and returns its final

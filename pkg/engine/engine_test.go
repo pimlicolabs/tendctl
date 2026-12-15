@@ -28,6 +28,9 @@ type kvData struct {
 type kvImpl struct {
 	host     map[string]string
 	triggers *[]string
+	// sideEffects[k] is a key that creating k also sets, as a package
+	// installs a unit.
+	sideEffects map[string]string
 }
 
 func (k kvImpl) ID(s *kvSpec) string { return s.Key }
@@ -46,6 +49,9 @@ func (k kvImpl) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData
 		d.Original = &v
 	}
 	k.host[s.Key] = s.Value
+	if other, ok := k.sideEffects[s.Key]; ok {
+		k.host[other] = "side effect"
+	}
 	return d, nil
 }
 
@@ -69,15 +75,16 @@ func (k kvImpl) Trigger(c *resource.Ctx, s *kvSpec) error {
 }
 
 type fixture struct {
-	t        *testing.T
-	host     map[string]string
-	triggers []string
-	engine   *Engine
+	t           *testing.T
+	host        map[string]string
+	sideEffects map[string]string
+	triggers    []string
+	engine      *Engine
 }
 
 func newFixture(t *testing.T) *fixture {
-	f := &fixture{t: t, host: map[string]string{}}
-	typ := resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, kvImpl{host: f.host, triggers: &f.triggers})
+	f := &fixture{t: t, host: map[string]string{}, sideEffects: map[string]string{}}
+	typ := resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, kvImpl{host: f.host, triggers: &f.triggers, sideEffects: f.sideEffects})
 	f.engine = &Engine{Registry: resource.NewRegistry(typ), Store: state.Store{Dir: t.TempDir()}}
 	return f
 }
@@ -351,6 +358,106 @@ func TestRenameWithChange(t *testing.T) {
 		t.Fatalf("got %s %+v", got, p.Changes)
 	}
 	if f.host["k1"] != "v2" {
+		t.Fatalf("host: %v", f.host)
+	}
+}
+
+func TestRemovedTriggerFiresAfterItIsDeleted(t *testing.T) {
+	f := newFixture(t)
+	var order []string
+	f.engine.OnEvent = func(e Event) {
+		if e.Kind == "start" {
+			order = append(order, e.Address+":"+string(e.Action))
+		}
+	}
+	svc := func(triggers ...string) graph.Resource {
+		s := res(t, "svc", "svc", "on")
+		s.Triggers = triggers
+		return s
+	}
+	f.apply(res(t, "site1", "site1", "v"), res(t, "site2", "site2", "v"), svc("kv.site1", "kv.site2"))
+	order = nil
+	p := f.apply(res(t, "site1", "site1", "v"), svc("kv.site1"))
+	if got := actions(p); got != "kv.site2:delete kv.svc:trigger" {
+		t.Fatalf("plan: %s", got)
+	}
+	if strings.Join(order, " ") != "kv.site2:delete kv.svc:trigger" || len(f.triggers) != 1 {
+		t.Fatalf("order %v, triggers %v", order, f.triggers)
+	}
+	if p := f.plan(res(t, "site1", "site1", "v"), svc("kv.site1")); !p.Empty() {
+		t.Fatalf("not converged: %s", actions(p))
+	}
+}
+
+func TestTriggerActionFiresTriggers(t *testing.T) {
+	f := newFixture(t)
+	mid := func() graph.Resource {
+		m := res(t, "mid", "mid", "v")
+		m.Triggers = []string{"kv.src"}
+		return m
+	}
+	top := func() graph.Resource {
+		s := res(t, "top", "top", "v")
+		s.Triggers = []string{"kv.mid"}
+		return s
+	}
+	f.apply(res(t, "src", "src", "v1"), mid(), top())
+	p := f.apply(res(t, "src", "src", "v2"), mid(), top())
+	if got := actions(p); got != "kv.src:update kv.mid:trigger kv.top:trigger" {
+		t.Fatalf("plan: %s", got)
+	}
+	if strings.Join(f.triggers, " ") != "mid top" {
+		t.Fatalf("triggers: %v", f.triggers)
+	}
+}
+
+func TestOwnershipFollowsThePlan(t *testing.T) {
+	f := newFixture(t)
+	// Creating pkg brings unit into being; unit was not there when the plan
+	// was made, so tend owns it and removing it deletes it.
+	f.sideEffects["pkg"] = "unit"
+	pkg := res(t, "pkg", "pkg", "installed")
+	unit := res(t, "unit", "unit", "on")
+	unit.DependsOn = []string{"kv.pkg"}
+	if got := actions(f.apply(pkg, unit)); got != "kv.pkg:create kv.unit:create" {
+		t.Fatalf("plan: %s", got)
+	}
+	f.apply(pkg)
+	if _, ok := f.host["unit"]; ok {
+		t.Fatalf("unit was restored instead of deleted: %v", f.host)
+	}
+}
+
+func TestManualChangeToTheNewConfigIsAccepted(t *testing.T) {
+	f := newFixture(t)
+	f.apply(res(t, "a", "k1", "v1"))
+	f.host["k1"] = "v2" // by hand, to what the config is about to say
+	p := f.apply(res(t, "a", "k1", "v2"))
+	if !p.Empty() || !p.HasDrift() {
+		t.Fatalf("plan: %+v", p)
+	}
+	if p := f.plan(res(t, "a", "k1", "v2")); p.HasDrift() {
+		t.Fatalf("drift reported again: %+v", p.Drift)
+	}
+}
+
+func TestOwnMakesRemovalDelete(t *testing.T) {
+	f := newFixture(t)
+	f.host["k1"] = "set up by another tool"
+	f.host["k2"] = "shipped with the OS"
+	f.apply(res(t, "a", "k1", "v1"), res(t, "b", "k2", "v2"))
+	changed, err := f.engine.Own(context.Background(), []string{"kv.a"})
+	if err != nil || strings.Join(changed, " ") != "kv.a" {
+		t.Fatalf("own: %v %v", changed, err)
+	}
+	if again, err := f.engine.Own(context.Background(), []string{"kv.a"}); err != nil || len(again) != 0 {
+		t.Fatalf("owning twice: %v %v", again, err)
+	}
+	if _, err := f.engine.Own(context.Background(), []string{"kv.nope"}); err == nil {
+		t.Fatal("owned a resource that is not managed")
+	}
+	f.apply()
+	if _, ok := f.host["k1"]; ok || f.host["k2"] != "shipped with the OS" {
 		t.Fatalf("host: %v", f.host)
 	}
 }

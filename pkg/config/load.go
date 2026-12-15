@@ -2,9 +2,10 @@
 //
 // A config is one or more directories of *.hcl files, loaded together into
 // one graph: a shared base plus per-host or per-person directories. Top-level
-// blocks are `variable "name" {}` and `<resource type> "name" {}`.
-// Expressions may refer to var.<name>, host.<fact> and
-// <type>.<name>.<attribute>.
+// blocks are `variable "name" {}`, `locals {}` and `<resource type> "name" {}`.
+// Expressions may refer to var.<name>, local.<name>, host.<fact>,
+// <type>.<name>.<attribute> and, in a block with for_each, each.key and
+// each.value. An instance of a for_each block is <type>.<name>["<key>"].
 package config
 
 import (
@@ -15,6 +16,8 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -22,7 +25,6 @@ import (
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 	"github.com/zclconf/go-cty/cty/gocty"
-	ctyjson "github.com/zclconf/go-cty/cty/json"
 
 	"github.com/pimlicolabs/tend/pkg/facts"
 	"github.com/pimlicolabs/tend/pkg/graph"
@@ -31,8 +33,13 @@ import (
 
 // Options says what to load and with which inputs.
 type Options struct {
-	Dirs     []string
-	Vars     map[string]string
+	Dirs []string
+	// Vars sets variables; each must be declared by the config.
+	Vars map[string]string
+	// EnvVars sets variables from the environment (the CLI reads
+	// TEND_VAR_<name>). Vars take precedence, and values for variables the
+	// config does not declare are ignored.
+	EnvVars  map[string]string
 	Registry resource.Registry
 	// Facts are the target host's facts. Nil means they are unknown: the
 	// config is only checked, missing variables and environment variables
@@ -52,6 +59,7 @@ var metaSchema = &hcl.BodySchema{
 		{Name: "depends_on"},
 		{Name: "triggers"},
 		{Name: "when"},
+		{Name: "for_each"},
 	},
 	Blocks: []hcl.BlockHeaderSchema{{Type: "lifecycle"}},
 }
@@ -73,16 +81,31 @@ var variableSchema = &hcl.BodySchema{
 
 // block is one resource block on its way into the graph.
 type block struct {
-	typ   *resource.Type
-	name  string
-	dir   string
-	def   *hcl.Block
-	body  hcl.Body // the block body without meta-arguments
-	meta  *hcl.BodyContent
-	refs  []string // addresses referenced from expressions
+	typ  *resource.Type
+	name string
+	dir  string
+	def  *hcl.Block
+	body hcl.Body // the block body without meta-arguments
+	meta *hcl.BodyContent
+	refs []string // block addresses referenced from expressions
+	// byAddr holds every block of the config, by address.
+	byAddr map[string]*block
+	// disabledRefs lists referenced blocks whose `when` is false: an error
+	// unless this block is disabled too.
+	disabledRefs []string
+	// forEach is set for a block with for_each; unknownForEach when its
+	// value is unknown because the config is only checked.
+	forEach, unknownForEach bool
+	// instances holds the block's resources: one, or none when `when` is
+	// false, or one per for_each key.
+	instances []*graph.Resource
+	// value is what expressions see: the instance's attributes, or for a
+	// for_each block an object of instances by key.
 	value cty.Value
-	res   *graph.Resource
 }
+
+// enabled reports whether expressions may refer to the block.
+func (b *block) enabled() bool { return b.forEach || len(b.instances) > 0 }
 
 func (b *block) address() string { return b.typ.Name + "." + b.name }
 
@@ -92,7 +115,10 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 	var diags hcl.Diagnostics
 	partial := opts.Facts == nil
 
-	top := &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{{Type: "variable", LabelNames: []string{"name"}}}}
+	top := &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
+		{Type: "variable", LabelNames: []string{"name"}},
+		{Type: "locals"},
+	}}
 	names := make([]string, 0, len(opts.Registry))
 	for n := range opts.Registry {
 		names = append(names, n)
@@ -107,6 +133,7 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 		body *hcl.BodyContent
 	}
 	vars := map[string]varDef{}
+	locals := map[string]localDef{}
 	var blocks []*block
 	byAddr := map[string]*block{}
 
@@ -129,6 +156,18 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 			content, d := f.Body.Content(top)
 			diags = append(diags, d...)
 			for _, def := range content.Blocks {
+				if def.Type == "locals" {
+					attrs, d := def.Body.JustAttributes()
+					diags = append(diags, d...)
+					for name, a := range attrs {
+						if prev, ok := locals[name]; ok {
+							diags = append(diags, errDiag(fmt.Sprintf("local %q is already declared at %s", name, prev.attr.Range), &a.Range))
+							continue
+						}
+						locals[name] = localDef{attr: a, dir: filepath.Dir(path)}
+					}
+					continue
+				}
 				name := def.Labels[0]
 				if !hclsyntax.ValidIdentifier(name) {
 					diags = append(diags, errDiag(fmt.Sprintf("%q is not a valid name: use letters, digits, _ and -", name), &def.LabelRanges[0]))
@@ -144,7 +183,7 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 					vars[name] = varDef{def: def, body: body}
 					continue
 				}
-				b := &block{typ: opts.Registry[def.Type], name: name, dir: filepath.Dir(path), def: def}
+				b := &block{typ: opts.Registry[def.Type], name: name, dir: filepath.Dir(path), def: def, byAddr: byAddr}
 				if prev, ok := byAddr[b.address()]; ok {
 					diags = append(diags, errDiag(fmt.Sprintf("%s is already declared at %s", b.address(), prev.def.DefRange), &def.DefRange))
 					continue
@@ -172,6 +211,10 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 			varVals[name] = cty.StringVal(given)
 			continue
 		}
+		if given, ok := opts.EnvVars[name]; ok {
+			varVals[name] = cty.StringVal(given)
+			continue
+		}
 		if attr, ok := v.body.Attributes["default"]; ok {
 			val, d := attr.Expr.Value(nil)
 			diags = append(diags, d...)
@@ -182,8 +225,21 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 			varVals[name] = cty.UnknownVal(cty.String)
 			continue
 		}
-		diags = append(diags, errDiag(fmt.Sprintf("variable %q has no default and no value was given (--var %s=...)", name, name), &v.def.DefRange))
+		diags = append(diags, errDiag(fmt.Sprintf("variable %q has no default and no value was given (--var %s=... or TEND_VAR_%s)", name, name, name), &v.def.DefRange))
 	}
+	if diags.HasErrors() {
+		return &Result{Files: parser.Files()}, diags
+	}
+
+	host := cty.UnknownVal(hostType)
+	if opts.Facts != nil {
+		var err error
+		if host, err = hostValue(*opts.Facts); err != nil {
+			return &Result{Files: parser.Files()}, append(diags, errDiag(err.Error(), nil))
+		}
+	}
+	localVals, d := evalLocals(locals, cty.ObjectVal(varVals), host, opts.Registry, partial)
+	diags = append(diags, d...)
 	if diags.HasErrors() {
 		return &Result{Files: parser.Files()}, diags
 	}
@@ -226,25 +282,16 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 		return &Result{Files: parser.Files()}, diags
 	}
 
-	var host cty.Value
-	if opts.Facts != nil {
-		host = mustToCty(*opts.Facts)
-	} else {
-		host = cty.UnknownVal(mustImplied(facts.Facts{}))
-	}
-
-	g := &graph.Graph{}
 	for _, b := range order {
 		ctx := &hcl.EvalContext{
-			Variables: map[string]cty.Value{"var": cty.ObjectVal(varVals), "host": host},
+			Variables: map[string]cty.Value{"var": cty.ObjectVal(varVals), "local": localVals, "host": host},
 			Functions: functions(b.dir, partial),
 		}
 		byType := map[string]map[string]cty.Value{}
 		for _, dep := range b.refs {
 			db := byAddr[dep]
-			if db.res == nil {
-				rng := b.def.DefRange
-				diags = append(diags, errDiag(fmt.Sprintf("%s refers to %s, which is disabled", b.address(), dep), &rng))
+			if !db.enabled() {
+				b.disabledRefs = append(b.disabledRefs, dep)
 				continue
 			}
 			if byType[db.typ.Name] == nil {
@@ -255,35 +302,132 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 		for t, m := range byType {
 			ctx.Variables[t] = cty.ObjectVal(m)
 		}
-		d := evalBlock(b, ctx, byAddr, partial)
-		diags = append(diags, d...)
+		diags = append(diags, evalBlock(b, ctx, partial)...)
 	}
+	if diags.HasErrors() {
+		return &Result{Files: parser.Files()}, diags
+	}
+
 	// depends_on and triggers are not evaluation dependencies, so they are
-	// checked once every block is evaluated.
+	// resolved to instances once every block is evaluated. A disabled block
+	// has no instances: ordering after it, or being triggered by it, is a
+	// no-op, which lets a resource depend on an optional one.
+	instances := map[string]bool{}
 	for _, b := range blocks {
-		if b.res == nil {
-			continue
+		for _, r := range b.instances {
+			instances[r.Address()] = true
 		}
-		for _, addr := range append(append([]string{}, b.res.DependsOn...), b.res.Triggers...) {
-			if byAddr[addr].res == nil {
-				diags = append(diags, errDiag(fmt.Sprintf("%s refers to %s, which is disabled", b.address(), addr), b.def.DefRange.Ptr()))
+	}
+	resolve := func(b *block, raw []string) []string {
+		var out []string
+		for _, addr := range raw {
+			if blockAddr, _, indexed := strings.Cut(addr, "["); indexed {
+				if !instances[addr] && !byAddr[blockAddr].unknownForEach {
+					diags = append(diags, errDiag(fmt.Sprintf("%s refers to %s, which does not exist or is disabled", b.address(), addr), b.def.DefRange.Ptr()))
+				}
+				out = append(out, addr)
+				continue
+			}
+			for _, r := range byAddr[addr].instances {
+				out = append(out, r.Address())
 			}
 		}
-		g.Resources = append(g.Resources, *b.res)
+		slices.Sort(out)
+		return slices.Compact(out)
+	}
+	g := &graph.Graph{}
+	for _, b := range blocks {
+		for _, r := range b.instances {
+			r.DependsOn = resolve(b, append(r.DependsOn, b.refs...))
+			r.Triggers = resolve(b, r.Triggers)
+			g.Resources = append(g.Resources, *r)
+		}
 	}
 	return &Result{Graph: g, Files: parser.Files()}, diags
+}
+
+// localDef is one attribute of a locals block.
+type localDef struct {
+	attr *hcl.Attribute
+	dir  string
+}
+
+// evalLocals evaluates locals in the order they refer to each other. They
+// may use variables, host facts and other locals, not resources.
+func evalLocals(defs map[string]localDef, vars, host cty.Value, reg resource.Registry, partial bool) (cty.Value, hcl.Diagnostics) {
+	var diags hcl.Diagnostics
+	vals := map[string]cty.Value{}
+	state := map[string]int{}
+	var visit func(name string, path []string)
+	visit = func(name string, path []string) {
+		switch state[name] {
+		case 2:
+			return
+		case 1:
+			diags = append(diags, errDiag(fmt.Sprintf("local reference cycle: %v", append(path, name)), defs[name].attr.Range.Ptr()))
+			return
+		}
+		state[name] = 1
+		def := defs[name]
+		for _, tr := range def.attr.Expr.Variables() {
+			root := tr.RootName()
+			if _, ok := reg[root]; ok {
+				rng := tr.SourceRange()
+				diags = append(diags, errDiag("locals cannot refer to resources", &rng))
+				continue
+			}
+			if root != "local" || len(tr) < 2 {
+				continue
+			}
+			step, ok := tr[1].(hcl.TraverseAttr)
+			if !ok {
+				continue
+			}
+			if _, ok := defs[step.Name]; !ok {
+				rng := tr.SourceRange()
+				diags = append(diags, errDiag(fmt.Sprintf("reference to undeclared local %q", step.Name), &rng))
+				continue
+			}
+			visit(step.Name, append(path, name))
+		}
+		state[name] = 2
+		if diags.HasErrors() {
+			return
+		}
+		ctx := &hcl.EvalContext{
+			Variables: map[string]cty.Value{"var": vars, "host": host, "local": cty.ObjectVal(vals)},
+			Functions: functions(def.dir, partial),
+		}
+		v, d := def.attr.Expr.Value(ctx)
+		diags = append(diags, d...)
+		vals[name] = v
+	}
+	names := make([]string, 0, len(defs))
+	for n := range defs {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		visit(n, nil)
+	}
+	return cty.ObjectVal(vals), diags
 }
 
 // blockTraversals returns every variable reference in a block, including
 // its meta-arguments.
 func blockTraversals(b *block) []hcl.Traversal {
 	var out []hcl.Traversal
-	if a, ok := b.meta.Attributes["when"]; ok {
-		out = append(out, a.Expr.Variables()...)
+	for _, name := range []string{"when", "for_each"} {
+		if a, ok := b.meta.Attributes[name]; ok {
+			out = append(out, a.Expr.Variables()...)
+		}
 	}
 	if sb, ok := b.body.(*hclsyntax.Body); ok {
-		for _, a := range sb.Attributes {
-			out = append(out, a.Expr.Variables()...)
+		// The body still holds the meta-arguments, hidden from Content.
+		for name, a := range sb.Attributes {
+			if _, meta := b.meta.Attributes[name]; !meta {
+				out = append(out, a.Expr.Variables()...)
+			}
 		}
 	}
 	return out
@@ -319,36 +463,125 @@ func evalOrder(blocks []*block, byAddr map[string]*block) ([]*block, error) {
 	return out, nil
 }
 
-// evalBlock evaluates one resource block into b.res and b.value. A block
-// whose `when` is false leaves b.res nil.
-func evalBlock(b *block, ctx *hcl.EvalContext, byAddr map[string]*block, partial bool) hcl.Diagnostics {
+// evalBlock evaluates one resource block into its instances and value.
+func evalBlock(b *block, ctx *hcl.EvalContext, partial bool) hcl.Diagnostics {
+	a, ok := b.meta.Attributes["for_each"]
+	if !ok {
+		res, val, diags := evalInstance(b, ctx, b.name, partial)
+		if res != nil {
+			b.instances, b.value = []*graph.Resource{res}, val
+		}
+		return diags
+	}
+	b.forEach = true
+	v, diags := a.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return diags
+	}
+	if !v.IsWhollyKnown() {
+		if !partial {
+			return append(diags, errDiag("for_each value is unknown", a.Expr.Range().Ptr()))
+		}
+		// Checking without facts: check one instance with unknown keys.
+		b.unknownForEach, b.value = true, cty.DynamicVal
+		ictx := ctx.NewChild()
+		ictx.Variables = map[string]cty.Value{"each": cty.ObjectVal(map[string]cty.Value{
+			"key": cty.UnknownVal(cty.String), "value": cty.DynamicVal,
+		})}
+		_, _, d := evalInstance(b, ictx, b.name, partial)
+		return append(diags, d...)
+	}
+	keys, vals, err := forEachItems(v)
+	if err != nil {
+		return append(diags, errDiag("for_each: "+err.Error(), a.Expr.Range().Ptr()))
+	}
+	objs := map[string]cty.Value{}
+	for i, k := range keys {
+		ictx := ctx.NewChild()
+		ictx.Variables = map[string]cty.Value{"each": cty.ObjectVal(map[string]cty.Value{
+			"key": cty.StringVal(k), "value": vals[i],
+		})}
+		res, val, d := evalInstance(b, ictx, b.name+"["+strconv.Quote(k)+"]", partial)
+		diags = append(diags, d...)
+		if res != nil {
+			b.instances = append(b.instances, res)
+			objs[k] = val
+		}
+	}
+	b.value = cty.ObjectVal(objs)
+	return diags
+}
+
+// forEachItems lists the keys and values of a for_each value: a map or
+// object, or a set or list of strings, whose elements are both key and value.
+func forEachItems(v cty.Value) ([]string, []cty.Value, error) {
+	if v.IsNull() {
+		return nil, nil, fmt.Errorf("must not be null")
+	}
+	ty := v.Type()
+	var keys []string
+	var vals []cty.Value
+	switch {
+	case ty.IsMapType() || ty.IsObjectType():
+		for it := v.ElementIterator(); it.Next(); {
+			k, val := it.Element()
+			keys, vals = append(keys, k.AsString()), append(vals, val)
+		}
+	case ty.IsSetType() || ty.IsListType() || ty.IsTupleType():
+		seen := map[string]bool{}
+		for it := v.ElementIterator(); it.Next(); {
+			_, val := it.Element()
+			sv, err := convert.Convert(val, cty.String)
+			if err != nil || sv.IsNull() {
+				return nil, nil, fmt.Errorf("a list or set must hold strings; use a map for other values")
+			}
+			k := sv.AsString()
+			if seen[k] {
+				return nil, nil, fmt.Errorf("%q appears twice", k)
+			}
+			seen[k] = true
+			keys, vals = append(keys, k), append(vals, sv)
+		}
+	default:
+		return nil, nil, fmt.Errorf("must be a map, or a set or list of strings, not %s", ty.FriendlyName())
+	}
+	return keys, vals, nil
+}
+
+// evalInstance evaluates one instance of a block. It returns a nil resource
+// when the instance's `when` is false.
+func evalInstance(b *block, ctx *hcl.EvalContext, name string, partial bool) (*graph.Resource, cty.Value, hcl.Diagnostics) {
 	var diags hcl.Diagnostics
+	none := cty.NilVal
 
 	if a, ok := b.meta.Attributes["when"]; ok {
 		v, d := a.Expr.Value(ctx)
 		diags = append(diags, d...)
 		if d.HasErrors() {
-			return diags
+			return nil, none, diags
 		}
 		v, err := convert.Convert(v, cty.Bool)
 		if err != nil || v.IsNull() {
-			return append(diags, errDiag("when must be true or false", a.Expr.Range().Ptr()))
+			return nil, none, append(diags, errDiag("when must be true or false", a.Expr.Range().Ptr()))
 		}
 		if !v.IsKnown() {
 			// Only possible when checking without facts: check the block
 			// as if it were enabled.
 		} else if v.False() {
-			return diags
+			return nil, none, diags
 		}
 	}
+	if len(b.disabledRefs) > 0 {
+		return nil, none, append(diags, errDiag(fmt.Sprintf("%s refers to %s, which is disabled", b.address(), strings.Join(b.disabledRefs, ", ")), b.def.DefRange.Ptr()))
+	}
 
-	res := &graph.Resource{Type: b.typ.Name, Name: b.name}
+	res := &graph.Resource{Type: b.typ.Name, Name: name}
 	for _, kind := range []string{"depends_on", "triggers"} {
 		a, ok := b.meta.Attributes[kind]
 		if !ok {
 			continue
 		}
-		addrs, d := addressList(a.Expr, byAddr)
+		addrs, d := addressList(a.Expr, b.byAddr)
 		diags = append(diags, d...)
 		if kind == "depends_on" {
 			res.DependsOn = addrs
@@ -359,13 +592,6 @@ func evalBlock(b *block, ctx *hcl.EvalContext, byAddr map[string]*block, partial
 			}
 		}
 	}
-	for _, r := range b.refs {
-		if !slices.Contains(res.DependsOn, r) {
-			res.DependsOn = append(res.DependsOn, r)
-		}
-	}
-	sort.Strings(res.DependsOn)
-
 	for _, lb := range b.meta.Blocks {
 		lc, d := lb.Body.Content(lifecycleSchema)
 		diags = append(diags, d...)
@@ -398,7 +624,7 @@ func evalBlock(b *block, ctx *hcl.EvalContext, byAddr map[string]*block, partial
 	content, d := b.body.Content(schema)
 	diags = append(diags, d...)
 	if d.HasErrors() {
-		return diags
+		return nil, none, diags
 	}
 	spec := reflect.New(b.typ.SpecType)
 	attrs := map[string]cty.Value{}
@@ -412,11 +638,11 @@ func evalBlock(b *block, ctx *hcl.EvalContext, byAddr map[string]*block, partial
 		v, d := a.Expr.Value(ctx)
 		diags = append(diags, d...)
 		if d.HasErrors() {
-			return diags
+			return nil, none, diags
 		}
 		v, err := convert.Convert(v, f.Type)
 		if err != nil {
-			return append(diags, errDiag(fmt.Sprintf("%s: %s", f.Name, err), a.Expr.Range().Ptr()))
+			return nil, none, append(diags, errDiag(fmt.Sprintf("%s: %s", f.Name, err), a.Expr.Range().Ptr()))
 		}
 		attrs[f.Name] = v
 		if !v.IsWhollyKnown() {
@@ -427,69 +653,85 @@ func evalBlock(b *block, ctx *hcl.EvalContext, byAddr map[string]*block, partial
 			continue
 		}
 		if err := gocty.FromCtyValue(v, spec.Elem().Field(f.Index).Addr().Interface()); err != nil {
-			return append(diags, errDiag(fmt.Sprintf("%s: %s", f.Name, err), a.Expr.Range().Ptr()))
+			return nil, none, append(diags, errDiag(fmt.Sprintf("%s: %s", f.Name, err), a.Expr.Range().Ptr()))
 		}
 	}
 
 	if !known {
 		if !partial {
-			return append(diags, errDiag("value is unknown", b.def.DefRange.Ptr()))
+			return nil, none, append(diags, errDiag("value is unknown", b.def.DefRange.Ptr()))
 		}
 		// Checking without facts: the spec cannot be finished, but
 		// references to it still type-check.
-		b.value = cty.ObjectVal(attrs)
-		b.res = res
-		return diags
+		return res, cty.ObjectVal(attrs), diags
 	}
 
 	raw, err := json.Marshal(spec.Interface())
 	if err != nil {
-		return append(diags, errDiag(err.Error(), b.def.DefRange.Ptr()))
+		return nil, none, append(diags, errDiag(err.Error(), b.def.DefRange.Ptr()))
 	}
 	// Decoding normalizes the spec: defaults and checks.
 	norm, err := b.typ.Decode(raw)
 	if err != nil {
-		return append(diags, errDiag(fmt.Sprintf("%s: %s", b.address(), err), b.def.DefRange.Ptr()))
+		return nil, none, append(diags, errDiag(fmt.Sprintf("%s: %s", b.address(), err), b.def.DefRange.Ptr()))
 	}
 	if raw, err = json.Marshal(norm); err != nil {
-		return append(diags, errDiag(err.Error(), b.def.DefRange.Ptr()))
+		return nil, none, append(diags, errDiag(err.Error(), b.def.DefRange.Ptr()))
 	}
 	res.Spec = raw
 	// References see the normalized spec, defaults included.
 	for _, f := range fields {
 		v, err := gocty.ToCtyValue(reflect.ValueOf(norm).Elem().Field(f.Index).Interface(), f.Type)
 		if err != nil {
-			return append(diags, errDiag(err.Error(), b.def.DefRange.Ptr()))
+			return nil, none, append(diags, errDiag(err.Error(), b.def.DefRange.Ptr()))
 		}
 		attrs[f.Name] = v
 	}
-	b.value = cty.ObjectVal(attrs)
-	b.res = res
-	return diags
+	return res, cty.ObjectVal(attrs), diags
 }
 
 // addressList reads a list of resource references, such as
-// [file.caddyfile, directory.sites].
+// [file.caddyfile, file.site["code"]]: a block, meaning all its instances,
+// or one instance of a for_each block. Load checks they exist.
 func addressList(expr hcl.Expression, byAddr map[string]*block) ([]string, hcl.Diagnostics) {
 	var diags hcl.Diagnostics
 	exprs, d := hcl.ExprList(expr)
 	diags = append(diags, d...)
 	var out []string
 	for _, e := range exprs {
-		tr, d := hcl.AbsTraversalForExpr(e)
-		if d.HasErrors() || len(tr) != 2 {
-			diags = append(diags, errDiag("expected a resource reference, such as file.caddyfile", e.Range().Ptr()))
+		addr, ok := referenceAddress(e)
+		if !ok {
+			diags = append(diags, errDiag(`expected a resource reference, such as file.caddyfile or file.site["code"]`, e.Range().Ptr()))
 			continue
 		}
-		step, _ := tr[1].(hcl.TraverseAttr)
-		addr := tr.RootName() + "." + step.Name
-		if _, ok := byAddr[addr]; !ok {
-			diags = append(diags, errDiag(fmt.Sprintf("reference to undeclared resource %s", addr), e.Range().Ptr()))
+		blockAddr, _, _ := strings.Cut(addr, "[")
+		if _, ok := byAddr[blockAddr]; !ok {
+			diags = append(diags, errDiag(fmt.Sprintf("reference to undeclared resource %s", blockAddr), e.Range().Ptr()))
 			continue
 		}
 		out = append(out, addr)
 	}
 	return out, diags
+}
+
+func referenceAddress(e hcl.Expression) (string, bool) {
+	tr, d := hcl.AbsTraversalForExpr(e)
+	if d.HasErrors() || len(tr) < 2 || len(tr) > 3 {
+		return "", false
+	}
+	step, ok := tr[1].(hcl.TraverseAttr)
+	if !ok {
+		return "", false
+	}
+	addr := tr.RootName() + "." + step.Name
+	if len(tr) == 3 {
+		idx, ok := tr[2].(hcl.TraverseIndex)
+		if !ok || idx.Key.Type() != cty.String {
+			return "", false
+		}
+		addr += "[" + strconv.Quote(idx.Key.AsString()) + "]"
+	}
+	return addr, true
 }
 
 // decodeLiteral decodes a meta-argument that must not depend on anything.
@@ -511,23 +753,3 @@ func decodeLiteral(a *hcl.Attribute, ty cty.Type, out any) hcl.Diagnostics {
 func errDiag(msg string, rng *hcl.Range) *hcl.Diagnostic {
 	return &hcl.Diagnostic{Severity: hcl.DiagError, Summary: msg, Subject: rng}
 }
-
-// mustToCty converts a Go value through JSON, so field names follow the
-// json tags.
-func mustToCty(v any) cty.Value {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		panic(err)
-	}
-	ty, err := ctyjson.ImpliedType(raw)
-	if err != nil {
-		panic(err)
-	}
-	val, err := ctyjson.Unmarshal(raw, ty)
-	if err != nil {
-		panic(err)
-	}
-	return val
-}
-
-func mustImplied(v any) cty.Type { return mustToCty(v).Type() }

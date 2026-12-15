@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/pimlicolabs/tend/pkg/resource"
@@ -137,7 +139,11 @@ func applyMeta(path string, m meta) error {
 }
 
 // writeFile replaces path's content atomically with the given metadata.
-func writeFile(path string, content []byte, m meta) error {
+// A non-empty validate is a shell command that must accept the new content
+// first; %s in it is the path of the new content.
+func writeFile(path string, content []byte, m meta, validate string) error {
+	// The name starts with a dot and contains one, so directories that skip
+	// such names, like sudoers.d, never read a half-written file.
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tend-*")
 	if err != nil {
 		return err
@@ -156,6 +162,12 @@ func writeFile(path string, content []byte, m meta) error {
 	}
 	if err := applyMeta(tmp.Name(), m); err != nil {
 		return err
+	}
+	if validate != "" {
+		cmd := strings.ReplaceAll(validate, "%s", "'"+strings.ReplaceAll(tmp.Name(), "'", `'\''`)+"'")
+		if out, err := exec.Command("sh", "-c", cmd).CombinedOutput(); err != nil {
+			return fmt.Errorf("validate %s: %w\n%s", path, err, strings.TrimSpace(string(out)))
+		}
 	}
 	return os.Rename(tmp.Name(), path)
 }
@@ -192,7 +204,20 @@ func moveToBackup(c *resource.Ctx, path string) (string, error) {
 	if err := os.RemoveAll(dst); err != nil {
 		return "", err
 	}
-	if err := os.Rename(path, dst); err != nil {
+	if err := move(path, dst); err != nil {
+		return "", fmt.Errorf("back up %s: %w", path, err)
+	}
+	return dst, nil
+}
+
+// copyToBackup copies the regular file at path into the backup directory,
+// with its permissions and ownership.
+func copyToBackup(c *resource.Ctx, path string) (string, error) {
+	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
+		return "", err
+	}
+	dst := backupPath(c, path)
+	if err := copyFile(path, dst); err != nil {
 		return "", fmt.Errorf("back up %s: %w", path, err)
 	}
 	return dst, nil
@@ -203,7 +228,52 @@ func restoreBackup(backup, path string) error {
 	if err := os.RemoveAll(path); err != nil {
 		return err
 	}
-	return os.Rename(backup, path)
+	return move(backup, path)
+}
+
+// move renames src to dst, copying a regular file when they are on
+// different filesystems.
+func move(src, dst string) error {
+	err := os.Rename(src, dst)
+	if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	if err := copyFile(src, dst); err != nil {
+		return err
+	}
+	return os.Remove(src)
+}
+
+// copyFile copies a regular file with its permissions and ownership.
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	fi, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", src)
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	st := fi.Sys().(*syscall.Stat_t)
+	if err := os.Lchown(dst, int(st.Uid), int(st.Gid)); err != nil {
+		return err
+	}
+	return os.Chmod(dst, fi.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky))
 }
 
 // lstat returns the file info, or nil when nothing exists at path.

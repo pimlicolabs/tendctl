@@ -3,6 +3,7 @@ package resources
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/pimlicolabs/tend/pkg/resource"
 	"github.com/pimlicolabs/tend/pkg/state"
@@ -15,11 +16,16 @@ type FileSpec struct {
 	Mode    string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0644\"."`
 	Owner   string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
 	Group   string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
+	// Validate is not observed: it guards writes and changes nothing.
+	Validate string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\"."`
 }
 
 func (s *FileSpec) Normalize() error {
 	if err := checkPath(s.Path); err != nil {
 		return err
+	}
+	if s.Validate != "" && !strings.Contains(s.Validate, "%s") {
+		return fmt.Errorf("validate must contain %%s, the path of the content to check")
 	}
 	m := s.meta()
 	if err := checkMeta(&m, "0644"); err != nil {
@@ -88,12 +94,12 @@ func (fileImpl) Create(c *resource.Ctx, s *FileSpec, existing *fileObserved) (fi
 		m := existing.meta
 		d.Original = &m
 	}
-	return d, writeFile(s.Path, []byte(s.Content), s.meta())
+	return d, writeFile(s.Path, []byte(s.Content), s.meta(), s.Validate)
 }
 
 func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ fileData) error {
 	if current.SHA256 != sha256Hex([]byte(s.Content)) {
-		return writeFile(s.Path, []byte(s.Content), s.meta())
+		return writeFile(s.Path, []byte(s.Content), s.meta(), s.Validate)
 	}
 	return applyMeta(s.Path, s.meta())
 }
@@ -104,7 +110,7 @@ func (fileImpl) Delete(c *resource.Ctx, s *FileSpec, own state.Ownership, d file
 		if err != nil {
 			return fmt.Errorf("read backup: %w", err)
 		}
-		if err := writeFile(s.Path, original, *d.Original); err != nil {
+		if err := writeFile(s.Path, original, *d.Original, ""); err != nil {
 			return err
 		}
 		return os.Remove(d.Backup)

@@ -60,7 +60,7 @@ type flags struct {
 
 func (f *flags) addConfig(cmd *cobra.Command) {
 	cmd.Flags().StringArrayVarP(&f.dirs, "config", "c", []string{"."}, "config directory; repeat to layer directories into one graph")
-	cmd.Flags().StringArrayVar(&f.vars, "var", nil, "set a variable: --var name=value")
+	cmd.Flags().StringArrayVar(&f.vars, "var", nil, "set a variable: --var name=value (or set TEND_VAR_name in the environment)")
 }
 
 func (f *flags) addTarget(cmd *cobra.Command) {
@@ -116,7 +116,13 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 	if err != nil {
 		return nil, err
 	}
-	res, diags := config.Load(config.Options{Dirs: f.dirs, Vars: vars, Facts: fs, Registry: resources.Registry()})
+	env := map[string]string{}
+	for _, kv := range os.Environ() {
+		if name, val, ok := strings.Cut(kv, "="); ok && strings.HasPrefix(name, "TEND_VAR_") {
+			env[strings.TrimPrefix(name, "TEND_VAR_")] = val
+		}
+	}
+	res, diags := config.Load(config.Options{Dirs: f.dirs, Vars: vars, EnvVars: env, Facts: fs, Registry: resources.Registry()})
 	if len(diags) > 0 {
 		files := map[string]*hcl.File{}
 		if res != nil {
@@ -142,6 +148,6 @@ func rootCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.AddCommand(planCmd(), applyCmd(), validateCmd(), fmtCmd(), schemaCmd(), factsCmd(), testCmd(), agentCmd())
+	root.AddCommand(planCmd(), applyCmd(), ownCmd(), validateCmd(), fmtCmd(), schemaCmd(), factsCmd(), testCmd(), agentCmd())
 	return root
 }

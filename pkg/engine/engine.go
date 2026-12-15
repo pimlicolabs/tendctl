@@ -93,7 +93,25 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		return pl.plan, ErrPlanChanged
 	}
 
+	// changed holds the resources whose change reached the host in this
+	// run; they fire the triggers that list them.
 	changed := map[string]bool{}
+	remove := func(rec *state.Record) error {
+		current = rec.Address
+		a := pl.actions[recKey(rec)]
+		e.emit(Event{Kind: "start", Address: rec.Address, Action: a})
+		if err := e.deleteRecord(c, st, pl, rec); err != nil {
+			return fmt.Errorf("%s: %w", rec.Address, err)
+		}
+		changed[rec.Address] = a == Delete
+		e.emit(Event{Kind: "done", Address: rec.Address, Action: a})
+		return nil
+	}
+	for _, rec := range pl.orphans {
+		if err := remove(rec); err != nil {
+			return pl.plan, err
+		}
+	}
 	for _, it := range pl.items {
 		addr := it.res.Address()
 		current = addr
@@ -107,13 +125,9 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			}
 		}
 		if rec := it.deleteFirst; rec != nil {
-			a := pl.actions[recKey(rec)]
-			current = rec.Address
-			e.emit(Event{Kind: "start", Address: rec.Address, Action: a})
-			if err := e.deleteRecord(c, st, pl, rec); err != nil {
-				return pl.plan, fmt.Errorf("%s: %w", rec.Address, err)
+			if err := remove(rec); err != nil {
+				return pl.plan, err
 			}
-			e.emit(Event{Kind: "done", Address: rec.Address, Action: a})
 			current = addr
 		}
 		if it.change == nil {
@@ -129,18 +143,13 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	if err := e.Store.Save(st); err != nil {
 		return pl.plan, err
 	}
-
-	for _, rec := range pl.deletes {
+	for _, rec := range pl.late {
 		if pl.deleted[rec] {
 			continue
 		}
-		current = rec.Address
-		a := pl.actions[recKey(rec)]
-		e.emit(Event{Kind: "start", Address: rec.Address, Action: a})
-		if err := e.deleteRecord(c, st, pl, rec); err != nil {
-			return pl.plan, fmt.Errorf("%s: %w", rec.Address, err)
+		if err := remove(rec); err != nil {
+			return pl.plan, err
 		}
-		e.emit(Event{Kind: "done", Address: rec.Address, Action: a})
 	}
 	return pl.plan, nil
 }
@@ -176,9 +185,16 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 		}
 		fallthrough
 	case Create:
-		data, own, err := t.Create(c, it.spec)
+		data, _, err := t.Create(c, it.spec)
 		if err != nil {
 			return err
+		}
+		// Ownership follows the plan: what existed when the plan was made
+		// is adopted, and what an earlier resource in this run brought
+		// into being, such as a unit a package installs, is owned.
+		own := state.Owned
+		if ch.Adopt {
+			own = state.Adopted
 		}
 		if it.recreate {
 			// Deleted by hand and created again: it keeps its original
@@ -203,9 +219,10 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 	}
 
 	// Update, Move and Trigger: fire the trigger action if a trigger
-	// changed.
+	// changed. Running it is a change that fires triggers in turn.
 	for _, src := range ch.TriggeredBy {
 		if changed[src] {
+			changed[addr] = true
 			return t.Trigger(c, it.spec)
 		}
 	}
@@ -245,17 +262,28 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		Observed:  live,
 		Data:      data,
 		DependsOn: deps(it.res),
+		Triggers:  it.res.Triggers,
 		Lifecycle: it.res.Lifecycle,
 	}
 	return e.Store.Save(st)
 }
 
-// refreshRecord takes a resource's new spec, dependencies and lifecycle into
-// its record without touching the host. The observation stays: manual
-// changes are measured against it.
+// refreshRecord takes a resource's new spec, dependencies and lifecycle
+// into its record, and its live state as observed by the plan: the host
+// matches the config, so a manual change that made it match is accepted.
+// Attributes whose manual changes are ignored keep their recorded value, so
+// they stay ignored.
 func refreshRecord(st *state.State, it *item) {
 	rec := st.Resources[it.res.Address()]
-	rec.Spec, rec.DependsOn, rec.Lifecycle = it.res.Spec, deps(it.res), it.res.Lifecycle
+	rec.Spec, rec.DependsOn, rec.Triggers, rec.Lifecycle = it.res.Spec, deps(it.res), it.res.Triggers, it.res.Lifecycle
+	observed := map[string]any{}
+	for attr, v := range it.live {
+		observed[attr] = v
+		if old, ok := rec.Observed[attr]; ok && it.res.Lifecycle.Ignores(attr) {
+			observed[attr] = old
+		}
+	}
+	rec.Observed = observed
 }
 
 // deps lists everything a resource must be deleted before.

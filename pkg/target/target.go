@@ -22,6 +22,8 @@ type Target interface {
 	// must still produce that plan, or nothing is changed and the error is
 	// engine.ErrPlanChanged.
 	Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan, onEvent func(engine.Event)) (*engine.Plan, error)
+	// Own marks adopted resources as owned; see engine.Engine.Own.
+	Own(ctx context.Context, addrs []string) ([]string, error)
 	Close() error
 }
 
@@ -47,6 +49,10 @@ func (l *Local) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error) 
 
 func (l *Local) Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan, onEvent func(engine.Event)) (*engine.Plan, error) {
 	return l.engine(onEvent).Apply(ctx, g, approved)
+}
+
+func (l *Local) Own(ctx context.Context, addrs []string) ([]string, error) {
+	return l.engine(nil).Own(ctx, addrs)
 }
 
 func (l *Local) Close() error { return nil }

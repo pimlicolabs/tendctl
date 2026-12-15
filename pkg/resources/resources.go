@@ -5,5 +5,5 @@ import "github.com/pimlicolabs/tend/pkg/resource"
 
 // Registry returns every built-in resource type.
 func Registry() resource.Registry {
-	return resource.NewRegistry(File, Directory, Symlink, AptPackage, Exec, SystemdService)
+	return resource.NewRegistry(File, Directory, Symlink, Download, AptRepository, AptPackage, User, GitConfig, GitRepo, Exec, SystemdService)
 }

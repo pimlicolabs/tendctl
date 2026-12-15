@@ -43,14 +43,22 @@ directory "data" {
 }
 ```
 
-- Expressions can use `var.<name>`, `host.<fact>` (`tend facts` lists them) and
-  `<type>.<name>.<attribute>`; a reference also orders the two resources.
+- Expressions can use `var.<name>`, `local.<name>`, `host.<fact>` (`tend facts`
+  lists them, including network interfaces) and `<type>.<name>.<attribute>`; a
+  reference also orders the two resources.
+- `variable` blocks take values from `--var name=value` or the environment
+  (`TEND_VAR_<name>`); one without a default is required. `locals` blocks name
+  shared values.
 - Meta-arguments on every resource: `when` (include it only if true),
-  `depends_on`, `triggers`, and a `lifecycle` block with `prevent_destroy`,
-  `on_remove` (`"delete"` or `"forget"`) and `ignore_changes`.
+  `for_each` (a map or a set of strings; `each.key`, `each.value`; instances
+  are `type.name["key"]`), `depends_on`, `triggers`, and a `lifecycle` block
+  with `prevent_destroy`, `on_remove` (`"delete"` or `"forget"`) and
+  `ignore_changes`.
 - Functions: `file`, `templatefile` (HCL template syntax), `env`, and a fixed
   set of string and collection functions. Configs cannot define functions.
-- `tend schema` prints every resource type and attribute as JSON.
+- Resource types: `file`, `directory`, `symlink`, `download`, `apt_repository`,
+  `apt_package`, `user`, `git_config`, `git_repo`, `exec`, `systemd_service`.
+  `tend schema` prints every type and attribute as JSON.
 
 ## How it works
 
@@ -70,13 +78,18 @@ Changes made by hand to managed resources are shown as "changed outside tend"
 and overwritten by the next apply, except attributes listed in
 `ignore_changes`.
 
+When tend takes over a host another tool set up, everything it finds is
+adopted, so removing it later would restore the state before tend. `tend own
+<address>...` marks the resources that tool created as owned, so removing
+them deletes them, as on a host tend set up itself.
+
 ## Layout
 
 ```
 pkg/graph      the desired-state graph: the contract between configs and the engine
 pkg/state      state file, lock, ownership records
 pkg/resource   the contract resource types implement
-pkg/resources  built-in types: file, directory, symlink, apt_package, exec, systemd_service
+pkg/resources  built-in resource types
 pkg/engine     plan and apply on the host it runs on
 pkg/config     HCL loader: directories of *.hcl -> graph
 pkg/facts      host facts

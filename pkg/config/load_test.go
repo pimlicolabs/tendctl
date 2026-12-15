@@ -112,7 +112,13 @@ file "extra" {
 file "mine" {
   path       = "/etc/mine"
   content    = file.motd.content
-  depends_on = [file.motd]
+  depends_on = [file.motd, file.extra]
+}
+
+file "extra_copy" {
+  when    = var.extra != ""
+  path    = "/etc/extra-copy"
+  content = file.extra.content
 }
 `})
 	g, err := load(t, Options{Dirs: []string{base, person}, Facts: testFacts})
@@ -256,5 +262,186 @@ file "note" {
 	}
 	if n := spec(t, g, "file.note"); n["content"] != "caddy.service enabled=false" {
 		t.Fatalf("note: %v", n)
+	}
+}
+
+func TestLocalsAndForEach(t *testing.T) {
+	dir := write(t, map[string]string{
+		"main.hcl": `
+locals {
+  sites = { code = 8080, terminal = local.terminal_port }
+}
+
+locals {
+  terminal_port = 7681
+}
+
+directory "sites" {
+  path = "/etc/caddy/sites.d"
+}
+
+file "site" {
+  for_each = local.sites
+  path     = "${directory.sites.path}/${each.key}.caddy"
+  content  = "${each.key}.example.com { reverse_proxy 127.0.0.1:${each.value} }"
+}
+
+apt_package "tools" {
+  for_each = toset(["jq", "htop"])
+  name     = each.value
+  when     = each.key != "htop"
+}
+
+systemd_service "caddy" {
+  name     = "caddy"
+  triggers = [file.site]
+}
+
+file "code_only" {
+  path       = "/etc/code"
+  content    = file.site["code"].path
+  depends_on = [apt_package.tools["jq"]]
+}
+`,
+	})
+	g, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	var addrs []string
+	for _, r := range g.Resources {
+		addrs = append(addrs, r.Address())
+	}
+	want := `directory.sites file.site["code"] file.site["terminal"] apt_package.tools["jq"] systemd_service.caddy file.code_only`
+	if got := strings.Join(addrs, " "); got != want {
+		t.Fatalf("addresses:\n got %s\nwant %s", got, want)
+	}
+	if got := spec(t, g, `file.site["terminal"]`)["content"]; got != "terminal.example.com { reverse_proxy 127.0.0.1:7681 }" {
+		t.Fatalf("content: %v", got)
+	}
+	for _, r := range g.Resources {
+		switch r.Address() {
+		case "systemd_service.caddy":
+			if strings.Join(r.Triggers, " ") != `file.site["code"] file.site["terminal"]` {
+				t.Fatalf("triggers: %v", r.Triggers)
+			}
+		case "file.code_only":
+			if strings.Join(r.DependsOn, " ") != `apt_package.tools["jq"] file.site["code"] file.site["terminal"]` {
+				t.Fatalf("depends_on: %v", r.DependsOn)
+			}
+		}
+	}
+}
+
+func TestVariablesFromTheEnvironmentAndInterfaces(t *testing.T) {
+	dir := write(t, map[string]string{
+		"main.hcl": `
+variable "domain" {}
+variable "from_flag" {}
+
+file "x" {
+  path    = "/etc/x"
+  content = "${var.domain} ${var.from_flag} ${host.interfaces["tailscale0"].ipv4[0]}"
+}
+`,
+	})
+	f := *testFacts
+	f.Interfaces = map[string]facts.Interface{"tailscale0": {IPv4: []string{"100.64.0.1"}}}
+	g, errs := load(t, Options{
+		Dirs:    []string{dir},
+		Vars:    map[string]string{"from_flag": "flag"},
+		EnvVars: map[string]string{"domain": "example.com", "from_flag": "env", "undeclared": "ignored"},
+		Facts:   &f,
+	})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	if got := spec(t, g, "file.x")["content"]; got != "example.com flag 100.64.0.1" {
+		t.Fatalf("content: %v", got)
+	}
+}
+
+func TestForEachChecksWithoutFacts(t *testing.T) {
+	dir := write(t, map[string]string{
+		"main.hcl": `
+file "home" {
+  for_each = toset([host.user])
+  path     = "/home/${each.key}/x"
+  content  = "x"
+}
+
+file "other" {
+  path       = "/etc/other"
+  content    = file.home["dev"].path
+  depends_on = [file.home["dev"]]
+}
+`,
+	})
+	if _, errs := load(t, Options{Dirs: []string{dir}}); errs != "" {
+		t.Fatal(errs)
+	}
+}
+
+func TestLocalsAndForEachErrors(t *testing.T) {
+	cases := map[string]struct{ config, want string }{
+		"undeclared local": {`
+file "x" {
+  path    = "/etc/x"
+  content = local.missing
+}`, `Unsupported attribute`},
+		"local refers to local that is missing": {`
+locals {
+  a = local.b
+}`, `undeclared local "b"`},
+		"local cycle": {`
+locals {
+  a = local.b
+  b = local.a
+}`, `local reference cycle`},
+		"local refers to a resource": {`
+file "x" {
+  path    = "/etc/x"
+  content = "x"
+}
+locals {
+  a = file.x.path
+}`, `locals cannot refer to resources`},
+		"for_each of numbers": {`
+file "x" {
+  for_each = [1, 1]
+  path     = "/etc/x"
+  content  = "x"
+}`, `"1" appears twice`},
+		"for_each of a string": {`
+file "x" {
+  for_each = "a"
+  path     = "/etc/x"
+  content  = "x"
+}`, `must be a map, or a set or list of strings`},
+		"missing instance": {`
+file "x" {
+  for_each = toset(["a"])
+  path     = "/etc/${each.key}"
+  content  = "x"
+}
+file "y" {
+  path       = "/etc/y"
+  content    = "y"
+  depends_on = [file.x["b"]]
+}`, `refers to file.x["b"], which does not exist`},
+		"each outside for_each": {`
+file "x" {
+  path    = "/etc/${each.key}"
+  content = "x"
+}`, `Unknown variable`},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := write(t, map[string]string{"main.hcl": c.config})
+			_, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts})
+			if !strings.Contains(errs, c.want) {
+				t.Fatalf("errors %q do not contain %q", errs, c.want)
+			}
+		})
 	}
 }

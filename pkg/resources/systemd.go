@@ -18,6 +18,7 @@ type SystemdServiceSpec struct {
 	Enabled       *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true."`
 	Running       *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true."`
 	TriggerAction string `hcl:"trigger_action,optional" json:"trigger_action,omitempty" doc:"What a change to a resource in triggers does while it runs: \"restart\" (default) or \"reload\"."`
+	User          string `hcl:"user,optional" json:"user,omitempty" doc:"Manage the unit in this user's service manager (systemctl --user) instead of the system's. The user needs lingering enabled. Cannot be combined with unit_file."`
 }
 
 func (s *SystemdServiceSpec) Normalize() error {
@@ -33,6 +34,9 @@ func (s *SystemdServiceSpec) Normalize() error {
 	}
 	if s.Running == nil {
 		s.Running = &t
+	}
+	if s.User != "" && s.UnitFile != "" {
+		return errors.New("unit_file cannot be combined with user: install user units with the tool that ships them, or a file resource")
 	}
 	switch s.TriggerAction {
 	case "":
@@ -72,11 +76,24 @@ var SystemdService = resource.Define[SystemdServiceSpec, unitObserved, unitData]
 	"A systemd unit: its unit file, whether it starts at boot and whether it runs. Removing a unit tend created stops, disables and deletes it; removing an adopted unit restores its unit file and state.",
 	false, unitImpl{})
 
-func (unitImpl) ID(s *SystemdServiceSpec) string { return s.Name }
+func (unitImpl) ID(s *SystemdServiceSpec) string {
+	if s.User != "" {
+		return s.Name + " (user " + s.User + ")"
+	}
+	return s.Name
+}
+
+// systemctl runs systemctl against the unit's service manager.
+func (s *SystemdServiceSpec) systemctl(c *resource.Ctx, args ...string) (string, error) {
+	if s.User != "" {
+		args = append([]string{"--user", "--machine=" + s.User + "@.host"}, args...)
+	}
+	return c.Exec("systemctl", args...)
+}
 
 // show reads unit properties.
-func show(c *resource.Ctx, unit string) (map[string]string, error) {
-	out, err := c.Exec("systemctl", "show", unit, "-p", "LoadState,UnitFileState,ActiveState")
+func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
+	out, err := s.systemctl(c, "show", s.Name, "-p", "LoadState,UnitFileState,ActiveState")
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +118,7 @@ func (unitImpl) Read(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, bool
 			return o, false, err
 		}
 	}
-	props, err := show(c, s.Name)
+	props, err := show(c, s)
 	if err != nil {
 		return o, false, err
 	}
@@ -144,7 +161,7 @@ func (unitImpl) Create(c *resource.Ctx, s *SystemdServiceSpec, existing *unitObs
 }
 
 func writeUnit(c *resource.Ctx, s *SystemdServiceSpec) error {
-	if err := writeFile(s.unitPath(), []byte(s.UnitFile), meta{Mode: "0644", Owner: "root", Group: "root"}); err != nil {
+	if err := writeFile(s.unitPath(), []byte(s.UnitFile), meta{Mode: "0644", Owner: "root", Group: "root"}, ""); err != nil {
 		return err
 	}
 	_, err := c.Exec("systemctl", "daemon-reload")
@@ -160,17 +177,17 @@ func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, restart bool) error {
 	}
 	if *s.Enabled != cur.Enabled {
 		verb := map[bool]string{true: "enable", false: "disable"}[*s.Enabled]
-		if _, err := c.Exec("systemctl", verb, s.Name); err != nil {
+		if _, err := s.systemctl(c, verb, s.Name); err != nil {
 			return err
 		}
 	}
 	switch {
 	case *s.Running && !cur.Running:
-		_, err = c.Exec("systemctl", "start", s.Name)
+		_, err = s.systemctl(c, "start", s.Name)
 	case *s.Running && restart:
-		_, err = c.Exec("systemctl", "restart", s.Name)
+		_, err = s.systemctl(c, "restart", s.Name)
 	case !*s.Running && cur.Running:
-		_, err = c.Exec("systemctl", "stop", s.Name)
+		_, err = s.systemctl(c, "stop", s.Name)
 	}
 	return err
 }
@@ -189,17 +206,18 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec) error {
 	if !*s.Running {
 		return nil
 	}
-	_, err := c.Exec("systemctl", s.TriggerAction, s.Name)
+	_, err := s.systemctl(c, s.TriggerAction, s.Name)
 	return err
 }
 
 func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, own state.Ownership, d unitData) error {
 	if own == state.Owned {
-		c.Exec("systemctl", "disable", "--now", s.Name)
-		if s.UnitFile != "" {
-			if err := os.Remove(s.unitPath()); err != nil && !os.IsNotExist(err) {
-				return err
-			}
+		s.systemctl(c, "disable", "--now", s.Name)
+		if s.UnitFile == "" {
+			return nil
+		}
+		if err := os.Remove(s.unitPath()); err != nil && !os.IsNotExist(err) {
+			return err
 		}
 		if _, err := c.Exec("systemctl", "daemon-reload"); err != nil {
 			return err
@@ -218,8 +236,10 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, own state.Ownersh
 			return err
 		}
 	}
-	if _, err := c.Exec("systemctl", "daemon-reload"); err != nil {
-		return err
+	if d.Backup != "" || d.WroteFile {
+		if _, err := c.Exec("systemctl", "daemon-reload"); err != nil {
+			return err
+		}
 	}
 	orig := *s
 	orig.UnitFile, orig.Enabled, orig.Running = "", &d.Enabled, &d.Running

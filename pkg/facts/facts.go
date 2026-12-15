@@ -4,6 +4,7 @@ package facts
 import (
 	"bufio"
 	"fmt"
+	"net"
 	"os"
 	"os/user"
 	"runtime"
@@ -26,6 +27,15 @@ type Facts struct {
 	// user who ran sudo for a local run.
 	User string `json:"user"`
 	Home string `json:"home"`
+	// Interfaces holds the addresses of each network interface that has
+	// any, by name: host.interfaces["tailscale0"].ipv4[0].
+	Interfaces map[string]Interface `json:"interfaces"`
+}
+
+// Interface is a network interface's addresses, without prefix lengths.
+type Interface struct {
+	IPv4 []string `json:"ipv4"`
+	IPv6 []string `json:"ipv6"`
 }
 
 // Gather reads the facts of the host it runs on.
@@ -44,7 +54,40 @@ func Gather() (Facts, error) {
 		return f, err
 	}
 	f.User, f.Home = u.Username, u.HomeDir
+	if f.Interfaces, err = interfaces(); err != nil {
+		return f, err
+	}
 	return f, nil
+}
+
+func interfaces() (map[string]Interface, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("network interfaces: %w", err)
+	}
+	out := map[string]Interface{}
+	for _, ifc := range ifaces {
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			return nil, fmt.Errorf("addresses of %s: %w", ifc.Name, err)
+		}
+		i := Interface{IPv4: []string{}, IPv6: []string{}}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			if v4 := ipnet.IP.To4(); v4 != nil {
+				i.IPv4 = append(i.IPv4, v4.String())
+			} else {
+				i.IPv6 = append(i.IPv6, ipnet.IP.String())
+			}
+		}
+		if len(i.IPv4)+len(i.IPv6) > 0 {
+			out[ifc.Name] = i
+		}
+	}
+	return out, nil
 }
 
 func loginUser() (*user.User, error) {

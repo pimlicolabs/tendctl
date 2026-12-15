@@ -204,7 +204,7 @@ func agentCmd() *cobra.Command {
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return agent.Facts(os.Stdout) },
 	})
-	for _, name := range []string{"plan", "apply"} {
+	for _, name := range []string{"plan", "apply", "own"} {
 		var input string
 		c := &cobra.Command{
 			Use:  name,
@@ -219,5 +219,39 @@ func agentCmd() *cobra.Command {
 		c.Flags().StringVar(&input, "input", "", "input file, deleted once read")
 		cmd.AddCommand(c)
 	}
+	return cmd
+}
+
+func ownCmd() *cobra.Command {
+	var f flags
+	cmd := &cobra.Command{
+		Use:   "own <address>...",
+		Short: "Mark adopted resources as owned, so removing them deletes them",
+		Long: "Mark adopted resources as owned, as if tend had created them. Removing an adopted\n" +
+			"resource from the config restores what was there before tend managed it; removing\n" +
+			"an owned one deletes it. Use this when tend takes over a host another tool set up,\n" +
+			"for the resources that tool created. It changes only tend's state on the host.",
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, addrs []string) error {
+			t, err := f.target()
+			if err != nil {
+				return err
+			}
+			defer t.Close()
+			owned, err := t.Own(cmd.Context(), addrs)
+			if err != nil {
+				return err
+			}
+			if len(owned) == 0 {
+				fmt.Println("Nothing to change: tend already owns them.")
+				return nil
+			}
+			for _, a := range owned {
+				fmt.Println("owned:", a)
+			}
+			return nil
+		},
+	}
+	f.addTarget(cmd)
 	return cmd
 }

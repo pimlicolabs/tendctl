@@ -13,7 +13,7 @@ import (
 
 // DirectorySpec is a directory.
 type DirectorySpec struct {
-	Path           string `hcl:"path" json:"path" doc:"Absolute path of the directory. Missing parents are created, and are left in place when the directory is removed."`
+	Path           string `hcl:"path" json:"path" doc:"Absolute path of the directory. Missing parents are created with mode 0755 and the directory's owner and group, and are left in place when the directory is removed."`
 	Mode           string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0755\"."`
 	Owner          string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
 	Group          string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
@@ -104,10 +104,32 @@ func (dirImpl) Create(c *resource.Ctx, s *DirectorySpec, existing *dirObserved) 
 	if existing != nil {
 		m := existing.meta
 		d.Original = &m
-	} else if err := os.MkdirAll(s.Path, 0o700); err != nil {
+	} else if err := mkdirParents(s.Path, s.meta()); err != nil {
 		return d, err
 	}
 	return d, convergeDir(c, s)
+}
+
+// mkdirParents creates path and its missing parents; the parents get mode
+// 0755 and m's owner and group, so a directory in a home directory does not
+// leave root-owned parents behind. applyMeta sets path's own metadata.
+func mkdirParents(path string, m meta) error {
+	if fi, err := os.Stat(path); err == nil {
+		if !fi.IsDir() {
+			return fmt.Errorf("%s exists but is not a directory", path)
+		}
+		return nil
+	}
+	parent := filepath.Dir(path)
+	if parent != path {
+		if err := mkdirParents(parent, m); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(path, 0o700); err != nil && !os.IsExist(err) {
+		return err
+	}
+	return applyMeta(path, meta{Mode: "0755", Owner: m.Owner, Group: m.Group})
 }
 
 func (dirImpl) Update(c *resource.Ctx, s *DirectorySpec, _ dirObserved, _ dirData) error {
