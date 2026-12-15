@@ -1,0 +1,422 @@
+// Package e2e runs tend against real Ubuntu containers through the SDK, the
+// same path the CLI takes. Run with TEND_E2E=1; it needs Docker.
+package e2e
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/pimlicolabs/tend/pkg/config"
+	"github.com/pimlicolabs/tend/pkg/engine"
+	"github.com/pimlicolabs/tend/pkg/graph"
+	"github.com/pimlicolabs/tend/pkg/resources"
+	"github.com/pimlicolabs/tend/pkg/target"
+)
+
+var agentBinary string
+
+func TestMain(m *testing.M) {
+	if os.Getenv("TEND_E2E") != "1" {
+		os.Exit(0)
+	}
+	dir, err := os.MkdirTemp("", "tend-e2e-")
+	if err != nil {
+		panic(err)
+	}
+	agentBinary = filepath.Join(dir, "tend")
+	build := exec.Command("go", "build", "-o", agentBinary, "../cmd/tend")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+	if out, err := build.CombinedOutput(); err != nil {
+		panic(string(out))
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// host is an Ubuntu host under test: a throwaway container, or a sandbox
+// droplet reached over SSH.
+type host struct {
+	t      *testing.T
+	target target.Target
+	// root builds a command that runs a shell command as root on the host.
+	root func(command string) *exec.Cmd
+}
+
+func newHost(t *testing.T) *host {
+	t.Helper()
+	var nonce [4]byte
+	rand.Read(nonce[:])
+	name := "tend-e2e-" + hex.EncodeToString(nonce[:])
+	if out, err := exec.Command("docker", "run", "-d", "--name", name, "ubuntu:24.04", "sleep", "infinity").CombinedOutput(); err != nil {
+		t.Fatalf("start container: %v: %s", err, out)
+	}
+	t.Cleanup(func() { exec.Command("docker", "rm", "-f", name).Run() })
+	return &host{
+		t: t,
+		target: &target.Remote{
+			Transport: &target.Docker{Container: name},
+			Binary:    target.SelfBinary(map[string]string{"linux/" + runtime.GOARCH: agentBinary}),
+		},
+		root: func(command string) *exec.Cmd {
+			return exec.Command("docker", "exec", name, "sh", "-c", command)
+		},
+	}
+}
+
+// newSSHHost reaches the host in TEND_E2E_SSH (an ssh destination) as a user
+// whose sudo needs the password in TEND_E2E_SUDO_PASSWORD. Extra ssh
+// arguments come from TEND_E2E_SSH_OPTIONS, separated by spaces. Tests on it
+// remove everything they applied, since the host is shared.
+func newSSHHost(t *testing.T) *host {
+	t.Helper()
+	dest := os.Getenv("TEND_E2E_SSH")
+	if dest == "" {
+		t.Skip("set TEND_E2E_SSH to run tests that need a real host")
+	}
+	opts := strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS"))
+	password := os.Getenv("TEND_E2E_SUDO_PASSWORD")
+	h := &host{
+		t: t,
+		target: &target.Remote{
+			Transport:    &target.SSH{Destination: dest, Options: opts},
+			Binary:       target.SelfBinary(map[string]string{"linux/" + runtime.GOARCH: agentBinary}),
+			SudoPassword: password,
+		},
+		root: func(command string) *exec.Cmd {
+			quoted := "'" + strings.ReplaceAll(command, "'", `'\''`) + "'"
+			args := append(append([]string{}, opts...), dest, "--", "sudo -k -S -p '' sh -c "+quoted)
+			cmd := exec.Command("ssh", args...)
+			cmd.Stdin = strings.NewReader(password + "\n")
+			return cmd
+		},
+	}
+	t.Cleanup(func() {
+		g := h.graph("")
+		if p, err := h.target.Plan(context.Background(), g); err == nil {
+			h.target.Apply(context.Background(), g, p, nil)
+		}
+		h.target.Close()
+	})
+	return h
+}
+
+// sh runs a shell command as root on the host and returns its output.
+func (h *host) sh(cmd string) string {
+	h.t.Helper()
+	out, err := h.root(cmd).CombinedOutput()
+	if err != nil {
+		h.t.Fatalf("%s: %v: %s", cmd, err, out)
+	}
+	return string(out)
+}
+
+// exists reports whether a path exists on the host.
+func (h *host) exists(path string) bool {
+	return h.root("test -e "+path).Run() == nil
+}
+
+// graph evaluates a config against the container's facts.
+func (h *host) graph(src string, extra ...string) *graph.Graph {
+	h.t.Helper()
+	dir := h.t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.hcl"), []byte(src), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+	for i := 0; i+1 < len(extra); i += 2 {
+		if err := os.WriteFile(filepath.Join(dir, extra[i]), []byte(extra[i+1]), 0o644); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	fs, err := h.target.Facts(context.Background())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	res, diags := config.Load(config.Options{Dirs: []string{dir}, Facts: &fs, Registry: resources.Registry()})
+	if diags.HasErrors() {
+		h.t.Fatal(diags.Error())
+	}
+	return res.Graph
+}
+
+func (h *host) plan(g *graph.Graph) *engine.Plan {
+	h.t.Helper()
+	p, err := h.target.Plan(context.Background(), g)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return p
+}
+
+// apply plans, applies that plan, and checks the host then converged.
+func (h *host) apply(g *graph.Graph) *engine.Plan {
+	h.t.Helper()
+	p := h.plan(g)
+	if _, err := h.target.Apply(context.Background(), g, p, nil); err != nil {
+		h.t.Fatal(err)
+	}
+	if again := h.plan(g); !again.Empty() || again.HasDrift() {
+		h.t.Fatalf("not converged after apply: %+v", again)
+	}
+	return p
+}
+
+func summary(p *engine.Plan) string {
+	var out []string
+	for _, c := range p.Changes {
+		s := c.Address + ":" + string(c.Action)
+		if c.Adopt {
+			s += "(adopt)"
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, " ")
+}
+
+func TestFileLifecycle(t *testing.T) {
+	h := newHost(t)
+	cfg := func(content, mode string) *graph.Graph {
+		return h.graph(`
+file "f" {
+  path    = "/etc/tend-test"
+  content = "` + content + `"
+  mode    = "` + mode + `"
+  owner   = "nobody"
+  group   = "nogroup"
+}`)
+	}
+	if got := summary(h.apply(cfg("one", "0640"))); got != "file.f:create" {
+		t.Fatalf("got %s", got)
+	}
+	if got := h.sh("stat -c '%a %U %G' /etc/tend-test; cat /etc/tend-test"); got != "640 nobody nogroup\none" {
+		t.Fatalf("file: %q", got)
+	}
+	if got := summary(h.apply(cfg("two", "0600"))); got != "file.f:update" {
+		t.Fatalf("got %s", got)
+	}
+
+	// A change by hand is reported as drift and overwritten.
+	h.sh("echo edited > /etc/tend-test")
+	p := h.plan(cfg("two", "0600"))
+	if len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "sha256" {
+		t.Fatalf("drift: %+v", p.Drift)
+	}
+	h.apply(cfg("two", "0600"))
+	if got := h.sh("cat /etc/tend-test"); got != "two" {
+		t.Fatalf("content: %q", got)
+	}
+
+	// Removing an owned file deletes it.
+	h.apply(h.graph(""))
+	if h.exists("/etc/tend-test") {
+		t.Fatal("file not deleted")
+	}
+}
+
+func TestAdoptedFileIsRestored(t *testing.T) {
+	h := newHost(t)
+	h.sh("printf original > /etc/adopted && chmod 0604 /etc/adopted")
+	g := h.graph(`
+file "f" {
+  path    = "/etc/adopted"
+  content = "managed"
+}`)
+	if got := summary(h.apply(g)); got != "file.f:create(adopt)" {
+		t.Fatalf("got %s", got)
+	}
+	h.apply(h.graph(""))
+	if got := h.sh("stat -c %a /etc/adopted; cat /etc/adopted"); got != "604\noriginal" {
+		t.Fatalf("not restored: %q", got)
+	}
+	if got := h.sh("ls -A /var/lib/tend/backups"); got != "" {
+		t.Fatalf("backup left behind: %q", got)
+	}
+}
+
+func TestDirectoryPurgeAndDelete(t *testing.T) {
+	h := newHost(t)
+	g := h.graph(`
+directory "app" {
+  path            = "/opt/app"
+  purge_unmanaged = true
+}
+directory "sub" {
+  path = "/opt/app/sub"
+}
+file "conf" {
+  path    = "/opt/app/sub/conf"
+  content = "x"
+}`)
+	h.apply(g)
+	h.sh("touch /opt/app/stray && mkdir /opt/app/straydir && touch /opt/app/sub/kept")
+	p := h.plan(g)
+	if got := summary(p); got != "directory.app:update" {
+		t.Fatalf("got %s", got)
+	}
+	h.apply(g)
+	if h.exists("/opt/app/stray") || h.exists("/opt/app/straydir") {
+		t.Fatal("unmanaged entries not purged")
+	}
+	if !h.exists("/opt/app/sub/kept") || !h.exists("/opt/app/sub/conf") {
+		t.Fatal("purge reached into a managed directory")
+	}
+
+	// Removing everything deletes in dependency order, recursively.
+	h.apply(h.graph(""))
+	if h.exists("/opt/app") {
+		t.Fatal("directory not deleted")
+	}
+}
+
+func TestDataDirectoryIsForgotten(t *testing.T) {
+	h := newHost(t)
+	h.apply(h.graph(`
+directory "data" {
+  path = "/srv/data"
+  lifecycle {
+    on_remove = "forget"
+  }
+}`))
+	h.sh("touch /srv/data/precious")
+	if got := summary(h.apply(h.graph(""))); got != "directory.data:forget" {
+		t.Fatalf("got %s", got)
+	}
+	if !h.exists("/srv/data/precious") {
+		t.Fatal("forgotten directory was deleted")
+	}
+}
+
+func TestSymlinkAdoptsAndRestores(t *testing.T) {
+	h := newHost(t)
+	h.sh("echo real > /etc/linked")
+	g := h.graph(`
+symlink "l" {
+  path   = "/etc/linked"
+  target = "/etc/hostname"
+}`)
+	if got := summary(h.apply(g)); got != "symlink.l:create(adopt)" {
+		t.Fatalf("got %s", got)
+	}
+	if got := h.sh("readlink /etc/linked"); got != "/etc/hostname\n" {
+		t.Fatalf("link: %q", got)
+	}
+	h.apply(h.graph(""))
+	if got := h.sh("cat /etc/linked"); got != "real\n" {
+		t.Fatalf("not restored: %q", got)
+	}
+}
+
+func TestReplaceByTypeAtTheSamePath(t *testing.T) {
+	h := newHost(t)
+	h.apply(h.graph(`
+file "x" {
+  path    = "/etc/swap"
+  content = "file"
+}`))
+	if got := summary(h.apply(h.graph(`
+symlink "x" {
+  path   = "/etc/swap"
+  target = "/etc/hostname"
+}`))); got != "file.x:delete symlink.x:create" {
+		t.Fatalf("got %s", got)
+	}
+	if got := h.sh("readlink /etc/swap"); got != "/etc/hostname\n" {
+		t.Fatalf("link: %q", got)
+	}
+}
+
+func installed(h *host, pkg string) bool {
+	return h.root("dpkg-query -W -f='${db:Status-Abbrev}' "+pkg+" | grep -q '^ii'").Run() == nil
+}
+
+func TestAptPackage(t *testing.T) {
+	h := newHost(t)
+	g := h.graph(`
+apt_package "jq" {
+  name = "jq"
+}
+apt_package "coreutils" {
+  name = "coreutils"
+}`)
+	if got := summary(h.apply(g)); got != "apt_package.jq:create apt_package.coreutils:create(adopt)" {
+		t.Fatalf("got %s", got)
+	}
+	if !installed(h, "jq") {
+		t.Fatal("jq not installed")
+	}
+	h.apply(h.graph(""))
+	if installed(h, "jq") {
+		t.Fatal("jq, which tend installed, was not removed")
+	}
+	if !installed(h, "coreutils") {
+		t.Fatal("coreutils, which was there before, was removed")
+	}
+}
+
+func TestExecAsUserWithUndo(t *testing.T) {
+	h := newHost(t)
+	g := h.graph(`
+exec "marker" {
+  command = "echo $GREETING > ~/marker"
+  creates = "~/marker"
+  undo    = "rm ~/marker"
+  user    = "ubuntu"
+  env     = { GREETING = "hi" }
+}`)
+	if got := summary(h.apply(g)); got != "exec.marker:create" {
+		t.Fatalf("got %s", got)
+	}
+	if got := h.sh("stat -c %U /home/ubuntu/marker; cat /home/ubuntu/marker"); got != "ubuntu\nhi\n" {
+		t.Fatalf("marker: %q", got)
+	}
+	h.apply(h.graph(""))
+	if h.exists("/home/ubuntu/marker") {
+		t.Fatal("undo did not run")
+	}
+}
+
+func TestExecGuardFailingAfterRunIsAnError(t *testing.T) {
+	h := newHost(t)
+	g := h.graph(`
+exec "broken" {
+  command      = "true"
+  creates      = "/never-created"
+  irreversible = true
+}`)
+	p := h.plan(g)
+	if _, err := h.target.Apply(context.Background(), g, p, nil); err == nil || !strings.Contains(err.Error(), "does not exist after apply") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestExecTriggers(t *testing.T) {
+	h := newHost(t)
+	cfg := func(content string) *graph.Graph {
+		return h.graph(`
+file "conf" {
+  path    = "/etc/app.conf"
+  content = "` + content + `"
+}
+exec "reload" {
+  command      = "cat /etc/app.conf >> /var/log/reloads"
+  unless       = "test -f /var/log/reloads"
+  irreversible = true
+  triggers     = [file.conf]
+}`)
+	}
+	h.apply(cfg("v1"))
+	if got := summary(h.apply(cfg("v2"))); got != "file.conf:update exec.reload:trigger" {
+		t.Fatalf("got %s", got)
+	}
+	h.apply(cfg("v2"))
+	if got := h.sh("cat /var/log/reloads"); got != "v1v2" {
+		t.Fatalf("reload log: %q", got)
+	}
+}

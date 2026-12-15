@@ -1,0 +1,209 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/spf13/cobra"
+	"golang.org/x/term"
+
+	"github.com/pimlicolabs/tend/pkg/engine"
+	"github.com/pimlicolabs/tend/pkg/graph"
+	"github.com/pimlicolabs/tend/pkg/target"
+)
+
+// prepare connects to the target, gathers facts and evaluates the config.
+func prepare(cmd *cobra.Command, f *flags) (target.Target, *graph.Graph, error) {
+	t, err := f.target()
+	if err != nil {
+		return nil, nil, err
+	}
+	fs, err := t.Facts(cmd.Context())
+	if err != nil {
+		t.Close()
+		return nil, nil, err
+	}
+	g, err := f.load(&fs)
+	if err != nil {
+		t.Close()
+		return nil, nil, err
+	}
+	return t, g, nil
+}
+
+func planCmd() *cobra.Command {
+	var f flags
+	var asJSON, detailed bool
+	cmd := &cobra.Command{
+		Use:   "plan",
+		Short: "Show what apply would change, and what was changed by hand",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			t, g, err := prepare(cmd, &f)
+			if err != nil {
+				return err
+			}
+			defer t.Close()
+			p, err := t.Plan(cmd.Context(), g)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				if err := enc.Encode(p); err != nil {
+					return err
+				}
+			} else {
+				renderPlan(os.Stdout, p)
+			}
+			if detailed && !p.Empty() {
+				return &exitError{code: 2}
+			}
+			return nil
+		},
+	}
+	f.addConfig(cmd)
+	f.addTarget(cmd)
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print the plan as JSON")
+	cmd.Flags().BoolVar(&detailed, "detailed-exitcode", false, "exit 2 when the plan has changes")
+	return cmd
+}
+
+func applyCmd() *cobra.Command {
+	var f flags
+	var yes bool
+	cmd := &cobra.Command{
+		Use:   "apply",
+		Short: "Plan, ask for approval, then change the host to match the config",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			t, g, err := prepare(cmd, &f)
+			if err != nil {
+				return err
+			}
+			defer t.Close()
+			p, err := t.Plan(cmd.Context(), g)
+			if err != nil {
+				return err
+			}
+			renderPlan(os.Stdout, p)
+			if p.Empty() {
+				return nil
+			}
+			if !yes {
+				if !term.IsTerminal(int(os.Stdin.Fd())) {
+					return errors.New("not applying without approval: pass --yes, or run in a terminal")
+				}
+				fmt.Print("\nApply these changes? Only 'yes' is accepted: ")
+				answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+				if strings.TrimSpace(answer) != "yes" {
+					return &exitError{code: 1, msg: "apply cancelled"}
+				}
+			}
+			fmt.Println()
+			_, err = t.Apply(cmd.Context(), g, p, func(ev engine.Event) { renderEvent(os.Stdout, ev) })
+			if err != nil {
+				return err
+			}
+			fmt.Println("\nApply complete.")
+			return nil
+		},
+	}
+	f.addConfig(cmd)
+	f.addTarget(cmd)
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "apply without asking")
+	return cmd
+}
+
+var symbols = map[engine.Action]string{
+	engine.Create:  "+",
+	engine.Update:  "~",
+	engine.Replace: "-/+",
+	engine.Delete:  "-",
+	engine.Forget:  "-",
+	engine.Trigger: "!",
+	engine.Move:    ">",
+}
+
+func renderPlan(w io.Writer, p *engine.Plan) {
+	if p.HasDrift() {
+		fmt.Fprintln(w, "Changed outside tend since the last apply:")
+		for _, d := range p.Drift {
+			if d.Gone {
+				fmt.Fprintf(w, "  - %s (%s) was deleted\n", d.Address, d.ID)
+				continue
+			}
+			fmt.Fprintf(w, "  ~ %s (%s)\n", d.Address, d.ID)
+			renderDiff(w, d.Diff)
+		}
+		fmt.Fprintln(w)
+	}
+	if p.Empty() {
+		fmt.Fprintln(w, "No changes: the host matches the config.")
+		return
+	}
+	fmt.Fprintln(w, "Changes:")
+	for _, c := range p.Changes {
+		line := fmt.Sprintf("  %s %s (%s)", symbols[c.Action], c.Address, c.ID)
+		switch {
+		case c.Action == engine.Create && c.Adopt:
+			line += ", adopting what is there"
+		case c.Action == engine.Replace:
+			line = fmt.Sprintf("  %s %s (%s, replacing %s)", symbols[c.Action], c.Address, c.ID, c.OldID)
+		case c.Action == engine.Forget:
+			line += ", forgotten: left on the host"
+		case c.Action == engine.Trigger:
+			line += ", triggered by " + strings.Join(c.TriggeredBy, ", ")
+		}
+		if c.MovedFrom != "" {
+			line += ", moved from " + c.MovedFrom
+		}
+		if c.Action != engine.Trigger && len(c.TriggeredBy) > 0 {
+			line += ", also triggered by " + strings.Join(c.TriggeredBy, ", ")
+		}
+		fmt.Fprintln(w, line)
+		if c.Action == engine.Update || c.Adopt {
+			renderDiff(w, c.Diff)
+		}
+	}
+	var counts []string
+	for _, a := range []engine.Action{engine.Create, engine.Update, engine.Replace, engine.Delete, engine.Forget, engine.Trigger, engine.Move} {
+		if n := p.Count(a); n > 0 {
+			counts = append(counts, fmt.Sprintf("%d to %s", n, a))
+		}
+	}
+	fmt.Fprintf(w, "\nPlan: %s.\n", strings.Join(counts, ", "))
+}
+
+func renderDiff(w io.Writer, diffs []engine.FieldDiff) {
+	for _, d := range diffs {
+		fmt.Fprintf(w, "      %s: %s → %s\n", d.Attr, value(d.Old), value(d.New))
+	}
+}
+
+func value(v any) string {
+	if v == nil {
+		return "(none)"
+	}
+	raw, _ := json.Marshal(v)
+	s := string(raw)
+	if len(s) > 70 {
+		s = s[:67] + "..."
+	}
+	return s
+}
+
+func renderEvent(w io.Writer, ev engine.Event) {
+	switch ev.Kind {
+	case "start":
+		fmt.Fprintf(w, "%s: %s...\n", ev.Address, ev.Action)
+	case "log":
+		fmt.Fprintf(w, "%s: %s\n", ev.Address, ev.Message)
+	}
+}

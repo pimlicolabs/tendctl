@@ -1,0 +1,382 @@
+// Package engine plans and applies a graph on the host it runs on.
+package engine
+
+import (
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"sort"
+
+	"github.com/pimlicolabs/tend/pkg/graph"
+	"github.com/pimlicolabs/tend/pkg/resource"
+	"github.com/pimlicolabs/tend/pkg/state"
+)
+
+// Action is what a plan does to one resource.
+type Action string
+
+const (
+	Create  Action = "create"  // make it exist (or adopt it, when Adopt is set)
+	Update  Action = "update"  // converge it to its spec
+	Replace Action = "replace" // its identity changed: create the new one, delete the old
+	Delete  Action = "delete"  // removed from config: undo it
+	Forget  Action = "forget"  // removed from config with on_remove = "forget"
+	Trigger Action = "trigger" // only its trigger action runs, because a trigger changed
+	Move    Action = "move"    // renamed in the config: the record moves, the host is untouched
+)
+
+// FieldDiff is one attribute that differs. Old is nil when absent.
+type FieldDiff struct {
+	Attr string `json:"attr"`
+	Old  any    `json:"old"`
+	New  any    `json:"new"`
+}
+
+// Change is one planned action.
+type Change struct {
+	Address string `json:"address"`
+	Type    string `json:"type"`
+	ID      string `json:"id"`
+	Action  Action `json:"action"`
+	// Adopt is set on a create when the resource already exists on the host.
+	Adopt bool `json:"adopt,omitempty"`
+	// OldID is the identity being replaced.
+	OldID string `json:"old_id,omitempty"`
+	// MovedFrom is the resource's previous address, when it was renamed in
+	// the config.
+	MovedFrom string      `json:"moved_from,omitempty"`
+	Diff      []FieldDiff `json:"diff,omitempty"`
+	// TriggeredBy lists the changing resources that fire this resource's
+	// trigger action.
+	TriggeredBy []string `json:"triggered_by,omitempty"`
+}
+
+// Drift is a managed resource that was changed outside tend since the last
+// apply.
+type Drift struct {
+	Address string `json:"address"`
+	ID      string `json:"id"`
+	// Gone is set when the resource no longer exists.
+	Gone bool        `json:"gone,omitempty"`
+	Diff []FieldDiff `json:"diff,omitempty"`
+}
+
+// Plan is what an apply would do.
+type Plan struct {
+	Drift   []Drift  `json:"drift"`
+	Changes []Change `json:"changes"`
+}
+
+// Empty reports whether the plan changes nothing.
+func (p *Plan) Empty() bool { return len(p.Changes) == 0 }
+
+// HasDrift reports whether anything was changed outside tend.
+func (p *Plan) HasDrift() bool { return len(p.Drift) > 0 }
+
+// Count returns how many changes have the action.
+func (p *Plan) Count(a Action) int {
+	n := 0
+	for _, c := range p.Changes {
+		if c.Action == a {
+			n++
+		}
+	}
+	return n
+}
+
+// item is one desired resource, decoded and refreshed.
+type item struct {
+	res      graph.Resource
+	typ      *resource.Type
+	spec     any
+	id       string
+	live     map[string]any
+	exists   bool
+	desired  map[string]any
+	rec      *state.Record
+	change   *Change
+	recreate bool // managed, but deleted by hand: create it again
+	// movedFrom is the address of a record this resource takes over: same
+	// type and identity, renamed in the config.
+	movedFrom string
+	// deleteFirst is a record of another type that manages the same path
+	// and leaves the config: it is deleted before this resource is created.
+	deleteFirst *state.Record
+}
+
+// planned is a plan plus what apply needs to execute it.
+type planned struct {
+	plan    *Plan
+	items   []*item           // desired resources in dependency order
+	deletes []*state.Record   // records to delete or forget, in order
+	actions map[string]Action // delete/forget action per record key
+	deleted map[*state.Record]bool
+}
+
+func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planned, error) {
+	if err := g.Validate(); err != nil {
+		return nil, err
+	}
+	ordered, err := g.Order()
+	if err != nil {
+		return nil, err
+	}
+
+	// Decode everything first: directories that purge need every managed
+	// path before they are read.
+	items := make([]*item, 0, len(ordered))
+	c.Managed = map[string]bool{}
+	for _, r := range ordered {
+		t, ok := e.Registry[r.Type]
+		if !ok {
+			return nil, fmt.Errorf("%s: unknown resource type %q", r.Address(), r.Type)
+		}
+		spec, err := t.Decode(r.Spec)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", r.Address(), err)
+		}
+		it := &item{res: r, typ: t, spec: spec, id: t.ID(spec), rec: st.Resources[r.Address()]}
+		if t.ClaimsPath {
+			c.Managed[it.id] = true
+		}
+		items = append(items, it)
+	}
+
+	byAddr := map[string]*item{}
+	for _, it := range items {
+		byAddr[it.res.Address()] = it
+	}
+	// Records that leave the config, by type and identity and by path: a
+	// desired resource that manages the same thing takes them over.
+	orphans := map[string]*state.Record{}
+	orphanPaths := map[string]*state.Record{}
+	for addr, rec := range st.Resources {
+		if _, ok := byAddr[addr]; ok {
+			continue
+		}
+		orphans[rec.Type+" "+rec.ID] = rec
+		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath {
+			orphanPaths[rec.ID] = rec
+		}
+	}
+	taken := map[*state.Record]bool{}
+
+	p := &Plan{Drift: []Drift{}, Changes: []Change{}}
+	for _, it := range items {
+		addr := it.res.Address()
+		if rec := orphans[it.res.Type+" "+it.id]; it.rec == nil && rec != nil {
+			it.rec, it.movedFrom, taken[rec] = rec, rec.Address, true
+		}
+		it.live, it.exists, err = it.typ.Read(c, it.spec)
+		if err != nil {
+			return nil, fmt.Errorf("%s: read: %w", addr, err)
+		}
+		it.desired, err = it.typ.Desired(c, it.spec)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", addr, err)
+		}
+		base := Change{Address: addr, Type: it.res.Type, ID: it.id}
+
+		switch {
+		case it.rec == nil:
+			ch := base
+			ch.Action, ch.Adopt = Create, it.exists
+			ch.Diff = diff(it.live, it.desired, nil)
+			it.change = &ch
+		case it.rec.ID != it.id:
+			if it.rec.Lifecycle.PreventDestroy {
+				return nil, fmt.Errorf("%s: replacing %s needs deleting it, and it has prevent_destroy", addr, it.rec.ID)
+			}
+			ch := base
+			ch.Action, ch.OldID, ch.Adopt = Replace, it.rec.ID, it.exists
+			ch.Diff = diff(it.live, it.desired, nil)
+			it.change = &ch
+		case !it.exists:
+			p.Drift = append(p.Drift, Drift{Address: addr, ID: it.id, Gone: true})
+			ch := base
+			ch.Action = Create
+			ch.Diff = diff(nil, it.desired, nil)
+			it.change, it.recreate = &ch, true
+		default:
+			lc := it.res.Lifecycle
+			if d := diff(it.rec.Observed, it.live, lc.Ignores); len(d) > 0 {
+				p.Drift = append(p.Drift, Drift{Address: addr, ID: it.id, Diff: d})
+			}
+			// An ignored attribute is still changed when the config changed
+			// it, i.e. when the desired value differs from the one recorded
+			// at the last apply.
+			ignoredUnlessConfigChanged := func(attr string) bool {
+				return lc.Ignores(attr) && reflect.DeepEqual(it.desired[attr], it.rec.Observed[attr])
+			}
+			if d := diff(it.live, it.desired, ignoredUnlessConfigChanged); len(d) > 0 {
+				ch := base
+				ch.Action, ch.Diff = Update, d
+				it.change = &ch
+			}
+		}
+
+		if it.movedFrom != "" {
+			if it.change == nil {
+				it.change = &Change{Address: addr, Type: it.res.Type, ID: it.id, Action: Move}
+			}
+			it.change.MovedFrom = it.movedFrom
+		}
+		// A path that another type managed until now: that resource goes
+		// first. What it leaves behind (nothing, a restored original, or a
+		// forgotten resource) is what this one adopts.
+		if rec := orphanPaths[it.id]; it.typ.ClaimsPath && rec != nil && !taken[rec] && it.change != nil &&
+			(it.change.Action == Create || it.change.Action == Replace) {
+			taken[rec] = true
+			it.deleteFirst = rec
+			it.change.Adopt = rec.Ownership == state.Adopted || rec.Lifecycle.OnRemove == graph.OnRemoveForget
+			if !it.change.Adopt {
+				it.change.Diff = diff(nil, it.desired, nil)
+			}
+		}
+	}
+
+	// Triggers fire when a resource they list is created, updated or
+	// replaced. A resource that is itself being created or replaced starts
+	// fresh and needs no trigger.
+	for _, it := range items {
+		if !it.typ.Triggerable() || len(it.res.Triggers) == 0 {
+			continue
+		}
+		var by []string
+		for _, src := range it.res.Triggers {
+			if byAddr[src].change != nil {
+				by = append(by, src)
+			}
+		}
+		if len(by) == 0 {
+			continue
+		}
+		switch {
+		case it.change == nil:
+			it.change = &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Trigger, TriggeredBy: by}
+		case it.change.Action == Update || it.change.Action == Move:
+			it.change.TriggeredBy = by
+		}
+	}
+	actions := map[string]Action{}
+	removal := func(rec *state.Record) (Action, error) {
+		a := Delete
+		if rec.Lifecycle.OnRemove == graph.OnRemoveForget {
+			a = Forget
+		}
+		// Replacing a resource with prevent_destroy was refused above.
+		if a == Delete && rec.Lifecycle.PreventDestroy {
+			return "", fmt.Errorf("%s: removed from config, but it has prevent_destroy", rec.Address)
+		}
+		actions[recKey(rec)] = a
+		return a, nil
+	}
+	for _, it := range items {
+		if rec := it.deleteFirst; rec != nil {
+			a, err := removal(rec)
+			if err != nil {
+				return nil, err
+			}
+			p.Changes = append(p.Changes, Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: a})
+		}
+		if it.change != nil {
+			p.Changes = append(p.Changes, *it.change)
+		}
+	}
+
+	// Deletes: records no longer in the graph, records replaced in this
+	// plan, and records deposed by an earlier, interrupted run.
+	var gone []*state.Record
+	for addr, rec := range st.Resources {
+		if taken[rec] {
+			continue
+		}
+		it, ok := byAddr[addr]
+		if !ok || (it.change != nil && it.change.Action == Replace) {
+			gone = append(gone, rec)
+		}
+	}
+	gone = append(gone, st.Deposed...)
+	gone = deleteOrder(gone)
+	for _, rec := range gone {
+		a, err := removal(rec)
+		if err != nil {
+			return nil, err
+		}
+		if it, ok := byAddr[rec.Address]; ok && it.rec == rec {
+			continue // the replace change already announces this delete
+		}
+		p.Changes = append(p.Changes, Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: a})
+	}
+
+	return &planned{plan: p, items: items, deletes: gone, actions: actions, deleted: map[*state.Record]bool{}}, nil
+}
+
+// recKey identifies a record among current and deposed ones.
+func recKey(r *state.Record) string { return r.Address + " " + r.ID }
+
+// deleteOrder sorts records so that each comes before the records it
+// depends on: dependents are removed first.
+func deleteOrder(recs []*state.Record) []*state.Record {
+	sort.Slice(recs, func(i, j int) bool { return recs[i].Address < recs[j].Address })
+	byAddr := map[string][]*state.Record{}
+	for _, r := range recs {
+		byAddr[r.Address] = append(byAddr[r.Address], r)
+	}
+	done := map[*state.Record]bool{}
+	var out []*state.Record
+	var visit func(r *state.Record)
+	visit = func(r *state.Record) {
+		if done[r] {
+			return
+		}
+		done[r] = true
+		// Everything that depends on r must be deleted before r.
+		for _, other := range recs {
+			for _, d := range other.DependsOn {
+				if d == r.Address {
+					visit(other)
+				}
+			}
+		}
+		out = append(out, r)
+	}
+	for _, r := range recs {
+		visit(r)
+	}
+	return out
+}
+
+// diff lists attributes whose values differ between from and to, skipping
+// those skip reports true for.
+func diff(from, to map[string]any, skip func(string) bool) []FieldDiff {
+	keys := map[string]bool{}
+	for k := range from {
+		keys[k] = true
+	}
+	for k := range to {
+		keys[k] = true
+	}
+	names := make([]string, 0, len(keys))
+	for k := range keys {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	var out []FieldDiff
+	for _, k := range names {
+		if skip != nil && skip(k) {
+			continue
+		}
+		if !reflect.DeepEqual(from[k], to[k]) {
+			out = append(out, FieldDiff{Attr: k, Old: from[k], New: to[k]})
+		}
+	}
+	return out
+}
+
+// samePlan reports whether two plans describe the same changes.
+func samePlan(a, b *Plan) bool {
+	ra, _ := json.Marshal(a)
+	rb, _ := json.Marshal(b)
+	return string(ra) == string(rb)
+}

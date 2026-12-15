@@ -1,0 +1,121 @@
+# tend
+
+Declarative, stateful configuration for Linux hosts. Like Terraform, tend
+keeps state: a resource removed from the config is removed from the host.
+Unlike Terraform, it manages what is inside a host — files, packages,
+services — and runs on the host itself.
+
+```sh
+tend plan  -c config/ --host dev@my-server     # what would change, and what was changed by hand
+tend apply -c config/ --host dev@my-server     # plan, ask, apply
+```
+
+## Configs
+
+A config is one or more directories of `*.hcl` files. `-c` can be repeated to
+layer directories (a shared base, then per-person files) into one graph.
+
+```hcl
+variable "domain" {}
+
+file "caddyfile" {
+  path    = "/etc/caddy/Caddyfile"
+  content = templatefile("Caddyfile.tmpl", { domain = var.domain })
+}
+
+systemd_service "caddy" {
+  name     = "caddy"
+  triggers = [file.caddyfile]   # restart when the Caddyfile changes
+}
+
+exec "bun" {
+  command      = "curl -fsSL https://bun.sh/install | bash"
+  creates      = "~/.bun/bin/bun"
+  user         = host.user
+  irreversible = true
+}
+
+directory "data" {
+  path = "/srv/data"
+  lifecycle {
+    on_remove = "forget"   # never delete data
+  }
+}
+```
+
+- Expressions can use `var.<name>`, `host.<fact>` (`tend facts` lists them) and
+  `<type>.<name>.<attribute>`; a reference also orders the two resources.
+- Meta-arguments on every resource: `when` (include it only if true),
+  `depends_on`, `triggers`, and a `lifecycle` block with `prevent_destroy`,
+  `on_remove` (`"delete"` or `"forget"`) and `ignore_changes`.
+- Functions: `file`, `templatefile` (HCL template syntax), `env`, and a fixed
+  set of string and collection functions. Configs cannot define functions.
+- `tend schema` prints every resource type and attribute as JSON.
+
+## How it works
+
+The controller (your machine, CI, or the portal) evaluates the config into a
+JSON graph, using facts it first collects from the host. It copies its own
+binary to the host and runs it there as an agent, as root (via `sudo`, with
+the password in `TEND_SUDO_PASSWORD` when one is needed). The agent locks the
+host, reads the state in `/var/lib/tend`, refreshes every resource, plans, and
+applies, saving state after every resource.
+
+State records whether tend **created** each resource or **adopted** one that
+was already there. Removing a created resource deletes it; removing an adopted
+one restores the original (tend keeps a backup). Renaming a resource in the
+config moves its record without touching the host.
+
+Changes made by hand to managed resources are shown as "changed outside tend"
+and overwritten by the next apply, except attributes listed in
+`ignore_changes`.
+
+## Layout
+
+```
+pkg/graph      the desired-state graph: the contract between configs and the engine
+pkg/state      state file, lock, ownership records
+pkg/resource   the contract resource types implement
+pkg/resources  built-in types: file, directory, symlink, apt_package, exec, systemd_service
+pkg/engine     plan and apply on the host it runs on
+pkg/config     HCL loader: directories of *.hcl -> graph
+pkg/facts      host facts
+pkg/target     local, SSH and Docker targets; the remote side of a run
+pkg/agent      the host side of a remote run (`tend agent`)
+cmd/tend       the CLI: flags and rendering only
+e2e/           end-to-end tests on real Ubuntu
+scripts/       sandbox droplets for testing
+```
+
+The SDK is the product: everything the CLI does is a call into `pkg/`.
+
+## Building
+
+```sh
+CGO_ENABLED=0 go build -o bin/tend ./cmd/tend
+```
+
+Build static (`CGO_ENABLED=0`): the same binary is copied to hosts as the
+agent. To manage a host of another architecture, build for it and pass
+`--agent-binary linux/arm64=./tend-arm64`.
+
+## Testing
+
+```sh
+go test ./pkg/...                      # unit tests
+TEND_E2E=1 go test ./e2e/              # Ubuntu 24.04 containers (needs Docker)
+tend test -c examples/basic            # a config: apply in a container, then require an empty plan
+```
+
+Containers do not run systemd. Tests that need it run on a sandbox droplet:
+
+```sh
+scripts/sandbox up tend-dev-1          # prints the address; a "dev" user with password sudo
+TEND_E2E=1 TEND_E2E_SSH=dev@<address> \
+  TEND_E2E_SSH_OPTIONS="-i $HOME/.ssh/tend-sandbox -o UserKnownHostsFile=$HOME/.config/tend-sandbox/known_hosts" \
+  TEND_E2E_SUDO_PASSWORD=$(cat ~/.config/tend-sandbox/password) \
+  go test ./e2e/
+scripts/sandbox down tend-dev-1
+```
+
+Lint: `gofmt -l . && go vet ./...`.

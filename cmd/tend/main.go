@@ -1,0 +1,147 @@
+// Command tend is the CLI around the tend SDK: every command is one SDK call
+// plus rendering.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/spf13/cobra"
+	"golang.org/x/term"
+
+	"github.com/pimlicolabs/tend/pkg/config"
+	"github.com/pimlicolabs/tend/pkg/facts"
+	"github.com/pimlicolabs/tend/pkg/graph"
+	"github.com/pimlicolabs/tend/pkg/resources"
+	"github.com/pimlicolabs/tend/pkg/target"
+)
+
+// exitError ends the program with a status code after its message.
+type exitError struct {
+	code int
+	msg  string
+}
+
+func (e *exitError) Error() string { return e.msg }
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	err := rootCmd().ExecuteContext(ctx)
+	if err == nil {
+		return
+	}
+	var ee *exitError
+	if errors.As(err, &ee) {
+		if ee.msg != "" {
+			fmt.Fprintln(os.Stderr, "Error:", ee.msg)
+		}
+		os.Exit(ee.code)
+	}
+	fmt.Fprintln(os.Stderr, "Error:", err)
+	os.Exit(1)
+}
+
+// flags shared by the commands that load a config or reach a host.
+type flags struct {
+	dirs      []string
+	vars      []string
+	host      string
+	sshOpts   []string
+	container string
+	stateDir  string
+	agentBins []string
+}
+
+func (f *flags) addConfig(cmd *cobra.Command) {
+	cmd.Flags().StringArrayVarP(&f.dirs, "config", "c", []string{"."}, "config directory; repeat to layer directories into one graph")
+	cmd.Flags().StringArrayVar(&f.vars, "var", nil, "set a variable: --var name=value")
+}
+
+func (f *flags) addTarget(cmd *cobra.Command) {
+	cmd.Flags().StringVar(&f.host, "host", "", "manage a host over SSH (an ssh destination: host, user@host or a config alias)")
+	cmd.Flags().StringArrayVar(&f.sshOpts, "ssh-option", nil, "extra ssh argument, such as --ssh-option=-p --ssh-option=2222")
+	cmd.Flags().StringVar(&f.container, "container", "", "manage a running Docker container")
+	cmd.Flags().StringVar(&f.stateDir, "state-dir", "", "state directory for a local run (default /var/lib/tend)")
+	cmd.Flags().StringArrayVar(&f.agentBins, "agent-binary", nil, "tend binary for a host platform: --agent-binary linux/arm64=./tend-arm64")
+}
+
+func (f *flags) varMap() (map[string]string, error) {
+	m := map[string]string{}
+	for _, v := range f.vars {
+		k, val, ok := strings.Cut(v, "=")
+		if !ok {
+			return nil, fmt.Errorf("--var %q: expected name=value", v)
+		}
+		m[k] = val
+	}
+	return m, nil
+}
+
+// target builds the target the flags name. Over SSH, a login user that is
+// not root uses sudo with the password in TEND_SUDO_PASSWORD, or without a
+// password when it is unset.
+func (f *flags) target() (target.Target, error) {
+	bins := map[string]string{}
+	for _, b := range f.agentBins {
+		k, v, ok := strings.Cut(b, "=")
+		if !ok {
+			return nil, fmt.Errorf("--agent-binary %q: expected os/arch=path", b)
+		}
+		bins[k] = v
+	}
+	switch {
+	case f.host != "" && f.container != "":
+		return nil, errors.New("--host and --container cannot be used together")
+	case f.host != "":
+		return &target.Remote{
+			Transport:    &target.SSH{Destination: f.host, Options: f.sshOpts},
+			Binary:       target.SelfBinary(bins),
+			SudoPassword: os.Getenv("TEND_SUDO_PASSWORD"),
+		}, nil
+	case f.container != "":
+		return &target.Remote{Transport: &target.Docker{Container: f.container}, Binary: target.SelfBinary(bins)}, nil
+	}
+	return &target.Local{StateDir: f.stateDir}, nil
+}
+
+// load evaluates the config; nil facts only checks it.
+func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
+	vars, err := f.varMap()
+	if err != nil {
+		return nil, err
+	}
+	res, diags := config.Load(config.Options{Dirs: f.dirs, Vars: vars, Facts: fs, Registry: resources.Registry()})
+	if len(diags) > 0 {
+		files := map[string]*hcl.File{}
+		if res != nil {
+			files = res.Files
+		}
+		width, _, err := term.GetSize(int(os.Stderr.Fd()))
+		if err != nil || width <= 0 {
+			width = 100
+		}
+		w := hcl.NewDiagnosticTextWriter(os.Stderr, files, uint(width), term.IsTerminal(int(os.Stderr.Fd())))
+		w.WriteDiagnostics(diags)
+	}
+	if diags.HasErrors() {
+		return nil, &exitError{code: 1, msg: "the config has errors"}
+	}
+	return res.Graph, nil
+}
+
+func rootCmd() *cobra.Command {
+	root := &cobra.Command{
+		Use:           "tend",
+		Short:         "Declarative, stateful configuration for Linux hosts",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+	}
+	root.AddCommand(planCmd(), applyCmd(), validateCmd(), fmtCmd(), schemaCmd(), factsCmd(), testCmd(), agentCmd())
+	return root
+}

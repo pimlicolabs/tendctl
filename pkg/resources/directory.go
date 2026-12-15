@@ -1,0 +1,145 @@
+package resources
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/pimlicolabs/tend/pkg/resource"
+	"github.com/pimlicolabs/tend/pkg/state"
+)
+
+// DirectorySpec is a directory.
+type DirectorySpec struct {
+	Path           string `hcl:"path" json:"path" doc:"Absolute path of the directory. Missing parents are created, and are left in place when the directory is removed."`
+	Mode           string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0755\"."`
+	Owner          string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
+	Group          string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
+	PurgeUnmanaged bool   `hcl:"purge_unmanaged,optional" json:"purge_unmanaged,omitempty" doc:"Delete every entry in the directory that no file, directory or symlink resource manages."`
+}
+
+func (s *DirectorySpec) Normalize() error {
+	if err := checkPath(s.Path); err != nil {
+		return err
+	}
+	m := s.meta()
+	if err := checkMeta(&m, "0755"); err != nil {
+		return err
+	}
+	s.Mode, s.Owner, s.Group = m.Mode, m.Owner, m.Group
+	return nil
+}
+
+func (s *DirectorySpec) meta() meta { return meta{Mode: s.Mode, Owner: s.Owner, Group: s.Group} }
+
+type dirObserved struct {
+	meta
+	// Unmanaged lists entries a purging directory will delete.
+	Unmanaged []string `json:"unmanaged,omitempty"`
+}
+
+type dirData struct {
+	Original *meta `json:"original,omitempty"`
+}
+
+type dirImpl struct{}
+
+// Directory manages a directory.
+var Directory = resource.Define[DirectorySpec, dirObserved, dirData]("directory",
+	"A directory. Removing a directory tend created deletes it with everything in it; use lifecycle { on_remove = \"forget\" } for directories that hold data. Removing an adopted directory restores its original permissions and ownership.",
+	true, dirImpl{})
+
+func (dirImpl) ID(s *DirectorySpec) string { return s.Path }
+
+func (dirImpl) Read(c *resource.Ctx, s *DirectorySpec) (dirObserved, bool, error) {
+	fi, err := lstat(s.Path)
+	if err != nil || fi == nil {
+		return dirObserved{}, false, err
+	}
+	if !fi.IsDir() {
+		return dirObserved{}, false, fmt.Errorf("%s exists but is not a directory", s.Path)
+	}
+	o := dirObserved{meta: statMeta(fi)}
+	if s.PurgeUnmanaged {
+		if o.Unmanaged, err = unmanaged(c, s.Path); err != nil {
+			return dirObserved{}, false, err
+		}
+	}
+	return o, true, nil
+}
+
+// unmanaged lists the entries of dir that no resource manages, either
+// directly or by managing something inside them.
+func unmanaged(c *resource.Ctx, dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		managed := c.Managed[p]
+		for m := range c.Managed {
+			if strings.HasPrefix(m, p+"/") {
+				managed = true
+				break
+			}
+		}
+		if !managed {
+			out = append(out, e.Name())
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (dirImpl) Desired(c *resource.Ctx, s *DirectorySpec) dirObserved {
+	return dirObserved{meta: s.meta()}
+}
+
+func (dirImpl) Create(c *resource.Ctx, s *DirectorySpec, existing *dirObserved) (dirData, error) {
+	var d dirData
+	if existing != nil {
+		m := existing.meta
+		d.Original = &m
+	} else if err := os.MkdirAll(s.Path, 0o700); err != nil {
+		return d, err
+	}
+	return d, convergeDir(c, s)
+}
+
+func (dirImpl) Update(c *resource.Ctx, s *DirectorySpec, _ dirObserved, _ dirData) error {
+	return convergeDir(c, s)
+}
+
+func convergeDir(c *resource.Ctx, s *DirectorySpec) error {
+	if err := applyMeta(s.Path, s.meta()); err != nil {
+		return err
+	}
+	if !s.PurgeUnmanaged {
+		return nil
+	}
+	names, err := unmanaged(c, s.Path)
+	if err != nil {
+		return err
+	}
+	for _, n := range names {
+		c.Logf("purge %s", filepath.Join(s.Path, n))
+		if err := os.RemoveAll(filepath.Join(s.Path, n)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, own state.Ownership, d dirData) error {
+	if own == state.Adopted {
+		if _, err := os.Stat(s.Path); os.IsNotExist(err) {
+			return nil
+		}
+		return applyMeta(s.Path, *d.Original)
+	}
+	return os.RemoveAll(s.Path)
+}

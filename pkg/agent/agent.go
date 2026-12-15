@@ -1,0 +1,91 @@
+// Package agent is the host side of a remote run. The controller copies the
+// tend binary to the host and runs `tend agent <command>`; the agent runs the
+// engine locally and answers with JSON lines on stdout.
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+
+	"github.com/pimlicolabs/tend/pkg/engine"
+	"github.com/pimlicolabs/tend/pkg/facts"
+	"github.com/pimlicolabs/tend/pkg/graph"
+	"github.com/pimlicolabs/tend/pkg/resources"
+	"github.com/pimlicolabs/tend/pkg/state"
+)
+
+// Input is what the controller sends for plan and apply.
+type Input struct {
+	Graph *graph.Graph `json:"graph"`
+	// Approved is the plan the person approved; apply refuses to run a
+	// different one.
+	Approved *engine.Plan `json:"approved,omitempty"`
+}
+
+// Message is one line of agent output. Exactly one field is set; the last
+// line carries Plan, Facts or Error.
+type Message struct {
+	Event *engine.Event `json:"event,omitempty"`
+	Plan  *engine.Plan  `json:"plan,omitempty"`
+	Facts *facts.Facts  `json:"facts,omitempty"`
+	Error string        `json:"error,omitempty"`
+	// PlanChanged is set with Error when the approved plan no longer matches.
+	PlanChanged bool `json:"plan_changed,omitempty"`
+}
+
+// Facts writes the host's facts.
+func Facts(w io.Writer) error {
+	f, err := facts.Gather()
+	if err != nil {
+		return send(w, Message{Error: err.Error()})
+	}
+	return send(w, Message{Facts: &f})
+}
+
+// Run executes "plan" or "apply" with the input file at inputPath, which it
+// deletes once read.
+func Run(ctx context.Context, command, inputPath string, w io.Writer) error {
+	raw, err := os.ReadFile(inputPath)
+	os.Remove(inputPath)
+	if err != nil {
+		return send(w, Message{Error: fmt.Sprintf("read input: %v", err)})
+	}
+	var in Input
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return send(w, Message{Error: fmt.Sprintf("parse input: %v", err)})
+	}
+	if in.Graph == nil {
+		return send(w, Message{Error: "input has no graph"})
+	}
+	e := &engine.Engine{
+		Registry: resources.Registry(),
+		Store:    state.Store{Dir: state.DefaultDir},
+		OnEvent:  func(ev engine.Event) { send(w, Message{Event: &ev}) },
+	}
+	var p *engine.Plan
+	switch command {
+	case "plan":
+		p, err = e.Plan(ctx, in.Graph)
+	case "apply":
+		p, err = e.Apply(ctx, in.Graph, in.Approved)
+	default:
+		return fmt.Errorf("unknown agent command %q", command)
+	}
+	if err != nil {
+		return send(w, Message{Error: err.Error(), PlanChanged: errors.Is(err, engine.ErrPlanChanged)})
+	}
+	return send(w, Message{Plan: p})
+}
+
+func send(w io.Writer, m Message) error {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(raw, '\n'))
+	return err
+}

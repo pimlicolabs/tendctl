@@ -1,0 +1,96 @@
+package resource
+
+import (
+	"fmt"
+	"reflect"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/gocty"
+)
+
+// Field is one attribute of a spec struct, read from its tags:
+//
+//	Path string `hcl:"path" json:"path" doc:"Absolute path."`
+//	Mode string `hcl:"mode,optional" json:"mode,omitempty" doc:"..."`
+type Field struct {
+	Name     string
+	Index    int
+	Required bool
+	Doc      string
+	Type     cty.Type
+}
+
+// MetaArguments are the attribute and block names every resource block
+// takes in configs. Spec attributes cannot use them.
+var MetaArguments = []string{"depends_on", "triggers", "when", "lifecycle"}
+
+// Fields lists the attributes of a spec struct type.
+func Fields(spec reflect.Type) []Field {
+	var out []Field
+	for i := range spec.NumField() {
+		f := spec.Field(i)
+		tag := f.Tag.Get("hcl")
+		if tag == "" {
+			continue
+		}
+		name, opt, _ := strings.Cut(tag, ",")
+		if slices.Contains(MetaArguments, name) {
+			panic(fmt.Sprintf("spec %s field %s: %q is a meta-argument name", spec.Name(), f.Name, name))
+		}
+		ty, err := gocty.ImpliedType(reflect.Zero(f.Type).Interface())
+		if err != nil {
+			panic(fmt.Sprintf("spec %s field %s: %v", spec.Name(), f.Name, err))
+		}
+		out = append(out, Field{
+			Name:     name,
+			Index:    i,
+			Required: opt != "optional",
+			Doc:      f.Tag.Get("doc"),
+			Type:     ty,
+		})
+	}
+	return out
+}
+
+// Attribute describes one spec attribute for agents and documentation.
+type Attribute struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Required bool   `json:"required"`
+	Doc      string `json:"doc"`
+}
+
+// TypeSchema describes a resource type for agents and documentation.
+type TypeSchema struct {
+	Name        string      `json:"name"`
+	Doc         string      `json:"doc"`
+	Attributes  []Attribute `json:"attributes"`
+	Triggerable bool        `json:"triggerable"`
+}
+
+// Schema describes the type.
+func (t *Type) Schema() TypeSchema {
+	s := TypeSchema{Name: t.Name, Doc: t.Doc, Triggerable: t.triggered}
+	for _, f := range Fields(t.SpecType) {
+		s.Attributes = append(s.Attributes, Attribute{
+			Name:     f.Name,
+			Type:     f.Type.FriendlyName(),
+			Required: f.Required,
+			Doc:      f.Doc,
+		})
+	}
+	return s
+}
+
+// Schemas describes every type in the registry, sorted by name.
+func (r Registry) Schemas() []TypeSchema {
+	out := make([]TypeSchema, 0, len(r))
+	for _, t := range r {
+		out = append(out, t.Schema())
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}

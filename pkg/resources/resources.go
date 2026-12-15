@@ -1,0 +1,9 @@
+// Package resources implements tend's built-in resource types.
+package resources
+
+import "github.com/pimlicolabs/tend/pkg/resource"
+
+// Registry returns every built-in resource type.
+func Registry() resource.Registry {
+	return resource.NewRegistry(File, Directory, Symlink, AptPackage, Exec, SystemdService)
+}

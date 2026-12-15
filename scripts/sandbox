@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Sandbox droplets for testing tend on real Ubuntu hosts.
+#
+#   scripts/sandbox up <name>     create a droplet (or reuse it) and wait until it is ready
+#   scripts/sandbox ip <name>     print its address
+#   scripts/sandbox down <name>   destroy it
+#   scripts/sandbox list          list sandbox droplets
+#   scripts/sandbox down-all      destroy every sandbox droplet
+#
+# Every droplet is tagged tend-sandbox; this script only touches droplets
+# with that tag. Each one has a "dev" user whose sudo asks for a password,
+# like real dev environments: the password is in $SANDBOX_DIR/password.
+#
+# Needs DIGITALOCEAN_TOKEN, or a token in ~/.config/do-sandbox-token.
+set -euo pipefail
+
+TAG=tend-sandbox
+REGION=${SANDBOX_REGION:-fra1}
+SIZE=${SANDBOX_SIZE:-s-2vcpu-4gb}
+IMAGE=${SANDBOX_IMAGE:-ubuntu-24-04-x64}
+SANDBOX_DIR=${SANDBOX_DIR:-$HOME/.config/tend-sandbox}
+KEY=${SANDBOX_KEY:-$HOME/.ssh/tend-sandbox}
+MAX_DROPLETS=10
+
+TOKEN=${DIGITALOCEAN_TOKEN:-$(cat "$HOME/.config/do-sandbox-token")}
+API=https://api.digitalocean.com/v2
+
+api() { # method path [json]
+  curl -sS --fail-with-body -X "$1" -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" "$API$2" ${3:+-d "$3"}
+}
+
+json() { python3 -c "import sys, json; d = json.load(sys.stdin); $1"; }
+
+droplet_id() { # name
+  api GET "/droplets?tag_name=$TAG&per_page=200" |
+    json "print(next((str(x['id']) for x in d['droplets'] if x['name'] == '$1'), ''))"
+}
+
+droplet_ip() { # id
+  api GET "/droplets/$1" |
+    json "print(next((n['ip_address'] for n in d['droplet']['networks']['v4'] if n['type'] == 'public'), ''))"
+}
+
+ensure_key() {
+  [[ -f $KEY ]] || ssh-keygen -q -t ed25519 -N '' -C "$TAG" -f "$KEY"
+  local fp
+  fp=$(ssh-keygen -E md5 -lf "$KEY.pub" | awk '{print $2}' | sed 's/^MD5://')
+  if ! api GET "/account/keys/$fp" >/dev/null 2>&1; then
+    api POST /account/keys "$(python3 -c 'import json,sys; print(json.dumps({"name": "tend-sandbox", "public_key": open(sys.argv[1]).read().strip()}))' "$KEY.pub")" >/dev/null
+  fi
+  echo "$fp"
+}
+
+ensure_password() {
+  mkdir -p "$SANDBOX_DIR"
+  chmod 700 "$SANDBOX_DIR"
+  [[ -f $SANDBOX_DIR/password ]] || (umask 077 && openssl rand -hex 16 >"$SANDBOX_DIR/password")
+}
+
+ssh_dev() { # ip command...
+  local ip=$1
+  shift
+  ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+    -o UserKnownHostsFile="$SANDBOX_DIR/known_hosts" -o ConnectTimeout=10 "dev@$ip" "$@"
+}
+
+up() {
+  local name=$1 id ip
+  id=$(droplet_id "$name")
+  if [[ -z $id ]]; then
+    local count
+    count=$(api GET "/droplets?tag_name=$TAG&per_page=200" | json "print(len(d['droplets']))")
+    if ((count >= MAX_DROPLETS)); then
+      echo "already $count sandbox droplets; the limit is $MAX_DROPLETS" >&2
+      exit 1
+    fi
+    local fp hash user_data
+    fp=$(ensure_key)
+    ensure_password
+    hash=$(openssl passwd -6 "$(cat "$SANDBOX_DIR/password")")
+    user_data="#cloud-config
+users:
+  - name: dev
+    shell: /bin/bash
+    groups: [sudo]
+    lock_passwd: false
+    passwd: '$hash'
+    ssh_authorized_keys:
+      - $(cat "$KEY.pub")
+"
+    id=$(api POST /droplets "$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "region": sys.argv[2], "size": sys.argv[3], "image": sys.argv[4], "ssh_keys": [sys.argv[5]], "tags": [sys.argv[6]], "user_data": sys.argv[7]}))' \
+      "$name" "$REGION" "$SIZE" "$IMAGE" "$fp" "$TAG" "$user_data")" | json "print(d['droplet']['id'])")
+    echo "created droplet $name ($id)" >&2
+  fi
+  for _ in $(seq 60); do
+    ip=$(droplet_ip "$id")
+    [[ -n $ip ]] && break
+    sleep 5
+  done
+  [[ -n $ip ]] || { echo "droplet $name has no address" >&2; exit 1; }
+  for _ in $(seq 60); do
+    ssh_dev "$ip" true 2>/dev/null && break
+    sleep 5
+  done
+  ssh_dev "$ip" cloud-init status --wait >/dev/null
+  echo "$ip"
+}
+
+case ${1:-} in
+up) up "${2:?name}" ;;
+ip) droplet_ip "$(droplet_id "${2:?name}")" ;;
+down)
+  id=$(droplet_id "${2:?name}")
+  [[ -n $id ]] && api DELETE "/droplets/$id" >/dev/null && echo "destroyed $2"
+  ;;
+down-all) api DELETE "/droplets?tag_name=$TAG" >/dev/null && echo "destroyed every $TAG droplet" ;;
+list) api GET "/droplets?tag_name=$TAG&per_page=200" | json "[print(x['name'], x['status'], next((n['ip_address'] for n in x['networks']['v4'] if n['type'] == 'public'), '')) for x in d['droplets']]" ;;
+*)
+  sed -n '2,15p' "$0"
+  exit 1
+  ;;
+esac

@@ -1,0 +1,253 @@
+// Package resource defines the contract every resource type implements, and
+// the type-erased form the engine works with.
+package resource
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"strings"
+
+	"github.com/pimlicolabs/tend/pkg/state"
+)
+
+// Ctx is passed to every resource operation.
+type Ctx struct {
+	context.Context
+	// BackupDir is where resources keep copies of what they adopt.
+	BackupDir string
+	// Managed holds every path that a path-claiming resource (file,
+	// directory, symlink) in the graph manages. A directory that purges
+	// unmanaged entries keeps these.
+	Managed map[string]bool
+	// Log reports progress to the person running tend.
+	Log  func(msg string)
+	once map[string]error
+}
+
+// Once runs fn the first time key is seen in this run and returns its
+// result every time after, for work such as refreshing the apt cache.
+func (c *Ctx) Once(key string, fn func() error) error {
+	if c.once == nil {
+		c.once = map[string]error{}
+	}
+	if err, ok := c.once[key]; ok {
+		return err
+	}
+	err := fn()
+	c.once[key] = err
+	return err
+}
+
+// Logf reports progress.
+func (c *Ctx) Logf(format string, args ...any) {
+	if c.Log != nil {
+		c.Log(fmt.Sprintf(format, args...))
+	}
+}
+
+// Impl is what a resource type implements. S is its spec (what the config
+// says), O what it observes on the host, D the undo data it keeps in state.
+//
+// The engine compares Read with Desired to decide whether to update, and
+// Read with the observation recorded at the last apply to detect manual
+// changes, so O must contain exactly the attributes the resource manages.
+type Impl[S, O, D any] interface {
+	// ID is the resource's identity on the host, such as a path or a unit
+	// name. A changed ID means the resource is replaced.
+	ID(s *S) string
+	// Read observes the live resource; exists is false when it is absent.
+	Read(c *Ctx, s *S) (o O, exists bool, err error)
+	// Desired is what Read returns once the resource has converged.
+	Desired(c *Ctx, s *S) O
+	// Create makes the resource exist as specified. existing is what was
+	// there before, or nil; when it is not nil the resource is adopted and
+	// the returned data must be enough for Delete to restore it.
+	Create(c *Ctx, s *S, existing *O) (D, error)
+	// Update converges an existing resource to its spec.
+	Update(c *Ctx, s *S, current O, data D) error
+	// Delete undoes the resource: removes it if it was created, restores the
+	// original if it was adopted. It works from state alone: s is the spec
+	// as of the last apply.
+	Delete(c *Ctx, s *S, own state.Ownership, data D) error
+}
+
+// Triggered is implemented by resource types that react when a resource
+// listed in their triggers changes, such as restarting a service.
+type Triggered[S any] interface {
+	Trigger(c *Ctx, s *S) error
+}
+
+// Normalizer is implemented by specs that set defaults and check themselves
+// after decoding.
+type Normalizer interface {
+	Normalize() error
+}
+
+// Type is a resource type in the form the engine uses.
+type Type struct {
+	Name string
+	Doc  string
+	// ClaimsPath is true for types whose ID is a filesystem path that they
+	// manage (file, directory, symlink).
+	ClaimsPath bool
+	// SpecType is the spec struct; its fields carry hcl and doc tags.
+	SpecType reflect.Type
+
+	decode    func(raw json.RawMessage) (any, error)
+	id        func(spec any) string
+	read      func(c *Ctx, spec any) (map[string]any, bool, error)
+	desired   func(c *Ctx, spec any) (map[string]any, error)
+	create    func(c *Ctx, spec any) (json.RawMessage, state.Ownership, error)
+	update    func(c *Ctx, spec any, data json.RawMessage) error
+	delete    func(c *Ctx, rec *state.Record) error
+	trigger   func(c *Ctx, spec any) error
+	triggered bool
+}
+
+// Define wraps an implementation into a Type.
+func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) *Type {
+	Fields(reflect.TypeFor[S]()) // panics on a spec that shadows a meta-argument
+	t := &Type{
+		Name:       name,
+		Doc:        doc,
+		ClaimsPath: claimsPath,
+		SpecType:   reflect.TypeFor[S](),
+	}
+	t.decode = func(raw json.RawMessage) (any, error) {
+		s := new(S)
+		dec := json.NewDecoder(strings.NewReader(string(raw)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(s); err != nil {
+			return nil, fmt.Errorf("decode %s spec: %w", name, err)
+		}
+		if n, ok := any(s).(Normalizer); ok {
+			if err := n.Normalize(); err != nil {
+				return nil, err
+			}
+		}
+		return s, nil
+	}
+	t.id = func(spec any) string { return impl.ID(spec.(*S)) }
+	t.read = func(c *Ctx, spec any) (map[string]any, bool, error) {
+		o, ok, err := impl.Read(c, spec.(*S))
+		if err != nil || !ok {
+			return nil, ok, err
+		}
+		m, err := toMap(o)
+		return m, true, err
+	}
+	t.desired = func(c *Ctx, spec any) (map[string]any, error) {
+		return toMap(impl.Desired(c, spec.(*S)))
+	}
+	t.create = func(c *Ctx, spec any) (json.RawMessage, state.Ownership, error) {
+		s := spec.(*S)
+		o, exists, err := impl.Read(c, s)
+		if err != nil {
+			return nil, "", err
+		}
+		var existing *O
+		own := state.Owned
+		if exists {
+			existing, own = &o, state.Adopted
+		}
+		d, err := impl.Create(c, s, existing)
+		if err != nil {
+			return nil, "", err
+		}
+		raw, err := json.Marshal(d)
+		return raw, own, err
+	}
+	t.update = func(c *Ctx, spec any, data json.RawMessage) error {
+		s := spec.(*S)
+		o, exists, err := impl.Read(c, s)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%s %s disappeared during apply", name, impl.ID(s))
+		}
+		var d D
+		if len(data) > 0 {
+			if err := json.Unmarshal(data, &d); err != nil {
+				return fmt.Errorf("decode %s state data: %w", name, err)
+			}
+		}
+		return impl.Update(c, s, o, d)
+	}
+	t.delete = func(c *Ctx, rec *state.Record) error {
+		spec, err := t.decode(rec.Spec)
+		if err != nil {
+			return err
+		}
+		var d D
+		if len(rec.Data) > 0 {
+			if err := json.Unmarshal(rec.Data, &d); err != nil {
+				return fmt.Errorf("decode %s state data: %w", name, err)
+			}
+		}
+		return impl.Delete(c, spec.(*S), rec.Ownership, d)
+	}
+	if tr, ok := impl.(Triggered[S]); ok {
+		t.triggered = true
+		t.trigger = func(c *Ctx, spec any) error { return tr.Trigger(c, spec.(*S)) }
+	}
+	return t
+}
+
+// Decode parses and normalizes a spec.
+func (t *Type) Decode(raw json.RawMessage) (any, error) { return t.decode(raw) }
+
+// ID returns the identity of a decoded spec.
+func (t *Type) ID(spec any) string { return t.id(spec) }
+
+// Read observes the live resource.
+func (t *Type) Read(c *Ctx, spec any) (map[string]any, bool, error) { return t.read(c, spec) }
+
+// Desired returns the observation a converged resource has.
+func (t *Type) Desired(c *Ctx, spec any) (map[string]any, error) { return t.desired(c, spec) }
+
+// Create makes the resource exist; it returns undo data and whether the
+// resource was created or adopted.
+func (t *Type) Create(c *Ctx, spec any) (json.RawMessage, state.Ownership, error) {
+	return t.create(c, spec)
+}
+
+// Update converges an existing resource.
+func (t *Type) Update(c *Ctx, spec any, data json.RawMessage) error { return t.update(c, spec, data) }
+
+// Delete undoes a resource from its state record.
+func (t *Type) Delete(c *Ctx, rec *state.Record) error { return t.delete(c, rec) }
+
+// Triggerable reports whether the type reacts to triggers.
+func (t *Type) Triggerable() bool { return t.triggered }
+
+// Trigger runs the type's trigger action.
+func (t *Type) Trigger(c *Ctx, spec any) error { return t.trigger(c, spec) }
+
+// toMap turns an observation into the generic form stored in state, so a
+// fresh observation and a stored one compare equal when they are equal.
+func toMap(v any) (map[string]any, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// Registry holds the resource types tend knows, by name.
+type Registry map[string]*Type
+
+// NewRegistry builds a registry from types.
+func NewRegistry(types ...*Type) Registry {
+	r := make(Registry, len(types))
+	for _, t := range types {
+		r[t.Name] = t
+	}
+	return r
+}
