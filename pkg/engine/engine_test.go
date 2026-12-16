@@ -314,6 +314,10 @@ func TestApprovedPlanMustMatch(t *testing.T) {
 	if !errors.Is(err, ErrPlanChanged) {
 		t.Fatalf("err = %v", err)
 	}
+	// The error says what differs: the create became an adoption.
+	if !strings.Contains(err.Error(), `change kv.a: adopt was (none), now true`) {
+		t.Fatalf("err does not say what differs: %v", err)
+	}
 	if f.host["k1"] != "appeared meanwhile" {
 		t.Fatal("applied a plan that no longer matched")
 	}
