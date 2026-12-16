@@ -230,6 +230,9 @@ func (r *Remote) agent(ctx context.Context, command string, stdin io.Reader, onE
 		if msg == "" {
 			msg = "the agent exited without an answer"
 		}
+		if errors.Is(runErr, ErrUnreachable) {
+			return nil, fmt.Errorf("%w: %s: %s", ErrUnreachable, r.Transport, msg)
+		}
 		return nil, fmt.Errorf("agent on %s: %s", r.Transport, msg)
 	}
 	return last, nil

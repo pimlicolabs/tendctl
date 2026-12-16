@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,7 +64,7 @@ func planCmd() *cobra.Command {
 				renderPlan(os.Stdout, p)
 			}
 			if detailed && !p.Empty() {
-				return &exitError{code: 2}
+				return &exitError{code: exitChanges}
 			}
 			return nil
 		},
@@ -78,6 +79,7 @@ func planCmd() *cobra.Command {
 func applyCmd() *cobra.Command {
 	var f flags
 	var yes bool
+	var planFile string
 	cmd := &cobra.Command{
 		Use:   "apply",
 		Short: "Plan, ask for approval, then change the host to match the config",
@@ -88,15 +90,21 @@ func applyCmd() *cobra.Command {
 				return err
 			}
 			defer t.Close()
-			p, err := t.Plan(cmd.Context(), g)
-			if err != nil {
+			var p *engine.Plan
+			if planFile != "" {
+				// The saved plan is the approval: the host must produce
+				// it again, or apply changes nothing.
+				if p, err = readPlan(planFile); err != nil {
+					return err
+				}
+			} else if p, err = t.Plan(cmd.Context(), g); err != nil {
 				return err
 			}
 			renderPlan(os.Stdout, p)
 			if p.Empty() {
 				return nil
 			}
-			if !yes {
+			if !yes && planFile == "" {
 				if !term.IsTerminal(int(os.Stdin.Fd())) {
 					return errors.New("not applying without approval: pass --yes, or run in a terminal")
 				}
@@ -118,7 +126,26 @@ func applyCmd() *cobra.Command {
 	f.addConfig(cmd)
 	f.addTarget(cmd)
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "apply without asking")
+	cmd.Flags().StringVar(&planFile, "plan", "", "apply exactly this plan, saved by plan --json, without asking; exit 4 if the host now plans differently")
 	return cmd
+}
+
+// readPlan reads a plan saved by plan --json.
+func readPlan(path string) (*engine.Plan, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var p engine.Plan
+	if err := dec.Decode(&p); err != nil {
+		return nil, fmt.Errorf("%s is not a plan saved by plan --json: %w", path, err)
+	}
+	if p.Changes == nil || p.Drift == nil {
+		return nil, fmt.Errorf("%s is not a plan saved by plan --json", path)
+	}
+	return &p, nil
 }
 
 var symbols = map[engine.Action]string{
@@ -171,6 +198,7 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 		if c.Action == engine.Update || c.Adopt {
 			renderDiff(w, c.Diff)
 		}
+		renderContent(w, c)
 	}
 	var counts []string
 	for _, a := range []engine.Action{engine.Create, engine.Update, engine.Replace, engine.Delete, engine.Forget, engine.Trigger, engine.Move} {
@@ -184,6 +212,23 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 func renderDiff(w io.Writer, diffs []engine.FieldDiff) {
 	for _, d := range diffs {
 		fmt.Fprintf(w, "      %s: %s → %s\n", d.Attr, value(d.Old), value(d.New))
+	}
+}
+
+// renderContent shows what a change writes: a text diff, indented, or that
+// sensitive content changes. A new file's diff is left out: its whole
+// content is in the config.
+func renderContent(w io.Writer, c engine.Change) {
+	switch {
+	case c.Sensitive:
+		fmt.Fprintln(w, "      content: (sensitive)")
+	case c.TextDiff != "" && (c.Action == engine.Update || c.Adopt):
+		for _, line := range strings.Split(strings.TrimSuffix(c.TextDiff, "\n"), "\n") {
+			if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
+				continue
+			}
+			fmt.Fprintln(w, "        "+line)
+		}
 	}
 }
 

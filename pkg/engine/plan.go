@@ -50,6 +50,11 @@ type Change struct {
 	// TriggeredBy lists the changing resources that fire this resource's
 	// trigger action.
 	TriggeredBy []string `json:"triggered_by,omitempty"`
+	// TextDiff is a unified diff of the content a create, update or
+	// replace writes, such as a file's text.
+	TextDiff string `json:"text_diff,omitempty"`
+	// Sensitive is set when the content changes but must not be shown.
+	Sensitive bool `json:"sensitive,omitempty"`
 }
 
 // Drift is a managed resource that was changed outside tend since the last
@@ -225,6 +230,13 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 		}
 
+		if ch := it.change; ch != nil && (ch.Action == Create || ch.Action == Update || ch.Action == Replace) {
+			pv, err := it.typ.Preview(c, it.spec)
+			if err != nil {
+				return nil, fmt.Errorf("%s: preview: %w", addr, err)
+			}
+			ch.TextDiff, ch.Sensitive = pv.TextDiff, pv.Sensitive
+		}
 		if it.movedFrom != "" {
 			if it.change == nil {
 				it.change = &Change{Address: addr, Type: it.res.Type, ID: it.id, Action: Move}

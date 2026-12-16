@@ -79,6 +79,22 @@ type Triggered[S any] interface {
 	Trigger(c *Ctx, s *S) error
 }
 
+// Preview is what a person reviews before a create or an update, beyond
+// the changed attributes.
+type Preview struct {
+	// TextDiff is a unified diff of the content the change writes, empty
+	// when the content does not change or is not text.
+	TextDiff string
+	// Sensitive is set when the content must not be shown.
+	Sensitive bool
+}
+
+// Previewer is implemented by resource types whose changes have content
+// worth reviewing, such as a file's text.
+type Previewer[S any] interface {
+	Preview(c *Ctx, s *S) (Preview, error)
+}
+
 // Normalizer is implemented by specs that set defaults and check themselves
 // after decoding.
 type Normalizer interface {
@@ -104,6 +120,7 @@ type Type struct {
 	delete    func(c *Ctx, rec *state.Record) error
 	trigger   func(c *Ctx, spec any) error
 	triggered bool
+	preview   func(c *Ctx, spec any) (Preview, error)
 }
 
 // Define wraps an implementation into a Type.
@@ -189,11 +206,23 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		}
 		return impl.Delete(c, spec.(*S), rec.Ownership, d)
 	}
+	if pv, ok := impl.(Previewer[S]); ok {
+		t.preview = func(c *Ctx, spec any) (Preview, error) { return pv.Preview(c, spec.(*S)) }
+	}
 	if tr, ok := impl.(Triggered[S]); ok {
 		t.triggered = true
 		t.trigger = func(c *Ctx, spec any) error { return tr.Trigger(c, spec.(*S)) }
 	}
 	return t
+}
+
+// Preview describes the content a create or update of spec writes. Types
+// without content to review return the zero Preview.
+func (t *Type) Preview(c *Ctx, spec any) (Preview, error) {
+	if t.preview == nil {
+		return Preview{}, nil
+	}
+	return t.preview(c, spec)
 }
 
 // Decode parses and normalizes a spec.

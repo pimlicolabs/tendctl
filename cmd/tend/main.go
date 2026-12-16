@@ -15,6 +15,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/pimlicolabs/tendctl/pkg/config"
+	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
@@ -44,8 +45,22 @@ func main() {
 		os.Exit(ee.code)
 	}
 	fmt.Fprintln(os.Stderr, "Error:", err)
+	switch {
+	case errors.Is(err, target.ErrUnreachable):
+		os.Exit(exitUnreachable)
+	case errors.Is(err, engine.ErrPlanChanged):
+		os.Exit(exitPlanChanged)
+	}
 	os.Exit(1)
 }
+
+// Exit codes besides 0 (success) and 1 (error). plan --detailed-exitcode
+// exits 2 when there are changes.
+const (
+	exitChanges     = 2
+	exitUnreachable = 3 // the host could not be reached; retrying may help
+	exitPlanChanged = 4 // apply --plan: the host no longer produces the saved plan
+)
 
 // flags shared by the commands that load a config or reach a host.
 type flags struct {
@@ -141,9 +156,13 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 	return res.Graph, nil
 }
 
+// version is set at build time by the release workflow.
+var version = "dev"
+
 func rootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "tend",
+		Version:       version,
 		Short:         "Declarative, stateful configuration for Linux hosts",
 		SilenceUsage:  true,
 		SilenceErrors: true,

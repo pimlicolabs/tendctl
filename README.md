@@ -78,6 +78,17 @@ Changes made by hand to managed resources are shown as "changed outside tend"
 and overwritten by the next apply, except attributes listed in
 `ignore_changes`.
 
+Plans show a unified diff for every file they change. Set `sensitive = true`
+on files that hold secrets: their changes show as sensitive, with no
+content. `tend plan --json` holds no variable values, so it can be stored and
+shown as it is. `tend apply --plan plan.json` applies exactly that plan, with
+the same config and inputs: if the host would now be changed differently, it
+changes nothing and exits 4.
+
+Exit codes: 0 success, 1 error, 2 changes (`plan --detailed-exitcode`), 3 the
+host could not be reached (retrying may help), 4 the plan changed
+(`apply --plan`). Output is plain lines, with no colour or progress bars.
+
 When tend takes over a host another tool set up, everything it finds is
 adopted, so removing it later would restore the state before tend. `tend own
 <address>...` marks the resources that tool created as owned, so removing
@@ -136,3 +147,9 @@ scripts/sandbox down tend-dev-1
 ```
 
 Lint: `gofmt -l . && go vet ./...`.
+
+## Releases
+
+Push a tag such as `v0.1.0`. CI tests it and publishes static binaries,
+`tend-linux-amd64` and `tend-linux-arm64`, with `SHA256SUMS`, as a GitHub
+release.

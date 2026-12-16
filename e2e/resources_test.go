@@ -2,6 +2,9 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
+
+	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"os"
 	"strings"
 	"testing"
@@ -261,4 +264,42 @@ file "f" {
 	if h.exists("/etc/purged/b") || !h.exists("/etc/purged/a") {
 		t.Fatal("wrong files")
 	}
+}
+
+func TestPlanShowsTextDiffsAndHidesSensitiveContent(t *testing.T) {
+	h := newHost(t)
+	cfg := func(page, secret string) string {
+		return `
+file "page" {
+  path    = "/etc/page.txt"
+  content = "title\n` + page + `\nfooter\n"
+}
+
+file "secret" {
+  path      = "/etc/secret.env"
+  content   = "TOKEN=` + secret + `\n"
+  mode      = "0600"
+  sensitive = true
+}`
+	}
+	h.apply(h.graph(cfg("old line", "first-secret-value")))
+	p := h.plan(h.graph(cfg("new line", "second-secret-value")))
+	byAddr := map[string]engine.Change{}
+	for _, c := range p.Changes {
+		byAddr[c.Address] = c
+	}
+	page := byAddr["file.page"]
+	if !strings.Contains(page.TextDiff, "-old line\n+new line\n") || page.Sensitive {
+		t.Fatalf("page: %+v", page)
+	}
+	secret := byAddr["file.secret"]
+	if !secret.Sensitive || secret.TextDiff != "" {
+		t.Fatalf("secret: %+v", secret)
+	}
+	raw, _ := json.Marshal(p)
+	if strings.Contains(string(raw), "secret-value") {
+		t.Fatalf("the plan shows the secret: %s", raw)
+	}
+	// Applying exactly this plan, after it went through JSON, works.
+	h.apply(h.graph(cfg("new line", "second-secret-value")))
 }

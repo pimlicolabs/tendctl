@@ -2,12 +2,17 @@ package target
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 )
+
+// ErrUnreachable means the host could not be reached: the connection
+// failed before the command ran.
+var ErrUnreachable = errors.New("host unreachable")
 
 // Transport runs shell commands on a remote host.
 type Transport interface {
@@ -57,7 +62,12 @@ func (s *SSH) Run(ctx context.Context, command string, stdin io.Reader, stdout, 
 	}
 	cmd := exec.CommandContext(ctx, "ssh", args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
-	return cmd.Run()
+	err = cmd.Run()
+	// ssh exits 255 when it fails itself, as opposed to the command.
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee.ExitCode() == 255 {
+		return fmt.Errorf("%w: ssh %s: %w", ErrUnreachable, s.Destination, err)
+	}
+	return err
 }
 
 func (s *SSH) Close() error {

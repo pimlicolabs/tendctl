@@ -1,9 +1,13 @@
 package resources
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
+
+	udiff "github.com/aymanbagabas/go-udiff"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/state"
@@ -16,6 +20,8 @@ type FileSpec struct {
 	Mode    string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0644\"."`
 	Owner   string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
 	Group   string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
+	// Sensitive is not observed: it only hides the content in plans.
+	Sensitive bool `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the content in plans: a change shows as sensitive, without a diff. Set it on files that hold secrets."`
 	// Validate is not observed: it guards writes and changes nothing.
 	Validate string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\"."`
 }
@@ -75,6 +81,37 @@ func (fileImpl) Read(c *resource.Ctx, s *FileSpec) (fileObserved, bool, error) {
 
 func (fileImpl) Desired(c *resource.Ctx, s *FileSpec) fileObserved {
 	return fileObserved{SHA256: sha256Hex([]byte(s.Content)), meta: s.meta()}
+}
+
+// maxDiffSize is the largest content a plan shows a diff of.
+const maxDiffSize = 256 << 10
+
+func (fileImpl) Preview(c *resource.Ctx, s *FileSpec) (resource.Preview, error) {
+	// What is at the path now; nothing when it is absent or not a regular
+	// file (another resource type's path, deleted before this is created).
+	var current []byte
+	if fi, err := lstat(s.Path); err != nil {
+		return resource.Preview{}, err
+	} else if fi != nil && fi.Mode().IsRegular() {
+		if current, err = os.ReadFile(s.Path); err != nil {
+			return resource.Preview{}, err
+		}
+	}
+	if string(current) == s.Content {
+		return resource.Preview{}, nil
+	}
+	if s.Sensitive {
+		return resource.Preview{Sensitive: true}, nil
+	}
+	if !isText(current) || !isText([]byte(s.Content)) {
+		return resource.Preview{}, nil
+	}
+	return resource.Preview{TextDiff: udiff.Unified(s.Path, s.Path, string(current), s.Content)}, nil
+}
+
+// isText reports whether content is small UTF-8 text without NUL bytes.
+func isText(b []byte) bool {
+	return len(b) <= maxDiffSize && utf8.Valid(b) && !bytes.Contains(b, []byte{0})
 }
 
 func (fileImpl) Create(c *resource.Ctx, s *FileSpec, existing *fileObserved) (fileData, error) {
