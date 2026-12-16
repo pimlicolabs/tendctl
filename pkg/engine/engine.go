@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -90,7 +91,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		return nil, err
 	}
 	if approved != nil && !samePlan(pl.plan, approved) {
-		return pl.plan, ErrPlanChanged
+		return pl.plan, fmt.Errorf("%w:\n  %s", ErrPlanChanged, strings.Join(planDifferences(approved, pl.plan), "\n  "))
 	}
 
 	// changed holds the resources whose change reached the host in this

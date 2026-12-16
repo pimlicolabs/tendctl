@@ -218,7 +218,8 @@ func (r *Remote) agent(ctx context.Context, command string, stdin io.Reader, onE
 	runErr := <-done
 	if last != nil && last.Error != "" {
 		if last.PlanChanged {
-			return nil, engine.ErrPlanChanged
+			// Keep the agent's account of what differs.
+			return nil, fmt.Errorf("%w%s", engine.ErrPlanChanged, strings.TrimPrefix(last.Error, engine.ErrPlanChanged.Error()))
 		}
 		return nil, errors.New(last.Error)
 	}
