@@ -40,7 +40,9 @@ func (k kvImpl) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
 	return kvObserved{Value: v}, ok, nil
 }
 
-func (k kvImpl) Desired(c *resource.Ctx, s *kvSpec) kvObserved { return kvObserved{Value: s.Value} }
+func (k kvImpl) Desired(c *resource.Ctx, s *kvSpec) (kvObserved, error) {
+	return kvObserved{Value: s.Value}, nil
+}
 
 func (k kvImpl) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
 	var d kvData

@@ -95,8 +95,8 @@ func unmanaged(c *resource.Ctx, dir string) ([]string, error) {
 	return out, nil
 }
 
-func (dirImpl) Desired(c *resource.Ctx, s *DirectorySpec) dirObserved {
-	return dirObserved{meta: s.meta()}
+func (dirImpl) Desired(c *resource.Ctx, s *DirectorySpec) (dirObserved, error) {
+	return dirObserved{meta: s.meta()}, nil
 }
 
 func (dirImpl) Create(c *resource.Ctx, s *DirectorySpec, existing *dirObserved) (dirData, error) {

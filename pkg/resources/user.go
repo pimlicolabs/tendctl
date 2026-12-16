@@ -93,8 +93,8 @@ func managedUser(s *UserSpec, home, shell string) userObserved {
 	return o
 }
 
-func (userImpl) Desired(c *resource.Ctx, s *UserSpec) userObserved {
-	return userObserved{Home: s.Home, Shell: s.Shell}
+func (userImpl) Desired(c *resource.Ctx, s *UserSpec) (userObserved, error) {
+	return userObserved{Home: s.Home, Shell: s.Shell}, nil
 }
 
 func (userImpl) Create(c *resource.Ctx, s *UserSpec, existing *userObserved) (userData, error) {

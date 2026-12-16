@@ -79,8 +79,8 @@ func (fileImpl) Read(c *resource.Ctx, s *FileSpec) (fileObserved, bool, error) {
 	return fileObserved{SHA256: sum, meta: statMeta(fi)}, true, nil
 }
 
-func (fileImpl) Desired(c *resource.Ctx, s *FileSpec) fileObserved {
-	return fileObserved{SHA256: sha256Hex([]byte(s.Content)), meta: s.meta()}
+func (fileImpl) Desired(c *resource.Ctx, s *FileSpec) (fileObserved, error) {
+	return fileObserved{SHA256: sha256Hex([]byte(s.Content)), meta: s.meta()}, nil
 }
 
 // maxDiffSize is the largest content a plan shows a diff of.

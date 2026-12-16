@@ -130,12 +130,12 @@ func (unitImpl) Read(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, bool
 	return o, true, nil
 }
 
-func (unitImpl) Desired(c *resource.Ctx, s *SystemdServiceSpec) unitObserved {
+func (unitImpl) Desired(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, error) {
 	o := unitObserved{Enabled: *s.Enabled, Running: *s.Running}
 	if s.UnitFile != "" {
 		o.UnitSHA256 = sha256Hex([]byte(s.UnitFile))
 	}
-	return o
+	return o, nil
 }
 
 func (unitImpl) Create(c *resource.Ctx, s *SystemdServiceSpec, existing *unitObserved) (unitData, error) {

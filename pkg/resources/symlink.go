@@ -58,8 +58,8 @@ func (linkImpl) Read(c *resource.Ctx, s *SymlinkSpec) (linkObserved, bool, error
 	return linkObserved{Target: target}, true, err
 }
 
-func (linkImpl) Desired(c *resource.Ctx, s *SymlinkSpec) linkObserved {
-	return linkObserved{Target: s.Target}
+func (linkImpl) Desired(c *resource.Ctx, s *SymlinkSpec) (linkObserved, error) {
+	return linkObserved{Target: s.Target}, nil
 }
 
 func (linkImpl) Create(c *resource.Ctx, s *SymlinkSpec, existing *linkObserved) (linkData, error) {

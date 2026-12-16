@@ -59,8 +59,9 @@ type Impl[S, O, D any] interface {
 	ID(s *S) string
 	// Read observes the live resource; exists is false when it is absent.
 	Read(c *Ctx, s *S) (o O, exists bool, err error)
-	// Desired is what Read returns once the resource has converged.
-	Desired(c *Ctx, s *S) O
+	// Desired is what Read returns once the resource has converged. An error
+	// means the desired state cannot be known, and fails the plan.
+	Desired(c *Ctx, s *S) (O, error)
 	// Create makes the resource exist as specified. existing is what was
 	// there before, or nil; when it is not nil the resource is adopted and
 	// the returned data must be enough for Delete to restore it.
@@ -156,7 +157,11 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		return m, true, err
 	}
 	t.desired = func(c *Ctx, spec any) (map[string]any, error) {
-		return toMap(impl.Desired(c, spec.(*S)))
+		o, err := impl.Desired(c, spec.(*S))
+		if err != nil {
+			return nil, err
+		}
+		return toMap(o)
 	}
 	t.create = func(c *Ctx, spec any) (json.RawMessage, state.Ownership, error) {
 		s := spec.(*S)
