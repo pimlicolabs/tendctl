@@ -1,0 +1,6 @@
+# Coolify's proxy terminates TLS for the domain and forwards plain HTTP here.
+:80 {
+	root * /srv
+	encode zstd gzip
+	file_server
+}
