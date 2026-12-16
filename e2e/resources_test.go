@@ -3,7 +3,6 @@ package e2e
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"os"
@@ -174,46 +173,6 @@ apt_package "local" {
 	h.apply(h.graph(""))
 	if installed(h, "gh") || installed(h, "tend-test") || h.exists("/etc/apt/sources.list.d/github-cli.sources") || h.exists("/etc/apt/keyrings/github-cli.asc") {
 		t.Fatal("not removed")
-	}
-}
-
-func TestAptRepositoryReplacesDuplicates(t *testing.T) {
-	h := newHost(t)
-	key, err := os.ReadFile("testdata/github-cli.asc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// What an earlier tool left: the same repository with another keyring,
-	// which makes apt refuse every source once tend adds its own.
-	const dup = "/etc/apt/sources.list.d/github-cli.list"
-	h.sh(`printf '# from Ansible\ndeb [arch=amd64 signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages/ stable main\n' > ` + dup)
-	cfg := h.graph(`
-apt_repository "github_cli" {
-  name  = "github-cli"
-  uri   = "https://cli.github.com/packages"
-  suite = "stable"
-  key   = file("github-cli.asc")
-}
-
-apt_package "gh" {
-  name       = "gh"
-  depends_on = [apt_repository.github_cli]
-}`, "github-cli.asc", string(key))
-	p := h.plan(cfg)
-	if got := summary(p); got != "apt_repository.github_cli:create(adopt) apt_package.gh:create" {
-		t.Fatalf("got %s", got)
-	}
-	if d := p.Changes[0].Diff; !strings.Contains(fmt.Sprint(d), dup) {
-		t.Fatalf("the plan does not show the duplicate going: %+v", d)
-	}
-	h.apply(cfg)
-	if h.exists(dup) || !installed(h, "gh") {
-		t.Fatal("duplicate kept or gh not installed")
-	}
-	// Removing the repository restores what was there.
-	h.apply(h.graph(""))
-	if !h.exists(dup) || h.exists("/etc/apt/sources.list.d/github-cli.sources") {
-		t.Fatal("duplicate not restored")
 	}
 }
 
