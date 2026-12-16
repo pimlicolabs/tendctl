@@ -80,7 +80,9 @@ func (execImpl) Read(c *resource.Ctx, s *ExecSpec) (execObserved, bool, error) {
 	return execObserved{}, err == nil, err
 }
 
-func (execImpl) Desired(c *resource.Ctx, s *ExecSpec) execObserved { return execObserved{} }
+func (execImpl) Desired(c *resource.Ctx, s *ExecSpec) (execObserved, error) {
+	return execObserved{}, nil
+}
 
 func (execImpl) Create(c *resource.Ctx, s *ExecSpec, existing *execObserved) (struct{}, error) {
 	if existing != nil {

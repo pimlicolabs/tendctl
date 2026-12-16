@@ -202,6 +202,13 @@ git_repo "eds" {
 		t.Fatalf("not noticed: %+v", p)
 	}
 	h.apply(cfg)
+	// When the remote can't be asked (no credentials, no network), the plan
+	// fails instead of planning a change.
+	h.sh("git config --system url./nonexistent.insteadOf " + repo)
+	if _, err := h.target.Plan(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "find the latest commit of main") {
+		t.Fatalf("plan with an unreachable remote: %v", err)
+	}
+	h.sh("git config --system --unset url./nonexistent.insteadOf")
 	h.apply(h.graph(""))
 	if h.exists("/home/ubuntu/eds") {
 		t.Fatal("checkout not removed")

@@ -94,11 +94,11 @@ func (downloadImpl) Read(c *resource.Ctx, s *DownloadSpec) (downloadObserved, bo
 	return o, true, err
 }
 
-func (downloadImpl) Desired(c *resource.Ctx, s *DownloadSpec) downloadObserved {
+func (downloadImpl) Desired(c *resource.Ctx, s *DownloadSpec) (downloadObserved, error) {
 	if s.SHA256 != "" {
-		return downloadObserved{SHA256: s.SHA256, meta: s.meta()}
+		return downloadObserved{SHA256: s.SHA256, meta: s.meta()}, nil
 	}
-	return downloadObserved{URL: s.URL, meta: s.meta()}
+	return downloadObserved{URL: s.URL, meta: s.meta()}, nil
 }
 
 func (downloadImpl) Create(c *resource.Ctx, s *DownloadSpec, existing *downloadObserved) (downloadData, error) {
@@ -109,7 +109,7 @@ func (downloadImpl) Create(c *resource.Ctx, s *DownloadSpec, existing *downloadO
 			return d, err
 		}
 		d.Backup = b
-		if want := (downloadImpl{}).Desired(c, s); existing.SHA256 == want.SHA256 && existing.URL == want.URL {
+		if want, err := (downloadImpl{}).Desired(c, s); err == nil && existing.SHA256 == want.SHA256 && existing.URL == want.URL {
 			return d, applyMeta(s.Path, s.meta()) // already the content
 		}
 	}

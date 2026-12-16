@@ -72,8 +72,8 @@ func (aptImpl) Read(c *resource.Ctx, s *AptPackageSpec) (aptObserved, bool, erro
 	return o, true, nil
 }
 
-func (aptImpl) Desired(c *resource.Ctx, s *AptPackageSpec) aptObserved {
-	return aptObserved{Version: s.Version}
+func (aptImpl) Desired(c *resource.Ctx, s *AptPackageSpec) (aptObserved, error) {
+	return aptObserved{Version: s.Version}, nil
 }
 
 func (aptImpl) Create(c *resource.Ctx, s *AptPackageSpec, existing *aptObserved) (struct{}, error) {

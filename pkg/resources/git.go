@@ -78,8 +78,8 @@ func (gitConfigImpl) Read(c *resource.Ctx, s *GitConfigSpec) (gitConfigObserved,
 	return gitConfigObserved{Values: strings.Split(strings.TrimSuffix(out, "\n"), "\n")}, true, nil
 }
 
-func (gitConfigImpl) Desired(c *resource.Ctx, s *GitConfigSpec) gitConfigObserved {
-	return gitConfigObserved{Values: s.Values}
+func (gitConfigImpl) Desired(c *resource.Ctx, s *GitConfigSpec) (gitConfigObserved, error) {
+	return gitConfigObserved{Values: s.Values}, nil
 }
 
 func (gitConfigImpl) Create(c *resource.Ctx, s *GitConfigSpec, existing *gitConfigObserved) (gitConfigData, error) {
@@ -178,18 +178,20 @@ func (gitRepoImpl) Read(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, bool,
 // Desired asks the remote for the branch's latest commit. A checkout that
 // does not exist yet is cloned without asking first: the credentials it
 // needs may be set up earlier in the same apply.
-func (gitRepoImpl) Desired(c *resource.Ctx, s *GitRepoSpec) gitRepoObserved {
+func (gitRepoImpl) Desired(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, error) {
 	o := gitRepoObserved{URL: s.URL, Commit: "latest commit of " + s.Branch}
 	if _, err := os.Stat(s.Path); err != nil {
-		return o
+		return o, nil
 	}
+	// The branch's latest commit is the desired state: without it there is
+	// nothing to plan against, so the plan fails rather than plan a change.
 	out, err := gitAs(c, s.User, "ls-remote", s.URL, "refs/heads/"+s.Branch)
-	if f := strings.Fields(out); err == nil && len(f) > 0 {
-		o.Commit = f[0]
-	} else {
-		o.Commit = fmt.Sprintf("unknown: %v", errOrMissing(err, s.Branch))
+	f := strings.Fields(out)
+	if err != nil || len(f) == 0 {
+		return o, fmt.Errorf("find the latest commit of %s on %s: %s", s.Branch, s.URL, errOrMissing(err, s.Branch))
 	}
-	return o
+	o.Commit = f[0]
+	return o, nil
 }
 
 func errOrMissing(err error, branch string) string {

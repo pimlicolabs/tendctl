@@ -94,8 +94,8 @@ func (repoImpl) Read(c *resource.Ctx, s *AptRepositorySpec) (repoObserved, bool,
 	return o, exists, nil
 }
 
-func (repoImpl) Desired(c *resource.Ctx, s *AptRepositorySpec) repoObserved {
-	return repoObserved{KeySHA256: sha256Hex([]byte(s.Key)), SourcesSHA256: sha256Hex([]byte(s.sources()))}
+func (repoImpl) Desired(c *resource.Ctx, s *AptRepositorySpec) (repoObserved, error) {
+	return repoObserved{KeySHA256: sha256Hex([]byte(s.Key)), SourcesSHA256: sha256Hex([]byte(s.sources()))}, nil
 }
 
 func (repoImpl) Create(c *resource.Ctx, s *AptRepositorySpec, existing *repoObserved) (repoData, error) {
@@ -110,7 +110,7 @@ func (repoImpl) Create(c *resource.Ctx, s *AptRepositorySpec, existing *repoObse
 		}
 		d.Backups[path] = b
 	}
-	if existing != nil && *existing == (repoImpl{}).Desired(c, s) {
+	if want, err := (repoImpl{}).Desired(c, s); err == nil && existing != nil && *existing == want {
 		return d, nil // already as specified
 	}
 	return d, writeRepo(c, s)
