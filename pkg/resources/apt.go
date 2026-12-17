@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/state"
@@ -45,12 +46,52 @@ var AptPackage = resource.Define[AptPackageSpec, aptObserved, struct{}]("apt_pac
 
 func (aptImpl) ID(s *AptPackageSpec) string { return s.Name }
 
-// aptEnv makes apt non-interactive.
-var aptEnv = []string{"DEBIAN_FRONTEND=noninteractive"}
+// aptLockWait is how long apt-get waits for other apt runs, such as
+// unattended upgrades, to release apt's locks.
+const aptLockWait = 10 * time.Minute
 
-// aptLock makes apt wait for other apt runs, such as unattended upgrades,
-// instead of failing.
-var aptLock = []string{"-o", "DPkg::Lock::Timeout=600"}
+// aptGet runs apt-get non-interactively, waiting for other apt runs. apt
+// waits for the dpkg locks itself (DPkg::Lock::Timeout) but tries the
+// package-list and archive locks only once, so it fails while another apt-get
+// holds them: on a new machine, apt-daily's update and download of upgrades.
+// aptGet runs it again until the locks are free, within the same wait.
+func aptGet(c *resource.Ctx, args ...string) error {
+	deadline := time.Now().Add(aptLockWait)
+	logged := ""
+	for {
+		wait := max(int(time.Until(deadline).Seconds()), 1)
+		out, err := c.Run(resource.Command{
+			Name: "apt-get",
+			Args: append([]string{"-o", fmt.Sprintf("DPkg::Lock::Timeout=%d", wait)}, args...),
+			// LC_ALL=C keeps the lock error in English, as aptLocked reads it.
+			Env: []string{"DEBIAN_FRONTEND=noninteractive", "LC_ALL=C"},
+		})
+		locked := aptLocked(out)
+		if err == nil || locked == "" || time.Now().After(deadline) {
+			return err
+		}
+		if locked != logged {
+			c.Logf("waiting: %s", locked)
+			logged = locked
+		}
+		select {
+		case <-c.Done():
+			return err
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+// aptLocked returns apt-get's error line saying another process holds one of
+// its locks, or "" if its output has none.
+func aptLocked(out string) string {
+	for line := range strings.Lines(out) {
+		if strings.HasPrefix(line, "E: Could not get lock ") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "E: "))
+		}
+	}
+	return ""
+}
 
 func (aptImpl) Read(c *resource.Ctx, s *AptPackageSpec) (aptObserved, bool, error) {
 	out, err := c.Exec("dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Version}", s.Name)
@@ -99,8 +140,7 @@ func aptInstall(c *resource.Ctx, s *AptPackageSpec) error {
 		pkg += "=" + s.Version
 	}
 	c.Logf("apt-get install %s", pkg)
-	_, err := c.Run(resource.Command{Name: "apt-get", Args: append(aptLock, "install", "-y", "-q", "--allow-downgrades", pkg), Env: aptEnv})
-	return err
+	return aptGet(c, "install", "-y", "-q", "--allow-downgrades", pkg)
 }
 
 // aptUpdate refreshes the package lists: once per run before the first
@@ -108,8 +148,7 @@ func aptInstall(c *resource.Ctx, s *AptPackageSpec) error {
 func aptUpdate(c *resource.Ctx, force bool) error {
 	update := func() error {
 		c.Logf("apt-get update")
-		_, err := c.Run(resource.Command{Name: "apt-get", Args: append(aptLock, "update", "-q"), Env: aptEnv})
-		return err
+		return aptGet(c, "update", "-q")
 	}
 	ran := false
 	err := c.Once("apt-get update", func() error {
@@ -126,6 +165,5 @@ func (aptImpl) Delete(c *resource.Ctx, s *AptPackageSpec, own state.Ownership, _
 	if own == state.Adopted {
 		return nil
 	}
-	_, err := c.Run(resource.Command{Name: "apt-get", Args: append(aptLock, "remove", "-y", "-q", s.Name), Env: aptEnv})
-	return err
+	return aptGet(c, "remove", "-y", "-q", s.Name)
 }

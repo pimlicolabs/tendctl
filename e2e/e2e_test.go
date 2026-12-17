@@ -336,6 +336,49 @@ func installed(h *host, pkg string) bool {
 	return h.root("dpkg-query -W -f='${db:Status-Abbrev}' "+pkg+" | grep -q '^ii'").Run() == nil
 }
 
+// TestAptWaitsForLocks holds the package-list and archive locks the way
+// apt-daily does on a new machine, which apt does not wait for itself.
+func TestAptWaitsForLocks(t *testing.T) {
+	h := newHost(t)
+	// apt takes fcntl locks. Hold the lists lock for 5 seconds, so apt-get
+	// update waits, and the archives lock until 5 seconds after the update
+	// has written the lists and let go of their lock, so apt-get install,
+	// which runs next, waits too. /tmp/locked says the locks are held.
+	h.sh(`nohup perl -MFcntl -e '
+sub hold { open(my $f, ">>", $_[0]) or die; my $l = pack("ssx4qqix4", F_WRLCK, 0, 0, 0, 0); fcntl($f, $_[1] // F_SETLK, $l) or die "$_[0]: $!"; $f }
+my $lists = hold("/var/lib/apt/lists/lock"); my $archives = hold("/var/cache/apt/archives/lock");
+open(my $m, ">", "/tmp/locked"); close($m);
+sleep 5; close($lists);
+sleep 1 until glob("/var/lib/apt/lists/*_Packages*");
+hold("/var/lib/apt/lists/lock", F_SETLKW);
+sleep 5;' >/tmp/hold.log 2>&1 &
+for i in $(seq 50); do test -e /tmp/locked && exit; sleep 0.1; done; cat /tmp/hold.log; exit 1`)
+	g := h.graph(`
+apt_package "jq" {
+  name = "jq"
+}`)
+	var waits []string
+	if _, err := h.target.Apply(context.Background(), g, h.plan(g), func(e engine.Event) {
+		if e.Kind == "log" && strings.HasPrefix(e.Message, "waiting: ") {
+			waits = append(waits, e.Message)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !installed(h, "jq") {
+		t.Fatal("jq not installed")
+	}
+	want := []string{"/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock"}
+	if len(waits) != len(want) {
+		t.Fatalf("waits: %q", waits)
+	}
+	for i, lock := range want {
+		if !strings.Contains(waits[i], lock) {
+			t.Fatalf("waits: %q", waits)
+		}
+	}
+}
+
 func TestAptPackage(t *testing.T) {
 	h := newHost(t)
 	g := h.graph(`
