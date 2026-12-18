@@ -18,6 +18,9 @@ jobs:
         run: |
           test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
           go vet ./...
+      - name: Build for macOS
+        # Programs that drive tend from a laptop, like perch, embed these packages.
+        run: GOOS=darwin go build ./...
       - name: Unit tests
         run: go test ./pkg/...
       - name: End-to-end tests (Ubuntu containers)

@@ -3,7 +3,6 @@ package resources
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -189,21 +187,8 @@ func fetchOnce(c *resource.Ctx, s *DownloadSpec) (retry bool, err error) {
 	if err := applyMeta(tmp.Name(), s.meta()); err != nil {
 		return false, err
 	}
-	if err := syscall.Setxattr(tmp.Name(), urlXattr, []byte(s.URL), 0); err != nil {
+	if err := setXattr(tmp.Name(), urlXattr, s.URL); err != nil {
 		return false, fmt.Errorf("record the source of %s: %w", s.Path, err)
 	}
 	return false, os.Rename(tmp.Name(), s.Path)
-}
-
-// getXattr reads an extended attribute; a missing one is empty.
-func getXattr(path, name string) (string, error) {
-	buf := make([]byte, 4096)
-	n, err := syscall.Getxattr(path, name, buf)
-	if errors.Is(err, syscall.ENODATA) {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("read %s of %s: %w", name, path, err)
-	}
-	return string(buf[:n]), nil
 }
