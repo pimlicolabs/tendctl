@@ -39,7 +39,10 @@ func (s *SSH) String() string { return s.Destination }
 
 func (s *SSH) args(extra ...string) ([]string, error) {
 	if s.controlDir == "" {
-		dir, err := os.MkdirTemp("", "tend-ssh-")
+		// A socket path has at most 104 bytes on macOS and 108 on Linux,
+		// and macOS's TMPDIR alone takes about 50: the directory is in /tmp,
+		// private to this run, so the socket needs no unique name.
+		dir, err := os.MkdirTemp("/tmp", "tend-ssh-")
 		if err != nil {
 			return nil, err
 		}
@@ -48,7 +51,7 @@ func (s *SSH) args(extra ...string) ([]string, error) {
 	args := []string{
 		"-o", "BatchMode=yes",
 		"-o", "ControlMaster=auto",
-		"-o", "ControlPath=" + filepath.Join(s.controlDir, "%C"),
+		"-o", "ControlPath=" + filepath.Join(s.controlDir, "s"),
 		"-o", "ControlPersist=120",
 	}
 	args = append(args, s.Options...)
