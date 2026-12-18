@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 
@@ -115,6 +116,15 @@ func (unitImpl) Read(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, bool
 		case err == nil:
 			o.UnitSHA256, fileExists = sum, true
 		case !errors.Is(err, os.ErrNotExist):
+			return o, false, err
+		}
+	}
+	// A user's unit cannot exist before the user does. Once the user
+	// exists, reading it needs their service manager running: lingering.
+	if s.User != "" {
+		if _, err := user.Lookup(s.User); resource.UserMissing(err) {
+			return o, false, nil
+		} else if err != nil {
 			return o, false, err
 		}
 	}

@@ -63,6 +63,9 @@ func (execImpl) ID(s *ExecSpec) string {
 func (execImpl) Read(c *resource.Ctx, s *ExecSpec) (execObserved, bool, error) {
 	if s.Creates != "" {
 		path, err := expandHome(s.Creates, s.User)
+		if resource.UserMissing(err) {
+			return execObserved{}, false, nil
+		}
 		if err != nil {
 			return execObserved{}, false, err
 		}
@@ -74,7 +77,7 @@ func (execImpl) Read(c *resource.Ctx, s *ExecSpec) (execObserved, bool, error) {
 	}
 	_, err := c.Run(shell(s, s.Unless))
 	var exit *exec.ExitError
-	if errors.As(err, &exit) {
+	if errors.As(err, &exit) || resource.UserMissing(err) {
 		return execObserved{}, false, nil
 	}
 	return execObserved{}, err == nil, err

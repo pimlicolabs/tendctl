@@ -2,6 +2,7 @@ package resource
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os/exec"
 	"os/user"
@@ -46,6 +47,15 @@ func (c *Ctx) Run(cmd Command) (string, error) {
 		return text, fmt.Errorf("%s: %w\n%s", cmd.Name, err, text)
 	}
 	return out.String(), nil
+}
+
+// UserMissing reports whether err says that a user does not exist. What
+// belongs to a user does not exist before the user does, so a Read that meets
+// this error reports the resource as absent: the same apply usually creates
+// the user first.
+func UserMissing(err error) bool {
+	var unknown user.UnknownUserError
+	return errors.As(err, &unknown)
 }
 
 // runAs makes p run as the named user.
