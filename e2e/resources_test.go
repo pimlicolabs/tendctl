@@ -310,3 +310,71 @@ file "secret" {
 	// Applying exactly this plan, after it went through JSON, works.
 	h.apply(h.graph(cfg("new line", "second-secret-value")))
 }
+
+// What belongs to a user can be planned before the user exists: it reads as
+// absent, and the apply creates the user first.
+func TestResourcesOfAUserCreatedInTheSameApply(t *testing.T) {
+	h := newHost(t)
+	const src = `
+apt_package "git" {
+  name = "git"
+}
+
+user "dev" {
+  name = "dev"
+  home = "/home/dev"
+}
+
+directory "home" {
+  path  = "/home/dev"
+  owner = user.dev.name
+  group = user.dev.name
+}
+
+git_config "email" {
+  user       = "dev"
+  key        = "user.email"
+  value      = "dev@example.com"
+  depends_on = [apt_package.git, directory.home]
+}
+
+exec "creates" {
+  command    = "touch ~/created"
+  creates    = "~/created"
+  undo       = "rm ~/created"
+  user       = "dev"
+  depends_on = [directory.home]
+}
+
+exec "unless" {
+  command      = "touch ~/unless"
+  unless       = "test -e ~/unless"
+  irreversible = true
+  user         = "dev"
+  depends_on   = [directory.home]
+}
+`
+	// The container runs no systemd, so the user's unit is only planned.
+	p := h.plan(h.graph(src + `
+systemd_service "user_unit" {
+  name = "app.service"
+  user = "dev"
+}
+`))
+	for _, c := range p.Changes {
+		if c.Action != engine.Create {
+			t.Errorf("%s: %s, want create", c.Address, c.Action)
+		}
+	}
+	if got := summary(p); !strings.Contains(got, "systemd_service.user_unit:create") {
+		t.Fatalf("the user's unit is not planned: %s", got)
+	}
+
+	h.apply(h.graph(src))
+	if got := h.sh("su dev -s /bin/sh -c 'git config --global user.email'"); got != "dev@example.com\n" {
+		t.Fatalf("user.email: %q", got)
+	}
+	if got := h.sh("stat -c %U /home/dev/created /home/dev/unless"); got != "dev\ndev\n" {
+		t.Fatalf("owners: %q", got)
+	}
+}

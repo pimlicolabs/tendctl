@@ -69,7 +69,7 @@ func asUser(name string) string {
 func (gitConfigImpl) Read(c *resource.Ctx, s *GitConfigSpec) (gitConfigObserved, bool, error) {
 	out, err := gitAs(c, s.User, "config", "--global", "--get-all", s.Key)
 	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+	if (errors.As(err, &exit) && exit.ExitCode() == 1) || resource.UserMissing(err) {
 		return gitConfigObserved{}, false, nil // not set
 	}
 	if err != nil {
