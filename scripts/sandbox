@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# Sandbox droplets for testing tend on real Ubuntu hosts.
+# Sandbox droplets for testing tend on real hosts.
 #
 #   scripts/sandbox up <name>     create a droplet (or reuse it) and wait until it is ready
 #   scripts/sandbox ip <name>     print its address
 #   scripts/sandbox down <name>   destroy it
+#   scripts/sandbox test <name> [go test flags]
+#                                 create a droplet, run the e2e tests on it, and destroy it
 #   scripts/sandbox list          list sandbox droplets
 #   scripts/sandbox down-all      destroy every sandbox droplet
+#
+# SANDBOX_IMAGE picks the image (default ubuntu-24-04-x64), such as
+# debian-13-x64, fedora-45-x64, rockylinux-9-x64 or almalinux-10-x64.
 #
 # Every droplet is tagged tend-sandbox; this script only touches droplets
 # with that tag. Each one has a "dev" user whose sudo asks for a password,
@@ -66,7 +71,7 @@ ssh_dev() { # ip command...
 }
 
 up() {
-  local name=$1 id ip
+  local name=$1 id ip created=
   id=$(droplet_id "$name")
   if [[ -z $id ]]; then
     local count
@@ -75,7 +80,8 @@ up() {
       echo "already $count sandbox droplets; the limit is $MAX_DROPLETS" >&2
       exit 1
     fi
-    local fp hash user_data
+    local fp hash user_data admin=wheel
+    [[ $IMAGE == ubuntu-* || $IMAGE == debian-* ]] && admin=sudo
     fp=$(ensure_key)
     ensure_password
     hash=$(openssl passwd -6 "$(cat "$SANDBOX_DIR/password")")
@@ -83,15 +89,21 @@ up() {
 users:
   - name: dev
     shell: /bin/bash
-    groups: [sudo]
+    groups: [$admin]
     lock_passwd: false
     passwd: '$hash'
     ssh_authorized_keys:
       - $(cat "$KEY.pub")
+write_files:
+  - path: /etc/sudoers.d/90-no-lecture
+    permissions: '0440'
+    content: |
+      Defaults lecture=never
 "
     id=$(api POST /droplets "$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "region": sys.argv[2], "size": sys.argv[3], "image": sys.argv[4], "ssh_keys": [sys.argv[5]], "tags": [sys.argv[6]], "user_data": sys.argv[7]}))' \
       "$name" "$REGION" "$SIZE" "$IMAGE" "$fp" "$TAG" "$user_data")" | json "print(d['droplet']['id'])")
     echo "created droplet $name ($id)" >&2
+    created=1
   fi
   for _ in $(seq 60); do
     ip=$(droplet_ip "$id")
@@ -99,6 +111,8 @@ users:
     sleep 5
   done
   [[ -n $ip ]] || { echo "droplet $name has no address" >&2; exit 1; }
+  # Addresses are reused: forget the key of an earlier droplet at this one.
+  [[ -n ${created:-} && -f $SANDBOX_DIR/known_hosts ]] && { ssh-keygen -q -R "$ip" -f "$SANDBOX_DIR/known_hosts" >/dev/null 2>&1 || true; }
   for _ in $(seq 60); do
     ssh_dev "$ip" true 2>/dev/null && break
     sleep 5
@@ -107,17 +121,39 @@ users:
   echo "$ip"
 }
 
+# test runs the e2e tests on a new droplet only, then destroys it, whether
+# they pass or not.
+test_on() { # name [go test flags]
+  local name=$1 ip
+  shift
+  trap "down '$name'" EXIT
+  ip=$(up "$name")
+  cd "$(dirname "$0")/.."
+  TEND_E2E=1 TEND_E2E_IMAGES=${TEND_E2E_IMAGES:-none} TEND_E2E_SSH="dev@$ip" \
+    TEND_E2E_SSH_OPTIONS="-i $KEY -o UserKnownHostsFile=$SANDBOX_DIR/known_hosts" \
+    TEND_E2E_SUDO_PASSWORD=$(cat "$SANDBOX_DIR/password") \
+    go test -count=1 -timeout 60m "$@" ./e2e/
+}
+
+down() { # name
+  local id
+  id=$(droplet_id "$1")
+  [[ -z $id ]] || { api DELETE "/droplets/$id" >/dev/null && echo "destroyed $1" >&2; }
+}
+
 case ${1:-} in
 up) up "${2:?name}" ;;
-ip) droplet_ip "$(droplet_id "${2:?name}")" ;;
-down)
-  id=$(droplet_id "${2:?name}")
-  [[ -n $id ]] && api DELETE "/droplets/$id" >/dev/null && echo "destroyed $2"
+test)
+  name=${2:?name}
+  shift 2
+  test_on "$name" "$@"
   ;;
+ip) droplet_ip "$(droplet_id "${2:?name}")" ;;
+down) down "${2:?name}" ;;
 down-all) api DELETE "/droplets?tag_name=$TAG" >/dev/null && echo "destroyed every $TAG droplet" ;;
 list) api GET "/droplets?tag_name=$TAG&per_page=200" | json "[print(x['name'], x['status'], next((n['ip_address'] for n in x['networks']['v4'] if n['type'] == 'public'), '')) for x in d['droplets']]" ;;
 *)
-  sed -n '2,15p' "$0"
+  sed -n '2,22p' "$0"
   exit 1
   ;;
 esac

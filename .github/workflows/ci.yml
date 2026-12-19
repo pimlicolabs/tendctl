@@ -23,5 +23,5 @@ jobs:
         run: GOOS=darwin go build ./...
       - name: Unit tests
         run: go test ./pkg/...
-      - name: End-to-end tests (Ubuntu containers)
-        run: TEND_E2E=1 go test -timeout 30m ./e2e/
+      - name: End-to-end tests (containers of every distribution)
+        run: TEND_E2E=1 go test -timeout 60m -parallel 5 ./e2e/

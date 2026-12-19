@@ -112,7 +112,7 @@ pkg/facts      host facts
 pkg/target     local, SSH and Docker targets; the remote side of a run
 pkg/agent      the host side of a remote run (`tend agent`)
 cmd/tend       the CLI: flags and rendering only
-e2e/           end-to-end tests on real Ubuntu
+e2e/           end-to-end tests on containers and droplets of every distribution
 scripts/       sandbox droplets for testing
 ```
 
@@ -136,15 +136,28 @@ agent. To manage a host of another architecture, build for it and pass
 
 ```sh
 go test ./pkg/...                      # unit tests
-TEND_E2E=1 go test ./e2e/              # Ubuntu 24.04 containers (needs Docker)
+TEND_E2E=1 go test -timeout 60m ./e2e/ # containers of five distributions (needs Docker)
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
 ```
 
-Containers do not run systemd. Tests that need it run on a sandbox droplet:
+The e2e tests run on containers of `ubuntu:24.04`, `debian:13`, `fedora:45`,
+`rockylinux/rockylinux:9` and `almalinux:10`, in parallel; `TEND_E2E_IMAGES`
+picks some, comma-separated. A test that only one family has, or that needs
+a real host, says so with `onHosts`.
+
+Containers do not run systemd, load kernel modules or mount filesystems.
+Every test, including those, runs on a sandbox droplet of any image:
 
 ```sh
-scripts/sandbox up tend-dev-1          # prints the address; a "dev" user with password sudo
-TEND_E2E=1 TEND_E2E_SSH=dev@<address> \
+SANDBOX_IMAGE=rockylinux-9-x64 scripts/sandbox test tend-dev-1 -run TestSystemd
+```
+
+`scripts/sandbox test` creates the droplet, runs the tests on it alone, and
+destroys it. To keep one for a while, `scripts/sandbox up tend-dev-1` prints
+its address (a "dev" user with password sudo), and the tests run on it with:
+
+```sh
+TEND_E2E=1 TEND_E2E_IMAGES=none TEND_E2E_SSH=dev@<address> \
   TEND_E2E_SSH_OPTIONS="-i $HOME/.ssh/tend-sandbox -o UserKnownHostsFile=$HOME/.config/tend-sandbox/known_hosts" \
   TEND_E2E_SUDO_PASSWORD=$(cat ~/.config/tend-sandbox/password) \
   go test ./e2e/
