@@ -84,12 +84,23 @@ func (unitImpl) ID(s *SystemdServiceSpec) string {
 	return s.Name
 }
 
-// systemctl runs systemctl against the unit's service manager.
+// systemctl runs systemctl against the unit's service manager: the system's,
+// or the user's, as the user, through their runtime directory. (systemctl
+// --machine=<user>@.host would need systemd 248; EL8 has 239.)
 func (s *SystemdServiceSpec) systemctl(c *resource.Ctx, args ...string) (string, error) {
-	if s.User != "" {
-		args = append([]string{"--user", "--machine=" + s.User + "@.host"}, args...)
+	if s.User == "" {
+		return c.Exec("systemctl", args...)
 	}
-	return c.Exec("systemctl", args...)
+	u, err := user.Lookup(s.User)
+	if err != nil {
+		return "", err
+	}
+	return c.Run(resource.Command{
+		Name: "systemctl",
+		Args: append([]string{"--user"}, args...),
+		Env:  []string{"XDG_RUNTIME_DIR=/run/user/" + u.Uid},
+		User: asUser(s.User),
+	})
 }
 
 // show reads unit properties.
