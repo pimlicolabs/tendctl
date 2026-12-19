@@ -5,6 +5,9 @@ keeps state: a resource removed from the config is removed from the host.
 Unlike Terraform, it manages what is inside a host — files, packages,
 services — and runs on the host itself.
 
+Hosts: Ubuntu 22.04 and later, Debian 13, Fedora 44 and later, CentOS Stream
+9 and 10, AlmaLinux and Rocky Linux 8 to 10.
+
 ```sh
 tend plan  -c config/ --host dev@my-server     # what would change, and what was changed by hand
 tend apply -c config/ --host dev@my-server     # plan, ask, apply
@@ -45,7 +48,9 @@ directory "data" {
 
 - Expressions can use `var.<name>`, `local.<name>`, `host.<fact>` (`tend facts`
   lists them, including network interfaces) and `<type>.<name>.<attribute>`; a
-  reference also orders the two resources.
+  reference also orders the two resources. `host.os.family` is `"debian"` or
+  `"rhel"` (Fedora, RHEL and its rebuilds), for `when` on resources that only
+  one family has.
 - `variable` blocks take values from `--var name=value` or the environment
   (`TEND_VAR_<name>`); one without a default is required. `locals` blocks name
   shared values.

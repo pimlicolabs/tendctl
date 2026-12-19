@@ -15,7 +15,10 @@ import (
 type OS struct {
 	ID        string `json:"id"`         // "ubuntu"
 	VersionID string `json:"version_id"` // "24.04"
-	Codename  string `json:"codename"`   // "noble"
+	Codename  string `json:"codename"`   // "noble"; empty on the RHEL family
+	// Family is "debian" for Debian and its derivatives, such as Ubuntu,
+	// "rhel" for Fedora, RHEL and its rebuilds, and empty for others.
+	Family string `json:"family"`
 }
 
 // Facts describes a host. In configs it is the read-only `host` object.
@@ -46,7 +49,7 @@ func Gather() (Facts, error) {
 	if f.Hostname, err = os.Hostname(); err != nil {
 		return f, fmt.Errorf("hostname: %w", err)
 	}
-	if f.OS, err = readOSRelease("/etc/os-release"); err != nil {
+	if f.OS, err = ReadOS(); err != nil {
 		return f, err
 	}
 	u, err := loginUser()
@@ -97,6 +100,9 @@ func loginUser() (*user.User, error) {
 	return user.Current()
 }
 
+// ReadOS identifies the distribution of the host it runs on.
+func ReadOS() (OS, error) { return readOSRelease("/etc/os-release") }
+
 func readOSRelease(path string) (OS, error) {
 	fh, err := os.Open(path)
 	if err != nil {
@@ -104,6 +110,7 @@ func readOSRelease(path string) (OS, error) {
 	}
 	defer fh.Close()
 	var o OS
+	var like string
 	sc := bufio.NewScanner(fh)
 	for sc.Scan() {
 		k, v, ok := strings.Cut(sc.Text(), "=")
@@ -118,7 +125,24 @@ func readOSRelease(path string) (OS, error) {
 			o.VersionID = v
 		case "VERSION_CODENAME":
 			o.Codename = v
+		case "ID_LIKE":
+			like = v
 		}
 	}
+	o.Family = family(o.ID, like)
 	return o, sc.Err()
+}
+
+// family derives the distribution family from os-release's ID and ID_LIKE.
+// Fedora has no ID_LIKE; its derivatives name it, or rhel, in theirs.
+func family(id, like string) string {
+	for _, name := range append([]string{id}, strings.Fields(like)...) {
+		switch name {
+		case "debian", "ubuntu":
+			return "debian"
+		case "rhel", "fedora", "centos":
+			return "rhel"
+		}
+	}
+	return ""
 }

@@ -18,6 +18,7 @@ var hostType = cty.Object(map[string]cty.Type{
 		"id":         cty.String,
 		"version_id": cty.String,
 		"codename":   cty.String,
+		"family":     cty.String,
 	}),
 	"arch":     cty.String,
 	"hostname": cty.String,
