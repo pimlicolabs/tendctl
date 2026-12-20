@@ -21,6 +21,8 @@ func markCreated(f *os.File) error { return nil }
 
 func createdByTend(path string) (bool, error) { return false, nil }
 
+func fdCreatedByTend(f *os.File) (bool, error) { return false, nil }
+
 func copyFdXattrs(dst, src *os.File, name string) error { return nil }
 
 func copyXattrs(src, dst string) error { return nil }

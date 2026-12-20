@@ -1,7 +1,9 @@
 package resources
 
 import (
+	"crypto/rsa"
 	"encoding/base64"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -22,6 +24,22 @@ const (
 	testEd25519Cert = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAICgxujbIhCx1KE57TVoDs7pGGBTHDexdY3JfpLeGiwuVAAAAIIcBZLkUtWYH/wAfDxSV4KVs6zaBcYhCyhoZR8isnTnqAAAAAAAAAAAAAAABAAAACXVzZXItY2VydAAAAAoAAAAGdGVzdGVyAAAAAAAAAAD//////////wAAAAAAAACCAAAAFXBlcm1pdC1YMTEtZm9yd2FyZGluZwAAAAAAAAAXcGVybWl0LWFnZW50LWZvcndhcmRpbmcAAAAAAAAAFnBlcm1pdC1wb3J0LWZvcndhcmRpbmcAAAAAAAAACnBlcm1pdC1wdHkAAAAAAAAADnBlcm1pdC11c2VyLXJjAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIPQIHEATDebY4gsDT4LcbcILmnOPEm3/mRcBRJWD8apsAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEC9XjQG/Cy0B9eATlgyvGm+6pXY9leu6nlV48eYhDAkDOtjLWLe7B2nXCPFGDMaHCYB8o1xBsqgMPcbov27toYF"
 )
 
+// testRSAKey is an ssh-rsa public key whose modulus has the given bits:
+// 2^(bits-1)+1, no real key, but one that parsers read like any other.
+func testRSAKey(bits int) string {
+	n := new(big.Int).Lsh(big.NewInt(1), uint(bits-1))
+	pub, err := ssh.NewPublicKey(&rsa.PublicKey{N: n.Or(n, big.NewInt(1)), E: 65537})
+	if err != nil {
+		panic(err)
+	}
+	return pub.Type() + " " + base64.StdEncoding.EncodeToString(pub.Marshal())
+}
+
+var (
+	testRSA768  = testRSAKey(768)
+	testRSA1024 = testRSAKey(1024)
+)
+
 func TestParseKey(t *testing.T) {
 	fields := func(key string) (string, string) {
 		typ, blob, _ := strings.Cut(key, " ")
@@ -39,6 +57,10 @@ func TestParseKey(t *testing.T) {
 		{testRSA + " rsa key", "", "", "SHA256:HG029ORyZxHci97Mx4FIKm4kB54IlWzBfJiBSG60gJM"},
 		{testSKECDSA + " user@host", "", "", "SHA256:zlbSN9Lz00OgX5vaw8pJEJZ2g0fmNvZCEuDUU7jMkTY"},
 		{testSKEd25519 + " user@host", "", "", "SHA256:DHjX6VrEP/o3SrJoKklwB2G3WlCxTaPABrpKBH6ZmQw"},
+		// The smallest and largest RSA keys OpenSSH reads.
+		{testRSA1024, "", "", "SHA256:TmSdNd3srqMNoW9o0wUlDDpp95ZqXdroNK3QuD6eWjI"},
+		{testRSAKey(16384), "", "", "SHA256:R79tKCrT82fagTFW5iOxVjaGA3yjEpHnc4enARbBJns"},
+		{rsaCert(t, testRSA, testEd25519), "", "", ""},
 		{testEd25519Cert + " alice@example", "", "", ""},
 		// Set padding bits decode to the same data: blob is the canonical
 		// text.
@@ -81,10 +103,37 @@ func TestParseKey(t *testing.T) {
 		"no-pty " + testEd25519:                      "the key data is not base64: ",
 		`from="10.0.0.1" ` + testRSA:                 "the key data is not base64: ",
 		"ssh-ed25519-cert-v01@openssh.com " + edBlob: "the key data is a ssh-ed25519 key, not ssh-ed25519-cert-v01@openssh.com",
+		// RSA moduli OpenSSH does not read: ssh-keygen -l calls each "not a
+		// public key file" on OpenSSH 8.0 to 10.6.
+		testRSA768 + " small":               "invalid ssh-rsa key: its modulus has 768 bits: OpenSSH reads RSA keys of 1024 bits or more",
+		testRSAKey(1023):                    "invalid ssh-rsa key: its modulus has 1023 bits",
+		testRSAKey(16385):                   "invalid ssh-rsa key: ssh: rsa modulus too large", // x/crypto's own bound
+		rsaCert(t, testRSA768, testEd25519): "invalid ssh-rsa-cert-v01@openssh.com key: its modulus has 768 bits",
+		rsaCert(t, testEd25519, testRSA768): "invalid ssh-ed25519-cert-v01@openssh.com key: its modulus has 768 bits",
 	} {
 		typ, blob, err := parseKey(text)
 		if err == nil || !strings.HasPrefix(err.Error(), want) || typ != "" || blob != "" {
 			t.Errorf("%q: %q %q, error %v, want %q", text, typ, blob, err, want)
 		}
 	}
+}
+
+// rsaCert is a user certificate on key, as a .pub file writes it, signed
+// by ca with a blank signature, which parsers do not check.
+func rsaCert(t *testing.T, key, ca string) string {
+	t.Helper()
+	parse := func(text string) ssh.PublicKey {
+		_, b64, _ := strings.Cut(text, " ")
+		data, _ := base64.StdEncoding.DecodeString(b64)
+		k, err := ssh.ParsePublicKey(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	c := &ssh.Certificate{
+		Key: parse(key), CertType: ssh.UserCert, ValidBefore: ssh.CertTimeInfinity,
+		SignatureKey: parse(ca), Signature: &ssh.Signature{Format: "x", Blob: make([]byte, 64)},
+	}
+	return c.Type() + " " + base64.StdEncoding.EncodeToString(c.Marshal())
 }

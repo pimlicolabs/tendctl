@@ -58,6 +58,20 @@ func createdByTend(path string) (bool, error) {
 	return false, fmt.Errorf("read %s of %s: %w", createdXattr, path, err)
 }
 
+// fdCreatedByTend reports whether f, opened through an os.Root, carries
+// markCreated's mark: read from the descriptor, never from a path a user
+// could swap.
+func fdCreatedByTend(f *os.File) (bool, error) {
+	_, err := unix.Fgetxattr(int(f.Fd()), createdXattr, nil)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, unix.ENODATA) || unsupported(err):
+		return false, nil
+	}
+	return false, fmt.Errorf("read %s of %s: %w", createdXattr, f.Name(), err)
+}
+
 // xattrBuf calls get with a buffer large enough for its result: get is
 // first asked for the size, and again while the value grows meanwhile.
 func xattrBuf(get func(buf []byte) (int, error)) ([]byte, error) {

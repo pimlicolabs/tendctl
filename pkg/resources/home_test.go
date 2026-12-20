@@ -418,6 +418,27 @@ func TestEnsureSSHDir(t *testing.T) {
 		}
 	})
 
+	t.Run("marked as tend's", func(t *testing.T) {
+		home, r, a := testHome(t)
+		needXattr(t, home, "x")
+		if _, err := ensureSSHDir(r, a); err != nil {
+			t.Fatal(err)
+		}
+		if mine, err := createdByTend(filepath.Join(home, ".ssh")); err != nil || !mine {
+			t.Fatalf("created .ssh: %v, %v", mine, err)
+		}
+		existing, r, a := testHome(t)
+		if err := os.Mkdir(filepath.Join(existing, ".ssh"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ensureSSHDir(r, a); err != nil {
+			t.Fatal(err)
+		}
+		if mine, err := createdByTend(filepath.Join(existing, ".ssh")); err != nil || mine {
+			t.Fatalf("existing .ssh: %v, %v", mine, err)
+		}
+	})
+
 	t.Run("existing left alone", func(t *testing.T) {
 		home, r, a := testHome(t)
 		if err := os.Mkdir(filepath.Join(home, ".ssh"), 0o755); err != nil {

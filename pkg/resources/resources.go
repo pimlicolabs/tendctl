@@ -18,6 +18,7 @@ func Registry() resource.Registry {
 		AptPackage,
 		Group,
 		User,
+		AuthorizedKey,
 		GitConfig,
 		GitRepo,
 		Exec,

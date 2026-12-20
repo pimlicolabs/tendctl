@@ -358,8 +358,8 @@ func writeInPlaceIn(r *os.Root, name string, content []byte) error {
 }
 
 // ensureSSHDir makes .ssh in r, the user's home, when nothing is there:
-// 0700, owned by the user and their primary group; its SELinux label comes
-// from policy (ssh_home_t). An existing directory, or a link to one inside
+// 0700, owned by the user and their primary group, marked as tend's
+// (markCreated); its SELinux label comes from policy (ssh_home_t). An existing directory, or a link to one inside
 // the home, is left alone (created false). Anything else is an error. On a
 // failure it removes what it made.
 func ensureSSHDir(r *os.Root, a account) (created bool, err error) {
@@ -399,9 +399,10 @@ func ensureSSHDir(r *os.Root, a account) (created bool, err error) {
 	return true, nil
 }
 
-// ownDir gives the directory name in r its owner and mode, through its
-// descriptor. The mode comes last, and drops the setgid bit a directory
-// inherits from a setgid parent.
+// ownDir gives the new directory name in r its owner and mode, and marks
+// it as tend's (markCreated), through its descriptor. The mode comes after
+// the owner, and drops the setgid bit a directory inherits from a setgid
+// parent.
 func ownDir(r *os.Root, name string, uid, gid int, mode fs.FileMode) error {
 	d, err := r.Open(name)
 	if err != nil {
@@ -411,5 +412,8 @@ func ownDir(r *os.Root, name string, uid, gid int, mode fs.FileMode) error {
 	if err := d.Chown(uid, gid); err != nil {
 		return err
 	}
-	return d.Chmod(mode)
+	if err := d.Chmod(mode); err != nil {
+		return err
+	}
+	return markCreated(d)
 }
