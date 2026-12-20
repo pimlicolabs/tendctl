@@ -617,6 +617,29 @@ exec "marker" {
 	})
 }
 
+// TestAgentEnvironment: every command the agent runs gets systemd's default
+// PATH, which sudo's secure_path on the RHEL family lacks /usr/local/bin
+// from, and the C locale without LANGUAGE, whatever ssh and sudo pass on.
+func TestAgentEnvironment(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f /tmp/tend-env")
+		g := h.graph(`
+exec "env" {
+  command = "printf '%s|%s|%s' \"$LC_ALL\" \"$${LANGUAGE-unset}\" \"$PATH\" > /tmp/tend-env"
+  creates = "/tmp/tend-env"
+  undo    = "rm -f /tmp/tend-env"
+}`)
+		h.apply(g)
+		if got := h.sh("cat /tmp/tend-env"); got != "C|unset|/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" {
+			t.Fatalf("environment: %q", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists("/tmp/tend-env") {
+			t.Fatal("undo did not run")
+		}
+	})
+}
+
 func TestExecGuardFailingAfterRunIsAnError(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		g := h.graph(`

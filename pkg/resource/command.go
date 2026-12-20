@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os/exec"
 	"os/user"
 	"strconv"
@@ -56,6 +57,20 @@ func (c *Ctx) Run(cmd Command) (string, error) {
 func UserMissing(err error) bool {
 	var unknown user.UnknownUserError
 	return errors.As(err, &unknown)
+}
+
+// CommandMissing reports whether err says the command does not exist:
+// exec.ErrNotFound for a name, fs.ErrNotExist for an absolute path.
+// Like UserMissing, it lets Read report a resource absent while its tool
+// is not installed yet: the same apply may install it.
+//
+// Run wraps the error of starting the command, so both reach errors.Is. A
+// command that ran and failed gives an *exec.ExitError, which is never
+// CommandMissing, whatever it printed. ENOENT at start also covers a script
+// whose interpreter (#!) is missing, which counts as the tool missing, and a
+// missing working directory, which callers that choose one check first.
+func CommandMissing(err error) bool {
+	return errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist)
 }
 
 // runAs makes p run as the named user.

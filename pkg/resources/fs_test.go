@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -768,7 +769,11 @@ func TestManagedPathsOfExistingTypes(t *testing.T) {
 		}
 		return s
 	}
-	repo := decode(AptRepository, `{"name":"docker","uri":"https://download.docker.com/linux/ubuntu","suite":"noble","key":"-----BEGIN PGP PUBLIC KEY BLOCK-----"}`)
+	key, err := json.Marshal(pgpTestdata(t, "github-cli.asc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := decode(AptRepository, `{"name":"docker","uri":"https://download.docker.com/linux/ubuntu","suite":"noble","key":`+string(key)+`}`)
 	paths, err := AptRepository.ManagedPaths(nil, repo)
 	if err != nil || strings.Join(paths, " ") != "/etc/apt/sources.list.d/docker.sources /etc/apt/keyrings/docker.asc" {
 		t.Fatalf("apt_repository: %v, %v", paths, err)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,54 +47,64 @@ var AptPackage = resource.Define[AptPackageSpec, aptObserved, struct{}]("apt_pac
 
 func (aptImpl) ID(s *AptPackageSpec) string { return s.Name }
 
-// aptLockWait is how long apt-get waits for other apt runs, such as
-// unattended upgrades, to release apt's locks.
+// aptLockWait is how long apt, dpkg and debconf tools wait for other runs,
+// such as unattended upgrades, to release their locks.
 const aptLockWait = 10 * time.Minute
 
-// aptGet runs apt-get non-interactively, waiting for other apt runs. apt
-// waits for the dpkg locks itself (DPkg::Lock::Timeout) but tries the
-// package-list and archive locks only once, so it fails while another apt-get
-// holds them: on a new machine, apt-daily's update and download of upgrades.
-// aptGet runs it again until the locks are free, within the same wait.
-func aptGet(c *resource.Ctx, args ...string) error {
-	deadline := time.Now().Add(aptLockWait)
-	logged := ""
-	for {
-		wait := max(int(time.Until(deadline).Seconds()), 1)
-		out, err := c.Run(resource.Command{
-			Name: "apt-get",
-			Args: append([]string{"-o", fmt.Sprintf("DPkg::Lock::Timeout=%d", wait)}, args...),
-			// LC_ALL=C keeps the lock error in English, as aptLocked reads it.
-			Env: []string{"DEBIAN_FRONTEND=noninteractive", "LC_ALL=C"},
-		})
-		locked := aptLocked(out)
-		if err == nil || locked == "" || time.Now().After(deadline) {
-			return err
-		}
-		if locked != logged {
-			c.Logf("waiting: %s", locked)
-			logged = locked
-		}
-		select {
-		case <-c.Done():
-			return err
-		case <-time.After(5 * time.Second):
-		}
-	}
+// aptRun runs an apt, dpkg or debconf tool with DEBIAN_FRONTEND=noninteractive,
+// through retryBusy for aptLockWait, again while aptLocked finds another
+// process's lock in its output. cmd builds the command for the seconds
+// left, which apt-get takes as DPkg::Lock::Timeout. It sets no locale: the
+// agent runs every command in the C locale, which keeps the lock lines in
+// English.
+func aptRun(c *resource.Ctx, cmd func(waitSeconds int) resource.Command) (string, error) {
+	return retryBusy(c, aptLockWait, func(left time.Duration) (string, error) {
+		run := cmd(int(left.Seconds()))
+		run.Env = append(slices.Clip(run.Env), "DEBIAN_FRONTEND=noninteractive")
+		return c.Run(run)
+	}, aptLocked)
 }
 
-// aptLocked returns apt-get's error line saying another process holds one of
-// its locks, or "" if its output has none.
+// aptGet runs apt-get with args through aptRun. apt-get waits for dpkg's
+// locks itself (DPkg::Lock::Timeout) but tries the package-list and archive
+// locks only once, so it fails while another apt-get holds them: on a new
+// machine, apt-daily's update and download of upgrades. aptRun runs it
+// again until they are free, within the same wait.
+func aptGet(c *resource.Ctx, args ...string) (string, error) {
+	return aptRun(c, func(wait int) resource.Command {
+		return resource.Command{
+			Name: "apt-get",
+			Args: append([]string{"-o", fmt.Sprintf("DPkg::Lock::Timeout=%d", wait)}, args...),
+		}
+	})
+}
+
+// aptLocked returns the line of out that says another process holds a lock
+// the tool needs, trimmed, or "":
+//   - apt's "E: Could not get lock ...", without "E: ";
+//   - dpkg's "dpkg: error: dpkg frontend lock was locked by ..." (or
+//     "database lock"), which apt-mark passes on from dpkg --set-selections;
+//   - debconf's "debconf: DbDriver "config": ... is locked by another
+//     process: ...", for its config, passwords or templates database.
 func aptLocked(out string) string {
 	for line := range strings.Lines(out) {
-		if strings.HasPrefix(line, "E: Could not get lock ") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "E: "))
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "E: Could not get lock "):
+			return strings.TrimPrefix(line, "E: ")
+		case strings.HasPrefix(line, "dpkg: error: dpkg ") && strings.Contains(line, " lock was locked by "):
+			return line
+		case strings.HasPrefix(line, "debconf: DbDriver ") && strings.Contains(line, " is locked by another process"):
+			return line
 		}
 	}
 	return ""
 }
 
 func (aptImpl) Read(c *resource.Ctx, s *AptPackageSpec) (aptObserved, bool, error) {
+	if err := requireFamily("apt_package", "debian"); err != nil {
+		return aptObserved{}, false, err
+	}
 	out, err := c.Exec("dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Version}", s.Name)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
@@ -140,7 +151,8 @@ func aptInstall(c *resource.Ctx, s *AptPackageSpec) error {
 		pkg += "=" + s.Version
 	}
 	c.Logf("apt-get install %s", pkg)
-	return aptGet(c, "install", "-y", "-q", "--allow-downgrades", pkg)
+	_, err := aptGet(c, "install", "-y", "-q", "--allow-downgrades", pkg)
+	return err
 }
 
 // aptUpdate refreshes the package lists: once per run before the first
@@ -148,7 +160,8 @@ func aptInstall(c *resource.Ctx, s *AptPackageSpec) error {
 func aptUpdate(c *resource.Ctx, force bool) error {
 	update := func() error {
 		c.Logf("apt-get update")
-		return aptGet(c, "update", "-q")
+		_, err := aptGet(c, "update", "-q")
+		return err
 	}
 	ran := false
 	err := c.Once("apt-get update", func() error {
@@ -165,5 +178,6 @@ func (aptImpl) Delete(c *resource.Ctx, s *AptPackageSpec, own state.Ownership, _
 	if own == state.Adopted {
 		return nil
 	}
-	return aptGet(c, "remove", "-y", "-q", s.Name)
+	_, err := aptGet(c, "remove", "-y", "-q", s.Name)
+	return err
 }

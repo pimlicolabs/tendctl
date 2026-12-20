@@ -34,10 +34,8 @@ func (s *AptRepositorySpec) Normalize() error {
 	if len(s.Components) == 0 {
 		s.Components = []string{"main"}
 	}
-	if !strings.Contains(s.Key, "-----BEGIN PGP PUBLIC KEY BLOCK-----") {
-		return errors.New("key must be an ASCII-armored public key; convert a binary key with gpg --enarmor or gpg --export --armor")
-	}
-	return nil
+	_, err := parsePGPKeys(s.Key)
+	return err
 }
 
 func (s *AptRepositorySpec) keyPath() string {
@@ -86,6 +84,9 @@ func (repoImpl) ManagedPaths(c *resource.Ctx, s *AptRepositorySpec) ([]string, e
 }
 
 func (repoImpl) Read(c *resource.Ctx, s *AptRepositorySpec) (repoObserved, bool, error) {
+	if err := requireFamily("apt_repository", "debian"); err != nil {
+		return repoObserved{}, false, err
+	}
 	var o repoObserved
 	exists := false
 	for path, sum := range map[string]*string{s.keyPath(): &o.KeySHA256, s.sourcesPath(): &o.SourcesSHA256} {

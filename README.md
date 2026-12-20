@@ -141,7 +141,11 @@ JSON graph, using facts it first collects from the host. It copies its own
 binary to the host and runs it there as an agent, as root (via `sudo`, with
 the password in `TEND_SUDO_PASSWORD` when one is needed). The agent locks the
 host, reads the state in `/var/lib/tend`, refreshes every resource, plans, and
-applies, saving state after every resource.
+applies, saving state after every resource. Every command it runs, an
+`exec`'s included, gets systemd's default `PATH`
+(`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`) and the C
+locale (`LC_ALL=C`, without `LANGUAGE`), whatever the ssh session and sudo
+pass on, so tools print the same English messages on every host.
 
 State records whether tend **created** each resource or **adopted** one that
 was already there. Removing a created resource deletes it; removing an adopted
