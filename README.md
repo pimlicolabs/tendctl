@@ -137,9 +137,12 @@ applies, saving state after every resource.
 
 State records whether tend **created** each resource or **adopted** one that
 was already there. Removing a created resource deletes it; removing an adopted
-one restores the original (tend keeps a backup). Renaming a resource in the
-config, or giving its identity (such as its path) to another resource of the
-same type, moves its record without touching the host.
+one restores the original (tend keeps a backup). Resources removed together
+go in reverse order: each before those it depends on, and a path before the
+directory that holds it, the old path of a resource that moves out of it
+included. Renaming a resource in the config, or giving its identity (such as
+its path) to another resource of the same type, moves its record without
+touching the host.
 
 Changes made by hand to managed resources are shown as "changed outside tend"
 and overwritten by the next apply, except attributes listed in

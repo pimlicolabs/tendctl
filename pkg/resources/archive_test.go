@@ -225,7 +225,7 @@ func createArchive(c *resource.Ctx, s *ArchiveSpec) (archiveData, state.Ownershi
 }
 
 // converged fails the test unless s reads as its desired state.
-func converged(t *testing.T, c *resource.Ctx, s *ArchiveSpec) {
+func archiveConverged(t *testing.T, c *resource.Ctx, s *ArchiveSpec) {
 	t.Helper()
 	o, exists, err := archiveImpl{}.Read(c, s)
 	want, _ := archiveImpl{}.Desired(c, s)
@@ -428,7 +428,7 @@ func TestArchiveOddTars(t *testing.T) {
 	if _, _, err := createArchive(c, sparse); err != nil {
 		t.Fatal(err)
 	}
-	converged(t, c, sparse)
+	archiveConverged(t, c, sparse)
 	got := read(t, filepath.Join(sparse.Path, "f"))
 	if len(got) != 1048580 || !strings.HasPrefix(got, "head\x00") || !strings.HasSuffix(got, "\x00tail") || strings.Trim(got[4:len(got)-4], "\x00") != "" {
 		t.Fatalf("f: %d bytes, %q...%q", len(got), got[:8], got[len(got)-8:])
@@ -574,7 +574,7 @@ func TestArchiveFormats(t *testing.T) {
 		if _, own, err := createArchive(c, s); err != nil || own != state.Owned {
 			t.Fatalf("%s: %v, %s", f.name, err, own)
 		}
-		converged(t, c, s)
+		archiveConverged(t, c, s)
 		m, err := readManifest(c, s.Path)
 		if err != nil || m == nil {
 			t.Fatalf("%s: manifest %v", f.name, err)
@@ -644,7 +644,7 @@ func TestArchiveExtract(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(filepath.Join(s.Path, "ro"), 0o755) })
-	converged(t, c, s)
+	archiveConverged(t, c, s)
 	got := treeListing(t, s.Path)
 	uid := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
 	mtime := archiveTime.Local().String()
@@ -818,7 +818,7 @@ func TestArchiveChanges(t *testing.T) {
 	if _, _, err := createArchive(c, s); err != nil {
 		t.Fatal(err)
 	}
-	converged(t, c, s)
+	archiveConverged(t, c, s)
 	p := func(rel string) string { return filepath.Join(s.Path, rel) }
 	f, _ := os.OpenFile(p("share/doc.txt"), os.O_APPEND|os.O_WRONLY, 0)
 	f.WriteString("appended\n")
@@ -865,7 +865,7 @@ func TestArchiveChanges(t *testing.T) {
 	if err := (archiveImpl{}).Update(c, s, o, archiveData{}); err != nil {
 		t.Fatal(err)
 	}
-	converged(t, c, s)
+	archiveConverged(t, c, s)
 	if read(t, p("share/managed")) != "tend's own" || read(t, p("share/doc.txt")) != "the documentation\n" {
 		t.Fatal("not converged")
 	}
@@ -900,7 +900,7 @@ func TestArchiveUpdate(t *testing.T) {
 	if err := (archiveImpl{}).Update(c, v2, o, d); err != nil {
 		t.Fatal(err)
 	}
-	converged(t, c, v2)
+	archiveConverged(t, c, v2)
 	if read(t, p("bin/tool")) != "#!/bin/sh\necho tool 2.0\n" || read(t, p("etc/new.txt")) != "new\n" ||
 		read(t, p("logs/a")) != "log" || read(t, p("lib/extra")) != "extra" {
 		t.Fatal("not updated")
@@ -950,7 +950,7 @@ func TestArchiveAdoptsAndRestores(t *testing.T) {
 	if err != nil || own != state.Adopted {
 		t.Fatalf("%v, %s", err, own)
 	}
-	converged(t, c, s)
+	archiveConverged(t, c, s)
 	if d.Backup != backupPath(c, s.Path, s.Path) || d.Original == nil || d.Original.Mode != "0750" {
 		t.Fatalf("data %+v", d)
 	}
@@ -968,7 +968,7 @@ func TestArchiveAdoptsAndRestores(t *testing.T) {
 	if err := (archiveImpl{}).Update(c, v2, o, d); err != nil {
 		t.Fatal(err)
 	}
-	converged(t, c, v2)
+	archiveConverged(t, c, v2)
 
 	if err := (archiveImpl{}).Delete(c, v2, state.Adopted, d); err != nil {
 		t.Fatal(err)
@@ -1092,7 +1092,7 @@ func TestArchiveBackupOnAnotherFilesystem(t *testing.T) {
 	if err != nil || own != state.Adopted {
 		t.Fatalf("%v, %s", err, own)
 	}
-	converged(t, c, s)
+	archiveConverged(t, c, s)
 	if err := (archiveImpl{}).Delete(c, s, own, d); err != nil {
 		t.Fatal(err)
 	}
@@ -1148,7 +1148,7 @@ func TestArchiveLinkInPlaceOfDirectory(t *testing.T) {
 			if err := (archiveImpl{}).Update(c, s, o, d); err != nil {
 				t.Fatal(err)
 			}
-			converged(t, c, s)
+			archiveConverged(t, c, s)
 			intact(t, mine)
 			if read(t, filepath.Join(s.Path, "lib/old")) != "old" {
 				t.Fatal("lib not put back")
@@ -1160,7 +1160,7 @@ func TestArchiveLinkInPlaceOfDirectory(t *testing.T) {
 			if err := (archiveImpl{}).Update(c, up, o, d); err != nil {
 				t.Fatal(err)
 			}
-			converged(t, c, up)
+			archiveConverged(t, c, up)
 			intact(t, mine)
 			if fi, err := os.Lstat(filepath.Join(s.Path, "lib")); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
 				t.Fatalf("lib: %v, %v", fi, err)
@@ -1208,7 +1208,7 @@ func TestArchiveReplacesOnlyWhatDiffers(t *testing.T) {
 	if err := (archiveImpl{}).Update(c, s, o, d); err != nil {
 		t.Fatal(err)
 	}
-	converged(t, c, s)
+	archiveConverged(t, c, s)
 	for rel, ino := range before {
 		if inode(rel) != ino {
 			t.Errorf("repairing share/doc.txt replaced %s", rel)
@@ -1221,7 +1221,7 @@ func TestArchiveReplacesOnlyWhatDiffers(t *testing.T) {
 	if err := (archiveImpl{}).Update(c, v2, o, d); err != nil {
 		t.Fatal(err)
 	}
-	converged(t, c, v2)
+	archiveConverged(t, c, v2)
 	if inode("bin/tool") == before["bin/tool"] || read(t, p("bin/tool")) != "#!/bin/sh\necho tool 2.0\n" {
 		t.Error("bin/tool not replaced")
 	}
@@ -1272,8 +1272,8 @@ func nestedPair(t *testing.T, c *resource.Ctx, dir, page string) (outer, inner *
 	if d.Backup == "" {
 		t.Fatal("the application's Create backed up nothing")
 	}
-	converged(t, c, outer)
-	converged(t, c, inner)
+	archiveConverged(t, c, outer)
+	archiveConverged(t, c, inner)
 	return outer, inner, d
 }
 
@@ -1305,8 +1305,8 @@ func TestArchiveNested(t *testing.T) {
 	if err := (archiveImpl{}).Update(c, v2, o, archiveData{}); err != nil {
 		t.Fatal(err)
 	}
-	converged(t, c, v2)
-	converged(t, c, inner)
+	archiveConverged(t, c, v2)
+	archiveConverged(t, c, inner)
 	if got := read(t, filepath.Join(inner.Path, "index.html")); got != "app's page" {
 		t.Fatalf("index.html: %q", got)
 	}
@@ -1314,7 +1314,7 @@ func TestArchiveNested(t *testing.T) {
 	if err := (archiveImpl{}).Delete(c, v2, state.Owned, archiveData{}); err != nil {
 		t.Fatal(err)
 	}
-	converged(t, c, inner)
+	archiveConverged(t, c, inner)
 	gone(t, filepath.Join(outer.Path, "bin"))
 	// Removing the application, recorded owned, puts back what it replaced.
 	c.Leaving = map[string]bool{inner.Path: true}
@@ -1340,7 +1340,7 @@ func TestArchiveNestedRemoval(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.Managed, c.Leaving = map[string]bool{outer.Path: true}, nil
-		converged(t, c, outer)
+		archiveConverged(t, c, outer)
 		gone(t, d.Backup, manifestPath(c, inner.Path))
 	})
 	// The application refers to the server, so it goes first.
@@ -1445,7 +1445,7 @@ func TestArchiveAdoptedUpgradeUnderReplacedFile(t *testing.T) {
 	if err := (archiveImpl{}).Update(c, v2, o, d); err != nil {
 		t.Fatal(err)
 	}
-	converged(t, c, v2)
+	archiveConverged(t, c, v2)
 	if got := read(t, filepath.Join(app, "conf/b")); got != "b from v2" {
 		t.Fatalf("conf/b: %q", got)
 	}
@@ -1476,7 +1476,7 @@ func TestArchiveRemovalKeepsWhatItDidNotExtract(t *testing.T) {
 		t.Fatalf("got %v\nwant %s", err, want)
 	}
 	sameListing(t, treeListing(t, app), held)
-	converged(t, c, s)
+	archiveConverged(t, c, s)
 
 	if err := os.Remove(filepath.Join(app, "conf/local")); err != nil {
 		t.Fatal(err)
@@ -1530,7 +1530,7 @@ func TestArchiveMovesIntoItself(t *testing.T) {
 	if err := (archiveImpl{}).Delete(c, old, state.Owned, archiveData{}); err != nil {
 		t.Fatal(err)
 	}
-	converged(t, c, moved)
+	archiveConverged(t, c, moved)
 	if _, err := os.Lstat(filepath.Join(old.Path, "a")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("the old a is left: %v", err)
 	}

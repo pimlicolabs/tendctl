@@ -168,7 +168,7 @@ func fetchOnce(c *resource.Ctx, s *DownloadSpec) (retry bool, err error) {
 		return resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests,
 			fmt.Errorf("GET %s: %s", s.URL, resp.Status)
 	}
-	if err := refuseLocked(s.Path, filepath.Dir(s.Path)); err != nil {
+	if err := refuseLockedEntry(s.Path); err != nil {
 		return false, err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(s.Path), "."+filepath.Base(s.Path)+".tend-*")

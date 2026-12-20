@@ -87,7 +87,7 @@ func (linkImpl) Update(c *resource.Ctx, s *SymlinkSpec, _ linkObserved, _ linkDa
 
 // link points path at target, replacing any link there atomically.
 func link(path, target string) error {
-	if err := refuseLocked(path, filepath.Dir(path)); err != nil {
+	if err := refuseLockedEntry(path); err != nil {
 		return err
 	}
 	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tend-link")

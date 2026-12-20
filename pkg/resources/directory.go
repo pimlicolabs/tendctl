@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,6 +21,9 @@ type DirectorySpec struct {
 	Group          string   `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
 	PurgeUnmanaged bool     `hcl:"purge_unmanaged,optional" json:"purge_unmanaged,omitempty" doc:"Delete every entry in the directory that no resource manages: no file, directory or symlink is at it, and no other resource edits or writes it."`
 	PurgeExclude   []string `hcl:"purge_exclude,optional" json:"purge_exclude,omitempty" doc:"Entries purge_unmanaged keeps although no resource manages them, such as the __pycache__ a Python program writes beside its modules: names, or patterns over names as fileset takes them (*, ?, [abc], {a,b}). They are not shown as unmanaged. Omit it to purge every unmanaged entry."`
+	// Attributes has no omitempty: null (not managed) and [] (none set)
+	// differ.
+	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags, as chattr sets them: any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The directory has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the directory, then sets them again, and to remove it. No path tend manages may be inside an immutable or append-only directory."`
 }
 
 func (s *DirectorySpec) Normalize() error {
@@ -44,7 +48,9 @@ func (s *DirectorySpec) Normalize() error {
 		return err
 	}
 	s.Mode, s.Owner, s.Group = m.Mode, m.Owner, m.Group
-	return nil
+	var err error
+	s.Attributes, err = checkAttributes(s.Attributes)
+	return err
 }
 
 func (s *DirectorySpec) meta() meta { return meta{Mode: s.Mode, Owner: s.Owner, Group: s.Group} }
@@ -53,17 +59,23 @@ type dirObserved struct {
 	meta
 	// Unmanaged lists entries a purging directory will delete.
 	Unmanaged []string `json:"unmanaged,omitempty"`
+	// Attributes is observed only when the spec manages them. None set
+	// and [] are both absent.
+	Attributes []string `json:"attributes,omitempty"`
 }
 
 type dirData struct {
 	Original *meta `json:"original,omitempty"`
+	// Attributes are the adopted directory's flags among the four,
+	// recorded whether or not the spec manages them.
+	Attributes []string `json:"attributes,omitempty"`
 }
 
 type dirImpl struct{}
 
 // Directory manages a directory.
 var Directory = resource.Define[DirectorySpec, dirObserved, dirData]("directory",
-	"A directory. Removing a directory tend created deletes it with everything in it, except what other resources in the config manage and the directories that hold it; use lifecycle { on_remove = \"forget\" } for directories that hold data. Removing an adopted directory restores its original permissions and ownership.",
+	"A directory. Removing a directory tend created deletes it with everything in it, except what other resources in the config manage and the directories that hold it; use lifecycle { on_remove = \"forget\" } for directories that hold data. Removing an adopted directory restores its original permissions, ownership and attributes.",
 	true, dirImpl{})
 
 func (dirImpl) ID(s *DirectorySpec) string { return s.Path }
@@ -79,6 +91,11 @@ func (dirImpl) Read(c *resource.Ctx, s *DirectorySpec) (dirObserved, bool, error
 	o := dirObserved{meta: statMeta(fi)}
 	if s.PurgeUnmanaged {
 		if o.Unmanaged, err = unmanaged(c, s.Path, s.PurgeExclude); err != nil {
+			return dirObserved{}, false, err
+		}
+	}
+	if s.Attributes != nil {
+		if o.Attributes, err = readAttributes(s.Path); err != nil {
 			return dirObserved{}, false, err
 		}
 	}
@@ -116,18 +133,61 @@ func excluded(name string, exclude []string) bool {
 }
 
 func (dirImpl) Desired(c *resource.Ctx, s *DirectorySpec) (dirObserved, error) {
-	return dirObserved{meta: s.meta()}, nil
+	// A locked directory refuses every write in it: the config contradicts
+	// itself when it manages a path inside one. A path whose record leaves
+	// the config is removed before the directory is locked.
+	if what, _ := lockWords(attrBits(s.Attributes)); what != "" && c != nil {
+		var inside []string
+		for p := range c.Managed {
+			if p != s.Path && staying(c, p) && (s.Path == "/" || strings.HasPrefix(p, s.Path+"/")) {
+				inside = append(inside, p)
+			}
+		}
+		if len(inside) > 0 {
+			sort.Strings(inside)
+			return dirObserved{}, fmt.Errorf("directory %s is %s, so tend could not manage %s in it", s.Path, what, inside[0])
+		}
+	}
+	return dirObserved{meta: s.meta(), Attributes: s.Attributes}, nil
 }
 
 func (dirImpl) Create(c *resource.Ctx, s *DirectorySpec, existing *dirObserved) (dirData, error) {
-	var d dirData
-	if existing != nil {
-		m := existing.meta
-		d.Original = &m
-	} else if err := mkdirParents(s.Path, s.meta()); err != nil {
-		return d, err
+	converge := func() error {
+		return withAttributes(s.Path, s.Attributes, func() error { return convergeDir(c, s) })
 	}
-	return d, convergeDir(c, s)
+	if existing == nil {
+		// A failed Create leaves nothing: the directory it made goes, empty
+		// as it is. Parents it made stay, as they do at removal.
+		err := mkdirParents(s.Path, s.meta())
+		if err == nil {
+			err = converge()
+		}
+		if err != nil {
+			if fi, _ := lstat(s.Path); fi != nil && fi.IsDir() {
+				// A lock a half-taken flag change left; os.Remove says
+				// if it stays.
+				l, _ := liftLock(s.Path)
+				err = errors.Join(err, os.Remove(s.Path))
+				l.release()
+			}
+			return dirData{}, err
+		}
+		return dirData{}, nil
+	}
+	flags, _, err := readFlags(s.Path)
+	if err != nil {
+		return dirData{}, err
+	}
+	m := existing.meta
+	d := dirData{Original: &m, Attributes: attrNames(flags)}
+	if err := converge(); err != nil {
+		// Put back what changed, as a removal would.
+		if fi, lerr := lstat(s.Path); lerr == nil && fi != nil {
+			err = errors.Join(err, restoreMeta(s.Path, fi, m, managedOriginal(s.Attributes, d.Attributes)))
+		}
+		return dirData{}, err
+	}
+	return d, nil
 }
 
 // mkdirParents creates path and its missing parents; the parents get mode
@@ -146,7 +206,7 @@ func mkdirParents(path string, m meta) error {
 			return err
 		}
 	}
-	if err := refuseLocked(parent); err != nil {
+	if err := refuseLockedDir(parent); err != nil {
 		return err
 	}
 	if err := os.Mkdir(path, 0o700); err != nil && !os.IsExist(err) {
@@ -156,7 +216,7 @@ func mkdirParents(path string, m meta) error {
 }
 
 func (dirImpl) Update(c *resource.Ctx, s *DirectorySpec, _ dirObserved, _ dirData) error {
-	return convergeDir(c, s)
+	return withAttributes(s.Path, s.Attributes, func() error { return convergeDir(c, s) })
 }
 
 func convergeDir(c *resource.Ctx, s *DirectorySpec) error {
@@ -180,13 +240,14 @@ func convergeDir(c *resource.Ctx, s *DirectorySpec) error {
 }
 
 func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, own state.Ownership, d dirData) error {
-	if own == state.Adopted {
-		if _, err := os.Stat(s.Path); os.IsNotExist(err) {
-			return nil
-		}
-		return applyMeta(s.Path, *d.Original)
+	if own != state.Adopted {
+		return removeUnlocked(s.Path, s.Attributes != nil, func(path string) error { return removeTreeKeeping(c, path) })
 	}
-	return removeTreeKeeping(c, s.Path)
+	fi, err := lstat(s.Path)
+	if err != nil || fi == nil {
+		return err
+	}
+	return restoreMeta(s.Path, fi, *d.Original, managedOriginal(s.Attributes, d.Attributes))
 }
 
 // removeTreeKeeping removes path with everything in it, except what

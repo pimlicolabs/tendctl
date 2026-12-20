@@ -195,11 +195,11 @@ func TestUnlockedPathsPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range paths {
-		restore, err := liftLock(p)
-		if err != nil || restore == nil {
-			t.Fatalf("liftLock(%s): %v", p, err)
+		l, err := liftLock(p)
+		if err != nil || l.f != nil {
+			t.Fatalf("liftLock(%s): %v, held %v", p, err, l.f)
 		}
-		if err := restore(); err != nil {
+		if err := l.restore(); err != nil {
 			t.Fatalf("restore(%s): %v", p, err)
 		}
 	}
@@ -281,11 +281,11 @@ func TestLockedPaths(t *testing.T) {
 	}
 
 	// liftLock and restore.
-	restore, err := liftLock(f)
+	l, err := liftLock(f)
 	if err != nil || flagsOf(t, f)&lockFlags != 0 {
 		t.Fatalf("liftLock: %v, %#x", err, flagsOf(t, f))
 	}
-	if err := restore(); err != nil || flagsOf(t, f)&lockFlags != FS_IMMUTABLE_FL {
+	if err := l.restore(); err != nil || flagsOf(t, f)&lockFlags != FS_IMMUTABLE_FL {
 		t.Fatalf("restore: %v, %#x", err, flagsOf(t, f))
 	}
 
@@ -313,6 +313,45 @@ func TestLockedPaths(t *testing.T) {
 	write(t, a, "a", 0o644)
 	lock(t, a, FS_APPEND_FL)
 	check("append-only", refuseLocked(a), a+" is append-only (chattr +a)")
+}
+
+// TestLockedHardLinkKeepsItsLock: tend lifts a lock only for the change at
+// its own path. The inode it renames over, or removes, keeps its lock at a
+// hard link elsewhere.
+func TestLockedHardLinkKeepsItsLock(t *testing.T) {
+	dir := t.TempDir()
+	needLocks(t, dir)
+	m := myMeta(t, "0644")
+	f, twin := filepath.Join(dir, "f"), filepath.Join(dir, "twin")
+	write(t, f, "original", 0o644)
+	if err := os.Link(f, twin); err != nil {
+		t.Fatal(err)
+	}
+	lock(t, f, FS_IMMUTABLE_FL)
+	lock(t, twin, FS_IMMUTABLE_FL) // the same inode; the cleanup lifts it
+	if err := writeFile(f, []byte("managed"), m, []string{"immutable"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, twin) != "original" || flagsOf(t, twin)&lockFlags != FS_IMMUTABLE_FL {
+		t.Fatalf("after the rewrite, twin: %q, %#x", read(t, twin), flagsOf(t, twin))
+	}
+	if read(t, f) != "managed" || flagsOf(t, f)&lockFlags != FS_IMMUTABLE_FL {
+		t.Fatalf("after the rewrite: %q, %#x", read(t, f), flagsOf(t, f))
+	}
+
+	// Removing the managed path: the twin of the inode removed keeps it.
+	g, gTwin := filepath.Join(dir, "g"), filepath.Join(dir, "g-twin")
+	write(t, g, "g", 0o644)
+	if err := os.Link(g, gTwin); err != nil {
+		t.Fatal(err)
+	}
+	lock(t, gTwin, FS_APPEND_FL)
+	if err := removeUnlocked(g, true, removeFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(g); !os.IsNotExist(err) || flagsOf(t, gTwin)&lockFlags != FS_APPEND_FL {
+		t.Fatalf("after the removal: %v, twin %#x", err, flagsOf(t, gTwin))
+	}
 }
 
 func TestLockedDirectory(t *testing.T) {

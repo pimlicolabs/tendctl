@@ -440,6 +440,140 @@ func TestDeleteOrderReversesCreation(t *testing.T) {
 	}
 }
 
+// TestDeleteOrderRemovesWhatIsInsideFirst: a path is removed before the
+// directories that hold it, so a directory whose removal puts its lock
+// (chattr +i) back finds nothing left to remove in it. depends_on still
+// counts, and records of types that do not claim their path are ordered by
+// depends_on alone; the rest go in reverse creation order.
+func TestDeleteOrderRemovesWhatIsInsideFirst(t *testing.T) {
+	for claims, want := range map[bool]string{
+		true:  "kv.d kv.c kv.b kv.a kv.e",
+		false: "kv.e kv.d kv.c kv.b kv.a",
+	} {
+		f := newFixture(t)
+		f.use(claims, f.kv())
+		var order []string
+		f.engine.OnEvent = func(e Event) {
+			if e.Kind == "start" {
+				order = append(order, e.Address)
+			}
+		}
+		beside := res(t, "d", "/srv/dx", "1")
+		beside.DependsOn = []string{"kv.a"}
+		f.apply(res(t, "a", "/srv/d", "1"), res(t, "b", "/srv/d/sub", "1"), res(t, "c", "/srv/d/sub/f", "1"), beside, res(t, "e", "/", "1"))
+		order = nil
+		p := f.apply()
+		if got := strings.Join(order, " "); got != want {
+			t.Errorf("claims path %v: delete order %s, want %s", claims, got, want)
+		}
+		if got := actions(p); got != strings.ReplaceAll(want, " ", ":delete ")+":delete" {
+			t.Errorf("claims path %v: plan %s", claims, got)
+		}
+	}
+}
+
+// TestDeleteOrderRemovesKeptPathsFirst: a type that edits files inside a
+// directory (a PathKeeper) is removed before the directory, by the paths of
+// the spec it was last applied with.
+func TestDeleteOrderRemovesKeptPathsFirst(t *testing.T) {
+	f := newFixture(t)
+	f.engine.Registry = resource.NewRegistry(
+		resource.Define[kvSpec, kvObserved, kvData]("dir", "", true, f.kv()),
+		resource.Define[kvSpec, kvObserved, kvData]("edit", "", false, kvPaths{f.kv()}),
+	)
+	var order []string
+	f.engine.OnEvent = func(e Event) {
+		if e.Kind == "start" {
+			order = append(order, e.Address)
+		}
+	}
+	at := func(typ, name, key string) graph.Resource {
+		r, err := graph.New(typ, name, kvSpec{Key: key, Value: "1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	// The edits keep /x/k and /x/l, inside dir.a; nothing is in dir.d.
+	f.apply(at("dir", "a", "/x"), at("edit", "b", "k"), at("dir", "d", "/y"), at("edit", "c", "l"))
+	order = nil
+	f.apply()
+	if got := strings.Join(order, " "); got != "edit.c dir.d edit.b dir.a" {
+		t.Fatalf("delete order %s", got)
+	}
+}
+
+// TestDeleteOrderReachesReplacedRecords: a resource that moves out of a
+// directory leaving the config has its old path removed before the
+// directory, though the directory leaves first and the old path is
+// otherwise removed after its replacement exists. The directory's removal
+// would delete what is in it, or lock it again. A replaced record nothing
+// leaving waits for is still removed after its replacement.
+func TestDeleteOrderReachesReplacedRecords(t *testing.T) {
+	f := newFixture(t)
+	f.use(true, f.kv())
+	f.apply(res(t, "d", "/srv/d", "1"), res(t, "f", "/srv/d/f", "1"), res(t, "g", "/srv/g", "1"))
+	f.calls = nil
+	p := f.apply(res(t, "f", "/srv/moved", "1"), res(t, "g", "/srv/h", "1"))
+	if got := actions(p); got != "kv.d:delete kv.f:replace kv.g:replace" {
+		t.Fatalf("plan %s", got)
+	}
+	if got := strings.Join(f.calls, ", "); got != "delete /srv/d/f, delete /srv/d, create /srv/moved, create /srv/h, delete /srv/g" {
+		t.Fatalf("calls: %s", got)
+	}
+	st, err := f.engine.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Resources) != 2 || st.Resources["kv.f"].ID != "/srv/moved" || len(st.Deposed) != 0 {
+		t.Fatalf("state: %+v, deposed %+v", st.Resources, st.Deposed)
+	}
+	if p := f.plan(res(t, "f", "/srv/moved", "1"), res(t, "g", "/srv/h", "1")); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %+v", p)
+	}
+}
+
+// TestDeleteOrderReachesDeposedRecords: a record deposed by an interrupted
+// replace, inside a directory leaving the config, is removed before the
+// directory too, and its removal is announced in that order.
+func TestDeleteOrderReachesDeposedRecords(t *testing.T) {
+	f := newFixture(t)
+	f.use(true, f.kv())
+	f.apply(res(t, "d", "/srv/d", "1"), res(t, "f", "/srv/d/f", "1"))
+	// An apply that stopped after deposing kv.f, before creating /srv/moved.
+	st, err := f.engine.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Deposed = append(st.Deposed, st.Resources["kv.f"])
+	delete(st.Resources, "kv.f")
+	if err := f.engine.Store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	f.calls = nil
+	p := f.apply(res(t, "f", "/srv/moved", "1"))
+	if got := actions(p); got != "kv.f:delete kv.d:delete kv.f:create" {
+		t.Fatalf("plan %s", got)
+	}
+	if got := strings.Join(f.calls, ", "); got != "delete /srv/d/f, delete /srv/d, create /srv/moved" {
+		t.Fatalf("calls: %s", got)
+	}
+}
+
+// TestDeleteOrderReachesReplacedDependents: a replaced record that depended
+// on a record leaving the config is removed before it, as dependents are.
+func TestDeleteOrderReachesReplacedDependents(t *testing.T) {
+	f := newFixture(t)
+	top := res(t, "top", "top", "1")
+	top.DependsOn = []string{"kv.base"}
+	f.apply(res(t, "base", "base", "1"), top)
+	f.calls = nil
+	f.apply(res(t, "top", "top2", "1"))
+	if got := strings.Join(f.calls, ", "); got != "delete top, delete base, create top2" {
+		t.Fatalf("calls: %s", got)
+	}
+}
+
 func TestApprovedPlanMustMatch(t *testing.T) {
 	f := newFixture(t)
 	a := res(t, "a", "k1", "v1")

@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -21,7 +23,7 @@ type Action string
 const (
 	Create  Action = "create"  // make it exist (or adopt it, when Adopt is set)
 	Update  Action = "update"  // converge it to its spec
-	Replace Action = "replace" // its identity changed: create the new one, delete the old (old first for resource.DeleteBeforeReplace types, and for a path whose removal restores or keeps it)
+	Replace Action = "replace" // its identity changed: create the new one, delete the old (old first for resource.DeleteBeforeReplace types, for a path whose removal restores or keeps it, and when a record leaving the config must wait for the old one)
 	Delete  Action = "delete"  // removed from config: undo it
 	Forget  Action = "forget"  // removed from config with on_remove = "forget"
 	Trigger Action = "trigger" // only its trigger action runs, because a trigger changed
@@ -131,9 +133,11 @@ type planned struct {
 	plan  *Plan
 	items []*item // desired resources in dependency order
 	// first holds the records removed before items: those that left the
-	// config, and replaced paths whose removal does not delete them.
+	// config, replaced paths whose removal does not delete them, and the
+	// replaced and deposed records one of them must wait for. late holds
+	// the other replaced and deposed records, removed after items.
 	first   []*state.Record
-	late    []*state.Record   // other replaced and deposed records: removed after items
+	late    []*state.Record
 	actions map[string]Action // delete/forget action per record key
 	deleted map[*state.Record]bool
 }
@@ -339,13 +343,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		return a, nil
 	}
 
-	// Records that leave the config are deleted first, dependents before
-	// what they depend on, so what replaces them finds the host clear and a
-	// resource they triggered reacts to their removal. Replaced records, and
-	// records deposed by an interrupted run, are deleted last, once their
-	// replacements exist; but a replaced path whose removal restores or keeps
-	// it goes first too, as a record leaving the config does, so a purging
-	// directory removes what it leaves in the same apply.
+	// Records that leave the config are deleted first, so what replaces
+	// them finds the host clear and a resource they triggered reacts to
+	// their removal. Replaced records, and records deposed by an interrupted
+	// run, are deleted last, once their replacements exist; but a replaced
+	// path whose removal restores or keeps it goes first too, as a record
+	// leaving the config does, so a purging directory removes what it
+	// leaves in the same apply, and so does one that a record going first
+	// must wait for (deleteOrder).
 	var first, late []*state.Record
 	orphan := map[*state.Record]bool{}
 	for _, addr := range slices.Sorted(maps.Keys(st.Resources)) {
@@ -363,7 +368,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			late = append(late, rec)
 		}
 	}
-	first, late = deleteOrder(first), deleteOrder(late)
+	first, late = deleteOrder(c, first, late, e.Registry)
 	// announced reports whether a replace change announces the removal of
 	// rec: the item's own record, replaced.
 	announced := func(rec *state.Record) bool {
@@ -562,43 +567,118 @@ func deletesPath(rec *state.Record) bool {
 // recKey identifies a record among current and deposed ones.
 func recKey(r *state.Record) string { return r.Address + " " + r.ID }
 
-// deleteOrder sorts records so that each comes before the records it
-// depends on, and otherwise in reverse of the order tend created or adopted
-// them: removal undoes the last change first. Changes that overlap on the
-// host, such as two lines deleted from one file by instances of one
-// for_each, which no depends_on can order, are then undone exactly.
-func deleteOrder(recs []*state.Record) []*state.Record {
-	sort.Slice(recs, func(i, j int) bool {
-		if recs[i].Serial != recs[j].Serial {
-			return recs[i].Serial > recs[j].Serial
+// deleteOrder orders the records that leave the host: first are removed
+// before the desired resources are applied, late after them, once their
+// replacements exist. Each record comes before the records it depends on,
+// and before the records of the directories that hold its paths:
+// dependents, and what is inside a directory, are removed first. A
+// directory's removal may put back what it had before tend, a lock (chattr
+// +i) included, or delete everything in it, and nothing in it is left to
+// remove or restore then; creating it needed no depends_on when it existed
+// already. Otherwise records go in reverse of the order tend created or
+// adopted them, so changes that overlap on the host, such as two lines
+// deleted from one file by instances of one for_each, which no depends_on
+// can order, are undone exactly.
+//
+// The order holds across both lists: a late record that a record of first
+// must wait for, such as the old path of a file that moves out of a
+// directory leaving the config, is removed in first, before its
+// replacement exists. That directory would have deleted or locked the old
+// path before the late removal ran, so waiting keeps nothing.
+func deleteOrder(c *resource.Ctx, first, late []*state.Record, types resource.Registry) ([]*state.Record, []*state.Record) {
+	recs := slices.Concat(first, late)
+	slices.SortFunc(recs, func(a, b *state.Record) int {
+		if a.Serial != b.Serial {
+			return b.Serial - a.Serial
 		}
-		return recKey(recs[i]) < recKey(recs[j])
+		return strings.Compare(recKey(a), recKey(b))
 	})
-	// dependents maps an address to the records that depend on it.
-	dependents := map[string][]*state.Record{}
+	// before maps a record to those removed before it.
+	before := map[*state.Record][]*state.Record{}
+	byAddr := map[string][]*state.Record{}
+	atPath := map[string][]*state.Record{}
+	for _, r := range recs {
+		byAddr[r.Address] = append(byAddr[r.Address], r)
+		if t, ok := types[r.Type]; ok && t.ClaimsPath {
+			atPath[r.ID] = append(atPath[r.ID], r)
+		}
+	}
 	for _, r := range recs {
 		for _, d := range r.DependsOn {
-			dependents[d] = append(dependents[d], r)
+			for _, dep := range byAddr[d] {
+				before[dep] = append(before[dep], r)
+			}
+		}
+		for _, p := range recordPaths(c, types[r.Type], r) {
+			for p != filepath.Dir(p) {
+				p = filepath.Dir(p)
+				for _, dir := range atPath[p] {
+					before[dir] = append(before[dir], r)
+				}
+			}
 		}
 	}
 	done := map[*state.Record]bool{}
-	var out []*state.Record
+	var order []*state.Record
 	var visit func(r *state.Record)
 	visit = func(r *state.Record) {
 		if done[r] {
 			return
 		}
 		done[r] = true
-		// Everything that depends on r must be deleted before r.
-		for _, other := range dependents[r.Address] {
+		for _, other := range before[r] {
 			visit(other)
 		}
-		out = append(out, r)
+		order = append(order, r)
 	}
 	for _, r := range recs {
 		visit(r)
 	}
-	return out
+
+	// early holds first and everything removed before one of its records,
+	// directly or not.
+	early := map[*state.Record]bool{}
+	var pull func(r *state.Record)
+	pull = func(r *state.Record) {
+		if early[r] {
+			return
+		}
+		early[r] = true
+		for _, other := range before[r] {
+			pull(other)
+		}
+	}
+	for _, r := range first {
+		pull(r)
+	}
+	var outFirst, outLate []*state.Record
+	for _, r := range order {
+		if early[r] {
+			outFirst = append(outFirst, r)
+		} else {
+			outLate = append(outLate, r)
+		}
+	}
+	return outFirst, outLate
+}
+
+// recordPaths is the host paths a record manages: its ID for a type that
+// claims its path, and the paths a PathKeeper keeps under the spec it was
+// last applied with. A spec that no longer decodes, or whose paths cannot
+// be known, adds none.
+func recordPaths(c *resource.Ctx, t *resource.Type, r *state.Record) []string {
+	if t == nil {
+		return nil
+	}
+	var paths []string
+	if t.ClaimsPath {
+		paths = append(paths, r.ID)
+	}
+	if spec, err := t.Decode(r.Spec); err == nil {
+		kept, _ := t.ManagedPaths(c, spec)
+		paths = append(paths, kept...)
+	}
+	return paths
 }
 
 // diff lists attributes whose values differ between from and to, skipping

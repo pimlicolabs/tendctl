@@ -111,7 +111,10 @@ type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 // ManagedPaths returns absolute, clean paths, or nil when a path cannot be
 // known yet, such as one in the home of a user who does not exist: it is
 // then protected from the next run on. It runs while the plan decodes the
-// config, before anything is read, so it must not read c.Managed.
+// config, before anything is read, so it must not read c.Managed. It also
+// runs on the last applied spec of a record leaving the config, whose paths
+// order its removal before the directories holding them, but do not go in
+// c.Managed.
 type PathKeeper[S any] interface {
 	ManagedPaths(c *Ctx, s *S) ([]string, error)
 }

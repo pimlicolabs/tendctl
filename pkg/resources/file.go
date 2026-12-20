@@ -24,6 +24,9 @@ type FileSpec struct {
 	Sensitive bool `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the content in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off. Set it on files that hold secrets."`
 	// Validate is not observed: it guards writes and changes nothing.
 	Validate string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\"."`
+	// Attributes has no omitempty: null (not managed) and [] (none set)
+	// differ.
+	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags, as chattr sets them: any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The file has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the file, then sets them again, and to remove it."`
 
 	// decoded holds content_base64's bytes, set by Normalize.
 	decoded []byte
@@ -59,7 +62,9 @@ func (s *FileSpec) Normalize() error {
 		return err
 	}
 	s.Mode, s.Owner, s.Group = m.Mode, m.Owner, m.Group
-	return nil
+	var err error
+	s.Attributes, err = checkAttributes(s.Attributes)
+	return err
 }
 
 func (s *FileSpec) meta() meta { return meta{Mode: s.Mode, Owner: s.Owner, Group: s.Group} }
@@ -67,6 +72,9 @@ func (s *FileSpec) meta() meta { return meta{Mode: s.Mode, Owner: s.Owner, Group
 type fileObserved struct {
 	SHA256 string `json:"sha256"`
 	meta
+	// Attributes is observed only when the spec manages them. None set
+	// and [] are both absent.
+	Attributes []string `json:"attributes,omitempty"`
 }
 
 type fileData struct {
@@ -74,6 +82,9 @@ type fileData struct {
 	Backup string `json:"backup,omitempty"`
 	// Original is the adopted file's metadata.
 	Original *meta `json:"original,omitempty"`
+	// Attributes are the adopted file's flags among the four, recorded
+	// whether or not the spec manages them.
+	Attributes []string `json:"attributes,omitempty"`
 }
 
 type fileImpl struct{}
@@ -97,11 +108,17 @@ func (fileImpl) Read(c *resource.Ctx, s *FileSpec) (fileObserved, bool, error) {
 	if err != nil {
 		return fileObserved{}, false, err
 	}
-	return fileObserved{SHA256: sum, meta: statMeta(fi)}, true, nil
+	o := fileObserved{SHA256: sum, meta: statMeta(fi)}
+	if s.Attributes != nil {
+		if o.Attributes, err = readAttributes(s.Path); err != nil {
+			return fileObserved{}, false, err
+		}
+	}
+	return o, true, nil
 }
 
 func (fileImpl) Desired(c *resource.Ctx, s *FileSpec) (fileObserved, error) {
-	return fileObserved{SHA256: sha256Hex(s.bytes()), meta: s.meta()}, nil
+	return fileObserved{SHA256: sha256Hex(s.bytes()), meta: s.meta(), Attributes: s.Attributes}, nil
 }
 
 func (fileImpl) Preview(c *resource.Ctx, s *FileSpec) (resource.Preview, error) {
@@ -132,12 +149,22 @@ func (fileImpl) Create(c *resource.Ctx, s *FileSpec, existing *fileObserved) (fi
 	if err := checkParent(s.Path); err != nil {
 		return d, err
 	}
-	if existing != nil {
-		// A file locked by hand is refused before anything is taken.
-		if err := refuseLocked(s.Path, filepath.Dir(s.Path)); err != nil {
+	// A path locked by hand is refused before anything is taken. A file
+	// whose attributes the spec manages may be locked: writeFile lifts it.
+	if s.Attributes == nil {
+		if err := refuseLocked(s.Path); err != nil {
 			return d, err
 		}
+	}
+	if err := refuseLockedDir(filepath.Dir(s.Path)); err != nil {
+		return d, err
+	}
+	if existing != nil {
 		original, err := os.ReadFile(s.Path)
+		if err != nil {
+			return d, err
+		}
+		flags, _, err := readFlags(s.Path)
 		if err != nil {
 			return d, err
 		}
@@ -149,28 +176,57 @@ func (fileImpl) Create(c *resource.Ctx, s *FileSpec, existing *fileObserved) (fi
 			return d, fmt.Errorf("back up %s: %w", s.Path, err)
 		}
 		m := existing.meta
-		d.Original = &m
+		d.Original, d.Attributes = &m, attrNames(flags)
 	}
-	return d, writeFile(s.Path, s.bytes(), s.meta(), nil, s.Validate)
+	if err := writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate); err != nil {
+		// A failed Create leaves nothing, so the next plan adopts the file
+		// afresh.
+		if d.Backup != "" {
+			os.Remove(d.Backup)
+		}
+		return fileData{}, err
+	}
+	return d, nil
 }
 
 func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ fileData) error {
 	if current.SHA256 != sha256Hex(s.bytes()) {
-		return writeFile(s.Path, s.bytes(), s.meta(), nil, s.Validate)
+		return writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate)
 	}
-	return applyMeta(s.Path, s.meta())
+	return withAttributes(s.Path, s.Attributes, func() error { return applyMeta(s.Path, s.meta()) })
 }
 
 func (fileImpl) Delete(c *resource.Ctx, s *FileSpec, own state.Ownership, d fileData) error {
-	if own == state.Adopted && d.Backup != "" {
-		original, err := os.ReadFile(d.Backup)
+	if own != state.Adopted || d.Backup == "" {
+		return removeUnlocked(s.Path, s.Attributes != nil, removeFile)
+	}
+	original, err := os.ReadFile(d.Backup)
+	if err != nil {
+		return fmt.Errorf("read backup: %w", err)
+	}
+	// Only what differs now is restored, and the flags only when the last
+	// spec managed them: a lock set by hand on a file tend left as it found
+	// it does not block the removal.
+	attrs := managedOriginal(s.Attributes, d.Attributes)
+	fi, err := lstat(s.Path)
+	if err != nil {
+		return err
+	}
+	same := fi != nil && fi.Mode().IsRegular()
+	if same {
+		sum, err := sha256File(s.Path)
 		if err != nil {
-			return fmt.Errorf("read backup: %w", err)
-		}
-		if err := writeFile(s.Path, original, *d.Original, nil, ""); err != nil {
 			return err
 		}
-		return os.Remove(d.Backup)
+		same = sum == sha256Hex(original)
 	}
-	return removeFile(s.Path)
+	if same {
+		err = restoreMeta(s.Path, fi, *d.Original, attrs)
+	} else {
+		err = writeFile(s.Path, original, *d.Original, attrs, "")
+	}
+	if err != nil {
+		return err
+	}
+	return os.Remove(d.Backup)
 }

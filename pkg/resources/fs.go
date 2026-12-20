@@ -249,11 +249,12 @@ func applyMeta(path string, m meta) error {
 // first; %s in it is the path of the new content.
 func writeFile(path string, content []byte, m meta, attrs []string, validate string) error {
 	dir := filepath.Dir(path)
-	locked := []string{dir}
 	if attrs == nil {
-		locked = append(locked, path)
+		if err := refuseLocked(path); err != nil {
+			return err
+		}
 	}
-	if err := refuseLocked(locked...); err != nil {
+	if err := refuseLockedDir(dir); err != nil {
 		return err
 	}
 	// The name starts with a dot and contains one, so directories that skip
@@ -304,16 +305,21 @@ func writeFile(path string, content []byte, m meta, attrs []string, validate str
 	if err := runValidate(validate, tmp.Name(), path); err != nil {
 		return err
 	}
-	restore := func() error { return nil }
+	var replaced lifted
 	if attrs != nil {
-		if restore, err = liftLock(path); err != nil {
+		if replaced, err = liftLock(path); err != nil {
 			return err
 		}
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
-		if rerr := restore(); rerr != nil {
+		if rerr := replaced.restore(); rerr != nil {
 			return fmt.Errorf("%w; and %w", err, rerr)
 		}
+		return err
+	}
+	// The replaced inode left path; a hard link to it elsewhere keeps its
+	// lock.
+	if err := replaced.restore(); err != nil {
 		return err
 	}
 	if want&lockFlags != 0 {
@@ -480,7 +486,7 @@ func editFile(path string, newMeta *idMeta, validate string, edit func(old []byt
 		}
 	}
 	dir := filepath.Dir(target)
-	if err := refuseLocked(dir); err != nil {
+	if err := refuseLockedDir(dir); err != nil {
 		return false, err
 	}
 	content, err := edit(old)
@@ -660,7 +666,7 @@ func backupPath(c *resource.Ctx, key, path string) string {
 
 // moveToBackup moves whatever is at path to backupPath(c, key, path).
 func moveToBackup(c *resource.Ctx, key, path string) (string, error) {
-	if err := refuseLocked(path, filepath.Dir(path)); err != nil {
+	if err := refuseLockedEntry(path); err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
@@ -805,7 +811,7 @@ func fileKind(m os.FileMode) string {
 // file capabilities; the inode flags but the lock bits). dst is created or
 // truncated.
 func copyFile(src, dst string) error {
-	if err := refuseLocked(dst, filepath.Dir(dst)); err != nil {
+	if err := refuseLockedEntry(dst); err != nil {
 		return err
 	}
 	in, err := os.Open(src)
@@ -906,16 +912,9 @@ func keepInode(tmp *os.File, replaced string, managed uint32) error {
 // lockedError is the one error for a path whose flags hold a lock bit, and
 // nil when they hold none.
 func lockedError(path string, flags uint32) error {
-	var what, letters string
-	switch flags & lockFlags {
-	case 0:
+	what, letters := lockWords(flags)
+	if what == "" {
 		return nil
-	case FS_IMMUTABLE_FL:
-		what, letters = "immutable", "i"
-	case FS_APPEND_FL:
-		what, letters = "append-only", "a"
-	default:
-		what, letters = "immutable and append-only", "ia"
 	}
 	return fmt.Errorf("%s is %s (chattr +%s): clear the flag, or manage it with attributes on its file or directory resource", path, what, letters)
 }
@@ -954,7 +953,8 @@ func readFlags(path string) (flags uint32, ok bool, err error) {
 }
 
 // refuseLocked returns lockedError for the first of paths that has a lock
-// bit. Paths readFlags reports !ok for pass.
+// bit. Paths readFlags reports !ok for pass, a link among them: a directory
+// reached through a link is refuseLockedDir's.
 func refuseLocked(paths ...string) error {
 	for _, p := range paths {
 		flags, ok, err := readFlags(p)
@@ -970,38 +970,89 @@ func refuseLocked(paths ...string) error {
 	return nil
 }
 
-// liftLock clears path's lock bits, if it has any. restore sets them again
-// on whatever is at path then. Nothing at path, no lock bit or no flags
-// support: nothing is done and restore does nothing. restore is never nil.
-func liftLock(path string) (restore func() error, err error) {
-	none := func() error { return nil }
-	f, err := openInode(path)
-	if err != nil || f == nil {
-		return none, err
+// refuseLockedDir is refuseLocked for a directory a writer creates, renames
+// or removes an entry in. dir is followed if it is a link, as the kernel
+// follows it (/var/run, or /lib on merged-/usr hosts), and the error names
+// the directory it reaches, which chattr takes. Nothing at dir passes: the
+// write fails with its own error.
+func refuseLockedDir(dir string) error {
+	reached, err := filepath.EvalSymlinks(dir)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return nil
 	}
-	defer f.Close()
-	flags, ok, err := fdFlags(f)
-	if err != nil || !ok || flags&lockFlags == 0 {
-		return none, err
+	if err != nil {
+		return err
 	}
-	lock := flags & lockFlags
-	if err := setFlags(f, 0, lock); err != nil {
-		return none, err
-	}
-	return func() error {
-		f, err := openInode(path)
-		if err != nil || f == nil {
-			return err
-		}
-		defer f.Close()
-		return setFlags(f, lock, 0)
-	}, nil
+	return refuseLocked(reached)
 }
 
-// removeFile removes the file or link at path, after refuseLocked(path,
-// its directory); nothing there is no error.
+// refuseLockedEntry refuses a write that replaces or removes path: path
+// itself (a final link is not followed: the link is what changes) and its
+// directory (refuseLockedDir).
+func refuseLockedEntry(path string) error {
+	if err := refuseLocked(path); err != nil {
+		return err
+	}
+	return refuseLockedDir(filepath.Dir(path))
+}
+
+// lifted is the inode whose lock bits liftLock cleared, held open; the zero
+// value holds none. The lock belongs to the inode, which other hard links
+// may reach: tend lifts it only for the change it makes at its own path.
+type lifted struct {
+	f    *os.File
+	lock uint32
+}
+
+// liftLock clears the lock bits of the regular file or directory at path,
+// if it has any, not following a final link. Nothing at path, no lock bit
+// or no flags support: nothing is done, and the lifted lock holds none.
+func liftLock(path string) (lifted, error) {
+	f, err := openInode(path)
+	if err != nil || f == nil {
+		return lifted{}, err
+	}
+	flags, ok, err := fdFlags(f)
+	if err == nil && ok && flags&lockFlags != 0 {
+		err = setFlags(f, 0, flags&lockFlags)
+		if err == nil {
+			return lifted{f: f, lock: flags & lockFlags}, nil
+		}
+	}
+	f.Close()
+	return lifted{}, err
+}
+
+// restore sets the lifted bits again on the inode and lets it go, unless no
+// link to it is left. Call it when the change fails, and after a change
+// that took the inode away from its path (renaming over it, removing it): a
+// hard link elsewhere, which tend does not manage, keeps its lock.
+func (l lifted) restore() error {
+	if l.f == nil {
+		return nil
+	}
+	defer l.f.Close()
+	fi, err := l.f.Stat()
+	if err != nil {
+		return err
+	}
+	if fi.Sys().(*syscall.Stat_t).Nlink == 0 {
+		return nil
+	}
+	return setFlags(l.f, l.lock, 0)
+}
+
+// release lets the inode go as it is: the caller set its flags anew.
+func (l lifted) release() {
+	if l.f != nil {
+		l.f.Close()
+	}
+}
+
+// removeFile removes the file or link at path, after refuseLockedEntry;
+// nothing there is no error.
 func removeFile(path string) error {
-	if err := refuseLocked(path, filepath.Dir(path)); err != nil {
+	if err := refuseLockedEntry(path); err != nil {
 		return err
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -1010,12 +1061,12 @@ func removeFile(path string) error {
 	return nil
 }
 
-// removeTree is os.RemoveAll after refuseLocked(path, its directory). An
-// entry inside that was locked by hand fails it with lockedError of that
-// entry, or of the directory that holds it: tend lifts no lock it did not
-// set. Entries removed before it stay removed.
+// removeTree is os.RemoveAll after refuseLockedEntry. An entry inside that
+// was locked by hand fails it with lockedError of that entry, or of the
+// directory that holds it: tend lifts no lock it did not set. Entries
+// removed before it stay removed.
 func removeTree(path string) error {
-	if err := refuseLocked(path, filepath.Dir(path)); err != nil {
+	if err := refuseLockedEntry(path); err != nil {
 		return err
 	}
 	err := os.RemoveAll(path)
