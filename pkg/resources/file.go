@@ -1,13 +1,10 @@
 package resources
 
 import (
-	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
-	"unicode/utf8"
-
-	udiff "github.com/aymanbagabas/go-udiff"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/state"
@@ -83,9 +80,6 @@ func (fileImpl) Desired(c *resource.Ctx, s *FileSpec) (fileObserved, error) {
 	return fileObserved{SHA256: sha256Hex([]byte(s.Content)), meta: s.meta()}, nil
 }
 
-// maxDiffSize is the largest content a plan shows a diff of.
-const maxDiffSize = 256 << 10
-
 func (fileImpl) Preview(c *resource.Ctx, s *FileSpec) (resource.Preview, error) {
 	// What is at the path now; nothing when it is absent or not a regular
 	// file (another resource type's path, deleted before this is created).
@@ -97,26 +91,19 @@ func (fileImpl) Preview(c *resource.Ctx, s *FileSpec) (resource.Preview, error) 
 			return resource.Preview{}, err
 		}
 	}
-	if string(current) == s.Content {
-		return resource.Preview{}, nil
-	}
-	if s.Sensitive {
-		return resource.Preview{Sensitive: true}, nil
-	}
-	if !isText(current) || !isText([]byte(s.Content)) {
-		return resource.Preview{}, nil
-	}
-	return resource.Preview{TextDiff: udiff.Unified(s.Path, s.Path, string(current), s.Content)}, nil
-}
-
-// isText reports whether content is small UTF-8 text without NUL bytes.
-func isText(b []byte) bool {
-	return len(b) <= maxDiffSize && utf8.Valid(b) && !bytes.Contains(b, []byte{0})
+	return textPreview(s.Path, current, []byte(s.Content), s.Sensitive), nil
 }
 
 func (fileImpl) Create(c *resource.Ctx, s *FileSpec, existing *fileObserved) (fileData, error) {
 	var d fileData
+	if err := checkParent(s.Path); err != nil {
+		return d, err
+	}
 	if existing != nil {
+		// A file locked by hand is refused before anything is taken.
+		if err := refuseLocked(s.Path, filepath.Dir(s.Path)); err != nil {
+			return d, err
+		}
 		original, err := os.ReadFile(s.Path)
 		if err != nil {
 			return d, err
@@ -124,19 +111,19 @@ func (fileImpl) Create(c *resource.Ctx, s *FileSpec, existing *fileObserved) (fi
 		if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
 			return d, err
 		}
-		d.Backup = backupPath(c, s.Path)
+		d.Backup = backupPath(c, s.Path, s.Path)
 		if err := os.WriteFile(d.Backup, original, 0o600); err != nil {
 			return d, fmt.Errorf("back up %s: %w", s.Path, err)
 		}
 		m := existing.meta
 		d.Original = &m
 	}
-	return d, writeFile(s.Path, []byte(s.Content), s.meta(), s.Validate)
+	return d, writeFile(s.Path, []byte(s.Content), s.meta(), nil, s.Validate)
 }
 
 func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ fileData) error {
 	if current.SHA256 != sha256Hex([]byte(s.Content)) {
-		return writeFile(s.Path, []byte(s.Content), s.meta(), s.Validate)
+		return writeFile(s.Path, []byte(s.Content), s.meta(), nil, s.Validate)
 	}
 	return applyMeta(s.Path, s.meta())
 }
@@ -147,13 +134,10 @@ func (fileImpl) Delete(c *resource.Ctx, s *FileSpec, own state.Ownership, d file
 		if err != nil {
 			return fmt.Errorf("read backup: %w", err)
 		}
-		if err := writeFile(s.Path, original, *d.Original, ""); err != nil {
+		if err := writeFile(s.Path, original, *d.Original, nil, ""); err != nil {
 			return err
 		}
 		return os.Remove(d.Backup)
 	}
-	if err := os.Remove(s.Path); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
+	return removeFile(s.Path)
 }

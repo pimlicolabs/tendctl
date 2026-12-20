@@ -14,7 +14,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
-// DefaultDir is where state, the lock and backups live on a host.
+// DefaultDir is where state, the lock, backups and type data live on a host.
 const DefaultDir = "/var/lib/tend"
 
 // Version is the state format version. A different version is refused.
@@ -69,6 +69,10 @@ func (s Store) path() string { return filepath.Join(s.Dir, "state.json") }
 
 // BackupDir is where resources keep copies of what they adopted.
 func (s Store) BackupDir() string { return filepath.Join(s.Dir, "backups") }
+
+// DataDir is where resource types keep records of their own that reading
+// the host needs, such as archive's manifests.
+func (s Store) DataDir() string { return filepath.Join(s.Dir, "data") }
 
 // Load reads the state, returning an empty state when none exists yet.
 func (s Store) Load() (*State, error) {

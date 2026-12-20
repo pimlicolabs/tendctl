@@ -2,7 +2,12 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -15,10 +20,13 @@ import (
 type kvSpec struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
+	// Attributes is optional: an observed attribute only when it is set.
+	Attributes []string `json:"attributes,omitempty"`
 }
 
 type kvObserved struct {
-	Value string `json:"value"`
+	Value      string   `json:"value"`
+	Attributes []string `json:"attributes,omitempty"`
 }
 
 type kvData struct {
@@ -31,26 +39,52 @@ type kvImpl struct {
 	// sideEffects[k] is a key that creating k also sets, as a package
 	// installs a unit.
 	sideEffects map[string]string
+	// attrs holds each key's attributes on the host.
+	attrs map[string][]string
+	// calls logs creates, updates and deletes; reads counts Reads; onRead
+	// sees each Read's context.
+	calls  *[]string
+	reads  *int
+	onRead func(c *resource.Ctx, s *kvSpec)
 }
 
 func (k kvImpl) ID(s *kvSpec) string { return s.Key }
 
 func (k kvImpl) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
+	*k.reads++
+	if k.onRead != nil {
+		k.onRead(c, s)
+	}
+	if s.Value == "unreadable" {
+		return kvObserved{}, false, errors.New("cannot read")
+	}
 	v, ok := k.host[s.Key]
-	return kvObserved{Value: v}, ok, nil
+	o := kvObserved{Value: v}
+	if s.Attributes != nil {
+		o.Attributes = k.attrs[s.Key]
+	}
+	return o, ok, nil
 }
 
 func (k kvImpl) Desired(c *resource.Ctx, s *kvSpec) (kvObserved, error) {
-	return kvObserved{Value: s.Value}, nil
+	return kvObserved{Value: s.Value, Attributes: s.Attributes}, nil
+}
+
+func (k kvImpl) set(s *kvSpec) {
+	k.host[s.Key] = s.Value
+	if s.Attributes != nil {
+		k.attrs[s.Key] = s.Attributes
+	}
 }
 
 func (k kvImpl) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
+	*k.calls = append(*k.calls, "create "+s.Key)
 	var d kvData
 	if existing != nil {
 		v := existing.Value
 		d.Original = &v
 	}
-	k.host[s.Key] = s.Value
+	k.set(s)
 	if other, ok := k.sideEffects[s.Key]; ok {
 		k.host[other] = "side effect"
 	}
@@ -58,11 +92,13 @@ func (k kvImpl) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData
 }
 
 func (k kvImpl) Update(c *resource.Ctx, s *kvSpec, _ kvObserved, _ kvData) error {
-	k.host[s.Key] = s.Value
+	*k.calls = append(*k.calls, "update "+s.Key)
+	k.set(s)
 	return nil
 }
 
 func (k kvImpl) Delete(c *resource.Ctx, s *kvSpec, own state.Ownership, d kvData) error {
+	*k.calls = append(*k.calls, "delete "+s.Key)
 	if own == state.Adopted {
 		k.host[s.Key] = *d.Original
 		return nil
@@ -80,15 +116,28 @@ type fixture struct {
 	t           *testing.T
 	host        map[string]string
 	sideEffects map[string]string
+	attrs       map[string][]string
 	triggers    []string
+	calls       []string
+	reads       int
 	engine      *Engine
 }
 
 func newFixture(t *testing.T) *fixture {
-	f := &fixture{t: t, host: map[string]string{}, sideEffects: map[string]string{}}
-	typ := resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, kvImpl{host: f.host, triggers: &f.triggers, sideEffects: f.sideEffects})
-	f.engine = &Engine{Registry: resource.NewRegistry(typ), Store: state.Store{Dir: t.TempDir()}}
+	f := &fixture{t: t, host: map[string]string{}, sideEffects: map[string]string{}, attrs: map[string][]string{}}
+	f.engine = &Engine{Store: state.Store{Dir: t.TempDir()}}
+	f.use(false, f.kv())
 	return f
+}
+
+// kv is the fake type's implementation on the fixture's host.
+func (f *fixture) kv() kvImpl {
+	return kvImpl{host: f.host, triggers: &f.triggers, sideEffects: f.sideEffects, attrs: f.attrs, calls: &f.calls, reads: &f.reads}
+}
+
+// use registers impl as the type "kv".
+func (f *fixture) use(claimsPath bool, impl resource.Impl[kvSpec, kvObserved, kvData]) {
+	f.engine.Registry = resource.NewRegistry(resource.Define[kvSpec, kvObserved, kvData]("kv", "", claimsPath, impl))
 }
 
 // res builds a kv resource: name, key, value.
@@ -465,5 +514,261 @@ func TestOwnMakesRemovalDelete(t *testing.T) {
 	f.apply()
 	if _, ok := f.host["k1"]; ok || f.host["k2"] != "shipped with the OS" {
 		t.Fatalf("host: %v", f.host)
+	}
+}
+
+// kvFirst is the kv type, deleting before it replaces.
+type kvFirst struct{ kvImpl }
+
+func (kvFirst) DeleteBeforeReplace() {}
+
+func TestReplaceDeletesFirst(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvFirst{f.kv()})
+	var events []string
+	f.engine.OnEvent = func(e Event) {
+		if e.Kind == "start" {
+			events = append(events, e.Address+":"+string(e.Action))
+		}
+	}
+	f.apply(res(t, "a", "k1", "v1"))
+	f.calls, events = nil, nil
+	p := f.apply(res(t, "a", "k2", "v1"))
+	if got := actions(p); got != "kv.a:replace" || p.Changes[0].OldID != "k1" {
+		t.Fatalf("plan: %s %+v", got, p.Changes)
+	}
+	if got := strings.Join(f.calls, ", "); got != "delete k1, create k2" {
+		t.Fatalf("calls: %s", got)
+	}
+	if got := strings.Join(events, " "); got != "kv.a:delete kv.a:replace" {
+		t.Fatalf("events: %s", got)
+	}
+	st, err := f.engine.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Resources) != 1 || st.Resources["kv.a"].ID != "k2" || len(st.Deposed) != 0 {
+		t.Fatalf("state: %+v, deposed %+v", st.Resources, st.Deposed)
+	}
+	if _, ok := f.host["k1"]; ok || f.host["k2"] != "v1" {
+		t.Fatalf("host: %v", f.host)
+	}
+	if p := f.plan(res(t, "a", "k2", "v1")); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %+v", p)
+	}
+}
+
+func TestReplaceDeletesFirstForget(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvFirst{f.kv()})
+	a := res(t, "a", "k1", "v1")
+	a.Lifecycle.OnRemove = graph.OnRemoveForget
+	f.apply(a)
+	f.calls = nil
+	b := res(t, "a", "k2", "v1")
+	b.Lifecycle.OnRemove = graph.OnRemoveForget
+	if got := actions(f.apply(b)); got != "kv.a:replace" {
+		t.Fatalf("plan: %s", got)
+	}
+	if got := strings.Join(f.calls, ", "); got != "create k2" {
+		t.Fatalf("calls: %s", got)
+	}
+	if f.host["k1"] != "v1" || f.host["k2"] != "v1" {
+		t.Fatalf("host: %v", f.host)
+	}
+}
+
+func TestReplaceCreatesFirstByDefault(t *testing.T) {
+	f := newFixture(t)
+	f.apply(res(t, "a", "k1", "v1"))
+	f.calls = nil
+	f.apply(res(t, "a", "k2", "v1"))
+	if got := strings.Join(f.calls, ", "); got != "create k2, delete k1" {
+		t.Fatalf("calls: %s", got)
+	}
+}
+
+func TestDuplicateID(t *testing.T) {
+	f := newFixture(t)
+	_, err := f.engine.Plan(context.Background(), &graph.Graph{Resources: []graph.Resource{res(t, "a", "k1", "v1"), res(t, "b", "k1", "v2")}})
+	if err == nil || err.Error() != `kv.a and kv.b both manage kv "k1": keep one` {
+		t.Fatalf("err = %v", err)
+	}
+	if f.reads != 0 {
+		t.Fatalf("read %d times before failing", f.reads)
+	}
+	_, err = f.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{res(t, "a", "k1", "v1"), res(t, "b", "k1", "v2")}}, nil)
+	if err == nil || len(f.host) != 0 || len(f.calls) != 0 {
+		t.Fatalf("applied: err %v, host %v, calls %v", err, f.host, f.calls)
+	}
+}
+
+// kvPaths is the kv type keeping the path /x/<key>.
+type kvPaths struct{ kvImpl }
+
+func (kvPaths) ManagedPaths(c *resource.Ctx, s *kvSpec) ([]string, error) {
+	if s.Key == "bad" {
+		return nil, errors.New("no path")
+	}
+	return []string{"/x/" + s.Key}, nil
+}
+
+// managedSeen returns the sorted paths in c.Managed that Reads saw.
+func managedSeen(impl *kvImpl) *[]string {
+	var seen []string
+	impl.onRead = func(c *resource.Ctx, s *kvSpec) {
+		seen = seen[:0]
+		for p := range c.Managed {
+			seen = append(seen, p)
+		}
+		sort.Strings(seen)
+	}
+	return &seen
+}
+
+func TestManagedPaths(t *testing.T) {
+	f := newFixture(t)
+	k := f.kv()
+	seen := managedSeen(&k)
+	f.use(false, kvPaths{k})
+	f.apply(res(t, "a", "k1", "v"), res(t, "b", "k2", "v"))
+	f.plan(res(t, "a", "k1", "v"))
+	if got := strings.Join(*seen, " "); got != "/x/k1" {
+		t.Fatalf("managed: %s", got)
+	}
+	_, err := f.engine.Plan(context.Background(), &graph.Graph{Resources: []graph.Resource{res(t, "a", "k1", "v"), res(t, "c", "bad", "v")}})
+	if err == nil || err.Error() != "kv.c: no path" {
+		t.Fatalf("err = %v", err)
+	}
+	// Types without ManagedPaths keep nothing.
+	if paths, err := resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, f.kv()).ManagedPaths(nil, &kvSpec{Key: "k"}); paths != nil || err != nil {
+		t.Fatalf("paths %v, err %v", paths, err)
+	}
+}
+
+func TestLeavingPathRecords(t *testing.T) {
+	f := newFixture(t)
+	k := f.kv()
+	seen := managedSeen(&k)
+	f.use(true, k)
+	f.host["/p/adopted"] = "original"
+	forget := res(t, "forget", "/p/forget", "v")
+	forget.Lifecycle.OnRemove = graph.OnRemoveForget
+	stay := res(t, "stay", "/p/stay", "v")
+	f.apply(stay, res(t, "owned", "/p/owned", "v"), res(t, "adopted", "/p/adopted", "v"), forget)
+	p := f.plan(stay)
+	if got := strings.Join(*seen, " "); got != "/p/owned /p/stay" {
+		t.Fatalf("managed: %s", got)
+	}
+	if got := actions(p); got != "kv.adopted:delete kv.forget:forget kv.owned:delete" {
+		t.Fatalf("plan: %s", got)
+	}
+}
+
+func TestDataDir(t *testing.T) {
+	f := newFixture(t)
+	k := f.kv()
+	var dirs []string
+	k.onRead = func(c *resource.Ctx, s *kvSpec) { dirs = append(dirs, c.DataDir) }
+	f.use(false, k)
+	f.plan(res(t, "a", "k1", "v"))
+	f.apply(res(t, "a", "k1", "v"))
+	want := filepath.Join(f.engine.Store.Dir, "data")
+	if len(dirs) < 2 {
+		t.Fatalf("reads: %v", dirs)
+	}
+	for _, d := range dirs {
+		if d != want {
+			t.Fatalf("DataDir %q, want %q", d, want)
+		}
+	}
+}
+
+// attrRes builds a kv resource that manages attributes; nil leaves them
+// unmanaged.
+func attrRes(t *testing.T, value string, attrs []string) graph.Resource {
+	r, err := graph.New("kv", "a", kvSpec{Key: "k1", Value: value, Attributes: attrs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// diffs summarizes field diffs as "attr old -> new" entries.
+func diffs(d []FieldDiff) string {
+	var out []string
+	for _, x := range d {
+		out = append(out, fmt.Sprintf("%s %v -> %v", x.Attr, x.Old, x.New))
+	}
+	return strings.Join(out, ", ")
+}
+
+func TestDriftUnderTheStoredSpec(t *testing.T) {
+	f := newFixture(t)
+	f.attrs["k1"] = []string{"x"}
+	if got := actions(f.apply(attrRes(t, "v1", nil))); got != "kv.a:create" {
+		t.Fatalf("create: %s", got)
+	}
+	if p := f.plan(attrRes(t, "v1", nil)); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %+v", p)
+	}
+
+	// Starting to manage attributes: an update on them, no drift.
+	p := f.apply(attrRes(t, "v1", []string{"y"}))
+	if got := actions(p); got != "kv.a:update" || diffs(p.Changes[0].Diff) != "attributes [x] -> [y]" || p.HasDrift() {
+		t.Fatalf("start managing: %s %s, drift %+v", got, diffs(p.Changes[0].Diff), p.Drift)
+	}
+
+	// Stopping: nothing to do, no drift; the host keeps its attributes.
+	p = f.apply(attrRes(t, "v1", nil))
+	if !p.Empty() || p.HasDrift() {
+		t.Fatalf("stop managing: %+v", p)
+	}
+	if !reflect.DeepEqual(f.attrs["k1"], []string{"y"}) {
+		t.Fatalf("attrs: %v", f.attrs)
+	}
+
+	// Managing them again, at the value they have.
+	if p := f.apply(attrRes(t, "v1", []string{"y"})); !p.Empty() || p.HasDrift() {
+		t.Fatalf("manage again: %+v", p)
+	}
+
+	// A change by hand is drift under a changed spec too.
+	f.attrs["k1"] = []string{"z"}
+	p = f.plan(attrRes(t, "v2", []string{"y"}))
+	if len(p.Drift) != 1 || diffs(p.Drift[0].Diff) != "attributes [y] -> [z]" {
+		t.Fatalf("drift: %+v", p.Drift)
+	}
+	if got := diffs(p.Changes[0].Diff); got != "attributes [z] -> [y], value v1 -> v2" {
+		t.Fatalf("update: %s", got)
+	}
+	f.apply(attrRes(t, "v2", []string{"y"}))
+
+	// A stored spec that no longer decodes, or cannot be read: the drift is
+	// read under the new spec, as before.
+	setStoredSpec := func(spec string) {
+		st, err := f.engine.Store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Resources["kv.a"].Spec = json.RawMessage(spec)
+		if err := f.engine.Store.Save(st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, spec := range []string{`{"key":"k1","value":"v2","gone":1}`, `{"key":"k1","value":"unreadable","attributes":["y"]}`} {
+		setStoredSpec(spec)
+		p = f.plan(attrRes(t, "v2", nil))
+		if len(p.Drift) != 1 || diffs(p.Drift[0].Diff) != "attributes [y] -> <nil>" || !p.Empty() {
+			t.Fatalf("stored spec %s: drift %+v, changes %s", spec, p.Drift, actions(p))
+		}
+	}
+
+	// An unchanged spec is read once per plan.
+	f.apply(attrRes(t, "v2", []string{"y"}))
+	f.reads = 0
+	f.plan(attrRes(t, "v2", []string{"y"}))
+	if f.reads != 1 {
+		t.Fatalf("read %d times", f.reads)
 	}
 }

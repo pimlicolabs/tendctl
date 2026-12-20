@@ -2,6 +2,7 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -19,7 +20,7 @@ type Action string
 const (
 	Create  Action = "create"  // make it exist (or adopt it, when Adopt is set)
 	Update  Action = "update"  // converge it to its spec
-	Replace Action = "replace" // its identity changed: create the new one, delete the old
+	Replace Action = "replace" // its identity changed: create the new one, delete the old (old first for resource.DeleteBeforeReplace types)
 	Delete  Action = "delete"  // removed from config: undo it
 	Forget  Action = "forget"  // removed from config with on_remove = "forget"
 	Trigger Action = "trigger" // only its trigger action runs, because a trigger changed
@@ -105,8 +106,10 @@ type item struct {
 	// movedFrom is the address of a record this resource takes over: same
 	// type and identity, renamed in the config.
 	movedFrom string
-	// deleteFirst is a record of another type that manages the same path
-	// and leaves the config: it is deleted before this resource is created.
+	// deleteFirst is a record that is removed before this resource is
+	// created: the item's own old record, when its type deletes before it
+	// replaces (resource.DeleteBeforeReplace), or a record of another type
+	// that manages the same path and leaves the config.
 	deleteFirst *state.Record
 }
 
@@ -133,6 +136,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// path before they are read.
 	items := make([]*item, 0, len(ordered))
 	c.Managed = map[string]bool{}
+	// ids maps "<type> <id>" to the address that manages it: two resources
+	// with one identity would rewrite each other on every apply.
+	ids := map[string]string{}
 	for _, r := range ordered {
 		t, ok := e.Registry[r.Type]
 		if !ok {
@@ -143,8 +149,20 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
 		}
 		it := &item{res: r, typ: t, spec: spec, id: t.ID(spec), rec: st.Resources[r.Address()]}
+		key := r.Type + " " + it.id
+		if prev, ok := ids[key]; ok {
+			return nil, fmt.Errorf("%s and %s both manage %s %q: keep one", prev, r.Address(), r.Type, it.id)
+		}
+		ids[key] = r.Address()
 		if t.ClaimsPath {
 			c.Managed[it.id] = true
+		}
+		paths, err := t.ManagedPaths(c, spec)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", r.Address(), err)
+		}
+		for _, p := range paths {
+			c.Managed[p] = true
 		}
 		items = append(items, it)
 	}
@@ -153,11 +171,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	for _, it := range items {
 		byAddr[it.res.Address()] = it
 	}
-	// A path whose record leaves the config is deleted (or forgotten) by
-	// that record, before anything else: a purging directory leaves it to
-	// the record.
+	// A path whose record leaves the config, and whose removal deletes it, is
+	// left to that record: orphans are removed first, so a purging directory
+	// must not delete it too. A path that removal restores (adopted) or keeps
+	// (on_remove = "forget") is not managed: the record runs first, then the
+	// purge deletes what it left, in the same apply.
 	for addr, rec := range st.Resources {
-		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath && byAddr[addr] == nil {
+		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath && byAddr[addr] == nil &&
+			rec.Ownership == state.Owned && rec.Lifecycle.OnRemove != graph.OnRemoveForget {
 			c.Managed[rec.ID] = true
 		}
 	}
@@ -206,6 +227,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			ch.Action, ch.OldID, ch.Adopt = Replace, it.rec.ID, it.exists
 			ch.Diff = diff(it.live, it.desired, nil)
 			it.change = &ch
+			// Old and new identities that can overlap on the host: the old
+			// record goes first, so the new resource takes the host as the
+			// old one leaves it instead of adopting tend's own change.
+			if it.typ.DeletesBeforeReplace() {
+				it.deleteFirst, taken[it.rec] = it.rec, true
+			}
 		case !it.exists:
 			p.Drift = append(p.Drift, Drift{Address: addr, ID: it.id, Gone: true})
 			ch := base
@@ -214,7 +241,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			it.change, it.recreate = &ch, true
 		default:
 			lc := it.res.Lifecycle
-			if d := diff(it.rec.Observed, it.live, lc.Ignores); len(d) > 0 {
+			// Drift is what changed since the last apply, so it is read
+			// under the spec of the last apply: a spec that starts or stops
+			// observing an attribute changes nothing on the host.
+			was := it.live
+			if !bytes.Equal(it.rec.Spec, it.res.Spec) {
+				was = readStored(c, it)
+			}
+			if d := diff(it.rec.Observed, was, lc.Ignores); len(d) > 0 {
 				p.Drift = append(p.Drift, Drift{Address: addr, ID: it.id, Diff: d})
 			}
 			// An ignored attribute is still changed when the config changed
@@ -246,7 +280,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		// A path that another type managed until now: that resource goes
 		// first. What it leaves behind (nothing, a restored original, or a
 		// forgotten resource) is what this one adopts.
-		if rec := orphanPaths[it.id]; it.typ.ClaimsPath && rec != nil && !taken[rec] && it.change != nil &&
+		if rec := orphanPaths[it.id]; it.deleteFirst == nil && it.typ.ClaimsPath && rec != nil && !taken[rec] && it.change != nil &&
 			(it.change.Action == Create || it.change.Action == Replace) {
 			taken[rec] = true
 			it.deleteFirst = rec
@@ -342,7 +376,10 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			if err != nil {
 				return nil, err
 			}
-			p.Changes = append(p.Changes, Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: a})
+			// The item's own old record is announced by its Replace.
+			if rec != it.rec {
+				p.Changes = append(p.Changes, Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: a})
+			}
 		}
 		if it.change != nil {
 			p.Changes = append(p.Changes, *it.change)
@@ -361,6 +398,23 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 
 	return &planned{plan: p, items: items, orphans: orphanRecs, late: late, actions: actions, deleted: map[*state.Record]bool{}}, nil
+}
+
+// readStored observes the resource under the spec it was last applied
+// with, so a spec that starts or stops observing an attribute shows no
+// drift. It returns it.live when the stored spec does not decode, equals
+// the new spec once normalized, cannot be read, or reads as absent: drift
+// is a report, and an obsolete spec must never fail a plan.
+func readStored(c *resource.Ctx, it *item) map[string]any {
+	old, err := it.typ.Decode(it.rec.Spec)
+	if err != nil || reflect.DeepEqual(old, it.spec) {
+		return it.live
+	}
+	live, exists, err := it.typ.Read(c, old)
+	if err != nil || !exists {
+		return it.live
+	}
+	return live
 }
 
 // recKey identifies a record among current and deposed ones.

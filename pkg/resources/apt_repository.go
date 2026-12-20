@@ -79,6 +79,12 @@ var AptRepository = resource.Define[AptRepositorySpec, repoObserved, repoData]("
 
 func (repoImpl) ID(s *AptRepositorySpec) string { return s.Name }
 
+// ManagedPaths keeps the repository's files a purging directory would
+// otherwise delete.
+func (repoImpl) ManagedPaths(c *resource.Ctx, s *AptRepositorySpec) ([]string, error) {
+	return []string{s.sourcesPath(), s.keyPath()}, nil
+}
+
 func (repoImpl) Read(c *resource.Ctx, s *AptRepositorySpec) (repoObserved, bool, error) {
 	var o repoObserved
 	exists := false
@@ -104,7 +110,7 @@ func (repoImpl) Create(c *resource.Ctx, s *AptRepositorySpec, existing *repoObse
 		if _, err := os.Stat(path); err != nil {
 			continue
 		}
-		b, err := copyToBackup(c, path)
+		b, err := copyToBackup(c, path, path)
 		if err != nil {
 			return d, err
 		}
@@ -127,7 +133,7 @@ func writeRepo(c *resource.Ctx, s *AptRepositorySpec) error {
 		}
 	}
 	for path, content := range s.files() {
-		if err := writeFile(path, []byte(content), meta{Mode: "0644", Owner: "root", Group: "root"}, ""); err != nil {
+		if err := writeFile(path, []byte(content), meta{Mode: "0644", Owner: "root", Group: "root"}, nil, ""); err != nil {
 			return err
 		}
 	}
@@ -142,7 +148,7 @@ func (repoImpl) Delete(c *resource.Ctx, s *AptRepositorySpec, _ state.Ownership,
 			}
 			continue
 		}
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		if err := removeFile(path); err != nil {
 			return err
 		}
 	}

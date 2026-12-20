@@ -64,11 +64,14 @@ func (linkImpl) Desired(c *resource.Ctx, s *SymlinkSpec) (linkObserved, error) {
 
 func (linkImpl) Create(c *resource.Ctx, s *SymlinkSpec, existing *linkObserved) (linkData, error) {
 	var d linkData
+	if err := checkParent(s.Path); err != nil {
+		return d, err
+	}
 	if existing != nil {
 		if existing.Target != "" {
 			d.Target = existing.Target
 		} else {
-			b, err := moveToBackup(c, s.Path)
+			b, err := moveToBackup(c, s.Path, s.Path)
 			if err != nil {
 				return d, err
 			}
@@ -84,6 +87,9 @@ func (linkImpl) Update(c *resource.Ctx, s *SymlinkSpec, _ linkObserved, _ linkDa
 
 // link points path at target, replacing any link there atomically.
 func link(path, target string) error {
+	if err := refuseLocked(path, filepath.Dir(path)); err != nil {
+		return err
+	}
 	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tend-link")
 	os.Remove(tmp)
 	if err := os.Symlink(target, tmp); err != nil {
@@ -103,8 +109,5 @@ func (linkImpl) Delete(c *resource.Ctx, s *SymlinkSpec, own state.Ownership, d l
 	case own == state.Adopted && d.Target != "":
 		return link(s.Path, d.Target)
 	}
-	if err := os.Remove(s.Path); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
+	return removeFile(s.Path)
 }

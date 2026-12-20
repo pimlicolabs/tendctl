@@ -44,6 +44,7 @@ func (e *Engine) newCtx(ctx context.Context, current *string) *resource.Ctx {
 	return &resource.Ctx{
 		Context:   ctx,
 		BackupDir: e.Store.BackupDir(),
+		DataDir:   e.Store.DataDir(),
 		Log: func(msg string) {
 			e.emit(Event{Kind: "log", Address: *current, Message: msg})
 		},
@@ -179,10 +180,14 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 	switch ch.Action {
 	case Replace:
 		// Keep the old record until its delete runs, even across a crash.
-		st.Deposed = append(st.Deposed, old)
-		delete(st.Resources, addr)
-		if err := e.Store.Save(st); err != nil {
-			return err
+		// A type that deletes before replacing has removed it already, so
+		// this is a create.
+		if old != nil {
+			st.Deposed = append(st.Deposed, old)
+			delete(st.Resources, addr)
+			if err := e.Store.Save(st); err != nil {
+				return err
+			}
 		}
 		fallthrough
 	case Create:

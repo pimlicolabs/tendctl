@@ -17,7 +17,7 @@ type DirectorySpec struct {
 	Mode           string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0755\"."`
 	Owner          string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
 	Group          string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
-	PurgeUnmanaged bool   `hcl:"purge_unmanaged,optional" json:"purge_unmanaged,omitempty" doc:"Delete every entry in the directory that no file, directory or symlink resource manages."`
+	PurgeUnmanaged bool   `hcl:"purge_unmanaged,optional" json:"purge_unmanaged,omitempty" doc:"Delete every entry in the directory that no resource manages: no file, directory or symlink is at it, and no other resource edits or writes it."`
 }
 
 func (s *DirectorySpec) Normalize() error {
@@ -126,6 +126,9 @@ func mkdirParents(path string, m meta) error {
 			return err
 		}
 	}
+	if err := refuseLocked(parent); err != nil {
+		return err
+	}
 	if err := os.Mkdir(path, 0o700); err != nil && !os.IsExist(err) {
 		return err
 	}
@@ -149,7 +152,7 @@ func convergeDir(c *resource.Ctx, s *DirectorySpec) error {
 	}
 	for _, n := range names {
 		c.Logf("purge %s", filepath.Join(s.Path, n))
-		if err := os.RemoveAll(filepath.Join(s.Path, n)); err != nil {
+		if err := removeTree(filepath.Join(s.Path, n)); err != nil {
 			return err
 		}
 	}
@@ -163,5 +166,5 @@ func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, own state.Ownership, d 
 		}
 		return applyMeta(s.Path, *d.Original)
 	}
-	return os.RemoveAll(s.Path)
+	return removeTree(s.Path)
 }

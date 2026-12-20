@@ -101,8 +101,11 @@ func (downloadImpl) Desired(c *resource.Ctx, s *DownloadSpec) (downloadObserved,
 
 func (downloadImpl) Create(c *resource.Ctx, s *DownloadSpec, existing *downloadObserved) (downloadData, error) {
 	var d downloadData
+	if err := checkParent(s.Path); err != nil {
+		return d, err
+	}
 	if existing != nil {
-		b, err := copyToBackup(c, s.Path)
+		b, err := copyToBackup(c, s.Path, s.Path)
 		if err != nil {
 			return d, err
 		}
@@ -125,10 +128,7 @@ func (downloadImpl) Delete(c *resource.Ctx, s *DownloadSpec, own state.Ownership
 	if own == state.Adopted && d.Backup != "" {
 		return restoreBackup(d.Backup, s.Path)
 	}
-	if err := os.Remove(s.Path); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
+	return removeFile(s.Path)
 }
 
 // fetch downloads the URL next to the path, checks it, and moves it into
@@ -167,6 +167,9 @@ func fetchOnce(c *resource.Ctx, s *DownloadSpec) (retry bool, err error) {
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests,
 			fmt.Errorf("GET %s: %s", s.URL, resp.Status)
+	}
+	if err := refuseLocked(s.Path, filepath.Dir(s.Path)); err != nil {
+		return false, err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(s.Path), "."+filepath.Base(s.Path)+".tend-*")
 	if err != nil {
