@@ -64,6 +64,22 @@ func checkParent(path string) error {
 	return err
 }
 
+// staying reports whether a resource that stays in the config manages p:
+// it is in c.Managed, and not only because a record leaving the config
+// deletes it (c.Leaving).
+func staying(c *resource.Ctx, p string) bool { return c.Managed[p] && !c.Leaving[p] }
+
+// stayingUnder reports whether a resource that stays in the config manages
+// a path under dir.
+func stayingUnder(c *resource.Ctx, dir string) bool {
+	for p := range c.Managed {
+		if strings.HasPrefix(p, dir+"/") && !c.Leaving[p] {
+			return true
+		}
+	}
+	return false
+}
+
 // checkMeta fills in defaults and validates permissions and ownership.
 // Owners and groups are names: Read reports an id that has a name by its
 // name, so a spec that wrote its number would differ on every plan.
@@ -827,10 +843,13 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
-// lstat returns the file info, or nil when nothing exists at path.
+// lstat returns the file info, or nil when nothing exists at path,
+// including when something on the way is not a directory (ENOTDIR): a path
+// under a file that becomes a directory in the same apply does not exist
+// yet.
 func lstat(path string) (os.FileInfo, error) {
 	fi, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil, nil
 	}
 	return fi, err

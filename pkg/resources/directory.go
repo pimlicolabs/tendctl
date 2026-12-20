@@ -7,22 +7,37 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bmatcuk/doublestar/v4"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // DirectorySpec is a directory.
 type DirectorySpec struct {
-	Path           string `hcl:"path" json:"path" doc:"Absolute path of the directory. Missing parents are created with mode 0755 and the directory's owner and group, and are left in place when the directory is removed."`
-	Mode           string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0755\"."`
-	Owner          string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
-	Group          string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
-	PurgeUnmanaged bool   `hcl:"purge_unmanaged,optional" json:"purge_unmanaged,omitempty" doc:"Delete every entry in the directory that no resource manages: no file, directory or symlink is at it, and no other resource edits or writes it."`
+	Path           string   `hcl:"path" json:"path" doc:"Absolute path of the directory. Missing parents are created with mode 0755 and the directory's owner and group, and are left in place when the directory is removed."`
+	Mode           string   `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0755\"."`
+	Owner          string   `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
+	Group          string   `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
+	PurgeUnmanaged bool     `hcl:"purge_unmanaged,optional" json:"purge_unmanaged,omitempty" doc:"Delete every entry in the directory that no resource manages: no file, directory or symlink is at it, and no other resource edits or writes it."`
+	PurgeExclude   []string `hcl:"purge_exclude,optional" json:"purge_exclude,omitempty" doc:"Entries purge_unmanaged keeps although no resource manages them, such as the __pycache__ a Python program writes beside its modules: names, or patterns over names as fileset takes them (*, ?, [abc], {a,b}). They are not shown as unmanaged. Omit it to purge every unmanaged entry."`
 }
 
 func (s *DirectorySpec) Normalize() error {
 	if err := checkPath(s.Path); err != nil {
 		return err
+	}
+	if len(s.PurgeExclude) > 0 && !s.PurgeUnmanaged {
+		return fmt.Errorf("purge_exclude needs purge_unmanaged = true")
+	}
+	for _, p := range s.PurgeExclude {
+		switch {
+		case p == "":
+			return fmt.Errorf("purge_exclude has an empty pattern")
+		case strings.Contains(p, "/"):
+			return fmt.Errorf("purge_exclude pattern %q has a /: patterns match the names of the directory's own entries", p)
+		case !doublestar.ValidatePattern(p):
+			return fmt.Errorf("purge_exclude pattern %q is not valid", p)
+		}
 	}
 	m := s.meta()
 	if err := checkMeta(&m, "0755"); err != nil {
@@ -48,7 +63,7 @@ type dirImpl struct{}
 
 // Directory manages a directory.
 var Directory = resource.Define[DirectorySpec, dirObserved, dirData]("directory",
-	"A directory. Removing a directory tend created deletes it with everything in it; use lifecycle { on_remove = \"forget\" } for directories that hold data. Removing an adopted directory restores its original permissions and ownership.",
+	"A directory. Removing a directory tend created deletes it with everything in it, except what other resources in the config manage and the directories that hold it; use lifecycle { on_remove = \"forget\" } for directories that hold data. Removing an adopted directory restores its original permissions and ownership.",
 	true, dirImpl{})
 
 func (dirImpl) ID(s *DirectorySpec) string { return s.Path }
@@ -63,7 +78,7 @@ func (dirImpl) Read(c *resource.Ctx, s *DirectorySpec) (dirObserved, bool, error
 	}
 	o := dirObserved{meta: statMeta(fi)}
 	if s.PurgeUnmanaged {
-		if o.Unmanaged, err = unmanaged(c, s.Path); err != nil {
+		if o.Unmanaged, err = unmanaged(c, s.Path, s.PurgeExclude); err != nil {
 			return dirObserved{}, false, err
 		}
 	}
@@ -71,8 +86,10 @@ func (dirImpl) Read(c *resource.Ctx, s *DirectorySpec) (dirObserved, bool, error
 }
 
 // unmanaged lists the entries of dir that no resource manages, either
-// directly or by managing something inside them.
-func unmanaged(c *resource.Ctx, dir string) ([]string, error) {
+// directly or by keeping something inside them, and whose names match no
+// pattern in exclude. A path that a record leaving the config deletes is
+// left to that record, but keeps nothing above it.
+func unmanaged(c *resource.Ctx, dir string, exclude []string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -80,19 +97,22 @@ func unmanaged(c *resource.Ctx, dir string) ([]string, error) {
 	var out []string
 	for _, e := range entries {
 		p := filepath.Join(dir, e.Name())
-		managed := c.Managed[p]
-		for m := range c.Managed {
-			if strings.HasPrefix(m, p+"/") {
-				managed = true
-				break
-			}
-		}
-		if !managed {
+		if !c.Managed[p] && !stayingUnder(c, p) && !excluded(e.Name(), exclude) {
 			out = append(out, e.Name())
 		}
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// excluded reports whether name matches a pattern in exclude.
+func excluded(name string, exclude []string) bool {
+	for _, p := range exclude {
+		if doublestar.MatchUnvalidated(p, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (dirImpl) Desired(c *resource.Ctx, s *DirectorySpec) (dirObserved, error) {
@@ -146,7 +166,7 @@ func convergeDir(c *resource.Ctx, s *DirectorySpec) error {
 	if !s.PurgeUnmanaged {
 		return nil
 	}
-	names, err := unmanaged(c, s.Path)
+	names, err := unmanaged(c, s.Path, s.PurgeExclude)
 	if err != nil {
 		return err
 	}
@@ -166,5 +186,34 @@ func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, own state.Ownership, d 
 		}
 		return applyMeta(s.Path, *d.Original)
 	}
-	return removeTree(s.Path)
+	return removeTreeKeeping(c, s.Path)
+}
+
+// removeTreeKeeping removes path with everything in it, except what
+// resources in the config manage and the directories that hold it, such as
+// a directory moved into its own old path: those stay, unmanaged, as the
+// parents a directory creates do.
+func removeTreeKeeping(c *resource.Ctx, path string) error {
+	fi, err := lstat(path)
+	if err != nil || fi == nil {
+		return err
+	}
+	if !fi.IsDir() || !stayingUnder(c, path) {
+		return removeTree(path)
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		p := filepath.Join(path, e.Name())
+		if staying(c, p) {
+			c.Logf("keeping %s: %s needs it", path, p)
+			continue
+		}
+		if err := removeTreeKeeping(c, p); err != nil {
+			return err
+		}
+	}
+	return nil
 }

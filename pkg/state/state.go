@@ -4,9 +4,12 @@
 package state
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -58,19 +61,31 @@ type Record struct {
 // State is the full state of one host.
 type State struct {
 	Version int `json:"version"`
-	// Serial increases with every save.
+	// Serial increases with every save and every commit.
 	Serial    int                `json:"serial"`
 	Resources map[string]*Record `json:"resources"`
 	// Deposed holds records that were replaced and still need deleting.
 	Deposed []*Record `json:"deposed,omitempty"`
 }
 
-// Store reads and writes the state in one directory.
+// Store reads and writes the state in one directory: state.json, the whole
+// state, and state.journal, the changes committed since state.json was
+// written, one JSON line each.
 type Store struct {
 	Dir string
 }
 
 func (s Store) path() string { return filepath.Join(s.Dir, "state.json") }
+
+func (s Store) journal() string { return filepath.Join(s.Dir, "state.journal") }
+
+// change is one line of the journal: the records it sets, nil for one it
+// removes, and the deposed records after it.
+type change struct {
+	Serial    int                `json:"serial"`
+	Resources map[string]*Record `json:"resources"`
+	Deposed   []*Record          `json:"deposed"`
+}
 
 // BackupDir is where resources keep copies of what they adopted.
 func (s Store) BackupDir() string { return filepath.Join(s.Dir, "backups") }
@@ -81,16 +96,15 @@ func (s Store) DataDir() string { return filepath.Join(s.Dir, "data") }
 
 // Load reads the state, returning an empty state when none exists yet.
 func (s Store) Load() (*State, error) {
+	st := State{Version: Version}
 	raw, err := os.ReadFile(s.path())
-	if errors.Is(err, os.ErrNotExist) {
-		return &State{Version: Version, Resources: map[string]*Record{}}, nil
-	}
-	if err != nil {
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(raw, &st); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", s.path(), err)
+		}
+	case !errors.Is(err, os.ErrNotExist):
 		return nil, fmt.Errorf("read state: %w", err)
-	}
-	var st State
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", s.path(), err)
 	}
 	if st.Version != Version {
 		return nil, fmt.Errorf("%s has state version %d; this tend reads version %d", s.path(), st.Version, Version)
@@ -98,10 +112,110 @@ func (s Store) Load() (*State, error) {
 	if st.Resources == nil {
 		st.Resources = map[string]*Record{}
 	}
+	if err := s.replay(&st); err != nil {
+		return nil, err
+	}
 	return &st, nil
 }
 
-// Save writes the state atomically and increments its serial.
+// replay applies the journal's changes to st. A change state.json already
+// holds (a serial not above st's) is skipped, and a last line without its
+// newline was cut short before its commit returned: it is not a change.
+func (s Store) replay(st *State) error {
+	f, err := os.Open(s.journal())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read state: %w", err)
+	}
+	defer f.Close()
+	r := bufio.NewReader(f)
+	for {
+		line, err := r.ReadBytes('\n')
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read state: %w", err)
+		}
+		var ch change
+		if err := json.Unmarshal(line, &ch); err != nil {
+			return fmt.Errorf("parse %s: %w", s.journal(), err)
+		}
+		if ch.Serial <= st.Serial {
+			continue
+		}
+		for addr, rec := range ch.Resources {
+			if rec == nil {
+				delete(st.Resources, addr)
+			} else {
+				st.Resources[addr] = rec
+			}
+		}
+		st.Serial, st.Deposed = ch.Serial, ch.Deposed
+	}
+}
+
+// Commit saves the records at addrs as st holds them, removed when st has
+// none, and st's deposed records, by appending them to the journal: saving
+// after each resource costs what changed, not the whole state.
+func (s Store) Commit(st *State, addrs ...string) error {
+	st.Serial++
+	ch := change{Serial: st.Serial, Resources: map[string]*Record{}, Deposed: st.Deposed}
+	for _, a := range addrs {
+		ch.Resources[a] = st.Resources[a]
+	}
+	raw, err := json.Marshal(ch)
+	if err != nil {
+		return fmt.Errorf("encode state: %w", err)
+	}
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+		return fmt.Errorf("create state dir: %w", err)
+	}
+	f, err := os.OpenFile(s.journal(), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		return fmt.Errorf("write state: %w", err)
+	}
+	if err := dropTorn(f); err != nil {
+		f.Close()
+		return fmt.Errorf("write state: %w", err)
+	}
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		f.Close()
+		return fmt.Errorf("write state: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("write state: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("write state: %w", err)
+	}
+	return nil
+}
+
+// dropTorn truncates the journal after its last newline: a line cut short
+// by a crash was never committed, and the next one must start on a line of
+// its own.
+func dropTorn(f *os.File) error {
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return err
+	}
+	last := make([]byte, 1)
+	if _, err := f.ReadAt(last, fi.Size()-1); err != nil || last[0] == '\n' {
+		return err
+	}
+	all, err := io.ReadAll(io.NewSectionReader(f, 0, fi.Size()))
+	if err != nil {
+		return err
+	}
+	return f.Truncate(int64(bytes.LastIndexByte(all, '\n') + 1))
+}
+
+// Save writes the whole state atomically, increments its serial, and
+// empties the journal.
 func (s Store) Save(st *State) error {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
@@ -128,6 +242,11 @@ func (s Store) Save(st *State) error {
 		return fmt.Errorf("write state: %w", err)
 	}
 	if err := os.Rename(tmp.Name(), s.path()); err != nil {
+		return fmt.Errorf("write state: %w", err)
+	}
+	// state.json now holds every change in the journal, and a higher
+	// serial: should this removal not happen, Load skips them.
+	if err := os.Remove(s.journal()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("write state: %w", err)
 	}
 	return nil

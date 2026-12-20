@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -670,9 +672,11 @@ func TestReplaceCreatesFirstByDefault(t *testing.T) {
 	}
 }
 
-// Two delete-first resources that swap identities: each old record goes
-// before the resource that takes its identity is created, so neither takes
-// the other's for an original, and the removal of neither undoes the other.
+// Two delete-first resources that swap identities each go on with the
+// record of the identity they take: the host is updated, not deleted and
+// created again, and removal undoes each from that record. A chain, where a
+// takes b's old key while b moves on to a new one, does the same, and a's
+// own old record is deleted after the items.
 func TestReplaceDeletesFirstSwap(t *testing.T) {
 	f := newFixture(t)
 	f.use(false, kvFirst{f.kv()})
@@ -680,10 +684,10 @@ func TestReplaceDeletesFirstSwap(t *testing.T) {
 	f.calls = nil
 	swapped := []graph.Resource{res(t, "a", "k2", "va"), res(t, "b", "k1", "vb")}
 	p := f.apply(swapped...)
-	if got := actions(p); got != "kv.a:replace kv.b:replace" {
-		t.Fatalf("plan: %s", got)
+	if got := actions(p); got != "kv.a:update kv.b:update" || p.Changes[0].MovedFrom != "kv.b" || p.Changes[1].MovedFrom != "kv.a" {
+		t.Fatalf("plan: %s %+v", got, p.Changes)
 	}
-	if got := strings.Join(f.calls, ", "); got != "delete k1, delete k2, create k2, create k1" {
+	if got := strings.Join(f.calls, ", "); got != "update k2, update k1" {
 		t.Fatalf("calls: %s", got)
 	}
 	if f.host["k1"] != "vb" || f.host["k2"] != "va" {
@@ -692,10 +696,9 @@ func TestReplaceDeletesFirstSwap(t *testing.T) {
 	if p := f.plan(swapped...); !p.Empty() || p.HasDrift() {
 		t.Fatalf("not converged: %+v", p)
 	}
-	// A chain: a takes b's old key, b moves on to a new one.
 	f.calls = nil
 	f.apply(res(t, "a", "k1", "va"), res(t, "b", "k3", "vb"))
-	if got := strings.Join(f.calls, ", "); got != "delete k2, delete k1, create k1, create k3" {
+	if got := strings.Join(f.calls, ", "); got != "update k1, create k3, delete k2" {
 		t.Fatalf("calls: %s", got)
 	}
 	f.apply()
@@ -820,9 +823,23 @@ func TestLeavingPathRecords(t *testing.T) {
 	forget.Lifecycle.OnRemove = graph.OnRemoveForget
 	stay := res(t, "stay", "/p/stay", "v")
 	f.apply(stay, res(t, "owned", "/p/owned", "v"), res(t, "adopted", "/p/adopted", "v"), forget)
+	var leaving []string
+	seeManaged := k.onRead
+	k.onRead = func(c *resource.Ctx, s *kvSpec) {
+		seeManaged(c, s)
+		leaving = leaving[:0]
+		for p := range c.Leaving {
+			leaving = append(leaving, p)
+		}
+	}
+	f.use(true, k)
 	p := f.plan(stay)
 	if got := strings.Join(*seen, " "); got != "/p/owned /p/stay" {
 		t.Fatalf("managed: %s", got)
+	}
+	// Only a leaving record holds /p/owned: it keeps no directory above it.
+	if got := strings.Join(leaving, " "); got != "/p/owned" {
+		t.Fatalf("leaving: %s", got)
 	}
 	if got := actions(p); got != "kv.forget:forget kv.adopted:delete kv.owned:delete" {
 		t.Fatalf("plan: %s", got)
@@ -853,6 +870,300 @@ func TestLeavingPaths(t *testing.T) {
 	f.plan(stay, res(t, "renamed", "/p/moved", "v"))
 	if got := strings.Join(leaving, " "); got != "/p/owned" {
 		t.Fatalf("leaving: %s", got)
+	}
+}
+
+// kvKind is the kv type for one kind of thing at a path, as file and
+// directory are: its Read fails on a value of another kind.
+type kvKind struct {
+	kvImpl
+	kind string
+}
+
+func (k kvKind) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
+	if v, ok := k.host[s.Key]; ok && !strings.HasPrefix(v, k.kind+":") {
+		return kvObserved{}, false, fmt.Errorf("%s exists but is not a %s", s.Key, k.kind)
+	}
+	return k.kvImpl.Read(c, s)
+}
+
+func TestPathChangesType(t *testing.T) {
+	typed := func(typ, key, value string) graph.Resource {
+		r, err := graph.New(typ, "x", kvSpec{Key: key, Value: value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	// file and dir read only their own kind; link, like symlink, takes
+	// whatever is at the path.
+	setup := func(host map[string]string, first graph.Resource) *fixture {
+		f := newFixture(t)
+		maps.Copy(f.host, host)
+		f.engine.Registry = resource.NewRegistry(
+			resource.Define[kvSpec, kvObserved, kvData]("file", "", true, kvKind{f.kv(), "file"}),
+			resource.Define[kvSpec, kvObserved, kvData]("dir", "", true, kvKind{f.kv(), "dir"}),
+			resource.Define[kvSpec, kvObserved, kvData]("link", "", true, f.kv()))
+		f.apply(first)
+		return f
+	}
+	file := typed("file", "/p/x", "file:a")
+
+	// A created file is deleted first, so the directory is created on a
+	// free path: what is there now, a file, is not read.
+	f := setup(nil, file)
+	dir := typed("dir", "/p/x", "dir:b")
+	if got := actions(f.apply(dir)); got != "file.x:delete dir.x:create" {
+		t.Fatalf("got %s", got)
+	}
+	if f.host["/p/x"] != "dir:b" {
+		t.Fatalf("host %v", f.host)
+	}
+	if p := f.plan(dir); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %s", actions(p))
+	}
+
+	// A link that adopted a file restores it first, and the file resource
+	// adopts it: what is there now, the link, is not read. One apply
+	// converges, and removing the file brings the original back.
+	f = setup(map[string]string{"/p/x": "file:original"}, typed("link", "/p/x", "link:t"))
+	if got := actions(f.apply(file)); got != "link.x:delete file.x:create(adopt)" {
+		t.Fatalf("got %s", got)
+	}
+	if f.host["/p/x"] != "file:a" {
+		t.Fatalf("host %v", f.host)
+	}
+	if p := f.plan(file); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %s", actions(p))
+	}
+	f.apply()
+	if f.host["/p/x"] != "file:original" {
+		t.Fatalf("not restored: %v", f.host)
+	}
+
+	// An adopted file is restored first, and it is in the directory's way:
+	// the directory's create fails once the original is back, and the plan
+	// after says so.
+	f = setup(map[string]string{"/p/x": "file:original"}, file)
+	if got := actions(f.plan(dir)); got != "file.x:delete dir.x:create(adopt)" {
+		t.Fatalf("got %s", got)
+	}
+	if _, err := f.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{dir}}, nil); err == nil ||
+		err.Error() != "dir.x: /p/x exists but is not a dir" {
+		t.Fatalf("err = %v", err)
+	}
+	if f.host["/p/x"] != "file:original" {
+		t.Fatalf("not restored: %v", f.host)
+	}
+	if _, err := f.engine.Plan(context.Background(), &graph.Graph{Resources: []graph.Resource{dir}}); err == nil ||
+		err.Error() != "dir.x: read: /p/x exists but is not a dir" {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// kvFailing refuses to create the key "fail".
+type kvFailing struct{ kvImpl }
+
+func (k kvFailing) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
+	if s.Key == "fail" {
+		return kvData{}, errors.New("refused")
+	}
+	return k.kvImpl.Create(c, s, existing)
+}
+
+func TestRefreshedRecordSurvivesAFailure(t *testing.T) {
+	for _, between := range []bool{true, false} {
+		f := newFixture(t)
+		f.use(false, kvFailing{f.kv()})
+		f.apply(res(t, "a", "k1", "v"))
+		// a takes on_remove = "forget", which changes nothing on the host;
+		// b is created (or not), then c fails.
+		a := res(t, "a", "k1", "v")
+		a.Lifecycle.OnRemove = graph.OnRemoveForget
+		rs := []graph.Resource{a}
+		want := "kv.a:forget"
+		if between {
+			b := res(t, "b", "k2", "v")
+			b.DependsOn = []string{"kv.a"}
+			rs = append(rs, b)
+			want = "kv.b:delete kv.a:forget"
+		}
+		c := res(t, "c", "fail", "v")
+		c.DependsOn = []string{"kv.a"}
+		rs = append(rs, c)
+		if _, err := f.engine.Apply(context.Background(), &graph.Graph{Resources: rs}, nil); err == nil || err.Error() != "kv.c: refused" {
+			t.Fatalf("err = %v", err)
+		}
+		// The record of a keeps its lifecycle: removing it forgets it.
+		if got := actions(f.plan()); got != want {
+			t.Fatalf("between %v: removal plan %s, want %s", between, got, want)
+		}
+	}
+}
+
+func TestReplacedIdentityIsTakenOver(t *testing.T) {
+	// a moves from k1 to k2 while b takes k1: b goes on with the record of
+	// k1, adopted, and the host keeps it.
+	f := newFixture(t)
+	f.host["k1"] = "original"
+	f.apply(res(t, "a", "k1", "v1"))
+	f.calls = nil
+	a, b := res(t, "a", "k2", "v1"), res(t, "b", "k1", "v2")
+	p := f.apply(a, b)
+	if got := actions(p); got != "kv.a:create kv.b:update" || p.Changes[1].MovedFrom != "kv.a" {
+		t.Fatalf("plan: %s %+v", got, p.Changes)
+	}
+	if got := strings.Join(f.calls, ", "); got != "create k2, update k1" {
+		t.Fatalf("calls: %s", got)
+	}
+	if p := f.plan(a, b); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %s %+v", actions(p), p.Drift)
+	}
+	f.apply()
+	if !reflect.DeepEqual(f.host, map[string]string{"k1": "original"}) {
+		t.Fatalf("host after removal: %v", f.host)
+	}
+
+	// A chain: a moves from k1 to k2, which c leaves for k3. a goes on with
+	// the record of k2, its own old record is deleted after the items, and
+	// c is created.
+	f = newFixture(t)
+	f.apply(res(t, "a", "k1", "v"), res(t, "c", "k2", "v"))
+	f.calls = nil
+	a, c := res(t, "a", "k2", "v"), res(t, "c", "k3", "v")
+	p = f.apply(a, c)
+	if got := actions(p); got != "kv.a:move kv.c:create kv.a:delete" {
+		t.Fatalf("plan: %s", got)
+	}
+	if got := strings.Join(f.calls, ", "); got != "create k3, delete k1" {
+		t.Fatalf("calls: %s", got)
+	}
+	if !reflect.DeepEqual(f.host, map[string]string{"k2": "v", "k3": "v"}) {
+		t.Fatalf("host: %v", f.host)
+	}
+	if p := f.plan(a, c); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %s %+v", actions(p), p.Drift)
+	}
+
+	// A record deposed by an interrupted replace from k1 to k2, whose
+	// identity the config has again: a goes on with it, and the record of
+	// k2 is deleted.
+	f = newFixture(t)
+	f.apply(res(t, "a", "k1", "v"))
+	f.host["k2"] = "v"
+	st, err := f.engine.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := st.Resources["kv.a"]
+	k2 := *old
+	k2.ID, k2.Spec = "k2", json.RawMessage(`{"key":"k2","value":"v"}`)
+	st.Resources["kv.a"], st.Deposed = &k2, []*state.Record{old}
+	if err := f.engine.Store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	f.calls = nil
+	if got := actions(f.apply(res(t, "a", "k1", "v"))); got != "kv.a:delete" {
+		t.Fatalf("plan: %s", got)
+	}
+	if got := strings.Join(f.calls, ", "); got != "delete k2" {
+		t.Fatalf("calls: %s", got)
+	}
+	if st, err = f.engine.Store.Load(); err != nil || st.Resources["kv.a"].ID != "k1" || len(st.Deposed) != 0 {
+		t.Fatalf("state: %+v, deposed %+v, %v", st.Resources, st.Deposed, err)
+	}
+}
+
+func TestReplacedPathRecords(t *testing.T) {
+	f := newFixture(t)
+	k := f.kv()
+	seen := managedSeen(&k)
+	var leaving []string
+	seeManaged := k.onRead
+	k.onRead = func(c *resource.Ctx, s *kvSpec) {
+		seeManaged(c, s)
+		leaving = slices.Sorted(maps.Keys(c.Leaving))
+	}
+	f.use(true, k)
+	f.host["/p/adopted"] = "original"
+	f.apply(res(t, "adopted", "/p/adopted", "v"), res(t, "owned", "/p/owned", "v"))
+	f.calls = nil
+	rs := []graph.Resource{res(t, "adopted", "/p/adopted2", "v"), res(t, "owned", "/p/owned2", "v")}
+	// A replaced path that its removal deletes is left to the record, as a
+	// leaving one is; one that its removal restores is not managed.
+	p := f.plan(rs...)
+	if got := strings.Join(*seen, " "); got != "/p/adopted2 /p/owned /p/owned2" {
+		t.Fatalf("managed: %s", got)
+	}
+	if got := strings.Join(leaving, " "); got != "/p/owned" {
+		t.Fatalf("leaving: %s", got)
+	}
+	if got := actions(p); got != "kv.adopted:replace kv.owned:replace" {
+		t.Fatalf("plan: %s", got)
+	}
+	// The adopted one is restored before anything in the config is applied,
+	// so a purging directory removes it in the same apply; the owned one is
+	// deleted last.
+	f.apply(rs...)
+	if got := strings.Join(f.calls, ", "); got != "delete /p/adopted, create /p/adopted2, create /p/owned2, delete /p/owned" {
+		t.Fatalf("calls: %s", got)
+	}
+	if !reflect.DeepEqual(f.host, map[string]string{"/p/adopted": "original", "/p/adopted2": "v", "/p/owned2": "v"}) {
+		t.Fatalf("host: %v", f.host)
+	}
+}
+
+// kvWatch calls onCreate before each Create.
+type kvWatch struct {
+	kvImpl
+	onCreate func(s *kvSpec)
+}
+
+func (k kvWatch) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
+	k.onCreate(s)
+	return k.kvImpl.Create(c, s, existing)
+}
+
+func TestApplyCommitsEachResource(t *testing.T) {
+	f := newFixture(t)
+	statePath := filepath.Join(f.engine.Store.Dir, "state.json")
+	var seen []string
+	f.use(false, kvWatch{f.kv(), func(s *kvSpec) {
+		// What came before is saved, and the whole state was not written
+		// for it: a save costs what changed.
+		st, err := f.engine.Store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved := slices.Sorted(maps.Keys(st.Resources))
+		_, err = os.Stat(statePath)
+		seen = append(seen, fmt.Sprintf("%s: [%s] %v", s.Key, strings.Join(saved, " "), os.IsNotExist(err)))
+	}})
+	f.apply(res(t, "a", "k1", "v"), res(t, "b", "k2", "v"), res(t, "c", "k3", "v"))
+	if got := strings.Join(seen, ", "); got != "k1: [] true, k2: [kv.a] true, k3: [kv.a kv.b] true" {
+		t.Fatalf("got %s", got)
+	}
+	// After the apply, state.json holds it all, and the journal is gone.
+	if _, err := os.Stat(filepath.Join(f.engine.Store.Dir, "state.journal")); !os.IsNotExist(err) {
+		t.Fatalf("journal: %v", err)
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil || !strings.Contains(string(raw), `"kv.c"`) {
+		t.Fatalf("state.json: %v", err)
+	}
+	// An apply that changes no record commits nothing: the save at the end
+	// is its one write.
+	serial := func() int {
+		st, err := f.engine.Store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Serial
+	}
+	before := serial()
+	f.apply(res(t, "a", "k1", "v"), res(t, "b", "k2", "v"), res(t, "c", "k3", "v"))
+	if got := serial() - before; got != 1 {
+		t.Fatalf("an apply without changes wrote %d times", got)
 	}
 }
 

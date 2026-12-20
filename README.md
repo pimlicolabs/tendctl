@@ -59,14 +59,72 @@ directory "data" {
   are `type.name["key"]`), `depends_on`, `triggers`, and a `lifecycle` block
   with `prevent_destroy`, `on_remove` (`"delete"` or `"forget"`) and
   `ignore_changes`.
-- Functions: `file`, `templatefile` (HCL template syntax), `env`, and a fixed
-  set of string and collection functions. Configs cannot define functions.
+- Functions: `file` (UTF-8 text), `filebase64` (any bytes, for a file's
+  `content_base64`), `templatefile` (HCL template syntax), `fileset`, `dirset`
+  and `symlinkset` (list a directory of the config), `fileexecutable`, `env`,
+  and a fixed set of string and collection functions, `setsubtract` among
+  them. Paths are relative to the config file's directory. Configs cannot
+  define functions.
 - Resource types: `file`, `file_line`, `file_block`, `file_replace`,
   `directory`, `symlink`, `download`, `archive`, `apt_repository`,
   `apt_package`, `user`, `git_config`, `git_repo`, `exec`, `systemd_service`.
   `tend schema` prints every type and attribute as JSON. A `file` and a
   `file_line`, `file_block` or `file_replace` on one path fight: each apply
   undoes the other, and every plan shows the change.
+
+### Mirroring a directory
+
+`fileset`, `dirset` and `symlinkset` mirror a tree of the config onto one
+resource per path, each with its own diff, drift, adoption and restore:
+
+```hcl
+locals {
+  src  = "files/app"                        # relative to this .hcl file's directory
+  skip = "{**/__pycache__/**,**/.DS_Store}" # left out of the mirror
+}
+
+directory "app" {
+  path            = "/opt/app"
+  purge_unmanaged = true
+  purge_exclude   = ["__pycache__"] # what Python writes on the host
+}
+
+directory "app_tree" {
+  for_each        = setsubtract(dirset(local.src, "**"), dirset(local.src, local.skip))
+  path            = "${directory.app.path}/${each.key}"
+  purge_unmanaged = true
+  purge_exclude   = ["__pycache__"]
+}
+
+file "app" {
+  for_each       = setsubtract(fileset(local.src, "**"), fileset(local.src, local.skip))
+  path           = "${directory.app.path}/${each.key}"
+  content_base64 = filebase64("${local.src}/${each.key}")
+  mode           = fileexecutable("${local.src}/${each.key}") ? "0755" : "0644"
+  depends_on     = [directory.app_tree]
+}
+
+symlink "app" {
+  for_each   = symlinkset(local.src, "**")
+  path       = "${directory.app.path}/${each.key}"
+  target     = each.value
+  depends_on = [directory.app_tree]
+}
+```
+
+- Directories come from `dirset`, empty ones included; files and links
+  depend on them, since tend never creates a missing parent.
+- Links are mirrored as links, their targets as written; none is followed.
+- Of the local modes, only the owner's exec bit is read, the one bit git
+  keeps; modes and owners are set in the blocks.
+- `purge_unmanaged` deletes what the source no longer has and what was added
+  by hand. `setsubtract` leaves paths out of the mirror; `purge_exclude`
+  keeps them on the host. Without it, the `__pycache__` a Python program
+  writes beside its modules is deleted at every apply.
+- `filebase64` keeps bytes exactly: `file` fails on binary content, and
+  strings are normalized to Unicode NFC.
+- Content travels in the plan and sits in state. Mirror config trees you
+  edit; put large or versioned artifacts in an `archive` or a `download`.
 
 ## How it works
 
@@ -80,7 +138,8 @@ applies, saving state after every resource.
 State records whether tend **created** each resource or **adopted** one that
 was already there. Removing a created resource deletes it; removing an adopted
 one restores the original (tend keeps a backup). Renaming a resource in the
-config moves its record without touching the host.
+config, or giving its identity (such as its path) to another resource of the
+same type, moves its record without touching the host.
 
 Changes made by hand to managed resources are shown as "changed outside tend"
 and overwritten by the next apply, except attributes listed in

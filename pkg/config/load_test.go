@@ -144,7 +144,7 @@ func TestErrors(t *testing.T) {
   pth     = "/a"
   content = ""
 }`, nil, `Did you mean "path"?`},
-		"missing required": {`file "a" { path = "/a" }`, nil, `"content" is required`},
+		"missing required": {`file "a" { content = "" }`, nil, `"path" is required`},
 		"relative path": {`file "a" {
   path    = "a"
   content = ""

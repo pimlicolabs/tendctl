@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -838,18 +837,4 @@ func removeExcept(c *resource.Ctx, t *tree, rel string) error {
 // empty.
 func notEmpty(err error) bool {
 	return errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST)
-}
-
-// staying reports whether a resource that stays in the config manages p.
-func staying(c *resource.Ctx, p string) bool { return c.Managed[p] && !c.Leaving[p] }
-
-// stayingUnder reports whether a resource that stays in the config manages
-// a path under dir.
-func stayingUnder(c *resource.Ctx, dir string) bool {
-	for p := range c.Managed {
-		if strings.HasPrefix(p, dir+"/") && !c.Leaving[p] {
-			return true
-		}
-	}
-	return false
 }

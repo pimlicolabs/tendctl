@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,19 +14,42 @@ import (
 // FileSpec is a regular file with fixed content.
 type FileSpec struct {
 	Path    string `hcl:"path" json:"path" doc:"Absolute path of the file. Its parent directory must exist."`
-	Content string `hcl:"content" json:"content" doc:"The file's full content. Use file() or templatefile() to read it from the config directory."`
+	Content string `hcl:"content,optional" json:"content,omitempty" doc:"The file's full content, as UTF-8 text. Use file() or templatefile() to read it from the config directory. With neither content nor content_base64, the file is empty."`
 	Mode    string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0644\"."`
 	Owner   string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
 	Group   string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
+	// ContentBase64 is decoded by Normalize: bytes() is what is written.
+	ContentBase64 string `hcl:"content_base64,optional" json:"content_base64,omitempty" doc:"The file's full content, base64-encoded, for binary files: use filebase64() to read it from the config directory. Set content or content_base64, not both."`
 	// Sensitive is not observed: it only hides the content in plans.
 	Sensitive bool `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the content in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off. Set it on files that hold secrets."`
 	// Validate is not observed: it guards writes and changes nothing.
 	Validate string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\"."`
+
+	// decoded holds content_base64's bytes, set by Normalize.
+	decoded []byte
+}
+
+// bytes returns the content to write.
+func (s *FileSpec) bytes() []byte {
+	if s.ContentBase64 != "" {
+		return s.decoded
+	}
+	return []byte(s.Content)
 }
 
 func (s *FileSpec) Normalize() error {
 	if err := checkPath(s.Path); err != nil {
 		return err
+	}
+	if s.Content != "" && s.ContentBase64 != "" {
+		return fmt.Errorf("set content or content_base64, not both")
+	}
+	if s.ContentBase64 != "" {
+		b, err := base64.StdEncoding.DecodeString(s.ContentBase64)
+		if err != nil {
+			return fmt.Errorf("content_base64 is not valid base64: %w", err)
+		}
+		s.decoded = b
 	}
 	if s.Validate != "" && !strings.Contains(s.Validate, "%s") {
 		return fmt.Errorf("validate must contain %%s, the path of the content to check")
@@ -77,7 +101,7 @@ func (fileImpl) Read(c *resource.Ctx, s *FileSpec) (fileObserved, bool, error) {
 }
 
 func (fileImpl) Desired(c *resource.Ctx, s *FileSpec) (fileObserved, error) {
-	return fileObserved{SHA256: sha256Hex([]byte(s.Content)), meta: s.meta()}, nil
+	return fileObserved{SHA256: sha256Hex(s.bytes()), meta: s.meta()}, nil
 }
 
 func (fileImpl) Preview(c *resource.Ctx, s *FileSpec) (resource.Preview, error) {
@@ -91,7 +115,7 @@ func (fileImpl) Preview(c *resource.Ctx, s *FileSpec) (resource.Preview, error) 
 			return resource.Preview{}, err
 		}
 	}
-	return textPreview(s.Path, current, []byte(s.Content), s.Sensitive || hidden(c, s.Path)), nil
+	return textPreview(s.Path, current, s.bytes(), s.Sensitive || hidden(c, s.Path)), nil
 }
 
 // SecretPaths: a sensitive file's content stays out of every plan, also of
@@ -127,12 +151,12 @@ func (fileImpl) Create(c *resource.Ctx, s *FileSpec, existing *fileObserved) (fi
 		m := existing.meta
 		d.Original = &m
 	}
-	return d, writeFile(s.Path, []byte(s.Content), s.meta(), nil, s.Validate)
+	return d, writeFile(s.Path, s.bytes(), s.meta(), nil, s.Validate)
 }
 
 func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ fileData) error {
-	if current.SHA256 != sha256Hex([]byte(s.Content)) {
-		return writeFile(s.Path, []byte(s.Content), s.meta(), nil, s.Validate)
+	if current.SHA256 != sha256Hex(s.bytes()) {
+		return writeFile(s.Path, s.bytes(), s.meta(), nil, s.Validate)
 	}
 	return applyMeta(s.Path, s.meta())
 }
