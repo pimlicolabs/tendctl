@@ -313,6 +313,43 @@ func TestRecreateDeletedByHand(t *testing.T) {
 	}
 }
 
+// kvRecreator is the kv type, making its own undo data of a recreate's.
+type kvRecreator struct {
+	kvImpl
+	seen *[]string
+}
+
+func (k kvRecreator) Recreated(kept, created kvData) kvData {
+	str := func(p *string) string {
+		if p == nil {
+			return "nil"
+		}
+		return *p
+	}
+	*k.seen = append(*k.seen, "kept "+str(kept.Original)+", created "+str(created.Original))
+	merged := "merged"
+	return kvData{Original: &merged}
+}
+
+func TestRecreateKeepsWhatTheTypeMakesOfTheUndoData(t *testing.T) {
+	f := newFixture(t)
+	var seen []string
+	f.use(false, kvRecreator{f.kv(), &seen})
+	f.host["k1"] = "original"
+	a := res(t, "a", "k1", "v1")
+	f.apply(a)
+	delete(f.host, "k1")
+	f.apply(a)
+	if got := strings.Join(seen, "; "); got != "kept original, created nil" {
+		t.Fatalf("recreated: %s", got)
+	}
+	// Still adopted, with the type's undo data.
+	f.apply()
+	if f.host["k1"] != "merged" {
+		t.Fatalf("host: %v", f.host)
+	}
+}
+
 func TestTriggers(t *testing.T) {
 	f := newFixture(t)
 	svc := func() graph.Resource {
@@ -353,6 +390,43 @@ func TestDeleteOrderReversesDependencies(t *testing.T) {
 	f.apply()
 	if strings.Join(order, " ") != "kv.top kv.base" {
 		t.Fatalf("delete order: %v", order)
+	}
+}
+
+// Removal undoes resources in reverse of the order tend created or
+// adopted them, unless a dependency says otherwise; recreating or updating
+// a resource keeps its place.
+func TestDeleteOrderReversesCreation(t *testing.T) {
+	f := newFixture(t)
+	var order []string
+	f.engine.OnEvent = func(e Event) {
+		if e.Kind == "start" && e.Action == Delete {
+			order = append(order, e.Address)
+		}
+	}
+	a, b, c := res(t, "a", "a", "1"), res(t, "b", "b", "1"), res(t, "c", "c", "1")
+	f.apply(a, b)
+	f.apply(c, a, b)
+	delete(f.host, "a")
+	f.apply(c, a, b)
+	f.apply(c, a, res(t, "b", "b", "2"))
+	if got := actions(f.plan()); got != "kv.c:delete kv.b:delete kv.a:delete" {
+		t.Fatalf("plan: %s", got)
+	}
+	f.apply()
+	if got := strings.Join(order, " "); got != "kv.c kv.b kv.a" {
+		t.Fatalf("delete order: %s", got)
+	}
+
+	// A dependency added since comes first: x depends on y, made after it.
+	x, y := res(t, "x", "x", "1"), res(t, "y", "y", "1")
+	f.apply(x, y)
+	x.DependsOn = []string{"kv.y"}
+	f.apply(x, y)
+	order = nil
+	f.apply()
+	if got := strings.Join(order, " "); got != "kv.x kv.y" {
+		t.Fatalf("delete order: %s", got)
 	}
 }
 
@@ -646,6 +720,51 @@ func TestManagedPaths(t *testing.T) {
 	}
 }
 
+// kvSecret is the kv type, hiding /s/<key> when the value is "secret".
+type kvSecret struct{ kvImpl }
+
+func (kvSecret) SecretPaths(c *resource.Ctx, s *kvSpec) []string {
+	if s.Value != "secret" {
+		return nil
+	}
+	return []string{"/s/" + s.Key}
+}
+
+// Every Read sees the paths hidden by the config and by records that leave
+// it or are replaced; not by a record whose resource stops hiding it.
+func TestSecretPaths(t *testing.T) {
+	f := newFixture(t)
+	k := f.kv()
+	var seen []string
+	k.onRead = func(c *resource.Ctx, s *kvSpec) {
+		seen = seen[:0]
+		for p := range c.Secret {
+			seen = append(seen, p)
+		}
+		sort.Strings(seen)
+	}
+	f.use(false, kvSecret{k})
+	f.apply(res(t, "a", "a", "secret"), res(t, "b", "b", "secret"), res(t, "c", "c", "secret"), res(t, "d", "d", "plain"))
+	if got := strings.Join(seen, " "); got != "/s/a /s/b /s/c" {
+		t.Fatalf("secret: %s", got)
+	}
+	// a stops hiding its path, b leaves, c is replaced by c2, d starts
+	// hiding its path.
+	f.plan(res(t, "a", "a", "plain"), res(t, "c", "c2", "plain"), res(t, "d", "d", "secret"))
+	if got := strings.Join(seen, " "); got != "/s/b /s/c /s/d" {
+		t.Fatalf("secret: %s", got)
+	}
+	f.apply(res(t, "a", "a", "plain"))
+	f.plan(res(t, "a", "a", "plain"))
+	if got := strings.Join(seen, " "); got != "" {
+		t.Fatalf("secret: %s", got)
+	}
+	// Types without SecretPaths hide nothing.
+	if paths := resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, f.kv()).SecretPaths(nil, &kvSpec{Key: "k", Value: "secret"}); paths != nil {
+		t.Fatalf("paths %v", paths)
+	}
+}
+
 func TestLeavingPathRecords(t *testing.T) {
 	f := newFixture(t)
 	k := f.kv()
@@ -660,7 +779,7 @@ func TestLeavingPathRecords(t *testing.T) {
 	if got := strings.Join(*seen, " "); got != "/p/owned /p/stay" {
 		t.Fatalf("managed: %s", got)
 	}
-	if got := actions(p); got != "kv.adopted:delete kv.forget:forget kv.owned:delete" {
+	if got := actions(p); got != "kv.forget:forget kv.adopted:delete kv.owned:delete" {
 		t.Fatalf("plan: %s", got)
 	}
 }
@@ -770,5 +889,170 @@ func TestDriftUnderTheStoredSpec(t *testing.T) {
 	f.plan(attrRes(t, "v2", []string{"y"}))
 	if f.reads != 1 {
 		t.Fatalf("read %d times", f.reads)
+	}
+}
+
+// lineSpec is a fake type with absent and sensitive, as file_line has: the
+// key holds value, or, with absent, does not exist; sensitive shows only the
+// value's digest.
+type lineSpec struct {
+	Key       string `json:"key"`
+	Value     string `json:"value,omitempty"`
+	Absent    bool   `json:"absent,omitempty"`
+	Sensitive bool   `json:"sensitive,omitempty"`
+}
+
+type lineObserved struct {
+	Value string `json:"value"`
+}
+
+type lineData struct {
+	Original *string `json:"original,omitempty"`
+}
+
+type lineImpl struct {
+	host  map[string]string
+	calls *[]string
+}
+
+func (s *lineSpec) shown(v string) string {
+	if s.Sensitive && v != "" {
+		return fmt.Sprintf("digest(%s)", strings.ToUpper(v))
+	}
+	return v
+}
+
+func (l lineImpl) ID(s *lineSpec) string { return s.Key }
+
+// Read: with absent, the resource always exists (tend adopts what it
+// deletes); without, it exists when the key does.
+func (l lineImpl) Read(c *resource.Ctx, s *lineSpec) (lineObserved, bool, error) {
+	v, ok := l.host[s.Key]
+	return lineObserved{Value: s.shown(v)}, ok || s.Absent, nil
+}
+
+func (l lineImpl) Desired(c *resource.Ctx, s *lineSpec) (lineObserved, error) {
+	if s.Absent {
+		return lineObserved{}, nil
+	}
+	return lineObserved{Value: s.shown(s.Value)}, nil
+}
+
+func (l lineImpl) converge(s *lineSpec) {
+	if s.Absent {
+		delete(l.host, s.Key)
+	} else {
+		l.host[s.Key] = s.Value
+	}
+}
+
+func (l lineImpl) Create(c *resource.Ctx, s *lineSpec, _ *lineObserved) (lineData, error) {
+	*l.calls = append(*l.calls, "create "+s.Key)
+	var d lineData
+	if v, ok := l.host[s.Key]; ok {
+		d.Original = &v
+	}
+	l.converge(s)
+	return d, nil
+}
+
+func (l lineImpl) Update(c *resource.Ctx, s *lineSpec, _ lineObserved, _ lineData) error {
+	*l.calls = append(*l.calls, "update "+s.Key)
+	l.converge(s)
+	return nil
+}
+
+func (l lineImpl) Delete(c *resource.Ctx, s *lineSpec, _ state.Ownership, d lineData) error {
+	*l.calls = append(*l.calls, "delete "+s.Key)
+	if d.Original != nil {
+		l.host[s.Key] = *d.Original
+	} else {
+		delete(l.host, s.Key)
+	}
+	return nil
+}
+
+func (l lineImpl) Conceal(from, to *lineSpec, o lineObserved) lineObserved {
+	if !from.Sensitive {
+		o.Value = to.shown(o.Value)
+	}
+	return o
+}
+
+// useLine registers lineImpl as the type "line" on the fixture's host.
+func (f *fixture) useLine() {
+	f.engine.Registry = resource.NewRegistry(resource.Define[lineSpec, lineObserved, lineData]("line", "", false, lineImpl{host: f.host, calls: &f.calls}))
+}
+
+func lineRes(t *testing.T, s lineSpec) graph.Resource {
+	r, err := graph.New("line", "a", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestSwitchingAbsentOffIsAnUpdate(t *testing.T) {
+	f := newFixture(t)
+	f.useLine()
+	f.host["k1"] = "original"
+	if got := actions(f.apply(lineRes(t, lineSpec{Key: "k1", Absent: true}))); got != "line.a:create(adopt)" {
+		t.Fatalf("absent: %s", got)
+	}
+	if _, ok := f.host["k1"]; ok {
+		t.Fatalf("host: %v", f.host)
+	}
+
+	// The new spec reads it as absent, but nothing changed outside tend.
+	on := lineRes(t, lineSpec{Key: "k1", Value: "v1"})
+	f.calls = nil
+	p := f.apply(on)
+	if got := actions(p); got != "line.a:update" || p.HasDrift() || diffs(p.Changes[0].Diff) != "value <nil> -> v1" {
+		t.Fatalf("switching absent off: %s %s, drift %+v", got, diffs(p.Changes[0].Diff), p.Drift)
+	}
+	if got := strings.Join(f.calls, ", "); got != "create k1" || f.host["k1"] != "v1" {
+		t.Fatalf("calls %s, host %v", got, f.host)
+	}
+	if p := f.plan(on); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %+v", p)
+	}
+
+	// The record kept the undo data the absent resource recorded.
+	f.apply()
+	if f.host["k1"] != "original" {
+		t.Fatalf("host after removal: %v", f.host)
+	}
+
+	// Deleted by hand is still drift: gone under the stored spec too.
+	f.apply(on)
+	delete(f.host, "k1")
+	p = f.plan(lineRes(t, lineSpec{Key: "k1", Value: "v2"}))
+	if len(p.Drift) != 1 || !p.Drift[0].Gone || actions(p) != "line.a:create" {
+		t.Fatalf("deleted by hand: %s, drift %+v", actions(p), p.Drift)
+	}
+}
+
+func TestDriftShownAsTheNewSpecShowsIt(t *testing.T) {
+	f := newFixture(t)
+	f.useLine()
+	f.apply(lineRes(t, lineSpec{Key: "k1", Value: "secret"}))
+	f.host["k1"] = "by-hand"
+
+	p := f.plan(lineRes(t, lineSpec{Key: "k1", Value: "secret", Sensitive: true}))
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "secret") || strings.Contains(string(raw), "by-hand") {
+		t.Fatalf("plan shows a hidden value: %s", raw)
+	}
+	if len(p.Drift) != 1 || diffs(p.Drift[0].Diff) != "value digest(SECRET) -> digest(BY-HAND)" {
+		t.Fatalf("drift: %+v", p.Drift)
+	}
+
+	// Turning sensitive on with no change by hand: no drift, no update.
+	f.apply(lineRes(t, lineSpec{Key: "k1", Value: "secret"}))
+	if p := f.plan(lineRes(t, lineSpec{Key: "k1", Value: "secret", Sensitive: true})); !p.Empty() || p.HasDrift() {
+		t.Fatalf("turning sensitive on: %+v", p)
 	}
 }

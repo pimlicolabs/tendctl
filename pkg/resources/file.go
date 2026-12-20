@@ -18,7 +18,7 @@ type FileSpec struct {
 	Owner   string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
 	Group   string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
 	// Sensitive is not observed: it only hides the content in plans.
-	Sensitive bool `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the content in plans: a change shows as sensitive, without a diff. Set it on files that hold secrets."`
+	Sensitive bool `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the content in plans: a change to the file, by this or another resource, shows as sensitive, without a diff. Set it on files that hold secrets."`
 	// Validate is not observed: it guards writes and changes nothing.
 	Validate string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\"."`
 }
@@ -91,7 +91,16 @@ func (fileImpl) Preview(c *resource.Ctx, s *FileSpec) (resource.Preview, error) 
 			return resource.Preview{}, err
 		}
 	}
-	return textPreview(s.Path, current, []byte(s.Content), s.Sensitive), nil
+	return textPreview(s.Path, current, []byte(s.Content), s.Sensitive || hidden(c, s.Path)), nil
+}
+
+// SecretPaths: a sensitive file's content stays out of every plan, also of
+// another resource's diff of the file.
+func (fileImpl) SecretPaths(c *resource.Ctx, s *FileSpec) []string {
+	if !s.Sensitive {
+		return nil
+	}
+	return fileNames(s.Path)
 }
 
 func (fileImpl) Create(c *resource.Ctx, s *FileSpec, existing *fileObserved) (fileData, error) {

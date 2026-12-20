@@ -28,6 +28,11 @@ type Ctx struct {
 	// removal deletes them. A directory that purges unmanaged entries keeps
 	// these.
 	Managed map[string]bool
+	// Secret holds the paths of files whose content a resource in the
+	// config, or a record that leaves it or is replaced, hides from plans
+	// (SecretKeeper). A change to such a file shows no text diff, whichever
+	// resource makes it: the diff's context lines could be the hidden ones.
+	Secret map[string]bool
 	// Log reports progress to the person running tend.
 	Log  func(msg string)
 	once map[string]error
@@ -106,6 +111,42 @@ type PathKeeper[S any] interface {
 	ManagedPaths(c *Ctx, s *S) ([]string, error)
 }
 
+// SecretKeeper is implemented by types whose spec can hide part of a file's
+// content from plans, such as file_line's sensitive lines.
+//
+// SecretPaths returns the absolute paths of the files whose content s
+// hides, or nil, and for a path that is a symlink also the file it leads
+// to. The engine gathers them in Ctx.Secret before any Read, from the
+// config and from the records that leave it or are replaced, so it must
+// not read Ctx.Secret.
+type SecretKeeper[S any] interface {
+	SecretPaths(c *Ctx, s *S) []string
+}
+
+// Recreator is implemented by types that learn something worth undoing
+// when they make a managed resource exist again.
+//
+// The engine recreates a resource with Create when it was deleted by hand,
+// or reads as absent under a new spec. The record keeps the undo data of
+// the Create that first took the resource on, since the new Create sees
+// only what tend or others left. Recreated returns the undo data to keep,
+// from the record's (kept) and the new Create's (created), such as a file
+// that only the new Create made.
+type Recreator[D any] interface {
+	Recreated(kept, created D) D
+}
+
+// Concealer is implemented by types whose spec decides whether Read shows an
+// observed value or only its digest, as file_line's sensitive does.
+//
+// Conceal returns o, observed under the spec from, as Read under the spec to
+// shows it. Drift since the last apply is read under that apply's spec; the
+// engine shows it through Conceal with the new spec, so turning sensitive on
+// never shows a value the last apply observed in clear.
+type Concealer[S, O any] interface {
+	Conceal(from, to *S, o O) O
+}
+
 // Preview is what a person reviews before a create or an update, beyond
 // the changed attributes.
 type Preview struct {
@@ -143,6 +184,7 @@ type Type struct {
 	read      func(c *Ctx, spec any) (map[string]any, bool, error)
 	desired   func(c *Ctx, spec any) (map[string]any, error)
 	create    func(c *Ctx, spec any) (json.RawMessage, state.Ownership, error)
+	recreate  func(c *Ctx, spec any, kept json.RawMessage) (json.RawMessage, error)
 	update    func(c *Ctx, spec any, data json.RawMessage) error
 	delete    func(c *Ctx, rec *state.Record) error
 	trigger   func(c *Ctx, spec any) error
@@ -150,7 +192,10 @@ type Type struct {
 	preview   func(c *Ctx, spec any) (Preview, error)
 	// managedPaths is set for PathKeeper types.
 	managedPaths        func(c *Ctx, spec any) ([]string, error)
+	secretPaths         func(c *Ctx, spec any) []string
 	deleteBeforeReplace bool
+	// conceal is set for Concealer types.
+	conceal func(from, to any, o map[string]any) (map[string]any, error)
 }
 
 // Define wraps an implementation into a Type.
@@ -192,23 +237,44 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		}
 		return toMap(o)
 	}
-	t.create = func(c *Ctx, spec any) (json.RawMessage, state.Ownership, error) {
-		s := spec.(*S)
+	create := func(c *Ctx, s *S) (D, state.Ownership, error) {
+		var d D
 		o, exists, err := impl.Read(c, s)
 		if err != nil {
-			return nil, "", err
+			return d, "", err
 		}
 		var existing *O
 		own := state.Owned
 		if exists {
 			existing, own = &o, state.Adopted
 		}
-		d, err := impl.Create(c, s, existing)
+		d, err = impl.Create(c, s, existing)
+		return d, own, err
+	}
+	t.create = func(c *Ctx, spec any) (json.RawMessage, state.Ownership, error) {
+		d, own, err := create(c, spec.(*S))
 		if err != nil {
 			return nil, "", err
 		}
 		raw, err := json.Marshal(d)
 		return raw, own, err
+	}
+	rc, recreator := impl.(Recreator[D])
+	t.recreate = func(c *Ctx, spec any, kept json.RawMessage) (json.RawMessage, error) {
+		created, _, err := create(c, spec.(*S))
+		if err != nil {
+			return nil, err
+		}
+		if !recreator {
+			return kept, nil
+		}
+		var d D
+		if len(kept) > 0 {
+			if err := json.Unmarshal(kept, &d); err != nil {
+				return nil, fmt.Errorf("decode %s state data: %w", name, err)
+			}
+		}
+		return json.Marshal(rc.Recreated(d, created))
 	}
 	t.update = func(c *Ctx, spec any, data json.RawMessage) error {
 		s := spec.(*S)
@@ -250,7 +316,23 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	if pk, ok := impl.(PathKeeper[S]); ok {
 		t.managedPaths = func(c *Ctx, spec any) ([]string, error) { return pk.ManagedPaths(c, spec.(*S)) }
 	}
+	if sk, ok := impl.(SecretKeeper[S]); ok {
+		t.secretPaths = func(c *Ctx, spec any) []string { return sk.SecretPaths(c, spec.(*S)) }
+	}
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
+	if cc, ok := impl.(Concealer[S, O]); ok {
+		t.conceal = func(from, to any, m map[string]any) (map[string]any, error) {
+			raw, err := json.Marshal(m)
+			if err != nil {
+				return nil, err
+			}
+			var o O
+			if err := json.Unmarshal(raw, &o); err != nil {
+				return nil, err
+			}
+			return toMap(cc.Conceal(from.(*S), to.(*S), o))
+		}
+	}
 	return t
 }
 
@@ -281,6 +363,13 @@ func (t *Type) Create(c *Ctx, spec any) (json.RawMessage, state.Ownership, error
 	return t.create(c, spec)
 }
 
+// Recreate makes a managed resource exist again, as Create does, and
+// returns the undo data its record keeps: kept, the record's, or what the
+// type's Recreator makes of kept and the new Create's.
+func (t *Type) Recreate(c *Ctx, spec any, kept json.RawMessage) (json.RawMessage, error) {
+	return t.recreate(c, spec, kept)
+}
+
 // Update converges an existing resource.
 func (t *Type) Update(c *Ctx, spec any, data json.RawMessage) error { return t.update(c, spec, data) }
 
@@ -304,6 +393,30 @@ func (t *Type) ManagedPaths(c *Ctx, spec any) ([]string, error) {
 		return nil, nil
 	}
 	return t.managedPaths(c, spec)
+}
+
+// SecretPaths returns the paths of the files whose content a SecretKeeper
+// type's spec hides from plans, and nil for other types.
+func (t *Type) SecretPaths(c *Ctx, spec any) []string {
+	if t.secretPaths == nil {
+		return nil
+	}
+	return t.secretPaths(c, spec)
+}
+
+// Conceal returns o, observed under the decoded spec from, as Read under the
+// decoded spec to shows it (Concealer). Other types, and an o that is not
+// the type's observation, such as one recorded by an older tend, are
+// returned unchanged.
+func (t *Type) Conceal(from, to any, o map[string]any) map[string]any {
+	if t.conceal == nil || o == nil {
+		return o
+	}
+	c, err := t.conceal(from, to, o)
+	if err != nil {
+		return o
+	}
+	return c
 }
 
 // toMap turns an observation into the generic form stored in state, so a

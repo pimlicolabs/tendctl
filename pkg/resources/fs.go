@@ -497,6 +497,27 @@ func textPreview(path string, old, new []byte, sensitive bool) resource.Preview 
 	return resource.Preview{TextDiff: udiff.Unified(path, path, string(old), string(new))}
 }
 
+// fileNames is path and, when it leads elsewhere through a symlink, the
+// file it leads to: the names under which resources may reach one file.
+func fileNames(path string) []string {
+	if target, err := filepath.EvalSymlinks(path); err == nil && target != path {
+		return []string{path, target}
+	}
+	return []string{path}
+}
+
+// hidden reports whether a resource hides the content of the file at path
+// from plans (resource.Ctx.Secret), under any of its names: a change to it
+// then shows no diff, whichever resource makes it.
+func hidden(c *resource.Ctx, path string) bool {
+	for _, p := range fileNames(path) {
+		if c.Secret[p] {
+			return true
+		}
+	}
+	return false
+}
+
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])

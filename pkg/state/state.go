@@ -48,6 +48,11 @@ type Record struct {
 	// one of them fires the resource's trigger action.
 	Triggers  []string        `json:"triggers,omitempty"`
 	Lifecycle graph.Lifecycle `json:"lifecycle"`
+	// Serial is the state's Serial when tend created or adopted the
+	// resource. Removal goes in reverse of it, so changes that overlap on
+	// the host, such as lines in one file, are undone in the reverse order
+	// of being made.
+	Serial int `json:"serial"`
 }
 
 // State is the full state of one host.

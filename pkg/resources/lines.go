@@ -17,10 +17,16 @@ type lineRule struct {
 	After, Before *regexp.Regexp
 }
 
-// origLine is a line tend replaced or deleted, as it was.
+// origLine is a line tend replaced or deleted, as it was, and where. Text
+// and Prev are bytes, kept in state as JSON's base64: a file need not be
+// UTF-8, and a JSON string cannot hold every byte.
 type origLine struct {
 	Index int    `json:"index"` // 0-based line number before tend's edit
-	Text  string `json:"text"`  // the line, line break included
+	Text  []byte `json:"text"`  // the line, line break included
+	// Prev is the text of the line before it, without line break; unused
+	// at index 0. The original goes back after that line, wherever others'
+	// edits or tend's own moved it.
+	Prev []byte `json:"prev,omitempty"`
 }
 
 // splitLines splits content after each \n; the last line may lack one.
@@ -50,21 +56,27 @@ func lineEnding(line string) string {
 }
 
 // convergeLines makes content hold what r wants, and returns every line r
-// matched, as it was. With Want set, the first matching line becomes Want,
-// keeping its line ending, and the other matches are deleted; when none
-// matches, Want is inserted at insertIndex, after a newline added to the
-// line before it if that one lacks one. With Want nil, every match is
-// deleted. Converging twice equals converging once, as long as Want matches.
+// matched, as it was, with the text of the line before it. With Want set,
+// the first matching line becomes Want, keeping its line ending, and the
+// other matches are deleted; when none matches, Want is inserted at
+// insertIndex, after a newline added to the line before it if that one
+// lacks one. With Want nil, every match is deleted. Converging twice equals
+// converging once, as long as Want matches.
 func convergeLines(content []byte, r lineRule) ([]byte, []origLine) {
 	var out []string
 	var orig []origLine
 	kept := false
-	for i, l := range splitLines(content) {
+	lines := splitLines(content)
+	for i, l := range lines {
 		if !r.Match(lineText(l)) {
 			out = append(out, l)
 			continue
 		}
-		orig = append(orig, origLine{Index: i, Text: l})
+		o := origLine{Index: i, Text: []byte(l)}
+		if i > 0 {
+			o.Prev = []byte(lineText(lines[i-1]))
+		}
+		orig = append(orig, o)
 		if r.Want != nil && !kept {
 			out = append(out, *r.Want+lineEnding(l))
 			kept = true
@@ -84,52 +96,44 @@ func convergeLines(content []byte, r lineRule) ([]byte, []origLine) {
 	return []byte(strings.Join(out, "")), orig
 }
 
-// restoreLines puts the lines convergeLines returned back, where tend's line
-// is, or at their index. With Want set, every current match is deleted, and
-// the originals shift by the distance tend's line moved (δ, the first
-// match's index minus original[0]'s; 0 when nothing matches). With Want nil,
-// current matches stay and δ is 0. Each original, in order, is inserted at
-// its index plus δ, clamped to the file; one whose text is already the line
-// at that position is skipped, so a second restore changes nothing. An
+// restoreLines puts the lines convergeLines returned back where they were.
+// With Want set, every current match, tend's line among them, is deleted
+// first. With Want nil, current matches stay, and an original whose text is
+// among them is back already (by hand, or by an earlier restore) and is not
+// put back again. Each other original, in order, goes back after the line
+// with its Prev text, the one nearest its index if there are several, or,
+// when no line has that text, at its index, clamped to the file. An
 // original without a line break that lands before another line gets one,
 // and so does a last line before a line is inserted after it. Every other
-// byte stays.
+// byte stays. Restoring twice equals restoring once.
 //
-// Several resources' restores on one file are exact when they run in the
-// reverse order of their converges.
+// Anchoring on the line before, not on tend's line or the index alone,
+// keeps restores exact when tend's line was added rather than put in an
+// original's place (deleted by hand and added again, absent switched off),
+// and when others added or deleted lines above. Several resources on one
+// file are exact when restored in reverse order of their converges, which
+// is the order the engine removes them in: two originals that were next to
+// each other but deleted by two resources can otherwise come back swapped,
+// since the one deleted second never saw the other.
 func restoreLines(content []byte, r lineRule, original []origLine) []byte {
 	lines := splitLines(content)
-	// With Want nil, current matches stay: a file that already holds every
-	// original where this restore puts it is the result of an earlier one.
-	// (With Want set, an earlier restore's originals are deleted and put
-	// back at the same places.)
-	if r.Want == nil && restored(lines, original) {
-		return content
-	}
-	delta := 0
+	back := map[string]int{} // texts of the current matches that stay
 	if r.Want != nil {
-		first := -1
-		rest := lines[:0:0]
-		for i, l := range lines {
-			if r.Match(lineText(l)) {
-				if first < 0 {
-					first = i
-				}
-				continue
+		lines = slices.DeleteFunc(lines, func(l string) bool { return r.Match(lineText(l)) })
+	} else {
+		for _, l := range lines {
+			if t := lineText(l); r.Match(t) {
+				back[t]++
 			}
-			rest = append(rest, l)
 		}
-		if first >= 0 && len(original) > 0 {
-			delta = first - original[0].Index
-		}
-		lines = rest
 	}
 	for _, o := range original {
-		i := min(max(o.Index+delta, 0), len(lines))
-		if i < len(lines) && lineText(lines[i]) == lineText(o.Text) {
+		text := string(o.Text)
+		if t := lineText(text); back[t] > 0 {
+			back[t]--
 			continue
 		}
-		text := o.Text
+		i := restoreIndex(lines, o)
 		if i < len(lines) && lineEnding(text) == "" {
 			text += "\n"
 		}
@@ -141,18 +145,28 @@ func restoreLines(content []byte, r lineRule, original []origLine) []byte {
 	return []byte(strings.Join(lines, ""))
 }
 
-// restored reports whether lines hold every original where restoreLines,
-// with δ 0, puts it into the lines without them: at its index, or, past
-// the end of those, after them in order.
-func restored(lines []string, original []origLine) bool {
-	base := len(lines) - len(original)
-	if base < 0 || len(original) == 0 {
-		return false
+// restoreIndex is where o goes back among lines: right after the line with
+// its Prev text nearest its index, or at its index, clamped, when no line
+// has that text.
+func restoreIndex(lines []string, o origLine) int {
+	if o.Index == 0 {
+		return 0
 	}
-	for k, o := range original {
-		if p := min(o.Index, base+k); lineText(lines[p]) != lineText(o.Text) {
-			return false
+	best := -1
+	for i, l := range lines {
+		if lineText(l) == string(o.Prev) && (best < 0 || abs(i+1-o.Index) < abs(best-o.Index)) {
+			best = i + 1
 		}
 	}
-	return true
+	if best < 0 {
+		return min(o.Index, len(lines))
+	}
+	return best
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -93,16 +94,19 @@ func (p *Plan) Count(a Action) int {
 
 // item is one desired resource, decoded and refreshed.
 type item struct {
-	res      graph.Resource
-	typ      *resource.Type
-	spec     any
-	id       string
-	live     map[string]any
-	exists   bool
-	desired  map[string]any
-	rec      *state.Record
-	change   *Change
-	recreate bool // managed, but deleted by hand: create it again
+	res     graph.Resource
+	typ     *resource.Type
+	spec    any
+	id      string
+	live    map[string]any
+	exists  bool
+	desired map[string]any
+	rec     *state.Record
+	change  *Change
+	// recreate: managed, but absent under the new spec, because it was
+	// deleted by hand (a Create) or the spec changed (an Update). Create
+	// makes it exist, and the record keeps its undo data and ownership.
+	recreate bool
 	// movedFrom is the address of a record this resource takes over: same
 	// type and identity, renamed in the config.
 	movedFrom string
@@ -135,7 +139,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// Decode everything first: directories that purge need every managed
 	// path before they are read.
 	items := make([]*item, 0, len(ordered))
-	c.Managed = map[string]bool{}
+	c.Managed, c.Secret = map[string]bool{}, map[string]bool{}
 	// ids maps "<type> <id>" to the address that manages it: two resources
 	// with one identity would rewrite each other on every apply.
 	ids := map[string]string{}
@@ -164,6 +168,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		for _, p := range paths {
 			c.Managed[p] = true
 		}
+		for _, p := range t.SecretPaths(c, spec) {
+			c.Secret[p] = true
+		}
 		items = append(items, it)
 	}
 
@@ -180,6 +187,20 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath && byAddr[addr] == nil &&
 			rec.Ownership == state.Owned && rec.Lifecycle.OnRemove != graph.OnRemoveForget {
 			c.Managed[rec.ID] = true
+		}
+	}
+	// What a record that leaves the config, or is replaced, hides stays
+	// hidden until the record is gone: the plan reads the files before
+	// its removal.
+	for _, rec := range append(slices.Collect(maps.Values(st.Resources)), st.Deposed...) {
+		t, ok := e.Registry[rec.Type]
+		if it := byAddr[rec.Address]; !ok || (it != nil && it.id == rec.ID) {
+			continue // the config's spec decides for a record that stays
+		}
+		if spec, err := t.Decode(rec.Spec); err == nil {
+			for _, p := range t.SecretPaths(c, spec) {
+				c.Secret[p] = true
+			}
 		}
 	}
 	// Records that leave the config, by type and identity and by path: a
@@ -233,23 +254,30 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			if it.typ.DeletesBeforeReplace() {
 				it.deleteFirst, taken[it.rec] = it.rec, true
 			}
-		case !it.exists:
-			p.Drift = append(p.Drift, Drift{Address: addr, ID: it.id, Gone: true})
-			ch := base
-			ch.Action = Create
-			ch.Diff = diff(nil, it.desired, nil)
-			it.change, it.recreate = &ch, true
 		default:
 			lc := it.res.Lifecycle
-			// Drift is what changed since the last apply, so it is read
-			// under the spec of the last apply: a spec that starts or stops
-			// observing an attribute changes nothing on the host.
-			was := it.live
-			if !bytes.Equal(it.rec.Spec, it.res.Spec) {
-				was = readStored(c, it)
+			was, now, existed := readSince(c, it)
+			if !it.exists && !existed {
+				p.Drift = append(p.Drift, Drift{Address: addr, ID: it.id, Gone: true})
+				ch := base
+				ch.Action = Create
+				ch.Diff = diff(nil, it.desired, nil)
+				it.change, it.recreate = &ch, true
+				break
 			}
-			if d := diff(it.rec.Observed, was, lc.Ignores); len(d) > 0 {
+			if d := diff(was, now, lc.Ignores); len(d) > 0 {
 				p.Drift = append(p.Drift, Drift{Address: addr, ID: it.id, Diff: d})
+			}
+			if !it.exists {
+				// It exists under the spec of the last apply: the new spec,
+				// not a change outside tend, makes it read as absent, as
+				// when absent is switched off. Create makes it exist, and
+				// the record keeps its undo data and ownership.
+				ch := base
+				ch.Action = Update
+				ch.Diff = diff(nil, it.desired, nil)
+				it.change, it.recreate = &ch, true
+				break
 			}
 			// An ignored attribute is still changed when the config changed
 			// it, i.e. when the desired value differs from the one recorded
@@ -365,7 +393,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		switch {
 		case it.change == nil:
 			it.change = &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Trigger, TriggeredBy: by}
-		case it.change.Action == Update || it.change.Action == Move:
+		case (it.change.Action == Update && !it.recreate) || it.change.Action == Move:
 			it.change.TriggeredBy = by
 		}
 	}
@@ -400,30 +428,50 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	return &planned{plan: p, items: items, orphans: orphanRecs, late: late, actions: actions, deleted: map[*state.Record]bool{}}, nil
 }
 
-// readStored observes the resource under the spec it was last applied
-// with, so a spec that starts or stops observing an attribute shows no
-// drift. It returns it.live when the stored spec does not decode, equals
-// the new spec once normalized, cannot be read, or reads as absent: drift
-// is a report, and an obsolete spec must never fail a plan.
-func readStored(c *resource.Ctx, it *item) map[string]any {
+// readSince returns what to compare for drift: the observation recorded at
+// the last apply and the resource as it is now, and whether it exists now.
+// Both are read under the spec of the last apply, so a spec that starts or
+// stops observing an attribute changes nothing on the host, and both are
+// shown as the new spec shows them (resource.Concealer), so a value the new
+// spec hides never appears. The new spec's reading is used when the stored
+// spec does not decode, equals the new spec once normalized, or cannot be
+// read; and its values, when the resource is absent under the stored spec.
+// Drift is a report: an obsolete spec must never fail a plan.
+func readSince(c *resource.Ctx, it *item) (was, now map[string]any, exists bool) {
+	was, now, exists = it.rec.Observed, it.live, it.exists
+	if bytes.Equal(it.rec.Spec, it.res.Spec) {
+		return
+	}
 	old, err := it.typ.Decode(it.rec.Spec)
 	if err != nil || reflect.DeepEqual(old, it.spec) {
-		return it.live
+		return
 	}
-	live, exists, err := it.typ.Read(c, old)
-	if err != nil || !exists {
-		return it.live
+	live, ok, err := it.typ.Read(c, old)
+	if err != nil {
+		return
 	}
-	return live
+	was = it.typ.Conceal(old, it.spec, was)
+	if !ok {
+		return was, now, false
+	}
+	return was, it.typ.Conceal(old, it.spec, live), true
 }
 
 // recKey identifies a record among current and deposed ones.
 func recKey(r *state.Record) string { return r.Address + " " + r.ID }
 
 // deleteOrder sorts records so that each comes before the records it
-// depends on: dependents are removed first.
+// depends on, and otherwise in reverse of the order tend created or adopted
+// them: removal undoes the last change first. Changes that overlap on the
+// host, such as two lines deleted from one file by instances of one
+// for_each, which no depends_on can order, are then undone exactly.
 func deleteOrder(recs []*state.Record) []*state.Record {
-	sort.Slice(recs, func(i, j int) bool { return recs[i].Address < recs[j].Address })
+	sort.Slice(recs, func(i, j int) bool {
+		if recs[i].Serial != recs[j].Serial {
+			return recs[i].Serial > recs[j].Serial
+		}
+		return recs[i].Address < recs[j].Address
+	})
 	byAddr := map[string][]*state.Record{}
 	for _, r := range recs {
 		byAddr[r.Address] = append(byAddr[r.Address], r)

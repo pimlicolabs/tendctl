@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 
@@ -66,19 +67,47 @@ func unsupported(err error) bool {
 	return errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP)
 }
 
-// copyFdXattrs gives dst every extended attribute src has: ACLs, the
-// SELinux label, user.* and file capabilities. An attribute only dst has
-// stays; one dst's filesystem does not support is skipped, as cp -a does.
-// name names src in errors.
-func copyFdXattrs(dst, src *os.File, name string) error {
-	list, err := xattrBuf(func(b []byte) (int, error) { return unix.Flistxattr(int(src.Fd()), b) })
-	if unsupported(err) {
-		return nil
+// aclNames are the POSIX ACLs, which a new file or directory inherits from
+// its directory's default ACL.
+var aclNames = []string{"system.posix_acl_access", "system.posix_acl_default"}
+
+// inheritedACLs lists the ACLs in have, a copy's attributes, that want, the
+// original's, lacks: the copy inherited them.
+func inheritedACLs(have, want []string) []string {
+	var out []string
+	for _, acl := range aclNames {
+		if slices.Contains(have, acl) && !slices.Contains(want, acl) {
+			out = append(out, acl)
+		}
 	}
+	return out
+}
+
+// listXattrs lists the extended attributes list returns, none when the
+// filesystem takes none.
+func listXattrs(list func(buf []byte) (int, error)) ([]string, error) {
+	b, err := xattrBuf(list)
+	if unsupported(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return xattrNames(b), nil
+}
+
+// copyFdXattrs gives dst every extended attribute src has: ACLs, the
+// SELinux label, user.* and file capabilities. Another attribute only dst
+// has stays, but dst's ACLs end as src's: one dst inherited from its
+// directory's default ACL is removed when src has none. An attribute dst's
+// filesystem does not support is skipped, as cp -a does. name names src in
+// errors.
+func copyFdXattrs(dst, src *os.File, name string) error {
+	names, err := listXattrs(func(b []byte) (int, error) { return unix.Flistxattr(int(src.Fd()), b) })
 	if err != nil {
 		return fmt.Errorf("list the extended attributes of %s: %w", name, err)
 	}
-	for _, attr := range xattrNames(list) {
+	for _, attr := range names {
 		v, err := xattrBuf(func(b []byte) (int, error) { return unix.Fgetxattr(int(src.Fd()), attr, b) })
 		if errors.Is(err, unix.ENODATA) {
 			continue
@@ -90,21 +119,29 @@ func copyFdXattrs(dst, src *os.File, name string) error {
 			return fmt.Errorf("keep %s of %s: %w", attr, name, err)
 		}
 	}
+	have, err := listXattrs(func(b []byte) (int, error) { return unix.Flistxattr(int(dst.Fd()), b) })
+	if err != nil {
+		return fmt.Errorf("list the extended attributes of the new %s: %w", name, err)
+	}
+	for _, acl := range inheritedACLs(have, names) {
+		if err := unix.Fremovexattr(int(dst.Fd()), acl); err != nil && !errors.Is(err, unix.ENODATA) {
+			return fmt.Errorf("keep %s without %s: %w", name, acl, err)
+		}
+	}
 	return nil
 }
 
 // copyXattrs gives dst every extended attribute src has, without following
 // either if it is a symlink: a directory's ACLs and label, a link's label.
-// An attribute either filesystem does not support is skipped, as cp -a does.
+// Another attribute only dst has stays, but dst's ACLs end as src's, as in
+// copyFdXattrs. An attribute either filesystem does not support is skipped,
+// as cp -a does.
 func copyXattrs(src, dst string) error {
-	list, err := xattrBuf(func(b []byte) (int, error) { return unix.Llistxattr(src, b) })
-	if unsupported(err) {
-		return nil
-	}
+	names, err := listXattrs(func(b []byte) (int, error) { return unix.Llistxattr(src, b) })
 	if err != nil {
 		return fmt.Errorf("list the extended attributes of %s: %w", src, err)
 	}
-	for _, attr := range xattrNames(list) {
+	for _, attr := range names {
 		v, err := xattrBuf(func(b []byte) (int, error) { return unix.Lgetxattr(src, attr, b) })
 		if errors.Is(err, unix.ENODATA) {
 			continue
@@ -114,6 +151,15 @@ func copyXattrs(src, dst string) error {
 		}
 		if err != nil && !unsupported(err) {
 			return fmt.Errorf("copy %s of %s: %w", attr, src, err)
+		}
+	}
+	have, err := listXattrs(func(b []byte) (int, error) { return unix.Llistxattr(dst, b) })
+	if err != nil {
+		return fmt.Errorf("list the extended attributes of %s: %w", dst, err)
+	}
+	for _, acl := range inheritedACLs(have, names) {
+		if err := unix.Lremovexattr(dst, acl); err != nil && !errors.Is(err, unix.ENODATA) {
+			return fmt.Errorf("copy %s without %s: %w", src, acl, err)
 		}
 	}
 	return nil

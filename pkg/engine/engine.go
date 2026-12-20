@@ -177,20 +177,31 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 	t, ch := it.typ, it.change
 	old := st.Resources[addr]
 
-	switch ch.Action {
-	case Replace:
-		// Keep the old record until its delete runs, even across a crash.
-		// A type that deletes before replacing has removed it already, so
-		// this is a create.
-		if old != nil {
-			st.Deposed = append(st.Deposed, old)
-			delete(st.Resources, addr)
-			if err := e.Store.Save(st); err != nil {
-				return err
-			}
+	// Keep the old record until its delete runs, even across a crash. A type
+	// that deletes before replacing has removed it already, so this is a
+	// create.
+	if ch.Action == Replace && old != nil {
+		st.Deposed = append(st.Deposed, old)
+		delete(st.Resources, addr)
+		if err := e.Store.Save(st); err != nil {
+			return err
 		}
-		fallthrough
-	case Create:
+	}
+	switch {
+	case it.recreate:
+		// Deleted by hand, or absent under a new spec, and created again:
+		// it keeps its original ownership, its place in the order of
+		// removal, and its undo data, which the type may add to.
+		data, err := t.Recreate(c, it.spec, old.Data)
+		if err != nil {
+			return err
+		}
+		if err := e.record(c, st, it, old.Ownership, data, nil, old.Serial); err != nil {
+			return err
+		}
+		changed[addr] = true
+		return nil
+	case ch.Action == Replace || ch.Action == Create:
 		data, _, err := t.Create(c, it.spec)
 		if err != nil {
 			return err
@@ -202,25 +213,20 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 		if ch.Adopt {
 			own = state.Adopted
 		}
-		if it.recreate {
-			// Deleted by hand and created again: it keeps its original
-			// ownership and undo data.
-			data, own = old.Data, old.Ownership
-		}
-		if err := e.record(c, st, it, own, data, nil); err != nil {
+		if err := e.record(c, st, it, own, data, nil, st.Serial); err != nil {
 			return err
 		}
 		changed[addr] = true
 		return nil
-	case Update:
+	case ch.Action == Update:
 		if err := t.Update(c, it.spec, old.Data); err != nil {
 			return err
 		}
-		if err := e.record(c, st, it, old.Ownership, old.Data, old.Observed); err != nil {
+		if err := e.record(c, st, it, old.Ownership, old.Data, old.Observed, old.Serial); err != nil {
 			return err
 		}
 		changed[addr] = true
-	case Move, Trigger:
+	case ch.Action == Move || ch.Action == Trigger:
 		refreshRecord(st, it)
 	}
 
@@ -235,10 +241,12 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 	return nil
 }
 
-// record observes a resource after it was applied and saves its record.
-// For attributes whose manual changes are ignored, the previous observation
-// is kept unless the config changed them, so they stay ignored.
-func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ownership, data []byte, prev map[string]any) error {
+// record observes a resource after it was applied and saves its record,
+// with serial as its place in the order of removal: the state's serial for
+// a resource tend just created or adopted. For attributes whose manual
+// changes are ignored, the previous observation is kept unless the config
+// changed them, so they stay ignored.
+func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ownership, data []byte, prev map[string]any, serial int) error {
 	live, ok, err := it.typ.Read(c, it.spec)
 	if err != nil {
 		return fmt.Errorf("read after apply: %w", err)
@@ -270,6 +278,7 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		DependsOn: deps(it.res),
 		Triggers:  it.res.Triggers,
 		Lifecycle: it.res.Lifecycle,
+		Serial:    serial,
 	}
 	return e.Store.Save(st)
 }

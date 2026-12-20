@@ -61,8 +61,9 @@ directory "data" {
   `ignore_changes`.
 - Functions: `file`, `templatefile` (HCL template syntax), `env`, and a fixed
   set of string and collection functions. Configs cannot define functions.
-- Resource types: `file`, `directory`, `symlink`, `download`, `apt_repository`,
-  `apt_package`, `user`, `git_config`, `git_repo`, `exec`, `systemd_service`.
+- Resource types: `file`, `file_line`, `directory`, `symlink`, `download`,
+  `apt_repository`, `apt_package`, `user`, `git_config`, `git_repo`, `exec`,
+  `systemd_service`.
   `tend schema` prints every type and attribute as JSON.
 
 ## How it works
@@ -84,8 +85,8 @@ and overwritten by the next apply, except attributes listed in
 `ignore_changes`.
 
 Plans show a unified diff for every file they change. Set `sensitive = true`
-on files that hold secrets: their changes show as sensitive, with no
-content. `tend plan --json` holds no variable values, so it can be stored and
+on files and lines that hold secrets: every change to such a file, whichever
+resource makes it, shows as sensitive, with no content. `tend plan --json` holds no variable values, so it can be stored and
 shown as it is. `tend apply --plan plan.json` applies exactly that plan, with
 the same config and inputs: if the host would now be changed differently, it
 changes nothing and exits 4.
