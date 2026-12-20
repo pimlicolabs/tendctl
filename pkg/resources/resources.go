@@ -13,6 +13,7 @@ func Registry() resource.Registry {
 		Directory,
 		Symlink,
 		Download,
+		Archive,
 		AptRepository,
 		AptPackage,
 		User,

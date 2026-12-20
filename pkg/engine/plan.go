@@ -183,10 +183,16 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// left to that record: orphans are removed first, so a purging directory
 	// must not delete it too. A path that removal restores (adopted) or keeps
 	// (on_remove = "forget") is not managed: the record runs first, then the
-	// purge deletes what it left, in the same apply.
+	// purge deletes what it left, in the same apply. Such a path that no
+	// resource of the config manages is leaving: a tree that holds it and
+	// is deleted can delete it too.
+	c.Leaving = map[string]bool{}
 	for addr, rec := range st.Resources {
 		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath && byAddr[addr] == nil &&
 			rec.Ownership == state.Owned && rec.Lifecycle.OnRemove != graph.OnRemoveForget {
+			if !c.Managed[rec.ID] {
+				c.Leaving[rec.ID] = true
+			}
 			c.Managed[rec.ID] = true
 		}
 	}

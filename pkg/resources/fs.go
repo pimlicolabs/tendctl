@@ -65,6 +65,8 @@ func checkParent(path string) error {
 }
 
 // checkMeta fills in defaults and validates permissions and ownership.
+// Owners and groups are names: Read reports an id that has a name by its
+// name, so a spec that wrote its number would differ on every plan.
 func checkMeta(m *meta, defaultMode string) error {
 	if m.Mode == "" {
 		m.Mode = defaultMode
@@ -79,8 +81,18 @@ func checkMeta(m *meta, defaultMode string) error {
 	if m.Group == "" {
 		m.Group = "root"
 	}
+	if digits(m.Owner) {
+		return fmt.Errorf("owner %q must be a user name, not a uid", m.Owner)
+	}
+	if digits(m.Group) {
+		return fmt.Errorf("group %q must be a group name, not a gid", m.Group)
+	}
 	return nil
 }
+
+// digits reports whether s holds decimal digits only, which useradd and
+// groupadd refuse as a name.
+func digits(s string) bool { return strings.Trim(s, "0123456789") == "" }
 
 // fileMode converts a mode string to Go's representation, including the
 // setuid, setgid and sticky bits.
@@ -145,18 +157,37 @@ func groupName(gid uint32) string {
 	return id
 }
 
+// lookupIDs resolves an owner and a group: names, or, for a uid or gid
+// without a name, its decimal number, as chown takes it and as statMeta
+// records it, so an original owned by an unnamed id can be put back, also
+// once the id has a name. Specs name owners and groups (checkMeta), so only
+// recorded originals come here as numbers.
 func lookupIDs(owner, group string) (uid, gid int, err error) {
 	u, err := user.Lookup(owner)
-	if err != nil {
+	switch {
+	case err == nil:
+		uid, _ = strconv.Atoi(u.Uid)
+	case errors.As(err, new(user.UnknownUserError)) && isID(owner):
+		uid, _ = strconv.Atoi(owner)
+	default:
 		return 0, 0, fmt.Errorf("owner: %w", err)
 	}
 	g, err := user.LookupGroup(group)
-	if err != nil {
+	switch {
+	case err == nil:
+		gid, _ = strconv.Atoi(g.Gid)
+	case errors.As(err, new(user.UnknownGroupError)) && isID(group):
+		gid, _ = strconv.Atoi(group)
+	default:
 		return 0, 0, fmt.Errorf("group: %w", err)
 	}
-	uid, _ = strconv.Atoi(u.Uid)
-	gid, _ = strconv.Atoi(g.Gid)
 	return uid, gid, nil
+}
+
+// isID reports whether s is a uid or gid written in decimal.
+func isID(s string) bool {
+	v, err := strconv.ParseUint(s, 10, 32)
+	return err == nil && strconv.FormatUint(v, 10) == s
 }
 
 // dirMeta gives a file created at path its directory's uid and gid, and

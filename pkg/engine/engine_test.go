@@ -829,6 +829,33 @@ func TestLeavingPathRecords(t *testing.T) {
 	}
 }
 
+// TestLeavingPaths: of the paths in c.Managed, Leaving holds those that
+// only records leaving the config manage, not one a resource of the config
+// takes over.
+func TestLeavingPaths(t *testing.T) {
+	f := newFixture(t)
+	k := f.kv()
+	var leaving []string
+	k.onRead = func(c *resource.Ctx, s *kvSpec) {
+		leaving = leaving[:0]
+		for p := range c.Leaving {
+			if !c.Managed[p] {
+				t.Errorf("%s is leaving, not managed", p)
+			}
+			leaving = append(leaving, p)
+		}
+		sort.Strings(leaving)
+	}
+	f.use(true, k)
+	f.host["/p/adopted"] = "original"
+	stay := res(t, "stay", "/p/stay", "v")
+	f.apply(stay, res(t, "owned", "/p/owned", "v"), res(t, "moved", "/p/moved", "v"), res(t, "adopted", "/p/adopted", "v"))
+	f.plan(stay, res(t, "renamed", "/p/moved", "v"))
+	if got := strings.Join(leaving, " "); got != "/p/owned" {
+		t.Fatalf("leaving: %s", got)
+	}
+}
+
 func TestDataDir(t *testing.T) {
 	f := newFixture(t)
 	k := f.kv()

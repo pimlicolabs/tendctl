@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -782,5 +783,22 @@ func TestManagedPathsOfExistingTypes(t *testing.T) {
 	}
 	if paths, err := File.ManagedPaths(nil, decode(File, `{"path":"/x","content":""}`)); err != nil || paths != nil {
 		t.Fatalf("file: %v, %v", paths, err)
+	}
+}
+
+// TestLookupIDs takes names, and decimal ids that have no name, as chown
+// does and as statMeta gives them back.
+func TestLookupIDs(t *testing.T) {
+	uid, gid := unnamedIDs(t)
+	if u, g, err := lookupIDs(strconv.Itoa(uid), strconv.Itoa(gid)); err != nil || u != uid || g != gid {
+		t.Fatalf("unnamed: %d, %d, %v", u, g, err)
+	}
+	if u, g, err := lookupIDs("root", "root"); err != nil || u != 0 || g != 0 {
+		t.Fatalf("root: %d, %d, %v", u, g, err)
+	}
+	for _, c := range [][2]string{{"tend-no-such-user", "root"}, {"root", "tend-no-such-group"}, {"0" + strconv.Itoa(uid), "root"}, {"-1", "root"}, {"root", "99999999999"}} {
+		if _, _, err := lookupIDs(c[0], c[1]); err == nil {
+			t.Errorf("%q:%q: no error", c[0], c[1])
+		}
 	}
 }

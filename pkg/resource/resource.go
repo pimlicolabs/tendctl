@@ -34,6 +34,11 @@ type Ctx struct {
 	// resource makes it: the diff's context lines, or the lines it removes,
 	// could be the hidden ones.
 	Secret map[string]bool
+	// Leaving holds the paths of Managed that only records leaving the
+	// config manage: their own removal deletes them in this apply, before
+	// or after another record's. A resource that deletes a tree keeps what
+	// Managed holds in it, but not these.
+	Leaving map[string]bool
 	// Log reports progress to the person running tend.
 	Log  func(msg string)
 	once map[string]error
