@@ -2,6 +2,7 @@ package resources
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,6 +170,54 @@ func TestReadFileIn(t *testing.T) {
 				t.Errorf("%s: %v, error %v, want %q", name, ok, err, want)
 			}
 		})
+	}
+}
+
+func TestOpenNoFollowIn(t *testing.T) {
+	home, r, _ := testHome(t)
+	outside := t.TempDir()
+	mustWrite(t, filepath.Join(home, "dir", "file"), "x\n", 0o644)
+	mustLink(t, "dir", filepath.Join(home, "linked-dir"))
+	mustLink(t, "dir/file", filepath.Join(home, "linked-file"))
+	mustLink(t, outside, filepath.Join(home, "out"))
+	mustLink(t, "..", filepath.Join(home, "up"))
+	mustLink(t, ".", filepath.Join(home, "self"))
+	// The directories on the way resolve inside the home, links followed,
+	// as editFileIn resolves them; only the last component is not followed.
+	for _, name := range []string{"dir", "dir/file", "dir/../dir/file", "linked-dir/file", "self/dir/file", "dir/."} {
+		f, err := openNoFollowIn(r, name)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if want := filepath.Join(home, name); f.Name() != want {
+			t.Errorf("%s: name %q, want %q", name, f.Name(), want)
+		}
+		f.Close()
+	}
+	for name, want := range map[string]error{
+		"missing":         fs.ErrNotExist,
+		"dir/missing":     fs.ErrNotExist,
+		"linked-file":     syscall.ELOOP,
+		"linked-dir":      syscall.ELOOP,
+		"self/linked-dir": syscall.ELOOP,
+		"dir/file/x":      syscall.ENOTDIR,
+		"linked-file/x":   syscall.ENOTDIR,
+		"out/x":           nil,
+		"up/x":            nil,
+		"self/..":         nil,
+		"dir/..":          nil,
+		"../x":            nil,
+		"/etc/passwd":     nil,
+		"":                nil,
+	} {
+		f, err := openNoFollowIn(r, name)
+		if f != nil {
+			f.Close()
+		}
+		if err == nil || want != nil && !errors.Is(err, want) || want == nil && !escapes(err) {
+			t.Errorf("%s: %v, want %v", name, err, want)
+		}
 	}
 }
 

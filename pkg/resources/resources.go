@@ -19,6 +19,7 @@ func Registry() resource.Registry {
 		Group,
 		User,
 		AuthorizedKey,
+		KnownHost,
 		GitConfig,
 		GitRepo,
 		Exec,

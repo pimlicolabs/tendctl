@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -160,6 +162,37 @@ func readFileIn(r *os.Root, name string) (content []byte, exists bool, err error
 		return nil, false, err
 	}
 	return content, true, nil
+}
+
+// openNoFollowIn opens name inside r for reading as open(2) with O_NOFOLLOW
+// does: the directories on the way are resolved inside r as readFileIn and
+// editFileIn resolve them, relative links inside r followed, but a link at
+// the last component gives ELOOP. os.Root itself follows a link there even
+// when O_NOFOLLOW is asked. So the file editFileIn wrote behind a linked
+// directory is reached, and a link put in its place is not followed. A
+// FIFO does not block it; a socket gives ENXIO. A link on the way that
+// leads out of r, and a name that is not local to r (filepath.IsLocal),
+// such as "../x", or that ends in "..", are os.Root's "path escapes from
+// parent" error.
+func openNoFollowIn(r *os.Root, name string) (*os.File, error) {
+	path := filepath.Join(r.Name(), name)
+	if !filepath.IsLocal(name) || baseIn(name) == ".." {
+		return nil, &fs.PathError{Op: "openat", Path: path, Err: errors.New("path escapes from parent")}
+	}
+	d, err := r.OpenFile(dirIn(name), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	flag := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
+	fd, err := unix.Openat(int(d.Fd()), baseIn(name), flag, 0)
+	for err == unix.EINTR {
+		fd, err = unix.Openat(int(d.Fd()), baseIn(name), flag, 0)
+	}
+	if err != nil {
+		return nil, &fs.PathError{Op: "openat", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(fd), path), nil
 }
 
 // maxLinks is how many links resolveIn follows, as os.Root and POSIX's
@@ -358,8 +391,9 @@ func writeInPlaceIn(r *os.Root, name string, content []byte) error {
 }
 
 // ensureSSHDir makes .ssh in r, the user's home, when nothing is there:
-// 0700, owned by the user and their primary group, marked as tend's
-// (markCreated); its SELinux label comes from policy (ssh_home_t). An existing directory, or a link to one inside
+// 0700, owned by the user and their primary group, and marked as tend's
+// (markCreated), so a removal can tell it made it; its SELinux label comes
+// from policy (ssh_home_t). An existing directory, or a link to one inside
 // the home, is left alone (created false). Anything else is an error. On a
 // failure it removes what it made.
 func ensureSSHDir(r *os.Root, a account) (created bool, err error) {
@@ -400,9 +434,8 @@ func ensureSSHDir(r *os.Root, a account) (created bool, err error) {
 }
 
 // ownDir gives the new directory name in r its owner and mode, and marks
-// it as tend's (markCreated), through its descriptor. The mode comes after
-// the owner, and drops the setgid bit a directory inherits from a setgid
-// parent.
+// it as tend's, through its descriptor. The mode comes after the owner,
+// and drops the setgid bit a directory inherits from a setgid parent.
 func ownDir(r *os.Root, name string, uid, gid int, mode fs.FileMode) error {
 	d, err := r.Open(name)
 	if err != nil {
