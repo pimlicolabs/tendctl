@@ -1,9 +1,7 @@
 package resources
 
 import (
-	"errors"
 	"fmt"
-	"os/exec"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/state"
@@ -11,7 +9,7 @@ import (
 
 // UserSpec is a user account.
 type UserSpec struct {
-	Name   string `hcl:"name" json:"name" doc:"User name. A group of the same name is created with a new user."`
+	Name   string `hcl:"name" json:"name" doc:"User name. A group of the same name is created with a new user, and deleted with it unless a group resource manages it."`
 	System bool   `hcl:"system,optional" json:"system,omitempty" doc:"Create a system account. Only used when tend creates the user."`
 	Home   string `hcl:"home,optional" json:"home,omitempty" doc:"Home directory. It is not created: manage it with a directory resource. Omit it to leave an existing user's home alone."`
 	Shell  string `hcl:"shell,optional" json:"shell,omitempty" doc:"Login shell. Omit it to leave an existing user's shell alone."`
@@ -54,6 +52,14 @@ var User = resource.Define[UserSpec, userObserved, userData]("user",
 	false, userImpl{})
 
 func (userImpl) ID(s *UserSpec) string { return s.Name }
+
+// Needs: a user's primary group is the group of its name, so a group
+// resource of that name comes first. After the user, it would take over
+// the group useradd made, and removing both would fail: groupdel refuses
+// a user's primary group.
+func (userImpl) Needs(s *UserSpec) []resource.Need {
+	return []resource.Need{{Type: "group", ID: s.Name, What: "its primary group"}}
+}
 
 func (userImpl) Read(c *resource.Ctx, s *UserSpec) (userObserved, bool, error) {
 	f, ok, err := getentEntry(c, "passwd", s.Name, 7)
@@ -121,10 +127,7 @@ func (userImpl) Delete(c *resource.Ctx, s *UserSpec, own state.Ownership, d user
 	if own == state.Adopted {
 		return usermod(c, s.Name, d.Original)
 	}
-	_, err := c.Exec("userdel", s.Name)
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 6 {
-		return nil // already gone
-	}
-	return err
+	// The group of the user's name stays while a group resource manages it,
+	// such as one that took over the group useradd made.
+	return userdel(c, s.Name, c.Declared["group "+s.Name])
 }

@@ -10,13 +10,19 @@ func TestCheckAccountName(t *testing.T) {
 	for _, name := range []string{
 		"docker", "Docker", "my.group", "1abc", "a-b", "_x", "x$", ".x", "a..b", "x.$",
 		strings.Repeat("a", 32), strings.Repeat("a", 31) + "$",
+		// Ubuntu's groupadd and useradd take these, unlike the numbers
+		// below.
+		"0X1F", "0O7", "0b1", "0b", "0xg", "0x1g", "0o8", "0x47$", "0o7$", "00x1", "0x-1", "0x_1", "1e5", "0.5",
 	} {
 		if err := checkAccountName("group", name); err != nil {
 			t.Errorf("%q: %v", name, err)
 		}
 	}
 	for _, name := range []string{
-		"", "123", "0", "-lead", "+plus", "~t", "my group", "my group; whoami", "a,b", "a:b",
+		"", "123", "0", "01",
+		// What Ubuntu's groupadd and useradd take for a number.
+		"0x47", "0x", "0x0", "0xff", "0xFF", "0x1F", "0xA", "0xffffffffffffffffff", "0o", "0o7", "0o17", "0o777",
+		"-lead", "+plus", "~t", "my group", "my group; whoami", "a,b", "a:b",
 		"a/b", "é", ".", "..", "a\nb", "a\n", "a$b", "$", "a\tb", "a@b", "a*b",
 		strings.Repeat("a", 33), strings.Repeat("a", 32) + "$",
 	} {
@@ -26,7 +32,7 @@ func TestCheckAccountName(t *testing.T) {
 				t.Errorf("%s %q accepted", attr, name)
 				continue
 			}
-			want := fmt.Sprintf("%s %q", attr, name) + ` must be a user or group name: letters, digits, ".", "_" and "-", not starting with "-", not only digits, at most 32 characters`
+			want := fmt.Sprintf("%s %q", attr, name) + ` must be a user or group name: letters, digits, ".", "_" and "-", not starting with "-", not a number such as 123, 0x1f or 0o17, at most 32 characters`
 			if err.Error() != want {
 				t.Errorf("%s %q: error %q, want %q", attr, name, err, want)
 			}

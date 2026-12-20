@@ -1,0 +1,430 @@
+package e2e
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+)
+
+// groupEntry returns a group's gid and members as getent prints them, or
+// ok false when getent exits 2: no such group.
+func groupEntry(h *host, name string) (gid, members string, ok bool) {
+	h.t.Helper()
+	out, err := h.root("getent group " + name).CombinedOutput()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 2 {
+		return "", "", false
+	}
+	if err != nil {
+		h.t.Fatalf("getent group %s: %v: %s", name, err, out)
+	}
+	f := strings.Split(strings.TrimSuffix(string(out), "\n"), ":")
+	if len(f) != 4 || f[0] != name {
+		h.t.Fatalf("getent group %s: %q", name, out)
+	}
+	return f[2], f[3], true
+}
+
+// groupHas fails the test unless the group exists with gid.
+func groupHas(h *host, name, gid string) {
+	h.t.Helper()
+	if got, _, ok := groupEntry(h, name); !ok || got != gid {
+		h.t.Fatalf("group %s: gid %q (exists %v), want %s", name, got, ok, gid)
+	}
+}
+
+// groupAbsent fails the test unless the group does not exist.
+func groupAbsent(h *host, name string) {
+	h.t.Helper()
+	if gid, _, ok := groupEntry(h, name); ok {
+		h.t.Fatalf("group %s exists, with gid %s", name, gid)
+	}
+}
+
+// groupApplyErr plans and applies g, and returns the apply's error.
+func groupApplyErr(h *host, g *graph.Graph) error {
+	h.t.Helper()
+	_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+	return err
+}
+
+// groupNoChange fails the test unless the plan is empty, with no drift.
+func groupNoChange(t *testing.T, p *engine.Plan) {
+	t.Helper()
+	if !p.Empty() || p.HasDrift() {
+		t.Fatalf("plan: %s, drift: %+v", summary(p), p.Drift)
+	}
+}
+
+func TestGroupLifecycle(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cfg := func(app, sys string) *graph.Graph {
+			return h.graph(`
+group "app" {
+  name = "tend-app-grp"
+  ` + app + `
+}
+group "sys" {
+  name   = "tend-sys-grp"
+  system = true
+  ` + sys + `
+}`)
+		}
+
+		if got := summary(h.apply(cfg("gid = 4701", ""))); got != "group.app:create group.sys:create" {
+			t.Fatalf("got %s", got)
+		}
+		groupHas(h, "tend-app-grp", "4701")
+		sys, _, _ := groupEntry(h, "tend-sys-grp")
+		if n, err := strconv.Atoi(sys); err != nil || n >= 1000 {
+			t.Fatalf("system group's gid %q is not in the system range", sys)
+		}
+
+		if got := summary(h.apply(cfg("gid = 4702", ""))); got != "group.app:update" {
+			t.Fatalf("got %s", got)
+		}
+		groupHas(h, "tend-app-grp", "4702")
+
+		// A gid changed by hand is drift, and the apply sets it back.
+		h.sh("groupmod -g 4703 tend-app-grp")
+		p := h.plan(cfg("gid = 4702", ""))
+		if len(p.Drift) != 1 || p.Drift[0].Address != "group.app" || len(p.Drift[0].Diff) != 1 ||
+			fmt.Sprint(p.Drift[0].Diff[0]) != "{gid 4702 4703}" || summary(p) != "group.app:update" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(cfg("gid = 4702", ""))
+		groupHas(h, "tend-app-grp", "4702")
+
+		// A gid the spec leaves alone is not observed.
+		h.sh("groupmod -g 4709 tend-sys-grp")
+		groupNoChange(t, h.plan(cfg("gid = 4702", "")))
+
+		// Starting to manage the gid it has, and stopping, change nothing
+		// and are no drift.
+		groupNoChange(t, h.apply(cfg("gid = 4702", "gid = 4709")))
+		groupNoChange(t, h.apply(cfg("gid = 4702", "")))
+		groupHas(h, "tend-sys-grp", "4709")
+
+		// A group deleted by hand is gone, and created again.
+		h.sh("groupdel tend-sys-grp")
+		p = h.plan(cfg("gid = 4702", ""))
+		if len(p.Drift) != 1 || !p.Drift[0].Gone || p.Drift[0].Address != "group.sys" || summary(p) != "group.sys:create" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(cfg("gid = 4702", ""))
+		if _, _, ok := groupEntry(h, "tend-sys-grp"); !ok {
+			t.Fatal("tend-sys-grp not created again")
+		}
+
+		// Removing a group already deleted by hand succeeds.
+		h.sh("groupdel tend-sys-grp")
+		if got := summary(h.apply(h.graph(`
+group "app" {
+  name = "tend-app-grp"
+  gid  = 4702
+}`))); got != "group.sys:delete" {
+			t.Fatalf("got %s", got)
+		}
+		groupAbsent(h, "tend-sys-grp")
+
+		// Removing a group tend created deletes it.
+		if got := summary(h.apply(h.graph(""))); got != "group.app:delete" {
+			t.Fatalf("got %s", got)
+		}
+		groupAbsent(h, "tend-app-grp")
+	})
+}
+
+func TestGroupAdoptedIsRestored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("groupadd -g 4711 tend-adopt-a", "groupdel tend-adopt-a")
+		h.fixture("groupadd -g 4721 tend-adopt-b", "groupdel tend-adopt-b")
+		h.fixture("groupadd -g 4715 tend-adopt-c", "groupdel tend-adopt-c || true")
+		h.fixture("useradd -M -N -G tend-adopt-a tend-adopt-u", "userdel tend-adopt-u")
+		cfg := func(b string) *graph.Graph {
+			return h.graph(`
+group "a" {
+  name = "tend-adopt-a"
+  gid  = 4712
+}
+group "b" {
+  name = "tend-adopt-b"
+  ` + b + `
+}
+group "c" {
+  name = "tend-adopt-c"
+  gid  = 4716
+}`)
+		}
+		member := func(gid string) {
+			t.Helper()
+			if got, members, _ := groupEntry(h, "tend-adopt-a"); got != gid || members != "tend-adopt-u" {
+				t.Fatalf("tend-adopt-a: gid %q, members %q", got, members)
+			}
+		}
+
+		if got := summary(h.apply(cfg(""))); got != "group.a:create(adopt) group.b:create(adopt) group.c:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		member("4712")
+		groupHas(h, "tend-adopt-b", "4721")
+		groupHas(h, "tend-adopt-c", "4716")
+
+		// A gid managed from a later apply on is restored too.
+		if got := summary(h.apply(cfg("gid = 4722"))); got != "group.b:update" {
+			t.Fatalf("got %s", got)
+		}
+		groupHas(h, "tend-adopt-b", "4722")
+
+		// An adopted group deleted by hand is not created again on removal.
+		h.sh("groupdel tend-adopt-c")
+		p := h.apply(h.graph(""))
+		if p.Count(engine.Delete) != 3 || len(p.Changes) != 3 {
+			t.Fatalf("got %s", summary(p))
+		}
+		member("4711")
+		groupHas(h, "tend-adopt-b", "4721")
+		groupAbsent(h, "tend-adopt-c")
+	})
+}
+
+func TestGroupFailures(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		// Two resources for one group fail the plan.
+		g := h.graph(`
+group "one" { name = "tend-twice" }
+group "two" { name = "tend-twice" }`)
+		if _, err := h.target.Plan(context.Background(), g); err == nil || !strings.Contains(err.Error(), `both manage group "tend-twice": keep one`) {
+			t.Fatalf("plan: %v", err)
+		}
+
+		// A gid another group has fails the create, which leaves nothing.
+		h.fixture("groupadd -g 4731 tend-taken", "groupdel tend-taken")
+		err := groupApplyErr(h, h.graph(`
+group "dup" {
+  name = "tend-dup-grp"
+  gid  = 4731
+}`))
+		if err == nil || !strings.Contains(err.Error(), "GID '4731' already exists") {
+			t.Fatalf("apply: %v", err)
+		}
+		groupAbsent(h, "tend-dup-grp")
+		groupHas(h, "tend-taken", "4731")
+
+		// A user's primary group is not deleted, and its record stays until
+		// the user is gone.
+		h.apply(h.graph(`group "p" { name = "tend-prim-grp" }`))
+		h.fixture("useradd -M -N -g tend-prim-grp tend-prim-user", "userdel tend-prim-user || true; groupdel tend-prim-grp || true")
+		err = groupApplyErr(h, h.graph(""))
+		if err == nil || !strings.Contains(err.Error(), "cannot remove the primary group of user 'tend-prim-user'") {
+			t.Fatalf("apply: %v", err)
+		}
+		if _, _, ok := groupEntry(h, "tend-prim-grp"); !ok {
+			t.Fatal("tend-prim-grp deleted")
+		}
+		h.sh("userdel tend-prim-user")
+		if got := summary(h.apply(h.graph(""))); got != "group.p:delete" {
+			t.Fatalf("got %s", got)
+		}
+		groupAbsent(h, "tend-prim-grp")
+
+		// An adopted gid taken meanwhile cannot be restored: the removal
+		// fails, says how to go on, and its record stays.
+		h.fixture("groupadd -g 4733 tend-adopt-x", "groupdel tend-adopt-x")
+		h.apply(h.graph(`
+group "x" {
+  name = "tend-adopt-x"
+  gid  = 4734
+}`))
+		h.fixture("groupadd -g 4733 tend-thief", "groupdel tend-thief || true")
+		err = groupApplyErr(h, h.graph(""))
+		want := `cannot restore gid 4733 of group tend-adopt-x: groupmod: GID '4733' already exists; set lifecycle { on_remove = "forget" } to remove the resource without restoring it`
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("apply: %v, want %q", err, want)
+		}
+		groupHas(h, "tend-adopt-x", "4734")
+		h.sh("groupdel tend-thief")
+		if got := summary(h.apply(h.graph(""))); got != "group.x:delete" {
+			t.Fatalf("got %s", got)
+		}
+		groupHas(h, "tend-adopt-x", "4733")
+	})
+}
+
+func TestGroupRename(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cfg := func(name, gid string) *graph.Graph {
+			return h.graph(`
+group "g" {
+  name = "` + name + `"
+  ` + gid + `
+}`)
+		}
+		h.apply(cfg("tend-ren-a", ""))
+
+		// A new name is a new group, made before the old one is deleted.
+		if got := summary(h.apply(cfg("tend-ren-b", ""))); got != "group.g:replace" {
+			t.Fatalf("got %s", got)
+		}
+		groupAbsent(h, "tend-ren-a")
+		if _, _, ok := groupEntry(h, "tend-ren-b"); !ok {
+			t.Fatal("tend-ren-b not created")
+		}
+
+		// With a fixed gid, the new group cannot take it while the old one
+		// holds it: the apply fails and changes nothing.
+		h.apply(cfg("tend-ren-b", "gid = 4751"))
+		err := groupApplyErr(h, cfg("tend-ren-c", "gid = 4751"))
+		if err == nil || !strings.Contains(err.Error(), "GID '4751' already exists") {
+			t.Fatalf("apply: %v", err)
+		}
+		groupHas(h, "tend-ren-b", "4751")
+		groupAbsent(h, "tend-ren-c")
+
+		// Going back to the old name changes nothing: the record of the
+		// failed replace goes on with it.
+		groupNoChange(t, h.apply(cfg("tend-ren-b", "gid = 4751")))
+		groupHas(h, "tend-ren-b", "4751")
+
+		// Removing it first, then adding the new name, works.
+		h.apply(h.graph(""))
+		groupAbsent(h, "tend-ren-b")
+		h.apply(cfg("tend-ren-c", "gid = 4751"))
+		groupHas(h, "tend-ren-c", "4751")
+		h.apply(h.graph(""))
+		groupAbsent(h, "tend-ren-c")
+	})
+}
+
+// TestGroupUserOfItsNameComesAfter: a user and a group of one name with no
+// reference or depends_on between them fail the plan, whichever is written
+// first. In the config's order, a user first would make the group with
+// useradd, the group resource would take it over, and removing both would
+// fail at every apply: groupdel refuses the user's primary group.
+func TestGroupUserOfItsNameComesAfter(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		user := `
+user "u" { name = "tend-nr" }`
+		group := `
+group "g" {
+  name = "tend-nr"
+  gid  = 4746
+}`
+		const want = "user.u must come after group.g, its primary group: refer to it or list it in depends_on"
+		for _, src := range []string{user + group, group + user} {
+			if _, err := h.target.Plan(context.Background(), h.graph(src)); err == nil || err.Error() != want {
+				t.Fatalf("plan: %v", err)
+			}
+		}
+		groupAbsent(h, "tend-nr")
+		if h.root("getent passwd tend-nr").Run() == nil {
+			t.Fatal("user tend-nr created")
+		}
+	})
+}
+
+// TestGroupKeptWhenItsUserIsRemoved: a group resource takes over the group
+// useradd made for a user tend created, and renumbers it. Removing only the
+// user keeps the group with the gid its resource manages now, although
+// userdel deletes it; removing both deletes both.
+func TestGroupKeptWhenItsUserIsRemoved(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		// Removing the adopted group restores it, so a removal in two
+		// steps leaves it behind.
+		h.fixture("true", "userdel tend-ku || true; groupdel tend-ku || true")
+		group := func(gid string) string {
+			return `
+group "g" {
+  name = "tend-ku"
+  gid  = ` + gid + `
+}`
+		}
+		const user = `
+user "u" { name = group.g.name }`
+		userAbsent := func() {
+			t.Helper()
+			if h.root("getent passwd tend-ku").Run() == nil {
+				t.Fatal("user tend-ku exists")
+			}
+		}
+		for _, both := range []bool{false, true} {
+			h.apply(h.graph(`user "u" { name = "tend-ku" }`))
+			orig, _, _ := groupEntry(h, "tend-ku")
+			if got := summary(h.apply(h.graph(group("4756") + user))); got != "group.g:create(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+			if got := summary(h.apply(h.graph(group("4757") + user))); got != "group.g:update" {
+				t.Fatalf("got %s", got)
+			}
+			if got := strings.TrimSpace(h.sh("id -g tend-ku")); got != "4757" {
+				t.Fatalf("primary gid of tend-ku: %s", got)
+			}
+			if both {
+				// The user goes first, and the group useradd made with it.
+				if got := summary(h.apply(h.graph(""))); got != "user.u:delete group.g:delete" {
+					t.Fatalf("got %s", got)
+				}
+				userAbsent()
+				groupAbsent(h, "tend-ku")
+				continue
+			}
+			// h.apply also checks that the next plan is empty, with no drift.
+			if got := summary(h.apply(h.graph(group("4757")))); got != "user.u:delete" {
+				t.Fatalf("got %s", got)
+			}
+			userAbsent()
+			groupHas(h, "tend-ku", "4757")
+			// Its removal then restores the gid useradd gave it.
+			h.apply(h.graph(""))
+			groupHas(h, "tend-ku", orig)
+			h.sh("groupdel tend-ku")
+		}
+	})
+}
+
+// TestGroupNamesThatLookLikeNumbers: names Ubuntu's groupadd and useradd
+// take for hex or octal numbers fail the plan on every host (Debian, Fedora
+// and EL accept them), and the names just past that rule apply everywhere.
+func TestGroupNamesThatLookLikeNumbers(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		for _, name := range []string{"0x47", "0xFF", "0x", "0o7", "0o"} {
+			for _, typ := range []string{"group", "user"} {
+				// Built as the SDK builds it: config.Load runs the same
+				// check, and fails before a plan.
+				r, err := graph.New(typ, "n", map[string]string{"name": name})
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := typ + ` "` + name + `" must be a user or group name`
+				if _, err := h.target.Plan(context.Background(), &graph.Graph{Resources: []graph.Resource{r}}); err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("plan of %s %q: %v", typ, name, err)
+				}
+			}
+			groupAbsent(h, name)
+		}
+		names := []string{"0X47", "0xg", "0o8"}
+		var src strings.Builder
+		for i, n := range names {
+			fmt.Fprintf(&src, "group \"n%d\" { name = %q }\n", i, n)
+		}
+		if p := h.apply(h.graph(src.String())); p.Count("create") != len(names) {
+			t.Fatalf("got %s", summary(p))
+		}
+		for _, n := range names {
+			if _, _, ok := groupEntry(h, n); !ok {
+				t.Fatalf("group %s not created", n)
+			}
+		}
+		h.apply(h.graph(""))
+		for _, n := range names {
+			groupAbsent(h, n)
+		}
+	})
+}

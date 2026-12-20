@@ -1573,3 +1573,93 @@ func TestDriftShownAsTheNewSpecShowsIt(t *testing.T) {
 		t.Fatalf("turning sensitive on: %+v", p)
 	}
 }
+
+// kvNeeds is the kv type where key "u-<x>" needs the object of key "g-<x>",
+// as a user needs the group of its name.
+type kvNeeds struct{ kvImpl }
+
+func (kvNeeds) Needs(s *kvSpec) []resource.Need {
+	if x, ok := strings.CutPrefix(s.Key, "u-"); ok {
+		return []resource.Need{{Type: "kv", ID: "g-" + x, What: "its group"}}
+	}
+	return nil
+}
+
+func TestNeedsComeFirst(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvNeeds{f.kv()})
+	plan := func(rs ...graph.Resource) error {
+		_, err := f.engine.Plan(context.Background(), &graph.Graph{Resources: rs})
+		return err
+	}
+	after := func(r graph.Resource, deps ...string) graph.Resource {
+		r.DependsOn = deps
+		return r
+	}
+	user, group := res(t, "u", "u-x", "v"), res(t, "g", "g-x", "v")
+	const want = "kv.u must come after kv.g, its group: refer to it or list it in depends_on"
+	// Written in either order, with no reference or depends_on between
+	// them, the pair fails the plan, before anything is read.
+	for _, rs := range [][]graph.Resource{{user, group}, {group, user}} {
+		if err := plan(rs...); err == nil || err.Error() != want {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	if f.reads != 0 {
+		t.Fatalf("read %d times before failing", f.reads)
+	}
+	// The needed resource first, directly or through another, or as a
+	// trigger; or not in the config at all.
+	other := res(t, "o", "o", "v")
+	triggered := user
+	triggered.Triggers = []string{"kv.g"}
+	for _, rs := range [][]graph.Resource{
+		{after(user, "kv.g"), group},
+		{group, after(user, "kv.o"), after(other, "kv.g")},
+		{triggered, group},
+		{user, res(t, "g2", "g-y", "v")},
+	} {
+		if err := plan(rs...); err != nil {
+			t.Fatalf("%v: %v", rs, err)
+		}
+	}
+	// Removal then goes in reverse: the needing resource first.
+	f.apply(after(user, "kv.g"), group)
+	f.calls = nil
+	f.apply()
+	if got := strings.Join(f.calls, ", "); got != "delete u-x, delete g-x" {
+		t.Fatalf("calls: %s", got)
+	}
+	// Types that need nothing return nil.
+	if n := resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, f.kv()).Needs(&kvSpec{Key: "u-x"}); n != nil {
+		t.Fatalf("needs %v", n)
+	}
+}
+
+// kvDeclared logs what each Delete sees in c.Declared.
+type kvDeclared struct {
+	kvImpl
+	seen *[]string
+}
+
+func (k kvDeclared) Delete(c *resource.Ctx, s *kvSpec, own state.Ownership, d kvData) error {
+	*k.seen = append(*k.seen, s.Key+": "+strings.Join(slices.Sorted(maps.Keys(c.Declared)), ", "))
+	return k.kvImpl.Delete(c, s, own, d)
+}
+
+// TestDeleteSeesDeclared: a removal knows every resource the config keeps,
+// as a user's removal keeps the group of its name that a group resource
+// manages; the resources leaving it, or replaced, are not among them.
+func TestDeleteSeesDeclared(t *testing.T) {
+	f := newFixture(t)
+	var seen []string
+	f.use(false, kvDeclared{f.kv(), &seen})
+	f.apply(res(t, "a", "k1", "v"), res(t, "b", "k2", "v"))
+	if p := f.apply(res(t, "b", "k3", "v"), res(t, "c", "k4", "v")); actions(p) != "kv.a:delete kv.b:replace kv.c:create" {
+		t.Fatalf("got %s", actions(p))
+	}
+	want := []string{"k1: kv k3, kv k4", "k2: kv k3, kv k4"}
+	if slices.Sort(seen); !slices.Equal(seen, want) {
+		t.Fatalf("Delete saw %q, want %q", seen, want)
+	}
+}

@@ -38,6 +38,11 @@ type Ctx struct {
 	// config hold: their resource left it, or now has another path. Their
 	// removal deletes them, so they keep no directory above them in place.
 	Leaving map[string]bool
+	// Declared holds "<type> <id>" for every resource in the config. A
+	// removal that would take along what one of them manages leaves it in
+	// place, as a user's removal keeps the group of its name that a group
+	// resource manages.
+	Declared map[string]bool
 	// Log reports progress to the person running tend.
 	Log  func(msg string)
 	once map[string]error
@@ -104,6 +109,25 @@ type Triggered[S any] interface {
 // The plan's Adopt flag is computed while the old resource is still there,
 // so such a type must Delete from its undo data, not from ownership.
 type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
+
+// Needer is implemented by types whose resource needs an object another
+// resource type manages without naming it in an attribute, as a user needs
+// the group of its name, its primary group. When the config manages that
+// object too, the plan fails unless a reference or depends_on, direct or
+// not, orders its resource first: they alone order resources, and removal
+// goes in reverse. In the other order the object can still come into being,
+// made by the needing resource (useradd makes the group), for the other
+// resource to take over; but removing both then fails, the object first.
+type Needer[S any] interface {
+	Needs(s *S) []Need
+}
+
+// Need is an object a resource needs: the type and ID of a resource that
+// would manage it, and what it is to the resource, such as "its primary
+// group", for the plan's error.
+type Need struct {
+	Type, ID, What string
+}
 
 // PathKeeper is implemented by types whose ID is not a path but which write
 // or keep files at host paths: edited files, drop-ins, mount points, programs.
@@ -189,6 +213,7 @@ type Type struct {
 	// managedPaths is set for PathKeeper types.
 	managedPaths        func(c *Ctx, spec any) ([]string, error)
 	secretPaths         func(c *Ctx, spec any) []string
+	needs               func(spec any) []Need
 	deleteBeforeReplace bool
 	// conceal is set for Concealer types.
 	conceal func(from, to any, o map[string]any) (map[string]any, error)
@@ -298,6 +323,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	if sk, ok := impl.(SecretKeeper[S]); ok {
 		t.secretPaths = func(c *Ctx, spec any) []string { return sk.SecretPaths(c, spec.(*S)) }
 	}
+	if nd, ok := impl.(Needer[S]); ok {
+		t.needs = func(spec any) []Need { return nd.Needs(spec.(*S)) }
+	}
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	if cc, ok := impl.(Concealer[S, O]); ok {
 		t.conceal = func(from, to any, m map[string]any) (map[string]any, error) {
@@ -357,6 +385,15 @@ func (t *Type) Trigger(c *Ctx, spec any) error { return t.trigger(c, spec) }
 // DeletesBeforeReplace reports whether a replace removes the old record
 // before the new resource is created (DeleteBeforeReplace).
 func (t *Type) DeletesBeforeReplace() bool { return t.deleteBeforeReplace }
+
+// Needs returns the objects of other resources a Needer type's spec needs,
+// and nil for other types.
+func (t *Type) Needs(spec any) []Need {
+	if t.needs == nil {
+		return nil
+	}
+	return t.needs(spec)
+}
 
 // ManagedPaths returns the host paths a PathKeeper type keeps for spec, and
 // nil for other types.

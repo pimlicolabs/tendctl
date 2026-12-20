@@ -154,7 +154,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// Decode everything first: directories that purge need every managed
 	// path before they are read.
 	items := make([]*item, 0, len(ordered))
-	c.Managed, c.Secret = map[string]bool{}, map[string]bool{}
+	c.Managed, c.Secret, c.Declared = map[string]bool{}, map[string]bool{}, map[string]bool{}
 	// ids maps "<type> <id>" to the address that manages it: two resources
 	// with one identity would rewrite each other on every apply.
 	ids := map[string]string{}
@@ -173,6 +173,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			return nil, fmt.Errorf("%s and %s both manage %s %q: keep one", prev, r.Address(), r.Type, it.id)
 		}
 		ids[key] = r.Address()
+		c.Declared[key] = true
 		if t.ClaimsPath {
 			c.Managed[it.id] = true
 		}
@@ -187,6 +188,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			c.Secret[p] = true
 		}
 		items = append(items, it)
+	}
+	if err := checkNeeds(items, ids); err != nil {
+		return nil, err
 	}
 
 	byAddr := map[string]*item{}
@@ -451,6 +455,48 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 
 	return &planned{plan: p, items: items, first: first, late: late, actions: actions, deleted: map[*state.Record]bool{}}, nil
+}
+
+// checkNeeds fails when a resource needs an object (resource.Needer) that
+// another resource in the config manages, and no reference or depends_on,
+// direct or not, orders that resource first. ids maps "<type> <id>" to the
+// address that manages it.
+func checkNeeds(items []*item, ids map[string]string) error {
+	byAddr := map[string]graph.Resource{}
+	for _, it := range items {
+		byAddr[it.res.Address()] = it.res
+	}
+	for _, it := range items {
+		for _, n := range it.typ.Needs(it.spec) {
+			addr, ok := ids[n.Type+" "+n.ID]
+			if ok && addr != it.res.Address() && !dependsOn(byAddr, it.res, addr) {
+				return fmt.Errorf("%s must come after %s, %s: refer to it or list it in depends_on", it.res.Address(), addr, n.What)
+			}
+		}
+	}
+	return nil
+}
+
+// dependsOn reports whether r comes after addr: it depends on addr or is
+// triggered by it, directly or through other resources.
+func dependsOn(byAddr map[string]graph.Resource, r graph.Resource, addr string) bool {
+	seen := map[string]bool{}
+	var visit func(r graph.Resource) bool
+	visit = func(r graph.Resource) bool {
+		for _, d := range deps(r) {
+			if d == addr {
+				return true
+			}
+			if !seen[d] {
+				seen[d] = true
+				if dr, ok := byAddr[d]; ok && visit(dr) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return visit(r)
 }
 
 // allRecords returns the current records, by address, then the deposed ones.

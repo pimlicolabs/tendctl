@@ -71,10 +71,14 @@ directory "data" {
   define functions.
 - Resource types: `file`, `file_line`, `file_block`, `file_replace`,
   `directory`, `symlink`, `download`, `archive`, `apt_repository`,
-  `apt_package`, `user`, `git_config`, `git_repo`, `exec`, `systemd_service`.
+  `apt_package`, `group`, `user`, `git_config`, `git_repo`, `exec`,
+  `systemd_service`.
   `tend schema` prints every type and attribute as JSON. A `file` and a
   `file_line`, `file_block` or `file_replace` on one path fight: each apply
-  undoes the other, and every plan shows the change.
+  undoes the other, and every plan shows the change. A `user` takes the
+  `group` of its name as its primary group: when the config has both, the
+  user must refer to the group (`name = group.app.name`) or list it in
+  `depends_on`, or the plan fails. Removing the user then keeps the group.
 
 ### Mirroring a directory
 
