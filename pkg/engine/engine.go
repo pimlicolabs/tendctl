@@ -126,7 +126,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 				return pl.plan, err
 			}
 		}
-		if rec := it.deleteFirst; rec != nil {
+		for _, rec := range it.deleteFirst {
 			if err := remove(rec); err != nil {
 				return pl.plan, err
 			}

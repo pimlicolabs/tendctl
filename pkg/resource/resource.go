@@ -29,9 +29,10 @@ type Ctx struct {
 	// these.
 	Managed map[string]bool
 	// Secret holds the paths of files whose content a resource in the
-	// config, or a record that leaves it or is replaced, hides from plans
+	// config, or the spec a record was last applied with, hides from plans
 	// (SecretKeeper). A change to such a file shows no text diff, whichever
-	// resource makes it: the diff's context lines could be the hidden ones.
+	// resource makes it: the diff's context lines, or the lines it removes,
+	// could be the hidden ones.
 	Secret map[string]bool
 	// Log reports progress to the person running tend.
 	Log  func(msg string)
@@ -112,13 +113,15 @@ type PathKeeper[S any] interface {
 }
 
 // SecretKeeper is implemented by types whose spec can hide part of a file's
-// content from plans, such as file_line's sensitive lines.
+// content from plans, such as file_block's sensitive.
 //
 // SecretPaths returns the absolute paths of the files whose content s
-// hides, or nil, and for a path that is a symlink also the file it leads
-// to. The engine gathers them in Ctx.Secret before any Read, from the
-// config and from the records that leave it or are replaced, so it must
-// not read Ctx.Secret.
+// hides, or nil, and for a path that is a symlink or passes through one
+// also the paths it leads to. The engine gathers them in Ctx.Secret before
+// any Read, from the config and from every record's stored spec: content
+// written while a spec hid it is on the host until the next apply, also
+// when the record leaves the config, is replaced or stops hiding it. So it
+// must not read Ctx.Secret.
 type SecretKeeper[S any] interface {
 	SecretPaths(c *Ctx, s *S) []string
 }

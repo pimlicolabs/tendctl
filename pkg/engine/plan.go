@@ -110,11 +110,12 @@ type item struct {
 	// movedFrom is the address of a record this resource takes over: same
 	// type and identity, renamed in the config.
 	movedFrom string
-	// deleteFirst is a record that is removed before this resource is
-	// created: the item's own old record, when its type deletes before it
-	// replaces (resource.DeleteBeforeReplace), or a record of another type
-	// that manages the same path and leaves the config.
-	deleteFirst *state.Record
+	// deleteFirst are records removed before this resource is created: the
+	// item's own old record, when its type deletes before it replaces
+	// (resource.DeleteBeforeReplace); such a record of another item whose
+	// old identity is this one's new one; or a record of another type that
+	// manages the same path and leaves the config.
+	deleteFirst []*state.Record
 }
 
 // planned is a plan plus what apply needs to execute it.
@@ -189,13 +190,13 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			c.Managed[rec.ID] = true
 		}
 	}
-	// What a record that leaves the config, or is replaced, hides stays
-	// hidden until the record is gone: the plan reads the files before
-	// its removal.
+	// What a spec hid when it was last applied is on the host until the
+	// next apply, which the plan's diffs show: it stays hidden while its
+	// record leaves the config, is replaced, or stops hiding it.
 	for _, rec := range append(slices.Collect(maps.Values(st.Resources)), st.Deposed...) {
 		t, ok := e.Registry[rec.Type]
-		if it := byAddr[rec.Address]; !ok || (it != nil && it.id == rec.ID) {
-			continue // the config's spec decides for a record that stays
+		if !ok {
+			continue
 		}
 		if spec, err := t.Decode(rec.Spec); err == nil {
 			for _, p := range t.SecretPaths(c, spec) {
@@ -252,7 +253,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			// record goes first, so the new resource takes the host as the
 			// old one leaves it instead of adopting tend's own change.
 			if it.typ.DeletesBeforeReplace() {
-				it.deleteFirst, taken[it.rec] = it.rec, true
+				it.deleteFirst, taken[it.rec] = []*state.Record{it.rec}, true
 			}
 		default:
 			lc := it.res.Lifecycle
@@ -308,14 +309,34 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		// A path that another type managed until now: that resource goes
 		// first. What it leaves behind (nothing, a restored original, or a
 		// forgotten resource) is what this one adopts.
-		if rec := orphanPaths[it.id]; it.deleteFirst == nil && it.typ.ClaimsPath && rec != nil && !taken[rec] && it.change != nil &&
+		if rec := orphanPaths[it.id]; len(it.deleteFirst) == 0 && it.typ.ClaimsPath && rec != nil && !taken[rec] && it.change != nil &&
 			(it.change.Action == Create || it.change.Action == Replace) {
 			taken[rec] = true
-			it.deleteFirst = rec
-			it.change.Adopt = rec.Ownership == state.Adopted || rec.Lifecycle.OnRemove == graph.OnRemoveForget
-			if !it.change.Adopt {
-				it.change.Diff = diff(nil, it.desired, nil)
-			}
+			it.deleteFirst = []*state.Record{rec}
+			adoptLeft(it, rec)
+		}
+	}
+	// A delete-first record whose identity another item takes, as when two
+	// resources swap identities, is removed before that item is created,
+	// which adopts what the removal leaves: otherwise that item takes what
+	// the record manages for an original, and the record's removal then
+	// undoes what the item just did.
+	byID := map[string]*item{}
+	for _, it := range items {
+		byID[it.res.Type+" "+it.id] = it
+	}
+	for i, it := range items {
+		if len(it.deleteFirst) != 1 || it.deleteFirst[0] != it.rec {
+			continue
+		}
+		to := byID[it.rec.Type+" "+it.rec.ID]
+		if to == nil || to.change == nil {
+			continue
+		}
+		adoptLeft(to, it.rec)
+		if slices.Index(items, to) < i {
+			to.deleteFirst = append(to.deleteFirst, it.rec)
+			it.deleteFirst = nil
 		}
 	}
 
@@ -399,13 +420,13 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 
 	for _, it := range items {
-		if rec := it.deleteFirst; rec != nil {
+		for _, rec := range it.deleteFirst {
 			a, err := removal(rec)
 			if err != nil {
 				return nil, err
 			}
-			// The item's own old record is announced by its Replace.
-			if rec != it.rec {
+			// An item's own old record is announced by its Replace.
+			if own := byAddr[rec.Address]; own == nil || own.rec != rec {
 				p.Changes = append(p.Changes, Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: a})
 			}
 		}
@@ -426,6 +447,17 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 
 	return &planned{plan: p, items: items, orphans: orphanRecs, late: late, actions: actions, deleted: map[*state.Record]bool{}}, nil
+}
+
+// adoptLeft sets the item's Adopt flag from rec, a record with the item's
+// identity that is removed before the item is created: the item adopts
+// what that removal leaves, an original put back or a forgotten resource,
+// and creates anew what it deletes.
+func adoptLeft(it *item, rec *state.Record) {
+	it.change.Adopt = rec.Ownership == state.Adopted || rec.Lifecycle.OnRemove == graph.OnRemoveForget
+	if !it.change.Adopt {
+		it.change.Diff = diff(nil, it.desired, nil)
+	}
 }
 
 // readSince returns what to compare for drift: the observation recorded at

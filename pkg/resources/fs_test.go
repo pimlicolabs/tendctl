@@ -8,6 +8,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -164,6 +165,60 @@ func TestReadText(t *testing.T) {
 	}
 }
 
+func TestFollowLinks(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := func(name string) string { return filepath.Join(root, name) }
+	for _, dir := range []string{"etc", "real", "etc/sub"} {
+		if err := os.Mkdir(p(dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{"etc/file", "real/file"} {
+		if err := os.WriteFile(p(f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{
+		"etc/link":     "file",
+		"etc/abs":      p("real/file"),
+		"etc/chain":    "sub/hop",
+		"etc/sub/hop":  "../../real/file",
+		"etc/dirlink":  "../real",
+		"etc/dangling": "nowhere",
+		"etc/loop1":    "loop2",
+		"etc/loop2":    "loop1",
+	} {
+		if err := os.Symlink(target, p(link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		path string
+		want []string
+	}{
+		{"etc/file", []string{"etc/file"}},
+		{"etc/link", []string{"etc/link", "etc/file"}},
+		{"etc/abs", []string{"etc/abs", "real/file"}},
+		{"etc/chain", []string{"etc/chain", "etc/sub/hop", "real/file"}},
+		{"etc/dirlink/file", []string{"etc/dirlink/file", "real/file"}},
+		{"etc/dangling", []string{"etc/dangling", "etc/nowhere"}},
+		{"etc/loop1", []string{"etc/loop1", "etc/loop2"}},
+		{"etc/missing/file", []string{"etc/missing/file"}},
+		{"etc/missing", []string{"etc/missing"}},
+	} {
+		var want []string
+		for _, w := range tc.want {
+			want = append(want, p(w))
+		}
+		if got := followLinks(p(tc.path)); !slices.Equal(got, want) {
+			t.Errorf("followLinks(%s) = %q, want %q", tc.path, got, want)
+		}
+	}
+}
+
 func TestEditFile(t *testing.T) {
 	appendX := func(old []byte) ([]byte, error) { return append(old, 'x'), nil }
 	same := func(old []byte) ([]byte, error) { return old, nil }
@@ -255,6 +310,52 @@ func TestEditFile(t *testing.T) {
 		}
 	})
 
+	t.Run("a file it creates is marked as tend's, for good", func(t *testing.T) {
+		dir := t.TempDir()
+		theirs := filepath.Join(dir, "theirs")
+		write(t, theirs, "a\n", 0o644)
+		needXattr(t, theirs, "x")
+		path := filepath.Join(dir, "f")
+		if _, err := editFile(path, &idMeta{UID: os.Getuid(), GID: os.Getgid(), Mode: 0o644}, "", appendX); err != nil {
+			t.Fatal(err)
+		}
+		// Rewritten, emptied, and written in place, it keeps the mark.
+		empty := func([]byte) ([]byte, error) { return []byte{}, nil }
+		for _, edit := range []func([]byte) ([]byte, error){appendX, empty, appendX} {
+			if mine, err := createdByTend(path); err != nil || !mine {
+				t.Fatalf("created file: %v, %v", mine, err)
+			}
+			if _, err := editFile(path, nil, "", edit); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writeInPlace(path, []byte("y")); err != nil {
+			t.Fatal(err)
+		}
+		if mine, err := createdByTend(path); err != nil || !mine {
+			t.Fatalf("written in place: %v, %v", mine, err)
+		}
+		// A file that was there is not tend's, even rewritten.
+		if _, err := editFile(theirs, nil, "", appendX); err != nil {
+			t.Fatal(err)
+		}
+		// Neither is what replaces tend's file, nor a link to it.
+		if err := os.Rename(theirs, path); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link")
+		mine := filepath.Join(dir, "mine")
+		if _, err := editFile(mine, &idMeta{UID: os.Getuid(), GID: os.Getgid(), Mode: 0o644}, "", appendX); err != nil {
+			t.Fatal(err)
+		}
+		os.Symlink(mine, link)
+		for _, p := range []string{path, link} {
+			if mine, err := createdByTend(p); err != nil || mine {
+				t.Fatalf("%s: %v, %v", p, mine, err)
+			}
+		}
+	})
+
 	t.Run("validate failing writes nothing", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "f")
@@ -341,6 +442,34 @@ func TestTextPreview(t *testing.T) {
 	p := textPreview("/x", []byte("a\n"), []byte("b\n"), false)
 	if !strings.Contains(p.TextDiff, "-a\n+b\n") || p.Sensitive {
 		t.Errorf("text: %+v", p)
+	}
+	// Three lines of context around a change.
+	p = textPreview("/x", []byte("1\n2\n3\n4\n5\n"), []byte("1\n2\n3\nfour\n5\n"), false)
+	if want := "--- /x\n+++ /x\n@@ -1,5 +1,5 @@\n 1\n 2\n 3\n-4\n+four\n 5\n"; p.TextDiff != want {
+		t.Errorf("context:\n%s\nwant\n%s", p.TextDiff, want)
+	}
+}
+
+// A part of a file shows its own lines alone: the others may be another
+// resource's secret.
+func TestEditPreview(t *testing.T) {
+	if p := editPreview("/x", []byte("a\n"), []byte("a\n"), false); p != (resource.Preview{}) {
+		t.Errorf("equal: %+v", p)
+	}
+	if p := editPreview("/x", []byte("a\n"), []byte("b\n"), true); p != (resource.Preview{Sensitive: true}) {
+		t.Errorf("sensitive: %+v", p)
+	}
+	if p := editPreview("/x", []byte("a\n"), []byte("a\x00\n"), false); p != (resource.Preview{}) {
+		t.Errorf("binary: %+v", p)
+	}
+	for _, tc := range []struct{ old, new, want string }{
+		{"secret\nx\n", "secret\nx\nadded\n", "--- /x\n+++ /x\n@@ -3 +3 @@\n+added\n"},
+		{"secret\nold\nsecret\n", "secret\nnew\nsecret\n", "--- /x\n+++ /x\n@@ -2 +2 @@\n-old\n+new\n"},
+		{"", "a\n", "--- /x\n+++ /x\n@@ -0,0 +1 @@\n+a\n"},
+	} {
+		if p := editPreview("/x", []byte(tc.old), []byte(tc.new), false); p.TextDiff != tc.want || p.Sensitive {
+			t.Errorf("%q -> %q:\n%s\nwant\n%s", tc.old, tc.new, p.TextDiff, tc.want)
+		}
 	}
 }
 

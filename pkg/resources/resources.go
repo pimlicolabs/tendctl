@@ -18,5 +18,6 @@ func Registry() resource.Registry {
 		GitRepo,
 		Exec,
 		SystemdService,
+		FileBlock,
 	)
 }

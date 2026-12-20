@@ -13,6 +13,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -331,12 +332,41 @@ func readText(path string) (content []byte, exists bool, err error) {
 	return content, true, nil
 }
 
+// followLinks is path and every path the kernel goes through to reach the
+// file it names: each symlink on the way, with the directories that lead
+// to it resolved, then the file, whether it exists or not. A type that
+// edits the file a symlink names keeps all of them from a purging
+// directory. The list stops where a directory on the way is missing.
+func followLinks(path string) []string {
+	paths := []string{path}
+	for range 40 { // the most links Linux follows for one path
+		dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+		if err != nil {
+			break
+		}
+		path = filepath.Join(dir, filepath.Base(path))
+		if !slices.Contains(paths, path) {
+			paths = append(paths, path)
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			break // the file itself, or nothing yet
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(dir, target)
+		}
+		path = filepath.Clean(target)
+	}
+	return paths
+}
+
 // editFile replaces the file at path, symlinks followed, with what edit
 // returns for its content, atomically, keeping uid, gid, mode, xattrs,
 // label and flags. A missing file reaches edit as nil and is created with
-// newMeta, or is an error when newMeta is nil. Unchanged bytes are not
-// written; validate runs on the temp file; on EBUSY it writes in place.
-// An immutable or append-only file, or directory, is refused.
+// newMeta and marked as tend's (markCreated), or is an error when newMeta
+// is nil. Unchanged bytes are not written; validate runs on the temp file;
+// on EBUSY it writes in place. An immutable or append-only file, or
+// directory, is refused.
 func editFile(path string, newMeta *idMeta, validate string, edit func(old []byte) ([]byte, error)) (created bool, err error) {
 	// A link stays a link: its target is what gets replaced.
 	target, err := filepath.EvalSymlinks(path)
@@ -409,6 +439,9 @@ func editFile(path string, newMeta *idMeta, validate string, edit func(old []byt
 			return false, err
 		}
 		if err := tmp.Chmod(newMeta.Mode); err != nil {
+			return false, err
+		}
+		if err := markCreated(tmp); err != nil {
 			return false, err
 		}
 	}
@@ -486,6 +519,20 @@ func isText(b []byte) bool {
 // when they are equal, Sensitive when sensitive, and a unified diff when
 // both are text.
 func textPreview(path string, old, new []byte, sensitive bool) resource.Preview {
+	return diffPreview(path, old, new, sensitive, udiff.DefaultContextLines)
+}
+
+// editPreview is textPreview for a type that edits part of a file: the diff
+// holds the changed lines alone, without context lines. The rest of the
+// file may be another resource's, whose content is sensitive and must
+// appear in no plan.
+func editPreview(path string, old, new []byte, sensitive bool) resource.Preview {
+	return diffPreview(path, old, new, sensitive, 0)
+}
+
+// diffPreview is the Preview of replacing old with new at path, with
+// context unchanged lines around each change.
+func diffPreview(path string, old, new []byte, sensitive bool, context int) resource.Preview {
 	switch {
 	case bytes.Equal(old, new):
 		return resource.Preview{}
@@ -494,28 +541,19 @@ func textPreview(path string, old, new []byte, sensitive bool) resource.Preview 
 	case !isText(old) || !isText(new):
 		return resource.Preview{}
 	}
-	return resource.Preview{TextDiff: udiff.Unified(path, path, string(old), string(new))}
-}
-
-// fileNames is path and, when it leads elsewhere through a symlink, the
-// file it leads to: the names under which resources may reach one file.
-func fileNames(path string) []string {
-	if target, err := filepath.EvalSymlinks(path); err == nil && target != path {
-		return []string{path, target}
+	d, err := udiff.ToUnified(path, path, string(old), udiff.Lines(string(old), string(new)), context)
+	if err != nil {
+		// Lines' edits always apply to old.
+		panic(err)
 	}
-	return []string{path}
+	return resource.Preview{TextDiff: d}
 }
 
 // hidden reports whether a resource hides the content of the file at path
-// from plans (resource.Ctx.Secret), under any of its names: a change to it
-// then shows no diff, whichever resource makes it.
+// from plans (resource.Ctx.Secret), under any name that leads to it: a
+// change to it then shows no diff, whichever resource makes it.
 func hidden(c *resource.Ctx, path string) bool {
-	for _, p := range fileNames(path) {
-		if c.Secret[p] {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(followLinks(path), func(p string) bool { return c.Secret[p] })
 }
 
 func sha256Hex(b []byte) string {

@@ -30,6 +30,34 @@ func getXattr(path, name string) (string, error) {
 	return string(buf[:n]), nil
 }
 
+// createdXattr marks a file tend created, as long as the file lives: every
+// rewrite keeps it (keepInode), and a file someone else puts in its place
+// lacks it.
+const createdXattr = "user.tend.created"
+
+// markCreated marks f, a new file, as one tend created. A filesystem
+// without user extended attributes, such as tmpfs on kernels before 6.6,
+// leaves it unmarked.
+func markCreated(f *os.File) error {
+	if err := unix.Fsetxattr(int(f.Fd()), createdXattr, []byte("1"), 0); err != nil && !unsupported(err) {
+		return fmt.Errorf("mark %s as created by tend: %w", f.Name(), err)
+	}
+	return nil
+}
+
+// createdByTend reports whether the file at path, not followed if it is a
+// symlink, carries markCreated's mark.
+func createdByTend(path string) (bool, error) {
+	_, err := unix.Lgetxattr(path, createdXattr, nil)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, unix.ENODATA) || unsupported(err):
+		return false, nil
+	}
+	return false, fmt.Errorf("read %s of %s: %w", createdXattr, path, err)
+}
+
 // xattrBuf calls get with a buffer large enough for its result: get is
 // first asked for the size, and again while the value grows meanwhile.
 func xattrBuf(get func(buf []byte) (int, error)) ([]byte, error) {

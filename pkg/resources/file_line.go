@@ -203,7 +203,7 @@ func (fileLineImpl) SecretPaths(c *resource.Ctx, s *FileLineSpec) []string {
 	if !s.Sensitive {
 		return nil
 	}
-	return fileNames(s.Path)
+	return followLinks(s.Path)
 }
 
 func (fileLineImpl) Create(c *resource.Ctx, s *FileLineSpec, existing *fileLineObserved) (fileLineData, error) {

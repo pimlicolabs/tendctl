@@ -662,6 +662,88 @@ func TestReplaceCreatesFirstByDefault(t *testing.T) {
 	}
 }
 
+// Two delete-first resources that swap identities: each old record goes
+// before the resource that takes its identity is created, so neither takes
+// the other's for an original, and the removal of neither undoes the other.
+func TestReplaceDeletesFirstSwap(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvFirst{f.kv()})
+	f.apply(res(t, "a", "k1", "va"), res(t, "b", "k2", "vb"))
+	f.calls = nil
+	swapped := []graph.Resource{res(t, "a", "k2", "va"), res(t, "b", "k1", "vb")}
+	p := f.apply(swapped...)
+	if got := actions(p); got != "kv.a:replace kv.b:replace" {
+		t.Fatalf("plan: %s", got)
+	}
+	if got := strings.Join(f.calls, ", "); got != "delete k1, delete k2, create k2, create k1" {
+		t.Fatalf("calls: %s", got)
+	}
+	if f.host["k1"] != "vb" || f.host["k2"] != "va" {
+		t.Fatalf("host: %v", f.host)
+	}
+	if p := f.plan(swapped...); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %+v", p)
+	}
+	// A chain: a takes b's old key, b moves on to a new one.
+	f.calls = nil
+	f.apply(res(t, "a", "k1", "va"), res(t, "b", "k3", "vb"))
+	if got := strings.Join(f.calls, ", "); got != "delete k2, delete k1, create k1, create k3" {
+		t.Fatalf("calls: %s", got)
+	}
+	f.apply()
+	if len(f.host) != 0 {
+		t.Fatalf("host after removal: %v", f.host)
+	}
+}
+
+// kvSecret is the kv type whose values starting with "secret" hide the
+// path /s/<key>.
+type kvSecret struct{ kvImpl }
+
+func (kvSecret) SecretPaths(c *resource.Ctx, s *kvSpec) []string {
+	if !strings.HasPrefix(s.Value, "secret") {
+		return nil
+	}
+	return []string{"/s/" + s.Key}
+}
+
+// What a spec hid at the last apply stays hidden in the next plan: in the
+// config, leaving it, replaced, or no longer hiding.
+func TestSecretPaths(t *testing.T) {
+	f := newFixture(t)
+	k := f.kv()
+	var seen []string
+	k.onRead = func(c *resource.Ctx, s *kvSpec) {
+		seen = seen[:0]
+		for p := range c.Secret {
+			seen = append(seen, p)
+		}
+		sort.Strings(seen)
+	}
+	f.use(false, kvSecret{k})
+	f.apply(res(t, "a", "k1", "secret"), res(t, "b", "k2", "secret"), res(t, "c", "k3", "secret"), res(t, "d", "k4", "public"))
+	// a stays hidden; b stops hiding; c is replaced by c's k5; d starts
+	// hiding; e, which hid k6, leaves the config.
+	f.plan(res(t, "a", "k1", "secret"), res(t, "b", "k2", "public"), res(t, "c", "k5", "public"), res(t, "d", "k4", "secret 2"))
+	if got := strings.Join(seen, " "); got != "/s/k1 /s/k2 /s/k3 /s/k4" {
+		t.Fatalf("secret: %s", got)
+	}
+	f.apply(res(t, "a", "k1", "secret"), res(t, "e", "k6", "secret"))
+	f.plan(res(t, "a", "k1", "secret"))
+	if got := strings.Join(seen, " "); got != "/s/k1 /s/k6" {
+		t.Fatalf("secret, a record leaving: %s", got)
+	}
+	f.apply(res(t, "a", "k1", "public"))
+	f.plan(res(t, "a", "k1", "public"))
+	if got := strings.Join(seen, " "); got != "" {
+		t.Fatalf("secret once nothing hides: %s", got)
+	}
+	// Types without SecretPaths hide nothing.
+	if paths := resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, f.kv()).SecretPaths(nil, &kvSpec{Key: "k", Value: "secret"}); paths != nil {
+		t.Fatalf("paths %v", paths)
+	}
+}
+
 func TestDuplicateID(t *testing.T) {
 	f := newFixture(t)
 	_, err := f.engine.Plan(context.Background(), &graph.Graph{Resources: []graph.Resource{res(t, "a", "k1", "v1"), res(t, "b", "k1", "v2")}})
@@ -717,51 +799,6 @@ func TestManagedPaths(t *testing.T) {
 	// Types without ManagedPaths keep nothing.
 	if paths, err := resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, f.kv()).ManagedPaths(nil, &kvSpec{Key: "k"}); paths != nil || err != nil {
 		t.Fatalf("paths %v, err %v", paths, err)
-	}
-}
-
-// kvSecret is the kv type, hiding /s/<key> when the value is "secret".
-type kvSecret struct{ kvImpl }
-
-func (kvSecret) SecretPaths(c *resource.Ctx, s *kvSpec) []string {
-	if s.Value != "secret" {
-		return nil
-	}
-	return []string{"/s/" + s.Key}
-}
-
-// Every Read sees the paths hidden by the config and by records that leave
-// it or are replaced; not by a record whose resource stops hiding it.
-func TestSecretPaths(t *testing.T) {
-	f := newFixture(t)
-	k := f.kv()
-	var seen []string
-	k.onRead = func(c *resource.Ctx, s *kvSpec) {
-		seen = seen[:0]
-		for p := range c.Secret {
-			seen = append(seen, p)
-		}
-		sort.Strings(seen)
-	}
-	f.use(false, kvSecret{k})
-	f.apply(res(t, "a", "a", "secret"), res(t, "b", "b", "secret"), res(t, "c", "c", "secret"), res(t, "d", "d", "plain"))
-	if got := strings.Join(seen, " "); got != "/s/a /s/b /s/c" {
-		t.Fatalf("secret: %s", got)
-	}
-	// a stops hiding its path, b leaves, c is replaced by c2, d starts
-	// hiding its path.
-	f.plan(res(t, "a", "a", "plain"), res(t, "c", "c2", "plain"), res(t, "d", "d", "secret"))
-	if got := strings.Join(seen, " "); got != "/s/b /s/c /s/d" {
-		t.Fatalf("secret: %s", got)
-	}
-	f.apply(res(t, "a", "a", "plain"))
-	f.plan(res(t, "a", "a", "plain"))
-	if got := strings.Join(seen, " "); got != "" {
-		t.Fatalf("secret: %s", got)
-	}
-	// Types without SecretPaths hide nothing.
-	if paths := resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, f.kv()).SecretPaths(nil, &kvSpec{Key: "k", Value: "secret"}); paths != nil {
-		t.Fatalf("paths %v", paths)
 	}
 }
 
