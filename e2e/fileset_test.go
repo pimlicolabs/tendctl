@@ -662,7 +662,9 @@ func TestDirectoryMirrorAdoptedLeavesPurging(t *testing.T) {
 		}
 		g := h.graph(mirrorConfig(src, dest, true))
 		p := h.plan(g)
-		want := `file.app["f"]:delete file.app["olddir/x"]:delete symlink.app["l1"]:delete symlink.app["l2"]:delete ` +
+		// In reverse of the order they were adopted, and olddir after what
+		// is in it.
+		want := `symlink.app["l2"]:delete symlink.app["l1"]:delete file.app["olddir/x"]:delete file.app["f"]:delete ` +
 			`directory.app_tree["olddir"]:delete directory.app:update`
 		if got := summary(p); got != want {
 			t.Fatalf("got  %s\nwant %s", got, want)

@@ -940,11 +940,12 @@ file_block "two" {
 		}
 		h.apply(cfg("M1", "M2"))
 		// Each block goes on with the record of the marker it takes: the
-		// blocks are rewritten in place, and removal still undoes both.
+		// blocks are rewritten where they are, and removal still undoes
+		// both.
 		if got := summary(h.apply(cfg("M2", "M1"))); got != "file_block.one:update file_block.two:update" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cat " + path); got != "a\n# BEGIN M2\none\n# END M2\n# BEGIN M1\ntwo\n# END M1\n" {
+		if got := h.sh("cat " + path); got != "a\n# BEGIN M1\ntwo\n# END M1\n# BEGIN M2\none\n# END M2\n" {
 			t.Fatalf("file: %q", got)
 		}
 		h.apply(h.graph(""))

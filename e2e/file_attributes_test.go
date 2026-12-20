@@ -630,7 +630,7 @@ file "g" {
 			attrCheck(h, dir, "", "ia")
 
 			p := h.plan(h.graph(""))
-			if got := summary(p); got != "directory.sub:delete file.f:delete file.g:delete directory.d:delete" {
+			if got := summary(p); got != "file.g:delete file.f:delete directory.sub:delete directory.d:delete" {
 				t.Fatalf("got %s", got)
 			}
 			if _, err := h.target.Apply(context.Background(), h.graph(""), p, nil); err != nil {

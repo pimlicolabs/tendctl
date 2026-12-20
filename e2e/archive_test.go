@@ -952,8 +952,9 @@ func TestArchiveNestedRemoveInner(t *testing.T) {
 }
 
 // TestArchiveRemovesALinkInsideWithIt removes, in one apply, an archive and
-// a symlink in its directory written with a literal path, so the archive
-// goes first: it deletes the link with the rest, as the link leaves too.
+// a symlink in its directory written with a literal path, with no
+// depends_on between them: the link goes first, as a path goes before the
+// directory that holds it, and the archive then deletes its directory.
 func TestArchiveRemovesALinkInsideWithIt(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const dir = "/opt/tend-e2e-current"
@@ -965,7 +966,7 @@ symlink "current" {
   path   = "` + dir + `/current"
   target = "v1"
 }`))
-		if got := summary(h.apply(h.graph(""))); got != "archive.app:delete symlink.current:delete" {
+		if got := summary(h.apply(h.graph(""))); got != "symlink.current:delete archive.app:delete" {
 			t.Fatalf("got %s", got)
 		}
 		if h.exists(dir) {
