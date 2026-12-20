@@ -248,6 +248,92 @@ func TestIgnoreChanges(t *testing.T) {
 	}
 }
 
+// convergingKV is kv whose Update records the observation it converges
+// from.
+type convergingKV struct {
+	kvImpl
+	current *[]kvObserved
+}
+
+func (k convergingKV) Update(c *resource.Ctx, s *kvSpec, current kvObserved, d kvData) error {
+	*k.current = append(*k.current, current)
+	return k.kvImpl.Update(c, s, current, d)
+}
+
+// An update of another attribute leaves an ignored one as it is: Update
+// sees it at its desired value. One the config changed, Update sees as the
+// host has it.
+func TestIgnoreChangesSettledForUpdate(t *testing.T) {
+	f := newFixture(t)
+	var current []kvObserved
+	f.use(false, convergingKV{f.kv(), &current})
+	spec := func(value string, attrs []string) graph.Resource {
+		r, err := graph.New("kv", "a", kvSpec{Key: "k1", Value: value, Attributes: attrs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Lifecycle.IgnoreChanges = []string{"attributes"}
+		return r
+	}
+	for i, c := range []struct {
+		before, after []string
+		// want is what Update converges from, after the hand change.
+		want kvObserved
+	}{
+		// Not changed by the config: its desired value.
+		{[]string{"x"}, []string{"x"}, kvObserved{Attributes: []string{"x"}}},
+		// Changed by the config: as the host has it.
+		{[]string{"x"}, []string{"y"}, kvObserved{Attributes: []string{"by hand"}}},
+	} {
+		c.want.Value = fmt.Sprint("a", i)
+		f.apply(spec(c.want.Value, c.before))
+		f.attrs["k1"] = []string{"by hand"}
+		current = nil
+		if got := actions(f.apply(spec(fmt.Sprint("b", i), c.after))); got != "kv.a:update" {
+			t.Fatalf("%d: got %s", i, got)
+		}
+		if len(current) != 1 || !reflect.DeepEqual(current[0], c.want) {
+			t.Errorf("%d: Update converged from %+v, want %+v", i, current, c.want)
+		}
+	}
+}
+
+// observingKV is convergingKV whose Read observes the key's attributes
+// whatever the spec says, while Desired leaves them out when the spec has
+// none, as user's groups = [] does.
+type observingKV struct{ convergingKV }
+
+func (k observingKV) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
+	o, ok, err := k.kvImpl.Read(c, s)
+	o.Attributes = k.attrs[s.Key]
+	return o, ok, err
+}
+
+// An ignored attribute that Desired leaves out stays ignored after a hand
+// change: through an apply that changes nothing, and through an update of
+// another attribute, which sees it as absent.
+func TestIgnoreChangesOfAnAttributeDesiredLeavesOut(t *testing.T) {
+	f := newFixture(t)
+	var current []kvObserved
+	f.use(false, observingKV{convergingKV{f.kv(), &current}})
+	spec := func(value string) graph.Resource {
+		r := res(t, "a", "k1", value)
+		r.Lifecycle.IgnoreChanges = []string{"attributes"}
+		return r
+	}
+	f.apply(spec("v1"))
+	f.attrs["k1"] = []string{"by hand"}
+	for _, value := range []string{"v1", "v1", "v2", "v2"} {
+		f.apply(spec(value))
+		if p := f.plan(spec(value)); !p.Empty() || p.HasDrift() {
+			t.Fatalf("%s: the attribute changed by hand is planned: %+v", value, p)
+		}
+	}
+	if want := []kvObserved{{Value: "v1"}}; !reflect.DeepEqual(current, want) {
+		t.Errorf("Update converged from %+v, want %+v", current, want)
+	}
+}
+
 func TestRemoveOwnedDeletes(t *testing.T) {
 	f := newFixture(t)
 	f.apply(res(t, "a", "k1", "v1"))

@@ -140,3 +140,28 @@ func TestAccountNameAttributes(t *testing.T) {
 		t.Errorf("systemd_service without user: %v", err)
 	}
 }
+
+func TestGroupShadowCommands(t *testing.T) {
+	now := []string{"app", "!", "", ""}
+	for _, tc := range []struct {
+		password string
+		admins   []string
+		want     string
+	}{
+		{"!", nil, ""},
+		{"!", []string{"root"}, "gpasswd -A root app"},
+		{hashH1, []string{"root", "dev"}, "chgpasswd -e; gpasswd -A root,dev app"},
+		{"", nil, "chgpasswd -e"},
+	} {
+		var got []string
+		for _, c := range groupShadowCommands("app", tc.password, tc.admins, now) {
+			got = append(got, c.Name+" "+strings.Join(c.Args, " "))
+			if c.Name == "chgpasswd" && c.Stdin != "app:"+tc.password+"\n" {
+				t.Errorf("stdin %q", c.Stdin)
+			}
+		}
+		if strings.Join(got, "; ") != tc.want {
+			t.Errorf("%q %q: %q, want %q", tc.password, tc.admins, got, tc.want)
+		}
+	}
+}

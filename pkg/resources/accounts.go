@@ -69,16 +69,24 @@ func parseEntry(db, key, out string, fields int) ([]string, error) {
 // userdel deletes a user; one already gone is not an error. userdel also
 // deletes the group of the user's name when it is the user's primary group
 // and has no other members (USERGROUPS_ENAB, on every supported host), and
-// has no option to keep it. With keepGroup, that group comes back with the
-// gid it had just before: it must outlive the user, as one a group
-// resource manages.
+// has no option to keep it. With keepGroup, that group comes back as it was
+// just before: its gid, and the password and administrators of its
+// /etc/gshadow entry, which groupadd does not set. It must outlive the
+// user, as one that was there before the user or one a group resource
+// manages.
 func userdel(c *resource.Ctx, name string, keepGroup bool) error {
 	var gid int
 	var kept bool
+	var shadow []string
 	if keepGroup {
 		var err error
 		if gid, kept, err = groupGID(c, name); err != nil {
 			return err
+		}
+		if kept {
+			if shadow, _, err = getentEntry(c, "gshadow", name, 4); err != nil {
+				return err
+			}
 		}
 	}
 	_, err := c.Exec("userdel", name)
@@ -92,8 +100,58 @@ func userdel(c *resource.Ctx, name string, keepGroup bool) error {
 	if _, ok, err := groupGID(c, name); err != nil || ok {
 		return err
 	}
-	_, err = c.Exec("groupadd", "--gid", strconv.Itoa(gid), name)
-	return err
+	if _, err := c.Exec("groupadd", "--gid", strconv.Itoa(gid), name); err != nil {
+		return fmt.Errorf("userdel deleted the group %s (gid %d) with the user, and putting it back failed: %w", name, gid, err)
+	}
+	if shadow == nil {
+		return nil // a host without /etc/gshadow
+	}
+	return restoreGroupShadow(c, name, shadow)
+}
+
+// restoreGroupShadow gives the group groupadd just put back the password
+// and administrators of saved, its /etc/gshadow entry before userdel. Its
+// members were none: userdel deletes only a group with no other member.
+func restoreGroupShadow(c *resource.Ctx, name string, saved []string) error {
+	now, ok, err := getentEntry(c, "gshadow", name, 4)
+	if err != nil || !ok {
+		return err
+	}
+	// gpasswd -A refuses a user who does not exist, such as the user just
+	// deleted.
+	var admins []string
+	for _, a := range strings.Split(saved[2], ",") {
+		if checkAccountName("user", a) != nil {
+			continue
+		}
+		_, ok, err := getentEntry(c, "passwd", a, 7)
+		if err != nil {
+			return err
+		}
+		if ok {
+			admins = append(admins, a)
+		}
+	}
+	for _, cmd := range groupShadowCommands(name, saved[1], admins, now) {
+		if _, err := c.Run(cmd); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// groupShadowCommands set a group's /etc/gshadow password and
+// administrators where they differ from now, its entry. The password goes
+// on stdin, as chpasswd's does; chgpasswd -e writes any field.
+func groupShadowCommands(name, password string, admins, now []string) []resource.Command {
+	var cmds []resource.Command
+	if now[1] != password {
+		cmds = append(cmds, resource.Command{Name: "chgpasswd", Args: []string{"-e"}, Stdin: name + ":" + password + "\n"})
+	}
+	if a := strings.Join(admins, ","); a != now[2] {
+		cmds = append(cmds, resource.Command{Name: "gpasswd", Args: []string{"-A", a, name}})
+	}
+	return cmds
 }
 
 // parseID parses a uid or gid field.
