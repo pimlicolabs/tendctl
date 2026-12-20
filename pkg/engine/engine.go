@@ -201,12 +201,12 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 	case it.recreate:
 		// Deleted by hand, or absent under a new spec, and created again:
 		// it keeps its original ownership, its place in the order of
-		// removal, and its undo data, which the type may add to.
-		data, err := t.Recreate(c, it.spec, old.Data)
-		if err != nil {
+		// removal, and its undo data, which holds what was there before
+		// tend; the new Create sees only what tend or others left.
+		if _, _, err := t.Create(c, it.spec); err != nil {
 			return err
 		}
-		if err := e.record(c, st, it, old.Ownership, data, nil, old.Serial); err != nil {
+		if err := e.record(c, st, it, old.Ownership, old.Data, nil, old.Serial); err != nil {
 			return err
 		}
 		changed[addr] = true

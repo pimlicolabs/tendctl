@@ -358,43 +358,6 @@ func TestRecreateDeletedByHand(t *testing.T) {
 	}
 }
 
-// kvRecreator is the kv type, making its own undo data of a recreate's.
-type kvRecreator struct {
-	kvImpl
-	seen *[]string
-}
-
-func (k kvRecreator) Recreated(kept, created kvData) kvData {
-	str := func(p *string) string {
-		if p == nil {
-			return "nil"
-		}
-		return *p
-	}
-	*k.seen = append(*k.seen, "kept "+str(kept.Original)+", created "+str(created.Original))
-	merged := "merged"
-	return kvData{Original: &merged}
-}
-
-func TestRecreateKeepsWhatTheTypeMakesOfTheUndoData(t *testing.T) {
-	f := newFixture(t)
-	var seen []string
-	f.use(false, kvRecreator{f.kv(), &seen})
-	f.host["k1"] = "original"
-	a := res(t, "a", "k1", "v1")
-	f.apply(a)
-	delete(f.host, "k1")
-	f.apply(a)
-	if got := strings.Join(seen, "; "); got != "kept original, created nil" {
-		t.Fatalf("recreated: %s", got)
-	}
-	// Still adopted, with the type's undo data.
-	f.apply()
-	if f.host["k1"] != "merged" {
-		t.Fatalf("host: %v", f.host)
-	}
-}
-
 func TestTriggers(t *testing.T) {
 	f := newFixture(t)
 	svc := func() graph.Resource {

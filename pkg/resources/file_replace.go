@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -539,12 +538,8 @@ func (fileReplaceImpl) Delete(c *resource.Ctx, s *FileReplaceSpec, _ state.Owner
 		out, left, err = revert(orig, mine, cur)
 		return out, err
 	})
-	var rejected *exec.ExitError
-	if errors.As(err, &rejected) {
-		return fmt.Errorf("%w\nnothing was written: fix %s so that validate accepts what the removal writes, or set lifecycle { on_remove = \"forget\" }", err, d.File)
-	}
 	if err != nil {
-		return err
+		return removalRejected(d.File, err)
 	}
 	// The lines are quoted without their last line break, which the file's
 	// last line may not have.

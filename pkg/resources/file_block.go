@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -227,33 +226,10 @@ func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, _ state.Ownership
 		}
 		return out, err
 	})
-	// The command ran and rejected what removal writes, which nobody has
-	// checked: it merges tend's undo with everyone else's edits.
-	var rejected *exec.ExitError
-	if errors.As(err, &rejected) {
-		return fmt.Errorf("%w\nvalidate rejects the file as removal would leave it: fix the file, or set lifecycle { on_remove = \"forget\" }", err)
-	}
 	if err != nil || !emptied {
-		return err
+		return removalRejected(s.Path, err)
 	}
 	return removeFile(s.Path)
-}
-
-// dropEmptied reports whether a file that removal empties is deleted: one
-// tend created (createdByTend), whichever resource did, unless a resource
-// in the config keeps it under any of its names, such as the block
-// replacing this one; emptied instead, it keeps the owner, mode and label
-// it has. Only a regular file at path goes: what it was replaced by since,
-// such as a link, stays.
-func dropEmptied(c *resource.Ctx, path string) (bool, error) {
-	if slices.ContainsFunc(followLinks(path), func(p string) bool { return c.Managed[p] }) {
-		return false, nil
-	}
-	fi, err := lstat(path)
-	if err != nil || fi == nil || !fi.Mode().IsRegular() {
-		return false, err
-	}
-	return createdByTend(path)
 }
 
 // findBlock locates s's block in content: start is the offset of the begin

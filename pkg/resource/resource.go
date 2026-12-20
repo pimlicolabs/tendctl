@@ -126,19 +126,6 @@ type SecretKeeper[S any] interface {
 	SecretPaths(c *Ctx, s *S) []string
 }
 
-// Recreator is implemented by types that learn something worth undoing
-// when they make a managed resource exist again.
-//
-// The engine recreates a resource with Create when it was deleted by hand,
-// or reads as absent under a new spec. The record keeps the undo data of
-// the Create that first took the resource on, since the new Create sees
-// only what tend or others left. Recreated returns the undo data to keep,
-// from the record's (kept) and the new Create's (created), such as a file
-// that only the new Create made.
-type Recreator[D any] interface {
-	Recreated(kept, created D) D
-}
-
 // Concealer is implemented by types whose spec decides whether Read shows an
 // observed value or only its digest, as file_line's sensitive does.
 //
@@ -187,7 +174,6 @@ type Type struct {
 	read      func(c *Ctx, spec any) (map[string]any, bool, error)
 	desired   func(c *Ctx, spec any) (map[string]any, error)
 	create    func(c *Ctx, spec any) (json.RawMessage, state.Ownership, error)
-	recreate  func(c *Ctx, spec any, kept json.RawMessage) (json.RawMessage, error)
 	update    func(c *Ctx, spec any, data json.RawMessage) error
 	delete    func(c *Ctx, rec *state.Record) error
 	trigger   func(c *Ctx, spec any) error
@@ -261,23 +247,6 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		}
 		raw, err := json.Marshal(d)
 		return raw, own, err
-	}
-	rc, recreator := impl.(Recreator[D])
-	t.recreate = func(c *Ctx, spec any, kept json.RawMessage) (json.RawMessage, error) {
-		created, _, err := create(c, spec.(*S))
-		if err != nil {
-			return nil, err
-		}
-		if !recreator {
-			return kept, nil
-		}
-		var d D
-		if len(kept) > 0 {
-			if err := json.Unmarshal(kept, &d); err != nil {
-				return nil, fmt.Errorf("decode %s state data: %w", name, err)
-			}
-		}
-		return json.Marshal(rc.Recreated(d, created))
 	}
 	t.update = func(c *Ctx, spec any, data json.RawMessage) error {
 		s := spec.(*S)
@@ -364,13 +333,6 @@ func (t *Type) Desired(c *Ctx, spec any) (map[string]any, error) { return t.desi
 // resource was created or adopted.
 func (t *Type) Create(c *Ctx, spec any) (json.RawMessage, state.Ownership, error) {
 	return t.create(c, spec)
-}
-
-// Recreate makes a managed resource exist again, as Create does, and
-// returns the undo data its record keeps: kept, the record's, or what the
-// type's Recreator makes of kept and the new Create's.
-func (t *Type) Recreate(c *Ctx, spec any, kept json.RawMessage) (json.RawMessage, error) {
-	return t.recreate(c, spec, kept)
 }
 
 // Update converges an existing resource.

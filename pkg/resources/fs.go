@@ -360,6 +360,35 @@ func followLinks(path string) []string {
 	return paths
 }
 
+// dropEmptied reports whether a file that removal empties is deleted: one
+// tend created (createdByTend), whichever resource did, unless a resource
+// in the config keeps it under any of its names, such as the block
+// replacing this one; emptied instead, it keeps the owner, mode and label
+// it has. Only a regular file at path goes: what it was replaced by since,
+// such as a link, stays.
+func dropEmptied(c *resource.Ctx, path string) (bool, error) {
+	if slices.ContainsFunc(followLinks(path), func(p string) bool { return c.Managed[p] }) {
+		return false, nil
+	}
+	fi, err := lstat(path)
+	if err != nil || fi == nil || !fi.Mode().IsRegular() {
+		return false, err
+	}
+	return createdByTend(path)
+}
+
+// removalRejected is err, from editFile in a removal, with the way out
+// when validate rejected what the removal writes: a merge of tend's undo
+// with everyone else's edits since, which nobody has checked. Other errors
+// are returned as they are.
+func removalRejected(path string, err error) error {
+	var rejected *exec.ExitError
+	if errors.As(err, &rejected) {
+		return fmt.Errorf("%w\nnothing was written: fix %s so that validate accepts what the removal writes, or set lifecycle { on_remove = \"forget\" }", err, path)
+	}
+	return err
+}
+
 // editFile replaces the file at path, symlinks followed, with what edit
 // returns for its content, atomically, keeping uid, gid, mode, xattrs,
 // label and flags. A missing file reaches edit as nil and is created with

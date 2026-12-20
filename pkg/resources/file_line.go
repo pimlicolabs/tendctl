@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -24,7 +23,7 @@ type FileLineSpec struct {
 	// create, sensitive and validate say how to place, make, show and check
 	// them.
 	Absent    bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Delete every line that matches regexp, instead of keeping line. Removing the resource puts them back."`
-	Create    bool   `hcl:"create,optional" json:"create,omitempty" doc:"Create the file when it is missing, with mode 0644 and its directory's owner and group; the directory must exist. Removing the resource deletes a file tend created when nothing else is left in it and no other resource in the config manages it."`
+	Create    bool   `hcl:"create,optional" json:"create,omitempty" doc:"Create the file when it is missing, with mode 0644 and its directory's owner and group; the directory must exist. Removing the resource deletes a file tend created, by this or another resource, when nothing else is left in it and no other resource in the config manages it."`
 	Sensitive bool   `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the lines in plans: plans show only each line's SHA-256, and a change to the file, by this or another resource, shows as sensitive, without a diff. Set it on lines that hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
 	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\"."`
 
@@ -125,9 +124,6 @@ type fileLineData struct {
 	// resource on, in file order; empty when it added the line or found
 	// nothing to delete.
 	Original []origLine `json:"original,omitempty"`
-	// CreatedFile: tend created the file (create = true), when it first
-	// took the resource on or when it made it exist again.
-	CreatedFile bool `json:"created_file,omitempty"`
 }
 
 type fileLineImpl struct{}
@@ -229,24 +225,14 @@ func (fileLineImpl) Create(c *resource.Ctx, s *FileLineSpec, existing *fileLineO
 		}
 		newMeta = &m
 	}
-	created, err := editFile(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) {
+	if _, err := editFile(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) {
 		out, orig := convergeLines(old, s.rule())
 		d.Original = orig
 		return out, nil
-	})
-	if err != nil {
+	}); err != nil {
 		return fileLineData{}, err
 	}
-	d.CreatedFile = created
 	return d, nil
-}
-
-// Recreated keeps the originals the first Create recorded, the lines that
-// were there before tend; a file that the new Create made is tend's, as
-// when absent on a missing file is switched to a line with create.
-func (fileLineImpl) Recreated(kept, created fileLineData) fileLineData {
-	kept.CreatedFile = kept.CreatedFile || created.CreatedFile
-	return kept
 }
 
 // Update converges the file again. The undo data stays as Create recorded
@@ -266,35 +252,30 @@ func (fileLineImpl) Delete(c *resource.Ctx, s *FileLineSpec, _ state.Ownership, 
 	if _, err := os.Stat(s.Path); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	var out []byte
-	_, err := editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) {
-		out = restoreLines(old, s.rule(), d.Original)
-		return out, nil
-	})
-	var rejected *exec.ExitError
-	if errors.As(err, &rejected) {
-		return fmt.Errorf("%w\nnothing was written: fix %s so that validate accepts what the removal writes, or set lifecycle { on_remove = \"forget\" }", err, s.Path)
-	}
+	drop, err := dropEmptied(c, s.Path)
 	if err != nil {
 		return err
 	}
-	// A file tend created goes once it is empty, unless a resource in the
-	// config manages it, such as this one's replacement after a new
-	// regexp: the file then keeps the owner, mode, ACLs and label it got
-	// since.
-	if d.CreatedFile && len(out) == 0 && !c.Managed[s.Path] {
-		// Only the file tend created, not what a link that replaced it
-		// points to.
-		if fi, err := os.Lstat(s.Path); err == nil && fi.Mode().IsRegular() {
-			return removeFile(s.Path)
+	emptied := false
+	_, err = editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) {
+		out := restoreLines(old, s.rule(), d.Original)
+		// Deleted rather than written: no content is left to validate.
+		if drop && len(out) == 0 {
+			emptied = true
+			return old, nil
 		}
+		return out, nil
+	})
+	if err != nil || !emptied {
+		return removalRejected(s.Path, err)
 	}
-	return nil
+	return removeFile(s.Path)
 }
 
-// ManagedPaths keeps the file from a directory that purges.
+// ManagedPaths keeps the file from a directory that purges, under every
+// name a symlink gives it: the line is in the file the link leads to.
 func (fileLineImpl) ManagedPaths(c *resource.Ctx, s *FileLineSpec) ([]string, error) {
-	return []string{s.Path}, nil
+	return followLinks(s.Path), nil
 }
 
 // DeleteBeforeReplace: a new regexp usually matches the old resource's

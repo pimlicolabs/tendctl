@@ -230,7 +230,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		if got := read(path); got != "PermitRootLogin no\nUsePAM yes\n" {
 			t.Fatalf("converged %q", got)
 		}
-		if d.CreatedFile || len(d.Original) != 2 {
+		if len(d.Original) != 2 {
 			t.Fatalf("data %+v", d)
 		}
 		// A duplicate added by hand is deleted; the undo data stays.
@@ -279,7 +279,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		path := filepath.Join(dir, "missing-absent")
 		s := spec(path, `"regexp":"^a=","absent":true`)
 		d, err := impl.Create(c, s, &fileLineObserved{})
-		if err != nil || len(d.Original) != 0 || d.CreatedFile {
+		if err != nil || len(d.Original) != 0 {
 			t.Fatalf("%+v %v", d, err)
 		}
 		if err := impl.Delete(c, s, state.Adopted, d); err != nil {
@@ -294,7 +294,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		path := filepath.Join(dir, "created")
 		s := spec(path, `"line":"a=1","create":true`)
 		d, err := impl.Create(c, s, nil)
-		if err != nil || !d.CreatedFile {
+		if err != nil {
 			t.Fatalf("%+v %v", d, err)
 		}
 		if got := read(path); got != "a=1\n" {
@@ -321,7 +321,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		path := filepath.Join(dir, "created-replaced")
 		s := spec(path, `"line":"a=1","regexp":"^a=","create":true`)
 		d, err := impl.Create(c, s, nil)
-		if err != nil || !d.CreatedFile {
+		if err != nil {
 			t.Fatalf("%+v %v", d, err)
 		}
 		os.Chmod(path, 0o600)
@@ -537,49 +537,29 @@ func TestFileLineHiddenFileShowsNoDiff(t *testing.T) {
 	}
 }
 
-// A file the Create of a recreate makes is tend's, though the record keeps
-// the undo data of the first Create: absent on a missing file switched to a
-// line with create, and a created file deleted by hand and created again.
-func TestFileLineRecreateKeepsAFileItMade(t *testing.T) {
-	dir := t.TempDir()
-	c := &resource.Ctx{}
-	for _, first := range []string{`"regexp":"^k=","absent":true`, `"regexp":"^k=","line":"k=1","create":true`} {
-		path := filepath.Join(dir, "k.conf")
-		rec := fileLineRecord(t, c, `{"path":"`+path+`",`+first+`}`)
-		os.Remove(path)
-		raw := `{"path":"` + path + `","regexp":"^k=","line":"k=1","create":true}`
-		spec, _ := FileLine.Decode(json.RawMessage(raw))
-		data, err := FileLine.Recreate(c, spec, rec.Data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if b, _ := os.ReadFile(path); string(b) != "k=1\n" {
-			t.Fatalf("%s: created %q", first, b)
-		}
-		rec.Spec, rec.Data = json.RawMessage(raw), data
-		if err := FileLine.Delete(c, rec); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("%s: the file tend made is left", first)
-		}
-	}
-
-	// The originals stay those of the first Create.
-	path := filepath.Join(dir, "x.conf")
-	os.WriteFile(path, []byte("a\nk=0\nb\n"), 0o644)
-	rec := fileLineRecord(t, c, `{"path":"`+path+`","regexp":"^k=","line":"k=1"}`)
-	os.WriteFile(path, []byte("a\nb\n"), 0o644)
-	spec, _ := FileLine.Decode(rec.Spec)
-	data, err := FileLine.Recreate(c, spec, rec.Data)
+// A line is in the file a link leads to: the link, and that file under its
+// own name, are kept from a purging directory.
+func TestFileLineManagedPathsFollowLinks(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec.Data = data
-	if err := FileLine.Delete(c, rec); err != nil {
+	real := filepath.Join(root, "real.conf")
+	link := filepath.Join(root, "link.conf")
+	if err := os.WriteFile(real, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := os.ReadFile(path); string(b) != "a\nk=0\nb\n" {
-		t.Fatalf("restored %q", b)
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{real: real, link: link + " " + real} {
+		raw := `{"path":"` + path + `","line":"a=1"}`
+		spec, err := FileLine.Decode(json.RawMessage(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if paths, err := FileLine.ManagedPaths(nil, spec); err != nil || strings.Join(paths, " ") != want {
+			t.Errorf("managed paths of %s: %v, %v", path, paths, err)
+		}
 	}
 }

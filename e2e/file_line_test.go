@@ -335,12 +335,11 @@ file_line "profile" {
 		if got := h.sh("stat -c '%U %G %a' " + profile + "; cat " + profile); got != "daemon tester 600\nexport TEND=1\n" {
 			t.Fatalf("replaced: %q", got)
 		}
-		// The new record found the file there, so removal keeps it, empty.
+		// The file still carries tend's mark, so removal deletes it.
 		h.apply(h.graph(""))
-		if got := h.sh("stat -c '%U %G %a %s' " + profile); got != "daemon tester 600 0\n" {
-			t.Fatalf("after removal: %q", got)
+		if h.exists(profile) {
+			t.Fatalf("after removal: %q", h.sh("stat -c '%U %G %a %s' "+profile))
 		}
-		h.sh("rm " + profile)
 
 		// A missing file without create plans a create, and the apply fails
 		// and writes nothing.
@@ -758,9 +757,9 @@ file_line "d" {
 }
 
 // Two resources with create on one new file: removing both deletes the
-// file, since the one that created it goes last. absent on a missing file
-// switched to a line with create: removal deletes the file that switch
-// made.
+// file, in one apply or one at a time, whichever goes first. absent on a
+// missing file switched to a line with create: removal deletes the file
+// that switch made.
 func TestFileLineCreatedFileIsDeleted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const two, switched = "/etc/tend-two.conf", "/etc/tend-switched.conf"
@@ -806,6 +805,37 @@ file_line "k" {
 		h.apply(h.graph(""))
 		if h.exists(switched) {
 			t.Errorf("the file the switch made is left: %q", h.sh("stat -c '%s bytes' "+switched))
+		}
+
+		// The resource that created the file leaves first, in its own
+		// apply: the file is tend's all the same, and goes with the last
+		// line.
+		both := `
+file_line "a" {
+  path   = "` + two + `"
+  line   = "a=1"
+  create = true
+}
+file_line "b" {
+  path   = "` + two + `"
+  line   = "b=1"
+  create = true
+}`
+		h.apply(h.graph(both))
+		if got := summary(h.apply(h.graph(`
+file_line "b" {
+  path   = "` + two + `"
+  line   = "b=1"
+  create = true
+}`))); got != "file_line.a:delete" {
+			t.Errorf("got %s", got)
+		}
+		if got := h.sh("cat " + two); got != "b=1\n" {
+			t.Fatalf("file: %q", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists(two) {
+			t.Errorf("the file the first resource made is left: %q", h.sh("stat -c '%s bytes' "+two))
 		}
 	})
 }
