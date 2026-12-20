@@ -401,6 +401,24 @@ func TestFileReplaceReadAndPreview(t *testing.T) {
 	if pv, err := FileReplace.Preview(c, secret); err != nil || pv != (resource.Preview{Sensitive: true}) {
 		t.Fatalf("sensitive preview: %+v %v", pv, err)
 	}
+	// A sensitive replacement hides the file, under any of its names, from
+	// the plans of every resource that changes it; one that hides the file
+	// hides this one's diff too.
+	link := filepath.Join(filepath.Dir(path), "link")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if paths := FileReplace.SecretPaths(c, s); paths != nil {
+		t.Fatalf("a plain replacement hides %v", paths)
+	}
+	viaLink := mustFileReplace(t, `{"path":"`+link+`","regexp":"^#?PermitRootLogin .*$","replacement":"PermitRootLogin no","sensitive":true}`)
+	if paths := FileReplace.SecretPaths(c, viaLink); !reflect.DeepEqual(paths, []string{link, path}) {
+		t.Fatalf("secret paths: %v", paths)
+	}
+	hides := &resource.Ctx{Secret: map[string]bool{path: true}}
+	if pv, err := FileReplace.Preview(hides, s); err != nil || pv != (resource.Preview{Sensitive: true}) {
+		t.Fatalf("preview of a hidden file: %+v %v", pv, err)
+	}
 	if paths, err := FileReplace.ManagedPaths(c, s); err != nil || !reflect.DeepEqual(paths, []string{path}) {
 		t.Fatalf("managed paths: %v %v", paths, err)
 	}

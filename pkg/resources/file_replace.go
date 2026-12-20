@@ -28,7 +28,7 @@ type FileReplaceSpec struct {
 	Replacement string `hcl:"replacement" json:"replacement" doc:"Text that replaces each match: $1 or ${1} is a group's text, ${name} a named group's, $0 the whole match, $$ a $. In HCL, write ${1} as $${1}. An empty string deletes the matches."`
 	// Validate and sensitive are not observed: they guard and hide writes.
 	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file; %s in it is the path of the new content, as in \"sshd -t -f %s\"."`
-	Sensitive bool   `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the change in plans: it shows as sensitive, without a diff, and the ID shows only the replacement's SHA-256. Set it when the replacement or the lines around it hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
+	Sensitive bool   `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the change in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off, and the ID shows only the replacement's SHA-256. Set it when the replacement or the lines around it hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
 
 	// re is Regexp compiled by Normalize, multi-line.
 	re *regexp.Regexp
@@ -459,7 +459,16 @@ func (fileReplaceImpl) Preview(c *resource.Ctx, s *FileReplaceSpec) (resource.Pr
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	return textPreview(s.Path, current, out, s.Sensitive), nil
+	return textPreview(s.Path, current, out, s.Sensitive || hidden(c, s.Path)), nil
+}
+
+// SecretPaths: a sensitive replacement hides the file from every plan,
+// since another resource's diff of the file would show it as context.
+func (fileReplaceImpl) SecretPaths(c *resource.Ctx, s *FileReplaceSpec) []string {
+	if !s.Sensitive {
+		return nil
+	}
+	return followLinks(s.Path)
 }
 
 // Create replaces the matches in the file as it is, keeping what it found
