@@ -20,8 +20,8 @@ type GitConfigSpec struct {
 }
 
 func (s *GitConfigSpec) Normalize() error {
-	if s.User == "" {
-		return errors.New("user must not be empty")
+	if err := checkAccountName("user", s.User); err != nil {
+		return err
 	}
 	if !strings.Contains(s.Key, ".") || strings.ContainsAny(s.Key, "\n") {
 		return fmt.Errorf("key %q must be a git config key, such as \"user.name\"", s.Key)
@@ -137,7 +137,7 @@ func (s *GitRepoSpec) Normalize() error {
 	if s.User == "" {
 		s.User = "root"
 	}
-	return nil
+	return checkAccountName("user", s.User)
 }
 
 type gitRepoObserved struct {

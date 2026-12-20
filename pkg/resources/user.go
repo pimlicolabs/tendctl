@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/state"
@@ -19,8 +18,8 @@ type UserSpec struct {
 }
 
 func (s *UserSpec) Normalize() error {
-	if s.Name == "" || strings.ContainsAny(s.Name, ": /") {
-		return fmt.Errorf("name %q must be a user name", s.Name)
+	if err := checkAccountName("user", s.Name); err != nil {
+		return err
 	}
 	if s.Home != "" {
 		if err := checkPath(s.Home); err != nil {
@@ -56,29 +55,12 @@ var User = resource.Define[UserSpec, userObserved, userData]("user",
 
 func (userImpl) ID(s *UserSpec) string { return s.Name }
 
-// passwd reads the user's /etc/passwd entry through NSS.
-func passwd(c *resource.Ctx, name string) (home, shell string, exists bool, err error) {
-	out, err := c.Exec("getent", "passwd", name)
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 2 {
-		return "", "", false, nil
-	}
-	if err != nil {
-		return "", "", false, err
-	}
-	f := strings.Split(strings.TrimSpace(out), ":")
-	if len(f) != 7 {
-		return "", "", false, fmt.Errorf("unexpected passwd entry for %s: %q", name, out)
-	}
-	return f[5], f[6], true, nil
-}
-
 func (userImpl) Read(c *resource.Ctx, s *UserSpec) (userObserved, bool, error) {
-	home, shell, ok, err := passwd(c, s.Name)
+	f, ok, err := getentEntry(c, "passwd", s.Name, 7)
 	if err != nil || !ok {
 		return userObserved{}, ok, err
 	}
-	return managedUser(s, home, shell), true, nil
+	return managedUser(s, f[5], f[6]), true, nil
 }
 
 // managedUser keeps the attributes the spec sets.

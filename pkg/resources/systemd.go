@@ -36,6 +36,11 @@ func (s *SystemdServiceSpec) Normalize() error {
 	if s.Running == nil {
 		s.Running = &t
 	}
+	if s.User != "" {
+		if err := checkAccountName("user", s.User); err != nil {
+			return err
+		}
+	}
 	if s.User != "" && s.UnitFile != "" {
 		return errors.New("unit_file cannot be combined with user: install user units with the tool that ships them, or a file resource")
 	}

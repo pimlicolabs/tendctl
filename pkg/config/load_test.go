@@ -190,6 +190,24 @@ file "b" {
   lifecycle { on_remove = "keep" }
 }`, nil, "on_remove must be"},
 		"unknown block type": {`fiel "a" {}`, nil, `Did you mean "file"?`},
+		"depends_on a missing instance": {`apt_package "tools" {
+  for_each = toset(["jq", "htop"])
+  name     = each.value
+  when     = each.key != "htop"
+}
+file "a" {
+  path       = "/a"
+  content    = ""
+  depends_on = [apt_package.tools["nope"]]
+}`, nil, `refers to apt_package.tools["nope"], which does not exist`},
+		"triggers a missing instance": {`apt_package "tools" {
+  for_each = toset(["jq"])
+  name     = each.value
+}
+systemd_service "s" {
+  name     = "ssh"
+  triggers = [apt_package.tools["nope"]]
+}`, nil, `refers to apt_package.tools["nope"], which does not exist`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -199,6 +217,74 @@ file "b" {
 				t.Fatalf("error %q does not contain %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestDependsOnDisabledBlocks: depends_on and triggers naming a disabled
+// block, or a disabled instance of a for_each block, add nothing and are
+// no error, so a config can list the tool of each family (E6).
+func TestDependsOnDisabledBlocks(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": `
+apt_package "a" {
+  when = host.os.family == "debian"
+  name = "openssh-client"
+}
+file "b" {
+  when    = host.os.family == "rhel"
+  path    = "/etc/b"
+  content = ""
+}
+apt_package "tools" {
+  for_each = toset(["jq", "htop"])
+  name     = each.value
+  when     = each.key != "htop"
+}
+file "c" {
+  path       = "/etc/c"
+  content    = ""
+  depends_on = [apt_package.a, file.b, apt_package.tools["htop"]]
+}
+systemd_service "s" {
+  name     = "ssh"
+  triggers = [apt_package.a, file.b, apt_package.tools["htop"]]
+}
+`})
+	edges := func(g *graph.Graph, addr string) (deps, triggers string) {
+		t.Helper()
+		for _, r := range g.Resources {
+			if r.Address() == addr {
+				return strings.Join(r.DependsOn, " "), strings.Join(r.Triggers, " ")
+			}
+		}
+		t.Fatalf("%s not in graph", addr)
+		return "", ""
+	}
+	for _, tc := range []struct {
+		os   facts.OS
+		want string
+	}{
+		{facts.OS{ID: "ubuntu", VersionID: "24.04", Family: "debian"}, "apt_package.a"},
+		{facts.OS{ID: "rocky", VersionID: "9.6", Family: "rhel"}, "file.b"},
+	} {
+		t.Run(tc.os.Family, func(t *testing.T) {
+			f := *testFacts
+			f.OS = tc.os
+			g, errs := load(t, Options{Dirs: []string{dir}, Facts: &f})
+			if errs != "" {
+				t.Fatal(errs)
+			}
+			if deps, _ := edges(g, "file.c"); deps != tc.want {
+				t.Errorf("file.c depends on %q, want %q", deps, tc.want)
+			}
+			if _, triggers := edges(g, "systemd_service.s"); triggers != tc.want {
+				t.Errorf("systemd_service.s is triggered by %q, want %q", triggers, tc.want)
+			}
+		})
+	}
+	// Checking without facts, every `when` is unknown: every instance
+	// counts, and none is an error.
+	if _, errs := load(t, Options{Dirs: []string{dir}}); errs != "" {
+		t.Fatalf("partial load: %s", errs)
 	}
 }
 

@@ -58,7 +58,11 @@ directory "data" {
   `for_each` (a map or a set of strings; `each.key`, `each.value`; instances
   are `type.name["key"]`), `depends_on`, `triggers`, and a `lifecycle` block
   with `prevent_destroy`, `on_remove` (`"delete"` or `"forget"`) and
-  `ignore_changes`.
+  `ignore_changes`. `depends_on` and `triggers` may name a resource, or an
+  instance, whose `when` is false: it adds nothing, so a resource can depend
+  on the package of each family, as in
+  `depends_on = [apt_package.ufw, dnf_package.firewalld]`. A reference from
+  an attribute to a disabled resource is an error.
 - Functions: `file` (UTF-8 text), `filebase64` (any bytes, for a file's
   `content_base64`), `templatefile` (HCL template syntax), `fileset`, `dirset`
   and `symlinkset` (list a directory of the config), `fileexecutable`, `env`,

@@ -39,7 +39,7 @@ func (s *ExecSpec) Normalize() error {
 	if s.User == "" {
 		s.User = "root"
 	}
-	return nil
+	return checkAccountName("user", s.User)
 }
 
 // execObserved is empty: the resource exists when its guard says the
