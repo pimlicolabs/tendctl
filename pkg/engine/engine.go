@@ -158,7 +158,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 
 // deleteRecord deletes (or forgets) a resource and removes its record.
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
-	if pl.actions[recKey(rec)] == Delete {
+	action := pl.actions[recKey(rec)]
+	if action == Delete {
 		if err := e.Registry[rec.Type].Delete(c, rec); err != nil {
 			return fmt.Errorf("delete %s: %w", rec.ID, err)
 		}
@@ -168,7 +169,16 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	}
 	st.Deposed = slices.DeleteFunc(st.Deposed, func(r *state.Record) bool { return r == rec })
 	pl.deleted[rec] = true
-	return e.Store.Save(st)
+	if err := e.Store.Save(st); err != nil {
+		return err
+	}
+	// A forgotten resource's Delete, which would remove its backups, never
+	// runs: its undo data is dropped with the record, as Own drops it, and
+	// so are the backups it alone named (copies of originals, secrets too).
+	if action == Forget {
+		return removeUnusedBackups(e.Store.BackupDir(), st)
+	}
+	return nil
 }
 
 // applyItem executes one desired resource's change and records the result.

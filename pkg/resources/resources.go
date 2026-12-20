@@ -8,6 +8,8 @@ func Registry() resource.Registry {
 	return resource.NewRegistry(
 		File,
 		FileLine,
+		FileBlock,
+		FileReplace,
 		Directory,
 		Symlink,
 		Download,
@@ -18,6 +20,5 @@ func Registry() resource.Registry {
 		GitRepo,
 		Exec,
 		SystemdService,
-		FileBlock,
 	)
 }

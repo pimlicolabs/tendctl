@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -278,6 +279,50 @@ func TestForget(t *testing.T) {
 	}
 	if f.host["k1"] != "v1" {
 		t.Fatalf("forgotten resource was touched: %v", f.host)
+	}
+}
+
+// kvBackup is the kv type keeping each adopted original in a backup file,
+// whose path its undo data holds, as the file types do.
+type kvBackup struct{ kvImpl }
+
+func (k kvBackup) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
+	d, err := k.kvImpl.Create(c, s, existing)
+	if err != nil || d.Original == nil {
+		return d, err
+	}
+	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
+		return d, err
+	}
+	backup := filepath.Join(c.BackupDir, s.Key)
+	if err := os.WriteFile(backup, []byte(*d.Original), 0o600); err != nil {
+		return d, err
+	}
+	d.Original = &backup
+	return d, nil
+}
+
+// A forgotten resource's backups go with its undo data; those another
+// record still names stay.
+func TestForgetRemovesItsBackups(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvBackup{f.kv()})
+	f.host["k1"], f.host["k2"] = "secret", "other"
+	a := res(t, "a", "k1", "v1")
+	a.Lifecycle.OnRemove = graph.OnRemoveForget
+	f.apply(a, res(t, "b", "k2", "v2"))
+	dir := f.engine.Store.BackupDir()
+	if got := actions(f.apply(res(t, "b", "k2", "v2"))); got != "kv.a:forget" {
+		t.Fatalf("got %s", got)
+	}
+	if f.host["k1"] != "v1" {
+		t.Fatalf("forgotten resource was touched: %v", f.host)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "k1")); !os.IsNotExist(err) {
+		t.Fatalf("forgotten resource's backup: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "k2")); err != nil || string(b) != "other" {
+		t.Fatalf("other backup: %q, %v", b, err)
 	}
 }
 

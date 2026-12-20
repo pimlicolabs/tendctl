@@ -61,9 +61,9 @@ directory "data" {
   `ignore_changes`.
 - Functions: `file`, `templatefile` (HCL template syntax), `env`, and a fixed
   set of string and collection functions. Configs cannot define functions.
-- Resource types: `file`, `file_line`, `file_block`, `directory`, `symlink`,
-  `download`, `apt_repository`, `apt_package`, `user`, `git_config`,
-  `git_repo`, `exec`, `systemd_service`.
+- Resource types: `file`, `file_line`, `file_block`, `file_replace`,
+  `directory`, `symlink`, `download`, `apt_repository`, `apt_package`, `user`,
+  `git_config`, `git_repo`, `exec`, `systemd_service`.
   `tend schema` prints every type and attribute as JSON. A `file` and a
   `file_line`, `file_block` or `file_replace` on one path fight: each apply
   undoes the other, and every plan shows the change.
