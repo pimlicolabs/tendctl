@@ -19,6 +19,7 @@ func Registry() resource.Registry {
 		Debconf,
 		DnfPackage,
 		DnfRepository,
+		SnapPackage,
 		Group,
 		User,
 		AuthorizedKey,
