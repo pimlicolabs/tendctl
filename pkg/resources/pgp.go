@@ -360,6 +360,13 @@ func keyringFingerprints(path string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return keyringContentFingerprints(path, content)
+}
+
+// keyringContentFingerprints is keyringFingerprints for content already
+// read, such as a file read through a home's os.Root; path names it in
+// errors.
+func keyringContentFingerprints(path string, content []byte) ([]string, error) {
 	var fps []string
 	var failed error
 	read := func(r io.Reader) {

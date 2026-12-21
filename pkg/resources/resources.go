@@ -20,6 +20,8 @@ func Registry() resource.Registry {
 		DnfPackage,
 		DnfRepository,
 		SnapPackage,
+		FlatpakRemote,
+		FlatpakPackage,
 		Group,
 		User,
 		AuthorizedKey,

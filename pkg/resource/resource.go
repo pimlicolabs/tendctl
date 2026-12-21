@@ -116,6 +116,18 @@ type Triggered[S any] interface {
 // so such a type must Delete from its undo data, not from ownership.
 type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 
+// DeleteLast marks a type whose removal fails while what was made through
+// it remains, such as a flatpak remote with refs installed from it. A
+// record of it that leaves the config is removed after the resources in the
+// config are applied, as a replaced record is, instead of before them: a
+// resource that used it, such as a package that moves to another remote,
+// lets go of it first. What it depends on, leaving the config too, such as
+// its user, waits with it. A record that a resource's triggers list is
+// still removed first, so the trigger reacts to its removal, and so is one
+// that a record which must go first waits for: one a trigger lists, or a
+// path whose removal restores or keeps it, for a purging directory.
+type DeleteLast interface{ DeleteLast() }
+
 // Needer is implemented by types whose resource needs an object another
 // resource type manages without naming it in an attribute, as a user needs
 // the group of its name, its primary group. When the config manages that
@@ -221,6 +233,7 @@ type Type struct {
 	secretPaths         func(c *Ctx, spec any) []string
 	needs               func(spec any) []Need
 	deleteBeforeReplace bool
+	deleteLast          bool
 	// conceal is set for Concealer types.
 	conceal func(from, to any, o map[string]any) (map[string]any, error)
 }
@@ -338,6 +351,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		t.needs = func(spec any) []Need { return nd.Needs(spec.(*S)) }
 	}
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
+	_, t.deleteLast = impl.(DeleteLast)
 	if cc, ok := impl.(Concealer[S, O]); ok {
 		t.conceal = func(from, to any, m map[string]any) (map[string]any, error) {
 			raw, err := json.Marshal(m)
@@ -401,6 +415,10 @@ func (t *Type) Trigger(c *Ctx, spec any) error { return t.trigger(c, spec) }
 // DeletesBeforeReplace reports whether a replace removes the old record
 // before the new resource is created (DeleteBeforeReplace).
 func (t *Type) DeletesBeforeReplace() bool { return t.deleteBeforeReplace }
+
+// DeletesLast reports whether a record leaving the config is removed after
+// the resources in the config are applied (DeleteLast).
+func (t *Type) DeletesLast() bool { return t.deleteLast }
 
 // Needs returns the objects of other resources a Needer type's spec needs,
 // and nil for other types.

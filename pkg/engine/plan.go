@@ -351,11 +351,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 
 	// Records that leave the config are deleted first, so what replaces
 	// them finds the host clear and a resource they triggered reacts to
-	// their removal. Replaced records, and records deposed by an interrupted
-	// run, are deleted last, once their replacements exist; but a replaced
-	// path whose removal restores or keeps it goes first too, as a record
-	// leaving the config does, so a purging directory removes what it
-	// leaves in the same apply, and so does one that a record going first
+	// their removal; those of a resource.DeleteLast type go last, below,
+	// with what they depend on. Replaced records, and records deposed by an
+	// interrupted run, are deleted last, once their replacements exist; but
+	// a replaced path whose removal restores or keeps it goes first too, as
+	// a record leaving the config does, so a purging directory removes what
+	// it leaves in the same apply, and so does one that a record going first
 	// must wait for (deleteOrder).
 	var first, late []*state.Record
 	orphan := map[*state.Record]bool{}
@@ -364,17 +365,42 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			orphan[rec] = true
 		}
 	}
+	// A record of a resource.DeleteLast type that leaves the config waits
+	// for the items, which may still use it (waits), unless one lists it in
+	// triggers, now or at the last apply: that trigger reacts to its
+	// removal. A record leaving the config that a trigger lists, and a path
+	// whose removal restores or keeps it, must go first (fixed).
+	triggering := map[string]bool{}
+	for _, it := range items {
+		for _, src := range it.res.Triggers {
+			triggering[src] = true
+		}
+		if it.rec != nil {
+			for _, src := range it.rec.Triggers {
+				triggering[src] = true
+			}
+		}
+	}
+	waits, fixed := map[*state.Record]bool{}, map[*state.Record]bool{}
 	for _, rec := range allRecords(st) {
 		if taken[rec] {
 			continue
 		}
-		if t := e.Registry[rec.Type]; orphan[rec] || (t != nil && t.ClaimsPath && !deletesPath(rec)) {
+		t := e.Registry[rec.Type]
+		switch {
+		case (t != nil && t.ClaimsPath && !deletesPath(rec)) || (orphan[rec] && triggering[rec.Address]):
+			fixed[rec] = true
 			first = append(first, rec)
-		} else {
+		case orphan[rec] && t != nil && t.DeletesLast():
+			waits[rec] = true
+			late = append(late, rec)
+		case orphan[rec]:
+			first = append(first, rec)
+		default:
 			late = append(late, rec)
 		}
 	}
-	first, late = deleteOrder(c, first, late, e.Registry)
+	first, late = deleteOrder(c, first, late, fixed, waits, e.Registry)
 	// announced reports whether a replace change announces the removal of
 	// rec: the item's own record, replaced.
 	announced := func(rec *state.Record) bool {
@@ -633,7 +659,14 @@ func recKey(r *state.Record) string { return r.Address + " " + r.ID }
 // directory leaving the config, is removed in first, before its
 // replacement exists. That directory would have deleted or locked the old
 // path before the late removal ran, so waiting keeps nothing.
-func deleteOrder(c *resource.Ctx, first, late []*state.Record, types resource.Registry) ([]*state.Record, []*state.Record) {
+//
+// A late record in waits (resource.DeleteLast) waits for the items, and
+// so do the records of first it must be removed before, such as what it
+// depends on: removed first, they would take it along before the items
+// let go of it. A record of first in fixed must go first, such as a path
+// a purging directory removes once it is restored, and the records it
+// waits for go first with it, waits included.
+func deleteOrder(c *resource.Ctx, first, late []*state.Record, fixed, waits map[*state.Record]bool, types resource.Registry) ([]*state.Record, []*state.Record) {
 	recs := slices.Concat(first, late)
 	slices.SortFunc(recs, func(a, b *state.Record) int {
 		if a.Serial != b.Serial {
@@ -641,8 +674,14 @@ func deleteOrder(c *resource.Ctx, first, late []*state.Record, types resource.Re
 		}
 		return strings.Compare(recKey(a), recKey(b))
 	})
-	// before maps a record to those removed before it.
+	// before maps a record to those removed before it, after to those
+	// removed after it.
 	before := map[*state.Record][]*state.Record{}
+	after := map[*state.Record][]*state.Record{}
+	precedes := func(r, other *state.Record) {
+		before[other] = append(before[other], r)
+		after[r] = append(after[r], other)
+	}
 	byAddr := map[string][]*state.Record{}
 	atPath := map[string][]*state.Record{}
 	for _, r := range recs {
@@ -654,14 +693,14 @@ func deleteOrder(c *resource.Ctx, first, late []*state.Record, types resource.Re
 	for _, r := range recs {
 		for _, d := range r.DependsOn {
 			for _, dep := range byAddr[d] {
-				before[dep] = append(before[dep], r)
+				precedes(r, dep)
 			}
 		}
 		for _, p := range recordPaths(c, types[r.Type], r) {
 			for p != filepath.Dir(p) {
 				p = filepath.Dir(p)
 				for _, dir := range atPath[p] {
-					before[dir] = append(before[dir], r)
+					precedes(r, dir)
 				}
 			}
 		}
@@ -684,7 +723,7 @@ func deleteOrder(c *resource.Ctx, first, late []*state.Record, types resource.Re
 	}
 
 	// early holds first and everything removed before one of its records,
-	// directly or not.
+	// directly or not, but for what waits with a record of waits (held).
 	early := map[*state.Record]bool{}
 	var pull func(r *state.Record)
 	pull = func(r *state.Record) {
@@ -697,7 +736,33 @@ func deleteOrder(c *resource.Ctx, first, late []*state.Record, types resource.Re
 		}
 	}
 	for _, r := range first {
-		pull(r)
+		if fixed[r] {
+			pull(r)
+		}
+	}
+	// A record of waits that nothing fixed pulled, and everything removed
+	// after it, directly or not, wait: none of those is early, or it would
+	// have pulled the record.
+	held := map[*state.Record]bool{}
+	var hold func(r *state.Record)
+	hold = func(r *state.Record) {
+		if held[r] || early[r] {
+			return
+		}
+		held[r] = true
+		for _, other := range after[r] {
+			hold(other)
+		}
+	}
+	for _, r := range late {
+		if waits[r] {
+			hold(r)
+		}
+	}
+	for _, r := range first {
+		if !held[r] {
+			pull(r)
+		}
 	}
 	var outFirst, outLate []*state.Record
 	for _, r := range order {

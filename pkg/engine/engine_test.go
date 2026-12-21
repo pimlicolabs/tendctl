@@ -748,6 +748,133 @@ func TestRemovedTriggerFiresAfterItIsDeleted(t *testing.T) {
 	}
 }
 
+// kvLast is the kv type, removing a record that leaves the config after
+// the items.
+type kvLast struct{ kvImpl }
+
+func (kvLast) DeleteLast() {}
+
+// TestDeleteLast: a record of a DeleteLast type that leaves the config is
+// removed after the items, so a resource that used it lets go of it first,
+// as a package that moves to another remote before the old remote goes;
+// but one that a resource's triggers listed still goes first, so the
+// trigger reacts to its removal.
+func TestDeleteLast(t *testing.T) {
+	var order []string
+	fixture := func() *fixture {
+		f := newFixture(t)
+		f.use(false, kvLast{f.kv()})
+		f.engine.OnEvent = func(e Event) {
+			if e.Kind == "start" {
+				order = append(order, e.Address+":"+string(e.Action))
+			}
+		}
+		return f
+	}
+	f := fixture()
+	pkg := func(remote string) graph.Resource {
+		r := res(t, "pkg", "pkg", "from "+remote)
+		r.DependsOn = []string{"kv." + remote}
+		return r
+	}
+	f.apply(res(t, "old", "old", "v"), pkg("old"))
+	order = nil
+	want := "kv.new:create kv.pkg:update kv.old:delete"
+	if got := actions(f.apply(res(t, "new", "new", "v"), pkg("new"))); got != want {
+		t.Fatalf("plan: %s", got)
+	}
+	if got := strings.Join(order, " "); got != want {
+		t.Fatalf("order: %s", got)
+	}
+	if p := f.plan(res(t, "new", "new", "v"), pkg("new")); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %s", actions(p))
+	}
+	// Removal still goes in reverse: the package, then its remote.
+	order = nil
+	f.apply()
+	if got := strings.Join(order, " "); got != "kv.pkg:delete kv.new:delete" {
+		t.Fatalf("order: %s", got)
+	}
+
+	f = fixture()
+	svc := func(triggers ...string) graph.Resource {
+		s := res(t, "svc", "svc", "on")
+		s.Triggers = triggers
+		return s
+	}
+	f.apply(res(t, "site", "site", "v"), svc("kv.site"))
+	order = nil
+	want = "kv.site:delete kv.svc:trigger"
+	if got := actions(f.apply(svc())); got != want {
+		t.Fatalf("plan: %s", got)
+	}
+	if got := strings.Join(order, " "); got != want || len(f.triggers) != 1 {
+		t.Fatalf("order: %s, triggers %v", got, f.triggers)
+	}
+}
+
+// TestDeleteLastHoldsWhatItDependsOn: what a DeleteLast record depends on,
+// leaving the config with it, waits with it for the items, removed after
+// it; unless a trigger lists it, and then both go first, so the trigger
+// reacts to its removal.
+func TestDeleteLastHoldsWhatItDependsOn(t *testing.T) {
+	var order []string
+	fixture := func() *fixture {
+		f := newFixture(t)
+		f.engine.Registry = resource.NewRegistry(
+			resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, kvLast{f.kv()}),
+			resource.Define[kvSpec, kvObserved, kvData]("file", "", false, f.kv()))
+		f.engine.OnEvent = func(e Event) {
+			if e.Kind == "start" {
+				order = append(order, e.Address+":"+string(e.Action))
+			}
+		}
+		return f
+	}
+	marker, err := graph.New("file", "marker", kvSpec{Key: "marker", Value: "v"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := res(t, "old", "old", "v")
+	old.DependsOn = []string{"file.marker"}
+	pkg := func(remote string) graph.Resource {
+		r := res(t, "pkg", "pkg", "from "+remote)
+		r.DependsOn = []string{"kv." + remote}
+		return r
+	}
+	remote := res(t, "new", "new", "v")
+
+	f := fixture()
+	f.apply(marker, old, pkg("old"))
+	order = nil
+	want := "kv.new:create kv.pkg:update kv.old:delete file.marker:delete"
+	if got := actions(f.apply(remote, pkg("new"))); got != want {
+		t.Fatalf("plan: %s", got)
+	}
+	if got := strings.Join(order, " "); got != want {
+		t.Fatalf("order: %s", got)
+	}
+	if p := f.plan(remote, pkg("new")); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %s", actions(p))
+	}
+
+	f = fixture()
+	svc := func(triggers ...string) graph.Resource {
+		s := res(t, "svc", "svc", "on")
+		s.Triggers = triggers
+		return s
+	}
+	f.apply(marker, old, pkg("old"), svc("file.marker"))
+	order = nil
+	want = "kv.old:delete file.marker:delete kv.new:create kv.pkg:update kv.svc:trigger"
+	if got := actions(f.apply(remote, pkg("new"), svc())); got != want {
+		t.Fatalf("plan: %s", got)
+	}
+	if got := strings.Join(order, " "); got != want || len(f.triggers) != 1 {
+		t.Fatalf("order: %s, triggers %v", got, f.triggers)
+	}
+}
+
 func TestTriggerActionFiresTriggers(t *testing.T) {
 	f := newFixture(t)
 	mid := func() graph.Resource {
