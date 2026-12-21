@@ -37,5 +37,7 @@ func Registry() resource.Registry {
 		SystemLocale,
 		Sysctl,
 		KernelModule,
+		Mount,
+		SwapFile,
 	)
 }
