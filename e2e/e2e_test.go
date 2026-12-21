@@ -523,21 +523,24 @@ func installed(h *host, pkg string) bool {
 // apt-daily does on a new machine, which apt does not wait for itself.
 func TestAptWaitsForLocks(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
-		// apt takes fcntl locks. Hold the lists lock for 5 seconds, so apt-get
-		// update waits, and the archives lock until 5 seconds after the update
-		// has written the lists and let go of their lock (taking it and
-		// letting it go at once tells when), so apt-get install, which runs
-		// next, waits too. /tmp/locked says the locks are held. Lists already
-		// in place, as on a droplet, are removed first, so that the update has
-		// to write them.
-		h.fixture(`rm -f /tmp/locked /var/lib/apt/lists/*_Packages*; mkdir -p /var/cache/apt/archives; nohup perl -MFcntl -e '
-sub hold { open(my $f, ">>", $_[0]) or die; my $l = pack("ssx4qqix4", F_WRLCK, 0, 0, 0, 0); fcntl($f, $_[1] // F_SETLK, $l) or die "$_[0]: $!"; $f }
+		// apt takes fcntl locks. Hold the lists lock until tend's apt-get
+		// update has tried it and failed, and the archives lock until its
+		// apt-get install has, so that each waits once, however long the
+		// steps take. tend's runs are those with DPkg::Lock::Timeout in their
+		// arguments, so another apt-get, such as apt-daily's on a droplet,
+		// releases nothing. /tmp/locked says the locks are held.
+		h.fixture(`rm -f /tmp/locked; mkdir -p /var/cache/apt/archives; nohup perl -MFcntl -e '
+sub hold { open(my $f, ">>", $_[0]) or die; my $l = pack("ssx4qqix4", F_WRLCK, 0, 0, 0, 0); fcntl($f, F_SETLK, $l) or die "$_[0]: $!"; $f }
+sub tried { my $pid;
+  for (1..1200) {
+    for my $p (glob("/proc/[0-9]*")) { open(my $c, "<", "$p/cmdline") or next; my @a = split /\0/, do { local $/; <$c> };
+      if (@a && $a[0] =~ m{(^|/)apt-get$} && grep(/^DPkg::Lock::Timeout=/, @a) && grep($_ eq $_[0], @a)) { $pid = $p; last } }
+    last if $pid; select(undef, undef, undef, 0.1) }
+  $pid or die "no apt-get $_[0]"; select(undef, undef, undef, 0.1) while -e $pid }
 my $lists = hold("/var/lib/apt/lists/lock"); my $archives = hold("/var/cache/apt/archives/lock");
 open(my $m, ">", "/tmp/locked"); close($m);
-sleep 5; close($lists);
-for (1..120) { last if glob("/var/lib/apt/lists/*_Packages*"); sleep 1 }
-close(hold("/var/lib/apt/lists/lock", F_SETLKW));
-sleep 5;' >/tmp/hold.log 2>&1 &
+tried("update"); close($lists);
+tried("install"); close($archives);' >/tmp/hold.log 2>&1 &
 for i in $(seq 50); do test -e /tmp/locked && exit; sleep 0.1; done; cat /tmp/hold.log; exit 1`,
 			"pkill -f 'perl -[M]Fcntl'; rm -f /tmp/locked /tmp/hold.log")
 		// hello is on no image, so apt has to install it.
