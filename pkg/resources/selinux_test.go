@@ -136,3 +136,56 @@ func TestSELinuxCanonicalType(t *testing.T) {
 		}
 	})
 }
+
+func TestLabelNew(t *testing.T) {
+	c := &resource.Ctx{Context: context.Background()}
+	dir := t.TempDir()
+	onPath(t, dir)
+	stdin := filepath.Join(dir, "stdin")
+	args := fakeTool(t, dir, "restorecon", "cat > "+stdin+"\n")
+	selinuxDir := t.TempDir()
+	selinuxFSAt(t, selinuxDir)
+
+	// SELinux disabled: nothing runs.
+	if err := labelNew(c, "/usr/local/bin/bat"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(args); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("restorecon ran without SELinux: %v", err)
+	}
+
+	// Enabled, enforcing or permissive: one run, the paths NUL-separated,
+	// any byte in a name passing.
+	paths := []string{"/usr/local/bin/bat", "/home/dev/.local/bin/a b\nc", "/usr/local/bin/-rf"}
+	for i, mode := range []string{"1", "0"} {
+		if err := os.WriteFile(filepath.Join(selinuxDir, "enforce"), []byte(mode), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := labelNew(c, paths...); err != nil {
+			t.Fatalf("enforce %s: %v", mode, err)
+		}
+		if got := readLines(t, args); len(got) != i+1 || got[i] != "-i -0 -f -" {
+			t.Fatalf("enforce %s: restorecon ran with %q", mode, got)
+		}
+		got, err := os.ReadFile(stdin)
+		if want := "/usr/local/bin/bat\x00/home/dev/.local/bin/a b\nc\x00/usr/local/bin/-rf\x00"; err != nil || string(got) != want {
+			t.Fatalf("enforce %s: stdin %q, %v; want %q", mode, got, err, want)
+		}
+	}
+
+	// No paths: nothing runs.
+	if err := labelNew(c); err != nil || len(readLines(t, args)) != 2 {
+		t.Fatalf("no paths: %v, runs %q", err, readLines(t, args))
+	}
+
+	// restorecon's failure is returned with its output.
+	fakeTool(t, dir, "restorecon", "echo 'restorecon: Could not set context' >&2\nexit 255\n")
+	if err := labelNew(c, "/x"); err == nil || !strings.Contains(err.Error(), "Could not set context") {
+		t.Fatalf("a failure: %v", err)
+	}
+	// restorecon missing, SELinux enabled: the start error.
+	t.Setenv("PATH", t.TempDir())
+	if err := labelNew(c, "/x"); !resource.CommandMissing(err) {
+		t.Fatalf("restorecon missing: %v", err)
+	}
+}

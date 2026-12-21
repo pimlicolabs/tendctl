@@ -1,0 +1,125 @@
+package resources
+
+import (
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"maps"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// What the JavaScript types share: package names and versions as npm and
+// pnpm take them, and an installed package's package.json and commands.
+
+var (
+	npmName = regexp.MustCompile(`^(@[A-Za-z0-9][A-Za-z0-9._~-]*/)?[A-Za-z0-9][A-Za-z0-9._~-]*$`)
+	semver  = regexp.MustCompile(`^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
+)
+
+// checkNpmName checks an npm package name: validate-npm-package-name's
+// URL-safe characters, without the deprecated !'()* or a leading ".", "_"
+// or "-" (so no flag, path or ".."), an optional @scope/, at most 214
+// bytes, and not a name npm reserves. Callers add their hint.
+func checkNpmName(name string) error {
+	if len(name) > 214 || !npmName.MatchString(name) || name == "node_modules" || name == "favicon.ico" {
+		return fmt.Errorf("name %q must be an npm package name, such as \"typescript\" or \"@vue/cli\"", name)
+	}
+	return nil
+}
+
+// checkSemver checks one exact SemVer 2.0 version. A version that is one
+// but for a leading "v" or "=" gets the hint to drop it.
+func checkSemver(v string) error {
+	if semver.MatchString(v) {
+		return nil
+	}
+	for _, prefix := range []string{"v", "="} {
+		if rest, ok := strings.CutPrefix(v, prefix); ok && semver.MatchString(rest) {
+			return fmt.Errorf("version %q must be one exact version: write it without the %q", v, prefix)
+		}
+	}
+	return fmt.Errorf("version %q must be one exact version, such as \"1.2.3\": not a range or a tag, such as \"^1.2.0\", \"1.2\" or \"latest\"", v)
+}
+
+// pkgJSON is the part of a package.json tend reads.
+type pkgJSON struct {
+	Name    string          `json:"name"`
+	Version string          `json:"version"`
+	Bin     json.RawMessage `json:"bin"`
+}
+
+// readPackageJSON reads <dir>/package.json. A missing file gives an error
+// for which errors.Is(err, fs.ErrNotExist) holds; a dangling link or a
+// file that is not regular is another error, and one that does not parse
+// is "<path>: <error>".
+func readPackageJSON(dir string) (pkgJSON, error) {
+	p := filepath.Join(dir, "package.json")
+	content, exists, err := readText(p)
+	if err != nil {
+		return pkgJSON{}, err
+	}
+	if !exists {
+		return pkgJSON{}, &fs.PathError{Op: "open", Path: p, Err: fs.ErrNotExist}
+	}
+	var pkg pkgJSON
+	if err := json.Unmarshal(content, &pkg); err != nil {
+		return pkgJSON{}, fmt.Errorf("%s: %w", p, err)
+	}
+	return pkg, nil
+}
+
+// packageBins gives a package's commands: command name → target path
+// inside the package, as npm-normalize-package-bin derives them, from
+// which npm and pnpm link them. A string bin is one command named after
+// the package without its scope; an array names each command after its
+// file; in an object, each key's "\" and ":" become "/" and the name is
+// its last element, while "." and ".." and empty names are dropped. A
+// target is made relative to the package and cannot leave it; empty and
+// non-string targets are dropped; of two keys giving one name, the later
+// in sorted order wins. No commands, or another bin: nil. directories.bin
+// is not expanded.
+func packageBins(p pkgJSON) map[string]string {
+	var bins map[string]any
+	var one string
+	var list []any
+	switch {
+	case json.Unmarshal(p.Bin, &one) == nil:
+		if one == "" || p.Name == "" {
+			return nil
+		}
+		bins = map[string]any{p.Name: one}
+	case json.Unmarshal(p.Bin, &list) == nil:
+		bins = map[string]any{}
+		for _, v := range list {
+			if s, ok := v.(string); ok {
+				bins[path.Base(s)] = s
+			}
+		}
+	case json.Unmarshal(p.Bin, &bins) == nil:
+	default:
+		return nil
+	}
+	// Two keys can give one name; JSON objects lose their order here, so
+	// the last key in sorted order wins, whatever the map's order.
+	var out map[string]string
+	for _, key := range slices.Sorted(maps.Keys(bins)) {
+		target, ok := bins[key].(string)
+		name := path.Join("/", path.Base(strings.NewReplacer(`\`, "/", ":", "/").Replace(key)))[1:]
+		if !ok || name == "" {
+			continue
+		}
+		target = path.Join("/", strings.ReplaceAll(target, `\`, "/"))[1:]
+		if target == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[name] = target
+	}
+	return out
+}

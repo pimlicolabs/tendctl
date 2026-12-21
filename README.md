@@ -159,7 +159,12 @@ applies, saving state after every resource. Every command it runs, an
 `exec`'s included, gets systemd's default `PATH`
 (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`) and the C
 locale (`LC_ALL=C`, without `LANGUAGE`), whatever the ssh session and sudo
-pass on, so tools print the same English messages on every host.
+pass on, so tools print the same English messages on every host. Commands
+run as a user, root included (an `exec`'s, a `git_repo`'s, the language
+packages' tools), get a clean environment: exactly `HOME`, `USER`,
+`LOGNAME`, that `PATH` and `LC_ALL=C`, plus the resource's own variables,
+and start in the user's home (`/` when it is missing). Nothing else of the
+ssh session or sudo reaches them, such as `SUDO_USER` or `XDG_*`.
 
 State records whether tend **created** each resource or **adopted** one that
 was already there. Removing a created resource deletes it; removing an adopted

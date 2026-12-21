@@ -58,16 +58,7 @@ var GitConfig = resource.Define[GitConfigSpec, gitConfigObserved, gitConfigData]
 func (gitConfigImpl) ID(s *GitConfigSpec) string { return s.User + ": " + s.Key }
 
 func gitAs(c *resource.Ctx, user string, args ...string) (string, error) {
-	return c.Run(resource.Command{Name: "git", Args: args, User: asUser(user)})
-}
-
-// asUser returns the user to switch to for running a command as name: none
-// when tend already runs as name.
-func asUser(name string) string {
-	if cur, err := currentUser(); err == nil && cur == name {
-		return ""
-	}
-	return name
+	return c.Run(resource.Command{Name: "git", Args: args, User: user})
 }
 
 func (gitConfigImpl) Read(c *resource.Ctx, s *GitConfigSpec) (gitConfigObserved, bool, error) {

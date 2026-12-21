@@ -153,7 +153,7 @@ func (in *installation) command(args ...string) resource.Command {
 	return resource.Command{
 		Name: "flatpak",
 		Args: append([]string{"--user"}, args...),
-		User: asUser(in.acct.Name),
+		User: in.acct.Name,
 		Env:  []string{"XDG_DATA_HOME=" + filepath.Join(in.root.Name(), ".local/share")},
 	}
 }

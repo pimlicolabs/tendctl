@@ -48,6 +48,7 @@ type Ctx struct {
 	// Log reports progress to the person running tend.
 	Log  func(msg string)
 	once map[string]error
+	kept map[string]string
 }
 
 // Once runs fn the first time key is seen in this run and returns its
@@ -62,6 +63,25 @@ func (c *Ctx) Once(key string, fn func() error) error {
 	err := fn()
 	c.once[key] = err
 	return err
+}
+
+// Keep returns the value fn gave for key the first time it succeeded in
+// this run; until then every call runs fn. Unlike Once it keeps no
+// failure, so a later call sees what the run changed meanwhile, such as a
+// tool that an earlier resource of the apply installed.
+func (c *Ctx) Keep(key string, fn func() (string, error)) (string, error) {
+	if v, ok := c.kept[key]; ok {
+		return v, nil
+	}
+	v, err := fn()
+	if err != nil {
+		return v, err
+	}
+	if c.kept == nil {
+		c.kept = map[string]string{}
+	}
+	c.kept[key] = v
+	return v, nil
 }
 
 // Logf reports progress.
