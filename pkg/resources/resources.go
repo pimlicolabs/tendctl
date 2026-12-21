@@ -41,5 +41,6 @@ func Registry() resource.Registry {
 		SwapFile,
 		Firewall,
 		FirewallPort,
+		SELinuxBoolean,
 	)
 }

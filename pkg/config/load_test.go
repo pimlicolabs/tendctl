@@ -343,6 +343,41 @@ file "a" {
 	}
 }
 
+func TestSELinuxBooleanValue(t *testing.T) {
+	boolean := func(value string) string {
+		return write(t, map[string]string{"main.hcl": `
+selinux_boolean "b" {
+  when  = host.selinux != "disabled"
+  name  = "httpd_can_network_connect"
+  value = ` + value + `
+}
+`})
+	}
+	f := *testFacts
+	f.SELinux = "enforcing"
+	for value, want := range map[string]bool{`true`: true, `false`: false, `"true"`: true, `"off" == "on"`: false} {
+		g, errs := load(t, Options{Dirs: []string{boolean(value)}, Facts: &f})
+		if errs != "" {
+			t.Fatalf("value = %s: %s", value, errs)
+		}
+		if got := spec(t, g, "selinux_boolean.b")["value"]; got != want {
+			t.Fatalf("value = %s: %v, want %v", value, got, want)
+		}
+	}
+	for value, want := range map[string]string{`"really-off"`: "value: a bool is required", `"on"`: "value: a bool is required", `1`: "value: bool required, but have number"} {
+		if _, errs := load(t, Options{Dirs: []string{boolean(value)}, Facts: &f}); !strings.Contains(errs, want) {
+			t.Fatalf("value = %s: %q", value, errs)
+		}
+	}
+	if _, errs := load(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": `
+selinux_boolean "b" {
+  name = "httpd_can_network_connect"
+}
+`})}, Facts: &f}); !strings.Contains(errs, `"value" is required`) {
+		t.Fatalf("without value: %q", errs)
+	}
+}
+
 func TestPartialLoadWithoutFacts(t *testing.T) {
 	dir := write(t, map[string]string{"main.hcl": `
 variable "secret" {}

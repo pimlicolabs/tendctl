@@ -17,14 +17,26 @@ import (
 var selinuxFS = "/sys/fs/selinux"
 
 // selinuxEnabled fails with the SELinux-disabled message, naming typeName,
-// when SELinux is disabled: <selinuxFS>/enforce is missing. Permissive
-// passes. The selinux_* types call it first in Read, and in Delete.
+// when SELinux is disabled (selinuxRunning). Permissive passes. The
+// selinux_* types call it first in Read.
 func selinuxEnabled(typeName string) error {
-	_, err := os.Stat(filepath.Join(selinuxFS, "enforce"))
-	if errors.Is(err, fs.ErrNotExist) {
+	running, err := selinuxRunning()
+	if err == nil && !running {
 		return fmt.Errorf("SELinux is disabled on this host: %s needs it enabled; guard it with when = host.selinux != \"disabled\"", typeName)
 	}
 	return err
+}
+
+// selinuxRunning reports whether the kernel runs SELinux, enforcing or
+// permissive: <selinuxFS>/enforce exists. Where it does not, semanage and
+// setsebool -P still work on the policy store, whose values the kernel
+// gets when SELinux runs again.
+func selinuxRunning() (bool, error) {
+	_, err := os.Stat(filepath.Join(selinuxFS, "enforce"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // errSemanageMissing is semanage's absence. Its text is the missing-tool
