@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	udiff "github.com/aymanbagabas/go-udiff"
+	"golang.org/x/sys/unix"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -223,8 +224,8 @@ func dirMeta(path string) (idMeta, error) {
 // and what is under them, are skipped: another resource manages them.
 func treeOwners(c *resource.Ctx, root string) ([]string, error) {
 	uids := map[uint32]bool{}
-	err := walkTree(c, root, func(p string, st *syscall.Stat_t) error {
-		uids[st.Uid] = true
+	err := walkTree(c, root, func(e treeEntry) error {
+		uids[e.stat.Uid] = true
 		return nil
 	})
 	if err != nil {
@@ -238,47 +239,252 @@ func treeOwners(c *resource.Ctx, root string) ([]string, error) {
 	return slices.Compact(names), nil
 }
 
-// ownTree Lchowns to uid:gid every entry of root's tree whose uid differs,
-// root included, links not followed (the link itself is chowned). An entry
-// uid already owns keeps its group. Paths in c.Managed other than root, and
-// what is under them, are skipped, as treeOwners skips them.
+// ownTree gives uid every entry of root's tree that another uid owns, root
+// included, links not followed (the link itself is chowned). Such an
+// entry's group becomes gid when it is its old owner's primary group, as
+// on what root made, and stays otherwise (ownGID): a shared repository
+// keeps its group, so its members keep writing. An entry uid already owns
+// is left as it is. Paths in c.Managed other than root, and what is under
+// them, are skipped, as treeOwners skips them.
+//
+// An entry someone other than its owner may have put where it is, as its
+// directory is another account's or writable by others, goes to uid only
+// when that hands uid nothing its owner kept from them (mayGive): the
+// user who can write a directory in the tree could move a file in, or
+// link one, that root keeps from them. ownTree leaves such an entry as it
+// is, gives uid the rest, and returns an error naming it.
 func ownTree(c *resource.Ctx, root string, uid, gid int) error {
-	return walkTree(c, root, func(p string, st *syscall.Stat_t) error {
-		if int(st.Uid) == uid {
+	return ownTreeExcept(c, root, uid, gid, nil)
+}
+
+// ownTreeExcept is ownTree, leaving the entries at the paths in keep as
+// they are.
+func ownTreeExcept(c *resource.Ctx, root string, uid, gid int, keep map[string]bool) error {
+	primary := map[uint32]int{}
+	groups := accountGroups(uid, gid)
+	var refused []error
+	err := walkTree(c, root, func(e treeEntry) error {
+		if int(e.stat.Uid) == uid || keep[e.path] {
 			return nil
 		}
-		return os.Lchown(p, uid, gid)
+		if why := refuseGive(e, uid, groups); why != "" {
+			refused = append(refused, fmt.Errorf("%s is %s's, and %s: tend does not give it to %s, since whoever may write %s could have moved it there; remove it, or change its owner by hand",
+				e.path, userName(e.stat.Uid), why, userName(uint32(uid)), filepath.Dir(e.path)))
+			return nil
+		}
+		pg, ok := primary[e.stat.Uid]
+		if !ok {
+			pg = primaryGID(e.stat.Uid)
+			primary[e.stat.Uid] = pg
+		}
+		return e.chown(uid, ownGID(e.stat.Gid, pg, gid))
+	})
+	return errors.Join(append([]error{err}, refused...)...)
+}
+
+// refuseGive says why ownTree must not give uid, in groups, the entry e,
+// which another account owns, or "" when it may. An entry only its owner
+// could have put where it is may go: its directory was its owner's, and
+// writable by no one else, before the walk changed it. Any other entry
+// goes only when uid may read it already, by its permission bits, and
+// nothing else reaches it: no device, no file with other hard links. A
+// link may always go: its owner grants nothing. Root may have anything.
+func refuseGive(e treeEntry, uid int, groups []int) string {
+	placedByOwner := e.parent.Uid == e.stat.Uid && e.parent.Mode&0o022 == 0
+	kind := e.stat.Mode & unix.S_IFMT
+	switch {
+	case uid == 0 || placedByOwner || kind == unix.S_IFLNK:
+		return ""
+	case kind == unix.S_IFCHR || kind == unix.S_IFBLK:
+		return "it is a device"
+	case kind == unix.S_IFREG && e.stat.Nlink > 1:
+		return fmt.Sprintf("it has %d hard links", e.stat.Nlink)
+	case !mayRead(e.stat, uid, groups):
+		return userName(uint32(uid)) + " may not read it"
+	}
+	return ""
+}
+
+// mayRead reports whether the account uid, a member of groups, may read
+// an entry with st's owner, group and permission bits: the owner's bits
+// for its owner, the group's for a member, the others' for anyone else.
+func mayRead(st unix.Stat_t, uid int, groups []int) bool {
+	switch {
+	case uid == 0:
+		return true
+	case int(st.Uid) == uid:
+		return st.Mode&0o400 != 0
+	case slices.Contains(groups, int(st.Gid)):
+		return st.Mode&0o040 != 0
+	}
+	return st.Mode&0o004 != 0
+}
+
+// accountGroups is gid and the groups uid's account is a member of, or gid
+// alone when uid has no account.
+func accountGroups(uid, gid int) []int {
+	groups := []int{gid}
+	u, err := user.LookupId(strconv.Itoa(uid))
+	if err != nil {
+		return groups
+	}
+	ids, _ := u.GroupIds()
+	for _, id := range ids {
+		if g, err := strconv.Atoi(id); err == nil {
+			groups = append(groups, g)
+		}
+	}
+	return groups
+}
+
+// ownGID is the group ownTree gives an entry in group old whose owner's
+// primary group is primary (-1 for an owner without an account): gid when
+// the entry's group came with its owner, and -1, which chown reads as
+// "keep the group", otherwise.
+func ownGID(old uint32, primary, gid int) int {
+	if primary >= 0 && int(old) == primary {
+		return gid
+	}
+	return -1
+}
+
+// primaryGID is the primary gid of uid's account, or -1 when uid has none.
+func primaryGID(uid uint32) int {
+	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
+	if err != nil {
+		return -1
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	if err != nil {
+		return -1
+	}
+	return gid
+}
+
+// treeIDs returns the uid and gid of root and of every entry under it, by
+// path, as walkTree visits them, for setTreeIDs to put back.
+func treeIDs(c *resource.Ctx, root string) (map[string][2]uint32, error) {
+	ids := map[string][2]uint32{}
+	err := walkTree(c, root, func(e treeEntry) error {
+		ids[e.path] = [2]uint32{e.stat.Uid, e.stat.Gid}
+		return nil
+	})
+	return ids, err
+}
+
+// setTreeIDs gives every entry of root's tree at a path ids holds the uid
+// and gid it holds for it, where they differ now. Other entries, such as
+// those made since treeIDs, are left as they are.
+func setTreeIDs(c *resource.Ctx, root string, ids map[string][2]uint32) error {
+	return walkTree(c, root, func(e treeEntry) error {
+		want, ok := ids[e.path]
+		if !ok || want == [2]uint32{e.stat.Uid, e.stat.Gid} {
+			return nil
+		}
+		return e.chown(int(want[0]), int(want[1]))
 	})
 }
 
-// walkTree calls visit with root and every entry under it, and its lstat,
-// links not followed. A path in c.Managed other than root is skipped, with
-// what is under it; root is in c.Managed as the caller's own ID. An entry
-// other than root that vanishes during the walk, as a push or a gc can make
-// one vanish, is skipped: the walk's error, or visit's, is fs.ErrNotExist.
-func walkTree(c *resource.Ctx, root string, visit func(p string, st *syscall.Stat_t) error) error {
-	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		gone := func(err error) error {
-			if p != root && errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		if err != nil {
-			return gone(err)
-		}
-		if p != root && c.Managed[p] {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
+// treeEntry is an entry walkTree visits: its path, its lstat, and chown,
+// which changes the owner and group of the entry itself, never what a link
+// leads to, through the directory that holds it.
+type treeEntry struct {
+	path string
+	stat unix.Stat_t
+	// parent is the lstat of the directory that holds the entry, taken
+	// before visit could change it.
+	parent unix.Stat_t
+	chown  func(uid, gid int) error
+}
+
+// walkTree calls visit with root and every entry under it, directories
+// before what they hold, in lexical order. Links are visited, not
+// followed. It goes through descriptors: each directory is opened without
+// following a link, and what it holds is reached through it, so the
+// user who owns the tree, swapping a directory for a link while tend walks
+// it as root, never leads the walk, or visit's chown, outside the tree.
+//
+// A path in c.Managed other than root is skipped, with what is under it;
+// root is in c.Managed as the caller's own ID. An entry other than root
+// that vanishes during the walk, as a push or a gc can make one vanish, is
+// skipped: the walk's error, or visit's, is fs.ErrNotExist. So is a
+// directory that is a link or a file by the time it is opened.
+func walkTree(c *resource.Ctx, root string, visit func(e treeEntry) error) error {
+	dir, err := os.Open(filepath.Dir(root))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	var parent unix.Stat_t
+	if err := unix.Fstat(int(dir.Fd()), &parent); err != nil {
+		return &fs.PathError{Op: "fstat", Path: dir.Name(), Err: err}
+	}
+	return walkEntry(c, int(dir.Fd()), parent, root, true, visit)
+}
+
+// walkEntry visits p, the entry of the directory open as dirfd, whose lstat
+// is parent, named by p's last element, and, when it is a directory,
+// everything under it.
+func walkEntry(c *resource.Ctx, dirfd int, parent unix.Stat_t, p string, isRoot bool, visit func(e treeEntry) error) error {
+	gone := func(err error) error {
+		if !isRoot && errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
-		fi, err := d.Info()
-		if err != nil {
-			return gone(err)
+		return err
+	}
+	name := filepath.Base(p)
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return gone(&fs.PathError{Op: "lstat", Path: p, Err: err})
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return gone(visit(treeEntry{path: p, stat: st, parent: parent, chown: func(uid, gid int) error {
+			if err := unix.Fchownat(dirfd, name, uid, gid, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				return &fs.PathError{Op: "lchown", Path: p, Err: err}
+			}
+			return nil
+		}}))
+	}
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	for err == unix.EINTR {
+		fd, err = unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	}
+	if err != nil {
+		if !isRoot && (err == unix.ELOOP || err == unix.ENOTDIR) {
+			// Replaced by a link or a file since its lstat.
+			return nil
 		}
-		return gone(visit(p, fi.Sys().(*syscall.Stat_t)))
-	})
+		return gone(&fs.PathError{Op: "open", Path: p, Err: err})
+	}
+	d := os.NewFile(uintptr(fd), p)
+	defer d.Close()
+	if err := unix.Fstat(fd, &st); err != nil {
+		return &fs.PathError{Op: "fstat", Path: p, Err: err}
+	}
+	err = gone(visit(treeEntry{path: p, stat: st, parent: parent, chown: func(uid, gid int) error {
+		if err := unix.Fchown(fd, uid, gid); err != nil {
+			return &fs.PathError{Op: "chown", Path: p, Err: err}
+		}
+		return nil
+	}}))
+	if err != nil {
+		return err
+	}
+	names, err := d.Readdirnames(-1)
+	if err != nil {
+		return gone(err)
+	}
+	slices.Sort(names)
+	for _, n := range names {
+		q := filepath.Join(p, n)
+		if c.Managed[q] {
+			continue
+		}
+		if err := walkEntry(c, fd, st, q, false, visit); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // applyMeta sets ownership, then permissions (chown clears setuid bits). A

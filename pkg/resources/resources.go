@@ -28,6 +28,7 @@ func Registry() resource.Registry {
 		KnownHost,
 		GitConfig,
 		GitRepo,
+		GitBareRepo,
 		Exec,
 		SystemdService,
 		CronJob,

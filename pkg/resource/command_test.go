@@ -3,7 +3,9 @@ package resource
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"os/user"
 	"testing"
 )
 
@@ -127,5 +129,35 @@ func TestOutput(t *testing.T) {
 	_, err = c.Output(Command{Name: "true", User: "tend-no-such-user"})
 	if !UserMissing(err) {
 		t.Errorf("unknown user: %v is not UserMissing", err)
+	}
+}
+
+// TestRunAsWithoutHome: a user whose home is not a directory, as a system
+// account's /nonexistent, runs commands from /.
+func TestRunAsWithoutHome(t *testing.T) {
+	cur, err := user.Current()
+	if err != nil {
+		t.Skip(err)
+	}
+	p := exec.Command("true")
+	if err := runAs(p, cur.Username); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(cur.HomeDir); err == nil && fi.IsDir() && p.Dir != cur.HomeDir {
+		t.Errorf("dir %q, want the home %q", p.Dir, cur.HomeDir)
+	}
+	nobody, err := user.Lookup("nobody")
+	if err != nil {
+		t.Skip(err)
+	}
+	if fi, err := os.Stat(nobody.HomeDir); err == nil && fi.IsDir() {
+		t.Skipf("nobody's home %s exists", nobody.HomeDir)
+	}
+	p = exec.Command("true")
+	if err := runAs(p, "nobody"); err != nil {
+		t.Fatal(err)
+	}
+	if p.Dir != "/" {
+		t.Errorf("dir %q, want /", p.Dir)
 	}
 }

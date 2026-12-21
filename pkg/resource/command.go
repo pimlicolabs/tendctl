@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"os/exec"
 	"os/user"
 	"strconv"
@@ -19,8 +20,9 @@ type Command struct {
 	// Env is added to the environment.
 	Env   []string
 	Stdin string
-	// User runs the command as that user, in their home directory, with
-	// HOME, USER and LOGNAME set. Empty runs it as tend's own user.
+	// User runs the command as that user, in their home directory ("/" when
+	// it is not a directory), with HOME, USER and LOGNAME set. Empty runs it
+	// as tend's own user.
 	User string
 }
 
@@ -138,7 +140,12 @@ func runAs(p *exec.Cmd, name string) error {
 	p.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{
 		Uid: uint32(uid), Gid: uint32(gid), Groups: groups,
 	}}
-	p.Dir = u.HomeDir
+	// A system account's home often does not exist (/nonexistent): the
+	// command must not fail to start for that.
+	p.Dir = "/"
+	if fi, err := os.Stat(u.HomeDir); err == nil && fi.IsDir() {
+		p.Dir = u.HomeDir
+	}
 	p.Env = append(p.Env, "HOME="+u.HomeDir, "USER="+u.Username, "LOGNAME="+u.Username)
 	return nil
 }
