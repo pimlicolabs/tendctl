@@ -369,14 +369,23 @@ func (h *host) policyModule(name, cil string) {
 }
 
 // daemon starts a service a test needs: systemctl enable --now unit on a
-// host booted with systemd, as a fixture undone with systemctl disable
-// --now unit; elsewhere (a container, which runs no init), cmd in the
-// background. A container needs no undo: it goes with the test. It does not
-// wait for the daemon to be ready: callers wait for what they use.
+// host booted with systemd, as a fixture whose undo puts back whether the
+// unit was enabled and whether it ran (packages such as Debian's
+// supervisor and cron leave theirs both); elsewhere (a container, which
+// runs no init), cmd in the background. A container needs no undo: it goes
+// with the test. It does not wait for the daemon to be ready: callers wait
+// for what they use.
 func (h *host) daemon(unit, cmd string) {
 	h.t.Helper()
 	if h.root("test -d /run/systemd/system").Run() == nil {
-		h.fixture("systemctl enable --now "+unit, "systemctl disable --now "+unit)
+		var undo []string
+		if h.root("systemctl -q is-enabled "+unit).Run() != nil {
+			undo = append(undo, "systemctl disable "+unit)
+		}
+		if h.root("systemctl -q is-active "+unit).Run() != nil {
+			undo = append(undo, "systemctl stop "+unit)
+		}
+		h.fixture("systemctl enable --now "+unit, strings.Join(undo, " && "))
 		return
 	}
 	// The daemon holds none of sh's output, so sh returns at once, and

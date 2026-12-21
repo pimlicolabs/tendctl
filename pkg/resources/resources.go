@@ -32,6 +32,7 @@ func Registry() resource.Registry {
 		SystemdService,
 		CronJob,
 		CronEnv,
+		SupervisorProgram,
 		Hostname,
 		HostsEntry,
 		Timezone,
