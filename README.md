@@ -77,7 +77,7 @@ directory "data" {
   `snap_package`, `flatpak_remote`, `flatpak_package`, `group`, `user`,
   `authorized_key`, `known_host`, `git_config`, `git_repo`, `exec`,
   `systemd_service`, `hostname`, `hosts_entry`, `timezone`, `locale`,
-  `system_locale`, `sysctl`.
+  `system_locale`, `sysctl`, `kernel_module`.
   `tend schema` prints every type and attribute as JSON. A `user` takes the
   `group` of its name as its primary group: when the config has both, the
   user must refer to the group (`name = group.app.name`) or list it in
@@ -86,7 +86,9 @@ directory "data" {
   fight: each apply undoes the other, and every plan shows the change. So
   do a `file` or `symlink` and a type that writes the same path:
   - `timezone`: /etc/localtime and /etc/timezone;
-  - `sysctl`: its drop-in, /etc/sysctl.d/tend-<key>.conf.
+  - `sysctl`: its drop-in, /etc/sysctl.d/tend-<key>.conf;
+  - `kernel_module`: /etc/modules-load.d/tend-<name>.conf and
+    /etc/modprobe.d/tend-<name>.conf.
 
 ### Mirroring a directory
 

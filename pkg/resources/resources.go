@@ -36,5 +36,6 @@ func Registry() resource.Registry {
 		Locale,
 		SystemLocale,
 		Sysctl,
+		KernelModule,
 	)
 }

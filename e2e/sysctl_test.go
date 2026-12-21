@@ -694,22 +694,24 @@ func TestSysctlSurvivesReboot(t *testing.T) {
 		if h.root("test -d /sys/module/br_netfilter").Run() == nil {
 			t.Skip("br_netfilter is loaded already")
 		}
+		// EL has no /etc/modules-load.d, and kernel_module leaves the one
+		// it makes.
+		kmDir(h, kmLoadDir)
+		// Removal unloads br_netfilter alone; the modules modprobe loaded
+		// for it go afterwards.
+		var deps []string
+		for _, m := range kmModules(h, "br_netfilter")[1:] {
+			if !kmLive(h, m) {
+				deps = append(deps, m)
+			}
+		}
+		if len(deps) > 0 {
+			h.fixture("true", "for m in "+strings.Join(deps, " ")+"; do if [ -e /sys/module/$m/initstate ]; then rmmod $m || exit 1; fi; done")
+		}
 		swappiness, ports := live(h, "vm/swappiness"), live(h, "net/ipv4/ip_local_port_range")
 		g := h.graph(`
-directory "modules" {
-  path = "/etc/modules-load.d"
-}
-
-file "br_netfilter" {
-  path       = "/etc/modules-load.d/tend-e2e-br_netfilter.conf"
-  content    = "br_netfilter\n"
-  depends_on = [directory.modules]
-}
-
-exec "br_netfilter" {
-  command = "modprobe br_netfilter"
-  unless  = "test -d /sys/module/br_netfilter"
-  undo    = "modprobe -r br_netfilter"
+kernel_module "br_netfilter" {
+  name = "br_netfilter"
 }
 
 sysctl "swappiness" {
@@ -725,7 +727,7 @@ sysctl "ports" {
 sysctl "bridge" {
   key        = "net.bridge.bridge-nf-call-iptables"
   value      = "0"
-  depends_on = [exec.br_netfilter, file.br_netfilter]
+  depends_on = [kernel_module.br_netfilter]
 }`)
 		h.apply(g)
 
