@@ -17,6 +17,7 @@ func Registry() resource.Registry {
 		AptRepository,
 		AptPackage,
 		DnfPackage,
+		DnfRepository,
 		Group,
 		User,
 		AuthorizedKey,

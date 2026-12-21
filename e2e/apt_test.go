@@ -40,7 +40,7 @@ func TestAptRepositoryNeedsDebian(t *testing.T) {
 		planFails(t, h, `
 apt_repository "github_cli" {
   name  = "github-cli"
-  uri   = "https://cli.github.com/packages"
+  url   = "https://cli.github.com/packages"
   suite = "stable"
   key   = file("github-cli.asc")
 }`, []string{"apt_repository works only on the debian family, and this host is ", `guard it with when = host.os.family == "debian"`}, "github-cli.asc", string(key))

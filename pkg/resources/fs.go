@@ -682,14 +682,26 @@ func moveToBackup(c *resource.Ctx, key, path string) (string, error) {
 	return dst, nil
 }
 
-// copyToBackup copies the regular file at path to backupPath(c, key, path),
-// with its permissions, ownership, xattrs and SELinux label.
+// copyToBackup copies what is at path to backupPath(c, key, path), as it
+// is: a regular file with its permissions, ownership, mtime, xattrs and
+// SELinux label, or a symlink, not the file it points to. A whole-file type
+// manages the path itself, so restoreBackup puts back a link it replaced.
 func copyToBackup(c *resource.Ctx, key, path string) (string, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("back up %s: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
+		return "", fmt.Errorf("back up %s: not a regular file or a symlink", path)
+	}
 	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
 		return "", err
 	}
 	dst := backupPath(c, key, path)
-	if err := copyFile(path, dst); err != nil {
+	if err := removeTree(dst); err != nil {
+		return "", err
+	}
+	if err := copyTree(path, dst); err != nil {
 		return "", fmt.Errorf("back up %s: %w", path, err)
 	}
 	return dst, nil

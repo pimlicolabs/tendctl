@@ -15,7 +15,7 @@ import (
 // AptRepositorySpec is a third-party apt repository with its signing key.
 type AptRepositorySpec struct {
 	Name       string   `hcl:"name" json:"name" doc:"Names the files: /etc/apt/sources.list.d/<name>.sources and /etc/apt/keyrings/<name>.asc."`
-	URI        string   `hcl:"uri" json:"uri" doc:"Repository URL."`
+	URL        string   `hcl:"url" json:"url" doc:"Repository URL."`
 	Suite      string   `hcl:"suite" json:"suite" doc:"Suite, such as host.os.codename or \"stable\"."`
 	Components []string `hcl:"components,optional" json:"components" doc:"Components. Default [\"main\"]."`
 	Key        string   `hcl:"key" json:"key" doc:"The ASCII-armored signing key. Keep it in the config, with file(), so it is pinned and reviewed."`
@@ -25,8 +25,8 @@ func (s *AptRepositorySpec) Normalize() error {
 	if s.Name == "" || strings.ContainsAny(s.Name, "/ .") {
 		return fmt.Errorf("name %q must be a plain name, such as \"docker\"", s.Name)
 	}
-	if !strings.Contains(s.URI, "://") {
-		return fmt.Errorf("uri %q must be a URL", s.URI)
+	if !strings.Contains(s.URL, "://") {
+		return fmt.Errorf("url %q must be a URL", s.URL)
 	}
 	if s.Suite == "" {
 		return errors.New("suite must not be empty")
@@ -50,7 +50,7 @@ func (s *AptRepositorySpec) sourcesPath() string {
 // does not look for packages of foreign architectures the repository lacks.
 func (s *AptRepositorySpec) sources() string {
 	return fmt.Sprintf("Types: deb\nURIs: %s\nSuites: %s\nComponents: %s\nArchitectures: %s\nSigned-By: %s\n",
-		s.URI, s.Suite, strings.Join(s.Components, " "), runtime.GOARCH, s.keyPath())
+		s.URL, s.Suite, strings.Join(s.Components, " "), runtime.GOARCH, s.keyPath())
 }
 
 func (s *AptRepositorySpec) files() map[string]string {

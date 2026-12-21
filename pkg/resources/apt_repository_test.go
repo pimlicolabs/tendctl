@@ -20,7 +20,7 @@ func TestAptRepositoryNormalize(t *testing.T) {
 	}
 	binary := pgpBinary(t, gh)
 	spec := func(key string) *AptRepositorySpec {
-		return &AptRepositorySpec{Name: "github-cli", URI: "https://cli.github.com/packages", Suite: "stable", Key: key}
+		return &AptRepositorySpec{Name: "github-cli", URL: "https://cli.github.com/packages", Suite: "stable", Key: key}
 	}
 	if err := spec(gh).Normalize(); err != nil {
 		t.Fatalf("github-cli.asc: %v", err)
