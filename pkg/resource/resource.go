@@ -38,11 +38,13 @@ type Ctx struct {
 	// config hold: their resource left it, or now has another path. Their
 	// removal deletes them, so they keep no directory above them in place.
 	Leaving map[string]bool
-	// Declared holds "<type> <id>" for every resource in the config. A
-	// removal that would take along what one of them manages leaves it in
-	// place, as a user's removal keeps the group of its name that a group
-	// resource manages.
-	Declared map[string]bool
+	// Declared maps "<type> <id>" of every resource in the config to its
+	// decoded spec (a *S of its type). A removal that would take along
+	// what one of them keeps leaves it in place, as a user's removal keeps
+	// the group of its name that a group resource manages; the spec tells
+	// a resource that keeps its object from one that wants it gone
+	// (absent).
+	Declared map[string]any
 	// Log reports progress to the person running tend.
 	Log  func(msg string)
 	once map[string]error

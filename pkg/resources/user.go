@@ -586,7 +586,7 @@ func (userImpl) Delete(c *resource.Ctx, s *UserSpec, own state.Ownership, d user
 // while a group resource manages it, such as one that took over the group
 // useradd made.
 func deleteUser(c *resource.Ctx, name string, d userData) error {
-	return userdel(c, name, d.KeptGroup || c.Declared["group "+name])
+	return userdel(c, name, d.KeptGroup || c.Declared["group "+name] != nil)
 }
 
 // restoreUser puts back the attributes of an adopted user that the last

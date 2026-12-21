@@ -158,7 +158,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// Decode everything first: directories that purge need every managed
 	// path before they are read.
 	items := make([]*item, 0, len(ordered))
-	c.Managed, c.Secret, c.Declared = map[string]bool{}, map[string]bool{}, map[string]bool{}
+	c.Managed, c.Secret, c.Declared = map[string]bool{}, map[string]bool{}, map[string]any{}
 	// ids maps "<type> <id>" to the address that manages it: two resources
 	// with one identity would rewrite each other on every apply.
 	ids := map[string]string{}
@@ -177,7 +177,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			return nil, fmt.Errorf("%s and %s both manage %s %q: keep one", prev, r.Address(), r.Type, it.id)
 		}
 		ids[key] = r.Address()
-		c.Declared[key] = true
+		c.Declared[key] = spec
 		if t.ClaimsPath {
 			c.Managed[it.id] = true
 		}

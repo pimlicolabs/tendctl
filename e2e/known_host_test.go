@@ -97,7 +97,7 @@ func TestKnownHostClientInTheSameApply(t *testing.T) {
 known_host "git" {
   hosts      = ["git.tend.test"]
   keys       = ["` + khEd + `"]
-  depends_on = [apt_package.client, exec.client]
+  depends_on = [apt_package.client, dnf_package.client]
 }`
 		// Without the client, the apply fails and leaves nothing.
 		if !h.exists("/etc/ssh") {
@@ -116,17 +116,15 @@ known_host "git" {
 		}
 
 		// The package of each family in depends_on: the other family's adds
-		// nothing. dnf_package arrives later; exec stands in for it.
+		// nothing.
 		g := h.graph(`
 apt_package "client" {
   when = host.os.family == "debian"
   name = "openssh-client"
 }
-exec "client" {
-  when         = host.os.family == "rhel"
-  command      = "dnf -y install openssh-clients"
-  creates      = "/etc/ssh/ssh_config"
-  irreversible = true
+dnf_package "client" {
+  when = host.os.family == "rhel"
+  name = "openssh-clients"
 }` + pin)
 		h.apply(g)
 		if got := khFound(h, khFile, "git.tend.test"); got != "git.tend.test "+khEd+"\n" {

@@ -1722,29 +1722,35 @@ func TestNeedsComeFirst(t *testing.T) {
 	}
 }
 
-// kvDeclared logs what each Delete sees in c.Declared.
+// kvDeclared logs what each Delete sees in c.Declared: each key, with the
+// value of its spec.
 type kvDeclared struct {
 	kvImpl
 	seen *[]string
 }
 
 func (k kvDeclared) Delete(c *resource.Ctx, s *kvSpec, own state.Ownership, d kvData) error {
-	*k.seen = append(*k.seen, s.Key+": "+strings.Join(slices.Sorted(maps.Keys(c.Declared)), ", "))
+	var declared []string
+	for _, key := range slices.Sorted(maps.Keys(c.Declared)) {
+		declared = append(declared, key+"="+c.Declared[key].(*kvSpec).Value)
+	}
+	*k.seen = append(*k.seen, s.Key+": "+strings.Join(declared, ", "))
 	return k.kvImpl.Delete(c, s, own, d)
 }
 
 // TestDeleteSeesDeclared: a removal knows every resource the config keeps,
-// as a user's removal keeps the group of its name that a group resource
-// manages; the resources leaving it, or replaced, are not among them.
+// with its spec, as a user's removal keeps the group of its name that a
+// group resource manages; the resources leaving it, or replaced, are not
+// among them.
 func TestDeleteSeesDeclared(t *testing.T) {
 	f := newFixture(t)
 	var seen []string
 	f.use(false, kvDeclared{f.kv(), &seen})
 	f.apply(res(t, "a", "k1", "v"), res(t, "b", "k2", "v"))
-	if p := f.apply(res(t, "b", "k3", "v"), res(t, "c", "k4", "v")); actions(p) != "kv.a:delete kv.b:replace kv.c:create" {
+	if p := f.apply(res(t, "b", "k3", "w"), res(t, "c", "k4", "x")); actions(p) != "kv.a:delete kv.b:replace kv.c:create" {
 		t.Fatalf("got %s", actions(p))
 	}
-	want := []string{"k1: kv k3, kv k4", "k2: kv k3, kv k4"}
+	want := []string{"k1: kv k3=w, kv k4=x", "k2: kv k3=w, kv k4=x"}
 	if slices.Sort(seen); !slices.Equal(seen, want) {
 		t.Fatalf("Delete saw %q, want %q", seen, want)
 	}
