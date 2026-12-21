@@ -297,8 +297,12 @@ func TestSnapPackageAdoptedIsRestored(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		h.snapd()
 		snapForget(h, "hello-world", "certbot")
-		h.fixture(snapRetry("snap install --channel=latest/candidate hello-world")+" && "+snapRetry("snap refresh --hold hello-world")+" && "+snapRetry("snap install --classic certbot"),
-			"snap remove --purge hello-world certbot >/dev/null")
+		// One snap per removal: snapd removing two in one change unmounts
+		// one while it lists mount units for the other, and systemd 239
+		// (EL8) refuses that listing with "Access denied".
+		h.fixture(snapRetry("snap install --channel=latest/candidate hello-world")+" && "+snapRetry("snap refresh --hold hello-world"),
+			"snap remove --purge hello-world >/dev/null")
+		h.fixture(snapRetry("snap install --classic certbot"), "snap remove --purge certbot >/dev/null")
 		cfg := func(options string) *graph.Graph {
 			return h.graph(`
 snap_package "hello" {
