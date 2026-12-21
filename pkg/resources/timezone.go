@@ -290,10 +290,9 @@ func writeZone(s *TimezoneSpec, cur timezoneObserved) (wrote bool, err error) {
 	return wrote, nil
 }
 
-// stopTimedated stops a running systemd-timedated, which caches the zone:
-// the next timedatectl or D-Bus call starts it again, and it reads the new
-// one. A stop rather than a restart, which a few applies in a row run into
-// systemd's start limit with. Where it is not running, systemd is not
+// stopTimedated stops a running systemd-timedated, which caches the zone,
+// with stopRunning: the next timedatectl or D-Bus call starts it again,
+// and it reads the new one. Where it is not running, systemd is not
 // (containers), or EL8's timedatex, which reads the files at every call,
 // masks it, nothing is done.
 //
@@ -306,10 +305,7 @@ func stopTimedated(c *resource.Ctx) {
 	if !systemdBooted() {
 		return
 	}
-	if _, err := c.Exec("systemctl", "is-active", "--quiet", "systemd-timedated.service"); err != nil {
-		return
-	}
-	if _, err := c.Exec("systemctl", "stop", "systemd-timedated.service"); err != nil {
+	if err := stopRunning(c, "systemd-timedated.service"); err != nil {
 		c.Logf("timedatectl shows the old zone until systemd-timedated exits, 30 s after its last request: %v", err)
 	}
 }

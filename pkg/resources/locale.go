@@ -743,7 +743,7 @@ func announceLang(c *resource.Ctx, path, lang string) error {
 		if _, err := c.Exec("systemctl", "set-environment", "LANG="+lang); err != nil {
 			return err
 		}
-		if err := stopLocaled(c); err != nil {
+		if err := stopRunning(c, "systemd-localed.service"); err != nil {
 			return err
 		}
 	}
@@ -798,22 +798,7 @@ func restoreLang(c *resource.Ctx, path string, d systemLocaleData) error {
 	if _, err := c.Exec("systemctl", "unset-environment", "LANG"); err != nil {
 		return err
 	}
-	return stopLocaled(c)
-}
-
-// stopLocaled stops a running systemd-localed, which caches the LANG file:
-// the next localectl or D-Bus call starts it again, and it reads the file.
-// A stop, not a restart: restarts count against systemd's start limit (5
-// in 10 s), which a few changes in a row reach, and a restarted localed
-// runs on for its idle timeout, so the next change restarts it again; and
-// before systemd 255 try-restart fails on a masked unit, while stop works
-// on one. Where localed is not running, nothing is done.
-func stopLocaled(c *resource.Ctx) error {
-	if _, err := c.Exec("systemctl", "is-active", "--quiet", "systemd-localed.service"); err != nil {
-		return nil
-	}
-	_, err := c.Exec("systemctl", "stop", "systemd-localed.service")
-	return err
+	return stopRunning(c, "systemd-localed.service")
 }
 
 // isLangLine reports whether a line, less its leading blanks, sets LANG.

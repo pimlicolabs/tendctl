@@ -304,3 +304,19 @@ func daemonReload(c *resource.Ctx) error {
 	_, err := c.Exec("systemctl", "daemon-reload")
 	return err
 }
+
+// stopRunning stops unit when it runs, and does nothing otherwise. It makes
+// a daemon that caches a file tend wrote read it again: the next request,
+// a command or a D-Bus call, starts it, and it reads the file then. A
+// stop, not a restart: restarts count against systemd's start limit (5 in
+// 10 s), which a few changes in a row reach, and a restarted daemon runs
+// on for its idle timeout, so the next change restarts it again; and
+// before systemd 255 try-restart fails on a masked unit, while stop works
+// on one. Callers check systemdBooted first.
+func stopRunning(c *resource.Ctx, unit string) error {
+	if _, err := c.Exec("systemctl", "is-active", "--quiet", unit); err != nil {
+		return nil
+	}
+	_, err := c.Exec("systemctl", "stop", unit)
+	return err
+}

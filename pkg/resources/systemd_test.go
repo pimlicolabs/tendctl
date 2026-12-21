@@ -86,3 +86,50 @@ func TestDaemonReload(t *testing.T) {
 		}
 	})
 }
+
+func TestStopRunning(t *testing.T) {
+	c := &resource.Ctx{Context: context.Background()}
+	// The fake systemctl answers is-active from a file, as the unit's state.
+	setup := func(t *testing.T, active bool, stop string) (args string) {
+		dir := t.TempDir()
+		onPath(t, dir)
+		state := filepath.Join(dir, "active")
+		if active {
+			if err := os.WriteFile(state, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return fakeTool(t, dir, "systemctl", `case "$1" in is-active) test -e `+state+`;; stop) `+stop+`;; esac
+`)
+	}
+
+	t.Run("a running unit is stopped", func(t *testing.T) {
+		args := setup(t, true, "true")
+		if err := stopRunning(c, "systemd-localed.service"); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"is-active --quiet systemd-localed.service", "stop systemd-localed.service"}
+		if got := readLines(t, args); !reflect.DeepEqual(got, want) {
+			t.Fatalf("systemctl ran with %q", got)
+		}
+	})
+
+	t.Run("an inactive unit is left alone", func(t *testing.T) {
+		args := setup(t, false, "exit 1")
+		if err := stopRunning(c, "systemd-localed.service"); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"is-active --quiet systemd-localed.service"}
+		if got := readLines(t, args); !reflect.DeepEqual(got, want) {
+			t.Fatalf("systemctl ran with %q", got)
+		}
+	})
+
+	t.Run("a failed stop is an error", func(t *testing.T) {
+		setup(t, true, "echo 'Failed to stop systemd-localed.service: Access denied' >&2; exit 1")
+		err := stopRunning(c, "systemd-localed.service")
+		if err == nil || !strings.Contains(err.Error(), "Access denied") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
