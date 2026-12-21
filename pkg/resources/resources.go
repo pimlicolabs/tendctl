@@ -32,5 +32,6 @@ func Registry() resource.Registry {
 		SystemdService,
 		Hostname,
 		HostsEntry,
+		Timezone,
 	)
 }

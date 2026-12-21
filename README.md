@@ -76,12 +76,13 @@ directory "data" {
   `apt_package`, `debconf`, `dnf_package`, `dnf_repository`,
   `snap_package`, `flatpak_remote`, `flatpak_package`, `group`, `user`,
   `authorized_key`, `known_host`, `git_config`, `git_repo`, `exec`,
-  `systemd_service`, `hostname`, `hosts_entry`.
+  `systemd_service`, `hostname`, `hosts_entry`, `timezone`.
   `tend schema` prints every type and attribute as JSON. A `file` and a
   `file_line`, `file_block` or `file_replace` on one path fight: each apply
-  undoes the other, and every plan shows the change. A `user` takes the
-  `group` of its name as its primary group: when the config has both, the
-  user must refer to the group (`name = group.app.name`) or list it in
+  undoes the other, and every plan shows the change. So do a `timezone` and
+  a `file` or `symlink` at /etc/localtime or /etc/timezone. A `user` takes
+  the `group` of its name as its primary group: when the config has both,
+  the user must refer to the group (`name = group.app.name`) or list it in
   `depends_on`, or the plan fails. Removing the user then keeps the group.
 
 ### Mirroring a directory
