@@ -33,5 +33,7 @@ func Registry() resource.Registry {
 		Hostname,
 		HostsEntry,
 		Timezone,
+		Locale,
+		SystemLocale,
 	)
 }
