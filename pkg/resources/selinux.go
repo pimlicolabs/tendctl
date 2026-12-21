@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 
@@ -54,6 +55,10 @@ func semanage(c *resource.Ctx, args ...string) (string, error) {
 	}
 	return out, err
 }
+
+// selinuxTypeName is an SELinux type as policies declare it, a CIL block's
+// "blk.file_t" included.
+var selinuxTypeName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 
 // selinuxConfigPath is SELinux's configuration, which names the policy.
 const selinuxConfigPath = "/etc/selinux/config"

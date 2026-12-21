@@ -43,5 +43,6 @@ func Registry() resource.Registry {
 		FirewallPort,
 		SELinuxBoolean,
 		SELinuxFileContext,
+		SELinuxPort,
 	)
 }

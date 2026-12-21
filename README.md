@@ -78,7 +78,8 @@ directory "data" {
   `authorized_key`, `known_host`, `git_config`, `git_repo`, `exec`,
   `systemd_service`, `hostname`, `hosts_entry`, `timezone`, `locale`,
   `system_locale`, `sysctl`, `kernel_module`, `mount`, `swap_file`,
-  `firewall`, `firewall_port`, `selinux_boolean`, `selinux_file_context`.
+  `firewall`, `firewall_port`, `selinux_boolean`, `selinux_file_context`,
+  `selinux_port`.
   `tend schema` prints every type and attribute as JSON. A `user` takes the
   `group` of its name as its primary group: when the config has both, the
   user must refer to the group (`name = group.app.name`) or list it in

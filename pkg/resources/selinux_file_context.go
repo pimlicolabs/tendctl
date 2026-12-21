@@ -28,10 +28,6 @@ type SELinuxFileContextSpec struct {
 // selinuxNone is semanage's type for paths relabeling leaves alone.
 const selinuxNone = "<<none>>"
 
-// selinuxTypeName is an SELinux type as policies declare it, a CIL block's
-// "blk.file_t" included.
-var selinuxTypeName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
-
 func (s *SELinuxFileContextSpec) Normalize() error {
 	switch {
 	case !strings.HasPrefix(s.Path, "/"):
