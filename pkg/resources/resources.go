@@ -30,6 +30,8 @@ func Registry() resource.Registry {
 		GitRepo,
 		Exec,
 		SystemdService,
+		CronJob,
+		CronEnv,
 		Hostname,
 		HostsEntry,
 		Timezone,
