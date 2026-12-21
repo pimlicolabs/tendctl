@@ -288,6 +288,61 @@ systemd_service "s" {
 	}
 }
 
+// TestHostSELinux: configs guard SELinux resources with host.selinux,
+// which is known from facts and type-checks without them.
+func TestHostSELinux(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": `
+file "label" {
+  when    = host.selinux != "disabled"
+  path    = "/etc/tend-selinux"
+  content = host.selinux
+}
+file "always" {
+  path    = "/etc/tend-always"
+  content = ""
+}
+`})
+	for _, tc := range []struct{ selinux, want string }{
+		{"disabled", "file.always"},
+		{"enforcing", "file.label file.always"},
+		{"permissive", "file.label file.always"},
+	} {
+		t.Run(tc.selinux, func(t *testing.T) {
+			f := *testFacts
+			f.SELinux = tc.selinux
+			g, errs := load(t, Options{Dirs: []string{dir}, Facts: &f})
+			if errs != "" {
+				t.Fatal(errs)
+			}
+			var addrs []string
+			for _, r := range g.Resources {
+				addrs = append(addrs, r.Address())
+			}
+			if got := strings.Join(addrs, " "); got != tc.want {
+				t.Fatalf("resources: %s, want %s", got, tc.want)
+			}
+			if tc.selinux != "disabled" {
+				if got := spec(t, g, "file.label")["content"]; got != tc.selinux {
+					t.Fatalf("content = %v", got)
+				}
+			}
+		})
+	}
+	if _, errs := load(t, Options{Dirs: []string{dir}}); errs != "" {
+		t.Fatalf("partial load: %s", errs)
+	}
+	bad := write(t, map[string]string{"main.hcl": `
+file "a" {
+  when    = host.selinux.mode == "enforcing"
+  path    = "/etc/a"
+  content = ""
+}
+`})
+	if _, errs := load(t, Options{Dirs: []string{bad}}); !strings.Contains(errs, "primitive-typed value (string)") {
+		t.Fatalf("host.selinux is not a string: %q", errs)
+	}
+}
+
 func TestPartialLoadWithoutFacts(t *testing.T) {
 	dir := write(t, map[string]string{"main.hcl": `
 variable "secret" {}

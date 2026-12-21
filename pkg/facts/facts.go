@@ -3,7 +3,9 @@ package facts
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/user"
@@ -33,6 +35,9 @@ type Facts struct {
 	// Interfaces holds the addresses of each network interface that has
 	// any, by name: host.interfaces["tailscale0"].ipv4[0].
 	Interfaces map[string]Interface `json:"interfaces"`
+	// SELinux is the running kernel's SELinux state: "enforcing",
+	// "permissive" or "disabled", from /sys/fs/selinux/enforce (1, 0, missing).
+	SELinux string `json:"selinux"`
 }
 
 // Interface is a network interface's addresses, without prefix lengths.
@@ -60,7 +65,30 @@ func Gather() (Facts, error) {
 	if f.Interfaces, err = interfaces(); err != nil {
 		return f, err
 	}
+	if f.SELinux, err = readSELinux("/sys/fs/selinux/enforce"); err != nil {
+		return f, err
+	}
 	return f, nil
+}
+
+// readSELinux reads SELinux's state from its enforce file: "1" is
+// enforcing, "0" permissive, and no file (no selinuxfs, as with SELinux
+// disabled or another LSM) disabled.
+func readSELinux(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "disabled", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("selinux: %w", err)
+	}
+	switch strings.TrimSpace(string(b)) {
+	case "1":
+		return "enforcing", nil
+	case "0":
+		return "permissive", nil
+	}
+	return "", fmt.Errorf("selinux: unexpected %q in %s", b, path)
 }
 
 func interfaces() (map[string]Interface, error) {

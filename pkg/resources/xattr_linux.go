@@ -207,6 +207,30 @@ func copyXattrs(src, dst string) error {
 	return nil
 }
 
+// labelXattr is the extended attribute that holds the SELinux label. Unit
+// tests, which cannot set it, use a user attribute in its place.
+var labelXattr = "security.selinux"
+
+// copyLinkLabel gives the link dst the SELinux label of src, not
+// following either: the label of src's own inode, a link's or a file's.
+// Nothing is copied when src is missing, has no label, or the filesystem
+// has none.
+func copyLinkLabel(src, dst string) error {
+	label, err := xattrBuf(func(b []byte) (int, error) { return unix.Lgetxattr(src, labelXattr, b) })
+	switch {
+	case errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENODATA) || unsupported(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("read the SELinux label of %s: %w", src, err)
+	case len(label) == 0:
+		return nil
+	}
+	if err := unix.Lsetxattr(dst, labelXattr, label, 0); err != nil {
+		return fmt.Errorf("set the SELinux label of %s: %w", dst, err)
+	}
+	return nil
+}
+
 // linkModTime sets the modification time of the symlink at path itself,
 // leaving its access time.
 func linkModTime(path string, mtime time.Time) error {

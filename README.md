@@ -50,7 +50,9 @@ directory "data" {
   lists them, including network interfaces) and `<type>.<name>.<attribute>`; a
   reference also orders the two resources. `host.os.family` is `"debian"` or
   `"rhel"` (Fedora, RHEL and its rebuilds), for `when` on resources that only
-  one family has.
+  one family has. `host.selinux` is `"enforcing"`, `"permissive"` or
+  `"disabled"`, for `when = host.selinux != "disabled"` on resources that need
+  SELinux.
 - `variable` blocks take values from `--var name=value` or the environment
   (`TEND_VAR_<name>`); one without a default is required. `locals` blocks name
   shared values.
