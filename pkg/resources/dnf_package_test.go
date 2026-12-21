@@ -351,7 +351,8 @@ func TestUndoSteps(t *testing.T) {
 // a package database in dir/db: a file per installed package, named after
 // it, holding its install reason. Every package is version 1.0-1, noarch.
 // dir/provides/<capability> lists the packages providing a capability, and
-// dir/needs/<package> the NEVRA of an installed package that needs it. dnf
+// dir/needs/<package> (a name or NEVRA, as rpm -e is given it) the NEVRA of
+// an installed package that needs it. dnf
 // install of an argument installs the package named in dir/takes/<argument>,
 // else the first provider of it as a capability, else the package of that
 // name, and writes the transaction, with its comment, to dir/history, which
@@ -389,7 +390,16 @@ case "$1" in
 	done
 	exit $missing ;;
 -e)
-	if test -e ` + dir + `/needs/$4; then echo "error: Failed dependencies:"; printf '\t%s is needed by (installed) %s\n' $4 "$(cat ` + dir + `/needs/$4)"; exit 1; fi ;;
+	shift 3
+	failed=
+	for p in "$@"; do
+		n=$(cat ` + dir + `/needs/$p 2>/dev/null) || continue
+		case " $* " in *" $n "*) continue ;; esac
+		test -n "$failed" || echo "error: Failed dependencies:"
+		failed=1
+		printf '\t%s is needed by (installed) %s\n' $p "$n"
+	done
+	test -z "$failed" || exit 1 ;;
 esac
 `,
 		"dnf": `#!/bin/sh
@@ -661,6 +671,24 @@ func TestDnfPackageDelete(t *testing.T) {
 			files: map[string]string{"db/tend-test": "user\n", "needs/tend-test": "tend-test-needy-1.0-1.noarch"}, own: state.Owned,
 			dnf:  []string{"mark remove tend-test"},
 			logs: []string{"keeping tend-test: tend-test-needy-1.0-1.noarch needs it", "dnf mark remove tend-test"}},
+		// A dependency dnf installed with it needs it back (cronie-anacron
+		// and cronie): dnf remove takes both.
+		{name: "created, needed by its own dependency",
+			files: map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "needs/tend-test": "tend-test-cron-1.0-1.noarch"},
+			own:   state.Owned,
+			dnf:   []string{"remove tend-test"}, logs: []string{"dnf remove tend-test"}},
+		{name: "created, its dependency needed by a package installed otherwise",
+			files: map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "db/tend-test-app": "user\n",
+				"needs/tend-test": "tend-test-cron-1.0-1.noarch", "needs/tend-test-cron-1.0-1.noarch": "tend-test-app-1.0-1.noarch"},
+			own:  state.Owned,
+			dnf:  []string{"mark remove tend-test"},
+			logs: []string{"keeping tend-test: tend-test-app-1.0-1.noarch needs it", "dnf mark remove tend-test"}},
+		{name: "created, needed by a dependency the config keeps",
+			files:    map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "needs/tend-test": "tend-test-cron-1.0-1.noarch"},
+			declared: map[string]any{"dnf_package tend-test-cron": &DnfPackageSpec{Name: "tend-test-cron"}},
+			own:      state.Owned,
+			dnf:      []string{"mark remove tend-test"},
+			logs:     []string{"keeping tend-test: tend-test-cron-1.0-1.noarch needs it", "dnf mark remove tend-test"}},
 		{name: "created, gone", own: state.Owned},
 		{name: "adopted", files: map[string]string{"db/tend-test": "user\n"}, own: state.Adopted},
 		{name: "adopted dependency",
