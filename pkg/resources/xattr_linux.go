@@ -231,6 +231,19 @@ func copyLinkLabel(src, dst string) error {
 	return nil
 }
 
+// linkLabel is the SELinux label of path's own inode, not following a
+// link; "" when path is missing, has no label, or its filesystem has none.
+func linkLabel(path string) (string, error) {
+	label, err := xattrBuf(func(b []byte) (int, error) { return unix.Lgetxattr(path, labelXattr, b) })
+	switch {
+	case errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENODATA) || unsupported(err):
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("read the SELinux label of %s: %w", path, err)
+	}
+	return string(label), nil
+}
+
 // linkModTime sets the modification time of the symlink at path itself,
 // leaving its access time.
 func linkModTime(path string, mtime time.Time) error {

@@ -29,4 +29,6 @@ func copyXattrs(src, dst string) error { return nil }
 
 func copyLinkLabel(src, dst string) error { return nil }
 
+func linkLabel(path string) (string, error) { return "", nil }
+
 func linkModTime(path string, mtime time.Time) error { return nil }
