@@ -73,7 +73,8 @@ type TypeSchema struct {
 
 // Schema describes the type.
 func (t *Type) Schema() TypeSchema {
-	s := TypeSchema{Name: t.Name, Doc: t.Doc, Triggerable: t.triggered}
+	// A type without attributes, such as firewall, lists none: [], not null.
+	s := TypeSchema{Name: t.Name, Doc: t.Doc, Attributes: []Attribute{}, Triggerable: t.triggered}
 	for _, f := range Fields(t.SpecType) {
 		s.Attributes = append(s.Attributes, Attribute{
 			Name:     f.Name,

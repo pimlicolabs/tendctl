@@ -39,5 +39,7 @@ func Registry() resource.Registry {
 		KernelModule,
 		Mount,
 		SwapFile,
+		Firewall,
+		FirewallPort,
 	)
 }

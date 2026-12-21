@@ -1,0 +1,1139 @@
+package e2e
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/config"
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resources"
+)
+
+// The firewall's e2e tests. firewall_port runs on containers too: ufw
+// inactive and firewalld stopped write only their saved rules. The
+// firewall needs droplets: containers have no systemd, no NET_ADMIN and no
+// sshd. Every h.sh is a new ssh connection, so on a droplet each one also
+// proves that ssh still gets in.
+
+// fwProgram is the program of the host's firewall tool.
+func fwProgram(h *host) string {
+	if h.family == "debian" {
+		return "ufw"
+	}
+	return "firewall-offline-cmd"
+}
+
+// fwInstalled reports whether the host's firewall tool is installed.
+func fwInstalled(h *host) bool {
+	return h.root("command -v "+fwProgram(h)).Run() == nil
+}
+
+// fwInstall installs the host's firewall tool, as a fixture: removed,
+// with its configuration, after the test when the test installed it. It
+// reports whether it did.
+func fwInstall(h *host) bool {
+	h.t.Helper()
+	if fwInstalled(h) {
+		return false
+	}
+	switch h.family {
+	case "debian":
+		h.fixture("export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null && apt-get install -y -q ufw >/dev/null",
+			"DEBIAN_FRONTEND=noninteractive apt-get purge -y -q ufw >/dev/null; rm -rf /etc/ufw")
+	default:
+		h.fixture("dnf install -y -q firewalld >/dev/null",
+			"systemctl disable --now firewalld >/dev/null 2>&1; dnf remove -y -q firewalld >/dev/null; rm -rf /etc/firewalld")
+	}
+	return true
+}
+
+// fwdRunning reports whether firewalld runs.
+func fwdRunning(h *host) bool {
+	return h.root("systemctl is-active --quiet firewalld").Run() == nil
+}
+
+// fwdCmd is firewalld's command for its saved configuration: firewall-cmd
+// --permanent while it runs, else firewall-offline-cmd.
+func fwdCmd(h *host) string {
+	if fwdRunning(h) {
+		return "firewall-cmd --permanent"
+	}
+	return "firewall-offline-cmd"
+}
+
+// fwdChange runs a firewall-cmd option on the saved configuration, and on
+// the running firewalld too.
+func fwdChange(h *host, opt string) {
+	h.t.Helper()
+	if fwdRunning(h) {
+		h.sh("firewall-cmd " + opt + " >/dev/null")
+	}
+	h.sh(fwdCmd(h) + " " + opt + " >/dev/null")
+}
+
+// fwRules lists the host's saved rules: ufw's tuples, of user.rules then
+// user6.rules, or the rich rules of firewalld's default zone.
+func fwRules(h *host) []string {
+	h.t.Helper()
+	var out string
+	if h.family == "debian" {
+		out = h.sh("cat /etc/ufw/user.rules /etc/ufw/user6.rules | grep '^### tuple ###' || true")
+	} else {
+		out = h.sh(fwdCmd(h) + " --list-rich-rules")
+	}
+	var rules []string
+	for _, l := range strings.Split(out, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			rules = append(rules, l)
+		}
+	}
+	slices.Sort(rules)
+	return rules
+}
+
+// wantRules fails the test unless the saved rules are before plus added.
+func wantRules(h *host, before, added []string) {
+	h.t.Helper()
+	want := slices.Concat(before, added)
+	slices.Sort(want)
+	if got := fwRules(h); !slices.Equal(got, want) {
+		h.t.Fatalf("saved rules:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// ufwIPv6 reports whether ufw writes IPv6 rules.
+func ufwIPv6(h *host) bool {
+	return h.root("grep -qx 'IPV6=yes' /etc/default/ufw && test -d /proc/sys/net/ipv6").Run() == nil
+}
+
+// tuple is a ufw tuple line, IPv4 or IPv6 by the source given.
+func tuple(proto, port, src string) string {
+	dst := "0.0.0.0/0"
+	if strings.Contains(src, ":") {
+		dst = "::/0"
+	}
+	return "### tuple ### allow " + proto + " " + port + " " + dst + " any " + src + " in"
+}
+
+// ufwBoth is a rule's tuples without a source: IPv4, and IPv6 when ufw
+// writes it.
+func ufwBoth(h *host, proto, port string) []string {
+	out := []string{tuple(proto, port, "0.0.0.0/0")}
+	if ufwIPv6(h) {
+		out = append(out, tuple(proto, port, "::/0"))
+	}
+	return out
+}
+
+// rich is a firewalld rich rule as firewalld prints it.
+func rich(port, proto, source string) string {
+	r := `port port="` + port + `" protocol="` + proto + `" accept`
+	switch {
+	case source == "":
+		return "rule " + r
+	case strings.Contains(source, ":"):
+		return `rule family="ipv6" source address="` + source + `" ` + r
+	}
+	return `rule family="ipv4" source address="` + source + `" ` + r
+}
+
+// sortedSummary is summary with the changes sorted, for plans whose order
+// does not matter.
+func sortedSummary(p *engine.Plan) string {
+	s := strings.Fields(summary(p))
+	slices.Sort(s)
+	return strings.Join(s, " ")
+}
+
+// fwDrift lists a plan's drift: "<address> gone" or "<address> <attr>".
+func fwDrift(p *engine.Plan) []string {
+	var out []string
+	for _, d := range p.Drift {
+		if d.Gone {
+			out = append(out, d.Address+" gone")
+		}
+		for _, f := range d.Diff {
+			out = append(out, d.Address+" "+f.Attr)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// fwApplyErr plans and applies g, and returns the error.
+func fwApplyErr(h *host, g *graph.Graph) error {
+	h.t.Helper()
+	_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+	return err
+}
+
+// fwLoadErr loads a config and returns its error, "" when it loads.
+func fwLoadErr(h *host, src string) string {
+	h.t.Helper()
+	dir := h.t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.hcl"), []byte(src), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+	fs, err := h.target.Facts(context.Background())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if _, diags := config.Load(config.Options{Dirs: []string{dir}, Facts: &fs, Registry: resources.Registry()}); diags.HasErrors() {
+		return diags.Error()
+	}
+	return ""
+}
+
+// TestFirewallInstallsToolFirst: the tool and a firewall_port in one
+// apply, through E6's cross-family depends_on. dnf_package is not on this
+// branch yet: an exec installs firewalld.
+func TestFirewallInstallsToolFirst(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		if fwInstalled(h) {
+			t.Skip("the firewall's tool is installed")
+		}
+		// What the removal leaves: apt-get remove keeps /etc/ufw, and dnf
+		// remove keeps the zone firewall-offline-cmd wrote.
+		h.fixture("true", "DEBIAN_FRONTEND=noninteractive apt-get purge -y -q ufw >/dev/null 2>&1; rm -rf /etc/ufw /etc/firewalld")
+		g := h.graph(`
+apt_package "ufw" {
+  name = "ufw"
+  when = host.os.family == "debian"
+}
+dnf_package "firewalld" {
+  name = "firewalld"
+  when = host.os.family == "rhel"
+}
+firewall_port "telnet" {
+  port       = 23
+  depends_on = [apt_package.ufw, dnf_package.firewalld]
+}`)
+		tool := map[string]string{"debian": "apt_package.ufw", "rhel": "dnf_package.firewalld"}[h.family]
+		if got := summary(h.plan(g)); got != tool+":create firewall_port.telnet:create" {
+			t.Fatalf("plan: %s", got)
+		}
+		h.apply(g)
+		if h.family == "debian" {
+			wantRules(h, nil, ufwBoth(h, "tcp", "23"))
+		} else {
+			wantRules(h, nil, []string{rich("23", "tcp", "")})
+		}
+
+		if got := summary(h.apply(h.graph(""))); got != "firewall_port.telnet:delete "+tool+":delete" {
+			t.Fatalf("removal: %s", got)
+		}
+		if fwInstalled(h) {
+			t.Fatal("the tool was not removed")
+		}
+		// firewalld keeps the zone as it was before its last change in
+		// public.xml.old.
+		if h.sh("grep -s ' 23 ' /etc/ufw/user.rules /etc/ufw/user6.rules; grep -s 'port=\"23\"' /etc/firewalld/zones/*.xml; true") != "" {
+			t.Fatal("the rule was not deleted")
+		}
+	})
+}
+
+// TestFirewallPortSaved: ports saved with the firewall off, as on
+// containers, or through a running firewalld on a droplet.
+func TestFirewallPortSaved(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		fwInstall(h)
+		// A rule made by hand, with a comment on ufw.
+		pre := rich("8081", "tcp", "")
+		if h.family == "debian" {
+			h.fixture("ufw allow 8081/tcp comment pre >/dev/null", "ufw delete allow 8081/tcp >/dev/null")
+		} else {
+			fwdChange(h, "--add-rich-rule='"+pre+"'")
+			h.fixture("true", "firewall-cmd --remove-rich-rule='"+pre+"' >/dev/null 2>&1; "+fwdCmd(h)+" --remove-rich-rule='"+pre+"' >/dev/null")
+		}
+		before := fwRules(h)
+		if h.family == "debian" && !slices.Contains(before, tuple("tcp", "8081", "0.0.0.0/0")+" comment=707265") {
+			t.Fatalf("fixture: %q", before)
+		}
+
+		ports := `
+firewall_port "telnet" {
+  port = 23
+}
+firewall_port "range" {
+  port = "5500-6850"
+}
+firewall_port "udp" {
+  port     = "60000:61000"
+  protocol = "udp"
+}
+firewall_port "syslog" {
+  port     = 514
+  protocol = "udp"
+  source   = "1.2.3.4/32"
+}
+firewall_port "smtp6" {
+  port   = 25
+  source = "2001:DB8::/32"
+}
+firewall_port "internal" {
+  port   = 8443
+  source = "10.0.0.0/8"
+}`
+		g := h.graph(ports + `
+firewall_port "pre" {
+  port = 8081
+}`)
+		if got := sortedSummary(h.apply(g)); got != "firewall_port.internal:create firewall_port.pre:create(adopt) firewall_port.range:create firewall_port.smtp6:create firewall_port.syslog:create firewall_port.telnet:create firewall_port.udp:create" {
+			t.Fatalf("got %s", got)
+		}
+		var added []string
+		if h.family == "debian" {
+			added = slices.Concat(ufwBoth(h, "tcp", "23"), ufwBoth(h, "tcp", "5500:6850"), ufwBoth(h, "udp", "60000:61000"),
+				[]string{tuple("udp", "514", "1.2.3.4"), tuple("tcp", "25", "2001:db8::/32"), tuple("tcp", "8443", "10.0.0.0/8")})
+		} else {
+			added = []string{rich("23", "tcp", ""), rich("5500-6850", "tcp", ""), rich("60000-61000", "udp", ""),
+				rich("514", "udp", "1.2.3.4"), rich("25", "tcp", "2001:db8::/32"), rich("8443", "tcp", "10.0.0.0/8")}
+		}
+		wantRules(h, before, added)
+
+		// Deleted by hand: gone, and added again.
+		if h.family == "debian" {
+			h.sh("ufw delete allow 23/tcp >/dev/null")
+		} else {
+			fwdChange(h, `--remove-rich-rule='`+rich("23", "tcp", "")+`'`)
+		}
+		p := h.plan(g)
+		if got := fwDrift(p); !slices.Equal(got, []string{"firewall_port.telnet gone"}) || summary(p) != "firewall_port.telnet:create" {
+			t.Fatalf("drift %q, plan %s", got, summary(p))
+		}
+		h.apply(g)
+		wantRules(h, before, added)
+
+		// One half of a ufw rule deleted, as ufw delete <number> does.
+		if h.family == "debian" && ufwIPv6(h) {
+			h.sh(`sed -i '/^### tuple ### allow udp 60000:61000 ::\/0 any ::\/0 in$/,+1d' /etc/ufw/user6.rules`)
+			if p := h.plan(g); summary(p) != "firewall_port.udp:create" {
+				t.Fatalf("a half deleted: %s", summary(p))
+			}
+			h.apply(g)
+			wantRules(h, before, added)
+		}
+
+		// Removed: tend's rules go, the one made by hand stays, comment and
+		// all.
+		h.apply(h.graph(""))
+		wantRules(h, before, nil)
+
+		// The same port twice, and the firewall twice: the plan fails.
+		for _, tc := range []struct{ src, want string }{
+			{`
+firewall_port "a" {
+  port = 443
+}
+firewall_port "b" {
+  port = "0443"
+}`, `firewall_port.a and firewall_port.b both manage firewall_port "443/tcp": keep one`},
+			{`
+firewall "a" {}
+firewall "b" {}`, `firewall.a and firewall.b both manage firewall "firewall": keep one`},
+		} {
+			if _, err := h.target.Plan(context.Background(), h.graph(tc.src)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("plan: %v, want %q", err, tc.want)
+			}
+		}
+
+		// Specs Normalize rejects.
+		for _, tc := range []struct{ attrs, want string }{
+			{`port = "22; reboot #"`, `port "22; reboot #" must be a port from 1 to 65535`},
+			{`port = "20-10"`, `port range "20-10" must go from low to high`},
+			{`port = "80-80"`, `port range "80-80" is one port: write "80"`},
+			{"port = 22\n  protocol = \"any\"", `protocol must be "tcp" or "udp"`},
+			{"port = 22\n  source = \"10.1.2.3/8\"", `source "10.1.2.3/8" has host bits set: write "10.0.0.0/8"`},
+			{"port = 22\n  source = \"0.0.0.0/0\"", `omit source to allow every address`},
+		} {
+			if got := fwLoadErr(h, "firewall_port \"p\" {\n  "+tc.attrs+"\n}"); !strings.Contains(got, tc.want) {
+				t.Fatalf("%s: got %q, want %q", tc.attrs, got, tc.want)
+			}
+		}
+	})
+}
+
+// TestFirewallPortFailedCreateLeavesNothing: ufw refuses an IPv6 source
+// while IPV6=no.
+func TestFirewallPortFailedCreateLeavesNothing(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		fwInstall(h)
+		ipv6 := strings.TrimSpace(h.sh("grep '^IPV6=' /etc/default/ufw || true"))
+		h.fixture("sed -i 's/^IPV6=.*/IPV6=no/' /etc/default/ufw", "sed -i 's/^IPV6=.*/"+ipv6+"/' /etc/default/ufw")
+		before := fwRules(h)
+		err := fwApplyErr(h, h.graph(`
+firewall_port "smtp6" {
+  port   = 25
+  source = "2001:db8::/32"
+}`))
+		if err == nil || !strings.Contains(err.Error(), "IPv6 support not enabled") {
+			t.Fatalf("got %v", err)
+		}
+		wantRules(h, before, nil)
+		if p := h.plan(h.graph("")); !p.Empty() {
+			t.Fatalf("a record was left: %s", summary(p))
+		}
+	})
+}
+
+// TestFirewallPortToolRemovedByHand: removing a port whose tool is gone
+// fails while the tool's saved rules remain, and does nothing once they
+// are purged.
+func TestFirewallPortToolRemovedByHand(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		if !fwInstall(h) {
+			t.Skip("the firewall's tool was installed before: the test would remove it")
+		}
+		h.apply(h.graph(`
+firewall_port "telnet" {
+  port = 23
+}`))
+		tool, dir := "ufw", "/etc/ufw"
+		if h.family == "debian" {
+			h.sh("DEBIAN_FRONTEND=noninteractive apt-get remove -y -q ufw >/dev/null")
+		} else {
+			tool, dir = "firewalld", "/etc/firewalld"
+			// Only firewalld: on Fedora's containers, removing ipset fails.
+			h.sh("rpm -e firewalld")
+		}
+		// Absent while the tool is missing.
+		if p := h.plan(h.graph(`
+firewall_port "telnet" {
+  port = 23
+}`)); summary(p) != "firewall_port.telnet:create" || !slices.Equal(fwDrift(p), []string{"firewall_port.telnet gone"}) {
+			t.Fatalf("plan: %s, drift %q", summary(p), fwDrift(p))
+		}
+		want := tool + ` is needed to remove firewall_port "23/tcp": remove it before ` + tool + ` (depends_on), or set lifecycle { on_remove = "forget" }`
+		if err := fwApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got %v, want %q", err, want)
+		}
+		h.sh("rm -rf " + dir)
+		h.apply(h.graph(""))
+	})
+}
+
+// ufwTupleLines lists ufw's tuples as user.rules then user6.rules hold
+// them, in order.
+func ufwTupleLines(h *host) []string {
+	h.t.Helper()
+	return strings.Split(strings.TrimSpace(h.sh("grep -h '^### tuple ###' /etc/ufw/user.rules /etc/ufw/user6.rules || true")), "\n")
+}
+
+// TestFirewallPortUfwRuleBeforeIsRestored: ufw rules for the ports before
+// tend: of another action, which ufw allow replaces where it stands, or
+// with one half only. The apply makes each port an allow; removal puts
+// back each rule as it was, in its place, logging and comment included,
+// and deletes only the halves tend added.
+func TestFirewallPortUfwRuleBeforeIsRestored(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		fwInstall(h)
+		// Rules around them, so a rule moved would show.
+		h.fixture("ufw allow 8091/tcp >/dev/null", "ufw delete allow 8091/tcp >/dev/null")
+		type fixture struct{ port, cmd, undo string }
+		fixtures := []fixture{
+			{"23", "ufw deny 23/tcp", "ufw delete deny 23/tcp"},
+			{"24", "ufw reject proto tcp from any to any port 24 comment 'pre 24'", "ufw delete reject proto tcp from any to any port 24"},
+			{"25", "ufw limit log-all 25/tcp", "ufw delete limit log-all 25/tcp"},
+		}
+		v6 := ufwIPv6(h)
+		if v6 {
+			fixtures = append(fixtures,
+				fixture{"26", "ufw allow proto tcp from 0.0.0.0/0 to any port 26 comment pre", ""},
+				fixture{"27", "ufw deny proto tcp from 0.0.0.0/0 to any port 27 && ufw allow proto tcp from ::/0 to any port 27 comment v6",
+					"ufw delete deny proto tcp from 0.0.0.0/0 to any port 27"})
+		}
+		var cfg string
+		for _, f := range fixtures {
+			// Removal puts the rule back; the undo deletes it, and tend's
+			// allow should removal have failed.
+			undo := "ufw delete allow " + f.port + "/tcp >/dev/null 2>&1; true"
+			if f.undo != "" {
+				undo = f.undo + " >/dev/null 2>&1; " + undo
+			}
+			h.fixture(f.cmd+" >/dev/null", undo)
+			cfg += "\nfirewall_port \"p" + f.port + "\" {\n  port = " + f.port + "\n}\n"
+		}
+		h.fixture("ufw allow 8092/tcp >/dev/null", "ufw delete allow 8092/tcp >/dev/null")
+		before := ufwTupleLines(h)
+
+		g := h.graph(cfg)
+		var want []string
+		for _, f := range fixtures {
+			want = append(want, "firewall_port.p"+f.port+":create")
+		}
+		if got := sortedSummary(h.apply(g)); got != strings.Join(want, " ") {
+			t.Fatalf("got %s, want %s", got, strings.Join(want, " "))
+		}
+		// Each port allows, in both halves; a half that allowed keeps its
+		// comment.
+		rules := fwRules(h)
+		for _, f := range fixtures {
+			for _, half := range []string{"0.0.0.0/0", "::/0"} {
+				if half == "::/0" && !v6 {
+					continue
+				}
+				tu := tuple("tcp", f.port, half)
+				if !slices.Contains(rules, tu) && !slices.ContainsFunc(rules, func(r string) bool { return strings.HasPrefix(r, tu+" comment=") }) {
+					t.Fatalf("%s: no allow %q in\n%s", f.cmd, tu, strings.Join(rules, "\n"))
+				}
+			}
+		}
+		if v6 && !slices.Contains(rules, tuple("tcp", "26", "0.0.0.0/0")+" comment=707265") {
+			t.Errorf("the IPv4 half of 26 lost its comment:\n%s", strings.Join(rules, "\n"))
+		}
+
+		h.apply(h.graph(""))
+		if got := ufwTupleLines(h); !slices.Equal(got, before) {
+			t.Fatalf("after removal:\n%s\nwant, as before tend:\n%s", strings.Join(got, "\n"), strings.Join(before, "\n"))
+		}
+	})
+}
+
+// TestFirewallUfwLimitOnSSHIsRestored: ssh rate-limited by a ufw limit
+// rule, then a firewall_port for 22 and the firewall. The port's apply
+// replaces the limit with an allow; removal puts the limit back, which
+// still lets ssh in, so the delete guard lets it go.
+func TestFirewallUfwLimitOnSSHIsRestored(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if h.family != "debian" {
+			t.Skip("ufw's limit rules: firewalld's rich rules never replace each other")
+		}
+		fwInstall(h)
+		fwOff(h)
+		h.fixture("ufw limit 22/tcp >/dev/null && ufw --force enable >/dev/null",
+			"ufw disable >/dev/null; ufw delete limit 22/tcp >/dev/null; ufw delete allow 22/tcp >/dev/null; true")
+		limit := tuple("tcp", "22", "0.0.0.0/0")
+		limit = strings.Replace(limit, " allow ", " limit ", 1)
+		if !slices.Contains(fwRules(h), limit) {
+			t.Fatalf("fixture: %q", fwRules(h))
+		}
+		before := ufwTupleLines(h)
+		g := h.graph(`
+firewall_port "ssh" {
+  port = 22
+}
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}`)
+		if got := sortedSummary(h.apply(g)); got != "firewall.fw:create(adopt) firewall_port.ssh:create" {
+			t.Fatalf("got %s", got)
+		}
+		fwWantOn(h)
+		if rules := fwRules(h); !slices.Contains(rules, tuple("tcp", "22", "0.0.0.0/0")) {
+			t.Fatalf("22 does not allow: %q", rules)
+		}
+		h.apply(h.graph(""))
+		if got := ufwTupleLines(h); !slices.Equal(got, before) {
+			t.Fatalf("after removal:\n%s\nwant, as before tend:\n%s", strings.Join(got, "\n"), strings.Join(before, "\n"))
+		}
+		if got := h.sh("ufw status"); !strings.Contains(got, "Status: active") || !strings.Contains(got, "LIMIT") {
+			t.Fatalf("ufw status: %s", got)
+		}
+	})
+}
+
+// fwUfwState is how ufw is on and off, and its incoming policy, as its own
+// files and systemd say.
+const fwUfwState = "ufw status | head -n1; grep '^ENABLED=' /etc/ufw/ufw.conf; systemctl is-enabled ufw || true; grep '^DEFAULT_INPUT_POLICY=' /etc/default/ufw"
+
+// ufwIncomingWord is ufw default's word for the incoming policy now.
+func ufwIncomingWord(h *host) string {
+	h.t.Helper()
+	policy := strings.TrimSpace(h.sh(". /etc/default/ufw && echo $DEFAULT_INPUT_POLICY"))
+	return map[string]string{"ACCEPT": "allow", "DROP": "deny", "REJECT": "reject"}[policy]
+}
+
+// TestFirewallStoppedButOnAtBootIsRestored: a firewall stopped now but on
+// at boot, as systemctl stop leaves it, with incoming connections allowed.
+// The ports are applied first, the firewall later, so its removal comes
+// first: it stops the firewall again, leaves it on at boot and allows
+// incoming connections again, and only then is 8443 deleted, which ufw
+// itself cannot do in that state.
+func TestFirewallStoppedButOnAtBootIsRestored(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		fwInstall(h)
+		fwOff(h)
+		var state string
+		if h.family == "debian" {
+			h.fixture("ufw allow 22/tcp >/dev/null && ufw default allow incoming >/dev/null && ufw --force enable >/dev/null && systemctl enable ufw 2>/dev/null && systemctl restart ufw && systemctl stop ufw",
+				"ufw disable >/dev/null; ufw delete allow 22/tcp >/dev/null; ufw delete allow 8443/tcp >/dev/null; ufw default "+ufwIncomingWord(h)+" incoming >/dev/null; true")
+			state = fwUfwState
+		} else {
+			target := strings.TrimSpace(h.sh("firewall-offline-cmd --get-target"))
+			h.fixture("firewall-offline-cmd --set-target=ACCEPT >/dev/null && systemctl enable firewalld 2>/dev/null",
+				"systemctl disable firewalld 2>/dev/null; firewall-offline-cmd --set-target="+target+" >/dev/null")
+			state = "systemctl is-active firewalld || true; systemctl is-enabled firewalld || true; firewall-offline-cmd --get-target"
+		}
+		before := strings.TrimSpace(h.sh(state))
+		want := map[string]string{"debian": "Status: inactive\nENABLED=yes\nenabled\nDEFAULT_INPUT_POLICY=\"ACCEPT\"", "rhel": "inactive\nenabled\nACCEPT"}[h.family]
+		if before != want {
+			t.Fatalf("fixture: %q, want %q", before, want)
+		}
+		rules := fwRules(h)
+		ssh, sshAction := fwSSH(rules)
+		ports := ssh + `
+firewall_port "web" {
+  port = 8443
+}`
+		if got := sortedSummary(h.apply(h.graph(ports))); got != "firewall_port.ssh:"+sshAction+" firewall_port.web:create" {
+			t.Fatalf("ports: %s", got)
+		}
+		if got := strings.TrimSpace(h.sh(state)); got != before {
+			t.Fatalf("the ports changed the firewall: %q, want %q", got, before)
+		}
+		g := h.graph(ports + `
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}`)
+		if got := summary(h.apply(g)); got != "firewall.fw:create(adopt)" {
+			t.Fatalf("firewall: %s", got)
+		}
+		fwWantOn(h)
+		removal := strings.Fields(summary(h.apply(h.graph(""))))
+		if fw, web := slices.Index(removal, "firewall.fw:delete"), slices.Index(removal, "firewall_port.web:delete"); fw < 0 || web < fw {
+			t.Fatalf("removal: %q", removal)
+		}
+		if got := strings.TrimSpace(h.sh(state)); got != before {
+			t.Fatalf("after removal: %q, want %q, as before tend", got, before)
+		}
+		wantRules(h, rules, nil)
+	})
+}
+
+// TestFirewallPortUfwStoppedOnAtBoot: ufw on at boot but stopped, where
+// ufw allow and ufw delete fail after saving the IPv4 half. tend saves the
+// port, both halves, and deletes it again, ufw stopped throughout.
+func TestFirewallPortUfwStoppedOnAtBoot(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if h.family != "debian" {
+			t.Skip("ufw: a stopped firewalld takes firewall-offline-cmd")
+		}
+		fwInstall(h)
+		fwOff(h)
+		h.fixture("ufw allow 22/tcp >/dev/null && ufw --force enable >/dev/null && systemctl enable ufw 2>/dev/null && systemctl restart ufw && systemctl stop ufw",
+			"ufw disable >/dev/null; ufw delete allow 22/tcp >/dev/null; ufw delete allow 23/tcp >/dev/null; true")
+		state := strings.TrimSpace(h.sh(fwUfwState))
+		if !strings.HasPrefix(state, "Status: inactive\nENABLED=yes\nenabled") {
+			t.Fatalf("fixture: %q", state)
+		}
+		before, rules := ufwTupleLines(h), fwRules(h)
+		g := h.graph(`
+firewall_port "telnet" {
+  port = 23
+}`)
+		if got := summary(h.apply(g)); got != "firewall_port.telnet:create" {
+			t.Fatalf("got %s", got)
+		}
+		wantRules(h, rules, ufwBoth(h, "tcp", "23"))
+		if got := strings.TrimSpace(h.sh(fwUfwState)); got != state {
+			t.Fatalf("the port changed ufw's state: %q, want %q", got, state)
+		}
+		h.apply(h.graph(""))
+		if got := ufwTupleLines(h); !slices.Equal(got, before) {
+			t.Fatalf("after removal:\n%s\nwant, as before tend:\n%s", strings.Join(got, "\n"), strings.Join(before, "\n"))
+		}
+		if got := strings.TrimSpace(h.sh(fwUfwState)); got != state {
+			t.Fatalf("after removal: %q, want %q", got, state)
+		}
+	})
+}
+
+// TestFirewallFailedCreateLeavesNothing: the firewall's unit masked, with
+// incoming connections allowed: turning it on fails with systemctl's
+// error, after the incoming policy, and on ufw the firewall, changed. The
+// failed Create puts them back; unmasked, the next apply adopts the state
+// before tend, which removal restores.
+func TestFirewallFailedCreateLeavesNothing(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		fwInstall(h)
+		fwOff(h)
+		var state, unit string
+		if h.family == "debian" {
+			unit = "ufw"
+			h.fixture("ufw allow 22/tcp >/dev/null && ufw default allow incoming >/dev/null && systemctl mask ufw 2>/dev/null",
+				"systemctl unmask ufw 2>/dev/null; ufw disable >/dev/null; ufw delete allow 22/tcp >/dev/null; ufw default "+ufwIncomingWord(h)+" incoming >/dev/null; true")
+			state = "ufw status | head -n1; grep '^ENABLED=' /etc/ufw/ufw.conf; grep '^DEFAULT_INPUT_POLICY=' /etc/default/ufw"
+		} else {
+			unit = "firewalld"
+			target := strings.TrimSpace(h.sh("firewall-offline-cmd --get-target"))
+			h.fixture("firewall-offline-cmd --set-target=ACCEPT >/dev/null && systemctl mask firewalld 2>/dev/null",
+				"systemctl unmask firewalld 2>/dev/null; systemctl disable --now firewalld 2>/dev/null; firewall-offline-cmd --set-target="+target+" >/dev/null; true")
+			state = "systemctl is-active firewalld || true; firewall-offline-cmd --get-target"
+		}
+		before := strings.TrimSpace(h.sh(state))
+		want := map[string]string{"debian": "Status: inactive\nENABLED=no\nDEFAULT_INPUT_POLICY=\"ACCEPT\"", "rhel": "inactive\nACCEPT"}[h.family]
+		if before != want {
+			t.Fatalf("fixture: %q, want %q", before, want)
+		}
+		rules := fwRules(h)
+		ssh, sshAction := fwSSH(rules)
+		g := h.graph(ssh + `
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}`)
+		if err := fwApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "masked") {
+			t.Fatalf("got %v, want systemctl's masked error", err)
+		}
+		if got := strings.TrimSpace(h.sh(state)); got != before {
+			t.Fatalf("the failed create changed the host: %q, want %q, as before", got, before)
+		}
+		h.sh("systemctl unmask " + unit + " 2>/dev/null")
+		if got := sortedSummary(h.apply(g)); got != "firewall.fw:create(adopt)" && got != "firewall.fw:create(adopt) firewall_port.ssh:"+sshAction {
+			t.Fatalf("unmasked: %s", got)
+		}
+		fwWantOn(h)
+		h.apply(h.graph(""))
+		if got := strings.TrimSpace(h.sh(state)); got != before {
+			t.Fatalf("after removal: %q, want %q, as before tend", got, before)
+		}
+		wantRules(h, rules, nil)
+	})
+}
+
+// TestFirewallPortUfwLoggedByHandIsRemoved: tend's rules for 23 and 24
+// changed by hand, logging turned on and a comment added, which ufw
+// rewrites in place: they are still tend's rules, and removal deletes
+// them.
+func TestFirewallPortUfwLoggedByHandIsRemoved(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		fwInstall(h)
+		h.fixture("true", "for p in 23 24; do ufw delete allow log $p/tcp; ufw delete allow log-all $p/tcp; ufw delete allow $p/tcp; done >/dev/null 2>&1; true")
+		before := ufwTupleLines(h)
+		g := h.graph(`
+firewall_port "a" {
+  port = 23
+}
+firewall_port "b" {
+  port = 24
+}`)
+		h.apply(g)
+		h.sh("ufw allow log 23/tcp >/dev/null && ufw allow log-all proto tcp from 0.0.0.0/0 to any port 24 comment hand >/dev/null")
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan after the change by hand: %s, drift %q", summary(p), fwDrift(p))
+		}
+		h.apply(h.graph(""))
+		if got := ufwTupleLines(h); !slices.Equal(got, before) {
+			t.Fatalf("after removal:\n%s\nwant, as before tend:\n%s", strings.Join(got, "\n"), strings.Join(before, "\n"))
+		}
+	})
+}
+
+// TestFirewallPortUfwIPv6OffIsRemoved: tend's rules, one without a source
+// and one from an IPv6 network, saved while ufw keeps IPv6 rules; then
+// IPV6=no. Removal deletes their IPv6 halves all the same, which ufw
+// itself refuses then, so they do not come back with IPV6=yes.
+func TestFirewallPortUfwIPv6OffIsRemoved(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		fwInstall(h)
+		if !ufwIPv6(h) {
+			t.Skip("ufw keeps no IPv6 rules here")
+		}
+		h.fixture("true", "ufw delete allow 23/tcp >/dev/null 2>&1; ufw delete allow proto tcp from 2001:db8::/32 to any port 25 >/dev/null 2>&1; true")
+		before := ufwTupleLines(h)
+		h.apply(h.graph(`
+firewall_port "a" {
+  port = 23
+}
+firewall_port "smtp6" {
+  port   = 25
+  source = "2001:db8::/32"
+}`))
+		ipv6 := strings.TrimSpace(h.sh("grep '^IPV6=' /etc/default/ufw"))
+		h.fixture("sed -i 's/^IPV6=.*/IPV6=no/' /etc/default/ufw", "sed -i 's/^IPV6=.*/"+ipv6+"/' /etc/default/ufw")
+		h.apply(h.graph(""))
+		if got := h.sh("grep '^IPV6=' /etc/default/ufw"); strings.TrimSpace(got) != "IPV6=no" {
+			t.Fatalf("removal changed IPV6: %s", got)
+		}
+		h.sh("sed -i 's/^IPV6=.*/" + ipv6 + "/' /etc/default/ufw")
+		if got := ufwTupleLines(h); !slices.Equal(got, before) {
+			t.Fatalf("after removal, IPv6 back on:\n%s\nwant, as before tend:\n%s", strings.Join(got, "\n"), strings.Join(before, "\n"))
+		}
+	})
+}
+
+// TestFirewallPortLiveRuleIsKept: firewalld runs with the rule live but not
+// saved, as firewall-cmd without --permanent leaves it. tend saves it;
+// removal deletes the saved rule and leaves the live one.
+func TestFirewallPortLiveRuleIsKept(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if h.family != "rhel" {
+			t.Skip("firewalld: ufw's rules are live only as saved")
+		}
+		fwInstall(h)
+		fwOff(h)
+		h.fixture("systemctl start firewalld", "systemctl stop firewalld")
+		r := "'" + rich("23", "tcp", "") + "'"
+		h.fixture("firewall-cmd --add-rich-rule="+r+" >/dev/null", "firewall-cmd --remove-rich-rule="+r+" >/dev/null 2>&1; true")
+		before := fwRules(h)
+		g := h.graph(`
+firewall_port "p" {
+  port = 23
+}`)
+		if got := summary(h.apply(g)); got != "firewall_port.p:create" {
+			t.Fatalf("got %s", got)
+		}
+		wantRules(h, before, []string{rich("23", "tcp", "")})
+		h.apply(h.graph(""))
+		wantRules(h, before, nil)
+		if !fwLive(h, "23") {
+			t.Fatal("the live rule made before tend is gone")
+		}
+	})
+}
+
+// fwOff turns the firewall off, as a fixture that turns it back on as it
+// was. The incoming policy is left as it is.
+func fwOff(h *host) {
+	h.t.Helper()
+	if h.family == "debian" {
+		undo := "true"
+		if strings.Contains(h.sh("ufw status"), "Status: active") {
+			undo = "ufw --force enable >/dev/null"
+		}
+		h.fixture("ufw disable >/dev/null", undo)
+		return
+	}
+	var undo []string
+	if h.root("systemctl is-enabled --quiet firewalld").Run() == nil {
+		undo = append(undo, "systemctl enable firewalld")
+	}
+	if fwdRunning(h) {
+		undo = append(undo, "systemctl start firewalld")
+	}
+	h.fixture("systemctl disable --now firewalld 2>/dev/null", strings.Join(append(undo, "true"), " && "))
+}
+
+// fwWantOn fails the test unless the firewall runs, starts at boot, and
+// denies incoming connections, as the host's own tools say.
+func fwWantOn(h *host) {
+	h.t.Helper()
+	if h.family == "debian" {
+		if got := h.sh("ufw status verbose"); !strings.Contains(got, "Status: active") || !strings.Contains(got, "deny (incoming)") {
+			h.t.Fatalf("ufw status: %s", got)
+		}
+		h.sh("grep -qx ENABLED=yes /etc/ufw/ufw.conf && systemctl is-enabled --quiet ufw")
+		return
+	}
+	h.sh("systemctl is-active --quiet firewalld && systemctl is-enabled --quiet firewalld")
+	if got := strings.TrimSpace(h.sh("firewall-cmd --permanent --get-target")); got != "default" {
+		h.t.Fatalf("target %s", got)
+	}
+}
+
+// fwWantOff fails the test unless the firewall is off, now and at boot.
+func fwWantOff(h *host) {
+	h.t.Helper()
+	if h.family == "debian" {
+		if got := h.sh("ufw status"); !strings.Contains(got, "Status: inactive") {
+			h.t.Fatalf("ufw status: %s", got)
+		}
+		h.sh("grep -qx ENABLED=no /etc/ufw/ufw.conf")
+		return
+	}
+	if fwdRunning(h) || h.root("systemctl is-enabled --quiet firewalld").Run() == nil {
+		h.t.Fatal("firewalld is on")
+	}
+}
+
+// fwLive reports whether a running firewall holds the rule for a TCP port
+// from anywhere: in ufw's IPv4 chain, or among firewalld's runtime rules.
+func fwLive(h *host, port string) bool {
+	if h.family == "debian" {
+		return h.root("iptables -C ufw-user-input -p tcp --dport "+port+" -j ACCEPT").Run() == nil
+	}
+	return h.root("firewall-cmd --query-rich-rule='"+rich(port, "tcp", "")+"'").Run() == nil
+}
+
+// fwSSH is the firewall_port for ssh, which the firewall depends on: a
+// rule for 22 made before is adopted.
+func fwSSH(before []string) (block, action string) {
+	action = "create"
+	if slices.Contains(before, tuple("tcp", "22", "0.0.0.0/0")) || slices.Contains(before, rich("22", "tcp", "")) {
+		action = "create(adopt)"
+	}
+	return `
+firewall_port "ssh" {
+  port = 22
+}`, action
+}
+
+func TestFirewallLifecycle(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		fwInstall(h)
+		fwOff(h)
+		before := fwRules(h)
+		ssh, sshAction := fwSSH(before)
+		v1 := h.graph(ssh + `
+firewall_port "http" {
+  port = 80
+}
+firewall_port "https" {
+  port = 443
+}
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}`)
+		if got := sortedSummary(h.apply(v1)); got != "firewall.fw:create(adopt) firewall_port.http:create firewall_port.https:create firewall_port.ssh:"+sshAction {
+			t.Fatalf("got %s", got)
+		}
+		fwWantOn(h)
+		for _, port := range []string{"22", "80", "443"} {
+			if !fwLive(h, port) {
+				t.Fatalf("%s is not live", port)
+			}
+		}
+		if h.family == "debian" {
+			status := h.sh("ufw status verbose")
+			for _, rule := range []string{"22/tcp ", "80/tcp ", "443/tcp ", "22/tcp (v6) ", "80/tcp (v6) ", "443/tcp (v6) "} {
+				if !strings.Contains(status, "\n"+rule) {
+					t.Fatalf("no %q in ufw status: %s", rule, status)
+				}
+			}
+			h.sh("ip6tables -C ufw6-user-input -p tcp --dport 443 -j ACCEPT")
+		} else {
+			h.sh("firewall-cmd --permanent --query-rich-rule='" + rich("443", "tcp", "") + "'")
+			if h.selinux() {
+				if got := h.sh("restorecon -nv -R /etc/firewalld"); got != "" {
+					t.Fatalf("labels: %s", got)
+				}
+			}
+		}
+
+		// Changes by hand: each is drift, and the apply fixes it.
+		type change struct {
+			cmd   string
+			drift []string
+		}
+		var changes []change
+		if h.family == "debian" {
+			changes = []change{
+				{"ufw delete allow 443/tcp", []string{"firewall_port.https gone"}},
+				{"ufw --force delete $(ufw status numbered | sed -n 's/^\\[ *\\([0-9]*\\)\\] 443\\/tcp (v6) .*/\\1/p')", []string{"firewall_port.https gone"}},
+				{"ufw disable", []string{"firewall.fw enabled", "firewall.fw running"}},
+				{"ufw default allow incoming", []string{"firewall.fw incoming"}},
+			}
+		} else {
+			r := "'" + rich("443", "tcp", "") + "'"
+			changes = []change{
+				{"firewall-cmd --permanent --remove-rich-rule=" + r + " && firewall-cmd --remove-rich-rule=" + r, []string{"firewall_port.https gone"}},
+				{"firewall-cmd --remove-rich-rule=" + r, []string{"firewall_port.https live"}},
+				{"systemctl stop firewalld", []string{"firewall.fw running"}},
+				{"firewall-cmd --permanent --set-target=ACCEPT", []string{"firewall.fw incoming"}},
+			}
+		}
+		for _, ch := range changes {
+			h.sh(ch.cmd + " >/dev/null")
+			if got := fwDrift(h.plan(v1)); !slices.Equal(got, ch.drift) {
+				t.Fatalf("%s: drift %q, want %q", ch.cmd, got, ch.drift)
+			}
+			h.apply(v1)
+			fwWantOn(h)
+			if !fwLive(h, "443") {
+				t.Fatalf("%s: 443 is not live", ch.cmd)
+			}
+		}
+
+		// 80 out, 8443 from a network in: only the ports change.
+		v2 := h.graph(ssh + `
+firewall_port "https" {
+  port = 443
+}
+firewall_port "internal" {
+  port   = 8443
+  source = "10.0.0.0/8"
+}
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}`)
+		if got := sortedSummary(h.apply(v2)); got != "firewall_port.http:delete firewall_port.internal:create" {
+			t.Fatalf("got %s", got)
+		}
+		if fwLive(h, "80") {
+			t.Fatal("80 is still live")
+		}
+		fwWantOn(h)
+
+		// Removed: the firewall goes off before the ssh rule goes.
+		removal := strings.Fields(summary(h.apply(h.graph(""))))
+		if fw, port := slices.Index(removal, "firewall.fw:delete"), slices.Index(removal, "firewall_port.ssh:delete"); fw < 0 || port < fw {
+			t.Fatalf("removal: %q", removal)
+		}
+		fwWantOff(h)
+		if sshAction == "create" {
+			wantRules(h, before, nil)
+		}
+	})
+}
+
+// TestFirewallAdoptedIsRestored: a firewall on, with incoming connections
+// allowed and an ssh rule made by hand. tend denies incoming connections,
+// and removal allows them again, the firewall still on and the rule kept.
+func TestFirewallAdoptedIsRestored(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		fwInstall(h)
+		fwOff(h)
+		if h.family == "debian" {
+			h.fixture("ufw allow 22/tcp comment pre >/dev/null && ufw default allow incoming >/dev/null && ufw --force enable >/dev/null",
+				"ufw disable >/dev/null; ufw delete allow 22/tcp >/dev/null; ufw default "+ufwIncomingWord(h)+" incoming >/dev/null")
+		} else {
+			target := strings.TrimSpace(h.sh("firewall-offline-cmd --get-target"))
+			r := "'" + rich("22", "tcp", "") + "'"
+			h.fixture("firewall-offline-cmd --add-rich-rule="+r+" >/dev/null && firewall-offline-cmd --set-target=ACCEPT >/dev/null && systemctl enable --now firewalld",
+				"systemctl disable --now firewalld; firewall-offline-cmd --remove-rich-rule="+r+" >/dev/null; firewall-offline-cmd --set-target="+target+" >/dev/null")
+		}
+		g := h.graph(`
+firewall_port "ssh" {
+  port = 22
+}
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}`)
+		if got := sortedSummary(h.apply(g)); got != "firewall.fw:create(adopt) firewall_port.ssh:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		fwWantOn(h)
+
+		h.apply(h.graph(""))
+		if h.family == "debian" {
+			if got := h.sh("ufw status verbose"); !strings.Contains(got, "Status: active") || !strings.Contains(got, "allow (incoming)") || !strings.Contains(got, "# pre") {
+				t.Fatalf("not restored: %s", got)
+			}
+		} else {
+			h.sh("systemctl is-active --quiet firewalld && systemctl is-enabled --quiet firewalld")
+			if got := strings.TrimSpace(h.sh("firewall-cmd --permanent --get-target")); got != "ACCEPT" {
+				t.Fatalf("target %s", got)
+			}
+			if !fwLive(h, "22") {
+				t.Fatal("the rule made by hand is gone")
+			}
+		}
+	})
+}
+
+// TestFirewallKeepsSSHOpen: tend turns the firewall on only with a rule
+// for ssh, and keeps the last one while the firewall is on.
+func TestFirewallKeepsSSHOpen(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		fwInstall(h)
+		fwOff(h)
+		if h.family == "rhel" && h.root("firewall-offline-cmd --query-service=ssh").Run() == nil {
+			h.fixture("firewall-offline-cmd --remove-service=ssh >/dev/null", "firewall-offline-cmd --add-service=ssh >/dev/null")
+		}
+		tool := map[string]string{"debian": "ufw", "rhel": "firewalld"}[h.family]
+		err := fwApplyErr(h, h.graph(`firewall "fw" {}`))
+		want := "sshd listens on port 22, which no firewall rule allows: turning on " + tool + " would refuse new ssh connections. Add a firewall_port for 22 to this firewall's depends_on"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got %v, want %q", err, want)
+		}
+		fwWantOff(h)
+
+		h.apply(h.graph(`
+firewall_port "ssh" {
+  port = 22
+}
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}`))
+		fwWantOn(h)
+		err = fwApplyErr(h, h.graph(`firewall "fw" {}`))
+		want = "deleting 22/tcp would make " + tool + " refuse new ssh connections: no other rule allows port 22, where sshd listens"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got %v, want %q", err, want)
+		}
+		if !fwLive(h, "22") {
+			t.Fatal("the ssh rule is gone")
+		}
+
+		h.apply(h.graph(""))
+		fwWantOff(h)
+	})
+}
+
+// TestFirewallTrigger: a change in triggers reloads the saved rules,
+// dropping one made live by hand.
+func TestFirewallTrigger(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		fwInstall(h)
+		fwOff(h)
+		h.fixture("true", "rm -f /etc/tend-fw-trigger")
+		cfg := func(content string) *graph.Graph {
+			return h.graph(`
+file "rules" {
+  path    = "/etc/tend-fw-trigger"
+  content = "` + content + `"
+}
+firewall_port "ssh" {
+  port = 22
+}
+firewall_port "https" {
+  port = 443
+}
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+  triggers   = [file.rules]
+}`)
+		}
+		h.apply(cfg("one"))
+		if h.family == "debian" {
+			h.fixture("iptables -I ufw-user-input -p tcp --dport 9999 -j ACCEPT", "iptables -D ufw-user-input -p tcp --dport 9999 -j ACCEPT 2>/dev/null; true")
+		} else {
+			h.fixture("firewall-cmd --add-port=9999/tcp >/dev/null", "firewall-cmd --remove-port=9999/tcp >/dev/null 2>&1; true")
+		}
+		live9999 := func() bool {
+			if h.family == "debian" {
+				return h.root("iptables -C ufw-user-input -p tcp --dport 9999 -j ACCEPT").Run() == nil
+			}
+			return h.root("firewall-cmd --query-port=9999/tcp").Run() == nil
+		}
+		if !live9999() {
+			t.Fatal("fixture: 9999 is not live")
+		}
+		if got := summary(h.apply(cfg("two"))); got != "file.rules:update firewall.fw:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		if live9999() {
+			t.Fatal("9999 is still live after the reload")
+		}
+		for _, port := range []string{"22", "443"} {
+			if !fwLive(h, port) {
+				t.Fatalf("%s is not live after the reload", port)
+			}
+		}
+	})
+}
+
+func TestFirewallSurvivesReboot(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		fwInstall(h)
+		fwOff(h)
+		g := h.graph(`
+firewall_port "ssh" {
+  port = 22
+}
+firewall_port "https" {
+  port = 443
+}
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}`)
+		h.apply(g)
+		h.reboot()
+		fwWantOn(h)
+		for _, port := range []string{"22", "443"} {
+			if !fwLive(h, port) {
+				t.Fatalf("%s is not live after the reboot", port)
+			}
+		}
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("after the reboot: %s, drift %q", summary(p), fwDrift(p))
+		}
+		h.apply(h.graph(""))
+		fwWantOff(h)
+	})
+}
