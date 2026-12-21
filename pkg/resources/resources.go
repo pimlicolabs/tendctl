@@ -31,5 +31,6 @@ func Registry() resource.Registry {
 		Exec,
 		SystemdService,
 		Hostname,
+		HostsEntry,
 	)
 }
