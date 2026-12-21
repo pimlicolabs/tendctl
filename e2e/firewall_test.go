@@ -190,12 +190,18 @@ func fwLoadErr(h *host, src string) string {
 }
 
 // TestFirewallInstallsToolFirst: the tool and a firewall_port in one
-// apply, through E6's cross-family depends_on. dnf_package is not on this
-// branch yet: an exec installs firewalld.
+// apply, through E6's cross-family depends_on.
 func TestFirewallInstallsToolFirst(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		if fwInstalled(h) {
 			t.Skip("the firewall's tool is installed")
+		}
+		// dnf_package's removal takes along the dependencies nothing needs,
+		// ipset among them, whose %preun refuses while the kernel has xt_set
+		// loaded and rmmod fails: always in a container on a host that
+		// loaded it. Installed first, outside tend, ipset stays.
+		if h.family == "rhel" && h.root("rpm -q ipset").Run() != nil {
+			h.install("ipset")
 		}
 		// What the removal leaves: apt-get remove keeps /etc/ufw, and dnf
 		// remove keeps the zone firewall-offline-cmd wrote.
