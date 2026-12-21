@@ -76,7 +76,7 @@ directory "data" {
   `apt_package`, `debconf`, `dnf_package`, `dnf_repository`,
   `snap_package`, `flatpak_remote`, `flatpak_package`, `group`, `user`,
   `authorized_key`, `known_host`, `git_config`, `git_repo`, `exec`,
-  `systemd_service`.
+  `systemd_service`, `hostname`.
   `tend schema` prints every type and attribute as JSON. A `file` and a
   `file_line`, `file_block` or `file_replace` on one path fight: each apply
   undoes the other, and every plan shows the change. A `user` takes the

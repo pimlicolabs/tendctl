@@ -30,5 +30,6 @@ func Registry() resource.Registry {
 		GitRepo,
 		Exec,
 		SystemdService,
+		Hostname,
 	)
 }
