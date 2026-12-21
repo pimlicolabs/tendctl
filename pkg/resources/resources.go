@@ -35,5 +35,6 @@ func Registry() resource.Registry {
 		Timezone,
 		Locale,
 		SystemLocale,
+		Sysctl,
 	)
 }
