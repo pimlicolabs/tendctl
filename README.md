@@ -71,8 +71,8 @@ directory "data" {
   define functions.
 - Resource types: `file`, `file_line`, `file_block`, `file_replace`,
   `directory`, `symlink`, `download`, `archive`, `apt_repository`,
-  `apt_package`, `dnf_package`, `dnf_repository`, `group`, `user`,
-  `authorized_key`, `known_host`, `git_config`, `git_repo`, `exec`,
+  `apt_package`, `debconf`, `dnf_package`, `dnf_repository`, `group`,
+  `user`, `authorized_key`, `known_host`, `git_config`, `git_repo`, `exec`,
   `systemd_service`.
   `tend schema` prints every type and attribute as JSON. A `file` and a
   `file_line`, `file_block` or `file_replace` on one path fight: each apply
