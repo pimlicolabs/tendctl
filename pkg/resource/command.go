@@ -27,27 +27,71 @@ type Command struct {
 // Run runs the command and returns its combined output. A failure's error
 // includes the output, so it can be shown as is.
 func (c *Ctx) Run(cmd Command) (string, error) {
+	p, err := c.command(cmd)
+	if err != nil {
+		return "", err
+	}
+	// One writer for both: the command's output keeps its order.
+	var out bytes.Buffer
+	p.Stdout, p.Stderr = &out, &out
+	if err := p.Run(); err != nil {
+		text := strings.TrimSpace(out.String())
+		return text, commandError(cmd.Name, err, text)
+	}
+	return out.String(), nil
+}
+
+// Output runs cmd and returns its standard output alone. On failure the
+// error holds stderr and stdout, as Run's does; on success stderr is dropped.
+// Use it where the output is parsed and a notice the command writes on
+// stderr must not be read as data.
+//
+// A failure returns stdout with the error, which is "<name>: <exec error>"
+// then stderr and stdout, each trimmed, on lines of their own: errors.As
+// finds the *exec.ExitError, and CommandMissing works.
+func (c *Ctx) Output(cmd Command) (string, error) {
+	p, err := c.command(cmd)
+	if err != nil {
+		return "", err
+	}
+	var stdout, stderr bytes.Buffer
+	p.Stdout, p.Stderr = &stdout, &stderr
+	if err := p.Run(); err != nil {
+		var printed []string
+		for _, text := range []string{stderr.String(), stdout.String()} {
+			if text = strings.TrimSpace(text); text != "" {
+				printed = append(printed, text)
+			}
+		}
+		return stdout.String(), commandError(cmd.Name, err, strings.Join(printed, "\n"))
+	}
+	return stdout.String(), nil
+}
+
+// command builds the process cmd describes, for Run and Output: they differ
+// only in where its output goes.
+func (c *Ctx) command(cmd Command) (*exec.Cmd, error) {
 	p := exec.CommandContext(c, cmd.Name, cmd.Args...)
 	p.Env = p.Environ()
 	if cmd.User != "" {
 		if err := runAs(p, cmd.User); err != nil {
-			return "", err
+			return nil, err
 		}
 	}
 	p.Env = append(p.Env, cmd.Env...)
 	if cmd.Stdin != "" {
 		p.Stdin = strings.NewReader(cmd.Stdin)
 	}
-	var out bytes.Buffer
-	p.Stdout, p.Stderr = &out, &out
-	if err := p.Run(); err != nil {
-		text := strings.TrimSpace(out.String())
-		if text == "" {
-			return "", fmt.Errorf("%s: %w", cmd.Name, err)
-		}
-		return text, fmt.Errorf("%s: %w\n%s", cmd.Name, err, text)
+	return p, nil
+}
+
+// commandError is the error of a command that failed: its name, the error
+// of running it, wrapped, and what it printed, unless it printed nothing.
+func commandError(name string, err error, printed string) error {
+	if printed == "" {
+		return fmt.Errorf("%s: %w", name, err)
 	}
-	return out.String(), nil
+	return fmt.Errorf("%s: %w\n%s", name, err, printed)
 }
 
 // UserMissing reports whether err says that a user does not exist. What
@@ -64,11 +108,12 @@ func UserMissing(err error) bool {
 // Like UserMissing, it lets Read report a resource absent while its tool
 // is not installed yet: the same apply may install it.
 //
-// Run wraps the error of starting the command, so both reach errors.Is. A
-// command that ran and failed gives an *exec.ExitError, which is never
-// CommandMissing, whatever it printed. ENOENT at start also covers a script
-// whose interpreter (#!) is missing, which counts as the tool missing, and a
-// missing working directory, which callers that choose one check first.
+// Run and Output wrap the error of starting the command, so both reach
+// errors.Is. A command that ran and failed gives an *exec.ExitError, which
+// is never CommandMissing, whatever it printed. ENOENT at start also covers
+// a script whose interpreter (#!) is missing, which counts as the tool
+// missing, and a missing working directory, which callers that choose one
+// check first.
 func CommandMissing(err error) bool {
 	return errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist)
 }

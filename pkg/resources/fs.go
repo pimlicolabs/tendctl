@@ -218,6 +218,69 @@ func dirMeta(path string) (idMeta, error) {
 	return idMeta{UID: int(st.Uid), GID: int(st.Gid), Mode: 0o644}, nil
 }
 
+// treeOwners returns the sorted, distinct owner names of root and every
+// entry under it, links not followed. Paths in c.Managed other than root,
+// and what is under them, are skipped: another resource manages them.
+func treeOwners(c *resource.Ctx, root string) ([]string, error) {
+	uids := map[uint32]bool{}
+	err := walkTree(c, root, func(p string, st *syscall.Stat_t) error {
+		uids[st.Uid] = true
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for uid := range uids {
+		names = append(names, userName(uid))
+	}
+	slices.Sort(names)
+	return slices.Compact(names), nil
+}
+
+// ownTree Lchowns to uid:gid every entry of root's tree whose uid differs,
+// root included, links not followed (the link itself is chowned). An entry
+// uid already owns keeps its group. Paths in c.Managed other than root, and
+// what is under them, are skipped, as treeOwners skips them.
+func ownTree(c *resource.Ctx, root string, uid, gid int) error {
+	return walkTree(c, root, func(p string, st *syscall.Stat_t) error {
+		if int(st.Uid) == uid {
+			return nil
+		}
+		return os.Lchown(p, uid, gid)
+	})
+}
+
+// walkTree calls visit with root and every entry under it, and its lstat,
+// links not followed. A path in c.Managed other than root is skipped, with
+// what is under it; root is in c.Managed as the caller's own ID. An entry
+// other than root that vanishes during the walk, as a push or a gc can make
+// one vanish, is skipped: the walk's error, or visit's, is fs.ErrNotExist.
+func walkTree(c *resource.Ctx, root string, visit func(p string, st *syscall.Stat_t) error) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		gone := func(err error) error {
+			if p != root && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if err != nil {
+			return gone(err)
+		}
+		if p != root && c.Managed[p] {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return gone(err)
+		}
+		return gone(visit(p, fi.Sys().(*syscall.Stat_t)))
+	})
+}
+
 // applyMeta sets ownership, then permissions (chown clears setuid bits). A
 // locked path is refused: a caller that manages its attributes lifts the
 // lock first.

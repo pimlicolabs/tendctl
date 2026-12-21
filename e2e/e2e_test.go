@@ -368,6 +368,22 @@ func (h *host) policyModule(name, cil string) {
 	h.fixture("printf '%s' "+quote(cil)+" > "+file+" && semodule -i "+file+" && rm -f "+file, "semodule -r "+name)
 }
 
+// daemon starts a service a test needs: systemctl enable --now unit on a
+// host booted with systemd, as a fixture undone with systemctl disable
+// --now unit; elsewhere (a container, which runs no init), cmd in the
+// background. A container needs no undo: it goes with the test. It does not
+// wait for the daemon to be ready: callers wait for what they use.
+func (h *host) daemon(unit, cmd string) {
+	h.t.Helper()
+	if h.root("test -d /run/systemd/system").Run() == nil {
+		h.fixture("systemctl enable --now "+unit, "systemctl disable --now "+unit)
+		return
+	}
+	// The daemon holds none of sh's output, so sh returns at once, and
+	// docker exec with it.
+	h.sh("(" + cmd + ") </dev/null >/dev/null 2>&1 &")
+}
+
 // selinux reports whether the host runs SELinux.
 func (h *host) selinux() bool {
 	return h.root("test -e /sys/fs/selinux/enforce").Run() == nil
