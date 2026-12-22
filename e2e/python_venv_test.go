@@ -331,6 +331,12 @@ python_venv "app" {
 func TestPythonVenvInTheSameApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		missing := h.root("command -v python3").Run() != nil
+		// EL8's python3 is python36's: dnf_package takes the package's
+		// own name, not what it provides.
+		pkg := "python3"
+		if h.family == "rhel" && h.os.ID != "fedora" && strings.HasPrefix(h.os.VersionID, "8") {
+			pkg = "python36"
+		}
 		g := h.graph(`
 apt_package "venv" {
   when = host.os.family == "debian"
@@ -338,7 +344,7 @@ apt_package "venv" {
 }
 dnf_package "python" {
   when = host.os.family == "rhel"
-  name = "python3"
+  name = "` + pkg + `"
 }
 python_venv "app" {
   path       = "/opt/tend-same-apply"
