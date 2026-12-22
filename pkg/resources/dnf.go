@@ -36,7 +36,12 @@ var dnf5Lock = "/var/lib/dnf/system-repo.lock"
 // while another process write-locks the system repository (dnf5Holder). A
 // lock taken between that check and dnf5's start makes dnf5 wait on its
 // own: the window is the time it takes to start a process.
+//
+// Once started, dnf finishes a transaction though the run is stopped:
+// interrupted, dnf 4 cuts short a package's script and still succeeds, and
+// dnf5 leaves half of the transaction.
 func dnf(c *resource.Ctx, args ...string) (string, error) {
+	finish := !slices.Contains(args, "makecache")
 	if dnf5(c) {
 		held := ""
 		return retryBusy(c, dnfLockWait, func(time.Duration) (string, error) {
@@ -47,11 +52,11 @@ func dnf(c *resource.Ctx, args ...string) (string, error) {
 			if held != "" {
 				return "", fmt.Errorf("dnf: %s", held)
 			}
-			return c.Run(resource.Command{Name: "dnf", Args: append([]string{"-y"}, args...)})
+			return c.Run(resource.Command{Name: "dnf", Args: append([]string{"-y"}, args...), Finish: finish})
 		}, func(string) string { return held })
 	}
 	return retryBusy(c, dnfLockWait, func(time.Duration) (string, error) {
-		return c.Run(resource.Command{Name: "dnf", Args: append([]string{"-y", "--setopt=exit_on_lock=True"}, args...)})
+		return c.Run(resource.Command{Name: "dnf", Args: append([]string{"-y", "--setopt=exit_on_lock=True"}, args...), Finish: finish})
 	}, dnfLocked)
 }
 

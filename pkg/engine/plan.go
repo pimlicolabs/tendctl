@@ -395,6 +395,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 
 	p := &Plan{Drift: []Drift{}, Changes: []Change{}, names: names}
 	for _, it := range items {
+		if err := c.Err(); err != nil {
+			return nil, err
+		}
 		addr := it.res.Address()
 		// A path held until now by a record of another type, which leaves
 		// the config: that record goes first. When its removal deletes the

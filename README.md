@@ -96,7 +96,9 @@ JSON graph, using facts it first collects from the host. It copies its own
 binary to the host and runs it there as an agent, as root (via `sudo`, with
 the password in `TEND_SUDO_PASSWORD` when one is needed). The agent locks the
 host, reads the state in `/var/lib/tend`, refreshes every resource, plans, and
-applies, saving state after every resource. Every command it runs, an
+applies, saving state after every resource. It stops when the controller is
+cancelled (Ctrl-C) or gone: it interrupts the command it is at, starts nothing
+more and releases the lock. Every command it runs, an
 `exec`'s included, gets systemd's default `PATH`
 (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), the C
 locale (`LC_ALL=C`, without `LANGUAGE`) and umask 022, whatever the ssh
@@ -138,8 +140,8 @@ plan, with the same config and inputs: if the host would now be changed
 differently, it changes nothing and exits 4.
 
 Exit codes: 0 success, 1 error, 2 changes (`plan --detailed-exitcode`), 3 the
-host could not be reached (retrying may help), 4 the plan changed
-(`apply --plan`). Output is plain lines, with no colour or progress bars.
+host could not be reached, or the connection broke (retrying may help), 4 the
+plan changed (`apply --plan`), 130 cancelled with Ctrl-C. Output is plain lines, with no colour or progress bars.
 
 When tend takes over a host another tool set up, everything it finds is
 adopted. An `import` block, or `tend import <address> [id]`, takes over what

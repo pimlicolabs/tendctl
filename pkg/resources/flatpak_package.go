@@ -298,19 +298,21 @@ func (in *installation) pulledIn(c *resource.Ctx, r flatpakRef, remote string) (
 	var deps []string
 	// add adds ref, if it is a dependency from r's origin that remote has,
 	// and reports whether it is among deps.
-	add := func(ref string) bool {
+	add := func(ref string) (bool, error) {
 		if slices.Contains(deps, ref) {
-			return true
+			return true, nil
 		}
 		x, ok := installed[ref]
 		if !ok || x.Origin != r.Origin || slices.Contains(pins, ref) {
-			return false
+			return false, nil
 		}
-		if _, err := in.run(c, "remote-info", remote, ref); err != nil {
-			return false
+		if _, err := in.run(c, "remote-info", remote, ref); resource.Interrupted(err) {
+			return false, err
+		} else if err != nil {
+			return false, nil
 		}
 		deps = append(deps, ref)
-		return true
+		return true, nil
 	}
 	// extensions adds ref's installed extensions.
 	extensions := func(ref string) error {
@@ -319,7 +321,9 @@ func (in *installation) pulledIn(c *resource.Ctx, r flatpakRef, remote string) (
 			return err
 		}
 		for _, ext := range infoExtensions(out) {
-			add(ext)
+			if _, err := add(ext); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -340,10 +344,12 @@ func (in *installation) pulledIn(c *resource.Ctx, r flatpakRef, remote string) (
 	if shared, err := in.sharesRuntime(c, rt, r); err != nil || shared {
 		return deps, err
 	}
-	if add("runtime/" + rt) {
-		if err := extensions("runtime/" + rt); err != nil {
-			return nil, err
-		}
+	added, err := add("runtime/" + rt)
+	if err == nil && added {
+		err = extensions("runtime/" + rt)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return deps, nil
 }

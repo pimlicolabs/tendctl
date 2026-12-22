@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/spf13/cobra"
@@ -30,11 +31,29 @@ type exitError struct {
 
 func (e *exitError) Error() string { return e.msg }
 
+// cancelled ends the context of a command that a signal stops.
+type cancelled struct{ signal syscall.Signal }
+
+func (cancelled) Error() string { return "cancelled" }
+
+// untilSignal returns a context that ends at the first Ctrl-C or SIGTERM. A
+// second one ends tend itself, at once.
+func untilSignal() context.Context {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		s := <-signals
+		signal.Stop(signals)
+		fmt.Fprintln(os.Stderr, "\nStopping. Press Ctrl-C again to quit without waiting for that.")
+		cancel(cancelled{s.(syscall.Signal)})
+	}()
+	return ctx
+}
+
 // Run runs the command line in os.Args and returns the exit code.
 func Run(version string) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-	err := Root(version).ExecuteContext(ctx)
+	err := Root(version).ExecuteContext(untilSignal())
 	if err == nil {
 		return 0
 	}
@@ -46,6 +65,9 @@ func Run(version string) int {
 		return ee.code
 	}
 	fmt.Fprintln(os.Stderr, "Error:", err)
+	if c, ok := errors.AsType[cancelled](err); ok {
+		return exitSignal + int(c.signal)
+	}
 	switch {
 	case errors.Is(err, target.ErrUnreachable):
 		return exitUnreachable
@@ -61,6 +83,9 @@ const (
 	exitChanges     = 2
 	exitUnreachable = 3 // the host could not be reached; retrying may help
 	exitPlanChanged = 4 // apply --plan: the host no longer produces the saved plan
+	// Plus the signal's number, 130 for Ctrl-C: cancelled, as a shell reports
+	// a command that a signal ended.
+	exitSignal = 128
 )
 
 // flags shared by the commands that load a config or reach a host.

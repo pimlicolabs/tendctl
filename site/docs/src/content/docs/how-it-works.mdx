@@ -17,6 +17,27 @@ description: State, ownership and drift, and what happens when tend runs.
    and applies, saving state after every resource. A run that fails partway
    leaves an accurate record, and the next one continues from there.
 
+### Stopping a run
+
+Ctrl-C stops the run on the host too. The command that runs there is
+interrupted, as if you had pressed Ctrl-C next to it, and what it leaves running
+is killed. No other resource is started, and the host is unlocked. `apt` finishes
+the package it is at, and `dnf` its transaction, since stopping them halfway would
+break the host's package database. tend then says how far it came and exits 130.
+What was done is recorded, and the next apply goes on from there.
+
+A resource that was interrupted can be half done, and the next plan shows what is
+left of it. An `exec` counts as done once its `creates` path exists or its
+`unless` succeeds, so let the command see to that last. A trigger that was still
+to run for a change already made does not run in the next apply: restart such a
+service yourself.
+
+Press Ctrl-C again to quit without waiting for the host, which still stops by
+itself. The same happens when the connection breaks or tend is killed: the host
+does not go on with a run that nobody watches. When tend manages the machine it
+runs on, nothing is left to stop the command after a second Ctrl-C: one that did
+not end at the first goes on by itself, and tend does not record what it does.
+
 ### The environment commands run in
 
 What a command does should not depend on who runs tend. Every command gets the

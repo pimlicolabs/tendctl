@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/spf13/cobra"
@@ -149,8 +151,15 @@ func testCmd() *cobra.Command {
 			var nonce [4]byte
 			rand.Read(nonce[:])
 			name := "tend-test-" + hex.EncodeToString(nonce[:])
-			out, err := exec.CommandContext(ctx, "docker", "run", "-d", "--name", name, image, "sleep", "infinity").CombinedOutput()
+			run := exec.CommandContext(ctx, "docker", "run", "-d", "--name", name, image, "sleep", "infinity")
+			// Out of reach of the terminal's Ctrl-C, which ends it through ctx.
+			run.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			out, err := run.CombinedOutput()
 			if err != nil {
+				if ctx.Err() != nil {
+					exec.Command("docker", "rm", "-f", name).Run()
+					return fmt.Errorf("%w: nothing was tested", context.Cause(ctx))
+				}
 				return fmt.Errorf("start container: %v: %s", err, strings.TrimSpace(string(out)))
 			}
 			if keep {
@@ -214,7 +223,7 @@ func agentCmd() *cobra.Command {
 				if input == "" {
 					return errors.New("--input is required")
 				}
-				return agent.Run(cmd.Context(), name, input, os.Stdout)
+				return agent.Run(cmd.Context(), name, input, os.Stdin, os.Stdout)
 			},
 		}
 		c.Flags().StringVar(&input, "input", "", "input file, deleted once read")

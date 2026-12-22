@@ -412,12 +412,16 @@ func replaceUnitFile(c *resource.Ctx, s *SystemdServiceSpec, edit func() error, 
 // one that is gone is no error. (disable --now does not say on every systemd
 // that the stop failed: 255 does not.)
 func stopUnit(c *resource.Ctx, s *SystemdServiceSpec) error {
-	if _, err := s.systemctl(c, "stop", s.Name); err != nil {
+	if _, err := s.systemctl(c, "stop", s.Name); resource.Interrupted(err) {
+		return err // systemd goes on stopping it
+	} else if err != nil {
 		if props, showErr := show(c, s); showErr == nil && props["ActiveState"] == "active" {
 			return err
 		}
 	}
-	s.systemctl(c, "disable", s.Name)
+	if _, err := s.systemctl(c, "disable", s.Name); resource.Interrupted(err) {
+		return err
+	}
 	return nil
 }
 
@@ -455,7 +459,9 @@ func daemonReload(c *resource.Ctx) error {
 // before systemd 255 try-restart fails on a masked unit, while stop works
 // on one. Callers check systemdBooted first.
 func stopRunning(c *resource.Ctx, unit string) error {
-	if _, err := c.Exec("systemctl", "is-active", "--quiet", unit); err != nil {
+	if _, err := c.Exec("systemctl", "is-active", "--quiet", unit); resource.Interrupted(err) {
+		return err
+	} else if err != nil {
 		return nil
 	}
 	_, err := c.Exec("systemctl", "stop", unit)

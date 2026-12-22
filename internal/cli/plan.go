@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -116,8 +117,11 @@ func applyCmd() *cobra.Command {
 					return errors.New("not applying without approval: pass --yes, or run in a terminal")
 				}
 				fmt.Print("\nApply these changes? Only 'yes' is accepted: ")
-				answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-				if strings.TrimSpace(answer) != "yes" {
+				answer, err := readLine(cmd.Context(), os.Stdin)
+				if err != nil {
+					return err
+				}
+				if answer != "yes" {
 					return &exitError{code: 1, msg: "apply cancelled"}
 				}
 			}
@@ -135,6 +139,21 @@ func applyCmd() *cobra.Command {
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "apply without asking")
 	cmd.Flags().StringVar(&planFile, "plan", "", "apply exactly this plan, saved by plan --json, without asking; exit 4 if the host now plans differently")
 	return cmd
+}
+
+// readLine reads a line from in, trimmed, or fails when ctx ends first.
+func readLine(ctx context.Context, in io.Reader) (string, error) {
+	line := make(chan string, 1)
+	go func() {
+		l, _ := bufio.NewReader(in).ReadString('\n')
+		line <- strings.TrimSpace(l)
+	}()
+	select {
+	case l := <-line:
+		return l, nil
+	case <-ctx.Done():
+		return "", fmt.Errorf("%w: nothing was changed", context.Cause(ctx))
+	}
 }
 
 // readPlan reads a plan saved by plan --json.

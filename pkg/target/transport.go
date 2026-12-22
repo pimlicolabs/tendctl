@@ -8,15 +8,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
 )
 
-// ErrUnreachable means the host could not be reached: the connection
-// failed before the command ran.
+// ErrUnreachable means the host could not be reached, or the connection to
+// it broke.
 var ErrUnreachable = errors.New("host unreachable")
 
 // Transport runs shell commands on a remote host.
 type Transport interface {
-	// Run runs command with sh on the host as the login user.
+	// Run runs command with sh on the host as the login user. What stdin
+	// gives, and its end, must reach the command while it runs: that is how
+	// a Remote stops its agent. When ctx ends, Run returns soon, whatever
+	// becomes of the command.
 	Run(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error
 	// String names the host for messages.
 	String() string
@@ -35,7 +41,20 @@ type SSH struct {
 	controlDir string
 }
 
+// outputDelay is how long a killed client's output is still waited for: the
+// process that keeps the shared connection can hold it open for as long as
+// the command on the host runs.
+const outputDelay = time.Second
+
+// ownGroup keeps a Ctrl-C in the terminal, which signals tend's whole process
+// group, from a client. tend stops the agent through the client, which then
+// brings its answer.
+var ownGroup = &syscall.SysProcAttr{Setpgid: true}
+
 func (s *SSH) String() string { return s.Destination }
+
+// socket is the control socket of the shared connection.
+func (s *SSH) socket() string { return filepath.Join(s.controlDir, "s") }
 
 func (s *SSH) args(extra ...string) ([]string, error) {
 	if s.controlDir == "" {
@@ -51,7 +70,7 @@ func (s *SSH) args(extra ...string) ([]string, error) {
 	args := []string{
 		"-o", "BatchMode=yes",
 		"-o", "ControlMaster=auto",
-		"-o", "ControlPath=" + filepath.Join(s.controlDir, "s"),
+		"-o", "ControlPath=" + s.socket(),
 		"-o", "ControlPersist=120",
 	}
 	args = append(args, s.Options...)
@@ -64,13 +83,55 @@ func (s *SSH) Run(ctx context.Context, command string, stdin io.Reader, stdout, 
 		return err
 	}
 	cmd := exec.CommandContext(ctx, "ssh", args...)
+	if _, err := os.Stat(s.socket()); err == nil {
+		cmd.SysProcAttr = ownGroup
+	} else {
+		cmd = connecting(ctx, args)
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+	cmd.WaitDelay = outputDelay
 	err = cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// The command is done, and what ssh runs for the shared connection,
+		// such as a ProxyCommand, holds its standard error.
+		err = nil
+	}
 	// ssh exits 255 when it fails itself, as opposed to the command.
 	if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee.ExitCode() == 255 {
 		return fmt.Errorf("%w: ssh %s: %w", ErrUnreachable, s.Destination, err)
 	}
 	return err
+}
+
+// connecting is the ssh that opens the shared connection. What it runs for
+// that, such as a jump host's ssh, can ask on the terminal, which only tend's
+// own process group may read, and then carries the connection for the whole
+// run. So it stays in that group, but a Ctrl-C in the terminal is ignored, by
+// it and all it runs: when ctx ends, they are ended by name.
+func connecting(ctx context.Context, args []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "sh", append([]string{"-c", `trap '' INT; exec ssh "$@"`, "ssh"}, args...)...)
+	cmd.Cancel = func() error {
+		out, _ := exec.Command("ps", "-A", "-o", "pid=,ppid=").Output()
+		children := map[int][]int{}
+		for line := range strings.Lines(string(out)) {
+			var pid, parent int
+			if n, _ := fmt.Sscan(line, &pid, &parent); n == 2 {
+				children[parent] = append(children[parent], pid)
+			}
+		}
+		// SIGTERM, at which an ssh that asks for a password turns the
+		// terminal's echo on again.
+		var end func(pid int)
+		end = func(pid int) {
+			for _, child := range children[pid] {
+				end(child)
+			}
+			syscall.Kill(pid, syscall.SIGTERM)
+		}
+		end(cmd.Process.Pid)
+		return nil
+	}
+	return cmd
 }
 
 func (s *SSH) Close() error {
@@ -85,6 +146,8 @@ func (s *SSH) Close() error {
 // Docker reaches a running container with `docker exec`.
 type Docker struct {
 	Container string
+
+	reached bool
 }
 
 func (d *Docker) String() string { return "container " + d.Container }
@@ -97,9 +160,16 @@ func (d *Docker) Run(ctx context.Context, command string, stdin io.Reader, stdou
 	args = append(args, d.Container, "sh", "-c", command)
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+	cmd.WaitDelay = outputDelay
+	// Not the first: a docker that asks for something on the terminal, such as
+	// a script that runs it with sudo, may do so only in tend's own group.
+	if d.reached {
+		cmd.SysProcAttr = ownGroup
+	}
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("docker exec: %w", err)
 	}
+	d.reached = true
 	return nil
 }
 

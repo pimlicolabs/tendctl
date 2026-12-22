@@ -36,5 +36,6 @@ Output is plain lines, with no color or progress bars.
 | 0 | Success. |
 | 1 | Error. |
 | 2 | An apply has something to do (`tend plan --detailed-exitcode`). |
-| 3 | The host could not be reached; retrying may help. |
+| 3 | The host could not be reached, or the connection to it broke; retrying may help. |
 | 4 | The host now plans differently from the saved plan, so nothing was changed (`tend apply --plan`). |
+| 130 | Cancelled with Ctrl-C: the run [stopped on the host](/docs/how-it-works/#stopping-a-run) too. A SIGTERM does the same and gives 143. |

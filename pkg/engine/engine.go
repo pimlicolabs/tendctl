@@ -51,12 +51,21 @@ func (e *Engine) emit(ev Event) {
 
 func (e *Engine) newCtx(ctx context.Context, current *string) *resource.Ctx {
 	return &resource.Ctx{
-		Context: ctx,
+		Context: resource.WithInterrupt(ctx),
 		DataDir: e.Store.DataDir(),
 		Log: func(msg string) {
 			e.emit(Event{Kind: "log", Address: *current, Message: msg})
 		},
 	}
+}
+
+// stopped returns the error of a run whose context has ended, or nil: what
+// ended it, then how far the run came.
+func stopped(ctx context.Context, format string, args ...any) error {
+	if ctx.Err() == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", context.Cause(ctx), fmt.Errorf(format, args...))
 }
 
 // Plan refreshes every resource and returns what an apply would do. It
@@ -73,6 +82,11 @@ func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (*Plan, error) {
 	}
 	var current string
 	pl, err := e.plan(e.newCtx(ctx, &current), g, st)
+	// Also without an error: a type can take a command that was stopped for
+	// one that found nothing.
+	if err := stopped(ctx, "nothing was changed"); err != nil {
+		return nil, err
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -84,6 +98,10 @@ func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (*Plan, error) {
 // ErrPlanChanged; with Problems in the plan it changes nothing either, and
 // returns ErrUndecided. What each resource changed in the state is committed
 // after it, and Apply stops at the first error.
+//
+// When ctx ends, Apply interrupts the resource it is at, or stops before the
+// next one, and returns an error that wraps context.Cause(ctx). What it had
+// finished by then is in the state.
 func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Plan, error) {
 	unlock, err := e.Store.Lock()
 	if err != nil {
@@ -97,6 +115,9 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	var current string
 	c := e.newCtx(ctx, &current)
 	pl, err := e.plan(c, g, st)
+	if err := stopped(ctx, "nothing was changed"); err != nil {
+		return nil, err
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -110,12 +131,26 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	// changed holds the resources whose change reached the host in this
 	// run; they fire the triggers that list them.
 	changed := map[string]bool{}
+	before := func(addr string) error {
+		return stopped(ctx, "stopped before %s; what came before it is done and recorded", addr)
+	}
+	// failed is err of the resource at addr, which the end of ctx explains
+	// when it came first.
+	failed := func(addr string, err error) error {
+		if stop := stopped(ctx, "stopped in the middle of %s, which can be half done: %w", addr, err); stop != nil {
+			return stop
+		}
+		return fmt.Errorf("%s: %w", addr, err)
+	}
 	remove := func(rec *state.Record) error {
 		current = rec.Address
+		if err := before(rec.Address); err != nil {
+			return err
+		}
 		a := pl.actions[recKey(rec)]
 		e.emit(Event{Kind: "start", Address: rec.Address, Action: a})
 		if err := e.deleteRecord(c, st, pl, rec); err != nil {
-			return fmt.Errorf("%s: %w", rec.Address, err)
+			return failed(rec.Address, err)
 		}
 		changed[rec.Address] = a == Delete
 		e.emit(Event{Kind: "done", Address: rec.Address, Action: a})
@@ -152,9 +187,12 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			}
 			continue
 		}
+		if err := before(addr); err != nil {
+			return pl.plan, err
+		}
 		e.emit(Event{Kind: "start", Address: addr, Action: it.change.Action})
 		if err := e.applyItem(c, st, pl, it, changed); err != nil {
-			return pl.plan, fmt.Errorf("%s: %w", addr, err)
+			return pl.plan, failed(addr, err)
 		}
 		it.there = true
 		e.emit(Event{Kind: "done", Address: addr, Action: it.change.Action})
@@ -324,6 +362,10 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 // plan would take tend's own work for what was there before, and the data
 // its removal needs would be lost.
 func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ownership, data []byte, prev map[string]any, serial int) error {
+	// The change is made: it is recorded even when the run was stopped since,
+	// or the next plan would take the resource for one that was there before.
+	defer func(ctx context.Context) { c.Context = ctx }(c.Context)
+	c.Context = context.WithoutCancel(c.Context)
 	live, ok, err := it.typ.Read(c, it.spec)
 	if err != nil {
 		err = fmt.Errorf("read after apply: %w", err)
