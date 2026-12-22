@@ -1395,6 +1395,88 @@ mount "tmp" {
 	})
 }
 
+// TestMountAutomountSwitchedOn: x-systemd.automount added to the options of
+// what is mounted already starts the automount, for which the filesystem is
+// unmounted first: systemd starts none over a mount. One in use, or a tmpfs,
+// which would lose its files, stays mounted, with its other options applied,
+// and the apply says so.
+func TestMountAutomountSwitchedOn(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-on", "tend-on")
+		names := []string{"bind", "nfs", "busy", "tmp"}
+		for _, n := range names {
+			p := "/mnt/tend-on-" + n
+			h.fixture("true", `systemctl stop "$(systemd-escape --path --suffix=automount `+p+`)" 2>/dev/null; umount -l `+p+` 2>/dev/null; umount -l `+p+` 2>/dev/null; rmdir `+p+` 2>/dev/null; true`)
+		}
+		h.fixture("mkdir -p /var/tmp/tend-on-src && echo src > /var/tmp/tend-on-src/f", "rm -rf /var/tmp/tend-on-src")
+		unit := func(n string) string {
+			return strings.TrimSpace(h.sh(`systemctl is-active "$(systemd-escape --path --suffix=automount /mnt/tend-on-` + n + `)" || true`))
+		}
+		mount := func(n, source, fstype, opts string) string {
+			return `
+mount "` + n + `" {
+  path    = "/mnt/tend-on-` + n + `"
+  source  = "` + source + `"
+  fstype  = "` + fstype + `"
+  options = [` + opts + `]
+}`
+		}
+		cfg := func(opts string) *graph.Graph {
+			return h.graph(mount("bind", "/var/tmp/tend-on-src", "none", `"bind"`+opts) +
+				mount("nfs", "127.0.0.1:/srv/tend-on", "nfs", `"_netdev"`+opts) +
+				mount("busy", "/var/tmp/tend-on-src", "none", `"bind"`+opts) +
+				mount("tmp", "tmpfs", "tmpfs", `"size=8m"`+opts))
+		}
+		h.apply(cfg(""))
+		h.sh("echo kept > /mnt/tend-on-tmp/marker")
+		h.fixture("systemd-run --quiet --unit=tend-on-hold --property=WorkingDirectory=/mnt/tend-on-busy /usr/bin/sleep 600",
+			"systemctl stop tend-on-hold 2>/dev/null; true")
+
+		on := cfg(`, "noexec", "x-systemd.automount", "x-systemd.idle-timeout=600"`)
+		logs, err := mountApplyLogs(h, on)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p := h.plan(on); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan: %+v", p)
+		}
+		for _, n := range names[:2] {
+			if got := mountedAt(h, "/mnt/tend-on-"+n); len(got) != 1 || !strings.HasPrefix(got[0], "autofs|") || unit(n) != "active" {
+				t.Fatalf("%s: %q, automount %s", n, got, unit(n))
+			}
+			h.sh("cat /mnt/tend-on-" + n + "/f")
+			if got := mountedAt(h, "/mnt/tend-on-"+n); len(got) != 2 {
+				t.Fatalf("%s after access: %q", n, got)
+			}
+			if strings.Contains(logs, "/mnt/tend-on-"+n+" ") {
+				t.Fatalf("%s: logged %q", n, logs)
+			}
+		}
+		for _, n := range names[2:] {
+			if got := mountedAt(h, "/mnt/tend-on-"+n); len(got) != 1 || strings.HasPrefix(got[0], "autofs|") || unit(n) == "active" {
+				t.Fatalf("%s: %q, automount %s", n, got, unit(n))
+			}
+			if want := "the automount of /mnt/tend-on-" + n + " starts at the next boot"; !strings.Contains(logs, want) {
+				t.Fatalf("logged %q, want %q", logs, want)
+			}
+			if got := h.sh("findmnt -n -o OPTIONS --mountpoint /mnt/tend-on-" + n); !strings.Contains(got, "noexec") {
+				t.Fatalf("%s: not remounted: %s", n, got)
+			}
+		}
+		if got := h.sh("cat /mnt/tend-on-tmp/marker"); got != "kept\n" {
+			t.Fatalf("marker: %q", got)
+		}
+		h.sh("systemctl stop tend-on-hold")
+		h.apply(h.graph(""))
+		for _, n := range names {
+			if got := mountedAt(h, "/mnt/tend-on-"+n); len(got) != 0 || h.exists("/mnt/tend-on-"+n) {
+				t.Fatalf("%s left: %q", n, got)
+			}
+		}
+	})
+}
+
 // TestMountAdoptedPasswordHidden: a CIFS entry written by hand with a
 // password, which a mount moves to credentials=, as Normalize says to:
 // plans and state show the password as its SHA-256 (conventions 3.8).

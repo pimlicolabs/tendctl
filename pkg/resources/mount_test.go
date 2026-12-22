@@ -995,3 +995,63 @@ func TestMountAutomountSwitchedOff(t *testing.T) {
 		}
 	}
 }
+
+// TestMountAutomountSwitchedOn: an entry that gains x-systemd.automount
+// while its source is mounted unmounts it and starts the automount, which
+// systemd refuses over a mount. A busy one and a tmpfs stay mounted, and
+// are remounted with the other new options.
+func TestMountAutomountSwitchedOn(t *testing.T) {
+	dir := t.TempDir()
+	bootedAt(t, dir)
+	log := fakeMount(t)
+	fakeSystemctl(t, log)
+	fstab := filepath.Join(dir, "fstab")
+	fstabAt(t, fstab)
+	point := filepath.Join(dir, "m")
+	const root = "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n"
+	autofs := "40 2 0:50 / " + point + " rw - autofs systemd-1 rw,fd=5,direct\n"
+	unmount, reload := "umount "+point, "systemctl daemon-reload"
+	start, remount := "systemctl start tend-m.automount", "mount -o remount,relatime --target "+point
+	for _, k := range []struct {
+		name, source, fstype, kernel, under, fail string
+		old                                       string
+		cmds                                      []string
+		logged                                    string
+	}{
+		{"mounted", "127.0.0.1:/srv/x", "nfs", "nfs4", "", "", "_netdev",
+			[]string{reload, unmount, start}, ""},
+		{"busy", "127.0.0.1:/srv/x", "nfs", "nfs4", "", "umount", "_netdev",
+			[]string{reload, unmount, remount},
+			"the automount of " + point + " starts at the next boot: it cannot be unmounted now: umount: " + point + ": target is busy."},
+		{"a tmpfs", "tmpfs", "tmpfs", "tmpfs", "", "", "_netdev",
+			[]string{reload, remount},
+			"the automount of " + point + " starts at the next boot: unmounting tmpfs would delete its files"},
+		{"its automount runs", "127.0.0.1:/srv/x", "nfs", "nfs4", autofs, "", "x-systemd.automount",
+			[]string{reload, remount}, ""},
+	} {
+		t.Setenv("TEND_FAIL", k.fail)
+		if err := os.WriteFile(fstab, []byte(k.source+" "+point+" "+k.fstype+" "+k.old+" 0 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mountinfoAt(t, root+k.under+"41 40 0:51 / "+point+" rw - "+k.kernel+" "+k.source+" rw\n")
+		var logged []string
+		c := &resource.Ctx{Context: context.Background(), Log: func(m string) { logged = append(logged, m) }}
+		s := &MountSpec{Path: point, Source: k.source, FSType: k.fstype, Options: []string{"_netdev", "x-systemd.automount"}}
+		cur, _, err := (mountImpl{}).Read(c, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := (mountImpl{}).Update(c, s, cur, mountData{}); err != nil {
+			t.Errorf("%s: %v", k.name, err)
+		}
+		if got := mountRan(t, log); !reflect.DeepEqual(got, k.cmds) {
+			t.Errorf("%s: ran %q, want %q", k.name, got, k.cmds)
+		}
+		if got := strings.Join(logged, "\n"); got != k.logged {
+			t.Errorf("%s: logged %q, want %q", k.name, got, k.logged)
+		}
+		if b, _ := os.ReadFile(fstab); string(b) != s.line()+"\n" {
+			t.Errorf("%s: fstab %q", k.name, b)
+		}
+	}
+}

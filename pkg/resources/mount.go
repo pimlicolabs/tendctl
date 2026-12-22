@@ -26,7 +26,7 @@ type MountSpec struct {
 	Path      string   `hcl:"path" json:"path" doc:"Absolute path of the mount point. A missing one is created, mode 0755, when tend mounts it, and deleted, if empty, when the resource is removed."`
 	Source    string   `hcl:"source" json:"source" doc:"What to mount, as fstab writes it: \"/dev/vdb1\", \"UUID=...\", \"LABEL=...\", \"host:/export\" for NFS, \"//host/share\" for CIFS, a directory for a bind mount, an image file, or \"tmpfs\"."`
 	FSType    string   `hcl:"fstype" json:"fstype" doc:"Filesystem type: \"ext4\", \"xfs\", \"nfs\", \"cifs\", \"tmpfs\", or \"none\" for a bind mount."`
-	Options   []string `hcl:"options,optional" json:"options,omitempty" doc:"Mount options, one per element, as in fstab: [\"noatime\", \"nofail\"]. A change remounts the filesystem; when the kernel refuses the remount, or an option of the filesystem is dropped, which a remount keeps, tend unmounts and mounts it. A change never unmounts tmpfs, which would delete its files: a remount the kernel refuses fails, and a dropped option stays until the next mount, as on a busy filesystem. Dropping x-systemd.automount stops the automount, which unmounts what it mounted, unless that is tmpfs: then it fails. Default [\"defaults\"]."`
+	Options   []string `hcl:"options,optional" json:"options,omitempty" doc:"Mount options, one per element, as in fstab: [\"noatime\", \"nofail\"]. A change remounts the filesystem; when the kernel refuses the remount, or an option of the filesystem is dropped, which a remount keeps, tend unmounts and mounts it. A change never unmounts tmpfs, which would delete its files: a remount the kernel refuses fails, and a dropped option stays until the next mount, as on a busy filesystem. Adding x-systemd.automount unmounts the filesystem and starts its automount; for tmpfs and a busy filesystem, that waits for the next boot. Dropping x-systemd.automount stops the automount, which unmounts what it mounted, unless that is tmpfs: then it fails. Default [\"defaults\"]."`
 	Passno    int      `hcl:"passno,optional" json:"passno,omitempty" doc:"fsck order at boot: 0 (never, the default), 1 for the root filesystem, 2 for the others."`
 	FstabOnly bool     `hcl:"fstab_only,optional" json:"fstab_only,omitempty" doc:"Only write the fstab line: tend neither mounts nor unmounts the filesystem, as for removable media."`
 }
@@ -317,7 +317,7 @@ func stopAutomount(c *resource.Ctx, path string) error {
 // fstab line already written: something else on top is unmounted, then
 // the line is mounted (an automount is started); a mount of the source
 // whose entry changed from one with the options old (nil: none) takes the
-// new one (remount). It returns the topmost directory it made, and whether
+// new one (switchOnAutomount, remount). It returns the topmost directory it made, and whether
 // it unmounted anything.
 func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (created string, unmounted bool, err error) {
 	top, matched, err := s.top(c)
@@ -343,10 +343,48 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 		}
 		return created, unmounted, mountEntry(c, s.Path, s.Options)
 	case changed && top.FSType != "autofs":
+		if s.automount() && systemdBooted() {
+			again, err := switchOnAutomount(c, s, top)
+			if again || err != nil {
+				return "", unmounted || again, err
+			}
+		}
 		again, err := remount(c, s.Path, top, old, s.Options)
 		return "", unmounted || again, err
 	}
 	return "", unmounted, nil
+}
+
+// switchOnAutomount starts the automount of the spec's entry, already
+// written, while its source, top, is mounted without one. systemd starts
+// none over a mount, so the source is unmounted first, and mounted when it
+// is used. One that is busy or memory-backed stays mounted, and the
+// automount starts at the next boot, as logged (conventions 3.14). It
+// reports whether it unmounted.
+func switchOnAutomount(c *resource.Ctx, s *MountSpec, top *mountInfo) (bool, error) {
+	content, err := os.ReadFile(mountinfoPath)
+	if err != nil {
+		return false, err
+	}
+	if automounted(parseMountinfo(content), kernelPath(s.Path)) {
+		return false, nil // it runs: top is what it mounted
+	}
+	why := ""
+	if slices.Contains(memoryFilesystems, top.FSType) {
+		why = "unmounting " + top.FSType + " would delete its files"
+	} else if out, err := unmount(c, s.Path, top); err != nil {
+		why = "it cannot be unmounted now: " + execMessage(out, err)
+	} else {
+		return true, mountEntry(c, s.Path, s.Options)
+	}
+	c.Logf("the automount of %s starts at the next boot: %s", s.Path, why)
+	return false, nil
+}
+
+// automounted reports whether an automount's autofs is mounted at point,
+// alone or under what it mounted.
+func automounted(mounts []mountInfo, point string) bool {
+	return slices.ContainsFunc(mounts, func(m mountInfo) bool { return m.Point == point && m.FSType == "autofs" })
 }
 
 // networkFilesystems have a server, as the kernel names their types.
