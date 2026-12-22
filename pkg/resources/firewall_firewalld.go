@@ -220,31 +220,31 @@ func (f *fwd) offlineQuery(args ...string) (bool, error) {
 	return err == nil, err
 }
 
-// target is a zone's saved target.
-func (f *fwd) target(zone string) (string, error) {
+// target is the default zone's saved target.
+func (f *fwd) target() (string, error) {
 	if !f.running {
-		return f.offlineLine("--zone="+zone, "--get-target")
+		return f.offlineLine("--zone="+f.zone, "--get-target")
 	}
-	p, err := f.zonePath(zone)
+	p, err := f.zonePath(f.zone)
 	if err != nil {
 		return "", err
 	}
 	return f.callString(p, fwdConfigZone, "getTarget")
 }
 
-// setTarget saves a zone's target, and reloads a running firewalld so it
-// takes effect.
-func (f *fwd) setTarget(zone, target string) error {
+// setTarget saves the default zone's target, and reloads a running
+// firewalld so it takes effect.
+func (f *fwd) setTarget(target string) error {
 	if !f.running {
-		f.c.Logf("firewall-offline-cmd --zone=%s --set-target=%s", zone, target)
-		_, err := f.offline("--zone="+zone, "--set-target="+target)
+		f.c.Logf("firewall-offline-cmd --zone=%s --set-target=%s", f.zone, target)
+		_, err := f.offline("--zone="+f.zone, "--set-target="+target)
 		return err
 	}
-	p, err := f.zonePath(zone)
+	p, err := f.zonePath(f.zone)
 	if err != nil {
 		return err
 	}
-	f.c.Logf("firewalld: set the target of zone %s to %s, and reload", zone, target)
+	f.c.Logf("firewalld: set the target of zone %s to %s, and reload", f.zone, target)
 	if _, err := f.call(p, fwdConfigZone, "setTarget", "s", target); err != nil {
 		return err
 	}
@@ -257,21 +257,21 @@ func (firewalldTool) state(c *resource.Ctx) (fwState, error) {
 	if err != nil {
 		return fwState{}, err
 	}
-	target, err := f.target(f.zone)
+	target, err := f.target()
 	if err != nil {
 		return fwState{}, err
 	}
-	return fwState{Enabled: unitEnabled(c, "firewalld"), Running: f.running, Incoming: target, Zone: f.zone}, nil
+	return fwState{Enabled: unitEnabled(c, "firewalld"), Running: f.running, Incoming: target}, nil
 }
 
 // denyIncoming gives the default zone the target "default", which rejects
 // what no rule allows.
-func (firewalldTool) denyIncoming(c *resource.Ctx, st fwState) error {
+func (firewalldTool) denyIncoming(c *resource.Ctx) error {
 	f, err := openFirewalld(c)
 	if err != nil {
 		return err
 	}
-	return f.setTarget(f.zone, "default")
+	return f.setTarget("default")
 }
 
 func (firewalldTool) turnOn(c *resource.Ctx, st fwState) error {
@@ -280,35 +280,6 @@ func (firewalldTool) turnOn(c *resource.Ctx, st fwState) error {
 	}
 	_, err := runLogged(c, "systemctl", "enable", "--now", "firewalld")
 	return err
-}
-
-func (t firewalldTool) restore(c *resource.Ctx, d firewallData) error {
-	st, err := t.state(c)
-	if err != nil {
-		return err
-	}
-	if !d.Running && st.Running {
-		if _, err := runLogged(c, "systemctl", "stop", "firewalld"); err != nil {
-			return err
-		}
-	}
-	if !d.Enabled && st.Enabled {
-		if _, err := runLogged(c, "systemctl", "disable", "firewalld"); err != nil {
-			return err
-		}
-	}
-	if d.Zone == "" || d.Incoming == "" {
-		return nil
-	}
-	f, err := openFirewalld(c)
-	if err != nil {
-		return err
-	}
-	target, err := f.target(d.Zone)
-	if err != nil || target == d.Incoming {
-		return err
-	}
-	return f.setTarget(d.Zone, d.Incoming)
 }
 
 func (firewalldTool) reload(c *resource.Ctx) error {
@@ -356,45 +327,31 @@ func (firewalldTool) readPort(c *resource.Ctx, r portRule) (saved, live bool, er
 	return saved, live, err
 }
 
-// addPort saves the rule, then adds it to the running firewall unless it
-// is live already, as a rule added without --permanent is; D records that,
-// so removal leaves it. A failed runtime add takes back the saved rule it
-// added.
-func (firewalldTool) addPort(c *resource.Ctx, r portRule) (portData, error) {
+// addPort adds the rule to the running firewall, unless it is live already,
+// as a rule added without --permanent is, and saves it. It is saved last: a
+// failure leaves no saved rule, which the next plan would take for one that
+// was there before tend.
+func (firewalldTool) addPort(c *resource.Ctx, r portRule) error {
 	f, err := openFirewalld(c)
 	if err != nil {
-		return portData{}, err
+		return err
 	}
 	rule := richRule(r)
 	if !f.running {
 		c.Logf("firewall-offline-cmd --zone=%s --add-rich-rule=%s", f.zone, rule)
 		_, err := f.offline("--zone="+f.zone, "--add-rich-rule="+rule)
-		return portData{}, err
+		return err
 	}
 	p, err := f.zonePath(f.zone)
 	if err != nil {
-		return portData{}, err
-	}
-	live, err := f.callBool(fwdPath, fwdZone, "queryRichRule", "ss", f.zone, rule)
-	if err != nil {
-		return portData{}, err
+		return err
 	}
 	c.Logf("firewalld: add %s to zone %s", rule, f.zone)
-	_, err = f.call(p, fwdConfigZone, "addRichRule", "s", rule)
-	added := err == nil
-	if err != nil && !fwdFailed(err, "ALREADY_ENABLED") {
-		return portData{}, err
-	}
-	if live {
-		return portData{Live: true}, nil
-	}
 	if err := f.addLive(rule); err != nil {
-		if added {
-			f.call(p, fwdConfigZone, "removeRichRule", "s", rule)
-		}
-		return portData{}, err
+		return err
 	}
-	return portData{}, nil
+	_, err = f.call(p, fwdConfigZone, "addRichRule", "s", rule)
+	return err
 }
 
 // addLive adds a rule to the running firewall only.
@@ -415,9 +372,8 @@ func (firewalldTool) addLive(c *resource.Ctx, r portRule) error {
 	return f.addLive(richRule(r))
 }
 
-// deletePort removes the saved rule, and the live one unless it was live
-// before tend.
-func (firewalldTool) deletePort(c *resource.Ctx, r portRule, d portData) error {
+// deletePort removes the saved rule and the live one.
+func (firewalldTool) deletePort(c *resource.Ctx, r portRule) error {
 	f, err := openFirewalld(c)
 	if err != nil {
 		return err
@@ -432,16 +388,9 @@ func (firewalldTool) deletePort(c *resource.Ctx, r portRule, d portData) error {
 	if err != nil {
 		return err
 	}
-	if d.Live {
-		c.Logf("firewalld: remove %s from zone %s, saved only: it was live before tend", rule, f.zone)
-	} else {
-		c.Logf("firewalld: remove %s from zone %s", rule, f.zone)
-	}
+	c.Logf("firewalld: remove %s from zone %s", rule, f.zone)
 	if _, err := f.call(p, fwdConfigZone, "removeRichRule", "s", rule); err != nil && !fwdFailed(err, "NOT_ENABLED") {
 		return err
-	}
-	if d.Live {
-		return nil
 	}
 	if _, err := f.call(fwdPath, fwdZone, "removeRichRule", "ss", f.zone, rule); err != nil && !fwdFailed(err, "NOT_ENABLED") {
 		return err
@@ -509,8 +458,7 @@ func (f *fwd) servicePorts(name string) ([]string, error) {
 	return f.callStrings(p, fwdConfigSvc, "getPorts")
 }
 
-// sshBlocked: a removal deletes the saved rule, whatever was live.
-func (firewalldTool) sshBlocked(c *resource.Ctx, ports []int, del *portRemoval) (int, error) {
+func (firewalldTool) sshBlocked(c *resource.Ctx, ports []int, del *portRule) (int, error) {
 	f, err := openFirewalld(c)
 	if err != nil {
 		return 0, err
@@ -521,7 +469,7 @@ func (firewalldTool) sshBlocked(c *resource.Ctx, ports []int, del *portRemoval) 
 	}
 	var skip []string
 	if del != nil {
-		skip = richTokens(richRule(del.rule))
+		skip = richTokens(richRule(*del))
 	}
 	return fwdSSHBlocked(z, ports, skip, f.servicePorts)
 }

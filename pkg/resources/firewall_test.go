@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -97,25 +96,22 @@ func TestFirewallSchema(t *testing.T) {
 	}
 }
 
-func TestFirewallDataUndoes(t *testing.T) {
-	for _, tc := range []struct {
-		d    firewallData
-		want bool
-	}{
-		{firewallData{Enabled: true, Running: true, Incoming: "DROP"}, false},
-		{firewallData{Enabled: true, Running: true, Incoming: "REJECT"}, false},
-		{firewallData{Enabled: true, Running: true, Incoming: "default", Zone: "public"}, false},
-		{firewallData{Enabled: true, Running: true, Incoming: "%%REJECT%%", Zone: "block"}, false},
-		{firewallData{Enabled: true, Running: true, Incoming: "ACCEPT"}, true},
-		{firewallData{Enabled: false, Running: true, Incoming: "DROP"}, true},
-		{firewallData{Enabled: true, Running: false, Incoming: "DROP"}, true},
-	} {
-		if got := tc.d.undoes(); got != tc.want {
-			t.Errorf("%+v: undoes %v, want %v", tc.d, got, tc.want)
+func TestFirewallObserved(t *testing.T) {
+	for raw, want := range map[string]string{"DROP": "deny", "REJECT": "deny", "default": "deny", "%%REJECT%%": "deny", "ACCEPT": "allow", "accept": "allow"} {
+		if got := (fwState{Enabled: true, Incoming: raw}).observed(); got != (firewallObserved{Enabled: true, Incoming: want}) {
+			t.Errorf("%s: observed %+v", raw, got)
 		}
 	}
-	if got := (fwState{Enabled: true, Incoming: "accept"}).observed(); got != (firewallObserved{Enabled: true, Incoming: "allow"}) {
-		t.Errorf("observed: %+v", got)
+}
+
+// Removing the firewall leaves it as it is: nothing on the host is read or
+// run, as this host may have none.
+func TestFirewallIsASetting(t *testing.T) {
+	if !(firewallImpl{}).Setting(nil, &FirewallSpec{}) {
+		t.Error("firewall is no setting")
+	}
+	if err := (firewallImpl{}).Delete(nil, &FirewallSpec{}, struct{}{}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -130,20 +126,12 @@ func (f namedFirewall) configDir() string { return f.dir }
 
 func TestToolNeededToRemove(t *testing.T) {
 	dir := t.TempDir()
-	err := toolNeededToRemove(namedFirewall{dir: dir}, `firewall_port "443/tcp"`)
+	err := toolNeededToRemove(namedFirewall{dir: dir}, "443/tcp")
 	if err == nil || err.Error() != `ufw is needed to remove firewall_port "443/tcp": remove it before ufw (depends_on), or set lifecycle { on_remove = "forget" }` {
 		t.Fatalf("got %v", err)
 	}
-	if err := toolNeededToRemove(namedFirewall{dir: filepath.Join(dir, "purged")}, `firewall "firewall"`); err != nil {
+	if err := toolNeededToRemove(namedFirewall{dir: filepath.Join(dir, "purged")}, "443/tcp"); err != nil {
 		t.Fatalf("purged: %v", err)
-	}
-}
-
-func TestPortDeleteKeepsWhatExisted(t *testing.T) {
-	// Nothing on the host is read or run: this host may have no firewall.
-	s := FirewallPortSpec{Port: "22", Protocol: "tcp"}
-	if err := (firewallPortImpl{}).Delete(nil, &s, portData{Existed: true}); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -215,11 +203,12 @@ func TestUfwTuples(t *testing.T) {
 	if len(v4) != 13 || len(v6) != 3 {
 		t.Fatalf("parsed %d and %d tuples", len(v4), len(v6))
 	}
-	if want := (ufwTuple{Action: "allow", Proto: "tcp", DPort: "22", Dst: "0.0.0.0/0", SPort: "any", Src: "0.0.0.0/0", App: true, Dir: "in"}); v4[10] != want {
+	if want := (ufwTuple{Action: "allow", Proto: "tcp", DPort: "22", Dst: "0.0.0.0/0", SPort: "any", Src: "0.0.0.0/0", App: true, Dir: "in",
+		Text: "allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH - in"}); v4[10] != want {
 		t.Fatalf("app tuple: %+v", v4[10])
 	}
-	if v4[4].Comment != "707265" || v4[4].String() != "allow tcp 8081 0.0.0.0/0 any 0.0.0.0/0 in comment=707265" {
-		t.Fatalf("comment tuple: %+v, %s", v4[4], v4[4])
+	if v4[4].Dir != "in" || v4[4].Text != "allow tcp 8081 0.0.0.0/0 any 0.0.0.0/0 in comment=707265" {
+		t.Fatalf("comment tuple: %+v", v4[4])
 	}
 	has := func(tuples []ufwTuple, r portRule, v6 bool) bool {
 		return slices.ContainsFunc(tuples, func(tu ufwTuple) bool { return tu.inSlot(r, v6) && tu.allows() })
@@ -347,136 +336,58 @@ func TestUfwCommands(t *testing.T) {
 	)
 	r23 := ufwRule(t, "23", "tcp", "")
 	h := func(line string, v6, kept bool) ufwHalf { return ufwHalfOf(t, line, v6, kept) }
-	// added is the halves after the add: tend's allow in each half it
-	// added.
-	added := func(r portRule, halves []ufwHalf, ops []ufwOp) []ufwHalf {
-		out := slices.Clone(halves)
-		for i, half := range out {
-			if ops[i].verb == nil {
-				continue
-			}
-			src := ufwAny(half.v6).String()
-			if r.Source.IsValid() {
-				src = sourceText(r.Source)
-			}
-			out[i].tuple = &ufwTuple{Action: "allow", Proto: r.Proto, DPort: ufwPort(r.Port), Dst: ufwAny(half.v6).String(), SPort: "any", Src: src, Dir: "in"}
-		}
-		return out
-	}
 	for _, tc := range []struct {
-		name   string
-		r      portRule
-		halves []ufwHalf // before tend
-		add    string
-		data   portData
-		del    string // after the add
+		name     string
+		r        portRule
+		halves   []ufwHalf
+		add, del string
 	}{
-		{"nothing before", r23, []ufwHalf{h("", false, true), h("", true, true)},
-			"allow proto tcp from any to any port 23", portData{},
-			"delete allow proto tcp from any to any port 23"},
+		{"nothing there", r23, []ufwHalf{h("", false, true), h("", true, true)},
+			"allow proto tcp from any to any port 23", ""},
 		{"no IPv6 in the kernel", r23, []ufwHalf{h("", false, true)},
-			"allow proto tcp from any to any port 23", portData{},
-			"delete allow proto tcp from any to any port 23"},
+			"allow proto tcp from any to any port 23", ""},
 		{"IPv6 dormant", r23, []ufwHalf{h("", false, true), h("", true, false)},
-			"allow proto tcp from any to any port 23", portData{},
-			"delete allow proto tcp from any to any port 23"},
-		{"a deny rule", r23, []ufwHalf{h(deny4, false, true), h(deny6, true, true)},
-			"allow proto tcp from any to any port 23", portData{IPv4: deny4, IPv6: deny6},
-			"deny proto tcp from any to any port 23"},
+			"allow proto tcp from any to any port 23", ""},
+		{"both halves allow", r23, []ufwHalf{h(allow4, false, true), h(allow6, true, true)},
+			"", "delete allow proto tcp from any to any port 23"},
 		{"the IPv4 half only", r23, []ufwHalf{h(allow4, false, true), h("", true, true)},
-			"allow proto tcp from ::/0 to any port 23", portData{IPv4: allow4},
-			"delete allow proto tcp from ::/0 to any port 23"},
+			"allow proto tcp from ::/0 to any port 23", "delete allow proto tcp from 0.0.0.0/0 to any port 23"},
+		{"an IPv4 allow, no IPv6 in the kernel", r23, []ufwHalf{h(allow4, false, true)},
+			"", "delete allow proto tcp from any to any port 23"},
+		{"both allow, IPv6 turned off since", r23, []ufwHalf{h(allow4, false, true), h(allow6, true, false)},
+			"", "delete allow proto tcp from 0.0.0.0/0 to any port 23; delete allow proto tcp from ::/0 to any port 23 [dormant]"},
+		{"logged", r23, []ufwHalf{h("allow_log tcp 23 0.0.0.0/0 any 0.0.0.0/0 in", false, true), h("allow_log tcp 23 ::/0 any ::/0 in", true, true)},
+			"", "delete allow log proto tcp from any to any port 23"},
+		{"one half logged", r23, []ufwHalf{h("allow_log-all tcp 23 0.0.0.0/0 any 0.0.0.0/0 in comment=78", false, true), h(allow6, true, true)},
+			"", "delete allow log-all proto tcp from 0.0.0.0/0 to any port 23; delete allow proto tcp from ::/0 to any port 23"},
+		// A rule of another action: replaced, but not deleted, as it was
+		// made after tend's.
+		{"a deny rule", r23, []ufwHalf{h(deny4, false, true), h(deny6, true, true)},
+			"allow proto tcp from any to any port 23", ""},
 		{"an IPv4 deny, an IPv6 allow", r23, []ufwHalf{h(deny4, false, true), h(allow6, true, true)},
-			"allow proto tcp from 0.0.0.0/0 to any port 23", portData{IPv4: deny4, IPv6: allow6},
-			"deny proto tcp from 0.0.0.0/0 to any port 23"},
+			"allow proto tcp from 0.0.0.0/0 to any port 23", "delete allow proto tcp from ::/0 to any port 23"},
 		{"a logged limit with a comment, IPv6 none", r23, []ufwHalf{h(limit4, false, true), h("", true, true)},
-			"allow proto tcp from any to any port 23", portData{IPv4: limit4},
-			"limit log-all proto tcp from 0.0.0.0/0 to any port 23 comment x y é; delete allow proto tcp from ::/0 to any port 23"},
+			"allow proto tcp from any to any port 23", ""},
 		{"a dormant deny", r23, []ufwHalf{h("", false, true), h(deny6, true, false)},
-			"allow proto tcp from any to any port 23", portData{IPv6: deny6},
-			"delete allow proto tcp from any to any port 23"},
+			"allow proto tcp from any to any port 23", ""},
 		{"a source", ufwRule(t, "514", "udp", "1.2.3.4/32"), []ufwHalf{h("reject udp 514 0.0.0.0/0 any 1.2.3.4 in", false, true)},
-			"allow proto udp from 1.2.3.4 to any port 514", portData{IPv4: "reject udp 514 0.0.0.0/0 any 1.2.3.4 in"},
-			"reject proto udp from 1.2.3.4 to any port 514"},
-		{"an IPv6 source", ufwRule(t, "25", "tcp", "2001:db8::/32"), []ufwHalf{h("", true, true)},
-			"allow proto tcp from 2001:db8::/32 to any port 25", portData{},
-			"delete allow proto tcp from 2001:db8::/32 to any port 25"},
+			"allow proto udp from 1.2.3.4 to any port 514", ""},
+		{"a source that is allowed", ufwRule(t, "514", "udp", "1.2.3.4/32"), []ufwHalf{h("allow udp 514 0.0.0.0/0 any 1.2.3.4 in", false, true)},
+			"", "delete allow proto udp from 1.2.3.4 to any port 514"},
 		{"an IPv6 source, IPv6 off", ufwRule(t, "25", "tcp", "2001:db8::/32"), []ufwHalf{h("", true, false)},
-			"allow proto tcp from 2001:db8::/32 to any port 25 [dormant]", portData{},
-			"delete allow proto tcp from 2001:db8::/32 to any port 25 [dormant]"},
+			"allow proto tcp from 2001:db8::/32 to any port 25 [dormant]", ""},
+		{"an IPv6 source that is allowed, IPv6 off", ufwRule(t, "25", "tcp", "2001:db8::/32"), []ufwHalf{h("allow tcp 25 ::/0 any 2001:db8::/32 in", true, false)},
+			"", "delete allow proto tcp from 2001:db8::/32 to any port 25 [dormant]"},
 		{"a range", ufwRule(t, "60000-61000", "udp", ""), []ufwHalf{h("", false, true), h("", true, true)},
-			"allow proto udp from any to any port 60000:61000", portData{},
-			"delete allow proto udp from any to any port 60000:61000"},
+			"allow proto udp from any to any port 60000:61000", ""},
 	} {
-		addOps := ufwAddOps(tc.r, tc.halves)
-		if got := joinUfwCommands(ufwCommands(tc.r, tc.halves, addOps)); got != tc.add {
+		if got := joinUfwCommands(ufwCommands(tc.r, tc.halves, ufwAddVerbs(tc.r, tc.halves))); got != tc.add {
 			t.Errorf("%s: add %q, want %q", tc.name, got, tc.add)
 		}
-		after := added(tc.r, tc.halves, addOps)
-		ops, err := ufwDeleteOps(after, tc.data)
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		if got := joinUfwCommands(ufwCommands(tc.r, after, ops)); got != tc.del {
+		if got := joinUfwCommands(ufwCommands(tc.r, tc.halves, ufwDeleteVerbs(tc.halves))); got != tc.del {
 			t.Errorf("%s: delete %q, want %q", tc.name, got, tc.del)
 		}
 	}
-
-	// Removal from the halves as they are then, changed by hand or by
-	// IPV6.
-	for _, tc := range []struct {
-		name   string
-		halves []ufwHalf
-		data   portData
-		del    string
-	}{
-		{"tend's halves, IPv6 turned off since", []ufwHalf{h(tuple4(23), false, true), h(allow6, true, false)}, portData{},
-			"delete allow proto tcp from 0.0.0.0/0 to any port 23; delete allow proto tcp from ::/0 to any port 23 [dormant]"},
-		{"a replaced deny, IPv6 turned off since", []ufwHalf{h(tuple4(23), false, true), h(allow6, true, false)}, portData{IPv4: deny4, IPv6: deny6},
-			"deny proto tcp from 0.0.0.0/0 to any port 23; deny proto tcp from ::/0 to any port 23 [dormant]"},
-		{"a dormant half that allowed before", []ufwHalf{h(tuple4(23), false, true), h(allow6, true, false)}, portData{IPv6: allow6},
-			"delete allow proto tcp from any to any port 23"},
-		{"logged by hand", []ufwHalf{h("allow_log tcp 23 0.0.0.0/0 any 0.0.0.0/0 in", false, true), h("allow_log tcp 23 ::/0 any ::/0 in", true, true)}, portData{},
-			"delete allow log proto tcp from any to any port 23"},
-		{"logged by hand, one half all", []ufwHalf{h("allow_log-all tcp 23 0.0.0.0/0 any 0.0.0.0/0 in comment=78", false, true), h(allow6, true, true)}, portData{},
-			"delete allow log-all proto tcp from 0.0.0.0/0 to any port 23; delete allow proto tcp from ::/0 to any port 23"},
-		{"a deny made by hand since: a person's", []ufwHalf{h(deny4, false, true), h(allow6, true, true)}, portData{},
-			"delete allow proto tcp from ::/0 to any port 23"},
-		{"gone already", []ufwHalf{h("", false, true), h("", true, true)}, portData{}, ""},
-		{"the replaced deny back already", []ufwHalf{h(deny4, false, true), h(deny6, true, true)}, portData{IPv4: deny4, IPv6: deny6}, ""},
-		{"the replaced deny's half gone", []ufwHalf{h("", false, true), h(deny6, true, true)}, portData{IPv4: deny4, IPv6: deny6},
-			"deny proto tcp from 0.0.0.0/0 to any port 23"},
-	} {
-		ops, err := ufwDeleteOps(tc.halves, tc.data)
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		if got := joinUfwCommands(ufwCommands(r23, tc.halves, ops)); got != tc.del {
-			t.Errorf("%s: delete %q, want %q", tc.name, got, tc.del)
-		}
-	}
-
-	// A half that allows already is the rule: nothing to add.
-	halves := []ufwHalf{h(allow4, false, true), h(allow6, true, true)}
-	if got := ufwCommands(r23, halves, ufwAddOps(r23, halves)); got != nil {
-		t.Errorf("both halves allow: %q", joinUfwCommands(got))
-	}
-	// Removal leaves the halves that allowed before tend.
-	ops, err := ufwDeleteOps(halves, portData{IPv4: allow4, IPv6: allow6})
-	if err != nil || ufwCommands(r23, halves, ops) != nil {
-		t.Errorf("both halves allowed before: %q, %v", joinUfwCommands(ufwCommands(r23, halves, ops)), err)
-	}
-	if _, err := ufwDeleteOps(halves, portData{IPv4: "broken"}); err == nil {
-		t.Error("a broken tuple: no error")
-	}
-	if _, err := ufwDeleteOps(halves, portData{IPv4: "deny tcp 23 0.0.0.0/0 any 0.0.0.0/0 in comment=zz"}); err == nil {
-		t.Error("a broken comment: no error")
-	}
-}
-
-// tuple4 is tend's IPv4 allow for a TCP port.
-func tuple4(port int) string {
-	return "allow tcp " + strconv.Itoa(port) + " 0.0.0.0/0 any 0.0.0.0/0 in"
 }
 
 func TestUfwSSHBlocked(t *testing.T) {
@@ -514,36 +425,22 @@ func TestUfwSSHBlocked(t *testing.T) {
 
 	// The tuples a removal leaves, for the delete guard.
 	ssh := ufwRule(t, "22", "tcp", "")
-	const (
-		allow = "allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"
-		limit = "limit tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"
-	)
+	const allow = "allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"
 	for _, tc := range []struct {
 		name   string
 		tuples []ufwTuple
-		data   portData
 		want   int
 	}{
-		{"tend's rule, the only one", tuples(allow), portData{}, 22},
-		{"tend's rule, another stays", tuples(allow, "allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"), portData{}, 0},
-		{"a limit rule put back", tuples(allow), portData{IPv4: limit}, 0},
-		{"a deny rule put back", tuples(allow), portData{IPv4: "deny tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22},
-		{"the IPv4 half kept", tuples(allow + " comment=707265"), portData{IPv4: allow + " comment=707265"}, 0},
-		{"tend's rule, logged by hand", tuples("allow_log tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"), portData{}, 22},
-		{"a deny made by hand since: a person's, which stays", tuples("deny tcp 22 0.0.0.0/0 any 0.0.0.0/0 in", "allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"), portData{}, 0},
-		{"a limit rule put back where the half is gone", tuples("allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in"), portData{IPv4: limit}, 0},
-		{"gone already", tuples("allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in"), portData{}, 22},
+		{"the only one", tuples(allow), 22},
+		{"with a comment", tuples(allow + " comment=707265"), 22},
+		{"logged by hand", tuples("allow_log tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"), 22},
+		{"another stays", tuples(allow, "allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"), 0},
+		{"a limit made by hand since stays", tuples("limit tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"), 0},
+		{"gone already", tuples("allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in"), 22},
 	} {
-		after, err := ufwAfterDelete(tc.tuples, ssh, tc.data)
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		if got := ufwSSHBlocked(after, []int{22}); got != tc.want {
+		if got := ufwSSHBlocked(ufwWithout(tc.tuples, ssh), []int{22}); got != tc.want {
 			t.Errorf("%s: blocked %d, want %d", tc.name, got, tc.want)
 		}
-	}
-	if _, err := ufwAfterDelete(tuples(allow), ssh, portData{IPv4: "broken"}); err == nil {
-		t.Error("a broken tuple: no error")
 	}
 }
 

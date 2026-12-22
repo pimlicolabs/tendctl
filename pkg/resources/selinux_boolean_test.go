@@ -119,10 +119,9 @@ func TestBooleanCommands(t *testing.T) {
 		{"both differ: -P alone", b(off, off), b(on, on), [][]string{{"-P", "x", "on"}}},
 		{"only live differs: no rebuild", b(off, on), b(on, on), [][]string{{"x", "on"}}},
 		{"only the store differs", b(on, off), b(on, on), [][]string{{"-P", "x", "on"}}},
-		{"restore live on, boot off", b(on, on), b(on, off), [][]string{{"-P", "x", "off"}, {"x", "on"}}},
-		{"restore live off, boot on", b(off, off), b(off, on), [][]string{{"-P", "x", "on"}, {"x", "off"}}},
-		{"restore the live value", b(on, off), b(off, off), [][]string{{"x", "off"}}},
-		{"restore the store", b(on, on), b(on, off), [][]string{{"-P", "x", "off"}, {"x", "on"}}},
+		{"live on, boot off", b(on, on), b(on, off), [][]string{{"-P", "x", "off"}, {"x", "on"}}},
+		{"live off, boot on", b(off, off), b(off, on), [][]string{{"-P", "x", "on"}, {"x", "off"}}},
+		{"only live differs, off", b(on, off), b(off, off), [][]string{{"x", "off"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := booleanCommands("x", tc.cur, tc.want); !reflect.DeepEqual(got, tc.cmds) {
@@ -184,7 +183,7 @@ func setseboolRuns(t *testing.T, log string) []string {
 	return readLines(t, log)
 }
 
-func TestSELinuxBooleanReadCreateDelete(t *testing.T) {
+func TestSELinuxBooleanReadCreateUpdate(t *testing.T) {
 	c := &resource.Ctx{Context: context.Background()}
 	impl := selinuxBooleanImpl{}
 	const list = "tend_test                      (on   ,  off)  tend_test\n" +
@@ -202,41 +201,23 @@ func TestSELinuxBooleanReadCreateDelete(t *testing.T) {
 		}
 	})
 
-	t.Run("adopt, update and restore", func(t *testing.T) {
+	t.Run("create, update and remove", func(t *testing.T) {
 		log := fakeSELinux(t, list, false)
-		existing := selinuxBooleanObserved{Value: true}
-		d, err := impl.Create(c, spec, &existing)
-		if err != nil || d.Original == nil || *d.Original != existing {
-			t.Fatalf("Create = %+v, %v", d, err)
-		}
-		if err := impl.Update(c, &SELinuxBooleanSpec{Name: "tend_test"}, selinuxBooleanObserved{Value: true}, d); err != nil {
+		if _, err := impl.Create(c, spec, &selinuxBooleanObserved{Value: true}); err != nil {
 			t.Fatal(err)
 		}
-		// The fake's list still says (on, off): Delete has nothing to do.
-		if err := impl.Delete(c, spec, d); err != nil {
+		if err := impl.Update(c, &SELinuxBooleanSpec{Name: "tend_test"}, selinuxBooleanObserved{Value: true}, struct{}{}); err != nil {
 			t.Fatal(err)
 		}
-		// From the store's (off, off), restoring (on, off) sets the live value.
-		if err := impl.Delete(c, &SELinuxBooleanSpec{Name: "httpd_can_network_connect"}, d); err != nil {
+		// A setting: removal leaves the values.
+		if !impl.Setting(c, spec) {
+			t.Fatal("selinux_boolean is no setting")
+		}
+		if err := impl.Delete(c, spec, struct{}{}); err != nil {
 			t.Fatal(err)
 		}
-		want := []string{"-P tend_test on", "tend_test off", "httpd_can_network_connect on"}
-		if got := setseboolRuns(t, log); !reflect.DeepEqual(got, want) {
+		if got, want := setseboolRuns(t, log), []string{"-P tend_test on", "tend_test off"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("setsebool ran %q, want %q", got, want)
-		}
-	})
-
-	t.Run("removal after tend own, or once its module is gone", func(t *testing.T) {
-		log := fakeSELinux(t, list, false)
-		if err := impl.Delete(c, spec, selinuxBooleanData{}); err != nil {
-			t.Fatal(err)
-		}
-		d := selinuxBooleanData{Original: &selinuxBooleanObserved{}}
-		if err := impl.Delete(c, &SELinuxBooleanSpec{Name: "tend_gone"}, d); err != nil {
-			t.Fatal(err)
-		}
-		if got := setseboolRuns(t, log); got != nil {
-			t.Fatalf("setsebool ran %q", got)
 		}
 	})
 
@@ -260,23 +241,8 @@ func TestSELinuxBooleanReadCreateDelete(t *testing.T) {
 		if want := "policycoreutils-python-utils is not installed: install it first, with an apt_package or dnf_package in depends_on"; err == nil || err.Error() != want {
 			t.Fatalf("Create: %v", err)
 		}
-		// Removal needs no semanage: setsebool -P sets the stored value,
-		// unknown without it, then the live value. A boolean the kernel
-		// does not have has nothing to restore.
-		fakeBooleanFile(t, "tend_test", "0 0")
-		original := selinuxBooleanData{Original: &selinuxBooleanObserved{Value: true}}
-		if err := impl.Delete(c, spec, original); err != nil {
-			t.Fatalf("Delete: %v", err)
-		}
-		if err := impl.Delete(c, &SELinuxBooleanSpec{Name: "tend_gone"}, original); err != nil {
-			t.Fatalf("Delete of an undefined boolean: %v", err)
-		}
-		// After tend own, nothing is restored.
-		if err := impl.Delete(c, spec, selinuxBooleanData{}); err != nil {
-			t.Fatalf("Delete after tend own: %v", err)
-		}
-		if got, want := setseboolRuns(t, log), []string{"-P tend_test off", "tend_test on"}; !reflect.DeepEqual(got, want) {
-			t.Fatalf("setsebool ran %q, want %q", got, want)
+		if got := setseboolRuns(t, log); got != nil {
+			t.Fatalf("setsebool ran %q", got)
 		}
 	})
 
@@ -302,11 +268,11 @@ func TestSELinuxBooleanReadCreateDelete(t *testing.T) {
 		// ignore_changes = ["value"]: the live value is off, and Update sees
 		// it as the desired on. -P sets it on, so it is set back off.
 		fakeBooleanFile(t, "tend_test", "0 0")
-		if err := impl.Update(c, spec, selinuxBooleanObserved{Value: true}, selinuxBooleanData{}); err != nil {
+		if err := impl.Update(c, spec, selinuxBooleanObserved{Value: true}, struct{}{}); err != nil {
 			t.Fatal(err)
 		}
 		// Not ignored: the live value is converged with the stored one.
-		if err := impl.Update(c, spec, selinuxBooleanObserved{}, selinuxBooleanData{}); err != nil {
+		if err := impl.Update(c, spec, selinuxBooleanObserved{}, struct{}{}); err != nil {
 			t.Fatal(err)
 		}
 		want := []string{"-P tend_test on", "tend_test off", "-P tend_test on"}
@@ -316,35 +282,11 @@ func TestSELinuxBooleanReadCreateDelete(t *testing.T) {
 	})
 
 	t.Run("SELinux disabled", func(t *testing.T) {
-		// Without SELinux, semanage lists the stored value twice.
-		log := fakeSELinux(t, "tend_test                      (on   ,   on)  tend_test", false)
+		fakeSELinux(t, list, false)
 		selinuxFSAt(t, filepath.Join(t.TempDir(), "missing"))
 		want := `SELinux is disabled on this host: selinux_boolean needs it enabled; guard it with when = host.selinux != "disabled"`
 		if _, _, err := impl.Read(c, spec); err == nil || err.Error() != want {
 			t.Fatalf("Read: %v", err)
-		}
-		// Removal restores the stored value, which the boolean gets when
-		// SELinux runs again; there is no live value to set.
-		original := selinuxBooleanData{Original: &selinuxBooleanObserved{Value: true}}
-		if err := impl.Delete(c, spec, original); err != nil {
-			t.Fatalf("Delete: %v", err)
-		}
-		if err := impl.Delete(c, &SELinuxBooleanSpec{Name: "tend_gone"}, original); err != nil {
-			t.Fatalf("Delete of an unlisted boolean: %v", err)
-		}
-		if got, want := setseboolRuns(t, log), []string{"-P tend_test off"}; !reflect.DeepEqual(got, want) {
-			t.Fatalf("setsebool ran %q, want %q", got, want)
-		}
-	})
-
-	t.Run("SELinux disabled and semanage missing", func(t *testing.T) {
-		log := fakeSELinux(t, "", true)
-		selinuxFSAt(t, filepath.Join(t.TempDir(), "missing"))
-		if err := impl.Delete(c, spec, selinuxBooleanData{Original: &selinuxBooleanObserved{Value: true, Persistent: true}}); err != nil {
-			t.Fatalf("Delete: %v", err)
-		}
-		if got, want := setseboolRuns(t, log), []string{"-P tend_test on"}; !reflect.DeepEqual(got, want) {
-			t.Fatalf("setsebool ran %q, want %q", got, want)
 		}
 	})
 

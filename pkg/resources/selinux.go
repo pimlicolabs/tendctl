@@ -29,9 +29,8 @@ func selinuxEnabled(typeName string) error {
 }
 
 // selinuxRunning reports whether the kernel runs SELinux, enforcing or
-// permissive: <selinuxFS>/enforce exists. Where it does not, semanage and
-// setsebool -P still work on the policy store, whose values the kernel
-// gets when SELinux runs again.
+// permissive: <selinuxFS>/enforce exists. Where it does not, semanage still
+// works on the policy store, which the kernel gets when SELinux runs again.
 func selinuxRunning() (bool, error) {
 	_, err := os.Stat(filepath.Join(selinuxFS, "enforce"))
 	if errors.Is(err, fs.ErrNotExist) {

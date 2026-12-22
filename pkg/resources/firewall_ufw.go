@@ -1,9 +1,7 @@
 package resources
 
 import (
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -94,7 +92,7 @@ func (ufwTool) state(c *resource.Ctx) (fwState, error) {
 	}, nil
 }
 
-func (ufwTool) denyIncoming(c *resource.Ctx, _ fwState) error {
+func (ufwTool) denyIncoming(c *resource.Ctx) error {
 	return ufwRun(c, false, "default", "deny", "incoming")
 }
 
@@ -113,67 +111,6 @@ func (ufwTool) turnOn(c *resource.Ctx, st fwState) error {
 	if !unitEnabled(c, "ufw") {
 		_, err = runLogged(c, "systemctl", "enable", "ufw")
 	}
-	return err
-}
-
-// ufwPolicy maps an incoming policy to ufw default's word for it.
-var ufwPolicy = map[string]string{"ACCEPT": "allow", "DROP": "deny", "REJECT": "reject"}
-
-func (u ufwTool) restore(c *resource.Ctx, d firewallData) error {
-	st, err := u.state(c)
-	if err != nil {
-		return err
-	}
-	conf, err := readUfwSettings(ufwConf)
-	if err != nil {
-		return err
-	}
-	switch {
-	case !d.Running && !d.Enabled:
-		// Off now and at boot: ufw disable unloads the rules and sets
-		// ENABLED=no.
-		if st.Running || strings.EqualFold(conf["enabled"], "yes") {
-			if _, err := runLogged(c, "ufw", "disable"); err != nil {
-				return err
-			}
-		}
-	case !d.Running:
-		// On at boot, but stopped, as systemctl stop ufw leaves it.
-		if st.Running {
-			if err := ufwStop(c); err != nil {
-				return err
-			}
-		}
-	case !d.Enabled && unitEnabled(c, "ufw"):
-		if _, err := runLogged(c, "systemctl", "disable", "ufw"); err != nil {
-			return err
-		}
-	}
-	// After the state: ufw changes the default in the running firewall
-	// only while it runs, and saves it alone while it is off or stopped.
-	word := ufwPolicy[strings.ToUpper(d.Incoming)]
-	if word == "" || strings.EqualFold(st.Incoming, d.Incoming) {
-		return nil
-	}
-	return ufwRun(c, false, "default", word, "incoming")
-}
-
-// ufwInitScript is ufw's boot script, which ufw.service runs. ufw-init itself
-// reads its functions from /lib/ufw.
-const ufwInitScript = "/lib/ufw/ufw-init"
-
-// ufwStop unloads ufw's rules as ufw.service's ExecStop does, keeping
-// ENABLED=yes, so ufw starts again at boot: systemctl stop ufw while the
-// unit is active, else ufw-init stop, as the rules were loaded by ufw
-// enable, outside the unit.
-func ufwStop(c *resource.Ctx) error {
-	if systemdBooted() {
-		if _, err := c.Exec("systemctl", "is-active", "--quiet", "ufw"); err == nil {
-			_, err := runLogged(c, "systemctl", "stop", "ufw")
-			return err
-		}
-	}
-	_, err := runLogged(c, ufwInitScript, "stop")
 	return err
 }
 
@@ -301,8 +238,8 @@ type ufwTuple struct {
 	// App is set for an application profile's rule (dapp and sapp).
 	App bool
 	Dir string
-	// Comment is the rule's comment, hex-encoded as ufw writes it.
-	Comment string
+	// Text is the tuple as ufw wrote it, its comment included.
+	Text string
 }
 
 // parseUfwTuples reads the tuples of a user rules file.
@@ -323,9 +260,8 @@ func parseUfwTuples(content string) []ufwTuple {
 // parseUfwTuple reads a tuple from the text after "### tuple ### ".
 func parseUfwTuple(text string) (ufwTuple, bool) {
 	f := strings.Fields(text)
-	t := ufwTuple{}
+	t := ufwTuple{Text: text}
 	if n := len(f); n > 0 && strings.HasPrefix(f[n-1], "comment=") {
-		t.Comment = strings.TrimPrefix(f[n-1], "comment=")
 		f = f[:n-1]
 	}
 	switch len(f) {
@@ -338,16 +274,6 @@ func parseUfwTuple(text string) (ufwTuple, bool) {
 	}
 	t.Action, t.Proto, t.DPort, t.Dst, t.SPort, t.Src = f[0], f[1], f[2], f[3], f[4], f[5]
 	return t, true
-}
-
-// String is a rule's tuple as ufw writes it, for a tuple without an
-// application.
-func (t ufwTuple) String() string {
-	s := strings.Join([]string{t.Action, t.Proto, t.DPort, t.Dst, t.SPort, t.Src, t.Dir}, " ")
-	if t.Comment != "" {
-		s += " comment=" + t.Comment
-	}
-	return s
 }
 
 func readUfwTuples(path string) ([]ufwTuple, error) {
@@ -498,14 +424,6 @@ func (ufwTool) readPort(_ *resource.Ctx, r portRule) (saved, live bool, err erro
 	}), true, nil
 }
 
-// ufwOp is a ufw command on a half of a rule: its words before the rule,
-// such as "allow", "delete allow log" or "deny log", and its comment, as
-// text. A nil verb leaves the half alone.
-type ufwOp struct {
-	verb    []string
-	comment string
-}
-
 // ufwCommand is a ufw command's arguments; dormant: it changes a dormant
 // IPv6 half, which ufwRun runs ufw for as if it kept IPv6 rules.
 type ufwCommand struct {
@@ -513,155 +431,103 @@ type ufwCommand struct {
 	dormant bool
 }
 
-// ufwCommands are the ufw commands that run ops, one per half, on r: a
-// single command, from any, when the rule has no source, every half ufw
-// keeps needs the same and no dormant half needs any, as ufw then changes
-// the halves it keeps; else one command per half, from that half's every
-// address or the source, so the other half is left as it is.
-func ufwCommands(r portRule, halves []ufwHalf, ops []ufwOp) []ufwCommand {
-	args := func(op ufwOp, from string) []string {
-		a := append(slices.Clone(op.verb), "proto", r.Proto, "from", from, "to", "any", "port", ufwPort(r.Port))
-		if op.comment != "" {
-			a = append(a, "comment", op.comment)
-		}
-		return a
+// ufwCommands are the ufw commands that change r's halves, each by its verb
+// in verbs, the words before the rule, such as "allow" or "delete allow
+// log"; nil leaves the half alone. They are a single command, from any, when
+// the rule has no source, every half ufw keeps has the same verb and no
+// dormant half has one, as ufw then changes the halves it keeps; else one
+// command per half, from that half's every address or the source, so the
+// other half is left as it is.
+func ufwCommands(r portRule, halves []ufwHalf, verbs [][]string) []ufwCommand {
+	args := func(verb []string, from string) []string {
+		return append(slices.Clone(verb), "proto", r.Proto, "from", from, "to", "any", "port", ufwPort(r.Port))
 	}
 	same := !r.Source.IsValid()
-	var first *ufwOp
+	var first []string
 	for i, h := range halves {
 		switch {
 		case !h.kept:
-			same = same && ops[i].verb == nil
+			same = same && verbs[i] == nil
 		case first == nil:
-			first = &ops[i]
-			same = same && first.verb != nil
+			first = verbs[i]
+			same = same && first != nil
 		default:
-			same = same && slices.Equal(ops[i].verb, first.verb) && ops[i].comment == first.comment
+			same = same && slices.Equal(verbs[i], first)
 		}
 	}
 	if same && first != nil {
-		return []ufwCommand{{args: args(*first, "any")}}
+		return []ufwCommand{{args: args(first, "any")}}
 	}
 	var out []ufwCommand
 	for i, h := range halves {
-		if ops[i].verb == nil {
+		if verbs[i] == nil {
 			continue
 		}
 		from := ufwAny(h.v6).String()
 		if r.Source.IsValid() {
 			from = sourceText(r.Source)
 		}
-		out = append(out, ufwCommand{args: args(ops[i], from), dormant: !h.kept})
+		out = append(out, ufwCommand{args: args(verbs[i], from), dormant: !h.kept})
 	}
 	return out
 }
 
-// ufwAddOps are the operations that add r: an allow for each half it needs
-// without one, which replaces a deny, reject or limit rule in its slot. A
-// half that allows already is left alone, its logging and comment kept.
-func ufwAddOps(r portRule, halves []ufwHalf) []ufwOp {
-	ops := make([]ufwOp, len(halves))
+// ufwAddVerbs add r: an allow for each half it needs without one, which
+// replaces a deny, reject or limit rule in its slot. A half that allows
+// already is left alone, its logging and comment kept.
+func ufwAddVerbs(r portRule, halves []ufwHalf) [][]string {
+	verbs := make([][]string, len(halves))
 	for i, h := range halves {
 		if h.needed(r) && (h.tuple == nil || !h.tuple.allows()) {
-			ops[i].verb = []string{"allow"}
+			verbs[i] = []string{"allow"}
 		}
 	}
-	return ops
+	return verbs
 }
 
-// addPort adds the halves of the rule that do not allow yet, in one call,
-// and records the tuple each half had, a dormant one's too, for removal.
-// An IPv6 source's half while ufw keeps no IPv6 rules fails with ufw's own
-// message.
-func (ufwTool) addPort(c *resource.Ctx, r portRule) (portData, error) {
-	halves, err := ufwFind(r)
-	if err != nil {
-		return portData{}, err
-	}
-	var d portData
-	for _, h := range halves {
-		if h.tuple == nil {
-			continue
-		}
-		if h.needed(r) && !h.tuple.allows() {
-			c.Logf("ufw allow replaces the rule %q: removal puts it back", h.tuple.String())
-		}
-		if h.v6 {
-			d.IPv6 = h.tuple.String()
-		} else {
-			d.IPv4 = h.tuple.String()
-		}
-	}
-	for _, cmd := range ufwCommands(r, halves, ufwAddOps(r, halves)) {
-		if err := ufwRun(c, false, cmd.args...); err != nil {
-			return portData{}, err
-		}
-	}
-	return d, nil
-}
-
-// ufwUndo decides how removal undoes tend's change to a half, from the
-// tuple the half had before tend's Create (before, "" for none) and the
-// one in its slot now (now, nil for none): the operation, and the tuple it
-// leaves there. A half tend added loses its allow, logged or not, as ufw
-// delete matches the logging too; a rule of another action there now is a
-// person's, and stays. A half that allowed before is left alone. A rule of
-// another action, which ufw allow replaced, is put back with its logging
-// and comment, unless it is there already.
-func ufwUndo(before string, now *ufwTuple) (ufwOp, *ufwTuple, error) {
-	if before == "" {
-		if now == nil || !now.allows() {
-			return ufwOp{}, now, nil
-		}
-		_, logType, _ := strings.Cut(now.Action, "_")
-		return ufwOp{verb: append([]string{"delete", "allow"}, strings.Fields(logType)...)}, nil, nil
-	}
-	t, ok := parseUfwTuple(before)
-	if !ok {
-		return ufwOp{}, nil, fmt.Errorf("ufw rule %q, recorded before tend, cannot be read", before)
-	}
-	if t.allows() || now != nil && now.String() == t.String() {
-		return ufwOp{}, now, nil
-	}
-	comment, err := hex.DecodeString(t.Comment)
-	if err != nil {
-		return ufwOp{}, nil, fmt.Errorf("ufw rule %q, recorded before tend, has a comment that cannot be read", before)
-	}
-	action, logType, _ := strings.Cut(t.Action, "_")
-	return ufwOp{verb: append([]string{action}, strings.Fields(logType)...), comment: string(comment)}, &t, nil
-}
-
-// ufwDeleteOps are the operations that undo r's halves from d (ufwUndo).
-func ufwDeleteOps(halves []ufwHalf, d portData) ([]ufwOp, error) {
-	ops := make([]ufwOp, len(halves))
+// ufwDeleteVerbs delete the allow in each half, logged or not, as ufw
+// delete matches the logging too. A rule of another action there was made
+// since by hand, and stays.
+func ufwDeleteVerbs(halves []ufwHalf) [][]string {
+	verbs := make([][]string, len(halves))
 	for i, h := range halves {
-		before := d.IPv4
-		if h.v6 {
-			before = d.IPv6
+		if h.tuple != nil && h.tuple.allows() {
+			_, logType, _ := strings.Cut(h.tuple.Action, "_")
+			verbs[i] = append([]string{"delete", "allow"}, strings.Fields(logType)...)
 		}
-		op, _, err := ufwUndo(before, h.tuple)
-		if err != nil {
-			return nil, err
-		}
-		ops[i] = op
 	}
-	return ops, nil
+	return verbs
 }
 
-// deletePort deletes the halves tend added and puts back the rules ufw
-// allow replaced, a dormant IPv6 half's too, so the rule does not come
-// back once IPv6 is on again. Deleting a rule that is gone already
-// succeeds.
-func (ufwTool) deletePort(c *resource.Ctx, r portRule, d portData) error {
+// addPort adds the halves of the rule that do not allow yet. An IPv6
+// source's half while ufw keeps no IPv6 rules fails with ufw's own message.
+func (ufwTool) addPort(c *resource.Ctx, r portRule) error {
 	halves, err := ufwFind(r)
 	if err != nil {
 		return err
 	}
-	ops, err := ufwDeleteOps(halves, d)
+	verbs := ufwAddVerbs(r, halves)
+	for i, h := range halves {
+		if verbs[i] != nil && h.tuple != nil {
+			c.Logf("ufw allow replaces the rule %q", h.tuple.Text)
+		}
+	}
+	for _, cmd := range ufwCommands(r, halves, verbs) {
+		if err := ufwRun(c, false, cmd.args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deletePort deletes both halves, a dormant IPv6 one too, so the rule does
+// not come back once IPv6 is on again.
+func (ufwTool) deletePort(c *resource.Ctx, r portRule) error {
+	halves, err := ufwFind(r)
 	if err != nil {
 		return err
 	}
-	for _, cmd := range ufwCommands(r, halves, ops) {
+	for _, cmd := range ufwCommands(r, halves, ufwDeleteVerbs(halves)) {
 		if err := ufwRun(c, cmd.dormant, cmd.args...); err != nil {
 			return err
 		}
@@ -672,41 +538,20 @@ func (ufwTool) deletePort(c *resource.Ctx, r portRule, d portData) error {
 // addLive: ufw's saved rules are live whenever it runs.
 func (ufwTool) addLive(*resource.Ctx, portRule) error { return nil }
 
-func (ufwTool) sshBlocked(_ *resource.Ctx, ports []int, del *portRemoval) (int, error) {
+func (ufwTool) sshBlocked(_ *resource.Ctx, ports []int, del *portRule) (int, error) {
 	tuples, err := readUfwTuples(ufwRules4)
 	if err != nil {
 		return 0, err
 	}
 	if del != nil {
-		if tuples, err = ufwAfterDelete(tuples, del.rule, del.data); err != nil {
-			return 0, err
-		}
+		tuples = ufwWithout(tuples, *del)
 	}
 	return ufwSSHBlocked(tuples, ports), nil
 }
 
-// ufwAfterDelete returns the IPv4 tuples as deletePort(r, d) leaves them
-// (ufwUndo).
-func ufwAfterDelete(tuples []ufwTuple, r portRule, d portData) ([]ufwTuple, error) {
-	i := slices.IndexFunc(tuples, func(t ufwTuple) bool { return t.inSlot(r, false) })
-	var now *ufwTuple
-	if i >= 0 {
-		now = &tuples[i]
-	}
-	_, after, err := ufwUndo(d.IPv4, now)
-	if err != nil {
-		return nil, err
-	}
-	out := slices.Clone(tuples)
-	switch {
-	case i < 0 && after != nil:
-		out = append(out, *after)
-	case i >= 0 && after == nil:
-		out = slices.Delete(out, i, i+1)
-	case i >= 0:
-		out[i] = *after
-	}
-	return out, nil
+// ufwWithout returns the IPv4 tuples as deletePort leaves them.
+func ufwWithout(tuples []ufwTuple, r portRule) []ufwTuple {
+	return slices.DeleteFunc(slices.Clone(tuples), func(t ufwTuple) bool { return t.inSlot(r, false) && t.allows() })
 }
 
 // ufwSSHBlocked is sshBlocked's decision over the IPv4 tuples.

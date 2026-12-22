@@ -126,18 +126,12 @@ type selinuxFileContextObserved struct {
 	Mislabeled int `json:"mislabeled"`
 }
 
-type selinuxFileContextData struct {
-	// Original is path's local mapping and equivalence before tend; empty
-	// when it had none.
-	Original fcontextLocal `json:"original"`
-}
-
 type selinuxFileContextImpl struct{}
 
 // SELinuxFileContext maps paths to an SELinux type, or to the labels of
 // another directory, and relabels them.
-var SELinuxFileContext = resource.Define[SELinuxFileContextSpec, selinuxFileContextObserved, selinuxFileContextData]("selinux_file_context",
-	"An SELinux file context (semanage fcontext): the type of the paths a regular expression matches, or a directory whose labels a path and everything in it share; the paths that exist are relabeled to it (restorecon). Plans count the covered paths whose label is not the policy's, and applies relabel them. A path made later takes its directory's label: list the resources that make covered paths in triggers, so their changes are relabeled. Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first. Removing it deletes the mapping, or restores the one it replaced, and relabels the paths.",
+var SELinuxFileContext = resource.Define[SELinuxFileContextSpec, selinuxFileContextObserved, struct{}]("selinux_file_context",
+	"An SELinux file context (semanage fcontext): the type of the paths a regular expression matches, or a directory whose labels a path and everything in it share; the paths that exist are relabeled to it (restorecon). Plans count the covered paths whose label is not the policy's, and applies relabel them. A path made later takes its directory's label: list the resources that make covered paths in triggers, so their changes are relabeled. Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first. Removing it deletes the mapping and relabels the paths as the policy says.",
 	false, selinuxFileContextImpl{})
 
 func (selinuxFileContextImpl) ID(s *SELinuxFileContextSpec) string { return s.Path }
@@ -198,68 +192,38 @@ func (selinuxFileContextImpl) Desired(c *resource.Ctx, s *SELinuxFileContextSpec
 	return selinuxFileContextObserved{fcontextLocal: want}, err
 }
 
-func (selinuxFileContextImpl) Create(c *resource.Ctx, s *SELinuxFileContextSpec, existing *selinuxFileContextObserved) (selinuxFileContextData, error) {
-	var d selinuxFileContextData
+func (selinuxFileContextImpl) Create(c *resource.Ctx, s *SELinuxFileContextSpec, existing *selinuxFileContextObserved) (struct{}, error) {
+	var cur fcontextLocal
 	if existing != nil {
-		d.Original = existing.fcontextLocal
+		cur = existing.fcontextLocal
 	}
-	return d, s.converge(c, d.Original)
+	return struct{}{}, s.converge(c, cur)
 }
 
-func (selinuxFileContextImpl) Update(c *resource.Ctx, s *SELinuxFileContextSpec, cur selinuxFileContextObserved, _ selinuxFileContextData) error {
+func (selinuxFileContextImpl) Update(c *resource.Ctx, s *SELinuxFileContextSpec, cur selinuxFileContextObserved, _ struct{}) error {
 	return s.converge(c, cur.fcontextLocal)
 }
 
-// Delete puts back path's original mapping and equivalence, whatever the
-// ownership: deleting what tend added lets a policy mapping of the spec
-// apply again. Then it relabels the paths. With SELinux disabled, semanage
-// still changes the policy store, and nothing is relabeled: the labels
-// follow when SELinux is enabled again, which relabels every file.
-func (selinuxFileContextImpl) Delete(c *resource.Ctx, s *SELinuxFileContextSpec, d selinuxFileContextData) error {
+// Delete deletes path's local mapping and equivalence, so a policy mapping
+// of the spec applies again, and relabels the paths. With SELinux disabled,
+// semanage still changes the policy store, and nothing is relabeled: the
+// labels follow when SELinux is enabled again, which relabels every file.
+func (selinuxFileContextImpl) Delete(c *resource.Ctx, s *SELinuxFileContextSpec, _ struct{}) error {
 	running, err := selinuxRunning()
 	if err != nil {
 		return err
 	}
-	cur, err := readFcontextLocal(s.Path)
-	if err != nil {
-		return err
-	}
-	var kept []labeledPath
+	var own fcontextLocal
 	if running {
-		// The labels the mapping gave are its type's, also on a retry after
-		// a failed relabel, when the mapping is gone already.
-		own, err := s.want(c)
-		if err != nil {
-			return err
-		}
-		roots, err := s.covered()
-		if err == nil {
-			kept, err = fromFileContexts(c, roots, own.Type)
-		}
-		if err != nil {
+		if own, err = s.want(c); err != nil {
 			return err
 		}
 	}
-	if err := runSemanage(c, fcontextCommands(s.Path, cur, d.Original)); err != nil {
-		if errors.Is(err, errSemanageMissing) {
-			return fmt.Errorf("semanage is needed to remove selinux_file_context %q: remove it before policycoreutils-python-utils (depends_on), or set lifecycle { on_remove = \"forget\" }", s.Path)
-		}
-		return err
+	err = s.remap(c, fcontextLocal{}, own.Type, running)
+	if errors.Is(err, errSemanageMissing) {
+		return fmt.Errorf("semanage is needed to remove selinux_file_context %q: remove it before policycoreutils-python-utils (depends_on), or set lifecycle { on_remove = \"forget\" }", s.Path)
 	}
-	if !running {
-		return nil
-	}
-	roots, err := s.covered()
-	if err != nil {
-		return err
-	}
-	// An equivalence put back on a type's path covers the path itself.
-	if d.Original.Equal != "" && s.Type != "" && !slices.Contains(roots, s.Path) {
-		if _, err := os.Lstat(s.Path); err == nil {
-			roots = append(roots, s.Path)
-		}
-	}
-	return relabel(c, roots, kept)
+	return err
 }
 
 // Trigger relabels the covered paths, such as those a resource in
@@ -303,8 +267,9 @@ func (s *SELinuxFileContextSpec) want(c *resource.Ctx) (fcontextLocal, error) {
 
 // converge takes path's customization from cur to the spec's and relabels
 // the covered paths. A failure puts back cur, and the labels if relabeling
-// had begun: a failed Create leaves nothing, and a failed Update leaves
-// what was there.
+// had begun. The next plan would take a mapping left by a failed Create for
+// one that was there before tend, and a customizable type left by a mapping
+// already changed for one set by hand (fromFileContexts).
 func (s *SELinuxFileContextSpec) converge(c *resource.Ctx, cur fcontextLocal) error {
 	want, err := s.want(c)
 	if err != nil {
@@ -383,38 +348,43 @@ func (s *SELinuxFileContextSpec) unshadow(c *resource.Ctx, typ string, roots []s
 	return fmt.Errorf("%s gets type %s from an exact path, which wins over any regular expression: map that path", p, got)
 }
 
-// putBack restores the customization cur after err, on the way to want,
-// and relabels the covered paths when relabeling had begun. It returns err,
-// with what failed while putting back.
+// putBack undoes converge's change after err: path gets the customization
+// cur again, and the covered paths their labels when relabeling to want had
+// begun. It returns err, with what failed while putting back.
 func (s *SELinuxFileContextSpec) putBack(c *resource.Ctx, cur, want fcontextLocal, err error, labels bool) error {
-	rerr := func() error {
-		now, err := readFcontextLocal(s.Path)
-		if err != nil {
-			return err
-		}
-		var kept []labeledPath
-		if labels {
-			roots, err := s.covered()
-			if err == nil {
-				kept, err = fromFileContexts(c, roots, want.Type)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if err := runSemanage(c, fcontextCommands(s.Path, now, cur)); err != nil || !labels {
-			return err
-		}
-		roots, err := s.covered()
-		if err != nil {
-			return err
-		}
-		return relabel(c, roots, kept)
-	}()
-	if rerr != nil {
+	if rerr := s.remap(c, cur, want.Type, labels); rerr != nil {
 		return fmt.Errorf("%w\nputting back what was there failed too: %v", err, rerr)
 	}
 	return err
+}
+
+// remap takes path's customization from what it is now to want and, with
+// labels, relabels the covered paths. own is the type of the mapping that
+// goes, whose labels follow also on a retry after a failed relabel, when it
+// is gone already.
+func (s *SELinuxFileContextSpec) remap(c *resource.Ctx, want fcontextLocal, own string, labels bool) error {
+	now, err := readFcontextLocal(s.Path)
+	if err != nil {
+		return err
+	}
+	var kept []labeledPath
+	if labels {
+		roots, err := s.covered()
+		if err == nil {
+			kept, err = fromFileContexts(c, roots, own)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := runSemanage(c, fcontextCommands(s.Path, now, want)); err != nil || !labels {
+		return err
+	}
+	roots, err := s.covered()
+	if err != nil {
+		return err
+	}
+	return relabel(c, roots, kept)
 }
 
 // fcontextCommands are the semanage arguments that take path's

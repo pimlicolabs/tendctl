@@ -40,24 +40,16 @@ func (s *SELinuxPortSpec) Normalize() error {
 	return nil
 }
 
-// selinuxPortObserved is the record at the port's key.
+// selinuxPortObserved is the local record at the port's key.
 type selinuxPortObserved struct {
-	// Type is the record's type: its local customization's, else the
-	// policy's.
 	Type string `json:"type"`
-}
-
-type selinuxPortData struct {
-	// Local is the type of the local record the port had before tend
-	// changed it; empty when it had none.
-	Local string `json:"local,omitempty"`
 }
 
 type selinuxPortImpl struct{}
 
 // SELinuxPort gives a port or a range of ports an SELinux type.
-var SELinuxPort = resource.Define[SELinuxPortSpec, selinuxPortObserved, selinuxPortData]("selinux_port",
-	"The SELinux type of a port or port range, such as http_port_t for 8080/tcp, so a confined service may use it (semanage port). Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first; a type that a package's policy module defines needs that package in depends_on. A port the policy defines is modified, not added. Removing it deletes the record tend added, or restores the type the port had: a port the policy defines gets the policy's type back.",
+var SELinuxPort = resource.Define[SELinuxPortSpec, selinuxPortObserved, struct{}]("selinux_port",
+	"The SELinux type of a port or port range, such as http_port_t for 8080/tcp, so a confined service may use it (semanage port). Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first; a type that a package's policy module defines needs that package in depends_on. The resource is the port's local record, which takes precedence over the policy's. Removing it deletes that record: a port the policy defines gets the policy's type back.",
 	false, selinuxPortImpl{})
 
 // ID is the record's key in the policy store: protocol, low and high port.
@@ -67,17 +59,14 @@ func (selinuxPortImpl) ID(s *SELinuxPortSpec) string { return s.Port + "/" + s.P
 // libsemanage refuses overlapping local records.
 func (selinuxPortImpl) DeleteBeforeReplace() {}
 
-// Read observes the record at the port's key: the local one, which the
-// kernel uses first, else the policy's. It is absent while semanage is
-// missing, as the same apply may install it.
+// Read observes the local record at the port's key. The policy's own is not
+// the resource: a port that only the policy defines is absent. So is every
+// port while semanage is missing, as the same apply may install it.
 func (selinuxPortImpl) Read(c *resource.Ctx, s *SELinuxPortSpec) (selinuxPortObserved, bool, error) {
 	if err := selinuxEnabled("selinux_port"); err != nil {
 		return selinuxPortObserved{}, false, err
 	}
 	t, ok, err := listedPort(c, true, s.Protocol, s.Port)
-	if err == nil && !ok {
-		t, ok, err = listedPort(c, false, s.Protocol, s.Port)
-	}
 	if errors.Is(err, errSemanageMissing) {
 		return selinuxPortObserved{}, false, nil
 	}
@@ -91,74 +80,48 @@ func (selinuxPortImpl) Desired(c *resource.Ctx, s *SELinuxPortSpec) (selinuxPort
 	return selinuxPortObserved{Type: t}, err
 }
 
-// Create adds the record, or modifies the one there, keeping the type of
-// its local record, if any, to restore. One command changes the host, so a
-// failure leaves nothing.
-func (impl selinuxPortImpl) Create(c *resource.Ctx, s *SELinuxPortSpec, existing *selinuxPortObserved) (selinuxPortData, error) {
+// Create adds the local record. Where the policy defines the port, semanage
+// adds none, but modifying the policy's makes a local one.
+func (impl selinuxPortImpl) Create(c *resource.Ctx, s *SELinuxPortSpec, existing *selinuxPortObserved) (struct{}, error) {
+	var none struct{}
+	if existing != nil {
+		return none, impl.Update(c, s, *existing, none)
+	}
 	want, err := impl.Desired(c, s)
 	if err != nil {
-		return selinuxPortData{}, err
+		return none, err
 	}
-	if existing == nil {
-		return selinuxPortData{}, runPort(c, portArgs("-a", s.Protocol, s.Port, want.Type))
-	}
-	local, _, err := listedPort(c, true, s.Protocol, s.Port)
+	_, inPolicy, err := listedPort(c, false, s.Protocol, s.Port)
 	if err != nil {
-		return selinuxPortData{}, err
+		return none, err
 	}
-	d := selinuxPortData{Local: local}
-	if existing.Type == want.Type {
-		return d, nil
+	op := "-a"
+	if inPolicy {
+		op = "-m"
 	}
-	return d, runPort(c, portArgs("-m", s.Protocol, s.Port, want.Type))
+	return none, runPort(c, portArgs(op, s.Protocol, s.Port, want.Type))
 }
 
-// Update modifies the record Read found.
-func (impl selinuxPortImpl) Update(c *resource.Ctx, s *SELinuxPortSpec, _ selinuxPortObserved, _ selinuxPortData) error {
+// Update modifies the local record.
+func (impl selinuxPortImpl) Update(c *resource.Ctx, s *SELinuxPortSpec, current selinuxPortObserved, _ struct{}) error {
 	want, err := impl.Desired(c, s)
-	if err != nil {
+	if err != nil || current == want {
 		return err
 	}
 	return runPort(c, portArgs("-m", s.Protocol, s.Port, want.Type))
 }
 
-// Delete puts back the local record the port had, from D alone, whatever
-// the ownership: deleteArgs.
-func (impl selinuxPortImpl) Delete(c *resource.Ctx, s *SELinuxPortSpec, d selinuxPortData) error {
-	if err := selinuxEnabled("selinux_port"); err != nil {
-		return err
-	}
-	local, exists, err := listedPort(c, true, s.Protocol, s.Port)
-	if err == nil && !exists && d.Local != "" {
-		_, exists, err = listedPort(c, false, s.Protocol, s.Port)
-	}
+// Delete deletes the local record, so the policy's, if any, applies again.
+// With SELinux disabled, semanage still deletes it from the policy store.
+func (impl selinuxPortImpl) Delete(c *resource.Ctx, s *SELinuxPortSpec, _ struct{}) error {
+	_, ok, err := listedPort(c, true, s.Protocol, s.Port)
 	if errors.Is(err, errSemanageMissing) {
 		return fmt.Errorf("semanage is needed to remove selinux_port %q: remove it before policycoreutils-python-utils (depends_on), or set lifecycle { on_remove = \"forget\" }", impl.ID(s))
 	}
-	if err != nil {
+	if err != nil || !ok {
 		return err
 	}
-	if args := deleteArgs(s.Protocol, s.Port, local, exists, d); args != nil {
-		return runPort(c, args)
-	}
-	return nil
-}
-
-// deleteArgs are the semanage arguments that put back the local record a
-// port had, from the local record at its key now (local, "" for none) and
-// whether any record, the policy's included, is there (exists). Nil: there
-// is nothing to do. Without a local record before tend, tend's is deleted,
-// so the policy's record, if any, applies again.
-func deleteArgs(proto, port, local string, exists bool, d selinuxPortData) []string {
-	switch {
-	case d.Local == "" && local != "":
-		return []string{"port", "-d", "-p", proto, port}
-	case d.Local == "" || local == d.Local:
-		return nil
-	case exists:
-		return portArgs("-m", proto, port, d.Local)
-	}
-	return portArgs("-a", proto, port, d.Local)
+	return runPort(c, []string{"port", "-d", "-p", s.Protocol, s.Port})
 }
 
 // portArgs gives a port's key a type: op is -a (add) or -m (modify).
@@ -178,10 +141,7 @@ func runPort(c *resource.Ctx, args []string) error {
 }
 
 // listedPort finds the record at a port's key in semanage's list of the
-// local records, or of every record, the policy's and the local ones. The
-// full list holds a policy key that a local record modifies under both
-// types, in the order of their names, so callers look in the local list
-// first.
+// local records, or of every record, the policy's and the local ones.
 func listedPort(c *resource.Ctx, local bool, proto, port string) (typ string, ok bool, err error) {
 	args := []string{"port", "--list", "--noheading"}
 	if local {

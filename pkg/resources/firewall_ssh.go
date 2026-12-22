@@ -36,11 +36,9 @@ func turnOnGuard(c *resource.Ctx, tool firewallTool) error {
 
 // deleteGuard fails when a firewall_port's removal would refuse new ssh
 // connections: its rule covers a port sshd listens on, the firewall is on
-// (now or at boot) with incoming connections denied, and no saved rule
-// allows the port once the removal has deleted what tend added and put
-// back what it replaced.
-func deleteGuard(c *resource.Ctx, tool firewallTool, del portRemoval, id string) error {
-	r := del.rule
+// (now or at boot) with incoming connections denied, and no other saved
+// rule allows the port.
+func deleteGuard(c *resource.Ctx, tool firewallTool, r portRule, id string) error {
 	if r.Proto != "tcp" || !r.v4() {
 		return nil
 	}
@@ -59,11 +57,11 @@ func deleteGuard(c *resource.Ctx, tool firewallTool, del portRemoval, id string)
 	if !st.Running && !st.Enabled || incomingOf(st.Incoming) == "allow" {
 		return nil
 	}
-	n, err := tool.sshBlocked(c, ports, &del)
+	n, err := tool.sshBlocked(c, ports, &r)
 	if err != nil || n == 0 {
 		return err
 	}
-	return fmt.Errorf("deleting %s would make %s refuse new ssh connections: no other rule allows port %d, where sshd listens", id, tool.name(), n)
+	return fmt.Errorf("deleting %s would make %s refuse new ssh connections: no other rule allows port %d, where sshd listens. Turn %s off first, or keep the rule with on_remove = \"forget\"", id, tool.name(), n, tool.name())
 }
 
 // sshPorts lists the TCP ports sshd listens on, other than on loopback
