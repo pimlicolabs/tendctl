@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -84,25 +82,19 @@ type fileBlockObserved struct {
 	SHA256 string `json:"sha256"`
 }
 
-type fileBlockData struct {
-	// Original is the content between the markers when Create found the
-	// block in the file; nil when Create inserted it.
-	Original *string `json:"original,omitempty"`
-}
-
 type fileBlockImpl struct{}
 
 // FileBlock manages a block of lines in a text file.
-var FileBlock = resource.Define[FileBlockSpec, fileBlockObserved, fileBlockData]("file_block",
-	"A block of lines in a text file, between a begin and an end marker line; the rest of the file is left alone, so packages and people can edit it too. Removing it deletes the block and its markers, or, when the block was already in the file when tend first applied it, puts back the content it had and keeps the markers.",
+var FileBlock = resource.Define[FileBlockSpec, fileBlockObserved, struct{}]("file_block",
+	"A block of lines in a text file, between a begin and an end marker line; the rest of the file is left alone, so packages and people can edit it too. Removing it deletes the block and its markers.",
 	false, fileBlockImpl{})
 
 func (fileBlockImpl) ID(s *FileBlockSpec) string { return s.Path + ": " + s.Marker }
 
 // DeleteBeforeReplace: a new path or marker can still name the old block,
 // through a symlink to the same file, or after a failed apply took the
-// config back. Created first, the new resource would take tend's block for
-// the file's original, and the old record's Delete would then remove it.
+// config back. Created first, the new resource would adopt that block, and
+// the old record's Delete would then remove it.
 func (fileBlockImpl) DeleteBeforeReplace() {}
 
 // ManagedPaths keeps the file from a purging directory, whoever created it:
@@ -152,57 +144,37 @@ func (fileBlockImpl) Preview(c *resource.Ctx, s *FileBlockSpec) (resource.Previe
 	return editPreview(s.Path, current, rendered, s.Sensitive || hidden(c, s.Path)), nil
 }
 
-// Create works on the file as it is at apply time: a block found there,
-// whether the plan saw it or an earlier resource wrote it in this apply, is
-// recorded so that removal puts its content back.
-func (fileBlockImpl) Create(c *resource.Ctx, s *FileBlockSpec, _ *fileBlockObserved) (fileBlockData, error) {
-	var d fileBlockData
+func (fileBlockImpl) Create(c *resource.Ctx, s *FileBlockSpec, _ *fileBlockObserved) (struct{}, error) {
+	var none struct{}
 	_, exists, err := readText(s.Path)
 	if err != nil {
-		return d, err
+		return none, err
 	}
 	var newMeta *idMeta
 	if !exists {
 		if !s.Create {
-			return d, fmt.Errorf("%s does not exist: set create = true, or make the resource that provides it run first", s.Path)
+			return none, fmt.Errorf("%s does not exist: set create = true, or make the resource that provides it run first", s.Path)
 		}
 		if err := checkParent(s.Path); err != nil {
-			return d, err
+			return none, err
 		}
 		m, err := dirMeta(s.Path)
 		if err != nil {
-			return d, err
+			return none, err
 		}
 		newMeta = &m
 	}
-	_, err = editFile(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) {
-		_, inner, end, found, err := findBlock(old, s)
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			o := string(old[inner:end])
-			d.Original = &o
-		}
-		return renderBlock(old, s)
-	})
-	if err != nil {
-		return fileBlockData{}, err
-	}
-	return d, nil
+	_, err = editFile(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) { return renderBlock(old, s) })
+	return none, err
 }
 
-func (fileBlockImpl) Update(c *resource.Ctx, s *FileBlockSpec, _ fileBlockObserved, _ fileBlockData) error {
+func (fileBlockImpl) Update(c *resource.Ctx, s *FileBlockSpec, _ fileBlockObserved, _ struct{}) error {
 	_, err := editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) { return renderBlock(old, s) })
 	return err
 }
 
-// Delete works from d alone, whatever the ownership: the file is someone
-// else's, and tend undoes only its own edit. A block Create found gets its
-// content back, markers kept; a block Create inserted goes, markers too.
-func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, d fileBlockData) error {
-	// Nothing at path, or a link to nothing: there is nothing to undo.
-	if _, err := os.Stat(s.Path); errors.Is(err, fs.ErrNotExist) {
+func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, _ struct{}) error {
+	if !leadsToFile(s.Path) {
 		return nil
 	}
 	drop, err := dropEmptied(c, s.Path)
@@ -211,13 +183,7 @@ func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, d fileBlockData) 
 	}
 	emptied := false
 	_, err = editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) {
-		var out []byte
-		var err error
-		if d.Original != nil {
-			out, err = setBlock(old, s, *d.Original)
-		} else {
-			out, err = removeBlock(old, s)
-		}
+		out, err := removeBlock(old, s)
 		// Deleted rather than written: no content is left to validate.
 		if err == nil && drop && len(out) == 0 {
 			emptied = true
@@ -354,14 +320,4 @@ func removeBlock(content []byte, s *FileBlockSpec) ([]byte, error) {
 		stop = end + nl + 1
 	}
 	return bytes.Join([][]byte{content[:start], content[stop:]}, nil), nil
-}
-
-// setBlock is content with inner between s's markers, which stay. Content
-// without the block is returned as it is.
-func setBlock(content []byte, s *FileBlockSpec, inner string) ([]byte, error) {
-	_, in, end, found, err := findBlock(content, s)
-	if err != nil || !found {
-		return content, err
-	}
-	return bytes.Join([][]byte{content[:in], []byte(inner), content[end:]}, nil), nil
 }
