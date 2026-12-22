@@ -872,7 +872,7 @@ cron_job "backup" {
 			h.sh("dnf remove -y -q cronie >/dev/null")
 			g := h.graph("")
 			_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
-			if want := `crontab is needed to remove cron_job "tend-cron: backup": remove it before the cron or cronie package (depends_on), or forget it with a removed block`; err == nil || !strings.Contains(err.Error(), want) {
+			if want := `crontab is needed to remove cron_job "tend-cron: backup": remove it before the cron or cronie package (depends_on), or forget it (on_remove = "forget")`; err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("err = %v", err)
 			}
 			h.install("cronie")

@@ -14,7 +14,7 @@ An SELinux boolean, on or off now and at boot (setsebool -P).
 
 Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first; a boolean that a package's policy module defines needs that package in `depends_on`.
 
-Removing it sets the boolean back to the values it had before, now and at boot.
+Removing it leaves the boolean's values as they are.
 
 ## Example
 

@@ -417,7 +417,7 @@ file_block "v" {
 
 		// What removal writes is validated too: rejected, it writes nothing.
 		err := fileBlockApplyErr(h, h.graph(""))
-		if err == nil || !strings.Contains(err.Error(), "validate "+path) || !strings.HasSuffix(err.Error(), `or set lifecycle { on_remove = "forget" }`) {
+		if err == nil || !strings.Contains(err.Error(), "validate "+path) || !strings.HasSuffix(err.Error(), `or forget it (on_remove = "forget")`) {
 			t.Fatalf("err = %v", err)
 		}
 		if got := h.sh("cat " + path); got != withBlock {

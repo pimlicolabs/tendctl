@@ -7,7 +7,6 @@ import (
 	"os"
 	"slices"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -186,40 +185,6 @@ func copyFdXattrs(dst, src *os.File, name string) error {
 	return nil
 }
 
-// copyXattrs gives dst every extended attribute src has, without following
-// either if it is a symlink: a directory's ACLs and label, a link's label.
-// Another attribute only dst has stays, but dst's ACLs end as src's, as in
-// copyFdXattrs. An attribute either filesystem does not support is skipped,
-// as cp -a does.
-func copyXattrs(src, dst string) error {
-	names, err := listXattrs(func(b []byte) (int, error) { return unix.Llistxattr(src, b) })
-	if err != nil {
-		return fmt.Errorf("list the extended attributes of %s: %w", src, err)
-	}
-	for _, attr := range names {
-		v, err := xattrBuf(func(b []byte) (int, error) { return unix.Lgetxattr(src, attr, b) })
-		if errors.Is(err, unix.ENODATA) {
-			continue
-		}
-		if err == nil {
-			err = unix.Lsetxattr(dst, attr, v, 0)
-		}
-		if err != nil && !unsupported(err) {
-			return fmt.Errorf("copy %s of %s: %w", attr, src, err)
-		}
-	}
-	have, err := listXattrs(func(b []byte) (int, error) { return unix.Llistxattr(dst, b) })
-	if err != nil {
-		return fmt.Errorf("list the extended attributes of %s: %w", dst, err)
-	}
-	for _, acl := range inheritedACLs(have, names) {
-		if err := unix.Lremovexattr(dst, acl); err != nil && !errors.Is(err, unix.ENODATA) {
-			return fmt.Errorf("copy %s without %s: %w", src, acl, err)
-		}
-	}
-	return nil
-}
-
 // labelXattr is the extended attribute that holds the SELinux label. Unit
 // tests, which cannot set it, use a user attribute in its place.
 var labelXattr = "security.selinux"
@@ -255,14 +220,4 @@ func linkLabel(path string) (string, error) {
 		return "", fmt.Errorf("read the SELinux label of %s: %w", path, err)
 	}
 	return string(label), nil
-}
-
-// linkModTime sets the modification time of the symlink at path itself,
-// leaving its access time.
-func linkModTime(path string, mtime time.Time) error {
-	ts := []unix.Timespec{{Nsec: unix.UTIME_OMIT}, unix.NsecToTimespec(mtime.UnixNano())}
-	if err := unix.UtimesNanoAt(unix.AT_FDCWD, path, ts, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return &os.PathError{Op: "utimensat", Path: path, Err: err}
-	}
-	return nil
 }

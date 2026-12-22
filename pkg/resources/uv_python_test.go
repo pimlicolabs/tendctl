@@ -532,7 +532,7 @@ func TestUvPythonOnAFakeUv(t *testing.T) {
 	}
 	t.Setenv("PATH", strings.Join(keep, string(os.PathListSeparator)))
 	err := UvPython.Delete(c, record("3.12"))
-	if want := `uv is needed to remove uv_python "3.12 (user ` + me + `)": remove it before uv (depends_on), or set lifecycle { on_remove = "forget" }`; err == nil || err.Error() != want {
+	if want := `uv is needed to remove uv_python "3.12 (user ` + me + `)": remove it before uv (depends_on), or forget it (on_remove = "forget")`; err == nil || err.Error() != want {
 		t.Errorf("delete without uv: %v", err)
 	}
 	// Nothing to uninstall needs no uv.

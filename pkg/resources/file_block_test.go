@@ -545,7 +545,7 @@ func TestFileBlockValidates(t *testing.T) {
 	}
 	// Removal writes what validate rejects: nothing is written.
 	err = impl.Delete(c, s, d)
-	if err == nil || !strings.HasPrefix(err.Error(), "validate "+path) || !strings.HasSuffix(err.Error(), `so that validate accepts what the removal writes, or set lifecycle { on_remove = "forget" }`) {
+	if err == nil || !strings.HasPrefix(err.Error(), "validate "+path) || !strings.HasSuffix(err.Error(), `so that validate accepts what the removal writes, or forget it (on_remove = "forget")`) {
 		t.Fatalf("delete: %v", err)
 	}
 	if got := read(t, path); got != "a\n"+blockBegin+"ok\n"+blockEnd || len(tempFiles(t, dir)) != 0 {

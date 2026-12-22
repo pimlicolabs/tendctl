@@ -690,7 +690,7 @@ func deleteKeyIn(c *resource.Ctx, r *os.Root, s *AuthorizedKeySpec, login string
 			if _, err := editFileIn(r, authorizedKeysName, nil, func(old []byte) ([]byte, error) {
 				out := s.remove(old)
 				if (s.User == "root" || s.User == login) && logsIn(old) && !logsIn(out) {
-					return nil, fmt.Errorf("deleting the last key that logs in from %s could lock %s out of the host: add another key first, in an apply of its own, or forget this one (on_remove = \"forget\")", filepath.Join(r.Name(), authorizedKeysName), s.User)
+					return nil, fmt.Errorf("deleting the last key that logs in from %s could lock %s out of the host: add another key first, in an apply of its own, or forget it (on_remove = \"forget\")", filepath.Join(r.Name(), authorizedKeysName), s.User)
 				}
 				return out, nil
 			}); err != nil {

@@ -15,8 +15,6 @@ import (
 // Ctx is passed to every resource operation.
 type Ctx struct {
 	context.Context
-	// TODO(ownership): remove once no type keeps originals.
-	BackupDir string
 	// DataDir is where a type keeps records of its own that Read needs and
 	// its data in state cannot carry, such as archive's manifests. Types make
 	// it with os.MkdirAll(c.DataDir, 0o700) and delete their files there in

@@ -129,7 +129,7 @@ func (f namedFirewall) configDir() string { return f.dir }
 func TestToolNeededToRemove(t *testing.T) {
 	dir := t.TempDir()
 	err := toolNeededToRemove(namedFirewall{dir: dir}, "443/tcp")
-	if err == nil || err.Error() != `ufw is needed to remove firewall_port "443/tcp": remove it before ufw (depends_on), or set lifecycle { on_remove = "forget" }` {
+	if err == nil || err.Error() != `ufw is needed to remove firewall_port "443/tcp": remove it before ufw (depends_on), or forget it (on_remove = "forget")` {
 		t.Fatalf("got %v", err)
 	}
 	if err := toolNeededToRemove(namedFirewall{dir: filepath.Join(dir, "purged")}, "443/tcp"); err != nil {

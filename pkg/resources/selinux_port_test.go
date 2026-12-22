@@ -335,7 +335,7 @@ func TestSELinuxPortReadCreateDelete(t *testing.T) {
 			t.Fatalf("create: %v", err)
 		}
 		err := impl.Delete(c, spec, struct{}{})
-		if want := `semanage is needed to remove selinux_port "8080/tcp": remove it before policycoreutils-python-utils (depends_on), or set lifecycle { on_remove = "forget" }`; err == nil || err.Error() != want {
+		if want := `semanage is needed to remove selinux_port "8080/tcp": remove it before policycoreutils-python-utils (depends_on), or forget it (on_remove = "forget")`; err == nil || err.Error() != want {
 			t.Fatalf("delete: %v", err)
 		}
 	})

@@ -276,7 +276,7 @@ func (flatpakRemoteImpl) Delete(c *resource.Ctx, s *FlatpakRemoteSpec, _ struct{
 	// updates. flatpak's prompt reads no from the empty stdin and lists them.
 	out, err := in.mustRun(c, "remote-delete", s.Name)
 	if err != nil && strings.Contains(out, "with installed refs") {
-		return fmt.Errorf("%w\nuninstall them first, or set lifecycle { on_remove = \"forget\" }", err)
+		return fmt.Errorf("%w\nuninstall them first, or forget it (on_remove = \"forget\")", err)
 	}
 	return err
 }

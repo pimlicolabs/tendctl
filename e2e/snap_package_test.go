@@ -432,7 +432,7 @@ snap_package "hello" {
 		if err := snapApplyErr(h, held); err == nil || !strings.Contains(err.Error(), "snapd is not running: start snapd.socket first, with a systemd_service in depends_on") {
 			t.Fatalf("err = %v", err)
 		}
-		if err := snapApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(), `snapd is needed to remove snap_package "hello-world": remove it before snapd (depends_on), or set lifecycle { on_remove = "forget" }`) {
+		if err := snapApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(), `snapd is needed to remove snap_package "hello-world": remove it before snapd (depends_on), or forget it (on_remove = "forget")`) {
 			t.Fatalf("err = %v", err)
 		}
 

@@ -211,7 +211,7 @@ func (localeImpl) Delete(c *resource.Ctx, s *LocaleSpec, _ struct{}) error {
 	if left, err := localeGenerated(c, id); err != nil || !left {
 		return err
 	}
-	return fmt.Errorf("%s is compiled outside the locale archive, as with localedef --no-archive: delete its directory in /usr/lib/locale, or set on_remove = \"forget\"", s.Name)
+	return fmt.Errorf("%s is compiled outside the locale archive, as with localedef --no-archive: delete its directory in /usr/lib/locale, or forget it (on_remove = \"forget\")", s.Name)
 }
 
 // hostLang is the host's default locale once this run is over: the one a

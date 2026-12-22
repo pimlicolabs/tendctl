@@ -648,7 +648,7 @@ func (pipImpl) Delete(c *resource.Ctx, s *PipPackageSpec, _ struct{}) error {
 	}
 	if s.Installer == "uv" {
 		if _, err := uvVersion(c); resource.CommandMissing(err) {
-			return fmt.Errorf("uv is needed to remove pip_package %q: remove it before uv (depends_on), or set lifecycle { on_remove = \"forget\" }", pipImpl{}.ID(s))
+			return fmt.Errorf("uv is needed to remove pip_package %q: remove it before uv (depends_on), or forget it (on_remove = \"forget\")", pipImpl{}.ID(s))
 		} else if err != nil {
 			return err
 		}

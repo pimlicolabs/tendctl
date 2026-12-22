@@ -143,7 +143,7 @@ func (gitConfigImpl) Delete(c *resource.Ctx, s *GitConfigSpec, _ struct{}) error
 		// with the files that hold a user's global config.
 		has, err := hasGlobalConfig(s.User)
 		if has {
-			err = fmt.Errorf("git is needed to remove git_config %q: remove it before the git or git-core package (depends_on), or forget it with a removed block", gitConfigImpl{}.ID(s))
+			err = fmt.Errorf("git is needed to remove git_config %q: remove it before the git or git-core package (depends_on), or forget it (on_remove = \"forget\")", gitConfigImpl{}.ID(s))
 		}
 		return err
 	}
@@ -298,7 +298,7 @@ func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, _ struct{}) error {
 // does.
 func removeRepo(c *resource.Ctx, path string) error {
 	if path == "/" {
-		return errors.New(`tend does not delete /: set on_remove = "forget"`)
+		return errors.New(`tend does not delete /: forget it (on_remove = "forget")`)
 	}
 	return removeOwnDir(c, path)
 }

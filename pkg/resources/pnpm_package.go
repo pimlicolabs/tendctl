@@ -152,7 +152,7 @@ func (pnpmPackageImpl) Delete(c *resource.Ctx, s *PnpmPackageSpec, _ struct{}) e
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("pnpm is needed to remove pnpm_package %q: remove it before pnpm (depends_on), or set lifecycle { on_remove = \"forget\" }", pnpmPackageImpl{}.ID(s))
+		return fmt.Errorf("pnpm is needed to remove pnpm_package %q: remove it before pnpm (depends_on), or forget it (on_remove = \"forget\")", pnpmPackageImpl{}.ID(s))
 	}
 	return p.uninstall(c, s.Name)
 }
@@ -250,7 +250,7 @@ func (p pnpm) uninstall(c *resource.Ctx, name string) error {
 		return nil
 	}
 	if err := pnpmGrouped(pkgs, name); err != nil {
-		return fmt.Errorf("%w, or set lifecycle { on_remove = \"forget\" }", err)
+		return fmt.Errorf("%w, or forget it (on_remove = \"forget\")", err)
 	}
 	c.Logf("pnpm remove --global %s (user %s)", name, p.sc.User)
 	_, err = c.Run(p.command(false, "remove", "--global", name))

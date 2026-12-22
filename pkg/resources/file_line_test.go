@@ -453,7 +453,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		os.WriteFile(path, []byte("ok\nbad\n"), 0o644)
 		s = spec(path, `"line":"bad","validate":"grep -q bad %s"`)
 		err := impl.Delete(c, s, fileLineData{Added: true})
-		if err == nil || !strings.HasSuffix(err.Error(), `or set lifecycle { on_remove = "forget" }`) {
+		if err == nil || !strings.HasSuffix(err.Error(), `or forget it (on_remove = "forget")`) {
 			t.Fatalf("err %v", err)
 		}
 		if got := read(path); got != "ok\nbad\n" {

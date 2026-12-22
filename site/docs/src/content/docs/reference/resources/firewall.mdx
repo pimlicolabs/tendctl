@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 The host firewall, on now and at boot: ufw on the Debian family, firewalld on the RHEL family, installed first (an `apt_package` or `dnf_package` in `depends_on`).
 
-Incoming connections no rule allows are refused: ufw's incoming policy, or the target of firewalld's default zone, is kept at deny; outgoing traffic and other settings are left alone. tend will not turn it on while no rule lets new connections reach a port sshd listens on: put the `firewall_port` for ssh in `depends_on`. A change in triggers reloads the saved rules.
+Incoming connections no rule allows are refused: ufw's incoming policy, or the target of firewalld's default zone, is kept at deny; outgoing traffic and other settings are left alone. tend will not turn it on while no rule lets new connections reach a port sshd listens on: put the `firewall_port` for ssh in `depends_on`. A change in triggers reloads the saved rules; that fails while only a rule that is not saved lets ssh in.
 
-Removing it puts back the state and incoming policy it had before.
+Removing it leaves the firewall on, still refusing them.
 
 ## Example
 

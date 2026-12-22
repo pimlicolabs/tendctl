@@ -473,7 +473,7 @@ firewall_port "telnet" {
 }`)); summary(p) != "firewall_port.telnet:create" || !slices.Equal(fwDrift(p), []string{"firewall_port.telnet gone"}) {
 			t.Fatalf("plan: %s, drift %q", summary(p), fwDrift(p))
 		}
-		want := tool + ` is needed to remove firewall_port "23/tcp": remove it before ` + tool + ` (depends_on), or set lifecycle { on_remove = "forget" }`
+		want := tool + ` is needed to remove firewall_port "23/tcp": remove it before ` + tool + ` (depends_on), or forget it (on_remove = "forget")`
 		if err := fwApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("got %v, want %q", err, want)
 		}

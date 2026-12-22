@@ -288,9 +288,6 @@ func TestLockedPaths(t *testing.T) {
 	if _, err := editFileIn(r, "f", nil, same); err != nil {
 		t.Errorf("editFileIn, nothing changed: %v", err)
 	}
-	src := filepath.Join(dir, "src")
-	write(t, src, "src", 0o644)
-	check("copyFile", copyFile(src, f), immutable)
 	check("applyMeta", applyMeta(f, m), immutable)
 	if read(t, f) != "locked" || len(tempFiles(t, dir)) > 0 {
 		t.Fatalf("content %q, left %v", read(t, f), tempFiles(t, dir))

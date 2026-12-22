@@ -401,7 +401,7 @@ func TestFlatpakRemoteWithInstalledRefs(t *testing.T) {
 
 		// flatpak refuses, naming the refs; tend does not force it.
 		err := fpApplyErr(h, h.graph(""))
-		if err == nil || !strings.Contains(err.Error(), "app/org.tend.Other/x86_64/stable") || !strings.Contains(err.Error(), `uninstall them first, or set lifecycle { on_remove = "forget" }`) {
+		if err == nil || !strings.Contains(err.Error(), "app/org.tend.Other/x86_64/stable") || !strings.Contains(err.Error(), `uninstall them first, or forget it (on_remove = "forget")`) {
 			t.Fatalf("err = %v", err)
 		}
 		if got := fpRemotes(h, ""); !strings.Contains(got, "tend-test "+fpURL+"\n") {
@@ -425,7 +425,7 @@ func TestFlatpakRemoteNeedsFlatpakToRemove(t *testing.T) {
 
 		// Without flatpak the remote reads absent: the plan shows it gone.
 		err := fpApplyErr(h, h.graph(""))
-		want := `flatpak is needed to remove flatpak_remote "tend-test": remove it before flatpak (depends_on), or set lifecycle { on_remove = "forget" }`
+		want := `flatpak is needed to remove flatpak_remote "tend-test": remove it before flatpak (depends_on), or forget it (on_remove = "forget")`
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v", err)
 		}

@@ -227,7 +227,7 @@ func purge(c *resource.Ctx, s *DirectorySpec) error {
 
 func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, _ struct{}) error {
 	if s.Path == "/" {
-		return fmt.Errorf("tend does not delete /: set on_remove = \"forget\"")
+		return fmt.Errorf("tend does not delete /: forget it (on_remove = \"forget\")")
 	}
 	if staying(c, s.Path) {
 		c.Logf("keeping %s: another resource manages it", s.Path)

@@ -717,7 +717,7 @@ func (impl uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, _ struct{}) error 
 	}
 	if err := checkUv(c, uvMinVersion, "uv_tool"); err != nil {
 		if errors.Is(err, errUvMissing) {
-			return fmt.Errorf("uv is needed to remove uv_tool %q: remove it before uv (depends_on), or set lifecycle { on_remove = \"forget\" }", impl.ID(s))
+			return fmt.Errorf("uv is needed to remove uv_tool %q: remove it before uv (depends_on), or forget it (on_remove = \"forget\")", impl.ID(s))
 		}
 		return err
 	}
