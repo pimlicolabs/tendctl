@@ -263,6 +263,15 @@ func editFileIn(r *os.Root, name string, create *idMeta, edit func(old []byte) (
 	if err != nil {
 		return false, err
 	}
+	return replaceFileIn(r, target, path, f, create, edit)
+}
+
+// replaceFileIn is editFileIn's write: f holds open the regular file at
+// target inside r, or is nil when nothing is there, and target gets what
+// edit returns for f's content, as editFileIn describes, through a new
+// file renamed onto it: whatever is at target by then, such as a link, is
+// replaced, never followed. path names the file in errors. f is closed.
+func replaceFileIn(r *os.Root, target, path string, f *os.File, create *idMeta, edit func(old []byte) ([]byte, error)) (created bool, err error) {
 	var old []byte
 	var fi os.FileInfo
 	if f == nil {

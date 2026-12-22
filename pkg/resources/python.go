@@ -128,15 +128,18 @@ type pyvenv struct {
 	Home       string // the home key, as written
 	Version    string // major.minor
 	SystemSite bool   // include-system-site-packages
+	// Executable is the executable key, as written: the real path of the
+	// interpreter's file, which venv records from 3.11 on. "" when absent.
+	Executable string
 }
 
 // parsePyvenvCfg reads a pyvenv.cfg as site.py does: lines with "=", the
 // key trimmed and lowercased, the value trimmed, the last line of a key
 // winning. version, else virtualenv's and uv's version_info, is cut to
 // major.minor. include-system-site-packages is true when absent or "true"
-// in any case. A missing file gives an error for which
-// errors.Is(err, fs.ErrNotExist) holds; a dangling link or a file that is
-// not regular is another error.
+// in any case; executable is kept as written. A missing file gives an
+// error for which errors.Is(err, fs.ErrNotExist) holds; a dangling link or
+// a file that is not regular is another error.
 func parsePyvenvCfg(path string) (pyvenv, error) {
 	content, exists, err := readText(path)
 	if err != nil {
@@ -145,6 +148,12 @@ func parsePyvenvCfg(path string) (pyvenv, error) {
 	if !exists {
 		return pyvenv{}, &fs.PathError{Op: "open", Path: path, Err: fs.ErrNotExist}
 	}
+	return parsePyvenv(path, content)
+}
+
+// parsePyvenv is parsePyvenvCfg of content, read from the pyvenv.cfg at
+// path.
+func parsePyvenv(path string, content []byte) (pyvenv, error) {
 	keys := map[string]string{}
 	for line := range strings.Lines(string(content)) {
 		k, v, ok := strings.Cut(line, "=")
@@ -166,6 +175,7 @@ func parsePyvenvCfg(path string) (pyvenv, error) {
 	}
 	site, ok := keys["include-system-site-packages"]
 	p.SystemSite = !ok || strings.EqualFold(site, "true")
+	p.Executable = keys["executable"]
 	return p, nil
 }
 
@@ -188,43 +198,69 @@ func isDigits(s string) bool {
 // interpreter (sys._base_executable, from 3.7 on), else of sys.executable.
 const probeScript = `import os,sys; print("%d.%d" % sys.version_info[:2]); print(os.path.dirname(os.path.abspath(getattr(sys, "_base_executable", sys.executable))))`
 
+// venvProbeScript is probeScript, then the real path of the interpreter's
+// file, as venv writes it as executable in pyvenv.cfg from 3.11 on.
+const venvProbeScript = probeScript + `; print(os.path.realpath(sys.executable))`
+
 // probePython runs python as user ("root" for root) and returns its
 // major.minor version. A missing interpreter gives an error that
 // resource.CommandMissing recognises; a missing user one that
-// resource.UserMissing recognises.
+// resource.UserMissing recognises. The interpreter runs isolated (-I):
+// PYTHON* variables and the user's site-packages do not apply.
 func probePython(c *resource.Ctx, python, user string) (version string, err error) {
-	version, _, err = probeInterpreter(c, python, user)
+	out, err := c.Output(resource.Command{Name: python, Args: []string{"-I", "-c", probeScript}, User: user})
+	if err != nil {
+		return "", err
+	}
+	version, _, err = parseProbe(python, out)
 	return version, err
 }
 
-// probeInterpreter is probePython that also returns the interpreter's
-// home, the directory a venv built on it records, with its symlinks
-// resolved (as written when that fails). The interpreter runs isolated
-// (-I): PYTHON* variables and the user's site-packages do not apply.
-func probeInterpreter(c *resource.Ctx, python, user string) (version, home string, err error) {
-	out, err := c.Output(resource.Command{Name: python, Args: []string{"-I", "-c", probeScript}, User: user})
+// probeInterpreter is probePython that also returns what a venv built on
+// the interpreter records of it: its home, with its symlinks resolved (as
+// written when that fails), and the real path of its file.
+func probeInterpreter(c *resource.Ctx, python, user string) (version, home, executable string, err error) {
+	out, err := c.Output(resource.Command{Name: python, Args: []string{"-I", "-c", venvProbeScript}, User: user})
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	version, home, err = parseProbe(python, out)
+	lines, err := probeLines(python, out, 3)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
+	version, home, executable = lines[0], lines[1], lines[2]
 	if real, err := filepath.EvalSymlinks(home); err == nil {
 		home = real
 	}
-	return version, home, nil
+	return version, home, executable, nil
 }
 
 // parseProbe reads probeScript's output: an X.Y line and an absolute
 // directory.
 func parseProbe(python, out string) (version, home string, err error) {
+	lines, err := probeLines(python, out, 2)
+	if err != nil {
+		return "", "", err
+	}
+	return lines[0], lines[1], nil
+}
+
+// probeLines reads a probe's output, n lines: an X.Y version, then
+// absolute paths, which it returns cleaned.
+func probeLines(python, out string, n int) ([]string, error) {
+	bad := fmt.Errorf("%s printed %q, not its version", python, out)
 	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
-	if len(lines) != 2 || !filepath.IsAbs(lines[1]) {
-		return "", "", fmt.Errorf("%s printed %q, not its version", python, out)
+	if len(lines) != n {
+		return nil, bad
 	}
 	if v, ok := majorMinor(lines[0]); !ok || v != lines[0] {
-		return "", "", fmt.Errorf("%s printed %q, not its version", python, out)
+		return nil, bad
 	}
-	return lines[0], filepath.Clean(lines[1]), nil
+	for i := 1; i < n; i++ {
+		if !filepath.IsAbs(lines[i]) {
+			return nil, bad
+		}
+		lines[i] = filepath.Clean(lines[i])
+	}
+	return lines, nil
 }

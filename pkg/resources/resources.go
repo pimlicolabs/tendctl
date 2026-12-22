@@ -22,6 +22,7 @@ func Registry() resource.Registry {
 		SnapPackage,
 		FlatpakRemote,
 		FlatpakPackage,
+		PythonVenv,
 		Group,
 		User,
 		AuthorizedKey,

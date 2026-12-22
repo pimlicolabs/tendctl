@@ -113,6 +113,19 @@ func unsupported(err error) bool {
 // its directory's default ACL.
 var aclNames = []string{"system.posix_acl_access", "system.posix_acl_default"}
 
+// defaultACL reports whether the directory f has a default ACL, which what
+// is made in it inherits; a filesystem without ACLs has none.
+func defaultACL(f *os.File) (bool, error) {
+	_, err := unix.Fgetxattr(int(f.Fd()), "system.posix_acl_default", nil)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, unix.ENODATA) || unsupported(err):
+		return false, nil
+	}
+	return false, fmt.Errorf("read the default ACL of %s: %w", f.Name(), err)
+}
+
 // inheritedACLs lists the ACLs in have, a copy's attributes, that want, the
 // original's, lacks: the copy inherited them.
 func inheritedACLs(have, want []string) []string {

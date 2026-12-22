@@ -193,26 +193,26 @@ func TestParsePyvenvCfg(t *testing.T) {
 		want          pyvenv
 	}{
 		{"stdlib 3.6", "home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.6.8\n",
-			pyvenv{"/usr/bin", "3.6", false}},
+			pyvenv{"/usr/bin", "3.6", false, ""}},
 		{"stdlib 3.9", "home = /usr/bin\ninclude-system-site-packages = true\nversion = 3.9.25\n",
-			pyvenv{"/usr/bin", "3.9", true}},
+			pyvenv{"/usr/bin", "3.9", true, ""}},
 		{"stdlib 3.12", "home = /usr/sbin\ninclude-system-site-packages = false\nversion = 3.12.3\nexecutable = /usr/bin/python3.12\ncommand = /usr/sbin/python3 -m venv /opt/app venv\n",
-			pyvenv{"/usr/sbin", "3.12", false}},
+			pyvenv{"/usr/sbin", "3.12", false, "/usr/bin/python3.12"}},
 		{"uv", "home = /usr/local/bin\nimplementation = CPython\nuv = 0.14.0\nversion_info = 3.13\ninclude-system-site-packages = false\n",
-			pyvenv{"/usr/local/bin", "3.13", false}},
+			pyvenv{"/usr/local/bin", "3.13", false, ""}},
 		{"uv with a patch release", "home = /opt/uv/python/cpython-3.13.1-linux-x86_64-gnu/bin\nversion_info = 3.13.1\n",
-			pyvenv{"/opt/uv/python/cpython-3.13.1-linux-x86_64-gnu/bin", "3.13", true}},
+			pyvenv{"/opt/uv/python/cpython-3.13.1-linux-x86_64-gnu/bin", "3.13", true, ""}},
 		{"virtualenv", "home = /usr/bin\nimplementation = CPython\nversion_info = 3.12.3.final.0\nvirtualenv = 20.25.0\ninclude-system-site-packages = false\nbase-prefix = /usr\nbase-exec-prefix = /usr\nbase-executable = /usr/bin/python3.12\n",
-			pyvenv{"/usr/bin", "3.12", false}},
-		{"version wins over version_info", "home=/a\nversion_info=3.11.2\nversion=3.12.1\n", pyvenv{"/a", "3.12", true}},
-		{"include TRUE", "home = /usr/bin\nversion = 3.12.3\ninclude-system-site-packages = TRUE\n", pyvenv{"/usr/bin", "3.12", true}},
-		{"include yes is false", "home = /usr/bin\nversion = 3.12.3\ninclude-system-site-packages = yes\n", pyvenv{"/usr/bin", "3.12", false}},
-		{"include absent", "home = /usr/bin\nversion = 3.12.3\n", pyvenv{"/usr/bin", "3.12", true}},
+			pyvenv{"/usr/bin", "3.12", false, ""}},
+		{"version wins over version_info", "home=/a\nversion_info=3.11.2\nversion=3.12.1\n", pyvenv{"/a", "3.12", true, ""}},
+		{"include TRUE", "home = /usr/bin\nversion = 3.12.3\ninclude-system-site-packages = TRUE\n", pyvenv{"/usr/bin", "3.12", true, ""}},
+		{"include yes is false", "home = /usr/bin\nversion = 3.12.3\ninclude-system-site-packages = yes\n", pyvenv{"/usr/bin", "3.12", false, ""}},
+		{"include absent", "home = /usr/bin\nversion = 3.12.3\n", pyvenv{"/usr/bin", "3.12", true, ""}},
 		{"keys in any case, blanks, CRLF, last wins, lines without =",
 			"# comment\r\n  HOME  =  /opt/py bin  \r\nVersion = 3.10.0\r\nhome = /usr/bin\r\ngarbage\r\nInclude-System-Site-Packages=False\r\n",
-			pyvenv{"/usr/bin", "3.10", false}},
-		{"value with =", "home = /a=b\nversion = 3.12.3\n", pyvenv{"/a=b", "3.12", true}},
-		{"no final newline", "home = /usr/bin\nversion = 3.12.3", pyvenv{"/usr/bin", "3.12", true}},
+			pyvenv{"/usr/bin", "3.10", false, ""}},
+		{"value with =", "home = /a=b\nversion = 3.12.3\n", pyvenv{"/a=b", "3.12", true, ""}},
+		{"no final newline", "home = /usr/bin\nversion = 3.12.3", pyvenv{"/usr/bin", "3.12", true, ""}},
 	} {
 		got, err := parsePyvenvCfg(write("pyvenv.cfg", tc.content))
 		if err != nil || got != tc.want {
@@ -270,12 +270,26 @@ func TestParseProbe(t *testing.T) {
 	}
 }
 
+// TestProbeLines: venvProbeScript's output, the interpreter's file last.
+func TestProbeLines(t *testing.T) {
+	lines, err := probeLines("python3.14t", "3.14\n/usr/sbin\n/usr/bin/python3.14t\n", 3)
+	if err != nil || strings.Join(lines, " ") != "3.14 /usr/sbin /usr/bin/python3.14t" {
+		t.Errorf("got %q, %v", lines, err)
+	}
+	for _, out := range []string{"3.14\n/usr/sbin\n", "3.14\n/usr/sbin\npython3.14t\n", "3.14\n/usr/sbin\n/usr/bin/python3.14t\nx\n"} {
+		if _, err := probeLines("python3.14t", out, 3); err == nil || err.Error() != "python3.14t printed "+strconv.Quote(out)+", not its version" {
+			t.Errorf("probeLines(%q) = %v", out, err)
+		}
+	}
+}
+
 // fakePython writes a script named name in dir that prints version and
-// home as probeScript would, after checking it was called with -I -c.
+// home as probeScript would, then its own path as venvProbeScript would,
+// after checking it was called with -I -c.
 func fakePython(t *testing.T, dir, name, version, home string) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
-	script := "#!/bin/sh\n[ \"$1\" = -I ] && [ \"$2\" = -c ] || { echo \"bad args: $*\" >&2; exit 2; }\necho " + version + "\necho '" + home + "'\necho 'a warning' >&2\n"
+	script := "#!/bin/sh\n[ \"$1\" = -I ] && [ \"$2\" = -c ] || { echo \"bad args: $*\" >&2; exit 2; }\necho " + version + "\necho '" + home + "'\ncase \"$3\" in *realpath*) echo \"$0\";; esac\necho 'a warning' >&2\n"
 	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -300,9 +314,9 @@ func TestProbePython(t *testing.T) {
 	// Through PATH and by path; the home with its links resolved, and the
 	// warning on stderr not read.
 	for _, python := range []string{"python3.99", fake} {
-		v, h, err := probeInterpreter(c, python, me.Username)
-		if err != nil || v != "3.99" || h != real {
-			t.Errorf("probeInterpreter(%s) = %q, %q, %v; want 3.99 %s", python, v, h, err, real)
+		v, h, exe, err := probeInterpreter(c, python, me.Username)
+		if err != nil || v != "3.99" || h != real || exe != fake {
+			t.Errorf("probeInterpreter(%s) = %q, %q, %q, %v; want 3.99 %s %s", python, v, h, exe, err, real, fake)
 		}
 		if v, err := probePython(c, python, me.Username); err != nil || v != "3.99" {
 			t.Errorf("probePython(%s) = %q, %v", python, v, err)
@@ -310,7 +324,7 @@ func TestProbePython(t *testing.T) {
 	}
 	// A home that does not resolve is returned as printed.
 	gone := fakePython(t, dir, "python-gone", "3.98", "/nonexistent/tend/bin")
-	if _, h, err := probeInterpreter(c, gone, me.Username); err != nil || h != "/nonexistent/tend/bin" {
+	if _, h, _, err := probeInterpreter(c, gone, me.Username); err != nil || h != "/nonexistent/tend/bin" {
 		t.Errorf("unresolved home = %q, %v", h, err)
 	}
 
@@ -351,11 +365,12 @@ func TestProbeRealPython(t *testing.T) {
 		t.Skip(err)
 	}
 	t.Setenv("PYTHONHOME", "/nonexistent") // -I ignores it
-	v, home, err := probeInterpreter(&resource.Ctx{Context: context.Background()}, python, me.Username)
+	v, home, exe, err := probeInterpreter(&resource.Ctx{Context: context.Background()}, python, me.Username)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := majorMinor(v); !ok || !filepath.IsAbs(home) {
-		t.Errorf("probe of %s = %q, %q", python, v, home)
+	real, _ := filepath.EvalSymlinks(python)
+	if _, ok := majorMinor(v); !ok || !filepath.IsAbs(home) || exe != real {
+		t.Errorf("probe of %s = %q, %q, %q; want the file %s", python, v, home, exe, real)
 	}
 }
