@@ -79,3 +79,9 @@ firewall "host" {
 
 tend will not turn the firewall on while no rule allows new SSH connections, so
 an apply cannot lock you out that way.
+
+Taking `firewall` out of the config leaves the firewall on. The plan therefore
+fails when the last rule that allows SSH leaves the config, with `firewall` or
+without it. Turn the firewall off on the host first, or keep the rule with a
+`removed` block and `on_remove = "forget"`. To let SSH in by another
+`firewall_port`, apply once with both, then take the old one out.
