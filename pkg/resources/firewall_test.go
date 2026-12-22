@@ -162,6 +162,91 @@ IPV6='no'
 	}
 }
 
+func TestInputPolicy(t *testing.T) {
+	for out, want := range map[string]string{
+		"-P INPUT ACCEPT\n-A INPUT -j ufw-before-input\n":                                      "ACCEPT",
+		"# Warning: iptables-legacy tables present\n-P INPUT DROP\n-A INPUT -i lo -j ACCEPT\n": "DROP",
+		"": "",
+	} {
+		if got := inputPolicy(out); got != want {
+			t.Errorf("%q: got %q, want %q", out, got, want)
+		}
+	}
+}
+
+// fakeRunningFirewalld puts a systemctl and a busctl on PATH that answer as
+// a running firewalld does; replies maps a method, with its arguments, to
+// busctl's output. Any other call fails.
+func fakeRunningFirewalld(t *testing.T, replies map[string]string) {
+	t.Helper()
+	dir := t.TempDir()
+	busctl := "#!/bin/sh\nshift 6\ncase \"$*\" in\n"
+	for call, reply := range replies {
+		busctl += "'" + call + "') echo '" + reply + "';;\n"
+	}
+	busctl += "*) echo \"unexpected call: $*\" >&2; exit 1;;\nesac\n"
+	for name, script := range map[string]string{"systemctl": "#!/bin/sh\necho enabled\n", "busctl": busctl} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	old := systemdRunDir
+	systemdRunDir = dir
+	t.Cleanup(func() { systemdRunDir = old })
+}
+
+// The firewall denies incoming connections only when the target of
+// firewalld's default zone does both in force and as saved.
+func TestFirewalldIncoming(t *testing.T) {
+	for _, tc := range []struct{ saved, live, want string }{
+		{"default", "default", "deny"},
+		{"DROP", "default", "deny"},
+		{"default", "ACCEPT", "allow"}, // set with --permanent, not reloaded
+		{"ACCEPT", "default", "allow"},
+		{"ACCEPT", "ACCEPT", "allow"},
+	} {
+		fakeRunningFirewalld(t, map[string]string{
+			"getDefaultZone":         `s "public"`,
+			"getZoneByName s public": `o "/zone"`,
+			"getTarget":              `s "` + tc.saved + `"`,
+			"getZoneSettings s public": `(sssbsasa(ss)asba(ssss)asasasasa(ss)b) "" "Public" "For use in public areas." false "` + tc.live +
+				`" 1 "ssh" 0 0 false 0 0 0 0 0 0 false`,
+		})
+		st, err := firewalldTool{}.state(&resource.Ctx{Context: t.Context()})
+		if want := (firewallObserved{Enabled: true, Running: true, Incoming: tc.want}); err != nil || st.observed() != want {
+			t.Errorf("saved %s, live %s: %+v, %v; want %+v", tc.saved, tc.live, st.observed(), err, want)
+		}
+	}
+}
+
+// A saved target that refuses connections is loaded, not replaced: any call
+// not listed fails.
+func TestFirewalldDenyIncoming(t *testing.T) {
+	for _, tc := range []struct {
+		saved string
+		calls []string
+	}{
+		{"DROP", []string{"reload"}},
+		{"%%REJECT%%", []string{"reload"}},
+		{"default", []string{"reload"}},
+		{"ACCEPT", []string{"setTarget s default", "reload"}},
+	} {
+		replies := map[string]string{
+			"getDefaultZone":         `s "public"`,
+			"getZoneByName s public": `o "/zone"`,
+			"getTarget":              `s "` + tc.saved + `"`,
+		}
+		for _, call := range tc.calls {
+			replies[call] = ""
+		}
+		fakeRunningFirewalld(t, replies)
+		if err := (firewalldTool{}).denyIncoming(&resource.Ctx{Context: t.Context()}); err != nil {
+			t.Errorf("saved %s: %v", tc.saved, err)
+		}
+	}
+}
+
 // The tuples ufw 0.36 wrote in the experiments.
 const ufwRules4Sample = `*filter
 :ufw-user-input - [0:0]

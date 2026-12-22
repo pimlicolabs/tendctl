@@ -88,14 +88,45 @@ func (ufwTool) state(c *resource.Ctx) (fwState, error) {
 	if err != nil {
 		return fwState{}, err
 	}
-	return fwState{
+	st := fwState{
 		Enabled:  strings.EqualFold(conf["enabled"], "yes") && unitEnabled(c, "ufw"),
 		Running:  ufwStatusActive(out),
 		Incoming: defaults["default_input_policy"],
-	}, nil
+	}
+	if st.Running && incomingOf(st.Incoming) == "deny" {
+		// ufw loads the policy as the INPUT chain's; its status shows the
+		// one in /etc/default/ufw.
+		if out, err = c.Exec("iptables", "-S", "INPUT"); err != nil {
+			return fwState{}, err
+		}
+		if policy := inputPolicy(out); incomingOf(policy) == "allow" {
+			st.Incoming = policy
+		}
+	}
+	return st, nil
 }
 
-func (ufwTool) denyIncoming(c *resource.Ctx) error {
+// inputPolicy is the INPUT chain's policy in iptables -S's output, such as
+// "DROP".
+func inputPolicy(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if policy, ok := strings.CutPrefix(line, "-P INPUT "); ok {
+			return strings.TrimSpace(policy)
+		}
+	}
+	return ""
+}
+
+// denyIncoming: a saved policy that refuses connections already, DROP or
+// REJECT, is kept: it only has to be loaded.
+func (u ufwTool) denyIncoming(c *resource.Ctx) error {
+	defaults, err := readUfwSettings(ufwDefaults)
+	if err != nil {
+		return err
+	}
+	if incomingOf(defaults["default_input_policy"]) == "deny" {
+		return u.reload(c)
+	}
 	return ufwRun(c, "default", "deny", "incoming")
 }
 
@@ -594,8 +625,9 @@ func ufwWithout6(content string, r portRule) string {
 // whenever it runs.
 func (u ufwTool) addLive(c *resource.Ctx, r portRule) error { return u.addPort(c, r) }
 
-// ruleSets: ufw's saved rules are those in force.
-func (ufwTool) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
+// ruleSets: ufw's saved rules are those in force, but its saved policy may
+// not be yet.
+func (u ufwTool) ruleSets(c *resource.Ctx) (ruleSet, *ruleSet, error) {
 	defaults, err := readUfwSettings(ufwDefaults)
 	if err != nil {
 		return ruleSet{}, nil, err
@@ -611,7 +643,7 @@ func (ufwTool) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
 			return ruleSet{}, nil, err
 		}
 	}
-	return ruleSet{
+	saved := ruleSet{
 		accept: incomingOf(defaults["default_input_policy"]) == "allow",
 		lets: func(n int, ipv6 bool, without *portRule) (bool, error) {
 			if ipv6 {
@@ -619,7 +651,12 @@ func (ufwTool) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
 			}
 			return ufwLets(v4, n, false, without), nil
 		},
-	}, nil, nil
+	}
+	st, err := u.state(c)
+	if err != nil || saved.accept || incomingOf(st.Incoming) == "deny" {
+		return saved, nil, err
+	}
+	return saved, &ruleSet{accept: true, lets: saved.lets}, nil
 }
 
 // ufwLets is ruleSet.lets over one family's tuples, which ufw applies in

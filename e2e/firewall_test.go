@@ -861,9 +861,13 @@ func fwOff(h *host) {
 }
 
 // fwWantOn fails the test unless the firewall runs, starts at boot, and
-// denies incoming connections, as the host's own tools say.
+// denies incoming connections, by its saved settings and by those in force,
+// as the host's own tools say.
 func fwWantOn(h *host) {
 	h.t.Helper()
+	if !fwDeniesNow(h) {
+		h.t.Fatal("the running firewall lets incoming connections in")
+	}
 	if h.family == "debian" {
 		if got := h.sh("ufw status verbose"); !strings.Contains(got, "Status: active") || !strings.Contains(got, "deny (incoming)") {
 			h.t.Fatalf("ufw status: %s", got)
@@ -875,6 +879,16 @@ func fwWantOn(h *host) {
 	if got := strings.TrimSpace(h.sh("firewall-cmd --permanent --get-target")); got != "default" {
 		h.t.Fatalf("target %s", got)
 	}
+}
+
+// fwDeniesNow reports whether the running firewall refuses incoming
+// connections no rule allows, whatever its saved settings say.
+func fwDeniesNow(h *host) bool {
+	h.t.Helper()
+	if h.family == "debian" {
+		return strings.HasPrefix(h.sh("iptables -S INPUT"), "-P INPUT DROP\n")
+	}
+	return strings.Contains(h.sh("firewall-cmd --list-all"), "target: default")
 }
 
 // fwWantOff fails the test unless the firewall is off, now and at boot.
@@ -968,6 +982,8 @@ firewall "fw" {
 				{"ufw --force delete $(ufw status numbered | sed -n 's/^\\[ *\\([0-9]*\\)\\] 443\\/tcp (v6) .*/\\1/p')", []string{"firewall_port.https live"}},
 				{"ufw disable", []string{"firewall.fw enabled", "firewall.fw running"}},
 				{"ufw default allow incoming", []string{"firewall.fw incoming"}},
+				// Denied in the saved settings only.
+				{"ufw default allow incoming && sed -i 's/^DEFAULT_INPUT_POLICY=.*/DEFAULT_INPUT_POLICY=\"DROP\"/' /etc/default/ufw", []string{"firewall.fw incoming"}},
 			}
 		} else {
 			r := "'" + rich("443", "tcp", "") + "'"
@@ -976,6 +992,8 @@ firewall "fw" {
 				{"firewall-cmd --remove-rich-rule=" + r, []string{"firewall_port.https live"}},
 				{"systemctl stop firewalld", []string{"firewall.fw running"}},
 				{"firewall-cmd --permanent --set-target=ACCEPT", []string{"firewall.fw incoming"}},
+				// Denied in the saved settings only.
+				{"firewall-cmd --permanent --set-target=ACCEPT && firewall-cmd --reload && firewall-cmd --permanent --set-target=default", []string{"firewall.fw incoming"}},
 			}
 		}
 		for _, ch := range changes {
@@ -1024,6 +1042,50 @@ firewall_port "https" {
 		fwWantOn(h)
 		if fwLive(h, "443") || !fwLive(h, "22") {
 			t.Fatal("443 is still live, or 22 is not")
+		}
+	})
+}
+
+// TestFirewallSavedPolicyIsLoaded: a policy that refuses connections in
+// another way than tend's own, saved but not in force: the apply loads it and
+// keeps it.
+func TestFirewallSavedPolicyIsLoaded(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		fwInstall(h)
+		fwOff(h)
+		saved, policy := ". /etc/default/ufw && echo $DEFAULT_INPUT_POLICY", "REJECT"
+		open := "ufw default allow incoming >/dev/null"
+		refuse := "sed -i 's/^DEFAULT_INPUT_POLICY=.*/DEFAULT_INPUT_POLICY=\"REJECT\"/' /etc/default/ufw"
+		if h.family == "debian" {
+			h.fixture("true", "ufw default "+ufwIncomingWord(h)+" incoming >/dev/null")
+		} else {
+			target := strings.TrimSpace(h.sh("firewall-offline-cmd --get-target"))
+			h.fixture("true", "firewall-offline-cmd --set-target="+target+" >/dev/null")
+			saved, policy = "firewall-cmd --permanent --get-target", "DROP"
+			open = "firewall-cmd --permanent --set-target=ACCEPT >/dev/null && firewall-cmd --reload >/dev/null"
+			refuse = "firewall-cmd --permanent --set-target=DROP >/dev/null"
+		}
+		ssh, _ := fwSSH(fwRules(h))
+		g := h.graph(ssh + `
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}`)
+		h.apply(g)
+		h.sh(open)
+		h.sh(refuse)
+		if got := fwDrift(h.plan(g)); !slices.Equal(got, []string{"firewall.fw incoming"}) {
+			t.Fatalf("drift %q", got)
+		}
+		h.apply(g)
+		if got := strings.TrimSpace(h.sh(saved)); got != policy {
+			t.Fatalf("saved policy %s, want %s", got, policy)
+		}
+		if h.family == "debian" {
+			if !fwDeniesNow(h) {
+				t.Fatal("the running firewall lets incoming connections in")
+			}
+		} else if got := h.sh("firewall-cmd --list-all"); !strings.Contains(got, "target: DROP") {
+			t.Fatalf("in force: %s", got)
 		}
 	})
 }
