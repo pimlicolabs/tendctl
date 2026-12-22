@@ -91,7 +91,7 @@ func TestDaemonReload(t *testing.T) {
 // unit stays as it is, unless its file is one tend wrote for the resource.
 func TestSystemdServiceDelete(t *testing.T) {
 	needXattr(t, t.TempDir(), "x")
-	const gone = "disable --now x.service, daemon-reload, reset-failed x.service"
+	const gone = "stop x.service, disable x.service, daemon-reload, reset-failed x.service"
 	const props = "show x.service -p LoadState,UnitFileState,ActiveState"
 	for _, k := range []struct {
 		name           string
@@ -103,7 +103,7 @@ func TestSystemdServiceDelete(t *testing.T) {
 		left           bool
 	}{
 		{name: "unit_file", s: SystemdServiceSpec{UnitFile: "[Service]"}, cmds: gone},
-		{name: "unit_file, another resource's file", s: SystemdServiceSpec{UnitFile: "[Service]"}, others: true, cmds: "disable --now x.service", left: true},
+		{name: "unit_file, another resource's file", s: SystemdServiceSpec{UnitFile: "[Service]"}, others: true, cmds: "stop x.service, disable x.service", left: true},
 		{name: "a setting", left: true},
 		{name: "unit_file dropped", marked: true, cmds: gone + ", " + props},
 		{name: "unit_file dropped, a package's unit under it", marked: true, hidden: true,

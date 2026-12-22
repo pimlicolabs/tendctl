@@ -354,16 +354,16 @@ func replaceUnitFile(c *resource.Ctx, s *SystemdServiceSpec, edit func() error, 
 	return convergeUnit(c, &left, false)
 }
 
-// stopUnit stops and disables the unit. That may fail, as for a unit whose
-// file systemd does not read; it is an error when the unit still runs.
+// stopUnit stops and disables the unit. It fails when the unit still runs;
+// one that is gone is no error. (disable --now does not say on every systemd
+// that the stop failed: 255 does not.)
 func stopUnit(c *resource.Ctx, s *SystemdServiceSpec) error {
-	_, err := s.systemctl(c, "disable", "--now", s.Name)
-	if err == nil {
-		return nil
+	if _, err := s.systemctl(c, "stop", s.Name); err != nil {
+		if props, showErr := show(c, s); showErr == nil && props["ActiveState"] == "active" {
+			return err
+		}
 	}
-	if props, showErr := show(c, s); showErr == nil && props["ActiveState"] == "active" {
-		return err
-	}
+	s.systemctl(c, "disable", s.Name)
 	return nil
 }
 
