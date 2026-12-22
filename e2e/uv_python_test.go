@@ -468,6 +468,61 @@ func TestUvPythonAdopted(t *testing.T) {
 	})
 }
 
+// TestUvPythonPinKeepsAdopted: a release a person had installed before tend
+// stays when a new pin moves the command off it, and so does the project
+// that runs on it; one tend installed goes.
+func TestUvPythonPinKeepsAdopted(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		h.user("tester")
+		h.apply(h.graph(uvPythonUv))
+		h.as("tester", "/usr/local/bin/uv --no-progress python install 3.12.4 2>&1 && /usr/local/bin/uv --no-progress venv --python 3.12.4 ~/proj 2>&1")
+		const dir = "/home/tester/.local/share/uv/python"
+		cfg := func(version string) *graph.Graph {
+			return h.graph(uvPythonUv + `
+uv_python "py" {
+  user       = "tester"
+  version    = "` + version + `"
+  depends_on = [symlink.uv]
+}`)
+		}
+		check := func(command, releases string) {
+			t.Helper()
+			if got := uvPythonReleases(h, dir); got != releases {
+				t.Fatalf("releases: %q, want %q", got, releases)
+			}
+			if got := uvPythonRun(h, "tester", "~/.local/bin/python3.12"); got != command {
+				t.Fatalf("python3.12 is %q, want %q", got, command)
+			}
+			if got := uvPythonRun(h, "tester", "~/proj/bin/python"); got != "3.12.4" {
+				t.Fatalf("the project runs %q", got)
+			}
+		}
+		if got := summary(h.apply(cfg("3.12"))); got != "uv_python.py:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		check("3.12.4", "3.12.4\n")
+		if got := summary(h.apply(cfg("3.12.5"))); got != "uv_python.py:update" {
+			t.Fatalf("got %s", got)
+		}
+		check("3.12.5", "3.12.4\n3.12.5\n")
+		h.apply(cfg("3.12.6"))
+		check("3.12.6", "3.12.4\n3.12.6\n")
+		// Back on it, and off it again: still the person's.
+		h.apply(cfg("3.12.4"))
+		check("3.12.4", "3.12.4\n")
+		h.apply(cfg("3.12.6"))
+		check("3.12.6", "3.12.4\n3.12.6\n")
+
+		// Removing it, once decided, uninstalls them all.
+		h.undecided(h.graph(uvPythonUv), "uv_python.py")
+		h.apply(h.graph(uvPythonUv + removed("uv_python.py", "delete")))
+		if got := uvPythonReleases(h, dir); got != "" {
+			t.Fatalf("releases: %q", got)
+		}
+	})
+}
+
 // TestUvPythonToolNeedsIt: uv tools for every user that run on a release
 // tend installed keep it, and run, when the Python is removed or its pin
 // moves (conventions 3.10): a tool asked for a release needs that one; a

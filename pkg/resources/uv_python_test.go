@@ -471,6 +471,24 @@ func TestUvPythonOnAFakeUv(t *testing.T) {
 	if got, want := ran(), []string{"python install --no-cache --force 3.12.5"}; !slices.Equal(got, want) {
 		t.Errorf("adopt ran %q, want %q", got, want)
 	}
+	// Another pin over an adopted release leaves it: the record says it was
+	// there.
+	for _, r := range releases() {
+		if _, err := c.Run(uvCmd(c, scope{User: me, Owner: account{Name: me}}, "python", "uninstall", "--no-cache", rel(r))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	byHand("3.12.4")
+	data, existed, err := UvPython.Create(c, &UvPythonSpec{Version: "3.12", User: me})
+	if want := `{"found":["` + rel("3.12.4") + `"]}`; err != nil || !existed || string(data) != want || ran() != nil {
+		t.Fatalf("adopt as it is: %s, %v, %v; want %s", data, existed, err, want)
+	}
+	if err := UvPython.Update(c, &UvPythonSpec{Version: "3.12.5", User: me}, data, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := ran(), []string{"python install --no-cache --force 3.12.5"}; !slices.Equal(got, want) {
+		t.Errorf("a pin over an adopted release ran %q, want %q", got, want)
+	}
 	// A pin moved later uninstalls the release it replaces, no other.
 	if err := UvPython.Update(c, &UvPythonSpec{Version: "3.12.6", User: me}, nil, map[string]any{}); err != nil {
 		t.Fatal(err)
@@ -531,7 +549,7 @@ func TestUvPythonOnAFakeUv(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", strings.Join(keep, string(os.PathListSeparator)))
-	err := UvPython.Delete(c, record("3.12"))
+	err = UvPython.Delete(c, record("3.12"))
 	if want := `uv is needed to remove uv_python "3.12 (user ` + me + `)": remove it before uv (depends_on), or forget it with a removed block (on_remove = "forget")`; err == nil || err.Error() != want {
 		t.Errorf("delete without uv: %v", err)
 	}
