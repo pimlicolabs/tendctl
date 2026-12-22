@@ -1,13 +1,17 @@
 package resources
 
 import (
+	"context"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 func cargoSpec(t *testing.T, s CargoPackageSpec) *CargoPackageSpec {
@@ -344,7 +348,7 @@ func TestCargoSource(t *testing.T) {
 			t.Errorf("tag %q: observed %q, want %q", ref, got, want.Source)
 		}
 		b, _ := recordBuild(cargoRecord{Version: "1.0.0", SourceID: id})
-		if got := strings.Join(b.args("t", "/r", false, false), " "); got != "install --root /r --git file:///var/tmp/tend-cargo --tag "+ref+" t@1.0.0" {
+		if got := strings.Join(b.args("t", "/r", false), " "); got != "install --root /r --git file:///var/tmp/tend-cargo --tag "+ref+" t@1.0.0" {
 			t.Errorf("tag %q: rebuilt with %q", ref, got)
 		}
 		if got := parseCrateSource("git+file:///r?branch=" + ref + "#" + commit).Branch; got != ref {
@@ -379,24 +383,70 @@ func TestCargoBuildArgs(t *testing.T) {
 	for _, c := range []struct {
 		b      cargoBuild
 		locked bool
-		force  bool
 		want   string
 	}{
-		{cargoBuild{Source: cratesIOSource}, true, false, "install --root /r --locked hw"},
-		{cargoBuild{Source: parseCrateSource("sparse+https://index.crates.io/"), Version: "0.1.0"}, false, true, "install --root /r --force hw@0.1.0"},
+		{cargoBuild{Source: cratesIOSource}, true, "install --root /r --locked hw"},
+		{cargoBuild{Source: parseCrateSource("sparse+https://index.crates.io/"), Version: "0.1.0", Force: true}, false, "install --root /r --force hw@0.1.0"},
 		{cargoBuild{Source: parseCrateSource("registry+https://my.reg/index"), Version: "1.0.0", Features: []string{"a", "b/c"}, NoDefaultFeatures: true},
-			true, false, "install --root /r --locked --no-default-features --features a,b/c --index https://my.reg/index hw@1.0.0"},
+			true, "install --root /r --locked --no-default-features --features a,b/c --index https://my.reg/index hw@1.0.0"},
 		{cargoBuild{Source: parseCrateSource("sparse+https://my.reg/index/"), AllFeatures: true},
-			true, false, "install --root /r --locked --all-features --index sparse+https://my.reg/index/ hw"},
-		{cargoBuild{Source: parseCrateSource("git+file:///var/tmp/tend-cargo/?tag=v1.0.0#" + c1)}, true, false,
+			true, "install --root /r --locked --all-features --index sparse+https://my.reg/index/ hw"},
+		{cargoBuild{Source: parseCrateSource("git+file:///var/tmp/tend-cargo/?tag=v1.0.0#" + c1)}, true,
 			"install --root /r --locked --git file:///var/tmp/tend-cargo/ --tag v1.0.0 hw"},
-		{cargoBuild{Source: crateSource{Kind: "git", URL: parseCrateSource("git+file:///var/tmp/tend-cargo").URL, Rev: c1}, Version: "1.0.0"}, true, false,
+		{cargoBuild{Source: crateSource{Kind: "git", URL: parseCrateSource("git+file:///var/tmp/tend-cargo").URL, Rev: c1}, Version: "1.0.0"}, true,
 			"install --root /r --locked --git file:///var/tmp/tend-cargo --rev " + c1 + " hw@1.0.0"},
-		{cargoBuild{Source: parseCrateSource("path+file:///var/tmp/tend%20cargo")}, true, true, "install --root /r --locked --path /var/tmp/tend cargo --force hw"},
+		{cargoBuild{Source: parseCrateSource("path+file:///var/tmp/tend%20cargo")}, true, "install --root /r --locked --path /var/tmp/tend cargo hw"},
+		{cargoBuild{Source: cratesIOSource, Version: "0.1.0", Bins: []string{"a", "b"}, Force: true}, true, "install --root /r --locked --bin a --bin b --force hw@0.1.0"},
 	} {
-		if got := strings.Join(c.b.args("hw", "/r", c.locked, c.force), " "); got != c.want {
+		if got := strings.Join(c.b.args("hw", "/r", c.locked), " "); got != c.want {
 			t.Errorf("args(%+v) =\n%q, want\n%q", c.b, got, c.want)
 		}
+	}
+}
+
+// The same install once more: the executables it has, by force; all of a
+// directory's, never by force.
+func TestCargoBuildAgain(t *testing.T) {
+	for id, want := range map[string]string{
+		"registry+https://github.com/rust-lang/crates.io-index": "install --root /r --locked --bin a --force hw@1.0.0",
+		"git+file:///r.git?tag=v1#0123":                         "install --root /r --locked --git file:///r.git --tag v1 --bin a --force hw@1.0.0",
+		"path+file:///src":                                      "install --root /r --locked --path /src hw@1.0.0",
+	} {
+		cur := cargoRecord{Version: "1.0.0", SourceID: id, Bins: []string{"a"}}
+		b, _ := recordBuild(cur)
+		if got := strings.Join(b.again(&cur).args("hw", "/r", true), " "); got != want {
+			t.Errorf("%s: args =\n%q, want\n%q", id, got, want)
+		}
+	}
+}
+
+// cargo records an example it installed like any executable, and takes it
+// as an --example only.
+func TestCargoBuildExamples(t *testing.T) {
+	home := realTempDir(t)
+	goFakeUser(t, goCurrentUser(t), home)
+	sc := cargoUserScope(home)
+	sc.Owner.Name = goCurrentUser(t)
+	tools := t.TempDir()
+	log := fakeTool(t, tools, "cargo", `case "$*" in
+*"--bin e1"*) echo 'error: no bin target named `+"`e1`"+`' >&2; exit 101 ;;
+*"--bin e2"*) echo 'error: no bin target named `+"`e2` in `x` package"+`' >&2; exit 101 ;;
+*"--bin gone"*) echo 'error: no bin target named `+"`gone`"+`' >&2; exit 101 ;;
+*"--example gone"*) echo 'error: no example target named `+"`gone`"+`' >&2; exit 101 ;;
+esac`)
+	c := &resource.Ctx{Context: context.Background()}
+	src := crateSource{Kind: "git", URL: &url.URL{Scheme: "file", Path: "/r"}}
+	b := cargoBuild{Source: src, Bins: []string{"a", "e1", "e2"}, Force: true}
+	if err := b.run(c, sc, tools+"/cargo", "x", true); err != nil {
+		t.Fatal(err)
+	}
+	runs := readLines(t, log)
+	if last := runs[len(runs)-1]; len(runs) != 3 || !strings.HasSuffix(last, " --bin a --example e1 --example e2 --force x") {
+		t.Errorf("cargo ran %q", runs)
+	}
+	b.Bins = []string{"a", "gone"}
+	if err := b.run(c, sc, tools+"/cargo", "x", true); err == nil || !strings.Contains(err.Error(), "no bin target named `gone`") {
+		t.Errorf("an executable the crate has no more: %v", err)
 	}
 }
 
@@ -475,7 +525,7 @@ func TestCargoConverge(t *testing.T) {
 		{name: "all features, ignored", s: CargoPackageSpec{Name: "t", Git: "file:///var/tmp/tend-cargo", Tag: "v1.0.0", Features: []string{"x"}}, cur: &allFeatures, settle: []string{"all_features"},
 			want:   "install --root /r --locked --all-features --features x --git file:///var/tmp/tend-cargo/ --tag v1.0.0 t",
 			expect: cargoObserved{Source: "git file:///var/tmp/tend-cargo tag v1.0.0", Features: []string{"x"}, DefaultFeatures: true, AllFeatures: true}},
-		// Built with some of its executables (--bin): tend builds them all.
+		// Built with some of its executables (--bin): a change builds them all.
 		{name: "some executables", s: CargoPackageSpec{Name: "hw", Features: []string{"x"}}, cur: &someBins,
 			want: "install --root /r --locked --features x hw@0.1.0", expect: cargoObserved{Source: "crates.io", Features: []string{"x"}, DefaultFeatures: true}},
 		// Build metadata: cargo matches 0.1.1+meta with 0.1.1, and records
@@ -500,7 +550,7 @@ func TestCargoConverge(t *testing.T) {
 			}
 		}
 		b, expect := cargoConverge(s, current, c.cur)
-		if got := strings.Join(b.args(s.Name, "/r", *s.Locked, false), " "); got != c.want {
+		if got := strings.Join(b.args(s.Name, "/r", *s.Locked), " "); got != c.want {
 			t.Errorf("%s: args =\n%q, want\n%q", c.name, got, c.want)
 		}
 		if !reflect.DeepEqual(expect, c.expect) {

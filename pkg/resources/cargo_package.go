@@ -567,6 +567,14 @@ type cargoBuild struct {
 	Features          []string
 	NoDefaultFeatures bool
 	AllFeatures       bool
+	// Bins are the executables to build; empty for all of the crate's.
+	Bins []string
+	// Examples are examples of the crate to build too, which cargo installs
+	// when it is asked to (--example).
+	Examples []string
+	// Force overwrites whatever is at the executables' paths, and builds
+	// even what cargo holds up to date.
+	Force bool
 }
 
 // cratesIOSource is crates.io, by the name cargo records for it.
@@ -599,9 +607,8 @@ func recordBuild(r cargoRecord) (b cargoBuild, ok bool) {
 	return cargoBuild{Source: src, Version: r.Version, Features: r.Features, NoDefaultFeatures: r.NoDefaultFeatures, AllFeatures: r.AllFeatures}, true
 }
 
-// args are cargo install's arguments for b: name into root. force makes
-// cargo build even what it holds up to date.
-func (b cargoBuild) args(name, root string, locked, force bool) []string {
+// args are cargo install's arguments for b: name into root.
+func (b cargoBuild) args(name, root string, locked bool) []string {
 	args := []string{"install", "--root", root}
 	if locked {
 		args = append(args, "--locked")
@@ -631,10 +638,56 @@ func (b cargoBuild) args(name, root string, locked, force bool) []string {
 	case src.Kind == "registry" && !src.cratesIO():
 		args = append(args, "--index", src.URL.String())
 	}
-	if force {
+	for _, bin := range b.Bins {
+		args = append(args, "--bin", bin)
+	}
+	for _, example := range b.Examples {
+		args = append(args, "--example", example)
+	}
+	if b.Force {
 		args = append(args, "--force")
 	}
 	return append(args, crateTarget(name, b.Version))
+}
+
+// again is b, which makes the install cur as it is, for cargo to build
+// although cargo holds cur up to date: with --force, and then only the
+// executables cur has, since --force overwrites any file, also a person's
+// program at the path of one that was never installed. A directory may hold
+// other executables by now, so all of its are built, without --force: cargo
+// always builds a directory again, and refuses to overwrite what is not the
+// crate's.
+func (b cargoBuild) again(cur *cargoRecord) cargoBuild {
+	if b.Source.Kind != "path" {
+		b.Bins, b.Force = cur.Bins, true
+	}
+	return b
+}
+
+// run runs cargo install for b: name into sc's root. cargo records an
+// example it installed among the executables, without saying what it is, and
+// refuses it as a --bin before it builds anything: b is then run again with
+// it as an example.
+func (b cargoBuild) run(c *resource.Ctx, sc scope, cargo, name string, locked bool) error {
+	err := cargoRun(c, sc, cargo, b.args(name, sc.Prefix, locked))
+	for i, bin := range b.Bins {
+		if !cargoNoTarget(err, "bin", bin) {
+			continue
+		}
+		b.Bins = slices.Delete(slices.Clone(b.Bins), i, i+1)
+		b.Examples = append(slices.Clone(b.Examples), bin)
+		if eerr := b.run(c, sc, cargo, name, locked); !cargoNoTarget(eerr, "example", bin) {
+			return eerr
+		}
+		return err // the crate has neither any more
+	}
+	return err
+}
+
+// cargoNoTarget reports whether err is cargo's for a crate that has no
+// target of the kind ("bin", "example") called name.
+func cargoNoTarget(err error, kind, name string) bool {
+	return err != nil && strings.Contains(err.Error(), "no "+kind+" target named `"+name+"`")
 }
 
 // crateTarget is name, or name@version.
@@ -652,7 +705,8 @@ func crateTarget(name, version string) string {
 // repair keeps a crate's version, which a bare name would upgrade, and a
 // repository's commit. The rest comes from s, and so does what s does not
 // manage: tend builds for release, as cargo install does, whatever profile
-// a build by hand used, and all of the crate's executables.
+// a build by hand used, and all of the crate's executables, but
+// for one that only builds cur again (cargoBuild.again).
 func cargoConverge(s *CargoPackageSpec, current cargoObserved, cur *cargoRecord) (b cargoBuild, expect cargoObserved) {
 	spec := specBuild(s)
 	want, _ := cargoImpl{}.Desired(nil, s)
@@ -879,8 +933,8 @@ func cargoMismatch(key string, got, want cargoObserved) error {
 }
 
 // cargoInstall installs s over cur, the install there now or nil, as Read
-// showed it (current), and checks the result. Only missing executables,
-// which cargo does not see, make it pass --force: any other difference
+// showed it (current), and checks the result. Missing executables alone,
+// which cargo does not see, make it build cur again: any other difference
 // makes cargo build, and without --force it never overwrites another
 // crate's executable or a file that is no crate's. Other installs of the
 // crate alone build nothing: cargoInstalled uninstalls them.
@@ -893,16 +947,19 @@ func cargoInstall(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec, 
 	if converged && !missing {
 		return cargoInstalled(c, sc, cargo, s, expect)
 	}
-	return cargoBuildOver(c, sc, cargo, s, b.args(s.Name, sc.Prefix, *s.Locked, converged), expect, cur)
+	if converged {
+		b = b.again(cur)
+	}
+	return cargoBuildOver(c, sc, cargo, s, b, expect, cur)
 }
 
-// cargoBuildOver runs cargo install with args over cur, the install of s's
+// cargoBuildOver runs cargo install for b over cur, the install of s's
 // crate there before (nil: none), and checks that cargo installed expect.
 // cargo leaves the root as it was when a build fails, but a build that
 // succeeds may install what the check refuses: that is uninstalled when
 // nothing was there before, so that the next plan does not adopt it.
-func cargoBuildOver(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec, args []string, expect cargoObserved, cur *cargoRecord) error {
-	err := cargoRun(c, sc, cargo, args)
+func cargoBuildOver(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec, b cargoBuild, expect cargoObserved, cur *cargoRecord) error {
+	err := b.run(c, sc, cargo, s.Name, *s.Locked)
 	if err == nil {
 		err = cargoInstalled(c, sc, cargo, s, expect)
 	}
@@ -951,9 +1008,9 @@ func (cargoImpl) Update(c *resource.Ctx, s *CargoPackageSpec, current cargoObser
 	return cargoInstall(c, sc, cargo, s, current, cur)
 }
 
-// Trigger rebuilds the crate as it is, with --force, in a fresh build
-// directory: a path source after its checkout moved, or a crate after a
-// library it links changed. Nothing is done while it is not installed.
+// Trigger rebuilds the crate as it is, in a fresh build directory: a path
+// source after its checkout moved, or a crate after a library it links
+// changed. Nothing is done while it is not installed.
 func (cargoImpl) Trigger(c *resource.Ctx, s *CargoPackageSpec) error {
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
@@ -970,7 +1027,7 @@ func (cargoImpl) Trigger(c *resource.Ctx, s *CargoPackageSpec) error {
 	}
 	// As it is: whatever ignore_changes keeps stays.
 	b, expect := cargoConverge(s, want, &in)
-	return cargoBuildOver(c, sc, cargo, s, b.args(s.Name, sc.Prefix, *s.Locked, true), expect, &in)
+	return cargoBuildOver(c, sc, cargo, s, b.again(&in), expect, &in)
 }
 
 // cargoUninstall uninstalls target, name or name@version, whose
