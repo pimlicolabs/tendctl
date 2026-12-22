@@ -217,8 +217,8 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 	t, ch := it.typ, it.change
 	old := st.Resources[addr]
 
-	if it.claim {
-		if err := t.Claim(c, it.spec, it.imp); err != nil {
+	if it.claim != nil {
+		if err := t.Claim(c, it.claim, it.imp); err != nil {
 			return err
 		}
 	}

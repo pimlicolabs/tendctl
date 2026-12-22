@@ -264,7 +264,7 @@ func TestMatchJob(t *testing.T) {
 	s := cronJobSpec(t, "backup", "0 0 31 2 *", "backup /etc")
 	none, plain := (*resource.Import)(nil), &resource.Import{}
 	id := func(id string) *resource.Import { return &resource.Import{ID: id} }
-	const twice = "tend-cron's crontab has 2 entries that the import matches: give it the whole line of one as its id, or delete the extra ones"
+	const twice = "tend-cron's crontab has 2 entries like it: give an import the whole line of one as its id, or delete the extra ones"
 	for _, tc := range []struct {
 		name  string
 		lines []string

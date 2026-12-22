@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -260,6 +261,133 @@ func TestSettingBecomesAResource(t *testing.T) {
 	f.apply(res(t, "a", "k", "off"))
 	if p := f.plan(); len(p.Problems) != 0 {
 		t.Fatalf("problems %+v", p.Problems)
+	}
+}
+
+// kvEntry is the kv type as cron_job is: tend's own entry is found by its
+// key, a mark, and one without it, at "?"+value, by its value. An import
+// also finds one whose value someone changed to "by hand".
+type kvEntry struct{ kvImpl }
+
+func (k kvEntry) unmarked(s *kvSpec, imp *resource.Import) (string, bool) {
+	if v, ok := k.host["?"+s.Value]; ok || imp == nil {
+		return v, ok
+	}
+	v, ok := k.host["?by hand"]
+	return v, ok
+}
+
+func (k kvEntry) Match(c *resource.Ctx, s *kvSpec, imp *resource.Import) (*kvObserved, error) {
+	v, ok := k.unmarked(s, imp)
+	if !ok {
+		return nil, nil
+	}
+	return &kvObserved{Value: v}, nil
+}
+
+func (k kvEntry) Claim(c *resource.Ctx, s *kvSpec, imp *resource.Import) error {
+	v, _ := k.unmarked(s, imp)
+	*k.calls = append(*k.calls, "claim ?"+v)
+	delete(k.host, "?"+v)
+	k.host[s.Key] = v
+	return nil
+}
+
+// TestMatcherFindsWhatItsRecordDescribes: an entry of tend's whose mark was
+// lost by hand is found as the last apply left it, also when the config has
+// changed since: the plan fails instead of making a second one, and an
+// import, in the config or from tend import, takes it over and changes it.
+func TestMatcherFindsWhatItsRecordDescribes(t *testing.T) {
+	old := res(t, "a", "k", "v1")
+	for _, tc := range []struct {
+		name string
+		now  graph.Resource
+		plan string // with an import
+		want string // the calls of its apply
+	}{
+		{"unchanged", old, "kv.a:import(import)", "claim ?v1"},
+		{"another value", res(t, "a", "k", "v2"), "kv.a:update(import)", "claim ?v1, update k"},
+		{"another key and value", res(t, "a", "k2", "v2"), "kv.a:replace(import)", "claim ?v1, create k2, delete k"},
+	} {
+		for _, command := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, tend import %v", tc.name, command), func(t *testing.T) {
+				f := newFixture(t)
+				f.use(false, kvEntry{f.kv()})
+				f.apply(old)
+				delete(f.host, "k")
+				f.host["?v1"] = "v1"
+				f.calls = nil
+				p, err := f.engine.Apply(context.Background(), graphOf(tc.now), nil)
+				if !errors.Is(err, ErrUndecided) || len(p.Problems) != 1 || !strings.Contains(p.Problems[0].Message, "to = kv.a") || len(f.calls) != 0 {
+					t.Fatalf("err %v, plan %+v, calls %v", err, p, f.calls)
+				}
+
+				g := graphOf(tc.now)
+				if command {
+					got, err := f.engine.Import(context.Background(), g, graph.Import{To: "kv.a"})
+					if err != nil || len(got) != 1 || !got[0].Pending {
+						t.Fatalf("import: %+v, %v", got, err)
+					}
+				} else {
+					g.Imports = []graph.Import{{To: "kv.a"}}
+				}
+				if got := actions(f.applyGraph(g)); got != tc.plan {
+					t.Fatalf("plan %s", got)
+				}
+				if got := strings.Join(f.calls, ", "); got != tc.want {
+					t.Fatalf("calls %s", got)
+				}
+				if p := f.plan(tc.now); !p.Empty() || p.HasDrift() || len(f.host) != 1 {
+					t.Fatalf("not converged: %s, drift %+v, host %v", actions(p), p.Drift, f.host)
+				}
+			})
+		}
+	}
+
+	// A value whose changes are ignored may not be as recorded.
+	ignored := res(t, "a", "k", "v1")
+	ignored.Lifecycle.IgnoreChanges = []string{"value"}
+	for _, tc := range []struct {
+		r        graph.Resource
+		problems int
+	}{{ignored, 1}, {old, 0}} {
+		f := newFixture(t)
+		f.use(false, kvEntry{f.kv()})
+		f.apply(tc.r)
+		delete(f.host, "k")
+		f.host["?by hand"] = "by hand"
+		if p := f.plan(tc.r); len(p.Problems) != tc.problems {
+			t.Fatalf("problems %+v, want %d", p.Problems, tc.problems)
+		}
+		if tc.problems == 0 {
+			continue
+		}
+		g := graphOf(tc.r)
+		g.Imports = []graph.Import{{To: "kv.a"}}
+		if got := actions(f.applyGraph(g)); got != "kv.a:import(import)" || f.host["k"] != "by hand" {
+			t.Fatalf("plan %s, host %v", got, f.host)
+		}
+	}
+
+	// Under a new key and value, what is like the old one is someone else's
+	// while the old one has its mark.
+	f := newFixture(t)
+	f.use(false, kvEntry{f.kv()})
+	f.apply(old)
+	f.host["?v1"] = "v1"
+	if got := actions(f.apply(res(t, "a", "k2", "v2"))); got != "kv.a:replace" || len(f.host) != 2 || f.host["?v1"] != "v1" {
+		t.Fatalf("plan %s, host %v", got, f.host)
+	}
+
+	// With its mark in place, tend import has nothing to leave for later.
+	f = newFixture(t)
+	f.use(false, kvEntry{f.kv()})
+	f.apply(old)
+	if got, err := f.engine.Import(context.Background(), graphOf(old), graph.Import{To: "kv.a"}); err != nil || len(got) != 1 || got[0].Pending {
+		t.Fatalf("import: %+v, %v", got, err)
+	}
+	if st, err := f.engine.Store.Load(); err != nil || len(st.Imports) != 0 {
+		t.Fatalf("imports left: %v, %v", st.Imports, err)
 	}
 }
 

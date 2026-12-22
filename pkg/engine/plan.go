@@ -157,9 +157,10 @@ type item struct {
 	// setting: the spec sets a value the host always has.
 	setting bool
 	// imp is the import that covers the resource, or nil; claim is set when
-	// it takes over what a resource.Matcher type matched.
+	// it takes over what a resource.Matcher type matched: the spec that
+	// matched it, the item's own or its record's.
 	imp   *resource.Import
-	claim bool
+	claim any
 	// ownership is what the record gets. For one created after deleteFirst
 	// was deleted, apply decides: what is left there then is adopted.
 	ownership state.Ownership
@@ -413,7 +414,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			// until now, whose ownership begins here.
 			wasSetting := e.isSetting(c, it.rec)
 			adopting := it.ownership == state.Adopted && wasSetting
-			importing := it.claim || (imports && it.rec.Ownership == state.Adopted)
+			importing := it.claim != nil || (imports && it.rec.Ownership == state.Adopted)
 			if it.exists && !it.setting && !wasSetting && !importing {
 				it.ownership = it.rec.Ownership
 			}
@@ -679,27 +680,67 @@ func setImports(g *graph.Graph, st *state.State, items []*item) error {
 }
 
 // match looks for what a resource.Matcher type's item looks like on the
-// host, when nothing there carries its ID. An import takes it over, so the
-// item goes on as if it existed; without one it is a problem: tend cannot
-// know whether it is the same thing, and creating another would do twice
-// what the config says once.
+// host, when nothing there carries its ID: as its record has it, which is
+// what tend made when someone took the ID away by hand, then as the config
+// has it. An import takes it over, so the item goes on as if it existed;
+// without one it is a problem: tend cannot know whether it is the same
+// thing, and creating another would do twice what the config says once.
 func match(c *resource.Ctx, it *item, p *Plan) error {
-	live, err := it.typ.Match(c, it.spec, it.imp)
-	if err != nil || live == nil {
-		return err
-	}
-	if it.imp != nil {
-		it.live, it.exists, it.claim = live, true, true
+	if !it.typ.NeedsImport() {
 		return nil
 	}
-	addr := it.res.Address()
-	p.Problems = append(p.Problems, Problem{Address: addr, Message: fmt.Sprintf(
-		`the host already has one like it that tend does not manage. To take it over, add
+	recorded, imp := lostSpec(c, it), it.imp
+	if recorded != nil && imp == nil && len(it.rec.Lifecycle.IgnoreChanges) > 0 {
+		// What was ignored may not be as recorded: look as an import does.
+		imp = &resource.Import{}
+	}
+	for _, try := range []struct {
+		spec any
+		imp  *resource.Import
+	}{{recorded, imp}, {it.spec, it.imp}} {
+		if try.spec == nil {
+			continue
+		}
+		live, err := it.typ.Match(c, try.spec, try.imp)
+		if err != nil {
+			return err
+		}
+		if live == nil {
+			continue
+		}
+		if it.imp != nil {
+			it.live, it.exists, it.claim = live, true, try.spec
+			return nil
+		}
+		addr := it.res.Address()
+		p.Problems = append(p.Problems, Problem{Address: addr, Message: fmt.Sprintf(
+			`the host already has one like it that tend does not manage. To take it over, add
   import {
     to = %s
   }
 or run tend import %s. Otherwise delete it from the host.`, addr, shellQuote(addr))})
+		return nil
+	}
 	return nil
+}
+
+// lostSpec is the spec it was last applied with, when the host has nothing
+// with the ID that gave it, or nil. An item whose ID the config changed is
+// new, but what it replaces is there as long as no one took its ID away.
+func lostSpec(c *resource.Ctx, it *item) any {
+	if it.rec == nil {
+		return nil
+	}
+	spec, err := it.typ.Decode(it.rec.Spec)
+	if err != nil {
+		return nil
+	}
+	if it.rec.ID != it.id {
+		if _, there, err := it.typ.Read(c, spec); err == nil && there {
+			return nil
+		}
+	}
+	return spec
 }
 
 // undecided says how to decide about rec, a resource tend adopted, which

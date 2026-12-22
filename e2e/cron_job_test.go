@@ -420,7 +420,7 @@ cron_job "j" {
 }`
 		byHand(h, setCrontab("tend-cron", "0 0 31 2 * /usr/local/bin/tend-x\n0 0 30 2 * /usr/local/bin/tend-x\n"))
 		for _, imp := range []string{imported("cron_job.j"), importedBy("cron_job.j", "/usr/local/bin/tend-x")} {
-			if _, err := h.target.Plan(context.Background(), h.graph(src+imp)); err == nil || !strings.Contains(err.Error(), "tend-cron's crontab has 2 entries that the import matches") {
+			if _, err := h.target.Plan(context.Background(), h.graph(src+imp)); err == nil || !strings.Contains(err.Error(), "tend-cron's crontab has 2 entries like it") {
 				t.Fatalf("err = %v", err)
 			}
 		}
@@ -440,6 +440,98 @@ cron_job "j" {
 		}
 		h.apply(h.graph(""))
 		noCrontab(t, h, "tend-cron")
+	})
+}
+
+// TestCronJobMarkerDeletedByHand: a job of tend's that lost its marker is
+// not written a second time when the config changes its schedule, its command
+// or its name too: the plan fails until an import, in the config or from
+// tend import, takes it back, and then changes it in place.
+func TestCronJobMarkerDeletedByHand(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		src := func(name, schedule, command string) string {
+			return `
+cron_job "backup" {
+  name     = "` + name + `"
+  user     = "tend-cron"
+  schedule = "` + schedule + `"
+  command  = "` + command + `"
+}`
+		}
+		const other = "0 0 31 2 * /usr/local/bin/tend-other\n"
+		for _, now := range []struct{ name, schedule, command, action string }{
+			{"backup", "0 0 31 2 *", "true --all", "update"},
+			{"backup", "0 0 30 2 *", "true --all", "update"},
+			{"backup", "0 0 30 2 *", "true --some", "update"},
+			{"backup-2", "0 0 30 2 *", "true --some", "replace"},
+		} {
+			for _, command := range []bool{false, true} {
+				byHand(h, setCrontab("tend-cron", other))
+				h.apply(h.graph(src("backup", "0 0 31 2 *", "true --all")))
+				editCrontab(h, "tend-cron", "/^# tend: backup$/d")
+				cfg := src(now.name, now.schedule, now.command)
+				h.undecided(h.graph(cfg), "cron_job.backup")
+				if got := crontabOf(h, "tend-cron"); got != other+"0 0 31 2 * true --all\n" {
+					t.Fatalf("%+v: crontab: %q", now, got)
+				}
+				g := h.graph(cfg + imported("cron_job.backup"))
+				if command {
+					g = h.graph(cfg)
+					got, err := h.target.Import(context.Background(), g, graph.Import{To: "cron_job.backup"})
+					if err != nil || len(got) != 1 || !got[0].Pending {
+						t.Fatalf("%+v: tend import: %+v, %v", now, got, err)
+					}
+				}
+				if got := summary(h.apply(g)); got != "cron_job.backup:"+now.action+"(import)" {
+					t.Fatalf("%+v: got %s", now, got)
+				}
+				if got := crontabOf(h, "tend-cron"); got != other+"# tend: "+now.name+"\n"+now.schedule+" "+now.command+"\n" {
+					t.Fatalf("%+v: crontab: %q", now, got)
+				}
+				h.apply(h.graph(""))
+				if got := crontabOf(h, "tend-cron"); got != other {
+					t.Fatalf("%+v: left: %q", now, got)
+				}
+			}
+		}
+
+		// A schedule changed by hand, which the config ignores, before the
+		// marker was deleted.
+		ignored := strings.TrimSuffix(src("backup", "0 0 31 2 *", "true --all"), "}") + `  lifecycle {
+    ignore_changes = ["schedule"]
+  }
+}`
+		h.apply(h.graph(ignored))
+		byHand(h, setCrontab("tend-cron", other+"0 0 30 2 * true --all\n"))
+		h.undecided(h.graph(ignored), "cron_job.backup")
+		byHand(h, setCrontab("tend-cron", other))
+		h.apply(h.graph(""))
+
+		// A new name and schedule, with the marker in place, next to a copy
+		// of the old entry that is someone else's: the copy stays.
+		h.apply(h.graph(src("backup", "0 0 31 2 *", "true --all")))
+		editCrontab(h, "tend-cron", "$a 0 0 31 2 * true --all")
+		if got := summary(h.apply(h.graph(src("backup-2", "0 0 30 2 *", "true --all")))); got != "cron_job.backup:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != other+"0 0 31 2 * true --all\n# tend: backup-2\n0 0 30 2 * true --all\n" {
+			t.Fatalf("crontab: %q", got)
+		}
+		h.apply(h.graph(""))
+		byHand(h, setCrontab("tend-cron", other))
+
+		// A note put between the marker and the job, then a new schedule:
+		// the job is under no marker then, and is not written twice either.
+		h.apply(h.graph(src("backup", "0 0 31 2 *", "true --all")))
+		editCrontab(h, "tend-cron", "/^# tend: backup$/a # A note.")
+		cfg := src("backup", "0 0 30 2 *", "true --all")
+		h.undecided(h.graph(cfg), "cron_job.backup")
+		h.apply(h.graph(cfg + imported("cron_job.backup")))
+		if got := crontabOf(h, "tend-cron"); got != other+"# A note.\n# tend: backup\n0 0 30 2 * true --all\n" {
+			t.Fatalf("crontab: %q", got)
+		}
 	})
 }
 

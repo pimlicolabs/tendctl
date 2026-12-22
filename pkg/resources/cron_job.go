@@ -176,7 +176,7 @@ type cronJobImpl struct{}
 
 // CronJob manages an entry in a user's crontab.
 var CronJob = resource.Define[CronJobSpec, cronJobObserved, struct{}]("cron_job",
-	`An entry in a user's crontab: a schedule and a command, under the comment line "# tend: <name>". Written with the crontab command, from the cron package (Debian, Ubuntu) or cronie (Fedora, EL); jobs run while the cron or crond service runs. tend finds its entry by that comment line, so an entry that is there already is never adopted: while one with the same schedule and command exists, the plan fails, unless an import block or tend import takes it over. An import looks for the entry whose command, or whole line, is its id; without an id, for one with the same schedule and command, then for one with the same command, whose schedule it then changes. Other entries are left alone. Removing it deletes the entry; a crontab left empty is removed. For a system job in /etc/cron.d, use a file resource.`,
+	`An entry in a user's crontab: a schedule and a command, under the comment line "# tend: <name>". Written with the crontab command, from the cron package (Debian, Ubuntu) or cronie (Fedora, EL); jobs run while the cron or crond service runs. tend finds its entry by that comment line, so keep it: without it the entry is anyone's, and the plan fails until an import takes it back. For the same reason an entry that is there already is never adopted: while one with the same schedule and command exists, the plan fails, unless an import block or tend import takes it over. An import looks for the entry whose command, or whole line, is its id; without an id, for one with the same schedule and command, then for one with the same command, whose schedule it then changes. Other entries are left alone. Removing it deletes the entry; a crontab left empty is removed. For a system job in /etc/cron.d, use a file resource.`,
 	false, cronJobImpl{})
 
 func (cronJobImpl) ID(s *CronJobSpec) string { return s.User + ": " + s.Name }
@@ -249,7 +249,7 @@ func matchJob(lines []string, s *CronJobSpec, imp *resource.Import) (int, error)
 	for _, match := range tries {
 		found := unmarkedJobs(lines, match)
 		if imp != nil && len(found) > 1 {
-			return -1, fmt.Errorf("%s's crontab has %d entries that the import matches: give it the whole line of one as its id, or delete the extra ones", s.User, len(found))
+			return -1, fmt.Errorf("%s's crontab has %d entries like it: give an import the whole line of one as its id, or delete the extra ones", s.User, len(found))
 		}
 		if len(found) > 0 {
 			return found[0], nil

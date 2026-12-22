@@ -22,7 +22,8 @@ type Imported struct {
 // Import makes the resource of g at imp.To, or every instance of that
 // for_each block, tend's own on this host, as an import in the graph does on
 // every host. It changes only the state: one tend adopted becomes owned at
-// once, and one tend does not manage yet waits for the next apply, whose
+// once, and one tend does not manage yet, or no longer finds because it lost
+// the ID tend gave it (resource.Matcher), waits for the next apply, whose
 // plan shows it.
 func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) ([]Imported, error) {
 	if err := g.Validate(); err != nil {
@@ -65,15 +66,24 @@ func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 		// A record at the address, or one the resource goes on with after a
 		// rename.
 		i := slices.IndexFunc(allRecords(st), func(rec *state.Record) bool { return rec.Type == r.Type && rec.ID == t.ID(spec) })
-		if i < 0 {
+		pending := i < 0
+		if i >= 0 {
+			allRecords(st)[i].Ownership = state.Owned
+			if t.NeedsImport() {
+				_, found, err := t.Read(c, spec)
+				if err != nil {
+					return nil, fmt.Errorf("%s: read: %w", addr, err)
+				}
+				pending = !found
+			}
+		}
+		if pending {
 			if st.Imports == nil {
 				st.Imports = map[string]string{}
 			}
 			st.Imports[addr] = imp.ID
-		} else {
-			allRecords(st)[i].Ownership = state.Owned
 		}
-		out = append(out, Imported{Address: addr, Pending: i < 0})
+		out = append(out, Imported{Address: addr, Pending: pending})
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("%s is not in the config, or not on this host (when)", imp.To)
