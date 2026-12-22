@@ -236,27 +236,41 @@ func (s *MountSpec) keepUnlisted(cur *mountObserved) error {
 }
 
 // convergeMount writes the spec's fstab line, then, unless fstab_only,
-// mounts it (mountNow). It returns the topmost directory it made. A failure
-// puts back /etc/fstab, what it unmounted and the directories it made
-// (Ansible #59183: an entry that does not mount can stop the next boot).
+// mounts it (mountNow). Of cur, nil for nothing there, what was changed by
+// hand and the lifecycle ignores stays. It returns the topmost directory it
+// made. A failure puts back /etc/fstab, what it unmounted and the
+// directories it made (Ansible #59183: an entry that does not mount can stop
+// the next boot).
 func convergeMount(c *resource.Ctx, s *MountSpec, cur *mountObserved) (string, error) {
-	if err := s.keepUnlisted(cur); err != nil {
+	old, existed, err := readText(fstabPath)
+	if err != nil {
 		return "", err
 	}
+	_, oldOptions := fstabMount(old, s.Path)
 	changed := cur == nil || !slices.Equal(cur.Fstab, []string{s.line()})
+	keepMount, keepEntry := s.FstabOnly, false
+	if cur != nil {
+		if !keepMount {
+			if keepMount, err = s.keepsMounted(c, *cur, oldOptions); err != nil {
+				return "", err
+			}
+		}
+		// The entries as they are: cur shows the spec's in place of ones
+		// changed by hand that the lifecycle ignores.
+		now := mountObserved{Fstab: fstabEntries(old, fstabMountKey, s.Path), Mounted: cur.Mounted}
+		if err := s.keepUnlisted(&now); err != nil {
+			return "", err
+		}
+		keepEntry = !changed && !slices.Equal(now.Fstab, cur.Fstab)
+	}
 	// One that is mounted as it should be is left alone, wherever it is.
-	if !s.FstabOnly && (changed || *cur.Mounted != s.Source) {
+	if !keepMount && (changed || *cur.Mounted != s.Source) {
 		if who, err := swappable(s.Path); err != nil {
 			return "", err
 		} else if who != "" {
 			return "", fmt.Errorf("%s could be swapped for a link (%s), which mount, run as root, would follow: mount at a path only root can change, such as one under /srv, and lead to it with a symlink resource", s.Path, who)
 		}
 	}
-	old, existed, err := readText(fstabPath)
-	if err != nil {
-		return "", err
-	}
-	oldOptions := fstabOptions(old, s.Path)
 	// undo puts /etc/fstab back and, when unmounted, mounts what the entry
 	// that was there mounted (an automount is started again).
 	undo := func(err error, unmounted bool) error {
@@ -267,17 +281,19 @@ func convergeMount(c *resource.Ctx, s *MountSpec, cur *mountObserved) (string, e
 		return errors.Join(errs...)
 	}
 	stopped := false
-	if !s.FstabOnly && hasOption(oldOptions, "x-systemd.automount") && !s.automount() && systemdBooted() {
+	if changed && !keepMount && hasOption(oldOptions, "x-systemd.automount") && !s.automount() && systemdBooted() {
 		// Before the edit, while systemd still has the unit.
 		if err := s.switchOffAutomount(c); err != nil {
 			return "", err
 		}
 		stopped = true
 	}
-	if err := editFstab(c, s.rule()); err != nil {
-		return "", undo(err, stopped)
+	if !keepEntry {
+		if err := editFstab(c, s.rule()); err != nil {
+			return "", undo(err, stopped)
+		}
 	}
-	if s.FstabOnly {
+	if keepMount {
 		return "", nil
 	}
 	dir, unmounted, err := mountNow(c, s, changed, oldOptions)
@@ -287,6 +303,21 @@ func convergeMount(c *resource.Ctx, s *MountSpec, cur *mountObserved) (string, e
 		return "", errors.Join(undo(err, stopped || unmounted), removeMountPoint(nil, s.Path, dir, false))
 	}
 	return dir, nil
+}
+
+// keepsMounted reports whether what is mounted at the path was changed by
+// hand, and the lifecycle ignores that: cur shows the spec's source as
+// mounted, and it is not. An idle automount of the entry with the options old
+// is no such change, though the spec may drop x-systemd.automount.
+func (s *MountSpec) keepsMounted(c *resource.Ctx, cur mountObserved, old []string) (bool, error) {
+	if cur.Mounted == nil || *cur.Mounted != s.Source {
+		return false, nil
+	}
+	top, matched, err := s.top(c)
+	if err != nil || matched {
+		return false, err
+	}
+	return top == nil || top.FSType != "autofs" || !hasOption(old, "x-systemd.automount"), nil
 }
 
 // switchOffAutomount stops the automount systemd made from the entry for
@@ -381,7 +412,7 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 		if created, err = makeMountPoint(s.Path); err != nil {
 			return "", unmounted, err
 		}
-		if err := mountEntry(c, s.Path, s.Options); err != nil {
+		if err := s.mountSource(c); err != nil {
 			return created, unmounted, err
 		}
 		return created, unmounted, s.checkListed(c)
@@ -519,6 +550,26 @@ func unmount(c *resource.Ctx, path string, top *mountInfo) (string, error) {
 	}
 	c.Logf("%s is unmounted, but the server of %s did not answer in %s: the kernel goes on releasing the share", path, top.Source, serverTimeout)
 	return "", nil
+}
+
+// mountSource mounts the spec's source from its entry in /etc/fstab, which
+// may have other options than the spec's when the lifecycle ignores a change
+// to it by hand. When it was removed, or now has another source, the spec's
+// is mounted as the spec says.
+func (s *MountSpec) mountSource(c *resource.Ctx) error {
+	content, _, err := readText(fstabPath)
+	if err != nil {
+		return err
+	}
+	source, options := fstabMount(content, s.Path)
+	if source != s.Source {
+		_, err := c.Exec("mount", "-t", s.FSType, "-o", strings.Join(s.Options, ","), "--source", s.Source, "--target", s.Path)
+		return err
+	}
+	if !s.automount() {
+		options = nil // no automount, though the entry may have one now
+	}
+	return mountEntry(c, s.Path, options)
 }
 
 // mountEntry mounts the entry for path in /etc/fstab, whose options are

@@ -154,6 +154,40 @@ func TestSwapSteps(t *testing.T) {
 	}
 }
 
+// TestKeepSwap: an attribute that current shows as wanted keeps its live
+// value, which the lifecycle ignores, while others converge.
+func TestKeepSwap(t *testing.T) {
+	file := func(size, mode, owner string, active bool) swapObserved {
+		return swapObserved{Size: size, Mode: mode, Owner: owner, Active: active}
+	}
+	on := file("64M", "0600", "root", true)
+	var none swapObserved
+	for _, c := range []struct {
+		name            string
+		want, cur, live swapObserved
+		steps           string
+		keep            swapObserved
+	}{
+		{"size kept, turned off", on, file("64M", "0600", "root", false), file("128M", "0600", "root", false), "fstab swapon", file("128M", "0600", "root", true)},
+		{"size kept, chmod", on, file("64M", "0644", "root", true), file("128M", "0644", "root", true), "chown, chmod fstab", file("128M", "0600", "root", true)},
+		{"mode kept, turned off", on, file("64M", "0600", "root", false), file("64M", "0640", "root", false), "fstab swapon", file("64M", "0640", "root", true)},
+		{"mode and owner kept, resized", on, file("32M", "0600", "root", true), file("32M", "0640", "daemon", true), "swapoff make chown, chmod fstab swapon", file("64M", "0640", "daemon", true)},
+		{"off kept, resized", on, file("32M", "0600", "root", true), file("32M", "0600", "root", false), "make fstab", file("64M", "0600", "root", false)},
+		{"off kept, chmod", on, file("64M", "0644", "root", true), file("64M", "0644", "root", false), "chown, chmod fstab", file("64M", "0600", "root", false)},
+		{"nothing there", on, none, none, "make fstab swapon", on},
+		{"absent, the file kept", none, file("", "0600", "root", true), on, "swapoff fstab", file("64M", "0600", "root", false)},
+		{"absent, on kept", none, file("64M", "0600", "root", false), on, "swapoff remove fstab", none},
+	} {
+		got := keepSwap(c.want, c.cur, c.live)
+		if !reflect.DeepEqual(got, c.keep) {
+			t.Errorf("%s: %+v, want %+v", c.name, got, c.keep)
+		}
+		if steps := strings.Join(swapSteps(c.live, got), " "); steps != c.steps {
+			t.Errorf("%s: %q, want %q", c.name, steps, c.steps)
+		}
+	}
+}
+
 // TestSwapFileDelete: removal turns the file off and deletes it with its
 // entries; a file gone already leaves the entries to delete, and absent
 // nothing at all.

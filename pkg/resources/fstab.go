@@ -184,15 +184,15 @@ func fstabEntries(content []byte, key int, path string) []string {
 	return entries
 }
 
-// fstabOptions is the options of the entry for the mount point path in
-// content, split at commas; nil when there is no entry.
-func fstabOptions(content []byte, path string) []string {
+// fstabMount is the source and the options, split at commas, of the entry
+// for the mount point path in content; "" and nil when there is no entry.
+func fstabMount(content []byte, path string) (source string, options []string) {
 	for _, l := range splitLines(content) {
 		if f := fstabFields(lineText(l)); f != nil && fstabKey(f, fstabMountKey) == path {
-			return strings.Split(fstabUnescape(f[3]), ",")
+			return fstabUnescape(f[0]), strings.Split(fstabUnescape(f[3]), ",")
 		}
 	}
-	return nil
+	return "", nil
 }
 
 // editFstab makes /etc/fstab hold what r wants, and makes systemd read it

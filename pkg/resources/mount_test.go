@@ -1204,3 +1204,104 @@ func TestMountListedElsewhere(t *testing.T) {
 		}
 	}
 }
+
+// TestMountUpdateKeepsIgnored: where current shows the desired value of an
+// attribute changed by hand, which the lifecycle ignores, an update
+// converges the other one alone.
+func TestMountUpdateKeepsIgnored(t *testing.T) {
+	dir := t.TempDir()
+	bootedAt(t, dir)
+	log := fakeMount(t)
+	fakeSystemctl(t, log)
+	fstab := filepath.Join(dir, "fstab")
+	fstabAt(t, fstab)
+	point := filepath.Join(dir, "m")
+	if err := os.Mkdir(point, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const root = "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n"
+	const source = "nas:/x"
+	at := func(what string) string { return "41 2 0:51 / " + point + " rw - " + what + " rw\n" }
+	autofs := at("autofs systemd-1")
+	entry := func(source, options string) string {
+		return source + " " + point + " nfs " + options + " 0 0\n"
+	}
+	const reload = "systemctl daemon-reload"
+	mount, umount := "mount --target "+point, "umount "+point
+	direct := "mount -t nfs -o ro,x-systemd.automount --source " + source + " --target " + point
+	for _, k := range []struct {
+		name, options string
+		fstab, mounts string // as they are
+		ignored       string
+		cmds          []string
+		after         string // fstab
+	}{
+		{"fstab: other options", "ro", entry(source, "ro,noatime"), "", "fstab", []string{mount}, entry(source, "ro,noatime")},
+		{"fstab: another mounted", "ro", entry(source, "ro,noatime"), at("tmpfs tmpfs"), "fstab", []string{umount, mount}, entry(source, "ro,noatime")},
+		{"fstab: automount added", "ro", entry(source, "ro,x-systemd.automount"), "", "fstab", []string{mount}, entry(source, "ro,x-systemd.automount")},
+		{"fstab: automount dropped", "ro,x-systemd.automount", entry(source, "ro"), "", "fstab", []string{mount}, entry(source, "ro")},
+		{"fstab: automount, other options", "ro,x-systemd.automount", entry(source, "noatime,x-systemd.automount"), "", "fstab", []string{"systemctl start tend-m.automount"}, entry(source, "noatime,x-systemd.automount")},
+		{"fstab: another source", "ro,x-systemd.automount", entry("nas:/y", "ro"), "", "fstab", []string{direct}, entry("nas:/y", "ro")},
+		{"fstab: removed", "ro,x-systemd.automount", "", "", "fstab", []string{direct}, ""},
+		{"mounted: unmounted", "ro", entry(source, "rw"), "", "mounted", []string{reload}, entry(source, "ro")},
+		{"mounted: another", "ro", entry(source, "rw"), at("tmpfs tmpfs"), "mounted", []string{reload}, entry(source, "ro")},
+		{"mounted: the source", "ro", entry(source, "rw"), at("nfs4 " + source), "mounted", []string{reload, "mount -o remount,relatime --target " + point}, entry(source, "ro")},
+		{"mounted: unmounted, automount dropped", "ro", entry(source, "ro,x-systemd.automount"), "", "mounted", []string{reload}, entry(source, "ro")},
+	} {
+		if err := os.WriteFile(fstab, []byte(k.fstab), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mountinfoAt(t, root+k.mounts)
+		unmounted := filepath.Join(dir, "unmounted")
+		if err := os.WriteFile(unmounted, []byte(root), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TEND_MOUNTINFO", mountinfoPath)
+		t.Setenv("TEND_AFTER_UMOUNT", unmounted)
+		t.Setenv("TEND_AFTER_STOP", unmounted)
+		c := &resource.Ctx{Context: context.Background()}
+		s := &MountSpec{Path: point, Source: source, FSType: "nfs", Options: strings.Split(k.options, ",")}
+		cur, _, err := (mountImpl{}).Read(c, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		desired, _ := (mountImpl{}).Desired(c, s)
+		if k.ignored == "fstab" {
+			cur.Fstab = desired.Fstab
+		} else {
+			cur.Mounted = desired.Mounted
+		}
+		if err := (mountImpl{}).Update(c, s, cur, mountData{}); err != nil {
+			t.Errorf("%s: %v", k.name, err)
+		}
+		if got := mountRan(t, log); !reflect.DeepEqual(got, k.cmds) {
+			t.Errorf("%s: ran %q, want %q", k.name, got, k.cmds)
+		}
+		if b, _ := os.ReadFile(fstab); string(b) != k.after {
+			t.Errorf("%s: fstab %q, want %q", k.name, b, k.after)
+		}
+	}
+	// An idle automount is what the entry mounted, not a change by hand.
+	if err := os.WriteFile(fstab, []byte(entry(source, "ro,x-systemd.automount")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mountinfoAt(t, root+autofs)
+	t.Setenv("TEND_MOUNTINFO", mountinfoPath)
+	c := &resource.Ctx{Context: context.Background()}
+	s := &MountSpec{Path: point, Source: source, FSType: "nfs", Options: []string{"ro"}}
+	if err := (mountImpl{}).Update(c, s, mountObserved{Fstab: []string{"old"}, Mounted: &s.Source}, mountData{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := mountRan(t, log), []string{"systemctl stop tend-m.automount", reload, mount}; !reflect.DeepEqual(got, want) {
+		t.Errorf("idle automount: ran %q, want %q", got, want)
+	}
+	// Another filesystem that no entry lists is kept, ignored or not.
+	if err := os.WriteFile(fstab, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mountinfoAt(t, root+at("tmpfs tmpfs"))
+	other := "tmpfs"
+	if err := (mountImpl{}).Update(c, s, mountObserved{Fstab: []string{s.line()}, Mounted: &other}, mountData{}); err == nil || !strings.Contains(err.Error(), "which /etc/fstab does not list") {
+		t.Errorf("unlisted: %v", err)
+	}
+}

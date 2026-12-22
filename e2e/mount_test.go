@@ -1735,3 +1735,112 @@ mount "c" {
 		h.apply(h.graph(removed("mount.c", "delete")))
 	})
 }
+
+// TestMountIgnoredChanges: a change by hand to the entry or to what is
+// mounted that the lifecycle ignores stays while the other converges.
+func TestMountIgnoredChanges(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		names := []string{"entry", "other", "off"}
+		for _, n := range names {
+			p := "/mnt/tend-ign-" + n
+			h.fixture("true", "umount "+p+" 2>/dev/null; rmdir "+p+" 2>/dev/null; true")
+		}
+		h.fixture("mkdir -p /var/tmp/tend-ign && echo src > /var/tmp/tend-ign/f", "rm -rf /var/tmp/tend-ign")
+		cfg := func(only bool, off string) *graph.Graph {
+			src := ""
+			for _, n := range names {
+				ignored, options, fstabOnly := "fstab", "", only
+				if n == "off" {
+					ignored, options, fstabOnly = "mounted", off, false
+				}
+				src += fmt.Sprintf(`
+mount %q {
+  path       = "/mnt/tend-ign-%s"
+  source     = "/var/tmp/tend-ign"
+  fstype     = "none"
+  options    = ["bind"%s]
+  fstab_only = %v
+  lifecycle {
+    ignore_changes = [%q]
+  }
+}`, n, n, options, fstabOnly, ignored)
+			}
+			return h.graph(src)
+		}
+		h.apply(cfg(true, ""))
+		// By hand: another option, another source, a filesystem unmounted.
+		h.sh(`sed -i -e '\|/mnt/tend-ign-entry |s/ bind / bind,noexec /' -e '\|/mnt/tend-ign-other |s|^/var/tmp/tend-ign |/var/tmp |' /etc/fstab && umount /mnt/tend-ign-off`)
+		if p := h.plan(cfg(true, "")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan: %+v", p)
+		}
+		g := cfg(false, `, "noatime"`)
+		if got := summary(h.apply(g)); got != "mount.entry:update mount.other:update mount.off:update" {
+			t.Fatalf("got %s", got)
+		}
+		for _, n := range names[:2] {
+			if got := h.sh("cat /mnt/tend-ign-" + n + "/f"); got != "src\n" {
+				t.Fatalf("%s: not mounted: %q", n, got)
+			}
+		}
+		if got := h.sh("findmnt -n -o OPTIONS --mountpoint /mnt/tend-ign-entry"); !strings.Contains(got, "noexec") {
+			t.Fatalf("mounted without the entry's own option: %s", got)
+		}
+		if got := mountedAt(h, "/mnt/tend-ign-off"); len(got) != 0 {
+			t.Fatalf("mounted again: %q", got)
+		}
+		fstab := h.sh("cat /etc/fstab")
+		if !mountHasLine(h, "/var/tmp/tend-ign /mnt/tend-ign-entry none bind,noexec 0 0") || !mountHasLine(h, "/var/tmp /mnt/tend-ign-other none bind 0 0") || !mountHasLine(h, "/var/tmp/tend-ign /mnt/tend-ign-off none bind,noatime 0 0") {
+			t.Fatalf("fstab: %s", fstab)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
+// TestSwapFileIgnoredChanges: a change by hand that the lifecycle ignores
+// stays while the file is made again for a new size, or turned on again.
+func TestSwapFileIgnoredChanges(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		const path = "/tend-swapignore"
+		h.fixture("true", "swapoff "+path+" 2>/dev/null; rm -f "+path)
+		state := func() string {
+			return strings.TrimSpace(h.sh("stat -c '%s %a %U' " + path + "; grep -q '^" + path + " ' /proc/swaps && echo on || echo off; grep '^" + path + " ' /etc/fstab || echo none"))
+		}
+		const mib = 1 << 20
+		line := path + " none swap sw 0 0"
+		for _, k := range []struct {
+			ignored, byHand, size, after string
+		}{
+			{"active", "swapoff " + path, "48M", fmt.Sprintf("%d 600 root\noff\n%s", 48*mib, line)},
+			{"mode", "chmod 0640 " + path, "48M", fmt.Sprintf("%d 640 root\non\n%s", 48*mib, line)},
+			{"owner", "chown daemon " + path, "48M", fmt.Sprintf("%d 600 daemon\non\n%s", 48*mib, line)},
+			{"fstab", "sed -i '\\|^" + path + " |s/ sw / sw,pri=5 /' /etc/fstab", "48M", fmt.Sprintf("%d 600 root\non\n%s none swap sw,pri=5 0 0", 48*mib, path)},
+			// The size stays, and the file that was made by hand is turned on.
+			{"size", "swapoff " + path + " && dd if=/dev/zero of=" + path + " bs=1M count=64 status=none && mkswap " + path + " >/dev/null", "32M", fmt.Sprintf("%d 600 root\non\n%s", 64*mib, line)},
+		} {
+			cfg := func(size string) *graph.Graph {
+				return h.graph(`
+swap_file "s" {
+  path = "` + path + `"
+  size = "` + size + `"
+  lifecycle {
+    ignore_changes = ["` + k.ignored + `"]
+  }
+}`)
+			}
+			h.apply(cfg("32M"))
+			h.sh(k.byHand)
+			if got := summary(h.apply(cfg(k.size))); got != "swap_file.s:update" {
+				t.Fatalf("%s: got %s", k.ignored, got)
+			}
+			if got := state(); got != k.after {
+				t.Fatalf("%s: %q, want %q", k.ignored, got, k.after)
+			}
+			h.apply(h.graph(""))
+			if h.exists(path) || strings.Contains(h.sh("cat /proc/swaps /etc/fstab"), path) {
+				t.Fatalf("%s left", k.ignored)
+			}
+		}
+	})
+}
