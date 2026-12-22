@@ -25,6 +25,8 @@ func fdCreatedByTend(f *os.File) (bool, error) { return false, nil }
 
 func copyFdXattrs(dst, src *os.File, name string) error { return nil }
 
+func defaultACL(f *os.File) (bool, error) { return false, nil }
+
 func copyXattrs(src, dst string) error { return nil }
 
 func copyLinkLabel(src, dst string) error { return nil }

@@ -53,6 +53,12 @@ directory "data" {
   one family has. `host.selinux` is `"enforcing"`, `"permissive"` or
   `"disabled"`, for `when = host.selinux != "disabled"` on resources that need
   SELinux.
+- A number written for a string attribute is its text (`content = 42` is
+  `"42"`). A number written otherwise than it reads, such as `3.10` (the
+  number 3.1), `0644` or `1.0`, is an error wherever it is, in a local, a
+  variable's default or a template too, since only the number would be
+  kept: quote it for text, as in `version = "3.10"`, or write the number
+  as it reads.
 - `variable` blocks take values from `--var name=value` or the environment
   (`TEND_VAR_<name>`); one without a default is required. `locals` blocks name
   shared values.
@@ -74,8 +80,10 @@ directory "data" {
 - Resource types: `file`, `file_line`, `file_block`, `file_replace`,
   `directory`, `symlink`, `download`, `archive`, `apt_repository`,
   `apt_package`, `debconf`, `dnf_package`, `dnf_repository`,
-  `snap_package`, `flatpak_remote`, `flatpak_package`, `group`, `user`,
-  `authorized_key`, `known_host`, `git_config`, `git_repo`,
+  `snap_package`, `flatpak_remote`, `flatpak_package`, `python_venv`,
+  `pip_package`, `pipx_package`, `uv_tool`, `uv_python`, `npm_package`,
+  `pnpm_package`, `gem_package`, `cargo_package`, `go_package`, `group`,
+  `user`, `authorized_key`, `known_host`, `git_config`, `git_repo`,
   `git_bare_repo`, `exec`, `systemd_service`, `cron_job`, `cron_env`,
   `supervisor_program`, `hostname`, `hosts_entry`, `timezone`, `locale`,
   `system_locale`, `sysctl`, `kernel_module`, `mount`, `swap_file`,
@@ -85,6 +93,12 @@ directory "data" {
   `group` of its name as its primary group: when the config has both, the
   user must refer to the group (`name = group.app.name`) or list it in
   `depends_on`, or the plan fails. Removing the user then keeps the group.
+  Language packages (`pipx_package`, `uv_tool`, `uv_python`,
+  `npm_package`, `gem_package`, `cargo_package`) put their commands in
+  `/usr/local/bin`, or a user's `~/.local/bin`, without claiming those
+  paths, whose names a tool may know only once it installs: don't purge
+  those directories (`purge_unmanaged`), or each apply deletes the
+  commands and the next puts them back.
   A `file` and a `file_line`, `file_block` or `file_replace` on one path
   fight: each apply undoes the other, and every plan shows the change. So
   do a `file` or `symlink` and a type that writes the same path:
@@ -157,9 +171,16 @@ the password in `TEND_SUDO_PASSWORD` when one is needed). The agent locks the
 host, reads the state in `/var/lib/tend`, refreshes every resource, plans, and
 applies, saving state after every resource. Every command it runs, an
 `exec`'s included, gets systemd's default `PATH`
-(`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`) and the C
-locale (`LC_ALL=C`, without `LANGUAGE`), whatever the ssh session and sudo
-pass on, so tools print the same English messages on every host.
+(`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), the C
+locale (`LC_ALL=C`, without `LANGUAGE`) and umask 022, whatever the ssh
+session and sudo pass on, so tools print the same English messages on every
+host, and what they install for every user, such as a language package's
+commands, is readable by every user under a hardened umask too. Commands
+run as a user, root included (an `exec`'s, a `git_repo`'s, the language
+packages' tools), get a clean environment: exactly `HOME`, `USER`,
+`LOGNAME`, that `PATH` and `LC_ALL=C`, plus the resource's own variables,
+and start in the user's home (`/` when it is missing). Nothing else of the
+ssh session or sudo reaches them, such as `SUDO_USER` or `XDG_*`.
 
 State records whether tend **created** each resource or **adopted** one that
 was already there. Removing a created resource deletes it; removing an adopted

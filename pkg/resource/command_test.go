@@ -3,9 +3,13 @@ package resource
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -132,32 +136,271 @@ func TestOutput(t *testing.T) {
 	}
 }
 
-// TestRunAsWithoutHome: a user whose home is not a directory, as a system
-// account's /nonexistent, runs commands from /.
-func TestRunAsWithoutHome(t *testing.T) {
-	cur, err := user.Current()
+func TestUserEnv(t *testing.T) {
+	got := userEnv("/home/dev", "dev", "/usr/bin:/bin", []string{"X=1", "PATH=/opt/bin"})
+	want := []string{"HOME=/home/dev", "USER=dev", "LOGNAME=dev", "PATH=/usr/bin:/bin", "LC_ALL=C", "X=1", "PATH=/opt/bin"}
+	if !slices.Equal(got, want) {
+		t.Errorf("userEnv = %q, want %q", got, want)
+	}
+	want = []string{"HOME=/root", "USER=root", "LOGNAME=root", "PATH=/bin", "LC_ALL=C"}
+	if got := userEnv("/root", "root", "/bin", nil); !slices.Equal(got, want) {
+		t.Errorf("userEnv without env = %q, want %q", got, want)
+	}
+}
+
+func TestWorkDir(t *testing.T) {
+	home := t.TempDir()
+	file := filepath.Join(home, "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "home")
+	if err := os.Symlink(home, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, dir, home string
+		user            bool
+		want            string
+	}{
+		{"dir set", "/srv", home, true, "/srv"},
+		{"dir set, no user", "/srv", "", false, "/srv"},
+		{"user's home", "", home, true, home},
+		{"user's home through a link", "", link, true, link},
+		{"home missing", "", filepath.Join(home, "missing"), true, "/"},
+		{"home is a file", "", file, true, "/"},
+		{"home empty", "", "", true, "/"},
+		{"home relative", "", "home", true, "/"},
+		{"no user", "", home, false, "/"},
+	} {
+		if got := workDir(tc.dir, tc.home, tc.user); got != tc.want {
+			t.Errorf("%s: workDir(%q, %q, %v) = %q, want %q", tc.name, tc.dir, tc.home, tc.user, got, tc.want)
+		}
+	}
+}
+
+// self is the user the tests run as.
+func self(t *testing.T) *user.User {
+	t.Helper()
+	u, err := user.Current()
+	if err != nil {
+		t.Skip("no current user:", err)
+	}
+	return u
+}
+
+// envLines is env's output as a sorted list.
+func envLines(out string) []string {
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	slices.Sort(lines)
+	return lines
+}
+
+func TestRunAsSelf(t *testing.T) {
+	u := self(t)
+	t.Setenv("TEND_AGENT_ONLY", "x")
+	c := &Ctx{Context: context.Background()}
+	path := os.Getenv("PATH")
+
+	// Exactly the clean set, then Env; switching to oneself needs no
+	// privilege, whoever runs the tests.
+	out, err := c.Run(Command{Name: "env", User: u.Username, Env: []string{"X=1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"HOME=" + u.HomeDir, "USER=" + u.Username, "LOGNAME=" + u.Username, "PATH=" + path, "LC_ALL=C", "X=1"}
+	slices.Sort(want)
+	if got := envLines(out); !slices.Equal(got, want) {
+		t.Errorf("env as %s = %q, want %q", u.Username, got, want)
+	}
+
+	// A PATH in Env wins over the agent's.
+	out, err = c.Run(Command{Name: "sh", Args: []string{"-c", "echo $PATH"}, User: u.Username, Env: []string{"PATH=/tend/bin:" + path}})
+	if err != nil || out != "/tend/bin:"+path+"\n" {
+		t.Errorf("PATH from Env = %q, %v", out, err)
+	}
+
+	// It starts in the home when that is a directory, else in /; Dir wins.
+	want1 := "/"
+	if fi, err := os.Stat(u.HomeDir); err == nil && fi.IsDir() && filepath.IsAbs(u.HomeDir) {
+		want1 = u.HomeDir
+	}
+	if out, err := c.Run(Command{Name: "pwd", Args: []string{"-P"}, User: u.Username}); err != nil || out != mustReal(t, want1)+"\n" {
+		t.Errorf("pwd as %s = %q, %v; want %s", u.Username, out, err, want1)
+	}
+	dir := t.TempDir()
+	if out, err := c.Run(Command{Name: "pwd", Args: []string{"-P"}, User: u.Username, Dir: dir}); err != nil || out != mustReal(t, dir)+"\n" {
+		t.Errorf("pwd in Dir = %q, %v; want %s", out, err, dir)
+	}
+}
+
+func mustReal(t *testing.T, p string) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return real
+}
+
+func TestOutputAsSelf(t *testing.T) {
+	u := self(t)
+	t.Setenv("TEND_AGENT_ONLY", "x")
+	c := &Ctx{Context: context.Background()}
+	out, err := c.Output(Command{Name: "sh", Args: []string{"-c", "env; echo notice >&2"}, User: u.Username})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"HOME=" + u.HomeDir, "USER=" + u.Username, "LOGNAME=" + u.Username, "PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
+	slices.Sort(want)
+	// sh may export PWD, SHLVL and _ of its own.
+	var got []string
+	for _, line := range envLines(out) {
+		if k, _, _ := strings.Cut(line, "="); k != "PWD" && k != "SHLVL" && k != "_" && k != "OLDPWD" {
+			got = append(got, line)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("Output as %s = %q, want %q", u.Username, got, want)
+	}
+}
+
+func TestRunDefaultsToRoot(t *testing.T) {
+	t.Setenv("TEND_AGENT_ONLY", "x")
+	t.Chdir(t.TempDir())
+	c := &Ctx{Context: context.Background()}
+
+	// Without User or Dir: in /, with the agent's environment and PWD
+	// matching.
+	out, err := c.Run(sh(`pwd -P; echo "$PWD $TEND_AGENT_ONLY"`))
+	if err != nil || out != "/\n/ x\n" {
+		t.Errorf("Run without User or Dir = %q, %v", out, err)
+	}
+	out, err = c.Run(Command{Name: "sh", Args: []string{"-c", `pwd -P; echo "$PWD $TEND_AGENT_ONLY $X"`}, Env: []string{"X=1"}})
+	if err != nil || out != "/\n/ x 1\n" {
+		t.Errorf("Run with Env = %q, %v", out, err)
+	}
+	dir := t.TempDir()
+	out, err = c.Output(Command{Name: "pwd", Args: []string{"-P"}, Dir: dir})
+	if err != nil || out != mustReal(t, dir)+"\n" {
+		t.Errorf("Output in Dir = %q, %v; want %s", out, err, dir)
+	}
+
+	// A missing Dir fails like a missing command: callers that set Dir
+	// check it first.
+	_, err = c.Run(Command{Name: "true", Dir: filepath.Join(dir, "missing")})
+	if !CommandMissing(err) {
+		t.Errorf("missing Dir: %v", err)
+	}
+}
+
+func TestKeep(t *testing.T) {
+	c := &Ctx{Context: context.Background()}
+	calls := 0
+	fail := errors.New("not yet")
+	get := func() (string, error) {
+		calls++
+		if calls < 3 {
+			return "", fail
+		}
+		return fmt.Sprint("v", calls), nil
+	}
+	for i, want := range []struct {
+		v     string
+		err   error
+		calls int
+	}{{"", fail, 1}, {"", fail, 2}, {"v3", nil, 3}, {"v3", nil, 3}} {
+		v, err := c.Keep("k", get)
+		if v != want.v || err != want.err || calls != want.calls {
+			t.Errorf("call %d: %q, %v after %d calls; want %q, %v after %d", i, v, err, calls, want.v, want.err, want.calls)
+		}
+	}
+	// Keys are apart, and each run has its own.
+	if v, _ := c.Keep("other", func() (string, error) { return "o", nil }); v != "o" {
+		t.Errorf("other key = %q", v)
+	}
+	if v, _ := (&Ctx{}).Keep("k", func() (string, error) { return "new run", nil }); v != "new run" {
+		t.Errorf("new run = %q", v)
+	}
+}
+
+func TestRunValue(t *testing.T) {
+	c := &Ctx{Context: context.Background()}
+	if v := RunValue[[]string](c, "k"); *v != nil {
+		t.Fatalf("first = %q, want the zero value", *v)
+	}
+	*RunValue[[]string](c, "k") = append(*RunValue[[]string](c, "k"), "a")
+	if v := RunValue[[]string](c, "k"); !slices.Equal(*v, []string{"a"}) {
+		t.Errorf("kept = %q", *v)
+	}
+	// Keys are apart, and each run has its own.
+	if v := RunValue[[]string](c, "other"); *v != nil {
+		t.Errorf("other key = %q", *v)
+	}
+	if v := RunValue[[]string](&Ctx{}, "k"); *v != nil {
+		t.Errorf("new run = %q", *v)
+	}
+}
+
+func TestSwitchTo(t *testing.T) {
+	u := self(t)
+	if attr, err := switchTo(u); err != nil || attr != nil {
+		t.Errorf("switchTo(self) = %+v, %v; want nil", attr, err)
+	}
+	other := "root"
+	if os.Getuid() == 0 {
+		other = "nobody"
+	}
+	o, err := user.Lookup(other)
 	if err != nil {
 		t.Skip(err)
 	}
-	p := exec.Command("true")
-	if err := runAs(p, cur.Username); err != nil {
+	attr, err := switchTo(o)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Stat(cur.HomeDir); err == nil && fi.IsDir() && p.Dir != cur.HomeDir {
-		t.Errorf("dir %q, want the home %q", p.Dir, cur.HomeDir)
+	if attr == nil || attr.Credential == nil {
+		t.Fatalf("switchTo(%s) = %+v: no credential", other, attr)
 	}
-	nobody, err := user.Lookup("nobody")
+	cred := attr.Credential
+	if fmt.Sprint(cred.Uid) != o.Uid || fmt.Sprint(cred.Gid) != o.Gid {
+		t.Errorf("switchTo(%s) = uid %d gid %d, want %s %s", other, cred.Uid, cred.Gid, o.Uid, o.Gid)
+	}
+	gids, _ := o.GroupIds()
+	if len(cred.Groups) != len(gids) {
+		t.Errorf("switchTo(%s) groups %v, want %v", other, cred.Groups, gids)
+	}
+	if _, err := switchTo(&user.User{Uid: "x", Username: "bad"}); err == nil {
+		t.Error("switchTo with uid x: no error")
+	}
+}
+
+// TestRunAsAnotherUser switches for real: as root only.
+func TestRunAsAnotherUser(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("switching to another user needs root")
+	}
+	u, err := user.Lookup("nobody")
 	if err != nil {
 		t.Skip(err)
 	}
-	if fi, err := os.Stat(nobody.HomeDir); err == nil && fi.IsDir() {
-		t.Skipf("nobody's home %s exists", nobody.HomeDir)
-	}
-	p = exec.Command("true")
-	if err := runAs(p, "nobody"); err != nil {
+	t.Setenv("TEND_AGENT_ONLY", "x")
+	c := &Ctx{Context: context.Background()}
+	out, err := c.Output(Command{Name: "sh", Args: []string{"-c", `id -u; id -g; pwd -P; echo "$HOME $USER $LOGNAME $LC_ALL $TEND_AGENT_ONLY $X"`}, User: "nobody", Env: []string{"X=1"}})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Dir != "/" {
-		t.Errorf("dir %q, want /", p.Dir)
+	dir := "/"
+	if fi, err := os.Stat(u.HomeDir); err == nil && fi.IsDir() {
+		dir = mustReal(t, u.HomeDir)
+	}
+	want := u.Uid + "\n" + u.Gid + "\n" + dir + "\n" + u.HomeDir + " nobody nobody C  1\n"
+	if out != want {
+		t.Errorf("as nobody: %q, want %q", out, want)
+	}
+	// root as root: no switch, the clean environment, from /root.
+	out, err = c.Output(Command{Name: "sh", Args: []string{"-c", `id -u; echo "$HOME $TEND_AGENT_ONLY"`}, User: "root"})
+	if err != nil || out != "0\n/root \n" {
+		t.Errorf("as root: %q, %v", out, err)
 	}
 }

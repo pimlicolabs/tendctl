@@ -1,0 +1,766 @@
+package e2e
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+)
+
+// uvPythonUvOf installs Astral's uv as uv_python's doc recommends: the
+// release archive of version, unpacked outside /opt/uv, linked into
+// /usr/local/bin.
+func uvPythonUvOf(version, sha256 string) string {
+	return `
+download "uv" {
+  url    = "https://github.com/astral-sh/uv/releases/download/` + version + `/uv-x86_64-unknown-linux-gnu.tar.gz"
+  path   = "/var/cache/uv-` + version + `.tar.gz"
+  sha256 = "` + sha256 + `"
+}
+archive "uv" {
+  path             = "/opt/uv-` + version + `"
+  source           = download.uv.path
+  sha256           = download.uv.sha256
+  strip_components = 1
+}
+symlink "uv" {
+  path       = "/usr/local/bin/uv"
+  target     = "/opt/uv-` + version + `/uv"
+  depends_on = [archive.uv]
+}
+`
+}
+
+// uvPythonUv is uv 0.14.0, the newest the tests know.
+var uvPythonUv = uvPythonUvOf("0.14.0", "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9")
+
+// uvPythonCmd is every user's python3.12.
+const uvPythonCmd = "/usr/local/bin/python3.12"
+
+// uvPythonPrepare readies h for a test of uv_python: CA certificates, which
+// tend's download of uv needs (the ubuntu and debian images have none),
+// and on a shared host the removal, once the test is done, of what uv
+// keeps at a removal (/opt/uv/python with its lock and temp files) and of
+// a command a failed test may leave.
+func uvPythonPrepare(h *host) {
+	h.t.Helper()
+	if h.family == "debian" && !h.exists("/etc/ssl/certs/ca-certificates.crt") {
+		h.install("ca-certificates")
+	}
+	h.fixture("true", "rm -rf /opt/uv "+uvPythonCmd)
+}
+
+// uvPythonRun is the version a Python command prints, run as user in a
+// login shell, through its standard library.
+func uvPythonRun(h *host, user, cmd string) string {
+	h.t.Helper()
+	return strings.TrimSpace(h.as(user, cmd+` -c 'import platform; print(platform.python_version())'`))
+}
+
+// uvPythonBy runs Astral's uv by hand, as root, on every user's Pythons
+// and tools.
+func uvPythonBy(h *host, args string) string {
+	h.t.Helper()
+	return h.sh("cd /root && UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_PYTHON_BIN_DIR=/usr/local/bin UV_TOOL_DIR=/opt/uv/tools UV_TOOL_BIN_DIR=/usr/local/bin /usr/local/bin/uv --no-progress --no-cache " + args + " 2>&1")
+}
+
+// uvPythonRoot is the version every user's python3.12 prints, run as root,
+// through its standard library.
+func uvPythonRoot(h *host) string {
+	h.t.Helper()
+	return strings.TrimSpace(h.sh(uvPythonCmd + ` -c 'import platform; print(platform.python_version())'`))
+}
+
+// uvPythonReleases lists the 3.12 releases in the install directory dir,
+// one version a line, in version order.
+func uvPythonReleases(h *host, dir string) string {
+	h.t.Helper()
+	return h.sh("ls -1 " + dir + " 2>/dev/null | sed -n 's/^cpython-\\(3\\.12\\.[0-9]*\\)-linux-x86_64-gnu$/\\1/p' | sort -V")
+}
+
+// uvPythonPresent reports whether anything is at path, a dangling link
+// included.
+func uvPythonPresent(h *host, path string) bool {
+	return h.root("test -e "+path+" || test -L "+path).Run() == nil
+}
+
+// uvPythonApplyErr plans and applies g, and returns the apply's error.
+func uvPythonApplyErr(h *host, g *graph.Graph) error {
+	h.t.Helper()
+	_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+	return err
+}
+
+// uvPythonApplyLogs applies g as h.apply does, and returns the messages
+// resources logged.
+func uvPythonApplyLogs(h *host, g *graph.Graph) []string {
+	h.t.Helper()
+	var logs []string
+	if _, err := h.target.Apply(context.Background(), g, h.plan(g), func(e engine.Event) {
+		if e.Kind == "log" {
+			logs = append(logs, e.Message)
+		}
+	}); err != nil {
+		h.t.Fatal(err)
+	}
+	if again := h.plan(g); !again.Empty() || again.HasDrift() {
+		h.t.Fatalf("not converged after apply: %+v", again)
+	}
+	return logs
+}
+
+// uvPythonLogged fails the test unless one of logs is want.
+func uvPythonLogged(t *testing.T, logs []string, want string) {
+	t.Helper()
+	if !slices.Contains(logs, want) {
+		t.Fatalf("logs %q, want %q", logs, want)
+	}
+}
+
+// uvPythonDrift checks that p shows the Python at address changed by hand,
+// its version now now, and an update.
+func uvPythonDrift(t *testing.T, p *engine.Plan, address, now string) {
+	t.Helper()
+	if len(p.Drift) != 1 || p.Drift[0].Address != address || summary(p) != address+":update" {
+		t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+	}
+	if d := p.Drift[0].Diff; len(d) != 1 || d[0].Attr != "version" || d[0].New != now {
+		t.Fatalf("drift of version: %+v, want %q", d, now)
+	}
+}
+
+// uvPythonEveryUser is a config of every user's Python version, after uv.
+func uvPythonEveryUser(h *host, uv, version string) *graph.Graph {
+	h.t.Helper()
+	return h.graph(uv + `
+uv_python "py" {
+  version    = "` + version + `"
+  depends_on = [symlink.uv]
+}`)
+}
+
+// TestUvPythonLifecycle: every user's Python, pinned, moved, drifted and
+// unpinned, then removed.
+func TestUvPythonLifecycle(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		h.user("tester")
+		h.apply(h.graph(uvPythonUv))
+		cfg := func(version string) *graph.Graph { return uvPythonEveryUser(h, uvPythonUv, version) }
+		const release = "/opt/uv/python/cpython-3.12.%s-linux-x86_64-gnu/bin/python3.12"
+		if got := summary(h.apply(cfg("3.12.4"))); got != "uv_python.py:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvPythonRun(h, "tester", uvPythonCmd); got != "3.12.4" {
+			t.Fatalf("tester runs %q", got)
+		}
+		if got := h.sh("readlink " + uvPythonCmd); got != strings.Replace(release, "%s", "4", 1)+"\n" {
+			t.Fatalf("link: %q", got)
+		}
+		if got := uvPythonReleases(h, "/opt/uv/python"); got != "3.12.4\n" {
+			t.Fatalf("releases: %q", got)
+		}
+		// Nothing in root's own directories: no cache, no command.
+		if uvPythonPresent(h, "/root/.cache/uv") || uvPythonPresent(h, "/root/.local") {
+			t.Fatal(h.sh("ls -laR /root"))
+		}
+
+		// A command removed by hand is drift, and the apply links it again.
+		h.sh("rm " + uvPythonCmd)
+		uvPythonDrift(t, h.plan(cfg("3.12.4")), "uv_python.py", uvPythonCmd+" is missing")
+		h.apply(cfg("3.12.4"))
+		if got := h.sh("readlink " + uvPythonCmd); got != strings.Replace(release, "%s", "4", 1)+"\n" {
+			t.Fatalf("link: %q", got)
+		}
+
+		// Another release: an update, which uninstalls the one before.
+		p := h.apply(cfg("3.12.5"))
+		if got := summary(p); got != "uv_python.py:update" || len(p.Changes[0].Diff) != 1 || p.Changes[0].Diff[0].New != "3.12.5" {
+			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
+		}
+		if got := uvPythonReleases(h, "/opt/uv/python"); got != "3.12.5\n" {
+			t.Fatalf("releases: %q", got)
+		}
+		if got := uvPythonRun(h, "tester", uvPythonCmd); got != "3.12.5" {
+			t.Fatalf("tester runs %q", got)
+		}
+
+		// A release installed and linked by hand is drift; the apply links
+		// the pinned one again and uninstalls the other.
+		uvPythonBy(h, "python install --force 3.12.4")
+		uvPythonDrift(t, h.plan(cfg("3.12.5")), "uv_python.py", "3.12.4")
+		h.apply(cfg("3.12.5"))
+		if got := uvPythonReleases(h, "/opt/uv/python"); got != "3.12.5\n" {
+			t.Fatalf("releases: %q", got)
+		}
+		if got := uvPythonRun(h, "tester", uvPythonCmd); got != "3.12.5" {
+			t.Fatalf("tester runs %q", got)
+		}
+
+		// Any 3.12 release will do for "3.12": no change, and uv python
+		// upgrade is no drift.
+		if got := summary(h.apply(cfg("3.12"))); got != "" {
+			t.Fatalf("unpinning: %s", got)
+		}
+		uvPythonBy(h, "python upgrade 3.12")
+		if p := h.plan(cfg("3.12")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("after uv python upgrade: %+v", p)
+		}
+		newest := uvPythonRun(h, "tester", uvPythonCmd)
+		if newest == "3.12.5" || !strings.HasPrefix(newest, "3.12.") {
+			t.Fatalf("after uv python upgrade, python3.12 is %q", newest)
+		}
+		if got := uvPythonReleases(h, "/opt/uv/python"); !strings.HasPrefix(got, "3.12.5\n3.12.") || strings.Count(got, "\n") != 2 {
+			t.Fatalf("releases: %q", got)
+		}
+		// Pinned again: back on 3.12.5, and the newer release goes.
+		if got := summary(h.apply(cfg("3.12.5"))); got != "uv_python.py:update" {
+			t.Fatalf("pinning again: %s", got)
+		}
+		if got := uvPythonReleases(h, "/opt/uv/python"); got != "3.12.5\n" {
+			t.Fatalf("releases: %q", got)
+		}
+
+		// Removing it uninstalls it; /opt/uv/python stays.
+		if got := summary(h.apply(h.graph(uvPythonUv))); got != "uv_python.py:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvPythonReleases(h, "/opt/uv/python"); got != "" || uvPythonPresent(h, uvPythonCmd) || !h.exists("/opt/uv/python") {
+			t.Fatal(h.sh("ls -la /opt/uv/python /usr/local/bin"))
+		}
+	})
+}
+
+// TestUvPythonForUser: a user's Python, in their home, made by them.
+func TestUvPythonForUser(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		h.user("tester")
+		h.apply(h.graph(uvPythonUv))
+		const local = "/home/tester/.local"
+		const dir = local + "/share/uv/python"
+		const cmd = local + "/bin/python3.12"
+		cfg := h.graph(uvPythonUv + `
+uv_python "py" {
+  user       = "tester"
+  version    = "3.12"
+  depends_on = [symlink.uv]
+}`)
+		if got := summary(h.apply(cfg)); got != "uv_python.py:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvPythonRun(h, "tester", "~/.local/bin/python3.12"); !strings.HasPrefix(got, "3.12.") {
+			t.Fatalf("tester runs %q", got)
+		}
+		if got := h.sh("readlink " + cmd); got != dir+"/cpython-3.12-linux-x86_64-gnu/bin/python3.12\n" {
+			t.Fatalf("link: %q", got)
+		}
+		if got := uvPythonReleases(h, dir); strings.Count(got, "\n") != 1 {
+			t.Fatalf("releases: %q", got)
+		}
+		if got := h.sh("find " + local + " ! -user tester"); got != "" {
+			t.Fatalf("not tester's: %q", got)
+		}
+		if uvPythonPresent(h, "/home/tester/.cache/uv") || uvPythonPresent(h, "/opt/uv/python") || uvPythonPresent(h, uvPythonCmd) {
+			t.Fatal("a cache, or every user's Python")
+		}
+
+		// A command that leads nowhere is drift; the apply links it again,
+		// as tester.
+		h.as("tester", "ln -sfn "+dir+"/cpython-3.12.1-linux-x86_64-gnu/bin/python3.12 ~/.local/bin/python3.12")
+		uvPythonDrift(t, h.plan(cfg), "uv_python.py", cmd+" is broken")
+		h.apply(cfg)
+		if got := h.sh("readlink " + cmd + "; stat -c %U " + cmd); got != dir+"/cpython-3.12-linux-x86_64-gnu/bin/python3.12\ntester\n" {
+			t.Fatalf("link: %q", got)
+		}
+
+		// Removing it uninstalls it; the directories uv made stay.
+		if got := summary(h.apply(h.graph(uvPythonUv))); got != "uv_python.py:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvPythonReleases(h, dir); got != "" || uvPythonPresent(h, cmd) || uvPythonPresent(h, dir+"/cpython-3.12-linux-x86_64-gnu") || !h.exists(dir) {
+			t.Fatal(h.sh("ls -la " + dir + " " + local + "/bin"))
+		}
+	})
+}
+
+// TestUvPythonHomeBinElsewhere: a user whose ~/.local/bin is an absolute
+// link to a directory of theirs, which uv follows as it runs as them: tend
+// undoes a failed install, removes a Python it installed and points an
+// adopted one's command back, there too.
+func TestUvPythonHomeBinElsewhere(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		h.user("tester")
+		const elsewhere = "/srv/tend-tester-bin"
+		const dir = "/home/tester/.local/share/uv/python"
+		h.fixture("mkdir -p "+elsewhere+" /home/tester/.local && chown tester: "+elsewhere+" /home/tester/.local && ln -s "+elsewhere+" /home/tester/.local/bin && chown -h tester: /home/tester/.local/bin",
+			"rm -rf "+elsewhere)
+		h.apply(h.graph(uvPythonUv))
+		cfg := func(version string) *graph.Graph {
+			return h.graph(uvPythonUv + `
+uv_python "py" {
+  user       = "tester"
+  version    = "` + version + `"
+  depends_on = [symlink.uv]
+}`)
+		}
+
+		// A failed install undoes itself, without an error of its own.
+		if err := uvPythonApplyErr(h, cfg("3.12.99")); err == nil || !strings.Contains(err.Error(), "No download found") || strings.Contains(err.Error(), "undoing it") {
+			t.Fatalf("3.12.99: %v", err)
+		}
+
+		// Created, then removed: nothing is left, and the removal is done.
+		if got := summary(h.apply(cfg("3.12.4"))); got != "uv_python.py:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvPythonRun(h, "tester", "~/.local/bin/python3.12"); got != "3.12.4" {
+			t.Fatalf("tester runs %q", got)
+		}
+		if got := h.sh("readlink " + elsewhere + "/python3.12"); got != dir+"/cpython-3.12.4-linux-x86_64-gnu/bin/python3.12\n" {
+			t.Fatalf("link: %q", got)
+		}
+		if got := summary(h.apply(h.graph(uvPythonUv))); got != "uv_python.py:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvPythonReleases(h, dir); got != "" || uvPythonPresent(h, elsewhere+"/python3.12") {
+			t.Fatal(h.sh("ls -la " + dir + " " + elsewhere))
+		}
+
+		// Adopted: its removal points the command back, as tester's.
+		h.as("tester", "/usr/local/bin/uv --no-progress --no-cache python install 3.12.4 2>&1")
+		saved := h.sh("readlink " + elsewhere + "/python3.12")
+		if got := summary(h.apply(cfg("3.12.5"))); got != "uv_python.py:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvPythonRun(h, "tester", "~/.local/bin/python3.12"); got != "3.12.5" {
+			t.Fatalf("tester runs %q", got)
+		}
+		h.apply(h.graph(uvPythonUv))
+		if got := h.sh("readlink " + elsewhere + "/python3.12; stat -c %U " + elsewhere + "/python3.12"); got != saved+"tester\n" {
+			t.Fatalf("restored: %q, want %q", got, saved)
+		}
+		if got := uvPythonReleases(h, dir); got != "3.12.4\n" {
+			t.Fatalf("releases: %q", got)
+		}
+	})
+}
+
+// TestUvPythonEveryUserUmask: on a host whose sudo gives umask 027, as
+// hardened hosts do, every user's Python is still every user's.
+func TestUvPythonEveryUserUmask(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		h.user("tester")
+		login := strings.TrimSpace(h.sh("echo $SUDO_USER"))
+		h.fixture("printf 'Defaults:"+login+" umask=0027\\n' > /etc/sudoers.d/tend-umask && chmod 440 /etc/sudoers.d/tend-umask", "rm -f /etc/sudoers.d/tend-umask")
+		if got := h.sh("umask"); got != "0027\n" {
+			t.Fatalf("umask under sudo: %q", got)
+		}
+		h.apply(h.graph(uvPythonUv))
+		if got := summary(h.apply(uvPythonEveryUser(h, uvPythonUv, "3.12.4"))); got != "uv_python.py:create" {
+			t.Fatalf("got %s", got)
+		}
+		const release = "/opt/uv/python/cpython-3.12.4-linux-x86_64-gnu"
+		if got := h.sh("stat -c '%a %U' /opt/uv /opt/uv/python " + release + " " + release + "/bin/python3.12 | sort -u"); got != "755 root\n" {
+			t.Fatalf("modes: %q", got)
+		}
+		// Nothing under /opt/uv is kept from other users.
+		if got := h.sh("find /opt/uv ! -type l \\( ! -perm -o+r -o -type d ! -perm -o+x \\) | head -3"); got != "" {
+			t.Fatalf("not every user's: %q", got)
+		}
+		if got := uvPythonRun(h, "tester", uvPythonCmd); got != "3.12.4" {
+			t.Fatalf("tester runs %q", got)
+		}
+		h.apply(h.graph(uvPythonUv))
+	})
+}
+
+// TestUvPythonInOneApply: uv, a user, their home, their Python, every
+// user's Python and a venv on it in one apply, and removed in one: the
+// venv before the Python, the Pythons before uv.
+func TestUvPythonInOneApply(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		const venv = "/var/lib/tend-test-venv"
+		// Every user's Python is the newest 3.12 release: python-build-
+		// standalone's 3.12.4 and 3.12.5 builds make venvs on a linked
+		// command that find no standard library (sys.prefix "/install").
+		g := h.graph(uvPythonUv + `
+user "dev" {
+  name  = "tend-dev"
+  home  = "/home/tend-dev"
+  shell = "/bin/bash"
+}
+directory "home" {
+  path  = "/home/tend-dev"
+  owner = user.dev.name
+  group = user.dev.name
+  mode  = "0700"
+}
+uv_python "dev" {
+  user       = user.dev.name
+  version    = "3.12.4"
+  depends_on = [symlink.uv, directory.home]
+}
+uv_python "every" {
+  version    = "3.12"
+  depends_on = [symlink.uv]
+}
+python_venv "venv" {
+  path       = "` + venv + `"
+  python     = "/usr/local/bin/python3.12"
+  depends_on = [uv_python.every]
+}`)
+		p := h.apply(g)
+		for _, c := range p.Changes {
+			if c.Action != engine.Create || c.Adopt {
+				t.Fatalf("got %s", summary(p))
+			}
+		}
+		if got := summary(p); !strings.Contains(got, "uv_python.dev:create") || !strings.Contains(got, "uv_python.every:create") || !strings.Contains(got, "python_venv.venv:create") {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh(venv + "/bin/python -c 'import platform; print(platform.python_version())'; grep '^home' " + venv + "/pyvenv.cfg"); !strings.HasPrefix(got, "3.12.") || !strings.HasSuffix(got, "\nhome = /usr/local/bin\n") {
+			t.Fatalf("the venv: %q", got)
+		}
+		if got := uvPythonRun(h, "tend-dev", "~/.local/bin/python3.12"); got != "3.12.4" {
+			t.Fatalf("tend-dev runs %q", got)
+		}
+		h.apply(h.graph(""))
+		if uvPythonPresent(h, venv) || uvPythonPresent(h, uvPythonCmd) || h.exists("/usr/local/bin/uv") || h.exists("/home/tend-dev") ||
+			uvPythonReleases(h, "/opt/uv/python") != "" || h.root("getent passwd tend-dev").Run() == nil {
+			t.Fatal("left behind")
+		}
+	})
+}
+
+// TestUvPythonAdoptedIsRestored: a Python installed by hand, moved by tend
+// and put back; then one taken on as it is, and left as it is.
+func TestUvPythonAdoptedIsRestored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		h.user("tester")
+		h.apply(h.graph(uvPythonUv))
+		h.fixture("cd /root && UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_PYTHON_BIN_DIR=/usr/local/bin /usr/local/bin/uv --no-progress --no-cache python install 3.12.4 2>&1",
+			"rm -rf /opt/uv/python "+uvPythonCmd)
+		state := func() string {
+			return h.sh("readlink " + uvPythonCmd + "; ls -1 /opt/uv/python; stat -c '%i %Y' /opt/uv/python/cpython-3.12.4-linux-x86_64-gnu")
+		}
+		saved := state()
+
+		if got := summary(h.apply(uvPythonEveryUser(h, uvPythonUv, "3.12.5"))); got != "uv_python.py:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvPythonRun(h, "tester", uvPythonCmd); got != "3.12.5" {
+			t.Fatalf("tester runs %q", got)
+		}
+		if got := uvPythonReleases(h, "/opt/uv/python"); got != "3.12.4\n3.12.5\n" {
+			t.Fatalf("releases: %q", got)
+		}
+		// Removing it uninstalls what came since, and points the command
+		// back at 3.12.4.
+		if got := summary(h.apply(h.graph(uvPythonUv))); got != "uv_python.py:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := state(); got != saved {
+			t.Fatalf("restored:\n%s\nwant:\n%s", got, saved)
+		}
+		if got := uvPythonRun(h, "tester", uvPythonCmd); got != "3.12.4" {
+			t.Fatalf("tester runs %q", got)
+		}
+
+		// "3.12" takes it on as it is: nothing is downloaded or changed,
+		// at adoption or at removal.
+		if got := summary(h.apply(uvPythonEveryUser(h, uvPythonUv, "3.12"))); got != "uv_python.py:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := state(); got != saved {
+			t.Fatalf("adopted:\n%s\nwant:\n%s", got, saved)
+		}
+		if got := summary(h.apply(h.graph(uvPythonUv))); got != "uv_python.py:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := state(); got != saved {
+			t.Fatalf("removed:\n%s\nwant:\n%s", got, saved)
+		}
+	})
+}
+
+// TestUvPythonToolNeedsIt: uv tools for every user that run on a release
+// tend installed keep it, and run, when the Python is removed or its pin
+// moves (conventions 3.10): a tool asked for a release needs that one; a
+// tool on uv's minor link needs one release of the minor version.
+func TestUvPythonToolNeedsIt(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		h.apply(h.graph(uvPythonUv))
+		h.fixture("true", "rm -rf /opt/uv/tools /usr/local/bin/pycowsay /usr/local/bin/cowsay")
+		const dir = "/opt/uv/python"
+		const minorLink = dir + "/cpython-3.12-linux-x86_64-gnu"
+		release := func(v string) string { return dir + "/cpython-" + v + "-linux-x86_64-gnu" }
+		cfg := func(version string) *graph.Graph { return uvPythonEveryUser(h, uvPythonUv, version) }
+		runs := func(tool string) {
+			t.Helper()
+			if out, err := h.root(tool + " hi 2>&1").CombinedOutput(); err != nil || !strings.Contains(string(out), "hi") {
+				t.Fatalf("%s: %v: %s", tool, err, out)
+			}
+		}
+
+		// The only 3.12 release, which a tool on the minor link runs on,
+		// stays; the command goes.
+		if got := summary(h.apply(cfg("3.12.4"))); got != "uv_python.py:create" {
+			t.Fatalf("got %s", got)
+		}
+		uvPythonBy(h, "tool install --managed-python --python 3.12 pycowsay")
+		if got := h.sh("readlink /opt/uv/tools/pycowsay/bin/python"); got != minorLink+"/bin/python3.12\n" {
+			t.Fatalf("pycowsay's python: %q", got)
+		}
+		uvPythonLogged(t, uvPythonApplyLogs(h, h.graph(uvPythonUv)), "keeping "+release("3.12.4")+": uv tool pycowsay needs it")
+		if got := uvPythonReleases(h, dir); got != "3.12.4\n" || uvPythonPresent(h, uvPythonCmd) {
+			t.Fatalf("releases %q, or the command stays", got)
+		}
+		runs("/usr/local/bin/pycowsay")
+		uvPythonBy(h, "tool uninstall pycowsay")
+		uvPythonBy(h, "python uninstall 3.12.4")
+
+		// A tool asked for 3.12.4 keeps it when the pin moves to 3.12.5,
+		// and at removal; a tool on the minor link, then on 3.12.5, moves
+		// to 3.12.4 as uv uninstalls 3.12.5.
+		h.apply(cfg("3.12.4"))
+		uvPythonBy(h, "tool install --managed-python --python 3.12.4 cowsay")
+		if got := h.sh("readlink /opt/uv/tools/cowsay/bin/python"); got != release("3.12.4")+"/bin/python3.12\n" {
+			t.Fatalf("cowsay's python: %q", got)
+		}
+		uvPythonLogged(t, uvPythonApplyLogs(h, cfg("3.12.5")), "keeping "+release("3.12.4")+": uv tool cowsay needs it")
+		if got := uvPythonReleases(h, dir); got != "3.12.4\n3.12.5\n" {
+			t.Fatalf("releases: %q", got)
+		}
+		if got := uvPythonRoot(h); got != "3.12.5" {
+			t.Fatalf("python3.12 runs %q", got)
+		}
+		runs("/usr/local/bin/cowsay -t")
+		uvPythonBy(h, "tool install --managed-python --python 3.12 pycowsay")
+		uvPythonLogged(t, uvPythonApplyLogs(h, h.graph(uvPythonUv)), "keeping "+release("3.12.4")+": uv tool cowsay needs it")
+		if got := uvPythonReleases(h, dir); got != "3.12.4\n" || uvPythonPresent(h, uvPythonCmd) {
+			t.Fatalf("releases %q, or the command stays", got)
+		}
+		if got := h.sh("readlink " + minorLink); got != release("3.12.4")+"\n" {
+			t.Fatalf("the minor link: %q", got)
+		}
+		runs("/usr/local/bin/cowsay -t")
+		runs("/usr/local/bin/pycowsay")
+	})
+}
+
+// TestUvPythonDamagedRelease: a release the command runs that lost its
+// interpreter shows as a broken command, and the apply reinstalls it: the
+// pinned release, or the newest of the minor version for "3.12".
+func TestUvPythonDamagedRelease(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		h.apply(h.graph(uvPythonUv))
+		const python = "/opt/uv/python/cpython-3.12.%s-linux-x86_64-gnu/bin/python3.12"
+		interp := func(patch string) string { return strings.Replace(python, "%s", patch, 1) }
+		cfg := func(version string) *graph.Graph { return uvPythonEveryUser(h, uvPythonUv, version) }
+
+		if got := summary(h.apply(cfg("3.12.4"))); got != "uv_python.py:create" {
+			t.Fatalf("got %s", got)
+		}
+		h.sh("rm " + interp("4"))
+		uvPythonDrift(t, h.plan(cfg("3.12.4")), "uv_python.py", uvPythonCmd+" is broken")
+		uvPythonLogged(t, uvPythonApplyLogs(h, cfg("3.12.4")), "uv python install --reinstall 3.12.4: "+interp("4")+" is missing")
+		if got := uvPythonRoot(h); got != "3.12.4" {
+			t.Fatalf("python3.12 runs %q", got)
+		}
+
+		// "3.12" on uv's minor link: the newest release is reinstalled,
+		// and the other one is left as it is.
+		if got := summary(h.apply(cfg("3.12"))); got != "" {
+			t.Fatalf("unpinning: %s", got)
+		}
+		uvPythonBy(h, "python install 3.12.5")
+		uvPythonBy(h, "python install --force 3.12")
+		older := h.sh("stat -c '%i %Y' " + interp("4"))
+		h.sh("rm " + interp("5"))
+		uvPythonDrift(t, h.plan(cfg("3.12")), "uv_python.py", uvPythonCmd+" is broken")
+		uvPythonLogged(t, uvPythonApplyLogs(h, cfg("3.12")), "uv python install --reinstall 3.12.5: "+interp("5")+" is missing")
+		if got := uvPythonRoot(h); got != "3.12.5" {
+			t.Fatalf("python3.12 runs %q", got)
+		}
+		if got := h.sh("stat -c '%i %Y' " + interp("4")); got != older {
+			t.Fatalf("3.12.4 changed: %q, was %q", got, older)
+		}
+		h.apply(h.graph(uvPythonUv))
+		if uvPythonReleases(h, "/opt/uv/python") != "" || uvPythonPresent(h, uvPythonCmd) {
+			t.Fatal(h.sh("ls -la /opt/uv/python /usr/local/bin"))
+		}
+	})
+}
+
+// TestUvPythonErrors: what keeps a Python from being installed fails the
+// apply and leaves nothing.
+func TestUvPythonErrors(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		const py = `
+uv_python "py" {
+  version = "3.12.4"
+}`
+		// Without uv it reads absent, and the apply says what to do.
+		g := h.graph(py)
+		if got := summary(h.plan(g)); got != "uv_python.py:create" {
+			t.Fatalf("got %s", got)
+		}
+		if err := uvPythonApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "uv is not installed: install it first, with an apt_package or dnf_package in depends_on") {
+			t.Fatalf("err = %v", err)
+		}
+		// A uv too old: its message, and nothing installed.
+		h.fixture(`printf '#!/bin/sh\necho "uv 0.7.22 (x86_64-unknown-linux-gnu)"\n' > /usr/local/bin/uv && chmod 755 /usr/local/bin/uv`, "rm -f /usr/local/bin/uv")
+		if err := uvPythonApplyErr(h, h.graph(py)); err == nil || !strings.Contains(err.Error(), "uv 0.7.22 is too old: uv_python needs 0.8 or later") {
+			t.Fatalf("err = %v", err)
+		}
+		if uvPythonPresent(h, "/opt/uv/python") || uvPythonPresent(h, uvPythonCmd) {
+			t.Fatal("installed with an old uv")
+		}
+		h.sh("rm /usr/local/bin/uv")
+
+		// Two resources for one minor version and user fail the plan.
+		planFails(t, h, `
+uv_python "a" {
+  version = "3.12"
+}
+uv_python "b" {
+  version = "3.12.4"
+}`, []string{`uv_python.a and uv_python.b both manage uv_python "3.12": keep one`})
+
+		h.apply(h.graph(uvPythonUv))
+		cfg := func(user, version string) *graph.Graph {
+			attr := ""
+			if user != "" {
+				attr = `user = "` + user + `"`
+			}
+			return h.graph(uvPythonUv + `
+uv_python "py" {
+  ` + attr + `
+  version    = "` + version + `"
+  depends_on = [symlink.uv]
+}`)
+		}
+		// A command that is not uv's stays, and nothing is installed.
+		h.fixture(`printf '#!/bin/sh\necho mine\n' > `+uvPythonCmd+` && chmod 755 `+uvPythonCmd, "rm -f "+uvPythonCmd)
+		if err := uvPythonApplyErr(h, cfg("", "3.12.4")); err == nil || !strings.Contains(err.Error(), uvPythonCmd+" exists and is not uv's: remove it") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := h.sh("cat " + uvPythonCmd); got != "#!/bin/sh\necho mine\n" || uvPythonReleases(h, "/opt/uv/python") != "" {
+			t.Fatalf("the command: %q", got)
+		}
+		h.sh("rm " + uvPythonCmd)
+
+		// A release uv cannot find: its error, and nothing left.
+		if err := uvPythonApplyErr(h, cfg("", "3.12.99")); err == nil || !strings.Contains(err.Error(), "No download found") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := h.sh("ls -1 /opt/uv/python 2>/dev/null || true"); strings.Contains(got, "cpython") || uvPythonPresent(h, uvPythonCmd) {
+			t.Fatalf("left: %q", got)
+		}
+
+		// A user without a home, and no user.
+		h.fixture("useradd -r -M -d /home/tend-svc tend-svc", "userdel tend-svc")
+		if err := uvPythonApplyErr(h, cfg("tend-svc", "3.12.4")); err == nil || !strings.Contains(err.Error(), "home directory /home/tend-svc of tend-svc does not exist: create it first, with a directory resource in depends_on") {
+			t.Fatalf("err = %v", err)
+		}
+		if err := uvPythonApplyErr(h, cfg("tend-nobody", "3.12.4")); err == nil || !strings.Contains(err.Error(), "user tend-nobody does not exist") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+// TestUvPythonOldUv: uv 0.8.0, which makes no minor link and links the
+// command to the release.
+func TestUvPythonOldUv(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		uv := uvPythonUvOf("0.8.0", "a7d74ee5c5ff3069b9d88236a05f293cc4e2809bad872f3a88a384489ba3675e")
+		h.apply(h.graph(uv))
+		const link = "/opt/uv/python/cpython-3.12.4-linux-x86_64-gnu/bin/python3.12\n"
+		if got := summary(h.apply(uvPythonEveryUser(h, uv, "3.12.4"))); got != "uv_python.py:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("readlink " + uvPythonCmd); got != link || uvPythonPresent(h, "/opt/uv/python/cpython-3.12-linux-x86_64-gnu") {
+			t.Fatalf("link: %q", got)
+		}
+		h.sh("rm " + uvPythonCmd)
+		uvPythonDrift(t, h.plan(uvPythonEveryUser(h, uv, "3.12.4")), "uv_python.py", uvPythonCmd+" is missing")
+		h.apply(uvPythonEveryUser(h, uv, "3.12.4"))
+		if got := h.sh("readlink " + uvPythonCmd + "; " + uvPythonCmd + " -c 'import platform; print(platform.python_version())'"); got != link+"3.12.4\n" {
+			t.Fatalf("link: %q", got)
+		}
+		// A release that lost its interpreter is reinstalled.
+		h.sh("rm " + strings.TrimSpace(link))
+		uvPythonDrift(t, h.plan(uvPythonEveryUser(h, uv, "3.12.4")), "uv_python.py", uvPythonCmd+" is broken")
+		h.apply(uvPythonEveryUser(h, uv, "3.12.4"))
+		if got := uvPythonRoot(h); got != "3.12.4" {
+			t.Fatalf("python3.12 runs %q", got)
+		}
+		if got := summary(h.apply(uvPythonEveryUser(h, uv, "3.12"))); got != "" {
+			t.Fatalf("unpinning: %s", got)
+		}
+		if got := summary(h.apply(h.graph(uv))); got != "uv_python.py:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if uvPythonReleases(h, "/opt/uv/python") != "" || uvPythonPresent(h, uvPythonCmd) {
+			t.Fatal(h.sh("ls -la /opt/uv/python /usr/local/bin"))
+		}
+	})
+}
+
+// TestUvPythonPackagedUv: the distribution's uv, whose /etc/uv/uv.toml
+// prefers the system Python and downloads none unless asked: uv python
+// install is asked.
+func TestUvPythonPackagedUv(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		if h.os.ID != "fedora" && (strings.HasPrefix(h.os.VersionID, "8") || strings.HasPrefix(h.os.VersionID, "9")) {
+			t.Skip("EL8 and EL9 have no uv package")
+		}
+		uvPythonPrepare(h)
+		h.user("tester")
+		if h.os.ID != "fedora" {
+			h.fixture("rpm -q epel-release >/dev/null || { dnf install -y -q epel-release >/dev/null && touch /var/tmp/tend-uvpy-epel; }",
+				"if [ -e /var/tmp/tend-uvpy-epel ]; then dnf remove -y -q epel-release >/dev/null; rm -f /var/tmp/tend-uvpy-epel; fi")
+		}
+		h.fixture("rpm -q uv >/dev/null || { dnf install -y -q uv >/dev/null && touch /var/tmp/tend-uvpy-rpm; }",
+			"if [ -e /var/tmp/tend-uvpy-rpm ]; then dnf remove -y -q uv >/dev/null; rm -f /var/tmp/tend-uvpy-rpm; fi")
+		if !h.exists("/etc/uv/uv.toml") {
+			t.Fatal("the uv package has no /etc/uv/uv.toml")
+		}
+		g := h.graph(`
+uv_python "py" {
+  version = "3.12"
+}`)
+		if got := summary(h.apply(g)); got != "uv_python.py:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.as("tester", uvPythonCmd+" -c 'import sys; print(sys.version_info[:2], sys.base_prefix)'"); !strings.HasPrefix(got, "(3, 12) /opt/uv/python/cpython-3.12") {
+			t.Fatalf("tester runs %q", got)
+		}
+		// A release that lost its interpreter is reinstalled, which
+		// python-downloads = "manual" allows too.
+		h.sh("rm /opt/uv/python/cpython-3.12.*-linux-x86_64-gnu/bin/python3.12")
+		uvPythonDrift(t, h.plan(g), "uv_python.py", uvPythonCmd+" is broken")
+		h.apply(g)
+		if got := h.as("tester", uvPythonCmd+" -c 'import sys; print(sys.version_info[:2])'"); got != "(3, 12)\n" {
+			t.Fatalf("tester runs %q", got)
+		}
+		if got := summary(h.apply(h.graph(""))); got != "uv_python.py:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if uvPythonReleases(h, "/opt/uv/python") != "" || uvPythonPresent(h, uvPythonCmd) {
+			t.Fatal(h.sh("ls -la /opt/uv/python /usr/local/bin"))
+		}
+	})
+}

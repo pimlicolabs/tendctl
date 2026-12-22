@@ -2,6 +2,7 @@ package agent
 
 import (
 	"os"
+	"syscall"
 	"testing"
 )
 
@@ -9,6 +10,8 @@ func TestHostEnv(t *testing.T) {
 	t.Setenv("PATH", "/x")
 	t.Setenv("LC_ALL", "de_DE.UTF-8")
 	t.Setenv("LANGUAGE", "de")
+	old := syscall.Umask(0o027) // a hardened host's, through sudo
+	t.Cleanup(func() { syscall.Umask(old) })
 	hostEnv()
 	if got := os.Getenv("PATH"); got != "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" {
 		t.Errorf("PATH = %q", got)
@@ -18,5 +21,8 @@ func TestHostEnv(t *testing.T) {
 	}
 	if v, ok := os.LookupEnv("LANGUAGE"); ok {
 		t.Errorf("LANGUAGE = %q, want it unset", v)
+	}
+	if got := syscall.Umask(0o022); got != 0o022 {
+		t.Errorf("umask = %#o, want 022", got)
 	}
 }

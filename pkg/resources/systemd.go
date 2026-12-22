@@ -104,7 +104,7 @@ func (s *SystemdServiceSpec) systemctl(c *resource.Ctx, args ...string) (string,
 		Name: "systemctl",
 		Args: append([]string{"--user"}, args...),
 		Env:  []string{"XDG_RUNTIME_DIR=/run/user/" + u.Uid},
-		User: asUser(s.User),
+		User: s.User,
 	})
 }
 

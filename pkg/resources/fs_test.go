@@ -1132,11 +1132,12 @@ func ctimes(t *testing.T, dir string) []string {
 		if err != nil {
 			return err
 		}
-		fi, err := d.Info()
-		if err != nil {
+		// x/sys/unix names the change time Ctim on every system;
+		// syscall's Stat_t calls it Ctimespec on macOS.
+		var st unix.Stat_t
+		if err := unix.Lstat(p, &st); err != nil {
 			return err
 		}
-		st := fi.Sys().(*syscall.Stat_t)
 		out = append(out, fmt.Sprintf("%s %d.%09d %d:%d", p, st.Ctim.Sec, st.Ctim.Nsec, st.Uid, st.Gid))
 		return nil
 	})

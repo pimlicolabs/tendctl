@@ -799,6 +799,43 @@ exec "env" {
 	})
 }
 
+// TestExecCleanEnvironment: a command run as a user, root included, gets
+// exactly HOME, USER, LOGNAME, PATH and LC_ALL=C, then its own variables,
+// and starts in the user's home: nothing of what sudo or the session set
+// (SUDO_USER on droplets) reaches it.
+func TestExecCleanEnvironment(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tester")
+		h.fixture("true", "rm -f /tmp/tend-env-root /tmp/tend-env-tester")
+		g := h.graph(`
+exec "root" {
+  command = "{ pwd; env | grep -v -e '^PWD=' -e '^OLDPWD=' -e '^SHLVL=' -e '^_=' | sort; } > /tmp/tend-env-root"
+  creates = "/tmp/tend-env-root"
+  undo    = "rm -f /tmp/tend-env-root"
+  env     = { TEND_X = "1" }
+}
+
+exec "tester" {
+  command = "{ pwd; env | grep -v -e '^PWD=' -e '^OLDPWD=' -e '^SHLVL=' -e '^_=' | sort; } > /tmp/tend-env-tester"
+  creates = "/tmp/tend-env-tester"
+  undo    = "rm -f /tmp/tend-env-tester"
+  user    = "tester"
+}`)
+		h.apply(g)
+		const path = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+		if got, want := h.sh("cat /tmp/tend-env-root"), "/root\nHOME=/root\nLC_ALL=C\nLOGNAME=root\n"+path+"TEND_X=1\nUSER=root\n"; got != want {
+			t.Fatalf("root's environment: %q, want %q", got, want)
+		}
+		if got, want := h.sh("cat /tmp/tend-env-tester"), "/home/tester\nHOME=/home/tester\nLC_ALL=C\nLOGNAME=tester\n"+path+"USER=tester\n"; got != want {
+			t.Fatalf("tester's environment: %q, want %q", got, want)
+		}
+		h.apply(h.graph(""))
+		if h.exists("/tmp/tend-env-root") || h.exists("/tmp/tend-env-tester") {
+			t.Fatal("undo did not run")
+		}
+	})
+}
+
 func TestExecGuardFailingAfterRunIsAnError(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		g := h.graph(`

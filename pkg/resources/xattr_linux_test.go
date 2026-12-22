@@ -2,10 +2,13 @@ package resources
 
 import (
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // acl encodes a POSIX ACL as the kernel takes it in system.posix_acl_*:
@@ -80,4 +83,102 @@ func TestEditFileKeepsACLsUnderADefaultACL(t *testing.T) {
 			}
 		}
 	}
+}
+
+// labelAs makes copyLinkLabel copy the attribute name for one test: unit
+// tests cannot set security.selinux, and links take no user attributes,
+// so the copy itself is checked between regular files.
+func labelAs(t *testing.T, name string) {
+	old := labelXattr
+	labelXattr = name
+	t.Cleanup(func() { labelXattr = old })
+}
+
+func TestCopyLinkLabel(t *testing.T) {
+	const attr = "user.tend-test-label"
+	labelAs(t, attr)
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "dst")
+	if err := os.WriteFile(dst, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	label := func(path string) string {
+		t.Helper()
+		v, err := xattrBuf(func(b []byte) (int, error) { return unix.Lgetxattr(path, attr, b) })
+		if errors.Is(err, unix.ENODATA) {
+			return ""
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(v)
+	}
+
+	t.Run("a missing source copies nothing", func(t *testing.T) {
+		if err := copyLinkLabel(filepath.Join(dir, "missing"), dst); err != nil {
+			t.Fatal(err)
+		}
+		if got := label(dst); got != "" {
+			t.Fatalf("label %q", got)
+		}
+	})
+
+	t.Run("a source without a label copies nothing", func(t *testing.T) {
+		src := filepath.Join(dir, "plain")
+		if err := os.WriteFile(src, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := copyLinkLabel(src, dst); err != nil {
+			t.Fatal(err)
+		}
+		if got := label(dst); got != "" {
+			t.Fatalf("label %q", got)
+		}
+	})
+
+	t.Run("a link without a label copies nothing", func(t *testing.T) {
+		src := filepath.Join(dir, "link")
+		if err := os.Symlink("plain", src); err != nil {
+			t.Fatal(err)
+		}
+		if err := copyLinkLabel(src, dst); err != nil {
+			t.Fatal(err)
+		}
+		if got := label(dst); got != "" {
+			t.Fatalf("label %q", got)
+		}
+	})
+
+	// labelled makes a file labelled locale_t, or skips the test where the
+	// filesystem takes no user attributes.
+	labelled := func(t *testing.T) string {
+		t.Helper()
+		src := filepath.Join(dir, "labelled")
+		if err := os.WriteFile(src, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Lsetxattr(src, attr, []byte("system_u:object_r:locale_t:s0"), 0); err != nil {
+			if unsupported(err) {
+				t.Skipf("no user attributes here: %v", err)
+			}
+			t.Fatal(err)
+		}
+		return src
+	}
+
+	t.Run("a label is copied", func(t *testing.T) {
+		if err := copyLinkLabel(labelled(t), dst); err != nil {
+			t.Fatal(err)
+		}
+		if got := label(dst); got != "system_u:object_r:locale_t:s0" {
+			t.Fatalf("label %q", got)
+		}
+	})
+
+	t.Run("a failed set is an error", func(t *testing.T) {
+		err := copyLinkLabel(labelled(t), filepath.Join(dir, "missing"))
+		if err == nil || err.Error() != "set the SELinux label of "+filepath.Join(dir, "missing")+": no such file or directory" {
+			t.Fatalf("err = %v", err)
+		}
+	})
 }

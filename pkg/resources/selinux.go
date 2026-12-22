@@ -132,3 +132,51 @@ func contextType(context string) (string, error) {
 	}
 	return fields[2], nil
 }
+
+// labelNew gives paths a tool moved in the label policy assigns them, as
+// a tool that builds elsewhere keeps the build directory's label, which
+// services may not run: one restorecon over all of them when SELinux is
+// enabled (enforcing or permissive: <selinuxFS>/enforce exists), nothing
+// otherwise. Paths go to restorecon NUL-separated on stdin, so any byte in
+// a name passes; -i skips paths that are gone. Its error is Run's.
+func labelNew(c *resource.Ctx, paths ...string) error {
+	return restoreLabels(c, paths, "-i")
+}
+
+// labelTree is labelNew for trees: each path and everything under it,
+// links not followed, as gem moves in extensions it built elsewhere.
+func labelTree(c *resource.Ctx, paths ...string) error {
+	return restoreLabels(c, paths, "-R", "-i")
+}
+
+// restoreLabels runs restorecon with args over paths when SELinux is
+// enabled.
+func restoreLabels(c *resource.Ctx, paths []string, args ...string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	_, err := os.Stat(filepath.Join(selinuxFS, "enforce"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = runRestorecon(c, paths, args...)
+	return err
+}
+
+// runRestorecon runs restorecon with args over paths and returns its
+// output; no paths gives "". The paths go on standard input,
+// NUL-separated: restorecon expands globs in them, so they are escaped.
+func runRestorecon(c *resource.Ctx, paths []string, args ...string) (string, error) {
+	if len(paths) == 0 {
+		return "", nil
+	}
+	var in strings.Builder
+	for _, p := range paths {
+		in.WriteString(globEscape(p, ""))
+		in.WriteByte(0)
+	}
+	return c.Run(resource.Command{Name: "restorecon", Args: append(args, "-0", "-f", "-"), Stdin: in.String()})
+}
