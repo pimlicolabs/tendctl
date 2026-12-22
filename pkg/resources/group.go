@@ -81,11 +81,17 @@ func (groupImpl) Desired(c *resource.Ctx, s *GroupSpec) (groupObserved, error) {
 }
 
 func (groupImpl) Create(c *resource.Ctx, s *GroupSpec, existing *groupObserved) (struct{}, error) {
+	// What a removal of the user of the group's name left undone: groupadd
+	// alone would give the group another gid than its files have.
+	made, err := putGroupBack(c, s.Name, s.GID)
+	if err != nil || made {
+		return struct{}{}, err
+	}
 	if existing != nil {
 		return struct{}{}, groupImpl{}.Update(c, s, *existing, struct{}{})
 	}
 	// A failed groupadd creates nothing.
-	_, err := c.Exec("groupadd", groupaddArgs(s)...)
+	_, err = c.Exec("groupadd", groupaddArgs(s)...)
 	return struct{}{}, err
 }
 

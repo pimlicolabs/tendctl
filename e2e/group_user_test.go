@@ -90,6 +90,107 @@ user "app" {
 	})
 }
 
+// TestUserRemovalFinishesItsGroup: when groupadd fails to put back the group
+// userdel deleted with the user, the next apply does, with its gid and its
+// gshadow entry, whether it removes the user, makes it again, or first makes
+// the group for a group resource.
+func TestUserRemovalFinishesItsGroup(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture(`cat > /usr/local/sbin/groupadd <<'EOF'
+#!/bin/sh
+if rm /run/tend-groupadd-fail 2>/dev/null; then
+	echo "groupadd: cannot lock /etc/group; try again later." >&2
+	exit 10
+fi
+exec /usr/sbin/groupadd "$@"
+EOF
+chmod 755 /usr/local/sbin/groupadd
+/usr/sbin/groupadd -g 4781 tend-back
+echo `+quote("tend-back:"+uaH0)+` | chgpasswd -e`,
+			"rm -f /usr/local/sbin/groupadd /run/tend-groupadd-fail; groupdel tend-back")
+		entries := func() string { return h.sh("grep -h '^tend-back:' /etc/group /etc/gshadow || true") }
+		before := entries()
+		user := h.graph(`user "u" { name = "tend-back" }`)
+		// half removes the user and leaves the group deleted.
+		half := func(g *graph.Graph) {
+			t.Helper()
+			h.sh("touch /run/tend-groupadd-fail")
+			if err := groupApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "userdel deleted the group tend-back (gid 4781) with the user, and putting it back failed") {
+				t.Fatalf("removal: %v", err)
+			}
+			uaGone(h, "passwd", "tend-back")
+			groupAbsent(h, "tend-back")
+		}
+
+		h.apply(user)
+		half(h.graph(""))
+		if got := summary(h.apply(h.graph(""))); got != "user.u:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := entries(); got != before {
+			t.Fatalf("the group before %q, after %q", before, got)
+		}
+
+		// The user comes back instead.
+		h.apply(user)
+		half(h.graph(""))
+		if got := summary(h.apply(user)); got != "user.u:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uaPasswd(h, "tend-back", "4"); got != "4781" {
+			t.Fatalf("primary gid %s", got)
+		}
+		if got := entries(); got != before {
+			t.Fatalf("the group before %q, after %q", before, got)
+		}
+		h.apply(h.graph(""))
+		if got := entries(); got != before {
+			t.Fatalf("the group before %q, after %q", before, got)
+		}
+
+		// A group resource keeps it, and takes it over with the same gid. Its
+		// removal together with the user's leaves neither.
+		grp := `group "g" { name = "tend-back" }
+`
+		both := h.graph(grp + `user "u" { name = group.g.name }`)
+		h.apply(both)
+		half(h.graph(grp))
+		h.apply(h.graph(grp))
+		if got := entries(); got != before {
+			t.Fatalf("the group before %q, after %q", before, got)
+		}
+
+		// The group resource makes it again before the user's removal, or its
+		// Create, gets to: when the user got another name, and when it comes
+		// back.
+		h.apply(both)
+		renamed := h.graph(grp + `user "u" { name = "tend-back-new" }`)
+		half(renamed)
+		if got := summary(h.apply(renamed)); got != "group.g:create user.u:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := entries(); got != before {
+			t.Fatalf("the group before %q, after %q", before, got)
+		}
+		h.apply(both)
+		half(h.graph(grp))
+		if got := summary(h.apply(both)); got != "group.g:create user.u:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := entries(); got != before {
+			t.Fatalf("the group before %q, after %q", before, got)
+		}
+
+		half(h.graph(grp))
+		h.apply(h.graph(removed("group.g", "delete")))
+		groupAbsent(h, "tend-back")
+		if left := strings.TrimSpace(h.sh("ls /var/lib/tend/data 2>/dev/null | grep tend-back || true")); left != "" {
+			t.Fatalf("records left: %s", left)
+		}
+		h.sh("/usr/sbin/groupadd -g 4781 tend-back") // for the fixture's undo
+	})
+}
+
 // TestGroupForgottenWithItsUser: the group useradd made with a user, which a
 // group resource took over, is forgotten in the apply that deletes the user.
 // userdel would delete it: it stays, as forgetting it says.
