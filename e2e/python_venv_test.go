@@ -846,3 +846,139 @@ python_venv "app" {
 		}
 	})
 }
+
+// An attribute the lifecycle ignores keeps what was done to it by hand
+// when the environment is rebuilt or changed for another one.
+func TestPythonVenvIgnored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tester")
+		pvPython(h)
+		const venv = "/opt/tend-ignored"
+		cfg := func(ignore string, systemSite bool) *graph.Graph {
+			return h.graph(fmt.Sprintf(`
+python_venv "app" {
+  path                 = "%s"
+  user                 = "tester"
+  system_site_packages = %v
+
+  lifecycle {
+    ignore_changes = ["%s"]
+  }
+}`, venv, systemSite, ignore))
+		}
+		ignored := func(g *graph.Graph) {
+			t.Helper()
+			if p := h.plan(g); !p.Empty() || p.HasDrift() {
+				t.Fatalf("not ignored: %s %+v", summary(p), p.Drift)
+			}
+		}
+		version := pvVersion(h, "python3")
+		// As after an upgrade of the host's Python.
+		otherPython := "sed -i 's/^version = .*/version = 3.1.0/' " + venv + "/pyvenv.cfg"
+		rebuilt := func(want bool) {
+			t.Helper()
+			if pvHasMarker(h, venv) == want {
+				t.Fatalf("rebuilt: %v, want %v", !want, want)
+			}
+		}
+
+		// system_site_packages set by hand, then a rebuild.
+		h.apply(cfg("system_site_packages", false))
+		h.sh("sed -i 's/^include-system-site-packages = false$/include-system-site-packages = true/' " + venv + "/pyvenv.cfg")
+		ignored(cfg("system_site_packages", false))
+		pvMarker(h, venv, "tester")
+		h.sh(otherPython)
+		if got := summary(h.apply(cfg("system_site_packages", false))); got != "python_venv.app:update" {
+			t.Fatalf("got %s", got)
+		}
+		rebuilt(true)
+		if got := pvSystemSite(h, venv); got != "True" {
+			t.Fatalf("system site-packages seen after the rebuild: %s", got)
+		}
+		// Changed in the config, it is set.
+		h.apply(cfg("python", true))
+		h.apply(cfg("python", false))
+		if got := pvSystemSite(h, venv); got != "False" {
+			t.Fatalf("system site-packages seen: %s", got)
+		}
+
+		// Another Python by hand, then system_site_packages: no rebuild.
+		pvMarker(h, venv, "tester")
+		h.sh(otherPython)
+		ignored(cfg("python", false))
+		h.apply(cfg("python", true))
+		rebuilt(false)
+		if got := h.sh("grep -E '^(version|include)' " + venv + "/pyvenv.cfg | sort"); got != "include-system-site-packages = true\nversion = 3.1.0\n" {
+			t.Fatalf("pyvenv.cfg: %q", got)
+		}
+
+		// Files given to root by hand stay root's while another attribute
+		// is set in place; a rebuild still works, and makes them anew.
+		h.sh("sed -i 's/^version = .*/version = " + version + ".0/' " + venv + "/pyvenv.cfg")
+		h.apply(cfg("owners", true))
+		h.sh("chown root " + venv + " " + venv + "/lib")
+		ignored(cfg("owners", true))
+		h.apply(cfg("owners", false))
+		if got := h.sh("stat -c %U " + venv + " " + venv + "/lib " + venv + "/bin"); got != "root\nroot\ntester\n" {
+			t.Fatalf("owners: %q", got)
+		}
+		h.sh(otherPython)
+		h.apply(cfg("owners", false))
+		rebuilt(true)
+		if got := pvNotOwnedBy(h, venv, "tester"); got != "" {
+			t.Fatalf("not tester's: %s", got)
+		}
+	})
+}
+
+// TestPythonVenvIgnoredOwners: with owners ignored, a rebuild throws away
+// files its user may not have, takes over only the directories it builds in
+// or keeps, and leaves what another resource manages in one as it is.
+func TestPythonVenvIgnoredOwners(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tester")
+		pvPython(h)
+		const venv = "/opt/tend-ignored-owners"
+		const secret = "/opt/tend-ignored-owners.secret"
+		app := `
+python_venv "app" {
+  path = "` + venv + `"
+  user = "tester"
+
+  lifecycle {
+    ignore_changes = ["owners"]
+  }
+}`
+		h.apply(h.graph(app))
+		h.sh("mkdir " + venv + "/etc")
+		g := h.graph(app + `
+file "conf" {
+  path       = "` + venv + `/etc/app.conf"
+  content    = "kept"
+  mode       = "0600"
+  depends_on = [python_venv.app]
+}`)
+		h.apply(g)
+		h.fixture("umask 077; echo secret > "+secret, "rm -f "+secret)
+		h.sh("umask 077; echo secret > " + venv + "/root.conf; ln " + secret + " " + venv + "/linked")
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("not ignored: %s %+v", summary(p), p.Drift)
+		}
+
+		// As after an upgrade of the host's Python.
+		h.sh("sed -i 's/^version = .*/version = 3.1.0/' " + venv + "/pyvenv.cfg")
+		if got := summary(h.apply(g)); got != "python_venv.app:update" {
+			t.Fatalf("got %s", got)
+		}
+		if h.exists(venv+"/root.conf") || h.exists(venv+"/linked") {
+			t.Fatal("not rebuilt")
+		}
+		if got := h.sh("stat -c '%U %n' " + venv + " " + venv + "/etc " + venv + "/bin " + venv + "/etc/app.conf " + secret); got != "tester "+venv+"\ntester "+venv+"/etc\ntester "+venv+"/bin\nroot "+venv+"/etc/app.conf\nroot "+secret+"\n" {
+			t.Fatalf("owners: %s", got)
+		}
+		if got := h.sh("cat " + venv + "/etc/app.conf"); got != "kept" {
+			t.Fatalf("app.conf: %q", got)
+		}
+		h.apply(h.graph(""))
+	})
+}

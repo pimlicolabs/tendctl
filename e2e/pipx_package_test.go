@@ -1320,3 +1320,136 @@ pipx_package "d" {
 		}
 	})
 }
+
+// An attribute the lifecycle ignores keeps what was done to it by hand
+// when a reinstall, or an inject, is for another one.
+func TestPipxPackageIgnored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pipxTool(h)
+		h.user("tester")
+		pipxWheels(h)
+		cfg := func(name, ignore, attrs string) *graph.Graph {
+			return h.graph(`
+pipx_package "t" {
+  name = "` + name + `"
+  user = "tester"
+  ` + attrs + `
+
+  lifecycle {
+    ignore_changes = ["` + ignore + `"]
+  }
+}`)
+		}
+		// byHand applies before, runs a command, whose change the plan
+		// ignores, then applies after, an update.
+		byHand := func(before *graph.Graph, cmd string, after *graph.Graph) {
+			t.Helper()
+			h.apply(before)
+			h.sh(cmd)
+			if p := h.plan(before); !p.Empty() || p.HasDrift() {
+				t.Fatalf("not ignored: %s %+v", summary(p), p.Drift)
+			}
+			if got := summary(h.apply(after)); got != "pipx_package.t:update" {
+				t.Fatalf("got %s", got)
+			}
+		}
+		recorded := func(venv, want string, deps bool) {
+			t.Helper()
+			if got := pipxRecorded(h, venv); got != want || pipxIncludesDeps(h, venv) != deps {
+				t.Fatalf("recorded: %q, include_deps %v; want %q, %v", got, pipxIncludesDeps(h, venv), want, deps)
+			}
+		}
+		cow := pipxVenvOf(h, "/home/tester", "pycowsay")
+		dep := pipxVenvOf(h, "/home/tester", "tend-pipx-dep")
+		test := pipxVenvOf(h, "/home/tester", "tend-pipx-test")
+
+		// The version: include_deps reinstalls at the one by hand, and
+		// injecting leaves it. Changed in the config, it is installed.
+		byHand(cfg("pycowsay", "version", `version = "0.0.0.1"`),
+			pipxBy(h, "tester", "install --force pycowsay==0.0.0.2"),
+			cfg("pycowsay", "version", `version = "0.0.0.1"`+"\n  include_deps = true"))
+		recorded(cow, "pycowsay==0.0.0.2 0.0.0.2", true)
+		h.apply(cfg("pycowsay", "version", `version = "0.0.0.1"`+"\n  include_deps = true\n  "+`inject = ["six"]`))
+		recorded(cow, "pycowsay==0.0.0.2 0.0.0.2 six", true)
+		h.apply(cfg("pycowsay", "version", `version = "0.0.0.1.0"`+"\n  "+`inject = ["six"]`))
+		recorded(cow, "pycowsay==0.0.0.1.0 0.0.0.1 six", false)
+
+		// What is injected: a new version keeps it.
+		byHand(cfg("pycowsay", "inject", `version = "0.0.0.1"`+"\n  "+`inject = ["six"]`),
+			pipxBy(h, "tester", "inject pycowsay typing-extensions"),
+			cfg("pycowsay", "inject", `version = "0.0.0.2"`+"\n  "+`inject = ["six"]`))
+		recorded(cow, "pycowsay==0.0.0.2 0.0.0.2 six typing-extensions", false)
+
+		// A script a person put at the command: a new version leaves it.
+		byHand(cfg("pycowsay", "problems", `version = "0.0.0.2"`+"\n  "+`inject = ["six", "typing-extensions"]`),
+			`rm /home/tester/.local/bin/pycowsay && printf '#!/bin/sh\necho mine\n' > /home/tester/.local/bin/pycowsay`,
+			cfg("pycowsay", "problems", `version = "0.0.0.1"`+"\n  "+`inject = ["six", "typing-extensions"]`))
+		recorded(cow, "pycowsay==0.0.0.1 0.0.0.1 six typing-extensions", false)
+		if got := h.sh("cat /home/tester/.local/bin/pycowsay"); !strings.Contains(got, "echo mine") {
+			t.Fatalf("the script: %q", got)
+		}
+		h.sh("rm /home/tester/.local/bin/pycowsay")
+		h.apply(h.graph(""))
+
+		// The source: another wheel, and the version it holds.
+		one, two := pipxWheelPath("tend-pipx-test", "1.0"), pipxWheelPath("tend-pipx-test", "2.0")
+		byHand(cfg("tend-pipx-test", "source", `source = "`+one+`"`),
+			pipxBy(h, "tester", "install --force "+two),
+			cfg("tend-pipx-test", "source", `source = "`+one+`"`+"\n  include_deps = true"))
+		recorded(test, two+" 2.0", true)
+		h.apply(h.graph(""))
+
+		// Its dependencies' commands: another source keeps them linked.
+		wheel := pipxWheelPath("tend-pipx-dep", "1.0")
+		other := "/var/tmp/tend-pipx-other"
+		h.fixture("mkdir -p "+other+" && cp "+wheel+" "+other+"/ && chmod -R a+rX "+other, "rm -rf "+other)
+		moved := strings.Replace(wheel, pipxWheelDir, other, 1)
+		byHand(cfg("tend-pipx-dep", "include_deps", `source = "`+wheel+`"`),
+			pipxBy(h, "tester", "install --force --include-deps "+wheel),
+			cfg("tend-pipx-dep", "include_deps", `source = "`+moved+`"`))
+		recorded(dep, moved+" 1.0", true)
+		if got := h.sh("readlink /home/tester/.local/bin/pycowsay"); got != dep+"/bin/pycowsay\n" {
+			t.Fatalf("dependency's command: %q", got)
+		}
+	})
+}
+
+// An ignored python keeps the one the application was put on by hand when
+// a new version reinstalls it.
+func TestPipxPackageIgnoredPython(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		pipxTool(h)
+		h.user("tester")
+		other, spec := "python3.12", "python3"
+		switch {
+		case pipxEL(h, "8", "9"):
+			other, spec = "python3.11", "python3.12"
+		case pipxEL(h, "10"):
+			other = "python3.14"
+		}
+		// Undone: TestUvToolEveryUser needs a host without python3.11.
+		h.fixture("dnf install -y -q "+other+" >/dev/null", "dnf remove -y -q "+other+" >/dev/null")
+		cfg := func(version string) *graph.Graph {
+			return pipxCow(h, `user = "tester"
+  python  = "`+spec+`"
+  version = "`+version+`"
+  lifecycle {
+    ignore_changes = ["python"]
+  }`)
+		}
+		h.apply(cfg("0.0.0.1"))
+		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
+		h.sh(pipxBy(h, "tester", "reinstall --python "+other+" pycowsay"))
+		want := pipxBuilt(h, venv)
+		if "python"+want != other {
+			t.Fatalf("fixture built for %s, not %s", want, other)
+		}
+		if p := h.plan(cfg("0.0.0.1")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("not ignored: %s %+v", summary(p), p.Drift)
+		}
+		h.apply(cfg("0.0.0.2"))
+		if got := pipxRecorded(h, venv); got != "pycowsay==0.0.0.2 0.0.0.2" || pipxBuilt(h, venv) != want {
+			t.Fatalf("recorded: %q, built for %s, want %s", got, pipxBuilt(h, venv), want)
+		}
+	})
+}

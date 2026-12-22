@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -309,6 +310,32 @@ func TestPipCommands(t *testing.T) {
 	} {
 		if got := reinstallRequirement(&c.s, c.installed); got != c.want {
 			t.Errorf("reinstallRequirement(%+v, %s) = %q, want %q", c.s, c.installed, got, c.want)
+		}
+	}
+}
+
+// What is as the spec wants it in current but not in the venv is ignored:
+// it stays as it is there.
+func TestPipKeep(t *testing.T) {
+	s := PipPackageSpec{Name: "urllib3", Version: "2.2.2", Extras: []string{"socks"}, Source: "/w/urllib3.whl"}
+	with := func(version, source string, extras ...string) PipPackageSpec {
+		return PipPackageSpec{Name: "urllib3", Version: version, Source: source, Extras: extras}
+	}
+	byHand := pipState{dist: pipDist{Version: "2.2.3"}, exists: true}
+	met := pipState{dist: pipDist{Version: "2.2.2+local"}, exists: true, extrasMet: true}
+	for _, c := range []struct {
+		what    string
+		st      pipState
+		current pipObserved
+		want    PipPackageSpec
+	}{
+		{"nothing ignored", byHand, pipObserved{Version: "2.2.3"}, s},
+		{"version ignored", byHand, pipObserved{Version: "2.2.2"}, with("2.2.3", "", "socks")},
+		{"extras ignored", byHand, pipObserved{Version: "2.2.3", Extras: s.Extras}, with("2.2.2", "/w/urllib3.whl")},
+		{"converged", met, pipObserved{Version: "2.2.2", Extras: s.Extras}, s},
+	} {
+		if got := c.st.keep(&s, c.current); !reflect.DeepEqual(*got, c.want) {
+			t.Errorf("%s: %+v, want %+v", c.what, *got, c.want)
 		}
 	}
 }

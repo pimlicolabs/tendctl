@@ -691,9 +691,9 @@ func pipxOtherPackage(c *resource.Ctx, sc scope, pipx, name, target, out string)
 
 // pipxInstall installs the application s names as rec records it, on
 // python (pipx's default when ""), then injects each package rec records
-// that it does not depend on already, then checks it. Callers remove what
-// a failure leaves.
-func pipxInstall(c *resource.Ctx, sc scope, pipx string, s *PipxPackageSpec, rec pipxMetadata, python string) error {
+// that it does not depend on already, then checks it (pipxCheck). Callers
+// remove what a failure leaves.
+func pipxInstall(c *resource.Ctx, sc scope, pipx string, s *PipxPackageSpec, rec pipxMetadata, python string, ignored []string) error {
 	steps := pipxSteps(s.Name, python, rec)
 	if err := pipxPut(c, sc, pipx, s.Name, steps[0].Hold, steps[0].Args); err != nil {
 		return pipxKeptError(err, s, rec.MainPackage)
@@ -710,7 +710,7 @@ func pipxInstall(c *resource.Ctx, sc scope, pipx string, s *PipxPackageSpec, rec
 			return pipxKeptInjectError(err, inject.Package, rec.InjectedPackages[inject.Package])
 		}
 	}
-	return pipxCheck(c, sc, s, steps[0].Args[len(steps[0].Args)-1])
+	return pipxCheck(c, sc, s, steps[0].Args[len(steps[0].Args)-1], ignored)
 }
 
 // pipxKeptError adds to err, from installing the application s names as mp
@@ -800,9 +800,11 @@ func pipxLacking(inject, there []string) []string {
 // pipxCheck checks the application s names after pipx changed it: there,
 // at s's version when set, with its commands linked and what s injects.
 // target is what pipx installed it from, which pipx's record can have
-// given, credentials and all.
-func pipxCheck(c *resource.Ctx, sc scope, s *PipxPackageSpec, target string) error {
+// given, credentials and all. ignored are problems it had before that the
+// lifecycle ignores.
+func pipxCheck(c *resource.Ctx, sc scope, s *PipxPackageSpec, target string, ignored []string) error {
 	o, ok, err := pipxImpl{}.Read(c, s)
+	o.Problems = slices.DeleteFunc(o.Problems, func(p string) bool { return slices.Contains(ignored, p) })
 	switch {
 	case err != nil:
 		return err
@@ -855,7 +857,7 @@ func (impl pipxImpl) Create(c *resource.Ctx, s *PipxPackageSpec, existing *pipxO
 	if err != nil {
 		return struct{}{}, err
 	}
-	if err := pipxInstall(c, sc, pipx, s, pipxInstallRecord(s, nil), s.Python); err != nil {
+	if err := pipxInstall(c, sc, pipx, s, pipxInstallRecord(s, nil), s.Python, nil); err != nil {
 		// A failed create leaves nothing (conventions 3.11).
 		pipxRemove(c, sc, pipx, s.Name)
 		return struct{}{}, err
@@ -888,22 +890,60 @@ func (impl pipxImpl) Update(c *resource.Ctx, s *PipxPackageSpec, current pipxObs
 	if err != nil {
 		return err
 	}
+	e, _, err := findPipxEnv(c, sc, s.Name)
+	if err != nil {
+		return err
+	}
+	keep := pipxKeep(s, current, want, e)
+	var ignored []string
+	if len(current.Problems) == 0 {
+		ignored = e.Problems
+	}
 	if injectOnly {
 		if _, err := pipxRun(c, sc, pipx, append([]string{"inject", s.Name}, missing...)...); err != nil {
 			return err
 		}
-		return pipxCheck(c, sc, s, pipxTarget(s))
-	}
-	e, _, err := findPipxEnv(c, sc, s.Name)
-	if err != nil {
-		return err
+		return pipxCheck(c, sc, keep, pipxTarget(keep), ignored)
 	}
 	var now *pipxMetadata
 	if e.HasMeta {
 		now = &e.Meta
 	}
-	rec, python := pipxInstallRecord(s, now), cmp.Or(s.Python, e.Interpreter)
-	return pipxReplace(c, sc, s.Name, now, func() error { return pipxInstall(c, sc, pipx, s, rec, python) })
+	// The spec's Python when an ignored one no longer runs.
+	rec, python := pipxInstallRecord(keep, now), cmp.Or(keep.Python, e.Interpreter, s.Python)
+	return pipxReplace(c, sc, s.Name, now, func() error { return pipxInstall(c, sc, pipx, keep, rec, python, ignored) })
+}
+
+// pipxKeep is s with what current has as s wants it, but e, what is there,
+// has not, set as e has it: the lifecycle ignores such an attribute, and
+// converging another leaves it as it is. Version, source and Python are
+// left out, as pipxInstallRecord then keeps what pipx recorded; but a
+// source that is no release on the index is named, as a new version would
+// replace it. Without a record, only the Python is known.
+func pipxKeep(s *PipxPackageSpec, current, want pipxObserved, e pipxEnv) *PipxPackageSpec {
+	k, live := *s, observePipx(s, e)
+	if current.Python == want.Python && live.Python != want.Python {
+		k.Python = ""
+	}
+	if !e.HasMeta {
+		return &k
+	}
+	if current.Version == want.Version && live.Version != want.Version {
+		k.Version = ""
+	}
+	if current.Source == want.Source && live.Source != want.Source {
+		k.Source = ""
+		if source := e.Meta.MainPackage.PackageOrURL; !pipxFromIndex(source) {
+			k.Source = source
+		}
+	}
+	if current.IncludeDeps == want.IncludeDeps {
+		k.IncludeDeps = live.IncludeDeps
+	}
+	if slices.Equal(current.Inject, want.Inject) {
+		k.Inject = live.Inject
+	}
+	return &k
 }
 
 // pipxInjectOnly returns the packages to inject when injecting them is all

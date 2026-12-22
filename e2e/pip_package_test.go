@@ -955,6 +955,73 @@ pip_package "dateutil" {
 	})
 }
 
+// TestPipPackagesAfterRebuild: a venv rebuilt empty in the apply gets each
+// package back as the config has it, though the rebuild brings a pip of its
+// own, and a package installed first brings another in as a dependency, at
+// its newest version and without its extras.
+func TestPipPackagesAfterRebuild(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) { pipPackagesAfterRebuild(h, "/opt/tend-pip-rebuilt", "pip") })
+}
+
+func TestPipPackagesUvAfterRebuild(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pipUv(h, "/opt/tend-pip-rebuilt-tools", "/opt/tend-pip-rebuilt-unused")
+		pipPackagesAfterRebuild(h, "/opt/tend-pip-uvrebuilt", "uv")
+	})
+}
+
+func pipPackagesAfterRebuild(h *host, venv, installer string) {
+	t := h.t
+	t.Helper()
+	py := pipPython(h)
+	h.fixture("true", "rm -rf "+venv)
+	cfg := func(marker string) *graph.Graph {
+		return h.graph(`
+file "marker" {
+  path    = "` + venv + `.marker"
+  content = "` + marker + `"
+}
+exec "venv" {
+  command  = "rm -rf ` + venv + ` && ` + py + ` -m venv ` + venv + `"
+  creates  = "` + venv + `/pyvenv.cfg"
+  undo     = "rm -rf ` + venv + `"
+  triggers = [file.marker]
+}
+pip_package "pip" {
+  venv      = "` + venv + `"
+  name      = "pip"
+  version   = "25.2"
+  installer = "` + installer + `"
+  triggers  = [exec.venv]
+}
+pip_package "requests" {
+  venv       = "` + venv + `"
+  name       = "requests"
+  version    = "2.32.3"
+  installer  = "` + installer + `"
+  triggers   = [exec.venv]
+  depends_on = [pip_package.pip]
+}
+pip_package "urllib3" {
+  venv       = "` + venv + `"
+  name       = "urllib3"
+  version    = "2.2.2"
+  extras     = ["socks"]
+  installer  = "` + installer + `"
+  triggers   = [exec.venv]
+  depends_on = [pip_package.requests]
+}`)
+	}
+	want := map[string]string{"pip": "25.2", "requests": "2.32.3", "urllib3": "2.2.2", "PySocks": "1.7.1"}
+	h.apply(cfg("v1"))
+	pipHas(h, venv, want)
+	if got := summary(h.apply(cfg("v2"))); got != "file.marker:update exec.venv:trigger pip_package.pip:trigger pip_package.requests:trigger pip_package.urllib3:trigger" {
+		t.Fatalf("got %s", got)
+	}
+	pipHas(h, venv, want)
+	h.apply(h.graph(""))
+}
+
 // TestPipPackageHostPythonUpgraded: a release upgrade moves the host's
 // Python to another minor version under the same name, and the venv's
 // bin/python then runs it, which imports none of the venv's packages, pip
@@ -1059,4 +1126,81 @@ pip_package "urllib3" {
 			t.Fatalf("logs %q, want %q", logs, want)
 		}
 	})
+}
+
+// An attribute the lifecycle ignores keeps what was done to it by hand
+// when an update, or a trigger, installs the package for another one.
+func TestPipPackageIgnored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) { pipIgnored(h, "/opt/tend-pip-ignored", "pip") })
+}
+
+func TestPipPackageUvIgnored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pipUv(h, "/opt/tend-pip-ignored-tools", "/opt/tend-pip-uvignored")
+		pipIgnored(h, "/opt/tend-pip-uvignored", "uv")
+	})
+}
+
+func pipIgnored(h *host, venv, installer string) {
+	t := h.t
+	t.Helper()
+	byHand := "/usr/local/bin/uv pip install -q --python " + venv + "/bin/python "
+	if installer == "pip" {
+		h.pipVenv(venv, "root", false)
+		byHand = venv + "/bin/python -m pip install -q --disable-pip-version-check "
+	}
+	marker := venv + ".marker"
+	h.fixture("true", "rm -f "+marker)
+	cfg := func(ignore, version, extras, content string) *graph.Graph {
+		return h.graph(`
+file "marker" {
+  path    = "` + marker + `"
+  content = "` + content + `"
+}
+pip_package "urllib3" {
+  venv      = "` + venv + `"
+  name      = "urllib3"
+  version   = "` + version + `"
+  extras    = [` + extras + `]
+  installer = "` + installer + `"
+  triggers  = [file.marker]
+
+  lifecycle {
+    ignore_changes = ["` + ignore + `"]
+  }
+}`)
+	}
+	ignored := func(g *graph.Graph) {
+		t.Helper()
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("not ignored: %s %+v", summary(p), p.Drift)
+		}
+	}
+
+	// The version, while the extras change, then in a trigger's reinstall.
+	h.apply(cfg("version", "2.2.2", "", "v1"))
+	h.sh(byHand + "urllib3==2.2.3")
+	ignored(cfg("version", "2.2.2", "", "v1"))
+	if got := summary(h.apply(cfg("version", "2.2.2", `"socks"`, "v1"))); got != "pip_package.urllib3:update" {
+		t.Fatalf("got %s", got)
+	}
+	pipHas(h, venv, map[string]string{"urllib3": "2.2.3", "PySocks": "1.7.1"})
+	if got := summary(h.apply(cfg("version", "2.2.2", `"socks"`, "v2"))); got != "file.marker:update pip_package.urllib3:trigger" {
+		t.Fatalf("got %s", got)
+	}
+	pipHas(h, venv, map[string]string{"urllib3": "2.2.3", "PySocks": "1.7.1"})
+	// Changed in the config, it is installed.
+	h.apply(cfg("version", "2.2.1", `"socks"`, "v2"))
+	pipHas(h, venv, map[string]string{"urllib3": "2.2.1", "PySocks": "1.7.1"})
+
+	// The extras, while the version changes, then in a trigger's
+	// reinstall: a dependency removed by hand stays away.
+	h.sh(strings.Replace(byHand, " install -q", " uninstall -q", 1) + map[string]string{"pip": "-y ", "uv": ""}[installer] + "PySocks")
+	ignored(cfg("extras", "2.2.1", `"socks"`, "v2"))
+	if got := summary(h.apply(cfg("extras", "2.2.3", `"socks"`, "v2"))); got != "pip_package.urllib3:update" {
+		t.Fatalf("got %s", got)
+	}
+	pipHas(h, venv, map[string]string{"urllib3": "2.2.3", "PySocks": ""})
+	h.apply(cfg("extras", "2.2.3", `"socks"`, "v3"))
+	pipHas(h, venv, map[string]string{"urllib3": "2.2.3", "PySocks": ""})
 }
