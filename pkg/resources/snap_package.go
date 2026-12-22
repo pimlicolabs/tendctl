@@ -22,7 +22,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // SnapPackageSpec is a snap installed by snapd.
@@ -129,23 +128,11 @@ type snapObserved struct {
 	Options  map[string]string `json:"options,omitempty"`
 }
 
-// snapData is an adopted snap's state before tend changed it, recorded
-// whatever the spec manages: empty for a snap tend installed.
-type snapData struct {
-	Channel  string `json:"channel,omitempty"`
-	Revision string `json:"revision,omitempty"`
-	Hold     bool   `json:"hold,omitempty"`
-	// Options is the snap's whole configuration, as snapConf returns it:
-	// {} when it had none. Removal puts back only the options the last
-	// applied spec set.
-	Options json.RawMessage `json:"options,omitempty"`
-}
-
 type snapImpl struct{}
 
 // SnapPackage manages a snap.
-var SnapPackage = resource.Define[SnapPackageSpec, snapObserved, snapData]("snap_package",
-	"A snap from the Snap Store, installed by snapd: the channel it tracks, a pinned revision, whether snapd's automatic refreshes are held, and its configuration options. Needs snapd running; on the RHEL family, classic snaps also need the /snap symlink. Removing it removes a snap tend installed, keeping snapd's automatic snapshot of its data; an adopted snap stays installed, with its channel, hold and options put back.",
+var SnapPackage = resource.Define[SnapPackageSpec, snapObserved, struct{}]("snap_package",
+	"A snap from the Snap Store, installed by snapd: the channel it tracks, a pinned revision, whether snapd's automatic refreshes are held, and its configuration options. Needs snapd running; on the RHEL family, classic snaps also need the /snap symlink. Removing it removes the snap, and keeps the snapshot of its data that snapd saves.",
 	false, snapImpl{})
 
 func (snapImpl) ID(s *SnapPackageSpec) string { return s.Name }
@@ -265,12 +252,9 @@ func parseSnapInfo(body []byte) (info snapInfo, exists bool, err error) {
 }
 
 // snapAbout reads an installed snap; exists is false when it is not
-// installed, or snapd is not there.
+// installed. snapdDown recognizes the error when snapd is not there.
 func snapAbout(c *resource.Ctx, name string) (info snapInfo, exists bool, err error) {
 	body, err := snapdGet(c, "/v2/snaps/"+name)
-	if snapdDown(err) {
-		return snapInfo{}, false, nil
-	}
 	if err != nil {
 		return snapInfo{}, false, err
 	}
@@ -401,36 +385,15 @@ func snapObservedOptions(conf json.RawMessage, keys []string) (map[string]string
 	return out, nil
 }
 
-// snapRestoreOptions returns the arguments of snap set -t that put back
-// each of keys as orig, the configuration at adoption, had it, sorted:
-// k=<its value as compact JSON>, or k=null for one orig did not have. A key
-// whose value in now is the same is left out.
-func snapRestoreOptions(orig, now json.RawMessage, keys []string) ([]string, error) {
-	was, err := snapDecode(orig)
-	if err != nil {
-		return nil, err
-	}
-	is, err := snapDecode(now)
-	if err != nil {
-		return nil, err
-	}
-	var args []string
-	for _, k := range slices.Sorted(slices.Values(keys)) {
-		before, had := snapOptionValue(was, k)
-		after, has := snapOptionValue(is, k)
-		switch {
-		case !had && !has:
-		case !had:
-			args = append(args, k+"=null")
-		case !has || snapCompact(before) != snapCompact(after):
-			args = append(args, k+"="+snapCompact(before))
-		}
-	}
-	return args, nil
-}
-
 func (snapImpl) Read(c *resource.Ctx, s *SnapPackageSpec) (snapObserved, bool, error) {
 	info, ok, err := snapAbout(c, s.Name)
+	if snapdDown(err) {
+		// Its file still tells that the snap is installed: read as absent, a
+		// snap that was there before tend would be tend's own once the apply
+		// starts snapd. Its attributes read as unset until then.
+		ok, err := snapInstalledFiles(s.Name)
+		return snapObserved{}, ok, err
+	}
 	if err != nil || !ok {
 		return snapObserved{}, false, err
 	}
@@ -530,37 +493,21 @@ func snapBusy(out string) string {
 	return ""
 }
 
-// snapInstallArgs installs the snap on its channel and revision: snapd takes
-// both together.
-func snapInstallArgs(s *SnapPackageSpec) []string {
-	return snapMoveArgs("install", s.Name, s.Classic, s.Channel, snapRevision(s.Revision))
-}
-
-// snapRefreshArgs moves an installed snap to the spec's channel and
-// revision; an explicit refresh moves a held snap too.
-func snapRefreshArgs(s *SnapPackageSpec) []string {
-	return snapMoveArgs("refresh", s.Name, s.Classic, s.Channel, snapRevision(s.Revision))
-}
-
-func snapMoveArgs(verb, name string, classic bool, channel, revision string) []string {
+// snapMoveArgs returns the arguments of snap install, or of snap refresh,
+// that bring the snap to the spec's channel and revision: snapd takes both
+// together, and an explicit refresh moves a held snap too.
+func snapMoveArgs(verb string, s *SnapPackageSpec) []string {
 	args := []string{verb}
-	if classic {
+	if s.Classic {
 		args = append(args, "--classic")
 	}
-	if channel != "" {
-		args = append(args, "--channel="+channel)
+	if s.Channel != "" {
+		args = append(args, "--channel="+s.Channel)
 	}
-	if revision != "" {
-		args = append(args, "--revision="+revision)
+	if s.Revision > 0 {
+		args = append(args, "--revision="+strconv.Itoa(s.Revision))
 	}
-	return append(args, name)
-}
-
-func snapRevision(r int) string {
-	if r <= 0 {
-		return ""
-	}
-	return strconv.Itoa(r)
+	return append(args, s.Name)
 }
 
 func snapHoldArgs(name string, hold bool) []string {
@@ -582,100 +529,41 @@ func snapSetArgs(opts, cur map[string]string) []string {
 	return args
 }
 
-// snapRestoreRefresh returns the snap refresh arguments that put a snap back
-// on the channel d recorded, or nil when the spec set neither channel nor
-// revision, or they are as they were. A snap held then goes back to its
-// revision, also when it is still at it: a refresh to a channel alone takes
-// the channel's revision. Another goes to its channel's revision, where
-// snapd would have taken it.
-func snapRestoreRefresh(s *SnapPackageSpec, d snapData, now snapInfo) []string {
-	channel := s.Channel != "" && now.TrackingChannel != d.Channel
-	revision := s.Revision > 0 && now.Revision != d.Revision
-	if !channel && !revision {
-		return nil
-	}
-	rev := ""
-	if d.Hold {
-		rev = d.Revision
-	}
-	return snapMoveArgs("refresh", s.Name, s.Classic, d.Channel, rev)
-}
-
-func (snapImpl) Create(c *resource.Ctx, s *SnapPackageSpec, existing *snapObserved) (snapData, error) {
+func (snapImpl) Create(c *resource.Ctx, s *SnapPackageSpec, existing *snapObserved) (struct{}, error) {
+	var none struct{}
 	if err := snapReady(c); err != nil {
-		return snapData{}, err
+		return none, err
 	}
 	if existing != nil {
-		// After a failed adoption, the next plan adopts the snap as it was.
-		return snapConvergeOrRestore(c, s, *existing)
+		return none, snapConverge(c, s, *existing)
 	}
-	if _, err := snapCmd(c, snapInstallArgs(s)...); err != nil {
-		return snapData{}, err
+	if _, err := snapCmd(c, snapMoveArgs("install", s)...); err != nil {
+		return none, err
 	}
-	err := func() error {
-		if s.Hold {
-			if _, err := snapCmd(c, snapHoldArgs(s.Name, true)...); err != nil {
-				return err
-			}
-		}
-		if args := snapSetArgs(s.Options, nil); len(args) > 0 {
-			if _, err := snapCmd(c, append([]string{"set", s.Name}, args...)...); err != nil {
-				return err
-			}
-		}
-		return nil
-	}()
+	// Installed on its channel and revision, not held, with no options.
+	err := snapConverge(c, s, snapObserved{Channel: s.Channel, Revision: strconv.Itoa(s.Revision)})
 	if err != nil {
 		// A failed create leaves nothing, or the next plan would adopt a
-		// half-made snap.
-		if _, perr := snapCmd(c, "remove", "--purge", s.Name); perr != nil {
-			return snapData{}, errors.Join(err, perr)
-		}
-		return snapData{}, err
+		// snap tend installed.
+		_, perr := snapCmd(c, "remove", "--purge", s.Name)
+		err = errors.Join(err, perr)
 	}
-	return snapData{}, nil
+	return none, err
 }
 
-func (snapImpl) Update(c *resource.Ctx, s *SnapPackageSpec, cur snapObserved, _ snapData) error {
+func (snapImpl) Update(c *resource.Ctx, s *SnapPackageSpec, cur snapObserved, _ struct{}) error {
 	if err := snapReady(c); err != nil {
 		return err
 	}
-	// A failed update puts back what it changed: the record keeps the last
-	// applied spec, which may not manage what this one changed, such as a
-	// channel it adds, so neither plans nor removal would see it.
-	_, err := snapConvergeOrRestore(c, s, cur)
-	return err
-}
-
-// snapConvergeOrRestore records an installed snap's state, whatever the
-// spec manages, then converges it from cur, and returns the state it
-// recorded: an adopted snap's undo data. When a step fails, it puts back
-// what the steps before changed, as removal of an adopted snap does.
-func snapConvergeOrRestore(c *resource.Ctx, s *SnapPackageSpec, cur snapObserved) (snapData, error) {
-	info, ok, err := snapAbout(c, s.Name)
-	if err == nil && !ok {
-		err = fmt.Errorf("snap %s disappeared during apply", s.Name)
-	}
-	if err != nil {
-		return snapData{}, err
-	}
-	conf, err := snapConf(c, s.Name)
-	if err != nil {
-		return snapData{}, err
-	}
-	d := snapData{Channel: info.TrackingChannel, Revision: info.Revision, Hold: snapHeld(info.Hold, time.Now()), Options: conf}
-	if err := snapConverge(c, s, cur); err != nil {
-		return snapData{}, errors.Join(err, snapRestore(c, s, d))
-	}
-	return d, nil
+	return snapConverge(c, s, cur)
 }
 
 // snapConverge moves an installed snap from cur to the spec: its channel and
 // revision, its hold, then its options, in one snap set so that the
 // snap's configure hook runs once.
 func snapConverge(c *resource.Ctx, s *SnapPackageSpec, cur snapObserved) error {
-	if (s.Channel != "" && cur.Channel != s.Channel) || (s.Revision > 0 && cur.Revision != snapRevision(s.Revision)) {
-		if _, err := snapCmd(c, snapRefreshArgs(s)...); err != nil {
+	if (s.Channel != "" && cur.Channel != s.Channel) || (s.Revision > 0 && cur.Revision != strconv.Itoa(s.Revision)) {
+		if _, err := snapCmd(c, snapMoveArgs("refresh", s)...); err != nil {
 			return err
 		}
 	}
@@ -713,8 +601,7 @@ func snapInstalledFiles(name string) (bool, error) {
 	return false, nil
 }
 
-func (snapImpl) Delete(c *resource.Ctx, s *SnapPackageSpec, d snapData) error {
-	own := state.Owned // TODO(ownership): remove
+func (snapImpl) Delete(c *resource.Ctx, s *SnapPackageSpec, _ struct{}) error {
 	up, err := snapdUp()
 	if err != nil {
 		return err
@@ -732,45 +619,8 @@ func (snapImpl) Delete(c *resource.Ctx, s *SnapPackageSpec, d snapData) error {
 	if err := snapSeeded(c); err != nil {
 		return err
 	}
-	if own == state.Owned {
-		// snapd saves a snapshot of the snap's data first (snap saved), and
-		// a snap already gone is no error.
-		_, err := snapCmd(c, "remove", s.Name)
-		return err
-	}
-	return snapRestore(c, s, d)
-}
-
-// snapRestore puts a snap back as d recorded it (at adoption, or before a
-// failed update), in what s manages and only where it differs now: its
-// channel and revision, its hold, its options. A snap no longer installed
-// is left alone.
-func snapRestore(c *resource.Ctx, s *SnapPackageSpec, d snapData) error {
-	info, ok, err := snapAbout(c, s.Name)
-	if err != nil || !ok {
-		return err
-	}
-	if args := snapRestoreRefresh(s, d, info); args != nil {
-		if _, err := snapCmd(c, args...); err != nil {
-			return err
-		}
-	}
-	if snapHeld(info.Hold, time.Now()) != d.Hold {
-		if _, err := snapCmd(c, snapHoldArgs(s.Name, d.Hold)...); err != nil {
-			return err
-		}
-	}
-	if len(s.Options) == 0 {
-		return nil
-	}
-	now, err := snapConf(c, s.Name)
-	if err != nil {
-		return err
-	}
-	args, err := snapRestoreOptions(d.Options, now, slices.Collect(maps.Keys(s.Options)))
-	if err != nil || len(args) == 0 {
-		return err
-	}
-	_, err = snapCmd(c, append([]string{"set", "-t", s.Name}, args...)...)
+	// snapd saves a snapshot of the snap's data first (snap saved), and a
+	// snap already gone is no error.
+	_, err = snapCmd(c, "remove", s.Name)
 	return err
 }

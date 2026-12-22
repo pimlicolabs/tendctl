@@ -264,10 +264,10 @@ dnf_repository "gh_cli" {
 	})
 }
 
-// TestDnfRepositoryAdoptedIsRestored: the vendor's own .repo file, its
-// key imported, is adopted; removal puts the file back byte for byte and
-// keeps the keys, which the keyring held before tend.
-func TestDnfRepositoryAdoptedIsRestored(t *testing.T) {
+// TestDnfRepositoryAdopted: the vendor's own .repo file, its key imported,
+// is adopted. Removing it needs a decision: forget leaves tend's files,
+// delete deletes them and keeps the keys, which tend did not add.
+func TestDnfRepositoryAdopted(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		vendor := `[gh-cli]
 name=packages for the GitHub CLI
@@ -278,7 +278,7 @@ gpgkey=https://cli.github.com/packages/githubcli-archive-keyring.asc
 `
 		h.sh("cat > /tmp/tend-gh-cli.asc <<'EOF'\n" + dnfRepoKey(t, "github-cli.asc") + "EOF")
 		h.fixture("printf %s "+quote(vendor)+" > "+dnfRepoRepoPath+"gh-cli.repo && rpm --import /tmp/tend-gh-cli.asc 2>/dev/null; rm /tmp/tend-gh-cli.asc",
-			"rm -f "+dnfRepoRepoPath+"gh-cli.repo; "+dnfRepoUntrust(dnfRepoKey2022, dnfRepoKey2026))
+			"rm -f "+dnfRepoRepoPath+"gh-cli.repo "+dnfRepoKeyPath+"gh-cli; "+dnfRepoUntrust(dnfRepoKey2022, dnfRepoKey2026))
 		before := dnfRepoKeyring(h)
 		cfg := dnfRepoGraph(t, h, `
 dnf_repository "gh_cli" {
@@ -298,13 +298,16 @@ dnf_repository "gh_cli" {
 			t.Fatalf("repo file:\n%s", got)
 		}
 
-		h.apply(h.graph(""))
-		if got := h.sh("cat " + dnfRepoRepoPath + "gh-cli.repo"); got != vendor {
-			t.Fatalf("vendor file not restored:\n%s", got)
+		h.undecided(h.graph(""), "dnf_repository.gh_cli")
+		h.apply(h.graph(removed("dnf_repository.gh_cli", "forget")))
+		if got := h.sh("cat " + dnfRepoRepoPath + "gh-cli.repo"); got != dnfRepoFile("gh-cli", dnfRepoGH, true, false, "") || !h.exists(dnfRepoKeyPath+"gh-cli") {
+			t.Fatalf("forgotten: repo file:\n%s", got)
 		}
-		if h.exists(dnfRepoKeyPath + "gh-cli") {
-			t.Fatal("key file left")
+		if got := summary(h.apply(cfg)); got != "dnf_repository.gh_cli:create(adopt)" {
+			t.Fatalf("got %s", got)
 		}
+		h.apply(h.graph(removed("dnf_repository.gh_cli", "delete")))
+		dnfRepoAbsent(h, "gh-cli")
 		if got := dnfRepoKeyring(h); !slices.Equal(got, before) || !dnfRepoTrusts(h, dnfRepoKey2022) || !dnfRepoTrusts(h, dnfRepoKey2026) {
 			t.Fatalf("keyring %q, before %q", got, before)
 		}
@@ -755,10 +758,7 @@ dnf_repository "` + addr + `" {
 			t.Fatalf("adopting credentials: %s, sensitive %v, diff:\n%s", got, p.Changes[0].Sensitive, p.Changes[0].TextDiff)
 		}
 		h.apply(g)
-		h.apply(h.graph(""))
-		if got := h.sh("cat " + dnfRepoRepoPath + "tend-priv.repo"); got != vendor {
-			t.Fatalf("vendor file not restored:\n%s", got)
-		}
+		h.apply(h.graph(removed("dnf_repository.priv", "delete")))
 
 		// A token in the URL's path, which no rule finds, in a sensitive file.
 		h.apply(h.graph(`
@@ -1056,21 +1056,16 @@ dnf_repository "x" {
 	})
 }
 
-// TestDnfRepositoryAdoptedLinkIsRestored: a .repo file and a key file that
-// are symlinks to a vendor's files elsewhere are adopted: tend's files
-// replace the links, not what they point to, and removal puts the links
-// back.
-func TestDnfRepositoryAdoptedLinkIsRestored(t *testing.T) {
+// TestDnfRepositoryAdoptedLink: a .repo file and a key file that are
+// symlinks to a vendor's files elsewhere are adopted: tend's files replace
+// the links, not what they point to, and removal leaves the targets too.
+func TestDnfRepositoryAdoptedLink(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		vendor := "[tend-link]\nname=vendor\nbaseurl=https://cli.github.com/packages/rpm\nenabled=0\n"
 		key := dnfRepoKey(t, "tend-renewed.asc")
 		h.fixture("mkdir -p /etc/tend-vendor /etc/pki/rpm-gpg && printf %s "+quote(vendor)+" > /etc/tend-vendor/tend-link.repo && printf %s "+quote(key)+" > /etc/tend-vendor/key && "+
 			"ln -s /etc/tend-vendor/tend-link.repo "+dnfRepoRepoPath+"tend-link.repo && ln -s ../../tend-vendor/key "+dnfRepoKeyPath+"tend-link",
 			"rm -rf /etc/tend-vendor "+dnfRepoRepoPath+"tend-link.repo "+dnfRepoKeyPath+"tend-link; "+dnfRepoUntrust(dnfRepoKey2026))
-		links := func() string {
-			return h.sh("stat -c '%F %N' " + dnfRepoRepoPath + "tend-link.repo " + dnfRepoKeyPath + "tend-link")
-		}
-		want := links()
 		g := dnfRepoGraph(t, h, `
 dnf_repository "l" {
   name    = "tend-link"
@@ -1084,12 +1079,95 @@ dnf_repository "l" {
 		if got := h.sh("stat -c %F " + dnfRepoRepoPath + "tend-link.repo " + dnfRepoKeyPath + "tend-link"); got != "regular file\nregular file\n" {
 			t.Fatalf("tend's files: %s", got)
 		}
+		h.apply(h.graph(removed("dnf_repository.l", "delete")))
+		dnfRepoAbsent(h, "tend-link")
 		if got := h.sh("cat /etc/tend-vendor/tend-link.repo /etc/tend-vendor/key"); got != vendor+key {
 			t.Fatalf("the links' targets changed:\n%s", got)
 		}
+	})
+}
+
+// TestDnfRepositoryRemovalLeavesOthersAlone: a person put another
+// repository in the resource's .repo file, or pointed another one at its key
+// file. The plan refuses to go on, and doing as it says, naming the
+// resource differently, does not delete what the other repository needs:
+// the removal of the old one fails until that is moved.
+func TestDnfRepositoryRemovalLeavesOthersAlone(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f "+dnfRepoRepoPath+"tend-r1.repo "+dnfRepoRepoPath+"tend-other.repo "+dnfRepoKeyPath+"tend-r1; "+dnfRepoUntrust(dnfRepoKey2026))
+		before := dnfRepoKeyring(h)
+		repo := func(name string) *graph.Graph {
+			return dnfRepoGraph(t, h, `
+dnf_repository "r" {
+  name    = "`+name+`"
+  url     = "`+dnfRepoGH+`"
+  key     = file("github-cli-2026.asc")
+  enabled = false
+}`)
+		}
+		fails := func(g *graph.Graph, want string) {
+			t.Helper()
+			if err := dnfRepoApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("err = %v, want %q", err, want)
+			}
+			if !h.exists(dnfRepoRepoPath+"tend-r1.repo") || !h.exists(dnfRepoKeyPath+"tend-r1") || !dnfRepoTrusts(h, dnfRepoKey2026) {
+				t.Fatal("the failed removal took part of the repository")
+			}
+		}
+		h.apply(repo("tend-r1"))
+		h.sh(`printf '\n[tend-other]\nbaseurl=https://example.com/o\nenabled=0\n' >> ` + dnfRepoRepoPath + `tend-r1.repo`)
+		inFile := "repository tend-other is defined in " + dnfRepoRepoPath + "tend-r1.repo, which removing this resource deletes: move it to a file of its own"
+		fails(repo("tend-r2"), inFile)
+		fails(h.graph(""), inFile)
+
+		h.sh(`printf '[tend-other]\nbaseurl=https://example.com/o\nenabled=0\ngpgkey=file://` + dnfRepoKeyPath + `tend-r1\n' > ` + dnfRepoRepoPath + `tend-other.repo
+sed -i '/^$/,$d' ` + dnfRepoRepoPath + `tend-r1.repo`)
+		fails(h.graph(""), "repository tend-other in "+dnfRepoRepoPath+"tend-other.repo takes its key from file://"+dnfRepoKeyPath+"tend-r1, which removing this resource deletes: give it a key file of its own")
+
+		h.sh("rm " + dnfRepoRepoPath + "tend-other.repo")
 		h.apply(h.graph(""))
-		if got := links(); got != want {
-			t.Fatalf("restored as\n%s\nnot\n%s", got, want)
+		dnfRepoAbsent(h, "tend-r1")
+		dnfRepoAbsent(h, "tend-r2")
+		if got := dnfRepoKeyring(h); !slices.Equal(got, before) {
+			t.Fatalf("keyring %q, before %q", got, before)
+		}
+	})
+}
+
+// TestDnfRepositoryReplaceForgets: a rename with on_remove forget leaves the
+// old repository whole: its key stays trusted when the new one, which
+// shares it, is removed. Taken on again and deleted, it goes with the key,
+// which tend added.
+func TestDnfRepositoryReplaceForgets(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f "+dnfRepoRepoPath+"tend-f1.repo "+dnfRepoKeyPath+"tend-f1; "+dnfRepoUntrust(dnfRepoKey2026))
+		before := dnfRepoKeyring(h)
+		repo := func(name string) *graph.Graph {
+			return dnfRepoGraph(t, h, `
+dnf_repository "r" {
+  name    = "`+name+`"
+  url     = "`+dnfRepoGH+`"
+  key     = file("github-cli-2026.asc")
+  enabled = false
+  lifecycle {
+    on_remove = "forget"
+  }
+}`)
+		}
+		h.apply(repo("tend-f1"))
+		h.apply(repo("tend-f2"))
+		h.apply(h.graph(removed("dnf_repository.r", "delete")))
+		dnfRepoAbsent(h, "tend-f2")
+		if !h.exists(dnfRepoRepoPath+"tend-f1.repo") || !h.exists(dnfRepoKeyPath+"tend-f1") || !dnfRepoTrusts(h, dnfRepoKey2026) {
+			t.Fatal("the forgotten repository did not stay whole")
+		}
+		if got := summary(h.apply(repo("tend-f1"))); got != "dnf_repository.r:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(removed("dnf_repository.r", "delete")))
+		dnfRepoAbsent(h, "tend-f1")
+		if got := dnfRepoKeyring(h); !slices.Equal(got, before) {
+			t.Fatalf("keyring %q, before %q", got, before)
 		}
 	})
 }
