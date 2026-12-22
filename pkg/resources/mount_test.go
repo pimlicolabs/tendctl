@@ -1,0 +1,909 @@
+package resources
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/state"
+)
+
+func TestMountNormalize(t *testing.T) {
+	ok := []struct {
+		in, want MountSpec
+	}{
+		{MountSpec{Path: "/data", Source: "/dev/vdb1", FSType: "ext4"},
+			MountSpec{Path: "/data", Source: "/dev/vdb1", FSType: "ext4", Options: []string{"defaults"}}},
+		{MountSpec{Path: "/data", Source: "UUID=0a1b", FSType: "xfs", Options: []string{}, Passno: 2},
+			MountSpec{Path: "/data", Source: "UUID=0a1b", FSType: "xfs", Options: []string{"defaults"}, Passno: 2}},
+		{MountSpec{Path: "/mnt/tend dir;x", Source: "tmpfs", FSType: "tmpfs", Options: []string{"noauto", "size=16m"}},
+			MountSpec{Path: "/mnt/tend dir;x", Source: "tmpfs", FSType: "tmpfs", Options: []string{"noauto", "size=16m"}}},
+		{MountSpec{Path: "/mnt/b", Source: "/srv/a", FSType: "none", Options: []string{"bind", "ro"}},
+			MountSpec{Path: "/mnt/b", Source: "/srv/a", FSType: "none", Options: []string{"bind", "ro"}}},
+		{MountSpec{Path: "/srv/www", Source: "/var/www", FSType: "none", Options: []string{"rbind"}, FstabOnly: true},
+			MountSpec{Path: "/srv/www", Source: "/var/www", FSType: "none", Options: []string{"rbind"}, FstabOnly: true}},
+		{MountSpec{Path: "/mnt/x", Source: "/dev/vdb1", FSType: "ext4", Options: []string{`context="system_u:object_r:httpd_sys_content_t:s0:c1,c2"`}},
+			MountSpec{Path: "/mnt/x", Source: "/dev/vdb1", FSType: "ext4", Options: []string{`context="system_u:object_r:httpd_sys_content_t:s0:c1,c2"`}}},
+		{MountSpec{Path: "/mnt/nfs", Source: "host:/export", FSType: "nfs4", Options: []string{"_netdev", "x-systemd.automount"}},
+			MountSpec{Path: "/mnt/nfs", Source: "host:/export", FSType: "nfs4", Options: []string{"_netdev", "x-systemd.automount"}}},
+		{MountSpec{Path: "/mnt/smb", Source: "//host/share", FSType: "cifs", Options: []string{"credentials=/etc/tend-smb"}},
+			MountSpec{Path: "/mnt/smb", Source: "//host/share", FSType: "cifs", Options: []string{"credentials=/etc/tend-smb"}}},
+		{MountSpec{Path: "/mnt/smb", Source: "//host/share", FSType: "cifs", Options: []string{"username=WORKGROUP/bob", "uid=0", "user"}},
+			MountSpec{Path: "/mnt/smb", Source: "//host/share", FSType: "cifs", Options: []string{"username=WORKGROUP/bob", "uid=0", "user"}}},
+		{MountSpec{Path: "/mnt/tend-nb\u00a0sp", Source: "tmpfs", FSType: "tmpfs"},
+			MountSpec{Path: "/mnt/tend-nb\u00a0sp", Source: "tmpfs", FSType: "tmpfs", Options: []string{"defaults"}}},
+		{MountSpec{Path: "/", Source: "LABEL=root", FSType: "fuse.sshfs", Passno: 1},
+			MountSpec{Path: "/", Source: "LABEL=root", FSType: "fuse.sshfs", Options: []string{"defaults"}, Passno: 1}},
+	}
+	for _, c := range ok {
+		s := c.in
+		if err := s.Normalize(); err != nil {
+			t.Errorf("%+v: %v", c.in, err)
+			continue
+		}
+		if !reflect.DeepEqual(s, c.want) {
+			t.Errorf("%+v: got %+v, want %+v", c.in, s, c.want)
+		}
+	}
+	bad := []struct {
+		s    MountSpec
+		want string
+	}{
+		{MountSpec{Path: "data", Source: "tmpfs", FSType: "tmpfs"}, "must be absolute"},
+		{MountSpec{Path: "/data/", Source: "tmpfs", FSType: "tmpfs"}, "is not clean"},
+		{MountSpec{Path: "/da\nta", Source: "tmpfs", FSType: "tmpfs"}, "control character"},
+		{MountSpec{Path: "/data", Source: "tm\tpfs", FSType: "tmpfs"}, "control character"},
+		{MountSpec{Path: "/data", Source: "tmpfs", FSType: "tmpfs", Options: []string{"size=1m\x7f"}}, "control character"},
+		{MountSpec{Path: "/data", Source: "", FSType: "tmpfs"}, "source must not be empty"},
+		{MountSpec{Path: "/data", Source: "#tmpfs", FSType: "tmpfs"}, "starts with #"},
+		{MountSpec{Path: "/data", Source: "srv/a", FSType: "none", Options: []string{"bind"}}, "source of a bind mount: path \"srv/a\" must be absolute"},
+		{MountSpec{Path: "/data", Source: "/srv/a/", FSType: "none", Options: []string{"rbind"}}, "is not clean"},
+		{MountSpec{Path: "/data", Source: "tmpfs", FSType: ""}, "must be a filesystem type"},
+		{MountSpec{Path: "/data", Source: "tmpfs", FSType: "ext 4"}, "must be a filesystem type"},
+		{MountSpec{Path: "/data", Source: "tmpfs", FSType: "ext4,xfs"}, "must be a filesystem type"},
+		{MountSpec{Path: "/swap", Source: "/swapfile", FSType: "swap"}, "use a swap_file resource"},
+		{MountSpec{Path: "/data", Source: "tmpfs", FSType: "tmpfs", Options: []string{"noatime", ""}}, "empty option"},
+		{MountSpec{Path: "/data", Source: "tmpfs", FSType: "tmpfs", Options: []string{"size=16m noexec"}}, "holds whitespace"},
+		{MountSpec{Path: "/data", Source: "tmpfs", FSType: "tmpfs", Options: []string{"size=16m,noexec"}}, "holds a comma"},
+		{MountSpec{Path: "/data", Source: "tmpfs", FSType: "tmpfs", Options: []string{`context="a,b`}}, "does not close"},
+		{MountSpec{Path: "/data", Source: "tmpfs", FSType: "tmpfs", Options: []string{"#noatime"}}, "starts with #"},
+		{MountSpec{Path: "/data", Source: "tmpfs", FSType: "tmpfs", Options: []string{"remount"}}, "tend remounts when the entry changes"},
+		{MountSpec{Path: "/mnt/smb", Source: "//h/s", FSType: "cifs", Options: []string{"password=hunter2"}}, `option "password" holds a password`},
+		{MountSpec{Path: "/mnt/smb", Source: "//h/s", FSType: "cifs", Options: []string{"pass=hunter2"}}, "use credentials=<file>"},
+		{MountSpec{Path: "/mnt/smb", Source: "//h/s", FSType: "cifs", Options: []string{"Password2=x"}}, "holds a password"},
+		{MountSpec{Path: "/mnt/smb", Source: "//h/s", FSType: "cifs", Options: []string{"username=bob%hunter2"}}, `option "username" holds a password`},
+		{MountSpec{Path: "/mnt/smb", Source: "//h/s", FSType: "cifs", Options: []string{"user=bob%hunter2"}}, "use credentials=<file>"},
+		{MountSpec{Path: "/mnt/smb", Source: "//h/s", FSType: "cifs", Options: []string{"username=WORKGROUP/bob%hunter2"}}, "holds a password"},
+		{MountSpec{Path: "/mnt/smb", Source: "//h/s", FSType: "cifs", Options: []string{"USER=bob%"}}, "holds a password"},
+		{MountSpec{Path: "/data", Source: "tmpfs", FSType: "tmpfs", Passno: 3}, "passno 3 must be 0, 1 or 2"},
+		{MountSpec{Path: "/data", Source: "tmpfs", FSType: "tmpfs", Passno: -1}, "passno -1"},
+	}
+	for _, c := range bad {
+		s := c.s
+		if err := s.Normalize(); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%+v: %v, want %q", c.s, err, c.want)
+		}
+	}
+}
+
+func TestMountLine(t *testing.T) {
+	for _, c := range []struct {
+		s    MountSpec
+		want string
+	}{
+		{MountSpec{Path: "/data", Source: "/dev/vdb1", FSType: "ext4", Options: []string{"defaults"}, Passno: 2}, "/dev/vdb1 /data ext4 defaults 0 2"},
+		{MountSpec{Path: "/mnt/tend dir;x", Source: "tmpfs", FSType: "tmpfs", Options: []string{"noauto", "size=16m"}}, `tmpfs /mnt/tend\040dir;x tmpfs noauto,size=16m 0 0`},
+		{MountSpec{Path: `/mnt/a\b`, Source: "//host/my share", FSType: "cifs", Options: []string{"credentials=/etc/a b"}}, `//host/my\040share /mnt/a\134b cifs credentials=/etc/a\040b 0 0`},
+	} {
+		if got := c.s.line(); got != c.want {
+			t.Errorf("line: %q, want %q", got, c.want)
+		}
+		// Read shows the line tend writes as it is: no endless update.
+		if got := fstabEntries([]byte(c.want+"\n"), fstabMountKey, c.s.Path); !reflect.DeepEqual(got, []string{c.want}) {
+			t.Errorf("read back: %q, want %q", got, c.want)
+		}
+	}
+}
+
+func TestRemountOptions(t *testing.T) {
+	for opts, want := range map[string]string{
+		"defaults":          "remount,relatime",
+		"bind,ro":           "remount,bind,relatime",
+		"rbind":             "remount,bind,relatime",
+		"noatime":           "remount",
+		"size=32m,noexec":   "remount,relatime",
+		"relatime,nodev":    "remount",
+		"strictatime":       "remount",
+		"bind,noatime":      "remount,bind",
+		"x-bind,lazytime":   "remount,relatime",
+		"x-systemd.noatime": "remount,relatime",
+	} {
+		if got := remountOptions(strings.Split(opts, ",")); got != want {
+			t.Errorf("remountOptions(%s) = %q, want %q", opts, got, want)
+		}
+	}
+}
+
+// pyinfra's fixture (tests/facts/server.Mounts), with stacked mounts, an
+// automount and a mount point holding a no-break space (U+00A0) added.
+const mountinfoFixture = `2 1 0:26 / / ro,noatime - ext4 /dev/sdb1 rw
+33 29 8:1 / /boot rw,relatime - vfat /dev/sda1 rw,lazytime,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,utf8,errors=remount-ro
+408 35 0:352 / /mnt/overlay/overlay,dir\040with\040spaces\040and\040\134backslashes ro,relatime shared:27 - overlay none ro,lowerdir=lower\054dir,upperdir=upper\054dir,workdir=work\054dir
+500 2 0:60 / /mnt/stack rw,relatime shared:300 - tmpfs tmpfs rw,size=1024k
+502 501 7:1 / /mnt/stack rw,relatime - ext4 /dev/loop1 rw
+501 500 7:0 / /mnt/stack rw,relatime - ext4 /dev/loop0 rw
+600 2 0:61 / /mnt/auto rw,relatime shared:400 - autofs systemd-1 rw,fd=50,pgrp=1,timeout=0,minproto=5,maxproto=5,direct
+601 600 0:62 / /mnt/auto rw,relatime shared:401 - tmpfs tmpfs rw
+700 2 0:63 / /mnt/a\040b master:1 propagate_from:2 unbindable - nfs4 127.0.0.1:/srv/tend\040export rw,vers=4.2
+701 2 0:64 / /mnt/nb sp rw,relatime - tmpfs tmp fs rw
+not a mountinfo line
+`
+
+func TestParseMountinfo(t *testing.T) {
+	got := parseMountinfo([]byte(mountinfoFixture))
+	want := []mountInfo{
+		{2, 1, "/", "ext4", "/dev/sdb1"},
+		{33, 29, "/boot", "vfat", "/dev/sda1"},
+		{408, 35, `/mnt/overlay/overlay,dir with spaces and \backslashes`, "overlay", "none"},
+		{500, 2, "/mnt/stack", "tmpfs", "tmpfs"},
+		{502, 501, "/mnt/stack", "ext4", "/dev/loop1"},
+		{501, 500, "/mnt/stack", "ext4", "/dev/loop0"},
+		{600, 2, "/mnt/auto", "autofs", "systemd-1"},
+		{601, 600, "/mnt/auto", "tmpfs", "tmpfs"},
+		{700, 2, "/mnt/a b", "nfs4", "127.0.0.1:/srv/tend export"},
+		{701, 2, "/mnt/nb\u00a0sp", "tmpfs", "tmp\u00a0fs"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got\n%+v\nwant\n%+v", got, want)
+	}
+	for point, want := range map[string]string{
+		"/mnt/stack": "/dev/loop1", // the top, though listed before the one under it
+		"/mnt/auto":  "tmpfs",
+		"/boot":      "/dev/sda1",
+		"/mnt/a b":   "127.0.0.1:/srv/tend export",
+		"/mnt/none":  "",
+	} {
+		top := topMount(got, point)
+		if (top == nil) != (want == "") || top != nil && top.Source != want {
+			t.Errorf("top at %s: %+v, want %q", point, top, want)
+		}
+	}
+}
+
+// fakeProbe is a host for mounts: stat answers from files, blkid from tags,
+// backingFile from loops, realPath from links.
+func fakeProbe(files map[string][3]uint64, tags, loops, links map[string]string) mountProbe {
+	return mountProbe{
+		stat: func(path string) (uint64, uint64, bool, error) {
+			f, ok := files[path]
+			if !ok {
+				return 0, 0, false, &fs.PathError{Op: "stat", Path: path, Err: fs.ErrNotExist}
+			}
+			return f[0], f[1], f[2] == 1, nil
+		},
+		blkid: func(tag string) (string, bool, error) {
+			if tag == "UUID=broken" {
+				return "", false, errors.New("blkid: exit status 4")
+			}
+			dev, ok := tags[tag]
+			return dev, ok, nil
+		},
+		backingFile: func(dev string) string { return loops[dev] },
+		realPath: func(path string) (string, error) {
+			if r, ok := links[path]; ok {
+				return r, nil
+			}
+			if _, ok := files[path]; ok {
+				return path, nil
+			}
+			return "", fs.ErrNotExist
+		},
+	}
+}
+
+func TestMountMatches(t *testing.T) {
+	p := fakeProbe(
+		map[string][3]uint64{
+			"/mnt/b":          {1, 10, 0},
+			"/srv/a":          {1, 10, 0},
+			"/srv/c":          {1, 11, 0},
+			"/var/tmp/i.img":  {1, 20, 1},
+			"/var/tmp/j.img":  {1, 21, 1},
+			"/dev/loop0":      {5, 1, 0},
+			"/dev/dm-0":       {5, 2, 0},
+			"/dev/vdb1":       {5, 3, 0},
+			"/images/x.img":   {1, 20, 1},
+			"/mnt/file-mount": {1, 30, 1},
+			"/srv/file":       {1, 30, 1},
+			"//host/files":    {1, 40, 1}, // as a local path
+		},
+		map[string]string{"UUID=aa": "/dev/loop0", "LABEL=data": "/dev/dm-0", "PARTUUID=p1": "/dev/vdb1"},
+		map[string]string{"/dev/loop0": "/var/tmp/i.img", "/dev/loop1": "/var/tmp/j.img (deleted)"},
+		map[string]string{"/dev/mapper/vg-lv": "/dev/dm-0", "/images/x.img": "/var/tmp/i.img"},
+	)
+	cases := []struct {
+		name string
+		s    MountSpec
+		top  mountInfo
+		want bool
+	}{
+		{"automount before access", MountSpec{Path: "/mnt/auto", Source: "tmpfs", Options: []string{"x-systemd.automount"}}, mountInfo{FSType: "autofs", Source: "systemd-1"}, true},
+		{"automount after access", MountSpec{Path: "/mnt/auto", Source: "tmpfs", Options: []string{"x-systemd.automount"}}, mountInfo{FSType: "tmpfs", Source: "tmpfs"}, true},
+		{"autofs without automount", MountSpec{Path: "/mnt/auto", Source: "tmpfs", Options: []string{"defaults"}}, mountInfo{FSType: "autofs", Source: "systemd-1"}, false},
+		{"bind", MountSpec{Path: "/mnt/b", Source: "/srv/a", Options: []string{"bind", "ro"}}, mountInfo{Source: "/dev/vda1"}, true},
+		{"bind of another directory", MountSpec{Path: "/mnt/b", Source: "/srv/c", Options: []string{"rbind"}}, mountInfo{Source: "/dev/vda1"}, false},
+		{"bind of a missing source", MountSpec{Path: "/mnt/b", Source: "/srv/gone", Options: []string{"bind"}}, mountInfo{Source: "/dev/vda1"}, false},
+		{"file bind", MountSpec{Path: "/mnt/file-mount", Source: "/srv/file", Options: []string{"bind"}}, mountInfo{Source: "/dev/vda1"}, true},
+		{"uuid", MountSpec{Source: "UUID=aa"}, mountInfo{Source: "/dev/loop0"}, true},
+		{"uuid of another device", MountSpec{Source: "UUID=aa"}, mountInfo{Source: "/dev/loop1"}, false},
+		{"uuid nobody has", MountSpec{Source: "UUID=bb"}, mountInfo{Source: "/dev/loop0"}, false},
+		{"label through a link", MountSpec{Source: "LABEL=data"}, mountInfo{Source: "/dev/mapper/vg-lv"}, true},
+		{"partuuid", MountSpec{Source: "PARTUUID=p1"}, mountInfo{Source: "/dev/vdb1"}, true},
+		{"device link", MountSpec{Source: "/dev/mapper/vg-lv"}, mountInfo{Source: "/dev/dm-0"}, true},
+		{"device", MountSpec{Source: "/dev/vdb1"}, mountInfo{Source: "/dev/vdb1"}, true},
+		{"other device", MountSpec{Source: "/dev/vdb1"}, mountInfo{Source: "/dev/dm-0"}, false},
+		{"missing device as written", MountSpec{Source: "/dev/vdz9"}, mountInfo{Source: "/dev/vdz9"}, true},
+		{"image file", MountSpec{Source: "/var/tmp/i.img", Options: []string{"loop"}}, mountInfo{Source: "/dev/loop0"}, true},
+		{"image file through a link", MountSpec{Source: "/images/x.img"}, mountInfo{Source: "/dev/loop0"}, true},
+		{"deleted image file", MountSpec{Source: "/var/tmp/j.img"}, mountInfo{Source: "/dev/loop1"}, false},
+		{"image file on another loop", MountSpec{Source: "/var/tmp/j.img"}, mountInfo{Source: "/dev/loop0"}, false},
+		{"tmpfs", MountSpec{Source: "tmpfs"}, mountInfo{FSType: "tmpfs", Source: "tmpfs"}, true},
+		{"tmpfs under another name", MountSpec{Source: "tmpfs"}, mountInfo{FSType: "tmpfs", Source: "shm"}, false},
+		{"nfs shown as nfs4", MountSpec{Source: "127.0.0.1:/srv/tend-export", FSType: "nfs"}, mountInfo{FSType: "nfs4", Source: "127.0.0.1:/srv/tend-export"}, true},
+		{"cifs", MountSpec{Source: "//host/share"}, mountInfo{Source: "//host/share"}, true},
+		// NFSv4 lists the export path rebuilt from its directories, NFSv3
+		// as written; CIFS drops a trailing slash.
+		{"nfs with a trailing slash", MountSpec{Source: "127.0.0.1:/srv/tend-export/"}, mountInfo{FSType: "nfs4", Source: "127.0.0.1:/srv/tend-export"}, true},
+		{"nfs with doubled slashes", MountSpec{Source: "nas://srv//tend-export"}, mountInfo{FSType: "nfs4", Source: "nas:/srv/tend-export"}, true},
+		{"nfsv3 as written", MountSpec{Source: "nas:/srv/tend-export/"}, mountInfo{FSType: "nfs", Source: "nas:/srv/tend-export/"}, true},
+		{"nfs root", MountSpec{Source: "nas:/"}, mountInfo{FSType: "nfs4", Source: "nas:/"}, true},
+		{"nfs over ipv6", MountSpec{Source: "[fd00::1]:/srv/x/"}, mountInfo{FSType: "nfs4", Source: "[fd00::1]:/srv/x"}, true},
+		{"nfs of a subdirectory", MountSpec{Source: "nas:/srv/tend-export/a"}, mountInfo{FSType: "nfs4", Source: "nas:/srv/tend-export"}, false},
+		{"nfs of another host", MountSpec{Source: "nas2:/srv/tend-export"}, mountInfo{FSType: "nfs4", Source: "nas:/srv/tend-export"}, false},
+		{"cifs with a trailing slash", MountSpec{Source: "//host/share/"}, mountInfo{FSType: "cifs", Source: "//host/share"}, true},
+		{"cifs of another share", MountSpec{Source: "//host/share2"}, mountInfo{FSType: "cifs", Source: "//host/share"}, false},
+		// A share is never looked up as a local path, here a file.
+		{"cifs named as a local file", MountSpec{Source: "//host/files/"}, mountInfo{FSType: "cifs", Source: "//host/files"}, true},
+	}
+	for _, c := range cases {
+		got, err := c.s.mounts(c.top, p)
+		if err != nil || got != c.want {
+			t.Errorf("%s: %v %v, want %v", c.name, got, err, c.want)
+		}
+	}
+	if _, err := (&MountSpec{Source: "UUID=broken"}).mounts(mountInfo{Source: "/dev/loop0"}, p); err == nil {
+		t.Errorf("a failing blkid is no error")
+	}
+	if _, err := (&MountSpec{Path: "/mnt/gone", Source: "/srv/a", Options: []string{"bind"}}).mounts(mountInfo{}, p); err == nil {
+		t.Errorf("a missing mount point is no error")
+	}
+}
+
+// mountinfoAt points mountinfoPath at a file holding content for one test.
+func mountinfoAt(t *testing.T, content string) {
+	path := filepath.Join(t.TempDir(), "mountinfo")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := mountinfoPath
+	mountinfoPath = path
+	t.Cleanup(func() { mountinfoPath = old })
+}
+
+func TestMountRead(t *testing.T) {
+	dir := t.TempDir()
+	point := filepath.Join(dir, "mnt", "tend x")
+	if err := os.MkdirAll(point, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	escaped := fstabEscape(point)
+	fstab := filepath.Join(dir, "fstab")
+	fstabAt(t, fstab)
+	c := &resource.Ctx{Context: context.Background()}
+	s := &MountSpec{Path: point, Source: "tmpfs", FSType: "tmpfs", Options: []string{"size=16m"}}
+	read := func() (mountObserved, bool) {
+		t.Helper()
+		o, ok, err := (mountImpl{}).Read(c, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o, ok
+	}
+
+	// Nothing: absent, no fstab file at all.
+	mountinfoAt(t, "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n")
+	if o, ok := read(); ok || len(o.Fstab) != 0 || o.Fstab == nil || o.Mounted == nil || *o.Mounted != "" {
+		t.Fatalf("nothing: %+v %v", o, ok)
+	}
+	// Another filesystem mounted, no entry: it exists, adopted.
+	mountinfoAt(t, "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n30 2 0:40 / "+escaped+" rw - ext4 /dev/vdb1 rw\n")
+	if o, ok := read(); !ok || len(o.Fstab) != 0 || *o.Mounted != "/dev/vdb1" {
+		t.Fatalf("other mount: %+v %v", o, ok)
+	}
+	// The spec's source, under the entry tend writes: converged.
+	if err := os.WriteFile(fstab, []byte("# x\ntmpfs\t"+escaped+" tmpfs size=16m\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mountinfoAt(t, "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n30 2 0:40 / "+escaped+" rw - tmpfs tmpfs rw\n")
+	o, ok := read()
+	want, _ := mountImpl{}.Desired(c, s)
+	if !ok || !reflect.DeepEqual(o, want) {
+		t.Fatalf("converged: %+v %v, want %+v", o, ok, want)
+	}
+	// fstab_only reads the entry alone.
+	only := *s
+	only.FstabOnly = true
+	if o, ok, err := (mountImpl{}).Read(c, &only); err != nil || !ok || o.Mounted != nil {
+		t.Fatalf("fstab_only: %+v %v %v", o, ok, err)
+	}
+	// A symlink at the mount point is an error.
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(point, link); err != nil {
+		t.Fatal(err)
+	}
+	ls := &MountSpec{Path: link, Source: "tmpfs", FSType: "tmpfs", Options: []string{"defaults"}}
+	if _, _, err := (mountImpl{}).Read(c, ls); err == nil || err.Error() != link+" is a symlink: mount at the path it points to" {
+		t.Fatalf("symlink: %v", err)
+	}
+	// A symlink above it is followed, as the kernel lists the mount point.
+	via := &MountSpec{Path: filepath.Join(link, "sub"), Source: "tmpfs", FSType: "tmpfs", Options: []string{"defaults"}}
+	mountinfoAt(t, "30 2 0:40 / "+fstabEscape(filepath.Join(point, "sub"))+" rw - tmpfs tmpfs rw\n")
+	if o, _, err := (mountImpl{}).Read(c, via); err != nil || *o.Mounted != "tmpfs" {
+		t.Fatalf("through a link: %+v %v", o, err)
+	}
+}
+
+func TestMountManagedPaths(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mnt", "data")
+	got, err := mountImpl{}.ManagedPaths(nil, &MountSpec{Path: path})
+	if err != nil || !reflect.DeepEqual(got, []string{path}) {
+		t.Fatalf("%q %v", got, err)
+	}
+	// Under a symlink, the path it leads to counts too: a purging directory
+	// there must not RemoveAll into the mounted filesystem.
+	real := filepath.Join(dir, "real")
+	if err := os.Mkdir(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	via := filepath.Join(dir, "link", "data")
+	got, err = mountImpl{}.ManagedPaths(nil, &MountSpec{Path: via})
+	if err != nil || !reflect.DeepEqual(got, []string{via, filepath.Join(real, "data")}) {
+		t.Fatalf("through a link: %q %v", got, err)
+	}
+}
+
+func TestMountPoint(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a", "b", "c")
+	created, err := makeMountPoint(path)
+	if err != nil || created != filepath.Join(dir, "a") {
+		t.Fatalf("created %q %v", created, err)
+	}
+	for _, p := range []string{filepath.Join(dir, "a"), filepath.Join(dir, "a", "b"), path} {
+		if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0o755 {
+			t.Fatalf("%s: %v %v", p, fi.Mode(), err)
+		}
+	}
+	if again, err := makeMountPoint(path); err != nil || again != "" {
+		t.Fatalf("again: %q %v", again, err)
+	}
+
+	// A file someone left in a parent keeps it, and what is above it.
+	if err := os.WriteFile(filepath.Join(dir, "a", "keep"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeMountPoint(nil, path, created, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a", "b")); !os.IsNotExist(err) {
+		t.Fatalf("b stayed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a")); err != nil {
+		t.Fatalf("a went: %v", err)
+	}
+	// Run again, with nothing left to remove, it does nothing.
+	os.Remove(filepath.Join(dir, "a", "keep"))
+	if err := removeMountPoint(nil, path, created, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a")); !os.IsNotExist(err) {
+		t.Fatalf("a stayed: %v", err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("the directory above went: %v", err)
+	}
+
+	// A directory a resource in the config keeps stays; created "" or
+	// outside path removes nothing.
+	if _, err := makeMountPoint(path); err != nil {
+		t.Fatal(err)
+	}
+	c := &resource.Ctx{Managed: map[string]bool{filepath.Join(dir, "a", "b"): true}}
+	if err := removeMountPoint(c, path, created, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a", "b")); err != nil {
+		t.Fatalf("a kept directory went: %v", err)
+	}
+	for _, other := range []string{"", filepath.Join(dir, "x")} {
+		if err := removeMountPoint(nil, filepath.Join(dir, "a", "b"), other, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "a", "b")); err != nil {
+			t.Fatalf("created %q removed: %v", other, err)
+		}
+	}
+}
+
+func TestMountFileBind(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "resolv.conf")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	point := filepath.Join(dir, "mnt", "resolv.conf")
+	s := &MountSpec{Path: point, Source: file, FSType: "none", Options: []string{"bind"}}
+	mountinfoAt(t, "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n")
+	_, _, err := mountNow(&resource.Ctx{Context: context.Background()}, s, true, nil)
+	if err == nil || err.Error() != "mount point "+point+" does not exist: a file is bind-mounted only onto a file; create it first, with a file resource in depends_on" {
+		t.Fatalf("missing file mount point: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(point)); !os.IsNotExist(err) {
+		t.Fatalf("a directory was made: %v", err)
+	}
+	// A directory source, or an existing mount point, passes.
+	for _, ok := range []*MountSpec{
+		{Path: point, Source: dir, Options: []string{"rbind"}},
+		{Path: file, Source: file, Options: []string{"bind"}},
+		{Path: point, Source: filepath.Join(dir, "gone"), Options: []string{"bind"}},
+		{Path: point, Source: file, Options: []string{"defaults"}},
+	} {
+		if err := ok.checkFileBind(); err != nil {
+			t.Errorf("%+v: %v", ok, err)
+		}
+	}
+}
+
+// fakeMount puts mount and umount first on PATH, without anything else:
+// each logs its name and arguments to the returned file, a line per run,
+// and fails while TEND_FAIL names it ("umount": busy) or, for a remount,
+// "remount" (the kernel refuses).
+func fakeMount(t *testing.T) (log string) {
+	t.Helper()
+	dir := t.TempDir()
+	log = filepath.Join(dir, "log")
+	for name, fail := range map[string]string{
+		"mount": `case " $TEND_FAIL $1 $2" in *" remount -o remount"*) echo "mount: cannot remount" >&2; exit 32;; esac
+case " $TEND_FAIL mount $1" in *" mount mount --target"*) echo "mount: wrong fs type" >&2; exit 32;; esac`,
+		"umount": `case " $TEND_FAIL " in *" umount "*) echo "umount: $1: target is busy." >&2; exit 32;; esac`,
+	} {
+		script := "#!/bin/sh\necho \"" + name + " $*\" >> " + log + "\n" + fail + "\n"
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TEND_FAIL", "")
+	return log
+}
+
+// mountRan lists the commands fakeMount logged, and forgets them.
+func mountRan(t *testing.T, log string) []string {
+	t.Helper()
+	b, err := os.ReadFile(log)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(log)
+	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+}
+
+func TestDroppedOptions(t *testing.T) {
+	for _, c := range []struct {
+		old, options, want []string
+	}{
+		{[]string{"size=8m"}, []string{"defaults"}, []string{"size=8m"}},
+		{[]string{"size=8m", "mode=1777"}, []string{"size=16m"}, []string{"mode=1777"}},
+		{[]string{"data=journal", "noatime"}, []string{"noatime"}, []string{"data=journal"}},
+		// A remount resets VFS flags; mount's own options never reach the
+		// kernel.
+		{[]string{"ro", "noexec", "nosuid", "nodev", "sync", "noatime", "lazytime", "bind"}, []string{"defaults"}, nil},
+		{[]string{"defaults", "noauto", "nofail", "_netdev", "user", "users", "loop", "offset=4096", "comment=x", "x-systemd.automount", "X-mount.mkdir", "verity.roothash=ab"}, []string{"rw"}, nil},
+		// Named again, as such or turned around, it is not dropped.
+		{[]string{"nobarrier", "acl", "commit=5"}, []string{"barrier", "noacl", "commit=60"}, nil},
+		{[]string{`context="system_u:object_r:tmp_t:s0"`}, []string{"defaults"}, []string{`context="system_u:object_r:tmp_t:s0"`}},
+		{nil, []string{"size=8m"}, nil},
+	} {
+		if got := droppedOptions(c.old, c.options); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("droppedOptions(%q, %q) = %q, want %q", c.old, c.options, got, c.want)
+		}
+	}
+}
+
+// TestRemount: a remount changes only what it names, so an option of the
+// filesystem the new entry drops takes a fresh mount, unless the
+// filesystem is busy or would lose its files.
+func TestRemount(t *testing.T) {
+	log := fakeMount(t)
+	const p = "/mnt/x"
+	for _, c := range []struct {
+		name, fstype string
+		old, options []string
+		fail         string
+		restore      bool
+		cmds         []string
+		again        bool
+		logged, err  string
+	}{
+		{"named options", "ext4", []string{"defaults"}, []string{"noatime"}, "", false,
+			[]string{"mount -o remount --target /mnt/x"}, false, "", ""},
+		{"a VFS flag dropped", "ext4", []string{"noexec", "nodev"}, []string{"defaults"}, "", false,
+			[]string{"mount -o remount,relatime --target /mnt/x"}, false, "", ""},
+		{"a value changed", "tmpfs", []string{"size=8m"}, []string{"size=16m", "noexec"}, "", false,
+			[]string{"mount -o remount,relatime --target /mnt/x"}, false, "", ""},
+		{"a bind mount", "ext4", []string{"bind", "ro"}, []string{"bind"}, "", false,
+			[]string{"mount -o remount,bind,relatime --target /mnt/x"}, false, "", ""},
+		{"ext4 data= dropped", "ext4", []string{"data=journal"}, []string{"defaults"}, "", false,
+			[]string{"umount /mnt/x", "mount --target /mnt/x"}, true, "", ""},
+		{"busy", "ext4", []string{"data=journal"}, []string{"defaults"}, "umount", false,
+			[]string{"umount /mnt/x", "mount -o remount,relatime --target /mnt/x"}, false,
+			"dropping data=journal from /mnt/x applies at its next mount: a remount keeps it, and it cannot be unmounted now: umount: /mnt/x: target is busy.", ""},
+		{"busy, a password dropped", "cifs", []string{"password=hunter2", "vers=3.0"}, []string{"credentials=/etc/c"}, "umount", false,
+			[]string{"umount /mnt/x", "mount -o remount,relatime --target /mnt/x"}, false,
+			"dropping password=sha256:" + sha256Hex([]byte("hunter2")) + ",vers=3.0 from /mnt/x applies at its next mount: a remount keeps it, and it cannot be unmounted now: umount: /mnt/x: target is busy.", ""},
+		{"tmpfs", "tmpfs", []string{"size=8m", "mode=1777"}, []string{"noexec"}, "", false,
+			[]string{"mount -o remount,relatime --target /mnt/x"}, false,
+			"dropping size=8m,mode=1777 from /mnt/x applies at its next mount: a remount keeps it, and unmounting tmpfs would delete its files", ""},
+		{"the kernel refuses", "ext4", []string{"defaults"}, []string{"data=journal"}, "remount", false,
+			[]string{"mount -o remount,relatime --target /mnt/x", "umount /mnt/x", "mount --target /mnt/x"}, true, "", ""},
+		// A tmpfs is never mounted afresh: it would lose its files.
+		{"the kernel refuses tmpfs", "tmpfs", []string{"size=32m"}, []string{"size=8m"}, "remount", false,
+			[]string{"mount -o remount,relatime --target /mnt/x"}, false, "",
+			"the kernel refuses to remount tmpfs at /mnt/x with size=8m: mount: cannot remount; tend does not unmount it, which would delete its files: unmount it yourself, and the next apply mounts it with these options"},
+		{"the kernel refuses tmpfs, an option dropped", "tmpfs", []string{"size=32m", "mode=1777"}, []string{"size=8m"}, "remount", false,
+			[]string{"mount -o remount,relatime --target /mnt/x"}, false, "",
+			"the kernel refuses to remount tmpfs at /mnt/x with size=8m: mount: cannot remount; tend does not unmount it, which would delete its files: unmount it yourself, and the next apply mounts it with these options"},
+		{"the kernel refuses tmpfs at removal", "tmpfs", []string{"size=32m"}, []string{"size=8m"}, "remount", true,
+			[]string{"mount -o remount,relatime --target /mnt/x"}, false,
+			"size=8m on /mnt/x applies at its next mount: the kernel refuses to remount tmpfs with it (mount: cannot remount), and unmounting it would delete its files", ""},
+	} {
+		t.Setenv("TEND_FAIL", c.fail)
+		var logged []string
+		ctx := &resource.Ctx{Context: context.Background(), Log: func(m string) { logged = append(logged, m) }}
+		again, err := remount(ctx, p, &mountInfo{Point: p, FSType: c.fstype}, c.old, c.options, c.restore)
+		if fmt.Sprint(err) != fmt.Sprint(errorOrNil(c.err)) || again != c.again {
+			t.Errorf("%s: unmounted %v, %v, want %v, %q", c.name, again, err, c.again, c.err)
+		}
+		if got := mountRan(t, log); !reflect.DeepEqual(got, c.cmds) {
+			t.Errorf("%s: ran %q, want %q", c.name, got, c.cmds)
+		}
+		if got := strings.Join(logged, "\n"); got != c.logged {
+			t.Errorf("%s: logged %q, want %q", c.name, got, c.logged)
+		}
+	}
+}
+
+// errorOrNil is an error with the text, nil for "".
+func errorOrNil(text string) error {
+	if text == "" {
+		return nil
+	}
+	return errors.New(text)
+}
+
+// TestMountPointMarked: the directories tend makes for a mount point
+// carry its mark, so removal finds them without undo data, as when an
+// Update made them.
+func TestMountPointMarked(t *testing.T) {
+	dir := t.TempDir()
+	needXattr(t, dir, "x")
+	path := filepath.Join(dir, "a", "b")
+	gone := func(p string) bool {
+		_, err := os.Lstat(p)
+		return os.IsNotExist(err)
+	}
+	if _, err := makeMountPoint(path); err != nil {
+		t.Fatal(err)
+	}
+	// Rolling back a failed mount removes only what that call made.
+	if err := removeMountPoint(nil, path, "", false); err != nil || gone(path) {
+		t.Fatalf("unmarked removal: %v, removed %v", err, gone(path))
+	}
+	if err := removeMountPoint(nil, path, "", true); err != nil || !gone(filepath.Join(dir, "a")) || gone(dir) {
+		t.Fatalf("marked removal: %v", err)
+	}
+	// A directory someone else made stops it.
+	if err := os.Mkdir(filepath.Join(dir, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if created, err := makeMountPoint(path); err != nil || created != path {
+		t.Fatalf("created %q %v", created, err)
+	}
+	if err := removeMountPoint(nil, path, "", true); err != nil || !gone(path) || gone(filepath.Join(dir, "a")) {
+		t.Fatalf("theirs: %v", err)
+	}
+	// What a removal run before removed is passed.
+	deep := filepath.Join(dir, "c", "d")
+	if _, err := makeMountPoint(deep); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(deep)
+	if err := removeMountPoint(nil, deep, "", true); err != nil || !gone(filepath.Join(dir, "c")) {
+		t.Fatalf("run again: %v", err)
+	}
+}
+
+// TestMountKeepUnlisted: what was mounted at the path before tend, which
+// /etc/fstab does not list, is never unmounted: removal could not mount it
+// again.
+func TestMountKeepUnlisted(t *testing.T) {
+	c := &resource.Ctx{Context: context.Background()}
+	s := &MountSpec{Path: "/mnt/h", Source: "tmpfs", FSType: "tmpfs", Options: []string{"size=8m"}}
+	loop, tmpfs := "/dev/loop0", "tmpfs"
+	const refused = "/mnt/h has /dev/loop0 mounted, which /etc/fstab does not list: tend could not mount it again when the resource is removed; unmount it first, or list it in /etc/fstab"
+	if _, err := (mountImpl{}).Create(c, s, &mountObserved{Fstab: []string{}, Mounted: &loop}); err == nil || err.Error() != refused {
+		t.Fatalf("create: %v", err)
+	}
+	vdb := &MountSpec{Path: "/mnt/h", Source: "/dev/vdb1", FSType: "ext4", Options: []string{"defaults"}}
+	for _, k := range []struct {
+		s       *MountSpec
+		mounted *string
+		was     string
+		listed  bool
+		refused bool
+	}{
+		{s, &loop, loop, false, true},
+		{s, &loop, loop, true, false},     // its entry comes back, and mounts it
+		{s, &tmpfs, tmpfs, false, false},  // the source: left mounted
+		{s, &loop, "", false, false},      // mounted since tend: no original
+		{vdb, &tmpfs, tmpfs, false, true}, // a new source in place of the original
+		{vdb, nil, tmpfs, false, false},   // fstab_only: Read leaves mounts out
+		{&MountSpec{Path: "/mnt/h", Source: "tmpfs", FstabOnly: true}, &loop, loop, false, false},
+	} {
+		if err := k.s.keepUnlisted(k.mounted, k.was, k.listed); (err != nil) != k.refused {
+			t.Errorf("%+v %v %q listed %v: %v", k.s, k.mounted, k.was, k.listed, err)
+		}
+	}
+}
+
+// TestMountFstabOnlyRecordsMounted: fstab_only does not observe what is
+// mounted, but Create records it (conventions 3.5), so removal after
+// fstab_only is turned off leaves mounted what was before tend.
+func TestMountFstabOnlyRecordsMounted(t *testing.T) {
+	bootedAt(t, filepath.Join(t.TempDir(), "none"))
+	log := fakeMount(t)
+	dir := t.TempDir()
+	point := filepath.Join(dir, "pre")
+	if err := os.Mkdir(point, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fstab := filepath.Join(dir, "fstab")
+	fstabAt(t, fstab)
+	line := "tmpfs " + point + " tmpfs size=8m 0 0\n"
+	if err := os.WriteFile(fstab, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mountinfoAt(t, "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n30 2 0:40 / "+point+" rw - tmpfs tmpfs rw\n")
+	c := &resource.Ctx{Context: context.Background()}
+	s := &MountSpec{Path: point, Source: "tmpfs", FSType: "tmpfs", Options: []string{"size=8m"}, FstabOnly: true}
+	o, ok, err := (mountImpl{}).Read(c, s)
+	if err != nil || !ok || o.Mounted != nil {
+		t.Fatalf("read: %+v %v %v", o, ok, err)
+	}
+	d, err := (mountImpl{}).Create(c, s, &o)
+	if err != nil || d.WasMounted != "tmpfs" {
+		t.Fatalf("create: %+v %v", d, err)
+	}
+	on := *s
+	on.FstabOnly = false
+	if err := (mountImpl{}).Delete(c, &on, state.Adopted, d); err != nil {
+		t.Fatal(err)
+	}
+	if got := mountRan(t, log); got != nil {
+		t.Fatalf("ran %q", got)
+	}
+	if b, _ := os.ReadFile(fstab); string(b) != line {
+		t.Fatalf("fstab: %q", b)
+	}
+	// A symlink at the path is no mount point of tend's: nothing recorded.
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(point, link); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := (mountImpl{}).Create(c, &MountSpec{Path: link, Source: "tmpfs", FSType: "tmpfs", Options: []string{"defaults"}, FstabOnly: true}, nil); err != nil || d.WasMounted != "" {
+		t.Fatalf("symlink: %+v %v", d, err)
+	}
+}
+
+// TestMountDeleteRestoresOptions: removing an adopted mount gives it the
+// options of its entry back, also those a remount would keep.
+func TestMountDeleteRestoresOptions(t *testing.T) {
+	bootedAt(t, filepath.Join(t.TempDir(), "none"))
+	log := fakeMount(t)
+	dir := t.TempDir()
+	fstab := filepath.Join(dir, "fstab")
+	fstabAt(t, fstab)
+	var logged []string
+	c := &resource.Ctx{Context: context.Background(), Log: func(m string) { logged = append(logged, m) }}
+	for _, k := range []struct {
+		fstype, source, theirs string
+		ours                   []string
+		fail                   string
+		cmds                   []string
+		logged                 string
+	}{
+		// A disk: mounted afresh, as a remount keeps data=journal.
+		{"ext4", "/dev/tend-test-vdb1", "defaults", []string{"data=journal"}, "",
+			[]string{"umount " + dir + "/m", "mount --target " + dir + "/m"}, ""},
+		// tmpfs: its files stay, so does size= until the next mount.
+		{"tmpfs", "tmpfs", "defaults", []string{"size=8m"}, "",
+			[]string{"mount -o remount,relatime --target " + dir + "/m"},
+			"dropping size=8m from " + dir + "/m applies at its next mount: a remount keeps it, and unmounting tmpfs would delete its files"},
+		// What a remount gives.
+		{"ext4", "/dev/tend-test-vdb1", "noexec", []string{"noatime"}, "",
+			[]string{"mount -o remount,relatime --target " + dir + "/m"}, ""},
+		// The kernel refuses the original size, below what the tmpfs holds
+		// now: its files stay, and the size it had applies at the next
+		// mount.
+		{"tmpfs", "tmpfs", "size=8m", []string{"size=32m"}, "remount",
+			[]string{"mount -o remount,relatime --target " + dir + "/m"},
+			"size=8m on " + dir + "/m applies at its next mount: the kernel refuses to remount tmpfs with it (mount: cannot remount), and unmounting it would delete its files"},
+	} {
+		t.Setenv("TEND_FAIL", k.fail)
+		logged = nil
+		point := filepath.Join(dir, "m")
+		s := &MountSpec{Path: point, Source: k.source, FSType: k.fstype, Options: k.ours}
+		original := k.source + " " + point + " " + k.fstype + " " + k.theirs + " 0 0"
+		if err := os.WriteFile(fstab, []byte(s.line()+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mountinfoAt(t, "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n30 2 0:40 / "+point+" rw - "+k.fstype+" "+k.source+" rw\n")
+		d := mountData{Lines: []origLine{{Index: 0, Text: []byte(original + "\n")}}, WasMounted: k.source}
+		if err := (mountImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+			t.Fatal(err)
+		}
+		if got := mountRan(t, log); !reflect.DeepEqual(got, k.cmds) {
+			t.Errorf("%s %q: ran %q, want %q", k.fstype, k.ours, got, k.cmds)
+		}
+		if got := strings.Join(logged, "\n"); got != k.logged {
+			t.Errorf("%s %q: logged %q, want %q", k.fstype, k.ours, got, k.logged)
+		}
+		if b, _ := os.ReadFile(fstab); string(b) != original+"\n" {
+			t.Errorf("fstab: %q", b)
+		}
+	}
+}
+
+// TestMountTopReadsMountinfo: a mount listed at the path is read from
+// mountinfo alone, never by a stat of the path, which waits for the
+// server of a hard NFS mount that does not answer. A path the agent may
+// not stat stands in for one.
+func TestMountTopReadsMountinfo(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may stat any path")
+	}
+	dir := t.TempDir()
+	fstabAt(t, filepath.Join(dir, "fstab"))
+	locked := filepath.Join(dir, "locked")
+	point := filepath.Join(locked, "nfs")
+	if err := os.MkdirAll(point, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	c := &resource.Ctx{Context: context.Background()}
+	s := &MountSpec{Path: point, Source: "127.0.0.1:/srv/tend-export", FSType: "nfs", Options: []string{"_netdev"}}
+	mountinfoAt(t, "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n30 2 0:40 / "+fstabEscape(point)+" rw - nfs4 127.0.0.1:/srv/tend-export rw\n")
+	if o, ok, err := (mountImpl{}).Read(c, s); err != nil || !ok || *o.Mounted != s.Source {
+		t.Fatalf("listed: %+v %v %v", o, ok, err)
+	}
+	// Nothing listed: the path is looked at, for a symlink.
+	mountinfoAt(t, "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n")
+	if _, _, err := (mountImpl{}).Read(c, s); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("not listed: %v", err)
+	}
+}
+
+// fakeSystemctl puts systemctl and systemd-escape on PATH: systemctl logs
+// to log as fakeMount does, and its stop writes the file
+// $TEND_AFTER_STOP over $TEND_MOUNTINFO, as stopping an automount
+// unmounts what it mounted. Every unit is "tend-m.<suffix>".
+func fakeSystemctl(t *testing.T, log string) {
+	t.Helper()
+	dir := t.TempDir()
+	for name, script := range map[string]string{
+		"systemctl":      "echo \"systemctl $*\" >> " + log + "\n" + `if [ "$1" = stop ] && [ -n "$TEND_AFTER_STOP" ]; then cat "$TEND_AFTER_STOP" > "$TEND_MOUNTINFO"; fi`,
+		"systemd-escape": `echo "tend-m.${2#--suffix=}"`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestMountAutomountSwitchedOff: an entry that drops x-systemd.automount
+// stops its automount first, while systemd still has the unit, which
+// unmounts the autofs and what it mounted; the entry is then mounted. A
+// remount would leave the autofs under it and the automount running. A
+// tmpfs the automount mounted, which unmounting empties, is refused.
+func TestMountAutomountSwitchedOff(t *testing.T) {
+	dir := t.TempDir()
+	bootedAt(t, dir)
+	log := fakeMount(t)
+	fakeSystemctl(t, log)
+	fstab := filepath.Join(dir, "fstab")
+	fstabAt(t, fstab)
+	point := filepath.Join(dir, "m")
+	if err := os.Mkdir(point, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const root = "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n"
+	autofs := "40 2 0:50 / " + point + " rw - autofs systemd-1 rw,fd=5,direct\n"
+	afterStop := filepath.Join(dir, "after-stop")
+	if err := os.WriteFile(afterStop, []byte(root), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := &resource.Ctx{Context: context.Background()}
+	for _, k := range []struct {
+		name, source, fstype, onTop, fail string
+		cmds                              []string
+		err                               string
+	}{
+		{"idle", "tmpfs", "tmpfs", "", "",
+			[]string{"systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
+		{"an NFS share it mounted", "127.0.0.1:/srv/x", "nfs", "41 40 0:51 / " + point + " rw - nfs4 127.0.0.1:/srv/x rw\n", "",
+			[]string{"systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
+		{"a tmpfs it mounted", "tmpfs", "tmpfs", "41 40 0:51 / " + point + " rw - tmpfs tmpfs rw\n", "",
+			nil, "x-systemd.automount dropped from " + point + ": stopping its automount unmounts the tmpfs it mounted, which deletes its files; stop tend-m.automount yourself, and the next apply mounts it"},
+		// The new entry does not mount: the old one is back, its
+		// automount started again.
+		{"a failed mount", "tmpfs", "tmpfs", "", "mount",
+			[]string{"systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point, "systemctl daemon-reload", "systemctl start tend-m.automount"},
+			"mount: exit status 32\nmount: wrong fs type"},
+	} {
+		t.Setenv("TEND_FAIL", k.fail)
+		old := k.source + " " + fstabEscape(point) + " " + k.fstype + " x-systemd.automount,size=8m 0 0\n"
+		if err := os.WriteFile(fstab, []byte(old), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mountinfoAt(t, root+autofs+k.onTop)
+		t.Setenv("TEND_MOUNTINFO", mountinfoPath)
+		t.Setenv("TEND_AFTER_STOP", afterStop)
+		s := &MountSpec{Path: point, Source: k.source, FSType: k.fstype, Options: []string{"size=8m"}}
+		cur, _, err := (mountImpl{}).Read(c, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = (mountImpl{}).Update(c, s, cur, mountData{Lines: []origLine{{Index: 0, Text: []byte(old)}}})
+		if fmt.Sprint(err) != fmt.Sprint(errorOrNil(k.err)) {
+			t.Errorf("%s: %v, want %q", k.name, err, k.err)
+		}
+		if got := mountRan(t, log); !reflect.DeepEqual(got, k.cmds) {
+			t.Errorf("%s: ran %q, want %q", k.name, got, k.cmds)
+		}
+		want := s.line() + "\n"
+		if k.err != "" {
+			want = old
+		}
+		if b, _ := os.ReadFile(fstab); string(b) != want {
+			t.Errorf("%s: fstab %q, want %q", k.name, b, want)
+		}
+	}
+}

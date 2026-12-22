@@ -28,6 +28,7 @@ var hostType = cty.Object(map[string]cty.Type{
 		"ipv4": cty.List(cty.String),
 		"ipv6": cty.List(cty.String),
 	})),
+	"selinux": cty.String,
 })
 
 // hostValue converts facts to the `host` object.

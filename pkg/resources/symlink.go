@@ -85,7 +85,8 @@ func (linkImpl) Update(c *resource.Ctx, s *SymlinkSpec, _ linkObserved, _ linkDa
 	return link(s.Path, s.Target)
 }
 
-// link points path at target, replacing any link there atomically.
+// link points path at target, replacing what is there atomically. The
+// new link keeps the SELinux label of the link or file it replaces.
 func link(path, target string) error {
 	if err := refuseLockedEntry(path); err != nil {
 		return err
@@ -93,6 +94,10 @@ func link(path, target string) error {
 	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tend-link")
 	os.Remove(tmp)
 	if err := os.Symlink(target, tmp); err != nil {
+		return err
+	}
+	if err := copyLinkLabel(path, tmp); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {

@@ -288,6 +288,96 @@ systemd_service "s" {
 	}
 }
 
+// TestHostSELinux: configs guard SELinux resources with host.selinux,
+// which is known from facts and type-checks without them.
+func TestHostSELinux(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": `
+file "label" {
+  when    = host.selinux != "disabled"
+  path    = "/etc/tend-selinux"
+  content = host.selinux
+}
+file "always" {
+  path    = "/etc/tend-always"
+  content = ""
+}
+`})
+	for _, tc := range []struct{ selinux, want string }{
+		{"disabled", "file.always"},
+		{"enforcing", "file.label file.always"},
+		{"permissive", "file.label file.always"},
+	} {
+		t.Run(tc.selinux, func(t *testing.T) {
+			f := *testFacts
+			f.SELinux = tc.selinux
+			g, errs := load(t, Options{Dirs: []string{dir}, Facts: &f})
+			if errs != "" {
+				t.Fatal(errs)
+			}
+			var addrs []string
+			for _, r := range g.Resources {
+				addrs = append(addrs, r.Address())
+			}
+			if got := strings.Join(addrs, " "); got != tc.want {
+				t.Fatalf("resources: %s, want %s", got, tc.want)
+			}
+			if tc.selinux != "disabled" {
+				if got := spec(t, g, "file.label")["content"]; got != tc.selinux {
+					t.Fatalf("content = %v", got)
+				}
+			}
+		})
+	}
+	if _, errs := load(t, Options{Dirs: []string{dir}}); errs != "" {
+		t.Fatalf("partial load: %s", errs)
+	}
+	bad := write(t, map[string]string{"main.hcl": `
+file "a" {
+  when    = host.selinux.mode == "enforcing"
+  path    = "/etc/a"
+  content = ""
+}
+`})
+	if _, errs := load(t, Options{Dirs: []string{bad}}); !strings.Contains(errs, "primitive-typed value (string)") {
+		t.Fatalf("host.selinux is not a string: %q", errs)
+	}
+}
+
+func TestSELinuxBooleanValue(t *testing.T) {
+	boolean := func(value string) string {
+		return write(t, map[string]string{"main.hcl": `
+selinux_boolean "b" {
+  when  = host.selinux != "disabled"
+  name  = "httpd_can_network_connect"
+  value = ` + value + `
+}
+`})
+	}
+	f := *testFacts
+	f.SELinux = "enforcing"
+	for value, want := range map[string]bool{`true`: true, `false`: false, `"true"`: true, `"off" == "on"`: false} {
+		g, errs := load(t, Options{Dirs: []string{boolean(value)}, Facts: &f})
+		if errs != "" {
+			t.Fatalf("value = %s: %s", value, errs)
+		}
+		if got := spec(t, g, "selinux_boolean.b")["value"]; got != want {
+			t.Fatalf("value = %s: %v, want %v", value, got, want)
+		}
+	}
+	for value, want := range map[string]string{`"really-off"`: "value: a bool is required", `"on"`: "value: a bool is required", `1`: "value: bool required, but have number"} {
+		if _, errs := load(t, Options{Dirs: []string{boolean(value)}, Facts: &f}); !strings.Contains(errs, want) {
+			t.Fatalf("value = %s: %q", value, errs)
+		}
+	}
+	if _, errs := load(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": `
+selinux_boolean "b" {
+  name = "httpd_can_network_connect"
+}
+`})}, Facts: &f}); !strings.Contains(errs, `"value" is required`) {
+		t.Fatalf("without value: %q", errs)
+	}
+}
+
 func TestPartialLoadWithoutFacts(t *testing.T) {
 	dir := write(t, map[string]string{"main.hcl": `
 variable "secret" {}

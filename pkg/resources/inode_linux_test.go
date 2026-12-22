@@ -272,6 +272,22 @@ func TestLockedPaths(t *testing.T) {
 	check("writeFile", writeFile(f, []byte("x"), m, nil, ""), immutable)
 	_, err := editFile(f, nil, "", func(old []byte) ([]byte, error) { return []byte("x"), nil })
 	check("editFile", err, immutable)
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	_, err = editFileIn(r, "f", nil, func(old []byte) ([]byte, error) { return []byte("x"), nil })
+	check("editFileIn", err, immutable)
+	// An edit that changes nothing writes nothing, and a lock refuses only
+	// writes: adopting what a locked file already holds succeeds.
+	same := func(old []byte) ([]byte, error) { return old, nil }
+	if _, err := editFile(f, nil, "", same); err != nil {
+		t.Errorf("editFile, nothing changed: %v", err)
+	}
+	if _, err := editFileIn(r, "f", nil, same); err != nil {
+		t.Errorf("editFileIn, nothing changed: %v", err)
+	}
 	src := filepath.Join(dir, "src")
 	write(t, src, "src", 0o644)
 	check("copyFile", copyFile(src, f), immutable)
@@ -373,6 +389,21 @@ func TestLockedDirectory(t *testing.T) {
 	check("writeFile", writeFile(filepath.Join(d, "new"), []byte("x"), m, nil, ""))
 	_, err := editFile(inner, nil, "", func(old []byte) ([]byte, error) { return []byte("x"), nil })
 	check("editFile", err)
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	_, err = editFileIn(r, "d/f", nil, func(old []byte) ([]byte, error) { return []byte("x"), nil })
+	check("editFileIn", err)
+	// Nothing to write, nothing refused.
+	same := func(old []byte) ([]byte, error) { return old, nil }
+	if _, err := editFile(inner, nil, "", same); err != nil {
+		t.Errorf("editFile, nothing changed: %v", err)
+	}
+	if _, err := editFileIn(r, "d/f", nil, same); err != nil {
+		t.Errorf("editFileIn, nothing changed: %v", err)
+	}
 	check("removeFile", removeFile(inner))
 	check("link", link(filepath.Join(d, "l"), "/x"))
 	check("mkdirParents", mkdirParents(filepath.Join(d, "sub", "dir"), m))

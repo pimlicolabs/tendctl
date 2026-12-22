@@ -5,17 +5,21 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/engine"
@@ -176,12 +180,8 @@ func newSSHHost(t *testing.T) *host {
 	opts := strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS"))
 	password := os.Getenv("TEND_E2E_SUDO_PASSWORD")
 	h := &host{
-		t: t,
-		target: &target.Remote{
-			Transport:    &target.SSH{Destination: dest, Options: opts},
-			Binary:       target.SelfBinary(map[string]string{"linux/" + runtime.GOARCH: agentBinary}),
-			SudoPassword: password,
-		},
+		t:      t,
+		target: sshTarget(),
 		root: func(command string) *exec.Cmd {
 			// From /, as in a container: the login user's home may be
 			// closed to the other users that commands switch to.
@@ -193,6 +193,7 @@ func newSSHHost(t *testing.T) *host {
 		shared: true,
 	}
 	t.Cleanup(func() {
+		// h.target as it is now: reboot replaces the first one.
 		defer h.target.Close()
 		g := h.graph("")
 		p, err := h.target.Plan(context.Background(), g)
@@ -210,6 +211,19 @@ func newSSHHost(t *testing.T) *host {
 	})
 	h.readOS()
 	return h
+}
+
+// sshTarget reaches the droplet in TEND_E2E_SSH, with the ssh options in
+// TEND_E2E_SSH_OPTIONS and the sudo password in TEND_E2E_SUDO_PASSWORD.
+func sshTarget() *target.Remote {
+	return &target.Remote{
+		Transport: &target.SSH{
+			Destination: os.Getenv("TEND_E2E_SSH"),
+			Options:     strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS")),
+		},
+		Binary:       target.SelfBinary(map[string]string{"linux/" + runtime.GOARCH: agentBinary}),
+		SudoPassword: os.Getenv("TEND_E2E_SUDO_PASSWORD"),
+	}
 }
 
 func (h *host) readOS() {
@@ -275,6 +289,83 @@ func (h *host) install(pkgs ...string) {
 	default:
 		h.t.Fatalf("no package manager for %s", h.os.ID)
 	}
+}
+
+// reboot reboots the droplet and waits until it is back: ssh answers with
+// a new boot ID, cloud-init has finished, and the facts are read again.
+// Containers do not boot: on one, reboot skips the test. Fixtures made
+// before it are still undone after the test.
+func (h *host) reboot() {
+	h.t.Helper()
+	if !h.shared {
+		h.t.Skip("rebooting needs a droplet")
+	}
+	before, err := h.bootID()
+	if err != nil || before == "" {
+		h.t.Fatalf("read the boot ID: %q: %v", before, err)
+	}
+	// The ssh control master would die with the connection: end it now,
+	// which also removes its socket directory, so a new target is needed.
+	// It connects when first used, after the droplet is back.
+	h.target.Close()
+	h.target = sshTarget()
+	// systemd-run returns at once and PID 1 reboots 2 seconds later, so the
+	// ssh session that asks for it ends normally instead of being cut.
+	h.sh("systemd-run --on-active=2 systemctl reboot")
+	for deadline := time.Now().Add(5 * time.Minute); ; {
+		time.Sleep(5 * time.Second)
+		if id, err := h.bootID(); err == nil && id != "" && id != before {
+			break
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("the droplet did not come back within 5 minutes of rebooting")
+		}
+	}
+	if h.root("command -v cloud-init").Run() == nil {
+		out, err := h.root("cloud-init status --wait").CombinedOutput()
+		if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee.ExitCode() == 2 {
+			// cloud-init 23.4 and later: done, with recoverable errors, such
+			// as deprecated keys.
+			h.t.Logf("cloud-init finished with recoverable errors: %s", out)
+		} else if err != nil {
+			h.t.Fatalf("cloud-init status --wait: %v: %s", err, out)
+		}
+	}
+	h.readOS()
+}
+
+// bootID reads the host's boot ID, which changes at every boot, from
+// standard output alone: sudo's warnings on standard error, such as
+// "unable to resolve host" after a rename, never count. A try is killed
+// after 30 seconds, as an ssh connection can hang while the host shuts
+// down.
+func (h *host) bootID() (string, error) {
+	cmd := h.root("cat /proc/sys/kernel/random/boot_id")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.WaitDelay = time.Second
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	timer := time.AfterFunc(30*time.Second, func() { cmd.Process.Kill() })
+	err := cmd.Wait()
+	timer.Stop()
+	return strings.TrimSpace(out.String()), err
+}
+
+// policyModule installs a CIL policy module for the test, as a fixture:
+// semodule -r <name> removes it once the test's resources are removed.
+// Register it before fixtures that use its types: undos run last-first,
+// so it is removed after them. semodule names a CIL module after its file,
+// and installing one again replaces it. Names are "tend" and lowercase
+// letters and digits, such as "tendbool".
+func (h *host) policyModule(name, cil string) {
+	h.t.Helper()
+	if !regexp.MustCompile(`^tend[a-z0-9]*$`).MatchString(name) {
+		h.t.Fatalf("policy module name %q: use tend and lowercase letters and digits", name)
+	}
+	file := "/var/tmp/" + name + ".cil"
+	h.fixture("printf '%s' "+quote(cil)+" > "+file+" && semodule -i "+file+" && rm -f "+file, "semodule -r "+name)
 }
 
 // selinux reports whether the host runs SELinux.
@@ -491,6 +582,46 @@ symlink "l" {
 		h.apply(h.graph(""))
 		if got := h.sh("cat /etc/linked"); got != "real\n" {
 			t.Fatalf("not restored: %q", got)
+		}
+	})
+}
+
+// TestSymlinkKeepsTheLinkLabel: a link tend puts in place of another keeps
+// the replaced link's SELinux label, which restorecon would otherwise flag,
+// and removing it puts the original target back under the same label.
+func TestSymlinkKeepsTheLinkLabel(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		if !h.selinux() {
+			t.Skip("needs SELinux")
+		}
+		h.fixture("ln -s /etc/hosts /etc/tend-link && chcon -h -t locale_t /etc/tend-link", "rm -f /etc/tend-link")
+		label := func() string {
+			t.Helper()
+			return strings.TrimSpace(h.sh("stat -c %C /etc/tend-link"))
+		}
+		if got := label(); !strings.Contains(got, ":locale_t:") {
+			t.Fatalf("fixture's label: %s", got)
+		}
+		g := h.graph(`
+symlink "l" {
+  path   = "/etc/tend-link"
+  target = "/etc/hostname"
+}`)
+		if got := summary(h.apply(g)); got != "symlink.l:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("readlink /etc/tend-link"); got != "/etc/hostname\n" {
+			t.Fatalf("link: %q", got)
+		}
+		if got := label(); !strings.Contains(got, ":locale_t:") {
+			t.Fatalf("label after apply: %s", got)
+		}
+		h.apply(h.graph(""))
+		if got := h.sh("readlink /etc/tend-link"); got != "/etc/hosts\n" {
+			t.Fatalf("not restored: %q", got)
+		}
+		if got := label(); !strings.Contains(got, ":locale_t:") {
+			t.Fatalf("label after removal: %s", got)
 		}
 	})
 }

@@ -199,8 +199,7 @@ func writeUnit(c *resource.Ctx, s *SystemdServiceSpec) error {
 	if err := writeFile(s.unitPath(), []byte(s.UnitFile), meta{Mode: "0644", Owner: "root", Group: "root"}, nil, ""); err != nil {
 		return err
 	}
-	_, err := c.Exec("systemctl", "daemon-reload")
-	return err
+	return daemonReload(c)
 }
 
 // convergeUnit sets whether the unit starts at boot and runs. restart restarts
@@ -254,7 +253,7 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, own state.Ownersh
 		if err := removeFile(s.unitPath()); err != nil {
 			return err
 		}
-		if _, err := c.Exec("systemctl", "daemon-reload"); err != nil {
+		if err := daemonReload(c); err != nil {
 			return err
 		}
 		c.Exec("systemctl", "reset-failed", s.Name)
@@ -272,11 +271,52 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, own state.Ownersh
 		}
 	}
 	if d.Backup != "" || d.WroteFile {
-		if _, err := c.Exec("systemctl", "daemon-reload"); err != nil {
+		if err := daemonReload(c); err != nil {
 			return err
 		}
 	}
 	orig := *s
 	orig.UnitFile, orig.Enabled, orig.Running = "", &d.Enabled, &d.Running
 	return convergeUnit(c, &orig, false)
+}
+
+// systemdRunDir is the directory systemd makes when it boots the host,
+// which sd_booted(3) checks. Unit tests point it elsewhere.
+var systemdRunDir = "/run/systemd/system"
+
+// systemdBooted reports whether systemd runs this host, as sd_booted(3)
+// decides: /run/systemd/system is a directory. Containers without
+// systemd have none, so types that tell a daemon about the files they
+// wrote skip it there.
+func systemdBooted() bool {
+	fi, err := os.Stat(systemdRunDir)
+	return err == nil && fi.IsDir()
+}
+
+// daemonReload makes systemd read unit files and /etc/fstab again, so the
+// units it generates match them. Without systemd (containers) it does
+// nothing: the next systemctl call that needs systemd fails with its own
+// message.
+func daemonReload(c *resource.Ctx) error {
+	if !systemdBooted() {
+		return nil
+	}
+	_, err := c.Exec("systemctl", "daemon-reload")
+	return err
+}
+
+// stopRunning stops unit when it runs, and does nothing otherwise. It makes
+// a daemon that caches a file tend wrote read it again: the next request,
+// a command or a D-Bus call, starts it, and it reads the file then. A
+// stop, not a restart: restarts count against systemd's start limit (5 in
+// 10 s), which a few changes in a row reach, and a restarted daemon runs
+// on for its idle timeout, so the next change restarts it again; and
+// before systemd 255 try-restart fails on a masked unit, while stop works
+// on one. Callers check systemdBooted first.
+func stopRunning(c *resource.Ctx, unit string) error {
+	if _, err := c.Exec("systemctl", "is-active", "--quiet", unit); err != nil {
+		return nil
+	}
+	_, err := c.Exec("systemctl", "stop", unit)
+	return err
 }

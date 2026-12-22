@@ -3,6 +3,7 @@ package facts
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -37,5 +38,36 @@ func TestReadOSRelease(t *testing.T) {
 				t.Fatalf("got %+v, want %+v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestReadSELinux(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct{ content, want string }{
+		{"1\n", "enforcing"},
+		{"1", "enforcing"},
+		{"0", "permissive"},
+		{"0\n", "permissive"},
+	} {
+		path := filepath.Join(dir, "enforce")
+		if err := os.WriteFile(path, []byte(tc.content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := readSELinux(path); err != nil || got != tc.want {
+			t.Errorf("readSELinux of %q = %q, %v; want %q", tc.content, got, err, tc.want)
+		}
+	}
+	if got, err := readSELinux(filepath.Join(dir, "missing", "enforce")); err != nil || got != "disabled" {
+		t.Errorf("a missing file gives %q, %v; want disabled", got, err)
+	}
+	path := filepath.Join(dir, "enforce")
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readSELinux(path); err == nil || err.Error() != `selinux: unexpected "x" in `+path {
+		t.Errorf("x gives %q, %v", got, err)
+	}
+	if got, err := readSELinux(dir); err == nil || !strings.HasPrefix(err.Error(), "selinux: ") {
+		t.Errorf("a directory gives %q, %v", got, err)
 	}
 }

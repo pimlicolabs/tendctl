@@ -1,0 +1,256 @@
+package resources
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+)
+
+func TestSwapFileNormalize(t *testing.T) {
+	for _, c := range []struct{ in, want SwapFileSpec }{
+		{SwapFileSpec{Path: "/swapfile", Size: "512M"}, SwapFileSpec{Path: "/swapfile", Size: "512M"}},
+		{SwapFileSpec{Path: "/swapfile", Size: "1024M"}, SwapFileSpec{Path: "/swapfile", Size: "1G"}},
+		{SwapFileSpec{Path: "/swapfile", Size: "3072M"}, SwapFileSpec{Path: "/swapfile", Size: "3G"}},
+		{SwapFileSpec{Path: "/swapfile", Size: "1536M"}, SwapFileSpec{Path: "/swapfile", Size: "1536M"}},
+		{SwapFileSpec{Path: "/var/swap/tend.swap", Size: "2G"}, SwapFileSpec{Path: "/var/swap/tend.swap", Size: "2G"}},
+		{SwapFileSpec{Path: "/swap.img", Absent: true}, SwapFileSpec{Path: "/swap.img", Absent: true}},
+	} {
+		s := c.in
+		if err := s.Normalize(); err != nil || s != c.want {
+			t.Errorf("%+v: %+v %v, want %+v", c.in, s, err, c.want)
+		}
+	}
+	for _, c := range []struct {
+		s    SwapFileSpec
+		want string
+	}{
+		{SwapFileSpec{Path: "swapfile", Size: "1G"}, "must be absolute"},
+		{SwapFileSpec{Path: "/swap/../file", Size: "1G"}, "is not clean"},
+		{SwapFileSpec{Path: "/", Size: "1G"}, "root directory"},
+		{SwapFileSpec{Path: "/swap file", Size: "1G"}, "holds whitespace, a backslash or a control character"},
+		{SwapFileSpec{Path: "/swap\tfile", Size: "1G"}, "holds whitespace"},
+		{SwapFileSpec{Path: `/swap\file`, Size: "1G"}, "a backslash"},
+		{SwapFileSpec{Path: "/swap\x01", Size: "1G"}, "control character"},
+		{SwapFileSpec{Path: "/swapfile", Size: "1G", Absent: true}, "absent excludes size"},
+		{SwapFileSpec{Path: "/swapfile"}, "size is required unless absent is set"},
+		{SwapFileSpec{Path: "/swapfile", Size: "512"}, `size "512" must be mebibytes or gibibytes, such as "512M" or "2G"`},
+		{SwapFileSpec{Path: "/swapfile", Size: "0M"}, "must be mebibytes or gibibytes"},
+		{SwapFileSpec{Path: "/swapfile", Size: "01G"}, "must be mebibytes or gibibytes"},
+		{SwapFileSpec{Path: "/swapfile", Size: "1.5G"}, "must be mebibytes or gibibytes"},
+		{SwapFileSpec{Path: "/swapfile", Size: "512k"}, "must be mebibytes or gibibytes"},
+		{SwapFileSpec{Path: "/swapfile", Size: "2g"}, "must be mebibytes or gibibytes"},
+		{SwapFileSpec{Path: "/swapfile", Size: "1024B"}, "must be mebibytes or gibibytes"},
+		{SwapFileSpec{Path: "/swapfile", Size: " 1G"}, "must be mebibytes or gibibytes"},
+		{SwapFileSpec{Path: "/swapfile", Size: "9999999999999G"}, `size "9999999999999G" is too large`},
+	} {
+		s := c.s
+		if err := s.Normalize(); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%+v: %v, want %q", c.s, err, c.want)
+		}
+	}
+}
+
+func TestSwapSizes(t *testing.T) {
+	for n, want := range map[int64]string{
+		1 << 30:           "1G",
+		3 << 30:           "3G",
+		512 << 20:         "512M",
+		1536 << 20:        "1536M",
+		64<<20 + 4096:     "67112960B",
+		0:                 "0B",
+		(1 << 30) + 1<<20: "1025M",
+	} {
+		if got := sizeString(n); got != want {
+			t.Errorf("sizeString(%d) = %q, want %q", n, got, want)
+		}
+		if back, err := sizeBytes(want); err != nil || back != n {
+			t.Errorf("sizeBytes(%q) = %d %v, want %d", want, back, err, n)
+		}
+	}
+	for _, bad := range []string{"", "G", "1K", "-1G", "1.5G", "99999999999999G", "x"} {
+		if _, err := sizeBytes(bad); err == nil {
+			t.Errorf("sizeBytes(%q) passed", bad)
+		}
+	}
+}
+
+func TestSwapSignature(t *testing.T) {
+	page := make([]byte, 4096)
+	copy(page[4096-10:], "SWAPSPACE2")
+	if !hasSwapSignature(bytes.NewReader(page), 4096) {
+		t.Error("mkswap's page has no signature")
+	}
+	if hasSwapSignature(bytes.NewReader(page), 16384) {
+		t.Error("a signature at another page size")
+	}
+	if hasSwapSignature(bytes.NewReader(make([]byte, 4096)), 4096) {
+		t.Error("zeros have a signature")
+	}
+	if hasSwapSignature(bytes.NewReader(page[:100]), 4096) {
+		t.Error("a short file has a signature")
+	}
+	copy(page[4096-10:], "SWAP-SPACE")
+	if hasSwapSignature(bytes.NewReader(page), 4096) {
+		t.Error("the old signature counts")
+	}
+}
+
+func TestSwapActive(t *testing.T) {
+	swaps := []byte("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n" +
+		"/tend-swapfile\\040(deleted)              file\t\t65532\t\t0\t\t-2\n" +
+		"/swap.img                               file\t\t2097148\t\t0\t\t-3\n" +
+		"/var/my\\040disk/swapfile\u00a0x         file\t\t65532\t\t0\t\t-4\n" +
+		"/dev/zram0                              partition\t8388604\t\t0\t\t100\n")
+	for path, want := range map[string]bool{
+		"/swap.img":                        true,
+		"/var/my disk/swapfile\u00a0x":     true, // escaped by the kernel
+		"/var/my\\040disk/swapfile\u00a0x": false,
+		"/dev/zram0":                       true,
+		"/tend-swapfile":                   false, // deleted while active: another file
+		"/swap":                            false,
+		"Filename":                         true, // never an absolute path
+	} {
+		if got := swapActive(swaps, path); got != want {
+			t.Errorf("swapActive(%s) = %v, want %v", path, got, want)
+		}
+	}
+}
+
+func TestSwapSteps(t *testing.T) {
+	on := func(size string) *swapState { return &swapState{Size: size, Mode: "0600", Owner: "root", Active: true} }
+	file := func(size, mode, owner string, active bool) swapObserved {
+		return swapObserved{Size: size, Mode: mode, Owner: owner, Active: active}
+	}
+	for _, c := range []struct {
+		name string
+		cur  swapObserved
+		want *swapState
+		out  string
+	}{
+		{"new", swapObserved{}, on("64M"), "make fstab swapon"},
+		{"converged", file("64M", "0600", "root", true), on("64M"), "fstab"},
+		{"turned off by hand", file("64M", "0600", "root", false), on("64M"), "fstab swapon"},
+		{"chmod by hand", file("64M", "0644", "root", true), on("64M"), "chown, chmod fstab"},
+		{"other owner", file("64M", "0600", "daemon", false), on("64M"), "chown, chmod fstab swapon"},
+		{"resized", file("64M", "0600", "root", true), on("128M"), "swapoff make fstab swapon"},
+		{"resized while off", file("64M", "0644", "root", false), on("128M"), "make fstab swapon"},
+		{"absent, active", file("64M", "0600", "root", true), nil, "swapoff remove fstab"},
+		{"absent, off", file("64M", "0600", "root", false), nil, "remove fstab"},
+		{"absent, none", swapObserved{}, nil, "fstab"},
+		{"put back inactive", file("64M", "0600", "root", true), &swapState{Size: "64M", Mode: "0600", Owner: "root"}, "swapoff fstab"},
+		{"put back made", swapObserved{}, &swapState{Size: "67112960B", Mode: "0644", Owner: "daemon", Active: true}, "make chown, chmod fstab swapon"},
+		{"put back as 0600 root", swapObserved{}, &swapState{Size: "1G", Mode: "0600", Owner: "root"}, "make fstab"},
+	} {
+		if got := strings.Join(swapSteps(c.cur, c.want), " "); got != c.out {
+			t.Errorf("%s: %q, want %q", c.name, got, c.out)
+		}
+	}
+}
+
+func TestReadSwap(t *testing.T) {
+	dir := t.TempDir()
+	swaps := filepath.Join(dir, "swaps")
+	old := swapsPath
+	swapsPath = swaps
+	t.Cleanup(func() { swapsPath = old })
+	path := filepath.Join(dir, "swapfile")
+	page := os.Getpagesize()
+
+	if o, err := readSwap(path); err != nil || !reflect.DeepEqual(o, swapObserved{}) {
+		t.Fatalf("missing: %+v %v", o, err)
+	}
+	content := make([]byte, 2<<20)
+	copy(content[page-10:], "SWAPSPACE2")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(swaps, []byte("Filename Type Size Used Priority\n"+path+" file 2044 0 -2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o, err := readSwap(path)
+	if err != nil || o.Size != "2M" || o.Mode != "0600" || o.Owner == "" || !o.Active {
+		t.Fatalf("swap file: %+v %v", o, err)
+	}
+	if st := o.state(); st == nil || *st != (swapState{Size: "2M", Mode: "0600", Owner: o.Owner, Active: true}) {
+		t.Fatalf("state: %+v", st)
+	}
+
+	// Under a symlinked directory: /proc/swaps lists where it leads.
+	if err := os.Symlink(dir, filepath.Join(dir, "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := readSwap(filepath.Join(dir, "linkdir", "swapfile")); err != nil || !o.Active {
+		t.Fatalf("through a symlinked directory: %+v %v", o, err)
+	}
+
+	other := filepath.Join(dir, "zeros")
+	if err := os.WriteFile(other, make([]byte, 2<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSwap(other); err == nil || err.Error() != other+" is not a swap file (no mkswap signature): tend does not format or delete it" {
+		t.Fatalf("zeros: %v", err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{link, dir} {
+		if _, err := readSwap(p); err == nil || !strings.Contains(err.Error(), "not a swap file (not a regular file)") {
+			t.Fatalf("%s: %v", p, err)
+		}
+	}
+}
+
+func TestMakeSwap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "swapfile")
+	c := &resource.Ctx{Context: context.Background()}
+	leftovers := func() {
+		t.Helper()
+		if m, _ := filepath.Glob(filepath.Join(dir, ".swapfile.tend-*")); len(m) != 0 {
+			t.Fatalf("left %q", m)
+		}
+	}
+
+	// A failing mkswap leaves path as it was.
+	if err := os.WriteFile(path, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if err := makeSwap(c, path, "2M"); err == nil || !resource.CommandMissing(err) {
+		t.Fatalf("no mkswap: %v", err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "keep" {
+		t.Fatalf("path changed: %q", b)
+	}
+	leftovers()
+
+	mkswap, err := exec.LookPath("/usr/sbin/mkswap")
+	if err != nil {
+		mkswap, err = exec.LookPath("/sbin/mkswap")
+	}
+	if err != nil {
+		t.Skip("no mkswap")
+	}
+	t.Setenv("PATH", filepath.Dir(mkswap))
+	if err := makeSwap(c, path, "2M"); err != nil {
+		t.Fatal(err)
+	}
+	leftovers()
+	o, err := readSwap(path)
+	if err != nil || o.Size != "2M" || o.Mode != "0600" {
+		t.Fatalf("made: %+v %v", o, err)
+	}
+	fi, _ := os.Stat(path)
+	if st := fi.Sys().(*syscall.Stat_t); st.Blocks*512 < fi.Size() {
+		t.Fatalf("not fully allocated: %d blocks for %d bytes", st.Blocks, fi.Size())
+	}
+}

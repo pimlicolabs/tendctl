@@ -447,8 +447,8 @@ func removalRejected(path string, err error) error {
 // label and flags. A missing file reaches edit as nil and is created with
 // newMeta and marked as tend's (markCreated), or is an error when newMeta
 // is nil. Unchanged bytes are not written; validate runs on the temp file;
-// on EBUSY it writes in place. An immutable or append-only file, or
-// directory, is refused.
+// on EBUSY it writes in place. A write to an immutable or append-only file,
+// or directory, is refused; an edit that changes nothing is not.
 func editFile(path string, newMeta *idMeta, validate string, edit func(old []byte) ([]byte, error)) (created bool, err error) {
 	// A link stays a link: its target is what gets replaced.
 	target, err := filepath.EvalSymlinks(path)
@@ -469,6 +469,23 @@ func editFile(path string, newMeta *idMeta, validate string, edit func(old []byt
 		}
 	} else {
 		defer f.Close()
+		if fi, err = f.Stat(); err != nil {
+			return false, err
+		}
+		if old, err = io.ReadAll(f); err != nil {
+			return false, err
+		}
+	}
+	content, err := edit(old)
+	if err != nil {
+		return false, err
+	}
+	if f != nil && bytes.Equal(old, content) {
+		return false, nil
+	}
+	// A lock refuses writes, not edits that change nothing, such as adopting
+	// what a locked file already holds.
+	if f != nil {
 		flags, ok, err := fdFlags(f)
 		if err != nil {
 			return false, err
@@ -478,23 +495,10 @@ func editFile(path string, newMeta *idMeta, validate string, edit func(old []byt
 				return false, err
 			}
 		}
-		if fi, err = f.Stat(); err != nil {
-			return false, err
-		}
-		if old, err = io.ReadAll(f); err != nil {
-			return false, err
-		}
 	}
 	dir := filepath.Dir(target)
 	if err := refuseLockedDir(dir); err != nil {
 		return false, err
-	}
-	content, err := edit(old)
-	if err != nil {
-		return false, err
-	}
-	if f != nil && bytes.Equal(old, content) {
-		return false, nil
 	}
 
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".tend-*")

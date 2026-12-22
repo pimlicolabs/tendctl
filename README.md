@@ -50,7 +50,9 @@ directory "data" {
   lists them, including network interfaces) and `<type>.<name>.<attribute>`; a
   reference also orders the two resources. `host.os.family` is `"debian"` or
   `"rhel"` (Fedora, RHEL and its rebuilds), for `when` on resources that only
-  one family has.
+  one family has. `host.selinux` is `"enforcing"`, `"permissive"` or
+  `"disabled"`, for `when = host.selinux != "disabled"` on resources that need
+  SELinux.
 - `variable` blocks take values from `--var name=value` or the environment
   (`TEND_VAR_<name>`); one without a default is required. `locals` blocks name
   shared values.
@@ -74,13 +76,22 @@ directory "data" {
   `apt_package`, `debconf`, `dnf_package`, `dnf_repository`,
   `snap_package`, `flatpak_remote`, `flatpak_package`, `group`, `user`,
   `authorized_key`, `known_host`, `git_config`, `git_repo`, `exec`,
-  `systemd_service`.
-  `tend schema` prints every type and attribute as JSON. A `file` and a
-  `file_line`, `file_block` or `file_replace` on one path fight: each apply
-  undoes the other, and every plan shows the change. A `user` takes the
+  `systemd_service`, `hostname`, `hosts_entry`, `timezone`, `locale`,
+  `system_locale`, `sysctl`, `kernel_module`, `mount`, `swap_file`,
+  `firewall`, `firewall_port`, `selinux_boolean`, `selinux_file_context`,
+  `selinux_port`.
+  `tend schema` prints every type and attribute as JSON. A `user` takes the
   `group` of its name as its primary group: when the config has both, the
   user must refer to the group (`name = group.app.name`) or list it in
   `depends_on`, or the plan fails. Removing the user then keeps the group.
+  A `file` and a `file_line`, `file_block` or `file_replace` on one path
+  fight: each apply undoes the other, and every plan shows the change. So
+  do a `file` or `symlink` and a type that writes the same path:
+  - `timezone`: /etc/localtime and /etc/timezone;
+  - `sysctl`: its drop-in, /etc/sysctl.d/tend-<key>.conf;
+  - `kernel_module`: /etc/modules-load.d/tend-<name>.conf and
+    /etc/modprobe.d/tend-<name>.conf;
+  - `mount` and `swap_file`: /etc/fstab.
 
 ### Mirroring a directory
 

@@ -248,9 +248,10 @@ func baseIn(name string) string {
 // label and flags. A missing file reaches edit as nil and is created with
 // create's ids and mode and marked as tend's (markCreated), or is an error
 // when create is nil. Unchanged bytes are not written. On EBUSY it writes
-// in place. An immutable or append-only file or directory is refused, and
-// so are readFileIn's errors. Every step goes through r and descriptors,
-// so a user who swaps links meanwhile only redirects tend within the home.
+// in place. A write to an immutable or append-only file or directory is
+// refused, an edit that changes nothing is not; readFileIn's errors are
+// refused too. Every step goes through r and descriptors, so a user who
+// swaps links meanwhile only redirects tend within the home.
 func editFileIn(r *os.Root, name string, create *idMeta, edit func(old []byte) ([]byte, error)) (created bool, err error) {
 	path := filepath.Join(r.Name(), name)
 	// A link stays a link: its target is what gets replaced.
@@ -270,6 +271,22 @@ func editFileIn(r *os.Root, name string, create *idMeta, edit func(old []byte) (
 		}
 	} else {
 		defer f.Close()
+		if fi, err = f.Stat(); err != nil {
+			return false, err
+		}
+		if old, err = readAllIn(f, path); err != nil {
+			return false, err
+		}
+	}
+	content, err := edit(old)
+	if err != nil {
+		return false, err
+	}
+	if f != nil && bytes.Equal(old, content) {
+		return false, nil
+	}
+	// As editFile: a lock refuses writes, not edits that change nothing.
+	if f != nil {
 		flags, ok, err := fdFlags(f)
 		if err != nil {
 			return false, err
@@ -279,23 +296,10 @@ func editFileIn(r *os.Root, name string, create *idMeta, edit func(old []byte) (
 				return false, err
 			}
 		}
-		if fi, err = f.Stat(); err != nil {
-			return false, err
-		}
-		if old, err = readAllIn(f, path); err != nil {
-			return false, err
-		}
 	}
 	dir := dirIn(target)
 	if err := refuseLockedIn(r, dir); err != nil {
 		return false, err
-	}
-	content, err := edit(old)
-	if err != nil {
-		return false, err
-	}
-	if f != nil && bytes.Equal(old, content) {
-		return false, nil
 	}
 
 	var suffix [8]byte
