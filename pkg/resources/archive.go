@@ -175,25 +175,27 @@ func (archiveImpl) Delete(c *resource.Ctx, s *ArchiveSpec, d archiveData) error 
 		if d.Made && !staying(c, name) {
 			err = removeMade(c, e, name)
 		} else {
-			err = removeExtracted(c, e, name, s.Path)
+			err = removeExtracted(c, e, name)
 		}
 		if err != nil {
 			return err
 		}
 	}
-	return removeManifest(c, s.Path)
+	return removeManifest(c, d.path(s.Path))
 }
 
 // manifestPath is where the manifest of the archive extracted into dir is
-// kept.
+// kept. dir has no link on the way, so that an archive has one manifest
+// whichever path leads to it. It is not resolved here: a link that took the
+// place of what a record names may lead to another archive.
 func manifestPath(c *resource.Ctx, dir string) string {
 	return filepath.Join(c.DataDir, "archive-"+sha256Hex([]byte(dir))[:16]+".json")
 }
 
-// readManifest reads the manifest of dir: nil when there is none or it does
-// not parse, so the directory reads as not extracted.
-func readManifest(c *resource.Ctx, dir string) (*archiveManifest, error) {
-	raw, err := os.ReadFile(manifestPath(c, dir))
+// readManifest reads the manifest of the directory path leads to: nil when
+// there is none or it does not parse, so it reads as not extracted.
+func readManifest(c *resource.Ctx, path string) (*archiveManifest, error) {
+	raw, err := os.ReadFile(manifestPath(c, resource.RealEntry(path)))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}

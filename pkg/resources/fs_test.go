@@ -192,6 +192,7 @@ func TestFollowLinks(t *testing.T) {
 		"etc/sub/hop":  "../../real/file",
 		"etc/dirlink":  "../real",
 		"etc/dangling": "nowhere",
+		"etc/up":       "dirlink/../etc/file",
 		"etc/loop1":    "loop2",
 		"etc/loop2":    "loop1",
 	} {
@@ -209,6 +210,8 @@ func TestFollowLinks(t *testing.T) {
 		{"etc/chain", []string{"etc/chain", "etc/sub/hop", "real/file"}},
 		{"etc/dirlink/file", []string{"etc/dirlink/file", "real/file"}},
 		{"etc/dangling", []string{"etc/dangling", "etc/nowhere"}},
+		{"etc/up", []string{"etc/up", "etc/file"}},
+		{"etc/dirlink/missing/file", []string{"etc/dirlink/missing/file", "real/missing/file"}},
 		{"etc/loop1", []string{"etc/loop1", "etc/loop2"}},
 		{"etc/missing/file", []string{"etc/missing/file"}},
 		{"etc/missing", []string{"etc/missing"}},

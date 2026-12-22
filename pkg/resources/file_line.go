@@ -151,6 +151,8 @@ func (i fileLineImpl) ConcealID(c *resource.Ctx, s *FileLineSpec) string {
 	return i.ID(s)
 }
 
+func (fileLineImpl) EditedFile(s *FileLineSpec) string { return s.Path }
+
 func (fileLineImpl) Read(c *resource.Ctx, s *FileLineSpec) (fileLineObserved, bool, error) {
 	content, _, err := readText(s.Path)
 	if err != nil {

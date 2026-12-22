@@ -91,6 +91,8 @@ var FileBlock = resource.Define[FileBlockSpec, fileBlockObserved, placed]("file_
 
 func (fileBlockImpl) ID(s *FileBlockSpec) string { return s.Path + ": " + s.Marker }
 
+func (fileBlockImpl) EditedFile(s *FileBlockSpec) string { return s.Path }
+
 // DeleteBeforeReplace: a new path or marker can still name the old block,
 // through a symlink to the same file, or after a failed apply took the
 // config back. Created first, the new resource would adopt that block, and

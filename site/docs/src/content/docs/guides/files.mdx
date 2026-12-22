@@ -60,6 +60,13 @@ the two undo each other at every apply unless the content already has the edit.
 The same goes for a `file` at `/etc/timezone`, which `timezone` writes only where
 it is already there: both must name the same zone.
 
+Write a file's path the same way in every resource. When `/bin` is a link to
+`/usr/bin`, a resource for `/bin/deploy` and one for `/usr/bin/deploy` manage one
+file, and the plan fails until both use one path. tend reads the links as they
+are before the apply. Changing a resource from one such path to the other
+changes nothing on the host, unless the same apply changes a link on the way: the
+new path is then another file, and the old one is deleted.
+
 ## Files in users' homes
 
 tend runs as root, and a user can put a symbolic link in their home that leads

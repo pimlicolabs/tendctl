@@ -53,14 +53,14 @@ func extractNew(c *resource.Ctx, s *ArchiveSpec) (placed, error) {
 				}
 			}
 		}
-		if err := writeManifest(c, s.Path, m); err != nil {
+		if err := writeManifest(c, e.path, m); err != nil {
 			return err
 		}
 		if err := chownDir(d, m.Entries[0].UID, m.Entries[0].GID, fileMode(m.Entries[0].Mode)); err != nil {
 			return err
 		}
 		if err := e.rename(scratch.at()); err != nil {
-			removeManifest(c, s.Path)
+			removeManifest(c, e.path)
 			return err
 		}
 		return nil
@@ -159,7 +159,7 @@ func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest) (at placed, 
 	if err := in.apply(old, m); err != nil {
 		return at, err
 	}
-	return at, writeManifest(c, s.Path, m)
+	return at, writeManifest(c, e.path, m)
 }
 
 // apply deletes old entries the new manifest m lacks and puts m's entries
@@ -464,9 +464,9 @@ func statOf(fi fs.FileInfo) *syscall.Stat_t { return fi.Sys().(*syscall.Stat_t) 
 // at, which it did not make, keeping what others manage, directories that
 // were there before, and those that hold what someone else put there.
 // Entries under something that is no longer a directory are not reached, so
-// not deleted. path is the resource's, whose manifest it is.
-func removeExtracted(c *resource.Ctx, at *entry, dir, path string) error {
-	m, err := readManifest(c, path)
+// not deleted.
+func removeExtracted(c *resource.Ctx, at *entry, dir string) error {
+	m, err := readManifest(c, at.path)
 	if err != nil || m == nil {
 		return err
 	}

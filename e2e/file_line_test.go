@@ -816,10 +816,10 @@ file_line "exact" {
   line         = "x=1"
   insert_after = "^a"
 }`
-		keyed := func(re string) string {
+		keyed := func(path, re string) string {
 			return `
 file_line "keyed" {
-  path   = "` + link + `"
+  path   = "` + path + `"
   regexp = "` + re + `"
   line   = "x=1"
 }`
@@ -831,8 +831,8 @@ file_line "keyed" {
 			}
 		}
 		h.apply(h.graph(exact))
-		h.apply(h.graph(exact + keyed("^x=")))
-		if got := summary(h.apply(h.graph(keyed("^x=")))); got != "file_line.exact:delete" {
+		h.apply(h.graph(exact + keyed(path, "^x=")))
+		if got := summary(h.apply(h.graph(keyed(path, "^x=")))); got != "file_line.exact:delete" {
 			t.Fatalf("got %s", got)
 		}
 		content("a\nx=1\nz\n")
@@ -840,13 +840,14 @@ file_line "keyed" {
 		h.apply(h.graph(""))
 		content("a\nx=1\nz\n")
 
-		// Moved to another resource, then given another regexp, the line
-		// stays where it is, and stays tend's own.
+		// Moved to another resource, which reaches the file by a link, then
+		// given another regexp, the line stays where it is, and stays tend's
+		// own.
 		h.sh("sed -i '/^x=1$/d' " + path)
 		h.apply(h.graph(exact))
-		h.apply(h.graph(keyed("^x=")))
+		h.apply(h.graph(keyed(link, "^x=")))
 		content("a\nx=1\nz\n")
-		if got := summary(h.apply(h.graph(keyed("^x=\\\\d")))); got != "file_line.keyed:replace" {
+		if got := summary(h.apply(h.graph(keyed(link, "^x=\\\\d")))); got != "file_line.keyed:replace" {
 			t.Fatalf("got %s", got)
 		}
 		content("a\nx=1\nz\n")

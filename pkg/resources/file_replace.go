@@ -249,6 +249,8 @@ func (fileReplaceImpl) ConcealID(c *resource.Ctx, s *FileReplaceSpec) string {
 	return s.id(s.Sensitive || hidden(c, s.Path))
 }
 
+func (fileReplaceImpl) EditedFile(s *FileReplaceSpec) string { return s.Path }
+
 func (fileReplaceImpl) Read(c *resource.Ctx, s *FileReplaceSpec) (fileReplaceObserved, bool, error) {
 	content, exists, err := readText(s.Path)
 	if err != nil || !exists {

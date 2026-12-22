@@ -464,9 +464,8 @@ file_block "v" {
 	})
 }
 
-// A new path or marker that still names the block the old record manages
-// finds it gone: the old record is deleted first, so the new one never
-// adopts tend's own block.
+// A new path that leads to the same file goes on with the block. With
+// another file or marker the old block is deleted first.
 func TestFileBlockPathChange(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const target, link = "/etc/tend-block-aliased", "/etc/tend-block-alias"
@@ -490,7 +489,7 @@ file_block "b" {
 		// The same file, named through a link, then by its own path.
 		h.apply(cfg(link, ""))
 		file(target, withBlock)
-		if got := summary(h.apply(cfg(target, ""))); got != "file_block.b:replace(adopt)" {
+		if got := summary(h.apply(cfg(target, ""))); got != "" {
 			t.Fatalf("got %s", got)
 		}
 		file(target, withBlock)

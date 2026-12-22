@@ -606,6 +606,9 @@ type placed struct {
 	At string `json:"at,omitempty"`
 }
 
+// MadeAt tells the engine what At is (resource.Placed).
+func (d placed) MadeAt() string { return d.At }
+
 // placeOf is the placed of what is at path, not following a link at path
 // itself.
 func placeOf(path string) (placed, error) {

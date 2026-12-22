@@ -152,7 +152,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			continue
 		}
 		e.emit(Event{Kind: "start", Address: addr, Action: it.change.Action})
-		if err := e.applyItem(c, st, it, changed); err != nil {
+		if err := e.applyItem(c, st, pl, it, changed); err != nil {
 			return pl.plan, fmt.Errorf("%s: %w", addr, err)
 		}
 		it.there = true
@@ -194,7 +194,9 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	if pl.actions[recKey(rec)] == Delete {
 		wanted := pl.release(c, t, rec)
 		c.Left = false
-		if err := t.Delete(c, rec); err != nil {
+		if why := pl.notIts(t, rec); why != "" {
+			c.Logf("not deleting what is at %s: %s", t.ConcealID(c, rec), why)
+		} else if err := t.Delete(c, rec); err != nil {
 			return fmt.Errorf("delete %s: %w", t.ConcealID(c, rec), err)
 		}
 		for _, p := range wanted {
@@ -219,8 +221,10 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	// Its path is no longer one that a removal still to come deletes: what
 	// an archive puts there next is the archive's.
 	if t != nil && t.ClaimsPath && c.Leaving[rec.ID] {
-		delete(c.Leaving, rec.ID)
-		delete(c.Managed, rec.ID)
+		for _, p := range pl.plan.names.of(rec.ID) {
+			delete(c.Leaving, p)
+			delete(c.Managed, p)
+		}
 	}
 	return e.Store.Commit(st, rec.Address)
 }
@@ -234,7 +238,7 @@ func drop(st *state.State, rec *state.Record) {
 }
 
 // applyItem executes one desired resource's change and records the result.
-func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed map[string]bool) error {
+func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *item, changed map[string]bool) error {
 	addr := it.res.Address()
 	t, ch := it.typ, it.change
 	old := st.Resources[addr]
@@ -263,6 +267,12 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 		}
 		if !existed {
 			own = state.Owned
+		}
+		// Links changed in this run lead the new path to what the old record
+		// has after all: it stays what it was. A link that took the place of
+		// that leads to what is not the record's.
+		if existed && ch.Action == Replace && it.deleteFirst == nil && realID(t, it.spec, it.id) == pl.plan.names.records[it.rec] && !linkedOver(t, it.rec) {
+			own, data = it.rec.Ownership, it.rec.Data
 		}
 		// One created again keeps its place in the order of removal.
 		serial := st.Serial

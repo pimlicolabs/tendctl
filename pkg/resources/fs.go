@@ -783,15 +783,11 @@ func readText(path string) (content []byte, exists bool, err error) {
 // file it names: each symlink on the way, with the directories that lead
 // to it resolved, then the file, whether it exists or not. A type that
 // edits the file a symlink names keeps all of them from a purging
-// directory. The list stops where a directory on the way is missing.
+// directory.
 func followLinks(path string) []string {
 	paths := []string{path}
 	for range 40 { // the most links Linux follows for one path
-		dir, err := filepath.EvalSymlinks(filepath.Dir(path))
-		if err != nil {
-			break
-		}
-		path = filepath.Join(dir, filepath.Base(path))
+		path = resource.RealEntry(path)
 		if !slices.Contains(paths, path) {
 			paths = append(paths, path)
 		}
@@ -800,9 +796,10 @@ func followLinks(path string) []string {
 			break // the file itself, or nothing yet
 		}
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(dir, target)
+			// Not cleaned: a ".." goes up from where a link before it leads.
+			target = filepath.Dir(path) + "/" + target
 		}
-		path = filepath.Clean(target)
+		path = target
 	}
 	return paths
 }
