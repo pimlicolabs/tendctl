@@ -54,6 +54,11 @@ type Ctx struct {
 	// Forgotten holds the keys of Declared that a forgotten record alone
 	// has: what it describes stays on the host, and no apply changes it.
 	Forgotten map[string]bool
+	// RemovedLast holds "<type> <id>" of every record the plan deletes only
+	// once the resources in the config are applied, such as the old one of a
+	// replaced resource: its removal finds them on the host, as
+	// RemovalChecker's CheckRemovals must know. It is set for that call.
+	RemovedLast map[string]bool
 	// Replacement is the decoded spec of the resource that is created right
 	// after the record being deleted, or nil: a file_line whose replacement
 	// finds its line leaves it where it is.
@@ -306,6 +311,9 @@ type RemovalCheck struct {
 	// Problem says why the removal cannot go ahead and what to change in the
 	// config, or is empty. The plan then fails, and nothing is applied.
 	Problem string
+	// OrForget is set when forgetting the resource settles Problem as well:
+	// the plan then says how.
+	OrForget bool
 	// Takes names what the removal takes along, such as packages installed
 	// only for this one. The plan lists it under the removal.
 	Takes []string

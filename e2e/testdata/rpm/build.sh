@@ -11,6 +11,8 @@
 #   tend-test-lib    provides tend-test-cap
 #   tend-test-app    requires tend-test-lib
 #   tend-test-needy  requires tend-test
+#   tend-test-mta-a and tend-test-mta-b  provide tend-test-mta
+#   tend-test-mailer requires tend-test-mta
 #   tend-test-slow   its %pre touches /tmp/tend-test-slow.started, then
 #                    waits until /tmp/tend-test-slow.release exists, for
 #                    120 seconds at most: dnf holds its locks meanwhile
@@ -56,6 +58,9 @@ spec tend-test 1 2.0 1 ""
 spec tend-test-lib "" 1.0 1 "Provides: tend-test-cap"
 spec tend-test-app "" 1.0 1 "Requires: tend-test-lib"
 spec tend-test-needy "" 1.0 1 "Requires: tend-test"
+spec tend-test-mta-a "" 1.0 1 "Provides: tend-test-mta"
+spec tend-test-mta-b "" 1.0 1 "Provides: tend-test-mta"
+spec tend-test-mailer "" 1.0 1 "Requires: tend-test-mta"
 spec tend-test-slow "" 1.0 1 "" "
 %pre
 touch /tmp/tend-test-slow.started

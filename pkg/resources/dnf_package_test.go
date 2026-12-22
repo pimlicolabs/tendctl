@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 func decodeDnfPackage(raw string) (*DnfPackageSpec, error) {
@@ -328,7 +330,8 @@ func TestUndoSteps(t *testing.T) {
 // it, holding its install reason. Every package is version 1.0-1, noarch.
 // dir/provides/<capability> lists the packages providing a capability, and
 // dir/needs/<package> (a name or NEVRA, as rpm -e is given it) the NEVRA of
-// an installed package that needs it. dnf
+// an installed package that needs it. dir/unused/<package> lists the
+// dependencies dnf remove of it takes along. dnf
 // install of an argument installs the package named in dir/takes/<argument>,
 // else the first provider of it as a capability, else the package of that
 // name, and writes the transaction, with its comment, to dir/history, which
@@ -340,7 +343,7 @@ func TestUndoSteps(t *testing.T) {
 func fakeRPMHost(t *testing.T) (dir, dnfLog string) {
 	t.Helper()
 	dir = t.TempDir()
-	for _, d := range []string{"db", "provides", "needs", "takes", "fails", "unavailable"} {
+	for _, d := range []string{"db", "provides", "needs", "takes", "fails", "unavailable", "unused"} {
 		if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -384,7 +387,7 @@ db=$d/db
 shift 2
 comment=
 case "$1" in --comment=*) comment=${1#--comment=}; shift ;; esac
-case "$1" in makecache|install|remove|mark) echo "$*" >> ` + dnfLog + ` ;; esac
+case "$1 $2" in "remove --assumeno") ;; makecache*|install*|remove*|mark*) echo "$*" >> ` + dnfLog + ` ;; esac
 case "$1" in
 install)
 	a=$2
@@ -401,7 +404,18 @@ install)
 	fi
 	echo user > $db/$p
 	printf '    Install %s-1.0-1.noarch @fake\n' $p >> $d/history ;;
-remove) shift; test "$1" = --noautoremove && shift; for p in "$@"; do rm $db/${p%-0:1.0-1.noarch}; done ;;
+remove)
+	shift; test "$1" = --noautoremove && shift
+	if test "$1" = --assumeno; then
+		shift
+		echo "Removing:"
+		for p in "$@"; do printf ' %s noarch 1.0-1 @fake 1 k\n' $p; done
+		printf 'Removing unused dependencies:\n'
+		for p in "$@"; do for u in $(cat $d/unused/$p 2>/dev/null); do printf ' %s noarch 1.0-1 @fake 1 k\n' $u; done; done
+		printf '\nTransaction Summary\nOperation aborted.\n'
+		exit 1
+	fi
+	for p in "$@"; do rm $db/${p%-0:1.0-1.noarch}; done ;;
 mark) how=$2; shift 2; for p in "$@"; do case $how in install) echo user > $db/$p ;; remove) echo dependency > $db/$p ;; esac; done ;;
 -q)
 	case "$2" in
@@ -657,24 +671,33 @@ func TestDnfPackageDelete(t *testing.T) {
 		declared map[string]any // the config's resources, as Ctx.Declared
 		dnf      []string
 		logs     []string
+		err      string // a substring of the error, or "" for none
 	}{
 		{name: "removable",
 			files: map[string]string{"db/tend-test": "user\n"},
 			dnf:   []string{"remove tend-test"}, logs: []string{"dnf remove tend-test"}},
+		// Installed by hand since the plan was made: nothing is removed.
 		{name: "needed",
-			files: map[string]string{"db/tend-test": "user\n", "needs/tend-test": "tend-test-needy-1.0-1.noarch"},
-			dnf:   []string{"mark remove tend-test"},
-			logs:  []string{"keeping tend-test: tend-test-needy needs it", "dnf mark remove tend-test"}},
+			files: map[string]string{"db/tend-test": "user\n", "db/tend-test-needy": "user\n", "needs/tend-test": "tend-test-needy-1.0-1.noarch"},
+			err:   "removing it also removes tend-test-needy, which is marked as installed by hand"},
+		{name: "needed by one the config keeps",
+			files:    map[string]string{"db/tend-test": "user\n", "db/tend-test-needy": "user\n", "needs/tend-test": "tend-test-needy-1.0-1.noarch"},
+			declared: map[string]any{"dnf_package tend-test-needy": &DnfPackageSpec{Name: "tend-test-needy"}},
+			dnf:      []string{"mark remove tend-test"},
+			logs:     []string{"keeping tend-test: tend-test-needy needs it", "dnf mark remove tend-test"}},
+		{name: "needed by one the config keeps absent",
+			files:    map[string]string{"db/tend-test": "user\n", "db/tend-test-needy": "user\n", "needs/tend-test": "tend-test-needy-1.0-1.noarch"},
+			declared: map[string]any{"dnf_package tend-test-needy": &DnfPackageSpec{Name: "tend-test-needy", Absent: true}},
+			dnf:      []string{"remove tend-test"}, logs: []string{"removing tend-test takes along tend-test-needy", "dnf remove tend-test"}},
 		// A dependency dnf installed with it needs it back (cronie-anacron
 		// and cronie): dnf remove takes both.
 		{name: "needed by its own dependency",
 			files: map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "needs/tend-test": "tend-test-cron-1.0-1.noarch"},
-			dnf:   []string{"remove tend-test"}, logs: []string{"dnf remove tend-test"}},
+			dnf:   []string{"remove tend-test"}, logs: []string{"removing tend-test takes along tend-test-cron", "dnf remove tend-test"}},
 		{name: "its dependency needed by a package installed otherwise",
 			files: map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "db/tend-test-app": "user\n",
 				"needs/tend-test": "tend-test-cron-1.0-1.noarch", "needs/tend-test-cron-1.0-1.noarch": "tend-test-app-1.0-1.noarch"},
-			dnf:  []string{"mark remove tend-test"},
-			logs: []string{"keeping tend-test: tend-test-app needs it", "dnf mark remove tend-test"}},
+			err: "removing it also removes tend-test-app, which is marked as installed by hand"},
 		{name: "needed by a dependency the config keeps",
 			files:    map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "needs/tend-test": "tend-test-cron-1.0-1.noarch"},
 			declared: map[string]any{"dnf_package tend-test-cron": &DnfPackageSpec{Name: "tend-test-cron"}},
@@ -713,14 +736,128 @@ func TestDnfPackageDelete(t *testing.T) {
 			var logs []string
 			c := busyCtx(context.Background(), &logs)
 			c.Declared = tc.declared
-			if err := (dnfImpl{}).Delete(c, &tc.spec, struct{}{}); err != nil {
-				t.Fatal(err)
+			err := (dnfImpl{}).Delete(c, &tc.spec, struct{}{})
+			if tc.err == "" && err != nil || tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {
+				t.Fatalf("err %v, want %q", err, tc.err)
 			}
 			if got := dnfCalls(t, dnfLog); !reflect.DeepEqual(got, tc.dnf) {
 				t.Errorf("dnf %q, want %q", got, tc.dnf)
 			}
 			if !reflect.DeepEqual(logs, tc.logs) {
 				t.Errorf("logs %q, want %q", logs, tc.logs)
+			}
+		})
+	}
+}
+
+func TestDnfRemoved(t *testing.T) {
+	for name, tc := range map[string]struct {
+		out  string
+		want []string
+	}{
+		"dnf 4": {`Dependencies resolved.
+================================================================================
+ Package            Arch       Version                        Repository   Size
+================================================================================
+Removing:
+ cronie             x86_64     1.5.2-10.el8                   @baseos     306 k
+Removing dependent packages:
+ google-noto-sans-inscriptional-parthian-fonts
+                    noarch     20161022-7.el8.1               @appstream   21 k
+Removing unused dependencies:
+ cronie-anacron     x86_64     1.5.2-10.el8                   @baseos      46 k
+
+Transaction Summary
+================================================================================
+Remove  3 Packages
+
+Freed space: 373 k
+Operation aborted.
+`, []string{"cronie", "cronie-anacron", "google-noto-sans-inscriptional-parthian-fonts"}},
+		"dnf5": {`Package         Arch   Version                           Repository      Size
+Removing:
+ cronie         x86_64 0:1.7.2-17.fc45                   fedora     305.3 KiB
+Removing unused dependencies:
+ crontabs       noarch 0:1.11^20190603git9e74f2d-11.fc45 fedora      20.8 KiB
+
+Transaction Summary:
+ Removing:           2 packages
+
+After this operation, 376 KiB will be freed (install 0 B, remove 376 KiB).
+Operation aborted by the user.
+`, []string{"cronie", "crontabs"}},
+		"protected": {`Error: 
+ Problem: The operation would result in removing the following protected packages: systemd-udev
+(try to add '--skip-broken' to skip uninstallable packages or '--nobest' to use not only best candidate packages)
+`, nil},
+	} {
+		if got := dnfRemoved(tc.out); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+// TestDnfPackageCheckRemovals: what the removals of one plan come to.
+func TestDnfPackageCheckRemovals(t *testing.T) {
+	needed := map[string]string{"db/lib": "user\n", "db/app": "user\n", "needs/lib": "app-1.0-1.noarch"}
+	for _, tc := range []struct {
+		name     string
+		files    map[string]string
+		declared map[string]any
+		leaving  []string
+		last     bool // they run after the config is applied
+		want     []resource.RemovalCheck
+	}{
+		{name: "nothing goes along", files: map[string]string{"db/lib": "user\n"}, leaving: []string{"lib"},
+			want: []resource.RemovalCheck{{}}},
+		{name: "not installed", leaving: []string{"lib"}, want: []resource.RemovalCheck{{}}},
+		{name: "needed by a package installed by hand", files: needed, leaving: []string{"lib"},
+			want: []resource.RemovalCheck{{Problem: takesByHand("dnf_package", []string{"app"}), OrForget: true}}},
+		{name: "which leaves too", files: needed, leaving: []string{"lib", "app"}, want: []resource.RemovalCheck{{}, {}}},
+		{name: "which the config keeps absent", files: needed, leaving: []string{"lib"},
+			declared: map[string]any{"dnf_package app": &DnfPackageSpec{Name: "app", Absent: true}},
+			want:     []resource.RemovalCheck{{}}},
+		{name: "which the config keeps", files: needed, leaving: []string{"lib"},
+			declared: map[string]any{"dnf_package app": &DnfPackageSpec{Name: "app"}},
+			want:     []resource.RemovalCheck{{}}},
+		{name: "needed by a dependency", files: map[string]string{"db/lib": "user\n", "db/dep": "dependency\n", "needs/lib": "dep-1.0-1.noarch", "unused/lib": "dep\n"}, leaving: []string{"lib"},
+			want: []resource.RemovalCheck{{Takes: []string{"dep"}}}},
+		// Each is listed once, with the removal that takes it.
+		{name: "unused dependencies", files: map[string]string{"db/a": "user\n", "db/b": "user\n", "db/x": "dependency\n", "db/y": "dependency\n", "db/z": "dependency\n", "unused/a": "x\ny\n", "unused/b": "y\nz\n"}, leaving: []string{"a", "b"},
+			want: []resource.RemovalCheck{{Takes: []string{"x", "y"}}, {Takes: []string{"z"}}}},
+		// The config wants x from now on, and x needs y.
+		{name: "unused dependencies the config keeps", files: map[string]string{"db/a": "user\n", "db/x": "dependency\n", "db/y": "dependency\n", "db/z": "dependency\n", "unused/a": "x\ny\nz\n", "needs/y": "x-1.0-1.noarch"}, leaving: []string{"a"},
+			declared: map[string]any{"dnf_package x": &DnfPackageSpec{Name: "x"}},
+			want:     []resource.RemovalCheck{{Takes: []string{"z"}}}},
+		// What replaces lib may serve app: only Delete can tell, unless it is
+		// there already.
+		{name: "replaced", files: needed, leaving: []string{"lib"}, last: true,
+			declared: map[string]any{"dnf_package new": &DnfPackageSpec{Name: "new"}},
+			want:     []resource.RemovalCheck{{}}},
+		{name: "replaced by one installed already", files: map[string]string{"db/lib": "user\n", "db/app": "user\n", "db/new": "user\n", "needs/lib": "app-1.0-1.noarch"}, leaving: []string{"lib"}, last: true,
+			declared: map[string]any{"dnf_package new": &DnfPackageSpec{Name: "new"}},
+			want:     []resource.RemovalCheck{{Problem: takesByHand("dnf_package", []string{"app"}), OrForget: true}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, dnfLog := fakeRPMHost(t)
+			writeFiles(t, dir, tc.files)
+			var logs []string
+			c := busyCtx(context.Background(), &logs)
+			c.Declared, c.RemovedLast = tc.declared, map[string]bool{}
+			var specs []*DnfPackageSpec
+			for _, name := range tc.leaving {
+				specs = append(specs, &DnfPackageSpec{Name: name})
+				c.RemovedLast["dnf_package "+name] = tc.last
+			}
+			got, err := dnfImpl{}.CheckRemovals(c, specs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("got %+v, want %+v", got, tc.want)
+			}
+			if calls := dnfCalls(t, dnfLog); calls != nil {
+				t.Errorf("the check changed the host: %q", calls)
 			}
 		})
 	}

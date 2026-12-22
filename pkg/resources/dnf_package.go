@@ -105,7 +105,7 @@ type dnfImpl struct{}
 
 // DnfPackage manages an rpm package with dnf.
 var DnfPackage = resource.Define[DnfPackageSpec, dnfObserved, struct{}]("dnf_package",
-	"An rpm package on the RHEL family (dnf 4 or dnf5), installed from a dnf repository or a local .rpm file, or with absent kept off the host. Removing it uninstalls the package, with the dependencies dnf no longer needs, but keeps it while other packages need it, marked as a dependency; with absent, the package stays uninstalled.",
+	"An rpm package on the RHEL family (dnf 4 or dnf5), installed from a dnf repository or a local .rpm file, or with absent kept off the host. Removing it uninstalls the package, with the dependencies dnf no longer needs and the packages dnf installed as dependencies that need it: the plan lists them. When a package installed by hand needs it, the plan fails until the config forgets this package or keeps that one absent. The package stays, marked as a dependency, while a dnf_package in the config, or one forgotten in the same apply, needs it; with absent, it stays uninstalled.",
 	false, dnfImpl{})
 
 func (dnfImpl) ID(s *DnfPackageSpec) string { return s.Name }
@@ -179,16 +179,163 @@ func (dnfImpl) Delete(c *resource.Ctx, s *DnfPackageSpec, _ struct{}) error {
 	if err != nil || !ok {
 		return err
 	}
-	_, staying, err := dnfDependents(c, s.Name)
+	others, err := rpmDependents(c, s.Name)
 	if err != nil {
 		return err
 	}
-	if len(staying) > 0 {
+	// The plan checked this, but for a removal that waits for the apply's
+	// installs; and the apply can have installed more since.
+	more := without(others, *resource.RunValue[[]string](c, dnfPlanned))
+	keep, byHand, err := dnfJudge(c, more)
+	switch {
+	case err != nil:
+		return err
+	case len(keep) > 0:
 		// dnf removes it with the last package that needs it.
-		c.Logf("keeping %s: %s needs it", s.Name, strings.Join(staying, ", "))
+		c.Logf("keeping %s: %s needs it", s.Name, strings.Join(keep, ", "))
 		return dnfMark(c, false, s.Name)
+	case len(byHand) > 0:
+		return errors.New(takesByHand("dnf_package", byHand))
+	case len(more) > 0:
+		c.Logf("removing %s takes along %s", s.Name, strings.Join(more, ", "))
 	}
 	return dnfRemove(c, s.Name)
+}
+
+// dnfPlanned is the key of the run's value that holds the names of the
+// packages whose removal the plan checked together.
+const dnfPlanned = "dnf_package planned removals"
+
+// CheckRemovals simulates the removals of the plan together: dnf takes along
+// what needs a package and the dependencies nothing needs any more. A
+// package that Delete would keep takes nothing along.
+func (dnfImpl) CheckRemovals(c *resource.Ctx, specs []*DnfPackageSpec) ([]resource.RemovalCheck, error) {
+	names, ids := make([]string, len(specs)), make([]string, len(specs))
+	for i, s := range specs {
+		ids[i] = s.Name
+		if s.Absent {
+			continue
+		}
+		_, ok, err := rpmInstalled(c, s.Name)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			names[i] = s.Name
+		}
+	}
+	*resource.RunValue[[]string](c, dnfPlanned) = without(names, []string{""})
+	later, err := removedAfterInstalls(c, "dnf_package", ids, dnfDeclared(c), func(name string) (bool, error) {
+		_, ok, err := rpmInstalled(c, name)
+		return ok, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return checkPackageRemovals("dnf_package", names, later, dnfRemovals{c})
+}
+
+type dnfRemovals struct{ c *resource.Ctx }
+
+// takes asks dnf only when nothing keeps the packages, or needs a decision:
+// dnf fails when the packages that need them are ones it protects, such as
+// itself, and says less then.
+func (r dnfRemovals) takes(going, leaving []string) ([]string, error) {
+	others, err := rpmDependents(r.c, going...)
+	if err != nil {
+		return nil, err
+	}
+	keep, byHand, err := r.judge(without(others, leaving))
+	if err != nil || len(keep) > 0 || len(byHand) > 0 {
+		return others, err
+	}
+	return dnfTakes(r.c, going)
+}
+
+func (r dnfRemovals) judge(others []string) (keep, byHand []string, err error) {
+	return dnfJudge(r.c, others)
+}
+
+func (r dnfRemovals) absent(others []string) []string {
+	absent := dnfAbsent(r.c)
+	return slices.DeleteFunc(slices.Clone(others), func(n string) bool { return !slices.Contains(absent, n) })
+}
+
+// dnfJudge says which of the installed packages others, which need one that
+// is to be removed, keep it: those another dnf_package of the config keeps;
+// and which a person installed and the config does not keep absent. dnf has
+// the rest as dependencies, which have no other reason to stay: cronie
+// pulls in cronie-anacron, which needs cronie.
+func dnfJudge(c *resource.Ctx, others []string) (keep, byHand []string, err error) {
+	deps, err := dnfDependencies(c, others...)
+	if err != nil {
+		return nil, nil, err
+	}
+	declared, absent := dnfDeclared(c), dnfAbsent(c)
+	for _, n := range others {
+		switch {
+		case slices.Contains(declared, n):
+			keep = append(keep, n)
+		case !slices.Contains(deps, n) && !slices.Contains(absent, n):
+			byHand = append(byHand, n)
+		}
+	}
+	return keep, byHand, nil
+}
+
+// dnfTakes returns the names of the packages that dnf removes with those
+// going, sorted, without the ones dnfRemove has dnf keep: the dependencies
+// that dnf_package resources in the config name, and what these need.
+func dnfTakes(c *resource.Ctx, going []string) ([]string, error) {
+	// Declining the transaction dnf shows is an error too.
+	out, err := dnf(c, append([]string{"remove", "--assumeno"}, going...)...)
+	removed := dnfRemoved(out)
+	if err != nil && len(removed) == 0 {
+		return nil, err
+	}
+	others := without(removed, going)
+	declared := dnfDeclared(c, going...)
+	if len(without(others, declared)) == len(others) {
+		return others, nil
+	}
+	others = without(others, declared)
+	for {
+		var staying []string
+		for _, n := range others {
+			needed, err := rpmDependents(c, n)
+			if err != nil {
+				return nil, err
+			}
+			if len(without(needed, slices.Concat(going, others))) > 0 {
+				staying = append(staying, n)
+			}
+		}
+		if len(staying) == 0 {
+			return others, nil
+		}
+		others = without(others, staying)
+	}
+}
+
+// dnfRemoved reads the names of the packages in the table dnf remove prints
+// of its transaction, sorted and once each: the lines indented by one space
+// below "Removing:", "Removing dependent packages:" and "Removing unused
+// dependencies:". dnf 4 breaks the line after a long name and indents the
+// rest further.
+func dnfRemoved(out string) []string {
+	var names []string
+	table := false
+	for line := range strings.Lines(out) {
+		line = strings.TrimRight(line, "\n")
+		switch {
+		case !strings.HasPrefix(line, " "):
+			table = strings.HasPrefix(line, "Removing") && strings.HasSuffix(line, ":")
+		case table && len(line) > 1 && line[1] != ' ':
+			names = append(names, strings.Fields(line)[0])
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
 }
 
 // dnfRemove removes packages with the dependencies nothing needs any more
@@ -626,37 +773,19 @@ func dnfMark(c *resource.Ctx, user bool, names ...string) error {
 // needs back: neither could go first. It fails, removing nothing, while any
 // other installed package needs it, which dnf would remove too.
 func dnfRemoveAbsent(c *resource.Ctx, name string) error {
-	others, staying, err := dnfDependents(c, name)
+	others, err := rpmDependents(c, name)
 	if err != nil {
 		return err
 	}
-	if len(staying) > 0 {
+	keep, byHand, err := dnfJudge(c, others)
+	if err != nil {
+		return err
+	}
+	if staying := slices.Concat(keep, byHand); len(staying) > 0 {
+		slices.Sort(staying)
 		return fmt.Errorf("%s is needed by %s: remove those too, or drop absent", name, strings.Join(staying, ", "))
 	}
 	return dnfRemove(c, append([]string{name}, others...)...)
-}
-
-// dnfDependents returns the installed packages that need the package, and
-// those that need these, in turn, which dnf remove takes along; and which of
-// them have a reason to stay: they are neither kept absent by the config nor
-// there only as dependencies, or another dnf_package of the config keeps
-// them. A dependency can need the package it came with: cronie pulls in
-// cronie-anacron, which needs cronie.
-func dnfDependents(c *resource.Ctx, name string) (others, staying []string, err error) {
-	if others, err = rpmDependents(c, name); err != nil {
-		return nil, nil, err
-	}
-	deps, err := dnfDependencies(c, others...)
-	if err != nil {
-		return nil, nil, err
-	}
-	declared, absent := dnfDeclared(c), dnfAbsent(c)
-	for _, n := range others {
-		if slices.Contains(declared, n) || !slices.Contains(deps, n) && !slices.Contains(absent, n) {
-			staying = append(staying, n)
-		}
-	}
-	return others, staying, nil
 }
 
 // rpmDependents returns the names of the installed packages that need those

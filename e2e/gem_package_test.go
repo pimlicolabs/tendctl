@@ -1012,7 +1012,14 @@ func TestGemPackageInOneApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		// Ruby of each family in depends_on: the other family's adds
 		// nothing. The RHEL family's ruby brings rubygems, which it
-		// recommends.
+		// recommends. What gemRuby and gemBuild installed on a shared host goes
+		// first: the removal of ruby would ask about a rubygems or a ruby-dev
+		// installed by hand.
+		if h.shared && h.family == "rhel" {
+			h.sh("! rpm -q rubygems >/dev/null || dnf -q -y remove ruby rubygems >/dev/null")
+		} else if h.shared {
+			h.sh(aptWait + "! dpkg -s ruby-dev >/dev/null 2>&1 || w apt-get remove -y -q ruby-dev >/dev/null")
+		}
 		g := h.graph(`
 apt_package "ruby" {
   when = host.os.family == "debian"

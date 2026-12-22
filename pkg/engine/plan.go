@@ -718,6 +718,10 @@ func (e *Engine) checkRemovals(c *resource.Ctx, pl *planned) error {
 		}
 	}
 	recs = append(recs, pl.late...)
+	c.RemovedLast = map[string]bool{}
+	for _, rec := range pl.late {
+		c.RemovedLast[rec.Type+" "+rec.ID] = true
+	}
 	byType := map[string][]*state.Record{}
 	for _, rec := range recs {
 		if pl.actions[recKey(rec)] == Delete && !matched[rec] {
@@ -735,8 +739,12 @@ func (e *Engine) checkRemovals(c *resource.Ctx, pl *planned) error {
 		}
 		for i, check := range checks {
 			rec := byType[name][i]
-			if check.Problem != "" {
-				pl.plan.Problems = append(pl.plan.Problems, Problem{Address: rec.Address, Message: check.Problem})
+			if msg := check.Problem; msg != "" {
+				if check.OrForget {
+					inConfig := slices.ContainsFunc(pl.items, func(it *item) bool { return it.res.Address() == rec.Address })
+					msg += fmt.Sprintf("\nTo leave %s on the host instead, set\n%s", rec.ID, onRemoveBlock(rec, inConfig, `"forget"`))
+				}
+				pl.plan.Problems = append(pl.plan.Problems, Problem{Address: rec.Address, Message: msg})
 			}
 			for j := range pl.plan.Changes {
 				ch := &pl.plan.Changes[j]
@@ -841,18 +849,26 @@ func lostSpec(c *resource.Ctx, it *item) any {
 // the config replaces (inConfig) or no longer has.
 func undecided(rec *state.Record, inConfig bool) string {
 	was := fmt.Sprintf("%s was on the host before tend managed it, so tend does not delete it unasked. ", rec.ID)
+	block := onRemoveBlock(rec, inConfig, `"delete"   # or "forget", which leaves it on the host`)
 	if inConfig {
-		return was + `The config now manages another one instead: say what happens to the old one with
-  lifecycle {
-    on_remove = "delete"   # or "forget", which leaves it on the host
-  }
-in the resource.`
+		return was + "The config now manages another one instead: say what happens to the old one with\n" + block
 	}
-	return was + fmt.Sprintf(`Say what happens to it with
-  removed {
+	return was + "Say what happens to it with\n" + block
+}
+
+// onRemoveBlock is the config that sets on_remove for rec, whose address is
+// still in the config (inConfig), as when it is replaced, or no longer.
+func onRemoveBlock(rec *state.Record, inConfig bool, onRemove string) string {
+	if inConfig {
+		return fmt.Sprintf(`  lifecycle {
+    on_remove = %s
+  }
+in the resource.`, onRemove)
+	}
+	return fmt.Sprintf(`  removed {
     from      = %s
-    on_remove = "delete"   # or "forget", which leaves it on the host
-  }`, rec.Address)
+    on_remove = %s
+  }`, rec.Address, onRemove)
 }
 
 // shellQuote quotes an address for a shell when it has a for_each key.

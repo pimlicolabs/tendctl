@@ -475,7 +475,8 @@ func TestMatcherNeedsAnImport(t *testing.T) {
 
 // kvChecked is the kv type whose removals the plan checks: each takes along
 // what the host holds under "<key>/dep", unless a removal of that key is
-// checked with it, and one whose value is "last" is refused.
+// checked with it, and one whose value is "last" is refused. checked gets the
+// keys of each check, those removed last with a "+".
 type kvChecked struct {
 	kvImpl
 	checked *[]string
@@ -486,13 +487,17 @@ func (k kvChecked) CheckRemovals(c *resource.Ctx, specs []*kvSpec) ([]resource.R
 	var keys []string
 	for _, s := range specs {
 		leaving[s.Key] = true
-		keys = append(keys, s.Key)
+		if c.RemovedLast["kv "+s.Key] {
+			keys = append(keys, s.Key+"+")
+		} else {
+			keys = append(keys, s.Key)
+		}
 	}
 	*k.checked = append(*k.checked, strings.Join(keys, " "))
 	checks := make([]resource.RemovalCheck, len(specs))
 	for i, s := range specs {
 		if s.Value == "last" {
-			checks[i].Problem = s.Key + " is the last one"
+			checks[i].Problem, checks[i].OrForget = s.Key+" is the last one", true
 		}
 		if dep := s.Key + "/dep"; k.host[dep] != "" && !leaving[dep] {
 			checks[i].Takes = []string{dep}
@@ -524,10 +529,18 @@ func TestRemovalsAreChecked(t *testing.T) {
 	if !errors.Is(err, ErrUndecided) || !strings.Contains(err.Error(), "kv.last: k4 is the last one") || len(p.Problems) != 1 {
 		t.Fatalf("err = %v, problems %+v", err, p.Problems)
 	}
+	if want := `k4 is the last one
+To leave k4 on the host instead, set
+  removed {
+    from      = kv.last
+    on_remove = "forget"
+  }`; p.Problems[0].Message != want {
+		t.Fatalf("got\n%s\nwant\n%s", p.Problems[0].Message, want)
+	}
 	if len(f.calls) != 0 {
 		t.Fatalf("applied %v", f.calls)
 	}
-	if got := strings.Join(checked, ", "); got != "k4 k2/dep k2 k1" {
+	if got := strings.Join(checked, ", "); got != "k4 k2/dep k2 k1+" {
 		t.Fatalf("checked %s", got)
 	}
 	if got := actions(p); got != "kv.last:delete kv.gone:forget kv.d:delete kv.b:delete kv.a:replace" {
@@ -548,17 +561,25 @@ func TestRemovalsAreChecked(t *testing.T) {
 	}
 }
 
+// kvCheckedFirst is kvChecked with the old record deleted before its
+// replacement is created.
+type kvCheckedFirst struct{ kvChecked }
+
+func (kvCheckedFirst) DeleteBeforeReplace() {}
+
 // A record deleted before its replacement is created is checked too.
 func TestRemovalsDeletedFirstAreChecked(t *testing.T) {
 	f := newFixture(t)
 	var checked []string
-	f.use(false, struct {
-		kvChecked
-		resource.DeleteBeforeReplace
-	}{kvChecked: kvChecked{f.kv(), &checked}})
+	f.use(false, kvCheckedFirst{kvChecked{f.kv(), &checked}})
 	f.apply(res(t, "a", "k1", "last"))
-	if p := f.plan(res(t, "a", "k2", "v")); len(p.Problems) != 1 || strings.Join(checked, ", ") != "k1" {
+	p := f.plan(res(t, "a", "k2", "v"))
+	if len(p.Problems) != 1 || strings.Join(checked, ", ") != "k1" {
 		t.Fatalf("problems %+v, checked %v", p.Problems, checked)
+	}
+	// The address is still in the config: its lifecycle decides.
+	if !strings.Contains(p.Problems[0].Message, "lifecycle {\n    on_remove = \"forget\"\n  }\nin the resource.") {
+		t.Fatalf("message: %s", p.Problems[0].Message)
 	}
 }
 
