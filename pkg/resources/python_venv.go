@@ -16,7 +16,6 @@ import (
 	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // PythonVenvSpec is a Python virtual environment.
@@ -68,20 +67,11 @@ type venvObserved struct {
 	Owners []string `json:"owners"`
 }
 
-type venvData struct {
-	// SystemSitePackages is an adopted environment's setting, kept when
-	// tend changed it.
-	SystemSitePackages *bool `json:"system_site_packages,omitempty"`
-	// Owner is an adopted environment directory's "uid:gid", kept when
-	// tend changed ownership.
-	Owner string `json:"owner,omitempty"`
-}
-
 type venvImpl struct{}
 
 // PythonVenv manages a Python virtual environment.
-var PythonVenv = resource.Define[PythonVenvSpec, venvObserved, venvData]("python_venv",
-	"A Python virtual environment, built by the venv module of an interpreter as the one user who owns it. tend manages the Python it is built on, whether it sees the interpreter's own packages, and that the user owns everything in it; its packages are pip_package resources. When that Python changes version, place or build (such as free-threaded or PyPy), by a change of python or an upgrade of the host's Python, tend rebuilds it empty, keeping files other resources manage in it: list it in the triggers of its pip_package resources so they install again. Removing an environment tend created deletes it; removing an adopted one restores its owner and system_site_packages.",
+var PythonVenv = resource.Define[PythonVenvSpec, venvObserved, struct{}]("python_venv",
+	"A Python virtual environment, built by the venv module of an interpreter as the one user who owns it. tend manages the Python it is built on, whether it sees the interpreter's own packages, and that the user owns everything in it; its packages are pip_package resources. When that Python changes version, place or build (such as free-threaded or PyPy), by a change of python or an upgrade of the host's Python, tend rebuilds it empty, keeping files other resources manage in it: list it in the triggers of its pip_package resources so they install again. Removing it deletes the environment with everything in it, but what other resources manage; anything else that has taken its place since, such as a directory without a pyvenv.cfg, stays.",
 	true, venvImpl{})
 
 func (venvImpl) ID(s *PythonVenvSpec) string { return s.Path }
@@ -301,114 +291,83 @@ func venvOwner(c *resource.Ctx, user string) (account, error) {
 	return a, err
 }
 
-func (venvImpl) Create(c *resource.Ctx, s *PythonVenvSpec, existing *venvObserved) (venvData, error) {
-	if existing != nil {
-		return adoptVenv(c, s, *existing)
-	}
-	// venv would make missing parents, root's, which nothing removes.
-	if err := checkParent(s.Path); err != nil {
-		return venvData{}, err
-	}
+func (venvImpl) Create(c *resource.Ctx, s *PythonVenvSpec, existing *venvObserved) (struct{}, error) {
 	a, err := venvOwner(c, s.User)
 	if err != nil {
-		return venvData{}, err
+		return struct{}{}, err
+	}
+	if existing != nil {
+		return struct{}{}, convergeVenv(c, s, a, *existing)
+	}
+	return struct{}{}, buildVenv(c, s, a)
+}
+
+// buildVenv builds the environment where Read found nothing, or an empty
+// directory. When that fails nothing is left in it, nor the directory if
+// tend made it: Debian's venv without python3-venv leaves an environment
+// without pip, which the next plan would adopt.
+func buildVenv(c *resource.Ctx, s *PythonVenvSpec, a account) error {
+	// venv would make missing parents, root's, which nothing removes.
+	if err := checkParent(s.Path); err != nil {
+		return err
 	}
 	if err := mayBuild(s.Path, a); err != nil {
-		return venvData{}, err
+		return err
 	}
-	// Read found nothing, or an empty directory, which is built in.
 	fi, err := lstat(s.Path)
 	if err != nil {
-		return venvData{}, err
+		return err
 	}
 	made := fi == nil
 	if made {
 		// venv's own mode: 0777, less the umask.
 		if err := os.Mkdir(s.Path, 0o777); err != nil {
-			return venvData{}, err
+			return err
 		}
 	}
 	r, err := openVenv(s.Path)
 	if err == nil && r == nil {
 		err = fmt.Errorf("%s was removed while tend built it", s.Path)
 	}
-	if err != nil {
-		if made {
-			err = errors.Join(err, removeTree(s.Path))
+	if err == nil {
+		defer r.Close()
+		if err = handOver(r, a); err == nil {
+			if err = makeVenv(c, s); err != nil && !made {
+				err = errors.Join(err, clearIn(c, r))
+			}
 		}
-		return venvData{}, err
 	}
-	defer r.Close()
-	before, err := handOver(r, a)
-	if err != nil {
-		if made {
-			err = errors.Join(err, removeTree(s.Path))
-		}
-		return venvData{}, err
+	if err != nil && made {
+		err = errors.Join(err, removeTree(s.Path))
 	}
-	if err := makeVenv(c, s); err != nil {
-		// A failed Create leaves nothing: Debian's venv without
-		// python3-venv leaves an environment without pip, which the next
-		// plan would adopt.
-		if made {
-			return venvData{}, errors.Join(err, removeTree(s.Path))
-		}
-		return venvData{}, errors.Join(err, clearIn(c, r), giveBack(r, before))
-	}
-	return venvData{}, nil
+	return err
 }
 
 // handOver gives the directory r, where the environment is to be built, to
-// a, who builds it, and returns its owner, group and mode before. For root
-// it is sealed (sealDir). Once it is a's, it must still be empty: whatever
-// anyone who could write in it put there since Read, such as a link, would
-// lead the build. On an error it is given back.
-func handOver(r *os.Root, a account) (before idMeta, err error) {
+// a, who builds it. For root it is sealed (sealDir). Once it is a's, it
+// must still be empty: whatever anyone who could write in it put there
+// since Read, such as a link, would lead the build.
+func handOver(r *os.Root, a account) error {
 	d, err := r.Open(".")
 	if err != nil {
-		return before, err
+		return err
 	}
 	defer d.Close()
-	fi, err := d.Stat()
-	if err != nil {
-		return before, err
-	}
-	st := fi.Sys().(*syscall.Stat_t)
-	before = idMeta{UID: int(st.Uid), GID: int(st.Gid), Mode: fi.Mode()}
 	if err := d.Chown(a.UID, a.GID); err != nil {
-		return before, err
+		return err
 	}
 	if a.UID == 0 {
-		err = sealDir(d, r.Name())
+		if err := sealDir(d, r.Name()); err != nil {
+			return err
+		}
+	}
+	if _, err = d.Readdirnames(1); err == io.EOF {
+		return nil
 	}
 	if err == nil {
-		if _, err = d.Readdirnames(1); err == io.EOF {
-			return before, nil
-		}
-		if err == nil {
-			err = fmt.Errorf("%s is not empty any more: tend builds an environment only in an empty directory", r.Name())
-		}
+		err = fmt.Errorf("%s is not empty any more: tend builds an environment only in an empty directory", r.Name())
 	}
-	return before, errors.Join(err, setDirMeta(d, before))
-}
-
-// giveBack gives the directory r itself the owner, group and mode in m.
-func giveBack(r *os.Root, m idMeta) error {
-	d, err := r.Open(".")
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return setDirMeta(d, m)
-}
-
-// setDirMeta gives the directory d the owner, group and mode in m: the
-// mode last, since a chown can clear its setgid bit.
-func setDirMeta(d *os.File, m idMeta) error {
-	if err := d.Chown(m.UID, m.GID); err != nil {
-		return err
-	}
-	return d.Chmod(m.Mode)
+	return err
 }
 
 // sealDir leaves only root able to write in the directory d, at path, which
@@ -501,41 +460,7 @@ func othersRename(m fs.FileMode) bool {
 	return m&0o022 != 0 && m&fs.ModeSticky == 0
 }
 
-// adoptVenv records what removal restores, then converges. A failed
-// convergence puts that back.
-func adoptVenv(c *resource.Ctx, s *PythonVenvSpec, existing venvObserved) (venvData, error) {
-	a, err := venvOwner(c, s.User)
-	if err != nil {
-		return venvData{}, err
-	}
-	var d venvData
-	if existing.SystemSitePackages != s.SystemSitePackages {
-		v := existing.SystemSitePackages
-		d.SystemSitePackages = &v
-	}
-	if !slices.Equal(existing.Owners, []string{userName(uint32(a.UID))}) {
-		r, err := openVenv(s.Path)
-		if err == nil && r == nil {
-			err = fmt.Errorf("%s does not exist", s.Path)
-		}
-		if err != nil {
-			return venvData{}, err
-		}
-		fi, err := r.Stat(".")
-		r.Close()
-		if err != nil {
-			return venvData{}, err
-		}
-		st := fi.Sys().(*syscall.Stat_t)
-		d.Owner = fmt.Sprintf("%d:%d", st.Uid, st.Gid)
-	}
-	if err := convergeVenv(c, s, a, existing); err != nil {
-		return venvData{}, errors.Join(err, restoreVenv(c, s.Path, d))
-	}
-	return d, nil
-}
-
-func (venvImpl) Update(c *resource.Ctx, s *PythonVenvSpec, current venvObserved, _ venvData) error {
+func (venvImpl) Update(c *resource.Ctx, s *PythonVenvSpec, current venvObserved, _ struct{}) error {
 	a, err := venvOwner(c, s.User)
 	if err != nil {
 		return err
@@ -655,20 +580,47 @@ func withSystemSite(cfg []byte, v bool) []byte {
 	return []byte(out.String())
 }
 
-func (venvImpl) Delete(c *resource.Ctx, s *PythonVenvSpec, d venvData) error {
-	own := state.Owned // TODO(ownership): remove
-	if own == state.Adopted {
-		return restoreVenv(c, s.Path, d)
+// Delete deletes the environment, and nothing else that took its place: Read
+// refuses that, and asks for another path in the config, which removes the
+// record of this one.
+func (venvImpl) Delete(c *resource.Ctx, s *PythonVenvSpec, _ struct{}) error {
+	fi, err := lstat(s.Path)
+	if err != nil || fi == nil {
+		return err
 	}
-	if !stayingUnder(c, s.Path) {
-		// os.RemoveAll follows no link, at path or under it.
-		return removeTree(s.Path)
+	if !fi.IsDir() {
+		c.Logf("keeping %s: it is no longer a directory", s.Path)
+		return nil
 	}
 	r, err := openVenv(s.Path)
 	if err != nil || r == nil {
 		return err
 	}
 	defer r.Close()
+	if _, err := r.Lstat("pyvenv.cfg"); errors.Is(err, fs.ErrNotExist) {
+		c.Logf("keeping %s: it is no longer a Python virtual environment (no pyvenv.cfg)", s.Path)
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := deleteVenv(c, r, s.Path); err != nil {
+		// What is left, such as a locked file, is still the environment's
+		// for the next removal.
+		if _, cerr := r.Lstat("pyvenv.cfg"); errors.Is(cerr, fs.ErrNotExist) {
+			err = errors.Join(err, r.WriteFile("pyvenv.cfg", []byte("# tend could not delete all of this environment\n"), 0o644))
+		}
+		return err
+	}
+	return nil
+}
+
+// deleteVenv deletes the environment at path, opened as r, but what a
+// resource staying in the config manages in it.
+func deleteVenv(c *resource.Ctx, r *os.Root, path string) error {
+	if !stayingUnder(c, path) {
+		// os.RemoveAll follows no link, at path or under it.
+		return removeTree(path)
+	}
 	// What a resource staying in the config manages in it stays, with the
 	// directories that hold it, as directory's removal keeps them.
 	return sweepIn(c, r, ".", func(p string) bool {
@@ -678,40 +630,6 @@ func (venvImpl) Delete(c *resource.Ctx, s *PythonVenvSpec, d venvData) error {
 		}
 		return false
 	}, r.RemoveAll)
-}
-
-// restoreVenv puts back what d recorded of an adopted environment. The
-// environment stays, rebuilt if tend rebuilt it; without pyvenv.cfg there
-// is nothing to restore.
-func restoreVenv(c *resource.Ctx, path string, d venvData) error {
-	r, err := openVenv(path)
-	if err != nil || r == nil {
-		return err
-	}
-	defer r.Close()
-	f, err := openVenvCfg(r)
-	if err != nil || f == nil {
-		return err
-	}
-	f.Close()
-	if d.SystemSitePackages != nil {
-		if err := setSystemSite(r, *d.SystemSitePackages); err != nil {
-			return err
-		}
-	}
-	if d.Owner == "" {
-		return nil
-	}
-	u, g, _ := strings.Cut(d.Owner, ":")
-	uid, err := strconv.Atoi(u)
-	if err != nil {
-		return fmt.Errorf("recorded owner %q: %w", d.Owner, err)
-	}
-	gid, err := strconv.Atoi(g)
-	if err != nil {
-		return fmt.Errorf("recorded owner %q: %w", d.Owner, err)
-	}
-	return ownTree(c, path, uid, gid)
 }
 
 // sweepIn calls fn with the name inside r of every entry under dir ("."

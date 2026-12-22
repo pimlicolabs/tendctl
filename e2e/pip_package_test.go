@@ -236,10 +236,10 @@ pip_package "urllib3" {
 	})
 }
 
-// TestPipPackageAdoptedIsRestored: packages there before tend are adopted,
-// under names written in any PEP 503 form; removal puts back a version tend
-// changed, and leaves an unpinned one, also when a person upgraded it.
-func TestPipPackageAdoptedIsRestored(t *testing.T) {
+// TestPipPackageAdopted: packages there before tend are adopted, under
+// names written in any PEP 503 form; removing them needs a decision, which
+// uninstalls one and leaves the other at the version tend installed.
+func TestPipPackageAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-adopt"
 		h.pipVenv(venv, "root", false)
@@ -258,21 +258,10 @@ pip_package "junit" {
 			t.Fatalf("got %s", got)
 		}
 		pipHas(h, venv, map[string]string{"six": "1.17.0", "junit-xml": "1.9"})
-		h.apply(h.graph(""))
-		pipHas(h, venv, map[string]string{"six": "1.16.0", "junit-xml": "1.9"})
-
-		// Unpinned: an upgrade by hand after adoption stays at removal.
-		unpinned := h.graph(`
-pip_package "six" {
-  venv = "` + venv + `"
-  name = "six"
-}`)
-		if got := summary(h.apply(unpinned)); got != "pip_package.six:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		h.sh(venv + "/bin/python -m pip install -q --disable-pip-version-check six==1.17.0")
-		h.apply(h.graph(""))
+		h.undecided(h.graph(""), "pip_package.junit", "pip_package.six")
 		pipHas(h, venv, map[string]string{"six": "1.17.0", "junit-xml": "1.9"})
+		h.apply(h.graph(removed("pip_package.six", "forget") + removed("pip_package.junit", "delete")))
+		pipHas(h, venv, map[string]string{"six": "1.17.0", "junit-xml": ""})
 	})
 }
 
@@ -408,6 +397,70 @@ pip_package "pysocks" {
 			}
 		}
 		pipHas(h, venv, map[string]string{"python-dateutil": "", "six": "", "urllib3": "", "PySocks": ""})
+	})
+}
+
+// TestPipPackageLeavesBeforePip: a pip_package of the venv's own pip comes
+// before those that run it, or the plan fails; so they leave together, pip
+// last. Alone it stays, as they still run it.
+func TestPipPackageLeavesBeforePip(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const venv = "/opt/tend-pip-self"
+		h.pipVenv(venv, "root", false)
+		// Its extras list pip, which they would keep.
+		h.sh("if " + venv + "/bin/python -m pip show -q setuptools 2>/dev/null; then " + venv + "/bin/python -m pip uninstall -q -y --disable-pip-version-check setuptools; fi")
+		six := func(extra string) string {
+			return `
+pip_package "six" {
+  venv = "` + venv + `"
+  name = "six"
+  ` + extra + `
+}`
+		}
+		pip := `
+pip_package "pip" {
+  venv = "` + venv + `"
+  name = "pip"
+}`
+		if _, err := h.target.Plan(context.Background(), h.graph(pip+six(""))); err == nil || !strings.Contains(err.Error(), "pip_package.six must come after pip_package.pip, the pip it runs") {
+			t.Fatalf("err = %v", err)
+		}
+		both := h.graph(pip + six("depends_on = [pip_package.pip]"))
+		if got := summary(h.apply(both)); got != "pip_package.pip:create(adopt) pip_package.six:create" {
+			t.Fatalf("got %s", got)
+		}
+		logs := pipApplyLogs(h, h.graph(six("")+removed("pip_package.pip", "delete")))
+		if want := "keeping pip in " + venv + ": other pip_package resources run it"; !slices.Contains(logs, want) {
+			t.Fatalf("logs %q, want %q", logs, want)
+		}
+		h.apply(both)
+		if got := summary(h.apply(h.graph(removed("pip_package.pip", "delete")))); got != "pip_package.six:delete pip_package.pip:delete" {
+			t.Fatalf("got %s", got)
+		}
+		pipHas(h, venv, map[string]string{"six": "", "pip": ""})
+	})
+}
+
+// TestPipPackageOwnerGone: the venv's owner is deleted by hand, and the
+// package leaves the config: nobody is left to run pip as, so it stays,
+// rather than fail every apply from then on.
+func TestPipPackageOwnerGone(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const venv = "/opt/tend-pip-orphan"
+		h.fixture("useradd tend-orphan", "userdel -r tend-orphan 2>/dev/null || true")
+		h.pipVenv(venv, "tend-orphan", false)
+		h.apply(h.graph(`
+pip_package "six" {
+  venv = "` + venv + `"
+  name = "six"
+  version = "1.17.0"
+}`))
+		h.sh("userdel -r tend-orphan 2>/dev/null")
+		logs := pipApplyLogs(h, h.graph(""))
+		if len(logs) != 1 || !strings.HasPrefix(logs[0], "keeping six: "+venv+" is owned by uid ") {
+			t.Fatalf("logs %q", logs)
+		}
+		pipHas(h, venv, map[string]string{"six": "1.17.0"})
 	})
 }
 
@@ -670,6 +723,22 @@ symlink "uv" {
 		if h.exists("/usr/local/bin/uv") {
 			t.Fatal("the uv link stayed")
 		}
+
+		// PySocks, which stayed, is found before uv is there: it is
+		// adopted, not taken for tend's own.
+		one := `
+pip_package "one" {
+  venv       = "` + venv + `"
+  name       = "PySocks"
+  installer  = "uv"
+  depends_on = [symlink.uv]
+}`
+		if got := summary(h.apply(h.graph(link + one))); got != "symlink.uv:create pip_package.one:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.undecided(h.graph(link), "pip_package.one")
+		h.apply(h.graph(link + removed("pip_package.one", "delete")))
+		pipHas(h, venv, map[string]string{"PySocks": ""})
 	})
 }
 
@@ -714,7 +783,7 @@ pip_package "six" {
 
 // TestPipPackageExtrasNeedPip22: a pip that cannot check extras fails the
 // create with the hint and leaves nothing; upgrading pip in the same apply
-// works, and removal puts the old pip back.
+// works.
 func TestPipPackageExtrasNeedPip22(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-old"
@@ -749,8 +818,8 @@ pip_package "pip" {
 			t.Fatalf("got %s", got)
 		}
 		pipHas(h, venv, map[string]string{"pip": "24.3.1", "urllib3": "2.2.3", "PySocks": "1.7.1"})
-		h.apply(h.graph(""))
-		pipHas(h, venv, map[string]string{"pip": old, "urllib3": ""})
+		h.apply(h.graph(removed("pip_package.pip", "forget")))
+		pipHas(h, venv, map[string]string{"pip": "24.3.1", "urllib3": ""})
 	})
 }
 
@@ -832,7 +901,8 @@ pip_package "app" {
 			t.Fatalf("got %s", summary(p))
 		}
 		pipHas(h, venv, map[string]string{"six": "1.16.0", "PySocks": "1.7.1"})
-		h.apply(h.graph(""))
+		// The host may have had the package before: it stays.
+		h.apply(h.graph(removed("apt_package.venv", "forget") + removed("dnf_package.python", "forget")))
 		if h.exists(venv) {
 			t.Fatal("the venv stayed")
 		}

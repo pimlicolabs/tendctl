@@ -54,18 +54,11 @@ type uvPythonObserved struct {
 	Version string `json:"version"`
 }
 
-type uvPythonData struct {
-	// Before: release directories of the minor version when tend took it on.
-	Before []string `json:"before,omitempty"`
-	// Link: <bin>/python3.Y's link target then, if it led to a release.
-	Link string `json:"link,omitempty"`
-}
-
 type uvPythonImpl struct{}
 
 // UvPython manages a CPython release that uv installs.
-var UvPython = resource.Define[UvPythonSpec, uvPythonObserved, uvPythonData]("uv_python",
-	"A CPython release installed with uv python install, with its command python3.X: for one user, in ~/.local/share/uv/python with the command in ~/.local/bin, or for every user, in /opt/uv/python with the command in /usr/local/bin. Needs uv 0.8 or later. tend manages that a release of the version is installed and which release the command runs: \"3.12\" accepts any 3.12 release, so uv python upgrade is not drift; \"3.12.4\" keeps the command on exactly that release. Removing it uninstalls the releases of that version installed since tend took it on, but not one a uv tool still runs on (in /opt/uv/tools, or the user's ~/.local/share/uv/tools), and points the command back where it was.",
+var UvPython = resource.Define[UvPythonSpec, uvPythonObserved, struct{}]("uv_python",
+	"A CPython release installed with uv python install, with its command python3.X: for one user, in ~/.local/share/uv/python with the command in ~/.local/bin, or for every user, in /opt/uv/python with the command in /usr/local/bin. Needs uv 0.8 or later. tend manages that a release of the version is installed and which release the command runs: \"3.12\" accepts any 3.12 release, so uv python upgrade is not drift; \"3.12.4\" keeps the command on exactly that release, and a new pin uninstalls the release the command ran before. Removing it uninstalls every release of the minor version, but not one a uv tool still runs on (in /opt/uv/tools, or the user's ~/.local/share/uv/tools), and deletes the command.",
 	false, uvPythonImpl{})
 
 func (uvPythonImpl) ID(s *UvPythonSpec) string {
@@ -128,9 +121,8 @@ type uvPythonState struct {
 	releases []cpythonRelease
 	// version is Read's Version.
 	version string
-	// link is the command's link target, as written, when it leads to a
-	// release in the install directory.
-	link string
+	// runs is the release directory the command leads to, "" for none.
+	runs string
 }
 
 // uvPythonLook reads s's releases in the install directory dir and what
@@ -172,7 +164,7 @@ func uvPythonLook(s *UvPythonSpec, dir, bin string) (uvPythonState, error) {
 	default:
 		st.version = r.Version
 	}
-	st.link = target
+	st.runs = r.Name
 	return st, nil
 }
 
@@ -287,11 +279,10 @@ func uvPythonNote(sc scope) string {
 // --force replaces uv's own link, which checkCommand made sure the command
 // is, and relinks a release already installed without downloading it. An
 // installed release the command is to run that lacks its interpreter is
-// reinstalled first: --force takes it as installed and leaves it so. A
-// pinned version then uninstalls the minor version's other releases, but
-// those in before, so pin changes do not pile up releases. Last, it checks
+// reinstalled first: --force takes it as installed and leaves it so. Then
+// it uninstalls replaced, a release directory ("" for none), and checks
 // that the command runs the version.
-func uvPythonInstall(c *resource.Ctx, s *UvPythonSpec, sc scope, before []string) error {
+func uvPythonInstall(c *resource.Ctx, s *UvPythonSpec, sc scope, replaced string) error {
 	dir, bin, path := uvPythonPaths(s, sc)
 	releases, err := cpythonReleases(dir, s.minor())
 	if err != nil {
@@ -310,12 +301,11 @@ func uvPythonInstall(c *resource.Ctx, s *UvPythonSpec, sc scope, before []string
 	if _, err := c.Run(uvCmd(c, sc, "python", "install", "--no-cache", "--force", s.Version)); err != nil {
 		return err
 	}
-	if s.exact() {
-		releases, err := cpythonReleases(dir, s.minor())
-		if err != nil {
+	if replaced != "" {
+		if releases, err = cpythonReleases(dir, s.minor()); err != nil {
 			return err
 		}
-		if err := uvPythonUninstall(c, sc, s.minor(), releases, uvPythonDrop(releases, before, s.Version)); err != nil {
+		if err := uvPythonUninstall(c, sc, s.minor(), releases, []string{replaced}); err != nil {
 			return err
 		}
 	}
@@ -325,7 +315,7 @@ func uvPythonInstall(c *resource.Ctx, s *UvPythonSpec, sc scope, before []string
 		return err
 	case len(st.releases) == 0:
 		return fmt.Errorf("uv python install %s installed no %s release in %s", s.Version, s.minor(), dir)
-	case st.version != s.Version && st.link == "":
+	case st.version != s.Version && st.runs == "":
 		return fmt.Errorf("after uv python install %s, %s", s.Version, st.version)
 	case st.version != s.Version:
 		return fmt.Errorf("after uv python install %s, %s runs %s", s.Version, path, st.version)
@@ -347,18 +337,6 @@ func uvPythonLinks(s *UvPythonSpec, releases []cpythonRelease) (r cpythonRelease
 		}
 	}
 	return r, ok
-}
-
-// uvPythonDrop names the releases to uninstall: those not in keep, the
-// directories there before tend, and not of version pin ("" for none).
-func uvPythonDrop(releases []cpythonRelease, keep []string, pin string) []string {
-	var drop []string
-	for _, r := range releases {
-		if r.Version != pin && !slices.Contains(keep, r.Name) {
-			drop = append(drop, r.Name)
-		}
-	}
-	return drop
 }
 
 // uvPythonUninstall uninstalls drop, release directories of minor among
@@ -460,130 +438,138 @@ func uvPythonSpare(releases []cpythonRelease, drop []string, tools []uvPythonToo
 	return rest, kept
 }
 
-func (impl uvPythonImpl) Create(c *resource.Ctx, s *UvPythonSpec, existing *uvPythonObserved) (uvPythonData, error) {
-	sc, err := needScope(c, s.User)
+func (impl uvPythonImpl) Create(c *resource.Ctx, s *UvPythonSpec, existing *uvPythonObserved) (struct{}, error) {
+	if existing != nil && existing.Version == s.Version {
+		return struct{}{}, nil
+	}
+	sc, err := uvPythonPrepare(c, s)
 	if err != nil {
-		return uvPythonData{}, err
+		return struct{}{}, err
 	}
-	dir, bin, path := uvPythonPaths(s, sc)
-	var d uvPythonData
-	if existing != nil {
-		st, err := uvPythonLook(s, dir, bin)
-		if err != nil {
-			return uvPythonData{}, err
-		}
-		for _, r := range st.releases {
-			d.Before = append(d.Before, r.Name)
-		}
-		d.Link = st.link
-		if st.version == s.Version {
-			return d, nil
+	// An adopted version's other releases stay, also the one the command
+	// ran: tend did not install them, and a project may run on one.
+	err = uvPythonInstall(c, s, sc, "")
+	if err != nil && existing == nil {
+		// A failed Create leaves nothing.
+		if rerr := uvPythonRemove(c, s, sc); rerr != nil {
+			err = fmt.Errorf("%w\nremoving what it installed: %v", err, rerr)
 		}
 	}
-	if err := checkUv(c, uvPythonMinUv, "uv_python"); err != nil {
-		return uvPythonData{}, err
-	}
-	if err := uvPythonCheckCommand(dir, bin, path); err != nil {
-		return uvPythonData{}, err
-	}
-	if err := uvPythonInstall(c, s, sc, d.Before); err != nil {
-		// A failed Create leaves nothing: what came since goes, and the
-		// command is put back.
-		if uerr := uvPythonUndo(c, impl.ID(s), s, sc, d); uerr != nil {
-			err = fmt.Errorf("%w\nundoing it: %v", err, uerr)
-		}
-		return uvPythonData{}, err
-	}
-	return d, nil
+	return struct{}{}, err
 }
 
-func (uvPythonImpl) Update(c *resource.Ctx, s *UvPythonSpec, _ uvPythonObserved, d uvPythonData) error {
+// uvPythonPrepare gives s's scope once uv can install there.
+func uvPythonPrepare(c *resource.Ctx, s *UvPythonSpec) (scope, error) {
 	sc, err := needScope(c, s.User)
+	if err != nil {
+		return scope{}, err
+	}
+	if err := checkUv(c, uvPythonMinUv, "uv_python"); err != nil {
+		return scope{}, err
+	}
+	dir, bin, path := uvPythonPaths(s, sc)
+	return sc, uvPythonCheckCommand(dir, bin, path)
+}
+
+// Update installs s's version. A pinned one replaces the release the
+// command ran, which is uninstalled, so pin changes do not pile up releases.
+func (uvPythonImpl) Update(c *resource.Ctx, s *UvPythonSpec, _ uvPythonObserved, _ struct{}) error {
+	sc, err := uvPythonPrepare(c, s)
 	if err != nil {
 		return err
 	}
-	if err := checkUv(c, uvPythonMinUv, "uv_python"); err != nil {
+	dir, bin, _ := uvPythonPaths(s, sc)
+	before, err := uvPythonLook(s, dir, bin)
+	if err != nil {
 		return err
 	}
-	dir, bin, path := uvPythonPaths(s, sc)
-	if err := uvPythonCheckCommand(dir, bin, path); err != nil {
-		return err
+	replaced := ""
+	// The command can lead to another minor version's release, which is not
+	// s's.
+	v, _ := parseCPythonDir(before.runs)
+	if m, _ := majorMinor(v); s.exact() && m == s.minor() && v != s.Version {
+		replaced = before.runs
 	}
-	return uvPythonInstall(c, s, sc, d.Before)
+	return uvPythonInstall(c, s, sc, replaced)
 }
 
-// Delete works from d alone, whatever the ownership: a created Python's d
-// is empty, so every release of its minor version goes.
-func (impl uvPythonImpl) Delete(c *resource.Ctx, s *UvPythonSpec, d uvPythonData) error {
+func (impl uvPythonImpl) Delete(c *resource.Ctx, s *UvPythonSpec, _ struct{}) error {
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
 		return err
 	}
-	return uvPythonUndo(c, impl.ID(s), s, sc, d)
+	err = uvPythonRemove(c, s, sc)
+	if resource.CommandMissing(err) {
+		return fmt.Errorf("uv is needed to remove uv_python %q: remove it before uv (depends_on), or set lifecycle { on_remove = \"forget\" }", impl.ID(s))
+	}
+	if err != nil {
+		return err
+	}
+	dir, _, _ := uvPythonPaths(s, sc)
+	if left, err := cpythonReleases(dir, s.minor()); err != nil || len(left) == 0 {
+		return err
+	}
+	kept := uvPythonsKept(c)
+	*kept = append(*kept, uvPythonKept{s, sc})
+	return nil
 }
 
-// uvPythonUndo puts back what d recorded: it uninstalls the releases of
-// the minor version not in d.Before, but those a uv tool runs on, then
-// points the command at d.Link again, or removes uv's link there when d
-// has none. Nothing to uninstall needs no uv. id names the resource in
-// errors.
-func uvPythonUndo(c *resource.Ctx, id string, s *UvPythonSpec, sc scope, d uvPythonData) error {
+// uvPythonKept is a Python that a removal in this run kept a release of,
+// because a uv tool runs on it. Its record went with that removal.
+type uvPythonKept struct {
+	s  *UvPythonSpec
+	sc scope
+}
+
+// uvPythonsKept is the list of Pythons that removals in this run kept
+// releases of.
+func uvPythonsKept(c *resource.Ctx) *[]uvPythonKept {
+	return resource.RunValue[[]uvPythonKept](c, "uv_python kept")
+}
+
+// uvPythonDropKept removes, after a uv tool of sc was uninstalled, what
+// removals earlier in this run kept for the uv tools of sc and none needs any
+// more: the tool left the config with its Python, and was removed after it.
+func uvPythonDropKept(c *resource.Ctx, sc scope) error {
+	for _, k := range *uvPythonsKept(c) {
+		if k.sc.User != sc.User {
+			continue
+		}
+		if err := uvPythonRemove(c, k.s, k.sc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// uvPythonRemove uninstalls the releases of s's minor version, but those a
+// uv tool runs on, then deletes the command if it is still a link of uv's.
+// Nothing to uninstall needs no uv. It looks as root, through plain paths,
+// as Read does, and deletes the command as sc's owner, as uv makes it: a
+// link a user put on the way, such as ~/.local/bin to a directory of
+// theirs, leads tend where it leads uv, and tend changes nothing there that
+// the user could not.
+func uvPythonRemove(c *resource.Ctx, s *UvPythonSpec, sc scope) error {
 	dir, bin, path := uvPythonPaths(s, sc)
 	releases, err := cpythonReleases(dir, s.minor())
 	if err != nil {
 		return err
 	}
-	if err := uvPythonUninstall(c, sc, s.minor(), releases, uvPythonDrop(releases, d.Before, "")); err != nil {
-		if resource.CommandMissing(err) {
-			return fmt.Errorf("uv is needed to remove uv_python %q: remove it before uv (depends_on), or set lifecycle { on_remove = \"forget\" }", id)
-		}
+	var drop []string
+	for _, r := range releases {
+		drop = append(drop, r.Name)
+	}
+	if err := uvPythonUninstall(c, sc, s.minor(), releases, drop); err != nil {
 		return err
 	}
-	return uvPythonRelink(c, sc, dir, bin, path, d.Link)
-}
-
-// uvPythonRelink makes the command at path point at link again, where it
-// pointed before tend, unless something that is not uv's is there now, or
-// link leads nowhere any more (a release uninstalled by hand), which is
-// logged. With no link, a link of uv's there goes. dir and bin are the
-// install and bin directories. It looks as root, through plain paths, as
-// Read does, and changes the command as sc's owner, as uv makes it: a link
-// a user put on the way, such as ~/.local/bin to a directory of theirs,
-// leads tend where it leads uv, and tend changes nothing there that the
-// user could not.
-func uvPythonRelink(c *resource.Ctx, sc scope, dir, bin, path, link string) error {
 	fi, err := lstat(path)
-	switch {
-	case err != nil:
+	if err != nil || fi == nil || fi.Mode()&fs.ModeSymlink == 0 {
+		return err // gone, or not uv's
+	}
+	target, err := os.Readlink(path)
+	if err != nil || !uvPythonInside(dir, bin, target) {
 		return err
-	case fi == nil:
-		if link == "" {
-			return nil
-		}
-	case fi.Mode()&fs.ModeSymlink == 0:
-		return nil // not uv's
-	default:
-		now, err := os.Readlink(path)
-		switch {
-		case err != nil:
-			return err
-		case !uvPythonInside(dir, bin, now) || now == link:
-			return nil
-		case link == "":
-			_, err := c.Run(sc.command("rm", []string{"-f", "--", path}))
-			return err
-		}
 	}
-	target := link
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(bin, target)
-	}
-	if _, err := os.Stat(target); err != nil {
-		c.Logf("leaving %s as it is: %s, where it pointed before, is gone", path, link)
-		return nil
-	}
-	// coreutils' ln -f makes the new link under a temporary name and
-	// renames it over the command.
-	_, err = c.Run(sc.command("ln", []string{"-sfT", "--", link, path}))
+	_, err = c.Run(sc.command("rm", []string{"-f", "--", path}))
 	return err
 }

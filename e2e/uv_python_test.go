@@ -289,8 +289,7 @@ uv_python "py" {
 
 // TestUvPythonHomeBinElsewhere: a user whose ~/.local/bin is an absolute
 // link to a directory of theirs, which uv follows as it runs as them: tend
-// undoes a failed install, removes a Python it installed and points an
-// adopted one's command back, there too.
+// undoes a failed install and removes a Python and its command, there too.
 func TestUvPythonHomeBinElsewhere(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		uvPythonPrepare(h)
@@ -310,7 +309,7 @@ uv_python "py" {
 		}
 
 		// A failed install undoes itself, without an error of its own.
-		if err := uvPythonApplyErr(h, cfg("3.12.99")); err == nil || !strings.Contains(err.Error(), "No download found") || strings.Contains(err.Error(), "undoing it") {
+		if err := uvPythonApplyErr(h, cfg("3.12.99")); err == nil || !strings.Contains(err.Error(), "No download found") || strings.Contains(err.Error(), "removing what it installed") {
 			t.Fatalf("3.12.99: %v", err)
 		}
 
@@ -329,23 +328,6 @@ uv_python "py" {
 		}
 		if got := uvPythonReleases(h, dir); got != "" || uvPythonPresent(h, elsewhere+"/python3.12") {
 			t.Fatal(h.sh("ls -la " + dir + " " + elsewhere))
-		}
-
-		// Adopted: its removal points the command back, as tester's.
-		h.as("tester", "/usr/local/bin/uv --no-progress --no-cache python install 3.12.4 2>&1")
-		saved := h.sh("readlink " + elsewhere + "/python3.12")
-		if got := summary(h.apply(cfg("3.12.5"))); got != "uv_python.py:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		if got := uvPythonRun(h, "tester", "~/.local/bin/python3.12"); got != "3.12.5" {
-			t.Fatalf("tester runs %q", got)
-		}
-		h.apply(h.graph(uvPythonUv))
-		if got := h.sh("readlink " + elsewhere + "/python3.12; stat -c %U " + elsewhere + "/python3.12"); got != saved+"tester\n" {
-			t.Fatalf("restored: %q, want %q", got, saved)
-		}
-		if got := uvPythonReleases(h, dir); got != "3.12.4\n" {
-			t.Fatalf("releases: %q", got)
 		}
 	})
 }
@@ -439,9 +421,10 @@ python_venv "venv" {
 	})
 }
 
-// TestUvPythonAdoptedIsRestored: a Python installed by hand, moved by tend
-// and put back; then one taken on as it is, and left as it is.
-func TestUvPythonAdoptedIsRestored(t *testing.T) {
+// TestUvPythonAdopted: a Python installed by hand is adopted: another
+// release is installed beside it, and one that matches is left as it is.
+// Removing it needs a decision, which leaves it or uninstalls every release.
+func TestUvPythonAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		uvPythonPrepare(h)
 		h.user("tester")
@@ -451,8 +434,6 @@ func TestUvPythonAdoptedIsRestored(t *testing.T) {
 		state := func() string {
 			return h.sh("readlink " + uvPythonCmd + "; ls -1 /opt/uv/python; stat -c '%i %Y' /opt/uv/python/cpython-3.12.4-linux-x86_64-gnu")
 		}
-		saved := state()
-
 		if got := summary(h.apply(uvPythonEveryUser(h, uvPythonUv, "3.12.5"))); got != "uv_python.py:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
@@ -462,31 +443,25 @@ func TestUvPythonAdoptedIsRestored(t *testing.T) {
 		if got := uvPythonReleases(h, "/opt/uv/python"); got != "3.12.4\n3.12.5\n" {
 			t.Fatalf("releases: %q", got)
 		}
-		// Removing it uninstalls what came since, and points the command
-		// back at 3.12.4.
-		if got := summary(h.apply(h.graph(uvPythonUv))); got != "uv_python.py:delete" {
-			t.Fatalf("got %s", got)
-		}
+		h.undecided(h.graph(uvPythonUv), "uv_python.py")
+		saved := state()
+		h.apply(h.graph(uvPythonUv + removed("uv_python.py", "forget")))
 		if got := state(); got != saved {
-			t.Fatalf("restored:\n%s\nwant:\n%s", got, saved)
-		}
-		if got := uvPythonRun(h, "tester", uvPythonCmd); got != "3.12.4" {
-			t.Fatalf("tester runs %q", got)
+			t.Fatalf("forgotten:\n%s\nwant:\n%s", got, saved)
 		}
 
-		// "3.12" takes it on as it is: nothing is downloaded or changed,
-		// at adoption or at removal.
+		// "3.12" takes it on as it is: nothing is downloaded or changed.
 		if got := summary(h.apply(uvPythonEveryUser(h, uvPythonUv, "3.12"))); got != "uv_python.py:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
 		if got := state(); got != saved {
 			t.Fatalf("adopted:\n%s\nwant:\n%s", got, saved)
 		}
-		if got := summary(h.apply(h.graph(uvPythonUv))); got != "uv_python.py:delete" {
+		if got := summary(h.apply(h.graph(uvPythonUv + removed("uv_python.py", "delete")))); got != "uv_python.py:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := state(); got != saved {
-			t.Fatalf("removed:\n%s\nwant:\n%s", got, saved)
+		if uvPythonReleases(h, "/opt/uv/python") != "" || uvPythonPresent(h, uvPythonCmd) {
+			t.Fatal(h.sh("ls -la /opt/uv/python /usr/local/bin"))
 		}
 	})
 }
@@ -554,6 +529,44 @@ func TestUvPythonToolNeedsIt(t *testing.T) {
 		}
 		runs("/usr/local/bin/cowsay -t")
 		runs("/usr/local/bin/pycowsay")
+	})
+}
+
+// TestUvPythonLeavesWithTool: a Python taken on after the tool that runs on
+// it leaves the config with it, and is removed first: it stays for the tool,
+// then goes after it, in the same apply.
+func TestUvPythonLeavesWithTool(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		tool := `
+uv_tool "cowsay" {
+  name       = "pycowsay"
+  python     = "3.12"
+  depends_on = [symlink.uv]
+}
+`
+		// uv may choose the host's own 3.12 otherwise.
+		h.apply(h.graph(uvPythonUv))
+		uvPythonBy(h, "tool install --managed-python --python 3.12 pycowsay")
+		if got := summary(h.apply(h.graph(uvPythonUv + tool))); got != "uv_tool.cowsay:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := summary(h.apply(uvPythonEveryUser(h, uvPythonUv+tool, "3.12"))); !strings.HasPrefix(got, "uv_python.py:create") {
+			t.Fatalf("got %s", got)
+		}
+		g := h.graph(uvPythonUv + removed("uv_tool.cowsay", "delete") + removed("uv_python.py", "delete"))
+		if got := summary(h.plan(g)); got != "uv_python.py:delete uv_tool.cowsay:delete" {
+			t.Fatalf("got %s", got)
+		}
+		logs := uvPythonApplyLogs(h, g)
+		if !slices.ContainsFunc(logs, func(l string) bool {
+			return strings.HasPrefix(l, "keeping /opt/uv/python/cpython-3.12.") && strings.HasSuffix(l, ": uv tool pycowsay needs it")
+		}) {
+			t.Fatalf("logs %q", logs)
+		}
+		if got := uvPythonReleases(h, "/opt/uv/python"); got != "" || uvPythonPresent(h, "/opt/uv/tools/pycowsay") {
+			t.Fatalf("left: releases %q\n%s", got, h.sh("ls -la /opt/uv/tools"))
+		}
 	})
 }
 

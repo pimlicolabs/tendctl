@@ -15,7 +15,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // PipxPackageSpec is a Python application pipx installs in its own virtual
@@ -130,29 +129,11 @@ type pipxObserved struct {
 	Problems    []string `json:"problems,omitempty"`
 }
 
-// pipxData is the undo data: empty for an application tend installed.
-type pipxData struct {
-	// Original is the path of a copy of an adopted application's
-	// pipx_metadata.json, as pipx had recorded it: its sources and pip
-	// arguments can hold credentials, which state keeps only in a backup
-	// (conventions 3.8).
-	Original string `json:"original,omitempty"`
-}
-
-// pipxRecord is what removal compares of how pipx recorded an application:
-// what it installed it from, the version that gave, and what it added.
-type pipxRecord struct {
-	Source      string   // main_package.package_or_url
-	Version     string   // main_package.package_version
-	IncludeDeps bool     // main_package.include_dependencies
-	Inject      []string // the names (PEP 503) of the injected packages, sorted
-}
-
 type pipxImpl struct{}
 
 // PipxPackage manages a Python application pipx installs.
-var PipxPackage = resource.Define[PipxPackageSpec, pipxObserved, pipxData]("pipx_package",
-	"A Python application installed with pipx in its own virtual environment: for one user, with its commands in ~/.local/bin, or for every user, in /opt/pipx with its commands in /usr/local/bin (pipx --global's layout). pipx must be on PATH first. tend manages its version or source when set, its Python when set, whether its dependencies' commands are linked, the packages injected into it, and that it runs: an environment whose Python is gone or was upgraded, or whose commands are no longer linked, is reinstalled. A reinstall changes only what tend manages, and one that fails puts the environment back as it was. Removing an application tend installed uninstalls it; removing an adopted one reinstalls it as pipx had recorded it, if tend changed what it manages.",
+var PipxPackage = resource.Define[PipxPackageSpec, pipxObserved, struct{}]("pipx_package",
+	"A Python application installed with pipx in its own virtual environment: for one user, with its commands in ~/.local/bin, or for every user, in /opt/pipx with its commands in /usr/local/bin (pipx --global's layout). pipx must be on PATH first. tend manages its version or source when set, its Python when set, whether its dependencies' commands are linked, the packages injected into it, and that it runs: an environment whose Python is gone or was upgraded, or whose commands are no longer linked, is reinstalled. A reinstall changes only what tend manages, and one that fails puts the environment back as it was. Removing it uninstalls the application, with the packages injected into it.",
 	false, pipxImpl{})
 
 func (pipxImpl) ID(s *PipxPackageSpec) string {
@@ -201,7 +182,7 @@ func pipxCommand(sc scope, pipx string, args ...string) resource.Command {
 }
 
 // pipxRun runs pipx and logs it, with the credentials of URLs in its
-// arguments and its errors replaced: removal reinstalls from what pipx
+// arguments and its errors replaced: a reinstall installs from what pipx
 // recorded, which can hold them.
 func pipxRun(c *resource.Ctx, sc scope, pipx string, args ...string) (string, error) {
 	return pipxRunHeld(c, sc, pipx, "", args...)
@@ -335,12 +316,6 @@ func (m pipxMetadata) injectedAs(name string) (pipxPackage, bool) {
 	return pipxPackage{}, false
 }
 
-// record is how pipx recorded the application.
-func (m pipxMetadata) record() *pipxRecord {
-	mp := m.MainPackage
-	return &pipxRecord{Source: mp.PackageOrURL, Version: mp.PackageVersion, IncludeDeps: mp.IncludeDependencies, Inject: m.injected()}
-}
-
 // pipxEnv is what an application's environment holds, read without
 // running pipx.
 type pipxEnv struct {
@@ -353,9 +328,9 @@ type pipxEnv struct {
 	// "" when it does not run as the environment was built for.
 	Interpreter string
 	Problems    []string
-	// Installed holds the names (PEP 503) of the distributions installed
-	// in its site-packages.
-	Installed map[string]bool
+	// Installed holds the distributions in its site-packages
+	// (installedDists).
+	Installed map[string]string
 }
 
 // inspectPipx reads the environment venv that pipx made for name in sc:
@@ -386,32 +361,8 @@ func inspectPipx(c *resource.Ctx, sc scope, name, venv string) (pipxEnv, error) 
 	if e.HasMeta {
 		e.Problems = append(e.Problems, pipxAppProblems(sc.Bin, venv, name, e.Meta.MainPackage)...)
 	}
-	e.Installed = pipxInstalled(venv)
+	e.Installed = installedDists(venv)
 	return e, nil
-}
-
-// pipxInstalled is the set of the names (PEP 503) of the distributions
-// installed in venv's site-packages, as pip names their .dist-info and
-// .egg-info directories: what pipx 1.7 and later count as there already
-// when asked to inject one.
-func pipxInstalled(venv string) map[string]bool {
-	installed := map[string]bool{}
-	dirs, _ := filepath.Glob(filepath.Join(venv, "lib", "python*", "site-packages"))
-	for _, dir := range dirs {
-		entries, _ := os.ReadDir(dir)
-		for _, e := range entries {
-			base, ok := strings.CutSuffix(e.Name(), ".dist-info")
-			if !ok {
-				base, ok = strings.CutSuffix(e.Name(), ".egg-info")
-			}
-			if !ok {
-				continue
-			}
-			name, _, _ := strings.Cut(base, "-")
-			installed[pep503(name)] = true
-		}
-	}
-	return installed
 }
 
 // pipxPythonProblem says what keeps venv's Python from running: gone, a
@@ -559,7 +510,7 @@ func observePipx(s *PipxPackageSpec, e pipxEnv) pipxObserved {
 	o.IncludeDeps = mp.IncludeDependencies
 	o.Inject = e.Meta.injected()
 	for _, p := range s.Inject {
-		if e.Installed[p] && !slices.Contains(o.Inject, p) {
+		if _, ok := e.Installed[p]; ok && !slices.Contains(o.Inject, p) {
 			o.Inject = append(o.Inject, p)
 		}
 	}
@@ -837,117 +788,52 @@ func pipxProblemsError(problems []string) error {
 	return errors.New(msg)
 }
 
-func (pipxImpl) Create(c *resource.Ctx, s *PipxPackageSpec, existing *pipxObserved) (pipxData, error) {
+func (impl pipxImpl) Create(c *resource.Ctx, s *PipxPackageSpec, existing *pipxObserved) (struct{}, error) {
+	if existing != nil {
+		return struct{}{}, impl.Update(c, s, *existing, struct{}{})
+	}
 	sc, err := needScope(c, s.User)
 	if err != nil {
-		return pipxData{}, err
-	}
-	if existing != nil {
-		return pipxAdopt(c, sc, s, *existing)
+		return struct{}{}, err
 	}
 	pipx, err := findPipx(c, sc, s)
 	if err != nil {
-		return pipxData{}, err
+		return struct{}{}, err
 	}
 	if err := pipxInstall(c, sc, pipx, s, pipxInstallRecord(s, nil), s.Python); err != nil {
 		// A failed create leaves nothing (conventions 3.11).
 		pipxRemove(c, sc, pipx, s.Name)
-		return pipxData{}, err
+		return struct{}{}, err
 	}
-	return pipxData{}, nil
+	return struct{}{}, nil
 }
 
-// pipxAdopt takes on the application installed already: it records how
-// pipx installed it, then converges it.
-func pipxAdopt(c *resource.Ctx, sc scope, s *PipxPackageSpec, existing pipxObserved) (pipxData, error) {
-	var d pipxData
-	b, exists, err := readText(filepath.Join(pipxVenv(sc, s.Name), "pipx_metadata.json"))
-	if _, perr := parsePipxMetadata(b); err == nil && exists && perr == nil {
-		if d.Original, err = pipxBackup(c, pipxImpl{}.ID(s), b); err != nil {
-			return pipxData{}, err
-		}
-	}
-	if err := pipxAdoptConverge(c, sc, s, existing); err != nil {
-		// Put back as it was: the backup is not needed.
-		pipxDropBackup(d)
-		return pipxData{}, err
-	}
-	return d, nil
-}
-
-// pipxAdoptConverge brings the adopted application to s.
-func pipxAdoptConverge(c *resource.Ctx, sc scope, s *PipxPackageSpec, existing pipxObserved) error {
-	want, err := pipxImpl{}.Desired(c, s)
+// Update brings the application from current to s: it injects what is
+// missing when that is all, and otherwise reinstalls it, since pipx 1.0 has
+// no uninject and pipx reinstall keeps the old target. The reinstall
+// changes only what s manages: the rest stays as pipx recorded it
+// (pipxInstallRecord), on the Python it runs on unless s sets one. A
+// reinstall that fails puts the old environment back (conventions 3.11).
+// An inject that fails leaves what pipx injected before the failing
+// package (pipx 1.4 to 1.7), each one the spec lists.
+func (impl pipxImpl) Update(c *resource.Ctx, s *PipxPackageSpec, current pipxObserved, _ struct{}) error {
+	want, err := impl.Desired(c, s)
 	if err != nil {
 		return err
 	}
-	if missing, ok := pipxInjectOnly(existing, want); ok && len(missing) == 0 {
-		return nil
+	missing, injectOnly := pipxInjectOnly(current, want)
+	if injectOnly && len(missing) == 0 {
+		return nil // adopted as it is, which needs no pipx
 	}
-	pipx, err := findPipx(c, sc, s)
-	if err != nil {
-		return err
-	}
-	return pipxConverge(c, sc, pipx, s, existing, want)
-}
-
-func (pipxImpl) Update(c *resource.Ctx, s *PipxPackageSpec, current pipxObserved, _ pipxData) error {
 	sc, err := needScope(c, s.User)
 	if err != nil {
 		return err
 	}
-	want, err := pipxImpl{}.Desired(c, s)
-	if err != nil {
-		return err
-	}
 	pipx, err := findPipx(c, sc, s)
 	if err != nil {
 		return err
 	}
-	return pipxConverge(c, sc, pipx, s, current, want)
-}
-
-// pipxInjectOnly returns the packages to inject when injecting them is all
-// that current lacks of want; ok is false when anything else differs.
-func pipxInjectOnly(current, want pipxObserved) (missing []string, ok bool) {
-	if len(current.Problems) > 0 || current.Version != want.Version || current.Source != want.Source ||
-		current.Python != want.Python || current.IncludeDeps != want.IncludeDeps {
-		return nil, false
-	}
-	for _, p := range current.Inject {
-		if !slices.Contains(want.Inject, p) {
-			return nil, false
-		}
-	}
-	return pipxLacking(want.Inject, current.Inject), true
-}
-
-// pipxBackup keeps b, an adopted application's pipx_metadata.json, among
-// the backups, and returns its path.
-func pipxBackup(c *resource.Ctx, id string, b []byte) (string, error) {
-	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
-		return "", err
-	}
-	p := backupPath(c, "pipx_package "+id, "pipx_metadata.json")
-	if err := os.WriteFile(p, b, 0o600); err != nil {
-		return "", fmt.Errorf("back up pipx's record of %s: %w", id, err)
-	}
-	return p, nil
-}
-
-// pipxConverge brings the application from current to want: it injects
-// what is missing when that is all, and otherwise reinstalls it, since
-// pipx 1.0 has no uninject and pipx reinstall keeps the old target. The
-// reinstall changes only what s manages: the rest stays as pipx recorded
-// it (pipxInstallRecord), on the Python it runs on unless s sets one. A
-// reinstall that fails puts the old environment back (conventions 3.11).
-// An inject that fails leaves what pipx injected before the failing
-// package (pipx 1.4 to 1.7), each one the spec lists.
-func pipxConverge(c *resource.Ctx, sc scope, pipx string, s *PipxPackageSpec, current, want pipxObserved) error {
-	if missing, ok := pipxInjectOnly(current, want); ok {
-		if len(missing) == 0 {
-			return nil
-		}
+	if injectOnly {
 		if _, err := pipxRun(c, sc, pipx, append([]string{"inject", s.Name}, missing...)...); err != nil {
 			return err
 		}
@@ -963,6 +849,21 @@ func pipxConverge(c *resource.Ctx, sc scope, pipx string, s *PipxPackageSpec, cu
 	}
 	rec, python := pipxInstallRecord(s, now), cmp.Or(s.Python, e.Interpreter)
 	return pipxReplace(c, sc, s.Name, func() error { return pipxInstall(c, sc, pipx, s, rec, python) })
+}
+
+// pipxInjectOnly returns the packages to inject when injecting them is all
+// that current lacks of want; ok is false when anything else differs.
+func pipxInjectOnly(current, want pipxObserved) (missing []string, ok bool) {
+	if len(current.Problems) > 0 || current.Version != want.Version || current.Source != want.Source ||
+		current.Python != want.Python || current.IncludeDeps != want.IncludeDeps {
+		return nil, false
+	}
+	for _, p := range current.Inject {
+		if !slices.Contains(want.Inject, p) {
+			return nil, false
+		}
+	}
+	return pipxLacking(want.Inject, current.Inject), true
 }
 
 // pipxAside is where the environment of the application name waits while
@@ -1117,17 +1018,6 @@ func pipxRelink(links []pipxLink) error {
 	return errors.Join(errs...)
 }
 
-// pipxKept reports whether pipx's record now (nil when unreadable) keeps
-// the original on what the last applied spec s managed: the version and
-// source when s set them, what it includes and injects always.
-func pipxKept(now, orig *pipxRecord, s *PipxPackageSpec) bool {
-	return now != nil &&
-		(s.Version == "" || now.Version == orig.Version) &&
-		(s.Source == "" || now.Source == orig.Source) &&
-		now.IncludeDeps == orig.IncludeDeps &&
-		slices.Equal(now.Inject, orig.Inject)
-}
-
 // pipxIndexRequirement is a source that names releases on the index, as
 // pipx records a PEP 508 requirement without a URL: a project name (1),
 // its extras (2), its version specifiers or none (3), and environment
@@ -1227,139 +1117,18 @@ func pipxSteps(name, python string, rec pipxMetadata) []pipxStep {
 	return steps
 }
 
-// pipxRestoreRecord is how removal reinstalls an adopted application: as
-// pipx records it now (nil when unreadable: as orig), with what the last
-// applied spec s managed as pipx had recorded it at adoption (orig): the
-// source and version when s set either, whether it includes its
-// dependencies, and the packages injected. What tend did not manage stays
-// as it is now, as tend's reinstalls kept it: the source and version when
-// s set neither, pip and venv arguments, and the source and version of a
-// package injected then and now.
-func pipxRestoreRecord(orig pipxMetadata, now *pipxMetadata, s *PipxPackageSpec) pipxMetadata {
-	if now == nil {
-		return orig
-	}
-	rec := pipxMetadata{MainPackage: now.MainPackage, VenvArgs: now.VenvArgs, InjectedPackages: map[string]pipxPackage{}}
-	if s.Version != "" || s.Source != "" {
-		rec.MainPackage = orig.MainPackage
-	}
-	rec.MainPackage.IncludeDependencies = orig.MainPackage.IncludeDependencies
-	for key, p := range orig.InjectedPackages {
-		if q, ok := now.injectedAs(pep503(key)); ok {
-			p = q
-		}
-		rec.InjectedPackages[key] = p
-	}
-	return rec
-}
-
-func (pipxImpl) Delete(c *resource.Ctx, s *PipxPackageSpec, d pipxData) error {
-	own := state.Owned // TODO(ownership): remove
+func (impl pipxImpl) Delete(c *resource.Ctx, s *PipxPackageSpec, _ struct{}) error {
 	sc, ok, err := toolScope(c, s.User)
-	if err != nil {
+	if err != nil || !ok {
 		return err
 	}
-	there := false
-	if ok {
-		fi, err := lstat(pipxVenv(sc, s.Name))
-		if err != nil {
-			return err
-		}
-		there = fi != nil && fi.IsDir()
-	}
-	switch {
-	case own == state.Adopted && there:
-		return pipxRestore(c, sc, s, d)
-	case own == state.Adopted:
-		// Uninstalled since, or its user gone: nothing to restore.
-		return pipxDropBackup(d)
-	case !there:
-		return nil
-	}
-	pipx, err := pipxForRemoval(sc, s)
-	if err != nil {
+	if fi, err := lstat(pipxVenv(sc, s.Name)); err != nil || fi == nil || !fi.IsDir() {
 		return err
+	}
+	pipx, ok := sc.lookTool("pipx")
+	if !ok {
+		return fmt.Errorf("pipx is needed to remove pipx_package %q: remove it before pipx (depends_on), or set lifecycle { on_remove = \"forget\" }", impl.ID(s))
 	}
 	_, err = pipxRun(c, sc, pipx, "uninstall", s.Name)
 	return err
-}
-
-// pipxForRemoval finds pipx to remove or restore s's application.
-func pipxForRemoval(sc scope, s *PipxPackageSpec) (string, error) {
-	pipx, ok := sc.lookTool("pipx")
-	if !ok {
-		return "", fmt.Errorf("pipx is needed to remove pipx_package %q: remove it before pipx (depends_on), or set lifecycle { on_remove = \"forget\" }", pipxImpl{}.ID(s))
-	}
-	return pipx, nil
-}
-
-// pipxRestore puts an adopted application back as pipx had recorded it
-// (d), if tend changed what the last applied spec s manages
-// (pipxRestoreRecord), on the Python it runs on now: a Python tend set is
-// not restored, as d holds pipx's record, which names the interpreter only
-// from pipx 1.21 on. The environment tend made stays until the original's
-// is installed, so a restore that fails leaves the application installed,
-// and a later removal tries again.
-func pipxRestore(c *resource.Ctx, sc scope, s *PipxPackageSpec, d pipxData) error {
-	if d.Original == "" {
-		return nil
-	}
-	b, exists, err := readText(d.Original)
-	if err != nil || !exists {
-		// Gone: a removal before restored it.
-		return err
-	}
-	orig, err := parsePipxMetadata(b)
-	if err != nil {
-		return pipxCannotRestore(s, fmt.Errorf("%s: %w", d.Original, err))
-	}
-	e, _, err := findPipxEnv(c, sc, s.Name)
-	if err != nil {
-		return pipxCannotRestore(s, err)
-	}
-	var now *pipxMetadata
-	var nowRecord *pipxRecord
-	if e.HasMeta {
-		now, nowRecord = &e.Meta, e.Meta.record()
-	}
-	if !pipxKept(nowRecord, orig.record(), s) {
-		pipx, err := pipxForRemoval(sc, s)
-		if err != nil {
-			return err
-		}
-		steps := pipxSteps(s.Name, e.Interpreter, pipxRestoreRecord(orig, now, s))
-		err = pipxReplace(c, sc, s.Name, func() error {
-			if err := pipxPut(c, sc, pipx, s.Name, steps[0].Hold, steps[0].Args); err != nil {
-				return err
-			}
-			for _, inject := range steps[1:] {
-				if _, err := pipxRunHeld(c, sc, pipx, inject.Hold, inject.Args...); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return pipxCannotRestore(s, err)
-		}
-	}
-	return pipxDropBackup(d)
-}
-
-// pipxCannotRestore is the error of a removal that cannot restore s's
-// application (conventions 5).
-func pipxCannotRestore(s *PipxPackageSpec, err error) error {
-	return fmt.Errorf("cannot restore %s: %w; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", s.Name, err)
-}
-
-// pipxDropBackup removes the backup of pipx's record once removal is done
-// with it.
-func pipxDropBackup(d pipxData) error {
-	if d.Original == "" {
-		return nil
-	}
-	if err := os.Remove(d.Original); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return nil
 }

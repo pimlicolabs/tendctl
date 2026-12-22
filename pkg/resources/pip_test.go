@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -195,19 +196,14 @@ func TestExtrasNeeding(t *testing.T) {
 	}
 }
 
-func TestPipChanges(t *testing.T) {
+func TestPipAdded(t *testing.T) {
 	before := []pipDist{{"pip", "24.0"}, {"six", "1.16.0"}, {"Junit-XML", "1.9"}}
 	after := []pipDist{{"pip", "24.0"}, {"python_dateutil", "2.9.0.post0"}, {"six", "1.17.0"}, {"junit_xml", "1.9"}, {"PySocks", "1.7.1"}}
-	added, back := pipChanges(before, after)
-	if !slices.Equal(added, []string{"python-dateutil", "pysocks"}) || !slices.Equal(back, []string{"six==1.16.0"}) {
-		t.Errorf("pipChanges = %q, %q", added, back)
+	if added := pipAdded(before, after); !slices.Equal(added, []string{"python-dateutil", "pysocks"}) {
+		t.Errorf("pipAdded = %q", added)
 	}
-	// A package the install removed comes back.
-	if added, back := pipChanges(before, before[:2]); added != nil || !slices.Equal(back, []string{"junit-xml==1.9"}) {
-		t.Errorf("removed: %q, %q", added, back)
-	}
-	if added, back := pipChanges(before, before); added != nil || back != nil {
-		t.Errorf("unchanged: %q, %q", added, back)
+	if added := pipAdded(before, before[:2]); added != nil {
+		t.Errorf("removed: %q", added)
 	}
 }
 
@@ -231,31 +227,6 @@ func TestPipCanDryRun(t *testing.T) {
 		"22.2": true, "22.2.2": true, "23.2.1": true, "24.0": true, "26.1.2": true, "": false} {
 		if got := pipCanDryRun(v); got != want {
 			t.Errorf("pipCanDryRun(%q) = %v", v, got)
-		}
-	}
-}
-
-func TestPipRestoreDecision(t *testing.T) {
-	pinned := &PipPackageSpec{Venv: "/v", Name: "six", Version: "1.17.0"}
-	unpinned := &PipPackageSpec{Venv: "/v", Name: "six"}
-	for _, c := range []struct {
-		name      string
-		s         *PipPackageSpec
-		d         pipData
-		installed string
-		exists    bool
-		want      bool
-	}{
-		{"changed by tend", pinned, pipData{Version: "1.16.0"}, "1.17.0", true, true},
-		{"changed by hand since", pinned, pipData{Version: "1.16.0"}, "1.15.0", true, true},
-		{"same version", pinned, pipData{Version: "1.17.0"}, "1.17.0", true, false},
-		{"back by hand", pinned, pipData{Version: "1.16.0"}, "1.16.0", true, false},
-		{"never pinned", unpinned, pipData{Version: "1.16.0"}, "1.17.0", true, false},
-		{"no version recorded", pinned, pipData{}, "1.17.0", true, false},
-		{"uninstalled", pinned, pipData{Version: "1.16.0"}, "", false, false},
-	} {
-		if got := pipRestores(c.s, c.d, c.installed, c.exists); got != c.want {
-			t.Errorf("%s: %v", c.name, got)
 		}
 	}
 }
@@ -506,10 +477,10 @@ func TestPipPackageWithFakePip(t *testing.T) {
 		t.Fatalf("create 1.16 ran %q", got)
 	}
 
-	// Created, removed: pip show first; a package others need stays.
+	// Removed: pip show first; a package others need stays.
 	writeTestFile(t, filepath.Join(dir, "show.txt"), "Name: six\nRequired-by: python-dateutil\n")
 	logs = nil
-	if err := (pipImpl{}).Delete(c, s, pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, s, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show six"}) || !slices.Contains(logs, "keeping six in "+venv+": python-dateutil needs it") {
@@ -520,7 +491,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	writeTestFile(t, filepath.Join(dir, "show.txt"), "Name: six\nRequired-by: \n")
 	writeTestFile(t, filepath.Join(dir, "gone.json"), none)
 	writeTestFile(t, filepath.Join(dir, "dists.json"), `[{"name": "six", "requires": []}, {"name": "urllib3", "requires": ["pysocks!=1.5.7,<2.0,>=1.5.6; extra == 'socks'"]}]`)
-	if err := (pipImpl{}).Delete(c, s, pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, s, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show six", "dists", "uninstall -y six"}) {
@@ -530,7 +501,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	list(urllib3)
 	writeTestFile(t, filepath.Join(dir, "show.txt"), "Name: PySocks\nRequired-by: \n")
 	logs = nil
-	if err := (pipImpl{}).Delete(c, spec(PipPackageSpec{Name: "PySocks"}), pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, spec(PipPackageSpec{Name: "PySocks"}), struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show pysocks", "dists"}) || !slices.Contains(logs, "keeping pysocks in "+venv+": urllib3[socks] needs it") {
@@ -539,7 +510,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	// A Python without importlib.metadata (3.6, 3.7) cannot tell: kept.
 	writeTestFile(t, filepath.Join(dir, "dists.json"), "null\n")
 	logs = nil
-	if err := (pipImpl{}).Delete(c, spec(PipPackageSpec{Name: "PySocks"}), pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, spec(PipPackageSpec{Name: "PySocks"}), struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show pysocks", "dists"}) ||
@@ -551,7 +522,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	list(`[{"name": "pip", "version": "9.0.3"}, {"name": "six", "version": "1.16.0"}]`)
 	writeTestFile(t, filepath.Join(dir, "show.txt"), "Name: six\nVersion: 1.16.0\nRequires: \n")
 	logs = nil
-	if err := (pipImpl{}).Delete(c, s, pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, s, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show six"}) || !slices.Contains(logs, "keeping six in "+venv+": pip 9.0.3 cannot tell what needs it (pip show says from pip 10 on)") {
@@ -559,7 +530,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	}
 	list(none)
 	// Gone already: nothing.
-	if err := (pipImpl{}).Delete(c, s, pipData{}); err != nil || pipRan(t, args) != nil {
+	if err := (pipImpl{}).Delete(c, s, struct{}{}); err != nil || pipRan(t, args) != nil {
 		t.Fatalf("delete again: %v", err)
 	}
 
@@ -573,8 +544,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q --no-cache-dir six @ file:///opt/w/six-1.17.0-py2.py3-none-any.whl", "uninstall -y six"}) {
 		t.Fatalf("failed create ran %q", got)
 	}
-	// The dependencies it brought go too, and a version it changed comes
-	// back.
+	// The dependencies it brought go too; a version it changed stays.
 	list(six16)
 	installs(`[{"name": "pip", "version": "24.0"}, {"name": "python-dateutil", "version": "2.9.0.post0"}, {"name": "six", "version": "1.17.0"}]`)
 	writeTestFile(t, filepath.Join(dir, "gone.json"), `[{"name": "pip", "version": "24.0"}, {"name": "six", "version": "1.17.0"}]`)
@@ -583,49 +553,62 @@ func TestPipPackageWithFakePip(t *testing.T) {
 		t.Fatalf("source of another version, with dependencies: %v", err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q --no-cache-dir python-dateutil @ file:///opt/w/python_dateutil-2.9.0.post0-py2.py3-none-any.whl",
-		"uninstall -y python-dateutil", "install -q --no-deps six==1.16.0"}) {
+		"uninstall -y python-dateutil"}) {
 		t.Fatalf("failed create with dependencies ran %q", got)
 	}
 	writeTestFile(t, filepath.Join(dir, "gone.json"), none)
 
-	// Adopted at another version: D holds the original, and removal puts
-	// it back while the spec pins a version.
+	// Adopted at another version: installed at the spec's. Removal
+	// uninstalls it.
 	list(six16)
 	s17 := spec(PipPackageSpec{Name: "six", Version: "1.17.0"})
 	installs(six17)
-	raw, own, err := PipPackage.Create(c, s17)
-	if err != nil || !own || string(raw) != `{"version":"1.16.0"}` {
+	if raw, own, err := PipPackage.Create(c, s17); err != nil || !own || string(raw) != "{}" {
 		t.Fatalf("adopt: %s %v %v", raw, own, err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q six==1.17.0"}) {
 		t.Fatalf("adopt ran %q", got)
 	}
-	installs(six16)
-	if err := (pipImpl{}).Delete(c, s17, pipData{Version: "1.16.0"}); err != nil {
+	writeTestFile(t, filepath.Join(dir, "show.txt"), "Name: six\nRequired-by: \n")
+	if err := (pipImpl{}).Delete(c, s17, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q six==1.16.0"}) {
-		t.Fatalf("restore ran %q", got)
+	if got := pipRan(t, args); !slices.Equal(got, []string{"show six", "dists", "uninstall -y six"}) {
+		t.Fatalf("delete of an adopted one ran %q", got)
 	}
-	// Unpinned, an adopted package stays as it is, and nothing runs.
-	if err := (pipImpl{}).Delete(c, spec(PipPackageSpec{Name: "six"}), pipData{Version: "1.15.0"}); err != nil || pipRan(t, args) != nil {
-		t.Fatalf("unpinned removal: %v", err)
-	}
-	// Adopted as it should be: nothing installed, D recorded all the same.
-	raw, _, err = PipPackage.Create(c, spec(PipPackageSpec{Name: "six"}))
-	if err != nil || string(raw) != `{"version":"1.16.0"}` || pipRan(t, args) != nil {
-		t.Fatalf("adopt as is: %s %v", raw, err)
-	}
-	// Adopted, and a failed check: the original version comes back.
+	// An adoption that fails uninstalls nothing: the package was there.
 	list(six17)
-	installs(`[{"name": "pip", "version": "24.0"}, {"name": "six", "version": "1.18.0"}]`, six17)
+	installs(`[{"name": "pip", "version": "24.0"}, {"name": "six", "version": "1.18.0"}]`)
 	src18 := spec(PipPackageSpec{Name: "six", Version: "1.16.0", Source: "/opt/w/six-1.18.0-py2.py3-none-any.whl"})
 	if _, _, err := PipPackage.Create(c, src18); err == nil || err.Error() != "/opt/w/six-1.18.0-py2.py3-none-any.whl installed six 1.18.0, not version 1.16.0" {
 		t.Fatalf("failed adopt: %v", err)
 	}
-	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q --no-cache-dir six @ file:///opt/w/six-1.18.0-py2.py3-none-any.whl", "install -q --no-deps six==1.17.0"}) {
+	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q --no-cache-dir six @ file:///opt/w/six-1.18.0-py2.py3-none-any.whl"}) {
 		t.Fatalf("failed adopt ran %q", got)
 	}
+	list(six17)
+
+	// The pip that other pip_package resources run stays, until none does;
+	// uv needs none.
+	pip := spec(PipPackageSpec{Name: "pip"})
+	uvOne := spec(PipPackageSpec{Name: "x", Installer: "uv"})
+	c.Declared = map[string]any{"a": s17, "b": uvOne}
+	logs = nil
+	if err := (pipImpl{}).Delete(c, pip, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := pipRan(t, args); got != nil || !slices.Equal(logs, []string{"keeping pip in " + venv + ": other pip_package resources run it"}) {
+		t.Fatalf("pip in use: ran %q, logged %q", got, logs)
+	}
+	c.Declared = map[string]any{"b": uvOne, "c": spec(PipPackageSpec{Venv: "/other", Name: "x"})}
+	writeTestFile(t, filepath.Join(dir, "show.txt"), "Name: pip\nRequired-by: \n")
+	if err := (pipImpl{}).Delete(c, pip, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := pipRan(t, args); !slices.Equal(got, []string{"show pip", "dists", "uninstall -y pip"}) {
+		t.Fatalf("pip not in use: ran %q", got)
+	}
+	list(six17)
 
 	// A trigger reinstalls the installed version alone, built anew.
 	if err := (pipImpl{}).Trigger(c, spec(PipPackageSpec{Name: "six"})); err != nil {
@@ -672,7 +655,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	list(oldPip)
 	writeTestFile(t, filepath.Join(dir, "probe.txt"), "3.6\n/usr/bin\n")
 	writeTestFile(t, filepath.Join(venv, "pyvenv.cfg"), "home = /usr/bin\nversion = 3.6.8\n")
-	err = (pipImpl{}).Update(c, ext, pipObserved{}, pipData{})
+	err = (pipImpl{}).Update(c, ext, pipObserved{}, struct{}{})
 	if err == nil || err.Error() != `pip 21.3.1 in `+venv+` cannot check extras (pip install --dry-run needs 22.2), and its Python 3.6 cannot run pip 24.3.1: make the venv with Python 3.8 or later, such as python3.12` {
 		t.Fatalf("old pip on Python 3.6: %v", err)
 	}
@@ -733,14 +716,14 @@ func TestPipPackageReleasesKept(t *testing.T) {
 	writeTestFile(t, filepath.Join(dir, "list.json"), "["+pip+", "+dateutil+", "+six+"]")
 	queue(t, filepath.Join(dir, "shows"), needs, free("python-dateutil"), free("six"))
 	queue(t, filepath.Join(dir, "gones"), "["+pip+", "+six+"]", "["+pip+"]")
-	if err := (pipImpl{}).Delete(c, spec(venv, "six"), pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, spec(venv, "six"), struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show six"}) || !slices.Contains(logs, "keeping six in "+venv+": python-dateutil needs it") {
 		t.Fatalf("six kept: ran %q, logged %q", got, logs)
 	}
 	logs = nil
-	if err := (pipImpl{}).Delete(c, spec(venv, "python-dateutil"), pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, spec(venv, "python-dateutil"), struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show python-dateutil", "dists", "uninstall -y python-dateutil", "show six", "dists", "uninstall -y six"}) {
@@ -761,14 +744,14 @@ func TestPipPackageReleasesKept(t *testing.T) {
 	queue(t, filepath.Join(dir, "gones"), "["+pip+", "+dateutil+", "+six+"]")
 	writeTestFile(t, filepath.Join(otherDir, "show.txt"), needs)
 	for _, v := range []string{other, venv} {
-		if err := (pipImpl{}).Delete(c, spec(v, "six"), pipData{}); err != nil {
+		if err := (pipImpl{}).Delete(c, spec(v, "six"), struct{}{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	pipRan(t, args)
 	pipRan(t, otherArgs)
 	logs = nil
-	if err := (pipImpl{}).Delete(c, spec(venv, "junit-xml"), pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, spec(venv, "junit-xml"), struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show junit-xml", "dists", "uninstall -y junit-xml", "show six"}) {
@@ -806,13 +789,13 @@ func TestPipPackageWhenPythonMoved(t *testing.T) {
 		if _, err := (pipImpl{}).Create(c, s, nil); err == nil || err.Error() != want {
 			t.Fatalf("%s: create: %v", installer, err)
 		}
-		if err := (pipImpl{}).Update(c, s, pipObserved{}, pipData{}); err == nil || err.Error() != want {
+		if err := (pipImpl{}).Update(c, s, pipObserved{}, struct{}{}); err == nil || err.Error() != want {
 			t.Fatalf("%s: update: %v", installer, err)
 		}
 		if err := (pipImpl{}).Trigger(c, s); err == nil || err.Error() != want {
 			t.Fatalf("%s: trigger: %v", installer, err)
 		}
-		if err := (pipImpl{}).Delete(c, s, pipData{}); err != nil {
+		if err := (pipImpl{}).Delete(c, s, struct{}{}); err != nil {
 			t.Fatalf("%s: delete: %v", installer, err)
 		}
 		if got := pipRan(t, args); got != nil {
@@ -834,6 +817,53 @@ func TestPipPackageWhenPythonMoved(t *testing.T) {
 	}
 }
 
+// TestPipPackageNeedsPip: a package pip installs needs the pip_package of its
+// venv's pip, which so comes first and is removed last; one uv installs, and
+// pip itself, need none.
+func TestPipPackageNeedsPip(t *testing.T) {
+	got := PipPackage.Needs(&PipPackageSpec{Venv: "/v", Name: "six", Installer: "pip"})
+	if len(got) != 1 || got[0].Type != PipPackage.Name || got[0].ID != PipPackage.ID(&PipPackageSpec{Venv: "/v", Name: "pip"}) || got[0].What != "the pip it runs" {
+		t.Fatalf("needs %+v", got)
+	}
+	for _, s := range []PipPackageSpec{{Venv: "/v", Name: "six", Installer: "uv"}, {Venv: "/v", Name: "pip", Installer: "pip"}} {
+		if got := PipPackage.Needs(&s); got != nil {
+			t.Fatalf("%+v needs %+v", s, got)
+		}
+	}
+}
+
+// TestPipPackageFoundWithoutUv: with uv not installed yet, a package that is
+// in the venv already is found, so it is adopted rather than taken for
+// tend's own; its extras are not known to be met.
+func TestPipPackageFoundWithoutUv(t *testing.T) {
+	c := &resource.Ctx{Context: context.Background()}
+	venv, _, _ := fakeVenv(t)
+	fakeTool(t, filepath.Join(venv, "bin"), "python", "echo 3.12; echo /usr/bin\n")
+	t.Setenv("PATH", t.TempDir())
+	site := filepath.Join(venv, "lib", "python3.12", "site-packages")
+	for _, d := range []string{"Junit_XML-1.9.dist-info", "six-1.16.0-py3.12.egg-info"} {
+		if err := os.MkdirAll(filepath.Join(site, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		s      PipPackageSpec
+		exists bool
+		want   map[string]any
+	}{
+		{PipPackageSpec{Name: "junit-xml"}, true, map[string]any{}},
+		{PipPackageSpec{Name: "junit-xml", Version: "1.9.0"}, true, map[string]any{"version": "1.9.0"}},
+		{PipPackageSpec{Name: "six", Version: "1.17.0", Extras: []string{"x"}}, true, map[string]any{"version": "1.16.0"}},
+		{PipPackageSpec{Name: "idna"}, false, map[string]any{}},
+	} {
+		tc.s.Venv, tc.s.Installer = venv, "uv"
+		o, ok, err := PipPackage.Read(c, &tc.s)
+		if err != nil || ok != tc.exists || !maps.Equal(o, tc.want) {
+			t.Errorf("%+v: %v %v %v", tc.s, o, ok, err)
+		}
+	}
+}
+
 func TestPipPackageWithoutPip(t *testing.T) {
 	c := &resource.Ctx{Context: context.Background()}
 	venv := filepath.Join(t.TempDir(), "venv")
@@ -843,5 +873,9 @@ func TestPipPackageWithoutPip(t *testing.T) {
 	_, _, err := PipPackage.Read(c, &PipPackageSpec{Venv: venv, Name: "six", Installer: "pip"})
 	if err == nil || err.Error() != venv+` has no pip: set installer = "uv"` {
 		t.Fatalf("no pip: %v", err)
+	}
+	// Removing pip itself is then done already.
+	if err := (pipImpl{}).Delete(c, &PipPackageSpec{Venv: venv, Name: "pip", Installer: "pip"}, struct{}{}); err != nil {
+		t.Fatalf("delete of pip: %v", err)
 	}
 }
