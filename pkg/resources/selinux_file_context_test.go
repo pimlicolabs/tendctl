@@ -554,6 +554,33 @@ func TestMappingUnder(t *testing.T) {
 	}
 }
 
+// TestEquivalentToAnother: what is under an equivalence of the config fails
+// the plan, whichever of the two the plan comes to first.
+func TestEquivalentToAnother(t *testing.T) {
+	web := &SELinuxFileContextSpec{Path: "/srv/web", Equal: "/var/www"}
+	for _, tc := range []struct {
+		other SELinuxFileContextSpec
+		want  string
+	}{
+		{SELinuxFileContextSpec{Path: "/srv/web/up(/.*)?", Type: "etc_t"}, `/srv/web/up(/.*)? is under /srv/web, which another selinux_file_context labels as /var/www, so a mapping there never applies: write "/var/www/up(/.*)?", or drop one of them`},
+		{SELinuxFileContextSpec{Path: "/srv/web/up", Equal: "/var/lib"}, "/srv/web/up is under /srv/web, which another selinux_file_context labels as /var/www, and SELinux allows no equivalence inside another: drop one of them"},
+		{SELinuxFileContextSpec{Path: "/srv/web(/.*)?", Type: "etc_t"}, ""},
+		{SELinuxFileContextSpec{Path: "/srv/web2", Equal: "/var/www"}, ""},
+		{SELinuxFileContextSpec{Path: "/srv", Type: "etc_t"}, ""},
+	} {
+		c := &resource.Ctx{Declared: map[string]any{"selinux_file_context a": web, "selinux_file_context b": &tc.other, "file /srv/web/f": &FileSpec{Path: "/srv/web/f"}}}
+		for _, s := range []*SELinuxFileContextSpec{web, &tc.other} {
+			got := ""
+			if err := s.equivalentToAnother(s.others(c)); err != nil {
+				got = err.Error()
+			}
+			if got != tc.want {
+				t.Errorf("%s beside %s: %q, want %q", tc.other.Path, web.Path, got, tc.want)
+			}
+		}
+	}
+}
+
 func TestParseMatchpathcon(t *testing.T) {
 	out := "/srv/www\tsystem_u:object_r:httpd_sys_content_t:s0\nmatchpathcon: a warning\n/srv/a b\t<<none>>\n/srv/x\tsystem_u:object_r:var_t:s0\n"
 	got, err := parseMatchpathcon(out, []string{"/srv/www", "/srv/a b", "/srv/x"})

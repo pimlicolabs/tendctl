@@ -21,7 +21,7 @@ import (
 type SELinuxFileContextSpec struct {
 	Path  string `hcl:"path" json:"path" doc:"The paths, as semanage's file spec: a regular expression matched against whole paths, such as \"/srv/www(/.*)?\" for /srv/www and everything in it, starting with a fixed directory. It covers the paths it matches and everything in them. Of two local mappings matching a path, the one added last wins: give a more specific mapping inside another's (a longer fixed start, or an exact path) that one in triggers, so it comes after it and wins again whenever it changes. With equal, a plain absolute path."`
 	Type  string `hcl:"type,optional" json:"type,omitempty" doc:"The SELinux type they get, such as \"httpd_sys_content_t\"; \"<<none>>\" makes relabeling leave them alone. Set type or equal."`
-	Equal string `hcl:"equal,optional" json:"equal,omitempty" doc:"Label path and everything in it as the same paths under this directory are labeled (semanage fcontext -e), such as \"/var/lib/containers\" for container storage moved to path = \"/data/containers\". Set type or equal."`
+	Equal string `hcl:"equal,optional" json:"equal,omitempty" doc:"Label path and everything in it as the same paths under this directory are labeled (semanage fcontext -e), such as \"/var/lib/containers\" for container storage moved to path = \"/data/containers\". No other selinux_file_context can be under path: map the same path under equal instead. Set type or equal."`
 }
 
 // selinuxNone is semanage's type for paths relabeling leaves alone.
@@ -183,9 +183,14 @@ func (selinuxFileContextImpl) Desired(c *resource.Ctx, s *SELinuxFileContextSpec
 	if err != nil {
 		return selinuxFileContextObserved{}, err
 	}
-	// The policy's equivalences stay. Local ones are checked when applying:
-	// a record leaving the config may remove one first.
+	// The policy's equivalences stay, and so do those of the other resources.
+	// The rest are checked when applying: a record leaving the config may
+	// remove one first.
 	if err := aliasedPath(s.Path, s.Equal != "", eq.dist); err != nil {
+		return selinuxFileContextObserved{}, err
+	}
+	others := s.others(c)
+	if err := s.equivalentToAnother(others); err != nil {
 		return selinuxFileContextObserved{}, err
 	}
 	want, err := s.want(c)
@@ -614,6 +619,40 @@ func localEquivalence(path string, equal bool, local [][2]string) error {
 		return fmt.Errorf("%s is under %s, which a local equivalence labels as %s, so a mapping there never applies: remove that equivalence first, in an apply before this one", path, e[0], e[1])
 	case found:
 		return fmt.Errorf("%s would contain the local equivalence %s %s: remove that equivalence first, in an apply before this one", path, e[0], e[1])
+	}
+	return nil
+}
+
+// others are the other selinux_file_contexts on the host after the apply,
+// those in the config and those forgotten, by path.
+func (s *SELinuxFileContextSpec) others(c *resource.Ctx) []*SELinuxFileContextSpec {
+	var out []*SELinuxFileContextSpec
+	for _, spec := range c.Declared {
+		if o, ok := spec.(*SELinuxFileContextSpec); ok && o.Path != s.Path {
+			out = append(out, o)
+		}
+	}
+	slices.SortFunc(out, func(a, b *SELinuxFileContextSpec) int { return strings.Compare(a.Path, b.Path) })
+	return out
+}
+
+// equivalentToAnother fails when s is under the equivalence of one of others,
+// or is one that holds the path of one of them: whichever is applied second
+// would fail (localConflict).
+func (s *SELinuxFileContextSpec) equivalentToAnother(others []*SELinuxFileContextSpec) error {
+	for _, o := range others {
+		for _, pair := range [][2]*SELinuxFileContextSpec{{s, o}, {o, s}} {
+			outer, inner := pair[0], pair[1]
+			rest, under := strings.CutPrefix(inner.Path, outer.Path+"/")
+			if outer.Equal == "" || !under {
+				continue
+			}
+			if inner.Equal != "" {
+				return fmt.Errorf("%s is under %s, which another selinux_file_context labels as %s, and SELinux allows no equivalence inside another: drop one of them", inner.Path, outer.Path, outer.Equal)
+			}
+			return fmt.Errorf("%s is under %s, which another selinux_file_context labels as %s, so a mapping there never applies: write %q, or drop one of them",
+				inner.Path, outer.Path, outer.Equal, strings.TrimSuffix(outer.Equal, "/")+"/"+rest)
+		}
 	}
 	return nil
 }
