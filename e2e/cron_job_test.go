@@ -1,0 +1,866 @@
+package e2e
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+)
+
+// cronUser makes tend-cron, the user whose crontab the tests change. On a
+// shared host its crontab goes before the user does, should a failed test
+// leave one, and so do its processes: on the RHEL family, crond's PAM
+// session starts the user's systemd manager when a job runs, and userdel
+// refuses a user who has processes.
+func cronUser(h *host) {
+	h.t.Helper()
+	h.user("tend-cron")
+	h.fixture("true", `d=$(mktemp -d); XDG_CACHE_HOME=$d crontab -r -u tend-cron 2>/dev/null; rm -rf $d
+loginctl terminate-user tend-cron 2>/dev/null
+for i in $(seq 60); do pgrep -u tend-cron >/dev/null || break; sleep 0.5; done; true`)
+}
+
+// installCron installs crontab outside tend: cron on the Debian family,
+// cronie on the RHEL family.
+func installCron(h *host) {
+	h.t.Helper()
+	if h.family == "debian" {
+		h.install("cron")
+	} else {
+		h.install("cronie")
+	}
+}
+
+// crontabOf is a user's crontab as crontab -l prints it.
+func crontabOf(h *host, user string) string {
+	h.t.Helper()
+	return h.sh("crontab -l -u " + user + " 2>/dev/null")
+}
+
+// noCrontab fails the test unless user has no crontab.
+func noCrontab(t *testing.T, h *host, user string) {
+	t.Helper()
+	out, err := h.root("crontab -l -u " + user).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "no crontab for "+user) {
+		t.Fatalf("crontab of %s: %v: %s", user, err, out)
+	}
+}
+
+// byHand runs a shell command that changes a crontab with the crontab
+// command, as a person would, with a cache directory of its own: cronie
+// 1.6 and later back the old crontab up there.
+func byHand(h *host, cmd string) {
+	h.t.Helper()
+	h.sh("export XDG_CACHE_HOME=$(mktemp -d); " + cmd + "; rc=$?; rm -rf $XDG_CACHE_HOME; exit $rc")
+}
+
+// setCrontab writes a user's crontab by hand.
+func setCrontab(user, content string) string {
+	return "printf '%s' " + quote(content) + " | crontab -u " + user + " -"
+}
+
+// editCrontab edits a user's crontab by hand with a sed script.
+func editCrontab(h *host, user, script string) {
+	h.t.Helper()
+	byHand(h, "crontab -l -u "+user+" | sed "+quote(script)+" | crontab -u "+user+" -")
+}
+
+// cronSpoolOf is the file crontab keeps a user's crontab in.
+func cronSpoolOf(h *host, user string) string {
+	if h.family == "debian" {
+		return "/var/spool/cron/crontabs/" + user
+	}
+	return "/var/spool/cron/" + user
+}
+
+// hclQuote quotes s as an HCL string that holds s as it is.
+func hclQuote(s string) string {
+	q := strconv.Quote(s)
+	q = strings.ReplaceAll(q, "${", "$${")
+	return strings.ReplaceAll(q, "%{", "%%{")
+}
+
+// cronPackages installs crontab in the same apply: apt_package "cron" on
+// the Debian family, dnf_package "cronie" on the RHEL family.
+const cronPackages = `
+apt_package "cron" {
+  when = host.os.family == "debian"
+  name = "cron"
+}
+
+dnf_package "cronie" {
+  when = host.os.family == "rhel"
+  name = "cronie"
+}
+`
+
+// TestCronJobRuns: cron runs the job a cron_job writes, with the variable
+// a cron_env sets, as the user; and root's job in an /etc/cron.d file. On
+// a droplet one apply installs cron, writes the jobs and starts the
+// service; containers run no init, so the daemon starts by hand. It comes
+// first, so that on a droplet without cron (Fedora's) the apply installs
+// it, before the other tests install it by hand.
+func TestCronJobRuns(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cronUser(h)
+		h.fixture("true", "rm -f /root/tend-cron-root")
+		src := cronPackages + `
+cron_env "canary" {
+  user  = "tend-cron"
+  name  = "CANARY"
+  value = "tend-canary $HOME"
+}
+
+cron_job "canary" {
+  name       = "canary"
+  user       = "tend-cron"
+  schedule   = "* * * * *"
+  command    = "echo \"$CANARY $(id -un)\" > ~/canary"
+  depends_on = [apt_package.cron, dnf_package.cronie]
+}
+
+file "root_canary" {
+  path       = "/etc/cron.d/tend-canary"
+  content    = "* * * * * root id -un > /root/tend-cron-root\n"
+  depends_on = [apt_package.cron, dnf_package.cronie]
+}
+`
+		unit := map[string]string{"debian": "cron", "rhel": "crond"}[h.family]
+		if h.shared {
+			src += `
+systemd_service "cron" {
+  name       = "` + unit + `"
+  depends_on = [apt_package.cron, dnf_package.cronie]
+}
+`
+		}
+		t.Logf("apply: %s", summary(h.apply(h.graph(src))))
+		if !h.shared {
+			if h.family == "rhel" {
+				// crond's PAM account check fails in a container.
+				h.fixture(`sed -i 's/^account[[:space:]]\+include[[:space:]]\+system-auth/#&/' /etc/pam.d/crond && grep -q '^#account' /etc/pam.d/crond`,
+					`sed -i 's/^#\(account[[:space:]]\+include[[:space:]]\+system-auth\)/\1/' /etc/pam.d/crond`)
+			}
+			h.daemon(unit, unit)
+		}
+		want := map[string]string{
+			"/home/tend-cron/canary": "tend-canary $HOME tend-cron\n",
+			"/root/tend-cron-root":   "root\n",
+		}
+		for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(5 * time.Second) {
+			got := map[string]string{}
+			for path := range want {
+				out, _ := h.root("cat " + path).Output()
+				got[path] = string(out)
+			}
+			if fmt.Sprint(got) == fmt.Sprint(want) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("after 2 minutes: %q\ncron's log: %s", got, h.sh("journalctl -u "+unit+" -n 20 --no-pager 2>/dev/null; true"))
+			}
+		}
+
+		h.apply(h.graph(""))
+		for _, path := range []string{cronSpoolOf(h, "tend-cron"), "/etc/cron.d/tend-canary"} {
+			if h.exists(path) {
+				t.Errorf("%s is left", path)
+			}
+		}
+	})
+}
+
+func TestCronJobLifecycle(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		cfg := func(schedule string) *graph.Graph {
+			return h.graph(`
+cron_job "backup" {
+  name     = "backup"
+  user     = "tend-cron"
+  schedule = "` + schedule + `"
+  command  = "/usr/local/bin/tend-backup --all > /dev/null"
+}`)
+		}
+		const job = "/usr/local/bin/tend-backup --all > /dev/null\n"
+		if got := summary(h.apply(cfg("0 0 31 2 *"))); got != "cron_job.backup:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != "# tend: backup\n0 0 31 2 * "+job {
+			t.Fatalf("crontab: %q", got)
+		}
+		if h.selinux() {
+			if got := h.sh("stat -c %C " + cronSpoolOf(h, "tend-cron")); !strings.Contains(got, ":user_cron_spool_t:") {
+				t.Fatalf("spool file's label: %s", got)
+			}
+		}
+
+		// A new schedule changes the job in place.
+		if got := summary(h.apply(cfg("0 0 30 2 *"))); got != "cron_job.backup:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != "# tend: backup\n0 0 30 2 * "+job {
+			t.Fatalf("crontab: %q", got)
+		}
+
+		// The schedule edited by hand: drift, fixed.
+		editCrontab(h, "tend-cron", "s/^0 0 30 2 /0 0 29 2 /")
+		p := h.plan(cfg("0 0 30 2 *"))
+		if len(p.Drift) != 1 || len(p.Drift[0].Diff) != 1 || p.Drift[0].Diff[0].Attr != "schedule" || p.Drift[0].Diff[0].Old != "0 0 30 2 *" || p.Drift[0].Diff[0].New != "0 0 29 2 *" {
+			t.Fatalf("drift: %+v", p.Drift)
+		}
+		h.apply(cfg("0 0 30 2 *"))
+		if got := crontabOf(h, "tend-cron"); got != "# tend: backup\n0 0 30 2 * "+job {
+			t.Fatalf("crontab: %q", got)
+		}
+
+		// The marker deleted by hand: drift on marked, put back.
+		editCrontab(h, "tend-cron", "/^# tend: backup$/d")
+		p = h.plan(cfg("0 0 30 2 *"))
+		if len(p.Drift) != 1 || len(p.Drift[0].Diff) != 1 || p.Drift[0].Diff[0].Attr != "marked" {
+			t.Fatalf("drift: %+v", p.Drift)
+		}
+		if got := summary(p); got != "cron_job.backup:update" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(cfg("0 0 30 2 *"))
+		if got := crontabOf(h, "tend-cron"); got != "# tend: backup\n0 0 30 2 * "+job {
+			t.Fatalf("crontab: %q", got)
+		}
+
+		// The job deleted by hand, the marker left: gone, and put back
+		// under the marker.
+		byHand(h, setCrontab("tend-cron", "MAILTO=\"\"\n# tend: backup\n\n0 0 31 2 * true\n"))
+		p = h.plan(cfg("0 0 30 2 *"))
+		if len(p.Drift) != 1 || !p.Drift[0].Gone {
+			t.Fatalf("drift: %+v", p.Drift)
+		}
+		h.apply(cfg("0 0 30 2 *"))
+		if got := crontabOf(h, "tend-cron"); got != "MAILTO=\"\"\n# tend: backup\n0 0 30 2 * "+job+"\n0 0 31 2 * true\n" {
+			t.Fatalf("crontab: %q", got)
+		}
+
+		// Removed: the entry goes, the rest stays.
+		h.apply(h.graph(""))
+		if got := crontabOf(h, "tend-cron"); got != "MAILTO=\"\"\n\n0 0 31 2 * true\n" {
+			t.Fatalf("crontab: %q", got)
+		}
+		// Created again on an empty crontab, then removed: no crontab is
+		// left, and tend left no backup of it.
+		byHand(h, "crontab -r -u tend-cron")
+		h.apply(cfg("0 0 31 2 *"))
+		h.apply(h.graph(""))
+		noCrontab(t, h, "tend-cron")
+		if got := h.sh("ls /root/.cache/crontab /home/*/.cache/crontab 2>/dev/null | grep tend-cron; true"); got != "" {
+			t.Fatalf("crontab's backups: %s", got)
+		}
+	})
+}
+
+// adoptedCrontab is a crontab written by hand and by other tools, with
+// jobs that never run (31 February, or once a year).
+const adoptedCrontab = `# Edit this file to introduce tasks to be run by cron.
+#
+# m h  dom mon dow   command
+MAILTO=ops@example.com
+0 0 31 2 * /usr/local/bin/tend-hand-written
+#Ansible: rotate
+0 0 31 2 * /usr/sbin/logrotate /etc/tend-logrotate.conf
+# pyinfra-name=backup
+@yearly borg prune --glob-archives yearly-* --keep-last 6
+0	0	31	2	*	/usr/local/bin/tend-tabbed
+`
+
+func TestCronJobAdoptedIsRestored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		byHand(h, setCrontab("tend-cron", adoptedCrontab))
+		cfg := func(handSchedule, rotateName string) *graph.Graph {
+			return h.graph(`
+cron_job "hand" {
+  name     = "hand"
+  user     = "tend-cron"
+  schedule = "` + handSchedule + `"
+  command  = "/usr/local/bin/tend-hand-written"
+}
+
+cron_job "rotate" {
+  name     = "` + rotateName + `"
+  user     = "tend-cron"
+  schedule = "0 0 31 2 *"
+  command  = "/usr/sbin/logrotate /etc/tend-logrotate.conf"
+}
+
+cron_job "backup" {
+  name     = "backup"
+  user     = "tend-cron"
+  schedule = "@yearly"
+  command  = "borg prune --glob-archives yearly-* --keep-last 6"
+}
+
+cron_job "tabbed" {
+  name     = "tabbed"
+  user     = "tend-cron"
+  schedule = "0 0 31 2 *"
+  command  = "/usr/local/bin/tend-tabbed"
+}`)
+		}
+		p := h.apply(cfg("0 0 31 2 *", "rotate"))
+		if got := summary(p); got != "cron_job.hand:create(adopt) cron_job.rotate:create(adopt) cron_job.backup:create(adopt) cron_job.tabbed:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		// Only the markers change.
+		for _, c := range p.Changes {
+			if len(c.Diff) != 1 || c.Diff[0].Attr != "marked" || c.Diff[0].Old != false || c.Diff[0].New != true {
+				t.Fatalf("%s: %+v", c.Address, c.Diff)
+			}
+		}
+		const marked = `# Edit this file to introduce tasks to be run by cron.
+#
+# m h  dom mon dow   command
+MAILTO=ops@example.com
+# tend: hand
+0 0 31 2 * /usr/local/bin/tend-hand-written
+#Ansible: rotate
+# tend: rotate
+0 0 31 2 * /usr/sbin/logrotate /etc/tend-logrotate.conf
+# pyinfra-name=backup
+# tend: backup
+@yearly borg prune --glob-archives yearly-* --keep-last 6
+# tend: tabbed
+0	0	31	2	*	/usr/local/bin/tend-tabbed
+`
+		if got := crontabOf(h, "tend-cron"); got != marked {
+			t.Fatalf("crontab:\n%s", got)
+		}
+
+		// A new schedule on one: in place.
+		if got := summary(h.apply(cfg("0 0 30 2 *", "rotate"))); got != "cron_job.hand:update" {
+			t.Fatalf("got %s", got)
+		}
+		updated := strings.Replace(marked, "0 0 31 2 * /usr/local/bin/tend-hand-written", "0 0 30 2 * /usr/local/bin/tend-hand-written", 1)
+		if got := crontabOf(h, "tend-cron"); got != updated {
+			t.Fatalf("crontab:\n%s", got)
+		}
+
+		// Another renamed: replaced, the original put back first and
+		// adopted again, so the job is there once, under the new marker.
+		if got := summary(h.apply(cfg("0 0 30 2 *", "logrotate"))); got != "cron_job.rotate:replace" {
+			t.Fatalf("got %s", got)
+		}
+		renamed := strings.Replace(updated, "# tend: rotate\n", "# tend: logrotate\n", 1)
+		if got := crontabOf(h, "tend-cron"); got != renamed {
+			t.Fatalf("crontab:\n%s", got)
+		}
+
+		// Removed: the crontab as it was, byte for byte.
+		h.apply(h.graph(""))
+		if got := crontabOf(h, "tend-cron"); got != adoptedCrontab {
+			t.Fatalf("not restored:\n%s", got)
+		}
+	})
+}
+
+// TestCronJobAdoptedWithItsMarker: an entry whose marker is in place
+// already, as when the state was lost, is adopted; renamed, it is the
+// same single job under the new marker; removed, the job stays as it was
+// and tend's marker goes.
+func TestCronJobAdoptedWithItsMarker(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		const job = "0 0 31 2 * /usr/local/bin/tend-x\n"
+		byHand(h, setCrontab("tend-cron", "MAILTO=ops@example.com\n# tend: old\n"+job))
+		cfg := func(name string) *graph.Graph {
+			return h.graph(`
+cron_job "j" {
+  name     = "` + name + `"
+  user     = "tend-cron"
+  schedule = "0 0 31 2 *"
+  command  = "/usr/local/bin/tend-x"
+}`)
+		}
+		if got := summary(h.apply(cfg("old"))); got != "cron_job.j:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := summary(h.apply(cfg("new"))); got != "cron_job.j:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != "MAILTO=ops@example.com\n# tend: new\n"+job {
+			t.Fatalf("crontab after the rename:\n%s", got)
+		}
+		h.apply(h.graph(""))
+		if got := crontabOf(h, "tend-cron"); got != "MAILTO=ops@example.com\n"+job {
+			t.Fatalf("crontab after the removal:\n%s", got)
+		}
+	})
+}
+
+// TestCronJobInputs: names, commands and schedules of Ansible's and
+// pyinfra's tests and bug reports are written as they are, and read back
+// as written. A command may start with "=" after five fields, and after a
+// nickname when quoted (unquoted, the config is refused: cron would read a
+// variable).
+func TestCronJobInputs(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		commands := map[string]string{
+			"evil job; $(whoami)": "backup /etc; rm -rf /",
+			"quoted argument":     "command_to_be 'with_a_quoted_argument'",
+			"anchors":             "echo $HOME ^x$",
+			"backslash":           "echo foo\\bar $HOME `date`",
+			"wildcard":            "find /tmp -name '*.log' -delete",
+			"cron job that contain non-ascii chars in job (これは日本語です; This is Japanese)": `echo "うどんは好きだがお化け👻は苦手である。"`,
+			"percent": `printf 'a\%b'`,
+			"equals":  "=tend-x",
+		}
+		schedules := []string{"@reboot", "@hourly", "@daily", "@midnight", "@weekly", "@monthly", "@yearly", "@annually", "* * * 1 1,2,3", "0 0 * jan-mar mon-fri"}
+		var items, quoted []string
+		for name, command := range commands {
+			items = append(items, "    "+hclQuote(name)+" = "+hclQuote(command))
+		}
+		for _, s := range schedules {
+			quoted = append(quoted, hclQuote(s))
+		}
+		cfg := func(special string) *graph.Graph {
+			return h.graph(`
+cron_job "command" {
+  for_each = {
+` + strings.Join(items, "\n") + `
+  }
+  name     = each.key
+  user     = "tend-cron"
+  schedule = "0 0 31 2 *"
+  command  = each.value
+}
+
+cron_job "schedule" {
+  for_each = toset([` + strings.Join(quoted, ", ") + `])
+  name     = "schedule ${each.key}"
+  user     = "tend-cron"
+  schedule = each.key
+  command  = "true"
+}
+
+cron_job "special" {
+  name     = "special"
+  user     = "tend-cron"
+  schedule = "` + special + `"
+  command  = "echo special"
+}
+
+cron_job "quoted" {
+  name     = "quoted"
+  user     = "tend-cron"
+  schedule = "@yearly"
+  command  = "'=tend-x'"
+}`)
+		}
+		h.apply(cfg("@daily"))
+		got := crontabOf(h, "tend-cron")
+		entries := map[string]string{"special": "@daily echo special", "quoted": "@yearly '=tend-x'"}
+		for name, command := range commands {
+			entries[name] = "0 0 31 2 * " + command
+		}
+		for _, s := range schedules {
+			entries["schedule "+s] = s + " true"
+		}
+		for name, line := range entries {
+			if !strings.Contains(got, "# tend: "+name+"\n"+line+"\n") {
+				t.Errorf("%s: no %q in\n%s", name, line, got)
+			}
+		}
+		if n := strings.Count(got, "\n"); n != 2*len(entries) {
+			t.Fatalf("%d lines:\n%s", n, got)
+		}
+
+		// A nickname to fields and back, in place.
+		at := slices.Index(strings.Split(got, "\n"), "@daily echo special")
+		for _, s := range []string{"0 0 31 2 *", "@daily"} {
+			if got := summary(h.apply(cfg(s))); got != "cron_job.special:update" {
+				t.Fatalf("got %s", got)
+			}
+			if line := strings.Split(crontabOf(h, "tend-cron"), "\n")[at]; line != s+" echo special" {
+				t.Fatalf("line %d: %q", at, line)
+			}
+		}
+
+		h.apply(h.graph(""))
+		noCrontab(t, h, "tend-cron")
+	})
+}
+
+func TestCronEnv(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		mailto := func(value string) string {
+			return `
+cron_env "mailto" {
+  user  = "tend-cron"
+  name  = "MAILTO"
+  value = ` + hclQuote(value) + `
+}`
+		}
+
+		// Created on an empty crontab.
+		if got := summary(h.apply(h.graph(mailto("")))); got != "cron_env.mailto:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != "MAILTO=\"\"\n" {
+			t.Fatalf("crontab: %q", got)
+		}
+		editCrontab(h, "tend-cron", `s/^MAILTO=""$/MAILTO=me@example.com/`)
+		p := h.plan(h.graph(mailto("")))
+		if len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "value" || p.Drift[0].Diff[0].New != "me@example.com" {
+			t.Fatalf("drift: %+v", p.Drift)
+		}
+		h.apply(h.graph(mailto("")))
+		if got := crontabOf(h, "tend-cron"); got != "MAILTO=\"\"\n" {
+			t.Fatalf("crontab: %q", got)
+		}
+		h.apply(h.graph(""))
+		noCrontab(t, h, "tend-cron")
+
+		// Adopted: the line above every entry that sets it, untouched while
+		// its value is the config's; the one under an entry is someone's.
+		const fixture = "MAILTO = me@example.com\ncron_tz = Europe/Amsterdam\n0 0 31 2 * true\nMAILTO=late@example.com\n"
+		byHand(h, setCrontab("tend-cron", fixture))
+		if got := summary(h.apply(h.graph(mailto("me@example.com")))); got != "cron_env.mailto:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != fixture {
+			t.Fatalf("crontab: %q", got)
+		}
+		// A new value rewrites that line alone; a variable with a " in its
+		// value goes on top, in single quotes.
+		if got := summary(h.apply(h.graph(mailto("ops@example.com") + `
+cron_env "q" {
+  user  = "tend-cron"
+  name  = "Q"
+  value = "a\"b"
+}`))); got != "cron_env.mailto:update cron_env.q:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != "Q='a\"b'\nMAILTO=\"ops@example.com\"\ncron_tz = Europe/Amsterdam\n0 0 31 2 * true\nMAILTO=late@example.com\n" {
+			t.Fatalf("crontab: %q", got)
+		}
+		h.apply(h.graph(""))
+		if got := crontabOf(h, "tend-cron"); got != fixture {
+			t.Fatalf("not restored: %q", got)
+		}
+
+		// The longest variable line Debian's crontab takes, 998 bytes (one
+		// more is refused there, and the config's Normalize refuses it), is
+		// written everywhere.
+		long := strings.Repeat("a", 994)
+		h.apply(h.graph(`
+cron_env "long" {
+  user  = "tend-cron"
+  name  = "V"
+  value = "` + long + `"
+}`))
+		if got := crontabOf(h, "tend-cron"); got != `V="`+long+"\"\n"+fixture {
+			t.Fatalf("crontab: %q", got)
+		}
+		h.apply(h.graph(""))
+		if got := crontabOf(h, "tend-cron"); got != fixture {
+			t.Fatalf("not restored: %q", got)
+		}
+	})
+}
+
+// TestCronJobNoteUnderMarker: someone puts a note, or a blank line,
+// between tend's marker and the job tend created. The plan shows drift on
+// marked; the apply puts the marker back above the job, the note above it,
+// and adds no second job; removal deletes the job and its marker, and
+// keeps the note.
+func TestCronJobNoteUnderMarker(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		g := h.graph(`
+cron_job "j" {
+  name     = "j"
+  user     = "tend-cron"
+  schedule = "0 0 31 2 *"
+  command  = "/usr/local/bin/tend-x"
+}`)
+		const job = "0 0 31 2 * /usr/local/bin/tend-x\n"
+		if got := summary(h.apply(g)); got != "cron_job.j:create" {
+			t.Fatalf("got %s", got)
+		}
+		for _, between := range []string{"# nightly backup, see ticket 123", ""} {
+			byHand(h, setCrontab("tend-cron", "# tend: j\n"+between+"\n"+job))
+			p := h.plan(g)
+			if len(p.Drift) != 1 || len(p.Drift[0].Diff) != 1 || p.Drift[0].Diff[0].Attr != "marked" {
+				t.Fatalf("%q under the marker: drift %+v", between, p.Drift)
+			}
+			if got := summary(p); got != "cron_job.j:update" {
+				t.Fatalf("%q under the marker: got %s", between, got)
+			}
+			h.apply(g)
+			if got, want := crontabOf(h, "tend-cron"), between+"\n# tend: j\n"+job; got != want {
+				t.Fatalf("%q under the marker: crontab %q, want %q", between, got, want)
+			}
+		}
+		byHand(h, setCrontab("tend-cron", "# tend: j\n# nightly backup, see ticket 123\n"+job))
+		h.apply(h.graph(""))
+		if got := crontabOf(h, "tend-cron"); got != "# nightly backup, see ticket 123\n" {
+			t.Fatalf("removed: crontab %q", got)
+		}
+	})
+}
+
+// TestCronEnvOthersLines: lines someone adds or deletes beside the one
+// cron_env manages, the line above every entry that sets the variable.
+func TestCronEnvOthersLines(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		mailto := func(value string) *graph.Graph {
+			return h.graph(`
+cron_env "m" {
+  user  = "tend-cron"
+  name  = "MAILTO"
+  value = ` + hclQuote(value) + `
+}`)
+		}
+		const job = "0 0 31 2 * true\n"
+
+		// Someone adds an earlier line above the one tend created: cron
+		// uses tend's, the plan is empty, and removal deletes tend's line
+		// alone.
+		byHand(h, setCrontab("tend-cron", job))
+		if got := summary(h.apply(mailto(""))); got != "cron_env.m:create" {
+			t.Fatalf("got %s", got)
+		}
+		byHand(h, setCrontab("tend-cron", "MAILTO=me@example.com\nMAILTO=\"\"\n"+job))
+		if p := h.plan(mailto("")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("an earlier line: plan %s, drift %+v", summary(p), p.Drift)
+		}
+		h.apply(h.graph(""))
+		if got := crontabOf(h, "tend-cron"); got != "MAILTO=me@example.com\n"+job {
+			t.Fatalf("an earlier line, removed: crontab %q", got)
+		}
+
+		// Someone adds a line under tend's, above every entry: cron uses
+		// theirs, and tend cannot tell which line is its own. The plan and
+		// the removal fail, and change nothing, until one line is left.
+		byHand(h, setCrontab("tend-cron", job))
+		h.apply(mailto(""))
+		const later = "MAILTO=\"\"\nMAILTO=me@example.com\n" + job
+		byHand(h, setCrontab("tend-cron", later))
+		const two = `tend-cron's crontab sets MAILTO 2 times above its first entry: delete the extra lines`
+		if _, err := h.target.Plan(context.Background(), mailto("")); err == nil || !strings.Contains(err.Error(), two) {
+			t.Fatalf("a line under tend's: plan: %v", err)
+		}
+		empty := h.graph("")
+		if _, err := h.target.Apply(context.Background(), empty, h.plan(empty), nil); err == nil || !strings.Contains(err.Error(), two) {
+			t.Fatalf("a line under tend's: removal: %v", err)
+		}
+		if got := crontabOf(h, "tend-cron"); got != later {
+			t.Fatalf("a line under tend's: crontab %q", got)
+		}
+		editCrontab(h, "tend-cron", "/^MAILTO=me@example.com$/d")
+		h.apply(empty)
+		if got := crontabOf(h, "tend-cron"); got != job {
+			t.Fatalf("a line under tend's, removed: crontab %q", got)
+		}
+
+		// The adopted line deleted by hand: a line under an entry is
+		// someone's own and is never rewritten. A line goes on top, and
+		// removal puts the adopted one back.
+		const fixture = "MAILTO=me@example.com\n" + job + "MAILTO=late@example.com\n0 0 30 2 * true\n"
+		byHand(h, setCrontab("tend-cron", fixture))
+		if got := summary(h.apply(mailto("me@example.com"))); got != "cron_env.m:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		editCrontab(h, "tend-cron", "1d")
+		p := h.plan(mailto("me@example.com"))
+		if len(p.Drift) != 1 || !p.Drift[0].Gone {
+			t.Fatalf("the adopted line deleted: drift %+v", p.Drift)
+		}
+		h.apply(mailto("me@example.com"))
+		if got := crontabOf(h, "tend-cron"); got != "MAILTO=\"me@example.com\"\n"+job+"MAILTO=late@example.com\n0 0 30 2 * true\n" {
+			t.Fatalf("the adopted line deleted: crontab %q", got)
+		}
+		h.apply(h.graph(""))
+		if got := crontabOf(h, "tend-cron"); got != fixture {
+			t.Fatalf("the adopted line deleted, removed: crontab %q", got)
+		}
+	})
+}
+
+// TestCronJobNeedsCron: without crontab, the plan creates the job and the
+// apply fails, leaving nothing; with the package in depends_on, one apply
+// installs it and writes the job. Containers only: a droplet may have
+// crontab already.
+func TestCronJobNeedsCron(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		if h.shared {
+			t.Skip("needs a host without crontab: a container")
+		}
+		if h.root("command -v crontab").Run() == nil {
+			t.Fatal("the image has crontab")
+		}
+		cronUser(h)
+		const job = `
+cron_job "backup" {
+  name       = "backup"
+  user       = "tend-cron"
+  schedule   = "0 0 31 2 *"
+  command    = "true"
+  depends_on = [apt_package.cron, dnf_package.cronie]
+}`
+		alone := h.graph(strings.Replace(job, "  depends_on = [apt_package.cron, dnf_package.cronie]\n", "", 1))
+		p := h.plan(alone)
+		if got := summary(p); got != "cron_job.backup:create" {
+			t.Fatalf("got %s", got)
+		}
+		_, err := h.target.Apply(context.Background(), alone, p, nil)
+		if want := `crontab is not installed: install it first, with apt_package "cron" (Debian family) or dnf_package "cronie" (RHEL family) in depends_on`; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %v", err)
+		}
+		if h.exists(cronSpoolOf(h, "tend-cron")) {
+			t.Fatal("a crontab was written")
+		}
+
+		// The package in depends_on: one apply.
+		pkg := "apt_package.cron"
+		if h.family == "rhel" {
+			pkg = "dnf_package.cronie"
+		}
+		if got := summary(h.apply(h.graph(cronPackages + job))); got != pkg+":create cron_job.backup:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != "# tend: backup\n0 0 31 2 * true\n" {
+			t.Fatalf("crontab: %q", got)
+		}
+
+		// crontab removed by hand, the spool file left: removing the job
+		// needs crontab back. Debian 13's apt puts cronie in cron's place,
+		// so this runs on the RHEL family.
+		if h.family == "rhel" {
+			h.sh("dnf remove -y -q cronie >/dev/null")
+			g := h.graph("")
+			_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+			if want := `crontab is needed to remove cron_job "tend-cron: backup": remove it before the cron or cronie package (depends_on), or set lifecycle { on_remove = "forget" }`; err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("err = %v", err)
+			}
+			h.install("cronie")
+		}
+		h.apply(h.graph(""))
+		if h.exists(cronSpoolOf(h, "tend-cron")) {
+			t.Fatal("the crontab is left")
+		}
+		if h.family == "rhel" && h.root("rpm -q cronie").Run() == nil {
+			t.Fatal("cronie, which tend installed, is left")
+		}
+	})
+}
+
+// TestCronJobDeniedUser: a user /etc/cron.allow leaves out reads as
+// absent; the apply fails, writing nothing, until the same apply lists
+// the user first. Debian's crontab applies cron.allow to root's -u too.
+func TestCronJobDeniedUser(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		h.fixture("test ! -e /etc/cron.allow && echo root > /etc/cron.allow", "rm -f /etc/cron.allow")
+		const job = `
+cron_job "backup" {
+  name     = "backup"
+  user     = "tend-cron"
+  schedule = "0 0 31 2 *"
+  command  = "true"
+`
+		g := h.graph(job + "}")
+		p := h.plan(g)
+		if got := summary(p); got != "cron_job.backup:create" {
+			t.Fatalf("got %s", got)
+		}
+		_, err := h.target.Apply(context.Background(), g, p, nil)
+		if want := "tend-cron may not use crontab: list it in /etc/cron.allow, or remove it from /etc/cron.deny"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %v", err)
+		}
+		if h.exists(cronSpoolOf(h, "tend-cron")) {
+			t.Fatal("a crontab was written")
+		}
+
+		g = h.graph(`
+file_line "allow" {
+  path = "/etc/cron.allow"
+  line = "tend-cron"
+}` + job + `  depends_on = [file_line.allow]
+}`)
+		if got := summary(h.apply(g)); got != "file_line.allow:create cron_job.backup:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != "# tend: backup\n0 0 31 2 * true\n" {
+			t.Fatalf("crontab: %q", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists(cronSpoolOf(h, "tend-cron")) {
+			t.Fatal("the crontab is left")
+		}
+		if got := h.sh("cat /etc/cron.allow"); got != "root\n" {
+			t.Fatalf("cron.allow: %q", got)
+		}
+	})
+}
+
+// TestCronJobOfAUserCreatedInTheSameApply: the user's crontab reads as
+// absent until the user exists, so one apply creates the user, then the
+// job and the variable.
+func TestCronJobOfAUserCreatedInTheSameApply(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		g := h.graph(`
+user "app" {
+  name = "tend-cron-app"
+}
+
+cron_env "mailto" {
+  user  = user.app.name
+  name  = "MAILTO"
+  value = ""
+}
+
+cron_job "backup" {
+  name     = "backup"
+  user     = user.app.name
+  schedule = "0 0 31 2 *"
+  command  = "true"
+}`)
+		p := h.plan(g)
+		for _, c := range p.Changes {
+			if c.Action != engine.Create || c.Adopt {
+				t.Errorf("%s: %s, want a new create", c.Address, c.Action)
+			}
+		}
+		if len(p.Changes) != 3 {
+			t.Fatalf("got %s", summary(p))
+		}
+		h.apply(g)
+		if got := crontabOf(h, "tend-cron-app"); got != "MAILTO=\"\"\n# tend: backup\n0 0 31 2 * true\n" {
+			t.Fatalf("crontab: %q", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists(cronSpoolOf(h, "tend-cron-app")) {
+			t.Fatal("the crontab is left")
+		}
+		if h.root("getent passwd tend-cron-app").Run() == nil {
+			t.Fatal("the user is left")
+		}
+	})
+}

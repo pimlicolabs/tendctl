@@ -75,8 +75,9 @@ directory "data" {
   `directory`, `symlink`, `download`, `archive`, `apt_repository`,
   `apt_package`, `debconf`, `dnf_package`, `dnf_repository`,
   `snap_package`, `flatpak_remote`, `flatpak_package`, `group`, `user`,
-  `authorized_key`, `known_host`, `git_config`, `git_repo`, `exec`,
-  `systemd_service`, `hostname`, `hosts_entry`, `timezone`, `locale`,
+  `authorized_key`, `known_host`, `git_config`, `git_repo`,
+  `git_bare_repo`, `exec`, `systemd_service`, `cron_job`, `cron_env`,
+  `supervisor_program`, `hostname`, `hosts_entry`, `timezone`, `locale`,
   `system_locale`, `sysctl`, `kernel_module`, `mount`, `swap_file`,
   `firewall`, `firewall_port`, `selinux_boolean`, `selinux_file_context`,
   `selinux_port`.

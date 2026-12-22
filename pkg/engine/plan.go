@@ -222,14 +222,31 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// What a spec hid when it was last applied is on the host until the
 	// next apply, which the plan's diffs show: it stays hidden while its
 	// record leaves the config, is replaced, or stops hiding it.
+	//
+	// kept holds the paths the records hold that c.Managed lacks: a path
+	// of a record leaving the config whose removal restores or keeps it,
+	// or one a spec kept until now. The last apply managed them, so drift
+	// is read as if it still did (readSince).
+	kept := map[string]bool{}
 	for _, rec := range allRecords(st) {
 		t, ok := e.Registry[rec.Type]
 		if !ok {
 			continue
 		}
+		var paths []string
+		if t.ClaimsPath {
+			paths = append(paths, rec.ID)
+		}
 		if spec, err := t.Decode(rec.Spec); err == nil {
 			for _, p := range t.SecretPaths(c, spec) {
 				c.Secret[p] = true
+			}
+			kp, _ := t.ManagedPaths(c, spec)
+			paths = append(paths, kp...)
+		}
+		for _, p := range paths {
+			if !c.Managed[p] {
+				kept[p] = true
 			}
 		}
 	}
@@ -277,7 +294,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 		default:
 			lc := it.res.Lifecycle
-			was, now, existed := readSince(c, it)
+			was, now, existed := readSince(c, it, kept)
 			if !it.exists && !existed {
 				p.Drift = append(p.Drift, Drift{Address: addr, ID: it.id, Gone: true})
 				ch := base
@@ -612,24 +629,56 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 // spec does not decode, equals the new spec once normalized, or cannot be
 // read; and its values, when the resource is absent under the stored spec.
 // Drift is a report: an obsolete spec must never fail a plan.
-func readSince(c *resource.Ctx, it *item) (was, now map[string]any, exists bool) {
+//
+// A resource whose path holds a path in kept, which the last apply managed
+// and c.Managed lacks now, is read again with those paths managed, as the
+// last apply read it: a file whose record leaves the config, restored to
+// its original, is the update of a purging directory or of a repository
+// that owns what is in it, not a change outside tend.
+func readSince(c *resource.Ctx, it *item, kept map[string]bool) (was, now map[string]any, exists bool) {
 	was, now, exists = it.rec.Observed, it.live, it.exists
-	if bytes.Equal(it.rec.Spec, it.res.Spec) {
+	spec, specChanged := it.spec, false
+	if !bytes.Equal(it.rec.Spec, it.res.Spec) {
+		if old, err := it.typ.Decode(it.rec.Spec); err == nil && !reflect.DeepEqual(old, it.spec) {
+			spec, specChanged = old, true
+		}
+	}
+	view := lastView(c, it.id, kept)
+	if !specChanged && view == c {
 		return
 	}
-	old, err := it.typ.Decode(it.rec.Spec)
-	if err != nil || reflect.DeepEqual(old, it.spec) {
-		return
-	}
-	live, ok, err := it.typ.Read(c, old)
+	live, ok, err := it.typ.Read(view, spec)
 	if err != nil {
 		return
 	}
-	was = it.typ.Conceal(old, it.spec, was)
+	if specChanged {
+		was, live = it.typ.Conceal(spec, it.spec, was), it.typ.Conceal(spec, it.spec, live)
+	}
 	if !ok {
 		return was, now, false
 	}
-	return was, it.typ.Conceal(old, it.spec, live), true
+	return was, live, true
+}
+
+// lastView is c with the paths in kept under path managed again, as the
+// last apply had them, or c itself when kept holds none under path.
+// Nothing leaves the config in that view.
+func lastView(c *resource.Ctx, path string, kept map[string]bool) *resource.Ctx {
+	var under []string
+	for p := range kept {
+		if strings.HasPrefix(p, path+"/") {
+			under = append(under, p)
+		}
+	}
+	if len(under) == 0 {
+		return c
+	}
+	v := *c
+	v.Managed, v.Leaving = maps.Clone(c.Managed), map[string]bool{}
+	for _, p := range under {
+		v.Managed[p] = true
+	}
+	return &v
 }
 
 // deletesPath reports whether removing rec deletes what it manages: it was

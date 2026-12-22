@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -16,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -835,5 +839,436 @@ func TestLookupIDs(t *testing.T) {
 		if _, _, err := lookupIDs(c[0], c[1]); err == nil {
 			t.Errorf("%q:%q: no error", c[0], c[1])
 		}
+	}
+}
+
+// ownersTree makes a repository-like tree for the tree-owner helpers, and
+// a directory outside it that a link inside points to. Managed holds the
+// root, as the caller's own ID, a hook and a nested repository that other
+// resources manage, and a path outside the tree.
+func ownersTree(t *testing.T) (root, outside string, c *resource.Ctx) {
+	t.Helper()
+	dir := t.TempDir()
+	root, outside = filepath.Join(dir, "app.git"), filepath.Join(dir, "outside")
+	for _, d := range []string{"objects/ab", "hooks", "nested.git/objects", "nested.git.bak"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.Mkdir(outside, 0o755)
+	for _, f := range []string{"HEAD", "objects/ab/cdef", "hooks/post-receive", "hooks/post-receive.sample", "nested.git/HEAD", "nested.git/objects/x", "nested.git.bak/HEAD", "../outside/f"} {
+		write(t, filepath.Join(root, f), f, 0o644)
+	}
+	for name, target := range map[string]string{"up": "../outside", "abs": outside, "dangling": "/nonexistent/tend"} {
+		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c = &resource.Ctx{Context: context.Background(), Managed: map[string]bool{
+		root: true,
+		filepath.Join(root, "hooks/post-receive"): true,
+		filepath.Join(root, "nested.git"):         true,
+		filepath.Join(dir, "elsewhere"):           true,
+	}}
+	return root, outside, c
+}
+
+// visited lists the paths walkTree visits under root, relative to it.
+func visited(t *testing.T, c *resource.Ctx, root string) []string {
+	t.Helper()
+	var got []string
+	err := walkTree(c, root, func(e treeEntry) error {
+		rel, _ := filepath.Rel(root, e.path)
+		got = append(got, rel)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestWalkTree(t *testing.T) {
+	root, _, c := ownersTree(t)
+
+	// Root is walked though it is in Managed; the managed hook, and the
+	// managed nested repository with everything under it, are skipped;
+	// paths that only begin with a managed one's name are not; links are
+	// visited, not followed.
+	want := []string{".", "HEAD", "abs", "dangling", "hooks", "hooks/post-receive.sample", "nested.git.bak", "nested.git.bak/HEAD", "objects", "objects/ab", "objects/ab/cdef", "up"}
+	if got := visited(t, c, root); !slices.Equal(got, want) {
+		t.Errorf("visited %q,\nwant %q", got, want)
+	}
+
+	// A nil Managed skips nothing.
+	all := []string{".", "HEAD", "abs", "dangling", "hooks", "hooks/post-receive", "hooks/post-receive.sample", "nested.git", "nested.git/HEAD", "nested.git/objects", "nested.git/objects/x", "nested.git.bak", "nested.git.bak/HEAD", "objects", "objects/ab", "objects/ab/cdef", "up"}
+	if got := visited(t, &resource.Ctx{Context: context.Background()}, root); !slices.Equal(got, all) {
+		t.Errorf("nil Managed: visited %q,\nwant %q", got, all)
+	}
+
+	// A root that is a link is visited alone.
+	link := filepath.Join(t.TempDir(), "link")
+	os.Symlink(root, link)
+	if got := visited(t, c, link); !slices.Equal(got, []string{"."}) {
+		t.Errorf("a link as root: visited %q", got)
+	}
+
+	// A missing root is an error.
+	if err := walkTree(c, filepath.Join(root, "missing"), func(treeEntry) error { return nil }); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing root: %v", err)
+	}
+}
+
+// TestWalkTreeSkipsVanishedEntries: entries a push or a gc removes while
+// the walk runs are skipped, whether the walk or visit meets them gone.
+func TestWalkTreeSkipsVanishedEntries(t *testing.T) {
+	root, _, c := ownersTree(t)
+	var got []string
+	err := walkTree(c, root, func(e treeEntry) error {
+		p := e.path
+		rel, _ := filepath.Rel(root, p)
+		got = append(got, rel)
+		switch rel {
+		case "HEAD":
+			// Listed with root's entries, gone before they are visited:
+			// a file, and a directory with what is under it.
+			os.Remove(filepath.Join(root, "dangling"))
+			os.RemoveAll(filepath.Join(root, "objects"))
+		case "nested.git.bak":
+			// Listed, then gone before it is read.
+			os.RemoveAll(p)
+		case "hooks/post-receive.sample":
+			// visit itself meets it gone.
+			os.Remove(p)
+			return e.chown(os.Getuid(), os.Getgid())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{".", "HEAD", "abs", "hooks", "hooks/post-receive.sample", "nested.git.bak", "up"}
+	if !slices.Equal(got, want) {
+		t.Errorf("visited %q,\nwant %q", got, want)
+	}
+
+	// Other errors, and root vanishing, are errors.
+	boom := errors.New("boom")
+	if err := walkTree(c, root, func(treeEntry) error { return boom }); err != boom {
+		t.Errorf("visit's error: %v", err)
+	}
+	err = walkTree(c, root, func(treeEntry) error {
+		return os.RemoveAll(root)
+	})
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("root gone: %v", err)
+	}
+}
+
+// TestWalkTreeStaysInTheTree: the tree's owner swaps a directory the walk
+// is in for a link to a directory outside, which holds the same names.
+// What the walk visits next, and what visit's chown changes, is still in
+// the tree: it reaches entries through the descriptor of their directory,
+// never through their path.
+func TestWalkTreeStaysInTheTree(t *testing.T) {
+	root, outside, c := ownersTree(t)
+	if err := os.Mkdir(filepath.Join(outside, "ab"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(outside, "ab/cdef"), "outside", 0o644)
+	before := ctimes(t, outside)
+	time.Sleep(10 * time.Millisecond)
+
+	var got []string
+	err := walkTree(c, root, func(e treeEntry) error {
+		rel, _ := filepath.Rel(root, e.path)
+		got = append(got, rel)
+		if rel == "objects/ab" {
+			// objects/ab/cdef now names outside/ab/cdef.
+			if err := os.Rename(filepath.Join(root, "objects"), filepath.Join(root, "objects.old")); err != nil {
+				return err
+			}
+			if err := os.Symlink(outside, filepath.Join(root, "objects")); err != nil {
+				return err
+			}
+		}
+		if rel == "objects/ab/cdef" {
+			if b, err := os.ReadFile(filepath.Join(root, "objects.old/ab/cdef")); err != nil || e.stat.Size != int64(len(b)) {
+				t.Errorf("objects/ab/cdef: visited %d bytes, the tree's has %d (%v)", e.stat.Size, len(b), err)
+			}
+		}
+		// A chown to the same owner still changes the change time.
+		return e.chown(os.Getuid(), os.Getgid())
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(got, "objects/ab/cdef") {
+		t.Errorf("visited %q, without objects/ab/cdef", got)
+	}
+	if after := ctimes(t, outside); !slices.Equal(after, before) {
+		t.Errorf("chowned outside the tree:\n  %s\nwas:\n  %s", strings.Join(after, "\n  "), strings.Join(before, "\n  "))
+	}
+}
+
+// TestOwnGID: an entry's group goes to the new owner's group only when it
+// came with its old owner, as their primary group.
+func TestOwnGID(t *testing.T) {
+	for _, c := range []struct {
+		old           uint32
+		primary, want int
+	}{
+		{0, 0, 1000},       // root's file, in root's group
+		{1001, 1001, 1000}, // another user's, in their own group
+		{50, 0, -1},        // root's, in a shared group: kept
+		{50, 1001, -1},     // a member's, in the shared group: kept
+		{1001, -1, -1},     // an owner without an account: kept
+	} {
+		if got := ownGID(c.old, c.primary, 1000); got != c.want {
+			t.Errorf("ownGID(%d, %d, 1000) = %d, want %d", c.old, c.primary, got, c.want)
+		}
+	}
+}
+
+// TestRefuseGive: ownTree gives an entry another account owns when only
+// its owner could have put it where it is, and otherwise only when the
+// new owner may read it already and nothing else reaches it.
+func TestRefuseGive(t *testing.T) {
+	const (
+		user, group, shared = 1000, 1000, 50
+		dir, reg, lnk       = unix.S_IFDIR, unix.S_IFREG, unix.S_IFLNK
+	)
+	st := func(uid, gid uint32, mode, nlink int) unix.Stat_t {
+		s := unix.Stat_t{Uid: uid, Gid: gid}
+		s.Mode, s.Nlink = as(s.Mode, mode), as(s.Nlink, nlink)
+		return s
+	}
+	usersDir, rootsDir := st(user, group, dir|0o755, 2), st(0, 0, dir|0o755, 2)
+	noRead := userName(user) + " may not read it"
+	for _, c := range []struct {
+		name          string
+		entry, parent unix.Stat_t
+		uid           int
+		want          string
+	}{
+		{"root's file in root's directory", st(0, 0, reg|0o600, 1), rootsDir, user, ""},
+		{"root's object root pushed", st(0, 0, reg|0o444, 1), usersDir, user, ""},
+		{"root's directory root pushed", st(0, 0, dir|0o755, 2), usersDir, user, ""},
+		{"root's secret moved in", st(0, 0, reg|0o600, 1), usersDir, user, noRead},
+		{"root's directory the user may not list", st(0, 0, dir|0o711, 2), usersDir, user, noRead},
+		{"group-readable, a member", st(0, shared, reg|0o640, 1), usersDir, user, ""},
+		{"group-readable, not a member", st(0, 7, reg|0o640, 1), usersDir, user, noRead},
+		{"other bits do not count for a member", st(0, shared, reg|0o604, 1), usersDir, user, noRead},
+		{"linked in", st(0, 0, reg|0o644, 2), usersDir, user, "it has 2 hard links"},
+		{"a device", st(0, 0, unix.S_IFCHR|0o666, 1), usersDir, user, "it is a device"},
+		{"a link", st(0, 0, lnk|0o777, 1), usersDir, user, ""},
+		{"in a directory others may write", st(0, 0, reg|0o600, 1), st(0, 0, dir|0o777, 2), user, noRead},
+		{"in a directory its group may write", st(0, 0, reg|0o600, 1), st(0, shared, dir|0o2775, 2), user, noRead},
+		{"to root", st(user, group, reg|0o600, 2), st(1001, 1001, dir|0o755, 2), 0, ""},
+	} {
+		e := treeEntry{path: "/r/x", stat: c.entry, parent: c.parent}
+		if got := refuseGive(e, c.uid, []int{group, shared}); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// as converts v to the type of a field of unix.Stat_t, which differs by
+// platform.
+func as[T ~uint16 | ~uint32 | ~uint64](_ T, v int) T { return T(v) }
+
+// TestOwnTreeRefusesAsRoot: what the repository's user moved in that they
+// could not read stays root's, the rest goes to them, and the error names
+// it. It needs root, to chown.
+func TestOwnTreeRefusesAsRoot(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("needs root")
+	}
+	root, _, c := ownersTree(t)
+	uid, gid := unnamedIDs(t)
+	at := func(rel string) string { return filepath.Join(root, rel) }
+	if err := ownTree(c, root, uid, gid); err != nil {
+		t.Fatal(err)
+	}
+	write(t, at("objects/secret"), "s3cret", 0o600)
+	write(t, at("objects/pushed"), "object", 0o444)
+	err := ownTree(c, root, uid, gid)
+	want := at("objects/secret") + " is root's, and " + strconv.Itoa(uid) + " may not read it: tend does not give it to " + strconv.Itoa(uid)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+	for p, owner := range map[string]uint32{at("objects/secret"): 0, at("objects/pushed"): uint32(uid)} {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi.Sys().(*syscall.Stat_t).Uid; got != owner {
+			t.Errorf("%s: owner %d, want %d", p, got, owner)
+		}
+	}
+}
+
+func TestTreeOwners(t *testing.T) {
+	root, _, c := ownersTree(t)
+	me := userName(uint32(os.Getuid()))
+	// The links point to root-owned directories: followed, they would add
+	// root.
+	os.Symlink("/etc", filepath.Join(root, "etc"))
+	got, err := treeOwners(c, root)
+	if err != nil || !slices.Equal(got, []string{me}) {
+		t.Errorf("treeOwners = %q, %v; want [%s]", got, err, me)
+	}
+	if _, err := treeOwners(c, filepath.Join(root, "missing")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing root: %v", err)
+	}
+}
+
+// ctimes lists every entry under dir with its change time, links not
+// followed: a chown changes it even when the owner stays.
+func ctimes(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		st := fi.Sys().(*syscall.Stat_t)
+		out = append(out, fmt.Sprintf("%s %d.%09d %d:%d", p, st.Ctim.Sec, st.Ctim.Nsec, st.Uid, st.Gid))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestOwnTree(t *testing.T) {
+	root, _, c := ownersTree(t)
+	parent := filepath.Dir(root)
+	before := ctimes(t, parent)
+	time.Sleep(10 * time.Millisecond)
+
+	// Everything is the test's own already: nothing is chowned, so no
+	// entry's group changes to the one given, which the test's user could
+	// not set, and no change time moves.
+	_, gid := unnamedIDs(t)
+	if err := ownTree(c, root, os.Getuid(), gid); err != nil {
+		t.Fatal(err)
+	}
+	if after := ctimes(t, parent); !slices.Equal(after, before) {
+		t.Errorf("changed:\n  %s\nwas:\n  %s", strings.Join(after, "\n  "), strings.Join(before, "\n  "))
+	}
+
+	// Another uid: root comes first, and the error names it.
+	if os.Getuid() != 0 {
+		err := ownTree(c, root, os.Getuid()+1, os.Getgid())
+		if !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), root) {
+			t.Errorf("chown to another uid: %v", err)
+		}
+	}
+}
+
+// TestOwnTreeAsRoot chowns what differs and keeps what is skipped. It
+// needs root, to chown.
+func TestOwnTreeAsRoot(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("needs root")
+	}
+	root, outside, c := ownersTree(t)
+	uid, gid := unnamedIDs(t)
+	at := func(rel string) string { return filepath.Join(root, rel) }
+	// The repository's user already owns objects/ab/cdef, with another
+	// group: it keeps it. root owns objects in a shared group, which is
+	// not root's own: it keeps it too.
+	if err := os.Lchown(at("objects/ab/cdef"), uid, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(at("objects"), 0, gid+1); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := treeOwners(c, root)
+	if want := []string{strconv.Itoa(uid), "root"}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("treeOwners = %q, %v; want %q", got, err, want)
+	}
+
+	if err := ownTree(c, root, uid, gid); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := treeOwners(c, root); err != nil || !slices.Equal(got, []string{strconv.Itoa(uid)}) {
+		t.Fatalf("after ownTree: treeOwners = %q, %v", got, err)
+	}
+	owner := func(p string) string {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := fi.Sys().(*syscall.Stat_t)
+		return fmt.Sprintf("%d:%d", st.Uid, st.Gid)
+	}
+	mine, keep, skipped := fmt.Sprintf("%d:%d", uid, gid), fmt.Sprintf("%d:0", uid), "0:0"
+	shared := fmt.Sprintf("%d:%d", uid, gid+1)
+	for p, want := range map[string]string{
+		root:                            mine,
+		at("HEAD"):                      mine,
+		at("objects/ab"):                mine,
+		at("abs"):                       mine, // the link itself
+		at("hooks/post-receive.sample"): mine,
+		at("objects/ab/cdef"):           keep,
+		at("objects"):                   shared,
+		at("hooks/post-receive"):        skipped,
+		at("nested.git"):                skipped,
+		at("nested.git/objects/x"):      skipped,
+		outside:                         skipped, // not followed
+		filepath.Join(outside, "f"):     skipped,
+	} {
+		if got := owner(p); got != want {
+			t.Errorf("%s: %s, want %s", p, got, want)
+		}
+	}
+
+	// ownTreeExcept leaves the entries it is given as they are.
+	for _, p := range []string{at("HEAD"), at("objects/ab")} {
+		if err := os.Lchown(p, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ownTreeExcept(c, root, uid, gid, map[string]bool{at("HEAD"): true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := owner(at("HEAD"))+" "+owner(at("objects/ab")), skipped+" "+mine; got != want {
+		t.Errorf("HEAD and objects/ab: %s, want %s", got, want)
+	}
+
+	// setTreeIDs puts back what treeIDs recorded, and leaves alone what
+	// it did not record.
+	ids, err := treeIDs(c, root)
+	if err != nil || ids[at("HEAD")] != [2]uint32{0, 0} || ids[at("objects/ab/cdef")] != [2]uint32{uint32(uid), 0} {
+		t.Fatalf("treeIDs = %v, %v", ids, err)
+	}
+	if err := ownTree(c, root, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	write(t, at("objects/new"), "new", 0o644)
+	if err := os.Lchown(at("objects/new"), uid, gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := setTreeIDs(c, root, ids); err != nil {
+		t.Fatal(err)
+	}
+	again, err := treeIDs(c, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again[at("objects/new")] != [2]uint32{uint32(uid), uint32(gid)} {
+		t.Errorf("objects/new: %v, want it left %d:%d", again[at("objects/new")], uid, gid)
+	}
+	delete(again, at("objects/new"))
+	if !maps.Equal(again, ids) {
+		t.Errorf("after setTreeIDs: %v,\nwant %v", again, ids)
 	}
 }

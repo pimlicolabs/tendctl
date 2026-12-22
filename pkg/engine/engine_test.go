@@ -1220,6 +1220,56 @@ func TestLeavingPaths(t *testing.T) {
 	}
 }
 
+// kvTree is the kv type whose value at a key is the list of host keys
+// under it that no resource manages, as a purging directory observes its
+// entries, and git_bare_repo the owners of what is in it.
+type kvTree struct{ kvImpl }
+
+func (k kvTree) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
+	o, ok, err := k.kvImpl.Read(c, s)
+	if !ok || err != nil || s.Value != "" {
+		return o, ok, err
+	}
+	var unmanaged []string
+	for p := range k.host {
+		if strings.HasPrefix(p, s.Key+"/") && !c.Managed[p] {
+			unmanaged = append(unmanaged, p)
+		}
+	}
+	sort.Strings(unmanaged)
+	return kvObserved{Value: strings.Join(unmanaged, " ")}, true, nil
+}
+
+// TestDriftUnderTheLastManagedPaths: a path inside a tree whose record
+// leaves the config, restored (adopted) or kept (forget), is unmanaged
+// now, so the tree updates; but the last apply managed it, so that is no
+// change outside tend. A path that appears by hand still is.
+func TestDriftUnderTheLastManagedPaths(t *testing.T) {
+	for _, onRemove := range []string{"", graph.OnRemoveForget} {
+		t.Run("on_remove="+onRemove, func(t *testing.T) {
+			f := newFixture(t)
+			f.use(true, kvTree{f.kv()})
+			f.host["/t/a"] = "original"
+			tree := res(t, "tree", "/t", "")
+			a := res(t, "a", "/t/a", "v")
+			a.Lifecycle.OnRemove = onRemove
+			f.apply(tree, a)
+			p := f.plan(tree)
+			want := "kv.a:delete kv.tree:update"
+			if onRemove != "" {
+				want = "kv.a:forget kv.tree:update"
+			}
+			if got := actions(p); got != want || p.HasDrift() {
+				t.Fatalf("plan %s, drift %+v", got, p.Drift)
+			}
+			f.host["/t/b"] = "by hand"
+			if p := f.plan(tree); len(p.Drift) != 1 || fmt.Sprint(p.Drift[0].Diff[0].New) != "/t/b" {
+				t.Fatalf("drift %+v", p.Drift)
+			}
+		})
+	}
+}
+
 // kvKind is the kv type for one kind of thing at a path, as file and
 // directory are: its Read fails on a value of another kind.
 type kvKind struct {

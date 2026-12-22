@@ -247,13 +247,13 @@ func (dnfImpl) Delete(c *resource.Ctx, s *DnfPackageSpec, own state.Ownership, d
 		}
 		return nil
 	}
-	needed, err := rpmNeededBy(c, s.Name)
+	kept, err := rpmKeptBy(c, s.Name)
 	if err != nil {
 		return err
 	}
-	if len(needed) > 0 {
+	if len(kept) > 0 {
 		// dnf removes it with the last package that needs it.
-		c.Logf("keeping %s: %s needs it", s.Name, strings.Join(needed, ", "))
+		c.Logf("keeping %s: %s needs it", s.Name, strings.Join(kept, ", "))
 		return dnfMark(c, false, s.Name)
 	}
 	return dnfRemove(c, s.Name)
@@ -739,9 +739,10 @@ func neededError(name string, needed, absent []string) error {
 }
 
 // rpmNeededBy returns the installed packages, as NEVRAs, that need the
-// package: rpm -e --test fails for them.
-func rpmNeededBy(c *resource.Ctx, name string) ([]string, error) {
-	out, err := c.Exec("rpm", "-e", "--test", "--allmatches", name)
+// packages, names or NEVRAs, and are not among them: rpm -e --test fails
+// for them.
+func rpmNeededBy(c *resource.Ctx, names ...string) ([]string, error) {
+	out, err := c.Exec("rpm", append([]string{"-e", "--test", "--allmatches"}, names...)...)
 	if err == nil {
 		return nil, nil
 	}
@@ -749,6 +750,46 @@ func rpmNeededBy(c *resource.Ctx, name string) ([]string, error) {
 		return needed, nil
 	}
 	return nil, err
+}
+
+// rpmKeptBy returns the installed packages, as NEVRAs, that keep the
+// package installed: those that need it, unless dnf installed them as
+// dependencies, and then, in turn, those that need these. dnf remove takes
+// the packages that need what it removes along, and a dependency that needs
+// the package it came with (cronie-anacron, which cronie pulls in and which
+// needs cronie) has no other reason to stay. A package installed otherwise,
+// or one another dnf_package of the config keeps, keeps them all.
+func rpmKeptBy(c *resource.Ctx, name string) ([]string, error) {
+	declared := dnfDeclared(c, name)
+	going := []string{name}
+	for {
+		needed, err := rpmNeededBy(c, going...)
+		if err != nil || len(needed) == 0 {
+			return nil, err
+		}
+		names := make([]string, len(needed))
+		for i, nevra := range needed {
+			p, ok := parseNEVRA(nevra)
+			if !ok {
+				return needed, nil
+			}
+			names[i] = p.name
+		}
+		deps, err := dnfDependencies(c, names...)
+		if err != nil {
+			return nil, err
+		}
+		var kept []string
+		for i, n := range names {
+			if !slices.Contains(deps, n) || slices.Contains(declared, n) {
+				kept = append(kept, needed[i])
+			}
+		}
+		if len(kept) > 0 {
+			return kept, nil
+		}
+		going = append(going, needed...)
+	}
 }
 
 // neededBy reads rpm -e --test's "<capability> is needed by (installed)
