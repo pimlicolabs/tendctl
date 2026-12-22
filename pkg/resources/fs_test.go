@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -536,6 +537,36 @@ func TestBackups(t *testing.T) {
 	if err := restoreBackup(m, tree); err != nil || read(t, filepath.Join(tree, "sub", "f")) != "in a tree" {
 		t.Fatalf("restoreBackup of a tree: %v", err)
 	}
+
+	// A link is copied as a link, not the file it points to, and comes back
+	// as one once tend's file replaced it.
+	target, link := filepath.Join(dir, "target"), filepath.Join(dir, "link")
+	write(t, target, "the vendor's", 0o644)
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	b, err = copyToBackup(c, link, link)
+	if got, lerr := os.Readlink(b); err != nil || lerr != nil || got != target {
+		t.Fatalf("copyToBackup of a link: %q, %v, %v", got, err, lerr)
+	}
+	os.Remove(link)
+	write(t, link, "tend's", 0o644)
+	// A copy over an older backup, a link, replaces the link and leaves
+	// what it points to alone.
+	if again, err := copyToBackup(c, link, link); err != nil || again != b || read(t, b) != "tend's" || read(t, target) != "the vendor's" {
+		t.Fatalf("copyToBackup over a link's backup: %v; target %q", err, read(t, target))
+	}
+	os.Remove(b)
+	os.Symlink(target, b)
+	if err := restoreBackup(b, link); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(link); err != nil || got != target || read(t, target) != "the vendor's" {
+		t.Fatalf("restoreBackup of a link: %q, %v", got, err)
+	}
+	if _, err := copyToBackup(c, tree, tree); err == nil || !strings.Contains(err.Error(), "not a regular file or a symlink") {
+		t.Fatalf("copyToBackup of a directory: %v", err)
+	}
 }
 
 // listing describes every entry under root: path, type, mode, owner, mtime,
@@ -768,7 +799,11 @@ func TestManagedPathsOfExistingTypes(t *testing.T) {
 		}
 		return s
 	}
-	repo := decode(AptRepository, `{"name":"docker","uri":"https://download.docker.com/linux/ubuntu","suite":"noble","key":"-----BEGIN PGP PUBLIC KEY BLOCK-----"}`)
+	key, err := json.Marshal(pgpTestdata(t, "github-cli.asc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := decode(AptRepository, `{"name":"docker","url":"https://download.docker.com/linux/ubuntu","suite":"noble","key":`+string(key)+`}`)
 	paths, err := AptRepository.ManagedPaths(nil, repo)
 	if err != nil || strings.Join(paths, " ") != "/etc/apt/sources.list.d/docker.sources /etc/apt/keyrings/docker.asc" {
 		t.Fatalf("apt_repository: %v, %v", paths, err)

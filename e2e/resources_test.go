@@ -136,7 +136,7 @@ func TestAptRepositoryAndPackages(t *testing.T) {
 		cfg := h.graph(`
 apt_repository "github_cli" {
   name  = "github-cli"
-  uri   = "https://cli.github.com/packages"
+  url   = "https://cli.github.com/packages"
   suite = "stable"
   key   = file("github-cli.asc")
 }

@@ -664,6 +664,44 @@ func backupPath(c *resource.Ctx, key, path string) string {
 	return filepath.Join(c.BackupDir, sha256Hex([]byte(key))[:16]+"-"+filepath.Base(path))
 }
 
+// writeBackup writes content, an entry of file such as a user's line of
+// /etc/shadow, to backupPath(c, key, file), readable by root alone and
+// replacing a stale backup, and returns the backup's path.
+func writeBackup(c *resource.Ctx, key, file, content string) (string, error) {
+	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
+		return "", err
+	}
+	p := backupPath(c, key, file)
+	if err := removeTree(p); err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", err
+	}
+	_, err = f.WriteString(content)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(p)
+		return "", fmt.Errorf("back up the %s entry of %s: %w", file, key, err)
+	}
+	return p, nil
+}
+
+// removeBackup removes a backup writeBackup made; "" or one already gone
+// is no error.
+func removeBackup(path string) error {
+	if path == "" {
+		return nil
+	}
+	return removeFile(path)
+}
+
 // moveToBackup moves whatever is at path to backupPath(c, key, path).
 func moveToBackup(c *resource.Ctx, key, path string) (string, error) {
 	if err := refuseLockedEntry(path); err != nil {
@@ -682,14 +720,26 @@ func moveToBackup(c *resource.Ctx, key, path string) (string, error) {
 	return dst, nil
 }
 
-// copyToBackup copies the regular file at path to backupPath(c, key, path),
-// with its permissions, ownership, xattrs and SELinux label.
+// copyToBackup copies what is at path to backupPath(c, key, path), as it
+// is: a regular file with its permissions, ownership, mtime, xattrs and
+// SELinux label, or a symlink, not the file it points to. A whole-file type
+// manages the path itself, so restoreBackup puts back a link it replaced.
 func copyToBackup(c *resource.Ctx, key, path string) (string, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("back up %s: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
+		return "", fmt.Errorf("back up %s: not a regular file or a symlink", path)
+	}
 	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
 		return "", err
 	}
 	dst := backupPath(c, key, path)
-	if err := copyFile(path, dst); err != nil {
+	if err := removeTree(dst); err != nil {
+		return "", err
+	}
+	if err := copyTree(path, dst); err != nil {
 		return "", fmt.Errorf("back up %s: %w", path, err)
 	}
 	return dst, nil

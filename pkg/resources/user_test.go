@@ -394,7 +394,7 @@ func TestPasswordBackupPath(t *testing.T) {
 	// The entry goes there, 0600, replacing a stale backup.
 	entry := "tend-u-old:" + hashH1 + ":0:0:90:7:::"
 	for _, e := range []string{"stale and longer than the entry, stale and longer than the entry, stale", entry} {
-		got, err := writeBackup(c, "tend-u-old", "/etc/shadow", e)
+		got, err := writeBackup(c, "user tend-u-old", "/etc/shadow", e)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -449,7 +449,7 @@ func adoptUser(c *resource.Ctx, s *UserSpec, existing userObserved) (userData, e
 		return userData{}, err
 	}
 	if ok {
-		if d.PasswordBackup, err = writeBackup(c, s.Name, "/etc/shadow", strings.Join(f, ":")); err != nil {
+		if d.PasswordBackup, err = writeBackup(c, "user "+s.Name, "/etc/shadow", strings.Join(f, ":")); err != nil {
 			return userData{}, err
 		}
 	}
@@ -459,34 +459,6 @@ func adoptUser(c *resource.Ctx, s *UserSpec, existing userObserved) (userData, e
 		return userData{}, errors.Join(err, restoreUser(c, s, d))
 	}
 	return d, nil
-}
-
-// writeBackup writes a user's entry of file, such as /etc/shadow, to its
-// backup file, readable by root alone, and returns the file's path.
-func writeBackup(c *resource.Ctx, name, file, entry string) (string, error) {
-	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
-		return "", err
-	}
-	p := backupPath(c, "user "+name, file)
-	if err := removeTree(p); err != nil {
-		return "", err
-	}
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return "", err
-	}
-	_, err = f.WriteString(entry)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		os.Remove(p)
-		return "", fmt.Errorf("back up the %s entry of %s: %w", file, name, err)
-	}
-	return p, nil
 }
 
 // readBackup reads a backup writeBackup made of an entry of file, with
@@ -501,13 +473,6 @@ func readBackup(path, file string, fields int) ([]string, error) {
 		return nil, fmt.Errorf("backup %s is not an %s entry", path, file)
 	}
 	return f, nil
-}
-
-func removeBackup(path string) error {
-	if path == "" {
-		return nil
-	}
-	return removeFile(path)
 }
 
 func (userImpl) Update(c *resource.Ctx, s *UserSpec, current userObserved, _ userData) error {
@@ -586,7 +551,7 @@ func (userImpl) Delete(c *resource.Ctx, s *UserSpec, own state.Ownership, d user
 // while a group resource manages it, such as one that took over the group
 // useradd made.
 func deleteUser(c *resource.Ctx, name string, d userData) error {
-	return userdel(c, name, d.KeptGroup || c.Declared["group "+name])
+	return userdel(c, name, d.KeptGroup || c.Declared["group "+name] != nil)
 }
 
 // restoreUser puts back the attributes of an adopted user that the last
