@@ -24,6 +24,7 @@ func Registry() resource.Registry {
 		FlatpakPackage,
 		PythonVenv,
 		PipPackage,
+		PipxPackage,
 		Group,
 		User,
 		AuthorizedKey,
