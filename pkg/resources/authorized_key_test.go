@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -750,5 +751,79 @@ func TestInetAton(t *testing.T) {
 		if got := a.String(); ok != (want != "") || ok && got != want {
 			t.Errorf("%q: %s %v, want %q", s, got, ok, want)
 		}
+	}
+}
+
+// CheckRemovals refuses the one removal that Delete would, of those the plan
+// has: they run in order on the file as it is now, and those of replaced
+// keys once the config's keys are in it.
+func TestAuthorizedKeyCheckRemovals(t *testing.T) {
+	home := t.TempDir()
+	file := filepath.Join(home, ".ssh", "authorized_keys")
+	fakeAccounts(t, map[string]string{"root": home, "admin": home, "app": home, "gone": home + "/none"})
+	t.Setenv("SUDO_USER", "admin")
+	key := func(user, key string, options ...string) *AuthorizedKeySpec {
+		s := akSpec(t, key, false, options...)
+		s.User = user
+		return s
+	}
+	absent := func(user, k string) *AuthorizedKeySpec {
+		s := key(user, k)
+		s.Absent = true
+		return s
+	}
+	ed, ecdsa, rsa := testEd25519, testECDSA256, testRSA
+	type keys = []*AuthorizedKeySpec
+	const early, late = "deleted before new ones are added", "Add another key first"
+	for _, tc := range []struct {
+		name    string
+		content string
+		config  keys
+		// first and last are the removals before and after the config's
+		// resources are applied; want has a part of each one's problem.
+		first, last keys
+		want        []string
+	}{
+		{name: "swapped", content: ed, config: keys{key("root", ecdsa)}, first: keys{key("root", ed)}, want: []string{early}},
+		{name: "no new key", content: ed, first: keys{key("root", ed)}, want: []string{early}},
+		{name: "the login user's", content: ed, first: keys{key("admin", ed)}, want: []string{early}},
+		{name: "another user's", content: ed, first: keys{key("app", ed)}, want: []string{""}},
+		{name: "both in the file", content: ed + "\n" + ecdsa, config: keys{key("root", ecdsa)}, first: keys{key("root", ed)}, want: []string{""}},
+		{name: "another kept by hand", content: ed + "\n" + rsa + " by hand", first: keys{key("root", ed)}, want: []string{""}},
+		{name: "another that only runs a command", content: ed + "\ncommand=\"x\" " + rsa, first: keys{key("root", ed)}, want: []string{early}},
+		{name: "several", content: ed + "\n" + ecdsa + "\n" + rsa, first: keys{key("root", ed), key("root", ecdsa), key("root", rsa)}, want: []string{"", "", early}},
+		{name: "several, one stays", content: ed + "\n" + ecdsa + "\n" + rsa, first: keys{key("root", rsa), key("root", ed)}, want: []string{"", ""}},
+		{name: "gone from the file", content: "# none", first: keys{key("root", ed)}, want: []string{""}},
+		{name: "never a login", content: `command="x" ` + ed, first: keys{key("root", ed, `command="x"`)}, want: []string{""}},
+		{name: "absent", content: ed, first: keys{absent("root", ecdsa), absent("root", ed)}, want: []string{"", ""}},
+		{name: "no home", first: keys{key("gone", ed)}, want: []string{""}},
+		{name: "replaced", content: ed, config: keys{key("root", ecdsa)}, last: keys{key("root", ed)}, want: []string{""}},
+		{name: "replaced by one that only runs a command", content: ed, config: keys{key("root", ecdsa, `command="x"`)}, last: keys{key("root", ed)}, want: []string{late}},
+		{name: "replaced, another user's new", content: ed, config: keys{key("app", ecdsa)}, last: keys{key("root", ed)}, want: []string{late}},
+		{name: "replaced beside a removed one", content: ed + "\n" + rsa, config: keys{key("root", ecdsa)}, first: keys{key("root", rsa)}, last: keys{key("root", ed)}, want: []string{"", ""}},
+		{name: "replaced, the other one absent", content: ed + "\n" + rsa, config: keys{absent("root", rsa)}, last: keys{key("root", ed)}, want: []string{late}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mustWrite(t, file, tc.content+"\n", 0o600)
+			c := &resource.Ctx{Context: context.Background(), Declared: map[string]any{}, RemovedLast: map[string]bool{}}
+			for _, s := range tc.config {
+				c.Declared["authorized_key "+authorizedKeyImpl{}.ID(s)] = s
+			}
+			for _, s := range tc.last {
+				c.RemovedLast["authorized_key "+authorizedKeyImpl{}.ID(s)] = true
+			}
+			checks, err := authorizedKeyImpl{}.CheckRemovals(c, slices.Concat(tc.first, tc.last))
+			if err != nil || len(checks) != len(tc.want) {
+				t.Fatalf("%+v, %v", checks, err)
+			}
+			for i, want := range tc.want {
+				if got := checks[i].Problem; (got == "") != (want == "") || !strings.Contains(got, want) {
+					t.Errorf("removal %d: %q, want %q", i, got, want)
+				}
+			}
+			if got := mustRead(t, file); got != tc.content+"\n" {
+				t.Errorf("file changed: %q", got)
+			}
+		})
 	}
 }

@@ -52,6 +52,11 @@ authorized_key "team" {
 Take someone out of `team`, and the next apply removes their key and account.
 Their home stays, because of `on_remove = "forget"`.
 
+A key that leaves the config is deleted before new ones are added. So when you
+swap the last key that logs in as root, or as the user tend connects as, the
+plan fails instead of risking a lockout. Do it in two applies: add the new key
+beside the old one, log in with it, then remove the old one.
+
 A new user gets a group of the same name. If the config also has that `group`,
 the user must refer to it (`name = group.app.name`) or list it in `depends_on`.
 
