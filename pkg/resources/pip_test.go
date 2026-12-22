@@ -483,6 +483,29 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	if o, ok, err := PipPackage.Read(c, s); !ok || err != nil || o["version"] != "1.16.0" {
 		t.Fatalf("read: %v %v %v", o, ok, err)
 	}
+	// A version is matched as == does: 1.16 is the 1.16.0 installed, read
+	// as the spec writes it, and an install of it passes the check.
+	padded := spec(PipPackageSpec{Name: "six", Version: "1.16"})
+	if o, ok, err := PipPackage.Read(c, padded); !ok || err != nil || o["version"] != "1.16" {
+		t.Fatalf("read 1.16: %v %v %v", o, ok, err)
+	}
+	if o, ok, err := PipPackage.Read(c, spec(PipPackageSpec{Name: "six", Version: "1.17"})); !ok || err != nil || o["version"] != "1.16.0" {
+		t.Fatalf("read 1.17: %v %v %v", o, ok, err)
+	}
+	if _, own, err := PipPackage.Create(c, padded); err != nil || own != state.Adopted {
+		t.Fatalf("adopt 1.16: %v %v", own, err)
+	}
+	if got := pipRan(t, args); got != nil {
+		t.Fatalf("adopt 1.16 ran %q", got)
+	}
+	list(none)
+	installs(six16)
+	if _, own, err := PipPackage.Create(c, padded); err != nil || own != state.Owned {
+		t.Fatalf("create 1.16: %v %v", own, err)
+	}
+	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q six==1.16"}) {
+		t.Fatalf("create 1.16 ran %q", got)
+	}
 
 	// Created, removed: pip show first; a package others need stays.
 	writeTestFile(t, filepath.Join(dir, "show.txt"), "Name: six\nRequired-by: python-dateutil\n")

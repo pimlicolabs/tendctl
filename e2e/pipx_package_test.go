@@ -395,6 +395,28 @@ func TestPipxPackageLifecycle(t *testing.T) {
 	})
 }
 
+// TestPipxPackageVersionPadded: a version is matched as == does, so
+// "0.0.0.2.0" holds the 0.0.0.2 pip installs, and the plan after is empty.
+func TestPipxPackageVersionPadded(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pipxTool(h)
+		h.user("tester")
+		cfg := pipxCow(h, `user = "tester"`+"\n  "+`version = "0.0.0.2.0"`)
+		if got := summary(h.apply(cfg)); got != "pipx_package.cow:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := pipxRecorded(h, pipxVenvOf(h, "/home/tester", "pycowsay")); got != "pycowsay==0.0.0.2.0 0.0.0.2" {
+			t.Fatalf("recorded: %q", got)
+		}
+		if p := h.plan(cfg); !p.Empty() {
+			t.Fatalf("after create: %s", summary(p))
+		}
+		if got := summary(h.apply(h.graph(""))); got != "pipx_package.cow:delete" {
+			t.Fatalf("got %s", got)
+		}
+	})
+}
+
 func TestPipxPackageForEveryUser(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		pipxTool(h)

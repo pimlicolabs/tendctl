@@ -173,6 +173,31 @@ pip_package "six" {
 	})
 }
 
+// TestPipPackageVersionPadded: a version is matched as == does, so "1.16"
+// holds the 1.16.0 pip installs, and the plan after is empty.
+func TestPipPackageVersionPadded(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const venv = "/opt/tend-pip-padded"
+		h.pipVenv(venv, "root", false)
+		cfg := h.graph(`
+pip_package "six" {
+  venv    = "` + venv + `"
+  name    = "six"
+  version = "1.16"
+}`)
+		if got := summary(h.apply(cfg)); got != "pip_package.six:create" {
+			t.Fatalf("got %s", got)
+		}
+		pipHas(h, venv, map[string]string{"six": "1.16.0"})
+		if p := h.plan(cfg); !p.Empty() {
+			t.Fatalf("after create: %s", summary(p))
+		}
+		if got := summary(h.apply(h.graph(""))); got != "pip_package.six:delete" {
+			t.Fatalf("got %s", got)
+		}
+	})
+}
+
 // TestPipPackageExtras: extras added later install their dependencies; a
 // dependency removed by hand is drift on extras; removal leaves it.
 func TestPipPackageExtras(t *testing.T) {

@@ -22,7 +22,7 @@ import (
 type PipPackageSpec struct {
 	Venv      string   `hcl:"venv" json:"venv" doc:"Absolute path of the virtual environment, such as python_venv.app.path. It must be a venv, with a pyvenv.cfg: tend never installs into a system Python. The installer runs as the owner of its directory."`
 	Name      string   `hcl:"name" json:"name" doc:"Package name, such as \"requests\". Case and runs of \"-\", \"_\" and \".\" do not matter (PEP 503)."`
-	Version   string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip list shows it, such as \"2.32.3\" or \"1.0rc1\". Omit it to accept any version, so upgrades are not drift."`
+	Version   string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip list shows it, such as \"2.32.3\" or \"1.0rc1\"; as with ==, \"1.0\" is also 1.0.0. Omit it to accept any version, so upgrades are not drift."`
 	Extras    []string `hcl:"extras,optional" json:"extras,omitempty" doc:"Extras to install with it, such as [\"socks\"]: their dependencies are kept installed. Checking them needs pip 22.2 or later in the venv, or uv."`
 	Source    string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL pip accepts, such as \"git+https://github.com/org/app@v1.2.0\". Set version to its version, so that a new source is installed, or list what makes it in triggers."`
 	Installer string   `hcl:"installer,optional" json:"installer" doc:"\"pip\" runs the venv's own pip; \"uv\" runs uv pip, with the uv on the agent's PATH, for venvs without pip such as uv venv makes. Default \"pip\"."`
@@ -326,11 +326,15 @@ func (v pipVenv) read(c *resource.Ctx, s *PipPackageSpec) (pipState, error) {
 	return st, nil
 }
 
-// observed is st as Read reports it under s.
+// observed is st as Read reports it under s: the spec's version when the
+// one installed matches it as == does.
 func (st pipState) observed(s *PipPackageSpec) pipObserved {
 	var o pipObserved
 	if s.Version != "" {
 		o.Version = st.dist.Version
+		if pyVersionMatches(s.Version, st.dist.Version) {
+			o.Version = s.Version
+		}
 	}
 	if st.extrasMet {
 		o.Extras = s.Extras
@@ -421,7 +425,7 @@ func (v pipVenv) check(c *resource.Ctx, s *PipPackageSpec) error {
 	switch {
 	case !st.exists:
 		return fmt.Errorf("installing %s left no %s in %s", what, s.Name, v.path)
-	case s.Version != "" && st.dist.Version != s.Version:
+	case s.Version != "" && !pyVersionMatches(s.Version, st.dist.Version):
 		return fmt.Errorf("%s installed %s %s, not version %s", what, s.Name, st.dist.Version, s.Version)
 	case len(s.Extras) > 0 && !st.extrasMet && st.extrasWhy == "":
 		return v.oldPip(c, st.pip)

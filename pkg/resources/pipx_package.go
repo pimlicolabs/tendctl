@@ -23,7 +23,7 @@ import (
 type PipxPackageSpec struct {
 	Name        string   `hcl:"name" json:"name" doc:"Package name on the index, which pipx names the application by, such as \"black\". Case and runs of \"-\", \"_\" and \".\" do not matter (PEP 503)."`
 	User        string   `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user: in pipx's home under ~/.local, with its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user: in /opt/pipx, with its commands in /usr/local/bin."`
-	Version     string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip writes it, such as \"24.4.2\". Omit it to accept any version: pipx upgrade is not drift, and a reinstall keeps the version installed."`
+	Version     string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip writes it, such as \"24.4.2\"; as with ==, \"24.4\" is also 24.4.0. Omit it to accept any version: pipx upgrade is not drift, and a reinstall keeps the version installed."`
 	Source      string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: a URL with a host, such as \"git+https://github.com/psf/black@24.4.2\", or the absolute path of a wheel, sdist or project directory. A changed source reinstalls; set version too when the file at a path can change. Omit it to install from the index; a reinstall keeps the source pipx recorded."`
 	Python      string   `hcl:"python,optional" json:"python,omitempty" doc:"Python to run it on: a command in PATH, such as \"python3.12\", or an absolute path. Omit it for pipx's default, the Python pipx itself runs on; a reinstall keeps the Python it runs on."`
 	IncludeDeps bool     `hcl:"include_deps,optional" json:"include_deps,omitempty" doc:"Also link the commands of its dependencies, as \"ansible\" needs: its commands come from ansible-core."`
@@ -534,7 +534,8 @@ func findPipxEnv(c *resource.Ctx, sc scope, name string) (e pipxEnv, ok bool, er
 }
 
 // observePipx is what Read shows of e under s: version, source and Python
-// only when s sets them; the source with the credentials of a URL replaced.
+// only when s sets them; the spec's version when the one installed matches
+// it as == does; the source with the credentials of a URL replaced.
 // A package to inject that is installed already, as a dependency, counts as
 // injected: pipx 1.7 and later inject nothing then, and record nothing.
 func observePipx(s *PipxPackageSpec, e pipxEnv) pipxObserved {
@@ -548,6 +549,9 @@ func observePipx(s *PipxPackageSpec, e pipxEnv) pipxObserved {
 	mp := e.Meta.MainPackage
 	if s.Version != "" {
 		o.Version = mp.PackageVersion
+		if pyVersionMatches(s.Version, mp.PackageVersion) {
+			o.Version = s.Version
+		}
 	}
 	if s.Source != "" {
 		o.Source = pipxRedact(pipxSourceAs(s.Source, mp.PackageOrURL))
@@ -755,7 +759,7 @@ func pipxInstallRecord(s *PipxPackageSpec, now *pipxMetadata) pipxMetadata {
 		main.PipArgs, rec.VenvArgs = nm.PipArgs, now.VenvArgs
 		switch {
 		case s.Source != "" || nm.PackageOrURL == "":
-		case s.Version == "" || nm.PackageVersion == s.Version:
+		case s.Version == "" || pyVersionMatches(s.Version, nm.PackageVersion):
 			main.PackageOrURL, main.PackageVersion = nm.PackageOrURL, nm.PackageVersion
 		default:
 			main.PackageOrURL = s.Name + pipxExtras(nm.PackageOrURL) + "==" + s.Version

@@ -490,6 +490,11 @@ func TestPipxPackageRead(t *testing.T) {
 	if o.Version != "24.4.2" || o.Source != whl || o.Python != "3.12" {
 		t.Errorf("set: %+v", o)
 	}
+	// A version is matched as == does: 24.4.2.0 is the 24.4.2 installed.
+	o, _, _ = read(PipxPackageSpec{Name: "black", User: me, Version: "24.4.2.0"})
+	if o.Version != "24.4.2.0" {
+		t.Errorf("padded: %+v", o)
+	}
 	// pipx records a path with its links resolved: the spec's path through
 	// them reads as written, also once the file is gone; another path as
 	// pipx recorded it.
@@ -631,8 +636,9 @@ func TestPipxInstallRecord(t *testing.T) {
 	}{
 		// Unpinned: as recorded, held to the version installed.
 		{PipxPackageSpec{Name: "black"}, []pipxStep{{Args: install("black[d]>=24"), Hold: "black==24.1.0"}}},
-		// The version installed: the same.
+		// The version installed, also as == matches it: the same.
 		{PipxPackageSpec{Name: "black", Version: "24.1.0"}, []pipxStep{{Args: install("black[d]>=24"), Hold: "black==24.1.0"}}},
+		{PipxPackageSpec{Name: "black", Version: "24.1"}, []pipxStep{{Args: install("black[d]>=24"), Hold: "black==24.1.0"}}},
 		// Another version: from the index, with the recorded extras.
 		{PipxPackageSpec{Name: "black", Version: "24.4.2"}, []pipxStep{{Args: install("black[d]==24.4.2")}}},
 		// The spec's source.
