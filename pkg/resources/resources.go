@@ -31,6 +31,7 @@ func Registry() resource.Registry {
 		PnpmPackage,
 		GemPackage,
 		CargoPackage,
+		GoPackage,
 		Group,
 		User,
 		AuthorizedKey,
