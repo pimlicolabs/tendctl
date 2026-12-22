@@ -467,8 +467,11 @@ func uvToolInstall(c *resource.Ctx, sc scope, in uvInstall, keep string) error {
 	if keep != "" && in.Version == "" && in.Source == "" {
 		pinned := in
 		pinned.Version = keep
-		if err := run(pinned); err != nil || in.Specifier == "=="+keep {
-			return err
+		if err := run(pinned); err != nil {
+			return keptVersionError(err, keep)
+		}
+		if in.Specifier == "=="+keep {
+			return nil
 		}
 		in.Reinstall = false
 	}

@@ -510,6 +510,16 @@ func TestUvToolOnAFakeUv(t *testing.T) {
 		t.Errorf("update ran %q, want %q", got, want)
 	}
 
+	// The version it keeps can no longer be installed: the error says how
+	// to install another.
+	mustWrite(t, filepath.Join(dir, "fail"), "pycowsay==0.0.0.1\n", 0o644)
+	if err := UvTool.Update(c, s, nil, map[string]any{}); err == nil ||
+		!strings.HasSuffix(err.Error(), "\na reinstall keeps the version installed, 0.0.0.1: set version to install another") {
+		t.Errorf("update to a version that is gone: %v", err)
+	}
+	ran()
+	os.Remove(filepath.Join(dir, "fail"))
+
 	// Removing it uninstalls it, created or adopted.
 	if err := UvTool.Delete(c, rec); err != nil {
 		t.Fatal(err)

@@ -678,7 +678,7 @@ func pipxOtherPackage(c *resource.Ctx, sc scope, pipx, name, target, out string)
 func pipxInstall(c *resource.Ctx, sc scope, pipx string, s *PipxPackageSpec, rec pipxMetadata, python string) error {
 	steps := pipxSteps(s.Name, python, rec)
 	if err := pipxPut(c, sc, pipx, s.Name, steps[0].Hold, steps[0].Args); err != nil {
-		return err
+		return pipxKeptError(err, s, rec.MainPackage)
 	}
 	o, _, err := pipxImpl{}.Read(c, s)
 	if err != nil {
@@ -689,10 +689,47 @@ func pipxInstall(c *resource.Ctx, sc scope, pipx string, s *PipxPackageSpec, rec
 			continue
 		}
 		if _, err := pipxRunHeld(c, sc, pipx, inject.Hold, inject.Args...); err != nil {
-			return err
+			return pipxKeptInjectError(err, inject.Package, rec.InjectedPackages[inject.Package])
 		}
 	}
 	return pipxCheck(c, sc, s, steps[0].Args[len(steps[0].Args)-1])
+}
+
+// pipxKeptError adds to err, from installing the application s names as mp
+// records it, what the reinstall kept because s does not set it, and which
+// attribute changes it: a source that is gone, or a version the index no
+// longer has or the Python cannot run, fails every apply until it is set.
+func pipxKeptError(err error, s *PipxPackageSpec, mp pipxPackage) error {
+	switch {
+	case s.Source != "":
+		return err
+	case !pipxFromIndex(mp.PackageOrURL):
+		return fmt.Errorf("%w\na reinstall keeps the source pipx recorded, %s: set source to install from another", err, pipxRedact(mp.PackageOrURL))
+	case s.Version == "" && mp.PackageVersion != "":
+		return keptVersionError(err, mp.PackageVersion)
+	}
+	return err
+}
+
+// keptVersionError adds to err, from an install held to the version
+// installed because the spec sets none, how to install another.
+func keptVersionError(err error, version string) error {
+	return fmt.Errorf("%w\na reinstall keeps the version installed, %s: set version to install another", err, version)
+}
+
+// pipxKeptInjectError is pipxKeptError for the package name, injected as p
+// records it, which the spec only names.
+func pipxKeptInjectError(err error, name string, p pipxPackage) error {
+	kept := ""
+	switch {
+	case !pipxFromIndex(p.PackageOrURL):
+		kept = "source pipx recorded for " + name + ", " + pipxRedact(p.PackageOrURL)
+	case p.PackageVersion != "":
+		kept = "version of " + name + " installed, " + p.PackageVersion
+	default:
+		return err
+	}
+	return fmt.Errorf("%w\na reinstall keeps the %s: to inject another, leave %s out of inject for one apply", err, kept, name)
 }
 
 // pipxInstallRecord is how to install the application s names: as s sets
@@ -1024,6 +1061,12 @@ func pipxRelink(links []pipxLink) error {
 // markers, such as "black", "black[d]>=24,<25" or "tox; python_version >=
 // '3.8'".
 var pipxIndexRequirement = regexp.MustCompile(`^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(\[[^\]]*\])?\s*\(?\s*((?:(?:===|==|!=|~=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+\s*,?\s*)*)\)?\s*(?:;.*)?$`)
+
+// pipxFromIndex reports whether source names releases on the index, or is
+// "", for which pipx is given the package's name.
+func pipxFromIndex(source string) bool {
+	return source == "" || pipxIndexRequirement.MatchString(source)
+}
 
 // pipxHold is the constraint that holds source to version when source
 // names releases on the index, so that a reinstall gets that release
