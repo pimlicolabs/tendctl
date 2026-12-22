@@ -305,8 +305,9 @@ func checkFrom(v string) error {
 		case n > addr.BitLen():
 			return fmt.Errorf("%s: the mask is longer than %d bits", p, addr.BitLen())
 		}
-		if masked := netip.PrefixFrom(addr, n).Masked(); masked.Addr() != addr.WithZone("") {
-			return fmt.Errorf("%s has host bits set: write %s", p, masked)
+		// A netip.Prefix holds no zone.
+		if network := netip.PrefixFrom(addr, n).Masked().Addr().WithZone(addr.Zone()); network != addr {
+			return fmt.Errorf("%s has host bits set: write %s/%d", p, network, n)
 		}
 	}
 	return nil

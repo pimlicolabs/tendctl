@@ -636,8 +636,9 @@ func TestKeyOptionValues(t *testing.T) {
 		{"from", strings.Repeat("0", 52) + "127.0.0.1/8", "has host bits set: write 87.0.0.0/8"},
 		{"from", "!" + strings.Repeat("0", 52) + "127.0.0.1/8", "has host bits set: write 87.0.0.0/8"},
 		// A zone glibc resolves (lo, a number) leaves the address one.
-		{"from", "fe80::1%lo/64", "fe80::1%lo/64 has host bits set: write fe80::/64"},
-		{"from", "fe80::1%1/64", "fe80::1%1/64 has host bits set"},
+		{"from", "fe80::1%lo/64", "fe80::1%lo/64 has host bits set: write fe80::%lo/64"}, // without the zone, it never matches a link-local client
+		{"from", "fe80::1%1/64", "fe80::1%1/64 has host bits set: write fe80::%1/64"},
+		{"from", "fe80::%lo/64", ""},
 		{"from", "fe80::1%nosuch/64", "has host bits set"}, // text where no such interface: refused all the same
 		// 8.0, 8.9, 9.9, 10.0, 10.2 and 10.6 read /+8 and / 8 as /8; 9.6
 		// matches them as text.
