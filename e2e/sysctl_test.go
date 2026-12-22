@@ -635,13 +635,8 @@ func TestSysctlPlanChecks(t *testing.T) {
 			"kernel.random.boot_id": "kernel.random.boot_id is read-only",
 			"net.ipv4.route.flush":  "net.ipv4.route.flush is write-only: writing it triggers an action rather than setting a value; use an exec resource",
 			"net.ipv4.conf":         "net.ipv4.conf is a directory of keys",
-		}
-		// Write-only where the kernel gives it mode 0200; EL8's kernel gives
-		// it 0644, and it then reads as the value last written.
-		if mode := sysctlOut(h, "stat -c %a /proc/sys/vm/drop_caches"); mode == "200\n" {
-			checks["vm.drop_caches"] = "vm.drop_caches is write-only: writing it triggers an action rather than setting a value; use an exec resource"
-		} else {
-			t.Logf("vm.drop_caches has mode %s", mode)
+			// EL8's kernel lets it be read, as the value last written.
+			"vm.drop_caches": "vm.drop_caches is write-only: writing it triggers an action rather than setting a value; use an exec resource",
 		}
 		for key, want := range checks {
 			g := h.graph(`

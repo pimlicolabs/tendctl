@@ -596,12 +596,13 @@ func TestSysctlReadLive(t *testing.T) {
 		"net/ipv4/conf/eth0.100/forwarding": "1\n",
 		"net/ipv4/conf/":                    "",
 		"kernel/random/boot_id":             "x\n",
-		"vm/drop_caches":                    "",
+		"net/ipv4/route/flush":              "",
+		"vm/drop_caches":                    "3\n", // as EL8's kernel has it
 	})
 	if err := os.Chmod(filepath.Join(proc, "kernel/random/boot_id"), 0o444); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(filepath.Join(proc, "vm/drop_caches"), 0o200); err != nil {
+	if err := os.Chmod(filepath.Join(proc, "net/ipv4/route/flush"), 0o200); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -617,9 +618,10 @@ func TestSysctlReadLive(t *testing.T) {
 		{"vm.swappiness.x", "", false, ""}, // ENOTDIR
 		{"net.ipv4.conf", "", false, "net.ipv4.conf is a directory of keys"},
 		{"kernel.random.boot_id", "", false, "kernel.random.boot_id is read-only"},
+		{"net.ipv4.route.flush", "", false, "net.ipv4.route.flush is write-only: writing it triggers an action rather than setting a value; use an exec resource"},
 		{"vm.drop_caches", "", false, "vm.drop_caches is write-only: writing it triggers an action rather than setting a value; use an exec resource"},
 	} {
-		if tc.key == "vm.drop_caches" && os.Geteuid() == 0 {
+		if tc.key == "net.ipv4.route.flush" && os.Geteuid() == 0 {
 			continue // root reads any file outside /proc
 		}
 		s := &SysctlSpec{Key: tc.key, Value: "1"}

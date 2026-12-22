@@ -212,15 +212,19 @@ func (sysctlImpl) OwnedFiles(c *resource.Ctx, s *SysctlSpec) ([]string, error) {
 // readLive reads a key's live value; ok is false when the key does not
 // exist. A key without a value yet, which the kernel reads as EIO, such as
 // an unset net.ipv6.conf.default.stable_secret, has the value "". A key that
-// cannot hold a value fails.
+// cannot hold a value fails: vm.drop_caches by its name, as EL8's kernel lets
+// it be read, as the number last written.
 func readLive(s *SysctlSpec) (value string, ok bool, err error) {
+	if s.Key == "vm.drop_caches" {
+		return "", false, writeOnly(s)
+	}
 	path := s.procPath()
 	b, err := os.ReadFile(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
 		return "", false, nil
 	case errors.Is(err, syscall.EACCES):
-		return "", false, fmt.Errorf("%s is write-only: writing it triggers an action rather than setting a value; use an exec resource", s.Key)
+		return "", false, writeOnly(s)
 	case errors.Is(err, syscall.EISDIR):
 		return "", false, fmt.Errorf("%s is a directory of keys", s.Key)
 	case errors.Is(err, syscall.EIO):
@@ -236,6 +240,10 @@ func readLive(s *SysctlSpec) (value string, ok bool, err error) {
 		return "", false, fmt.Errorf("%s is read-only", s.Key)
 	}
 	return sysctlFields(string(b)), true, nil
+}
+
+func writeOnly(s *SysctlSpec) error {
+	return fmt.Errorf("%s is write-only: writing it triggers an action rather than setting a value; use an exec resource", s.Key)
 }
 
 func noKey(s *SysctlSpec) error {
