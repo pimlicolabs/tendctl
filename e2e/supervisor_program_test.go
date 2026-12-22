@@ -21,18 +21,20 @@ func supervisorFiles(h *host, name string) (conf, path string) {
 }
 
 // supervisor installs supervisor, EPEL first on the RHEL family but
-// Fedora, starts supervisord, and waits up to 30 s until it answers.
-func (h *host) supervisor() {
+// Fedora, starts supervisord, in a container with env set, and waits up to
+// 30 s until it answers.
+func (h *host) supervisor(env ...string) {
 	h.t.Helper()
 	if h.family == "rhel" && h.os.ID != "fedora" {
 		h.install("epel-release")
 	}
 	h.install("supervisor")
 	conf, _ := supervisorFiles(h, "")
+	cmd := strings.Join(append(env, "supervisord -c "+conf), " ")
 	if h.family == "debian" {
-		h.daemon("supervisor", "supervisord -c "+conf)
+		h.daemon("supervisor", cmd)
 	} else {
-		h.daemon("supervisord", "supervisord -c "+conf)
+		h.daemon("supervisord", cmd)
 	}
 	for i := 0; h.root("supervisorctl -c "+conf+" pid").Run() != nil; i++ {
 		if i == 300 {
@@ -418,6 +420,62 @@ supervisor_program "pool" {
 		h.apply(cfg("false"))
 		if got := h.programStates("tend-pool"); !slices.Equal(got, []string{"STOPPED", "STOPPED"}) {
 			t.Fatalf("states: %q", got)
+		}
+	})
+}
+
+// numprocs as an expansion that comes to 0 in supervisord: a group without
+// processes, which supervisorctl does not find. Every apply says so, a
+// create leaves nothing, and a numprocs of 1 or more works from there.
+func TestSupervisorProgramNoProcesses(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		if h.shared {
+			t.Skip("starts supervisord with an environment variable: containers only")
+		}
+		_, path := supervisorFiles(h, "tend-none")
+		h.supervisor("TEND_WORKERS=0")
+		cfg := func(numprocs string) *graph.Graph {
+			return h.graph(`
+supervisor_program "none" {
+  name     = "tend-none"
+  command  = "sleep infinity"
+  settings = { numprocs = "` + numprocs + `", process_name = "%(program_name)s_%(process_num)02d" }
+}`)
+		}
+		none := cfg("%(ENV_TEND_WORKERS)s")
+		fails := func() {
+			t.Helper()
+			err := supervisorApplyErr(h, none)
+			if want := `supervisord loaded tend-none with no processes: settings numprocs = "%(ENV_TEND_WORKERS)s" comes to less than 1 there`; err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("got %v, want %q", err, want)
+			}
+		}
+		for range 2 {
+			fails()
+			if h.exists(path) {
+				t.Fatal("file left behind")
+			}
+			// remove finds a group without processes, unlike status.
+			if got := h.supervisorctl("remove tend-none"); got != "ERROR: no such process/group: tend-none\n" {
+				t.Fatalf("still loaded: %q", got)
+			}
+		}
+
+		h.apply(cfg("1"))
+		h.runningPids("tend-none")
+		for range 2 {
+			fails()
+		}
+		h.apply(cfg("2"))
+		if got := h.runningPids("tend-none"); len(got) != 2 {
+			t.Fatalf("pids: %q", got)
+		}
+
+		// Removed after it lost its processes: the group goes too.
+		fails()
+		h.apply(h.graph(""))
+		if got := h.supervisorctl("remove tend-none"); h.exists(path) || got != "ERROR: no such process/group: tend-none\n" {
+			t.Fatalf("left behind: %q", got)
 		}
 	})
 }

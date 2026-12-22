@@ -107,7 +107,7 @@ func (s *SupervisorProgramSpec) Normalize() error {
 		}
 		// Below 1, supervisord loads a group without processes, which never
 		// runs. Another value, such as an expansion, is supervisord's to
-		// judge.
+		// evaluate: converge fails when it comes to less.
 		if n, err := strconv.Atoi(v); k == "numprocs" && err == nil && n < 1 {
 			return errors.New("settings numprocs must be 1 or more")
 		}
@@ -356,17 +356,18 @@ func (supervisorProgramImpl) Create(c *resource.Ctx, s *SupervisorProgramSpec, e
 	if err := l.guard(s.Name); err != nil {
 		return none, err
 	}
-	if _, err := l.reachable(c, s.Name); err != nil {
+	st, err := l.reachable(c, s.Name)
+	if err != nil {
 		return none, err
 	}
-	reloaded, err := l.apply(c, s)
+	reloaded, err := l.apply(c, s, st)
 	if err != nil {
 		return none, err
 	}
 	err = l.converge(c, s, reloaded)
 	if err != nil && existing == nil {
 		// A failed Create leaves nothing for the next plan to adopt.
-		if uerr := (supervisorProgramImpl{}).Delete(c, s, none); uerr != nil {
+		if uerr := l.remove(c, s.Name, false); uerr != nil {
 			err = fmt.Errorf("%w; and undoing it: %w", err, uerr)
 		}
 	}
@@ -388,17 +389,15 @@ func (supervisorProgramImpl) Update(c *resource.Ctx, s *SupervisorProgramSpec, c
 	reloaded := false
 	switch {
 	case cur.ConfigSHA256 != sha256Hex(s.render()):
-		if reloaded, err = l.apply(c, s); err != nil {
+		if reloaded, err = l.apply(c, s, st); err != nil {
 			return err
 		}
 	case len(st.Procs) == 0:
 		// A group removed by hand: load it again. A loaded one needs no
 		// reread, which another file supervisord rejects would fail.
-		out, err := l.ctl(c, "update", s.Name)
-		if err != nil {
-			return updateError(s.Name, out, err)
+		if reloaded, err = l.load(c, s.Name, st); err != nil {
+			return err
 		}
-		reloaded = loadedAnew(s.Name, out)
 	}
 	return l.converge(c, s, reloaded)
 }
@@ -470,22 +469,31 @@ func (supervisorProgramImpl) Delete(c *resource.Ctx, s *SupervisorProgramSpec, _
 	if err != nil {
 		return err
 	}
-	if !leftToAnother(c, l.program(s.Name)) {
-		if err := l.alone(s.Name); err != nil {
+	return l.remove(c, s.Name, leftToAnother(c, l.program(s.Name)))
+}
+
+// remove stops the program and unloads it, after deleting its file unless
+// keepFile is set.
+func (l supervisorLayout) remove(c *resource.Ctx, name string, keepFile bool) error {
+	if !keepFile {
+		if err := l.alone(name); err != nil {
 			return err
 		}
-		if err := l.ungrouped(s.Name); err != nil {
+		if err := l.ungrouped(name); err != nil {
 			return err
 		}
-		if err := removeFile(l.program(s.Name)); err != nil {
+		if err := removeFile(l.program(name)); err != nil {
 			return err
 		}
 	}
-	st, ok, err := l.answers(c, s.Name)
-	if err != nil || !ok || len(st.Procs) == 0 {
+	st, ok, err := l.answers(c, name)
+	switch {
+	case err != nil || !ok:
 		return err
+	case len(st.Procs) == 0:
+		return l.unloadEmpty(c, name)
 	}
-	for _, args := range [][]string{{"stop", s.Name + ":*"}, {"remove", s.Name}} {
+	for _, args := range [][]string{{"stop", name + ":*"}, {"remove", name}} {
 		if _, err := l.ctl(c, args...); err != nil {
 			return err
 		}
@@ -653,12 +661,38 @@ func (l supervisorLayout) answers(c *resource.Ctx, name string) (st groupStatus,
 	return st, err == nil && !st.Missing && !st.Down, err
 }
 
-// apply writes the program's file and has supervisord load it: update
-// rereads every file, and adds, restarts or removes this group alone.
-// reloaded is whether update added the group or loaded it anew. When
+// load has supervisord, whose status of the group is st, load the program's
+// file: update rereads every file, and adds, restarts or removes this group
+// alone. reloaded is whether update added the group or loaded it anew.
+func (l supervisorLayout) load(c *resource.Ctx, name string, st groupStatus) (reloaded bool, err error) {
+	if len(st.Procs) == 0 {
+		if err := l.unloadEmpty(c, name); err != nil {
+			return false, err
+		}
+	}
+	out, err := l.ctl(c, "update", name)
+	if err != nil {
+		return false, updateError(name, out, err)
+	}
+	return loadedAnew(name, out), nil
+}
+
+// unloadEmpty removes the program's group if supervisord loaded it with no
+// processes, as when numprocs came to 0. supervisorctl finds a group by its
+// processes, so status and update say that there is no such group; remove
+// alone knows it.
+func (l supervisorLayout) unloadEmpty(c *resource.Ctx, name string) error {
+	out, err := l.ctl(c, "remove", name)
+	if strings.TrimSpace(out) == "ERROR: no such process/group: "+name {
+		return nil
+	}
+	return err
+}
+
+// apply writes the program's file and has supervisord load it. When
 // supervisord fails, what was at the path is put back: supervisord changed
 // nothing, and must not find a file it rejects at its next start.
-func (l supervisorLayout) apply(c *resource.Ctx, s *SupervisorProgramSpec) (reloaded bool, err error) {
+func (l supervisorLayout) apply(c *resource.Ctx, s *SupervisorProgramSpec, st groupStatus) (reloaded bool, err error) {
 	path := l.program(s.Name)
 	putBack, err := heldProgram(path)
 	if err != nil {
@@ -667,11 +701,9 @@ func (l supervisorLayout) apply(c *resource.Ctx, s *SupervisorProgramSpec) (relo
 	if err := writeFile(path, s.render(), supervisorFileMeta, nil, ""); err != nil {
 		return false, err
 	}
-	out, err := l.ctl(c, "update", s.Name)
-	if err == nil {
-		return loadedAnew(s.Name, out), nil
+	if reloaded, err = l.load(c, s.Name, st); err == nil {
+		return reloaded, nil
 	}
-	err = updateError(s.Name, out, err)
 	if perr := putBack(); perr != nil {
 		err = fmt.Errorf("%w; and putting back %s: %w", err, path, perr)
 	}
@@ -720,7 +752,7 @@ func loadedAnew(name, out string) bool {
 // each, and fails on a spawn error or a missing command; it does not wait
 // for them to stay up after. The processes tend starts here, all of them
 // when the group was just loaded anew (reloaded), are marked as started in
-// this run, for Trigger.
+// this run, for Trigger. A program without processes cannot run.
 func (l supervisorLayout) converge(c *resource.Ctx, s *SupervisorProgramSpec, reloaded bool) error {
 	st, err := l.status(c, s.Name)
 	if err != nil {
@@ -732,6 +764,9 @@ func (l supervisorLayout) converge(c *resource.Ctx, s *SupervisorProgramSpec, re
 			_, err = l.ctl(c, "stop", s.Name+":*")
 		}
 		return err
+	}
+	if len(st.Procs) == 0 && !st.Down {
+		return fmt.Errorf("supervisord loaded %s with no processes: settings numprocs = %q comes to less than 1 there", s.Name, s.Settings["numprocs"])
 	}
 	for _, p := range st.Procs {
 		if reloaded || !isUp(p.State) {
