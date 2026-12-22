@@ -655,7 +655,8 @@ func withSystemSite(cfg []byte, v bool) []byte {
 	return []byte(out.String())
 }
 
-func (venvImpl) Delete(c *resource.Ctx, s *PythonVenvSpec, own state.Ownership, d venvData) error {
+func (venvImpl) Delete(c *resource.Ctx, s *PythonVenvSpec, d venvData) error {
+	own := state.Owned // TODO(ownership): remove
 	if own == state.Adopted {
 		return restoreVenv(c, s.Path, d)
 	}

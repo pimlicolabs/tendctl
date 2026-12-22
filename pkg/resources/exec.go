@@ -97,7 +97,8 @@ func (execImpl) Create(c *resource.Ctx, s *ExecSpec, existing *execObserved) (st
 
 func (execImpl) Update(c *resource.Ctx, s *ExecSpec, _ execObserved, _ struct{}) error { return nil }
 
-func (execImpl) Delete(c *resource.Ctx, s *ExecSpec, own state.Ownership, _ struct{}) error {
+func (execImpl) Delete(c *resource.Ctx, s *ExecSpec, _ struct{}) error {
+	own := state.Owned // TODO(ownership): remove
 	if own == state.Adopted || s.Irreversible {
 		return nil
 	}

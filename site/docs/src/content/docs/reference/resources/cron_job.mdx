@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 An entry in a user's crontab: a schedule and a command, under the comment line `"# tend: <name>"`.
 
-Written with the crontab command, from the cron package (Debian, Ubuntu) or cronie (Fedora, EL); jobs run while the cron or crond service runs. An existing entry with the same schedule and command is adopted, not duplicated; other entries are left alone.
+Written with the crontab command, from the cron package (Debian, Ubuntu) or cronie (Fedora, EL); jobs run while the cron or crond service runs. tend finds its entry by that comment line, so an entry that is there already is never adopted: while one with the same schedule and command exists, the plan fails, unless an import block or tend import takes it over. An import looks for the entry whose command, or whole line, is its id; without an id, for one with the same schedule and command, then for one with the same command, whose schedule it then changes. Other entries are left alone.
 
-Removing it deletes the entry, or puts back the one it adopted; a crontab left empty is removed. For a system job in `/etc/cron.d`, use a file resource.
+Removing it deletes the entry; a crontab left empty is removed. For a system job in `/etc/cron.d`, use a file resource.
 
 ## Example
 

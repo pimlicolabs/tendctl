@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // FlatpakPackageSpec is a flatpak application or runtime.
@@ -451,7 +450,7 @@ func (flatpakPackageImpl) Update(c *resource.Ctx, s *FlatpakPackageSpec, _ flatp
 // works from D, not from the ownership, which a replace that deletes first
 // computes before the old ref's removal (resource.DeleteBeforeReplace):
 // D.Origin is set when Create adopted the ref.
-func (flatpakPackageImpl) Delete(c *resource.Ctx, s *FlatpakPackageSpec, _ state.Ownership, d flatpakPackageData) error {
+func (flatpakPackageImpl) Delete(c *resource.Ctx, s *FlatpakPackageSpec, d flatpakPackageData) error {
 	in, ok, err := flatpakInstallation(c, s.User)
 	if err != nil || !ok {
 		return err

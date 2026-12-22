@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestSELinuxBooleanNormalize(t *testing.T) {
@@ -214,11 +213,11 @@ func TestSELinuxBooleanReadCreateDelete(t *testing.T) {
 			t.Fatal(err)
 		}
 		// The fake's list still says (on, off): Delete has nothing to do.
-		if err := impl.Delete(c, spec, state.Adopted, d); err != nil {
+		if err := impl.Delete(c, spec, d); err != nil {
 			t.Fatal(err)
 		}
 		// From the store's (off, off), restoring (on, off) sets the live value.
-		if err := impl.Delete(c, &SELinuxBooleanSpec{Name: "httpd_can_network_connect"}, state.Owned, d); err != nil {
+		if err := impl.Delete(c, &SELinuxBooleanSpec{Name: "httpd_can_network_connect"}, d); err != nil {
 			t.Fatal(err)
 		}
 		want := []string{"-P tend_test on", "tend_test off", "httpd_can_network_connect on"}
@@ -229,11 +228,11 @@ func TestSELinuxBooleanReadCreateDelete(t *testing.T) {
 
 	t.Run("removal after tend own, or once its module is gone", func(t *testing.T) {
 		log := fakeSELinux(t, list, false)
-		if err := impl.Delete(c, spec, state.Owned, selinuxBooleanData{}); err != nil {
+		if err := impl.Delete(c, spec, selinuxBooleanData{}); err != nil {
 			t.Fatal(err)
 		}
 		d := selinuxBooleanData{Original: &selinuxBooleanObserved{}}
-		if err := impl.Delete(c, &SELinuxBooleanSpec{Name: "tend_gone"}, state.Owned, d); err != nil {
+		if err := impl.Delete(c, &SELinuxBooleanSpec{Name: "tend_gone"}, d); err != nil {
 			t.Fatal(err)
 		}
 		if got := setseboolRuns(t, log); got != nil {
@@ -266,14 +265,14 @@ func TestSELinuxBooleanReadCreateDelete(t *testing.T) {
 		// does not have has nothing to restore.
 		fakeBooleanFile(t, "tend_test", "0 0")
 		original := selinuxBooleanData{Original: &selinuxBooleanObserved{Value: true}}
-		if err := impl.Delete(c, spec, state.Adopted, original); err != nil {
+		if err := impl.Delete(c, spec, original); err != nil {
 			t.Fatalf("Delete: %v", err)
 		}
-		if err := impl.Delete(c, &SELinuxBooleanSpec{Name: "tend_gone"}, state.Owned, original); err != nil {
+		if err := impl.Delete(c, &SELinuxBooleanSpec{Name: "tend_gone"}, original); err != nil {
 			t.Fatalf("Delete of an undefined boolean: %v", err)
 		}
 		// After tend own, nothing is restored.
-		if err := impl.Delete(c, spec, state.Owned, selinuxBooleanData{}); err != nil {
+		if err := impl.Delete(c, spec, selinuxBooleanData{}); err != nil {
 			t.Fatalf("Delete after tend own: %v", err)
 		}
 		if got, want := setseboolRuns(t, log), []string{"-P tend_test off", "tend_test on"}; !reflect.DeepEqual(got, want) {
@@ -327,10 +326,10 @@ func TestSELinuxBooleanReadCreateDelete(t *testing.T) {
 		// Removal restores the stored value, which the boolean gets when
 		// SELinux runs again; there is no live value to set.
 		original := selinuxBooleanData{Original: &selinuxBooleanObserved{Value: true}}
-		if err := impl.Delete(c, spec, state.Adopted, original); err != nil {
+		if err := impl.Delete(c, spec, original); err != nil {
 			t.Fatalf("Delete: %v", err)
 		}
-		if err := impl.Delete(c, &SELinuxBooleanSpec{Name: "tend_gone"}, state.Adopted, original); err != nil {
+		if err := impl.Delete(c, &SELinuxBooleanSpec{Name: "tend_gone"}, original); err != nil {
 			t.Fatalf("Delete of an unlisted boolean: %v", err)
 		}
 		if got, want := setseboolRuns(t, log), []string{"-P tend_test off"}; !reflect.DeepEqual(got, want) {
@@ -341,7 +340,7 @@ func TestSELinuxBooleanReadCreateDelete(t *testing.T) {
 	t.Run("SELinux disabled and semanage missing", func(t *testing.T) {
 		log := fakeSELinux(t, "", true)
 		selinuxFSAt(t, filepath.Join(t.TempDir(), "missing"))
-		if err := impl.Delete(c, spec, state.Adopted, selinuxBooleanData{Original: &selinuxBooleanObserved{Value: true, Persistent: true}}); err != nil {
+		if err := impl.Delete(c, spec, selinuxBooleanData{Original: &selinuxBooleanObserved{Value: true, Persistent: true}}); err != nil {
 			t.Fatalf("Delete: %v", err)
 		}
 		if got, want := setseboolRuns(t, log), []string{"-P tend_test on"}; !reflect.DeepEqual(got, want) {

@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // HostnameSpec is the host's name.
@@ -367,7 +366,7 @@ func askHostnamed(c *resource.Ctx, want string, done func(hostnameObserved) bool
 // Delete puts back the names the host had, whatever the ownership. Without
 // undo data (tend own cleared it), the names stay: a host is never left
 // without one.
-func (hostnameImpl) Delete(c *resource.Ctx, s *HostnameSpec, _ state.Ownership, d hostnameData) error {
+func (hostnameImpl) Delete(c *resource.Ctx, s *HostnameSpec, d hostnameData) error {
 	if d.Name == "" {
 		return nil
 	}

@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // These run as any user, in a temporary directory: nodump and noatime need
@@ -112,105 +111,16 @@ func TestFileAttributesLifecycle(t *testing.T) {
 	}
 
 	s.Attributes = []string{"noatime"}
-	if err := impl.Delete(c, s, state.Owned, d); err != nil {
+	if err := impl.Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Fatalf("not deleted: %v", err)
 	}
 	// Again: nothing there is no error.
-	if err := impl.Delete(c, s, state.Owned, d); err != nil {
+	if err := impl.Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func TestFileAttributesAdoptedAreRestored(t *testing.T) {
-	dir := t.TempDir()
-	needFlags(t, dir)
-	c := attrCtx(t)
-	impl := fileImpl{}
-	adopt := func(name string, attrs []string) (*FileSpec, fileData) {
-		t.Helper()
-		path := filepath.Join(dir, name)
-		write(t, path, "original", 0o604)
-		if err := setAttributes(path, []string{"noatime"}); err != nil {
-			t.Fatal(err)
-		}
-		s := mySpec(t, path, "managed", "0640", attrs)
-		existing, ok, err := impl.Read(c, s)
-		if err != nil || !ok {
-			t.Fatal(ok, err)
-		}
-		d, err := impl.Create(c, s, &existing)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(d.Attributes, []string{"noatime"}) {
-			t.Fatalf("recorded %v", d.Attributes)
-		}
-		converged(t, File, c, s)
-		return s, d
-	}
-	restored := func(s *FileSpec, attrs ...string) {
-		t.Helper()
-		fi, err := os.Stat(s.Path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if read(t, s.Path) != "original" || fi.Mode().Perm() != 0o604 {
-			t.Fatalf("not restored: %q %o", read(t, s.Path), fi.Mode().Perm())
-		}
-		if got := attrsOf(t, s.Path); !reflect.DeepEqual(got, attrs) && !(len(got) == 0 && len(attrs) == 0) {
-			t.Fatalf("flags %v, want %v", got, attrs)
-		}
-	}
-
-	// Managed: the content, mode and flags come back.
-	s, d := adopt("managed", []string{"nodump"})
-	if got := attrsOf(t, s.Path); !reflect.DeepEqual(got, []string{"nodump"}) {
-		t.Fatalf("adopted: %v", got)
-	}
-	if err := impl.Delete(c, s, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	restored(s, "noatime")
-	if _, err := os.Stat(d.Backup); !os.IsNotExist(err) {
-		t.Fatalf("backup left: %v", err)
-	}
-
-	// Managed, with the content and mode put back by hand: only the flags
-	// differ, and only they are restored.
-	s, d = adopt("flags-only", []string{"nodump"})
-	write(t, s.Path, "original", 0o604)
-	ino, _ := inode(t, s.Path)
-	if err := impl.Delete(c, s, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	restored(s, "noatime")
-	if again, _ := inode(t, s.Path); again != ino {
-		t.Fatal("the file was rewritten")
-	}
-
-	// Unmanaged: the flags are left as they are now.
-	s, d = adopt("unmanaged", nil)
-	if err := setAttributes(s.Path, []string{"nodump"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := impl.Delete(c, s, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	restored(s, "nodump")
-
-	// Started managing after the adoption: the flags found then come back.
-	s, d = adopt("later", nil)
-	s.Attributes = []string{"nodump"}
-	if err := setAttributes(s.Path, s.Attributes); err != nil {
-		t.Fatal(err)
-	}
-	if err := impl.Delete(c, s, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	restored(s, "noatime")
 }
 
 func TestFileAttributesFailedCreateLeavesNothing(t *testing.T) {
@@ -256,7 +166,7 @@ func TestDirectoryAttributesLifecycle(t *testing.T) {
 	}
 	converged(t, Directory, c, s)
 	write(t, filepath.Join(path, "inside"), "x", 0o644)
-	if err := impl.Delete(c, s, state.Owned, d); err != nil {
+	if err := impl.Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
@@ -283,7 +193,7 @@ func TestDirectoryAttributesLifecycle(t *testing.T) {
 		t.Fatalf("recorded %v", d.Attributes)
 	}
 	converged(t, Directory, c, s)
-	if err := impl.Delete(c, s, state.Adopted, d); err != nil {
+	if err := impl.Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(path)
@@ -291,7 +201,7 @@ func TestDirectoryAttributesLifecycle(t *testing.T) {
 		t.Fatalf("not restored: %v %v", fi.Mode(), attrsOf(t, path))
 	}
 	// Nothing differs: nothing runs.
-	if err := impl.Delete(c, s, state.Adopted, d); err != nil {
+	if err := impl.Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 }

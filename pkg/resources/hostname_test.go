@@ -328,8 +328,8 @@ func TestHostnameCreate(t *testing.T) {
 		dir := hostnameAt(t, "web1", "web1\n")
 		sc, hc := fakeHostnamed(t, dir, "exit 1\n")
 		d, own, err := Hostname.Create(c, &HostnameSpec{Name: "web1"})
-		if err != nil || own != state.Adopted || string(d) != `{"name":"web1","static":"web1"}` {
-			t.Fatalf("%s, %s, %v", d, own, err)
+		if err != nil || !own || string(d) != `{"name":"web1","static":"web1"}` {
+			t.Fatalf("%v, %v, %v", d, own, err)
 		}
 		if ran(t, sc) != nil || ran(t, hc) != nil {
 			t.Fatalf("ran systemctl %q, hostnamectl %q", ran(t, sc), ran(t, hc))
@@ -342,8 +342,8 @@ func TestHostnameCreate(t *testing.T) {
 		dir := hostnameAt(t, "localhost", "-")
 		sc, hc := fakeHostnamed(t, dir, hostnamed())
 		d, own, err := Hostname.Create(c, &HostnameSpec{Name: "web1"})
-		if err != nil || own != state.Adopted || string(d) != `{"name":"localhost"}` {
-			t.Fatalf("%s, %s, %v", d, own, err)
+		if err != nil || !own || string(d) != `{"name":"localhost"}` {
+			t.Fatalf("%v, %v, %v", d, own, err)
 		}
 		if got := ran(t, sc); got != nil {
 			t.Errorf("systemctl %q", got)

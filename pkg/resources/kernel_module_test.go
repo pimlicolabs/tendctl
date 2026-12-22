@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestKernelModuleNormalize(t *testing.T) {
@@ -647,7 +646,7 @@ func TestKernelModuleInitramfs(t *testing.T) {
 	moduleFileIs(t, moduleOptionsPath("raid0"), moduleBlockContent("raid0"))
 
 	// The image did not change: its content is kept in the data directory.
-	if err := (kernelModuleImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (kernelModuleImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	want = []string{"modprobe raid0", "update-initramfs -u -k 6.8.0-a"}
@@ -667,7 +666,7 @@ func TestKernelModuleInitramfs(t *testing.T) {
 
 	// A build writes another image: it is listed again.
 	writeModuleFile(t, image, "image of 6.8.0-a, built again")
-	if err := (kernelModuleImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (kernelModuleImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	want = []string{"lsinitramfs " + image, "modprobe raid0", "update-initramfs -u -k 6.8.0-a"}

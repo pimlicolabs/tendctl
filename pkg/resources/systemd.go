@@ -244,7 +244,8 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec) error {
 	return err
 }
 
-func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, own state.Ownership, d unitData) error {
+func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error {
+	own := state.Owned // TODO(ownership): remove
 	if own == state.Owned {
 		s.systemctl(c, "disable", "--now", s.Name)
 		if s.UnitFile == "" {

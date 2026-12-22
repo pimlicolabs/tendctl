@@ -138,7 +138,8 @@ func (groupImpl) Update(c *resource.Ctx, s *GroupSpec, _ groupObserved, _ groupD
 	return groupmod(c, s.Name, *s.GID)
 }
 
-func (groupImpl) Delete(c *resource.Ctx, s *GroupSpec, own state.Ownership, d groupData) error {
+func (groupImpl) Delete(c *resource.Ctx, s *GroupSpec, d groupData) error {
+	own := state.Owned // TODO(ownership): remove
 	if own == state.Adopted {
 		return restoreGroup(c, s, d)
 	}

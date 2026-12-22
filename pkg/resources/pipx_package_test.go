@@ -15,7 +15,6 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestPipxPackageSpecNormalize(t *testing.T) {
@@ -1205,13 +1204,13 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	converged(tool)
 
 	// Removing it uninstalls it.
-	if err := (pipxImpl{}).Delete(c, tool, state.Owned, pipxData{}); err != nil {
+	if err := (pipxImpl{}).Delete(c, tool, pipxData{}); err != nil {
 		t.Fatal(err)
 	}
 	runs("uninstall tool")
 	gone("tool")
 	// Again: nothing to do.
-	if err := (pipxImpl{}).Delete(c, tool, state.Owned, pipxData{}); err != nil {
+	if err := (pipxImpl{}).Delete(c, tool, pipxData{}); err != nil {
 		t.Fatal(err)
 	}
 	runs()
@@ -1226,7 +1225,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	}
 	runs("install tool", "inject tool toml")
 	converged(dep)
-	if err := (pipxImpl{}).Delete(c, dep, state.Owned, pipxData{}); err != nil {
+	if err := (pipxImpl{}).Delete(c, dep, pipxData{}); err != nil {
 		t.Fatal(err)
 	}
 	runs("uninstall tool")
@@ -1281,7 +1280,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 		t.Fatalf("adopt = %+v, %v", d, err)
 	}
 	runs()
-	if err := (pipxImpl{}).Delete(c, orig, state.Adopted, d); err != nil {
+	if err := (pipxImpl{}).Delete(c, orig, d); err != nil {
 		t.Fatal(err)
 	}
 	runs()
@@ -1309,7 +1308,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	}
 	runs(onPy + "tool==2.0")
 	converged(changed)
-	if err := (pipxImpl{}).Delete(c, changed, state.Adopted, d); err != nil {
+	if err := (pipxImpl{}).Delete(c, changed, d); err != nil {
 		t.Fatal(err)
 	}
 	runs(onPy+"tool==1.0", "inject tool six", "held six==1.0")
@@ -1322,14 +1321,14 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	}
 	runs(onPy + "tool==2.0")
 	ctlFile("fail", "")
-	if err := (pipxImpl{}).Delete(c, changed, state.Adopted, d); err == nil || !strings.HasPrefix(err.Error(), "cannot restore tool: ") ||
+	if err := (pipxImpl{}).Delete(c, changed, d); err == nil || !strings.HasPrefix(err.Error(), "cannot restore tool: ") ||
 		!strings.Contains(err.Error(), "Error installing tool==1.0.") || !strings.HasSuffix(err.Error(), `; set lifecycle { on_remove = "forget" } to remove the resource without restoring it`) {
 		t.Fatalf("failed restore: %v", err)
 	}
 	runs(onPy + "tool==1.0")
 	converged(changed)
 	os.Remove(filepath.Join(ctl, "fail"))
-	if err := (pipxImpl{}).Delete(c, changed, state.Adopted, d); err != nil {
+	if err := (pipxImpl{}).Delete(c, changed, d); err != nil {
 		t.Fatal(err)
 	}
 	runs(onPy+"tool==1.0", "inject tool six", "held six==1.0")
@@ -1338,7 +1337,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 		t.Fatal("the copy of pipx's record is left")
 	}
 	// Restored already: nothing to do.
-	if err := (pipxImpl{}).Delete(c, changed, state.Adopted, d); err != nil {
+	if err := (pipxImpl{}).Delete(c, changed, d); err != nil {
 		t.Fatal(err)
 	}
 	runs()
@@ -1353,11 +1352,11 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	byHand("inject", "tool", "six")
 	unpinned := spec(PipxPackageSpec{Name: "tool", Inject: []string{"six"}})
 	const record = `{"main_package": {"package": "tool", "package_or_url": "tool==0.5", "package_version": "0.5", "apps": ["tool"]}, "injected_packages": {%s}}`
-	if err := (pipxImpl{}).Delete(c, unpinned, state.Adopted, original(fmt.Sprintf(record, `"six": {"package_or_url": "six==0.9"}`))); err != nil {
+	if err := (pipxImpl{}).Delete(c, unpinned, original(fmt.Sprintf(record, `"six": {"package_or_url": "six==0.9"}`))); err != nil {
 		t.Fatal(err)
 	}
 	runs()
-	if err := (pipxImpl{}).Delete(c, unpinned, state.Adopted, original(fmt.Sprintf(record, ``))); err != nil {
+	if err := (pipxImpl{}).Delete(c, unpinned, original(fmt.Sprintf(record, ``))); err != nil {
 		t.Fatal(err)
 	}
 	runs(onPy+"tool", "held tool==1.0")
@@ -1377,7 +1376,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	}
 	runs(onPy+"--include-deps tool==0.5", "inject tool six==0.9")
 	converged(keeps)
-	if err := (pipxImpl{}).Delete(c, keeps, state.Adopted, d); err != nil {
+	if err := (pipxImpl{}).Delete(c, keeps, d); err != nil {
 		t.Fatal(err)
 	}
 	runs(onPy+"tool==0.5", "inject tool six==0.9")
@@ -1386,11 +1385,11 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	}
 	unpinned = spec(PipxPackageSpec{Name: "tool"})
 	// Nothing recorded at adoption: nothing to restore.
-	if err := (pipxImpl{}).Delete(c, unpinned, state.Adopted, pipxData{}); err != nil {
+	if err := (pipxImpl{}).Delete(c, unpinned, pipxData{}); err != nil {
 		t.Fatal(err)
 	}
 	runs()
-	if err := (pipxImpl{}).Delete(c, unpinned, state.Owned, pipxData{}); err != nil {
+	if err := (pipxImpl{}).Delete(c, unpinned, pipxData{}); err != nil {
 		t.Fatal(err)
 	}
 	runs("uninstall tool")
@@ -1412,7 +1411,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	if js, _ := json.Marshal(d); strings.Contains(string(js), "s3cret") || recorded(d) != secret {
 		t.Fatalf("undo data %s, backup %q", js, recorded(d))
 	}
-	if err := (pipxImpl{}).Delete(c, clean, state.Adopted, d); err != nil {
+	if err := (pipxImpl{}).Delete(c, clean, d); err != nil {
 		t.Fatal(err)
 	}
 	runs(onPy + secret)
@@ -1428,11 +1427,11 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	if _, err := create(spec(PipxPackageSpec{Name: "other"})); err == nil || err.Error() != "pipx is not installed: install it first, with an apt_package or dnf_package in depends_on" {
 		t.Fatalf("no pipx: %v", err)
 	}
-	if err := (pipxImpl{}).Delete(c, unpinned, state.Owned, pipxData{}); err == nil ||
+	if err := (pipxImpl{}).Delete(c, unpinned, pipxData{}); err == nil ||
 		err.Error() != `pipx is needed to remove pipx_package "tool (user `+me+`)": remove it before pipx (depends_on), or set lifecycle { on_remove = "forget" }` {
 		t.Fatalf("removal without pipx: %v", err)
 	}
-	if err := (pipxImpl{}).Delete(c, spec(PipxPackageSpec{Name: "other"}), state.Owned, pipxData{}); err != nil {
+	if err := (pipxImpl{}).Delete(c, spec(PipxPackageSpec{Name: "other"}), pipxData{}); err != nil {
 		t.Fatal(err)
 	}
 }

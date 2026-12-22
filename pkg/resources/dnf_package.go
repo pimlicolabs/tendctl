@@ -216,7 +216,8 @@ func (dnfImpl) Update(c *resource.Ctx, s *DnfPackageSpec, current dnfObserved, d
 	return dnfInstall(c, s, nil)
 }
 
-func (dnfImpl) Delete(c *resource.Ctx, s *DnfPackageSpec, own state.Ownership, d dnfData) error {
+func (dnfImpl) Delete(c *resource.Ctx, s *DnfPackageSpec, d dnfData) error {
+	own := state.Owned // TODO(ownership): remove
 	_, ok, err := rpmInstalled(c, s.Name)
 	if err != nil {
 		return err

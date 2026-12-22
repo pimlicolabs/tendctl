@@ -19,7 +19,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 const (
@@ -428,7 +427,7 @@ func (s *KnownHostSpec) converge(c *resource.Ctx) (knownHostData, error) {
 // wrong. The file and ~/.ssh go when they are left empty and tend created
 // them, as the undo data or their mark says, unless a resource that stays
 // in the config keeps them (staying), such as the one replacing this one.
-func (knownHostImpl) Delete(c *resource.Ctx, s *KnownHostSpec, _ state.Ownership, d knownHostData) error {
+func (knownHostImpl) Delete(c *resource.Ctx, s *KnownHostSpec, d knownHostData) error {
 	rule := s.rule()
 	emptied := false
 	restore := func(drop bool) func(old []byte) ([]byte, error) {

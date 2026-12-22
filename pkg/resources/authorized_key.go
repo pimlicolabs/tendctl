@@ -18,7 +18,6 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // AuthorizedKeySpec is a public key in a user's ~/.ssh/authorized_keys.
@@ -642,7 +641,7 @@ func convergeKeyIn(r *os.Root, a account, s *AuthorizedKeySpec) ([]origLine, err
 // alone, whatever the ownership: the line is part of a file others own.
 // The file, then ~/.ssh, go when tend created them, removal leaves them
 // empty and no resource staying in the config keeps them.
-func (authorizedKeyImpl) Delete(c *resource.Ctx, s *AuthorizedKeySpec, _ state.Ownership, d authorizedKeyData) error {
+func (authorizedKeyImpl) Delete(c *resource.Ctx, s *AuthorizedKeySpec, d authorizedKeyData) error {
 	r, ok, err := openKeysHome(c, s.User)
 	if err != nil || !ok {
 		return err

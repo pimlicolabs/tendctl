@@ -104,7 +104,8 @@ func setGitConfig(c *resource.Ctx, user, key string, values []string) error {
 	return nil
 }
 
-func (gitConfigImpl) Delete(c *resource.Ctx, s *GitConfigSpec, own state.Ownership, d gitConfigData) error {
+func (gitConfigImpl) Delete(c *resource.Ctx, s *GitConfigSpec, d gitConfigData) error {
+	own := state.Owned // TODO(ownership): remove
 	if own == state.Adopted {
 		return setGitConfig(c, s.User, s.Key, d.Original)
 	}
@@ -226,7 +227,8 @@ func updateRepo(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved) error {
 	return err
 }
 
-func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, own state.Ownership, _ gitRepoData) error {
+func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, _ gitRepoData) error {
+	own := state.Owned // TODO(ownership): remove
 	if own == state.Adopted {
 		return nil
 	}
@@ -555,7 +557,8 @@ func convergeBareRepo(c *resource.Ctx, s *GitBareRepoSpec, cur gitBareRepoObserv
 	return ownTreeExcept(c, s.Path, a.UID, a.GID, keep)
 }
 
-func (gitBareRepoImpl) Delete(c *resource.Ctx, s *GitBareRepoSpec, own state.Ownership, d gitBareRepoData) error {
+func (gitBareRepoImpl) Delete(c *resource.Ctx, s *GitBareRepoSpec, d gitBareRepoData) error {
+	own := state.Owned // TODO(ownership): remove
 	if deletesRepo(own, d) {
 		return removeTree(s.Path)
 	}

@@ -12,8 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestFirewallPortNormalize(t *testing.T) {
@@ -144,7 +142,7 @@ func TestToolNeededToRemove(t *testing.T) {
 func TestPortDeleteKeepsWhatExisted(t *testing.T) {
 	// Nothing on the host is read or run: this host may have no firewall.
 	s := FirewallPortSpec{Port: "22", Protocol: "tcp"}
-	if err := (firewallPortImpl{}).Delete(nil, &s, state.Owned, portData{Existed: true}); err != nil {
+	if err := (firewallPortImpl{}).Delete(nil, &s, portData{Existed: true}); err != nil {
 		t.Fatal(err)
 	}
 }

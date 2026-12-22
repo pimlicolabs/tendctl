@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestGoPackageSpecNormalize(t *testing.T) {
@@ -645,7 +644,7 @@ func TestGoPackageInstallAndRemove(t *testing.T) {
 	}
 
 	// Removed: deleted, ~/.local/bin stays.
-	if err := g.Delete(c, s, state.Owned, d); err != nil {
+	if err := g.Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(prog); !os.IsNotExist(err) {
@@ -655,12 +654,12 @@ func TestGoPackageInstallAndRemove(t *testing.T) {
 		t.Errorf("~/.local/bin: %v", err)
 	}
 	// Again, and over another program: nothing, logged.
-	if err := g.Delete(c, s, state.Owned, d); err != nil {
+	if err := g.Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, prog, "#!/bin/sh\n", 0o755)
 	logs = nil
-	if err := g.Delete(c, s, state.Owned, d); err != nil {
+	if err := g.Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(prog); string(b) != "#!/bin/sh\n" || len(logs) != 1 || logs[0] != "kept "+prog+": it holds (not a Go program), not "+pkg {
@@ -682,7 +681,7 @@ func TestGoPackageInstallAndRemove(t *testing.T) {
 		t.Errorf("backup: %q", b)
 	}
 	os.RemoveAll(filepath.Dir(prog)) // ~/.local/bin is made again
-	if err := g.Delete(c, s, state.Adopted, d); err != nil {
+	if err := g.Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	goCheckFile(t, prog, "#!/bin/sh\necho mine\n", 0o700)
@@ -692,7 +691,7 @@ func TestGoPackageInstallAndRemove(t *testing.T) {
 	if _, err := os.Lstat(d.Backup); !os.IsNotExist(err) {
 		t.Errorf("backup left: %v", err)
 	}
-	if err := g.Delete(c, s, state.Adopted, d); err != nil {
+	if err := g.Delete(c, s, d); err != nil {
 		t.Errorf("again: %v", err)
 	}
 
@@ -751,7 +750,7 @@ func TestGoPackageInstallAndRemove(t *testing.T) {
 	backup := filepath.Join(c.BackupDir, "b")
 	mustWrite(t, backup, "x", 0o600)
 	os.RemoveAll(home)
-	if err := g.Delete(c, s, state.Adopted, goPackageData{Backup: backup}); err != nil {
+	if err := g.Delete(c, s, goPackageData{Backup: backup}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(backup); !os.IsNotExist(err) {

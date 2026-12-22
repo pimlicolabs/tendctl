@@ -654,7 +654,8 @@ func parseRequiredBy(out string) (by []string, known bool) {
 	return by, known
 }
 
-func (pipImpl) Delete(c *resource.Ctx, s *PipPackageSpec, own state.Ownership, d pipData) error {
+func (pipImpl) Delete(c *resource.Ctx, s *PipPackageSpec, d pipData) error {
+	own := state.Owned // TODO(ownership): remove
 	if own == state.Adopted && (s.Version == "" || d.Version == "") {
 		return nil // nothing to put back
 	}

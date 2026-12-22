@@ -16,14 +16,15 @@ import (
 type Target interface {
 	// Facts gathers the host's facts, which configs evaluate against.
 	Facts(ctx context.Context) (facts.Facts, error)
-	// Plan returns what an apply would do. It changes nothing.
+	// Plan returns what an apply would do. It changes nothing. A plan with
+	// Problems cannot be applied.
 	Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error)
 	// Apply executes the plan for g. When approved is not nil, the host
 	// must still produce that plan, or nothing is changed and the error is
 	// engine.ErrPlanChanged.
 	Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan, onEvent func(engine.Event)) (*engine.Plan, error)
-	// Own marks adopted resources as owned; see engine.Engine.Own.
-	Own(ctx context.Context, addrs []string) ([]string, error)
+	// Import makes what is on the host tend's own; see engine.Engine.Import.
+	Import(ctx context.Context, g *graph.Graph, imp graph.Import) ([]engine.Imported, error)
 	Close() error
 }
 
@@ -51,8 +52,8 @@ func (l *Local) Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan
 	return l.engine(onEvent).Apply(ctx, g, approved)
 }
 
-func (l *Local) Own(ctx context.Context, addrs []string) ([]string, error) {
-	return l.engine(nil).Own(ctx, addrs)
+func (l *Local) Import(ctx context.Context, g *graph.Graph, imp graph.Import) ([]engine.Imported, error) {
+	return l.engine(nil).Import(ctx, g, imp)
 }
 
 func (l *Local) Close() error { return nil }

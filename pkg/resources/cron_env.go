@@ -9,7 +9,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // CronEnvSpec is a variable in a user's crontab.
@@ -173,8 +172,8 @@ func convergeVar(lines []string, s *CronEnvSpec) (out []string, d cronEnvData, e
 
 // Delete puts back the line Create found, from the undo data alone,
 // whatever the ownership, or deletes the variable's line.
-func (cronEnvImpl) Delete(c *resource.Ctx, s *CronEnvSpec, _ state.Ownership, d cronEnvData) error {
-	lines, ok, err := crontabToRestore(c, s.User, fmt.Sprintf("cron_env %q", cronEnvImpl{}.ID(s)))
+func (cronEnvImpl) Delete(c *resource.Ctx, s *CronEnvSpec, d cronEnvData) error {
+	lines, ok, err := crontabToDeleteFrom(c, s.User, fmt.Sprintf("cron_env %q", cronEnvImpl{}.ID(s)))
 	if err != nil || !ok {
 		return err
 	}

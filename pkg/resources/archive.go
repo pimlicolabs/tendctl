@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // ArchiveSpec is an archive extracted into a directory.
@@ -190,7 +189,7 @@ func (archiveImpl) Update(c *resource.Ctx, s *ArchiveSpec, _ archiveObserved, d 
 // such as another archive's webapps/ROOT: the engine records the archive
 // owned, and deleting the directory would delete that resource's entries.
 // tend own drops the undo data, so removal then deletes.
-func (archiveImpl) Delete(c *resource.Ctx, s *ArchiveSpec, _ state.Ownership, d archiveData) error {
+func (archiveImpl) Delete(c *resource.Ctx, s *ArchiveSpec, d archiveData) error {
 	if d.Backup != "" {
 		return restoreArchive(c, s, d)
 	}

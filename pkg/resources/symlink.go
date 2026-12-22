@@ -107,7 +107,8 @@ func link(path, target string) error {
 	return nil
 }
 
-func (linkImpl) Delete(c *resource.Ctx, s *SymlinkSpec, own state.Ownership, d linkData) error {
+func (linkImpl) Delete(c *resource.Ctx, s *SymlinkSpec, d linkData) error {
+	own := state.Owned // TODO(ownership): remove
 	switch {
 	case own == state.Adopted && d.Backup != "":
 		return restoreBackup(d.Backup, s.Path)

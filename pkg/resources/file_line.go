@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // FileLineSpec is one line in a text file.
@@ -248,7 +247,7 @@ func (fileLineImpl) Update(c *resource.Ctx, s *FileLineSpec, _ fileLineObserved,
 // Delete puts back what Create replaced or deleted, from the undo data
 // alone: the line is part of a file others own, and after a delete-first
 // replace the ownership can be wrong.
-func (fileLineImpl) Delete(c *resource.Ctx, s *FileLineSpec, _ state.Ownership, d fileLineData) error {
+func (fileLineImpl) Delete(c *resource.Ctx, s *FileLineSpec, d fileLineData) error {
 	if _, err := os.Stat(s.Path); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

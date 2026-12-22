@@ -521,7 +521,7 @@ func TestAptPackageCommands(t *testing.T) {
 		return func(c *resource.Ctx) error { return impl.Update(c, s, current, d) }
 	}
 	remove := func(s *AptPackageSpec, own state.Ownership) func(c *resource.Ctx) error {
-		return func(c *resource.Ctx) error { return impl.Delete(c, s, own, d) }
+		return func(c *resource.Ctx) error { return impl.Delete(c, s, d) }
 	}
 	wantData := func(t *testing.T, want aptData) {
 		t.Helper()

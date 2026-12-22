@@ -12,7 +12,6 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func decodePort(raw string) (*SELinuxPortSpec, error) {
@@ -311,7 +310,7 @@ func TestSELinuxPortReadCreateDelete(t *testing.T) {
 	t.Run("removal puts back the local record", func(t *testing.T) {
 		_, args := fakeSemanagePorts(t, local, policy+local)
 		c, _ := ctx()
-		if err := impl.Delete(c, spec, state.Owned, selinuxPortData{Local: "http_cache_port_t"}); err != nil {
+		if err := impl.Delete(c, spec, selinuxPortData{Local: "http_cache_port_t"}); err != nil {
 			t.Fatal(err)
 		}
 		if got := readLines(t, args); !reflect.DeepEqual(got, []string{
@@ -325,7 +324,7 @@ func TestSELinuxPortReadCreateDelete(t *testing.T) {
 	t.Run("removal adds back a local record that went", func(t *testing.T) {
 		_, args := fakeSemanagePorts(t, "", "")
 		c, _ := ctx()
-		if err := impl.Delete(c, spec, state.Adopted, selinuxPortData{Local: "http_cache_port_t"}); err != nil {
+		if err := impl.Delete(c, spec, selinuxPortData{Local: "http_cache_port_t"}); err != nil {
 			t.Fatal(err)
 		}
 		if got := readLines(t, args); !reflect.DeepEqual(got, []string{
@@ -340,7 +339,7 @@ func TestSELinuxPortReadCreateDelete(t *testing.T) {
 	t.Run("removal deletes tend's record, whatever the ownership", func(t *testing.T) {
 		_, args := fakeSemanagePorts(t, local, policy+local)
 		c, _ := ctx()
-		if err := impl.Delete(c, spec, state.Adopted, selinuxPortData{}); err != nil {
+		if err := impl.Delete(c, spec, selinuxPortData{}); err != nil {
 			t.Fatal(err)
 		}
 		if got := readLines(t, args); !reflect.DeepEqual(got, []string{
@@ -385,7 +384,7 @@ func TestSELinuxPortReadCreateDelete(t *testing.T) {
 		if _, err := impl.Create(c, spec, nil); !errors.Is(err, errSemanageMissing) {
 			t.Fatalf("create: %v", err)
 		}
-		err := impl.Delete(c, spec, state.Owned, selinuxPortData{})
+		err := impl.Delete(c, spec, selinuxPortData{})
 		if want := `semanage is needed to remove selinux_port "8080/tcp": remove it before policycoreutils-python-utils (depends_on), or set lifecycle { on_remove = "forget" }`; err == nil || err.Error() != want {
 			t.Fatalf("delete: %v", err)
 		}
@@ -398,7 +397,7 @@ func TestSELinuxPortReadCreateDelete(t *testing.T) {
 		if _, _, err := impl.Read(c, spec); err == nil || err.Error() != want {
 			t.Fatalf("read: %v", err)
 		}
-		if err := impl.Delete(c, spec, state.Owned, selinuxPortData{}); err == nil || err.Error() != want {
+		if err := impl.Delete(c, spec, selinuxPortData{}); err == nil || err.Error() != want {
 			t.Fatalf("delete: %v", err)
 		}
 	})

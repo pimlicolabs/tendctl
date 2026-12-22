@@ -232,7 +232,8 @@ func (goPackageImpl) Trigger(c *resource.Ctx, s *GoPackageSpec) error {
 
 // Delete removes a program tend installed, if it still holds the package,
 // and puts back an adopted file from its backup. It needs no go.
-func (goPackageImpl) Delete(c *resource.Ctx, s *GoPackageSpec, own state.Ownership, d goPackageData) error {
+func (goPackageImpl) Delete(c *resource.Ctx, s *GoPackageSpec, d goPackageData) error {
+	own := state.Owned // TODO(ownership): remove
 	adopted := own == state.Adopted && d.Backup != ""
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil {

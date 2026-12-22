@@ -124,7 +124,8 @@ func (downloadImpl) Update(c *resource.Ctx, s *DownloadSpec, cur downloadObserve
 	return applyMeta(s.Path, s.meta())
 }
 
-func (downloadImpl) Delete(c *resource.Ctx, s *DownloadSpec, own state.Ownership, d downloadData) error {
+func (downloadImpl) Delete(c *resource.Ctx, s *DownloadSpec, d downloadData) error {
+	own := state.Owned // TODO(ownership): remove
 	if own == state.Adopted && d.Backup != "" {
 		return restoreBackup(d.Backup, s.Path)
 	}

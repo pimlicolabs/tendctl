@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func decodeFileReplace(t *testing.T, raw string) (*FileReplaceSpec, error) {
@@ -492,7 +491,7 @@ func TestFileReplaceCreateUpdateDelete(t *testing.T) {
 
 	// Removal puts back what Create replaced, not what Update did, and
 	// keeps the rest.
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (fileReplaceImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	content("Port 22\n#PermitRootLogin prohibit-password\nUsePAM yes\nPermitRootLogin no\n")
@@ -500,7 +499,7 @@ func TestFileReplaceCreateUpdateDelete(t *testing.T) {
 		t.Fatalf("backup left: %v", err)
 	}
 	// Again: the backup is gone, nothing happens.
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (fileReplaceImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	content("Port 22\n#PermitRootLogin prohibit-password\nUsePAM yes\nPermitRootLogin no\n")
@@ -516,7 +515,7 @@ func TestFileReplaceCreateUpdateDelete(t *testing.T) {
 	if entries, _ := os.ReadDir(c.BackupDir); len(entries) != 0 {
 		t.Fatalf("backups: %v", entries)
 	}
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (fileReplaceImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	content("PermitRootLogin no\n")
@@ -532,7 +531,7 @@ func TestFileReplaceCreateUpdateDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	logs = nil
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Owned, d); err != nil {
+	if err := (fileReplaceImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	content("Port 22\n# PermitRootLogin no\nUsePAM yes\n")
@@ -553,7 +552,7 @@ func TestFileReplaceCreateUpdateDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	logs = nil
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Owned, d); err != nil {
+	if err := (fileReplaceImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	content("x\nPermitRootLogin no-more")
@@ -570,7 +569,7 @@ func TestFileReplaceCreateUpdateDelete(t *testing.T) {
 	}
 	os.Remove(path)
 	logs = nil
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (fileReplaceImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(d.Backup); !os.IsNotExist(err) || len(logs) != 1 || logs[0] != path+" is gone: nothing to put back" {
@@ -601,7 +600,7 @@ func TestFileReplaceDeletedLineLeft(t *testing.T) {
 		if err := os.WriteFile(path, []byte("[A]\na=1\n[C]\nc=1\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+		if err := (fileReplaceImpl{}).Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 		if got, _ := os.ReadFile(path); string(got) != "[A]\na=1\n[C]\nc=1\n" {
@@ -632,7 +631,7 @@ func TestFileReplaceSensitiveLogs(t *testing.T) {
 	if err := os.WriteFile(path, []byte("requirepass hunter3\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (fileReplaceImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	if len(logs) != 1 || strings.Contains(logs[0], "hunter") || strings.Contains(logs[0], "old") {
@@ -676,7 +675,7 @@ func TestFileReplaceValidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	content("a=2\nb=1\n")
-	err = fileReplaceImpl{}.Delete(c, s, state.Adopted, d)
+	err = fileReplaceImpl{}.Delete(c, s, d)
 	if err == nil || !strings.HasSuffix(err.Error(), `or set lifecycle { on_remove = "forget" }`) {
 		t.Fatalf("err = %v", err)
 	}
@@ -717,7 +716,7 @@ func TestFileReplaceFollowsSymlinks(t *testing.T) {
 	if d.File != target {
 		t.Fatalf("file %q, want %q", d.File, target)
 	}
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (fileReplaceImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(target); string(got) != "a=1\n" {
@@ -743,7 +742,7 @@ func TestFileReplaceFollowsSymlinks(t *testing.T) {
 	if err := os.Symlink("other", link); err != nil {
 		t.Fatal(err)
 	}
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (fileReplaceImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(target); string(got) != "a=1\n" {

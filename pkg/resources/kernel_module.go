@@ -17,7 +17,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // KernelModuleSpec is a kernel module, loaded now and at every boot, or
@@ -348,7 +347,7 @@ func (kernelModuleImpl) Update(c *resource.Ctx, s *KernelModuleSpec, current mod
 	return nil
 }
 
-func (kernelModuleImpl) Delete(c *resource.Ctx, s *KernelModuleSpec, _ state.Ownership, d moduleData) error {
+func (kernelModuleImpl) Delete(c *resource.Ctx, s *KernelModuleSpec, d moduleData) error {
 	builds, err := moduleInitramfs(c, s.Name)
 	if err != nil {
 		return err

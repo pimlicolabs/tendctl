@@ -14,7 +14,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // SELinuxFileContextSpec is a local SELinux file context: a type for the
@@ -216,7 +215,7 @@ func (selinuxFileContextImpl) Update(c *resource.Ctx, s *SELinuxFileContextSpec,
 // apply again. Then it relabels the paths. With SELinux disabled, semanage
 // still changes the policy store, and nothing is relabeled: the labels
 // follow when SELinux is enabled again, which relabels every file.
-func (selinuxFileContextImpl) Delete(c *resource.Ctx, s *SELinuxFileContextSpec, _ state.Ownership, d selinuxFileContextData) error {
+func (selinuxFileContextImpl) Delete(c *resource.Ctx, s *SELinuxFileContextSpec, d selinuxFileContextData) error {
 	running, err := selinuxRunning()
 	if err != nil {
 		return err

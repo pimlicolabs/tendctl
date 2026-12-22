@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestCheckZoneName(t *testing.T) {
@@ -412,7 +411,7 @@ func TestTimezoneAdoptsALink(t *testing.T) {
 	}
 	tzConverged(t, c, "Asia/Tokyo")
 	for range 2 { // a second Delete changes nothing
-		if err := (timezoneImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+		if err := (timezoneImpl{}).Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 		if got := tzReadlink(t); got != "../zoneinfo/UTC" {
@@ -449,7 +448,7 @@ func TestTimezoneAdoptsTheSameZone(t *testing.T) {
 
 	// Changed by hand after, removal puts the original back.
 	tzLink(t, zoneinfoDir+"/Asia/Tokyo")
-	if err := (timezoneImpl{}).Delete(c, &TimezoneSpec{Zone: "Etc/UTC"}, state.Adopted, d); err != nil {
+	if err := (timezoneImpl{}).Delete(c, &TimezoneSpec{Zone: "Etc/UTC"}, d); err != nil {
 		t.Fatal(err)
 	}
 	if got := tzReadlink(t); got != zoneinfoDir+"/UTC" {
@@ -482,7 +481,7 @@ func TestTimezoneAdoptsACopiedFile(t *testing.T) {
 	tzConverged(t, c, "Europe/Belgrade")
 
 	for range 2 {
-		if err := (timezoneImpl{}).Delete(c, &TimezoneSpec{Zone: "Europe/Belgrade"}, state.Adopted, d); err != nil {
+		if err := (timezoneImpl{}).Delete(c, &TimezoneSpec{Zone: "Europe/Belgrade"}, d); err != nil {
 			t.Fatal(err)
 		}
 		fi, err := os.Lstat(etcLocaltime)
@@ -514,7 +513,7 @@ func TestTimezoneCreatesAndRemoves(t *testing.T) {
 	}
 	tzConverged(t, c, "UTC")
 	for range 2 {
-		if err := (timezoneImpl{}).Delete(c, &TimezoneSpec{Zone: "UTC"}, state.Owned, d); err != nil {
+		if err := (timezoneImpl{}).Delete(c, &TimezoneSpec{Zone: "UTC"}, d); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Lstat(etcLocaltime); !os.IsNotExist(err) {
@@ -659,7 +658,7 @@ func TestTimezoneDeleteEtcTimezone(t *testing.T) {
 	c := tzCtx(dir)
 	tzLink(t, zoneinfoDir+"/Europe/Amsterdam")
 	d := timezoneData{Link: []byte(zoneinfoDir + "/Etc/UTC"), EtcTimezone: tzFile("Etc/UTC\n")}
-	if err := (timezoneImpl{}).Delete(c, nil, state.Adopted, d); err != nil {
+	if err := (timezoneImpl{}).Delete(c, nil, d); err != nil {
 		t.Fatal(err)
 	}
 	if got := tzContent(t, etcTimezone); got != "Etc/UTC\n" {
@@ -671,7 +670,7 @@ func TestTimezoneDeleteEtcTimezone(t *testing.T) {
 
 	os.Remove(etcTimezone)
 	d.EtcTimezone = nil
-	if err := (timezoneImpl{}).Delete(c, nil, state.Adopted, d); err != nil {
+	if err := (timezoneImpl{}).Delete(c, nil, d); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(etcTimezone); !os.IsNotExist(err) {
@@ -718,13 +717,13 @@ func TestTimezoneStopsTimedated(t *testing.T) {
 	if got := runs(); !slices.Equal(got, []string{isActive, stop}) {
 		t.Fatalf("update: %q", got)
 	}
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (timezoneImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	if got := runs(); !slices.Equal(got, []string{isActive, stop}) {
 		t.Fatalf("delete: %q", got)
 	}
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (timezoneImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	if got := runs(); got != nil {
@@ -768,7 +767,7 @@ func TestTimezoneRemovesEtcTimezoneMadeSince(t *testing.T) {
 		t.Fatalf("/etc/timezone %q", got)
 	}
 	for range 2 { // a second Delete changes nothing
-		if err := (timezoneImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+		if err := (timezoneImpl{}).Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 		if got := tzReadlink(t); got != zoneinfoDir+"/Etc/UTC" {
@@ -830,7 +829,7 @@ func TestTimezoneDanglingEtcTimezone(t *testing.T) {
 	}
 	tzConverged(t, c, s.Zone)
 	for range 2 {
-		if err := (timezoneImpl{}).Delete(c, s, state.Adopted, tzStored(t, d)); err != nil {
+		if err := (timezoneImpl{}).Delete(c, s, tzStored(t, d)); err != nil {
 			t.Fatal(err)
 		}
 		if got := tzReadlink(t); got != zoneinfoDir+"/Etc/UTC" {
@@ -852,7 +851,7 @@ func TestTimezoneDanglingEtcTimezone(t *testing.T) {
 	if got := tzContent(t, etcTimezone); got != "Asia/Tokyo\n" {
 		t.Fatalf("/etc/timezone %q", got)
 	}
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, tzStored(t, d)); err != nil {
+	if err := (timezoneImpl{}).Delete(c, s, tzStored(t, d)); err != nil {
 		t.Fatal(err)
 	}
 	linked()
@@ -861,7 +860,7 @@ func TestTimezoneDanglingEtcTimezone(t *testing.T) {
 	// the link's place.
 	os.Remove(real)
 	d.EtcTimezone = tzFile("Etc/UTC\n")
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, tzStored(t, d)); err != nil {
+	if err := (timezoneImpl{}).Delete(c, s, tzStored(t, d)); err != nil {
 		t.Fatal(err)
 	}
 	if fi, err := os.Lstat(etcTimezone); err != nil || !fi.Mode().IsRegular() {
@@ -914,7 +913,7 @@ func TestTimezoneEtcTimezoneLinkedToZoneFile(t *testing.T) {
 	tzConverged(t, c, s.Zone)
 	untouched("update")
 
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, tzStored(t, d)); err != nil {
+	if err := (timezoneImpl{}).Delete(c, s, tzStored(t, d)); err != nil {
 		t.Fatal(err)
 	}
 	untouched("delete")
@@ -944,7 +943,7 @@ func TestTimezoneEtcTimezoneLinkMadeSince(t *testing.T) {
 	if err := (timezoneImpl{}).Update(c, s, cur, d); err != nil {
 		t.Fatal(err)
 	}
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, tzStored(t, d)); err != nil {
+	if err := (timezoneImpl{}).Delete(c, s, tzStored(t, d)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(etcTimezone); !os.IsNotExist(err) {
@@ -972,7 +971,7 @@ func TestTimezoneRestoresBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 		tzConverged(t, c, "Europe/Belgrade")
-		if err := (timezoneImpl{}).Delete(c, &TimezoneSpec{Zone: "Europe/Belgrade"}, state.Adopted, tzStored(t, d)); err != nil {
+		if err := (timezoneImpl{}).Delete(c, &TimezoneSpec{Zone: "Europe/Belgrade"}, tzStored(t, d)); err != nil {
 			t.Fatal(err)
 		}
 		if got := tzReadlink(t); got != tc.link {
@@ -1023,7 +1022,7 @@ func TestTimezoneTimedatedRefusesToStop(t *testing.T) {
 	tzConverged(t, c, s.Zone)
 	refused("update")
 
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (timezoneImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	if got := tzReadlink(t); got != zoneinfoDir+"/Etc/UTC" {

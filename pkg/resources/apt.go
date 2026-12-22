@@ -462,7 +462,8 @@ func debBase(name string) string {
 	return base
 }
 
-func (aptImpl) Delete(c *resource.Ctx, s *AptPackageSpec, own state.Ownership, d aptData) error {
+func (aptImpl) Delete(c *resource.Ctx, s *AptPackageSpec, d aptData) error {
+	own := state.Owned // TODO(ownership): remove
 	if s.Absent && len(d.Removed) > 0 {
 		return aptReinstall(c, s.Name, d.Removed)
 	}

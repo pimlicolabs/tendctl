@@ -539,7 +539,8 @@ func setPassword(c *resource.Ctx, name, field string) error {
 	return err
 }
 
-func (userImpl) Delete(c *resource.Ctx, s *UserSpec, own state.Ownership, d userData) error {
+func (userImpl) Delete(c *resource.Ctx, s *UserSpec, d userData) error {
+	own := state.Owned // TODO(ownership): remove
 	if own == state.Adopted {
 		return restoreUser(c, s, d)
 	}

@@ -13,7 +13,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // DnfRepositorySpec is a third-party dnf repository with its signing keys.
@@ -447,7 +446,7 @@ func retireKeys(c *resource.Ctx, s *DnfRepositorySpec, kr rpmKeyring, record, be
 // held that the keyring still holds, as when a run failed to take it out.
 // Running it again after a failure skips the keys no longer listed and
 // the backups already restored.
-func (dnfRepoImpl) Delete(c *resource.Ctx, s *DnfRepositorySpec, _ state.Ownership, d dnfRepoData) error {
+func (dnfRepoImpl) Delete(c *resource.Ctx, s *DnfRepositorySpec, d dnfRepoData) error {
 	kr, err := readKeyring(c)
 	if err != nil {
 		return err

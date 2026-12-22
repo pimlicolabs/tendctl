@@ -920,7 +920,8 @@ func gemOrphans(bin, version string, st gemState, wrote []string) []string {
 // commands its adoption wrote. Without the user, their home, Ruby or
 // RubyGems, tend cannot tell where the gem is, so nothing is known to
 // remain.
-func (gemImpl) Delete(c *resource.Ctx, s *GemPackageSpec, own state.Ownership, d gemData) error {
+func (gemImpl) Delete(c *resource.Ctx, s *GemPackageSpec, d gemData) error {
+	own := state.Owned // TODO(ownership): remove
 	if own == state.Adopted && len(d.Commands) == 0 {
 		return nil
 	}

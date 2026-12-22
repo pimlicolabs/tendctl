@@ -16,7 +16,6 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestPythonVenvSpecNormalize(t *testing.T) {
@@ -640,7 +639,7 @@ func TestPythonVenvDelete(t *testing.T) {
 	mkTree(t, venv, "pyvenv.cfg", "bin/python", "conf/pip.conf")
 	c.Managed[filepath.Join(venv, "conf/pip.conf")] = true
 	s := &PythonVenvSpec{Path: venv, Python: "python3", User: "root"}
-	if err := (venvImpl{}).Delete(c, s, state.Owned, venvData{}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, venvData{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := listTree(t, venv); got != "conf/ conf/pip.conf" {
@@ -650,7 +649,7 @@ func TestPythonVenvDelete(t *testing.T) {
 	outside := t.TempDir()
 	mkTree(t, outside, "precious")
 	mkTree(t, venv, "lib>"+outside, "conf/stray>"+outside)
-	if err := (venvImpl{}).Delete(c, s, state.Owned, venvData{}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, venvData{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := listTree(t, venv) + "; " + listTree(t, outside); got != "conf/ conf/pip.conf; precious" {
@@ -658,7 +657,7 @@ func TestPythonVenvDelete(t *testing.T) {
 	}
 	clear(c.Managed)
 	os.RemoveAll(venv)
-	if err := (venvImpl{}).Delete(c, s, state.Owned, venvData{}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, venvData{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -667,7 +666,7 @@ func TestPythonVenvDelete(t *testing.T) {
 	cfg := filepath.Join(venv, "pyvenv.cfg")
 	os.WriteFile(cfg, []byte("home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12.3\n"), 0o644)
 	yes := true
-	if err := (venvImpl{}).Delete(c, s, state.Adopted, venvData{SystemSitePackages: &yes}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, venvData{SystemSitePackages: &yes}); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(cfg); !strings.Contains(string(b), "include-system-site-packages = true\n") {
@@ -677,11 +676,11 @@ func TestPythonVenvDelete(t *testing.T) {
 		t.Fatalf("left %s", got)
 	}
 	// Nothing recorded, or no pyvenv.cfg: nothing to do.
-	if err := (venvImpl{}).Delete(c, s, state.Adopted, venvData{}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, venvData{}); err != nil {
 		t.Fatal(err)
 	}
 	os.Remove(cfg)
-	if err := (venvImpl{}).Delete(c, s, state.Adopted, venvData{SystemSitePackages: &yes, Owner: "0:0"}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, venvData{SystemSitePackages: &yes, Owner: "0:0"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(cfg); !errors.Is(err, os.ErrNotExist) {
@@ -689,7 +688,7 @@ func TestPythonVenvDelete(t *testing.T) {
 	}
 	// A recorded owner that is not uid:gid is an error.
 	os.WriteFile(cfg, []byte("home = /usr/bin\n"), 0o644)
-	if err := (venvImpl{}).Delete(c, s, state.Adopted, venvData{Owner: "root"}); err == nil {
+	if err := (venvImpl{}).Delete(c, s, venvData{Owner: "root"}); err == nil {
 		t.Fatal("no error")
 	}
 }

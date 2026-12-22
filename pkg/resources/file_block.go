@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // fileBlockMarker is the marker a file_block gets by default.
@@ -201,7 +200,7 @@ func (fileBlockImpl) Update(c *resource.Ctx, s *FileBlockSpec, _ fileBlockObserv
 // Delete works from d alone, whatever the ownership: the file is someone
 // else's, and tend undoes only its own edit. A block Create found gets its
 // content back, markers kept; a block Create inserted goes, markers too.
-func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, _ state.Ownership, d fileBlockData) error {
+func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, d fileBlockData) error {
 	// Nothing at path, or a link to nothing: there is nothing to undo.
 	if _, err := os.Stat(s.Path); errors.Is(err, fs.ErrNotExist) {
 		return nil

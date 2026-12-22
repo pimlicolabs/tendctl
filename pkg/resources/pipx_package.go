@@ -1253,7 +1253,8 @@ func pipxRestoreRecord(orig pipxMetadata, now *pipxMetadata, s *PipxPackageSpec)
 	return rec
 }
 
-func (pipxImpl) Delete(c *resource.Ctx, s *PipxPackageSpec, own state.Ownership, d pipxData) error {
+func (pipxImpl) Delete(c *resource.Ctx, s *PipxPackageSpec, d pipxData) error {
+	own := state.Owned // TODO(ownership): remove
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil {
 		return err

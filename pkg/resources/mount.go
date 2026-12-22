@@ -16,7 +16,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // MountSpec is a filesystem listed in /etc/fstab and mounted at its mount
@@ -615,7 +614,7 @@ func removeMountPoint(c *resource.Ctx, path, created string, marked bool) error 
 // the entries it replaced, mounts again what was mounted before, and
 // removes the directories it made. A busy filesystem fails it before
 // anything changes.
-func (mountImpl) Delete(c *resource.Ctx, s *MountSpec, _ state.Ownership, d mountData) error {
+func (mountImpl) Delete(c *resource.Ctx, s *MountSpec, d mountData) error {
 	if !s.FstabOnly {
 		if s.automount() && systemdBooted() {
 			if err := stopAutomount(c, s.Path); err != nil {

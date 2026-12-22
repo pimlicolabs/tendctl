@@ -676,7 +676,7 @@ func TestArchiveExtract(t *testing.T) {
 	// Removing an owned archive deletes the directory and its manifest. (The
 	// test's user cannot delete from a read-only directory, root can.)
 	os.Chmod(filepath.Join(s.Path, "ro"), 0o755)
-	if err := (archiveImpl{}).Delete(c, s, state.Owned, archiveData{}); err != nil {
+	if err := (archiveImpl{}).Delete(c, s, archiveData{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(s.Path); !errors.Is(err, fs.ErrNotExist) {
@@ -686,7 +686,7 @@ func TestArchiveExtract(t *testing.T) {
 		t.Fatalf("manifest left: %v", err)
 	}
 	// Again: nothing to do.
-	if err := (archiveImpl{}).Delete(c, s, state.Owned, archiveData{}); err != nil {
+	if err := (archiveImpl{}).Delete(c, s, archiveData{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -914,7 +914,7 @@ func TestArchiveUpdate(t *testing.T) {
 		t.Fatalf("left %v", left)
 	}
 	// Removing it deletes everything.
-	if err := (archiveImpl{}).Delete(c, v2, state.Owned, d); err != nil {
+	if err := (archiveImpl{}).Delete(c, v2, d); err != nil {
 		t.Fatal(err)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) > 0 {
@@ -970,7 +970,7 @@ func TestArchiveAdoptsAndRestores(t *testing.T) {
 	}
 	archiveConverged(t, c, v2)
 
-	if err := (archiveImpl{}).Delete(c, v2, state.Adopted, d); err != nil {
+	if err := (archiveImpl{}).Delete(c, v2, d); err != nil {
 		t.Fatal(err)
 	}
 	sameListing(t, treeListing(t, app), before)
@@ -981,7 +981,7 @@ func TestArchiveAdoptsAndRestores(t *testing.T) {
 		t.Fatalf("manifest left: %v", err)
 	}
 	// Again: nothing to do, nothing lost.
-	if err := (archiveImpl{}).Delete(c, v2, state.Adopted, d); err != nil {
+	if err := (archiveImpl{}).Delete(c, v2, d); err != nil {
 		t.Fatal(err)
 	}
 	sameListing(t, treeListing(t, app), before)
@@ -1004,7 +1004,7 @@ func TestArchiveSharedDirectory(t *testing.T) {
 	if err != nil || own != state.Adopted {
 		t.Fatalf("%v, %s", err, own)
 	}
-	if err := (archiveImpl{}).Delete(c, s, own, d); err != nil {
+	if err := (archiveImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	sameListing(t, treeListing(t, bin), before)
@@ -1093,7 +1093,7 @@ func TestArchiveBackupOnAnotherFilesystem(t *testing.T) {
 		t.Fatalf("%v, %s", err, own)
 	}
 	archiveConverged(t, c, s)
-	if err := (archiveImpl{}).Delete(c, s, own, d); err != nil {
+	if err := (archiveImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	sameListing(t, treeListing(t, app), before)
@@ -1168,7 +1168,7 @@ func TestArchiveLinkInPlaceOfDirectory(t *testing.T) {
 
 			// Removing an adopted archive.
 			c, _, s, d, mine = setup(t, true)
-			if err := (archiveImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+			if err := (archiveImpl{}).Delete(c, s, d); err != nil {
 				t.Fatal(err)
 			}
 			intact(t, mine)
@@ -1311,14 +1311,14 @@ func TestArchiveNested(t *testing.T) {
 		t.Fatalf("index.html: %q", got)
 	}
 	// Removing the server keeps the application.
-	if err := (archiveImpl{}).Delete(c, v2, state.Owned, archiveData{}); err != nil {
+	if err := (archiveImpl{}).Delete(c, v2, archiveData{}); err != nil {
 		t.Fatal(err)
 	}
 	archiveConverged(t, c, inner)
 	gone(t, filepath.Join(outer.Path, "bin"))
 	// Removing the application, recorded owned, puts back what it replaced.
 	c.Leaving = map[string]bool{inner.Path: true}
-	if err := (archiveImpl{}).Delete(c, inner, state.Owned, d); err != nil {
+	if err := (archiveImpl{}).Delete(c, inner, d); err != nil {
 		t.Fatal(err)
 	}
 	if got := read(t, filepath.Join(inner.Path, "index.html")); got != "server's page" {
@@ -1336,7 +1336,7 @@ func TestArchiveNestedRemoval(t *testing.T) {
 		c := archiveCtx(t)
 		outer, inner, d := nestedPair(t, c, t.TempDir(), "server's page")
 		c.Leaving = map[string]bool{inner.Path: true}
-		if err := (archiveImpl{}).Delete(c, inner, state.Owned, d); err != nil {
+		if err := (archiveImpl{}).Delete(c, inner, d); err != nil {
 			t.Fatal(err)
 		}
 		c.Managed, c.Leaving = map[string]bool{outer.Path: true}, nil
@@ -1348,10 +1348,10 @@ func TestArchiveNestedRemoval(t *testing.T) {
 		c := archiveCtx(t)
 		outer, inner, d := nestedPair(t, c, t.TempDir(), "server's page")
 		c.Leaving = map[string]bool{outer.Path: true, inner.Path: true}
-		if err := (archiveImpl{}).Delete(c, inner, state.Owned, d); err != nil {
+		if err := (archiveImpl{}).Delete(c, inner, d); err != nil {
 			t.Fatal(err)
 		}
-		if err := (archiveImpl{}).Delete(c, outer, state.Owned, archiveData{}); err != nil {
+		if err := (archiveImpl{}).Delete(c, outer, archiveData{}); err != nil {
 			t.Fatal(err)
 		}
 		gone(t, outer.Path, d.Backup, manifestPath(c, inner.Path), manifestPath(c, outer.Path))
@@ -1361,10 +1361,10 @@ func TestArchiveNestedRemoval(t *testing.T) {
 		c := archiveCtx(t)
 		outer, inner, d := nestedPair(t, c, t.TempDir(), "server's page")
 		c.Leaving = map[string]bool{outer.Path: true, inner.Path: true}
-		if err := (archiveImpl{}).Delete(c, outer, state.Owned, archiveData{}); err != nil {
+		if err := (archiveImpl{}).Delete(c, outer, archiveData{}); err != nil {
 			t.Fatal(err)
 		}
-		if err := (archiveImpl{}).Delete(c, inner, state.Owned, d); err != nil {
+		if err := (archiveImpl{}).Delete(c, inner, d); err != nil {
 			t.Fatal(err)
 		}
 		gone(t, outer.Path, d.Backup, manifestPath(c, inner.Path), manifestPath(c, outer.Path))
@@ -1387,7 +1387,7 @@ func TestArchiveRemovesWhatLeavesWithIt(t *testing.T) {
 	}
 	c.Managed[link] = true
 	c.Leaving = map[string]bool{link: true}
-	if err := (archiveImpl{}).Delete(c, s, state.Owned, archiveData{}); err != nil {
+	if err := (archiveImpl{}).Delete(c, s, archiveData{}); err != nil {
 		t.Fatal(err)
 	}
 	gone(t, s.Path)
@@ -1399,7 +1399,7 @@ func TestArchiveRemovesWhatLeavesWithIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Leaving = nil
-	if err := (archiveImpl{}).Delete(c, s, state.Owned, archiveData{}); err != nil {
+	if err := (archiveImpl{}).Delete(c, s, archiveData{}); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.Readlink(link); err != nil || got != "v1" {
@@ -1452,7 +1452,7 @@ func TestArchiveAdoptedUpgradeUnderReplacedFile(t *testing.T) {
 	if got := treeListing(t, d.Backup); len(got) != 2 { // ., conf
 		t.Fatalf("backup: %q", got)
 	}
-	if err := (archiveImpl{}).Delete(c, v2, state.Adopted, d); err != nil {
+	if err := (archiveImpl{}).Delete(c, v2, d); err != nil {
 		t.Fatal(err)
 	}
 	sameListing(t, treeListing(t, app), before)
@@ -1470,7 +1470,7 @@ func TestArchiveRemovalKeepsWhatItDidNotExtract(t *testing.T) {
 	s := archiveSpec(t, filepath.Dir(app), buildTar(t, []tarEntry{{name: "conf/a", mode: 0o644, body: "a"}}), 0)
 	write(t, filepath.Join(app, "conf/local"), "precious", 0o600)
 	held := treeListing(t, app)
-	err := archiveImpl{}.Delete(c, s, state.Adopted, d)
+	err := archiveImpl{}.Delete(c, s, d)
 	want := fmt.Sprintf("cannot restore %s/conf: the archive's directory there holds %s/conf/local, which it did not extract: move that away first; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", app, app)
 	if err == nil || err.Error() != want {
 		t.Fatalf("got %v\nwant %s", err, want)
@@ -1481,7 +1481,7 @@ func TestArchiveRemovalKeepsWhatItDidNotExtract(t *testing.T) {
 	if err := os.Remove(filepath.Join(app, "conf/local")); err != nil {
 		t.Fatal(err)
 	}
-	if err := (archiveImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (archiveImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	sameListing(t, treeListing(t, app), before)
@@ -1501,7 +1501,7 @@ func TestArchivePutBackKeepsADirectoryThatHoldsSomething(t *testing.T) {
 	if err := removeManifest(c, s.Path); err != nil {
 		t.Fatal(err)
 	}
-	err := archiveImpl{}.Delete(c, s, state.Adopted, d)
+	err := archiveImpl{}.Delete(c, s, d)
 	if err == nil || !strings.Contains(err.Error(), "holds "+app+"/conf/local, which it did not extract") {
 		t.Fatalf("got %v", err)
 	}
@@ -1527,7 +1527,7 @@ func TestArchiveMovesIntoItself(t *testing.T) {
 	if _, _, err := createArchive(c, moved); err != nil {
 		t.Fatal(err)
 	}
-	if err := (archiveImpl{}).Delete(c, old, state.Owned, archiveData{}); err != nil {
+	if err := (archiveImpl{}).Delete(c, old, archiveData{}); err != nil {
 		t.Fatal(err)
 	}
 	archiveConverged(t, c, moved)
@@ -1566,7 +1566,7 @@ func TestArchiveRestoresUnnamedOwner(t *testing.T) {
 	if want := (meta{Mode: "0750", Owner: strconv.Itoa(uid), Group: strconv.Itoa(gid)}); *d.Original != want {
 		t.Fatalf("original %+v, want %+v", *d.Original, want)
 	}
-	if err := (archiveImpl{}).Delete(c, s, own, d); err != nil {
+	if err := (archiveImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	sameListing(t, treeListing(t, app), before)

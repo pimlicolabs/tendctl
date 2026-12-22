@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // SELinuxBooleanSpec is an SELinux boolean's value.
@@ -133,7 +132,7 @@ func (selinuxBooleanImpl) Update(c *resource.Ctx, s *SELinuxBooleanSpec, cur sel
 // setsebool -P sets the stored value whatever it is. With SELinux
 // disabled there is no live value: the stored one is set, offline, and the
 // boolean gets it when SELinux runs again.
-func (selinuxBooleanImpl) Delete(c *resource.Ctx, s *SELinuxBooleanSpec, _ state.Ownership, d selinuxBooleanData) error {
+func (selinuxBooleanImpl) Delete(c *resource.Ctx, s *SELinuxBooleanSpec, d selinuxBooleanData) error {
 	if d.Original == nil {
 		return nil
 	}

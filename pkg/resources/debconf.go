@@ -12,7 +12,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // DebconfSpec is a preseeded debconf answer.
@@ -340,7 +339,7 @@ func (debconfImpl) Create(c *resource.Ctx, s *DebconfSpec, existing *debconfObse
 // saving has changed an adopted question's answer, or left a new question
 // without its template, or its dummy template without the question.
 func undoFailedWrite(c *resource.Ctx, s *DebconfSpec, d debconfData) error {
-	return (debconfImpl{}).Delete(c, s, state.Owned, d)
+	return (debconfImpl{}).Delete(c, s, d)
 }
 
 func (debconfImpl) Update(c *resource.Ctx, s *DebconfSpec, current debconfObserved, _ debconfData) error {
@@ -362,7 +361,7 @@ func (debconfImpl) Update(c *resource.Ctx, s *DebconfSpec, current debconfObserv
 // Delete works from the undo data, whatever the ownership: an answer is
 // part of a database others own, so what Create found is put back. Each
 // step can run again after a partial failure, and the backup goes last.
-func (debconfImpl) Delete(c *resource.Ctx, s *DebconfSpec, _ state.Ownership, d debconfData) error {
+func (debconfImpl) Delete(c *resource.Ctx, s *DebconfSpec, d debconfData) error {
 	q, ok, err := readQuestion(c, s.Question)
 	if err != nil {
 		return err

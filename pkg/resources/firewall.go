@@ -11,7 +11,6 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // FirewallSpec is the host firewall. It has no attributes: the firewall is
@@ -148,7 +147,7 @@ func (firewallImpl) Trigger(c *resource.Ctx, _ *FirewallSpec) error {
 
 // Delete puts back the state the firewall had, from D, whatever the
 // ownership: the firewall is always there to adopt once its tool is.
-func (firewallImpl) Delete(c *resource.Ctx, _ *FirewallSpec, _ state.Ownership, d firewallData) error {
+func (firewallImpl) Delete(c *resource.Ctx, _ *FirewallSpec, d firewallData) error {
 	tool, err := hostFirewall()
 	if err != nil {
 		return err
@@ -381,7 +380,7 @@ func (firewallPortImpl) Update(c *resource.Ctx, s *FirewallPortSpec, current por
 
 // Delete deletes what tend added and puts back what it replaced, from D,
 // whatever the ownership: a rule saved before tend stays.
-func (impl firewallPortImpl) Delete(c *resource.Ctx, s *FirewallPortSpec, _ state.Ownership, d portData) error {
+func (impl firewallPortImpl) Delete(c *resource.Ctx, s *FirewallPortSpec, d portData) error {
 	if d.Existed {
 		return nil
 	}

@@ -241,7 +241,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		if got := read(path); got != "PermitRootLogin no\nUsePAM yes\n" {
 			t.Fatalf("updated %q", got)
 		}
-		if err := impl.Delete(c, s, state.Owned, d); err != nil {
+		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 		if got := read(path); got != orig {
@@ -251,7 +251,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 			t.Fatalf("mode %v", fi.Mode())
 		}
 		// Idempotent.
-		if err := impl.Delete(c, s, state.Owned, d); err != nil || read(path) != orig {
+		if err := impl.Delete(c, s, d); err != nil || read(path) != orig {
 			t.Fatalf("second delete: %v %q", err, read(path))
 		}
 	})
@@ -282,7 +282,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		if err != nil || len(d.Original) != 0 {
 			t.Fatalf("%+v %v", d, err)
 		}
-		if err := impl.Delete(c, s, state.Adopted, d); err != nil {
+		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -303,14 +303,14 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o644 {
 			t.Fatalf("mode %v", fi.Mode())
 		}
-		if err := impl.Delete(c, s, state.Owned, d); err != nil {
+		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatal("emptied file kept")
 		}
 		// A missing file is nothing to do.
-		if err := impl.Delete(c, s, state.Owned, d); err != nil {
+		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -326,7 +326,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		}
 		os.Chmod(path, 0o600)
 		managed := &resource.Ctx{Managed: map[string]bool{path: true}}
-		if err := impl.Delete(managed, s, state.Owned, d); err != nil {
+		if err := impl.Delete(managed, s, d); err != nil {
 			t.Fatal(err)
 		}
 		fi, err := os.Stat(path)
@@ -343,7 +343,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 			t.Fatal(err)
 		}
 		os.WriteFile(path, []byte("a=1\nb=2\n"), 0o644)
-		if err := impl.Delete(c, s, state.Owned, d); err != nil {
+		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 		if got := read(path); got != "b=2\n" {
@@ -364,7 +364,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		// Delete validates what it writes too.
 		os.WriteFile(path, []byte("ok\nbad\n"), 0o644)
 		s = spec(path, `"line":"bad","validate":"grep -q bad %s"`)
-		err := impl.Delete(c, s, state.Owned, fileLineData{})
+		err := impl.Delete(c, s, fileLineData{})
 		if err == nil || !strings.HasSuffix(err.Error(), `or set lifecycle { on_remove = "forget" }`) {
 			t.Fatalf("err %v", err)
 		}
@@ -408,7 +408,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 			if got := read(path); got != "a\nb\nc\nX=2\n" {
 				t.Fatalf("%s: created again %q", tc.name, got)
 			}
-			if err := impl.Delete(c, again, state.Adopted, d); err != nil {
+			if err := impl.Delete(c, again, d); err != nil {
 				t.Fatal(err)
 			}
 			if got := read(path); got != orig {
@@ -430,7 +430,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		if got := read(target); got != "a=1\n" {
 			t.Fatalf("target %q", got)
 		}
-		if err := impl.Delete(c, s, state.Adopted, d); err != nil {
+		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 		if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 || read(target) != "a=0\n" {
@@ -448,11 +448,11 @@ func fileLineRecord(t *testing.T, c *resource.Ctx, raw string) *state.Record {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, own, err := FileLine.Create(c, spec)
+	data, _, err := FileLine.Create(c, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &state.Record{Type: "file_line", ID: FileLine.ID(spec), Spec: json.RawMessage(raw), Data: data, Ownership: own}
+	return &state.Record{Type: "file_line", ID: FileLine.ID(spec), Spec: json.RawMessage(raw), Data: data}
 }
 
 // Lines are bytes: removal puts back the file's own bytes from state, also

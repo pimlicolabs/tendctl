@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // debconfSecret is a password the tests check errors never quote.
@@ -593,7 +592,7 @@ if [ -e `+fail+` ]; then rm `+fail+`; echo 'debconf: DbDriver "templatedb": coul
 	// Removal writes the seen flag back, then removes the answer, so the
 	// template's default applies again.
 	setQuestion(`string\0true\0pkg\0An answer\0true\0new\0`)
-	if err := (debconfImpl{}).Delete(c, s, state.Owned, d); err != nil {
+	if err := (debconfImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
 	check("restore", "set -u: pkg pkg/q seen false|pkg pkg/q string |", "clear [--][pkg/q][unset][]")
@@ -610,16 +609,16 @@ if [ -e `+fail+` ]; then rm `+fail+`; echo 'debconf: DbDriver "templatedb": coul
 	// Removing a created answer from its package's question: the answer
 	// and the seen flag go, the question stays the package's.
 	setQuestion(`string\0true\0pkg\0An answer\0true\0new\0`)
-	if err := (debconfImpl{}).Delete(c, s, state.Owned, debconfData{}); err != nil {
+	if err := (debconfImpl{}).Delete(c, s, debconfData{}); err != nil {
 		t.Fatal(err)
 	}
 	check("delete, package's question", "clear [--][pkg/q][unset][unseen]")
 	// Gone: what an interrupted removal or create left goes.
 	os.Remove(question)
-	if err := (debconfImpl{}).Delete(c, s, state.Owned, debconfData{}); err != nil {
+	if err := (debconfImpl{}).Delete(c, s, debconfData{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := (debconfImpl{}).Delete(c, s, state.Owned, debconfData{Original: &debconfOriginal{Type: "string", Value: "orig"}}); err != nil {
+	if err := (debconfImpl{}).Delete(c, s, debconfData{Original: &debconfOriginal{Type: "string", Value: "orig"}}); err != nil {
 		t.Fatal(err)
 	}
 	check("delete, gone", "clear [--][pkg/q][][][pkg]", "clear [--][pkg/q][][]")

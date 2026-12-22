@@ -12,7 +12,6 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // hostsPath is the file glibc and systemd-resolved look host names up in.
@@ -275,7 +274,7 @@ func (hostsEntryImpl) Update(c *resource.Ctx, s *HostsEntrySpec, current hostsEn
 // edited it since cloud-init began. Otherwise it is left alone: tend never
 // wrote it, and no plan showed it, whatever it holds, such as a line for
 // one of the names added by hand or by installing cloud-init.
-func (hostsEntryImpl) Delete(c *resource.Ctx, s *HostsEntrySpec, _ state.Ownership, d hostsEntryData) error {
+func (hostsEntryImpl) Delete(c *resource.Ctx, s *HostsEntrySpec, d hostsEntryData) error {
 	r := s.rule()
 	others := declaredEntries(c, r.IPv6)
 	// /etc/hosts goes when tend created it and nothing is left in it,

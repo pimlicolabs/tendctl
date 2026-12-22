@@ -13,7 +13,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // SwapFileSpec is a swap file, turned on and listed in /etc/fstab.
@@ -199,7 +198,7 @@ func convergeSwapFile(c *resource.Ctx, s *SwapFileSpec, cur swapObserved, before
 // Delete puts back what Create found, from the undo data alone: the file
 // as it was, or none, and the fstab entries it replaced. Absent with no
 // file found leaves the file alone: nothing is to be put back.
-func (swapFileImpl) Delete(c *resource.Ctx, s *SwapFileSpec, _ state.Ownership, d swapData) error {
+func (swapFileImpl) Delete(c *resource.Ctx, s *SwapFileSpec, d swapData) error {
 	cur, err := readSwap(s.Path)
 	if err != nil {
 		return err

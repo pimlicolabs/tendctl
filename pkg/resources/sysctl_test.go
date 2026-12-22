@@ -865,7 +865,7 @@ func TestSysctlBackupIsItsOwn(t *testing.T) {
 		if b, _ := os.ReadFile(path); string(b) != s.dropIn() {
 			t.Fatalf("drop-in %q", b)
 		}
-		err = sysctlImpl{}.Delete(c, s, state.Adopted, d)
+		err = sysctlImpl{}.Delete(c, s, d)
 	} else {
 		t.Logf("create, not as root: %v", err)
 		err = nil

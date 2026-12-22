@@ -14,7 +14,6 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 const (
@@ -187,7 +186,7 @@ func (localeImpl) Update(c *resource.Ctx, s *LocaleSpec, current localeObserved,
 // own leaves it, disables and deletes the locale, as for one tend created.
 // A locale compiled before tend stays, and so does one another list still
 // names: locale-gen would compile it again.
-func (localeImpl) Delete(c *resource.Ctx, s *LocaleSpec, _ state.Ownership, d localeData) error {
+func (localeImpl) Delete(c *resource.Ctx, s *LocaleSpec, d localeData) error {
 	o, err := facts.ReadOS()
 	if err != nil || o.Family != "debian" {
 		// The RHEL family: the langpack stays, for the other locales of its
@@ -687,7 +686,7 @@ func (systemLocaleImpl) Update(c *resource.Ctx, s *SystemLocaleSpec, _ systemLoc
 
 // Delete restores the LANG line Create found, from d, whatever the
 // ownership, without checking that its locale still exists.
-func (systemLocaleImpl) Delete(c *resource.Ctx, s *SystemLocaleSpec, _ state.Ownership, d systemLocaleData) error {
+func (systemLocaleImpl) Delete(c *resource.Ctx, s *SystemLocaleSpec, d systemLocaleData) error {
 	path, err := langPath()
 	if err != nil {
 		return err

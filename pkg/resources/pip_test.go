@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestPipPackageSpecNormalize(t *testing.T) {
@@ -474,7 +473,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 
 	// Create: install, then check.
 	installs(six16)
-	if _, own, err := PipPackage.Create(c, s); err != nil || own != state.Owned {
+	if _, own, err := PipPackage.Create(c, s); err != nil || own {
 		t.Fatalf("create: %v %v", own, err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q six==1.16.0"}) {
@@ -492,7 +491,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	if o, ok, err := PipPackage.Read(c, spec(PipPackageSpec{Name: "six", Version: "1.17"})); !ok || err != nil || o["version"] != "1.16.0" {
 		t.Fatalf("read 1.17: %v %v %v", o, ok, err)
 	}
-	if _, own, err := PipPackage.Create(c, padded); err != nil || own != state.Adopted {
+	if _, own, err := PipPackage.Create(c, padded); err != nil || !own {
 		t.Fatalf("adopt 1.16: %v %v", own, err)
 	}
 	if got := pipRan(t, args); got != nil {
@@ -500,7 +499,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	}
 	list(none)
 	installs(six16)
-	if _, own, err := PipPackage.Create(c, padded); err != nil || own != state.Owned {
+	if _, own, err := PipPackage.Create(c, padded); err != nil || own {
 		t.Fatalf("create 1.16: %v %v", own, err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q six==1.16"}) {
@@ -510,7 +509,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	// Created, removed: pip show first; a package others need stays.
 	writeTestFile(t, filepath.Join(dir, "show.txt"), "Name: six\nRequired-by: python-dateutil\n")
 	logs = nil
-	if err := (pipImpl{}).Delete(c, s, state.Owned, pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, s, pipData{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show six"}) || !slices.Contains(logs, "keeping six in "+venv+": python-dateutil needs it") {
@@ -521,7 +520,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	writeTestFile(t, filepath.Join(dir, "show.txt"), "Name: six\nRequired-by: \n")
 	writeTestFile(t, filepath.Join(dir, "gone.json"), none)
 	writeTestFile(t, filepath.Join(dir, "dists.json"), `[{"name": "six", "requires": []}, {"name": "urllib3", "requires": ["pysocks!=1.5.7,<2.0,>=1.5.6; extra == 'socks'"]}]`)
-	if err := (pipImpl{}).Delete(c, s, state.Owned, pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, s, pipData{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show six", "dists", "uninstall -y six"}) {
@@ -531,7 +530,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	list(urllib3)
 	writeTestFile(t, filepath.Join(dir, "show.txt"), "Name: PySocks\nRequired-by: \n")
 	logs = nil
-	if err := (pipImpl{}).Delete(c, spec(PipPackageSpec{Name: "PySocks"}), state.Owned, pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, spec(PipPackageSpec{Name: "PySocks"}), pipData{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show pysocks", "dists"}) || !slices.Contains(logs, "keeping pysocks in "+venv+": urllib3[socks] needs it") {
@@ -540,7 +539,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	// A Python without importlib.metadata (3.6, 3.7) cannot tell: kept.
 	writeTestFile(t, filepath.Join(dir, "dists.json"), "null\n")
 	logs = nil
-	if err := (pipImpl{}).Delete(c, spec(PipPackageSpec{Name: "PySocks"}), state.Owned, pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, spec(PipPackageSpec{Name: "PySocks"}), pipData{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show pysocks", "dists"}) ||
@@ -552,7 +551,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	list(`[{"name": "pip", "version": "9.0.3"}, {"name": "six", "version": "1.16.0"}]`)
 	writeTestFile(t, filepath.Join(dir, "show.txt"), "Name: six\nVersion: 1.16.0\nRequires: \n")
 	logs = nil
-	if err := (pipImpl{}).Delete(c, s, state.Owned, pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, s, pipData{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show six"}) || !slices.Contains(logs, "keeping six in "+venv+": pip 9.0.3 cannot tell what needs it (pip show says from pip 10 on)") {
@@ -560,7 +559,7 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	}
 	list(none)
 	// Gone already: nothing.
-	if err := (pipImpl{}).Delete(c, s, state.Owned, pipData{}); err != nil || pipRan(t, args) != nil {
+	if err := (pipImpl{}).Delete(c, s, pipData{}); err != nil || pipRan(t, args) != nil {
 		t.Fatalf("delete again: %v", err)
 	}
 
@@ -595,21 +594,21 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	s17 := spec(PipPackageSpec{Name: "six", Version: "1.17.0"})
 	installs(six17)
 	raw, own, err := PipPackage.Create(c, s17)
-	if err != nil || own != state.Adopted || string(raw) != `{"version":"1.16.0"}` {
+	if err != nil || !own || string(raw) != `{"version":"1.16.0"}` {
 		t.Fatalf("adopt: %s %v %v", raw, own, err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q six==1.17.0"}) {
 		t.Fatalf("adopt ran %q", got)
 	}
 	installs(six16)
-	if err := (pipImpl{}).Delete(c, s17, state.Adopted, pipData{Version: "1.16.0"}); err != nil {
+	if err := (pipImpl{}).Delete(c, s17, pipData{Version: "1.16.0"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q six==1.16.0"}) {
 		t.Fatalf("restore ran %q", got)
 	}
 	// Unpinned, an adopted package stays as it is, and nothing runs.
-	if err := (pipImpl{}).Delete(c, spec(PipPackageSpec{Name: "six"}), state.Adopted, pipData{Version: "1.15.0"}); err != nil || pipRan(t, args) != nil {
+	if err := (pipImpl{}).Delete(c, spec(PipPackageSpec{Name: "six"}), pipData{Version: "1.15.0"}); err != nil || pipRan(t, args) != nil {
 		t.Fatalf("unpinned removal: %v", err)
 	}
 	// Adopted as it should be: nothing installed, D recorded all the same.
@@ -734,14 +733,14 @@ func TestPipPackageReleasesKept(t *testing.T) {
 	writeTestFile(t, filepath.Join(dir, "list.json"), "["+pip+", "+dateutil+", "+six+"]")
 	queue(t, filepath.Join(dir, "shows"), needs, free("python-dateutil"), free("six"))
 	queue(t, filepath.Join(dir, "gones"), "["+pip+", "+six+"]", "["+pip+"]")
-	if err := (pipImpl{}).Delete(c, spec(venv, "six"), state.Owned, pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, spec(venv, "six"), pipData{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show six"}) || !slices.Contains(logs, "keeping six in "+venv+": python-dateutil needs it") {
 		t.Fatalf("six kept: ran %q, logged %q", got, logs)
 	}
 	logs = nil
-	if err := (pipImpl{}).Delete(c, spec(venv, "python-dateutil"), state.Owned, pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, spec(venv, "python-dateutil"), pipData{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show python-dateutil", "dists", "uninstall -y python-dateutil", "show six", "dists", "uninstall -y six"}) {
@@ -762,14 +761,14 @@ func TestPipPackageReleasesKept(t *testing.T) {
 	queue(t, filepath.Join(dir, "gones"), "["+pip+", "+dateutil+", "+six+"]")
 	writeTestFile(t, filepath.Join(otherDir, "show.txt"), needs)
 	for _, v := range []string{other, venv} {
-		if err := (pipImpl{}).Delete(c, spec(v, "six"), state.Owned, pipData{}); err != nil {
+		if err := (pipImpl{}).Delete(c, spec(v, "six"), pipData{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	pipRan(t, args)
 	pipRan(t, otherArgs)
 	logs = nil
-	if err := (pipImpl{}).Delete(c, spec(venv, "junit-xml"), state.Owned, pipData{}); err != nil {
+	if err := (pipImpl{}).Delete(c, spec(venv, "junit-xml"), pipData{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"show junit-xml", "dists", "uninstall -y junit-xml", "show six"}) {
@@ -813,7 +812,7 @@ func TestPipPackageWhenPythonMoved(t *testing.T) {
 		if err := (pipImpl{}).Trigger(c, s); err == nil || err.Error() != want {
 			t.Fatalf("%s: trigger: %v", installer, err)
 		}
-		if err := (pipImpl{}).Delete(c, s, state.Owned, pipData{}); err != nil {
+		if err := (pipImpl{}).Delete(c, s, pipData{}); err != nil {
 			t.Fatalf("%s: delete: %v", installer, err)
 		}
 		if got := pipRan(t, args); got != nil {

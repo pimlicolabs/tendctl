@@ -17,7 +17,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
-// DefaultDir is where state, the lock, backups and type data live on a host.
+// DefaultDir is where state, the lock and type data live on a host.
 const DefaultDir = "/var/lib/tend"
 
 // Version is the state format version. A different version is refused.
@@ -27,10 +27,11 @@ const Version = 1
 type Ownership string
 
 const (
-	// Owned: tend created it, so removing it from config deletes it.
+	// Owned: tend created it, or it was imported, so removing it from the
+	// config deletes it.
 	Owned Ownership = "owned"
-	// Adopted: it existed before tend managed it, so removing it from config
-	// restores what was there.
+	// Adopted: it was on the host before tend managed it, so removing it
+	// from the config needs a decision: on_remove, or a removed block.
 	Adopted Ownership = "adopted"
 )
 
@@ -44,7 +45,7 @@ type Record struct {
 	// Observed is the resource's live state right after it was last applied.
 	// A difference from the live state now means someone changed it by hand.
 	Observed map[string]any `json:"observed"`
-	// Data is resource-type-specific undo information, such as a backup path.
+	// Data is what the resource's type keeps for deleting it.
 	Data      json.RawMessage `json:"data,omitempty"`
 	DependsOn []string        `json:"depends_on,omitempty"`
 	// Triggers is the resource's triggers as of the last apply: removing
@@ -53,7 +54,7 @@ type Record struct {
 	Lifecycle graph.Lifecycle `json:"lifecycle"`
 	// Serial is the state's Serial when tend created or adopted the
 	// resource. Removal goes in reverse of it, so changes that overlap on
-	// the host, such as lines in one file, are undone in the reverse order
+	// the host, such as lines in one file, are deleted in the reverse order
 	// of being made.
 	Serial int `json:"serial"`
 }
@@ -66,6 +67,9 @@ type State struct {
 	Resources map[string]*Record `json:"resources"`
 	// Deposed holds records that were replaced and still need deleting.
 	Deposed []*Record `json:"deposed,omitempty"`
+	// Imports maps the addresses that `tend import` named, and the next
+	// apply takes over, to the import's ID.
+	Imports map[string]string `json:"imports,omitempty"`
 }
 
 // Store reads and writes the state in one directory: state.json, the whole
@@ -86,9 +90,6 @@ type change struct {
 	Resources map[string]*Record `json:"resources"`
 	Deposed   []*Record          `json:"deposed"`
 }
-
-// BackupDir is where resources keep copies of what they adopted.
-func (s Store) BackupDir() string { return filepath.Join(s.Dir, "backups") }
 
 // DataDir is where resource types keep records of their own that reading
 // the host needs, such as archive's manifests.

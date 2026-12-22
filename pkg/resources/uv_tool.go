@@ -735,7 +735,8 @@ func uvOwnCommand(r *os.Root, bin, env, exe string) bool {
 	return errHave == nil && errWant == nil && os.SameFile(have, w)
 }
 
-func (uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, own state.Ownership, d uvToolData) error {
+func (uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, d uvToolData) error {
+	own := state.Owned // TODO(ownership): remove
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
 		return err

@@ -166,6 +166,6 @@ func Root(version string) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.AddCommand(planCmd(), applyCmd(), ownCmd(), validateCmd(), fmtCmd(), schemaCmd(), factsCmd(), testCmd(), agentCmd())
+	root.AddCommand(planCmd(), applyCmd(), importCmd(), validateCmd(), fmtCmd(), schemaCmd(), factsCmd(), testCmd(), agentCmd())
 	return root
 }

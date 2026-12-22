@@ -239,7 +239,8 @@ func convergeDir(c *resource.Ctx, s *DirectorySpec) error {
 	return nil
 }
 
-func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, own state.Ownership, d dirData) error {
+func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, d dirData) error {
+	own := state.Owned // TODO(ownership): remove
 	if own != state.Adopted {
 		return removeUnlocked(s.Path, s.Attributes != nil, func(path string) error { return removeTreeKeeping(c, path) })
 	}

@@ -135,7 +135,8 @@ func (pnpmPackageImpl) Update(c *resource.Ctx, s *PnpmPackageSpec, current pnpmO
 	return p.converge(c, s, current, g)
 }
 
-func (pnpmPackageImpl) Delete(c *resource.Ctx, s *PnpmPackageSpec, own state.Ownership, d pnpmData) error {
+func (pnpmPackageImpl) Delete(c *resource.Ctx, s *PnpmPackageSpec, d pnpmData) error {
+	own := state.Owned // TODO(ownership): remove
 	remove, restore := pnpmUndo(s, own, d)
 	if !remove && restore == "" {
 		return nil

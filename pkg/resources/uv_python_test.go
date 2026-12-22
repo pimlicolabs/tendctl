@@ -446,10 +446,10 @@ func TestUvPythonOnAFakeUv(t *testing.T) {
 		}
 		return out
 	}
-	record := func(version string, own state.Ownership, d uvPythonData) *state.Record {
+	record := func(version string, d uvPythonData) *state.Record {
 		spec, _ := json.Marshal(UvPythonSpec{Version: version, User: me})
 		data, _ := json.Marshal(d)
-		return &state.Record{Type: "uv_python", Spec: spec, Ownership: own, Data: data}
+		return &state.Record{Type: "uv_python", Spec: spec, Data: data}
 	}
 	create := func(version string) (uvPythonData, error) {
 		t.Helper()
@@ -507,7 +507,7 @@ func TestUvPythonOnAFakeUv(t *testing.T) {
 
 	// Removing a created one uninstalls every release of the minor
 	// version.
-	if err := UvPython.Delete(c, record("3.12", state.Owned, uvPythonData{})); err != nil {
+	if err := UvPython.Delete(c, record("3.12", uvPythonData{})); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := ran(), []string{"python uninstall --no-cache " + rel("3.12.5")}; !slices.Equal(got, want) {
@@ -520,7 +520,7 @@ func TestUvPythonOnAFakeUv(t *testing.T) {
 		t.Errorf("the command stays: %v", err)
 	}
 	// Nothing left to remove: nothing runs, so no uv is needed.
-	if err := UvPython.Delete(c, record("3.12", state.Owned, uvPythonData{})); err != nil || ran() != nil {
+	if err := UvPython.Delete(c, record("3.12", uvPythonData{})); err != nil || ran() != nil {
 		t.Errorf("delete again: %v", err)
 	}
 
@@ -549,7 +549,7 @@ func TestUvPythonOnAFakeUv(t *testing.T) {
 	if got := releases(); !slices.Equal(got, []string{"3.12.4", "3.12.5"}) {
 		t.Errorf("releases %v", got)
 	}
-	if err := UvPython.Delete(c, record("3.12.5", state.Adopted, d)); err != nil {
+	if err := UvPython.Delete(c, record("3.12.5", d)); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := ran(), []string{"python uninstall --no-cache " + rel("3.12.5")}; !slices.Equal(got, want) {
@@ -594,12 +594,12 @@ func TestUvPythonOnAFakeUv(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", strings.Join(keep, string(os.PathListSeparator)))
-	err = UvPython.Delete(c, record("3.12", state.Owned, uvPythonData{}))
+	err = UvPython.Delete(c, record("3.12", uvPythonData{}))
 	if want := `uv is needed to remove uv_python "3.12 (user ` + me + `)": remove it before uv (depends_on), or set lifecycle { on_remove = "forget" }`; err == nil || err.Error() != want {
 		t.Errorf("delete without uv: %v", err)
 	}
 	// Nothing to uninstall needs no uv.
-	if err := UvPython.Delete(c, record("3.12", state.Adopted, uvPythonData{Before: before})); err != nil {
+	if err := UvPython.Delete(c, record("3.12", uvPythonData{Before: before})); err != nil {
 		t.Errorf("delete without uv, nothing to uninstall: %v", err)
 	}
 	// And a create says what to do.

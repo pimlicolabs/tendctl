@@ -17,7 +17,6 @@ import (
 	udiff "github.com/aymanbagabas/go-udiff"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // FileReplaceSpec is every match of a regular expression in a text file,
@@ -523,7 +522,7 @@ func (fileReplaceImpl) Update(c *resource.Ctx, s *FileReplaceSpec, _ fileReplace
 // the undo data alone, keeping every other change made to the file since.
 // s is the spec that wrote the file: a change of path, regexp or
 // replacement replaces the resource.
-func (fileReplaceImpl) Delete(c *resource.Ctx, s *FileReplaceSpec, _ state.Ownership, d fileReplaceData) error {
+func (fileReplaceImpl) Delete(c *resource.Ctx, s *FileReplaceSpec, d fileReplaceData) error {
 	if d.Backup == "" {
 		return nil
 	}

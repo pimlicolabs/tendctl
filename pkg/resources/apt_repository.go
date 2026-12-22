@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // AptRepositorySpec is a third-party apt repository with its signing key.
@@ -141,7 +140,7 @@ func writeRepo(c *resource.Ctx, s *AptRepositorySpec) error {
 	return aptUpdate(c, true)
 }
 
-func (repoImpl) Delete(c *resource.Ctx, s *AptRepositorySpec, _ state.Ownership, d repoData) error {
+func (repoImpl) Delete(c *resource.Ctx, s *AptRepositorySpec, d repoData) error {
 	for path := range s.files() {
 		if b, ok := d.Backups[path]; ok {
 			if err := restoreBackup(b, path); err != nil {

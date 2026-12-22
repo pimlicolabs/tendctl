@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
@@ -232,19 +233,17 @@ func TestLocaleOwnedIsDeleted(t *testing.T) {
 		h.fixture("localedef -i pt_BR -f ISO-8859-1 pt_BR", "localedef --delete-from-archive pt_BR pt_BR.iso88591")
 		h.fixture("sed -i 's/^# de_CH.UTF-8 UTF-8$/de_CH.UTF-8 UTF-8/' /etc/locale.gen && locale-gen --keep-existing",
 			"localedef --delete-from-archive de_CH.utf8")
-		cfg := h.graph(`
+		const both = `
 locale "pt" { name = "pt_BR" }
-locale "de" { name = "de_CH.UTF-8" }`)
+locale "de" { name = "de_CH.UTF-8" }`
+		cfg := h.graph(both)
 		p := h.apply(cfg)
 		if got := summary(p); got != "locale.de:create(adopt) locale.pt:create(adopt)" && got != "locale.pt:create(adopt) locale.de:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		changed, err := h.target.Own(context.Background(), []string{"locale.pt", "locale.de"})
-		if err != nil || len(changed) != 2 {
-			t.Fatalf("own: %q %v", changed, err)
-		}
-		if p := h.plan(cfg); !p.Empty() || p.HasDrift() {
-			t.Fatalf("after own: %+v", p)
+		cfg = h.graph(both + imported("locale.pt") + imported("locale.de"))
+		if p := h.apply(cfg); p.Count(engine.Import) != 2 || len(p.Changes) != 2 {
+			t.Fatalf("import: %s", summary(p))
 		}
 
 		if got := summary(h.apply(h.graph(""))); got != "locale.de:delete locale.pt:delete" && got != "locale.pt:delete locale.de:delete" {

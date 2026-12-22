@@ -569,7 +569,8 @@ func npmRestores(own state.Ownership, s *NpmPackageSpec, installed bool, version
 	return own == state.Adopted && s.Version != "" && orig != nil && (!installed || version != orig.Version)
 }
 
-func (npmImpl) Delete(c *resource.Ctx, s *NpmPackageSpec, own state.Ownership, d npmData) error {
+func (npmImpl) Delete(c *resource.Ctx, s *NpmPackageSpec, d npmData) error {
+	own := state.Owned // TODO(ownership): remove
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
 		return err

@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path"
@@ -197,6 +198,13 @@ func newSSHHost(t *testing.T) *host {
 		defer h.target.Close()
 		g := h.graph("")
 		p, err := h.target.Plan(context.Background(), g)
+		if err == nil && len(p.Problems) > 0 {
+			// What the test adopted is its fixtures': their undo removes it.
+			for _, pr := range p.Problems {
+				g.Removed = append(g.Removed, graph.Removed{From: pr.Address, OnRemove: graph.OnRemoveForget})
+			}
+			p, err = h.target.Plan(context.Background(), g)
+		}
 		if err == nil {
 			_, err = h.target.Apply(context.Background(), g, p, nil)
 		}
@@ -439,6 +447,9 @@ func (h *host) plan(g *graph.Graph) *engine.Plan {
 func (h *host) apply(g *graph.Graph) *engine.Plan {
 	h.t.Helper()
 	p := h.plan(g)
+	if err := p.Err(); err != nil {
+		h.t.Fatal(err)
+	}
 	if _, err := h.target.Apply(context.Background(), g, p, nil); err != nil {
 		h.t.Fatal(err)
 	}
@@ -448,12 +459,41 @@ func (h *host) apply(g *graph.Graph) *engine.Plan {
 	return p
 }
 
+// undecided plans g, which must need a decision about exactly the resources
+// at addrs, in plan order, and checks that an apply refuses it.
+func (h *host) undecided(g *graph.Graph, addrs ...string) *engine.Plan {
+	h.t.Helper()
+	p := h.plan(g)
+	var got []string
+	for _, pr := range p.Problems {
+		got = append(got, pr.Address)
+	}
+	if !slices.Equal(got, addrs) {
+		h.t.Fatalf("the plan needs decisions about %q, want %q: %+v", got, addrs, p)
+	}
+	if _, err := h.target.Apply(context.Background(), g, p, nil); err == nil || !strings.Contains(err.Error(), engine.ErrUndecided.Error()) {
+		h.t.Fatalf("applied a plan that needs decisions: %v", err)
+	}
+	return p
+}
+
+// removed is a removed block: h.graph(removed("file.x", "forget")).
+func removed(from, onRemove string) string {
+	return fmt.Sprintf("\nremoved {\n  from      = %s\n  on_remove = %q\n}\n", from, onRemove)
+}
+
+// imported is an import block.
+func imported(to string) string { return fmt.Sprintf("\nimport {\n  to = %s\n}\n", to) }
+
 func summary(p *engine.Plan) string {
 	var out []string
 	for _, c := range p.Changes {
 		s := c.Address + ":" + string(c.Action)
 		if c.Adopt {
 			s += "(adopt)"
+		}
+		if c.Import {
+			s += "(import)"
 		}
 		out = append(out, s)
 	}

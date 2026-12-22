@@ -500,8 +500,8 @@ func TestSnapPackageCreate(t *testing.T) {
 	var logs []string
 	s := snapSpec(t, `{"name":"xy","channel":"latest/edge","classic":true,"revision":28,"hold":true,"options":{"b":"8080","a":"ok"}}`)
 	d, own, err := SnapPackage.Create(snapCtx(&logs), s)
-	if err != nil || own != state.Owned || string(d) != "{}" {
-		t.Fatalf("create: %s %s %v", d, own, err)
+	if err != nil || own || string(d) != "{}" {
+		t.Fatalf("create: %v %v %v", d, own, err)
 	}
 	want := []string{
 		"wait system seed.loaded",
@@ -541,8 +541,8 @@ func TestSnapPackageCreate(t *testing.T) {
 	log = fakeSnapCLI(t, "exit 0")
 	s = snapSpec(t, `{"name":"xy","channel":"latest/edge","options":{"a":"x"}}`)
 	d, own, err = SnapPackage.Create(snapCtx(&logs), s)
-	if err != nil || own != state.Adopted {
-		t.Fatalf("adopt: %s %v", own, err)
+	if err != nil || !own {
+		t.Fatalf("adopt: %v %v", own, err)
 	}
 	var data snapData
 	if err := json.Unmarshal(d, &data); err != nil {

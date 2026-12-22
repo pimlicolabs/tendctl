@@ -19,7 +19,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // SysctlSpec is a kernel parameter.
@@ -614,7 +613,7 @@ func (sysctlImpl) Update(c *resource.Ctx, s *SysctlSpec, cur sysctlObserved, _ s
 // those of the keys the kernel changes with it, then restores what was at
 // the drop-in's path, or removes the drop-in. Other files are never
 // touched, so the next boot gives the key what they say.
-func (sysctlImpl) Delete(c *resource.Ctx, s *SysctlSpec, _ state.Ownership, d sysctlData) error {
+func (sysctlImpl) Delete(c *resource.Ctx, s *SysctlSpec, d sysctlData) error {
 	orig, ok, err := d.original()
 	if err != nil {
 		return err

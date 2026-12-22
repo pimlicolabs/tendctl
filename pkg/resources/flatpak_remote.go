@@ -300,7 +300,8 @@ func remoteModifyArgs(current, want flatpakRemoteObserved) []string {
 // Delete deletes a remote tend added, which flatpak refuses while refs
 // installed from it remain, and restores an adopted one's keyring, URL and
 // state as Create found them.
-func (flatpakRemoteImpl) Delete(c *resource.Ctx, s *FlatpakRemoteSpec, own state.Ownership, d flatpakRemoteData) error {
+func (flatpakRemoteImpl) Delete(c *resource.Ctx, s *FlatpakRemoteSpec, d flatpakRemoteData) error {
+	own := state.Owned // TODO(ownership): remove
 	in, ok, err := flatpakInstallation(c, s.User)
 	if err != nil || !ok {
 		return err

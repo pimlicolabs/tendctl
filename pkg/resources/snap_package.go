@@ -713,7 +713,8 @@ func snapInstalledFiles(name string) (bool, error) {
 	return false, nil
 }
 
-func (snapImpl) Delete(c *resource.Ctx, s *SnapPackageSpec, own state.Ownership, d snapData) error {
+func (snapImpl) Delete(c *resource.Ctx, s *SnapPackageSpec, d snapData) error {
+	own := state.Owned // TODO(ownership): remove
 	up, err := snapdUp()
 	if err != nil {
 		return err

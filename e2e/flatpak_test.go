@@ -1012,8 +1012,8 @@ flatpak_remote "a" {
 		if got := fpPins(h); got != "runtime/org.tend.Platform/x86_64/1" {
 			t.Fatalf("pins: %q", got)
 		}
-		if _, err := h.target.Own(context.Background(), []string{"flatpak_package.platform"}); err != nil {
-			t.Fatal(err)
+		if got := summary(h.apply(h.graph(remote+fpFrom("platform", "org.tend.Platform", "a", `branch = "1"`)+imported("flatpak_remote.a")+imported("flatpak_package.platform"), "key.asc", key))); got != "flatpak_remote.a:import(import) flatpak_package.platform:import(import)" {
+			t.Fatalf("plan: %s", got)
 		}
 		logs := fpApplyLogs(h, h.graph(remote, "key.asc", key))
 		if want := "keeping runtime/org.tend.Platform/x86_64/1: org.tend.Hello needs it"; !slices.Contains(logs, want) {

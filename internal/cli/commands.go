@@ -17,6 +17,7 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/agent"
 	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
 )
 
@@ -204,7 +205,7 @@ func agentCmd() *cobra.Command {
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return agent.Facts(os.Stdout) },
 	})
-	for _, name := range []string{"plan", "apply", "own"} {
+	for _, name := range []string{"plan", "apply", "import"} {
 		var input string
 		c := &cobra.Command{
 			Use:  name,
@@ -222,36 +223,43 @@ func agentCmd() *cobra.Command {
 	return cmd
 }
 
-func ownCmd() *cobra.Command {
+func importCmd() *cobra.Command {
 	var f flags
 	cmd := &cobra.Command{
-		Use:   "own <address>...",
-		Short: "Mark adopted resources as owned, so removing them deletes them",
-		Long: "Mark adopted resources as owned, as if tend had created them. Removing an adopted\n" +
-			"resource from the config restores what was there before tend managed it; removing\n" +
-			"an owned one deletes it. Use this when tend takes over a host another tool set up,\n" +
-			"for the resources that tool created. It changes only tend's state on the host.",
-		Args: cobra.MinimumNArgs(1),
-		RunE: func(cmd *cobra.Command, addrs []string) error {
-			t, err := f.target()
+		Use:   "import <address> [id]",
+		Short: "Make what is on one host tend's own, as if tend had created it",
+		Long: "Make what is on one host tend's own, as if tend had created it: removing it from the\n" +
+			"config then deletes it, without asking what to do. The resource must be in the config.\n" +
+			"One tend adopted becomes its own at once. One it does not manage yet is taken over by\n" +
+			"the next apply, whose plan shows it. The id names what to take over for a type that\n" +
+			"needs one, such as a cron_job's command. An import block does the same on every host.\n" +
+			"It changes only tend's state on the host.",
+		Args: cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			imp := graph.Import{To: args[0]}
+			if len(args) == 2 {
+				imp.ID = args[1]
+			}
+			t, g, err := prepare(cmd, &f)
 			if err != nil {
 				return err
 			}
 			defer t.Close()
-			owned, err := t.Own(cmd.Context(), addrs)
+			imported, err := t.Import(cmd.Context(), g, imp)
 			if err != nil {
 				return err
 			}
-			if len(owned) == 0 {
-				fmt.Println("Nothing to change: tend already owns them.")
-				return nil
-			}
-			for _, a := range owned {
-				fmt.Println("owned:", a)
+			for _, i := range imported {
+				if i.Pending {
+					fmt.Printf("%s: the next apply takes it over\n", i.Address)
+				} else {
+					fmt.Printf("%s: tend's own now\n", i.Address)
+				}
 			}
 			return nil
 		},
 	}
+	f.addConfig(cmd)
 	f.addTarget(cmd)
 	return cmd
 }

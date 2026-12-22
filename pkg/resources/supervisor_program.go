@@ -371,10 +371,8 @@ func (supervisorProgramImpl) Create(c *resource.Ctx, s *SupervisorProgramSpec, e
 		return d, err
 	}
 	path := l.program(s.Name)
-	own := state.Owned
 	putBack := func() error { return removeFile(path) }
 	if existing != nil {
-		own = state.Adopted
 		d.Running = upCount(st.Procs) > 0
 		if d.Backup, err = moveToBackup(c, path, path); err != nil {
 			return d, err
@@ -387,7 +385,7 @@ func (supervisorProgramImpl) Create(c *resource.Ctx, s *SupervisorProgramSpec, e
 	}
 	if err := l.converge(c, s, reloaded); err != nil {
 		// A failed Create leaves nothing: undo it as its removal would.
-		if uerr := (supervisorProgramImpl{}).Delete(c, s, own, d); uerr != nil {
+		if uerr := (supervisorProgramImpl{}).Delete(c, s, d); uerr != nil {
 			return d, fmt.Errorf("%w; and undoing it: %w", err, uerr)
 		}
 		return d, err
@@ -495,7 +493,8 @@ func startedInRun(c *resource.Ctx, name, proc string) bool {
 // Delete works on the file, and tells supervisord only when it answers:
 // with supervisord stopped or supervisor removed, the file is gone, so its
 // next start does not load the program.
-func (supervisorProgramImpl) Delete(c *resource.Ctx, s *SupervisorProgramSpec, own state.Ownership, d supervisorData) error {
+func (supervisorProgramImpl) Delete(c *resource.Ctx, s *SupervisorProgramSpec, d supervisorData) error {
+	own := state.Owned // TODO(ownership): remove
 	l, err := supervisorPaths()
 	if err != nil {
 		return err

@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // SELinuxPortSpec is the SELinux type of a port or a range of ports.
@@ -125,7 +124,7 @@ func (impl selinuxPortImpl) Update(c *resource.Ctx, s *SELinuxPortSpec, _ selinu
 
 // Delete puts back the local record the port had, from D alone, whatever
 // the ownership: deleteArgs.
-func (impl selinuxPortImpl) Delete(c *resource.Ctx, s *SELinuxPortSpec, _ state.Ownership, d selinuxPortData) error {
+func (impl selinuxPortImpl) Delete(c *resource.Ctx, s *SELinuxPortSpec, d selinuxPortData) error {
 	if err := selinuxEnabled("selinux_port"); err != nil {
 		return err
 	}

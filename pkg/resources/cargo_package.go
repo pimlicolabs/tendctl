@@ -1158,7 +1158,8 @@ func cargoRemoving(s *CargoPackageSpec) error {
 	return fmt.Errorf("cargo is needed to remove cargo_package %q: remove it before cargo (depends_on), or set lifecycle { on_remove = \"forget\" }", cargoImpl{}.ID(s))
 }
 
-func (cargoImpl) Delete(c *resource.Ctx, s *CargoPackageSpec, own state.Ownership, d cargoData) error {
+func (cargoImpl) Delete(c *resource.Ctx, s *CargoPackageSpec, d cargoData) error {
+	own := state.Owned // TODO(ownership): remove
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
 		return err

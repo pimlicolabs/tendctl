@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestMountNormalize(t *testing.T) {
@@ -710,7 +709,7 @@ func TestMountFstabOnlyRecordsMounted(t *testing.T) {
 	}
 	on := *s
 	on.FstabOnly = false
-	if err := (mountImpl{}).Delete(c, &on, state.Adopted, d); err != nil {
+	if err := (mountImpl{}).Delete(c, &on, d); err != nil {
 		t.Fatal(err)
 	}
 	if got := mountRan(t, log); got != nil {
@@ -773,7 +772,7 @@ func TestMountDeleteRestoresOptions(t *testing.T) {
 		}
 		mountinfoAt(t, "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n30 2 0:40 / "+point+" rw - "+k.fstype+" "+k.source+" rw\n")
 		d := mountData{Lines: []origLine{{Index: 0, Text: []byte(original + "\n")}}, WasMounted: k.source}
-		if err := (mountImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+		if err := (mountImpl{}).Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 		if got := mountRan(t, log); !reflect.DeepEqual(got, k.cmds) {

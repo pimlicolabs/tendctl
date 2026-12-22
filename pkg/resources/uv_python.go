@@ -13,7 +13,6 @@ import (
 	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // UvPythonSpec is a CPython release uv installs, with its command.
@@ -515,7 +514,7 @@ func (uvPythonImpl) Update(c *resource.Ctx, s *UvPythonSpec, _ uvPythonObserved,
 
 // Delete works from d alone, whatever the ownership: a created Python's d
 // is empty, so every release of its minor version goes.
-func (impl uvPythonImpl) Delete(c *resource.Ctx, s *UvPythonSpec, _ state.Ownership, d uvPythonData) error {
+func (impl uvPythonImpl) Delete(c *resource.Ctx, s *UvPythonSpec, d uvPythonData) error {
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
 		return err

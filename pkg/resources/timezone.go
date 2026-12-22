@@ -13,7 +13,6 @@ import (
 	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // TimezoneSpec is the host's time zone.
@@ -391,7 +390,7 @@ func (timezoneImpl) Update(c *resource.Ctx, s *TimezoneSpec, cur timezoneObserve
 // alone, whoever brought the zone into the config: a create planned
 // without /etc/localtime can find the link a tzdata installed earlier in
 // the same apply made, and keeps it.
-func (timezoneImpl) Delete(c *resource.Ctx, s *TimezoneSpec, own state.Ownership, d timezoneData) error {
+func (timezoneImpl) Delete(c *resource.Ctx, s *TimezoneSpec, d timezoneData) error {
 	changed, err := restoreTimezone(d)
 	if err != nil || !changed {
 		return err

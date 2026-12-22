@@ -742,7 +742,7 @@ func TestDnfPackageDelete(t *testing.T) {
 			var logs []string
 			c := busyCtx(context.Background(), &logs)
 			c.Declared = tc.declared
-			err := (dnfImpl{}).Delete(c, &tc.spec, tc.own, tc.data)
+			err := (dnfImpl{}).Delete(c, &tc.spec, tc.data)
 			if (err == nil && tc.err != "") || (err != nil && err.Error() != tc.err) {
 				t.Fatalf("err %v, want %q", err, tc.err)
 			}

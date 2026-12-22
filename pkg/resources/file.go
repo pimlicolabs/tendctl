@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // FileSpec is a regular file with fixed content.
@@ -77,21 +76,11 @@ type fileObserved struct {
 	Attributes []string `json:"attributes,omitempty"`
 }
 
-type fileData struct {
-	// Backup holds the original content of an adopted file.
-	Backup string `json:"backup,omitempty"`
-	// Original is the adopted file's metadata.
-	Original *meta `json:"original,omitempty"`
-	// Attributes are the adopted file's flags among the four, recorded
-	// whether or not the spec manages them.
-	Attributes []string `json:"attributes,omitempty"`
-}
-
 type fileImpl struct{}
 
 // File manages a regular file.
-var File = resource.Define[FileSpec, fileObserved, fileData]("file",
-	"A regular file with fixed content. Removing it deletes the file, or restores the original if the file existed before tend managed it.",
+var File = resource.Define[FileSpec, fileObserved, struct{}]("file",
+	"A regular file with fixed content. Removing it deletes the file.",
 	true, fileImpl{})
 
 func (fileImpl) ID(s *FileSpec) string { return s.Path }
@@ -144,89 +133,31 @@ func (fileImpl) SecretPaths(c *resource.Ctx, s *FileSpec) []string {
 	return followLinks(s.Path)
 }
 
-func (fileImpl) Create(c *resource.Ctx, s *FileSpec, existing *fileObserved) (fileData, error) {
-	var d fileData
+func (fileImpl) Create(c *resource.Ctx, s *FileSpec, _ *fileObserved) (struct{}, error) {
+	var none struct{}
 	if err := checkParent(s.Path); err != nil {
-		return d, err
+		return none, err
 	}
-	// A path locked by hand is refused before anything is taken. A file
-	// whose attributes the spec manages may be locked: writeFile lifts it.
+	// A file whose attributes the spec manages may be locked: writeFile
+	// lifts it. One locked by hand is refused.
 	if s.Attributes == nil {
 		if err := refuseLocked(s.Path); err != nil {
-			return d, err
+			return none, err
 		}
 	}
 	if err := refuseLockedDir(filepath.Dir(s.Path)); err != nil {
-		return d, err
+		return none, err
 	}
-	if existing != nil {
-		original, err := os.ReadFile(s.Path)
-		if err != nil {
-			return d, err
-		}
-		flags, _, err := readFlags(s.Path)
-		if err != nil {
-			return d, err
-		}
-		if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
-			return d, err
-		}
-		d.Backup = backupPath(c, s.Path, s.Path)
-		if err := os.WriteFile(d.Backup, original, 0o600); err != nil {
-			return d, fmt.Errorf("back up %s: %w", s.Path, err)
-		}
-		m := existing.meta
-		d.Original, d.Attributes = &m, attrNames(flags)
-	}
-	if err := writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate); err != nil {
-		// A failed Create leaves nothing, so the next plan adopts the file
-		// afresh.
-		if d.Backup != "" {
-			os.Remove(d.Backup)
-		}
-		return fileData{}, err
-	}
-	return d, nil
+	return none, writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate)
 }
 
-func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ fileData) error {
+func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ struct{}) error {
 	if current.SHA256 != sha256Hex(s.bytes()) {
 		return writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate)
 	}
 	return withAttributes(s.Path, s.Attributes, func() error { return applyMeta(s.Path, s.meta()) })
 }
 
-func (fileImpl) Delete(c *resource.Ctx, s *FileSpec, own state.Ownership, d fileData) error {
-	if own != state.Adopted || d.Backup == "" {
-		return removeUnlocked(s.Path, s.Attributes != nil, removeFile)
-	}
-	original, err := os.ReadFile(d.Backup)
-	if err != nil {
-		return fmt.Errorf("read backup: %w", err)
-	}
-	// Only what differs now is restored, and the flags only when the last
-	// spec managed them: a lock set by hand on a file tend left as it found
-	// it does not block the removal.
-	attrs := managedOriginal(s.Attributes, d.Attributes)
-	fi, err := lstat(s.Path)
-	if err != nil {
-		return err
-	}
-	same := fi != nil && fi.Mode().IsRegular()
-	if same {
-		sum, err := sha256File(s.Path)
-		if err != nil {
-			return err
-		}
-		same = sum == sha256Hex(original)
-	}
-	if same {
-		err = restoreMeta(s.Path, fi, *d.Original, attrs)
-	} else {
-		err = writeFile(s.Path, original, *d.Original, attrs, "")
-	}
-	if err != nil {
-		return err
-	}
-	return os.Remove(d.Backup)
+func (fileImpl) Delete(c *resource.Ctx, s *FileSpec, _ struct{}) error {
+	return removeUnlocked(s.Path, s.Attributes != nil, removeFile)
 }
