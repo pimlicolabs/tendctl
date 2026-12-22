@@ -989,3 +989,111 @@ npm_package "dir" {
 		}
 	})
 }
+
+// What ignore_changes keeps stays through a change of anything else, and
+// through a trigger: a version upgraded by hand while a missing command is
+// linked again, and a command replaced or deleted by hand while the version
+// changes.
+func TestNpmPackageIgnoreChanges(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		npmTool(h)
+		npmTarballs(h)
+		const nm = "/usr/local/lib/node_modules"
+		const bin = "/usr/local/bin"
+		cfg := func(name, version, source, ignore, build string) *graph.Graph {
+			if source != "" {
+				source = `source = "` + npmFiles + "/" + source + `"`
+			}
+			return h.graph(`
+file "build" {
+  path    = "` + npmFiles + `/build-id"
+  content = "` + build + `"
+}
+npm_package "p" {
+  name     = "` + name + `"
+  version  = "` + version + `"
+  triggers = [file.build]
+  ` + source + `
+  lifecycle {
+    ignore_changes = ["` + ignore + `"]
+  }
+}`)
+		}
+		unchanged := func(g *graph.Graph) {
+			t.Helper()
+			if got := summary(h.plan(g)); got != "" {
+				t.Fatalf("ignored: %s", got)
+			}
+		}
+		applies := func(g *graph.Graph, want string) {
+			t.Helper()
+			if got := summary(h.apply(g)); got != want {
+				t.Fatalf("got %s, want %s", got, want)
+			}
+		}
+		const update, trigger = "npm_package.p:update", "file.build:update npm_package.p:trigger"
+
+		// From the registry.
+		semver := func(version, build string) *graph.Graph { return cfg("semver", version, "", "version", build) }
+		h.apply(semver("7.6.3", "1"))
+		npmBy(h, "install semver@7.6.2")
+		unchanged(semver("7.6.3", "1"))
+		h.sh("rm " + bin + "/semver")
+		applies(semver("7.6.3", "1"), update)
+		if got := h.sh(bin + "/semver 1.2.3"); got != "1.2.3\n" || npmVersion(h, nm+"/semver") != "7.6.2" {
+			t.Fatalf("a repair: %q, version %s", got, npmVersion(h, nm+"/semver"))
+		}
+		applies(semver("7.6.3", "2"), trigger)
+		if v := npmVersion(h, nm+"/semver"); v != "7.6.2" {
+			t.Fatalf("a trigger: version %s", v)
+		}
+		// Changed in the config, it is no longer ignored.
+		applies(semver("7.6.1", "2"), update)
+		if v := npmVersion(h, nm+"/semver"); v != "7.6.1" {
+			t.Fatalf("another version: %s", v)
+		}
+		h.apply(h.graph(""))
+
+		// From a source, which holds the config's version alone.
+		says := func(want string) {
+			t.Helper()
+			if got := h.sh(bin + "/tnt; " + bin + "/tend-npm-test"); got != want+"\n"+want+"\n" {
+				t.Fatalf("tnt: %q, want %s", got, want)
+			}
+		}
+		one := func(build string) *graph.Graph {
+			return cfg("tend-npm-test", "1.0.0", "tend-npm-test-1.0.0.tgz", "version", build)
+		}
+		h.apply(one("1"))
+		npmBy(h, "install "+npmFiles+"/tend-npm-test-2.0.0.tgz")
+		unchanged(one("1"))
+		h.sh("rm " + bin + "/tnt")
+		applies(one("1"), update)
+		says("2.0.0")
+		applies(one("2"), trigger)
+		says("2.0.0")
+		h.apply(h.graph(""))
+
+		// The commands ignored, and the version changed.
+		tool := func(version, build string) *graph.Graph {
+			return cfg("tend-npm-test", version, "tend-npm-test-"+version+".tgz", "problems", build)
+		}
+		h.apply(tool("1.0.0", "1"))
+		h.fixture("rm "+bin+"/tnt "+bin+"/tend-npm-test && printf mine > "+bin+"/tnt", "rm -f "+bin+"/tnt")
+		unchanged(tool("1.0.0", "1"))
+		kept := func(what, version string) {
+			t.Helper()
+			if got := h.sh("cat " + bin + "/tnt; ls -A " + bin + " | grep tend || true"); got != "mine" || npmVersion(h, nm+"/tend-npm-test") != version {
+				t.Fatalf("%s: %q, version %s", what, got, npmVersion(h, nm+"/tend-npm-test"))
+			}
+		}
+		applies(tool("2.0.0", "1"), update)
+		kept("another version", "2.0.0")
+		applies(tool("2.0.0", "2"), trigger)
+		kept("a trigger", "2.0.0")
+		h.apply(h.graph(""))
+		if npmPresent(h, nm+"/tend-npm-test") || h.sh("cat "+bin+"/tnt") != "mine" {
+			t.Fatal(h.sh("ls -lA " + bin + " " + nm))
+		}
+	})
+}
