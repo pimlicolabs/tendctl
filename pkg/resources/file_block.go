@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -176,8 +174,7 @@ func (fileBlockImpl) Update(c *resource.Ctx, s *FileBlockSpec, _ fileBlockObserv
 }
 
 func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, _ struct{}) error {
-	// Nothing at path, or a link to nothing: there is no block.
-	if _, err := os.Stat(s.Path); errors.Is(err, fs.ErrNotExist) {
+	if !leadsToFile(s.Path) {
 		return nil
 	}
 	drop, err := dropEmptied(c, s.Path)

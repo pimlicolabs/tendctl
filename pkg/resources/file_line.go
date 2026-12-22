@@ -3,10 +3,14 @@ package resources
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -22,7 +26,7 @@ type FileLineSpec struct {
 	// create, sensitive and validate say how to place, make, show and check
 	// them.
 	Absent    bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Delete every line that matches regexp, instead of keeping line. Removing the resource leaves the file as it is."`
-	Create    bool   `hcl:"create,optional" json:"create,omitempty" doc:"Create the file when it is missing, with mode 0644 and its directory's owner and group; the directory must exist. Removing the resource deletes a file tend created, by this or another resource, when deleting its line leaves nothing in it and no other resource in the config manages it."`
+	Create    bool   `hcl:"create,optional" json:"create,omitempty" doc:"Create the file when it is missing, with mode 0644 and its directory's owner and group; the directory must exist. Removing the resource deletes a file tend created, by this or another resource, when nothing is left in it and no other resource in the config manages it."`
 	Sensitive bool   `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the lines in plans: plans show only each line's SHA-256, and a change to the file, by this or another resource, shows as sensitive, without a diff. Set it on lines that hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
 	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\"."`
 
@@ -120,7 +124,8 @@ type fileLineObserved struct {
 
 type fileLineData struct {
 	// Added is set when no line matched and Create added one, rather than
-	// changed one that was there. Update never adds the line: while none
+	// changed one that was there, or when Create took over one that another
+	// file_line had added (keptLines). Update never adds the line: while none
 	// matches, the resource reads as absent, and Create makes it again.
 	Added bool `json:"added,omitempty"`
 }
@@ -129,7 +134,7 @@ type fileLineImpl struct{}
 
 // FileLine manages one line in a text file.
 var FileLine = resource.Define[FileLineSpec, fileLineObserved, fileLineData]("file_line",
-	"A line in a text file, such as a setting in a config file a package installs: after an apply it is the only line that matches regexp, or that equals line when regexp is unset. The first matching line is replaced and the others are deleted; when none matches, the line is added. With absent = true, every matching line is deleted instead. The file keeps its owner, permissions, ACLs and SELinux label. Removing it deletes a line it added, unless that line was changed since, and leaves every other line as it is.",
+	"A line in a text file, such as a setting in a config file a package installs: after an apply it is the only line that matches regexp, or that equals line when regexp is unset. The first matching line is replaced and the others are deleted; when none matches, the line is added. With absent = true, every matching line is deleted instead. The file keeps its owner, permissions, ACLs and SELinux label. Removing it deletes a line it added, unless that line was changed since or another file_line keeps it too, and leaves every other line as it is.",
 	false, fileLineImpl{})
 
 func (fileLineImpl) ID(s *FileLineSpec) string {
@@ -226,7 +231,7 @@ func (fileLineImpl) Create(c *resource.Ctx, s *FileLineSpec, existing *fileLineO
 	}
 	if _, err := editFile(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) {
 		out, orig := convergeLines(old, s.rule())
-		d.Added = !s.Absent && len(orig) == 0
+		d.Added = !s.Absent && (len(orig) == 0 || slices.Contains(*keptLines(c), s.place()))
 		return out, nil
 	}); err != nil {
 		return fileLineData{}, err
@@ -246,23 +251,65 @@ func (fileLineImpl) Update(c *resource.Ctx, s *FileLineSpec, _ fileLineObserved,
 	return err
 }
 
-// Delete deletes the line if Create added it. It looks for the line as tend
-// wrote it, not for regexp: another line that matches by now is someone
-// else's.
+// leadsToFile is false when there is no file at path, or at the end of the
+// links there: a removal has nothing to do.
+func leadsToFile(path string) bool {
+	_, err := os.Stat(path)
+	return !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)
+}
+
+// filePlace is a line in a file, whichever name of the file led there.
+type filePlace struct{ file, line string }
+
+func (s *FileLineSpec) place() filePlace {
+	file, err := filepath.EvalSymlinks(s.Path)
+	if err != nil {
+		file = s.Path // no file there yet
+	}
+	return filePlace{file, s.Line}
+}
+
+// keptLines holds the lines tend had added that Delete left in this run,
+// because another file_line in the config keeps them too: one that is
+// created after that, such as the replacement, has tend's own line.
+func keptLines(c *resource.Ctx) *[]filePlace {
+	return resource.RunValue[[]filePlace](c, "file_line kept")
+}
+
+// keptByAnother reports whether a file_line in the config keeps the same
+// line in the same file.
+func (s *FileLineSpec) keptByAnother(c *resource.Ctx) bool {
+	for _, spec := range c.Declared {
+		if o, ok := spec.(*FileLineSpec); ok && !o.Absent && o.Line == s.Line && o.place() == s.place() {
+			return true
+		}
+	}
+	return false
+}
+
+// Delete deletes the line if Create added it, and the file if tend created
+// it and nothing is left in it. It looks for the line as tend wrote it, not
+// for regexp: another line that matches by now is someone else's.
 func (fileLineImpl) Delete(c *resource.Ctx, s *FileLineSpec, d fileLineData) error {
-	if s.Absent || !d.Added {
+	if !leadsToFile(s.Path) {
 		return nil
 	}
-	if _, err := os.Stat(s.Path); errors.Is(err, os.ErrNotExist) {
+	added := d.Added && !s.Absent
+	if added && s.keptByAnother(c) {
+		kept := keptLines(c)
+		*kept = append(*kept, s.place())
 		return nil
 	}
 	drop, err := dropEmptied(c, s.Path)
 	if err != nil {
 		return err
 	}
+	if !added && !drop {
+		return nil
+	}
 	emptied := false
 	_, err = editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) {
-		out, _ := convergeLines(old, lineRule{Match: func(text string) bool { return text == s.Line }})
+		out, _ := convergeLines(old, lineRule{Match: func(text string) bool { return added && text == s.Line }})
 		// Deleted rather than written: no content is left to validate.
 		if drop && len(out) == 0 {
 			emptied = true
@@ -283,5 +330,6 @@ func (fileLineImpl) ManagedPaths(c *resource.Ctx, s *FileLineSpec) ([]string, er
 }
 
 // DeleteBeforeReplace: a new regexp usually matches the line the old
-// resource added, whose removal would then delete the new one's line.
+// resource added. Created first, the new resource would take it for one that
+// was there, and the old one's removal would then delete it.
 func (fileLineImpl) DeleteBeforeReplace() {}

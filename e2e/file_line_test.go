@@ -770,3 +770,84 @@ file_line "b" {
 		}
 	})
 }
+
+// A file tend created and other resources emptied goes with the last one
+// that keeps it, also when that one has no line of its own in it.
+func TestFileLineAbsentDeletesTheCreatedFile(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const path = "/etc/tend-absent-last.conf"
+		h.fixture("true", "rm -f "+path)
+		const absent = `
+file_line "no_k" {
+  path   = "` + path + `"
+  regexp = "^k="
+  absent = true
+}`
+		h.apply(h.graph(`
+file_line "a" {
+  path   = "` + path + `"
+  line   = "a=1"
+  create = true
+}` + absent))
+		h.apply(h.graph(absent))
+		if got := h.sh("stat -c %s " + path); got != "0\n" {
+			t.Fatalf("size: %s", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists(path) {
+			t.Fatal("the empty file tend created is left")
+		}
+	})
+}
+
+// A line another file_line in the config keeps too stays when the one that
+// added it leaves, or is replaced: it never goes missing in between.
+func TestFileLineAnotherKeepsTheLine(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const path, link = "/etc/tend-shared-line.conf", "/etc/tend-shared-line-link.conf"
+		fileLineFixture(h, path, "a\nz\n")
+		h.fixture("ln -s "+path+" "+link, "rm -f "+link)
+		const exact = `
+file_line "exact" {
+  path         = "` + path + `"
+  line         = "x=1"
+  insert_after = "^a"
+}`
+		keyed := func(re string) string {
+			return `
+file_line "keyed" {
+  path   = "` + link + `"
+  regexp = "` + re + `"
+  line   = "x=1"
+}`
+		}
+		content := func(want string) {
+			t.Helper()
+			if got := h.sh("cat " + path); got != want {
+				t.Fatalf("file: %q, want %q", got, want)
+			}
+		}
+		h.apply(h.graph(exact))
+		h.apply(h.graph(exact + keyed("^x=")))
+		if got := summary(h.apply(h.graph(keyed("^x=")))); got != "file_line.exact:delete" {
+			t.Fatalf("got %s", got)
+		}
+		content("a\nx=1\nz\n")
+		// keyed found the line, so it leaves it.
+		h.apply(h.graph(""))
+		content("a\nx=1\nz\n")
+
+		// Moved to another resource, then given another regexp, the line
+		// stays where it is, and stays tend's own.
+		h.sh("sed -i '/^x=1$/d' " + path)
+		h.apply(h.graph(exact))
+		h.apply(h.graph(keyed("^x=")))
+		content("a\nx=1\nz\n")
+		if got := summary(h.apply(h.graph(keyed("^x=\\\\d")))); got != "file_line.keyed:replace" {
+			t.Fatalf("got %s", got)
+		}
+		content("a\nx=1\nz\n")
+		h.apply(h.graph(""))
+		content("a\nz\n")
+	})
+}

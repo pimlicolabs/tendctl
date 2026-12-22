@@ -538,6 +538,40 @@ file_block "b" {
 	})
 }
 
+// A new marker for an adopted block needs a decision about the old one:
+// forget leaves it beside the new block, delete takes it away.
+func TestFileBlockAdoptedIsReplaced(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		for on, want := range map[string]string{"forget": "a\n# BEGIN old\nx\n# END old\n", "delete": "a\n"} {
+			path := "/etc/tend-block-replaced-" + on
+			h.fixture("printf 'a\\n# BEGIN old\\ny\\n# END old\\n' > "+path, "rm -f "+path)
+			cfg := func(marker, lifecycle string) *graph.Graph {
+				return h.graph(`
+file_block "b" {
+  path    = "` + path + `"
+  marker  = "# {mark} ` + marker + `"
+  content = "x"
+  ` + lifecycle + `
+}`)
+			}
+			h.apply(cfg("old", ""))
+			h.undecided(cfg("new", ""), "file_block.b")
+			h.apply(cfg("new", `lifecycle { on_remove = "`+on+`" }`))
+			if got := h.sh("cat " + path); got != want+"# BEGIN new\nx\n# END new\n" {
+				t.Fatalf("%s: replaced: %q", on, got)
+			}
+			// The new block is tend's own.
+			h.apply(cfg("new", ""))
+			if got := summary(h.apply(h.graph(""))); got != "file_block.b:delete" {
+				t.Fatalf("%s: got %s", on, got)
+			}
+			if got := h.sh("cat " + path); got != want {
+				t.Fatalf("%s: after removal: %q", on, got)
+			}
+		}
+	})
+}
+
 // A sensitive block's lines are in no plan: it hides the file, so another
 // block's change in it shows as sensitive too, until an apply removes it.
 func TestFileBlockSensitiveNeighbour(t *testing.T) {

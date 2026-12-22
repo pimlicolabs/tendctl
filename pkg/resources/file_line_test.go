@@ -301,6 +301,31 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		}
 	})
 
+	t.Run("a line another file_line keeps stays, and is tend's own there", func(t *testing.T) {
+		path := filepath.Join(dir, "shared")
+		os.WriteFile(path, []byte("a\n"), 0o644)
+		old, by := spec(path, `"line":"x=1"`), spec(path, `"line":"x=1","regexp":"^x="`)
+		d, err := impl.Create(&resource.Ctx{}, old, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run := &resource.Ctx{Declared: map[string]any{"file_line other": by, "file_line absent": spec(path, `"regexp":"^y","absent":true`)}}
+		if err := impl.Delete(run, old, d); err != nil || read(path) != "a\nx=1\n" {
+			t.Fatalf("%v %q", err, read(path))
+		}
+		if d, err = impl.Create(run, by, &fileLineObserved{}); err != nil || !d.Added {
+			t.Fatalf("%+v %v", d, err)
+		}
+		// Only the same line in the same file counts.
+		other := &resource.Ctx{Declared: map[string]any{
+			"file_line line": spec(path, `"line":"x=2","regexp":"^x="`),
+			"file_line path": spec(filepath.Join(dir, "elsewhere"), `"line":"x=1"`),
+		}}
+		if err := impl.Delete(other, by, d); err != nil || read(path) != "a\n" {
+			t.Fatalf("%v %q", err, read(path))
+		}
+	})
+
 	t.Run("missing file without create", func(t *testing.T) {
 		path := filepath.Join(dir, "missing")
 		_, err := impl.Create(c, spec(path, `"line":"a=1"`), nil)
@@ -377,6 +402,24 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		fi, err := os.Stat(path)
 		if err != nil || fi.Size() != 0 || fi.Mode().Perm() != 0o600 {
 			t.Fatalf("kept file: %v %v", fi, err)
+		}
+	})
+
+	t.Run("created file emptied by others is deleted without a line of its own", func(t *testing.T) {
+		path := filepath.Join(dir, "created-absent")
+		if _, err := impl.Create(c, spec(path, `"line":"a=1","create":true`), nil); err != nil {
+			t.Fatal(err)
+		}
+		absent := spec(path, `"regexp":"^b=","absent":true`)
+		if err := impl.Delete(c, absent, fileLineData{}); err != nil || read(path) != "a=1\n" {
+			t.Fatalf("%v %q", err, read(path))
+		}
+		os.Truncate(path, 0)
+		if err := impl.Delete(c, absent, fileLineData{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("emptied file kept")
 		}
 	})
 
@@ -526,6 +569,28 @@ func TestFileLineIsASetting(t *testing.T) {
 		}
 		if !FileLine.IsSetting(nil, s) {
 			t.Errorf("%s is not a setting", raw)
+		}
+	}
+}
+
+// Removal finds nothing to do when the directory the file was in is gone,
+// or is a file by now.
+func TestFileLineAndBlockDeleteWithoutTheirDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := &resource.Ctx{}
+	for _, path := range []string{filepath.Join(dir, "gone", "x.conf"), filepath.Join(dir, "file", "x.conf")} {
+		s, err := decodeFileLine(t, `{"path":"`+path+`","line":"a=1"}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := (fileLineImpl{}).Delete(c, s, fileLineData{Added: true}); err != nil {
+			t.Errorf("file_line %s: %v", path, err)
+		}
+		if err := (fileBlockImpl{}).Delete(c, blockOf(t, path, "x", "", ""), struct{}{}); err != nil {
+			t.Errorf("file_block %s: %v", path, err)
 		}
 	}
 }
