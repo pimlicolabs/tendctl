@@ -48,6 +48,9 @@ type Ctx struct {
 	// replaced resource is deleted first (DeleteBeforeReplace), the resource
 	// itself is not in it, but in Replacement.
 	Declared map[string]any
+	// Forgotten holds the keys of Declared that a forgotten record alone
+	// has: what it describes stays on the host, and no apply changes it.
+	Forgotten map[string]bool
 	// Replacement is the decoded spec of the resource that is created right
 	// after the record being deleted, or nil: a file_line whose replacement
 	// finds its line leaves it where it is.

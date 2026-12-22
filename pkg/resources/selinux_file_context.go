@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,7 +20,7 @@ import (
 // SELinuxFileContextSpec is a local SELinux file context: a type for the
 // paths a regular expression matches, or an equivalence.
 type SELinuxFileContextSpec struct {
-	Path  string `hcl:"path" json:"path" doc:"The paths, as semanage's file spec: a regular expression matched against whole paths, such as \"/srv/www(/.*)?\" for /srv/www and everything in it, starting with a fixed directory. It covers the paths it matches and everything in them. Of two local mappings matching a path, the one added last wins: give a more specific mapping inside another's (a longer fixed start, or an exact path) that one in triggers, so it comes after it and wins again whenever it changes. With equal, a plain absolute path."`
+	Path  string `hcl:"path" json:"path" doc:"The paths, as semanage's file spec: a regular expression matched against whole paths, such as \"/srv/www(/.*)?\" for /srv/www and everything in it, starting with a fixed directory. It covers the paths it matches and everything in them. Of two local mappings matching a path, the one added last wins: give a more specific mapping inside another's (a longer fixed start, or an exact path) that one in triggers, so it comes after it and wins again whenever it changes. Two mappings to different types that match the same path, neither more specific, fail the plan. With equal, a plain absolute path."`
 	Type  string `hcl:"type,optional" json:"type,omitempty" doc:"The SELinux type they get, such as \"httpd_sys_content_t\"; \"<<none>>\" makes relabeling leave them alone. Set type or equal."`
 	Equal string `hcl:"equal,optional" json:"equal,omitempty" doc:"Label path and everything in it as the same paths under this directory are labeled (semanage fcontext -e), such as \"/var/lib/containers\" for container storage moved to path = \"/data/containers\". No other selinux_file_context can be under path: map the same path under equal instead. Set type or equal."`
 }
@@ -194,7 +195,15 @@ func (selinuxFileContextImpl) Desired(c *resource.Ctx, s *SELinuxFileContextSpec
 		return selinuxFileContextObserved{}, err
 	}
 	want, err := s.want(c)
-	return selinuxFileContextObserved{fcontextLocal: want}, err
+	if err != nil {
+		return selinuxFileContextObserved{}, err
+	}
+	if s.Type != "" {
+		if err := s.checkRivals(c, others, want.Type, eq); err != nil {
+			return selinuxFileContextObserved{}, err
+		}
+	}
+	return selinuxFileContextObserved{fcontextLocal: want}, nil
 }
 
 func (selinuxFileContextImpl) Create(c *resource.Ctx, s *SELinuxFileContextSpec, existing *selinuxFileContextObserved) (struct{}, error) {
@@ -655,6 +664,86 @@ func (s *SELinuxFileContextSpec) equivalentToAnother(others []*SELinuxFileContex
 		}
 	}
 	return nil
+}
+
+// checkRivals fails when s, whose canonical type is typ, and a mapping of
+// others to another type would take turns winning. Neither is more specific,
+// so each counts as shadowed at a path both label from the top (heads) while
+// the other is the newest (Read), and is added again. A forgotten mapping is
+// no rival: nothing adds it again.
+func (s *SELinuxFileContextSpec) checkRivals(c *resource.Ctx, others []*SELinuxFileContextSpec, typ string, eq fcEquivalences) error {
+	var rivals []*SELinuxFileContextSpec
+	prefix, _ := regexp.MustCompile(s.Path).LiteralPrefix()
+	for _, o := range others {
+		if o.Type == "" || o.Type == s.Type || c.Forgotten[SELinuxFileContext.Name+" "+o.Path] || slices.Compare(fcSpecificity(o.Path, false), fcSpecificity(s.Path, false)) != 0 {
+			continue
+		}
+		// Of two fixed starts, one starts the other, or no path has both.
+		if p, _ := regexp.MustCompile(o.Path).LiteralPrefix(); !strings.HasPrefix(p, prefix) && !strings.HasPrefix(prefix, p) {
+			continue
+		}
+		want, err := o.want(c)
+		if err != nil {
+			return err
+		}
+		if want.Type != typ {
+			rivals = append(rivals, o)
+		}
+	}
+	if len(rivals) == 0 {
+		return nil
+	}
+	paths, err := s.covered()
+	if err != nil {
+		return err
+	}
+	local, err := readLocalSpecs()
+	if err != nil {
+		return err
+	}
+	return s.contested(c, paths, rivals, others, local, eq)
+}
+
+// contested fails when one of rivals labels one of s's paths from the top as
+// s does: those that exist, covered, and those the resources in the config
+// make. Paths a more specific mapping matches, of others or local, are that
+// one's.
+func (s *SELinuxFileContextSpec) contested(c *resource.Ctx, covered []string, rivals, others []*SELinuxFileContextSpec, local []fcSpec, eq fcEquivalences) error {
+	paths := slices.Clone(covered)
+	for _, p := range slices.Sorted(maps.Keys(c.Managed)) {
+		if !c.Leaving[p] && s.heads(p, eq) && !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
+	specs := slices.Clone(local)
+	for _, o := range others {
+		if o.Type != "" {
+			specs = append(specs, fcSpec{spec: o.Path})
+		}
+	}
+	for _, p := range s.probePaths(paths, s.innerMappings(specs), eq) {
+		for _, o := range rivals {
+			if o.heads(p, eq) {
+				return fmt.Errorf("%s and %s both match %s, and neither is more specific: SELinux gives it the type of the one added last, so each apply would add the other again; make one more specific (a longer fixed start), or split the paths", s.Path, o.Path, p)
+			}
+		}
+	}
+	return nil
+}
+
+// heads reports whether the spec matches p and no directory p is in: p is
+// one of the paths covered would return, if it were there.
+func (s *SELinuxFileContextSpec) heads(p string, eq fcEquivalences) bool {
+	re := s.anchored()
+	if !re.MatchString(eq.key(p)) {
+		return false
+	}
+	for d := filepath.Dir(p); d != p; p, d = d, filepath.Dir(d) {
+		if re.MatchString(eq.key(d)) {
+			return false
+		}
+	}
+	return true
 }
 
 // covered are the paths the spec labels, each with everything in it: for

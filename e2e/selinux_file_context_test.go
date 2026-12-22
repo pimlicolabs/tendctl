@@ -1071,3 +1071,56 @@ selinux_file_context "fc" {
 		fcLabels(h, "var_t", "/srv/tend-fc", "/srv/tend-fc/a")
 	})
 }
+
+// TestSELinuxFileContextEquallySpecific: two mappings of different types,
+// neither more specific than the other, that both match a path would take
+// turns winning, one apply after the other: the plan fails, also before the
+// path is there. Ones that share no path, or give one type, are fine, and a
+// forgotten one is no rival: nothing adds its mapping again.
+func TestSELinuxFileContextEquallySpecific(t *testing.T) {
+	onHosts(t, fcHosts, func(t *testing.T, h *host) {
+		fcHost(h)
+		const base = "/srv/tend-fc"
+		const sites, apps = base + "/(www|web)(/.*)?", base + "/(web|api)(/.*)?"
+		mapping := func(name, path, typ string) string {
+			return fmt.Sprintf(`
+selinux_file_context %q {
+  path = %q
+  type = %q
+}`, name, path, typ)
+		}
+		web := `
+directory "web" {
+  path = "` + base + `/web"
+}`
+		both := mapping("sites", sites, "httpd_sys_content_t") + mapping("apps", apps, "httpd_sys_rw_content_t")
+		fails := func(what, src string) {
+			t.Helper()
+			_, err := h.target.Plan(context.Background(), h.graph(src))
+			if err == nil || !strings.Contains(err.Error(), "both match "+base+"/web, and neither is more specific") {
+				t.Fatalf("%s: %v", what, err)
+			}
+		}
+		fcTree(h, base, "www/a", "api/c")
+		h.apply(h.graph(both))
+		fails("a path the apply makes", both+web)
+		h.sh("mkdir " + base + "/web && touch " + base + "/web/b && restorecon -R " + base)
+		fails("an existing path", both)
+
+		// The one that leaves is out of the way, forgotten or deleted.
+		h.fixture("true", "semanage fcontext -d "+quote(apps)+" 2>/dev/null; true")
+		g := h.graph(mapping("sites", sites, "httpd_sys_content_t") + removed("selinux_file_context.apps", "forget"))
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err != nil {
+			t.Fatal(err)
+		}
+		h.apply(g)
+		fcLabels(h, "httpd_sys_content_t", base+"/www/a", base+"/web/b")
+		h.sh("semanage fcontext -d " + quote(apps))
+
+		// One is more specific, or both give one type.
+		h.apply(h.graph(mapping("sites", sites, "httpd_sys_content_t") + mapping("apps", base+"/web(/.*)?", "httpd_sys_rw_content_t")))
+		h.apply(h.graph(mapping("sites", sites, "httpd_sys_content_t") + mapping("apps", apps, "httpd_sys_content_t")))
+		fcLabels(h, "httpd_sys_content_t", base+"/www/a", base+"/web/b", base+"/api")
+		h.apply(h.graph(""))
+	})
+}

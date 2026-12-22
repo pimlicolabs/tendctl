@@ -581,6 +581,36 @@ func TestEquivalentToAnother(t *testing.T) {
 	}
 }
 
+// TestContested: two mappings, neither more specific, that both label a path
+// from the top would take turns winning there.
+func TestContested(t *testing.T) {
+	spec := func(path string) *SELinuxFileContextSpec { return &SELinuxFileContextSpec{Path: path, Type: "etc_t"} }
+	sites, apps := spec("/srv/(www|web)(/.*)?"), spec("/srv/(web|api)(/.*)?")
+	for _, tc := range []struct {
+		name    string
+		s, o    *SELinuxFileContextSpec
+		covered []string
+		c       resource.Ctx
+		local   []fcSpec
+		eq      fcEquivalences
+		want    string
+	}{
+		{name: "exists", s: sites, o: apps, covered: []string{"/srv/www", "/srv/web"}, want: "/srv/web"},
+		{name: "no shared path yet", s: sites, o: apps, covered: []string{"/srv/www"}},
+		{name: "made by the config", s: sites, o: apps, c: resource.Ctx{Managed: map[string]bool{"/srv/web": true, "/srv/web/a": true}}, want: "/srv/web"},
+		{name: "in a shared path", s: sites, o: apps, c: resource.Ctx{Managed: map[string]bool{"/srv/web/a": true}}},
+		{name: "leaves the config", s: sites, o: apps, c: resource.Ctx{Managed: map[string]bool{"/srv/web": true}, Leaving: map[string]bool{"/srv/web": true}}},
+		{name: "the fixed start", s: spec("/srv/www(/.*)?"), o: spec("/srv/www(/.+)?"), want: "/srv/www"},
+		{name: "a more specific one has it", s: sites, o: apps, covered: []string{"/srv/web"}, local: []fcSpec{{spec: "/srv/web(/.*)?"}}},
+		{name: "through an equivalence", s: sites, o: apps, covered: []string{"/data"}, eq: fcEquivalences{local: [][2]string{{"/data", "/srv/web"}}}, want: "/data"},
+	} {
+		err := tc.s.contested(&tc.c, tc.covered, []*SELinuxFileContextSpec{tc.o}, []*SELinuxFileContextSpec{tc.o}, tc.local, tc.eq)
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.s.Path+" and "+tc.o.Path+" both match "+tc.want+", and")) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+}
+
 func TestParseMatchpathcon(t *testing.T) {
 	out := "/srv/www\tsystem_u:object_r:httpd_sys_content_t:s0\nmatchpathcon: a warning\n/srv/a b\t<<none>>\n/srv/x\tsystem_u:object_r:var_t:s0\n"
 	got, err := parseMatchpathcon(out, []string{"/srv/www", "/srv/a b", "/srv/x"})
