@@ -958,21 +958,6 @@ func restorecon(c *resource.Ctx, roots []string, dryRun bool) (string, error) {
 	return runRestorecon(c, roots, args...)
 }
 
-// runRestorecon runs restorecon with args over paths and returns its
-// output; no paths gives "". The paths go on standard input,
-// NUL-separated: restorecon expands globs in them, so they are escaped.
-func runRestorecon(c *resource.Ctx, paths []string, args ...string) (string, error) {
-	if len(paths) == 0 {
-		return "", nil
-	}
-	var in strings.Builder
-	for _, p := range paths {
-		in.WriteString(globEscape(p, ""))
-		in.WriteByte(0)
-	}
-	return c.Run(resource.Command{Name: "restorecon", Args: append(args, "-0", "-f", "-"), Stdin: in.String()})
-}
-
 // labeledPath is a path and the type of its label.
 type labeledPath struct{ path, typ string }
 

@@ -155,8 +155,9 @@ func TestLabelNew(t *testing.T) {
 	}
 
 	// Enabled, enforcing or permissive: one run, the paths NUL-separated,
-	// any byte in a name passing.
-	paths := []string{"/usr/local/bin/bat", "/home/dev/.local/bin/a b\nc", "/usr/local/bin/-rf"}
+	// any byte in a name passing; restorecon expands globs, so their
+	// characters are escaped.
+	paths := []string{"/usr/local/bin/bat", "/home/dev/.local/bin/a b\nc", "/usr/local/bin/-rf", "/usr/local/bin/[*?{a,b}"}
 	for i, mode := range []string{"1", "0"} {
 		if err := os.WriteFile(filepath.Join(selinuxDir, "enforce"), []byte(mode), 0o644); err != nil {
 			t.Fatal(err)
@@ -168,7 +169,7 @@ func TestLabelNew(t *testing.T) {
 			t.Fatalf("enforce %s: restorecon ran with %q", mode, got)
 		}
 		got, err := os.ReadFile(stdin)
-		if want := "/usr/local/bin/bat\x00/home/dev/.local/bin/a b\nc\x00/usr/local/bin/-rf\x00"; err != nil || string(got) != want {
+		if want := "/usr/local/bin/bat\x00/home/dev/.local/bin/a b\nc\x00/usr/local/bin/-rf\x00/usr/local/bin/\\[\\*\\?\\{a,b\\}\x00"; err != nil || string(got) != want {
 			t.Fatalf("enforce %s: stdin %q, %v; want %q", mode, got, err, want)
 		}
 	}
@@ -176,6 +177,17 @@ func TestLabelNew(t *testing.T) {
 	// No paths: nothing runs.
 	if err := labelNew(c); err != nil || len(readLines(t, args)) != 2 {
 		t.Fatalf("no paths: %v, runs %q", err, readLines(t, args))
+	}
+
+	// labelTree: the same, recursive.
+	if err := labelTree(c, "/usr/local/share/gems", "/usr/local/lib64/gems/ruby"); err != nil {
+		t.Fatal(err)
+	}
+	if got := readLines(t, args); len(got) != 3 || got[2] != "-R -i -0 -f -" {
+		t.Fatalf("labelTree: restorecon ran with %q", got)
+	}
+	if got, err := os.ReadFile(stdin); err != nil || string(got) != "/usr/local/share/gems\x00/usr/local/lib64/gems/ruby\x00" {
+		t.Fatalf("labelTree: stdin %q, %v", got, err)
 	}
 
 	// restorecon's failure is returned with its output.
