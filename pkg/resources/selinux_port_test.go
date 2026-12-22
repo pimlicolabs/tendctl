@@ -158,36 +158,6 @@ tend_other_port_t              dccp     18522
 	}
 }
 
-func TestSELinuxPortDeleteArgs(t *testing.T) {
-	del := []string{"port", "-d", "-p", "tcp", "8080"}
-	mod := []string{"port", "-m", "-t", "http_cache_port_t", "-p", "tcp", "8080"}
-	add := []string{"port", "-a", "-t", "http_cache_port_t", "-p", "tcp", "8080"}
-	for _, tc := range []struct {
-		name   string
-		local  string
-		exists bool
-		orig   string
-		want   []string
-	}{
-		{"created, tend's record there", "http_port_t", true, "", del},
-		{"created, someone else's type there", "ssh_port_t", true, "", del},
-		{"created, deleted by hand", "", false, "", nil},
-		{"policy port, tend's override there", "http_port_t", true, "", del},
-		{"policy port, override deleted by hand", "", true, "", nil},
-		{"local record, its type there", "http_cache_port_t", true, "http_cache_port_t", nil},
-		{"local record, another type there", "http_port_t", true, "http_cache_port_t", mod},
-		{"local record, only the policy's there", "", true, "http_cache_port_t", mod},
-		{"local record, nothing there", "", false, "http_cache_port_t", add},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := deleteArgs("tcp", "8080", tc.local, tc.exists, selinuxPortData{Local: tc.orig})
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("got %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
 // fakeSemanagePorts puts a semanage on PATH that lists the local records
 // in <dir>/local and every record in <dir>/all, and fails a change with
 // the text in <dir>/fail when it exists. It returns the log of its
@@ -241,9 +211,8 @@ func TestSELinuxPortReadCreateDelete(t *testing.T) {
 		if _, ok, err := impl.Read(c, spec); ok || err != nil {
 			t.Fatalf("read: %v, %v", ok, err)
 		}
-		d, err := impl.Create(c, spec, nil)
-		if err != nil || d != (selinuxPortData{}) {
-			t.Fatalf("create: %+v, %v", d, err)
+		if _, err := impl.Create(c, spec, nil); err != nil {
+			t.Fatal(err)
 		}
 		if got := readLines(t, args); !reflect.DeepEqual(got, []string{
 			"port --list --noheading --locallist",
@@ -257,41 +226,38 @@ func TestSELinuxPortReadCreateDelete(t *testing.T) {
 		}
 	})
 
-	t.Run("a policy port is modified", func(t *testing.T) {
+	t.Run("a port only the policy defines is absent, and modified", func(t *testing.T) {
 		_, args := fakeSemanagePorts(t, "", policy)
 		c, _ := ctx()
-		o, ok, err := impl.Read(c, spec)
-		if !ok || err != nil || o.Type != "http_cache_port_t" {
-			t.Fatalf("read: %+v, %v, %v", o, ok, err)
+		if _, ok, err := impl.Read(c, spec); ok || err != nil {
+			t.Fatalf("read: %v, %v", ok, err)
 		}
-		d, err := impl.Create(c, spec, &o)
-		if err != nil || d != (selinuxPortData{}) {
-			t.Fatalf("create: %+v, %v", d, err)
+		if _, err := impl.Create(c, spec, nil); err != nil {
+			t.Fatal(err)
 		}
-		if got := readLines(t, args)[2:]; !reflect.DeepEqual(got, []string{
-			"port --list --noheading --locallist",
+		if got := readLines(t, args)[1:]; !reflect.DeepEqual(got, []string{
+			"port --list --noheading",
 			"port -m -t http_port_t -p tcp 8080",
 		}) {
 			t.Fatalf("semanage ran with %q", got)
 		}
 	})
 
-	t.Run("a local record is read first", func(t *testing.T) {
+	t.Run("a local record is adopted", func(t *testing.T) {
 		_, args := fakeSemanagePorts(t, local, policy+local)
 		c, _ := ctx()
 		o, ok, err := impl.Read(c, spec)
 		if !ok || err != nil || o.Type != "http_port_t" {
 			t.Fatalf("read: %+v, %v, %v", o, ok, err)
 		}
-		if got := readLines(t, args); len(got) != 1 {
-			t.Fatalf("semanage ran with %q", got)
+		// Of the wanted type: nothing runs. Of another one: modified.
+		if _, err := impl.Create(c, spec, &o); err != nil {
+			t.Fatal(err)
 		}
-		// Adopted of the wanted type: nothing runs.
-		d, err := impl.Create(c, spec, &o)
-		if err != nil || d.Local != "http_port_t" {
-			t.Fatalf("create: %+v, %v", d, err)
+		if _, err := impl.Create(c, spec, &selinuxPortObserved{Type: "ssh_port_t"}); err != nil {
+			t.Fatal(err)
 		}
-		if got := readLines(t, args); len(got) != 2 {
+		if got := readLines(t, args)[1:]; !reflect.DeepEqual(got, []string{"port -m -t http_port_t -p tcp 8080"}) {
 			t.Fatalf("semanage ran with %q", got)
 		}
 	})
@@ -299,7 +265,7 @@ func TestSELinuxPortReadCreateDelete(t *testing.T) {
 	t.Run("an update modifies", func(t *testing.T) {
 		_, args := fakeSemanagePorts(t, "", policy)
 		c, _ := ctx()
-		if err := impl.Update(c, spec, selinuxPortObserved{Type: "http_cache_port_t"}, selinuxPortData{}); err != nil {
+		if err := impl.Update(c, spec, selinuxPortObserved{Type: "http_cache_port_t"}, struct{}{}); err != nil {
 			t.Fatal(err)
 		}
 		if got := readLines(t, args); !reflect.DeepEqual(got, []string{"port -m -t http_port_t -p tcp 8080"}) {
@@ -307,45 +273,29 @@ func TestSELinuxPortReadCreateDelete(t *testing.T) {
 		}
 	})
 
-	t.Run("removal puts back the local record", func(t *testing.T) {
+	t.Run("removal deletes the local record", func(t *testing.T) {
 		_, args := fakeSemanagePorts(t, local, policy+local)
+		// With SELinux disabled too: the record is in the policy store.
+		selinuxFSAt(t, t.TempDir())
 		c, _ := ctx()
-		if err := impl.Delete(c, spec, selinuxPortData{Local: "http_cache_port_t"}); err != nil {
-			t.Fatal(err)
-		}
-		if got := readLines(t, args); !reflect.DeepEqual(got, []string{
-			"port --list --noheading --locallist",
-			"port -m -t http_cache_port_t -p tcp 8080",
-		}) {
-			t.Fatalf("semanage ran with %q", got)
-		}
-	})
-
-	t.Run("removal adds back a local record that went", func(t *testing.T) {
-		_, args := fakeSemanagePorts(t, "", "")
-		c, _ := ctx()
-		if err := impl.Delete(c, spec, selinuxPortData{Local: "http_cache_port_t"}); err != nil {
-			t.Fatal(err)
-		}
-		if got := readLines(t, args); !reflect.DeepEqual(got, []string{
-			"port --list --noheading --locallist",
-			"port --list --noheading",
-			"port -a -t http_cache_port_t -p tcp 8080",
-		}) {
-			t.Fatalf("semanage ran with %q", got)
-		}
-	})
-
-	t.Run("removal deletes tend's record, whatever the ownership", func(t *testing.T) {
-		_, args := fakeSemanagePorts(t, local, policy+local)
-		c, _ := ctx()
-		if err := impl.Delete(c, spec, selinuxPortData{}); err != nil {
+		if err := impl.Delete(c, spec, struct{}{}); err != nil {
 			t.Fatal(err)
 		}
 		if got := readLines(t, args); !reflect.DeepEqual(got, []string{
 			"port --list --noheading --locallist",
 			"port -d -p tcp 8080",
 		}) {
+			t.Fatalf("semanage ran with %q", got)
+		}
+	})
+
+	t.Run("removal of a record that is gone does nothing", func(t *testing.T) {
+		_, args := fakeSemanagePorts(t, "", policy)
+		c, _ := ctx()
+		if err := impl.Delete(c, spec, struct{}{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := readLines(t, args); !reflect.DeepEqual(got, []string{"port --list --noheading --locallist"}) {
 			t.Fatalf("semanage ran with %q", got)
 		}
 	})
@@ -384,7 +334,7 @@ func TestSELinuxPortReadCreateDelete(t *testing.T) {
 		if _, err := impl.Create(c, spec, nil); !errors.Is(err, errSemanageMissing) {
 			t.Fatalf("create: %v", err)
 		}
-		err := impl.Delete(c, spec, selinuxPortData{})
+		err := impl.Delete(c, spec, struct{}{})
 		if want := `semanage is needed to remove selinux_port "8080/tcp": remove it before policycoreutils-python-utils (depends_on), or set lifecycle { on_remove = "forget" }`; err == nil || err.Error() != want {
 			t.Fatalf("delete: %v", err)
 		}
@@ -396,9 +346,6 @@ func TestSELinuxPortReadCreateDelete(t *testing.T) {
 		want := `SELinux is disabled on this host: selinux_port needs it enabled; guard it with when = host.selinux != "disabled"`
 		if _, _, err := impl.Read(c, spec); err == nil || err.Error() != want {
 			t.Fatalf("read: %v", err)
-		}
-		if err := impl.Delete(c, spec, selinuxPortData{}); err == nil || err.Error() != want {
-			t.Fatalf("delete: %v", err)
 		}
 	})
 }

@@ -87,7 +87,7 @@ selinux_boolean "b" {
 }
 
 // TestSELinuxBooleanInstallsSemanageFirst: semanage, installed in the same
-// apply, comes first; the boolean is created, not adopted.
+// apply, comes first.
 func TestSELinuxBooleanInstallsSemanageFirst(t *testing.T) {
 	onHosts(t, selinuxHosts, func(t *testing.T, h *host) {
 		if !h.selinux() {
@@ -116,15 +116,15 @@ selinux_boolean "b" {
 			t.Fatalf("semanage: %q", got)
 		}
 
-		// The boolean is restored before semanage goes.
+		// The boolean keeps its value.
 		h.apply(h.graph(""))
 		if h.root("command -v semanage").Run() == nil {
 			t.Fatal("semanage is still installed")
 		}
-		if got := sbLive(h, "tend_test"); got != "tend_test --> off" {
+		if got := sbLive(h, "tend_test"); got != "tend_test --> on" {
 			t.Fatalf("getsebool: %q", got)
 		}
-		if got := sbLocal(h, "tend_test"); got != "tend_test=0" {
+		if got := sbLocal(h, "tend_test"); got != "tend_test=1" {
 			t.Fatalf("booleans.local: %q", got)
 		}
 	})
@@ -134,7 +134,7 @@ func TestSELinuxBooleanLifecycle(t *testing.T) {
 	onHosts(t, selinuxHosts, func(t *testing.T, h *host) {
 		sbHost(h)
 		sbTestBoolean(h)
-		if got := summary(h.apply(sbConfig(h, "tend_test", true))); got != "selinux_boolean.b:create(adopt)" {
+		if got := summary(h.apply(sbConfig(h, "tend_test", true))); got != "selinux_boolean.b:create" {
 			t.Fatalf("got %s", got)
 		}
 		if got := sbValues(h, "tend_test"); got != "on/on" {
@@ -185,16 +185,19 @@ func TestSELinuxBooleanLifecycle(t *testing.T) {
 			t.Fatalf("semanage: %q", got)
 		}
 
-		h.apply(h.graph(""))
-		if got := sbValues(h, "tend_test"); got != "off/off" {
+		// A setting: removing it needs no decision and leaves the values.
+		if got := summary(h.apply(h.graph(""))); got != "selinux_boolean.b:delete" {
+			t.Fatalf("removal: %s", got)
+		}
+		if got := sbValues(h, "tend_test"); got != "on/on" {
 			t.Fatalf("semanage after removal: %q", got)
 		}
 	})
 }
 
-// TestSELinuxBooleanAdoptedIsRestored: Ansible's boolean, adopted with the
-// live value already right and the stored one not (pyinfra's no-op case).
-func TestSELinuxBooleanAdoptedIsRestored(t *testing.T) {
+// TestSELinuxBooleanOnlyTheStoredValueDiffers: the live value is already
+// right and the stored one not (pyinfra's no-op case).
+func TestSELinuxBooleanOnlyTheStoredValueDiffers(t *testing.T) {
 	onHosts(t, selinuxHosts, func(t *testing.T, h *host) {
 		sbHost(h)
 		const name = "httpd_can_network_connect"
@@ -202,38 +205,18 @@ func TestSELinuxBooleanAdoptedIsRestored(t *testing.T) {
 		h.sh("setsebool -P " + name + " off && setsebool " + name + " on")
 
 		p := h.apply(sbConfig(h, name, true))
-		if summary(p) != "selinux_boolean.b:create(adopt)" || sbDiff(p.Changes[0].Diff) != "persistent false -> true" {
+		if summary(p) != "selinux_boolean.b:create" || sbDiff(p.Changes[0].Diff) != "persistent false -> true" {
 			t.Fatalf("plan: %+v", p.Changes)
 		}
 		if got := sbValues(h, name); got != "on/on" {
 			t.Fatalf("semanage: %q", got)
 		}
-		h.apply(h.graph(""))
-		if got := sbValues(h, name); got != "on/off" {
-			t.Fatalf("semanage after removal: %q", got)
-		}
-
-		// From (on, on), off is restored to (on, on).
-		h.sh("setsebool -P " + name + " on")
-		if got := summary(h.apply(sbConfig(h, name, false))); got != "selinux_boolean.b:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		if got := sbValues(h, name); got != "off/off" {
-			t.Fatalf("semanage: %q", got)
-		}
-		if got := sbLive(h, name); got != name+" --> off" {
-			t.Fatalf("getsebool: %q", got)
-		}
-		h.apply(h.graph(""))
-		if got := sbValues(h, name); got != "on/on" {
-			t.Fatalf("semanage after removal: %q", got)
-		}
 	})
 }
 
 // TestSELinuxBooleanDefinedInTheSameApply: a module installed earlier in
-// the apply defines the boolean, which is created, not adopted. Removal
-// restores it before the module goes, and leaves no customization.
+// the apply defines the boolean. Removing both leaves no customization: it
+// goes with the module.
 func TestSELinuxBooleanDefinedInTheSameApply(t *testing.T) {
 	onHosts(t, selinuxHosts, func(t *testing.T, h *host) {
 		sbHost(h)
@@ -272,13 +255,13 @@ selinux_boolean "b" {
 }
 
 // TestSELinuxBooleanModuleRemoved: a module removed by hand takes its
-// boolean along: the plan shows it gone, and removal has nothing to restore.
+// boolean along: the plan shows it gone, and removal does nothing.
 func TestSELinuxBooleanModuleRemoved(t *testing.T) {
 	onHosts(t, selinuxHosts, func(t *testing.T, h *host) {
 		sbHost(h)
 		h.fixture("printf '(boolean tend_gone false)' > /var/tmp/tendgone.cil && semodule -i /var/tmp/tendgone.cil && rm -f /var/tmp/tendgone.cil",
 			"if semodule -l | grep -qx tendgone; then semodule -r tendgone; fi")
-		if got := summary(h.apply(sbConfig(h, "tend_gone", true))); got != "selinux_boolean.b:create(adopt)" {
+		if got := summary(h.apply(sbConfig(h, "tend_gone", true))); got != "selinux_boolean.b:create" {
 			t.Fatalf("got %s", got)
 		}
 		h.sh("semodule -r tendgone")
@@ -433,7 +416,7 @@ func TestSELinuxBooleanOldNameWithoutSemanage(t *testing.T) {
 
 // TestSELinuxBooleanSemanageRemoved: semanage removed by hand after the
 // apply. The boolean reads as gone, and creating it again fails naming the
-// package; its removal needs no semanage, as setsebool restores it.
+// package; its removal needs no semanage.
 func TestSELinuxBooleanSemanageRemoved(t *testing.T) {
 	onHosts(t, selinuxHosts, func(t *testing.T, h *host) {
 		sbHost(h)
@@ -453,72 +436,8 @@ func TestSELinuxBooleanSemanageRemoved(t *testing.T) {
 		if got := summary(h.apply(h.graph(""))); got != "selinux_boolean.b:delete" {
 			t.Fatalf("removal: %s", got)
 		}
-		if got := sbLive(h, "tend_test"); got != "tend_test --> off" {
+		if got := sbLive(h, "tend_test"); got != "tend_test --> on" {
 			t.Fatalf("getsebool: %q", got)
-		}
-		if got := sbLocal(h, "tend_test"); got != "tend_test=0" {
-			t.Fatalf("booleans.local: %q", got)
-		}
-	})
-}
-
-// sbSELinuxOff turns SELinux off from the next boot on: selinux=0 for
-// EL9 and later, whose kernels no longer turn it off at boot from
-// /etc/selinux/config, and SELINUX=disabled there for EL8, whose
-// DigitalOcean image boots from /boot/grub2/grub.cfg while grubby writes
-// kernelopts into a grubenv on the EFI partition, which GRUB does not read
-// there. sbSELinuxOn undoes both, relabeling at the next boot.
-const (
-	sbSELinuxOff = "cp -a /etc/selinux/config /var/tmp/tend-selinux-config && sed -i 's/^SELINUX=.*/SELINUX=disabled/' /etc/selinux/config && grubby --update-kernel ALL --args selinux=0"
-	sbSELinuxOn  = "grubby --update-kernel ALL --remove-args selinux && if [ -f /var/tmp/tend-selinux-config ]; then mv /var/tmp/tend-selinux-config /etc/selinux/config && touch /.autorelabel; fi"
-)
-
-// TestSELinuxBooleanDisabledLater: SELinux turned off after the apply. The
-// plan fails, asking for the when guard; with the guard, the removal puts
-// back the stored value, which the boolean gets once SELinux runs again.
-// It boots without SELinux, then with it again, relabeling: last in the
-// file, as it takes minutes.
-func TestSELinuxBooleanDisabledLater(t *testing.T) {
-	onHosts(t, selinuxHosts, func(t *testing.T, h *host) {
-		sbHost(h)
-		h.policyModule("tendoff", "(boolean tend_off false)")
-		h.apply(sbConfig(h, "tend_off", true))
-		if h.root("command -v grubby").Run() != nil {
-			h.install("grubby")
-		}
-		// If the test stops while SELinux is off, it is back from the next
-		// boot on.
-		h.fixture(sbSELinuxOff, sbSELinuxOn)
-		h.reboot()
-		if h.selinux() {
-			t.Fatal("SELinux is still enabled")
-		}
-
-		_, err := h.target.Plan(context.Background(), sbConfig(h, "tend_off", true))
-		if err == nil || !strings.Contains(err.Error(), `SELinux is disabled on this host: selinux_boolean needs it enabled; guard it with when = host.selinux != "disabled"`) {
-			t.Fatalf("plan: %v", err)
-		}
-		guarded := h.graph(`
-selinux_boolean "b" {
-  when  = host.selinux != "disabled"
-  name  = "tend_off"
-  value = true
-}`)
-		if got := summary(h.apply(guarded)); got != "selinux_boolean.b:delete" {
-			t.Fatalf("guarded: %s", got)
-		}
-		// Without SELinux, semanage lists the stored value twice.
-		if got := sbValues(h, "tend_off"); got != "off/off" {
-			t.Fatalf("semanage, SELinux off: %q", got)
-		}
-
-		h.sh(sbSELinuxOn)
-		h.reboot()
-		if !h.selinux() {
-			t.Fatal("SELinux is still disabled")
-		}
-		if got := sbValues(h, "tend_off"); got != "off/off" {
-			t.Fatalf("semanage, SELinux on again: %q", got)
 		}
 	})
 }

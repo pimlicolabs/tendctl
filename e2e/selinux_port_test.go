@@ -236,25 +236,25 @@ selinux_port "dccp" {
 	})
 }
 
-// TestSELinuxPortAdoptedPolicyPortIsRestored: a port the policy defines is
-// modified, and gets the policy's type back at removal, with no local
-// record left.
-func TestSELinuxPortAdoptedPolicyPortIsRestored(t *testing.T) {
+// TestSELinuxPortOfThePolicy: a port only the policy defines is not the
+// resource: tend makes a local record over it, and removing that needs no
+// decision and brings the policy's type back.
+func TestSELinuxPortOfThePolicy(t *testing.T) {
 	onHosts(t, spHosts, func(t *testing.T, h *host) {
 		spHost(h)
 		spModule(h)
 		for _, k := range [][2]string{{"tcp", "18100"}, {"udp", "18200-18210"}} {
 			proto, port := k[0], k[1]
 			p := h.apply(spConfig(h, port, proto, "tend_other_port_t"))
-			if summary(p) != "selinux_port.p:create(adopt)" || spDiff(p.Changes[0].Diff) != "type tend_test_port_t -> tend_other_port_t" {
+			if summary(p) != "selinux_port.p:create" || spDiff(p.Changes[0].Diff) != "type <nil> -> tend_other_port_t" {
 				t.Fatalf("%s/%s: plan: %+v", port, proto, p.Changes)
 			}
 			spCheck(h, proto, port, "tend_other_port_t", "tend_other_port_t", "tend_test_port_t")
 
-			// tend's override deleted by hand: the policy's type is drift.
+			// tend's record deleted by hand.
 			h.sh("semanage port -d -p " + proto + " " + port)
 			p = h.plan(spConfig(h, port, proto, "tend_other_port_t"))
-			if len(p.Drift) != 1 || spDiff(p.Drift[0].Diff) != "type tend_other_port_t -> tend_test_port_t" || summary(p) != "selinux_port.p:update" {
+			if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "selinux_port.p:create" {
 				t.Fatalf("%s/%s: plan: %+v", port, proto, p)
 			}
 			h.apply(spConfig(h, port, proto, "tend_other_port_t"))
@@ -267,40 +267,75 @@ func TestSELinuxPortAdoptedPolicyPortIsRestored(t *testing.T) {
 		// The distribution's policy: 8080/tcp is http_cache_port_t's.
 		spKeep(h, "tcp", "8080")
 		spCheck(h, "tcp", "8080", "", "http_cache_port_t")
-		if got := summary(h.apply(spConfig(h, "8080", "tcp", "http_port_t"))); got != "selinux_port.p:create(adopt)" {
+		if got := summary(h.apply(spConfig(h, "8080", "tcp", "http_port_t"))); got != "selinux_port.p:create" {
 			t.Fatalf("8080: got %s", got)
 		}
 		spCheck(h, "tcp", "8080", "http_port_t", "http_cache_port_t", "http_port_t")
 		h.apply(h.graph(""))
 		spCheck(h, "tcp", "8080", "", "http_cache_port_t")
 
-		// 22/tcp already of the wanted type: adopted with no change, and
-		// nothing to undo.
+		// 22/tcp has the wanted type already: a local record of the same
+		// type, which goes again.
 		spKeep(h, "tcp", "22")
-		p := h.apply(spConfig(h, "22", "tcp", "ssh_port_t"))
-		if summary(p) != "selinux_port.p:create(adopt)" || len(p.Changes[0].Diff) != 0 {
-			t.Fatalf("22: plan: %+v", p.Changes)
+		if got := summary(h.apply(spConfig(h, "22", "tcp", "ssh_port_t"))); got != "selinux_port.p:create" {
+			t.Fatalf("22: got %s", got)
 		}
-		spCheck(h, "tcp", "22", "", "ssh_port_t")
+		spCheck(h, "tcp", "22", "ssh_port_t", "ssh_port_t", "ssh_port_t")
 		h.apply(h.graph(""))
 		spCheck(h, "tcp", "22", "", "ssh_port_t")
 	})
 }
 
-// TestSELinuxPortAdoptedLocalIsRestored: a local record made outside tend
-// gets its type back at removal.
-func TestSELinuxPortAdoptedLocalIsRestored(t *testing.T) {
+// TestSELinuxPortAdopted: a local record made outside tend is adopted, and
+// removing it needs a decision.
+func TestSELinuxPortAdopted(t *testing.T) {
 	onHosts(t, spHosts, func(t *testing.T, h *host) {
 		spHost(h)
 		spModule(h)
-		h.fixture("semanage port -a -t tend_test_port_t -p tcp 18450", "semanage port -d -p tcp 18450")
+		h.fixture("semanage port -a -t tend_test_port_t -p tcp 18450", "semanage port -d -p tcp 18450 2>/dev/null || true")
 		p := h.apply(spConfig(h, "18450", "tcp", "tend_other_port_t"))
 		if summary(p) != "selinux_port.p:create(adopt)" || spDiff(p.Changes[0].Diff) != "type tend_test_port_t -> tend_other_port_t" {
 			t.Fatalf("plan: %+v", p.Changes)
 		}
 		spCheck(h, "tcp", "18450", "tend_other_port_t", "tend_other_port_t")
-		h.apply(h.graph(""))
+
+		h.undecided(h.graph(""), "selinux_port.p")
+		h.apply(h.graph(removed("selinux_port.p", "forget")))
+		spCheck(h, "tcp", "18450", "tend_other_port_t", "tend_other_port_t")
+
+		if got := summary(h.apply(spConfig(h, "18450", "tcp", "tend_other_port_t"))); got != "selinux_port.p:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(removed("selinux_port.p", "delete")))
+		spCheck(h, "tcp", "18450", "")
+
+		// Replaced by a range around it: forgotten, it is in the way, and
+		// stays; deleted, it goes first.
+		h.sh("semanage port -a -t tend_test_port_t -p tcp 18450")
+		h.fixture("true", "semanage port -d -p tcp 18450-18455 2>/dev/null || true")
+		h.apply(spConfig(h, "18450", "tcp", "tend_test_port_t"))
+		h.undecided(spConfig(h, "18450-18455", "tcp", "tend_test_port_t"), "selinux_port.p")
+		wider := func(onRemove string) *graph.Graph {
+			return h.graph(`
+selinux_port "p" {
+  port = "18450-18455"
+  type = "tend_test_port_t"
+  lifecycle {
+    on_remove = "` + onRemove + `"
+  }
+}`)
+		}
+		g := wider("forget")
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), "local port records cannot overlap: remove the other one first") {
+			t.Fatalf("forgotten: %v", err)
+		}
 		spCheck(h, "tcp", "18450", "tend_test_port_t", "tend_test_port_t")
+		h.apply(spConfig(h, "18450", "tcp", "tend_test_port_t"))
+		if got := summary(h.apply(wider("delete"))); got != "selinux_port.p:replace" {
+			t.Fatalf("got %s", got)
+		}
+		spCheck(h, "tcp", "18450", "")
+		spCheck(h, "tcp", "18450-18455", "tend_test_port_t", "tend_test_port_t")
 	})
 }
 
@@ -446,5 +481,59 @@ selinux_port "p" {
 }`)); !p.Empty() {
 			t.Fatalf("guarded: %s", summary(p))
 		}
+	})
+}
+
+// spSELinuxOff turns SELinux off from the next boot on: selinux=0 for
+// EL9 and later, whose kernels no longer turn it off at boot from
+// /etc/selinux/config, and SELINUX=disabled there for EL8, whose
+// DigitalOcean image boots from /boot/grub2/grub.cfg while grubby writes
+// kernelopts into a grubenv on the EFI partition, which GRUB does not read
+// there. spSELinuxOn undoes both, relabeling at the next boot.
+const (
+	spSELinuxOff = "cp -a /etc/selinux/config /var/tmp/tend-selinux-config && sed -i 's/^SELINUX=.*/SELINUX=disabled/' /etc/selinux/config && grubby --update-kernel ALL --args selinux=0"
+	spSELinuxOn  = "grubby --update-kernel ALL --remove-args selinux && if [ -f /var/tmp/tend-selinux-config ]; then mv /var/tmp/tend-selinux-config /etc/selinux/config && touch /.autorelabel; fi"
+)
+
+// TestSELinuxPortDisabledLater: SELinux turned off after the apply. The
+// plan fails, asking for the when guard; with the guard, the removal
+// deletes the record from the policy store. It boots without SELinux, then
+// with it again, relabeling: last in the file, as it takes minutes.
+func TestSELinuxPortDisabledLater(t *testing.T) {
+	onHosts(t, spHosts, func(t *testing.T, h *host) {
+		spHost(h)
+		spKeep(h, "tcp", "18480")
+		h.apply(spConfig(h, "18480", "tcp", "http_port_t"))
+		if h.root("command -v grubby").Run() != nil {
+			h.install("grubby")
+		}
+		// If the test stops while SELinux is off, it is back from the next
+		// boot on.
+		h.fixture(spSELinuxOff, spSELinuxOn)
+		h.reboot()
+		if h.selinux() {
+			t.Fatal("SELinux is still enabled")
+		}
+
+		_, err := h.target.Plan(context.Background(), spConfig(h, "18480", "tcp", "http_port_t"))
+		if err == nil || !strings.Contains(err.Error(), `SELinux is disabled on this host: selinux_port needs it enabled; guard it with when = host.selinux != "disabled"`) {
+			t.Fatalf("plan: %v", err)
+		}
+		if got := summary(h.apply(h.graph(`
+selinux_port "p" {
+  when = host.selinux != "disabled"
+  port = 18480
+  type = "http_port_t"
+}`))); got != "selinux_port.p:delete" {
+			t.Fatalf("guarded: %s", got)
+		}
+		spCheck(h, "tcp", "18480", "")
+
+		h.sh(spSELinuxOn)
+		h.reboot()
+		if !h.selinux() {
+			t.Fatal("SELinux is still disabled")
+		}
+		spCheck(h, "tcp", "18480", "")
 	})
 }
