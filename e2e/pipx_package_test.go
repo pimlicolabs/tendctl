@@ -1265,3 +1265,58 @@ pipx_package "t" {
 		}
 	})
 }
+
+// A person's own links to commands in the environment, which pipx did not
+// make, survive a reinstall, as long as what they lead to does.
+func TestPipxPackageKeepsOwnLinks(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pipxTool(h)
+		pipxWheels(h)
+		pipxOptHome(h)
+		cfg := func(deps bool, inject string) *graph.Graph {
+			return h.graph(`
+pipx_package "d" {
+  name         = "tend-pipx-dep"
+  source       = "` + pipxWheelPath("tend-pipx-dep", "1.0") + `"
+  include_deps = ` + strconv.FormatBool(deps) + `
+  inject       = [` + inject + `]
+}`)
+		}
+		h.apply(cfg(false, `"typing-extensions"`))
+		const bin = "/opt/pipx/venvs/tend-pipx-dep/bin/"
+		// A dependency's command under its own name, and under another; one
+		// to a file the reinstall does not bring back.
+		h.fixture("touch "+bin+"tend-byhand && ln -s "+bin+"pycowsay /usr/local/bin/pycowsay && ln -s "+bin+"pycowsay /usr/local/bin/tend-cow && ln -s "+bin+"tend-byhand /usr/local/bin/tend-byhand",
+			"rm -f /usr/local/bin/pycowsay /usr/local/bin/tend-cow /usr/local/bin/tend-byhand")
+		if p := h.plan(cfg(false, `"typing-extensions"`)); !p.Empty() || p.HasDrift() {
+			t.Fatalf("links by hand: %s", summary(p))
+		}
+		links := func() string {
+			t.Helper()
+			return h.sh("for l in pycowsay tend-cow tend-byhand; do readlink /usr/local/bin/$l || echo none; done")
+		}
+
+		// Dropping an injected package reinstalls it.
+		logs, err := pipxApplyLogs(h, cfg(false, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := links(); got != bin+"pycowsay\n"+bin+"pycowsay\nnone\n" {
+			t.Fatalf("after a reinstall: %q, logs %q", got, logs)
+		}
+		if got := h.sh("/usr/local/bin/tend-cow moo"); !strings.Contains(got, "moo") {
+			t.Fatalf("tend-cow: %q", got)
+		}
+		if want := "not linking /usr/local/bin/tend-byhand again: " + bin + "tend-byhand is gone"; !slices.Contains(logs, want) {
+			t.Fatalf("logs %q, want %q", logs, want)
+		}
+		pipxLabels(h, "/usr/local/bin/pycowsay", "/usr/local/bin/tend-cow")
+
+		// With include_deps pycowsay is pipx's link, and goes without it.
+		h.apply(cfg(true, ""))
+		h.apply(cfg(false, ""))
+		if got := links(); got != "none\n"+bin+"pycowsay\nnone\n" {
+			t.Fatalf("after include_deps: %q", got)
+		}
+	})
+}

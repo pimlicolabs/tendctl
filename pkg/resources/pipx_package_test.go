@@ -749,6 +749,45 @@ func TestPipxHold(t *testing.T) {
 	}
 }
 
+// A link pipx made is told from one a person made to the same environment.
+func TestPipxLinked(t *testing.T) {
+	sc := pipxTestScope("dev", "/home/dev")
+	venv := pipxVenv(sc, "black")
+	link := func(name, target string) pipxLink {
+		return pipxLink{Dir: sc.Bin, Name: name, Target: filepath.Join(venv, "bin", target)}
+	}
+	man := pipxLink{Dir: filepath.Join(pipxManDir(sc), "man1"), Name: "black.1", Target: filepath.Join(venv, "share/man/man1/black.1")}
+	meta := func(deps, injectedApps bool) *pipxMetadata {
+		return &pipxMetadata{
+			MainPackage: pipxPackage{Apps: []string{"black"}, AppsOfDependencies: []string{"dep"}, IncludeDependencies: deps},
+			InjectedPackages: map[string]pipxPackage{
+				"plugin": {Apps: []string{"plug"}, AppsOfDependencies: []string{"plugdep"}, IncludeApps: injectedApps},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		what string
+		m    *pipxMetadata
+		l    pipxLink
+		want bool
+	}{
+		{"its command", meta(false, false), link("black", "black"), true},
+		{"its command under another name", meta(false, false), link("fmt", "black"), false},
+		{"a dependency's", meta(false, false), link("dep", "dep"), false},
+		{"a dependency's, included", meta(true, false), link("dep", "dep"), true},
+		{"an injected package's", meta(true, false), link("plug", "plug"), false},
+		{"an injected package's, included", meta(false, true), link("plug", "plug"), true},
+		{"an injected package's dependency's", meta(true, true), link("plugdep", "plugdep"), false},
+		{"a manual page", meta(false, false), man, true},
+		{"no record", nil, link("dep", "dep"), true},
+		{"no record, another name", nil, link("fmt", "black"), false},
+	} {
+		if got := tc.m.linked(sc, tc.l); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.what, got, tc.want)
+		}
+	}
+}
+
 // An error of a reinstall names what it kept because the spec leaves it to
 // pipx, and nothing the spec sets.
 func TestPipxKeptError(t *testing.T) {
