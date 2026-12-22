@@ -278,7 +278,7 @@ func TestUfwTuples(t *testing.T) {
 	}{
 		{"", "yes", true, "4 kept needed, 6 kept needed"},
 		{"", "no", true, "4 kept needed, 6 dormant"},
-		{"", "yes", false, "4 kept needed"},
+		{"", "yes", false, "4 kept needed, 6 dormant"},
 		{"", "", true, "4 kept needed, 6 dormant"},
 		{"10.0.0.0/8", "yes", true, "4 kept needed"},
 		{"2001:db8::/32", "yes", true, "6 kept needed"},
@@ -315,15 +315,11 @@ func ufwHalfOf(t *testing.T, line string, v6, kept bool) ufwHalf {
 	return h
 }
 
-// joinUfwCommands shows commands as text, a dormant half's marked.
-func joinUfwCommands(cmds []ufwCommand) string {
+// joinUfwCommands shows commands as text.
+func joinUfwCommands(cmds [][]string) string {
 	var out []string
 	for _, c := range cmds {
-		s := strings.Join(c.args, " ")
-		if c.dormant {
-			s += " [dormant]"
-		}
-		out = append(out, s)
+		out = append(out, strings.Join(c, " "))
 	}
 	return strings.Join(out, "; ")
 }
@@ -346,18 +342,17 @@ func TestUfwCommands(t *testing.T) {
 	}{
 		{"nothing there", r23, []ufwHalf{h("", false, true), h("", true, true)},
 			"allow proto tcp from any to any port 23", ""},
-		{"no IPv6 in the kernel", r23, []ufwHalf{h("", false, true)},
-			"allow proto tcp from any to any port 23", ""},
 		{"IPv6 dormant", r23, []ufwHalf{h("", false, true), h("", true, false)},
 			"allow proto tcp from any to any port 23", ""},
 		{"both halves allow", r23, []ufwHalf{h(allow4, false, true), h(allow6, true, true)},
 			"", "delete allow proto tcp from any to any port 23"},
 		{"the IPv4 half only", r23, []ufwHalf{h(allow4, false, true), h("", true, true)},
 			"allow proto tcp from ::/0 to any port 23", "delete allow proto tcp from 0.0.0.0/0 to any port 23"},
-		{"an IPv4 allow, no IPv6 in the kernel", r23, []ufwHalf{h(allow4, false, true)},
+		{"an IPv4 allow, IPv6 dormant", r23, []ufwHalf{h(allow4, false, true), h("", true, false)},
 			"", "delete allow proto tcp from any to any port 23"},
+		// ufw leaves the dormant half, which ufwWithout6 deletes.
 		{"both allow, IPv6 turned off since", r23, []ufwHalf{h(allow4, false, true), h(allow6, true, false)},
-			"", "delete allow proto tcp from 0.0.0.0/0 to any port 23; delete allow proto tcp from ::/0 to any port 23 [dormant]"},
+			"", "delete allow proto tcp from any to any port 23"},
 		{"logged", r23, []ufwHalf{h("allow_log tcp 23 0.0.0.0/0 any 0.0.0.0/0 in", false, true), h("allow_log tcp 23 ::/0 any ::/0 in", true, true)},
 			"", "delete allow log proto tcp from any to any port 23"},
 		{"one half logged", r23, []ufwHalf{h("allow_log-all tcp 23 0.0.0.0/0 any 0.0.0.0/0 in comment=78", false, true), h(allow6, true, true)},
@@ -377,9 +372,9 @@ func TestUfwCommands(t *testing.T) {
 		{"a source that is allowed", ufwRule(t, "514", "udp", "1.2.3.4/32"), []ufwHalf{h("allow udp 514 0.0.0.0/0 any 1.2.3.4 in", false, true)},
 			"", "delete allow proto udp from 1.2.3.4 to any port 514"},
 		{"an IPv6 source, IPv6 off", ufwRule(t, "25", "tcp", "2001:db8::/32"), []ufwHalf{h("", true, false)},
-			"allow proto tcp from 2001:db8::/32 to any port 25 [dormant]", ""},
+			"allow proto tcp from 2001:db8::/32 to any port 25", ""},
 		{"an IPv6 source that is allowed, IPv6 off", ufwRule(t, "25", "tcp", "2001:db8::/32"), []ufwHalf{h("allow tcp 25 ::/0 any 2001:db8::/32 in", true, false)},
-			"", "delete allow proto tcp from 2001:db8::/32 to any port 25 [dormant]"},
+			"", ""},
 		{"a range", ufwRule(t, "60000-61000", "udp", ""), []ufwHalf{h("", false, true), h("", true, true)},
 			"allow proto udp from any to any port 60000:61000", ""},
 	} {
@@ -388,6 +383,39 @@ func TestUfwCommands(t *testing.T) {
 		}
 		if got := joinUfwCommands(ufwCommands(tc.r, tc.halves, ufwDeleteVerbs(tc.halves))); got != tc.del {
 			t.Errorf("%s: delete %q, want %q", tc.name, got, tc.del)
+		}
+	}
+}
+
+// A dormant half is deleted from user6.rules as ufw writes it: the tuple, its
+// iptables rules, one or more, and the blank line after them.
+func TestUfwWithout6(t *testing.T) {
+	const head = "*filter\n:ufw6-user-input - [0:0]\n### RULES ###\n"
+	const tail = "\n### END RULES ###\n\n### LOGGING ###\n-A ufw6-after-logging-input -j LOG\n### END LOGGING ###\nCOMMIT\n"
+	const (
+		web    = "\n### tuple ### allow tcp 8080 ::/0 any ::/0 in\n-A ufw6-user-input -p tcp --dport 8080 -j ACCEPT\n"
+		logged = "\n### tuple ### allow_log tcp 8080 ::/0 any ::/0 in comment=6869\n-A ufw6-user-logging-input -p tcp --dport 8080 -j RETURN\n-A ufw6-user-input -p tcp --dport 8080 -j ACCEPT\n"
+		deny   = "\n### tuple ### deny tcp 8080 ::/0 any ::/0 in\n-A ufw6-user-input -p tcp --dport 8080 -j DROP\n"
+		lan    = "\n### tuple ### allow tcp 8080 ::/0 any 2001:db8::/32 in\n-A ufw6-user-input -p tcp --dport 8080 -s 2001:db8::/32 -j ACCEPT\n"
+		ssh    = "\n### tuple ### allow tcp 22 ::/0 any ::/0 in\n-A ufw6-user-input -p tcp --dport 22 -j ACCEPT\n"
+	)
+	r, rLAN := ufwRule(t, "8080", "tcp", ""), ufwRule(t, "8080", "tcp", "2001:db8::/32")
+	for _, tc := range []struct {
+		name       string
+		r          portRule
+		rules, new string
+	}{
+		{"the only rule", r, web, ""},
+		{"first", r, web + ssh, ssh},
+		{"between", r, ssh + web + lan, ssh + lan},
+		{"last", r, ssh + web, ssh},
+		{"logged, with a comment", r, ssh + logged + lan, ssh + lan},
+		{"from a network", rLAN, web + lan + ssh, web + ssh},
+		{"a deny made by hand since", r, ssh + deny, ssh + deny},
+		{"none", r, ssh, ssh},
+	} {
+		if got := ufwWithout6(head+tc.rules+tail, tc.r); got != head+tc.new+tail {
+			t.Errorf("%s: got\n%s\nwant\n%s", tc.name, got, head+tc.new+tail)
 		}
 	}
 }

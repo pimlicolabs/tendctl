@@ -748,6 +748,61 @@ firewall_port "smtp6" {
 	})
 }
 
+// TestFirewallPortUfwKernelIPv6OffIsRemoved: tend's rules, one without a
+// source and one from an IPv6 network, saved while the kernel has IPv6; then
+// it boots without. Removal deletes their IPv6 halves from ufw's file, which
+// ufw itself cannot change then, so the port is not open again once IPv6 is
+// back.
+func TestFirewallPortUfwKernelIPv6OffIsRemoved(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if h.family != "debian" {
+			t.Skip("ufw: firewalld keeps one rule for both families")
+		}
+		fwInstall(h)
+		if !ufwIPv6(h) {
+			t.Skip("ufw keeps no IPv6 rules here")
+		}
+		fwOff(h)
+		h.fixture("ufw allow 22/tcp >/dev/null && ufw --force enable >/dev/null && systemctl enable ufw 2>/dev/null",
+			"ufw disable >/dev/null; for r in 'allow 22/tcp' 'allow 8080/tcp' 'allow proto tcp from 2001:db8::/32 to any port 8081'; do ufw delete $r >/dev/null 2>&1; done; true")
+		const rules6 = "cat /etc/ufw/user6.rules && stat -c '%a %U:%G' /etc/ufw/user6.rules"
+		before, tuples := h.sh(rules6), ufwTupleLines(h)
+		h.apply(h.graph(`
+firewall_port "web" {
+  port = 8080
+}
+firewall_port "web6" {
+  port   = 8081
+  source = "2001:db8::/32"
+}`))
+		const grub = "/etc/default/grub.d/99-tend-e2e.cfg"
+		h.fixture(`printf 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX ipv6.disable=1"\n' > `+grub+` && update-grub 2>/dev/null`,
+			"rm -f "+grub+" && update-grub 2>/dev/null")
+		h.reboot()
+		if h.exists("/proc/sys/net/ipv6") {
+			t.Fatal("fixture: the kernel still has IPv6")
+		}
+		h.apply(h.graph(""))
+		if got := h.sh(rules6); got != before {
+			t.Fatalf("user6.rules after removal:\n%s\nwant, as before tend:\n%s", got, before)
+		}
+		if got := ufwTupleLines(h); !slices.Equal(got, tuples) {
+			t.Fatalf("after removal:\n%s\nwant, as before tend:\n%s", strings.Join(got, "\n"), strings.Join(tuples, "\n"))
+		}
+		h.sh("rm -f " + grub + " && update-grub 2>/dev/null")
+		h.reboot()
+		if !h.exists("/proc/sys/net/ipv6") {
+			t.Fatal("fixture: IPv6 is not back")
+		}
+		if got := h.sh("ufw status"); !strings.Contains(got, "Status: active") || !strings.Contains(got, "22/tcp (v6)") || strings.Contains(got, "808") {
+			t.Fatalf("ufw status with IPv6 back: %s", got)
+		}
+		if h.root("ip6tables -C ufw6-user-input -p tcp --dport 8080 -j ACCEPT").Run() == nil {
+			t.Fatal("8080 is open over IPv6")
+		}
+	})
+}
+
 // TestFirewallPortLiveRuleIsSaved: firewalld runs with the rule live but not
 // saved, as firewall-cmd without --permanent leaves it. tend saves it, so
 // the rule is tend's: removal deletes the saved one and the live one.
