@@ -428,7 +428,7 @@ func toolNeededToRemove(tool firewallTool, id string) error {
 	} else if err != nil {
 		return err
 	}
-	return fmt.Errorf("%s is needed to remove firewall_port %q: remove it before %s (depends_on), or forget it (on_remove = \"forget\")", tool.name(), id, tool.name())
+	return fmt.Errorf("%s is needed to remove firewall_port %q: remove it before %s (depends_on), or forget it with a removed block (on_remove = \"forget\")", tool.name(), id, tool.name())
 }
 
 // unitEnabled reports whether systemctl is-enabled says enabled; systemctl

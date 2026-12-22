@@ -425,7 +425,7 @@ func TestFlatpakRemoteNeedsFlatpakToRemove(t *testing.T) {
 
 		// Without flatpak the remote reads absent: the plan shows it gone.
 		err := fpApplyErr(h, h.graph(""))
-		want := `flatpak is needed to remove flatpak_remote "tend-test": remove it before flatpak (depends_on), or forget it (on_remove = "forget")`
+		want := `flatpak is needed to remove flatpak_remote "tend-test": remove it before flatpak (depends_on), or forget it with a removed block (on_remove = "forget")`
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v", err)
 		}

@@ -536,7 +536,7 @@ func (npmImpl) Delete(c *resource.Ctx, s *NpmPackageSpec, _ struct{}) error {
 			return err
 		}
 		if npm, ok = sc.lookTool("npm"); !ok {
-			return fmt.Errorf("npm is needed to remove npm_package %q: remove it before npm (depends_on), or forget it (on_remove = \"forget\")", npmImpl{}.ID(s))
+			return fmt.Errorf("npm is needed to remove npm_package %q: remove it before npm (depends_on), or forget it with a removed block (on_remove = \"forget\")", npmImpl{}.ID(s))
 		}
 	}
 	return npmRemove(c, pl, npm, s.Name)

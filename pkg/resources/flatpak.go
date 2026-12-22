@@ -40,7 +40,7 @@ var errFlatpakMissing = fmt.Errorf("%s is not installed: install it first, with 
 // flatpakNeeded is Delete's error while flatpak is not installed and what
 // the resource made remains.
 func flatpakNeeded(typeName, id string) error {
-	return fmt.Errorf(`%s is needed to remove %s %q: remove it before %s (depends_on), or forget it (on_remove = "forget")`, "flatpak", typeName, id, "flatpak")
+	return fmt.Errorf(`%s is needed to remove %s %q: remove it before %s (depends_on), or forget it with a removed block (on_remove = "forget")`, "flatpak", typeName, id, "flatpak")
 }
 
 // flatpakID is the ID of a remote or ref in user's installation, or the

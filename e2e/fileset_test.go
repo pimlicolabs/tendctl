@@ -747,35 +747,45 @@ file "c" {
 
 func TestDirectoryForgetKeptAfterAFailedApply(t *testing.T) {
 	// The same with on_remove = "forget", for a directory that holds data:
-	// its removal forgets it.
+	// its removal forgets it. It holds too when the resource that fails
+	// comes first, so that the apply never reaches the directory.
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.fixture("true", "rm -rf /opt/tend-lc-data /opt/tend-lc-c")
-		const forget = `
+		cfg := func(attrs, failing string) *graph.Graph {
+			return h.graph(`
 directory "data" {
   path = "/opt/tend-lc-data"
+` + attrs + `
+}
+` + failing)
+		}
+		failing := func(attrs string) string {
+			return `
+file "c" {
+  path     = "/opt/tend-lc-c"
+  content  = "c"
+  validate = "false %s"
+` + attrs + `
+}`
+		}
+		const forget = `
   lifecycle {
     on_remove = "forget"
-  }
-}`
-		h.apply(h.graph(`
-directory "data" {
-  path = "/opt/tend-lc-data"
-}`))
-		h.sh("echo precious > /opt/tend-lc-data/db")
-		failedApply(t, h, h.graph(forget+`
-file "c" {
-  path       = "/opt/tend-lc-c"
-  content    = "c"
-  validate   = "false %s"
-  depends_on = [directory.data]
-}`))
-		g := h.graph("")
-		if got := summary(h.plan(g)); got != "directory.data:forget" {
-			t.Fatalf("removal plan: %s", got)
-		}
-		h.apply(g)
-		if got := h.sh("cat /opt/tend-lc-data/db"); got != "precious\n" {
-			t.Fatalf("data: %q", got)
+  }`
+		for _, g := range []*graph.Graph{
+			cfg(forget, failing("  depends_on = [directory.data]")),
+			cfg("  depends_on = [file.c]"+forget, failing("")),
+		} {
+			h.sh("rm -rf /opt/tend-lc-data")
+			h.apply(cfg("", ""))
+			h.sh("echo precious > /opt/tend-lc-data/db")
+			failedApply(t, h, g)
+			if got := summary(h.apply(h.graph(""))); got != "directory.data:forget" {
+				t.Fatalf("removal: %s", got)
+			}
+			if got := h.sh("cat /opt/tend-lc-data/db"); got != "precious\n" {
+				t.Fatalf("data: %q", got)
+			}
 		}
 	})
 }

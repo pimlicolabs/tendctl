@@ -149,7 +149,7 @@ func crontabToDeleteFrom(c *resource.Ctx, user, what string) (lines []string, ok
 		} else if err != nil {
 			return nil, false, err
 		}
-		return nil, false, fmt.Errorf(`crontab is needed to remove %s: remove it before the cron or cronie package (depends_on), or forget it (on_remove = "forget")`, what)
+		return nil, false, fmt.Errorf(`crontab is needed to remove %s: remove it before the cron or cronie package (depends_on), or forget it with a removed block (on_remove = "forget")`, what)
 	case errors.Is(err, errDenied):
 		return nil, false, deniedError(user)
 	case err != nil:

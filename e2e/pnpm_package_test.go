@@ -561,7 +561,7 @@ func TestPnpmPackageErrors(t *testing.T) {
 		// Removing a package without pnpm fails.
 		h.apply(g)
 		hide()
-		fails(h.graph(""), `pnpm is needed to remove pnpm_package "tester: semver": remove it before pnpm (depends_on), or forget it (on_remove = "forget")`)
+		fails(h.graph(""), `pnpm is needed to remove pnpm_package "tester: semver": remove it before pnpm (depends_on), or forget it with a removed block (on_remove = "forget")`)
 		show()
 		h.apply(h.graph(""))
 		if v := pnpmVersion(h, "tester", "semver"); v != "" {

@@ -500,7 +500,7 @@ func (impl uvPythonImpl) Delete(c *resource.Ctx, s *UvPythonSpec, _ struct{}) er
 	}
 	err = uvPythonRemove(c, s, sc)
 	if resource.CommandMissing(err) {
-		return fmt.Errorf("uv is needed to remove uv_python %q: remove it before uv (depends_on), or forget it (on_remove = \"forget\")", impl.ID(s))
+		return fmt.Errorf("uv is needed to remove uv_python %q: remove it before uv (depends_on), or forget it with a removed block (on_remove = \"forget\")", impl.ID(s))
 	}
 	if err != nil {
 		return err

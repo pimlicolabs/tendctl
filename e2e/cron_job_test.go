@@ -872,7 +872,7 @@ cron_job "backup" {
 			h.sh("dnf remove -y -q cronie >/dev/null")
 			g := h.graph("")
 			_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
-			if want := `crontab is needed to remove cron_job "tend-cron: backup": remove it before the cron or cronie package (depends_on), or forget it (on_remove = "forget")`; err == nil || !strings.Contains(err.Error(), want) {
+			if want := `crontab is needed to remove cron_job "tend-cron: backup": remove it before the cron or cronie package (depends_on), or forget it with a removed block (on_remove = "forget")`; err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("err = %v", err)
 			}
 			h.install("cronie")
@@ -884,6 +884,66 @@ cron_job "backup" {
 		if h.family == "rhel" && h.root("rpm -q cronie").Run() == nil {
 			t.Fatal("cronie, which tend installed, is left")
 		}
+	})
+}
+
+// TestCronJobForgottenWithoutCrontab: with crontab gone, a cron_job cannot be
+// removed, but it can be forgotten, by a removed block or by its own
+// on_remove, though the apply that sets that fails without crontab, there or
+// at the removal of another job. On the RHEL family: Debian 13's apt puts
+// cronie in cron's place.
+func TestCronJobForgottenWithoutCrontab(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		job := func(onRemove string) *graph.Graph {
+			return h.graph(`
+cron_job "backup" {
+  name     = "backup"
+  user     = "tend-cron"
+  schedule = "0 0 31 2 *"
+  command  = "true"
+  lifecycle {
+    on_remove = "` + onRemove + `"
+  }
+}`)
+		}
+		h.apply(job("delete"))
+		h.sh("dnf remove -y -q cronie >/dev/null")
+		failedApply(t, h, h.graph(""))
+		if got := summary(h.plan(h.graph(removed("cron_job.backup", "forget")))); got != "cron_job.backup:forget" {
+			t.Fatalf("got %s", got)
+		}
+		failedApply(t, h, job("forget"))
+		if got := summary(h.apply(h.graph(""))); got != "cron_job.backup:forget" {
+			t.Fatalf("got %s", got)
+		}
+		h.install("cronie")
+		if got := crontabOf(h, "tend-cron"); got != "# tend: backup\n0 0 31 2 * true\n" {
+			t.Fatalf("crontab: %q", got)
+		}
+
+		h.apply(h.graph(`
+cron_job "backup" {
+  name     = "backup"
+  user     = "tend-cron"
+  schedule = "0 0 31 2 *"
+  command  = "true"
+}
+
+cron_job "other" {
+  name       = "other"
+  user       = "tend-cron"
+  schedule   = "0 0 31 2 *"
+  command    = "false"
+  depends_on = [cron_job.backup]
+}`))
+		h.sh("dnf remove -y -q cronie >/dev/null")
+		failedApply(t, h, h.graph(removed("cron_job.backup", "forget")))
+		if got := summary(h.plan(h.graph(""))); got != "cron_job.other:delete cron_job.backup:forget" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(removed("cron_job.other", "forget")))
 	})
 }
 

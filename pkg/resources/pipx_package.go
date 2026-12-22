@@ -1127,7 +1127,7 @@ func (impl pipxImpl) Delete(c *resource.Ctx, s *PipxPackageSpec, _ struct{}) err
 	}
 	pipx, ok := sc.lookTool("pipx")
 	if !ok {
-		return fmt.Errorf("pipx is needed to remove pipx_package %q: remove it before pipx (depends_on), or forget it (on_remove = \"forget\")", impl.ID(s))
+		return fmt.Errorf("pipx is needed to remove pipx_package %q: remove it before pipx (depends_on), or forget it with a removed block (on_remove = \"forget\")", impl.ID(s))
 	}
 	_, err = pipxRun(c, sc, pipx, "uninstall", s.Name)
 	return err

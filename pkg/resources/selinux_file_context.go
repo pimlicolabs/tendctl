@@ -221,7 +221,7 @@ func (selinuxFileContextImpl) Delete(c *resource.Ctx, s *SELinuxFileContextSpec,
 	}
 	err = s.remap(c, fcontextLocal{}, own.Type, running)
 	if errors.Is(err, errSemanageMissing) {
-		return fmt.Errorf("semanage is needed to remove selinux_file_context %q: remove it before policycoreutils-python-utils (depends_on), or forget it (on_remove = \"forget\")", s.Path)
+		return fmt.Errorf("semanage is needed to remove selinux_file_context %q: remove it before policycoreutils-python-utils (depends_on), or forget it with a removed block (on_remove = \"forget\")", s.Path)
 	}
 	return err
 }

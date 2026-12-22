@@ -152,7 +152,7 @@ func (pnpmPackageImpl) Delete(c *resource.Ctx, s *PnpmPackageSpec, _ struct{}) e
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("pnpm is needed to remove pnpm_package %q: remove it before pnpm (depends_on), or forget it (on_remove = \"forget\")", pnpmPackageImpl{}.ID(s))
+		return fmt.Errorf("pnpm is needed to remove pnpm_package %q: remove it before pnpm (depends_on), or forget it with a removed block (on_remove = \"forget\")", pnpmPackageImpl{}.ID(s))
 	}
 	return p.uninstall(c, s.Name)
 }

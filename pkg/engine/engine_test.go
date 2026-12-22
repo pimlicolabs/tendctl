@@ -1404,7 +1404,7 @@ func TestWhatADeletedRecordLeavesIsAdopted(t *testing.T) {
 	}
 }
 
-// kvFailing refuses to create the key "fail".
+// kvFailing refuses to create the key "fail" and to delete the key "stuck".
 type kvFailing struct{ kvImpl }
 
 func (k kvFailing) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
@@ -1412,6 +1412,13 @@ func (k kvFailing) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvD
 		return kvData{}, errors.New("refused")
 	}
 	return k.kvImpl.Create(c, s, existing)
+}
+
+func (k kvFailing) Delete(c *resource.Ctx, s *kvSpec, d kvData) error {
+	if s.Key == "stuck" {
+		return errors.New("refused")
+	}
+	return k.kvImpl.Delete(c, s, d)
 }
 
 func TestRefreshedRecordSurvivesAFailure(t *testing.T) {
@@ -1441,6 +1448,87 @@ func TestRefreshedRecordSurvivesAFailure(t *testing.T) {
 		if got := actions(f.plan()); got != want {
 			t.Fatalf("between %v: removal plan %s, want %s", between, got, want)
 		}
+	}
+}
+
+// TestLifecycleSurvivesAnEarlierFailure: a lifecycle the config sets holds
+// even when an apply fails before it reaches the resource, in an earlier one
+// or in the resource's own change, and when the resource is being replaced.
+func TestLifecycleSurvivesAnEarlierFailure(t *testing.T) {
+	forget := graph.Lifecycle{OnRemove: graph.OnRemoveForget}
+	fail := res(t, "c", "fail", "v")
+	for _, tc := range []struct {
+		name string
+		lc   graph.Lifecycle
+		rs   func(lc graph.Lifecycle) []graph.Resource
+		want string // the plan once kv.a leaves the config, or its error
+	}{
+		{"an earlier resource", forget, func(lc graph.Lifecycle) []graph.Resource {
+			a := res(t, "a", "k1", "v")
+			a.DependsOn, a.Lifecycle = []string{"kv.c"}, lc
+			return []graph.Resource{fail, a}
+		}, "kv.a:forget"},
+		{"prevent_destroy", graph.Lifecycle{PreventDestroy: true}, func(lc graph.Lifecycle) []graph.Resource {
+			a := res(t, "a", "k1", "v")
+			a.DependsOn, a.Lifecycle = []string{"kv.c"}, lc
+			return []graph.Resource{fail, a}
+		}, "kv.a: removed from config, but it has prevent_destroy"},
+		// k1 is still there: replacing it failed.
+		{"its own replace", forget, func(lc graph.Lifecycle) []graph.Resource {
+			a := res(t, "a", "fail", "v")
+			a.Lifecycle = lc
+			return []graph.Resource{a}
+		}, "kv.a:forget"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.use(false, kvFailing{f.kv()})
+			f.apply(res(t, "a", "k1", "v"))
+			if _, err := f.engine.Apply(context.Background(), graphOf(tc.rs(tc.lc)...), nil); err == nil || !strings.HasSuffix(err.Error(), ": refused") {
+				t.Fatalf("err = %v", err)
+			}
+			p, err := f.engine.Plan(context.Background(), graphOf())
+			if err != nil && err.Error() != tc.want || err == nil && actions(p) != tc.want {
+				t.Fatalf("removal plan %s, %v, want %s", actions(p), err, tc.want)
+			}
+		})
+	}
+
+	// A removed block decides too, when another removal fails before it.
+	for _, tc := range []struct{ was, removed, want string }{
+		{"", graph.OnRemoveForget, "kv.b:delete kv.a:forget"},
+		{graph.OnRemoveForget, graph.OnRemoveDelete, "kv.b:delete kv.a:delete"},
+		{graph.OnRemoveForget, "", "kv.b:delete kv.a:forget"},
+	} {
+		f := newFixture(t)
+		f.use(false, kvFailing{f.kv()})
+		a := res(t, "a", "k1", "v")
+		a.Lifecycle.OnRemove = tc.was
+		f.apply(a, res(t, "b", "stuck", "v"))
+		g := graphOf()
+		if tc.removed != "" {
+			g.Removed = []graph.Removed{{From: "kv.a", OnRemove: tc.removed}}
+		}
+		if _, err := f.engine.Apply(context.Background(), g, nil); err == nil || !strings.HasSuffix(err.Error(), ": refused") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := actions(f.plan()); got != tc.want {
+			t.Fatalf("%+v: plan %s", tc, got)
+		}
+	}
+
+	// A prevent_destroy set together with a new identity is about the new
+	// resource: the plan that deletes the old one was approved, and goes on.
+	f := newFixture(t)
+	f.use(false, kvFailing{f.kv()})
+	f.apply(res(t, "a", "k1", "v"))
+	a := res(t, "a", "fail", "v")
+	a.Lifecycle.PreventDestroy = true
+	if _, err := f.engine.Apply(context.Background(), graphOf(a), nil); err == nil {
+		t.Fatal("apply did not fail")
+	}
+	if got := actions(f.plan(a)); got != "kv.a:create kv.a:delete" {
+		t.Fatalf("plan %s", got)
 	}
 }
 

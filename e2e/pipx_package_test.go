@@ -815,7 +815,7 @@ pipx_package "six" {
 		h.apply(pipxCow(h, ""))
 		h.fixture(pipxHide, pipxUnhide)
 		if err := pipxApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(),
-			`pipx is needed to remove pipx_package "pycowsay": remove it before pipx (depends_on), or forget it (on_remove = "forget")`) {
+			`pipx is needed to remove pipx_package "pycowsay": remove it before pipx (depends_on), or forget it with a removed block (on_remove = "forget")`) {
 			t.Fatalf("err = %v", err)
 		}
 		pipxFails(h, h.graph(`

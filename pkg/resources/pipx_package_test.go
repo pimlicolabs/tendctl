@@ -1204,7 +1204,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 		t.Fatalf("no pipx: %v", err)
 	}
 	if err := (pipxImpl{}).Delete(c, spec(PipxPackageSpec{Name: "tool"}), struct{}{}); err == nil ||
-		err.Error() != `pipx is needed to remove pipx_package "tool (user `+me+`)": remove it before pipx (depends_on), or forget it (on_remove = "forget")` {
+		err.Error() != `pipx is needed to remove pipx_package "tool (user `+me+`)": remove it before pipx (depends_on), or forget it with a removed block (on_remove = "forget")` {
 		t.Fatalf("removal without pipx: %v", err)
 	}
 	remove(spec(PipxPackageSpec{Name: "other"}))

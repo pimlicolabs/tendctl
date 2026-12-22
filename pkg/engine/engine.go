@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -119,7 +120,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		e.emit(Event{Kind: "done", Address: rec.Address, Action: a})
 		return nil
 	}
-	if touched := rehome(st, pl.items); len(touched) > 0 {
+	if touched := append(rehome(st, pl.items), takeLifecycles(st, g, pl.items)...); len(touched) > 0 {
 		if err := e.Store.Commit(st, touched...); err != nil {
 			return pl.plan, err
 		}
@@ -311,8 +312,7 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 
 // refreshRecord takes a resource's new spec, dependencies and lifecycle
 // into its record. A record this changes is committed, as a changed
-// resource's is: a lifecycle such as prevent_destroy or on_remove holds even
-// when a later resource fails.
+// resource's is: it holds even when a later resource fails.
 func (e *Engine) refreshRecord(st *state.State, it *item) error {
 	rec, changed, err := refreshed(it)
 	if err != nil || !changed {
@@ -384,6 +384,40 @@ func rehome(st *state.State, items []*item) []string {
 		rec.Address = addr
 		st.Resources[addr] = rec
 		touched = append(touched, addr)
+	}
+	return touched
+}
+
+// takeLifecycles puts what the config says about each record's lifecycle in
+// the record before anything runs, and returns the addresses it changed: what
+// a person set there, such as on_remove = "forget", decides about the
+// resource even when the apply fails before it gets to it. A record that is
+// replaced takes the on_remove alone, since prevent_destroy is for what
+// replaces it, and the plan that deletes it was approved; one that leaves the
+// config takes the on_remove of a removed block.
+func takeLifecycles(st *state.State, g *graph.Graph, items []*item) []string {
+	config := map[string]graph.Lifecycle{}
+	for _, it := range items {
+		config[it.res.Address()] = it.res.Lifecycle
+	}
+	var touched []string
+	for _, rec := range allRecords(st) {
+		lc, ok := config[rec.Address]
+		switch {
+		case !ok:
+			lc = rec.Lifecycle
+			if on := g.OnRemove(rec.Address); on != "" {
+				lc.OnRemove = on
+			}
+		case st.Resources[rec.Address] != rec:
+			on := lc.OnRemove
+			lc = rec.Lifecycle
+			lc.OnRemove = on
+		}
+		if !reflect.DeepEqual(rec.Lifecycle, lc) {
+			rec.Lifecycle = lc
+			touched = append(touched, rec.Address)
+		}
 	}
 	return touched
 }

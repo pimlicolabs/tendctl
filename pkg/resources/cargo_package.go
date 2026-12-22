@@ -1051,7 +1051,7 @@ func (cargoImpl) Delete(c *resource.Ctx, s *CargoPackageSpec, _ struct{}) error 
 	}
 	cargo, err := findCargo(sc)
 	if err != nil {
-		return fmt.Errorf("cargo is needed to remove cargo_package %q: remove it before cargo (depends_on), or forget it (on_remove = \"forget\")", cargoImpl{}.ID(s))
+		return fmt.Errorf("cargo is needed to remove cargo_package %q: remove it before cargo (depends_on), or forget it with a removed block (on_remove = \"forget\")", cargoImpl{}.ID(s))
 	}
 	return cargoUninstallAll(c, sc, cargo, s.Name, installs)
 }
