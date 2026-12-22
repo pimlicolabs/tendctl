@@ -311,6 +311,29 @@ apt_package "tend_test" {
 	})
 }
 
+// TestAptPackageAbsentPair keeps two packages absent that a person installed
+// and that depend on each other, one of them held: they go together,
+// whichever comes first.
+func TestAptPackageAbsentPair(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		const dir = "/var/tmp/tend-test-pair"
+		h.fixture(`set -e; mkdir -p `+dir+`/a/DEBIAN `+dir+`/b/DEBIAN
+printf 'Package: tend-test-pair-a\nVersion: 1.0\nArchitecture: all\nMaintainer: tend\nDepends: tend-test-pair-b\nDescription: test\n' > `+dir+`/a/DEBIAN/control
+printf 'Package: tend-test-pair-b\nVersion: 1.0\nArchitecture: all\nMaintainer: tend\nDepends: tend-test-pair-a\nDescription: test\n' > `+dir+`/b/DEBIAN/control
+dpkg-deb -b `+dir+`/a `+dir+`/a.deb >/dev/null; dpkg-deb -b `+dir+`/b `+dir+`/b.deb >/dev/null`,
+			aptWait+"w apt-mark unhold tend-test-pair-a tend-test-pair-b >/dev/null; w dpkg --purge tend-test-pair-a tend-test-pair-b >/dev/null; rm -rf "+dir)
+		const a = "apt_package \"a\" {\n  name   = \"tend-test-pair-a\"\n  absent = true\n}\n"
+		const b = "apt_package \"b\" {\n  name   = \"tend-test-pair-b\"\n  absent = true\n}\n"
+		for _, src := range []string{a + b, b + a} {
+			h.sh(aptWait + "w dpkg -i " + dir + "/a.deb " + dir + "/b.deb >/dev/null; w apt-mark hold tend-test-pair-b")
+			h.apply(h.graph(src))
+			if dpkgInstalled(h, "tend-test-pair-a") || dpkgInstalled(h, "tend-test-pair-b") {
+				t.Fatalf("a %q, b %q", dpkgStatus(h, "tend-test-pair-a"), dpkgStatus(h, "tend-test-pair-b"))
+			}
+		}
+	})
+}
+
 // TestAptPackageAbsentFailsLeavingNothing makes absent remove a held
 // package whose removal script fails: apt-get remove fails after tend lifted
 // the hold, which comes back, and nothing is recorded.

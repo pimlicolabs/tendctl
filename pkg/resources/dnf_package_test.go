@@ -202,28 +202,6 @@ func TestRPMFileEVR(t *testing.T) {
 	}
 }
 
-func TestNeededError(t *testing.T) {
-	for _, tc := range []struct {
-		needed, absent []string
-		want           string
-	}{
-		{[]string{"tend-test-app-1.0-1.noarch"}, nil,
-			"tend-test-lib is needed by tend-test-app-1.0-1.noarch: remove those too, or drop absent"},
-		// Absent resources of the config remove them: they must go first.
-		{[]string{"tend-test-app-1.0-1.noarch"}, []string{"tend-test-app", "tend-test-lib"},
-			`tend-test-lib is needed by tend-test-app-1.0-1.noarch, which dnf_package "tend-test-app" removes: list it in depends_on, so that it goes first`},
-		{[]string{"a-1-1.x86_64", "a-1-1.i686", "b-2:1.0-1.el9.noarch"}, []string{"a", "b"},
-			`tend-test-lib is needed by a-1-1.x86_64, a-1-1.i686, b-2:1.0-1.el9.noarch, which dnf_package "a", dnf_package "b" remove: list them in depends_on, so that they go first`},
-		// One of them stays: the order is not the only trouble.
-		{[]string{"a-1-1.noarch", "b-1-1.noarch"}, []string{"a"},
-			"tend-test-lib is needed by a-1-1.noarch, b-1-1.noarch: remove those too, or drop absent"},
-	} {
-		if got := neededError("tend-test-lib", tc.needed, tc.absent).Error(); got != tc.want {
-			t.Errorf("%q, %q: %q, want %q", tc.needed, tc.absent, got, tc.want)
-		}
-	}
-}
-
 func TestNotNamedError(t *testing.T) {
 	for _, tc := range []struct {
 		t    takenFor
@@ -392,7 +370,7 @@ case "$1" in
 	failed=
 	for p in "$@"; do
 		n=$(cat ` + dir + `/needs/$p 2>/dev/null) || continue
-		case " $* " in *" $n "*) continue ;; esac
+		case " $* " in *" $n "*|*" ${n%-1.0-1.noarch} "*) continue ;; esac
 		test -n "$failed" || echo "error: Failed dependencies:"
 		failed=1
 		printf '\t%s is needed by (installed) %s\n' $p "$n"
@@ -563,7 +541,7 @@ func TestDnfPackageCreate(t *testing.T) {
 		writeFiles(t, dir, map[string]string{"db/tend-test-lib": "dependency\n", "needs/tend-test-lib": "tend-test-app-1.0-1.noarch"})
 		var logs []string
 		_, err := dnfImpl{}.Create(busyCtx(context.Background(), &logs), &DnfPackageSpec{Name: "tend-test-lib", Absent: true}, &dnfObserved{})
-		if err == nil || err.Error() != "tend-test-lib is needed by tend-test-app-1.0-1.noarch: remove those too, or drop absent" {
+		if err == nil || err.Error() != "tend-test-lib is needed by tend-test-app: remove those too, or drop absent" {
 			t.Fatalf("err %v", err)
 		}
 		if got := dnfCalls(t, dnfLog); got != nil {
@@ -571,7 +549,7 @@ func TestDnfPackageCreate(t *testing.T) {
 		}
 	})
 
-	t.Run("absent fails while others need it, which absent resources remove first", func(t *testing.T) {
+	t.Run("absent removes what needs it that is absent too", func(t *testing.T) {
 		dir, dnfLog := fakeRPMHost(t)
 		writeFiles(t, dir, map[string]string{"db/tend-test-lib": "dependency\n", "db/tend-test-app": "user\n", "needs/tend-test-lib": "tend-test-app-1.0-1.noarch"})
 		var logs []string
@@ -581,10 +559,10 @@ func TestDnfPackageCreate(t *testing.T) {
 			"dnf_package tend-test-app": &DnfPackageSpec{Name: "tend-test-app", Absent: true},
 		}
 		_, err := dnfImpl{}.Create(c, &DnfPackageSpec{Name: "tend-test-lib", Absent: true}, &dnfObserved{})
-		if err == nil || err.Error() != `tend-test-lib is needed by tend-test-app-1.0-1.noarch, which dnf_package "tend-test-app" removes: list it in depends_on, so that it goes first` {
-			t.Fatalf("err %v", err)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if got := dnfCalls(t, dnfLog); got != nil {
+		if got := dnfCalls(t, dnfLog); !reflect.DeepEqual(got, []string{"remove tend-test-lib tend-test-app"}) {
 			t.Fatalf("dnf %q", got)
 		}
 	})
@@ -632,7 +610,19 @@ func TestDnfPackageUpdate(t *testing.T) {
 			dnf:      []string{"mark install tend-test-lib", "remove tend-test"}},
 		{name: "needed",
 			files: map[string]string{"db/tend-test": "user\n", "needs/tend-test": "tend-test-needy-1.0-1.noarch"},
-			err:   "tend-test is needed by tend-test-needy-1.0-1.noarch: remove those too, or drop absent"},
+			err:   "tend-test is needed by tend-test-needy: remove those too, or drop absent"},
+		// cronie-anacron and cronie.
+		{name: "needed by its own dependency",
+			files: map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "needs/tend-test": "tend-test-cron-1.0-1.noarch", "needs/tend-test-cron-1.0-1.noarch": "tend-test-1.0-1.noarch"},
+			dnf:   []string{"remove tend-test tend-test-cron"}},
+		{name: "its dependency needed by a package installed otherwise",
+			files: map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "db/tend-test-app": "user\n",
+				"needs/tend-test": "tend-test-cron-1.0-1.noarch", "needs/tend-test-cron-1.0-1.noarch": "tend-test-app-1.0-1.noarch"},
+			err: "tend-test is needed by tend-test-app: remove those too, or drop absent"},
+		{name: "needed by a dependency the config keeps",
+			files:    map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "needs/tend-test": "tend-test-cron-1.0-1.noarch"},
+			declared: map[string]any{"dnf_package tend-test-cron": &DnfPackageSpec{Name: "tend-test-cron"}},
+			err:      "tend-test is needed by tend-test-cron: remove those too, or drop absent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, dnfLog := fakeRPMHost(t)
@@ -674,7 +664,7 @@ func TestDnfPackageDelete(t *testing.T) {
 		{name: "needed",
 			files: map[string]string{"db/tend-test": "user\n", "needs/tend-test": "tend-test-needy-1.0-1.noarch"},
 			dnf:   []string{"mark remove tend-test"},
-			logs:  []string{"keeping tend-test: tend-test-needy-1.0-1.noarch needs it", "dnf mark remove tend-test"}},
+			logs:  []string{"keeping tend-test: tend-test-needy needs it", "dnf mark remove tend-test"}},
 		// A dependency dnf installed with it needs it back (cronie-anacron
 		// and cronie): dnf remove takes both.
 		{name: "needed by its own dependency",
@@ -684,12 +674,12 @@ func TestDnfPackageDelete(t *testing.T) {
 			files: map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "db/tend-test-app": "user\n",
 				"needs/tend-test": "tend-test-cron-1.0-1.noarch", "needs/tend-test-cron-1.0-1.noarch": "tend-test-app-1.0-1.noarch"},
 			dnf:  []string{"mark remove tend-test"},
-			logs: []string{"keeping tend-test: tend-test-app-1.0-1.noarch needs it", "dnf mark remove tend-test"}},
+			logs: []string{"keeping tend-test: tend-test-app needs it", "dnf mark remove tend-test"}},
 		{name: "needed by a dependency the config keeps",
 			files:    map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "needs/tend-test": "tend-test-cron-1.0-1.noarch"},
 			declared: map[string]any{"dnf_package tend-test-cron": &DnfPackageSpec{Name: "tend-test-cron"}},
 			dnf:      []string{"mark remove tend-test"},
-			logs:     []string{"keeping tend-test: tend-test-cron-1.0-1.noarch needs it", "dnf mark remove tend-test"}},
+			logs:     []string{"keeping tend-test: tend-test-cron needs it", "dnf mark remove tend-test"}},
 		{name: "gone"},
 		{name: "absent, gone", spec: DnfPackageSpec{Absent: true}},
 		{name: "absent, back by hand", files: map[string]string{"db/tend-test": "user\n"}, spec: DnfPackageSpec{Absent: true}},

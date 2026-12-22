@@ -19,7 +19,7 @@ type AptPackageSpec struct {
 	Version string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as dpkg writes it. Omit it to accept any version, so upgrades are not drift."`
 	Deb     string `hcl:"deb,optional" json:"deb,omitempty" doc:"Install from this local .deb file, such as a download resource's path, instead of from a repository. Set version to the file's version, so that a new file is installed."`
 	Hold    bool   `hcl:"hold,optional" json:"hold,omitempty" doc:"Keep the package on hold (apt-mark hold): apt, unattended upgrades included, does not upgrade, downgrade or remove it. tend lifts the hold only to install a changed version. Default false, which releases a hold made by hand."`
-	Absent  bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the package is not installed: remove it (apt-get remove, keeping its configuration files), and again if it comes back. Fails, removing nothing, while other installed packages depend on it. Removing the resource leaves it uninstalled. Excludes version, deb and hold."`
+	Absent  bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the package is not installed: remove it (apt-get remove, keeping its configuration files), and again if it comes back. Packages that depend on it go with it when the config keeps them absent too; while any other installed package depends on it, it fails, removing nothing. Removing the resource leaves it uninstalled. Excludes version, deb and hold."`
 }
 
 // debName is Debian Policy's rule for a package name (5.6.1), with dpkg's
@@ -326,9 +326,11 @@ func aptMark(c *resource.Ctx, verb string, names ...string) error {
 }
 
 // aptKeepOff removes every architecture of the package on the host, or the
-// one the name is qualified with, for absent. It fails, removing nothing,
-// while other installed packages depend on it, which apt-get -y remove
-// would remove with it.
+// one the name is qualified with, for absent, with the packages depending on
+// it that the config keeps absent too: when two depend on each other,
+// neither could go first. It fails, removing nothing, while any other
+// installed package depends on it, which apt-get -y remove would remove with
+// it.
 func aptKeepOff(c *resource.Ctx, s *AptPackageSpec) error {
 	lines, err := dpkgQuery(c, s.Name)
 	if err != nil {
@@ -352,10 +354,34 @@ func aptKeepOff(c *resource.Ctx, s *AptPackageSpec) error {
 	if err != nil {
 		return err
 	}
-	if len(others) > 0 {
-		return fmt.Errorf("%s is needed by %s: remove those too, or drop absent", s.Name, strings.Join(others, ", "))
+	absent := aptAbsent(c, others)
+	if staying := without(others, absent); len(staying) > 0 {
+		return fmt.Errorf("%s is needed by %s: remove those too, or drop absent", s.Name, strings.Join(staying, ", "))
 	}
-	return aptRemove(c, pkgs, held)
+	heldToo, err := aptHeld(c, absent)
+	if err != nil {
+		return err
+	}
+	return aptRemove(c, append(pkgs, aptTargets(absent)...), append(held, aptTargets(heldToo)...))
+}
+
+// aptTargets are packages, as apt-get -s prints them, as tend gives them to
+// apt-get and apt-mark: apt-get -s leaves out the host's architecture.
+func aptTargets(pkgs []string) []string {
+	targets := make([]string, len(pkgs))
+	for i, pkg := range pkgs {
+		_, arch, ok := strings.Cut(pkg, ":")
+		if !ok {
+			arch = runtime.GOARCH
+		}
+		targets[i] = aptTarget(pkg, arch)
+	}
+	return targets
+}
+
+// without returns the strings of list that are not in drop.
+func without(list, drop []string) []string {
+	return slices.DeleteFunc(slices.Clone(list), func(s string) bool { return slices.Contains(drop, s) })
 }
 
 // aptDependents returns the packages other than name that removing pkgs,
@@ -504,6 +530,22 @@ func aptDeclared(c *resource.Ctx, pkgs []string) []string {
 		}
 	}
 	return declared
+}
+
+// aptAbsent returns the packages of pkgs, as apt-get -s prints them, that an
+// apt_package resource in the config keeps absent: in every architecture, or
+// in the one its name is qualified with.
+func aptAbsent(c *resource.Ctx, pkgs []string) []string {
+	var absent []string
+	for _, pkg := range pkgs {
+		for _, spec := range c.Declared {
+			if s, ok := spec.(*AptPackageSpec); ok && s.Absent && (s.Name == debBase(pkg) || (aptImpl{}).ID(s) == pkg) {
+				absent = append(absent, pkg)
+				break
+			}
+		}
+	}
+	return absent
 }
 
 // markVerb is the apt-mark verb that leaves a package held or not.
