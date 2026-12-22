@@ -1,5 +1,11 @@
 # tendctl (`tend`): declarative host configuration in HCL
 
+> [!WARNING]
+> tend is alpha software. The config language, state format and CLI can
+> change in any release, with no migration path: try it on hosts you can
+> rebuild before you rely on it. It is provided as is, with no warranty, no
+> security guarantees and no bug bounty. See [SECURITY.md](SECURITY.md).
+
 Declarative, stateful configuration for Linux hosts. Like Terraform, tend
 keeps state: a resource removed from the config is removed from the host.
 Unlike Terraform, it manages what is inside a host — files, packages,
@@ -153,3 +159,7 @@ Lint: `gofmt -l . && go vet ./...`.
 Push a tag such as `v0.1.0`. CI tests it and publishes static binaries,
 `tend-linux-amd64` and `tend-linux-arm64`, with `SHA256SUMS`, as a GitHub
 release.
+
+## License
+
+MIT: see [LICENSE](LICENSE).
