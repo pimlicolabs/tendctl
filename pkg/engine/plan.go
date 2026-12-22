@@ -300,6 +300,16 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			c.Managed[rec.ID] = true
 		}
 	}
+	// What is forgotten stays on the host as well: no removal takes
+	// it along. A setting keeps no object.
+	for _, rec := range allRecords(st) {
+		key := rec.Type + " " + rec.ID
+		if t, ok := e.Registry[rec.Type]; ok && forgets(rec) && c.Declared[key] == nil {
+			if spec, err := t.Decode(rec.Spec); err == nil && !t.IsSetting(c, spec) {
+				c.Declared[key] = spec
+			}
+		}
+	}
 	// What a spec hid when it was last applied is on the host until the
 	// next apply, which the plan's diffs show: it stays hidden while its
 	// record leaves the config, is replaced, or stops hiding it.

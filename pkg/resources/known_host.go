@@ -241,10 +241,6 @@ type knownHostObserved struct {
 }
 
 type knownHostData struct {
-	// Original: every line that held an entry for the names under the
-	// marker when tend took the resource on, with its index before tend's
-	// edit and the text of the line before it.
-	Original []origLine `json:"original,omitempty"`
 	// CreatedFile and CreatedDir: tend created the file and ~/.ssh, now or
 	// before (they carried its mark, markCreated). Kept here as well, since
 	// ssh-keygen -R, or a sed -i, writes a new file without the mark; a
@@ -255,9 +251,13 @@ type knownHostData struct {
 
 type knownHostImpl struct{}
 
+// Setting: keys = [] keeps the names' keys off the host, so there is
+// nothing to delete.
+func (knownHostImpl) Setting(_ *resource.Ctx, s *KnownHostSpec) bool { return len(s.Keys) == 0 }
+
 // KnownHost pins host keys in a known_hosts file.
 var KnownHost = resource.Define[KnownHostSpec, knownHostObserved, knownHostData]("known_host",
-	"Host keys pinned in a known_hosts file: /etc/ssh/ssh_known_hosts, which every user's ssh reads, or a user's ~/.ssh/known_hosts. After an apply the file holds exactly these keys for each of these names, under the marker: other keys for them are removed, a name is taken off a line it shares with other names, and the rest of the file is left alone. Removing it deletes what tend added, and the file and ~/.ssh if tend created them and they are left empty, and puts back the lines it changed.",
+	"Host keys pinned in a known_hosts file: /etc/ssh/ssh_known_hosts, which every user's ssh reads, or a user's ~/.ssh/known_hosts. After an apply the file holds exactly these keys for each of these names, under the marker: other keys for them are removed, a name is taken off a line it shares with other names, and the rest of the file is left alone. Removing it deletes the names' keys under the marker, and the file and ~/.ssh if tend created them and they are left empty. With keys = [], removing it changes no entry.",
 	false, knownHostImpl{})
 
 func (knownHostImpl) ID(s *KnownHostSpec) string {
@@ -277,7 +277,7 @@ func (knownHostImpl) Read(c *resource.Ctx, s *KnownHostSpec) (knownHostObserved,
 		return knownHostObserved{}, false, err
 	}
 	o := knownHostObserved{Entries: knownHostEntries(content, s.rule())}
-	// keys = [] is the names' keys' absence: it always exists.
+	// The absence of the names' keys always exists: a Setting.
 	return o, len(o.Entries) > 0 || len(s.Keys) == 0, nil
 }
 
@@ -322,8 +322,6 @@ func (knownHostImpl) Create(c *resource.Ctx, s *KnownHostSpec, _ *knownHostObser
 	return s.converge(c)
 }
 
-// Update converges the file again. The undo data stays as Create recorded
-// it: entries dropped now, such as keys ssh learned, are drift.
 func (knownHostImpl) Update(c *resource.Ctx, s *KnownHostSpec, _ knownHostObserved, _ knownHostData) error {
 	_, err := s.converge(c)
 	return err
@@ -332,18 +330,13 @@ func (knownHostImpl) Update(c *resource.Ctx, s *KnownHostSpec, _ knownHostObserv
 // sshClientMissing is the error for a host without /etc/ssh.
 var sshClientMissing = fmt.Errorf("%s is not installed: install it first, with apt_package %q (Debian family) or dnf_package %q (RHEL family) in depends_on", "the ssh client", "openssh-client", "openssh-clients")
 
-// converge makes the file hold the spec's keys, and returns the lines it
-// changed and whether tend created the file and ~/.ssh. keys = [] makes
-// nothing: without a user, a home, /etc/ssh or the file, there is nothing
-// to remove.
+// converge makes the file hold the spec's keys, and returns whether tend
+// created the file and ~/.ssh. keys = [] makes nothing: without a user, a
+// home, /etc/ssh or the file, there is nothing to remove.
 func (s *KnownHostSpec) converge(c *resource.Ctx) (knownHostData, error) {
 	var d knownHostData
 	rule := s.rule()
-	edit := func(old []byte) ([]byte, error) {
-		out, orig := convergeKnownHosts(old, rule)
-		d.Original = orig
-		return out, nil
-	}
+	edit := func(old []byte) ([]byte, error) { return convergeKnownHosts(old, rule), nil }
 	if s.User == "" {
 		var create *idMeta
 		if len(s.Keys) == 0 {
@@ -421,18 +414,35 @@ func (s *KnownHostSpec) converge(c *resource.Ctx) (knownHostData, error) {
 	return d, err
 }
 
-// Delete puts back the lines Create changed, and removes the entries for
-// the names, from the undo data alone: the entries are part of a file
-// others own, and after a delete-first replace the ownership can be
-// wrong. The file and ~/.ssh go when they are left empty and tend created
-// them, as the undo data or their mark says, unless a resource that stays
-// in the config keeps them (staying), such as the one replacing this one.
+// shares reports whether another known_host that stays manages name, as the
+// file writes it, in the same file under the same marker.
+func (s *KnownHostSpec) shares(c *resource.Ctx, name string) bool {
+	for _, spec := range c.Declared {
+		o, ok := spec.(*KnownHostSpec)
+		if ok && o.User == s.User && o.Marker == s.Marker && slices.Contains(o.names(), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// Delete removes the entries for the names, whoever wrote them, but with
+// keys = [], where those that came back since stay, and but for the names
+// another known_host shares. The file and ~/.ssh go when they are left empty
+// and tend created them, as D or their mark says, unless a resource that
+// stays in the config keeps them (staying), such as the one replacing this
+// one.
 func (knownHostImpl) Delete(c *resource.Ctx, s *KnownHostSpec, d knownHostData) error {
-	rule := s.rule()
+	none := s.rule()
+	none.Keys = nil
+	none.Names = slices.DeleteFunc(none.Names, func(n string) bool { return s.shares(c, n) })
 	emptied := false
-	restore := func(drop bool) func(old []byte) ([]byte, error) {
+	remove := func(drop bool) func(old []byte) ([]byte, error) {
 		return func(old []byte) ([]byte, error) {
-			out := restoreKnownHosts(old, rule, d.Original)
+			out := old
+			if len(s.Keys) > 0 {
+				out = convergeKnownHosts(old, none)
+			}
 			// Deleted rather than written.
 			if drop && len(out) == 0 {
 				emptied = true
@@ -452,7 +462,7 @@ func (knownHostImpl) Delete(c *resource.Ctx, s *KnownHostSpec, d knownHostData) 
 				return err
 			}
 		}
-		if _, err := editFile(systemKnownHosts, nil, "", restore(drop)); err != nil {
+		if _, err := editFile(systemKnownHosts, nil, "", remove(drop)); err != nil {
 			return err
 		}
 		if emptied {
@@ -484,7 +494,7 @@ func (knownHostImpl) Delete(c *resource.Ctx, s *KnownHostSpec, d knownHostData) 
 				return err
 			}
 		}
-		if _, err := editFileIn(r, userKnownHosts, nil, restore(drop)); err != nil {
+		if _, err := editFileIn(r, userKnownHosts, nil, remove(drop)); err != nil {
 			return err
 		}
 		switch {
@@ -521,14 +531,13 @@ func (knownHostImpl) Delete(c *resource.Ctx, s *KnownHostSpec, d knownHostData) 
 	return nil
 }
 
-// remark gives f, a regular file or directory the undo data says tend
-// created, tend's mark again (markCreated): ssh-keygen -R and sed -i put a
-// new file, without it, in place of the one tend made. The resource that
-// takes it on next, such as the one replacing this one, then knows that
-// tend made it. f is opened without following a link at its last
-// component (O_NOFOLLOW, or openNoFollowIn in a home), as tend never
-// creates one: nothing there, or a link, is left alone, and so is what a
-// link leads to.
+// remark gives f, a regular file or directory D says tend created, tend's
+// mark again (markCreated): ssh-keygen -R and sed -i put a new file,
+// without it, in place of the one tend made. The resource that takes it on
+// next, such as the one replacing this one, then knows that tend made it.
+// f is opened without following a link at its last component (O_NOFOLLOW,
+// or openNoFollowIn in a home), as tend never creates one: nothing there,
+// or a link, is left alone, and so is what a link leads to.
 func remark(f *os.File, err error) error {
 	if unreached(err) {
 		return nil
@@ -556,8 +565,8 @@ func unreached(err error) bool {
 }
 
 // madeByTend reports whether path is a regular file or a directory, not a
-// link, that tend created: made says so, as undo data or a write just
-// now, or else the mark does (createdByTend).
+// link, that tend created: made says so, as D or a write just now, or else
+// the mark does (createdByTend).
 func madeByTend(path string, made bool) (bool, error) {
 	fi, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
@@ -619,7 +628,7 @@ func (knownHostImpl) ManagedPaths(c *resource.Ctx, s *KnownHostSpec) ([]string, 
 }
 
 // DeleteBeforeReplace: a new set of names usually shares names with the
-// old one, whose entries the new resource must not take as originals.
+// old one, whose removal would take the new one's entries for them.
 func (knownHostImpl) DeleteBeforeReplace() {}
 
 // knownHostKey is a public key: its type and its data.
@@ -922,26 +931,23 @@ func (r knownHostRule) wants(e string, blob []byte) bool {
 }
 
 // convergeKnownHosts makes content hold exactly r's keys for r's names
-// under r's marker, and returns every line that held an entry for the
-// names before, as it was. On those lines, an entry for a name stays when
-// its key is one of r's, its form fits, the line's "!" patterns are
-// exactly r's (fits) and the pair has not stayed on an earlier line; the
-// others are dropped. A line left without a name that can match a host
-// goes; a line keeping others changes only its hosts field, and keeps its
-// "!" patterns, which apply to them too. The missing pairs are appended,
-// in clear one line per key with its missing names and all of r's "!"
-// patterns, hashed one line per key and name. Converging twice equals
-// converging once.
-func convergeKnownHosts(content []byte, r knownHostRule) ([]byte, []origLine) {
+// under r's marker; without keys, it removes the names. On the lines with
+// that marker, an entry for a name stays when its key is one of r's, its
+// form fits, the line's "!" patterns are exactly r's (fits) and the pair
+// has not stayed on an earlier line; the others are dropped. A line left
+// without a name that can match a host goes; a line keeping others changes
+// only its hosts field, and keeps its "!" patterns, which apply to them
+// too. The missing pairs are appended, in clear one line per key with its
+// missing names and all of r's "!" patterns, hashed one line per key and
+// name. Converging twice equals converging once.
+func convergeKnownHosts(content []byte, r knownHostRule) []byte {
 	type pair struct {
 		name int
 		blob string
 	}
 	stayed := map[pair]bool{}
-	lines := splitLines(content)
 	var out []string
-	var orig []origLine
-	for i, line := range lines {
+	for _, line := range splitLines(content) {
 		l, ok := parseKnownHostLine(line)
 		if !ok || l.marker != r.Marker {
 			out = append(out, line)
@@ -949,14 +955,13 @@ func convergeKnownHosts(content []byte, r knownHostRule) ([]byte, []origLine) {
 		}
 		fits := r.fits(l)
 		var kept []string
-		matched, dropped := false, false
+		dropped := false
 		for _, e := range l.elements() {
 			n := r.match(e)
 			if n < 0 {
 				kept = append(kept, e)
 				continue
 			}
-			matched = true
 			p := pair{n, string(l.blob)}
 			if fits && r.wants(e, l.blob) && !stayed[p] {
 				stayed[p] = true
@@ -965,21 +970,11 @@ func convergeKnownHosts(content []byte, r knownHostRule) ([]byte, []origLine) {
 			}
 			dropped = true
 		}
-		if !matched {
-			out = append(out, line)
-			continue
-		}
-		o := origLine{Index: i, Text: []byte(line)}
-		if i > 0 {
-			o.Prev = []byte(lineText(lines[i-1]))
-		}
-		orig = append(orig, o)
 		switch {
-		case !matchesHosts(kept):
-		case dropped:
-			out = append(out, l.withHosts(line, kept))
-		default:
+		case !dropped:
 			out = append(out, line)
+		case matchesHosts(kept):
+			out = append(out, l.withHosts(line, kept))
 		}
 	}
 
@@ -1015,103 +1010,12 @@ func convergeKnownHosts(content []byte, r knownHostRule) ([]byte, []origLine) {
 		out[len(out)-1] += "\n"
 	}
 	out = append(out, add...)
-	return []byte(strings.Join(out, "")), orig
-}
-
-// keepOnLine is line, one of r's marker's, with only the elements of its
-// hosts field that keep reports true for: "" when none of them can match
-// a host. ok is false, and line is returned as is, when line holds no
-// entry for r's names.
-func (r knownHostRule) keepOnLine(line string, keep func(e string) bool) (string, bool) {
-	l, ok := parseKnownHostLine(line)
-	if !ok || l.marker != r.Marker || !slices.ContainsFunc(l.elements(), func(e string) bool { return r.match(e) >= 0 }) {
-		return line, false
-	}
-	var kept []string
-	for _, e := range l.elements() {
-		if keep(e) {
-			kept = append(kept, e)
-		}
-	}
-	if !matchesHosts(kept) {
-		return "", true
-	}
-	return l.withHosts(line, kept), true
-}
-
-// stripKnownHost is line without its entries for r's names under r's
-// marker: "" when no name that can match a host is left. ok is false when
-// line holds none.
-func stripKnownHost(line string, r knownHostRule) (stripped string, ok bool) {
-	return r.keepOnLine(line, func(e string) bool { return r.match(e) < 0 })
-}
-
-// ownKnownHost is line with only its entries for r's names and its "!"
-// patterns, which apply to them.
-func ownKnownHost(line string, r knownHostRule) string {
-	own, _ := r.keepOnLine(line, func(e string) bool { return r.match(e) >= 0 || negated(e) })
-	return own
-}
-
-// restoreKnownHosts undoes convergeKnownHosts with the lines it returned.
-// Every entry for r's names under r's marker goes first: tend's, and those
-// others added since. Then each original, in order, comes back. One that
-// shares its line with other names replaces that line, stripped as above,
-// the one nearest where it is expected; when that line is gone, because
-// another resource or a person took the other names off it or deleted it,
-// only the original's own entries come back, so names others manage keep
-// what they hold now. One alone on its line, or whose stripped line is
-// gone, goes back after the line with its Prev text nearest where that is
-// expected, or at its index when no line has that text. Where it is
-// expected is its index, moved by as much as the last original placed
-// moved: lines others added or deleted above shift them all. An original
-// without a line break that lands before another line gets one, and so
-// does a last line before a line is inserted after it. Every other byte
-// stays. Restoring twice equals restoring once.
-func restoreKnownHosts(content []byte, r knownHostRule, original []origLine) []byte {
-	var lines []string
-	for _, line := range splitLines(content) {
-		if s, ok := stripKnownHost(line, r); !ok {
-			lines = append(lines, line)
-		} else if s != "" {
-			lines = append(lines, s)
-		}
-	}
-	shift := 0
-	for _, o := range original {
-		text := string(o.Text)
-		at := o.Index + shift
-		if s, _ := stripKnownHost(text, r); s != "" {
-			if i := nearestLine(lines, lineText(s), at); i >= 0 {
-				if i < len(lines)-1 && lineEnding(text) == "" {
-					text += "\n"
-				}
-				lines[i] = text
-				shift = i - o.Index
-				continue
-			}
-			text = ownKnownHost(text, r)
-		}
-		i := min(max(at, 0), len(lines))
-		if o.Index > 0 {
-			if p := nearestLine(lines, string(o.Prev), at-1); p >= 0 {
-				i = p + 1
-			}
-		}
-		if i < len(lines) && lineEnding(text) == "" {
-			text += "\n"
-		}
-		if i == len(lines) && i > 0 && lineEnding(lines[i-1]) == "" {
-			lines[i-1] += "\n"
-		}
-		lines = slices.Insert(lines, i, text)
-		shift = i - o.Index
-	}
-	return []byte(strings.Join(lines, ""))
+	return []byte(strings.Join(out, ""))
 }
 
 // nearestLine is the index of the line whose text is text nearest to at,
 // the earlier of two as near, or -1.
+// TODO(ownership): only hosts_entry's restore uses it: it goes with that.
 func nearestLine(lines []string, text string, at int) int {
 	best := -1
 	for i, l := range lines {
