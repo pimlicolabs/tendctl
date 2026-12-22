@@ -13,7 +13,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -456,19 +455,19 @@ func TestPlaceIn(t *testing.T) {
 	defer r.Close()
 	src := filepath.Join(t.TempDir(), "src")
 	mustWrite(t, src, "new program", 0o600)
-	place := func(name string, like string, mtime time.Time) (bool, error) {
+	place := func(name string) (bool, error) {
 		f, err := os.Open(src)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		return placeIn(r, name, f, os.Getuid(), os.Getgid(), 0o755, like, mtime)
+		return placeIn(r, name, f, os.Getuid(), os.Getgid(), 0o755)
 	}
 	prog := filepath.Join(home, ".local/bin/x")
 
 	// A new file: the content, with the mode given, and no temporary file
 	// left.
-	if created, err := place(".local/bin/x", "", time.Time{}); err != nil || !created {
+	if created, err := place(".local/bin/x"); err != nil || !created {
 		t.Fatal(created, err)
 	}
 	goCheckFile(t, prog, "new program", 0o755)
@@ -477,23 +476,19 @@ func TestPlaceIn(t *testing.T) {
 	}
 
 	// A replaced file: a new inode, so a program running from the old one
-	// runs on; an mtime given is set.
+	// runs on.
 	old, err := os.Open(prog)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer old.Close()
 	mustWrite(t, src, "newer program", 0o600)
-	mtime := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
-	if created, err := place(".local/bin/x", "", mtime); err != nil || created {
+	if created, err := place(".local/bin/x"); err != nil || created {
 		t.Fatal(created, err)
 	}
 	goCheckFile(t, prog, "newer program", 0o755)
 	if b, _ := os.ReadFile("/proc/self/fd/" + strconv.Itoa(int(old.Fd()))); string(b) != "new program" {
 		t.Errorf("old inode: %q", b)
-	}
-	if fi, _ := os.Stat(prog); !fi.ModTime().Equal(mtime) {
-		t.Errorf("mtime %v", fi.ModTime())
 	}
 
 	// A link at the name is replaced, not followed.
@@ -502,7 +497,7 @@ func TestPlaceIn(t *testing.T) {
 	if err := os.Symlink("../../target", filepath.Join(home, ".local/bin/link")); err != nil {
 		t.Fatal(err)
 	}
-	if created, err := place(".local/bin/link", "", time.Time{}); err != nil || !created {
+	if created, err := place(".local/bin/link"); err != nil || !created {
 		t.Fatal(created, err)
 	}
 	goCheckFile(t, filepath.Join(home, ".local/bin/link"), "newer program", 0o755)
@@ -513,7 +508,7 @@ func TestPlaceIn(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(home, "out")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := place("out/x", "", time.Time{}); err == nil || !strings.Contains(err.Error(), "leads outside "+home) {
+	if _, err := place("out/x"); err == nil || !strings.Contains(err.Error(), "leads outside "+home) {
 		t.Errorf("leading out: %v", err)
 	}
 	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
@@ -534,41 +529,6 @@ func goCheckFile(t *testing.T, path, content string, mode os.FileMode) {
 	if string(b) != content || fi.Mode() != mode {
 		t.Errorf("%s: %q %v, want %q %v", path, b, fi.Mode(), content, mode)
 	}
-}
-
-func TestRestoreIn(t *testing.T) {
-	home := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(home, ".local/bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	r, err := os.OpenRoot(home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	prog := filepath.Join(home, ".local/bin/x")
-	mustWrite(t, prog, "tend's build", 0o755)
-	backup := filepath.Join(t.TempDir(), "backup")
-	mustWrite(t, backup, "#!/bin/sh\necho original\n", 0o700)
-	mtime := time.Date(2021, 5, 6, 7, 8, 9, 0, time.UTC)
-	if err := os.Chtimes(backup, mtime, mtime); err != nil {
-		t.Fatal(err)
-	}
-	if err := restoreIn(r, ".local/bin/x", backup); err != nil {
-		t.Fatal(err)
-	}
-	goCheckFile(t, prog, "#!/bin/sh\necho original\n", 0o700)
-	if fi, _ := os.Stat(prog); !fi.ModTime().Equal(mtime) {
-		t.Errorf("mtime %v", fi.ModTime())
-	}
-	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
-		t.Errorf("backup left: %v", err)
-	}
-	// Again: the backup is restored already.
-	if err := restoreIn(r, ".local/bin/x", backup); err != nil {
-		t.Fatal(err)
-	}
-	goCheckFile(t, prog, "#!/bin/sh\necho original\n", 0o700)
 }
 
 // goFakeGo puts a go on PATH that logs its arguments and copies the program
@@ -594,7 +554,7 @@ func TestGoPackageInstallAndRemove(t *testing.T) {
 	goFakeUser(t, name, home)
 	dir, argsLog := goFakeGo(t, exe, goExe(pkg))
 	var logs []string
-	c := &resource.Ctx{Context: context.Background(), BackupDir: filepath.Join(t.TempDir(), "backups"), Log: func(m string) { logs = append(logs, m) }}
+	c := &resource.Ctx{Context: context.Background(), Log: func(m string) { logs = append(logs, m) }}
 	s := &GoPackageSpec{Package: pkg, User: name}
 	g := goPackageImpl{}
 	prog := filepath.Join(home, ".local/bin", goExe(pkg))
@@ -607,10 +567,10 @@ func TestGoPackageInstallAndRemove(t *testing.T) {
 		return err == nil && bytes.Equal(b, want)
 	}
 
-	// Created, with ~/.local/bin: the build, 0755, the user's; no undo data.
+	// Created, with ~/.local/bin: the build, 0755, the user's.
 	d, err := g.Create(c, s, nil)
-	if err != nil || d.Backup != "" || !isProgram() {
-		t.Fatalf("create: %+v, %v", d, err)
+	if err != nil || !isProgram() {
+		t.Fatalf("create: %v", err)
 	}
 	if fi, _ := os.Stat(prog); fi.Mode() != 0o755 {
 		t.Errorf("mode %v", fi.Mode())
@@ -666,59 +626,35 @@ func TestGoPackageInstallAndRemove(t *testing.T) {
 		t.Errorf("another program: %q, logs %q", b, logs)
 	}
 
-	// Adopted: backed up, replaced; the removal puts back the script, byte
-	// for byte, with its mode and mtime, and drops the backup.
-	mtime := time.Date(2022, 3, 4, 5, 6, 7, 0, time.UTC)
-	mustWrite(t, prog, "#!/bin/sh\necho mine\n", 0o700)
-	if err := os.Chtimes(prog, mtime, mtime); err != nil {
-		t.Fatal(err)
+	// Adopted: replaced, whatever it is, and deleted by the removal.
+	if _, err := g.Create(c, s, &goObserved{Package: notGoProgram}); err != nil || !isProgram() {
+		t.Fatalf("adopt: %v", err)
 	}
-	d, err = g.Create(c, s, &goObserved{Package: notGoProgram})
-	if err != nil || d.Backup == "" || !isProgram() {
-		t.Fatalf("adopt: %+v, %v", d, err)
-	}
-	if b, _ := os.ReadFile(d.Backup); string(b) != "#!/bin/sh\necho mine\n" {
-		t.Errorf("backup: %q", b)
-	}
-	os.RemoveAll(filepath.Dir(prog)) // ~/.local/bin is made again
 	if err := g.Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
-	goCheckFile(t, prog, "#!/bin/sh\necho mine\n", 0o700)
-	if fi, _ := os.Stat(prog); !fi.ModTime().Equal(mtime) {
-		t.Errorf("mtime %v", fi.ModTime())
-	}
-	if _, err := os.Lstat(d.Backup); !os.IsNotExist(err) {
-		t.Errorf("backup left: %v", err)
-	}
-	if err := g.Delete(c, s, d); err != nil {
-		t.Errorf("again: %v", err)
+	if _, err := os.Lstat(prog); !os.IsNotExist(err) {
+		t.Errorf("adopted program left: %v", err)
 	}
 
-	// Adopted as it is: backed up, not rebuilt.
+	// Adopted as it is: not rebuilt.
 	goCopyFile(t, exe, prog)
 	before, _ = os.Stat(prog)
 	runs := len(readLines(t, argsLog))
-	d, err = g.Create(c, s, &goObserved{Package: pkg})
-	if err != nil || d.Backup == "" || len(readLines(t, argsLog)) != runs {
-		t.Fatalf("adopt as it is: %+v, %v", d, err)
+	if _, err := g.Create(c, s, &goObserved{Package: pkg}); err != nil || len(readLines(t, argsLog)) != runs {
+		t.Fatalf("adopt as it is: %v", err)
 	}
 	if after, _ := os.Stat(prog); !os.SameFile(before, after) {
 		t.Error("the program was replaced")
 	}
-	os.Remove(d.Backup)
 
-	// A failed build leaves nothing: the adopted script, no backup; no
-	// program where there was none.
+	// A failed build leaves what was there: the script, or nothing.
 	mustWrite(t, filepath.Join(dir, "fail"), "", 0o644)
 	mustWrite(t, prog, "#!/bin/sh\necho mine\n", 0o700)
 	if _, err := g.Create(c, s, &goObserved{Package: notGoProgram}); err == nil || !strings.Contains(err.Error(), "go: boom") {
 		t.Errorf("failed adopt: %v", err)
 	}
 	goCheckFile(t, prog, "#!/bin/sh\necho mine\n", 0o700)
-	if entries, _ := os.ReadDir(c.BackupDir); len(entries) != 0 {
-		t.Errorf("backups left: %v", entries)
-	}
 	os.Remove(prog)
 	if _, err := g.Create(c, s, nil); err == nil {
 		t.Error("failed create: no error")
@@ -746,15 +682,10 @@ func TestGoPackageInstallAndRemove(t *testing.T) {
 		t.Errorf("failed label left %v", err)
 	}
 
-	// The home is gone: an adopted record drops its backup.
-	backup := filepath.Join(c.BackupDir, "b")
-	mustWrite(t, backup, "x", 0o600)
+	// The home is gone, and the program with it.
 	os.RemoveAll(home)
-	if err := g.Delete(c, s, goPackageData{Backup: backup}); err != nil {
+	if err := g.Delete(c, s, d); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
-		t.Errorf("backup left: %v", err)
 	}
 	if _, err := g.Create(c, s, nil); goErr(err) != "home directory "+home+" of "+name+" does not exist: create it first, with a directory resource in depends_on" {
 		t.Errorf("missing home: %v", err)

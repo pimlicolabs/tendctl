@@ -254,77 +254,70 @@ gem_package "gist" {
 	})
 }
 
-func TestGemPackageAdoptedIsLeft(t *testing.T) {
+func TestGemPackageAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		gemRuby(h)
 		dir := gemDir(h)
-		h.fixture(gemBy(h, dir, "install", "-v 5.1.0 gist"), gemBy(h, dir, "uninstall", "-v 5.1.0 gist"))
+		h.fixture(gemBy(h, dir, "install", "-v 5.1.0 gist"), gemBy(h, dir, "uninstall", "-v 5.1.0 gist")+"; true")
 		spec := dir + "/specifications/gist-5.1.0.gemspec"
 		before := h.sh("stat -c '%i %Y' " + spec + " /usr/local/bin/gist")
 
-		// Adopted as it is: nothing installed.
+		// Adopted as it is: nothing installed. forget leaves it.
 		if got := summary(h.apply(gemGist(h, "5.1.0"))); got != "gem_package.gist:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
+		h.undecided(h.graph(""), "gem_package.gist")
+		h.apply(h.graph(removed("gem_package.gist", "forget")))
 		if after := h.sh("stat -c '%i %Y' " + spec + " /usr/local/bin/gist"); after != before {
 			t.Fatalf("changed: %q, was %q", after, before)
 		}
 
-		// Another version: installed beside it; the adopted one stays.
-		if got := summary(h.apply(gemGist(h, "6.0.0"))); got != "gem_package.gist:replace" {
+		// Another version replaces it, which needs a decision too.
+		h.apply(gemGist(h, "5.1.0"))
+		h.undecided(gemGist(h, "6.0.0"), "gem_package.gist")
+		if got := summary(h.apply(h.graph(`
+gem_package "gist" {
+  name    = "gist"
+  version = "6.0.0"
+  lifecycle {
+    on_remove = "delete"
+  }
+}`))); got != "gem_package.gist:replace" {
 			t.Fatalf("got %s", got)
 		}
-		if !gemHas(h, dir, "gist", "5.1.0") || !gemHas(h, dir, "gist", "6.0.0") {
+		if gemHas(h, dir, "gist", "5.1.0") || h.sh("/usr/local/bin/gist --version") != "gist v6.0.0\n" {
 			t.Fatal(h.sh("ls " + dir + "/specifications"))
 		}
-
-		// Removing it leaves gist 5.1.0 alone, as before.
 		if got := summary(h.apply(h.graph(""))); got != "gem_package.gist:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if gemHas(h, dir, "gist", "6.0.0") || h.sh("stat -c '%i %Y' "+spec) != strings.SplitN(before, "\n", 2)[0]+"\n" {
-			t.Fatal(h.sh("ls -l " + dir + "/specifications"))
-		}
-		if got := h.sh("/usr/local/bin/gist --version"); got != "gist v5.1.0\n" {
-			t.Fatalf("gist --version: %q", got)
+		if gemHas(h, dir, "gist", "6.0.0") || gemPresent(h, "/usr/local/bin/gist") {
+			t.Fatal("gist is left")
 		}
 
-		// A version Ruby itself provides is adopted, and nothing is
-		// installed or removed.
-		json := h.sh(`ruby -e 'print Gem::Specification.find_all_by_name("json").find { |s| s.base_dir != ARGV[0] }.version' -- ` + dir)
-		cfg := h.graph(`
-gem_package "json" {
-  name    = "json"
-  version = "` + json + `"
-}`)
-		if got := summary(h.apply(cfg)); got != "gem_package.json:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		if got := summary(h.apply(h.graph(""))); got != "gem_package.json:delete" {
-			t.Fatalf("got %s", got)
-		}
-		if gemHas(h, dir, "json", json) {
-			t.Fatalf("json %s installed in %s", json, dir)
-		}
-		if got := h.sh(`ruby -e 'gem "json", ARGV[0]; require "json"; print JSON::VERSION' -- ` + json); got != json {
-			t.Fatalf("json: %q, want %s", got, json)
-		}
-
-		// So it is for a user.
+		// A version Ruby itself provides is adopted, for every user and for
+		// one: nothing is installed, and delete leaves it.
 		h.user("tester")
-		if got := summary(h.apply(h.graph(`
+		json := h.sh(`ruby -e 'print Gem::Specification.find_all_by_name("json").find { |s| s.base_dir != ARGV[0] }.version' -- ` + dir)
+		for _, user := range []string{"", "tester"} {
+			if got := summary(h.apply(h.graph(`
 gem_package "json" {
   name    = "json"
   version = "` + json + `"
-  user    = "tester"
+  user    = "` + user + `"
 }`))); got != "gem_package.json:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		if got := summary(h.apply(h.graph(""))); got != "gem_package.json:delete" {
-			t.Fatalf("got %s", got)
-		}
-		if udir := gemUserDir(h, "tester"); gemHas(h, udir, "json", json) {
-			t.Fatalf("json %s installed in %s", json, udir)
+				t.Fatalf("got %s", got)
+			}
+			logs, err := gemApply(h, h.graph(removed("gem_package.json", "delete")))
+			if err != nil || !slices.Contains(logs, "keeping json "+json+": it belongs to Ruby or the distribution") {
+				t.Fatalf("%v; logs: %q", err, logs)
+			}
+			if gemHas(h, dir, "json", json) || gemHas(h, gemUserDir(h, "tester"), "json", json) {
+				t.Fatalf("json %s installed", json)
+			}
+			if got := h.sh(`ruby -e 'gem "json", ARGV[0]; require "json"; print JSON::VERSION' -- ` + json); got != json {
+				t.Fatalf("json: %q, want %s", got, json)
+			}
 		}
 	})
 }
@@ -593,7 +586,7 @@ gem_package "root" {
 		if !gemHas(h, dir, "gist", "5.1.0") || !gemHas(h, rdir, "gist", "5.1.0") || h.sh("/usr/local/bin/gist --version") != "gist v5.1.0\n" {
 			t.Fatal(h.sh("ls " + dir + "/specifications " + rdir + "/specifications"))
 		}
-		if got := summary(h.apply(h.graph(""))); got != "gem_package.all:delete gem_package.root:delete" && got != "gem_package.root:delete gem_package.all:delete" {
+		if got := summary(h.apply(h.graph(removed("gem_package.root", "forget")))); got != "gem_package.all:delete gem_package.root:forget" && got != "gem_package.root:forget gem_package.all:delete" {
 			t.Fatalf("got %s", got)
 		}
 		if gemHas(h, dir, "gist", "5.1.0") || gemPresent(h, "/usr/local/bin/gist") || !gemHas(h, rdir, "gist", "5.1.0") || !gemPresent(h, "/root/.local/bin/gist") {
@@ -975,10 +968,9 @@ gem_package "out" {
 	})
 }
 
-// A gem a user installed with gem's own defaults is adopted for them: the
-// adoption puts its command in ~/.local/bin, and the removal takes that
-// command away again, leaving the user's files as they were. ~/.local/bin
-// itself stays, as a directory made to hold a type's files does.
+// A gem a user installed with gem's own defaults, which put its command in
+// their gem directory or in ~/bin, is adopted for them: the adoption puts
+// its command in ~/.local/bin, and delete removes both.
 func TestGemPackageAdoptedForAUser(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		gemRuby(h)
@@ -989,7 +981,7 @@ func TestGemPackageAdoptedForAUser(t *testing.T) {
 		// caches and the directories' own entries (the rockylinux:8 image
 		// has no find).
 		files := func() string {
-			return h.sh(`ruby -e 'puts Dir.glob("**/*", File::FNM_DOTMATCH, base: "/home/tester").grep(/gist|bin\//).reject { |f| f.start_with?(".cache/", ".gem/specs/") || f.end_with?("/.") }.sort'`)
+			return h.sh(`ruby -e 'puts Dir.glob("**/*", File::FNM_DOTMATCH, base: "/home/tester").grep(/gist|bin\//).reject { |f| f.start_with?(".cache/", ".gem/specs/", ".local/share/gem/specs/") || f.end_with?("/.") }.sort'`)
 		}
 		before := files()
 		if !strings.Contains(before, "gems/gist-5.1.0") || gemPresent(h, "/home/tester/.local/bin/gist") {
@@ -1007,11 +999,11 @@ gem_package "gist" {
 		if got := h.as("tester", "~/.local/bin/gist --version"); got != "gist v5.1.0\n" {
 			t.Fatalf("gist --version: %q", got)
 		}
-		if got := summary(h.apply(h.graph(""))); got != "gem_package.gist:delete" {
+		if got := summary(h.apply(h.graph(removed("gem_package.gist", "delete")))); got != "gem_package.gist:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if after := files(); after != before || !gemHas(h, udir, "gist", "5.1.0") {
-			t.Fatalf("tester's files after the removal:\n%s\nbefore the adoption:\n%s", after, before)
+		if after := files(); strings.Contains(after, "gist") || gemHas(h, udir, "gist", "5.1.0") {
+			t.Fatalf("tester's files after the removal:\n%s", after)
 		}
 	})
 }
@@ -1025,10 +1017,16 @@ func TestGemPackageInOneApply(t *testing.T) {
 apt_package "ruby" {
   when = host.os.family == "debian"
   name = "ruby"
+  lifecycle {
+    on_remove = "delete" # a shared host may have it already
+  }
 }
 dnf_package "ruby" {
   when = host.os.family == "rhel"
   name = "ruby"
+  lifecycle {
+    on_remove = "delete" # a shared host may have it already
+  }
 }
 user "dev" {
   name = "tend-dev"

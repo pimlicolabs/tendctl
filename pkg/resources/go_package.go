@@ -17,12 +17,10 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"golang.org/x/mod/module"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // GoPackageSpec is a Go program go install builds, for every user or for
@@ -122,16 +120,10 @@ type goObserved struct {
 	Tags    []string `json:"tags,omitempty"`
 }
 
-// goPackageData is the undo data.
-type goPackageData struct {
-	// Backup holds the file that was at the path when tend adopted it.
-	Backup string `json:"backup,omitempty"`
-}
-
 type goPackageImpl struct{}
 
-var GoPackage = resource.Define[GoPackageSpec, goObserved, goPackageData]("go_package",
-	"A Go program built with go install: for every user, as root, into /usr/local/bin; or for one user, as them, into ~/.local/bin. go must be on PATH first: Go's own archive or a versioned Debian toolchain is linked as /usr/local/bin/go. tend reads the package, version and build tags a program was built from out of the binary itself, so a program replaced or rebuilt by hand shows as drift. The host's Go configuration (go env: GOPROXY, GOPRIVATE, GOTOOLCHAIN) applies. Removing a program tend installed deletes it; removing an adopted one puts back the file that was there before. A change in triggers rebuilds it.",
+var GoPackage = resource.Define[GoPackageSpec, goObserved, struct{}]("go_package",
+	"A Go program built with go install: for every user, as root, into /usr/local/bin; or for one user, as them, into ~/.local/bin. go must be on PATH first: Go's own archive or a versioned Debian toolchain is linked as /usr/local/bin/go. tend reads the package, version and build tags a program was built from out of the binary itself, so a program replaced or rebuilt by hand shows as drift. The host's Go configuration (go env: GOPROXY, GOPRIVATE, GOTOOLCHAIN) applies. A change in triggers rebuilds it. Removing it deletes the program.",
 	false, goPackageImpl{})
 
 // ID is the program's file: its name, and whose it is.
@@ -167,44 +159,23 @@ func (goPackageImpl) Desired(c *resource.Ctx, s *GoPackageSpec) (goObserved, err
 	return goObserved{Package: s.Package, Version: s.Version, Tags: s.Tags}, nil
 }
 
-// Create installs the program. An adopted file is copied to a backup
-// first, whatever it holds, and left as it is when it is already what the
-// spec asks for, or when the build fails.
-func (g goPackageImpl) Create(c *resource.Ctx, s *GoPackageSpec, existing *goObserved) (goPackageData, error) {
-	sc, err := needScope(c, s.User)
-	if err != nil {
-		return goPackageData{}, err
+// Create installs the program. A file already there is left as it is when
+// it is what the spec asks for, and replaced, whatever it holds, once the
+// build succeeded.
+func (g goPackageImpl) Create(c *resource.Ctx, s *GoPackageSpec, existing *goObserved) (struct{}, error) {
+	var current goObserved
+	if existing != nil {
+		current = *existing
 	}
-	exe := goExe(s.Package)
-	if existing == nil {
-		return goPackageData{}, goInstall(c, s, sc, goTarget(s, nil, false, false))
+	if current.Package == s.Package && current.Version == s.Version && slices.Equal(current.Tags, s.Tags) {
+		return struct{}{}, nil
 	}
-	backup, err := goBackup(c, sc, exe)
-	if err != nil {
-		return goPackageData{}, err
-	}
-	d := goPackageData{Backup: backup}
-	desired, _ := g.Desired(c, s)
-	if existing.Package == desired.Package && existing.Version == desired.Version && slices.Equal(existing.Tags, desired.Tags) {
-		return d, nil
-	}
-	installed, err := readGoBin(sc, exe)
-	if err == nil {
-		err = goInstall(c, s, sc, goTarget(s, installed, false, false))
-	}
-	if err != nil {
-		// A failed Create leaves nothing: the original is still in place.
-		if rerr := os.Remove(backup); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-			return goPackageData{}, errors.Join(err, rerr)
-		}
-		return goPackageData{}, err
-	}
-	return d, nil
+	return struct{}{}, g.Update(c, s, current, struct{}{})
 }
 
 // Update rebuilds the program. What shows converged in current is rebuilt
 // as installed, so an attribute ignore_changes holds keeps its value.
-func (goPackageImpl) Update(c *resource.Ctx, s *GoPackageSpec, current goObserved, d goPackageData) error {
+func (goPackageImpl) Update(c *resource.Ctx, s *GoPackageSpec, current goObserved, _ struct{}) error {
 	sc, err := needScope(c, s.User)
 	if err != nil {
 		return err
@@ -230,40 +201,14 @@ func (goPackageImpl) Trigger(c *resource.Ctx, s *GoPackageSpec) error {
 	return goInstall(c, s, sc, goTarget(s, installed, true, true))
 }
 
-// Delete removes a program tend installed, if it still holds the package,
-// and puts back an adopted file from its backup. It needs no go.
-func (goPackageImpl) Delete(c *resource.Ctx, s *GoPackageSpec, d goPackageData) error {
-	own := state.Owned // TODO(ownership): remove
-	adopted := own == state.Adopted && d.Backup != ""
+// Delete deletes the program, if it still holds the package. It needs no
+// go.
+func (goPackageImpl) Delete(c *resource.Ctx, s *GoPackageSpec, _ struct{}) error {
 	sc, ok, err := toolScope(c, s.User)
-	if err != nil {
+	if err != nil || !ok {
 		return err
 	}
-	if !ok {
-		// The user or their home is gone, with the program.
-		if adopted {
-			if err := os.Remove(d.Backup); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-		}
-		return nil
-	}
-	exe := goExe(s.Package)
-	if adopted {
-		if err := goMakeBin(c, sc); err != nil {
-			return err
-		}
-		r, name, err := goBin(sc, exe)
-		if err != nil {
-			return err
-		}
-		if r == nil {
-			return fmt.Errorf("%s does not exist", sc.Bin)
-		}
-		defer r.Close()
-		return restoreIn(r, name, d.Backup)
-	}
-	r, name, err := goBin(sc, exe)
+	r, name, err := goBin(sc, goExe(s.Package))
 	if err != nil || r == nil {
 		return err
 	}
@@ -444,7 +389,7 @@ func goInstall(c *resource.Ctx, s *GoPackageSpec, sc scope, b goBuild) error {
 		return fmt.Errorf("%s does not exist", sc.Bin)
 	}
 	defer r.Close()
-	created, err := placeIn(r, name, f, sc.Owner.UID, sc.Owner.GID, 0o755, "", time.Time{})
+	created, err := placeIn(r, name, f, sc.Owner.UID, sc.Owner.GID, 0o755)
 	if err != nil || !created {
 		return err
 	}
@@ -564,74 +509,15 @@ func readGoBin(sc scope, exe string) (*goProgram, error) {
 	return &p, nil
 }
 
-// goBackup copies the program file of sc's exe, whatever it holds, to the
-// backup of its path, with its owner, mode, mtime and label.
-func goBackup(c *resource.Ctx, sc scope, exe string) (string, error) {
-	r, name, err := goBin(sc, exe)
-	if err != nil {
-		return "", err
-	}
-	if r == nil {
-		return "", fmt.Errorf("%s does not exist", sc.Bin)
-	}
-	defer r.Close()
-	f, err := goOpenProgram(r, name)
-	if err == nil && f == nil {
-		err = fs.ErrNotExist
-	}
-	path := filepath.Join(r.Name(), name)
-	if err != nil {
-		return "", fmt.Errorf("back up %s: %w", path, err)
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
-		return "", err
-	}
-	dst := backupPath(c, path, path)
-	// The very file opened in r, never a path the user could swap.
-	if err := copyFile("/proc/self/fd/"+strconv.Itoa(int(f.Fd())), dst); err != nil {
-		return "", fmt.Errorf("back up %s: %w", path, err)
-	}
-	return dst, os.Chtimes(dst, time.Time{}, fi.ModTime())
-}
-
-// restoreIn puts the backup back at name in r, byte for byte, with its
-// owner, mode, mtime, label and other extended attributes, and removes the
-// backup. A backup already restored is no error.
-func restoreIn(r *os.Root, name, backup string) error {
-	src, err := os.Open(backup)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	fi, err := src.Stat()
-	if err != nil {
-		return err
-	}
-	st := fi.Sys().(*syscall.Stat_t)
-	if _, err := placeIn(r, name, src, int(st.Uid), int(st.Gid), fi.Mode()&permBits, backup, fi.ModTime()); err != nil {
-		return err
-	}
-	return os.Remove(backup)
-}
-
 // placeIn puts a copy of src at name in r, replacing what is there
 // atomically: a new file beside it is renamed over it, so a program running
 // from the old file runs on, and a link on the way that leads out of r is
 // refused. The copy is owned by uid:gid with mode, and gets the extended
 // attributes (the SELinux label, ACLs, file capabilities) and inode flags
-// of the file at like, or when like is "" of the regular file it replaces;
-// a new file keeps what it inherits from its directory. A non-zero mtime is
-// set. An immutable or append-only file or directory is refused. created
-// is true when no regular file was at name.
-func placeIn(r *os.Root, name string, src *os.File, uid, gid int, mode fs.FileMode, like string, mtime time.Time) (created bool, err error) {
+// of the regular file it replaces; a new file keeps what it inherits from
+// its directory. An immutable or append-only file or directory is refused.
+// created is true when no regular file was at name.
+func placeIn(r *os.Root, name string, src *os.File, uid, gid int, mode fs.FileMode) (created bool, err error) {
 	path := filepath.Join(r.Name(), name)
 	dir := dirIn(name)
 	if err := refuseLockedIn(r, dir); err != nil {
@@ -640,7 +526,7 @@ func placeIn(r *os.Root, name string, src *os.File, uid, gid int, mode fs.FileMo
 		}
 		return false, err
 	}
-	created = true
+	like := "" // the regular file replaced, by its descriptor
 	old, err := openNoFollowIn(r, name)
 	switch {
 	case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO):
@@ -656,7 +542,6 @@ func placeIn(r *os.Root, name string, src *os.File, uid, gid int, mode fs.FileMo
 			return false, err
 		}
 		if fi.Mode().IsRegular() {
-			created = false
 			flags, ok, err := fdFlags(old)
 			if err != nil {
 				return false, err
@@ -666,9 +551,7 @@ func placeIn(r *os.Root, name string, src *os.File, uid, gid int, mode fs.FileMo
 					return false, err
 				}
 			}
-			if like == "" {
-				like = "/proc/self/fd/" + strconv.Itoa(int(old.Fd()))
-			}
+			like = "/proc/self/fd/" + strconv.Itoa(int(old.Fd()))
 		}
 	}
 
@@ -709,10 +592,5 @@ func placeIn(r *os.Root, name string, src *os.File, uid, gid int, mode fs.FileMo
 	if err := tmp.Close(); err != nil {
 		return false, err
 	}
-	if !mtime.IsZero() {
-		if err := r.Chtimes(tmpName, mtime, mtime); err != nil {
-			return false, err
-		}
-	}
-	return created, r.Rename(tmpName, name)
+	return like == "", r.Rename(tmpName, name)
 }

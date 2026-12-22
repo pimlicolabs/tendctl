@@ -189,12 +189,6 @@ func goSum(h *host, path string) string {
 	return strings.Fields(h.sh("sha256sum " + path))[0]
 }
 
-// goBackups are tend's backups of the programs at /usr/local/bin.
-func goBackups(h *host) string {
-	h.t.Helper()
-	return strings.TrimSpace(h.sh("ls -A /var/lib/tend/backups 2>/dev/null | grep -e '-hello$' -e '-greet$' || true"))
-}
-
 // TestGoPackageNeedsGo comes first: on a droplet, the tests after it
 // install go.
 func TestGoPackageNeedsGo(t *testing.T) {
@@ -378,55 +372,41 @@ func TestGoPackageForAUser(t *testing.T) {
 	})
 }
 
-func TestGoPackageAdoptedIsRestored(t *testing.T) {
+func TestGoPackageAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		goSetup(h)
 		const prog = "/usr/local/bin/hello"
 		const pkg = "example.com/hello"
 
-		// A build made by hand: replaced, then put back byte for byte.
+		// The version asked for, built by hand: adopted as it is, and
+		// forget leaves it.
 		h.fixture(goAsRoot("GOBIN=/usr/local/bin go install "+pkg+"@v1.0.0"), "rm -f "+prog)
-		sum, stat := goSum(h, prog), goStat(h, prog)
-		if got := summary(h.apply(goHello(h, pkg, "v1.1.0", ""))); got != "go_package.hello:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		goRuns(h, prog, "hello v1.1.0")
-		if got := summary(h.apply(h.graph(""))); got != "go_package.hello:delete" {
-			t.Fatalf("got %s", got)
-		}
-		goRuns(h, prog, "hello v1.0.0")
-		if got, now := goSum(h, prog), goStat(h, prog); got != sum || strings.Fields(now)[4] != strings.Fields(stat)[4] || strings.Join(strings.Fields(now)[:3], " ") != strings.Join(strings.Fields(stat)[:3], " ") {
-			t.Fatalf("restored %s %s, want %s %s", got, now, sum, stat)
-		}
-		if got := goBackups(h); got != "" {
-			t.Fatalf("backups left: %s", got)
-		}
-
-		// A script, unpinned: replaced, then put back with its mode.
-		h.fixture("printf '#!/bin/sh\\necho mine\\n' > "+prog+" && chmod 0700 "+prog, "rm -f "+prog)
-		if got := summary(h.apply(goHello(h, pkg, "", ""))); got != "go_package.hello:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		goRuns(h, prog, "hello v1.1.0")
-		h.apply(h.graph(""))
-		goRuns(h, prog, "mine")
-		if got := goStat(h, prog); !strings.HasPrefix(got, "700 root root ") {
-			t.Fatalf("stat %q", got)
-		}
-
-		// The version asked for, built by hand: adopted as it is.
-		h.sh("rm " + prog + " && " + goAsRoot("GOBIN=/usr/local/bin go install "+pkg+"@v1.0.0"))
-		stat = goStat(h, prog)
+		stat := goStat(h, prog)
 		if got := summary(h.apply(goHello(h, pkg, "v1.0.0", ""))); got != "go_package.hello:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
+		h.undecided(h.graph(""), "go_package.hello")
+		h.apply(h.graph(removed("go_package.hello", "forget")))
 		if got := goStat(h, prog); got != stat {
-			t.Fatalf("rebuilt: %s, was %s", got, stat)
+			t.Fatalf("changed: %s, was %s", got, stat)
 		}
-		h.apply(h.graph(""))
-		goRuns(h, prog, "hello v1.0.0")
-		if got := goBackups(h); got != "" {
-			t.Fatalf("backups left: %s", got)
+
+		// Another version, then a script, unpinned: replaced; delete deletes
+		// the program.
+		for _, version := range []string{"v1.1.0", ""} {
+			if version == "" {
+				h.sh("printf '#!/bin/sh\\necho mine\\n' > " + prog + " && chmod 0700 " + prog)
+			}
+			if got := summary(h.apply(goHello(h, pkg, version, ""))); got != "go_package.hello:create(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+			goRuns(h, prog, "hello v1.1.0")
+			if got := summary(h.apply(h.graph(removed("go_package.hello", "delete")))); got != "go_package.hello:delete" {
+				t.Fatalf("got %s", got)
+			}
+			if h.exists(prog) {
+				t.Fatalf("%s is left", prog)
+			}
 		}
 	})
 }
@@ -659,7 +639,7 @@ go_package "lib" {
 			t.Fatal("/usr/local/bin/lib is there")
 		}
 
-		// A compile error over a program there: it stays, without a backup.
+		// A compile error over a program there: it stays.
 		h.fixture("cp "+prog+" /usr/local/bin/broken", "rm -f /usr/local/bin/broken")
 		broken := with(`
 go_package "broken" {
@@ -673,9 +653,6 @@ go_package "broken" {
 		}
 		if goSum(h, "/usr/local/bin/broken") != sum {
 			t.Fatal("/usr/local/bin/broken changed")
-		}
-		if got := strings.TrimSpace(h.sh("ls -A /var/lib/tend/backups 2>/dev/null | grep -e '-broken$' || true")); got != "" {
-			t.Fatalf("backup left: %s", got)
 		}
 
 		// A system user without a home: the plan creates, the apply says
@@ -749,10 +726,16 @@ func TestGoPackageInOneApply(t *testing.T) {
 apt_package "go" {
   when = host.os.family == "debian"
   name = "golang-go"
+  lifecycle {
+    on_remove = "delete" # a shared host may have it already
+  }
 }
 dnf_package "go" {
   when = host.os.family == "rhel"
   name = "golang"
+  lifecycle {
+    on_remove = "delete" # a shared host may have it already
+  }
 }
 user "dev" {
   name = "tend-dev"
@@ -819,12 +802,11 @@ go_package "hello" {
 		if h.exists("/home/tester/.local/bin/tend-stray") {
 			t.Fatal("tend-stray is left")
 		}
-		h.apply(h.graph(""))
+		h.apply(h.graph(removed("directory.bin", "forget")))
 	})
 }
 
-// TestGoPackageSELinux checks the labels of the programs tend writes, and
-// of one it puts back.
+// TestGoPackageSELinux checks the labels of the programs tend writes.
 func TestGoPackageSELinux(t *testing.T) {
 	onHosts(t, hosts{family: "rhel", droplet: true}, func(t *testing.T, h *host) {
 		if !h.selinux() {
@@ -855,13 +837,8 @@ go_package "mine" {
 		if got := h.sh("restorecon -n -v " + userProg); got != "" {
 			t.Fatalf("restorecon: %s", got)
 		}
-		h.apply(h.graph(""))
-		goRuns(h, prog, "hello v1.0.0")
-		if got := strings.TrimSpace(h.sh("stat -c %C " + prog)); got != label {
-			t.Fatalf("restored label %q, want %q", got, label)
-		}
+		h.apply(h.graph(removed("go_package.hello", "delete")))
 		// A new program for every user gets /usr/local/bin's: bin_t.
-		h.sh("rm " + prog)
 		h.apply(goHello(h, "example.com/hello", "", ""))
 		if got := h.sh("restorecon -n -v " + prog + "; stat -c %C " + prog); !strings.Contains(got, ":bin_t:") || strings.Contains(got, "Would relabel") {
 			t.Fatalf("label: %s", got)
