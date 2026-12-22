@@ -144,7 +144,7 @@ authorized_key "alice" {
 	})
 }
 
-func TestAuthorizedKeyAdoptedIsRestored(t *testing.T) {
+func TestAuthorizedKeyAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.user("tend-ak")
 		keys := akKeys("tend-ak")
@@ -161,7 +161,7 @@ func TestAuthorizedKeyAdoptedIsRestored(t *testing.T) {
 			}
 			return ""
 		}
-		before, beforeMeta, beforeLabel := h.sh("sha256sum "+keys), meta(), label()
+		beforeMeta, beforeLabel := meta(), label()
 		if beforeMeta != "755 tend-ak tend-ak\n644 tend-ak tend-ak\n" {
 			t.Fatalf("fixture: %q", beforeMeta)
 		}
@@ -175,28 +175,66 @@ func TestAuthorizedKeyAdoptedIsRestored(t *testing.T) {
 			}
 		}
 
-		p := h.apply(h.graph(`
+		g := h.graph(`
 authorized_key "alice" {
   user    = "tend-ak"
   key     = "` + akEd25519 + ` alice@example"
   options = ["from=\"10.0.0.0/8\""]
-}`))
+}`)
+		p := h.apply(g)
 		if got := summary(p); got != "authorized_key.alice:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
 		if got := akDiff(p.Changes[0].Diff); got != "comment: old -> alice@example\nlines: 2 -> 1\noptions: [] -> [from=\"10.0.0.0/8\"]" {
 			t.Fatalf("diff:\n%s", got)
 		}
-		if got := h.sh("cat " + keys); got != theirs+`from="10.0.0.0/8" `+akEd25519+" alice@example\n" {
+		content := func(want string) {
+			t.Helper()
+			if got := h.sh("cat " + keys); got != want {
+				t.Fatalf("authorized_keys: %q, want %q", got, want)
+			}
+			kept()
+		}
+		const line = `from="10.0.0.0/8" ` + akEd25519 + " alice@example\n"
+		content(theirs + line)
+
+		h.undecided(h.graph(""), "authorized_key.alice")
+		h.apply(h.graph(removed("authorized_key.alice", "forget")))
+		content(theirs + line)
+
+		if got := summary(h.apply(g)); got != "authorized_key.alice:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(removed("authorized_key.alice", "delete")))
+		content(theirs)
+	})
+}
+
+// The last key of root, or of the user tend connects as, is not deleted.
+func TestAuthorizedKeyLastOfRootStays(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const keys = "/root/.ssh/authorized_keys"
+		h.fixture("mkdir -p -m 0700 /root/.ssh && if [ -e "+keys+" ]; then mv "+keys+" "+keys+".tend-saved; fi && echo '# keys\n"+akEd25519+" root' > "+keys,
+			"rm -f "+keys+"; if [ -e "+keys+".tend-saved ]; then mv "+keys+".tend-saved "+keys+"; fi")
+		h.apply(h.graph(`
+authorized_key "root" {
+  user = "root"
+  key  = "` + akEd25519 + ` root"
+}`))
+		before := h.sh("cat " + keys)
+		gone := h.graph(removed("authorized_key.root", "delete"))
+		if err := akApplyErr(h, gone); err == nil || !strings.Contains(err.Error(), "deleting the last key in "+keys+" could lock root out of the host") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := h.sh("cat " + keys); got != before {
+			t.Fatalf("authorized_keys: %q, want %q", got, before)
+		}
+		// With another key there, it goes.
+		h.sh("echo '" + akRSA + " other' >> " + keys)
+		h.apply(gone)
+		if got := h.sh("cat " + keys); got != strings.Replace(before, akEd25519+" root\n", "", 1)+akRSA+" other\n" {
 			t.Fatalf("authorized_keys: %q", got)
 		}
-		kept()
-
-		h.apply(h.graph(""))
-		if got := h.sh("sha256sum " + keys); got != before {
-			t.Fatalf("not restored: %q", h.sh("cat "+keys))
-		}
-		kept()
 	})
 }
 
@@ -207,7 +245,6 @@ func TestAuthorizedKeyAbsent(t *testing.T) {
 		keys := akKeys("tend-ak")
 		const rest = akRSA + " other\n# a comment\n"
 		akWrite(h, "tend-ak", keys, akRSA+" other\n"+akEd25519+" old\n# a comment\nno-pty "+akEd25519+"\n", "0600")
-		before := h.sh("sha256sum " + keys)
 		// The key is revoked for a user without ~/.ssh, and for one who
 		// does not exist.
 		g := h.graph(`
@@ -218,7 +255,7 @@ authorized_key "revoked" {
   absent   = true
 }`)
 		p := h.apply(g)
-		if got := summary(p); got != `authorized_key.revoked["tend-ak"]:create(adopt) authorized_key.revoked["tend-ak-nobody"]:create(adopt) authorized_key.revoked["tend-ak-nossh"]:create(adopt)` {
+		if got := summary(p); got != `authorized_key.revoked["tend-ak"]:create authorized_key.revoked["tend-ak-nobody"]:create authorized_key.revoked["tend-ak-nossh"]:create` {
 			t.Fatalf("got %s", got)
 		}
 		for _, c := range p.Changes {
@@ -248,10 +285,10 @@ authorized_key "revoked" {
 			t.Fatalf("authorized_keys: %q", got)
 		}
 
-		// Removing it puts back the lines it deleted, where they were.
+		// Removing it needs no decision, and leaves the file as it is.
 		h.apply(h.graph(""))
-		if got := h.sh("sha256sum " + keys); got != before {
-			t.Fatalf("not restored: %q", h.sh("cat "+keys))
+		if got := h.sh("cat " + keys); got != rest {
+			t.Fatalf("authorized_keys: %q", got)
 		}
 		if h.exists("/home/tend-ak-nossh/.ssh") {
 			t.Fatal("~/.ssh created at removal")
@@ -266,19 +303,19 @@ func TestAuthorizedKeyInputs(t *testing.T) {
 		inputs := []struct {
 			name, orig, key, options, want string
 			adopt                          bool
-			// restored is the file after removal; orig when empty.
-			restored string
+			// removed is the file after removal.
+			removed string
 		}{
 			// Ansible's.
-			{"quoted", candy, k + " root@testing", `["command=\"echo foo 'bar baz'\""]`, candy + `command="echo foo 'bar baz'" ` + k + " root@testing\n", false, ""},
+			{"quoted", candy, k + " root@testing", `["command=\"echo foo 'bar baz'\""]`, candy + `command="echo foo 'bar baz'" ` + k + " root@testing\n", false, candy},
 			{"command", "", k + " root@testing", `["no-port-forwarding", "command=\"/bin/true\""]`, `no-port-forwarding,command="/bin/true" ` + k + " root@testing\n", false, ""},
 			{"permitopen", "no-pty " + k + " root@testing\n", k + " root@testing", `["permitopen=\"a:1\"", "permitopen=\"b:2\""]`, `permitopen="a:1",permitopen="b:2" ` + k + " root@testing\n", true, ""},
 			{"comment", k + " root@testing foo bar baz\n", k + " root@testing foo bar baz", "[]", k + " root@testing foo bar baz\n", true, ""},
 			// pyinfra's: present already; no final newline.
-			{"present", k + " alice\n" + other + "\n", k + " alice", "[]", k + " alice\n" + other + "\n", true, ""},
+			{"present", k + " alice\n" + other + "\n", k + " alice", "[]", k + " alice\n" + other + "\n", true, other + "\n"},
 			{"noeol", other, k + " alice", "[]", other + "\n" + k + " alice\n", false, other + "\n"},
 			// CRLF, blanks and tabs; a key in a comment is no key.
-			{"crlf", other + "\r\n\t# " + k + "\r\n \t" + k + "\told\r\n", k + " new", "[]", other + "\r\n\t# " + k + "\r\n" + k + " new\r\n", true, ""},
+			{"crlf", other + "\r\n\t# " + k + "\r\n \t" + k + "\told\r\n", k + " new", "[]", other + "\r\n\t# " + k + "\r\n" + k + " new\r\n", true, other + "\r\n\t# " + k + "\r\n"},
 		}
 		var cfg strings.Builder
 		for _, in := range inputs {
@@ -301,14 +338,16 @@ func TestAuthorizedKeyInputs(t *testing.T) {
 			}
 		}
 
-		h.apply(h.graph(""))
+		var gone strings.Builder
 		for _, in := range inputs {
-			want := in.restored
-			if want == "" {
-				want = in.orig
+			if in.adopt {
+				gone.WriteString(removed("authorized_key."+in.name, "delete"))
 			}
-			if got := h.sh("cat " + akKeys("tend-ak-"+in.name)); got != want {
-				t.Errorf("%s: restored %q, want %q", in.name, got, want)
+		}
+		h.apply(h.graph(gone.String()))
+		for _, in := range inputs {
+			if got := h.sh("cat " + akKeys("tend-ak-"+in.name)); got != in.removed {
+				t.Errorf("%s: removed %q, want %q", in.name, got, in.removed)
 			}
 		}
 	})
@@ -352,7 +391,7 @@ authorized_key "alias" {
 			changes[c.Address] = fmt.Sprintf("%s adopt=%v [%s]", c.Action, c.Adopt, akDiff(c.Diff))
 		}
 		for addr, want := range map[string]string{
-			"authorized_key.revoked": "create adopt=true []",
+			"authorized_key.revoked": "create adopt=false []",
 			"authorized_key.alias":   "create adopt=true []",
 		} {
 			if changes[addr] != want {
@@ -374,7 +413,8 @@ authorized_key "alias" {
 			}
 		}
 		check(akEd25519 + " added\n")
-		h.apply(h.graph(""))
+		h.apply(h.graph(removed("authorized_key.alias", "delete")))
+		files["tend-ak-alias"] = ""
 		check("")
 	})
 }

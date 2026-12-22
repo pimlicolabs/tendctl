@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -142,9 +143,9 @@ group "app" {
 	})
 }
 
-func TestGroupAdoptedIsRestored(t *testing.T) {
+func TestGroupAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("groupadd -g 4711 tend-adopt-a", "groupdel tend-adopt-a")
+		h.fixture("groupadd -g 4711 tend-adopt-a", "groupdel tend-adopt-a || true")
 		h.fixture("groupadd -g 4721 tend-adopt-b", "groupdel tend-adopt-b")
 		h.fixture("groupadd -g 4715 tend-adopt-c", "groupdel tend-adopt-c || true")
 		h.fixture("useradd -M -N -G tend-adopt-a tend-adopt-u", "userdel tend-adopt-u")
@@ -163,35 +164,54 @@ group "c" {
   gid  = 4716
 }`)
 		}
-		member := func(gid string) {
-			t.Helper()
-			if got, members, _ := groupEntry(h, "tend-adopt-a"); got != gid || members != "tend-adopt-u" {
-				t.Fatalf("tend-adopt-a: gid %q, members %q", got, members)
-			}
-		}
 
 		if got := summary(h.apply(cfg(""))); got != "group.a:create(adopt) group.b:create(adopt) group.c:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		member("4712")
+		if got, members, _ := groupEntry(h, "tend-adopt-a"); got != "4712" || members != "tend-adopt-u" {
+			t.Fatalf("tend-adopt-a: gid %q, members %q", got, members)
+		}
 		groupHas(h, "tend-adopt-b", "4721")
 		groupHas(h, "tend-adopt-c", "4716")
-
-		// A gid managed from a later apply on is restored too.
 		if got := summary(h.apply(cfg("gid = 4722"))); got != "group.b:update" {
 			t.Fatalf("got %s", got)
 		}
 		groupHas(h, "tend-adopt-b", "4722")
 
-		// An adopted group deleted by hand is not created again on removal.
+		// Its members' group is deleted, a forgotten one stays as it is,
+		// and one already deleted by hand is no error.
+		if p := h.plan(h.graph("")); len(p.Problems) != 3 {
+			t.Fatalf("problems: %+v", p.Problems)
+		}
 		h.sh("groupdel tend-adopt-c")
-		p := h.apply(h.graph(""))
-		if p.Count(engine.Delete) != 3 || len(p.Changes) != 3 {
+		p := h.apply(h.graph(removed("group.a", "delete") + removed("group.b", "forget") + removed("group.c", "delete")))
+		if p.Count(engine.Delete) != 2 || p.Count(engine.Forget) != 1 || len(p.Changes) != 3 {
 			t.Fatalf("got %s", summary(p))
 		}
-		member("4711")
-		groupHas(h, "tend-adopt-b", "4721")
+		groupAbsent(h, "tend-adopt-a")
+		groupHas(h, "tend-adopt-b", "4722")
 		groupAbsent(h, "tend-adopt-c")
+	})
+}
+
+// The group through which the user tend connects as runs sudo is not
+// deleted.
+func TestGroupOfTheLoginUsersSudoStays(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		name := map[string]string{"debian": "sudo", "rhel": "wheel"}[h.family]
+		login := strings.TrimSpace(h.sh("echo $SUDO_USER"))
+		gid, before, _ := groupEntry(h, name)
+		if !slices.Contains(strings.Split(before, ","), login) {
+			t.Skipf("%s is not in %s", login, name)
+		}
+		h.apply(h.graph(`group "admin" { name = "` + name + `" }`))
+		err := groupApplyErr(h, h.graph(removed("group.admin", "delete")))
+		if err == nil || !strings.Contains(err.Error(), "deleting the group "+name+" could leave "+login) {
+			t.Fatalf("delete: %v", err)
+		}
+		if got, members, _ := groupEntry(h, name); got != gid || members != before {
+			t.Fatalf("%s: gid %s, members %q", name, got, members)
+		}
 	})
 }
 
@@ -234,27 +254,6 @@ group "dup" {
 			t.Fatalf("got %s", got)
 		}
 		groupAbsent(h, "tend-prim-grp")
-
-		// An adopted gid taken meanwhile cannot be restored: the removal
-		// fails, says how to go on, and its record stays.
-		h.fixture("groupadd -g 4733 tend-adopt-x", "groupdel tend-adopt-x")
-		h.apply(h.graph(`
-group "x" {
-  name = "tend-adopt-x"
-  gid  = 4734
-}`))
-		h.fixture("groupadd -g 4733 tend-thief", "groupdel tend-thief || true")
-		err = groupApplyErr(h, h.graph(""))
-		want := `cannot restore gid 4733 of group tend-adopt-x: groupmod: GID '4733' already exists; set lifecycle { on_remove = "forget" } to remove the resource without restoring it`
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("apply: %v, want %q", err, want)
-		}
-		groupHas(h, "tend-adopt-x", "4734")
-		h.sh("groupdel tend-thief")
-		if got := summary(h.apply(h.graph(""))); got != "group.x:delete" {
-			t.Fatalf("got %s", got)
-		}
-		groupHas(h, "tend-adopt-x", "4733")
 	})
 }
 
@@ -336,8 +335,6 @@ group "g" {
 // userdel deletes it; removing both deletes both.
 func TestGroupKeptWhenItsUserIsRemoved(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		// Removing the adopted group restores it, so a removal in two
-		// steps leaves it behind.
 		h.fixture("true", "userdel tend-ku || true; groupdel tend-ku || true")
 		group := func(gid string) string {
 			return `
@@ -356,7 +353,6 @@ user "u" { name = group.g.name }`
 		}
 		for _, both := range []bool{false, true} {
 			h.apply(h.graph(`user "u" { name = "tend-ku" }`))
-			orig, _, _ := groupEntry(h, "tend-ku")
 			if got := summary(h.apply(h.graph(group("4756") + user))); got != "group.g:create(adopt)" {
 				t.Fatalf("got %s", got)
 			}
@@ -368,7 +364,7 @@ user "u" { name = group.g.name }`
 			}
 			if both {
 				// The user goes first, and the group useradd made with it.
-				if got := summary(h.apply(h.graph(""))); got != "user.u:delete group.g:delete" {
+				if got := summary(h.apply(h.graph(removed("group.g", "delete")))); got != "user.u:delete group.g:delete" {
 					t.Fatalf("got %s", got)
 				}
 				userAbsent()
@@ -381,10 +377,8 @@ user "u" { name = group.g.name }`
 			}
 			userAbsent()
 			groupHas(h, "tend-ku", "4757")
-			// Its removal then restores the gid useradd gave it.
-			h.apply(h.graph(""))
-			groupHas(h, "tend-ku", orig)
-			h.sh("groupdel tend-ku")
+			h.apply(h.graph(removed("group.g", "delete")))
+			groupAbsent(h, "tend-ku")
 		}
 	})
 }

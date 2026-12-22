@@ -456,88 +456,85 @@ func TestConvergeKnownHosts(t *testing.T) {
 		marker  string
 		hash    *bool
 		want    string
-		orig    []int // the originals' indexes
-		// restored is restore after converge, when it is not the input.
-		restored *string
 	}{
-		{name: "missing", names: []string{"a"}, keys: []string{K}, want: "a " + K + "\n", restored: ptr("")},
+		{name: "missing", names: []string{"a"}, keys: []string{K}, want: "a " + K + "\n"},
 		{name: "empty", content: ptr(""), names: []string{"a"}, keys: []string{K}, want: "a " + K + "\n"},
 		{name: "names in one line, keys in order", content: ptr("# x\n"), names: []string{"b", "a"}, keys: []string{K2, K},
 			want: "# x\nb,a " + K2 + "\nb,a " + K + "\n"},
 		{name: "no trailing newline", content: ptr("# x"), names: []string{"a"}, keys: []string{K},
-			want: "# x\na " + K + "\n", restored: ptr("# x\n")},
+			want: "# x\na " + K + "\n"},
 		{name: "converged", content: ptr("x " + O + "\na,b " + K + " c\n"), names: []string{"a", "b"}, keys: []string{K},
-			want: "x " + O + "\na,b " + K + " c\n", orig: []int{1}},
+			want: "x " + O + "\na,b " + K + " c\n"},
 		{name: "converged, other case", content: ptr("A " + K + "\n"), names: []string{"a"}, keys: []string{K},
-			want: "A " + K + "\n", orig: []int{0}},
+			want: "A " + K + "\n"},
 		{name: "stale keys", content: ptr("a " + O + "\nx " + O + "\na " + K + "\nb " + testDSA + "\n"), names: []string{"a", "b"}, keys: []string{K},
-			want: "x " + O + "\na " + K + "\nb " + K + "\n", orig: []int{0, 2, 3}},
+			want: "x " + O + "\na " + K + "\nb " + K + "\n"},
 		{name: "taken off a shared line", content: ptr("alias,a,b " + O + " old\n"), names: []string{"a"}, keys: []string{K},
-			want: "alias,b " + O + " old\na " + K + "\n", orig: []int{0}},
+			want: "alias,b " + O + " old\na " + K + "\n"},
 		{name: "kept on a shared line", content: ptr("alias,a\t" + K + " c\n"), names: []string{"a", "z"}, keys: []string{K},
-			want: "alias,a\t" + K + " c\nz " + K + "\n", orig: []int{0}},
+			want: "alias,a\t" + K + " c\nz " + K + "\n"},
 		{name: "duplicate lines", content: ptr("a " + K + "\nx\na " + K + "\n"), names: []string{"a"}, keys: []string{K},
-			want: "a " + K + "\nx\n", orig: []int{0, 2}},
+			want: "a " + K + "\nx\n"},
 		{name: "duplicate names", content: ptr("a,A,b " + K + "\n"), names: []string{"a"}, keys: []string{K},
-			want: "a,b " + K + "\n", orig: []int{0}},
+			want: "a,b " + K + "\n"},
 		{name: "some pairs present", content: ptr("a " + K + "\n"), names: []string{"a", "b"}, keys: []string{K, K2},
-			want: "a " + K + "\nb " + K + "\na,b " + K2 + "\n", orig: []int{0}},
+			want: "a " + K + "\nb " + K + "\na,b " + K2 + "\n"},
 		{name: "to hashed", content: ptr("x\na,c " + K + "\n"), names: []string{"a", "b"}, keys: []string{K}, hash: &yes,
-			want: "x\nc " + K + "\nHASH(a) " + K + "\nHASH(b) " + K + "\n", orig: []int{1}},
+			want: "x\nc " + K + "\nHASH(a) " + K + "\nHASH(b) " + K + "\n"},
 		{name: "hashed kept", content: ptr(testHashedB + " " + O + "\n"), names: []string{"b.example"}, keys: []string{O}, hash: &yes,
-			want: "HASH(b.example) " + O + "\n", orig: []int{0}},
+			want: "HASH(b.example) " + O + "\n"},
 		{name: "to clear", content: ptr(testHashedB + " " + O + "\n" + testHashedGit + " " + O + "\n"), names: []string{"b.example"}, keys: []string{O}, hash: &no,
-			want: testHashedGit + " " + O + "\nb.example " + O + "\n", orig: []int{0}},
+			want: testHashedGit + " " + O + "\nb.example " + O + "\n"},
 		{name: "hash unset keeps either", content: ptr(testHashedB + " " + O + "\nc " + O + "\n"), names: []string{"b.example", "c"}, keys: []string{O},
-			want: "HASH(b.example) " + O + "\nc " + O + "\n", orig: []int{0, 1}},
+			want: "HASH(b.example) " + O + "\nc " + O + "\n"},
 		{name: "hashed with commas is foreign", content: ptr(testHashedB + ",x " + O + "\n"), names: []string{"b.example"}, keys: []string{O},
 			want: testHashedB + ",x " + O + "\nb.example " + O + "\n"},
 		{name: "markers apart", content: ptr("@cert-authority *.x " + K + "\n*.x " + O + "\n@revoked *.x " + O + "\n"), names: []string{"*.x"}, keys: []string{K2},
-			want: "@cert-authority *.x " + K + "\n@revoked *.x " + O + "\n*.x " + K2 + "\n", orig: []int{1}},
+			want: "@cert-authority *.x " + K + "\n@revoked *.x " + O + "\n*.x " + K2 + "\n"},
 		{name: "cert-authority", content: ptr("@cert-authority *.x " + K + "\n*.x " + O + "\n"), names: []string{"*.x", "!b.x"}, keys: []string{K2}, marker: "cert-authority",
-			want: "*.x " + O + "\n@cert-authority *.x,!b.x " + K2 + "\n", orig: []int{0}},
+			want: "*.x " + O + "\n@cert-authority *.x,!b.x " + K2 + "\n"},
 		{name: "keys []", content: ptr("a " + K + "\nb " + K + "\nalias,a " + O + "\n"), names: []string{"a"}, keys: []string{},
-			want: "b " + K + "\nalias " + O + "\n", orig: []int{0, 2}},
+			want: "b " + K + "\nalias " + O + "\n"},
 		{name: "keys [] without entries", content: ptr("b " + K + "\n"), names: []string{"a"}, keys: []string{},
 			want: "b " + K + "\n"},
 		{name: "negated patterns", content: ptr("*.t,!b.t " + K + "\n"), names: []string{"*.t", "!b.t"}, keys: []string{K},
-			want: "*.t,!b.t " + K + "\n", orig: []int{0}},
+			want: "*.t,!b.t " + K + "\n"},
 		{name: "crlf", content: ptr("x\r\nb,a " + O + "\r\n"), names: []string{"a"}, keys: []string{K},
-			want: "x\r\nb " + O + "\r\na " + K + "\n", orig: []int{1}},
+			want: "x\r\nb " + O + "\r\na " + K + "\n"},
 		{name: "last line without newline", content: ptr("x\nb,a " + O), names: []string{"a"}, keys: []string{K},
-			want: "x\nb " + O + "\na " + K + "\n", orig: []int{1}},
+			want: "x\nb " + O + "\na " + K + "\n"},
 		{name: "last line goes", content: ptr("x\na " + O), names: []string{"a"}, keys: []string{K},
-			want: "x\na " + K + "\n", orig: []int{1}},
+			want: "x\na " + K + "\n"},
 		{name: "malformed lines stay", content: ptr("a\na ssh-ed25519\n@cert-authority\n# a " + K + "\n"), names: []string{"a"}, keys: []string{K},
 			want: "a\na ssh-ed25519\n@cert-authority\n# a " + K + "\na " + K + "\n"},
 		// ssh applies a "!" pattern only to the names on its line: the
 		// names count only on lines with exactly the spec's "!" patterns.
 		{name: "negation missing from the line", content: ptr("@cert-authority *.x " + K + "\n"), names: []string{"*.x", "!b.x"}, keys: []string{K}, marker: "cert-authority",
-			want: "@cert-authority *.x,!b.x " + K + "\n", orig: []int{0}},
+			want: "@cert-authority *.x,!b.x " + K + "\n"},
 		{name: "negation missing, line shared", content: ptr("*.x,o " + K + "\n"), names: []string{"*.x", "!b.x"}, keys: []string{K},
-			want: "o " + K + "\n*.x,!b.x " + K + "\n", orig: []int{0}},
+			want: "o " + K + "\n*.x,!b.x " + K + "\n"},
 		{name: "names apart, each with the negations", content: ptr("a.*,!x " + K + "\nb.*,!X " + K + "\n"), names: []string{"a.*", "b.*", "!x"}, keys: []string{K},
-			want: "a.*,!x " + K + "\nb.*,!X " + K + "\n", orig: []int{0, 1}},
+			want: "a.*,!x " + K + "\nb.*,!X " + K + "\n"},
 		{name: "negations in another order and case", content: ptr("!B.x,*.x,!b.x " + K + "\n"), names: []string{"*.x", "!b.x"}, keys: []string{K},
-			want: "!B.x,*.x,!b.x " + K + "\n", orig: []int{0}},
+			want: "!B.x,*.x,!b.x " + K + "\n"},
 		{name: "a negation of the spec on others' line", content: ptr("o,!b.x " + K + "\n"), names: []string{"*.x", "!b.x"}, keys: []string{K},
 			want: "o,!b.x " + K + "\n*.x,!b.x " + K + "\n"},
 		{name: "another negation excludes the name", content: ptr("k,!*.t " + K + "\n"), names: []string{"k"}, keys: []string{K},
-			want: "k " + K + "\n", orig: []int{0}},
+			want: "k " + K + "\n"},
 		{name: "another negation stays with others", content: ptr("k,o,!*.t " + K + "\n"), names: []string{"k"}, keys: []string{K},
-			want: "o,!*.t " + K + "\nk " + K + "\n", orig: []int{0}},
+			want: "o,!*.t " + K + "\nk " + K + "\n"},
 		{name: "an extra negation", content: ptr("*.x,!b.x,!c.x " + K + "\n"), names: []string{"*.x", "!b.x"}, keys: []string{K},
-			want: "*.x,!b.x " + K + "\n", orig: []int{0}},
+			want: "*.x,!b.x " + K + "\n"},
 		{name: "new key, negations kept for others", content: ptr("*.x,o,!b.x " + O + "\n"), names: []string{"*.x", "!b.x"}, keys: []string{K},
-			want: "o,!b.x " + O + "\n*.x,!b.x " + K + "\n", orig: []int{0}},
+			want: "o,!b.x " + O + "\n*.x,!b.x " + K + "\n"},
 		// Names compare by ASCII case only, as ssh compares them.
 		{name: "kelvin sign is not k", content: ptr("\u212a.t " + K + "\n"), names: []string{"k.t"}, keys: []string{K},
 			want: "\u212a.t " + K + "\nk.t " + K + "\n"},
 		// A signature algorithm's name is its key's type to ssh.
 		{name: "rsa-sha2-512 stale", content: ptr("a rsa-sha2-512 " + strings.Fields(testRSA)[1] + "\n"), names: []string{"a"}, keys: []string{K},
-			want: "a " + K + "\n", orig: []int{0}},
+			want: "a " + K + "\n"},
 		{name: "rsa-sha2-512 pinned", content: ptr("a rsa-sha2-512 " + strings.Fields(testRSA)[1] + "\n"), names: []string{"a"}, keys: []string{testRSA},
-			want: "a rsa-sha2-512 " + strings.Fields(testRSA)[1] + "\n", orig: []int{0}},
+			want: "a rsa-sha2-512 " + strings.Fields(testRSA)[1] + "\n"},
 		// A tab after a marker, then a space: no marker to ssh.
 		{name: "tab after the marker", content: ptr("@cert-authority\t*.x " + K + "\n"), names: []string{"*.x"}, keys: []string{K}, marker: "cert-authority",
 			want: "@cert-authority\t*.x " + K + "\n@cert-authority *.x " + K + "\n"},
@@ -552,135 +549,30 @@ func TestConvergeKnownHosts(t *testing.T) {
 			if tc.content != nil {
 				in = []byte(*tc.content)
 			}
-			out, orig := convergeKnownHosts(in, r)
+			out := convergeKnownHosts(in, r)
 			if got := unhash(out, r); got != tc.want {
 				t.Fatalf("converge:\n%q\nwant\n%q", got, tc.want)
-			}
-			var idx []int
-			for _, o := range orig {
-				idx = append(idx, o.Index)
-				if lines := splitLines(in); string(o.Text) != lines[o.Index] || (o.Index > 0 && string(o.Prev) != lineText(lines[o.Index-1])) {
-					t.Errorf("original %+v", o)
-				}
-			}
-			if !reflect.DeepEqual(idx, tc.orig) {
-				t.Errorf("originals at %v, want %v", idx, tc.orig)
 			}
 			// Converged, every entry is desired.
 			want, _ := knownHostImpl{}.Desired(nil, s)
 			if got := knownHostEntries(out, r); !reflect.DeepEqual(got, want.Entries) {
 				t.Errorf("entries %q, want %q", got, want.Entries)
 			}
-			if again, _ := convergeKnownHosts(out, r); string(again) != string(out) {
+			if again := convergeKnownHosts(out, r); string(again) != string(out) {
 				t.Errorf("converging twice: %q", again)
-			}
-			restored := restoreKnownHosts(out, r, orig)
-			wantRestored := string(in)
-			if tc.restored != nil {
-				wantRestored = *tc.restored
-			}
-			if string(restored) != wantRestored {
-				t.Errorf("restore:\n%q\nwant\n%q", restored, wantRestored)
-			}
-			if twice := restoreKnownHosts(restored, r, orig); string(twice) != string(restored) {
-				t.Errorf("restoring twice:\n%q\nwant\n%q", twice, restored)
 			}
 		})
 	}
 }
 
-func TestRestoreKnownHostsAfterOthersEdited(t *testing.T) {
-	K, O := testEd25519, testEd25519b
-	r := testRule(t, []string{"a"}, K)
+func TestKnownHostSetting(t *testing.T) {
 	for _, tc := range []struct {
-		name, in string
-		// edit changes the converged file as others would.
-		edit func(string) string
-		want string
-	}{
-		{"lines added above", "x\na " + O + "\ny\n",
-			func(s string) string { return "new1\nnew2\n" + s },
-			"new1\nnew2\nx\na " + O + "\ny\n"},
-		{"lines deleted above", "p\nq\na " + O + "\ny\n",
-			func(s string) string { return strings.TrimPrefix(s, "p\n") },
-			"q\na " + O + "\ny\n"},
-		{"lines added below", "x\na " + O + "\ny\n",
-			func(s string) string { return s + "b " + O + "\n" },
-			"x\na " + O + "\ny\nb " + O + "\n"},
-		{"tend's line deleted by hand", "x\na " + O + "\ny\n",
-			func(s string) string { return strings.Replace(s, "a "+K+"\n", "", 1) },
-			"x\na " + O + "\ny\n"},
-		{"an entry added by hand", "x\na " + O + "\ny\n",
-			func(s string) string { return strings.Replace(s, "y\n", "y\nz,A "+O+"\n", 1) },
-			"x\na " + O + "\ny\nz " + O + "\n"},
-		{"remnant moved by lines added above", "x\nalias,a " + O + "\ny\na " + O + "\nz\n",
-			func(s string) string { return "new\n" + s },
-			"new\nx\nalias,a " + O + "\ny\na " + O + "\nz\n"},
-		// The rest of a shared line is gone: only the resource's own
-		// entry comes back, with the line's "!" patterns.
-		{"remnant edited by hand", "x\nalias,a " + O + "\ny\n",
-			func(s string) string { return strings.Replace(s, "alias "+O, "alias2 "+O, 1) },
-			"x\na " + O + "\nalias2 " + O + "\ny\n"},
-		{"remnant deleted by hand", "x\nalias,a,!n " + O + "\ny\n",
-			func(s string) string { return strings.Replace(s, "alias,!n "+O+"\n", "", 1) },
-			"x\na,!n " + O + "\ny\n"},
-		// Without the line before, it goes back at its index.
-		{"line before deleted by hand", "x\nw\na " + O + "\ny\n",
-			func(s string) string { return strings.Replace(s, "w\n", "", 1) },
-			"x\ny\na " + O + "\n"},
-		{"at index 0", "a " + O + "\nx\n",
-			func(s string) string { return "new\n" + s },
-			"a " + O + "\nnew\nx\n"},
-		{"past the end", "x\ny\nz\na " + O + "\n",
-			func(string) string { return "" },
-			"a " + O + "\n"},
-		{"adjacent originals", "x\na " + O + "\nalias,a " + O + "\na " + testDSA + "\ny\n",
-			func(s string) string { return "new\n" + strings.Replace(s, "y\n", "", 1) },
-			"new\nx\na " + O + "\nalias,a " + O + "\na " + testDSA + "\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			out, orig := convergeKnownHosts([]byte(tc.in), r)
-			edited := tc.edit(string(out))
-			got := restoreKnownHosts([]byte(edited), r, orig)
-			if string(got) != tc.want {
-				t.Fatalf("restore of %q:\n%q\nwant\n%q", edited, got, tc.want)
-			}
-			if twice := restoreKnownHosts(got, r, orig); string(twice) != string(got) {
-				t.Errorf("restoring twice:\n%q\nwant\n%q", twice, got)
-			}
-		})
-	}
-
-	// Two resources on one file, removed in reverse order of their
-	// converges, give the file back.
-	in := "x\na " + O + "\nb,a " + O + "\ny\nb " + K + "\n"
-	ra, rb := testRule(t, []string{"a"}, K), testRule(t, []string{"b"}, testECDSA256)
-	outA, origA := convergeKnownHosts([]byte(in), ra)
-	outB, origB := convergeKnownHosts(outA, rb)
-	got := restoreKnownHosts(restoreKnownHosts(outB, rb, origB), ra, origA)
-	if string(got) != in {
-		t.Errorf("two resources:\n%q\nwant\n%q", got, in)
-	}
-
-	// Two resources took their names off one line, and the first is
-	// removed while the second stays: the first puts back its own name
-	// alone, not the second's old key, which the second removed.
-	in = "a,b " + O + "\n"
-	outA, origA = convergeKnownHosts([]byte(in), ra)
-	outB, origB = convergeKnownHosts(outA, rb)
-	got = restoreKnownHosts(outB, ra, origA)
-	if want := "a " + O + "\nb " + testECDSA256 + "\n"; string(got) != want {
-		t.Errorf("a removed, b stays:\n%q\nwant\n%q", got, want)
-	}
-	if twice := restoreKnownHosts(got, ra, origA); string(twice) != string(got) {
-		t.Errorf("restoring twice:\n%q\nwant\n%q", twice, got)
-	}
-	if got, want := knownHostEntries(got, rb), knownHostEntries(outB, rb); !reflect.DeepEqual(got, want) {
-		t.Errorf("b's entries after a's removal: %q, want %q", got, want)
-	}
-	// Then the second: each name is back with its old key, on its own line.
-	if got, want := restoreKnownHosts(got, rb, origB), "b "+O+"\na "+O+"\n"; string(got) != want {
-		t.Errorf("then b removed:\n%q\nwant\n%q", got, want)
+		keys []string
+		want bool
+	}{{[]string{testEd25519}, false}, {[]string{}, true}, {nil, true}} {
+		if got := (knownHostImpl{}).Setting(nil, &KnownHostSpec{Hosts: []string{"a"}, Keys: tc.keys}); got != tc.want {
+			t.Errorf("keys %q: %v", tc.keys, got)
+		}
 	}
 }
 

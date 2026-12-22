@@ -131,7 +131,8 @@ dnf_package "client" {
 			t.Fatalf("ssh-keygen -F: %q", got)
 		}
 
-		h.apply(h.graph(""))
+		// A droplet had the client before.
+		h.apply(h.graph(removed("apt_package.client", "forget") + removed("dnf_package.client", "forget")))
 		if h.exists(khFile) {
 			t.Fatal("the file tend created is left")
 		}
@@ -191,7 +192,7 @@ known_host "git" {
 	})
 }
 
-func TestKnownHostAdoptedIsRestored(t *testing.T) {
+func TestKnownHostAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		khClient(h)
 		khNoSystemFile(h)
@@ -204,7 +205,6 @@ func TestKnownHostAdoptedIsRestored(t *testing.T) {
 		if h.selinux() {
 			h.sh("chcon -t net_conf_t " + khFile)
 		}
-		before := h.sh("sha256sum " + khFile)
 		kept := func() {
 			t.Helper()
 			if got := h.sh("stat -c '%a %U' " + khFile); got != "640 root\n" {
@@ -233,17 +233,27 @@ known_host "git" {
 		}
 		kept()
 
-		h.apply(h.graph(""))
-		if got := h.sh("sha256sum " + khFile); got != before {
-			t.Fatalf("not restored: %q", h.sh("cat "+khFile))
+		h.undecided(h.graph(""), "known_host.git")
+		h.apply(h.graph(removed("known_host.git", "forget")))
+		if got := h.sh("cat " + khFile); got != want {
+			t.Fatalf("file: %q, want %q", got, want)
+		}
+
+		// Deleting it takes the name's keys, and leaves the other lines.
+		if got := summary(h.apply(g)); got != "known_host.git:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(removed("known_host.git", "delete")))
+		if got, want := h.sh("cat "+khFile), khAnsibleExisting+"alias.tend.test "+khEd2+" old\n"; got != want {
+			t.Fatalf("file: %q, want %q", got, want)
 		}
 		kept()
 	})
 }
 
 // TestKnownHostReplace changes hosts with names in common: the old record
-// is deleted first, so the new one does not take tend's line as an
-// original and lose the shared name at the old one's removal. The plan
+// is deleted first, so its removal does not take the shared name's entry
+// from the new one. The plan
 // shows an adopt, read before the old one went; the file tend created
 // stays for the new one, as it is, and still goes at the end.
 func TestKnownHostReplace(t *testing.T) {
@@ -526,7 +536,6 @@ func TestKnownHostRemoveAll(t *testing.T) {
 		khNoSystemFile(h)
 		orig := "# pinned\nold.tend.test " + khEd + "\nold.tend.test,keep.tend.test " + khEC + "\n"
 		fileLineFixture(h, khFile, orig)
-		before := h.sh("sha256sum " + khFile)
 		h.user("tend-kh-nossh")
 		if h.exists("/home/tend-kh-nossh/.ssh") {
 			t.Fatal("the new home has ~/.ssh")
@@ -548,7 +557,7 @@ known_host "nouser" {
 }`)
 		p := h.apply(g)
 		for _, c := range p.Changes {
-			if c.Action != "create" || !c.Adopt {
+			if c.Action != "create" || c.Adopt {
 				t.Fatalf("got %s", summary(p))
 			}
 		}
@@ -574,9 +583,10 @@ known_host "nouser" {
 			t.Fatalf("file: %q", got)
 		}
 
+		// Removing it needs no decision, and leaves the file as it is.
 		h.apply(h.graph(""))
-		if got := h.sh("sha256sum " + khFile); got != before {
-			t.Fatalf("not restored: %q", h.sh("cat "+khFile))
+		if got := h.sh("cat " + khFile); got != left {
+			t.Fatalf("file: %q", got)
 		}
 	})
 }
@@ -611,9 +621,9 @@ known_host "host" {
 		if got := h.sh("sha256sum " + khFile); got != before {
 			t.Fatalf("file changed: %q", h.sh("cat "+khFile))
 		}
-		h.apply(h.graph(""))
-		if got := h.sh("sha256sum " + khFile); got != before {
-			t.Fatalf("not restored: %q", h.sh("cat "+khFile))
+		h.apply(h.graph(removed("known_host.host", "delete")))
+		if got, want := h.sh("cat "+khFile), strings.TrimSuffix(orig, "HOST.tend.test "+khEd+"\n"); got != want {
+			t.Fatalf("file: %q, want %q", got, want)
 		}
 
 		for attrs, want := range map[string]string{
@@ -671,13 +681,12 @@ known_host "local" {
 // names on its line. A CA pinned by hand for *.tend.test alone, adopted by
 // a pin that excludes bastion.tend.test, is written again with the
 // exclusion on its line; the exclusion dropped by hand is drift, put back
-// the same way; removal gives the file back.
+// the same way.
 func TestKnownHostNegationOnItsLine(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		khClient(h)
 		khNoSystemFile(h)
 		fileLineFixture(h, khFile, "@cert-authority *.tend.test "+khCA+"\n")
-		before := h.sh("sha256sum " + khFile)
 		g := h.graph(`
 known_host "ca" {
   hosts  = ["*.tend.test", "!bastion.tend.test"]
@@ -711,52 +720,40 @@ known_host "ca" {
 		h.apply(g)
 		trusted()
 
-		h.apply(h.graph(""))
-		if got := h.sh("sha256sum " + khFile); got != before {
-			t.Fatalf("not restored: %q", h.sh("cat "+khFile))
+		h.apply(h.graph(removed("known_host.ca", "delete")))
+		if got := h.sh("cat " + khFile); got != "" {
+			t.Fatalf("file: %q", got)
 		}
 	})
 }
 
-// TestKnownHostSharedLineRemovedFirst: two pins took their names off one
-// line, each with a new key. Removing the first while the second stays
-// puts back the first's name alone, with its old key: the second keeps
-// exactly its own key, and the next plan is empty. Removing the second
-// then puts its name back with the old key, on a line of its own.
-func TestKnownHostSharedLineRemovedFirst(t *testing.T) {
+// TestKnownHostSharedLine: three names share a line. A pin takes its name
+// off it for its own key; one that keeps the line's key takes only its name
+// off at removal, and the other pin and the third name stay.
+func TestKnownHostSharedLine(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		khClient(h)
 		khNoSystemFile(h)
-		fileLineFixture(h, khFile, "a.tend.test,b.tend.test "+khEd2+"\n")
-		a := `
-known_host "a" {
-  hosts = ["a.tend.test"]
-  keys  = ["` + khEd + `"]
+		fileLineFixture(h, khFile, "a.tend.test,b.tend.test,c.tend.test "+khEd2+"\n")
+		pin := func(name, key string) string {
+			return `
+known_host "` + name + `" {
+  hosts = ["` + name + `.tend.test"]
+  keys  = ["` + key + `"]
 }`
-		b := `
-known_host "b" {
-  hosts = ["b.tend.test"]
-  keys  = ["` + khEC + `"]
-}`
-		found := func(name, want string) {
+		}
+		file := func(want string) {
 			t.Helper()
-			if got := khFound(h, khFile, name); got != name+" "+want+"\n" {
-				t.Fatalf("%s: %q, want %q", name, got, name+" "+want+"\n")
+			if got := h.sh("cat " + khFile); got != want {
+				t.Fatalf("file: %q, want %q", got, want)
 			}
 		}
-		h.apply(h.graph(a))
-		h.apply(h.graph(a + b))
-		found("a.tend.test", khEd)
-		found("b.tend.test", khEC)
-
-		h.apply(h.graph(b))
-		found("b.tend.test", khEC)
-		found("a.tend.test", khEd2)
-
-		h.apply(h.graph(""))
-		if got := h.sh("cat " + khFile); got != "b.tend.test "+khEd2+"\na.tend.test "+khEd2+"\n" {
-			t.Fatalf("file: %q", got)
-		}
+		h.apply(h.graph(pin("a", khEd2) + pin("b", khEC)))
+		file("a.tend.test,c.tend.test " + khEd2 + "\nb.tend.test " + khEC + "\n")
+		h.apply(h.graph(pin("b", khEC) + removed("known_host.a", "delete")))
+		file("c.tend.test " + khEd2 + "\nb.tend.test " + khEC + "\n")
+		h.apply(h.graph(removed("known_host.b", "delete")))
+		file("c.tend.test " + khEd2 + "\n")
 	})
 }
 
@@ -765,34 +762,33 @@ known_host "b" {
 // excludes the name, a tab after a marker with a space later in the line
 // (the marker then runs to that space), and a name that differs from the
 // pin's but for Unicode case folding (U+212A, KELVIN SIGN; ssh lowercases
-// ASCII only): after the apply ssh-keygen finds the pin, and removal gives
-// the file back.
+// ASCII only): after the apply ssh-keygen finds the pin, and removal takes
+// it away.
 func TestKnownHostLinesAsSSHReadsThem(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		khClient(h)
 		khNoSystemFile(h)
 		for _, tc := range []struct {
-			name, orig, pin, action, lookup, after string
+			name, orig, pin, action, lookup, after, removed string
 		}{
 			{"excluded on its line", "k.tend.test,!*.tend.test " + khEd + "\n", `
 known_host "k" {
   hosts = ["k.tend.test"]
   keys  = ["` + khEd + `"]
-}`, "known_host.k:create(adopt)", "k.tend.test", "k.tend.test " + khEd + "\n"},
+}`, "known_host.k:create(adopt)", "k.tend.test", "k.tend.test " + khEd + "\n", ""},
 			{"tab after the marker", "@cert-authority\t*.tend.test " + khCA + "\n", `
 known_host "ca" {
   hosts  = ["*.tend.test"]
   keys   = ["` + khCA + `"]
   marker = "cert-authority"
-}`, "known_host.ca:create", "x.tend.test", "@cert-authority\t*.tend.test " + khCA + "\n@cert-authority *.tend.test " + khCA + "\n"},
+}`, "known_host.ca:create", "x.tend.test", "@cert-authority\t*.tend.test " + khCA + "\n@cert-authority *.tend.test " + khCA + "\n", "@cert-authority\t*.tend.test " + khCA + "\n"},
 			{"kelvin sign", "\u212a.tend.test " + khEd + "\n", `
 known_host "k" {
   hosts = ["k.tend.test"]
   keys  = ["` + khEd + `"]
-}`, "known_host.k:create", "k.tend.test", "\u212a.tend.test " + khEd + "\nk.tend.test " + khEd + "\n"},
+}`, "known_host.k:create", "k.tend.test", "\u212a.tend.test " + khEd + "\nk.tend.test " + khEd + "\n", "\u212a.tend.test " + khEd + "\n"},
 		} {
 			fileLineFixture(h, khFile, tc.orig)
-			before := h.sh("sha256sum " + khFile)
 			if got := h.sh("ssh-keygen -l -f " + khFile + " -F " + tc.lookup + " | grep -v '^#' || true"); got != "" {
 				t.Fatalf("%s: ssh-keygen finds %q before the apply", tc.name, got)
 			}
@@ -805,9 +801,9 @@ known_host "k" {
 			if got := h.sh("ssh-keygen -l -f " + khFile + " -F " + tc.lookup + " | grep -v '^#' || true"); strings.Count(got, "\n") != 1 {
 				t.Fatalf("%s: ssh-keygen finds %q", tc.name, got)
 			}
-			h.apply(h.graph(""))
-			if got := h.sh("sha256sum " + khFile); got != before {
-				t.Fatalf("%s: not restored: %q", tc.name, h.sh("cat "+khFile))
+			h.apply(h.graph(removed(strings.Split(tc.action, ":")[0], "delete")))
+			if got := h.sh("cat " + khFile); got != tc.removed {
+				t.Fatalf("%s: file %q after removal, want %q", tc.name, got, tc.removed)
 			}
 		}
 	})
@@ -831,7 +827,6 @@ func TestKnownHostSignatureAlgorithmName(t *testing.T) {
 			name = "[localhost]:" + port
 		}
 		fileLineFixture(h, khFile, name+" rsa-sha2-512 "+strings.Fields(h.sh("cat /etc/ssh/ssh_host_rsa_key.pub"))[1]+"\n")
-		before := h.sh("sha256sum " + khFile)
 		ssh := func(want string) {
 			t.Helper()
 			got := h.as("tend-kh", "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=rsa-sha2-512 -p "+port+" localhost true 2>&1; true")
@@ -854,11 +849,6 @@ known_host "local" {
 			t.Fatalf("file: %q", got)
 		}
 		ssh("Host key verification failed")
-
-		h.apply(h.graph(""))
-		if got := h.sh("sha256sum " + khFile); got != before {
-			t.Fatalf("not restored: %q", h.sh("cat "+khFile))
-		}
 	})
 }
 

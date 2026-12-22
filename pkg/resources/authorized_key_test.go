@@ -230,7 +230,7 @@ func TestAuthorizedKeyObserve(t *testing.T) {
 			t.Errorf("absent %v: desired %+v", s.Absent, d)
 		}
 		// Desired is what Read finds once converged.
-		out, _ := convergeLines(content, s.rule(s.want(content)))
+		out := s.converge(content)
 		if o := observeKey(out, s); !reflect.DeepEqual(o, want) {
 			t.Errorf("absent %v: converged %+v, want %+v", s.Absent, o, want)
 		}
@@ -251,62 +251,74 @@ func TestAuthorizedKeyConverge(t *testing.T) {
 		name, in string
 		spec     *AuthorizedKeySpec
 		want     string
-		// restored is the content after removal; in when empty.
-		restored string
+		// removed is the content after removal.
+		removed string
 	}{
 		{"append", "# keys\n" + other + "\n", akSpec(t, ed+" c", false, "no-pty"),
-			"# keys\n" + other + "\nno-pty " + ed + " c\n", ""},
+			"# keys\n" + other + "\nno-pty " + ed + " c\n", "# keys\n" + other + "\n"},
 		{"append to empty", "", akSpec(t, ed, false),
 			ed + "\n", ""},
-		// A missing final newline is added first; removal keeps it.
+		// A missing final newline is added first.
 		{"append without final newline", other, akSpec(t, ed, false),
 			other + "\n" + ed + "\n", other + "\n"},
 		{"replace in place", "a\nno-pty " + ed + " old\nb\n", akSpec(t, ed+" new", false, "restrict", `command="echo hi"`),
-			"a\nrestrict,command=\"echo hi\" " + ed + " new\nb\n", ""},
+			"a\nrestrict,command=\"echo hi\" " + ed + " new\nb\n", "a\nb\n"},
 		{"copies", ed + " first\n" + other + "\n" + `from="10.9.9.9" ` + ed + "\n" + ed + " third", akSpec(t, ed+" first", false, `from="10.0.0.0/8"`),
-			`from="10.0.0.0/8" ` + ed + " first\n" + other + "\n", ""},
+			`from="10.0.0.0/8" ` + ed + " first\n" + other + "\n", other + "\n"},
 		{"replace without final newline", other + "\n" + ed + " old", akSpec(t, ed+" new", false),
-			other + "\n" + ed + " new", ""},
+			other + "\n" + ed + " new", other + "\n"},
 		{"crlf", other + "\r\n" + ed + " old\r\n", akSpec(t, ed+" new", false),
-			other + "\r\n" + ed + " new\r\n", ""},
+			other + "\r\n" + ed + " new\r\n", other + "\r\n"},
 		// The line already as wanted keeps its spacing.
 		{"kept as written", "no-pty  " + ed + "\t c \n", akSpec(t, ed+" c", false, "no-pty"),
 			"no-pty  " + ed + "\t c \n", ""},
 		{"spacing kept, tabbed neighbours", "\t" + other + "\n" + ed + "  c\n\t# x\n", akSpec(t, ed+" c", false),
-			"\t" + other + "\n" + ed + "  c\n\t# x\n", ""},
+			"\t" + other + "\n" + ed + "  c\n\t# x\n", "\t" + other + "\n\t# x\n"},
 		{"absent", "no-pty " + ed + " a\n" + other + "\n# " + ed + "\n" + ed + " b\n", akSpec(t, ed, true),
-			other + "\n# " + ed + "\n", ""},
+			other + "\n# " + ed + "\n", other + "\n# " + ed + "\n"},
 		{"absent, no final newline", other + "\n" + ed, akSpec(t, ed, true),
-			other + "\n", ""},
+			other + "\n", other + "\n"},
 		{"absent crlf", ed + "\r\n" + other + "\r\n", akSpec(t, ed, true),
-			other + "\r\n", ""},
+			other + "\r\n", other + "\r\n"},
 		{"absent, none", other + "\n", akSpec(t, ed, true),
-			other + "\n", ""},
+			other + "\n", other + "\n"},
 		// Lines sshd reads as another key's, or as none, are left alone.
 		{"another key's line", rsaLine + "no-pty " + edBlob + " alice\nrestrict " + edBlob + "\n", akSpec(t, ed+" added", false),
-			rsaLine + "no-pty " + edBlob + " alice\nrestrict " + edBlob + "\n" + ed + " added\n", ""},
+			rsaLine + "no-pty " + edBlob + " alice\nrestrict " + edBlob + "\n" + ed + " added\n",
+			rsaLine + "no-pty " + edBlob + " alice\nrestrict " + edBlob + "\n"},
 		{"absent, another key's line", rsaLine + "ssh-rsa " + edBlob + "\n", akSpec(t, ed, true),
-			rsaLine + "ssh-rsa " + edBlob + "\n", ""},
+			rsaLine + "ssh-rsa " + edBlob + "\n", rsaLine + "ssh-rsa " + edBlob + "\n"},
 		// A signature algorithm as the type is kept when nothing else
 		// changes.
 		{"type alias kept", "rsa-sha2-512 " + rsaBlob + " c\n", akSpec(t, testRSA+" c", false),
 			"rsa-sha2-512 " + rsaBlob + " c\n", ""},
 	} {
 		s := tc.spec
-		out, orig := convergeLines([]byte(tc.in), s.rule(s.want([]byte(tc.in))))
+		out := s.converge([]byte(tc.in))
 		if string(out) != tc.want {
 			t.Errorf("%s: converged %q, want %q", tc.name, out, tc.want)
 			continue
 		}
-		if again, _ := convergeLines(out, s.rule(s.want(out))); string(again) != tc.want {
+		if again := s.converge(out); string(again) != tc.want {
 			t.Errorf("%s: converged twice %q", tc.name, again)
 		}
-		want := tc.restored
-		if want == "" {
-			want = tc.in
+		if got := s.remove(out); string(got) != tc.removed {
+			t.Errorf("%s: removed %q, want %q", tc.name, got, tc.removed)
 		}
-		if got := restoreLines(out, s.rule(""), orig); string(got) != want {
-			t.Errorf("%s: restored %q, want %q", tc.name, got, want)
+	}
+}
+
+func TestHoldsAnyKey(t *testing.T) {
+	for content, want := range map[string]bool{
+		"":                              false,
+		"# " + testRSA + "\n\n":         false,
+		"ssh-rsa somekeydata alias\n":   false,
+		"\"unclosed " + testRSA + "\n":  false,
+		"# x\n \t" + testRSA + " c\r\n": true,
+		`command="echo a b" ` + testRSA: true,
+	} {
+		if got := holdsAnyKey([]byte(content)); got != want {
+			t.Errorf("%q: %v", content, got)
 		}
 	}
 }
@@ -326,9 +338,8 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		home, r, a := testHome(t)
 		needXattr(t, home, "x")
 		s := akSpec(t, testEd25519+" c", false, "no-pty")
-		orig, err := convergeKeyIn(r, a, s)
-		if err != nil || orig != nil {
-			t.Fatalf("%v, %v", orig, err)
+		if err := convergeKeyIn(r, a, s); err != nil {
+			t.Fatal(err)
 		}
 		dir, file := filepath.Join(home, ".ssh"), filepath.Join(home, ".ssh", "authorized_keys")
 		if got := mustRead(t, file); got != "no-pty "+testEd25519+" c\n" {
@@ -344,14 +355,14 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 			}
 		}
 		// Kept while a resource in the config keeps them, though empty.
-		if err := restoreKeyIn(akCtx(dir, file), r, s, authorizedKeyData{}); err != nil {
+		if err := deleteKeyIn(akCtx(dir, file), r, s, "root"); err != nil {
 			t.Fatal(err)
 		}
 		if got := mustRead(t, file); got != "" {
 			t.Fatalf("file %q", got)
 		}
 		for range 2 { // idempotent
-			if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{}); err != nil {
+			if err := deleteKeyIn(akCtx(), r, s, "root"); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
@@ -365,7 +376,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		needXattr(t, home, "x")
 		ed, ecdsa := akSpec(t, testEd25519, false), akSpec(t, testECDSA256, false)
 		for _, s := range []*AuthorizedKeySpec{ed, ecdsa} {
-			if _, err := convergeKeyIn(r, a, s); err != nil {
+			if err := convergeKeyIn(r, a, s); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -373,7 +384,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		// The file the first key created stays while the second key is in
 		// it, then goes with the second key; ~/.ssh holds the user's file.
 		for _, s := range []*AuthorizedKeySpec{ed, ecdsa} {
-			if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{}); err != nil {
+			if err := deleteKeyIn(akCtx(), r, s, "root"); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -385,31 +396,60 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		}
 	})
 
-	t.Run("adopted, then restored", func(t *testing.T) {
+	t.Run("adopted, then deleted", func(t *testing.T) {
 		home, r, a := testHome(t)
-		const before = "# keys\n" + testRSA + " other\nno-pty " + testEd25519 + " old\n" + testEd25519
 		file := filepath.Join(home, ".ssh", "authorized_keys")
-		mustWrite(t, file, before, 0o644)
+		mustWrite(t, file, "# keys\n"+testRSA+" other\nno-pty "+testEd25519+" old\n"+testEd25519, 0o644)
 		if err := os.Chmod(filepath.Join(home, ".ssh"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		s := akSpec(t, testEd25519+" new", false, `from="10.0.0.0/8"`)
-		orig, err := convergeKeyIn(r, a, s)
-		if err != nil || len(orig) != 2 {
-			t.Fatalf("%v, %v", orig, err)
+		if err := convergeKeyIn(r, a, s); err != nil {
+			t.Fatal(err)
 		}
 		if got := mustRead(t, file); got != "# keys\n"+testRSA+" other\nfrom=\"10.0.0.0/8\" "+testEd25519+" new\n" {
 			t.Fatalf("file %q", got)
 		}
-		if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{Original: orig}); err != nil {
+		if err := deleteKeyIn(akCtx(), r, s, "root"); err != nil {
 			t.Fatal(err)
 		}
-		if got := mustRead(t, file); got != before {
-			t.Fatalf("restored %q", got)
+		if got := mustRead(t, file); got != "# keys\n"+testRSA+" other\n" {
+			t.Fatalf("file %q", got)
 		}
 		for path, mode := range map[string]os.FileMode{filepath.Dir(file): 0o755 | os.ModeDir, file: 0o644} {
 			if fi, err := os.Stat(path); err != nil || fi.Mode() != mode {
 				t.Fatalf("%s: %v, %v", path, fi.Mode(), err)
+			}
+		}
+	})
+
+	t.Run("the last key of the login user stays", func(t *testing.T) {
+		home, r, _ := testHome(t)
+		file := filepath.Join(home, ".ssh", "authorized_keys")
+		s := akSpec(t, testEd25519, false)
+		for _, tc := range []struct {
+			user, content, login, want string // want empty: refused
+		}{
+			{"tester", "# x\n" + testEd25519 + "\n", "tester", ""},
+			{"root", "# x\n" + testEd25519 + "\n", "tester", ""},
+			{"tester", "# x\n" + testEd25519 + "\n", "root", "# x\n"},
+			{"tester", testRSA + "\n" + testEd25519 + "\n", "tester", testRSA + "\n"},
+			// Gone already: there is nothing to refuse.
+			{"tester", "# x\n", "tester", "# x\n"},
+		} {
+			mustWrite(t, file, tc.content, 0o600)
+			s.User = tc.user
+			err := deleteKeyIn(akCtx(), r, s, tc.login)
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "deleting the last key") {
+					t.Errorf("%+v: err = %v", tc, err)
+				}
+				tc.want = tc.content
+			} else if err != nil {
+				t.Errorf("%+v: %v", tc, err)
+			}
+			if got := mustRead(t, file); got != tc.want {
+				t.Errorf("%+v: file %q", tc, got)
 			}
 		}
 	})
@@ -419,10 +459,10 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		file := filepath.Join(home, ".ssh", "authorized_keys")
 		mustWrite(t, file, "", 0o600)
 		s := akSpec(t, testEd25519, false)
-		if _, err := convergeKeyIn(r, a, s); err != nil {
+		if err := convergeKeyIn(r, a, s); err != nil {
 			t.Fatal(err)
 		}
-		if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{}); err != nil {
+		if err := deleteKeyIn(akCtx(), r, s, "root"); err != nil {
 			t.Fatal(err)
 		}
 		if got := mustRead(t, file); got != "" {
@@ -433,37 +473,39 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 	t.Run("absent creates nothing", func(t *testing.T) {
 		home, r, a := testHome(t)
 		s := akSpec(t, testEd25519, true)
-		if orig, err := convergeKeyIn(r, a, s); err != nil || orig != nil {
-			t.Fatalf("%v, %v", orig, err)
+		if err := convergeKeyIn(r, a, s); err != nil {
+			t.Fatal(err)
 		}
 		if _, err := os.Lstat(filepath.Join(home, ".ssh")); !os.IsNotExist(err) {
 			t.Fatalf(".ssh: %v", err)
 		}
-		if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{}); err != nil {
+		if err := deleteKeyIn(akCtx(), r, s, "root"); err != nil {
 			t.Fatal(err)
 		}
 	})
 
-	t.Run("absent deletes and restores", func(t *testing.T) {
+	t.Run("absent deletes, and its removal leaves the file", func(t *testing.T) {
 		home, r, a := testHome(t)
-		const before = testRSA + " other\n" + testEd25519 + " old\n# c\nno-pty " + testEd25519 + "\n"
 		file := filepath.Join(home, ".ssh", "authorized_keys")
-		mustWrite(t, file, before, 0o600)
+		mustWrite(t, file, testRSA+" other\n"+testEd25519+" old\n# c\nno-pty "+testEd25519+"\n", 0o600)
 		s := akSpec(t, testEd25519, true)
-		orig, err := convergeKeyIn(r, a, s)
-		if err != nil || len(orig) != 2 {
-			t.Fatalf("%v, %v", orig, err)
+		if !(authorizedKeyImpl{}).Setting(nil, s) || (authorizedKeyImpl{}).Setting(nil, akSpec(t, testEd25519, false)) {
+			t.Fatal("only absent is a setting")
+		}
+		if err := convergeKeyIn(r, a, s); err != nil {
+			t.Fatal(err)
 		}
 		if got := mustRead(t, file); got != testRSA+" other\n# c\n" {
 			t.Fatalf("file %q", got)
 		}
 		// A copy added by hand since stays at removal.
-		mustWrite(t, file, testRSA+" other\n# c\n"+testEd25519+" again\n", 0o600)
-		if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{Original: orig}); err != nil {
+		const again = testRSA + " other\n# c\n" + testEd25519 + " again\n"
+		mustWrite(t, file, again, 0o600)
+		if err := deleteKeyIn(akCtx(), r, s, "root"); err != nil {
 			t.Fatal(err)
 		}
-		if got := mustRead(t, file); got != testRSA+" other\n"+testEd25519+" old\n# c\nno-pty "+testEd25519+"\n"+testEd25519+" again\n" {
-			t.Fatalf("restored %q", got)
+		if got := mustRead(t, file); got != again {
+			t.Fatalf("file %q", got)
 		}
 	})
 
@@ -474,13 +516,13 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		mustWrite(t, filepath.Join(home, "dotfiles", "ak"), testRSA+" other\n", 0o600)
 		mustLink(t, "../ak", filepath.Join(home, "dotfiles", "ssh", "authorized_keys"))
 		s := akSpec(t, testEd25519, false)
-		if _, err := convergeKeyIn(r, a, s); err != nil {
+		if err := convergeKeyIn(r, a, s); err != nil {
 			t.Fatal(err)
 		}
 		if got := mustRead(t, filepath.Join(home, "dotfiles", "ak")); got != testRSA+" other\n"+testEd25519+"\n" {
 			t.Fatalf("file %q", got)
 		}
-		if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{}); err != nil {
+		if err := deleteKeyIn(akCtx(), r, s, "root"); err != nil {
 			t.Fatal(err)
 		}
 		// The links stay links; nothing tend did not create goes.
@@ -490,7 +532,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 			}
 		}
 		if got := mustRead(t, filepath.Join(home, "dotfiles", "ak")); got != testRSA+" other\n" {
-			t.Fatalf("restored %q", got)
+			t.Fatalf("file %q", got)
 		}
 	})
 
@@ -500,10 +542,10 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		home, r, a := testHome(t)
 		mustLink(t, outside, filepath.Join(home, ".ssh", "authorized_keys"))
 		s := akSpec(t, testEd25519, false)
-		if _, err := convergeKeyIn(r, a, s); err == nil || !strings.Contains(err.Error(), "leads outside") {
+		if err := convergeKeyIn(r, a, s); err == nil || !strings.Contains(err.Error(), "leads outside") {
 			t.Fatalf("err = %v", err)
 		}
-		if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{}); err == nil || !strings.Contains(err.Error(), "leads outside") {
+		if err := deleteKeyIn(akCtx(), r, s, "root"); err == nil || !strings.Contains(err.Error(), "leads outside") {
 			t.Fatalf("removal: err = %v", err)
 		}
 		if got := mustRead(t, outside); got != "root's\n" {

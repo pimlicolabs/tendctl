@@ -25,7 +25,7 @@ type AuthorizedKeySpec struct {
 	User    string   `hcl:"user" json:"user" doc:"User whose ~/.ssh/authorized_keys holds the key. The home directory comes from the passwd database and must exist when the key is added."`
 	Key     string   `hcl:"key" json:"key" doc:"The public key as a .pub file holds it: type, base64 data and an optional comment, such as file(\"alice.pub\"). The comment is written with the key."`
 	Options []string `hcl:"options,optional" json:"options,omitempty" doc:"Key options, applied by sshd in order, each written as in authorized_keys, such as \"restrict\", \"from=\\\"10.0.0.0/8\\\"\" or \"command=\\\"/usr/local/bin/backup\\\"\". Default none."`
-	Absent  bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the key is in no line of the user's authorized_keys: tend deletes those lines, and again if they come back. Removing the resource puts them back, unless lifecycle { on_remove = \"forget\" }. Excludes options."`
+	Absent  bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the key is in no line of the user's authorized_keys: tend deletes those lines, and again if they come back. Removing the resource leaves the file as it is. Excludes options."`
 
 	// typ, blob and comment are Key's parts, and fingerprint is its
 	// SHA256 fingerprint, set by Normalize.
@@ -456,14 +456,42 @@ func (s *AuthorizedKeySpec) holds(text string) bool {
 	return ok
 }
 
-// rule is the lineRule of the spec: the lines holding the key, and want
-// to keep unless absent. A missing line goes at the end.
-func (s *AuthorizedKeySpec) rule(want string) lineRule {
+// converge is content with the key on one line, at the end when no line
+// held it, or on none when absent.
+func (s *AuthorizedKeySpec) converge(content []byte) []byte {
 	r := lineRule{Match: s.holds}
 	if !s.Absent {
+		want := s.want(content)
 		r.Want = &want
 	}
-	return r
+	out, _ := convergeLines(content, r)
+	return out
+}
+
+// remove is content without the lines holding the key.
+func (s *AuthorizedKeySpec) remove(content []byte) []byte {
+	out, _ := convergeLines(content, lineRule{Match: s.holds})
+	return out
+}
+
+// holdsAnyKey reports whether a line of content holds a key, whichever, with
+// or without options.
+func holdsAnyKey(content []byte) bool {
+	return slices.ContainsFunc(splitLines(content), func(l string) bool {
+		text := strings.Trim(lineText(l), keyBlanks)
+		if strings.HasPrefix(text, "#") {
+			return false
+		}
+		if _, _, err := parseKey(text); err == nil {
+			return true
+		}
+		_, rest, ok := cutKeyOptions(text)
+		if !ok {
+			return false
+		}
+		_, _, err := parseKey(rest)
+		return err == nil
+	})
 }
 
 // want is the line the spec keeps in content: the first line holding the
@@ -495,17 +523,14 @@ type authorizedKeyObserved struct {
 	Lines int `json:"lines"`
 }
 
-type authorizedKeyData struct {
-	// Original holds the lines with the key that tend replaced or deleted
-	// when it took the resource on, in file order.
-	Original []origLine `json:"original,omitempty"`
-}
-
 type authorizedKeyImpl struct{}
 
+// Setting: absent keeps the key off the host, so there is nothing to delete.
+func (authorizedKeyImpl) Setting(_ *resource.Ctx, s *AuthorizedKeySpec) bool { return s.Absent }
+
 // AuthorizedKey manages a public key in a user's authorized_keys.
-var AuthorizedKey = resource.Define[AuthorizedKeySpec, authorizedKeyObserved, authorizedKeyData]("authorized_key",
-	"A public key in a user's ~/.ssh/authorized_keys: one line with the key, its options and its comment. Other lines with the same key are deleted; the rest of the file is left alone. The user's home directory must exist; ~/.ssh (0700) and the file (0600) are created for the user when missing, and symbolic links are followed only inside the home. With absent = true, every line with the key is deleted instead. Removing it deletes the line, and the file and ~/.ssh if tend created them and they are left empty, or puts back the lines that held the key before tend took it on.",
+var AuthorizedKey = resource.Define[AuthorizedKeySpec, authorizedKeyObserved, struct{}]("authorized_key",
+	"A public key in a user's ~/.ssh/authorized_keys: one line with the key, its options and its comment. Other lines with the same key are deleted; the rest of the file is left alone. The user's home directory must exist; ~/.ssh (0700) and the file (0600) are created for the user when missing, and symbolic links are followed only inside the home. With absent = true, every line with the key is deleted instead. Removing it deletes the lines with the key, and the file and ~/.ssh if tend created them and they are left empty; it fails rather than delete the last key of root or of the user tend connects as. With absent = true, removing it leaves the other lines as they are.",
 	false, authorizedKeyImpl{})
 
 func (authorizedKeyImpl) ID(s *AuthorizedKeySpec) string { return s.User + ": " + s.fingerprint }
@@ -549,7 +574,7 @@ func (authorizedKeyImpl) Read(c *resource.Ctx, s *AuthorizedKeySpec) (authorized
 		}
 	}
 	o := observeKey(content, s)
-	// Lines that must be absent always exist: tend adopts what it deletes.
+	// The key's absence always exists: a Setting.
 	if s.Absent {
 		return authorizedKeyObserved{Options: []string{}, Lines: o.Lines}, true, nil
 	}
@@ -567,101 +592,97 @@ func (authorizedKeyImpl) Desired(c *resource.Ctx, s *AuthorizedKeySpec) (authori
 	return authorizedKeyObserved{Options: options, Comment: s.comment, Lines: 1}, nil
 }
 
-func (authorizedKeyImpl) Create(c *resource.Ctx, s *AuthorizedKeySpec, _ *authorizedKeyObserved) (authorizedKeyData, error) {
-	orig, err := convergeKey(c, s)
-	return authorizedKeyData{Original: orig}, err
+func (authorizedKeyImpl) Create(c *resource.Ctx, s *AuthorizedKeySpec, _ *authorizedKeyObserved) (struct{}, error) {
+	return struct{}{}, convergeKey(c, s)
 }
 
-// Update converges the file again. The undo data stays as Create recorded
-// it: copies added by hand since are drift, and are not put back.
-func (authorizedKeyImpl) Update(c *resource.Ctx, s *AuthorizedKeySpec, _ authorizedKeyObserved, _ authorizedKeyData) error {
-	_, err := convergeKey(c, s)
-	return err
+func (authorizedKeyImpl) Update(c *resource.Ctx, s *AuthorizedKeySpec, _ authorizedKeyObserved, _ struct{}) error {
+	return convergeKey(c, s)
 }
 
 // convergeKey makes the user's authorized_keys hold the key on one line,
-// or on none when absent, and returns the lines it replaced or deleted.
-// For a key to add, the user and home must exist, and ~/.ssh and the file
-// are created when missing; a failure leaves nothing it created. Under
-// absent, a missing user, home, ~/.ssh or file has no line to delete.
-func convergeKey(c *resource.Ctx, s *AuthorizedKeySpec) ([]origLine, error) {
+// or on none when absent. For a key to add, the user and home must exist,
+// and ~/.ssh and the file are created when missing; a failure leaves
+// nothing it created. Under absent, a missing user, home, ~/.ssh or file
+// has no line to delete.
+func convergeKey(c *resource.Ctx, s *AuthorizedKeySpec) error {
 	a, ok, err := lookupAccount(c, s.User)
 	switch {
 	case err != nil:
-		return nil, err
+		return err
 	case !ok && s.Absent:
-		return nil, nil
+		return nil
 	case !ok:
-		return nil, fmt.Errorf("user %s does not exist", s.User)
+		return fmt.Errorf("user %s does not exist", s.User)
 	}
 	r, ok, err := openHome(a)
 	switch {
 	case err != nil:
-		return nil, err
+		return err
 	case !ok && s.Absent:
-		return nil, nil
+		return nil
 	case !ok:
-		return nil, fmt.Errorf("home directory %s of %s does not exist: create it first, with a directory resource in depends_on", a.Home, s.User)
+		return fmt.Errorf("home directory %s of %s does not exist: create it first, with a directory resource in depends_on", a.Home, s.User)
 	}
 	defer r.Close()
 	return convergeKeyIn(r, a, s)
 }
 
 // convergeKeyIn is convergeKey in a's home, r.
-func convergeKeyIn(r *os.Root, a account, s *AuthorizedKeySpec) ([]origLine, error) {
-	var orig []origLine
-	edit := func(old []byte) ([]byte, error) {
-		out, o := convergeLines(old, s.rule(s.want(old)))
-		orig = o
-		return out, nil
-	}
+func convergeKeyIn(r *os.Root, a account, s *AuthorizedKeySpec) error {
+	edit := func(old []byte) ([]byte, error) { return s.converge(old), nil }
 	if s.Absent {
 		if _, exists, err := readFileIn(r, authorizedKeysName); err != nil || !exists {
-			return nil, err
+			return err
 		}
 		_, err := editFileIn(r, authorizedKeysName, nil, edit)
-		return orig, err
+		return err
 	}
 	createdDir, err := ensureSSHDir(r, a)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if _, err := editFileIn(r, authorizedKeysName, &idMeta{UID: a.UID, GID: a.GID, Mode: 0o600}, edit); err != nil {
 		if createdDir {
 			if rerr := r.Remove(".ssh"); rerr != nil {
-				return nil, errors.Join(err, rerr)
+				return errors.Join(err, rerr)
 			}
 		}
-		return nil, err
+		return err
 	}
-	return orig, nil
+	return nil
 }
 
-// Delete puts back what Create replaced or deleted, from the undo data
-// alone, whatever the ownership: the line is part of a file others own.
-// The file, then ~/.ssh, go when tend created them, removal leaves them
+// Delete deletes the key's lines, and leaves those that came back since
+// under absent. The file, then ~/.ssh, go when tend created them, they are
 // empty and no resource staying in the config keeps them.
-func (authorizedKeyImpl) Delete(c *resource.Ctx, s *AuthorizedKeySpec, d authorizedKeyData) error {
+func (authorizedKeyImpl) Delete(c *resource.Ctx, s *AuthorizedKeySpec, _ struct{}) error {
 	r, ok, err := openKeysHome(c, s.User)
 	if err != nil || !ok {
 		return err
 	}
 	defer r.Close()
-	return restoreKeyIn(c, r, s, d)
+	return deleteKeyIn(c, r, s, loginUser())
 }
 
-// restoreKeyIn is Delete in the user's home, r.
-func restoreKeyIn(c *resource.Ctx, r *os.Root, s *AuthorizedKeySpec, d authorizedKeyData) error {
+// deleteKeyIn is Delete in the user's home, r. login is the user tend
+// connects as: neither they nor root lose their last key.
+func deleteKeyIn(c *resource.Ctx, r *os.Root, s *AuthorizedKeySpec, login string) error {
 	_, exists, err := readFileIn(r, authorizedKeysName)
 	if err != nil {
 		return err
 	}
 	if exists {
-		// Restoring needs only the rule's Want to be set, or not.
-		if _, err := editFileIn(r, authorizedKeysName, nil, func(old []byte) ([]byte, error) {
-			return restoreLines(old, s.rule(""), d.Original), nil
-		}); err != nil {
-			return err
+		if !s.Absent {
+			if _, err := editFileIn(r, authorizedKeysName, nil, func(old []byte) ([]byte, error) {
+				out := s.remove(old)
+				if (s.User == "root" || s.User == login) && len(out) < len(old) && !holdsAnyKey(out) {
+					return nil, fmt.Errorf("deleting the last key in %s could lock %s out of the host: add another key first, in an apply of its own, or forget this one (on_remove = \"forget\")", filepath.Join(r.Name(), authorizedKeysName), s.User)
+				}
+				return out, nil
+			}); err != nil {
+				return err
+			}
 		}
 		if err := removeEmptiedIn(c, r, authorizedKeysName); err != nil {
 			return err

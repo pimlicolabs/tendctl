@@ -1,10 +1,8 @@
 package resources
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"regexp"
 	"slices"
@@ -15,7 +13,6 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // UserSpec is a user account.
@@ -109,30 +106,9 @@ type userObserved struct {
 	PasswordHash string `json:"password_hash,omitempty"`
 }
 
-// account is the part of o usermod changes. Attributes o does not hold
-// are zero; usermodArgs compares only those the spec manages, which o
-// holds.
-func (o userObserved) account() userAccount {
-	a := userAccount{Home: o.Home, Shell: o.Shell, Groups: o.Groups}
-	if o.UID != nil {
-		a.UID = *o.UID
-	}
-	if o.Comment != nil {
-		a.Comment = *o.Comment
-	}
-	return a
-}
-
 type userData struct {
-	// Original is an adopted user's account before tend changed it, whatever
-	// the spec managed. Nil for a user tend created.
-	Original *userAccount `json:"original,omitempty"`
-	// PasswordBackup is the backup file holding an adopted user's
-	// /etc/shadow entry, for its password field and the date of its last
-	// change; the field itself never goes into state.
-	PasswordBackup string `json:"password_backup,omitempty"`
 	// KeptGroup is set when the group of the user's name existed when tend
-	// created the user: userdel deletes it, Delete puts it back.
+	// created the user: it is not the user's to take along, as userdel does.
 	KeptGroup bool `json:"kept_group,omitempty"`
 }
 
@@ -145,42 +121,11 @@ type userAccount struct {
 	Groups  []string
 }
 
-// userAccountJSON is userAccount in state. Its text is bytes, which JSON
-// keeps as base64: the host's entries need not be UTF-8, such as a Latin-1
-// comment, and a JSON string cannot hold every byte.
-type userAccountJSON struct {
-	UID     int      `json:"uid"`
-	Comment []byte   `json:"comment"`
-	Home    []byte   `json:"home"`
-	Shell   []byte   `json:"shell"`
-	Groups  [][]byte `json:"groups"`
-}
-
-func (a userAccount) MarshalJSON() ([]byte, error) {
-	j := userAccountJSON{UID: a.UID, Comment: []byte(a.Comment), Home: []byte(a.Home), Shell: []byte(a.Shell)}
-	for _, g := range a.Groups {
-		j.Groups = append(j.Groups, []byte(g))
-	}
-	return json.Marshal(j)
-}
-
-func (a *userAccount) UnmarshalJSON(b []byte) error {
-	var j userAccountJSON
-	if err := json.Unmarshal(b, &j); err != nil {
-		return err
-	}
-	*a = userAccount{UID: j.UID, Comment: string(j.Comment), Home: string(j.Home), Shell: string(j.Shell)}
-	for _, g := range j.Groups {
-		a.Groups = append(a.Groups, string(g))
-	}
-	return nil
-}
-
 type userImpl struct{}
 
 // User manages a user account.
 var User = resource.Define[UserSpec, userObserved, userData]("user",
-	"A user account. Removing a user tend created deletes the account, but not its files; removing an adopted user restores the attributes tend managed.",
+	"A user account. Removing it deletes the account, but not the user's files; it fails while a process runs as the user, so neither root nor the user tend connects as is ever deleted.",
 	false, userImpl{})
 
 func (userImpl) ID(s *UserSpec) string { return s.Name }
@@ -370,7 +315,7 @@ func checkYescrypt(host facts.OS, hash string) error {
 
 func (userImpl) Create(c *resource.Ctx, s *UserSpec, existing *userObserved) (userData, error) {
 	if existing != nil {
-		return adoptUser(c, s, *existing)
+		return userData{}, converge(c, s, *existing)
 	}
 	// A group of the user's name becomes its primary group, and stays:
 	// useradd --user-group fails when it exists.
@@ -424,57 +369,6 @@ func useraddArgs(s *UserSpec) []string {
 	return args
 }
 
-// adoptUser records the whole account, whatever the spec manages, so that
-// removal can restore an attribute a later spec manages too, then
-// converges it.
-func adoptUser(c *resource.Ctx, s *UserSpec, existing userObserved) (userData, error) {
-	a, ok, err := readPasswd(c, s.Name)
-	if err != nil {
-		return userData{}, err
-	}
-	if !ok {
-		return userData{}, fmt.Errorf("user %s does not exist", s.Name)
-	}
-	// Membership as glibc reads it, odd lines included: recording it
-	// changes nothing, so a line usermod -G cannot change concerns only a
-	// spec that manages groups, whose plan checked it.
-	groups, err := readGroupFile()
-	if err != nil {
-		return userData{}, err
-	}
-	a.Groups = memberOf(groups, s.Name)
-	d := userData{Original: &a}
-	f, ok, err := getentEntry(c, "shadow", s.Name, 9)
-	if err != nil {
-		return userData{}, err
-	}
-	if ok {
-		if d.PasswordBackup, err = writeBackup(c, "user "+s.Name, "/etc/shadow", strings.Join(f, ":")); err != nil {
-			return userData{}, err
-		}
-	}
-	if err := converge(c, s, existing); err != nil {
-		// Put back what converge changed: the next plan adopts the user
-		// again, as it was.
-		return userData{}, errors.Join(err, restoreUser(c, s, d))
-	}
-	return d, nil
-}
-
-// readBackup reads a backup writeBackup made of an entry of file, with
-// fields fields.
-func readBackup(path, file string, fields int) ([]string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	f := strings.Split(string(b), ":")
-	if len(f) != fields {
-		return nil, fmt.Errorf("backup %s is not an %s entry", path, file)
-	}
-	return f, nil
-}
-
 func (userImpl) Update(c *resource.Ctx, s *UserSpec, current userObserved, _ userData) error {
 	return converge(c, s, current)
 }
@@ -482,7 +376,7 @@ func (userImpl) Update(c *resource.Ctx, s *UserSpec, current userObserved, _ use
 // converge runs one usermod for the attributes that differ from the spec,
 // then sets the password if its digest differs.
 func converge(c *resource.Ctx, s *UserSpec, current userObserved) error {
-	if args := usermodArgs(s, s.account(), current.account()); len(args) > 0 {
+	if args := usermodArgs(s, current); len(args) > 0 {
 		if _, err := c.Exec("usermod", append(args, s.Name)...); err != nil {
 			return err
 		}
@@ -493,37 +387,24 @@ func converge(c *resource.Ctx, s *UserSpec, current userObserved) error {
 	return nil
 }
 
-// account is the part of the spec usermod sets; attributes it leaves alone
-// are zero.
-func (s *UserSpec) account() userAccount {
-	a := userAccount{Home: s.Home, Shell: s.Shell, Groups: s.Groups}
-	if s.UID != nil {
-		a.UID = *s.UID
-	}
-	if s.Comment != nil {
-		a.Comment = *s.Comment
-	}
-	return a
-}
-
-// usermodArgs are usermod's options that change have into want, for the
+// usermodArgs are usermod's options that change current into s, for the
 // attributes s manages. None when they are equal.
-func usermodArgs(s *UserSpec, want, have userAccount) []string {
+func usermodArgs(s *UserSpec, current userObserved) []string {
 	var args []string
-	if s.UID != nil && want.UID != have.UID {
-		args = append(args, "--uid", strconv.Itoa(want.UID))
+	if s.UID != nil && (current.UID == nil || *s.UID != *current.UID) {
+		args = append(args, "--uid", strconv.Itoa(*s.UID))
 	}
-	if s.Comment != nil && want.Comment != have.Comment {
-		args = append(args, "--comment", want.Comment)
+	if s.Comment != nil && (current.Comment == nil || *s.Comment != *current.Comment) {
+		args = append(args, "--comment", *s.Comment)
 	}
-	if s.Home != "" && want.Home != have.Home {
-		args = append(args, "--home", want.Home)
+	if s.Home != "" && s.Home != current.Home {
+		args = append(args, "--home", s.Home)
 	}
-	if s.Shell != "" && want.Shell != have.Shell {
-		args = append(args, "--shell", want.Shell)
+	if s.Shell != "" && s.Shell != current.Shell {
+		args = append(args, "--shell", s.Shell)
 	}
-	if s.Groups != nil && !slices.Equal(want.Groups, have.Groups) {
-		args = append(args, "--groups", strings.Join(want.Groups, ","))
+	if s.Groups != nil && !slices.Equal(s.Groups, current.Groups) {
+		args = append(args, "--groups", strings.Join(s.Groups, ","))
 	}
 	return args
 }
@@ -540,135 +421,14 @@ func setPassword(c *resource.Ctx, name, field string) error {
 }
 
 func (userImpl) Delete(c *resource.Ctx, s *UserSpec, d userData) error {
-	own := state.Owned // TODO(ownership): remove
-	if own == state.Adopted {
-		return restoreUser(c, s, d)
-	}
 	return deleteUser(c, s.Name, d)
 }
 
-// deleteUser deletes a user tend created. The group of its name, which
-// userdel deletes with it, stays when it was there before the user, or
-// while a group resource manages it, such as one that took over the group
-// useradd made.
+// deleteUser deletes a user. The group of its name, which userdel deletes
+// with it, stays when it was there before tend created the user, or while a
+// group resource manages it, such as one that took over the group useradd
+// made. userdel refuses a user who runs processes, which root and the user
+// tend connects as always do: it is never forced.
 func deleteUser(c *resource.Ctx, name string, d userData) error {
 	return userdel(c, name, d.KeptGroup || c.Declared["group "+name] != nil)
-}
-
-// restoreUser puts back the attributes of an adopted user that the last
-// applied spec manages and that differ now, then removes the backup of its
-// password. A user deleted meanwhile has nothing to restore.
-func restoreUser(c *resource.Ctx, s *UserSpec, d userData) error {
-	now, ok, err := readPasswd(c, s.Name)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return removeBackup(d.PasswordBackup)
-	}
-	if d.Original != nil {
-		var have []groupEntry
-		if s.Groups != nil {
-			if have, err = readGroupFile(); err != nil {
-				return err
-			}
-			now.Groups = memberOf(have, s.Name)
-		}
-		if args := restoreArgs(s, *d.Original, now, have); len(args) > 0 {
-			if out, err := c.Exec("usermod", append(args, s.Name)...); err != nil {
-				return cannotRestoreUser(s.Name, commandReason(out, err))
-			}
-		}
-	}
-	if s.PasswordHash != "" && d.PasswordBackup != "" {
-		if err := restorePassword(c, s.Name, d.PasswordBackup); err != nil {
-			return err
-		}
-	}
-	return removeBackup(d.PasswordBackup)
-}
-
-// restorePassword puts back the password field and the date of its last
-// change from the backup of an adopted user's /etc/shadow entry.
-func restorePassword(c *resource.Ctx, name, backup string) error {
-	saved, err := readBackup(backup, "/etc/shadow", 9)
-	if errors.Is(err, fs.ErrNotExist) {
-		return cannotRestoreUser(name, fmt.Sprintf("backup %s of its password is missing", backup))
-	}
-	if err != nil {
-		return cannotRestoreUser(name, err.Error())
-	}
-	now, ok, err := getentEntry(c, "shadow", name, 9)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		now = nil
-	}
-	for _, cmd := range passwordRestoreCommands(name, saved, now) {
-		if out, err := c.Run(cmd); err != nil {
-			return cannotRestoreUser(name, commandReason(out, err))
-		}
-	}
-	return nil
-}
-
-// passwordRestoreCommands put back saved's password field and the date of
-// its last change, the fields of /etc/shadow tend changes, where they
-// differ from now (nil: no entry). Writing the field sets the date to
-// today, which would cancel a change forced at the next login (chage -d 0)
-// and restart the password's ageing, so the date follows it.
-func passwordRestoreCommands(name string, saved, now []string) []resource.Command {
-	var cmds []resource.Command
-	if now == nil || now[1] != saved[1] {
-		cmds = append(cmds, restorePasswordCommand(name, saved[1]))
-	}
-	if len(cmds) > 0 || now[2] != saved[2] {
-		day := saved[2]
-		if day == "" {
-			day = "-1" // no date: chage writes an empty field
-		}
-		cmds = append(cmds, resource.Command{Name: "chage", Args: []string{"--lastday", day, name}})
-	}
-	return cmds
-}
-
-// restoreArgs are usermod's options that put back orig's attributes the
-// spec manages. Of the original groups, only those /etc/group still has
-// are used: usermod -G fails on a missing one.
-func restoreArgs(s *UserSpec, orig, now userAccount, have []groupEntry) []string {
-	if s.Groups != nil {
-		var kept []string
-		for _, g := range orig.Groups {
-			if slices.ContainsFunc(have, func(e groupEntry) bool { return e.Name == g }) {
-				kept = append(kept, g)
-			}
-		}
-		orig.Groups = kept
-	}
-	return usermodArgs(s, orig, now)
-}
-
-// restorePasswordCommand writes back an original password field: with
-// chpasswd -e when it is a hash Normalize accepts, else with usermod -p,
-// since shadow 4.20's chpasswd rejects other fields ("!!", "*LK*", MD5,
-// DES). Those are lock markers or hashes nobody should keep secret.
-func restorePasswordCommand(name, field string) resource.Command {
-	if passwordHash.MatchString(field) {
-		return passwordCommand(name, field)
-	}
-	return resource.Command{Name: "usermod", Args: []string{"-p", field, name}}
-}
-
-func cannotRestoreUser(name, reason string) error {
-	return fmt.Errorf("cannot restore user %s: %s; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", name, reason)
-}
-
-// commandReason is what a failed command said, or its error when it said
-// nothing.
-func commandReason(out string, err error) string {
-	if s := strings.TrimSpace(out); s != "" {
-		return s
-	}
-	return err.Error()
 }
