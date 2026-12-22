@@ -331,16 +331,18 @@ func (t ufwTuple) allows() bool {
 }
 
 // allowsSSH reports whether t lets new TCP connections reach port n:
-// allow or limit, logged or not, incoming on any interface, from anywhere
-// to anywhere, application rules included.
+// allow or limit, logged or not, incoming on any interface, whatever the
+// addresses, application rules included.
 func (t ufwTuple) allowsSSH(n int) bool {
 	action, _, _ := strings.Cut(t.Action, "_log")
 	if action != "allow" && action != "limit" {
 		return false
 	}
-	if t.Dir != "in" && !strings.HasPrefix(t.Dir, "in_") {
-		return false
-	}
+	return (t.Dir == "in" || strings.HasPrefix(t.Dir, "in_")) && t.SPort == "any" && t.covers(n)
+}
+
+// covers reports whether t is about TCP connections to port n.
+func (t ufwTuple) covers(n int) bool {
 	if t.Proto != "tcp" && t.Proto != "any" {
 		return false
 	}
@@ -353,6 +355,18 @@ func (t ufwTuple) allowsSSH(n int) bool {
 		}
 	}
 	return false
+}
+
+// shutsSSH reports whether t keeps every new TCP connection from port n: a
+// deny or reject, logged or not, incoming from anywhere to anywhere.
+func (t ufwTuple) shutsSSH(n int, v6 bool) bool {
+	action, _, _ := strings.Cut(t.Action, "_log")
+	if action != "deny" && action != "reject" || t.Dir != "in" || t.SPort != "any" {
+		return false
+	}
+	src, okSrc := ufwAddr(t.Src)
+	dst, okDst := ufwAddr(t.Dst)
+	return okSrc && okDst && src == ufwAny(v6) && dst == ufwAny(v6) && t.covers(n)
 }
 
 // ufwPort is a port or range as ufw writes it: "A" or "A:B".
@@ -413,15 +427,28 @@ func ufwFind(r portRule) ([]ufwHalf, error) {
 	return halves, nil
 }
 
-// readPort: the rule is saved when each half it needs has an allow.
+// readPort: the rule is saved when a half it needs has an allow, and live
+// in full when each has one. One half alone is what ufw allow made while
+// ufw kept no IPv6 rules, or from 0.0.0.0/0.
 func (ufwTool) readPort(_ *resource.Ctx, r portRule) (saved, live bool, err error) {
 	halves, err := ufwFind(r)
 	if err != nil {
 		return false, false, err
 	}
-	return !slices.ContainsFunc(halves, func(h ufwHalf) bool {
-		return h.needed(r) && (h.tuple == nil || !h.tuple.allows())
-	}), true, nil
+	saved, live = ufwSaved(r, halves)
+	return saved, live, nil
+}
+
+// ufwSaved is readPort's decision over r's halves.
+func ufwSaved(r portRule, halves []ufwHalf) (saved, live bool) {
+	live = true
+	for _, h := range halves {
+		if h.needed(r) {
+			ok := h.tuple != nil && h.tuple.allows()
+			saved, live = saved || ok, live && ok
+		}
+	}
+	return saved, live
 }
 
 // ufwCommand is a ufw command's arguments; dormant: it changes a dormant
@@ -535,31 +562,49 @@ func (ufwTool) deletePort(c *resource.Ctx, r portRule) error {
 	return nil
 }
 
-// addLive: ufw's saved rules are live whenever it runs.
-func (ufwTool) addLive(*resource.Ctx, portRule) error { return nil }
+// addLive adds the half that is missing: ufw's saved rules are live
+// whenever it runs.
+func (u ufwTool) addLive(c *resource.Ctx, r portRule) error { return u.addPort(c, r) }
 
-func (ufwTool) sshBlocked(_ *resource.Ctx, ports []int, del *portRule) (int, error) {
-	tuples, err := readUfwTuples(ufwRules4)
+// ruleSets: ufw's saved rules are those in force.
+func (ufwTool) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
+	defaults, err := readUfwSettings(ufwDefaults)
 	if err != nil {
-		return 0, err
+		return ruleSet{}, nil, err
 	}
-	if del != nil {
-		tuples = ufwWithout(tuples, *del)
+	v4, err := readUfwTuples(ufwRules4)
+	if err != nil {
+		return ruleSet{}, nil, err
 	}
-	return ufwSSHBlocked(tuples, ports), nil
-}
-
-// ufwWithout returns the IPv4 tuples as deletePort leaves them.
-func ufwWithout(tuples []ufwTuple, r portRule) []ufwTuple {
-	return slices.DeleteFunc(slices.Clone(tuples), func(t ufwTuple) bool { return t.inSlot(r, false) && t.allows() })
-}
-
-// ufwSSHBlocked is sshBlocked's decision over the IPv4 tuples.
-func ufwSSHBlocked(tuples []ufwTuple, ports []int) int {
-	for _, n := range ports {
-		if !slices.ContainsFunc(tuples, func(t ufwTuple) bool { return t.allowsSSH(n) }) {
-			return n
+	// Without its IPv6 rules, ufw lets no IPv6 connection in.
+	var v6 []ufwTuple
+	if _, err := os.Stat(ufwIPv6Dir); err == nil && strings.EqualFold(defaults["ipv6"], "yes") {
+		if v6, err = readUfwTuples(ufwRules6); err != nil {
+			return ruleSet{}, nil, err
 		}
 	}
-	return 0
+	return ruleSet{
+		accept: incomingOf(defaults["default_input_policy"]) == "allow",
+		lets: func(n int, ipv6 bool, without *portRule) (bool, error) {
+			if ipv6 {
+				return ufwLets(v6, n, true, without), nil
+			}
+			return ufwLets(v4, n, false, without), nil
+		},
+	}, nil, nil
+}
+
+// ufwLets is ruleSet.lets over one family's tuples, which ufw applies in
+// order, as deletePort of without, if any, leaves them.
+func ufwLets(tuples []ufwTuple, n int, v6 bool, without *portRule) bool {
+	for _, t := range tuples {
+		switch {
+		case without != nil && t.inSlot(*without, v6) && t.allows():
+		case t.allowsSSH(n):
+			return true
+		case t.shutsSSH(n, v6):
+			return false
+		}
+	}
+	return false
 }

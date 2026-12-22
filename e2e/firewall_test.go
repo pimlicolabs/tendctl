@@ -319,8 +319,8 @@ firewall_port "pre" {
 		// One half of a ufw rule deleted, as ufw delete <number> does.
 		if h.family == "debian" && ufwIPv6(h) {
 			h.sh(`sed -i '/^### tuple ### allow udp 60000:61000 ::\/0 any ::\/0 in$/,+1d' /etc/ufw/user6.rules`)
-			if p := h.plan(g); summary(p) != "firewall_port.udp:create" {
-				t.Fatalf("a half deleted: %s", summary(p))
+			if p := h.plan(g); summary(p) != "firewall_port.udp:update" || !slices.Equal(fwDrift(p), []string{"firewall_port.udp live"}) {
+				t.Fatalf("a half deleted: %s, drift %q", summary(p), fwDrift(p))
 			}
 			h.apply(g)
 			wantRules(h, before, added)
@@ -379,6 +379,47 @@ firewall "b" {}`, `firewall.a and firewall.b both manage firewall "firewall": ke
 				t.Fatalf("%s: got %q, want %q", tc.attrs, got, tc.want)
 			}
 		}
+	})
+}
+
+// TestFirewallPortReplaced: another port replaces an adopted rule, which
+// lifecycle's on_remove keeps or deletes.
+func TestFirewallPortReplaced(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		fwInstall(h)
+		before := fwRules(h)
+		rules := func(port string) []string {
+			if h.family == "debian" {
+				return ufwBoth(h, "tcp", port)
+			}
+			return []string{rich(port, "tcp", "")}
+		}
+		if h.family == "debian" {
+			h.fixture("ufw allow 8081/tcp >/dev/null", "ufw delete allow 8081/tcp >/dev/null 2>&1; true")
+		} else {
+			fwdChange(h, "--add-rich-rule='"+rules("8081")[0]+"'")
+			h.fixture("true", "firewall-cmd --remove-rich-rule='"+rules("8081")[0]+"' >/dev/null 2>&1; "+fwdCmd(h)+" --remove-rich-rule='"+rules("8081")[0]+"' >/dev/null 2>&1; true")
+		}
+		cfg := func(port, lifecycle string) *graph.Graph {
+			return h.graph("firewall_port \"p\" {\n  port = " + port + "\n" + lifecycle + "}\n")
+		}
+		const forget, del = "  lifecycle {\n    on_remove = \"forget\"\n  }\n", "  lifecycle {\n    on_remove = \"delete\"\n  }\n"
+		adopt := func() {
+			t.Helper()
+			if got := summary(h.apply(cfg("8081", ""))); got != "firewall_port.p:create(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+			h.undecided(cfg("8082", ""), "firewall_port.p")
+		}
+		adopt()
+		h.apply(cfg("8082", forget))
+		wantRules(h, before, slices.Concat(rules("8081"), rules("8082")))
+		h.apply(h.graph(removed("firewall_port.p", "delete")))
+		wantRules(h, before, rules("8081"))
+
+		adopt()
+		h.apply(cfg("8082", del))
+		wantRules(h, before, rules("8082"))
 	})
 }
 
@@ -449,9 +490,10 @@ func ufwTupleLines(h *host) []string {
 }
 
 // TestFirewallPortUfwReplacesARule: ufw rules for the ports before tend, of
-// another action, which ufw allow replaces, or with one half only. The
-// apply makes each port an allow, which is tend's: removal needs no
-// decision, deletes both halves and does not bring the old rule back.
+// another action, which ufw allow replaces. The apply makes each port an
+// allow, which is tend's: removal needs no decision, deletes both halves
+// and does not bring the old rule back. Where one half allowed already, the
+// rule is adopted and gets its other half, and removal needs a decision.
 func TestFirewallPortUfwReplacesARule(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		fwInstall(h)
@@ -463,7 +505,10 @@ func TestFirewallPortUfwReplacesARule(t *testing.T) {
 			{"25", "ufw limit log-all 25/tcp", "ufw delete limit log-all 25/tcp"},
 		}
 		v6 := ufwIPv6(h)
+		// The ports of which one half allows already.
+		var halves []string
 		if v6 {
+			halves = []string{"26", "27"}
 			fixtures = append(fixtures,
 				fixture{"26", "ufw allow proto tcp from 0.0.0.0/0 to any port 26 comment pre", "true"},
 				fixture{"27", "ufw deny proto tcp from 0.0.0.0/0 to any port 27 && ufw allow proto tcp from ::/0 to any port 27 comment v6",
@@ -474,7 +519,11 @@ func TestFirewallPortUfwReplacesARule(t *testing.T) {
 		for _, f := range fixtures {
 			h.fixture(f.cmd+" >/dev/null", f.undo+" >/dev/null 2>&1; ufw delete allow "+f.port+"/tcp >/dev/null 2>&1; true")
 			cfg += "\nfirewall_port \"p" + f.port + "\" {\n  port = " + f.port + "\n}\n"
-			want = append(want, "firewall_port.p"+f.port+":create")
+			action := "create"
+			if slices.Contains(halves, f.port) {
+				action = "create(adopt)"
+			}
+			want = append(want, "firewall_port.p"+f.port+":"+action)
 		}
 		if got := sortedSummary(h.apply(h.graph(cfg))); got != strings.Join(want, " ") {
 			t.Fatalf("got %s, want %s", got, strings.Join(want, " "))
@@ -497,7 +546,12 @@ func TestFirewallPortUfwReplacesARule(t *testing.T) {
 			t.Errorf("the IPv4 half of 26 lost its comment:\n%s", strings.Join(rules, "\n"))
 		}
 
-		h.apply(h.graph(""))
+		var decisions string
+		if v6 {
+			h.undecided(h.graph(""), "firewall_port.p27", "firewall_port.p26")
+			decisions = removed("firewall_port.p26", "delete") + removed("firewall_port.p27", "delete")
+		}
+		h.apply(h.graph(decisions))
 		wantRules(h, before, nil)
 	})
 }
@@ -856,7 +910,7 @@ firewall "fw" {
 		if h.family == "debian" {
 			changes = []change{
 				{"ufw delete allow 443/tcp", []string{"firewall_port.https gone"}},
-				{"ufw --force delete $(ufw status numbered | sed -n 's/^\\[ *\\([0-9]*\\)\\] 443\\/tcp (v6) .*/\\1/p')", []string{"firewall_port.https gone"}},
+				{"ufw --force delete $(ufw status numbered | sed -n 's/^\\[ *\\([0-9]*\\)\\] 443\\/tcp (v6) .*/\\1/p')", []string{"firewall_port.https live"}},
 				{"ufw disable", []string{"firewall.fw enabled", "firewall.fw running"}},
 				{"ufw default allow incoming", []string{"firewall.fw incoming"}},
 			}
@@ -978,7 +1032,7 @@ func TestFirewallKeepsSSHOpen(t *testing.T) {
 		}[h.family])
 		tool := map[string]string{"debian": "ufw", "rhel": "firewalld"}[h.family]
 		err := fwApplyErr(h, h.graph(`firewall "fw" {}`))
-		want := "sshd listens on port 22, which no firewall rule allows: turning on " + tool + " would refuse new ssh connections. Add a firewall_port for 22 to this firewall's depends_on"
+		want := "sshd listens on port 22, which no firewall rule allows, or one refuses first: turning on " + tool + " would refuse new ssh connections. Add a firewall_port for 22 to this firewall's depends_on"
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("got %v, want %q", err, want)
 		}
@@ -1022,6 +1076,94 @@ firewall "fw" {
 		if rules := fwRules(h); slices.Contains(rules, tuple("tcp", "22", "0.0.0.0/0")) || slices.Contains(rules, rich("22", "tcp", "")) {
 			t.Fatalf("the ssh rule is still there: %q", rules)
 		}
+	})
+}
+
+// TestFirewallRefusedSSHFirst: a rule made by hand refuses ssh and comes
+// before tend's, which then lets nobody in: the firewall is not turned on.
+func TestFirewallRefusedSSHFirst(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		fwInstall(h)
+		fwOff(h)
+		if slices.ContainsFunc(fwRules(h), func(r string) bool { return strings.Contains(r, "22") }) {
+			t.Skip("the host has a rule for 22")
+		}
+		if h.family == "debian" {
+			h.fixture("ufw deny 22 >/dev/null", "ufw delete deny 22 >/dev/null")
+		} else {
+			r := `'rule service name="ssh" reject'`
+			h.fixture("firewall-offline-cmd --add-rich-rule="+r+" >/dev/null", "firewall-offline-cmd --remove-rich-rule="+r+" >/dev/null")
+		}
+		err := fwApplyErr(h, h.graph(`
+firewall_port "ssh" {
+  port = 22
+}
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}`))
+		if err == nil || !strings.Contains(err.Error(), "or one refuses first") {
+			t.Fatalf("got %v", err)
+		}
+		fwWantOff(h)
+	})
+}
+
+// TestFirewalldSSHOnlySavedOrLive: firewalld runs with ssh let in by tend's
+// rule and by the ssh service, which is only saved, then only live. Neither
+// lets tend delete its rule: ssh would be shut out now, or by the next
+// reload. With the service live and nothing saved, a trigger does not
+// reload.
+func TestFirewalldSSHOnlySavedOrLive(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if h.family != "rhel" {
+			t.Skip("firewalld: ufw's saved rules are those in force")
+		}
+		fwInstall(h)
+		fwOff(h)
+		if h.root("firewall-offline-cmd --query-service=ssh").Run() == nil {
+			h.fixture("firewall-offline-cmd --remove-service=ssh >/dev/null", "firewall-offline-cmd --add-service=ssh >/dev/null")
+		}
+		r := "'" + rich("22", "tcp", "") + "'"
+		h.fixture("true", "rm -f /etc/tend-fw-trigger; firewall-offline-cmd --remove-rich-rule="+r+" >/dev/null 2>&1; true")
+		cfg := func(content, ssh string) *graph.Graph {
+			return h.graph(ssh + `
+file "rules" {
+  path    = "/etc/tend-fw-trigger"
+  content = "` + content + `"
+}
+firewall "fw" {
+  triggers = [file.rules]
+}`)
+		}
+		// Applied first, so the firewall finds it.
+		ssh, _ := fwSSH(nil)
+		h.apply(h.graph(ssh))
+		h.apply(cfg("one", ssh))
+		fwWantOn(h)
+
+		keeps := func(when string) {
+			t.Helper()
+			if err := fwApplyErr(h, cfg("one", "")); err == nil || !strings.Contains(err.Error(), "deleting 22/tcp would make firewalld refuse new ssh connections") {
+				t.Fatalf("%s: got %v", when, err)
+			}
+			h.sh("firewall-cmd --query-rich-rule=" + r + " && firewall-cmd --permanent --query-rich-rule=" + r)
+		}
+		h.fixture("firewall-cmd --permanent --add-service=ssh >/dev/null", "firewall-offline-cmd --remove-service=ssh >/dev/null 2>&1; true")
+		keeps("the service only saved")
+		h.sh("firewall-cmd --permanent --remove-service=ssh >/dev/null && firewall-cmd --add-service=ssh >/dev/null")
+		keeps("the service only live")
+
+		h.apply(cfg("one", removed("firewall_port.ssh", "forget")))
+		h.sh("firewall-cmd --permanent --remove-rich-rule=" + r + " >/dev/null")
+		if err := fwApplyErr(h, cfg("two", "")); err == nil || !strings.Contains(err.Error(), "reloading firewalld would refuse new ssh connections: no saved rule allows port 22") {
+			t.Fatalf("trigger: got %v", err)
+		}
+		h.sh("firewall-cmd --query-service=ssh")
+
+		// Saved too, the rule in force can go: the reload keeps ssh open.
+		h.sh("firewall-cmd --permanent --add-service=ssh >/dev/null")
+		h.apply(cfg("three", ""))
+		h.sh("firewall-cmd --query-service=ssh && ! firewall-cmd --query-rich-rule=" + r)
 	})
 }
 

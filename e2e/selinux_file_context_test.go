@@ -258,6 +258,32 @@ func TestSELinuxFileContextAdopted(t *testing.T) {
 			t.Fatalf("mapping after removal: %q", got)
 		}
 		fcLabels(h, "var_t", paths...)
+
+		// Another expression for the same paths replaces an adopted mapping:
+		// deleting the old one leaves the labels of the new one, and a
+		// mapping of the path for directories only, which is not tend's.
+		const other = "/srv/tend-fc(/a)?"
+		h.sh("semanage fcontext -a -t public_content_t '" + spec + "'")
+		h.fixture("semanage fcontext -a -f d -t etc_t '"+spec+"'", "semanage fcontext -d -f d '"+spec+"'; semanage fcontext -d '"+other+"' 2>/dev/null || true")
+		h.apply(fcConfig(h, "/srv/tend-fc(/.*)?", "httpd_sys_content_t"))
+		h.undecided(fcConfig(h, other, "httpd_sys_content_t"), "selinux_file_context.fc")
+		if got := summary(h.apply(h.graph(`
+selinux_file_context "fc" {
+  path = "` + other + `"
+  type = "httpd_sys_content_t"
+  lifecycle {
+    on_remove = "delete"
+  }
+}`))); got != "selinux_file_context.fc:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := fcMapping(h, spec, false); got != "" {
+			t.Fatalf("the replaced mapping: %q", got)
+		}
+		if got := h.sh("semanage fcontext -lCn"); !strings.Contains(got, "directory") {
+			t.Fatalf("the mapping for directories is gone:\n%s", got)
+		}
+		fcLabels(h, "httpd_sys_content_t", paths...)
 	})
 }
 

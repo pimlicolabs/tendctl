@@ -31,7 +31,7 @@ type firewallImpl struct{}
 
 // Firewall turns the host firewall on.
 var Firewall = resource.Define[FirewallSpec, firewallObserved, struct{}]("firewall",
-	"The host firewall, on now and at boot: ufw on the Debian family, firewalld on the RHEL family, installed first (an apt_package or dnf_package in depends_on). Incoming connections no rule allows are refused: ufw's incoming policy, or the target of firewalld's default zone, is kept at deny; outgoing traffic and other settings are left alone. tend will not turn it on while no rule lets new connections reach a port sshd listens on: put the firewall_port for ssh in depends_on. A change in triggers reloads the saved rules. Removing it leaves the firewall on, still refusing them.",
+	"The host firewall, on now and at boot: ufw on the Debian family, firewalld on the RHEL family, installed first (an apt_package or dnf_package in depends_on). Incoming connections no rule allows are refused: ufw's incoming policy, or the target of firewalld's default zone, is kept at deny; outgoing traffic and other settings are left alone. tend will not turn it on while no rule lets new connections reach a port sshd listens on: put the firewall_port for ssh in depends_on. A change in triggers reloads the saved rules; that fails while only a rule that is not saved lets ssh in. Removing it leaves the firewall on, still refusing them.",
 	false, firewallImpl{})
 
 // ID: one firewall per host.
@@ -97,10 +97,14 @@ func convergeFirewall(c *resource.Ctx) error {
 	return tool.turnOn(c, st)
 }
 
-// Trigger reloads the saved rules into a running firewall.
+// Trigger reloads the saved rules into a running firewall, unless that
+// would shut ssh out.
 func (firewallImpl) Trigger(c *resource.Ctx, _ *FirewallSpec) error {
 	tool, err := needFirewall()
 	if err != nil {
+		return err
+	}
+	if err := reloadGuard(c, tool); err != nil {
 		return err
 	}
 	return tool.reload(c)
@@ -233,8 +237,9 @@ func portCovers(p string, n int) bool {
 
 // portObserved is a firewall_port's rule as the firewall holds it.
 type portObserved struct {
-	// Live is false while firewalld runs without the saved rule (removed
-	// without --permanent). Always true for ufw and a stopped firewalld.
+	// Live is false while only a part of the rule is there: firewalld runs
+	// without the saved rule (removed without --permanent), or ufw has only
+	// its IPv4 or IPv6 half. Always true for a stopped firewalld.
 	Live bool `json:"live"`
 }
 
@@ -242,7 +247,7 @@ type firewallPortImpl struct{}
 
 // FirewallPort allows an incoming port through the host firewall.
 var FirewallPort = resource.Define[FirewallPortSpec, portObserved, struct{}]("firewall_port",
-	"An incoming TCP or UDP port, or range, the host firewall allows, saved so it survives a reboot and live while the firewall runs: a ufw rule on the Debian family, a rich rule in firewalld's default zone on the RHEL family, whether or not a firewall resource turns it on. Without a source it covers IPv4 and IPv6; with one, that address's family. Other rules are left alone, except a ufw deny, reject or limit rule for the same port and source, which ufw replaces with this one. Removing it deletes the rule, saved and live; that fails for the last rule letting new ssh connections in while the firewall is on: turn the firewall off first, or keep the rule with on_remove = \"forget\".",
+	"An incoming TCP or UDP port, or range, the host firewall allows, saved so it survives a reboot and live while the firewall runs: a ufw rule on the Debian family, a rich rule in firewalld's default zone on the RHEL family, whether or not a firewall resource turns it on. Without a source it covers IPv4 and IPv6; with one, that address's family. Other rules are left alone, except a ufw deny, reject or limit rule for the same port and source, which ufw replaces with this one. Removing it deletes the rule, saved and live; that fails for the last rule letting new ssh connections in while the firewall is on and denies the rest: turn the firewall off first, or keep the rule with on_remove = \"forget\".",
 	false, firewallPortImpl{})
 
 // ID is "<port>/<protocol>", and " from <source>" with a source.
@@ -254,8 +259,9 @@ func (firewallPortImpl) ID(s *FirewallPortSpec) string {
 	return id
 }
 
-// Read: the rule exists once it is saved; it is absent while the tool is
-// not installed, as the same apply may install it.
+// Read: the rule exists once it is saved, on ufw also when only one of its
+// halves is; it is absent while the tool is not installed, as the same
+// apply may install it.
 func (firewallPortImpl) Read(c *resource.Ctx, s *FirewallPortSpec) (portObserved, bool, error) {
 	tool, err := hostFirewall()
 	if err != nil {
@@ -272,7 +278,7 @@ func (firewallPortImpl) Desired(*resource.Ctx, *FirewallPortSpec) (portObserved,
 	return portObserved{Live: true}, nil
 }
 
-// Create adds the rule; one saved already is only made live.
+// Create adds the rule; one saved already is only made live, in full.
 func (impl firewallPortImpl) Create(c *resource.Ctx, s *FirewallPortSpec, existing *portObserved) (struct{}, error) {
 	var none struct{}
 	if existing != nil {
@@ -285,7 +291,7 @@ func (impl firewallPortImpl) Create(c *resource.Ctx, s *FirewallPortSpec, existi
 	return none, tool.addPort(c, s.rule())
 }
 
-// Update makes the saved rule live again.
+// Update makes the saved rule live again, in full.
 func (firewallPortImpl) Update(c *resource.Ctx, s *FirewallPortSpec, current portObserved, _ struct{}) error {
 	tool, err := needFirewall()
 	if err != nil || current.Live {
@@ -358,20 +364,18 @@ type firewallTool interface {
 	// reload loads the saved rules into a running firewall.
 	reload(c *resource.Ctx) error
 
-	// readPort reports whether the rule is saved, and live.
+	// readPort reports whether the rule is saved, and live in full.
 	readPort(c *resource.Ctx, r portRule) (saved, live bool, err error)
 	// addPort saves the rule and makes it live.
 	addPort(c *resource.Ctx, r portRule) error
-	// addLive makes a saved rule live.
+	// addLive makes a saved rule live in full.
 	addLive(c *resource.Ctx, r portRule) error
 	// deletePort deletes the rule, saved and live; one that is gone already
 	// is no error.
 	deletePort(c *resource.Ctx, r portRule) error
-	// sshBlocked returns the first of ports that the saved rules would not
-	// let new IPv4 TCP connections reach once incoming connections are
-	// denied, 0 when none: the rules as they are, or, with del, as
-	// deletePort leaves them.
-	sshBlocked(c *resource.Ctx, ports []int, del *portRule) (int, error)
+	// ruleSets reads what the firewall lets in, for the ssh guards: by its
+	// saved rules, and by those in force where they can differ (live).
+	ruleSets(c *resource.Ctx) (saved ruleSet, live *ruleSet, err error)
 }
 
 // hostFirewall is the firewall tool of the host's family.

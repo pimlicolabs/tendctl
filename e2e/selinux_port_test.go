@@ -308,6 +308,34 @@ func TestSELinuxPortAdopted(t *testing.T) {
 		}
 		h.apply(h.graph(removed("selinux_port.p", "delete")))
 		spCheck(h, "tcp", "18450", "")
+
+		// Replaced by a range around it: forgotten, it is in the way, and
+		// stays; deleted, it goes first.
+		h.sh("semanage port -a -t tend_test_port_t -p tcp 18450")
+		h.fixture("true", "semanage port -d -p tcp 18450-18455 2>/dev/null || true")
+		h.apply(spConfig(h, "18450", "tcp", "tend_test_port_t"))
+		h.undecided(spConfig(h, "18450-18455", "tcp", "tend_test_port_t"), "selinux_port.p")
+		wider := func(onRemove string) *graph.Graph {
+			return h.graph(`
+selinux_port "p" {
+  port = "18450-18455"
+  type = "tend_test_port_t"
+  lifecycle {
+    on_remove = "` + onRemove + `"
+  }
+}`)
+		}
+		g := wider("forget")
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), "local port records cannot overlap: remove the other one first") {
+			t.Fatalf("forgotten: %v", err)
+		}
+		spCheck(h, "tcp", "18450", "tend_test_port_t", "tend_test_port_t")
+		h.apply(spConfig(h, "18450", "tcp", "tend_test_port_t"))
+		if got := summary(h.apply(wider("delete"))); got != "selinux_port.p:replace" {
+			t.Fatalf("got %s", got)
+		}
+		spCheck(h, "tcp", "18450", "")
+		spCheck(h, "tcp", "18450-18455", "tend_test_port_t", "tend_test_port_t")
 	})
 }
 

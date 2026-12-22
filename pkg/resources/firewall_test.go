@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 func TestFirewallPortNormalize(t *testing.T) {
@@ -390,56 +392,94 @@ func TestUfwCommands(t *testing.T) {
 	}
 }
 
-func TestUfwSSHBlocked(t *testing.T) {
-	tuples := func(lines ...string) []ufwTuple {
-		return parseUfwTuples("### tuple ### " + strings.Join(lines, "\n### tuple ### "))
-	}
+// The saved rule: a half that allows is enough, and the rule is live in
+// full with every half it needs.
+func TestUfwSaved(t *testing.T) {
+	const (
+		allow4 = "allow tcp 23 0.0.0.0/0 any 0.0.0.0/0 in comment=707265"
+		allow6 = "allow_log tcp 23 ::/0 any ::/0 in"
+		deny4  = "deny tcp 23 0.0.0.0/0 any 0.0.0.0/0 in"
+	)
+	r23, smtp6 := ufwRule(t, "23", "tcp", ""), ufwRule(t, "25", "tcp", "2001:db8::/32")
+	h := func(line string, v6, kept bool) ufwHalf { return ufwHalfOf(t, line, v6, kept) }
 	for _, tc := range []struct {
-		name   string
-		tuples []ufwTuple
-		ports  []int
-		want   int
+		name        string
+		r           portRule
+		halves      []ufwHalf
+		saved, live bool
 	}{
-		{"none", nil, []int{22}, 22},
-		{"exact", tuples("allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"), []int{22}, 0},
-		{"the second port", tuples("allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"), []int{22, 2222}, 2222},
-		{"from a network", tuples("allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"), []int{22}, 0},
-		{"to an address", tuples("allow tcp 22 192.0.2.1 any 0.0.0.0/0 in"), []int{22}, 0},
-		{"on an interface", tuples("allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in_eth0"), []int{22}, 0},
-		{"limit", tuples("limit tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"), []int{22}, 0},
-		{"limit logged", tuples("limit_log tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"), []int{22}, 0},
-		{"app", tuples("allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH - in"), []int{22}, 0},
-		{"any protocol", tuples("allow any 22 0.0.0.0/0 any 0.0.0.0/0 in"), []int{22}, 0},
-		{"any port", tuples("allow tcp any 0.0.0.0/0 any 0.0.0.0/0 in"), []int{2222}, 0},
-		{"a list", tuples("allow tcp 80,2200:2300 0.0.0.0/0 any 0.0.0.0/0 in"), []int{2222}, 0},
-		{"a range", tuples("allow tcp 20:30 0.0.0.0/0 any 0.0.0.0/0 in"), []int{22}, 0},
-		{"udp", tuples("allow udp 22 0.0.0.0/0 any 0.0.0.0/0 in"), []int{22}, 22},
-		{"deny", tuples("deny tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"), []int{22}, 22},
-		{"out", tuples("allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 out"), []int{22}, 22},
-		{"route", tuples("route:allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"), []int{22}, 22},
+		{"none", r23, []ufwHalf{h("", false, true), h("", true, true)}, false, false},
+		{"both", r23, []ufwHalf{h(allow4, false, true), h(allow6, true, true)}, true, true},
+		{"the IPv4 half only", r23, []ufwHalf{h(allow4, false, true), h("", true, true)}, true, false},
+		{"an IPv4 deny, an IPv6 allow", r23, []ufwHalf{h(deny4, false, true), h(allow6, true, true)}, true, false},
+		{"a deny", r23, []ufwHalf{h(deny4, false, true), h("", true, true)}, false, false},
+		{"the IPv4 half, ufw keeps no IPv6", r23, []ufwHalf{h(allow4, false, true), h("", true, false)}, true, true},
+		{"only a dormant IPv6 half", r23, []ufwHalf{h("", false, true), h(allow6, true, false)}, false, false},
+		{"an IPv6 source, dormant", smtp6, []ufwHalf{h("allow tcp 25 ::/0 any 2001:db8::/32 in", true, false)}, true, true},
 	} {
-		if got := ufwSSHBlocked(tc.tuples, tc.ports); got != tc.want {
-			t.Errorf("%s: blocked %d, want %d", tc.name, got, tc.want)
+		if saved, live := ufwSaved(tc.r, tc.halves); saved != tc.saved || live != tc.live {
+			t.Errorf("%s: saved %v, live %v; want %v, %v", tc.name, saved, live, tc.saved, tc.live)
 		}
 	}
+}
 
-	// The tuples a removal leaves, for the delete guard.
+func TestUfwLets(t *testing.T) {
+	const (
+		allow  = "allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"
+		allow6 = "allow tcp 22 ::/0 any ::/0 in"
+	)
 	ssh := ufwRule(t, "22", "tcp", "")
-	const allow = "allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"
 	for _, tc := range []struct {
-		name   string
-		tuples []ufwTuple
-		want   int
+		name    string
+		lines   []string
+		n       int
+		without *portRule
+		want    bool
 	}{
-		{"the only one", tuples(allow), 22},
-		{"with a comment", tuples(allow + " comment=707265"), 22},
-		{"logged by hand", tuples("allow_log tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"), 22},
-		{"another stays", tuples(allow, "allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"), 0},
-		{"a limit made by hand since stays", tuples("limit tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"), 0},
-		{"gone already", tuples("allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in"), 22},
+		{"none", nil, 22, nil, false},
+		{"exact", []string{allow}, 22, nil, true},
+		{"another port", []string{allow}, 2222, nil, false},
+		{"from a network", []string{"allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"}, 22, nil, true},
+		{"to an address", []string{"allow tcp 22 192.0.2.1 any 0.0.0.0/0 in"}, 22, nil, true},
+		{"from a port", []string{"allow tcp any 0.0.0.0/0 22 0.0.0.0/0 in"}, 22, nil, false},
+		{"on an interface", []string{"allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in_eth0"}, 22, nil, true},
+		{"limit", []string{"limit tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, nil, true},
+		{"limit logged", []string{"limit_log tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, nil, true},
+		{"app", []string{"allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH - in"}, 22, nil, true},
+		{"any protocol", []string{"allow any 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, nil, true},
+		{"any port", []string{"allow tcp any 0.0.0.0/0 any 0.0.0.0/0 in"}, 2222, nil, true},
+		{"a list", []string{"allow tcp 80,2200:2300 0.0.0.0/0 any 0.0.0.0/0 in"}, 2222, nil, true},
+		{"a range", []string{"allow tcp 20:30 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, nil, true},
+		{"udp", []string{"allow udp 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, nil, false},
+		{"deny", []string{"deny tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, nil, false},
+		{"out", []string{"allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 out"}, 22, nil, false},
+		{"route", []string{"route:allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, nil, false},
+
+		// ufw applies the first rule that matches.
+		{"ufw deny 22 before", []string{"deny any 22 0.0.0.0/0 any 0.0.0.0/0 in", allow}, 22, nil, false},
+		{"a logged reject before", []string{"reject_log tcp 1:1000 0.0.0.0/0 any 0.0.0.0/0 in", allow}, 22, nil, false},
+		{"a deny after", []string{allow, "deny any 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, nil, true},
+		{"a network denied before", []string{"deny tcp 22 0.0.0.0/0 any 203.0.113.0/24 in", allow}, 22, nil, true},
+		{"an interface denied before", []string{"deny tcp 22 0.0.0.0/0 any 0.0.0.0/0 in_eth1", allow}, 22, nil, true},
+		{"another port denied before", []string{"deny any 23 0.0.0.0/0 any 0.0.0.0/0 in", allow}, 22, nil, true},
+		{"IPv6 denied before", []string{"deny any 22 ::/0 any ::/0 in", allow6}, 22, nil, false},
+
+		// What a removal leaves.
+		{"the only one", []string{allow}, 22, &ssh, false},
+		{"with a comment", []string{allow + " comment=707265"}, 22, &ssh, false},
+		{"logged by hand", []string{"allow_log tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, &ssh, false},
+		{"the IPv6 one", []string{allow6}, 22, &ssh, false},
+		{"another stays", []string{allow, "allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"}, 22, &ssh, true},
+		{"another stays, behind a deny", []string{allow, "deny any 22 0.0.0.0/0 any 0.0.0.0/0 in", "allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"}, 22, &ssh, false},
+		{"a limit made by hand since stays", []string{"limit tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, &ssh, true},
 	} {
-		if got := ufwSSHBlocked(ufwWithout(tc.tuples, ssh), []int{22}); got != tc.want {
-			t.Errorf("%s: blocked %d, want %d", tc.name, got, tc.want)
+		tuples := parseUfwTuples("### tuple ### " + strings.Join(tc.lines, "\n### tuple ### "))
+		if len(tuples) != len(tc.lines) {
+			t.Fatalf("%s: %d tuples", tc.name, len(tuples))
+		}
+		v6 := len(tc.lines) > 0 && strings.Contains(tc.lines[0], "::/0")
+		if got := ufwLets(tuples, tc.n, v6, tc.without); got != tc.want {
+			t.Errorf("%s: lets %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
@@ -467,7 +507,7 @@ func TestRichRule(t *testing.T) {
 	}
 }
 
-func TestFwdSSHBlocked(t *testing.T) {
+func TestFwdLets(t *testing.T) {
 	services := map[string][]string{"ssh": {"22/tcp"}, "mdns": {"5353/udp"}, "dhcpv6-client": {"546/udp"}, "alt": {"2222/udp", "2200-2300/tcp"}}
 	lookup := func(name string) ([]string, error) {
 		p, ok := services[name]
@@ -478,43 +518,54 @@ func TestFwdSSHBlocked(t *testing.T) {
 	}
 	ssh := ufwRule(t, "22", "tcp", "")
 	tendRule := richRule(ssh)
+	rich := func(rules ...string) fwdZoneRules { return fwdZoneRules{Rich: rules} }
 	for _, tc := range []struct {
-		name  string
-		zone  fwdZoneRules
-		ports []int
-		skip  *portRule
-		want  int
+		name    string
+		zone    fwdZoneRules
+		n       int
+		without *portRule
+		v4, v6  bool
 	}{
-		{"shipped public zone", fwdZoneRules{Services: []string{"ssh", "mdns", "dhcpv6-client"}}, []int{22}, nil, 0},
-		{"no ssh service", fwdZoneRules{Services: []string{"mdns", "dhcpv6-client"}}, []int{22}, nil, 22},
-		{"a service's range", fwdZoneRules{Services: []string{"alt"}}, []int{2222}, nil, 0},
-		{"a port element", fwdZoneRules{Ports: []string{"2222/tcp"}}, []int{22, 2222}, nil, 22},
-		{"a port range", fwdZoneRules{Ports: []string{"20-30/tcp"}}, []int{22}, nil, 0},
-		{"udp port", fwdZoneRules{Ports: []string{"22/udp"}}, []int{22}, nil, 22},
-		{"tend's rule", fwdZoneRules{Rich: []string{tendRule}}, []int{22}, nil, 0},
-		{"tend's rule, skipped", fwdZoneRules{Rich: []string{tendRule}}, []int{22}, &ssh, 22},
-		{"skipped, the service stays", fwdZoneRules{Services: []string{"ssh"}, Rich: []string{tendRule}}, []int{22}, &ssh, 0},
-		{"from a network", fwdZoneRules{Rich: []string{`rule family="ipv4" source address="10.0.0.0/8" port port="22" protocol="tcp" accept`}}, []int{22}, nil, 0},
-		{"IPv6 only", fwdZoneRules{Rich: []string{`rule family="ipv6" source address="2001:db8::/32" port port="22" protocol="tcp" accept`}}, []int{22}, nil, 22},
-		{"a service rule", fwdZoneRules{Rich: []string{`rule service name="ssh" accept`}}, []int{22}, nil, 0},
-		{"limited and logged", fwdZoneRules{Rich: []string{`rule service name="ssh" log prefix="ssh" level="info" accept limit value="10/m"`}}, []int{22}, nil, 0},
-		{"a protocol rule", fwdZoneRules{Rich: []string{`rule protocol value="tcp" accept`}}, []int{2222}, nil, 0},
-		{"rejected", fwdZoneRules{Rich: []string{`rule port port="22" protocol="tcp" reject`}}, []int{22}, nil, 22},
-		{"a destination", fwdZoneRules{Rich: []string{`rule family="ipv4" destination address="192.0.2.1" port port="22" protocol="tcp" accept`}}, []int{22}, nil, 22},
-		{"inverted", fwdZoneRules{Rich: []string{`rule family="ipv4" source NOT address="10.0.0.0/8" port port="22" protocol="tcp" accept`}}, []int{22}, nil, 22},
-		{"a source port", fwdZoneRules{Rich: []string{`rule source-port port="22" protocol="tcp" accept`}}, []int{22}, nil, 22},
-		{"a forward port", fwdZoneRules{Rich: []string{`rule family="ipv4" forward-port port="22" protocol="tcp" to-port="2222"`}}, []int{22}, nil, 22},
+		{"shipped public zone", fwdZoneRules{Services: []string{"ssh", "mdns", "dhcpv6-client"}}, 22, nil, true, true},
+		{"no ssh service", fwdZoneRules{Services: []string{"mdns", "dhcpv6-client"}}, 22, nil, false, false},
+		{"a service's range", fwdZoneRules{Services: []string{"alt"}}, 2222, nil, true, true},
+		{"another port", fwdZoneRules{Ports: []string{"2222/tcp"}}, 22, nil, false, false},
+		{"a port range", fwdZoneRules{Ports: []string{"20-30/tcp"}}, 22, nil, true, true},
+		{"udp port", fwdZoneRules{Ports: []string{"22/udp"}}, 22, nil, false, false},
+		{"tend's rule", rich(tendRule), 22, nil, true, true},
+		{"tend's rule, left out", rich(tendRule), 22, &ssh, false, false},
+		{"left out, the service stays", fwdZoneRules{Services: []string{"ssh"}, Rich: []string{tendRule}}, 22, &ssh, true, true},
+		{"from a network", rich(`rule family="ipv4" source address="10.0.0.0/8" port port="22" protocol="tcp" accept`), 22, nil, true, false},
+		{"IPv6 only", rich(`rule family="ipv6" source address="2001:db8::/32" port port="22" protocol="tcp" accept`), 22, nil, false, true},
+		{"everything from a network", rich(`rule family="ipv4" source address="10.0.0.0/8" accept`), 22, nil, true, false},
+		{"a service rule", rich(`rule service name="ssh" accept`), 22, nil, true, true},
+		{"limited and logged", rich(`rule service name="ssh" log prefix="ssh" level="info" accept limit value="10/m"`), 22, nil, true, true},
+		{"only logged", rich(`rule service name="ssh" log prefix="ssh" level="info"`), 22, nil, false, false},
+		{"a protocol rule", rich(`rule protocol value="tcp" accept`), 2222, nil, true, true},
+		{"rejected", rich(`rule port port="22" protocol="tcp" reject`), 22, nil, false, false},
+		{"a destination", rich(`rule family="ipv4" destination address="192.0.2.1" port port="22" protocol="tcp" accept`), 22, nil, false, false},
+		{"inverted", rich(`rule family="ipv4" source NOT address="10.0.0.0/8" port port="22" protocol="tcp" accept`), 22, nil, false, false},
+		{"a source port", rich(`rule source-port port="22" protocol="tcp" accept`), 22, nil, false, false},
+		{"a forward port", rich(`rule family="ipv4" forward-port port="22" protocol="tcp" to-port="2222"`), 22, nil, false, false},
+
+		// Rules that refuse come first, unless their priority is higher.
+		{"tend's rule and a reject", rich(tendRule, `rule port port="22" protocol="tcp" reject`), 22, nil, false, false},
+		{"the ssh service and a drop", fwdZoneRules{Services: []string{"ssh"}, Rich: []string{`rule family="ipv4" port port="20-30" protocol="tcp" drop`}}, 22, nil, false, true},
+		{"another port rejected", rich(tendRule, `rule port port="23" protocol="tcp" reject`), 22, nil, true, true},
+		{"a network rejected", rich(tendRule, `rule family="ipv4" source address="203.0.113.0/24" service name="ssh" reject`), 22, nil, true, true},
+		{"the rest dropped", rich(tendRule, `rule priority="32767" drop`), 22, nil, true, true},
+		{"the rest dropped, the service", fwdZoneRules{Services: []string{"ssh"}, Rich: []string{`rule priority="32767" drop`}}, 22, nil, true, true},
+		{"everything dropped", fwdZoneRules{Services: []string{"ssh"}, Rich: []string{`rule priority="-1" drop`, tendRule}}, 22, nil, false, false},
+		{"accepted before a reject", rich(`rule priority="-5" service name="ssh" accept`, `rule service name="ssh" reject`), 22, nil, true, true},
 	} {
-		var skip []string
-		if tc.skip != nil {
-			skip = richTokens(richRule(*tc.skip))
-		}
-		got, err := fwdSSHBlocked(tc.zone, tc.ports, skip, lookup)
-		if err != nil || got != tc.want {
-			t.Errorf("%s: blocked %d, %v; want %d", tc.name, got, err, tc.want)
+		for v6, want := range map[bool]bool{false: tc.v4, true: tc.v6} {
+			got, err := tc.zone.lets(tc.n, v6, tc.without, lookup)
+			if err != nil || got != want {
+				t.Errorf("%s: IPv6 %v: lets %v, %v; want %v", tc.name, v6, got, err, want)
+			}
 		}
 	}
-	if _, err := fwdSSHBlocked(fwdZoneRules{Services: []string{"nosuch"}}, []int{22}, nil, lookup); err == nil {
+	if _, err := (fwdZoneRules{Services: []string{"nosuch"}}).lets(22, false, nil, lookup); err == nil {
 		t.Error("an unknown service: no error")
 	}
 }
@@ -550,11 +601,15 @@ func TestBusctlOutput(t *testing.T) {
 	if err != nil || !slices.Equal(list, []string{"22/tcp", "2200-2300/udp"}) {
 		t.Errorf("a(ss): %q, %v", list, err)
 	}
+	list, err = busctlList([]string{"aas", "2", "2", "22", "tcp", "2", "2200-2300", "udp"})
+	if err != nil || !slices.Equal(list, []string{"22/tcp", "2200-2300/udp"}) {
+		t.Errorf("aas: %q, %v", list, err)
+	}
 	list, err = busctlList([]string{"as", "2", "ssh", "mdns"})
 	if err != nil || !slices.Equal(list, []string{"ssh", "mdns"}) {
 		t.Errorf("as: %q, %v", list, err)
 	}
-	for _, bad := range [][]string{{"as", "2", "ssh"}, {"s", "x"}, {"as"}, {"as", "x"}} {
+	for _, bad := range [][]string{{"as", "2", "ssh"}, {"s", "x"}, {"as"}, {"as", "x"}, {"aas", "1", "3", "a", "b"}} {
 		if _, err := busctlList(bad); err == nil {
 			t.Errorf("%q: no error", bad)
 		}
@@ -587,7 +642,7 @@ func procHex(a netip.Addr) string {
 	return out
 }
 
-func TestSSHPorts(t *testing.T) {
+func TestSSHDPorts(t *testing.T) {
 	proc := t.TempDir()
 	write := func(name, content string) {
 		t.Helper()
@@ -615,7 +670,7 @@ func TestSSHPorts(t *testing.T) {
 	}
 	header := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
 
-	if ports, err := sshPorts(proc); err != nil || ports != nil {
+	if ports, err := sshdPorts(proc); err != nil || ports != nil {
 		t.Fatalf("an empty /proc: %v, %v", ports, err)
 	}
 	write("net/tcp", header+
@@ -643,14 +698,120 @@ func TestSSHPorts(t *testing.T) {
 	write("self/comm", "sshd\n")
 	write("400/comm", "sshd\n") // no fd directory: gone
 
-	ports, err := sshPorts(proc)
+	ports, err := sshdPorts(proc)
 	if err != nil || !slices.Equal(ports, []int{22, 2222}) {
 		t.Fatalf("ports %v, %v", ports, err)
 	}
 
-	// Only systemd holds the socket (ssh.socket, sshd not started): none.
+	// Only systemd holds the socket: not sshd's (socketPorts).
 	os.RemoveAll(filepath.Join(proc, "100"))
-	if ports, err := sshPorts(proc); err != nil || len(ports) != 0 {
+	if ports, err := sshdPorts(proc); err != nil || len(ports) != 0 {
 		t.Fatalf("ssh.socket only: %v, %v", ports, err)
+	}
+}
+
+func TestSocketPorts(t *testing.T) {
+	for _, tc := range []struct {
+		show string
+		want []int
+	}{
+		{"Listen=0.0.0.0:22 (Stream)\nListen=[::]:22 (Stream)\nActiveState=active\n\nActiveState=inactive\n", []int{22, 22}},
+		{"ActiveState=inactive\n\nListen=[::]:22 (Stream)\nActiveState=inactive\n", nil},
+		{"ActiveState=inactive\n\nListen=[::]:2222 (Stream)\nListen=127.0.0.1:23 (Stream)\nListen=/run/sshd (Stream)\nListen=[::]:24 (Datagram)\nActiveState=active\n", []int{2222}},
+		{"", nil},
+	} {
+		if got := socketPorts(tc.show); !slices.Equal(got, tc.want) {
+			t.Errorf("%q: %v, want %v", tc.show, got, tc.want)
+		}
+	}
+}
+
+// fakeFirewall is a firewall that is on, with these sets of rules: each
+// lists what lets ssh in, "4" or "6", by the rule it belongs to.
+type fakeFirewall struct {
+	firewallTool
+	saved, live map[string]string
+}
+
+func (fakeFirewall) name() string { return "firewalld" }
+func (fakeFirewall) state(*resource.Ctx) (fwState, error) {
+	return fwState{Running: true}, nil
+}
+func (f fakeFirewall) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
+	set := func(rules map[string]string) ruleSet {
+		_, accept := rules["accept"]
+		return ruleSet{accept: accept, lets: func(_ int, v6 bool, without *portRule) (bool, error) {
+			for name, families := range rules {
+				if (without == nil || name != "tend") && strings.Contains(families, map[bool]string{false: "4", true: "6"}[v6]) {
+					return true, nil
+				}
+			}
+			return false, nil
+		}}
+	}
+	if f.live == nil {
+		return set(f.saved), nil, nil
+	}
+	live := set(f.live)
+	return set(f.saved), &live, nil
+}
+
+func TestSSHGuards(t *testing.T) {
+	proc := t.TempDir()
+	for name, content := range map[string]string{
+		"net/tcp":  "   0: " + procHex(netip.MustParseAddr("0.0.0.0")) + ":0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 1001 1\n",
+		"100/comm": "sshd\n",
+	} {
+		if err := os.MkdirAll(filepath.Join(proc, filepath.Dir(name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proc, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(proc, "100/fd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("socket:[1001]", filepath.Join(proc, "100/fd/3")); err != nil {
+		t.Fatal(err)
+	}
+	oldProc, oldRun := procRoot, systemdRunDir
+	procRoot, systemdRunDir = proc, filepath.Join(proc, "none")
+	t.Cleanup(func() { procRoot, systemdRunDir = oldProc, oldRun })
+
+	type rules = map[string]string
+	both := rules{"tend": "46"}
+	for _, tc := range []struct {
+		name                       string
+		saved, live                rules
+		noTurnOn, noReload, noDrop bool
+	}{
+		{"the only rule", both, nil, false, false, true},
+		{"the only rule, live too", both, both, false, false, true},
+		{"another rule", rules{"tend": "46", "lan": "4"}, nil, false, false, false},
+		{"the other rule is not live", rules{"tend": "46", "ssh": "46"}, both, false, false, true},
+		{"the other rule is not saved", both, rules{"tend": "46", "ssh": "46"}, false, false, true},
+		{"only a live rule", rules{}, rules{"ssh": "46"}, true, true, false},
+		{"only a live rule beside a saved IPv6 one", rules{"lan": "6"}, rules{"ssh": "4"}, true, true, false},
+		{"deleted by hand already, ssh is shut", rules{}, rules{}, true, false, false},
+		{"the last IPv6 rule, no IPv4", rules{"tend": "6"}, nil, true, false, true},
+		{"an IPv6 rule beside an IPv4 one", rules{"tend": "6", "lan": "4"}, nil, false, false, false},
+		{"everything is let in", rules{"accept": "", "tend": "46"}, rules{"accept": "", "tend": "46"}, false, false, false},
+		{"let in until the next reload", both, rules{"accept": ""}, false, false, true},
+		{"everything is let in until the next reload", rules{}, rules{"accept": ""}, true, true, false},
+	} {
+		tool, c := fakeFirewall{saved: tc.saved, live: tc.live}, &resource.Ctx{Context: t.Context()}
+		if err := turnOnGuard(c, tool); (err != nil) != tc.noTurnOn {
+			t.Errorf("%s: turn on: %v", tc.name, err)
+		}
+		if err := reloadGuard(c, tool); (err != nil) != tc.noReload {
+			t.Errorf("%s: reload: %v", tc.name, err)
+		}
+		if err := deleteGuard(c, tool, ufwRule(t, "20-30", "tcp", ""), "20-30/tcp"); (err != nil) != tc.noDrop {
+			t.Errorf("%s: delete: %v", tc.name, err)
+		}
+		if err := deleteGuard(c, tool, ufwRule(t, "443", "tcp", ""), "443/tcp"); err != nil {
+			t.Errorf("%s: delete another port: %v", tc.name, err)
+		}
 	}
 }

@@ -19,30 +19,97 @@ import (
 // point it at a fake.
 var procRoot = "/proc"
 
+// ruleSet is what one set of the firewall's rules, the saved ones or those
+// in force, lets in.
+type ruleSet struct {
+	// accept: connections no rule names are let in.
+	accept bool
+	// lets reports whether a rule lets new TCP connections from somewhere
+	// reach port n, over IPv4 or IPv6, once the rest is denied; the rule
+	// without, if not nil, does not count.
+	lets func(n int, v6 bool, without *portRule) (bool, error)
+}
+
+// reach is whether new ssh connections get in, by address family.
+type reach struct{ v4, v6 bool }
+
+// reach reports how port n is reached while the set is in force.
+func (s ruleSet) reach(n int, without *portRule) (r reach, err error) {
+	if s.accept {
+		return reach{true, true}, nil
+	}
+	if r.v4, err = s.lets(n, false, without); err != nil {
+		return r, err
+	}
+	r.v6, err = s.lets(n, true, without)
+	return r, err
+}
+
+// shutBy reports whether a change to after shuts ssh out: IPv4 no longer
+// gets in, or IPv6, when IPv4 does not either.
+func (r reach) shutBy(after reach) bool {
+	return !after.v4 && (r.v4 || r.v6 && !after.v6)
+}
+
 // turnOnGuard fails when turning the firewall on, with incoming
 // connections denied, would refuse new ssh connections: sshd listens on a
-// port no saved rule allows.
+// port no saved rule allows over IPv4.
 func turnOnGuard(c *resource.Ctx, tool firewallTool) error {
-	ports, err := sshPorts(procRoot)
+	ports, err := sshPorts(c)
 	if err != nil || len(ports) == 0 {
 		return err
 	}
-	n, err := tool.sshBlocked(c, ports, nil)
-	if err != nil || n == 0 {
+	saved, _, err := tool.ruleSets(c)
+	if err != nil {
 		return err
 	}
-	return fmt.Errorf("sshd listens on port %d, which no firewall rule allows: turning on %s would refuse new ssh connections. Add a firewall_port for %d to this firewall's depends_on", n, tool.name(), n)
+	for _, n := range ports {
+		ok, err := saved.lets(n, false, nil)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("sshd listens on port %d, which no firewall rule allows, or one refuses first: turning on %s would refuse new ssh connections. Add a firewall_port for %d to this firewall's depends_on, or delete the rule that refuses it", n, tool.name(), n)
+		}
+	}
+	return nil
+}
+
+// reloadGuard fails when reloading the saved rules would refuse new ssh
+// connections that only the rules in force let in.
+func reloadGuard(c *resource.Ctx, tool firewallTool) error {
+	ports, err := sshPorts(c)
+	if err != nil || len(ports) == 0 {
+		return err
+	}
+	saved, live, err := tool.ruleSets(c)
+	if err != nil || live == nil {
+		return err
+	}
+	for _, n := range ports {
+		now, err := live.reach(n, nil)
+		if err != nil {
+			return err
+		}
+		after, err := saved.reach(n, nil)
+		if err != nil {
+			return err
+		}
+		if now.shutBy(after) {
+			return fmt.Errorf("reloading %s would refuse new ssh connections: no saved rule allows port %d, where sshd listens. Add a firewall_port for %d to this firewall's depends_on", tool.name(), n, n)
+		}
+	}
+	return nil
 }
 
 // deleteGuard fails when a firewall_port's removal would refuse new ssh
-// connections: its rule covers a port sshd listens on, the firewall is on
-// (now or at boot) with incoming connections denied, and no other saved
-// rule allows the port.
+// connections: the firewall is on, now or at boot, and its rule is the last
+// one, saved or in force, that lets them reach a port sshd listens on.
 func deleteGuard(c *resource.Ctx, tool firewallTool, r portRule, id string) error {
-	if r.Proto != "tcp" || !r.v4() {
+	if r.Proto != "tcp" {
 		return nil
 	}
-	ports, err := sshPorts(procRoot)
+	ports, err := sshPorts(c)
 	if err != nil {
 		return err
 	}
@@ -51,24 +118,80 @@ func deleteGuard(c *resource.Ctx, tool firewallTool, r portRule, id string) erro
 		return nil
 	}
 	st, err := tool.state(c)
+	if err != nil || !st.Running && !st.Enabled {
+		return err
+	}
+	saved, live, err := tool.ruleSets(c)
 	if err != nil {
 		return err
 	}
-	if !st.Running && !st.Enabled || incomingOf(st.Incoming) == "allow" {
-		return nil
+	sets := []ruleSet{saved}
+	if live != nil {
+		sets = append(sets, *live)
 	}
-	n, err := tool.sshBlocked(c, ports, &r)
-	if err != nil || n == 0 {
-		return err
+	for _, set := range sets {
+		for _, n := range ports {
+			now, err := set.reach(n, nil)
+			if err != nil {
+				return err
+			}
+			after, err := set.reach(n, &r)
+			if err != nil {
+				return err
+			}
+			if now.shutBy(after) {
+				return fmt.Errorf("deleting %s would make %s refuse new ssh connections: no other rule allows port %d, where sshd listens. Turn %s off first, or keep the rule with on_remove = \"forget\"", id, tool.name(), n, tool.name())
+			}
+		}
 	}
-	return fmt.Errorf("deleting %s would make %s refuse new ssh connections: no other rule allows port %d, where sshd listens. Turn %s off first, or keep the rule with on_remove = \"forget\"", id, tool.name(), n, tool.name())
+	return nil
 }
 
-// sshPorts lists the TCP ports sshd listens on, other than on loopback
+// sshPorts lists the TCP ports ssh is served on, other than on loopback
+// addresses: those sshd listens on, and those systemd does for it.
+func sshPorts(c *resource.Ctx) ([]int, error) {
+	ports, err := sshdPorts(procRoot)
+	if err != nil || !systemdBooted() {
+		return ports, err
+	}
+	out, err := c.Exec("systemctl", "show", "--property=ActiveState,Listen", "ssh.socket", "sshd.socket")
+	if err != nil {
+		return nil, err
+	}
+	ports = append(ports, socketPorts(out)...)
+	slices.Sort(ports)
+	return slices.Compact(ports), nil
+}
+
+// socketPorts reads the ports the active units listen on from systemctl
+// show of socket units: one block of properties for each, with a line
+// "Listen=[::]:22 (Stream)" for each address. Loopback ones are left out.
+func socketPorts(show string) []int {
+	var ports []int
+	for _, unit := range strings.Split(show, "\n\n") {
+		lines := strings.Split(unit, "\n")
+		if !slices.Contains(lines, "ActiveState=active") {
+			continue
+		}
+		for _, l := range lines {
+			addr, ok := strings.CutPrefix(l, "Listen=")
+			if !ok {
+				continue
+			}
+			addr, ok = strings.CutSuffix(addr, " (Stream)")
+			a, err := netip.ParseAddrPort(addr)
+			if ok && err == nil && !a.Addr().Unmap().IsLoopback() {
+				ports = append(ports, int(a.Port()))
+			}
+		}
+	}
+	return ports
+}
+
+// sshdPorts lists the TCP ports sshd listens on, other than on loopback
 // addresses, from proc's sockets: listening sockets in net/tcp and
-// net/tcp6 that a process named sshd holds. A socket systemd holds for
-// ssh.socket, before sshd runs, is not sshd's.
-func sshPorts(proc string) ([]int, error) {
+// net/tcp6 that a process named sshd holds.
+func sshdPorts(proc string) ([]int, error) {
 	listening := map[string]int{}
 	for _, name := range []string{"net/tcp", "net/tcp6"} {
 		b, err := os.ReadFile(filepath.Join(proc, name))
