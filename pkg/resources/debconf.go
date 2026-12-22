@@ -183,7 +183,7 @@ func observeQuestion(s *DebconfSpec, q debconfQuestion) (debconfObserved, error)
 // under to shows it: a password the config now declares shows only its
 // digest, also in the drift since the last apply, which is read under that
 // apply's spec. A digest cannot be shown in clear again.
-func (debconfImpl) Conceal(from, to *DebconfSpec, o debconfObserved) debconfObserved {
+func (debconfImpl) Conceal(_ *resource.Ctx, from, to *DebconfSpec, o debconfObserved) debconfObserved {
 	if to.Type == "password" && from.Type != "password" && o.Type != "password" {
 		o.Value = answerView(o.Value, "password")
 	}

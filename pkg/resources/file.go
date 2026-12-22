@@ -148,12 +148,12 @@ func (fileImpl) Create(c *resource.Ctx, s *FileSpec, _ *fileObserved) (struct{},
 	if err := refuseLockedDir(filepath.Dir(s.Path)); err != nil {
 		return none, err
 	}
-	return none, writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate)
+	return none, concealOutput(c, s.Path, writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate))
 }
 
 func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ struct{}) error {
 	if current.SHA256 != sha256Hex(s.bytes()) {
-		return writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate)
+		return concealOutput(c, s.Path, writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate))
 	}
 	return withAttributes(s.Path, s.Attributes, func() error { return applyMeta(s.Path, s.meta()) })
 }

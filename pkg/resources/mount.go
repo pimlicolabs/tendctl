@@ -187,6 +187,20 @@ func (s *MountSpec) mounted(c *resource.Ctx) (string, error) {
 	return "", nil
 }
 
+// Conceal shows the entries, and the source of another filesystem that is
+// mounted, which can be one of theirs, as digests when a resource hides
+// /etc/fstab, but for what the config itself says in clear.
+func (mountImpl) Conceal(c *resource.Ctx, _, to *MountSpec, o mountObserved) mountObserved {
+	if !hidden(c, fstabPath) {
+		return o
+	}
+	o.Fstab = concealLines(o.Fstab, to.line())
+	if o.Mounted != nil {
+		o.Mounted = &concealLines([]string{*o.Mounted}, to.Source, "")[0]
+	}
+	return o
+}
+
 func (mountImpl) Desired(c *resource.Ctx, s *MountSpec) (mountObserved, error) {
 	o := mountObserved{Fstab: []string{s.line()}}
 	if !s.FstabOnly {
@@ -379,7 +393,11 @@ func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string
 		return true, err
 	}
 	if why != "" {
-		c.Logf("dropping %s from %s applies at its next mount: a remount keeps it, and %s", fstabRedact(strings.Join(dropped, ",")), path, why)
+		shown := fstabRedact(strings.Join(dropped, ","))
+		if hidden(c, fstabPath) {
+			shown = textDigest(shown)
+		}
+		c.Logf("dropping %s from %s applies at its next mount: a remount keeps it, and %s", shown, path, why)
 	}
 	return false, nil
 }

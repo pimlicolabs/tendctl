@@ -380,6 +380,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			return nil, fmt.Errorf("%s: %w", addr, err)
 		}
 		base := Change{Address: addr, Type: it.res.Type, ID: it.id, Setting: it.setting}
+		shown := func(o map[string]any) map[string]any { return it.typ.Conceal(c, it.spec, it.spec, o) }
 		// Only what is there and found by its ID is adopted; an import, or
 		// tend's own mark on what a Matcher type manages, makes it owned.
 		adopts := it.exists && !it.setting && !it.typ.NeedsImport()
@@ -393,13 +394,13 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		case it.rec == nil:
 			ch := base
 			ch.Action, ch.Adopt, ch.Import = Create, it.ownership == state.Adopted, imports
-			ch.Diff = diff(it.live, it.desired, nil)
+			ch.Diff = diff(shown(it.live), shown(it.desired), nil)
 			it.change = &ch
 		case it.rec.ID != it.id:
 			ch := base
-			ch.Action, ch.OldID = Replace, it.rec.ID
+			ch.Action, ch.OldID = Replace, it.typ.ConcealID(c, it.rec)
 			ch.Adopt, ch.Import = it.ownership == state.Adopted, imports
-			ch.Diff = diff(it.live, it.desired, nil)
+			ch.Diff = diff(shown(it.live), shown(it.desired), nil)
 			it.change = &ch
 			// Old and new identities that can overlap on the host: the old
 			// record goes first, so the new resource takes the host as the
@@ -423,7 +424,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				p.Drift = append(p.Drift, Drift{Address: addr, ID: it.id, Gone: true})
 				ch := base
 				ch.Action = Create
-				ch.Diff = diff(nil, it.desired, nil)
+				ch.Diff = diff(nil, shown(it.desired), nil)
 				it.change, it.recreate = &ch, true
 				break
 			}
@@ -436,14 +437,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				// when absent is switched off. Create makes it exist.
 				ch := base
 				ch.Action = Update
-				ch.Diff = diff(nil, it.desired, nil)
+				ch.Diff = diff(nil, shown(it.desired), nil)
 				it.change, it.recreate = &ch, true
 				break
 			}
 			// An ignored attribute is still changed when the config changed
 			// it.
 			ignored := func(attr string) bool { return ignoredUnchanged(lc, attr, it.desired, it.rec.Observed) }
-			if d := diff(it.live, it.desired, ignored); len(d) > 0 {
+			if d := diff(shown(it.live), shown(it.desired), ignored); len(d) > 0 {
 				ch := base
 				ch.Action, ch.Diff = Update, d
 				it.change = &ch
@@ -487,6 +488,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	removal := func(rec *state.Record) (Change, error) {
 		ch := Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: Delete,
 			Ownership: rec.Ownership, Setting: e.isSetting(c, rec)}
+		if t, ok := e.Registry[rec.Type]; ok {
+			ch.ID = t.ConcealID(c, rec)
+		}
 		on := onRemove(rec)
 		switch {
 		case on == graph.OnRemoveForget:
@@ -902,8 +906,8 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 // the last apply and the resource as it is now, and whether it exists now.
 // Both are read under the spec of the last apply, so a spec that starts or
 // stops observing an attribute changes nothing on the host, and both are
-// shown as the new spec shows them (resource.Concealer), so a value the new
-// spec hides never appears. The new spec's reading is used when the stored
+// shown as the config lets a plan show them now (resource.Concealer), so a
+// value it hides never appears. The new spec's reading is used when the stored
 // spec does not decode, equals the new spec once normalized, or cannot be
 // read; and its values, when the resource is absent under the stored spec.
 // Drift is a report: an obsolete spec must never fail a plan.
@@ -914,13 +918,13 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 // the update of a purging directory or of a repository that owns what is in
 // it, not a change outside tend.
 func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[string]any) (was, now map[string]any, exists bool) {
-	was, now, exists = it.rec.Observed, it.live, it.exists
 	spec, specChanged := it.spec, false
 	if !bytes.Equal(it.rec.Spec, it.res.Spec) {
 		if old, err := it.typ.Decode(it.rec.Spec); err == nil && !reflect.DeepEqual(old, it.spec) {
 			spec, specChanged = old, true
 		}
 	}
+	was, now, exists = it.typ.Conceal(c, spec, it.spec, it.rec.Observed), it.typ.Conceal(c, it.spec, it.spec, it.live), it.exists
 	view := lastView(c, it.id, kept, declared)
 	if !specChanged && view == c {
 		return
@@ -929,13 +933,10 @@ func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[str
 	if err != nil {
 		return
 	}
-	if specChanged {
-		was, live = it.typ.Conceal(spec, it.spec, was), it.typ.Conceal(spec, it.spec, live)
-	}
 	if !ok {
 		return was, now, false
 	}
-	return was, live, true
+	return was, it.typ.Conceal(c, spec, it.spec, live), true
 }
 
 // lastView is c with the paths in kept under path managed again and the

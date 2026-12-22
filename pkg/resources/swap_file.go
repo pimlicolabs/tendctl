@@ -113,6 +113,15 @@ func (swapFileImpl) Read(c *resource.Ctx, s *SwapFileSpec) (swapObserved, bool, 
 	return o, s.Absent || o.Size != "", nil
 }
 
+// Conceal shows the entries as digests when a resource hides /etc/fstab, but
+// for the one the config itself says in clear.
+func (swapFileImpl) Conceal(c *resource.Ctx, _, to *SwapFileSpec, o swapObserved) swapObserved {
+	if hidden(c, fstabPath) {
+		o.Fstab = concealLines(o.Fstab, to.line())
+	}
+	return o
+}
+
 func (swapFileImpl) Desired(c *resource.Ctx, s *SwapFileSpec) (swapObserved, error) {
 	o := s.want()
 	o.Fstab = []string{}

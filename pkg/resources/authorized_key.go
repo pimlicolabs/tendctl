@@ -594,6 +594,18 @@ func (authorizedKeyImpl) Read(c *resource.Ctx, s *AuthorizedKeySpec) (authorized
 	return o, o.Lines > 0, nil
 }
 
+// Conceal shows the options and the comment as digests when a resource hides
+// the file, but for those the config itself says in clear.
+func (i authorizedKeyImpl) Conceal(c *resource.Ctx, _, to *AuthorizedKeySpec, o authorizedKeyObserved) authorizedKeyObserved {
+	files, _ := i.ManagedPaths(c, to) // an error fails the plan before this
+	if !slices.ContainsFunc(files, func(f string) bool { return hidden(c, f) }) {
+		return o
+	}
+	o.Options = concealLines(o.Options, to.Options...)
+	o.Comment = concealLines([]string{o.Comment}, to.comment, "")[0]
+	return o
+}
+
 func (authorizedKeyImpl) Desired(c *resource.Ctx, s *AuthorizedKeySpec) (authorizedKeyObserved, error) {
 	if s.Absent {
 		return authorizedKeyObserved{Options: []string{}}, nil

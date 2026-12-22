@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -626,6 +627,50 @@ func TestRemount(t *testing.T) {
 		if got := strings.Join(logged, "\n"); got != c.logged {
 			t.Errorf("%s: logged %q, want %q", c.name, got, c.logged)
 		}
+	}
+}
+
+// What a plan or a progress message says of a hidden /etc/fstab is digests,
+// but for what the config says itself.
+func TestFstabHidden(t *testing.T) {
+	digest := func(s string) string { return "sha256:" + sha256Hex([]byte(s)) }
+	hides := &resource.Ctx{Context: context.Background(), Secret: map[string]bool{fstabPath: true}}
+	const theirs, source = "//nas/k /mnt/x cifs username=k 0 0", "//nas/k"
+	m := &MountSpec{Path: "/mnt/x", Source: "tmpfs", FSType: "tmpfs", Options: []string{"noauto"}}
+	const own = "tmpfs /mnt/x tmpfs noauto 0 0"
+	str := func(s string) *string { return &s }
+	for _, tc := range []struct {
+		c       *resource.Ctx
+		o, want mountObserved
+	}{
+		{hides, mountObserved{[]string{theirs, own}, str(source)}, mountObserved{[]string{digest(theirs), own}, str(digest(source))}},
+		{hides, mountObserved{[]string{own}, str("tmpfs")}, mountObserved{[]string{own}, str("tmpfs")}},
+		{hides, mountObserved{[]string{}, str("")}, mountObserved{[]string{}, str("")}},
+		{hides, mountObserved{[]string{theirs}, nil}, mountObserved{[]string{digest(theirs)}, nil}},
+		{&resource.Ctx{}, mountObserved{[]string{theirs}, str(source)}, mountObserved{[]string{theirs}, str(source)}},
+	} {
+		if got := (mountImpl{}).Conceal(tc.c, m, m, tc.o); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("mount %+v shown as %+v, want %+v", tc.o, got, tc.want)
+		}
+	}
+
+	s := &SwapFileSpec{Path: "/s", Size: "1G"}
+	o := swapObserved{Size: "1G", Fstab: []string{"/s none swap k 0 0", s.line()}}
+	if got := (swapFileImpl{}).Conceal(hides, s, s, o); got.Size != "1G" || !slices.Equal(got.Fstab, []string{digest("/s none swap k 0 0"), s.line()}) {
+		t.Errorf("swap_file shown as %+v", got)
+	}
+	if got := (swapFileImpl{}).Conceal(&resource.Ctx{}, s, s, o); !reflect.DeepEqual(got, o) {
+		t.Errorf("swap_file, not hidden: %+v", got)
+	}
+
+	fakeMount(t)
+	var logged string
+	hides.Log = func(m string) { logged = m }
+	if _, err := remount(hides, "/mnt/x", &mountInfo{Point: "/mnt/x", FSType: "tmpfs"}, []string{"size=8m"}, []string{"noexec"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(logged, "dropping "+digest("size=8m")+" from /mnt/x ") {
+		t.Errorf("logged %q", logged)
 	}
 }
 

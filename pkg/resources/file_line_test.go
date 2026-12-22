@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func decodeFileLine(t *testing.T, raw string) (*FileLineSpec, error) {
@@ -183,15 +184,48 @@ func TestFileLineConceal(t *testing.T) {
 	plain, _ := decodeFileLine(t, `{"path":"/etc/x","line":"requirepass a","regexp":"^requirepass\\s"}`)
 	hidden, _ := decodeFileLine(t, `{"path":"/etc/x","line":"requirepass a","regexp":"^requirepass\\s","sensitive":true}`)
 	observed := map[string]any{"lines": []any{"requirepass a", "requirepass b"}}
-	got := FileLine.Conceal(plain, hidden, observed)
+	got := FileLine.Conceal(&resource.Ctx{}, plain, hidden, observed)
 	want := map[string]any{"lines": []any{"sha256:" + sha256Hex([]byte("requirepass a")), "sha256:" + sha256Hex([]byte("requirepass b"))}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("concealed %v", got)
 	}
 	// Already digests, or shown in clear by the new spec: unchanged.
 	for _, specs := range [][2]*FileLineSpec{{hidden, hidden}, {hidden, plain}, {plain, plain}} {
-		if got := FileLine.Conceal(specs[0], specs[1], want); !reflect.DeepEqual(got, want) {
+		if got := FileLine.Conceal(&resource.Ctx{}, specs[0], specs[1], want); !reflect.DeepEqual(got, want) {
 			t.Fatalf("from %v to %v: %v", specs[0].Sensitive, specs[1].Sensitive, got)
+		}
+	}
+
+	// Another resource hides the file: only the config's own line is shown.
+	c := &resource.Ctx{Secret: map[string]bool{"/etc/x": true}}
+	want = map[string]any{"lines": []any{"requirepass a", "sha256:" + sha256Hex([]byte("requirepass b"))}}
+	if got := FileLine.Conceal(c, plain, plain, observed); !reflect.DeepEqual(got, want) {
+		t.Fatalf("hidden by another: %v", got)
+	}
+	if got := FileLine.Conceal(c, hidden, hidden, want); !reflect.DeepEqual(got, want) {
+		t.Fatalf("digests changed: %v", got)
+	}
+}
+
+// The ID of a line found by its text shows its digest once the file is
+// hidden and the line leaves the config.
+func TestFileLineConcealID(t *testing.T) {
+	c := &resource.Ctx{Secret: map[string]bool{"/etc/x": true}}
+	rec := func(raw string) *state.Record {
+		s, err := decodeFileLine(t, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &state.Record{ID: FileLine.ID(s), Spec: json.RawMessage(raw)}
+	}
+	text := rec(`{"path":"/etc/x","line":"requirepass a"}`)
+	if got, want := FileLine.ConcealID(c, text), "/etc/x: sha256:"+sha256Hex([]byte("requirepass a")); got != want {
+		t.Errorf("hidden: %s, want %s", got, want)
+	}
+	re := rec(`{"path":"/etc/x","line":"requirepass a","regexp":"^requirepass"}`)
+	for ctx, r := range map[*resource.Ctx]*state.Record{{}: text, c: re} {
+		if got := FileLine.ConcealID(ctx, r); got != r.ID {
+			t.Errorf("%s shown as %s", r.ID, got)
 		}
 	}
 }

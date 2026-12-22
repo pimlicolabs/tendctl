@@ -1971,7 +1971,7 @@ func (l lineImpl) Delete(c *resource.Ctx, s *lineSpec, _ struct{}) error {
 // Setting: there is nothing to delete of what is kept off the host.
 func (l lineImpl) Setting(c *resource.Ctx, s *lineSpec) bool { return s.Absent }
 
-func (l lineImpl) Conceal(from, to *lineSpec, o lineObserved) lineObserved {
+func (l lineImpl) Conceal(c *resource.Ctx, from, to *lineSpec, o lineObserved) lineObserved {
 	if !from.Sensitive {
 		o.Value = to.shown(o.Value)
 	}

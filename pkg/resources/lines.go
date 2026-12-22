@@ -43,6 +43,21 @@ func lineEnding(line string) string {
 	return ""
 }
 
+// textDigest is how a plan shows a text it must hide.
+func textDigest(text string) string { return "sha256:" + sha256Hex([]byte(text)) }
+
+// concealLines is lines, of a file whose content is hidden, as a plan shows
+// them: the digest of each but those in clear, which the config itself says.
+func concealLines(lines []string, clear ...string) []string {
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		if out[i] = l; !slices.Contains(clear, l) {
+			out[i] = textDigest(l)
+		}
+	}
+	return out
+}
+
 // convergeLines makes content hold what r wants, and reports whether r
 // matched a line of it. With Want set,
 // the first matching line becomes Want, keeping its line ending, and the

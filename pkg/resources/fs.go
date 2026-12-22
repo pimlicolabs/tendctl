@@ -582,9 +582,32 @@ func runValidate(validate, tmp, path string) error {
 	}
 	cmd := strings.ReplaceAll(validate, "%s", "'"+strings.ReplaceAll(tmp, "'", `'\''`)+"'")
 	if out, err := exec.Command("sh", "-c", cmd).CombinedOutput(); err != nil {
-		return fmt.Errorf("validate %s: %w\n%s", path, err, strings.TrimSpace(string(out)))
+		return &validateError{path: path, output: strings.TrimSpace(string(out)), err: err}
 	}
 	return nil
+}
+
+// validateError is a validate command that rejected new content for path.
+type validateError struct {
+	path, output string
+	err          error
+}
+
+func (e *validateError) Error() string {
+	return fmt.Sprintf("validate %s: %v\n%s", e.path, e.err, e.output)
+}
+
+func (e *validateError) Unwrap() error { return e.err }
+
+// concealOutput is err, from a write of the file at path, without what a
+// validate command printed when a resource hides the file: checkers quote the
+// lines they reject.
+func concealOutput(c *resource.Ctx, path string, err error) error {
+	var rejected *validateError
+	if !errors.As(err, &rejected) || !hidden(c, path) {
+		return err
+	}
+	return &validateError{path: rejected.path, output: "what the command printed is not shown: it can quote the file, which a resource marks sensitive", err: rejected.err}
 }
 
 // openText opens the regular file at path for reading, following symlinks,

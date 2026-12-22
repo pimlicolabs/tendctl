@@ -555,6 +555,9 @@ file_line "port" {
   line   = "port ` + n + `"
 }`
 		}
+		// The line on the host is part of the hidden file, the new one the
+		// config's.
+		portDiff := regexp.MustCompile(`^\[\{lines \[sha256:[0-9a-f]{64}\] \[port 638[01]\]\}\]$`)
 		hidden := func(what string, p *engine.Plan) {
 			t.Helper()
 			raw, _ := json.Marshal(p)
@@ -562,7 +565,7 @@ file_line "port" {
 				t.Fatalf("%s: the plan shows the secret: %s", what, raw)
 			}
 			for _, c := range p.Changes {
-				if c.Address == "file_line.port" && (!c.Sensitive || fmt.Sprint(c.Diff) != "[{lines [port 6379] [port 6380]}]" && fmt.Sprint(c.Diff) != "[{lines [port 6380] [port 6381]}]") {
+				if c.Address == "file_line.port" && (!c.Sensitive || !portDiff.MatchString(fmt.Sprint(c.Diff))) {
 					t.Fatalf("%s: port: %+v", what, c)
 				}
 			}

@@ -265,15 +265,30 @@ type SecretKeeper[S any] interface {
 	SecretPaths(c *Ctx, s *S) []string
 }
 
-// Concealer is implemented by types whose spec decides whether Read shows an
-// observed value or only its digest, as file_line's sensitive does.
+// Concealer is implemented by types that observe values a plan may have to
+// hide: their own spec says so, as file_line's sensitive does, or they are
+// text of a file another resource hides (Ctx.Secret).
 //
-// Conceal returns o, observed under the spec from, as Read under the spec to
-// shows it. Drift since the last apply is read under that apply's spec; the
-// engine shows it through Conceal with the new spec, so turning sensitive on
-// never shows a value the last apply observed in clear.
+// Conceal returns o, observed under the spec from, as a plan may show it to
+// a person whose config has the spec to. Every observation passes through it
+// on its way into a plan, and only then: the engine compares and records what
+// Read returns, so a resource that starts or stops hiding the file changes
+// nothing. from differs from to in the drift since the last apply, which is
+// read under that apply's spec: turning sensitive on never shows a value the
+// last apply observed in clear.
 type Concealer[S, O any] interface {
-	Conceal(from, to *S, o O) O
+	Conceal(c *Ctx, from, to *S, o O) O
+}
+
+// IDConcealer is implemented by types whose ID can hold text of the file they
+// edit, such as a file_line found by its text.
+//
+// ConcealID is ID as a plan shows it for a resource that is replaced or leaves
+// the config: with a digest of that text when a resource hides the file
+// (Ctx.Secret). The ID of a resource in the config is shown as it is, since
+// its config says it in clear.
+type IDConcealer[S any] interface {
+	ConcealID(c *Ctx, s *S) string
 }
 
 // Preview is what a person reviews before a create or an update, beyond
@@ -332,8 +347,9 @@ type Type struct {
 	deleteBeforeReplace bool
 	deleteLast          bool
 	refills             bool
-	// conceal is set for Concealer types.
-	conceal func(from, to any, o map[string]any) (map[string]any, error)
+	// conceal is set for Concealer types, concealID for IDConcealer types.
+	conceal   func(c *Ctx, from, to any, o map[string]any) (map[string]any, error)
+	concealID func(c *Ctx, spec any) string
 }
 
 // Define wraps an implementation into a Type.
@@ -462,7 +478,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	_, t.deleteLast = impl.(DeleteLast)
 	_, t.refills = impl.(Refiller)
 	if cc, ok := impl.(Concealer[S, O]); ok {
-		t.conceal = func(from, to any, m map[string]any) (map[string]any, error) {
+		t.conceal = func(c *Ctx, from, to any, m map[string]any) (map[string]any, error) {
 			raw, err := json.Marshal(m)
 			if err != nil {
 				return nil, err
@@ -471,8 +487,11 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 			if err := json.Unmarshal(raw, &o); err != nil {
 				return nil, err
 			}
-			return toMap(cc.Conceal(from.(*S), to.(*S), o))
+			return toMap(cc.Conceal(c, from.(*S), to.(*S), o))
 		}
+	}
+	if ic, ok := impl.(IDConcealer[S]); ok {
+		t.concealID = func(c *Ctx, spec any) string { return ic.ConcealID(c, spec.(*S)) }
 	}
 	return t
 }
@@ -587,19 +606,32 @@ func (t *Type) SecretPaths(c *Ctx, spec any) []string {
 	return t.secretPaths(c, spec)
 }
 
-// Conceal returns o, observed under the decoded spec from, as Read under the
-// decoded spec to shows it (Concealer). Other types, and an o that is not
+// Conceal returns o, observed under the decoded spec from, as a plan for the
+// decoded spec to may show it (Concealer). Other types, and an o that is not
 // the type's observation, such as one recorded by an older tend, are
 // returned unchanged.
-func (t *Type) Conceal(from, to any, o map[string]any) map[string]any {
+func (t *Type) Conceal(c *Ctx, from, to any, o map[string]any) map[string]any {
 	if t.conceal == nil || o == nil {
 		return o
 	}
-	c, err := t.conceal(from, to, o)
+	shown, err := t.conceal(c, from, to, o)
 	if err != nil {
 		return o
 	}
-	return c
+	return shown
+}
+
+// ConcealID returns the ID of the record rec as a plan may show it once the
+// config no longer has it (IDConcealer).
+func (t *Type) ConcealID(c *Ctx, rec *state.Record) string {
+	if t.concealID == nil {
+		return rec.ID
+	}
+	spec, err := t.decode(rec.Spec)
+	if err != nil {
+		return rec.ID
+	}
+	return t.concealID(c, spec)
 }
 
 // settle returns o with the attributes in settled set to their values

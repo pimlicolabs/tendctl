@@ -247,6 +247,14 @@ func TestFileReplaceReadAndPreview(t *testing.T) {
 	if pv, err := FileReplace.Preview(hides, s); err != nil || pv != (resource.Preview{Sensitive: true}) {
 		t.Fatalf("preview of a hidden file: %+v %v", pv, err)
 	}
+	// Nor does an error quote what it matched there.
+	twice := mustFileReplace(t, `{"path":"`+path+`","regexp":"^PermitRootLogin.*$","replacement":"$0$0"}`)
+	if _, _, err := (fileReplaceImpl{}).Read(c, twice); err == nil || !strings.Contains(err.Error(), `"PermitRootLogin`) {
+		t.Errorf("error: %v", err)
+	}
+	if _, _, err := (fileReplaceImpl{}).Read(hides, twice); err == nil || strings.Contains(err.Error(), `"PermitRootLogin`) {
+		t.Errorf("error on a hidden file: %v", err)
+	}
 	if paths, err := FileReplace.ManagedPaths(c, s); err != nil || !reflect.DeepEqual(paths, []string{path}) {
 		t.Fatalf("managed paths: %v %v", paths, err)
 	}

@@ -165,12 +165,12 @@ func (fileBlockImpl) Create(c *resource.Ctx, s *FileBlockSpec, _ *fileBlockObser
 		newMeta = &m
 	}
 	_, err = editFile(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) { return renderBlock(old, s) })
-	return none, err
+	return none, concealOutput(c, s.Path, err)
 }
 
 func (fileBlockImpl) Update(c *resource.Ctx, s *FileBlockSpec, _ fileBlockObserved, _ struct{}) error {
 	_, err := editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) { return renderBlock(old, s) })
-	return err
+	return concealOutput(c, s.Path, err)
 }
 
 func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, _ struct{}) error {
@@ -192,7 +192,7 @@ func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, _ struct{}) error
 		return out, err
 	})
 	if err != nil || !emptied {
-		return removalRejected(s.Path, err)
+		return removalRejected(s.Path, concealOutput(c, s.Path, err))
 	}
 	return removeFile(s.Path)
 }

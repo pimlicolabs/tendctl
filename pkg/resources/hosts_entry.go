@@ -146,6 +146,17 @@ func (hostsEntryImpl) Read(c *resource.Ctx, s *HostsEntrySpec) (hostsEntryObserv
 	return o, len(o.Lines) > 0, nil
 }
 
+// Conceal shows the lines as digests when a resource hides one of the files
+// they are in, but for the entry the config itself says in clear.
+func (i hostsEntryImpl) Conceal(c *resource.Ctx, _, to *HostsEntrySpec, o hostsEntryObserved) hostsEntryObserved {
+	files, _ := i.ManagedPaths(c, to) // an error fails the plan before this
+	if !slices.ContainsFunc(files, func(f string) bool { return c.Secret[f] }) {
+		return o
+	}
+	want := to.rule().Want
+	return hostsEntryObserved{Lines: concealLines(o.Lines, want), TemplateLines: concealLines(o.TemplateLines, want)}
+}
+
 func (hostsEntryImpl) Desired(c *resource.Ctx, s *HostsEntrySpec) (hostsEntryObserved, error) {
 	want := []string{s.rule().Want}
 	o := hostsEntryObserved{Lines: want}

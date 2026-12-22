@@ -191,7 +191,7 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 			c.Leaving[rec.ID] = true
 		}
 		if err := t.Delete(c, rec); err != nil {
-			return fmt.Errorf("delete %s: %w", rec.ID, err)
+			return fmt.Errorf("delete %s: %w", t.ConcealID(c, rec), err)
 		}
 		if wanted {
 			delete(c.Leaving, rec.ID)

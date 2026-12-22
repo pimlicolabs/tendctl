@@ -27,7 +27,7 @@ type FileLineSpec struct {
 	// them.
 	Absent    bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Delete every line that matches regexp, instead of keeping line. Removing the resource leaves the file as it is."`
 	Create    bool   `hcl:"create,optional" json:"create,omitempty" doc:"Create the file when it is missing, with mode 0644 and its directory's owner and group; the directory must exist. Removing the resource deletes a file tend created, by this or another resource, when nothing is left in it and no other resource in the config manages it."`
-	Sensitive bool   `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the lines in plans: plans show only each line's SHA-256, and a change to the file, by this or another resource, shows as sensitive, without a diff. Set it on lines that hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
+	Sensitive bool   `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the lines in plans: plans show only each line's SHA-256, and a change to the file, by this or another resource, shows as sensitive, without a diff; other lines that another file_line finds in the file show as their SHA-256 too. Set it on lines that hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
 	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\"."`
 
 	// re, after and before are Regexp, InsertAfter and InsertBefore,
@@ -111,7 +111,7 @@ func (s *FileLineSpec) rule() lineRule {
 // shown is a line as plans show it: its SHA-256 when sensitive.
 func (s *FileLineSpec) shown(text string) string {
 	if s.Sensitive {
-		return "sha256:" + sha256Hex([]byte(text))
+		return textDigest(text)
 	}
 	return text
 }
@@ -144,6 +144,14 @@ func (fileLineImpl) ID(s *FileLineSpec) string {
 	return s.Path + ": " + strconv.Quote(s.Line)
 }
 
+// ConcealID: a line found by its text is in the ID.
+func (i fileLineImpl) ConcealID(c *resource.Ctx, s *FileLineSpec) string {
+	if s.Regexp == "" && hidden(c, s.Path) {
+		return s.Path + ": " + textDigest(s.Line)
+	}
+	return i.ID(s)
+}
+
 func (fileLineImpl) Read(c *resource.Ctx, s *FileLineSpec) (fileLineObserved, bool, error) {
 	content, _, err := readText(s.Path)
 	if err != nil {
@@ -168,17 +176,18 @@ func matchingLines(content []byte, s *FileLineSpec) []string {
 }
 
 // Conceal shows lines observed in clear, under a spec without sensitive, as
-// a sensitive spec shows them: drift since sensitive was turned on shows no
-// line's text.
-func (fileLineImpl) Conceal(from, to *FileLineSpec, o fileLineObserved) fileLineObserved {
-	if from.Sensitive || !to.Sensitive {
+// digests when to is sensitive or another resource hides the file: regexp can
+// match that one's line too. The line the config itself says in clear stays.
+func (fileLineImpl) Conceal(c *resource.Ctx, from, to *FileLineSpec, o fileLineObserved) fileLineObserved {
+	switch {
+	case from.Sensitive:
 		return o
+	case to.Sensitive:
+		return fileLineObserved{Lines: concealLines(o.Lines)}
+	case hidden(c, to.Path):
+		return fileLineObserved{Lines: concealLines(o.Lines, to.Line)}
 	}
-	lines := make([]string, len(o.Lines))
-	for i, l := range o.Lines {
-		lines[i] = to.shown(l)
-	}
-	return fileLineObserved{Lines: lines}
+	return o
 }
 
 func (fileLineImpl) Desired(c *resource.Ctx, s *FileLineSpec) (fileLineObserved, error) {
@@ -234,7 +243,7 @@ func (fileLineImpl) Create(c *resource.Ctx, s *FileLineSpec, existing *fileLineO
 		d.Added = !s.Absent && (!matched || slices.Contains(*keptLines(c), s.place()))
 		return out, nil
 	}); err != nil {
-		return fileLineData{}, err
+		return fileLineData{}, concealOutput(c, s.Path, err)
 	}
 	return d, nil
 }
@@ -248,7 +257,7 @@ func (fileLineImpl) Update(c *resource.Ctx, s *FileLineSpec, _ fileLineObserved,
 		out, _ := convergeLines(old, s.rule())
 		return out, nil
 	})
-	return err
+	return concealOutput(c, s.Path, err)
 }
 
 // leadsToFile is false when there is no file at path, or at the end of the
@@ -325,7 +334,7 @@ func (fileLineImpl) Delete(c *resource.Ctx, s *FileLineSpec, d fileLineData) err
 		return out, nil
 	})
 	if err != nil || !emptied {
-		return removalRejected(s.Path, err)
+		return removalRejected(s.Path, concealOutput(c, s.Path, err))
 	}
 	return removeFile(s.Path)
 }
