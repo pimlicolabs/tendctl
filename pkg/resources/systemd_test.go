@@ -161,6 +161,65 @@ func TestSystemdServiceDelete(t *testing.T) {
 	}
 }
 
+// TestSaveUnitFile: what was at a unit's path goes back over the file tend
+// wrote there: a file with its mode and tend's mark, a link, or nothing.
+func TestSaveUnitFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.service")
+	needXattr(t, filepath.Dir(path), "x")
+	overwritten := func(before func()) {
+		t.Helper()
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+		before()
+		putBack, err := saveUnitFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := meta{Mode: "0644"}
+		if fi, err := os.Stat(filepath.Dir(path)); err == nil {
+			m.Owner, m.Group = statMeta(fi).Owner, statMeta(fi).Group
+		}
+		if err := writeFile(path, []byte("new"), m, nil, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := putBack(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	overwritten(func() {})
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("nothing there: %v", err)
+	}
+	overwritten(func() {
+		if err := os.Symlink("/dev/null", path); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if got, err := os.Readlink(path); got != "/dev/null" {
+		t.Fatalf("link: %q %v", got, err)
+	}
+	overwritten(func() {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString("old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := markCreated(f); err != nil {
+			t.Fatal(err)
+		}
+	})
+	b, err := os.ReadFile(path)
+	fi, _ := os.Stat(path)
+	if marked, _ := createdByTend(path); err != nil || string(b) != "old" || fi.Mode().Perm() != 0o600 || !marked {
+		t.Fatalf("file: %q %v, marked %v, %v", b, fi.Mode(), marked, err)
+	}
+}
+
 func TestStopRunning(t *testing.T) {
 	c := &resource.Ctx{Context: context.Background()}
 	// The fake systemctl answers is-active from a file, as the unit's state.

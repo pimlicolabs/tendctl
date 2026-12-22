@@ -567,22 +567,25 @@ func removeMountPoint(c *resource.Ctx, path, created string, marked bool) error 
 	return nil
 }
 
-// Delete unmounts the spec's source, deletes the entries for the mount point
-// and removes the directories tend made for it. Another filesystem mounted
-// there since stays. A busy filesystem fails it before /etc/fstab changes.
+// Delete unmounts the spec's source, also one deleted or detached since,
+// deletes the entries for the mount point and removes the directories tend
+// made for it. Another filesystem mounted there since stays. A busy
+// filesystem fails it before /etc/fstab changes.
 func (mountImpl) Delete(c *resource.Ctx, s *MountSpec, d mountData) error {
 	if !s.FstabOnly {
-		if s.automount() && systemdBooted() {
-			if err := stopAutomount(c, s.Path); err != nil {
-				return err
-			}
-		}
-		_, matched, err := s.top(c)
+		top, matched, err := s.top(c)
 		if err != nil {
 			return err
 		}
-		if matched {
+		// What an automount mounted goes first: stopping the automount would
+		// detach it even while it is in use.
+		if top != nil && top.FSType != "autofs" && (matched || s.mountsGone(*top, hostProbe(c))) {
 			if _, err := c.Exec("umount", s.Path); err != nil {
+				return err
+			}
+		}
+		if s.automount() && systemdBooted() {
+			if err := stopAutomount(c, s.Path); err != nil {
 				return err
 			}
 		}
@@ -603,6 +606,7 @@ var mountinfoPath = "/proc/self/mountinfo"
 // mountInfo is one line of /proc/self/mountinfo, unescaped.
 type mountInfo struct {
 	ID, Parent int
+	Root       string // what of the filesystem is mounted, "/" for all of it
 	Point      string
 	FSType     string
 	Source     string
@@ -628,6 +632,7 @@ func parseMountinfo(content []byte) []mountInfo {
 		out = append(out, mountInfo{
 			ID:     id,
 			Parent: parent,
+			Root:   fstabUnescape(f[3]),
 			Point:  fstabUnescape(f[4]),
 			FSType: fstabUnescape(f[sep+1]),
 			Source: fstabUnescape(f[sep+2]),
@@ -745,6 +750,10 @@ func hostProbe(c *resource.Ctx) mountProbe {
 // tagPrefixes are the fstab tags blkid resolves to a device.
 var tagPrefixes = []string{"UUID=", "LABEL=", "PARTUUID=", "PARTLABEL="}
 
+func hasTag(source string) bool {
+	return slices.ContainsFunc(tagPrefixes, func(t string) bool { return strings.HasPrefix(source, t) })
+}
+
 // mounts reports whether top, the top mount at the spec's path, mounts the
 // spec's source:
 //  1. an automount's autofs, before it mounts the source;
@@ -773,7 +782,7 @@ func (s *MountSpec) mounts(top mountInfo, p mountProbe) (bool, error) {
 		return err == nil && dev == sdev && ino == sino, err
 	}
 	src := s.Source
-	if slices.ContainsFunc(tagPrefixes, func(t string) bool { return strings.HasPrefix(src, t) }) {
+	if hasTag(src) {
 		dev, ok, err := p.blkid(src)
 		if err != nil || !ok {
 			return false, err
@@ -792,6 +801,34 @@ func (s *MountSpec) mounts(top mountInfo, p mountProbe) (bool, error) {
 		return p.backingFile(top.Source) == real, nil
 	}
 	return samePath(p, src, top.Source), nil
+}
+
+// mountsGone reports whether top mounts the spec's source as it was before it
+// was deleted, or its device detached. mounts then says no: the path or the
+// tag names nothing, or something new. The kernel marks a deleted directory
+// or file of a bind mount, and a deleted file under a loop device; of a
+// detached device, only the name is left.
+func (s *MountSpec) mountsGone(top mountInfo, p mountProbe) bool {
+	src := kernelPath(s.Source)
+	if s.bind() {
+		root, deleted := strings.CutSuffix(top.Root, "//deleted")
+		return deleted && strings.HasSuffix(src, root)
+	}
+	if file, deleted := strings.CutSuffix(p.backingFile(top.Source), " (deleted)"); deleted {
+		return file == src
+	}
+	missing := func(path string) bool {
+		_, _, _, err := p.stat(path)
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	if hasTag(s.Source) {
+		if _, found, err := p.blkid(s.Source); found || err != nil {
+			return false
+		}
+	} else if !strings.HasPrefix(s.Source, "/dev/") || !missing(s.Source) {
+		return false
+	}
+	return strings.HasPrefix(top.Source, "/dev/") && missing(top.Source)
 }
 
 // netSource is a source with the path of a network share cleaned, as the

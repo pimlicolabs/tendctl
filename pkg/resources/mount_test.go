@@ -148,16 +148,16 @@ not a mountinfo line
 func TestParseMountinfo(t *testing.T) {
 	got := parseMountinfo([]byte(mountinfoFixture))
 	want := []mountInfo{
-		{2, 1, "/", "ext4", "/dev/sdb1"},
-		{33, 29, "/boot", "vfat", "/dev/sda1"},
-		{408, 35, `/mnt/overlay/overlay,dir with spaces and \backslashes`, "overlay", "none"},
-		{500, 2, "/mnt/stack", "tmpfs", "tmpfs"},
-		{502, 501, "/mnt/stack", "ext4", "/dev/loop1"},
-		{501, 500, "/mnt/stack", "ext4", "/dev/loop0"},
-		{600, 2, "/mnt/auto", "autofs", "systemd-1"},
-		{601, 600, "/mnt/auto", "tmpfs", "tmpfs"},
-		{700, 2, "/mnt/a b", "nfs4", "127.0.0.1:/srv/tend export"},
-		{701, 2, "/mnt/nb\u00a0sp", "tmpfs", "tmp\u00a0fs"},
+		{2, 1, "/", "/", "ext4", "/dev/sdb1"},
+		{33, 29, "/", "/boot", "vfat", "/dev/sda1"},
+		{408, 35, "/", `/mnt/overlay/overlay,dir with spaces and \backslashes`, "overlay", "none"},
+		{500, 2, "/", "/mnt/stack", "tmpfs", "tmpfs"},
+		{502, 501, "/", "/mnt/stack", "ext4", "/dev/loop1"},
+		{501, 500, "/", "/mnt/stack", "ext4", "/dev/loop0"},
+		{600, 2, "/", "/mnt/auto", "autofs", "systemd-1"},
+		{601, 600, "/", "/mnt/auto", "tmpfs", "tmpfs"},
+		{700, 2, "/", "/mnt/a b", "nfs4", "127.0.0.1:/srv/tend export"},
+		{701, 2, "/", "/mnt/nb\u00a0sp", "tmpfs", "tmp\u00a0fs"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got\n%+v\nwant\n%+v", got, want)
@@ -282,6 +282,43 @@ func TestMountMatches(t *testing.T) {
 	}
 	if _, err := (&MountSpec{Path: "/mnt/gone", Source: "/srv/a", Options: []string{"bind"}}).mounts(mountInfo{}, p); err == nil {
 		t.Errorf("a missing mount point is no error")
+	}
+}
+
+// TestMountsGone: what mounts no longer recognizes, as its source was deleted
+// or detached, is still the resource's own; what is mounted in its place is
+// not.
+func TestMountsGone(t *testing.T) {
+	p := fakeProbe(
+		map[string][3]uint64{"/dev/vda1": {5, 1, 0}, "/dev/loop1": {5, 2, 0}, "/dev/loop2": {5, 3, 0}, "/tend-new/a": {1, 9, 0}},
+		map[string]string{"UUID=aa": "/dev/vdc1"},
+		map[string]string{"/dev/loop1": "/tend-x/j.img (deleted)", "/dev/loop2": "/tend-x/j.img"}, nil)
+	bind := []string{"bind"}
+	for _, c := range []struct {
+		name string
+		s    MountSpec
+		top  mountInfo
+		want bool
+	}{
+		{"bind of a deleted directory", MountSpec{Source: "/tend-x/a", Options: bind}, mountInfo{Root: "/tend-x/a//deleted", Source: "/dev/vda1"}, true},
+		{"on a filesystem of its own", MountSpec{Source: "/tend-x/a", Options: bind}, mountInfo{Root: "/a//deleted", Source: "/dev/vdb1"}, true},
+		{"made again since", MountSpec{Source: "/tend-new/a", Options: bind}, mountInfo{Root: "/tend-new/a//deleted", Source: "/dev/vda1"}, true},
+		{"bind of another deleted directory", MountSpec{Source: "/tend-x/a", Options: bind}, mountInfo{Root: "/tend-x/b//deleted", Source: "/dev/vda1"}, false},
+		{"bind of another directory", MountSpec{Source: "/tend-x/a", Options: bind}, mountInfo{Root: "/tend-x/b", Source: "/dev/vda1"}, false},
+		{"deleted image file", MountSpec{Source: "/tend-x/j.img"}, mountInfo{Root: "/", Source: "/dev/loop1"}, true},
+		{"another image file", MountSpec{Source: "/tend-x/i.img"}, mountInfo{Root: "/", Source: "/dev/loop1"}, false},
+		{"image file", MountSpec{Source: "/tend-x/i.img"}, mountInfo{Root: "/", Source: "/dev/loop2"}, false},
+		{"detached, by tag", MountSpec{Source: "UUID=bb"}, mountInfo{Root: "/", Source: "/dev/sda"}, true},
+		{"detached, by link", MountSpec{Source: "/dev/disk/by-id/x"}, mountInfo{Root: "/", Source: "/dev/sda"}, true},
+		{"the tag's device is there", MountSpec{Source: "UUID=aa"}, mountInfo{Root: "/", Source: "/dev/sda"}, false},
+		{"another device is mounted", MountSpec{Source: "UUID=bb"}, mountInfo{Root: "/", Source: "/dev/vda1"}, false},
+		{"a failing blkid", MountSpec{Source: "UUID=broken"}, mountInfo{Root: "/", Source: "/dev/sda"}, false},
+		{"tmpfs", MountSpec{Source: "tmpfs"}, mountInfo{Root: "/", Source: "/dev/sda"}, false},
+		{"tmpfs in place of a device", MountSpec{Source: "UUID=bb"}, mountInfo{Root: "/", Source: "tmpfs"}, false},
+	} {
+		if got := c.s.mountsGone(c.top, p); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 

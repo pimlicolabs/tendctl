@@ -387,6 +387,102 @@ mount "i" {
 	})
 }
 
+// TestMountSourceDeleted: removal unmounts a source deleted by hand, also one
+// made again since. A filesystem mounted by hand in its place stays.
+func TestMountSourceDeleted(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		const dir, img = "/var/tmp/tend-deleted", "/var/tmp/tend-deleted.img"
+		h.fixture("true", "umount /mnt/tend-deleted /mnt/tend-deleted-img 2>/dev/null; rmdir /mnt/tend-deleted /mnt/tend-deleted-img 2>/dev/null; rm -rf "+dir+" "+img)
+		g := h.graph(`
+mount "dir" {
+  path    = "/mnt/tend-deleted"
+  source  = "` + dir + `"
+  fstype  = "none"
+  options = ["bind"]
+}
+
+mount "img" {
+  path    = "/mnt/tend-deleted-img"
+  source  = "` + img + `"
+  fstype  = "ext4"
+  options = ["loop"]
+}`)
+		for _, after := range []string{"", " && mkdir " + dir + " && truncate -s 1M " + img} {
+			h.sh("rm -rf " + dir + " " + img + " && mkdir " + dir)
+			mountImage(h, img, false)
+			h.apply(g)
+			h.sh("rm -r " + dir + " " + img + after)
+			h.apply(h.graph(""))
+			for _, path := range []string{"/mnt/tend-deleted", "/mnt/tend-deleted-img"} {
+				if got := mountedAt(h, path); len(got) != 0 || h.exists(path) {
+					t.Fatalf("%s left: %q", path, got)
+				}
+			}
+		}
+
+		h.sh("rm -rf " + dir + " " + img + " && mkdir " + dir)
+		mountImage(h, img, false)
+		h.apply(g)
+		h.sh("umount /mnt/tend-deleted && mount -t tmpfs tmpfs /mnt/tend-deleted")
+		h.apply(h.graph(""))
+		if got := mountedAt(h, "/mnt/tend-deleted"); len(got) != 1 || got[0] != "tmpfs|tmpfs" {
+			t.Fatalf("mounted by hand: %q", got)
+		}
+		if strings.Contains(h.sh("cat /etc/fstab"), "tend-deleted") {
+			t.Fatalf("fstab: %s", h.sh("cat /etc/fstab"))
+		}
+	})
+}
+
+// TestMountMoved: a new mount point replaces the old one, whose mount, line
+// and directory go; an adopted one needs a decision first.
+func TestMountMoved(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		cfg := func(path, onRemove string) *graph.Graph {
+			lifecycle := ""
+			if onRemove != "" {
+				lifecycle = "  lifecycle {\n    on_remove = \"" + onRemove + "\"\n  }\n"
+			}
+			return h.graph("mount \"m\" {\n  path    = \"" + path + "\"\n  source  = \"tmpfs\"\n  fstype  = \"tmpfs\"\n  options = [\"size=8m\"]\n" + lifecycle + "}\n")
+		}
+		there := func(path string, want bool) {
+			t.Helper()
+			if got := mountedAt(h, path); (len(got) == 1) != want || mountHasLine(h, "tmpfs "+path+" tmpfs size=8m 0 0") != want {
+				t.Fatalf("%s: mounted %q, %s", path, got, h.sh("cat /etc/fstab"))
+			}
+		}
+		h.apply(cfg("/mnt/tend-old", ""))
+		if got := summary(h.apply(cfg("/mnt/tend-new", ""))); got != "mount.m:replace" {
+			t.Fatalf("got %s", got)
+		}
+		there("/mnt/tend-old", false)
+		there("/mnt/tend-new", true)
+		if h.exists("/mnt/tend-old") {
+			t.Fatal("mount point left behind")
+		}
+		h.apply(h.graph(""))
+
+		h.fixture("mkdir -p /mnt/tend-old && echo 'tmpfs /mnt/tend-old tmpfs size=8m 0 0' >> /etc/fstab && systemctl daemon-reload && mount /mnt/tend-old",
+			"umount /mnt/tend-old 2>/dev/null; rmdir /mnt/tend-old")
+		h.apply(cfg("/mnt/tend-old", ""))
+		h.undecided(cfg("/mnt/tend-new", ""), "mount.m")
+		h.apply(cfg("/mnt/tend-new", "forget"))
+		there("/mnt/tend-old", true)
+		there("/mnt/tend-new", true)
+		h.apply(h.graph(""))
+		there("/mnt/tend-new", true) // forgotten too
+
+		h.apply(cfg("/mnt/tend-old", ""))
+		h.apply(cfg("/mnt/tend-new", "delete"))
+		there("/mnt/tend-old", false)
+		there("/mnt/tend-new", true)
+		h.apply(h.graph(""))
+		there("/mnt/tend-new", false)
+	})
+}
+
 func TestMountAutomount(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
@@ -408,6 +504,16 @@ mount "auto" {
 		if p := h.plan(g); !p.Empty() || p.HasDrift() {
 			t.Fatalf("plan: %+v", p)
 		}
+		// In use: stopping the automount would detach it all the same.
+		h.sh("systemd-run --quiet --unit=tend-auto-busy --property=WorkingDirectory=/mnt/tend-auto /usr/bin/sleep 600")
+		h.fixture("true", "systemctl stop tend-auto-busy 2>/dev/null; true")
+		if err := mountApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(), "busy") {
+			t.Fatalf("apply: %v", err)
+		}
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("the failed removal changed something: %+v", p)
+		}
+		h.sh("systemctl stop tend-auto-busy")
 		h.apply(h.graph(""))
 		if got := mountedAt(h, "/mnt/tend-auto"); len(got) != 0 || h.exists("/mnt/tend-auto") {
 			t.Fatalf("left: %q", got)
@@ -761,6 +867,48 @@ swap_file "gone" {
 				t.Fatalf("%s is back: %s", path, h.sh("cat /proc/swaps"))
 			}
 		}
+	})
+}
+
+// TestSwapFileAbsentTurnedOff: absent is a setting; without it tend makes the
+// file, its own, and deletes it without a decision. Adopted, then absent, it
+// goes with the apply, and one made after that is tend's.
+func TestSwapFileAbsentTurnedOff(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		const path = "/tend-swapfile-both"
+		cfg := func(attr string) *graph.Graph {
+			return h.graph("swap_file \"b\" {\n  path = \"" + path + "\"\n  " + attr + "\n}\n")
+		}
+		there := func(want bool) {
+			t.Helper()
+			active := h.root("grep -q '^"+path+" ' /proc/swaps").Run() == nil
+			if active != want || h.exists(path) != want || mountHasLine(h, path+" none swap sw 0 0") != want {
+				t.Fatalf("%s, %s", h.sh("cat /proc/swaps"), h.sh("cat /etc/fstab"))
+			}
+		}
+		h.apply(cfg("absent = true"))
+		h.apply(cfg(`size = "32M"`))
+		there(true)
+		if got := summary(h.apply(h.graph(""))); got != "swap_file.b:delete" {
+			t.Fatalf("got %s", got)
+		}
+		there(false)
+
+		h.fixture(mountSwapCmd(path, 32<<20), "swapoff "+path+" 2>/dev/null; rm -f "+path)
+		if got := summary(h.apply(cfg(`size = "32M"`))); got != "swap_file.b:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(cfg("absent = true"))
+		there(false)
+		h.apply(cfg(`size = "32M"`))
+		there(true)
+		// Deleted by hand and made again.
+		h.sh("swapoff " + path + " && rm " + path)
+		h.apply(cfg(`size = "32M"`))
+		there(true)
+		h.apply(h.graph(""))
+		there(false)
 	})
 }
 
