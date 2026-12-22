@@ -132,11 +132,8 @@ type mountObserved struct {
 }
 
 type mountData struct {
-	// Lines are the entries for the mount point tend replaced, as they were.
-	Lines []origLine `json:"lines,omitempty"`
-	// WasMounted is what Read showed mounted at path before tend.
-	WasMounted string `json:"was_mounted,omitempty"`
-	// CreatedDir is the topmost directory tend made for the mount point.
+	// CreatedDir is the topmost directory Create made for the mount point,
+	// for filesystems that cannot hold tend's mark (markCreated).
 	CreatedDir string `json:"created_dir,omitempty"`
 }
 
@@ -144,7 +141,7 @@ type mountImpl struct{}
 
 // Mount manages a filesystem in /etc/fstab and its mount.
 var Mount = resource.Define[MountSpec, mountObserved, mountData]("mount",
-	"A filesystem listed in /etc/fstab and mounted at its mount point: a block device, an image file, a bind mount, tmpfs, NFS or CIFS. A missing mount point is created. A changed entry is remounted with its new options; a different source is mounted in place of what was there, which /etc/fstab must list so that removal can mount it again. Removing it unmounts it and deletes its line, or puts back the entry that was there and what was mounted.",
+	"A filesystem listed in /etc/fstab and mounted at its mount point: a block device, an image file, a bind mount, tmpfs, NFS or CIFS. A missing mount point is created. A changed entry is remounted with its new options; a different source is mounted in place of what was there, unless /etc/fstab did not list that: then the apply fails until you unmount it. Removing it unmounts it and deletes its line, and the mount point if tend made it and it is empty; a filesystem in use fails the removal. With fstab_only, only the line goes.",
 	false, mountImpl{})
 
 func (mountImpl) ID(s *MountSpec) string { return s.Path }
@@ -203,63 +200,36 @@ func (mountImpl) Preview(c *resource.Ctx, s *MountSpec) (resource.Preview, error
 }
 
 func (mountImpl) Create(c *resource.Ctx, s *MountSpec, existing *mountObserved) (mountData, error) {
-	var d mountData
-	switch {
-	case existing != nil && existing.Mounted != nil:
-		d.WasMounted = *existing.Mounted
-		if err := s.keepUnlisted(existing.Mounted, d.WasMounted, len(existing.Fstab) > 0); err != nil {
-			return mountData{}, err
-		}
-	case s.FstabOnly:
-		// Read leaves what is mounted out, as fstab_only does not manage
-		// it; removal after fstab_only is turned off restores it
-		// (conventions 3.5). Nothing is listed at a symlink: Read refuses
-		// it once fstab_only is off.
-		top, err := s.listed()
-		if err == nil && top != nil {
-			d.WasMounted, err = s.mounted(c)
-		}
-		if err != nil {
-			return mountData{}, err
-		}
-	}
-	lines, dir, err := convergeMount(c, s, existing)
-	if err != nil {
-		return mountData{}, err
-	}
-	d.Lines, d.CreatedDir = lines, dir
-	return d, nil
+	dir, err := convergeMount(c, s, existing)
+	return mountData{CreatedDir: dir}, err
 }
 
-// Update converges again; the undo data stays as Create recorded it.
-func (mountImpl) Update(c *resource.Ctx, s *MountSpec, cur mountObserved, d mountData) error {
-	if err := s.keepUnlisted(cur.Mounted, d.WasMounted, len(d.Lines) > 0); err != nil {
-		return err
-	}
-	_, _, err := convergeMount(c, s, &cur)
+func (mountImpl) Update(c *resource.Ctx, s *MountSpec, cur mountObserved, _ mountData) error {
+	_, err := convergeMount(c, s, &cur)
 	return err
 }
 
-// keepUnlisted refuses to unmount what was mounted at the path before tend
-// when /etc/fstab did not list it: removal could not mount it again.
-// mounted is what is mounted now, was what was before tend, and listed
-// whether an entry for the path was there.
-func (s *MountSpec) keepUnlisted(mounted *string, was string, listed bool) error {
-	if s.FstabOnly || listed || mounted == nil || *mounted == "" || *mounted == s.Source || was == "" || was == s.Source {
+// keepUnlisted refuses to unmount another filesystem that /etc/fstab does not
+// list: if mounting the spec's source then failed, nothing would say how to
+// mount it again.
+func (s *MountSpec) keepUnlisted(cur *mountObserved) error {
+	if s.FstabOnly || cur == nil || len(cur.Fstab) > 0 || cur.Mounted == nil || *cur.Mounted == "" || *cur.Mounted == s.Source {
 		return nil
 	}
-	return fmt.Errorf("%s has %s mounted, which /etc/fstab does not list: tend could not mount it again when the resource is removed; unmount it first, or list it in /etc/fstab", s.Path, *mounted)
+	return fmt.Errorf("%s has %s mounted, which /etc/fstab does not list: tend could not mount it again if mounting %s failed; unmount it first, or list it in /etc/fstab", s.Path, *cur.Mounted, s.Source)
 }
 
 // convergeMount writes the spec's fstab line, then, unless fstab_only,
-// mounts it (mountNow). It returns the entries the line replaced and the
-// topmost directory it made. A failure puts back /etc/fstab, what it
-// unmounted and the directories it made (Ansible #59183: an entry that
-// does not mount can stop the next boot).
-func convergeMount(c *resource.Ctx, s *MountSpec, cur *mountObserved) ([]origLine, string, error) {
+// mounts it (mountNow). It returns the topmost directory it made. A failure
+// puts back /etc/fstab, what it unmounted and the directories it made
+// (Ansible #59183: an entry that does not mount can stop the next boot).
+func convergeMount(c *resource.Ctx, s *MountSpec, cur *mountObserved) (string, error) {
+	if err := s.keepUnlisted(cur); err != nil {
+		return "", err
+	}
 	old, existed, err := readText(fstabPath)
 	if err != nil {
-		return nil, "", err
+		return "", err
 	}
 	oldOptions := fstabOptions(old, s.Path)
 	changed := cur == nil || !slices.Equal(cur.Fstab, []string{s.line()})
@@ -276,28 +246,23 @@ func convergeMount(c *resource.Ctx, s *MountSpec, cur *mountObserved) ([]origLin
 	if !s.FstabOnly && hasOption(oldOptions, "x-systemd.automount") && !s.automount() && systemdBooted() {
 		// Before the edit, while systemd still has the unit.
 		if err := s.switchOffAutomount(c); err != nil {
-			return nil, "", err
+			return "", err
 		}
 		stopped = true
 	}
-	var lines []origLine
-	if err := editFstab(c, func(content []byte) []byte {
-		out, orig := convergeLines(content, s.rule())
-		lines = orig
-		return out
-	}, false); err != nil {
-		return nil, "", undo(err, stopped)
+	if err := editFstab(c, s.rule()); err != nil {
+		return "", undo(err, stopped)
 	}
 	if s.FstabOnly {
-		return lines, "", nil
+		return "", nil
 	}
 	dir, unmounted, err := mountNow(c, s, changed, oldOptions)
 	if err != nil {
 		// Not c: the mount point is in c.Managed for this very resource.
 		// Only what this call made: not marked ones an earlier apply made.
-		return nil, "", errors.Join(undo(err, stopped || unmounted), removeMountPoint(nil, s.Path, dir, false))
+		return "", errors.Join(undo(err, stopped || unmounted), removeMountPoint(nil, s.Path, dir, false))
 	}
-	return lines, dir, nil
+	return dir, nil
 }
 
 // switchOffAutomount stops the automount systemd made from the entry for
@@ -362,7 +327,7 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 		}
 		return created, unmounted, mountEntry(c, s.Path, s.Options)
 	case changed && top.FSType != "autofs":
-		again, err := remount(c, s.Path, top, old, s.Options, false)
+		again, err := remount(c, s.Path, top, old, s.Options)
 		return "", unmounted || again, err
 	}
 	return "", unmounted, nil
@@ -387,11 +352,9 @@ func mountEntry(c *resource.Ctx, path string, options []string) error {
 // files unmounting deletes); then the remount is all, and the dropped
 // option stays until the next mount, as logged (conventions 3.14). When
 // the kernel refuses the remount, as ext4 does a new data=, the filesystem
-// is unmounted and mounted; a memory-backed one is not. Its refusal fails
-// the remount, unless restore says the entry is the one that was there
-// before tend (removal), which mounted then: it applies at the next mount,
-// as logged. It reports whether it unmounted.
-func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string, restore bool) (bool, error) {
+// is unmounted and mounted; for a memory-backed one, the refusal fails the
+// remount. It reports whether it unmounted.
+func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string) (bool, error) {
 	dropped := droppedOptions(old, options)
 	memory := slices.Contains(memoryFilesystems, top.FSType)
 	why := ""
@@ -407,12 +370,7 @@ func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string
 	}
 	if out, err := c.Exec("mount", "-o", remountOptions(options), "--target", path); err != nil {
 		if memory {
-			opts := fstabRedact(strings.Join(options, ","))
-			if !restore {
-				return false, fmt.Errorf("the kernel refuses to remount %s at %s with %s: %s; tend does not unmount it, which would delete its files: unmount it yourself, and the next apply mounts it with these options", top.FSType, path, opts, execMessage(out, err))
-			}
-			c.Logf("%s on %s applies at its next mount: the kernel refuses to remount %s with it (%s), and unmounting it would delete its files", opts, path, top.FSType, execMessage(out, err))
-			return false, nil
+			return false, fmt.Errorf("the kernel refuses to remount %s at %s with %s: %s; tend does not unmount it, which would delete its files: unmount it yourself, and the next apply mounts it with these options", top.FSType, path, fstabRedact(strings.Join(options, ",")), execMessage(out, err))
 		}
 		if _, err := c.Exec("umount", path); err != nil {
 			return false, err
@@ -573,7 +531,7 @@ func makeDir(p string) error {
 
 // removeMountPoint removes path, then its parents, while they are empty
 // directories tend made: those up to created, the topmost one Create made
-// (undo data, for filesystems without user extended attributes), and, when
+// (kept in state, for filesystems without user extended attributes), and, when
 // marked, any makeMountPoint marked, as an Update makes them too. It stops
 // at a directory a resource that stays in the config manages (c nil: none
 // does). One already gone is passed: a removal may run again.
@@ -609,76 +567,36 @@ func removeMountPoint(c *resource.Ctx, path, created string, marked bool) error 
 	return nil
 }
 
-// Delete undoes the mount from the undo data alone, whatever the
-// ownership (conventions 3.4): it unmounts what tend mounted, puts back
-// the entries it replaced, mounts again what was mounted before, and
-// removes the directories it made. A busy filesystem fails it before
-// anything changes.
+// Delete unmounts the spec's source, also one deleted or detached since,
+// deletes the entries for the mount point and removes the directories tend
+// made for it. Another filesystem mounted there since stays. A busy
+// filesystem fails it before /etc/fstab changes.
 func (mountImpl) Delete(c *resource.Ctx, s *MountSpec, d mountData) error {
 	if !s.FstabOnly {
+		top, matched, err := s.top(c)
+		if err != nil {
+			return err
+		}
+		// What an automount mounted goes first: stopping the automount would
+		// detach it even while it is in use.
+		if top != nil && top.FSType != "autofs" && (matched || s.mountsGone(*top, hostProbe(c))) {
+			if _, err := c.Exec("umount", s.Path); err != nil {
+				return err
+			}
+		}
 		if s.automount() && systemdBooted() {
 			if err := stopAutomount(c, s.Path); err != nil {
 				return err
 			}
 		}
-		_, matched, err := s.top(c)
-		if err != nil {
-			return err
-		}
-		if matched && d.WasMounted != s.Source {
-			if _, err := c.Exec("umount", s.Path); err != nil {
-				return err
-			}
-		}
 	}
-	if err := editFstab(c, func(content []byte) []byte {
-		return restoreLines(content, s.rule(), d.Lines)
-	}, true); err != nil {
+	if err := editFstab(c, fstabRule(fstabMountKey, s.Path, nil)); err != nil {
 		return err
 	}
 	if s.FstabOnly {
 		return nil
 	}
-	if err := remountOriginal(c, s, d); err != nil {
-		return err
-	}
 	return removeMountPoint(c, s.Path, d.CreatedDir, true)
-}
-
-// remountOriginal mounts again what was mounted at the path before tend,
-// from the entry Delete put back: the same source takes the entry's
-// options back (remount), and with nothing mounted, or another source on
-// top, the entry is mounted. Without an entry to go by it does nothing:
-// Create and Update refuse to unmount such a filesystem (keepUnlisted).
-func remountOriginal(c *resource.Ctx, s *MountSpec, d mountData) error {
-	if d.WasMounted == "" || len(d.Lines) == 0 {
-		return nil
-	}
-	content, _, err := readText(fstabPath)
-	if err != nil {
-		return err
-	}
-	options := fstabOptions(content, s.Path)
-	if options == nil {
-		return nil
-	}
-	top, matched, err := s.top(c)
-	if err != nil {
-		return err
-	}
-	switch {
-	case top == nil:
-		// Unmounted by a removal run before, or stopped with its
-		// automount.
-		return mountEntry(c, s.Path, options)
-	case d.WasMounted == s.Source:
-		if matched && !slices.Equal(fstabEntries(content, fstabMountKey, s.Path), []string{s.line()}) {
-			_, err = remount(c, s.Path, top, s.Options, options, true)
-		}
-	case top.Source != d.WasMounted:
-		err = mountEntry(c, s.Path, options)
-	}
-	return err
 }
 
 // mountinfoPath lists the mounts the agent sees. Unit tests point it
@@ -688,6 +606,7 @@ var mountinfoPath = "/proc/self/mountinfo"
 // mountInfo is one line of /proc/self/mountinfo, unescaped.
 type mountInfo struct {
 	ID, Parent int
+	Root       string // what of the filesystem is mounted, "/" for all of it
 	Point      string
 	FSType     string
 	Source     string
@@ -713,6 +632,7 @@ func parseMountinfo(content []byte) []mountInfo {
 		out = append(out, mountInfo{
 			ID:     id,
 			Parent: parent,
+			Root:   fstabUnescape(f[3]),
 			Point:  fstabUnescape(f[4]),
 			FSType: fstabUnescape(f[sep+1]),
 			Source: fstabUnescape(f[sep+2]),
@@ -751,26 +671,17 @@ func kernelPath(path string) string {
 	return path
 }
 
-// listed is the top mount at the spec's path as mountinfo lists it, nil
-// when there is none. It never looks at the path itself.
-func (s *MountSpec) listed() (*mountInfo, error) {
-	content, err := os.ReadFile(mountinfoPath)
-	if err != nil {
-		return nil, err
-	}
-	return topMount(parseMountinfo(content), kernelPath(s.Path)), nil
-}
-
 // top reads the top mount at the spec's path, nil when there is none, and
 // whether it mounts the spec's source. The path itself is looked at only
 // when nothing is mounted there, for a symlink: a mount point is no
 // symlink, and a stat of a hard NFS mount whose server does not answer
 // waits for the server, which would hang every plan on the host.
 func (s *MountSpec) top(c *resource.Ctx) (*mountInfo, bool, error) {
-	top, err := s.listed()
+	content, err := os.ReadFile(mountinfoPath)
 	if err != nil {
 		return nil, false, err
 	}
+	top := topMount(parseMountinfo(content), kernelPath(s.Path))
 	if top == nil {
 		fi, err := lstat(s.Path)
 		if err != nil {
@@ -839,6 +750,10 @@ func hostProbe(c *resource.Ctx) mountProbe {
 // tagPrefixes are the fstab tags blkid resolves to a device.
 var tagPrefixes = []string{"UUID=", "LABEL=", "PARTUUID=", "PARTLABEL="}
 
+func hasTag(source string) bool {
+	return slices.ContainsFunc(tagPrefixes, func(t string) bool { return strings.HasPrefix(source, t) })
+}
+
 // mounts reports whether top, the top mount at the spec's path, mounts the
 // spec's source:
 //  1. an automount's autofs, before it mounts the source;
@@ -867,7 +782,7 @@ func (s *MountSpec) mounts(top mountInfo, p mountProbe) (bool, error) {
 		return err == nil && dev == sdev && ino == sino, err
 	}
 	src := s.Source
-	if slices.ContainsFunc(tagPrefixes, func(t string) bool { return strings.HasPrefix(src, t) }) {
+	if hasTag(src) {
 		dev, ok, err := p.blkid(src)
 		if err != nil || !ok {
 			return false, err
@@ -886,6 +801,34 @@ func (s *MountSpec) mounts(top mountInfo, p mountProbe) (bool, error) {
 		return p.backingFile(top.Source) == real, nil
 	}
 	return samePath(p, src, top.Source), nil
+}
+
+// mountsGone reports whether top mounts the spec's source as it was before it
+// was deleted, or its device detached. mounts then says no: the path or the
+// tag names nothing, or something new. The kernel marks a deleted directory
+// or file of a bind mount, and a deleted file under a loop device; of a
+// detached device, only the name is left.
+func (s *MountSpec) mountsGone(top mountInfo, p mountProbe) bool {
+	src := kernelPath(s.Source)
+	if s.bind() {
+		root, deleted := strings.CutSuffix(top.Root, "//deleted")
+		return deleted && strings.HasSuffix(src, root)
+	}
+	if file, deleted := strings.CutSuffix(p.backingFile(top.Source), " (deleted)"); deleted {
+		return file == src
+	}
+	missing := func(path string) bool {
+		_, _, _, err := p.stat(path)
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	if hasTag(s.Source) {
+		if _, found, err := p.blkid(s.Source); found || err != nil {
+			return false
+		}
+	} else if !strings.HasPrefix(s.Source, "/dev/") || !missing(s.Source) {
+		return false
+	}
+	return strings.HasPrefix(top.Source, "/dev/") && missing(top.Source)
 }
 
 // netSource is a source with the path of a network share cleaned, as the

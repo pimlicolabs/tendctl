@@ -87,6 +87,139 @@ func TestDaemonReload(t *testing.T) {
 	})
 }
 
+// TestSystemdServiceDelete: with unit_file the unit goes. Without it the
+// unit stays as it is, unless its file is one tend wrote for the resource.
+func TestSystemdServiceDelete(t *testing.T) {
+	needXattr(t, t.TempDir(), "x")
+	const gone = "stop x.service, disable x.service, daemon-reload, reset-failed x.service"
+	const props = "show x.service -p LoadState,UnitFileState,ActiveState"
+	for _, k := range []struct {
+		name           string
+		s              SystemdServiceSpec
+		d              unitData
+		marked, hidden bool // tend's mark on the file; a package's unit under it
+		others         bool // another resource manages the file
+		cmds           string
+		left           bool
+	}{
+		{name: "unit_file", s: SystemdServiceSpec{UnitFile: "[Service]"}, cmds: gone},
+		{name: "unit_file, another resource's file", s: SystemdServiceSpec{UnitFile: "[Service]"}, others: true, cmds: "stop x.service, disable x.service", left: true},
+		{name: "a setting", left: true},
+		{name: "unit_file dropped", marked: true, cmds: gone + ", " + props},
+		{name: "unit_file dropped, a package's unit under it", marked: true, hidden: true,
+			cmds: gone + ", " + props + ", " + props + ", enable x.service, start x.service"},
+		{name: "a file from before tend", d: unitData{HadFile: true}, marked: true, left: true},
+		{name: "another resource's file", marked: true, others: true, left: true},
+		{name: "a user's unit of the same name", s: SystemdServiceSpec{User: "root"}, marked: true, left: true},
+	} {
+		t.Run(k.name, func(t *testing.T) {
+			dir := t.TempDir()
+			onPath(t, dir)
+			bootedAt(t, dir)
+			old := unitDir
+			unitDir = dir
+			t.Cleanup(func() { unitDir = old })
+			state := "not-found"
+			if k.hidden {
+				state = "loaded"
+			}
+			args := fakeTool(t, dir, "systemctl", `[ "$1" != show ] || printf 'LoadState=`+state+`\nUnitFileState=disabled\nActiveState=inactive\n'`+"\n")
+			s := k.s
+			s.Name = "x"
+			if err := s.Normalize(); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Create(s.unitPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if k.marked {
+				if err := markCreated(f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := &resource.Ctx{Context: context.Background(), Managed: map[string]bool{s.unitPath(): k.others}}
+			if err := (unitImpl{}).Delete(c, &s, k.d); err != nil {
+				t.Fatal(err)
+			}
+			var got string
+			if _, err := os.Stat(args); err == nil {
+				got = strings.Join(readLines(t, args), ", ")
+			}
+			if got != k.cmds {
+				t.Errorf("systemctl ran with %q, want %q", got, k.cmds)
+			}
+			if _, err := os.Stat(s.unitPath()); (err == nil) != k.left {
+				t.Errorf("unit file: %v", err)
+			}
+			// Again, it finds nothing left to do, or the same.
+			if err := (unitImpl{}).Delete(c, &s, k.d); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestSaveUnitFile: what was at a unit's path goes back over the file tend
+// wrote there: a file with its mode and tend's mark, a link, or nothing.
+func TestSaveUnitFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.service")
+	needXattr(t, filepath.Dir(path), "x")
+	overwritten := func(before func()) {
+		t.Helper()
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+		before()
+		putBack, err := saveUnitFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := meta{Mode: "0644"}
+		if fi, err := os.Stat(filepath.Dir(path)); err == nil {
+			m.Owner, m.Group = statMeta(fi).Owner, statMeta(fi).Group
+		}
+		if err := writeFile(path, []byte("new"), m, nil, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := putBack(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	overwritten(func() {})
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("nothing there: %v", err)
+	}
+	overwritten(func() {
+		if err := os.Symlink("/dev/null", path); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if got, err := os.Readlink(path); got != "/dev/null" {
+		t.Fatalf("link: %q %v", got, err)
+	}
+	overwritten(func() {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString("old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := markCreated(f); err != nil {
+			t.Fatal(err)
+		}
+	})
+	b, err := os.ReadFile(path)
+	fi, _ := os.Stat(path)
+	if marked, _ := createdByTend(path); err != nil || string(b) != "old" || fi.Mode().Perm() != 0o600 || !marked {
+		t.Fatalf("file: %q %v, marked %v, %v", b, fi.Mode(), marked, err)
+	}
+}
+
 func TestStopRunning(t *testing.T) {
 	c := &resource.Ctx{Context: context.Background()}
 	// The fake systemctl answers is-active from a file, as the unit's state.
