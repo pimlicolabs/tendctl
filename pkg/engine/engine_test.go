@@ -1939,7 +1939,7 @@ func TestNeedsComeFirst(t *testing.T) {
 }
 
 // kvDeclared logs what each Delete sees in c.Declared: each key, with the
-// value of its spec.
+// value of its spec, and the key in c.Replacement.
 type kvDeclared struct {
 	kvImpl
 	seen *[]string
@@ -1949,6 +1949,9 @@ func (k kvDeclared) Delete(c *resource.Ctx, s *kvSpec, d kvData) error {
 	var declared []string
 	for _, key := range slices.Sorted(maps.Keys(c.Declared)) {
 		declared = append(declared, key+"="+c.Declared[key].(*kvSpec).Value)
+	}
+	if r, ok := c.Replacement.(*kvSpec); ok {
+		declared = append(declared, "then "+r.Key)
 	}
 	*k.seen = append(*k.seen, s.Key+": "+strings.Join(declared, ", "))
 	return k.kvImpl.Delete(c, s, d)
@@ -1977,9 +1980,9 @@ type kvDeclaredFirst struct{ kvDeclared }
 
 func (kvDeclaredFirst) DeleteBeforeReplace() {}
 
-// A removal also knows what is forgotten, which stays on the host, but not
-// the resource that takes the place of what is deleted, nor a forgotten
-// setting, which keeps nothing.
+// A removal also knows what is forgotten, which stays on the host, but not a
+// forgotten setting, which keeps nothing. The resource that takes the place
+// of what is deleted is told apart, in c.Replacement, for that delete only.
 func TestDeleteSeesForgotten(t *testing.T) {
 	f := newFixture(t)
 	var seen []string
@@ -1989,7 +1992,8 @@ func TestDeleteSeesForgotten(t *testing.T) {
 	c := res(t, "c", "kc", "3")
 	f.apply(res(t, "a", "ka", "1"), b, c)
 	f.apply(res(t, "a", "ka2", "1"), c)
-	if got, want := strings.Join(seen, "; "), "ka: kv kb=2, kv kc=3"; got != want {
+	f.apply(res(t, "a", "ka2", "1"))
+	if got, want := strings.Join(seen, "; "), "ka: kv kb=2, kv kc=3, then ka2; kc: kv ka2=1"; got != want {
 		t.Fatalf("seen %q, want %q", got, want)
 	}
 

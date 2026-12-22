@@ -276,11 +276,18 @@ func keptLines(c *resource.Ctx) *[]filePlace {
 	return resource.RunValue[[]filePlace](c, "file_line kept")
 }
 
-// keptByAnother reports whether a file_line in the config keeps the same
-// line in the same file.
+// keptByAnother reports whether a file_line in the config, the replacement
+// included, keeps the same line in the same file.
 func (s *FileLineSpec) keptByAnother(c *resource.Ctx) bool {
+	keeps := func(spec any) bool {
+		o, ok := spec.(*FileLineSpec)
+		return ok && !o.Absent && o.Line == s.Line && o.place() == s.place()
+	}
+	if keeps(c.Replacement) {
+		return true
+	}
 	for _, spec := range c.Declared {
-		if o, ok := spec.(*FileLineSpec); ok && !o.Absent && o.Line == s.Line && o.place() == s.place() {
+		if keeps(spec) {
 			return true
 		}
 	}

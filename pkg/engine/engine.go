@@ -137,10 +137,11 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			// what its old record deletes, which would then look adopted.
 			key := it.res.Type + " " + it.id
 			delete(c.Declared, key)
+			c.Replacement = it.spec
 			if err := remove(rec); err != nil {
 				return pl.plan, err
 			}
-			c.Declared[key] = it.spec
+			c.Declared[key], c.Replacement = it.spec, nil
 			current = addr
 		}
 		if it.change == nil {

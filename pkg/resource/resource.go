@@ -48,8 +48,12 @@ type Ctx struct {
 	// group resource manages; the spec tells a resource that keeps its
 	// object from one that wants it gone (absent). While the old record of a
 	// replaced resource is deleted first (DeleteBeforeReplace), the resource
-	// itself is not in it.
+	// itself is not in it, but in Replacement.
 	Declared map[string]any
+	// Replacement is the decoded spec of the resource that is created right
+	// after the record being deleted, or nil: a file_line whose replacement
+	// wants the same line leaves it where it is.
+	Replacement any
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
 	once   map[string]error
