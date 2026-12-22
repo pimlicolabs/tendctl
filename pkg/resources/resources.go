@@ -28,6 +28,7 @@ func Registry() resource.Registry {
 		UvTool,
 		UvPython,
 		NpmPackage,
+		PnpmPackage,
 		Group,
 		User,
 		AuthorizedKey,

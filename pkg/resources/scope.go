@@ -88,6 +88,37 @@ func (sc scope) command(name string, args []string, env ...string) resource.Comm
 	return resource.Command{Name: name, Args: args, Env: env, User: sc.Owner.Name}
 }
 
+// readFile reads the regular file path with the rights of sc.Owner, through
+// a command run as them: a path their tool printed, such as a package's
+// directory, can lead anywhere they choose, and tend, as root, would read
+// whatever it named. So it reads only what they can read themselves, links
+// to other volumes included. exists is false when they see nothing there:
+// no file, a dangling link, or a directory on the way they cannot search.
+// A file that is not regular, one they cannot read and one over 16 MiB are
+// errors.
+func (sc scope) readFile(c *resource.Ctx, path string) (content []byte, exists bool, err error) {
+	out, err := c.Output(sc.command("sh", []string{"-c", readFileScript, "sh", path}))
+	var exit *exec.ExitError
+	switch {
+	case errors.As(err, &exit) && exit.ExitCode() == 3:
+		return nil, false, nil
+	case errors.As(err, &exit) && exit.ExitCode() == 4:
+		return nil, false, fmt.Errorf("%s is not a regular file", path)
+	case err != nil:
+		return nil, false, fmt.Errorf("cannot read %s as %s: %w", path, sc.Owner.Name, err)
+	case len(out) > maxHomeFile:
+		return nil, false, fmt.Errorf("%s is larger than 16 MiB", path)
+	}
+	return []byte(out), true, nil
+}
+
+// readFileScript prints the file $1, at most one byte past 16 MiB of it,
+// and exits 3 when nothing is there, 4 when it is not a regular file (a
+// FIFO would block head).
+const readFileScript = `[ -e "$1" ] || exit 3
+[ -f "$1" ] || exit 4
+exec head -c 16777217 -- "$1"`
+
 // lookTool finds a tool: each candidate in first that is an absolute path
 // to a regular file with an execute bit, in order, then name on the
 // agent's PATH (E8), as an absolute path. ok is false when neither has it.

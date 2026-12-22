@@ -3,9 +3,12 @@ package resources
 import (
 	"context"
 	"os"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -154,5 +157,75 @@ func TestLookTool(t *testing.T) {
 	t.Setenv("PATH", ".")
 	if got, ok := sc.lookTool("cargo"); ok {
 		t.Errorf("lookTool through a relative PATH = %q", got)
+	}
+}
+
+func TestScopeReadFile(t *testing.T) {
+	me, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := scope{User: me.Username, Owner: account{Name: me.Username, Home: t.TempDir()}}
+	c := &resource.Ctx{Context: context.Background()}
+	dir, other := t.TempDir(), t.TempDir()
+	read := func(path string) (string, bool, error) {
+		content, exists, err := sc.readFile(c, path)
+		return string(content), exists, err
+	}
+
+	mustWrite(t, filepath.Join(dir, "package.json"), `{"name":"semver"}`, 0o644)
+	if got, ok, err := read(filepath.Join(dir, "package.json")); got != `{"name":"semver"}` || !ok || err != nil {
+		t.Errorf("a file: %q, %v, %v", got, ok, err)
+	}
+	// A link anywhere the user can read is followed: a home or pnpm's
+	// directory on another volume.
+	mustWrite(t, filepath.Join(other, "elsewhere.json"), "{}", 0o644)
+	mustLink(t, filepath.Join(other, "elsewhere.json"), filepath.Join(dir, "linked", "package.json"))
+	if got, ok, err := read(filepath.Join(dir, "linked", "package.json")); got != "{}" || !ok || err != nil {
+		t.Errorf("through an absolute link: %q, %v, %v", got, ok, err)
+	}
+	mustWrite(t, filepath.Join(dir, "empty"), "", 0o644)
+	if got, ok, err := read(filepath.Join(dir, "empty")); got != "" || !ok || err != nil {
+		t.Errorf("an empty file: %q, %v, %v", got, ok, err)
+	}
+	mustLink(t, filepath.Join(other, "missing"), filepath.Join(dir, "dangling"))
+	for _, p := range []string{filepath.Join(dir, "missing"), filepath.Join(dir, "missing", "package.json"), filepath.Join(dir, "dangling")} {
+		if got, ok, err := read(p); got != "" || ok || err != nil {
+			t.Errorf("%s: %q, %v, %v", p, got, ok, err)
+		}
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "fifo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{dir, filepath.Join(dir, "fifo")} {
+		if _, ok, err := read(p); ok || err == nil || err.Error() != p+" is not a regular file" {
+			t.Errorf("%s: %v, %v", p, ok, err)
+		}
+	}
+	mustWrite(t, filepath.Join(dir, "full"), strings.Repeat("a", 16<<20), 0o644)
+	if got, ok, err := read(filepath.Join(dir, "full")); len(got) != 16<<20 || !ok || err != nil {
+		t.Errorf("16 MiB: %d bytes, %v, %v", len(got), ok, err)
+	}
+	mustWrite(t, filepath.Join(dir, "big"), strings.Repeat("a", 16<<20+1), 0o644)
+	if _, ok, err := read(filepath.Join(dir, "big")); ok || err == nil || !strings.Contains(err.Error(), "larger than 16 MiB") {
+		t.Errorf("over 16 MiB: %v, %v", ok, err)
+	}
+
+	// What the user cannot read, root could: as root, these are read.
+	if os.Geteuid() == 0 {
+		return
+	}
+	mustWrite(t, filepath.Join(other, "closed", "secret"), "root-only", 0o600)
+	mustWrite(t, filepath.Join(other, "secret"), "root-only", 0o000)
+	if err := os.Chmod(filepath.Join(other, "closed"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(filepath.Join(other, "closed"), 0o755) })
+	if got, ok, err := read(filepath.Join(other, "closed", "secret")); got != "" || ok || err != nil {
+		t.Errorf("behind a directory the user cannot search: %q, %v, %v", got, ok, err)
+	}
+	if got, ok, err := read(filepath.Join(other, "secret")); got != "" || ok || err == nil ||
+		!strings.HasPrefix(err.Error(), "cannot read "+filepath.Join(other, "secret")+" as "+me.Username+": ") || strings.Contains(err.Error(), "root-only") {
+		t.Errorf("a file the user cannot read: %q, %v, %v", got, ok, err)
 	}
 }

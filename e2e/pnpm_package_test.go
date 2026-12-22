@@ -1,0 +1,814 @@
+package e2e
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+)
+
+// pnpm 12.30.1's release for Linux on x86-64: the pnpm binary, which needs
+// no Node.js, and its dist directory.
+const (
+	pnpmReleaseURL    = "https://github.com/pnpm/pnpm/releases/download/v12.30.1/pnpm-linux-x64.tar.gz"
+	pnpmReleaseSHA256 = "49bb526fbc273538be733746d044ac016f20b12c74bf57dd35f5296c433ca2c2"
+)
+
+// pnpmPath sets the PATH tend's agent has, which sudo's secure_path on a
+// droplet lacks /usr/local/bin from.
+const pnpmPath = "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin;"
+
+// pnpmSetup installs Node.js and pnpm outside tend, as fixtures, so that
+// pnpm is on the agent's PATH: pnpm 10, 11 and 12 on both families.
+// Node.js stays installed on a shared host; pnpm goes.
+func pnpmSetup(h *host) {
+	h.t.Helper()
+	major, _, _ := strings.Cut(h.os.VersionID, ".")
+	switch {
+	case h.os.ID == "ubuntu" && h.os.VersionID == "22.04":
+		// Node.js 12 runs no pnpm from npm: pnpm 12's own binary.
+		pnpmApt(h, "nodejs", "ca-certificates", "curl")
+		h.fixture("mkdir /opt/tend-pnpm && curl -fsSL -o /var/tmp/tend-pnpm.tgz "+pnpmReleaseURL+
+			" && echo '"+pnpmReleaseSHA256+"  /var/tmp/tend-pnpm.tgz' | sha256sum -c --quiet"+
+			" && tar -xzf /var/tmp/tend-pnpm.tgz -C /opt/tend-pnpm && rm /var/tmp/tend-pnpm.tgz"+
+			" && ln -s /opt/tend-pnpm/pnpm /usr/local/bin/pnpm",
+			"rm -rf /opt/tend-pnpm /var/tmp/tend-pnpm.tgz /usr/local/bin/pnpm")
+	case h.os.ID == "fedora":
+		// Fedora's own: pnpm 10, with Node.js 22.
+		h.fixture("dnf install -y -q pnpm >/dev/null", "dnf remove -y -q pnpm >/dev/null")
+	default:
+		version := "12.30.1"
+		switch {
+		case h.os.ID == "debian":
+			version = "10.34.10"
+		case h.os.ID == "almalinux" && major == "10":
+			version = "11.29.1"
+		}
+		switch {
+		case h.family == "debian":
+			pnpmApt(h, "nodejs", "npm")
+		case major == "8" || major == "9":
+			// Node.js 10 and 16 run no pnpm: the module stream of 22.
+			h.sh("dnf module enable -y -q nodejs:22 >/dev/null")
+			fallthrough
+		default:
+			h.install("nodejs", "npm")
+		}
+		h.fixture("npm install --global --no-audit --no-fund pnpm@"+version+" >/dev/null",
+			pnpmPath+" npm uninstall --global pnpm >/dev/null")
+	}
+}
+
+// pnpmApt installs packages with apt, without the packages they
+// recommend: npm's, git and through node-gyp a compiler, nearly double
+// what it installs. They stay installed on a shared host.
+func pnpmApt(h *host, pkgs ...string) {
+	h.t.Helper()
+	h.sh("export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends " + strings.Join(pkgs, " ") + " >/dev/null")
+}
+
+// pnpmLeftovers removes, once the test is done, what pnpm leaves in a
+// home: its store and global packages, cache and state, and the
+// directories made for them.
+func pnpmLeftovers(h *host, home string) {
+	h.t.Helper()
+	for _, dir := range []string{".local/share/pnpm", ".local/state/pnpm", ".cache/pnpm", ".config/pnpm"} {
+		p := home
+		for _, elem := range strings.Split(dir, "/") {
+			p = path.Join(p, elem)
+			if !h.exists(p) {
+				h.fixture("true", "rm -rf "+p)
+				break
+			}
+		}
+	}
+}
+
+// pnpmAs runs pnpm as user by hand, in a login shell with the environment
+// pnpm setup gives it, and returns what it printed.
+func pnpmAs(h *host, user, args string) string {
+	h.t.Helper()
+	return h.as(user, `export PNPM_HOME="$HOME/.local/share/pnpm"; export PATH="$PNPM_HOME/bin:$PNPM_HOME:/usr/local/bin:$PATH"; pnpm `+args)
+}
+
+// pnpmGlobals is what pnpm list --global shows of user's packages: name →
+// version and directory.
+func pnpmGlobals(h *host, user string) map[string]struct{ Version, Path string } {
+	h.t.Helper()
+	out := pnpmAs(h, user, "list --global --depth=0 --json 2>/dev/null")
+	var projects []struct {
+		Dependencies map[string]struct{ Version, Path string }
+	}
+	i := strings.Index(out, "[")
+	if i < 0 || json.NewDecoder(strings.NewReader(out[i:])).Decode(&projects) != nil {
+		h.t.Fatalf("pnpm list: %q", out)
+	}
+	pkgs := map[string]struct{ Version, Path string }{}
+	for _, p := range projects {
+		for name, d := range p.Dependencies {
+			pkgs[name] = d
+		}
+	}
+	return pkgs
+}
+
+// pnpmVersion is the version of name pnpm lists for user, "" when none.
+func pnpmVersion(h *host, user, name string) string {
+	h.t.Helper()
+	return pnpmGlobals(h, user)[name].Version
+}
+
+// pnpmBinDir is pnpm's global bin directory for user.
+func pnpmBinDir(h *host, user string) string {
+	h.t.Helper()
+	return strings.TrimSpace(pnpmAs(h, user, "bin --global"))
+}
+
+// pnpmApplyErr plans and applies g, and returns the apply's error.
+func pnpmApplyErr(h *host, g *graph.Graph) error {
+	h.t.Helper()
+	_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+	return err
+}
+
+// pnpmDiff is a change's or drift's diff as "attr: old -> new" lines.
+func pnpmDiff(d []engine.FieldDiff) string {
+	var out []string
+	for _, f := range d {
+		out = append(out, fmt.Sprintf("%s: %v -> %v", f.Attr, f.Old, f.New))
+	}
+	return strings.Join(out, "\n")
+}
+
+// pnpmSemver is a pnpm_package of semver for user, at version unless it is
+// empty.
+func pnpmSemver(h *host, user, version string) *graph.Graph {
+	h.t.Helper()
+	attr := ""
+	if version != "" {
+		attr = `version = "` + version + `"`
+	}
+	return h.graph(`
+pnpm_package "semver" {
+  user = "` + user + `"
+  name = "semver"
+  ` + attr + `
+}`)
+}
+
+// TestPnpmPackageLifecycle: install, upgrade, a version and a command
+// changed by hand, and removal.
+func TestPnpmPackageLifecycle(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tester")
+
+		p := h.apply(pnpmSemver(h, "tester", "7.6.0"))
+		if got := summary(p); got != "pnpm_package.semver:create" {
+			t.Fatalf("got %s", got)
+		}
+		if id := p.Changes[0].ID; id != "tester: semver" {
+			t.Fatalf("id %q", id)
+		}
+		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" {
+			t.Fatalf("semver %q", v)
+		}
+		bin := pnpmBinDir(h, "tester")
+		if got := h.as("tester", bin+"/semver 1.2.3"); got != "1.2.3\n" {
+			t.Fatalf("semver 1.2.3: %q", got)
+		}
+
+		// Another version is an update.
+		p = h.apply(pnpmSemver(h, "tester", "7.6.2"))
+		if got := summary(p); got != "pnpm_package.semver:update" || pnpmDiff(p.Changes[0].Diff) != "version: 7.6.0 -> 7.6.2" {
+			t.Fatalf("got %s %s", got, pnpmDiff(p.Changes[0].Diff))
+		}
+		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.2" {
+			t.Fatalf("semver %q", v)
+		}
+
+		// A version changed by hand is drift, and set back.
+		pnpmAs(h, "tester", "add --global semver@7.6.0")
+		p = h.plan(pnpmSemver(h, "tester", "7.6.2"))
+		if len(p.Drift) != 1 || pnpmDiff(p.Drift[0].Diff) != "version: 7.6.2 -> 7.6.0" || summary(p) != "pnpm_package.semver:update" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(pnpmSemver(h, "tester", "7.6.2"))
+		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.2" {
+			t.Fatalf("semver %q", v)
+		}
+
+		// A command deleted by hand is a problem, and linked again.
+		h.sh("rm " + bin + "/semver")
+		p = h.plan(pnpmSemver(h, "tester", "7.6.2"))
+		if want := "problems: <nil> -> [" + bin + "/semver is missing]"; len(p.Drift) != 1 || pnpmDiff(p.Drift[0].Diff) != want || summary(p) != "pnpm_package.semver:update" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(pnpmSemver(h, "tester", "7.6.2"))
+		if got := h.as("tester", bin+"/semver 1.2.3"); got != "1.2.3\n" {
+			t.Fatalf("semver 1.2.3: %q", got)
+		}
+		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.2" {
+			t.Fatalf("semver %q", v)
+		}
+
+		// Removing it uninstalls it.
+		if got := summary(h.apply(h.graph(""))); got != "pnpm_package.semver:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if v := pnpmVersion(h, "tester", "semver"); v != "" {
+			t.Fatalf("semver %q still installed", v)
+		}
+		if h.exists(bin + "/semver") {
+			t.Fatal("semver's command is still there")
+		}
+	})
+}
+
+// TestPnpmPackageUnpinned: without version, pnpm takes the latest, and
+// another version installed by hand is no drift.
+func TestPnpmPackageUnpinned(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tester")
+		g := h.graph(`
+pnpm_package "semver" {
+  user = "tester"
+  name = "semver"
+}
+pnpm_package "types" {
+  user = "tester"
+  name = "@types/semver"
+}`)
+		p := h.apply(g)
+		if got := summary(p); got != "pnpm_package.semver:create pnpm_package.types:create" {
+			t.Fatalf("got %s", got)
+		}
+		if id := p.Changes[1].ID; id != "tester: @types/semver" {
+			t.Fatalf("id %q", id)
+		}
+		pkgs := pnpmGlobals(h, "tester")
+		if pkgs["semver"].Version == "" || pkgs["@types/semver"].Version == "" {
+			t.Fatalf("installed: %+v", pkgs)
+		}
+
+		// An older version, installed by hand, is no drift.
+		pnpmAs(h, "tester", "add --global semver@7.6.0")
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan: %+v", p)
+		}
+
+		if got := summary(h.apply(h.graph(""))); got != "pnpm_package.semver:delete pnpm_package.types:delete" && got != "pnpm_package.types:delete pnpm_package.semver:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if pkgs := pnpmGlobals(h, "tester"); len(pkgs) != 0 {
+			t.Fatalf("still installed: %+v", pkgs)
+		}
+	})
+}
+
+// TestPnpmPackageAdoptedIsRestored: a package installed before tend gets
+// its version back when the resource pinned another; unpinned, it stays as
+// it is.
+func TestPnpmPackageAdoptedIsRestored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tester")
+		pnpmAs(h, "tester", "add --global semver@7.6.0")
+
+		if got := summary(h.apply(pnpmSemver(h, "tester", "7.6.2"))); got != "pnpm_package.semver:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.2" {
+			t.Fatalf("semver %q", v)
+		}
+		if got := summary(h.apply(h.graph(""))); got != "pnpm_package.semver:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" {
+			t.Fatalf("not restored: semver %q", v)
+		}
+
+		// Unpinned: adopting it changes nothing, and removing it leaves it.
+		if got := summary(h.apply(pnpmSemver(h, "tester", ""))); got != "pnpm_package.semver:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" {
+			t.Fatalf("semver %q", v)
+		}
+		h.apply(h.graph(""))
+		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" {
+			t.Fatalf("semver %q after removal", v)
+		}
+	})
+}
+
+// TestPnpmPackageBuildScripts: build_scripts runs esbuild's install
+// script, which puts its binary in place, without approving it in pnpm's
+// configuration; without it, pnpm skips the script.
+func TestPnpmPackageBuildScripts(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		if v := strings.TrimPrefix(strings.TrimSpace(h.sh("node --version")), "v"); func() bool {
+			major, _, _ := strings.Cut(v, ".")
+			n, err := strconv.Atoi(major)
+			return err != nil || n < 18
+		}() {
+			t.Skipf("esbuild 0.24 needs Node.js 18; this host has %s", v)
+		}
+		h.user("tester")
+		cfg := func(build bool) *graph.Graph {
+			return h.graph(`
+pnpm_package "esbuild" {
+  user          = "tester"
+  name          = "esbuild"
+  version       = "0.24.0"
+  build_scripts = ` + strconv.FormatBool(build) + `
+}`)
+		}
+		start := func() string {
+			t.Helper()
+			dir := pnpmGlobals(h, "tester")["esbuild"].Path
+			if dir == "" {
+				t.Fatal("esbuild is not installed")
+			}
+			return h.sh("head -c 4 " + dir + "/bin/esbuild | od -An -c | tr -d ' '")
+		}
+
+		// Without build_scripts first: pnpm's side-effects cache would
+		// otherwise put back the binary a build made.
+		h.apply(cfg(false))
+		if got := start(); !strings.HasPrefix(got, "#!") {
+			t.Fatalf("bin/esbuild starts with %q: its install script ran", got)
+		}
+		h.apply(h.graph(""))
+
+		h.apply(cfg(true))
+		if got := start(); got != "177ELF\n" {
+			t.Fatalf("bin/esbuild starts with %q, not the binary's ELF header", got)
+		}
+		// pnpm 10 keeps approvals in global/5/pnpm-workspace.yaml, 12 in
+		// ~/.config/pnpm/config.yaml.
+		if got := h.sh("grep -rl esbuild /home/tester/.config /home/tester/.npmrc /home/tester/.local/share/pnpm/global/*/pnpm-workspace.yaml " +
+			"/home/tester/.local/share/pnpm/global/*/*/pnpm-workspace.yaml 2>/dev/null || true"); got != "" {
+			t.Fatalf("pnpm's configuration names esbuild: %s", got)
+		}
+	})
+}
+
+// TestPnpmPackageInTheSameApply: one apply makes the user and their home,
+// installs pnpm and the package; removing them all takes the package out
+// before pnpm.
+func TestPnpmPackageInTheSameApply(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.install("ca-certificates")
+		g := h.graph(`
+user "dev" {
+  name = "tend-dev"
+  home = "/home/tend-dev"
+}
+directory "home" {
+  path  = "/home/tend-dev"
+  owner = user.dev.name
+  group = user.dev.name
+}
+download "pnpm" {
+  url    = "` + pnpmReleaseURL + `"
+  path   = "/var/tmp/tend-pnpm.tgz"
+  sha256 = "` + pnpmReleaseSHA256 + `"
+}
+archive "pnpm" {
+  path   = "/opt/tend-pnpm"
+  source = download.pnpm.path
+  sha256 = download.pnpm.sha256
+}
+symlink "pnpm" {
+  path   = "/usr/local/bin/pnpm"
+  target = "${archive.pnpm.path}/pnpm"
+}
+pnpm_package "semver" {
+  user       = user.dev.name
+  name       = "semver"
+  version    = "7.6.0"
+  depends_on = [directory.home, symlink.pnpm]
+}`)
+		// Every resource changes, pnpm_package after what it depends on, and
+		// removed before it.
+		order := func(p *engine.Plan, action string) {
+			t.Helper()
+			got := strings.Fields(summary(p))
+			pos := map[string]int{}
+			for i, c := range got {
+				pos[c] = i
+			}
+			for _, a := range []string{"user.dev", "directory.home", "download.pnpm", "archive.pnpm", "symlink.pnpm", "pnpm_package.semver"} {
+				if _, ok := pos[a+":"+action]; !ok || len(got) != 6 {
+					t.Fatalf("got %s", got)
+				}
+			}
+			pkg := pos["pnpm_package.semver:"+action]
+			for _, dep := range []string{"directory.home", "symlink.pnpm"} {
+				if (pos[dep+":"+action] < pkg) != (action == "create") {
+					t.Fatalf("order: %s", got)
+				}
+			}
+		}
+		order(h.apply(g), "create")
+		if v := pnpmVersion(h, "tend-dev", "semver"); v != "7.6.0" {
+			t.Fatalf("semver %q", v)
+		}
+		order(h.apply(h.graph("")), "delete")
+		if h.exists("/usr/local/bin/pnpm") || h.exists("/opt/tend-pnpm") || h.exists("/home/tend-dev") {
+			t.Fatal("pnpm or the home is still there")
+		}
+	})
+}
+
+// TestPnpmPackageFindsPnpmHome: the pnpm in the user's PNPM_HOME comes
+// first, the one in its bin directory before the one in PNPM_HOME itself,
+// as in the PATH pnpm setup gives; without them, the one on PATH.
+func TestPnpmPackageFindsPnpmHome(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tester")
+		real := strings.TrimSpace(h.sh(pnpmPath + " command -v pnpm"))
+		home := "/home/tester/.local/share/pnpm"
+		// A pnpm that logs how it is run, then runs the one on PATH.
+		wrapper := func(at, log string) {
+			t.Helper()
+			h.sh("install -d -o tester -g tester /home/tester/.local /home/tester/.local/share " + home + " " + home + "/bin && " +
+				"printf '#!/bin/sh\\necho \"$*\" >> " + log + "\\nexec " + real + " \"$@\"\\n' > " + at + " && chown tester:tester " + at + " && chmod 0755 " + at)
+		}
+		logged := func(log string) string {
+			t.Helper()
+			return h.sh("cat " + log + " 2>/dev/null || true")
+		}
+
+		wrapper(home+"/pnpm", "/home/tester/home.log")
+		h.apply(pnpmSemver(h, "tester", "7.6.0"))
+		if got := logged("/home/tester/home.log"); !strings.Contains(got, "list --global --depth=0 --json --config.global-bin-dir="+home+"\n") || !strings.Contains(got, "add --global semver@7.6.0\n") {
+			t.Fatalf("PNPM_HOME/pnpm ran: %q", got)
+		}
+
+		wrapper(home+"/bin/pnpm", "/home/tester/bin.log")
+		h.apply(h.graph(""))
+		if got := logged("/home/tester/bin.log"); !strings.Contains(got, "remove --global semver\n") {
+			t.Fatalf("PNPM_HOME/bin/pnpm ran: %q", got)
+		}
+		if got := logged("/home/tester/home.log"); strings.Contains(got, "remove") {
+			t.Fatalf("PNPM_HOME/pnpm ran: %q", got)
+		}
+
+		h.sh("rm " + home + "/pnpm " + home + "/bin/pnpm /home/tester/home.log /home/tester/bin.log")
+		h.apply(pnpmSemver(h, "tester", "7.6.0"))
+		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" || h.exists("/home/tester/home.log") || h.exists("/home/tester/bin.log") {
+			t.Fatalf("semver %q, or a wrapper ran", v)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
+// TestPnpmPackageErrors: what cannot be done fails, and a failed install
+// leaves nothing.
+func TestPnpmPackageErrors(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tester")
+		fails := func(g *graph.Graph, want string) {
+			t.Helper()
+			if err := pnpmApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("err = %v, want %q", err, want)
+			}
+		}
+
+		// A user without a home: the plan creates; the apply fails.
+		h.fixture("useradd --no-create-home --home-dir /home/tend-nohome tend-nohome", "userdel tend-nohome")
+		g := pnpmSemver(h, "tend-nohome", "7.6.0")
+		if got := summary(h.plan(g)); got != "pnpm_package.semver:create" {
+			t.Fatalf("got %s", got)
+		}
+		fails(g, "home directory /home/tend-nohome of tend-nohome does not exist: create it first, with a directory resource in depends_on")
+
+		// A version the registry lacks: pnpm's error, and nothing installed.
+		g = pnpmSemver(h, "tester", "99.0.0")
+		fails(g, "ERR_PNPM_NO_MATCHING_VERSION")
+		if v := pnpmVersion(h, "tester", "semver"); v != "" {
+			t.Fatalf("semver %q installed", v)
+		}
+		if got := summary(h.plan(g)); got != "pnpm_package.semver:create" {
+			t.Fatalf("got %s", got)
+		}
+
+		// Without pnpm, the package reads as absent, and installing it fails.
+		pnpm := strings.TrimSpace(h.sh(pnpmPath + " command -v pnpm"))
+		hide := func() {
+			t.Helper()
+			h.fixture("mv "+pnpm+" "+pnpm+".tend-hidden && "+pnpmPath+" ! command -v pnpm",
+				"if [ -L "+pnpm+".tend-hidden ] || [ -e "+pnpm+".tend-hidden ]; then mv "+pnpm+".tend-hidden "+pnpm+"; fi")
+		}
+		show := func() {
+			t.Helper()
+			h.sh("mv " + pnpm + ".tend-hidden " + pnpm)
+		}
+		hide()
+		g = pnpmSemver(h, "tester", "7.6.0")
+		if got := summary(h.plan(g)); got != "pnpm_package.semver:create" {
+			t.Fatalf("got %s", got)
+		}
+		fails(g, "pnpm is not installed: install it first, with an apt_package or dnf_package in depends_on")
+		show()
+
+		// Removing a package without pnpm fails.
+		h.apply(g)
+		hide()
+		fails(h.graph(""), `pnpm is needed to remove pnpm_package "tester: semver": remove it before pnpm (depends_on), or set lifecycle { on_remove = "forget" }`)
+		show()
+		h.apply(h.graph(""))
+		if v := pnpmVersion(h, "tester", "semver"); v != "" {
+			t.Fatalf("semver %q still installed", v)
+		}
+	})
+}
+
+// TestPnpmPackageRoot: root's own global packages, in /root. On a droplet
+// tend runs under sudo, which sets SUDO_USER: pnpm 12 refuses to add
+// global packages with it, and tend's commands do not pass it.
+func TestPnpmPackageRoot(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		pnpmLeftovers(h, "/root")
+		p := h.apply(pnpmSemver(h, "root", "7.6.0"))
+		if got := summary(p); got != "pnpm_package.semver:create" || p.Changes[0].ID != "root: semver" {
+			t.Fatalf("got %s %s", got, p.Changes[0].ID)
+		}
+		if v := pnpmVersion(h, "root", "semver"); v != "7.6.0" {
+			t.Fatalf("semver %q", v)
+		}
+		bin := pnpmBinDir(h, "root")
+		if !strings.HasPrefix(bin, "/root/.local/share/pnpm") {
+			t.Fatalf("bin directory %q", bin)
+		}
+		if got := h.as("root", bin+"/semver 1.2.3"); got != "1.2.3\n" {
+			t.Fatalf("semver 1.2.3: %q", got)
+		}
+		h.apply(h.graph(""))
+		if v := pnpmVersion(h, "root", "semver"); v != "" {
+			t.Fatalf("semver %q still installed", v)
+		}
+	})
+}
+
+// TestPnpmPackageFailedCreateRollsBack: a Create whose check fails after
+// pnpm add changed the package puts it back as it was, as the engine keeps
+// no record of it: an adopted package gets its version back, and one tend
+// installed is removed.
+func TestPnpmPackageFailedCreateRollsBack(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tester")
+		pnpmAs(h, "tester", "add --global semver@7.6.0")
+		bin := pnpmBinDir(h, "tester")
+		real := strings.TrimSpace(h.sh(pnpmPath + " command -v pnpm"))
+		// tester's own pnpm, found first: its add of semver 7.6.2 succeeds
+		// but leaves the command unlinked, so tend's check fails.
+		wrapper := "/home/tester/.local/share/pnpm/bin/pnpm"
+		h.sh("install -d -o tester -g tester " + path.Dir(wrapper) + " && cat > " + wrapper + " <<'EOF'\n" +
+			"#!/bin/sh\n" +
+			real + " \"$@\" || exit\n" +
+			"if [ \"$*\" = \"add --global semver@7.6.2\" ]; then rm -f \"$(" + real + " bin --global)/semver\"; fi\n" +
+			"EOF\n" +
+			"chown tester:tester " + wrapper + " && chmod 0755 " + wrapper)
+		g := pnpmSemver(h, "tester", "7.6.2")
+		failed := func(want string) {
+			t.Helper()
+			if got := summary(h.plan(g)); got != want {
+				t.Fatalf("got %s, want %s", got, want)
+			}
+			if err := pnpmApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "pnpm did not link semver into "+bin) {
+				t.Fatalf("err = %v", err)
+			}
+		}
+
+		failed("pnpm_package.semver:create(adopt)")
+		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" || !h.exists(bin+"/semver") {
+			t.Fatalf("tester's semver 7.6.0 not put back: semver %q, or its command gone", v)
+		}
+		// Nothing was recorded: the next plan adopts 7.6.0 again.
+		if got := summary(h.plan(g)); got != "pnpm_package.semver:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+
+		pnpmAs(h, "tester", "remove --global semver")
+		failed("pnpm_package.semver:create")
+		if v := pnpmVersion(h, "tester", "semver"); v != "" {
+			t.Fatalf("semver %q left installed", v)
+		}
+
+		h.sh("rm " + wrapper)
+		h.apply(h.graph(""))
+	})
+}
+
+// TestPnpmPackageHomeGivenInTheSameApply: a plan creates nothing in the
+// user's home, though pnpm 10 and 11 make PNPM_HOME to list global
+// packages; so the plan of a user who cannot write their home yet shows
+// the package, and one apply gives them the home and installs it.
+func TestPnpmPackageHomeGivenInTheSameApply(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tester")
+		if got := summary(h.plan(pnpmSemver(h, "tester", "7.6.0"))); got != "pnpm_package.semver:create" {
+			t.Fatalf("got %s", got)
+		}
+		if h.exists("/home/tester/.local/share/pnpm") {
+			t.Fatal("the plan made tester's PNPM_HOME")
+		}
+
+		h.fixture("useradd --no-create-home --home-dir /home/tend-rooted --shell /bin/bash tend-rooted && mkdir /home/tend-rooted",
+			"userdel tend-rooted; rm -rf /home/tend-rooted")
+		g := h.graph(`
+directory "home" {
+  path  = "/home/tend-rooted"
+  owner = "tend-rooted"
+  group = "tend-rooted"
+}
+pnpm_package "semver" {
+  user       = "tend-rooted"
+  name       = "semver"
+  version    = "7.6.0"
+  depends_on = [directory.home]
+}`)
+		if got := summary(h.apply(g)); !strings.Contains(" "+got+" ", " directory.home:create(adopt) ") || !strings.Contains(" "+got+" ", " pnpm_package.semver:create ") {
+			t.Fatalf("got %s", got)
+		}
+		if v := pnpmVersion(h, "tend-rooted", "semver"); v != "7.6.0" {
+			t.Fatalf("semver %q", v)
+		}
+		h.apply(h.graph(""))
+		if v := pnpmVersion(h, "tend-rooted", "semver"); v != "" {
+			t.Fatalf("semver %q still installed", v)
+		}
+	})
+}
+
+// TestPnpmPackageReadsAsTheUser: tend reads a package's package.json with
+// the user's rights, wherever pnpm says the package is. tester puts a link
+// in its place: one to a file only root can read shows nothing of the file
+// (pnpm 10 lists the package, and tend sees no package.json; pnpm 11 and
+// later read the manifest themselves, as tester, and fail the plan), one
+// to a file anybody can read is read like tester's own.
+func TestPnpmPackageReadsAsTheUser(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tester")
+		g := pnpmSemver(h, "tester", "7.6.0")
+		h.apply(g)
+		dir := pnpmGlobals(h, "tester")["semver"].Path
+		bin := pnpmBinDir(h, "tester")
+		const leak = `{"name":"semver","bin":{"tend-root-only-word":"bin/semver.js"}}`
+		h.fixture("printf '"+leak+"' > /root/tend-leak.json && chmod 600 /root/tend-leak.json && "+
+			"printf '"+leak+"' > /etc/tend-leak.json && chmod 644 /etc/tend-leak.json",
+			"rm -f /root/tend-leak.json /etc/tend-leak.json")
+		h.as("tester", "cp "+dir+"/package.json $HOME/pj.bak")
+		for _, target := range []string{"/root/tend-leak.json", "/etc/tend-leak.json"} {
+			h.as("tester", "rm "+dir+"/package.json && ln -s "+target+" "+dir+"/package.json")
+			p, err := h.target.Plan(t.Context(), g)
+			shown := ""
+			if err != nil {
+				shown = err.Error()
+			} else {
+				for _, d := range p.Drift {
+					shown += pnpmDiff(d.Diff) + "\n"
+				}
+				for _, c := range p.Changes {
+					shown += pnpmDiff(c.Diff) + "\n"
+				}
+			}
+			h.as("tester", "rm "+dir+"/package.json && cp $HOME/pj.bak "+dir+"/package.json")
+			switch want := bin + "/tend-root-only-word is missing"; {
+			case target == "/root/tend-leak.json" && strings.Contains(shown, "tend-root-only-word"):
+				t.Errorf("the plan shows the content of %s, through tester's link:\n%s", target, shown)
+			case target == "/etc/tend-leak.json" && !strings.Contains(shown, want):
+				t.Errorf("link to %s, which tester can read: the plan shows %q, not %q", target, shown, want)
+			}
+		}
+		h.as("tester", "rm $HOME/pj.bak")
+		h.apply(h.graph(""))
+	})
+}
+
+// TestPnpmPackageLinkedHome: a user whose home is a link to another volume
+// (/home/x on /srv/x, as /home on /var/home on Fedora's atomic editions).
+// pnpm prints the package's directory with the link resolved, and tend
+// reads it there; pnpm 10, which fails every command after the first in a
+// PNPM_HOME reached through a link, gets the home's real path, so an
+// update and the removal work too.
+func TestPnpmPackageLinkedHome(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		const user = "tend-pnpm-linked"
+		h.fixture("mkdir -p /srv/"+user+" && useradd --no-create-home --home-dir /home/"+user+" --shell /bin/bash "+user+
+			" && ln -s /srv/"+user+" /home/"+user+" && chown "+user+":"+user+" /srv/"+user,
+			"userdel "+user+"; rm -rf /home/"+user+" /srv/"+user)
+		g := pnpmSemver(h, user, "7.6.0")
+		if got := summary(h.apply(g)); got != "pnpm_package.semver:create" {
+			t.Fatalf("got %s", got)
+		}
+		if v := pnpmVersion(h, user, "semver"); v != "7.6.0" {
+			t.Fatalf("semver %q", v)
+		}
+		bin := pnpmBinDir(h, user)
+		if got := h.as(user, bin+"/semver 1.2.3"); got != "1.2.3\n" {
+			t.Fatalf("semver 1.2.3: %q", got)
+		}
+
+		// Its commands are checked: one deleted by hand is drift, linked
+		// again.
+		h.sh("rm " + bin + "/semver")
+		p := h.plan(g)
+		if len(p.Drift) != 1 || !strings.HasSuffix(pnpmDiff(p.Drift[0].Diff), "/semver is missing]") {
+			t.Fatalf("drift: %+v", p.Drift)
+		}
+		h.apply(g)
+		if got := h.as(user, bin+"/semver 1.2.3"); got != "1.2.3\n" {
+			t.Fatalf("semver 1.2.3: %q", got)
+		}
+
+		if got := summary(h.apply(pnpmSemver(h, user, "7.6.2"))); got != "pnpm_package.semver:update" {
+			t.Fatalf("got %s", got)
+		}
+		if v := pnpmVersion(h, user, "semver"); v != "7.6.2" {
+			t.Fatalf("semver %q", v)
+		}
+		if got := summary(h.apply(h.graph(""))); got != "pnpm_package.semver:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if v := pnpmVersion(h, user, "semver"); v != "" {
+			t.Fatalf("semver %q still installed", v)
+		}
+	})
+}
+
+// TestPnpmPackageLinkedPnpmHome: tester's ~/.local/share/pnpm, with pnpm's
+// global directory and store, is a link to another volume. A package
+// installed by hand is adopted and its commands checked there; removal
+// leaves it. (pnpm 10 fails a second change made through such a link, as
+// tester's own pnpm does: the test changes nothing with pnpm after
+// tester's install.)
+func TestPnpmPackageLinkedPnpmHome(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tester")
+		h.fixture("mkdir /srv/tend-pnpm-tester && chown tester:tester /srv/tend-pnpm-tester", "rm -rf /srv/tend-pnpm-tester")
+		h.as("tester", "mkdir -p ~/.local/share && ln -s /srv/tend-pnpm-tester ~/.local/share/pnpm")
+		pnpmAs(h, "tester", "add --global semver@7.6.0")
+		if dir := pnpmGlobals(h, "tester")["semver"].Path; !strings.HasPrefix(dir, "/srv/tend-pnpm-tester/") {
+			t.Fatalf("pnpm lists semver in %s", dir)
+		}
+		g := pnpmSemver(h, "tester", "7.6.0")
+		if got := summary(h.apply(g)); got != "pnpm_package.semver:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+
+		bin := pnpmBinDir(h, "tester")
+		h.as("tester", "mv "+bin+"/semver "+bin+"/semver.bak")
+		p := h.plan(g)
+		if want := "problems: <nil> -> [" + bin + "/semver is missing]"; len(p.Drift) != 1 || pnpmDiff(p.Drift[0].Diff) != want {
+			t.Fatalf("drift: %+v", p.Drift)
+		}
+		h.as("tester", "mv "+bin+"/semver.bak "+bin+"/semver")
+
+		if got := summary(h.apply(h.graph(""))); got != "pnpm_package.semver:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" {
+			t.Fatalf("semver %q after removing the adopted package", v)
+		}
+	})
+}
+
+// TestPnpmPackagePlanLeavesPnpmHome: a plan creates nothing in a PNPM_HOME
+// that holds only pnpm's store, as using pnpm in projects leaves it, where
+// pnpm 11 would make its global bin directory to list global packages.
+func TestPnpmPackagePlanLeavesPnpmHome(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tester")
+		h.as("tester", "mkdir -p ~/.local/share/pnpm/store")
+		version := strings.TrimSpace(pnpmAs(h, "tester", "--version"))
+		list := func() string { return h.sh("ls -1aR /home/tester/.local/share/pnpm") }
+		before := list()
+		if got := summary(h.plan(pnpmSemver(h, "tester", "7.6.0"))); got != "pnpm_package.semver:create" {
+			t.Fatalf("got %s", got)
+		}
+		if after := list(); after != before {
+			t.Errorf("pnpm %s: the plan changed tester's PNPM_HOME:\nbefore:\n%s\nafter:\n%s", version, before, after)
+		}
+	})
+}
