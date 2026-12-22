@@ -60,7 +60,7 @@ func (s *AptPackageSpec) Normalize() error {
 // otherwise only whether the package is installed matters, and unattended
 // upgrades changing the version are not drift. Hold is always observed,
 // so a hold made by hand is drift. With absent, only Absent: whether no
-// architecture of the package is installed.
+// architecture of the package is on the host, not even in part.
 type aptObserved struct {
 	Version string `json:"version,omitempty"`
 	Hold    bool   `json:"hold"`
@@ -71,7 +71,7 @@ type aptImpl struct{}
 
 // AptPackage manages an apt package.
 var AptPackage = resource.Define[AptPackageSpec, aptObserved, struct{}]("apt_package",
-	"An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host. Removing it uninstalls the package, held or not, with the packages that depend on it, but keeps it while one of those is an apt_package in the config; with absent, the package stays uninstalled.",
+	"An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host. Removing it uninstalls the package, held or not, with the packages that depend on it, and leaves configuration files and the dependencies it brought. The package stays when one that depends on it is an apt_package in the config or forgotten in the same apply, or is on hold; with absent, it stays uninstalled.",
 	false, aptImpl{})
 
 // ID is the name without a qualifier of the host's architecture, which
@@ -156,7 +156,7 @@ func (aptImpl) Read(c *resource.Ctx, s *AptPackageSpec) (aptObserved, bool, erro
 	}
 	if s.Absent {
 		// The resource is the absence: it always exists.
-		return aptObserved{Absent: !anyInstalled(lines)}, true, nil
+		return aptObserved{Absent: !anyPresent(lines)}, true, nil
 	}
 	// Installed in no architecture: whichever apt takes the name for is not
 	// installed, and apt need not be asked.
@@ -325,7 +325,7 @@ func aptMark(c *resource.Ctx, verb string, names ...string) error {
 	return err
 }
 
-// aptKeepOff removes every installed architecture of the package, or the
+// aptKeepOff removes every architecture of the package on the host, or the
 // one the name is qualified with, for absent. It fails, removing nothing,
 // while other installed packages depend on it, which apt-get -y remove
 // would remove with it.
@@ -336,7 +336,7 @@ func aptKeepOff(c *resource.Ctx, s *AptPackageSpec) error {
 	}
 	var pkgs, held []string
 	for _, l := range lines {
-		if !l.installed() {
+		if !l.present() {
 			continue
 		}
 		pkg := aptTarget(l.Package, l.Arch)
@@ -359,11 +359,11 @@ func aptKeepOff(c *resource.Ctx, s *AptPackageSpec) error {
 }
 
 // aptDependents returns the packages other than name that removing pkgs,
-// architectures of it, would take along. apt's simulation takes no lock,
-// passes for a held package, and lists every package the removal would
-// take, dependents first.
+// architectures of it, would take along. apt's simulation takes no lock and
+// lists every package the removal would take, dependents first. Without
+// --ignore-hold it fails when one of those is on hold.
 func aptDependents(c *resource.Ctx, name string, pkgs []string) ([]string, error) {
-	sim, err := aptGet(c, append([]string{"-s", "remove"}, pkgs...)...)
+	sim, err := aptGet(c, append([]string{"-s", "--ignore-hold", "remove"}, pkgs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +371,8 @@ func aptDependents(c *resource.Ctx, name string, pkgs []string) ([]string, error
 }
 
 // aptRemove removes pkgs, lifting the holds of those in held first:
-// apt-get -y remove refuses a held package.
+// apt-get -y remove refuses a held package. Then it deletes the packages
+// that removals earlier in the run kept for held ones, which may be gone now.
 func aptRemove(c *resource.Ctx, pkgs, held []string) error {
 	if len(held) > 0 {
 		if err := aptMark(c, "unhold", held...); err != nil {
@@ -379,12 +380,34 @@ func aptRemove(c *resource.Ctx, pkgs, held []string) error {
 		}
 	}
 	c.Logf("apt-get remove %s", strings.Join(pkgs, " "))
-	_, err := aptGet(c, append([]string{"remove", "-y", "-q"}, pkgs...)...)
-	if err != nil && len(held) > 0 {
-		// Still installed, they must not be left open to upgrades.
-		err = errors.Join(err, aptMark(c, "hold", held...))
+	if _, err := aptGet(c, append([]string{"remove", "-y", "-q"}, pkgs...)...); err != nil {
+		// What is still there must not be left open to upgrades. What is
+		// gone gets no hold: it would keep a later install out.
+		for _, pkg := range held {
+			lines, qerr := dpkgQuery(c, pkg)
+			if qerr == nil && anyPresent(lines) {
+				qerr = aptMark(c, "hold", pkg)
+			}
+			err = errors.Join(err, qerr)
+		}
+		return err
 	}
-	return err
+	kept := aptKept(c)
+	again := *kept
+	*kept = nil
+	for _, s := range again {
+		if err := (aptImpl{}).Delete(c, s, struct{}{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// aptKept lists the packages whose removal in this run kept them because
+// held packages depend on them: records are removed in the reverse order of
+// their creation, so those may leave the config too, and go later.
+func aptKept(c *resource.Ctx) *[]*AptPackageSpec {
+	return resource.RunValue[[]*AptPackageSpec](c, "apt_package kept")
 }
 
 // removedOthers returns the packages apt-get -s remove's "Remv <package>
@@ -413,16 +436,31 @@ func (aptImpl) Delete(c *resource.Ctx, s *AptPackageSpec, _ struct{}) error {
 	if s.Absent {
 		return nil
 	}
-	p, err := aptLookup(c, s.Name)
-	if err != nil || !p.installed() {
+	lines, err := dpkgQuery(c, s.Name)
+	if err != nil || !anyPresent(lines) {
+		return err
+	}
+	p, err := aptResolve(c, s.Name, lines)
+	if err != nil || !p.present() {
 		return err
 	}
 	others, err := aptDependents(c, s.Name, []string{p.Target})
 	if err != nil {
 		return err
 	}
-	if kept := aptDeclared(c, others); len(kept) > 0 {
-		c.Logf("keeping %s: %s needs it", s.Name, strings.Join(kept, ", "))
+	why, by := "needs it", aptDeclared(c, others)
+	if len(by) == 0 {
+		if by, err = aptHeld(c, others); err != nil {
+			return err
+		}
+		if len(by) > 0 {
+			why = "is on hold and needs it"
+			kept := aptKept(c)
+			*kept = append(*kept, s)
+		}
+	}
+	if len(by) > 0 {
+		c.Logf("keeping %s: %s %s", s.Name, strings.Join(by, ", "), why)
 		if s.Hold && p.held() {
 			// The hold is the resource's: with nothing managing it, the
 			// package gets its upgrades again.
@@ -437,10 +475,24 @@ func (aptImpl) Delete(c *resource.Ctx, s *AptPackageSpec, _ struct{}) error {
 	return aptRemove(c, []string{p.Target}, held)
 }
 
+// aptHeld returns the packages of pkgs, as apt-get -s prints them, that are
+// on hold: apt-get -y remove refuses to take them along.
+func aptHeld(c *resource.Ctx, pkgs []string) ([]string, error) {
+	if len(pkgs) == 0 {
+		return nil, nil // apt-mark would list every hold
+	}
+	out, err := c.Exec("apt-mark", append([]string{"-o", aptPatternOnly, "showhold"}, pkgs...)...)
+	if err != nil {
+		return nil, err
+	}
+	held := strings.Fields(out)
+	return slices.DeleteFunc(slices.Clone(pkgs), func(p string) bool { return !slices.Contains(held, p) }), nil
+}
+
 // aptDeclared returns the packages of pkgs, as apt-get -s prints them, that
-// an apt_package resource in the config keeps installed, in any
-// architecture. A package an absent resource names goes, as that resource
-// asks.
+// an apt_package resource in the config, or one this apply forgets, keeps
+// installed, in any architecture. A package an absent resource names goes,
+// as that resource asks.
 func aptDeclared(c *resource.Ctx, pkgs []string) []string {
 	var declared []string
 	for _, pkg := range pkgs {
@@ -517,7 +569,7 @@ func aptLookup(c *resource.Ctx, name string) (aptPkg, error) {
 // aptResolve picks the package apt-get and apt-mark act on for name, with
 // its line of lines, dpkg's for name (dpkgQuery). It is of the architecture
 // name is qualified with, else of the host's, when dpkg has that
-// installed: apt takes the name for it whenever it has a version.
+// on the host: apt takes the name for it whenever it has a version.
 // Otherwise apt-cache policy names it, as apt takes it: the host's when a
 // repository offers it, else another architecture's, such as a package
 // built only for i386, or none for a name apt does not know.
@@ -527,7 +579,7 @@ func aptResolve(c *resource.Ctx, name string, lines []dpkgLine) (aptPkg, error) 
 		arch = q
 	}
 	l, ok := dpkgEntry(lines, arch, runtime.GOARCH)
-	if !ok || !l.installed() {
+	if !ok || !l.present() {
 		pol, err := c.Exec("apt-cache", "-o", aptPatternOnly, "policy", name)
 		if err != nil {
 			return aptPkg{}, err
@@ -582,6 +634,13 @@ type dpkgLine struct {
 // the selection (ii, hi, ri).
 func (l dpkgLine) installed() bool { return len(l.Status) > 1 && l.Status[1] == 'i' }
 
+// present reports whether anything of the package but its configuration
+// files is on the host: also when a script that failed left it half
+// installed, half removed or not configured.
+func (l dpkgLine) present() bool {
+	return len(l.Status) > 1 && l.Status[1] != 'n' && l.Status[1] != 'c'
+}
+
 // held reports whether the package is on hold: selection h.
 func (l dpkgLine) held() bool { return strings.HasPrefix(l.Status, "h") }
 
@@ -608,6 +667,12 @@ func (l dpkgLine) of(arch, native string) bool {
 // architecture.
 func anyInstalled(lines []dpkgLine) bool {
 	return slices.ContainsFunc(lines, dpkgLine.installed)
+}
+
+// anyPresent reports whether anything of the package is on the host in any
+// architecture, but configuration files.
+func anyPresent(lines []dpkgLine) bool {
+	return slices.ContainsFunc(lines, dpkgLine.present)
 }
 
 // dpkgEntry picks the line of arch, or of all when arch is native, the

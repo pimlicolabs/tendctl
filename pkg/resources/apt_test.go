@@ -293,23 +293,31 @@ func TestAptDeclared(t *testing.T) {
 	}
 }
 
-func TestAptAbsentObserved(t *testing.T) {
+func TestDpkgPresent(t *testing.T) {
 	line := func(pkg, arch, status string) string { return pkg + "\t" + arch + "\t" + status + "\t1.0\n" }
 	for _, tc := range []struct {
-		out       string
-		installed bool
+		out                string
+		installed, present bool
 	}{
-		{"", false},
-		{line("hello", "amd64", "rc "), false},
-		{line("hello", "amd64", "un "), false},
-		{line("hello", "amd64", "hn "), false},
-		{line("hello", "amd64", "ii "), true},
-		{line("hello", "amd64", "hi "), true},
-		{line("hello", "amd64", "ri "), true},
-		{line("zlib1g:amd64", "amd64", "rc ") + line("zlib1g:i386", "i386", "ii "), true},
+		{"", false, false},
+		{line("hello", "amd64", "rc "), false, false},
+		{line("hello", "amd64", "un "), false, false},
+		{line("hello", "amd64", "hn "), false, false},
+		{line("hello", "amd64", "ii "), true, true},
+		{line("hello", "amd64", "hi "), true, true},
+		{line("hello", "amd64", "ri "), true, true},
+		// A script failed: unpacked, not configured, half removed.
+		{line("hello", "amd64", "iU "), false, true},
+		{line("hello", "amd64", "hF "), false, true},
+		{line("hello", "amd64", "rH "), false, true},
+		{line("zlib1g:amd64", "amd64", "rc ") + line("zlib1g:i386", "i386", "ii "), true, true},
 	} {
-		if got := anyInstalled(dpkgLines(tc.out)); got != tc.installed {
+		lines := dpkgLines(tc.out)
+		if got := anyInstalled(lines); got != tc.installed {
 			t.Errorf("anyInstalled(%q) = %v", tc.out, got)
+		}
+		if got := anyPresent(lines); got != tc.present {
+			t.Errorf("anyPresent(%q) = %v", tc.out, got)
 		}
 	}
 }
@@ -382,7 +390,9 @@ Remv libncursesw6 [6.4+20240113-1ubuntu2.2]
 // fakeApt puts dpkg-query, apt-cache, apt-get and apt-mark first on PATH.
 // Each logs "<tool> <args>" to the returned log. dpkg-query prints the file
 // dpkg-query.out of dir, exiting 1 when it is empty; apt-cache prints
-// policy.out; apt-get -s prints sim.out. apt-get install and remove fail while dir has a file "fail".
+// policy.out; apt-get -s prints sim.out; apt-mark showhold prints held.out.
+// apt-get install and remove fail while dir has a file "fail", and make
+// after.out, if there, what dpkg-query prints.
 // Other runs print nothing.
 func fakeApt(t *testing.T) (dir, log string) {
 	t.Helper()
@@ -391,15 +401,15 @@ func fakeApt(t *testing.T) (dir, log string) {
 	for name, body := range map[string]string{
 		"dpkg-query": `test -s "$D/dpkg-query.out" || exit 1; cat "$D/dpkg-query.out"`,
 		"apt-cache":  `cat "$D/policy.out"`,
-		"apt-get":    `case " $* " in *" -s "*) cat "$D/sim.out";; esac; if [ -e "$D/fail" ] && [ "$5" = install -o "$5" = remove ]; then echo "E: failed"; exit 100; fi`,
-		"apt-mark":   "",
+		"apt-get":    `case " $* " in *" -s "*) cat "$D/sim.out";; esac; if [ -e "$D/fail" ] && [ "$5" = install -o "$5" = remove ]; then test ! -e "$D/after.out" || cp "$D/after.out" "$D/dpkg-query.out"; echo "E: failed"; exit 100; fi`,
+		"apt-mark":   `case " $* " in *" showhold "*) cat "$D/held.out";; esac`,
 	} {
 		script := "#!/bin/sh\nD=" + dir + "\nprintf '%s\\n' \"" + name + " $*\" >> " + log + "\n" + body + "\n"
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, f := range []string{"dpkg-query.out", "policy.out", "sim.out"} {
+	for _, f := range []string{"dpkg-query.out", "policy.out", "sim.out", "held.out"} {
 		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -527,13 +537,13 @@ func TestAptPackageCommands(t *testing.T) {
 		s := &AptPackageSpec{Name: "hello"}
 		run(t,
 			step{files: map[string]string{"dpkg-query.out": line("hello", "ii ", "2.10"), "sim.out": "Remv hello [2.10]\n"}, f: remove(s),
-				want: []string{"apt-get -s remove " + q("hello"), "apt-get remove -y -q " + q("hello")}},
+				want: []string{"apt-get -s --ignore-hold remove " + q("hello"), "apt-get remove -y -q " + q("hello")}},
 			// Held, by tend or by hand: the hold is lifted, and comes back
 			// when the removal fails.
 			step{files: map[string]string{"dpkg-query.out": line("hello", "hi ", "2.10"), "fail": ""}, f: remove(s),
-				want: []string{"apt-get -s remove " + q("hello"), "apt-mark unhold " + q("hello"), "apt-get remove -y -q " + q("hello"), "apt-mark hold " + q("hello")}, err: "E: failed"},
+				want: []string{"apt-get -s --ignore-hold remove " + q("hello"), "apt-mark unhold " + q("hello"), "apt-get remove -y -q " + q("hello"), "apt-mark hold " + q("hello")}, err: "E: failed"},
 			step{f: remove(s),
-				want: []string{"apt-get -s remove " + q("hello"), "apt-mark unhold " + q("hello"), "apt-get remove -y -q " + q("hello")}},
+				want: []string{"apt-get -s --ignore-hold remove " + q("hello"), "apt-mark unhold " + q("hello"), "apt-get remove -y -q " + q("hello")}},
 			// Gone already, also from the package lists, as a removed
 			// .deb's.
 			step{files: map[string]string{"dpkg-query.out": line("hello", "rc ", "2.10"), "policy.out": policy("hello")}, f: remove(s)},
@@ -562,7 +572,7 @@ func TestAptPackageCommands(t *testing.T) {
 		run(t, step{files: map[string]string{"dpkg-query.out": "", "policy.out": fa + ":\n  Installed: (none)\n"}, f: create(s, nil),
 			want: []string{"apt-get update -q", install + fa, "apt-mark hold " + fa}})
 		run(t, step{files: map[string]string{"dpkg-query.out": fa + "\ti386\thi \t1.0\n", "sim.out": "Remv " + fa + " [1.0]\n"}, f: remove(s),
-			want: []string{"apt-get -s remove " + fa, "apt-mark unhold " + fa, "apt-get remove -y -q " + fa}})
+			want: []string{"apt-get -s --ignore-hold remove " + fa, "apt-mark unhold " + fa, "apt-get remove -y -q " + fa}})
 		// Offered for the host's architecture too: apt takes the name for
 		// the host's, which is not installed.
 		run(t, step{files: map[string]string{"dpkg-query.out": "hello:i386\ti386\tii \t1.0\n", "policy.out": policy("hello")}, f: create(&AptPackageSpec{Name: "hello"}, nil),
@@ -573,13 +583,13 @@ func TestAptPackageCommands(t *testing.T) {
 		s := &AptPackageSpec{Name: "tend-test", Absent: true}
 		run(t,
 			step{files: map[string]string{"dpkg-query.out": line("tend-test", "hi ", "1.0"), "sim.out": "Remv tend-test [1.0]\n"}, f: create(s, &aptObserved{}),
-				want: []string{"apt-get -s remove " + q("tend-test"), "apt-mark unhold " + q("tend-test"), "apt-get remove -y -q " + q("tend-test")}},
+				want: []string{"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-mark unhold " + q("tend-test"), "apt-get remove -y -q " + q("tend-test")}},
 			// It came back: removed again.
 			step{files: map[string]string{"dpkg-query.out": line("tend-test", "ii ", "1.0")}, f: update(s, aptObserved{}),
-				want: []string{"apt-get -s remove " + q("tend-test"), "apt-get remove -y -q " + q("tend-test")}},
+				want: []string{"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-get remove -y -q " + q("tend-test")}},
 			// Another package depends on it: nothing is removed.
 			step{files: map[string]string{"sim.out": "Remv tend-test-needy [1.0]\nRemv tend-test [1.0]\n"}, f: update(s, aptObserved{}),
-				want: []string{"apt-get -s remove " + q("tend-test")},
+				want: []string{"apt-get -s --ignore-hold remove " + q("tend-test")},
 				err:  "tend-test is needed by tend-test-needy: remove those too, or drop absent"},
 			// Removing the resource does nothing, also while the package is
 			// installed.
@@ -593,7 +603,7 @@ func TestAptPackageCommands(t *testing.T) {
 				"sim.out":        "Remv zlib1g:amd64 [1:1.3]\nRemv zlib1g:i386 [1:1.3]\n",
 			},
 			f:    create(&AptPackageSpec{Name: "zlib1g", Absent: true}, &aptObserved{}),
-			want: []string{"apt-get -s remove zlib1g:amd64 zlib1g:i386", "apt-mark unhold zlib1g:i386", "apt-get remove -y -q zlib1g:amd64 zlib1g:i386"},
+			want: []string{"apt-get -s --ignore-hold remove zlib1g:amd64 zlib1g:i386", "apt-mark unhold zlib1g:i386", "apt-get remove -y -q zlib1g:amd64 zlib1g:i386"},
 		})
 	})
 
@@ -603,17 +613,58 @@ func TestAptPackageCommands(t *testing.T) {
 		run(t,
 			step{files: map[string]string{"dpkg-query.out": line("tend-test", "ii ", "1.0"), "sim.out": "Remv tend-test-needy [1.0]\nRemv tend-test [1.0]\n"},
 				declared: []string{"tend-test-needy"}, f: remove(s),
-				want: []string{"apt-get -s remove " + q("tend-test")}, log: "keeping tend-test: tend-test-needy needs it"},
+				want: []string{"apt-get -s --ignore-hold remove " + q("tend-test")}, log: "keeping tend-test: tend-test-needy needs it"},
 			// Not managed: it goes, as apt-get remove takes it.
 			step{declared: []string{"other"}, f: remove(s),
-				want: []string{"apt-get -s remove " + q("tend-test"), "apt-get remove -y -q " + q("tend-test")}},
+				want: []string{"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-mark showhold tend-test-needy", "apt-get remove -y -q " + q("tend-test")}},
 			// Kept, it loses the hold of its resource, not one that
 			// resource did not make.
 			step{files: map[string]string{"dpkg-query.out": line("tend-test", "hi ", "1.0")}, declared: []string{"tend-test-needy"}, f: remove(held),
-				want: []string{"apt-get -s remove " + q("tend-test"), "apt-mark unhold " + q("tend-test")}},
+				want: []string{"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-mark unhold " + q("tend-test")}},
 			step{declared: []string{"tend-test-needy"}, f: remove(s),
-				want: []string{"apt-get -s remove " + q("tend-test")}},
+				want: []string{"apt-get -s --ignore-hold remove " + q("tend-test")}},
 		)
+	})
+
+	t.Run("half removed", func(t *testing.T) {
+		s := &AptPackageSpec{Name: "hello"}
+		want := []string{"apt-get -s --ignore-hold remove " + q("hello"), "apt-get remove -y -q " + q("hello")}
+		run(t,
+			step{files: map[string]string{"dpkg-query.out": line("hello", "rH ", "2.10"), "sim.out": "Remv hello [2.10]\n"}, f: remove(s), want: want},
+			step{f: create(&AptPackageSpec{Name: "hello", Absent: true}, &aptObserved{}), want: want},
+			// Another package's trigger fails apt-get once this one is gone:
+			// it gets no hold back, which would keep a later install out.
+			step{files: map[string]string{"dpkg-query.out": line("hello", "hi ", "2.10"), "after.out": line("hello", "rc ", "2.10"), "fail": ""}, f: remove(s),
+				want: []string{want[0], "apt-mark unhold " + q("hello"), want[1]}, err: "E: failed"},
+		)
+	})
+
+	t.Run("a held dependent", func(t *testing.T) {
+		// apt takes no held package along: tend-test stays, without the
+		// hold of its resource, and goes after the next package removed in
+		// the run, unless the held one is still there.
+		run(t, step{
+			files: map[string]string{
+				"dpkg-query.out": line("tend-test", "hi ", "1.0"),
+				"sim.out":        "Remv tend-test-needy [1.0]\nRemv tend-test [1.0]\n",
+				"held.out":       "tend-test-needy\n",
+			},
+			f: func(c *resource.Ctx) error {
+				if err := remove(&AptPackageSpec{Name: "tend-test", Hold: true})(c); err != nil {
+					return err
+				}
+				if err := os.WriteFile(filepath.Join(fakes[t][0], "held.out"), nil, 0o644); err != nil {
+					return err
+				}
+				return remove(&AptPackageSpec{Name: "hello"})(c)
+			},
+			want: []string{
+				"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-mark showhold tend-test-needy", "apt-mark unhold " + q("tend-test"),
+				"apt-get -s --ignore-hold remove " + q("hello"), "apt-mark showhold tend-test-needy tend-test", "apt-mark unhold " + q("hello"), "apt-get remove -y -q " + q("hello"),
+				"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-mark showhold tend-test-needy", "apt-mark unhold " + q("tend-test"), "apt-get remove -y -q " + q("tend-test"),
+			},
+			log: "keeping tend-test: tend-test-needy is on hold and needs it",
+		})
 	})
 }
 
