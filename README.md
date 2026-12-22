@@ -82,23 +82,23 @@ directory "data" {
   `apt_package`, `debconf`, `dnf_package`, `dnf_repository`,
   `snap_package`, `flatpak_remote`, `flatpak_package`, `python_venv`,
   `pip_package`, `pipx_package`, `uv_tool`, `uv_python`, `npm_package`,
-  `pnpm_package`, `gem_package`, `group`, `user`, `authorized_key`,
-  `known_host`, `git_config`, `git_repo`, `git_bare_repo`, `exec`,
-  `systemd_service`, `cron_job`, `cron_env`, `supervisor_program`,
-  `hostname`, `hosts_entry`, `timezone`, `locale`, `system_locale`,
-  `sysctl`, `kernel_module`, `mount`, `swap_file`, `firewall`,
-  `firewall_port`, `selinux_boolean`, `selinux_file_context`,
+  `pnpm_package`, `gem_package`, `cargo_package`, `group`, `user`,
+  `authorized_key`, `known_host`, `git_config`, `git_repo`,
+  `git_bare_repo`, `exec`, `systemd_service`, `cron_job`, `cron_env`,
+  `supervisor_program`, `hostname`, `hosts_entry`, `timezone`, `locale`,
+  `system_locale`, `sysctl`, `kernel_module`, `mount`, `swap_file`,
+  `firewall`, `firewall_port`, `selinux_boolean`, `selinux_file_context`,
   `selinux_port`.
   `tend schema` prints every type and attribute as JSON. A `user` takes the
   `group` of its name as its primary group: when the config has both, the
   user must refer to the group (`name = group.app.name`) or list it in
   `depends_on`, or the plan fails. Removing the user then keeps the group.
   Language packages (`pipx_package`, `uv_tool`, `uv_python`,
-  `npm_package`, `gem_package`) put their commands in `/usr/local/bin`, or
-  a user's `~/.local/bin`, without claiming those paths, whose names a tool
-  may know only once it installs: don't purge those directories
-  (`purge_unmanaged`), or each apply deletes the commands and the next
-  puts them back.
+  `npm_package`, `gem_package`, `cargo_package`) put their commands in
+  `/usr/local/bin`, or a user's `~/.local/bin`, without claiming those
+  paths, whose names a tool may know only once it installs: don't purge
+  those directories (`purge_unmanaged`), or each apply deletes the
+  commands and the next puts them back.
   A `file` and a `file_line`, `file_block` or `file_replace` on one path
   fight: each apply undoes the other, and every plan shows the change. So
   do a `file` or `symlink` and a type that writes the same path:
