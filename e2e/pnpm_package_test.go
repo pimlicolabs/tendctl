@@ -273,14 +273,22 @@ pnpm_package "types" {
 	})
 }
 
-// TestPnpmPackageAdoptedIsRestored: a package installed before tend gets
-// its version back when the resource pinned another; unpinned, it stays as
-// it is.
-func TestPnpmPackageAdoptedIsRestored(t *testing.T) {
+// TestPnpmPackageAdopted: a package installed before tend is adopted;
+// removing it needs a decision, and uninstalls it or leaves it.
+func TestPnpmPackageAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		pnpmSetup(h)
 		h.user("tester")
 		pnpmAs(h, "tester", "add --global semver@7.6.0")
+
+		// Unpinned: adopting it changes nothing, and forget leaves it.
+		if got := summary(h.apply(pnpmSemver(h, "tester", ""))); got != "pnpm_package.semver:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(removed("pnpm_package.semver", "forget")))
+		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" {
+			t.Fatalf("semver %q after forget", v)
+		}
 
 		if got := summary(h.apply(pnpmSemver(h, "tester", "7.6.2"))); got != "pnpm_package.semver:create(adopt)" {
 			t.Fatalf("got %s", got)
@@ -288,23 +296,49 @@ func TestPnpmPackageAdoptedIsRestored(t *testing.T) {
 		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.2" {
 			t.Fatalf("semver %q", v)
 		}
-		if got := summary(h.apply(h.graph(""))); got != "pnpm_package.semver:delete" {
+		h.undecided(h.graph(""), "pnpm_package.semver")
+		if got := summary(h.apply(h.graph(removed("pnpm_package.semver", "delete")))); got != "pnpm_package.semver:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" {
-			t.Fatalf("not restored: semver %q", v)
+		if v := pnpmVersion(h, "tester", "semver"); v != "" || h.exists(pnpmBinDir(h, "tester")+"/semver") {
+			t.Fatalf("semver %q, or its command, is left", v)
 		}
+	})
+}
 
-		// Unpinned: adopting it changes nothing, and removing it leaves it.
-		if got := summary(h.apply(pnpmSemver(h, "tester", ""))); got != "pnpm_package.semver:create(adopt)" {
+// TestPnpmPackageGroup: pnpm 11 and later remove the whole group a package
+// was installed in, also to install another version of it, so tend refuses
+// to change or remove one that tester installed together with another.
+func TestPnpmPackageGroup(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		if strings.HasPrefix(pnpmAs(h, "root", "--version"), "10.") {
+			t.Skip("pnpm 10 has no groups")
+		}
+		h.user("tester")
+		pnpmAs(h, "tester", "add --global semver@7.6.0,is-odd@3.0.0")
+		if got := summary(h.apply(pnpmSemver(h, "tester", "7.6.0"))); got != "pnpm_package.semver:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" {
-			t.Fatalf("semver %q", v)
+		gone := h.graph(removed("pnpm_package.semver", "delete"))
+		for _, g := range []*graph.Graph{pnpmSemver(h, "tester", "7.6.2"), gone} {
+			if err := pnpmApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "pnpm installed semver in one group with is-odd") {
+				t.Fatalf("err = %v", err)
+			}
+			if pkgs := pnpmGlobals(h, "tester"); pkgs["semver"].Version != "7.6.0" || pkgs["is-odd"].Version != "3.0.0" {
+				t.Fatalf("installed: %+v", pkgs)
+			}
 		}
-		h.apply(h.graph(""))
-		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" {
-			t.Fatalf("semver %q after removal", v)
+		// As the error says: is-odd on its own, which drops its group. tend
+		// then installs semver on its own.
+		pnpmAs(h, "tester", "add --global is-odd@3.0.0")
+		h.apply(pnpmSemver(h, "tester", "7.6.2"))
+		if pkgs := pnpmGlobals(h, "tester"); pkgs["semver"].Version != "7.6.2" || pkgs["is-odd"].Version != "3.0.0" {
+			t.Fatalf("installed: %+v", pkgs)
+		}
+		h.apply(gone)
+		if pkgs := pnpmGlobals(h, "tester"); pkgs["semver"].Version != "" || pkgs["is-odd"].Version != "3.0.0" {
+			t.Fatalf("installed: %+v", pkgs)
 		}
 	})
 }
@@ -564,15 +598,13 @@ func TestPnpmPackageRoot(t *testing.T) {
 	})
 }
 
-// TestPnpmPackageFailedCreateRollsBack: a Create whose check fails after
-// pnpm add changed the package puts it back as it was, as the engine keeps
-// no record of it: an adopted package gets its version back, and one tend
-// installed is removed.
-func TestPnpmPackageFailedCreateRollsBack(t *testing.T) {
+// TestPnpmPackageFailedCreate: a Create whose check fails after pnpm add
+// installed the package removes it, so the next plan does not adopt it.
+func TestPnpmPackageFailedCreate(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		pnpmSetup(h)
 		h.user("tester")
-		pnpmAs(h, "tester", "add --global semver@7.6.0")
+		h.as("tester", "mkdir -p ~/.local/share/pnpm/bin")
 		bin := pnpmBinDir(h, "tester")
 		real := strings.TrimSpace(h.sh(pnpmPath + " command -v pnpm"))
 		// tester's own pnpm, found first: its add of semver 7.6.2 succeeds
@@ -585,29 +617,14 @@ func TestPnpmPackageFailedCreateRollsBack(t *testing.T) {
 			"EOF\n" +
 			"chown tester:tester " + wrapper + " && chmod 0755 " + wrapper)
 		g := pnpmSemver(h, "tester", "7.6.2")
-		failed := func(want string) {
-			t.Helper()
-			if got := summary(h.plan(g)); got != want {
-				t.Fatalf("got %s, want %s", got, want)
-			}
-			if err := pnpmApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "pnpm did not link semver into "+bin) {
-				t.Fatalf("err = %v", err)
-			}
+		if err := pnpmApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "pnpm did not link semver into "+bin) {
+			t.Fatalf("err = %v", err)
 		}
-
-		failed("pnpm_package.semver:create(adopt)")
-		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" || !h.exists(bin+"/semver") {
-			t.Fatalf("tester's semver 7.6.0 not put back: semver %q, or its command gone", v)
-		}
-		// Nothing was recorded: the next plan adopts 7.6.0 again.
-		if got := summary(h.plan(g)); got != "pnpm_package.semver:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-
-		pnpmAs(h, "tester", "remove --global semver")
-		failed("pnpm_package.semver:create")
 		if v := pnpmVersion(h, "tester", "semver"); v != "" {
 			t.Fatalf("semver %q left installed", v)
+		}
+		if got := summary(h.plan(g)); got != "pnpm_package.semver:create" {
+			t.Fatalf("got %s", got)
 		}
 
 		h.sh("rm " + wrapper)
@@ -650,7 +667,7 @@ pnpm_package "semver" {
 		if v := pnpmVersion(h, "tend-rooted", "semver"); v != "7.6.0" {
 			t.Fatalf("semver %q", v)
 		}
-		h.apply(h.graph(""))
+		h.apply(h.graph(removed("directory.home", "forget")))
 		if v := pnpmVersion(h, "tend-rooted", "semver"); v != "" {
 			t.Fatalf("semver %q still installed", v)
 		}
@@ -757,8 +774,8 @@ func TestPnpmPackageLinkedHome(t *testing.T) {
 
 // TestPnpmPackageLinkedPnpmHome: tester's ~/.local/share/pnpm, with pnpm's
 // global directory and store, is a link to another volume. A package
-// installed by hand is adopted and its commands checked there; removal
-// leaves it. (pnpm 10 fails a second change made through such a link, as
+// installed by hand is adopted and its commands checked there, then
+// forgotten. (pnpm 10 fails a second change made through such a link, as
 // tester's own pnpm does: the test changes nothing with pnpm after
 // tester's install.)
 func TestPnpmPackageLinkedPnpmHome(t *testing.T) {
@@ -784,12 +801,7 @@ func TestPnpmPackageLinkedPnpmHome(t *testing.T) {
 		}
 		h.as("tester", "mv "+bin+"/semver.bak "+bin+"/semver")
 
-		if got := summary(h.apply(h.graph(""))); got != "pnpm_package.semver:delete" {
-			t.Fatalf("got %s", got)
-		}
-		if v := pnpmVersion(h, "tester", "semver"); v != "7.6.0" {
-			t.Fatalf("semver %q after removing the adopted package", v)
-		}
+		h.apply(h.graph(removed("pnpm_package.semver", "forget")))
 	})
 }
 

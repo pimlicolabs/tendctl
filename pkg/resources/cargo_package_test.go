@@ -137,14 +137,14 @@ func TestParseCratesJSON(t *testing.T) {
 		bins          []string
 		ok            bool
 	}{
-		{crates175, "helloworld-yliu", cargoRecord{Version: "0.1.0", SourceID: "registry+https://github.com/rust-lang/crates.io-index", Profile: "release"}, []string{"helloworld-yliu"}, true},
-		{crates175, "tend-cargo-test", cargoRecord{Version: "2.0.0", SourceID: "path+file:///var/tmp/tend-cargo", Profile: "dev"}, []string{"tct", "tct2"}, true},
+		{crates175, "helloworld-yliu", cargoRecord{Version: "0.1.0", SourceID: "registry+https://github.com/rust-lang/crates.io-index"}, []string{"helloworld-yliu"}, true},
+		{crates175, "tend-cargo-test", cargoRecord{Version: "2.0.0", SourceID: "path+file:///var/tmp/tend-cargo"}, []string{"tct", "tct2"}, true},
 		{crates175, "tend-cargo-git", cargoRecord{Version: "1.0.0", SourceID: "git+file:///var/tmp/tend-cargo/?tag=v1.0.0#00e36437b153d03a0ea6d6983ac7020bf3b3f836",
-			Features: []string{"base", "extra"}, NoDefaultFeatures: true, Profile: "release"}, []string{"tct", "tct2"}, true},
-		{crates1100, "helloworld-yliu", cargoRecord{Version: "0.1.1", SourceID: "registry+https://github.com/rust-lang/crates.io-index", Profile: "release"}, []string{"helloworld-yliu"}, true},
-		{crates1100, "tend-cargo-test", cargoRecord{Version: "2.0.0", SourceID: "path+file:///var/tmp/tend%20cargo", AllFeatures: true, Profile: "release"}, []string{"tct", "tct2"}, true},
+			Features: []string{"base", "extra"}, NoDefaultFeatures: true}, []string{"tct", "tct2"}, true},
+		{crates1100, "helloworld-yliu", cargoRecord{Version: "0.1.1", SourceID: "registry+https://github.com/rust-lang/crates.io-index"}, []string{"helloworld-yliu"}, true},
+		{crates1100, "tend-cargo-test", cargoRecord{Version: "2.0.0", SourceID: "path+file:///var/tmp/tend%20cargo", AllFeatures: true}, []string{"tct", "tct2"}, true},
 		{crates1100, "tend-cargo-rev", cargoRecord{Version: "1.0.0", SourceID: "git+file:///var/tmp/tend-cargo?rev=6085049b3a05c10a6506acbd6c44161931109099#6085049b3a05c10a6506acbd6c44161931109099",
-			Features: []string{"base", "extra"}, Profile: "release"}, []string{"tct"}, true},
+			Features: []string{"base", "extra"}}, []string{"tct"}, true},
 		// A URL with a token, as a person may give it: left out.
 		{`{"installs":{"t 1.0.0 (git+http://tend:s3cret@127.0.0.1:18999/r.git?tag=v1.0.0#6085049b3a05c10a6506acbd6c44161931109099)":{"bins":["tct"]}}}`, "t",
 			cargoRecord{Version: "1.0.0", SourceID: "git+http://127.0.0.1:18999/r.git?tag=v1.0.0#6085049b3a05c10a6506acbd6c44161931109099"}, []string{"tct"}, true},
@@ -386,15 +386,13 @@ func TestCargoBuildArgs(t *testing.T) {
 		{cargoBuild{Source: parseCrateSource("sparse+https://index.crates.io/"), Version: "0.1.0"}, false, true, "install --root /r --force hw@0.1.0"},
 		{cargoBuild{Source: parseCrateSource("registry+https://my.reg/index"), Version: "1.0.0", Features: []string{"a", "b/c"}, NoDefaultFeatures: true},
 			true, false, "install --root /r --locked --no-default-features --features a,b/c --index https://my.reg/index hw@1.0.0"},
-		{cargoBuild{Source: parseCrateSource("sparse+https://my.reg/index/"), AllFeatures: true, Profile: "dev"},
-			true, false, "install --root /r --locked --all-features --profile dev --index sparse+https://my.reg/index/ hw"},
-		{cargoBuild{Source: parseCrateSource("git+file:///var/tmp/tend-cargo/?tag=v1.0.0#" + c1), Profile: "release"}, true, false,
+		{cargoBuild{Source: parseCrateSource("sparse+https://my.reg/index/"), AllFeatures: true},
+			true, false, "install --root /r --locked --all-features --index sparse+https://my.reg/index/ hw"},
+		{cargoBuild{Source: parseCrateSource("git+file:///var/tmp/tend-cargo/?tag=v1.0.0#" + c1)}, true, false,
 			"install --root /r --locked --git file:///var/tmp/tend-cargo/ --tag v1.0.0 hw"},
 		{cargoBuild{Source: crateSource{Kind: "git", URL: parseCrateSource("git+file:///var/tmp/tend-cargo").URL, Rev: c1}, Version: "1.0.0"}, true, false,
 			"install --root /r --locked --git file:///var/tmp/tend-cargo --rev " + c1 + " hw@1.0.0"},
 		{cargoBuild{Source: parseCrateSource("path+file:///var/tmp/tend%20cargo")}, true, true, "install --root /r --locked --path /var/tmp/tend cargo --force hw"},
-		{cargoBuild{Source: parseCrateSource("git+file:///var/tmp/tend-cargo?tag=v1.0.0#" + c1), Version: "1.0.0", Bins: []string{"tct", "tct2"}}, true, false,
-			"install --root /r --locked --bin tct --bin tct2 --git file:///var/tmp/tend-cargo --tag v1.0.0 hw@1.0.0"},
 	} {
 		if got := strings.Join(c.b.args("hw", "/r", c.locked, c.force), " "); got != c.want {
 			t.Errorf("args(%+v) =\n%q, want\n%q", c.b, got, c.want)
@@ -406,13 +404,13 @@ func TestCargoConverge(t *testing.T) {
 	const c1 = "6085049b3a05c10a6506acbd6c44161931109099"
 	const c2 = "c9f75243fbc75f8ce5fde7728c7b9d3a8cc275ef"
 	no := false
-	registry := cargoRecord{Version: "0.1.0", SourceID: "registry+https://github.com/rust-lang/crates.io-index", Profile: "release"}
-	sparse := cargoRecord{Version: "0.1.0", SourceID: "sparse+https://index.crates.io/", Features: []string{"a"}, Profile: "release"}
+	registry := cargoRecord{Version: "0.1.0", SourceID: "registry+https://github.com/rust-lang/crates.io-index"}
+	sparse := cargoRecord{Version: "0.1.0", SourceID: "sparse+https://index.crates.io/", Features: []string{"a"}}
 	other := cargoRecord{Version: "0.1.0", SourceID: "registry+https://my.reg/index"}
-	repo := cargoRecord{Version: "1.0.0", SourceID: "git+file:///var/tmp/tend-cargo/?tag=v1.0.0#" + c1, Profile: "release"}
+	repo := cargoRecord{Version: "1.0.0", SourceID: "git+file:///var/tmp/tend-cargo/?tag=v1.0.0#" + c1}
 	elsewhere := cargoRecord{Version: "1.0.0", SourceID: "git+file:///var/tmp/other#" + c1}
-	path := cargoRecord{Version: "1.0.0", SourceID: "path+file:///var/tmp/tend%20cargo", Profile: "dev"}
-	allFeatures := cargoRecord{Version: "1.0.0", SourceID: "git+file:///var/tmp/tend-cargo/?tag=v1.0.0#" + c1, AllFeatures: true, Profile: "dev"}
+	path := cargoRecord{Version: "1.0.0", SourceID: "path+file:///var/tmp/tend%20cargo"}
+	allFeatures := cargoRecord{Version: "1.0.0", SourceID: "git+file:///var/tmp/tend-cargo/?tag=v1.0.0#" + c1, AllFeatures: true}
 	someBins := cargoRecord{Version: "0.1.0", SourceID: "registry+https://github.com/rust-lang/crates.io-index", Bins: []string{"a"}}
 	for _, c := range []struct {
 		name string
@@ -507,106 +505,6 @@ func TestCargoConverge(t *testing.T) {
 		}
 		if !reflect.DeepEqual(expect, c.expect) {
 			t.Errorf("%s: expect = %+v, want %+v", c.name, expect, c.expect)
-		}
-	}
-}
-
-func TestCargoRestore(t *testing.T) {
-	const c1 = "6085049b3a05c10a6506acbd6c44161931109099"
-	const c2 = "c9f75243fbc75f8ce5fde7728c7b9d3a8cc275ef"
-	no := false
-	hw := func(v string, features ...string) cargoRecord {
-		return cargoRecord{Version: v, SourceID: "registry+https://github.com/rust-lang/crates.io-index", Features: features, Profile: "release"}
-	}
-	git := func(v, ref, commit string) cargoRecord {
-		return cargoRecord{Version: v, SourceID: "git+file:///var/tmp/tend-cargo" + ref + "#" + commit, Profile: "release"}
-	}
-	for _, c := range []struct {
-		name    string
-		o, cur  cargoRecord
-		s       CargoPackageSpec
-		needed  bool
-		want    string
-		wantErr string
-	}{
-		{name: "same", o: hw("0.1.0"), cur: hw("0.1.0"), s: CargoPackageSpec{Name: "hw", Version: "0.1.1"}},
-		{name: "a later version, unpinned", o: hw("0.1.0"), cur: hw("0.1.1"), s: CargoPackageSpec{Name: "hw"}},
-		{name: "pinned version", o: hw("0.1.0"), cur: hw("0.1.1"), s: CargoPackageSpec{Name: "hw", Version: "0.1.1"}, needed: true,
-			want: "install --root /usr/local --locked hw@0.1.0"},
-		// Features differ; the version, which s leaves alone, stays.
-		{name: "features, unpinned", o: hw("0.1.0", "a"), cur: hw("0.1.1"), s: CargoPackageSpec{Name: "hw"}, needed: true,
-			want: "install --root /usr/local --locked --features a hw@0.1.1"},
-		{name: "features, pinned", o: hw("0.1.0", "a", "b/c"), cur: hw("0.1.1"), s: CargoPackageSpec{Name: "hw", Version: "0.1.1", Locked: &no}, needed: true,
-			want: "install --root /usr/local --features a,b/c hw@0.1.0"},
-		// Another source: o's version comes back with it.
-		{name: "source", o: hw("0.1.0"), cur: git("1.0.0", "", c1), s: CargoPackageSpec{Name: "hw", Git: "file:///var/tmp/tend-cargo"}, needed: true,
-			want: "install --root /usr/local --locked hw@0.1.0"},
-		{name: "only the profile", o: cargoRecord{Version: "0.1.0", SourceID: hw("").SourceID, Profile: "dev"}, cur: hw("0.1.0"), s: CargoPackageSpec{Name: "hw"}},
-		{name: "profile, all features, no default features", o: cargoRecord{Version: "0.1.0", SourceID: hw("").SourceID, Profile: "dev", AllFeatures: true, NoDefaultFeatures: true},
-			cur: hw("0.1.0"), s: CargoPackageSpec{Name: "hw"}, needed: true,
-			want: "install --root /usr/local --locked --no-default-features --all-features --profile dev hw@0.1.0"},
-		{name: "default features", o: cargoRecord{Version: "0.1.0", SourceID: hw("").SourceID}, cur: hw("0.1.0"), s: CargoPackageSpec{Name: "hw", DefaultFeatures: &no}},
-		{name: "all features", o: cargoRecord{Version: "0.1.0", SourceID: hw("").SourceID, AllFeatures: true}, cur: hw("0.1.0"), s: CargoPackageSpec{Name: "hw"}, needed: true,
-			want: "install --root /usr/local --locked --all-features hw@0.1.0"},
-		{name: "tag", o: git("1.0.0", "/?tag=v1.0.0", c1), cur: git("2.0.0", "?tag=v2.0.0", c2), s: CargoPackageSpec{Name: "t", Git: "file:///var/tmp/tend-cargo", Tag: "v2.0.0"}, needed: true,
-			want: "install --root /usr/local --locked --git file:///var/tmp/tend-cargo/ --tag v1.0.0 t@1.0.0"},
-		{name: "a branch, by rev", o: git("1.0.0", "?branch=main", c1), cur: git("2.0.0", "?rev="+c2, c2), s: CargoPackageSpec{Name: "t", Git: "file:///var/tmp/tend-cargo", Rev: c2}, needed: true,
-			want: "install --root /usr/local --locked --git file:///var/tmp/tend-cargo --rev " + c1 + " t@1.0.0"},
-		// A later commit, unpinned: not a difference, and kept when
-		// features bring the rebuild.
-		{name: "a later commit", o: git("1.0.0", "", c1), cur: git("2.0.0", "?rev="+c2, c2), s: CargoPackageSpec{Name: "t", Git: "file:///var/tmp/tend-cargo"}},
-		{name: "a later commit and features", o: git("1.0.0", "", c1), cur: cargoRecord{Version: "2.0.0", SourceID: git("", "?rev="+c2, c2).SourceID, Features: []string{"extra"}},
-			s: CargoPackageSpec{Name: "t", Git: "file:///var/tmp/tend-cargo", Features: []string{"extra"}}, needed: true,
-			want: "install --root /usr/local --locked --git file:///var/tmp/tend-cargo --rev " + c2 + " t@2.0.0"},
-		{name: "a commit, pinned version", o: git("1.0.0", "", c1), cur: git("2.0.0", "", c2), s: CargoPackageSpec{Name: "t", Git: "file:///var/tmp/tend-cargo", Version: "2.0.0"}, needed: true,
-			want: "install --root /usr/local --locked --git file:///var/tmp/tend-cargo --rev " + c1 + " t@1.0.0"},
-		{name: "path, unpinned", o: cargoRecord{Version: "1.0.0", SourceID: "path+file:///var/tmp/tend%20cargo"}, cur: hw("0.1.0"), s: CargoPackageSpec{Name: "t"}, needed: true,
-			want: "install --root /usr/local --locked --path /var/tmp/tend cargo t"},
-		{name: "path, pinned", o: cargoRecord{Version: "1.0.0", SourceID: "path+file:///var/tmp/tend-cargo"}, cur: hw("0.1.0"), s: CargoPackageSpec{Name: "t", Version: "0.1.0"}, needed: true,
-			want: "install --root /usr/local --locked --path /var/tmp/tend-cargo t@1.0.0"},
-		{name: "another registry", o: cargoRecord{Version: "1.0.0", SourceID: "registry+https://my.reg/index"}, cur: hw("1.0.0"), s: CargoPackageSpec{Name: "t"}, needed: true,
-			want: "install --root /usr/local --locked --index https://my.reg/index t@1.0.0"},
-		{name: "another sparse registry", o: cargoRecord{Version: "1.0.0", SourceID: "sparse+https://my.reg/index/"}, cur: hw("1.0.0"), s: CargoPackageSpec{Name: "t"}, needed: true,
-			want: "install --root /usr/local --locked --index sparse+https://my.reg/index/ t@1.0.0"},
-		{name: "crates.io by its sparse name", o: cargoRecord{Version: "0.1.0", SourceID: "sparse+https://index.crates.io/"}, cur: hw("0.1.0"), s: CargoPackageSpec{Name: "hw"}},
-		{name: "an unknown source", o: cargoRecord{Version: "1.0.0", SourceID: "directory+file:///x"}, cur: hw("1.0.0"), s: CargoPackageSpec{Name: "t"}, needed: true,
-			wantErr: "cargo cannot install from source directory+file:///x"},
-		// Built by hand with one executable of two: the restore builds it
-		// alone.
-		{name: "some executables", o: cargoRecord{Version: "1.0.0", SourceID: git("", "?tag=v1.0.0", c1).SourceID, Bins: []string{"tct"}},
-			cur: cargoRecord{Version: "2.0.0", SourceID: git("", "?tag=v2.0.0", c2).SourceID, Bins: []string{"tct", "tct2"}},
-			s:   CargoPackageSpec{Name: "t", Git: "file:///var/tmp/tend-cargo", Tag: "v2.0.0"}, needed: true,
-			want: "install --root /usr/local --locked --bin tct --git file:///var/tmp/tend-cargo --tag v1.0.0 t@1.0.0"},
-		// The version there now stays, unpinned, and so do its executables.
-		{name: "some executables, a later version", o: cargoRecord{Version: "0.1.0", SourceID: hw("").SourceID, Features: []string{"a"}, Bins: []string{"hw"}},
-			cur: cargoRecord{Version: "0.1.1", SourceID: hw("").SourceID, Bins: []string{"hw", "hw2"}}, s: CargoPackageSpec{Name: "hw"}, needed: true,
-			want: "install --root /usr/local --locked --features a --bin hw --bin hw2 hw@0.1.1"},
-		// Only the executables differ: not something the spec manages.
-		{name: "only executables", o: cargoRecord{Version: "1.0.0", SourceID: git("", "?tag=v1.0.0", c1).SourceID, Bins: []string{"tct"}},
-			cur: cargoRecord{Version: "1.0.0", SourceID: git("", "?tag=v1.0.0", c1).SourceID, Bins: []string{"tct", "tct2"}},
-			s:   CargoPackageSpec{Name: "t", Git: "file:///var/tmp/tend-cargo", Tag: "v1.0.0"}},
-		// Build metadata is no difference: cargo ignores it.
-		{name: "build metadata", o: hw("0.16.2+1.7.2"), cur: hw("0.16.2+1.7.2"), s: CargoPackageSpec{Name: "hw", Version: "0.16.2"}},
-	} {
-		s := cargoSpec(t, c.s)
-		if got := cargoRestoreNeeded(c.o, c.cur, s); got != c.needed {
-			t.Errorf("%s: cargoRestoreNeeded = %v, want %v", c.name, got, c.needed)
-		}
-		if !c.needed {
-			continue
-		}
-		b, err := cargoRestoreBuild(c.o, c.cur, s)
-		switch {
-		case c.wantErr != "":
-			if err == nil || err.Error() != c.wantErr {
-				t.Errorf("%s: cargoRestoreBuild = %+v, %v, want %s", c.name, b, err, c.wantErr)
-			}
-		case err != nil:
-			t.Errorf("%s: cargoRestoreBuild: %v", c.name, err)
-		default:
-			if args := strings.Join(b.args(s.Name, "/usr/local", *s.Locked, false), " "); args != c.want {
-				t.Errorf("%s: args =\n%q, want\n%q", c.name, args, c.want)
-			}
 		}
 	}
 }

@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // GemPackageSpec is one version of a Ruby gem, for every user or for one.
@@ -64,20 +63,11 @@ type gemObserved struct {
 	Problems []string `json:"problems,omitempty"`
 }
 
-// gemData is what removal restores. Adopting a gem changes nothing but
-// the commands that the reinstall of a broken copy puts where none were;
-// other versions are never touched.
-type gemData struct {
-	// Commands are those commands' paths, which removing the adopted gem
-	// takes away.
-	Commands []string `json:"commands,omitempty"`
-}
-
 type gemImpl struct{}
 
 // GemPackage manages one version of a Ruby gem.
-var GemPackage = resource.Define[GemPackageSpec, gemObserved, gemData]("gem_package",
-	"One version of a Ruby gem, installed with the distribution's gem command: for every user, as root, where gem installs as root (/var/lib/gems/<ruby version> on the Debian family, /usr/local/share/gems on the RHEL family), with its commands in /usr/local/bin; or for one user, as them, in RubyGems' user directory, with its commands in ~/.local/bin. A version that Ruby or a distribution package already provides is adopted. tend checks that its files and commands are in place and its native extensions are built for the Ruby that runs, and reinstalls it otherwise. Another program at one of its commands' paths is never overwritten or removed: the install fails. Removing a gem tend installed uninstalls that version, unless other gems depend on it; an adopted one stays, without the commands tend added for it. A change in triggers reinstalls it.",
+var GemPackage = resource.Define[GemPackageSpec, gemObserved, struct{}]("gem_package",
+	"One version of a Ruby gem, installed with the distribution's gem command: for every user, as root, where gem installs as root (/var/lib/gems/<ruby version> on the Debian family, /usr/local/share/gems on the RHEL family), with its commands in /usr/local/bin; or for one user, as them, in RubyGems' user directory, with its commands in ~/.local/bin. A version that Ruby or a distribution package already provides counts as installed. tend checks that its files and commands are in place and its native extensions are built for the Ruby that runs, and reinstalls it otherwise. Another program at one of its commands' paths is never overwritten or removed: the install fails. A change in triggers reinstalls it. Removing it uninstalls that version, unless other gems depend on it; what Ruby or a distribution package provides stays.",
 	false, gemImpl{})
 
 func (gemImpl) ID(s *GemPackageSpec) string {
@@ -582,24 +572,24 @@ func gemUninstallCommand(sc scope, st gemState, name, version string) resource.C
 // gemInstall installs s's version in sc, then checks that it is in the
 // install directory and works. before is the probe's state before the
 // install, also when the install fails; its Install is empty when the
-// probe failed. after is the state once it worked. gem deletes the files
-// of a version it installs again before it builds its extensions, so the
-// copy already there waits aside and is put back when the install fails.
-func gemInstall(c *resource.Ctx, sc scope, s *GemPackageSpec) (before, after gemState, err error) {
+// probe failed. gem deletes the files of a version it installs again
+// before it builds its extensions, so the copy already there waits aside
+// and is put back when the install fails.
+func gemInstall(c *resource.Ctx, sc scope, s *GemPackageSpec) (before gemState, err error) {
 	before, err = gemProbe(c, sc, s, s.Source)
 	if err != nil {
-		return gemState{}, gemState{}, gemTool(err)
+		return gemState{}, gemTool(err)
 	}
 	if s.Source != "" && before.Source != s.Name+" "+s.Version {
-		return before, gemState{}, fmt.Errorf("source %s holds %s, not %s %s", s.Source, before.Source, s.Name, s.Version)
+		return before, fmt.Errorf("source %s holds %s, not %s %s", s.Source, before.Source, s.Name, s.Version)
 	}
 	// RubyGems 2.7 makes the bin directory without its parents.
 	if _, err := c.Run(sc.command("mkdir", []string{"-p", "--", sc.Bin})); err != nil {
-		return before, gemState{}, err
+		return before, err
 	}
 	aside, err := gemAside(c, sc, gemCopy(before, s.Version))
 	if err == nil {
-		after, err = gemPut(c, sc, s, before)
+		err = gemPut(c, sc, s, before)
 	}
 	if err != nil {
 		if len(aside) > 0 {
@@ -608,23 +598,23 @@ func gemInstall(c *resource.Ctx, sc scope, s *GemPackageSpec) (before, after gem
 		if perr := gemPutBack(c, sc, aside); perr != nil {
 			err = fmt.Errorf("%w\nputting %s %s back failed: %v", err, s.Name, s.Version, perr)
 		}
-		return before, gemState{}, err
+		return before, err
 	}
 	gemDropAside(c, sc, aside)
-	return before, after, nil
+	return before, nil
 }
 
 // gemPut runs gem install for s in sc, relabels what it installed for
 // every user, and checks that the version is in the install directory and
 // works.
-func gemPut(c *resource.Ctx, sc scope, s *GemPackageSpec, before gemState) (gemState, error) {
+func gemPut(c *resource.Ctx, sc scope, s *GemPackageSpec, before gemState) error {
 	if s.Source != "" {
 		c.Logf("gem install %s", s.Source)
 	} else {
 		c.Logf("gem install %s %s", s.Name, s.Version)
 	}
 	if _, err := c.Run(gemInstallCommand(sc, before, s)); err != nil {
-		return gemState{}, gemTool(err)
+		return gemTool(err)
 	}
 	// gem builds extensions elsewhere and moves them in, with the build
 	// directory's label: every user's are relabelled by policy. A user's
@@ -635,23 +625,23 @@ func gemPut(c *resource.Ctx, sc scope, s *GemPackageSpec, before gemState) (gemS
 			trees = append(trees, before.Extensions)
 		}
 		if err := labelTree(c, trees...); err != nil {
-			return gemState{}, err
+			return err
 		}
 	}
 	after, err := gemProbe(c, sc, s, "")
 	if err != nil {
-		return gemState{}, err
+		return err
 	}
 	if len(after.installed(s.Version)) == 0 {
 		if added := gemAdded(before, after); len(added) > 0 {
-			return gemState{}, fmt.Errorf("gem installed %s %s, not %s: write version as gem list shows it", s.Name, strings.Join(added, ", "), s.Version)
+			return fmt.Errorf("gem installed %s %s, not %s: write version as gem list shows it", s.Name, strings.Join(added, ", "), s.Version)
 		}
-		return gemState{}, fmt.Errorf("gem install left no %s %s in %s", s.Name, s.Version, after.Install)
+		return fmt.Errorf("gem install left no %s %s in %s", s.Name, s.Version, after.Install)
 	}
 	if problems := gemCheck(sc, s, after); len(problems) > 0 {
-		return gemState{}, fmt.Errorf("gem install left %s %s broken: %s", s.Name, s.Version, strings.Join(problems, "; "))
+		return fmt.Errorf("gem install left %s %s broken: %s", s.Name, s.Version, strings.Join(problems, "; "))
 	}
-	return after, nil
+	return nil
 }
 
 // gemCopy is the paths of the copies of version in st's install
@@ -782,62 +772,33 @@ func gemUndo(c *resource.Ctx, sc scope, s *GemPackageSpec, before gemState) erro
 	return errors.Join(errs...)
 }
 
-// gemWrote is the paths in bin of the commands of version that were
-// missing before and are its own after: what its reinstall wrote.
-func gemWrote(bin, version string, before, after gemState) []string {
-	missing := map[string]bool{}
-	for _, sp := range before.installed(version) {
-		for _, cmd := range sp.Commands {
-			if cmd.State == "missing" {
-				missing[cmd.Name] = true
-			}
+func (g gemImpl) Create(c *resource.Ctx, s *GemPackageSpec, existing *gemObserved) (struct{}, error) {
+	if existing != nil {
+		if len(existing.Problems) == 0 {
+			return struct{}{}, nil
 		}
+		return struct{}{}, g.Update(c, s, *existing, struct{}{})
 	}
-	var wrote []string
-	for _, sp := range after.installed(version) {
-		for _, cmd := range sp.Commands {
-			if p := filepath.Join(bin, cmd.Name); cmd.State == "ok" && missing[cmd.Name] && !slices.Contains(wrote, p) {
-				wrote = append(wrote, p)
-			}
-		}
-	}
-	return wrote
-}
-
-func (gemImpl) Create(c *resource.Ctx, s *GemPackageSpec, existing *gemObserved) (gemData, error) {
 	sc, err := needScope(c, s.User)
 	if err != nil {
-		return gemData{}, err
+		return struct{}{}, err
 	}
-	if existing != nil {
-		// Adopted: nothing to do unless its copy in the install directory
-		// is broken. The commands its reinstall puts where none were are
-		// recorded, for removal to take away.
-		if len(existing.Problems) == 0 {
-			return gemData{}, nil
-		}
-		before, after, err := gemInstall(c, sc, s)
-		if err != nil {
-			return gemData{}, err
-		}
-		return gemData{Commands: gemWrote(sc.Bin, s.Version, before, after)}, nil
-	}
-	before, _, err := gemInstall(c, sc, s)
+	before, err := gemInstall(c, sc, s)
 	if err != nil {
 		if uerr := gemUndo(c, sc, s, before); uerr != nil {
 			err = fmt.Errorf("%w\nremoving what it left: %v", err, uerr)
 		}
 	}
-	return gemData{}, err
+	return struct{}{}, err
 }
 
 // Update installs the version again: Read found problems.
-func (gemImpl) Update(c *resource.Ctx, s *GemPackageSpec, _ gemObserved, _ gemData) error {
+func (gemImpl) Update(c *resource.Ctx, s *GemPackageSpec, _ gemObserved, _ struct{}) error {
 	sc, err := needScope(c, s.User)
 	if err != nil {
 		return err
 	}
-	_, _, err = gemInstall(c, sc, s)
+	_, err = gemInstall(c, sc, s)
 	return err
 }
 
@@ -857,7 +818,7 @@ func (gemImpl) Trigger(c *resource.Ctx, s *GemPackageSpec) error {
 		c.Logf("%s %s belongs to Ruby or the distribution: nothing to reinstall", s.Name, s.Version)
 		return nil
 	}
-	_, _, err = gemInstall(c, sc, s)
+	_, err = gemInstall(c, sc, s)
 	return err
 }
 
@@ -885,68 +846,67 @@ func gemForeign(bin string, specs []gemSpec) []string {
 	return paths
 }
 
-// gemOrphans is the paths in wrote, commands in bin, that are still the
-// commands of version's copy in st's install directory and that no other
-// version there has, as gem uninstall would remove them.
-func gemOrphans(bin, version string, st gemState, wrote []string) []string {
-	var drop []string
-	for _, p := range wrote {
-		if filepath.Dir(p) != bin || slices.Contains(drop, p) {
-			continue
-		}
-		exe := filepath.Base(p)
-		mine, other := false, false
-		for _, sp := range st.Specs {
-			for _, cmd := range sp.Commands {
-				if !sp.Here || cmd.Name != exe {
-					continue
-				}
-				if sp.Version != version {
-					other = true
-				} else if cmd.State == "ok" {
-					mine = true
-				}
+// gemOnly is the commands of version's copies in st's install directory
+// that no other version there has.
+func gemOnly(st gemState, version string) []string {
+	var only []string
+	for _, sp := range st.installed(version) {
+		for _, cmd := range sp.Commands {
+			other := slices.ContainsFunc(st.Specs, func(g gemSpec) bool {
+				return g.Here && g.Version != version && slices.ContainsFunc(g.Commands, func(o gemCommand) bool { return o.Name == cmd.Name })
+			})
+			if !other && !slices.Contains(only, cmd.Name) {
+				only = append(only, cmd.Name)
 			}
 		}
-		if mine && !other {
-			drop = append(drop, p)
-		}
 	}
-	return drop
+	return only
 }
 
-// Delete uninstalls a version tend installed, from the install directory
-// alone, unless other gems depend on it. An adopted one stays, without the
-// commands its adoption wrote. Without the user, their home, Ruby or
-// RubyGems, tend cannot tell where the gem is, so nothing is known to
-// remain.
-func (gemImpl) Delete(c *resource.Ctx, s *GemPackageSpec, d gemData) error {
-	own := state.Owned // TODO(ownership): remove
-	if own == state.Adopted && len(d.Commands) == 0 {
+// gemRemoveOwn removes the commands exes of the gem name from where a
+// user's own gem install puts them, which gem uninstall, told sc's bin,
+// leaves: bin in their gem directory (the Debian family) and ~/bin (the
+// RHEL family). A file there that is not the gem's command stays.
+func gemRemoveOwn(c *resource.Ctx, sc scope, install, name string, exes []string) error {
+	args := []string{"-f", "--"}
+	for _, dir := range []string{filepath.Join(install, "bin"), filepath.Join(sc.Owner.Home, "bin")} {
+		for _, exe := range exes {
+			p := filepath.Join(dir, exe)
+			content, ok, err := sc.readFile(c, p)
+			if err == nil && ok && strings.Contains(string(content), fmt.Sprintf("('%s', '%s', version)", name, exe)) {
+				args = append(args, p)
+			}
+		}
+	}
+	if len(args) == 2 {
 		return nil
 	}
+	_, err := c.Run(sc.command("rm", args))
+	return err
+}
+
+// Delete uninstalls the version from the install directory, unless other
+// gems depend on it. A copy Ruby or the distribution provides is not
+// gem's to uninstall. Without the user or their home it is gone; without
+// Ruby or RubyGems, tend cannot tell where it is.
+func (gemImpl) Delete(c *resource.Ctx, s *GemPackageSpec, _ struct{}) error {
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
 		return err
 	}
 	st, err := gemProbe(c, sc, s, "")
 	if gemMissing(err) {
+		c.Logf("%v: %s %s is left if it is still there", err, s.Name, s.Version)
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if own == state.Adopted {
-		drop := gemOrphans(sc.Bin, s.Version, st, d.Commands)
-		if len(drop) == 0 {
-			return nil
-		}
-		c.Logf("rm %s", strings.Join(drop, " "))
-		_, err = c.Run(sc.command("rm", append([]string{"-f", "--"}, drop...)))
-		return err
-	}
 	specs := st.installed(s.Version)
 	if len(specs) == 0 {
+		if st.has(s.Version) {
+			c.Logf("keeping %s %s: it belongs to Ruby or the distribution", s.Name, s.Version)
+		}
 		return nil
 	}
 	// gem uninstall --executables deletes whatever is at a command's path:
@@ -958,6 +918,8 @@ func (gemImpl) Delete(c *resource.Ctx, s *GemPackageSpec, d gemData) error {
 		if err != nil && strings.Contains(err.Error(), "Gem::DependencyRemovalException") {
 			c.Logf("%s", gemKeepLog(s.Name, s.Version, st.Dependents))
 			err = nil
+		} else if err == nil && sc.User != "" {
+			err = gemRemoveOwn(c, sc, st.Install, s.Name, gemOnly(st, s.Version))
 		}
 	}
 	if perr := gemPutBack(c, sc, moved); perr != nil {

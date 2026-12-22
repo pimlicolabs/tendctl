@@ -8,8 +8,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestPnpmPackageSpecNormalize(t *testing.T) {
@@ -314,50 +312,26 @@ func TestPnpmObserved(t *testing.T) {
 	}
 }
 
-func TestPnpmUndo(t *testing.T) {
+func TestPnpmGroup(t *testing.T) {
+	const g = "/home/dev/.local/share/pnpm/global/"
 	for _, c := range []struct {
-		version  string
-		own      state.Ownership
-		original string
-		remove   bool
-		restore  string
+		name  string
+		paths map[string]string
+		want  []string
 	}{
-		{"7.6.2", state.Owned, "", true, ""},
-		{"", state.Owned, "", true, ""},
-		// tend own: owned, whatever D holds.
-		{"7.6.2", state.Owned, "7.6.0", true, ""},
-		{"7.6.2", state.Adopted, "7.6.0", false, "7.6.0"},
-		{"7.6.0", state.Adopted, "7.6.0", false, ""},
-		{"", state.Adopted, "7.6.0", false, ""},
-		{"7.6.2", state.Adopted, "", false, ""},
+		{"pnpm 11, grouped", map[string]string{"semver": g + "v11/a/node_modules/semver", "rimraf": g + "v11/a/node_modules/rimraf",
+			"@types/semver": g + "v11/a/node_modules/@types/semver", "is-odd": g + "v11/b/node_modules/is-odd"}, []string{"@types/semver", "rimraf"}},
+		{"pnpm 11, on its own", map[string]string{"semver": g + "v11/a/node_modules/semver", "rimraf": g + "v11/b/node_modules/rimraf"}, nil},
+		{"pnpm 10", map[string]string{"semver": g + "5/.pnpm/semver@7.6.0/node_modules/semver", "rimraf": g + "5/.pnpm/rimraf@5.0.0/node_modules/rimraf"}, nil},
+		{"pnpm 10, hoisted", map[string]string{"semver": g + "5/node_modules/semver", "rimraf": g + "5/node_modules/rimraf"}, nil},
+		{"linked, or no path", map[string]string{"semver": "", "rimraf": "", "is-odd": "/srv/is-odd"}, nil},
 	} {
-		remove, restore := pnpmUndo(&PnpmPackageSpec{User: "dev", Name: "semver", Version: c.version}, c.own, pnpmData{Original: c.original})
-		if remove != c.remove || restore != c.restore {
-			t.Errorf("%+v: remove %v, restore %q", c, remove, restore)
+		pkgs := map[string]pnpmGlobal{}
+		for n, p := range c.paths {
+			pkgs[n] = pnpmGlobal{Path: p}
 		}
-	}
-}
-
-func TestPnpmRollback(t *testing.T) {
-	v := func(version string) *pnpmGlobal { return &pnpmGlobal{Version: version} }
-	for _, c := range []struct {
-		name    string
-		before  *pnpmGlobal
-		now     string
-		listed  bool
-		remove  bool
-		version string
-	}{
-		{"installed, then the check failed", nil, "7.6.2", true, true, ""},
-		{"pnpm add failed, nothing installed", nil, "", false, false, ""},
-		// An adopted 7.6.0 that pnpm add replaced before the check failed.
-		{"adopted, version replaced", v("7.6.0"), "7.6.2", true, false, "7.6.0"},
-		{"adopted, then gone", v("7.6.0"), "", false, false, "7.6.0"},
-		{"adopted, unchanged", v("7.6.0"), "7.6.0", true, false, ""},
-	} {
-		remove, version := pnpmRollback(c.before, pnpmGlobal{Version: c.now}, c.listed)
-		if remove != c.remove || version != c.version {
-			t.Errorf("%s: remove %v, version %q; want %v, %q", c.name, remove, version, c.remove, c.version)
+		if got := pnpmGroup(pkgs, "semver"); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
 }

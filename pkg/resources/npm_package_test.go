@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestNpmPackageSpecNormalize(t *testing.T) {
@@ -186,7 +185,7 @@ func TestNpmInstalled(t *testing.T) {
 	pl := everyPlace(prefix, "@s/x")
 	pkg := filepath.Join(modules, "@s", "x")
 	npmWriteFile(t, filepath.Join(pkg, "package.json"), `{"name":"@s/x","version":"1.2.3"}`)
-	if p, ok, err := pl.installed(pkg); err != nil || !ok || p.Name != "@s/x" || p.Version != "1.2.3" {
+	if p, ok, err := pl.installed(); err != nil || !ok || p.Name != "@s/x" || p.Version != "1.2.3" {
 		t.Errorf("installed: %+v, %v, %v", p, ok, err)
 	}
 	if v, ok, err := pl.version("@s/x"); v != "1.2.3" || !ok || err != nil {
@@ -201,8 +200,8 @@ func TestNpmInstalled(t *testing.T) {
 		t.Fatal(err)
 	}
 	npmWriteFile(t, filepath.Join(modules, "file"), "")
-	for _, dir := range []string{filepath.Join(modules, "none"), filepath.Join(modules, "file", "x"), filepath.Join(modules, "empty")} {
-		if p, ok, err := pl.installed(dir); err != nil || ok {
+	for _, dir := range []string{"none", "file/x", "empty"} {
+		if p, ok, err := everyPlace(prefix, dir).installed(); err != nil || ok {
 			t.Errorf("%s: %+v, %v, %v", dir, p, ok, err)
 		}
 	}
@@ -213,11 +212,11 @@ func TestNpmInstalled(t *testing.T) {
 	}
 	npmWriteFile(t, filepath.Join(modules, "bad", "package.json"), "{")
 	for dir, want := range map[string]string{
-		filepath.Join(modules, "linked"): filepath.Join(modules, "linked") + " is a link made by npm link: tend manages installed packages only",
-		filepath.Join(modules, "file"):   filepath.Join(modules, "file") + " is not a directory: tend manages installed packages only",
-		filepath.Join(modules, "bad"):    filepath.Join(modules, "bad", "package.json") + ": unexpected end of JSON input",
+		"linked": filepath.Join(modules, "linked") + " is a link made by npm link: tend manages installed packages only",
+		"file":   filepath.Join(modules, "file") + " is not a directory: tend manages installed packages only",
+		"bad":    filepath.Join(modules, "bad", "package.json") + ": unexpected end of JSON input",
 	} {
-		if _, ok, err := pl.installed(dir); err == nil || ok || err.Error() != want {
+		if _, ok, err := everyPlace(prefix, dir).installed(); err == nil || ok || err.Error() != want {
 			t.Errorf("%s: %v, %v; want %s", dir, ok, err, want)
 		}
 	}
@@ -229,7 +228,7 @@ func TestNpmInstalled(t *testing.T) {
 	if err := os.Symlink(filepath.Join(prefix, "elsewhere.json"), filepath.Join(modules, "y", "package.json")); err != nil {
 		t.Fatal(err)
 	}
-	if p, ok, err := pl.installed(filepath.Join(modules, "y")); err != nil || !ok || p.Version != "2.0.0" {
+	if p, ok, err := everyPlace(prefix, "y").installed(); err != nil || !ok || p.Version != "2.0.0" {
 		t.Errorf("every user, linked package.json: %+v, %v, %v", p, ok, err)
 	}
 }
@@ -278,18 +277,10 @@ func TestNpmLocate(t *testing.T) {
 	if err != nil || pl.bin != home+"/dot-local/bin" || pl.dir != home+"/dot-local/lib/node_modules/x" {
 		t.Errorf("~/.local linked in the home: %+v, %v", pl, err)
 	}
-	// Set aside and put back through it: os.Root alone refuses every
-	// absolute link.
+	// Read through it: os.Root alone refuses every absolute link.
 	npmWriteFile(t, pl.dir+"/package.json", `{"name":"x","version":"1.0.0"}`)
-	a, err := setAside(pl.within, pl.bin, pl.dir, nil)
-	if err != nil || a == nil {
-		t.Fatalf("setAside = %v, %v", a, err)
-	}
-	if err := a.putBack(); err != nil {
-		t.Fatal(err)
-	}
 	if v, ok, err := pl.version("x"); v != "1.0.0" || !ok || err != nil {
-		t.Errorf("put back: %q, %v, %v", v, ok, err)
+		t.Errorf("version: %q, %v, %v", v, ok, err)
 	}
 
 	// ~/.local, or its bin, a link out of the home: an error.
@@ -346,7 +337,7 @@ func TestNpmReadInHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := pj + " leads outside " + home + ": tend follows only relative links inside the home"
-	if p, ok, err := pl.installed(pl.dir); err == nil || ok || err.Error() != want {
+	if p, ok, err := pl.installed(); err == nil || ok || err.Error() != want {
 		t.Errorf("a link out of the home: %+v, %v, %v; want %s", p, ok, err, want)
 	}
 	// A relative link that stays inside is followed.
@@ -367,91 +358,8 @@ func TestNpmReadInHome(t *testing.T) {
 	if err := os.WriteFile(pj, make([]byte, maxHomeFile+1), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := pl.installed(pl.dir); err == nil || err.Error() != pj+" is larger than 16 MiB" {
+	if _, _, err := pl.installed(); err == nil || err.Error() != pj+" is larger than 16 MiB" {
 		t.Errorf("a large package.json: %v", err)
-	}
-}
-
-func TestKeepOriginal(t *testing.T) {
-	for _, tc := range []struct {
-		was, now, adopted string
-		want              bool
-	}{
-		{"1.0.0", "2.0.0", "1.0.0", true},  // an adopted package changed
-		{"1.0.0", "1.0.0", "1.0.0", false}, // repaired, triggered
-		{"", "1.0.0", "", false},           // created
-		{"1.0.0", "2.0.0", "", false},      // updated, created by tend
-		{"1.5.0", "1.0.0", "1.0.0", false}, // a hand change put back
-		{"1.5.0", "2.0.0", "1.0.0", true},  // upgraded by hand while unpinned, then pinned
-	} {
-		if got := keepOriginal(tc.was, tc.now, tc.adopted); got != tc.want {
-			t.Errorf("keepOriginal(%q, %q, %q) = %v", tc.was, tc.now, tc.adopted, got)
-		}
-	}
-}
-
-func TestNpmRestores(t *testing.T) {
-	pinned, unpinned := &NpmPackageSpec{Name: "x", Version: "2.0.0"}, &NpmPackageSpec{Name: "x"}
-	orig := &pkgJSON{Name: "x", Version: "1.0.0"}
-	for _, tc := range []struct {
-		own       state.Ownership
-		s         *NpmPackageSpec
-		installed bool
-		version   string
-		orig      *pkgJSON
-		want      bool
-	}{
-		{state.Adopted, pinned, true, "2.0.0", orig, true},
-		{state.Adopted, pinned, false, "", orig, true}, // removed by hand, or a restore cut short
-		{state.Adopted, pinned, true, "1.0.0", orig, false},
-		{state.Adopted, pinned, true, "2.0.0", nil, false},
-		{state.Adopted, unpinned, true, "2.0.0", orig, false},
-		{state.Owned, pinned, true, "2.0.0", orig, false},
-	} {
-		if got := npmRestores(tc.own, tc.s, tc.installed, tc.version, tc.orig); got != tc.want {
-			t.Errorf("npmRestores(%s, %+v, %v, %q, %+v) = %v", tc.own, tc.s, tc.installed, tc.version, tc.orig, got)
-		}
-	}
-}
-
-// npmRestore puts the kept original back, with its commands linked as npm
-// links them, where their names are free.
-func TestNpmRestore(t *testing.T) {
-	prefix, bin, modules := npmTree(t)
-	pl := everyPlace(prefix, "@s/x")
-	pl.sc.Owner.UID, pl.sc.Owner.GID = os.Getuid(), os.Getgid()
-	orig := npmOriginal(pl.dir)
-	if orig != modules+"/@s/.x-tend-adopted" {
-		t.Fatalf("original at %s", orig)
-	}
-	npmWriteFile(t, orig+"/package.json", `{"name":"@s/x","version":"1.0.0","bin":{"x":"bin/x.js","taken":"bin/t.js"}}`)
-	npmWriteFile(t, orig+"/bin/x.js", "")
-	npmWriteFile(t, bin+"/taken", "keep")
-	p, ok, err := pl.original("@s/x")
-	if err != nil || !ok || p.Version != "1.0.0" {
-		t.Fatalf("original: %+v, %v, %v", p, ok, err)
-	}
-	if _, ok, _ := pl.original("@s/y"); ok {
-		t.Error("an original of another name")
-	}
-	c := &resource.Ctx{Context: context.Background()}
-	if err := npmRestore(c, pl, &NpmPackageSpec{Name: "@s/x", Version: "2.0.0"}, false, p); err != nil {
-		t.Fatal(err)
-	}
-	if v, ok, err := pl.version("@s/x"); v != "1.0.0" || !ok || err != nil {
-		t.Errorf("restored: %q, %v, %v", v, ok, err)
-	}
-	if fi, _ := lstat(orig); fi != nil {
-		t.Error("the original is still kept")
-	}
-	if got, err := os.Readlink(bin + "/x"); got != "../lib/node_modules/@s/x/bin/x.js" || err != nil {
-		t.Errorf("x -> %q, %v", got, err)
-	}
-	if b, err := os.ReadFile(bin + "/taken"); string(b) != "keep" || err != nil {
-		t.Errorf("taken: %q, %v", b, err)
-	}
-	if got := npmProblems(pl.bin, pl.dir, "@s/x", p); !slices.Equal(got, []string{bin + "/taken is not @s/x's command"}) {
-		t.Errorf("problems %q", got)
 	}
 }
 
@@ -498,7 +406,7 @@ func TestNpmProblems(t *testing.T) {
 	}
 }
 
-func TestNpmLinksInto(t *testing.T) {
+func TestNpmDeadLinks(t *testing.T) {
 	prefix, bin, modules := npmTree(t)
 	dir := filepath.Join(modules, "x")
 	links := map[string]string{
@@ -509,14 +417,16 @@ func TestNpmLinksInto(t *testing.T) {
 		"other":      "../lib/node_modules/other/bin/x.js",
 		"dir-itself": "../lib/node_modules/x",
 		"system":     "/usr/bin/true",
+		"live":       "../lib/node_modules/x/live.js",
 	}
+	npmWriteFile(t, filepath.Join(dir, "live.js"), "")
 	for name, target := range links {
 		if err := os.Symlink(target, filepath.Join(bin, name)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	npmWriteFile(t, filepath.Join(bin, "file"), "")
-	if err := removeLinksInto(bin, bin, dir); err != nil {
+	if err := removeDeadLinks(bin, bin, dir); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(bin)
@@ -527,7 +437,7 @@ func TestNpmLinksInto(t *testing.T) {
 	for _, e := range entries {
 		left = append(left, e.Name())
 	}
-	if want := []string{"dir-itself", "file", "other", "system", "xy"}; !slices.Equal(left, want) {
+	if want := []string{"dir-itself", "file", "live", "other", "system", "xy"}; !slices.Equal(left, want) {
 		t.Errorf("left %q, want %q", left, want)
 	}
 
@@ -543,7 +453,7 @@ func TestNpmLinksInto(t *testing.T) {
 	if err := os.Symlink("../lib/node_modules/x/bin/x.js", filepath.Join(bin, "x")); err != nil {
 		t.Fatal(err)
 	}
-	if err := removeLinksInto(home, filepath.Join(home, ".local", "bin"), filepath.Join(home, ".local", "lib", "node_modules", "x")); err == nil {
+	if err := removeDeadLinks(home, filepath.Join(home, ".local", "bin"), filepath.Join(home, ".local", "lib", "node_modules", "x")); err == nil {
 		t.Error("a bin linked out of the home: no error")
 	}
 	if _, err := os.Lstat(filepath.Join(bin, "x")); err != nil {
@@ -553,10 +463,10 @@ func TestNpmLinksInto(t *testing.T) {
 	// Inside a home, a missing bin or home: nothing to do.
 	home = t.TempDir()
 	hbin := filepath.Join(home, ".local", "bin")
-	if err := removeLinksInto(home, hbin, filepath.Join(home, ".local", "lib", "node_modules", "x")); err != nil {
+	if err := removeDeadLinks(home, hbin, filepath.Join(home, ".local", "lib", "node_modules", "x")); err != nil {
 		t.Errorf("missing bin: %v", err)
 	}
-	if err := removeLinksInto(filepath.Join(home, "gone"), filepath.Join(home, "gone", ".local", "bin"), dir); err != nil {
+	if err := removeDeadLinks(filepath.Join(home, "gone"), filepath.Join(home, "gone", ".local", "bin"), dir); err != nil {
 		t.Errorf("missing home: %v", err)
 	}
 	if err := os.MkdirAll(hbin, 0o755); err != nil {
@@ -565,284 +475,173 @@ func TestNpmLinksInto(t *testing.T) {
 	if err := os.Symlink("../lib/node_modules/@s/x/x.js", filepath.Join(hbin, "x")); err != nil {
 		t.Fatal(err)
 	}
-	if err := removeLinksInto(home, hbin, filepath.Join(home, ".local", "lib", "node_modules", "@s", "x")); err != nil {
+	if err := removeDeadLinks(home, hbin, filepath.Join(home, ".local", "lib", "node_modules", "@s", "x")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filepath.Join(hbin, "x")); err == nil {
 		t.Error("the user's link stayed")
 	}
 	// bin outside within: an error.
-	if err := removeLinksInto(home, prefix, dir); err == nil {
+	if err := removeDeadLinks(home, prefix, dir); err == nil {
 		t.Error("bin outside within: no error")
 	}
 }
 
-func TestNpmSetAside(t *testing.T) {
-	prefix, bin, modules := npmTree(t)
-	dir := filepath.Join(modules, "x")
-	entries := func(d string) []string {
-		t.Helper()
-		es, err := os.ReadDir(d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var names []string
-		for _, e := range es {
-			names = append(names, e.Name())
-		}
-		return names
-	}
-	links := map[string]string{
-		"y":     "../lib/node_modules/x/bin/y.js", // the alias's command
-		"y-abs": filepath.Join(dir, "bin", "z.js"),
-		"other": "../lib/node_modules/other/bin/o.js",
-	}
-	for name, target := range links {
-		if err := os.Symlink(target, filepath.Join(bin, name)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	npmWriteFile(t, filepath.Join(bin, "file"), "")
-	// An alias: x installed as y.
-	npmWriteFile(t, filepath.Join(dir, "package.json"), `{"name":"y"}`)
-
-	a, err := setAside("/", bin, dir, nil)
-	if err != nil || a == nil {
-		t.Fatalf("setAside = %v, %v", a, err)
-	}
-	if fi, _ := lstat(dir); fi != nil {
-		t.Error("dir is still there")
-	}
-	if !strings.HasPrefix(filepath.Base(a.path()), ".x-tend-") || filepath.Dir(a.path()) != modules {
-		t.Errorf("set aside at %s", a.path())
-	}
-	if b, err := os.ReadFile(filepath.Join(a.path(), "package.json")); string(b) != `{"name":"y"}` {
-		t.Errorf("aside: %q, %v", b, err)
-	}
-	if got, want := entries(bin), []string{"file", "other"}; !slices.Equal(got, want) {
-		t.Errorf("bin %q, want %q", got, want)
-	}
-
-	// Another package took one of its names meanwhile: it keeps it.
-	if err := os.Symlink("../lib/node_modules/other/bin/y.js", filepath.Join(bin, "y")); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.putBack(); err != nil {
-		t.Fatal(err)
-	}
-	if b, err := os.ReadFile(filepath.Join(dir, "package.json")); string(b) != `{"name":"y"}` {
-		t.Errorf("put back: %q, %v", b, err)
-	}
-	if got, want := entries(modules), []string{"x"}; !slices.Equal(got, want) {
-		t.Errorf("node_modules %q, want %q", got, want)
-	}
-	for name, want := range map[string]string{"y": "../lib/node_modules/other/bin/y.js", "y-abs": links["y-abs"], "other": links["other"]} {
-		if got, err := os.Readlink(filepath.Join(bin, name)); got != want {
-			t.Errorf("%s -> %q (%v), want %q", name, got, err, want)
-		}
-	}
-
-	// Set aside again, then dropped: what the install replaced is gone.
-	if a, err = setAside("/", bin, dir, nil); err != nil || a == nil {
-		t.Fatalf("setAside = %v, %v", a, err)
-	}
-	if err := a.drop(); err != nil {
-		t.Fatal(err)
-	}
-	if got := entries(modules); len(got) != 0 {
-		t.Errorf("node_modules %q after drop", got)
-	}
-	if got, want := entries(bin), []string{"file", "other", "y"}; !slices.Equal(got, want) {
-		t.Errorf("bin %q, want %q", got, want)
-	}
-
-	// Set aside and kept: renamed, for removal to put back; a second one
-	// is not kept over it.
-	npmWriteFile(t, filepath.Join(dir, "package.json"), `{"name":"x","version":"1.0.0"}`)
-	if a, err = setAside("/", bin, dir, nil); err != nil || a == nil {
-		t.Fatalf("setAside = %v, %v", a, err)
-	}
-	if kept, err := a.keep(".x-tend-adopted"); !kept || err != nil || a.path() != filepath.Join(modules, ".x-tend-adopted") {
-		t.Fatalf("keep = %v, %v, at %s", kept, err, a.path())
-	}
-	npmWriteFile(t, filepath.Join(dir, "package.json"), `{"name":"x","version":"2.0.0"}`)
-	if a, err = setAside("/", bin, dir, nil); err != nil || a == nil {
-		t.Fatalf("setAside = %v, %v", a, err)
-	}
-	if kept, err := a.keep(".x-tend-adopted"); kept || err != nil {
-		t.Fatalf("keep over a kept one = %v, %v", kept, err)
-	}
-	if err := a.drop(); err != nil {
-		t.Fatal(err)
-	}
-	if b, err := os.ReadFile(filepath.Join(modules, ".x-tend-adopted", "package.json")); string(b) != `{"name":"x","version":"1.0.0"}` {
-		t.Errorf("kept: %q, %v", b, err)
-	}
-	if err := removeWithin("/", filepath.Join(modules, ".x-tend-adopted")); err != nil {
-		t.Fatal(err)
-	}
-	if got := entries(modules); len(got) != 0 {
-		t.Errorf("node_modules %q after removeWithin", got)
-	}
-	if err := removeWithin("/", filepath.Join(modules, ".x-tend-adopted")); err != nil {
-		t.Errorf("removeWithin of nothing: %v", err)
-	}
-
-	// Nothing there, or no node_modules: nothing to set aside.
-	for _, d := range []string{dir, filepath.Join(prefix, "gone", "node_modules", "x")} {
-		if a, err := setAside("/", bin, d, nil); a != nil || err != nil {
-			t.Errorf("setAside(%s) = %v, %v", d, a, err)
-		}
-	}
-
-	// A scoped package in a home: confined to it, and put back.
-	home := t.TempDir()
-	hbin := filepath.Join(home, ".local", "bin")
-	sdir := filepath.Join(home, ".local", "lib", "node_modules", "@s", "x")
-	if err := os.MkdirAll(sdir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(hbin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("../lib/node_modules/@s/x/x.js", filepath.Join(hbin, "x")); err != nil {
-		t.Fatal(err)
-	}
-	if a, err = setAside(home, hbin, sdir, nil); err != nil || a == nil {
-		t.Fatalf("setAside = %v, %v", a, err)
-	}
-	if got := entries(hbin); len(got) != 0 {
-		t.Errorf("home bin %q", got)
-	}
-	if err := a.putBack(); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := os.Readlink(filepath.Join(hbin, "x")); got != "../lib/node_modules/@s/x/x.js" {
-		t.Errorf("x -> %q", got)
-	}
-	if fi, err := os.Lstat(sdir); err != nil || !fi.IsDir() {
-		t.Errorf("put back: %v", err)
-	}
-
-	// A bin linked out of the home: an error, and nothing moved, there or
-	// where it leads.
-	if err := os.RemoveAll(hbin); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(bin, hbin); err != nil {
-		t.Fatal(err)
-	}
-	if a, err := setAside(home, hbin, sdir, nil); a != nil || err == nil {
-		t.Errorf("a bin out of the home: setAside = %v, %v", a, err)
-	}
-	if fi, err := os.Lstat(sdir); err != nil || !fi.IsDir() {
-		t.Errorf("not put back: %v", err)
-	}
-	if got := entries(filepath.Dir(sdir)); !slices.Equal(got, []string{"x"}) {
-		t.Errorf("@s holds %q", got)
-	}
-}
-
-// What is at the command names of the package set aside goes with it, a
-// link elsewhere or a file, as npm replaces it installing over the
-// package; a directory, and other names, stay.
-func TestNpmSetAsideCommands(t *testing.T) {
-	_, bin, modules := npmTree(t)
-	dir := filepath.Join(modules, "x")
-	npmWriteFile(t, filepath.Join(dir, "package.json"), `{"name":"x","version":"1.0.0"}`)
-	setUp := func() {
-		t.Helper()
-		for _, n := range []string{"x", "f", "own"} {
-			os.Remove(filepath.Join(bin, n))
-		}
-		for name, target := range map[string]string{"x": "/bin/true", "other": "/bin/false", "own": "../lib/node_modules/x/own.js"} {
-			if err := os.Symlink(target, filepath.Join(bin, name)); err != nil && !os.IsExist(err) {
-				t.Fatal(err)
+// Create, Update and Delete for a user, the user running the test, with an
+// npm that installs x 1.0.0 with a command, or fails after linking it.
+func TestNpmPackageCreateAndDelete(t *testing.T) {
+	home := realTempDir(t)
+	goFakeUser(t, goCurrentUser(t), home)
+	dir, bin := home+"/.local/lib/node_modules/x", home+"/.local/bin"
+	tools := t.TempDir()
+	argsLog := fakeTool(t, tools, "npm", `case $1 in
+--version) echo 10.9.9 ;;
+install)
+	if [ -e `+tools+`/fail-early ]; then exit 1; fi
+	mkdir -p `+dir+" "+bin+`
+	ln -sf ../lib/node_modules/x/x.js `+bin+`/x
+	if [ -e `+tools+`/fail ]; then rm -rf `+dir+`; echo 'npm error boom' >&2; exit 1; fi
+	touch `+dir+`/x.js
+	echo '{"name":"x","version":"1.0.0","bin":"x.js"}' > `+dir+`/package.json ;;
+uninstall) rm -rf `+dir+" "+bin+`/x ;;
+esac
+`)
+	onPath(t, tools)
+	c := &resource.Ctx{Context: context.Background()}
+	// Checked as root, which the test may not run as.
+	c.Once("npm_package npm version", func() error { return nil })
+	s := &NpmPackageSpec{Name: "x", User: goCurrentUser(t)}
+	g := npmImpl{}
+	uninstalls := func() int {
+		n := 0
+		for _, l := range readLines(t, argsLog) {
+			if strings.HasPrefix(l, "uninstall ") {
+				n++
 			}
 		}
-		npmWriteFile(t, filepath.Join(bin, "f"), "mine")
+		return n
 	}
-	setUp()
-	if err := os.MkdirAll(filepath.Join(bin, "d"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	left := func() []string {
+	gone := func(what string, paths ...string) {
 		t.Helper()
-		es, err := os.ReadDir(bin)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var names []string
-		for _, e := range es {
-			n := e.Name()
-			if strings.HasPrefix(n, ".f-tend-") {
-				n = ".f-tend-*"
+		for _, p := range paths {
+			if _, err := os.Lstat(p); !os.IsNotExist(err) {
+				t.Errorf("%s left %s: %v", what, p, err)
 			}
-			names = append(names, n)
 		}
-		return names
-	}
-	names := []string{"d", "f", "gone", "own", "x"}
-	a, err := setAside("/", bin, dir, names)
-	if err != nil || a == nil {
-		t.Fatalf("setAside = %v, %v", a, err)
-	}
-	if got, want := left(), []string{".f-tend-*", "d", "other"}; !slices.Equal(got, want) {
-		t.Errorf("bin %q, want %q", got, want)
-	}
-	if err := a.putBack(); err != nil {
-		t.Fatal(err)
-	}
-	if got, want := left(), []string{"d", "f", "other", "own", "x"}; !slices.Equal(got, want) {
-		t.Errorf("put back: bin %q, want %q", got, want)
-	}
-	if got, _ := os.Readlink(filepath.Join(bin, "x")); got != "/bin/true" {
-		t.Errorf("x -> %q", got)
-	}
-	if b, _ := os.ReadFile(filepath.Join(bin, "f")); string(b) != "mine" {
-		t.Errorf("f: %q", b)
 	}
 
-	// The name of a moved file taken meanwhile: an error that says where
-	// the file is.
-	if a, err = setAside("/", bin, dir, names); err != nil || a == nil {
-		t.Fatalf("setAside = %v, %v", a, err)
+	// A failed create leaves nothing, the link npm leaves included.
+	npmWriteFile(t, tools+"/fail", "")
+	if _, err := g.Create(c, s, nil); err == nil || !strings.Contains(err.Error(), "npm error boom") {
+		t.Fatalf("failed create: %v", err)
 	}
-	npmWriteFile(t, filepath.Join(bin, "f"), "npm's")
-	if err := a.putBack(); err == nil || !strings.Contains(err.Error(), "putting back "+bin+"/f: the name is taken; it is at "+bin+"/.f-tend-") {
-		t.Errorf("putBack over a taken name: %v", err)
+	gone("a failed create", dir, bin+"/x")
+	os.Remove(tools + "/fail")
+
+	// What the check refuses goes too, also over an alias npm replaced.
+	pinned := &NpmPackageSpec{Name: "x", User: s.User, Version: "2.0.0"}
+	if _, err := g.Create(c, pinned, nil); err == nil || !strings.Contains(err.Error(), "installed version 1.0.0, not 2.0.0") {
+		t.Fatalf("refused create: %v", err)
 	}
-	if got, _ := os.Readlink(filepath.Join(bin, "x")); got != "/bin/true" {
-		t.Errorf("x -> %q after an error", got)
+	gone("a refused create", dir, bin+"/x")
+	npmWriteFile(t, dir+"/package.json", `{"name":"y","version":"1.0.0"}`)
+	if _, err := g.Create(c, pinned, nil); err == nil {
+		t.Fatal("refused create over an alias: no error")
 	}
-	if err := a.dropHidden(); err != nil {
+	gone("a refused create over an alias", dir, bin+"/x")
+	// An alias npm fails to replace stays.
+	npmWriteFile(t, dir+"/package.json", `{"name":"y","version":"1.0.0"}`)
+	npmWriteFile(t, tools+"/fail-early", "")
+	runs := uninstalls()
+	if _, err := g.Create(c, s, nil); err == nil || uninstalls() != runs {
+		t.Fatalf("failed create over an alias: %v, %d uninstalls", err, uninstalls()-runs)
+	}
+	os.Remove(tools + "/fail-early")
+	if _, err := g.Create(c, s, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	// Dropped, or kept: what was in the way goes, as npm replaced it.
-	setUp()
-	if a, err = setAside("/", bin, dir, names); err != nil || a == nil {
-		t.Fatalf("setAside = %v, %v", a, err)
+	// Adopted as it is: npm does not run.
+	runs = len(readLines(t, argsLog))
+	if _, err := g.Create(c, s, &npmObserved{}); err != nil || len(readLines(t, argsLog)) != runs {
+		t.Fatalf("adopt: %v", err)
 	}
-	if err := a.drop(); err != nil {
+
+	// Deleted, with a link to its files that npm does not know; again:
+	// nothing to do.
+	if err := os.Symlink("../lib/node_modules/x/old.js", bin+"/old"); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := left(), []string{"d", "other"}; !slices.Equal(got, want) {
-		t.Errorf("dropped: bin %q, want %q", got, want)
-	}
-	npmWriteFile(t, filepath.Join(dir, "package.json"), `{"name":"x","version":"1.0.0"}`)
-	setUp()
-	if a, err = setAside("/", bin, dir, names); err != nil || a == nil {
-		t.Fatalf("setAside = %v, %v", a, err)
-	}
-	if kept, err := a.keep(".x-tend-adopted"); !kept || err != nil {
-		t.Fatalf("keep = %v, %v", kept, err)
-	}
-	if err := a.dropHidden(); err != nil {
+	if err := g.Delete(c, s, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := left(), []string{"d", "other"}; !slices.Equal(got, want) {
-		t.Errorf("kept: bin %q, want %q", got, want)
+	gone("delete", dir, bin+"/x", bin+"/old")
+	if err := g.Delete(c, s, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// npm deletes whatever is at the command's name: another program there
+	// stays, and a link of the package's that leads to its file another way
+	// goes.
+	if _, err := g.Create(c, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(bin + "/x")
+	npmWriteFile(t, bin+"/x", "mine")
+	if err := g.Delete(c, s, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(bin + "/x"); string(b) != "mine" {
+		t.Errorf("another program at the command's name: %q, %v", b, err)
+	}
+	gone("delete beside another program", dir, bin+"/.tend-kept-x")
+	os.Remove(bin + "/x")
+	if _, err := g.Create(c, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(bin + "/x")
+	if err := os.Symlink(home+"/.local", home+"/other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../other/lib/node_modules/x/x.js", bin+"/x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Delete(c, s, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	gone("delete of a package linked another way", dir, bin+"/x")
+
+	// Deleted by hand but for its command, and npm gone: the link goes.
+	if err := os.Symlink("../lib/node_modules/x/x.js", bin+"/x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(tools + "/npm"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Delete(c, s, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	gone("delete without npm", bin+"/x")
+
+	// An alias is not the package, nor is a link npm link made.
+	npmWriteFile(t, dir+"/package.json", `{"name":"y","version":"1.0.0"}`)
+	if err := g.Delete(c, s, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir + "/package.json"); err != nil {
+		t.Errorf("the alias: %v", err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(home, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Delete(c, s, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dir); err != nil {
+		t.Errorf("the link: %v", err)
 	}
 }
 
