@@ -17,10 +17,27 @@ type Ctx struct {
 	context.Context
 	// BackupDir is where resources keep copies of what they adopt.
 	BackupDir string
-	// Managed holds every path that a path-claiming resource (file,
-	// directory, symlink) in the graph manages. A directory that purges
-	// unmanaged entries keeps these.
+	// DataDir is where a type keeps records of its own that Read needs and
+	// undo data cannot carry, such as archive's manifests. Types make it
+	// with os.MkdirAll(c.DataDir, 0o700) and delete their files there in
+	// Delete. It is not the backup directory: tend own prunes backups.
+	DataDir string
+	// Managed holds every path a resource in the graph manages: the IDs of
+	// path-claiming types (file, directory, symlink, ...), the paths of
+	// PathKeeper types, and the paths of records leaving the config whose
+	// removal deletes them. A directory that purges unmanaged entries keeps
+	// these.
 	Managed map[string]bool
+	// Secret holds the paths of files whose content a resource in the
+	// config, or the spec a record was last applied with, hides from plans
+	// (SecretKeeper). A change to such a file shows no text diff, whichever
+	// resource makes it: the diff's context lines, or the lines it removes,
+	// could be the hidden ones.
+	Secret map[string]bool
+	// Leaving holds the paths in Managed that only records leaving the
+	// config hold: their resource left it, or now has another path. Their
+	// removal deletes them, so they keep no directory above them in place.
+	Leaving map[string]bool
 	// Log reports progress to the person running tend.
 	Log  func(msg string)
 	once map[string]error
@@ -80,6 +97,53 @@ type Triggered[S any] interface {
 	Trigger(c *Ctx, s *S) error
 }
 
+// DeleteBeforeReplace marks a type whose old and new identities can overlap
+// on the host. When its ID changes, the old record is removed before the new
+// resource is created.
+//
+// The plan's Adopt flag is computed while the old resource is still there,
+// so such a type must Delete from its undo data, not from ownership.
+type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
+
+// PathKeeper is implemented by types whose ID is not a path but which write
+// or keep files at host paths: edited files, drop-ins, mount points, programs.
+//
+// ManagedPaths returns absolute, clean paths, or nil when a path cannot be
+// known yet, such as one in the home of a user who does not exist: it is
+// then protected from the next run on. It runs while the plan decodes the
+// config, before anything is read, so it must not read c.Managed. It also
+// runs on the last applied spec of a record leaving the config, whose paths
+// order its removal before the directories holding them, but do not go in
+// c.Managed.
+type PathKeeper[S any] interface {
+	ManagedPaths(c *Ctx, s *S) ([]string, error)
+}
+
+// SecretKeeper is implemented by types whose spec can hide part of a file's
+// content from plans, such as file_block's sensitive.
+//
+// SecretPaths returns the absolute paths of the files whose content s
+// hides, or nil, and for a path that is a symlink or passes through one
+// also the paths it leads to. The engine gathers them in Ctx.Secret before
+// any Read, from the config and from every record's stored spec: content
+// written while a spec hid it is on the host until the next apply, also
+// when the record leaves the config, is replaced or stops hiding it. So it
+// must not read Ctx.Secret.
+type SecretKeeper[S any] interface {
+	SecretPaths(c *Ctx, s *S) []string
+}
+
+// Concealer is implemented by types whose spec decides whether Read shows an
+// observed value or only its digest, as file_line's sensitive does.
+//
+// Conceal returns o, observed under the spec from, as Read under the spec to
+// shows it. Drift since the last apply is read under that apply's spec; the
+// engine shows it through Conceal with the new spec, so turning sensitive on
+// never shows a value the last apply observed in clear.
+type Concealer[S, O any] interface {
+	Conceal(from, to *S, o O) O
+}
+
 // Preview is what a person reviews before a create or an update, beyond
 // the changed attributes.
 type Preview struct {
@@ -122,6 +186,12 @@ type Type struct {
 	trigger   func(c *Ctx, spec any) error
 	triggered bool
 	preview   func(c *Ctx, spec any) (Preview, error)
+	// managedPaths is set for PathKeeper types.
+	managedPaths        func(c *Ctx, spec any) ([]string, error)
+	secretPaths         func(c *Ctx, spec any) []string
+	deleteBeforeReplace bool
+	// conceal is set for Concealer types.
+	conceal func(from, to any, o map[string]any) (map[string]any, error)
 }
 
 // Define wraps an implementation into a Type.
@@ -163,18 +233,22 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		}
 		return toMap(o)
 	}
-	t.create = func(c *Ctx, spec any) (json.RawMessage, state.Ownership, error) {
-		s := spec.(*S)
+	create := func(c *Ctx, s *S) (D, state.Ownership, error) {
+		var d D
 		o, exists, err := impl.Read(c, s)
 		if err != nil {
-			return nil, "", err
+			return d, "", err
 		}
 		var existing *O
 		own := state.Owned
 		if exists {
 			existing, own = &o, state.Adopted
 		}
-		d, err := impl.Create(c, s, existing)
+		d, err = impl.Create(c, s, existing)
+		return d, own, err
+	}
+	t.create = func(c *Ctx, spec any) (json.RawMessage, state.Ownership, error) {
+		d, own, err := create(c, spec.(*S))
 		if err != nil {
 			return nil, "", err
 		}
@@ -218,6 +292,26 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		t.triggered = true
 		t.trigger = func(c *Ctx, spec any) error { return tr.Trigger(c, spec.(*S)) }
 	}
+	if pk, ok := impl.(PathKeeper[S]); ok {
+		t.managedPaths = func(c *Ctx, spec any) ([]string, error) { return pk.ManagedPaths(c, spec.(*S)) }
+	}
+	if sk, ok := impl.(SecretKeeper[S]); ok {
+		t.secretPaths = func(c *Ctx, spec any) []string { return sk.SecretPaths(c, spec.(*S)) }
+	}
+	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
+	if cc, ok := impl.(Concealer[S, O]); ok {
+		t.conceal = func(from, to any, m map[string]any) (map[string]any, error) {
+			raw, err := json.Marshal(m)
+			if err != nil {
+				return nil, err
+			}
+			var o O
+			if err := json.Unmarshal(raw, &o); err != nil {
+				return nil, err
+			}
+			return toMap(cc.Conceal(from.(*S), to.(*S), o))
+		}
+	}
 	return t
 }
 
@@ -259,6 +353,43 @@ func (t *Type) Triggerable() bool { return t.triggered }
 
 // Trigger runs the type's trigger action.
 func (t *Type) Trigger(c *Ctx, spec any) error { return t.trigger(c, spec) }
+
+// DeletesBeforeReplace reports whether a replace removes the old record
+// before the new resource is created (DeleteBeforeReplace).
+func (t *Type) DeletesBeforeReplace() bool { return t.deleteBeforeReplace }
+
+// ManagedPaths returns the host paths a PathKeeper type keeps for spec, and
+// nil for other types.
+func (t *Type) ManagedPaths(c *Ctx, spec any) ([]string, error) {
+	if t.managedPaths == nil {
+		return nil, nil
+	}
+	return t.managedPaths(c, spec)
+}
+
+// SecretPaths returns the paths of the files whose content a SecretKeeper
+// type's spec hides from plans, and nil for other types.
+func (t *Type) SecretPaths(c *Ctx, spec any) []string {
+	if t.secretPaths == nil {
+		return nil
+	}
+	return t.secretPaths(c, spec)
+}
+
+// Conceal returns o, observed under the decoded spec from, as Read under the
+// decoded spec to shows it (Concealer). Other types, and an o that is not
+// the type's observation, such as one recorded by an older tend, are
+// returned unchanged.
+func (t *Type) Conceal(from, to any, o map[string]any) map[string]any {
+	if t.conceal == nil || o == nil {
+		return o
+	}
+	c, err := t.conceal(from, to, o)
+	if err != nil {
+		return o
+	}
+	return c
+}
 
 // toMap turns an observation into the generic form stored in state, so a
 // fresh observation and a stored one compare equal when they are equal.

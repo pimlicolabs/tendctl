@@ -7,9 +7,13 @@ import "github.com/pimlicolabs/tendctl/pkg/resource"
 func Registry() resource.Registry {
 	return resource.NewRegistry(
 		File,
+		FileLine,
+		FileBlock,
+		FileReplace,
 		Directory,
 		Symlink,
 		Download,
+		Archive,
 		AptRepository,
 		AptPackage,
 		User,

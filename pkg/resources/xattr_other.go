@@ -2,7 +2,11 @@
 
 package resources
 
-import "errors"
+import (
+	"errors"
+	"os"
+	"time"
+)
 
 // Resources are applied on Linux hosts. Elsewhere the package only has to
 // compile, so that a program built for another OS, such as one that drives
@@ -13,4 +17,12 @@ func setXattr(path, name, value string) error { return errXattr }
 
 func getXattr(path, name string) (string, error) { return "", errXattr }
 
-func copyLabel(src, dst string) error { return nil }
+func markCreated(f *os.File) error { return nil }
+
+func createdByTend(path string) (bool, error) { return false, nil }
+
+func copyFdXattrs(dst, src *os.File, name string) error { return nil }
+
+func copyXattrs(src, dst string) error { return nil }
+
+func linkModTime(path string, mtime time.Time) error { return nil }

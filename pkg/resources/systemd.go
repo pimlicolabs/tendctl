@@ -118,6 +118,15 @@ func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
 	return props, nil
 }
 
+// ManagedPaths keeps the unit file a purging directory would otherwise
+// delete.
+func (unitImpl) ManagedPaths(c *resource.Ctx, s *SystemdServiceSpec) ([]string, error) {
+	if s.UnitFile == "" {
+		return nil, nil
+	}
+	return []string{s.unitPath()}, nil
+}
+
 func (unitImpl) Read(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, bool, error) {
 	var o unitObserved
 	fileExists := false
@@ -166,7 +175,7 @@ func (unitImpl) Create(c *resource.Ctx, s *SystemdServiceSpec, existing *unitObs
 	}
 	if s.UnitFile != "" {
 		if _, err := os.Stat(s.unitPath()); err == nil {
-			b, err := moveToBackup(c, s.unitPath())
+			b, err := moveToBackup(c, s.unitPath(), s.unitPath())
 			if err != nil {
 				return d, err
 			}
@@ -182,7 +191,7 @@ func (unitImpl) Create(c *resource.Ctx, s *SystemdServiceSpec, existing *unitObs
 }
 
 func writeUnit(c *resource.Ctx, s *SystemdServiceSpec) error {
-	if err := writeFile(s.unitPath(), []byte(s.UnitFile), meta{Mode: "0644", Owner: "root", Group: "root"}, ""); err != nil {
+	if err := writeFile(s.unitPath(), []byte(s.UnitFile), meta{Mode: "0644", Owner: "root", Group: "root"}, nil, ""); err != nil {
 		return err
 	}
 	_, err := c.Exec("systemctl", "daemon-reload")
@@ -237,7 +246,7 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, own state.Ownersh
 		if s.UnitFile == "" {
 			return nil
 		}
-		if err := os.Remove(s.unitPath()); err != nil && !os.IsNotExist(err) {
+		if err := removeFile(s.unitPath()); err != nil {
 			return err
 		}
 		if _, err := c.Exec("systemctl", "daemon-reload"); err != nil {
@@ -253,7 +262,7 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, own state.Ownersh
 			return err
 		}
 	case d.WroteFile:
-		if err := os.Remove(s.unitPath()); err != nil && !os.IsNotExist(err) {
+		if err := removeFile(s.unitPath()); err != nil {
 			return err
 		}
 	}

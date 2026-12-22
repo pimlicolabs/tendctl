@@ -1,0 +1,804 @@
+package resources
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+)
+
+// myMeta is meta for files the test's own user owns.
+func myMeta(t *testing.T, mode string) meta {
+	t.Helper()
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := user.LookupGroupId(u.Gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return meta{Mode: mode, Owner: u.Username, Group: g.Name}
+}
+
+func write(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// needXattr skips the test when path's filesystem has no user xattrs, and
+// sets user.tend-test on path otherwise.
+func needXattr(t *testing.T, path, value string) {
+	t.Helper()
+	if err := setXattr(path, "user.tend-test", value); err != nil {
+		t.Skipf("no user xattrs here: %v", err)
+	}
+}
+
+// tempFiles lists the .tend- temp files left in dir.
+func tempFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tend-") {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+func inode(t *testing.T, path string) (uint64, time.Time) {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Sys().(*syscall.Stat_t).Ino, fi.ModTime()
+}
+
+func TestCheckParent(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink(dir, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "file"), "x", 0o644)
+	for _, tc := range []struct {
+		path, err string
+	}{
+		{filepath.Join(dir, "x"), ""},
+		{filepath.Join(dir, "link", "x"), ""},
+		{filepath.Join(dir, "missing", "x"), fmt.Sprintf("parent directory %s/missing does not exist: create it first, with a directory resource in depends_on", dir)},
+		{filepath.Join(dir, "missing", "deeper", "x"), fmt.Sprintf("parent directory %s/missing/deeper does not exist: create it first, with a directory resource in depends_on", dir)},
+		{filepath.Join(dir, "file", "x"), fmt.Sprintf("parent directory %s/file does not exist: create it first, with a directory resource in depends_on", dir)},
+	} {
+		err := checkParent(tc.path)
+		if (err == nil) != (tc.err == "") || (err != nil && err.Error() != tc.err) {
+			t.Errorf("checkParent(%s) = %v, want %q", tc.path, err, tc.err)
+		}
+	}
+}
+
+func TestDirMeta(t *testing.T) {
+	dir := t.TempDir()
+	m, err := dirMeta(filepath.Join(dir, "x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.UID != os.Getuid() || m.GID != os.Getgid() || m.Mode != 0o644 {
+		t.Fatalf("dirMeta = %+v", m)
+	}
+}
+
+func TestReadText(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	write(t, file, "a\nb\n", 0o640)
+	os.Symlink(file, filepath.Join(dir, "link"))
+	os.Symlink(filepath.Join(dir, "nothing"), filepath.Join(dir, "dangling"))
+	if err := syscall.Mkfifo(filepath.Join(dir, "fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, content string
+		exists        bool
+		err           string
+	}{
+		{name: "file", content: "a\nb\n", exists: true},
+		{name: "link", content: "a\nb\n", exists: true},
+		{name: "missing"},
+		{name: "missing/deeper"},
+		{name: "dangling", err: "is a symlink to a missing file"},
+		{name: ".", err: "is not a regular file"},
+		{name: "fifo", err: "is not a regular file"},
+	} {
+		done := make(chan struct{})
+		var content []byte
+		var exists bool
+		var err error
+		go func() {
+			content, exists, err = readText(filepath.Join(dir, tc.name))
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("readText(%s) blocked", tc.name)
+		}
+		if tc.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("readText(%s) error %v, want %q", tc.name, err, tc.err)
+			}
+			continue
+		}
+		if err != nil || exists != tc.exists || string(content) != tc.content {
+			t.Errorf("readText(%s) = %q, %v, %v", tc.name, content, exists, err)
+		}
+	}
+}
+
+func TestFollowLinks(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := func(name string) string { return filepath.Join(root, name) }
+	for _, dir := range []string{"etc", "real", "etc/sub"} {
+		if err := os.Mkdir(p(dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{"etc/file", "real/file"} {
+		if err := os.WriteFile(p(f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{
+		"etc/link":     "file",
+		"etc/abs":      p("real/file"),
+		"etc/chain":    "sub/hop",
+		"etc/sub/hop":  "../../real/file",
+		"etc/dirlink":  "../real",
+		"etc/dangling": "nowhere",
+		"etc/loop1":    "loop2",
+		"etc/loop2":    "loop1",
+	} {
+		if err := os.Symlink(target, p(link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		path string
+		want []string
+	}{
+		{"etc/file", []string{"etc/file"}},
+		{"etc/link", []string{"etc/link", "etc/file"}},
+		{"etc/abs", []string{"etc/abs", "real/file"}},
+		{"etc/chain", []string{"etc/chain", "etc/sub/hop", "real/file"}},
+		{"etc/dirlink/file", []string{"etc/dirlink/file", "real/file"}},
+		{"etc/dangling", []string{"etc/dangling", "etc/nowhere"}},
+		{"etc/loop1", []string{"etc/loop1", "etc/loop2"}},
+		{"etc/missing/file", []string{"etc/missing/file"}},
+		{"etc/missing", []string{"etc/missing"}},
+	} {
+		var want []string
+		for _, w := range tc.want {
+			want = append(want, p(w))
+		}
+		if got := followLinks(p(tc.path)); !slices.Equal(got, want) {
+			t.Errorf("followLinks(%s) = %q, want %q", tc.path, got, want)
+		}
+	}
+}
+
+func TestEditFile(t *testing.T) {
+	appendX := func(old []byte) ([]byte, error) { return append(old, 'x'), nil }
+	same := func(old []byte) ([]byte, error) { return old, nil }
+
+	t.Run("unchanged bytes are not written", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "f")
+		write(t, path, "a\n", 0o644)
+		old := time.Now().Add(-time.Hour)
+		os.Chtimes(path, old, old)
+		ino, mtime := inode(t, path)
+		if created, err := editFile(path, nil, "", same); err != nil || created {
+			t.Fatal(created, err)
+		}
+		if i, m := inode(t, path); i != ino || !m.Equal(mtime) {
+			t.Fatalf("rewritten: inode %d → %d, mtime %v → %v", ino, i, mtime, m)
+		}
+	})
+
+	t.Run("keeps mode and xattrs", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "f")
+		write(t, path, "a\n", 0o640)
+		needXattr(t, path, "kept")
+		if _, err := editFile(path, nil, "", appendX); err != nil {
+			t.Fatal(err)
+		}
+		fi, _ := os.Stat(path)
+		v, _ := getXattr(path, "user.tend-test")
+		if read(t, path) != "a\nx" || fi.Mode().Perm() != 0o640 || v != "kept" {
+			t.Fatalf("content %q, mode %v, xattr %q", read(t, path), fi.Mode(), v)
+		}
+		if left := tempFiles(t, dir); len(left) > 0 {
+			t.Fatalf("left %v", left)
+		}
+	})
+
+	t.Run("a link is followed and stays a link", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target")
+		write(t, target, "a", 0o644)
+		link := filepath.Join(dir, "link")
+		os.Symlink("target", link)
+		if _, err := editFile(link, nil, "", appendX); err != nil {
+			t.Fatal(err)
+		}
+		if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 || read(t, target) != "ax" {
+			t.Fatalf("link %v, target %q", fi.Mode(), read(t, target))
+		}
+	})
+
+	t.Run("a dangling link is an error", func(t *testing.T) {
+		dir := t.TempDir()
+		link := filepath.Join(dir, "link")
+		os.Symlink("nothing", link)
+		_, err := editFile(link, &idMeta{os.Getuid(), os.Getgid(), 0o644}, "", appendX)
+		if err == nil || !strings.Contains(err.Error(), "is a symlink to a missing file") {
+			t.Fatalf("err = %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "nothing")); err == nil {
+			t.Fatal("created the link's target")
+		}
+	})
+
+	t.Run("a missing file without newMeta", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "f")
+		_, err := editFile(path, nil, "", appendX)
+		if err == nil || err.Error() != path+" does not exist" {
+			t.Fatalf("err = %v", err)
+		}
+		if _, err := os.Lstat(path); err == nil {
+			t.Fatal("created")
+		}
+	})
+
+	t.Run("a missing file with newMeta", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "f")
+		var got []byte
+		created, err := editFile(path, &idMeta{UID: os.Getuid(), GID: os.Getgid(), Mode: 0o604}, "", func(old []byte) ([]byte, error) {
+			got = old
+			return []byte("new\n"), nil
+		})
+		if err != nil || !created || got != nil {
+			t.Fatalf("created %v, err %v, old %q", created, err, got)
+		}
+		fi, _ := os.Stat(path)
+		st := fi.Sys().(*syscall.Stat_t)
+		if read(t, path) != "new\n" || fi.Mode().Perm() != 0o604 || int(st.Uid) != os.Getuid() || int(st.Gid) != os.Getgid() {
+			t.Fatalf("content %q, mode %v, ids %d:%d", read(t, path), fi.Mode(), st.Uid, st.Gid)
+		}
+	})
+
+	t.Run("a file it creates is marked as tend's, for good", func(t *testing.T) {
+		dir := t.TempDir()
+		theirs := filepath.Join(dir, "theirs")
+		write(t, theirs, "a\n", 0o644)
+		needXattr(t, theirs, "x")
+		path := filepath.Join(dir, "f")
+		if _, err := editFile(path, &idMeta{UID: os.Getuid(), GID: os.Getgid(), Mode: 0o644}, "", appendX); err != nil {
+			t.Fatal(err)
+		}
+		// Rewritten, emptied, and written in place, it keeps the mark.
+		empty := func([]byte) ([]byte, error) { return []byte{}, nil }
+		for _, edit := range []func([]byte) ([]byte, error){appendX, empty, appendX} {
+			if mine, err := createdByTend(path); err != nil || !mine {
+				t.Fatalf("created file: %v, %v", mine, err)
+			}
+			if _, err := editFile(path, nil, "", edit); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writeInPlace(path, []byte("y")); err != nil {
+			t.Fatal(err)
+		}
+		if mine, err := createdByTend(path); err != nil || !mine {
+			t.Fatalf("written in place: %v, %v", mine, err)
+		}
+		// A file that was there is not tend's, even rewritten.
+		if _, err := editFile(theirs, nil, "", appendX); err != nil {
+			t.Fatal(err)
+		}
+		// Neither is what replaces tend's file, nor a link to it.
+		if err := os.Rename(theirs, path); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link")
+		mine := filepath.Join(dir, "mine")
+		if _, err := editFile(mine, &idMeta{UID: os.Getuid(), GID: os.Getgid(), Mode: 0o644}, "", appendX); err != nil {
+			t.Fatal(err)
+		}
+		os.Symlink(mine, link)
+		for _, p := range []string{path, link} {
+			if mine, err := createdByTend(p); err != nil || mine {
+				t.Fatalf("%s: %v, %v", p, mine, err)
+			}
+		}
+	})
+
+	t.Run("validate failing writes nothing", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "f")
+		write(t, path, "a\n", 0o644)
+		_, err := editFile(path, nil, "grep -q never %s", appendX)
+		if err == nil || !strings.HasPrefix(err.Error(), "validate "+path+": ") {
+			t.Fatalf("err = %v", err)
+		}
+		if read(t, path) != "a\n" || len(tempFiles(t, dir)) > 0 {
+			t.Fatalf("content %q, left %v", read(t, path), tempFiles(t, dir))
+		}
+		if _, err := editFile(path, nil, "grep -q x %s", appendX); err != nil || read(t, path) != "a\nx" {
+			t.Fatalf("validated write: %v, %q", err, read(t, path))
+		}
+	})
+
+	t.Run("edit's error writes nothing", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "f")
+		write(t, path, "a\n", 0o644)
+		_, err := editFile(path, nil, "", func([]byte) ([]byte, error) { return nil, errors.New("no") })
+		if err == nil || err.Error() != "no" || read(t, path) != "a\n" || len(tempFiles(t, dir)) > 0 {
+			t.Fatalf("err %v, content %q", err, read(t, path))
+		}
+	})
+
+	t.Run("a directory is an error", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := editFile(dir, nil, "", appendX); err == nil || !strings.Contains(err.Error(), "is not a regular file") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+func TestInsertIndex(t *testing.T) {
+	re := func(s string) *regexp.Regexp {
+		if s == "" {
+			return nil
+		}
+		return regexp.MustCompile(s)
+	}
+	lines := []string{"a", "m", "b", "m", "c"}
+	for _, tc := range []struct {
+		lines         []string
+		after, before string
+		want          int
+	}{
+		{lines, "^m", "", 4},
+		{lines, "", "^m", 1},
+		{lines, "", "^", 0},
+		{lines, "^m", "^a", 4},
+		{lines, "^x", "^b", 2},
+		{lines, "^x", "^y", 5},
+		{lines, "", "", 5},
+		{nil, "^m", "^", 0},
+		{nil, "", "", 0},
+		{[]string{""}, "^$", "", 1},
+	} {
+		if got := insertIndex(tc.lines, re(tc.after), re(tc.before)); got != tc.want {
+			t.Errorf("insertIndex(%q, %q, %q) = %d, want %d", tc.lines, tc.after, tc.before, got, tc.want)
+		}
+	}
+}
+
+func TestTextPreview(t *testing.T) {
+	if p := textPreview("/x", []byte("a\n"), []byte("a\n"), true); p != (resource.Preview{}) {
+		t.Errorf("equal: %+v", p)
+	}
+	if p := textPreview("/x", nil, []byte{}, false); p != (resource.Preview{}) {
+		t.Errorf("nil and empty: %+v", p)
+	}
+	if p := textPreview("/x", []byte("a\n"), []byte("b\n"), true); p != (resource.Preview{Sensitive: true}) {
+		t.Errorf("sensitive: %+v", p)
+	}
+	if p := textPreview("/x", []byte("a\n"), []byte("a\x00\n"), false); p != (resource.Preview{}) {
+		t.Errorf("binary: %+v", p)
+	}
+	if p := textPreview("/x", []byte("a\n"), []byte{0xff, 0xfe}, false); p != (resource.Preview{}) {
+		t.Errorf("not UTF-8: %+v", p)
+	}
+	if p := textPreview("/x", []byte("a\n"), []byte(strings.Repeat("a", maxDiffSize+1)), false); p != (resource.Preview{}) {
+		t.Errorf("too large: %+v", p)
+	}
+	p := textPreview("/x", []byte("a\n"), []byte("b\n"), false)
+	if !strings.Contains(p.TextDiff, "-a\n+b\n") || p.Sensitive {
+		t.Errorf("text: %+v", p)
+	}
+	// Three lines of context around a change.
+	p = textPreview("/x", []byte("1\n2\n3\n4\n5\n"), []byte("1\n2\n3\nfour\n5\n"), false)
+	if want := "--- /x\n+++ /x\n@@ -1,5 +1,5 @@\n 1\n 2\n 3\n-4\n+four\n 5\n"; p.TextDiff != want {
+		t.Errorf("context:\n%s\nwant\n%s", p.TextDiff, want)
+	}
+}
+
+// A part of a file shows its own lines alone: the others may be another
+// resource's secret.
+func TestEditPreview(t *testing.T) {
+	if p := editPreview("/x", []byte("a\n"), []byte("a\n"), false); p != (resource.Preview{}) {
+		t.Errorf("equal: %+v", p)
+	}
+	if p := editPreview("/x", []byte("a\n"), []byte("b\n"), true); p != (resource.Preview{Sensitive: true}) {
+		t.Errorf("sensitive: %+v", p)
+	}
+	if p := editPreview("/x", []byte("a\n"), []byte("a\x00\n"), false); p != (resource.Preview{}) {
+		t.Errorf("binary: %+v", p)
+	}
+	for _, tc := range []struct{ old, new, want string }{
+		{"secret\nx\n", "secret\nx\nadded\n", "--- /x\n+++ /x\n@@ -3 +3 @@\n+added\n"},
+		{"secret\nold\nsecret\n", "secret\nnew\nsecret\n", "--- /x\n+++ /x\n@@ -2 +2 @@\n-old\n+new\n"},
+		{"", "a\n", "--- /x\n+++ /x\n@@ -0,0 +1 @@\n+a\n"},
+	} {
+		if p := editPreview("/x", []byte(tc.old), []byte(tc.new), false); p.TextDiff != tc.want || p.Sensitive {
+			t.Errorf("%q -> %q:\n%s\nwant\n%s", tc.old, tc.new, p.TextDiff, tc.want)
+		}
+	}
+}
+
+func TestBackupPath(t *testing.T) {
+	c := &resource.Ctx{BackupDir: "/var/lib/tend/backups"}
+	// Whole-path types pass the path as key: the names tend used before.
+	if got := backupPath(c, "/etc/hosts", "/etc/hosts"); got != "/var/lib/tend/backups/"+sha256Hex([]byte("/etc/hosts"))[:16]+"-hosts" {
+		t.Errorf("backupPath = %s", got)
+	}
+	a := backupPath(c, "file_replace /etc/x: /a/ -> \"b\"", "/etc/x")
+	b := backupPath(c, "file_replace /etc/x: /c/ -> \"d\"", "/etc/x")
+	if a == b || !strings.HasSuffix(a, "-x") {
+		t.Errorf("two keys: %s, %s", a, b)
+	}
+}
+
+func TestBackups(t *testing.T) {
+	dir := t.TempDir()
+	c := &resource.Ctx{Context: context.Background(), BackupDir: filepath.Join(dir, "backups")}
+	path := filepath.Join(dir, "f")
+	write(t, path, "original", 0o640)
+
+	b, err := copyToBackup(c, "key", path)
+	if err != nil || b != backupPath(c, "key", path) || read(t, b) != "original" {
+		t.Fatalf("copyToBackup: %s, %v", b, err)
+	}
+	if fi, _ := os.Stat(b); fi.Mode().Perm() != 0o640 {
+		t.Fatalf("backup mode %v", fi.Mode())
+	}
+	if fi, _ := os.Stat(c.BackupDir); fi.Mode().Perm() != 0o700 {
+		t.Fatalf("backup dir mode %v", fi.Mode())
+	}
+
+	m, err := moveToBackup(c, "other", path)
+	if err != nil || m != backupPath(c, "other", path) || read(t, m) != "original" {
+		t.Fatalf("moveToBackup: %s, %v", m, err)
+	}
+	if _, err := os.Lstat(path); err == nil {
+		t.Fatal("moveToBackup left the path")
+	}
+
+	write(t, path, "tend's", 0o644)
+	if err := restoreBackup(m, path); err != nil || read(t, path) != "original" {
+		t.Fatalf("restoreBackup: %v", err)
+	}
+	if _, err := os.Lstat(m); err == nil {
+		t.Fatal("restoreBackup left the backup")
+	}
+	// Restoring again: the backup is gone, so nothing happens.
+	if err := restoreBackup(m, path); err != nil || read(t, path) != "original" {
+		t.Fatalf("second restoreBackup: %v", err)
+	}
+
+	// A directory moves to a backup and back.
+	tree := filepath.Join(dir, "tree")
+	os.MkdirAll(filepath.Join(tree, "sub"), 0o755)
+	write(t, filepath.Join(tree, "sub", "f"), "in a tree", 0o644)
+	m, err = moveToBackup(c, tree, tree)
+	if err != nil || read(t, filepath.Join(m, "sub", "f")) != "in a tree" {
+		t.Fatalf("moveToBackup of a tree: %v", err)
+	}
+	os.Symlink("/x", tree)
+	if err := restoreBackup(m, tree); err != nil || read(t, filepath.Join(tree, "sub", "f")) != "in a tree" {
+		t.Fatalf("restoreBackup of a tree: %v", err)
+	}
+}
+
+// listing describes every entry under root: path, type, mode, owner, mtime,
+// size and link target, sorted.
+func listing(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		st := fi.Sys().(*syscall.Stat_t)
+		e := fmt.Sprintf("%s %v %d:%d", rel, fi.Mode(), st.Uid, st.Gid)
+		switch {
+		case fi.Mode()&os.ModeSymlink != 0:
+			target, _ := os.Readlink(p)
+			e += " -> " + target + " " + fi.ModTime().String()
+		case fi.Mode().IsRegular():
+			e += fmt.Sprintf(" %d %s", fi.Size(), fi.ModTime())
+		case rel != ".":
+			e += " " + fi.ModTime().String()
+		}
+		out = append(out, e)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestMoveSameFilesystem(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	write(t, src, "x", 0o644)
+	ino, _ := inode(t, src)
+	if err := move(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if i, _ := inode(t, dst); i != ino {
+		t.Fatal("not a rename")
+	}
+}
+
+// otherFilesystem returns a directory on another filesystem than dir, or
+// skips the test.
+func otherFilesystem(t *testing.T, dir string) string {
+	t.Helper()
+	other, err := os.MkdirTemp("/dev/shm", "tend-test-*")
+	if err != nil {
+		t.Skipf("no /dev/shm: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(other) })
+	a, _ := os.Stat(dir)
+	b, _ := os.Stat(other)
+	if a.Sys().(*syscall.Stat_t).Dev == b.Sys().(*syscall.Stat_t).Dev {
+		t.Skip("/dev/shm is on the same filesystem")
+	}
+	return other
+}
+
+func TestMoveAcrossFilesystems(t *testing.T) {
+	dir := t.TempDir()
+	other := otherFilesystem(t, dir)
+	src := filepath.Join(dir, "tree")
+	old := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	os.MkdirAll(filepath.Join(src, "sub"), 0o755)
+	write(t, filepath.Join(src, "file"), "content", 0o750)
+	os.Chtimes(filepath.Join(src, "file"), old, old)
+	os.Symlink("file", filepath.Join(src, "link"))
+	linkModTime(filepath.Join(src, "link"), old.Add(time.Hour))
+	write(t, filepath.Join(src, "sub", "inner"), "inner", 0o600)
+	os.Chmod(filepath.Join(src, "sub"), 0o700)
+	os.Chtimes(filepath.Join(src, "sub"), old, old)
+	xattrs := setXattr(filepath.Join(src, "file"), "user.tend-test", "kept") == nil
+	want := listing(t, src)
+
+	dst := filepath.Join(other, "tree")
+	if err := move(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if got := listing(t, dst); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("listing:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if _, err := os.Lstat(src); err == nil {
+		t.Fatal("src left")
+	}
+	if xattrs {
+		if v, err := getXattr(filepath.Join(dst, "file"), "user.tend-test"); err != nil || v != "kept" {
+			t.Fatalf("xattr %q, %v", v, err)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(other, ".tree.tend-move-*")); len(left) > 0 {
+		t.Fatalf("left %v", left)
+	}
+
+	// A single file and a single link move across too.
+	f := filepath.Join(dir, "f")
+	write(t, f, "f", 0o644)
+	if err := move(f, filepath.Join(other, "f")); err != nil || read(t, filepath.Join(other, "f")) != "f" {
+		t.Fatalf("file: %v", err)
+	}
+	l := filepath.Join(dir, "l")
+	os.Symlink("/somewhere", l)
+	if err := move(l, filepath.Join(other, "l")); err != nil {
+		t.Fatal(err)
+	}
+	if target, err := os.Readlink(filepath.Join(other, "l")); err != nil || target != "/somewhere" {
+		t.Fatalf("link: %q, %v", target, err)
+	}
+}
+
+func TestMoveAcrossFilesystemsRefusesAFIFO(t *testing.T) {
+	dir := t.TempDir()
+	other := otherFilesystem(t, dir)
+	src := filepath.Join(dir, "tree")
+	os.Mkdir(src, 0o755)
+	write(t, filepath.Join(src, "a"), "a", 0o644)
+	if err := syscall.Mkfifo(filepath.Join(src, "fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := listing(t, src)
+	dst := filepath.Join(other, "tree")
+	err := move(src, dst)
+	if err == nil || !strings.Contains(err.Error(), "cannot copy a FIFO across filesystems") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Lstat(dst); err == nil {
+		t.Fatal("dst made")
+	}
+	if entries, _ := os.ReadDir(other); len(entries) > 0 {
+		t.Fatalf("left %v", entries)
+	}
+	if got := listing(t, src); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("src changed: %v", got)
+	}
+}
+
+func TestWriteFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "f")
+	m := myMeta(t, "0640")
+	if err := writeFile(path, []byte("one"), m, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(path); read(t, path) != "one" || fi.Mode().Perm() != 0o640 {
+		t.Fatalf("content %q, mode %v", read(t, path), fi.Mode())
+	}
+	needXattr(t, path, "kept")
+	if err := writeFile(path, []byte("two"), myMeta(t, "0604"), nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := getXattr(path, "user.tend-test")
+	if fi, _ := os.Stat(path); read(t, path) != "two" || fi.Mode().Perm() != 0o604 || v != "kept" {
+		t.Fatalf("content %q, mode %v, xattr %q", read(t, path), fi.Mode(), v)
+	}
+	if err := writeFile(path, []byte("three"), m, nil, "grep -q never %s"); err == nil || read(t, path) != "two" {
+		t.Fatalf("validate: %v, %q", err, read(t, path))
+	}
+	if left := tempFiles(t, dir); len(left) > 0 {
+		t.Fatalf("left %v", left)
+	}
+	// A link at the path is replaced, as rename replaces it.
+	target := filepath.Join(dir, "target")
+	write(t, target, "target", 0o644)
+	link := filepath.Join(dir, "link")
+	os.Symlink(target, link)
+	if err := writeFile(link, []byte("file"), m, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Lstat(link); !fi.Mode().IsRegular() || read(t, target) != "target" {
+		t.Fatalf("link %v, target %q", fi.Mode(), read(t, target))
+	}
+}
+
+func TestCopyFile(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	write(t, src, "content", 0o751)
+	write(t, dst, "stale and longer", 0o644)
+	if err := copyFile(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(dst); read(t, dst) != "content" || fi.Mode().Perm() != 0o751 {
+		t.Fatalf("content %q, mode %v", read(t, dst), fi.Mode())
+	}
+	needXattr(t, src, "kept")
+	if err := copyFile(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := getXattr(dst, "user.tend-test"); v != "kept" {
+		t.Fatalf("xattr %q", v)
+	}
+	if err := copyFile(dir, dst); err == nil {
+		t.Fatal("copied a directory")
+	}
+}
+
+func TestRemoveFileAndTree(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "f")
+	write(t, f, "x", 0o644)
+	if err := removeFile(f); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeFile(f); err != nil {
+		t.Fatalf("removing nothing: %v", err)
+	}
+	tree := filepath.Join(dir, "tree")
+	os.MkdirAll(filepath.Join(tree, "a", "b"), 0o755)
+	write(t, filepath.Join(tree, "a", "b", "c"), "x", 0o644)
+	if err := removeTree(tree); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(tree); err == nil {
+		t.Fatal("tree left")
+	}
+	if err := removeTree(tree); err != nil {
+		t.Fatalf("removing nothing: %v", err)
+	}
+}
+
+func TestManagedPathsOfExistingTypes(t *testing.T) {
+	decode := func(typ *resource.Type, spec string) any {
+		s, err := typ.Decode([]byte(spec))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	repo := decode(AptRepository, `{"name":"docker","uri":"https://download.docker.com/linux/ubuntu","suite":"noble","key":"-----BEGIN PGP PUBLIC KEY BLOCK-----"}`)
+	paths, err := AptRepository.ManagedPaths(nil, repo)
+	if err != nil || strings.Join(paths, " ") != "/etc/apt/sources.list.d/docker.sources /etc/apt/keyrings/docker.asc" {
+		t.Fatalf("apt_repository: %v, %v", paths, err)
+	}
+	paths, err = SystemdService.ManagedPaths(nil, decode(SystemdService, `{"name":"app","unit_file":"[Service]\n"}`))
+	if err != nil || strings.Join(paths, " ") != "/etc/systemd/system/app.service" {
+		t.Fatalf("systemd_service: %v, %v", paths, err)
+	}
+	paths, err = SystemdService.ManagedPaths(nil, decode(SystemdService, `{"name":"ssh"}`))
+	if err != nil || paths != nil {
+		t.Fatalf("systemd_service without unit_file: %v, %v", paths, err)
+	}
+	if paths, err := File.ManagedPaths(nil, decode(File, `{"path":"/x","content":""}`)); err != nil || paths != nil {
+		t.Fatalf("file: %v, %v", paths, err)
+	}
+}
+
+// TestLookupIDs takes names, and decimal ids that have no name, as chown
+// does and as statMeta gives them back.
+func TestLookupIDs(t *testing.T) {
+	uid, gid := unnamedIDs(t)
+	if u, g, err := lookupIDs(strconv.Itoa(uid), strconv.Itoa(gid)); err != nil || u != uid || g != gid {
+		t.Fatalf("unnamed: %d, %d, %v", u, g, err)
+	}
+	if u, g, err := lookupIDs("root", "root"); err != nil || u != 0 || g != 0 {
+		t.Fatalf("root: %d, %d, %v", u, g, err)
+	}
+	for _, c := range [][2]string{{"tend-no-such-user", "root"}, {"root", "tend-no-such-group"}, {"0" + strconv.Itoa(uid), "root"}, {"-1", "root"}, {"root", "99999999999"}} {
+		if _, _, err := lookupIDs(c[0], c[1]); err == nil {
+			t.Errorf("%q:%q: no error", c[0], c[1])
+		}
+	}
+}

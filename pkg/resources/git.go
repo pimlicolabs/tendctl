@@ -235,5 +235,5 @@ func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, own state.Ownership, 
 	if own == state.Adopted {
 		return nil
 	}
-	return os.RemoveAll(s.Path)
+	return removeTree(s.Path)
 }

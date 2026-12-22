@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -44,6 +46,7 @@ func (e *Engine) newCtx(ctx context.Context, current *string) *resource.Ctx {
 	return &resource.Ctx{
 		Context:   ctx,
 		BackupDir: e.Store.BackupDir(),
+		DataDir:   e.Store.DataDir(),
 		Log: func(msg string) {
 			e.emit(Event{Kind: "log", Address: *current, Message: msg})
 		},
@@ -72,8 +75,8 @@ func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (*Plan, error) {
 
 // Apply plans again and executes the plan. When approved is not nil, the
 // new plan must match it, or Apply changes nothing and returns
-// ErrPlanChanged. State is saved after every resource, and Apply stops at
-// the first error.
+// ErrPlanChanged. What each resource changed in the state is committed
+// after it, and Apply stops at the first error.
 func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Plan, error) {
 	unlock, err := e.Store.Lock()
 	if err != nil {
@@ -108,7 +111,12 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		e.emit(Event{Kind: "done", Address: rec.Address, Action: a})
 		return nil
 	}
-	for _, rec := range pl.orphans {
+	if touched := rehome(st, pl.items); len(touched) > 0 {
+		if err := e.Store.Commit(st, touched...); err != nil {
+			return pl.plan, err
+		}
+	}
+	for _, rec := range pl.first {
 		if err := remove(rec); err != nil {
 			return pl.plan, err
 		}
@@ -116,15 +124,6 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	for _, it := range pl.items {
 		addr := it.res.Address()
 		current = addr
-		if it.movedFrom != "" {
-			rec := st.Resources[it.movedFrom]
-			delete(st.Resources, it.movedFrom)
-			rec.Address = addr
-			st.Resources[addr] = rec
-			if err := e.Store.Save(st); err != nil {
-				return pl.plan, err
-			}
-		}
 		if rec := it.deleteFirst; rec != nil {
 			if err := remove(rec); err != nil {
 				return pl.plan, err
@@ -132,7 +131,9 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			current = addr
 		}
 		if it.change == nil {
-			refreshRecord(st, it)
+			if err := e.refreshRecord(st, it); err != nil {
+				return pl.plan, err
+			}
 			continue
 		}
 		e.emit(Event{Kind: "start", Address: addr, Action: it.change.Action})
@@ -141,9 +142,12 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		}
 		e.emit(Event{Kind: "done", Address: addr, Action: it.change.Action})
 	}
+	// Every change is in the journal: the whole state is written once, and
+	// the journal emptied.
 	if err := e.Store.Save(st); err != nil {
 		return pl.plan, err
 	}
+	late := false
 	for _, rec := range pl.late {
 		if pl.deleted[rec] {
 			continue
@@ -151,13 +155,18 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		if err := remove(rec); err != nil {
 			return pl.plan, err
 		}
+		late = true
+	}
+	if late {
+		return pl.plan, e.Store.Save(st)
 	}
 	return pl.plan, nil
 }
 
 // deleteRecord deletes (or forgets) a resource and removes its record.
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
-	if pl.actions[recKey(rec)] == Delete {
+	action := pl.actions[recKey(rec)]
+	if action == Delete {
 		if err := e.Registry[rec.Type].Delete(c, rec); err != nil {
 			return fmt.Errorf("delete %s: %w", rec.ID, err)
 		}
@@ -167,7 +176,16 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	}
 	st.Deposed = slices.DeleteFunc(st.Deposed, func(r *state.Record) bool { return r == rec })
 	pl.deleted[rec] = true
-	return e.Store.Save(st)
+	if err := e.Store.Commit(st, rec.Address); err != nil {
+		return err
+	}
+	// A forgotten resource's Delete, which would remove its backups, never
+	// runs: its undo data is dropped with the record, as Own drops it, and
+	// so are the backups it alone named (copies of originals, secrets too).
+	if action == Forget {
+		return removeUnusedBackups(e.Store.BackupDir(), st)
+	}
+	return nil
 }
 
 // applyItem executes one desired resource's change and records the result.
@@ -176,16 +194,23 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 	t, ch := it.typ, it.change
 	old := st.Resources[addr]
 
-	switch ch.Action {
-	case Replace:
-		// Keep the old record until its delete runs, even across a crash.
-		st.Deposed = append(st.Deposed, old)
-		delete(st.Resources, addr)
-		if err := e.Store.Save(st); err != nil {
+	// A replaced record was deposed before anything ran (rehome): it is
+	// kept until its delete runs, even across a crash.
+	switch {
+	case it.recreate:
+		// Deleted by hand, or absent under a new spec, and created again:
+		// it keeps its original ownership, its place in the order of
+		// removal, and its undo data, which holds what was there before
+		// tend; the new Create sees only what tend or others left.
+		if _, _, err := t.Create(c, it.spec); err != nil {
 			return err
 		}
-		fallthrough
-	case Create:
+		if err := e.record(c, st, it, old.Ownership, old.Data, nil, old.Serial); err != nil {
+			return err
+		}
+		changed[addr] = true
+		return nil
+	case ch.Action == Replace || ch.Action == Create:
 		data, _, err := t.Create(c, it.spec)
 		if err != nil {
 			return err
@@ -197,26 +222,23 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 		if ch.Adopt {
 			own = state.Adopted
 		}
-		if it.recreate {
-			// Deleted by hand and created again: it keeps its original
-			// ownership and undo data.
-			data, own = old.Data, old.Ownership
-		}
-		if err := e.record(c, st, it, own, data, nil); err != nil {
+		if err := e.record(c, st, it, own, data, nil, st.Serial); err != nil {
 			return err
 		}
 		changed[addr] = true
 		return nil
-	case Update:
+	case ch.Action == Update:
 		if err := t.Update(c, it.spec, old.Data); err != nil {
 			return err
 		}
-		if err := e.record(c, st, it, old.Ownership, old.Data, old.Observed); err != nil {
+		if err := e.record(c, st, it, old.Ownership, old.Data, old.Observed, old.Serial); err != nil {
 			return err
 		}
 		changed[addr] = true
-	case Move, Trigger:
-		refreshRecord(st, it)
+	case ch.Action == Move || ch.Action == Trigger:
+		if err := e.refreshRecord(st, it); err != nil {
+			return err
+		}
 	}
 
 	// Update, Move and Trigger: fire the trigger action if a trigger
@@ -230,10 +252,12 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 	return nil
 }
 
-// record observes a resource after it was applied and saves its record.
-// For attributes whose manual changes are ignored, the previous observation
-// is kept unless the config changed them, so they stay ignored.
-func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ownership, data []byte, prev map[string]any) error {
+// record observes a resource after it was applied and saves its record,
+// with serial as its place in the order of removal: the state's serial for
+// a resource tend just created or adopted. For attributes whose manual
+// changes are ignored, the previous observation is kept unless the config
+// changed them, so they stay ignored.
+func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ownership, data []byte, prev map[string]any, serial int) error {
 	live, ok, err := it.typ.Read(c, it.spec)
 	if err != nil {
 		return fmt.Errorf("read after apply: %w", err)
@@ -265,17 +289,24 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		DependsOn: deps(it.res),
 		Triggers:  it.res.Triggers,
 		Lifecycle: it.res.Lifecycle,
+		Serial:    serial,
 	}
-	return e.Store.Save(st)
+	return e.Store.Commit(st, it.res.Address())
 }
 
 // refreshRecord takes a resource's new spec, dependencies and lifecycle
 // into its record, and its live state as observed by the plan: the host
 // matches the config, so a manual change that made it match is accepted.
 // Attributes whose manual changes are ignored keep their recorded value, so
-// they stay ignored.
-func refreshRecord(st *state.State, it *item) {
+// they stay ignored. A record this changes is committed, as a changed
+// resource's is: a lifecycle such as prevent_destroy or on_remove =
+// "forget" holds even when a later resource fails.
+func (e *Engine) refreshRecord(st *state.State, it *item) error {
 	rec := st.Resources[it.res.Address()]
+	before, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("encode state: %w", err)
+	}
 	rec.Spec, rec.DependsOn, rec.Triggers, rec.Lifecycle = it.res.Spec, deps(it.res), it.res.Triggers, it.res.Lifecycle
 	observed := map[string]any{}
 	for attr, v := range it.live {
@@ -285,6 +316,55 @@ func refreshRecord(st *state.State, it *item) {
 		}
 	}
 	rec.Observed = observed
+	after, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("encode state: %w", err)
+	}
+	if bytes.Equal(before, after) {
+		return nil
+	}
+	return e.Store.Commit(st, rec.Address)
+}
+
+// rehome gives every item the record it goes on with before anything runs,
+// and returns the addresses it changed. A record whose identity left an
+// address still in the config is deposed there, so it is kept until its
+// removal runs, even across a crash; one another item goes on with moves
+// to that item's address.
+func rehome(st *state.State, items []*item) []string {
+	var touched []string
+	kept := map[*state.Record]bool{}
+	for _, it := range items {
+		if it.continues() {
+			kept[it.rec] = true
+		}
+	}
+	for _, it := range items {
+		addr := it.res.Address()
+		if rec := st.Resources[addr]; rec != nil && !(rec == it.rec && it.continues()) {
+			delete(st.Resources, addr)
+			if !kept[rec] {
+				st.Deposed = append(st.Deposed, rec)
+			}
+			touched = append(touched, addr)
+		}
+	}
+	for _, it := range items {
+		addr := it.res.Address()
+		rec := it.rec
+		if !it.continues() || st.Resources[addr] == rec {
+			continue
+		}
+		if st.Resources[rec.Address] == rec {
+			delete(st.Resources, rec.Address)
+			touched = append(touched, rec.Address)
+		}
+		st.Deposed = slices.DeleteFunc(st.Deposed, func(r *state.Record) bool { return r == rec })
+		rec.Address = addr
+		st.Resources[addr] = rec
+		touched = append(touched, addr)
+	}
+	return touched
 }
 
 // deps lists everything a resource must be deleted before.

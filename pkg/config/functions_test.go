@@ -1,0 +1,394 @@
+package config
+
+import (
+	"encoding/base64"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/zclconf/go-cty/cty"
+)
+
+// tree makes a source tree in a new directory. Entries: "f:<path>" a file
+// with its own path as content, "d:<path>" a directory, "l:<path>:<target>"
+// a symbolic link, "p:<path>" a FIFO.
+func tree(t *testing.T, entries ...string) string {
+	t.Helper()
+	root := t.TempDir()
+	for _, e := range entries {
+		kind, rest, _ := strings.Cut(e, ":")
+		p := filepath.Join(root, strings.SplitN(rest, ":", 2)[0])
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		switch kind {
+		case "f":
+			err = os.WriteFile(p, []byte(rest), 0o644)
+		case "d":
+			err = os.Mkdir(p, 0o755)
+		case "l":
+			err = os.Symlink(strings.SplitN(rest, ":", 2)[1], p)
+		case "p":
+			err = syscall.Mkfifo(p, 0o644)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+// call calls a config function as a config in dir would.
+func call(dir, name string, args ...cty.Value) (cty.Value, error) {
+	return functions(dir, false)[name].Call(args)
+}
+
+// strs lists a set's strings, or a map's keys and values as "key=value",
+// sorted.
+func strs(t *testing.T, v cty.Value) []string {
+	t.Helper()
+	var out []string
+	for it := v.ElementIterator(); it.Next(); {
+		k, e := it.Element()
+		if v.Type().IsMapType() {
+			out = append(out, k.AsString()+"="+e.AsString())
+		} else {
+			out = append(out, e.AsString())
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+var sourceTree = []string{
+	"f:a.conf", "f:b.conf", "f:.hidden", "f:sub/x.conf", "f:sub/deep/y.txt",
+	"f:bin/run.sh", "f:yet () another {} file $$ __.txt", "d:empty",
+	"l:link-rel:a.conf", "l:link-abs:/usr/share", "l:dangling:nowhere",
+	"l:loop:.", "l:sub/loop:..", "l:sub/self:self", "l:dirlink:sub", "p:fifo",
+}
+
+func TestListings(t *testing.T) {
+	root := tree(t, sourceTree...)
+	cases := []struct {
+		fn, pattern string
+		want        string
+	}{
+		{"fileset", "**", ".hidden a.conf b.conf bin/run.sh sub/deep/y.txt sub/x.conf yet () another {} file $$ __.txt"},
+		{"dirset", "**", "bin empty sub sub/deep"},
+		{"symlinkset", "**", "dangling=nowhere dirlink=sub link-abs=/usr/share link-rel=a.conf loop=. sub/loop=.. sub/self=self"},
+		{"fileset", "*", ".hidden a.conf b.conf yet () another {} file $$ __.txt"},
+		{"dirset", "*", "bin empty sub"},
+		{"fileset", "**/*.conf", "a.conf b.conf sub/x.conf"},
+		{"fileset", "sub/**", "sub/deep/y.txt sub/x.conf"},
+		{"dirset", "sub/**", "sub sub/deep"},
+		{"symlinkset", "sub/**", "sub/loop=.. sub/self=self"},
+		{"fileset", "{a,b}.conf", "a.conf b.conf"},
+		{"fileset", "{a,b}.conf{,.bak}", "a.conf b.conf"},
+		{"fileset", "sub/{x.conf,deep/*}", "sub/deep/y.txt sub/x.conf"},
+		{"fileset", `yet*\{\}*`, "yet () another {} file $$ __.txt"},
+		{"fileset", "[ab]*", "a.conf b.conf"},
+		{"dirset", "[ab]*", "bin"},
+		{"fileset", ".*", ".hidden"},
+		{"fileset", "a.conf", "a.conf"},
+		{"fileset", "missing.conf", ""},
+		// A link named literally is the link, whether or not it resolves.
+		{"symlinkset", "dangling", "dangling=nowhere"},
+		{"symlinkset", "sub/self", "sub/self=self"},
+		{"symlinkset", "{link-rel,dirlink}", "dirlink=sub link-rel=a.conf"},
+		{"fileset", "link-rel", ""},
+		{"dirset", "dirlink", ""},
+	}
+	for _, c := range cases {
+		v, err := call(filepath.Dir(root), c.fn, cty.StringVal(filepath.Base(root)), cty.StringVal(c.pattern))
+		if err != nil {
+			t.Errorf("%s(%q): %v", c.fn, c.pattern, err)
+			continue
+		}
+		if got := strings.Join(strs(t, v), " "); got != c.want {
+			t.Errorf("%s(%q):\n got %s\nwant %s", c.fn, c.pattern, got, c.want)
+		}
+	}
+}
+
+func TestAlternatives(t *testing.T) {
+	cases := map[string]string{
+		"x":             "x",
+		"{a,b}.conf":    "a.conf b.conf",
+		"a{b,c{d,e}}":   "ab acd ace",
+		"{a,b}/{c,d}":   "a/c a/d b/c b/d",
+		"x{,.bak}":      "x x.bak",
+		`\{a,b\}`:       `\{a,b\}`,
+		"[{,]x":         "[{,]x",
+		"{[],}]a,b}":    "[],}]a b",
+		"{**/c/**,*.d}": "**/c/** *.d",
+	}
+	for pattern, want := range cases {
+		if got := strings.Join(alternatives(pattern), " "); got != want {
+			t.Errorf("%s: got %q, want %q", pattern, got, want)
+		}
+	}
+}
+
+func TestListingsFinishOnLoops(t *testing.T) {
+	root := tree(t, "f:a", "l:loop:.", "l:sub/loop:..", "f:sub/b")
+	done := make(chan error)
+	go func() {
+		_, err := call(root, "fileset", cty.StringVal("."), cty.StringVal("**"))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("fileset followed a loop")
+	}
+}
+
+func TestListingsOfALinkedDirectory(t *testing.T) {
+	// path itself may be a link: it is followed.
+	src := tree(t, "f:sub/a")
+	dir := t.TempDir()
+	if err := os.Symlink(src, filepath.Join(dir, "src")); err != nil {
+		t.Fatal(err)
+	}
+	v, err := call(dir, "fileset", cty.StringVal("src"), cty.StringVal("**"))
+	if err != nil || strings.Join(strs(t, v), " ") != "sub/a" {
+		t.Fatalf("%v %v", v, err)
+	}
+}
+
+func TestListingErrors(t *testing.T) {
+	root := tree(t, append(sourceTree, "f:caf\u0065\u0301/x")...)
+	bad := tree(t, "f:ok")
+	if err := os.WriteFile(filepath.Join(bad, "\xff"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badLink := tree(t, "l:l:\xff")
+	nfdLink := tree(t, "l:l:caf\u0065\u0301")
+	cases := []struct {
+		fn, path, pattern, want string
+	}{
+		{"fileset", "missing", "**", "no such file or directory"},
+		{"fileset", "a.conf", "**", "a.conf is not a directory"},
+		{"dirset", "a.conf", "**", "a.conf is not a directory"},
+		{"fileset", ".", "", "pattern must not be empty"},
+		{"fileset", ".", "[", `pattern "[" is not valid`},
+		{"fileset", ".", "/a.conf", `pattern "/a.conf" must be relative to the directory`},
+		{"fileset", ".", "./a.conf", `must not have . or .. segments`},
+		{"fileset", ".", "sub/../a.conf", `must not have . or .. segments`},
+		{"symlinkset", ".", "..", `must not have . or .. segments`},
+		{"fileset", ".", "sub//x.conf", `pattern "sub//x.conf" has an empty segment: remove the extra /`},
+		{"dirset", ".", "sub/", `pattern "sub/" has an empty segment`},
+		// Each alternative is checked as the pattern it makes.
+		{"dirset", ".", "{sub/,bin}", `pattern "{sub/,bin}" has an empty segment: remove the extra /`},
+		{"dirset", ".", "{bin,{empty,sub/}}", `pattern "{bin,{empty,sub/}}" has an empty segment`},
+		{"fileset", ".", "{a,b}/{x,/y}", `pattern "{a,b}/{x,/y}" has an empty segment`},
+		{"fileset", ".", "{..,sub}/x.conf", `pattern "{..,sub}/x.conf" must not have . or .. segments`},
+		{"fileset", ".", "sub/{.,deep}/*", `must not have . or .. segments`},
+		{"fileset", ".", "{/a.conf,b.conf}", `pattern "{/a.conf,b.conf}" must be relative to the directory`},
+		{"fileset", ".", "{a.conf,}", `pattern "{a.conf,}" can match the directory itself: remove the empty alternative`},
+		{"fileset", ".", "caf*/*", `rename it: tend paths must be UTF-8 in NFC`},
+		{"fileset", ".", "loop/a.conf", "/loop is a symbolic link: point path at its target instead"},
+		{"fileset", ".", "dirlink/*", "/dirlink is a symbolic link: point path at its target instead"},
+		{"dirset", ".", "dirlink/**", "/dirlink is a symbolic link: point path at its target instead"},
+	}
+	for _, c := range cases {
+		_, err := call(root, c.fn, cty.StringVal(c.path), cty.StringVal(c.pattern))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s(%q, %q): %v, want %q", c.fn, c.path, c.pattern, err, c.want)
+		}
+	}
+	if _, err := call(bad, "fileset", cty.StringVal("."), cty.StringVal("*")); err == nil || !strings.Contains(err.Error(), `\xff": rename it`) {
+		t.Errorf("non-UTF-8 name: %v", err)
+	}
+	for _, dir := range []string{badLink, nfdLink} {
+		if _, err := call(dir, "symlinkset", cty.StringVal("."), cty.StringVal("*")); err == nil || !strings.Contains(err.Error(), "link targets must be UTF-8 in NFC") {
+			t.Errorf("target: %v", err)
+		}
+		// fileset does not return links, so their targets do not matter.
+		if _, err := call(dir, "fileset", cty.StringVal("."), cty.StringVal("*")); err != nil {
+			t.Errorf("fileset: %v", err)
+		}
+	}
+	if os.Geteuid() != 0 {
+		closed := tree(t, "f:closed/x")
+		if err := os.Chmod(filepath.Join(closed, "closed"), 0); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(filepath.Join(closed, "closed"), 0o755)
+		if _, err := call(closed, "fileset", cty.StringVal("."), cty.StringVal("**")); err == nil || !strings.Contains(err.Error(), "permission denied") {
+			t.Errorf("unreadable directory: %v", err)
+		}
+	}
+}
+
+func TestFileFunctions(t *testing.T) {
+	dir := tree(t, "d:d", "f:text")
+	all := make([]byte, 256)
+	for i := range all {
+		all[i] = byte(i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bin"), all, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Binary content is refused by file() and templatefile(), and passes
+	// through filebase64 byte for byte.
+	for _, fn := range []string{"file", "templatefile"} {
+		args := []cty.Value{cty.StringVal("bin")}
+		if fn == "templatefile" {
+			args = append(args, cty.EmptyObjectVal)
+		}
+		if _, err := call(dir, fn, args...); err == nil || !strings.Contains(err.Error(), "bin is not valid UTF-8: use filebase64 for binary files") {
+			t.Errorf("%s: %v", fn, err)
+		}
+	}
+	v, err := call(dir, "filebase64", cty.StringVal("bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := base64.StdEncoding.DecodeString(v.AsString()); err != nil || string(got) != string(all) {
+		t.Fatalf("filebase64: %v %v", got, err)
+	}
+	if v, err := call(dir, "file", cty.StringVal("text")); err != nil || v.AsString() != "text" {
+		t.Fatalf("file: %v %v", v, err)
+	}
+	if _, err := call(dir, "filebase64", cty.StringVal("d")); err == nil || !strings.Contains(err.Error(), "d is not a regular file") {
+		t.Errorf("filebase64 of a directory: %v", err)
+	}
+
+	for mode, want := range map[os.FileMode]bool{0o644: false, 0o664: false, 0o655: false, 0o755: true, 0o775: true, 0o711: true} {
+		p := filepath.Join(dir, "m")
+		os.WriteFile(p, nil, 0o600)
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		v, err := call(dir, "fileexecutable", cty.StringVal("m"))
+		if err != nil || v.True() != want {
+			t.Errorf("fileexecutable(%o) = %v, %v", mode, v, err)
+		}
+	}
+	if err := os.Chmod(filepath.Join(dir, "m"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("m", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := call(dir, "fileexecutable", cty.StringVal("link")); err != nil || !v.True() {
+		t.Errorf("fileexecutable of a link to an executable: %v %v", v, err)
+	}
+	if _, err := call(dir, "fileexecutable", cty.StringVal("d")); err == nil || !strings.Contains(err.Error(), "d is not a regular file") {
+		t.Errorf("fileexecutable of a directory: %v", err)
+	}
+}
+
+const mirrorConfig = `
+locals {
+  src  = "files/app"                        # relative to this .hcl file's directory
+  skip = "{**/__pycache__/**,**/.DS_Store}" # left out of the mirror
+}
+
+directory "app" {
+  path            = "/opt/app"
+  purge_unmanaged = true
+  purge_exclude   = ["__pycache__"] # what Python writes on the host
+}
+
+directory "app_tree" {
+  for_each        = setsubtract(dirset(local.src, "**"), dirset(local.src, local.skip))
+  path            = "${directory.app.path}/${each.key}"
+  purge_unmanaged = true
+  purge_exclude   = ["__pycache__"]
+}
+
+file "app" {
+  for_each       = setsubtract(fileset(local.src, "**"), fileset(local.src, local.skip))
+  path           = "${directory.app.path}/${each.key}"
+  content_base64 = filebase64("${local.src}/${each.key}")
+  mode           = fileexecutable("${local.src}/${each.key}") ? "0755" : "0644"
+  depends_on     = [directory.app_tree]
+}
+
+symlink "app" {
+  for_each   = symlinkset(local.src, "**")
+  path       = "${directory.app.path}/${each.key}"
+  target     = each.value
+  depends_on = [directory.app_tree]
+}
+`
+
+func TestMirrorRecipe(t *testing.T) {
+	dir := write(t, map[string]string{
+		"main.hcl":                        mirrorConfig,
+		"files/app/a.conf":                "a",
+		"files/app/sub/b.conf":            "b",
+		"files/app/__pycache__/x.pyc":     "\x00",
+		"files/app/sub/__pycache__/y.pyc": "\x00",
+		"files/app/.DS_Store":             "\x00",
+		"files/app/bin/run.sh":            "#!/bin/sh\n",
+	})
+	if err := os.Mkdir(filepath.Join(dir, "files/app/empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, "files/app/bin/run.sh"), 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../a.conf", filepath.Join(dir, "files/app/sub/a")); err != nil {
+		t.Fatal(err)
+	}
+	g, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	var addrs []string
+	dirs := map[string]bool{}
+	for _, r := range g.Resources {
+		addrs = append(addrs, r.Address())
+		if r.Type == "directory" && r.Name != "app" {
+			dirs[r.Address()] = true
+		}
+	}
+	want := `directory.app directory.app_tree["bin"] directory.app_tree["empty"] directory.app_tree["sub"] ` +
+		`file.app["a.conf"] file.app["bin/run.sh"] file.app["sub/b.conf"] symlink.app["sub/a"]`
+	if got := strings.Join(addrs, " "); got != want {
+		t.Fatalf("addresses:\n got %s\nwant %s", got, want)
+	}
+	for _, r := range g.Resources {
+		if r.Type == "directory" {
+			continue
+		}
+		deps := map[string]bool{}
+		for _, d := range r.DependsOn {
+			deps[d] = true
+		}
+		for d := range dirs {
+			if !deps[d] {
+				t.Errorf("%s does not depend on %s: %v", r.Address(), d, r.DependsOn)
+			}
+		}
+	}
+	run := spec(t, g, `file.app["bin/run.sh"]`)
+	if run["mode"] != "0755" || run["content_base64"] != base64.StdEncoding.EncodeToString([]byte("#!/bin/sh\n")) || run["path"] != "/opt/app/bin/run.sh" {
+		t.Fatalf("run.sh: %v", run)
+	}
+	if a := spec(t, g, `file.app["a.conf"]`); a["mode"] != "0644" {
+		t.Fatalf("a.conf: %v", a)
+	}
+	if l := spec(t, g, `symlink.app["sub/a"]`); l["target"] != "../a.conf" || l["path"] != "/opt/app/sub/a" {
+		t.Fatalf("link: %v", l)
+	}
+
+	// Checking without facts, the source path may be unknown.
+	unknown := write(t, map[string]string{"main.hcl": "variable \"src\" {}\n" +
+		strings.Replace(mirrorConfig, `src  = "files/app"`, `src  = var.src`, 1)})
+	if _, errs := load(t, Options{Dirs: []string{unknown}}); errs != "" {
+		t.Fatal(errs)
+	}
+}
