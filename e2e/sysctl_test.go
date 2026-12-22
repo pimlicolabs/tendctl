@@ -280,9 +280,41 @@ sysctl "x" {
 			t.Fatalf("got %s", got)
 		}
 		// A secret: the plan shows its digest.
-		if want := (engine.FieldDiff{Attr: "value", Old: "", New: sysctlDigest("2001:db8::1")}); !slices.Contains(p.Changes[0].Diff, want) {
+		if want := (engine.FieldDiff{Attr: "value", Old: "", New: sysctlDigest("2001:0db8:0000:0000:0000:0000:0000:0001")}); !slices.Contains(p.Changes[0].Diff, want) {
 			t.Fatalf("diff %+v", p.Changes[0].Diff)
 		}
+	})
+}
+
+// A stable_secret in the usual short form applies, and the next plan is
+// empty: the kernel prints every digit of it. The interface is the test's
+// own, as a stable_secret cannot be unset.
+func TestSysctlStableSecretShortForm(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if !h.exists("/proc/sys/net/ipv6/conf/default/stable_secret") {
+			t.Skip("no IPv6")
+		}
+		if h.root("test -d /sys/module/dummy").Run() != nil {
+			// Adding the interface loads the module, which stays.
+			h.fixture("true", "modprobe -r dummy")
+		}
+		h.fixture("ip link add tend0 type dummy", "ip link del tend0")
+		cfg := func(value string) *graph.Graph {
+			return h.graph(`
+sysctl "x" {
+  key   = "net.ipv6.conf.tend0.stable_secret"
+  value = "` + value + `"
+}`)
+		}
+		if got := summary(h.apply(cfg("2001:db8:1234::5678"))); got != "sysctl.x:create" {
+			t.Fatalf("got %s", got)
+		}
+		wantLive(h, "net/ipv6/conf/tend0/stable_secret", "2001:0db8:1234:0000:0000:0000:0000:5678")
+		sysctlNoChange(t, h.plan(cfg("2001:0db8:1234:0000:0000:0000:0000:5678")))
+		if got := summary(h.apply(cfg("2001:db8:1:2:3:4:5:6"))); got != "sysctl.x:update" {
+			t.Fatalf("got %s", got)
+		}
+		wantLive(h, "net/ipv6/conf/tend0/stable_secret", "2001:0db8:0001:0002:0003:0004:0005:0006")
 	})
 }
 

@@ -104,6 +104,54 @@ func TestSysctlValue(t *testing.T) {
 	}
 }
 
+// A secret key's value is kept in the form the kernel prints it, which the
+// plan and the check after a write compare digests of.
+func TestSysctlSecretForm(t *testing.T) {
+	const stable, tfo = "net.ipv6.conf.default.stable_secret", "net.ipv4.tcp_fastopen_key"
+	for _, tc := range []struct{ key, value, want string }{
+		{stable, "2001:db8:1234::5678", "2001:0db8:1234:0000:0000:0000:0000:5678"},
+		{stable, "2001:db8:1:2:3:4:5:6", "2001:0db8:0001:0002:0003:0004:0005:0006"},
+		{stable, " 2001:0DB8:1234:0000:0000:0000:0000:5678\n", "2001:0db8:1234:0000:0000:0000:0000:5678"},
+		{stable, "::ffff:1.2.3.4", "0000:0000:0000:0000:0000:ffff:0102:0304"},
+		{tfo, "0badc0de-11111111-22222222-33333333", "0badc0de-11111111-22222222-33333333"},
+		{tfo, "BADC0DE-1-22-33333333", "0badc0de-00000001-00000022-33333333"},
+		{tfo, "1-2-3-4,A-b-c-d", "00000001-00000002-00000003-00000004,0000000a-0000000b-0000000c-0000000d"},
+	} {
+		s := SysctlSpec{Key: tc.key, Value: tc.value}
+		if err := s.Normalize(); err != nil || s.Value != tc.want {
+			t.Errorf("%s = %q: %v, value %q, want %q", tc.key, tc.value, err, s.Value, tc.want)
+		}
+	}
+	const notAddress = "value must be an IPv6 address without a zone"
+	const notKey = `value must be a key as /proc/sys prints it, four groups of eight hexadecimal digits joined by "-", or two such keys joined by ","`
+	for _, tc := range []struct{ key, value, want string }{
+		{stable, "s3cret", notAddress},
+		{stable, "10.0.0.1", notAddress},
+		{stable, "fe80::1%eth0", notAddress},
+		{stable, "2001:db8::1 2001:db8::2", notAddress},
+		{tfo, "s3cret", notKey},
+		{tfo, "1-2-3", notKey},
+		{tfo, "1-2-3-4-5", notKey},
+		{tfo, "1-2-3-123456789", notKey},
+		{tfo, "1-2-3-4,", notKey},
+	} {
+		s := SysctlSpec{Key: tc.key, Value: tc.value}
+		if err := s.Normalize(); err == nil || err.Error() != tc.want {
+			t.Errorf("%s = %q: error %v, want %q", tc.key, tc.value, err, tc.want)
+		}
+	}
+
+	// A file applied after the drop-in agrees in any form.
+	root := t.TempDir()
+	sysctlFiles(t, root, map[string]string{"/etc/sysctl.d/zz-x.conf": stable + " = 2001:db8::1\n"})
+	if err := sysctlGuard(root, sysctlSpec(t, stable, "2001:db8::1")); err != nil {
+		t.Error(err)
+	}
+	if err := sysctlGuard(root, sysctlSpec(t, stable, "2001:db8::2")); err == nil {
+		t.Error("another address passed")
+	}
+}
+
 func TestSysctlManagedPaths(t *testing.T) {
 	s := SysctlSpec{Key: "net/ipv4/conf/tend.1/forwarding", Value: "1"}
 	if err := s.Normalize(); err != nil {
@@ -475,7 +523,11 @@ func TestSysctlSecret(t *testing.T) {
 		"net.ipv6.conf.default.stable_secret_x": false,
 		"vm.swappiness":                         false,
 	} {
-		if got := sysctlSecret(sysctlSpec(t, key, "1").Key); got != secret {
+		canonical, err := sysctlKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sysctlSecret(canonical); got != secret {
 			t.Errorf("%s: secret %v", key, got)
 		}
 	}
@@ -607,7 +659,8 @@ func TestSysctlSetLiveMisread(t *testing.T) {
 		{"vm.swappiness", "1000", "17", "1000"},
 		{"net.ipv4.tcp_fastopen_key", tfoNoKey, "1-2-3-4", "1-2-3-4"},
 	} {
-		s := sysctlSpec(t, tc.key, tc.value)
+		// Not normalized: that writes the key in the kernel's form.
+		s := &SysctlSpec{Key: tc.key, Value: tc.value}
 		sysctlFiles(t, "/", map[string]string{s.procPath(): tc.before + "\n"})
 		err := setLive(s)
 		if err == nil || !strings.HasPrefix(err.Error(), "the kernel set "+tc.key+" to ") {

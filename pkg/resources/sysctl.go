@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,7 +22,7 @@ import (
 // SysctlSpec is a kernel parameter.
 type SysctlSpec struct {
 	Key   string `hcl:"key" json:"key" doc:"The key, as sysctl -a prints it: \"vm.swappiness\", or \"net.ipv4.conf.eth0/100.forwarding\", where a slash is a dot inside a name. The slash form, \"net/ipv4/conf/eth0.100/forwarding\", is accepted too."`
-	Value string `hcl:"value" json:"value" doc:"The value as /proc/sys prints it, with every field of a multi-value key, such as \"1024 65000\", and numbers in decimal. Runs of whitespace count as one space. For a secret key, net.ipv4.tcp_fastopen_key or a stable_secret, plans show only its SHA-256 and the drop-in is readable by root alone: pass it with env() or a variable."`
+	Value string `hcl:"value" json:"value" doc:"The value as /proc/sys prints it, with every field of a multi-value key, such as \"1024 65000\", and numbers in decimal. Runs of whitespace count as one space. A stable_secret can have any form of an IPv6 address. For a secret key, net.ipv4.tcp_fastopen_key or a stable_secret, plans show only its SHA-256 and the drop-in is readable by root alone: pass it with env() or a variable."`
 }
 
 func (s *SysctlSpec) Normalize() error {
@@ -33,7 +34,10 @@ func (s *SysctlSpec) Normalize() error {
 		return errors.New("kernel.hostname is the host's name: use a hostname resource")
 	}
 	s.Key = key
-	s.Value, err = sysctlValue(s.Value)
+	if s.Value, err = sysctlValue(s.Value); err != nil {
+		return err
+	}
+	s.Value, err = sysctlSecretForm(key, s.Value)
 	return err
 }
 
@@ -127,10 +131,46 @@ func (s *SysctlSpec) dropIn() string { return s.Key + " = " + s.Value + "\n" }
 // sysctlSecret reports whether a key's value is a secret, which the kernel
 // lets root alone read (mode 0600): the key TCP Fast Open cookies are made
 // with, and the one IPv6 stable-privacy addresses are made with.
-func sysctlSecret(key string) bool {
+func sysctlSecret(key string) bool { return key == tfoKey || isStableSecret(key) }
+
+const tfoKey = "net.ipv4.tcp_fastopen_key"
+
+func isStableSecret(key string) bool {
 	parts := strings.Split(key, ".")
-	return key == "net.ipv4.tcp_fastopen_key" ||
-		len(parts) == 5 && parts[0] == "net" && parts[1] == "ipv6" && parts[2] == "conf" && parts[4] == "stable_secret"
+	return len(parts) == 5 && parts[0] == "net" && parts[1] == "ipv6" && parts[2] == "conf" && parts[4] == "stable_secret"
+}
+
+var (
+	tfoKeys  = regexp.MustCompile(`^[0-9a-f]{1,8}(-[0-9a-f]{1,8}){3}(,[0-9a-f]{1,8}(-[0-9a-f]{1,8}){3})?$`)
+	tfoGroup = regexp.MustCompile(`[0-9a-f]+`)
+)
+
+// sysctlSecretForm returns the value of a secret key as the kernel prints
+// it, every digit written out and in lower case, and that of another key as
+// it is. Plans compare digests of a secret, and an error shows no more of
+// it: neither would tell that only the form differs.
+func sysctlSecretForm(key, v string) (string, error) {
+	switch {
+	case isStableSecret(key):
+		addr, err := netip.ParseAddr(v)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", errors.New("value must be an IPv6 address without a zone")
+		}
+		return addr.StringExpanded(), nil
+	case key == tfoKey:
+		v = strings.ToLower(v)
+		if !tfoKeys.MatchString(v) {
+			return "", errors.New(`value must be a key as /proc/sys prints it, four groups of eight hexadecimal digits joined by "-", or two such keys joined by ","`)
+		}
+		return tfoGroup.ReplaceAllStringFunc(v, func(g string) string { return strings.Repeat("0", 8-len(g)) + g }), nil
+	}
+	return v, nil
+}
+
+// isValue reports whether v, as a file sets it, gives the key s.Value.
+func (s *SysctlSpec) isValue(v string) bool {
+	form, err := sysctlSecretForm(s.Key, sysctlFields(v))
+	return err == nil && form == s.Value
 }
 
 // shown is a value of the key, or a drop-in's content, as plans, state and
@@ -408,7 +448,7 @@ func sysctlGuard(root string, s *SysctlSpec) error {
 			file, value = later[name], v
 		}
 	}
-	if file != "" && sysctlFields(value) != s.Value {
+	if file != "" && !s.isValue(value) {
 		return fmt.Errorf("%s sets %s = %q and is applied after tend's drop-in at boot: remove that line, or mask the file with a symlink to /dev/null at /etc/sysctl.d/%s", file, s.Key, s.shown(value), filepath.Base(file))
 	}
 	if err := tunedGuard(root, s); err != nil {
@@ -439,7 +479,7 @@ func tunedGuard(root string, s *SysctlSpec) error {
 	if err != nil {
 		return err
 	}
-	if v, ok := sysctlSetting(conf, s.Key); ok && sysctlFields(v) != s.Value {
+	if v, ok := sysctlSetting(conf, s.Key); ok && !s.isValue(v) {
 		return fmt.Errorf("/etc/sysctl.conf sets %s = %q and tuned applies it at each start, after tend's drop-in: remove that line there", s.Key, s.shown(v))
 	}
 	return nil
@@ -504,7 +544,7 @@ func ufwGuard(root string, s *SysctlSpec) error {
 	if err != nil || !ok {
 		return err
 	}
-	if v, ok := sysctlSetting(content, s.Key); ok && sysctlFields(v) != s.Value {
+	if v, ok := sysctlSetting(content, s.Key); ok && !s.isValue(v) {
 		return fmt.Errorf("%s sets %s = %q and ufw applies it at each start, after tend's drop-in: remove that line there", file, s.Key, s.shown(v))
 	}
 	return nil
