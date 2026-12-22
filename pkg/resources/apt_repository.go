@@ -61,17 +61,11 @@ type repoObserved struct {
 	SourcesSHA256 string `json:"sources_sha256"`
 }
 
-type repoData struct {
-	// Backups maps each file that existed before tend wrote it to its
-	// backup; files not listed were created by tend.
-	Backups map[string]string `json:"backups,omitempty"`
-}
-
 type repoImpl struct{}
 
 // AptRepository manages an apt repository source and its key.
-var AptRepository = resource.Define[AptRepositorySpec, repoObserved, repoData]("apt_repository",
-	"A third-party apt repository: a deb822 source pinned to its signing key. Changing it refreshes the package lists; apt_package resources that refer to it install from it. Removing it deletes its files, or restores the ones that existed before.",
+var AptRepository = resource.Define[AptRepositorySpec, repoObserved, struct{}]("apt_repository",
+	"A third-party apt repository: a deb822 source pinned to its signing key. Changing it refreshes the package lists; apt_package resources that refer to it install from it. Removing it deletes its files.",
 	false, repoImpl{})
 
 func (repoImpl) ID(s *AptRepositorySpec) string { return s.Name }
@@ -104,25 +98,14 @@ func (repoImpl) Desired(c *resource.Ctx, s *AptRepositorySpec) (repoObserved, er
 	return repoObserved{KeySHA256: sha256Hex([]byte(s.Key)), SourcesSHA256: sha256Hex([]byte(s.sources()))}, nil
 }
 
-func (repoImpl) Create(c *resource.Ctx, s *AptRepositorySpec, existing *repoObserved) (repoData, error) {
-	d := repoData{Backups: map[string]string{}}
-	for path := range s.files() {
-		if _, err := os.Stat(path); err != nil {
-			continue
-		}
-		b, err := copyToBackup(c, path, path)
-		if err != nil {
-			return d, err
-		}
-		d.Backups[path] = b
+func (repoImpl) Create(c *resource.Ctx, s *AptRepositorySpec, existing *repoObserved) (struct{}, error) {
+	if want, err := (repoImpl{}).Desired(c, s); err != nil || existing != nil && *existing == want {
+		return struct{}{}, err
 	}
-	if want, err := (repoImpl{}).Desired(c, s); err == nil && existing != nil && *existing == want {
-		return d, nil // already as specified
-	}
-	return d, writeRepo(c, s)
+	return struct{}{}, writeRepo(c, s)
 }
 
-func (repoImpl) Update(c *resource.Ctx, s *AptRepositorySpec, _ repoObserved, _ repoData) error {
+func (repoImpl) Update(c *resource.Ctx, s *AptRepositorySpec, _ repoObserved, _ struct{}) error {
 	return writeRepo(c, s)
 }
 
@@ -140,17 +123,11 @@ func writeRepo(c *resource.Ctx, s *AptRepositorySpec) error {
 	return aptUpdate(c, true)
 }
 
-func (repoImpl) Delete(c *resource.Ctx, s *AptRepositorySpec, d repoData) error {
-	for path := range s.files() {
-		if b, ok := d.Backups[path]; ok {
-			if err := restoreBackup(b, path); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := removeFile(path); err != nil {
-			return err
-		}
+// Delete removes the source before the key it names: apt fails on a source
+// without its key.
+func (repoImpl) Delete(c *resource.Ctx, s *AptRepositorySpec, _ struct{}) error {
+	if err := removeFile(s.sourcesPath()); err != nil {
+		return err
 	}
-	return nil
+	return removeFile(s.keyPath())
 }
