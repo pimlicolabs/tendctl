@@ -106,6 +106,29 @@ func TestReplaceAdoptedNeedsADecision(t *testing.T) {
 	}
 }
 
+// An on_remove added to a resource changes nothing on the host, but the plan
+// says that an apply has to record it: it decides once the resource is gone.
+func TestLifecycleIsRecorded(t *testing.T) {
+	f := newFixture(t)
+	f.host["k1"] = "original"
+	a := res(t, "a", "k1", "v")
+	f.apply(a)
+	if p := f.plan(a); !p.Done() {
+		t.Fatalf("plan %+v", p)
+	}
+	a.Lifecycle.OnRemove = graph.OnRemoveForget
+	if p := f.plan(a); !p.Empty() || p.Done() || strings.Join(p.Unrecorded, " ") != "kv.a" {
+		t.Fatalf("plan %+v", p)
+	}
+	f.apply(a)
+	if p := f.plan(a); !p.Done() {
+		t.Fatalf("plan %+v", p)
+	}
+	if got := actions(f.apply()); got != "kv.a:forget" {
+		t.Fatalf("got %s", got)
+	}
+}
+
 // prevent_destroy blocks deletes only.
 func TestPreventDestroyAllowsForget(t *testing.T) {
 	f := newFixture(t)

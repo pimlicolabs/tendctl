@@ -66,7 +66,7 @@ func planCmd() *cobra.Command {
 			if err := p.Err(); err != nil {
 				return err
 			}
-			if detailed && !p.Empty() {
+			if detailed && !p.Done() {
 				return &exitError{code: exitChanges}
 			}
 			return nil
@@ -75,7 +75,7 @@ func planCmd() *cobra.Command {
 	f.addConfig(cmd)
 	f.addTarget(cmd)
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the plan as JSON")
-	cmd.Flags().BoolVar(&detailed, "detailed-exitcode", false, "exit 2 when the plan has changes")
+	cmd.Flags().BoolVar(&detailed, "detailed-exitcode", false, "exit 2 when an apply has something to do")
 	return cmd
 }
 
@@ -107,10 +107,11 @@ func applyCmd() *cobra.Command {
 			if err := p.Err(); err != nil {
 				return err
 			}
-			if p.Empty() {
+			if p.Done() {
 				return nil
 			}
-			if !yes && planFile == "" {
+			// What only updates tend's records needs no approval.
+			if !yes && planFile == "" && !p.Empty() {
 				if !term.IsTerminal(int(os.Stdin.Fd())) {
 					return errors.New("not applying without approval: pass --yes, or run in a terminal")
 				}
@@ -181,6 +182,9 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 	}
 	if p.Empty() {
 		fmt.Fprintln(w, "No changes: the host matches the config.")
+		if len(p.Unrecorded) > 0 {
+			fmt.Fprintf(w, "An apply records what the config now says about %s.\n", strings.Join(p.Unrecorded, ", "))
+		}
 		return
 	}
 	fmt.Fprintln(w, "Changes:")

@@ -99,6 +99,9 @@ type Plan struct {
 	Drift    []Drift   `json:"drift"`
 	Changes  []Change  `json:"changes"`
 	Problems []Problem `json:"problems,omitempty"`
+	// Unrecorded lists the resources that need no change on the host, but
+	// whose record an apply updates, such as with a new on_remove.
+	Unrecorded []string `json:"unrecorded,omitempty"`
 }
 
 // Err returns ErrUndecided with every problem, or nil without any.
@@ -113,8 +116,11 @@ func (p *Plan) Err() error {
 	return fmt.Errorf("%w:%s", ErrUndecided, b.String())
 }
 
-// Empty reports whether the plan changes nothing.
+// Empty reports whether the plan changes nothing on the host.
 func (p *Plan) Empty() bool { return len(p.Changes) == 0 }
+
+// Done reports whether an apply would do nothing, not even update a record.
+func (p *Plan) Done() bool { return p.Empty() && len(p.Unrecorded) == 0 }
 
 // HasDrift reports whether anything was changed outside tend.
 func (p *Plan) HasDrift() bool { return len(p.Drift) > 0 }
@@ -593,6 +599,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 		if it.change != nil {
 			p.Changes = append(p.Changes, *it.change)
+			continue
+		}
+		_, changed, err := refreshed(it)
+		if err != nil {
+			return nil, err
+		}
+		if changed {
+			p.Unrecorded = append(p.Unrecorded, it.res.Address())
 		}
 	}
 	p.Changes = append(p.Changes, lateChanges...)

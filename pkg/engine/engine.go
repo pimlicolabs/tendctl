@@ -287,33 +287,41 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 }
 
 // refreshRecord takes a resource's new spec, dependencies and lifecycle
-// into its record, and its live state as observed by the plan: the host
-// matches the config, so a manual change that made it match is accepted.
-// Attributes whose manual changes are ignored keep their recorded value, or
-// its absence, unless the config changed them, so they stay ignored. A
-// record this changes is committed, as a changed resource's is: a
-// lifecycle such as prevent_destroy or on_remove = "forget" holds even when
-// a later resource fails.
+// into its record. A record this changes is committed, as a changed
+// resource's is: a lifecycle such as prevent_destroy or on_remove holds even
+// when a later resource fails.
 func (e *Engine) refreshRecord(st *state.State, it *item) error {
-	rec := st.Resources[it.res.Address()]
-	before, err := json.Marshal(rec)
-	if err != nil {
-		return fmt.Errorf("encode state: %w", err)
+	rec, changed, err := refreshed(it)
+	if err != nil || !changed {
+		return err
 	}
+	*it.rec = rec
+	return e.Store.Commit(st, rec.Address)
+}
+
+// refreshed is the record an item goes on with, as an apply that changes
+// nothing on the host leaves it, and whether that differs from the record as
+// it is: the new spec, dependencies and lifecycle, and the live state as
+// observed by the plan. The host matches the config, so a manual change that
+// made it match is accepted. Attributes whose manual changes are ignored
+// keep their recorded value, or its absence, unless the config changed them,
+// so they stay ignored.
+func refreshed(it *item) (state.Record, bool, error) {
+	rec := *it.rec
 	rec.Ownership = it.ownership
 	rec.Spec, rec.DependsOn, rec.Triggers, rec.Lifecycle = it.res.Spec, deps(it.res), it.res.Triggers, it.res.Lifecycle
-	observed := map[string]any{}
-	maps.Copy(observed, it.live)
-	keepIgnored(it.res.Lifecycle, observed, rec.Observed, it.desired)
-	rec.Observed = observed
+	rec.Observed = map[string]any{}
+	maps.Copy(rec.Observed, it.live)
+	keepIgnored(it.res.Lifecycle, rec.Observed, it.rec.Observed, it.desired)
+	before, err := json.Marshal(it.rec)
+	if err != nil {
+		return rec, false, fmt.Errorf("encode state: %w", err)
+	}
 	after, err := json.Marshal(rec)
 	if err != nil {
-		return fmt.Errorf("encode state: %w", err)
+		return rec, false, fmt.Errorf("encode state: %w", err)
 	}
-	if bytes.Equal(before, after) {
-		return nil
-	}
-	return e.Store.Commit(st, rec.Address)
+	return rec, !bytes.Equal(before, after), nil
 }
 
 // rehome gives every item the record it goes on with before anything runs,
