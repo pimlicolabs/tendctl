@@ -63,7 +63,10 @@ func planCmd() *cobra.Command {
 			} else {
 				renderPlan(os.Stdout, p)
 			}
-			if detailed && !p.Empty() {
+			if err := p.Err(); err != nil {
+				return err
+			}
+			if detailed && !p.Done() {
 				return &exitError{code: exitChanges}
 			}
 			return nil
@@ -72,7 +75,7 @@ func planCmd() *cobra.Command {
 	f.addConfig(cmd)
 	f.addTarget(cmd)
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the plan as JSON")
-	cmd.Flags().BoolVar(&detailed, "detailed-exitcode", false, "exit 2 when the plan has changes")
+	cmd.Flags().BoolVar(&detailed, "detailed-exitcode", false, "exit 2 when an apply has something to do")
 	return cmd
 }
 
@@ -101,10 +104,14 @@ func applyCmd() *cobra.Command {
 				return err
 			}
 			renderPlan(os.Stdout, p)
-			if p.Empty() {
+			if err := p.Err(); err != nil {
+				return err
+			}
+			if p.Done() {
 				return nil
 			}
-			if !yes && planFile == "" {
+			// What only updates tend's records needs no approval.
+			if !yes && planFile == "" && !p.Empty() {
 				if !term.IsTerminal(int(os.Stdin.Fd())) {
 					return errors.New("not applying without approval: pass --yes, or run in a terminal")
 				}
@@ -149,13 +156,15 @@ func readPlan(path string) (*engine.Plan, error) {
 }
 
 var symbols = map[engine.Action]string{
-	engine.Create:  "+",
-	engine.Update:  "~",
-	engine.Replace: "-/+",
-	engine.Delete:  "-",
-	engine.Forget:  "-",
-	engine.Trigger: "!",
-	engine.Move:    ">",
+	engine.Create:    "+",
+	engine.Update:    "~",
+	engine.Replace:   "-/+",
+	engine.Delete:    "-",
+	engine.Forget:    "-",
+	engine.Undecided: "?",
+	engine.Trigger:   "!",
+	engine.Move:      ">",
+	engine.Import:    ">",
 }
 
 func renderPlan(w io.Writer, p *engine.Plan) {
@@ -173,18 +182,27 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 	}
 	if p.Empty() {
 		fmt.Fprintln(w, "No changes: the host matches the config.")
+		if len(p.Unrecorded) > 0 {
+			fmt.Fprintf(w, "An apply records what the config now says about %s.\n", strings.Join(p.Unrecorded, ", "))
+		}
 		return
 	}
 	fmt.Fprintln(w, "Changes:")
 	for _, c := range p.Changes {
 		line := fmt.Sprintf("  %s %s (%s)", symbols[c.Action], c.Address, c.ID)
+		if c.Action == engine.Replace {
+			line = fmt.Sprintf("  %s %s (%s, replacing %s: %s)", symbols[c.Action], c.Address, c.ID, c.OldID, removal(c.OldAction, c.Setting))
+		}
 		switch {
-		case c.Action == engine.Create && c.Adopt:
+		case c.Import:
+			line += ", importing what is there"
+		case c.Adopt:
 			line += ", adopting what is there"
-		case c.Action == engine.Replace:
-			line = fmt.Sprintf("  %s %s (%s, replacing %s)", symbols[c.Action], c.Address, c.ID, c.OldID)
-		case c.Action == engine.Forget:
-			line += ", forgotten: left on the host"
+		case c.Action == engine.Delete || c.Action == engine.Forget || c.Action == engine.Undecided:
+			if c.Ownership != "" {
+				line += ", " + string(c.Ownership)
+			}
+			line += ": " + removal(c.Action, c.Setting)
 		case c.Action == engine.Trigger:
 			line += ", triggered by " + strings.Join(c.TriggeredBy, ", ")
 		}
@@ -195,18 +213,41 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 			line += ", also triggered by " + strings.Join(c.TriggeredBy, ", ")
 		}
 		fmt.Fprintln(w, line)
-		if c.Action == engine.Update || c.Adopt {
+		if showsDiff(c) {
 			renderDiff(w, c.Diff)
 		}
 		renderContent(w, c)
 	}
 	var counts []string
-	for _, a := range []engine.Action{engine.Create, engine.Update, engine.Replace, engine.Delete, engine.Forget, engine.Trigger, engine.Move} {
+	for _, a := range []engine.Action{engine.Create, engine.Update, engine.Replace, engine.Delete, engine.Forget, engine.Undecided, engine.Trigger, engine.Move, engine.Import} {
 		if n := p.Count(a); n > 0 {
+			if a == engine.Undecided {
+				counts = append(counts, fmt.Sprintf("%d undecided", n))
+				continue
+			}
 			counts = append(counts, fmt.Sprintf("%d to %s", n, a))
 		}
 	}
 	fmt.Fprintf(w, "\nPlan: %s.\n", strings.Join(counts, ", "))
+}
+
+// removal says what happens to a resource that leaves the config.
+func removal(a engine.Action, setting bool) string {
+	switch {
+	case a == engine.Forget:
+		return "forgotten, left on the host"
+	case a == engine.Undecided:
+		return "needs a decision"
+	case setting:
+		return "its value stays"
+	}
+	return "deleted"
+}
+
+// showsDiff reports whether a change's diff is against what is on the host,
+// not the whole of something new.
+func showsDiff(c engine.Change) bool {
+	return c.Action == engine.Update || c.Adopt || c.Import || c.Setting && c.Action == engine.Create
 }
 
 func renderDiff(w io.Writer, diffs []engine.FieldDiff) {
@@ -222,7 +263,7 @@ func renderContent(w io.Writer, c engine.Change) {
 	switch {
 	case c.Sensitive:
 		fmt.Fprintln(w, "      content: (sensitive)")
-	case c.TextDiff != "" && (c.Action == engine.Update || c.Adopt):
+	case c.TextDiff != "" && showsDiff(c):
 		for _, line := range strings.Split(strings.TrimSuffix(c.TextDiff, "\n"), "\n") {
 			if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
 				continue

@@ -15,7 +15,6 @@ import (
 	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // PipPackageSpec is a Python package in a virtual environment.
@@ -69,21 +68,24 @@ type pipObserved struct {
 	Extras  []string `json:"extras,omitempty"`
 }
 
-// pipData is the undo data of a pip_package.
-type pipData struct {
-	// Version is an adopted package's version when tend took it on; empty
-	// for a package tend installed.
-	Version string `json:"version,omitempty"`
-}
-
 type pipImpl struct{}
 
 // PipPackage manages a Python package in a virtual environment.
-var PipPackage = resource.Define[PipPackageSpec, pipObserved, pipData]("pip_package",
-	"A Python package installed in a virtual environment, from the index or from a local file or URL, by pip or uv running as the owner of the environment's directory; never in a system Python, which Debian and Ubuntu protect (PEP 668). Removing it uninstalls a package tend installed, unless other installed packages or their extras need it, and leaves its dependencies; an adopted package stays, put back to the version it had if tend changed a version it set. A change in triggers reinstalls it: list the python_venv there, so a rebuilt environment gets it again.",
+var PipPackage = resource.Define[PipPackageSpec, pipObserved, struct{}]("pip_package",
+	"A Python package installed in a virtual environment, from the index or from a local file or URL, by pip or uv running as the owner of the environment's directory; never in a system Python, which Debian and Ubuntu protect (PEP 668). A change in triggers reinstalls it: list the python_venv there, so a rebuilt environment gets it again. When the environment's pip is a pip_package too, those that run it list it in depends_on. Removing it uninstalls the package and leaves its dependencies. A package that other installed packages or their extras need stays, and so does the pip that other pip_package resources run.",
 	false, pipImpl{})
 
 func (pipImpl) ID(s *PipPackageSpec) string { return s.Venv + ": " + s.Name }
+
+// Needs: installer pip runs the venv's pip, so a pip_package of that pip
+// comes first, and is removed last. Removed before them, it would leave
+// tend unable to uninstall the others.
+func (pipImpl) Needs(s *PipPackageSpec) []resource.Need {
+	if s.Installer != "pip" || s.Name == "pip" {
+		return nil
+	}
+	return []resource.Need{{Type: "pip_package", ID: s.Venv + ": pip", What: "the pip it runs"}}
+}
 
 // pipMinDryRun is the first pip with install --dry-run, which checks extras.
 const pipMinDryRun = "22.2"
@@ -96,6 +98,10 @@ type pipVenv struct {
 	installer string // "pip" or "uv"
 	sc        scope  // the owner's
 }
+
+// errNoOwner is what venvAt says of a venv whose owner was deleted, after
+// their uid.
+var errNoOwner = errors.New("which no user has")
 
 // venvAt finds s's virtual environment. found is false when it has no
 // pyvenv.cfg: not a venv, or not one yet. The owner of its directory must
@@ -115,7 +121,7 @@ func venvAt(s *PipPackageSpec) (v pipVenv, found bool, err error) {
 	uid := fi.Sys().(*syscall.Stat_t).Uid
 	owner := userName(uid)
 	if owner == strconv.FormatUint(uint64(uid), 10) {
-		return pipVenv{}, false, fmt.Errorf("%s is owned by uid %d, which no user has", s.Venv, uid)
+		return pipVenv{}, false, fmt.Errorf("%s is owned by uid %d, %w", s.Venv, uid, errNoOwner)
 	}
 	return pipVenv{
 		path:      s.Venv,
@@ -154,26 +160,8 @@ func (v pipVenv) pythonProblem(c *resource.Ctx) (string, error) {
 	return "", nil
 }
 
-// ready reports whether the installer can run: the venv's Python can run
-// its packages, and uv is there for installer uv. When they cannot, Read
-// reports the package absent: the same apply may rebuild the venv or
-// install uv. An error is one other than that.
-func (v pipVenv) ready(c *resource.Ctx) (bool, error) {
-	if problem, err := v.pythonProblem(c); err != nil || problem != "" {
-		return false, err
-	}
-	if v.installer == "uv" {
-		if _, err := uvVersion(c); resource.CommandMissing(err) {
-			return false, nil
-		} else if err != nil {
-			return false, err
-		}
-	}
-	return true, nil
-}
-
-// needVenv is venvAt and ready for what installs: what they lack is an
-// error.
+// needVenv is venvAt for what installs: no venv, a Python that cannot run
+// its packages and a missing uv are errors.
 func needVenv(c *resource.Ctx, s *PipPackageSpec) (pipVenv, error) {
 	v, found, err := venvAt(s)
 	if err != nil {
@@ -277,12 +265,16 @@ type pipState struct {
 	extrasWhy string
 }
 
-// list is the venv's packages, as the installer lists them.
+// errNoPip is what list says of a venv without pip, after its path.
+var errNoPip = errors.New("has no pip: set installer = \"uv\"")
+
+// list is the venv's packages, as the installer lists them. In a venv
+// without pip, installer pip gives errNoPip.
 func (v pipVenv) list(c *resource.Ctx) ([]pipDist, error) {
 	out, err := c.Output(v.command(c, true, "list", "--format", "json"))
 	if err != nil {
 		if v.installer == "pip" && strings.Contains(err.Error(), "No module named pip") {
-			return nil, fmt.Errorf("%s has no pip: set installer = \"uv\"", v.path)
+			return nil, fmt.Errorf("%s %w", v.path, errNoPip)
 		}
 		return nil, err
 	}
@@ -347,8 +339,23 @@ func (pipImpl) Read(c *resource.Ctx, s *PipPackageSpec) (pipObserved, bool, erro
 	if err != nil || !found {
 		return pipObserved{}, false, err
 	}
-	if ok, err := v.ready(c); err != nil || !ok {
-		return pipObserved{}, false, err
+	if problem, err := v.pythonProblem(c); err != nil || problem != "" {
+		return pipObserved{}, false, err // the same apply may rebuild the venv
+	}
+	if v.installer == "uv" {
+		if _, err := uvVersion(c); resource.CommandMissing(err) {
+			// The same apply may install uv. A package that is there already
+			// is still not tend's, so it is found without uv; its extras
+			// read as not met until uv can check them.
+			version, exists := installedDists(v.path)[s.Name]
+			st := pipState{dist: pipDist{Name: s.Name, Version: version}}
+			if !exists {
+				return pipObserved{}, false, nil
+			}
+			return st.observed(s), true, nil
+		} else if err != nil {
+			return pipObserved{}, false, err
+		}
 	}
 	st, err := v.read(c, s)
 	if err != nil || !st.exists {
@@ -481,81 +488,55 @@ func (v pipVenv) uninstall(c *resource.Ctx, names ...string) error {
 	return err
 }
 
-// pipChanges compares the venv's packages after an install with those
-// before it: added are the names of the packages it brought, back the
-// requirements, such as "six==1.16.0", that put back those it changed or
-// removed.
-func pipChanges(before, after []pipDist) (added, back []string) {
+// pipAdded are the names of the packages in after that before lacks.
+func pipAdded(before, after []pipDist) []string {
+	var added []string
 	for _, d := range after {
 		if _, ok := findDist(before, pep503(d.Name)); !ok {
 			added = append(added, pep503(d.Name))
 		}
 	}
-	for _, d := range before {
-		if a, ok := findDist(after, pep503(d.Name)); !ok || a.Version != d.Version {
-			back = append(back, pyRequirement(pep503(d.Name), nil, d.Version, ""))
-		}
-	}
-	return added, back
+	return added
 }
 
-// rollback puts the venv's packages back as they were in before, the list
-// taken before an install: it uninstalls the packages the install brought,
-// its dependencies included, and installs again, without dependencies,
-// the versions it changed.
-func (v pipVenv) rollback(c *resource.Ctx, before []pipDist) error {
+// uninstallNew uninstalls the packages that came since the list before was
+// taken, dependencies included.
+func (v pipVenv) uninstallNew(c *resource.Ctx, before []pipDist) error {
 	after, err := v.list(c)
 	if err != nil {
 		return err
 	}
-	added, back := pipChanges(before, after)
-	if len(added) > 0 {
-		if err := v.uninstall(c, added...); err != nil {
-			return err
-		}
+	added := pipAdded(before, after)
+	if len(added) == 0 {
+		return nil
 	}
-	for _, req := range back {
-		if err := v.install(c, req, "--no-deps"); err != nil {
-			return err
-		}
-	}
-	return nil
+	return v.uninstall(c, added...)
 }
 
-func (pipImpl) Create(c *resource.Ctx, s *PipPackageSpec, existing *pipObserved) (pipData, error) {
+func (impl pipImpl) Create(c *resource.Ctx, s *PipPackageSpec, existing *pipObserved) (struct{}, error) {
+	if existing != nil {
+		if pipEqual(*existing, pipObserved{Version: s.Version, Extras: s.Extras}) {
+			return struct{}{}, nil
+		}
+		return struct{}{}, impl.Update(c, s, *existing, struct{}{})
+	}
 	v, err := needVenv(c, s)
 	if err != nil {
-		return pipData{}, err
+		return struct{}{}, err
 	}
 	before, err := v.list(c)
 	if err != nil {
-		return pipData{}, err
+		return struct{}{}, err
 	}
-	var d pipData
-	if existing != nil {
-		// Adopted. Read leaves out an unpinned version: the list has it.
-		dist, _ := findDist(before, s.Name)
-		d.Version = dist.Version
-		if pipEqual(*existing, pipObserved{Version: s.Version, Extras: s.Extras}) {
-			return d, nil
-		}
-	}
-	if err := v.extrasCheckable(c, s, before); err != nil {
-		return pipData{}, err
-	}
-	err = v.install(c, pyRequirement(s.Name, s.Extras, s.Version, s.Source), sourceArgs(s)...)
-	if err == nil {
-		err = v.check(c, s)
-	}
-	if err != nil {
+	if err := v.converge(c, s, before); err != nil {
 		// A failed Create leaves nothing, so the next plan does not adopt
-		// what it installed: the venv gets back the packages it had.
-		if rerr := v.rollback(c, before); rerr != nil {
-			return pipData{}, fmt.Errorf("%w; putting back the packages %s had failed: %w", err, v.path, rerr)
+		// what it installed.
+		if uerr := v.uninstallNew(c, before); uerr != nil {
+			err = fmt.Errorf("%w; uninstalling what it installed in %s failed: %w", err, v.path, uerr)
 		}
-		return pipData{}, err
+		return struct{}{}, err
 	}
-	return d, nil
+	return struct{}{}, nil
 }
 
 // pipEqual reports whether two observations are the same.
@@ -563,7 +544,7 @@ func pipEqual(a, b pipObserved) bool {
 	return a.Version == b.Version && strings.Join(a.Extras, ",") == strings.Join(b.Extras, ",")
 }
 
-func (pipImpl) Update(c *resource.Ctx, s *PipPackageSpec, _ pipObserved, _ pipData) error {
+func (pipImpl) Update(c *resource.Ctx, s *PipPackageSpec, _ pipObserved, _ struct{}) error {
 	v, err := needVenv(c, s)
 	if err != nil {
 		return err
@@ -572,11 +553,16 @@ func (pipImpl) Update(c *resource.Ctx, s *PipPackageSpec, _ pipObserved, _ pipDa
 	if err != nil {
 		return err
 	}
+	return v.converge(c, s, l)
+}
+
+// converge installs the package as s wants it in the venv, whose packages
+// are l. Without a version, no --upgrade: extras add their dependencies and
+// leave the package's version alone.
+func (v pipVenv) converge(c *resource.Ctx, s *PipPackageSpec, l []pipDist) error {
 	if err := v.extrasCheckable(c, s, l); err != nil {
 		return err
 	}
-	// Without a version, no --upgrade: extras add their dependencies and
-	// leave the package's version alone.
 	if err := v.install(c, pyRequirement(s.Name, s.Extras, s.Version, s.Source), sourceArgs(s)...); err != nil {
 		return err
 	}
@@ -628,13 +614,6 @@ func reinstallArgs(installer, name string) []string {
 	return append([]string{"--force-reinstall", "--no-deps"}, noCache(installer)...)
 }
 
-// pipRestores reports whether removing an adopted package puts back the
-// version it had: the last applied spec set a version, one was recorded,
-// and the package is installed at another.
-func pipRestores(s *PipPackageSpec, d pipData, installed string, exists bool) bool {
-	return s.Version != "" && d.Version != "" && exists && installed != d.Version
-}
-
 // parseRequiredBy reads pip show's or uv pip show's Required-by line: the
 // installed packages that need it. known is false without that line: pip
 // prints it from version 10 on, and EL8's Python 3.6 venvs have pip 9.
@@ -654,11 +633,13 @@ func parseRequiredBy(out string) (by []string, known bool) {
 	return by, known
 }
 
-func (pipImpl) Delete(c *resource.Ctx, s *PipPackageSpec, own state.Ownership, d pipData) error {
-	if own == state.Adopted && (s.Version == "" || d.Version == "") {
-		return nil // nothing to put back
-	}
+func (pipImpl) Delete(c *resource.Ctx, s *PipPackageSpec, _ struct{}) error {
 	v, found, err := venvAt(s)
+	if errors.Is(err, errNoOwner) {
+		// Nobody is left to run the installer as.
+		c.Logf("keeping %s: %v", s.Name, err)
+		return nil
+	}
 	if err != nil || !found {
 		return err
 	}
@@ -667,22 +648,20 @@ func (pipImpl) Delete(c *resource.Ctx, s *PipPackageSpec, own state.Ownership, d
 	}
 	if s.Installer == "uv" {
 		if _, err := uvVersion(c); resource.CommandMissing(err) {
-			return fmt.Errorf("uv is needed to remove pip_package %q: remove it before uv (depends_on), or set lifecycle { on_remove = \"forget\" }", pipImpl{}.ID(s))
+			return fmt.Errorf("uv is needed to remove pip_package %q: remove it before uv (depends_on), or forget it (on_remove = \"forget\")", pipImpl{}.ID(s))
 		} else if err != nil {
 			return err
 		}
 	}
 	st, err := v.read(c, &PipPackageSpec{Venv: s.Venv, Name: s.Name, Installer: s.Installer})
+	if s.Name == "pip" && errors.Is(err, errNoPip) {
+		return nil // gone already
+	}
 	if err != nil || !st.exists {
 		return err
 	}
-	if own == state.Adopted {
-		if !pipRestores(s, d, st.dist.Version, st.exists) {
-			return nil
-		}
-		if err := v.install(c, pyRequirement(s.Name, nil, d.Version, "")); err != nil {
-			return fmt.Errorf("cannot restore %s %s in %s: %w; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", s.Name, d.Version, s.Venv, err)
-		}
+	if s.Name == "pip" && runsPip(c, s.Venv) {
+		c.Logf("keeping pip in %s: other pip_package resources run it", s.Venv)
 		return nil
 	}
 	why, needed, err := v.whyKeep(c, s.Name, st.pip)
@@ -701,6 +680,17 @@ func (pipImpl) Delete(c *resource.Ctx, s *PipPackageSpec, own state.Ownership, d
 		return err
 	}
 	return v.release(c)
+}
+
+// runsPip reports whether a pip_package in the config, other than pip's
+// own, runs venv's pip: without it, tend could not even read them.
+func runsPip(c *resource.Ctx, venv string) bool {
+	for _, d := range c.Declared {
+		if s, ok := d.(*PipPackageSpec); ok && s.Venv == venv && s.Installer == "pip" && s.Name != "pip" {
+			return true
+		}
+	}
+	return false
 }
 
 // whyKeep says why name stays in the venv at removal, "" when nothing

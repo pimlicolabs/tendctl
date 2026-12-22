@@ -62,8 +62,7 @@ func wantDiff(t *testing.T, diff []engine.FieldDiff, attr string, old, new any) 
 	t.Fatalf("no %s in %+v", attr, diff)
 }
 
-// debRepo makes a local apt repository, so that a removed package can be
-// installed again by name: tend-test 1.0 and tend-test-needy 1.0, which
+// debRepo makes a local apt repository, to install from by name: tend-test 1.0 and tend-test-needy 1.0, which
 // depends on it, both Architecture all, in a flat repository whose
 // Packages index is written by hand (no dpkg-dev needed). Its undo purges
 // both packages and removes the repository.
@@ -132,16 +131,15 @@ apt_package "hello" {
 
 func TestAptPackageHoldAdopted(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
-		h.fixture(aptWait+"w apt-mark hold sed", aptWait+"w apt-mark unhold sed")
-		g := h.graph(`
+		h.fixture(aptWait+"w apt-mark hold sed", aptWait+"w apt-mark unhold sed gzip")
+		p := h.apply(h.graph(`
 apt_package "sed" {
   name = "sed"
 }
 apt_package "gzip" {
   name = "gzip"
   hold = true
-}`)
-		p := h.apply(g)
+}`))
 		if got := summary(p); got != "apt_package.sed:create(adopt) apt_package.gzip:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
@@ -149,11 +147,37 @@ apt_package "gzip" {
 		wantDiff(t, p.Changes[1].Diff, "hold", false, true)
 		wantStatus(t, h, "sed", "ii")
 		wantStatus(t, h, "gzip", "hi")
+	})
+}
 
-		// Removing them leaves both installed, with the holds they had.
-		h.apply(h.graph(""))
-		wantStatus(t, h, "sed", "hi")
-		wantStatus(t, h, "gzip", "ii")
+// TestAptPackageAdopted removes a held package that was there before tend:
+// that needs a decision; forget leaves it, held, and delete uninstalls it.
+func TestAptPackageAdopted(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo()
+		h.fixture(aptWait+"w apt-get install -y -q tend-test >/dev/null && w apt-mark hold tend-test", "")
+		g := h.graph(`
+apt_package "t" {
+  name = "tend-test"
+  hold = true
+}`)
+		adopt := func() {
+			t.Helper()
+			if got := summary(h.apply(g)); got != "apt_package.t:create(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+		}
+		adopt()
+		h.undecided(h.graph(""), "apt_package.t")
+		wantStatus(t, h, "tend-test", "hi")
+		h.apply(h.graph(removed("apt_package.t", "forget")))
+		wantStatus(t, h, "tend-test", "hi")
+
+		adopt()
+		h.apply(h.graph(removed("apt_package.t", "delete")))
+		if dpkgInstalled(h, "tend-test") {
+			t.Fatalf("tend-test not removed: %s", dpkgStatus(h, "tend-test"))
+		}
 	})
 }
 
@@ -227,22 +251,23 @@ apt_package "hello" {
 		}
 		wantStatus(t, h, "hello", "ii")
 
-		// Removing it puts back the hold that kept it out.
 		h.apply(h.graph(""))
-		wantStatus(t, h, "hello", "hn")
+		if dpkgInstalled(h, "hello") {
+			t.Fatalf("hello not removed: %s", dpkgStatus(h, "hello"))
+		}
 	})
 }
 
 func TestAptPackageAbsent(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		h.debRepo()
-		h.fixture(aptWait+"w apt-get install -y -q tend-test >/dev/null && w apt-mark auto tend-test && w apt-mark hold tend-test", "")
+		h.fixture(aptWait+"w apt-get install -y -q tend-test >/dev/null && w apt-mark hold tend-test", "")
 		g := h.graph(`
 apt_package "tend_test" {
   name   = "tend-test"
   absent = true
 }`)
-		if got := summary(h.apply(g)); got != "apt_package.tend_test:create(adopt)" {
+		if got := summary(h.apply(g)); got != "apt_package.tend_test:create" {
 			t.Fatalf("got %s", got)
 		}
 		if dpkgInstalled(h, "tend-test") {
@@ -278,12 +303,10 @@ apt_package "tend_test" {
 			t.Fatalf("tend-test not removed: %s", dpkgStatus(h, "tend-test"))
 		}
 
-		// Removing the resource installs it again, as it was: held, and
-		// marked automatically installed.
+		// Removing the resource needs no decision, and leaves it off.
 		h.apply(h.graph(""))
-		wantStatus(t, h, "tend-test", "hi")
-		if got := h.sh("apt-mark showauto tend-test"); got != "tend-test\n" {
-			t.Fatalf("showauto: %q", got)
+		if dpkgInstalled(h, "tend-test") {
+			t.Fatalf("tend-test installed: %s", dpkgStatus(h, "tend-test"))
 		}
 	})
 }
@@ -333,7 +356,7 @@ apt_package "sed" {
 open(my $f, ">>", "/var/lib/dpkg/lock-frontend") or die; my $l = pack("ssx4qqix4", F_WRLCK, 0, 0, 0, 0); fcntl($f, F_SETLK, $l) or die "lock: $!";
 open(my $m, ">", "/tmp/tend-locked"); close($m); sleep 5;' >/tmp/tend-lock.log 2>&1 &
 for i in $(seq 50); do test -e /tmp/tend-locked && exit; sleep 0.1; done; cat /tmp/tend-lock.log; exit 1`,
-			"pkill -f 'perl -[M]Fcntl'; rm -f /tmp/tend-locked /tmp/tend-lock.log")
+			"pkill -f 'perl -[M]Fcntl'; rm -f /tmp/tend-locked /tmp/tend-lock.log; "+aptWait+"w apt-mark unhold sed")
 		var waits []string
 		if _, err := h.target.Apply(context.Background(), g, p, func(e engine.Event) {
 			if e.Kind == "log" && strings.HasPrefix(e.Message, "waiting: ") {
@@ -356,8 +379,6 @@ for i in $(seq 50); do test -e /tmp/tend-locked && exit; sleep 0.1; done; cat /t
 			t.Fatalf("not converged after apply: %+v", again)
 		}
 		wantStatus(t, h, "sed", "hi")
-		h.apply(h.graph(""))
-		wantStatus(t, h, "sed", "ii")
 	})
 }
 
@@ -458,82 +479,63 @@ apt_package "fa" {
 	})
 }
 
-// TestAptPackageAbsentOnCreatedRestoresHold creates hello over a hold that
-// kept it out, then switches absent on, which removes it. Removing the
-// resource gives the hold back, as for a package tend installed.
-func TestAptPackageAbsentOnCreatedRestoresHold(t *testing.T) {
-	onHosts(t, debianHosts, func(t *testing.T, h *host) {
-		h.fixture(aptWait+"w apt-get update -q >/dev/null && w apt-mark hold hello", aptWait+"w apt-mark unhold hello; w apt-get remove -y -q hello >/dev/null")
-		wantStatus(t, h, "hello", "hn")
-		cfg := func(absent string) string {
-			return `
-apt_package "hello" {
-  name   = "hello"
-  absent = ` + absent + `
-}`
-		}
-		if got := summary(h.apply(h.graph(cfg("false")))); got != "apt_package.hello:create" {
-			t.Fatalf("got %s", got)
-		}
-		wantStatus(t, h, "hello", "ii")
-		if got := summary(h.apply(h.graph(cfg("true")))); got != "apt_package.hello:update" {
-			t.Fatalf("got %s", got)
-		}
-		if dpkgInstalled(h, "hello") {
-			t.Fatalf("hello not removed: %s", dpkgStatus(h, "hello"))
-		}
-		h.apply(h.graph(""))
-		wantStatus(t, h, "hello", "hn")
-	})
-}
-
-// TestAptPackageAbsentSwitchedOff removes an automatically installed, held
-// package with absent, then switches absent off, which installs it again.
-// Removing the resource leaves it as it was before tend: installed, held,
-// and marked automatically installed.
-func TestAptPackageAbsentSwitchedOff(t *testing.T) {
+// TestAptPackageAbsentSwitched switches absent on for a package tend
+// installed, and off again: tend installs it again, so removing the resource
+// uninstalls it. One installed by hand while absent was on was not tend's:
+// it is adopted when absent goes off.
+func TestAptPackageAbsentSwitched(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		h.debRepo()
-		h.fixture(aptWait+"w apt-get install -y -q tend-test >/dev/null && w apt-mark auto tend-test && w apt-mark hold tend-test", "")
 		cfg := func(absent string) string {
 			return `
-apt_package "tend_test" {
+apt_package "t" {
   name   = "tend-test"
   absent = ` + absent + `
 }`
 		}
-		if got := summary(h.apply(h.graph(cfg("true")))); got != "apt_package.tend_test:create(adopt)" {
+		if got := summary(h.apply(h.graph(cfg("false")))); got != "apt_package.t:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := summary(h.apply(h.graph(cfg("true")))); got != "apt_package.t:update" {
 			t.Fatalf("got %s", got)
 		}
 		if dpkgInstalled(h, "tend-test") {
 			t.Fatalf("tend-test not removed: %s", dpkgStatus(h, "tend-test"))
 		}
-		if got := summary(h.apply(h.graph(cfg("false")))); got != "apt_package.tend_test:update" {
+		if got := summary(h.apply(h.graph(cfg("false")))); got != "apt_package.t:update" {
 			t.Fatalf("got %s", got)
 		}
 		wantStatus(t, h, "tend-test", "ii")
 		h.apply(h.graph(""))
-		wantStatus(t, h, "tend-test", "hi")
-		if got := h.sh("apt-mark showauto tend-test"); got != "tend-test\n" {
-			t.Fatalf("showauto: %q", got)
+		if dpkgInstalled(h, "tend-test") {
+			t.Fatalf("tend-test not removed: %s", dpkgStatus(h, "tend-test"))
 		}
+
+		h.apply(h.graph(cfg("true")))
+		h.sh(aptWait + "w apt-get install -y -q tend-test")
+		h.apply(h.graph(cfg("false")))
+		h.undecided(h.graph(""), "apt_package.t")
+		wantStatus(t, h, "tend-test", "ii")
 	})
 }
 
 // TestAptPackageRemovalKeepsManagedDependent removes the resource of a
 // package that another resource's package depends on: apt-get remove would
-// take that one along, so tend keeps the package, saying why.
+// take that one along, so tend keeps the package, saying why, without the
+// hold it had for its resource.
 func TestAptPackageRemovalKeepsManagedDependent(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		h.debRepo()
 		h.apply(h.graph(`
 apt_package "base" {
   name = "tend-test"
+  hold = true
 }
 apt_package "needy" {
   name       = "tend-test-needy"
   depends_on = [apt_package.base]
 }`))
+		wantStatus(t, h, "tend-test", "hi")
 		wantStatus(t, h, "tend-test-needy", "ii")
 		g := h.graph(`
 apt_package "needy" {
@@ -569,10 +571,144 @@ apt_package "needy" {
 	})
 }
 
+// TestAptPackageRemovalOfHeldGroup removes held packages that need each
+// other, the needed one first: records go in the reverse order of their
+// creation, and the needy one, made first, brought the other in. apt takes no
+// held package along, so that one goes last.
+func TestAptPackageRemovalOfHeldGroup(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo()
+		cfg := func(needy string) string {
+			return `
+apt_package "group" {
+  for_each = [` + needy + `"tend-test"]
+  name     = each.value
+  hold     = true
+}`
+		}
+		h.apply(h.graph(cfg(`"tend-test-needy", `)))
+		wantStatus(t, h, "tend-test", "hi")
+		wantStatus(t, h, "tend-test-needy", "hi")
+		if got := summary(h.apply(h.graph(""))); got != `apt_package.group["tend-test"]:delete apt_package.group["tend-test-needy"]:delete` {
+			t.Fatalf("got %s", got)
+		}
+		if dpkgInstalled(h, "tend-test") || dpkgInstalled(h, "tend-test-needy") {
+			t.Fatalf("not removed: tend-test %q, tend-test-needy %q", dpkgStatus(h, "tend-test"), dpkgStatus(h, "tend-test-needy"))
+		}
+
+		// A person's hold on the needy one keeps both.
+		h.apply(h.graph(cfg("")))
+		h.sh(aptWait + "w apt-get install -y -q tend-test-needy >/dev/null && w apt-mark hold tend-test-needy")
+		h.apply(h.graph(""))
+		wantStatus(t, h, "tend-test", "ii")
+		wantStatus(t, h, "tend-test-needy", "hi")
+
+		// absent says who needs it, held or not.
+		g := h.graph("apt_package \"t\" {\n  name   = \"tend-test\"\n  absent = true\n}")
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), "tend-test is needed by tend-test-needy: remove those too, or drop absent") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+// TestAptPackageRemovalKeepsForgottenDependent removes the resources of a
+// package and of a held one that depends on it, which is forgotten: it stays,
+// so the package it needs does too.
+func TestAptPackageRemovalKeepsForgottenDependent(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo()
+		h.apply(h.graph(`
+apt_package "base" {
+  name = "tend-test"
+}
+apt_package "needy" {
+  name       = "tend-test-needy"
+  hold       = true
+  depends_on = [apt_package.base]
+}`))
+		p := h.apply(h.graph(removed("apt_package.needy", "forget")))
+		if got := summary(p); got != "apt_package.needy:forget apt_package.base:delete" {
+			t.Fatalf("got %s", got)
+		}
+		wantStatus(t, h, "tend-test", "ii")
+		wantStatus(t, h, "tend-test-needy", "hi")
+	})
+}
+
+// TestAptPackageRemovalFailsHalfway makes a package's removal script fail
+// after its files are gone, which leaves it half installed: neither the
+// removal nor absent takes that for done, and the next apply finishes it.
+func TestAptPackageRemovalFailsHalfway(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		const dir = "/var/tmp/tend-test-half"
+		h.fixture(`set -e; mkdir -p `+dir+`/p/DEBIAN
+printf 'Package: tend-test-half\nVersion: 1.0\nArchitecture: all\nMaintainer: tend\nDescription: test\n' > `+dir+`/p/DEBIAN/control
+printf '#!/bin/sh\n[ -e `+dir+`/fail ] && exit 1\nexit 0\n' > `+dir+`/p/DEBIAN/postrm
+chmod 755 `+dir+`/p/DEBIAN/postrm
+dpkg-deb -b `+dir+`/p `+dir+`/tend-test-half_1.0.deb >/dev/null`,
+			"rm -f "+dir+"/fail; "+aptWait+"w apt-mark unhold tend-test-half >/dev/null; w dpkg --purge tend-test-half >/dev/null; rm -rf "+dir)
+		fails := func(src string) {
+			t.Helper()
+			h.sh("touch " + dir + "/fail")
+			for range 2 {
+				g := h.graph(src)
+				if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), "Sub-process /usr/bin/dpkg returned an error code") {
+					t.Fatalf("status %q, err = %v", dpkgStatus(h, "tend-test-half"), err)
+				}
+			}
+			h.sh("rm " + dir + "/fail")
+			h.apply(h.graph(src))
+			if s := dpkgStatus(h, "tend-test-half"); s != "" && s != "rc" {
+				t.Fatalf("status %q", s)
+			}
+		}
+		h.apply(h.graph(`
+apt_package "half" {
+  name = "tend-test-half"
+  deb  = "` + dir + `/tend-test-half_1.0.deb"
+  hold = true
+}`))
+		fails("")
+		h.sh(aptWait + "w dpkg -i " + dir + "/tend-test-half_1.0.deb")
+		fails("apt_package \"half\" {\n  name   = \"tend-test-half\"\n  absent = true\n}")
+	})
+}
+
+// TestAptPackageReplaced changes the name of a resource to that of the
+// package its old one brought in: on_remove says whether the old one goes.
+func TestAptPackageReplaced(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo()
+		for _, onRemove := range []string{"delete", "forget"} {
+			cfg := func(name string) string {
+				return `
+apt_package "t" {
+  name = "` + name + `"
+  lifecycle {
+    on_remove = "` + onRemove + `"
+  }
+}`
+			}
+			h.apply(h.graph(cfg("tend-test-needy")))
+			if got := summary(h.apply(h.graph(cfg("tend-test")))); got != "apt_package.t:replace(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+			wantStatus(t, h, "tend-test", "ii")
+			if got := dpkgInstalled(h, "tend-test-needy"); got != (onRemove == "forget") {
+				t.Fatalf("on_remove %s: tend-test-needy %q", onRemove, dpkgStatus(h, "tend-test-needy"))
+			}
+			h.apply(h.graph(""))
+			if got := dpkgInstalled(h, "tend-test"); got != (onRemove == "forget") {
+				t.Fatalf("on_remove %s: tend-test %q", onRemove, dpkgStatus(h, "tend-test"))
+			}
+		}
+	})
+}
+
 // TestAptPackageHostArchitectureQualifier names the Architecture: all
 // tend-test with the host's architecture, as "tend-test:amd64", which apt
 // takes for it and dpkg-query matches only as "tend-test:all". tend reads it
-// as installed: it adopts and holds it, keeps it absent, and restores it.
+// as installed: it adopts, holds and uninstalls it, and keeps it absent.
 func TestAptPackageHostArchitectureQualifier(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		h.debRepo()
@@ -588,17 +724,18 @@ apt_package "t" {
 			t.Fatalf("got %s", got)
 		}
 		wantStatus(t, h, "tend-test", "hi")
-		h.apply(h.graph(""))
-		wantStatus(t, h, "tend-test", "ii")
+		h.apply(h.graph(removed("apt_package.t", "delete")))
+		if dpkgInstalled(h, "tend-test") {
+			t.Fatalf("tend-test not removed: %s", dpkgStatus(h, "tend-test"))
+		}
 
-		if got := summary(h.apply(h.graph(cfg("absent = true")))); got != "apt_package.t:create(adopt)" {
+		h.sh(aptWait + "w apt-get install -y -q tend-test")
+		if got := summary(h.apply(h.graph(cfg("absent = true")))); got != "apt_package.t:create" {
 			t.Fatalf("got %s", got)
 		}
 		if dpkgInstalled(h, "tend-test") {
 			t.Fatalf("tend-test not removed: %s", dpkgStatus(h, "tend-test"))
 		}
-		h.apply(h.graph(""))
-		wantStatus(t, h, "tend-test", "ii")
 	})
 }
 
@@ -689,29 +826,6 @@ apt_package "t" {
 	})
 }
 
-// TestAptPackageAbsentRestoreOverHold removes tend-test with absent, then
-// holds it by hand, as one does to keep a package out. Removing the
-// resource installs it again, lifting that hold, as tend lifts a hold to
-// install a package it creates: as it was before tend, not held.
-func TestAptPackageAbsentRestoreOverHold(t *testing.T) {
-	onHosts(t, debianHosts, func(t *testing.T, h *host) {
-		h.debRepo()
-		h.fixture(aptWait+"w apt-get install -y -q tend-test >/dev/null", "")
-		h.apply(h.graph(`
-apt_package "t" {
-  name   = "tend-test"
-  absent = true
-}`))
-		if dpkgInstalled(h, "tend-test") {
-			t.Fatalf("tend-test not removed: %s", dpkgStatus(h, "tend-test"))
-		}
-		h.sh(aptWait + "w apt-mark hold tend-test")
-		wantStatus(t, h, "tend-test", "hn")
-		h.apply(h.graph(""))
-		wantStatus(t, h, "tend-test", "ii")
-	})
-}
-
 // TestAptPackageRemovalTakesAbsentDependent removes the resource of a
 // package tend installed, while the only resource naming a package that
 // depends on it keeps that one absent: the dependent is no reason to keep
@@ -730,7 +844,7 @@ apt_package "needy" {
   absent = true
 }`)
 		p := h.plan(g)
-		if got := summary(p); got != "apt_package.base:delete apt_package.needy:create(adopt)" {
+		if got := summary(p); got != "apt_package.base:delete apt_package.needy:create" {
 			t.Fatalf("got %s", got)
 		}
 		var logs []string
@@ -750,11 +864,10 @@ apt_package "needy" {
 	})
 }
 
-// TestAptPackageAbsentForeignArchitectureRestore keeps absent a Multi-Arch:
-// same package offered for the host's architecture and i386, but installed
-// for i386 only. Removing the resource installs again what absent removed,
-// the i386 one, and not the host's, which was never installed.
-func TestAptPackageAbsentForeignArchitectureRestore(t *testing.T) {
+// TestAptPackageAbsentForeignArchitecture keeps absent a Multi-Arch: same
+// package offered for the host's architecture and i386, but installed, and
+// held, for i386 only.
+func TestAptPackageAbsentForeignArchitecture(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		if a := dpkgArch(h); a != "amd64" {
 			t.Skipf("host is %s", a)
@@ -783,11 +896,6 @@ apt_package "ma" {
 }`))
 		if dpkgInstalled(h, "tend-test-ma:i386") {
 			t.Fatalf("tend-test-ma:i386 not removed: %s", dpkgStatus(h, "tend-test-ma:i386"))
-		}
-		h.apply(h.graph(""))
-		wantStatus(t, h, "tend-test-ma:i386", "hi")
-		if dpkgInstalled(h, "tend-test-ma:amd64") {
-			t.Fatalf("tend-test-ma:amd64 installed: %s", dpkgStatus(h, "tend-test-ma:amd64"))
 		}
 	})
 }

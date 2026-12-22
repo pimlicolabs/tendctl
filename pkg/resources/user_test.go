@@ -2,16 +2,12 @@ package resources
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/facts"
-	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 // Ansible's test hashes: SHA-512 with rounds, and yescrypt.
@@ -203,28 +199,6 @@ func TestParseGroupFile(t *testing.T) {
 	}
 }
 
-// An adopted account's text comes back from state byte for byte, also
-// when it is not UTF-8, as a Latin-1 comment.
-func TestUserDataKeepsBytes(t *testing.T) {
-	for _, a := range []userAccount{
-		{UID: 4811, Comment: "Orig", Home: "/home/old", Shell: "/bin/sh", Groups: []string{"bin", "tend-u-ga"}},
-		{UID: 4811, Comment: "J\xf6hn", Home: "/home/j\xf6hn", Shell: "/bin/\xfe", Groups: []string{"caf\xe9"}},
-		{},
-	} {
-		raw, err := json.Marshal(userData{Original: &a, PasswordBackup: "/b"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var d userData
-		if err := json.Unmarshal(raw, &d); err != nil {
-			t.Fatal(err)
-		}
-		if d.Original == nil || !reflect.DeepEqual(*d.Original, a) || d.PasswordBackup != "/b" {
-			t.Errorf("%#v: came back as %#v from %s", a, d.Original, raw)
-		}
-	}
-}
-
 func TestManagedUser(t *testing.T) {
 	a := userAccount{UID: 1001, Comment: "Full", Home: "/home/app", Shell: "/bin/bash", Groups: []string{"bin"}}
 	uid, comment := 1, ""
@@ -269,7 +243,7 @@ func TestUseraddArgs(t *testing.T) {
 	}
 }
 
-func TestConvergeArgs(t *testing.T) {
+func TestUsermodArgs(t *testing.T) {
 	uid, comment, empty := 4802, "New", ""
 	have := userAccount{UID: 4801, Comment: "Old", Home: "/home/app", Shell: "/bin/bash", Groups: []string{"bin"}}
 	for _, tc := range []struct {
@@ -283,60 +257,19 @@ func TestConvergeArgs(t *testing.T) {
 		{UserSpec{Name: "app", Comment: &empty, Groups: []string{}}, "--comment||--groups|"},
 		{UserSpec{Name: "app", Shell: "/bin/sh"}, "--shell|/bin/sh"},
 	} {
-		if got := strings.Join(usermodArgs(&tc.s, tc.s.account(), have), "|"); got != tc.want {
+		if got := strings.Join(usermodArgs(&tc.s, managedUser(&tc.s, have, "")), "|"); got != tc.want {
 			t.Errorf("%+v: %q, want %q", tc.s, got, tc.want)
 		}
 	}
-	// Update gets the observation: what the spec does not manage is zero
-	// there, and left alone.
-	o := managedUser(&UserSpec{Name: "app", Shell: "/bin/sh"}, have, "")
-	if got := usermodArgs(&UserSpec{Name: "app", Shell: "/bin/sh"}, (&UserSpec{Name: "app", Shell: "/bin/sh"}).account(), o.account()); !slices.Equal(got, []string{"--shell", "/bin/sh"}) {
-		t.Errorf("from the observation: %q", got)
-	}
-}
-
-func TestRestoreArgs(t *testing.T) {
-	uid, comment := 1, ""
-	orig := userAccount{UID: 4811, Comment: "Orig", Home: "/home/old", Shell: "/bin/bash", Groups: []string{"gone", "tend-u-ga"}}
-	now := userAccount{UID: 4812, Comment: "New", Home: "/home/old", Shell: "/bin/sh", Groups: []string{"tend-u-gb"}}
-	have := []groupEntry{{Name: "tend-u-ga"}, {Name: "tend-u-gb", Members: []string{"tend-u-old"}}}
-	for _, tc := range []struct {
-		s    UserSpec
-		want string
-	}{
-		// Only what the last applied spec managed is restored.
-		{UserSpec{Name: "tend-u-old"}, ""},
-		{UserSpec{Name: "tend-u-old", Home: "/x"}, ""},
-		{UserSpec{Name: "tend-u-old", UID: &uid, Comment: &comment, Home: "/x", Shell: "/bin/sh", Groups: []string{}},
-			"--uid|4811|--comment|Orig|--shell|/bin/bash|--groups|tend-u-ga"},
-	} {
-		if got := strings.Join(restoreArgs(&tc.s, orig, now, have), "|"); got != tc.want {
-			t.Errorf("%+v: %q, want %q", tc.s, got, tc.want)
-		}
-	}
-	// Originally in no group, or only in groups that are gone: -G "".
-	if got := restoreArgs(&UserSpec{Name: "u", Groups: []string{}}, userAccount{Groups: []string{"gone"}}, now, have); !slices.Equal(got, []string{"--groups", ""}) {
-		t.Errorf("groups gone: %q", got)
-	}
-	// Equal now: nothing runs.
-	if got := restoreArgs(&UserSpec{Name: "u", Groups: []string{}}, userAccount{Groups: []string{"gone", "tend-u-gb"}}, now, have); got != nil {
-		t.Errorf("equal: %q", got)
+	// No groups and [] are equal.
+	if got := usermodArgs(&UserSpec{Name: "app", Groups: []string{}}, userObserved{}); got != nil {
+		t.Errorf("no groups: %q", got)
 	}
 }
 
 func TestSetPasswordKeepsHashOutOfArgs(t *testing.T) {
-	for _, cmd := range []resource.Command{passwordCommand("app", hashH1), restorePasswordCommand("app", hashH1)} {
-		if cmd.Name != "chpasswd" || !slices.Equal(cmd.Args, []string{"-e"}) || cmd.Stdin != "app:"+hashH1+"\n" {
-			t.Errorf("%+v", cmd)
-		}
-	}
-	// Fields chpasswd rejects are restored with usermod -p: lock markers and
-	// old hashes.
-	for _, f := range []string{"!!", "*LK*", "$1$abc$abcdefghijklmnopqrstuv"} {
-		cmd := restorePasswordCommand("app", f)
-		if cmd.Name != "usermod" || !slices.Equal(cmd.Args, []string{"-p", f, "app"}) || cmd.Stdin != "" {
-			t.Errorf("%q: %+v", f, cmd)
-		}
+	if cmd := passwordCommand("app", hashH1); cmd.Name != "chpasswd" || !slices.Equal(cmd.Args, []string{"-e"}) || cmd.Stdin != "app:"+hashH1+"\n" {
+		t.Errorf("%+v", cmd)
 	}
 }
 
@@ -376,83 +309,5 @@ func TestDesiredRejectsYescryptOnEL8(t *testing.T) {
 	}
 	if !regexp.MustCompile(`^sha256:[0-9a-f]{64}$`).MatchString(o.PasswordHash) || o.PasswordHash != passwordDigest(hashH1) {
 		t.Errorf("digest %q", o.PasswordHash)
-	}
-}
-
-func TestPasswordBackupPath(t *testing.T) {
-	c := &resource.Ctx{BackupDir: t.TempDir()}
-	p := backupPath(c, "user tend-u-old", "/etc/shadow")
-	if filepath.Dir(p) != c.BackupDir || !regexp.MustCompile(`^[0-9a-f]{16}-shadow$`).MatchString(filepath.Base(p)) {
-		t.Errorf("path %s", p)
-	}
-	if p != filepath.Join(c.BackupDir, sha256Hex([]byte("user tend-u-old"))[:16]+"-shadow") {
-		t.Errorf("path %s is not keyed by the user", p)
-	}
-	if backupPath(c, "user tend-u-new", "/etc/shadow") == p {
-		t.Error("two users share a backup")
-	}
-	// The entry goes there, 0600, replacing a stale backup.
-	entry := "tend-u-old:" + hashH1 + ":0:0:90:7:::"
-	for _, e := range []string{"stale and longer than the entry, stale and longer than the entry, stale", entry} {
-		got, err := writeBackup(c, "user tend-u-old", "/etc/shadow", e)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != p {
-			t.Errorf("backup at %s, want %s", got, p)
-		}
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fi, err := os.Stat(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(b) != entry || fi.Mode() != 0o600 {
-		t.Errorf("backup %q, mode %v", b, fi.Mode())
-	}
-	if f, err := readBackup(p, "/etc/shadow", 9); err != nil || f[1] != hashH1 || f[2] != "0" {
-		t.Errorf("read back %q, %v", f, err)
-	}
-	if _, err := readBackup(p, "/etc/gshadow", 4); err == nil || err.Error() != "backup "+p+" is not an /etc/gshadow entry" {
-		t.Errorf("wrong field count: %v", err)
-	}
-}
-
-// Restoring a password puts back the date of its last change too: writing
-// the field sets it to today.
-func TestPasswordRestoreCommands(t *testing.T) {
-	saved := strings.Split("app:"+hashH1+":0:0:90:7:::", ":")
-	show := func(cmds []resource.Command) string {
-		var out []string
-		for _, c := range cmds {
-			out = append(out, c.Name+" "+strings.Join(c.Args, " "))
-		}
-		return strings.Join(out, "; ")
-	}
-	for _, tc := range []struct {
-		saved, now string
-		want       string
-	}{
-		{"app:" + hashH1 + ":0:0:90:7:::", "app:" + hashH1 + ":0:0:90:7:::", ""},
-		{"app:" + hashH1 + ":0:0:90:7:::", "app:" + hashRounds + ":20807:0:90:7:::", "chpasswd -e; chage --lastday 0 app"},
-		{"app:" + hashH1 + ":19000:0:90:7:::", "app:" + hashH1 + ":20807:0:90:7:::", "chage --lastday 19000 app"},
-		// No date: ageing is off, and chage -d -1 empties the field.
-		{"app:" + hashH1 + "::0:90:7:::", "app:" + hashRounds + ":20807:0:90:7:::", "chpasswd -e; chage --lastday -1 app"},
-		{"app:!!:20000:0:99999:7:::", "app:" + hashH1 + ":20807:0:99999:7:::", "usermod -p !! app; chage --lastday 20000 app"},
-		// Other fields are not tend's.
-		{"app:" + hashH1 + ":0:0:90:7:::", "app:" + hashH1 + ":0:1:30:7:::", ""},
-	} {
-		if got := show(passwordRestoreCommands("app", strings.Split(tc.saved, ":"), strings.Split(tc.now, ":"))); got != tc.want {
-			t.Errorf("%s from %s: %q, want %q", tc.saved, tc.now, got, tc.want)
-		}
-	}
-	if got := show(passwordRestoreCommands("app", saved, nil)); got != "chpasswd -e; chage --lastday 0 app" {
-		t.Errorf("no entry: %q", got)
-	}
-	if cmds := passwordRestoreCommands("app", saved, strings.Split("app:x:1:0:90:7:::", ":")); cmds[0].Stdin != "app:"+hashH1+"\n" {
-		t.Errorf("the hash is not on stdin: %+v", cmds[0])
 	}
 }

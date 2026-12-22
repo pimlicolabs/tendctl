@@ -19,6 +19,10 @@ import (
 // and the apply.
 var ErrPlanChanged = errors.New("the host changed since the plan was made; run plan again")
 
+// ErrUndecided means the plan has problems only the config can settle, such
+// as what happens to an adopted resource it no longer has.
+var ErrUndecided = errors.New("the plan needs decisions")
+
 // Event reports apply progress.
 type Event struct {
 	// Kind is "start" or "done" for a change, or "log" for a message from a
@@ -45,9 +49,8 @@ func (e *Engine) emit(ev Event) {
 
 func (e *Engine) newCtx(ctx context.Context, current *string) *resource.Ctx {
 	return &resource.Ctx{
-		Context:   ctx,
-		BackupDir: e.Store.BackupDir(),
-		DataDir:   e.Store.DataDir(),
+		Context: ctx,
+		DataDir: e.Store.DataDir(),
 		Log: func(msg string) {
 			e.emit(Event{Kind: "log", Address: *current, Message: msg})
 		},
@@ -55,7 +58,7 @@ func (e *Engine) newCtx(ctx context.Context, current *string) *resource.Ctx {
 }
 
 // Plan refreshes every resource and returns what an apply would do. It
-// changes nothing.
+// changes nothing. A plan with Problems cannot be applied; see Plan.Err.
 func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (*Plan, error) {
 	unlock, err := e.Store.Lock()
 	if err != nil {
@@ -76,7 +79,8 @@ func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (*Plan, error) {
 
 // Apply plans again and executes the plan. When approved is not nil, the
 // new plan must match it, or Apply changes nothing and returns
-// ErrPlanChanged. What each resource changed in the state is committed
+// ErrPlanChanged; with Problems in the plan it changes nothing either, and
+// returns ErrUndecided. What each resource changed in the state is committed
 // after it, and Apply stops at the first error.
 func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Plan, error) {
 	unlock, err := e.Store.Lock()
@@ -93,6 +97,9 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	pl, err := e.plan(c, g, st)
 	if err != nil {
 		return nil, err
+	}
+	if err := pl.plan.Err(); err != nil {
+		return pl.plan, err
 	}
 	if approved != nil && !samePlan(pl.plan, approved) {
 		return pl.plan, fmt.Errorf("%w:\n  %s", ErrPlanChanged, strings.Join(planDifferences(approved, pl.plan), "\n  "))
@@ -126,9 +133,15 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		addr := it.res.Address()
 		current = addr
 		if rec := it.deleteFirst; rec != nil {
+			// The resource is made anew after this: it keeps nothing of
+			// what its old record deletes, which would then look adopted.
+			key := it.res.Type + " " + it.id
+			delete(c.Declared, key)
+			c.Replacement = it.spec
 			if err := remove(rec); err != nil {
 				return pl.plan, err
 			}
+			c.Declared[key], c.Replacement = it.spec, nil
 			current = addr
 		}
 		if it.change == nil {
@@ -141,10 +154,12 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		if err := e.applyItem(c, st, it, changed); err != nil {
 			return pl.plan, fmt.Errorf("%s: %w", addr, err)
 		}
+		it.there = true
 		e.emit(Event{Kind: "done", Address: addr, Action: it.change.Action})
 	}
 	// Every change is in the journal: the whole state is written once, and
-	// the journal emptied.
+	// the journal emptied. The items took over what `tend import` named.
+	st.Imports = nil
 	if err := e.Store.Save(st); err != nil {
 		return pl.plan, err
 	}
@@ -166,10 +181,19 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 
 // deleteRecord deletes (or forgets) a resource and removes its record.
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
-	action := pl.actions[recKey(rec)]
-	if action == Delete {
-		if err := e.Registry[rec.Type].Delete(c, rec); err != nil {
+	t := e.Registry[rec.Type]
+	if pl.actions[recKey(rec)] == Delete {
+		// A resource still to be made at its path, as when the config changes
+		// the type there, keeps nothing of it.
+		wanted := t.ClaimsPath && !c.Leaving[rec.ID] && !pl.holds(rec.ID)
+		if wanted {
+			c.Leaving[rec.ID] = true
+		}
+		if err := t.Delete(c, rec); err != nil {
 			return fmt.Errorf("delete %s: %w", rec.ID, err)
+		}
+		if wanted {
+			delete(c.Leaving, rec.ID)
 		}
 	}
 	if st.Resources[rec.Address] == rec {
@@ -177,16 +201,13 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	}
 	st.Deposed = slices.DeleteFunc(st.Deposed, func(r *state.Record) bool { return r == rec })
 	pl.deleted[rec] = true
-	if err := e.Store.Commit(st, rec.Address); err != nil {
-		return err
+	// Its path is no longer one that a removal still to come deletes: what
+	// an archive puts there next is the archive's.
+	if t != nil && t.ClaimsPath && c.Leaving[rec.ID] {
+		delete(c.Leaving, rec.ID)
+		delete(c.Managed, rec.ID)
 	}
-	// A forgotten resource's Delete, which would remove its backups, never
-	// runs: its undo data is dropped with the record, as Own drops it, and
-	// so are the backups it alone named (copies of originals, secrets too).
-	if action == Forget {
-		return removeUnusedBackups(e.Store.BackupDir(), st)
-	}
-	return nil
+	return e.Store.Commit(st, rec.Address)
 }
 
 // applyItem executes one desired resource's change and records the result.
@@ -195,35 +216,37 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 	t, ch := it.typ, it.change
 	old := st.Resources[addr]
 
+	if it.claim {
+		if err := t.Claim(c, it.spec, it.imp); err != nil {
+			return err
+		}
+	}
 	// A replaced record was deposed before anything ran (rehome): it is
 	// kept until its delete runs, even across a crash.
 	switch {
-	case it.recreate:
-		// Deleted by hand, or absent under a new spec, and created again:
-		// it keeps its original ownership, its place in the order of
-		// removal, and its undo data, which holds what was there before
-		// tend; the new Create sees only what tend or others left.
-		if _, _, err := t.Create(c, it.spec); err != nil {
-			return err
-		}
-		if err := e.record(c, st, it, old.Ownership, old.Data, nil, old.Serial); err != nil {
-			return err
-		}
-		changed[addr] = true
-		return nil
-	case ch.Action == Replace || ch.Action == Create:
-		data, _, err := t.Create(c, it.spec)
+	case it.recreate, ch.Action == Replace, ch.Action == Create:
+		data, existed, err := t.Create(c, it.spec)
 		if err != nil {
 			return err
 		}
 		// Ownership follows the plan: what existed when the plan was made
 		// is adopted, and what an earlier resource in this run brought
-		// into being, such as a unit a package installs, is owned.
-		own := state.Owned
-		if ch.Adopt {
+		// into being, such as a unit a package installs, is owned. When a
+		// record was deleted first, what was there after that is not
+		// tend's, such as the directory an archive was extracted into.
+		own := it.ownership
+		if it.deleteFirst != nil && existed && !it.setting && !t.NeedsImport() && it.imp == nil {
 			own = state.Adopted
 		}
-		if err := e.record(c, st, it, own, data, nil, st.Serial); err != nil {
+		if !existed {
+			own = state.Owned
+		}
+		// One created again keeps its place in the order of removal.
+		serial := st.Serial
+		if it.recreate {
+			serial = old.Serial
+		}
+		if err := e.record(c, st, it, own, data, nil, serial); err != nil {
 			return err
 		}
 		changed[addr] = true
@@ -232,17 +255,17 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 		if err := t.Update(c, it.spec, old.Data, it.settled); err != nil {
 			return err
 		}
-		if err := e.record(c, st, it, old.Ownership, old.Data, old.Observed, old.Serial); err != nil {
+		if err := e.record(c, st, it, it.ownership, old.Data, old.Observed, old.Serial); err != nil {
 			return err
 		}
 		changed[addr] = true
-	case ch.Action == Move || ch.Action == Trigger:
+	case ch.Action == Move || ch.Action == Trigger || ch.Action == Import:
 		if err := e.refreshRecord(st, it); err != nil {
 			return err
 		}
 	}
 
-	// Update, Move and Trigger: fire the trigger action if a trigger
+	// Update, Move, Import and Trigger: fire the trigger action if a trigger
 	// changed. Running it is a change that fires triggers in turn.
 	for _, src := range ch.TriggeredBy {
 		if changed[src] {
@@ -287,32 +310,41 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 }
 
 // refreshRecord takes a resource's new spec, dependencies and lifecycle
-// into its record, and its live state as observed by the plan: the host
-// matches the config, so a manual change that made it match is accepted.
-// Attributes whose manual changes are ignored keep their recorded value, or
-// its absence, unless the config changed them, so they stay ignored. A
-// record this changes is committed, as a changed resource's is: a
-// lifecycle such as prevent_destroy or on_remove = "forget" holds even when
-// a later resource fails.
+// into its record. A record this changes is committed, as a changed
+// resource's is: a lifecycle such as prevent_destroy or on_remove holds even
+// when a later resource fails.
 func (e *Engine) refreshRecord(st *state.State, it *item) error {
-	rec := st.Resources[it.res.Address()]
-	before, err := json.Marshal(rec)
-	if err != nil {
-		return fmt.Errorf("encode state: %w", err)
+	rec, changed, err := refreshed(it)
+	if err != nil || !changed {
+		return err
 	}
+	*it.rec = rec
+	return e.Store.Commit(st, rec.Address)
+}
+
+// refreshed is the record an item goes on with, as an apply that changes
+// nothing on the host leaves it, and whether that differs from the record as
+// it is: the new spec, dependencies and lifecycle, and the live state as
+// observed by the plan. The host matches the config, so a manual change that
+// made it match is accepted. Attributes whose manual changes are ignored
+// keep their recorded value, or its absence, unless the config changed them,
+// so they stay ignored.
+func refreshed(it *item) (state.Record, bool, error) {
+	rec := *it.rec
+	rec.Ownership = it.ownership
 	rec.Spec, rec.DependsOn, rec.Triggers, rec.Lifecycle = it.res.Spec, deps(it.res), it.res.Triggers, it.res.Lifecycle
-	observed := map[string]any{}
-	maps.Copy(observed, it.live)
-	keepIgnored(it.res.Lifecycle, observed, rec.Observed, it.desired)
-	rec.Observed = observed
+	rec.Observed = map[string]any{}
+	maps.Copy(rec.Observed, it.live)
+	keepIgnored(it.res.Lifecycle, rec.Observed, it.rec.Observed, it.desired)
+	before, err := json.Marshal(it.rec)
+	if err != nil {
+		return rec, false, fmt.Errorf("encode state: %w", err)
+	}
 	after, err := json.Marshal(rec)
 	if err != nil {
-		return fmt.Errorf("encode state: %w", err)
+		return rec, false, fmt.Errorf("encode state: %w", err)
 	}
-	if bytes.Equal(before, after) {
-		return nil
-	}
-	return e.Store.Commit(st, rec.Address)
+	return rec, !bytes.Equal(before, after), nil
 }
 
 // rehome gives every item the record it goes on with before anything runs,

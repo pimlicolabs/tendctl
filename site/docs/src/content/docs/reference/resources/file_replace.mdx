@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 Every match of a regular expression in a text file, replaced; the rest of the file is left alone, so packages and people can edit it too.
 
-Changing path, regexp or replacement puts the old text back first.
+A changed regexp or replacement works on the file as it is: text replaced before stays, unless the new regexp matches it.
 
-Removing it puts back the text it replaced when first applied, except text changed since, and keeps every other change to the file. One that rewrites text another `file_replace` wrote lists that one in `depends_on`, so removing both undoes the later edit first and puts the original back.
+Removing it leaves the text as it is.
 
 ## Example
 
@@ -35,7 +35,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `path`
 
-Absolute path of the file. A symlink is followed, and removal puts the text back in the file it led to when the replacement was first applied. The file must exist then: tend never creates it.
+Absolute path of the file. A symlink is followed. The file must exist when the replacement is applied: tend never creates it.
 
 </Attribute>
 

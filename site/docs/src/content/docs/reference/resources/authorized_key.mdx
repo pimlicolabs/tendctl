@@ -14,7 +14,7 @@ A public key in a user's `~/.ssh/authorized_keys`: one line with the key, its op
 
 Other lines with the same key are deleted; the rest of the file is left alone. The user's home directory must exist; `~/.ssh` (0700) and the file (0600) are created for the user when missing, and symbolic links are followed only inside the home. With `absent = true`, every line with the key is deleted instead.
 
-Removing it deletes the line, and the file and `~/.ssh` if tend created them and they are left empty, or puts back the lines that held the key before tend took it on.
+Removing it deletes the lines with the key, and the file and `~/.ssh` if tend created them and they are left empty; it fails rather than delete the last key that logs in root or the user tend connects as. With `absent = true`, removing it changes no line.
 
 ## Example
 
@@ -72,7 +72,7 @@ Key options, applied by sshd in order, each written as in `authorized_keys`, suc
 
 ### `absent`
 
-Make sure the key is in no line of the user's `authorized_keys`: tend deletes those lines, and again if they come back. Removing the resource puts them back, unless `lifecycle { on_remove = "forget" }`. Excludes options.
+Make sure the key is in no line of the user's `authorized_keys`: tend deletes those lines, and again if they come back. Excludes options.
 
 </Attribute>
 

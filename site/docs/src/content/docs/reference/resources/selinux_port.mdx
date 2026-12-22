@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 The SELinux type of a port or port range, such as `http_port_t` for 8080/tcp, so a confined service may use it (semanage port).
 
-Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first; a type that a package's policy module defines needs that package in `depends_on`. A port the policy defines is modified, not added.
+Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first; a type that a package's policy module defines needs that package in `depends_on`. The resource is the port's local record, which takes precedence over the policy's.
 
-Removing it deletes the record tend added, or restores the type the port had: a port the policy defines gets the policy's type back.
+Removing it deletes that record: a port the policy defines gets the policy's type back.
 
 ## Example
 

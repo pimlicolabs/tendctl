@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 	"unicode/utf8"
 
 	udiff "github.com/aymanbagabas/go-udiff"
@@ -176,9 +175,9 @@ func groupName(gid uint32) string {
 
 // lookupIDs resolves an owner and a group: names, or, for a uid or gid
 // without a name, its decimal number, as chown takes it and as statMeta
-// records it, so an original owned by an unnamed id can be put back, also
-// once the id has a name. Specs name owners and groups (checkMeta), so only
-// recorded originals come here as numbers.
+// records it, so what an unnamed id owns can be replaced and keep its owner.
+// Specs name owners and groups (checkMeta), so only what was read from the
+// host comes here as numbers.
 func lookupIDs(owner, group string) (uid, gid int, err error) {
 	u, err := user.Lookup(owner)
 	switch {
@@ -359,30 +358,6 @@ func primaryGID(uid uint32) int {
 		return -1
 	}
 	return gid
-}
-
-// treeIDs returns the uid and gid of root and of every entry under it, by
-// path, as walkTree visits them, for setTreeIDs to put back.
-func treeIDs(c *resource.Ctx, root string) (map[string][2]uint32, error) {
-	ids := map[string][2]uint32{}
-	err := walkTree(c, root, func(e treeEntry) error {
-		ids[e.path] = [2]uint32{e.stat.Uid, e.stat.Gid}
-		return nil
-	})
-	return ids, err
-}
-
-// setTreeIDs gives every entry of root's tree at a path ids holds the uid
-// and gid it holds for it, where they differ now. Other entries, such as
-// those made since treeIDs, are left as they are.
-func setTreeIDs(c *resource.Ctx, root string, ids map[string][2]uint32) error {
-	return walkTree(c, root, func(e treeEntry) error {
-		want, ok := ids[e.path]
-		if !ok || want == [2]uint32{e.stat.Uid, e.stat.Gid} {
-			return nil
-		}
-		return e.chown(int(want[0]), int(want[1]))
-	})
 }
 
 // treeEntry is an entry walkTree visits: its path, its lstat, and chown,
@@ -706,7 +681,7 @@ func dropEmptied(c *resource.Ctx, path string) (bool, error) {
 func removalRejected(path string, err error) error {
 	var rejected *exec.ExitError
 	if errors.As(err, &rejected) {
-		return fmt.Errorf("%w\nnothing was written: fix %s so that validate accepts what the removal writes, or set lifecycle { on_remove = \"forget\" }", err, path)
+		return fmt.Errorf("%w\nnothing was written: fix %s so that validate accepts what the removal writes, or forget it (on_remove = \"forget\")", err, path)
 	}
 	return err
 }
@@ -929,192 +904,6 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// backupPath is where a resource keeps an original: key says whose
-// original it is, path gives the name's readable end. Whole-path types pass
-// the path itself as key; types that edit part of a file pass
-// "<type> <ID>", so several resources on one file keep separate backups.
-func backupPath(c *resource.Ctx, key, path string) string {
-	return filepath.Join(c.BackupDir, sha256Hex([]byte(key))[:16]+"-"+filepath.Base(path))
-}
-
-// writeBackup writes content, an entry of file such as a user's line of
-// /etc/shadow, to backupPath(c, key, file), readable by root alone and
-// replacing a stale backup, and returns the backup's path.
-func writeBackup(c *resource.Ctx, key, file, content string) (string, error) {
-	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
-		return "", err
-	}
-	p := backupPath(c, key, file)
-	if err := removeTree(p); err != nil {
-		return "", err
-	}
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return "", err
-	}
-	_, err = f.WriteString(content)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		os.Remove(p)
-		return "", fmt.Errorf("back up the %s entry of %s: %w", file, key, err)
-	}
-	return p, nil
-}
-
-// removeBackup removes a backup writeBackup made; "" or one already gone
-// is no error.
-func removeBackup(path string) error {
-	if path == "" {
-		return nil
-	}
-	return removeFile(path)
-}
-
-// moveToBackup moves whatever is at path to backupPath(c, key, path).
-func moveToBackup(c *resource.Ctx, key, path string) (string, error) {
-	if err := refuseLockedEntry(path); err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
-		return "", err
-	}
-	dst := backupPath(c, key, path)
-	if err := removeTree(dst); err != nil {
-		return "", err
-	}
-	if err := move(path, dst); err != nil {
-		return "", fmt.Errorf("back up %s: %w", path, err)
-	}
-	return dst, nil
-}
-
-// copyToBackup copies what is at path to backupPath(c, key, path), as it
-// is: a regular file with its permissions, ownership, mtime, xattrs and
-// SELinux label, or a symlink, not the file it points to. A whole-file type
-// manages the path itself, so restoreBackup puts back a link it replaced.
-func copyToBackup(c *resource.Ctx, key, path string) (string, error) {
-	fi, err := os.Lstat(path)
-	if err != nil {
-		return "", fmt.Errorf("back up %s: %w", path, err)
-	}
-	if !fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
-		return "", fmt.Errorf("back up %s: not a regular file or a symlink", path)
-	}
-	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
-		return "", err
-	}
-	dst := backupPath(c, key, path)
-	if err := removeTree(dst); err != nil {
-		return "", err
-	}
-	if err := copyTree(path, dst); err != nil {
-		return "", fmt.Errorf("back up %s: %w", path, err)
-	}
-	return dst, nil
-}
-
-// restoreBackup moves a backup back to path, replacing what is there. A
-// backup that is gone was restored by an earlier run: nothing is done.
-func restoreBackup(backup, path string) error {
-	if fi, err := lstat(backup); err != nil || fi == nil {
-		return err
-	}
-	if err := removeTree(path); err != nil {
-		return err
-	}
-	return move(backup, path)
-}
-
-// move renames src to dst. When they are on different filesystems
-// (EXDEV) it copies src, a regular file, a symlink or a directory tree,
-// keeping each entry's owner, mode, mtime, xattrs and SELinux label, then
-// removes src. The copy is made beside dst and renamed onto it, so dst is
-// replaced as a rename replaces it, and a failed copy removes what it
-// copied and leaves src and dst as they were.
-func move(src, dst string) error {
-	err := os.Rename(src, dst)
-	if !errors.Is(err, syscall.EXDEV) {
-		return err
-	}
-	scratch, err := os.MkdirTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".tend-move-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(scratch)
-	tmp := filepath.Join(scratch, filepath.Base(dst))
-	if err := copyTree(src, tmp); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		return err
-	}
-	return removeTree(src)
-}
-
-// copyTree copies src to dst, which does not exist, entry by entry and
-// without following links: regular files, symlinks and directories, each
-// with its owner, mode, mtime and xattrs. Hard links become separate files.
-func copyTree(src, dst string) error {
-	fi, err := os.Lstat(src)
-	if err != nil {
-		return err
-	}
-	st := fi.Sys().(*syscall.Stat_t)
-	switch mode := fi.Mode(); {
-	case mode.IsRegular():
-		if err := copyFile(src, dst); err != nil {
-			return err
-		}
-		return os.Chtimes(dst, time.Time{}, fi.ModTime())
-	case mode&os.ModeSymlink != 0:
-		target, err := os.Readlink(src)
-		if err != nil {
-			return err
-		}
-		if err := os.Symlink(target, dst); err != nil {
-			return err
-		}
-		if err := os.Lchown(dst, int(st.Uid), int(st.Gid)); err != nil {
-			return err
-		}
-		if err := copyXattrs(src, dst); err != nil {
-			return err
-		}
-		return linkModTime(dst, fi.ModTime())
-	case mode.IsDir():
-		if err := os.Mkdir(dst, 0o700); err != nil {
-			return err
-		}
-		entries, err := os.ReadDir(src)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			if err := copyTree(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
-				return err
-			}
-		}
-		if err := os.Lchown(dst, int(st.Uid), int(st.Gid)); err != nil {
-			return err
-		}
-		if err := os.Chmod(dst, mode&permBits); err != nil {
-			return err
-		}
-		if err := copyXattrs(src, dst); err != nil {
-			return err
-		}
-		// Last: adding entries moved them.
-		return os.Chtimes(dst, time.Time{}, fi.ModTime())
-	default:
-		return fmt.Errorf("%s: cannot copy a %s across filesystems", src, fileKind(mode))
-	}
-}
-
 // fileKind names a file type that is neither a regular file, a directory
 // nor a symlink.
 func fileKind(m os.FileMode) string {
@@ -1129,49 +918,6 @@ func fileKind(m os.FileMode) string {
 	return "special file"
 }
 
-// copyFile copies a regular file with its content, owner and mode, then
-// everything else keepInode keeps (xattrs, so ACLs, the SELinux label and
-// file capabilities; the inode flags but the lock bits). dst is created or
-// truncated.
-func copyFile(src, dst string) error {
-	if err := refuseLockedEntry(dst); err != nil {
-		return err
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	fi, err := in.Stat()
-	if err != nil {
-		return err
-	}
-	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", src)
-	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	if _, err := io.Copy(out, in); err != nil {
-		return err
-	}
-	st := fi.Sys().(*syscall.Stat_t)
-	if err := out.Chown(int(st.Uid), int(st.Gid)); err != nil {
-		return err
-	}
-	if err := out.Chmod(fi.Mode() & permBits); err != nil {
-		return err
-	}
-	// Last, so a copy of a program keeps its file capabilities, which
-	// writing and chown drop.
-	if err := keepInode(out, src, 0); err != nil {
-		return err
-	}
-	return out.Close()
-}
-
 // lstat returns the file info, or nil when nothing exists at path,
 // including when something on the way is not a directory (ENOTDIR): a path
 // under a file that becomes a directory in the same apply does not exist
@@ -1182,6 +928,21 @@ func lstat(path string) (os.FileInfo, error) {
 		return nil, nil
 	}
 	return fi, err
+}
+
+// isStill reports whether what is at path is of the kind a resource has
+// there, named what, so its removal may delete it. Something else that took
+// its place is not the resource's: it stays.
+func isStill(c *resource.Ctx, path, what string, is func(fs.FileMode) bool) (bool, error) {
+	fi, err := lstat(path)
+	if err != nil || fi == nil {
+		return false, err
+	}
+	if !is(fi.Mode()) {
+		c.Logf("keeping %s: it is no longer a %s", path, what)
+		return false, nil
+	}
+	return true, nil
 }
 
 // keepInode gives tmp what the file it replaces has besides content, owner
@@ -1384,12 +1145,32 @@ func removeFile(path string) error {
 	return nil
 }
 
-// removeTree is os.RemoveAll after refuseLockedEntry. An entry inside that
-// was locked by hand fails it with lockedError of that entry, or of the
-// directory that holds it: tend lifts no lock it did not set. Entries
-// removed before it stay removed.
+// refuseMounted fails when a file system is mounted at path or under it:
+// removing the tree would delete what that holds, and still fail at the
+// mount point.
+func refuseMounted(path string) error {
+	content, err := os.ReadFile(mountinfoPath)
+	if err != nil {
+		return err
+	}
+	at := kernelPath(path)
+	for _, m := range parseMountinfo(content) {
+		if m.Point == at || strings.HasPrefix(m.Point, at+"/") {
+			return fmt.Errorf("tend does not delete %s while %s is mounted at %s: unmount it first", path, m.Source, m.Point)
+		}
+	}
+	return nil
+}
+
+// removeTree is os.RemoveAll after refuseLockedEntry and refuseMounted. An
+// entry inside that was locked by hand fails it with lockedError of that
+// entry, or of the directory that holds it: tend lifts no lock it did not
+// set. Entries removed before it stay removed.
 func removeTree(path string) error {
 	if err := refuseLockedEntry(path); err != nil {
+		return err
+	}
+	if err := refuseMounted(path); err != nil {
 		return err
 	}
 	err := os.RemoveAll(path)

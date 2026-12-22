@@ -64,25 +64,6 @@ func TestEditFileKeepsACLsUnderADefaultACL(t *testing.T) {
 			t.Fatalf("%s: mode %o, %v", path, st.Mode, err)
 		}
 	}
-
-	// A directory copied into one with a default ACL ends with the ACLs
-	// of the original: none.
-	src := filepath.Join(t.TempDir(), "tree")
-	if err := os.Mkdir(src, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	write(t, filepath.Join(src, "f"), "x", 0o640)
-	dst := filepath.Join(dir, "tree")
-	if err := copyTree(src, dst); err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []string{dst, filepath.Join(dst, "f")} {
-		for _, name := range []string{"system.posix_acl_access", "system.posix_acl_default"} {
-			if got, err := getXattr(p, name); err != nil || got != "" {
-				t.Fatalf("%s: %s %q, %v", p, name, got, err)
-			}
-		}
-	}
 }
 
 // labelAs makes copyLinkLabel copy the attribute name for one test: unit

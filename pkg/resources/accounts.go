@@ -3,6 +3,7 @@ package resources
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -33,6 +34,15 @@ func checkAccountName(attr, name string) error {
 		return fmt.Errorf("%s %q must be a user or group name: letters, digits, \".\", \"_\" and \"-\", not starting with \"-\", not a number such as 123, 0x1f or 0o17, at most 32 characters", attr, name)
 	}
 	return nil
+}
+
+// loginUser is the user tend connects as, or who ran sudo for a local run:
+// root, or a user who became root through sudo.
+func loginUser() string {
+	if name := os.Getenv("SUDO_USER"); name != "" {
+		return name
+	}
+	return "root"
 }
 
 // getentEntry looks key up in an NSS database through getent; db is

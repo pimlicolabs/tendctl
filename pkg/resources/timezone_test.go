@@ -2,7 +2,6 @@ package resources
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -295,7 +294,7 @@ func TestTimezoneDesired(t *testing.T) {
 			tzWrite(t, etcTimezone, tc.etc)
 		}
 		got, err := timezoneImpl{}.Desired(nil, &TimezoneSpec{Zone: tc.zone})
-		if err != nil || !sameTimezone(got, tc.want) {
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: %+v (%s), %v; want %+v", tc.zone, got, tzShow(got.EtcTimezone), err, tc.want)
 		}
 	}
@@ -318,38 +317,18 @@ func TestCheckZoneFile(t *testing.T) {
 
 // tzCreate creates the resource as the engine does: Read, then Create with
 // what it found.
-func tzCreate(t *testing.T, c *resource.Ctx, zone string) (timezoneData, error) {
+func tzCreate(t *testing.T, c *resource.Ctx, zone string) error {
 	t.Helper()
-	s := &TimezoneSpec{Zone: zone}
-	o, ok, err := timezoneImpl{}.Read(c, s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var existing *timezoneObserved
-	if ok {
-		existing = &o
-	}
-	return timezoneImpl{}.Create(c, s, existing)
+	_, _, err := Timezone.Create(c, &TimezoneSpec{Zone: zone})
+	return err
 }
 
-// tzStored is d as Delete gets it from state: through JSON, as the engine
-// keeps it.
-func tzStored(t *testing.T, d timezoneData) timezoneData {
+// tzUpdate updates the resource as the engine does.
+func tzUpdate(t *testing.T, c *resource.Ctx, zone string) {
 	t.Helper()
-	raw, err := json.Marshal(d)
-	if err != nil {
+	if err := Timezone.Update(c, &TimezoneSpec{Zone: zone}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	var out timezoneData
-	if err := json.Unmarshal(raw, &out); err != nil {
-		t.Fatal(err)
-	}
-	return out
-}
-
-// tzFile is an /etc/timezone found as a regular file with content.
-func tzFile(content string) *etcTimezoneEntry {
-	return &etcTimezoneEntry{Content: []byte(content)}
 }
 
 // tzConverged fails the test unless Read gives Desired.
@@ -361,40 +340,22 @@ func tzConverged(t *testing.T, c *resource.Ctx, zone string) {
 		t.Fatalf("read: %v, %v", ok, err)
 	}
 	want, err := timezoneImpl{}.Desired(c, s)
-	if err != nil || !sameTimezone(o, want) {
+	if err != nil || !reflect.DeepEqual(o, want) {
 		t.Fatalf("read %+v (%s), desired %+v (%s), %v", o, tzShow(o.EtcTimezone), want, tzShow(want.EtcTimezone), err)
 	}
 }
 
-func tzCtx(dir string) *resource.Ctx {
-	return &resource.Ctx{Context: context.Background(), BackupDir: dir + "/backups"}
-}
+func tzCtx() *resource.Ctx { return &resource.Ctx{Context: context.Background()} }
 
-func tzBackups(t *testing.T, dir string) []string {
-	t.Helper()
-	entries, err := os.ReadDir(dir + "/backups")
-	if err != nil && !os.IsNotExist(err) {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	return names
-}
-
-func TestTimezoneAdoptsALink(t *testing.T) {
-	dir := tzAt(t)
-	c := tzCtx(dir)
+// The link and /etc/timezone are set, and set again; removal leaves both.
+func TestTimezoneLifecycle(t *testing.T) {
+	tzAt(t)
+	c := tzCtx()
 	tzLink(t, "../zoneinfo/UTC")
 	tzWrite(t, etcTimezone, "Etc/UTC\n")
 
-	d, err := tzCreate(t, c, "Europe/Amsterdam")
-	if err != nil {
+	if err := tzCreate(t, c, "Europe/Amsterdam"); err != nil {
 		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(d, timezoneData{Link: []byte("../zoneinfo/UTC"), EtcTimezone: tzFile("Etc/UTC\n")}) {
-		t.Fatalf("data %+v", d)
 	}
 	if got := tzReadlink(t); got != zoneinfoDir+"/Europe/Amsterdam" {
 		t.Fatalf("link %q", got)
@@ -403,37 +364,26 @@ func TestTimezoneAdoptsALink(t *testing.T) {
 		t.Fatalf("/etc/timezone %q", got)
 	}
 	tzConverged(t, c, "Europe/Amsterdam")
+	tzUpdate(t, c, "Asia/Tokyo")
+	tzConverged(t, c, "Asia/Tokyo")
 
-	// An update, then the removal: both files as they were.
-	s := &TimezoneSpec{Zone: "Asia/Tokyo"}
-	cur, _, _ := timezoneImpl{}.Read(c, s)
-	if err := (timezoneImpl{}).Update(c, s, cur, d); err != nil {
+	if !Timezone.IsSetting(c, &TimezoneSpec{Zone: "Asia/Tokyo"}) {
+		t.Error("not a setting")
+	}
+	if err := Timezone.Delete(c, &state.Record{Spec: []byte(`{"zone":"Asia/Tokyo"}`), Data: []byte("{}")}); err != nil {
 		t.Fatal(err)
 	}
 	tzConverged(t, c, "Asia/Tokyo")
-	for range 2 { // a second Delete changes nothing
-		if err := (timezoneImpl{}).Delete(c, s, state.Adopted, d); err != nil {
-			t.Fatal(err)
-		}
-		if got := tzReadlink(t); got != "../zoneinfo/UTC" {
-			t.Fatalf("link not restored: %q", got)
-		}
-		if got := tzContent(t, etcTimezone); got != "Etc/UTC\n" {
-			t.Fatalf("/etc/timezone not restored: %q", got)
-		}
-	}
 }
 
 // An alias that resolves to the zone tend would write is the zone: nothing
-// is written, yet removal still knows the link text to restore.
-func TestTimezoneAdoptsTheSameZone(t *testing.T) {
-	dir := tzAt(t)
-	c := tzCtx(dir)
+// is written.
+func TestTimezoneSameZone(t *testing.T) {
+	tzAt(t)
+	c := tzCtx()
 	tzLink(t, zoneinfoDir+"/UTC")
 	tzWrite(t, etcTimezone, "UTC\n")
-
-	d, err := tzCreate(t, c, "Etc/UTC")
-	if err != nil {
+	if err := tzCreate(t, c, "Etc/UTC"); err != nil {
 		t.Fatal(err)
 	}
 	if got := tzReadlink(t); got != zoneinfoDir+"/UTC" {
@@ -442,36 +392,17 @@ func TestTimezoneAdoptsTheSameZone(t *testing.T) {
 	if got := tzContent(t, etcTimezone); got != "UTC\n" {
 		t.Fatalf("/etc/timezone rewritten: %q", got)
 	}
-	if string(d.Link) != zoneinfoDir+"/UTC" {
-		t.Fatalf("link text not recorded: %+v", d)
-	}
 	tzConverged(t, c, "UTC")
-
-	// Changed by hand after, removal puts the original back.
-	tzLink(t, zoneinfoDir+"/Asia/Tokyo")
-	if err := (timezoneImpl{}).Delete(c, &TimezoneSpec{Zone: "Etc/UTC"}, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	if got := tzReadlink(t); got != zoneinfoDir+"/UTC" {
-		t.Fatalf("link not restored: %q", got)
-	}
 }
 
-func TestTimezoneAdoptsACopiedFile(t *testing.T) {
-	dir := tzAt(t)
-	c := tzCtx(dir)
-	copied := tzContent(t, zoneinfoDir+"/Asia/Tokyo")
-	tzWrite(t, etcLocaltime, copied)
-	if err := os.Chmod(etcLocaltime, 0o600); err != nil {
+// A copied zone file is replaced by the link, and /etc/timezone is never
+// created.
+func TestTimezoneReplacesACopiedFile(t *testing.T) {
+	tzAt(t)
+	c := tzCtx()
+	tzWrite(t, etcLocaltime, tzContent(t, zoneinfoDir+"/Asia/Tokyo"))
+	if err := tzCreate(t, c, "Europe/Belgrade"); err != nil {
 		t.Fatal(err)
-	}
-
-	d, err := tzCreate(t, c, "Europe/Belgrade")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d.Link != nil || d.Backup == "" || d.EtcTimezone != nil {
-		t.Fatalf("data %+v", d)
 	}
 	if got := tzReadlink(t); got != zoneinfoDir+"/Europe/Belgrade" {
 		t.Fatalf("link %q", got)
@@ -480,53 +411,24 @@ func TestTimezoneAdoptsACopiedFile(t *testing.T) {
 		t.Fatalf("/etc/timezone created: %v", err)
 	}
 	tzConverged(t, c, "Europe/Belgrade")
-
-	for range 2 {
-		if err := (timezoneImpl{}).Delete(c, &TimezoneSpec{Zone: "Europe/Belgrade"}, state.Adopted, d); err != nil {
-			t.Fatal(err)
-		}
-		fi, err := os.Lstat(etcLocaltime)
-		if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
-			t.Fatalf("not restored: %v, %v", fi, err)
-		}
-		if got := tzContent(t, etcLocaltime); got != copied {
-			t.Fatalf("content %q", got)
-		}
-		if got := tzBackups(t, dir); len(got) != 0 {
-			t.Fatalf("backups left: %q", got)
-		}
-	}
 }
 
-func TestTimezoneCreatesAndRemoves(t *testing.T) {
-	dir := tzAt(t)
-	c := tzCtx(dir)
-
-	d, err := tzCreate(t, c, "UTC")
-	if err != nil {
+func TestTimezoneCreates(t *testing.T) {
+	tzAt(t)
+	c := tzCtx()
+	if err := tzCreate(t, c, "UTC"); err != nil {
 		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(d, timezoneData{}) {
-		t.Fatalf("data %+v", d)
 	}
 	if got := tzReadlink(t); got != zoneinfoDir+"/Etc/UTC" {
 		t.Fatalf("link %q: the alias's target is written", got)
 	}
 	tzConverged(t, c, "UTC")
-	for range 2 {
-		if err := (timezoneImpl{}).Delete(c, &TimezoneSpec{Zone: "UTC"}, state.Owned, d); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Lstat(etcLocaltime); !os.IsNotExist(err) {
-			t.Fatalf("not removed: %v", err)
-		}
-	}
 }
 
 func TestTimezoneUpdate(t *testing.T) {
-	dir := tzAt(t)
-	c := tzCtx(dir)
-	s := &TimezoneSpec{Zone: "Europe/Amsterdam"}
+	tzAt(t)
+	c := tzCtx()
+	const zone = "Europe/Amsterdam"
 	tzLink(t, zoneinfoDir+"/Europe/Amsterdam")
 	tzWrite(t, etcTimezone, "Etc/UTC\n")
 	fi, err := os.Lstat(etcLocaltime)
@@ -535,10 +437,7 @@ func TestTimezoneUpdate(t *testing.T) {
 	}
 
 	// Only /etc/timezone differs: only it is written.
-	cur, _, _ := timezoneImpl{}.Read(c, s)
-	if err := (timezoneImpl{}).Update(c, s, cur, timezoneData{}); err != nil {
-		t.Fatal(err)
-	}
+	tzUpdate(t, c, zone)
 	if after, err := os.Lstat(etcLocaltime); err != nil || !os.SameFile(fi, after) {
 		t.Fatalf("link rewritten: %v", err)
 	}
@@ -552,23 +451,19 @@ func TestTimezoneUpdate(t *testing.T) {
 		func() { tzLink(t, "/nowhere") },
 	} {
 		change()
-		cur, _, _ := timezoneImpl{}.Read(c, s)
-		if err := (timezoneImpl{}).Update(c, s, cur, timezoneData{}); err != nil {
-			t.Fatal(err)
-		}
-		tzConverged(t, c, s.Zone)
+		tzUpdate(t, c, zone)
+		tzConverged(t, c, zone)
 	}
 }
 
 // A zone not installed fails before anything changes.
 func TestTimezoneNotInstalledChangesNothing(t *testing.T) {
-	dir := tzAt(t)
-	c := tzCtx(dir)
+	tzAt(t)
+	c := tzCtx()
 	tzWrite(t, etcLocaltime, "TZif2 copy\n")
 	tzWrite(t, etcTimezone, "Etc/UTC\n")
 	for _, zone := range []string{"Europe/Paris", "Etc/Bad"} {
-		_, err := tzCreate(t, c, zone)
-		if err == nil || !strings.Contains(err.Error(), "is not installed") {
+		if err := tzCreate(t, c, zone); err == nil || !strings.Contains(err.Error(), "is not installed") {
 			t.Fatalf("%s: %v", zone, err)
 		}
 		if got := tzContent(t, etcLocaltime); got != "TZif2 copy\n" {
@@ -577,112 +472,13 @@ func TestTimezoneNotInstalledChangesNothing(t *testing.T) {
 		if got := tzContent(t, etcTimezone); got != "Etc/UTC\n" {
 			t.Fatalf("%s: /etc/timezone %q", zone, got)
 		}
-		if got := tzBackups(t, dir); len(got) != 0 {
-			t.Fatalf("%s: backups %q", zone, got)
-		}
-	}
-}
-
-// A Create that fails after moving the copied file puts it back.
-func TestTimezoneFailedCreateRestores(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root writes into a read-only directory")
-	}
-	dir := tzAt(t)
-	c := tzCtx(dir)
-	// /etc/timezone in a directory tend cannot write to: its write fails
-	// after the link is made.
-	ro := dir + "/ro"
-	if err := os.Mkdir(ro, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	etcTimezone = ro + "/timezone"
-	tzWrite(t, etcTimezone, "Etc/UTC\n")
-	if err := os.Chmod(ro, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(ro, 0o755) })
-
-	for _, tc := range []struct {
-		name  string
-		setup func()
-		check func()
-	}{
-		{"a copied file", func() { tzWrite(t, etcLocaltime, "TZif2 copy\n") }, func() {
-			if got := tzContent(t, etcLocaltime); got != "TZif2 copy\n" {
-				t.Fatalf("/etc/localtime %q", got)
-			}
-		}},
-		{"a link", func() { tzLink(t, "../zoneinfo/UTC") }, func() {
-			if got := tzReadlink(t); got != "../zoneinfo/UTC" {
-				t.Fatalf("link %q", got)
-			}
-		}},
-		{"nothing", func() {}, func() {
-			if _, err := os.Lstat(etcLocaltime); !os.IsNotExist(err) {
-				t.Fatalf("/etc/localtime left: %v", err)
-			}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			os.Remove(etcLocaltime)
-			tc.setup()
-			if _, err := tzCreate(t, c, "Europe/Amsterdam"); err == nil {
-				t.Fatal("no error")
-			}
-			tc.check()
-			if got := tzContent(t, etcTimezone); got != "Etc/UTC\n" {
-				t.Fatalf("/etc/timezone %q", got)
-			}
-			if got := tzBackups(t, dir); len(got) != 0 {
-				t.Fatalf("backups left: %q", got)
-			}
-		})
-	}
-}
-
-func TestTimezoneRefusesADirectory(t *testing.T) {
-	dir := tzAt(t)
-	if err := os.Mkdir(etcLocaltime, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	_, err := tzCreate(t, tzCtx(dir), "Europe/Amsterdam")
-	if want := etcLocaltime + " is a directory; tend replaces only a link or a file"; err == nil || err.Error() != want {
-		t.Fatalf("err = %v, want %s", err, want)
-	}
-}
-
-// Delete writes /etc/timezone back where a person removed it, and never
-// creates one that was absent.
-func TestTimezoneDeleteEtcTimezone(t *testing.T) {
-	dir := tzAt(t)
-	c := tzCtx(dir)
-	tzLink(t, zoneinfoDir+"/Europe/Amsterdam")
-	d := timezoneData{Link: []byte(zoneinfoDir + "/Etc/UTC"), EtcTimezone: tzFile("Etc/UTC\n")}
-	if err := (timezoneImpl{}).Delete(c, nil, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	if got := tzContent(t, etcTimezone); got != "Etc/UTC\n" {
-		t.Fatalf("/etc/timezone %q", got)
-	}
-	if fi, err := os.Stat(etcTimezone); err != nil || fi.Mode().Perm() != 0o644 {
-		t.Fatalf("mode: %v, %v", fi, err)
-	}
-
-	os.Remove(etcTimezone)
-	d.EtcTimezone = nil
-	if err := (timezoneImpl{}).Delete(c, nil, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Lstat(etcTimezone); !os.IsNotExist(err) {
-		t.Fatalf("/etc/timezone created: %v", err)
 	}
 }
 
 // timedated is stopped where it runs, after a change only.
 func TestTimezoneStopsTimedated(t *testing.T) {
 	dir := tzAt(t)
-	c := tzCtx(dir)
+	c := tzCtx()
 	bin := t.TempDir()
 	onPath(t, bin)
 	active := filepath.Join(bin, "active")
@@ -706,281 +502,81 @@ func TestTimezoneStopsTimedated(t *testing.T) {
 	stop := "stop systemd-timedated.service"
 	tzWrite(t, active, "")
 
-	d, err := tzCreate(t, c, "UTC") // the zone it has
-	if got := runs(); err != nil || got != nil {
-		t.Fatalf("nothing written, yet: %v, %q", err, got)
-	}
-	s := &TimezoneSpec{Zone: "Asia/Tokyo"}
-	cur, _, _ := timezoneImpl{}.Read(c, s)
-	if err := (timezoneImpl{}).Update(c, s, cur, d); err != nil {
-		t.Fatal(err)
-	}
-	if got := runs(); !slices.Equal(got, []string{isActive, stop}) {
-		t.Fatalf("update: %q", got)
-	}
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	if got := runs(); !slices.Equal(got, []string{isActive, stop}) {
-		t.Fatalf("delete: %q", got)
-	}
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := tzCreate(t, c, "UTC"); err != nil { // the zone it has
 		t.Fatal(err)
 	}
 	if got := runs(); got != nil {
-		t.Fatalf("a delete that changes nothing: %q", got)
+		t.Fatalf("nothing written, yet: %q", got)
+	}
+	tzUpdate(t, c, "Asia/Tokyo")
+	if got := runs(); !slices.Equal(got, []string{isActive, stop}) {
+		t.Fatalf("update: %q", got)
 	}
 
 	// Not running: nothing stopped.
 	os.Remove(active)
-	cur, _, _ = timezoneImpl{}.Read(c, s)
-	if err := (timezoneImpl{}).Update(c, s, cur, d); err != nil {
-		t.Fatal(err)
-	}
+	tzUpdate(t, c, "UTC")
 	if got := runs(); !slices.Equal(got, []string{isActive}) {
 		t.Fatalf("not running: %q", got)
 	}
 }
 
-// /etc/timezone absent when Create ran, then made by a person or by
-// tzdata's maintainer scripts: tend writes its zone into it, as into any
-// /etc/timezone, so removal deletes it again rather than leave tend's zone
-// beside the link it restores.
-func TestTimezoneRemovesEtcTimezoneMadeSince(t *testing.T) {
-	dir := tzAt(t)
-	c := tzCtx(dir)
-	tzLink(t, zoneinfoDir+"/Etc/UTC")
-	s := &TimezoneSpec{Zone: "Europe/Belgrade"}
-
-	d, err := tzCreate(t, c, s.Zone)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d.EtcTimezone != nil {
-		t.Fatalf("data %+v", d)
-	}
-	tzWrite(t, etcTimezone, "Etc/UTC\n")
-	cur, _, _ := timezoneImpl{}.Read(c, s)
-	if err := (timezoneImpl{}).Update(c, s, cur, d); err != nil {
-		t.Fatal(err)
-	}
-	if got := tzContent(t, etcTimezone); got != "Europe/Belgrade\n" {
-		t.Fatalf("/etc/timezone %q", got)
-	}
-	for range 2 { // a second Delete changes nothing
-		if err := (timezoneImpl{}).Delete(c, s, state.Adopted, d); err != nil {
-			t.Fatal(err)
-		}
-		if got := tzReadlink(t); got != zoneinfoDir+"/Etc/UTC" {
-			t.Fatalf("link not restored: %q", got)
-		}
-		if _, err := os.Lstat(etcTimezone); !os.IsNotExist(err) {
-			t.Fatalf("/etc/timezone left: %v", err)
-		}
-	}
-}
-
 // A dangling /etc/timezone link is no /etc/timezone, as for every program
 // that reads it: neither observed nor written, also once its target
-// appears, and put back as it was.
+// appears.
 func TestTimezoneDanglingEtcTimezone(t *testing.T) {
 	dir := tzAt(t)
-	c := tzCtx(dir)
+	c := tzCtx()
 	tzLink(t, zoneinfoDir+"/Etc/UTC")
 	real := dir + "/real"
 	if err := os.Symlink(real, etcTimezone); err != nil {
 		t.Fatal(err)
 	}
-	linked := func() {
-		t.Helper()
-		if got, err := os.Readlink(etcTimezone); err != nil || got != real {
-			t.Fatalf("/etc/timezone's link: %q, %v", got, err)
-		}
-	}
-	s := &TimezoneSpec{Zone: "Europe/Belgrade"}
-	o, ok, err := timezoneImpl{}.Read(c, s)
-	if err != nil || !ok || o.EtcTimezone != nil {
-		t.Fatalf("read %+v (%s), %v, %v", o, tzShow(o.EtcTimezone), ok, err)
-	}
-	want, err := timezoneImpl{}.Desired(c, s)
-	if err != nil || want.EtcTimezone != nil {
-		t.Fatalf("desired %+v (%s), %v", want, tzShow(want.EtcTimezone), err)
-	}
-
-	d, err := tzCreate(t, c, s.Zone)
-	if err != nil {
+	if err := tzCreate(t, c, "Europe/Belgrade"); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(d.EtcTimezone, &etcTimezoneEntry{Link: []byte(real)}) {
-		t.Fatalf("data %+v", d.EtcTimezone)
-	}
-	tzConverged(t, c, s.Zone)
-	linked()
+	tzConverged(t, c, "Europe/Belgrade")
 	if _, err := os.Lstat(real); !os.IsNotExist(err) {
 		t.Fatalf("the link's target made: %v", err)
 	}
 
-	// Its target made by hand: still a link, neither observed nor written.
 	tzWrite(t, real, "Etc/UTC\n")
-	tzConverged(t, c, s.Zone)
-	s = &TimezoneSpec{Zone: "Asia/Tokyo"}
-	cur, _, _ := timezoneImpl{}.Read(c, s)
-	if err := (timezoneImpl{}).Update(c, s, cur, d); err != nil {
-		t.Fatal(err)
-	}
-	tzConverged(t, c, s.Zone)
-	for range 2 {
-		if err := (timezoneImpl{}).Delete(c, s, state.Adopted, tzStored(t, d)); err != nil {
-			t.Fatal(err)
-		}
-		if got := tzReadlink(t); got != zoneinfoDir+"/Etc/UTC" {
-			t.Fatalf("link not restored: %q", got)
-		}
-		linked()
-		if got := tzContent(t, real); got != "Etc/UTC\n" {
-			t.Fatalf("the link's target %q", got)
-		}
-	}
-
-	// Replaced by a file since, which tend writes: the link goes back.
-	os.Remove(etcTimezone)
-	tzWrite(t, etcTimezone, "Etc/UTC\n")
-	cur, _, _ = timezoneImpl{}.Read(c, s)
-	if err := (timezoneImpl{}).Update(c, s, cur, d); err != nil {
-		t.Fatal(err)
-	}
-	if got := tzContent(t, etcTimezone); got != "Asia/Tokyo\n" {
-		t.Fatalf("/etc/timezone %q", got)
-	}
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, tzStored(t, d)); err != nil {
-		t.Fatal(err)
-	}
-	linked()
-
-	// A file Create found, a dangling link at removal: the file goes back in
-	// the link's place.
-	os.Remove(real)
-	d.EtcTimezone = tzFile("Etc/UTC\n")
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, tzStored(t, d)); err != nil {
-		t.Fatal(err)
-	}
-	if fi, err := os.Lstat(etcTimezone); err != nil || !fi.Mode().IsRegular() {
-		t.Fatalf("/etc/timezone: %v, %v", fi, err)
-	}
-	if got := tzContent(t, etcTimezone); got != "Etc/UTC\n" {
-		t.Fatalf("/etc/timezone %q", got)
-	}
-	if _, err := os.Lstat(real); !os.IsNotExist(err) {
-		t.Fatalf("the link's target made: %v", err)
-	}
-}
-
-// An /etc/timezone linked to a zone file, localtime's form by mistake: the
-// zone file is tzdata's, never written, and the plan shows none of it.
-func TestTimezoneEtcTimezoneLinkedToZoneFile(t *testing.T) {
-	dir := tzAt(t)
-	c := tzCtx(dir)
-	tzLink(t, zoneinfoDir+"/Etc/UTC")
-	tokyo := zoneinfoDir + "/Asia/Tokyo"
-	zoneData := tzContent(t, tokyo)
-	if err := os.Symlink(tokyo, etcTimezone); err != nil {
-		t.Fatal(err)
-	}
-	untouched := func(what string) {
-		t.Helper()
-		if got := tzContent(t, tokyo); got != zoneData {
-			t.Fatalf("%s: the zone file holds %q", what, got)
-		}
-		if got, err := os.Readlink(etcTimezone); err != nil || got != tokyo {
-			t.Fatalf("%s: /etc/timezone's link: %q, %v", what, got, err)
-		}
-	}
-	s := &TimezoneSpec{Zone: "Europe/Belgrade"}
-	if o, _, err := (timezoneImpl{}).Read(c, s); err != nil || o.EtcTimezone != nil {
-		t.Fatalf("read %+v (%s), %v", o, tzShow(o.EtcTimezone), err)
-	}
-	d, err := tzCreate(t, c, s.Zone)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tzConverged(t, c, s.Zone)
-	untouched("create")
-
-	s = &TimezoneSpec{Zone: "America/New_York"}
-	cur, _, _ := timezoneImpl{}.Read(c, s)
-	if err := (timezoneImpl{}).Update(c, s, cur, d); err != nil {
-		t.Fatal(err)
-	}
-	tzConverged(t, c, s.Zone)
-	untouched("update")
-
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, tzStored(t, d)); err != nil {
-		t.Fatal(err)
-	}
-	untouched("delete")
-	if got := tzReadlink(t); got != zoneinfoDir+"/Etc/UTC" {
-		t.Fatalf("link not restored: %q", got)
-	}
-}
-
-// A link made at /etc/timezone after Create, which found nothing there:
-// what it points to is not written, and removal puts back nothing.
-func TestTimezoneEtcTimezoneLinkMadeSince(t *testing.T) {
-	dir := tzAt(t)
-	c := tzCtx(dir)
-	tzLink(t, zoneinfoDir+"/Etc/UTC")
-	s := &TimezoneSpec{Zone: "Europe/Belgrade"}
-	d, err := tzCreate(t, c, s.Zone)
-	if err != nil {
-		t.Fatal(err)
-	}
-	real := dir + "/real"
-	tzWrite(t, real, "Etc/UTC\n")
-	if err := os.Symlink(real, etcTimezone); err != nil {
-		t.Fatal(err)
-	}
-	tzConverged(t, c, s.Zone)
-	cur, _, _ := timezoneImpl{}.Read(c, s)
-	if err := (timezoneImpl{}).Update(c, s, cur, d); err != nil {
-		t.Fatal(err)
-	}
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, tzStored(t, d)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Lstat(etcTimezone); !os.IsNotExist(err) {
-		t.Fatalf("/etc/timezone left: %v", err)
+	tzConverged(t, c, "Europe/Belgrade")
+	tzUpdate(t, c, "Asia/Tokyo")
+	tzConverged(t, c, "Asia/Tokyo")
+	if got, err := os.Readlink(etcTimezone); err != nil || got != real {
+		t.Fatalf("/etc/timezone's link: %q, %v", got, err)
 	}
 	if got := tzContent(t, real); got != "Etc/UTC\n" {
 		t.Fatalf("the link's target %q", got)
 	}
 }
 
-// What removal puts back comes back byte for byte through state, which
-// keeps it as JSON: /etc/timezone's bytes (not UTF-8, or none at all) and
-// /etc/localtime's link text.
-func TestTimezoneRestoresBytes(t *testing.T) {
-	dir := tzAt(t)
-	c := tzCtx(dir)
-	for _, tc := range []struct{ link, etc string }{
-		{zoneinfoDir + "/Etc/UTC", "Etc/UTC\n# \xe9t\xe9\n"}, // a Latin-1 comment
-		{zoneinfoDir + "/Etc/\xe9t\xe9", ""},                 // a name that is not UTF-8; an empty file
-	} {
-		tzLink(t, tc.link)
-		tzWrite(t, etcTimezone, tc.etc)
-		d, err := tzCreate(t, c, "Europe/Belgrade")
-		if err != nil {
-			t.Fatal(err)
-		}
-		tzConverged(t, c, "Europe/Belgrade")
-		if err := (timezoneImpl{}).Delete(c, &TimezoneSpec{Zone: "Europe/Belgrade"}, state.Adopted, tzStored(t, d)); err != nil {
-			t.Fatal(err)
-		}
-		if got := tzReadlink(t); got != tc.link {
-			t.Errorf("link %q, want %q", got, tc.link)
-		}
-		if got := tzContent(t, etcTimezone); got != tc.etc {
-			t.Errorf("/etc/timezone %q, want %q", got, tc.etc)
-		}
+// An /etc/timezone linked to a zone file, localtime's form by mistake: the
+// zone file is tzdata's, never written, and the plan shows none of it.
+func TestTimezoneEtcTimezoneLinkedToZoneFile(t *testing.T) {
+	tzAt(t)
+	c := tzCtx()
+	tzLink(t, zoneinfoDir+"/Etc/UTC")
+	tokyo := zoneinfoDir + "/Asia/Tokyo"
+	zoneData := tzContent(t, tokyo)
+	if err := os.Symlink(tokyo, etcTimezone); err != nil {
+		t.Fatal(err)
+	}
+	if o, _, err := readTimezone(); err != nil || o.EtcTimezone != nil {
+		t.Fatalf("read %+v (%s), %v", o, tzShow(o.EtcTimezone), err)
+	}
+	if err := tzCreate(t, c, "Europe/Belgrade"); err != nil {
+		t.Fatal(err)
+	}
+	tzConverged(t, c, "Europe/Belgrade")
+	tzUpdate(t, c, "America/New_York")
+	tzConverged(t, c, "America/New_York")
+	if got := tzContent(t, tokyo); got != zoneData {
+		t.Fatalf("the zone file holds %q", got)
+	}
+	if got, err := os.Readlink(etcTimezone); err != nil || got != tokyo {
+		t.Fatalf("/etc/timezone's link: %q, %v", got, err)
 	}
 }
 
@@ -989,7 +585,7 @@ func TestTimezoneRestoresBytes(t *testing.T) {
 func TestTimezoneTimedatedRefusesToStop(t *testing.T) {
 	dir := tzAt(t)
 	var logs []string
-	c := tzCtx(dir)
+	c := tzCtx()
 	c.Log = func(msg string) { logs = append(logs, msg) }
 	bin := t.TempDir()
 	onPath(t, bin)
@@ -1005,29 +601,12 @@ func TestTimezoneTimedatedRefusesToStop(t *testing.T) {
 		logs = nil
 	}
 
-	d, err := tzCreate(t, c, "Europe/Belgrade")
-	if err != nil {
+	if err := tzCreate(t, c, "Europe/Belgrade"); err != nil {
 		t.Fatal(err)
-	}
-	if string(d.Link) != zoneinfoDir+"/Etc/UTC" {
-		t.Fatalf("data %+v", d)
 	}
 	tzConverged(t, c, "Europe/Belgrade")
 	refused("create")
-
-	s := &TimezoneSpec{Zone: "Asia/Tokyo"}
-	cur, _, _ := timezoneImpl{}.Read(c, s)
-	if err := (timezoneImpl{}).Update(c, s, cur, d); err != nil {
-		t.Fatal(err)
-	}
-	tzConverged(t, c, s.Zone)
+	tzUpdate(t, c, "Asia/Tokyo")
+	tzConverged(t, c, "Asia/Tokyo")
 	refused("update")
-
-	if err := (timezoneImpl{}).Delete(c, s, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	if got := tzReadlink(t); got != zoneinfoDir+"/Etc/UTC" {
-		t.Fatalf("link not restored: %q", got)
-	}
-	refused("delete")
 }

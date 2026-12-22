@@ -14,7 +14,7 @@ A Node.js package installed globally with pnpm for a user, in pnpm's default hom
 
 Its commands go in pnpm's global bin directory, `~/.local/share/pnpm/bin` (pnpm 10: `~/.local/share/pnpm`), which tend does not put on the user's PATH. pnpm must be installed first: the one in that home, else the one on PATH. Packages for every user are `npm_package`'s.
 
-Removing it uninstalls a package tend installed; an adopted package gets back the version it had, if tend changed a version it set.
+Removing it uninstalls the package. tend neither changes nor removes one that pnpm 11 or later installed in a group with others (pnpm add `--global` a,b), and fails: pnpm would remove them all.
 
 ## Example
 

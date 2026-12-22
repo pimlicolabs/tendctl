@@ -140,15 +140,12 @@ func (r *Remote) Apply(ctx context.Context, g *graph.Graph, approved *engine.Pla
 	return m.Plan, nil
 }
 
-func (r *Remote) Own(ctx context.Context, addrs []string) ([]string, error) {
-	m, err := r.run(ctx, "own", agent.Input{Own: addrs}, nil)
+func (r *Remote) Import(ctx context.Context, g *graph.Graph, imp graph.Import) ([]engine.Imported, error) {
+	m, err := r.run(ctx, "import", agent.Input{Graph: g, Import: imp}, nil)
 	if err != nil {
 		return nil, err
 	}
-	if m.Owned == nil {
-		return nil, errors.New("agent did not answer the own command")
-	}
-	return *m.Owned, nil
+	return m.Imported, nil
 }
 
 // run executes an agent command as root and returns its final message.

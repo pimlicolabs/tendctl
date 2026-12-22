@@ -14,7 +14,7 @@ An SELinux file context (semanage fcontext): the type of the paths a regular exp
 
 Plans count the covered paths whose label is not the policy's, and applies relabel them. A path made later takes its directory's label: list the resources that make covered paths in triggers, so their changes are relabeled. Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first.
 
-Removing it deletes the mapping, or restores the one it replaced, and relabels the paths.
+Removing it deletes the mapping and relabels the paths as the policy says.
 
 ## Example
 

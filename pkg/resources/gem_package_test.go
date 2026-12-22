@@ -2,6 +2,7 @@ package resources
 
 import (
 	"bytes"
+	"context"
 	"debug/elf"
 	"encoding/binary"
 	"errors"
@@ -455,40 +456,53 @@ func TestGemLeft(t *testing.T) {
 	}
 }
 
-func TestGemWrote(t *testing.T) {
-	spec := func(version string, here bool, cmds ...gemCommand) gemSpec {
-		return gemSpec{Version: version, Here: here, Commands: cmds}
-	}
-	before := gemState{Specs: []gemSpec{
-		spec("5.1.0", true, gemCommand{"gist", "missing"}, gemCommand{"other", "ok"}, gemCommand{"theirs", "foreign"}),
-		spec("6.0.0", true, gemCommand{"new", "missing"}),
+func TestGemOnly(t *testing.T) {
+	st := gemState{Specs: []gemSpec{
+		{Version: "5.1.0", Here: true, Commands: []gemCommand{{"gist", "ok"}, {"shared", "ok"}}},
+		{Version: "5.1.0", Here: true, Platform: "java", Commands: []gemCommand{{"gist", "ok"}}},
+		{Version: "6.0.0", Here: true, Commands: []gemCommand{{"shared", "ok"}}},
+		{Version: "7.0.0", Commands: []gemCommand{{"gist", "-"}}}, // Ruby's own copy
 	}}
-	after := gemState{Specs: []gemSpec{
-		spec("5.1.0", true, gemCommand{"gist", "ok"}, gemCommand{"other", "ok"}, gemCommand{"theirs", "foreign"}),
-		spec("5.1.0", true, gemCommand{"gist", "ok"}), // another platform
-		spec("6.0.0", true, gemCommand{"new", "ok"}),
-	}}
-	if got := gemWrote("/b", "5.1.0", before, after); !slices.Equal(got, []string{"/b/gist"}) {
+	if got := gemOnly(st, "5.1.0"); !slices.Equal(got, []string{"gist"}) {
 		t.Errorf("got %q", got)
 	}
-	if got := gemWrote("/b", "5.1.0", after, after); got != nil {
-		t.Errorf("nothing written: %q", got)
+	if got := gemOnly(st, "4.0.0"); got != nil {
+		t.Errorf("another version: %q", got)
 	}
 }
 
-func TestGemOrphans(t *testing.T) {
-	st := gemState{Specs: []gemSpec{
-		{Version: "5.1.0", Here: true, Commands: []gemCommand{{"gist", "ok"}, {"shared", "ok"}, {"edited", "foreign"}}},
-		{Version: "6.0.0", Here: true, Commands: []gemCommand{{"shared", "ok"}}},
-		{Version: "5.1.0", Commands: []gemCommand{{"ruby", "-"}}}, // Ruby's own copy
-	}}
-	wrote := []string{"/b/gist", "/b/shared", "/b/edited", "/b/ruby", "/elsewhere/gist", "/b/gist"}
-	if got := gemOrphans("/b", "5.1.0", st, wrote); !slices.Equal(got, []string{"/b/gist"}) {
-		t.Errorf("got %q", got)
+func TestGemRemoveOwn(t *testing.T) {
+	home := t.TempDir()
+	install := filepath.Join(home, "gems")
+	mine := func(exe string) string { return "load Gem.activate_bin_path('gist', '" + exe + "', version)\n" }
+	files := map[string]string{
+		filepath.Join(install, "bin/gist"):  mine("gist"),
+		filepath.Join(home, "bin/gist"):     mine("gist"),
+		filepath.Join(home, "bin/other"):    mine("other"), // not among exes
+		filepath.Join(home, "bin/script"):   "#!/bin/sh\n",
+		filepath.Join(install, "bin/taken"): "load Gem.activate_bin_path('taken', 'taken', version)\n",
 	}
-	// The version gone: its commands are not known to be its own.
-	if got := gemOrphans("/b", "4.0.0", st, wrote); got != nil {
-		t.Errorf("another version: %q", got)
+	for p, content := range files {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, p, content, 0o755)
+	}
+	name := goCurrentUser(t)
+	goFakeUser(t, name, home)
+	c := &resource.Ctx{Context: context.Background()}
+	sc, err := needScope(c, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gemRemoveOwn(c, sc, install, "gist", []string{"gist", "script", "taken", "gone"}); err != nil {
+		t.Fatal(err)
+	}
+	for p := range files {
+		_, err := os.Lstat(p)
+		if gone := os.IsNotExist(err); gone != (filepath.Base(p) == "gist") {
+			t.Errorf("%s: %v", p, err)
+		}
 	}
 }
 

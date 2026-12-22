@@ -32,9 +32,7 @@ type kvObserved struct {
 	Attributes []string `json:"attributes,omitempty"`
 }
 
-type kvData struct {
-	Original *string `json:"original,omitempty"`
-}
+type kvData struct{}
 
 type kvImpl struct {
 	host     map[string]string
@@ -82,16 +80,11 @@ func (k kvImpl) set(s *kvSpec) {
 
 func (k kvImpl) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
 	*k.calls = append(*k.calls, "create "+s.Key)
-	var d kvData
-	if existing != nil {
-		v := existing.Value
-		d.Original = &v
-	}
 	k.set(s)
 	if other, ok := k.sideEffects[s.Key]; ok {
 		k.host[other] = "side effect"
 	}
-	return d, nil
+	return kvData{}, nil
 }
 
 func (k kvImpl) Update(c *resource.Ctx, s *kvSpec, _ kvObserved, _ kvData) error {
@@ -100,12 +93,8 @@ func (k kvImpl) Update(c *resource.Ctx, s *kvSpec, _ kvObserved, _ kvData) error
 	return nil
 }
 
-func (k kvImpl) Delete(c *resource.Ctx, s *kvSpec, own state.Ownership, d kvData) error {
+func (k kvImpl) Delete(c *resource.Ctx, s *kvSpec, d kvData) error {
 	*k.calls = append(*k.calls, "delete "+s.Key)
-	if own == state.Adopted {
-		k.host[s.Key] = *d.Original
-		return nil
-	}
 	delete(k.host, s.Key)
 	return nil
 }
@@ -170,6 +159,29 @@ func (f *fixture) apply(rs ...graph.Resource) *Plan {
 	return p
 }
 
+// applyGraph applies a graph with more than resources.
+func (f *fixture) applyGraph(g *graph.Graph) *Plan {
+	f.t.Helper()
+	p, err := f.engine.Apply(context.Background(), g, nil)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return p
+}
+
+// ownership is that of the record at addr.
+func (f *fixture) ownership(addr string) state.Ownership {
+	f.t.Helper()
+	st, err := f.engine.Store.Load()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if st.Resources[addr] == nil {
+		f.t.Fatalf("no record of %s", addr)
+	}
+	return st.Resources[addr].Ownership
+}
+
 // actions summarizes a plan as "address:action" entries.
 func actions(p *Plan) string {
 	var out []string
@@ -177,6 +189,9 @@ func actions(p *Plan) string {
 		s := c.Address + ":" + string(c.Action)
 		if c.Adopt {
 			s += "(adopt)"
+		}
+		if c.Import {
+			s += "(import)"
 		}
 		out = append(out, s)
 	}
@@ -345,18 +360,6 @@ func TestRemoveOwnedDeletes(t *testing.T) {
 	}
 }
 
-func TestRemoveAdoptedRestores(t *testing.T) {
-	f := newFixture(t)
-	f.host["k1"] = "original"
-	if got := actions(f.apply(res(t, "a", "k1", "v1"))); got != "kv.a:create(adopt)" {
-		t.Fatalf("got %s", got)
-	}
-	f.apply()
-	if f.host["k1"] != "original" {
-		t.Fatalf("not restored: %v", f.host)
-	}
-}
-
 func TestForget(t *testing.T) {
 	f := newFixture(t)
 	a := res(t, "a", "k1", "v1")
@@ -367,50 +370,6 @@ func TestForget(t *testing.T) {
 	}
 	if f.host["k1"] != "v1" {
 		t.Fatalf("forgotten resource was touched: %v", f.host)
-	}
-}
-
-// kvBackup is the kv type keeping each adopted original in a backup file,
-// whose path its undo data holds, as the file types do.
-type kvBackup struct{ kvImpl }
-
-func (k kvBackup) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
-	d, err := k.kvImpl.Create(c, s, existing)
-	if err != nil || d.Original == nil {
-		return d, err
-	}
-	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
-		return d, err
-	}
-	backup := filepath.Join(c.BackupDir, s.Key)
-	if err := os.WriteFile(backup, []byte(*d.Original), 0o600); err != nil {
-		return d, err
-	}
-	d.Original = &backup
-	return d, nil
-}
-
-// A forgotten resource's backups go with its undo data; those another
-// record still names stay.
-func TestForgetRemovesItsBackups(t *testing.T) {
-	f := newFixture(t)
-	f.use(false, kvBackup{f.kv()})
-	f.host["k1"], f.host["k2"] = "secret", "other"
-	a := res(t, "a", "k1", "v1")
-	a.Lifecycle.OnRemove = graph.OnRemoveForget
-	f.apply(a, res(t, "b", "k2", "v2"))
-	dir := f.engine.Store.BackupDir()
-	if got := actions(f.apply(res(t, "b", "k2", "v2"))); got != "kv.a:forget" {
-		t.Fatalf("got %s", got)
-	}
-	if f.host["k1"] != "v1" {
-		t.Fatalf("forgotten resource was touched: %v", f.host)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "k1")); !os.IsNotExist(err) {
-		t.Fatalf("forgotten resource's backup: %v", err)
-	}
-	if b, err := os.ReadFile(filepath.Join(dir, "k2")); err != nil || string(b) != "other" {
-		t.Fatalf("other backup: %q, %v", b, err)
 	}
 }
 
@@ -433,15 +392,18 @@ func TestRecreateDeletedByHand(t *testing.T) {
 	f.host["k1"] = "original"
 	a := res(t, "a", "k1", "v1")
 	f.apply(a)
+	if got := f.ownership("kv.a"); got != state.Adopted {
+		t.Fatalf("ownership %s", got)
+	}
 	delete(f.host, "k1")
 	p := f.plan(a)
 	if len(p.Drift) != 1 || !p.Drift[0].Gone {
 		t.Fatalf("drift: %+v", p.Drift)
 	}
 	f.apply(a)
-	// It keeps its adopted ownership: removing it restores the original.
+	// tend made it this time: it is tend's own, and removing it deletes it.
 	f.apply()
-	if f.host["k1"] != "original" {
+	if len(f.host) != 0 {
 		t.Fatalf("host: %v", f.host)
 	}
 }
@@ -527,8 +489,7 @@ func TestDeleteOrderReversesCreation(t *testing.T) {
 }
 
 // TestDeleteOrderRemovesWhatIsInsideFirst: a path is removed before the
-// directories that hold it, so a directory whose removal puts its lock
-// (chattr +i) back finds nothing left to remove in it. depends_on still
+// directories that hold it, whose removal deletes it too. depends_on still
 // counts, and records of types that do not claim their path are ordered by
 // depends_on alone; the rest go in reverse creation order.
 func TestDeleteOrderRemovesWhatIsInsideFirst(t *testing.T) {
@@ -593,7 +554,7 @@ func TestDeleteOrderRemovesKeptPathsFirst(t *testing.T) {
 // directory leaving the config has its old path removed before the
 // directory, though the directory leaves first and the old path is
 // otherwise removed after its replacement exists. The directory's removal
-// would delete what is in it, or lock it again. A replaced record nothing
+// would delete what is in it. A replaced record nothing
 // leaving waits for is still removed after its replacement.
 func TestDeleteOrderReachesReplacedRecords(t *testing.T) {
 	f := newFixture(t)
@@ -702,10 +663,8 @@ func TestRenameMovesTheRecord(t *testing.T) {
 	if p.Changes[0].MovedFrom != "kv.old" || f.host["k1"] != "v1" {
 		t.Fatalf("plan %+v, host %v", p.Changes, f.host)
 	}
-	// The record kept its ownership: removing it restores the original.
-	f.apply()
-	if f.host["k1"] != "original" {
-		t.Fatalf("host: %v", f.host)
+	if got := f.ownership("kv.new"); got != state.Adopted {
+		t.Fatalf("the record did not keep its ownership: %s", got)
 	}
 }
 
@@ -910,7 +869,7 @@ func TestOwnershipFollowsThePlan(t *testing.T) {
 	}
 	f.apply(pkg)
 	if _, ok := f.host["unit"]; ok {
-		t.Fatalf("unit was restored instead of deleted: %v", f.host)
+		t.Fatalf("unit was not deleted: %v", f.host)
 	}
 }
 
@@ -924,27 +883,6 @@ func TestManualChangeToTheNewConfigIsAccepted(t *testing.T) {
 	}
 	if p := f.plan(res(t, "a", "k1", "v2")); p.HasDrift() {
 		t.Fatalf("drift reported again: %+v", p.Drift)
-	}
-}
-
-func TestOwnMakesRemovalDelete(t *testing.T) {
-	f := newFixture(t)
-	f.host["k1"] = "set up by another tool"
-	f.host["k2"] = "shipped with the OS"
-	f.apply(res(t, "a", "k1", "v1"), res(t, "b", "k2", "v2"))
-	changed, err := f.engine.Own(context.Background(), []string{"kv.a"})
-	if err != nil || strings.Join(changed, " ") != "kv.a" {
-		t.Fatalf("own: %v %v", changed, err)
-	}
-	if again, err := f.engine.Own(context.Background(), []string{"kv.a"}); err != nil || len(again) != 0 {
-		t.Fatalf("owning twice: %v %v", again, err)
-	}
-	if _, err := f.engine.Own(context.Background(), []string{"kv.nope"}); err == nil {
-		t.Fatal("owned a resource that is not managed")
-	}
-	f.apply()
-	if _, ok := f.host["k1"]; ok || f.host["k2"] != "shipped with the OS" {
-		t.Fatalf("host: %v", f.host)
 	}
 }
 
@@ -1165,11 +1103,10 @@ func TestLeavingPathRecords(t *testing.T) {
 	k := f.kv()
 	seen := managedSeen(&k)
 	f.use(true, k)
-	f.host["/p/adopted"] = "original"
 	forget := res(t, "forget", "/p/forget", "v")
 	forget.Lifecycle.OnRemove = graph.OnRemoveForget
 	stay := res(t, "stay", "/p/stay", "v")
-	f.apply(stay, res(t, "owned", "/p/owned", "v"), res(t, "adopted", "/p/adopted", "v"), forget)
+	f.apply(stay, res(t, "owned", "/p/owned", "v"), forget)
 	var leaving []string
 	seeManaged := k.onRead
 	k.onRead = func(c *resource.Ctx, s *kvSpec) {
@@ -1188,7 +1125,7 @@ func TestLeavingPathRecords(t *testing.T) {
 	if got := strings.Join(leaving, " "); got != "/p/owned" {
 		t.Fatalf("leaving: %s", got)
 	}
-	if got := actions(p); got != "kv.forget:forget kv.adopted:delete kv.owned:delete" {
+	if got := actions(p); got != "kv.forget:forget kv.owned:delete" {
 		t.Fatalf("plan: %s", got)
 	}
 }
@@ -1211,9 +1148,8 @@ func TestLeavingPaths(t *testing.T) {
 		sort.Strings(leaving)
 	}
 	f.use(true, k)
-	f.host["/p/adopted"] = "original"
 	stay := res(t, "stay", "/p/stay", "v")
-	f.apply(stay, res(t, "owned", "/p/owned", "v"), res(t, "moved", "/p/moved", "v"), res(t, "adopted", "/p/adopted", "v"))
+	f.apply(stay, res(t, "owned", "/p/owned", "v"), res(t, "moved", "/p/moved", "v"))
 	f.plan(stay, res(t, "renamed", "/p/moved", "v"))
 	if got := strings.Join(leaving, " "); got != "/p/owned" {
 		t.Fatalf("leaving: %s", got)
@@ -1241,33 +1177,120 @@ func (k kvTree) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
 }
 
 // TestDriftUnderTheLastManagedPaths: a path inside a tree whose record
-// leaves the config, restored (adopted) or kept (forget), is unmanaged
-// now, so the tree updates; but the last apply managed it, so that is no
-// change outside tend. A path that appears by hand still is.
+// leaves the config and is forgotten is unmanaged now, so the tree updates;
+// but the last apply managed it, so that is no change outside tend. A path
+// that appears by hand still is.
 func TestDriftUnderTheLastManagedPaths(t *testing.T) {
-	for _, onRemove := range []string{"", graph.OnRemoveForget} {
-		t.Run("on_remove="+onRemove, func(t *testing.T) {
-			f := newFixture(t)
-			f.use(true, kvTree{f.kv()})
-			f.host["/t/a"] = "original"
-			tree := res(t, "tree", "/t", "")
-			a := res(t, "a", "/t/a", "v")
-			a.Lifecycle.OnRemove = onRemove
-			f.apply(tree, a)
-			p := f.plan(tree)
-			want := "kv.a:delete kv.tree:update"
-			if onRemove != "" {
-				want = "kv.a:forget kv.tree:update"
-			}
-			if got := actions(p); got != want || p.HasDrift() {
-				t.Fatalf("plan %s, drift %+v", got, p.Drift)
-			}
-			f.host["/t/b"] = "by hand"
-			if p := f.plan(tree); len(p.Drift) != 1 || fmt.Sprint(p.Drift[0].Diff[0].New) != "/t/b" {
-				t.Fatalf("drift %+v", p.Drift)
-			}
-		})
+	f := newFixture(t)
+	f.use(true, kvTree{f.kv()})
+	tree := res(t, "tree", "/t", "")
+	a := res(t, "a", "/t/a", "v")
+	a.Lifecycle.OnRemove = graph.OnRemoveForget
+	f.apply(tree, a)
+	p := f.plan(tree)
+	if got := actions(p); got != "kv.a:forget kv.tree:update" || p.HasDrift() {
+		t.Fatalf("plan %s, drift %+v", got, p.Drift)
 	}
+	f.host["/t/b"] = "by hand"
+	if p := f.plan(tree); len(p.Drift) != 1 || fmt.Sprint(p.Drift[0].Diff[0].New) != "/t/b" {
+		t.Fatalf("drift %+v", p.Drift)
+	}
+}
+
+// kvWhole is the kv type that lacks what is about to leave it: a path under
+// its key that only a record leaving the config manages, as an archive
+// lacks an entry whose file resource goes.
+type kvWhole struct{ kvImpl }
+
+func (kvWhole) Refills() {}
+
+func (k kvWhole) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
+	o, ok, err := k.kvImpl.Read(c, s)
+	for p := range c.Leaving {
+		if strings.HasPrefix(p, s.Key+"/") {
+			o.Value += " without " + p
+		}
+	}
+	return o, ok, err
+}
+
+// TestLeavingPathComesBack: what a record leaving the config takes out of
+// another resource, that resource puts back in the same apply. It is no
+// change outside tend, and once the record is removed nothing is leaving.
+func TestLeavingPathComesBack(t *testing.T) {
+	f := newFixture(t)
+	f.use(true, kvWhole{f.kv()})
+	whole := res(t, "whole", "/w", "v")
+	f.apply(whole, res(t, "a", "/w/a", "v"))
+	if p := f.apply(whole); actions(p) != "kv.a:delete kv.whole:update" || p.HasDrift() {
+		t.Fatalf("plan %s, drift %+v", actions(p), p.Drift)
+	}
+	if p := f.plan(whole); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %s, drift %+v", actions(p), p.Drift)
+	}
+
+	// A path that moves out goes before that resource is applied, not after
+	// its replacement exists; elsewhere the old one goes last.
+	f.apply(whole, res(t, "a", "/w/a", "v"), res(t, "b", "/b", "v"))
+	f.calls = nil
+	moved := []graph.Resource{whole, res(t, "a", "/a", "v"), res(t, "b", "/b2", "v")}
+	if p := f.apply(moved...); actions(p) != "kv.whole:update kv.a:replace kv.b:replace" || p.HasDrift() {
+		t.Fatalf("plan %s, drift %+v", actions(p), p.Drift)
+	}
+	if got := strings.Join(f.calls, ", "); got != "delete /w/a, update /w, create /a, create /b2, delete /b" {
+		t.Fatalf("calls %s", got)
+	}
+	if p := f.plan(moved...); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %s, drift %+v", actions(p), p.Drift)
+	}
+}
+
+// kvShared is the kv type that says when its Delete runs while another
+// resource has its path.
+type kvShared struct{ kvImpl }
+
+func (k kvShared) Delete(c *resource.Ctx, s *kvSpec, d kvData) error {
+	if c.Managed[s.Key] && !c.Leaving[s.Key] {
+		*k.calls = append(*k.calls, "shared")
+		return nil
+	}
+	return k.kvImpl.Delete(c, s, d)
+}
+
+// TestPathOfTwoTypes: a record that leaves a path which a resource in the
+// config has too, as a directory does an archive's, is told so. One that
+// gives way to a resource of another type there is not: nothing of that is
+// on the host yet.
+func TestPathOfTwoTypes(t *testing.T) {
+	f := newFixture(t)
+	f.engine.Registry = resource.NewRegistry(
+		resource.Define[kvSpec, kvObserved, kvData]("dir", "", true, kvShared{f.kv()}),
+		resource.Define[kvSpec, kvObserved, kvData]("kv", "", true, f.kv()))
+	dir := func(key string) graph.Resource {
+		r := res(t, "d", key, "v")
+		r.Type = "dir"
+		return r
+	}
+	a := res(t, "a", "/p", "v")
+	deletes := func(want string, rs ...graph.Resource) {
+		t.Helper()
+		f.calls = nil
+		f.apply(rs...)
+		if got := strings.Join(f.calls, ", "); got != want {
+			t.Fatalf("calls %q, want %q", got, want)
+		}
+		if p := f.plan(rs...); !p.Empty() || p.HasDrift() {
+			t.Fatalf("not converged: %s, drift %+v", actions(p), p.Drift)
+		}
+	}
+	f.apply(dir("/p"), a)
+	deletes("shared", a)
+	f.apply()
+	f.apply(dir("/p"), a)
+	deletes("create /q, shared", dir("/q"), a)
+	f.apply()
+	f.apply(dir("/p"))
+	deletes("delete /p, create /p", a)
 }
 
 // kvKind is the kv type for one kind of thing at a path, as file and
@@ -1320,41 +1343,64 @@ func TestPathChangesType(t *testing.T) {
 		t.Fatalf("not converged: %s", actions(p))
 	}
 
-	// A link that adopted a file restores it first, and the file resource
-	// adopts it: what is there now, the link, is not read. One apply
-	// converges, and removing the file brings the original back.
-	f = setup(map[string]string{"/p/x": "file:original"}, typed("link", "/p/x", "link:t"))
-	if got := actions(f.apply(file)); got != "link.x:delete file.x:create(adopt)" {
+	// One that is adopted needs a decision first. Deleted, it leaves the
+	// path free.
+	f = setup(map[string]string{"/p/x": "link:original"}, typed("link", "/p/x", "link:t"))
+	p := f.plan(file)
+	if got := actions(p); got != "link.x:undecided file.x:create" || len(p.Problems) != 1 || p.Problems[0].Address != "link.x" {
+		t.Fatalf("got %s, problems %v", got, p.Problems)
+	}
+	g := &graph.Graph{Resources: []graph.Resource{file}, Removed: []graph.Removed{{From: "link.x", OnRemove: graph.OnRemoveDelete}}}
+	if got := actions(f.applyGraph(g)); got != "link.x:delete file.x:create" {
 		t.Fatalf("got %s", got)
 	}
-	if f.host["/p/x"] != "file:a" {
-		t.Fatalf("host %v", f.host)
-	}
-	if p := f.plan(file); !p.Empty() || p.HasDrift() {
-		t.Fatalf("not converged: %s", actions(p))
-	}
-	f.apply()
-	if f.host["/p/x"] != "file:original" {
-		t.Fatalf("not restored: %v", f.host)
+	if f.host["/p/x"] != "file:a" || f.ownership("file.x") != state.Owned {
+		t.Fatalf("host %v, %s", f.host, f.ownership("file.x"))
 	}
 
-	// An adopted file is restored first, and it is in the directory's way:
-	// the directory's create fails once the original is back, and the plan
-	// after says so.
-	f = setup(map[string]string{"/p/x": "file:original"}, file)
-	if got := actions(f.plan(dir)); got != "file.x:delete dir.x:create(adopt)" {
-		t.Fatalf("got %s", got)
-	}
-	if _, err := f.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{dir}}, nil); err == nil ||
-		err.Error() != "dir.x: /p/x exists but is not a dir" {
-		t.Fatalf("err = %v", err)
-	}
-	if f.host["/p/x"] != "file:original" {
-		t.Fatalf("not restored: %v", f.host)
-	}
-	if _, err := f.engine.Plan(context.Background(), &graph.Graph{Resources: []graph.Resource{dir}}); err == nil ||
+	// One that is forgotten is still there: a link takes it over, adopted;
+	// a directory cannot.
+	f = setup(nil, file)
+	forget := []graph.Removed{{From: "file.x", OnRemove: graph.OnRemoveForget}}
+	if _, err := f.engine.Plan(context.Background(), &graph.Graph{Resources: []graph.Resource{dir}, Removed: forget}); err == nil ||
 		err.Error() != "dir.x: read: /p/x exists but is not a dir" {
 		t.Fatalf("err = %v", err)
+	}
+	link := typed("link", "/p/x", "link:t")
+	if got := actions(f.applyGraph(&graph.Graph{Resources: []graph.Resource{link}, Removed: forget})); got != "file.x:forget link.x:create(adopt)" {
+		t.Fatalf("got %s", got)
+	}
+	if f.ownership("link.x") != state.Adopted {
+		t.Fatalf("ownership %s", f.ownership("link.x"))
+	}
+}
+
+// kvLeaves is the kv type whose Delete leaves something at the key, as an
+// archive leaves the directory it was extracted into.
+type kvLeaves struct{ kvImpl }
+
+func (k kvLeaves) Delete(c *resource.Ctx, s *kvSpec, d kvData) error {
+	k.host[s.Key] = "left"
+	return nil
+}
+
+// What a record deleted first leaves at the path is not tend's: the
+// resource that takes the path adopts it, though the plan cannot tell.
+func TestWhatADeletedRecordLeavesIsAdopted(t *testing.T) {
+	f := newFixture(t)
+	f.engine.Registry = resource.NewRegistry(
+		resource.Define[kvSpec, kvObserved, kvData]("kv", "", true, f.kv()),
+		resource.Define[kvSpec, kvObserved, kvData]("leaves", "", true, kvLeaves{f.kv()}))
+	old, err := graph.New("leaves", "a", kvSpec{Key: "/p", Value: "v"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.apply(old)
+	if got := actions(f.apply(res(t, "a", "/p", "v"))); got != "leaves.a:delete kv.a:create" {
+		t.Fatalf("plan %s", got)
+	}
+	if got := f.ownership("kv.a"); got != state.Adopted {
+		t.Fatalf("ownership %s", got)
 	}
 }
 
@@ -1400,12 +1446,13 @@ func TestRefreshedRecordSurvivesAFailure(t *testing.T) {
 
 func TestReplacedIdentityIsTakenOver(t *testing.T) {
 	// a moves from k1 to k2 while b takes k1: b goes on with the record of
-	// k1, adopted, and the host keeps it.
+	// k1, which it says to forget.
 	f := newFixture(t)
 	f.host["k1"] = "original"
 	f.apply(res(t, "a", "k1", "v1"))
 	f.calls = nil
 	a, b := res(t, "a", "k2", "v1"), res(t, "b", "k1", "v2")
+	b.Lifecycle.OnRemove = graph.OnRemoveForget
 	p := f.apply(a, b)
 	if got := actions(p); got != "kv.a:create kv.b:update" || p.Changes[1].MovedFrom != "kv.a" {
 		t.Fatalf("plan: %s %+v", got, p.Changes)
@@ -1417,7 +1464,7 @@ func TestReplacedIdentityIsTakenOver(t *testing.T) {
 		t.Fatalf("not converged: %s %+v", actions(p), p.Drift)
 	}
 	f.apply()
-	if !reflect.DeepEqual(f.host, map[string]string{"k1": "original"}) {
+	if !reflect.DeepEqual(f.host, map[string]string{"k1": "v2"}) {
 		t.Fatalf("host after removal: %v", f.host)
 	}
 
@@ -1482,30 +1529,31 @@ func TestReplacedPathRecords(t *testing.T) {
 		leaving = slices.Sorted(maps.Keys(c.Leaving))
 	}
 	f.use(true, k)
-	f.host["/p/adopted"] = "original"
-	f.apply(res(t, "adopted", "/p/adopted", "v"), res(t, "owned", "/p/owned", "v"))
+	kept := func(key string) graph.Resource {
+		r := res(t, "kept", key, "v")
+		r.Lifecycle.OnRemove = graph.OnRemoveForget
+		return r
+	}
+	f.apply(kept("/p/kept"), res(t, "owned", "/p/owned", "v"))
 	f.calls = nil
-	rs := []graph.Resource{res(t, "adopted", "/p/adopted2", "v"), res(t, "owned", "/p/owned2", "v")}
+	rs := []graph.Resource{kept("/p/kept2"), res(t, "owned", "/p/owned2", "v")}
 	// A replaced path that its removal deletes is left to the record, as a
-	// leaving one is; one that its removal restores is not managed.
+	// leaving one is; one that is forgotten is not managed.
 	p := f.plan(rs...)
-	if got := strings.Join(*seen, " "); got != "/p/adopted2 /p/owned /p/owned2" {
+	if got := strings.Join(*seen, " "); got != "/p/kept2 /p/owned /p/owned2" {
 		t.Fatalf("managed: %s", got)
 	}
 	if got := strings.Join(leaving, " "); got != "/p/owned" {
 		t.Fatalf("leaving: %s", got)
 	}
-	if got := actions(p); got != "kv.adopted:replace kv.owned:replace" {
-		t.Fatalf("plan: %s", got)
+	if got := actions(p); got != "kv.kept:replace kv.owned:replace" || p.Changes[0].OldAction != Forget || p.Changes[1].OldAction != Delete {
+		t.Fatalf("plan: %s %+v", got, p.Changes)
 	}
-	// The adopted one is restored before anything in the config is applied,
-	// so a purging directory removes it in the same apply; the owned one is
-	// deleted last.
 	f.apply(rs...)
-	if got := strings.Join(f.calls, ", "); got != "delete /p/adopted, create /p/adopted2, create /p/owned2, delete /p/owned" {
+	if got := strings.Join(f.calls, ", "); got != "create /p/kept2, create /p/owned2, delete /p/owned" {
 		t.Fatalf("calls: %s", got)
 	}
-	if !reflect.DeepEqual(f.host, map[string]string{"/p/adopted": "original", "/p/adopted2": "v", "/p/owned2": "v"}) {
+	if !reflect.DeepEqual(f.host, map[string]string{"/p/kept": "v", "/p/kept2": "v", "/p/owned2": "v"}) {
 		t.Fatalf("host: %v", f.host)
 	}
 }
@@ -1686,10 +1734,6 @@ type lineObserved struct {
 	Value string `json:"value"`
 }
 
-type lineData struct {
-	Original *string `json:"original,omitempty"`
-}
-
 type lineImpl struct {
 	host  map[string]string
 	calls *[]string
@@ -1704,8 +1748,8 @@ func (s *lineSpec) shown(v string) string {
 
 func (l lineImpl) ID(s *lineSpec) string { return s.Key }
 
-// Read: with absent, the resource always exists (tend adopts what it
-// deletes); without, it exists when the key does.
+// Read: with absent, the resource always exists; without, it exists when
+// the key does.
 func (l lineImpl) Read(c *resource.Ctx, s *lineSpec) (lineObserved, bool, error) {
 	v, ok := l.host[s.Key]
 	return lineObserved{Value: s.shown(v)}, ok || s.Absent, nil
@@ -1726,31 +1770,26 @@ func (l lineImpl) converge(s *lineSpec) {
 	}
 }
 
-func (l lineImpl) Create(c *resource.Ctx, s *lineSpec, _ *lineObserved) (lineData, error) {
+func (l lineImpl) Create(c *resource.Ctx, s *lineSpec, _ *lineObserved) (struct{}, error) {
 	*l.calls = append(*l.calls, "create "+s.Key)
-	var d lineData
-	if v, ok := l.host[s.Key]; ok {
-		d.Original = &v
-	}
 	l.converge(s)
-	return d, nil
+	return struct{}{}, nil
 }
 
-func (l lineImpl) Update(c *resource.Ctx, s *lineSpec, _ lineObserved, _ lineData) error {
+func (l lineImpl) Update(c *resource.Ctx, s *lineSpec, _ lineObserved, _ struct{}) error {
 	*l.calls = append(*l.calls, "update "+s.Key)
 	l.converge(s)
 	return nil
 }
 
-func (l lineImpl) Delete(c *resource.Ctx, s *lineSpec, _ state.Ownership, d lineData) error {
+func (l lineImpl) Delete(c *resource.Ctx, s *lineSpec, _ struct{}) error {
 	*l.calls = append(*l.calls, "delete "+s.Key)
-	if d.Original != nil {
-		l.host[s.Key] = *d.Original
-	} else {
-		delete(l.host, s.Key)
-	}
+	delete(l.host, s.Key)
 	return nil
 }
+
+// Setting: there is nothing to delete of what is kept off the host.
+func (l lineImpl) Setting(c *resource.Ctx, s *lineSpec) bool { return s.Absent }
 
 func (l lineImpl) Conceal(from, to *lineSpec, o lineObserved) lineObserved {
 	if !from.Sensitive {
@@ -1761,7 +1800,7 @@ func (l lineImpl) Conceal(from, to *lineSpec, o lineObserved) lineObserved {
 
 // useLine registers lineImpl as the type "line" on the fixture's host.
 func (f *fixture) useLine() {
-	f.engine.Registry = resource.NewRegistry(resource.Define[lineSpec, lineObserved, lineData]("line", "", false, lineImpl{host: f.host, calls: &f.calls}))
+	f.engine.Registry = resource.NewRegistry(resource.Define[lineSpec, lineObserved, struct{}]("line", "", false, lineImpl{host: f.host, calls: &f.calls}))
 }
 
 func lineRes(t *testing.T, s lineSpec) graph.Resource {
@@ -1776,7 +1815,7 @@ func TestSwitchingAbsentOffIsAnUpdate(t *testing.T) {
 	f := newFixture(t)
 	f.useLine()
 	f.host["k1"] = "original"
-	if got := actions(f.apply(lineRes(t, lineSpec{Key: "k1", Absent: true}))); got != "line.a:create(adopt)" {
+	if got := actions(f.apply(lineRes(t, lineSpec{Key: "k1", Absent: true}))); got != "line.a:create" {
 		t.Fatalf("absent: %s", got)
 	}
 	if _, ok := f.host["k1"]; ok {
@@ -1797,9 +1836,9 @@ func TestSwitchingAbsentOffIsAnUpdate(t *testing.T) {
 		t.Fatalf("not converged: %+v", p)
 	}
 
-	// The record kept the undo data the absent resource recorded.
+	// tend made it, whatever was there before it was kept off the host.
 	f.apply()
-	if f.host["k1"] != "original" {
+	if len(f.host) != 0 {
 		t.Fatalf("host after removal: %v", f.host)
 	}
 
@@ -1900,19 +1939,22 @@ func TestNeedsComeFirst(t *testing.T) {
 }
 
 // kvDeclared logs what each Delete sees in c.Declared: each key, with the
-// value of its spec.
+// value of its spec, and the key in c.Replacement.
 type kvDeclared struct {
 	kvImpl
 	seen *[]string
 }
 
-func (k kvDeclared) Delete(c *resource.Ctx, s *kvSpec, own state.Ownership, d kvData) error {
+func (k kvDeclared) Delete(c *resource.Ctx, s *kvSpec, d kvData) error {
 	var declared []string
 	for _, key := range slices.Sorted(maps.Keys(c.Declared)) {
 		declared = append(declared, key+"="+c.Declared[key].(*kvSpec).Value)
 	}
+	if r, ok := c.Replacement.(*kvSpec); ok {
+		declared = append(declared, "then "+r.Key)
+	}
 	*k.seen = append(*k.seen, s.Key+": "+strings.Join(declared, ", "))
-	return k.kvImpl.Delete(c, s, own, d)
+	return k.kvImpl.Delete(c, s, d)
 }
 
 // TestDeleteSeesDeclared: a removal knows every resource the config keeps,
@@ -1932,3 +1974,45 @@ func TestDeleteSeesDeclared(t *testing.T) {
 		t.Fatalf("Delete saw %q, want %q", seen, want)
 	}
 }
+
+// kvDeclaredFirst is kvDeclared, deleting before it replaces.
+type kvDeclaredFirst struct{ kvDeclared }
+
+func (kvDeclaredFirst) DeleteBeforeReplace() {}
+
+// A removal also knows what is forgotten, which stays on the host, but not a
+// forgotten setting, which keeps nothing. The resource that takes the place
+// of what is deleted is told apart, in c.Replacement, for that delete only.
+func TestDeleteSeesForgotten(t *testing.T) {
+	f := newFixture(t)
+	var seen []string
+	f.use(false, kvDeclaredFirst{kvDeclared{f.kv(), &seen}})
+	b := res(t, "b", "kb", "2")
+	b.Lifecycle.OnRemove = graph.OnRemoveForget
+	c := res(t, "c", "kc", "3")
+	f.apply(res(t, "a", "ka", "1"), b, c)
+	f.apply(res(t, "a", "ka2", "1"), c)
+	f.apply(res(t, "a", "ka2", "1"))
+	if got, want := strings.Join(seen, "; "), "ka: kv kb=2, kv kc=3, then ka2; kc: kv ka2=1"; got != want {
+		t.Fatalf("seen %q, want %q", got, want)
+	}
+
+	f = newFixture(t)
+	seen = nil
+	f.use(false, struct {
+		kvDeclared
+		settingOff
+	}{kvDeclared{f.kv(), &seen}, settingOff{}})
+	b = res(t, "b", "kb", "off")
+	b.Lifecycle.OnRemove = graph.OnRemoveForget
+	f.apply(res(t, "a", "ka", "1"), b)
+	f.apply()
+	if got := strings.Join(seen, "; "); strings.Contains(got, "kb") {
+		t.Fatalf("seen %q", got)
+	}
+}
+
+// settingOff makes the value "off" a setting.
+type settingOff struct{}
+
+func (settingOff) Setting(_ *resource.Ctx, s *kvSpec) bool { return s.Value == "off" }

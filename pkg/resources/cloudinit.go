@@ -16,15 +16,10 @@ import (
 // writes it, mode 0600, at every boot, under /run (a tmpfs).
 const cloudConfigPath = "/run/cloud-init/combined-cloud-config.json"
 
-// cloudConfig returns cloud-init's merged config of this boot. ok is false
-// when cloud-init did not run this boot: the file is missing.
-func cloudConfig() (cfg map[string]any, ok bool, err error) {
-	return readCloudConfig(cloudConfigPath)
-}
-
 // readCloudConfig reads a merged cloud-init config. Numbers keep their
 // literal text, as json.Number, so cloudTrue reads them as cloud-init does.
-// A missing file is not an error: ok is false.
+// A missing file is not an error: ok is false, as when cloud-init did not
+// run this boot.
 func readCloudConfig(path string) (cfg map[string]any, ok bool, err error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {

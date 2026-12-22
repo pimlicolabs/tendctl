@@ -4,7 +4,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 func TestLink(t *testing.T) {
@@ -82,4 +85,38 @@ func TestLink(t *testing.T) {
 			t.Fatal("no error")
 		}
 	})
+}
+
+// TestSymlinkLifecycle takes over a link, and deletes it; anything else at
+// the path is refused and stays.
+func TestSymlinkLifecycle(t *testing.T) {
+	c, impl := &resource.Ctx{}, linkImpl{}
+	dir := t.TempDir()
+	mkTree(t, dir, "l>old", "file", "dir/x")
+	s := &SymlinkSpec{Path: filepath.Join(dir, "l"), Target: "file"}
+	o, exists, err := impl.Read(c, s)
+	if err != nil || !exists || o.Target != "old" {
+		t.Fatalf("read %+v, %v, %v", o, exists, err)
+	}
+	d, err := impl.Create(c, s, &o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	converged(t, Symlink, c, s)
+	// Again: nothing there is no error. The target stays.
+	for range 2 {
+		if err := impl.Delete(c, s, d); err != nil {
+			t.Fatal(err)
+		}
+		gone(t, s.Path)
+	}
+	for _, name := range []string{"file", "dir"} {
+		s := &SymlinkSpec{Path: filepath.Join(dir, name), Target: "x"}
+		if _, _, err := impl.Read(c, s); err == nil || !strings.HasSuffix(err.Error(), name+" exists but is not a symbolic link") {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+	}
+	if got := listTree(t, dir); got != "dir/ dir/x file" {
+		t.Fatalf("left %s", got)
+	}
 }

@@ -1,0 +1,346 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/state"
+)
+
+func graphOf(rs ...graph.Resource) *graph.Graph { return &graph.Graph{Resources: rs} }
+
+// Removing an adopted resource changes nothing until the config decides:
+// a removed block, its block's, or the on_remove it had while it was there.
+func TestRemoveAdoptedNeedsADecision(t *testing.T) {
+	removed := func(from, on string) *graph.Graph {
+		return &graph.Graph{Removed: []graph.Removed{{From: from, OnRemove: on}}}
+	}
+	for _, tc := range []struct {
+		name     string
+		onRemove string // on the resource, before it is removed
+		after    *graph.Graph
+		want     string // the plan
+		host     string // what is left
+	}{
+		{"none", "", graphOf(), "kv.a[\"x\"]:undecided", "v1"},
+		{"another address", "", removed("kv.b", graph.OnRemoveDelete), "kv.a[\"x\"]:undecided", "v1"},
+		{"another key", "", removed(`kv.a["y"]`, graph.OnRemoveDelete), "kv.a[\"x\"]:undecided", "v1"},
+		{"on_remove delete", graph.OnRemoveDelete, graphOf(), "kv.a[\"x\"]:delete", ""},
+		{"on_remove forget", graph.OnRemoveForget, graphOf(), "kv.a[\"x\"]:forget", "v1"},
+		{"removed delete", "", removed(`kv.a["x"]`, graph.OnRemoveDelete), "kv.a[\"x\"]:delete", ""},
+		{"removed forget", "", removed(`kv.a["x"]`, graph.OnRemoveForget), "kv.a[\"x\"]:forget", "v1"},
+		{"removed for_each block", "", removed("kv.a", graph.OnRemoveDelete), "kv.a[\"x\"]:delete", ""},
+		{"removed over on_remove", graph.OnRemoveForget, removed("kv.a", graph.OnRemoveDelete), "kv.a[\"x\"]:delete", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.host["k1"] = "original"
+			a := res(t, `a["x"]`, "k1", "v1")
+			a.Lifecycle.OnRemove = tc.onRemove
+			if got := actions(f.apply(a)); got != `kv.a["x"]:create(adopt)` {
+				t.Fatalf("got %s", got)
+			}
+			p, err := f.engine.Plan(context.Background(), tc.after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := actions(p); got != tc.want {
+				t.Fatalf("plan %s", got)
+			}
+			if p.Changes[0].Ownership != state.Adopted {
+				t.Fatalf("change %+v", p.Changes[0])
+			}
+			_, err = f.engine.Apply(context.Background(), tc.after, nil)
+			if undecided := strings.HasSuffix(tc.want, ":undecided"); undecided != errors.Is(err, ErrUndecided) || (!undecided && err != nil) {
+				t.Fatalf("err = %v", err)
+			} else if undecided && (!strings.Contains(err.Error(), `from      = kv.a["x"]`) || f.ownership(`kv.a["x"]`) != state.Adopted) {
+				t.Fatalf("err = %v", err)
+			}
+			if f.host["k1"] != tc.host {
+				t.Fatalf("host: %v", f.host)
+			}
+		})
+	}
+}
+
+// Every decision a plan needs is listed at once, and nothing is applied,
+// not even what needs none.
+func TestUndecidedChangesNothing(t *testing.T) {
+	f := newFixture(t)
+	f.host["k1"], f.host["k2"] = "original", "original"
+	f.apply(res(t, "a", "k1", "v"), res(t, "b", "k2", "v"), res(t, "c", "k3", "v"))
+	f.calls = nil
+	p, err := f.engine.Apply(context.Background(), graphOf(res(t, "d", "k4", "v")), nil)
+	if !errors.Is(err, ErrUndecided) || len(p.Problems) != 2 || len(f.calls) != 0 {
+		t.Fatalf("err %v, problems %+v, calls %v", err, p.Problems, f.calls)
+	}
+}
+
+// Replacing an adopted resource removes the old one, which the resource,
+// still in the config, decides.
+func TestReplaceAdoptedNeedsADecision(t *testing.T) {
+	for on, want := range map[string]Action{"": Undecided, graph.OnRemoveDelete: Delete, graph.OnRemoveForget: Forget} {
+		f := newFixture(t)
+		f.host["k1"] = "original"
+		f.apply(res(t, "a", "k1", "v"))
+		b := res(t, "a", "k2", "v")
+		b.Lifecycle.OnRemove = on
+		p := f.plan(b)
+		if got := actions(p); got != "kv.a:replace" || p.Changes[0].OldAction != want {
+			t.Fatalf("on_remove %q: %s, %+v", on, got, p.Changes)
+		}
+		if on == "" {
+			if len(p.Problems) != 1 || !strings.Contains(p.Problems[0].Message, "lifecycle {") {
+				t.Fatalf("problems: %+v", p.Problems)
+			}
+			continue
+		}
+		f.apply(b)
+		if _, left := f.host["k1"]; left != (want == Forget) {
+			t.Fatalf("on_remove %q: host %v", on, f.host)
+		}
+	}
+}
+
+// An on_remove added to a resource changes nothing on the host, but the plan
+// says that an apply has to record it: it decides once the resource is gone.
+func TestLifecycleIsRecorded(t *testing.T) {
+	f := newFixture(t)
+	f.host["k1"] = "original"
+	a := res(t, "a", "k1", "v")
+	f.apply(a)
+	if p := f.plan(a); !p.Done() {
+		t.Fatalf("plan %+v", p)
+	}
+	a.Lifecycle.OnRemove = graph.OnRemoveForget
+	if p := f.plan(a); !p.Empty() || p.Done() || strings.Join(p.Unrecorded, " ") != "kv.a" {
+		t.Fatalf("plan %+v", p)
+	}
+	f.apply(a)
+	if p := f.plan(a); !p.Done() {
+		t.Fatalf("plan %+v", p)
+	}
+	if got := actions(f.apply()); got != "kv.a:forget" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+// prevent_destroy blocks deletes only.
+func TestPreventDestroyAllowsForget(t *testing.T) {
+	f := newFixture(t)
+	a := res(t, "a", "k1", "v")
+	a.Lifecycle.PreventDestroy = true
+	f.apply(a)
+	forget := &graph.Graph{Removed: []graph.Removed{{From: "kv.a", OnRemove: graph.OnRemoveForget}}}
+	if got := actions(f.applyGraph(forget)); got != "kv.a:forget" || f.host["k1"] != "v" {
+		t.Fatalf("got %s, host %v", got, f.host)
+	}
+	f.apply(a)
+	forget.Removed[0].OnRemove = graph.OnRemoveDelete
+	if _, err := f.engine.Plan(context.Background(), forget); err == nil {
+		t.Fatal("planned a delete of a prevent_destroy resource")
+	}
+}
+
+// An import block makes what is there tend's own, one tend adopted before
+// too, and creates what is not there.
+func TestImport(t *testing.T) {
+	f := newFixture(t)
+	a, b, c := res(t, "a", "k1", "v"), res(t, "b", "k2", "v"), res(t, "c", "k3", "v")
+	f.host["k1"], f.host["k2"] = "original", "original"
+	f.apply(a)
+	g := graphOf(a, b, c)
+	g.Imports = []graph.Import{{To: "kv.a"}, {To: "kv.b"}, {To: "kv.c"}}
+	if got := actions(f.applyGraph(g)); got != "kv.a:import(import) kv.b:create(import) kv.c:create" {
+		t.Fatalf("got %s", got)
+	}
+	for _, addr := range []string{"kv.a", "kv.b", "kv.c"} {
+		if got := f.ownership(addr); got != state.Owned {
+			t.Fatalf("%s: %s", addr, got)
+		}
+	}
+	if p := f.applyGraph(g); !p.Empty() {
+		t.Fatalf("not converged: %s", actions(p))
+	}
+	f.apply()
+	if len(f.host) != 0 {
+		t.Fatalf("host: %v", f.host)
+	}
+
+	g.Imports = []graph.Import{{To: "kv.nope"}}
+	if _, err := f.engine.Plan(context.Background(), g); err == nil {
+		t.Fatal("imported a resource that is not in the graph")
+	}
+	g.Imports = []graph.Import{{To: "kv.a", ID: "k1"}}
+	if _, err := f.engine.Plan(context.Background(), g); err == nil || !strings.Contains(err.Error(), "takes no id") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// tend import: an adopted record is owned at once, and what tend does not
+// manage yet once the next apply takes it over.
+func TestImportCommand(t *testing.T) {
+	f := newFixture(t)
+	a, b := res(t, `a["x"]`, "k1", "v"), res(t, `a["y"]`, "k2", "v")
+	f.host["k1"], f.host["k2"] = "original", "original"
+	f.apply(a)
+	g := graphOf(a, b)
+	got, err := f.engine.Import(context.Background(), g, graph.Import{To: "kv.a"})
+	if err != nil || len(got) != 2 || got[0].Pending || !got[1].Pending {
+		t.Fatalf("%+v, %v", got, err)
+	}
+	if f.ownership(`kv.a["x"]`) != state.Owned {
+		t.Fatal("not owned")
+	}
+	if f.host["k2"] != "original" {
+		t.Fatalf("import changed the host: %v", f.host)
+	}
+	if got := actions(f.apply(a, b)); got != `kv.a["y"]:create(import)` {
+		t.Fatalf("got %s", got)
+	}
+	st, err := f.engine.Store.Load()
+	if err != nil || len(st.Imports) != 0 {
+		t.Fatalf("imports left: %v, %v", st.Imports, err)
+	}
+	for _, imp := range []graph.Import{{To: "kv.nope"}, {To: "kv.a", ID: "k1"}, {To: `kv.a["x"]`, ID: "k1"}} {
+		if _, err := f.engine.Import(context.Background(), g, imp); err == nil {
+			t.Fatalf("imported %+v", imp)
+		}
+	}
+}
+
+// kvSetting is the kv type with a setting when its value is "off", as a
+// package with absent is, and always one under a key starting with "set".
+type kvSetting struct{ kvImpl }
+
+func (kvSetting) Setting(c *resource.Ctx, s *kvSpec) bool {
+	return s.Value == "off" || strings.HasPrefix(s.Key, "set")
+}
+
+// A setting is never adopted, and removing it runs its Delete without a
+// decision.
+func TestSetting(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvSetting{f.kv()})
+	f.host["set"] = "original"
+	a := res(t, "a", "set", "v")
+	p := f.apply(a)
+	if got := actions(p); got != "kv.a:create" || !p.Changes[0].Setting {
+		t.Fatalf("got %s %+v", got, p.Changes)
+	}
+	p = f.applyGraph(graphOf())
+	if got := actions(p); got != "kv.a:delete" || !p.Changes[0].Setting || p.Changes[0].Ownership != "" {
+		t.Fatalf("got %s %+v", got, p.Changes)
+	}
+	// An import of one does nothing.
+	g := graphOf(a)
+	g.Imports = []graph.Import{{To: "kv.a"}}
+	if got := actions(f.applyGraph(g)); got != "kv.a:create" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+// A resource that stops being a setting is adopted when it is there, and
+// one that becomes a setting needs no decision any more.
+func TestSettingBecomesAResource(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvSetting{f.kv()})
+	f.host["k"] = "original"
+	f.apply(res(t, "a", "k", "off"))
+	if got := actions(f.apply(res(t, "a", "k", "on"))); got != "kv.a:update(adopt)" || f.ownership("kv.a") != state.Adopted {
+		t.Fatalf("got %s, %s", got, f.ownership("kv.a"))
+	}
+	if p := f.plan(); len(p.Problems) != 1 {
+		t.Fatalf("problems %+v", p.Problems)
+	}
+	f.apply(res(t, "a", "k", "off"))
+	if p := f.plan(); len(p.Problems) != 0 {
+		t.Fatalf("problems %+v", p.Problems)
+	}
+}
+
+// kvMark is the kv type found by a mark that tend leaves, as a cron job is:
+// the host's "?"+key is one like it, without the mark.
+type kvMark struct{ kvImpl }
+
+func (k kvMark) Match(c *resource.Ctx, s *kvSpec, imp *resource.Import) (*kvObserved, error) {
+	key := "?" + s.Key
+	if imp != nil && imp.ID != "" {
+		key = imp.ID
+	}
+	v, ok := k.host[key]
+	if !ok {
+		return nil, nil
+	}
+	return &kvObserved{Value: v}, nil
+}
+
+func (k kvMark) Claim(c *resource.Ctx, s *kvSpec, imp *resource.Import) error {
+	key := "?" + s.Key
+	if imp.ID != "" {
+		key = imp.ID
+	}
+	*k.calls = append(*k.calls, "claim "+key)
+	k.host[s.Key] = k.host[key]
+	delete(k.host, key)
+	return nil
+}
+
+func TestMatcherNeedsAnImport(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvMark{f.kv()})
+	a := res(t, "a", "k", "v")
+	f.host["?k"] = "old"
+
+	p, err := f.engine.Apply(context.Background(), graphOf(a), nil)
+	if !errors.Is(err, ErrUndecided) || len(p.Problems) != 1 || !strings.Contains(p.Problems[0].Message, "to = kv.a") || len(f.calls) != 0 {
+		t.Fatalf("err %v, plan %+v, calls %v", err, p, f.calls)
+	}
+
+	g := graphOf(a)
+	g.Imports = []graph.Import{{To: "kv.a"}}
+	p = f.applyGraph(g)
+	if got := actions(p); got != "kv.a:create(import)" || p.Changes[0].Diff[0].Old != "old" {
+		t.Fatalf("got %s %+v", got, p.Changes)
+	}
+	if got := strings.Join(f.calls, ", "); got != "claim ?k, create k" {
+		t.Fatalf("calls %s", got)
+	}
+	if p := f.applyGraph(g); !p.Empty() {
+		t.Fatalf("not converged: %s", actions(p))
+	}
+	// Its mark says it is tend's own, also without a record.
+	if err := f.engine.Store.Save(&state.State{Version: state.Version}); err != nil {
+		t.Fatal(err)
+	}
+	if got := actions(f.apply(a)); got != "kv.a:create" || f.ownership("kv.a") != state.Owned {
+		t.Fatalf("got %s, %s", got, f.ownership("kv.a"))
+	}
+	// Its mark lost by hand: creating it again would make a second one.
+	delete(f.host, "k")
+	f.host["?k"] = "v"
+	if p := f.plan(a); len(p.Problems) != 1 {
+		t.Fatalf("problems %+v", p.Problems)
+	}
+	f.calls = nil
+	if got := actions(f.applyGraph(g)); got != "kv.a:import(import)" || strings.Join(f.calls, ", ") != "claim ?k" {
+		t.Fatalf("got %s, calls %v", got, f.calls)
+	}
+	f.apply()
+	if len(f.host) != 0 {
+		t.Fatalf("host: %v", f.host)
+	}
+
+	// By id, from the command.
+	f.host["other"] = "old"
+	if _, err := f.engine.Import(context.Background(), graphOf(a), graph.Import{To: "kv.a", ID: "other"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := actions(f.apply(a)); got != "kv.a:create(import)" || f.host["k"] != "v" || len(f.host) != 1 {
+		t.Fatalf("got %s, host %v", got, f.host)
+	}
+}

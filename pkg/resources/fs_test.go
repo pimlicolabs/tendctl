@@ -6,13 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"os/user"
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -479,238 +477,6 @@ func TestEditPreview(t *testing.T) {
 	}
 }
 
-func TestBackupPath(t *testing.T) {
-	c := &resource.Ctx{BackupDir: "/var/lib/tend/backups"}
-	// Whole-path types pass the path as key: the names tend used before.
-	if got := backupPath(c, "/etc/hosts", "/etc/hosts"); got != "/var/lib/tend/backups/"+sha256Hex([]byte("/etc/hosts"))[:16]+"-hosts" {
-		t.Errorf("backupPath = %s", got)
-	}
-	a := backupPath(c, "file_replace /etc/x: /a/ -> \"b\"", "/etc/x")
-	b := backupPath(c, "file_replace /etc/x: /c/ -> \"d\"", "/etc/x")
-	if a == b || !strings.HasSuffix(a, "-x") {
-		t.Errorf("two keys: %s, %s", a, b)
-	}
-}
-
-func TestBackups(t *testing.T) {
-	dir := t.TempDir()
-	c := &resource.Ctx{Context: context.Background(), BackupDir: filepath.Join(dir, "backups")}
-	path := filepath.Join(dir, "f")
-	write(t, path, "original", 0o640)
-
-	b, err := copyToBackup(c, "key", path)
-	if err != nil || b != backupPath(c, "key", path) || read(t, b) != "original" {
-		t.Fatalf("copyToBackup: %s, %v", b, err)
-	}
-	if fi, _ := os.Stat(b); fi.Mode().Perm() != 0o640 {
-		t.Fatalf("backup mode %v", fi.Mode())
-	}
-	if fi, _ := os.Stat(c.BackupDir); fi.Mode().Perm() != 0o700 {
-		t.Fatalf("backup dir mode %v", fi.Mode())
-	}
-
-	m, err := moveToBackup(c, "other", path)
-	if err != nil || m != backupPath(c, "other", path) || read(t, m) != "original" {
-		t.Fatalf("moveToBackup: %s, %v", m, err)
-	}
-	if _, err := os.Lstat(path); err == nil {
-		t.Fatal("moveToBackup left the path")
-	}
-
-	write(t, path, "tend's", 0o644)
-	if err := restoreBackup(m, path); err != nil || read(t, path) != "original" {
-		t.Fatalf("restoreBackup: %v", err)
-	}
-	if _, err := os.Lstat(m); err == nil {
-		t.Fatal("restoreBackup left the backup")
-	}
-	// Restoring again: the backup is gone, so nothing happens.
-	if err := restoreBackup(m, path); err != nil || read(t, path) != "original" {
-		t.Fatalf("second restoreBackup: %v", err)
-	}
-
-	// A directory moves to a backup and back.
-	tree := filepath.Join(dir, "tree")
-	os.MkdirAll(filepath.Join(tree, "sub"), 0o755)
-	write(t, filepath.Join(tree, "sub", "f"), "in a tree", 0o644)
-	m, err = moveToBackup(c, tree, tree)
-	if err != nil || read(t, filepath.Join(m, "sub", "f")) != "in a tree" {
-		t.Fatalf("moveToBackup of a tree: %v", err)
-	}
-	os.Symlink("/x", tree)
-	if err := restoreBackup(m, tree); err != nil || read(t, filepath.Join(tree, "sub", "f")) != "in a tree" {
-		t.Fatalf("restoreBackup of a tree: %v", err)
-	}
-
-	// A link is copied as a link, not the file it points to, and comes back
-	// as one once tend's file replaced it.
-	target, link := filepath.Join(dir, "target"), filepath.Join(dir, "link")
-	write(t, target, "the vendor's", 0o644)
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-	b, err = copyToBackup(c, link, link)
-	if got, lerr := os.Readlink(b); err != nil || lerr != nil || got != target {
-		t.Fatalf("copyToBackup of a link: %q, %v, %v", got, err, lerr)
-	}
-	os.Remove(link)
-	write(t, link, "tend's", 0o644)
-	// A copy over an older backup, a link, replaces the link and leaves
-	// what it points to alone.
-	if again, err := copyToBackup(c, link, link); err != nil || again != b || read(t, b) != "tend's" || read(t, target) != "the vendor's" {
-		t.Fatalf("copyToBackup over a link's backup: %v; target %q", err, read(t, target))
-	}
-	os.Remove(b)
-	os.Symlink(target, b)
-	if err := restoreBackup(b, link); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.Readlink(link); err != nil || got != target || read(t, target) != "the vendor's" {
-		t.Fatalf("restoreBackup of a link: %q, %v", got, err)
-	}
-	if _, err := copyToBackup(c, tree, tree); err == nil || !strings.Contains(err.Error(), "not a regular file or a symlink") {
-		t.Fatalf("copyToBackup of a directory: %v", err)
-	}
-}
-
-// listing describes every entry under root: path, type, mode, owner, mtime,
-// size and link target, sorted.
-func listing(t *testing.T, root string) []string {
-	t.Helper()
-	var out []string
-	err := filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(root, p)
-		st := fi.Sys().(*syscall.Stat_t)
-		e := fmt.Sprintf("%s %v %d:%d", rel, fi.Mode(), st.Uid, st.Gid)
-		switch {
-		case fi.Mode()&os.ModeSymlink != 0:
-			target, _ := os.Readlink(p)
-			e += " -> " + target + " " + fi.ModTime().String()
-		case fi.Mode().IsRegular():
-			e += fmt.Sprintf(" %d %s", fi.Size(), fi.ModTime())
-		case rel != ".":
-			e += " " + fi.ModTime().String()
-		}
-		out = append(out, e)
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func TestMoveSameFilesystem(t *testing.T) {
-	dir := t.TempDir()
-	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
-	write(t, src, "x", 0o644)
-	ino, _ := inode(t, src)
-	if err := move(src, dst); err != nil {
-		t.Fatal(err)
-	}
-	if i, _ := inode(t, dst); i != ino {
-		t.Fatal("not a rename")
-	}
-}
-
-// otherFilesystem returns a directory on another filesystem than dir, or
-// skips the test.
-func otherFilesystem(t *testing.T, dir string) string {
-	t.Helper()
-	other, err := os.MkdirTemp("/dev/shm", "tend-test-*")
-	if err != nil {
-		t.Skipf("no /dev/shm: %v", err)
-	}
-	t.Cleanup(func() { os.RemoveAll(other) })
-	a, _ := os.Stat(dir)
-	b, _ := os.Stat(other)
-	if a.Sys().(*syscall.Stat_t).Dev == b.Sys().(*syscall.Stat_t).Dev {
-		t.Skip("/dev/shm is on the same filesystem")
-	}
-	return other
-}
-
-func TestMoveAcrossFilesystems(t *testing.T) {
-	dir := t.TempDir()
-	other := otherFilesystem(t, dir)
-	src := filepath.Join(dir, "tree")
-	old := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
-	os.MkdirAll(filepath.Join(src, "sub"), 0o755)
-	write(t, filepath.Join(src, "file"), "content", 0o750)
-	os.Chtimes(filepath.Join(src, "file"), old, old)
-	os.Symlink("file", filepath.Join(src, "link"))
-	linkModTime(filepath.Join(src, "link"), old.Add(time.Hour))
-	write(t, filepath.Join(src, "sub", "inner"), "inner", 0o600)
-	os.Chmod(filepath.Join(src, "sub"), 0o700)
-	os.Chtimes(filepath.Join(src, "sub"), old, old)
-	xattrs := setXattr(filepath.Join(src, "file"), "user.tend-test", "kept") == nil
-	want := listing(t, src)
-
-	dst := filepath.Join(other, "tree")
-	if err := move(src, dst); err != nil {
-		t.Fatal(err)
-	}
-	if got := listing(t, dst); strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("listing:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
-	if _, err := os.Lstat(src); err == nil {
-		t.Fatal("src left")
-	}
-	if xattrs {
-		if v, err := getXattr(filepath.Join(dst, "file"), "user.tend-test"); err != nil || v != "kept" {
-			t.Fatalf("xattr %q, %v", v, err)
-		}
-	}
-	if left, _ := filepath.Glob(filepath.Join(other, ".tree.tend-move-*")); len(left) > 0 {
-		t.Fatalf("left %v", left)
-	}
-
-	// A single file and a single link move across too.
-	f := filepath.Join(dir, "f")
-	write(t, f, "f", 0o644)
-	if err := move(f, filepath.Join(other, "f")); err != nil || read(t, filepath.Join(other, "f")) != "f" {
-		t.Fatalf("file: %v", err)
-	}
-	l := filepath.Join(dir, "l")
-	os.Symlink("/somewhere", l)
-	if err := move(l, filepath.Join(other, "l")); err != nil {
-		t.Fatal(err)
-	}
-	if target, err := os.Readlink(filepath.Join(other, "l")); err != nil || target != "/somewhere" {
-		t.Fatalf("link: %q, %v", target, err)
-	}
-}
-
-func TestMoveAcrossFilesystemsRefusesAFIFO(t *testing.T) {
-	dir := t.TempDir()
-	other := otherFilesystem(t, dir)
-	src := filepath.Join(dir, "tree")
-	os.Mkdir(src, 0o755)
-	write(t, filepath.Join(src, "a"), "a", 0o644)
-	if err := syscall.Mkfifo(filepath.Join(src, "fifo"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	want := listing(t, src)
-	dst := filepath.Join(other, "tree")
-	err := move(src, dst)
-	if err == nil || !strings.Contains(err.Error(), "cannot copy a FIFO across filesystems") {
-		t.Fatalf("err = %v", err)
-	}
-	if _, err := os.Lstat(dst); err == nil {
-		t.Fatal("dst made")
-	}
-	if entries, _ := os.ReadDir(other); len(entries) > 0 {
-		t.Fatalf("left %v", entries)
-	}
-	if got := listing(t, src); strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("src changed: %v", got)
-	}
-}
-
 func TestWriteFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "f")
@@ -745,29 +511,6 @@ func TestWriteFile(t *testing.T) {
 	}
 	if fi, _ := os.Lstat(link); !fi.Mode().IsRegular() || read(t, target) != "target" {
 		t.Fatalf("link %v, target %q", fi.Mode(), read(t, target))
-	}
-}
-
-func TestCopyFile(t *testing.T) {
-	dir := t.TempDir()
-	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
-	write(t, src, "content", 0o751)
-	write(t, dst, "stale and longer", 0o644)
-	if err := copyFile(src, dst); err != nil {
-		t.Fatal(err)
-	}
-	if fi, _ := os.Stat(dst); read(t, dst) != "content" || fi.Mode().Perm() != 0o751 {
-		t.Fatalf("content %q, mode %v", read(t, dst), fi.Mode())
-	}
-	needXattr(t, src, "kept")
-	if err := copyFile(src, dst); err != nil {
-		t.Fatal(err)
-	}
-	if v, _ := getXattr(dst, "user.tend-test"); v != "kept" {
-		t.Fatalf("xattr %q", v)
-	}
-	if err := copyFile(dir, dst); err == nil {
-		t.Fatal("copied a directory")
 	}
 }
 
@@ -1243,33 +986,5 @@ func TestOwnTreeAsRoot(t *testing.T) {
 	}
 	if got, want := owner(at("HEAD"))+" "+owner(at("objects/ab")), skipped+" "+mine; got != want {
 		t.Errorf("HEAD and objects/ab: %s, want %s", got, want)
-	}
-
-	// setTreeIDs puts back what treeIDs recorded, and leaves alone what
-	// it did not record.
-	ids, err := treeIDs(c, root)
-	if err != nil || ids[at("HEAD")] != [2]uint32{0, 0} || ids[at("objects/ab/cdef")] != [2]uint32{uint32(uid), 0} {
-		t.Fatalf("treeIDs = %v, %v", ids, err)
-	}
-	if err := ownTree(c, root, 0, 0); err != nil {
-		t.Fatal(err)
-	}
-	write(t, at("objects/new"), "new", 0o644)
-	if err := os.Lchown(at("objects/new"), uid, gid); err != nil {
-		t.Fatal(err)
-	}
-	if err := setTreeIDs(c, root, ids); err != nil {
-		t.Fatal(err)
-	}
-	again, err := treeIDs(c, root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again[at("objects/new")] != [2]uint32{uint32(uid), uint32(gid)} {
-		t.Errorf("objects/new: %v, want it left %d:%d", again[at("objects/new")], uid, gid)
-	}
-	delete(again, at("objects/new"))
-	if !maps.Equal(again, ids) {
-		t.Errorf("after setTreeIDs: %v,\nwant %v", again, ids)
 	}
 }

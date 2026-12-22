@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 A Rust program installed with cargo install, built from crates.io, a git repository or a local directory: for every user, as root, into `/usr/local`, with its executables in `/usr/local/bin`; or for one user, as them, into `~/.local`, with its executables in `~/.local/bin`.
 
-cargo must be installed first: the user's rustup cargo when there is one, else the one on PATH. tend manages its version when set, its source, its features, and that its executables are in place, reading cargo's own records, so plans work before cargo is installed.
+cargo must be installed first: the user's rustup cargo when there is one, else the one on PATH. tend manages its version when set, its source, its features, and that its executables are in place, reading cargo's own records, so plans work before cargo is installed. A change in triggers rebuilds it.
 
-Removing a crate tend installed uninstalls it; removing an adopted one rebuilds it as cargo had recorded it, if tend changed it. A change in triggers rebuilds it.
+Removing it uninstalls the crate.
 
 ## Example
 

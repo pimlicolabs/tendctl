@@ -125,33 +125,88 @@ func TestSwapActive(t *testing.T) {
 }
 
 func TestSwapSteps(t *testing.T) {
-	on := func(size string) *swapState { return &swapState{Size: size, Mode: "0600", Owner: "root", Active: true} }
 	file := func(size, mode, owner string, active bool) swapObserved {
 		return swapObserved{Size: size, Mode: mode, Owner: owner, Active: active}
 	}
+	on := func(size string) swapObserved { return file(size, "0600", "root", true) }
+	var none swapObserved
 	for _, c := range []struct {
-		name string
-		cur  swapObserved
-		want *swapState
-		out  string
+		name      string
+		cur, want swapObserved
+		out       string
 	}{
-		{"new", swapObserved{}, on("64M"), "make fstab swapon"},
-		{"converged", file("64M", "0600", "root", true), on("64M"), "fstab"},
+		{"new", none, on("64M"), "make fstab swapon"},
+		{"converged", on("64M"), on("64M"), "fstab"},
 		{"turned off by hand", file("64M", "0600", "root", false), on("64M"), "fstab swapon"},
 		{"chmod by hand", file("64M", "0644", "root", true), on("64M"), "chown, chmod fstab"},
 		{"other owner", file("64M", "0600", "daemon", false), on("64M"), "chown, chmod fstab swapon"},
-		{"resized", file("64M", "0600", "root", true), on("128M"), "swapoff make fstab swapon"},
+		{"resized", on("64M"), on("128M"), "swapoff make fstab swapon"},
 		{"resized while off", file("64M", "0644", "root", false), on("128M"), "make fstab swapon"},
-		{"absent, active", file("64M", "0600", "root", true), nil, "swapoff remove fstab"},
-		{"absent, off", file("64M", "0600", "root", false), nil, "remove fstab"},
-		{"absent, none", swapObserved{}, nil, "fstab"},
-		{"put back inactive", file("64M", "0600", "root", true), &swapState{Size: "64M", Mode: "0600", Owner: "root"}, "swapoff fstab"},
-		{"put back made", swapObserved{}, &swapState{Size: "67112960B", Mode: "0644", Owner: "daemon", Active: true}, "make chown, chmod fstab swapon"},
-		{"put back as 0600 root", swapObserved{}, &swapState{Size: "1G", Mode: "0600", Owner: "root"}, "make fstab"},
+		{"deleted, active", on("64M"), none, "swapoff remove fstab"},
+		{"deleted, off", file("64M", "0600", "root", false), none, "remove fstab"},
+		{"deleted already", none, none, "fstab"},
+		{"rolled back to inactive", on("64M"), file("64M", "0600", "root", false), "swapoff fstab"},
+		{"rolled back after a resize", none, file("67112960B", "0644", "daemon", true), "make chown, chmod fstab swapon"},
 	} {
 		if got := strings.Join(swapSteps(c.cur, c.want), " "); got != c.out {
 			t.Errorf("%s: %q, want %q", c.name, got, c.out)
 		}
+	}
+}
+
+// TestSwapFileDelete: removal turns the file off and deletes it with its
+// entries; a file gone already leaves the entries to delete, and absent
+// nothing at all.
+func TestSwapFileDelete(t *testing.T) {
+	bootedAt(t, filepath.Join(t.TempDir(), "none"))
+	dir := t.TempDir()
+	onPath(t, dir)
+	off := fakeTool(t, dir, "swapoff", "")
+	fstab, swaps := filepath.Join(dir, "fstab"), filepath.Join(dir, "swaps")
+	fstabAt(t, fstab)
+	old := swapsPath
+	swapsPath = swaps
+	t.Cleanup(func() { swapsPath = old })
+	path := filepath.Join(dir, "swapfile")
+	write := func(p, content string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(swaps, path+" file 2044 0 -2\n")
+	write(fstab, "# fstab\n"+path+" none swap defaults 0 0\n")
+	page := make([]byte, 2<<20)
+	copy(page[os.Getpagesize()-10:], "SWAPSPACE2")
+	write(path, string(page))
+	c := &resource.Ctx{Context: context.Background()}
+
+	absent := &SwapFileSpec{Path: path, Absent: true}
+	if !(swapFileImpl{}).Setting(c, absent) || (swapFileImpl{}).Setting(c, &SwapFileSpec{Path: path, Size: "2M"}) {
+		t.Fatal("only absent is a setting")
+	}
+	if err := (swapFileImpl{}).Delete(c, absent, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("absent: %v", err)
+	}
+
+	s := &SwapFileSpec{Path: path, Size: "1G"}
+	for range 2 {
+		if err := (swapFileImpl{}).Delete(c, s, struct{}{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("left: %v", err)
+		}
+		if b, _ := os.ReadFile(fstab); string(b) != "# fstab\n" {
+			t.Fatalf("fstab: %q", b)
+		}
+		if got := readLines(t, off); !reflect.DeepEqual(got, []string{path}) {
+			t.Fatalf("swapoff ran with %q", got)
+		}
+		write(fstab, "# fstab\n"+path+" none swap defaults 0 0\n") // for the second run
 	}
 }
 
@@ -178,9 +233,6 @@ func TestReadSwap(t *testing.T) {
 	o, err := readSwap(path)
 	if err != nil || o.Size != "2M" || o.Mode != "0600" || o.Owner == "" || !o.Active {
 		t.Fatalf("swap file: %+v %v", o, err)
-	}
-	if st := o.state(); st == nil || *st != (swapState{Size: "2M", Mode: "0600", Owner: o.Owner, Active: true}) {
-		t.Fatalf("state: %+v", st)
 	}
 
 	// Under a symlinked directory: /proc/swaps lists where it leads.

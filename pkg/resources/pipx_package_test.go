@@ -2,9 +2,7 @@ package resources
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"os/user"
@@ -15,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestPipxPackageSpecNormalize(t *testing.T) {
@@ -176,15 +173,12 @@ func TestParsePipxMetadata(t *testing.T) {
 		}
 		// pipx 1.7.1's sample has nothing injected; the others have six,
 		// injected as "Six".
-		inject, record := []string{"six"}, &pipxRecord{Source: "pycowsay==0.0.0.1", Version: "0.0.0.1", Inject: []string{"six"}}
+		inject := []string{"six"}
 		if version == "1.7.1" {
-			inject, record.Inject = nil, nil
+			inject = nil
 		}
 		if got := m.injected(); !slices.Equal(got, inject) {
 			t.Errorf("%s: injected %q", version, got)
-		}
-		if got := m.record(); got.Source != record.Source || got.Version != record.Version || got.IncludeDeps || !slices.Equal(got.Inject, record.Inject) {
-			t.Errorf("%s: record %+v", version, got)
 		}
 	}
 
@@ -222,9 +216,6 @@ func TestParsePipxMetadata(t *testing.T) {
 	}
 	if got := m.injected(); !slices.Equal(got, []string{"six", "typing-extensions"}) {
 		t.Errorf("injected: %q", got)
-	}
-	if got := m.record(); got.Source != "/srv/b.whl" || got.Version != "24.4.2" || !got.IncludeDeps || !slices.Equal(got.Inject, []string{"six", "typing-extensions"}) {
-		t.Errorf("record: %+v", got)
 	}
 
 	for _, bad := range []string{``, `{`, `[]`, `{}`, `{"main_package": {}}`, `{"main_package": {"package": 7}}`, `{"main_package": {"package": "x", "apps": "x"}}`} {
@@ -776,82 +767,6 @@ func TestPipxPipArgs(t *testing.T) {
 	}
 }
 
-func TestPipxRestoreRecord(t *testing.T) {
-	orig := pipxMetadata{
-		MainPackage: pipxPackage{Package: "tool", PackageOrURL: "tool", PackageVersion: "1.0", PipArgs: []string{"--find-links", "/srv/w x"}, IncludeDependencies: true},
-		InjectedPackages: map[string]pipxPackage{
-			"Six":  {PackageOrURL: "six", PackageVersion: "1.16.0"},
-			"plug": {PackageOrURL: "https://h/plug.whl", PackageVersion: "2.0", PipArgs: []string{"--no-deps"}, IncludeApps: true, IncludeDependencies: true},
-			"toml": {PackageVersion: "0.10.2"},
-		},
-		VenvArgs: []string{"--system-site-packages"},
-	}
-	// As tend's reinstall left it: another version, six upgraded, plug
-	// and toml dropped, a new package injected.
-	now := &pipxMetadata{
-		MainPackage: pipxPackage{Package: "tool", PackageOrURL: "tool==2.0", PackageVersion: "2.0", PipArgs: []string{"--find-links", "/srv/w x"}},
-		InjectedPackages: map[string]pipxPackage{
-			"six":  {PackageOrURL: "six", PackageVersion: "1.17.0"},
-			"yaml": {PackageOrURL: "yaml", PackageVersion: "6.0"},
-		},
-		VenvArgs: []string{"--system-site-packages"},
-	}
-	// The packages it had injected, as pipx injected them then, and six as
-	// it is injected now: its version is not tend's.
-	injects := func(six string) []pipxStep {
-		return []pipxStep{
-			{Args: []string{"inject", "--pip-args=--no-deps", "--include-apps", "--include-deps", "tool", "https://h/plug.whl"}, Package: "plug"},
-			{Args: []string{"inject", "tool", "six"}, Hold: "six==" + six, Package: "six"},
-			{Args: []string{"inject", "tool", "toml"}, Hold: "toml==0.10.2", Package: "toml"},
-		}
-	}
-	install := []string{"install", "--python", "/usr/bin/python3.11", `--pip-args=--find-links /srv/w\ x`, "--system-site-packages", "--include-deps"}
-	for _, tc := range []struct {
-		spec PipxPackageSpec
-		now  *pipxMetadata
-		want []pipxStep
-	}{
-		// The version the spec set goes back to the original.
-		{PipxPackageSpec{Name: "tool", Version: "2.0"}, now, append([]pipxStep{{Args: append(slices.Clone(install), "tool"), Hold: "tool==1.0"}}, injects("1.17.0")...)},
-		// So does one that came with the spec's source.
-		{PipxPackageSpec{Name: "tool", Source: "/srv/tool-2.0.whl"}, now, append([]pipxStep{{Args: append(slices.Clone(install), "tool"), Hold: "tool==1.0"}}, injects("1.17.0")...)},
-		// A source and version tend never managed stay as recorded now.
-		{PipxPackageSpec{Name: "tool"}, now, append([]pipxStep{{Args: append(slices.Clone(install), "tool==2.0")}}, injects("1.17.0")...)},
-		// pipx's record unreadable now: the original.
-		{PipxPackageSpec{Name: "tool"}, nil, append([]pipxStep{{Args: append(slices.Clone(install), "tool"), Hold: "tool==1.0"}}, injects("1.16.0")...)},
-	} {
-		if got := pipxSteps("tool", "/usr/bin/python3.11", pipxRestoreRecord(orig, tc.now, &tc.spec)); !pipxStepsEqual(got, tc.want) {
-			t.Errorf("spec %+v:\n%q\nwant\n%q", tc.spec, got, tc.want)
-		}
-	}
-
-	// A URL or path, and nothing else recorded: as it is.
-	for _, src := range []string{"https://h/tool-1.0-py3-none-any.whl", "/srv/tool"} {
-		m := pipxMetadata{MainPackage: pipxPackage{Package: "tool", PackageOrURL: src, PackageVersion: "1.0"}}
-		if got := pipxSteps("tool", "", pipxRestoreRecord(m, now, &PipxPackageSpec{Name: "tool", Version: "2.0"})); !pipxStepsEqual(got, []pipxStep{{Args: []string{"install", "--system-site-packages", src}}}) {
-			t.Errorf("%s: %q", src, got)
-		}
-	}
-
-	// Pinned by hand, then upgraded by hand (pipx records the bare name),
-	// with an unpinned spec that injected six: six goes, the upgrade
-	// stays, held to the version installed, from what pipx records now,
-	// which allows it.
-	pinned := pipxMetadata{MainPackage: pipxPackage{Package: "pycowsay", PackageOrURL: "pycowsay==0.0.0.1", PackageVersion: "0.0.0.1"}}
-	upgraded := &pipxMetadata{
-		MainPackage:      pipxPackage{Package: "pycowsay", PackageOrURL: "pycowsay", PackageVersion: "0.0.0.2"},
-		InjectedPackages: map[string]pipxPackage{"six": {PackageOrURL: "six", PackageVersion: "1.17.0"}},
-	}
-	if got := pipxSteps("pycowsay", "", pipxRestoreRecord(pinned, upgraded, &PipxPackageSpec{Name: "pycowsay", Inject: []string{"six"}})); !pipxStepsEqual(got, []pipxStep{{Args: []string{"install", "pycowsay"}, Hold: "pycowsay==0.0.0.2"}}) {
-		t.Errorf("upgraded by hand: %q", got)
-	}
-	// Extras, and the version the spec set: back to the original's.
-	extras := pipxMetadata{MainPackage: pipxPackage{Package: "t", PackageOrURL: "t[x]", PackageVersion: "1.0"}}
-	if got := pipxSteps("t", "", pipxRestoreRecord(extras, &pipxMetadata{MainPackage: pipxPackage{Package: "t", PackageOrURL: "t[x]==2.0", PackageVersion: "2.0"}}, &PipxPackageSpec{Name: "t", Version: "2.0"})); !pipxStepsEqual(got, []pipxStep{{Args: []string{"install", "t[x]"}, Hold: "t==1.0"}}) {
-		t.Errorf("extras: %q", got)
-	}
-}
-
 func TestPipxRedact(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"http://deploytoken:s3cret@127.0.0.1:8765/t-1.0-py3-none-any.whl", "http://deploytoken:****@127.0.0.1:8765/t-1.0-py3-none-any.whl"},
@@ -868,32 +783,6 @@ func TestPipxRedact(t *testing.T) {
 	} {
 		if got := pipxRedact(tc.in); got != tc.want {
 			t.Errorf("pipxRedact(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-}
-
-func TestPipxKept(t *testing.T) {
-	orig := &pipxRecord{Source: "pycowsay==0.0.0.1", Version: "0.0.0.1", Inject: []string{"typing-extensions"}}
-	for _, tc := range []struct {
-		now  *pipxRecord
-		spec PipxPackageSpec
-		kept bool
-	}{
-		{&pipxRecord{Source: "pycowsay==0.0.0.1", Version: "0.0.0.1", Inject: []string{"typing-extensions"}}, PipxPackageSpec{Version: "0.0.0.1"}, true},
-		// Version and source count only when the spec set them.
-		{&pipxRecord{Source: "pycowsay", Version: "0.0.0.2", Inject: []string{"typing-extensions"}}, PipxPackageSpec{}, true},
-		{&pipxRecord{Source: "pycowsay==0.0.0.2", Version: "0.0.0.2", Inject: []string{"typing-extensions"}}, PipxPackageSpec{Version: "0.0.0.2"}, false},
-		{&pipxRecord{Source: "/srv/p.whl", Version: "0.0.0.1", Inject: []string{"typing-extensions"}}, PipxPackageSpec{Source: "/srv/p.whl"}, false},
-		{&pipxRecord{Source: "/srv/p.whl", Version: "0.0.0.1", Inject: []string{"typing-extensions"}}, PipxPackageSpec{Version: "0.0.0.1"}, true},
-		// What it includes and injects always.
-		{&pipxRecord{Source: "pycowsay==0.0.0.1", Version: "0.0.0.1", IncludeDeps: true, Inject: []string{"typing-extensions"}}, PipxPackageSpec{}, false},
-		{&pipxRecord{Source: "pycowsay==0.0.0.1", Version: "0.0.0.1", Inject: []string{"six"}}, PipxPackageSpec{}, false},
-		{&pipxRecord{Source: "pycowsay==0.0.0.1", Version: "0.0.0.1"}, PipxPackageSpec{}, false},
-		// pipx's record unreadable.
-		{nil, PipxPackageSpec{}, false},
-	} {
-		if got := pipxKept(tc.now, orig, &tc.spec); got != tc.kept {
-			t.Errorf("pipxKept(%+v, spec %+v) = %v", tc.now, tc.spec, got)
 		}
 	}
 }
@@ -1000,7 +889,7 @@ esac
 func TestPipxPackageWithFakePipx(t *testing.T) {
 	me := pipxTestUser(t)
 	var logs []string
-	c := &resource.Ctx{Context: context.Background(), BackupDir: t.TempDir(), Log: func(msg string) { logs = append(logs, msg) }}
+	c := &resource.Ctx{Context: context.Background(), Log: func(msg string) { logs = append(logs, msg) }}
 	home := t.TempDir()
 	fakeAccounts(t, map[string]string{me: home})
 	sc := pipxTestScope(me, home)
@@ -1040,7 +929,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 		}
 		os.Remove(log)
 	}
-	create := func(s *PipxPackageSpec) (pipxData, error) {
+	create := func(s *PipxPackageSpec) error {
 		t.Helper()
 		o, ok, err := pipxImpl{}.Read(c, s)
 		if err != nil {
@@ -1050,7 +939,14 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 		if ok {
 			existing = &o
 		}
-		return pipxImpl{}.Create(c, s, existing)
+		_, err = pipxImpl{}.Create(c, s, existing)
+		return err
+	}
+	remove := func(s *PipxPackageSpec) {
+		t.Helper()
+		if err := (pipxImpl{}).Delete(c, s, struct{}{}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	update := func(s *PipxPackageSpec) error {
 		t.Helper()
@@ -1058,7 +954,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("Read: %v, %v", ok, err)
 		}
-		return pipxImpl{}.Update(c, s, o, pipxData{})
+		return pipxImpl{}.Update(c, s, o, struct{}{})
 	}
 	converged := func(s *PipxPackageSpec) {
 		t.Helper()
@@ -1094,32 +990,12 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 		}
 		return st.Ino
 	}
-	recorded := func(d pipxData) string {
-		t.Helper()
-		b, err := os.ReadFile(d.Original)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m, err := parsePipxMetadata(b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return m.MainPackage.PackageOrURL
-	}
-	original := func(m string) pipxData {
-		t.Helper()
-		p := filepath.Join(t.TempDir(), "pipx_metadata.json")
-		if err := os.WriteFile(p, []byte(m), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return pipxData{Original: p}
-	}
 
 	// Installed, then injected, and checked.
 	ctlFile("extra", "tool-old")
 	tool := spec(PipxPackageSpec{Name: "tool", Version: "1.0", Inject: []string{"six"}})
-	if d, err := create(tool); err != nil || d.Original != "" {
-		t.Fatalf("Create = %+v, %v", d, err)
+	if err := create(tool); err != nil {
+		t.Fatal(err)
 	}
 	runs("install tool==1.0", "inject tool six")
 	converged(tool)
@@ -1205,15 +1081,11 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	converged(tool)
 
 	// Removing it uninstalls it.
-	if err := (pipxImpl{}).Delete(c, tool, state.Owned, pipxData{}); err != nil {
-		t.Fatal(err)
-	}
+	remove(tool)
 	runs("uninstall tool")
 	gone("tool")
 	// Again: nothing to do.
-	if err := (pipxImpl{}).Delete(c, tool, state.Owned, pipxData{}); err != nil {
-		t.Fatal(err)
-	}
+	remove(tool)
 	runs()
 
 	// A package to inject that it depends on counts as injected: pipx is
@@ -1221,34 +1093,32 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	// the next plan is empty.
 	ctlFile("requires", "six\n")
 	dep := spec(PipxPackageSpec{Name: "tool", Inject: []string{"six", "toml"}})
-	if _, err := create(dep); err != nil {
+	if err := create(dep); err != nil {
 		t.Fatal(err)
 	}
 	runs("install tool", "inject tool toml")
 	converged(dep)
-	if err := (pipxImpl{}).Delete(c, dep, state.Owned, pipxData{}); err != nil {
-		t.Fatal(err)
-	}
+	remove(dep)
 	runs("uninstall tool")
 	os.Remove(filepath.Join(ctl, "requires"))
 
 	// A failed create leaves nothing: a version other than the pinned
 	// one, a source holding another package, a command another file
 	// holds, pipx's own failure.
-	if _, err := create(bad); err == nil || err.Error() != "tool==3.0 installed version 0.0, not 3.0" {
+	if err := create(bad); err == nil || err.Error() != "tool==3.0 installed version 0.0, not 3.0" {
 		t.Fatalf("bad version: %v", err)
 	}
 	runs("install tool==3.0", "uninstall tool")
 	gone("tool")
 	ctlFile("holds", "other\n")
-	if _, err := create(spec(PipxPackageSpec{Name: "tool", Source: "/srv/other.whl", Inject: []string{"six"}})); err == nil || err.Error() != "source /srv/other.whl holds package other, not tool" {
+	if err := create(spec(PipxPackageSpec{Name: "tool", Source: "/srv/other.whl", Inject: []string{"six"}})); err == nil || err.Error() != "source /srv/other.whl holds package other, not tool" {
 		t.Fatalf("another package: %v", err)
 	}
 	runs("install /srv/other.whl", "uninstall other")
 	gone("tool", "other")
 	os.MkdirAll(sc.Bin, 0o755)
 	os.WriteFile(filepath.Join(sc.Bin, "tool"), []byte("mine"), 0o755)
-	if _, err := create(spec(PipxPackageSpec{Name: "tool"})); err == nil || err.Error() != sc.Bin+"/tool is not tool's command: remove what is there, or the application that provides it" {
+	if err := create(spec(PipxPackageSpec{Name: "tool"})); err == nil || err.Error() != sc.Bin+"/tool is not tool's command: remove what is there, or the application that provides it" {
 		t.Fatalf("a foreign command: %v", err)
 	}
 	runs("install tool", "uninstall tool")
@@ -1257,166 +1127,71 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	}
 	os.Remove(filepath.Join(sc.Bin, "tool"))
 	ctlFile("fail", "")
-	if _, err := create(spec(PipxPackageSpec{Name: "tool"})); err == nil || !strings.Contains(err.Error(), "Error installing tool.") {
+	if err := create(spec(PipxPackageSpec{Name: "tool"})); err == nil || !strings.Contains(err.Error(), "Error installing tool.") {
 		t.Fatalf("pipx failing: %v", err)
 	}
 	runs("install tool")
 	os.Remove(filepath.Join(ctl, "fail"))
 	// A Python that is not installed: nothing runs.
-	if _, err := create(spec(PipxPackageSpec{Name: "tool", Python: "python3.98"})); err == nil ||
+	if err := create(spec(PipxPackageSpec{Name: "tool", Python: "python3.98"})); err == nil ||
 		err.Error() != "python3.98 is not installed: install it first, with an apt_package or dnf_package in depends_on" {
 		t.Fatalf("missing python: %v", err)
 	}
 	runs()
 
-	// Adopted as pipx recorded it, with nothing to change: nothing runs,
-	// and removal keeps it, and its copy of pipx's record goes.
+	// Adopted with nothing to change: nothing runs. Removal uninstalls it.
 	orig := spec(PipxPackageSpec{Name: "tool", Version: "1.0", Inject: []string{"six"}})
-	if _, err := create(orig); err != nil {
-		t.Fatal(err)
-	}
-	runs("install tool==1.0", "inject tool six")
-	d, err := create(orig)
-	if err != nil || !strings.HasPrefix(d.Original, c.BackupDir+"/") || recorded(d) != "tool==1.0" {
-		t.Fatalf("adopt = %+v, %v", d, err)
-	}
-	runs()
-	if err := (pipxImpl{}).Delete(c, orig, state.Adopted, d); err != nil {
+	byHand("install", "tool==1.0")
+	byHand("inject", "tool", "six")
+	if err := create(orig); err != nil {
 		t.Fatal(err)
 	}
 	runs()
-	if _, err := os.Stat(d.Original); err == nil {
-		t.Fatal("the copy of pipx's record is left")
-	}
-
-	// An adoption that fails puts it back as it was, and keeps no copy of
-	// pipx's record.
+	// An adoption that fails puts the environment back.
 	changed := spec(PipxPackageSpec{Name: "tool", Version: "2.0"})
 	ctlFile("fail", "")
-	if _, err := create(changed); err == nil {
+	if err := create(changed); err == nil {
 		t.Fatal("adopted with a failing install")
 	}
 	os.Remove(filepath.Join(ctl, "fail"))
 	runs(onPy + "tool==2.0")
 	converged(orig)
-	if left, _ := os.ReadDir(c.BackupDir); len(left) > 0 {
-		t.Fatalf("backups left: %v", left)
-	}
-
-	// Adopted and changed: removal puts back what the last spec managed.
-	if d, err = create(changed); err != nil || recorded(d) != "tool==1.0" {
-		t.Fatalf("adopt = %+v, %v", d, err)
-	}
-	runs(onPy + "tool==2.0")
-	converged(changed)
-	if err := (pipxImpl{}).Delete(c, changed, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	runs(onPy+"tool==1.0", "inject tool six", "held six==1.0")
-	converged(orig)
-
-	// A restore that cannot install the original leaves what tend
-	// installed, and keeps the record: the next removal restores it.
-	if d, err = create(changed); err != nil {
+	if err := create(changed); err != nil {
 		t.Fatal(err)
 	}
 	runs(onPy + "tool==2.0")
-	ctlFile("fail", "")
-	if err := (pipxImpl{}).Delete(c, changed, state.Adopted, d); err == nil || !strings.HasPrefix(err.Error(), "cannot restore tool: ") ||
-		!strings.Contains(err.Error(), "Error installing tool==1.0.") || !strings.HasSuffix(err.Error(), `; set lifecycle { on_remove = "forget" } to remove the resource without restoring it`) {
-		t.Fatalf("failed restore: %v", err)
-	}
-	runs(onPy + "tool==1.0")
 	converged(changed)
-	os.Remove(filepath.Join(ctl, "fail"))
-	if err := (pipxImpl{}).Delete(c, changed, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	runs(onPy+"tool==1.0", "inject tool six", "held six==1.0")
-	converged(orig)
-	if _, err := os.Stat(d.Original); err == nil {
-		t.Fatal("the copy of pipx's record is left")
-	}
-	// Restored already: nothing to do.
-	if err := (pipxImpl{}).Delete(c, changed, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	runs()
-
-	// Pinned by hand, then upgraded by hand (pipx records the bare name),
-	// under an unpinned spec that injected six: removal drops six and keeps
-	// the upgrade, installing what pipx records now, held to the version
-	// installed; the original requirement would conflict with it. With
-	// what it injects as it was, nothing runs.
-	byHand("uninstall", "tool")
-	byHand("install", "tool")
-	byHand("inject", "tool", "six")
-	unpinned := spec(PipxPackageSpec{Name: "tool", Inject: []string{"six"}})
-	const record = `{"main_package": {"package": "tool", "package_or_url": "tool==0.5", "package_version": "0.5", "apps": ["tool"]}, "injected_packages": {%s}}`
-	if err := (pipxImpl{}).Delete(c, unpinned, state.Adopted, original(fmt.Sprintf(record, `"six": {"package_or_url": "six==0.9"}`))); err != nil {
-		t.Fatal(err)
-	}
-	runs()
-	if err := (pipxImpl{}).Delete(c, unpinned, state.Adopted, original(fmt.Sprintf(record, ``))); err != nil {
-		t.Fatal(err)
-	}
-	runs(onPy+"tool", "held tool==1.0")
-	if o, _, _ := (pipxImpl{}).Read(c, spec(PipxPackageSpec{Name: "tool", Version: "1.0"})); o.Version != "1.0" || len(o.Inject) != 0 {
-		t.Fatalf("restored: %+v", o)
-	}
+	remove(changed)
+	runs("uninstall tool")
+	gone("tool")
 
 	// A reinstall keeps what the spec leaves to pipx as pipx recorded it:
 	// the version pinned by hand, a package injected at a version, the
-	// Python. Removal then puts back only what tend changed.
-	byHand("uninstall", "tool")
+	// Python.
 	byHand("install", "tool==0.5")
 	byHand("inject", "tool", "six==0.9")
 	keeps := spec(PipxPackageSpec{Name: "tool", IncludeDeps: true, Inject: []string{"six"}})
-	if d, err = create(keeps); err != nil {
+	if err := create(keeps); err != nil {
 		t.Fatal(err)
 	}
 	runs(onPy+"--include-deps tool==0.5", "inject tool six==0.9")
 	converged(keeps)
-	if err := (pipxImpl{}).Delete(c, keeps, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	runs(onPy+"tool==0.5", "inject tool six==0.9")
-	if o, _, _ := (pipxImpl{}).Read(c, spec(PipxPackageSpec{Name: "tool", Version: "0.5", Inject: []string{"six"}})); o.Version != "0.5" || o.IncludeDeps || !slices.Equal(o.Inject, []string{"six"}) {
-		t.Fatalf("restored: %+v", o)
-	}
-	unpinned = spec(PipxPackageSpec{Name: "tool"})
-	// Nothing recorded at adoption: nothing to restore.
-	if err := (pipxImpl{}).Delete(c, unpinned, state.Adopted, pipxData{}); err != nil {
-		t.Fatal(err)
-	}
-	runs()
-	if err := (pipxImpl{}).Delete(c, unpinned, state.Owned, pipxData{}); err != nil {
-		t.Fatal(err)
-	}
-	runs("uninstall tool")
+	byHand("uninstall", "tool")
 
-	// Credentials pipx recorded in a source stay out of plans, undo data
-	// and logs: the restore that needs them reads them from the backup.
+	// Credentials pipx recorded in a source stay out of plans and logs,
+	// also when a reinstall uses them.
 	const secret = "https://tok:s3cret@h/tool-1.0.whl"
 	ctlFile("holds", "tool\n")
 	byHand("install", secret)
-	clean := spec(PipxPackageSpec{Name: "tool", Source: "https://h/tool-1.0.whl"})
-	if o, _, _ := (pipxImpl{}).Read(c, clean); o.Source != "https://tok:****@h/tool-1.0.whl" {
+	if o, _, _ := (pipxImpl{}).Read(c, spec(PipxPackageSpec{Name: "tool", Source: "https://h/tool-1.0.whl"})); o.Source != "https://tok:****@h/tool-1.0.whl" {
 		t.Fatalf("observed: %+v", o)
 	}
 	logs = nil
-	if d, err = create(clean); err != nil {
+	if err := create(spec(PipxPackageSpec{Name: "tool", IncludeDeps: true})); err != nil {
 		t.Fatal(err)
 	}
-	runs(onPy + "https://h/tool-1.0.whl")
-	if js, _ := json.Marshal(d); strings.Contains(string(js), "s3cret") || recorded(d) != secret {
-		t.Fatalf("undo data %s, backup %q", js, recorded(d))
-	}
-	if err := (pipxImpl{}).Delete(c, clean, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	runs(onPy + secret)
-	if !slices.Contains(logs, "pipx "+onPy+"https://tok:****@h/tool-1.0.whl") || slices.ContainsFunc(logs, func(l string) bool { return strings.Contains(l, "s3cret") }) {
+	runs(onPy + "--include-deps " + secret)
+	if !slices.Contains(logs, "pipx "+onPy+"--include-deps https://tok:****@h/tool-1.0.whl") || slices.ContainsFunc(logs, func(l string) bool { return strings.Contains(l, "s3cret") }) {
 		t.Fatalf("logs: %q", logs)
 	}
 	byHand("uninstall", "tool")
@@ -1425,14 +1200,12 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	// what is gone does not.
 	byHand("install", "tool")
 	t.Setenv("PATH", strings.Join(slices.DeleteFunc(filepath.SplitList(os.Getenv("PATH")), func(p string) bool { return p == ctl }), string(os.PathListSeparator)))
-	if _, err := create(spec(PipxPackageSpec{Name: "other"})); err == nil || err.Error() != "pipx is not installed: install it first, with an apt_package or dnf_package in depends_on" {
+	if err := create(spec(PipxPackageSpec{Name: "other"})); err == nil || err.Error() != "pipx is not installed: install it first, with an apt_package or dnf_package in depends_on" {
 		t.Fatalf("no pipx: %v", err)
 	}
-	if err := (pipxImpl{}).Delete(c, unpinned, state.Owned, pipxData{}); err == nil ||
-		err.Error() != `pipx is needed to remove pipx_package "tool (user `+me+`)": remove it before pipx (depends_on), or set lifecycle { on_remove = "forget" }` {
+	if err := (pipxImpl{}).Delete(c, spec(PipxPackageSpec{Name: "tool"}), struct{}{}); err == nil ||
+		err.Error() != `pipx is needed to remove pipx_package "tool (user `+me+`)": remove it before pipx (depends_on), or forget it (on_remove = "forget")` {
 		t.Fatalf("removal without pipx: %v", err)
 	}
-	if err := (pipxImpl{}).Delete(c, spec(PipxPackageSpec{Name: "other"}), state.Owned, pipxData{}); err != nil {
-		t.Fatal(err)
-	}
+	remove(spec(PipxPackageSpec{Name: "other"}))
 }

@@ -15,12 +15,10 @@ import (
 // Ctx is passed to every resource operation.
 type Ctx struct {
 	context.Context
-	// BackupDir is where resources keep copies of what they adopt.
-	BackupDir string
 	// DataDir is where a type keeps records of its own that Read needs and
-	// undo data cannot carry, such as archive's manifests. Types make it
-	// with os.MkdirAll(c.DataDir, 0o700) and delete their files there in
-	// Delete. It is not the backup directory: tend own prunes backups.
+	// its data in state cannot carry, such as archive's manifests. Types make
+	// it with os.MkdirAll(c.DataDir, 0o700) and delete their files there in
+	// Delete.
 	DataDir string
 	// Managed holds every path a resource in the graph manages: the IDs of
 	// path-claiming types (file, directory, symlink, ...), the paths of
@@ -37,14 +35,23 @@ type Ctx struct {
 	// Leaving holds the paths in Managed that only records leaving the
 	// config hold: their resource left it, or now has another path. Their
 	// removal deletes them, so they keep no directory above them in place.
+	// While a record is deleted, its path is among them too unless a
+	// resource in the config has that path on the host, such as an archive
+	// extracted into a directory that leaves the config: then it stays.
 	Leaving map[string]bool
-	// Declared maps "<type> <id>" of every resource in the config to its
-	// decoded spec (a *S of its type). A removal that would take along
-	// what one of them keeps leaves it in place, as a user's removal keeps
-	// the group of its name that a group resource manages; the spec tells
-	// a resource that keeps its object from one that wants it gone
-	// (absent).
+	// Declared maps "<type> <id>" of every resource in the config, and of
+	// every record that is forgotten, to its decoded spec (a *S of its
+	// type). A removal that would take along what one of them keeps leaves
+	// it in place, as a user's removal keeps the group of its name that a
+	// group resource manages; the spec tells a resource that keeps its
+	// object from one that wants it gone (absent). While the old record of a
+	// replaced resource is deleted first (DeleteBeforeReplace), the resource
+	// itself is not in it, but in Replacement.
 	Declared map[string]any
+	// Replacement is the decoded spec of the resource that is created right
+	// after the record being deleted, or nil: a file_line whose replacement
+	// wants the same line leaves it where it is.
+	Replacement any
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
 	once   map[string]error
@@ -109,7 +116,14 @@ func (c *Ctx) Logf(format string, args ...any) {
 }
 
 // Impl is what a resource type implements. S is its spec (what the config
-// says), O what it observes on the host, D the undo data it keeps in state.
+// says), O what it observes on the host, D the data it keeps in state for
+// Delete: only what deleting tend's own work needs and the spec does not
+// say, such as whether tend made a mount point's directory. It never holds
+// what was on the host before: tend does not put that back.
+//
+// A type finds what it manages by a stable ID, such as a path or a name, so
+// a resource that is already there is adopted. A type for which that does
+// not hold is a Setting or a Matcher.
 //
 // The engine compares Read with Desired to decide whether to update, and
 // Read with the observation recorded at the last apply to detect manual
@@ -123,9 +137,8 @@ type Impl[S, O, D any] interface {
 	// Desired is what Read returns once the resource has converged. An error
 	// means the desired state cannot be known, and fails the plan.
 	Desired(c *Ctx, s *S) (O, error)
-	// Create makes the resource exist as specified. existing is what was
-	// there before, or nil; when it is not nil the resource is adopted and
-	// the returned data must be enough for Delete to restore it.
+	// Create makes the resource exist as specified. existing is what Read
+	// found there before, or nil: Create then converges it.
 	Create(c *Ctx, s *S, existing *O) (D, error)
 	// Update converges an existing resource to its spec, from current: what
 	// Read returns, except that an attribute the lifecycle ignores
@@ -133,10 +146,45 @@ type Impl[S, O, D any] interface {
 	// value. Update changes only what differs from current, so it leaves
 	// such an attribute as it is, also while it converges others.
 	Update(c *Ctx, s *S, current O, data D) error
-	// Delete undoes the resource: removes it if it was created, restores the
-	// original if it was adopted. It works from state alone: s is the spec
-	// as of the last apply.
-	Delete(c *Ctx, s *S, own state.Ownership, data D) error
+	// Delete deletes the resource, whether tend created it or adopted it:
+	// the engine calls it only once that is decided. A Setting has nothing
+	// to delete: it leaves the value, and deletes the files tend wrote for
+	// it. Delete works from state alone: s is the spec as of the last apply.
+	Delete(c *Ctx, s *S, data D) error
+}
+
+// Setting is implemented by types that set a value the host always has,
+// such as its hostname, or that change text found by a pattern, rather than
+// manage a thing that is there or not. There is nothing to adopt or to
+// delete, so removing one never needs a decision; see Impl.Delete.
+//
+// Setting reports whether s is one: a spec that keeps something off the
+// host (absent) is, whatever the type.
+type Setting[S any] interface {
+	Setting(c *Ctx, s *S) bool
+}
+
+// Matcher is implemented by types whose resources have no ID on the host
+// until tend gives them one, such as a cron job, which is a line of a
+// crontab. Read finds only what carries that ID. What merely looks like the
+// resource could be anyone's, so it is taken over only by an import, and is
+// tend's own from then on.
+type Matcher[S, O any] interface {
+	// Match observes what on the host looks like s and carries no ID, or
+	// returns nil. Without an import (imp is nil) it is what would do the
+	// same as s beside it. An import can match more loosely, or name what
+	// to take over; more than one match is then an error.
+	Match(c *Ctx, s *S, imp *Import) (*O, error)
+	// Claim gives what Match finds for imp the ID of s, so Read finds it,
+	// and changes nothing else.
+	Claim(c *Ctx, s *S, imp *Import) error
+}
+
+// Import says that what is on the host already is to be tend's own.
+type Import struct {
+	// ID names what to take over, for a Matcher type; empty means what
+	// looks like the resource.
+	ID string
 }
 
 // Triggered is implemented by resource types that react when a resource
@@ -148,9 +196,6 @@ type Triggered[S any] interface {
 // DeleteBeforeReplace marks a type whose old and new identities can overlap
 // on the host. When its ID changes, the old record is removed before the new
 // resource is created.
-//
-// The plan's Adopt flag is computed while the old resource is still there,
-// so such a type must Delete from its undo data, not from ownership.
 type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 
 // DeleteLast marks a type whose removal fails while what was made through
@@ -162,8 +207,16 @@ type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 // its user, waits with it. A record that a resource's triggers list is
 // still removed first, so the trigger reacts to its removal, and so is one
 // that a record which must go first waits for: one a trigger lists, or a
-// path whose removal restores or keeps it, for a purging directory.
+// path that is forgotten, for a purging directory.
 type DeleteLast interface{ DeleteLast() }
+
+// Refiller marks a type that claims its path and has content of its own under
+// it that another resource can take, such as an archive one of whose entries
+// a file resource writes: when that resource's path leaves, Read misses the
+// entry and Update puts it back. A replaced record whose path is under one's
+// is therefore removed before the resources in the config are applied, not
+// after them, so one apply does both.
+type Refiller interface{ Refills() }
 
 // Needer is implemented by types whose resource needs an object another
 // resource type manages without naming it in an attribute, as a user needs
@@ -262,18 +315,23 @@ type Type struct {
 	id        func(spec any) string
 	read      func(c *Ctx, spec any) (map[string]any, bool, error)
 	desired   func(c *Ctx, spec any) (map[string]any, error)
-	create    func(c *Ctx, spec any) (json.RawMessage, state.Ownership, error)
+	create    func(c *Ctx, spec any) (data json.RawMessage, existed bool, err error)
 	update    func(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error
 	delete    func(c *Ctx, rec *state.Record) error
 	trigger   func(c *Ctx, spec any) error
 	triggered bool
 	preview   func(c *Ctx, spec any) (Preview, error)
+	// setting is set for Setting types, match and claim for Matcher types.
+	setting func(c *Ctx, spec any) bool
+	match   func(c *Ctx, spec any, imp *Import) (map[string]any, error)
+	claim   func(c *Ctx, spec any, imp *Import) error
 	// managedPaths is set for PathKeeper types.
 	managedPaths        func(c *Ctx, spec any) ([]string, error)
 	secretPaths         func(c *Ctx, spec any) []string
 	needs               func(spec any) []Need
 	deleteBeforeReplace bool
 	deleteLast          bool
+	refills             bool
 	// conceal is set for Concealer types.
 	conceal func(from, to any, o map[string]any) (map[string]any, error)
 }
@@ -319,27 +377,22 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		}
 		return toMap(o)
 	}
-	create := func(c *Ctx, s *S) (D, state.Ownership, error) {
-		var d D
+	t.create = func(c *Ctx, spec any) (json.RawMessage, bool, error) {
+		s := spec.(*S)
 		o, exists, err := impl.Read(c, s)
 		if err != nil {
-			return d, "", err
+			return nil, false, err
 		}
 		var existing *O
-		own := state.Owned
 		if exists {
-			existing, own = &o, state.Adopted
+			existing = &o
 		}
-		d, err = impl.Create(c, s, existing)
-		return d, own, err
-	}
-	t.create = func(c *Ctx, spec any) (json.RawMessage, state.Ownership, error) {
-		d, own, err := create(c, spec.(*S))
+		d, err := impl.Create(c, s, existing)
 		if err != nil {
-			return nil, "", err
+			return nil, false, err
 		}
 		raw, err := json.Marshal(d)
-		return raw, own, err
+		return raw, exists, err
 	}
 	t.update = func(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error {
 		s := spec.(*S)
@@ -374,7 +427,20 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 				return fmt.Errorf("decode %s state data: %w", name, err)
 			}
 		}
-		return impl.Delete(c, spec.(*S), rec.Ownership, d)
+		return impl.Delete(c, spec.(*S), d)
+	}
+	if st, ok := impl.(Setting[S]); ok {
+		t.setting = func(c *Ctx, spec any) bool { return st.Setting(c, spec.(*S)) }
+	}
+	if m, ok := impl.(Matcher[S, O]); ok {
+		t.match = func(c *Ctx, spec any, imp *Import) (map[string]any, error) {
+			o, err := m.Match(c, spec.(*S), imp)
+			if err != nil || o == nil {
+				return nil, err
+			}
+			return toMap(o)
+		}
+		t.claim = func(c *Ctx, spec any, imp *Import) error { return m.Claim(c, spec.(*S), imp) }
 	}
 	if pv, ok := impl.(Previewer[S]); ok {
 		t.preview = func(c *Ctx, spec any) (Preview, error) { return pv.Preview(c, spec.(*S)) }
@@ -394,6 +460,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	_, t.deleteLast = impl.(DeleteLast)
+	_, t.refills = impl.(Refiller)
 	if cc, ok := impl.(Concealer[S, O]); ok {
 		t.conceal = func(from, to any, m map[string]any) (map[string]any, error) {
 			raw, err := json.Marshal(m)
@@ -431,11 +498,38 @@ func (t *Type) Read(c *Ctx, spec any) (map[string]any, bool, error) { return t.r
 // Desired returns the observation a converged resource has.
 func (t *Type) Desired(c *Ctx, spec any) (map[string]any, error) { return t.desired(c, spec) }
 
-// Create makes the resource exist; it returns undo data and whether the
-// resource was created or adopted.
-func (t *Type) Create(c *Ctx, spec any) (json.RawMessage, state.Ownership, error) {
+// Create makes the resource exist; it returns the data to keep in state,
+// and whether the resource was there already.
+func (t *Type) Create(c *Ctx, spec any) (data json.RawMessage, existed bool, err error) {
 	return t.create(c, spec)
 }
+
+// IsSetting reports whether spec sets a value the host always has (Setting).
+func (t *Type) IsSetting(c *Ctx, spec any) bool { return t.setting != nil && t.setting(c, spec) }
+
+// NeedsImport reports whether what is on the host already is only taken
+// over by an import (Matcher).
+func (t *Type) NeedsImport() bool { return t.match != nil }
+
+// CheckImport reports why imp cannot be an import of the type.
+func (t *Type) CheckImport(imp Import) error {
+	if imp.ID != "" && !t.NeedsImport() {
+		return fmt.Errorf("a %s is found by its own attributes, so its import takes no id", t.Name)
+	}
+	return nil
+}
+
+// Match observes what looks like spec without its ID, for a Matcher type;
+// nil when there is nothing, and for other types.
+func (t *Type) Match(c *Ctx, spec any, imp *Import) (map[string]any, error) {
+	if t.match == nil {
+		return nil, nil
+	}
+	return t.match(c, spec, imp)
+}
+
+// Claim gives what Match finds the ID of spec.
+func (t *Type) Claim(c *Ctx, spec any, imp *Import) error { return t.claim(c, spec, imp) }
 
 // Update converges an existing resource. settled holds the attributes it
 // must leave as they are, those the lifecycle ignores and the config did
@@ -445,7 +539,7 @@ func (t *Type) Update(c *Ctx, spec any, data json.RawMessage, settled map[string
 	return t.update(c, spec, data, settled)
 }
 
-// Delete undoes a resource from its state record.
+// Delete deletes a resource from its state record.
 func (t *Type) Delete(c *Ctx, rec *state.Record) error { return t.delete(c, rec) }
 
 // Triggerable reports whether the type reacts to triggers.
@@ -461,6 +555,10 @@ func (t *Type) DeletesBeforeReplace() bool { return t.deleteBeforeReplace }
 // DeletesLast reports whether a record leaving the config is removed after
 // the resources in the config are applied (DeleteLast).
 func (t *Type) DeletesLast() bool { return t.deleteLast }
+
+// Refills reports whether the type puts back content of its own under its
+// path once another resource's leaves it (Refiller).
+func (t *Type) Refills() bool { return t.refills }
 
 // Needs returns the objects of other resources a Needer type's spec needs,
 // and nil for other types.

@@ -14,7 +14,7 @@ A third-party apt repository: a deb822 source pinned to its signing key.
 
 Changing it refreshes the package lists; `apt_package` resources that refer to it install from it.
 
-Removing it deletes its files, or restores the ones that existed before.
+Removing it deletes the source and the key, and leaves the packages installed from it.
 
 ## Example
 

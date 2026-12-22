@@ -10,13 +10,13 @@ import (
 	"os/user"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestPythonVenvSpecNormalize(t *testing.T) {
@@ -246,28 +246,21 @@ func TestHandOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Another user than root builds in the directory as it is.
-	before, err := handOver(openTestVenv(t, dir), a)
-	if err != nil || before != (idMeta{UID: uid, GID: gid, Mode: fs.ModeDir | 0o777}) {
-		t.Fatalf("%+v, %v", before, err)
+	if err := handOver(openTestVenv(t, dir), a); err != nil {
+		t.Fatal(err)
 	}
 	if fi, _ := os.Stat(dir); fi.Mode() != fs.ModeDir|0o777 {
 		t.Fatalf("mode %v", fi.Mode())
 	}
-	// Filled since Read: refused, and given back.
+	// Filled since Read: refused.
 	mkTree(t, dir, "pyvenv.cfg>/etc/shadow")
-	if err := os.Chmod(dir, fs.ModeSticky|0o770); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := handOver(openTestVenv(t, dir), a); err == nil || err.Error() != dir+" is not empty any more: tend builds an environment only in an empty directory" {
+	if err := handOver(openTestVenv(t, dir), a); err == nil || err.Error() != dir+" is not empty any more: tend builds an environment only in an empty directory" {
 		t.Fatalf("err = %v", err)
-	}
-	if fi, _ := os.Stat(dir); fi.Mode() != fs.ModeDir|fs.ModeSticky|0o770 {
-		t.Fatalf("mode %v", fi.Mode())
 	}
 }
 
-// TestHandOverToRoot: root gets the directory sealed; refused, it gets
-// back its owner, group and mode. It needs root, to chown.
+// TestHandOverToRoot: root gets the directory sealed. It needs root, to
+// chown.
 func TestHandOverToRoot(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("needs root")
@@ -281,29 +274,12 @@ func TestHandOverToRoot(t *testing.T) {
 	if err := os.Chmod(dir, fs.ModeSetgid|0o777); err != nil {
 		t.Fatal(err)
 	}
-	before, err := handOver(openTestVenv(t, dir), root)
-	if err != nil || before != (idMeta{UID: uid, GID: gid, Mode: fs.ModeDir | fs.ModeSetgid | 0o777}) {
-		t.Fatalf("%+v, %v", before, err)
+	if err := handOver(openTestVenv(t, dir), root); err != nil {
+		t.Fatal(err)
 	}
 	fi, _ := os.Stat(dir)
 	if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 || st.Gid != 0 || fi.Mode()&(fs.ModePerm|fs.ModeSetgid) != fs.ModeSetgid|0o755 {
 		t.Fatalf("%d:%d %v", st.Uid, st.Gid, fi.Mode())
-	}
-	if err := giveBack(openTestVenv(t, dir), before); err != nil {
-		t.Fatal(err)
-	}
-	fi, _ = os.Stat(dir)
-	if st := fi.Sys().(*syscall.Stat_t); int(st.Uid) != uid || int(st.Gid) != gid || fi.Mode() != before.Mode {
-		t.Fatalf("given back: %d:%d %v", st.Uid, st.Gid, fi.Mode())
-	}
-	// Filled since Read: given back as it was.
-	mkTree(t, dir, "lib/")
-	if _, err := handOver(openTestVenv(t, dir), root); err == nil || !strings.Contains(err.Error(), "is not empty any more") {
-		t.Fatalf("err = %v", err)
-	}
-	fi, _ = os.Stat(dir)
-	if st := fi.Sys().(*syscall.Stat_t); int(st.Uid) != uid || int(st.Gid) != gid || fi.Mode() != before.Mode {
-		t.Fatalf("given back: %d:%d %v", st.Uid, st.Gid, fi.Mode())
 	}
 }
 
@@ -634,13 +610,13 @@ func TestPythonVenvDelete(t *testing.T) {
 	dir := t.TempDir()
 	c := &resource.Ctx{Managed: map[string]bool{}}
 
-	// Created: deleted, except what a resource staying in the config
+	// Deleted, except what a resource staying in the config
 	// manages in it; already gone is fine.
 	venv := filepath.Join(dir, "venv")
 	mkTree(t, venv, "pyvenv.cfg", "bin/python", "conf/pip.conf")
 	c.Managed[filepath.Join(venv, "conf/pip.conf")] = true
 	s := &PythonVenvSpec{Path: venv, Python: "python3", User: "root"}
-	if err := (venvImpl{}).Delete(c, s, state.Owned, venvData{}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := listTree(t, venv); got != "conf/ conf/pip.conf" {
@@ -649,8 +625,8 @@ func TestPythonVenvDelete(t *testing.T) {
 	// A link in it is removed, not followed, also where a directory was.
 	outside := t.TempDir()
 	mkTree(t, outside, "precious")
-	mkTree(t, venv, "lib>"+outside, "conf/stray>"+outside)
-	if err := (venvImpl{}).Delete(c, s, state.Owned, venvData{}); err != nil {
+	mkTree(t, venv, "pyvenv.cfg", "lib>"+outside, "conf/stray>"+outside)
+	if err := (venvImpl{}).Delete(c, s, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := listTree(t, venv) + "; " + listTree(t, outside); got != "conf/ conf/pip.conf; precious" {
@@ -658,38 +634,64 @@ func TestPythonVenvDelete(t *testing.T) {
 	}
 	clear(c.Managed)
 	os.RemoveAll(venv)
-	if err := (venvImpl{}).Delete(c, s, state.Owned, venvData{}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Adopted: system_site_packages put back; the environment stays.
-	mkTree(t, venv, "bin/python", "lib/x")
-	cfg := filepath.Join(venv, "pyvenv.cfg")
-	os.WriteFile(cfg, []byte("home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12.3\n"), 0o644)
-	yes := true
-	if err := (venvImpl{}).Delete(c, s, state.Adopted, venvData{SystemSitePackages: &yes}); err != nil {
+	// What took its place since stays: a directory of another kind, a file
+	// and a link, whose target stays too.
+	var logs []string
+	c.Log = func(m string) { logs = append(logs, m) }
+	mkTree(t, venv, "data")
+	if err := (venvImpl{}).Delete(c, s, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := os.ReadFile(cfg); !strings.Contains(string(b), "include-system-site-packages = true\n") {
-		t.Fatalf("pyvenv.cfg: %q", b)
+	if got := listTree(t, venv); got != "data" || !slices.Equal(logs, []string{"keeping " + venv + ": it is no longer a Python virtual environment (no pyvenv.cfg)"}) {
+		t.Fatalf("left %s, logged %q", got, logs)
 	}
-	if got := listTree(t, venv); got != "bin/ bin/python lib/ lib/x pyvenv.cfg" {
+	mkTree(t, dir, "file", "other/pyvenv.cfg", "link>other")
+	for _, name := range []string{"file", "link"} {
+		logs = nil
+		p := filepath.Join(dir, name)
+		if err := (venvImpl{}).Delete(c, &PythonVenvSpec{Path: p, Python: "python3", User: "root"}, struct{}{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(p); err != nil || !slices.Equal(logs, []string{"keeping " + p + ": it is no longer a directory"}) {
+			t.Fatalf("%s: %v, logged %q", name, err, logs)
+		}
+	}
+	if got := listTree(t, filepath.Join(dir, "other")); got != "pyvenv.cfg" {
+		t.Fatalf("the link's target holds %s", got)
+	}
+}
+
+// TestPythonVenvDeleteAgain: a removal that fails halfway, here at a
+// directory the test's user may not change, leaves what the next one takes
+// for the environment, though its pyvenv.cfg went first.
+func TestPythonVenvDeleteAgain(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root changes any directory")
+	}
+	venv := filepath.Join(t.TempDir(), "venv")
+	mkTree(t, venv, "pyvenv.cfg", "lib/held/file")
+	held := filepath.Join(venv, "lib/held")
+	if err := os.Chmod(held, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(held, 0o755) })
+	c := &resource.Ctx{}
+	s := &PythonVenvSpec{Path: venv, Python: "python3", User: "root"}
+	if err := (venvImpl{}).Delete(c, s, struct{}{}); err == nil {
+		t.Fatal("deleted a file in a directory it may not change")
+	}
+	if got := listTree(t, venv); got != "lib/ lib/held/ lib/held/file pyvenv.cfg" {
 		t.Fatalf("left %s", got)
 	}
-	// Nothing recorded, or no pyvenv.cfg: nothing to do.
-	if err := (venvImpl{}).Delete(c, s, state.Adopted, venvData{}); err != nil {
+	os.Chmod(held, 0o755)
+	if err := (venvImpl{}).Delete(c, s, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
-	os.Remove(cfg)
-	if err := (venvImpl{}).Delete(c, s, state.Adopted, venvData{SystemSitePackages: &yes, Owner: "0:0"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Lstat(cfg); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("pyvenv.cfg made: %v", err)
-	}
-	// A recorded owner that is not uid:gid is an error.
-	os.WriteFile(cfg, []byte("home = /usr/bin\n"), 0o644)
-	if err := (venvImpl{}).Delete(c, s, state.Adopted, venvData{Owner: "root"}); err == nil {
-		t.Fatal("no error")
+	if _, err := os.Lstat(venv); !os.IsNotExist(err) {
+		t.Fatalf("the environment stayed: %v", err)
 	}
 }

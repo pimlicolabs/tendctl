@@ -225,12 +225,15 @@ func TestSELinuxFileContextLifecycle(t *testing.T) {
 	})
 }
 
-func TestSELinuxFileContextAdoptedIsRestored(t *testing.T) {
+// TestSELinuxFileContextAdopted: a local mapping made outside tend is
+// adopted, and removing it needs a decision.
+func TestSELinuxFileContextAdopted(t *testing.T) {
 	onHosts(t, fcHosts, func(t *testing.T, h *host) {
 		fcHost(h)
 		const spec = "/srv/tend-fc(/.*)?"
 		fcTree(h, "/srv/tend-fc", "a")
-		h.fixture("semanage fcontext -a -t public_content_t '"+spec+"' && restorecon -R /srv/tend-fc", "semanage fcontext -d '"+spec+"'")
+		paths := []string{"/srv/tend-fc", "/srv/tend-fc/a"}
+		h.fixture("semanage fcontext -a -t public_content_t '"+spec+"' && restorecon -R /srv/tend-fc", "semanage fcontext -d '"+spec+"' 2>/dev/null || true")
 		p := h.apply(fcConfig(h, spec, "httpd_sys_content_t"))
 		if got := summary(p); got != "selinux_file_context.fc:create(adopt)" {
 			t.Fatalf("got %s", got)
@@ -238,13 +241,49 @@ func TestSELinuxFileContextAdoptedIsRestored(t *testing.T) {
 		if got := fcDiff(p.Changes[0].Diff); got != "type public_content_t -> httpd_sys_content_t" {
 			t.Fatalf("adopt diff: %s", got)
 		}
-		fcLabels(h, "httpd_sys_content_t", "/srv/tend-fc", "/srv/tend-fc/a")
+		fcLabels(h, "httpd_sys_content_t", paths...)
 
-		h.apply(h.graph(""))
-		if got := fcMapping(h, spec, false); got != "public_content_t" {
+		h.undecided(h.graph(""), "selinux_file_context.fc")
+		h.apply(h.graph(removed("selinux_file_context.fc", "forget")))
+		if got := fcMapping(h, spec, false); got != "httpd_sys_content_t" {
+			t.Fatalf("mapping once forgotten: %q", got)
+		}
+		fcLabels(h, "httpd_sys_content_t", paths...)
+
+		if got := summary(h.apply(fcConfig(h, spec, "httpd_sys_content_t"))); got != "selinux_file_context.fc:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(removed("selinux_file_context.fc", "delete")))
+		if got := fcMapping(h, spec, false); got != "" {
 			t.Fatalf("mapping after removal: %q", got)
 		}
-		fcLabels(h, "public_content_t", "/srv/tend-fc", "/srv/tend-fc/a")
+		fcLabels(h, "var_t", paths...)
+
+		// Another expression for the same paths replaces an adopted mapping:
+		// deleting the old one leaves the labels of the new one, and a
+		// mapping of the path for directories only, which is not tend's.
+		const other = "/srv/tend-fc(/a)?"
+		h.sh("semanage fcontext -a -t public_content_t '" + spec + "'")
+		h.fixture("semanage fcontext -a -f d -t etc_t '"+spec+"'", "semanage fcontext -d -f d '"+spec+"'; semanage fcontext -d '"+other+"' 2>/dev/null || true")
+		h.apply(fcConfig(h, "/srv/tend-fc(/.*)?", "httpd_sys_content_t"))
+		h.undecided(fcConfig(h, other, "httpd_sys_content_t"), "selinux_file_context.fc")
+		if got := summary(h.apply(h.graph(`
+selinux_file_context "fc" {
+  path = "` + other + `"
+  type = "httpd_sys_content_t"
+  lifecycle {
+    on_remove = "delete"
+  }
+}`))); got != "selinux_file_context.fc:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := fcMapping(h, spec, false); got != "" {
+			t.Fatalf("the replaced mapping: %q", got)
+		}
+		if got := h.sh("semanage fcontext -lCn"); !strings.Contains(got, "directory") {
+			t.Fatalf("the mapping for directories is gone:\n%s", got)
+		}
+		fcLabels(h, "httpd_sys_content_t", paths...)
 	})
 }
 
@@ -328,31 +367,28 @@ func TestSELinuxFileContextEqual(t *testing.T) {
 	})
 }
 
-// TestSELinuxFileContextEqualAdoptedIsRestored: an equivalence adopted by
-// a type mapping on its path comes back, with its labels.
-func TestSELinuxFileContextEqualAdoptedIsRestored(t *testing.T) {
+// TestSELinuxFileContextEqualAdopted: an equivalence made outside tend,
+// adopted by a type mapping on its path, goes with it.
+func TestSELinuxFileContextEqualAdopted(t *testing.T) {
 	onHosts(t, fcHosts, func(t *testing.T, h *host) {
 		fcHost(h)
 		const dir = "/srv/tend-fc-web"
 		fcTree(h, dir, "html/index.html")
-		h.fixture("semanage fcontext -a -e /var/www "+dir+" && restorecon -R "+dir, "semanage fcontext -d "+dir)
-		p := h.apply(fcConfig(h, dir, "=/var/lib"))
-		if got := summary(p); got != "selinux_file_context.fc:create(adopt)" || fcDiff(p.Changes[0].Diff) != "equal /var/www -> /var/lib" {
+		h.fixture("semanage fcontext -a -e /var/www "+dir+" && restorecon -R "+dir, "semanage fcontext -d "+dir+" 2>/dev/null || true")
+		p := h.apply(fcConfig(h, dir, "etc_t"))
+		if got := summary(p); got != "selinux_file_context.fc:create(adopt)" || fcDiff(p.Changes[0].Diff) != "equal /var/www -> <nil>, type <nil> -> etc_t" {
 			t.Fatalf("got %s %+v", got, p.Changes)
 		}
-		fcLabels(h, "var_lib_t", dir, dir+"/html", dir+"/html/index.html")
-
-		p = h.apply(fcConfig(h, dir, "etc_t"))
-		if summary(p) != "selinux_file_context.fc:update" {
-			t.Fatalf("plan: %+v", p.Changes)
+		if got := fcMapping(h, dir, false); got != "etc_t" {
+			t.Fatalf("mapping: %q", got)
 		}
 		fcLabels(h, "etc_t", dir)
 
-		h.apply(h.graph(""))
-		if got := fcMapping(h, dir, false); got != "= /var/www" {
+		h.apply(h.graph(removed("selinux_file_context.fc", "delete")))
+		if got := fcMapping(h, dir, false); got != "" {
 			t.Fatalf("mapping after removal: %q", got)
 		}
-		fcLabels(h, "httpd_sys_content_t", dir, dir+"/html", dir+"/html/index.html")
+		fcLabels(h, "var_t", dir, dir+"/html", dir+"/html/index.html")
 	})
 }
 
@@ -974,7 +1010,7 @@ selinux_file_context "fc" {
 }
 
 // fcSELinuxOff turns SELinux off from the next boot on: selinux=0 for EL9
-// and later, SELINUX=disabled for EL8 (selinux_boolean's test says why
+// and later, SELINUX=disabled for EL8 (selinux_port's test says why
 // both). fcSELinuxOn undoes both, relabeling at the next boot.
 const (
 	fcSELinuxOff = "cp -a /etc/selinux/config /var/tmp/tend-selinux-config && sed -i 's/^SELINUX=.*/SELINUX=disabled/' /etc/selinux/config && grubby --update-kernel ALL --args selinux=0"

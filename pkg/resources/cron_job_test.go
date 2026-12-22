@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 func decodeCronJob(t *testing.T, raw string) (*CronJobSpec, error) {
@@ -219,12 +221,7 @@ func TestFindJob(t *testing.T) {
 		{"dangling over a comment and another job", []string{"# tend: backup", "# c", "@daily x"}, 0, -1, ""},
 		{"dangling, the spec's job under another marker", []string{"# tend: backup", "# c", "# tend: other", "0 0 31 2 * backup /etc"}, 0, -1, ""},
 		{"duplicate", []string{"# tend: backup", "@daily a", "# tend: backup", "@daily b"}, -1, -1, `tend-cron's crontab has "# tend: backup" 2 times: delete the extra entries`},
-		{"identical unmarked", []string{"@daily x", "0\t0  31 2 * backup /etc  "}, -1, 1, ""},
-		{"identical under another marker", []string{"# tend: other", "0 0 31 2 * backup /etc"}, -1, -1, ""},
-		{"first identical not under a marker", []string{"# tend: other", "0 0 31 2 * backup /etc", "#Ansible: backup", "0 0 31 2 * backup /etc"}, -1, 3, ""},
-		{"other schedule", []string{"@reboot backup /etc"}, -1, -1, ""},
-		{"zero padded", []string{"00 0 31 2 * backup /etc"}, -1, -1, ""},
-		{"crlf", []string{"0 0 31 2 * backup /etc\r"}, -1, -1, ""},
+		{"identical unmarked", []string{"0 0 31 2 * backup /etc"}, -1, -1, ""},
 		{"a longer name's marker", []string{"# tend: backup2", "0 0 31 2 * backup /etc"}, -1, -1, ""},
 	} {
 		marker, job, err := findJob(tc.lines, s)
@@ -248,7 +245,7 @@ func TestObserveJob(t *testing.T) {
 		exists bool
 	}{
 		{[]string{"# tend: backup", "0 0 * * *  backup  "}, cronJobObserved{"0 0 * * *", "backup", true}, true},
-		{[]string{"@daily backup"}, cronJobObserved{"@daily", "backup", false}, true},
+		{[]string{"@daily backup"}, cronJobObserved{}, false},
 		{[]string{"# tend: backup", "# note", "@daily backup"}, cronJobObserved{"@daily", "backup", false}, true},
 		{[]string{"@daily backup", "# tend: backup"}, cronJobObserved{"@daily", "backup", false}, true},
 		{[]string{"# tend: backup"}, cronJobObserved{}, false},
@@ -261,101 +258,116 @@ func TestObserveJob(t *testing.T) {
 	}
 }
 
-// TestConvergeAndRemoveJob converges the entry, checks what it writes and
-// records, converges again (nothing changes), and removes it: the crontab
-// is as it was.
+// TestMatchJob: what an entry without the marker must look like, without an
+// import and with one, by id or not.
+func TestMatchJob(t *testing.T) {
+	s := cronJobSpec(t, "backup", "0 0 31 2 *", "backup /etc")
+	none, plain := (*resource.Import)(nil), &resource.Import{}
+	id := func(id string) *resource.Import { return &resource.Import{ID: id} }
+	const twice = "tend-cron's crontab has 2 entries that the import matches: give it the whole line of one as its id, or delete the extra ones"
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		imp   *resource.Import
+		want  int
+		err   string
+	}{
+		{"identical", []string{"@daily x", "0\t0  31 2 * backup /etc  "}, none, 1, ""},
+		{"identical, imported", []string{"@daily x", "0\t0  31 2 * backup /etc  "}, plain, 1, ""},
+		{"under another marker", []string{"# tend: other", "0 0 31 2 * backup /etc"}, plain, -1, ""},
+		{"not under a marker of tend", []string{"# tend: other", "0 0 31 2 * backup /etc", "#Ansible: backup", "0 0 31 2 * backup /etc"}, plain, 3, ""},
+		{"other schedule", []string{"@reboot backup /etc"}, none, -1, ""},
+		{"other schedule, imported", []string{"@reboot backup /etc"}, plain, 0, ""},
+		{"the same schedule goes first", []string{"@reboot backup /etc", "0 0 31 2 * backup /etc"}, plain, 1, ""},
+		{"other command", []string{"0 0 31 2 * backup /srv"}, plain, -1, ""},
+		{"by command", []string{"0 0 31 2 * backup /etc", "@daily old-backup"}, id("old-backup"), 1, ""},
+		{"by line", []string{"@daily old", "@weekly  old"}, id("@weekly  old"), 1, ""},
+		{"an id not there", []string{"@reboot backup /etc"}, id("old"), 0, ""},
+		{"nothing", []string{"@daily x"}, id("old"), -1, ""},
+		{"zero padded", []string{"00 0 31 2 * backup /etc"}, none, -1, ""},
+		{"crlf", []string{"0 0 31 2 * backup /etc\r"}, none, -1, ""},
+		{"twice", []string{"0 0 31 2 * backup /etc", "0 0 31 2 * backup /etc"}, none, 0, ""},
+		{"twice, imported", []string{"0 0 31 2 * backup /etc", "0 0 31 2 * backup /etc"}, plain, -1, twice},
+		{"two schedules", []string{"@daily backup /etc", "@weekly backup /etc"}, plain, -1, twice},
+	} {
+		got, err := matchJob(tc.lines, s, tc.imp)
+		if (err != nil || tc.err != "") && (err == nil || err.Error() != tc.err) {
+			t.Errorf("%s: %v, want %q", tc.name, err, tc.err)
+		} else if got != tc.want {
+			t.Errorf("%s: %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestClaimJob: the marker goes above the entry, which stays as it is, and
+// the entry is then found; converging it sets the schedule in place.
+func TestClaimJob(t *testing.T) {
+	s := cronJobSpec(t, "backup", "0 0 31 2 *", "backup /etc")
+	for _, tc := range []struct{ lines, claimed, converged []string }{
+		{
+			[]string{"#Ansible: backup", "@daily  backup /etc", "@weekly y"},
+			[]string{"#Ansible: backup", "# tend: backup", "@daily  backup /etc", "@weekly y"},
+			[]string{"#Ansible: backup", "# tend: backup", "0 0 31 2 * backup /etc", "@weekly y"},
+		},
+		{ // a marker that lost its job
+			[]string{"# tend: backup", "", "@daily backup /etc"},
+			[]string{"", "# tend: backup", "@daily backup /etc"},
+			[]string{"", "# tend: backup", "0 0 31 2 * backup /etc"},
+		},
+		{[]string{"@daily x"}, []string{"@daily x"}, []string{"@daily x", "# tend: backup", "0 0 31 2 * backup /etc"}},
+	} {
+		got, err := claimJob(tc.lines, s, &resource.Import{})
+		if err != nil || !reflect.DeepEqual(got, tc.claimed) {
+			t.Errorf("%q: claimed %q, %v", tc.lines, got, err)
+		}
+		if got, err = convergeJob(got, s); err != nil || !reflect.DeepEqual(got, tc.converged) {
+			t.Errorf("%q: converged %q, %v", tc.lines, got, err)
+		}
+	}
+}
+
+// TestConvergeAndRemoveJob converges the entry, checks what it writes,
+// converges again (nothing changes), and removes it: only the entry goes.
 func TestConvergeAndRemoveJob(t *testing.T) {
 	s := cronJobSpec(t, "backup", "0 0 31 2 *", "backup /etc")
 	const want = "0 0 31 2 * backup /etc"
 	for _, tc := range []struct {
-		name    string
-		lines   []string
-		out     []string
-		d       cronJobData
-		removed []string // nil: the lines as they were
+		name                string
+		lines, out, removed []string
 	}{
-		{"empty", nil, []string{"# tend: backup", want}, cronJobData{}, nil},
-		{"appended", []string{"MAILTO=x", "@daily other", ""}, []string{"MAILTO=x", "@daily other", "", "# tend: backup", want}, cronJobData{}, nil},
+		{"empty", nil, []string{"# tend: backup", want}, nil},
+		{"appended", []string{"MAILTO=x", "@daily other", ""}, []string{"MAILTO=x", "@daily other", "", "# tend: backup", want}, []string{"MAILTO=x", "@daily other", ""}},
 		{
-			"adopted, with Ansible's and pyinfra's comments",
-			[]string{"#Ansible: backup", "0 0 31 2 *\tbackup /etc", "# pyinfra-name=x", "@weekly y"},
+			"with Ansible's and pyinfra's comments",
 			[]string{"#Ansible: backup", "# tend: backup", "0 0 31 2 *\tbackup /etc", "# pyinfra-name=x", "@weekly y"},
-			cronJobData{Line: "0 0 31 2 *\tbackup /etc"}, nil,
+			[]string{"#Ansible: backup", "# tend: backup", "0 0 31 2 *\tbackup /etc", "# pyinfra-name=x", "@weekly y"},
+			[]string{"#Ansible: backup", "# pyinfra-name=x", "@weekly y"},
 		},
-		// The marker of an entry adopted with it (the state was lost) is
-		// tend's own line: removal takes it away.
-		{
-			"marked with another job: state lost",
-			[]string{"# tend: backup", "@daily old", "@hourly x"},
-			[]string{"# tend: backup", want, "@hourly x"},
-			cronJobData{Line: "@daily old"}, []string{"@daily old", "@hourly x"},
-		},
-		{
-			"marked and converged",
-			[]string{"# tend: backup", "0  0 31 2 * backup /etc"},
-			[]string{"# tend: backup", "0  0 31 2 * backup /etc"},
-			cronJobData{Line: "0  0 31 2 * backup /etc"}, []string{"0  0 31 2 * backup /etc"},
-		},
-		{
-			"a marker alone: the job goes under it, and both go",
-			[]string{"A=1", "# tend: backup", "# c", "@daily x"},
-			[]string{"A=1", "# tend: backup", want, "# c", "@daily x"},
-			cronJobData{}, []string{"A=1", "# c", "@daily x"},
-		},
+		{"a job under the marker is the entry's", []string{"# tend: backup", "@daily old", "@hourly x"}, []string{"# tend: backup", want, "@hourly x"}, []string{"@hourly x"}},
+		{"a marker alone: the job goes under it", []string{"A=1", "# tend: backup", "# c", "@daily x"}, []string{"A=1", "# tend: backup", want, "# c", "@daily x"}, []string{"A=1", "# c", "@daily x"}},
 		// A note or a blank line someone put under the marker: the marker
 		// goes down to the spec's job, and the note stays where it is.
-		{
-			"a note under the marker",
-			[]string{"# tend: backup", "# note", want},
-			[]string{"# note", "# tend: backup", want},
-			cronJobData{Line: want}, []string{"# note", want},
-		},
-		{
-			"a blank line under the marker",
-			[]string{"# tend: backup", "", want, "@hourly x"},
-			[]string{"", "# tend: backup", want, "@hourly x"},
-			cronJobData{Line: want}, []string{"", want, "@hourly x"},
-		},
-		{
-			"the marker under the job",
-			[]string{"@hourly x", want, "# tend: backup"},
-			[]string{"@hourly x", "# tend: backup", want},
-			cronJobData{Line: want}, []string{"@hourly x", want},
-		},
-		{
-			"a job under the marker is the entry's",
-			[]string{"# tend: backup", "@daily x"},
-			[]string{"# tend: backup", want},
-			cronJobData{Line: "@daily x"}, []string{"@daily x"},
-		},
-		{
-			"the same job under another marker is not taken",
-			[]string{"# tend: other", want},
-			[]string{"# tend: other", want, "# tend: backup", want},
-			cronJobData{}, nil,
-		},
+		{"a note under the marker", []string{"# tend: backup", "# note", want}, []string{"# note", "# tend: backup", want}, []string{"# note"}},
+		{"a blank line under the marker", []string{"# tend: backup", "", want, "@hourly x"}, []string{"", "# tend: backup", want, "@hourly x"}, []string{"", "@hourly x"}},
+		{"the marker under the job", []string{"@hourly x", want, "# tend: backup"}, []string{"@hourly x", "# tend: backup", want}, []string{"@hourly x"}},
+		{"the same job under another marker is not taken", []string{"# tend: other", want}, []string{"# tend: other", want, "# tend: backup", want}, []string{"# tend: other", want}},
 	} {
-		out, d, err := convergeJob(tc.lines, s)
-		if err != nil || !reflect.DeepEqual(out, tc.out) || d != tc.d {
-			t.Errorf("%s: %q, %+v, %v; want %q, %+v", tc.name, out, d, err, tc.out, tc.d)
+		out, err := convergeJob(tc.lines, s)
+		if err != nil || !reflect.DeepEqual(out, tc.out) {
+			t.Errorf("%s: %q, %v; want %q", tc.name, out, err, tc.out)
 			continue
 		}
-		if again, _, err := convergeJob(out, s); err != nil || !reflect.DeepEqual(again, out) {
+		if again, err := convergeJob(out, s); err != nil || !reflect.DeepEqual(again, out) {
 			t.Errorf("%s: converged again: %q, %v", tc.name, again, err)
 		}
 		if o, exists, err := observeJob(out, s); err != nil || !exists || o != (cronJobObserved{s.Schedule, s.Command, true}) {
 			t.Errorf("%s: observed %+v, %v, %v", tc.name, o, exists, err)
 		}
-		removed, err := removeJob(out, s, d)
-		want := tc.removed
-		if want == nil {
-			want = tc.lines
+		removed, err := removeJob(out, s)
+		if err != nil || !reflect.DeepEqual(removed, tc.removed) {
+			t.Errorf("%s: removed: %q, %v; want %q", tc.name, removed, err, tc.removed)
 		}
-		if err != nil || strings.Join(removed, "\n") != strings.Join(want, "\n") {
-			t.Errorf("%s: removed: %q, %v; want %q", tc.name, removed, err, want)
-		}
-		// Removing again changes nothing.
-		if again, err := removeJob(removed, s, d); err != nil || !reflect.DeepEqual(again, removed) {
+		if again, err := removeJob(removed, s); err != nil || !reflect.DeepEqual(again, removed) {
 			t.Errorf("%s: removed again: %q, %v", tc.name, again, err)
 		}
 	}
@@ -364,98 +376,22 @@ func TestConvergeAndRemoveJob(t *testing.T) {
 func TestRemoveJob(t *testing.T) {
 	s := cronJobSpec(t, "backup", "@daily", "backup")
 	for _, tc := range []struct {
-		name  string
-		lines []string
-		d     cronJobData
-		want  []string
+		name        string
+		lines, want []string
 	}{
-		{"gone", []string{"@hourly x"}, cronJobData{}, []string{"@hourly x"}},
-		{"created", []string{"# tend: backup", "@daily backup", "@hourly x"}, cronJobData{}, []string{"@hourly x"}},
-		{"created, changed by hand", []string{"# tend: backup", "@weekly backup"}, cronJobData{}, nil},
-		{"created, marker deleted by hand", []string{"@daily backup", "@hourly x"}, cronJobData{}, []string{"@hourly x"}},
-		{"created, job deleted by hand", []string{"# tend: backup", "", "@hourly x"}, cronJobData{}, []string{"", "@hourly x"}},
-		{"adopted", []string{"# tend: backup", "@daily backup"}, cronJobData{Line: "@daily  backup"}, []string{"@daily  backup"}},
-		{"adopted, job deleted by hand", []string{"# tend: backup"}, cronJobData{Line: "@daily backup"}, nil},
-		{"adopted under its marker", []string{"# tend: backup", "@daily backup", "@hourly x"}, cronJobData{Line: "@weekly old"}, []string{"@weekly old", "@hourly x"}},
-		{"adopted under its marker, job deleted by hand", []string{"# tend: backup", "", "@hourly x"}, cronJobData{Line: "@weekly old"}, []string{"", "@hourly x"}},
-		{"created, a note under the marker", []string{"# tend: backup", "# note", "@daily backup", "@hourly x"}, cronJobData{}, []string{"# note", "@hourly x"}},
-		{"created, the marker moved under the job", []string{"@daily backup", "@hourly x", "# tend: backup"}, cronJobData{}, []string{"@hourly x"}},
-		{"adopted, a blank line under the marker", []string{"# tend: backup", "", "@daily backup"}, cronJobData{Line: "@daily  backup"}, []string{"", "@daily  backup"}},
+		{"gone", []string{"@hourly x"}, []string{"@hourly x"}},
+		{"changed by hand", []string{"# tend: backup", "@weekly backup"}, nil},
+		{"marker deleted by hand: anyone's", []string{"@daily backup", "@hourly x"}, []string{"@daily backup", "@hourly x"}},
+		{"job deleted by hand", []string{"# tend: backup", "", "@hourly x"}, []string{"", "@hourly x"}},
+		{"a note under the marker", []string{"# tend: backup", "# note", "@daily backup", "@hourly x"}, []string{"# note", "@hourly x"}},
+		{"the marker moved under the job", []string{"@daily backup", "@hourly x", "# tend: backup"}, []string{"@hourly x"}},
 	} {
-		got, err := removeJob(tc.lines, s, tc.d)
-		if err != nil || strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+		got, err := removeJob(tc.lines, s)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: %q, %v; want %q", tc.name, got, err, tc.want)
 		}
 	}
-	if _, err := removeJob([]string{"# tend: backup", "# tend: backup"}, s, cronJobData{}); err == nil {
+	if _, err := removeJob([]string{"# tend: backup", "# tend: backup"}, s); err == nil {
 		t.Error("duplicate markers: no error")
-	}
-}
-
-// TestCronJobNoteUnderMarker: someone puts a note or a blank line between
-// the marker and the job tend created. The entry is still found, so the
-// update that follows puts the marker back above the job without adding
-// one, and removal, with the created entry's empty undo data, deletes the
-// job and the marker and keeps the note.
-func TestCronJobNoteUnderMarker(t *testing.T) {
-	s := cronJobSpec(t, "j", "0 0 31 2 *", "/usr/local/bin/tend-x")
-	const job = "0 0 31 2 * /usr/local/bin/tend-x"
-	for _, between := range []string{"# nightly backup, see ticket 123", ""} {
-		lines := []string{"# tend: j", between, job}
-		if o, exists, err := observeJob(lines, s); err != nil || !exists || o != (cronJobObserved{s.Schedule, s.Command, false}) {
-			t.Errorf("%q under the marker: observed %+v, %v, %v", between, o, exists, err)
-		}
-		out, _, err := convergeJob(lines, s)
-		if want := []string{between, "# tend: j", job}; err != nil || !reflect.DeepEqual(out, want) {
-			t.Errorf("%q under the marker: converged %q, %v; want %q", between, out, err, want)
-		}
-		removed, err := removeJob(out, s, cronJobData{})
-		if want := []string{between}; err != nil || !reflect.DeepEqual(removed, want) {
-			t.Errorf("%q under the marker: removed %q, %v; want %q", between, removed, err, want)
-		}
-	}
-}
-
-// TestRenameJob: under delete-first replace, the old entry is removed, or
-// its original put back, before the new one is written: one line either
-// way, adopted again when it was adopted, also with its marker in place
-// (the state was lost), whose marker removal takes away.
-func TestRenameJob(t *testing.T) {
-	old := cronJobSpec(t, "old", "@daily", "backup")
-	renamed := cronJobSpec(t, "new", "@daily", "backup")
-	for _, tc := range []struct {
-		lines []string
-		back  []string // nil: lines
-	}{
-		{[]string{"@hourly x"}, nil},
-		{[]string{"@hourly x", "@daily backup", "@weekly y"}, nil},
-		{[]string{"@hourly x", "# tend: old", "@daily backup"}, []string{"@hourly x", "@daily backup"}},
-	} {
-		applied, d, err := convergeJob(tc.lines, old)
-		if err != nil {
-			t.Fatal(err)
-		}
-		removed, err := removeJob(applied, old, d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		out, d2, err := convergeJob(removed, renamed)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n := strings.Count(strings.Join(out, "\n"), "@daily backup"); n != 1 {
-			t.Errorf("%q: %q, the job %d times", tc.lines, out, n)
-		}
-		if d2 != d {
-			t.Errorf("%q: undo data %+v, want %+v", tc.lines, d2, d)
-		}
-		want := tc.back
-		if want == nil {
-			want = tc.lines
-		}
-		back, err := removeJob(out, renamed, d2)
-		if err != nil || !reflect.DeepEqual(back, want) {
-			t.Errorf("%q: removed: %q, %v; want %q", tc.lines, back, err, want)
-		}
 	}
 }

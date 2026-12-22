@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // DnfPackageSpec is an rpm package on the RHEL family.
@@ -19,7 +18,7 @@ type DnfPackageSpec struct {
 	Name    string `hcl:"name" json:"name" doc:"Package name, as rpm knows it: not a capability it provides, a file, a group or a pattern."`
 	Version string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed: [epoch:]version-release, as rpm -q --qf '%{EVR}' writes it, such as \"1:3.2.2-6.el10\". Omit it to accept any version, so upgrades are not drift."`
 	RPM     string `hcl:"rpm,optional" json:"rpm,omitempty" doc:"Install from this local .rpm file, such as a download resource's path, instead of from a repository. Set version to the file's version, so that a new file is installed."`
-	Absent  bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the package is not installed: remove it, and again if it comes back; one tend installed goes with the dependencies dnf no longer needs. Fails, removing nothing, while other installed packages need it. Excludes version and rpm."`
+	Absent  bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the package is not installed: remove it with the dependencies dnf no longer needs, and again if it comes back. Fails, removing nothing, while other installed packages need it. Excludes version and rpm."`
 }
 
 var (
@@ -102,29 +101,18 @@ type dnfObserved struct {
 	Absent  bool   `json:"absent,omitempty"`
 }
 
-// dnfData is what tend found when it took the resource on: what removal
-// restores, and whose the package's dependencies are.
-type dnfData struct {
-	// Dependency: dnf had the package as a dependency or weak dependency
-	// when tend took it on, and tend marked it user-installed.
-	Dependency bool `json:"dependency,omitempty"`
-	// Removed: with absent, the package was installed when tend took the
-	// resource on, and tend removed it.
-	Removed bool `json:"removed,omitempty"`
-	// Installed: the package was not installed when tend took the resource
-	// on, and tend installed it, with the dependencies it needed. absent
-	// switched on later removes those too.
-	Installed bool `json:"installed,omitempty"`
-}
-
 type dnfImpl struct{}
 
 // DnfPackage manages an rpm package with dnf.
-var DnfPackage = resource.Define[DnfPackageSpec, dnfObserved, dnfData]("dnf_package",
-	"An rpm package on the RHEL family (dnf 4 or dnf5), installed from a dnf repository or a local .rpm file, or with absent kept off the host. Removing it uninstalls a package tend installed, with the dependencies dnf no longer needs, but keeps one that other packages need, marked as a dependency; an adopted package stays installed, and one that absent removed is installed again.",
+var DnfPackage = resource.Define[DnfPackageSpec, dnfObserved, struct{}]("dnf_package",
+	"An rpm package on the RHEL family (dnf 4 or dnf5), installed from a dnf repository or a local .rpm file, or with absent kept off the host. Removing it uninstalls the package, with the dependencies dnf no longer needs, but keeps it while other packages need it, marked as a dependency; with absent, the package stays uninstalled.",
 	false, dnfImpl{})
 
 func (dnfImpl) ID(s *DnfPackageSpec) string { return s.Name }
+
+// Setting: absent keeps a package off the host, so there is nothing to
+// delete.
+func (dnfImpl) Setting(_ *resource.Ctx, s *DnfPackageSpec) bool { return s.Absent }
 
 func (dnfImpl) Read(c *resource.Ctx, s *DnfPackageSpec) (dnfObserved, bool, error) {
 	if err := requireFamily("dnf_package", "rhel"); err != nil {
@@ -161,91 +149,35 @@ func (dnfImpl) Desired(c *resource.Ctx, s *DnfPackageSpec) (dnfObserved, error) 
 	return dnfObserved{Version: s.Version, Absent: s.Absent}, nil
 }
 
-func (dnfImpl) Create(c *resource.Ctx, s *DnfPackageSpec, existing *dnfObserved) (dnfData, error) {
-	if s.Absent {
-		if existing == nil || existing.Absent {
-			return dnfData{}, nil
-		}
-		dep, err := dnfDependency(c, s.Name)
-		if err != nil {
-			return dnfData{}, err
-		}
-		if err := dnfRemoveAbsent(c, s.Name, false); err != nil {
-			return dnfData{}, err
-		}
-		return dnfData{Removed: true, Dependency: dep}, nil
-	}
+func (dnfImpl) Create(c *resource.Ctx, s *DnfPackageSpec, existing *dnfObserved) (struct{}, error) {
+	var none struct{}
 	if existing == nil {
-		if err := dnfInstall(c, s, func() error { return dnfNamed(c, s.Name) }); err != nil {
-			return dnfData{}, err
-		}
-		return dnfData{Installed: true}, nil
+		return none, dnfInstall(c, s, func() error { return dnfNamed(c, s.Name) })
 	}
-	// Installed: adopted, or brought in by an earlier resource of this
-	// apply. A dependency becomes user-installed, so that no removal's
-	// cleanup takes a package the config wants.
-	dep, err := dnfDependency(c, s.Name)
-	if err != nil {
-		return dnfData{}, err
+	if err := (dnfImpl{}).Update(c, s, *existing, none); err != nil || s.Absent {
+		return none, err
 	}
-	if existing.Version != s.Version {
-		if err := dnfInstall(c, s, nil); err != nil {
-			return dnfData{}, err
-		}
-	}
-	if dep {
-		if err := dnfMark(c, true, s.Name); err != nil {
-			return dnfData{}, err
-		}
-	}
-	return dnfData{Dependency: dep}, nil
+	// Adopted, or brought in by an earlier resource of this apply.
+	return none, dnfKeep(c, s.Name)
 }
 
-func (dnfImpl) Update(c *resource.Ctx, s *DnfPackageSpec, current dnfObserved, d dnfData) error {
-	if s.Absent {
-		if current.Absent {
-			return nil
-		}
-		// A package tend installed goes as its removal would take it,
-		// with the dependencies tend installed for it.
-		return dnfRemoveAbsent(c, s.Name, d.Installed)
-	}
-	if current.Version == s.Version {
+func (dnfImpl) Update(c *resource.Ctx, s *DnfPackageSpec, current dnfObserved, _ struct{}) error {
+	switch {
+	case current == (dnfObserved{Version: s.Version, Absent: s.Absent}):
 		return nil
+	case s.Absent:
+		return dnfRemoveAbsent(c, s.Name)
 	}
 	return dnfInstall(c, s, nil)
 }
 
-func (dnfImpl) Delete(c *resource.Ctx, s *DnfPackageSpec, own state.Ownership, d dnfData) error {
-	_, ok, err := rpmInstalled(c, s.Name)
-	if err != nil {
-		return err
+func (dnfImpl) Delete(c *resource.Ctx, s *DnfPackageSpec, _ struct{}) error {
+	if s.Absent {
+		return nil
 	}
-	switch {
-	case s.Absent:
-		if !d.Removed {
-			return nil
-		}
-		if !ok {
-			// The newest: the build removed may have left the repositories.
-			if err := dnfMakecache(c, false); err != nil {
-				return err
-			}
-			if err := dnfRun(c, "install", s.Name); err != nil {
-				return fmt.Errorf("cannot restore %s: %w; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", s.Name, err)
-			}
-		}
-		if d.Dependency {
-			return dnfMark(c, false, s.Name)
-		}
-		return nil
-	case !ok:
-		return nil
-	case own == state.Adopted:
-		if d.Dependency {
-			return dnfMark(c, false, s.Name)
-		}
-		return nil
+	_, ok, err := rpmInstalled(c, s.Name)
+	if err != nil || !ok {
+		return err
 	}
 	kept, err := rpmKeptBy(c, s.Name)
 	if err != nil {
@@ -259,29 +191,28 @@ func (dnfImpl) Delete(c *resource.Ctx, s *DnfPackageSpec, own state.Ownership, d
 	return dnfRemove(c, s.Name)
 }
 
-// dnfRemove removes a package tend installed, with the dependencies nothing
-// needs any more (clean_requirements_on_remove is on by default), but not
-// the packages other dnf_package resources in the config keep installed.
-// Those are user-installed once their resource has been applied; one added
-// in this apply, whose Create runs after this removal, may still be a
-// dependency, and dnf would take it. It stays user-installed while dnf
-// removes, then becomes a dependency again, so that its Create finds it as
-// it was. A package an absent resource names goes, as that resource asks:
-// kept, it would count as installed before tend, and that resource's
-// removal would install it again.
+// dnfRemove removes a package with the dependencies nothing needs any more
+// (clean_requirements_on_remove is on by default), but not the packages
+// other dnf_package resources in the config keep installed. Those are
+// user-installed once their resource has been applied; one added in this
+// apply, whose Create runs after this removal, may still be a dependency,
+// and dnf would take it.
 func dnfRemove(c *resource.Ctx, name string) error {
-	keep, err := dnfDependencies(c, dnfDeclared(c, name)...)
-	if err != nil {
+	if err := dnfKeep(c, dnfDeclared(c, name)...); err != nil {
 		return err
 	}
-	if len(keep) == 0 {
-		return dnfRun(c, "remove", name)
-	}
-	if err := dnfMark(c, true, keep...); err != nil {
+	return dnfRun(c, "remove", name)
+}
+
+// dnfKeep marks those of the installed packages named that dnf has as
+// dependencies user-installed, so that no removal's cleanup takes a package
+// the config wants.
+func dnfKeep(c *resource.Ctx, names ...string) error {
+	deps, err := dnfDependencies(c, names...)
+	if err != nil || len(deps) == 0 {
 		return err
 	}
-	err = dnfRun(c, "remove", name)
-	return errors.Join(err, dnfMark(c, false, keep...))
+	return dnfMark(c, true, deps...)
 }
 
 // dnfDeclared returns the names of the packages that dnf_package resources
@@ -641,13 +572,6 @@ func notNamedError(name string, t takenFor) error {
 	return fmt.Errorf("no package is named %q", name)
 }
 
-// dnfDependency reports whether dnf has the installed package as a
-// dependency or weak dependency, which dnf removes once nothing needs it.
-func dnfDependency(c *resource.Ctx, name string) (bool, error) {
-	deps, err := dnfDependencies(c, name)
-	return len(deps) > 0, err
-}
-
 // dnfDependencies returns those of the installed packages named that dnf
 // has as a dependency or weak dependency.
 func dnfDependencies(c *resource.Ctx, names ...string) ([]string, error) {
@@ -699,10 +623,8 @@ func dnfMark(c *resource.Ctx, user bool, names ...string) error {
 
 // dnfRemoveAbsent removes the package for absent. It fails, removing
 // nothing, while other installed packages need it, which dnf would remove
-// too. Its dependencies go with it only when they were tend's (deps): dnf
-// would also remove those of a package tend found installed, which nothing
-// else needs.
-func dnfRemoveAbsent(c *resource.Ctx, name string, deps bool) error {
+// too.
+func dnfRemoveAbsent(c *resource.Ctx, name string) error {
 	needed, err := rpmNeededBy(c, name)
 	if err != nil {
 		return err
@@ -710,10 +632,7 @@ func dnfRemoveAbsent(c *resource.Ctx, name string, deps bool) error {
 	if len(needed) > 0 {
 		return neededError(name, needed, dnfAbsent(c))
 	}
-	if deps {
-		return dnfRemove(c, name)
-	}
-	return dnfRun(c, "remove", "--noautoremove", name)
+	return dnfRemove(c, name)
 }
 
 // neededError says that absent cannot remove the package while the

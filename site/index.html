@@ -98,8 +98,8 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <p style="margin: 0; font-size: 16px; line-height: 1.55; color: #4A4E54">Every plan refreshes each resource first. Edits made by hand are listed as “changed outside tend”, with a diff, before anything is overwritten.</p>
 </div>
 <div style="display: flex; flex-direction: column; gap: 10px">
-<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 22px; letter-spacing: -0.01em">Adopt, then restore</h2>
-<p style="margin: 0; font-size: 16px; line-height: 1.55; color: #4A4E54">Point tend at a host that already exists. What it finds is adopted and backed up; remove it from the config and the original comes back.</p>
+<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 22px; letter-spacing: -0.01em">Adopts what it finds</h2>
+<p style="margin: 0; font-size: 16px; line-height: 1.55; color: #4A4E54">Point tend at a host that already exists. What it finds is adopted, and never deleted unasked: to remove it, you say whether to delete it or leave it.</p>
 </div>
 </div>
 </section>
@@ -135,7 +135,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <div style="background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 12px; padding: 28px; display: flex; flex-direction: column; gap: 12px">
 <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2E6B45" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"></path><path d="M3 4v5h5"></path></svg>
 <h3 style="margin: 0; font-size: 19px; font-weight: 600">Taking over from Ansible</h3>
-<p style="margin: 0; font-size: 15.5px; line-height: 1.55; color: #4A4E54">Everything already there is adopted, so rollback means the host as it was. <code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">tend own</code> claims what the old tool created.</p>
+<p style="margin: 0; font-size: 15.5px; line-height: 1.55; color: #4A4E54">What is already there is adopted, with a diff of what would change. <code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">tend import</code> claims what the old tool created.</p>
 </div>
 <div style="background: #FFFFFF; border: 1px solid #DDD8CD; border-radius: 12px; padding: 28px; display: flex; flex-direction: column; gap: 12px">
 <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2E6B45" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8l-9-5-9 5 9 5 9-5z"></path><path d="M3 8v8l9 5 9-5V8M12 13v8"></path></svg>
@@ -352,7 +352,7 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 </tr>
 <tr>
 <th scope="row" style="font-weight: 600">State</th>
-<td style="background: #F3F8F4">Kept on each host: created vs adopted, with backups</td>
+<td style="background: #F3F8F4">Kept on each host: what tend created, and what it adopted</td>
 <td>None</td>
 <td>None</td>
 </tr>

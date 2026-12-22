@@ -14,7 +14,7 @@ A Python virtual environment, built by the venv module of an interpreter as the 
 
 tend manages the Python it is built on, whether it sees the interpreter's own packages, and that the user owns everything in it; its packages are `pip_package` resources. When that Python changes version, place or build (such as free-threaded or PyPy), by a change of python or an upgrade of the host's Python, tend rebuilds it empty, keeping files other resources manage in it: list it in the triggers of its `pip_package` resources so they install again.
 
-Removing an environment tend created deletes it; removing an adopted one restores its owner and `system_site_packages`.
+Removing it deletes the environment with everything in it, but what other resources manage; anything else that has taken its place since, such as a directory without a pyvenv.cfg, stays.
 
 ## Example
 

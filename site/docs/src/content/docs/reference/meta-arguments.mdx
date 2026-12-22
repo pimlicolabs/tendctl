@@ -66,13 +66,19 @@ A block of policies. Its values must be literals.
 
 ### `prevent_destroy`
 
-If true, a plan that would delete or replace the resource fails. Default false.
+If true, a plan that would delete the resource fails, also when it is replaced.
+Forgetting it, or leaving a setting's value, is not a delete. Default false.
 
 ### `on_remove`
 
-What happens when the resource leaves the config. `"delete"`, the default,
-deletes what tend created and restores what it adopted. `"forget"` drops the
-resource from state and leaves the host as it is.
+What happens when the resource leaves the config, or is replaced: `"delete"`
+deletes it, and `"forget"` drops it from state and leaves the host as it is.
+
+By default, tend deletes what it created and fails the plan for what it
+[adopted](/docs/how-it-works/#ownership). Apply an `on_remove` before you remove
+the resource, or decide afterwards in a
+[`removed`](/docs/reference/config-language/#removed) block. Removing a setting
+always leaves its value.
 
 ### `ignore_changes`
 

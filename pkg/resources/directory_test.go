@@ -3,6 +3,7 @@ package resources
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -66,19 +67,18 @@ func paths(root string, rels ...string) map[string]bool {
 
 func TestUnmanaged(t *testing.T) {
 	dir := t.TempDir()
-	mkTree(t, dir, "adopted/created", "holds/kept", "kept", "leaving", "stray", "straydir/")
+	mkTree(t, dir, "forgotten/created", "holds/kept", "kept", "leaving", "stray", "straydir/")
 	c := &resource.Ctx{
-		// adopted/ leaves the config and its removal restores it, so it is
-		// not managed; the created file in it leaves too, and its removal
-		// deletes it.
-		Managed: paths(dir, "adopted/created", "holds/kept", "kept", "leaving"),
-		Leaving: paths(dir, "adopted/created", "leaving"),
+		// forgotten/ leaves the config and stays on the host, so it is not
+		// managed; the file in it leaves too, and its removal deletes it.
+		Managed: paths(dir, "forgotten/created", "holds/kept", "kept", "leaving"),
+		Leaving: paths(dir, "forgotten/created", "leaving"),
 	}
 	got, err := unmanaged(c, dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(got, " ") != "adopted stray straydir" {
+	if strings.Join(got, " ") != "forgotten stray straydir" {
 		t.Fatalf("got %v", got)
 	}
 	// Names that purge_exclude matches are kept.
@@ -87,7 +87,7 @@ func TestUnmanaged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(got, " ") != "adopted log" {
+	if strings.Join(got, " ") != "forgotten log" {
 		t.Fatalf("got %v", got)
 	}
 }
@@ -114,7 +114,7 @@ func TestDirectorySpecPurgeExclude(t *testing.T) {
 	}
 }
 
-func TestRemoveOwned(t *testing.T) {
+func TestRemoveTreeKeeping(t *testing.T) {
 	root := t.TempDir()
 	old := filepath.Join(root, "old")
 	target := filepath.Join(root, "target")
@@ -146,5 +146,95 @@ func TestRemoveOwned(t *testing.T) {
 		if _, err := os.Lstat(old); !os.IsNotExist(err) {
 			t.Fatalf("old: %v", err)
 		}
+	}
+}
+
+func TestDirectoryNeverDeletesRoot(t *testing.T) {
+	if err := (dirImpl{}).Delete(&resource.Ctx{}, &DirectorySpec{Path: "/"}, struct{}{}); err == nil {
+		t.Fatal("no error")
+	}
+}
+
+// TestDeleteKeepsWhatTookItsPlace deletes a resource of each type whose path
+// holds something else by now: that is someone else's, and stays.
+func TestDeleteKeepsWhatTookItsPlace(t *testing.T) {
+	dir := t.TempDir()
+	mkTree(t, dir, "file", "dir/x", "link>dir")
+	c := archiveCtx(t)
+	p := func(rel string) string { return filepath.Join(dir, rel) }
+	for name, del := range map[string]func(path string) error{
+		"file":      func(path string) error { return fileImpl{}.Delete(c, &FileSpec{Path: path}, struct{}{}) },
+		"download":  func(path string) error { return downloadImpl{}.Delete(c, &DownloadSpec{Path: path}, struct{}{}) },
+		"symlink":   func(path string) error { return linkImpl{}.Delete(c, &SymlinkSpec{Path: path}, struct{}{}) },
+		"directory": func(path string) error { return dirImpl{}.Delete(c, &DirectorySpec{Path: path}, struct{}{}) },
+		"archive": func(path string) error {
+			return archiveImpl{}.Delete(c, &ArchiveSpec{Path: path}, archiveData{Made: true})
+		},
+	} {
+		for kind, own := range map[string][]string{"file": {"file", "download"}, "link": {"symlink"}, "dir": {"directory", "archive"}} {
+			if slices.Contains(own, name) {
+				continue
+			}
+			if err := del(p(kind)); err != nil {
+				t.Fatalf("%s at a %s: %v", name, kind, err)
+			}
+		}
+	}
+	if got := listTree(t, dir); got != "dir/ dir/x file link" {
+		t.Fatalf("left %s", got)
+	}
+}
+
+// TestDirectoryDeletesNoMount refuses to delete a directory with a file
+// system mounted in it, or on it, before it deletes anything; one that a
+// resource in the config mounts stays with its mount point.
+func TestDirectoryDeletesNoMount(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := filepath.Join(root, "d/disk")
+	mkTree(t, root, "d/a", "d/disk/precious", "d2/x", "ln>d")
+	mountinfoAt(t, "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n30 2 0:40 / "+disk+" rw - ext4 /dev/vdb1 rw\n")
+	want := " while /dev/vdb1 is mounted at " + disk + ": unmount it first"
+	for _, path := range []string{"d", "d/disk", "ln/disk"} {
+		err := dirImpl{}.Delete(&resource.Ctx{}, &DirectorySpec{Path: filepath.Join(root, path)}, struct{}{})
+		if err == nil || !strings.HasSuffix(err.Error(), want) {
+			t.Fatalf("%s: err = %v, want %q", path, err, want)
+		}
+	}
+	if got := listTree(t, root); got != "d/ d/a d/disk/ d/disk/precious d2/ d2/x ln" {
+		t.Fatalf("left %s", got)
+	}
+	for path, c := range map[string]*resource.Ctx{"d": {Managed: map[string]bool{disk: true}}, "d2": {}} {
+		if err := (dirImpl{}).Delete(c, &DirectorySpec{Path: filepath.Join(root, path)}, struct{}{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := listTree(t, root); got != "d/ d/disk/ d/disk/precious ln" {
+		t.Fatalf("left %s", got)
+	}
+}
+
+// TestDirectorySharedWithAnArchive removes one of a directory and an archive
+// that have the same path: what the other has there stays.
+func TestDirectorySharedWithAnArchive(t *testing.T) {
+	c := archiveCtx(t)
+	s := archiveSpec(t, t.TempDir(), buildTar(t, []tarEntry{{name: "a", mode: 0o644, body: "a"}}), 0)
+	d, err := createArchive(c, s)
+	if err != nil || !d.Made {
+		t.Fatalf("%+v, %v", d, err)
+	}
+	write(t, filepath.Join(s.Path, "mine"), "mine", 0o644)
+	c.Managed[s.Path] = true
+	if err := (dirImpl{}).Delete(c, &DirectorySpec{Path: s.Path}, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	archiveConverged(t, c, s)
+	if err := (archiveImpl{}).Delete(c, s, d); err != nil {
+		t.Fatal(err)
+	}
+	if got := listTree(t, s.Path); got != "mine" {
+		t.Fatalf("left %s", got)
 	}
 }

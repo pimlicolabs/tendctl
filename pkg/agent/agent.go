@@ -25,8 +25,8 @@ type Input struct {
 	// Approved is the plan the person approved; apply refuses to run a
 	// different one.
 	Approved *engine.Plan `json:"approved,omitempty"`
-	// Own lists the addresses the own command marks as owned.
-	Own []string `json:"own,omitempty"`
+	// Import is what the import command makes tend's own.
+	Import graph.Import `json:"import"`
 }
 
 // Message is one line of agent output. Exactly one field is set; the last
@@ -35,9 +35,9 @@ type Message struct {
 	Event *engine.Event `json:"event,omitempty"`
 	Plan  *engine.Plan  `json:"plan,omitempty"`
 	Facts *facts.Facts  `json:"facts,omitempty"`
-	// Owned answers the own command.
-	Owned *[]string `json:"owned,omitempty"`
-	Error string    `json:"error,omitempty"`
+	// Imported answers the import command.
+	Imported []engine.Imported `json:"imported,omitempty"`
+	Error    string            `json:"error,omitempty"`
 	// PlanChanged is set with Error when the approved plan no longer matches.
 	PlanChanged bool `json:"plan_changed,omitempty"`
 }
@@ -75,7 +75,7 @@ func Facts(w io.Writer) error {
 	return send(w, Message{Facts: &f})
 }
 
-// Run executes "plan", "apply" or "own" with the input file at inputPath,
+// Run executes "plan", "apply" or "import" with the input file at inputPath,
 // which it deletes once read.
 func Run(ctx context.Context, command, inputPath string, w io.Writer) error {
 	hostEnv()
@@ -93,15 +93,15 @@ func Run(ctx context.Context, command, inputPath string, w io.Writer) error {
 		Store:    state.Store{Dir: state.DefaultDir},
 		OnEvent:  func(ev engine.Event) { send(w, Message{Event: &ev}) },
 	}
-	if command == "own" {
-		owned, err := e.Own(ctx, in.Own)
+	if in.Graph == nil {
+		return send(w, Message{Error: "input has no graph"})
+	}
+	if command == "import" {
+		imported, err := e.Import(ctx, in.Graph, in.Import)
 		if err != nil {
 			return send(w, Message{Error: err.Error()})
 		}
-		return send(w, Message{Owned: &owned})
-	}
-	if in.Graph == nil {
-		return send(w, Message{Error: "input has no graph"})
+		return send(w, Message{Imported: imported})
 	}
 	var p *engine.Plan
 	switch command {

@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // AptRepositorySpec is a third-party apt repository with its signing key.
@@ -62,20 +61,18 @@ type repoObserved struct {
 	SourcesSHA256 string `json:"sources_sha256"`
 }
 
-type repoData struct {
-	// Backups maps each file that existed before tend wrote it to its
-	// backup; files not listed were created by tend.
-	Backups map[string]string `json:"backups,omitempty"`
-}
-
 type repoImpl struct{}
 
 // AptRepository manages an apt repository source and its key.
-var AptRepository = resource.Define[AptRepositorySpec, repoObserved, repoData]("apt_repository",
-	"A third-party apt repository: a deb822 source pinned to its signing key. Changing it refreshes the package lists; apt_package resources that refer to it install from it. Removing it deletes its files, or restores the ones that existed before.",
+var AptRepository = resource.Define[AptRepositorySpec, repoObserved, struct{}]("apt_repository",
+	"A third-party apt repository: a deb822 source pinned to its signing key. Changing it refreshes the package lists; apt_package resources that refer to it install from it. Removing it deletes the source and the key, and leaves the packages installed from it.",
 	false, repoImpl{})
 
 func (repoImpl) ID(s *AptRepositorySpec) string { return s.Name }
+
+// DeleteBeforeReplace: apt fails while two sources give one repository
+// different keys, as the old and the new name's do.
+func (repoImpl) DeleteBeforeReplace() {}
 
 // ManagedPaths keeps the repository's files a purging directory would
 // otherwise delete.
@@ -105,48 +102,57 @@ func (repoImpl) Desired(c *resource.Ctx, s *AptRepositorySpec) (repoObserved, er
 	return repoObserved{KeySHA256: sha256Hex([]byte(s.Key)), SourcesSHA256: sha256Hex([]byte(s.sources()))}, nil
 }
 
-func (repoImpl) Create(c *resource.Ctx, s *AptRepositorySpec, existing *repoObserved) (repoData, error) {
-	d := repoData{Backups: map[string]string{}}
-	for path := range s.files() {
-		if _, err := os.Stat(path); err != nil {
-			continue
-		}
-		b, err := copyToBackup(c, path, path)
-		if err != nil {
-			return d, err
-		}
-		d.Backups[path] = b
+func (repoImpl) Create(c *resource.Ctx, s *AptRepositorySpec, existing *repoObserved) (struct{}, error) {
+	if want, err := (repoImpl{}).Desired(c, s); err != nil || existing != nil && *existing == want {
+		return struct{}{}, err
 	}
-	if want, err := (repoImpl{}).Desired(c, s); err == nil && existing != nil && *existing == want {
-		return d, nil // already as specified
-	}
-	return d, writeRepo(c, s)
+	return struct{}{}, writeRepo(c, s)
 }
 
-func (repoImpl) Update(c *resource.Ctx, s *AptRepositorySpec, _ repoObserved, _ repoData) error {
+func (repoImpl) Update(c *resource.Ctx, s *AptRepositorySpec, _ repoObserved, _ struct{}) error {
 	return writeRepo(c, s)
 }
 
-func writeRepo(c *resource.Ctx, s *AptRepositorySpec) error {
+// writeRepo writes the files and refreshes the package lists. When that
+// fails, the files are as they were: a source apt cannot use fails every
+// apt-get update on the host, and the next plan would find the files as
+// specified, as if they had worked.
+func writeRepo(c *resource.Ctx, s *AptRepositorySpec) (err error) {
 	for _, dir := range []string{"/etc/apt/keyrings", "/etc/apt/sources.list.d"} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
+	write := func(path string, content []byte) error {
+		return writeFile(path, content, meta{Mode: "0644", Owner: "root", Group: "root"}, nil, "")
+	}
 	for path, content := range s.files() {
-		if err := writeFile(path, []byte(content), meta{Mode: "0644", Owner: "root", Group: "root"}, nil, ""); err != nil {
+		before, rerr := os.ReadFile(path)
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return rerr
+		}
+		defer func() {
+			switch {
+			case err == nil:
+			case rerr != nil:
+				err = errors.Join(err, removeFile(path))
+			default:
+				err = errors.Join(err, write(path, before))
+			}
+		}()
+		if err := write(path, []byte(content)); err != nil {
 			return err
 		}
 	}
 	return aptUpdate(c, true)
 }
 
-func (repoImpl) Delete(c *resource.Ctx, s *AptRepositorySpec, _ state.Ownership, d repoData) error {
-	for path := range s.files() {
-		if b, ok := d.Backups[path]; ok {
-			if err := restoreBackup(b, path); err != nil {
-				return err
-			}
+// Delete removes the source before the key it names: apt fails on a source
+// without its key. A file that another resource in the config manages by now
+// stays.
+func (repoImpl) Delete(c *resource.Ctx, s *AptRepositorySpec, _ struct{}) error {
+	for _, path := range []string{s.sourcesPath(), s.keyPath()} {
+		if staying(c, path) {
 			continue
 		}
 		if err := removeFile(path); err != nil {

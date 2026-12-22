@@ -13,7 +13,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // DnfRepositorySpec is a third-party dnf repository with its signing keys.
@@ -138,12 +137,13 @@ func (s *DnfRepositorySpec) fingerprints() []string {
 	return keyFingerprints(s.keys)
 }
 
-// ownKeys are the fingerprints, sorted, of the spec's keys that no id in
-// before names: those tend answers for, the keyring having held the others
-// when tend took the repository on.
-func (s *DnfRepositorySpec) ownKeys(before []string) []string {
+// ownKeys are the fingerprints, sorted, of the spec's keys tend answers for:
+// those the keyring, which lists ids, does not hold, so that tend adds them,
+// and those tend added before, for this repository or another (ours, the
+// trust records').
+func (s *DnfRepositorySpec) ownKeys(ids, ours []string) []string {
 	return slices.DeleteFunc(s.fingerprints(), func(fp string) bool {
-		return slices.ContainsFunc(before, func(id string) bool { return keyIDMatches(id, fp) })
+		return listsKey(ids, fp) && !slices.Contains(ours, fp)
 	})
 }
 
@@ -175,22 +175,12 @@ type dnfRepoObserved struct {
 	Trusted []string `json:"trusted"`
 }
 
-type dnfRepoData struct {
-	// Backups maps each file that existed before tend wrote it to its
-	// backup, as apt_repository's; files not listed were created by tend.
-	Backups map[string]string `json:"backups,omitempty"`
-	// KeysBefore holds the keyring ids, as listed, when tend took the
-	// resource on, except those of keys tend had the keyring trust for a
-	// repository, this one or another (the trust records').
-	KeysBefore []string `json:"keys_before,omitempty"`
-}
-
 type dnfRepoImpl struct{}
 
 // DnfRepository manages a dnf repository, its key file and the keys the
 // rpm keyring trusts for it.
-var DnfRepository = resource.Define[DnfRepositorySpec, dnfRepoObserved, dnfRepoData]("dnf_repository",
-	"A third-party dnf repository on the RHEL family: a .repo file pinned to its signing key, which the rpm keyring trusts. A change to an enabled one is written only once dnf has downloaded the repository's metadata with it; dnf_package resources that refer to it install from it. Removing it deletes its files, or restores the ones that existed before, and takes the keys tend added out of the rpm keyring unless another repository's key file holds them.",
+var DnfRepository = resource.Define[DnfRepositorySpec, dnfRepoObserved, struct{}]("dnf_repository",
+	"A third-party dnf repository on the RHEL family: a .repo file pinned to its signing key, which the rpm keyring trusts. A change to an enabled one is written only once dnf has downloaded the repository's metadata with it; dnf_package resources that refer to it install from it. Removing it deletes its files and takes the keys tend added out of the rpm keyring, unless another repository's key file holds them; it fails while its .repo file defines another repository, or another takes its key from its key file.",
 	false, dnfRepoImpl{})
 
 func (dnfRepoImpl) ID(s *DnfRepositorySpec) string { return s.Name }
@@ -242,7 +232,7 @@ func (dnfRepoImpl) Read(c *resource.Ctx, s *DnfRepositorySpec) (dnfRepoObserved,
 func leftKeys(s *DnfRepositorySpec, record, ids []string, held func() map[string]bool) []string {
 	var left []string
 	for _, fp := range record {
-		if !slices.Contains(s.fingerprints(), fp) && slices.ContainsFunc(ids, func(id string) bool { return keyIDMatches(id, fp) }) {
+		if !slices.Contains(s.fingerprints(), fp) && listsKey(ids, fp) {
 			left = append(left, fp)
 		}
 	}
@@ -273,6 +263,27 @@ func checkRepoConflicts(s *DnfRepositorySpec, own, others []repoSection) error {
 		for _, k := range sec.GPGKeys {
 			if namesKeyFile(k, s.keyPath()) {
 				return fmt.Errorf("repository %s in %s takes its key from %s, this resource's key file: name this resource differently", sec.ID, sec.File, k)
+			}
+		}
+	}
+	return nil
+}
+
+// checkRepoRemoval fails when deleting the repository's files would take
+// more than the repository: another one a person put in its .repo file, or
+// the key file another one names. own and others are as for
+// checkRepoConflicts, whose error stops every plan meanwhile; but its advice
+// to name the resource differently, like dropping it, ends in this removal.
+func checkRepoRemoval(s *DnfRepositorySpec, own, others []repoSection) error {
+	for _, sec := range own {
+		if sec.ID != s.Name {
+			return fmt.Errorf("repository %s is defined in %s, which removing this resource deletes: move it to a file of its own", sec.ID, sec.File)
+		}
+	}
+	for _, sec := range others {
+		for _, k := range sec.GPGKeys {
+			if namesKeyFile(k, s.keyPath()) {
+				return fmt.Errorf("repository %s in %s takes its key from %s, which removing this resource deletes: give it a key file of its own", sec.ID, sec.File, k)
 			}
 		}
 	}
@@ -311,174 +322,145 @@ func (dnfRepoImpl) Preview(c *resource.Ctx, s *DnfRepositorySpec) (resource.Prev
 	return textPreview(s.repoPath(), old, []byte(s.repoFile(s.keyPath())), hide), nil
 }
 
-func (dnfRepoImpl) Create(c *resource.Ctx, s *DnfRepositorySpec, existing *dnfRepoObserved) (dnfRepoData, error) {
-	var d dnfRepoData
-	kr, err := readKeyring(c)
+func (dnfRepoImpl) Create(c *resource.Ctx, s *DnfRepositorySpec, existing *dnfRepoObserved) (struct{}, error) {
+	var none struct{}
+	kr, record, own, err := repoKeys(c, s)
 	if err != nil {
-		return d, err
+		return none, err
 	}
-	ours, err := tendKeys(c)
-	if err != nil {
-		return d, err
-	}
-	record, err := readTrustRecord(c, s.Name)
-	if err != nil {
-		return d, err
-	}
-	// A key tend had the keyring trust was not there before tend, whichever
-	// repository it trusted it for: another sharing it, or this one, created
-	// again after its files were removed by hand.
-	d.KeysBefore = keysBefore(kr.ids, ours)
 	cur := dnfRepoObserved{Trusted: trustedKeys(s, kr.keys, time.Now())}
 	if existing != nil {
 		cur = *existing
 	}
-	if err := noteKeys(c, s, record, d.KeysBefore); err != nil {
-		return d, err
+	if err := noteKeys(c, s, record, own); err != nil {
+		return none, err
 	}
 	untrust, err := stageRepo(c, s, cur, kr)
 	if err != nil {
-		return d, errors.Join(err, saveTrustRecord(c, s.Name, record))
+		return none, errors.Join(err, saveTrustRecord(c, s.Name, record))
 	}
-	// A failed Create leaves nothing: the keyring and the trust record are
-	// as they were, the files it wrote are put back, the copies it made go.
-	var written []string
-	undo := func(err error) (dnfRepoData, error) {
-		errs := []error{err, untrust(), saveTrustRecord(c, s.Name, record)}
-		for path, b := range d.Backups {
-			if !slices.Contains(written, path) {
-				errs = append(errs, os.Remove(b))
-			}
-		}
-		for _, path := range written {
-			errs = append(errs, restoreOrRemove(path, d.Backups[path]))
-		}
-		return dnfRepoData{}, errors.Join(errs...)
+	err = writeRepoFiles(s, cur)
+	if err == nil {
+		err = retireKeys(c, s, kr, record, own)
 	}
-	for _, f := range s.files() {
-		fi, err := lstat(f[0])
-		if err != nil {
-			return undo(err)
+	if err != nil {
+		// No record in state says what a failed Create did: it leaves no
+		// key trusted, and none of the files when there were none before.
+		err = errors.Join(err, untrust(), saveTrustRecord(c, s.Name, record))
+		if existing == nil {
+			err = errors.Join(err, removeRepoFiles(s))
 		}
-		if fi == nil {
-			continue
-		}
-		b, err := copyToBackup(c, f[0], f[0])
-		if err != nil {
-			return undo(err)
-		}
-		if d.Backups == nil {
-			d.Backups = map[string]string{}
-		}
-		d.Backups[f[0]] = b
 	}
-	if written, err = writeRepoFiles(s, cur); err != nil {
-		return undo(err)
-	}
-	if err := retireKeys(c, s, kr, record, d.KeysBefore); err != nil {
-		return undo(err)
-	}
-	return d, nil
+	return none, err
 }
 
 // Update takes the keys that the spec dropped out of the keyring: those of
 // the trust record, not the key file's, which a person may have edited or
 // removed.
-func (dnfRepoImpl) Update(c *resource.Ctx, s *DnfRepositorySpec, cur dnfRepoObserved, d dnfRepoData) error {
-	kr, err := readKeyring(c)
+func (dnfRepoImpl) Update(c *resource.Ctx, s *DnfRepositorySpec, cur dnfRepoObserved, _ struct{}) error {
+	kr, record, own, err := repoKeys(c, s)
 	if err != nil {
 		return err
 	}
-	record, err := readTrustRecord(c, s.Name)
-	if err != nil {
-		return err
-	}
-	if err := noteKeys(c, s, record, d.KeysBefore); err != nil {
+	if err := noteKeys(c, s, record, own); err != nil {
 		return err
 	}
 	untrust, err := stageRepo(c, s, cur, kr)
 	if err != nil {
 		return err
 	}
-	if _, err := writeRepoFiles(s, cur); err != nil {
+	if err := writeRepoFiles(s, cur); err != nil {
 		return errors.Join(err, untrust())
 	}
-	return retireKeys(c, s, kr, record, d.KeysBefore)
+	return retireKeys(c, s, kr, record, own)
 }
 
-// noteKeys adds to the trust record the spec's keys tend answers for, those
-// no id in before names, ahead of their import: a run that fails after it
-// still takes them out at removal.
-func noteKeys(c *resource.Ctx, s *DnfRepositorySpec, record, before []string) error {
+// repoKeys reads what a Create or an Update starts from: the keyring, the
+// repository's trust record, and which of the spec's keys tend answers for
+// (ownKeys).
+func repoKeys(c *resource.Ctx, s *DnfRepositorySpec) (kr rpmKeyring, record, own []string, err error) {
+	if kr, err = readKeyring(c); err != nil {
+		return kr, nil, nil, err
+	}
+	if record, err = readTrustRecord(c, s.Name); err != nil {
+		return kr, nil, nil, err
+	}
+	ours, err := tendKeys(c)
+	if err != nil {
+		return kr, nil, nil, err
+	}
+	return kr, record, s.ownKeys(kr.ids, ours), nil
+}
+
+// noteKeys adds own to the trust record, ahead of the keys' import: a run
+// that fails after it still takes them out at removal.
+func noteKeys(c *resource.Ctx, s *DnfRepositorySpec, record, own []string) error {
 	have := union(record, nil)
-	if all := union(have, s.ownKeys(before)); !slices.Equal(all, have) {
+	if all := union(have, own); !slices.Equal(all, have) {
 		return saveTrustRecord(c, s.Name, all)
 	}
 	return nil
 }
 
 // retireKeys takes out of the keyring (kr, as read before the import) the
-// keys of the trust record that the spec no longer holds, except those an
-// id in before names and those another repository's key file holds, which
-// the record keeps for later. It then saves the record: the spec's keys
-// tend answers for, and those kept.
-func retireKeys(c *resource.Ctx, s *DnfRepositorySpec, kr rpmKeyring, record, before []string) error {
+// keys of the trust record that the spec no longer holds, except those
+// another repository's key file holds, which the record keeps for later. It
+// then saves the record: own, and those kept.
+func retireKeys(c *resource.Ctx, s *DnfRepositorySpec, kr rpmKeyring, record, own []string) error {
 	var kept []string
 	if dropped := slices.DeleteFunc(slices.Clone(record), func(fp string) bool { return slices.Contains(s.fingerprints(), fp) }); len(dropped) > 0 {
 		held, err := heldKeys(s)
 		if err != nil {
 			return err
 		}
-		if err := kr.remove(c, keysToRemove(dropped, kr.ids, before, held)); err != nil {
+		if err := kr.remove(c, keysToRemove(dropped, kr.ids, held)); err != nil {
 			return err
 		}
 		for _, fp := range dropped {
-			if held[fp] && slices.ContainsFunc(kr.ids, func(id string) bool { return keyIDMatches(id, fp) }) {
+			if held[fp] && listsKey(kr.ids, fp) {
 				kept = append(kept, fp)
 			}
 		}
 	}
-	return saveTrustRecord(c, s.Name, union(s.ownKeys(before), kept))
+	return saveTrustRecord(c, s.Name, union(own, kept))
 }
 
-// Delete takes the keys out of the keyring first, so a run that fails
-// half-way finds the files again; then it restores or removes the files.
-// The keys are the spec's and the trust record's: a key an earlier spec
-// held that the keyring still holds, as when a run failed to take it out.
-// Running it again after a failure skips the keys no longer listed and
-// the backups already restored.
-func (dnfRepoImpl) Delete(c *resource.Ctx, s *DnfRepositorySpec, _ state.Ownership, d dnfRepoData) error {
-	kr, err := readKeyring(c)
+// Delete takes the trust record's keys, those tend added, out of the
+// keyring, then deletes the files. Running it again after a failure skips
+// the keys no longer listed and the files already gone.
+func (dnfRepoImpl) Delete(c *resource.Ctx, s *DnfRepositorySpec, _ struct{}) error {
+	own, others, err := scanRepos(s.Name)
 	if err != nil {
 		return err
 	}
-	held, err := heldKeys(s)
+	if err := checkRepoRemoval(s, own, others); err != nil {
+		return err
+	}
+	record, err := readTrustRecord(c, s.Name)
 	if err != nil {
 		return err
 	}
-	old, err := readTrustRecord(c, s.Name)
-	if err != nil {
-		return err
-	}
-	if err := kr.remove(c, keysToRemove(union(old, s.fingerprints()), kr.ids, d.KeysBefore, held)); err != nil {
-		return err
-	}
-	for _, f := range s.files() {
-		if err := restoreOrRemove(f[0], d.Backups[f[0]]); err != nil {
+	if len(record) > 0 {
+		kr, err := readKeyring(c)
+		if err != nil {
 			return err
 		}
+		if err := kr.remove(c, keysToRemove(record, kr.ids, heldIn(s, others))); err != nil {
+			return err
+		}
+	}
+	if err := removeRepoFiles(s); err != nil {
+		return err
 	}
 	return saveTrustRecord(c, s.Name, nil)
 }
 
-// restoreOrRemove puts back the original of path from its backup, or
-// removes path when there was none. A backup already gone was restored by
-// an earlier run: restoreBackup then leaves path as it is.
-func restoreOrRemove(path, backup string) error {
-	if backup == "" {
-		return removeFile(path)
+// removeRepoFiles deletes the .repo file, then the key file it names.
+func removeRepoFiles(s *DnfRepositorySpec) error {
+	if err := removeFile(s.repoPath()); err != nil {
+		return err
 	}
-	return restoreBackup(backup, path)
+	return removeFile(s.keyPath())
 }
 
 // stageRepo does what must succeed before any file is written: when the
@@ -616,34 +598,32 @@ func importKeys(c *resource.Ctx, keys []pgpKey) error {
 }
 
 // writeRepoFiles writes the files whose content differs from cur, what
-// Read observed, and returns their paths. The directories it creates on
-// the way stay at removal, as apt_repository's do.
-func writeRepoFiles(s *DnfRepositorySpec, cur dnfRepoObserved) ([]string, error) {
+// Read observed. The directories it creates on the way stay at removal, as
+// apt_repository's do.
+func writeRepoFiles(s *DnfRepositorySpec, cur dnfRepoObserved) error {
 	sums := map[string]string{s.keyPath(): cur.KeySHA256, s.repoPath(): cur.RepoSHA256}
-	var written []string
 	for _, f := range s.files() {
 		if sums[f[0]] == sha256Hex([]byte(f[1])) {
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(f[0]), 0o755); err != nil {
-			return written, err
+			return err
 		}
 		if err := writeFile(f[0], []byte(f[1]), meta{Mode: "0644", Owner: "root", Group: "root"}, nil, ""); err != nil {
-			return written, err
+			return err
 		}
-		written = append(written, f[0])
 	}
-	return written, nil
+	return nil
 }
 
 // trustRecordPath is the trust record of repository name: the fingerprints
 // of the keys tend has had the rpm keyring trust for it and has not taken
 // out, the spec's and an earlier spec's that another repository's key file
-// still holds, but none the keyring held when tend took the repository on.
-// Read shows those an earlier spec held, Update takes them out, and Delete
-// every one: the key file cannot tell them, since a person may edit or
-// remove it. Create keeps it, and counts the keys of every repository's
-// record as tend's, not as keys the keyring held before tend (tendKeys).
+// still holds, but none the keyring held without tend. Read shows those an
+// earlier spec held, Update takes them out, and Delete every one: the key
+// file cannot tell them, since a person may edit or remove it. It is a file
+// of its own rather than the resource's data in state, which Read does not
+// see and Update cannot change.
 func trustRecordPath(c *resource.Ctx, name string) string {
 	return filepath.Join(c.DataDir, "dnf_repository-"+name+".keys")
 }
@@ -808,17 +788,10 @@ func keyIDMatches(id, fp string) bool {
 	return false
 }
 
-// keysBefore returns the ids, sorted, that name none of the keys whose
-// fingerprints are ours.
-func keysBefore(ids, ours []string) []string {
-	var out []string
-	for _, id := range ids {
-		if !slices.ContainsFunc(ours, func(fp string) bool { return keyIDMatches(id, fp) }) {
-			out = append(out, id)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
+// listsKey reports whether one of the keyring ids names the key with
+// fingerprint fp.
+func listsKey(ids []string, fp string) bool {
+	return slices.ContainsFunc(ids, func(id string) bool { return keyIDMatches(id, fp) })
 }
 
 // trustedKeys returns the fingerprints, sorted, of the spec's keys that
@@ -838,18 +811,12 @@ func trustedKeys(s *DnfRepositorySpec, keyring []pgpKey, now time.Time) []string
 
 // keysToRemove returns the keyring ids, sorted, to delete with the keys
 // whose fingerprints are fps: those the keyring lists (ids), but not those
-// it held when tend took the resource on (before) or that another
-// repository's key file holds (held).
-func keysToRemove(fps, ids, before []string, held map[string]bool) []string {
+// that another repository's key file holds (held).
+func keysToRemove(fps, ids []string, held map[string]bool) []string {
 	var out []string
-	for _, fp := range fps {
-		if held[fp] || slices.ContainsFunc(before, func(id string) bool { return keyIDMatches(id, fp) }) {
-			continue
-		}
-		for _, id := range ids {
-			if keyIDMatches(id, fp) {
-				out = append(out, id)
-			}
+	for _, id := range ids {
+		if slices.ContainsFunc(fps, func(fp string) bool { return !held[fp] && keyIDMatches(id, fp) }) {
+			out = append(out, id)
 		}
 	}
 	slices.Sort(out)

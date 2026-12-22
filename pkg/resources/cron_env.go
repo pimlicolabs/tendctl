@@ -9,7 +9,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // CronEnvSpec is a variable in a user's crontab.
@@ -57,23 +56,14 @@ type cronEnvObserved struct {
 	Value string `json:"value"`
 }
 
-type cronEnvData struct {
-	// Line is an adopted variable's line, as it was.
-	Line string `json:"line,omitempty"`
-}
-
 type cronEnvImpl struct{}
 
 // CronEnv manages a variable in a user's crontab.
-var CronEnv = resource.Define[CronEnvSpec, cronEnvObserved, cronEnvData]("cron_env",
-	`A variable in a user's crontab, such as MAILTO or PATH: the line above every entry that sets it, or a NAME="value" line added at the top. It applies to every entry down to a later line that sets it again, which tend leaves alone. Cron passes the value to jobs as is, without expanding $. Removing it deletes the line, or puts back the line it replaced; a crontab left empty is removed.`,
+var CronEnv = resource.Define[CronEnvSpec, cronEnvObserved, struct{}]("cron_env",
+	`A variable in a user's crontab, such as MAILTO or PATH: the line above every entry that sets it, or a NAME="value" line added at the top. It applies to every entry down to a later line that sets it again, which tend leaves alone. Cron passes the value to jobs as is, without expanding $. Removing it deletes the line; a crontab left empty is removed.`,
 	false, cronEnvImpl{})
 
 func (cronEnvImpl) ID(s *CronEnvSpec) string { return s.User + ": " + s.Name }
-
-// DeleteBeforeReplace: under a new name or user, the line must come back as
-// it was before tend took it on, to be adopted again, not duplicated.
-func (cronEnvImpl) DeleteBeforeReplace() {}
 
 // findVar returns the index of the line of the variable of s, or -1: the
 // line above every entry that sets it. cron gives each entry the variables
@@ -128,77 +118,62 @@ func (cronEnvImpl) Desired(c *resource.Ctx, s *CronEnvSpec) (cronEnvObserved, er
 	return cronEnvObserved{Value: s.Value}, nil
 }
 
-func (cronEnvImpl) Create(c *resource.Ctx, s *CronEnvSpec, _ *cronEnvObserved) (cronEnvData, error) {
+func (cronEnvImpl) Create(c *resource.Ctx, s *CronEnvSpec, _ *cronEnvObserved) (struct{}, error) {
+	return struct{}{}, convergeCronEnv(c, s)
+}
+
+func (cronEnvImpl) Update(c *resource.Ctx, s *CronEnvSpec, _ cronEnvObserved, _ struct{}) error {
 	return convergeCronEnv(c, s)
 }
 
-// Update sets the variable again; the undo data stays as Create recorded
-// it.
-func (cronEnvImpl) Update(c *resource.Ctx, s *CronEnvSpec, _ cronEnvObserved, _ cronEnvData) error {
-	_, err := convergeCronEnv(c, s)
-	return err
-}
-
-// convergeCronEnv sets the variable in the user's crontab, read anew, and
-// returns the line it replaced.
-func convergeCronEnv(c *resource.Ctx, s *CronEnvSpec) (cronEnvData, error) {
+// convergeCronEnv sets the variable in the user's crontab, read anew.
+func convergeCronEnv(c *resource.Ctx, s *CronEnvSpec) error {
 	lines, err := crontabToChange(c, s.User)
 	if err != nil {
-		return cronEnvData{}, err
-	}
-	out, d, err := convergeVar(lines, s)
-	if err != nil {
-		return cronEnvData{}, err
-	}
-	return d, writeCrontab(c, s.User, lines, out)
-}
-
-// convergeVar is lines with the variable of s set: its line rewritten when
-// the value differs, else a line added at the top, above every entry. d
-// holds the line it found.
-func convergeVar(lines []string, s *CronEnvSpec) (out []string, d cronEnvData, err error) {
-	i, err := findVar(lines, s)
-	if err != nil {
-		return nil, d, err
-	}
-	out = slices.Clone(lines)
-	if i < 0 {
-		return slices.Insert(out, 0, varLine(s.Name, s.Value)), d, nil
-	}
-	if classifyLine(lines[i]).value != s.Value {
-		out[i] = varLine(s.Name, s.Value)
-	}
-	return out, cronEnvData{Line: lines[i]}, nil
-}
-
-// Delete puts back the line Create found, from the undo data alone,
-// whatever the ownership, or deletes the variable's line.
-func (cronEnvImpl) Delete(c *resource.Ctx, s *CronEnvSpec, _ state.Ownership, d cronEnvData) error {
-	lines, ok, err := crontabToRestore(c, s.User, fmt.Sprintf("cron_env %q", cronEnvImpl{}.ID(s)))
-	if err != nil || !ok {
 		return err
 	}
-	out, err := removeVar(lines, s, d)
+	out, err := convergeVar(lines, s)
 	if err != nil {
 		return err
 	}
 	return writeCrontab(c, s.User, lines, out)
 }
 
-// removeVar undoes the variable of s in lines: its line becomes d's, or
-// goes. Lines below an entry that set it are not tend's.
-func removeVar(lines []string, s *CronEnvSpec, d cronEnvData) ([]string, error) {
+// convergeVar is lines with the variable of s set: its line rewritten when
+// the value differs, else a line added at the top, above every entry.
+func convergeVar(lines []string, s *CronEnvSpec) ([]string, error) {
 	i, err := findVar(lines, s)
 	if err != nil {
 		return nil, err
 	}
 	out := slices.Clone(lines)
-	switch {
-	case i < 0:
-	case d.Line == "":
-		out = slices.Delete(out, i, i+1)
-	default:
-		out[i] = d.Line
+	if i < 0 {
+		return slices.Insert(out, 0, varLine(s.Name, s.Value)), nil
+	}
+	if classifyLine(lines[i]).value != s.Value {
+		out[i] = varLine(s.Name, s.Value)
 	}
 	return out, nil
+}
+
+func (cronEnvImpl) Delete(c *resource.Ctx, s *CronEnvSpec, _ struct{}) error {
+	lines, ok, err := crontabToDeleteFrom(c, s.User, fmt.Sprintf("cron_env %q", cronEnvImpl{}.ID(s)))
+	if err != nil || !ok {
+		return err
+	}
+	out, err := removeVar(lines, s)
+	if err != nil {
+		return err
+	}
+	return writeCrontab(c, s.User, lines, out)
+}
+
+// removeVar is lines without the line of the variable of s. Lines below an
+// entry that set it are not tend's.
+func removeVar(lines []string, s *CronEnvSpec) ([]string, error) {
+	i, err := findVar(lines, s)
+	if err != nil || i < 0 {
+		return lines, err
+	}
+	return slices.Delete(slices.Clone(lines), i, i+1), nil
 }

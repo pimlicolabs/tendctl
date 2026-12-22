@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"math/rand/v2"
 	"os"
 	"path"
 	"path/filepath"
@@ -133,21 +132,57 @@ func packageBins(p pkgJSON) map[string]string {
 	return out
 }
 
-// removeLinksInto removes the symlinks in bin whose target, read lexically
-// from bin, lies under dir: the commands npm linked for the package at dir,
-// which a failed install script leaves behind. bin is opened through
-// within, which holds it, and no link on the way may lead out of within: a
-// user's ~/.local/bin is opened through their home, so a link they made
-// there cannot send root to another directory. A missing within or bin has
+// removeDeadLinks removes the symlinks in bin whose target, read lexically
+// from bin, lies under dir and is gone: commands npm linked for the package
+// at dir, which a failed install script leaves behind and which block
+// another package's command of that name. bin is opened through within,
+// which holds it, and no link on the way may lead out of within: a user's
+// ~/.local/bin is opened through their home, so a link they made there
+// cannot send root to another directory. A missing within or bin has
 // nothing to remove.
-func removeLinksInto(within, bin, dir string) error {
+func removeDeadLinks(within, bin, dir string) error {
 	b, err := openWithin(within, bin)
 	if err != nil || b == nil {
 		return err
 	}
 	defer b.Close()
-	_, err = takeLinksInto(b, bin, dir)
-	return err
+	f, err := b.Open(".")
+	if err != nil {
+		return err
+	}
+	names, err := f.Readdirnames(-1)
+	f.Close()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		target, ok := linkInto(b, bin, name, dir)
+		if !ok {
+			continue
+		}
+		if _, err := os.Stat(target); !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			continue
+		}
+		if err := b.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// linkInto reads the symlink name in the opened directory b, whose path is
+// bin. ok is false when it is not one, or when its target, read lexically
+// from bin, does not lie under dir.
+func linkInto(b *os.Root, bin, name, dir string) (target string, ok bool) {
+	target, err := b.Readlink(name)
+	if err != nil {
+		return "", false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(bin, target)
+	}
+	target = filepath.Clean(target)
+	return target, strings.HasPrefix(target, dir+"/")
 }
 
 // openWithin opens the directory path through an os.Root at within, which
@@ -170,236 +205,4 @@ func openWithin(within, path string) (*os.Root, error) {
 		return nil, nil
 	}
 	return nil, err
-}
-
-// npmLink is a command taken out of a bin directory: a link, with its
-// target and owner, or another file, moved to Hidden there.
-type npmLink struct {
-	Name, Target string
-	UID, GID     int
-	Hidden       string
-}
-
-// takeLinksInto removes the symlinks in the opened directory b, whose path
-// is bin, whose target, read lexically from bin, lies under dir, and
-// returns them, in name order.
-func takeLinksInto(b *os.Root, bin, dir string) ([]npmLink, error) {
-	f, err := b.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	names, err := f.Readdirnames(-1)
-	f.Close()
-	if err != nil {
-		return nil, err
-	}
-	slices.Sort(names)
-	var taken []npmLink
-	for _, name := range names {
-		target, err := b.Readlink(name)
-		if err != nil {
-			continue // not a link
-		}
-		abs := target
-		if !filepath.IsAbs(abs) {
-			abs = filepath.Join(bin, abs)
-		}
-		if !strings.HasPrefix(filepath.Clean(abs), dir+"/") {
-			continue
-		}
-		fi, err := b.Lstat(name)
-		if err == nil {
-			err = b.Remove(name)
-		}
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return taken, err
-		}
-		st := fi.Sys().(*syscall.Stat_t)
-		taken = append(taken, npmLink{Name: name, Target: target, UID: int(st.Uid), GID: int(st.Gid)})
-	}
-	return taken, nil
-}
-
-// takeCommands takes out of the opened directory b what is at names, but
-// for the names in taken: a link is removed, another file moved to a
-// hidden name; a directory stays. It returns them, in names' order.
-func takeCommands(b *os.Root, names []string, taken []npmLink) ([]npmLink, error) {
-	var out []npmLink
-	for _, name := range names {
-		if slices.ContainsFunc(taken, func(l npmLink) bool { return l.Name == name }) {
-			continue
-		}
-		fi, err := b.Lstat(name)
-		if errors.Is(err, fs.ErrNotExist) || err == nil && fi.IsDir() {
-			continue
-		}
-		if err != nil {
-			return out, err
-		}
-		st := fi.Sys().(*syscall.Stat_t)
-		l := npmLink{Name: name, UID: int(st.Uid), GID: int(st.Gid)}
-		if fi.Mode()&fs.ModeSymlink != 0 {
-			if l.Target, err = b.Readlink(name); err == nil {
-				err = b.Remove(name)
-			}
-		} else {
-			l.Hidden = fmt.Sprintf(".%s-tend-%08x", name, rand.Uint32())
-			err = b.Rename(name, l.Hidden)
-		}
-		if err != nil {
-			return out, err
-		}
-		out = append(out, l)
-	}
-	return out, nil
-}
-
-// npmAside is what a package's directory held when an install began, the
-// package or what reads as none (an alias, a directory without
-// package.json): moved to a hidden name beside it, which npm ignores (npm
-// 8 to 10, in node_modules and in a scope's directory, as its own retired
-// directories), with its commands in bin taken out: the links into it,
-// and whatever is at the names its package.json gives its commands, which
-// npm, installing over it, replaces, a file too (npm 8 to 10). The install
-// then starts from nothing, as npm's over it does but for those names, and
-// a failed one can put it back as it was: npm rolls back only its own
-// failures, not what tend's check finds after it, and it leaves a failed
-// install script's links either way. Paths are opened through within, as
-// removeLinksInto opens them.
-type npmAside struct {
-	within, bin, dir string
-	aside            string // the hidden name, in dir's parent
-	links            []npmLink
-}
-
-// setAside sets aside what is at dir, with what is in bin at names, the
-// commands its package.json gives. Nothing there gives nil.
-func setAside(within, bin, dir string, names []string) (*npmAside, error) {
-	parent, err := openWithin(within, filepath.Dir(dir))
-	if err != nil || parent == nil {
-		return nil, err
-	}
-	a := &npmAside{within: within, bin: bin, dir: dir, aside: fmt.Sprintf(".%s-tend-%08x", filepath.Base(dir), rand.Uint32())}
-	err = parent.Rename(filepath.Base(dir), a.aside)
-	parent.Close()
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	b, err := openWithin(within, bin)
-	if err == nil && b != nil {
-		a.links, err = takeLinksInto(b, bin, dir)
-		if err == nil {
-			var more []npmLink
-			more, err = takeCommands(b, names, a.links)
-			a.links = append(a.links, more...)
-		}
-		b.Close()
-	}
-	if err != nil {
-		return nil, errors.Join(err, a.putBack())
-	}
-	return a, nil
-}
-
-// path is where what was at dir is now.
-func (a *npmAside) path() string { return filepath.Join(filepath.Dir(a.dir), a.aside) }
-
-// putBack moves it back to dir, and puts its commands back where their
-// names are still free.
-func (a *npmAside) putBack() error {
-	parent, err := openWithin(a.within, filepath.Dir(a.dir))
-	if err == nil && parent == nil {
-		err = fs.ErrNotExist
-	}
-	if err == nil {
-		err = parent.Rename(a.aside, filepath.Base(a.dir))
-		parent.Close()
-	}
-	if err != nil {
-		return fmt.Errorf("putting back what was at %s: %w; it is at %s", a.dir, err, a.path())
-	}
-	b, err := openWithin(a.within, a.bin)
-	if err != nil || b == nil {
-		return err
-	}
-	defer b.Close()
-	var errs []error
-	for _, l := range a.links {
-		if l.Hidden != "" {
-			if _, err := b.Lstat(l.Name); !errors.Is(err, fs.ErrNotExist) {
-				errs = append(errs, fmt.Errorf("putting back %s: the name is taken; it is at %s", filepath.Join(a.bin, l.Name), filepath.Join(a.bin, l.Hidden)))
-			} else {
-				errs = append(errs, b.Rename(l.Hidden, l.Name))
-			}
-			continue
-		}
-		err := b.Symlink(l.Target, l.Name)
-		if errors.Is(err, fs.ErrExist) {
-			continue
-		}
-		if err == nil {
-			err = b.Lchown(l.Name, l.UID, l.GID)
-		}
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
-}
-
-// drop removes it, once the install has replaced it, with the files moved
-// out of its commands' way, which npm would have replaced.
-func (a *npmAside) drop() error {
-	return errors.Join(removeWithin(a.within, a.path()), a.dropHidden())
-}
-
-// dropHidden removes the files moved out of its commands' way.
-func (a *npmAside) dropHidden() error {
-	var errs []error
-	for _, l := range a.links {
-		if l.Hidden != "" {
-			errs = append(errs, removeWithin(a.within, filepath.Join(a.bin, l.Hidden)))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// keep renames it to name, beside dir, to put back later, unless
-// something is there already (kept false; the caller drops it then).
-func (a *npmAside) keep(name string) (kept bool, err error) {
-	parent, err := openWithin(a.within, filepath.Dir(a.dir))
-	if err == nil && parent == nil {
-		err = fs.ErrNotExist
-	}
-	if err != nil {
-		return false, err
-	}
-	defer parent.Close()
-	_, err = parent.Lstat(name)
-	if err == nil {
-		return false, nil
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
-		return false, err
-	}
-	if err := parent.Rename(a.aside, name); err != nil {
-		return false, err
-	}
-	a.aside = name
-	return true, nil
-}
-
-// removeWithin removes path and what it holds, through within, which holds
-// it: a link is removed, not followed. Nothing there is no error.
-func removeWithin(within, path string) error {
-	parent, err := openWithin(within, filepath.Dir(path))
-	if err != nil || parent == nil {
-		return err
-	}
-	defer parent.Close()
-	return parent.RemoveAll(filepath.Base(path))
 }

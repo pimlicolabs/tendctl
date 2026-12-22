@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // HostnameSpec is the host's name.
@@ -65,19 +64,11 @@ type hostnameObserved struct {
 	Static string `json:"static"`
 }
 
-type hostnameData struct {
-	// The names the host had when tend adopted it, the static one as
-	// systemd read it, so hostnamectl takes it back. Name is empty only when
-	// tend own cleared the data: the kernel always has a name.
-	Name   string `json:"name"`
-	Static string `json:"static,omitempty"`
-}
-
 type hostnameImpl struct{}
 
 // Hostname manages the host's name.
-var Hostname = resource.Define[HostnameSpec, hostnameObserved, hostnameData]("hostname",
-	"The host's name, set through systemd-hostnamed: the static name in /etc/hostname, which the host boots with, and the running name. One per host. /etc/hosts is left alone: where nothing else resolves the name (Debian without systemd-resolved), map it to 127.0.1.1 with a hosts_entry. Removing it restores the names the host had before.",
+var Hostname = resource.Define[HostnameSpec, hostnameObserved, struct{}]("hostname",
+	"The host's name, set through systemd-hostnamed: the static name in /etc/hostname, which the host boots with, and the running name. One per host. /etc/hosts is left alone: where nothing else resolves the name (Debian without systemd-resolved), map it to 127.0.1.1 with a hosts_entry. Removing it leaves the name as it is.",
 	false, hostnameImpl{})
 
 // The files the names are read from. Unit tests point them elsewhere.
@@ -85,6 +76,9 @@ var (
 	etcHostname    = "/etc/hostname"
 	kernelHostname = "/proc/sys/kernel/hostname"
 )
+
+// Setting: every host has a name.
+func (hostnameImpl) Setting(*resource.Ctx, *HostnameSpec) bool { return true }
 
 // ID is the type's name: a host has one name, and E2 keeps the resource
 // unique. A changed name is then an update, never a replace.
@@ -239,24 +233,15 @@ func (hostnameImpl) Desired(c *resource.Ctx, s *HostnameSpec) (hostnameObserved,
 	return hostnameObserved{Name: s.Name, Static: s.Name}, nil
 }
 
-// Create adopts the names the host has: Read always finds them.
-func (hostnameImpl) Create(c *resource.Ctx, s *HostnameSpec, existing *hostnameObserved) (hostnameData, error) {
-	d := hostnameData(*existing)
+func (hostnameImpl) Create(c *resource.Ctx, s *HostnameSpec, existing *hostnameObserved) (struct{}, error) {
 	if *existing == (hostnameObserved{Name: s.Name, Static: s.Name}) {
-		return d, nil
+		return struct{}{}, nil
 	}
-	return d, setHostname(c, s.Name, d)
+	return struct{}{}, setHostname(c, s.Name)
 }
 
-// Update sets both names. The names to put back if it fails are read
-// afresh: current holds the desired value of an attribute the lifecycle
-// ignores.
-func (hostnameImpl) Update(c *resource.Ctx, s *HostnameSpec, _ hostnameObserved, _ hostnameData) error {
-	before, err := readHostname(c)
-	if err != nil {
-		return err
-	}
-	return setHostname(c, s.Name, hostnameData(before))
+func (hostnameImpl) Update(c *resource.Ctx, s *HostnameSpec, _ hostnameObserved, _ struct{}) error {
+	return setHostname(c, s.Name)
 }
 
 // setHostname sets both names through hostnamed, which writes /etc/hostname
@@ -264,99 +249,30 @@ func (hostnameImpl) Update(c *resource.Ctx, s *HostnameSpec, _ hostnameObserved,
 // kernel's name too on 249 and later, but not on 239 when only that one
 // changed: --transient covers it, and leaves the pretty name alone.
 //
-// When it fails, it puts back the names before, so a failed create or
-// update leaves nothing: systemd 239's hostnamed sets the kernel's name
-// before it writes /etc/hostname, so a file it cannot write leaves the
-// running name changed.
-func setHostname(c *resource.Ctx, name string, before hostnameData) error {
-	err := askHostnamed(c, fmt.Sprintf("set %q", name),
-		func(o hostnameObserved) bool { return o == hostnameObserved{Name: name, Static: name} },
-		[]string{"--static", "--transient", "--", name})
-	if err != nil {
-		return errors.Join(err, restoreHostname(c, before))
-	}
-	return nil
-}
-
-// restoreHostname puts back the names in d when they differ now: an empty
-// static name removes /etc/hostname. Then it asks for the running name
-// hostnamed gives the host with that static name (runningWith), which also
-// makes hostnamed set the kernel's name again: 249 and later skip a
-// --static request for the name the file holds. Asking for d.Name where
-// hostnamed runs the static one instead gains nothing and can fail: 249 and
-// later refuse a name such as "web_1", which the running name can be when
-// it was set by hand.
-func restoreHostname(c *resource.Ctx, d hostnameData) error {
-	o, err := readHostname(c)
-	if err != nil {
-		return err
-	}
-	if o == hostnameObserved(d) {
-		return nil
-	}
-	running, err := runningWith(c, d)
-	if err != nil {
-		return err
-	}
-	if o == (hostnameObserved{Name: running, Static: d.Static}) {
-		return nil
-	}
-	// The running name as adopted passes too: from 258 on, a static name
-	// with "?" (a template) runs with them filled in, as it ran then.
-	return askHostnamed(c, fmt.Sprintf("restore the running name %q and the static name %q", running, d.Static),
-		func(o hostnameObserved) bool { return o.Static == d.Static && (o.Name == d.Name || o.Name == running) },
-		[]string{"--static", "--", d.Static}, []string{"--transient", "--", running})
-}
-
-// runningWith returns the running name hostnamed gives the host once the
-// static name is d.Static and the transient one d.Name: the static name
-// when there is one, the transient name when there is none. systemd before
-// 248 also runs the transient name over a static name for localhost
-// (hostname_is_useful).
-func runningWith(c *resource.Ctx, d hostnameData) (string, error) {
-	if d.Static == "" {
-		return d.Name, nil
-	}
-	if !isLocalhost(d.Static) {
-		return d.Static, nil
-	}
-	v, err := systemdVersion(c)
-	if err != nil {
-		return "", err
-	}
-	if v < 248 {
-		return d.Name, nil
-	}
-	return d.Static, nil
-}
-
-// askHostnamed runs hostnamectl set-hostname with each list of arguments,
-// then reads the names back until done accepts them. systemd 239's hostnamed
-// caches both names until it exits, and ignores a request for the name it
-// remembers, so a change made by hand while it ran survives: then it is
-// restarted, which makes it read them again, and asked once more. 249 and
-// later read them at every request. Restarting only then keeps tend clear
-// of hostnamed's start limit (5 starts in 10 seconds), which a restart
-// before every request hit when names changed in a row.
-func askHostnamed(c *resource.Ctx, want string, done func(hostnameObserved) bool, requests ...[]string) error {
+// Then it reads the names back. systemd 239's hostnamed caches both names
+// until it exits, and ignores a request for the name it remembers, so a
+// change made by hand while it ran survives: then it is restarted, which
+// makes it read them again, and asked once more. 249 and later read them at
+// every request. Restarting only then keeps tend clear of hostnamed's start
+// limit (5 starts in 10 seconds), which a restart before every request hit
+// when names changed in a row.
+func setHostname(c *resource.Ctx, name string) error {
 	if !systemdBooted() {
 		return errors.New("systemd does not run this host: hostname sets the names through systemd-hostnamed")
 	}
 	for restarted := false; ; restarted = true {
-		for _, args := range requests {
-			if _, err := c.Exec("hostnamectl", append([]string{"set-hostname"}, args...)...); err != nil {
-				return err
-			}
+		if _, err := c.Exec("hostnamectl", "set-hostname", "--static", "--transient", "--", name); err != nil {
+			return err
 		}
 		o, err := readHostname(c)
 		if err != nil {
 			return err
 		}
-		if done(o) {
+		if o == (hostnameObserved{Name: name, Static: name}) {
 			return nil
 		}
 		if restarted {
-			return fmt.Errorf("hostnamectl did not %s: /etc/hostname gives %q, the running name is %q", want, o.Static, o.Name)
+			return fmt.Errorf("hostnamectl did not set %q: /etc/hostname gives %q, the running name is %q", name, o.Static, o.Name)
 		}
 		if _, err := c.Exec("systemctl", "try-restart", "systemd-hostnamed.service"); err != nil {
 			return err
@@ -364,12 +280,5 @@ func askHostnamed(c *resource.Ctx, want string, done func(hostnameObserved) bool
 	}
 }
 
-// Delete puts back the names the host had, whatever the ownership. Without
-// undo data (tend own cleared it), the names stay: a host is never left
-// without one.
-func (hostnameImpl) Delete(c *resource.Ctx, s *HostnameSpec, _ state.Ownership, d hostnameData) error {
-	if d.Name == "" {
-		return nil
-	}
-	return restoreHostname(c, d)
-}
+// Delete leaves the name: a host is never without one.
+func (hostnameImpl) Delete(*resource.Ctx, *HostnameSpec, struct{}) error { return nil }

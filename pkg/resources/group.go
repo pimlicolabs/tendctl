@@ -4,11 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // GroupSpec is a group.
@@ -38,17 +38,11 @@ type groupObserved struct {
 	GID *int `json:"gid,omitempty"`
 }
 
-type groupData struct {
-	// GID is an adopted group's gid when tend took it on, recorded whether
-	// or not the spec managed gid then. Unset for a group tend created.
-	GID *int `json:"gid,omitempty"`
-}
-
 type groupImpl struct{}
 
 // Group manages a group.
-var Group = resource.Define[GroupSpec, groupObserved, groupData]("group",
-	"A group. Users join it through the user type's groups; a user of its name takes it as its primary group, must refer to it (name = group.<name>.name) or list it in depends_on, and leaves it in place when removed. Removing a group tend created deletes it (files keep its gid), and fails while it is some user's primary group; removing an adopted group restores its gid.",
+var Group = resource.Define[GroupSpec, groupObserved, struct{}]("group",
+	"A group. Users join it through the user type's groups; a user of its name takes it as its primary group, must refer to it (name = group.<name>.name) or list it in depends_on, and leaves it in place when removed. Removing it deletes the group (files keep its gid); it fails while the group is some user's primary group, or is sudo, wheel or admin and the user tend connects as is in it.",
 	false, groupImpl{})
 
 func (groupImpl) ID(s *GroupSpec) string { return s.Name }
@@ -86,28 +80,13 @@ func (groupImpl) Desired(c *resource.Ctx, s *GroupSpec) (groupObserved, error) {
 	return groupObserved{GID: s.GID}, nil
 }
 
-func (groupImpl) Create(c *resource.Ctx, s *GroupSpec, existing *groupObserved) (groupData, error) {
-	if existing == nil {
-		// A failed groupadd creates nothing.
-		_, err := c.Exec("groupadd", groupaddArgs(s)...)
-		return groupData{}, err
+func (groupImpl) Create(c *resource.Ctx, s *GroupSpec, existing *groupObserved) (struct{}, error) {
+	if existing != nil {
+		return struct{}{}, groupImpl{}.Update(c, s, *existing, struct{}{})
 	}
-	// existing holds the gid only when the spec manages it; the original
-	// is recorded either way, so a gid the spec manages from a later apply
-	// on is restored too.
-	gid, ok, err := groupGID(c, s.Name)
-	if err != nil {
-		return groupData{}, err
-	}
-	if !ok {
-		return groupData{}, fmt.Errorf("group %s disappeared during apply", s.Name)
-	}
-	if s.GID != nil && *s.GID != gid {
-		if err := groupmod(c, s.Name, *s.GID); err != nil {
-			return groupData{}, err
-		}
-	}
-	return groupData{GID: &gid}, nil
+	// A failed groupadd creates nothing.
+	_, err := c.Exec("groupadd", groupaddArgs(s)...)
+	return struct{}{}, err
 }
 
 // groupaddArgs are groupadd's arguments for a new group. Commands run
@@ -124,53 +103,42 @@ func groupaddArgs(s *GroupSpec) []string {
 	return append(args, s.Name)
 }
 
-// groupmod renumbers a group. Members stay, and so does the primary gid of
-// its users, which groupmod moves along; files keep the old number.
-func groupmod(c *resource.Ctx, name string, gid int) error {
-	_, err := c.Exec("groupmod", "--gid", strconv.Itoa(gid), name)
+// Update renumbers the group: gid is the only attribute that can differ.
+// Members stay, and so does the primary gid of its users, which groupmod
+// moves along; files keep the old number.
+func (groupImpl) Update(c *resource.Ctx, s *GroupSpec, current groupObserved, _ struct{}) error {
+	if s.GID == nil || current.GID != nil && *current.GID == *s.GID {
+		return nil
+	}
+	_, err := c.Exec("groupmod", "--gid", strconv.Itoa(*s.GID), s.Name)
 	return err
 }
 
-func (groupImpl) Update(c *resource.Ctx, s *GroupSpec, _ groupObserved, _ groupData) error {
-	if s.GID == nil {
-		return nil // gid is the only attribute that can differ
+func (groupImpl) Delete(c *resource.Ctx, s *GroupSpec, _ struct{}) error {
+	f, ok, err := getentEntry(c, "group", s.Name, 4)
+	if err != nil || !ok {
+		return err // already gone, by hand or with a user of its name
 	}
-	return groupmod(c, s.Name, *s.GID)
-}
-
-func (groupImpl) Delete(c *resource.Ctx, s *GroupSpec, own state.Ownership, d groupData) error {
-	if own == state.Adopted {
-		return restoreGroup(c, s, d)
+	if err := refuseAdminGroup(s.Name, strings.Split(f[3], ","), loginUser()); err != nil {
+		return err
 	}
 	// groupdel fails (exit 8) while the group is a user's primary group,
 	// naming the user; there is no force, which would leave the user with
 	// a gid that has no group.
-	_, err := c.Exec("groupdel", s.Name)
+	_, err = c.Exec("groupdel", s.Name)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 6 {
-		return nil // already gone, by hand or with a user of its name
+		return nil // gone from /etc/group, though a cache still had it
 	}
 	return err
 }
 
-// restoreGroup puts back an adopted group's gid, when the last applied spec
-// managed gid and it differs now. A group gone meanwhile stays gone: D
-// holds only its gid.
-func restoreGroup(c *resource.Ctx, s *GroupSpec, d groupData) error {
-	if s.GID == nil || d.GID == nil {
-		return nil // a gid tend never managed is never reset
-	}
-	gid, ok, err := groupGID(c, s.Name)
-	if err != nil || !ok || gid == *d.GID {
-		return err
-	}
-	out, err := c.Exec("groupmod", "--gid", strconv.Itoa(*d.GID), s.Name)
-	if err != nil {
-		msg := strings.TrimSpace(out)
-		if msg == "" {
-			msg = err.Error()
-		}
-		return fmt.Errorf("cannot restore gid %d of group %s: %s; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", *d.GID, s.Name, msg)
+// refuseAdminGroup fails when the group is one through which login, the user
+// tend connects as, can become root by the supported distributions' sudoers
+// (admin is Ubuntu's): without it, tend could not run on the host again.
+func refuseAdminGroup(name string, members []string, login string) error {
+	if slices.Contains([]string{"sudo", "wheel", "admin"}, name) && login != "root" && slices.Contains(members, login) {
+		return fmt.Errorf("deleting the group %s could leave %s, the user tend connects as, without sudo: take %s out of it first, or forget the group (on_remove = \"forget\")", name, login, login)
 	}
 	return nil
 }

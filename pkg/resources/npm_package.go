@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,7 +13,6 @@ import (
 	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // NpmPackageSpec is a package npm installs globally, for every user or for
@@ -99,17 +97,11 @@ type npmObserved struct {
 	Problems []string `json:"problems,omitempty"`
 }
 
-// npmData is the undo data: empty for a package tend installed.
-type npmData struct {
-	// Version is an adopted package's version when tend took it on.
-	Version string `json:"version,omitempty"`
-}
-
 type npmImpl struct{}
 
 // NpmPackage manages a package npm installs globally.
-var NpmPackage = resource.Define[NpmPackageSpec, npmObserved, npmData]("npm_package",
-	"An npm package installed with npm install --global: for every user, as root, in /usr/local/lib/node_modules with its commands in /usr/local/bin; or for one user, as that user, in ~/.local/lib/node_modules with its commands in ~/.local/bin. Needs npm 7 or later. tend manages its version when set, and that its commands are linked. Removing a package tend installed uninstalls it. When tend installs another version over an adopted package, it keeps the one it found, hidden beside it as .<name>-tend-adopted, and puts it back when the resource is removed while version is set. A change in triggers reinstalls it.",
+var NpmPackage = resource.Define[NpmPackageSpec, npmObserved, struct{}]("npm_package",
+	"An npm package installed with npm install --global: for every user, as root, in /usr/local/lib/node_modules with its commands in /usr/local/bin; or for one user, as that user, in ~/.local/lib/node_modules with its commands in ~/.local/bin. Needs npm 7 or later. tend manages its version when set, and that its commands are linked. A change in triggers reinstalls it. Removing it uninstalls the package; another program at one of its commands' paths stays.",
 	false, npmImpl{})
 
 func (npmImpl) ID(s *NpmPackageSpec) string {
@@ -122,13 +114,6 @@ func (npmImpl) ID(s *NpmPackageSpec) string {
 // npmDir is where npm installs the package name in sc.
 func npmDir(sc scope, name string) string {
 	return filepath.Join(sc.Prefix, "lib", "node_modules", name)
-}
-
-// npmOriginal is where tend keeps an adopted package that it replaced
-// with another version, the package's directory being dir: beside it,
-// hidden, so that npm ignores it.
-func npmOriginal(dir string) string {
-	return filepath.Join(filepath.Dir(dir), "."+filepath.Base(dir)+"-tend-adopted")
 }
 
 // npmPlace is where tend, as root, finds a package of a scope: dir, the
@@ -188,12 +173,13 @@ func (pl npmPlace) resolve(p string) (string, error) {
 	return got, nil
 }
 
-// installed reads the package.json of what npm installed at dir, the
-// package's directory or its kept original. ok is false when nothing is
-// there, or a directory without a package.json. A link, which npm link
-// makes, and anything else that is not a directory are errors: tend never
-// takes them for the package.
-func (pl npmPlace) installed(dir string) (p pkgJSON, ok bool, err error) {
+// installed reads the package.json of what npm installed at the
+// package's directory. ok is false when nothing is there, or a directory
+// without a package.json. A link, which npm link makes, and anything else
+// that is not a directory are errors: tend never takes them for the
+// package.
+func (pl npmPlace) installed() (p pkgJSON, ok bool, err error) {
+	dir := pl.dir
 	fi, err := lstat(dir)
 	switch {
 	case err != nil:
@@ -242,23 +228,11 @@ func (pl npmPlace) readPackage(dir string) (pkgJSON, error) {
 // version is the version of the package name at its directory; ok is
 // false when it is not installed there.
 func (pl npmPlace) version(name string) (version string, ok bool, err error) {
-	p, ok, err := pl.installed(pl.dir)
+	p, ok, err := pl.installed()
 	if err != nil || !ok || p.Name != name {
 		return "", false, err
 	}
 	return p.Version, true, nil
-}
-
-// original reads the original tend kept of the adopted package name, ok
-// false when there is none.
-func (pl npmPlace) original(name string) (p pkgJSON, ok bool, err error) {
-	path := npmOriginal(pl.dir)
-	fi, err := lstat(path)
-	if err != nil || fi == nil || !fi.IsDir() {
-		return pkgJSON{}, false, err
-	}
-	p, ok, err = pl.installed(path)
-	return p, ok && p.Name == name, err
 }
 
 // npmProblems lists what keeps the commands of the package installed at dir
@@ -273,14 +247,22 @@ func npmProblems(bin, dir, name string, p pkgJSON) []string {
 			problems = append(problems, link+" is missing")
 			continue
 		}
-		have, errHave := os.Stat(link)
-		want, errWant := os.Stat(filepath.Join(dir, target))
-		if err != nil || errHave != nil || errWant != nil || !os.SameFile(have, want) {
+		if err != nil || !sameFile(link, filepath.Join(dir, target)) {
 			problems = append(problems, link+" is not "+name+"'s command")
 		}
 	}
 	slices.Sort(problems)
 	return problems
+}
+
+// sameFile reports whether a and b lead to one file.
+func sameFile(a, b string) bool {
+	fa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	fb, err := os.Stat(b)
+	return err == nil && os.SameFile(fa, fb)
 }
 
 func (npmImpl) Read(c *resource.Ctx, s *NpmPackageSpec) (npmObserved, bool, error) {
@@ -292,7 +274,7 @@ func (npmImpl) Read(c *resource.Ctx, s *NpmPackageSpec) (npmObserved, bool, erro
 	if err != nil {
 		return npmObserved{}, false, err
 	}
-	p, ok, err := pl.installed(pl.dir)
+	p, ok, err := pl.installed()
 	// Another name is an alias (x@npm:y): not this package, and installing
 	// replaces it.
 	if err != nil || !ok || p.Name != s.Name {
@@ -373,184 +355,153 @@ func lastLine(out string) string {
 }
 
 // npmInstall installs target in pl, then checks what it installed: the
-// package s names, at s's version when set, with its commands linked. It
-// returns its package.json.
-func npmInstall(c *resource.Ctx, pl npmPlace, npm string, s *NpmPackageSpec, target string) (pkgJSON, error) {
+// package s names, at s's version when set, with its commands linked. npm
+// replaces what is at the package's directory, with its commands, and
+// itself puts that back when its install fails. npm 6 to 10 leave the links
+// to a failed version's commands: npmInstall removes those that dangle.
+func npmInstall(c *resource.Ctx, pl npmPlace, npm string, s *NpmPackageSpec, target string) error {
 	c.Logf("npm install %s", target)
 	if err := npmRun(c, pl.sc, npm, "install", target); err != nil {
-		return pkgJSON{}, err
+		if lerr := removeDeadLinks(pl.within, pl.bin, pl.dir); lerr != nil {
+			err = fmt.Errorf("%w\nremoving the links it left: %v", err, lerr)
+		}
+		return err
 	}
-	p, ok, err := pl.installed(pl.dir)
+	p, ok, err := pl.installed()
 	switch {
 	case err != nil:
-		return pkgJSON{}, err
+		return err
 	case !ok:
-		return pkgJSON{}, fmt.Errorf("npm install %s left no package at %s", target, pl.dir)
-	case p.Name != s.Name && s.Source != "":
-		return pkgJSON{}, fmt.Errorf("source %s holds package %s, not %s", s.Source, p.Name, s.Name)
+		return fmt.Errorf("npm install %s left no package at %s", target, pl.dir)
 	case p.Name != s.Name:
-		return pkgJSON{}, fmt.Errorf("npm install %s installed package %s, not %s", target, p.Name, s.Name)
+		err := fmt.Errorf("npm install %s installed package %s, not %s", target, p.Name, s.Name)
+		if s.Source != "" {
+			err = fmt.Errorf("source %s holds package %s, not %s", s.Source, p.Name, s.Name)
+		}
+		// It reads as absent: no removal would find it.
+		return npmUndo(c, pl, npm, s.Name, err)
 	case s.Version != "" && p.Version != s.Version:
-		return pkgJSON{}, fmt.Errorf("%s installed version %s, not %s", target, p.Version, s.Version)
+		return fmt.Errorf("%s installed version %s, not %s", target, p.Version, s.Version)
 	}
 	if problems := npmProblems(pl.bin, pl.dir, s.Name, p); len(problems) > 0 {
-		return pkgJSON{}, fmt.Errorf("npm install %s left its commands broken: %s", target, strings.Join(problems, "; "))
-	}
-	return p, nil
-}
-
-// keepOriginal reports whether tend keeps the package it replaced, at
-// version was, by one at version now, for removal to put back: when it
-// replaces an adopted package (adopted is the version it had then; "" for
-// a package tend installed) with another version than adopted, for the
-// first time (the caller checks that no original is kept yet).
-func keepOriginal(was, now, adopted string) bool {
-	return adopted != "" && was != now && now != adopted
-}
-
-// npmReplace installs the package s names over what is at its directory,
-// so that a failure leaves the host as it was (conventions 3.11): it sets
-// that aside with its commands (setAside), so that npm installs into an
-// empty place; a failure removes what npm left, a failed install script's
-// command links included, and puts it back; a success drops it, or keeps
-// it as the original of an adopted package (keepOriginal). was is the
-// version installed before, "" for none, and adopted the undo data's
-// version.
-func npmReplace(c *resource.Ctx, pl npmPlace, npm string, s *NpmPackageSpec, was, adopted string) error {
-	var names []string
-	old, ok, err := pl.installed(pl.dir)
-	if err != nil {
-		return err
-	}
-	if ok {
-		names = slices.Sorted(maps.Keys(packageBins(old)))
-	}
-	aside, err := setAside(pl.within, pl.bin, pl.dir, names)
-	if err != nil {
-		return err
-	}
-	p, err := npmInstall(c, pl, npm, s, npmTarget(s, was))
-	kept := false
-	if err == nil && aside != nil && keepOriginal(was, p.Version, adopted) {
-		kept, err = aside.keep(filepath.Base(npmOriginal(pl.dir)))
-	}
-	if err != nil {
-		if uerr := npmUndoInstall(c, pl, npm, s.Name); uerr != nil {
-			err = fmt.Errorf("%w\nremoving what it left: %v", err, uerr)
-		}
-		if aside != nil {
-			if perr := aside.putBack(); perr != nil {
-				err = fmt.Errorf("%w\n%v", err, perr)
-			}
-		}
-		return err
-	}
-	switch {
-	case kept:
-		c.Logf("keeping %s %s at %s: removing the resource puts it back", s.Name, was, aside.path())
-		if err := aside.dropHidden(); err != nil {
-			c.Logf("removing what was in the way of %s's commands: %v", s.Name, err)
-		}
-	case aside != nil:
-		if err := aside.drop(); err != nil {
-			c.Logf("removing what was at %s, now at %s: %v", pl.dir, aside.path(), err)
-		}
+		return fmt.Errorf("npm install %s left its commands broken: %s", target, strings.Join(problems, "; "))
 	}
 	return nil
 }
 
-// npmUndoInstall removes what a failed install of name left in pl: the
-// package npm put in place, then the links into its directory that remain
-// in bin, which a failed install script leaves (npm 6 to 10) and which
-// block another package's command of that name.
-func npmUndoInstall(c *resource.Ctx, pl npmPlace, npm, name string) error {
+// npmRemove uninstalls the package name from pl, if it is there, and
+// removes the links to its commands that remain, as when it was deleted by
+// hand.
+func npmRemove(c *resource.Ctx, pl npmPlace, npm, name string) error {
 	fi, err := lstat(pl.dir)
 	if err != nil {
 		return err
 	}
 	if fi != nil {
-		if err := npmRun(c, pl.sc, npm, "uninstall", name); err != nil {
+		if err := npmUninstall(c, pl, npm, name); err != nil {
 			return err
 		}
 	}
-	return removeLinksInto(pl.within, pl.bin, pl.dir)
+	return removeDeadLinks(pl.within, pl.bin, pl.dir)
 }
 
-func (npmImpl) Create(c *resource.Ctx, s *NpmPackageSpec, existing *npmObserved) (npmData, error) {
-	sc, err := needScope(c, s.User)
-	if err != nil {
-		return npmData{}, err
+// npmUndo is npmRemove after an install of name that failed with err, which
+// it returns.
+func npmUndo(c *resource.Ctx, pl npmPlace, npm, name string, err error) error {
+	if uerr := npmRemove(c, pl, npm, name); uerr != nil {
+		return fmt.Errorf("%w\nremoving what it left: %v", err, uerr)
 	}
-	pl, err := npmLocate(sc, s.Name)
+	return err
+}
+
+// npmUninstall runs npm uninstall for name. npm deletes whatever is at the
+// names of the package's commands: what does not lead into the package, such
+// as a program a person put there, waits aside meanwhile.
+func npmUninstall(c *resource.Ctx, pl npmPlace, npm, name string) (err error) {
+	p, _, err := pl.installed()
 	if err != nil {
-		return npmData{}, err
+		return err
 	}
+	b, err := openWithin(pl.within, pl.bin)
+	if err != nil {
+		return err
+	}
+	if b != nil {
+		defer b.Close()
+		for cmd, target := range packageBins(p) {
+			if _, ok := linkInto(b, pl.bin, cmd, pl.dir); ok || sameFile(filepath.Join(pl.bin, cmd), filepath.Join(pl.dir, target)) {
+				continue
+			}
+			aside := ".tend-kept-" + cmd
+			if err := b.Rename(cmd, aside); errors.Is(err, fs.ErrNotExist) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			defer func() { err = errors.Join(err, b.Rename(aside, cmd)) }()
+		}
+	}
+	c.Logf("npm uninstall %s", name)
+	return npmRun(c, pl.sc, npm, "uninstall", name)
+}
+
+func (npmImpl) Create(c *resource.Ctx, s *NpmPackageSpec, existing *npmObserved) (struct{}, error) {
 	if existing != nil {
-		return npmAdopt(c, pl, s, existing)
+		if existing.Version == s.Version && len(existing.Problems) == 0 {
+			return struct{}{}, nil
+		}
+		return struct{}{}, npmReinstall(c, s)
 	}
-	npm, err := checkNpm(c, sc)
+	pl, npm, err := npmReady(c, s)
 	if err != nil {
-		return npmData{}, err
+		return struct{}{}, err
 	}
-	// An alias, or a directory without a package.json, reads absent: it is
-	// set aside, and put back if the install fails. A kept original stays:
-	// a package deleted by hand is created again under its adopted record.
-	return npmData{}, npmReplace(c, pl, npm, s, "", "")
+	// An alias, or a directory without a package.json, reads as absent: npm
+	// replaces it, or leaves it when it fails.
+	before, err := lstat(pl.dir)
+	if err != nil {
+		return struct{}{}, err
+	}
+	err = npmInstall(c, pl, npm, s, npmTarget(s, ""))
+	if err != nil {
+		// A failed Create leaves none of its own, which the next plan would
+		// adopt: Read found no package of this name.
+		if _, installed, _ := pl.version(s.Name); installed || before == nil {
+			err = npmUndo(c, pl, npm, s.Name, err)
+		}
+	}
+	return struct{}{}, err
 }
 
-// npmAdopt takes on the package installed already: it records its version,
-// then installs what the spec says when that differs, and keeps the
-// package it found when the version changes.
-func npmAdopt(c *resource.Ctx, pl npmPlace, s *NpmPackageSpec, existing *npmObserved) (npmData, error) {
-	version, _, err := pl.version(s.Name)
-	if err != nil {
-		return npmData{}, err
-	}
-	// An original kept for a record that is gone (on_remove = "forget") is
-	// not this one's.
-	if err := removeWithin(pl.within, npmOriginal(pl.dir)); err != nil {
-		return npmData{}, err
-	}
-	d := npmData{Version: version}
-	if existing.Version == s.Version && len(existing.Problems) == 0 {
-		return d, nil
-	}
-	npm, err := checkNpm(c, pl.sc)
-	if err != nil {
-		return npmData{}, err
-	}
-	if err := npmReplace(c, pl, npm, s, version, version); err != nil {
-		return npmData{}, err
-	}
-	return d, nil
-}
-
-func (npmImpl) Update(c *resource.Ctx, s *NpmPackageSpec, _ npmObserved, d npmData) error {
-	return npmReinstall(c, s, d.Version)
+func (npmImpl) Update(c *resource.Ctx, s *NpmPackageSpec, _ npmObserved, _ struct{}) error {
+	return npmReinstall(c, s)
 }
 
 // Trigger installs the package again: npm replaces a global package on
 // every explicit install, so a tarball rebuilt under one version is
-// installed, and native addons are built again after Node changes. A
-// trigger fires after the update, on a package at the version the spec
-// sets, so it keeps no original.
+// installed, and native addons are built again after Node changes.
 func (npmImpl) Trigger(c *resource.Ctx, s *NpmPackageSpec) error {
-	return npmReinstall(c, s, "")
+	return npmReinstall(c, s)
 }
 
-// npmReinstall installs the package the spec names over what is there:
-// the installed version when the spec sets none. adopted is the undo
-// data's version.
-func npmReinstall(c *resource.Ctx, s *NpmPackageSpec, adopted string) error {
+// npmReady finds what an install of s needs: the package's place, and npm.
+func npmReady(c *resource.Ctx, s *NpmPackageSpec) (npmPlace, string, error) {
 	sc, err := needScope(c, s.User)
 	if err != nil {
-		return err
+		return npmPlace{}, "", err
 	}
 	pl, err := npmLocate(sc, s.Name)
 	if err != nil {
-		return err
+		return npmPlace{}, "", err
 	}
 	npm, err := checkNpm(c, sc)
+	return pl, npm, err
+}
+
+// npmReinstall installs the package the spec names over what is there:
+// the installed version when the spec sets none.
+func npmReinstall(c *resource.Ctx, s *NpmPackageSpec) error {
+	pl, npm, err := npmReady(c, s)
 	if err != nil {
 		return err
 	}
@@ -558,18 +509,12 @@ func npmReinstall(c *resource.Ctx, s *NpmPackageSpec, adopted string) error {
 	if err != nil {
 		return err
 	}
-	return npmReplace(c, pl, npm, s, version, adopted)
+	return npmInstall(c, pl, npm, s, npmTarget(s, version))
 }
 
-// npmRestores reports whether removing the package puts back the original
-// tend kept (orig, nil for none): for an adopted package whose last
-// applied spec sets a version, when the package is not installed now
-// (installed false), or at another version than the original's.
-func npmRestores(own state.Ownership, s *NpmPackageSpec, installed bool, version string, orig *pkgJSON) bool {
-	return own == state.Adopted && s.Version != "" && orig != nil && (!installed || version != orig.Version)
-}
-
-func (npmImpl) Delete(c *resource.Ctx, s *NpmPackageSpec, own state.Ownership, d npmData) error {
+// Delete uninstalls the package. What is at its directory and is not the
+// package, such as a link npm link made or an alias, stays.
+func (npmImpl) Delete(c *resource.Ctx, s *NpmPackageSpec, _ struct{}) error {
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
 		return err
@@ -578,85 +523,21 @@ func (npmImpl) Delete(c *resource.Ctx, s *NpmPackageSpec, own state.Ownership, d
 	if err != nil {
 		return err
 	}
-	original := npmOriginal(pl.dir)
-	// What is there now and is not the package, such as a link npm link
-	// made or an alias, is not tend's to remove or replace.
 	fi, err := lstat(pl.dir)
 	if err != nil {
 		return err
 	}
-	var p pkgJSON
-	installed := false
+	npm := ""
 	if fi != nil {
-		if fi.IsDir() {
-			if p, installed, err = pl.installed(pl.dir); err != nil {
-				return err
-			}
+		if !fi.IsDir() {
+			return nil
 		}
-		if !installed || p.Name != s.Name {
-			return removeWithin(pl.within, original)
-		}
-	}
-	orig, kept, err := pl.original(s.Name)
-	if err != nil {
-		return err
-	}
-	if kept && npmRestores(own, s, installed, p.Version, &orig) {
-		return npmRestore(c, pl, s, installed, orig)
-	}
-	if own == state.Owned && installed {
-		npm, err := npmForRemoval(sc, s)
-		if err != nil {
+		if _, ok, err := pl.version(s.Name); err != nil || !ok {
 			return err
 		}
-		c.Logf("npm uninstall %s", s.Name)
-		if err := npmRun(c, sc, npm, "uninstall", s.Name); err != nil {
-			return err
+		if npm, ok = sc.lookTool("npm"); !ok {
+			return fmt.Errorf("npm is needed to remove npm_package %q: remove it before npm (depends_on), or forget it (on_remove = \"forget\")", npmImpl{}.ID(s))
 		}
 	}
-	return removeWithin(pl.within, original)
-}
-
-// npmForRemoval finds npm for a removal, or fails with the conventions'
-// message.
-func npmForRemoval(sc scope, s *NpmPackageSpec) (string, error) {
-	npm, ok := sc.lookTool("npm")
-	if !ok {
-		return "", fmt.Errorf("npm is needed to remove npm_package %q: remove it before npm (depends_on), or set lifecycle { on_remove = \"forget\" }", npmImpl{}.ID(s))
-	}
-	return npm, nil
-}
-
-// npmRestore puts back the original tend kept of an adopted package: it
-// uninstalls what is installed, then moves the original back to the
-// package's directory and links its commands where their names are free,
-// as npm links them, owned by the scope's owner.
-func npmRestore(c *resource.Ctx, pl npmPlace, s *NpmPackageSpec, installed bool, orig pkgJSON) error {
-	cannot := func(err error) error {
-		return fmt.Errorf("cannot restore %s %s: %w; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", s.Name, orig.Version, err)
-	}
-	if installed {
-		npm, err := npmForRemoval(pl.sc, s)
-		if err != nil {
-			return err
-		}
-		c.Logf("npm uninstall %s", s.Name)
-		if err := npmRun(c, pl.sc, npm, "uninstall", s.Name); err != nil {
-			return cannot(err)
-		}
-	}
-	c.Logf("putting back %s %s", s.Name, orig.Version)
-	a := &npmAside{within: pl.within, bin: pl.bin, dir: pl.dir, aside: filepath.Base(npmOriginal(pl.dir))}
-	bins := packageBins(orig)
-	for _, cmd := range slices.Sorted(maps.Keys(bins)) {
-		target, err := filepath.Rel(pl.bin, filepath.Join(pl.dir, bins[cmd]))
-		if err != nil {
-			return cannot(err)
-		}
-		a.links = append(a.links, npmLink{Name: cmd, Target: target, UID: pl.sc.Owner.UID, GID: pl.sc.Owner.GID})
-	}
-	if err := a.putBack(); err != nil {
-		return cannot(err)
-	}
-	return nil
+	return npmRemove(c, pl, npm, s.Name)
 }

@@ -129,12 +129,12 @@ func deniedError(user string) error {
 	return fmt.Errorf("%s may not use crontab: list it in /etc/cron.allow, or remove it from /etc/cron.deny", user)
 }
 
-// crontabToRestore reads user's crontab for Delete; what is the resource,
+// crontabToDeleteFrom reads user's crontab for Delete; what is the resource,
 // as `cron_job "root: backup"`. ok is false when there is nothing to
 // remove: the user is gone, or crontab is and so is the user's spool file.
 // With crontab gone but the spool file there, what the resource wrote
 // remains, and removing it needs crontab back.
-func crontabToRestore(c *resource.Ctx, user, what string) (lines []string, ok bool, err error) {
+func crontabToDeleteFrom(c *resource.Ctx, user, what string) (lines []string, ok bool, err error) {
 	lines, err = readCrontab(c, user)
 	switch {
 	case errors.Is(err, errNoUser):
@@ -149,7 +149,7 @@ func crontabToRestore(c *resource.Ctx, user, what string) (lines []string, ok bo
 		} else if err != nil {
 			return nil, false, err
 		}
-		return nil, false, fmt.Errorf(`crontab is needed to remove %s: remove it before the cron or cronie package (depends_on), or set lifecycle { on_remove = "forget" }`, what)
+		return nil, false, fmt.Errorf(`crontab is needed to remove %s: remove it before the cron or cronie package (depends_on), or forget it (on_remove = "forget")`, what)
 	case errors.Is(err, errDenied):
 		return nil, false, deniedError(user)
 	case err != nil:

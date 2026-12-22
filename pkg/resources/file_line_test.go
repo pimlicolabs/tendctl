@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func decodeFileLine(t *testing.T, raw string) (*FileLineSpec, error) {
@@ -218,10 +217,9 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		return string(b)
 	}
 
-	t.Run("adopt and restore", func(t *testing.T) {
+	t.Run("a line it changed stays", func(t *testing.T) {
 		path := filepath.Join(dir, "sshd")
-		orig := "#PermitRootLogin prohibit-password\nUsePAM yes\nPermitRootLogin yes\n"
-		os.WriteFile(path, []byte(orig), 0o600)
+		os.WriteFile(path, []byte("#PermitRootLogin prohibit-password\nUsePAM yes\nPermitRootLogin yes\n"), 0o600)
 		s := spec(path, `"line":"PermitRootLogin no","regexp":"^#?PermitRootLogin\\s"`)
 		d, err := impl.Create(c, s, &fileLineObserved{})
 		if err != nil {
@@ -230,10 +228,10 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		if got := read(path); got != "PermitRootLogin no\nUsePAM yes\n" {
 			t.Fatalf("converged %q", got)
 		}
-		if len(d.Original) != 2 {
+		if d.Added {
 			t.Fatalf("data %+v", d)
 		}
-		// A duplicate added by hand is deleted; the undo data stays.
+		// A duplicate added by hand is deleted.
 		os.WriteFile(path, []byte("PermitRootLogin no\nUsePAM yes\nPermitRootLogin yes\n"), 0o600)
 		if err := impl.Update(c, s, fileLineObserved{}, d); err != nil {
 			t.Fatal(err)
@@ -241,18 +239,90 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		if got := read(path); got != "PermitRootLogin no\nUsePAM yes\n" {
 			t.Fatalf("updated %q", got)
 		}
-		if err := impl.Delete(c, s, state.Owned, d); err != nil {
+		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
-		if got := read(path); got != orig {
-			t.Fatalf("restored %q", got)
+		if got := read(path); got != "PermitRootLogin no\nUsePAM yes\n" {
+			t.Fatalf("removed %q", got)
 		}
 		if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
 			t.Fatalf("mode %v", fi.Mode())
 		}
-		// Idempotent.
-		if err := impl.Delete(c, s, state.Owned, d); err != nil || read(path) != orig {
-			t.Fatalf("second delete: %v %q", err, read(path))
+	})
+
+	t.Run("a line it added is deleted", func(t *testing.T) {
+		path := filepath.Join(dir, "added")
+		os.WriteFile(path, []byte("a\nb"), 0o644)
+		s := spec(path, `"line":"X=1","regexp":"^X="`)
+		d, err := impl.Create(c, s, nil)
+		if err != nil || !d.Added || read(path) != "a\nb\nX=1\n" {
+			t.Fatalf("%+v %v %q", d, err, read(path))
+		}
+		// It is the line of the last apply that goes.
+		s = spec(path, `"line":"X=2","regexp":"^X="`)
+		if err := impl.Update(c, s, fileLineObserved{}, d); err != nil {
+			t.Fatal(err)
+		}
+		// Lines that match and are not it are someone else's.
+		os.WriteFile(path, []byte("X=9\na\nb\nX=2\r\nX=20\n"), 0o644)
+		for range 2 {
+			if err := impl.Delete(c, s, d); err != nil || read(path) != "X=9\na\nb\nX=20\n" {
+				t.Fatalf("%v %q", err, read(path))
+			}
+		}
+	})
+
+	t.Run("a line that was there already stays", func(t *testing.T) {
+		path := filepath.Join(dir, "found")
+		os.WriteFile(path, []byte("a=1\n"), 0o644)
+		s := spec(path, `"line":"a=1"`)
+		d, err := impl.Create(c, s, &fileLineObserved{})
+		if err != nil || d.Added {
+			t.Fatalf("%+v %v", d, err)
+		}
+		if err := impl.Delete(c, s, d); err != nil || read(path) != "a=1\n" {
+			t.Fatalf("%v %q", err, read(path))
+		}
+	})
+
+	t.Run("absent leaves the file as it is", func(t *testing.T) {
+		path := filepath.Join(dir, "absent")
+		os.WriteFile(path, []byte("a=1\nb\n"), 0o644)
+		s := spec(path, `"regexp":"^a=","absent":true`)
+		d, err := impl.Create(c, s, &fileLineObserved{})
+		if err != nil || d.Added || read(path) != "b\n" {
+			t.Fatalf("%+v %v %q", d, err, read(path))
+		}
+		// Added stays in the record of a line that absent deleted since.
+		for _, d := range []fileLineData{d, {Added: true}} {
+			if err := impl.Delete(c, s, d); err != nil || read(path) != "b\n" {
+				t.Fatalf("%v %q", err, read(path))
+			}
+		}
+	})
+
+	t.Run("a line another file_line keeps stays, and is tend's own there", func(t *testing.T) {
+		path := filepath.Join(dir, "shared")
+		os.WriteFile(path, []byte("a\n"), 0o644)
+		old, by := spec(path, `"line":"x=1"`), spec(path, `"line":"x=1","regexp":"^x="`)
+		d, err := impl.Create(&resource.Ctx{}, old, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run := &resource.Ctx{Declared: map[string]any{"file_line other": by, "file_line absent": spec(path, `"regexp":"^y","absent":true`)}}
+		if err := impl.Delete(run, old, d); err != nil || read(path) != "a\nx=1\n" {
+			t.Fatalf("%v %q", err, read(path))
+		}
+		if d, err = impl.Create(run, by, &fileLineObserved{}); err != nil || !d.Added {
+			t.Fatalf("%+v %v", d, err)
+		}
+		// Only the same line in the same file counts.
+		other := &resource.Ctx{Declared: map[string]any{
+			"file_line line": spec(path, `"line":"x=2","regexp":"^x="`),
+			"file_line path": spec(filepath.Join(dir, "elsewhere"), `"line":"x=1"`),
+		}}
+		if err := impl.Delete(other, by, d); err != nil || read(path) != "a\n" {
+			t.Fatalf("%v %q", err, read(path))
 		}
 	})
 
@@ -279,10 +349,10 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		path := filepath.Join(dir, "missing-absent")
 		s := spec(path, `"regexp":"^a=","absent":true`)
 		d, err := impl.Create(c, s, &fileLineObserved{})
-		if err != nil || len(d.Original) != 0 {
+		if err != nil || d.Added {
 			t.Fatalf("%+v %v", d, err)
 		}
-		if err := impl.Delete(c, s, state.Adopted, d); err != nil {
+		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -303,14 +373,14 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o644 {
 			t.Fatalf("mode %v", fi.Mode())
 		}
-		if err := impl.Delete(c, s, state.Owned, d); err != nil {
+		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatal("emptied file kept")
 		}
 		// A missing file is nothing to do.
-		if err := impl.Delete(c, s, state.Owned, d); err != nil {
+		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -326,12 +396,30 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		}
 		os.Chmod(path, 0o600)
 		managed := &resource.Ctx{Managed: map[string]bool{path: true}}
-		if err := impl.Delete(managed, s, state.Owned, d); err != nil {
+		if err := impl.Delete(managed, s, d); err != nil {
 			t.Fatal(err)
 		}
 		fi, err := os.Stat(path)
 		if err != nil || fi.Size() != 0 || fi.Mode().Perm() != 0o600 {
 			t.Fatalf("kept file: %v %v", fi, err)
+		}
+	})
+
+	t.Run("created file emptied by others is deleted without a line of its own", func(t *testing.T) {
+		path := filepath.Join(dir, "created-absent")
+		if _, err := impl.Create(c, spec(path, `"line":"a=1","create":true`), nil); err != nil {
+			t.Fatal(err)
+		}
+		absent := spec(path, `"regexp":"^b=","absent":true`)
+		if err := impl.Delete(c, absent, fileLineData{}); err != nil || read(path) != "a=1\n" {
+			t.Fatalf("%v %q", err, read(path))
+		}
+		os.Truncate(path, 0)
+		if err := impl.Delete(c, absent, fileLineData{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("emptied file kept")
 		}
 	})
 
@@ -343,7 +431,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 			t.Fatal(err)
 		}
 		os.WriteFile(path, []byte("a=1\nb=2\n"), 0o644)
-		if err := impl.Delete(c, s, state.Owned, d); err != nil {
+		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
 		if got := read(path); got != "b=2\n" {
@@ -364,8 +452,8 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		// Delete validates what it writes too.
 		os.WriteFile(path, []byte("ok\nbad\n"), 0o644)
 		s = spec(path, `"line":"bad","validate":"grep -q bad %s"`)
-		err := impl.Delete(c, s, state.Owned, fileLineData{})
-		if err == nil || !strings.HasSuffix(err.Error(), `or set lifecycle { on_remove = "forget" }`) {
+		err := impl.Delete(c, s, fileLineData{Added: true})
+		if err == nil || !strings.HasSuffix(err.Error(), `or forget it (on_remove = "forget")`) {
 			t.Fatalf("err %v", err)
 		}
 		if got := read(path); got != "ok\nbad\n" {
@@ -379,119 +467,26 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		}
 	})
 
-	// The engine creates a resource again with Create, keeping its record's
-	// undo data: after a line was deleted by hand, and after absent was
-	// switched off. Either way tend's line is added at the end, and removal
-	// puts each original back after the line it followed.
-	t.Run("created again with the undo data kept", func(t *testing.T) {
-		for _, tc := range []struct {
-			name, first, again string
-			byHand             func(path string)
-		}{
-			{"deleted by hand", `"line":"X=2","regexp":"^X="`, `"line":"X=2","regexp":"^X="`, func(path string) {
-				os.WriteFile(path, []byte("a\nb\nc\n"), 0o644)
-			}},
-			{"absent switched off", `"regexp":"^X=","absent":true`, `"line":"X=2","regexp":"^X="`, func(string) {}},
-		} {
-			path := filepath.Join(dir, "again")
-			orig := "a\nX=1\nb\nc\n"
-			os.WriteFile(path, []byte(orig), 0o644)
-			d, err := impl.Create(c, spec(path, tc.first), &fileLineObserved{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			tc.byHand(path)
-			again := spec(path, tc.again)
-			if _, err := impl.Create(c, again, nil); err != nil {
-				t.Fatal(err)
-			}
-			if got := read(path); got != "a\nb\nc\nX=2\n" {
-				t.Fatalf("%s: created again %q", tc.name, got)
-			}
-			if err := impl.Delete(c, again, state.Adopted, d); err != nil {
-				t.Fatal(err)
-			}
-			if got := read(path); got != orig {
-				t.Fatalf("%s: restored %q", tc.name, got)
-			}
-		}
-	})
-
 	t.Run("symlink is followed", func(t *testing.T) {
 		target := filepath.Join(dir, "target")
 		link := filepath.Join(dir, "link")
-		os.WriteFile(target, []byte("a=0\n"), 0o644)
+		os.WriteFile(target, []byte("b\n"), 0o644)
 		os.Symlink(target, link)
 		s := spec(link, `"line":"a=1","regexp":"^a="`)
-		d, err := impl.Create(c, s, &fileLineObserved{})
+		d, err := impl.Create(c, s, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := read(target); got != "a=1\n" {
+		if got := read(target); got != "b\na=1\n" {
 			t.Fatalf("target %q", got)
 		}
-		if err := impl.Delete(c, s, state.Adopted, d); err != nil {
+		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
-		if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 || read(target) != "a=0\n" {
-			t.Fatal("link replaced or target not restored")
+		if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 || read(target) != "b\n" {
+			t.Fatalf("link replaced, or target %q", read(target))
 		}
 	})
-}
-
-// fileLineRecord applies raw, a file_line spec, through the type the engine
-// sees, and returns its record: the undo data goes through JSON, as state
-// keeps it.
-func fileLineRecord(t *testing.T, c *resource.Ctx, raw string) *state.Record {
-	t.Helper()
-	spec, err := FileLine.Decode(json.RawMessage(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, own, err := FileLine.Create(c, spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &state.Record{Type: "file_line", ID: FileLine.ID(spec), Spec: json.RawMessage(raw), Data: data, Ownership: own}
-}
-
-// Lines are bytes: removal puts back the file's own bytes from state, also
-// when they are not UTF-8, and finds the line before an original by its
-// bytes.
-func TestFileLineRestoresBytesThatAreNotUTF8(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "latin1.conf")
-	c := &resource.Ctx{}
-	for _, tc := range []struct {
-		name, orig, spec string
-		// above is added at the top of the file before removal.
-		above, want string
-	}{
-		{name: "replaced", orig: "a=1\n# caf\xe9\nb=\xe9t\xe9\nc=3\n", spec: `"regexp":"^b=","line":"b=2"`},
-		{name: "deleted", orig: "x\nd=\xe9\ny\n", spec: `"regexp":"^d=","absent":true`},
-		{name: "after a line that is not UTF-8, moved", orig: "x\n\xe9\nd=1\ny\n", spec: `"regexp":"^d=","absent":true`,
-			above: "new\n", want: "new\nx\n\xe9\nd=1\ny\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := os.WriteFile(path, []byte(tc.orig), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			rec := fileLineRecord(t, c, `{"path":"`+path+`",`+tc.spec+`}`)
-			if tc.above != "" {
-				b, _ := os.ReadFile(path)
-				os.WriteFile(path, append([]byte(tc.above), b...), 0o644)
-			}
-			if err := FileLine.Delete(c, rec); err != nil {
-				t.Fatal(err)
-			}
-			want := tc.want
-			if want == "" {
-				want = tc.orig
-			}
-			if b, _ := os.ReadFile(path); string(b) != want {
-				t.Fatalf("restored %q, want %q", b, want)
-			}
-		})
-	}
 }
 
 // A file a sensitive file_line keeps a line in shows no diff in any plan,
@@ -560,6 +555,42 @@ func TestFileLineManagedPathsFollowLinks(t *testing.T) {
 		}
 		if paths, err := FileLine.ManagedPaths(nil, spec); err != nil || strings.Join(paths, " ") != want {
 			t.Errorf("managed paths of %s: %v, %v", path, paths, err)
+		}
+	}
+}
+
+// Any line that matches is only a value the file has: file_line is always a
+// setting.
+func TestFileLineIsASetting(t *testing.T) {
+	for _, raw := range []string{`{"path":"/etc/x","line":"a=1"}`, `{"path":"/etc/x","regexp":"^a=","absent":true}`} {
+		s, err := decodeFileLine(t, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !FileLine.IsSetting(nil, s) {
+			t.Errorf("%s is not a setting", raw)
+		}
+	}
+}
+
+// Removal finds nothing to do when the directory the file was in is gone,
+// or is a file by now.
+func TestFileLineAndBlockDeleteWithoutTheirDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := &resource.Ctx{}
+	for _, path := range []string{filepath.Join(dir, "gone", "x.conf"), filepath.Join(dir, "file", "x.conf")} {
+		s, err := decodeFileLine(t, `{"path":"`+path+`","line":"a=1"}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := (fileLineImpl{}).Delete(c, s, fileLineData{Added: true}); err != nil {
+			t.Errorf("file_line %s: %v", path, err)
+		}
+		if err := (fileBlockImpl{}).Delete(c, blockOf(t, path, "x", "", ""), struct{}{}); err != nil {
+			t.Errorf("file_block %s: %v", path, err)
 		}
 	}
 }

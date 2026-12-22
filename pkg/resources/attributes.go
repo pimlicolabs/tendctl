@@ -3,7 +3,6 @@ package resources
 import (
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -185,32 +184,4 @@ func removeUnlocked(path string, managed bool, remove func(string) error) error 
 		}
 	}
 	return errors.Join(remove(path), l.restore())
-}
-
-// managedOriginal is the adopted flags a removal restores: original when
-// the last spec managed attributes (spec not nil), else nil, which leaves
-// the flags alone. It is never nil when spec is not.
-func managedOriginal(spec, original []string) []string {
-	if spec == nil {
-		return nil
-	}
-	return append([]string{}, original...)
-}
-
-// restoreMeta puts back an adopted path's original owner and mode and, when
-// attrs is not nil, exactly those flags. Nothing runs when they are as they
-// were, so a lock set by hand on an unchanged path does not block a removal.
-func restoreMeta(path string, fi os.FileInfo, orig meta, attrs []string) error {
-	differs := statMeta(fi) != orig
-	if attrs != nil && !differs {
-		cur, err := readAttributes(path)
-		if err != nil {
-			return err
-		}
-		differs = !slices.Equal(cur, attrs)
-	}
-	if !differs {
-		return nil
-	}
-	return withAttributes(path, attrs, func() error { return applyMeta(path, orig) })
 }

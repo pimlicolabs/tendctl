@@ -18,7 +18,8 @@ import (
 
 // extractNew extracts the archive into s.Path, which does not exist: into a
 // scratch directory beside it first, renamed into place once complete, so
-// a failure leaves nothing at s.Path.
+// a failure leaves nothing at s.Path. An entry whose path a symlink resource
+// has is left out.
 func extractNew(c *resource.Ctx, s *ArchiveSpec) error {
 	c.Logf("extract %s into %s", s.Source, s.Path)
 	scratch := filepath.Join(filepath.Dir(s.Path), "."+filepath.Base(s.Path)+scratchName)
@@ -37,6 +38,13 @@ func extractNew(c *resource.Ctx, s *ArchiveSpec) error {
 		m, err := extract(s, root)
 		if err != nil {
 			return err
+		}
+		for _, e := range m.Entries {
+			if isLink(c, filepath.Join(s.Path, e.Path)) {
+				if err := root.RemoveAll(e.Path); err != nil {
+					return err
+				}
+			}
 		}
 		if err := writeManifest(c, s.Path, m); err != nil {
 			return err
@@ -62,21 +70,13 @@ type installer struct {
 	t *tree
 	// scratch holds the new extraction.
 	scratch *os.Root
-	// backup, when set, receives what is in the way and was not extracted
-	// by tend before: the originals of an adopted directory.
-	backup string
-	// aside is asideName opened, through which entries leave the tree for
-	// the backup and come back.
-	aside *os.File
-	n     int
+	// n counts what is in asideName.
+	n int
 	// undo holds what puts back each change, in the order made.
 	undo []func() error
 	// dirs are directories whose owner, group and mode are set last,
 	// deepest first, once their entries are in.
 	dirs []extracted
-	// backupDirs are directories made in the backup, whose recorded
-	// metadata is set last for the same reason.
-	backupDirs []extracted
 	// placed maps a file of the new extraction, by inode, to its entry,
 	// once placed: the archive's hard links to it become links to it.
 	placed map[uint64]*extracted
@@ -85,15 +85,14 @@ type installer struct {
 // install extracts the archive into s.Path, which exists, in place. old is
 // the manifest of the last extraction, or nil. Entries of old that the new
 // archive lacks are deleted, directories only when empty; entries already
-// there as the new archive has them stay as they are; what is in the way of
-// the others and is not in old goes into backup when it is set and lacks
-// it, so removal can put it back, unless it is under a directory the
-// archive put where an original file was (see original). Anything else in
-// the way is replaced, and what is not is left alone. The archive
-// is extracted into a scratch directory first, so a bad archive changes
-// nothing, and a failure while entries move into place puts back
-// everything moved, so the directory is as it was.
-func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest, backup string) (err error) {
+// there as the new archive has them stay as they are, and a file or link in
+// the way of the others is replaced. A directory in the way of a file or a
+// link fails it, unless an extraction made it and nothing else is in it:
+// nobody said that what it holds may go. What is not in the way is left
+// alone. The archive is extracted into a scratch directory first, so a bad
+// archive changes nothing, and a failure while entries move into place puts
+// back everything moved, so the directory is as it was.
+func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest) (err error) {
 	c.Logf("extract %s into %s", s.Source, s.Path)
 	t, err := openTree(s.Path)
 	if err != nil {
@@ -124,12 +123,7 @@ func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest, backup strin
 	if err := t.mkdir(asideName, 0o700); err != nil {
 		return err
 	}
-	aside, err := t.openDir(asideName)
-	if err != nil {
-		return t.fail(err, asideName)
-	}
-	defer aside.Close()
-	in := &installer{c: c, t: t, scratch: scratch, backup: backup, aside: aside, placed: map[uint64]*extracted{}}
+	in := &installer{c: c, t: t, scratch: scratch, placed: map[uint64]*extracted{}}
 	defer func() {
 		if err == nil {
 			return
@@ -171,13 +165,13 @@ func (in *installer) apply(old, m *archiveManifest) error {
 				return err
 			}
 			switch {
-			case fi == nil:
+			case fi == nil, e.Found:
 			case fi.IsDir() && e.Type == "dir":
 				if err := in.removeDir(e.Path, fi); err != nil {
 					return err
 				}
 			case !fi.IsDir() && e.Type != "dir":
-				if _, err := in.setAside(e.Path); err != nil {
+				if err := in.setAside(e.Path); err != nil {
 					return err
 				}
 			}
@@ -190,34 +184,44 @@ func (in *installer) apply(old, m *archiveManifest) error {
 		if e.Path == "." {
 			continue
 		}
-		managed := in.c.Managed[in.t.path(e.Path)]
-		if !managed && in.others(e.Path) {
-			continue
-		}
 		fi, err := in.t.lstat(e.Path)
 		if err != nil {
 			return err
 		}
+		// found: a directory that no extraction made.
+		prev := was[e.Path]
+		found := fi != nil && fi.IsDir() && (prev == nil || prev.Found)
+		e.Found = found && e.Type == "dir"
+		managed := in.c.Managed[in.t.path(e.Path)]
+		// A symlink resource would refuse an entry at its path.
+		if isLink(in.c, in.t.path(e.Path)) || underOthers(in.c, in.t.dir, e.Path, in.t.lstat) {
+			continue
+		}
 		switch {
 		case fi == nil:
-			err = in.place(e, nil)
+			err = in.place(e, false)
 		case managed:
 			// Another resource's: written only where nothing is.
 		case fi.IsDir() && e.Type == "dir":
-			if was[e.Path] == nil && in.original(e.Path) {
-				err = in.backupDir(e.Path, fi)
-			}
 			in.dirs = append(in.dirs, *e)
-		case was[e.Path] == nil && in.original(e.Path) && !in.backedUp(e.Path):
-			// An original, which removal puts back.
-			err = in.place(e, func() error { return in.toBackup(e.Path) })
+		case fi.IsDir():
+			// What the old archive had in it is gone by now.
+			if !found {
+				if err := in.removeDir(e.Path, fi); err != nil {
+					return err
+				}
+				if fi, err = in.t.lstat(e.Path); err != nil {
+					return err
+				}
+			}
+			if fi != nil {
+				return fmt.Errorf("%s is a directory with what tend did not extract, and the archive has a %s there: move it away first", in.t.path(e.Path), e.Type)
+			}
+			err = in.place(e, false)
 		default:
 			var same bool
-			if same, err = in.same(e, fi, was[e.Path]); err == nil && !same {
-				err = in.place(e, func() error {
-					_, err := in.setAside(e.Path)
-					return err
-				})
+			if same, err = in.same(e, fi, prev); err == nil && !same {
+				err = in.place(e, true)
 			}
 		}
 		if err != nil {
@@ -227,15 +231,6 @@ func (in *installer) apply(old, m *archiveManifest) error {
 
 	for _, e := range slices.Backward(in.dirs) {
 		if err := in.setMeta(e); err != nil {
-			return err
-		}
-	}
-	for _, e := range slices.Backward(in.backupDirs) {
-		p := filepath.Join(in.backup, e.Path)
-		if err := os.Lchown(p, e.UID, e.GID); err != nil {
-			return err
-		}
-		if err := os.Chmod(p, fileMode(e.Mode)); err != nil {
 			return err
 		}
 	}
@@ -277,21 +272,21 @@ func (in *installer) same(e *extracted, fi fs.FileInfo, prev *extracted) (bool, 
 	return true, nil
 }
 
-// place puts the new entry e at its path, once clear, when set, has moved
-// what is there out of the way. A directory is made there, its metadata
-// set last. A file or a link is made beside its path first, in the same
-// directory, so it gets what that directory gives a new entry, as tar
-// extracting there gives it: its SELinux type, its default ACL. It is then
-// renamed into place, which replaces a running program without writing it.
-func (in *installer) place(e *extracted, clear func() error) error {
+// place puts the new entry e at its path, setting aside what is there when
+// taken is set. A directory is made there, its metadata set last. A file or
+// a link is made beside its path first, in the same directory, so it gets
+// what that directory gives a new entry, as tar extracting there gives it:
+// its SELinux type, its default ACL. It is then renamed into place, which
+// replaces a running program without writing it.
+func (in *installer) place(e *extracted, taken bool) error {
 	if placeHook != nil {
 		if err := placeHook(e.Path); err != nil {
 			return err
 		}
 	}
 	if e.Type == "dir" {
-		if clear != nil {
-			if err := clear(); err != nil {
+		if taken {
+			if err := in.setAside(e.Path); err != nil {
 				return err
 			}
 		}
@@ -309,8 +304,8 @@ func (in *installer) place(e *extracted, clear func() error) error {
 	defer d.Close()
 	tmp := fdPath(d, tempName())
 	err = in.make(e, tmp)
-	if err == nil && clear != nil {
-		err = clear()
+	if err == nil && taken {
+		err = in.setAside(e.Path)
 	}
 	if err == nil {
 		err = in.t.fail(os.Rename(tmp, fdPath(d, name)), e.Path)
@@ -401,17 +396,15 @@ func (in *installer) setMeta(e extracted) error {
 	return in.t.setDirMeta(e.Path, e.UID, e.GID, want)
 }
 
-// setAside moves what is at rel into asideName, under a name of its own,
-// and returns that name.
-func (in *installer) setAside(rel string) (string, error) {
+// setAside moves what is at rel into asideName, under a name of its own.
+func (in *installer) setAside(rel string) error {
 	in.n++
-	name := strconv.Itoa(in.n)
-	to := path.Join(asideName, name)
+	to := path.Join(asideName, strconv.Itoa(in.n))
 	if err := in.t.rename(rel, to); err != nil {
-		return "", err
+		return err
 	}
 	in.undo = append(in.undo, func() error { return in.t.rename(to, rel) })
-	return name, nil
+	return nil
 }
 
 // removeDir removes an old directory if it is empty: one that holds what
@@ -435,87 +428,6 @@ func (in *installer) removeDir(rel string, fi fs.FileInfo) error {
 	return nil
 }
 
-// original reports whether what is at rel, which the last extraction did
-// not make, may be an original, there before the archive was adopted, which
-// removal puts back: the archive is adopted, and the backup holds no file
-// or link above rel. A file or link there is an original the archive
-// replaced with one of its directories: what is under that directory came
-// later, and removal puts the file or link back in the directory's place.
-func (in *installer) original(rel string) bool {
-	if in.backup == "" {
-		return false
-	}
-	for p := path.Dir(rel); p != "."; p = path.Dir(p) {
-		if fi, err := os.Lstat(filepath.Join(in.backup, p)); err == nil && !fi.IsDir() {
-			return false
-		}
-	}
-	return true
-}
-
-// backedUp reports whether the backup holds something at rel already: an
-// original recorded by an earlier extraction.
-func (in *installer) backedUp(rel string) bool {
-	_, err := os.Lstat(filepath.Join(in.backup, rel))
-	return err == nil
-}
-
-// backupDir records the original directory at rel, which an extracted
-// directory meets, as a directory in the backup with its owner, group and
-// mode, unless the backup has it.
-func (in *installer) backupDir(rel string, fi fs.FileInfo) error {
-	if in.backedUp(rel) {
-		return nil
-	}
-	if err := in.backupParents(rel); err != nil {
-		return err
-	}
-	p := filepath.Join(in.backup, rel)
-	if err := os.Mkdir(p, 0o700); err != nil {
-		return err
-	}
-	in.undo = append(in.undo, func() error { return os.Remove(p) })
-	st := statOf(fi)
-	in.backupDirs = append(in.backupDirs, extracted{Path: rel, UID: int(st.Uid), GID: int(st.Gid), Mode: modeString(fi.Mode())})
-	return nil
-}
-
-// backupParents makes the directories above rel in the backup that it
-// lacks, recording the tree's directories there.
-func (in *installer) backupParents(rel string) error {
-	dir := path.Dir(rel)
-	if dir == "." || in.backedUp(dir) {
-		return nil
-	}
-	fi, err := in.t.lstat(dir)
-	if err != nil {
-		return err
-	}
-	if fi == nil || !fi.IsDir() {
-		return in.t.fail(errNotReached, rel)
-	}
-	return in.backupDir(dir, fi)
-}
-
-// toBackup moves what is at rel into the backup, at rel: within the tree
-// into asideName first, then out through the open aside directory, copied
-// with its metadata when the backup is on another filesystem.
-func (in *installer) toBackup(rel string) error {
-	name, err := in.setAside(rel)
-	if err != nil {
-		return err
-	}
-	if err := in.backupParents(rel); err != nil {
-		return err
-	}
-	src, dst := fdPath(in.aside, name), filepath.Join(in.backup, rel)
-	if err := move(src, dst); err != nil {
-		return fmt.Errorf("back up %s: %w", in.t.path(rel), err)
-	}
-	in.undo = append(in.undo, func() error { return move(dst, src) })
-	return nil
-}
-
 // fdPath names the entry name of the open directory d without the
 // directory's path: /proc/self/fd/<n>/<name>.
 func fdPath(d *os.File, name string) string { return fdDir(d) + "/" + name }
@@ -523,258 +435,43 @@ func fdPath(d *os.File, name string) string { return fdDir(d) + "/" + name }
 // statOf is the stat structure behind fi.
 func statOf(fi fs.FileInfo) *syscall.Stat_t { return fi.Sys().(*syscall.Stat_t) }
 
-// restoreArchive removes an archive extracted into a directory that was
-// there: deletes the entries tend extracted, keeping what others manage and
-// directories that hold what someone else put there, then puts back the
-// backup and the directory's own metadata. Entries under something that is
-// no longer a directory are not reached, so not deleted. When an original
-// cannot go back, because a directory the archive put in its place holds
-// what someone else put there, it fails first and changes nothing. Run
-// again after a failure, it finishes the job: the manifest goes once the
-// entries are deleted, and the backup once it is back.
-func restoreArchive(c *resource.Ctx, s *ArchiveSpec, d archiveData) error {
-	fi, err := lstat(s.Path)
-	if err != nil {
+// removeExtracted deletes the entries tend extracted into dir, which it did
+// not make, keeping what others manage, directories that were there before,
+// and those that hold what someone else put there. Entries under something
+// that is no longer a directory are not reached, so not deleted.
+func removeExtracted(c *resource.Ctx, dir string) error {
+	if fi, err := lstat(dir); err != nil || fi == nil || !fi.IsDir() {
 		return err
 	}
-	if fi == nil || !fi.IsDir() {
-		// Nothing left to restore into.
-		if d.Backup != "" {
-			if err := removeTree(d.Backup); err != nil {
-				return err
-			}
-		}
-		return removeManifest(c, s.Path)
+	m, err := readManifest(c, dir)
+	if err != nil || m == nil {
+		return err
 	}
-	t, err := openTree(s.Path)
+	t, err := openTree(dir)
 	if err != nil {
 		return err
 	}
 	defer t.Close()
-	m, err := readManifest(c, s.Path)
-	if err != nil {
-		return err
-	}
-	if m != nil {
-		if d.Backup != "" {
-			if err := checkPutBack(c, t, m, d.Backup); err != nil {
-				return err
-			}
+	for _, e := range slices.Backward(m.Entries) {
+		if e.Path == "." || e.Found || others(c, dir, e.Path, t.lstat) {
+			continue
 		}
-		for _, e := range slices.Backward(m.Entries) {
-			if e.Path == "." || others(c, s.Path, e.Path, t.lstat) {
-				continue
-			}
-			// An original directory the backup records stays: its
-			// metadata is put back below, with its label and xattrs.
-			if d.Backup != "" {
-				if b, err := os.Lstat(filepath.Join(d.Backup, e.Path)); err == nil && b.IsDir() {
-					continue
-				}
-			}
-			err := t.remove(e.Path)
-			if errors.Is(err, errNotReached) || errors.Is(err, fs.ErrNotExist) || notEmpty(err) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if err := removeManifest(c, s.Path); err != nil {
-			return err
-		}
-	}
-	if d.Backup != "" {
-		if err := putBack(t, d.Backup); err != nil {
-			return err
-		}
-	}
-	if d.Original != nil {
-		if err := applyMeta(s.Path, *d.Original); err != nil {
-			return err
-		}
-	}
-	if d.Backup != "" {
-		return removeTree(d.Backup)
-	}
-	return nil
-}
-
-// checkPutBack fails before the removal of an adopted archive changes
-// anything when an original file or link could not go back: the archive
-// put a directory in its place, and that directory holds something the
-// removal does not delete, such as what the software wrote there.
-func checkPutBack(c *resource.Ctx, t *tree, m *archiveManifest, backup string) error {
-	deleted := map[string]bool{}
-	for _, e := range m.Entries {
-		if e.Path != "." && !others(c, t.dir, e.Path, t.lstat) {
-			deleted[e.Path] = true
-		}
-	}
-	return filepath.WalkDir(backup, func(p string, de fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(backup, p)
-		if err != nil || rel == "." {
-			return err
-		}
-		fi, err := t.lstat(rel)
-		switch {
-		case err != nil:
-			return err
-		case de.IsDir() && fi != nil && fi.IsDir():
-			return nil
-		case de.IsDir():
-			return filepath.SkipDir
-		case fi != nil && fi.IsDir():
-			stray, err := strayIn(t, rel, deleted)
-			if err != nil {
-				return err
-			}
-			if stray != "" {
-				return cannotPutBack(t, rel, stray)
-			}
-		}
-		return nil
-	})
-}
-
-// strayIn returns the first entry under the directory rel of t, in name
-// order, that deleted lacks, or "" when there is none.
-func strayIn(t *tree, rel string, deleted map[string]bool) (string, error) {
-	d, err := t.openDir(rel)
-	if errors.Is(err, errNotReached) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	names, err := d.Readdirnames(-1)
-	d.Close()
-	if err != nil {
-		return "", t.fail(err, rel)
-	}
-	slices.Sort(names)
-	for _, name := range names {
-		r := path.Join(rel, name)
-		if !deleted[r] {
-			return r, nil
-		}
-		fi, err := t.lstat(r)
-		if err != nil {
-			return "", err
-		}
-		if fi != nil && fi.IsDir() {
-			if stray, err := strayIn(t, r, deleted); err != nil || stray != "" {
-				return stray, err
-			}
-		}
-	}
-	return "", nil
-}
-
-// cannotPutBack says that the original at rel cannot go back because of
-// stray, in the directory the archive put there.
-func cannotPutBack(t *tree, rel, stray string) error {
-	return fmt.Errorf("cannot restore %s: the archive's directory there holds %s, which it did not extract: move that away first; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it",
-		t.path(rel), t.path(stray))
-}
-
-// putBack moves the backup's entries into the tree, parents first: what
-// the tree lacks moves back whole, and a directory both have gets the
-// recorded metadata. A file or link in the way is replaced, and an empty
-// directory in the way removed; one that holds anything fails it, as
-// checkPutBack does.
-func putBack(t *tree, backup string) error {
-	if fi, err := lstat(backup); err != nil || fi == nil {
-		return err
-	}
-	if err := t.removeAll(asideName); err != nil {
-		return err
-	}
-	if err := t.mkdir(asideName, 0o700); err != nil {
-		return err
-	}
-	defer t.removeAll(asideName)
-	aside, err := t.openDir(asideName)
-	if err != nil {
-		return t.fail(err, asideName)
-	}
-	defer aside.Close()
-	var dirs []extracted
-	n := 0
-	err = filepath.WalkDir(backup, func(p string, de fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(backup, p)
-		if err != nil || rel == "." {
-			return err
-		}
-		fi, err := t.lstat(rel)
-		if err != nil {
-			return err
-		}
-		if fi != nil && fi.IsDir() && de.IsDir() {
-			b, err := de.Info()
-			if err != nil {
-				return err
-			}
-			st := statOf(b)
-			dirs = append(dirs, extracted{Path: rel, UID: int(st.Uid), GID: int(st.Gid), Mode: modeString(b.Mode())})
-			return nil
-		}
-		switch {
-		case fi != nil && fi.IsDir():
-			err := t.remove(rel)
-			if notEmpty(err) {
-				stray, serr := strayIn(t, rel, nil)
-				if serr != nil {
-					return serr
-				}
-				return cannotPutBack(t, rel, stray)
-			}
-			if err != nil {
-				return err
-			}
-		case fi != nil:
-			if err := t.remove(rel); err != nil {
-				return err
-			}
-		}
-		n++
-		name := strconv.Itoa(n)
-		if err := move(p, fdPath(aside, name)); err != nil {
-			return fmt.Errorf("restore %s: %w", t.path(rel), err)
-		}
-		if err := t.rename(path.Join(asideName, name), rel); err != nil {
-			return err
-		}
-		if de.IsDir() {
-			return filepath.SkipDir
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	for _, e := range slices.Backward(dirs) {
-		if err := t.setDirMeta(e.Path, e.UID, e.GID, fileMode(e.Mode)); err != nil {
+		err := t.remove(e.Path)
+		if err != nil && !errors.Is(err, errNotReached) && !errors.Is(err, fs.ErrNotExist) && !notEmpty(err) {
 			return err
 		}
 	}
 	return nil
 }
 
-// removeOwned deletes dir, which tend extracted, with everything in it,
+// removeMade deletes dir, which tend made, with everything in it,
 // except what resources that stay in the config manage under it and the
 // directories on the way there: the path the archive moves to, when it is
 // inside the old one, or another archive extracted into one of its
 // directories. What records leaving the config manage there goes with it,
 // whichever of them is removed first. A directory kept on the way to a
 // path that is gone by then is removed too.
-func removeOwned(c *resource.Ctx, dir string) error {
+func removeMade(c *resource.Ctx, dir string) error {
 	if !stayingUnder(c, dir) {
 		return removeTree(dir)
 	}

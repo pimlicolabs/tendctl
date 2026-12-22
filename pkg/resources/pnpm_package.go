@@ -8,12 +8,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // PnpmPackageSpec is a Node.js package installed globally with pnpm for a
@@ -24,6 +24,9 @@ type PnpmPackageSpec struct {
 	Version      string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, such as \"5.4.5\". Omit it to accept any version, so upgrades are not drift."`
 	BuildScripts bool   `hcl:"build_scripts,optional" json:"build_scripts,omitempty" doc:"Run the install scripts of the package and its dependencies, as native modules and packages that download a binary need: pnpm 10 and later skip them unless approved. Nothing is recorded in pnpm's config. Only used when tend installs the package."`
 }
+
+// pnpmGroups matches the directory of a group of global packages.
+var pnpmGroups = regexp.MustCompile(`/global/v[0-9]+/[^/]+$`)
 
 func (s *PnpmPackageSpec) Normalize() error {
 	if s.User == "" {
@@ -58,16 +61,11 @@ type pnpmObserved struct {
 	Problems []string `json:"problems,omitempty"`
 }
 
-type pnpmData struct {
-	// Original is the version an adopted package had.
-	Original string `json:"original,omitempty"`
-}
-
 type pnpmPackageImpl struct{}
 
 // PnpmPackage manages a package pnpm installs globally for a user.
-var PnpmPackage = resource.Define[PnpmPackageSpec, pnpmObserved, pnpmData]("pnpm_package",
-	"A Node.js package installed globally with pnpm for a user, in pnpm's default home ~/.local/share/pnpm. Its commands go in pnpm's global bin directory, ~/.local/share/pnpm/bin (pnpm 10: ~/.local/share/pnpm), which tend does not put on the user's PATH. pnpm must be installed first: the one in that home, else the one on PATH. Packages for every user are npm_package's. Removing it uninstalls a package tend installed; an adopted package gets back the version it had, if tend changed a version it set.",
+var PnpmPackage = resource.Define[PnpmPackageSpec, pnpmObserved, struct{}]("pnpm_package",
+	"A Node.js package installed globally with pnpm for a user, in pnpm's default home ~/.local/share/pnpm. Its commands go in pnpm's global bin directory, ~/.local/share/pnpm/bin (pnpm 10: ~/.local/share/pnpm), which tend does not put on the user's PATH. pnpm must be installed first: the one in that home, else the one on PATH. Packages for every user are npm_package's. Removing it uninstalls the package. tend neither changes nor removes one that pnpm 11 or later installed in a group with others (pnpm add --global a,b), and fails: pnpm would remove them all.",
 	false, pnpmPackageImpl{})
 
 func (pnpmPackageImpl) ID(s *PnpmPackageSpec) string { return s.User + ": " + s.Name }
@@ -92,54 +90,59 @@ func (pnpmPackageImpl) Desired(c *resource.Ctx, s *PnpmPackageSpec) (pnpmObserve
 	return pnpmObserved{Version: s.Version}, nil
 }
 
-func (pnpmPackageImpl) Create(c *resource.Ctx, s *PnpmPackageSpec, existing *pnpmObserved) (pnpmData, error) {
+func (pnpmPackageImpl) Create(c *resource.Ctx, s *PnpmPackageSpec, existing *pnpmObserved) (struct{}, error) {
+	if existing != nil {
+		if existing.Version == s.Version && len(existing.Problems) == 0 {
+			return struct{}{}, nil
+		}
+		return struct{}{}, pnpmConverge(c, s, *existing)
+	}
 	p, err := needPnpm(c, s.User)
 	if err != nil {
-		return pnpmData{}, err
+		return struct{}{}, err
 	}
-	if existing == nil {
-		if err := p.install(c, s, s.Version); err != nil {
-			return pnpmData{}, p.rollback(c, s, nil, err)
-		}
-		return pnpmData{}, nil
-	}
-	g, ok, err := p.list(c, s.Name)
+	err = p.install(c, s, s.Version)
 	if err != nil {
-		return pnpmData{}, err
+		// A failed Create leaves nothing, which the next plan would adopt.
+		if uerr := p.uninstall(c, s.Name); uerr != nil {
+			err = fmt.Errorf("%w; undoing it failed: %v", err, uerr)
+		}
 	}
-	if !ok {
-		return pnpmData{}, fmt.Errorf("pnpm list --global no longer shows %s", s.Name)
-	}
-	d := pnpmData{Original: g.Version}
-	if existing.Version == s.Version && len(existing.Problems) == 0 {
-		return d, nil
-	}
-	if err := p.converge(c, s, *existing, g); err != nil {
-		return pnpmData{}, p.rollback(c, s, &g, err)
-	}
-	return d, nil
+	return struct{}{}, err
 }
 
-func (pnpmPackageImpl) Update(c *resource.Ctx, s *PnpmPackageSpec, current pnpmObserved, d pnpmData) error {
+func (pnpmPackageImpl) Update(c *resource.Ctx, s *PnpmPackageSpec, current pnpmObserved, _ struct{}) error {
+	return pnpmConverge(c, s, current)
+}
+
+// pnpmConverge adds the pinned version when it differs from current, else
+// the installed one again, which relinks missing commands and never
+// upgrades. current is Read's observation, with what the lifecycle ignores
+// shown as desired: a version it ignores stays as it is.
+func pnpmConverge(c *resource.Ctx, s *PnpmPackageSpec, current pnpmObserved) error {
 	p, err := needPnpm(c, s.User)
 	if err != nil {
 		return err
 	}
-	g, ok, err := p.list(c, s.Name)
+	pkgs, err := p.listAll(c)
 	if err != nil {
 		return err
 	}
+	g, ok := pkgs[s.Name]
 	if !ok {
 		return fmt.Errorf("pnpm list --global no longer shows %s", s.Name)
 	}
-	return p.converge(c, s, current, g)
+	if err := pnpmGrouped(pkgs, s.Name); err != nil {
+		return err
+	}
+	version := g.Version
+	if s.Version != "" && current.Version != s.Version {
+		version = s.Version
+	}
+	return p.install(c, s, version)
 }
 
-func (pnpmPackageImpl) Delete(c *resource.Ctx, s *PnpmPackageSpec, own state.Ownership, d pnpmData) error {
-	remove, restore := pnpmUndo(s, own, d)
-	if !remove && restore == "" {
-		return nil
-	}
+func (pnpmPackageImpl) Delete(c *resource.Ctx, s *PnpmPackageSpec, _ struct{}) error {
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
 		return err
@@ -149,36 +152,9 @@ func (pnpmPackageImpl) Delete(c *resource.Ctx, s *PnpmPackageSpec, own state.Own
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("pnpm is needed to remove pnpm_package %q: remove it before pnpm (depends_on), or set lifecycle { on_remove = \"forget\" }", pnpmPackageImpl{}.ID(s))
+		return fmt.Errorf("pnpm is needed to remove pnpm_package %q: remove it before pnpm (depends_on), or forget it (on_remove = \"forget\")", pnpmPackageImpl{}.ID(s))
 	}
-	g, ok, err := p.list(c, s.Name)
-	if err != nil || !ok {
-		return err
-	}
-	if remove {
-		return p.remove(c, s.Name)
-	}
-	if g.Version == restore {
-		return nil
-	}
-	if err := p.add(c, s, restore); err != nil {
-		return fmt.Errorf("cannot restore %s %s: %w; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", s.Name, restore, err)
-	}
-	return nil
-}
-
-// pnpmUndo is what removing the resource does to the package, if pnpm still
-// lists it: one tend installed is uninstalled (remove); an adopted one gets
-// back the version it had (restore), but only when the last applied spec
-// pinned another, so that an upgrade made since by hand stays.
-func pnpmUndo(s *PnpmPackageSpec, own state.Ownership, d pnpmData) (remove bool, restore string) {
-	if own != state.Adopted {
-		return true, ""
-	}
-	if s.Version != "" && d.Original != "" && s.Version != d.Original {
-		return false, d.Original
-	}
-	return false, ""
+	return p.uninstall(c, s.Name)
 }
 
 // pnpm runs a user's pnpm on their global packages.
@@ -263,22 +239,22 @@ func (p pnpm) add(c *resource.Ctx, s *PnpmPackageSpec, version string) error {
 	return err
 }
 
-func (p pnpm) remove(c *resource.Ctx, name string) error {
-	c.Logf("pnpm remove --global %s (user %s)", name, p.sc.User)
-	_, err := c.Run(p.command(false, "remove", "--global", name))
-	return err
-}
-
-// converge adds the pinned version when it differs from current, else the
-// installed one again, which relinks missing commands and never upgrades.
-// current is Read's observation, with what the lifecycle ignores shown as
-// desired: a version it ignores stays as it is.
-func (p pnpm) converge(c *resource.Ctx, s *PnpmPackageSpec, current pnpmObserved, g pnpmGlobal) error {
-	version := g.Version
-	if s.Version != "" && current.Version != s.Version {
-		version = s.Version
+// uninstall removes the package name, if pnpm lists it, unless it is
+// grouped with others (pnpmGrouped).
+func (p pnpm) uninstall(c *resource.Ctx, name string) error {
+	pkgs, err := p.listAll(c)
+	if err != nil {
+		return err
 	}
-	return p.install(c, s, version)
+	if _, ok := pkgs[name]; !ok {
+		return nil
+	}
+	if err := pnpmGrouped(pkgs, name); err != nil {
+		return fmt.Errorf("%w, or forget it (on_remove = \"forget\")", err)
+	}
+	c.Logf("pnpm remove --global %s (user %s)", name, p.sc.User)
+	_, err = c.Run(p.command(false, "remove", "--global", name))
+	return err
 }
 
 // install adds name at version, or the latest when it is empty, and checks
@@ -288,41 +264,6 @@ func (p pnpm) install(c *resource.Ctx, s *PnpmPackageSpec, version string) error
 		return err
 	}
 	return p.verify(c, s.Name, version)
-}
-
-// rollback undoes a failed Create, whose error is cause (conventions
-// 3.11): the engine records nothing for it, so what pnpm add changed
-// would stay unrecorded. A package Create installed (before nil) is
-// removed, so the next plan does not adopt it; an adopted one gets back
-// the version it had, which pnpm add may have replaced before the check
-// that failed.
-func (p pnpm) rollback(c *resource.Ctx, s *PnpmPackageSpec, before *pnpmGlobal, cause error) error {
-	g, ok, err := p.list(c, s.Name)
-	if err == nil {
-		switch remove, version := pnpmRollback(before, g, ok); {
-		case remove:
-			err = p.remove(c, s.Name)
-		case version != "":
-			err = p.add(c, s, version)
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("%w; undoing it failed: %v", cause, err)
-	}
-	return cause
-}
-
-// pnpmRollback is what rollback does once a Create failed, given the
-// package as Create found it (before, nil when absent) and as pnpm lists
-// it now (now, if listed): remove it, add a version, or nothing.
-func pnpmRollback(before *pnpmGlobal, now pnpmGlobal, listed bool) (remove bool, version string) {
-	switch {
-	case before == nil:
-		return listed, ""
-	case !listed || now.Version != before.Version:
-		return false, before.Version
-	}
-	return false, ""
 }
 
 // verify checks that pnpm add installed name, at version unless it is
@@ -409,33 +350,63 @@ func (p pnpm) read(c *resource.Ctx, name string) (g pnpmGlobal, ok bool, err err
 	return g, true, nil
 }
 
-// list looks name up among the user's global packages. A plan must create
+// pnpmGroup is the other packages of pkgs in the group name was installed
+// in, sorted. pnpm 11 and later install each group in a directory of its
+// own, global/v11/<group>/node_modules; pnpm 10 has no groups.
+func pnpmGroup(pkgs map[string]pnpmGlobal, name string) []string {
+	dir, ok := strings.CutSuffix(pkgs[name].Path, "/node_modules/"+name)
+	if !ok || !pnpmGroups.MatchString(dir) {
+		return nil
+	}
+	var with []string
+	for _, n := range slices.Sorted(maps.Keys(pkgs)) {
+		if n != name && pkgs[n].Path == dir+"/node_modules/"+n {
+			with = append(with, n)
+		}
+	}
+	return with
+}
+
+// pnpmGrouped is the error for a package pnpm installed in a group with
+// others: pnpm 11 and later remove the whole group when they remove one of
+// it, or add one of it again.
+func pnpmGrouped(pkgs map[string]pnpmGlobal, name string) error {
+	with := pnpmGroup(pkgs, name)
+	if len(with) == 0 {
+		return nil
+	}
+	return fmt.Errorf("pnpm installed %s in one group with %s, and would remove them all: install those again on their own first (pnpm add --global)", name, strings.Join(with, ", "))
+}
+
+// list looks name up among the user's global packages.
+func (p pnpm) list(c *resource.Ctx, name string) (g pnpmGlobal, ok bool, err error) {
+	pkgs, err := p.listAll(c)
+	g, ok = pkgs[name]
+	return g, ok, err
+}
+
+// listAll lists the user's global packages by name. A plan must create
 // nothing (conventions 3.2), and would fail where the user cannot, such as
 // in a home the same apply gives them; but to list global packages pnpm
 // makes its global bin directory: 10 PNPM_HOME, 11 PNPM_HOME/bin (12
-// nothing). So ok is false, without running pnpm, while PNPM_HOME is not a
+// nothing). So there are none, without running pnpm, while PNPM_HOME is not a
 // directory: with pnpm's default directories no global package is
 // installed then. Once it is, pnpm lists with it as the global bin
 // directory: 10's own, and one 11 need not make. What pnpm 10 to 12 list
 // does not depend on it.
-func (p pnpm) list(c *resource.Ctx, name string) (g pnpmGlobal, ok bool, err error) {
+func (p pnpm) listAll(c *resource.Ctx) (map[string]pnpmGlobal, error) {
 	fi, err := os.Stat(p.home)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || err == nil && !fi.IsDir() {
-		return g, false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return g, false, err
+		return nil, err
 	}
 	out, err := c.Output(p.command(false, "list", "--global", "--depth=0", "--json", "--config.global-bin-dir="+p.home))
 	if err != nil {
-		return g, false, err
+		return nil, err
 	}
-	pkgs, err := parsePnpmList(out)
-	if err != nil {
-		return g, false, err
-	}
-	g, ok = pkgs[name]
-	return g, ok, nil
+	return parsePnpmList(out)
 }
 
 // manifest reads the package.json of the package in dir, as pnpm printed

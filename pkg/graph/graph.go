@@ -5,17 +5,59 @@ package graph
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // OnRemove says what happens to a resource that leaves the config.
 const (
-	OnRemoveDelete = "delete" // undo it: delete what was created, restore what was adopted
+	OnRemoveDelete = "delete" // delete it from the host
 	OnRemoveForget = "forget" // drop it from state and leave the host as it is
 )
+
+// OnRemoveHelp says what on_remove takes.
+const OnRemoveHelp = `on_remove must be "delete" or "forget"`
+
+// ValidOnRemove reports whether v is a value of on_remove.
+func ValidOnRemove(v string) bool { return v == OnRemoveDelete || v == OnRemoveForget }
 
 // Graph is the full desired state of one host.
 type Graph struct {
 	Resources []Resource `json:"resources"`
+	// Imports lists the resources that are tend's own though they are on
+	// the host already.
+	Imports []Import `json:"imports,omitempty"`
+	// Removed says what happens to resources that left the config.
+	Removed []Removed `json:"removed,omitempty"`
+}
+
+// Import makes the resource at To tend's own if it is on the host already,
+// as if tend had created it: removing it then deletes it.
+type Import struct {
+	To string `json:"to"`
+	// ID names what to take over, for a type that cannot tell by itself,
+	// such as a cron job's command.
+	ID string `json:"id,omitempty"`
+}
+
+// Removed is the on_remove of a resource that is not in the graph. From is
+// its address, or that of a for_each block for all its instances.
+type Removed struct {
+	From     string `json:"from"`
+	OnRemove string `json:"on_remove"`
+}
+
+// OnRemove returns the on_remove the graph has for a resource that left it,
+// or "": an entry for the address itself goes before one for its block.
+func (g *Graph) OnRemove(addr string) string {
+	block, _, _ := strings.Cut(addr, "[")
+	for _, from := range []string{addr, block} {
+		for _, r := range g.Removed {
+			if r.From == from {
+				return r.OnRemove
+			}
+		}
+	}
+	return ""
 }
 
 // Resource is one managed thing. Its address is "<type>.<name>".
@@ -34,9 +76,10 @@ type Resource struct {
 
 // Lifecycle holds per-resource policies.
 type Lifecycle struct {
-	// PreventDestroy turns a planned delete or replace into an error.
+	// PreventDestroy turns a planned delete, a replace's included, into an error.
 	PreventDestroy bool `json:"prevent_destroy,omitempty"`
-	// OnRemove is OnRemoveDelete (the default) or OnRemoveForget.
+	// OnRemove is OnRemoveDelete or OnRemoveForget. Without it, a resource
+	// tend created is deleted, and removing one it adopted is an error.
 	OnRemove string `json:"on_remove,omitempty"`
 	// IgnoreChanges lists observed attributes whose manual changes are left
 	// alone; "all" ignores every attribute.
@@ -76,8 +119,8 @@ func (g *Graph) Add(typ, name string, spec any) error {
 	return nil
 }
 
-// Validate checks addresses are unique and every reference points at a
-// resource in the graph.
+// Validate checks addresses are unique and every reference and import
+// points at a resource in the graph.
 func (g *Graph) Validate() error {
 	seen := make(map[string]bool, len(g.Resources))
 	for _, r := range g.Resources {
@@ -88,10 +131,18 @@ func (g *Graph) Validate() error {
 			return fmt.Errorf("duplicate resource %s", r.Address())
 		}
 		seen[r.Address()] = true
-		switch r.Lifecycle.OnRemove {
-		case "", OnRemoveDelete, OnRemoveForget:
-		default:
-			return fmt.Errorf("%s: on_remove must be %q or %q", r.Address(), OnRemoveDelete, OnRemoveForget)
+		if on := r.Lifecycle.OnRemove; on != "" && !ValidOnRemove(on) {
+			return fmt.Errorf("%s: %s", r.Address(), OnRemoveHelp)
+		}
+	}
+	for _, i := range g.Imports {
+		if !seen[i.To] {
+			return fmt.Errorf("import: %s is not in the config", i.To)
+		}
+	}
+	for _, r := range g.Removed {
+		if !ValidOnRemove(r.OnRemove) {
+			return fmt.Errorf("removed %s: %s", r.From, OnRemoveHelp)
 		}
 	}
 	for _, r := range g.Resources {

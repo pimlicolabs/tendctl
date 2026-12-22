@@ -156,7 +156,7 @@ python_venv "app" {
 	})
 }
 
-func TestPythonVenvAdoptedIsRestored(t *testing.T) {
+func TestPythonVenvAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.user("tester")
 		pvPython(h)
@@ -181,17 +181,66 @@ python_venv "app" {
 			t.Fatalf("system site-packages seen: %s", got)
 		}
 
-		// Removing it restores the owner and system_site_packages, and
-		// keeps the environment with its packages.
+		// Removing it needs a decision: forget leaves the environment as
+		// tend made it, delete deletes it.
+		h.undecided(h.graph(""), "python_venv.app")
+		h.apply(h.graph(removed("python_venv.app", "forget")))
+		if !pvHasMarker(h, venv) || pvNotOwnedBy(h, venv, "tester") != "" || pvSystemSite(h, venv) != "False" {
+			t.Fatal("forgetting it changed it")
+		}
+		if got := summary(h.apply(g)); got != "python_venv.app:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(removed("python_venv.app", "delete")))
+		if h.exists(venv) {
+			t.Fatal("environment left")
+		}
+	})
+}
+
+// TestPythonVenvPathTaken: the environment is deleted by hand and its path
+// holds something else. The plan fails and asks for another path; with one,
+// what is at the old path stays. An environment that moves is replaced: an
+// adopted one needs a decision for the old path.
+func TestPythonVenvPathTaken(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pvPython(h)
+		const a, b = "/opt/tend-venv-a", "/opt/tend-venv-b"
+		h.fixture("true", "rm -rf "+a+" "+b)
+		cfg := func(path, lifecycle string) *graph.Graph {
+			return h.graph("python_venv \"app\" {\n  path = \"" + path + "\"\n" + lifecycle + "}\n")
+		}
+		h.apply(cfg(a, ""))
+		h.sh("rm -rf " + a + " && mkdir " + a + " && echo mine > " + a + "/data")
+		if _, err := h.target.Plan(context.Background(), cfg(a, "")); err == nil || !strings.Contains(err.Error(), a+" exists but is not a Python virtual environment (no pyvenv.cfg): remove it, or choose another path") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := summary(h.apply(cfg(b, ""))); got != "python_venv.app:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat " + a + "/data"); got != "mine\n" {
+			t.Fatalf("data: %q", got)
+		}
 		h.apply(h.graph(""))
-		if !pvHasMarker(h, venv) {
-			t.Fatal("environment or packages gone")
+		if h.exists(b) {
+			t.Fatal("environment left")
 		}
-		if got := pvNotOwnedBy(h, venv, "root"); got != "" {
-			t.Fatalf("not root's again: %s", got)
+
+		// Adopted, then moved.
+		h.sh("rm -rf " + a + " && python3 -m venv " + a)
+		h.apply(cfg(a, ""))
+		h.undecided(cfg(b, ""), "python_venv.app")
+		h.apply(cfg(b, "  lifecycle {\n    on_remove = \"forget\"\n  }\n"))
+		if !h.exists(a+"/pyvenv.cfg") || !h.exists(b+"/pyvenv.cfg") {
+			t.Fatal("an environment is missing")
 		}
-		if got := pvSystemSite(h, venv); got != "True" {
-			t.Fatalf("system site-packages not restored: %s", got)
+		h.apply(cfg(a, "  lifecycle {\n    on_remove = \"delete\"\n  }\n"))
+		if !h.exists(a+"/pyvenv.cfg") || h.exists(b) {
+			t.Fatal("the environment did not move back")
+		}
+		h.apply(h.graph(""))
+		if h.exists(a) {
+			t.Fatal("environment left")
 		}
 	})
 }
@@ -358,7 +407,8 @@ python_venv "app" {
 		if out := h.sh("/opt/tend-same-apply/bin/python -m pip --version"); !strings.HasPrefix(out, "pip ") {
 			t.Fatalf("pip: %q", out)
 		}
-		h.apply(h.graph(""))
+		// The host may have had the package before: it stays.
+		h.apply(h.graph(removed("apt_package.venv", "forget") + removed("dnf_package.python", "forget")))
 		if h.exists("/opt/tend-same-apply") {
 			t.Fatal("environment left")
 		}
@@ -708,8 +758,7 @@ python_venv "app" {
 		if got := pvNotOwnedBy(h, venv, "root"); got != "" {
 			t.Fatalf("not root's: %s", got)
 		}
-		h.apply(h.graph(""))
-		h.sh("rm -rf " + venv)
+		h.apply(h.graph(removed("python_venv.app", "delete")))
 
 		// tester's own environment, in /opt, which only root changes, left
 		// for anyone to write in: adopted as root's, rebuilt by root alone.

@@ -1,9 +1,6 @@
 package resources
 
 import (
-	"cmp"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -19,7 +16,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // SysctlSpec is a kernel parameter.
@@ -156,37 +152,17 @@ type sysctlObserved struct {
 	DropIn string `json:"drop_in"`
 }
 
-type sysctlData struct {
-	// Original is the live value before tend first wrote the key; nil when
-	// tend own cleared the undo data, removal then leaving the live value,
-	// and for a secret key, whose value never goes into state.
-	Original *string `json:"original,omitempty"`
-	// OriginalBackup is the file, readable by root alone, that holds a
-	// secret key's original value instead.
-	OriginalBackup string `json:"original_backup,omitempty"`
-	// Coupled holds the live values, before tend first wrote the key, of
-	// the keys the kernel changes when it is written (sysctlCoupled).
-	Coupled map[string]string `json:"coupled,omitempty"`
-	// Backup is where what was at the drop-in's path went before tend
-	// wrote it; empty when nothing was there.
-	Backup string `json:"backup,omitempty"`
-}
-
 type sysctlImpl struct{}
 
 // Sysctl manages a kernel parameter.
-var Sysctl = resource.Define[SysctlSpec, sysctlObserved, sysctlData]("sysctl",
-	"A kernel parameter: its live value in /proc/sys, and a drop-in, /etc/sysctl.d/tend-<key>.conf, that sets it at boot, over the files that sort before it. An apply fails when a file applied after the drop-in sets the key to another value: one sorting after it, ufw's sysctl file while ufw is enabled, or, where tuned is installed, /etc/sysctl.conf, which tuned applies last at each start. A key that a module provides, such as net.bridge.bridge-nf-call-iptables, needs the module loaded first: a kernel_module in depends_on. Removing it deletes the drop-in, or restores the file that was at its path, and writes back the value the key had before tend set it, with those of the keys the kernel changes with it, such as vm.dirty_ratio with vm.dirty_bytes.",
+var Sysctl = resource.Define[SysctlSpec, sysctlObserved, struct{}]("sysctl",
+	"A kernel parameter: its live value in /proc/sys, and a drop-in, /etc/sysctl.d/tend-<key>.conf, that sets it at boot, over the files that sort before it. An apply fails when a file applied after the drop-in sets the key to another value: one sorting after it, ufw's sysctl file while ufw is enabled, or, where tuned is installed, /etc/sysctl.conf, which tuned applies last at each start. A key that a module provides, such as net.bridge.bridge-nf-call-iptables, needs the module loaded first: a kernel_module in depends_on. Removing it deletes the drop-in; the live value stays until something sets it, such as the next boot.",
 	false, sysctlImpl{})
 
 func (sysctlImpl) ID(s *SysctlSpec) string { return s.Key }
 
-// DeleteBeforeReplace: two keys can be one kernel variable, as
-// net.ipv4.ip_forward and net.ipv4.conf.all.forwarding are, or one can set
-// the other, as conf.all.forwarding sets each interface's. The old key goes
-// back first, so the new one records the value it had before tend, not
-// tend's own, and keeps its value.
-func (sysctlImpl) DeleteBeforeReplace() {}
+// Setting: every key has a value.
+func (sysctlImpl) Setting(*resource.Ctx, *SysctlSpec) bool { return true }
 
 // ManagedPaths keeps the drop-in from a purging directory.
 func (sysctlImpl) ManagedPaths(c *resource.Ctx, s *SysctlSpec) ([]string, error) {
@@ -251,99 +227,20 @@ func writeLive(s *SysctlSpec, value string) error {
 	return err
 }
 
-// sysctlPairs are the keys of which the kernel keeps one in force: writing
-// one zeroes the other (mm/page-writeback.c, mm/util.c).
-var sysctlPairs = map[string]string{
-	"vm.dirty_bytes":            "vm.dirty_ratio",
-	"vm.dirty_ratio":            "vm.dirty_bytes",
-	"vm.dirty_background_bytes": "vm.dirty_background_ratio",
-	"vm.dirty_background_ratio": "vm.dirty_background_bytes",
-	"vm.overcommit_kbytes":      "vm.overcommit_ratio",
-	"vm.overcommit_ratio":       "vm.overcommit_kbytes",
-}
+// tfoNoKey is what net.ipv4.tcp_fastopen_key reads while the kernel has no
+// key: it makes one at random when a server first needs it.
+const tfoNoKey = "00000000-00000000-00000000-00000000"
 
-// sysctlCoupled returns the keys the kernel changes when key is written, as
-// its handlers do (Linux 6.12): the other of a pair (sysctlPairs); for IPv4
-// forwarding, conf.all.accept_redirects, which it sets to the opposite, and
-// the default's and every interface's forwarding (net/ipv4/devinet.c); for
-// the IPv6 conf.all keys that reach every interface, the default's and
-// every interface's (net/ipv6/addrconf.c).
-func sysctlCoupled(key string) ([]string, error) {
-	if other, ok := sysctlPairs[key]; ok {
-		return []string{other}, nil
-	}
-	switch key {
-	case "net.ipv4.ip_forward", "net.ipv4.conf.all.forwarding":
-		keys, err := sysctlConfKeys("ipv4", "forwarding")
-		return append(keys, "net.ipv4.conf.all.accept_redirects"), err
-	case "net.ipv6.conf.all.forwarding", "net.ipv6.conf.all.disable_ipv6", "net.ipv6.conf.all.addr_gen_mode", "net.ipv6.conf.all.ignore_routes_with_linkdown":
-		return sysctlConfKeys("ipv6", strings.TrimPrefix(key, "net.ipv6.conf.all."))
-	}
-	return nil, nil
-}
-
-// sysctlConfKeys returns the keys of name under net.<proto>.conf for the
-// default and for every interface there is.
-func sysctlConfKeys(proto, name string) ([]string, error) {
-	entries, err := os.ReadDir(filepath.Join(sysctlRoot, "proc/sys/net", proto, "conf"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+// setLive makes the key's live value s.Value. A value the kernel reads
+// otherwise than written, such as "010" (octal) or one field of two, is one
+// nobody asked for: the value before is put back, and it fails.
+func setLive(s *SysctlSpec) error {
+	before, ok, err := readLive(s)
 	if err != nil {
-		return nil, err
-	}
-	var keys []string
-	for _, e := range entries {
-		if e.IsDir() && e.Name() != "all" {
-			keys = append(keys, "net."+proto+".conf."+strings.ReplaceAll(e.Name(), ".", "/")+"."+name)
-		}
-	}
-	return keys, nil
-}
-
-// sysctlBefore is what setting a key changes, as it was: its live value,
-// and those of the keys the kernel changes with it that exist.
-type sysctlBefore struct {
-	value   string
-	coupled map[string]string
-}
-
-// readBefore reads a key's live value, which must exist, and those of the
-// keys the kernel changes with it.
-func readBefore(s *SysctlSpec) (sysctlBefore, error) {
-	value, ok, err := readLive(s)
-	if err != nil {
-		return sysctlBefore{}, err
+		return err
 	}
 	if !ok {
-		return sysctlBefore{}, noKey(s)
-	}
-	keys, err := sysctlCoupled(s.Key)
-	if err != nil {
-		return sysctlBefore{}, err
-	}
-	b := sysctlBefore{value: value}
-	for _, k := range keys {
-		v, ok, err := readLive(&SysctlSpec{Key: k})
-		if err != nil {
-			return sysctlBefore{}, err
-		}
-		if ok {
-			if b.coupled == nil {
-				b.coupled = map[string]string{}
-			}
-			b.coupled[k] = v
-		}
-	}
-	return b, nil
-}
-
-// setLive makes the key's live value s.Value, unless b, what it was, says it
-// is already. A value the kernel reads otherwise than written, such as
-// "010" (octal) or one field of two, is put back, and fails.
-func setLive(s *SysctlSpec, b sysctlBefore) error {
-	if b.value == s.Value {
-		return nil
+		return noKey(s)
 	}
 	if err := writeLive(s, s.Value); err != nil {
 		return err
@@ -353,63 +250,14 @@ func setLive(s *SysctlSpec, b sysctlBefore) error {
 		return err
 	}
 	err = fmt.Errorf("the kernel set %s to %q, not %q: give the value as /proc/sys prints it, in decimal, with every field", s.Key, s.shown(got), s.shown(s.Value))
-	if rerr := restoreLive(s, b.value, b.coupled); rerr != nil {
-		return fmt.Errorf("%w; and put back %q: %w", err, s.shown(b.value), rerr)
+	if before == tfoNoKey {
+		// Written back, zeros would be a key anyone knows.
+		return err
+	}
+	if rerr := writeLive(s, before); rerr != nil {
+		return fmt.Errorf("%w; and put back %q: %w", err, s.shown(before), rerr)
 	}
 	return err
-}
-
-// tfoNoKey is what net.ipv4.tcp_fastopen_key reads while the kernel has no
-// key: it makes one at random when a server first needs it.
-const tfoNoKey = "00000000-00000000-00000000-00000000"
-
-// restoreLive writes back a key's value and those of the keys the kernel
-// changes with it, each where it differs now: those keys first, then the
-// key, and again until all hold. A write the kernel rejects waits for the
-// next round, which another write may have made needless: writing
-// vm.dirty_ratio back zeroes vm.dirty_bytes, whose own 0 the kernel
-// rejects; writing net.ipv4.ip_forward back sets conf.all.accept_redirects,
-// which then goes back too. A key that does not exist is left out.
-//
-// tcp_fastopen_key's "no key" cannot be written back: zeros would make a key
-// anyone knows. A new random key stands in, as the kernel would make one.
-func restoreLive(s *SysctlSpec, value string, coupled map[string]string) error {
-	if s.Key == "net.ipv4.tcp_fastopen_key" && value == tfoNoKey {
-		var b [16]byte
-		rand.Read(b[:])
-		value = fmt.Sprintf("%08x-%08x-%08x-%08x", binary.BigEndian.Uint32(b[0:]), binary.BigEndian.Uint32(b[4:]), binary.BigEndian.Uint32(b[8:]), binary.BigEndian.Uint32(b[12:]))
-	}
-	keys := append(slices.Sorted(maps.Keys(coupled)), s.Key)
-	for range len(keys) + 1 {
-		var failed error
-		pending, wrote := false, false
-		for _, k := range keys {
-			ks, want := &SysctlSpec{Key: k}, coupled[k]
-			if k == s.Key {
-				ks, want = s, value
-			}
-			cur, ok, err := readLive(ks)
-			if err != nil {
-				return err
-			}
-			if !ok || cur == want {
-				continue
-			}
-			pending = true
-			if err := writeLive(ks, want); err != nil {
-				failed = cmp.Or(failed, err)
-				continue
-			}
-			wrote = true
-		}
-		if !pending {
-			return nil
-		}
-		if !wrote {
-			return failed
-		}
-	}
-	return fmt.Errorf("%s and the keys the kernel changes with it do not keep the values written back", s.Key)
 }
 
 func (sysctlImpl) Read(c *resource.Ctx, s *SysctlSpec) (sysctlObserved, bool, error) {
@@ -426,7 +274,7 @@ func (sysctlImpl) Read(c *resource.Ctx, s *SysctlSpec) (sysctlObserved, bool, er
 
 // readDropIn reads what is at the drop-in's path: a file, or a link to
 // one, gives its content; nothing, or a link to anything else, such as
-// /dev/null, gives "". Anything else there fails, as Create would.
+// /dev/null, gives "". Anything else there fails: tend does not replace it.
 func readDropIn(path string) (string, error) {
 	if err := checkDropIn(path); err != nil {
 		return "", err
@@ -436,7 +284,7 @@ func readDropIn(path string) (string, error) {
 }
 
 // checkDropIn fails unless the drop-in's path holds nothing, a file or a
-// link: those alone Create moves aside.
+// link: those alone tend replaces.
 func checkDropIn(path string) error {
 	fi, err := lstat(path)
 	if err != nil || fi == nil || fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
@@ -468,101 +316,32 @@ func (sysctlImpl) Desired(c *resource.Ctx, s *SysctlSpec) (sysctlObserved, error
 	return sysctlObserved{Value: s.shown(s.Value), DropIn: s.shown(s.dropIn())}, nil
 }
 
-// Create sets the live value first, so a value the kernel rejects is never
-// persisted, then writes the drop-in, moving aside what was at its path.
-// A failure puts back what it changed.
-func (sysctlImpl) Create(c *resource.Ctx, s *SysctlSpec, _ *sysctlObserved) (sysctlData, error) {
+// Create writes the drop-in also where a file there reads the same: that one
+// can be a link, or a secret key's that everyone can read.
+func (i sysctlImpl) Create(c *resource.Ctx, s *SysctlSpec, existing *sysctlObserved) (struct{}, error) {
+	return struct{}{}, i.Update(c, s, sysctlObserved{Value: existing.Value}, struct{}{})
+}
+
+// Update sets the live value first, so a value the kernel rejects is never
+// persisted, then writes the drop-in.
+func (i sysctlImpl) Update(c *resource.Ctx, s *SysctlSpec, cur sysctlObserved, _ struct{}) error {
 	if err := sysctlGuard(sysctlRoot, s); err != nil {
-		return sysctlData{}, err
-	}
-	path := s.dropInPath()
-	if err := checkDropIn(path); err != nil {
-		return sysctlData{}, err
-	}
-	b, err := readBefore(s)
-	if err != nil {
-		return sysctlData{}, err
-	}
-	d := sysctlData{Coupled: b.coupled}
-	if sysctlSecret(s.Key) {
-		if d.OriginalBackup, err = backUpSecret(c, s, b.value); err != nil {
-			return sysctlData{}, err
-		}
-	} else {
-		d.Original = &b.value
-	}
-	if err := setLive(s, b); err != nil {
-		return sysctlData{}, errors.Join(err, removeBackup(d.OriginalBackup))
-	}
-	if err := createDropIn(c, s, &d); err != nil {
-		if d.Backup != "" {
-			err = errors.Join(err, restoreBackup(d.Backup, path))
-		}
-		return sysctlData{}, errors.Join(err, restoreLive(s, b.value, b.coupled), removeBackup(d.OriginalBackup))
-	}
-	return d, nil
-}
-
-// backUpSecret keeps a secret key's original value in a file readable by
-// root alone, so it never goes into state, and returns the file's path.
-func backUpSecret(c *resource.Ctx, s *SysctlSpec, value string) (string, error) {
-	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
-		return "", err
-	}
-	p := backupPath(c, "sysctl "+s.Key, s.procPath())
-	if err := removeTree(p); err != nil {
-		return "", err
-	}
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return "", err
-	}
-	_, err = f.WriteString(value)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		os.Remove(p)
-		return "", fmt.Errorf("back up the value of %s: %w", s.Key, err)
-	}
-	return p, nil
-}
-
-// original is the live value before tend first wrote the key; ok is false
-// when there is none to write back: tend own cleared the undo data, or an
-// earlier removal wrote back a secret key's and removed its backup.
-func (d sysctlData) original() (value string, ok bool, err error) {
-	if d.Original != nil {
-		return *d.Original, true, nil
-	}
-	if d.OriginalBackup == "" {
-		return "", false, nil
-	}
-	b, err := os.ReadFile(d.OriginalBackup)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", false, nil
-	}
-	return string(b), err == nil, err
-}
-
-// createDropIn writes the drop-in, moving aside what is at its path. The
-// backup is keyed by the sysctl, not the path, as for editing types: a
-// file resource at the path, which fights the sysctl, keeps its own backup
-// of the original there.
-func createDropIn(c *resource.Ctx, s *SysctlSpec, d *sysctlData) error {
-	path := s.dropInPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if fi, err := lstat(path); err != nil {
+	want, err := i.Desired(c, s)
+	if err != nil {
 		return err
-	} else if fi != nil {
-		if d.Backup, err = moveToBackup(c, "sysctl "+s.Key, path); err != nil {
+	}
+	if cur.Value != want.Value {
+		if err := setLive(s); err != nil {
 			return err
 		}
+	}
+	if cur.DropIn == want.DropIn {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(s.dropInPath()), 0o755); err != nil {
+		return err
 	}
 	return writeDropIn(s)
 }
@@ -577,68 +356,10 @@ func writeDropIn(s *SysctlSpec) error {
 	return writeFile(s.dropInPath(), []byte(s.dropIn()), meta{Mode: mode, Owner: "root", Group: "root"}, nil, "")
 }
 
-// Update sets the live value, then writes the drop-in. A failed write puts
-// back what setting the value changed, as Create does, so the next plan
-// shows the same update rather than tend's own write as a change outside
-// tend.
-func (sysctlImpl) Update(c *resource.Ctx, s *SysctlSpec, cur sysctlObserved, _ sysctlData) error {
-	if err := sysctlGuard(sysctlRoot, s); err != nil {
-		return err
-	}
-	want, _ := sysctlImpl{}.Desired(c, s)
-	var b sysctlBefore
-	set := cur.Value != want.Value
-	if set {
-		var err error
-		if b, err = readBefore(s); err != nil {
-			return err
-		}
-		if err := setLive(s, b); err != nil {
-			return err
-		}
-	}
-	if cur.DropIn == want.DropIn {
-		return nil
-	}
-	err := os.MkdirAll(filepath.Dir(s.dropInPath()), 0o755)
-	if err == nil {
-		err = writeDropIn(s)
-	}
-	if err != nil && set {
-		err = errors.Join(err, restoreLive(s, b.value, b.coupled))
-	}
-	return err
-}
-
-// Delete writes back the original live value, unless the key is gone, with
-// those of the keys the kernel changes with it, then restores what was at
-// the drop-in's path, or removes the drop-in. Other files are never
-// touched, so the next boot gives the key what they say.
-func (sysctlImpl) Delete(c *resource.Ctx, s *SysctlSpec, _ state.Ownership, d sysctlData) error {
-	orig, ok, err := d.original()
-	if err != nil {
-		return err
-	}
-	if ok {
-		cur, exists, err := readLive(s)
-		if err != nil {
-			return err
-		}
-		if exists && cur != orig {
-			if err := restoreLive(s, orig, d.Coupled); err != nil {
-				return fmt.Errorf("cannot restore %s to %q: %v; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", s.Key, s.shown(orig), err)
-			}
-		}
-	}
-	if d.Backup != "" {
-		err = restoreBackup(d.Backup, s.dropInPath())
-	} else {
-		err = removeFile(s.dropInPath())
-	}
-	if err != nil {
-		return err
-	}
-	return removeBackup(d.OriginalBackup)
+// Delete deletes the drop-in, so the next boot gives the key what other
+// files say, and leaves the live value.
+func (sysctlImpl) Delete(c *resource.Ctx, s *SysctlSpec, _ struct{}) error {
+	return removeFile(s.dropInPath())
 }
 
 // sysctlConfDirs are the directories systemd-sysctl reads drop-ins from,

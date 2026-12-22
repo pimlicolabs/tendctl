@@ -2,17 +2,14 @@ package resources
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func decodeFileReplace(t *testing.T, raw string) (*FileReplaceSpec, error) {
@@ -202,175 +199,6 @@ func TestReplaceAll(t *testing.T) {
 	}
 }
 
-func TestRevert(t *testing.T) {
-	sshd := regexp.MustCompile(`(?m)^#?PermitRootLogin .*$`)
-	const orig = "Port 22\n#PermitRootLogin prohibit-password\nPasswordAuthentication yes\nUsePAM yes\n"
-	const mine = "Port 22\nPermitRootLogin no\nPasswordAuthentication yes\nUsePAM yes\n"
-	if out, _, _ := replaceAll(sshd, "PermitRootLogin no", []byte(orig), false); string(out) != mine {
-		t.Fatalf("mine: %q", out)
-	}
-	for _, tc := range []struct {
-		name, orig, mine, cur, want string
-		skipped                     int
-	}{
-		{"untouched", orig, mine, mine, orig, 0},
-		{"edits around it kept", orig, mine,
-			"Port 2222\nAddressFamily any\nPermitRootLogin no\nMaxAuthTries 3\nPasswordAuthentication yes\nUsePAM yes\nBanner none\n",
-			"Port 2222\nAddressFamily any\n#PermitRootLogin prohibit-password\nMaxAuthTries 3\nPasswordAuthentication yes\nUsePAM yes\nBanner none\n", 0},
-		{"neighbours deleted", orig, mine, "PermitRootLogin no\nUsePAM yes\n", "#PermitRootLogin prohibit-password\nUsePAM yes\n", 0},
-		{"replaced line edited by hand", orig, mine,
-			"Port 22\n# PermitRootLogin no\nPasswordAuthentication yes\nUsePAM yes\n",
-			"Port 22\n# PermitRootLogin no\nPasswordAuthentication yes\nUsePAM yes\n", 1},
-		{"replaced line deleted by hand", orig, mine, "Port 22\nPasswordAuthentication yes\nUsePAM yes\n", "Port 22\nPasswordAuthentication yes\nUsePAM yes\n", 1},
-		{"already put back by hand", orig, mine, orig, orig, 0},
-		{"put back by hand, a line added after it", orig, mine,
-			"Port 22\n#PermitRootLogin prohibit-password\nMaxAuthTries 3\nPasswordAuthentication yes\nUsePAM yes\n",
-			"Port 22\n#PermitRootLogin prohibit-password\nMaxAuthTries 3\nPasswordAuthentication yes\nUsePAM yes\n", 0},
-		{"the original added by hand before tend's line", orig, mine,
-			"Port 22\n#PermitRootLogin prohibit-password\nPermitRootLogin no\nPasswordAuthentication yes\nUsePAM yes\n",
-			"Port 22\n#PermitRootLogin prohibit-password\n#PermitRootLogin prohibit-password\nPasswordAuthentication yes\nUsePAM yes\n", 0},
-		{"deleted line back in place", "a\nold.host x\nb\n", "a\nb\n", "a\nb\nc\n", "a\nold.host x\nb\nc\n", 0},
-		{"deleted line, insertion at its place", "a\nold.host x\nb\n", "a\nb\n", "a\nnew\nb\n", "a\nnew\nold.host x\nb\n", 0},
-		// A deleted line goes back next to a neighbour that is still there;
-		// with both changed or gone it has no place, and is left out.
-		{"deleted line, both neighbours gone", "a\nold.host x\nb\n", "a\nb\n", "", "", 1},
-		{"deleted line, one neighbour deleted", "top=1\n[a]\nx=1\n[b]\ny=2\n", "top=1\n[a]\n[b]\ny=2\n",
-			"top=1\n[b]\ny=2\n", "top=1\nx=1\n[b]\ny=2\n", 0},
-		{"deleted line, one neighbour edited", "top=1\n[a]\nx=1\n[b]\ny=2\n", "top=1\n[a]\n[b]\ny=2\n",
-			"top=1\n[A]\n[b]\ny=2\n", "top=1\n[A]\nx=1\n[b]\ny=2\n", 0},
-		{"deleted line, both neighbours edited", "top=1\n[a]\nx=1\n[b]\ny=2\n", "top=1\n[a]\n[b]\ny=2\n",
-			"top=1\n[A]\n[B]\ny=2\n", "top=1\n[A]\n[B]\ny=2\n", 1},
-		{"deleted line, its section deleted", "[A]\na=1\n[B]\nport=80\ndebug=true\ncolor=1\n[C]\nc=1\n", "[A]\na=1\n[B]\nport=80\ncolor=1\n[C]\nc=1\n",
-			"[A]\na=1\n[C]\nc=1\n", "[A]\na=1\n[C]\nc=1\n", 1},
-		{"line inserted among lines tend wrote", "start\nhost a\nport b\nend\n", "start\nhost:\n  a\nport:\n  b\nend\n",
-			"start\nhost:\n  a\nmine=1\nport:\n  b\nend\n", "start\nhost:\n  a\nmine=1\nport:\n  b\nend\n", 1},
-		{"line inserted among lines tend added", "x\n", "x\nn1\nn2\n", "x\nn1\nmine\nn2\n", "x\nn1\nmine\nn2\n", 1},
-		{"line inserted between two lines tend replaced", "a=1\nb=1\n", "a=2\nb=2\n", "a=2\nmine\nb=2\n", "a=1\nmine\nb=1\n", 0},
-		{"(?s) match", "[a]\nx\ny\n[b]\nz\n", "[a]\n[b]\nz\n", "[a]\n[b]\nz\nw\n", "[a]\nx\ny\n[b]\nz\nw\n", 0},
-		{"one of two adjacent lines changed",
-			"deb http://deb.debian.org/debian trixie main\ndeb-src http://deb.debian.org/debian trixie main\n",
-			"deb http://mirror/debian trixie main\ndeb-src http://mirror/debian trixie main\n",
-			"deb http://mirror/debian trixie main\n# deb-src http://mirror/debian trixie main\n",
-			"deb http://deb.debian.org/debian trixie main\n# deb-src http://mirror/debian trixie main\n", 1},
-		{"one line became two", "a b\n", "a\nb\n", "a\nb\nc\n", "a b\nc\n", 0},
-		{"no final newline", "x=1", "x=2", "x=2", "x=1", 0},
-		// A last line without a line break is the same line once a line
-		// break follows it, as an editor adds one when it saves.
-		{"final line break added by an editor", "a=1\nPermitRootLogin yes", "a=1\nPermitRootLogin no",
-			"a=1\nPermitRootLogin no\n", "a=1\nPermitRootLogin yes\n", 0},
-		{"line appended after a last line without line break", "a=1\nPermitRootLogin yes", "a=1\nPermitRootLogin no",
-			"a=1\nPermitRootLogin no\nBanner none\n", "a=1\nPermitRootLogin yes\nBanner none\n", 0},
-		{"line appended, still without final line break", "a=1\nPermitRootLogin yes", "a=1\nPermitRootLogin no",
-			"a=1\nPermitRootLogin no\nBanner none", "a=1\nPermitRootLogin yes\nBanner none", 0},
-		{"final line break removed by hand", "a=1\nb=1\n", "a=1\nb=2\n", "a=1\nb=2", "a=1\nb=1", 0},
-		{"final line break tend removed", "a\nb\n", "a\nb", "a\nb", "a\nb\n", 0},
-		{"final line break tend removed, added back by hand", "a\nb\n", "a\nb", "a\nb\n", "a\nb\n", 0},
-		{"final line break tend added", "a\nb", "a\nb\n", "a\nb\n", "a\nb", 0},
-		{"last line edited into text that starts with the original", "x\na=1", "x\na=2", "x\na=10", "x\na=10", 1},
-		{"line edited into text that starts with the original", "a=1\nx\n", "a=2\nx\n", "a=10\nx\n", "a=10\nx\n", 1},
-		{"whole file without line break, emptied by tend", "x", "", "", "x", 0},
-		{"file emptied", orig, mine, "", "", 1},
-	} {
-		out, skipped, err := revert([]byte(tc.orig), []byte(tc.mine), []byte(tc.cur))
-		if err != nil || string(out) != tc.want || len(skipped) != tc.skipped {
-			t.Errorf("%s: got %q, %d skipped, %v; want %q, %d", tc.name, out, len(skipped), err, tc.want, tc.skipped)
-		}
-		// Reverting twice equals reverting once.
-		if again, _, _ := revert([]byte(tc.orig), []byte(tc.mine), out); string(again) != string(out) {
-			t.Errorf("%s: again: %q, want %q", tc.name, again, out)
-		}
-	}
-}
-
-// A removal takes time linear in the lines tend replaced: an ad-block
-// hosts file of 100000 lines, every one replaced, with lines edited by hand
-// all through it.
-func TestRevertLinear(t *testing.T) {
-	var b, edited, want strings.Builder
-	for i := range 100000 {
-		fmt.Fprintf(&b, "0.0.0.0 ads%d.example.com\n", i)
-		if i%100 == 0 {
-			fmt.Fprintf(&edited, "# 127.0.0.1 ads%d.example.com\n", i)
-			fmt.Fprintf(&want, "# 127.0.0.1 ads%d.example.com\n", i)
-		} else {
-			fmt.Fprintf(&edited, "127.0.0.1 ads%d.example.com\n", i)
-			fmt.Fprintf(&want, "0.0.0.0 ads%d.example.com\n", i)
-		}
-	}
-	orig := []byte(b.String())
-	re := regexp.MustCompile(`(?m)^0\.0\.0\.0 `)
-	mine, _, err := replaceAll(re, "127.0.0.1 ", orig, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cur := []byte("added\n" + edited.String())
-	start := time.Now()
-	out, left, err := revert(orig, mine, cur)
-	took := time.Since(start)
-	if err != nil || len(left) != 1000 {
-		t.Fatalf("err %v, %d left", err, len(left))
-	}
-	if string(out) != "added\n"+want.String() {
-		t.Fatalf("out: %.200q", out)
-	}
-	// Quadratic, it took minutes; linear, well under a second.
-	if took > 5*time.Second {
-		t.Fatalf("revert of 100000 replaced lines took %v", took)
-	}
-}
-
-// Two resources on one file, each with its own backup, restore the
-// original whichever is removed first.
-func TestRevertTwoResources(t *testing.T) {
-	r1 := regexp.MustCompile(`(?m)^#?PermitRootLogin .*$`)
-	r2 := regexp.MustCompile(`(?m)^PasswordAuthentication .*$`)
-	const f0 = "Port 22\n#PermitRootLogin prohibit-password\nPasswordAuthentication yes\n"
-	f1, _, _ := replaceAll(r1, "PermitRootLogin no", []byte(f0), false)
-	f2, _, _ := replaceAll(r2, "PasswordAuthentication no", f1, false)
-	if string(f2) != "Port 22\nPermitRootLogin no\nPasswordAuthentication no\n" {
-		t.Fatalf("f2: %q", f2)
-	}
-	// r1 first: its backup is f0, it wrote f1.
-	g, _, _ := revert([]byte(f0), f1, f2)
-	if string(g) != "Port 22\n#PermitRootLogin prohibit-password\nPasswordAuthentication no\n" {
-		t.Fatalf("r1 removed: %q", g)
-	}
-	if out, _, _ := revert(f1, f2, g); string(out) != f0 {
-		t.Fatalf("then r2: %q", out)
-	}
-	// r2 first: its backup is f1, it wrote f2.
-	g, _, _ = revert(f1, f2, f2)
-	if out, _, _ := revert([]byte(f0), f1, g); string(out) != f0 {
-		t.Fatalf("r2 then r1: %q", out)
-	}
-}
-
-// A resource that rewrites what another wrote on the same line: removing
-// it first puts the original back; removing the other first finds its text
-// changed, as a hand edit would have changed it, and leaves it. depends_on
-// orders the removals (the type's doc).
-func TestRevertStackedOnOneLine(t *testing.T) {
-	a := regexp.MustCompile(`(?m)PasswordAuthentication yes`)
-	b := regexp.MustCompile(`(?m)^PasswordAuthentication`)
-	const f0 = "Port 22\nPasswordAuthentication yes\nUsePAM yes\n"
-	f1, _, _ := replaceAll(a, "PasswordAuthentication no", []byte(f0), false)
-	f2, _, _ := replaceAll(b, "#PasswordAuthentication", f1, false)
-	if string(f2) != "Port 22\n#PasswordAuthentication no\nUsePAM yes\n" {
-		t.Fatalf("f2: %q", f2)
-	}
-	g, _, _ := revert(f1, f2, f2)
-	if out, left, _ := revert([]byte(f0), f1, g); string(out) != f0 || len(left) != 0 {
-		t.Fatalf("b then a: %q, left %q", out, left)
-	}
-	g, left, _ := revert([]byte(f0), f1, f2)
-	if string(g) != string(f2) || len(left) != 1 || left[0] != (undoLeft{Orig: "PasswordAuthentication yes\n", Mine: "PasswordAuthentication no\n"}) {
-		t.Fatalf("a first: %q, left %q", g, left)
-	}
-	if out, _, _ := revert(f1, f2, g); string(out) != string(f1) {
-		t.Fatalf("a then b: %q", out)
-	}
-}
-
 func TestFileReplaceReadAndPreview(t *testing.T) {
 	c := &resource.Ctx{}
 	dir := t.TempDir()
@@ -422,8 +250,8 @@ func TestFileReplaceReadAndPreview(t *testing.T) {
 	if paths, err := FileReplace.ManagedPaths(c, s); err != nil || !reflect.DeepEqual(paths, []string{path}) {
 		t.Fatalf("managed paths: %v %v", paths, err)
 	}
-	if !FileReplace.DeletesBeforeReplace() || FileReplace.Triggerable() || FileReplace.ClaimsPath {
-		t.Fatal("file_replace deletes before replacing, is not triggerable and claims no path")
+	if FileReplace.DeletesBeforeReplace() || FileReplace.Triggerable() || FileReplace.ClaimsPath {
+		t.Fatal("file_replace does not delete before replacing, is not triggerable and claims no path")
 	}
 
 	// Not converging fails the read, so the plan.
@@ -445,21 +273,20 @@ func TestFileReplaceReadAndPreview(t *testing.T) {
 }
 
 func TestFileReplaceCreateUpdateDelete(t *testing.T) {
-	var logs []string
-	c := &resource.Ctx{BackupDir: filepath.Join(t.TempDir(), "backups"), Log: func(m string) { logs = append(logs, m) }}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "sshd_config")
-	const orig = "Port 22\n#PermitRootLogin prohibit-password\nUsePAM yes\n"
-	if err := os.WriteFile(path, []byte(orig), 0o640); err != nil {
-		t.Fatal(err)
+	c := &resource.Ctx{}
+	path := filepath.Join(t.TempDir(), "sshd_config")
+	write(t, path, "Port 22\n#PermitRootLogin prohibit-password\nUsePAM yes", 0o640)
+	s := mustFileReplace(t, `{"path":"`+path+`","regexp":"^#?PermitRootLogin .*$","replacement":"PermitRootLogin no"}`)
+	if !FileReplace.IsSetting(c, s) {
+		t.Fatal("not a setting")
 	}
-	raw := `{"path":"` + path + `","regexp":"^#?PermitRootLogin .*$","replacement":"PermitRootLogin no"}`
-	s := mustFileReplace(t, raw)
 	content := func(want string) {
 		t.Helper()
-		got, err := os.ReadFile(path)
-		if err != nil || string(got) != want {
-			t.Fatalf("file: %q, %v; want %q", got, err, want)
+		if got := read(t, path); got != want {
+			t.Fatalf("file %q, want %q", got, want)
+		}
+		if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o640 {
+			t.Fatalf("mode %v", fi.Mode())
 		}
 	}
 
@@ -467,235 +294,50 @@ func TestFileReplaceCreateUpdateDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := backupPath(c, "file_replace "+FileReplace.ID(s), path); d.Backup != want {
-		t.Fatalf("backup %q, want %q", d.Backup, want)
-	}
-	if b, err := os.ReadFile(d.Backup); err != nil || string(b) != orig {
-		t.Fatalf("backup holds %q, %v", b, err)
-	}
-	if fi, _ := os.Stat(d.Backup); fi.Mode().Perm() != 0o600 {
-		t.Fatalf("backup mode %v", fi.Mode())
-	}
-	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o640 {
-		t.Fatalf("file mode %v", fi.Mode())
-	}
-	content("Port 22\nPermitRootLogin no\nUsePAM yes\n")
+	content("Port 22\nPermitRootLogin no\nUsePAM yes")
 
-	// What comes back is replaced again; the undo data stays.
-	if err := os.WriteFile(path, []byte("Port 22\nPermitRootLogin no\nUsePAM yes\nPermitRootLogin yes\n"), 0o640); err != nil {
-		t.Fatal(err)
-	}
+	// What comes back is replaced again.
+	write(t, path, "Port 22\nPermitRootLogin no\nPermitRootLogin yes\n", 0o640)
 	if err := (fileReplaceImpl{}).Update(c, s, fileReplaceObserved{Pending: 1}, d); err != nil {
 		t.Fatal(err)
 	}
-	content("Port 22\nPermitRootLogin no\nUsePAM yes\nPermitRootLogin no\n")
+	content("Port 22\nPermitRootLogin no\nPermitRootLogin no\n")
 
-	// Removal puts back what Create replaced, not what Update did, and
-	// keeps the rest.
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
+	if err := (fileReplaceImpl{}).Delete(c, s, d); err != nil {
 		t.Fatal(err)
 	}
-	content("Port 22\n#PermitRootLogin prohibit-password\nUsePAM yes\nPermitRootLogin no\n")
-	if _, err := os.Stat(d.Backup); !os.IsNotExist(err) {
-		t.Fatalf("backup left: %v", err)
-	}
-	// Again: the backup is gone, nothing happens.
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	content("Port 22\n#PermitRootLogin prohibit-password\nUsePAM yes\nPermitRootLogin no\n")
+	content("Port 22\nPermitRootLogin no\nPermitRootLogin no\n")
 
-	// Nothing to change: nothing written, no backup.
-	if err := os.WriteFile(path, []byte("PermitRootLogin no\n"), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	d, err = fileReplaceImpl{}.Create(c, s, &fileReplaceObserved{})
-	if err != nil || d.Backup != "" {
-		t.Fatalf("no change: %+v, %v", d, err)
-	}
-	if entries, _ := os.ReadDir(c.BackupDir); len(entries) != 0 {
-		t.Fatalf("backups: %v", entries)
-	}
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	content("PermitRootLogin no\n")
-
-	// A replaced line edited by hand stays, and the removal says so.
-	if err := os.WriteFile(path, []byte(orig), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	if d, err = (fileReplaceImpl{}).Create(c, s, &fileReplaceObserved{Pending: 1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("Port 22\n# PermitRootLogin no\nUsePAM yes\n"), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	logs = nil
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Owned, d); err != nil {
-		t.Fatal(err)
-	}
-	content("Port 22\n# PermitRootLogin no\nUsePAM yes\n")
-	if want := path + `: did not put back "#PermitRootLogin prohibit-password": "PermitRootLogin no", which tend wrote there, was changed since`; len(logs) != 1 || logs[0] != want {
-		t.Fatalf("logs: %q, want %q", logs, want)
-	}
-
-	// A last line without a line break, edited into text that starts with
-	// the original: left, and logged as any edited line.
-	if err := os.WriteFile(path, []byte("x\nPermitRootLogin yes"), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	if d, err = (fileReplaceImpl{}).Create(c, s, &fileReplaceObserved{Pending: 1}); err != nil {
-		t.Fatal(err)
-	}
-	content("x\nPermitRootLogin no")
-	if err := os.WriteFile(path, []byte("x\nPermitRootLogin no-more"), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	logs = nil
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Owned, d); err != nil {
-		t.Fatal(err)
-	}
-	content("x\nPermitRootLogin no-more")
-	if want := path + `: did not put back "PermitRootLogin yes": "PermitRootLogin no", which tend wrote there, was changed since`; len(logs) != 1 || logs[0] != want {
-		t.Fatalf("logs: %q, want %q", logs, want)
-	}
-
-	// The file gone: the backup is removed.
-	if err := os.WriteFile(path, []byte(orig), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	if d, err = (fileReplaceImpl{}).Create(c, s, &fileReplaceObserved{Pending: 1}); err != nil {
-		t.Fatal(err)
-	}
 	os.Remove(path)
-	logs = nil
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
-		t.Fatal(err)
+	if err := (fileReplaceImpl{}).Delete(c, s, d); err != nil {
+		t.Fatalf("delete with the file gone: %v", err)
 	}
-	if _, err := os.Stat(d.Backup); !os.IsNotExist(err) || len(logs) != 1 || logs[0] != path+" is gone: nothing to put back" {
-		t.Fatalf("backup: %v, logs %q", err, logs)
-	}
-
-	// A missing file fails Create.
 	if _, err := (fileReplaceImpl{}).Create(c, s, nil); err == nil || err.Error() != path+" does not exist: make the resource that provides it run first (depends_on)" {
 		t.Fatalf("missing file: %v", err)
 	}
 }
 
-// A line tend deleted, whose section was deleted since: removal does not
-// put it into the section before, and says so.
-func TestFileReplaceDeletedLineLeft(t *testing.T) {
-	for _, sensitive := range []bool{false, true} {
-		var logs []string
-		c := &resource.Ctx{BackupDir: t.TempDir(), Log: func(m string) { logs = append(logs, m) }}
-		path := filepath.Join(t.TempDir(), "app.ini")
-		if err := os.WriteFile(path, []byte("[A]\na=1\n[B]\nport=80\ndebug=true\ncolor=1\n[C]\nc=1\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		s := mustFileReplace(t, fmt.Sprintf(`{"path":%q,"regexp":"^debug=true\\n","replacement":"","sensitive":%v}`, path, sensitive))
-		d, err := fileReplaceImpl{}.Create(c, s, &fileReplaceObserved{Pending: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte("[A]\na=1\n[C]\nc=1\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
-			t.Fatal(err)
-		}
-		if got, _ := os.ReadFile(path); string(got) != "[A]\na=1\n[C]\nc=1\n" {
-			t.Errorf("sensitive %v: %q", sensitive, got)
-		}
-		want := path + `: did not put back "debug=true", which tend deleted: the lines around it were changed since`
-		if sensitive {
-			want = path + ": did not put back text tend deleted: the lines around it were changed since"
-		}
-		if len(logs) != 1 || logs[0] != want {
-			t.Errorf("sensitive %v: logs %q, want %q", sensitive, logs, want)
-		}
-	}
-}
-
-func TestFileReplaceSensitiveLogs(t *testing.T) {
-	var logs []string
-	c := &resource.Ctx{BackupDir: t.TempDir(), Log: func(m string) { logs = append(logs, m) }}
-	path := filepath.Join(t.TempDir(), "redis.conf")
-	if err := os.WriteFile(path, []byte("requirepass old\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s := mustFileReplace(t, `{"path":"`+path+`","regexp":"^requirepass .*$","replacement":"requirepass hunter2","sensitive":true}`)
-	d, err := fileReplaceImpl{}.Create(c, s, &fileReplaceObserved{Pending: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("requirepass hunter3\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	if len(logs) != 1 || strings.Contains(logs[0], "hunter") || strings.Contains(logs[0], "old") {
-		t.Fatalf("logs: %q", logs)
-	}
-}
-
 func TestFileReplaceValidate(t *testing.T) {
-	c := &resource.Ctx{BackupDir: filepath.Join(t.TempDir(), "backups")}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "conf")
-	const orig = "a=1\nb=1\n"
-	if err := os.WriteFile(path, []byte(orig), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	content := func(want string) {
-		t.Helper()
-		if got, _ := os.ReadFile(path); string(got) != want {
-			t.Fatalf("file: %q, want %q", got, want)
-		}
-		if entries, _ := os.ReadDir(dir); len(entries) != 1 {
-			t.Fatalf("left in %s: %v", dir, entries)
-		}
-	}
-
-	// A rejected Create writes nothing and keeps no backup.
-	never := mustFileReplace(t, `{"path":"`+path+`","regexp":"^a=1$","replacement":"a=2","validate":"grep -q never %s"}`)
-	if _, err := (fileReplaceImpl{}).Create(c, never, &fileReplaceObserved{Pending: 1}); err == nil || !strings.Contains(err.Error(), "validate "+path) {
+	write(t, path, "a=1\nb=1\n", 0o644)
+	s := mustFileReplace(t, `{"path":"`+path+`","regexp":"^a=1$","replacement":"a=2","validate":"grep -q never %s"}`)
+	if _, err := (fileReplaceImpl{}).Create(&resource.Ctx{}, s, &fileReplaceObserved{Pending: 1}); err == nil || !strings.Contains(err.Error(), "validate "+path) {
 		t.Fatalf("err = %v", err)
 	}
-	content(orig)
-	if entries, _ := os.ReadDir(c.BackupDir); len(entries) != 0 {
-		t.Fatalf("backups: %v", entries)
-	}
-
-	// Validate runs on what removal writes too: a rejection writes nothing
-	// and keeps the backup.
-	s := mustFileReplace(t, `{"path":"`+path+`","regexp":"^a=1$","replacement":"a=2","validate":"grep -q '^a=2$' %s"}`)
-	d, err := fileReplaceImpl{}.Create(c, s, &fileReplaceObserved{Pending: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	content("a=2\nb=1\n")
-	err = fileReplaceImpl{}.Delete(c, s, state.Adopted, d)
-	if err == nil || !strings.HasSuffix(err.Error(), `or set lifecycle { on_remove = "forget" }`) {
-		t.Fatalf("err = %v", err)
-	}
-	content("a=2\nb=1\n")
-	if _, err := os.Stat(d.Backup); err != nil {
-		t.Fatalf("backup: %v", err)
+	if got := read(t, path); got != "a=1\nb=1\n" || len(tempFiles(t, dir)) != 0 {
+		t.Fatalf("file %q, temp files %v", got, tempFiles(t, dir))
 	}
 }
 
 func TestFileReplaceFollowsSymlinks(t *testing.T) {
-	c := &resource.Ctx{BackupDir: t.TempDir()}
+	c := &resource.Ctx{}
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	target, link := filepath.Join(dir, "target"), filepath.Join(dir, "link")
-	if err := os.WriteFile(target, []byte("a=1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	write(t, target, "a=1\n", 0o644)
 	if err := os.Symlink("target", link); err != nil {
 		t.Fatal(err)
 	}
@@ -704,52 +346,13 @@ func TestFileReplaceFollowsSymlinks(t *testing.T) {
 	if paths, err := FileReplace.ManagedPaths(c, s); err != nil || !reflect.DeepEqual(paths, []string{link, target}) {
 		t.Fatalf("managed paths: %q %v", paths, err)
 	}
-	d, err := fileReplaceImpl{}.Create(c, s, &fileReplaceObserved{Pending: 1})
-	if err != nil {
+	if _, err := (fileReplaceImpl{}).Create(c, s, &fileReplaceObserved{Pending: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(target); string(got) != "a=2\n" {
+	if got := read(t, target); got != "a=2\n" {
 		t.Fatalf("target: %q", got)
 	}
 	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
 		t.Fatal("link replaced")
-	}
-	if d.File != target {
-		t.Fatalf("file %q, want %q", d.File, target)
-	}
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := os.ReadFile(target); string(got) != "a=1\n" {
-		t.Fatalf("target: %q", got)
-	}
-	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
-		t.Fatal("link replaced")
-	}
-
-	// The link pointed at another file before removal, as
-	// update-alternatives does: removal puts the text back in the file it
-	// changed, and leaves the other alone.
-	other := filepath.Join(dir, "other")
-	if err := os.WriteFile(other, []byte("a=2\nb=1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if d, err = (fileReplaceImpl{}).Create(c, s, &fileReplaceObserved{Pending: 1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(link); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("other", link); err != nil {
-		t.Fatal(err)
-	}
-	if err := (fileReplaceImpl{}).Delete(c, s, state.Adopted, d); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := os.ReadFile(target); string(got) != "a=1\n" {
-		t.Fatalf("target: %q", got)
-	}
-	if got, _ := os.ReadFile(other); string(got) != "a=2\nb=1\n" {
-		t.Fatalf("other: %q", got)
 	}
 }

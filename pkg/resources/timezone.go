@@ -1,7 +1,6 @@
 package resources
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +12,6 @@ import (
 	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // TimezoneSpec is the host's time zone.
@@ -55,42 +53,11 @@ type timezoneObserved struct {
 	EtcTimezone *string `json:"etc_timezone,omitempty"`
 }
 
-// timezoneData holds what was at both paths when Create ran. Link text and
-// content are bytes, which state keeps as JSON's base64: a JSON string
-// cannot hold every byte, and they come back byte for byte.
-type timezoneData struct {
-	// Link is /etc/localtime's link text as found, when it was a symlink.
-	Link []byte `json:"link,omitempty"`
-	// Backup is where /etc/localtime was moved, when it was a regular file.
-	Backup string `json:"backup,omitempty"`
-	// EtcTimezone is what /etc/timezone was; nil when nothing was there,
-	// and then removal deletes what is there since.
-	EtcTimezone *etcTimezoneEntry `json:"etc_timezone,omitempty"`
-}
-
-// etcTimezoneEntry is what is at /etc/timezone, the path itself: a symlink,
-// with its text, or else a regular file, with its bytes.
-type etcTimezoneEntry struct {
-	Link    []byte `json:"link,omitempty"`
-	Content []byte `json:"content,omitempty"`
-}
-
-// file reports whether e is a regular file, the only /etc/timezone tend
-// observes and writes.
-func (e *etcTimezoneEntry) file() bool { return e != nil && e.Link == nil }
-
-func sameEntry(a, b *etcTimezoneEntry) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return bytes.Equal(a.Link, b.Link) && bytes.Equal(a.Content, b.Content)
-}
-
 type timezoneImpl struct{}
 
 // Timezone manages the host's time zone.
-var Timezone = resource.Define[TimezoneSpec, timezoneObserved, timezoneData]("timezone",
-	`The host's time zone: /etc/localtime, a link to the zone's file in /usr/share/zoneinfo, and /etc/timezone where it is a file, not a link (Debian and Ubuntu; Java reads it). An alias counts as the zone it links to, as tzdata's upgrades on Debian and Ubuntu rewrite it: there "UTC" is "Etc/UTC". Needs tzdata, and tzdata-legacy for old names such as "US/Eastern" on Debian 13 and Ubuntu 24.04 and later. Programs that read the zone once, such as cron, keep the old one: list this resource in their triggers. One per host. Removing it restores both files as they were.`,
+var Timezone = resource.Define[TimezoneSpec, timezoneObserved, struct{}]("timezone",
+	`The host's time zone: /etc/localtime, a link to the zone's file in /usr/share/zoneinfo, and /etc/timezone where it is a file, not a link (Debian and Ubuntu; Java reads it). An alias counts as the zone it links to, as tzdata's upgrades on Debian and Ubuntu rewrite it: there "UTC" is "Etc/UTC". Needs tzdata, and tzdata-legacy for old names such as "US/Eastern" on Debian 13 and Ubuntu 24.04 and later. Programs that read the zone once, such as cron, keep the old one: list this resource in their triggers. One per host. Removing it leaves the zone as it is.`,
 	false, timezoneImpl{})
 
 // The files the zone is read from and written to. Unit tests point them
@@ -100,6 +67,9 @@ var (
 	etcTimezone  = "/etc/timezone"
 	zoneinfoDir  = "/usr/share/zoneinfo"
 )
+
+// Setting: every host has a zone, UTC without /etc/localtime.
+func (timezoneImpl) Setting(*resource.Ctx, *TimezoneSpec) bool { return true }
 
 // ID is the type's name: a host has one zone, and E2 keeps the resource
 // unique. A changed zone is then an update.
@@ -153,32 +123,19 @@ func etcTimezoneLine(content []byte) string {
 	return strings.TrimSpace(line)
 }
 
-// readEtcTimezone reads what is at /etc/timezone, not following a link:
-// nil when nothing is there; anything but a link or a regular file is an
-// error.
+// readEtcTimezone reads /etc/timezone when it is a regular file; exists is
+// false when nothing or a link is there, and anything else is an error.
 //
 // tend writes the whole file, so it manages the path itself, as it does
 // /etc/localtime: it never writes through a link. A link there, dangling
 // or not, is someone's arrangement (a file kept elsewhere, or by mistake
-// one of tzdata's zone files): neither observed, written nor replaced, as
-// tend never creates the file, and put back at removal.
-func readEtcTimezone() (*etcTimezoneEntry, error) {
+// one of tzdata's zone files): neither observed, written nor replaced.
+func readEtcTimezone() (content []byte, exists bool, err error) {
 	fi, err := lstat(etcTimezone)
-	if err != nil || fi == nil {
-		return nil, err
+	if err != nil || fi == nil || fi.Mode()&os.ModeSymlink != 0 {
+		return nil, false, err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(etcTimezone)
-		if err != nil {
-			return nil, err
-		}
-		return &etcTimezoneEntry{Link: []byte(target)}, nil
-	}
-	content, exists, err := readText(etcTimezone)
-	if err != nil || !exists {
-		return nil, err
-	}
-	return &etcTimezoneEntry{Content: content}, nil
+	return readText(etcTimezone)
 }
 
 // readTimezone reads both files, not timedated, which caches the zone.
@@ -191,12 +148,12 @@ func readTimezone() (timezoneObserved, bool, error) {
 	if fi.Mode()&os.ModeSymlink != 0 {
 		o.Zone, _ = zoneOf(etcLocaltime)
 	}
-	e, err := readEtcTimezone()
+	content, exists, err := readEtcTimezone()
 	if err != nil {
 		return o, false, err
 	}
-	if e.file() {
-		zone := resolveZone(etcTimezoneLine(e.Content))
+	if exists {
+		zone := resolveZone(etcTimezoneLine(content))
 		o.EtcTimezone = &zone
 	}
 	return o, true, nil
@@ -214,11 +171,11 @@ func (timezoneImpl) Read(c *resource.Ctx, s *TimezoneSpec) (timezoneObserved, bo
 func desiredTimezone(s *TimezoneSpec) (timezoneObserved, error) {
 	zone := resolveZone(s.Zone)
 	o := timezoneObserved{Zone: zone}
-	e, err := readEtcTimezone()
+	_, exists, err := readEtcTimezone()
 	if err != nil {
 		return o, err
 	}
-	if e.file() {
+	if exists {
 		o.EtcTimezone = &zone
 	}
 	return o, nil
@@ -226,13 +183,6 @@ func desiredTimezone(s *TimezoneSpec) (timezoneObserved, error) {
 
 func (timezoneImpl) Desired(c *resource.Ctx, s *TimezoneSpec) (timezoneObserved, error) {
 	return desiredTimezone(s)
-}
-
-func sameTimezone(a, b timezoneObserved) bool {
-	if a.Zone != b.Zone || (a.EtcTimezone == nil) != (b.EtcTimezone == nil) {
-		return false
-	}
-	return a.EtcTimezone == nil || *a.EtcTimezone == *b.EtcTimezone
 }
 
 // checkZoneFile requires the zone's file to be installed: a regular file
@@ -261,33 +211,37 @@ func checkZoneFile(zone string) error {
 	return nil
 }
 
-// writeZone points /etc/localtime at the zone's file and writes the zone
+// setZone points /etc/localtime at the zone's file and writes the zone
 // into /etc/timezone where it is a regular file (Desired), each only where
 // it differs from cur.
 // The link is absolute, as tzdata writes it, so its upgrades leave it be.
-func writeZone(s *TimezoneSpec, cur timezoneObserved) (wrote bool, err error) {
+func setZone(c *resource.Ctx, s *TimezoneSpec, cur timezoneObserved) error {
 	want, err := desiredTimezone(s)
 	if err != nil {
-		return false, err
+		return err
+	}
+	relink := cur.Zone != want.Zone
+	rewrite := want.EtcTimezone != nil && (cur.EtcTimezone == nil || *cur.EtcTimezone != want.Zone)
+	if !relink && !rewrite {
+		return nil
 	}
 	if err := checkZoneFile(want.Zone); err != nil {
-		return false, err
+		return err
 	}
-	if cur.Zone != want.Zone {
+	if relink {
 		if err := link(etcLocaltime, zoneinfoDir+"/"+want.Zone); err != nil {
-			return false, err
+			return err
 		}
-		wrote = true
 	}
-	if want.EtcTimezone != nil && (cur.EtcTimezone == nil || *cur.EtcTimezone != want.Zone) {
+	if rewrite {
 		if _, err := editFile(etcTimezone, nil, "", func([]byte) ([]byte, error) {
 			return []byte(want.Zone + "\n"), nil
 		}); err != nil {
-			return wrote, err
+			return err
 		}
-		wrote = true
 	}
-	return wrote, nil
+	stopTimedated(c)
+	return nil
 }
 
 // stopTimedated stops a running systemd-timedated, which caches the zone,
@@ -299,8 +253,7 @@ func writeZone(s *TimezoneSpec, cur timezoneObserved) (wrote bool, err error) {
 // It runs after the files are written, and a failed stop is logged, not
 // returned: the files are the zone, which glibc and PID 1 already see, and
 // timedated exits by itself 30 s after its last request. Failing would
-// leave a Create's changes unrecorded and an Update's or a Delete's
-// recorded as before, while the host has them.
+// leave the change unrecorded, while the host has it.
 func stopTimedated(c *resource.Ctx) {
 	if !systemdBooted() {
 		return
@@ -310,158 +263,17 @@ func stopTimedated(c *resource.Ctx) {
 	}
 }
 
-// Create records both files as found, whatever is written, so removal puts
-// them back. A regular /etc/localtime, a copied zone file, is moved to the
-// backups.
-func (timezoneImpl) Create(c *resource.Ctx, s *TimezoneSpec, existing *timezoneObserved) (timezoneData, error) {
-	var d timezoneData
-	var err error
-	if d.EtcTimezone, err = readEtcTimezone(); err != nil {
-		return d, err
-	}
+func (timezoneImpl) Create(c *resource.Ctx, s *TimezoneSpec, existing *timezoneObserved) (struct{}, error) {
 	var cur timezoneObserved
-	regular := false
 	if existing != nil {
 		cur = *existing
-		fi, err := lstat(etcLocaltime)
-		switch {
-		case err != nil:
-			return timezoneData{}, err
-		case fi == nil:
-		case fi.Mode()&os.ModeSymlink != 0:
-			target, err := os.Readlink(etcLocaltime)
-			if err != nil {
-				return timezoneData{}, err
-			}
-			d.Link = []byte(target)
-		case fi.Mode().IsRegular():
-			regular = true
-		case fi.IsDir():
-			return timezoneData{}, fmt.Errorf("%s is a directory; tend replaces only a link or a file", etcLocaltime)
-		default:
-			return timezoneData{}, fmt.Errorf("%s is a %s; tend replaces only a link or a file", etcLocaltime, fileKind(fi.Mode()))
-		}
 	}
-	want, err := desiredTimezone(s)
-	if err != nil {
-		return timezoneData{}, err
-	}
-	if existing != nil && sameTimezone(*existing, want) {
-		return d, nil
-	}
-	if err := checkZoneFile(want.Zone); err != nil {
-		return timezoneData{}, err
-	}
-	if regular {
-		if d.Backup, err = moveToBackup(c, etcLocaltime, etcLocaltime); err != nil {
-			return timezoneData{}, err
-		}
-	}
-	// A failed Create leaves nothing: what it changed goes back.
-	undo := func(err error) (timezoneData, error) {
-		if _, rerr := restoreTimezone(d); rerr != nil {
-			return timezoneData{}, fmt.Errorf("%w; and %w", err, rerr)
-		}
-		return timezoneData{}, err
-	}
-	if _, err := writeZone(s, cur); err != nil {
-		return undo(err)
-	}
-	// The moved file left nothing at the path for link to take a label
-	// from: the new link gets the file's.
-	if d.Backup != "" {
-		if err := copyLinkLabel(d.Backup, etcLocaltime); err != nil {
-			return undo(err)
-		}
-	}
-	stopTimedated(c)
-	return d, nil
+	return struct{}{}, setZone(c, s, cur)
 }
 
-func (timezoneImpl) Update(c *resource.Ctx, s *TimezoneSpec, cur timezoneObserved, _ timezoneData) error {
-	wrote, err := writeZone(s, cur)
-	if err != nil || !wrote {
-		return err
-	}
-	stopTimedated(c)
-	return nil
+func (timezoneImpl) Update(c *resource.Ctx, s *TimezoneSpec, cur timezoneObserved, _ struct{}) error {
+	return setZone(c, s, cur)
 }
 
-// Delete puts both files back as Create found them, from the undo data
-// alone, whoever brought the zone into the config: a create planned
-// without /etc/localtime can find the link a tzdata installed earlier in
-// the same apply made, and keeps it.
-func (timezoneImpl) Delete(c *resource.Ctx, s *TimezoneSpec, own state.Ownership, d timezoneData) error {
-	changed, err := restoreTimezone(d)
-	if err != nil || !changed {
-		return err
-	}
-	stopTimedated(c)
-	return nil
-}
-
-// restoreTimezone puts back both paths as Create found them, each only
-// where it differs now: /etc/localtime's link text, moved file, or
-// nothing; /etc/timezone's link text, file content, or nothing. An
-// /etc/timezone file made after Create, by a person or by tzdata's
-// maintainer scripts, had tend's zone written into it, as Desired manages
-// any regular file there: it is removed, so it does not name tend's zone
-// beside the link put back. Neither path is followed: what a link there
-// points to was never written. Running it again changes nothing.
-func restoreTimezone(d timezoneData) (changed bool, err error) {
-	switch {
-	case d.Link != nil:
-		if cur, err := os.Readlink(etcLocaltime); err != nil || cur != string(d.Link) {
-			if err := link(etcLocaltime, string(d.Link)); err != nil {
-				return changed, err
-			}
-			changed = true
-		}
-	case d.Backup != "":
-		// A backup that is gone was moved back by an earlier run.
-		if fi, err := lstat(d.Backup); err != nil {
-			return changed, err
-		} else if fi != nil {
-			if err := restoreBackup(d.Backup, etcLocaltime); err != nil {
-				return changed, err
-			}
-			changed = true
-		}
-	default:
-		if fi, err := lstat(etcLocaltime); err != nil {
-			return changed, err
-		} else if fi != nil {
-			if err := removeFile(etcLocaltime); err != nil {
-				return changed, err
-			}
-			changed = true
-		}
-	}
-	cur, err := readEtcTimezone()
-	was := d.EtcTimezone
-	switch {
-	case err != nil:
-		return changed, err
-	case sameEntry(cur, was):
-		return changed, nil
-	case was == nil:
-		err = removeFile(etcTimezone)
-	case !was.file():
-		err = link(etcTimezone, string(was.Link))
-	case cur.file():
-		_, err = editFile(etcTimezone, nil, "", func([]byte) ([]byte, error) { return was.Content, nil })
-	default:
-		// Removed or replaced by a link since: written back in its place
-		// with its directory's owner and group (root's on /etc) and mode
-		// 0644, as tzdata makes it.
-		var m idMeta
-		if m, err = dirMeta(etcTimezone); err != nil {
-			return changed, err
-		}
-		err = writeFile(etcTimezone, was.Content, meta{Mode: "0644", Owner: userName(uint32(m.UID)), Group: groupName(uint32(m.GID))}, nil, "")
-	}
-	if err != nil {
-		return changed, err
-	}
-	return true, nil
-}
+// Delete leaves the zone: a host always has one.
+func (timezoneImpl) Delete(*resource.Ctx, *TimezoneSpec, struct{}) error { return nil }

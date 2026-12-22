@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // SELinuxBooleanSpec is an SELinux boolean's value.
@@ -41,13 +40,6 @@ type selinuxBooleanObserved struct {
 	Persistent bool `json:"persistent"`
 }
 
-type selinuxBooleanData struct {
-	// Original is the boolean's live and persistent values before tend set
-	// it; nil once tend own has cleared it, when removal leaves the values
-	// as they are.
-	Original *selinuxBooleanObserved `json:"original,omitempty"`
-}
-
 type selinuxBooleanImpl struct{}
 
 // selinuxPolicies is where each SELinux policy keeps its files, such as
@@ -56,11 +48,14 @@ type selinuxBooleanImpl struct{}
 var selinuxPolicies = "/etc/selinux"
 
 // SELinuxBoolean sets an SELinux boolean, now and at boot.
-var SELinuxBoolean = resource.Define[SELinuxBooleanSpec, selinuxBooleanObserved, selinuxBooleanData]("selinux_boolean",
-	"An SELinux boolean, on or off now and at boot (setsebool -P). Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first; a boolean that a package's policy module defines needs that package in depends_on. Removing it sets the boolean back to the values it had before, now and at boot.",
+var SELinuxBoolean = resource.Define[SELinuxBooleanSpec, selinuxBooleanObserved, struct{}]("selinux_boolean",
+	"An SELinux boolean, on or off now and at boot (setsebool -P). Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first; a boolean that a package's policy module defines needs that package in depends_on. Removing it leaves the boolean's values as they are.",
 	false, selinuxBooleanImpl{})
 
 func (selinuxBooleanImpl) ID(s *SELinuxBooleanSpec) string { return s.Name }
+
+// Setting: the policy defines the boolean, and it always has a value.
+func (selinuxBooleanImpl) Setting(*resource.Ctx, *SELinuxBooleanSpec) bool { return true }
 
 // Read observes the boolean through semanage, the one tool that gives the
 // value it gets at boot without a local customization. It is absent while
@@ -93,22 +88,22 @@ func (selinuxBooleanImpl) Desired(c *resource.Ctx, s *SELinuxBooleanSpec) (selin
 	return s.desired(), nil
 }
 
-func (selinuxBooleanImpl) Create(c *resource.Ctx, s *SELinuxBooleanSpec, existing *selinuxBooleanObserved) (selinuxBooleanData, error) {
+func (selinuxBooleanImpl) Create(c *resource.Ctx, s *SELinuxBooleanSpec, existing *selinuxBooleanObserved) (struct{}, error) {
+	var none struct{}
 	if existing == nil {
 		if _, err := exec.LookPath("semanage"); err != nil {
-			return selinuxBooleanData{}, errSemanageMissing
+			return none, errSemanageMissing
 		}
-		return selinuxBooleanData{}, fmt.Errorf("SELinux boolean %q is not defined: install the package or policy module that defines it first, and list it in depends_on", s.Name)
+		return none, fmt.Errorf("SELinux boolean %q is not defined: install the package or policy module that defines it first, and list it in depends_on", s.Name)
 	}
-	// At most one command changes the host, so a failure leaves nothing.
-	return selinuxBooleanData{Original: existing}, setBoolean(c, s.Name, *existing, s.desired())
+	return none, setBoolean(c, s.Name, *existing, s.desired())
 }
 
 // Update converges the boolean. setsebool -P sets the live value too, so
 // when only the stored value differs, the kernel's live value is set back
 // afterwards: cur shows the desired live value also where ignore_changes
 // lists value and a hand change made the kernel's differ, which stays.
-func (selinuxBooleanImpl) Update(c *resource.Ctx, s *SELinuxBooleanSpec, cur selinuxBooleanObserved, _ selinuxBooleanData) error {
+func (selinuxBooleanImpl) Update(c *resource.Ctx, s *SELinuxBooleanSpec, cur selinuxBooleanObserved, _ struct{}) error {
 	want := s.desired()
 	if cur.Value == want.Value && cur.Persistent != want.Persistent {
 		live, ok, err := liveBoolean(s.Name)
@@ -122,52 +117,8 @@ func (selinuxBooleanImpl) Update(c *resource.Ctx, s *SELinuxBooleanSpec, cur sel
 	return setBoolean(c, s.Name, cur, want)
 }
 
-// Delete sets the boolean back to its original values, whether tend
-// adopted it or a module in the same apply defined it. After tend own
-// there are none, and the boolean keeps its values. A boolean no module
-// defines any more has nothing to restore: libsemanage dropped its
-// customization with the module.
-//
-// setsebool alone restores it. semanage's list only spares a policy
-// rebuild when the stored value is already right: without semanage,
-// setsebool -P sets the stored value whatever it is. With SELinux
-// disabled there is no live value: the stored one is set, offline, and the
-// boolean gets it when SELinux runs again.
-func (selinuxBooleanImpl) Delete(c *resource.Ctx, s *SELinuxBooleanSpec, _ state.Ownership, d selinuxBooleanData) error {
-	if d.Original == nil {
-		return nil
-	}
-	running, err := selinuxRunning()
-	if err != nil {
-		return err
-	}
-	want := *d.Original
-	var cur selinuxBooleanObserved
-	out, err := semanage(c, "boolean", "--list", "--noheading")
-	switch {
-	case err == nil:
-		var ok bool
-		if cur, ok = parseSemanageBooleans(out)[s.Name]; !ok {
-			return nil
-		}
-	case errors.Is(err, errSemanageMissing):
-		// The kernel tells whether a module still defines it. The stored
-		// value is unknown: taken as differing, so setsebool -P sets it.
-		if running {
-			if _, ok, err := liveBoolean(s.Name); err != nil || !ok {
-				return err
-			}
-		}
-		cur.Persistent = !want.Persistent
-	default:
-		return err
-	}
-	if !running {
-		// No live value to set: the stored one is what the boolean gets.
-		cur.Value, want.Value = cur.Persistent, want.Persistent
-	}
-	return setBoolean(c, s.Name, cur, want)
-}
+// Delete leaves the boolean's values.
+func (selinuxBooleanImpl) Delete(*resource.Ctx, *SELinuxBooleanSpec, struct{}) error { return nil }
 
 // desired is the boolean set to value, now and at boot.
 func (s *SELinuxBooleanSpec) desired() selinuxBooleanObserved {

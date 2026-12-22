@@ -12,7 +12,6 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // hostsPath is the file glibc and systemd-resolved look host names up in.
@@ -95,45 +94,35 @@ type hostsEntryObserved struct {
 }
 
 type hostsEntryData struct {
-	// Original: every line of /etc/hosts that held a name when tend took the
-	// entry on, with its index before tend's edit and the text of the line
-	// before it. Empty when tend added the line.
-	Original []origLine `json:"original,omitempty"`
-	// TemplateOriginal: the same for cloud-init's template, recorded
-	// whenever the template exists, rendered from or not: removal restores
-	// it after an update that edited it once cloud-init began rendering.
-	TemplateOriginal []origLine `json:"template_original,omitempty"`
-	// TemplateManaged: cloud-init rendered /etc/hosts from the template
-	// when tend took the entry on, so Create edited the template too.
+	// TemplateManaged: cloud-init rendered /etc/hosts from its template
+	// when tend created the entry, so the template holds it too.
 	TemplateManaged bool `json:"template_managed,omitempty"`
-	// CreatedFile: tend created /etc/hosts.
-	CreatedFile bool `json:"created_file,omitempty"`
 }
 
 type hostsEntryImpl struct{}
 
 // HostsEntry manages an entry in /etc/hosts.
 var HostsEntry = resource.Define[HostsEntrySpec, hostsEntryObserved, hostsEntryData](hostsEntryType,
-	"An entry in /etc/hosts: an address and its names, the first being the canonical name. After an apply the names are on this one line and on no other line of the address's IP version, IPv4-mapped lines counting as IPv4: a line holding none but these names is replaced in place, other lines lose just these names, and the line is added at the end when no line held them. Other lines and names are left alone, so entries can share an address. Where cloud-init rewrites /etc/hosts from its template at every boot (manage_etc_hosts: true, as on DigitalOcean), the template is edited too. Plans show it and state keeps it: keep secrets out. Removing it deletes the line and puts back what it replaced, less the names other entries keep.",
+	"An entry in /etc/hosts: an address and its names, the first being the canonical name. After an apply the names are on this one line and on no other line of the address's IP version, IPv4-mapped lines counting as IPv4: a line holding none but these names is replaced in place, other lines lose just these names, and the line is added at the end when no line held them. Other lines and names are left alone, so entries can share an address. Where cloud-init rewrites /etc/hosts from its template at every boot (manage_etc_hosts: true, as on DigitalOcean), the template is edited too. Plans show it and state keeps it: keep secrets out. Removing it deletes the line, in the template too; a file tend created goes when it is left empty.",
 	false, hostsEntryImpl{})
 
 const hostsEntryType = "hosts_entry"
 
-func (hostsEntryImpl) ID(s *HostsEntrySpec) string {
-	names := make([]string, len(s.Names))
-	for i, n := range s.Names {
-		names[i] = lowerASCII(n)
-	}
-	slices.Sort(names)
-	return strings.Join(names, ",") + versionSuffix(ipv6(s.addr))
-}
+func (hostsEntryImpl) ID(s *HostsEntrySpec) string { return entryID(s.Names, ipv6(s.addr)) }
 
-// versionSuffix ends the ID of an entry of an IP version.
-func versionSuffix(v6 bool) string {
-	if v6 {
-		return " (IPv6)"
+// entryID is the ID of the entry for names, in any order and case, and an IP
+// version.
+func entryID(names []string, v6 bool) string {
+	lower := make([]string, len(names))
+	for i, n := range names {
+		lower[i] = lowerASCII(n)
 	}
-	return " (IPv4)"
+	slices.Sort(lower)
+	version := " (IPv4)"
+	if v6 {
+		version = " (IPv6)"
+	}
+	return strings.Join(slices.Compact(lower), ",") + version
 }
 
 func (hostsEntryImpl) Read(c *resource.Ctx, s *HostsEntrySpec) (hostsEntryObserved, bool, error) {
@@ -198,193 +187,85 @@ func namesPreview(c *resource.Ctx, path string, r nameRule) (resource.Preview, e
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	converged, _ := convergeNames(current, r)
-	return textPreview(path, current, converged, hidden(c, path)), nil
+	return textPreview(path, current, convergeNames(current, r), hidden(c, path)), nil
 }
 
-// Create edits /etc/hosts, then the template when cloud-init renders from
-// it. Whenever the template exists, what an edit of it would replace is
-// recorded, so that removal can restore it after an update edits it.
 func (hostsEntryImpl) Create(c *resource.Ctx, s *HostsEntrySpec, _ *hostsEntryObserved) (hostsEntryData, error) {
-	var d hostsEntryData
-	r := s.rule()
-	template, managed, err := hostsTemplateManaged()
-	if err != nil {
-		return d, err
-	}
-	created, err := editFile(hostsPath, &idMeta{UID: 0, GID: 0, Mode: 0o644}, "", func(old []byte) ([]byte, error) {
-		out, orig := convergeNames(old, r)
-		d.Original = orig
-		return out, nil
-	})
-	if err != nil {
-		return hostsEntryData{}, err
-	}
-	d.CreatedFile, d.TemplateManaged = created, managed
-	if managed {
-		_, err = editFile(template, nil, "", func(old []byte) ([]byte, error) {
-			out, orig := convergeNames(old, r)
-			d.TemplateOriginal = orig
-			return out, nil
-		})
-	} else if template != "" {
-		var content []byte
-		if content, _, err = readText(template); err == nil {
-			_, d.TemplateOriginal = convergeNames(content, r)
-		}
-	}
-	if err != nil {
-		// A failed Create leaves nothing.
-		if uerr := restoreHosts(r, d.Original, created, nil); uerr != nil {
-			err = errors.Join(err, fmt.Errorf("put %s back: %w", hostsPath, uerr))
-		}
-		return hostsEntryData{}, err
-	}
-	return d, nil
+	managed, err := editHosts(s, hostsEntryObserved{})
+	return hostsEntryData{TemplateManaged: managed}, err
 }
 
-// Update converges the files whose lines differ. The undo data stays as
-// Create recorded it: names found on other lines now, added by hand, are
-// drift, taken off and not put back.
 func (hostsEntryImpl) Update(c *resource.Ctx, s *HostsEntrySpec, current hostsEntryObserved, _ hostsEntryData) error {
-	r := s.rule()
-	want := []string{r.Want}
-	converge := func(old []byte) ([]byte, error) {
-		out, _ := convergeNames(old, r)
-		return out, nil
-	}
-	if !slices.Equal(current.Lines, want) {
-		if _, err := editFile(hostsPath, nil, "", converge); err != nil {
-			return err
-		}
-	}
-	template, managed, err := hostsTemplateManaged()
-	if err != nil || !managed || slices.Equal(current.TemplateLines, want) {
-		return err
-	}
-	_, err = editFile(template, nil, "", converge)
+	_, err := editHosts(s, current)
 	return err
 }
 
-// Delete puts back what Create replaced, from the undo data alone: the
-// entry is part of files others own, and after a delete-first replace the
-// ownership can be wrong. The names that entries staying in the config
-// keep on their own lines are not put back (keepOff). The template is the
-// entry's only where tend edits or observes it: it is restored when Create
-// edited it, or when cloud-init renders from it now, as an update may have
-// edited it since cloud-init began. Otherwise it is left alone: tend never
-// wrote it, and no plan showed it, whatever it holds, such as a line for
-// one of the names added by hand or by installing cloud-init.
-func (hostsEntryImpl) Delete(c *resource.Ctx, s *HostsEntrySpec, _ state.Ownership, d hostsEntryData) error {
+// editHosts converges the files whose lines in current are not the entry's
+// alone, and reports whether cloud-init renders /etc/hosts from its
+// template. The template comes first: Read finds the entry by /etc/hosts, so
+// a Create that fails halfway leaves nothing for the next one to adopt.
+func editHosts(s *HostsEntrySpec, current hostsEntryObserved) (managed bool, err error) {
 	r := s.rule()
-	others := declaredEntries(c, r.IPv6)
-	// /etc/hosts goes when tend created it and nothing is left in it,
-	// unless a resource that stays keeps it, such as the one replacing
-	// this one.
-	drop := false
-	if !slices.ContainsFunc(followLinks(hostsPath), func(p string) bool { return staying(c, p) }) {
-		var err error
-		if drop, err = madeByTend(hostsPath, d.CreatedFile); err != nil {
-			return err
+	want := []string{r.Want}
+	converge := func(old []byte) ([]byte, error) { return convergeNames(old, r), nil }
+	template, managed, err := hostsTemplateManaged()
+	if err != nil {
+		return false, err
+	}
+	if managed && !slices.Equal(current.TemplateLines, want) {
+		if _, err := editFile(template, nil, "", converge); err != nil {
+			return false, err
 		}
 	}
-	if err := restoreHosts(r, d.Original, drop, others); err != nil {
+	if !slices.Equal(current.Lines, want) {
+		if _, err := editFile(hostsPath, &idMeta{UID: 0, GID: 0, Mode: 0o644}, "", converge); err != nil {
+			return false, err
+		}
+	}
+	return managed, nil
+}
+
+// Delete takes the entry off /etc/hosts, and off the template where tend
+// edits or observes it: when cloud-init renders from it now, or did when
+// tend created the entry. Otherwise the template is left alone: tend never
+// wrote it, and no plan showed it, whatever it holds, such as a line for one
+// of the names added by hand or by installing cloud-init.
+func (hostsEntryImpl) Delete(c *resource.Ctx, s *HostsEntrySpec, d hostsEntryData) error {
+	drop, err := dropEmptied(c, hostsPath)
+	if err != nil {
 		return err
+	}
+	emptied, err := deleteNames(c, hostsPath, s.rule(), drop)
+	if err != nil {
+		return err
+	}
+	if emptied {
+		if err := removeFile(hostsPath); err != nil {
+			return err
+		}
 	}
 	template, managed, err := hostsTemplateManaged()
 	if err != nil || template == "" || !managed && !d.TemplateManaged {
 		return err
 	}
-	if _, err := os.Stat(template); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	_, err = editFile(template, nil, "", func(old []byte) ([]byte, error) {
-		return restoreNames(old, r, keepOff(old, d.TemplateOriginal, r.IPv6, others)), nil
-	})
+	_, err = deleteNames(c, template, s.rule(), false)
 	return err
 }
 
-// restoreHosts puts back the lines of /etc/hosts that original holds, less
-// the names the entries in others keep (keepOff), and removes the file
-// instead when drop is set and nothing is left in it. Nothing at the path:
-// nothing to do.
-func restoreHosts(r nameRule, original []origLine, drop bool, others [][]string) error {
-	if _, err := os.Stat(hostsPath); errors.Is(err, fs.ErrNotExist) {
-		return nil
+// deleteNames takes r's names off the file at path, if it is there. With
+// drop, a file this leaves empty is not written: emptied says to delete it.
+func deleteNames(c *resource.Ctx, path string, r nameRule, drop bool) (emptied bool, err error) {
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return false, nil
 	}
-	emptied := false
-	if _, err := editFile(hostsPath, nil, "", func(old []byte) ([]byte, error) {
-		out := restoreNames(old, r, keepOff(old, original, r.IPv6, others))
-		// Deleted rather than written.
-		if drop && len(out) == 0 {
-			emptied = true
+	_, err = editFile(path, nil, "", func(old []byte) ([]byte, error) {
+		out := removeNames(old, r, c.Declared)
+		if emptied = drop && len(out) == 0; emptied {
 			return old, nil
 		}
 		return out, nil
-	}); err != nil {
-		return err
-	}
-	if emptied {
-		return removeFile(hostsPath)
-	}
-	return nil
-}
-
-// declaredEntries are the names of every hosts_entry in the config of an
-// IP version, as its ID holds them: lowercased and sorted.
-func declaredEntries(c *resource.Ctx, v6 bool) [][]string {
-	var entries [][]string
-	for key := range c.Declared {
-		if id, ok := strings.CutPrefix(key, hostsEntryType+" "); ok {
-			if names, ok := strings.CutSuffix(id, versionSuffix(v6)); ok {
-				entries = append(entries, strings.Split(names, ","))
-			}
-		}
-	}
-	return entries
-}
-
-// keepOff takes off the originals the names that entries staying in the
-// config keep in content: those whose own line is there, an address line
-// of the version holding exactly their names, ASCII case ignored. An entry
-// keeps its names on that line alone, so a removal puts them back on no
-// other, where they would answer first; an original left without a name
-// stays away. An entry whose line is not there yet, created after the
-// removal in the same apply, takes on what the removal puts back instead.
-func keepOff(content []byte, original []origLine, v6 bool, entries [][]string) []origLine {
-	kept := nameRule{IPv6: v6}
-	for _, l := range splitLines(content) {
-		hl, ok := parseHostsLine(lineText(l))
-		if !ok || ipv6(hl.Addr) != v6 {
-			continue
-		}
-		names := make([]string, len(hl.Names))
-		for i, n := range hl.Names {
-			names[i] = lowerASCII(n)
-		}
-		slices.Sort(names)
-		for _, e := range entries {
-			if slices.Equal(names, e) {
-				kept.Names = append(kept.Names, e...)
-			}
-		}
-	}
-	if len(kept.Names) == 0 {
-		return original
-	}
-	var out []origLine
-	for _, o := range original {
-		text := string(o.Text)
-		rest, held, empty := stripNames(lineText(text), kept)
-		switch {
-		case !held:
-			out = append(out, o)
-		case !empty:
-			o.Text = []byte(rest + lineEnding(text))
-			out = append(out, o)
-		}
-	}
-	return out
+	})
+	return emptied, err
 }
 
 // ManagedPaths keeps /etc/hosts and the family's cloud-init template from
@@ -408,8 +289,9 @@ func hostsFiles(family string) []string {
 	return paths
 }
 
-// DeleteBeforeReplace: new names usually share some with the old ones,
-// whose line the new entry must not take as an original.
+// DeleteBeforeReplace: new names usually share some with the old ones.
+// Created first, the new entry would adopt the old one's line, and lose the
+// shared names when that is deleted.
 func (hostsEntryImpl) DeleteBeforeReplace() {}
 
 // hostsTemplateManaged returns the template cloud-init renders /etc/hosts
@@ -573,30 +455,22 @@ func stripNames(text string, r nameRule) (rest string, held, empty bool) {
 	return b.String(), true, left == 0
 }
 
-// convergeNames makes content hold r's entry, and returns every line that
-// held one of its names, as it was, with the text of the line before it. The first line that holds none but r's
-// names becomes r.Want, keeping its line break, or stays as it is when it
-// means r's entry already; every other line holding a name loses its names,
-// and goes when none is left. When no line held only r's names, r.Want is
+// convergeNames makes content hold r's entry. The first line that holds none
+// but r's names becomes r.Want, keeping its line break, or stays as it is
+// when it means r's entry already; every other line holding a name loses its
+// names, and goes when none is left. When no line held only r's names, r.Want is
 // added at the end, after a line break added to a last line without one.
 // Converging twice equals converging once.
-func convergeNames(content []byte, r nameRule) ([]byte, []origLine) {
+func convergeNames(content []byte, r nameRule) []byte {
 	var out []string
-	var orig []origLine
 	kept := false
-	lines := splitLines(content)
-	for i, l := range lines {
+	for _, l := range splitLines(content) {
 		text := lineText(l)
 		rest, held, empty := stripNames(text, r)
 		if !held {
 			out = append(out, l)
 			continue
 		}
-		o := origLine{Index: i, Text: []byte(l)}
-		if i > 0 {
-			o.Prev = []byte(lineText(lines[i-1]))
-		}
-		orig = append(orig, o)
 		switch {
 		case empty && !kept:
 			kept = true
@@ -614,66 +488,30 @@ func convergeNames(content []byte, r nameRule) ([]byte, []origLine) {
 		}
 		out = append(out, r.Want+"\n")
 	}
-	return []byte(strings.Join(out, "")), orig
+	return []byte(strings.Join(out, ""))
 }
 
-// restoreNames puts back the lines convergeNames returned. Every line of
-// r's version loses r's names first, and goes when none is left: tend's
-// line, and the names others added since. Then each original, in order,
-// comes back. One with other names too replaces the line that holds its
-// other names alone, the one nearest where it is expected. Any other, or
-// one whose line is gone, is inserted after the line with its Prev text
-// nearest where that is expected, or at its index when no line has that
-// text, clamped to the file. Where it is expected is its index, moved by as
-// much as the last original placed moved: lines others added or deleted
-// above shift them all. An original without a line break that lands before
-// another line gets one, and so does a last line before a line is inserted
-// after it. Every other byte stays.
-//
-// With the rest of the file unchanged, restoring after converging gives
-// the content back, a line break added after a last line aside, wherever
-// tend's line went: deleted by hand and added again at the end, it is no
-// anchor. Restoring twice equals restoring once: both start from the same
-// stripped lines.
-func restoreNames(content []byte, r nameRule, original []origLine) []byte {
-	var lines []string
+// removeNames is content without r's names: a line of r's version loses
+// them, and goes when none is left. A line that is another declared entry's,
+// one of its version with exactly its names, stays: entries that share a
+// name take it off each other, until one of them leaves the config.
+func removeNames(content []byte, r nameRule, declared map[string]any) []byte {
+	var out []string
 	for _, l := range splitLines(content) {
-		rest, held, empty := stripNames(lineText(l), r)
-		switch {
-		case !held:
-			lines = append(lines, l)
-		case !empty:
-			lines = append(lines, rest+lineEnding(l))
-		}
-	}
-	shift := 0
-	for _, o := range original {
-		text := string(o.Text)
-		at := o.Index + shift
-		if rest, _, empty := stripNames(lineText(text), r); !empty {
-			if i := nearestLine(lines, rest, at); i >= 0 {
-				if i < len(lines)-1 && lineEnding(text) == "" {
-					text += "\n"
-				}
-				lines[i] = text
-				shift = i - o.Index
+		text := lineText(l)
+		rest, held, empty := stripNames(text, r)
+		if held {
+			hl, _ := parseHostsLine(text)
+			_, others := declared[hostsEntryType+" "+entryID(hl.Names, r.IPv6)]
+			switch {
+			case others:
+			case empty:
 				continue
+			default:
+				l = rest + lineEnding(l)
 			}
 		}
-		i := min(max(at, 0), len(lines))
-		if o.Index > 0 {
-			if p := nearestLine(lines, string(o.Prev), at-1); p >= 0 {
-				i = p + 1
-			}
-		}
-		if i < len(lines) && lineEnding(text) == "" {
-			text += "\n"
-		}
-		if i == len(lines) && i > 0 && lineEnding(lines[i-1]) == "" {
-			lines[i-1] += "\n"
-		}
-		lines = slices.Insert(lines, i, text)
-		shift = i - o.Index
+		out = append(out, l)
 	}
-	return []byte(strings.Join(lines, ""))
+	return []byte(strings.Join(out, ""))
 }

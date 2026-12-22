@@ -124,7 +124,7 @@ file_block "b" {
 	})
 }
 
-func TestFileBlockAdoptedIsRestored(t *testing.T) {
+func TestFileBlockAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const path = "/etc/tend-block-adopted"
 		original := "x\n# BEGIN ANSIBLE MANAGED BLOCK\nold\n# END ANSIBLE MANAGED BLOCK\ny\n"
@@ -163,12 +163,22 @@ file_block "ansible" {
 		}
 		kept()
 
-		// Removing it puts back the content it found, between the markers.
-		if got := summary(h.apply(h.graph(""))); got != "file_block.ansible:delete" {
+		// Removing it needs a decision: the block was someone else's.
+		h.undecided(h.graph(""), "file_block.ansible")
+		if got := summary(h.apply(h.graph(removed("file_block.ansible", "forget")))); got != "file_block.ansible:forget" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cat " + path); got != original {
-			t.Fatalf("not restored: %q", got)
+		if got := h.sh("cat " + path); got != strings.Replace(original, "old", "newer", 1) {
+			t.Fatalf("forgotten block changed: %q", got)
+		}
+		if got := summary(h.apply(cfg("newer"))); got != "file_block.ansible:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := summary(h.apply(h.graph(removed("file_block.ansible", "delete")))); got != "file_block.ansible:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat " + path); got != "x\ny\n" {
+			t.Fatalf("after removal: %q", got)
 		}
 		kept()
 	})
@@ -178,15 +188,14 @@ func TestFileBlockFileFromAnEarlierResource(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const path = "/etc/tend-gen-block.conf"
 		h.fixture("true", "rm -f "+path)
-		generated := "x=1\n" + fileBlockBegin + "old\n" + fileBlockEnd
 		gen := `
 exec "gen" {
   command = "printf 'x=1\\n# BEGIN TEND MANAGED BLOCK\\nold\\n# END TEND MANAGED BLOCK\\n' > ` + path + `"
   creates = "` + path + `"
   undo    = "rm -f ` + path + `"
 }`
-		// The block is not there when the plan is made: it is created, not
-		// adopted, and Create still records the content it finds.
+		// The block is not there when the plan is made: what the same apply
+		// writes before it is tend's own, so removing it needs no decision.
 		if got := summary(h.apply(h.graph(gen + `
 file_block "b" {
   path       = "` + path + `"
@@ -201,8 +210,8 @@ file_block "b" {
 		if got := summary(h.apply(h.graph(gen))); got != "file_block.b:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cat " + path); got != generated {
-			t.Fatalf("not what exec wrote: %q", got)
+		if got := h.sh("cat " + path); got != "x=1\n" {
+			t.Fatalf("after removal: %q", got)
 		}
 	})
 }
@@ -296,7 +305,7 @@ file_block "two" {
 		fixtures["/etc/tend-block-nonl"] += "\n"
 		for path, content := range fixtures {
 			if got := h.sh("cat " + path); got != content {
-				t.Errorf("%s not restored: %q", path, got)
+				t.Errorf("%s after removal: %q", path, got)
 			}
 		}
 	})
@@ -408,7 +417,7 @@ file_block "v" {
 
 		// What removal writes is validated too: rejected, it writes nothing.
 		err := fileBlockApplyErr(h, h.graph(""))
-		if err == nil || !strings.Contains(err.Error(), "validate "+path) || !strings.HasSuffix(err.Error(), `or set lifecycle { on_remove = "forget" }`) {
+		if err == nil || !strings.Contains(err.Error(), "validate "+path) || !strings.HasSuffix(err.Error(), `or forget it (on_remove = "forget")`) {
 			t.Fatalf("err = %v", err)
 		}
 		if got := h.sh("cat " + path); got != withBlock {
@@ -456,8 +465,8 @@ file_block "v" {
 }
 
 // A new path or marker that still names the block the old record manages
-// finds it gone: the old record is deleted first, so the new one never takes
-// tend's block for the file's original.
+// finds it gone: the old record is deleted first, so the new one never
+// adopts tend's own block.
 func TestFileBlockPathChange(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const target, link = "/etc/tend-block-aliased", "/etc/tend-block-alias"
@@ -529,6 +538,40 @@ file_block "b" {
 	})
 }
 
+// A new marker for an adopted block needs a decision about the old one:
+// forget leaves it beside the new block, delete takes it away.
+func TestFileBlockAdoptedIsReplaced(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		for on, want := range map[string]string{"forget": "a\n# BEGIN old\nx\n# END old\n", "delete": "a\n"} {
+			path := "/etc/tend-block-replaced-" + on
+			h.fixture("printf 'a\\n# BEGIN old\\ny\\n# END old\\n' > "+path, "rm -f "+path)
+			cfg := func(marker, lifecycle string) *graph.Graph {
+				return h.graph(`
+file_block "b" {
+  path    = "` + path + `"
+  marker  = "# {mark} ` + marker + `"
+  content = "x"
+  ` + lifecycle + `
+}`)
+			}
+			h.apply(cfg("old", ""))
+			h.undecided(cfg("new", ""), "file_block.b")
+			h.apply(cfg("new", `lifecycle { on_remove = "`+on+`" }`))
+			if got := h.sh("cat " + path); got != want+"# BEGIN new\nx\n# END new\n" {
+				t.Fatalf("%s: replaced: %q", on, got)
+			}
+			// The new block is tend's own.
+			h.apply(cfg("new", ""))
+			if got := summary(h.apply(h.graph(""))); got != "file_block.b:delete" {
+				t.Fatalf("%s: got %s", on, got)
+			}
+			if got := h.sh("cat " + path); got != want {
+				t.Fatalf("%s: after removal: %q", on, got)
+			}
+		}
+	})
+}
+
 // A sensitive block's lines are in no plan: it hides the file, so another
 // block's change in it shows as sensitive too, until an apply removes it.
 func TestFileBlockSensitiveNeighbour(t *testing.T) {
@@ -581,7 +624,7 @@ file_block "public" {
 		}
 		h.apply(h.graph(""))
 		if got := h.sh("cat " + path); got != "x\n" {
-			t.Fatalf("not restored: %q", got)
+			t.Fatalf("after removal: %q", got)
 		}
 	})
 }
@@ -622,10 +665,10 @@ file_block "link" {
 
 		h.apply(h.graph(""))
 		if got := h.sh("cat /etc/tend-block-html"); got != html {
-			t.Fatalf("not restored: %q", got)
+			t.Fatalf("after removal: %q", got)
 		}
 		if got := h.sh("readlink /etc/tend-block-link; cat /etc/tend-block-target"); got != "/etc/tend-block-target\nx\n" {
-			t.Fatalf("link not restored: %q", got)
+			t.Fatalf("link after removal: %q", got)
 		}
 	})
 }
@@ -710,7 +753,7 @@ file_block "hosts" {
 		}
 		h.apply(h.graph(""))
 		if got := h.sh("cat /etc/hosts"); got != before {
-			t.Fatalf("not restored: %q, was %q", got, before)
+			t.Fatalf("after removal: %q, was %q", got, before)
 		}
 	})
 }
@@ -815,9 +858,9 @@ file_block "dir" {
 		if got := h.sh("ls -A /opt/tend-block-purged"); got != "app.conf\ndir.conf\n" {
 			t.Fatalf("directory: %q", got)
 		}
-		h.apply(h.graph(""))
+		h.apply(h.graph(removed("directory.conf", "forget")))
 		if got := h.sh("cat /opt/tend-block-purged/app.conf /opt/tend-block-purged/dir.conf"); got != "keep=1\nkeep=2\n" {
-			t.Fatalf("not restored: %q", got)
+			t.Fatalf("after removal: %q", got)
 		}
 	})
 }
@@ -869,7 +912,7 @@ file "f" {
 }
 
 // A block in a file reached through a link whose target was deleted since
-// has nothing left to undo: removing it succeeds and leaves the link.
+// has nothing left to delete: removing it succeeds and leaves the link.
 func TestFileBlockLinkTargetGone(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.fixture("mkdir -p /opt/tend-block-gone && printf 'a\\n' > /opt/tend-block-gone/app.conf && ln -sfn /opt/tend-block-gone/app.conf /etc/tend-block-gone.conf",
@@ -914,7 +957,7 @@ file_block "b" {
 		}
 		h.apply(h.graph(""))
 		if got := h.sh("cat " + path); got != "Port 22\n" {
-			t.Fatalf("not restored: %q", got)
+			t.Fatalf("after removal: %q", got)
 		}
 	})
 }
@@ -940,7 +983,7 @@ file_block "two" {
 		}
 		h.apply(cfg("M1", "M2"))
 		// Each block goes on with the record of the marker it takes: the
-		// blocks are rewritten where they are, and removal still undoes
+		// blocks are rewritten where they are, and removal still deletes
 		// both.
 		if got := summary(h.apply(cfg("M2", "M1"))); got != "file_block.one:update file_block.two:update" {
 			t.Fatalf("got %s", got)
@@ -950,7 +993,7 @@ file_block "two" {
 		}
 		h.apply(h.graph(""))
 		if got := h.sh("cat " + path); got != "a\n" {
-			t.Fatalf("not restored: %q", got)
+			t.Fatalf("after removal: %q", got)
 		}
 	})
 }

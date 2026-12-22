@@ -18,26 +18,75 @@ Plan: 1 to create.
 ```
 
 The diff shows what adopting changes. Edit the config until the only differences
-are the ones you want, then apply. tend backs up the original first.
+are the ones you want, then apply. tend keeps no copy of what it overwrites.
 
-## Going back
+## Removing what was there before
 
-Removing an adopted resource from the config restores what was there before
-tend, so you can try tend on one service and undo it completely.
+tend deletes what it created when it leaves the config. What it adopted, it does
+not delete unasked: the plan fails and lists each resource that needs a
+decision. Make it in a `removed` block:
+
+```hcl
+removed {
+  from      = file.motd
+  on_remove = "forget" # or "delete"
+}
+```
+
+`"forget"` leaves the resource on the host and drops it from tend's state.
+`"delete"` deletes it. The block does nothing on a host without the resource, so
+it can stay in a config that several hosts share.
+
+To decide ahead, while the resource is still in the config, set
+[`on_remove`](/docs/reference/meta-arguments/#on_remove) in its `lifecycle`
+and apply.
 
 ## Taking over from another tool
 
-When another tool set up the host, the "original" is that tool's work, and
-restoring it is rarely what you want. After the first apply, mark those
-resources as tend's own:
+When another tool set up the host, what it left is yours to delete. Import those
+resources, and tend treats them as if it had created them:
 
-```sh
-tend own --host you@server file.motd apt_package.nginx
+```hcl
+file "motd" {
+  path    = "/etc/motd"
+  content = "Managed by tend.\n"
+}
+
+import {
+  to = file.motd
+}
 ```
 
-Removing them from the config now deletes them, as if tend had created them.
-`tend own` changes only the state, and drops the backups it no longer needs, so
-the originals cannot be restored afterwards.
+Or do it once, without a block in the config:
+
+```sh
+tend import -c config/ --host you@server file.motd
+```
+
+Removing them from the config then deletes them, with no decision to make.
+
+## Cron jobs
+
+A line in a crontab has no name, so tend can't tell whether a job someone wrote
+is the one in the config. It doesn't guess: while a line with the same schedule
+and command is there, the plan fails. Import it if it is the same job:
+
+```hcl
+cron_job "backup" {
+  name     = "backup"
+  user     = "root"
+  schedule = "30 2 * * *"
+  command  = "/usr/local/bin/backup-etc --all"
+}
+
+import {
+  to = cron_job.backup
+  id = "/usr/local/bin/backup-etc"
+}
+```
+
+`id` is the command of the existing entry, or its whole line. It is needed only
+when the command in the config is a different one, or when two entries match.
 
 ## Unmanaged files
 

@@ -40,8 +40,8 @@ run a list of steps:
   apply takes it off the host.
 - **Changes made by hand show up.** Every plan compares the host with the last
   apply and lists what someone else changed, before overwriting it.
-- **What was there comes back.** tend backs up what it takes over. Remove the
-  resource and the original returns.
+- **What was there is not deleted unasked.** tend knows what it created and what
+  it found. To remove something it found, you say whether to delete or keep it.
 
 There is nothing to install on the host. tend is one static binary that copies
 itself over SSH and runs there as root.

@@ -104,9 +104,8 @@ git_bare_repo "app" {
 		if h.shared {
 			return // the rest removes git by hand
 		}
-		// A repository there while git is missing: the plan cannot see it
-		// and says create; the apply, after git's package, finds and adopts
-		// it, and removal restores it rather than delete it.
+		// A repository there while git is missing: the plan cannot see its
+		// branch, but adopts it, so its removal needs a decision.
 		h.install(gitCore(h))
 		h.sh("git init -q --bare -b master /srv/tend-found.git")
 		if h.family == "rhel" {
@@ -114,14 +113,21 @@ git_bare_repo "app" {
 		} else {
 			h.sh("apt-get remove -y -q git >/dev/null")
 		}
-		g := h.graph(gitPackages + `
+		repo := `
 git_bare_repo "app" {
-  path       = "/srv/tend-found.git"
-  user       = "tend-git"
-  depends_on = ` + gitDeps + `
-}`)
-		if got := summary(h.plan(g)); !strings.Contains(got, "git_bare_repo.app:create") || strings.Contains(got, "(adopt)") {
+  path = "/srv/tend-found.git"
+  user = "tend-git"
+`
+		if err := akApplyErr(h, h.graph(repo+"}")); err == nil || !strings.Contains(err.Error(), "git is not installed: install it first") {
+			t.Fatalf("err = %v", err)
+		}
+		g := h.graph(gitPackages + repo + "  depends_on = " + gitDeps + "\n}")
+		p = h.plan(g)
+		if got := summary(p); !strings.Contains(got, "git_bare_repo.app:create(adopt)") {
 			t.Fatalf("got %s", got)
+		}
+		if got := akDiff(p.Changes[len(p.Changes)-1].Diff); got != "default_branch: unknown: git is not installed -> main\nowners: [root] -> [tend-git]" {
+			t.Fatalf("diff %s", got)
 		}
 		h.apply(g)
 		if got := gitHead(h, "/srv/tend-found.git"); got != "refs/heads/main" {
@@ -130,12 +136,10 @@ git_bare_repo "app" {
 		if got := notOwnedBy(h, "/srv/tend-found.git", "tend-git"); got != "" {
 			t.Fatalf("not tend-git's: %s", got)
 		}
-		h.apply(h.graph(""))
-		if got := h.sh("cat /srv/tend-found.git/HEAD"); got != "ref: refs/heads/master\n" {
-			t.Fatalf("HEAD not restored: %q", got)
-		}
-		if got := notOwnedBy(h, "/srv/tend-found.git", "root"); got != "" {
-			t.Fatalf("owner not restored: %s", got)
+		h.undecided(h.graph(""), "git_bare_repo.app")
+		h.apply(h.graph(removed("git_bare_repo.app", "delete")))
+		if h.exists("/srv/tend-found.git") {
+			t.Fatal("repository not deleted")
 		}
 	})
 }
@@ -298,32 +302,28 @@ git_bare_repo "old" {
 			t.Fatalf("not tend-git's: %s", got)
 		}
 
+		// Removal needs a decision: forget leaves the repository, delete
+		// deletes it.
+		h.undecided(h.graph(""), "git_bare_repo.old")
+		h.apply(h.graph(removed("git_bare_repo.old", "forget")))
+		if got := h.sh("git --git-dir=" + repo + " rev-parse master"); got != commit {
+			t.Fatalf("master %s, was %s", got, commit)
+		}
+		if got := summary(h.apply(g)); got != "git_bare_repo.old:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
 		if !h.shared {
-			// git removed by hand: removal cannot restore HEAD, and says so;
-			// with git back, it can.
+			// Removal needs no git.
 			if h.family == "rhel" {
 				h.sh("dnf remove -y -q git-core >/dev/null")
 			} else {
 				h.sh("apt-get remove -y -q git >/dev/null")
 			}
-			err := akApplyErr(h, h.graph(""))
-			if want := `git is needed to remove git_bare_repo "` + repo + `": remove it before the git or git-core package (depends_on), or set lifecycle { on_remove = "forget" }`; err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("err = %v", err)
-			}
-			h.install(gitCore(h))
 		}
 
-		// Removal restores HEAD and the owner, owner and group, everywhere,
-		// and keeps what was pushed.
-		h.apply(h.graph(""))
-		if got := gitHead(h, repo); got != "refs/heads/master" {
-			t.Fatalf("HEAD %s", got)
-		}
-		if got := h.sh("find " + repo + " ! -user root -o ! -group root"); got != "" {
-			t.Fatalf("not root's: %s", got)
-		}
-		if got := h.sh("git --git-dir=" + repo + " rev-parse master"); got != commit {
-			t.Fatalf("master %s, was %s", got, commit)
+		h.apply(h.graph(removed("git_bare_repo.old", "delete")))
+		if h.exists(repo) {
+			t.Fatal("repository not deleted")
 		}
 	})
 }
@@ -455,8 +455,7 @@ git push -q `+repo+` HEAD:main 2>&1`)).CombinedOutput()
 // whose members push to it), adopted with ignore_changes = ["owners"], as
 // the card's edge case says. The adoption gives the user what others own
 // and keeps every group, so members keep pushing; an update of
-// default_branch leaves the entries members pushed since theirs; removal
-// gives root back everything, with the group kept.
+// default_branch leaves the entries members pushed since theirs.
 func TestGitBareRepoShared(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.install("git")
@@ -524,21 +523,13 @@ git_bare_repo "shared" {
 			t.Fatalf("push after the update: %v: %s", err, out)
 		}
 
-		h.apply(h.graph(""))
-		if got := gitHead(h, repo); got != "refs/heads/main" {
-			t.Fatalf("HEAD %s", got)
-		}
-		if got := h.sh("find " + repo + " ! -user root -o ! -group tend-devs"); got != "" {
-			t.Fatalf("not root:tend-devs: %s", got)
-		}
+		h.apply(h.graph(removed("git_bare_repo.shared", "delete")))
 	})
 }
 
 // TestGitBareRepoAdoptDetached: another account's repository, its HEAD
-// detached at a commit only HEAD holds, is adopted, and removal restores
-// it exactly: HEAD, owner and group, modes. Once gc has pruned that
-// commit, removal cannot restore HEAD, changes nothing, and says how to go
-// on.
+// detached at a commit, is adopted: HEAD names the default branch, and its
+// owner's group goes with the owner.
 func TestGitBareRepoAdoptDetached(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.install("git")
@@ -551,68 +542,27 @@ w=$(mktemp -d)
 git -C $w init -q -b master
 git -C $w -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m one
 git -C $w push -q `+repo+` master
-git -C $w -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m two
-git -C $w push -q `+repo+` HEAD:refs/heads/tmp
 rm -rf $w
-git --git-dir=`+repo+` update-ref --no-deref HEAD $(git --git-dir=`+repo+` rev-parse tmp)
-git --git-dir=`+repo+` update-ref -d refs/heads/tmp
+git --git-dir=`+repo+` update-ref --no-deref HEAD $(git --git-dir=`+repo+` rev-parse master)
 chown -R tend-old:tend-old `+repo, "rm -rf "+repo)
 		commit := strings.TrimSpace(h.sh("cat " + repo + "/HEAD"))
-		tree := func() string { return h.sh("find " + repo + " -printf '%p %U:%G %m\n' | sort") }
-		before := tree()
-		g := func(lifecycle string) *graph.Graph {
-			return h.graph(`
+		g := h.graph(`
 git_bare_repo "old" {
   path = "` + repo + `"
   user = "tend-git"
-  ` + lifecycle + `
 }`)
-		}
-		p := h.plan(g(""))
+		p := h.plan(g)
 		if want := "default_branch: " + commit + " -> main\nowners: [tend-old] -> [tend-git]"; summary(p) != "git_bare_repo.old:create(adopt)" || akDiff(p.Changes[0].Diff) != want {
 			t.Fatalf("got %s %s", summary(p), akDiff(p.Changes[0].Diff))
 		}
-		h.apply(g(""))
+		h.apply(g)
 		if got := gitHead(h, repo); got != "refs/heads/main" {
 			t.Fatalf("HEAD %s", got)
 		}
-		// The group came with tend-old, and goes with it.
 		if got := h.sh("find " + repo + " ! -user tend-git -o ! -group tend-git"); got != "" {
 			t.Fatalf("not tend-git:tend-git: %s", got)
 		}
-		h.apply(h.graph(""))
-		if got := strings.TrimSpace(h.sh("cat " + repo + "/HEAD")); got != commit {
-			t.Fatalf("HEAD %q, want detached at %s", got, commit)
-		}
-		if after := tree(); after != before {
-			t.Fatalf("not restored:\n%s\nwas:\n%s", after, before)
-		}
-
-		// Adopted again, then gc prunes the commit HEAD left.
-		h.apply(g(""))
-		h.sh("git --git-dir=" + repo + " -c gc.reflogExpire=now -c gc.pruneExpire=now gc -q --prune=now && chown -R tend-git:tend-git " + repo)
-		if _, err := h.root("git --git-dir=" + repo + " cat-file -e " + commit).CombinedOutput(); err == nil {
-			t.Fatal("gc kept the commit")
-		}
-		adopted := tree()
-		err := akApplyErr(h, h.graph(""))
-		want := `cannot restore the HEAD of git_bare_repo "` + repo + `": commit ` + commit + `, at which it was detached, is no longer in the repository; set lifecycle { on_remove = "forget" } to remove the resource without restoring it`
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("err = %v, want %q", err, want)
-		}
-		if after := tree(); after != adopted {
-			t.Fatalf("a removal that failed changed:\n%s\nwas:\n%s", after, adopted)
-		}
-		// As the message says: forget it.
-		h.apply(g(`lifecycle {
-    on_remove = "forget"
-  }`))
-		if got := summary(h.apply(h.graph(""))); got != "git_bare_repo.old:forget" {
-			t.Fatalf("got %s", got)
-		}
-		if got := gitHead(h, repo); got != "refs/heads/main" {
-			t.Fatalf("HEAD %s", got)
-		}
+		h.apply(h.graph(removed("git_bare_repo.old", "delete")))
 	})
 }
 
@@ -689,9 +639,7 @@ func gitAtLeast(h *host, minor int) bool {
 // 2.56 runs and core.hooksPath does not turn off), and the repository's
 // user controls both. tend writes as the account that owns the repository,
 // so they run as tend-git, never as root: when an apply moves HEAD back
-// (reference-transaction on symbolic-ref, git 2.46 and later), and when
-// removal puts an adopted repository's detached HEAD back (update-ref,
-// every git).
+// (reference-transaction on symbolic-ref, git 2.46 and later).
 func TestGitBareRepoHooksRunAsItsUser(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.install("git")
@@ -743,33 +691,6 @@ git_bare_repo "app" {
 			t.Fatalf("HEAD %s", got)
 		}
 		h.apply(h.graph(""))
-
-		// root's repository, HEAD detached at its commit, adopted: removal
-		// puts that HEAD back with update-ref.
-		const old = "/srv/tend-hooks-old.git"
-		h.fixture(`set -e
-git init -q --bare -b master `+old+`
-w=$(mktemp -d)
-git -C $w init -q -b master
-git -C $w -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m one
-git -C $w push -q `+old+` master
-rm -rf $w
-git --git-dir=`+old+` update-ref --no-deref HEAD $(git --git-dir=`+old+` rev-parse master)`, "rm -rf "+old)
-		commit := strings.TrimSpace(h.sh("git --git-dir=" + old + " rev-parse master"))
-		h.apply(h.graph(`
-git_bare_repo "old" {
-  path = "` + old + `"
-  user = "tend-git"
-}`))
-		plant(old)
-		h.apply(h.graph(""))
-		ran("removal of the adopted repository", true)
-		if got := strings.TrimSpace(h.sh("cat " + old + "/HEAD")); got != commit {
-			t.Fatalf("HEAD %q, want detached at %s", got, commit)
-		}
-		if got := h.sh("find " + old + " ! -user root"); got != "" {
-			t.Fatalf("not root's: %s", got)
-		}
 	})
 }
 
@@ -823,8 +744,8 @@ git_bare_repo "app" {
 // TestGitBareRepoHookLeaves: a hook file resource leaves the config. Its
 // path is unmanaged now, so the repository re-owns what it leaves there,
 // in the same apply; but the last apply managed it, so the plan shows no
-// change outside tend. An adopted hook is restored, tend-git's again; a
-// forgotten one stays, and goes to tend-git.
+// change outside tend. A deleted one is gone; a forgotten one stays, and
+// goes to tend-git.
 func TestGitBareRepoHookLeaves(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.install("git")
@@ -839,11 +760,9 @@ git_bare_repo "app" {
   user = "tend-git"
 }`
 		h.apply(h.graph(base))
-		for _, tc := range []struct{ lifecycle, action, content string }{
-			{"", "delete", "old"},
-			{`lifecycle {
-    on_remove = "forget"
-  }`, "forget", "new"},
+		for _, tc := range []struct{ action, plan, hook string }{
+			{"delete", "file.hook:delete", "none\n"},
+			{"forget", "file.hook:forget git_bare_repo.app:update", "tend-git\n"},
 		} {
 			h.as("tend-git", "printf '#!/bin/sh\\necho old\\n' > "+repo+"/hooks/post-receive && chmod 755 "+repo+"/hooks/post-receive")
 			with := h.graph(base + `
@@ -851,7 +770,6 @@ file "hook" {
   path    = "${git_bare_repo.app.path}/hooks/post-receive"
   content = "#!/bin/sh\necho new\n"
   mode    = "0755"
-  ` + tc.lifecycle + `
 }`)
 			if got := summary(h.apply(with)); got != "file.hook:create(adopt)" {
 				t.Fatalf("got %s", got)
@@ -859,16 +777,34 @@ file "hook" {
 			if got := h.sh("stat -c %U " + repo + "/hooks/post-receive"); got != "root\n" {
 				t.Fatalf("the file resource's hook is %s's", got)
 			}
-			p := h.plan(h.graph(base))
-			if want := "file.hook:" + tc.action + " git_bare_repo.app:update"; p.HasDrift() || summary(p) != want {
-				t.Fatalf("got %s, want %s, drift %+v", summary(p), want, p.Drift)
+			without := h.graph(base + removed("file.hook", tc.action))
+			p := h.plan(without)
+			if p.HasDrift() || summary(p) != tc.plan {
+				t.Fatalf("got %s, want %s, drift %+v", summary(p), tc.plan, p.Drift)
 			}
-			h.apply(h.graph(base))
-			if got := h.sh("stat -c %U " + repo + "/hooks/post-receive; cat " + repo + "/hooks/post-receive"); got != "tend-git\n#!/bin/sh\necho "+tc.content+"\n" {
+			h.apply(without)
+			if got := h.sh("stat -c %U " + repo + "/hooks/post-receive 2>/dev/null || echo none"); got != tc.hook {
 				t.Fatalf("%s: hook %q", tc.action, got)
 			}
 		}
+
+		// Removal keeps what a resource still in the config manages in it.
+		hook := `
+file "hook" {
+  path    = "` + repo + `/hooks/post-receive"
+  content = "#!/bin/sh\necho new\n"
+  mode    = "0755"
+  lifecycle {
+    on_remove = "delete"
+  }
+}`
+		h.apply(h.graph(base + hook))
+		h.apply(h.graph(hook))
+		if got := h.sh("find /srv/tend-hookleaves -type f"); got != repo+"/hooks/post-receive\n" {
+			t.Fatalf("left: %s", got)
+		}
 		h.apply(h.graph(""))
+		h.sh("rm -r /srv/tend-hookleaves")
 	})
 }
 

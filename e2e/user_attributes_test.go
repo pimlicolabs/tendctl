@@ -118,12 +118,6 @@ func uaEL8(h *host) bool {
 	return h.family == "rhel" && h.os.ID != "fedora" && (h.os.VersionID == "8" || strings.HasPrefix(h.os.VersionID, "8."))
 }
 
-// uaBackup is the backup of an adopted user's /etc/shadow entry.
-func uaBackup(name string) string {
-	sum := sha256.Sum256([]byte("user " + name))
-	return "/var/lib/tend/backups/" + hex.EncodeToString(sum[:])[:16] + "-shadow"
-}
-
 func TestUserAttributes(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		cfg := func(attrs string) *graph.Graph {
@@ -267,33 +261,19 @@ user "app" {
 	})
 }
 
-func TestUserAdoptedIsRestored(t *testing.T) {
+func TestUserAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("groupadd tend-u-ga && groupadd tend-u-gb && useradd -M -u 4811 -c Orig -G tend-u-ga tend-u-old && usermod -p "+quote(uaH0)+" tend-u-old",
-			"userdel tend-u-old; groupdel tend-u-ga; groupdel tend-u-gb")
-		shell := uaPasswd(h, "tend-u-old", "7")
-		entry := strings.TrimSpace(h.sh("getent shadow tend-u-old"))
-		restored := func() {
-			t.Helper()
-			if got := uaPasswd(h, "tend-u-old", "3,5,7"); got != "4811:Orig:"+shell {
-				t.Fatalf("passwd: %q", got)
-			}
-			if got := uaGroups(h, "tend-u-old"); got != "tend-u-ga" {
-				t.Fatalf("groups: %q", got)
-			}
-			if h.exists(uaBackup("tend-u-old")) {
-				t.Fatal("password backup left behind")
-			}
-		}
-
-		p := h.apply(h.graph(`
+		h.fixture("groupadd tend-u-ga && groupadd tend-u-gb && useradd -m -u 4811 -c Orig -G tend-u-ga tend-u-old && usermod -p "+quote(uaH0)+" tend-u-old",
+			"userdel tend-u-old || true; rm -rf /home/tend-u-old; groupdel tend-u-ga; groupdel tend-u-gb")
+		g := h.graph(`
 user "old" {
   name          = "tend-u-old"
   uid           = 4812
   comment       = "New"
   groups        = ["tend-u-gb"]
   password_hash = "` + uaH1 + `"
-}`))
+}`)
+		p := h.apply(g)
 		if got := summary(p); got != "user.old:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
@@ -301,52 +281,61 @@ user "old" {
 		if got := uaDiff(p.Changes[0].Diff); got != want {
 			t.Fatalf("diff:\n got %s\nwant %s", got, want)
 		}
-		if got := uaPasswd(h, "tend-u-old", "3,5"); got != "4812:New" || uaGroups(h, "tend-u-old") != "tend-u-gb" || uaShadow(h, "tend-u-old") != uaH1 {
-			t.Fatalf("not converged: %s, %s", got, uaGroups(h, "tend-u-old"))
+		converged := func() {
+			t.Helper()
+			if got := uaPasswd(h, "tend-u-old", "3,5"); got != "4812:New" || uaGroups(h, "tend-u-old") != "tend-u-gb" || uaShadow(h, "tend-u-old") != uaH1 {
+				t.Fatalf("not converged: %s, %s", got, uaGroups(h, "tend-u-old"))
+			}
 		}
-		if got := h.sh("stat -c %a " + uaBackup("tend-u-old") + " && cat " + uaBackup("tend-u-old")); got != "600\n"+entry {
-			t.Fatalf("backup: %q", got)
-		}
-
-		// Removing it puts everything back.
-		h.apply(h.graph(""))
-		restored()
-		if got := uaShadow(h, "tend-u-old"); got != uaH0 {
-			t.Fatalf("password: %q", got)
+		converged()
+		// The password it had is kept nowhere.
+		if out, err := h.root("grep -r tendsalt0 /var/lib/tend").CombinedOutput(); err == nil {
+			t.Fatalf("the old password hash is kept: %s", out)
 		}
 
-		// The password is recorded at adoption even when the spec does not
-		// manage it yet: one added later is restored too.
-		shellOnly := `
-user "old" {
-  name  = "tend-u-old"
-  shell = "/bin/false"
-`
-		if got := summary(h.apply(h.graph(shellOnly + "}"))); got != "user.old:create(adopt)" {
+		h.undecided(h.graph(""), "user.old")
+		converged()
+		if got := summary(h.apply(h.graph(removed("user.old", "forget")))); got != "user.old:forget" {
 			t.Fatalf("got %s", got)
 		}
-		if got := summary(h.apply(h.graph(shellOnly + `  password_hash = "` + uaH1 + `"
-}`))); got != "user.old:update" {
+		converged()
+
+		// Deleting it leaves the user's files.
+		if got := summary(h.apply(g)); got != "user.old:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		h.apply(h.graph(""))
-		restored()
-		if got := uaShadow(h, "tend-u-old"); got != uaH0 {
-			t.Fatalf("password: %q", got)
+		if got := summary(h.apply(h.graph(removed("user.old", "delete")))); got != "user.old:delete" {
+			t.Fatalf("got %s", got)
 		}
+		uaGone(h, "passwd", "tend-u-old")
+		uaGone(h, "group", "tend-u-old")
+		if !h.exists("/home/tend-u-old") {
+			t.Fatal("the home directory is gone")
+		}
+	})
+}
 
-		// A field chpasswd rejects on Fedora 45, as EL8 and EL9 give a new
-		// user, is restored all the same.
-		h.sh("usermod -p '!!' tend-u-old")
-		h.apply(h.graph(`
-user "old" {
-  name          = "tend-u-old"
-  password_hash = "` + uaH1 + `"
-}`))
-		h.apply(h.graph(""))
-		restored()
-		if got := uaShadow(h, "tend-u-old"); got != "!!" {
-			t.Fatalf("password: %q", got)
+// Neither root nor the user tend connects as is ever deleted: userdel
+// refuses a user who runs processes.
+func TestUserRootAndLoginStay(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		names := []string{"root"}
+		if login := strings.TrimSpace(h.sh("echo $SUDO_USER")); login != "" {
+			names = append(names, login)
+		}
+		for _, name := range names {
+			before := h.sh("getent passwd " + name + "; getent shadow " + name + "; grep -w " + name + " /etc/group")
+			if got := summary(h.apply(h.graph(`user "keep" { name = "` + name + `" }`))); got != "user.keep:create(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+			err := uaApplyErr(h, h.graph(removed("user.keep", "delete")))
+			if err == nil || !strings.Contains(err.Error(), "user "+name+" is currently used by process") {
+				t.Fatalf("delete %s: %v", name, err)
+			}
+			if after := h.sh("getent passwd " + name + "; getent shadow " + name + "; grep -w " + name + " /etc/group"); after != before {
+				t.Fatalf("%s changed:\nbefore %s\nafter  %s", name, before, after)
+			}
+			h.apply(h.graph(removed("user.keep", "forget")))
 		}
 	})
 }
@@ -513,13 +502,11 @@ user "ig" {
 	})
 }
 
-// An adopted user's comment, home and shell that are not UTF-8, as a
-// Latin-1 comment, come back byte for byte.
-func TestUserAdoptedNonUTF8IsRestored(t *testing.T) {
+// An adopted user's comment, home and shell need not be UTF-8, as a Latin-1
+// comment is not: the plan shows them as changed, and the apply replaces them.
+func TestUserAdoptedNonUTF8(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture(`useradd -M -c "$(printf 'J\366hn')" -d "$(printf '/home/j\366hn')" -s "$(printf '/bin/sh\366')" tend-u-latin`, "userdel tend-u-latin")
-		entry := func() string { return h.sh("getent passwd tend-u-latin | od -An -tx1") }
-		before := entry()
+		h.fixture(`useradd -M -c "$(printf 'J\366hn')" -d "$(printf '/home/j\366hn')" -s "$(printf '/bin/sh\366')" tend-u-latin`, "userdel tend-u-latin || true")
 		p := h.apply(h.graph(`
 user "l" {
   name    = "tend-u-latin"
@@ -533,10 +520,8 @@ user "l" {
 		if got := uaPasswd(h, "tend-u-latin", "5-7"); got != "New:/home/new:/bin/sh" {
 			t.Fatalf("converged: %q", got)
 		}
-		h.apply(h.graph(""))
-		if after := entry(); after != before {
-			t.Errorf("not restored byte for byte:\nbefore %s\nafter  %s", before, after)
-		}
+		h.apply(h.graph(removed("user.l", "delete")))
+		uaGone(h, "passwd", "tend-u-latin")
 	})
 }
 
@@ -593,34 +578,6 @@ user "fail" {
 	})
 }
 
-// Restoring an adopted user's uid fails when another user took it
-// meanwhile: the record stays, and the removal works once the uid is free.
-func TestUserRestoreFailsWhenUIDTaken(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("useradd -M -u 4831 tend-u-held", "userdel tend-u-held")
-		h.apply(h.graph(`
-user "held" {
-  name = "tend-u-held"
-  uid  = 4832
-}`))
-		h.fixture("useradd -M -u 4831 tend-u-blk", "userdel tend-u-blk || true")
-		empty := h.graph("")
-		err := uaApplyErr(h, empty)
-		if err == nil || !strings.Contains(err.Error(), "cannot restore user tend-u-held: ") || !strings.Contains(err.Error(), "4831") ||
-			!strings.Contains(err.Error(), `; set lifecycle { on_remove = "forget" } to remove the resource without restoring it`) {
-			t.Fatalf("removal: %v", err)
-		}
-		if got := summary(h.plan(empty)); got != "user.held:delete" {
-			t.Fatalf("the record is gone: %s", got)
-		}
-		h.sh("userdel tend-u-blk")
-		h.apply(empty)
-		if got := uaPasswd(h, "tend-u-held", "3"); got != "4831" {
-			t.Fatalf("uid %s", got)
-		}
-	})
-}
-
 // A rename replaces the user create-first: with a fixed uid, useradd fails
 // and nothing changes. Removing it first, then adding the new name, works.
 func TestUserRenameWithFixedUIDFails(t *testing.T) {
@@ -661,32 +618,6 @@ user "b" {
   name = "tend-u-dup"
 }`)); err == nil || !strings.Contains(err.Error(), `user.a and user.b both manage user "tend-u-dup": keep one`) {
 			t.Fatalf("two users of one name: %v", err)
-		}
-	})
-}
-
-// Removing an adopted user puts back its password field and the date of
-// its last change: chpasswd sets the date to today, which would cancel a
-// change forced at the next login (0) and restart the password's ageing.
-func TestUserRestoreKeepsPasswordAge(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		shadow := func() string { return strings.TrimSpace(h.sh("getent shadow tend-u-age | cut -d: -f2-")) }
-		for _, day := range []string{"0", "19000", "-1"} {
-			h.fixture("useradd -M tend-u-age && usermod -p "+quote(uaH0)+" tend-u-age && chage -d "+day+" -M 90 tend-u-age", "userdel tend-u-age || true")
-			before := shadow()
-			h.apply(h.graph(`
-user "age" {
-  name          = "tend-u-age"
-  password_hash = "` + uaH1 + `"
-}`))
-			if got := shadow(); !strings.HasPrefix(got, uaH1+":") || got == before {
-				t.Fatalf("chage -d %s: not converged: %q", day, got)
-			}
-			h.apply(h.graph(""))
-			if after := shadow(); after != before {
-				t.Errorf("chage -d %s: not restored:\nbefore %s\nafter  %s", day, before, after)
-			}
-			h.sh("userdel tend-u-age")
 		}
 	})
 }
@@ -783,7 +714,7 @@ user "stale" {
 
 // A line of /etc/group of more than four fields that neither lists the
 // user nor is a group it should join does not concern it: the user is
-// adopted, managing groups or not, and restored.
+// adopted, managing groups or not.
 func TestUserOddGroupLineOfAnotherGroup(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.fixture("useradd -M -c Orig -G daemon tend-u-odd", "userdel tend-u-odd")
@@ -805,10 +736,7 @@ user "odd" {
 			if got := uaPasswd(h, "tend-u-odd", "5") + " " + uaGroups(h, "tend-u-odd"); got != want {
 				t.Errorf("converged: %q, want %q", got, want)
 			}
-			h.apply(h.graph(""))
-			if got := uaPasswd(h, "tend-u-odd", "5") + " " + uaGroups(h, "tend-u-odd"); got != "Orig daemon" {
-				t.Errorf("restored: %q", got)
-			}
+			h.apply(h.graph(removed("user.odd", "forget")))
 		}
 	})
 }

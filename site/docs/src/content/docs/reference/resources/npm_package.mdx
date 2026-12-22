@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 An npm package installed with npm install `--global`: for every user, as root, in `/usr/local/lib/node_modules` with its commands in `/usr/local/bin`; or for one user, as that user, in `~/.local/lib/node_modules` with its commands in `~/.local/bin`.
 
-Needs npm 7 or later. tend manages its version when set, and that its commands are linked.
+Needs npm 7 or later. tend manages its version when set, and that its commands are linked. A change in triggers reinstalls it.
 
-Removing a package tend installed uninstalls it. When tend installs another version over an adopted package, it keeps the one it found, hidden beside it as .&lt;name>-tend-adopted, and puts it back when the resource is removed while version is set. A change in triggers reinstalls it.
+Removing it uninstalls the package; another program at one of its commands' paths stays.
 
 ## Example
 

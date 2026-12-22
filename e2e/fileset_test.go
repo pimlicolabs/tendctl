@@ -294,19 +294,15 @@ func TestDirectoryMirror(t *testing.T) {
 		if h.exists(dest) {
 			t.Fatalf("%s left behind: %s", dest, h.sh("find "+dest))
 		}
-		if got := h.sh("ls -A /var/lib/tend/backups 2>/dev/null || true"); got != "" {
-			t.Fatalf("backups left behind: %q", got)
-		}
 	})
 }
 
-func TestDirectoryMirrorAdoptsAndRestores(t *testing.T) {
+func TestDirectoryMirrorAdopts(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const dest = "/opt/tend-adopt"
 		h.fixture("mkdir -p "+dest+"/sub && chmod 0700 "+dest+"/sub && printf original > "+dest+"/a.conf"+
 			" && chmod 0640 "+dest+"/a.conf && chown daemon:daemon "+dest+"/a.conf && echo keep > "+dest+"/keep.txt",
 			"rm -rf "+dest)
-		before := h.sh("cd " + dest + " && find . -printf '%y %m %u:%g %p\\n' | sort && cat a.conf keep.txt")
 		src := t.TempDir()
 		mirrorSource(t, src, "f:a.conf", "f:sub/b.conf", "f:c.conf", "d:new", "l:link:a.conf")
 		p := h.apply(h.graph(mirrorConfig(src, dest, false)))
@@ -317,12 +313,12 @@ func TestDirectoryMirrorAdoptsAndRestores(t *testing.T) {
 		}
 		checkMirrorWithout(t, h, src, dest, "keep.txt")
 
-		h.apply(h.graph(""))
-		if after := h.sh("cd " + dest + " && find . -printf '%y %m %u:%g %p\\n' | sort && cat a.conf keep.txt"); after != before {
-			t.Fatalf("not restored:\n got %s\nwant %s", after, before)
-		}
-		if got := h.sh("ls -A /var/lib/tend/backups"); got != "" {
-			t.Fatalf("backups left behind: %q", got)
+		// What was there needs decisions, which one removed block makes for
+		// every instance of a for_each; what tend created goes anyway.
+		h.undecided(h.graph(""), `file.app["a.conf"]`, `directory.app_tree["sub"]`, "directory.app")
+		h.apply(h.graph(removed("directory.app", "forget") + removed("directory.app_tree", "delete") + removed("file.app", "delete")))
+		if got := h.sh("ls -A " + dest); got != "keep.txt\n" {
+			t.Fatalf("left: %q", got)
 		}
 	})
 }
@@ -365,7 +361,6 @@ func TestDirectoryMirrorOntoALink(t *testing.T) {
 func TestDirectoryPurgesWhatRemovalLeaves(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.fixture("mkdir -p /opt/tend-purge && printf original > /opt/tend-purge/pre.conf", "rm -rf /opt/tend-purge")
-		before := h.sh("stat -c '%a %U:%G' /opt/tend-purge")
 		dir := `
 directory "d" {
   path            = "/opt/tend-purge"
@@ -388,10 +383,10 @@ file "kept" {
 			t.Fatalf("got %s", got)
 		}
 
-		// The adopted file is restored, the forgotten one kept, and the
-		// purge deletes both in the same apply.
-		g := h.graph(dir)
-		if got := summary(h.plan(g)); got != "file.kept:forget file.pre:delete directory.d:update" {
+		// Both files are forgotten, the adopted one by a removed block, and
+		// the purge deletes them in the same apply.
+		g := h.graph(dir + removed("file.pre", "forget"))
+		if got := summary(h.plan(g)); got != "file.kept:forget file.pre:forget directory.d:update" {
 			t.Fatalf("got %s", got)
 		}
 		h.apply(g)
@@ -399,11 +394,6 @@ file "kept" {
 			t.Fatalf("left: %q", got)
 		}
 
-		// The adopted directory stays, with its metadata back.
-		h.apply(h.graph(""))
-		if got := h.sh("stat -c '%a %U:%G' /opt/tend-purge"); got != before {
-			t.Fatalf("directory: %q, want %q", got, before)
-		}
 	})
 }
 
@@ -552,10 +542,9 @@ file "b" {
 			t.Fatal("file not deleted")
 		}
 
-		// Adopting an existing binary file, then removing it, restores it.
+		// Adopting an existing binary file.
 		const adopted = "/etc/tend-b64-adopted"
 		h.fixture(`printf '\000\001\377\376tend' > `+adopted+` && chmod 0600 `+adopted, "rm -f "+adopted)
-		before := h.sh("sha256sum " + adopted + " && stat -c '%a %U:%G' " + adopted)
 		if got := summary(h.apply(h.graph(`
 file "b" {
   path           = "` + adopted + `"
@@ -565,10 +554,6 @@ file "b" {
 		}
 		if got := hostSum(adopted); got != sum(all) {
 			t.Fatalf("sha256 %s", got)
-		}
-		h.apply(h.graph(""))
-		if after := h.sh("sha256sum " + adopted + " && stat -c '%a %U:%G' " + adopted); after != before {
-			t.Fatalf("not restored:\n got %s\nwant %s", after, before)
 		}
 	})
 }
@@ -640,17 +625,20 @@ func TestDirectoryMirrorMovesIntoItself(t *testing.T) {
 		h.apply(h.graph(mirrorConfig(src, "/opt/tend-up/v1", true)))
 		h.apply(h.graph(mirrorConfig(src, "/opt/tend-up", true)))
 		checkMirror(t, h, src, "/opt/tend-up")
-		h.apply(h.graph(""))
+		h.apply(h.graph(removed("directory.app", "delete")))
+		if h.exists("/opt/tend-up") {
+			t.Fatal("not deleted")
+		}
 	})
 }
 
 func TestDirectoryMirrorAdoptedLeavesPurging(t *testing.T) {
 	// Adopted entries of every kind leave a purging mirror, an adopted
-	// directory holding a created file among them: one apply restores
-	// them, then purges them (E4).
+	// directory holding a created file among them: one apply forgets them,
+	// then purges them, as it does one that is deleted (E4).
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const dest = "/opt/tend-e4"
-		h.fixture("mkdir -p "+dest+"/olddir && echo orig > "+dest+"/f && echo plain > "+dest+"/l1 && ln -s /etc "+dest+"/l2",
+		h.fixture("mkdir -p "+dest+"/olddir && echo orig > "+dest+"/f && ln -s /etc "+dest+"/l1 && ln -s /etc "+dest+"/l2",
 			"rm -rf "+dest)
 		src := t.TempDir()
 		mirrorSource(t, src, "f:f", "f:olddir/x", "l:l1:f", "l:l2:f", "f:stay")
@@ -660,29 +648,29 @@ func TestDirectoryMirrorAdoptedLeavesPurging(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		g := h.graph(mirrorConfig(src, dest, true))
+		g := h.graph(mirrorConfig(src, dest, true) + removed(`file.app["f"]`, "forget") + removed(`symlink.app["l1"]`, "delete") +
+			removed(`symlink.app["l2"]`, "forget") + removed(`directory.app_tree["olddir"]`, "forget"))
 		p := h.plan(g)
 		// In reverse of the order they were adopted, and olddir after what
 		// is in it.
-		want := `symlink.app["l2"]:delete symlink.app["l1"]:delete file.app["olddir/x"]:delete file.app["f"]:delete ` +
-			`directory.app_tree["olddir"]:delete directory.app:update`
+		want := `symlink.app["l2"]:forget symlink.app["l1"]:delete file.app["olddir/x"]:delete file.app["f"]:forget ` +
+			`directory.app_tree["olddir"]:forget directory.app:update`
 		if got := summary(p); got != want {
 			t.Fatalf("got  %s\nwant %s", got, want)
 		}
-		if d := p.Changes[len(p.Changes)-1].Diff; len(d) != 1 || fmt.Sprint(d[0].Old) != "[f l1 l2 olddir]" {
+		if d := p.Changes[len(p.Changes)-1].Diff; len(d) != 1 || fmt.Sprint(d[0].Old) != "[f l2 olddir]" {
 			t.Fatalf("diff: %+v", d)
 		}
 		h.apply(g)
 		if got := h.sh("ls -A " + dest); got != "stay\n" {
 			t.Fatalf("left: %q", got)
 		}
-		h.apply(h.graph(""))
 	})
 }
 
 func TestDirectoryPurgesAdoptedDirectoryLeaving(t *testing.T) {
 	// An adopted directory with a created file in it leaves a purging
-	// directory: the file is deleted, the directory restored and purged.
+	// directory: the file is deleted, the directory forgotten and purged.
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.fixture("mkdir -p /opt/tend-e4b/olddir", "rm -rf /opt/tend-e4b")
 		dir := `
@@ -698,15 +686,14 @@ file "x" {
   path    = "${directory.old.path}/x"
   content = "x"
 }`))
-		g := h.graph(dir)
-		if got := summary(h.plan(g)); got != "file.x:delete directory.old:delete directory.d:update" {
+		g := h.graph(dir + removed("directory.old", "forget"))
+		if got := summary(h.plan(g)); got != "file.x:delete directory.old:forget directory.d:update" {
 			t.Fatalf("got %s", got)
 		}
 		h.apply(g)
 		if got := h.sh("ls -A /opt/tend-e4b"); got != "" {
 			t.Fatalf("left: %q", got)
 		}
-		h.apply(h.graph(""))
 	})
 }
 
@@ -827,43 +814,34 @@ func TestDirectoryMirrorKeepsExcludedHostFiles(t *testing.T) {
 	})
 }
 
-// adoptedLinkBecomes mirrors a link at x onto a host where x is what
-// fixture makes, then makes x what entries say in the source: the link's
-// removal restores the original, which the new resource adopts in the
-// same apply, and removing the mirror restores it again: restored holds
-// "original". extra lists what the mirror keeps besides the source.
-func adoptedLinkBecomes(t *testing.T, h *host, dest, fixture, want, restored string, extra []string, entries ...string) {
-	h.fixture("mkdir -p "+dest+" && "+fixture, "rm -rf "+dest)
-	src := t.TempDir()
-	mirrorSource(t, src, "f:t", "l:x:t")
-	if got := summary(h.apply(h.graph(mirrorConfig(src, dest, false)))); !strings.Contains(got, `symlink.app["x"]:create(adopt)`) {
-		t.Fatalf("got %s", got)
-	}
-	os.Remove(filepath.Join(src, "x"))
-	mirrorSource(t, src, entries...)
-	g := h.graph(mirrorConfig(src, dest, false))
-	if got := summary(h.plan(g)); !strings.Contains(got, want) {
-		t.Fatalf("got %s, want %s", got, want)
-	}
-	h.apply(g)
-	checkMirrorWithout(t, h, src, dest, extra...)
-	h.apply(h.graph(""))
-	if got := h.sh("cat " + dest + "/" + restored); got != "original" {
-		t.Fatalf("not restored: %q", got)
-	}
-}
-
-func TestDirectoryMirrorAdoptedLinkBecomesFile(t *testing.T) {
+func TestDirectoryMirrorAdoptedLinkChangesType(t *testing.T) {
+	// A link that was there becomes a file or a directory in the source:
+	// once its removal is decided, one apply converges.
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		adoptedLinkBecomes(t, h, "/opt/tend-mirror-lf", "printf original > /opt/tend-mirror-lf/x",
-			`symlink.app["x"]:delete file.app["x"]:create(adopt)`, "x", nil, "f:x")
-	})
-}
-
-func TestDirectoryMirrorAdoptedLinkBecomesDirectory(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		adoptedLinkBecomes(t, h, "/opt/tend-mirror-ld", "mkdir /opt/tend-mirror-ld/x && printf original > /opt/tend-mirror-ld/x/orig",
-			`symlink.app["x"]:delete directory.app_tree["x"]:create(adopt) file.app["x/in"]:create`, "x/orig", []string{"x/orig"}, "f:x/in")
+		const dest = "/opt/tend-mirror-al"
+		for entry, want := range map[string]string{
+			"f:x":    `symlink.app["x"]:delete file.app["x"]:create`,
+			"f:x/in": `symlink.app["x"]:delete directory.app_tree["x"]:create file.app["x/in"]:create`,
+		} {
+			h.fixture("mkdir -p "+dest+" && ln -s /etc "+dest+"/x", "rm -rf "+dest)
+			src := t.TempDir()
+			mirrorSource(t, src, "f:t", "l:x:t")
+			if got := summary(h.apply(h.graph(mirrorConfig(src, dest, false)))); !strings.Contains(got, `symlink.app["x"]:create(adopt)`) {
+				t.Fatalf("got %s", got)
+			}
+			os.Remove(filepath.Join(src, "x"))
+			mirrorSource(t, src, entry)
+			cfg := mirrorConfig(src, dest, false)
+			h.undecided(h.graph(cfg), `symlink.app["x"]`)
+			if got := summary(h.apply(h.graph(cfg + removed(`symlink.app["x"]`, "delete")))); got != want {
+				t.Fatalf("got %s, want %s", got, want)
+			}
+			checkMirror(t, h, src, dest)
+			h.apply(h.graph(removed("directory.app", "delete")))
+			if h.exists(dest) {
+				t.Fatal("not deleted")
+			}
+		}
 	})
 }
 
@@ -898,7 +876,7 @@ directory "b" {
 
 func TestFileReplaceKeepsAnothersPath(t *testing.T) {
 	// The same for an adopted file: b goes on with the record of x, so
-	// removing it brings back the original.
+	// removing b needs a decision.
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.fixture("printf original > /opt/tend-take-f", "rm -f /opt/tend-take-f /opt/tend-take-g")
 		h.apply(h.graph(`
@@ -922,15 +900,17 @@ file "b" {
 		if got := h.sh("cat /opt/tend-take-f /opt/tend-take-g"); got != "ba" {
 			t.Fatalf("host: %q", got)
 		}
-		h.apply(h.graph(""))
-		if got := h.sh("cat /opt/tend-take-f"); got != "original" || h.exists("/opt/tend-take-g") {
-			t.Fatalf("not restored: %q", got)
+		h.undecided(h.graph(""), "file.b")
+		h.apply(h.graph(removed("file.b", "delete")))
+		if h.exists("/opt/tend-take-f") || h.exists("/opt/tend-take-g") {
+			t.Fatal("left behind")
 		}
 	})
 }
 
-// purgedReplace is a purging directory at dir with a file in it at name.
-func purgedReplace(h *host, dir, name string) *graph.Graph {
+// purgedReplace is a purging directory at dir with a file in it at name,
+// with more in the file's block.
+func purgedReplace(h *host, dir, name, more string) *graph.Graph {
 	return h.graph(`
 directory "d" {
   path            = "` + dir + `"
@@ -939,6 +919,7 @@ directory "d" {
 file "f" {
   path    = "${directory.d.path}/` + name + `"
   content = "f"
+` + more + `
 }`)
 }
 
@@ -949,8 +930,8 @@ func TestDirectoryPurgeFileReplacedInside(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const dir = "/opt/tend-purge-rp"
 		h.fixture("true", "rm -rf "+dir)
-		h.apply(purgedReplace(h, dir, "a"))
-		g := purgedReplace(h, dir, "b")
+		h.apply(purgedReplace(h, dir, "a", ""))
+		g := purgedReplace(h, dir, "b", "")
 		p := h.plan(g)
 		if got := summary(p); got != "file.f:replace" || p.HasDrift() {
 			t.Fatalf("got %s, drift %+v", got, p.Drift)
@@ -964,13 +945,14 @@ func TestDirectoryPurgeFileReplacedInside(t *testing.T) {
 }
 
 func TestDirectoryPurgeAdoptedFileReplacedInside(t *testing.T) {
-	// The same for an adopted file: its old record restores the original
+	// The same for an adopted file whose old path is forgotten: that goes
 	// before the purge runs, so one apply converges.
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const dir = "/opt/tend-purge-rpa"
 		h.fixture("mkdir -p "+dir+" && printf orig > "+dir+"/a", "rm -rf "+dir)
-		h.apply(purgedReplace(h, dir, "a"))
-		g := purgedReplace(h, dir, "b")
+		h.apply(purgedReplace(h, dir, "a", ""))
+		h.undecided(purgedReplace(h, dir, "b", ""), "file.f")
+		g := purgedReplace(h, dir, "b", "  lifecycle {\n    on_remove = \"forget\"\n  }")
 		if got := summary(h.plan(g)); got != "directory.d:update file.f:replace" {
 			t.Fatalf("got %s", got)
 		}
@@ -978,6 +960,5 @@ func TestDirectoryPurgeAdoptedFileReplacedInside(t *testing.T) {
 		if got := h.sh("ls -A " + dir); got != "b\n" {
 			t.Fatalf("host: %q", got)
 		}
-		h.apply(h.graph(""))
 	})
 }

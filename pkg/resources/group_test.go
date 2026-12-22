@@ -111,3 +111,24 @@ func TestUserNeedsItsPrimaryGroup(t *testing.T) {
 		t.Fatalf("needs %+v", got)
 	}
 }
+
+// The group that lets the user tend connects as run sudo is not deleted.
+func TestRefuseAdminGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name, members, login string
+		refused              bool
+	}{
+		{"sudo", "ubuntu,dev", "dev", true},
+		{"wheel", "dev", "dev", true},
+		{"admin", "dev", "dev", true},
+		{"sudo", "ubuntu", "dev", false},
+		{"sudo", "", "dev", false},
+		{"docker", "dev", "dev", false},
+		{"wheel", "root", "root", false},
+	} {
+		err := refuseAdminGroup(tc.name, strings.Split(tc.members, ","), tc.login)
+		if (err != nil) != tc.refused {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}

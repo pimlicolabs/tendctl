@@ -2,7 +2,8 @@
 //
 // A config is one or more directories of *.hcl files, loaded together into
 // one graph: a shared base plus per-host or per-person directories. Top-level
-// blocks are `variable "name" {}`, `locals {}` and `<resource type> "name" {}`.
+// blocks are `variable "name" {}`, `locals {}`, `<resource type> "name" {}`,
+// `import {}` and `removed {}`.
 // Expressions may refer to var.<name>, local.<name>, host.<fact>,
 // <type>.<name>.<attribute> and, in a block with for_each, each.key and
 // each.value. An instance of a for_each block is <type>.<name>["<key>"].
@@ -72,6 +73,20 @@ var lifecycleSchema = &hcl.BodySchema{
 	},
 }
 
+var importSchema = &hcl.BodySchema{
+	Attributes: []hcl.AttributeSchema{
+		{Name: "to", Required: true},
+		{Name: "id"},
+	},
+}
+
+var removedSchema = &hcl.BodySchema{
+	Attributes: []hcl.AttributeSchema{
+		{Name: "from", Required: true},
+		{Name: "on_remove", Required: true},
+	},
+}
+
 var variableSchema = &hcl.BodySchema{
 	Attributes: []hcl.AttributeSchema{
 		{Name: "default"},
@@ -102,6 +117,8 @@ type block struct {
 	// disabled holds the addresses of the block's instances whose `when`
 	// is false.
 	disabled []string
+	// lifecycle is the block's lifecycle, the same for every instance.
+	lifecycle graph.Lifecycle
 	// value is what expressions see: the instance's attributes, or for a
 	// for_each block an object of instances by key.
 	value cty.Value
@@ -121,6 +138,8 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 	top := &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
 		{Type: "variable", LabelNames: []string{"name"}},
 		{Type: "locals"},
+		{Type: "import"},
+		{Type: "removed"},
 	}}
 	names := make([]string, 0, len(opts.Registry))
 	for n := range opts.Registry {
@@ -139,6 +158,7 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 	locals := map[string]localDef{}
 	var blocks []*block
 	byAddr := map[string]*block{}
+	var imports, removed []*hcl.Block
 
 	for _, dir := range opts.Dirs {
 		paths, err := filepath.Glob(filepath.Join(dir, "*.hcl"))
@@ -170,6 +190,14 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 						}
 						locals[name] = localDef{attr: a, dir: filepath.Dir(path)}
 					}
+					continue
+				}
+				if def.Type == "import" {
+					imports = append(imports, def)
+					continue
+				}
+				if def.Type == "removed" {
+					removed = append(removed, def)
 					continue
 				}
 				name := def.Labels[0]
@@ -355,7 +383,118 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 			g.Resources = append(g.Resources, *r)
 		}
 	}
+	g.Imports, d = evalImports(imports, byAddr)
+	diags = append(diags, d...)
+	g.Removed, d = evalRemoved(removed, blocks, byAddr, opts.Registry)
+	diags = append(diags, d...)
 	return &Result{Graph: g, Files: parser.Files()}, diags
+}
+
+// evalImports reads the import blocks. One of a for_each block covers every
+// instance; one of a resource whose `when` is false covers none.
+func evalImports(defs []*hcl.Block, byAddr map[string]*block) ([]graph.Import, hcl.Diagnostics) {
+	var diags hcl.Diagnostics
+	var out []graph.Import
+	seen := map[string]bool{}
+	for _, def := range defs {
+		body, d := def.Body.Content(importSchema)
+		diags = append(diags, d...)
+		if d.HasErrors() {
+			continue
+		}
+		to := body.Attributes["to"]
+		addr, ok := referenceAddress(to.Expr)
+		if !ok {
+			diags = append(diags, errDiag(notReference, to.Expr.Range().Ptr()))
+			continue
+		}
+		blockAddr, _, indexed := strings.Cut(addr, "[")
+		b := byAddr[blockAddr]
+		if b == nil {
+			diags = append(diags, errDiag(fmt.Sprintf("import of undeclared resource %s", blockAddr), to.Expr.Range().Ptr()))
+			continue
+		}
+		var id string
+		if a, ok := body.Attributes["id"]; ok {
+			diags = append(diags, decodeLiteral(a, cty.String, &id)...)
+			if err := b.typ.CheckImport(resource.Import{ID: id}); err != nil {
+				diags = append(diags, errDiag(err.Error(), a.Expr.Range().Ptr()))
+			}
+			if b.forEach && !indexed {
+				diags = append(diags, errDiag(fmt.Sprintf("%s has for_each, and an id names one thing: import each instance by its own address", blockAddr), a.Expr.Range().Ptr()))
+			}
+		}
+		found := b.unknownForEach || slices.Contains(b.disabled, addr)
+		for _, r := range b.instances {
+			if indexed && r.Address() != addr {
+				continue
+			}
+			found = true
+			if seen[r.Address()] {
+				diags = append(diags, errDiag(fmt.Sprintf("%s is imported twice", r.Address()), def.DefRange.Ptr()))
+				continue
+			}
+			seen[r.Address()] = true
+			out = append(out, graph.Import{To: r.Address(), ID: id})
+		}
+		if indexed && !found {
+			diags = append(diags, errDiag(fmt.Sprintf("import of %s, which does not exist", addr), to.Expr.Range().Ptr()))
+		}
+	}
+	return out, diags
+}
+
+// evalRemoved reads the removed blocks, and the on_remove of the resources
+// still in the config of which this host has no instance, or fewer than it
+// had: `when` is false, or a key left for_each.
+func evalRemoved(defs []*hcl.Block, blocks []*block, byAddr map[string]*block, reg resource.Registry) ([]graph.Removed, hcl.Diagnostics) {
+	var diags hcl.Diagnostics
+	var out []graph.Removed
+	seen := map[string]bool{}
+	for _, def := range defs {
+		body, d := def.Body.Content(removedSchema)
+		diags = append(diags, d...)
+		if d.HasErrors() {
+			continue
+		}
+		from := body.Attributes["from"]
+		addr, ok := referenceAddress(from.Expr)
+		if !ok {
+			diags = append(diags, errDiag(notReference, from.Expr.Range().Ptr()))
+			continue
+		}
+		blockAddr, _, indexed := strings.Cut(addr, "[")
+		typ, _, _ := strings.Cut(blockAddr, ".")
+		if _, ok := reg[typ]; !ok {
+			diags = append(diags, errDiag(fmt.Sprintf("unknown resource type %q", typ), from.Expr.Range().Ptr()))
+			continue
+		}
+		if b := byAddr[blockAddr]; b != nil {
+			there := slices.ContainsFunc(b.instances, func(r *graph.Resource) bool { return r.Address() == addr })
+			if !indexed || there {
+				diags = append(diags, errDiag(fmt.Sprintf("%s is still in the config, at %s: delete it there, or set on_remove in its lifecycle block", addr, b.def.DefRange), from.Expr.Range().Ptr()))
+				continue
+			}
+		}
+		if seen[addr] {
+			diags = append(diags, errDiag(fmt.Sprintf("%s has two removed blocks", addr), def.DefRange.Ptr()))
+			continue
+		}
+		seen[addr] = true
+		var on string
+		a := body.Attributes["on_remove"]
+		diags = append(diags, decodeLiteral(a, cty.String, &on)...)
+		if !graph.ValidOnRemove(on) {
+			diags = append(diags, errDiag(graph.OnRemoveHelp, a.Expr.Range().Ptr()))
+		}
+		out = append(out, graph.Removed{From: addr, OnRemove: on})
+	}
+	for _, b := range blocks {
+		if b.lifecycle.OnRemove != "" && (b.forEach || len(b.instances) == 0) {
+			out = append(out, graph.Removed{From: b.address(), OnRemove: b.lifecycle.OnRemove})
+		}
+	}
+	return out, diags
 }
 
 // localDef is one attribute of a locals block.
@@ -477,16 +616,18 @@ func evalOrder(blocks []*block, byAddr map[string]*block) ([]*block, error) {
 
 // evalBlock evaluates one resource block into its instances and value.
 func evalBlock(b *block, ctx *hcl.EvalContext, partial bool) hcl.Diagnostics {
+	diags := evalLifecycle(b)
 	a, ok := b.meta.Attributes["for_each"]
 	if !ok {
-		res, val, diags := evalInstance(b, ctx, b.name, partial)
+		res, val, d := evalInstance(b, ctx, b.name, partial)
 		if res != nil {
 			b.instances, b.value = []*graph.Resource{res}, val
 		}
-		return diags
+		return append(diags, d...)
 	}
 	b.forEach = true
-	v, diags := a.Expr.Value(ctx)
+	v, d := a.Expr.Value(ctx)
+	diags = append(diags, d...)
 	if diags.HasErrors() {
 		return diags
 	}
@@ -521,6 +662,35 @@ func evalBlock(b *block, ctx *hcl.EvalContext, partial bool) hcl.Diagnostics {
 		}
 	}
 	b.value = cty.ObjectVal(objs)
+	return diags
+}
+
+// evalLifecycle reads the lifecycle block, which depends on nothing: it is
+// known for a block without instances too.
+func evalLifecycle(b *block) hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	for _, lb := range b.meta.Blocks {
+		lc, d := lb.Body.Content(lifecycleSchema)
+		diags = append(diags, d...)
+		if a, ok := lc.Attributes["prevent_destroy"]; ok {
+			var v bool
+			diags = append(diags, decodeLiteral(a, cty.Bool, &v)...)
+			b.lifecycle.PreventDestroy = v
+		}
+		if a, ok := lc.Attributes["on_remove"]; ok {
+			var v string
+			diags = append(diags, decodeLiteral(a, cty.String, &v)...)
+			if !graph.ValidOnRemove(v) {
+				diags = append(diags, errDiag(graph.OnRemoveHelp, a.Expr.Range().Ptr()))
+			}
+			b.lifecycle.OnRemove = v
+		}
+		if a, ok := lc.Attributes["ignore_changes"]; ok {
+			var v []string
+			diags = append(diags, decodeLiteral(a, cty.List(cty.String), &v)...)
+			b.lifecycle.IgnoreChanges = v
+		}
+	}
 	return diags
 }
 
@@ -588,7 +758,7 @@ func evalInstance(b *block, ctx *hcl.EvalContext, name string, partial bool) (*g
 		return nil, none, append(diags, errDiag(fmt.Sprintf("%s refers to %s, which is disabled", b.address(), strings.Join(b.disabledRefs, ", ")), b.def.DefRange.Ptr()))
 	}
 
-	res := &graph.Resource{Type: b.typ.Name, Name: name}
+	res := &graph.Resource{Type: b.typ.Name, Name: name, Lifecycle: b.lifecycle}
 	for _, kind := range []string{"depends_on", "triggers"} {
 		a, ok := b.meta.Attributes[kind]
 		if !ok {
@@ -605,29 +775,6 @@ func evalInstance(b *block, ctx *hcl.EvalContext, name string, partial bool) (*g
 			}
 		}
 	}
-	for _, lb := range b.meta.Blocks {
-		lc, d := lb.Body.Content(lifecycleSchema)
-		diags = append(diags, d...)
-		if a, ok := lc.Attributes["prevent_destroy"]; ok {
-			var v bool
-			diags = append(diags, decodeLiteral(a, cty.Bool, &v)...)
-			res.Lifecycle.PreventDestroy = v
-		}
-		if a, ok := lc.Attributes["on_remove"]; ok {
-			var v string
-			diags = append(diags, decodeLiteral(a, cty.String, &v)...)
-			if v != graph.OnRemoveDelete && v != graph.OnRemoveForget {
-				diags = append(diags, errDiag(fmt.Sprintf("on_remove must be %q or %q", graph.OnRemoveDelete, graph.OnRemoveForget), a.Expr.Range().Ptr()))
-			}
-			res.Lifecycle.OnRemove = v
-		}
-		if a, ok := lc.Attributes["ignore_changes"]; ok {
-			var v []string
-			diags = append(diags, decodeLiteral(a, cty.List(cty.String), &v)...)
-			res.Lifecycle.IgnoreChanges = v
-		}
-	}
-
 	// The spec.
 	fields := resource.Fields(b.typ.SpecType)
 	schema := &hcl.BodySchema{}
@@ -714,7 +861,7 @@ func addressList(expr hcl.Expression, byAddr map[string]*block) ([]string, hcl.D
 	for _, e := range exprs {
 		addr, ok := referenceAddress(e)
 		if !ok {
-			diags = append(diags, errDiag(`expected a resource reference, such as file.caddyfile or file.site["code"]`, e.Range().Ptr()))
+			diags = append(diags, errDiag(notReference, e.Range().Ptr()))
 			continue
 		}
 		blockAddr, _, _ := strings.Cut(addr, "[")
@@ -726,6 +873,8 @@ func addressList(expr hcl.Expression, byAddr map[string]*block) ([]string, hcl.D
 	}
 	return out, diags
 }
+
+const notReference = `expected a resource reference, such as file.caddyfile or file.site["code"]`
 
 func referenceAddress(e hcl.Expression) (string, bool) {
 	tr, d := hcl.AbsTraversalForExpr(e)

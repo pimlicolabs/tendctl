@@ -40,7 +40,7 @@ var errFlatpakMissing = fmt.Errorf("%s is not installed: install it first, with 
 // flatpakNeeded is Delete's error while flatpak is not installed and what
 // the resource made remains.
 func flatpakNeeded(typeName, id string) error {
-	return fmt.Errorf(`%s is needed to remove %s %q: remove it before %s (depends_on), or set lifecycle { on_remove = "forget" }`, "flatpak", typeName, id, "flatpak")
+	return fmt.Errorf(`%s is needed to remove %s %q: remove it before %s (depends_on), or forget it (on_remove = "forget")`, "flatpak", typeName, id, "flatpak")
 }
 
 // flatpakID is the ID of a remote or ref in user's installation, or the
@@ -232,21 +232,6 @@ func (in *installation) writeFile(name string, content []byte) error {
 	return err
 }
 
-// removeFile removes the file name, relative to the installation; one
-// already gone is fine.
-func (in *installation) removeFile(name string) error {
-	var err error
-	if in.root == nil {
-		err = os.Remove(in.path(name))
-	} else {
-		err = in.root.Remove(in.rel(name))
-	}
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	return err
-}
-
 // remoteLine is a line of flatpak remote-list --columns=name,url,options.
 type remoteLine struct {
 	URL     string
@@ -295,26 +280,6 @@ func remoteInConfig(config []byte, name string) bool {
 		}
 	}
 	return false
-}
-
-// withoutRemoteKey returns an ostree repository config without the lines
-// that set key in the section of remote name, and whether it had any.
-func withoutRemoteKey(config []byte, name, key string) ([]byte, bool) {
-	section := `[remote "` + name + `"]`
-	lines := strings.SplitAfter(string(config), "\n")
-	in, found := false, false
-	out := lines[:0]
-	for _, line := range lines {
-		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "[") {
-			in = t == section
-		} else if k, _, ok := strings.Cut(t, "="); in && ok && strings.TrimSpace(k) == key {
-			found = true
-			continue
-		}
-		out = append(out, line)
-	}
-	return []byte(strings.Join(out, "")), found
 }
 
 // flatpakRef is an installed ref, as flatpak list

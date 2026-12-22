@@ -56,7 +56,7 @@ func Run(version string) int {
 }
 
 // Exit codes besides 0 (success) and 1 (error). plan --detailed-exitcode
-// exits 2 when there are changes.
+// exits 2 when an apply has something to do.
 const (
 	exitChanges     = 2
 	exitUnreachable = 3 // the host could not be reached; retrying may help
@@ -166,6 +166,6 @@ func Root(version string) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.AddCommand(planCmd(), applyCmd(), ownCmd(), validateCmd(), fmtCmd(), schemaCmd(), factsCmd(), testCmd(), agentCmd())
+	root.AddCommand(planCmd(), applyCmd(), importCmd(), validateCmd(), fmtCmd(), schemaCmd(), factsCmd(), testCmd(), agentCmd())
 	return root
 }

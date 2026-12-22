@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -20,7 +19,6 @@ import (
 	modsemver "golang.org/x/mod/semver"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // CargoPackageSpec is a Rust program cargo install builds, for every user
@@ -126,24 +124,16 @@ type cargoObserved struct {
 	Problems        []string `json:"problems,omitempty"`
 }
 
-// cargoData is the undo data: empty for a crate tend installed.
-type cargoData struct {
-	// Original is an adopted crate as cargo recorded it when tend took it on.
-	Original *cargoRecord `json:"original,omitempty"`
-}
-
 // cargoRecord is a crate's install as cargo's tracker, .crates2.json,
 // records it.
 type cargoRecord struct {
-	Version           string   `json:"version"`
-	SourceID          string   `json:"source_id"`
-	Features          []string `json:"features,omitempty"`
-	NoDefaultFeatures bool     `json:"no_default_features,omitempty"`
-	AllFeatures       bool     `json:"all_features,omitempty"`
-	Profile           string   `json:"profile,omitempty"`
-	// Bins are the executables cargo installed for it, sorted: some of the
-	// crate's only when it was built with --bin.
-	Bins []string `json:"bins,omitempty"`
+	Version           string
+	SourceID          string
+	Features          []string
+	NoDefaultFeatures bool
+	AllFeatures       bool
+	// Bins are the executables cargo installed for it, sorted.
+	Bins []string
 }
 
 // key is the record's key in the tracker: "<name> <version> (<source id>)".
@@ -180,8 +170,8 @@ func cargoVersion(v string) string {
 type cargoImpl struct{}
 
 // CargoPackage manages a Rust program cargo install builds.
-var CargoPackage = resource.Define[CargoPackageSpec, cargoObserved, cargoData]("cargo_package",
-	"A Rust program installed with cargo install, built from crates.io, a git repository or a local directory: for every user, as root, into /usr/local, with its executables in /usr/local/bin; or for one user, as them, into ~/.local, with its executables in ~/.local/bin. cargo must be installed first: the user's rustup cargo when there is one, else the one on PATH. tend manages its version when set, its source, its features, and that its executables are in place, reading cargo's own records, so plans work before cargo is installed. Removing a crate tend installed uninstalls it; removing an adopted one rebuilds it as cargo had recorded it, if tend changed it. A change in triggers rebuilds it.",
+var CargoPackage = resource.Define[CargoPackageSpec, cargoObserved, struct{}]("cargo_package",
+	"A Rust program installed with cargo install, built from crates.io, a git repository or a local directory: for every user, as root, into /usr/local, with its executables in /usr/local/bin; or for one user, as them, into ~/.local, with its executables in ~/.local/bin. cargo must be installed first: the user's rustup cargo when there is one, else the one on PATH. tend manages its version when set, its source, its features, and that its executables are in place, reading cargo's own records, so plans work before cargo is installed. A change in triggers rebuilds it. Removing it uninstalls the crate.",
 	false, cargoImpl{})
 
 func (cargoImpl) ID(s *CargoPackageSpec) string {
@@ -201,7 +191,6 @@ type cratesJSON struct {
 		Features          []string `json:"features"`
 		AllFeatures       bool     `json:"all_features"`
 		NoDefaultFeatures bool     `json:"no_default_features"`
-		Profile           string   `json:"profile"`
 	} `json:"installs"`
 }
 
@@ -237,7 +226,6 @@ func parseCrates(path string, content []byte, name string) ([]cargoRecord, error
 			Features:          slices.Sorted(slices.Values(in.Features)),
 			NoDefaultFeatures: in.NoDefaultFeatures,
 			AllFeatures:       in.AllFeatures,
-			Profile:           in.Profile,
 			Bins:              slices.Sorted(slices.Values(in.Bins)),
 		}
 		if len(rec.Features) == 0 {
@@ -581,9 +569,6 @@ type cargoBuild struct {
 	Features          []string
 	NoDefaultFeatures bool
 	AllFeatures       bool
-	Profile           string
-	// Bins are the executables to install (--bin), all when empty.
-	Bins []string
 }
 
 // cratesIOSource is crates.io, by the name cargo records for it.
@@ -602,9 +587,8 @@ func specBuild(s *CargoPackageSpec) cargoBuild {
 	return b
 }
 
-// recordBuild is the build that makes r again, with its executables alone:
-// a git source at its tag, else at its commit. ok is false for a source
-// tend does not know.
+// recordBuild is the build that makes r again: a git source at its tag,
+// else at its commit. ok is false for a source tend does not know.
 func recordBuild(r cargoRecord) (b cargoBuild, ok bool) {
 	src := parseCrateSource(r.SourceID)
 	if src.Kind == "" {
@@ -614,8 +598,7 @@ func recordBuild(r cargoRecord) (b cargoBuild, ok bool) {
 		src.Rev = src.Commit
 	}
 	src.Branch = ""
-	return cargoBuild{Source: src, Version: r.Version, Features: r.Features, NoDefaultFeatures: r.NoDefaultFeatures,
-		AllFeatures: r.AllFeatures, Profile: r.Profile, Bins: r.Bins}, true
+	return cargoBuild{Source: src, Version: r.Version, Features: r.Features, NoDefaultFeatures: r.NoDefaultFeatures, AllFeatures: r.AllFeatures}, true
 }
 
 // args are cargo install's arguments for b: name into root. force makes
@@ -633,12 +616,6 @@ func (b cargoBuild) args(name, root string, locked, force bool) []string {
 	}
 	if len(b.Features) > 0 {
 		args = append(args, "--features", strings.Join(b.Features, ","))
-	}
-	if b.Profile != "" && b.Profile != "release" {
-		args = append(args, "--profile", b.Profile)
-	}
-	for _, bin := range b.Bins {
-		args = append(args, "--bin", bin)
 	}
 	switch src := b.Source; {
 	case src.Kind == "git":
@@ -688,7 +665,6 @@ func cargoConverge(s *CargoPackageSpec, current cargoObserved, cur *cargoRecord)
 	if !ok {
 		return spec, want
 	}
-	b.Profile, b.Bins = spec.Profile, nil
 	expect = cur.observe(s)
 	switch {
 	case current.Source != want.Source:
@@ -716,36 +692,6 @@ func cargoConverge(s *CargoPackageSpec, current cargoObserved, cur *cargoRecord)
 		b.AllFeatures, expect.AllFeatures = spec.AllFeatures, want.AllFeatures
 	}
 	return b, expect
-}
-
-// cargoRestoreBuild is the build that makes o, an adopted crate as cargo
-// recorded it, again over cur, the install there now: its source,
-// features, profile and executables, and its version when s, the last
-// applied spec, pins one. Without a pin, the version or commit cur has
-// from o's source stays, with its executables: tend did not change it
-// (conventions 3.5).
-func cargoRestoreBuild(o, cur cargoRecord, s *CargoPackageSpec) (cargoBuild, error) {
-	b, ok := recordBuild(o)
-	if !ok {
-		return cargoBuild{}, fmt.Errorf("cargo cannot install from source %s", o.SourceID)
-	}
-	now := parseCrateSource(cur.SourceID)
-	keep := s.Version == "" && b.Source.base() == now.base() && !(b.Source.Kind == "git" && (s.Tag != "" || s.Rev != ""))
-	switch b.Source.Kind {
-	case "git":
-		if keep {
-			b.Source.Tag, b.Source.Rev, b.Version, b.Bins = "", now.Commit, cur.Version, cur.Bins
-		}
-	case "path":
-		if s.Version == "" {
-			b.Version = "" // what the directory holds now
-		}
-	default:
-		if keep {
-			b.Version, b.Bins = cur.Version, cur.Bins
-		}
-	}
-	return b, nil
 }
 
 // findCargo finds the cargo sc's owner runs: rustup's in their
@@ -877,12 +823,10 @@ func cargoRun(c *resource.Ctx, sc scope, cargo string, args []string) error {
 // cargoInstalled checks what cargo installed for s: the install Read
 // picks for expect must show as expect, and the others cargo records for
 // its name are uninstalled, as cargo leaves them when a version replaces
-// none of their executables: tend keeps one install of a crate. bins, when
-// set, are the executables the install keeps: cargo adds those of a build
-// to the ones recorded for the same version and source, and the others
-// are uninstalled. Then the executables get the labels the policy assigns:
-// cargo moves them out of the build directory with its label.
-func cargoInstalled(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec, expect cargoObserved, bins []string) error {
+// none of their executables: tend keeps one install of a crate. Then the
+// executables get the labels the policy assigns: cargo moves them out of
+// the build directory with its label.
+func cargoInstalled(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec, expect cargoObserved) error {
 	in, others, ok, err := cargoRead(sc, s, expect)
 	if err != nil {
 		return err
@@ -896,17 +840,8 @@ func cargoInstalled(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec
 		return err
 	}
 	for _, other := range others {
-		if err := cargoUninstall(c, sc, cargo, crateTarget(s.Name, other.Version), other.Bins, false); err != nil {
+		if err := cargoUninstall(c, sc, cargo, crateTarget(s.Name, other.Version), other.Bins); err != nil {
 			return err
-		}
-	}
-	if bins != nil {
-		extra := slices.DeleteFunc(slices.Clone(in.Bins), func(b string) bool { return slices.Contains(bins, b) })
-		if len(extra) > 0 {
-			if err := cargoUninstall(c, sc, cargo, crateTarget(s.Name, in.Version), extra, true); err != nil {
-				return err
-			}
-			in.Bins = slices.DeleteFunc(in.Bins, func(b string) bool { return slices.Contains(extra, b) })
 		}
 	}
 	if got.Problems, err = cargoProblems(sc.Bin, in.Bins); err != nil {
@@ -955,88 +890,46 @@ func cargoInstall(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec, 
 	converged := cur != nil && cargoMismatch("", current, want) == nil
 	b, expect := cargoConverge(s, current, cur)
 	if converged && !missing {
-		return cargoInstalled(c, sc, cargo, s, expect, nil)
+		return cargoInstalled(c, sc, cargo, s, expect)
 	}
 	return cargoBuildOver(c, sc, cargo, s, b.args(s.Name, sc.Prefix, *s.Locked, converged), expect, cur)
 }
 
 // cargoBuildOver runs cargo install with args over cur, the install of s's
 // crate there before (nil: none), and checks that cargo installed expect.
-// When the build or the check fails, what cargo changed is put back
-// (conventions 3.11): cargo itself leaves the root as it was when a build
-// fails, but a build that succeeds may install what the check refuses.
+// cargo leaves the root as it was when a build fails, but a build that
+// succeeds may install what the check refuses: that is uninstalled when
+// nothing was there before, so that the next plan does not adopt it.
 func cargoBuildOver(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec, args []string, expect cargoObserved, cur *cargoRecord) error {
-	before, err := readCrate(sc, s.Name)
-	if err != nil {
-		return err
-	}
-	err = cargoRun(c, sc, cargo, args)
+	err := cargoRun(c, sc, cargo, args)
 	if err == nil {
-		err = cargoInstalled(c, sc, cargo, s, expect, nil)
+		err = cargoInstalled(c, sc, cargo, s, expect)
 	}
-	if err == nil {
-		return nil
-	}
-	if perr := cargoPutBack(c, sc, cargo, s, before, cur); perr != nil {
-		return fmt.Errorf("%w\nputting back what was there: %v", err, perr)
+	if err != nil && cur == nil {
+		installs, uerr := readCrate(sc, s.Name)
+		if uerr == nil {
+			uerr = cargoUninstallAll(c, sc, cargo, s.Name, installs)
+		}
+		if uerr != nil {
+			return fmt.Errorf("%w\nremoving what it left: %v", err, uerr)
+		}
 	}
 	return err
 }
 
-// cargoPutBack puts s's crate back as it was before a build tend ran:
-// before are cargo's records of it then, cur the one tend manages, nil
-// when there was none. Unchanged since, nothing is done. Else what the
-// build installed is uninstalled when there was none, or cur rebuilt as
-// cargo recorded it, so that the next plan never adopts tend's build as
-// the original. --force rebuilds it even when tend's build left cargo the
-// same record (a trigger's): its executables were cur's a moment ago.
-func cargoPutBack(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec, before []cargoRecord, cur *cargoRecord) error {
-	after, err := readCrate(sc, s.Name)
-	if err != nil || reflect.DeepEqual(after, before) {
-		return err
-	}
-	if cur == nil {
-		return cargoUninstallAll(c, sc, cargo, s.Name, after)
-	}
-	b, ok := recordBuild(*cur)
-	if !ok {
-		return fmt.Errorf("cargo cannot install from source %s", cur.SourceID)
-	}
-	return cargoRebuild(c, sc, cargo, s, b, *cur, true)
-}
-
-func (cargoImpl) Create(c *resource.Ctx, s *CargoPackageSpec, existing *cargoObserved) (cargoData, error) {
-	sc, err := needScope(c, s.User)
-	if err != nil {
-		return cargoData{}, err
-	}
-	want, _ := cargoImpl{}.Desired(c, s)
-	var d cargoData
+func (cargoImpl) Create(c *resource.Ctx, s *CargoPackageSpec, existing *cargoObserved) (struct{}, error) {
 	var current cargoObserved
 	if existing != nil {
-		in, _, ok, err := cargoRead(sc, s, want)
-		if err != nil {
-			return cargoData{}, err
-		}
-		if !ok {
-			return cargoData{}, fmt.Errorf("%s disappeared from %s", s.Name, filepath.Join(sc.Prefix, cratesFile))
-		}
-		d.Original, current = &in, *existing
+		current = *existing
+		want, _ := cargoImpl{}.Desired(c, s)
 		if cargoMismatch("", current, want) == nil {
-			return d, nil
+			return struct{}{}, nil
 		}
 	}
-	cargo, err := findCargo(sc)
-	if err != nil {
-		return cargoData{}, err
-	}
-	if err := cargoInstall(c, sc, cargo, s, current, d.Original); err != nil {
-		return cargoData{}, err
-	}
-	return d, nil
+	return struct{}{}, cargoImpl{}.Update(c, s, current, struct{}{})
 }
 
-func (cargoImpl) Update(c *resource.Ctx, s *CargoPackageSpec, current cargoObserved, _ cargoData) error {
+func (cargoImpl) Update(c *resource.Ctx, s *CargoPackageSpec, current cargoObserved, _ struct{}) error {
 	sc, err := needScope(c, s.User)
 	if err != nil {
 		return err
@@ -1079,21 +972,15 @@ func (cargoImpl) Trigger(c *resource.Ctx, s *CargoPackageSpec) error {
 	return cargoBuildOver(c, sc, cargo, s, b.args(s.Name, sc.Prefix, *s.Locked, true), expect, &in)
 }
 
-// cargoUninstall uninstalls target, name or name@version, from sc's root:
-// all of it, whose executables are bins, or with only, the executables
-// bins alone (--bin). An executable deleted by hand gets an empty file in
-// its place first: cargo uninstall stops at it, as corrupt metadata.
-func cargoUninstall(c *resource.Ctx, sc scope, cargo, target string, bins []string, only bool) error {
+// cargoUninstall uninstalls target, name or name@version, whose
+// executables are bins, from sc's root. An executable deleted by hand gets
+// an empty file in its place first: cargo uninstall stops at it, as
+// corrupt metadata.
+func cargoUninstall(c *resource.Ctx, sc scope, cargo, target string, bins []string) error {
 	if err := cargoPlaceholders(sc, bins); err != nil {
 		return err
 	}
-	args := []string{"uninstall", "--root", sc.Prefix}
-	if only {
-		for _, b := range bins {
-			args = append(args, "--bin", b)
-		}
-	}
-	args = append(args, target)
+	args := []string{"uninstall", "--root", sc.Prefix, target}
 	c.Logf("%s %s", cargo, strings.Join(args, " "))
 	_, err := c.Run(sc.command(cargo, args))
 	return err
@@ -1108,7 +995,7 @@ func cargoUninstallAll(c *resource.Ctx, sc scope, cargo, name string, installs [
 		if len(installs) > 1 {
 			target = crateTarget(name, in.Version)
 		}
-		if err := cargoUninstall(c, sc, cargo, target, in.Bins, false); err != nil {
+		if err := cargoUninstall(c, sc, cargo, target, in.Bins); err != nil {
 			return err
 		}
 	}
@@ -1153,12 +1040,7 @@ func cargoPlaceholders(sc scope, bins []string) error {
 	return nil
 }
 
-// cargoRemoving is the error when cargo is needed to remove s and is gone.
-func cargoRemoving(s *CargoPackageSpec) error {
-	return fmt.Errorf("cargo is needed to remove cargo_package %q: remove it before cargo (depends_on), or set lifecycle { on_remove = \"forget\" }", cargoImpl{}.ID(s))
-}
-
-func (cargoImpl) Delete(c *resource.Ctx, s *CargoPackageSpec, own state.Ownership, d cargoData) error {
+func (cargoImpl) Delete(c *resource.Ctx, s *CargoPackageSpec, _ struct{}) error {
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
 		return err
@@ -1167,51 +1049,9 @@ func (cargoImpl) Delete(c *resource.Ctx, s *CargoPackageSpec, own state.Ownershi
 	if err != nil || len(installs) == 0 {
 		return err
 	}
-	if own == state.Owned {
-		cargo, err := findCargo(sc)
-		if err != nil {
-			return cargoRemoving(s)
-		}
-		return cargoUninstallAll(c, sc, cargo, s.Name, installs)
-	}
-	want, _ := cargoImpl{}.Desired(c, s)
-	cur, _ := cargoPick(installs, s, want)
-	o := d.Original
-	if o == nil || !cargoRestoreNeeded(*o, cur, s) {
-		return nil
-	}
 	cargo, err := findCargo(sc)
 	if err != nil {
-		return cargoRemoving(s)
+		return fmt.Errorf("cargo is needed to remove cargo_package %q: remove it before cargo (depends_on), or forget it (on_remove = \"forget\")", cargoImpl{}.ID(s))
 	}
-	b, err := cargoRestoreBuild(*o, cur, s)
-	if err == nil {
-		err = cargoRebuild(c, sc, cargo, s, b, *o, false)
-	}
-	if err != nil {
-		return fmt.Errorf("cannot restore %s: %w; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", s.Name, err)
-	}
-	return nil
-}
-
-// cargoRestoreNeeded reports whether cur, the install there now, differs
-// from o, an adopted install, in what s, the last applied spec, manages:
-// source, features, default features, and the version when s pins one.
-func cargoRestoreNeeded(o, cur cargoRecord, s *CargoPackageSpec) bool {
-	return cargoMismatch("", cur.observe(s), o.observe(s)) != nil
-}
-
-// cargoRebuild runs b, which makes o, a crate as cargo recorded it, again,
-// and checks it as cargoInstalled does, with b's executables alone: what
-// tend's own install left beside them is uninstalled.
-func cargoRebuild(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec, b cargoBuild, o cargoRecord, force bool) error {
-	if b.Source.Kind == "path" {
-		if fi, err := os.Stat(b.Source.URL.Path); err != nil || !fi.IsDir() {
-			return fmt.Errorf("%s no longer exists", b.Source.URL.Path)
-		}
-	}
-	if err := cargoRun(c, sc, cargo, b.args(s.Name, sc.Prefix, *s.Locked, force)); err != nil {
-		return err
-	}
-	return cargoInstalled(c, sc, cargo, s, o.observe(s), b.Bins)
+	return cargoUninstallAll(c, sc, cargo, s.Name, installs)
 }

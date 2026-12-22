@@ -6,12 +6,11 @@ import (
 	"path/filepath"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // SymlinkSpec is a symbolic link.
 type SymlinkSpec struct {
-	Path   string `hcl:"path" json:"path" doc:"Absolute path of the link. Its parent directory must exist."`
+	Path   string `hcl:"path" json:"path" doc:"Absolute path of the link. Its parent directory must exist. Anything but a symbolic link at the path is an error."`
 	Target string `hcl:"target" json:"target" doc:"What the link points to, written into the link as is."`
 }
 
@@ -26,22 +25,14 @@ func (s *SymlinkSpec) Normalize() error {
 }
 
 type linkObserved struct {
-	// Target is empty when something other than a symlink is at the path.
 	Target string `json:"target"`
-}
-
-type linkData struct {
-	// Backup holds what was at the path when it was not a symlink.
-	Backup string `json:"backup,omitempty"`
-	// Target is the original target when an existing symlink was adopted.
-	Target string `json:"target,omitempty"`
 }
 
 type linkImpl struct{}
 
 // Symlink manages a symbolic link.
-var Symlink = resource.Define[SymlinkSpec, linkObserved, linkData]("symlink",
-	"A symbolic link. Removing it deletes the link, or restores what was at the path before tend managed it.",
+var Symlink = resource.Define[SymlinkSpec, linkObserved, struct{}]("symlink",
+	"A symbolic link. Removing it deletes the link.",
 	true, linkImpl{})
 
 func (linkImpl) ID(s *SymlinkSpec) string { return s.Path }
@@ -52,7 +43,7 @@ func (linkImpl) Read(c *resource.Ctx, s *SymlinkSpec) (linkObserved, bool, error
 		return linkObserved{}, false, err
 	}
 	if fi.Mode()&os.ModeSymlink == 0 {
-		return linkObserved{}, true, nil
+		return linkObserved{}, false, fmt.Errorf("%s exists but is not a symbolic link", s.Path)
 	}
 	target, err := os.Readlink(s.Path)
 	return linkObserved{Target: target}, true, err
@@ -62,26 +53,15 @@ func (linkImpl) Desired(c *resource.Ctx, s *SymlinkSpec) (linkObserved, error) {
 	return linkObserved{Target: s.Target}, nil
 }
 
-func (linkImpl) Create(c *resource.Ctx, s *SymlinkSpec, existing *linkObserved) (linkData, error) {
-	var d linkData
+func (linkImpl) Create(c *resource.Ctx, s *SymlinkSpec, _ *linkObserved) (struct{}, error) {
+	var none struct{}
 	if err := checkParent(s.Path); err != nil {
-		return d, err
+		return none, err
 	}
-	if existing != nil {
-		if existing.Target != "" {
-			d.Target = existing.Target
-		} else {
-			b, err := moveToBackup(c, s.Path, s.Path)
-			if err != nil {
-				return d, err
-			}
-			d.Backup = b
-		}
-	}
-	return d, link(s.Path, s.Target)
+	return none, link(s.Path, s.Target)
 }
 
-func (linkImpl) Update(c *resource.Ctx, s *SymlinkSpec, _ linkObserved, _ linkData) error {
+func (linkImpl) Update(c *resource.Ctx, s *SymlinkSpec, _ linkObserved, _ struct{}) error {
 	return link(s.Path, s.Target)
 }
 
@@ -107,12 +87,10 @@ func link(path, target string) error {
 	return nil
 }
 
-func (linkImpl) Delete(c *resource.Ctx, s *SymlinkSpec, own state.Ownership, d linkData) error {
-	switch {
-	case own == state.Adopted && d.Backup != "":
-		return restoreBackup(d.Backup, s.Path)
-	case own == state.Adopted && d.Target != "":
-		return link(s.Path, d.Target)
+func (linkImpl) Delete(c *resource.Ctx, s *SymlinkSpec, _ struct{}) error {
+	there, err := isStill(c, s.Path, "symbolic link", func(m os.FileMode) bool { return m&os.ModeSymlink != 0 })
+	if err != nil || !there {
+		return err
 	}
 	return removeFile(s.Path)
 }

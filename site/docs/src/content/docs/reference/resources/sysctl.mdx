@@ -14,7 +14,7 @@ A kernel parameter: its live value in `/proc/sys`, and a drop-in, `/etc/sysctl.d
 
 An apply fails when a file applied after the drop-in sets the key to another value: one sorting after it, ufw's sysctl file while ufw is enabled, or, where tuned is installed, `/etc/sysctl.conf`, which tuned applies last at each start. A key that a module provides, such as net.bridge.bridge-nf-call-iptables, needs the module loaded first: a `kernel_module` in `depends_on`.
 
-Removing it deletes the drop-in, or restores the file that was at its path, and writes back the value the key had before tend set it, with those of the keys the kernel changes with it, such as vm.`dirty_ratio` with vm.`dirty_bytes`.
+Removing it deletes the drop-in; the live value stays until something sets it, such as the next boot.
 
 ## Example
 

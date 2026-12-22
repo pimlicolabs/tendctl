@@ -195,32 +195,29 @@ func fstabOptions(content []byte, path string) []string {
 	return nil
 }
 
-// editFstab replaces /etc/fstab with what edit makes of it, and makes
-// systemd read it again when it changed: systemd generates mount and swap
-// units from it. A missing file is created, mode 0644 and root's, unless
-// edit leaves it empty. In a removal, a missing file stays missing, and a
-// file tend created that the edit empties is deleted (dropEmptied).
-func editFstab(c *resource.Ctx, edit func(old []byte) []byte, removal bool) error {
+// editFstab makes /etc/fstab hold what r wants, and makes systemd read it
+// again when it changed: systemd generates mount and swap units from it. A
+// missing file is created, mode 0644 and root's, when r wants a line. A file
+// tend created that r empties is deleted (dropEmptied).
+func editFstab(c *resource.Ctx, r lineRule) error {
 	_, exists, err := readText(fstabPath)
 	if err != nil {
 		return err
 	}
 	var newMeta *idMeta
 	if !exists {
-		if removal || len(edit(nil)) == 0 {
+		if r.Want == nil {
 			return nil
 		}
 		newMeta = &idMeta{UID: 0, GID: 0, Mode: 0o644}
 	}
-	drop := false
-	if removal {
-		if drop, err = dropEmptied(c, fstabPath); err != nil {
-			return err
-		}
+	drop, err := dropEmptied(c, fstabPath)
+	if err != nil {
+		return err
 	}
 	changed, emptied := false, false
 	if _, err := editFile(fstabPath, newMeta, "", func(old []byte) ([]byte, error) {
-		out := edit(old)
+		out, _ := convergeLines(old, r)
 		changed = old == nil || string(out) != string(old)
 		if drop && len(out) == 0 {
 			emptied = true

@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 An incoming TCP or UDP port, or range, the host firewall allows, saved so it survives a reboot and live while the firewall runs: a ufw rule on the Debian family, a rich rule in firewalld's default zone on the RHEL family, whether or not a firewall resource turns it on.
 
-Without a source it covers IPv4 and IPv6; with one, that address's family. Rules tend did not create are left alone, except a ufw deny, reject or limit rule for the same port and source, which ufw replaces with this one until removal puts it back.
+Without a source it covers IPv4 and IPv6; with one, that address's family. Other rules are left alone, except a ufw deny, reject or limit rule for the same port and source, which ufw replaces with this one.
 
-Removing it deletes only what tend added; tend will not delete the last rule letting new ssh connections in while the firewall is on.
+Removing it deletes the rule, saved and live; that fails for the last rule letting new ssh connections in while the firewall is on and denies the rest: turn the firewall off first, or keep the rule with `on_remove` = `"forget"`.
 
 ## Example
 

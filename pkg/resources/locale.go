@@ -14,7 +14,6 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 const (
@@ -24,6 +23,12 @@ const (
 	// need, which Ubuntu's locale-gen compiles too.
 	localeSupportedD = "/var/lib/locales/supported.d"
 )
+
+// localeAliases lists other names of locales, "<alias> <locale>" a line.
+// locale-gen hands it to localedef, which stores a locale under its aliases
+// too: de_DE also as deutsch and german. Ubuntu 26.04 no longer has it. Unit
+// tests point it elsewhere.
+var localeAliases = "/usr/share/locale/locale.alias"
 
 // localeSupported are glibc's lists of the locales it can compile, as
 // "<locale> <charset>" lines: the distribution's, then the administrator's.
@@ -57,28 +62,19 @@ type localeObserved struct {
 	Enabled *bool `json:"enabled,omitempty"`
 }
 
-// localeData is what the Debian family had before tend managed the locale,
-// which removal puts back; it is empty on the RHEL family. Empty, as tend
-// own leaves it, it records nothing to put back: removal disables the
-// locale and deletes it, as one tend created.
-type localeData struct {
-	// Generated: it was compiled.
-	Generated bool `json:"generated,omitempty"`
-	// Enabled: a line of /etc/locale.gen enabled it.
-	Enabled bool `json:"enabled,omitempty"`
-	// Line is the commented line of /etc/locale.gen that named it, as it
-	// was, when none enabled it.
-	Line string `json:"line,omitempty"`
-	// Unlisted: no line of /etc/locale.gen named it, and tend added one.
-	Unlisted bool `json:"unlisted,omitempty"`
-}
-
 type localeImpl struct{}
 
 // Locale manages a compiled locale.
-var Locale = resource.Define[LocaleSpec, localeObserved, localeData]("locale",
-	"A compiled locale programs can use, such as \"de_DE.UTF-8\". On the Debian family it is enabled in /etc/locale.gen, so locale-gen keeps it when the locales package (install it first) is upgraded, and compiled with locale-gen. On the RHEL family tend installs its language's langpack, glibc-langpack-<language>. Removing it disables and deletes a locale tend compiled, and leaves an adopted one as it was. On the RHEL family removing it leaves the langpack installed, since every locale of its language shares it: to remove the langpack, manage it with a dnf_package. Make it the default with system_locale.",
+var Locale = resource.Define[LocaleSpec, localeObserved, struct{}]("locale",
+	"A compiled locale programs can use, such as \"de_DE.UTF-8\". On the Debian family it is enabled in /etc/locale.gen, so locale-gen keeps it when the locales package (install it first) is upgraded, and compiled with locale-gen. On the RHEL family tend installs its language's langpack, glibc-langpack-<language>. Make it the default with system_locale. Removing it disables and deletes the locale, unless it is the host's default (LANG) or an Ubuntu language pack needs it. On the RHEL family removing it leaves the langpack, which every locale of its language shares: to remove that, manage it with a dnf_package.",
 	false, localeImpl{})
+
+// Setting: on the RHEL family there is nothing to delete, since the langpack
+// is shared by its language's locales.
+func (localeImpl) Setting(*resource.Ctx, *LocaleSpec) bool {
+	o, err := facts.ReadOS()
+	return err == nil && o.Family != "debian"
+}
 
 // ID is the name as locale -a prints it: two spellings of one locale, such
 // as de_CH.UTF-8 and de_CH.utf8, are one resource.
@@ -137,34 +133,20 @@ func (localeImpl) Desired(c *resource.Ctx, s *LocaleSpec) (localeObserved, error
 	return localeObserved{Generated: true, Enabled: new(true)}, nil
 }
 
-func (localeImpl) Create(c *resource.Ctx, s *LocaleSpec, existing *localeObserved) (localeData, error) {
-	o, err := facts.ReadOS()
-	if err != nil {
-		return localeData{}, err
+func (localeImpl) Create(c *resource.Ctx, s *LocaleSpec, existing *localeObserved) (struct{}, error) {
+	var current localeObserved
+	if existing != nil {
+		current = *existing
 	}
-	id := normalizeLocale(s.Name)
-	generated := existing != nil && existing.Generated
-	if o.Family != "debian" {
-		return localeData{}, installLangpack(c, s, id, generated)
-	}
-	d, err := enableLocaleGen(s, id)
-	if err != nil {
-		return localeData{}, err
-	}
-	d.Generated = generated
-	if !generated {
-		if err := localeGenerate(c, s, id); err != nil {
-			// A failed Create leaves nothing: the line goes back.
-			if uerr := disableLocaleGen(id, d); uerr != nil {
-				err = fmt.Errorf("%w\nputting /etc/locale.gen back failed: %v", err, uerr)
-			}
-			return localeData{}, err
-		}
-	}
-	return d, nil
+	return struct{}{}, makeLocale(c, s, current)
 }
 
-func (localeImpl) Update(c *resource.Ctx, s *LocaleSpec, current localeObserved, _ localeData) error {
+func (localeImpl) Update(c *resource.Ctx, s *LocaleSpec, current localeObserved, _ struct{}) error {
+	return makeLocale(c, s, current)
+}
+
+// makeLocale enables the locale and compiles it, or installs its langpack.
+func makeLocale(c *resource.Ctx, s *LocaleSpec, current localeObserved) error {
 	o, err := facts.ReadOS()
 	if err != nil {
 		return err
@@ -173,37 +155,49 @@ func (localeImpl) Update(c *resource.Ctx, s *LocaleSpec, current localeObserved,
 	if o.Family != "debian" {
 		return installLangpack(c, s, id, current.Generated)
 	}
-	if _, err := enableLocaleGen(s, id); err != nil {
+	enabled, err := enableLocaleGen(s, id)
+	if err != nil || current.Generated {
 		return err
 	}
-	if current.Generated {
-		return nil
+	if err := localeGenerate(c, s, id); err != nil {
+		// Left enabled, the next plan would adopt tend's own line.
+		if enabled {
+			err = errors.Join(err, disableLocaleGen(id))
+		}
+		return err
 	}
-	return localeGenerate(c, s, id)
+	return nil
 }
 
-// Delete works from d, whatever the ownership: /etc/locale.gen is the
-// package's, and tend puts back what d recorded of it. An empty d, as tend
-// own leaves it, disables and deletes the locale, as for one tend created.
-// A locale compiled before tend stays, and so does one another list still
-// names: locale-gen would compile it again.
-func (localeImpl) Delete(c *resource.Ctx, s *LocaleSpec, _ state.Ownership, d localeData) error {
+// Delete disables the locale in /etc/locale.gen and deletes it from the
+// locale archive. The host's default locale stays as it is: a system_locale
+// removed with it leaves LANG, which would name a locale that is gone. One
+// that another list still names stays compiled: locale-gen would compile it
+// again.
+func (localeImpl) Delete(c *resource.Ctx, s *LocaleSpec, _ struct{}) error {
 	o, err := facts.ReadOS()
 	if err != nil || o.Family != "debian" {
-		// The RHEL family: the langpack stays, for the other locales of its
-		// language.
 		return err
 	}
 	id := normalizeLocale(s.Name)
-	if err := disableLocaleGen(id, d); err != nil {
+	lang, err := hostLang(c)
+	if err != nil {
 		return err
 	}
-	if d.Generated {
+	if normalizeLocale(lang) == id {
+		c.Logf("%s stays: it is the host's default locale", s.Name)
 		return nil
 	}
-	kept, err := localeKept(id)
-	if err != nil || kept {
+	if err := disableLocaleGen(id); err != nil {
 		return err
+	}
+	list, err := localeListedIn(id)
+	if err != nil {
+		return err
+	}
+	if list != "" {
+		c.Logf("%s stays: %s lists it", s.Name, list)
+		return nil
 	}
 	names, err := localeArchiveNames(c, id)
 	if err != nil || len(names) == 0 {
@@ -211,8 +205,27 @@ func (localeImpl) Delete(c *resource.Ctx, s *LocaleSpec, _ state.Ownership, d lo
 	}
 	c.Logf("localedef --delete-from-archive %s", strings.Join(names, " "))
 	// A name not in the archive is a notice, not an error.
-	_, err = c.Exec("localedef", append([]string{"--delete-from-archive"}, names...)...)
-	return err
+	if _, err := c.Exec("localedef", append([]string{"--delete-from-archive"}, names...)...); err != nil {
+		return err
+	}
+	if left, err := localeGenerated(c, id); err != nil || !left {
+		return err
+	}
+	return fmt.Errorf("%s is compiled outside the locale archive, as with localedef --no-archive: delete its directory in /usr/lib/locale, or forget it (on_remove = \"forget\")", s.Name)
+}
+
+// hostLang is the host's default locale once this run is over: the one a
+// system_locale in the config sets, else LANG as it is.
+func hostLang(c *resource.Ctx) (string, error) {
+	if s, ok := c.Declared["system_locale system_locale"].(*SystemLocaleSpec); ok {
+		return s.Lang, nil
+	}
+	path, err := langPath()
+	if err != nil {
+		return "", err
+	}
+	content, _, err := readText(path)
+	return langOf(content), err
 }
 
 // localesInstalled reports whether the locales package is installed:
@@ -235,42 +248,40 @@ func localesInstalled() (bool, error) {
 	return true, nil
 }
 
-// enableLocaleGen enables the locale id in /etc/locale.gen and returns what
-// the file had for it before. A symlink there is debconf's "All locales",
-// which enables every locale of the package's own list: tend reads through
-// it but never writes through it.
-func enableLocaleGen(s *LocaleSpec, id string) (localeData, error) {
+// enableLocaleGen enables the locale id in /etc/locale.gen; changed is
+// false when it was. A symlink there is debconf's "All locales", which
+// enables every locale of the package's own list: tend reads through it but
+// never writes through it.
+func enableLocaleGen(s *LocaleSpec, id string) (changed bool, err error) {
 	installed, err := localesInstalled()
 	if err != nil {
-		return localeData{}, err
+		return false, err
 	}
 	if !installed {
-		return localeData{}, errLocalesMissing
+		return false, errLocalesMissing
 	}
 	fi, err := os.Lstat(localeGen)
 	if err != nil {
-		return localeData{}, err
+		return false, err
 	}
-	var d localeData
 	_, err = editFile(localeGen, nil, "", func(old []byte) ([]byte, error) {
-		out, changes, err := enableLocale(old, id, func() (genEntry, error) { return supportedLine(s.Name, id) })
+		out, err := enableLocale(old, id, func() (genEntry, error) { return supportedLine(s.Name, id) })
 		if err != nil {
 			return nil, err
 		}
-		if fi.Mode()&os.ModeSymlink != 0 && !bytes.Equal(out, old) {
+		changed = !bytes.Equal(out, old)
+		if changed && fi.Mode()&os.ModeSymlink != 0 {
 			target, _ := os.Readlink(localeGen)
 			return nil, fmt.Errorf("%s links to %s (debconf's \"All locales\"): tend does not write through it", localeGen, target)
 		}
-		d = changes
 		return out, nil
 	})
-	return d, err
+	return changed && err == nil, err
 }
 
-// disableLocaleGen puts back what d recorded of a regular /etc/locale.gen
-// (disableLocale). A missing one has nothing to undo, nor has a symlink:
-// the file tend edited was replaced by the package's own list.
-func disableLocaleGen(id string, d localeData) error {
+// disableLocaleGen disables the locale id in a regular /etc/locale.gen. A
+// symlink there is the package's own list, which tend never writes.
+func disableLocaleGen(id string) error {
 	fi, err := os.Lstat(localeGen)
 	if errors.Is(err, fs.ErrNotExist) || err == nil && !fi.Mode().IsRegular() {
 		return nil
@@ -278,7 +289,7 @@ func disableLocaleGen(id string, d localeData) error {
 	if err != nil {
 		return err
 	}
-	_, err = editFile(localeGen, nil, "", func(old []byte) ([]byte, error) { return disableLocale(old, id, d), nil })
+	_, err = editFile(localeGen, nil, "", func(old []byte) ([]byte, error) { return disableLocale(old, id), nil })
 	return err
 }
 
@@ -299,34 +310,29 @@ func localeGenerate(c *resource.Ctx, s *LocaleSpec, id string) error {
 	return fmt.Errorf("locale-gen did not compile %s:\n%s", s.Name, strings.TrimSpace(out))
 }
 
-// localeKept reports whether a list locale-gen compiles still names the
-// locale id: /etc/locale.gen, enabled, or a list of an Ubuntu language
-// pack.
-func localeKept(id string) (bool, error) {
-	content, _, err := readText(localeGen)
-	if err != nil {
-		return false, err
-	}
-	if _, ok := genLine(content, id, true); ok {
-		return true, nil
-	}
+// localeListedIn is the list that has locale-gen compile the locale id, or
+// "": /etc/locale.gen, or a list of an Ubuntu language pack.
+func localeListedIn(id string) (string, error) {
+	lists := []string{localeGen}
 	entries, err := os.ReadDir(localeSupportedD)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false, err
+		return "", err
 	}
 	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		content, _, err := readText(filepath.Join(localeSupportedD, e.Name()))
-		if err != nil {
-			return false, err
-		}
-		if _, ok := genLine(content, id, true); ok {
-			return true, nil
+		if !e.IsDir() {
+			lists = append(lists, filepath.Join(localeSupportedD, e.Name()))
 		}
 	}
-	return false, nil
+	for _, list := range lists {
+		content, _, err := readText(list)
+		if err != nil {
+			return "", err
+		}
+		if _, ok := genLine(content, id, true); ok {
+			return list, nil
+		}
+	}
+	return "", nil
 }
 
 // installLangpack installs the langpack of the locale's language unless
@@ -433,10 +439,9 @@ func localeLanguage(name string) string {
 }
 
 // localeArchiveNames are the names localedef stored the locale id under,
-// while locale -a lists it (archiveNames). The charset is the compiled
+// while locale -a lists it (archiveNames), and their aliases. The charset is the compiled
 // locale's own, glibc's charmap, which localedef named the alias after:
-// neither /etc/locale.gen, which may have lost the line, nor undo data,
-// which tend own clears, is needed.
+// /etc/locale.gen may have lost the line.
 func localeArchiveNames(c *resource.Ctx, id string) ([]string, error) {
 	listed, err := localeGenerated(c, id)
 	if err != nil || !listed {
@@ -450,7 +455,25 @@ func localeArchiveNames(c *resource.Ctx, id string) ([]string, error) {
 		}
 		charset = strings.TrimSpace(out)
 	}
-	return archiveNames(id, charset), nil
+	names := archiveNames(id, charset)
+	content, _, err := readText(localeAliases)
+	if err != nil {
+		return nil, err
+	}
+	return append(names, aliasesOf(content, names)...), nil
+}
+
+// aliasesOf are the aliases that content, in locale.alias's format, gives
+// the locales names, as written there: localedef does not normalize them.
+func aliasesOf(content []byte, names []string) []string {
+	var aliases []string
+	for line := range strings.Lines(string(content)) {
+		f := strings.Fields(line)
+		if len(f) == 2 && !strings.HasPrefix(f[0], "#") && slices.Contains(names, normalizeLocale(f[1])) {
+			aliases = append(aliases, f[0])
+		}
+	}
+	return aliases
 }
 
 // archiveNames are the names localedef stored the locale id under: the id,
@@ -524,53 +547,38 @@ func supportedLine(name, id string) (genEntry, error) {
 }
 
 // enableLocale returns content, in /etc/locale.gen's format, with the
-// locale id enabled, and what content had for it: the first line that
-// names it, commented out, becomes "<locale> <charset>", the form the
-// locales package writes; without one, supported's line is appended.
-// Content that enables it already comes back as it is.
-func enableLocale(content []byte, id string, supported func() (genEntry, error)) ([]byte, localeData, error) {
+// locale id enabled: the first line that names it, commented out, becomes
+// "<locale> <charset>", the form the locales package writes; without one,
+// supported's line is appended. Content that enables it already comes back
+// as it is.
+func enableLocale(content []byte, id string, supported func() (genEntry, error)) ([]byte, error) {
 	if _, ok := genLine(content, id, true); ok {
-		return content, localeData{Enabled: true}, nil
+		return content, nil
 	}
 	lines := splitLines(content)
 	if e, ok := genLine(content, id, false); ok {
-		d := localeData{Line: lineText(lines[e.Index])}
 		lines[e.Index] = e.Locale + " " + e.Charset + lineEnding(lines[e.Index])
-		return []byte(strings.Join(lines, "")), d, nil
+		return []byte(strings.Join(lines, "")), nil
 	}
 	e, err := supported()
 	if err != nil {
-		return nil, localeData{}, err
+		return nil, err
 	}
 	if n := len(lines); n > 0 && lineEnding(lines[n-1]) == "" {
 		lines[n-1] += "\n"
 	}
 	lines = append(lines, e.Locale+" "+e.Charset+"\n")
-	return []byte(strings.Join(lines, "")), localeData{Unlisted: true}, nil
+	return []byte(strings.Join(lines, "")), nil
 }
 
-// disableLocale puts back what d recorded content had for the locale id,
-// in place of the first line that enables it: that line goes when no line
-// named the locale, or becomes the commented line that did. When d records
-// nothing, as after tend own, the line is commented out as the locales
-// package does it, "# " in front. Content that had it enabled, or that
-// enables it no more, comes back as it is.
-func disableLocale(content []byte, id string, d localeData) []byte {
-	if d.Enabled {
-		return content
-	}
-	e, ok := genLine(content, id, true)
-	if !ok {
-		return content
-	}
+// disableLocale returns content with every line that enables the locale id
+// commented out as the locales package does it, "# " in front.
+func disableLocale(content []byte, id string) []byte {
 	lines := splitLines(content)
-	switch {
-	case d.Unlisted:
-		lines = slices.Delete(lines, e.Index, e.Index+1)
-	case d.Line != "":
-		lines[e.Index] = d.Line + lineEnding(lines[e.Index])
-	default:
-		lines[e.Index] = "# " + lines[e.Index]
+	for _, e := range parseLocaleGen(content) {
+		if e.Enabled && normalizeLocale(e.Locale) == id {
+			lines[e.Index] = "# " + lines[e.Index]
+		}
 	}
 	return []byte(strings.Join(lines, ""))
 }
@@ -596,18 +604,15 @@ type systemLocaleObserved struct {
 	Lang string `json:"lang"`
 }
 
-type systemLocaleData struct {
-	// Line is the file's LANG line before tend, as it was, such as
-	// LANG="C.UTF-8"; "" when LANG was unset.
-	Line string `json:"line,omitempty"`
-}
-
 type systemLocaleImpl struct{}
 
 // SystemLocale manages the host's default locale.
-var SystemLocale = resource.Define[SystemLocaleSpec, systemLocaleObserved, systemLocaleData]("system_locale",
-	"The host's default locale: LANG in /etc/locale.conf (/etc/default/locale on the Debian family), which logins and services get. tend writes the file, then, where systemd runs, gives the new LANG to services started next and stops systemd-localed if it is running, so that it reads the file when next asked. One per host. Other variables there, such as LC_TIME, are left alone. The locale must exist: create it with a locale resource first. Removing it restores the LANG the host had before.",
+var SystemLocale = resource.Define[SystemLocaleSpec, systemLocaleObserved, struct{}]("system_locale",
+	"The host's default locale: LANG in /etc/locale.conf (/etc/default/locale on the Debian family), which logins and services get. Where systemd runs, tend also gives the new LANG to services started next, and stops systemd-localed if it is running, so that it reads the file when next asked. One per host. Other variables there, such as LC_TIME, are left alone. The locale must exist: create it with a locale resource first. Removing it leaves LANG as it is.",
 	false, systemLocaleImpl{})
+
+// Setting: every host has a default locale, C when LANG is unset.
+func (systemLocaleImpl) Setting(*resource.Ctx, *SystemLocaleSpec) bool { return true }
 
 // ID is the type's name: a host has one default locale.
 func (systemLocaleImpl) ID(s *SystemLocaleSpec) string { return "system_locale" }
@@ -640,59 +645,30 @@ func (systemLocaleImpl) Desired(c *resource.Ctx, s *SystemLocaleSpec) (systemLoc
 	return systemLocaleObserved{Lang: s.Lang}, nil
 }
 
-// Create records the LANG line the file has at apply time, so that removal
-// puts it back as it was.
-func (systemLocaleImpl) Create(c *resource.Ctx, s *SystemLocaleSpec, _ *systemLocaleObserved) (systemLocaleData, error) {
-	path, err := langPath()
-	if err != nil {
-		return systemLocaleData{}, err
+func (systemLocaleImpl) Create(c *resource.Ctx, s *SystemLocaleSpec, existing *systemLocaleObserved) (struct{}, error) {
+	if existing.Lang == s.Lang {
+		return struct{}{}, nil
 	}
-	content, _, err := readText(path)
-	if err != nil {
-		return systemLocaleData{}, err
-	}
-	d := systemLocaleData{Line: langLine(content)}
-	if langOf(content) == s.Lang {
-		return d, nil
-	}
-	if err := checkLang(c, s.Lang); err != nil {
-		return systemLocaleData{}, err
-	}
-	if err := writeLangLine(path, "LANG="+s.Lang); err != nil {
-		return systemLocaleData{}, err
-	}
-	if err := announceLang(c, path, s.Lang); err != nil {
-		// A failed Create leaves nothing: the host keeps its LANG.
-		if uerr := restoreLang(c, path, d); uerr != nil {
-			err = fmt.Errorf("%w\nputting %s back failed: %v", err, path, uerr)
-		}
-		return systemLocaleData{}, err
-	}
-	return d, nil
+	return struct{}{}, setLang(c, s.Lang)
 }
 
-func (systemLocaleImpl) Update(c *resource.Ctx, s *SystemLocaleSpec, _ systemLocaleObserved, _ systemLocaleData) error {
-	path, err := langPath()
-	if err != nil {
-		return err
-	}
-	if err := checkLang(c, s.Lang); err != nil {
-		return err
-	}
-	if err := writeLangLine(path, "LANG="+s.Lang); err != nil {
-		return err
-	}
-	return announceLang(c, path, s.Lang)
+func (systemLocaleImpl) Update(c *resource.Ctx, s *SystemLocaleSpec, _ systemLocaleObserved, _ struct{}) error {
+	return setLang(c, s.Lang)
 }
 
-// Delete restores the LANG line Create found, from d, whatever the
-// ownership, without checking that its locale still exists.
-func (systemLocaleImpl) Delete(c *resource.Ctx, s *SystemLocaleSpec, _ state.Ownership, d systemLocaleData) error {
+// Delete leaves LANG: a host always has a default locale.
+func (systemLocaleImpl) Delete(*resource.Ctx, *SystemLocaleSpec, struct{}) error { return nil }
+
+// setLang makes lang, which must exist, the host's default locale.
+func setLang(c *resource.Ctx, lang string) error {
 	path, err := langPath()
 	if err != nil {
 		return err
 	}
-	return restoreLang(c, path, d)
+	if err := checkLang(c, lang); err != nil {
+		return err
+	}
+	return writeLang(c, path, lang)
 }
 
 // langPath is the file the host's default locale is in.
@@ -726,79 +702,30 @@ func checkLang(c *resource.Ctx, lang string) error {
 	return nil
 }
 
-// writeLangLine makes line the file's last LANG line, creating the file,
-// 0644 root:root, when it is missing. A symlink is followed.
-func writeLangLine(path, line string) error {
-	_, err := editFile(path, &idMeta{UID: 0, GID: 0, Mode: 0o644}, "", func(old []byte) ([]byte, error) {
-		return setLangLine(old, line), nil
-	})
-	return err
-}
-
-// announceLang tells systemd, where it runs, that LANG is now lang: PID 1
-// passes it to the services it starts next, and systemd-localed, which
-// caches the file, is stopped. It then checks that the file says lang.
-func announceLang(c *resource.Ctx, path, lang string) error {
-	if systemdBooted() {
+// writeLang sets LANG in the file, creating it, 0644 root:root, when it is
+// missing. A symlink is followed. Where systemd runs, it also tells PID 1,
+// which passes LANG to the services it starts next, and stops
+// systemd-localed, which caches the file. PID 1 comes first: should that
+// fail, the file still differs, so the next apply tries again. A localed
+// that does not stop is logged, as in stopTimedated: the file is written.
+func writeLang(c *resource.Ctx, path, lang string) error {
+	booted := systemdBooted()
+	if booted {
 		if _, err := c.Exec("systemctl", "set-environment", "LANG="+lang); err != nil {
 			return err
 		}
-		if err := stopRunning(c, "systemd-localed.service"); err != nil {
-			return err
-		}
 	}
-	content, _, err := readText(path)
-	if err != nil {
+	if _, err := editFile(path, &idMeta{UID: 0, GID: 0, Mode: 0o644}, "", func(old []byte) ([]byte, error) {
+		return setLangLine(old, "LANG="+lang), nil
+	}); err != nil {
 		return err
 	}
-	if got := langOf(content); got != lang {
-		return fmt.Errorf("%s sets LANG=%q after tend wrote %q", path, got, lang)
+	if booted {
+		if err := stopRunning(c, "systemd-localed.service"); err != nil {
+			c.Logf("localectl shows the old LANG until systemd-localed exits, 30 s after its last request: %v", err)
+		}
 	}
 	return nil
-}
-
-// restoreLang puts back the LANG line d recorded, or, when LANG was unset,
-// deletes every LANG line, and the file too when tend created it and
-// nothing else is left in it. Running it again changes nothing.
-func restoreLang(c *resource.Ctx, path string, d systemLocaleData) error {
-	if d.Line != "" {
-		if err := writeLangLine(path, d.Line); err != nil {
-			return err
-		}
-		return announceLang(c, path, langOf([]byte(d.Line)))
-	}
-	if _, err := os.Stat(path); err == nil {
-		drop, err := dropEmptied(c, path)
-		if err != nil {
-			return err
-		}
-		emptied := false
-		_, err = editFile(path, nil, "", func(old []byte) ([]byte, error) {
-			out := dropLangLines(old)
-			if drop && len(out) == 0 {
-				emptied = true
-				return old, nil
-			}
-			return out, nil
-		})
-		if err != nil {
-			return err
-		}
-		if emptied {
-			if err := removeFile(path); err != nil {
-				return err
-			}
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	if !systemdBooted() {
-		return nil
-	}
-	if _, err := c.Exec("systemctl", "unset-environment", "LANG"); err != nil {
-		return err
-	}
-	return stopRunning(c, "systemd-localed.service")
 }
 
 // isLangLine reports whether a line, less its leading blanks, sets LANG.
@@ -845,10 +772,4 @@ func setLangLine(content []byte, line string) []byte {
 		lines[n-1] += "\n"
 	}
 	return []byte(strings.Join(append(lines, line+"\n"), ""))
-}
-
-// dropLangLines is content without the lines that set LANG.
-func dropLangLines(content []byte) []byte {
-	lines := slices.DeleteFunc(splitLines(content), isLangLine)
-	return []byte(strings.Join(lines, ""))
 }

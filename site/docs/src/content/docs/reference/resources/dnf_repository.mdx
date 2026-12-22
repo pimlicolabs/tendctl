@@ -14,7 +14,7 @@ A third-party dnf repository on the RHEL family: a .repo file pinned to its sign
 
 A change to an enabled one is written only once dnf has downloaded the repository's metadata with it; `dnf_package` resources that refer to it install from it.
 
-Removing it deletes its files, or restores the ones that existed before, and takes the keys tend added out of the rpm keyring unless another repository's key file holds them.
+Removing it deletes its files and takes the keys tend added out of the rpm keyring, unless another repository's key file holds them; it fails while its .repo file defines another repository, or another takes its key from its key file.
 
 ## Example
 

@@ -93,7 +93,9 @@ file_line "b" {
 	})
 }
 
-func TestFileLineAdoptedIsRestored(t *testing.T) {
+// Lines that were there are changed, not adopted: removal needs no decision
+// and leaves them. One tend had to add again is its own.
+func TestFileLineChangedLineStays(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const path = "/etc/tend-sshd.conf"
 		fileLineFixture(h, path, "#PermitRootLogin prohibit-password\n#PasswordAuthentication yes\nPasswordAuthentication yes\nUsePAM yes\n")
@@ -125,7 +127,6 @@ func TestFileLineAdoptedIsRestored(t *testing.T) {
 				t.Fatalf("ACL lost: %s", h.sh("getfacl -p "+path))
 			}
 		}
-		before := h.sh("sha256sum " + path)
 
 		g := h.graph(`
 file_line "sshd" {
@@ -135,7 +136,7 @@ file_line "sshd" {
   line     = "${each.key} ${each.value}"
 }`)
 		p := h.apply(g)
-		if len(p.Changes) != 2 || summary(p) != `file_line.sshd["PasswordAuthentication"]:create(adopt) file_line.sshd["PermitRootLogin"]:create(adopt)` {
+		if len(p.Changes) != 2 || summary(p) != `file_line.sshd["PasswordAuthentication"]:create file_line.sshd["PermitRootLogin"]:create` {
 			t.Fatalf("got %s", summary(p))
 		}
 		if got := h.sh("cat " + path); got != "PermitRootLogin no\nPasswordAuthentication no\nUsePAM yes\n" {
@@ -144,10 +145,21 @@ file_line "sshd" {
 		kept()
 
 		h.apply(h.graph(""))
-		if got := h.sh("sha256sum " + path); got != before {
-			t.Fatalf("not restored: %q", h.sh("cat "+path))
+		if got := h.sh("cat " + path); got != "PermitRootLogin no\nPasswordAuthentication no\nUsePAM yes\n" {
+			t.Fatalf("after removal: %q", got)
 		}
 		kept()
+
+		h.apply(g)
+		h.sh("sed -i '/^PermitRootLogin/d' " + path)
+		h.apply(g)
+		if got := h.sh("cat " + path); got != "PasswordAuthentication no\nUsePAM yes\nPermitRootLogin no\n" {
+			t.Fatalf("added again: %q", got)
+		}
+		h.apply(h.graph(""))
+		if got := h.sh("cat " + path); got != "PasswordAuthentication no\nUsePAM yes\n" {
+			t.Fatalf("after removal: %q", got)
+		}
 	})
 }
 
@@ -164,7 +176,7 @@ file_line "noswap" {
   absent = true
 }`)
 		p := h.apply(g)
-		if got := summary(p); got != "file_line.noswap:create(adopt)" {
+		if got := summary(p); got != "file_line.noswap:create" {
 			t.Fatalf("got %s", got)
 		}
 		if d := p.Changes[0].Diff; len(d) != 1 || fmt.Sprint(d[0].Old) != "[/swap.img none swap sw 0 0]" || fmt.Sprint(d[0].New) != "[]" {
@@ -202,11 +214,17 @@ file_line "noswap" {
 			t.Fatalf("file: %q", got)
 		}
 
-		// Removing it puts back the line it deleted where it was, not the
-		// one deleted as drift.
+		// Removing it deletes the line it added. Removing one with absent
+		// changes nothing.
 		h.apply(h.graph(""))
-		if got := h.sh("cat " + path); got != orig {
-			t.Fatalf("not restored: %q", got)
+		if got := h.sh("cat " + path); got != noSwap {
+			t.Fatalf("after removal: %q", got)
+		}
+		h.sh("echo '/swap3.img none swap sw 0 0' >> " + path)
+		h.apply(g)
+		h.apply(h.graph(""))
+		if got := h.sh("cat " + path); got != noSwap {
+			t.Fatalf("after removal of absent: %q", got)
 		}
 	})
 }
@@ -215,22 +233,22 @@ func TestFileLineInputs(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		inputs := []struct {
 			name, orig, attrs, want string
-			// restored is the file after removal; orig when empty.
-			restored string
+			// left is the file after removal: without a line tend added.
+			left string
 		}{
 			{"noeol_append", "a=1\nb=2", `line = "c=3"`, "a=1\nb=2\nc=3\n", "a=1\nb=2\n"},
-			{"noeol_replace", "a=1\nb=2", "regexp = \"^b=\"\nline = \"b=3\"", "a=1\nb=3", ""},
+			{"noeol_replace", "a=1\nb=2", "regexp = \"^b=\"\nline = \"b=3\"", "a=1\nb=3", "a=1\nb=3"},
 			{"empty", "", `line = "x=1"`, "x=1\n", ""},
-			{"bof", "a\nb\n", "line = \"x=1\"\ninsert_before = \"^\"", "x=1\na\nb\n", ""},
-			{"before_nothing", "a\nb\n", "line = \"x=1\"\ninsert_before = \"^nope\"", "a\nb\nx=1\n", ""},
-			{"after_last", "[s]\na\n[s]\nb\n", "line = \"x=1\"\ninsert_after = \"^\\\\[s\\\\]\"", "[s]\na\n[s]\nx=1\nb\n", ""},
-			{"after_nothing", "a\nb\n", "line = \"x=1\"\ninsert_after = \"^nope\"", "a\nb\nx=1\n", ""},
+			{"bof", "a\nb\n", "line = \"x=1\"\ninsert_before = \"^\"", "x=1\na\nb\n", "a\nb\n"},
+			{"before_nothing", "a\nb\n", "line = \"x=1\"\ninsert_before = \"^nope\"", "a\nb\nx=1\n", "a\nb\n"},
+			{"after_last", "[s]\na\n[s]\nb\n", "line = \"x=1\"\ninsert_after = \"^\\\\[s\\\\]\"", "[s]\na\n[s]\nx=1\nb\n", "[s]\na\n[s]\nb\n"},
+			{"after_nothing", "a\nb\n", "line = \"x=1\"\ninsert_after = \"^nope\"", "a\nb\nx=1\n", "a\nb\n"},
 			// A line already there is not moved to its anchor.
-			{"exact_once", "a\nx=1\nb\n", "line = \"x=1\"\ninsert_after = \"^b\"", "a\nx=1\nb\n", ""},
-			{"exact_twice", "x=1\na\nx=1\n", `line = "x=1"`, "x=1\na\n", ""},
-			{"quotes", "a\n", `line = "*/5 * * * * root echo \"$${HOME}\" \\ 'x'\tdone"`, "a\n*/5 * * * * root echo \"${HOME}\" \\ 'x'\tdone\n", ""},
-			{"crlf", "a=1\r\nb=2\r\n", "regexp = \"^b=\"\nline = \"b=3\"", "a=1\r\nb=3\r\n", ""},
-			{"crlf_append", "a=1\r\n", `line = "b=2"`, "a=1\r\nb=2\n", ""},
+			{"exact_once", "a\nx=1\nb\n", "line = \"x=1\"\ninsert_after = \"^b\"", "a\nx=1\nb\n", "a\nx=1\nb\n"},
+			{"exact_twice", "x=1\na\nx=1\n", `line = "x=1"`, "x=1\na\n", "x=1\na\n"},
+			{"quotes", "a\n", `line = "*/5 * * * * root echo \"$${HOME}\" \\ 'x'\tdone"`, "a\n*/5 * * * * root echo \"${HOME}\" \\ 'x'\tdone\n", "a\n"},
+			{"crlf", "a=1\r\nb=2\r\n", "regexp = \"^b=\"\nline = \"b=3\"", "a=1\r\nb=3\r\n", "a=1\r\nb=3\r\n"},
+			{"crlf_append", "a=1\r\n", `line = "b=2"`, "a=1\r\nb=2\n", "a=1\r\n"},
 		}
 		var cfg strings.Builder
 		for _, in := range inputs {
@@ -250,8 +268,8 @@ func TestFileLineInputs(t *testing.T) {
 		for _, c := range p.Changes {
 			switch c.Address {
 			case "file_line.exact_once":
-				// Found as it is: adopted, nothing to change.
-				if c.Action != engine.Create || !c.Adopt || len(c.Diff) != 0 || c.TextDiff != "" {
+				// Found as it is: nothing to change.
+				if c.Action != engine.Create || c.Adopt || len(c.Diff) != 0 || c.TextDiff != "" {
 					t.Fatalf("exact_once: %+v", c)
 				}
 			case "file_line.quotes":
@@ -277,19 +295,15 @@ func TestFileLineInputs(t *testing.T) {
 
 		h.apply(h.graph(""))
 		for _, in := range inputs {
-			want := in.restored
-			if want == "" {
-				want = in.orig
-			}
-			if got := h.sh("cat /etc/tend-in-" + in.name); got != want {
-				t.Errorf("%s restored: %q, want %q", in.name, got, want)
+			if got := h.sh("cat /etc/tend-in-" + in.name); got != in.left {
+				t.Errorf("%s after removal: %q, want %q", in.name, got, in.left)
 			}
 		}
-		if got := h.sh("readlink /etc/tend-in-link; cat /etc/tend-in-target"); got != "tend-in-target\na=0\n" {
-			t.Errorf("link restored: %q", got)
+		if got := h.sh("readlink /etc/tend-in-link; cat /etc/tend-in-target"); got != "tend-in-target\na=1\n" {
+			t.Errorf("link after removal: %q", got)
 		}
 		if got := h.sh("sha256sum /etc/hosts"); got != hosts {
-			t.Errorf("hosts not restored: %q", h.sh("cat /etc/hosts"))
+			t.Errorf("hosts after removal: %q", h.sh("cat /etc/hosts"))
 		}
 	})
 }
@@ -448,12 +462,12 @@ file_line "a" {
 		if got := h.sh("cat " + path); got != "A=2\n" {
 			t.Fatalf("file: %q", got)
 		}
-		// The line tend replaced comes back, though the plan created it.
+		// The line was there when it was applied, so it stays.
 		if got := summary(h.apply(h.graph(gen))); got != "file_line.a:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cat " + path); got != "A=1\n" {
-			t.Fatalf("not restored: %q", got)
+		if got := h.sh("cat " + path); got != "A=2\n" {
+			t.Fatalf("after removal: %q", got)
 		}
 		h.apply(h.graph(""))
 		if h.exists(path) {
@@ -465,8 +479,7 @@ file_line "a" {
 func TestFileLineSensitive(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const path = "/etc/tend-redis.conf"
-		const orig = "bind 127.0.0.1\nrequirepass old-s3cret\n"
-		fileLineFixture(h, path, orig)
+		fileLineFixture(h, path, "bind 127.0.0.1\nrequirepass old-s3cret\n")
 		cfg := func(sensitive bool) *graph.Graph {
 			return h.graph(fmt.Sprintf(`
 file_line "pass" {
@@ -479,7 +492,7 @@ file_line "pass" {
 		digest := regexp.MustCompile(`^\[sha256:[0-9a-f]{64}\]$`)
 		p := h.plan(cfg(true))
 		c := p.Changes[0]
-		if summary(p) != "file_line.pass:create(adopt)" || !c.Sensitive || c.TextDiff != "" ||
+		if summary(p) != "file_line.pass:create" || !c.Sensitive || c.TextDiff != "" ||
 			!digest.MatchString(fmt.Sprint(c.Diff[0].Old)) || !digest.MatchString(fmt.Sprint(c.Diff[0].New)) {
 			t.Fatalf("plan: %+v", c)
 		}
@@ -517,11 +530,6 @@ file_line "pass" {
 		if got := h.sh("cat " + path); got != "bind 127.0.0.1\nrequirepass n3w-s3cret\n" {
 			t.Fatalf("file: %q", got)
 		}
-
-		h.apply(h.graph(""))
-		if got := h.sh("cat " + path); got != orig {
-			t.Fatalf("not restored: %q", got)
-		}
 	})
 }
 
@@ -531,8 +539,7 @@ file_line "pass" {
 func TestFileLineSensitiveHidesTheFile(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const path = "/etc/tend-redis-port.conf"
-		const orig = "bind 127.0.0.1\nport 6379\nrequirepass old-s3cret\n"
-		fileLineFixture(h, path, orig)
+		fileLineFixture(h, path, "bind 127.0.0.1\nport 6379\nrequirepass old-s3cret\n")
 		const pass = `
 file_line "pass" {
   path      = "` + path + `"
@@ -562,7 +569,7 @@ file_line "port" {
 		}
 		g := h.graph(pass + port("6380"))
 		p := h.plan(g)
-		if summary(p) != "file_line.pass:create(adopt) file_line.port:create(adopt)" {
+		if summary(p) != "file_line.pass:create file_line.port:create" {
 			t.Fatalf("got %s", summary(p))
 		}
 		hidden("first apply", p)
@@ -575,18 +582,13 @@ file_line "port" {
 		if p := h.plan(h.graph(port("6382"))); !strings.Contains(p.Changes[0].TextDiff, "+port 6382") {
 			t.Fatalf("no diff: %+v", p.Changes)
 		}
-		h.apply(h.graph(""))
-		if got := h.sh("cat " + path); got != orig {
-			t.Fatalf("not restored: %q", got)
-		}
 	})
 }
 
 func TestFileLineRegexpChange(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const path = "/etc/tend-root.conf"
-		const orig = "#PermitRootLogin prohibit-password\nPermitRootLogin yes\n"
-		fileLineFixture(h, path, orig)
+		fileLineFixture(h, path, "#PermitRootLogin prohibit-password\nPermitRootLogin yes\n")
 		cfg := func(re string) *graph.Graph {
 			return h.graph(`
 file_line "root" {
@@ -595,16 +597,15 @@ file_line "root" {
   line   = "PermitRootLogin no"
 }`)
 		}
-		if got := summary(h.apply(cfg(`^PermitRootLogin\\s`))); got != "file_line.root:create(adopt)" {
+		if got := summary(h.apply(cfg(`^PermitRootLogin\\s`))); got != "file_line.root:create" {
 			t.Fatalf("got %s", got)
 		}
 		if got := h.sh("cat " + path); got != "#PermitRootLogin prohibit-password\nPermitRootLogin no\n" {
 			t.Fatalf("file: %q", got)
 		}
 
-		// The new regexp also finds the commented line. The old resource
-		// puts its original back first, so the new one adopts the file as
-		// it was, not tend's own line.
+		// The new regexp also finds the commented line. The old resource goes
+		// first: had it added its line, it would delete it.
 		g := cfg(`^#?PermitRootLogin\\s`)
 		p := h.plan(g)
 		if len(p.Changes) != 1 || p.Changes[0].Action != engine.Replace || p.Changes[0].OldID != `/etc/tend-root.conf: /^PermitRootLogin\s/` {
@@ -626,11 +627,6 @@ file_line "root" {
 		}
 		if got := h.sh("cat " + path); got != "PermitRootLogin no\n" {
 			t.Fatalf("file: %q", got)
-		}
-
-		h.apply(h.graph(""))
-		if got := h.sh("cat " + path); got != orig {
-			t.Fatalf("not restored: %q", got)
 		}
 	})
 }
@@ -661,77 +657,19 @@ file_line "k" {
 			t.Fatalf("after the edit:\n%s\nwant:\n%s", got, before)
 		}
 		h.apply(h.graph(""))
-		if got := meta(); got != before || h.sh("cat "+path) != "k=1\n" {
+		if got := meta(); got != before || h.sh("cat "+path) != "k=2\n" {
 			t.Fatalf("after removal:\n%s\nwant:\n%s", got, before)
 		}
 	})
 }
 
-// Removal puts each line back where it was, also when tend's line was
-// added elsewhere and when several resources on one file deleted lines,
-// apart or next to each other: removal undoes them in reverse of the order
-// they were made, which no depends_on can give instances of one for_each.
-func TestFileLineRestoresWhereTheLinesWere(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const again, twoAbsent, adjacent = "/etc/tend-again.conf", "/etc/tend-twoabsent.conf", "/etc/tend-adjacent.conf"
-		const origAgain, origTwo, origAdjacent = "a\nX=1\nb\nc\n", "x\nA=1\ny\nB=1\nz\n", "y\nA=1\nB=1\nx\nA=2\nB=2\nA=2\n"
-		fileLineFixture(h, again, origAgain)
-		fileLineFixture(h, twoAbsent, origTwo)
-		fileLineFixture(h, adjacent, origAdjacent)
-		g := h.graph(`
-file_line "x" {
-  path   = "` + again + `"
-  regexp = "^X="
-  line   = "X=2"
-}
-file_line "no" {
-  for_each = toset(["A", "B"])
-  path     = "` + twoAbsent + `"
-  regexp   = "^${each.key}="
-  absent   = true
-}
-file_line "next" {
-  for_each = toset(["A", "B"])
-  path     = "` + adjacent + `"
-  regexp   = "^${each.key}="
-  absent   = true
-}`)
-		h.apply(g)
-		if got := h.sh("cat " + again + " " + twoAbsent + " " + adjacent); got != "a\nX=2\nb\nc\n"+"x\ny\nz\n"+"y\nx\n" {
-			t.Fatalf("files: %q", got)
-		}
-
-		// The adopted line deleted by hand is added again at the end.
-		h.sh("sed -i '/^X=/d' " + again)
-		h.apply(g)
-		if got := h.sh("cat " + again); got != "a\nb\nc\nX=2\n" {
-			t.Fatalf("added again: %q", got)
-		}
-
-		p := h.apply(h.graph(""))
-		if got := summary(p); got != "file_line.next[\"B\"]:delete file_line.next[\"A\"]:delete file_line.no[\"B\"]:delete file_line.no[\"A\"]:delete file_line.x:delete" {
-			t.Errorf("removal: %s", got)
-		}
-		if got := h.sh("cat " + again); got != origAgain {
-			t.Errorf("restored %s: %q", again, got)
-		}
-		if got := h.sh("cat " + twoAbsent); got != origTwo {
-			t.Errorf("restored %s: %q", twoAbsent, got)
-		}
-		if got := h.sh("cat " + adjacent); got != origAdjacent {
-			t.Errorf("restored %s: %q", adjacent, got)
-		}
-	})
-}
-
-// Lines are bytes: a file in Latin-1 comes back byte for byte.
+// Lines are bytes: the other lines of a file in Latin-1 stay byte for byte.
 func TestFileLineNotUTF8(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const present, absent = "/etc/tend-latin1.conf", "/etc/tend-latin1-absent.conf"
 		// "# café", "b=été" and "d=é" in Latin-1.
-		const origPresent, origAbsent = "a=1\n# caf\xe9\nb=\xe9t\xe9\nc=3\n", "x\nd=\xe9\ny\n"
-		fileLineFixture(h, present, origPresent)
-		fileLineFixture(h, absent, origAbsent)
+		fileLineFixture(h, present, "a=1\n# caf\xe9\nb=\xe9t\xe9\nc=3\n")
+		fileLineFixture(h, absent, "x\nd=\xe9\ny\n")
 		h.apply(h.graph(`
 file_line "b" {
   path   = "` + present + `"
@@ -745,13 +683,6 @@ file_line "d" {
 }`))
 		if got := h.sh("cat " + present + " " + absent); got != "a=1\n# caf\xe9\nb=2\nc=3\n"+"x\ny\n" {
 			t.Fatalf("files: %q", got)
-		}
-		h.apply(h.graph(""))
-		if got := h.sh("cat " + present); got != origPresent {
-			t.Errorf("restored %s: %q", present, got)
-		}
-		if got := h.sh("cat " + absent); got != origAbsent {
-			t.Errorf("restored %s: %q", absent, got)
 		}
 	})
 }
@@ -837,5 +768,86 @@ file_line "b" {
 		if h.exists(two) {
 			t.Errorf("the file the first resource made is left: %q", h.sh("stat -c '%s bytes' "+two))
 		}
+	})
+}
+
+// A file tend created and other resources emptied goes with the last one
+// that keeps it, also when that one has no line of its own in it.
+func TestFileLineAbsentDeletesTheCreatedFile(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const path = "/etc/tend-absent-last.conf"
+		h.fixture("true", "rm -f "+path)
+		const absent = `
+file_line "no_k" {
+  path   = "` + path + `"
+  regexp = "^k="
+  absent = true
+}`
+		h.apply(h.graph(`
+file_line "a" {
+  path   = "` + path + `"
+  line   = "a=1"
+  create = true
+}` + absent))
+		h.apply(h.graph(absent))
+		if got := h.sh("stat -c %s " + path); got != "0\n" {
+			t.Fatalf("size: %s", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists(path) {
+			t.Fatal("the empty file tend created is left")
+		}
+	})
+}
+
+// A line another file_line in the config keeps too stays when the one that
+// added it leaves, or is replaced: it never goes missing in between.
+func TestFileLineAnotherKeepsTheLine(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const path, link = "/etc/tend-shared-line.conf", "/etc/tend-shared-line-link.conf"
+		fileLineFixture(h, path, "a\nz\n")
+		h.fixture("ln -s "+path+" "+link, "rm -f "+link)
+		const exact = `
+file_line "exact" {
+  path         = "` + path + `"
+  line         = "x=1"
+  insert_after = "^a"
+}`
+		keyed := func(re string) string {
+			return `
+file_line "keyed" {
+  path   = "` + link + `"
+  regexp = "` + re + `"
+  line   = "x=1"
+}`
+		}
+		content := func(want string) {
+			t.Helper()
+			if got := h.sh("cat " + path); got != want {
+				t.Fatalf("file: %q, want %q", got, want)
+			}
+		}
+		h.apply(h.graph(exact))
+		h.apply(h.graph(exact + keyed("^x=")))
+		if got := summary(h.apply(h.graph(keyed("^x=")))); got != "file_line.exact:delete" {
+			t.Fatalf("got %s", got)
+		}
+		content("a\nx=1\nz\n")
+		// keyed found the line, so it leaves it.
+		h.apply(h.graph(""))
+		content("a\nx=1\nz\n")
+
+		// Moved to another resource, then given another regexp, the line
+		// stays where it is, and stays tend's own.
+		h.sh("sed -i '/^x=1$/d' " + path)
+		h.apply(h.graph(exact))
+		h.apply(h.graph(keyed("^x=")))
+		content("a\nx=1\nz\n")
+		if got := summary(h.apply(h.graph(keyed("^x=\\\\d")))); got != "file_line.keyed:replace" {
+			t.Fatalf("got %s", got)
+		}
+		content("a\nx=1\nz\n")
+		h.apply(h.graph(""))
+		content("a\nz\n")
 	})
 }

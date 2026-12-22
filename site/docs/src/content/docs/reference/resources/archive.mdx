@@ -14,7 +14,7 @@ An archive extracted into a directory: a tar (plain, or compressed with gzip, bz
 
 Every extracted entry gets the given owner and group. tend records what it extracted, so an entry changed, replaced or deleted by hand is drift; entries the archive does not have, such as files the software writes, are left alone, and a new archive deletes only the old one's entries and replaces only those that differ.
 
-Removing it deletes a directory tend created with everything in it but what other resources manage there, such as another archive extracted into one of its directories (use `lifecycle { on_remove = "forget" }` for directories that hold data), or, for a directory that existed before, deletes the extracted entries and restores what they replaced.
+Removing it deletes a directory tend made with everything in it but what other resources manage there, such as another archive extracted into one of its directories, and fails while a file system is mounted in it; use `lifecycle { on_remove = "forget" }` for directories that hold data. In a directory that was there before, it deletes only the extracted entries.
 
 ## Example
 
@@ -47,7 +47,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `path`
 
-Absolute path of the directory to extract into. Its parent directory must exist. The directory gets mode 0755 and the given owner and group; entries that are not in the archive are left alone.
+Absolute path of the directory to extract into. Its parent directory must exist. The directory gets mode 0755 and the given owner and group. Entries that are not in the archive are left alone; a file or link in the way of one that is gets replaced, and a directory with other things in it in the way of a file or link is an error. An entry with a symlink resource at its path is not extracted.
 
 </Attribute>
 

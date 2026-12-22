@@ -8,8 +8,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func decodeDnfPackage(raw string) (*DnfPackageSpec, error) {
@@ -537,12 +535,11 @@ func TestDnfPackageCreate(t *testing.T) {
 		}
 	})
 
-	t.Run("a missing package is installed, and recorded so", func(t *testing.T) {
+	t.Run("a missing package is installed", func(t *testing.T) {
 		_, dnfLog := fakeRPMHost(t)
 		var logs []string
-		d, err := dnfImpl{}.Create(busyCtx(context.Background(), &logs), &DnfPackageSpec{Name: "tend-test"}, nil)
-		if err != nil || d != (dnfData{Installed: true}) {
-			t.Fatalf("d %+v, err %v", d, err)
+		if _, err := (dnfImpl{}).Create(busyCtx(context.Background(), &logs), &DnfPackageSpec{Name: "tend-test"}, nil); err != nil {
+			t.Fatal(err)
 		}
 		if got := dnfCalls(t, dnfLog); !reflect.DeepEqual(got, []string{"makecache --refresh", "install tend-test"}) {
 			t.Fatalf("dnf %q", got)
@@ -553,9 +550,8 @@ func TestDnfPackageCreate(t *testing.T) {
 		dir, dnfLog := fakeRPMHost(t)
 		writeFiles(t, dir, map[string]string{"db/tend-test-lib": "dependency\n"})
 		var logs []string
-		d, err := dnfImpl{}.Create(busyCtx(context.Background(), &logs), &DnfPackageSpec{Name: "tend-test-lib"}, &dnfObserved{})
-		if err != nil || d != (dnfData{Dependency: true}) {
-			t.Fatalf("d %+v, err %v", d, err)
+		if _, err := (dnfImpl{}).Create(busyCtx(context.Background(), &logs), &DnfPackageSpec{Name: "tend-test-lib"}, &dnfObserved{}); err != nil {
+			t.Fatal(err)
 		}
 		if got := dnfCalls(t, dnfLog); !reflect.DeepEqual(got, []string{"mark install tend-test-lib"}) {
 			t.Fatalf("dnf %q", got)
@@ -593,46 +589,49 @@ func TestDnfPackageCreate(t *testing.T) {
 		}
 	})
 
-	t.Run("absent removes it alone", func(t *testing.T) {
+	t.Run("absent removes it", func(t *testing.T) {
 		dir, dnfLog := fakeRPMHost(t)
 		writeFiles(t, dir, map[string]string{"db/tend-test": "dependency\n"})
 		var logs []string
-		d, err := dnfImpl{}.Create(busyCtx(context.Background(), &logs), &DnfPackageSpec{Name: "tend-test", Absent: true}, &dnfObserved{})
-		if err != nil || d != (dnfData{Removed: true, Dependency: true}) {
-			t.Fatalf("d %+v, err %v", d, err)
+		if _, err := (dnfImpl{}).Create(busyCtx(context.Background(), &logs), &DnfPackageSpec{Name: "tend-test", Absent: true}, &dnfObserved{}); err != nil {
+			t.Fatal(err)
 		}
-		if got := dnfCalls(t, dnfLog); !reflect.DeepEqual(got, []string{"remove --noautoremove tend-test"}) {
+		if got := dnfCalls(t, dnfLog); !reflect.DeepEqual(got, []string{"remove tend-test"}) {
+			t.Fatalf("dnf %q", got)
+		}
+	})
+
+	t.Run("absent and not installed", func(t *testing.T) {
+		_, dnfLog := fakeRPMHost(t)
+		var logs []string
+		if _, err := (dnfImpl{}).Create(busyCtx(context.Background(), &logs), &DnfPackageSpec{Name: "tend-test", Absent: true}, &dnfObserved{Absent: true}); err != nil {
+			t.Fatal(err)
+		}
+		if got := dnfCalls(t, dnfLog); got != nil {
 			t.Fatalf("dnf %q", got)
 		}
 	})
 }
 
 // TestDnfPackageUpdate: absent switched on, or a package back after absent
-// removed it, removes it again: with the dependencies tend installed for it
-// when tend installed it, else alone.
+// removed it, removes it again as its removal would.
 func TestDnfPackageUpdate(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		files    map[string]string
-		data     dnfData
 		declared map[string]any
 		dnf      []string
 		err      string
 	}{
-		{name: "installed by tend",
-			files: map[string]string{"db/tend-test": "user\n"}, data: dnfData{Installed: true},
-			dnf: []string{"remove tend-test"}},
-		{name: "installed by tend, a dependency another resource keeps",
-			files:    map[string]string{"db/tend-test": "user\n", "db/tend-test-lib": "dependency\n"},
-			data:     dnfData{Installed: true},
-			declared: map[string]any{"dnf_package tend-test-lib": &DnfPackageSpec{Name: "tend-test-lib"}},
-			dnf:      []string{"mark install tend-test-lib", "remove tend-test", "mark remove tend-test-lib"}},
-		{name: "found installed",
+		{name: "installed",
 			files: map[string]string{"db/tend-test": "user\n"},
-			dnf:   []string{"remove --noautoremove tend-test"}},
-		{name: "installed by tend, needed",
+			dnf:   []string{"remove tend-test"}},
+		{name: "a dependency another resource keeps",
+			files:    map[string]string{"db/tend-test": "user\n", "db/tend-test-lib": "dependency\n"},
+			declared: map[string]any{"dnf_package tend-test-lib": &DnfPackageSpec{Name: "tend-test-lib"}},
+			dnf:      []string{"mark install tend-test-lib", "remove tend-test"}},
+		{name: "needed",
 			files: map[string]string{"db/tend-test": "user\n", "needs/tend-test": "tend-test-needy-1.0-1.noarch"},
-			data:  dnfData{Installed: true},
 			err:   "tend-test is needed by tend-test-needy-1.0-1.noarch: remove those too, or drop absent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -641,7 +640,7 @@ func TestDnfPackageUpdate(t *testing.T) {
 			var logs []string
 			c := busyCtx(context.Background(), &logs)
 			c.Declared = tc.declared
-			err := (dnfImpl{}).Update(c, &DnfPackageSpec{Name: "tend-test", Absent: true}, dnfObserved{}, tc.data)
+			err := (dnfImpl{}).Update(c, &DnfPackageSpec{Name: "tend-test", Absent: true}, dnfObserved{}, struct{}{})
 			if (err == nil && tc.err != "") || (err != nil && err.Error() != tc.err) {
 				t.Fatalf("err %v, want %q", err, tc.err)
 			}
@@ -652,58 +651,51 @@ func TestDnfPackageUpdate(t *testing.T) {
 	}
 }
 
+func TestDnfPackageSetting(t *testing.T) {
+	for _, absent := range []bool{true, false} {
+		if got := DnfPackage.IsSetting(nil, &DnfPackageSpec{Name: "x", Absent: absent}); got != absent {
+			t.Errorf("absent %v: setting %v", absent, got)
+		}
+	}
+}
+
 func TestDnfPackageDelete(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		files    map[string]string
 		spec     DnfPackageSpec
-		own      state.Ownership
-		data     dnfData
 		declared map[string]any // the config's resources, as Ctx.Declared
 		dnf      []string
 		logs     []string
-		err      string
 	}{
-		{name: "created, removable",
-			files: map[string]string{"db/tend-test": "user\n"}, own: state.Owned,
-			dnf: []string{"remove tend-test"}, logs: []string{"dnf remove tend-test"}},
-		{name: "created, needed",
-			files: map[string]string{"db/tend-test": "user\n", "needs/tend-test": "tend-test-needy-1.0-1.noarch"}, own: state.Owned,
-			dnf:  []string{"mark remove tend-test"},
-			logs: []string{"keeping tend-test: tend-test-needy-1.0-1.noarch needs it", "dnf mark remove tend-test"}},
+		{name: "removable",
+			files: map[string]string{"db/tend-test": "user\n"},
+			dnf:   []string{"remove tend-test"}, logs: []string{"dnf remove tend-test"}},
+		{name: "needed",
+			files: map[string]string{"db/tend-test": "user\n", "needs/tend-test": "tend-test-needy-1.0-1.noarch"},
+			dnf:   []string{"mark remove tend-test"},
+			logs:  []string{"keeping tend-test: tend-test-needy-1.0-1.noarch needs it", "dnf mark remove tend-test"}},
 		// A dependency dnf installed with it needs it back (cronie-anacron
 		// and cronie): dnf remove takes both.
-		{name: "created, needed by its own dependency",
+		{name: "needed by its own dependency",
 			files: map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "needs/tend-test": "tend-test-cron-1.0-1.noarch"},
-			own:   state.Owned,
 			dnf:   []string{"remove tend-test"}, logs: []string{"dnf remove tend-test"}},
-		{name: "created, its dependency needed by a package installed otherwise",
+		{name: "its dependency needed by a package installed otherwise",
 			files: map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "db/tend-test-app": "user\n",
 				"needs/tend-test": "tend-test-cron-1.0-1.noarch", "needs/tend-test-cron-1.0-1.noarch": "tend-test-app-1.0-1.noarch"},
-			own:  state.Owned,
 			dnf:  []string{"mark remove tend-test"},
 			logs: []string{"keeping tend-test: tend-test-app-1.0-1.noarch needs it", "dnf mark remove tend-test"}},
-		{name: "created, needed by a dependency the config keeps",
+		{name: "needed by a dependency the config keeps",
 			files:    map[string]string{"db/tend-test": "user\n", "db/tend-test-cron": "dependency\n", "needs/tend-test": "tend-test-cron-1.0-1.noarch"},
 			declared: map[string]any{"dnf_package tend-test-cron": &DnfPackageSpec{Name: "tend-test-cron"}},
-			own:      state.Owned,
 			dnf:      []string{"mark remove tend-test"},
 			logs:     []string{"keeping tend-test: tend-test-cron-1.0-1.noarch needs it", "dnf mark remove tend-test"}},
-		{name: "created, gone", own: state.Owned},
-		{name: "adopted", files: map[string]string{"db/tend-test": "user\n"}, own: state.Adopted},
-		{name: "adopted dependency",
-			files: map[string]string{"db/tend-test": "user\n"}, own: state.Adopted, data: dnfData{Dependency: true},
-			dnf: []string{"mark remove tend-test"}, logs: []string{"dnf mark remove tend-test"}},
-		{name: "adopted dependency, gone", own: state.Adopted, data: dnfData{Dependency: true}},
-		{name: "absent, removed", spec: DnfPackageSpec{Absent: true}, own: state.Adopted, data: dnfData{Removed: true, Dependency: true},
-			dnf:  []string{"makecache --refresh", "install tend-test", "mark remove tend-test"},
-			logs: []string{"dnf makecache", "dnf install tend-test", "dnf mark remove tend-test"}},
-		{name: "absent, removed, back by hand", files: map[string]string{"db/tend-test": "user\n"},
-			spec: DnfPackageSpec{Absent: true}, own: state.Adopted, data: dnfData{Removed: true}},
-		{name: "absent, nothing removed", spec: DnfPackageSpec{Absent: true}, own: state.Adopted},
+		{name: "gone"},
+		{name: "absent, gone", spec: DnfPackageSpec{Absent: true}},
+		{name: "absent, back by hand", files: map[string]string{"db/tend-test": "user\n"}, spec: DnfPackageSpec{Absent: true}},
 		// Another resource of the config manages a dependency: removal
-		// keeps it, as a dependency.
-		{name: "created, a declared dependency",
+		// keeps it, user-installed.
+		{name: "a declared dependency",
 			files: map[string]string{"db/tend-test": "user\n", "db/tend-test-lib": "dependency\n", "db/tend-test-app": "user\n"},
 			declared: map[string]any{
 				"dnf_package tend-test":      &DnfPackageSpec{Name: "tend-test"},
@@ -712,28 +704,17 @@ func TestDnfPackageDelete(t *testing.T) {
 				"dnf_package tend-test-gone": &DnfPackageSpec{Name: "tend-test-gone"},
 				"apt_package tend-test-x":    &AptPackageSpec{Name: "tend-test-x"},
 			},
-			own:  state.Owned,
-			dnf:  []string{"mark install tend-test-lib", "remove tend-test", "mark remove tend-test-lib"},
-			logs: []string{"dnf mark install tend-test-lib", "dnf remove tend-test", "dnf mark remove tend-test-lib"}},
-		{name: "created, declared user-installed packages",
+			dnf:  []string{"mark install tend-test-lib", "remove tend-test"},
+			logs: []string{"dnf mark install tend-test-lib", "dnf remove tend-test"}},
+		{name: "declared user-installed packages",
 			files:    map[string]string{"db/tend-test": "user\n", "db/tend-test-lib": "user\n"},
 			declared: map[string]any{"dnf_package tend-test-lib": &DnfPackageSpec{Name: "tend-test-lib"}},
-			own:      state.Owned,
 			dnf:      []string{"remove tend-test"}, logs: []string{"dnf remove tend-test"}},
 		// An absent resource wants the dependency gone: dnf takes it.
-		{name: "created, a dependency declared absent",
+		{name: "a dependency declared absent",
 			files:    map[string]string{"db/tend-test": "user\n", "db/tend-test-lib": "dependency\n"},
 			declared: map[string]any{"dnf_package tend-test-lib": &DnfPackageSpec{Name: "tend-test-lib", Absent: true}},
-			own:      state.Owned,
 			dnf:      []string{"remove tend-test"}, logs: []string{"dnf remove tend-test"}},
-		// absent switched on for a package tend installed: Update removed
-		// it, with its dependencies; nothing is left to remove.
-		{name: "created, then absent", spec: DnfPackageSpec{Absent: true}, own: state.Owned, data: dnfData{Installed: true}},
-		{name: "absent, removed, cannot restore", files: map[string]string{"unavailable/tend-test": ""},
-			spec: DnfPackageSpec{Absent: true}, own: state.Adopted, data: dnfData{Removed: true},
-			dnf:  []string{"makecache --refresh", "install tend-test"},
-			logs: []string{"dnf makecache", "dnf install tend-test"},
-			err:  "cannot restore tend-test: dnf: exit status 1\nNo match for argument: tend-test\nError: Unable to find a match: tend-test; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, dnfLog := fakeRPMHost(t)
@@ -742,9 +723,8 @@ func TestDnfPackageDelete(t *testing.T) {
 			var logs []string
 			c := busyCtx(context.Background(), &logs)
 			c.Declared = tc.declared
-			err := (dnfImpl{}).Delete(c, &tc.spec, tc.own, tc.data)
-			if (err == nil && tc.err != "") || (err != nil && err.Error() != tc.err) {
-				t.Fatalf("err %v, want %q", err, tc.err)
+			if err := (dnfImpl{}).Delete(c, &tc.spec, struct{}{}); err != nil {
+				t.Fatal(err)
 			}
 			if got := dnfCalls(t, dnfLog); !reflect.DeepEqual(got, tc.dnf) {
 				t.Errorf("dnf %q, want %q", got, tc.dnf)

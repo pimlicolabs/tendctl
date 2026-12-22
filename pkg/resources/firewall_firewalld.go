@@ -3,6 +3,7 @@ package resources
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -40,6 +41,8 @@ type fwd struct {
 	c       *resource.Ctx
 	running bool
 	zone    string
+	// services holds the ports of the services servicePorts has read.
+	services map[string][]string
 }
 
 // fwdAnswerWait is how long a running firewalld gets to answer on D-Bus.
@@ -50,7 +53,7 @@ const fwdAnswerWait = 30 * time.Second
 // openFirewalld finds whether firewalld runs, as systemd says, and its
 // default zone.
 func openFirewalld(c *resource.Ctx) (*fwd, error) {
-	f := &fwd{c: c}
+	f := &fwd{c: c, services: map[string][]string{}}
 	if systemdBooted() {
 		_, err := c.Exec("systemctl", "is-active", "--quiet", "firewalld")
 		f.running = err == nil
@@ -146,8 +149,8 @@ func (f *fwd) callBool(path, iface, method string, args ...string) (bool, error)
 	return v[1] == "true", nil
 }
 
-// callStrings calls a method that returns a list of strings, or of pairs
-// of strings (a port and a protocol), which come back as "port/protocol".
+// callStrings calls a method that returns a list of strings, or of ports,
+// each a port and a protocol, which come back as "port/protocol".
 func (f *fwd) callStrings(path, iface, method string, args ...string) ([]string, error) {
 	v, err := f.call(path, iface, method, args...)
 	if err != nil {
@@ -156,19 +159,27 @@ func (f *fwd) callStrings(path, iface, method string, args ...string) ([]string,
 	return busctlList(v)
 }
 
-// busctlList reads busctl's reply of type as or a(ss).
+// busctlList reads busctl's reply of type as, a(ss), or aas, where each
+// port's length, 2, comes before it.
 func busctlList(v []string) ([]string, error) {
 	if len(v) < 2 {
 		return nil, fmt.Errorf("busctl: unexpected reply %q", v)
 	}
 	n, err := strconv.Atoi(v[1])
-	width := map[string]int{"as": 1, "a(ss)": 2}[v[0]]
+	width := map[string]int{"as": 1, "a(ss)": 2, "aas": 3}[v[0]]
 	if err != nil || width == 0 || len(v) != 2+n*width {
 		return nil, fmt.Errorf("busctl: unexpected reply %q", v)
 	}
 	out := make([]string, n)
 	for i := range n {
-		out[i] = strings.Join(v[2+i*width:2+(i+1)*width], "/")
+		e := v[2+i*width : 2+(i+1)*width]
+		if v[0] == "aas" {
+			if e[0] != "2" {
+				return nil, fmt.Errorf("busctl: unexpected reply %q", v)
+			}
+			e = e[1:]
+		}
+		out[i] = strings.Join(e, "/")
 	}
 	return out, nil
 }
@@ -220,31 +231,31 @@ func (f *fwd) offlineQuery(args ...string) (bool, error) {
 	return err == nil, err
 }
 
-// target is a zone's saved target.
-func (f *fwd) target(zone string) (string, error) {
+// target is the default zone's saved target.
+func (f *fwd) target() (string, error) {
 	if !f.running {
-		return f.offlineLine("--zone="+zone, "--get-target")
+		return f.offlineLine("--zone="+f.zone, "--get-target")
 	}
-	p, err := f.zonePath(zone)
+	p, err := f.zonePath(f.zone)
 	if err != nil {
 		return "", err
 	}
 	return f.callString(p, fwdConfigZone, "getTarget")
 }
 
-// setTarget saves a zone's target, and reloads a running firewalld so it
-// takes effect.
-func (f *fwd) setTarget(zone, target string) error {
+// setTarget saves the default zone's target, and reloads a running
+// firewalld so it takes effect.
+func (f *fwd) setTarget(target string) error {
 	if !f.running {
-		f.c.Logf("firewall-offline-cmd --zone=%s --set-target=%s", zone, target)
-		_, err := f.offline("--zone="+zone, "--set-target="+target)
+		f.c.Logf("firewall-offline-cmd --zone=%s --set-target=%s", f.zone, target)
+		_, err := f.offline("--zone="+f.zone, "--set-target="+target)
 		return err
 	}
-	p, err := f.zonePath(zone)
+	p, err := f.zonePath(f.zone)
 	if err != nil {
 		return err
 	}
-	f.c.Logf("firewalld: set the target of zone %s to %s, and reload", zone, target)
+	f.c.Logf("firewalld: set the target of zone %s to %s, and reload", f.zone, target)
 	if _, err := f.call(p, fwdConfigZone, "setTarget", "s", target); err != nil {
 		return err
 	}
@@ -257,21 +268,21 @@ func (firewalldTool) state(c *resource.Ctx) (fwState, error) {
 	if err != nil {
 		return fwState{}, err
 	}
-	target, err := f.target(f.zone)
+	target, err := f.target()
 	if err != nil {
 		return fwState{}, err
 	}
-	return fwState{Enabled: unitEnabled(c, "firewalld"), Running: f.running, Incoming: target, Zone: f.zone}, nil
+	return fwState{Enabled: unitEnabled(c, "firewalld"), Running: f.running, Incoming: target}, nil
 }
 
 // denyIncoming gives the default zone the target "default", which rejects
 // what no rule allows.
-func (firewalldTool) denyIncoming(c *resource.Ctx, st fwState) error {
+func (firewalldTool) denyIncoming(c *resource.Ctx) error {
 	f, err := openFirewalld(c)
 	if err != nil {
 		return err
 	}
-	return f.setTarget(f.zone, "default")
+	return f.setTarget("default")
 }
 
 func (firewalldTool) turnOn(c *resource.Ctx, st fwState) error {
@@ -280,35 +291,6 @@ func (firewalldTool) turnOn(c *resource.Ctx, st fwState) error {
 	}
 	_, err := runLogged(c, "systemctl", "enable", "--now", "firewalld")
 	return err
-}
-
-func (t firewalldTool) restore(c *resource.Ctx, d firewallData) error {
-	st, err := t.state(c)
-	if err != nil {
-		return err
-	}
-	if !d.Running && st.Running {
-		if _, err := runLogged(c, "systemctl", "stop", "firewalld"); err != nil {
-			return err
-		}
-	}
-	if !d.Enabled && st.Enabled {
-		if _, err := runLogged(c, "systemctl", "disable", "firewalld"); err != nil {
-			return err
-		}
-	}
-	if d.Zone == "" || d.Incoming == "" {
-		return nil
-	}
-	f, err := openFirewalld(c)
-	if err != nil {
-		return err
-	}
-	target, err := f.target(d.Zone)
-	if err != nil || target == d.Incoming {
-		return err
-	}
-	return f.setTarget(d.Zone, d.Incoming)
 }
 
 func (firewalldTool) reload(c *resource.Ctx) error {
@@ -356,45 +338,31 @@ func (firewalldTool) readPort(c *resource.Ctx, r portRule) (saved, live bool, er
 	return saved, live, err
 }
 
-// addPort saves the rule, then adds it to the running firewall unless it
-// is live already, as a rule added without --permanent is; D records that,
-// so removal leaves it. A failed runtime add takes back the saved rule it
-// added.
-func (firewalldTool) addPort(c *resource.Ctx, r portRule) (portData, error) {
+// addPort adds the rule to the running firewall, unless it is live already,
+// as a rule added without --permanent is, and saves it. It is saved last: a
+// failure leaves no saved rule, which the next plan would take for one that
+// was there before tend.
+func (firewalldTool) addPort(c *resource.Ctx, r portRule) error {
 	f, err := openFirewalld(c)
 	if err != nil {
-		return portData{}, err
+		return err
 	}
 	rule := richRule(r)
 	if !f.running {
 		c.Logf("firewall-offline-cmd --zone=%s --add-rich-rule=%s", f.zone, rule)
 		_, err := f.offline("--zone="+f.zone, "--add-rich-rule="+rule)
-		return portData{}, err
+		return err
 	}
 	p, err := f.zonePath(f.zone)
 	if err != nil {
-		return portData{}, err
-	}
-	live, err := f.callBool(fwdPath, fwdZone, "queryRichRule", "ss", f.zone, rule)
-	if err != nil {
-		return portData{}, err
+		return err
 	}
 	c.Logf("firewalld: add %s to zone %s", rule, f.zone)
-	_, err = f.call(p, fwdConfigZone, "addRichRule", "s", rule)
-	added := err == nil
-	if err != nil && !fwdFailed(err, "ALREADY_ENABLED") {
-		return portData{}, err
-	}
-	if live {
-		return portData{Live: true}, nil
-	}
 	if err := f.addLive(rule); err != nil {
-		if added {
-			f.call(p, fwdConfigZone, "removeRichRule", "s", rule)
-		}
-		return portData{}, err
+		return err
 	}
-	return portData{}, nil
+	_, err = f.call(p, fwdConfigZone, "addRichRule", "s", rule)
+	return err
 }
 
 // addLive adds a rule to the running firewall only.
@@ -415,9 +383,8 @@ func (firewalldTool) addLive(c *resource.Ctx, r portRule) error {
 	return f.addLive(richRule(r))
 }
 
-// deletePort removes the saved rule, and the live one unless it was live
-// before tend.
-func (firewalldTool) deletePort(c *resource.Ctx, r portRule, d portData) error {
+// deletePort removes the saved rule and the live one.
+func (firewalldTool) deletePort(c *resource.Ctx, r portRule) error {
 	f, err := openFirewalld(c)
 	if err != nil {
 		return err
@@ -432,16 +399,9 @@ func (firewalldTool) deletePort(c *resource.Ctx, r portRule, d portData) error {
 	if err != nil {
 		return err
 	}
-	if d.Live {
-		c.Logf("firewalld: remove %s from zone %s, saved only: it was live before tend", rule, f.zone)
-	} else {
-		c.Logf("firewalld: remove %s from zone %s", rule, f.zone)
-	}
+	c.Logf("firewalld: remove %s from zone %s", rule, f.zone)
 	if _, err := f.call(p, fwdConfigZone, "removeRichRule", "s", rule); err != nil && !fwdFailed(err, "NOT_ENABLED") {
 		return err
-	}
-	if d.Live {
-		return nil
 	}
 	if _, err := f.call(fwdPath, fwdZone, "removeRichRule", "ss", f.zone, rule); err != nil && !fwdFailed(err, "NOT_ENABLED") {
 		return err
@@ -449,15 +409,21 @@ func (firewalldTool) deletePort(c *resource.Ctx, r portRule, d portData) error {
 	return nil
 }
 
-// fwdZoneRules is what a zone's saved configuration allows: its ports and
-// services, and its rich rules.
+// fwdZoneRules is what a zone's configuration, saved or live, lets in: what
+// its target does with the rest, its ports and services, and its rich
+// rules.
 type fwdZoneRules struct {
+	Target                string
 	Ports, Services, Rich []string
 }
 
-// zoneRules reads the default zone's saved configuration.
-func (f *fwd) zoneRules() (fwdZoneRules, error) {
-	var z fwdZoneRules
+// savedRules reads the default zone's saved configuration.
+func (f *fwd) savedRules() (fwdZoneRules, error) {
+	target, err := f.target()
+	z := fwdZoneRules{Target: target}
+	if err != nil {
+		return z, err
+	}
 	if !f.running {
 		zone := "--zone=" + f.zone
 		for _, q := range []struct {
@@ -483,96 +449,147 @@ func (f *fwd) zoneRules() (fwdZoneRules, error) {
 	if err != nil {
 		return z, err
 	}
-	if z.Ports, err = f.callStrings(p, fwdConfigZone, "getPorts"); err != nil {
-		return z, err
-	}
-	if z.Services, err = f.callStrings(p, fwdConfigZone, "getServices"); err != nil {
-		return z, err
-	}
-	z.Rich, err = f.callStrings(p, fwdConfigZone, "getRichRules")
+	err = f.lists(&z, p, fwdConfigZone)
 	return z, err
+}
+
+// liveRules reads what a running firewalld's default zone has in force.
+func (f *fwd) liveRules() (fwdZoneRules, error) {
+	var z fwdZoneRules
+	// (version, name, description, unused, target, ...)
+	v, err := f.call(fwdPath, fwdName, "getZoneSettings", "s", f.zone)
+	if err != nil {
+		return z, err
+	}
+	if len(v) < 6 || !strings.HasPrefix(v[0], "(sssbs") {
+		return z, fmt.Errorf("busctl getZoneSettings: unexpected reply %q", v)
+	}
+	z.Target = v[5]
+	err = f.lists(&z, fwdPath, fwdZone, "s", f.zone)
+	return z, err
+}
+
+// lists reads a zone's ports, services and rich rules, from its saved
+// configuration's object, or the live ones, whose methods take the zone.
+func (f *fwd) lists(z *fwdZoneRules, path, iface string, args ...string) (err error) {
+	if z.Ports, err = f.callStrings(path, iface, "getPorts", args...); err != nil {
+		return err
+	}
+	if z.Services, err = f.callStrings(path, iface, "getServices", args...); err != nil {
+		return err
+	}
+	z.Rich, err = f.callStrings(path, iface, "getRichRules", args...)
+	return err
 }
 
 // servicePorts lists a service's saved ports, "port/protocol".
 func (f *fwd) servicePorts(name string) ([]string, error) {
-	if !f.running {
+	ports, ok := f.services[name]
+	if ok {
+		return ports, nil
+	}
+	if f.running {
+		p, err := f.callString(fwdConfigPath, fwdConfig, "getServiceByName", "s", name)
+		if err != nil {
+			return nil, err
+		}
+		if ports, err = f.callStrings(p, fwdConfigSvc, "getPorts"); err != nil {
+			return nil, err
+		}
+	} else {
 		out, err := f.offline("--service="+name, "--get-ports")
 		if err != nil {
 			return nil, err
 		}
-		return strings.Fields(strings.Join(offlineLines(out), " ")), nil
+		ports = strings.Fields(strings.Join(offlineLines(out), " "))
 	}
-	p, err := f.callString(fwdConfigPath, fwdConfig, "getServiceByName", "s", name)
-	if err != nil {
-		return nil, err
-	}
-	return f.callStrings(p, fwdConfigSvc, "getPorts")
+	f.services[name] = ports
+	return ports, nil
 }
 
-// sshBlocked: a removal deletes the saved rule, whatever was live.
-func (firewalldTool) sshBlocked(c *resource.Ctx, ports []int, del *portRemoval) (int, error) {
+// ruleSets: the saved rules, and those a running firewalld has in force,
+// which rules added or removed without --permanent make another set.
+func (firewalldTool) ruleSets(c *resource.Ctx) (saved ruleSet, live *ruleSet, err error) {
 	f, err := openFirewalld(c)
 	if err != nil {
-		return 0, err
+		return saved, nil, err
 	}
-	z, err := f.zoneRules()
+	z, err := f.savedRules()
 	if err != nil {
-		return 0, err
+		return saved, nil, err
 	}
-	var skip []string
-	if del != nil {
-		skip = richTokens(richRule(del.rule))
+	saved = f.ruleSet(z)
+	if f.running {
+		if z, err = f.liveRules(); err != nil {
+			return saved, nil, err
+		}
+		set := f.ruleSet(z)
+		live = &set
 	}
-	return fwdSSHBlocked(z, ports, skip, f.servicePorts)
+	return saved, live, nil
 }
 
-// fwdSSHBlocked is sshBlocked's decision over the default zone's saved
-// rules: a port element, or a service, covering the port, or a rich rule
-// whose port or service does, other than the rule skip (tokens).
-func fwdSSHBlocked(z fwdZoneRules, ports []int, skip []string, servicePorts func(string) ([]string, error)) (int, error) {
-	cache := map[string][]string{}
-	serviceCovers := func(name string, n int) (bool, error) {
-		sp, ok := cache[name]
+func (f *fwd) ruleSet(z fwdZoneRules) ruleSet {
+	return ruleSet{
+		accept: incomingOf(z.Target) == "allow",
+		lets: func(n int, v6 bool, without *portRule) (bool, error) {
+			return z.lets(n, v6, without, f.servicePorts)
+		},
+	}
+}
+
+// lets is ruleSet.lets over a zone's rules: a port or service, or a rich
+// rule that accepts, covers the port, and no rich rule that refuses it from
+// everywhere comes before. firewalld applies rich rules by priority, the
+// lowest first, and of one priority those that refuse first; ports and
+// services come at priority 0, after its rich rules that refuse.
+func (z fwdZoneRules) lets(n int, v6 bool, without *portRule, servicePorts func(string) ([]string, error)) (bool, error) {
+	covered := func(service string) (bool, error) {
+		ports, err := servicePorts(service)
+		return slices.ContainsFunc(ports, func(p string) bool { return tcpCovers(p, n) }), err
+	}
+	var skip []string
+	if without != nil {
+		skip = richTokens(richRule(*without))
+	}
+	accepted, refused := math.MaxInt, math.MaxInt
+	for _, rule := range z.Rich {
+		tokens := richTokens(rule)
+		if slices.Equal(tokens, skip) {
+			continue
+		}
+		accepts, refuses := richVerdict(tokens, v6)
+		if !accepts && !refuses {
+			continue
+		}
+		ok, err := richCovers(tokens, n, covered)
+		if err != nil {
+			return false, err
+		}
 		if !ok {
-			var err error
-			if sp, err = servicePorts(name); err != nil {
-				return false, err
-			}
-			cache[name] = sp
+			continue
 		}
-		return slices.ContainsFunc(sp, func(p string) bool { return tcpCovers(p, n) }), nil
-	}
-	for _, n := range ports {
-		allowed := slices.ContainsFunc(z.Ports, func(p string) bool { return tcpCovers(p, n) })
-		for _, rule := range z.Rich {
-			if allowed {
-				break
-			}
-			tokens := richTokens(rule)
-			if skip != nil && slices.Equal(tokens, skip) {
-				continue
-			}
-			ok, err := richAllows(tokens, n, serviceCovers)
-			if err != nil {
-				return 0, err
-			}
-			allowed = ok
-		}
-		for _, s := range z.Services {
-			if allowed {
-				break
-			}
-			ok, err := serviceCovers(s, n)
-			if err != nil {
-				return 0, err
-			}
-			allowed = ok
-		}
-		if !allowed {
-			return n, nil
+		if accepts {
+			accepted = min(accepted, richPriority(tokens))
+		} else {
+			refused = min(refused, richPriority(tokens))
 		}
 	}
-	return 0, nil
+	if accepted < refused {
+		return true, nil
+	}
+	if refused <= 0 {
+		return false, nil
+	}
+	if slices.ContainsFunc(z.Ports, func(p string) bool { return tcpCovers(p, n) }) {
+		return true, nil
+	}
+	for _, s := range z.Services {
+		if ok, err := covered(s); ok || err != nil {
+			return ok, err
+		}
+	}
+	return false, nil
 }
 
 // tcpCovers reports whether "port/protocol" covers TCP port n.
@@ -620,19 +637,36 @@ func richTokens(rule string) []string {
 	return tokens
 }
 
-// richAllows reports whether a rich rule lets new IPv4 TCP connections
-// reach port n from somewhere: it accepts, is not IPv6 only, names no
-// destination and inverts nothing, and its port, service or protocol
-// element covers the port.
-func richAllows(tokens []string, n int, serviceCovers func(string, int) (bool, error)) (bool, error) {
-	if !slices.Contains(tokens, "accept") {
-		return false, nil
+// richVerdict reports what a rich rule does with new connections of the
+// family that its element covers: accept them, from somewhere, or refuse
+// them, from everywhere. It is neither for a rule that names a destination,
+// inverts something or only logs, or that refuses some alone.
+func richVerdict(tokens []string, v6 bool) (accepts, refuses bool) {
+	other := "family=ipv6"
+	if v6 {
+		other = "family=ipv4"
 	}
+	has := func(t string) bool { return slices.Contains(tokens, t) }
+	if has("NOT") || has("destination") || has(other) {
+		return false, false
+	}
+	return has("accept"), (has("reject") || has("drop")) && !has("source") && !has("limit")
+}
+
+// richPriority is a rich rule's priority, 0 when it names none.
+func richPriority(tokens []string) int {
 	for _, t := range tokens {
-		if t == "NOT" || t == "destination" || t == `family=ipv6` {
-			return false, nil
+		if v, ok := strings.CutPrefix(t, "priority="); ok {
+			p, _ := strconv.Atoi(v)
+			return p
 		}
 	}
+	return 0
+}
+
+// richCovers reports whether a rich rule's element covers TCP port n: a
+// port, service or protocol. A rule without an element covers every port.
+func richCovers(tokens []string, n int, serviceCovers func(string) (bool, error)) (bool, error) {
 	for i, t := range tokens {
 		attrs := map[string]string{}
 		for _, a := range tokens[i+1:] {
@@ -644,20 +678,16 @@ func richAllows(tokens []string, n int, serviceCovers func(string, int) (bool, e
 		}
 		switch t {
 		case "port":
-			if attrs["protocol"] == "tcp" && portCovers(attrs["port"], n) {
-				return true, nil
-			}
+			return attrs["protocol"] == "tcp" && portCovers(attrs["port"], n), nil
 		case "protocol":
-			if attrs["value"] == "tcp" {
-				return true, nil
-			}
+			return attrs["value"] == "tcp", nil
 		case "service":
-			if ok, err := serviceCovers(attrs["name"], n); ok || err != nil {
-				return ok, err
-			}
+			return serviceCovers(attrs["name"])
+		case "source-port", "forward-port", "icmp-block", "icmp-type", "masquerade", "tcp-mss-clamp":
+			return false, nil
 		}
 	}
-	return false, nil
+	return true, nil
 }
 
 // parseBusctl splits busctl call's reply as it prints it into its

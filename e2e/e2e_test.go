@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path"
@@ -197,6 +198,13 @@ func newSSHHost(t *testing.T) *host {
 		defer h.target.Close()
 		g := h.graph("")
 		p, err := h.target.Plan(context.Background(), g)
+		if err == nil && len(p.Problems) > 0 {
+			// What the test adopted is its fixtures': their undo removes it.
+			for _, pr := range p.Problems {
+				g.Removed = append(g.Removed, graph.Removed{From: pr.Address, OnRemove: graph.OnRemoveForget})
+			}
+			p, err = h.target.Plan(context.Background(), g)
+		}
 		if err == nil {
 			_, err = h.target.Apply(context.Background(), g, p, nil)
 		}
@@ -439,6 +447,9 @@ func (h *host) plan(g *graph.Graph) *engine.Plan {
 func (h *host) apply(g *graph.Graph) *engine.Plan {
 	h.t.Helper()
 	p := h.plan(g)
+	if err := p.Err(); err != nil {
+		h.t.Fatal(err)
+	}
 	if _, err := h.target.Apply(context.Background(), g, p, nil); err != nil {
 		h.t.Fatal(err)
 	}
@@ -448,12 +459,41 @@ func (h *host) apply(g *graph.Graph) *engine.Plan {
 	return p
 }
 
+// undecided plans g, which must need a decision about exactly the resources
+// at addrs, in plan order, and checks that an apply refuses it.
+func (h *host) undecided(g *graph.Graph, addrs ...string) *engine.Plan {
+	h.t.Helper()
+	p := h.plan(g)
+	var got []string
+	for _, pr := range p.Problems {
+		got = append(got, pr.Address)
+	}
+	if !slices.Equal(got, addrs) {
+		h.t.Fatalf("the plan needs decisions about %q, want %q: %+v", got, addrs, p)
+	}
+	if _, err := h.target.Apply(context.Background(), g, p, nil); err == nil || !strings.Contains(err.Error(), engine.ErrUndecided.Error()) {
+		h.t.Fatalf("applied a plan that needs decisions: %v", err)
+	}
+	return p
+}
+
+// removed is a removed block: h.graph(removed("file.x", "forget")).
+func removed(from, onRemove string) string {
+	return fmt.Sprintf("\nremoved {\n  from      = %s\n  on_remove = %q\n}\n", from, onRemove)
+}
+
+// imported is an import block.
+func imported(to string) string { return fmt.Sprintf("\nimport {\n  to = %s\n}\n", to) }
+
 func summary(p *engine.Plan) string {
 	var out []string
 	for _, c := range p.Changes {
 		s := c.Address + ":" + string(c.Action)
 		if c.Adopt {
 			s += "(adopt)"
+		}
+		if c.Import {
+			s += "(import)"
 		}
 		out = append(out, s)
 	}
@@ -501,16 +541,9 @@ file "f" {
 	})
 }
 
-func TestAdoptedFileIsRestored(t *testing.T) {
+func TestAdoptedFile(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.fixture("printf original > /etc/adopted && chmod 0604 /etc/adopted", "rm -f /etc/adopted")
-		// The file keeps its own SELinux label, not its directory's, while
-		// tend manages it and once restored.
-		label := func() {
-			if h.selinux() && !strings.Contains(h.sh("stat -c %C /etc/adopted"), ":net_conf_t:") {
-				t.Fatalf("label lost: %s", h.sh("stat -c %C /etc/adopted"))
-			}
-		}
 		if h.selinux() {
 			h.sh("chcon -t net_conf_t /etc/adopted")
 		}
@@ -522,14 +555,68 @@ file "f" {
 		if got := summary(h.apply(g)); got != "file.f:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		label()
-		h.apply(h.graph(""))
-		if got := h.sh("stat -c %a /etc/adopted; cat /etc/adopted"); got != "604\noriginal" {
-			t.Fatalf("not restored: %q", got)
+		managed := func() {
+			t.Helper()
+			if got := h.sh("stat -c %a /etc/adopted; cat /etc/adopted"); got != "644\nmanaged" {
+				t.Fatalf("file: %q", got)
+			}
+			// The file keeps its own SELinux label, not its directory's.
+			if h.selinux() && !strings.Contains(h.sh("stat -c %C /etc/adopted"), ":net_conf_t:") {
+				t.Fatalf("label lost: %s", h.sh("stat -c %C /etc/adopted"))
+			}
 		}
-		label()
-		if got := h.sh("ls -A /var/lib/tend/backups"); got != "" {
-			t.Fatalf("backup left behind: %q", got)
+		managed()
+
+		// Removing it needs a decision: forget leaves it, delete deletes it.
+		h.undecided(h.graph(""), "file.f")
+		managed()
+		if got := summary(h.apply(h.graph(removed("file.f", "forget")))); got != "file.f:forget" {
+			t.Fatalf("got %s", got)
+		}
+		managed()
+		if got := summary(h.apply(g)); got != "file.f:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := summary(h.apply(h.graph(removed("file.f", "delete")))); got != "file.f:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if h.exists("/etc/adopted") {
+			t.Fatal("not deleted")
+		}
+	})
+}
+
+func TestAdoptedDirectory(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("mkdir -p /srv/adopted/sub && chmod 0700 /srv/adopted && touch /srv/adopted/sub/f", "rm -rf /srv/adopted")
+		g := h.graph(`
+directory "d" {
+  path = "/srv/adopted"
+}`)
+		if got := summary(h.apply(g)); got != "directory.d:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.undecided(h.graph(""), "directory.d")
+		h.apply(h.graph(removed("directory.d", "forget")))
+		if got := h.sh("stat -c %a /srv/adopted; ls /srv/adopted/sub"); got != "755\nf\n" {
+			t.Fatalf("forgotten: %q", got)
+		}
+		h.apply(g)
+		// What another resource manages in it stays.
+		kept := `
+file "kept" {
+  path    = "/srv/adopted/kept"
+  content = "x"
+}`
+		h.apply(h.graph(kept + `
+directory "d" {
+  path = "/srv/adopted"
+}`))
+		if got := summary(h.apply(h.graph(kept + removed("directory.d", "delete")))); got != "directory.d:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("ls -A /srv/adopted"); got != "kept\n" {
+			t.Fatalf("left: %q", got)
 		}
 	})
 }
@@ -590,9 +677,9 @@ directory "data" {
 	})
 }
 
-func TestSymlinkAdoptsAndRestores(t *testing.T) {
+func TestAdoptedSymlink(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("echo real > /etc/linked", "rm -f /etc/linked")
+		h.fixture("ln -s /etc/hosts /etc/linked", "rm -rf /etc/linked")
 		g := h.graph(`
 symlink "l" {
   path   = "/etc/linked"
@@ -601,19 +688,97 @@ symlink "l" {
 		if got := summary(h.apply(g)); got != "symlink.l:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
+		h.undecided(h.graph(""), "symlink.l")
+		h.apply(h.graph(removed("symlink.l", "forget")))
 		if got := h.sh("readlink /etc/linked"); got != "/etc/hostname\n" {
-			t.Fatalf("link: %q", got)
+			t.Fatalf("forgotten: %q", got)
 		}
+		h.apply(g)
+
+		// Retargeted by hand: drift, which the next apply fixes.
+		h.sh("ln -sfn /etc/hosts /etc/linked")
+		if p := h.plan(g); !p.HasDrift() || summary(p) != "symlink.l:update" {
+			t.Fatalf("drift not noticed: %+v", p)
+		}
+		h.apply(g)
+		h.apply(h.graph(removed("symlink.l", "delete")))
+		if h.root("test -L /etc/linked").Run() == nil {
+			t.Fatal("not deleted")
+		}
+
+		// Anything but a link there is refused, and stays.
+		for make, check := range map[string]string{
+			"printf real > /etc/linked":                        "cat /etc/linked",
+			"mkdir /etc/linked && printf real > /etc/linked/f": "cat /etc/linked/f",
+		} {
+			h.sh(make)
+			if _, err := h.target.Plan(context.Background(), g); err == nil || !strings.Contains(err.Error(), "/etc/linked exists but is not a symbolic link") {
+				t.Fatalf("%s: err = %v", make, err)
+			}
+			if got := h.sh(check); got != "real" {
+				t.Fatalf("%s: %q", make, got)
+			}
+			h.sh("rm -rf /etc/linked")
+		}
+	})
+}
+
+// TestRemovalKeepsWhatTookItsPlace puts something else by hand where tend
+// made a link, a file and a directory: removing those leaves it.
+func TestRemovalKeepsWhatTookItsPlace(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dir = "/srv/tend-place"
+		h.fixture("mkdir "+dir, "rm -rf "+dir)
+		h.apply(h.graph(`
+symlink "l" {
+  path   = "` + dir + `/l"
+  target = "/etc"
+}
+file "f" {
+  path    = "` + dir + `/f"
+  content = "f"
+}
+directory "d" {
+  path = "` + dir + `/d"
+}`))
+		h.sh("cd " + dir + " && rm -r l f d && printf mine > l && mkdir f && printf mine > f/x && mkdir moved && printf mine > moved/x && ln -s moved d")
 		h.apply(h.graph(""))
-		if got := h.sh("cat /etc/linked"); got != "real\n" {
-			t.Fatalf("not restored: %q", got)
+		if got := h.sh("cd " + dir + " && cat l f/x d/x"); got != "mineminemine" {
+			t.Fatalf("got %q", got)
+		}
+	})
+}
+
+// TestDirectoryDeletesNoMount (droplets) removes a directory in which
+// someone mounted a file system: it fails and deletes nothing, until that is
+// unmounted.
+func TestDirectoryDeletesNoMount(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const dir = "/srv/tend-mounted"
+		g := h.graph(`
+directory "d" {
+  path = "` + dir + `"
+}`)
+		h.apply(g)
+		h.fixture("mkdir "+dir+"/disk && touch "+dir+"/a && mount -t tmpfs -o size=1m tmpfs "+dir+"/disk && printf precious > "+dir+"/disk/x",
+			"umount "+dir+"/disk; rm -rf "+dir)
+		empty := h.graph("")
+		if _, err := h.target.Apply(context.Background(), empty, h.plan(empty), nil); err == nil || !strings.Contains(err.Error(), "tmpfs is mounted at "+dir+"/disk: unmount it first") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := h.sh("ls " + dir + " && cat " + dir + "/disk/x"); got != "a\ndisk\nprecious" {
+			t.Fatalf("got %q", got)
+		}
+		h.sh("umount " + dir + "/disk")
+		h.apply(empty)
+		if h.exists(dir) {
+			t.Fatal("not deleted")
 		}
 	})
 }
 
 // TestSymlinkKeepsTheLinkLabel: a link tend puts in place of another keeps
-// the replaced link's SELinux label, which restorecon would otherwise flag,
-// and removing it puts the original target back under the same label.
+// the replaced link's SELinux label, which restorecon would otherwise flag.
 func TestSymlinkKeepsTheLinkLabel(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		if !h.selinux() {
@@ -640,13 +805,6 @@ symlink "l" {
 		}
 		if got := label(); !strings.Contains(got, ":locale_t:") {
 			t.Fatalf("label after apply: %s", got)
-		}
-		h.apply(h.graph(""))
-		if got := h.sh("readlink /etc/tend-link"); got != "/etc/hosts\n" {
-			t.Fatalf("not restored: %q", got)
-		}
-		if got := label(); !strings.Contains(got, ":locale_t:") {
-			t.Fatalf("label after removal: %s", got)
 		}
 	})
 }
@@ -679,26 +837,16 @@ func installed(h *host, pkg string) bool {
 // apt-daily does on a new machine, which apt does not wait for itself.
 func TestAptWaitsForLocks(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
-		// apt takes fcntl locks. Hold the lists lock until tend's apt-get
-		// update has tried it and failed, and the archives lock until its
-		// apt-get install has, so that each waits once, however long the
-		// steps take. tend's runs are those with DPkg::Lock::Timeout in their
-		// arguments, so another apt-get, such as apt-daily's on a droplet,
-		// releases nothing. /tmp/locked says the locks are held.
-		h.fixture(`rm -f /tmp/locked; mkdir -p /var/cache/apt/archives; nohup perl -MFcntl -e '
+		// apt takes fcntl locks. Each is held until its file is removed,
+		// once tend logs that it waits for it, so that each is waited for
+		// once, however long the steps take.
+		h.fixture(`rm -f /tmp/locked-*; mkdir -p /var/cache/apt/archives; nohup perl -MFcntl -e '
 sub hold { open(my $f, ">>", $_[0]) or die; my $l = pack("ssx4qqix4", F_WRLCK, 0, 0, 0, 0); fcntl($f, F_SETLK, $l) or die "$_[0]: $!"; $f }
-sub tried { my $pid;
-  for (1..1200) {
-    for my $p (glob("/proc/[0-9]*")) { open(my $c, "<", "$p/cmdline") or next; my @a = split /\0/, do { local $/; <$c> };
-      if (@a && $a[0] =~ m{(^|/)apt-get$} && grep(/^DPkg::Lock::Timeout=/, @a) && grep($_ eq $_[0], @a)) { $pid = $p; last } }
-    last if $pid; select(undef, undef, undef, 0.1) }
-  $pid or die "no apt-get $_[0]"; select(undef, undef, undef, 0.1) while -e $pid }
-my $lists = hold("/var/lib/apt/lists/lock"); my $archives = hold("/var/cache/apt/archives/lock");
-open(my $m, ">", "/tmp/locked"); close($m);
-tried("update"); close($lists);
-tried("install"); close($archives);' >/tmp/hold.log 2>&1 &
-for i in $(seq 50); do test -e /tmp/locked && exit; sleep 0.1; done; cat /tmp/hold.log; exit 1`,
-			"pkill -f 'perl -[M]Fcntl'; rm -f /tmp/locked /tmp/hold.log")
+my %held = (lists => hold("/var/lib/apt/lists/lock"), archives => hold("/var/cache/apt/archives/lock"));
+for (sort keys %held) { open(my $m, ">", "/tmp/locked-$_"); close($m) }
+for (1..6000) { -e "/tmp/locked-$_" or delete $held{$_} for keys %held; last unless %held; select(undef, undef, undef, 0.1) }' >/tmp/hold.log 2>&1 &
+for i in $(seq 50); do test -e /tmp/locked-lists && exit; sleep 0.1; done; cat /tmp/hold.log; exit 1`,
+			"pkill -f 'perl -[M]Fcntl'; rm -f /tmp/locked-* /tmp/hold.log")
 		// hello is on no image, so apt has to install it.
 		g := h.graph(`
 apt_package "hello" {
@@ -708,6 +856,11 @@ apt_package "hello" {
 		if _, err := h.target.Apply(context.Background(), g, h.plan(g), func(e engine.Event) {
 			if e.Kind == "log" && strings.HasPrefix(e.Message, "waiting: ") {
 				waits = append(waits, e.Message)
+				for _, lock := range []string{"lists", "archives"} {
+					if strings.Contains(e.Message, "/"+lock+"/lock") {
+						h.sh("rm -f /tmp/locked-" + lock)
+					}
+				}
 			}
 		}); err != nil {
 			t.Fatal(err)
@@ -742,12 +895,12 @@ apt_package "coreutils" {
 		if !installed(h, "hello") {
 			t.Fatal("hello not installed")
 		}
-		h.apply(h.graph(""))
+		h.apply(h.graph(removed("apt_package.coreutils", "forget")))
 		if installed(h, "hello") {
 			t.Fatal("hello, which tend installed, was not removed")
 		}
 		if !installed(h, "coreutils") {
-			t.Fatal("coreutils, which was there before, was removed")
+			t.Fatal("coreutils, which was forgotten, was removed")
 		}
 	})
 }

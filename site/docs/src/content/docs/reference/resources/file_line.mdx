@@ -14,7 +14,7 @@ A line in a text file, such as a setting in a config file a package installs: af
 
 The first matching line is replaced and the others are deleted; when none matches, the line is added. With `absent = true`, every matching line is deleted instead. The file keeps its owner, permissions, ACLs and SELinux label.
 
-Removing the resource puts back the lines it replaced or deleted, where they were, and deletes a line it added.
+Removing it deletes a line it added, unless that line was changed since or another `file_line` keeps it too, and leaves every other line as it is.
 
 ## Example
 
@@ -81,7 +81,7 @@ Where an added line goes: before the first line that matches this regular expres
 
 ### `absent`
 
-Delete every line that matches regexp, instead of keeping line. Removing the resource puts them back.
+Delete every line that matches regexp, instead of keeping line. Removing the resource leaves the file as it is.
 
 </Attribute>
 
@@ -89,7 +89,7 @@ Delete every line that matches regexp, instead of keeping line. Removing the res
 
 ### `create`
 
-Create the file when it is missing, with mode 0644 and its directory's owner and group; the directory must exist. Removing the resource deletes a file tend created, by this or another resource, when nothing else is left in it and no other resource in the config manages it.
+Create the file when it is missing, with mode 0644 and its directory's owner and group; the directory must exist. Removing the resource deletes a file tend created, by this or another resource, when nothing is left in it and no other resource in the config manages it.
 
 </Attribute>
 

@@ -105,6 +105,9 @@ func (t *tree) remove(rel string) error {
 // removeAll removes what is at rel with everything in it; nothing there, or
 // rel not reached, is no error.
 func (t *tree) removeAll(rel string) error {
+	if err := refuseMounted(t.path(rel)); err != nil {
+		return err
+	}
 	err := t.at(rel, os.RemoveAll)
 	if errors.Is(err, errNotReached) {
 		return nil

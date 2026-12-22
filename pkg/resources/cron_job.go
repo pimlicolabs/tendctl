@@ -9,7 +9,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // CronJobSpec is an entry in a user's crontab.
@@ -173,26 +172,14 @@ type cronJobObserved struct {
 	Marked bool `json:"marked"`
 }
 
-// cronJobData holds an adopted entry's job line, as it was. Its marker,
-// when it had one already (the state was lost), is tend's own line, not an
-// original: removal takes it away with every other marker, so the job can
-// be adopted again under another name.
-type cronJobData struct {
-	Line string `json:"line,omitempty"`
-}
-
 type cronJobImpl struct{}
 
 // CronJob manages an entry in a user's crontab.
-var CronJob = resource.Define[CronJobSpec, cronJobObserved, cronJobData]("cron_job",
-	`An entry in a user's crontab: a schedule and a command, under the comment line "# tend: <name>". Written with the crontab command, from the cron package (Debian, Ubuntu) or cronie (Fedora, EL); jobs run while the cron or crond service runs. An existing entry with the same schedule and command is adopted, not duplicated; other entries are left alone. Removing it deletes the entry, or puts back the one it adopted; a crontab left empty is removed. For a system job in /etc/cron.d, use a file resource.`,
+var CronJob = resource.Define[CronJobSpec, cronJobObserved, struct{}]("cron_job",
+	`An entry in a user's crontab: a schedule and a command, under the comment line "# tend: <name>". Written with the crontab command, from the cron package (Debian, Ubuntu) or cronie (Fedora, EL); jobs run while the cron or crond service runs. tend finds its entry by that comment line, so an entry that is there already is never adopted: while one with the same schedule and command exists, the plan fails, unless an import block or tend import takes it over. An import looks for the entry whose command, or whole line, is its id; without an id, for one with the same schedule and command, then for one with the same command, whose schedule it then changes. Other entries are left alone. Removing it deletes the entry; a crontab left empty is removed. For a system job in /etc/cron.d, use a file resource.`,
 	false, cronJobImpl{})
 
 func (cronJobImpl) ID(s *CronJobSpec) string { return s.User + ": " + s.Name }
-
-// DeleteBeforeReplace: under a new name or user, the entry must come back
-// as it was before tend took it on, to be adopted again, not duplicated.
-func (cronJobImpl) DeleteBeforeReplace() {}
 
 // cronMarker is the comment line above an entry tend manages.
 func cronMarker(name string) string { return "# tend: " + name }
@@ -202,11 +189,11 @@ func isCronMarker(text string) bool { return strings.HasPrefix(strings.TrimSpace
 
 // findJob finds the entry of s in lines: its marker, then its job line, at
 // indexes marker and job, -1 for none. The job is the line right under the
-// marker when that line is a job. Otherwise it is the first job line that
+// marker when that line is a job. A marker someone parted from its job, with
+// a comment, a blank line or a variable, goes with the first job line that
 // is the spec's, as cron reads it, and that is not right under another
-// entry's marker: a marker someone parted from its job, with a comment, a
-// blank line or a variable, or that lost its job, is found with the spec's
-// job wherever that is. Two markers of the entry are an error.
+// entry's marker. Without the marker there is no entry of s. Two markers of
+// the entry are an error.
 func findJob(lines []string, s *CronJobSpec) (marker, job int, err error) {
 	marker = -1
 	n := 0
@@ -218,15 +205,110 @@ func findJob(lines []string, s *CronJobSpec) (marker, job int, err error) {
 	switch {
 	case n > 1:
 		return -1, -1, fmt.Errorf("%s's crontab has %q %d times: delete the extra entries", s.User, cronMarker(s.Name), n)
-	case marker >= 0 && marker+1 < len(lines) && classifyLine(lines[marker+1]).kind == cronJob:
+	case marker < 0:
+		return -1, -1, nil
+	case marker+1 < len(lines) && classifyLine(lines[marker+1]).kind == cronJob:
 		return marker, marker + 1, nil
 	}
-	for i, l := range lines {
-		if cl := classifyLine(l); cl.kind == cronJob && cl.schedule == s.Schedule && cl.command == s.Command && (i == 0 || !isCronMarker(lines[i-1])) {
-			return marker, i, nil
-		}
+	if same := unmarkedJobs(lines, func(_, schedule, command string) bool {
+		return schedule == s.Schedule && command == s.Command
+	}); len(same) > 0 {
+		return marker, same[0], nil
 	}
 	return marker, -1, nil
+}
+
+// unmarkedJobs returns the indexes of the job lines in lines, not right
+// under an entry's marker, whose text without outer blanks, schedule and
+// command match.
+func unmarkedJobs(lines []string, match func(line, schedule, command string) bool) []int {
+	var out []int
+	for i, l := range lines {
+		cl := classifyLine(l)
+		if cl.kind == cronJob && (i == 0 || !isCronMarker(lines[i-1])) && match(strings.TrimSpace(l), cl.schedule, cl.command) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// matchJob returns the index of the entry without a marker that looks like
+// s, or -1. Without an import that is one that runs the same command at the
+// same times. An import looks for the entry its ID names, by its command or
+// its whole line, then for that same one, then for one with the command
+// alone; more than one is an error, since it cannot tell which is meant.
+func matchJob(lines []string, s *CronJobSpec, imp *resource.Import) (int, error) {
+	same := func(_, schedule, command string) bool { return schedule == s.Schedule && command == s.Command }
+	tries := []func(line, schedule, command string) bool{same}
+	if imp != nil {
+		tries = append(tries, func(_, _, command string) bool { return command == s.Command })
+		if id := strings.TrimSpace(imp.ID); id != "" {
+			tries = slices.Insert(tries, 0, func(line, _, command string) bool { return command == id || line == id })
+		}
+	}
+	for _, match := range tries {
+		found := unmarkedJobs(lines, match)
+		if imp != nil && len(found) > 1 {
+			return -1, fmt.Errorf("%s's crontab has %d entries that the import matches: give it the whole line of one as its id, or delete the extra ones", s.User, len(found))
+		}
+		if len(found) > 0 {
+			return found[0], nil
+		}
+	}
+	return -1, nil
+}
+
+func (cronJobImpl) Match(c *resource.Ctx, s *CronJobSpec, imp *resource.Import) (*cronJobObserved, error) {
+	lines, err := readCrontab(c, s.User)
+	if errors.Is(err, errNoUser) || errors.Is(err, errNoCrontab) || errors.Is(err, errDenied) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	i, err := matchJob(lines, s, imp)
+	if err != nil || i < 0 {
+		return nil, err
+	}
+	cl := classifyLine(lines[i])
+	return &cronJobObserved{Schedule: cl.schedule, Command: cl.command}, nil
+}
+
+// Claim puts the marker of s above the entry Match finds, and takes away one
+// that lost its job.
+func (cronJobImpl) Claim(c *resource.Ctx, s *CronJobSpec, imp *resource.Import) error {
+	lines, err := crontabToChange(c, s.User)
+	if err != nil {
+		return err
+	}
+	out, err := claimJob(lines, s, imp)
+	if err != nil {
+		return err
+	}
+	return writeCrontab(c, s.User, lines, out)
+}
+
+func claimJob(lines []string, s *CronJobSpec, imp *resource.Import) ([]string, error) {
+	i, err := matchJob(lines, s, imp)
+	if err != nil || i < 0 {
+		return lines, err
+	}
+	return markJob(lines, s, i), nil
+}
+
+// markJob is lines with the marker of s right above the job at index job,
+// and nowhere else.
+func markJob(lines []string, s *CronJobSpec, job int) []string {
+	out := make([]string, 0, len(lines)+1)
+	for i, l := range lines {
+		if i == job {
+			out = append(out, cronMarker(s.Name))
+		}
+		if strings.TrimSpace(l) != cronMarker(s.Name) {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 func (cronJobImpl) Read(c *resource.Ctx, s *CronJobSpec) (cronJobObserved, bool, error) {
@@ -254,96 +336,74 @@ func (cronJobImpl) Desired(c *resource.Ctx, s *CronJobSpec) (cronJobObserved, er
 	return cronJobObserved{Schedule: s.Schedule, Command: s.Command, Marked: true}, nil
 }
 
-func (cronJobImpl) Create(c *resource.Ctx, s *CronJobSpec, _ *cronJobObserved) (cronJobData, error) {
+func (cronJobImpl) Create(c *resource.Ctx, s *CronJobSpec, _ *cronJobObserved) (struct{}, error) {
+	return struct{}{}, convergeCronJob(c, s)
+}
+
+func (cronJobImpl) Update(c *resource.Ctx, s *CronJobSpec, _ cronJobObserved, _ struct{}) error {
 	return convergeCronJob(c, s)
 }
 
-// Update converges the entry again; the undo data stays as Create
-// recorded it.
-func (cronJobImpl) Update(c *resource.Ctx, s *CronJobSpec, _ cronJobObserved, _ cronJobData) error {
-	_, err := convergeCronJob(c, s)
-	return err
-}
-
-// convergeCronJob writes the entry of s in the user's crontab, read anew,
-// and returns what it found there to put back.
-func convergeCronJob(c *resource.Ctx, s *CronJobSpec) (cronJobData, error) {
+// convergeCronJob writes the entry of s in the user's crontab, read anew.
+func convergeCronJob(c *resource.Ctx, s *CronJobSpec) error {
 	lines, err := crontabToChange(c, s.User)
 	if err != nil {
-		return cronJobData{}, err
-	}
-	out, d, err := convergeJob(lines, s)
-	if err != nil {
-		return cronJobData{}, err
-	}
-	return d, writeCrontab(c, s.User, lines, out)
-}
-
-// convergeJob is the entry of s written in lines: the job line under the
-// marker made the spec's, or put under a marker alone; the marker put
-// above the spec's job line, and taken from where it was; else both added
-// at the end. d holds the job line it replaced or marked.
-func convergeJob(lines []string, s *CronJobSpec) (out []string, d cronJobData, err error) {
-	marker, job, err := findJob(lines, s)
-	if err != nil {
-		return nil, d, err
-	}
-	want := s.Schedule + " " + s.Command
-	out = slices.Clone(lines)
-	switch {
-	case marker >= 0 && marker == job-1:
-		d = cronJobData{Line: lines[job]}
-		if cl := classifyLine(lines[job]); cl.schedule != s.Schedule || cl.command != s.Command {
-			out[job] = want
-		}
-	case job >= 0:
-		d = cronJobData{Line: lines[job]}
-		out = slices.Insert(out, job, cronMarker(s.Name))
-		if marker > job {
-			marker++
-		}
-		if marker >= 0 {
-			out = slices.Delete(out, marker, marker+1)
-		}
-	case marker >= 0:
-		out = slices.Insert(out, marker+1, want)
-	default:
-		out = append(out, cronMarker(s.Name), want)
-	}
-	return out, d, nil
-}
-
-// Delete puts back the job line Create found, from the undo data alone,
-// whatever the ownership: the entry is part of a crontab others own.
-func (cronJobImpl) Delete(c *resource.Ctx, s *CronJobSpec, _ state.Ownership, d cronJobData) error {
-	lines, ok, err := crontabToRestore(c, s.User, fmt.Sprintf("cron_job %q", cronJobImpl{}.ID(s)))
-	if err != nil || !ok {
 		return err
 	}
-	out, err := removeJob(lines, s, d)
+	out, err := convergeJob(lines, s)
 	if err != nil {
 		return err
 	}
 	return writeCrontab(c, s.User, lines, out)
 }
 
-// removeJob undoes the entry of s in lines: its job line becomes d's, or
-// goes, and its marker goes, also when it has no job under it; the job
-// deleted by hand stays deleted.
-func removeJob(lines []string, s *CronJobSpec, d cronJobData) ([]string, error) {
+// convergeJob is the entry of s written in lines: the job line under the
+// marker made the spec's, or put under a marker alone; the marker put right
+// above its job line when it was parted from it; else both added at the end.
+func convergeJob(lines []string, s *CronJobSpec) ([]string, error) {
 	marker, job, err := findJob(lines, s)
 	if err != nil {
 		return nil, err
 	}
+	want := s.Schedule + " " + s.Command
 	out := slices.Clone(lines)
-	if job >= 0 && d.Line != "" {
-		out[job] = d.Line
-		job = -1
+	switch {
+	case marker < 0:
+		return append(out, cronMarker(s.Name), want), nil
+	case job < 0:
+		return slices.Insert(out, marker+1, want), nil
+	case marker != job-1:
+		return markJob(lines, s, job), nil
 	}
-	// The later line first, so the other keeps its index.
-	for _, i := range []int{max(marker, job), min(marker, job)} {
-		if i >= 0 {
-			out = slices.Delete(out, i, i+1)
+	if cl := classifyLine(lines[job]); cl.schedule != s.Schedule || cl.command != s.Command {
+		out[job] = want
+	}
+	return out, nil
+}
+
+func (cronJobImpl) Delete(c *resource.Ctx, s *CronJobSpec, _ struct{}) error {
+	lines, ok, err := crontabToDeleteFrom(c, s.User, fmt.Sprintf("cron_job %q", cronJobImpl{}.ID(s)))
+	if err != nil || !ok {
+		return err
+	}
+	out, err := removeJob(lines, s)
+	if err != nil {
+		return err
+	}
+	return writeCrontab(c, s.User, lines, out)
+}
+
+// removeJob is lines without the entry of s: its marker, also when it has no
+// job under it, and its job line.
+func removeJob(lines []string, s *CronJobSpec) ([]string, error) {
+	marker, job, err := findJob(lines, s)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for i, l := range lines {
+		if i != marker && i != job {
+			out = append(out, l)
 		}
 	}
 	return out, nil
