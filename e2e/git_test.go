@@ -167,6 +167,68 @@ file "env" {
 	})
 }
 
+// TestGitRepoIgnored: an attribute changed by hand and ignored stays as it is
+// while an apply changes the other one.
+func TestGitRepoIgnored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.install("git")
+		h.user("tend-git")
+		h.as("tend-git", `set -e
+git config --global user.name tend
+git config --global user.email tend@tend.test
+git init -q --bare -b main origin.git
+git init -q -b main work
+cd work
+git remote add origin ~/origin.git
+git commit -q --allow-empty -m one
+git commit -q --allow-empty -m two
+git push -q origin main
+cp -r ~/origin.git ~/mirror.git`)
+		const app = "/home/tend-git/app"
+		cfg := func(repo, ignore string) *graph.Graph {
+			return h.graph(`
+git_repo "app" {
+  url  = "/home/tend-git/` + repo + `"
+  path = "` + app + `"
+  user = "tend-git"
+  lifecycle {
+    ignore_changes = ["` + ignore + `"]
+  }
+}`)
+		}
+		check := func(repo, commit string) {
+			t.Helper()
+			got := h.as("tend-git", "cd app && git config remote.origin.url && git log -1 --format=%s")
+			if want := "/home/tend-git/" + repo + "\n" + commit + "\n"; got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		}
+
+		// The checkout, rolled back by hand, stays there under a new URL.
+		h.apply(cfg("origin.git", "commit"))
+		h.as("tend-git", "cd app && git reset -q --hard HEAD~1")
+		if p := h.plan(cfg("origin.git", "commit")); !p.Empty() {
+			t.Fatalf("got %s", summary(p))
+		}
+		if got := summary(h.apply(cfg("mirror.git", "commit"))); got != "git_repo.app:update" {
+			t.Fatalf("got %s", got)
+		}
+		check("mirror.git", "one")
+
+		// The other way round: origin, moved by hand to a mirror that lags
+		// behind, stays there, and the commit is still that of the config's URL.
+		h.apply(cfg("origin.git", "url"))
+		check("origin.git", "two")
+		h.as("tend-git", `cd app && git remote set-url origin ~/mirror.git
+cd ~/work && git commit -q --allow-empty -m three && git push -q origin main`)
+		if got := summary(h.apply(cfg("origin.git", "url"))); got != "git_repo.app:update" {
+			t.Fatalf("got %s", got)
+		}
+		check("mirror.git", "three")
+		h.apply(h.graph(""))
+	})
+}
+
 // TestGitInstalledInTheSameApply: a checkout and a global config that are
 // there while git is not are adopted by the apply that installs git; a key
 // that turns out not to be set is tend's own. So is a checkout whose user

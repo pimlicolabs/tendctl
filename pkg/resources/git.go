@@ -260,7 +260,7 @@ func (gitRepoImpl) Create(c *resource.Ctx, s *GitRepoSpec, existing *gitRepoObse
 	}
 	return madeAt(s.Path, func() error {
 		if existing != nil {
-			return updateRepo(c, s, *existing)
+			return updateRepo(c, s, *existing, *existing)
 		}
 		if err := checkParent(s.Path); err != nil {
 			return err
@@ -287,23 +287,34 @@ func (gitRepoImpl) Update(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved, 
 	if err := needGit(); err != nil {
 		return err
 	}
-	return updateRepo(c, s, cur)
+	live, _, err := gitRepoImpl{}.Read(c, s)
+	if err != nil {
+		return err
+	}
+	return updateRepo(c, s, cur, live)
 }
 
 // updateRepo points origin at the URL and checks out the branch's latest
-// commit. git refuses to overwrite local changes, so the apply fails
-// instead of losing work.
-func updateRepo(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved) error {
+// commit, each where cur differs from the config: live, what is there, is
+// something else than cur only where the lifecycle ignores it. git refuses
+// to overwrite local changes, so the apply fails instead of losing work.
+func updateRepo(c *resource.Ctx, s *GitRepoSpec, cur, live gitRepoObserved) error {
 	if err := s.refuseRootWork(c); err != nil {
 		return err
 	}
+	from := "origin"
 	if cur.URL != s.URL {
 		if _, err := gitAs(c, s.User, "-C", s.Path, "remote", "set-url", "origin", s.URL); err != nil {
 			return err
 		}
+	} else if live.URL != s.URL {
+		from = s.URL // origin leads elsewhere, and stays so
+	}
+	if cur.Commit != live.Commit {
+		return nil
 	}
 	remote := "refs/remotes/origin/" + s.Branch
-	if _, err := gitAs(c, s.User, "-C", s.Path, "fetch", "origin", "+refs/heads/"+s.Branch+":"+remote); err != nil {
+	if _, err := gitAs(c, s.User, "-C", s.Path, "fetch", from, "+refs/heads/"+s.Branch+":"+remote); err != nil {
 		return err
 	}
 	_, err := gitAs(c, s.User, "-C", s.Path, "checkout", "-B", s.Branch, remote)
