@@ -337,20 +337,21 @@ func (cronJobImpl) Desired(c *resource.Ctx, s *CronJobSpec) (cronJobObserved, er
 }
 
 func (cronJobImpl) Create(c *resource.Ctx, s *CronJobSpec, _ *cronJobObserved) (struct{}, error) {
-	return struct{}{}, convergeCronJob(c, s)
+	return struct{}{}, convergeCronJob(c, s, nil)
 }
 
-func (cronJobImpl) Update(c *resource.Ctx, s *CronJobSpec, _ cronJobObserved, _ struct{}) error {
-	return convergeCronJob(c, s)
+func (cronJobImpl) Update(c *resource.Ctx, s *CronJobSpec, current cronJobObserved, _ struct{}) error {
+	return convergeCronJob(c, s, &current)
 }
 
-// convergeCronJob writes the entry of s in the user's crontab, read anew.
-func convergeCronJob(c *resource.Ctx, s *CronJobSpec) error {
+// convergeCronJob writes the entry of s in the user's crontab, read anew;
+// see convergeJob for current.
+func convergeCronJob(c *resource.Ctx, s *CronJobSpec, current *cronJobObserved) error {
 	lines, err := crontabToChange(c, s.User)
 	if err != nil {
 		return err
 	}
-	out, err := convergeJob(lines, s)
+	out, err := convergeJob(lines, s, current)
 	if err != nil {
 		return err
 	}
@@ -360,23 +361,35 @@ func convergeCronJob(c *resource.Ctx, s *CronJobSpec) error {
 // convergeJob is the entry of s written in lines: the job line under the
 // marker made the spec's, or put under a marker alone; the marker put right
 // above its job line when it was parted from it; else both added at the end.
-func convergeJob(lines []string, s *CronJobSpec) ([]string, error) {
+// An update passes current: what is as desired there stays as it is in
+// lines, as Impl.Update says.
+func convergeJob(lines []string, s *CronJobSpec, current *cronJobObserved) ([]string, error) {
 	marker, job, err := findJob(lines, s)
 	if err != nil {
 		return nil, err
 	}
-	want := s.Schedule + " " + s.Command
+	schedule, command := s.Schedule, s.Command
 	out := slices.Clone(lines)
 	switch {
 	case marker < 0:
-		return append(out, cronMarker(s.Name), want), nil
+		return append(out, cronMarker(s.Name), schedule+" "+command), nil
 	case job < 0:
-		return slices.Insert(out, marker+1, want), nil
+		return slices.Insert(out, marker+1, schedule+" "+command), nil
 	case marker != job-1:
+		if current != nil && current.Marked {
+			return out, nil
+		}
 		return markJob(lines, s, job), nil
 	}
-	if cl := classifyLine(lines[job]); cl.schedule != s.Schedule || cl.command != s.Command {
-		out[job] = want
+	cl := classifyLine(lines[job])
+	if current != nil && current.Schedule == s.Schedule {
+		schedule = cl.schedule
+	}
+	if current != nil && current.Command == s.Command {
+		command = cl.command
+	}
+	if cl.schedule != schedule || cl.command != command {
+		out[job] = schedule + " " + command
 	}
 	return out, nil
 }

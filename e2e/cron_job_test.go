@@ -498,7 +498,7 @@ cron_job "backup" {
 		}
 
 		// A schedule changed by hand, which the config ignores, before the
-		// marker was deleted.
+		// marker was deleted: an import keeps it.
 		ignored := strings.TrimSuffix(src("backup", "0 0 31 2 *", "true --all"), "}") + `  lifecycle {
     ignore_changes = ["schedule"]
   }
@@ -506,7 +506,12 @@ cron_job "backup" {
 		h.apply(h.graph(ignored))
 		byHand(h, setCrontab("tend-cron", other+"0 0 30 2 * true --all\n"))
 		h.undecided(h.graph(ignored), "cron_job.backup")
-		byHand(h, setCrontab("tend-cron", other))
+		if got := summary(h.apply(h.graph(ignored + imported("cron_job.backup")))); got != "cron_job.backup:update(import)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != other+"# tend: backup\n0 0 30 2 * true --all\n" {
+			t.Fatalf("crontab: %q", got)
+		}
 		h.apply(h.graph(""))
 
 		// A new name and schedule, with the marker in place, next to a copy
@@ -574,6 +579,44 @@ cron_job "backup" {
 			t.Fatalf("got %s", got)
 		}
 		noCrontab(t, h, "tend-cron")
+	})
+}
+
+// TestCronJobIgnoredChangeSurvivesUpdates: a schedule or a command changed
+// by hand that ignore_changes names stays when the config changes the other.
+func TestCronJobIgnoredChangeSurvivesUpdates(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		for _, tc := range []struct{ ignored, byHand, schedule, command, want string }{
+			{"schedule", "s/^0 0 31 2 /0 0 29 2 /", "0 0 31 2 *", "true --pdf", "0 0 29 2 * true --pdf"},
+			{"command", "s/true$/true -v/", "0 0 30 2 *", "true", "0 0 30 2 * true -v"},
+		} {
+			cfg := func(schedule, command string) *graph.Graph {
+				return h.graph(`
+cron_job "report" {
+  name     = "report"
+  user     = "tend-cron"
+  schedule = "` + schedule + `"
+  command  = "` + command + `"
+  lifecycle {
+    ignore_changes = ["` + tc.ignored + `"]
+  }
+}`)
+			}
+			h.apply(cfg("0 0 31 2 *", "true"))
+			editCrontab(h, "tend-cron", tc.byHand)
+			if p := h.plan(cfg("0 0 31 2 *", "true")); !p.Empty() || p.HasDrift() {
+				t.Fatalf("%s: got %s, drift %+v", tc.ignored, summary(p), p.Drift)
+			}
+			if got := summary(h.apply(cfg(tc.schedule, tc.command))); got != "cron_job.report:update" {
+				t.Fatalf("%s: got %s", tc.ignored, got)
+			}
+			if got := crontabOf(h, "tend-cron"); got != "# tend: report\n"+tc.want+"\n" {
+				t.Fatalf("%s: crontab: %q", tc.ignored, got)
+			}
+			h.apply(h.graph(""))
+		}
 	})
 }
 
