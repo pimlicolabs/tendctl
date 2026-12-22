@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -315,8 +316,8 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error
 	if err := stopUnit(c, s); err != nil {
 		return err
 	}
-	if staying(c, s.unitPath()) {
-		return nil // another resource in the config manages the file
+	if staying(c, s.unitPath()) || forgottenFile(c, s.unitPath()) {
+		return nil // another resource's file, which stays
 	}
 	return replaceUnitFile(c, s, func() error { return removeFile(s.unitPath()) }, enabled, running)
 }
@@ -324,13 +325,20 @@ func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error
 // wroteUnit reports whether the unit's file is one tend wrote for this
 // resource and no other resource, such as a file, has taken over.
 func (s *SystemdServiceSpec) wroteUnit(c *resource.Ctx, d unitData) (bool, error) {
-	if s.User != "" || d.HadFile || c.Managed[s.unitPath()] {
+	if s.User != "" || d.HadFile || c.Managed[s.unitPath()] || forgottenFile(c, s.unitPath()) {
 		return false, nil
 	}
 	if fi, err := lstat(s.unitPath()); err != nil || fi == nil {
 		return false, err
 	}
 	return createdByTend(s.unitPath())
+}
+
+// forgottenFile reports whether a resource whose removal leaves the file at
+// path as it is (on_remove = "forget") had it: such a path is in c.Declared
+// alone, not in c.Managed.
+func forgottenFile(c *resource.Ctx, path string) bool {
+	return slices.ContainsFunc([]string{"file", "download", "symlink"}, func(typ string) bool { return declared(c, typ, path) })
 }
 
 // replaceUnitFile changes the file of a stopped unit with edit, and gives the

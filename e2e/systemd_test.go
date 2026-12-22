@@ -203,6 +203,34 @@ func TestSystemdUnitFileDropped(t *testing.T) {
 	})
 }
 
+// A unit file that went from unit_file to a file resource is that resource's:
+// when both leave the config and the file is forgotten, the unit runs on.
+func TestSystemdUnitFileForgotten(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const file = "/etc/systemd/system/tend-handed.service"
+		h.fixture("true", "systemctl disable --now tend-handed; rm -f "+file+"; systemctl daemon-reload")
+		h.apply(sleepService(h, "tend-handed", "10001"))
+		g := h.graph(`
+systemd_service "s" {
+  name = "tend-handed"
+}
+
+file "unit" {
+  path    = "` + file + `"
+  content = "[Service]\nExecStart=/usr/bin/sleep 10001\n[Install]\nWantedBy=multi-user.target\n"
+}`)
+		if got := summary(h.apply(g)); got != "file.unit:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := attrSorted(summary(h.apply(h.graph(removed("file.unit", "forget"))))); got != "file.unit:forget systemd_service.s:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("systemctl is-enabled tend-handed"); got != "enabled\n" || !h.exists(file) || sleeping(h, "tend-handed") != "10001" {
+			t.Fatalf("state: %q, file there: %v, sleeps for %q", got, h.exists(file), sleeping(h, "tend-handed"))
+		}
+	})
+}
+
 // A unit file that does not start is taken back: a new unit leaves nothing
 // behind, so the next apply makes it as tend's own, and one that was there
 // runs on from its own file, also when it is tend's or a package's.

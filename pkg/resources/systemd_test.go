@@ -99,17 +99,20 @@ func TestSystemdServiceDelete(t *testing.T) {
 		d              unitData
 		marked, hidden bool // tend's mark on the file; a package's unit under it
 		others         bool // another resource manages the file
+		forgotten      bool // another resource's removal forgets the file
 		cmds           string
 		left           bool
 	}{
 		{name: "unit_file", s: SystemdServiceSpec{UnitFile: "[Service]"}, cmds: gone},
 		{name: "unit_file, another resource's file", s: SystemdServiceSpec{UnitFile: "[Service]"}, others: true, cmds: "stop x.service, disable x.service", left: true},
+		{name: "unit_file, a forgotten file", s: SystemdServiceSpec{UnitFile: "[Service]"}, forgotten: true, cmds: "stop x.service, disable x.service", left: true},
 		{name: "a setting", left: true},
 		{name: "unit_file dropped", marked: true, cmds: gone + ", " + props},
 		{name: "unit_file dropped, a package's unit under it", marked: true, hidden: true,
 			cmds: gone + ", " + props + ", " + props + ", enable x.service, start x.service"},
 		{name: "a file from before tend", d: unitData{HadFile: true}, marked: true, left: true},
 		{name: "another resource's file", marked: true, others: true, left: true},
+		{name: "a forgotten file", marked: true, forgotten: true, left: true},
 		{name: "a user's unit of the same name", s: SystemdServiceSpec{User: "root"}, marked: true, left: true},
 	} {
 		t.Run(k.name, func(t *testing.T) {
@@ -139,7 +142,10 @@ func TestSystemdServiceDelete(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			c := &resource.Ctx{Context: context.Background(), Managed: map[string]bool{s.unitPath(): k.others}}
+			c := &resource.Ctx{Context: context.Background(), Managed: map[string]bool{s.unitPath(): k.others}, Declared: map[string]any{}}
+			if k.forgotten {
+				c.Declared["file "+s.unitPath()] = &FileSpec{}
+			}
 			if err := (unitImpl{}).Delete(c, &s, k.d); err != nil {
 				t.Fatal(err)
 			}
