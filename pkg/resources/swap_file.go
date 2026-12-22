@@ -99,6 +99,10 @@ func (swapFileImpl) Setting(c *resource.Ctx, s *SwapFileSpec) bool { return s.Ab
 
 func (swapFileImpl) ID(s *SwapFileSpec) string { return s.Path }
 
+func (swapFileImpl) OwnedFiles(_ *resource.Ctx, s *SwapFileSpec) ([]string, error) {
+	return []string{s.Path}, nil
+}
+
 func (swapFileImpl) Read(c *resource.Ctx, s *SwapFileSpec) (swapObserved, bool, error) {
 	o, err := readSwap(s.Path)
 	if err != nil {

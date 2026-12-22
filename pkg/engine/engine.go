@@ -192,18 +192,13 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
 	t := e.Registry[rec.Type]
 	if pl.actions[recKey(rec)] == Delete {
-		// A resource still to be made at its path, as when the config changes
-		// the type there, keeps nothing of it.
-		wanted := t.ClaimsPath && !c.Leaving[rec.ID] && !pl.holds(rec.ID)
-		if wanted {
-			c.Leaving[rec.ID] = true
-		}
+		wanted := pl.release(c, t, rec)
 		c.Left = false
 		if err := t.Delete(c, rec); err != nil {
 			return fmt.Errorf("delete %s: %w", t.ConcealID(c, rec), err)
 		}
-		if wanted {
-			delete(c.Leaving, rec.ID)
+		for _, p := range wanted {
+			delete(c.Leaving, p)
 		}
 		if c.Left {
 			pl.left = append(pl.left, rec)

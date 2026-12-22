@@ -258,6 +258,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 		items = append(items, it)
 	}
+	if err := checkFiles(c, items); err != nil {
+		return nil, err
+	}
 	if err := checkNeeds(items, ids); err != nil {
 		return nil, err
 	}

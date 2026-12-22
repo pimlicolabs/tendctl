@@ -267,6 +267,9 @@ func TestTimezoneIdentity(t *testing.T) {
 	if err != nil || !slices.Equal(paths, []string{"/etc/localtime", "/etc/timezone"}) {
 		t.Errorf("ManagedPaths = %q, %v", paths, err)
 	}
+	if files, err := Timezone.OwnedFiles(nil, &s); err != nil || !slices.Equal(files, []string{"/etc/localtime"}) {
+		t.Errorf("OwnedFiles = %q, %v", files, err)
+	}
 	if Timezone.Triggerable() {
 		t.Error("triggerable")
 	}

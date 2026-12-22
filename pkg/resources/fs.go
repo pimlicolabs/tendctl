@@ -80,6 +80,17 @@ func stayingUnder(c *resource.Ctx, dir string) bool {
 	return false
 }
 
+// leftToAnother reports whether the file at path stays when a resource's
+// removal would delete it: another resource, which stays in the config,
+// manages it by now.
+func leftToAnother(c *resource.Ctx, path string) bool {
+	if !staying(c, path) {
+		return false
+	}
+	c.Logf("keeping %s: another resource manages it", path)
+	return true
+}
+
 // checkMeta fills in defaults and validates permissions and ownership.
 // Owners and groups are names: Read reports an id that has a name by its
 // name, so a spec that wrote its number would differ on every plan.

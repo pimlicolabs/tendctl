@@ -605,3 +605,22 @@ timezone "tz" {
 		}
 	})
 }
+
+// A file resource can make /etc/timezone, which timezone writes only where
+// it is there: Red Hat's distributions have none.
+func TestTimezoneBesideItsFile(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		tzKeep(h)
+		h.sh("rm -f /etc/timezone")
+		h.apply(h.graph(`
+file "tz" {
+  path    = "/etc/timezone"
+  content = "Europe/Amsterdam\n"
+}
+
+timezone "tz" {
+  zone       = "Europe/Amsterdam"
+  depends_on = [file.tz]
+}`))
+	})
+}

@@ -164,8 +164,8 @@ func (sysctlImpl) ID(s *SysctlSpec) string { return s.Key }
 // Setting: every key has a value.
 func (sysctlImpl) Setting(*resource.Ctx, *SysctlSpec) bool { return true }
 
-// ManagedPaths keeps the drop-in from a purging directory.
-func (sysctlImpl) ManagedPaths(c *resource.Ctx, s *SysctlSpec) ([]string, error) {
+// OwnedFiles keeps the drop-in from a purging directory.
+func (sysctlImpl) OwnedFiles(c *resource.Ctx, s *SysctlSpec) ([]string, error) {
 	return []string{s.dropInPath()}, nil
 }
 
@@ -359,6 +359,9 @@ func writeDropIn(s *SysctlSpec) error {
 // Delete deletes the drop-in, so the next boot gives the key what other
 // files say, and leaves the live value.
 func (sysctlImpl) Delete(c *resource.Ctx, s *SysctlSpec, _ struct{}) error {
+	if leftToAnother(c, s.dropInPath()) {
+		return nil
+	}
 	return removeFile(s.dropInPath())
 }
 

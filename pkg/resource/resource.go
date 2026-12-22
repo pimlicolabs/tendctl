@@ -245,8 +245,20 @@ type Need struct {
 	Type, ID, What string
 }
 
-// PathKeeper is implemented by types whose ID is not a path but which write
-// or keep files at host paths: edited files, drop-ins, mount points, programs.
+// FileOwner is implemented by types that write whole files, at their ID or
+// at other paths: files, links, drop-ins, unit files, programs. Two resources
+// of the config that write one file would rewrite each other on every apply,
+// so the plan refuses them; a type that edits part of a file is a PathKeeper,
+// which can share the file.
+//
+// OwnedFiles returns paths as PathKeeper's ManagedPaths does, and they are
+// managed paths too: a type names a path in one of the two.
+type FileOwner[S any] interface {
+	OwnedFiles(c *Ctx, s *S) ([]string, error)
+}
+
+// PathKeeper is implemented by types whose ID is not a path but which edit
+// or keep what is at host paths: edited files, mount points.
 //
 // ManagedPaths returns absolute, clean paths, or nil when a path cannot be
 // known yet, such as one in the home of a user who does not exist: it is
@@ -348,8 +360,10 @@ type Type struct {
 	setting func(c *Ctx, spec any) bool
 	match   func(c *Ctx, spec any, imp *Import) (map[string]any, error)
 	claim   func(c *Ctx, spec any, imp *Import) error
-	// managedPaths is set for PathKeeper types.
+	// managedPaths is set for PathKeeper types, ownedFiles for FileOwner
+	// types.
 	managedPaths        func(c *Ctx, spec any) ([]string, error)
+	ownedFiles          func(c *Ctx, spec any) ([]string, error)
 	secretPaths         func(c *Ctx, spec any) []string
 	needs               func(spec any) []Need
 	deleteBeforeReplace bool
@@ -476,6 +490,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	if pk, ok := impl.(PathKeeper[S]); ok {
 		t.managedPaths = func(c *Ctx, spec any) ([]string, error) { return pk.ManagedPaths(c, spec.(*S)) }
 	}
+	if fo, ok := impl.(FileOwner[S]); ok {
+		t.ownedFiles = func(c *Ctx, spec any) ([]string, error) { return fo.OwnedFiles(c, spec.(*S)) }
+	}
 	if sk, ok := impl.(SecretKeeper[S]); ok {
 		t.secretPaths = func(c *Ctx, spec any) []string { return sk.SecretPaths(c, spec.(*S)) }
 	}
@@ -596,13 +613,24 @@ func (t *Type) Needs(spec any) []Need {
 	return t.needs(spec)
 }
 
-// ManagedPaths returns the host paths a PathKeeper type keeps for spec, and
-// nil for other types.
+// ManagedPaths returns the host paths a PathKeeper or FileOwner type has for
+// spec, and nil for other types.
 func (t *Type) ManagedPaths(c *Ctx, spec any) ([]string, error) {
-	if t.managedPaths == nil {
+	paths, err := t.OwnedFiles(c, spec)
+	if err != nil || t.managedPaths == nil {
+		return paths, err
+	}
+	kept, err := t.managedPaths(c, spec)
+	return append(paths, kept...), err
+}
+
+// OwnedFiles returns the paths of the files a FileOwner type writes whole for
+// spec, and nil for other types.
+func (t *Type) OwnedFiles(c *Ctx, spec any) ([]string, error) {
+	if t.ownedFiles == nil {
 		return nil, nil
 	}
-	return t.managedPaths(c, spec)
+	return t.ownedFiles(c, spec)
 }
 
 // SecretPaths returns the paths of the files whose content a SecretKeeper

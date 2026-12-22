@@ -85,6 +85,10 @@ var File = resource.Define[FileSpec, fileObserved, struct{}]("file",
 
 func (fileImpl) ID(s *FileSpec) string { return s.Path }
 
+func (fileImpl) OwnedFiles(_ *resource.Ctx, s *FileSpec) ([]string, error) {
+	return []string{s.Path}, nil
+}
+
 func (fileImpl) Read(c *resource.Ctx, s *FileSpec) (fileObserved, bool, error) {
 	fi, err := lstat(s.Path)
 	if err != nil || fi == nil {
@@ -159,6 +163,9 @@ func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ str
 }
 
 func (fileImpl) Delete(c *resource.Ctx, s *FileSpec, _ struct{}) error {
+	if leftToAnother(c, s.Path) {
+		return nil
+	}
 	there, err := isStill(c, s.Path, "regular file", os.FileMode.IsRegular)
 	if err != nil || !there {
 		return err

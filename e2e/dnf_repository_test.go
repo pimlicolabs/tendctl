@@ -1026,6 +1026,39 @@ dnf_repository "` + addr + `" {
 	})
 }
 
+// TestDnfRepositoryRemovalKeepsManagedFiles renames a repository while file
+// resources take over its old files: removing the old name, after that,
+// leaves them. Both at once are refused.
+func TestDnfRepositoryRemovalKeepsManagedFiles(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		repo := func(name string) string {
+			return `
+dnf_repository "r" {
+  name       = "` + name + `"
+  url        = "` + dnfRepoGH + `"
+  key        = file("github-cli-2026.asc")
+  enabled    = false
+}`
+		}
+		files := `
+file "repo" {
+  path    = "` + dnfRepoRepoPath + `tend-old.repo"
+  content = "[tend-old]\nname=mine\nbaseurl=https://example.com/\nenabled=0\n"
+}
+
+file "key" {
+  path    = "` + dnfRepoKeyPath + `tend-old"
+  content = "mine"
+}`
+		h.refused(dnfRepoGraph(t, h, files+repo("tend-old")), "both manage "+dnfRepoRepoPath+"tend-old.repo: keep one")
+		h.apply(dnfRepoGraph(t, h, repo("tend-old")))
+		h.apply(dnfRepoGraph(t, h, files+repo("tend-new")))
+		if got := h.sh("cat " + dnfRepoRepoPath + "tend-old.repo " + dnfRepoKeyPath + "tend-old"); got != "[tend-old]\nname=mine\nbaseurl=https://example.com/\nenabled=0\nmine" {
+			t.Fatalf("the files: %q", got)
+		}
+	})
+}
+
 // TestDnfRepositoryCommentedSections: a section header followed by a
 // comment, which dnf 4 and dnf5 read as the repository, counts as any
 // other: its id taken in another file, another repository in the

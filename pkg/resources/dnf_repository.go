@@ -185,9 +185,9 @@ var DnfRepository = resource.Define[DnfRepositorySpec, dnfRepoObserved, struct{}
 
 func (dnfRepoImpl) ID(s *DnfRepositorySpec) string { return s.Name }
 
-// ManagedPaths keeps the repository's files a purging directory would
+// OwnedFiles keeps the repository's files a purging directory would
 // otherwise delete.
-func (dnfRepoImpl) ManagedPaths(c *resource.Ctx, s *DnfRepositorySpec) ([]string, error) {
+func (dnfRepoImpl) OwnedFiles(c *resource.Ctx, s *DnfRepositorySpec) ([]string, error) {
 	return []string{s.repoPath(), s.keyPath()}, nil
 }
 
@@ -427,13 +427,22 @@ func retireKeys(c *resource.Ctx, s *DnfRepositorySpec, kr rpmKeyring, record, ow
 
 // Delete takes the trust record's keys, those tend added, out of the
 // keyring, then deletes the files. Running it again after a failure skips
-// the keys no longer listed and the files already gone.
+// the keys no longer listed and the files already gone. A file that another
+// resource in the config manages by now stays.
 func (dnfRepoImpl) Delete(c *resource.Ctx, s *DnfRepositorySpec, _ struct{}) error {
 	own, others, err := scanRepos(s.Name)
 	if err != nil {
 		return err
 	}
-	if err := checkRepoRemoval(s, own, others); err != nil {
+	keepRepo, keepKey := leftToAnother(c, s.repoPath()), leftToAnother(c, s.keyPath())
+	sections, users := own, others
+	if keepRepo {
+		sections = nil
+	}
+	if keepKey {
+		users = nil
+	}
+	if err := checkRepoRemoval(s, sections, users); err != nil {
 		return err
 	}
 	record, err := readTrustRecord(c, s.Name)
@@ -449,8 +458,15 @@ func (dnfRepoImpl) Delete(c *resource.Ctx, s *DnfRepositorySpec, _ struct{}) err
 			return err
 		}
 	}
-	if err := removeRepoFiles(s); err != nil {
-		return err
+	if !keepRepo {
+		if err := removeFile(s.repoPath()); err != nil {
+			return err
+		}
+	}
+	if !keepKey {
+		if err := removeFile(s.keyPath()); err != nil {
+			return err
+		}
 	}
 	return saveTrustRecord(c, s.Name, nil)
 }

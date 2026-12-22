@@ -37,6 +37,10 @@ var Symlink = resource.Define[SymlinkSpec, linkObserved, struct{}]("symlink",
 
 func (linkImpl) ID(s *SymlinkSpec) string { return s.Path }
 
+func (linkImpl) OwnedFiles(_ *resource.Ctx, s *SymlinkSpec) ([]string, error) {
+	return []string{s.Path}, nil
+}
+
 func (linkImpl) Read(c *resource.Ctx, s *SymlinkSpec) (linkObserved, bool, error) {
 	fi, err := lstat(s.Path)
 	if err != nil || fi == nil {
@@ -88,6 +92,9 @@ func link(path, target string) error {
 }
 
 func (linkImpl) Delete(c *resource.Ctx, s *SymlinkSpec, _ struct{}) error {
+	if leftToAnother(c, s.Path) {
+		return nil
+	}
 	there, err := isStill(c, s.Path, "symbolic link", func(m os.FileMode) bool { return m&os.ModeSymlink != 0 })
 	if err != nil || !there {
 		return err

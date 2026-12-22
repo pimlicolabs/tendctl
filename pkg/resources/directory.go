@@ -229,8 +229,7 @@ func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, _ struct{}) error {
 	if s.Path == "/" {
 		return fmt.Errorf("tend does not delete /: forget it (on_remove = \"forget\")")
 	}
-	if staying(c, s.Path) {
-		c.Logf("keeping %s: another resource manages it", s.Path)
+	if leftToAnother(c, s.Path) {
 		return nil
 	}
 	there, err := isStill(c, s.Path, "directory", os.FileMode.IsDir)

@@ -274,8 +274,8 @@ func (l supervisorLayout) program(name string) string {
 	return filepath.Join(l.Dir, name+l.Ext)
 }
 
-// ManagedPaths keeps the program's file from a purging directory.
-func (supervisorProgramImpl) ManagedPaths(c *resource.Ctx, s *SupervisorProgramSpec) ([]string, error) {
+// OwnedFiles keeps the program's file from a purging directory.
+func (supervisorProgramImpl) OwnedFiles(c *resource.Ctx, s *SupervisorProgramSpec) ([]string, error) {
 	l, err := supervisorPaths()
 	if err != nil {
 		return nil, err
@@ -463,20 +463,23 @@ func startedInRun(c *resource.Ctx, name, proc string) bool {
 // or keep supervisord from starting (alone, ungrouped), and tells supervisord only when it answers: with
 // supervisord stopped or supervisor removed, its next start does not load
 // the program. It unloads it with stop and remove, not update, which another
-// file supervisord rejects would fail.
+// file supervisord rejects would fail. A file that another resource in the
+// config manages by now stays, and only the program is unloaded.
 func (supervisorProgramImpl) Delete(c *resource.Ctx, s *SupervisorProgramSpec, _ struct{}) error {
 	l, err := supervisorPaths()
 	if err != nil {
 		return err
 	}
-	if err := l.alone(s.Name); err != nil {
-		return err
-	}
-	if err := l.ungrouped(s.Name); err != nil {
-		return err
-	}
-	if err := removeFile(l.program(s.Name)); err != nil {
-		return err
+	if !leftToAnother(c, l.program(s.Name)) {
+		if err := l.alone(s.Name); err != nil {
+			return err
+		}
+		if err := l.ungrouped(s.Name); err != nil {
+			return err
+		}
+		if err := removeFile(l.program(s.Name)); err != nil {
+			return err
+		}
 	}
 	st, ok, err := l.answers(c, s.Name)
 	if err != nil || !ok || len(st.Procs) == 0 {

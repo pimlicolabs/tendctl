@@ -178,21 +178,24 @@ func TestAptRepositoryUnusable(t *testing.T) {
 	})
 }
 
-// TestAptRepositoryRemovalKeepsManagedFile removes a repository whose key a
-// file resource manages too: the key stays.
+// TestAptRepositoryRemovalKeepsManagedFile renames a repository while a file
+// resource takes over its old key: removing the old name, after that, leaves
+// the key. Both at once are refused.
 func TestAptRepositoryRemovalKeepsManagedFile(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		h.fixture("true", dropTendRepos)
 		src, extra := githubCLI(t, "tend-gh", "")
+		renamed, _ := githubCLI(t, "tend-gh2", "")
 		file := `
 file "key" {
   path    = "/etc/apt/keyrings/tend-gh.asc"
   content = file("github-cli.asc")
 }
 `
-		h.apply(h.graph(file+src, extra...))
-		h.apply(h.graph(file, extra...))
-		if got := tendRepoFiles(h); got != "keyrings/tend-gh.asc" {
+		h.refused(h.graph(file+src, extra...), "file.key and apt_repository.r both manage /etc/apt/keyrings/tend-gh.asc: keep one")
+		h.apply(h.graph(src, extra...))
+		h.apply(h.graph(file+strings.Replace(renamed, "{", "{\n  depends_on = [file.key]", 1), extra...))
+		if got := tendRepoFiles(h); got != "keyrings/tend-gh.asc keyrings/tend-gh2.asc sources.list.d/tend-gh2.sources" {
 			t.Fatalf("got %q", got)
 		}
 	})

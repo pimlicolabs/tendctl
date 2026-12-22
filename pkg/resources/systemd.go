@@ -132,9 +132,9 @@ func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
 	return props, nil
 }
 
-// ManagedPaths keeps the unit file a purging directory would otherwise
+// OwnedFiles keeps the unit file a purging directory would otherwise
 // delete.
-func (unitImpl) ManagedPaths(c *resource.Ctx, s *SystemdServiceSpec) ([]string, error) {
+func (unitImpl) OwnedFiles(c *resource.Ctx, s *SystemdServiceSpec) ([]string, error) {
 	if s.UnitFile == "" {
 		return nil, nil
 	}

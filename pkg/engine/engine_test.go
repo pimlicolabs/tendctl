@@ -2255,3 +2255,79 @@ func TestDeleteSeesForgotten(t *testing.T) {
 type settingOff struct{}
 
 func (settingOff) Setting(_ *resource.Ctx, s *kvSpec) bool { return s.Value == "off" }
+
+// kvFile is the kv type that writes the whole file /x/<value>.
+type kvFile struct{ kvImpl }
+
+func (kvFile) OwnedFiles(_ *resource.Ctx, s *kvSpec) ([]string, error) {
+	return []string{"/x/" + s.Value}, nil
+}
+
+func (k kvFile) Delete(c *resource.Ctx, s *kvSpec, d kvData) error {
+	if p := "/x/" + s.Value; c.Managed[p] && !c.Leaving[p] {
+		*k.calls = append(*k.calls, "kept "+p)
+		return nil
+	}
+	return k.kvImpl.Delete(c, s, d)
+}
+
+// resOfType is res of another type.
+func resOfType(t *testing.T, typ, name, key, value string) graph.Resource {
+	r := res(t, name, key, value)
+	r.Type = typ
+	return r
+}
+
+// Two resources whose types write one whole file, or one that does and one
+// that claims the path, fail the plan before anything is read. A type that
+// edits part of the file, or shares a directory, is fine.
+func TestTwoTypesWriteOneFile(t *testing.T) {
+	f := newFixture(t)
+	f.engine.Registry = resource.NewRegistry(
+		resource.Define[kvSpec, kvObserved, kvData]("dropin", "", false, kvFile{f.kv()}),
+		resource.Define[kvSpec, kvObserved, kvData]("unit", "", false, kvFile{f.kv()}),
+		resource.Define[kvSpec, kvObserved, kvData]("dir", "", true, f.kv()),
+		resource.Define[kvSpec, kvObserved, kvData]("tree", "", true, f.kv()),
+		resource.Define[kvSpec, kvObserved, kvData]("edit", "", false, kvPaths{f.kv()}))
+	for _, tc := range []struct {
+		a, b graph.Resource
+		want string
+	}{
+		{resOfType(t, "dropin", "a", "k1", "f"), resOfType(t, "unit", "b", "k2", "f"), "dropin.a and unit.b both manage /x/f: keep one"},
+		{resOfType(t, "dropin", "a", "k1", "f"), resOfType(t, "dropin", "b", "k2", "f"), "dropin.a and dropin.b both manage /x/f: keep one"},
+		{resOfType(t, "dir", "a", "/x/f", "v"), resOfType(t, "unit", "b", "k", "f"), "dir.a and unit.b both manage /x/f: keep one"},
+		{resOfType(t, "dropin", "a", "k1", "f"), resOfType(t, "edit", "b", "f", "v"), ""},
+		{resOfType(t, "dir", "a", "/x/f", "v"), resOfType(t, "tree", "b", "/x/f", "v"), ""},
+		{resOfType(t, "dropin", "a", "k1", "f"), resOfType(t, "unit", "b", "k2", "g"), ""},
+	} {
+		f.reads = 0
+		_, err := f.engine.Plan(context.Background(), graphOf(tc.a, tc.b))
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || err.Error() != tc.want || f.reads != 0) {
+			t.Errorf("%s, %s: err %v after %d reads, want %q", tc.a.Address(), tc.b.Address(), err, f.reads, tc.want)
+		}
+	}
+}
+
+// A record's removal leaves a file that a resource which stays, or was
+// applied before it, writes by now, and deletes one that such a resource is
+// still to write.
+func TestRemovalOfAFileAnotherTypeWrites(t *testing.T) {
+	f := newFixture(t)
+	f.engine.Registry = resource.NewRegistry(
+		resource.Define[kvSpec, kvObserved, kvData]("dropin", "", false, kvFile{f.kv()}),
+		resource.Define[kvSpec, kvObserved, kvData]("unit", "", false, kvFile{f.kv()}))
+	calls := func(want string, rs ...graph.Resource) {
+		t.Helper()
+		f.calls = nil
+		f.apply(rs...)
+		if got := strings.Join(f.calls, ", "); got != want {
+			t.Fatalf("calls %q, want %q", got, want)
+		}
+	}
+	old, unit := resOfType(t, "dropin", "a", "k1", "f"), resOfType(t, "unit", "b", "k2", "f")
+	f.apply(old)
+	calls("delete k1, create k2", unit)
+	// Replaced records go last: the unit has the file by then.
+	f.apply(old)
+	calls("create k3, create k2, kept /x/f", resOfType(t, "dropin", "a", "k3", "g"), resOfType(t, "unit", "b", "k2", "f"))
+}

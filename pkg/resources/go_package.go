@@ -213,6 +213,9 @@ func (goPackageImpl) Delete(c *resource.Ctx, s *GoPackageSpec, _ struct{}) error
 		return err
 	}
 	defer r.Close()
+	if leftToAnother(c, filepath.Join(r.Name(), name)) {
+		return nil
+	}
 	f, err := goOpenProgram(r, name)
 	if errors.Is(err, errGoNotRegular) {
 		return nil
@@ -229,9 +232,9 @@ func (goPackageImpl) Delete(c *resource.Ctx, s *GoPackageSpec, _ struct{}) error
 	return r.Remove(name)
 }
 
-// ManagedPaths keeps the program from a directory that purges, present or
+// OwnedFiles keeps the program from a directory that purges, present or
 // not. A user who does not exist yet has none.
-func (goPackageImpl) ManagedPaths(c *resource.Ctx, s *GoPackageSpec) ([]string, error) {
+func (goPackageImpl) OwnedFiles(c *resource.Ctx, s *GoPackageSpec) ([]string, error) {
 	if s.User == "" {
 		return []string{filepath.Join(everyUser.Bin, goExe(s.Package))}, nil
 	}

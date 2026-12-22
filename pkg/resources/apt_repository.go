@@ -74,9 +74,9 @@ func (repoImpl) ID(s *AptRepositorySpec) string { return s.Name }
 // different keys, as the old and the new name's do.
 func (repoImpl) DeleteBeforeReplace() {}
 
-// ManagedPaths keeps the repository's files a purging directory would
+// OwnedFiles keeps the repository's files a purging directory would
 // otherwise delete.
-func (repoImpl) ManagedPaths(c *resource.Ctx, s *AptRepositorySpec) ([]string, error) {
+func (repoImpl) OwnedFiles(c *resource.Ctx, s *AptRepositorySpec) ([]string, error) {
 	return []string{s.sourcesPath(), s.keyPath()}, nil
 }
 

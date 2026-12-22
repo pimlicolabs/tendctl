@@ -69,6 +69,10 @@ var Download = resource.Define[DownloadSpec, downloadObserved, struct{}]("downlo
 
 func (downloadImpl) ID(s *DownloadSpec) string { return s.Path }
 
+func (downloadImpl) OwnedFiles(_ *resource.Ctx, s *DownloadSpec) ([]string, error) {
+	return []string{s.Path}, nil
+}
+
 func (downloadImpl) Read(c *resource.Ctx, s *DownloadSpec) (downloadObserved, bool, error) {
 	fi, err := lstat(s.Path)
 	if err != nil || fi == nil {
@@ -112,6 +116,9 @@ func (downloadImpl) Update(c *resource.Ctx, s *DownloadSpec, cur downloadObserve
 }
 
 func (downloadImpl) Delete(c *resource.Ctx, s *DownloadSpec, _ struct{}) error {
+	if leftToAnother(c, s.Path) {
+		return nil
+	}
 	there, err := isStill(c, s.Path, "regular file", os.FileMode.IsRegular)
 	if err != nil || !there {
 		return err

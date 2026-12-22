@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -182,6 +183,62 @@ func TestDeleteKeepsWhatTookItsPlace(t *testing.T) {
 	}
 	if got := listTree(t, dir); got != "dir/ dir/x file link" {
 		t.Fatalf("left %s", got)
+	}
+}
+
+// TestDeleteLeavesAnothersFile deletes a resource of each type that writes a
+// whole file, once with its path managed by a resource that stays in the
+// config, whose file it is by now, and once with only the record holding it.
+func TestDeleteLeavesAnothersFile(t *testing.T) {
+	modulesAt(t)
+	home := t.TempDir()
+	path := filepath.Join(home, "file")
+	module := &KernelModuleSpec{Name: "tendmod"}
+	for name, tc := range map[string]struct {
+		paths []string
+		link  bool
+		del   func(c *resource.Ctx) error
+	}{
+		"file":     {paths: []string{path}, del: func(c *resource.Ctx) error { return fileImpl{}.Delete(c, &FileSpec{Path: path}, struct{}{}) }},
+		"download": {paths: []string{path}, del: func(c *resource.Ctx) error { return downloadImpl{}.Delete(c, &DownloadSpec{Path: path}, struct{}{}) }},
+		"symlink":  {paths: []string{path}, link: true, del: func(c *resource.Ctx) error { return linkImpl{}.Delete(c, &SymlinkSpec{Path: path}, struct{}{}) }},
+		"kernel_module": {paths: modulePaths(module.Name), del: func(c *resource.Ctx) error {
+			return kernelModuleImpl{}.Delete(c, module, struct{}{})
+		}},
+	} {
+		c := &resource.Ctx{Context: context.Background(), DataDir: t.TempDir(), Managed: map[string]bool{}}
+		for _, p := range tc.paths {
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if tc.link {
+				err = os.Symlink("target", p)
+			} else {
+				err = os.WriteFile(p, []byte("x"), 0o644)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Managed[p] = true
+		}
+		if err := tc.del(c); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, p := range tc.paths {
+			if _, err := os.Lstat(p); err != nil {
+				t.Errorf("%s deleted another resource's file: %v", name, err)
+			}
+		}
+		c.Leaving = c.Managed
+		if err := tc.del(c); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, p := range tc.paths {
+			if _, err := os.Lstat(p); !os.IsNotExist(err) {
+				t.Errorf("%s left its own file: %v", name, err)
+			}
+		}
 	}
 }
 

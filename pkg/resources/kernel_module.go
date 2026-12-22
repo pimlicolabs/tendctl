@@ -150,9 +150,9 @@ func (kernelModuleImpl) Setting(*resource.Ctx, *KernelModuleSpec) bool { return 
 
 func (kernelModuleImpl) ID(s *KernelModuleSpec) string { return s.Name }
 
-// ManagedPaths keeps both files from a purging directory, with or without
+// OwnedFiles keeps both files from a purging directory, with or without
 // absent.
-func (kernelModuleImpl) ManagedPaths(c *resource.Ctx, s *KernelModuleSpec) ([]string, error) {
+func (kernelModuleImpl) OwnedFiles(c *resource.Ctx, s *KernelModuleSpec) ([]string, error) {
 	return modulePaths(s.Name), nil
 }
 
@@ -291,13 +291,17 @@ func setModule(c *resource.Ctx, s *KernelModuleSpec, params map[string]string) e
 }
 
 // Delete deletes both files, also from the initramfs images that hold the
-// module, and leaves the module loaded or not.
+// module, and leaves the module loaded or not. A file that another resource
+// in the config manages by now stays.
 func (kernelModuleImpl) Delete(c *resource.Ctx, s *KernelModuleSpec, _ struct{}) error {
 	builds, err := moduleInitramfs(c, s.Name)
 	if err != nil {
 		return err
 	}
 	for _, p := range modulePaths(s.Name) {
+		if leftToAnother(c, p) {
+			continue
+		}
 		if err := removeFile(p); err != nil {
 			return err
 		}
