@@ -89,6 +89,31 @@ user "app" {
 	})
 }
 
+// TestGroupForgottenWithItsUser: the group useradd made with a user, which a
+// group resource took over, is forgotten in the apply that deletes the user.
+// userdel would delete it: it stays, as forgetting it says.
+func TestGroupForgottenWithItsUser(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("true", "userdel tend-fg || true; groupdel tend-fg || true")
+		h.apply(h.graph(`user "u" { name = "tend-fg" }`))
+		if got := summary(h.apply(h.graph(`
+group "g" {
+  name = "tend-fg"
+  gid  = 4761
+}
+user "u" { name = group.g.name }`))); got != "group.g:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := summary(h.apply(h.graph(removed("group.g", "forget")))); got != "user.u:delete group.g:forget" {
+			t.Fatalf("got %s", got)
+		}
+		if h.root("getent passwd tend-fg").Run() == nil {
+			t.Fatal("user tend-fg exists")
+		}
+		groupHas(h, "tend-fg", "4761")
+	})
+}
+
 // TestUserGroupsFromGroupResources: users join groups tend creates in the
 // same apply, and leaving them keeps the groups.
 func TestUserGroupsFromGroupResources(t *testing.T) {

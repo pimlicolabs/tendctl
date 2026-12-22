@@ -42,7 +42,7 @@ type groupImpl struct{}
 
 // Group manages a group.
 var Group = resource.Define[GroupSpec, groupObserved, struct{}]("group",
-	"A group. Users join it through the user type's groups; a user of its name takes it as its primary group, must refer to it (name = group.<name>.name) or list it in depends_on, and leaves it in place when removed. Removing it deletes the group (files keep its gid); it fails while the group is some user's primary group, or is sudo or wheel and the user tend connects as is in it.",
+	"A group. Users join it through the user type's groups; a user of its name takes it as its primary group, must refer to it (name = group.<name>.name) or list it in depends_on, and leaves it in place when removed. Removing it deletes the group (files keep its gid); it fails while the group is some user's primary group, or is sudo, wheel or admin and the user tend connects as is in it.",
 	false, groupImpl{})
 
 func (groupImpl) ID(s *GroupSpec) string { return s.Name }
@@ -133,11 +133,11 @@ func (groupImpl) Delete(c *resource.Ctx, s *GroupSpec, _ struct{}) error {
 	return err
 }
 
-// refuseAdminGroup fails when the group is the one through which login, the
-// user tend connects as, can become root on the supported distributions:
-// without it, tend could not run on the host again.
+// refuseAdminGroup fails when the group is one through which login, the user
+// tend connects as, can become root by the supported distributions' sudoers
+// (admin is Ubuntu's): without it, tend could not run on the host again.
 func refuseAdminGroup(name string, members []string, login string) error {
-	if (name == "sudo" || name == "wheel") && login != "root" && slices.Contains(members, login) {
+	if slices.Contains([]string{"sudo", "wheel", "admin"}, name) && login != "root" && slices.Contains(members, login) {
 		return fmt.Errorf("deleting the group %s could leave %s, the user tend connects as, without sudo: take %s out of it first, or forget the group (on_remove = \"forget\")", name, login, login)
 	}
 	return nil

@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -253,9 +254,9 @@ known_host "git" {
 
 // TestKnownHostReplace changes hosts with names in common: the old record
 // is deleted first, so its removal does not take the shared name's entry
-// from the new one. The plan
-// shows an adopt, read before the old one went; the file tend created
-// stays for the new one, as it is, and still goes at the end.
+// from the new one. The plan shows an adopt, read before the old one went;
+// the file tend created stays for the new one, as it is, and still goes at
+// the end.
 func TestKnownHostReplace(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		khClient(h)
@@ -754,6 +755,95 @@ known_host "` + name + `" {
 		file("c.tend.test " + khEd2 + "\nb.tend.test " + khEC + "\n")
 		h.apply(h.graph(removed("known_host.b", "delete")))
 		file("c.tend.test " + khEd2 + "\n")
+	})
+}
+
+// TestKnownHostNameOfTwoPins: a name two pins list, with the same key, keeps
+// its entry when one of them goes, and when one's names change. A pin alone
+// that lists fewer names is still tend's own: no removal needs a decision.
+func TestKnownHostNameOfTwoPins(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		khClient(h)
+		khNoSystemFile(h)
+		pin := func(name, hosts string) string {
+			return `
+known_host "` + name + `" {
+  hosts = ` + hosts + `
+  keys  = ["` + khEd + `"]
+}`
+		}
+		one := pin("one", `["a.tend.test"]`)
+		found := func(want ...string) {
+			t.Helper()
+			for _, name := range []string{"a.tend.test", "b.tend.test", "c.tend.test"} {
+				if got := khFound(h, khFile, name) != ""; got != slices.Contains(want, name) {
+					t.Fatalf("%s: found %v, want %q: %q", name, got, want, h.sh("cat "+khFile))
+				}
+			}
+		}
+		h.apply(h.graph(pin("all", `["a.tend.test", "b.tend.test", "c.tend.test"]`)))
+		h.apply(h.graph(pin("all", `["a.tend.test", "b.tend.test", "c.tend.test"]`) + one))
+		h.apply(h.graph(pin("all", `["b.tend.test", "c.tend.test"]`) + one))
+		found("a.tend.test", "b.tend.test", "c.tend.test")
+		h.apply(h.graph(pin("all", `["a.tend.test", "b.tend.test"]`) + one))
+		found("a.tend.test", "b.tend.test")
+		// It found the shared name there: that is an adoption.
+		h.apply(h.graph(one + removed("known_host.all", "delete")))
+		found("a.tend.test")
+		h.apply(h.graph(removed("known_host.one", "delete")))
+		if h.exists(khFile) {
+			t.Fatalf("the file tend created is left: %q", h.sh("cat "+khFile))
+		}
+
+		// Fewer names, with no other pin: still tend's own.
+		h.apply(h.graph(pin("all", `["a.tend.test", "b.tend.test"]`)))
+		h.apply(h.graph(pin("all", `["a.tend.test"]`)))
+		h.apply(h.graph(""))
+		if h.exists(khFile) {
+			t.Fatalf("the file tend created is left: %q", h.sh("cat "+khFile))
+		}
+	})
+}
+
+// TestKnownHostKeysEmptiedAndBack: keys = [] makes a pin a setting, and keys
+// make it one tend's removal deletes again.
+func TestKnownHostKeysEmptiedAndBack(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		khClient(h)
+		h.user("tend-kh")
+		const ssh = "/home/tend-kh/.ssh"
+		pin := func(keys ...string) *graph.Graph {
+			return h.graph(`
+known_host "x" {
+  user  = "tend-kh"
+  hosts = ["a.tend.test"]
+  keys  = ` + khList(keys...) + `
+}`)
+		}
+		h.apply(pin())
+		if h.exists(ssh) {
+			t.Fatal("keys = [] made ~/.ssh")
+		}
+		// Written without the mark (ssh-keygen -R), the file is still known
+		// as tend's, through a time as a setting too.
+		h.apply(pin(khEd))
+		h.sh("cp " + ssh + "/known_hosts /root/tend-kh-copy && rm " + ssh + "/known_hosts && cp /root/tend-kh-copy " + ssh + "/known_hosts && rm /root/tend-kh-copy")
+		h.apply(pin())
+		h.apply(h.graph(""))
+		if h.exists(ssh) {
+			t.Fatalf("left: %s", h.sh("ls -la "+ssh))
+		}
+
+		// One adopted, emptied and pinned again is tend's own.
+		h.sh("install -d -m 0700 -o tend-kh " + ssh + " && echo 'a.tend.test " + khEC + "' > " + ssh + "/known_hosts")
+		h.apply(pin(khEd))
+		h.undecided(h.graph(""), "known_host.x")
+		h.apply(pin())
+		h.apply(pin(khEd))
+		h.apply(h.graph(""))
+		if got := h.sh("cat " + ssh + "/known_hosts"); got != "" {
+			t.Fatalf("file: %q", got)
+		}
 	})
 }
 

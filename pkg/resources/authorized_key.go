@@ -25,7 +25,7 @@ type AuthorizedKeySpec struct {
 	User    string   `hcl:"user" json:"user" doc:"User whose ~/.ssh/authorized_keys holds the key. The home directory comes from the passwd database and must exist when the key is added."`
 	Key     string   `hcl:"key" json:"key" doc:"The public key as a .pub file holds it: type, base64 data and an optional comment, such as file(\"alice.pub\"). The comment is written with the key."`
 	Options []string `hcl:"options,optional" json:"options,omitempty" doc:"Key options, applied by sshd in order, each written as in authorized_keys, such as \"restrict\", \"from=\\\"10.0.0.0/8\\\"\" or \"command=\\\"/usr/local/bin/backup\\\"\". Default none."`
-	Absent  bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the key is in no line of the user's authorized_keys: tend deletes those lines, and again if they come back. Removing the resource leaves the file as it is. Excludes options."`
+	Absent  bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the key is in no line of the user's authorized_keys: tend deletes those lines, and again if they come back. Excludes options."`
 
 	// typ, blob and comment are Key's parts, and fingerprint is its
 	// SHA256 fingerprint, set by Normalize.
@@ -474,24 +474,37 @@ func (s *AuthorizedKeySpec) remove(content []byte) []byte {
 	return out
 }
 
-// holdsAnyKey reports whether a line of content holds a key, whichever, with
-// or without options.
-func holdsAnyKey(content []byte) bool {
+// logsIn reports whether a line of content holds a key, whichever, that
+// gives a shell: one without a forced command, such as cloud images put on
+// root's keys to turn root logins away.
+func logsIn(content []byte) bool {
 	return slices.ContainsFunc(splitLines(content), func(l string) bool {
-		text := strings.Trim(lineText(l), keyBlanks)
+		text := strings.TrimLeft(lineText(l), keyBlanks)
 		if strings.HasPrefix(text, "#") {
 			return false
 		}
-		if _, _, err := parseKey(text); err == nil {
+		if readsAsKey(text) {
 			return true
 		}
-		_, rest, ok := cutKeyOptions(text)
-		if !ok {
-			return false
-		}
-		_, _, err := parseKey(rest)
-		return err == nil
+		opts, rest, ok := cutKeyOptions(text)
+		return ok && readsAsKey(rest) && !slices.ContainsFunc(splitKeyOptions(opts), func(o string) bool {
+			return strings.HasPrefix(strings.ToLower(o), "command=")
+		})
 	})
+}
+
+// readsAsKey reports whether fields starts with a key's type, or another
+// name sshd takes for it (keyTypeAliases), and its data.
+func readsAsKey(fields string) bool {
+	typ, rest := cutKeyField(fields)
+	data, _ := cutKeyField(rest)
+	for own, aliases := range keyTypeAliases {
+		if slices.Contains(aliases, typ) {
+			typ = own
+		}
+	}
+	_, _, err := parseKey(typ + " " + data)
+	return err == nil
 }
 
 // want is the line the spec keeps in content: the first line holding the
@@ -530,7 +543,7 @@ func (authorizedKeyImpl) Setting(_ *resource.Ctx, s *AuthorizedKeySpec) bool { r
 
 // AuthorizedKey manages a public key in a user's authorized_keys.
 var AuthorizedKey = resource.Define[AuthorizedKeySpec, authorizedKeyObserved, struct{}]("authorized_key",
-	"A public key in a user's ~/.ssh/authorized_keys: one line with the key, its options and its comment. Other lines with the same key are deleted; the rest of the file is left alone. The user's home directory must exist; ~/.ssh (0700) and the file (0600) are created for the user when missing, and symbolic links are followed only inside the home. With absent = true, every line with the key is deleted instead. Removing it deletes the lines with the key, and the file and ~/.ssh if tend created them and they are left empty; it fails rather than delete the last key of root or of the user tend connects as. With absent = true, removing it leaves the other lines as they are.",
+	"A public key in a user's ~/.ssh/authorized_keys: one line with the key, its options and its comment. Other lines with the same key are deleted; the rest of the file is left alone. The user's home directory must exist; ~/.ssh (0700) and the file (0600) are created for the user when missing, and symbolic links are followed only inside the home. With absent = true, every line with the key is deleted instead. Removing it deletes the lines with the key, and the file and ~/.ssh if tend created them and they are left empty; it fails rather than delete the last key that logs in root or the user tend connects as. With absent = true, removing it changes no line.",
 	false, authorizedKeyImpl{})
 
 func (authorizedKeyImpl) ID(s *AuthorizedKeySpec) string { return s.User + ": " + s.fingerprint }
@@ -666,7 +679,7 @@ func (authorizedKeyImpl) Delete(c *resource.Ctx, s *AuthorizedKeySpec, _ struct{
 }
 
 // deleteKeyIn is Delete in the user's home, r. login is the user tend
-// connects as: neither they nor root lose their last key.
+// connects as: neither they nor root lose the last key that logs them in.
 func deleteKeyIn(c *resource.Ctx, r *os.Root, s *AuthorizedKeySpec, login string) error {
 	_, exists, err := readFileIn(r, authorizedKeysName)
 	if err != nil {
@@ -676,8 +689,8 @@ func deleteKeyIn(c *resource.Ctx, r *os.Root, s *AuthorizedKeySpec, login string
 		if !s.Absent {
 			if _, err := editFileIn(r, authorizedKeysName, nil, func(old []byte) ([]byte, error) {
 				out := s.remove(old)
-				if (s.User == "root" || s.User == login) && len(out) < len(old) && !holdsAnyKey(out) {
-					return nil, fmt.Errorf("deleting the last key in %s could lock %s out of the host: add another key first, in an apply of its own, or forget this one (on_remove = \"forget\")", filepath.Join(r.Name(), authorizedKeysName), s.User)
+				if (s.User == "root" || s.User == login) && logsIn(old) && !logsIn(out) {
+					return nil, fmt.Errorf("deleting the last key that logs in from %s could lock %s out of the host: add another key first, in an apply of its own, or forget this one (on_remove = \"forget\")", filepath.Join(r.Name(), authorizedKeysName), s.User)
 				}
 				return out, nil
 			}); err != nil {

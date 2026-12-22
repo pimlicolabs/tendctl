@@ -31,7 +31,7 @@ const (
 // KnownHostSpec is the keys of some hosts pinned in a known_hosts file.
 type KnownHostSpec struct {
 	Hosts  []string `hcl:"hosts" json:"hosts" doc:"Names the keys are for, as ssh looks them up: host names, IP addresses, or patterns such as \"*.example.com\"; a \"!\" pattern such as \"!bastion.example.com\" excludes hosts from the others. Without a port: set port. ASCII letters are lowercased, as ssh compares names. Several names share one line; ssh applies \"!\" patterns only to the names on their line, so the names are kept only on lines with exactly these \"!\" patterns."`
-	Keys   []string `hcl:"keys" json:"keys" doc:"The public keys, each \"<type> <base64>\" as in a .pub file; a trailing comment is dropped. The file holds exactly these for each name: other keys for the names are removed, and [] removes them all, which removing the resource leaves so."`
+	Keys   []string `hcl:"keys" json:"keys" doc:"The public keys, each \"<type> <base64>\" as in a .pub file; a trailing comment is dropped. The file holds exactly these for each name: other keys for the names are removed, and [] removes them all."`
 	User   string   `hcl:"user,optional" json:"user,omitempty" doc:"Pin the keys for this user only, in ~/.ssh/known_hosts; ~/.ssh is created when missing. Their home directory must exist. Omit it to pin them for every user, in /etc/ssh/ssh_known_hosts."`
 	Port   string   `hcl:"port,optional" json:"port" doc:"The SSH port the names are for, such as 2222: they are written \"[name]:port\" when it is not 22. Default 22."`
 	Hash   *bool    `hcl:"hash,optional" json:"hash,omitempty" doc:"Write the names hashed, as ssh's HashKnownHosts does, so the file does not reveal them; false writes them in clear. Omit it to accept either form (new entries are written in clear). Not for patterns or a marker."`
@@ -257,7 +257,7 @@ func (knownHostImpl) Setting(_ *resource.Ctx, s *KnownHostSpec) bool { return le
 
 // KnownHost pins host keys in a known_hosts file.
 var KnownHost = resource.Define[KnownHostSpec, knownHostObserved, knownHostData]("known_host",
-	"Host keys pinned in a known_hosts file: /etc/ssh/ssh_known_hosts, which every user's ssh reads, or a user's ~/.ssh/known_hosts. After an apply the file holds exactly these keys for each of these names, under the marker: other keys for them are removed, a name is taken off a line it shares with other names, and the rest of the file is left alone. Removing it deletes the names' keys under the marker, and the file and ~/.ssh if tend created them and they are left empty. With keys = [], removing it leaves the other lines as they are.",
+	"Host keys pinned in a known_hosts file: /etc/ssh/ssh_known_hosts, which every user's ssh reads, or a user's ~/.ssh/known_hosts. After an apply the file holds exactly these keys for each of these names, under the marker: other keys for them are removed, a name is taken off a line it shares with other names, and the rest of the file is left alone. Removing it deletes the names' keys under the marker, and the file and ~/.ssh if tend created them and they are left empty. With keys = [], removing it changes no entry.",
 	false, knownHostImpl{})
 
 func (knownHostImpl) ID(s *KnownHostSpec) string {
@@ -414,14 +414,28 @@ func (s *KnownHostSpec) converge(c *resource.Ctx) (knownHostData, error) {
 	return d, err
 }
 
+// shares reports whether another known_host that stays manages name, as the
+// file writes it, in the same file under the same marker.
+func (s *KnownHostSpec) shares(c *resource.Ctx, name string) bool {
+	for _, spec := range c.Declared {
+		o, ok := spec.(*KnownHostSpec)
+		if ok && o.User == s.User && o.Marker == s.Marker && slices.Contains(o.names(), name) {
+			return true
+		}
+	}
+	return false
+}
+
 // Delete removes the entries for the names, whoever wrote them, but with
-// keys = [], where those that came back since stay. The file and ~/.ssh go
-// when they are left empty and tend created them, as D or their mark says,
-// unless a resource that stays in the config keeps them (staying), such as
-// the one replacing this one.
+// keys = [], where those that came back since stay, and but for the names
+// another known_host shares. The file and ~/.ssh go when they are left empty
+// and tend created them, as D or their mark says, unless a resource that
+// stays in the config keeps them (staying), such as the one replacing this
+// one.
 func (knownHostImpl) Delete(c *resource.Ctx, s *KnownHostSpec, d knownHostData) error {
 	none := s.rule()
 	none.Keys = nil
+	none.Names = slices.DeleteFunc(none.Names, func(n string) bool { return s.shares(c, n) })
 	emptied := false
 	remove := func(drop bool) func(old []byte) ([]byte, error) {
 		return func(old []byte) ([]byte, error) {

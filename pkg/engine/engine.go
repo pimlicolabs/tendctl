@@ -133,9 +133,14 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		addr := it.res.Address()
 		current = addr
 		if rec := it.deleteFirst; rec != nil {
+			// The resource is made anew after this: it keeps nothing of
+			// what its old record deletes, which would then look adopted.
+			key := it.res.Type + " " + it.id
+			delete(c.Declared, key)
 			if err := remove(rec); err != nil {
 				return pl.plan, err
 			}
+			c.Declared[key] = it.spec
 			current = addr
 		}
 		if it.change == nil {

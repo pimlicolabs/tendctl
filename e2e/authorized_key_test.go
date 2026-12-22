@@ -210,7 +210,7 @@ authorized_key "alice" {
 	})
 }
 
-// The last key of root, or of the user tend connects as, is not deleted.
+// The last key that logs root in is not deleted.
 func TestAuthorizedKeyLastOfRootStays(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const keys = "/root/.ssh/authorized_keys"
@@ -223,18 +223,45 @@ authorized_key "root" {
 }`))
 		before := h.sh("cat " + keys)
 		gone := h.graph(removed("authorized_key.root", "delete"))
-		if err := akApplyErr(h, gone); err == nil || !strings.Contains(err.Error(), "deleting the last key in "+keys+" could lock root out of the host") {
+		if err := akApplyErr(h, gone); err == nil || !strings.Contains(err.Error(), "deleting the last key that logs in from "+keys+" could lock root out of the host") {
 			t.Fatalf("err = %v", err)
 		}
 		if got := h.sh("cat " + keys); got != before {
 			t.Fatalf("authorized_keys: %q, want %q", got, before)
 		}
-		// With another key there, it goes.
-		h.sh("echo '" + akRSA + " other' >> " + keys)
+		// With another key there, it goes, but not for one that only runs a
+		// command.
+		h.sh("echo 'command=\"/bin/true\" " + akECDSA + "' >> " + keys)
+		if err := akApplyErr(h, gone); err == nil || !strings.Contains(err.Error(), "could lock root out") {
+			t.Fatalf("err = %v", err)
+		}
+		h.sh("sed -i '$d' " + keys + " && echo '" + akRSA + " other' >> " + keys)
 		h.apply(gone)
 		if got := h.sh("cat " + keys); got != strings.Replace(before, akEd25519+" root\n", "", 1)+akRSA+" other\n" {
 			t.Fatalf("authorized_keys: %q", got)
 		}
+	})
+}
+
+// Nor is the last key of the user tend connects as.
+func TestAuthorizedKeyOfTheLoginUserStays(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		login := strings.TrimSpace(h.sh("echo $SUDO_USER"))
+		keys := strings.TrimSpace(h.sh("getent passwd "+login+" | cut -d: -f6")) + "/.ssh/authorized_keys"
+		before := h.sh("cat " + keys)
+		key := strings.TrimSpace(before)
+		if strings.Contains(key, "\n") {
+			t.Skipf("%s holds more than one line", keys)
+		}
+		h.apply(h.graph(fmt.Sprintf("authorized_key \"login\" {\n  user = %q\n  key  = %q\n}", login, key)))
+		err := akApplyErr(h, h.graph(removed("authorized_key.login", "delete")))
+		if err == nil || !strings.Contains(err.Error(), "could lock "+login+" out of the host") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := h.sh("cat " + keys); got != before {
+			t.Fatalf("authorized_keys: %q, want %q", got, before)
+		}
+		h.apply(h.graph(removed("authorized_key.login", "forget")))
 	})
 }
 
@@ -293,6 +320,41 @@ authorized_key "revoked" {
 		if h.exists("/home/tend-ak-nossh/.ssh") {
 			t.Fatal("~/.ssh created at removal")
 		}
+	})
+}
+
+// A key goes from adopted to revoked (absent, a setting) and back: added
+// again by tend, it is tend's own.
+func TestAuthorizedKeyRevokedAndBack(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tend-ak")
+		keys := akKeys("tend-ak")
+		akWrite(h, "tend-ak", keys, akRSA+" other\n"+akEd25519+"\n", "0600")
+		cfg := func(absent bool) *graph.Graph {
+			return h.graph(fmt.Sprintf(`
+authorized_key "k" {
+  user   = "tend-ak"
+  key    = %q
+  absent = %v
+}`, akEd25519, absent))
+		}
+		step := func(g *graph.Graph, plan, want string) {
+			t.Helper()
+			if got := summary(h.apply(g)); got != plan {
+				t.Fatalf("got %s, want %s", got, plan)
+			}
+			if got := h.sh("cat " + keys); got != want {
+				t.Fatalf("authorized_keys: %q, want %q", got, want)
+			}
+		}
+		step(cfg(false), "authorized_key.k:create(adopt)", akRSA+" other\n"+akEd25519+"\n")
+		h.undecided(h.graph(""), "authorized_key.k")
+		step(cfg(true), "authorized_key.k:update", akRSA+" other\n")
+		step(cfg(false), "authorized_key.k:update", akRSA+" other\n"+akEd25519+"\n")
+		// Deleted by hand, it is made again, and still tend's own.
+		akSet(h, keys, akRSA+" other\n")
+		step(cfg(false), "authorized_key.k:create", akRSA+" other\n"+akEd25519+"\n")
+		step(h.graph(""), "authorized_key.k:delete", akRSA+" other\n")
 	})
 }
 

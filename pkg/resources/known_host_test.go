@@ -588,9 +588,9 @@ func TestKnownHostCreatedMarks(t *testing.T) {
 	if err := setXattr(file, "user.tend.probe", "1"); err != nil {
 		t.Skipf("no user extended attributes here: %v", err)
 	}
-	made := func(path string, undo bool) bool {
+	made := func(path string, known bool) bool {
 		t.Helper()
-		ok, err := madeByTend(path, undo)
+		ok, err := madeByTend(path, known)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -616,9 +616,9 @@ func TestKnownHostCreatedMarks(t *testing.T) {
 
 	// In a home, through the root; a directory too.
 	home, r, _ := testHome(t)
-	in := func(name string, undo bool) bool {
+	in := func(name string, known bool) bool {
 		t.Helper()
-		ok, err := madeIn(r, name, undo)
+		ok, err := madeIn(r, name, known)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}

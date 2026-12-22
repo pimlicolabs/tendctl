@@ -120,6 +120,7 @@ func TestRefuseAdminGroup(t *testing.T) {
 	}{
 		{"sudo", "ubuntu,dev", "dev", true},
 		{"wheel", "dev", "dev", true},
+		{"admin", "dev", "dev", true},
 		{"sudo", "ubuntu", "dev", false},
 		{"sudo", "", "dev", false},
 		{"docker", "dev", "dev", false},

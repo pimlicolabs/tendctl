@@ -502,6 +502,29 @@ user "ig" {
 	})
 }
 
+// An adopted user's comment, home and shell need not be UTF-8, as a Latin-1
+// comment is not: the plan shows them as changed, and the apply replaces them.
+func TestUserAdoptedNonUTF8(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture(`useradd -M -c "$(printf 'J\366hn')" -d "$(printf '/home/j\366hn')" -s "$(printf '/bin/sh\366')" tend-u-latin`, "userdel tend-u-latin || true")
+		p := h.apply(h.graph(`
+user "l" {
+  name    = "tend-u-latin"
+  comment = "New"
+  home    = "/home/new"
+  shell   = "/bin/sh"
+}`))
+		if summary(p) != "user.l:create(adopt)" || uaAttrs(p.Changes[0].Diff) != "comment home shell" {
+			t.Fatalf("adopt: %s %s", summary(p), uaDiff(p.Changes[0].Diff))
+		}
+		if got := uaPasswd(h, "tend-u-latin", "5-7"); got != "New:/home/new:/bin/sh" {
+			t.Fatalf("converged: %q", got)
+		}
+		h.apply(h.graph(removed("user.l", "delete")))
+		uaGone(h, "passwd", "tend-u-latin")
+	})
+}
+
 // Lines of /etc/group with fewer than four fields, such as a comment, name
 // no member: glibc skips them and usermod keeps them, and so does tend. A
 // line with more than four fields that lists the user, a member glibc reads

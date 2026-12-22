@@ -1875,3 +1875,44 @@ func TestDeleteSeesDeclared(t *testing.T) {
 		t.Fatalf("Delete saw %q, want %q", seen, want)
 	}
 }
+
+// kvDeclaredFirst is kvDeclared, deleting before it replaces.
+type kvDeclaredFirst struct{ kvDeclared }
+
+func (kvDeclaredFirst) DeleteBeforeReplace() {}
+
+// A removal also knows what is forgotten, which stays on the host, but not
+// the resource that takes the place of what is deleted, nor a forgotten
+// setting, which keeps nothing.
+func TestDeleteSeesForgotten(t *testing.T) {
+	f := newFixture(t)
+	var seen []string
+	f.use(false, kvDeclaredFirst{kvDeclared{f.kv(), &seen}})
+	b := res(t, "b", "kb", "2")
+	b.Lifecycle.OnRemove = graph.OnRemoveForget
+	c := res(t, "c", "kc", "3")
+	f.apply(res(t, "a", "ka", "1"), b, c)
+	f.apply(res(t, "a", "ka2", "1"), c)
+	if got, want := strings.Join(seen, "; "), "ka: kv kb=2, kv kc=3"; got != want {
+		t.Fatalf("seen %q, want %q", got, want)
+	}
+
+	f = newFixture(t)
+	seen = nil
+	f.use(false, struct {
+		kvDeclared
+		settingOff
+	}{kvDeclared{f.kv(), &seen}, settingOff{}})
+	b = res(t, "b", "kb", "off")
+	b.Lifecycle.OnRemove = graph.OnRemoveForget
+	f.apply(res(t, "a", "ka", "1"), b)
+	f.apply()
+	if got := strings.Join(seen, "; "); strings.Contains(got, "kb") {
+		t.Fatalf("seen %q", got)
+	}
+}
+
+// settingOff makes the value "off" a setting.
+type settingOff struct{}
+
+func (settingOff) Setting(_ *resource.Ctx, s *kvSpec) bool { return s.Value == "off" }

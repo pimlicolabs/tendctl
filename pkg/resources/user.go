@@ -125,7 +125,7 @@ type userImpl struct{}
 
 // User manages a user account.
 var User = resource.Define[UserSpec, userObserved, userData]("user",
-	"A user account. Removing it deletes the account, but not the user's files; it fails while a process runs as the user, so neither root nor the user tend connects as is ever deleted.",
+	"A user account. Removing it deletes the account, and the group of its name unless a group resource manages it or it was there when tend created the user; the user's files stay. It fails while a process runs as the user, so neither root nor the user tend connects as is ever deleted.",
 	false, userImpl{})
 
 func (userImpl) ID(s *UserSpec) string { return s.Name }

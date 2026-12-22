@@ -308,16 +308,21 @@ func TestAuthorizedKeyConverge(t *testing.T) {
 	}
 }
 
-func TestHoldsAnyKey(t *testing.T) {
+func TestLogsIn(t *testing.T) {
+	_, rsaBlob, _ := strings.Cut(testRSA, " ")
 	for content, want := range map[string]bool{
-		"":                              false,
-		"# " + testRSA + "\n\n":         false,
-		"ssh-rsa somekeydata alias\n":   false,
-		"\"unclosed " + testRSA + "\n":  false,
-		"# x\n \t" + testRSA + " c\r\n": true,
-		`command="echo a b" ` + testRSA: true,
+		"":                                     false,
+		"# " + testRSA + "\n\n":                false,
+		"ssh-rsa somekeydata alias\n":          false,
+		"\"unclosed " + testRSA + "\n":         false,
+		"# x\n \t" + testRSA + " c\r\n":        true,
+		"rsa-sha2-512 " + rsaBlob:              true,
+		"ssh-ed25519 " + rsaBlob:               false,
+		`no-pty,from="command=" ` + testRSA:    true,
+		`no-pty,Command="echo a b" ` + testRSA: false,
+		`command="echo a b" ` + testRSA + "\ncert-authority " + testEd25519 + " ca\n": true,
 	} {
-		if got := holdsAnyKey([]byte(content)); got != want {
+		if got := logsIn([]byte(content)); got != want {
 			t.Errorf("%q: %v", content, got)
 		}
 	}
@@ -434,6 +439,9 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 			{"root", "# x\n" + testEd25519 + "\n", "tester", ""},
 			{"tester", "# x\n" + testEd25519 + "\n", "root", "# x\n"},
 			{"tester", testRSA + "\n" + testEd25519 + "\n", "tester", testRSA + "\n"},
+			// A key with a forced command is no way in, and no loss.
+			{"tester", `command="x" ` + testRSA + "\n" + testEd25519 + "\n", "tester", ""},
+			{"root", "# x\ncommand=\"x\" " + testEd25519 + "\n", "tester", "# x\n"},
 			// Gone already: there is nothing to refuse.
 			{"tester", "# x\n", "tester", "# x\n"},
 		} {
@@ -441,7 +449,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 			s.User = tc.user
 			err := deleteKeyIn(akCtx(), r, s, tc.login)
 			if tc.want == "" {
-				if err == nil || !strings.Contains(err.Error(), "deleting the last key") {
+				if err == nil || !strings.Contains(err.Error(), "deleting the last key that logs in") {
 					t.Errorf("%+v: err = %v", tc, err)
 				}
 				tc.want = tc.content
