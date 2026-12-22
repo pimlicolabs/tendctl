@@ -65,7 +65,7 @@ type repoImpl struct{}
 
 // AptRepository manages an apt repository source and its key.
 var AptRepository = resource.Define[AptRepositorySpec, repoObserved, struct{}]("apt_repository",
-	"A third-party apt repository: a deb822 source pinned to its signing key. Changing it refreshes the package lists; apt_package resources that refer to it install from it. Removing it deletes the source and the key, and leaves the packages installed from it.",
+	"A third-party apt repository: a deb822 source pinned to its signing key. Changing it refreshes the package lists, and fails, changing nothing, when apt cannot download the repository's; apt_package resources that refer to it install from it. Removing it deletes the source and the key, and leaves the packages installed from it.",
 	false, repoImpl{})
 
 func (repoImpl) ID(s *AptRepositorySpec) string { return s.Name }
@@ -144,7 +144,25 @@ func writeRepo(c *resource.Ctx, s *AptRepositorySpec) (err error) {
 			return err
 		}
 	}
+	if err := aptReach(c, s); err != nil {
+		return err
+	}
 	return aptUpdate(c, true)
+}
+
+// aptReach refreshes the package lists of the repository alone, and fails
+// when apt cannot download them. A plain apt-get update only warns when a
+// host name does not resolve, a connection fails or a certificate cannot be
+// checked, and goes on with old lists or none: packages would then come from
+// the distribution's repositories. Those of other repositories that cannot
+// be reached are not this one's trouble.
+func aptReach(c *resource.Ctx, s *AptRepositorySpec) error {
+	_, err := aptGet(c, "update", "-q",
+		"-o", "APT::Update::Error-Mode=any",
+		"-o", "Dir::Etc::sourcelist="+s.sourcesPath(), "-o", "Dir::Etc::sourceparts=-",
+		// The lists of the other repositories stay.
+		"-o", "APT::Get::List-Cleanup=0")
+	return err
 }
 
 // Delete removes the source before the key it names: apt fails on a source

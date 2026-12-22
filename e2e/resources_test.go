@@ -145,6 +145,7 @@ func TestAptRepositoryAndPackages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		h.install("ca-certificates")
 		// A tiny local package, to install from a .deb file.
 		h.fixture(`mkdir -p /tmp/pkg/DEBIAN && printf 'Package: tend-test\nVersion: 1.0\nArchitecture: all\nMaintainer: tend\nDescription: test\n' > /tmp/pkg/DEBIAN/control && dpkg-deb -b /tmp/pkg /tmp/tend-test_1.0.deb >/dev/null`,
 			"rm -rf /tmp/pkg /tmp/tend-test_1.0.deb")
