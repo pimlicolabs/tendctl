@@ -474,6 +474,10 @@ func TestZipMode(t *testing.T) {
 		{unix(fs.ModeDir), 0o755},
 		{fat("FOO-UNAR.TXT", 0), 0o644},
 		{fat("DIR/", 0x10), 0o755},
+		{fat("DIR/", 0x11), 0o555},
+		// The slash alone says directory, as Java's and Go's writers do.
+		{fat("static/", 0), 0o755},
+		{fat("static/", 0x01), 0o555},
 		{fat("RO.TXT", 0x01), 0o444},
 	}
 	for _, c := range cases {

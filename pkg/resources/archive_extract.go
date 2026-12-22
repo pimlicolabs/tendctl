@@ -282,12 +282,17 @@ func zipName(h *zip.FileHeader) string {
 // zipMode is the mode a zip entry is extracted with. Entries made on Unix
 // keep theirs, or get 0644 (0755 for directories) without permission bits;
 // others, which Go gives 0666 or 0777 from their DOS attributes, lose the
-// write bits for group and others, as unzip's umask would take them.
+// write bits for group and others, as unzip's umask would take them. Go gives
+// 0666 to a directory that only the "/" ending its name marks, as Java and
+// Go write them: whoever may read a directory may enter it.
 func zipMode(h *zip.FileHeader) fs.FileMode {
 	m := h.Mode()
 	perm := m & permBits
 	if creator := h.CreatorVersion >> 8; creator != 3 && creator != 19 { // Unix, macOS
 		perm &^= 0o022
+		if m.IsDir() {
+			perm |= perm & 0o444 >> 2
+		}
 	}
 	if perm.Perm() == 0 {
 		perm |= 0o644
