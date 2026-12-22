@@ -535,6 +535,216 @@ supervisor_program "x" {
 	})
 }
 
+// With running ignored, the processes someone stopped or started stay so
+// whatever else changes; those that run are restarted for a change.
+func TestSupervisorProgramIgnoredRunning(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		cfg := func(conf, sleep, extra string) *graph.Graph {
+			return h.graph(`
+file "conf" {
+  path    = "/etc/tend-ignored.conf"
+  content = "` + conf + `"
+}
+
+supervisor_program "x" {
+  name     = "tend-ignored"
+  command  = "sleep ` + sleep + `"
+  triggers = [file.conf]
+  ` + extra + `
+  lifecycle {
+    ignore_changes = ["running"]
+  }
+}`)
+		}
+		const trigger = "file.conf:update supervisor_program.x:trigger"
+		const update = "supervisor_program.x:update"
+		step := func(g *graph.Graph, changes string, states ...string) {
+			t.Helper()
+			if got := summary(h.apply(g)); got != changes {
+				t.Fatalf("got %q, want %q", got, changes)
+			}
+			// A process is STARTING for a second. What supervisord still
+			// starts by itself shows within another.
+			got := h.programStates("tend-ignored")
+			for i := 0; i < 30 && slices.Contains(got, "STARTING"); i++ {
+				time.Sleep(time.Second)
+				got = h.programStates("tend-ignored")
+			}
+			time.Sleep(time.Second)
+			if again := h.programStates("tend-ignored"); !slices.Equal(got, states) || !slices.Equal(again, states) {
+				t.Fatalf("after %s: %q, then %q, want %q", changes, got, again, states)
+			}
+		}
+		pid := func() string { return h.runningPids("tend-ignored")[0] }
+
+		step(cfg("1", "1001", ""), "file.conf:create supervisor_program.x:create", "RUNNING")
+		h.supervisorctl("stop tend-ignored")
+		step(cfg("1", "1001", ""), "", "STOPPED")
+		step(cfg("2", "1001", ""), trigger, "STOPPED")
+		step(cfg("2", "1002", ""), update, "STOPPED")
+		step(cfg("3", "1003", ""), "file.conf:update "+update, "STOPPED")
+		hup := `trigger_signal = "HUP"`
+		step(cfg("4", "1003", hup), trigger, "STOPPED")
+
+		// Started again: it runs the new command, and changes restart it.
+		h.supervisorctl("start tend-ignored")
+		if got := h.sh("tr '\\0' ' ' < /proc/" + pid() + "/cmdline"); !strings.HasSuffix(got, "sleep 1003 ") {
+			t.Fatalf("command: %q", got)
+		}
+		old := pid()
+		step(cfg("5", "1003", ""), trigger, "RUNNING")
+		if pid() == old {
+			t.Fatal("not restarted")
+		}
+		step(cfg("5", "1004", ""), update, "RUNNING")
+
+		// running = false in the config stops it; one started by hand runs on.
+		step(cfg("5", "1004", "running = false"), update, "STOPPED")
+		h.supervisorctl("start tend-ignored")
+		step(cfg("5", "1005", "running = false"), update, "RUNNING")
+		old = pid()
+		step(cfg("6", "1005", "running = false"), trigger, "RUNNING")
+		if pid() == old {
+			t.Fatal("not restarted")
+		}
+
+		// One process of two: each keeps its state, and only the one that
+		// runs is restarted.
+		two := `settings = { numprocs = 2, process_name = "%(program_name)s_%(process_num)d" }`
+		step(cfg("6", "1005", two), update, "RUNNING", "RUNNING")
+		h.supervisorctl("stop tend-ignored:tend-ignored_0")
+		step(cfg("7", "1005", two), trigger, "STOPPED", "RUNNING")
+		step(cfg("7", "1006", two), update, "STOPPED", "RUNNING")
+		step(cfg("8", "1007", two), "file.conf:update "+update, "STOPPED", "RUNNING")
+	})
+}
+
+// An earlier resource of the same apply stops the program, such as for a
+// migration, and triggers it: it runs again after, restarted or signalled.
+func TestSupervisorProgramStoppedInTheSameApply(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		conf, _ := supervisorFiles(h, "")
+		cfg := func(version, stop, extra string) *graph.Graph {
+			return h.graph(`
+exec "migrate" {
+  command = "supervisorctl -c ` + conf + ` ` + stop + `; touch /run/tend-migrated-` + version + `"
+  creates = "/run/tend-migrated-` + version + `"
+  undo    = "rm -f /run/tend-migrated-` + version + `"
+}
+
+supervisor_program "x" {
+  name     = "tend-migrated"
+  command  = "sleep 1001"
+  settings = { numprocs = 2, process_name = "%(program_name)s_%(process_num)d" }
+  triggers = [exec.migrate]
+  ` + extra + `
+}`)
+		}
+		all, one := "stop tend-migrated:*", "stop tend-migrated:tend-migrated_0"
+		h.apply(cfg("1", all, ""))
+		for _, k := range []struct{ version, stop, extra string }{
+			{"2", all, ""},
+			{"3", one, ""},
+			{"4", all, `trigger_signal = "CONT"`},
+			{"5", one, `trigger_signal = "CONT"`},
+			{"6", "stop tend-migrated:*; supervisorctl -c " + conf + " remove tend-migrated", ""},
+		} {
+			if got := summary(h.apply(cfg(k.version, k.stop, k.extra))); got != "exec.migrate:replace supervisor_program.x:trigger" {
+				t.Fatalf("%s: got %q", k.version, got)
+			}
+			if got := h.runningPids("tend-migrated"); len(got) != 2 {
+				t.Fatalf("%s: pids %q", k.version, got)
+			}
+		}
+		h.apply(cfg("7", all, "lifecycle {\nignore_changes = [\"running\"]\n}"))
+		if got := h.programStates("tend-migrated"); !slices.Equal(got, []string{"STOPPED", "STOPPED"}) {
+			t.Fatalf("states with running ignored: %q", got)
+		}
+	})
+}
+
+// With running ignored, a program that a bad file or command brought down was
+// not stopped by anyone: it runs again once that is corrected.
+func TestSupervisorProgramIgnoredCrash(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		cfg := func(conf, command string) *graph.Graph {
+			return h.graph(`
+file "conf" {
+  path    = "/etc/tend-crash.conf"
+  content = "` + conf + `"
+}
+
+supervisor_program "x" {
+  name     = "tend-crash"
+  command  = "` + command + `"
+  settings = { startretries = 0 }
+  triggers = [file.conf]
+  lifecycle {
+    ignore_changes = ["running"]
+  }
+}`)
+		}
+		crashed := func() {
+			t.Helper()
+			for i := 0; !slices.Equal(h.programStates("tend-crash"), []string{"FATAL"}); i++ {
+				if i == 30 {
+					t.Fatalf("states: %q", h.programStates("tend-crash"))
+				}
+				time.Sleep(time.Second)
+			}
+		}
+		h.apply(cfg("1001", "sleep 1001"))
+		h.runningPids("tend-crash")
+
+		// The command, then the file it reads.
+		supervisorApplyErr(h, cfg("1001", "/nonexistent/sleep 1002")) // may see the crash, or not
+		crashed()
+		script := "sh -c 'exec sleep $(cat /etc/tend-crash.conf)'"
+		h.apply(cfg("1001", script))
+		h.runningPids("tend-crash")
+		supervisorApplyErr(h, cfg("nonsense", script))
+		crashed()
+		if got := summary(h.apply(cfg("1003", script))); got != "file.conf:update supervisor_program.x:trigger" {
+			t.Fatalf("got %q", got)
+		}
+		h.runningPids("tend-crash")
+	})
+}
+
+// With running ignored, a failed apply that left the program without
+// processes does not count as someone stopping it.
+func TestSupervisorProgramIgnoredNoProcesses(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		if h.shared {
+			t.Skip("starts supervisord with an environment variable: containers only")
+		}
+		h.supervisor("TEND_WORKERS=0")
+		cfg := func(numprocs string) *graph.Graph {
+			return h.graph(`
+supervisor_program "x" {
+  name     = "tend-none"
+  command  = "sleep infinity"
+  settings = { numprocs = "` + numprocs + `", process_name = "%(program_name)s_%(process_num)d" }
+  lifecycle {
+    ignore_changes = ["running"]
+  }
+}`)
+		}
+		h.apply(cfg("1"))
+		h.runningPids("tend-none")
+		if err := supervisorApplyErr(h, cfg("%(ENV_TEND_WORKERS)s")); err == nil {
+			t.Fatal("applied")
+		}
+		h.apply(cfg("2"))
+		if got := h.runningPids("tend-none"); len(got) != 2 {
+			t.Fatalf("pids: %q", got)
+		}
+	})
+}
+
 func TestSupervisorProgramRejectsConfig(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.supervisor()

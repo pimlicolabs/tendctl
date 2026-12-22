@@ -18,7 +18,7 @@ type SystemdServiceSpec struct {
 	UnitFile      string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. Taken out of the config, it leaves the file in place until the resource is removed."`
 	Enabled       *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true."`
 	Running       *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true."`
-	TriggerAction string `hcl:"trigger_action,optional" json:"trigger_action,omitempty" doc:"What a change to a resource in triggers does while it runs: \"restart\" (default) or \"reload\"."`
+	TriggerAction string `hcl:"trigger_action,optional" json:"trigger_action,omitempty" doc:"What a change to a resource in triggers does while it runs: \"restart\" (default) or \"reload\". With \"running\" in ignore_changes, a stopped unit stays stopped."`
 	User          string `hcl:"user,optional" json:"user,omitempty" doc:"Manage the unit in this user's service manager (systemctl --user) instead of the system's. The user needs lingering enabled. Cannot be combined with unit_file."`
 }
 
@@ -113,7 +113,7 @@ func (s *SystemdServiceSpec) systemctl(c *resource.Ctx, args ...string) (string,
 // show reads unit properties. With SELinux, systemd denies access to a loaded
 // unit whose file was deleted, until it reads the unit files again.
 func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
-	args := []string{"show", s.Name, "-p", "LoadState,UnitFileState,ActiveState"}
+	args := []string{"show", s.Name, "-p", "LoadState,UnitFileState,ActiveState,Type"}
 	out, err := s.systemctl(c, args...)
 	if err != nil && s.User == "" && strings.Contains(err.Error(), "Access denied") {
 		if err := daemonReload(c); err != nil {
@@ -170,9 +170,24 @@ func (unitImpl) Read(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, bool
 	if props["LoadState"] == "not-found" && !fileExists {
 		return o, false, nil
 	}
-	o.Enabled = props["UnitFileState"] == "enabled"
-	o.Running = props["ActiveState"] == "active" || props["ActiveState"] == "reloading"
+	o.Enabled = startsAtBoot(props)
+	o.Running = unitActive(props)
 	return o, true, nil
+}
+
+// startsAtBoot reports whether a unit with these properties starts at boot.
+func startsAtBoot(props map[string]string) bool { return props["UnitFileState"] == "enabled" }
+
+// unitActive reports whether a unit with these properties runs.
+func unitActive(props map[string]string) bool {
+	return props["ActiveState"] == "active" || props["ActiveState"] == "reloading"
+}
+
+// unitUp reports whether a unit with these properties is to be restarted for a
+// change: it runs, or it is starting and may have read what was there before.
+// A oneshot is activating while it does its work: its next run has the change.
+func unitUp(props map[string]string) bool {
+	return unitActive(props) || props["ActiveState"] == "activating" && props["Type"] != "oneshot"
 }
 
 func (unitImpl) Desired(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, error) {
@@ -254,39 +269,70 @@ func writeUnitFile(s *SystemdServiceSpec) error {
 	return markCreated(f)
 }
 
-// convergeUnit sets whether the unit starts at boot and runs. restart restarts
-// a running unit, for a changed unit file.
+// convergeUnit sets whether the unit starts at boot and runs; without Running
+// it neither starts nor stops it. restart restarts a unit that is up, for a
+// changed unit file.
 func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, restart bool) error {
-	cur, _, err := unitImpl{}.Read(c, s)
+	props, err := show(c, s)
 	if err != nil {
 		return err
 	}
-	if *s.Enabled != cur.Enabled {
+	if *s.Enabled != startsAtBoot(props) {
 		verb := map[bool]string{true: "enable", false: "disable"}[*s.Enabled]
 		if _, err := s.systemctl(c, verb, s.Name); err != nil {
 			return err
 		}
 	}
 	switch {
-	case *s.Running && !cur.Running:
-		_, err = s.systemctl(c, "start", s.Name)
-	case *s.Running && restart:
+	case restart && unitUp(props) && (s.Running == nil || *s.Running):
 		_, err = s.systemctl(c, "restart", s.Name)
-	case !*s.Running && cur.Running:
+	case s.Running == nil:
+	case *s.Running && !unitActive(props):
+		_, err = s.systemctl(c, "start", s.Name)
+	case !*s.Running && unitActive(props):
 		_, err = s.systemctl(c, "stop", s.Name)
 	}
 	return err
 }
 
+// Update leaves an attribute that cur shows as converged as it is on the
+// host: with ignore_changes, someone else may have stopped the unit or
+// disabled it.
 func (unitImpl) Update(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, _ unitData) error {
-	return applyUnit(c, s, cur)
+	props, err := show(c, s)
+	if err != nil {
+		return err
+	}
+	live := unitObserved{UnitSHA256: cur.UnitSHA256, Enabled: startsAtBoot(props), Running: unitActive(props)}
+	want := *s
+	if cur.Enabled == *s.Enabled {
+		want.Enabled = &live.Enabled
+	}
+	if cur.Running == *s.Running {
+		want.Running, live.Running = nil, unitUp(props)
+	}
+	return applyUnit(c, &want, live)
 }
 
+// Trigger restarts or reloads a unit that is to run, or with running ignored
+// one that is up. A unit to run that is down was stopped by an earlier
+// resource of the same run, such as for a migration: it starts again.
 func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec) error {
-	if !*s.Running {
+	_, ignored := c.Ignored["running"]
+	if !ignored && !*s.Running {
 		return nil
 	}
-	_, err := s.systemctl(c, s.TriggerAction, s.Name)
+	props, err := show(c, s)
+	if err != nil || ignored && !unitUp(props) {
+		return err
+	}
+	verb := s.TriggerAction
+	if !unitActive(props) {
+		// systemd reloads only an active unit: for one that is starting, a
+		// reload just waits for the start.
+		verb = "restart"
+	}
+	_, err = s.systemctl(c, verb, s.Name)
 	return err
 }
 

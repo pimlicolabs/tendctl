@@ -236,6 +236,34 @@ func TestSupervisorProgramLoadedAnew(t *testing.T) {
 	}
 }
 
+// A process keeps its state over a reload; a new one follows the others.
+func TestSupervisorProgramWasUp(t *testing.T) {
+	for _, k := range []struct {
+		procs groupStatus
+		proc  string
+		keep  bool // the program is to run
+		want  bool
+	}{
+		{procs("web", "RUNNING"), "web", true, true},
+		{procs("web", "BACKOFF"), "web", true, true},
+		{procs("web", "EXITED"), "web", true, true}, // about to restart, or done
+		{procs("web", "EXITED"), "web", false, false},
+		{procs("web", "RUNNING"), "web", false, true},
+		{procs("web", "STOPPED"), "web", true, false},
+		{procs("web", "FATAL"), "web", true, true}, // crashed: nobody stopped it
+		{procs("web", "FATAL"), "web", false, false},
+		{procs("web_0", "STOPPED", "web_1", "RUNNING"), "web_0", true, false},
+		{procs("web_0", "STOPPED", "web_1", "RUNNING"), "web_2", true, true},
+		{procs("web_0", "STOPPED"), "web_1", true, false},
+		{procs(), "web", true, true}, // as the config says
+		{procs(), "web", false, false},
+	} {
+		if got := wasUp(k.procs.Procs, k.proc, k.keep); got != k.want {
+			t.Errorf("%s of %v, to run %v: %v, want %v", k.proc, k.procs.Procs, k.keep, got, k.want)
+		}
+	}
+}
+
 // What tend starts in a run is marked for that run alone, process by
 // process; asking does not mark.
 func TestSupervisorProgramStartedInRun(t *testing.T) {

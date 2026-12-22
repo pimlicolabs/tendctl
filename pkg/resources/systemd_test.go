@@ -92,7 +92,7 @@ func TestDaemonReload(t *testing.T) {
 func TestSystemdServiceDelete(t *testing.T) {
 	needXattr(t, t.TempDir(), "x")
 	const gone = "stop x.service, disable x.service, daemon-reload, reset-failed x.service"
-	const props = "show x.service -p LoadState,UnitFileState,ActiveState"
+	const props = "show x.service -p LoadState,UnitFileState,ActiveState,Type"
 	for _, k := range []struct {
 		name           string
 		s              SystemdServiceSpec

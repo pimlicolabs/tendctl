@@ -458,15 +458,21 @@ systemd_service "timer" {
 	})
 }
 
+// lingering makes a user whose service manager runs without a login.
+func (h *host) lingering(name string) {
+	h.t.Helper()
+	h.user(name)
+	h.fixture(`loginctl enable-linger `+name+`
+uid=$(id -u `+name+`)
+for i in $(seq 30); do test -S /run/user/$uid/systemd/private && break; sleep 1; done`,
+		"loginctl disable-linger "+name+"; loginctl terminate-user "+name+" 2>/dev/null; sleep 1")
+}
+
 // A unit in a user's service manager: the user lingers, so their manager runs
 // without a login.
 func TestUserService(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		h.user("tend-linger")
-		h.fixture(`loginctl enable-linger tend-linger
-uid=$(id -u tend-linger)
-for i in $(seq 30); do test -S /run/user/$uid/systemd/private && break; sleep 1; done`,
-			"loginctl disable-linger tend-linger; loginctl terminate-user tend-linger 2>/dev/null; sleep 1")
+		h.lingering("tend-linger")
 		h.as("tend-linger", `mkdir -p ~/.config/systemd/user && printf "[Service]\nExecStart=/usr/bin/sleep infinity\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/tend-user.service`)
 		userctl := func() string {
 			return h.as("tend-linger", "export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user daemon-reload; systemctl --user is-enabled tend-user; systemctl --user is-active tend-user || true")
@@ -488,6 +494,395 @@ systemd_service "mine" {
 		h.apply(h.graph(""))
 		if got := userctl(); got != "enabled\nactive\n" {
 			t.Fatalf("after removal: %q", got)
+		}
+	})
+}
+
+// ignoredService is a file at /etc/tend-ignored.conf and a systemd_service
+// tend-ignored it triggers, whose lifecycle ignores attrs, with a unit file
+// that sleeps for the given time. extra holds more attributes.
+func ignoredService(h *host, attrs, conf, sleep, extra string) *graph.Graph {
+	return h.graph(`
+file "conf" {
+  path    = "/etc/tend-ignored.conf"
+  content = "` + conf + `"
+}
+
+systemd_service "s" {
+  name      = "tend-ignored"
+  unit_file = <<-EOT
+    [Service]
+    ExecStart=/usr/bin/sleep ` + sleep + `
+    ExecReload=/usr/bin/touch /run/tend-ignored-reloaded
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+  triggers  = [file.conf]
+  ` + extra + `
+  lifecycle {
+    ignore_changes = [` + attrs + `]
+  }
+}`)
+}
+
+// serviceState is whether the service starts at boot, whether it runs, and
+// what its process sleeps for.
+func serviceState(h *host, name string) string {
+	h.t.Helper()
+	out := h.sh("systemctl is-enabled " + name + " || true; systemctl is-active " + name + " || true")
+	return strings.Join(append(strings.Fields(out), sleeping(h, name)), " ")
+}
+
+// With running and enabled ignored, a service that someone stopped or started
+// stays so whatever else changes; one that runs is restarted for a change.
+func TestSystemdServiceIgnoredState(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f /run/tend-ignored-reloaded")
+		both := `"running", "enabled"`
+		step := func(g *graph.Graph, changes, state string) {
+			t.Helper()
+			if got := summary(h.apply(g)); got != changes {
+				t.Fatalf("got %q, want %q", got, changes)
+			}
+			if got := strings.TrimSpace(serviceState(h, "tend-ignored")); got != state {
+				t.Fatalf("after %s: %q, want %q", changes, got, state)
+			}
+		}
+		const trigger = "file.conf:update systemd_service.s:trigger"
+		const update = "systemd_service.s:update"
+		pid := func() string { return h.sh("systemctl show -p MainPID --value tend-ignored") }
+
+		step(ignoredService(h, both, "1", "10001", ""), "file.conf:create systemd_service.s:create", "enabled active 10001")
+
+		// Stopped and disabled by hand.
+		h.sh("systemctl disable --now tend-ignored 2>/dev/null")
+		step(ignoredService(h, both, "1", "10001", ""), "", "disabled inactive")
+		step(ignoredService(h, both, "2", "10001", ""), trigger, "disabled inactive")
+		step(ignoredService(h, both, "2", "10002", ""), update, "disabled inactive")
+		step(ignoredService(h, both, "3", "10003", ""), "file.conf:update "+update, "disabled inactive")
+		reload := `trigger_action = "reload"`
+		step(ignoredService(h, both, "4", "10003", reload), trigger, "disabled inactive")
+		if h.exists("/run/tend-ignored-reloaded") {
+			t.Fatal("reloaded a stopped service")
+		}
+
+		// Started again: it runs from the new file, and changes restart or
+		// reload it. It stays disabled.
+		h.sh("systemctl start tend-ignored")
+		old := pid()
+		step(ignoredService(h, both, "5", "10003", reload), trigger, "disabled active 10003")
+		if pid() != old || !h.exists("/run/tend-ignored-reloaded") {
+			t.Fatal("not reloaded")
+		}
+		step(ignoredService(h, both, "6", "10003", ""), trigger, "disabled active 10003")
+		if pid() == old {
+			t.Fatal("not restarted")
+		}
+		step(ignoredService(h, both, "6", "10004", ""), update, "disabled active 10004")
+
+		// The config changes one attribute, and the other stays.
+		h.sh("systemctl stop tend-ignored")
+		step(ignoredService(h, both, "6", "10004", "enabled = false"), "", "disabled inactive")
+		step(ignoredService(h, both, "6", "10004", "enabled = true"), update, "enabled inactive")
+		h.sh("systemctl disable tend-ignored 2>/dev/null; systemctl start tend-ignored")
+		step(ignoredService(h, both, "6", "10004", "running = false"), update, "disabled inactive")
+
+		// running = false, and started by hand.
+		h.sh("systemctl start tend-ignored")
+		step(ignoredService(h, both, "6", "10005", "running = false"), update, "disabled active 10005")
+		old = pid()
+		step(ignoredService(h, both, "7", "10005", "running = false"), trigger, "disabled active 10005")
+		if pid() == old {
+			t.Fatal("not restarted")
+		}
+
+		// Without ignore_changes, the config's state holds again.
+		step(ignoredService(h, "", "7", "10005", ""), update, "enabled active 10005")
+	})
+}
+
+// A new unit file that fails leaves the ignored state as it was too.
+func TestSystemdServiceIgnoredFailedStart(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		both := `"running", "enabled"`
+		h.apply(ignoredService(h, both, "1", "10001", ""))
+		h.sh("systemctl disable tend-ignored 2>/dev/null")
+		// sleep fails at once; Type=oneshot makes the start fail with it.
+		if err := mountApplyErr(h, ignoredService(h, both, "1", "nonsense\nType=oneshot", "")); err == nil {
+			t.Fatal("applied")
+		}
+		if got := serviceState(h, "tend-ignored"); got != "disabled active 10001" {
+			t.Fatalf("state: %q", got)
+		}
+
+		// A stopped one, whose new file cannot be enabled.
+		h.sh("systemctl stop tend-ignored")
+		h.apply(ignoredService(h, `"running"`, "1", "10001", "enabled = false"))
+		if err := mountApplyErr(h, ignoredService(h, `"running"`, "1", "10002\n[Install]\nWantedBy=a/b.target\n[Service]", "")); err == nil {
+			t.Fatal("applied")
+		}
+		if got := strings.TrimSpace(serviceState(h, "tend-ignored") + h.sh("grep -c 10001 /etc/systemd/system/tend-ignored.service")); got != "disabled inactive 1" {
+			t.Fatalf("state: %q", got)
+		}
+	})
+}
+
+// A socket starts its service when someone connects. With running ignored,
+// tend leaves that to the socket, whatever else changes.
+func TestSystemdServiceSocketActivated(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		cfg := func(sleep, conf string) *graph.Graph {
+			return h.graph(`
+file "conf" {
+  path    = "/etc/tend-socket.conf"
+  content = "` + conf + `"
+}
+
+systemd_service "s" {
+  name       = "tend-activated"
+  enabled    = false
+  running    = false
+  unit_file  = <<-EOT
+    [Service]
+    ExecStart=/usr/bin/sleep ` + sleep + `
+  EOT
+  triggers   = [file.conf]
+  lifecycle {
+    ignore_changes = ["running"]
+  }
+}
+
+systemd_service "socket" {
+  name       = "tend-activated.socket"
+  unit_file  = <<-EOT
+    [Socket]
+    ListenStream=127.0.0.1:18099
+    [Install]
+    WantedBy=sockets.target
+  EOT
+  depends_on = [systemd_service.s]
+}`)
+		}
+		state := func(want string) {
+			t.Helper()
+			if got := h.sh("systemctl is-active tend-activated.socket"); got != "active\n" {
+				t.Fatalf("socket: %q", got)
+			}
+			if got := sleeping(h, "tend-activated"); got != want {
+				t.Fatalf("sleeps for %q, want %q", got, want)
+			}
+		}
+		connect := func() {
+			t.Helper()
+			h.sh("bash -c ': < /dev/tcp/127.0.0.1/18099'")
+			for i := 0; sleeping(h, "tend-activated") == ""; i++ {
+				if i == 50 {
+					t.Fatal("the socket did not start the service")
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+		h.apply(cfg("10001", "1"))
+		state("")
+		h.apply(cfg("10002", "1"))
+		h.apply(cfg("10002", "2"))
+		state("")
+		connect()
+		state("10002")
+		if p := h.plan(cfg("10002", "2")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan: %+v", p)
+		}
+		h.apply(cfg("10003", "2"))
+		state("10003")
+		h.apply(cfg("10003", "3"))
+		state("10003")
+	})
+}
+
+// The same in a user's service manager, for a unit whose file is not tend's.
+func TestUserServiceIgnoredState(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.lingering("tend-linger")
+		h.as("tend-linger", `mkdir -p ~/.config/systemd/user && printf "[Service]\nExecStart=/usr/bin/sleep infinity\nExecReload=/usr/bin/true\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/tend-user.service`)
+		userctl := func(cmd string) string {
+			t.Helper()
+			return h.as("tend-linger", "export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user "+cmd)
+		}
+		userctl("daemon-reload")
+		cfg := func(conf, extra string) *graph.Graph {
+			return h.graph(`
+file "conf" {
+  path    = "/etc/tend-user.conf"
+  content = "` + conf + `"
+}
+
+systemd_service "mine" {
+  name     = "tend-user"
+  user     = "tend-linger"
+  triggers = [file.conf]
+  ` + extra + `
+  lifecycle {
+    ignore_changes = ["running"]
+  }
+}`)
+		}
+		state := func(want string) {
+			t.Helper()
+			if got := userctl("is-enabled tend-user || true") + userctl("is-active tend-user || true"); got != want {
+				t.Fatalf("state: %q, want %q", got, want)
+			}
+		}
+		h.apply(cfg("1", ""))
+		state("enabled\nactive\n")
+
+		userctl("stop tend-user")
+		h.apply(cfg("2", ""))
+		state("enabled\ninactive\n")
+		h.apply(cfg("3", `trigger_action = "reload"`))
+		state("enabled\ninactive\n")
+		h.apply(cfg("3", "enabled = false"))
+		state("disabled\ninactive\n")
+		h.apply(cfg("3", ""))
+		state("enabled\ninactive\n")
+
+		userctl("start tend-user")
+		pid := userctl("show -p MainPID tend-user")
+		h.apply(cfg("4", ""))
+		state("enabled\nactive\n")
+		if userctl("show -p MainPID tend-user") == pid {
+			t.Fatal("not restarted")
+		}
+	})
+}
+
+// An earlier resource of the same apply stops the service, such as for a
+// migration, and triggers it: it runs again after, with either action.
+func TestSystemdServiceStoppedInTheSameApply(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		cfg := func(version, extra string) *graph.Graph {
+			return h.graph(`
+exec "migrate" {
+  command = "systemctl stop tend-migrated; touch /run/tend-migrated-` + version + `"
+  creates = "/run/tend-migrated-` + version + `"
+  undo    = "rm -f /run/tend-migrated-` + version + `"
+}
+
+systemd_service "s" {
+  name      = "tend-migrated"
+  unit_file = <<-EOT
+    [Service]
+    ExecStart=/usr/bin/sleep 10001
+    ExecReload=/usr/bin/true
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+  triggers  = [exec.migrate]
+  ` + extra + `
+}`)
+		}
+		h.apply(cfg("1", ""))
+		for _, k := range []struct{ version, extra, want string }{
+			{"2", "", "enabled active 10001"},
+			{"3", `trigger_action = "reload"`, "enabled active 10001"},
+			{"4", "lifecycle {\nignore_changes = [\"enabled\"]\n}", "enabled active 10001"},
+			{"5", "lifecycle {\nignore_changes = [\"running\"]\n}", "enabled inactive"},
+		} {
+			if got := summary(h.apply(cfg(k.version, k.extra))); got != "exec.migrate:replace systemd_service.s:trigger" {
+				t.Fatalf("%s: got %q", k.version, got)
+			}
+			if got := strings.TrimSpace(serviceState(h, "tend-migrated")); got != k.want {
+				t.Fatalf("%s: %q, want %q", k.version, got, k.want)
+			}
+		}
+	})
+}
+
+// A service that is still starting when something changes may have read the
+// old configuration: it is restarted, also with running ignored.
+func TestSystemdServiceChangedWhileStarting(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		// ExecStartPost keeps the unit activating while its process runs.
+		starting := "\nExecStartPost=/usr/bin/sleep 5"
+		step := func(g *graph.Graph, changes, sleep string) {
+			t.Helper()
+			h.sh("systemctl stop tend-ignored; systemctl start --no-block tend-ignored")
+			pid := "0"
+			for i := 0; pid == "0" && i < 50; i++ {
+				time.Sleep(50 * time.Millisecond)
+				pid = strings.TrimSpace(h.sh("systemctl show -p MainPID --value tend-ignored"))
+			}
+			if got := h.sh("systemctl is-active tend-ignored || true"); got != "activating\n" {
+				t.Fatalf("before %s: %q", changes, got)
+			}
+			if got := summary(h.apply(g)); got != changes {
+				t.Fatalf("got %q, want %q", got, changes)
+			}
+			if got := strings.TrimSpace(h.sh("systemctl show -p MainPID --value tend-ignored")); got == pid {
+				t.Fatalf("after %s: not restarted", changes)
+			}
+			if got := serviceState(h, "tend-ignored"); got != "enabled active "+sleep {
+				t.Fatalf("after %s: %q", changes, got)
+			}
+		}
+		const trigger = "file.conf:update systemd_service.s:trigger"
+		h.apply(ignoredService(h, `"running"`, "1", "10001"+starting, ""))
+		step(ignoredService(h, `"running"`, "2", "10001"+starting, ""), trigger, "10001")
+		step(ignoredService(h, `"running"`, "3", "10001"+starting, `trigger_action = "reload"`), trigger, "10001")
+		step(ignoredService(h, `"running"`, "3", "10002"+starting, ""), "systemd_service.s:update", "10002")
+		step(ignoredService(h, "", "3", "10003"+starting, ""), "systemd_service.s:update", "10003")
+	})
+}
+
+// A oneshot unit is activating while it does its work, such as a backup that
+// a timer started: a change does not interrupt it, and the next run has it.
+func TestSystemdServiceOneshotAtWork(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		for _, attrs := range []string{"", `"running"`} {
+			h.apply(ignoredService(h, attrs, "1", "10001\nType=oneshot", "enabled = false\nrunning = false"))
+			h.sh("systemctl start --no-block tend-ignored")
+			for i := 0; sleeping(h, "tend-ignored") == "" && i < 50; i++ {
+				time.Sleep(50 * time.Millisecond)
+			}
+			h.apply(ignoredService(h, attrs, "2", "10002\nType=oneshot", "enabled = false\nrunning = false"))
+			h.apply(ignoredService(h, attrs, "3", "10002\nType=oneshot", "enabled = false\nrunning = false"))
+			if got := serviceState(h, "tend-ignored"); got != "disabled activating 10001" {
+				t.Fatalf("ignoring %s: %q", attrs, got)
+			}
+			h.sh("systemctl stop tend-ignored")
+		}
+	})
+}
+
+// With running ignored, a service that a bad unit file keeps crashing gets
+// the corrected one while systemd still restarts it. One systemd gave up on
+// counts as stopped: a stop can leave a service failed too.
+func TestSystemdServiceIgnoredCrash(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		crash := "10001\nExecStart=\nExecStart=/bin/sh -c 'sleep 1; exit 1'"
+		becomes := func(want string) {
+			t.Helper()
+			got := ""
+			for range 50 {
+				if got = h.sh("systemctl show -p ActiveState,SubState --value tend-ignored | xargs"); got == want+"\n" {
+					return
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			t.Fatalf("state: %q, want %q", got, want)
+		}
+		h.apply(ignoredService(h, `"running"`, "1", "10001", ""))
+		h.apply(ignoredService(h, `"running"`, "1", crash+"\nRestart=always\nRestartSec=60", ""))
+		becomes("activating auto-restart")
+		h.apply(ignoredService(h, `"running"`, "1", "10002\nRestartSec=60", ""))
+		if got := serviceState(h, "tend-ignored"); got != "enabled active 10002" {
+			t.Fatalf("state: %q", got)
+		}
+
+		h.apply(ignoredService(h, `"running"`, "1", crash, ""))
+		becomes("failed failed")
+		h.apply(ignoredService(h, `"running"`, "1", "10003", ""))
+		if got := strings.TrimSpace(serviceState(h, "tend-ignored")); got != "enabled failed" {
+			t.Fatalf("state: %q", got)
 		}
 	})
 }
