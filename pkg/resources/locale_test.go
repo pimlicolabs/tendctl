@@ -267,8 +267,13 @@ func TestArchiveNames(t *testing.T) {
 
 // The alias of a name without a codeset comes from the compiled locale's
 // charmap, so removal needs no line of it. A locale locale -a does not list
-// has nothing to delete.
+// has nothing to delete. locale.alias's names for the locale go too, as
+// written there; those of others, and without the file, none.
 func TestLocaleArchiveNames(t *testing.T) {
+	old := localeAliases
+	t.Cleanup(func() { localeAliases = old })
+	localeAliases = filepath.Join(t.TempDir(), "locale.alias")
+	writeTestFile(t, localeAliases, "# comment\n\nportuguese\tpt_PT.ISO-8859-1\nbrazilian   pt_BR.ISO-8859-1\npt_XX.ISO-8859-1 pt_BR.ISO-8859-1\n#x pt_BR.ISO-8859-1\n")
 	bin := t.TempDir()
 	onPath(t, bin)
 	args := fakeTool(t, bin, "locale", `case "$1" in
@@ -282,7 +287,7 @@ esac
 		want  []string
 		calls []string
 	}{
-		{"pt_BR", []string{"pt_BR", "pt_BR.iso88591"}, []string{"-a", "charmap"}},
+		{"pt_BR", []string{"pt_BR", "pt_BR.iso88591", "brazilian", "pt_XX.ISO-8859-1"}, []string{"-a", "charmap"}},
 		{"eo", []string{"eo", "eo.utf8"}, []string{"-a", "charmap"}},
 		{"de_DE@euro", []string{"de_DE@euro", "de_DE.iso885915@euro"}, []string{"-a", "charmap"}},
 		{"de_CH.utf8", []string{"de_CH.utf8"}, []string{"-a"}},
@@ -296,6 +301,10 @@ esac
 			t.Errorf("%s: locale %q, want %q", tc.id, calls, tc.calls)
 		}
 		os.Remove(args)
+	}
+	os.Remove(localeAliases)
+	if got, err := localeArchiveNames(c, "pt_BR"); err != nil || !slices.Equal(got, []string{"pt_BR", "pt_BR.iso88591"}) {
+		t.Errorf("without locale.alias: %q %v", got, err)
 	}
 }
 
@@ -439,6 +448,29 @@ func TestSystemLocaleStopsLocaled(t *testing.T) {
 	write("POSIX")
 	if got := runs(); got != nil {
 		t.Fatalf("without systemd: systemctl %q", got)
+	}
+}
+
+// A localed that does not stop fails nothing: the file is written, and
+// localed exits by itself.
+func TestSystemLocaleLocaledRefusesToStop(t *testing.T) {
+	bin := t.TempDir()
+	onPath(t, bin)
+	fakeTool(t, bin, "systemctl", `case "$1" in stop) exit 1;; esac
+`)
+	bootedAt(t, bin)
+	path := filepath.Join(t.TempDir(), "locale.conf")
+	writeTestFile(t, path, "LANG=POSIX\n")
+	var logs []string
+	c := &resource.Ctx{Context: context.Background(), Log: func(msg string) { logs = append(logs, msg) }}
+	if err := writeLang(c, path, "C"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "LANG=C\n" {
+		t.Errorf("file %q", b)
+	}
+	if len(logs) != 1 || !strings.HasPrefix(logs[0], "localectl shows the old LANG until systemd-localed exits") {
+		t.Errorf("logs %q", logs)
 	}
 }
 

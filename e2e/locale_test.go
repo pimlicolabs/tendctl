@@ -198,6 +198,28 @@ locale "de" { name = "de_CH.UTF-8" }`)
 	})
 }
 
+// locale-gen stores a locale under its names in locale.alias too, where the
+// host has that file: de_DE also as deutsch and german. Removal deletes them
+// all, and the archive is as before.
+func TestLocaleAliases(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		localeSetup(h)
+		if localeOn(h, "de_DE") || localeOn(h, "deutsch") {
+			t.Skip("de_DE is compiled already")
+		}
+		archive := func() string { return h.sh("localedef --list-archive 2>/dev/null || true") }
+		before := archive()
+		if got := summary(h.apply(h.graph(`locale "de" { name = "de_DE" }`))); got != "locale.de:create" {
+			t.Fatalf("got %s", got)
+		}
+		t.Logf("in the archive: %q", archive())
+		h.apply(h.graph(""))
+		if got := archive(); got != before {
+			t.Fatalf("the archive holds %q, before %q", got, before)
+		}
+	})
+}
+
 // A locale compiled outside the archive is not tend's to find and delete:
 // the removal says so, and can forget it.
 func TestLocaleOutsideTheArchive(t *testing.T) {
@@ -540,6 +562,7 @@ system_locale "b" { lang = "C.UTF-8" }`))
 		}
 
 		localeSetup(h, "de")
+		had := localeOn(h, "de_CH.utf8")
 		f := localeLangFile(h)
 		booted := h.root("test -d /run/systemd/system").Run() == nil
 		localeKeepLang(h)
@@ -604,6 +627,25 @@ system_locale "l" {
 		// Removal leaves LANG, and needs no decision.
 		h.apply(h.graph(`locale "l" { name = "de_CH.UTF-8" }`))
 		check("de_CH.UTF-8")
+		if had || h.family != "debian" {
+			return
+		}
+
+		// LANG names the locale, so removing that leaves it as it is.
+		h.apply(h.graph(""))
+		check("de_CH.UTF-8")
+		if !localeOn(h, "de_CH.utf8") || !localeEnabled(h, "de_CH.UTF-8 UTF-8") {
+			t.Fatal("the removal deleted the host's default locale")
+		}
+		// Removed as the config moves LANG to another, it goes.
+		if got := summary(h.apply(cfg("de_CH.UTF-8"))); !strings.Contains(got, "locale.l:create(adopt)") {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(`system_locale "l" { lang = "C.UTF-8" }` + removed("locale.l", "delete")))
+		check("C.UTF-8")
+		if localeInArchive(h, "de_CH.utf8") || localeEnabled(h, "de_CH.UTF-8 UTF-8") {
+			t.Fatal("de_CH.UTF-8 is left")
+		}
 	})
 }
 
@@ -619,8 +661,9 @@ func localeOtherLangs(orig string) [2]string {
 	return langs
 }
 
-// systemd-localed masked, as some hardening does: an apply works whether localed was stopped when it was masked or still runs.
-// (try-restart of a masked unit fails before systemd 255.)
+// systemd-localed masked, as some hardening does: an apply works whether
+// localed was stopped when it was masked or still runs. (try-restart of a
+// masked unit fails before systemd 255.)
 func TestSystemLocaleMaskedLocaled(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		f := localeLangFile(h)

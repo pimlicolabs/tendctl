@@ -316,8 +316,10 @@ func (sysctlImpl) Desired(c *resource.Ctx, s *SysctlSpec) (sysctlObserved, error
 	return sysctlObserved{Value: s.shown(s.Value), DropIn: s.shown(s.dropIn())}, nil
 }
 
+// Create writes the drop-in also where a file there reads the same: that one
+// can be a link, or a secret key's that everyone can read.
 func (i sysctlImpl) Create(c *resource.Ctx, s *SysctlSpec, existing *sysctlObserved) (struct{}, error) {
-	return struct{}{}, i.Update(c, s, *existing, struct{}{})
+	return struct{}{}, i.Update(c, s, sysctlObserved{Value: existing.Value}, struct{}{})
 }
 
 // Update sets the live value first, so a value the kernel rejects is never

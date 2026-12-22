@@ -503,8 +503,9 @@ func TestSysctlSecret(t *testing.T) {
 	}
 }
 
-// A secret key's drop-in is readable by root alone, and state holds neither
-// the host's key nor a copy of it.
+// A secret key's drop-in is readable by root alone, also where one that
+// reads the same was not, and state holds neither the host's key nor a copy
+// of it.
 func TestSysctlSecretDropIn(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("the drop-in is root's")
@@ -513,6 +514,7 @@ func TestSysctlSecretDropIn(t *testing.T) {
 	_, proc := sysctlAt(t)
 	sysctlFiles(t, proc, map[string]string{"net/ipv4/tcp_fastopen_key": hostKey + "\n"})
 	s := sysctlSpec(t, "net.ipv4.tcp_fastopen_key", configKey)
+	sysctlFiles(t, "/", map[string]string{s.dropInPath(): s.dropIn()})
 	d, _, err := Sysctl.Create(&resource.Ctx{}, s)
 	if err != nil || string(d) != "{}" {
 		t.Fatalf("%s, %v", d, err)

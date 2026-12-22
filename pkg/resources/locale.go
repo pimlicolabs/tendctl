@@ -24,6 +24,12 @@ const (
 	localeSupportedD = "/var/lib/locales/supported.d"
 )
 
+// localeAliases lists other names of locales, "<alias> <locale>" a line.
+// locale-gen hands it to localedef, which stores a locale under its aliases
+// too: de_DE also as deutsch and german. Ubuntu 26.04 no longer has it. Unit
+// tests point it elsewhere.
+var localeAliases = "/usr/share/locale/locale.alias"
+
 // localeSupported are glibc's lists of the locales it can compile, as
 // "<locale> <charset>" lines: the distribution's, then the administrator's.
 var localeSupported = []string{"/usr/share/i18n/SUPPORTED", "/usr/local/share/i18n/SUPPORTED"}
@@ -60,7 +66,7 @@ type localeImpl struct{}
 
 // Locale manages a compiled locale.
 var Locale = resource.Define[LocaleSpec, localeObserved, struct{}]("locale",
-	"A compiled locale programs can use, such as \"de_DE.UTF-8\". On the Debian family it is enabled in /etc/locale.gen, so locale-gen keeps it when the locales package (install it first) is upgraded, and compiled with locale-gen. On the RHEL family tend installs its language's langpack, glibc-langpack-<language>. Make it the default with system_locale. Removing it disables and deletes the locale, unless an Ubuntu language pack needs it. On the RHEL family removing it leaves the langpack, which every locale of its language shares: to remove that, manage it with a dnf_package.",
+	"A compiled locale programs can use, such as \"de_DE.UTF-8\". On the Debian family it is enabled in /etc/locale.gen, so locale-gen keeps it when the locales package (install it first) is upgraded, and compiled with locale-gen. On the RHEL family tend installs its language's langpack, glibc-langpack-<language>. Make it the default with system_locale. Removing it disables and deletes the locale, unless it is the host's default (LANG) or an Ubuntu language pack needs it. On the RHEL family removing it leaves the langpack, which every locale of its language shares: to remove that, manage it with a dnf_package.",
 	false, localeImpl{})
 
 // Setting: on the RHEL family there is nothing to delete, since the langpack
@@ -164,14 +170,24 @@ func makeLocale(c *resource.Ctx, s *LocaleSpec, current localeObserved) error {
 }
 
 // Delete disables the locale in /etc/locale.gen and deletes it from the
-// locale archive. One that another list still names stays: locale-gen would
-// compile it again.
+// locale archive. The host's default locale stays as it is: a system_locale
+// removed with it leaves LANG, which would name a locale that is gone. One
+// that another list still names stays compiled: locale-gen would compile it
+// again.
 func (localeImpl) Delete(c *resource.Ctx, s *LocaleSpec, _ struct{}) error {
 	o, err := facts.ReadOS()
 	if err != nil || o.Family != "debian" {
 		return err
 	}
 	id := normalizeLocale(s.Name)
+	lang, err := hostLang(c)
+	if err != nil {
+		return err
+	}
+	if normalizeLocale(lang) == id {
+		c.Logf("%s stays: it is the host's default locale", s.Name)
+		return nil
+	}
 	if err := disableLocaleGen(id); err != nil {
 		return err
 	}
@@ -196,6 +212,20 @@ func (localeImpl) Delete(c *resource.Ctx, s *LocaleSpec, _ struct{}) error {
 		return err
 	}
 	return fmt.Errorf("%s is compiled outside the locale archive, as with localedef --no-archive: delete its directory in /usr/lib/locale, or set on_remove = \"forget\"", s.Name)
+}
+
+// hostLang is the host's default locale once this run is over: the one a
+// system_locale in the config sets, else LANG as it is.
+func hostLang(c *resource.Ctx) (string, error) {
+	if s, ok := c.Declared["system_locale system_locale"].(*SystemLocaleSpec); ok {
+		return s.Lang, nil
+	}
+	path, err := langPath()
+	if err != nil {
+		return "", err
+	}
+	content, _, err := readText(path)
+	return langOf(content), err
 }
 
 // localesInstalled reports whether the locales package is installed:
@@ -409,7 +439,7 @@ func localeLanguage(name string) string {
 }
 
 // localeArchiveNames are the names localedef stored the locale id under,
-// while locale -a lists it (archiveNames). The charset is the compiled
+// while locale -a lists it (archiveNames), and their aliases. The charset is the compiled
 // locale's own, glibc's charmap, which localedef named the alias after:
 // /etc/locale.gen may have lost the line.
 func localeArchiveNames(c *resource.Ctx, id string) ([]string, error) {
@@ -425,7 +455,25 @@ func localeArchiveNames(c *resource.Ctx, id string) ([]string, error) {
 		}
 		charset = strings.TrimSpace(out)
 	}
-	return archiveNames(id, charset), nil
+	names := archiveNames(id, charset)
+	content, _, err := readText(localeAliases)
+	if err != nil {
+		return nil, err
+	}
+	return append(names, aliasesOf(content, names)...), nil
+}
+
+// aliasesOf are the aliases that content, in locale.alias's format, gives
+// the locales names, as written there: localedef does not normalize them.
+func aliasesOf(content []byte, names []string) []string {
+	var aliases []string
+	for line := range strings.Lines(string(content)) {
+		f := strings.Fields(line)
+		if len(f) == 2 && !strings.HasPrefix(f[0], "#") && slices.Contains(names, normalizeLocale(f[1])) {
+			aliases = append(aliases, f[0])
+		}
+	}
+	return aliases
 }
 
 // archiveNames are the names localedef stored the locale id under: the id,
@@ -658,7 +706,8 @@ func checkLang(c *resource.Ctx, lang string) error {
 // missing. A symlink is followed. Where systemd runs, it also tells PID 1,
 // which passes LANG to the services it starts next, and stops
 // systemd-localed, which caches the file. PID 1 comes first: should that
-// fail, the file still differs, so the next apply tries again.
+// fail, the file still differs, so the next apply tries again. A localed
+// that does not stop is logged, as in stopTimedated: the file is written.
 func writeLang(c *resource.Ctx, path, lang string) error {
 	booted := systemdBooted()
 	if booted {
@@ -672,7 +721,9 @@ func writeLang(c *resource.Ctx, path, lang string) error {
 		return err
 	}
 	if booted {
-		return stopRunning(c, "systemd-localed.service")
+		if err := stopRunning(c, "systemd-localed.service"); err != nil {
+			c.Logf("localectl shows the old LANG until systemd-localed exits, 30 s after its last request: %v", err)
+		}
 	}
 	return nil
 }
