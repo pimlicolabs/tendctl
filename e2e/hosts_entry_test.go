@@ -247,14 +247,13 @@ func TestHostsEntry(t *testing.T) {
 	})
 }
 
-func TestHostsEntryAdoptedIsRestored(t *testing.T) {
+func TestHostsEntryAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		heAppend(h, "10.0.0.10\tDB.tend.test # legacy\n10.0.0.11 db.tend.test\n10.0.0.12 x.tend.test db.tend.test\nfd00::10 db.tend.test\n")
 		label := ""
 		if h.selinux() {
 			label = h.sh("stat -c %C " + heHosts)
 		}
-		before := heSum(h, heHosts)
 
 		g := h.graph(heEntry("db", "10.0.0.20", "db.tend.test"))
 		if got := summary(h.apply(g)); got != "hosts_entry.db:create(adopt)" {
@@ -262,7 +261,8 @@ func TestHostsEntryAdoptedIsRestored(t *testing.T) {
 		}
 		// The first line is replaced in place, the second deleted, the third
 		// loses the name; the IPv6 line is another entry's.
-		if got := heTail(h, heHosts, 3); !slices.Equal(got, []string{"10.0.0.20 db.tend.test", "10.0.0.12 x.tend.test", "fd00::10 db.tend.test"}) {
+		adopted := []string{"10.0.0.20 db.tend.test", "10.0.0.12 x.tend.test", "fd00::10 db.tend.test"}
+		if got := heTail(h, heHosts, 3); !slices.Equal(got, adopted) {
 			t.Fatalf("last lines %q", got)
 		}
 		if got := heAddresses(h, "ahostsv4", "db.tend.test"); !slices.Equal(got, []string{"10.0.0.20"}) {
@@ -274,11 +274,21 @@ func TestHostsEntryAdoptedIsRestored(t *testing.T) {
 			}
 		}
 
-		if got := summary(h.apply(h.graph(""))); got != "hosts_entry.db:delete" {
+		// Removal needs a decision: forget leaves the line, delete deletes it
+		// and no other.
+		h.undecided(h.graph(""), "hosts_entry.db")
+		h.apply(h.graph(removed("hosts_entry.db", "forget")))
+		if got := heTail(h, heHosts, 3); !slices.Equal(got, adopted) {
+			t.Fatalf("forgotten: last lines %q", got)
+		}
+		if got := summary(h.apply(g)); got != "hosts_entry.db:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		if got := heSum(h, heHosts); got != before {
-			t.Fatalf("not restored:\n%s", h.sh("cat "+heHosts))
+		if got := summary(h.apply(h.graph(removed("hosts_entry.db", "delete")))); got != "hosts_entry.db:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := heLines(h, heHosts); !slices.Equal(got, []string{"10.0.0.12 x.tend.test", "fd00::10 db.tend.test"}) {
+			t.Fatalf("deleted: lines %q", got)
 		}
 	})
 }
@@ -287,7 +297,6 @@ func TestHostsEntryOwnName(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		// As cloud-init writes the host's own name, without a domain.
 		heAppend(h, "127.0.1.1 self.tend.test self.tend.test\n")
-		before := heSum(h, heHosts)
 
 		g := h.graph(heEntry("self", "127.0.1.1", "fqdn.self.tend.test", "self.tend.test"))
 		if got := summary(h.apply(g)); got != "hosts_entry.self:create(adopt)" {
@@ -300,9 +309,9 @@ func TestHostsEntryOwnName(t *testing.T) {
 			t.Fatalf("getent hosts self.tend.test: %q", got)
 		}
 
-		h.apply(h.graph(""))
-		if got := heSum(h, heHosts); got != before {
-			t.Fatalf("not restored:\n%s", h.sh("cat "+heHosts))
+		h.apply(h.graph(removed("hosts_entry.self", "delete")))
+		if got := heLines(h, heHosts); got != nil {
+			t.Fatalf("lines %q", got)
 		}
 	})
 }
@@ -356,85 +365,27 @@ hosts_entry "blocked" {
 	})
 }
 
-// Two entries split one line: a takes its name off it, then b takes what
-// is left in place. Removed together, they give the line back. Removed
-// while b stays, a puts back its own name but not b's, which b keeps on its
-// own line: b's name answers b's address alone, and b stays converged.
-func TestHostsEntrySplitLineRemovedInTurn(t *testing.T) {
+// Two entries split one line: a takes its name off it, then b takes what is
+// left in place. a removed while b stays takes its own line alone: b's name
+// keeps b's address, and b stays converged (h.apply checks that).
+func TestHostsEntrySplitLine(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		heAppend(h, "10.0.0.5 sa.tend.test sb.tend.test\n")
-		before := heSum(h, heHosts)
 		a := heEntry("a", "10.0.0.1", "sa.tend.test")
 		b := heEntry("b", "10.0.0.2", "sb.tend.test")
-		split := func() {
-			t.Helper()
-			h.apply(h.graph(a))
-			h.apply(h.graph(a + b))
-			if got := heTail(h, heHosts, 2); !slices.Equal(got, []string{"10.0.0.2 sb.tend.test", "10.0.0.1 sa.tend.test"}) {
-				t.Fatalf("last lines %q", got)
-			}
-		}
-
-		split()
-		if got := summary(h.apply(h.graph(""))); got != "hosts_entry.a:delete hosts_entry.b:delete" && got != "hosts_entry.b:delete hosts_entry.a:delete" {
-			t.Fatalf("got %s", got)
-		}
-		if heSum(h, heHosts) != before {
-			t.Fatalf("not restored:\n%s", h.sh("cat "+heHosts))
-		}
-
-		// a removed, b staying: h.apply checks that b's plan is empty, with
-		// no drift.
-		split()
-		if got := summary(h.apply(h.graph(b))); got != "hosts_entry.a:delete" {
-			t.Fatalf("got %s", got)
-		}
-		if got := heTail(h, heHosts, 2); !slices.Equal(got, []string{"10.0.0.5 sa.tend.test", "10.0.0.2 sb.tend.test"}) {
+		h.apply(h.graph(a))
+		h.apply(h.graph(a + b))
+		if got := heTail(h, heHosts, 2); !slices.Equal(got, []string{"10.0.0.2 sb.tend.test", "10.0.0.1 sa.tend.test"}) {
 			t.Fatalf("last lines %q", got)
 		}
-		for name, want := range map[string]string{"sa.tend.test": "10.0.0.5", "sb.tend.test": "10.0.0.2"} {
-			if got := heAddresses(h, "ahostsv4", name); !slices.Equal(got, []string{want}) {
-				t.Fatalf("getent ahostsv4 %s: %q, want %s", name, got, want)
-			}
-		}
-
-		// Then b: its undo data holds the line as a left it, so the names
-		// come back on two lines of the address, each answering it.
-		h.apply(h.graph(""))
-		if got := heTail(h, heHosts, 2); !slices.Equal(got, []string{"10.0.0.5 sb.tend.test", "10.0.0.5 sa.tend.test"}) {
-			t.Fatalf("last lines %q", got)
-		}
-		for _, name := range []string{"sa.tend.test", "sb.tend.test"} {
-			if got := heAddresses(h, "ahostsv4", name); !slices.Equal(got, []string{"10.0.0.5"}) {
-				t.Fatalf("getent ahostsv4 %s: %q", name, got)
-			}
-		}
-	})
-}
-
-// The same split line, a replaced with a name more (deleting first) while
-// b stays: a's removal leaves b's name off, the new a takes a's line on,
-// and b is untouched.
-func TestHostsEntrySplitLineReplaced(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		heAppend(h, "10.0.0.5 sa.tend.test sb.tend.test\n")
-		b := heEntry("b", "10.0.0.2", "sb.tend.test")
-		h.apply(h.graph(heEntry("a", "10.0.0.1", "sa.tend.test")))
-		h.apply(h.graph(heEntry("a", "10.0.0.1", "sa.tend.test") + b))
-
-		p := h.apply(h.graph(heEntry("a", "10.0.0.1", "sa.tend.test", "sa2.tend.test") + b))
-		if got := summary(p); got != "hosts_entry.a:replace(adopt)" {
+		if got := summary(h.apply(h.graph(b + removed("hosts_entry.a", "delete")))); got != "hosts_entry.a:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := heTail(h, heHosts, 2); !slices.Equal(got, []string{"10.0.0.1 sa.tend.test sa2.tend.test", "10.0.0.2 sb.tend.test"}) {
-			t.Fatalf("last lines %q", got)
+		if got := heLines(h, heHosts); !slices.Equal(got, []string{"10.0.0.2 sb.tend.test"}) {
+			t.Fatalf("lines %q", got)
 		}
-		if got := heAddresses(h, "ahostsv4", "sb.tend.test"); !slices.Equal(got, []string{"10.0.0.2"}) {
-			t.Fatalf("getent ahostsv4 sb.tend.test: %q", got)
-		}
-
-		h.apply(h.graph(""))
-		if got := heLines(h, heHosts); !slices.Equal(got, []string{"10.0.0.5 sa.tend.test", "10.0.0.5 sb.tend.test"}) {
+		h.apply(h.graph(removed("hosts_entry.b", "delete")))
+		if got := heLines(h, heHosts); got != nil {
 			t.Fatalf("lines %q", got)
 		}
 	})
@@ -445,7 +396,6 @@ func TestHostsEntrySplitLineReplaced(t *testing.T) {
 func TestHostsEntryMappedLine(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		heAppend(h, "::ffff:10.0.0.99 mapped.tend.test\n::ffff:10.0.0.98 x.tend.test mapped.tend.test\n")
-		before := heSum(h, heHosts)
 		if got := heAddresses(h, "ahostsv4", "mapped.tend.test"); !slices.Contains(got, "10.0.0.99") || !slices.Contains(got, "10.0.0.98") {
 			t.Fatalf("glibc: getent ahostsv4 mapped.tend.test: %q", got)
 		}
@@ -460,9 +410,9 @@ func TestHostsEntryMappedLine(t *testing.T) {
 		if got := heAddresses(h, "ahostsv4", "mapped.tend.test"); !slices.Equal(got, []string{"10.0.0.20"}) {
 			t.Fatalf("getent ahostsv4 mapped.tend.test: %q", got)
 		}
-		h.apply(h.graph(""))
-		if heSum(h, heHosts) != before {
-			t.Fatalf("not restored:\n%s", h.sh("cat "+heHosts))
+		h.apply(h.graph(removed("hosts_entry.m", "delete")))
+		if got := heLines(h, heHosts); !slices.Equal(got, []string{"::ffff:10.0.0.98 x.tend.test"}) {
+			t.Fatalf("lines %q", got)
 		}
 
 		err := fileBlockLoadErr(h, heEntry("m", "::ffff:10.0.0.20", "mapped.tend.test"))
@@ -531,7 +481,7 @@ func TestHostsEntryCloudInitTemplate(t *testing.T) {
 			t.Fatalf("template: last line %q", got)
 		}
 
-		// Removing it puts both files back.
+		// Removing it takes the line off both files.
 		h.apply(h.graph(""))
 		if heSum(h, heHosts) != hostsSum || heSum(h, tmpl) != tmplSum {
 			t.Fatalf("not restored:\n%s\n%s", h.sh("cat "+heHosts), h.sh("cat "+tmpl))
@@ -563,7 +513,6 @@ func TestHostsEntryTemplateInstalledLaterIsUntouched(t *testing.T) {
 		if h.shared {
 			t.Skip("installs a cloud-init template: a droplet's is real")
 		}
-		hostsSum := heSum(h, heHosts)
 		g := h.graph(heEntry("lh", "127.0.0.1", "localhost", "lh.tend.test"))
 		h.apply(g)
 
@@ -572,11 +521,11 @@ func TestHostsEntryTemplateInstalledLaterIsUntouched(t *testing.T) {
 		if p := h.plan(g); !p.Empty() || p.HasDrift() {
 			t.Fatalf("plan after installing the template: %s %+v", summary(p), p.Drift)
 		}
-		if got := summary(h.apply(h.graph(""))); got != "hosts_entry.lh:delete" {
+		if got := summary(h.apply(h.graph(removed("hosts_entry.lh", "delete")))); got != "hosts_entry.lh:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if heSum(h, heHosts) != hostsSum {
-			t.Errorf("/etc/hosts not restored:\n%s", h.sh("cat "+heHosts))
+		if got := heLines(h, heHosts); got != nil {
+			t.Errorf("lines %q", got)
 		}
 		if heSum(h, tmpl) != tmplSum {
 			t.Fatalf("removing the entry edited %s:\n%s", tmpl, h.sh("cat "+tmpl))
@@ -610,7 +559,7 @@ func TestHostsEntryUnrenderedTemplateEditedByHand(t *testing.T) {
 // An entry created while cloud-init rendered /etc/hosts from the template
 // is taken off the template at removal, also once cloud-init no longer
 // runs: tend wrote it.
-func TestHostsEntryTemplateRestoredOnceNoLongerRendered(t *testing.T) {
+func TestHostsEntryTemplateNoLongerRendered(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		if h.shared {
 			t.Skip("makes cloud-init's config a fixture: a droplet's is real")
@@ -634,8 +583,9 @@ func TestHostsEntryTemplateRestoredOnceNoLongerRendered(t *testing.T) {
 
 // /etc/hosts locked by hand (chattr +i, the usual way to keep cloud-init
 // from rewriting it) already holds the entry's line, and so does the
-// template: adopting the entry and removing it write nothing, so the lock
-// refuses neither.
+// template: adopting the entry and forgetting it write nothing, so the lock
+// refuses neither. Deleting it does, and changes nothing until the lock is
+// lifted.
 func TestHostsEntryAdoptedOnLockedHosts(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		tmpl := heManagedTemplate(h)
@@ -657,11 +607,23 @@ func TestHostsEntryAdoptedOnLockedHosts(t *testing.T) {
 		if heSum(h, heHosts) != hostsSum || heSum(h, tmpl) != tmplSum {
 			t.Fatalf("changed:\n%s\n%s", h.sh("cat "+heHosts), h.sh("cat "+tmpl))
 		}
-		if got := summary(h.apply(h.graph(""))); got != "hosts_entry.lock:delete" {
+		if got := summary(h.apply(h.graph(removed("hosts_entry.lock", "forget")))); got != "hosts_entry.lock:forget" {
 			t.Fatalf("got %s", got)
+		}
+		h.apply(g)
+		gone := h.graph(removed("hosts_entry.lock", "delete"))
+		if _, err := h.target.Apply(context.Background(), gone, h.plan(gone), nil); err == nil || !strings.Contains(err.Error(), heHosts+" is immutable (chattr +i)") {
+			t.Fatalf("err = %v", err)
 		}
 		if heSum(h, heHosts) != hostsSum || heSum(h, tmpl) != tmplSum {
 			t.Fatalf("changed by the removal:\n%s\n%s", h.sh("cat "+heHosts), h.sh("cat "+tmpl))
+		}
+		h.sh("chattr -i " + heHosts)
+		h.apply(gone)
+		for _, f := range []string{heHosts, tmpl} {
+			if got := heLines(h, f); got != nil {
+				t.Fatalf("%s: %q", f, got)
+			}
 		}
 	})
 }
@@ -737,7 +699,9 @@ func TestHostsEntrySurvivesReboot(t *testing.T) {
 	})
 }
 
-func TestHostsEntryFailedCreateLeavesNothing(t *testing.T) {
+// A create that fails, the template or /etc/hosts locked, is a create again
+// at the next plan: it adopts nothing of its own.
+func TestHostsEntryFailedCreate(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		tmpl := heManagedTemplate(h)
 		if h.root("command -v chattr").Run() != nil {
@@ -756,6 +720,21 @@ func TestHostsEntryFailedCreateLeavesNothing(t *testing.T) {
 		}
 		if got := summary(h.plan(g)); got != "hosts_entry.locked:create" {
 			t.Fatalf("got %s", got)
+		}
+
+		h.sh("chattr -i " + tmpl)
+		h.fixture("chattr +i "+heHosts, "chattr -i "+heHosts)
+		_, err = h.target.Apply(context.Background(), g, h.plan(g), nil)
+		if err == nil || !strings.Contains(err.Error(), heHosts+" is immutable (chattr +i)") {
+			t.Fatalf("err = %v", err)
+		}
+		h.sh("chattr -i " + heHosts)
+		if got := summary(h.apply(g)); got != "hosts_entry.locked:create" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(""))
+		if heSum(h, heHosts) != hostsSum || heSum(h, tmpl) != tmplSum {
+			t.Fatalf("left:\n%s\n%s", h.sh("cat "+heHosts), h.sh("cat "+tmpl))
 		}
 	})
 }

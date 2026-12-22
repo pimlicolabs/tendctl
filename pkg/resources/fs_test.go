@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -1243,33 +1242,5 @@ func TestOwnTreeAsRoot(t *testing.T) {
 	}
 	if got, want := owner(at("HEAD"))+" "+owner(at("objects/ab")), skipped+" "+mine; got != want {
 		t.Errorf("HEAD and objects/ab: %s, want %s", got, want)
-	}
-
-	// setTreeIDs puts back what treeIDs recorded, and leaves alone what
-	// it did not record.
-	ids, err := treeIDs(c, root)
-	if err != nil || ids[at("HEAD")] != [2]uint32{0, 0} || ids[at("objects/ab/cdef")] != [2]uint32{uint32(uid), 0} {
-		t.Fatalf("treeIDs = %v, %v", ids, err)
-	}
-	if err := ownTree(c, root, 0, 0); err != nil {
-		t.Fatal(err)
-	}
-	write(t, at("objects/new"), "new", 0o644)
-	if err := os.Lchown(at("objects/new"), uid, gid); err != nil {
-		t.Fatal(err)
-	}
-	if err := setTreeIDs(c, root, ids); err != nil {
-		t.Fatal(err)
-	}
-	again, err := treeIDs(c, root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again[at("objects/new")] != [2]uint32{uint32(uid), uint32(gid)} {
-		t.Errorf("objects/new: %v, want it left %d:%d", again[at("objects/new")], uid, gid)
-	}
-	delete(again, at("objects/new"))
-	if !maps.Equal(again, ids) {
-		t.Errorf("after setTreeIDs: %v,\nwant %v", again, ids)
 	}
 }

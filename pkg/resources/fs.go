@@ -361,30 +361,6 @@ func primaryGID(uid uint32) int {
 	return gid
 }
 
-// treeIDs returns the uid and gid of root and of every entry under it, by
-// path, as walkTree visits them, for setTreeIDs to put back.
-func treeIDs(c *resource.Ctx, root string) (map[string][2]uint32, error) {
-	ids := map[string][2]uint32{}
-	err := walkTree(c, root, func(e treeEntry) error {
-		ids[e.path] = [2]uint32{e.stat.Uid, e.stat.Gid}
-		return nil
-	})
-	return ids, err
-}
-
-// setTreeIDs gives every entry of root's tree at a path ids holds the uid
-// and gid it holds for it, where they differ now. Other entries, such as
-// those made since treeIDs, are left as they are.
-func setTreeIDs(c *resource.Ctx, root string, ids map[string][2]uint32) error {
-	return walkTree(c, root, func(e treeEntry) error {
-		want, ok := ids[e.path]
-		if !ok || want == [2]uint32{e.stat.Uid, e.stat.Gid} {
-			return nil
-		}
-		return e.chown(int(want[0]), int(want[1]))
-	})
-}
-
 // treeEntry is an entry walkTree visits: its path, its lstat, and chown,
 // which changes the owner and group of the entry itself, never what a link
 // leads to, through the directory that holds it.
