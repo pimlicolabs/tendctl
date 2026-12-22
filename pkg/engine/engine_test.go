@@ -927,6 +927,65 @@ func TestReplaceDeletesFirst(t *testing.T) {
 	}
 }
 
+// kvLeft is the kv type with a Delete that leaves the key to the resources
+// in the config, and a Create that fails for the value "bad".
+type kvLeft struct{ kvFirst }
+
+func (k kvLeft) Delete(c *resource.Ctx, s *kvSpec, d kvData) error {
+	*k.calls = append(*k.calls, "leave "+s.Key)
+	c.Left = c.Replacement != nil || len(c.Declared) > 0
+	return nil
+}
+
+func (k kvLeft) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
+	if s.Value == "bad" {
+		return kvData{}, errors.New("bad value")
+	}
+	return k.kvFirst.Create(c, s, existing)
+}
+
+// A record whose Delete leaves what it made to another resource stays until
+// that one is made: a failed apply runs the Delete again next time.
+func TestDeleteLeavesToAnother(t *testing.T) {
+	for name, next := range map[string]string{"replaced": "a", "left the config": "b"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.use(false, kvLeft{kvFirst{f.kv()}})
+			ids := func() string {
+				t.Helper()
+				st, err := f.engine.Store.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var out []string
+				for _, rec := range allRecords(st) {
+					out = append(out, rec.Address+"="+rec.ID)
+				}
+				return strings.Join(out, " ")
+			}
+			f.apply(res(t, "a", "k1", "v1"))
+			for range 2 {
+				f.calls = nil
+				if _, err := f.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{res(t, next, "k2", "bad")}}, nil); err == nil || !strings.Contains(err.Error(), "bad value") {
+					t.Fatalf("err %v", err)
+				}
+				if got := strings.Join(f.calls, ", "); got != "leave k1" || ids() != "kv.a=k1" {
+					t.Fatalf("calls %s, records %s", got, ids())
+				}
+			}
+			// The old config goes on with the record.
+			if p := f.plan(res(t, "a", "k1", "v1")); !p.Empty() {
+				t.Fatalf("old config: %s", actions(p))
+			}
+			f.calls = nil
+			f.apply(res(t, next, "k2", "v2"))
+			if got := strings.Join(f.calls, ", "); got != "leave k1, create k2" || ids() != "kv."+next+"=k2" {
+				t.Fatalf("calls %s, records %s", got, ids())
+			}
+		})
+	}
+}
+
 func TestReplaceDeletesFirstForget(t *testing.T) {
 	f := newFixture(t)
 	f.use(false, kvFirst{f.kv()})

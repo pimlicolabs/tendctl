@@ -50,8 +50,13 @@ type Ctx struct {
 	Declared map[string]any
 	// Replacement is the decoded spec of the resource that is created right
 	// after the record being deleted, or nil: a file_line whose replacement
-	// wants the same line leaves it where it is.
+	// finds its line leaves it where it is.
 	Replacement any
+	// Left is set by a Delete that leaves what the record made to a resource
+	// in the config, which goes on with it. The record then stays until the
+	// apply has made every resource: a failure before that does not forget
+	// that it is tend's, and the next apply runs the Delete again.
+	Left bool
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
 	once   map[string]error

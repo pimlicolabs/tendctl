@@ -125,8 +125,9 @@ type fileLineObserved struct {
 type fileLineData struct {
 	// Added is set when no line matched and Create added one, rather than
 	// changed one that was there, or when Create took over one that another
-	// file_line had added (keptLines). Update never adds the line: while none
-	// matches, the resource reads as absent, and Create makes it again.
+	// file_line had added and left to it (keptLines). Update never adds the
+	// line: while none matches, the resource reads as absent, and Create makes
+	// it again.
 	Added bool `json:"added,omitempty"`
 }
 
@@ -134,7 +135,7 @@ type fileLineImpl struct{}
 
 // FileLine manages one line in a text file.
 var FileLine = resource.Define[FileLineSpec, fileLineObserved, fileLineData]("file_line",
-	"A line in a text file, such as a setting in a config file a package installs: after an apply it is the only line that matches regexp, or that equals line when regexp is unset. The first matching line is replaced and the others are deleted; when none matches, the line is added. With absent = true, every matching line is deleted instead. The file keeps its owner, permissions, ACLs and SELinux label. Removing it deletes a line it added, unless that line was changed since or another file_line keeps it too, and leaves every other line as it is.",
+	"A line in a text file, such as a setting in a config file a package installs: after an apply it is the only line that matches regexp, or that equals line when regexp is unset. The first matching line is replaced and the others are deleted; when none matches, the line is added. With absent = true, every matching line is deleted instead. The file keeps its owner, permissions, ACLs and SELinux label. Removing it deletes a line it added, unless that line was changed since or another file_line keeps or changes it, and leaves every other line as it is.",
 	false, fileLineImpl{})
 
 func (fileLineImpl) ID(s *FileLineSpec) string {
@@ -278,43 +279,68 @@ func (s *FileLineSpec) place() filePlace {
 	return filePlace{file, s.Line}
 }
 
-// keptLines holds the lines tend had added that Delete left in this run,
-// because another file_line in the config keeps them too: one that is
-// created after that, such as the replacement, has tend's own line.
+// keptLines holds the lines of the file_lines for which Delete left, in this
+// run, a line tend had added: one that is created after that, such as the
+// replacement, has tend's own line.
 func keptLines(c *resource.Ctx) *[]filePlace {
 	return resource.RunValue[[]filePlace](c, "file_line kept")
 }
 
-// keptByAnother reports whether a file_line in the config, the replacement
-// included, keeps the same line in the same file.
-func (s *FileLineSpec) keptByAnother(c *resource.Ctx) bool {
-	keeps := func(spec any) bool {
+// successors are the lines of the file_lines in the config, the replacement
+// included, that make s's line in content their own: it is the first line
+// they match, which they change where it is, as the plan's diff shows. Once
+// changed by hand, s's line is the first that s itself matches, as for Update.
+func (s *FileLineSpec) successors(c *resource.Ctx, content []byte) []filePlace {
+	var out []filePlace
+	at := s.place()
+	lines := splitLines(content)
+	first := func(match func(text string) bool) int {
+		return slices.IndexFunc(lines, func(l string) bool { return match(lineText(l)) })
+	}
+	own := first(func(text string) bool { return text == s.Line })
+	if own < 0 {
+		own = first(s.rule().Match)
+	}
+	if own < 0 {
+		return nil
+	}
+	add := func(spec any) {
 		o, ok := spec.(*FileLineSpec)
-		return ok && !o.Absent && o.Line == s.Line && o.place() == s.place()
-	}
-	if keeps(c.Replacement) {
-		return true
-	}
-	for _, spec := range c.Declared {
-		if keeps(spec) {
-			return true
+		if !ok || o.Absent || o.place().file != at.file {
+			return
+		}
+		if first(o.rule().Match) == own {
+			out = append(out, o.place())
 		}
 	}
-	return false
+	add(c.Replacement)
+	for _, spec := range c.Declared {
+		add(spec)
+	}
+	return out
 }
 
 // Delete deletes the line if Create added it, and the file if tend created
 // it and nothing is left in it. It looks for the line as tend wrote it, not
-// for regexp: another line that matches by now is someone else's.
+// for regexp: another line that matches by now is someone else's. A line that
+// another file_line goes on with (successors) stays where it is: added again,
+// it could land where it means something else, such as in a section below.
 func (fileLineImpl) Delete(c *resource.Ctx, s *FileLineSpec, d fileLineData) error {
 	if !leadsToFile(s.Path) {
 		return nil
 	}
 	added := d.Added && !s.Absent
-	if added && s.keptByAnother(c) {
-		kept := keptLines(c)
-		*kept = append(*kept, s.place())
-		return nil
+	if added {
+		content, _, err := readText(s.Path)
+		if err != nil {
+			return err
+		}
+		if next := s.successors(c, content); len(next) > 0 {
+			kept := keptLines(c)
+			*kept = append(*kept, next...)
+			c.Left = true
+			return nil
+		}
 	}
 	drop, err := dropEmptied(c, s.Path)
 	if err != nil {

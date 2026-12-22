@@ -158,6 +158,12 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		it.there = true
 		e.emit(Event{Kind: "done", Address: addr, Action: it.change.Action})
 	}
+	dropLeft := func() {
+		for _, rec := range pl.left {
+			drop(st, rec)
+		}
+	}
+	dropLeft()
 	// Every change is in the journal: the whole state is written once, and
 	// the journal emptied. The items took over what `tend import` named.
 	st.Imports = nil
@@ -175,12 +181,14 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		late = true
 	}
 	if late {
+		dropLeft()
 		return pl.plan, e.Store.Save(st)
 	}
 	return pl.plan, nil
 }
 
-// deleteRecord deletes (or forgets) a resource and removes its record.
+// deleteRecord deletes (or forgets) a resource and removes its record, or
+// leaves that to the end of the apply (resource.Ctx.Left).
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
 	t := e.Registry[rec.Type]
 	if pl.actions[recKey(rec)] == Delete {
@@ -190,17 +198,28 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 		if wanted {
 			c.Leaving[rec.ID] = true
 		}
+		c.Left = false
 		if err := t.Delete(c, rec); err != nil {
 			return fmt.Errorf("delete %s: %w", t.ConcealID(c, rec), err)
 		}
 		if wanted {
 			delete(c.Leaving, rec.ID)
 		}
+		if c.Left {
+			pl.left = append(pl.left, rec)
+			pl.deleted[rec] = true
+			if st.Resources[rec.Address] != nil {
+				return nil
+			}
+			// Replaced: back at its address until its replacement is
+			// recorded there, so the next plan replaces it again if that
+			// fails.
+			drop(st, rec)
+			st.Resources[rec.Address] = rec
+			return e.Store.Commit(st, rec.Address)
+		}
 	}
-	if st.Resources[rec.Address] == rec {
-		delete(st.Resources, rec.Address)
-	}
-	st.Deposed = slices.DeleteFunc(st.Deposed, func(r *state.Record) bool { return r == rec })
+	drop(st, rec)
 	pl.deleted[rec] = true
 	// Its path is no longer one that a removal still to come deletes: what
 	// an archive puts there next is the archive's.
@@ -209,6 +228,14 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 		delete(c.Managed, rec.ID)
 	}
 	return e.Store.Commit(st, rec.Address)
+}
+
+// drop takes rec out of the state.
+func drop(st *state.State, rec *state.Record) {
+	if st.Resources[rec.Address] == rec {
+		delete(st.Resources, rec.Address)
+	}
+	st.Deposed = slices.DeleteFunc(st.Deposed, func(r *state.Record) bool { return r == rec })
 }
 
 // applyItem executes one desired resource's change and records the result.

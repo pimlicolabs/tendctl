@@ -350,9 +350,9 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		if d, err = impl.Create(run, by, &fileLineObserved{}); err != nil || !d.Added {
 			t.Fatalf("%+v %v", d, err)
 		}
-		// Only the same line in the same file counts.
+		// Only one that finds the line, in the same file, counts.
 		other := &resource.Ctx{Declared: map[string]any{
-			"file_line line": spec(path, `"line":"x=2","regexp":"^x="`),
+			"file_line line": spec(path, `"line":"x=2"`),
 			"file_line path": spec(filepath.Join(dir, "elsewhere"), `"line":"x=1"`),
 		}}
 		if err := impl.Delete(other, by, d); err != nil || read(path) != "a\n" {
@@ -376,6 +376,44 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		_, err := impl.Create(c, spec(path, `"line":"a=1","create":true`), nil)
 		if err == nil || !strings.Contains(err.Error(), "parent directory "+filepath.Join(dir, "nodir")+" does not exist") {
 			t.Fatalf("err %v", err)
+		}
+	})
+
+	t.Run("a line it added stays for the one that changes it", func(t *testing.T) {
+		path := filepath.Join(dir, "successor")
+		old := spec(path, `"line":"X=1","regexp":"^X="`)
+		next := spec(path, `"line":"X=2","regexp":"^#?X="`)
+		for name, tc := range map[string]struct {
+			run           *resource.Ctx
+			content, left string
+			added         bool
+		}{
+			"the replacement":            {&resource.Ctx{Replacement: next}, "a\nX=1\nb\n", "a\nX=1\nb\n", true},
+			"another resource":           {&resource.Ctx{Declared: map[string]any{"file_line next": next}}, "a\nX=1\nb\n", "a\nX=1\nb\n", true},
+			"it changes an earlier line": {&resource.Ctx{Replacement: next}, "#X=0\nX=1\nb\n", "#X=0\nb\n", false},
+			"the line was changed":       {&resource.Ctx{Replacement: next}, "a\nX=7\nb\n", "a\nX=7\nb\n", true},
+			"it was, and not the first":  {&resource.Ctx{Replacement: next}, "#X=0\nX=7\nb\n", "#X=0\nX=7\nb\n", false},
+			"the line was deleted":       {&resource.Ctx{Replacement: next}, "a\nb\n", "a\nb\n", true},
+			"it matches another line":    {&resource.Ctx{Replacement: spec(path, `"line":"Y=2","regexp":"^Y="`)}, "a\nX=1\nb\n", "a\nb\n", true},
+			"it wants the line off":      {&resource.Ctx{Replacement: spec(path, `"regexp":"^X=","absent":true`)}, "a\nX=1\nb\n", "a\nb\n", false},
+			"it is about another file":   {&resource.Ctx{Replacement: spec(path+"2", `"line":"X=2","regexp":"^X="`)}, "a\nX=1\nb\n", "a\nb\n", true},
+			"it is of another type":      {&resource.Ctx{Replacement: &FileSpec{Path: path}}, "a\nX=1\nb\n", "a\nb\n", true},
+		} {
+			os.WriteFile(path, []byte(tc.content), 0o644)
+			os.WriteFile(path+"2", []byte("a\n"), 0o644)
+			if err := impl.Delete(tc.run, old, fileLineData{Added: true}); err != nil || read(path) != tc.left {
+				t.Errorf("%s: %v, left %q, want %q", name, err, read(path), tc.left)
+			}
+			if stays := len(*keptLines(tc.run)) > 0; tc.run.Left != stays {
+				t.Errorf("%s: Left %v, kept %v", name, tc.run.Left, *keptLines(tc.run))
+			}
+			s, ok := tc.run.Replacement.(*FileLineSpec)
+			if !ok {
+				s = next
+			}
+			if d, err := impl.Create(tc.run, s, nil); err != nil || d.Added != tc.added {
+				t.Errorf("%s: created with %+v, %v", name, d, err)
+			}
 		}
 	})
 

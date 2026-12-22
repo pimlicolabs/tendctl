@@ -203,6 +203,7 @@ type planned struct {
 	late    []*state.Record
 	actions map[string]Action // delete/forget action per record key
 	deleted map[*state.Record]bool
+	left    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
 }
 
 // holds reports whether a resource in the config has path on the host by now.

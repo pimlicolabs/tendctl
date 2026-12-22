@@ -854,3 +854,97 @@ file_line "keyed" {
 		content("a\nz\n")
 	})
 }
+
+// A new regexp that also finds the line the old resource added changes that
+// line where it is, as the plan shows: a line added at the end again could
+// land in a section it does not belong in, such as sshd's Match.
+func TestFileLineRegexpChangeKeepsThePlace(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const path = "/etc/tend-max-auth.conf"
+		const match = "Match User deploy\n  X11Forwarding no\n"
+		cfg := func(name, re, line string) *graph.Graph {
+			return h.graph(`
+file_line "` + name + `" {
+  path   = "` + path + `"
+  regexp = "` + re + `"
+  line   = "` + line + `"
+}`)
+		}
+		content := func(want string) {
+			t.Helper()
+			if got := h.sh("cat " + path); got != want {
+				t.Fatalf("file: %q, want %q", got, want)
+			}
+		}
+		for _, name := range []string{"max", "renamed"} {
+			fileLineFixture(h, path, "UsePAM yes\n")
+			h.apply(cfg("max", "^MaxAuthTries ", "MaxAuthTries 4"))
+			h.sh("printf '" + match + "' >> " + path)
+
+			g := cfg(name, "^#?MaxAuthTries ", "MaxAuthTries 3")
+			p := h.apply(g)
+			c := p.Changes[len(p.Changes)-1]
+			if !strings.Contains(c.TextDiff, " UsePAM yes\n-MaxAuthTries 4\n+MaxAuthTries 3\n Match User deploy\n") {
+				t.Fatalf("%s: diff %s", summary(p), c.TextDiff)
+			}
+			content("UsePAM yes\nMaxAuthTries 3\n" + match)
+
+			// It is still the line tend added.
+			h.apply(h.graph(""))
+			content("UsePAM yes\n" + match)
+		}
+	})
+}
+
+// The line tend added stays tend's until a resource with a new regexp has
+// taken it over: an apply that fails before that forgets nothing, and neither
+// does a change of the line by hand. Removing the resource deletes the line.
+func TestFileLineRegexpChangeStaysTends(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const path = "/etc/tend-regexp-owner.conf"
+		cfg := func(name, re, line string) *graph.Graph {
+			return h.graph(`
+file_line "` + name + `" {
+  path     = "` + path + `"
+  regexp   = "` + re + `"
+  line     = "` + line + `"
+  validate = "! grep -q bad %s"
+}`)
+		}
+		content := func(what, want string) {
+			t.Helper()
+			if got := h.sh("cat " + path); got != want {
+				t.Fatalf("%s: file %q, want %q", what, got, want)
+			}
+		}
+		for _, name := range []string{"max", "renamed"} {
+			fileLineFixture(h, path, "UsePAM yes\n")
+			first := cfg("max", "^Max ", "Max 4")
+			h.apply(first)
+			for range 2 {
+				if err := mountApplyErr(h, cfg(name, "^#?Max ", "Max bad")); err == nil || !strings.Contains(err.Error(), "validate "+path) {
+					t.Fatalf("%s: %v", name, err)
+				}
+				content(name+" failed", "UsePAM yes\nMax 4\n")
+			}
+			h.apply(cfg(name, "^#?Max ", "Max 3"))
+			content(name+" corrected", "UsePAM yes\nMax 3\n")
+			h.apply(h.graph(""))
+			content(name+" removed", "UsePAM yes\n")
+
+			// Back to the old config, the old resource goes on.
+			h.apply(first)
+			if err := mountApplyErr(h, cfg(name, "^#?Max ", "Max bad")); err == nil {
+				t.Fatal("no error")
+			}
+			if p := h.plan(first); !p.Empty() || p.HasDrift() {
+				t.Fatalf("%s: back to the old config: %s", name, summary(p))
+			}
+			h.sh("sed -i 's/^Max 4/Max 9/' " + path)
+			h.apply(cfg(name, "^#?Max ", "Max 4"))
+			content(name+" changed by hand", "UsePAM yes\nMax 4\n")
+			h.apply(h.graph(""))
+			content(name+" changed by hand and removed", "UsePAM yes\n")
+		}
+	})
+}
