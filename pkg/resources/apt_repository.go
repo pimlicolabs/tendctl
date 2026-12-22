@@ -65,10 +65,14 @@ type repoImpl struct{}
 
 // AptRepository manages an apt repository source and its key.
 var AptRepository = resource.Define[AptRepositorySpec, repoObserved, struct{}]("apt_repository",
-	"A third-party apt repository: a deb822 source pinned to its signing key. Changing it refreshes the package lists; apt_package resources that refer to it install from it. Removing it deletes its files.",
+	"A third-party apt repository: a deb822 source pinned to its signing key. Changing it refreshes the package lists; apt_package resources that refer to it install from it. Removing it deletes the source and the key, and leaves the packages installed from it.",
 	false, repoImpl{})
 
 func (repoImpl) ID(s *AptRepositorySpec) string { return s.Name }
+
+// DeleteBeforeReplace: apt fails while two sources give one repository
+// different keys, as the old and the new name's do.
+func (repoImpl) DeleteBeforeReplace() {}
 
 // ManagedPaths keeps the repository's files a purging directory would
 // otherwise delete.
@@ -109,14 +113,34 @@ func (repoImpl) Update(c *resource.Ctx, s *AptRepositorySpec, _ repoObserved, _ 
 	return writeRepo(c, s)
 }
 
-func writeRepo(c *resource.Ctx, s *AptRepositorySpec) error {
+// writeRepo writes the files and refreshes the package lists. When that
+// fails, the files are as they were: a source apt cannot use fails every
+// apt-get update on the host, and the next plan would find the files as
+// specified, as if they had worked.
+func writeRepo(c *resource.Ctx, s *AptRepositorySpec) (err error) {
 	for _, dir := range []string{"/etc/apt/keyrings", "/etc/apt/sources.list.d"} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
+	write := func(path string, content []byte) error {
+		return writeFile(path, content, meta{Mode: "0644", Owner: "root", Group: "root"}, nil, "")
+	}
 	for path, content := range s.files() {
-		if err := writeFile(path, []byte(content), meta{Mode: "0644", Owner: "root", Group: "root"}, nil, ""); err != nil {
+		before, rerr := os.ReadFile(path)
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return rerr
+		}
+		defer func() {
+			switch {
+			case err == nil:
+			case rerr != nil:
+				err = errors.Join(err, removeFile(path))
+			default:
+				err = errors.Join(err, write(path, before))
+			}
+		}()
+		if err := write(path, []byte(content)); err != nil {
 			return err
 		}
 	}
@@ -124,10 +148,16 @@ func writeRepo(c *resource.Ctx, s *AptRepositorySpec) error {
 }
 
 // Delete removes the source before the key it names: apt fails on a source
-// without its key.
+// without its key. A file that another resource in the config manages by now
+// stays.
 func (repoImpl) Delete(c *resource.Ctx, s *AptRepositorySpec, _ struct{}) error {
-	if err := removeFile(s.sourcesPath()); err != nil {
-		return err
+	for _, path := range []string{s.sourcesPath(), s.keyPath()} {
+		if staying(c, path) {
+			continue
+		}
+		if err := removeFile(path); err != nil {
+			return err
+		}
 	}
-	return removeFile(s.keyPath())
+	return nil
 }

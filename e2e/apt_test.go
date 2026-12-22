@@ -97,3 +97,103 @@ apt_repository "github_cli" {
 		}
 	})
 }
+
+// githubCLI is an apt_repository "r" of GitHub's packages with the name and
+// path given, and the key file its config reads.
+func githubCLI(t *testing.T, name, path string) (src string, extra []string) {
+	t.Helper()
+	key, err := os.ReadFile("testdata/github-cli.asc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return `
+apt_repository "r" {
+  name  = "` + name + `"
+  url   = "https://cli.github.com/packages` + path + `"
+  suite = "stable"
+  key   = file("github-cli.asc")
+}
+`, []string{"github-cli.asc", string(key)}
+}
+
+// tendRepoFiles lists the files of apt repositories named tend-*.
+func tendRepoFiles(h *host) string {
+	return strings.Join(strings.Fields(h.sh("cd /etc/apt; ls -d keyrings/tend-* sources.list.d/tend-* 2>/dev/null || true")), " ")
+}
+
+const dropTendRepos = "rm -f /etc/apt/keyrings/tend-* /etc/apt/sources.list.d/tend-*"
+
+// TestAptRepositoryRenamed renames a repository: apt refuses two sources
+// that give one repository different keys, so the old one goes first. The
+// new one is tend's own.
+func TestAptRepositoryRenamed(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.fixture("true", dropTendRepos)
+		for _, name := range []string{"tend-gh1", "tend-gh2"} {
+			src, extra := githubCLI(t, name, "")
+			h.apply(h.graph(src, extra...))
+			if got, want := tendRepoFiles(h), "keyrings/"+name+".asc sources.list.d/"+name+".sources"; got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		}
+		h.apply(h.graph(""))
+		if got := tendRepoFiles(h); got != "" {
+			t.Fatalf("left %q", got)
+		}
+	})
+}
+
+// TestAptRepositoryUnusable: a repository apt cannot use fails every apply,
+// and leaves the host as it was, for apt to go on working: nothing for a new
+// one, the files it had for a changed one.
+func TestAptRepositoryUnusable(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		// Without them apt cannot fetch over https, which it only warns of.
+		h.install("ca-certificates")
+		h.fixture("true", dropTendRepos)
+		fails := func(files string) {
+			t.Helper()
+			src, extra := githubCLI(t, "tend-gh", "/nothing")
+			g := h.graph(src, extra...)
+			for i := range 2 {
+				p := h.plan(g)
+				if _, err := h.target.Apply(context.Background(), g, p, nil); err == nil || !strings.Contains(err.Error(), "does not have a Release file") {
+					t.Fatalf("apply %d, %s: err = %v", i, summary(p), err)
+				}
+				if got := tendRepoFiles(h); got != files {
+					t.Fatalf("files %q, want %q", got, files)
+				}
+			}
+		}
+		fails("")
+		src, extra := githubCLI(t, "tend-gh", "")
+		g := h.graph(src, extra...)
+		if got := summary(h.apply(g)); got != "apt_repository.r:create" {
+			t.Fatalf("got %s", got)
+		}
+		fails("keyrings/tend-gh.asc sources.list.d/tend-gh.sources")
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("changed: %s %+v", summary(p), p.Drift)
+		}
+	})
+}
+
+// TestAptRepositoryRemovalKeepsManagedFile removes a repository whose key a
+// file resource manages too: the key stays.
+func TestAptRepositoryRemovalKeepsManagedFile(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.fixture("true", dropTendRepos)
+		src, extra := githubCLI(t, "tend-gh", "")
+		file := `
+file "key" {
+  path    = "/etc/apt/keyrings/tend-gh.asc"
+  content = file("github-cli.asc")
+}
+`
+		h.apply(h.graph(file+src, extra...))
+		h.apply(h.graph(file, extra...))
+		if got := tendRepoFiles(h); got != "keyrings/tend-gh.asc" {
+			t.Fatalf("got %q", got)
+		}
+	})
+}
