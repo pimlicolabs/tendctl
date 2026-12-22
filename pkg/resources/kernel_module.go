@@ -24,7 +24,7 @@ import (
 type KernelModuleSpec struct {
 	Name   string            `hcl:"name" json:"name" doc:"The module's name as /proc/modules lists it, such as \"br_netfilter\": letters, digits and \"_\". Not an alias."`
 	Params map[string]string `hcl:"params,optional" json:"params,omitempty" doc:"Parameters passed whenever the module loads, such as { numdummies = 2 }. If the module is loaded already they take effect at its next load, such as the next boot. Not for a module built into the kernel."`
-	Absent bool              `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the module is not loaded and cannot be: tend unloads it with rmmod, leaving the modules it pulled in loaded, and writes /etc/modprobe.d/tend-<name>.conf with \"blacklist <name>\" and \"install <name> /bin/false\". kmod runs only the first install command it reads for a module: tend fails when a file read before its own gives the module one that loads anything. Removing the resource deletes that file and loads the module again if it was loaded before. Excludes params."`
+	Absent bool              `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the module is not loaded and cannot be: tend unloads it with rmmod, leaving the modules it pulled in loaded, and writes /etc/modprobe.d/tend-<name>.conf with \"blacklist <name>\" and \"install <name> /bin/false\". kmod runs only the first install command it reads for a module: tend fails when a file read before its own gives the module one that loads anything. Excludes params."`
 }
 
 var (
@@ -95,7 +95,7 @@ func moduleOptionsPath(name string) string {
 	return filepath.Join(modprobeDir, "tend-"+name+".conf")
 }
 
-// modulePaths are both files, in the order Create backs them up.
+// modulePaths are both files.
 func modulePaths(name string) []string {
 	return []string{moduleLoadPath(name), moduleOptionsPath(name)}
 }
@@ -137,24 +137,16 @@ type moduleObserved struct {
 	Blocked bool `json:"blocked,omitempty"`
 }
 
-type moduleData struct {
-	// Loaded: the module was loaded (initstate "live") or built in when
-	// Create ran. Removal leaves it loaded or, with absent, loads it again.
-	Loaded bool `json:"loaded,omitempty"`
-	// LoadBackup and OptionsBackup hold, in the backup directory, what was
-	// at /etc/modules-load.d/tend-<name>.conf and
-	// /etc/modprobe.d/tend-<name>.conf before Create; empty when nothing
-	// was.
-	LoadBackup    string `json:"load_backup,omitempty"`
-	OptionsBackup string `json:"options_backup,omitempty"`
-}
-
 type kernelModuleImpl struct{}
 
 // KernelModule loads a kernel module now and at every boot, or blocks it.
-var KernelModule = resource.Define[KernelModuleSpec, moduleObserved, moduleData]("kernel_module",
-	`A kernel module, loaded now and at every boot: tend loads it with modprobe, lists it in /etc/modules-load.d/tend-<name>.conf and writes its parameters to /etc/modprobe.d/tend-<name>.conf, which sorts after the distribution's files so its values win. tend fails when kmod's configuration keeps the module from loading at boot: a blacklist line, or an install command that loads nothing, such as /bin/false. Parameters apply when the module loads: changing them does not reload a loaded module. A module built into the kernel is always loaded and takes no parameters. With absent = true, tend unloads the module alone, with rmmod, and blocks it instead. When an installed kernel's initramfs holds the module and a copy of /etc/modprobe.d (initramfs-tools copies it always, dracut in hostonly mode), tend rebuilds that initramfs after each change, so the parameters and the block hold from the start of the boot. Removing it deletes both files, putting back any file that was at their paths, and unloads the module with rmmod if tend loaded it and its reference count is 0: an unloaded network driver's interfaces go with it, and the modules it pulled in stay loaded. Removing an absent one loads the module again if it was loaded before.`,
+var KernelModule = resource.Define[KernelModuleSpec, moduleObserved, struct{}]("kernel_module",
+	`A kernel module, loaded now and at every boot: tend loads it with modprobe, lists it in /etc/modules-load.d/tend-<name>.conf and writes its parameters to /etc/modprobe.d/tend-<name>.conf, which sorts after the distribution's files so its values win. tend fails when kmod's configuration keeps the module from loading at boot: a blacklist line, or an install command that loads nothing, such as /bin/false. Parameters apply when the module loads: changing them does not reload a loaded module. A module built into the kernel is always loaded and takes no parameters. With absent = true, tend unloads the module alone, with rmmod, and blocks it instead. When an installed kernel's initramfs holds the module and a copy of /etc/modprobe.d (initramfs-tools copies it always, dracut in hostonly mode), tend rebuilds that initramfs after each change, so the parameters and the block hold from the start of the boot. Removing it, also with absent, deletes both files; the module stays loaded or unloaded until the next boot.`,
 	false, kernelModuleImpl{})
+
+// Setting: whether a module is loaded is a state of the kernel, and the
+// module may be one the host needs.
+func (kernelModuleImpl) Setting(*resource.Ctx, *KernelModuleSpec) bool { return true }
 
 func (kernelModuleImpl) ID(s *KernelModuleSpec) string { return s.Name }
 
@@ -237,71 +229,37 @@ func (kernelModuleImpl) Desired(c *resource.Ctx, s *KernelModuleSpec) (moduleObs
 	return moduleObserved{Boot: true, Params: s.Params}, nil
 }
 
-func (kernelModuleImpl) Create(c *resource.Ctx, s *KernelModuleSpec, existing *moduleObserved) (moduleData, error) {
+func (kernelModuleImpl) Create(c *resource.Ctx, s *KernelModuleSpec, existing *moduleObserved) (struct{}, error) {
+	var none struct{}
 	missing, err := resolveModule(c, s.Name)
 	switch {
 	case err != nil:
-		return moduleData{}, err
+		return none, err
 	case missing != "" && !s.Absent:
 		release, err := kernelRelease()
 		if err != nil {
-			return moduleData{}, err
+			return none, err
 		}
-		return moduleData{}, fmt.Errorf("%s: install its package (linux-modules-extra-%s, kernel-modules-extra, DKMS), or reboot into the kernel it was built for", missing, release)
+		return none, fmt.Errorf("%s: install its package (linux-modules-extra-%s, kernel-modules-extra, DKMS), or reboot into the kernel it was built for", missing, release)
 	}
-	// What Create finds now, not at plan: a package installed earlier in
-	// this run may have loaded the module.
-	loaded, err := moduleLive(s.Name)
-	if err != nil {
-		return moduleData{}, err
+	var params map[string]string
+	if existing != nil {
+		params = existing.Params
 	}
-	if !loaded && !s.Absent {
-		if loaded, err = moduleBuiltin(s.Name); err != nil {
-			return moduleData{}, err
-		}
-	}
-	builds, err := moduleInitramfs(c, s.Name)
-	if err != nil {
-		return moduleData{}, err
-	}
-	d, moved, err := moduleBackUp(c, s.Name)
-	if err != nil {
-		return moduleData{}, errors.Join(err, restoreModuleBackups(c, moved))
-	}
-	d.Loaded = loaded
-	if s.Absent {
-		err = blockModule(c, s.Name)
-	} else {
-		var params map[string]string
-		if existing != nil {
-			params = existing.Params
-		}
-		err = enableModule(c, s, loaded, params)
-	}
-	// stepped: the module was loaded or unloaded as the spec says.
-	stepped, rebuilt := err == nil, 0
-	if stepped {
-		rebuilt, err = rebuildInitramfs(c, builds)
-	}
-	if err != nil {
-		// A failed create leaves nothing: the files and the module as
-		// Create found them, and the images it rebuilt built again.
-		uerr := undoModuleCreate(c, s.Name, moved)
-		if uerr == nil && stepped {
-			uerr = restoreModuleState(c, s, loaded)
-		}
-		if uerr == nil {
-			_, uerr = rebuildInitramfs(c, builds[:rebuilt])
-		}
-		if uerr != nil {
-			return moduleData{}, fmt.Errorf("%w; and %w", err, uerr)
-		}
-		return moduleData{}, err
-	}
-	return d, nil
+	return none, setModule(c, s, params)
 }
 
-func (kernelModuleImpl) Update(c *resource.Ctx, s *KernelModuleSpec, current moduleObserved, _ moduleData) error {
+func (kernelModuleImpl) Update(c *resource.Ctx, s *KernelModuleSpec, current moduleObserved, _ struct{}) error {
+	return setModule(c, s, current.Params)
+}
+
+// setModule loads or blocks the module, as s says, and builds the initramfs
+// images that hold it again. params is what Read observed before.
+//
+// When it fails, both files are put back, and the images built with the new
+// ones are built again: files left as s wants them would keep the next plan
+// from trying again, and could keep a driver from loading at boot.
+func setModule(c *resource.Ctx, s *KernelModuleSpec, params map[string]string) error {
 	builds, err := moduleInitramfs(c, s.Name)
 	if err != nil {
 		return err
@@ -310,59 +268,37 @@ func (kernelModuleImpl) Update(c *resource.Ctx, s *KernelModuleSpec, current mod
 	if err != nil {
 		return err
 	}
-	// As Create, what Update finds, to put back.
-	loaded, err := moduleLive(s.Name)
-	if err == nil && !loaded && !s.Absent {
-		loaded, err = moduleBuiltin(s.Name)
-	}
-	if err != nil {
-		return err
-	}
 	if s.Absent {
 		err = blockModule(c, s.Name)
 	} else {
-		err = enableModule(c, s, loaded, current.Params)
+		err = enableModule(c, s, params)
 	}
-	stepped, rebuilt := err == nil, 0
-	if stepped {
+	rebuilt := 0
+	if err == nil {
 		rebuilt, err = rebuildInitramfs(c, builds)
 	}
-	if err != nil {
-		// A failed update puts back what was there: the files, the block
-		// among them when the module came back and is in use now; the
-		// module loaded or not, as Update found it; and the images it
-		// rebuilt, built again with the files.
-		uerr := restoreSavedModuleFiles(saved)
-		if uerr == nil && stepped {
-			uerr = restoreModuleState(c, s, loaded)
-		}
-		if uerr == nil {
-			_, uerr = rebuildInitramfs(c, builds[:rebuilt])
-		}
-		if uerr != nil {
-			return fmt.Errorf("%w; and %w", err, uerr)
-		}
-		return err
+	if err == nil {
+		return nil
 	}
-	return nil
+	uerr := restoreModuleFiles(saved)
+	if uerr == nil {
+		_, uerr = rebuildInitramfs(c, builds[:rebuilt])
+	}
+	if uerr != nil {
+		return fmt.Errorf("%w; and %w", err, uerr)
+	}
+	return err
 }
 
-func (kernelModuleImpl) Delete(c *resource.Ctx, s *KernelModuleSpec, d moduleData) error {
+// Delete deletes both files, also from the initramfs images that hold the
+// module, and leaves the module loaded or not.
+func (kernelModuleImpl) Delete(c *resource.Ctx, s *KernelModuleSpec, _ struct{}) error {
 	builds, err := moduleInitramfs(c, s.Name)
 	if err != nil {
 		return err
 	}
-	if err := restoreModuleFiles(c, s.Name, d); err != nil {
-		return err
-	}
-	switch {
-	case s.Absent && d.Loaded:
-		c.Logf("modprobe %s", s.Name)
-		if _, err := c.Exec("modprobe", s.Name); err != nil {
-			return err
-		}
-	case !s.Absent && !d.Loaded:
-		if err := unloadModule(c, s.Name); err != nil {
+	for _, p := range modulePaths(s.Name) {
+		if err := removeFile(p); err != nil {
 			return err
 		}
 	}
@@ -370,28 +306,22 @@ func (kernelModuleImpl) Delete(c *resource.Ctx, s *KernelModuleSpec, d moduleDat
 	return err
 }
 
-// restoreModuleState puts the module back as Create or Update found it,
-// loaded or not, after it loaded or unloaded the module and a later step
-// failed.
-func restoreModuleState(c *resource.Ctx, s *KernelModuleSpec, loaded bool) error {
-	switch {
-	case s.Absent && loaded:
-		return loadModule(c, s.Name)
-	case !s.Absent && !loaded:
-		return unloadModule(c, s.Name)
-	}
-	return nil
-}
-
 // enableModule writes the module's files, checks that kmod takes their
 // values, and loads the module unless it is loaded: a loaded module keeps
 // the parameters it was loaded with, and a change to them is logged.
 // params is what Read observed before.
-func enableModule(c *resource.Ctx, s *KernelModuleSpec, loaded bool, params map[string]string) error {
+func enableModule(c *resource.Ctx, s *KernelModuleSpec, params map[string]string) error {
 	if err := writeModuleFiles(s); err != nil {
 		return err
 	}
 	if err := checkModuleConfig(c, s); err != nil {
+		return err
+	}
+	loaded, err := moduleLive(s.Name)
+	if err == nil && !loaded {
+		loaded, err = moduleBuiltin(s.Name)
+	}
+	if err != nil {
 		return err
 	}
 	if !loaded {
@@ -460,35 +390,6 @@ func blockModule(c *resource.Ctx, name string) error {
 	c.Logf("rmmod %s", name)
 	_, err = c.Exec("rmmod", name)
 	return err
-}
-
-// unloadModule unloads a module tend loaded, with rmmod: modprobe -r would
-// also unload the modules it pulled in, which others may use without
-// holding them (bridge under docker). A module in use stays loaded.
-func unloadModule(c *resource.Ctx, name string) error {
-	if live, err := moduleLive(name); err != nil || !live {
-		return err
-	}
-	inUse, holders, err := moduleInUse(name)
-	if err != nil {
-		return err
-	}
-	if !inUse {
-		c.Logf("rmmod %s", name)
-		out, rerr := c.Exec("rmmod", name)
-		if rerr == nil {
-			return nil
-		}
-		if !strings.Contains(out, "in use") {
-			return rerr
-		}
-		// Taken since the check.
-		if _, holders, err = moduleInUse(name); err != nil {
-			return err
-		}
-	}
-	c.Logf("%s stays loaded: in use (holders: %s)", name, holders)
-	return nil
 }
 
 // loadModule loads the module with modprobe, its parameters from the
@@ -565,86 +466,7 @@ func resolveModule(c *resource.Ctx, name string) (missing string, err error) {
 	return "", nil
 }
 
-// moduleBackUp moves what is at the module's two paths to the backup
-// directory, before Create writes anything, and records the backups in d.
-// A backup already taken holds the original, from an earlier Create of
-// this resource: the engine creates a module unloaded by hand again,
-// keeping the record's undo data. It is recorded, and what is at the path,
-// tend's own file, is left to be written over. moved lists the paths moved
-// now, which undoing the create puts back, also when it fails halfway.
-func moduleBackUp(c *resource.Ctx, name string) (d moduleData, moved []string, err error) {
-	backups := []*string{&d.LoadBackup, &d.OptionsBackup}
-	for i, p := range modulePaths(name) {
-		b := backupPath(c, p, p)
-		if fi, err := lstat(b); err != nil {
-			return d, moved, err
-		} else if fi != nil {
-			*backups[i] = b
-			continue
-		}
-		if fi, err := lstat(p); err != nil || fi == nil {
-			if err != nil {
-				return d, moved, err
-			}
-			continue
-		}
-		if *backups[i], err = moveToBackup(c, p, p); err != nil {
-			return d, moved, err
-		}
-		moved = append(moved, p)
-	}
-	return d, moved, nil
-}
-
-// undoModuleCreate removes what a failed Create wrote at the module's
-// paths, putting back the originals it moved.
-func undoModuleCreate(c *resource.Ctx, name string, moved []string) error {
-	for _, p := range modulePaths(name) {
-		if !slices.Contains(moved, p) {
-			if err := removeFile(p); err != nil {
-				return err
-			}
-		}
-	}
-	return restoreModuleBackups(c, moved)
-}
-
-// restoreModuleBackups moves the originals of paths back from the backup
-// directory.
-func restoreModuleBackups(c *resource.Ctx, paths []string) error {
-	for _, p := range paths {
-		if err := restoreBackup(backupPath(c, p, p), p); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// restoreModuleFiles is Delete's file step: each path gets its original
-// back, or is removed. A backup that is gone was put back by an earlier
-// run, and the path holds the original. Without a backup in d, a leftover
-// at the backup path is tend's own file, which a Create the engine ran
-// again moved there: it goes too.
-func restoreModuleFiles(c *resource.Ctx, name string, d moduleData) error {
-	backups := []string{d.LoadBackup, d.OptionsBackup}
-	for i, p := range modulePaths(name) {
-		if backups[i] != "" {
-			if err := restoreBackup(backups[i], p); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := removeFile(p); err != nil {
-			return err
-		}
-		if err := removeTree(backupPath(c, p, p)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// savedModuleFile is one of the module's paths as an update found it.
+// savedModuleFile is one of the module's paths as a change found it.
 type savedModuleFile struct {
 	path    string
 	exists  bool
@@ -652,8 +474,8 @@ type savedModuleFile struct {
 	meta    meta
 }
 
-// saveModuleFiles reads both paths before an update writes them, so a
-// failed update can put them back.
+// saveModuleFiles reads both paths before a change writes them, so a
+// failed one can put them back.
 func saveModuleFiles(name string) ([]savedModuleFile, error) {
 	var saved []savedModuleFile
 	for _, p := range modulePaths(name) {
@@ -683,9 +505,9 @@ func (f savedModuleFile) restore() error {
 	return writeFile(f.path, f.content, f.meta, nil, "")
 }
 
-// restoreSavedModuleFiles puts back both paths as saveModuleFiles found
+// restoreModuleFiles puts back both paths as saveModuleFiles found
 // them.
-func restoreSavedModuleFiles(saved []savedModuleFile) error {
+func restoreModuleFiles(saved []savedModuleFile) error {
 	for _, f := range saved {
 		if err := f.restore(); err != nil {
 			return err

@@ -24,21 +24,22 @@ func kmProbePath(name string) string { return kmProbeDir + "/tend-" + name + ".c
 
 // kmSkipLoaded skips the test when a module it loads or unloads, or one
 // they need, is loaded already: the droplet's own modules are not the
-// test's to change, and kmLoad's undo unloads them all.
+// test's to change. After the test it unloads them all, as removing a
+// kernel_module leaves its module loaded.
 func kmSkipLoaded(t *testing.T, h *host, mods ...string) {
 	t.Helper()
-	for _, mod := range mods {
-		for _, m := range kmModules(h, mod) {
-			if kmLive(h, m) {
-				t.Skipf("%s is loaded already", m)
-			}
+	all := kmModules(h, mods...)
+	for _, m := range all {
+		if kmLive(h, m) {
+			t.Skipf("%s is loaded already", m)
 		}
 	}
+	kmUnloadAfter(h, all)
 }
 
-// kmModules is mod and the modules it needs, recursively, each before the
+// kmModules is mods and the modules they need, recursively, each before the
 // modules it needs: the order rmmod unloads them in.
-func kmModules(h *host, mod string) []string {
+func kmModules(h *host, mods ...string) []string {
 	h.t.Helper()
 	var order []string
 	seen := map[string]bool{}
@@ -55,18 +56,19 @@ func kmModules(h *host, mod string) []string {
 		}
 		order = append(order, m)
 	}
-	visit(mod)
+	for _, m := range mods {
+		visit(m)
+	}
 	slices.Reverse(order)
 	return order
 }
 
-// kmLoad loads a module, as a fixture. The undo unloads it and the modules
-// it needs, those still loaded: modprobe -r unloads only the modules it
-// needs directly (kmod 31: stp and llc stay after modprobe -r 8021q).
-// Register kmSkipLoaded on it first.
-func kmLoad(h *host, mod string) {
+// kmUnloadAfter unloads the modules, those still loaded, after the test:
+// modprobe -r would unload only the modules one needs directly (kmod 31:
+// stp and llc stay after modprobe -r 8021q).
+func kmUnloadAfter(h *host, mods []string) {
 	h.t.Helper()
-	h.fixture("modprobe "+mod, "for m in "+strings.Join(kmModules(h, mod), " ")+"; do if [ -e /sys/module/$m/initstate ]; then rmmod $m || exit 1; fi; done")
+	h.fixture("true", "for m in "+strings.Join(mods, " ")+"; do if [ -e /sys/module/$m/initstate ]; then rmmod $m || exit 1; fi; done")
 }
 
 // kmLive reports whether the kernel lists the module as loaded.
@@ -198,34 +200,34 @@ kernel_module "dummy" {
 		kmIs(h, options, "")
 		kmIs(h, load, "dummy\n")
 
-		h.apply(h.graph(""))
-		for _, p := range []string{"/sys/module/dummy", "/sys/class/net/dummy0", load, options} {
-			if h.exists(p) {
-				t.Errorf("%s exists after removal", p)
-			}
+		// Removed: the files go, the module stays, and nothing has to be
+		// decided.
+		if got := summary(h.apply(h.graph(""))); got != "kernel_module.dummy:delete" {
+			t.Fatalf("got %s", got)
 		}
-		// The engine's second Create moved tend's own files to backups the
-		// record does not name: removal deleted them too.
-		if got := h.sh("ls /var/lib/tend/backups 2>/dev/null | grep -c -- '-tend-dummy.conf$' || true"); strings.TrimSpace(got) != "0" {
-			t.Errorf("backups left: %s", h.sh("ls -l /var/lib/tend/backups"))
+		kmIs(h, load, "")
+		kmIs(h, options, "")
+		if !kmLive(h, "dummy") {
+			t.Error("the removal unloaded dummy")
 		}
 	})
 }
 
-func TestKernelModuleAdopted(t *testing.T) {
+// A module loaded before tend, with a file by hand at tend's path, beside
+// one that is not: both are set, and removal treats them alike.
+func TestKernelModuleLoadedBefore(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		kmSkipLoaded(t, h, "8021q", "tcp_bbr")
 		kmDir(h, kmLoadDir)
-		kmLoad(h, "8021q")
+		h.sh("modprobe 8021q")
 		h.fixture(`printf '# by hand\n8021q\n' > `+kmLoadPath("8021q"), "rm -f "+kmLoadPath("8021q"))
-		sum := h.sh("sha256sum < " + kmLoadPath("8021q"))
 
 		g := h.graph(`
 kernel_module "m" {
   for_each = toset(["8021q", "tcp_bbr"])
   name     = each.key
 }`)
-		if got := kmSummary(h.apply(g)); got != `kernel_module.m["8021q"]:create(adopt) kernel_module.m["tcp_bbr"]:create` {
+		if got := kmSummary(h.apply(g)); got != `kernel_module.m["8021q"]:create kernel_module.m["tcp_bbr"]:create` {
 			t.Fatalf("apply: %s", got)
 		}
 		kmIs(h, kmLoadPath("8021q"), "8021q\n")
@@ -244,37 +246,13 @@ kernel_module "m" {
 		}
 
 		h.apply(h.graph(""))
-		if kmLive(h, "tcp_bbr") {
-			t.Error("tcp_bbr is still loaded")
+		for _, m := range []string{"tcp_bbr", "8021q"} {
+			if !kmLive(h, m) {
+				t.Errorf("the removal unloaded %s", m)
+			}
+			kmIs(h, kmLoadPath(m), "")
+			kmIs(h, kmProbePath(m), "")
 		}
-		if !kmLive(h, "8021q") {
-			t.Error("8021q, loaded before tend, was unloaded")
-		}
-		if got := h.sh("sha256sum < " + kmLoadPath("8021q")); got != sum {
-			t.Errorf("tend-8021q.conf is not the original: %q", h.sh("cat "+kmLoadPath("8021q")))
-		}
-		kmIs(h, kmLoadPath("tcp_bbr"), "")
-		kmIs(h, kmProbePath("tcp_bbr"), "")
-		kmIs(h, kmProbePath("8021q"), "")
-	})
-}
-
-func TestKernelModuleInUse(t *testing.T) {
-	onHosts(t, droplets, func(t *testing.T, h *host) {
-		kmSkipLoaded(t, h, "llc", "stp")
-		if got := summary(h.apply(h.graph(`
-kernel_module "llc" {
-  name = "llc"
-}`))); got != "kernel_module.llc:create" {
-			t.Fatalf("create: %s", got)
-		}
-		kmLoad(h, "stp")
-		h.apply(h.graph(""))
-		if !kmLive(h, "llc") {
-			t.Error("llc, which stp uses, was unloaded")
-		}
-		kmIs(h, kmLoadPath("llc"), "")
-		kmIs(h, kmProbePath("llc"), "")
 	})
 }
 
@@ -286,7 +264,7 @@ func TestKernelModuleBuiltin(t *testing.T) {
 		if got := summary(h.apply(h.graph(`
 kernel_module "cubic" {
   name = "tcp_cubic"
-}`))); got != "kernel_module.cubic:create(adopt)" {
+}`))); got != "kernel_module.cubic:create" {
 			t.Fatalf("create: %s", got)
 		}
 		kmIs(h, kmLoadPath("tcp_cubic"), "tcp_cubic\n")
@@ -353,7 +331,7 @@ kernel_module "m" {
 func TestKernelModuleAbsent(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		kmSkipLoaded(t, h, "dummy")
-		kmLoad(h, "dummy")
+		h.sh("modprobe dummy")
 		g := h.graph(`
 kernel_module "dummy" {
   name   = "dummy"
@@ -361,7 +339,7 @@ kernel_module "dummy" {
 }`)
 		options := kmProbePath("dummy")
 		block := "blacklist dummy\ninstall dummy /bin/false\n"
-		if got := summary(h.apply(g)); got != "kernel_module.dummy:create(adopt)" {
+		if got := summary(h.apply(g)); got != "kernel_module.dummy:create" {
 			t.Fatalf("create: %s", got)
 		}
 		if h.exists("/sys/module/dummy") {
@@ -394,11 +372,13 @@ kernel_module "dummy" {
 		h.apply(g)
 		kmIs(h, options, block)
 
+		// Removed: the block goes, and the module stays unloaded.
 		h.apply(h.graph(""))
 		kmIs(h, options, "")
-		if !kmLive(h, "dummy") {
-			t.Fatal("dummy, loaded before tend, was not loaded again")
+		if kmLive(h, "dummy") {
+			t.Fatal("the removal loaded dummy")
 		}
+		h.sh("modprobe dummy")
 	})
 }
 
@@ -411,7 +391,7 @@ kernel_module "missing" {
   name   = "tend_e2e_missing"
   absent = true
 }`)
-		if got := summary(h.apply(g)); got != "kernel_module.missing:create(adopt)" {
+		if got := summary(h.apply(g)); got != "kernel_module.missing:create" {
 			t.Fatalf("create: %s", got)
 		}
 		kmIs(h, kmProbePath("tend_e2e_missing"), "blacklist tend_e2e_missing\ninstall tend_e2e_missing /bin/false\n")
@@ -423,7 +403,7 @@ kernel_module "missing" {
 func TestKernelModuleAbsentInUse(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		kmSkipLoaded(t, h, "llc", "stp")
-		kmLoad(h, "stp")
+		h.sh("modprobe stp")
 		g := h.graph(`
 kernel_module "llc" {
   name   = "llc"
@@ -438,7 +418,7 @@ kernel_module "llc" {
 		}
 		kmIs(h, kmProbePath("llc"), "")
 		kmIs(h, kmLoadPath("llc"), "")
-		if got := summary(h.plan(g)); got != "kernel_module.llc:create(adopt)" {
+		if got := summary(h.plan(g)); got != "kernel_module.llc:create" {
 			t.Errorf("the next plan: %s", got)
 		}
 	})
@@ -454,14 +434,14 @@ func TestKernelModuleAbsentKeepsBridges(t *testing.T) {
 			t.Skip("br_netfilter is not installed here")
 		}
 		kmSkipLoaded(t, h, "br_netfilter")
-		kmLoad(h, "br_netfilter")
+		h.sh("modprobe br_netfilter")
 		h.fixture("ip link add tendbr0 type bridge", "! ip link show tendbr0 >/dev/null 2>&1 || ip link del tendbr0")
 		g := h.graph(`
 kernel_module "brnf" {
   name   = "br_netfilter"
   absent = true
 }`)
-		if got := summary(h.apply(g)); got != "kernel_module.brnf:create(adopt)" {
+		if got := summary(h.apply(g)); got != "kernel_module.brnf:create" {
 			t.Fatalf("create: %s", got)
 		}
 		if kmLive(h, "br_netfilter") {
@@ -479,7 +459,7 @@ kernel_module "brnf" {
 func TestKernelModuleAbsentKeepsManaged(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		kmSkipLoaded(t, h, "stp")
-		kmLoad(h, "stp")
+		h.sh("modprobe stp")
 		g := h.graph(`
 kernel_module "llc" {
   name = "llc"
@@ -490,7 +470,7 @@ kernel_module "stp" {
   absent     = true
   depends_on = [kernel_module.llc]
 }`)
-		if got := kmSummary(h.apply(g)); got != "kernel_module.llc:create(adopt) kernel_module.stp:create(adopt)" {
+		if got := kmSummary(h.apply(g)); got != "kernel_module.llc:create kernel_module.stp:create" {
 			t.Fatalf("apply: %s", got)
 		}
 		if kmLive(h, "stp") {
@@ -538,9 +518,6 @@ kernel_module "dummy" {
 		kmIs(h, options, "")
 
 		h.apply(h.graph(""))
-		if h.exists("/sys/module/dummy") {
-			t.Error("dummy, which tend loaded first, is still loaded")
-		}
 		kmIs(h, load, "")
 		kmIs(h, options, "")
 	})
@@ -554,7 +531,6 @@ kernel_module "dummy" {
 func TestKernelModuleAbsentEarlierInstall(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		kmSkipLoaded(t, h, "dummy")
-		h.fixture("true", "if [ -e /sys/module/dummy/initstate ]; then rmmod dummy; fi")
 		conf := kmProbeDir + "/aa-tend-e2e.conf"
 		h.fixture(": > "+conf, "rm -f "+conf)
 		options, block := kmProbePath("dummy"), "blacklist dummy\ninstall dummy /bin/false\n"
@@ -585,7 +561,7 @@ kernel_module "dummy" {
 		}
 
 		h.sh("echo 'install dummy /bin/true' > " + conf)
-		if got := summary(h.apply(g)); got != "kernel_module.dummy:create(adopt)" {
+		if got := summary(h.apply(g)); got != "kernel_module.dummy:create" {
 			t.Fatalf("create: %s", got)
 		}
 		kmIs(h, options, block)
@@ -678,9 +654,6 @@ kernel_module "dummy" {
 		}
 
 		h.apply(h.graph(""))
-		if kmLive(h, "dummy") {
-			t.Error("dummy, which tend loaded, is still loaded")
-		}
 		kmIs(h, load, "")
 		kmIs(h, options, "")
 	})
@@ -688,13 +661,13 @@ kernel_module "dummy" {
 
 // TestKernelModuleInstallLoadsNothing: another file's install command that
 // loads nothing, as CIS writes them, keeps the module from loading at boot,
-// as a blacklist does: adopting the loaded module fails, naming it, and
+// as a blacklist does: a create fails for the loaded module, naming it, and
 // leaves the module loaded and no file of tend's. Added later, it is a
 // change on blocked.
 func TestKernelModuleInstallLoadsNothing(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		kmSkipLoaded(t, h, "dummy")
-		kmLoad(h, "dummy")
+		h.sh("modprobe dummy")
 		conf := kmProbeDir + "/zz-tend-e2e.conf"
 		h.fixture(": > "+conf, "rm -f "+conf)
 		g := h.graph(`
@@ -716,18 +689,13 @@ kernel_module "dummy" {
 		}
 
 		h.sh(": > " + conf)
-		if got := summary(h.apply(g)); got != "kernel_module.dummy:create(adopt)" {
+		if got := summary(h.apply(g)); got != "kernel_module.dummy:create" {
 			t.Fatalf("create: %s", got)
 		}
 		h.sh("echo 'install dummy /bin/false' > " + conf)
 		p := h.plan(g)
 		if got := kmDrift(p, "kernel_module.dummy"); got != "blocked: <nil> -> true" || summary(p) != "kernel_module.dummy:update" {
 			t.Fatalf("after the line: %s, drift %q", summary(p), got)
-		}
-		h.sh(": > " + conf)
-		h.apply(h.graph(""))
-		if !kmLive(h, "dummy") {
-			t.Error("dummy, loaded before tend, was unloaded")
 		}
 	})
 }
@@ -803,12 +771,15 @@ func TestKernelModuleInitramfs(t *testing.T) {
 			kmSkipLoaded(t, h, "raid0")
 			conf := "/etc/dracut.conf.d/zz-tend-e2e.conf"
 			h.fixture(`printf '%s\n' 'hostonly="yes"' 'force_drivers+=" raid0 "' > `+conf+` && dracut --force`,
-				"rm -f "+conf+" && dracut --force && for m in "+strings.Join(kmModules(h, "raid0"), " ")+"; do if [ -e /sys/module/$m/initstate ]; then rmmod $m || exit 1; fi; done")
+				"rm -f "+conf+" && dracut --force")
 			h.reboot()
 		}
 		listing, ok := kmInitramfs(h)
 		if !ok || !kmLive(h, "raid0") || !strings.Contains(listing, "/raid0.ko") {
 			t.Skip("raid0 is not loaded from an initramfs that copies /etc/modprobe.d here")
+		}
+		if h.root("command -v dracut").Run() != nil {
+			h.fixture("true", "modprobe raid0")
 		}
 		tendFile := "etc/modprobe.d/tend-raid0.conf"
 		cfg := func(attrs string) *graph.Graph {
@@ -821,7 +792,7 @@ kernel_module "raid0" {
 		layout := "/sys/module/raid0/parameters/default_layout"
 
 		g := cfg(`params = { default_layout = 2 }`)
-		if got := summary(h.apply(g)); got != "kernel_module.raid0:create(adopt)" {
+		if got := summary(h.apply(g)); got != "kernel_module.raid0:create" {
 			t.Fatalf("create: %s", got)
 		}
 		if l, _ := kmInitramfs(h); !strings.Contains(l, tendFile) {
@@ -851,9 +822,6 @@ kernel_module "raid0" {
 		}
 
 		h.apply(h.graph(""))
-		if !kmLive(h, "raid0") {
-			t.Error("raid0, loaded before tend, was not loaded again")
-		}
 		if l, _ := kmInitramfs(h); strings.Contains(l, tendFile) {
 			t.Errorf("the initramfs still holds %s", tendFile)
 		}
@@ -862,8 +830,7 @@ kernel_module "raid0" {
 
 // TestKernelModuleInitramfsUpdateFails: a failed initramfs build in an
 // update (initramfs-tools hosts whose image holds 8021q) puts back the
-// files and the module as the update found them, so the next plan shows the
-// update again and no change outside tend.
+// files as the update found them, so the next plan shows the update again.
 func TestKernelModuleInitramfsUpdateFails(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		if h.root("command -v update-initramfs && ! command -v dracut").Run() != nil {
@@ -873,7 +840,7 @@ func TestKernelModuleInitramfsUpdateFails(t *testing.T) {
 			t.Skip("the initramfs does not hold 8021q")
 		}
 		kmSkipLoaded(t, h, "8021q")
-		kmLoad(h, "8021q")
+		h.sh("modprobe 8021q")
 		hook := "/etc/initramfs-tools/hooks/zz-tend-e2e"
 		h.fixture("true", "rm -f "+hook+" && update-initramfs -u >/dev/null 2>&1")
 		cfg := func(absent bool) *graph.Graph {
@@ -884,7 +851,7 @@ kernel_module "vlan" {
 }`, absent))
 		}
 		load, options := kmLoadPath("8021q"), kmProbePath("8021q")
-		if got := summary(h.apply(cfg(false))); got != "kernel_module.vlan:create(adopt)" {
+		if got := summary(h.apply(cfg(false))); got != "kernel_module.vlan:create" {
 			t.Fatalf("create: %s", got)
 		}
 
@@ -892,12 +859,9 @@ kernel_module "vlan" {
 		if err := kmApplyErr(h, cfg(true)); err == nil || !strings.Contains(err.Error(), "update-initramfs") {
 			t.Fatalf("absent on, the build failing: %v", err)
 		}
-		if !kmLive(h, "8021q") {
-			t.Error("the failed update left 8021q unloaded")
-		}
 		kmIs(h, load, "8021q\n")
 		kmIs(h, options, "")
-		if p := h.plan(cfg(true)); summary(p) != "kernel_module.vlan:update" || p.HasDrift() {
+		if p := h.plan(cfg(true)); summary(p) != "kernel_module.vlan:update" {
 			t.Fatalf("after the failed update: %s, drift %q", summary(p), kmDrift(p, "kernel_module.vlan"))
 		}
 
@@ -907,10 +871,6 @@ kernel_module "vlan" {
 		}
 		if kmLive(h, "8021q") {
 			t.Error("8021q is still loaded")
-		}
-		h.apply(h.graph(""))
-		if !kmLive(h, "8021q") {
-			t.Error("8021q, loaded before tend, was not loaded again")
 		}
 	})
 }

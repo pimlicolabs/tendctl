@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
@@ -121,14 +120,14 @@ func TestLocaleLifecycle(t *testing.T) {
 			t.Fatalf("eo not compiled again: %s", h.sh("locale -a"))
 		}
 
-		// Removing it disables and deletes it; on the RHEL family the
-		// langpack stays.
+		// Removing it disables and deletes it; on the RHEL family, where it
+		// is a setting, the langpack stays.
 		if got := summary(h.apply(h.graph(""))); got != "locale.eo:delete" {
 			t.Fatalf("got %s", got)
 		}
 		if h.family == "debian" {
 			if localeSum(h, "/etc/locale.gen") != before {
-				t.Fatalf("/etc/locale.gen not restored: %s", h.sh("grep -n eo /etc/locale.gen"))
+				t.Fatalf("eo is not disabled as the package wrote it: %s", h.sh("grep -n eo /etc/locale.gen"))
 			}
 			if localeInArchive(h, "eo") || localeInArchive(h, "eo.utf8") {
 				t.Fatalf("eo still in the archive: %s", h.sh("localedef --list-archive"))
@@ -142,84 +141,16 @@ func TestLocaleLifecycle(t *testing.T) {
 	})
 }
 
-func TestLocaleAdoptedIsRestored(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		localeSetup(h)
-		if h.family == "rhel" {
-			// The langpack is there before tend: adopted as it is, and left
-			// installed.
-			if h.root("rpm -q --quiet glibc-langpack-pt").Run() != nil {
-				h.fixture("dnf -y -q install glibc-langpack-pt", "dnf -y -q remove glibc-langpack-pt")
-			}
-			p := h.apply(h.graph(`locale "pt" { name = "pt_BR" }`))
-			if got := summary(p); got != "locale.pt:create(adopt)" || len(p.Changes[0].Diff) != 0 {
-				t.Fatalf("got %s %+v", got, p.Changes)
-			}
-			if got := summary(h.apply(h.graph(""))); got != "locale.pt:delete" {
-				t.Fatalf("got %s", got)
-			}
-			h.sh("rpm -q glibc-langpack-pt")
-			if !localeOn(h, "pt_BR") {
-				t.Fatal("pt_BR gone")
-			}
-			return
-		}
-
-		// pt_BR compiled by hand, not enabled: adopted, enabled, and
-		// disabled again at removal, still compiled.
-		if !localeOn(h, "pt_BR") {
-			h.fixture("localedef -i pt_BR -f ISO-8859-1 pt_BR", "localedef --delete-from-archive pt_BR pt_BR.iso88591")
-		}
-		// de_CH.UTF-8 enabled and compiled by hand: adopted with no change,
-		// and left as it is.
-		if !localeEnabled(h, "de_CH.UTF-8 UTF-8") {
-			h.fixture("sed -i 's/^# de_CH.UTF-8 UTF-8$/de_CH.UTF-8 UTF-8/' /etc/locale.gen && locale-gen --keep-existing",
-				"sed -i 's/^de_CH.UTF-8 UTF-8$/# de_CH.UTF-8 UTF-8/' /etc/locale.gen && localedef --delete-from-archive de_CH.utf8")
-		}
-		before := localeSum(h, "/etc/locale.gen")
-		p := h.apply(h.graph(`
-locale "pt" { name = "pt_BR" }
-locale "de" { name = "de_CH.UTF-8" }`))
-		if got := summary(p); got != "locale.de:create(adopt) locale.pt:create(adopt)" && got != "locale.pt:create(adopt) locale.de:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		for _, c := range p.Changes {
-			want := 0
-			if c.Address == "locale.pt" {
-				want = 1
-			}
-			if len(c.Diff) != want || want == 1 && c.Diff[0].Attr != "enabled" {
-				t.Fatalf("%s: %+v", c.Address, c.Diff)
-			}
-		}
-		if !localeEnabled(h, "pt_BR ISO-8859-1") {
-			t.Fatal("pt_BR not enabled")
-		}
-
-		if got := summary(h.apply(h.graph(""))); got != "locale.de:delete locale.pt:delete" && got != "locale.pt:delete locale.de:delete" {
-			t.Fatalf("got %s", got)
-		}
-		if localeSum(h, "/etc/locale.gen") != before {
-			t.Fatalf("/etc/locale.gen not restored: %s", h.sh("grep -n 'pt_BR\\|de_CH' /etc/locale.gen"))
-		}
-		if h.root("grep -qxF '# pt_BR ISO-8859-1' /etc/locale.gen").Run() != nil || !localeEnabled(h, "de_CH.UTF-8 UTF-8") {
-			t.Fatal("lines not restored")
-		}
-		if !localeOn(h, "pt_BR") || !localeOn(h, "de_CH.utf8") {
-			t.Fatalf("an adopted locale was deleted: %s", h.sh("locale -a"))
-		}
-	})
-}
-
-// tend own marks adopted locales owned, so removing them disables and
-// deletes them, as for locales tend created, although own cleared what
-// they were before: pt_BR compiled by hand with its line commented, and
-// de_CH.UTF-8 enabled and compiled by hand. /etc/locale.gen comes back as
-// the package wrote it, and the archive loses both, pt_BR's alias too.
-func TestLocaleOwnedIsDeleted(t *testing.T) {
+// On the Debian family a locale that is there is adopted: pt_BR, compiled by
+// hand with its line commented, and de_CH.UTF-8, enabled and compiled by
+// hand. Removing one needs a decision: forget leaves it, delete disables
+// and deletes it, pt_BR's alias too, and leaves /etc/locale.gen as the
+// package wrote it.
+func TestLocaleAdopted(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		localeSetup(h)
-		for _, n := range []string{"pt_BR", "pt_BR.iso88591", "de_CH.utf8"} {
+		names := []string{"pt_BR", "pt_BR.iso88591", "de_CH.utf8"}
+		for _, n := range names {
 			if localeOn(h, n) {
 				t.Skipf("%s is compiled already", n)
 			}
@@ -233,29 +164,99 @@ func TestLocaleOwnedIsDeleted(t *testing.T) {
 		h.fixture("localedef -i pt_BR -f ISO-8859-1 pt_BR", "localedef --delete-from-archive pt_BR pt_BR.iso88591")
 		h.fixture("sed -i 's/^# de_CH.UTF-8 UTF-8$/de_CH.UTF-8 UTF-8/' /etc/locale.gen && locale-gen --keep-existing",
 			"localedef --delete-from-archive de_CH.utf8")
-		const both = `
+		cfg := h.graph(`
 locale "pt" { name = "pt_BR" }
-locale "de" { name = "de_CH.UTF-8" }`
-		cfg := h.graph(both)
-		p := h.apply(cfg)
-		if got := summary(p); got != "locale.de:create(adopt) locale.pt:create(adopt)" && got != "locale.pt:create(adopt) locale.de:create(adopt)" {
-			t.Fatalf("got %s", got)
+locale "de" { name = "de_CH.UTF-8" }`)
+		adopt := func() {
+			t.Helper()
+			p := h.apply(cfg)
+			if got := summary(p); got != "locale.de:create(adopt) locale.pt:create(adopt)" && got != "locale.pt:create(adopt) locale.de:create(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+			if !localeEnabled(h, "pt_BR ISO-8859-1") || !localeEnabled(h, "de_CH.UTF-8 UTF-8") {
+				t.Fatal("not enabled")
+			}
 		}
-		cfg = h.graph(both + imported("locale.pt") + imported("locale.de"))
-		if p := h.apply(cfg); p.Count(engine.Import) != 2 || len(p.Changes) != 2 {
-			t.Fatalf("import: %s", summary(p))
+		adopt()
+		h.undecided(h.graph(removed("locale.de", "delete")), "locale.pt")
+
+		h.apply(h.graph(removed("locale.de", "forget") + removed("locale.pt", "forget")))
+		if !localeEnabled(h, "pt_BR ISO-8859-1") || !localeEnabled(h, "de_CH.UTF-8 UTF-8") || !localeOn(h, "pt_BR") || !localeOn(h, "de_CH.utf8") {
+			t.Fatalf("a forgotten locale is gone: %s", h.sh("locale -a"))
 		}
 
-		if got := summary(h.apply(h.graph(""))); got != "locale.de:delete locale.pt:delete" && got != "locale.pt:delete locale.de:delete" {
-			t.Fatalf("got %s", got)
-		}
+		adopt()
+		h.apply(h.graph(removed("locale.de", "delete") + removed("locale.pt", "delete")))
 		if localeSum(h, "/etc/locale.gen") != before {
 			t.Errorf("/etc/locale.gen not as the package wrote it: %s", h.sh("grep -n '^#* *pt_BR \\|^#* *de_CH.UTF-8 ' /etc/locale.gen"))
 		}
-		for _, n := range []string{"pt_BR", "pt_BR.iso88591", "de_CH.utf8"} {
+		for _, n := range names {
 			if localeInArchive(h, n) {
 				t.Errorf("%s still in the archive: %s", n, h.sh("localedef --list-archive"))
 			}
+		}
+	})
+}
+
+// locale-gen stores a locale under its names in locale.alias too, where the
+// host has that file: de_DE also as deutsch and german. Removal deletes them
+// all, and the archive is as before.
+func TestLocaleAliases(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		localeSetup(h)
+		if localeOn(h, "de_DE") || localeOn(h, "deutsch") {
+			t.Skip("de_DE is compiled already")
+		}
+		archive := func() string { return h.sh("localedef --list-archive 2>/dev/null || true") }
+		before := archive()
+		if got := summary(h.apply(h.graph(`locale "de" { name = "de_DE" }`))); got != "locale.de:create" {
+			t.Fatalf("got %s", got)
+		}
+		t.Logf("in the archive: %q", archive())
+		h.apply(h.graph(""))
+		if got := archive(); got != before {
+			t.Fatalf("the archive holds %q, before %q", got, before)
+		}
+	})
+}
+
+// A locale compiled outside the archive is not tend's to find and delete:
+// the removal says so, and can forget it.
+func TestLocaleOutsideTheArchive(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		localeSetup(h)
+		if localeOn(h, "eo") || localeOn(h, "eo.utf8") {
+			t.Skip("eo is compiled already")
+		}
+		h.fixture("localedef --no-archive -i eo -f UTF-8 eo", "rm -rf /usr/lib/locale/eo /usr/lib/locale/eo.utf8")
+		if got := summary(h.apply(h.graph(`locale "eo" { name = "eo" }`))); got != "locale.eo:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		err := localeApplyErr(h, h.graph(removed("locale.eo", "delete")))
+		if !strings.Contains(err.Error(), "eo is compiled outside the locale archive") {
+			t.Fatalf("err %v", err)
+		}
+		h.apply(h.graph(removed("locale.eo", "forget")))
+	})
+}
+
+// On the RHEL family a locale is a setting: one that is there is not
+// adopted, and removing it needs no decision and leaves the langpack.
+func TestLocaleLangpackThere(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		if h.root("rpm -q --quiet glibc-langpack-pt").Run() != nil {
+			h.fixture("dnf -y -q install glibc-langpack-pt", "dnf -y -q remove glibc-langpack-pt")
+		}
+		p := h.apply(h.graph(`locale "pt" { name = "pt_BR" }`))
+		if got := summary(p); got != "locale.pt:create" || len(p.Changes[0].Diff) != 0 {
+			t.Fatalf("got %s %+v", got, p.Changes)
+		}
+		if got := summary(h.apply(h.graph(""))); got != "locale.pt:delete" {
+			t.Fatalf("got %s", got)
+		}
+		h.sh("rpm -q glibc-langpack-pt")
+		if !localeOn(h, "pt_BR") {
+			t.Fatal("pt_BR gone")
 		}
 	})
 }
@@ -329,7 +330,7 @@ locale "l" {
 		}
 		if h.family == "debian" {
 			if localeSum(h, "/etc/locale.gen") != gen {
-				t.Fatal("/etc/locale.gen not restored")
+				t.Fatal("/etc/locale.gen is not as the package wrote it")
 			}
 			for i, n := range listed {
 				if localeOn(h, n) != had[i] {
@@ -359,7 +360,7 @@ func TestLocaleCustomSource(t *testing.T) {
 				made += " " + d
 			}
 		}
-		undo := "rm -f " + dir + "/locales/en_US@tend " + dir + "/locales/en_US@tendbad && sed -i '/@tend/d' " + dir + "/SUPPORTED" +
+		undo := "sed -i '/@tend/d' /etc/locale.gen && rm -f " + dir + "/locales/en_US@tend " + dir + "/locales/en_US@tendbad && sed -i '/@tend/d' " + dir + "/SUPPORTED" +
 			" && { [ -s " + dir + "/SUPPORTED ] || rm -f " + dir + "/SUPPORTED; }"
 		if made != "" {
 			undo += " && rmdir" + made
@@ -367,7 +368,6 @@ func TestLocaleCustomSource(t *testing.T) {
 		h.fixture("mkdir -p "+dir+"/locales && printf '%s' "+quote(src.String())+" > "+dir+"/locales/en_US@tend"+
 			" && printf 'LC_CTYPE\\ncopy \"tend_missing\"\\nEND LC_CTYPE\\n' > "+dir+"/locales/en_US@tendbad"+
 			" && printf 'en_US@tend UTF-8\\nen_US@tendbad UTF-8\\n' >> "+dir+"/SUPPORTED", undo)
-		before := localeSum(h, "/etc/locale.gen")
 
 		// Appended from SUPPORTED, and compiled from the source.
 		if got := summary(h.apply(h.graph(`locale "custom" { name = "en_US@tend" }`))); got != "locale.custom:create" {
@@ -379,20 +379,21 @@ func TestLocaleCustomSource(t *testing.T) {
 		if got := summary(h.apply(h.graph(""))); got != "locale.custom:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if localeSum(h, "/etc/locale.gen") != before {
-			t.Fatal("the line was not removed")
+		if localeEnabled(h, "en_US@tend UTF-8") {
+			t.Fatal("still enabled")
 		}
 		if localeInArchive(h, "en_US@tend") || localeInArchive(h, "en_US.utf8@tend") {
 			t.Fatalf("still compiled: %s", h.sh("localedef --list-archive"))
 		}
 
-		// A source localedef rejects: the apply fails, and the line goes.
+		// A source localedef rejects: the apply fails, and does not
+		// leave it enabled.
 		err := localeApplyErr(h, h.graph(`locale "bad" { name = "en_US@tendbad" }`))
 		if !strings.Contains(err.Error(), "locale-gen did not compile en_US@tendbad") {
 			t.Fatalf("err %v", err)
 		}
-		if localeSum(h, "/etc/locale.gen") != before {
-			t.Fatalf("/etc/locale.gen changed: %s", h.sh("tail -3 /etc/locale.gen"))
+		if localeEnabled(h, "en_US@tendbad UTF-8") {
+			t.Fatal("en_US@tendbad left enabled")
 		}
 	})
 }
@@ -429,11 +430,12 @@ locale "lu" { name = "de_LU.UTF-8" }
 locale "li" { name = "de_LI.UTF-8" }`))); got != "locale.li:create" {
 			t.Fatalf("got %s", got)
 		}
-		// The language pack comes to need de_LI too: removal keeps it.
+		// The language pack comes to need de_LI too: removal disables both and
+		// keeps them.
 		h.sh("printf 'de_LI.UTF-8 UTF-8\\n' >> " + list)
-		h.apply(h.graph(""))
+		h.apply(h.graph(removed("locale.lu", "delete")))
 		if localeSum(h, "/etc/locale.gen") != before {
-			t.Fatal("/etc/locale.gen not restored")
+			t.Fatal("/etc/locale.gen is not as the package wrote it")
 		}
 		if !localeOn(h, "de_LU.utf8") || !localeOn(h, "de_LI.utf8") {
 			t.Fatalf("a locale the language pack needs was deleted: %s", h.sh("locale -a"))
@@ -532,6 +534,23 @@ func localeLang(h *host, f string) string {
 	return h.sh("unset LANG; . " + f + "; printf %s \"$LANG\"")
 }
 
+// localeKeepLang puts the host's LANG back after the test, with PID 1's:
+// removing a system_locale leaves it.
+func localeKeepLang(h *host) {
+	h.t.Helper()
+	if !h.shared {
+		return
+	}
+	f, saved := localeLangFile(h), "/var/tmp/tend-e2e-lang"
+	env := "unset-environment LANG"
+	for line := range strings.Lines(h.sh("systemctl show-environment")) {
+		if strings.HasPrefix(line, "LANG=") {
+			env = "set-environment " + quote(strings.TrimSpace(line))
+		}
+	}
+	h.fixture("cp -p "+f+" "+saved, "cat "+saved+" > "+f+" && rm -f "+saved+" && systemctl "+env+" && systemctl stop systemd-localed.service")
+}
+
 func TestSystemLocale(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		// One per host.
@@ -543,16 +562,13 @@ system_locale "b" { lang = "C.UTF-8" }`))
 		}
 
 		localeSetup(h, "de")
+		had := localeOn(h, "de_CH.utf8")
 		f := localeLangFile(h)
 		booted := h.root("test -d /run/systemd/system").Run() == nil
-		orig := ""
-		if h.exists(f) {
-			orig = localeLang(h, f)
-		}
+		localeKeepLang(h)
 		// Another variable in the file, which tend leaves alone.
 		h.fixture("printf 'LC_TIME=C.UTF-8\\n' >> "+f, "sed -i --follow-symlinks '/^LC_TIME=C.UTF-8$/d' "+f)
 		link := h.root("test -L "+f).Run() == nil
-		before := localeSum(h, f)
 
 		cfg := func(lang string) *graph.Graph {
 			return h.graph(`
@@ -562,7 +578,7 @@ system_locale "l" {
   depends_on = [locale.l]
 }`)
 		}
-		if got := summary(h.apply(cfg("de_CH.UTF-8"))); !strings.Contains(got, "system_locale.l:create(adopt)") {
+		if got := summary(h.apply(cfg("de_CH.UTF-8"))); !strings.Contains(got, "system_locale.l:create") {
 			t.Fatalf("got %s", got)
 		}
 		check := func(want string) {
@@ -608,17 +624,27 @@ system_locale "l" {
 			}
 		}
 
-		// Removal puts back the file as it was, and PID 1's LANG.
-		h.apply(h.graph(""))
-		if localeSum(h, f) != before {
-			t.Fatalf("%s not restored: %s", f, h.sh("cat "+f))
+		// Removal leaves LANG, and needs no decision.
+		h.apply(h.graph(`locale "l" { name = "de_CH.UTF-8" }`))
+		check("de_CH.UTF-8")
+		if had || h.family != "debian" {
+			return
 		}
-		check(orig)
-		if booted {
-			env := h.sh("systemctl show-environment")
-			if orig != "" && !strings.Contains(env, "LANG="+orig+"\n") || orig == "" && strings.Contains(env, "LANG=") {
-				t.Fatalf("PID 1, LANG %q before: %s", orig, env)
-			}
+
+		// LANG names the locale, so removing that leaves it as it is.
+		h.apply(h.graph(""))
+		check("de_CH.UTF-8")
+		if !localeOn(h, "de_CH.utf8") || !localeEnabled(h, "de_CH.UTF-8 UTF-8") {
+			t.Fatal("the removal deleted the host's default locale")
+		}
+		// Removed as the config moves LANG to another, it goes.
+		if got := summary(h.apply(cfg("de_CH.UTF-8"))); !strings.Contains(got, "locale.l:create(adopt)") {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(`system_locale "l" { lang = "C.UTF-8" }` + removed("locale.l", "delete")))
+		check("C.UTF-8")
+		if localeInArchive(h, "de_CH.utf8") || localeEnabled(h, "de_CH.UTF-8 UTF-8") {
+			t.Fatal("de_CH.UTF-8 is left")
 		}
 	})
 }
@@ -635,9 +661,9 @@ func localeOtherLangs(orig string) [2]string {
 	return langs
 }
 
-// systemd-localed masked, as some hardening does: an apply and a removal
-// work whether localed was stopped when it was masked or still runs.
-// (try-restart of a masked unit fails before systemd 255.)
+// systemd-localed masked, as some hardening does: an apply works whether
+// localed was stopped when it was masked or still runs. (try-restart of a
+// masked unit fails before systemd 255.)
 func TestSystemLocaleMaskedLocaled(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		f := localeLangFile(h)
@@ -645,9 +671,10 @@ func TestSystemLocaleMaskedLocaled(t *testing.T) {
 		if h.exists(f) {
 			orig = localeLang(h, f)
 		}
-		lang := localeOtherLangs(orig)[0]
+		localeKeepLang(h)
 		h.fixture("true", "systemctl unmask systemd-localed.service")
-		for _, running := range []bool{false, true} {
+		for i, running := range []bool{false, true} {
+			lang := localeOtherLangs(orig)[i]
 			if running {
 				// localed answers a query, then is masked: it runs on.
 				h.sh("systemctl unmask systemd-localed.service && localectl status >/dev/null && systemctl mask systemd-localed.service && systemctl is-active --quiet systemd-localed.service")
@@ -660,10 +687,6 @@ func TestSystemLocaleMaskedLocaled(t *testing.T) {
 			}
 			if !strings.Contains(h.sh("systemctl show-environment"), "LANG="+lang+"\n") {
 				t.Fatalf("running %v: PID 1: %s", running, h.sh("systemctl show-environment"))
-			}
-			h.apply(h.graph(""))
-			if got := localeLang(h, f); got != orig {
-				t.Fatalf("running %v: LANG %q after removal, want %q", running, got, orig)
 			}
 		}
 	})
@@ -680,6 +703,7 @@ func TestSystemLocaleChangesInARow(t *testing.T) {
 		if h.exists(f) {
 			orig = localeLang(h, f)
 		}
+		localeKeepLang(h)
 		langs := localeOtherLangs(orig)
 		h.fixture("true", "systemctl reset-failed systemd-localed.service || true")
 		h.sh("localectl status >/dev/null")
@@ -693,10 +717,6 @@ func TestSystemLocaleChangesInARow(t *testing.T) {
 		}
 		if st := h.sh("localectl status"); !strings.Contains(st, "LANG="+lang+"\n") {
 			t.Fatalf("localed after the changes, want LANG=%s: %s", lang, st)
-		}
-		h.apply(h.graph(""))
-		if got := localeLang(h, f); got != orig {
-			t.Fatalf("LANG %q after removal, want %q", got, orig)
 		}
 	})
 }

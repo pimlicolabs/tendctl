@@ -1,11 +1,9 @@
 package resources
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -505,72 +503,24 @@ func TestSysctlSecret(t *testing.T) {
 	}
 }
 
-// A secret key's original value goes to a backup readable by root alone,
-// not into state; removal writes it back and removes the backup.
-func TestSysctlSecretOriginal(t *testing.T) {
+// A secret key's drop-in is readable by root alone, also where one that
+// reads the same was not, and state holds neither the host's key nor a copy
+// of it.
+func TestSysctlSecretDropIn(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("the drop-in is root's")
+	}
 	const hostKey, configKey = "0badc0de-11111111-22222222-33333333", "44444444-55555555-66666666-77777777"
 	_, proc := sysctlAt(t)
-	live := filepath.Join(proc, "net/ipv4/tcp_fastopen_key")
 	sysctlFiles(t, proc, map[string]string{"net/ipv4/tcp_fastopen_key": hostKey + "\n"})
-	c := &resource.Ctx{BackupDir: t.TempDir()}
 	s := sysctlSpec(t, "net.ipv4.tcp_fastopen_key", configKey)
-
-	// As root, Create succeeds; otherwise writing the drop-in fails at its
-	// owner, and Create puts back the key and removes the backup.
-	d, err := sysctlImpl{}.Create(c, s, &sysctlObserved{})
-	if err != nil {
-		t.Logf("create, not as root: %v", err)
-		if b, _ := os.ReadFile(live); string(b) != hostKey+"\n" {
-			t.Fatalf("live %q after a failed create", b)
-		}
-		if entries, _ := os.ReadDir(c.BackupDir); len(entries) != 0 {
-			t.Fatalf("backups left: %v", entries)
-		}
-		if d.OriginalBackup, err = backUpSecret(c, s, hostKey); err != nil {
-			t.Fatal(err)
-		}
-		sysctlFiles(t, proc, map[string]string{"net/ipv4/tcp_fastopen_key": configKey + "\n"})
-	} else if fi, err := os.Stat(s.dropInPath()); err != nil || fi.Mode().Perm() != 0o600 {
+	sysctlFiles(t, "/", map[string]string{s.dropInPath(): s.dropIn()})
+	d, _, err := Sysctl.Create(&resource.Ctx{}, s)
+	if err != nil || string(d) != "{}" {
+		t.Fatalf("%s, %v", d, err)
+	}
+	if fi, err := os.Stat(s.dropInPath()); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("drop-in: %v, %v", fi, err)
-	}
-	if b := string(sysctlJSON(t, d)); d.Original != nil || strings.Contains(b, hostKey) {
-		t.Fatalf("undo data %s", b)
-	}
-	if fi, err := os.Stat(d.OriginalBackup); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("backup: %v, %v", fi, err)
-	}
-	for range 2 {
-		if err := Sysctl.Delete(c, &state.Record{Spec: sysctlJSON(t, s), Data: sysctlJSON(t, d)}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if b, _ := os.ReadFile(live); string(b) != hostKey+"\n" {
-		t.Fatalf("live %q", b)
-	}
-	if entries, _ := os.ReadDir(c.BackupDir); len(entries) != 0 {
-		t.Fatalf("backups left: %v", entries)
-	}
-}
-
-// A tcp_fastopen_key the host had not set reads as zeros, which would be a
-// key anyone knows: removal writes a new random key instead.
-func TestSysctlFastOpenNoKey(t *testing.T) {
-	const configKey = "44444444-55555555-66666666-77777777"
-	_, proc := sysctlAt(t)
-	live := filepath.Join(proc, "net/ipv4/tcp_fastopen_key")
-	sysctlFiles(t, proc, map[string]string{"net/ipv4/tcp_fastopen_key": configKey + "\n"})
-	c := &resource.Ctx{BackupDir: t.TempDir()}
-	s := sysctlSpec(t, "net.ipv4.tcp_fastopen_key", configKey)
-	backup, err := backUpSecret(c, s, tfoNoKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := Sysctl.Delete(c, &state.Record{Spec: sysctlJSON(t, s), Data: sysctlJSON(t, sysctlData{OriginalBackup: backup})}); err != nil {
-		t.Fatal(err)
-	}
-	b, _ := os.ReadFile(live)
-	if got := sysctlFields(string(b)); got == tfoNoKey || got == configKey || !regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{8}){3}$`).MatchString(got) {
-		t.Fatalf("live %q", b)
 	}
 }
 
@@ -635,177 +585,76 @@ func TestSysctlReadLive(t *testing.T) {
 
 func TestSysctlSetLive(t *testing.T) {
 	_, proc := sysctlAt(t)
-	sysctlFiles(t, proc, map[string]string{"vm/swappiness": "60\n", "vm/dirty_bytes": "0\n"})
-	s := sysctlSpec(t, "vm.swappiness", "17")
-	b, err := readBefore(s)
-	if err != nil || b.value != "60" || b.coupled != nil {
-		t.Fatalf("%+v, %v", b, err)
-	}
-	if err := setLive(s, b); err != nil {
+	sysctlFiles(t, proc, map[string]string{"vm/swappiness": "60\n"})
+	if err := setLive(sysctlSpec(t, "vm.swappiness", "17")); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(proc, "vm/swappiness")); string(b) != "17\n" {
 		t.Fatalf("%q", b)
 	}
-	// vm.dirty_bytes's other, vm.dirty_ratio, does not exist here: left out.
-	if b, err := readBefore(sysctlSpec(t, "vm.dirty_bytes", "67108864")); err != nil || b.value != "0" || b.coupled != nil {
-		t.Fatalf("%+v, %v", b, err)
-	}
-	if _, err := readBefore(sysctlSpec(t, "vm.dirty_ratio", "17")); err == nil || !strings.HasPrefix(err.Error(), "no key vm.dirty_ratio ("+proc+"/vm/dirty_ratio does not exist): check its name, or load the module that provides it first, with a kernel_module in depends_on") {
+	if err := setLive(sysctlSpec(t, "vm.dirty_ratio", "17")); err == nil || !strings.HasPrefix(err.Error(), "no key vm.dirty_ratio ("+proc+"/vm/dirty_ratio does not exist): check its name, or load the module that provides it first, with a kernel_module in depends_on") {
 		t.Fatalf("error %v", err)
 	}
 }
 
-// The keys the kernel changes when a key is written, from its handlers.
-func TestSysctlCoupled(t *testing.T) {
+// A value read back otherwise than written fails, and the value before is
+// put back, unless it is tcp_fastopen_key's "no key": zeros written back
+// would be a key anyone knows. A regular file keeps the bytes a shorter
+// write leaves, which stands in for a kernel that reads another value.
+func TestSysctlSetLiveMisread(t *testing.T) {
 	_, proc := sysctlAt(t)
-	sysctlFiles(t, proc, map[string]string{
-		"net/ipv4/conf/all/":      "",
-		"net/ipv4/conf/default/":  "",
-		"net/ipv4/conf/eth0/":     "",
-		"net/ipv4/conf/eth0.100/": "",
-		"net/ipv4/conf/lo/":       "",
-		"net/ipv6/conf/all/":      "",
-		"net/ipv6/conf/default/":  "",
-		"net/ipv6/conf/eth0/":     "",
-	})
-	ipv4 := []string{"net.ipv4.conf.default.forwarding", "net.ipv4.conf.eth0.forwarding", "net.ipv4.conf.eth0/100.forwarding", "net.ipv4.conf.lo.forwarding", "net.ipv4.conf.all.accept_redirects"}
-	for key, want := range map[string][]string{
-		"vm.dirty_bytes":                                {"vm.dirty_ratio"},
-		"vm.dirty_ratio":                                {"vm.dirty_bytes"},
-		"vm.dirty_background_bytes":                     {"vm.dirty_background_ratio"},
-		"vm.dirty_background_ratio":                     {"vm.dirty_background_bytes"},
-		"vm.overcommit_kbytes":                          {"vm.overcommit_ratio"},
-		"vm.overcommit_ratio":                           {"vm.overcommit_kbytes"},
-		"net.ipv4.ip_forward":                           ipv4,
-		"net.ipv4.conf.all.forwarding":                  ipv4,
-		"net.ipv6.conf.all.forwarding":                  {"net.ipv6.conf.default.forwarding", "net.ipv6.conf.eth0.forwarding"},
-		"net.ipv6.conf.all.disable_ipv6":                {"net.ipv6.conf.default.disable_ipv6", "net.ipv6.conf.eth0.disable_ipv6"},
-		"net.ipv6.conf.all.addr_gen_mode":               {"net.ipv6.conf.default.addr_gen_mode", "net.ipv6.conf.eth0.addr_gen_mode"},
-		"net.ipv6.conf.all.ignore_routes_with_linkdown": {"net.ipv6.conf.default.ignore_routes_with_linkdown", "net.ipv6.conf.eth0.ignore_routes_with_linkdown"},
-		"vm.swappiness":                                 nil,
-		"net.ipv4.conf.eth0.forwarding":                 nil,
-		"net.ipv4.conf.default.forwarding":              nil,
-		"net.ipv6.conf.all.accept_ra":                   nil,
+	for _, tc := range []struct{ key, before, value, want string }{
+		{"vm.swappiness", "1000", "17", "1000"},
+		{"net.ipv4.tcp_fastopen_key", tfoNoKey, "1-2-3-4", "1-2-3-4"},
 	} {
-		if got, err := sysctlCoupled(key); err != nil || !reflect.DeepEqual(got, want) {
-			t.Errorf("%s: %q, %v; want %q", key, got, err, want)
+		s := sysctlSpec(t, tc.key, tc.value)
+		sysctlFiles(t, "/", map[string]string{s.procPath(): tc.before + "\n"})
+		err := setLive(s)
+		if err == nil || !strings.HasPrefix(err.Error(), "the kernel set "+tc.key+" to ") {
+			t.Fatalf("%s: error %v", tc.key, err)
+		}
+		b, _ := os.ReadFile(filepath.Join(proc, swapDots(tc.key)))
+		if got, _, _ := strings.Cut(string(b), "\n"); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.key, got, tc.want)
 		}
 	}
 }
 
-// Removal writes back, besides the key, the keys the kernel changed with
-// it, when the key itself differs; otherwise it leaves them.
-func TestSysctlDeleteRestoresCoupled(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		live      string
-		wantRatio string
-	}{
-		// A regular file keeps the bytes a shorter write leaves: one digit.
-		{"tend's value", "9\n", "20"},
-		// A person wrote dirty_ratio since, which zeroed dirty_bytes.
-		{"set back by hand", "0\n", "15"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, proc := sysctlAt(t)
-			sysctlFiles(t, proc, map[string]string{"vm/dirty_bytes": tc.live, "vm/dirty_ratio": "15\n"})
-			if tc.live != "0\n" {
-				sysctlFiles(t, proc, map[string]string{"vm/dirty_ratio": "0\n"})
-			}
-			s := sysctlSpec(t, "vm.dirty_bytes", "67108864")
-			zero := "0"
-			d := sysctlData{Original: &zero, Coupled: map[string]string{"vm.dirty_ratio": "20"}}
-			for range 2 {
-				if err := Sysctl.Delete(&resource.Ctx{BackupDir: t.TempDir()}, &state.Record{Spec: sysctlJSON(t, s), Data: sysctlJSON(t, d)}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for file, want := range map[string]string{"vm/dirty_bytes": "0", "vm/dirty_ratio": tc.wantRatio} {
-				if b, _ := os.ReadFile(filepath.Join(proc, file)); sysctlFields(string(b)) != want {
-					t.Errorf("%s: %q, want %q", file, b, want)
-				}
-			}
-		})
-	}
-}
-
+// Removal deletes the drop-in, whatever is there now, and leaves the live
+// value, also when the key is gone.
 func TestSysctlDelete(t *testing.T) {
-	sixty := "60"
-	empty := ""
-	for _, tc := range []struct {
-		name     string
-		live     *string // nil: the key is gone
-		data     sysctlData
-		backup   string  // what the backup holds; "" for none
-		wantLive *string // its fields
-		wantFile string  // the drop-in's path afterwards; "" for none
-	}{
-		{"created", ptr("17\n"), sysctlData{Original: &sixty}, "", ptr("60"), ""},
-		{"the original is back already", ptr("60\n"), sysctlData{Original: &sixty}, "", ptr("60"), ""},
-		// A regular file keeps the bytes a shorter write leaves; the kernel
-		// reads the write alone.
-		{"an empty original", ptr("8\n"), sysctlData{Original: &empty}, "", ptr(""), ""},
-		{"tend own cleared the data", ptr("17\n"), sysctlData{}, "", ptr("17"), ""},
-		{"the key is gone", nil, sysctlData{Original: &sixty}, "", nil, ""},
-		{"a file was there", ptr("17\n"), sysctlData{Original: &sixty}, "vm.swappiness=33\n", ptr("60"), "vm.swappiness=33\n"},
+	s := sysctlSpec(t, "vm.swappiness", "17")
+	if !Sysctl.IsSetting(&resource.Ctx{}, s) {
+		t.Error("not a setting")
+	}
+	for _, tc := range []struct{ name, live, dropIn string }{
+		{"as applied", "17\n", "vm.swappiness = 17\n"},
+		{"changed by hand", "33\n", "vm.swappiness = 33\n"},
+		{"a link", "17\n", "@/dev/null"},
+		{"the key is gone", "", "vm.swappiness = 17\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, proc := sysctlAt(t)
-			c := &resource.Ctx{BackupDir: t.TempDir()}
-			s := sysctlSpec(t, "vm.swappiness", "17")
-			if tc.live != nil {
-				sysctlFiles(t, proc, map[string]string{"vm/swappiness": *tc.live})
+			if tc.live != "" {
+				sysctlFiles(t, proc, map[string]string{"vm/swappiness": tc.live})
 			}
-			path := s.dropInPath()
-			if tc.backup != "" {
-				sysctlFiles(t, "/", map[string]string{path: tc.backup})
-				b, err := moveToBackup(c, "sysctl "+s.Key, path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				tc.data.Backup = b
-			}
-			sysctlFiles(t, "/", map[string]string{path: s.dropIn()})
-			// Twice: Delete is idempotent.
-			for range 2 {
-				if err := Sysctl.Delete(c, &state.Record{Spec: sysctlJSON(t, s), Data: sysctlJSON(t, tc.data)}); err != nil {
+			sysctlFiles(t, "/", map[string]string{s.dropInPath(): tc.dropIn})
+			for range 2 { // idempotent
+				if err := Sysctl.Delete(&resource.Ctx{}, &state.Record{Spec: []byte(`{"key":"vm.swappiness","value":"17"}`), Data: []byte("{}")}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			b, err := os.ReadFile(filepath.Join(proc, "vm/swappiness"))
-			if tc.wantLive == nil {
-				if !os.IsNotExist(err) {
-					t.Fatalf("the key exists: %q, %v", b, err)
-				}
-			} else if sysctlFields(string(b)) != *tc.wantLive {
-				t.Fatalf("live %q, want %q", b, *tc.wantLive)
+			if _, err := os.Lstat(s.dropInPath()); !os.IsNotExist(err) {
+				t.Fatalf("the drop-in is left: %v", err)
 			}
-			b, err = os.ReadFile(path)
-			if tc.wantFile == "" {
-				if !os.IsNotExist(err) {
-					t.Fatalf("the drop-in is left: %q, %v", b, err)
-				}
-			} else if string(b) != tc.wantFile {
-				t.Fatalf("drop-in path holds %q, want %q", b, tc.wantFile)
-			}
-			if entries, _ := os.ReadDir(c.BackupDir); len(entries) != 0 {
-				t.Fatalf("backups left: %v", entries)
+			if b, _ := os.ReadFile(filepath.Join(proc, "vm/swappiness")); string(b) != tc.live {
+				t.Fatalf("live %q, want %q", b, tc.live)
 			}
 		})
 	}
 }
 
-func sysctlJSON(t *testing.T, v any) json.RawMessage {
-	t.Helper()
-	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
-
-// Read observes what Create would move aside: a file or a link. A link to
+// Read observes what tend would replace: a file or a link. A link to
 // something other than a file reads as empty; anything else fails the plan,
 // without opening it.
 func TestSysctlReadDropIn(t *testing.T) {
@@ -841,69 +690,5 @@ func TestSysctlReadDropIn(t *testing.T) {
 				t.Fatalf("%q, %v, %v; want %q, %q", o.DropIn, exists, err, tc.dropIn, want)
 			}
 		})
-	}
-}
-
-// A file resource at the drop-in's path fights the sysctl, but each keeps
-// its own backup: the sysctl's never replaces the file's of the original.
-func TestSysctlBackupIsItsOwn(t *testing.T) {
-	_, proc := sysctlAt(t)
-	sysctlFiles(t, proc, map[string]string{"vm/swappiness": "60\n"})
-	c := &resource.Ctx{BackupDir: t.TempDir()}
-	s := sysctlSpec(t, "vm.swappiness", "17")
-	path := s.dropInPath()
-	// The file resource adopted the path: its backup holds the original, the
-	// path what it wrote.
-	fileBackup := backupPath(c, path, path)
-	sysctlFiles(t, "/", map[string]string{fileBackup: "vm.swappiness=33\n", path: "vm.swappiness = 40\n"})
-
-	// As root, Create writes the drop-in, and Delete undoes it; otherwise
-	// writing it fails at its owner, and Create puts back what it moved.
-	// Either way the path ends as the file resource left it.
-	d, err := sysctlImpl{}.Create(c, s, &sysctlObserved{})
-	if err == nil {
-		if b, _ := os.ReadFile(path); string(b) != s.dropIn() {
-			t.Fatalf("drop-in %q", b)
-		}
-		err = sysctlImpl{}.Delete(c, s, d)
-	} else {
-		t.Logf("create, not as root: %v", err)
-		err = nil
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	for file, want := range map[string]string{fileBackup: "vm.swappiness=33\n", path: "vm.swappiness = 40\n", filepath.Join(proc, "vm/swappiness"): "60\n"} {
-		if b, err := os.ReadFile(file); string(b) != want {
-			t.Errorf("%s holds %q, %v; want %q", file, b, err, want)
-		}
-	}
-	if entries, _ := os.ReadDir(c.BackupDir); len(entries) != 1 {
-		t.Errorf("backups: %v", entries)
-	}
-}
-
-// A failed write of the drop-in puts the live value back, as Create does:
-// the next plan shows the same update, not tend's own write as drift.
-func TestSysctlUpdateFailurePutsBack(t *testing.T) {
-	_, proc := sysctlAt(t)
-	sysctlFiles(t, proc, map[string]string{"vm/swappiness": "17\n"})
-	s := sysctlSpec(t, "vm.swappiness", "19")
-	// A directory at the drop-in's path: the write fails, for root too.
-	sysctlFiles(t, "/", map[string]string{s.dropInPath() + "/x/": ""})
-	err := sysctlImpl{}.Update(&resource.Ctx{}, s, sysctlObserved{Value: "17", DropIn: "vm.swappiness = 17\n"}, sysctlData{})
-	if err == nil {
-		t.Fatal("the update succeeded")
-	}
-	if b, _ := os.ReadFile(filepath.Join(proc, "vm/swappiness")); sysctlFields(string(b)) != "17" {
-		t.Fatalf("live %q after %v", b, err)
-	}
-}
-
-// Two keys can be one kernel variable: the old key goes back before the new
-// one is set, so the new one records the value from before tend.
-func TestSysctlReplaceDeletesFirst(t *testing.T) {
-	if !Sysctl.DeletesBeforeReplace() {
-		t.Fatal("a changed key is created before the old one goes back")
 	}
 }

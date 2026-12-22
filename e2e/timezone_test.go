@@ -2,8 +2,6 @@ package e2e
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
@@ -100,12 +98,6 @@ func tzDrift(p *engine.Plan) []string {
 	return out
 }
 
-// tzBackup is the backup of a copied /etc/localtime.
-func tzBackup() string {
-	s := sha256.Sum256([]byte("/etc/localtime"))
-	return "/var/lib/tend/backups/" + hex.EncodeToString(s[:])[:16] + "-localtime"
-}
-
 // TestTimezoneLifecycle: on SELinux hosts every link tend writes keeps the
 // label of the link or file it replaces; where systemd runs, timedatectl
 // agrees with the files after every apply.
@@ -149,7 +141,7 @@ func TestTimezoneLifecycle(t *testing.T) {
 		timedated("Etc/UTC") // it runs now, and caches the zone
 
 		g := tzConfig(h, "Australia/Brisbane")
-		apply(g, "timezone.tz:create(adopt)")
+		apply(g, "timezone.tz:create")
 		if p := h.plan(g); !p.Empty() || p.HasDrift() {
 			t.Fatalf("second plan: %+v", p)
 		}
@@ -196,18 +188,11 @@ func TestTimezoneLifecycle(t *testing.T) {
 		timedated("Europe/Belgrade")
 
 		apply(h.graph(""), "timezone.tz:delete")
-		if got := tzLink(h); got != "/usr/share/zoneinfo/Etc/UTC" {
-			t.Fatalf("not restored: link %q", got)
+		// The zone stays, and nothing has to be decided.
+		if got := tzLink(h); got != "/usr/share/zoneinfo/Europe/Belgrade" {
+			t.Fatalf("link after the removal: %q", got)
 		}
-		if got := tzEtcTimezone(h); got != etcTimezone {
-			t.Fatalf("not restored: /etc/timezone %q, want %q", got, etcTimezone)
-		}
-		if selinux {
-			if got := tzLabel(h); !strings.Contains(got, ":locale_t:") {
-				t.Fatalf("label after the removal: %s", got)
-			}
-		}
-		timedated("Etc/UTC")
+		timedated("Europe/Belgrade")
 	})
 }
 
@@ -218,7 +203,7 @@ func TestTimezoneEtcTimezone(t *testing.T) {
 		tzKeep(h)
 		tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime && echo Etc/UTC > /etc/timezone && chmod 0644 /etc/timezone")
 		g := tzConfig(h, "Europe/London")
-		if got := summary(h.apply(g)); got != "timezone.tz:create(adopt)" {
+		if got := summary(h.apply(g)); got != "timezone.tz:create" {
 			t.Fatalf("got %s", got)
 		}
 		if got := tzEtcTimezone(h); got != "Europe/London\n" {
@@ -263,20 +248,18 @@ func TestTimezoneEtcTimezone(t *testing.T) {
 			t.Fatal("/etc/timezone created")
 		}
 
+		h.sh("echo Etc/UTC > /etc/timezone")
+		h.apply(g)
 		h.apply(h.graph(""))
-		if got := tzEtcTimezone(h); got != "Etc/UTC\n" {
-			t.Fatalf("not restored: /etc/timezone %q", got)
-		}
-		if got := tzLink(h); got != "/usr/share/zoneinfo/Etc/UTC" {
-			t.Fatalf("not restored: link %q", got)
+		if got := tzEtcTimezone(h); got != "Europe/London\n" {
+			t.Fatalf("/etc/timezone after the removal: %q", got)
 		}
 	})
 }
 
-// TestTimezoneEtcTimezoneMadeSince: /etc/timezone, absent when the zone
-// was adopted, is made later, by a person or, on Ubuntu, by tzdata's
-// maintainer scripts; tend writes its zone there, and removal deletes it
-// again, so it does not name tend's zone beside the link put back.
+// TestTimezoneEtcTimezoneMadeSince: /etc/timezone, absent at the first
+// apply, is made later, by a person or, on Ubuntu, by tzdata's maintainer
+// scripts; tend writes its zone there.
 func TestTimezoneEtcTimezoneMadeSince(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		tzKeep(h)
@@ -291,7 +274,7 @@ func TestTimezoneEtcTimezoneMadeSince(t *testing.T) {
 		g := tzConfig(h, "Europe/Belgrade")
 		for _, m := range makers {
 			tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime && rm -f /etc/timezone")
-			if got := summary(h.apply(g)); got != "timezone.tz:create(adopt)" {
+			if got := summary(h.apply(g)); got != "timezone.tz:create" {
 				t.Fatalf("%s: got %s", m.name, got)
 			}
 			h.sh(m.cmd)
@@ -309,12 +292,6 @@ func TestTimezoneEtcTimezoneMadeSince(t *testing.T) {
 				t.Fatalf("%s: /etc/timezone %q", m.name, got)
 			}
 			h.apply(h.graph(""))
-			if got := tzLink(h); got != "/usr/share/zoneinfo/Etc/UTC" {
-				t.Fatalf("%s: not restored: link %q", m.name, got)
-			}
-			if got := tzEtcTimezone(h); got != "(absent)\n" {
-				t.Fatalf("%s: not restored: /etc/timezone %q", m.name, got)
-			}
 		}
 	})
 }
@@ -336,7 +313,7 @@ func TestTimezoneDanglingEtcTimezone(t *testing.T) {
 			}
 		}
 		g := tzConfig(h, "Europe/Belgrade")
-		if got := summary(h.apply(g)); got != "timezone.tz:create(adopt)" {
+		if got := summary(h.apply(g)); got != "timezone.tz:create" {
 			t.Fatalf("got %s", got)
 		}
 		if got := tzLink(h); got != "/usr/share/zoneinfo/Europe/Belgrade" {
@@ -350,19 +327,12 @@ func TestTimezoneDanglingEtcTimezone(t *testing.T) {
 		}
 		h.apply(tzConfig(h, "Asia/Tokyo"))
 		linked("Etc/UTC\n")
-
-		h.apply(h.graph(""))
-		if got := tzLink(h); got != "/usr/share/zoneinfo/Etc/UTC" {
-			t.Fatalf("not restored: link %q", got)
-		}
-		linked("Etc/UTC\n")
 	})
 }
 
 // TestTimezoneEtcTimezoneLinkedToZoneFile: an /etc/timezone linked to a
 // zone file, /etc/localtime's form by mistake. The zone file is tzdata's:
-// tend neither shows its bytes in the plan nor writes it, and removal
-// leaves the link.
+// tend neither shows its bytes in the plan nor writes it.
 func TestTimezoneEtcTimezoneLinkedToZoneFile(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		tzKeep(h)
@@ -383,7 +353,7 @@ func TestTimezoneEtcTimezoneLinkedToZoneFile(t *testing.T) {
 		}
 		g := tzConfig(h, "Europe/Belgrade")
 		p := h.plan(g)
-		if got := summary(p); got != "timezone.tz:create(adopt)" {
+		if got := summary(p); got != "timezone.tz:create" {
 			t.Fatalf("got %s", got)
 		}
 		for _, f := range p.Changes[0].Diff {
@@ -393,69 +363,12 @@ func TestTimezoneEtcTimezoneLinkedToZoneFile(t *testing.T) {
 		}
 		h.apply(g)
 		untouched("apply")
-		h.apply(h.graph(""))
-		untouched("removal")
-		if got := tzLink(h); got != "/usr/share/zoneinfo/Etc/UTC" {
-			t.Fatalf("not restored: link %q", got)
-		}
-	})
-}
-
-// TestTimezoneEtcTimezoneLinkMadeSince: /etc/timezone, absent when the zone
-// was adopted, is made later as a link to a file. tend writes nothing
-// through it, and removal puts back what was there: nothing.
-func TestTimezoneEtcTimezoneLinkMadeSince(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		tzKeep(h)
-		const real = "/var/tmp/tend-e2e-tzreal"
-		h.fixture("rm -f "+real, "rm -f "+real)
-		tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime && rm -f /etc/timezone")
-		g := tzConfig(h, "Europe/Belgrade")
-		if got := summary(h.apply(g)); got != "timezone.tz:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		h.sh("echo Etc/UTC > " + real + " && ln -s " + real + " /etc/timezone")
-		if p := h.plan(g); !p.Empty() || p.HasDrift() {
-			t.Fatalf("link made: plan %s, drift %q", summary(p), tzDrift(p))
-		}
-		h.apply(tzConfig(h, "Asia/Tokyo"))
-		h.apply(h.graph(""))
-		if got := h.sh("readlink /etc/timezone || echo '(no link)'; cat " + real); got != "(no link)\nEtc/UTC\n" {
-			t.Fatalf("after removal: %q", got)
-		}
-		if got := tzLink(h); got != "/usr/share/zoneinfo/Etc/UTC" {
-			t.Fatalf("not restored: link %q", got)
-		}
-	})
-}
-
-// TestTimezoneRestoresBytes: removal puts back what was there byte for
-// byte, also bytes that are not UTF-8, which state keeps as base64: an
-// /etc/timezone with a Latin-1 comment line, and an /etc/localtime link
-// whose text is Latin-1.
-func TestTimezoneRestoresBytes(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		tzKeep(h)
-		tzHand(h, `ln -sfn "$(printf '/usr/share/zoneinfo/\351t\351')" /etc/localtime && printf 'Etc/UTC\n# \351t\351\n' > /etc/timezone`)
-		const show = "readlink /etc/localtime | od -c; od -c /etc/timezone"
-		before := h.sh(show)
-		g := tzConfig(h, "Europe/Belgrade")
-		if got := summary(h.apply(g)); got != "timezone.tz:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		if got := tzLink(h) + " " + tzEtcTimezone(h); got != "/usr/share/zoneinfo/Europe/Belgrade Europe/Belgrade\n" {
-			t.Fatalf("got %q", got)
-		}
-		h.apply(h.graph(""))
-		if after := h.sh(show); after != before {
-			t.Fatalf("not restored byte for byte:\nbefore %s\nafter  %s", before, after)
-		}
 	})
 }
 
 // TestTimezoneTimedatedRefusesToStop: a timedated that cannot be stopped
-// fails no apply, as the files are the zone: the change is recorded, a log
-// says why timedatectl lags, and removal still restores the original.
+// fails no apply, as the files are the zone: the change is recorded, and a
+// log says why timedatectl lags.
 func TestTimezoneTimedatedRefusesToStop(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		if !tzBooted(h) || h.root("systemctl cat systemd-timedated.service >/dev/null 2>&1 && ! systemctl is-enabled systemd-timedated.service 2>/dev/null | grep -q masked").Run() != nil {
@@ -490,14 +403,11 @@ func TestTimezoneTimedatedRefusesToStop(t *testing.T) {
 				t.Fatalf("logs %q", logs)
 			}
 		}
-		apply(tzConfig(h, "Europe/Belgrade"), "timezone.tz:create(adopt)")
+		apply(tzConfig(h, "Europe/Belgrade"), "timezone.tz:create")
 		if got := tzLink(h); got != "/usr/share/zoneinfo/Europe/Belgrade" {
 			t.Fatalf("link %q", got)
 		}
-		apply(h.graph(""), "timezone.tz:delete")
-		if got := tzLink(h); got != "/usr/share/zoneinfo/Etc/UTC" {
-			t.Fatalf("not restored: link %q", got)
-		}
+		apply(tzConfig(h, "Asia/Tokyo"), "timezone.tz:update")
 	})
 }
 
@@ -510,7 +420,7 @@ func TestTimezoneAliases(t *testing.T) {
 		tzKeep(h)
 		tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime")
 		symlinked := strings.HasSuffix(h.sh("readlink -f /usr/share/zoneinfo/UTC"), "/Etc/UTC\n")
-		if got := summary(h.apply(tzConfig(h, "UTC"))); got != "timezone.tz:create(adopt)" {
+		if got := summary(h.apply(tzConfig(h, "UTC"))); got != "timezone.tz:create" {
 			t.Fatalf("got %s", got)
 		}
 		if symlinked {
@@ -529,10 +439,6 @@ func TestTimezoneAliases(t *testing.T) {
 			}
 		}
 		h.apply(h.graph(""))
-		if got := tzLink(h); got != "/usr/share/zoneinfo/Etc/UTC" {
-			t.Fatalf("not restored: link %q", got)
-		}
-
 		if h.family != "debian" {
 			// Every name is a file: it is written as it is.
 			h.apply(tzConfig(h, "US/Eastern"))
@@ -547,7 +453,7 @@ func TestTimezoneAliases(t *testing.T) {
 		if !h.exists("/usr/share/zoneinfo/US/Eastern") {
 			etcTimezone := tzEtcTimezone(h)
 			g := tzConfig(h, "US/Eastern")
-			if got := summary(h.plan(g)); got != "timezone.tz:create(adopt)" {
+			if got := summary(h.plan(g)); got != "timezone.tz:create" {
 				t.Fatalf("got %s", got)
 			}
 			_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
@@ -560,7 +466,7 @@ func TestTimezoneAliases(t *testing.T) {
 			if got := tzEtcTimezone(h); got != etcTimezone {
 				t.Fatalf("/etc/timezone changed: %q", got)
 			}
-			if got := summary(h.plan(g)); got != "timezone.tz:create(adopt)" {
+			if got := summary(h.plan(g)); got != "timezone.tz:create" {
 				t.Fatalf("after the failure: %s", got)
 			}
 			h.install("tzdata-legacy")
@@ -588,9 +494,9 @@ func TestTimezoneAliases(t *testing.T) {
 	})
 }
 
-// TestTimezoneAdoptedFileIsRestored: a copied zone file is moved aside,
-// its label kept on the link, and put back byte for byte.
-func TestTimezoneAdoptedFileIsRestored(t *testing.T) {
+// TestTimezoneReplacesACopiedFile: a link takes the place of a copied zone
+// file, and keeps its label.
+func TestTimezoneReplacesACopiedFile(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		tzKeep(h)
 		h.sh("cp --remove-destination /usr/share/zoneinfo/America/Sao_Paulo /etc/localtime")
@@ -599,58 +505,23 @@ func TestTimezoneAdoptedFileIsRestored(t *testing.T) {
 		if selinux {
 			label = tzLabel(h)
 		}
-		g := tzConfig(h, "Europe/Belgrade")
-		if got := summary(h.apply(g)); got != "timezone.tz:create(adopt)" {
+		if got := summary(h.apply(tzConfig(h, "Europe/Belgrade"))); got != "timezone.tz:create" {
 			t.Fatalf("got %s", got)
 		}
 		if got := tzLink(h); got != "/usr/share/zoneinfo/Europe/Belgrade" {
 			t.Fatalf("link %q", got)
-		}
-		if !h.exists(tzBackup()) {
-			t.Fatal("no backup")
 		}
 		if selinux {
 			if got := tzLabel(h); got != label {
 				t.Fatalf("link's label %s, the file's %s", got, label)
 			}
 		}
-		h.apply(h.graph(""))
-		h.sh(`test -f /etc/localtime && ! test -L /etc/localtime && [ "$(sha256sum < /etc/localtime)" = "$(sha256sum < /usr/share/zoneinfo/America/Sao_Paulo)" ]`)
-		if h.exists(tzBackup()) {
-			t.Fatal("backup left")
-		}
-		if selinux {
-			if got := tzLabel(h); got != label {
-				t.Fatalf("file's label %s, was %s", got, label)
-			}
-		}
 	})
 }
 
-// TestTimezoneAdoptedLinkIsRestored: a relative link and a broken one get
-// their own text back.
-func TestTimezoneAdoptedLinkIsRestored(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		tzKeep(h)
-		for _, target := range []string{"../usr/share/zoneinfo/Asia/Tokyo", "/tmp/tend-e2e-nowhere"} {
-			tzHand(h, "ln -sfn "+target+" /etc/localtime")
-			if got := summary(h.apply(tzConfig(h, "Europe/Belgrade"))); got != "timezone.tz:create(adopt)" {
-				t.Fatalf("%s: got %s", target, got)
-			}
-			if got := tzLink(h); got != "/usr/share/zoneinfo/Europe/Belgrade" {
-				t.Fatalf("%s: link %q", target, got)
-			}
-			h.apply(h.graph(""))
-			if got := tzLink(h); got != target {
-				t.Fatalf("not restored: link %q, want %q", got, target)
-			}
-		}
-	})
-}
-
-// TestTimezoneCreatedIsRemoved: without /etc/localtime the plan creates
-// it, and removal deletes it again.
-func TestTimezoneCreatedIsRemoved(t *testing.T) {
+// TestTimezoneWithoutLocaltime: without /etc/localtime, which means UTC, the
+// link is made, and stays after the removal.
+func TestTimezoneWithoutLocaltime(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		tzKeep(h)
 		h.sh("rm -f /etc/localtime")
@@ -661,8 +532,8 @@ func TestTimezoneCreatedIsRemoved(t *testing.T) {
 			t.Fatalf("link %q", got)
 		}
 		h.apply(h.graph(""))
-		if h.root("test -e /etc/localtime || test -L /etc/localtime").Run() == nil {
-			t.Fatal("/etc/localtime left")
+		if got := tzLink(h); got != "/usr/share/zoneinfo/Europe/Belgrade" {
+			t.Fatalf("link after the removal: %q", got)
 		}
 	})
 }
@@ -675,7 +546,7 @@ func TestTimezoneNotInstalled(t *testing.T) {
 		tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime")
 		etcTimezone := tzEtcTimezone(h)
 		g := tzConfig(h, "Tend/Nowhere")
-		if got := summary(h.plan(g)); got != "timezone.tz:create(adopt)" {
+		if got := summary(h.plan(g)); got != "timezone.tz:create" {
 			t.Fatalf("got %s", got)
 		}
 		_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
@@ -688,7 +559,7 @@ func TestTimezoneNotInstalled(t *testing.T) {
 		if got := tzEtcTimezone(h); got != etcTimezone {
 			t.Fatalf("/etc/timezone changed: %q", got)
 		}
-		if got := summary(h.plan(g)); got != "timezone.tz:create(adopt)" {
+		if got := summary(h.plan(g)); got != "timezone.tz:create" {
 			t.Fatalf("after the failure: %s", got)
 		}
 	})
@@ -722,7 +593,7 @@ timezone "tz" {
   depends_on = [apt_package.tzdata]
 }`)
 		got := summary(h.apply(g))
-		want := "apt_package.tzdata:create(adopt) timezone.tz:create(adopt)"
+		want := "apt_package.tzdata:create(adopt) timezone.tz:create"
 		if missing {
 			want = "apt_package.tzdata:create timezone.tz:create"
 		}
@@ -732,6 +603,5 @@ timezone "tz" {
 		if got := tzLink(h); got != "/usr/share/zoneinfo/Europe/Amsterdam" {
 			t.Fatalf("link %q", got)
 		}
-		h.apply(h.graph(""))
 	})
 }

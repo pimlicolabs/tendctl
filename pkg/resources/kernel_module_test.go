@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestKernelModuleNormalize(t *testing.T) {
@@ -294,7 +295,7 @@ func TestKernelModulePaths(t *testing.T) {
 }
 
 // modulesAt points the type's directories at a temporary tree and returns
-// a Ctx whose backups go there too.
+// a Ctx whose data directory is there too.
 func modulesAt(t *testing.T) *resource.Ctx {
 	t.Helper()
 	dir := t.TempDir()
@@ -311,7 +312,7 @@ func modulesAt(t *testing.T) *resource.Ctx {
 			t.Fatal(err)
 		}
 	}
-	return &resource.Ctx{Context: context.Background(), BackupDir: dir + "/backups", DataDir: dir + "/data"}
+	return &resource.Ctx{Context: context.Background(), DataDir: dir + "/data"}
 }
 
 func writeModuleFile(t *testing.T, path, content string) {
@@ -336,99 +337,42 @@ func moduleFileIs(t *testing.T, path, content string) {
 	}
 }
 
-func TestModuleBackUp(t *testing.T) {
-	c := modulesAt(t)
-	load, options := moduleLoadPath("dummy"), moduleOptionsPath("dummy")
-	loadB, optionsB := backupPath(c, load, load), backupPath(c, options, options)
-
-	// Nothing there: no backup.
-	d, moved, err := moduleBackUp(c, "dummy")
-	if err != nil || d != (moduleData{}) || moved != nil {
-		t.Fatalf("nothing there: %+v %q %v", d, moved, err)
-	}
-
-	// A file: moved and recorded.
-	writeModuleFile(t, options, "options dummy numdummies=1\n")
-	d, moved, err = moduleBackUp(c, "dummy")
-	if err != nil || d != (moduleData{OptionsBackup: optionsB}) || !reflect.DeepEqual(moved, []string{options}) {
-		t.Fatalf("a file: %+v %q %v", d, moved, err)
-	}
-	moduleFileIs(t, options, "")
-	moduleFileIs(t, optionsB, "options dummy numdummies=1\n")
-
-	// Its backup taken already, by an earlier Create: recorded, not moved,
-	// and tend's file at the path untouched. The load file, tend's own
-	// with no original, is moved.
-	writeModuleFile(t, options, "options dummy numdummies=2\n")
-	writeModuleFile(t, load, "dummy\n")
-	d, moved, err = moduleBackUp(c, "dummy")
-	if err != nil || d != (moduleData{LoadBackup: loadB, OptionsBackup: optionsB}) || !reflect.DeepEqual(moved, []string{load}) {
-		t.Fatalf("taken: %+v %q %v", d, moved, err)
-	}
-	moduleFileIs(t, options, "options dummy numdummies=2\n")
-	moduleFileIs(t, optionsB, "options dummy numdummies=1\n")
-	moduleFileIs(t, load, "")
-	moduleFileIs(t, loadB, "dummy\n")
-}
-
-func TestUndoModuleCreate(t *testing.T) {
-	c := modulesAt(t)
-	load, options := moduleLoadPath("dummy"), moduleOptionsPath("dummy")
-	loadB, optionsB := backupPath(c, load, load), backupPath(c, options, options)
-
-	// An original moved now comes back; tend's other file goes.
-	writeModuleFile(t, load, "# by hand\ndummy\n")
-	_, moved, err := moduleBackUp(c, "dummy")
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeModuleFile(t, load, "dummy\n")
-	writeModuleFile(t, options, "options dummy x=1\n")
-	if err := undoModuleCreate(c, "dummy", moved); err != nil {
-		t.Fatal(err)
-	}
-	moduleFileIs(t, load, "# by hand\ndummy\n")
-	moduleFileIs(t, options, "")
-	moduleFileIs(t, loadB, "")
-
-	// A backup taken by an earlier Create belongs to the record: it stays,
-	// and tend's file at its path goes.
-	writeModuleFile(t, optionsB, "options dummy x=0\n")
-	writeModuleFile(t, options, "options dummy x=1\n")
-	_, moved, err = moduleBackUp(c, "dummy")
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeModuleFile(t, load, "dummy\n")
-	if err := undoModuleCreate(c, "dummy", moved); err != nil {
-		t.Fatal(err)
-	}
-	moduleFileIs(t, load, "# by hand\ndummy\n")
-	moduleFileIs(t, options, "")
-	moduleFileIs(t, optionsB, "options dummy x=0\n")
-}
-
-func TestRestoreModuleFiles(t *testing.T) {
-	c := modulesAt(t)
-	load, options := moduleLoadPath("dummy"), moduleOptionsPath("dummy")
-	loadB, optionsB := backupPath(c, load, load), backupPath(c, options, options)
-
-	// The load file's original is in its backup; the options file had
-	// none, and a Create the engine ran again left tend's own file at its
-	// backup path.
-	writeModuleFile(t, loadB, "# by hand\ndummy\n")
-	writeModuleFile(t, load, "dummy\n")
-	writeModuleFile(t, optionsB, "options dummy x=1\n")
-	writeModuleFile(t, options, "options dummy x=2\n")
-	d := moduleData{LoadBackup: loadB}
-	for run := 1; run <= 2; run++ {
-		if err := restoreModuleFiles(c, "dummy", d); err != nil {
-			t.Fatalf("run %d: %v", run, err)
+// Removal deletes both files, whatever they hold, and neither loads nor
+// unloads the module, with or without absent.
+func TestKernelModuleDelete(t *testing.T) {
+	for _, tc := range []struct {
+		spec          string
+		live          bool
+		load, options string
+	}{
+		{`{"name":"dummy","params":{"x":"1"}}`, true, "dummy\n", "options dummy x=1\n"},
+		{`{"name":"dummy","absent":true}`, false, "", moduleBlockContent("dummy")},
+	} {
+		c := modulesAt(t)
+		runs := fakeModuleTools(t, "")
+		if tc.live {
+			liveModule(t, "dummy")
 		}
-		moduleFileIs(t, load, "# by hand\ndummy\n")
-		moduleFileIs(t, loadB, "")
-		moduleFileIs(t, options, "")
-		moduleFileIs(t, optionsB, "")
+		if tc.load != "" {
+			writeModuleFile(t, moduleLoadPath("dummy"), tc.load)
+		}
+		writeModuleFile(t, moduleOptionsPath("dummy"), tc.options)
+		if !KernelModule.IsSetting(c, &KernelModuleSpec{Name: "dummy"}) {
+			t.Error("not a setting")
+		}
+		for range 2 { // idempotent
+			if err := KernelModule.Delete(c, &state.Record{Spec: []byte(tc.spec), Data: []byte("{}")}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		moduleFileIs(t, moduleLoadPath("dummy"), "")
+		moduleFileIs(t, moduleOptionsPath("dummy"), "")
+		if got := readRuns(t, runs); got != nil {
+			t.Errorf("%s: runs %q", tc.spec, got)
+		}
+		if live, err := moduleLive("dummy"); live != tc.live || err != nil {
+			t.Errorf("%s: loaded %v, %v", tc.spec, live, err)
+		}
 	}
 }
 
@@ -627,7 +571,8 @@ drwxr-xr-x   2 root     root            0 Aug 14 03:21 etc/modprobe.d
 
 // TestKernelModuleInitramfs: a module an initramfs image holds, with a copy
 // of /etc/modprobe.d, has that image built again after each change; a
-// failed build leaves nothing, the images built before it built again.
+// failed build puts the files back, and builds the images built before it
+// again.
 func TestKernelModuleInitramfs(t *testing.T) {
 	c := modulesAt(t)
 	runs := fakeModuleTools(t, "usr/lib/modules/6.8.0-a/kernel/drivers/md/raid0.ko.zst\n", "6.8.0-c")
@@ -635,8 +580,7 @@ func TestKernelModuleInitramfs(t *testing.T) {
 	liveModule(t, "raid0")
 	s := &KernelModuleSpec{Name: "raid0", Absent: true}
 
-	d, err := (kernelModuleImpl{}).Create(c, s, &moduleObserved{Loaded: true})
-	if err != nil {
+	if _, err := (kernelModuleImpl{}).Create(c, s, &moduleObserved{Loaded: true}); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"modprobe -R raid0", "lsinitramfs " + image, "modprobe --showconfig", "rmmod raid0", "update-initramfs -u -k 6.8.0-a"}
@@ -646,10 +590,10 @@ func TestKernelModuleInitramfs(t *testing.T) {
 	moduleFileIs(t, moduleOptionsPath("raid0"), moduleBlockContent("raid0"))
 
 	// The image did not change: its content is kept in the data directory.
-	if err := (kernelModuleImpl{}).Delete(c, s, d); err != nil {
+	if err := (kernelModuleImpl{}).Delete(c, s, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
-	want = []string{"modprobe raid0", "update-initramfs -u -k 6.8.0-a"}
+	want = []string{"update-initramfs -u -k 6.8.0-a"}
 	if got := readRuns(t, runs); !reflect.DeepEqual(got, want) {
 		t.Errorf("delete: %q, want %q", got, want)
 	}
@@ -666,30 +610,28 @@ func TestKernelModuleInitramfs(t *testing.T) {
 
 	// A build writes another image: it is listed again.
 	writeModuleFile(t, image, "image of 6.8.0-a, built again")
-	if err := (kernelModuleImpl{}).Delete(c, s, d); err != nil {
+	if err := (kernelModuleImpl{}).Delete(c, s, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
-	want = []string{"lsinitramfs " + image, "modprobe raid0", "update-initramfs -u -k 6.8.0-a"}
+	want = []string{"lsinitramfs " + image, "update-initramfs -u -k 6.8.0-a"}
 	if got := readRuns(t, runs); !reflect.DeepEqual(got, want) {
 		t.Errorf("changed image: %q, want %q", got, want)
 	}
 
-	// A second kernel's image fails to build: the block goes, raid0 is
-	// loaded again, and the first image is built again without the block.
+	// A second kernel's image fails to build: the block goes, and the first
+	// image is built again without it.
+	liveModule(t, "raid0")
 	image2 := initramfsFor(t, "6.8.0-c")
 	if _, err := (kernelModuleImpl{}).Create(c, s, nil); err == nil || !strings.Contains(err.Error(), "E: mkinitramfs failure") {
 		t.Fatalf("failed build: %v", err)
 	}
 	want = []string{"modprobe -R raid0", "lsinitramfs " + image2, "modprobe --showconfig", "rmmod raid0",
 		"update-initramfs -u -k 6.8.0-a", "update-initramfs -u -k 6.8.0-c",
-		"modprobe raid0", "update-initramfs -u -k 6.8.0-a"}
+		"update-initramfs -u -k 6.8.0-a"}
 	if got := readRuns(t, runs); !reflect.DeepEqual(got, want) {
 		t.Errorf("failed build: %q, want %q", got, want)
 	}
 	moduleFileIs(t, moduleOptionsPath("raid0"), "")
-	if live, err := moduleLive("raid0"); !live || err != nil {
-		t.Errorf("raid0 not loaded again: %v, %v", live, err)
-	}
 
 	// The second kernel is removed: its entry goes at the next listing.
 	if err := os.RemoveAll(kernelModulesDir + "/6.8.0-c"); err != nil {
@@ -793,7 +735,7 @@ func TestKernelModuleReadBlocked(t *testing.T) {
 	writeModuleFile(t, sysModuleDir+"/dummy/initstate", "going\n")
 	read(moduleObserved{Boot: true, Blocked: true}, true)
 	readRuns(t, runs)
-	if err := (kernelModuleImpl{}).Update(c, s, moduleObserved{Boot: true, Blocked: true}, moduleData{}); err != nil {
+	if err := (kernelModuleImpl{}).Update(c, s, moduleObserved{Boot: true, Blocked: true}, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := readRuns(t, runs), []string{"modprobe --showconfig", "modprobe dummy"}; !reflect.DeepEqual(got, want) {
@@ -829,7 +771,7 @@ func TestKernelModuleReadBlocked(t *testing.T) {
 
 // TestKernelModuleInstallLoadsNothing: another file's install command that
 // loads nothing keeps the module from loading at boot, as a blacklist does.
-// Create fails, leaving the adopted module loaded and no file of tend's. A
+// Create fails, leaving the module loaded and no file of tend's. A
 // built-in module loads whatever kmod's configuration says.
 func TestKernelModuleInstallLoadsNothing(t *testing.T) {
 	c := modulesAt(t)
@@ -864,51 +806,40 @@ func TestKernelModuleInstallLoadsNothing(t *testing.T) {
 	moduleFileIs(t, moduleLoadPath("dummy"), "dummy\n")
 }
 
-// TestKernelModuleUpdateBuildFails: a failed initramfs build in an update
-// puts back the files and the module as the update found them, so the next
-// plan shows the update again and no change outside tend.
-func TestKernelModuleUpdateBuildFails(t *testing.T) {
+// TestKernelModuleBuildFails: a failed initramfs build puts back the files,
+// with their modes, so the next plan shows the change again and the next
+// apply builds the image.
+func TestKernelModuleBuildFails(t *testing.T) {
 	c := modulesAt(t)
-	runs := fakeModuleTools(t, "usr/lib/modules/6.8.0-a/kernel/net/8021q/8021q.ko.zst\n", "6.8.0-a")
-	image := initramfsFor(t, "6.8.0-a")
+	fakeModuleTools(t, "usr/lib/modules/6.8.0-a/kernel/net/8021q/8021q.ko.zst\n", "6.8.0-a")
+	initramfsFor(t, "6.8.0-a")
 	load, options := moduleLoadPath("8021q"), moduleOptionsPath("8021q")
 	liveModule(t, "8021q")
 	writeModuleFile(t, load, "8021q\n")
 
-	// absent switched on: 8021q is unloaded, the build fails, and it is
-	// loaded again.
-	err := (kernelModuleImpl{}).Update(c, &KernelModuleSpec{Name: "8021q", Absent: true}, moduleObserved{}, moduleData{Loaded: true})
+	s := &KernelModuleSpec{Name: "8021q", Absent: true}
+	err := (kernelModuleImpl{}).Update(c, s, moduleObserved{}, struct{}{})
 	if err == nil || !strings.Contains(err.Error(), "E: mkinitramfs failure") {
 		t.Fatalf("absent on: %v", err)
 	}
-	want := []string{"lsinitramfs " + image, "modprobe --showconfig", "rmmod 8021q", "update-initramfs -u -k 6.8.0-a", "modprobe 8021q"}
-	if got := readRuns(t, runs); !reflect.DeepEqual(got, want) {
-		t.Errorf("absent on: runs %q, want %q", got, want)
-	}
 	moduleFileIs(t, load, "8021q\n")
 	moduleFileIs(t, options, "")
-	if live, err := moduleLive("8021q"); !live || err != nil {
-		t.Errorf("absent on: 8021q not loaded again: %v, %v", live, err)
+	if o, _, err := (kernelModuleImpl{}).Read(c, s); err != nil || o.Blocked {
+		t.Errorf("absent on: %+v, %v", o, err)
 	}
 
-	// absent switched off: 8021q is loaded, the build fails, and it is
-	// unloaded, its block back.
 	writeModuleFile(t, options, moduleBlockContent("8021q"))
 	if err := os.Remove(load); err != nil {
 		t.Fatal(err)
 	}
-	writeModuleFile(t, sysModuleDir+"/8021q/initstate", "going\n")
-	err = (kernelModuleImpl{}).Update(c, &KernelModuleSpec{Name: "8021q"}, moduleObserved{Blocked: true}, moduleData{Loaded: true})
+	s = &KernelModuleSpec{Name: "8021q"}
+	err = (kernelModuleImpl{}).Update(c, s, moduleObserved{Blocked: true}, struct{}{})
 	if err == nil || !strings.Contains(err.Error(), "E: mkinitramfs failure") {
 		t.Fatalf("absent off: %v", err)
 	}
-	want = []string{"modprobe --showconfig", "modprobe 8021q", "update-initramfs -u -k 6.8.0-a", "rmmod 8021q"}
-	if got := readRuns(t, runs); !reflect.DeepEqual(got, want) {
-		t.Errorf("absent off: runs %q, want %q", got, want)
-	}
 	moduleFileIs(t, load, "")
 	moduleFileIs(t, options, moduleBlockContent("8021q"))
-	if live, err := moduleLive("8021q"); live || err != nil {
-		t.Errorf("absent off: 8021q still loaded: %v, %v", live, err)
+	if o, exists, err := (kernelModuleImpl{}).Read(c, s); err != nil || !exists || o.Boot {
+		t.Errorf("absent off: %+v, %v, %v", o, exists, err)
 	}
 }
