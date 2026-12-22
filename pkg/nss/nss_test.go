@@ -1,0 +1,134 @@
+package nss
+
+import (
+	"errors"
+	"os"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// fakeGetent makes script, sh code, the only getent. It returns the calls
+// made to it so far.
+func fakeGetent(t *testing.T, script string) func() []string {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "log")
+	body := "#!/bin/sh\necho \"$1 $2\" >> " + log + "\n" + script + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "getent"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Cleanup(found.Clear)
+	found.Clear()
+	return func() []string {
+		b, _ := os.ReadFile(log)
+		return strings.Split(strings.TrimSpace(string(b)), "\n")
+	}
+}
+
+const directory = `case "$1 $2" in
+"passwd tend-nss" | "passwd 3999000001") echo "tend-nss:*:3999000001:3999000002:Tend N,,:/home/nss:/bin/sh" ;;
+"passwd TEND-NSS") echo "tend-nss:*:3999000001:3999000002:Tend N,,:/home/nss:/bin/sh" ;;
+"group tend-nss-g" | "group 3999000002") echo "tend-nss-g:*:3999000002:" ;;
+"initgroups tend-nss") echo "tend-nss              3999000002 7 3999000003" ;;
+"initgroups "*) echo "$2" ;;
+"passwd tend-odd") echo "tend-odd:x" ;;
+"passwd tend-down") echo "server down" >&2; exit 1 ;;
+*) exit 2 ;;
+esac`
+
+func TestLookup(t *testing.T) {
+	calls := fakeGetent(t, directory)
+	want := user.User{Uid: "3999000001", Gid: "3999000002", Username: "tend-nss", Name: "Tend N", HomeDir: "/home/nss"}
+	for range 3 {
+		if u, err := Lookup("tend-nss"); err != nil || *u != want {
+			t.Fatalf("Lookup = %+v, %v", u, err)
+		}
+		if u, err := LookupID(3999000001); err != nil || *u != want {
+			t.Fatalf("LookupID = %+v, %v", u, err)
+		}
+		if g, err := LookupGroup("tend-nss-g"); err != nil || g.Gid != "3999000002" {
+			t.Fatalf("LookupGroup = %+v, %v", g, err)
+		}
+		if g, err := LookupGroupID(3999000002); err != nil || g.Name != "tend-nss-g" {
+			t.Fatalf("LookupGroupID = %+v, %v", g, err)
+		}
+		if u, err := Lookup("root"); err != nil || u.Uid != "0" {
+			t.Fatalf("Lookup(root) = %+v, %v", u, err)
+		}
+	}
+	// Once each, and never for root.
+	if got := calls(); !slices.Equal(got, []string{"passwd tend-nss", "passwd 3999000001", "group tend-nss-g", "group 3999000002"}) {
+		t.Errorf("calls: %q", got)
+	}
+
+	u, _ := Lookup("tend-nss")
+	if ids, err := GroupIDs(u); err != nil || !slices.Equal(ids, []string{"3999000002", "7", "3999000003"}) {
+		t.Errorf("GroupIDs = %q, %v", ids, err)
+	}
+	if ids, err := GroupIDs(&user.User{Username: "tend-none", Gid: "5"}); err != nil || !slices.Equal(ids, []string{"5"}) {
+		t.Errorf("GroupIDs in no other group = %q, %v", ids, err)
+	}
+	for name, want := range map[string]string{
+		"TEND-NSS":  "user TEND-NSS is called tend-nss on this host: use that name",
+		"tend-odd":  "getent passwd tend-odd: unexpected entry",
+		"tend-down": "getent passwd tend-down: exit status 1\nserver down",
+	} {
+		if _, err := Lookup(name); err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("Lookup(%s): %v", name, err)
+		}
+	}
+}
+
+// unknown fails unless every lookup says that nobody knows the account.
+func unknown(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"tend-new", "3999000009"} {
+		if _, err := Lookup(name); !errors.Is(err, user.UnknownUserError(name)) {
+			t.Errorf("Lookup(%s): %v", name, err)
+		}
+		if _, err := LookupGroup(name); !errors.Is(err, user.UnknownGroupError(name)) {
+			t.Errorf("LookupGroup(%s): %v", name, err)
+		}
+	}
+	if _, err := LookupID(3999000009); !errors.Is(err, user.UnknownUserIdError(3999000009)) {
+		t.Errorf("LookupID: %v", err)
+	}
+	if _, err := LookupGroupID(3999000009); !errors.Is(err, user.UnknownGroupIdError("3999000009")) {
+		t.Errorf("LookupGroupID: %v", err)
+	}
+}
+
+// An account nobody knows is asked for again, as the run may make it.
+func TestLookupUnknown(t *testing.T) {
+	known := filepath.Join(t.TempDir(), "known")
+	fakeGetent(t, `[ -e `+known+` ] || exit 2
+echo "tend-new:*:3999000009:3999000009::/:/bin/sh"`)
+	unknown(t)
+	if err := os.WriteFile(known, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := Lookup("tend-new"); err != nil || u.Uid != "3999000009" {
+		t.Errorf("Lookup = %+v, %v", u, err)
+	}
+	// getent takes a name of digits for a uid: it is still no name.
+	if _, err := Lookup("3999000009"); !errors.Is(err, user.UnknownUserError("3999000009")) {
+		t.Errorf("Lookup of a uid: %v", err)
+	}
+}
+
+// Without getent there are the files.
+func TestLookupWithoutGetent(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	unknown(t)
+	u, err := Lookup("root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := GroupIDs(u); err != nil || !slices.Contains(ids, u.Gid) {
+		t.Errorf("GroupIDs(root) = %q, %v", ids, err)
+	}
+}

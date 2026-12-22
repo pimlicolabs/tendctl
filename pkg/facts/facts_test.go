@@ -71,3 +71,17 @@ func TestReadSELinux(t *testing.T) {
 		t.Errorf("a directory gives %q, %v", got, err)
 	}
 }
+
+// Someone who logs in through sssd or LDAP is in no /etc/passwd.
+func TestLoginUserOutsideEtcPasswd(t *testing.T) {
+	dir := t.TempDir()
+	script := "#!/bin/sh\n[ \"$1 $2\" = 'passwd tend-nss' ] || exit 2\necho 'tend-nss:*:3999000001:3999000001::/home/nss:/bin/sh'\n"
+	if err := os.WriteFile(filepath.Join(dir, "getent"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("SUDO_USER", "tend-nss")
+	if u, err := loginUser(); err != nil || u.HomeDir != "/home/nss" {
+		t.Fatalf("loginUser = %+v, %v", u, err)
+	}
+}

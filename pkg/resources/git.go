@@ -8,9 +8,9 @@ import (
 	"os/exec"
 	"os/user"
 	"slices"
-	"strconv"
 	"strings"
 
+	"github.com/pimlicolabs/tendctl/pkg/nss"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -452,12 +452,15 @@ func repoOwner(path string) (string, int, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	uid := statOf(fi).Uid
-	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
-	if err != nil {
+	uid := int(statOf(fi).Uid)
+	u, err := nss.LookupID(uid)
+	if errors.As(err, new(user.UnknownUserIdError)) {
 		return "", 0, fmt.Errorf("%s belongs to uid %d, which has no account: tend runs git in a repository as the account that owns it; change its owner by hand", path, uid)
 	}
-	return u.Username, int(uid), nil
+	if err != nil {
+		return "", 0, err
+	}
+	return u.Username, uid, nil
 }
 
 // gitExit is the exit status of a git command that ran and failed, or -1.
@@ -585,8 +588,11 @@ func giveNewDir(d *os.File, a account) error {
 	if err != nil {
 		return err
 	}
-	gid := ownGID(statOf(fi).Gid, primaryGID(uint32(os.Getuid())), a.GID)
-	return d.Chown(a.UID, gid)
+	primary, err := primaryGID(uint32(os.Getuid()))
+	if err != nil {
+		return err
+	}
+	return d.Chown(a.UID, ownGID(statOf(fi).Gid, primary, a.GID))
 }
 
 func (gitBareRepoImpl) Update(c *resource.Ctx, s *GitBareRepoSpec, cur gitBareRepoObserved, _ placed) error {

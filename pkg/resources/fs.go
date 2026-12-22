@@ -22,6 +22,7 @@ import (
 	udiff "github.com/aymanbagabas/go-udiff"
 	"golang.org/x/sys/unix"
 
+	"github.com/pimlicolabs/tendctl/pkg/nss"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -195,19 +196,17 @@ func statMeta(fi os.FileInfo) meta {
 }
 
 func userName(uid uint32) string {
-	id := strconv.FormatUint(uint64(uid), 10)
-	if u, err := user.LookupId(id); err == nil {
+	if u, err := nss.LookupID(int(uid)); err == nil {
 		return u.Username
 	}
-	return id
+	return strconv.FormatUint(uint64(uid), 10)
 }
 
 func groupName(gid uint32) string {
-	id := strconv.FormatUint(uint64(gid), 10)
-	if g, err := user.LookupGroupId(id); err == nil {
+	if g, err := nss.LookupGroupID(int(gid)); err == nil {
 		return g.Name
 	}
-	return id
+	return strconv.FormatUint(uint64(gid), 10)
 }
 
 // lookupIDs resolves an owner and a group: names, or, for a uid or gid
@@ -216,7 +215,7 @@ func groupName(gid uint32) string {
 // Specs name owners and groups (checkMeta), so only what was read from the
 // host comes here as numbers.
 func lookupIDs(owner, group string) (uid, gid int, err error) {
-	u, err := user.Lookup(owner)
+	u, err := nss.Lookup(owner)
 	switch {
 	case err == nil:
 		uid, _ = strconv.Atoi(u.Uid)
@@ -225,7 +224,7 @@ func lookupIDs(owner, group string) (uid, gid int, err error) {
 	default:
 		return 0, 0, fmt.Errorf("owner: %w", err)
 	}
-	g, err := user.LookupGroup(group)
+	g, err := nss.LookupGroup(group)
 	switch {
 	case err == nil:
 		gid, _ = strconv.Atoi(g.Gid)
@@ -301,7 +300,9 @@ func ownTree(c *resource.Ctx, root string, uid, gid int) error {
 // ownTreeExcept is ownTree, leaving the entries at the paths in keep as
 // they are.
 func ownTreeExcept(c *resource.Ctx, root string, uid, gid int, keep map[string]bool) error {
-	primary := map[uint32]int{}
+	// What an owner is called and their primary group, looked up once each:
+	// a tree can hold many entries of one that no account has.
+	names, primary := map[uint32]string{}, map[uint32]int{}
 	groups := accountGroups(uid, gid)
 	var refused []error
 	err := walkTree(c, root, func(e treeEntry) error {
@@ -309,13 +310,21 @@ func ownTreeExcept(c *resource.Ctx, root string, uid, gid int, keep map[string]b
 			return nil
 		}
 		if why := refuseGive(e, uid, groups); why != "" {
+			owner, ok := names[e.stat.Uid]
+			if !ok {
+				owner = userName(e.stat.Uid)
+				names[e.stat.Uid] = owner
+			}
 			refused = append(refused, fmt.Errorf("%s is %s's, and %s: tend does not give it to %s, since whoever may write %s could have moved it there; remove it, or change its owner by hand",
-				e.path, userName(e.stat.Uid), why, userName(uint32(uid)), filepath.Dir(e.path)))
+				e.path, owner, why, userName(uint32(uid)), filepath.Dir(e.path)))
 			return nil
 		}
 		pg, ok := primary[e.stat.Uid]
 		if !ok {
-			pg = primaryGID(e.stat.Uid)
+			var err error
+			if pg, err = primaryGID(e.stat.Uid); err != nil {
+				return err
+			}
 			primary[e.stat.Uid] = pg
 		}
 		return e.chown(uid, ownGID(e.stat.Gid, pg, gid))
@@ -365,11 +374,11 @@ func mayRead(st unix.Stat_t, uid int, groups []int) bool {
 // alone when uid has no account.
 func accountGroups(uid, gid int) []int {
 	groups := []int{gid}
-	u, err := user.LookupId(strconv.Itoa(uid))
+	u, err := nss.LookupID(uid)
 	if err != nil {
 		return groups
 	}
-	ids, _ := u.GroupIds()
+	ids, _ := nss.GroupIDs(u)
 	for _, id := range ids {
 		if g, err := strconv.Atoi(id); err == nil {
 			groups = append(groups, g)
@@ -390,16 +399,15 @@ func ownGID(old uint32, primary, gid int) int {
 }
 
 // primaryGID is the primary gid of uid's account, or -1 when uid has none.
-func primaryGID(uid uint32) int {
-	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
-	if err != nil {
-		return -1
+func primaryGID(uid uint32) (int, error) {
+	u, err := nss.LookupID(int(uid))
+	if errors.As(err, new(user.UnknownUserIdError)) {
+		return -1, nil
 	}
-	gid, err := strconv.Atoi(u.Gid)
 	if err != nil {
-		return -1
+		return 0, err
 	}
-	return gid
+	return strconv.Atoi(u.Gid)
 }
 
 // treeEntry is an entry walkTree visits: its path, its lstat, and chown,

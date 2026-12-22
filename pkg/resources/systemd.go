@@ -4,11 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/pimlicolabs/tendctl/pkg/nss"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -98,7 +98,7 @@ func (s *SystemdServiceSpec) systemctl(c *resource.Ctx, args ...string) (string,
 	if s.User == "" {
 		return c.Exec("systemctl", args...)
 	}
-	u, err := user.Lookup(s.User)
+	u, err := nss.Lookup(s.User)
 	if err != nil {
 		return "", err
 	}
@@ -157,7 +157,7 @@ func (unitImpl) Read(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, bool
 	// A user's unit cannot exist before the user does. Once the user
 	// exists, reading it needs their service manager running: lingering.
 	if s.User != "" {
-		if _, err := user.Lookup(s.User); resource.UserMissing(err) {
+		if _, err := nss.Lookup(s.User); resource.UserMissing(err) {
 			return o, false, nil
 		} else if err != nil {
 			return o, false, err

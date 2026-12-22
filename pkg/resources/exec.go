@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/pimlicolabs/tendctl/pkg/nss"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -136,7 +136,7 @@ func expandHome(p, name string) (string, error) {
 	if !strings.HasPrefix(p, "~/") {
 		return p, nil
 	}
-	u, err := user.Lookup(name)
+	u, err := nss.Lookup(name)
 	if err != nil {
 		return "", fmt.Errorf("creates: %w", err)
 	}

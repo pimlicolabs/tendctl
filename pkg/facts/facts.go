@@ -11,6 +11,8 @@ import (
 	"os/user"
 	"runtime"
 	"strings"
+
+	"github.com/pimlicolabs/tendctl/pkg/nss"
 )
 
 // OS identifies the distribution, from /etc/os-release.
@@ -118,7 +120,7 @@ func interfaces() (map[string]Interface, error) {
 
 func loginUser() (*user.User, error) {
 	if name := os.Getenv("SUDO_USER"); name != "" {
-		return user.Lookup(name)
+		return nss.Lookup(name)
 	}
 	return user.Current()
 }
