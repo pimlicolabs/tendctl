@@ -465,6 +465,49 @@ authorized_key "k" {
 	})
 }
 
+// Changing one attribute keeps what was done by hand to another one that
+// ignore_changes lists, though both are on one line.
+func TestAuthorizedKeyKeepsIgnoredAttributes(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tend-ak")
+		keys := akKeys("tend-ak")
+		cfg := func(ignored, option, comment string) *graph.Graph {
+			return h.graph(`
+authorized_key "k" {
+  user    = "tend-ak"
+  key     = "` + akEd25519 + " " + comment + `"
+  options = ["` + option + `"]
+  lifecycle {
+    ignore_changes = [` + ignored + `]
+  }
+}`)
+		}
+		for _, tc := range []struct{ ignored, byHand, option, comment, diff, want string }{
+			{`"options"`, "restrict,pty " + akEd25519 + " a\n", "no-pty", "b", "comment: a -> b",
+				"restrict,pty " + akEd25519 + " b\n"},
+			{`"comment"`, "no-pty " + akEd25519 + " by hand\n", "restrict", "a", "options: [no-pty] -> [restrict]",
+				"restrict " + akEd25519 + " by hand\n"},
+			{`"lines"`, "no-pty " + akEd25519 + " a\n" + akRSA + "\n" + akEd25519 + " copy\n", "no-pty", "b", "comment: a -> b",
+				"no-pty " + akEd25519 + " b\n" + akRSA + "\n" + akEd25519 + " copy\n"},
+			// Not the copies, when only the options are ignored.
+			{`"options"`, "restrict " + akEd25519 + " a\n" + akEd25519 + " copy\n", "no-pty", "a", "lines: 2 -> 1",
+				"restrict " + akEd25519 + " a\n"},
+		} {
+			h.apply(cfg(tc.ignored, "no-pty", "a"))
+			akSet(h, keys, tc.byHand)
+			g := cfg(tc.ignored, tc.option, tc.comment)
+			p := h.apply(g)
+			if got := summary(p); got != "authorized_key.k:update" || akDiff(p.Changes[0].Diff) != tc.diff {
+				t.Errorf("ignored %s: got %s %s", tc.ignored, got, akDiff(p.Changes[0].Diff))
+			}
+			if got := h.sh("cat " + keys); got != tc.want {
+				t.Errorf("ignored %s: authorized_keys %q, want %q", tc.ignored, got, tc.want)
+			}
+			h.apply(h.graph(""))
+		}
+	})
+}
+
 func TestAuthorizedKeyInputs(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const k, other = akEd25519, akRSA + " bob"
