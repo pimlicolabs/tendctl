@@ -9,8 +9,13 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestCommandMissing(t *testing.T) {
@@ -402,5 +407,118 @@ func TestRunAsAnotherUser(t *testing.T) {
 	out, err = c.Output(Command{Name: "sh", Args: []string{"-c", `id -u; echo "$HOME $TEND_AGENT_ONLY"`}, User: "root"})
 	if err != nil || out != "0\n/root \n" {
 		t.Errorf("as root: %q, %v", out, err)
+	}
+}
+
+// TestCommandCancelled cancels commands that left children holding their
+// output: the call returns soon after, with an error, and the children of the
+// command's process group are gone.
+func TestCommandCancelled(t *testing.T) {
+	for _, tc := range []struct {
+		name, script string
+		// alive: the child left the process group, so it is not killed.
+		alive bool
+	}{
+		{"child of a waiting command", `trap '' TERM HUP; sh -c 'trap "" TERM HUP; echo $$ >"$PIDFILE"; echo started; exec sleep 60'; true`, false},
+		{"child of a command that exited", `sh -c 'echo $$ >"$PIDFILE"; echo started; exec sleep 60' &`, false},
+		{"child in a session of its own", `setsid sh -c 'echo $$ >"$PIDFILE"; echo started; exec sleep 60'`, true},
+	} {
+		for name, call := range map[string]func(*Ctx, Command) (string, error){"Run": (*Ctx).Run, "Output": (*Ctx).Output} {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				if tc.alive {
+					if _, err := exec.LookPath("setsid"); err != nil {
+						t.Skip(err)
+					}
+				}
+				pidFile := filepath.Join(t.TempDir(), "pid")
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				cmd := sh(tc.script)
+				cmd.Env = []string{"PIDFILE=" + pidFile}
+				// More than a pipe holds, which nobody reads.
+				cmd.Stdin = strings.Repeat("x", 1<<20)
+				type result struct {
+					out string
+					err error
+				}
+				done := make(chan result, 1)
+				go func() {
+					out, err := call(&Ctx{Context: ctx}, cmd)
+					done <- result{out, err}
+				}()
+				pid := 0
+				for start := time.Now(); pid == 0; time.Sleep(10 * time.Millisecond) {
+					if b, err := os.ReadFile(pidFile); err == nil {
+						pid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+					}
+					if time.Since(start) > 10*time.Second {
+						t.Fatal("the child did not start")
+					}
+				}
+				defer syscall.Kill(pid, syscall.SIGKILL)
+				// Time for a command that does not wait to exit, and for the
+				// child's output to be read.
+				time.Sleep(200 * time.Millisecond)
+				cancel()
+				select {
+				case r := <-done:
+					if r.err == nil {
+						t.Error("no error")
+					}
+					if !strings.Contains(r.out, "started") {
+						t.Errorf("output %q lacks what the child printed", r.out)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("still waiting 10 seconds after the cancel")
+				}
+				// init may take a moment to reap a killed child.
+				alive := true
+				for range 100 {
+					if alive = syscall.Kill(pid, 0) == nil; alive == tc.alive {
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				if alive != tc.alive {
+					t.Errorf("child alive: %v, want %v", alive, tc.alive)
+				}
+			})
+		}
+	}
+}
+
+// TestCommandLeftChild: a command's output ends when the last process that
+// holds it does, not when the command exits.
+func TestCommandLeftChild(t *testing.T) {
+	c := &Ctx{Context: context.Background()}
+	out, err := c.Run(sh("(sleep 0.5; echo late) & echo early"))
+	if err != nil || out != "early\nlate\n" {
+		t.Errorf("Run = %q, %v; want both lines", out, err)
+	}
+}
+
+// TestCommandSession: a command leads a session of its own, without a
+// terminal. In tend's session, opening the terminal to ask something would
+// stop it forever.
+func TestCommandSession(t *testing.T) {
+	if os.Getenv("TEND_TEST_SESSION") != "" { // the command
+		sid, err := unix.Getsid(0)
+		tty, terr := os.Open("/dev/tty")
+		if terr == nil {
+			tty.Close()
+		}
+		fmt.Printf("leads=%v err=%v terminal=%v\n", sid == os.Getpid(), err, terr == nil)
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Ctx{Context: context.Background()}
+	cmd := Command{Name: self, Args: []string{"-test.run=^TestCommandSession$"}, Env: []string{"TEND_TEST_SESSION=1"}}
+	for name, run := range map[string]func(Command) (string, error){"Run": c.Run, "Output": c.Output} {
+		if out, err := run(cmd); err != nil || !strings.Contains(out, "leads=true err=<nil> terminal=false") {
+			t.Errorf("%s: %q, %v", name, out, err)
+		}
 	}
 }

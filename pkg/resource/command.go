@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -11,7 +12,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 )
 
 // Command describes a process to run on the host.
@@ -43,8 +46,7 @@ func (c *Ctx) Run(cmd Command) (string, error) {
 	}
 	// One writer for both: the command's output keeps its order.
 	var out bytes.Buffer
-	p.Stdout, p.Stderr = &out, &out
-	if err := p.Run(); err != nil {
+	if err := runGroup(p, &out, &out); err != nil {
 		text := strings.TrimSpace(out.String())
 		return text, commandError(cmd.Name, err, text)
 	}
@@ -65,8 +67,7 @@ func (c *Ctx) Output(cmd Command) (string, error) {
 		return "", err
 	}
 	var stdout, stderr bytes.Buffer
-	p.Stdout, p.Stderr = &stdout, &stderr
-	if err := p.Run(); err != nil {
+	if err := runGroup(p, &stdout, &stderr); err != nil {
 		var printed []string
 		for _, text := range []string{stderr.String(), stdout.String()} {
 			if text = strings.TrimSpace(text); text != "" {
@@ -101,6 +102,64 @@ func (c *Ctx) command(cmd Command) (*exec.Cmd, error) {
 		p.Stdin = strings.NewReader(cmd.Stdin)
 	}
 	return p, nil
+}
+
+// pipeDelay is how long a cancelled command's output is still read after its
+// process group was killed: a process that left the group can hold it open.
+const pipeDelay = 2 * time.Second
+
+// runGroup runs p, made with a context, in a process group of its own, and
+// collects its output in stdout and stderr, which may be the same buffer.
+// When the context ends, the whole group is killed, so nothing p started,
+// such as the helper that umount waits for, goes on without it.
+//
+// The group is in a session of its own too, without a terminal. In tend's
+// session it would be a background group, and a command that asks something
+// on the terminal, as git does for a password, would be stopped there for
+// good. Now it fails at once, as on a host reached over SSH.
+//
+// The output ends when the last process that holds it closes it, which a
+// child can do long after p. So p is waited for only then: Wait stops
+// watching the context, and until it runs, p's pid, which names the group,
+// is not given to another process.
+func runGroup(p *exec.Cmd, stdout, stderr *bytes.Buffer) error {
+	if p.SysProcAttr == nil {
+		p.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	p.SysProcAttr.Setsid = true
+	outPipe, err := p.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	pipes := map[*bytes.Buffer]io.ReadCloser{stdout: outPipe}
+	if stderr == stdout {
+		p.Stderr = p.Stdout
+	} else if pipes[stderr], err = p.StderrPipe(); err != nil {
+		return err
+	}
+	p.Cancel = func() error {
+		time.AfterFunc(pipeDelay, func() {
+			for _, pipe := range pipes {
+				pipe.Close()
+			}
+		})
+		err := syscall.Kill(-p.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	p.WaitDelay = pipeDelay // the same for its standard input
+	if err := p.Start(); err != nil {
+		return err
+	}
+	var readers sync.WaitGroup
+	for buf, pipe := range pipes {
+		// An error is the pipe closed by Cancel, which Wait reports.
+		readers.Go(func() { io.Copy(buf, pipe) })
+	}
+	readers.Wait()
+	return p.Wait()
 }
 
 // switchTo gives the process attributes that run a command as u: its uid,
