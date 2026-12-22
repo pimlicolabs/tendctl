@@ -1,6 +1,8 @@
 package resources
 
 import (
+	"crypto/sha1"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -34,6 +36,8 @@ var (
 	npmFileName = regexp.MustCompile(`(?i)[.](?:tgz|tar.gz|tar)$`)
 	// npmURL is a URL npm installs from: a tarball over http(s), or git.
 	npmURL = regexp.MustCompile(`^(https?|git|git\+(https?|ssh|file))://\S+$`)
+	// npmHiddenName is a name npmHidden gives.
+	npmHiddenName = regexp.MustCompile(`^\..+-[A-Za-z0-9]{8}$`)
 )
 
 func (s *NpmPackageSpec) Normalize() error {
@@ -119,13 +123,14 @@ func npmDir(sc scope, name string) string {
 // npmPlace is where tend, as root, finds a package of a scope: dir, the
 // package's directory, and bin, the scope's commands, with the links on
 // their way resolved, inside within, which tend does not leave: the
-// user's home, resolved, or / for every user. A user's ~/.local may be a
+// user's home, resolved, or / for every user. hidden is what npm, while it
+// replaces the package, names the old one beside it. A user's ~/.local may be a
 // link to another directory in their home, as npm, run as them, follows
 // it; every step tend takes there then goes through within (os.Root),
 // which refuses a link that leads out.
 type npmPlace struct {
-	sc               scope
-	within, bin, dir string
+	sc                       scope
+	within, bin, dir, hidden string
 }
 
 // npmLocate finds the package name of sc.
@@ -147,7 +152,56 @@ func npmLocate(sc scope, name string) (npmPlace, error) {
 		return npmPlace{}, err
 	}
 	pl.dir = filepath.Join(modules, filepath.Base(dir))
+	// npm resolves the links to its prefix's lib, but none below it.
+	lib, err := pl.resolve(filepath.Join(sc.Prefix, "lib"))
+	if err != nil {
+		return npmPlace{}, err
+	}
+	pl.hidden = npmHidden(filepath.Join(lib, "node_modules", name))
 	return pl, nil
+}
+
+// npmHidden is the name npm 7 and later (@npmcli/arborist's retirePath)
+// give the package at path while they replace it: ".<name>-" and the first
+// 8 letters and digits of the path's SHA-1 in base64.
+func npmHidden(path string) string {
+	sum := sha1.Sum([]byte(path))
+	hash := strings.NewReplacer("+", "", "/", "", "=", "").Replace(base64.StdEncoding.EncodeToString(sum[:]))
+	return "." + filepath.Base(path) + "-" + hash[:8]
+}
+
+// cleanUp clears what an npm that was killed left: the old version of the
+// package it was replacing, hidden beside it, onto which the next npm would
+// fail to move the package (ENOTEMPTY), and the links to its commands,
+// hidden likewise; the new one, when npm had not come to its package.json;
+// and programs npmUninstall had moved aside. No npm that tend runs needs
+// them any more.
+func (pl npmPlace) cleanUp() error {
+	if d, err := openWithin(pl.within, filepath.Dir(pl.dir)); err != nil {
+		return err
+	} else if d != nil {
+		defer d.Close()
+		if err := pl.removeHidden(d); err != nil {
+			return err
+		}
+	}
+	b, err := openWithin(pl.within, pl.bin)
+	if err != nil || b == nil {
+		return err
+	}
+	defer b.Close()
+	names, err := readNames(b)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if _, ok := linkInto(b, pl.bin, name, pl.dir); ok && npmHiddenName.MatchString(name) {
+			if err := b.Remove(name); err != nil {
+				return err
+			}
+		}
+	}
+	return putBackKept(b)
 }
 
 // resolve is p with the links on the part of it that exists resolved, and
@@ -171,6 +225,27 @@ func (pl npmPlace) resolve(p string) (string, error) {
 		return "", fmt.Errorf("%s leads outside %s: tend follows only links that stay inside the home", p, pl.sc.Owner.Home)
 	}
 	return got, nil
+}
+
+// removeHidden removes the hidden old version from d, the directory of
+// packages, if it is there. A directory without a package.json at the
+// package's name is then what npm had begun to unpack, and goes first: only
+// beside the old version is it known to be npm's.
+func (pl npmPlace) removeHidden(d *os.Root) error {
+	if _, err := d.Lstat(pl.hidden); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	name := filepath.Base(pl.dir)
+	if fi, err := d.Lstat(name); err == nil && fi.IsDir() {
+		if _, err := d.Lstat(filepath.Join(name, "package.json")); errors.Is(err, fs.ErrNotExist) {
+			if err := d.RemoveAll(name); err != nil {
+				return err
+			}
+		}
+	}
+	return d.RemoveAll(pl.hidden)
 }
 
 // installed reads the package.json of what npm installed at the
@@ -360,6 +435,9 @@ func lastLine(out string) string {
 // itself puts that back when its install fails. npm 6 to 10 leave the links
 // to a failed version's commands: npmInstall removes those that dangle.
 func npmInstall(c *resource.Ctx, pl npmPlace, npm string, s *NpmPackageSpec, target string) error {
+	if err := pl.cleanUp(); err != nil {
+		return err
+	}
 	c.Logf("npm install %s", target)
 	if err := npmRun(c, pl.sc, npm, "install", target); err != nil {
 		if lerr := removeDeadLinks(pl.within, pl.bin, pl.dir); lerr != nil {
@@ -393,6 +471,9 @@ func npmInstall(c *resource.Ctx, pl npmPlace, npm string, s *NpmPackageSpec, tar
 // removes the links to its commands that remain, as when it was deleted by
 // hand.
 func npmRemove(c *resource.Ctx, pl npmPlace, npm, name string) error {
+	if err := pl.cleanUp(); err != nil {
+		return err
+	}
 	fi, err := lstat(pl.dir)
 	if err != nil {
 		return err
@@ -428,17 +509,14 @@ func npmUninstall(c *resource.Ctx, pl npmPlace, npm, name string) (err error) {
 	}
 	if b != nil {
 		defer b.Close()
+		defer func() { err = errors.Join(err, putBackKept(b)) }()
 		for cmd, target := range packageBins(p) {
 			if _, ok := linkInto(b, pl.bin, cmd, pl.dir); ok || sameFile(filepath.Join(pl.bin, cmd), filepath.Join(pl.dir, target)) {
 				continue
 			}
-			aside := ".tend-kept-" + cmd
-			if err := b.Rename(cmd, aside); errors.Is(err, fs.ErrNotExist) {
-				continue
-			} else if err != nil {
+			if err := setAside(b, pl.bin, cmd); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}
-			defer func() { err = errors.Join(err, b.Rename(aside, cmd)) }()
 		}
 	}
 	c.Logf("npm uninstall %s", name)
@@ -521,6 +599,10 @@ func (npmImpl) Delete(c *resource.Ctx, s *NpmPackageSpec, _ struct{}) error {
 	}
 	pl, err := npmLocate(sc, s.Name)
 	if err != nil {
+		return err
+	}
+	// First, since what a killed npm left may not read as the package.
+	if err := pl.cleanUp(); err != nil {
 		return err
 	}
 	fi, err := lstat(pl.dir)

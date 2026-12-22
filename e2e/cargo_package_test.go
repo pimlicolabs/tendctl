@@ -594,7 +594,7 @@ func TestCargoPackageFindsRustup(t *testing.T) {
 			" && chmod 755 /home/tester/.cargo/bin/cargo && chown -R tester: /home/tester/.cargo")
 
 		h.apply(cargoHello(h, "0.1.1", "tester"))
-		if got := h.sh("cat " + log); !strings.HasPrefix(got, "install --root /home/tester/.local --target-dir /home/tester/.cargo/tend-build-") ||
+		if got := h.sh("cat " + log); !strings.HasPrefix(got, "install --root /home/tester/.local --target-dir /home/tester/.cargo/tend-build ") ||
 			!strings.HasSuffix(got, " --locked helloworld-yliu@0.1.1\n") || strings.Count(got, "\n") != 1 {
 			t.Fatalf("rustup's cargo ran: %q", got)
 		}
@@ -1179,7 +1179,7 @@ func TestCargoPackageRootCargoLink(t *testing.T) {
 		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.1" {
 			t.Fatalf("version %q", v)
 		}
-		if got := h.sh("ls -A " + elsewhere); strings.Contains(got, "tend-build-") {
+		if got := h.sh("ls -A " + elsewhere); strings.Contains(got, "tend-build") {
 			t.Fatalf("build directory left: %s", got)
 		}
 		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete" {

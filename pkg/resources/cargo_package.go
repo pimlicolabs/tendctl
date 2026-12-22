@@ -1,8 +1,6 @@
 package resources
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -757,12 +755,13 @@ func mkdirIn(d cargoDir, name string, owner account) error {
 	}
 }
 
-// cargoBuildDir makes a fresh directory for cargo to build in,
-// tend-build-<random> in the runner's ~/.cargo, which it makes too when
-// missing, both the runner's: not /tmp, which is often a small tmpfs or
-// noexec, nor a path source's target/, which the runner may not write. A
-// user's are made inside their home, never through a link out of it;
-// root's ~/.cargo may link anywhere. remove deletes the directory.
+// cargoBuildDir makes a fresh directory for cargo to build in, tend-build
+// in the runner's ~/.cargo, which it makes too when missing, both the
+// runner's: not /tmp, which is often a small tmpfs or noexec, nor a path
+// source's target/, which the runner may not write. What a killed build
+// left there, often large, goes first. A user's are made inside their home,
+// never through a link out of it; root's ~/.cargo may link anywhere. remove
+// deletes the directory.
 func cargoBuildDir(sc scope) (dir string, remove func() error, err error) {
 	a := sc.Owner
 	var d cargoDir = linkedDir(a.Home)
@@ -780,16 +779,18 @@ func cargoBuildDir(sc scope) (dir string, remove func() error, err error) {
 		d.Close()
 		return "", nil, err
 	}
-	var nonce [8]byte
-	rand.Read(nonce[:])
-	name := filepath.Join(".cargo", "tend-build-"+hex.EncodeToString(nonce[:]))
-	if err := d.Mkdir(name, 0o700); err != nil {
-		d.Close()
-		return "", nil, err
-	}
+	name := filepath.Join(".cargo", "tend-build")
 	remove = func() error {
 		defer d.Close()
 		return d.RemoveAll(name)
+	}
+	if err := d.RemoveAll(name); err != nil {
+		d.Close()
+		return "", nil, err
+	}
+	if err := d.Mkdir(name, 0o700); err != nil {
+		d.Close()
+		return "", nil, err
 	}
 	if err := d.Lchown(name, a.UID, a.GID); err != nil {
 		remove()

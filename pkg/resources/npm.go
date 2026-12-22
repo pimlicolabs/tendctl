@@ -146,12 +146,7 @@ func removeDeadLinks(within, bin, dir string) error {
 		return err
 	}
 	defer b.Close()
-	f, err := b.Open(".")
-	if err != nil {
-		return err
-	}
-	names, err := f.Readdirnames(-1)
-	f.Close()
+	names, err := readNames(b)
 	if err != nil {
 		return err
 	}
@@ -168,6 +163,59 @@ func removeDeadLinks(within, bin, dir string) error {
 		}
 	}
 	return nil
+}
+
+// keptPrefix starts the name under which a program that is not the
+// package's waits in a directory of commands while a package manager
+// deletes what is at the names of the package's.
+const keptPrefix = ".tend-kept-"
+
+// setAside gives the program name in b, whose path is bin, the name under
+// which it waits (keptPrefix). One a killed run left there, which putBackKept
+// could not put back, is never overwritten.
+func setAside(b *os.Root, bin, name string) error {
+	aside := keptPrefix + name
+	if _, err := b.Lstat(aside); err == nil {
+		return fmt.Errorf("%s was at %s before an interrupted run, and another program is there now: move one of them elsewhere first", filepath.Join(bin, aside), filepath.Join(bin, name))
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return b.Rename(name, aside)
+}
+
+// putBackKept gives the programs that wait aside in b (keptPrefix) their
+// names back, also those a killed run left there. One whose name something
+// else has taken since stays aside.
+func putBackKept(b *os.Root) error {
+	names, err := readNames(b)
+	if err != nil {
+		return err
+	}
+	for _, aside := range names {
+		name, ok := strings.CutPrefix(aside, keptPrefix)
+		if !ok || name == "" {
+			continue
+		}
+		if _, err := b.Lstat(name); err == nil {
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err := b.Rename(aside, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readNames is the names in the opened directory b.
+func readNames(b *os.Root) ([]string, error) {
+	f, err := b.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Readdirnames(-1)
 }
 
 // linkInto reads the symlink name in the opened directory b, whose path is

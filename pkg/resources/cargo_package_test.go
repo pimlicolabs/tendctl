@@ -607,7 +607,7 @@ func TestCargoBuildDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if filepath.Dir(dir) != filepath.Join(home, ".cargo") || !strings.HasPrefix(filepath.Base(dir), "tend-build-") {
+	if dir != filepath.Join(home, ".cargo", "tend-build") {
 		t.Errorf("dir %s", dir)
 	}
 	for p, mode := range map[string]os.FileMode{filepath.Join(home, ".cargo"): 0o755, dir: 0o700} {
@@ -622,17 +622,19 @@ func TestCargoBuildDir(t *testing.T) {
 	if err := os.Symlink("/etc", filepath.Join(dir, "release", "etc")); err != nil {
 		t.Fatal(err)
 	}
-	other, removeOther, err := cargoBuildDir(a)
-	if err != nil || other == dir {
-		t.Fatalf("second build directory %s: %v", other, err)
-	}
-	if err := remove(); err != nil {
+	// Killed before that, a build leaves it to the next one, which starts
+	// afresh.
+	dir, remove, err = cargoBuildDir(a)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("%s left: %v", dir, err)
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Errorf("a killed build's files: %v, %v", entries, err)
 	}
-	if err := removeOther(); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "x"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := remove(); err != nil {
 		t.Fatal(err)
 	}
 	if entries, err := os.ReadDir(filepath.Join(home, ".cargo")); err != nil || len(entries) != 0 {
@@ -671,7 +673,7 @@ func TestCargoBuildDir(t *testing.T) {
 	if filepath.Dir(dir) != filepath.Join(linked, ".cargo") {
 		t.Errorf("dir %s", dir)
 	}
-	if entries, _ := os.ReadDir(outside); len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "tend-build-") {
+	if entries, _ := os.ReadDir(outside); len(entries) != 1 || entries[0].Name() != "tend-build" {
 		t.Errorf("in the link's target: %v", entries)
 	}
 	if err := remove(); err != nil {

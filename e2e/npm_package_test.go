@@ -851,3 +851,96 @@ npm_package "semver" {
 		h.apply(h.graph(""))
 	})
 }
+
+// npmKill packs tend-npm-kill 1.0.0 and, for each of the install scripts
+// preinstall and postinstall, a version, 2.0.0 and 3.0.0, whose script kills
+// the npm that runs it, once: while armed exists.
+func npmKill(h *host) {
+	h.t.Helper()
+	npmTarballs(h)
+	const bin = `{"tend-npm-kill":"bin/cmd.js"}`
+	kill := `test -e ` + npmFiles + `/armed || exit 0
+rm -f ` + npmFiles + `/armed
+for p in /proc/[0-9]*; do
+  if tr '\000' ' ' < $p/cmdline 2>/dev/null | grep -q 'npm instal[l]'; then kill -9 ${p#/proc/}; fi
+done
+`
+	h.sh(npmPack("tend-npm-kill", "1.0.0", bin, "1.0.0", ""))
+	for version, script := range map[string]string{"2.0.0": "preinstall", "3.0.0": "postinstall"} {
+		h.sh(npmPack("tend-npm-kill", version, bin, version, `,"scripts":{"`+script+`":"sh ./kill.sh"}`) +
+			" && printf '%s' " + quote(kill) + " > " + npmFiles + "/src/tend-npm-kill-" + version + "/package/kill.sh" +
+			" && tar -czf " + npmFiles + "/tend-npm-kill-" + version + ".tgz -C " + npmFiles + "/src/tend-npm-kill-" + version + " package")
+	}
+	h.sh("chmod 777 " + npmFiles)
+}
+
+// npm killed while it replaces a package leaves the old version hidden
+// beside it, where the next npm would fail to put another: the next apply
+// and the removal go ahead, and leave nothing hidden. Also behind a linked
+// ~/.local, whose real path npm names the hidden copy after.
+func TestNpmPackageNpmKilled(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		npmTool(h)
+		npmKill(h)
+		h.user("tester")
+		h.as("tester", "mkdir dot-local && ln -s dot-local .local")
+		for user, prefix := range map[string]string{"": "/usr/local", "tester": "/home/tester/.local"} {
+			nm := prefix + "/lib/node_modules"
+			cfg := func(version string) *graph.Graph {
+				return h.graph(`
+npm_package "kill" {
+  name    = "tend-npm-kill"
+  user    = "` + user + `"
+  version = "` + version + `"
+  source  = "` + npmFiles + `/tend-npm-kill-` + version + `.tgz"
+}`)
+			}
+			hidden := func() string {
+				t.Helper()
+				return h.sh("ls -A " + nm + " " + prefix + "/bin | grep '^[.]tend' || true")
+			}
+			killed := func(version string) {
+				t.Helper()
+				h.sh("touch " + npmFiles + "/armed && chmod 666 " + npmFiles + "/armed")
+				if err := npmApplyErr(h, cfg(version)); err == nil || !strings.Contains(err.Error(), "signal: killed") {
+					t.Fatalf("npm killed: err = %v", err)
+				}
+				if hidden() == "" {
+					t.Fatalf("%s: npm left nothing hidden: this tests nothing", nm)
+				}
+			}
+
+			// Killed before it linked the command: the next apply does.
+			h.apply(cfg("1.0.0"))
+			killed("2.0.0")
+			h.apply(cfg("2.0.0"))
+			if got := h.sh(prefix + "/bin/tend-npm-kill"); got != "2.0.0\n" || hidden() != "" {
+				t.Fatalf("%s: tend-npm-kill: %q, hidden: %q", prefix, got, hidden())
+			}
+
+			// Killed before it had unpacked the new version, whose directory
+			// it makes first: the same, and removal takes all.
+			for _, next := range []*graph.Graph{cfg("2.0.0"), h.graph("")} {
+				h.apply(cfg("1.0.0"))
+				killed("2.0.0")
+				h.sh("rm -r " + nm + "/tend-npm-kill/*")
+				h.apply(next)
+				if hidden() != "" {
+					t.Fatal(h.sh("ls -lA " + nm + " " + prefix + "/bin"))
+				}
+			}
+			if npmPresent(h, nm+"/tend-npm-kill") || npmPresent(h, prefix+"/bin/tend-npm-kill") {
+				t.Fatal(h.sh("ls -lA " + nm + " " + prefix + "/bin"))
+			}
+
+			// Killed once all was in place: removal has no more to do than
+			// ever.
+			h.apply(cfg("1.0.0"))
+			killed("3.0.0")
+			h.apply(h.graph(""))
+			if npmPresent(h, nm+"/tend-npm-kill") || npmPresent(h, prefix+"/bin/tend-npm-kill") || hidden() != "" {
+				t.Fatal(h.sh("ls -lA " + nm + " " + prefix + "/bin"))
+			}
+		}
+	})
+}
