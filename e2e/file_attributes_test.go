@@ -60,12 +60,6 @@ func attrDiff(d []engine.FieldDiff) string {
 	return strings.Join(out, ", ")
 }
 
-// attrBackups lists the backups whose names end in name.
-func attrBackups(h *host, name string) string {
-	h.t.Helper()
-	return h.sh("ls -A /var/lib/tend/backups 2>/dev/null | grep -- '-" + name + "$' || true")
-}
-
 // attrSorted sorts a summary's changes, for resources in no set order.
 func attrSorted(summary string) string {
 	f := strings.Fields(summary)
@@ -207,10 +201,10 @@ file "f" {
 	})
 }
 
-func TestFileAttributesAdoptedAreRestored(t *testing.T) {
+func TestFileAttributesAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		attrFlags(h, "/") // e2fsprogs, before the fixtures use chattr
-		h.fixture("printf original > /etc/tend-attr && chmod 0604 /etc/tend-attr && chattr +A /etc/tend-attr",
+		h.fixture("printf original > /etc/tend-attr && chattr +A /etc/tend-attr",
 			"chattr -ia /etc/tend-attr; rm -f /etc/tend-attr")
 		h.fixture("mkdir /srv/tend-attr && chattr +d /srv/tend-attr", "chattr -ia /srv/tend-attr; rm -rf /srv/tend-attr")
 		g := h.graph(`
@@ -229,14 +223,9 @@ directory "d" {
 		attrCheck(h, "/etc/tend-attr", "d", "A")
 		attrCheck(h, "/srv/tend-attr", "", "dA")
 
-		h.apply(h.graph(""))
-		if got := h.sh("stat -c %a /etc/tend-attr; cat /etc/tend-attr"); got != "604\noriginal" {
-			t.Fatalf("not restored: %q", got)
-		}
-		attrCheck(h, "/etc/tend-attr", "A", "d")
-		attrCheck(h, "/srv/tend-attr", "d", "A")
-		if got := attrBackups(h, "tend-attr"); got != "" {
-			t.Fatalf("backup left: %q", got)
+		h.apply(h.graph(removed("file.f", "delete") + removed("directory.d", "delete")))
+		if h.exists("/etc/tend-attr") || h.exists("/srv/tend-attr") {
+			t.Fatal("not deleted")
 		}
 	})
 }
@@ -301,11 +290,6 @@ file "f" {
 			t.Fatalf("file: %q", got)
 		}
 
-		h.apply(h.graph(""))
-		kept()
-		if got := h.sh("stat -c %a /etc/tend-xattr; cat /etc/tend-xattr"); got != "644\na" {
-			t.Fatalf("not restored: %q", got)
-		}
 	})
 }
 
@@ -415,7 +399,7 @@ file "f" {
 	})
 }
 
-func TestFileAttributesImmutableAdoptedIsRestored(t *testing.T) {
+func TestFileAttributesImmutableAdopted(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		const path = "/etc/tend-immutable"
 		attrFlags(h, "/")
@@ -424,19 +408,6 @@ func TestFileAttributesImmutableAdoptedIsRestored(t *testing.T) {
 			label = " && chcon -t net_conf_t " + path
 		}
 		h.fixture("printf original > "+path+label+" && chattr +i "+path, "chattr -ia "+path+"; rm -f "+path)
-		original := func() {
-			t.Helper()
-			if got := h.sh("cat " + path); got != "original" {
-				t.Fatalf("content %q", got)
-			}
-			attrCheck(h, path, "i", "")
-			if h.selinux() && !strings.Contains(h.sh("stat -c %C "+path), ":net_conf_t:") {
-				t.Fatalf("label lost: %s", h.sh("stat -c %C "+path))
-			}
-			if got := attrBackups(h, "tend-immutable"); got != "" {
-				t.Fatalf("backup left: %q", got)
-			}
-		}
 		cfg := func(attrs string) *graph.Graph {
 			return h.graph(`
 file "f" {
@@ -449,7 +420,10 @@ file "f" {
 		if err := attrApplyErr(h, cfg("")); err == nil || !strings.Contains(err.Error(), path+" is immutable (chattr +i)") {
 			t.Fatalf("err = %v", err)
 		}
-		original()
+		if got := h.sh("cat " + path); got != "original" {
+			t.Fatalf("content %q", got)
+		}
+		attrCheck(h, path, "i", "")
 
 		if got := summary(h.apply(cfg("[]"))); got != "file.f:create(adopt)" {
 			t.Fatalf("got %s", got)
@@ -458,9 +432,16 @@ file "f" {
 		if got := h.sh("cat " + path); got != "managed" {
 			t.Fatalf("content %q", got)
 		}
+		if h.selinux() && !strings.Contains(h.sh("stat -c %C "+path), ":net_conf_t:") {
+			t.Fatalf("label lost: %s", h.sh("stat -c %C "+path))
+		}
 
-		h.apply(h.graph(""))
-		original()
+		// Locked by hand since, it goes with its lock, which tend manages.
+		h.sh("chattr +i " + path)
+		h.apply(h.graph(removed("file.f", "delete")))
+		if h.exists(path) {
+			t.Fatal("not deleted")
+		}
 	})
 }
 
@@ -597,117 +578,10 @@ func TestFileInLockedDirectoryThroughLink(t *testing.T) {
 	})
 }
 
-// TestDirectoryAttributesAdoptedLockRestoredLast: an adopted directory that
-// was locked, opened with attributes = [] so tend can manage paths in it,
-// is removed together with them. What is inside is removed or restored
-// first, and only then does the directory get its lock back. No depends_on:
-// the directory existed, so creating the paths in it needed none.
-func TestDirectoryAttributesAdoptedLockRestoredLast(t *testing.T) {
-	onHosts(t, droplets, func(t *testing.T, h *host) {
-		attrFlags(h, "/")
-		for _, lock := range []string{"i", "a"} {
-			dir := "/srv/tend-relock-" + lock
-			h.fixture("mkdir "+dir+" && printf original > "+dir+"/g && chattr +"+lock+" "+dir, "chattr -ia "+dir+"; rm -rf "+dir)
-			got := summary(h.apply(h.graph(`
-directory "d" {
-  path       = "` + dir + `"
-  attributes = []
-}
-directory "sub" {
-  path = "` + dir + `/sub"
-}
-file "f" {
-  path    = "` + dir + `/f"
-  content = "x"
-}
-file "g" {
-  path    = "` + dir + `/g"
-  content = "managed"
-}`)))
-			if got != "directory.d:create(adopt) directory.sub:create file.f:create file.g:create(adopt)" {
-				t.Fatalf("got %s", got)
-			}
-			attrCheck(h, dir, "", "ia")
-
-			p := h.plan(h.graph(""))
-			if got := summary(p); got != "file.g:delete file.f:delete directory.sub:delete directory.d:delete" {
-				t.Fatalf("got %s", got)
-			}
-			if _, err := h.target.Apply(context.Background(), h.graph(""), p, nil); err != nil {
-				// Let the harness's removal finish on a shared droplet.
-				h.sh("chattr -" + lock + " " + dir)
-				t.Fatalf("removal: %v", err)
-			}
-			attrCheck(h, dir, lock, "")
-			if got := h.sh("ls -A " + dir); got != "g\n" {
-				t.Fatalf("left: %q", got)
-			}
-			if got := h.sh("cat " + dir + "/g"); got != "original" {
-				t.Fatalf("g: %q", got)
-			}
-			if p := h.plan(h.graph("")); !p.Empty() {
-				t.Fatalf("not converged: %s", summary(p))
-			}
-		}
-	})
-}
-
-// TestDirectoryAttributesFileMovesOutBeforeRelock: an adopted directory
-// that was locked, opened with attributes = [], leaves the config while the
-// file tend created in it moves out (a changed path replaces it). The
-// file's old path is removed before the directory gets its lock back,
-// though the directory leaves first and the new path is created after.
-func TestDirectoryAttributesFileMovesOutBeforeRelock(t *testing.T) {
-	onHosts(t, droplets, func(t *testing.T, h *host) {
-		attrFlags(h, "/")
-		for _, lock := range []string{"i", "a"} {
-			dir, moved := "/srv/tend-moveout-"+lock, "/srv/tend-moveout-"+lock+"-moved"
-			h.fixture("mkdir "+dir+" && chattr +"+lock+" "+dir, "chattr -ia "+dir+" 2>/dev/null; rm -rf "+dir+" "+moved)
-			got := summary(h.apply(h.graph(`
-directory "d" {
-  path       = "` + dir + `"
-  attributes = []
-}
-file "f" {
-  path    = "` + dir + `/f"
-  content = "x"
-}`)))
-			if got != "directory.d:create(adopt) file.f:create" {
-				t.Fatalf("got %s", got)
-			}
-			g := h.graph(`
-file "f" {
-  path    = "` + moved + `"
-  content = "x"
-}`)
-			p := h.plan(g)
-			if got := summary(p); got != "directory.d:delete file.f:replace" {
-				t.Fatalf("got %s", got)
-			}
-			if _, err := h.target.Apply(context.Background(), g, p, nil); err != nil {
-				// Let the harness's removal finish on a shared droplet.
-				h.sh("chattr -" + lock + " " + dir)
-				t.Fatalf("apply: %v", err)
-			}
-			attrCheck(h, dir, lock, "")
-			if got := h.sh("ls -A " + dir); got != "" {
-				t.Fatalf("left in %s: %q", dir, got)
-			}
-			if got := h.sh("cat " + moved); got != "x" {
-				t.Fatalf("%s: %q", moved, got)
-			}
-			if p := h.plan(g); !p.Empty() || p.HasDrift() {
-				t.Fatalf("not converged: %s", summary(p))
-			}
-			h.apply(h.graph(""))
-		}
-	})
-}
-
 // TestFileAttributesHardLinkKeepsItsLock: tend lifts a lock only for the
 // change at its own path. Adopting a locked file renames a new inode over
 // it, and the original inode keeps its lock at its other hard link, which
-// tend does not manage; the removal leaves that link alone too.
+// tend does not manage; deleting the file leaves that link alone too.
 func TestFileAttributesHardLinkKeepsItsLock(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		const a, b = "/srv/tend-hardlink-a", "/srv/tend-hardlink-b"
@@ -728,19 +602,18 @@ file "f" {
 		if got := h.sh("cat " + b); got != "original" {
 			t.Fatalf("%s: %q", b, got)
 		}
-		h.apply(h.graph(""))
-		if got := h.sh("cat " + a + " " + b); got != "originaloriginal" {
-			t.Fatalf("after the removal: %q", got)
+		h.apply(h.graph(removed("file.f", "delete")))
+		if got := h.sh("cat " + b); h.exists(a) || got != "original" {
+			t.Fatalf("after the removal: %s exists: %v, %s: %q", a, h.exists(a), b, got)
 		}
-		attrCheck(h, a, "i", "")
 		attrCheck(h, b, "i", "")
 	})
 }
 
 // TestDirectoryRemovedWhileAdoptedFileMovesOut: a directory tend created
-// leaves the config while a file adopted in it moves out. The file's old
-// path is restored first, and the directory is then deleted with
-// everything in it; restoring after would find the directory gone.
+// leaves the config while a file adopted in it moves out, which its
+// on_remove allows. The file's old path is deleted first, and the directory
+// then with everything in it.
 func TestDirectoryRemovedWhileAdoptedFileMovesOut(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const dir, moved = "/srv/tend-moveout-own", "/srv/tend-moveout-own-moved"
@@ -762,14 +635,15 @@ file "g" {
 file "g" {
   path    = "` + moved + `"
   content = "managed"
+  lifecycle {
+    on_remove = "delete"
+  }
 }`)
 		p := h.plan(g)
 		if got := summary(p); got != "directory.d:delete file.g:replace" {
 			t.Fatalf("got %s", got)
 		}
 		if _, err := h.target.Apply(context.Background(), g, p, nil); err != nil {
-			// Let the harness's removal restore into the directory.
-			h.sh("mkdir -p " + dir)
 			t.Fatalf("apply: %v", err)
 		}
 		if h.exists(dir) {

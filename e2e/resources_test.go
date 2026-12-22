@@ -53,12 +53,14 @@ git_config "helper" {
 			t.Fatalf("git config: %q", got)
 		}
 
-		// Removing them deletes what tend created and restores what it adopted.
-		h.apply(h.graph(""))
-		if got := strings.TrimSpace(h.sh("getent passwd svc || echo gone; getent passwd tester | cut -d: -f7")); got != "gone\n/bin/bash" {
+		// Removing them deletes what tend created, and what it adopted as the
+		// config decides.
+		h.undecided(h.graph(""), "git_config.email", "user.login")
+		h.apply(h.graph(removed("user.login", "forget") + removed("git_config.email", "delete")))
+		if got := strings.TrimSpace(h.sh("getent passwd svc || echo gone; getent passwd tester | cut -d: -f7")); got != "gone\n/bin/sh" {
 			t.Fatalf("users after removal: %q", got)
 		}
-		if got := h.as("tester", "git config --global user.email; git config --global --get-all credential.https://github.com.helper || echo unset"); got != "orig@example.com\nunset\n" {
+		if got := h.as("tester", "git config --global user.email || echo unset; git config --global --get-all credential.https://github.com.helper || echo unset"); got != "unset\nunset\n" {
 			t.Fatalf("git config after removal: %q", got)
 		}
 	})
@@ -87,6 +89,9 @@ download "ttyd" {
 		if got := strings.Fields(h.sh("sha256sum /usr/local/bin/ttyd"))[0]; got != sum {
 			t.Fatalf("content %s", got)
 		}
+		if h.selinux() && !strings.Contains(h.sh("stat -c %C /usr/local/bin/ttyd"), ":bin_t:") {
+			t.Fatalf("label: %s", h.sh("stat -c %C /usr/local/bin/ttyd"))
+		}
 		// A pinned download notices a changed file.
 		h.sh("echo tampered >> /usr/local/bin/ttyd")
 		if p := h.plan(pinned); !p.HasDrift() || summary(p) != "download.ttyd:update" {
@@ -112,14 +117,24 @@ download "ttyd" {
 			t.Fatalf("wrong checksum: %v", err)
 		}
 
-		h.apply(h.graph(""))
-		if got := h.sh("cat /usr/local/bin/ttyd"); got != "original\n" {
-			t.Fatalf("not restored: %q", got)
+		// Removing it needs a decision: forget leaves it, delete deletes it.
+		h.undecided(h.graph(""), "download.ttyd")
+		h.apply(h.graph(removed("download.ttyd", "forget")))
+		if got := strings.Fields(h.sh("sha256sum /usr/local/bin/ttyd"))[0]; got != sum {
+			t.Fatalf("forgotten: content %s", got)
 		}
-		// Restored from a copy, it has its own SELinux label, not the backup
-		// directory's.
-		if h.selinux() && !strings.Contains(h.sh("stat -c %C /usr/local/bin/ttyd"), ":bin_t:") {
-			t.Fatalf("label not restored: %s", h.sh("stat -c %C /usr/local/bin/ttyd"))
+		if got := summary(h.apply(pinned)); got != "download.ttyd:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(removed("download.ttyd", "delete")))
+		if h.exists("/usr/local/bin/ttyd") {
+			t.Fatal("not deleted")
+		}
+		// One tend created goes without a decision.
+		h.apply(pinned)
+		h.apply(h.graph(""))
+		if h.exists("/usr/local/bin/ttyd") {
+			t.Fatal("not deleted")
 		}
 	})
 }

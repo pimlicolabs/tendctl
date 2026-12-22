@@ -66,19 +66,18 @@ func paths(root string, rels ...string) map[string]bool {
 
 func TestUnmanaged(t *testing.T) {
 	dir := t.TempDir()
-	mkTree(t, dir, "adopted/created", "holds/kept", "kept", "leaving", "stray", "straydir/")
+	mkTree(t, dir, "forgotten/created", "holds/kept", "kept", "leaving", "stray", "straydir/")
 	c := &resource.Ctx{
-		// adopted/ leaves the config and its removal restores it, so it is
-		// not managed; the created file in it leaves too, and its removal
-		// deletes it.
-		Managed: paths(dir, "adopted/created", "holds/kept", "kept", "leaving"),
-		Leaving: paths(dir, "adopted/created", "leaving"),
+		// forgotten/ leaves the config and stays on the host, so it is not
+		// managed; the file in it leaves too, and its removal deletes it.
+		Managed: paths(dir, "forgotten/created", "holds/kept", "kept", "leaving"),
+		Leaving: paths(dir, "forgotten/created", "leaving"),
 	}
 	got, err := unmanaged(c, dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(got, " ") != "adopted stray straydir" {
+	if strings.Join(got, " ") != "forgotten stray straydir" {
 		t.Fatalf("got %v", got)
 	}
 	// Names that purge_exclude matches are kept.
@@ -87,7 +86,7 @@ func TestUnmanaged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(got, " ") != "adopted log" {
+	if strings.Join(got, " ") != "forgotten log" {
 		t.Fatalf("got %v", got)
 	}
 }
@@ -114,7 +113,7 @@ func TestDirectorySpecPurgeExclude(t *testing.T) {
 	}
 }
 
-func TestRemoveOwned(t *testing.T) {
+func TestRemoveTreeKeeping(t *testing.T) {
 	root := t.TempDir()
 	old := filepath.Join(root, "old")
 	target := filepath.Join(root, "target")
@@ -146,5 +145,11 @@ func TestRemoveOwned(t *testing.T) {
 		if _, err := os.Lstat(old); !os.IsNotExist(err) {
 			t.Fatalf("old: %v", err)
 		}
+	}
+}
+
+func TestDirectoryNeverDeletesRoot(t *testing.T) {
+	if err := (dirImpl{}).Delete(&resource.Ctx{}, &DirectorySpec{Path: "/"}, struct{}{}); err == nil {
+		t.Fatal("no error")
 	}
 }

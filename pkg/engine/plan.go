@@ -291,10 +291,10 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// next apply, which the plan's diffs show: it stays hidden while its
 	// record leaves the config, is replaced, or stops hiding it.
 	//
-	// kept holds the paths the records hold that c.Managed lacks: a path
-	// of a record leaving the config that is forgotten, or one a spec kept
-	// until now. The last apply managed them, so drift
-	// is read as if it still did (readSince).
+	// kept holds the paths the records hold that no resource in the config
+	// manages: a path of a record leaving the config, or one a spec kept
+	// until now. The last apply managed them, so drift is read as if it
+	// still did (readSince).
 	kept := map[string]bool{}
 	for _, rec := range allRecords(st) {
 		t, ok := e.Registry[rec.Type]
@@ -313,7 +313,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			paths = append(paths, kp...)
 		}
 		for _, p := range paths {
-			if !c.Managed[p] {
+			if !c.Managed[p] || c.Leaving[p] {
 				kept[p] = true
 			}
 		}
@@ -827,10 +827,10 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 // Drift is a report: an obsolete spec must never fail a plan.
 //
 // A resource whose path holds a path in kept, which the last apply managed
-// and c.Managed lacks now, is read again with those paths managed, as the
-// last apply read it: a file whose record is forgotten is the update of a
-// purging directory or of a repository that owns what is in it, not a
-// change outside tend.
+// and no resource in the config does now, is read again with those paths
+// managed, as the last apply read it: a file whose record is forgotten is
+// the update of a purging directory or of a repository that owns what is in
+// it, not a change outside tend.
 func readSince(c *resource.Ctx, it *item, kept map[string]bool) (was, now map[string]any, exists bool) {
 	was, now, exists = it.rec.Observed, it.live, it.exists
 	spec, specChanged := it.spec, false

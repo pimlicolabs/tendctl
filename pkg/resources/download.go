@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // DownloadSpec is a file fetched from a URL.
@@ -58,19 +57,14 @@ type downloadObserved struct {
 	meta
 }
 
-type downloadData struct {
-	// Backup holds the file an adopted download replaced.
-	Backup string `json:"backup,omitempty"`
-}
-
 // urlXattr records where a download came from.
 const urlXattr = "user.tend.url"
 
 type downloadImpl struct{}
 
 // Download manages a file downloaded from a URL.
-var Download = resource.Define[DownloadSpec, downloadObserved, downloadData]("download",
-	"A file downloaded from a URL, such as a release binary. Removing it deletes the file, or restores the original if a file was there before tend managed it.",
+var Download = resource.Define[DownloadSpec, downloadObserved, struct{}]("download",
+	"A file downloaded from a URL, such as a release binary. Removing it deletes the file.",
 	true, downloadImpl{})
 
 func (downloadImpl) ID(s *DownloadSpec) string { return s.Path }
@@ -99,36 +93,25 @@ func (downloadImpl) Desired(c *resource.Ctx, s *DownloadSpec) (downloadObserved,
 	return downloadObserved{URL: s.URL, meta: s.meta()}, nil
 }
 
-func (downloadImpl) Create(c *resource.Ctx, s *DownloadSpec, existing *downloadObserved) (downloadData, error) {
-	var d downloadData
+func (downloadImpl) Create(c *resource.Ctx, s *DownloadSpec, existing *downloadObserved) (struct{}, error) {
+	var none struct{}
 	if err := checkParent(s.Path); err != nil {
-		return d, err
+		return none, err
 	}
 	if existing != nil {
-		b, err := copyToBackup(c, s.Path, s.Path)
-		if err != nil {
-			return d, err
-		}
-		d.Backup = b
-		if want, err := (downloadImpl{}).Desired(c, s); err == nil && existing.SHA256 == want.SHA256 && existing.URL == want.URL {
-			return d, applyMeta(s.Path, s.meta()) // already the content
-		}
+		return none, downloadImpl{}.Update(c, s, *existing, none)
 	}
-	return d, fetch(c, s)
+	return none, fetch(c, s)
 }
 
-func (downloadImpl) Update(c *resource.Ctx, s *DownloadSpec, cur downloadObserved, _ downloadData) error {
+func (downloadImpl) Update(c *resource.Ctx, s *DownloadSpec, cur downloadObserved, _ struct{}) error {
 	if cur.SHA256 != s.SHA256 || (s.SHA256 == "" && cur.URL != s.URL) {
 		return fetch(c, s)
 	}
 	return applyMeta(s.Path, s.meta())
 }
 
-func (downloadImpl) Delete(c *resource.Ctx, s *DownloadSpec, d downloadData) error {
-	own := state.Owned // TODO(ownership): remove
-	if own == state.Adopted && d.Backup != "" {
-		return restoreBackup(d.Backup, s.Path)
-	}
+func (downloadImpl) Delete(c *resource.Ctx, s *DownloadSpec, _ struct{}) error {
 	return removeFile(s.Path)
 }
 

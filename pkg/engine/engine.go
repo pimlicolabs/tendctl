@@ -184,6 +184,12 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	}
 	st.Deposed = slices.DeleteFunc(st.Deposed, func(r *state.Record) bool { return r == rec })
 	pl.deleted[rec] = true
+	// Its path is no longer one that a removal still to come deletes: what
+	// an archive puts there next is the archive's.
+	if t := e.Registry[rec.Type]; t != nil && t.ClaimsPath && c.Leaving[rec.ID] {
+		delete(c.Leaving, rec.ID)
+		delete(c.Managed, rec.ID)
+	}
 	return e.Store.Commit(st, rec.Address)
 }
 

@@ -1197,6 +1197,37 @@ func TestDriftUnderTheLastManagedPaths(t *testing.T) {
 	}
 }
 
+// kvWhole is the kv type that lacks what is about to leave it: a path under
+// its key that only a record leaving the config manages, as an archive
+// lacks an entry whose file resource goes.
+type kvWhole struct{ kvImpl }
+
+func (k kvWhole) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
+	o, ok, err := k.kvImpl.Read(c, s)
+	for p := range c.Leaving {
+		if strings.HasPrefix(p, s.Key+"/") {
+			o.Value += " without " + p
+		}
+	}
+	return o, ok, err
+}
+
+// TestLeavingPathComesBack: what a record leaving the config takes out of
+// another resource, that resource puts back in the same apply. It is no
+// change outside tend, and once the record is removed nothing is leaving.
+func TestLeavingPathComesBack(t *testing.T) {
+	f := newFixture(t)
+	f.use(true, kvWhole{f.kv()})
+	whole := res(t, "whole", "/w", "v")
+	f.apply(whole, res(t, "a", "/w/a", "v"))
+	if p := f.apply(whole); actions(p) != "kv.a:delete kv.whole:update" || p.HasDrift() {
+		t.Fatalf("plan %s, drift %+v", actions(p), p.Drift)
+	}
+	if p := f.plan(whole); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %s, drift %+v", actions(p), p.Drift)
+	}
+}
+
 // kvKind is the kv type for one kind of thing at a path, as file and
 // directory are: its Read fails on a value of another kind.
 type kvKind struct {
