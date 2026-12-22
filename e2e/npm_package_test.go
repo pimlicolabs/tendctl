@@ -944,3 +944,48 @@ npm_package "kill" {
 		}
 	})
 }
+
+// A package can declare its commands as the files of a directory
+// (directories.bin): one deleted by hand is a problem, and a person's
+// program at the path of one stays at removal.
+func TestNpmPackageDirectoriesBin(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		npmTool(h)
+		h.user("tester")
+		const src = npmFiles + "/src/tend-npm-dir"
+		h.fixture("mkdir -p "+src+"/package/cmds/more && cd "+src+"/package && echo '"+
+			`{"name":"tend-npm-dir","version":"1.0.0","directories":{"bin":"./cmds"}}`+"' > package.json"+
+			` && for f in tend-npm-dir-a more/tend-npm-dir-b .tend-npm-dir-c; do printf '#!/usr/bin/env node\nconsole.log("dir")\n' > cmds/$f && chmod 755 cmds/$f || exit; done`+
+			" && tar -czf "+npmFiles+"/tend-npm-dir-1.0.0.tgz -C "+src+" package", "rm -rf "+npmFiles)
+		for user, prefix := range map[string]string{"": "/usr/local", "tester": "/home/tester/.local"} {
+			bin := prefix + "/bin"
+			a, b := bin+"/tend-npm-dir-a", bin+"/tend-npm-dir-b"
+			cfg := h.graph(`
+npm_package "dir" {
+  name   = "tend-npm-dir"
+  user   = "` + user + `"
+  source = "` + npmFiles + `/tend-npm-dir-1.0.0.tgz"
+}`)
+			h.apply(cfg)
+			if got := h.sh("ls -A " + bin + " | grep tend-npm-dir; " + a + "; " + b); got != "tend-npm-dir-a\ntend-npm-dir-b\ndir\ndir\n" {
+				t.Fatalf("commands: %q", got)
+			}
+			mine := "rm " + b + " && printf mine > " + b
+			h.sh("rm " + a + " && " + mine)
+			p := h.plan(cfg)
+			if len(p.Drift) != 1 || !slices.Equal(npmProblemsIn(p.Drift[0].Diff[0].New), []string{a + " is missing", b + " is not tend-npm-dir's command"}) {
+				t.Fatalf("drift: %+v", p.Drift)
+			}
+			h.apply(cfg)
+			if got := h.sh(a + "; " + b); got != "dir\ndir\n" {
+				t.Fatalf("commands: %q", got)
+			}
+			h.fixture(mine, "rm -f "+b)
+			h.apply(h.graph(""))
+			if npmPresent(h, prefix+"/lib/node_modules/tend-npm-dir") || npmPresent(h, a) || h.sh("cat "+b) != "mine" {
+				t.Fatal(h.sh("ls -lA " + bin))
+			}
+			h.sh("rm " + b)
+		}
+	})
+}

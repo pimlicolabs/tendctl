@@ -50,9 +50,32 @@ func checkSemver(v string) error {
 
 // pkgJSON is the part of a package.json tend reads.
 type pkgJSON struct {
-	Name    string          `json:"name"`
-	Version string          `json:"version"`
-	Bin     json.RawMessage `json:"bin"`
+	Name        string          `json:"name"`
+	Version     string          `json:"version"`
+	Bin         json.RawMessage `json:"bin"`
+	Directories json.RawMessage `json:"directories"`
+	// BinFiles are the files in binDir and below, as paths inside the
+	// package, but for hidden ones and links: whoever reads the package
+	// lists them.
+	BinFiles []string `json:"-"`
+}
+
+// binDir is the directory inside the package whose files are its commands,
+// as directories.bin says; ok is false when it says none, or bin is set,
+// which goes first. It cannot leave the package.
+func (p pkgJSON) binDir() (dir string, ok bool) {
+	switch string(p.Bin) {
+	case "", "null", `""`:
+	default:
+		return "", false
+	}
+	var d struct {
+		Bin string `json:"bin"`
+	}
+	if json.Unmarshal(p.Directories, &d) != nil || d.Bin == "" {
+		return "", false
+	}
+	return path.Join(".", path.Join("/", d.Bin)[1:]), true
 }
 
 // readPackageJSON reads <dir>/package.json. A missing file gives an error
@@ -81,16 +104,29 @@ func decodePackageJSON(path string, content []byte) (pkgJSON, error) {
 }
 
 // packageBins gives a package's commands: command name → target path
-// inside the package, as npm-normalize-package-bin derives them, from
-// which npm and pnpm link them. A string bin is one command named after
+// inside the package, as npm and pnpm link them: those of bin, or else a
+// command for each of BinFiles, named after it; of two files with one name,
+// the later wins.
+func packageBins(p pkgJSON) map[string]string {
+	if len(p.BinFiles) == 0 {
+		return fieldBins(p)
+	}
+	bins := map[string]string{}
+	for _, f := range p.BinFiles {
+		bins[path.Base(f)] = f
+	}
+	return bins
+}
+
+// fieldBins gives the commands of p's bin, as npm-normalize-package-bin
+// derives them. A string bin is one command named after
 // the package without its scope; an array names each command after its
 // file; in an object, each key's "\" and ":" become "/" and the name is
 // its last element, while "." and ".." and empty names are dropped. A
 // target is made relative to the package and cannot leave it; empty and
 // non-string targets are dropped; of two keys giving one name, the later
-// in sorted order wins. No commands, or another bin: nil. directories.bin
-// is not expanded.
-func packageBins(p pkgJSON) map[string]string {
+// in sorted order wins. No commands, or another bin: nil.
+func fieldBins(p pkgJSON) map[string]string {
 	var bins map[string]any
 	var one string
 	var list []any

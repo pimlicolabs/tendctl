@@ -380,6 +380,45 @@ func TestNpmReadInHome(t *testing.T) {
 	}
 }
 
+// The files of directories.bin that npm links, which stay inside the home.
+func TestNpmBinFiles(t *testing.T) {
+	home := realTempDir(t)
+	pl, err := npmLocate(userScope(home), "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"b", "a", "more/c", ".hidden", ".git/d"} {
+		npmWriteFile(t, filepath.Join(pl.dir, "cmds", f), "")
+	}
+	if err := os.Symlink("a", pl.dir+"/cmds/link"); err != nil {
+		t.Fatal(err)
+	}
+	npmWriteFile(t, pl.dir+"/package.json", `{"name":"x","version":"1.0.0","directories":{"bin":"./cmds"}}`)
+	p, ok, err := pl.installed()
+	if want := []string{"cmds/a", "cmds/b", "cmds/more/c"}; err != nil || !ok || !slices.Equal(p.BinFiles, want) {
+		t.Errorf("files %q, %v, %v, want %q", p.BinFiles, ok, err, want)
+	}
+	// Every user's: the same, from the root directory.
+	every := everyPlace(home+"/.local", "x")
+	if p, _, err := every.installed(); err != nil || len(p.BinFiles) != 3 {
+		t.Errorf("every user: files %q, %v", p.BinFiles, err)
+	}
+
+	// The directory missing: no commands. A link out of the home: an error.
+	if err := os.RemoveAll(pl.dir + "/cmds"); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok, err := pl.installed(); err != nil || !ok || p.BinFiles != nil {
+		t.Errorf("no directory: %q, %v, %v", p.BinFiles, ok, err)
+	}
+	if err := os.Symlink("/etc", pl.dir+"/cmds"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _, err := pl.installed(); err == nil {
+		t.Errorf("a link out of the home: files %q", p.BinFiles)
+	}
+}
+
 func TestNpmProblems(t *testing.T) {
 	_, bin, modules := npmTree(t)
 	dir := filepath.Join(modules, "x")

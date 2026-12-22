@@ -277,6 +277,45 @@ func (pl npmPlace) installed() (p pkgJSON, ok bool, err error) {
 // controls, root reads it as readFileIn does: through links inside the
 // home only, and at most 16 MiB.
 func (pl npmPlace) readPackage(dir string) (pkgJSON, error) {
+	p, err := pl.readManifest(dir)
+	if err != nil {
+		return pkgJSON{}, err
+	}
+	p.BinFiles, err = pl.binFiles(dir, p)
+	return p, err
+}
+
+// binFiles lists p's BinFiles, p being the package in dir, in the order in
+// which npm takes them.
+func (pl npmPlace) binFiles(dir string, p pkgJSON) ([]string, error) {
+	bin, ok := p.binDir()
+	if !ok {
+		return nil, nil
+	}
+	r, err := openWithin(pl.within, filepath.Join(dir, bin))
+	if err != nil || r == nil {
+		return nil, err
+	}
+	defer r.Close()
+	var files []string
+	err = fs.WalkDir(r.FS(), ".", func(name string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case name != "." && strings.HasPrefix(d.Name(), "."):
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+		case d.Type().IsRegular():
+			files = append(files, filepath.Join(bin, name))
+		}
+		return nil
+	})
+	return files, err
+}
+
+// readManifest is readPackage without BinFiles.
+func (pl npmPlace) readManifest(dir string) (pkgJSON, error) {
 	if pl.sc.User == "" {
 		return readPackageJSON(dir)
 	}
@@ -461,7 +500,16 @@ func npmInstall(c *resource.Ctx, pl npmPlace, npm string, s *NpmPackageSpec, tar
 	case s.Version != "" && p.Version != s.Version:
 		return fmt.Errorf("%s installed version %s, not %s", target, p.Version, s.Version)
 	}
-	if problems := npmProblems(pl.bin, pl.dir, s.Name, p); len(problems) > 0 {
+	problems := npmProblems(pl.bin, pl.dir, s.Name, p)
+	if len(problems) > 0 && len(p.BinFiles) > 0 {
+		// npm 10 and later do not link a tarball's directories.bin when they
+		// install it, only when they build it again. Its scripts ran.
+		if err := npmRun(c, pl.sc, npm, "rebuild", "--ignore-scripts", s.Name); err != nil {
+			return err
+		}
+		problems = npmProblems(pl.bin, pl.dir, s.Name, p)
+	}
+	if len(problems) > 0 {
 		return fmt.Errorf("npm install %s left its commands broken: %s", target, strings.Join(problems, "; "))
 	}
 	return nil

@@ -824,3 +824,70 @@ func TestPnpmPackagePlanLeavesPnpmHome(t *testing.T) {
 		}
 	})
 }
+
+// pnpmRegistry serves the package tend-pnpm-dir 1.0.0, whose commands are
+// the files of its directory cmds (directories.bin), to tester, as a
+// registry on this host.
+func pnpmRegistry(h *host) {
+	h.t.Helper()
+	const dir = "/var/tmp/tend-pnpm-registry"
+	const manifest = `{"name":"tend-pnpm-dir","version":"1.0.0","directories":{"bin":"./cmds"}}`
+	const server = `const fs = require("fs"), http = require("http"), crypto = require("crypto");
+const tgz = fs.readFileSync("package.tgz"), url = "http://127.0.0.1:47873/";
+const version = Object.assign(JSON.parse(fs.readFileSync("package/package.json")), {dist: {tarball: url + "package.tgz",
+  shasum: crypto.createHash("sha1").update(tgz).digest("hex"), integrity: "sha512-" + crypto.createHash("sha512").update(tgz).digest("base64")}});
+const old = "2020-01-01T00:00:00.000Z";
+const doc = JSON.stringify({name: "tend-pnpm-dir", modified: old, time: {created: old, modified: old, "1.0.0": old}, "dist-tags": {latest: "1.0.0"}, versions: {"1.0.0": version}});
+http.createServer((req, res) => {
+  if (req.url === "/package.tgz") { res.end(tgz); return; }
+  if (req.url === "/tend-pnpm-dir") { res.setHeader("content-type", "application/json"); res.end(doc); return; }
+  res.statusCode = 404; res.end("{}");
+}).listen(47873, "127.0.0.1", () => fs.writeFileSync("ready", ""));
+`
+	h.fixture("mkdir -p "+dir+"/package/cmds && cd "+dir+" && printf '%s' '"+manifest+"' > package/package.json"+
+		` && for f in tend-pnpm-dir-a tend-pnpm-dir-b .tend-pnpm-dir-c; do printf '#!/bin/sh\necho dir\n' > package/cmds/$f && chmod 755 package/cmds/$f || exit; done`+
+		" && tar -czf package.tgz package && printf '%s' "+quote(server)+" > server.js"+
+		" && { "+pnpmPath+" nohup node server.js >log 2>&1 </dev/null & echo $! > pid; }"+
+		" && for i in $(seq 50); do test -e ready && exit 0; sleep 0.2; done; cat log; exit 1",
+		"kill $(cat "+dir+"/pid); rm -rf "+dir)
+	h.as("tester", "echo 'registry=http://127.0.0.1:47873/' > .npmrc")
+}
+
+// TestPnpmPackageDirectoriesBin: a command of a package that declares them
+// with directories.bin, deleted by hand, is a problem, and linked again.
+func TestPnpmPackageDirectoriesBin(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tester")
+		pnpmRegistry(h)
+		cfg := h.graph(`
+pnpm_package "dir" {
+  user = "tester"
+  name = "tend-pnpm-dir"
+}`)
+		h.apply(cfg)
+		bin := pnpmBinDir(h, "tester")
+		a, b := bin+"/tend-pnpm-dir-a", bin+"/tend-pnpm-dir-b"
+		if got := h.as("tester", a+"; "+b); got != "dir\ndir\n" {
+			t.Fatalf("commands: %q", got)
+		}
+		h.sh("rm " + a + " " + b)
+		p := h.plan(cfg)
+		if want := "problems: <nil> -> [" + a + " is missing " + b + " is missing]"; len(p.Drift) != 1 || pnpmDiff(p.Drift[0].Diff) != want {
+			t.Fatalf("drift: %+v", p.Drift)
+		}
+		h.apply(cfg)
+		if got := h.as("tester", a+"; "+b); got != "dir\ndir\n" {
+			t.Fatalf("commands: %q", got)
+		}
+		h.apply(h.graph(""))
+		// Fedora's pnpm 10.33 leaves these commands when Node.js 22 runs it,
+		// which npmTool installs on a shared host, but not with Node.js 26.
+		if h.os.ID == "fedora" && strings.HasPrefix(h.sh("node --version"), "v22.") {
+			return
+		}
+		if h.exists(a) || h.exists(b) {
+			t.Fatal(h.sh("ls -lA " + bin))
+		}
+	})
+}

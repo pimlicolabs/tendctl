@@ -420,9 +420,33 @@ func (p pnpm) manifest(c *resource.Ctx, dir string) (pj pkgJSON, ok bool, err er
 	if err != nil || !ok {
 		return pkgJSON{}, false, err
 	}
-	pj, err = decodePackageJSON(path, content)
-	return pj, err == nil, err
+	if pj, err = decodePackageJSON(path, content); err != nil {
+		return pkgJSON{}, false, err
+	}
+	if bin, ok := pj.binDir(); ok {
+		out, err := c.Output(p.sc.command("sh", []string{"-c", binFilesScript, "sh", filepath.Join(dir, bin)}))
+		if err != nil {
+			return pkgJSON{}, false, err
+		}
+		for f := range strings.SplitSeq(strings.TrimSuffix(out, "\x00"), "\x00") {
+			if f != "" {
+				pj.BinFiles = append(pj.BinFiles, strings.TrimPrefix(f, dir+"/"))
+			}
+		}
+	}
+	return pj, true, nil
 }
+
+// binFilesScript prints the files in the directory $1 and below, each with a
+// NUL after it, but for hidden ones and links, which pnpm does not link as
+// commands.
+const binFilesScript = `list() {
+	for f in "$1"/*; do
+		if [ -L "$f" ]; then continue; fi
+		if [ -d "$f" ]; then list "$f"; elif [ -f "$f" ]; then printf '%s\0' "$f"; fi
+	done
+}
+list "$1"`
 
 // parsePnpmList reads the output of pnpm list --global --depth=0 --json:
 // a JSON array of projects, each with the packages it depends on by name.
