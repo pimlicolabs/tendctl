@@ -61,32 +61,42 @@ func (firewallImpl) Desired(*resource.Ctx, *FirewallSpec) (firewallObserved, err
 	return firewallObserved{Enabled: true, Running: true, Incoming: "deny"}, nil
 }
 
-func (firewallImpl) Create(c *resource.Ctx, _ *FirewallSpec, _ *firewallObserved) (struct{}, error) {
-	return struct{}{}, convergeFirewall(c)
+func (firewallImpl) Create(c *resource.Ctx, _ *FirewallSpec, existing *firewallObserved) (struct{}, error) {
+	var none struct{}
+	tool, err := needFirewall()
+	if err != nil {
+		return none, err
+	}
+	if existing == nil {
+		// The tool was installed since Read.
+		st, err := tool.state(c)
+		if err != nil {
+			return none, err
+		}
+		o := st.observed()
+		existing = &o
+	}
+	return none, convergeFirewall(c, tool, *existing)
 }
 
-func (firewallImpl) Update(c *resource.Ctx, _ *FirewallSpec, _ firewallObserved, _ struct{}) error {
-	return convergeFirewall(c)
-}
-
-// convergeFirewall denies incoming connections, then turns the firewall
-// on, changing only what differs. Before any change, the ssh guard checks
-// that the saved rules let ssh in, so a failure halfway locks nobody out,
-// and the next apply goes on from there.
-func convergeFirewall(c *resource.Ctx) error {
+func (firewallImpl) Update(c *resource.Ctx, _ *FirewallSpec, current firewallObserved, _ struct{}) error {
 	tool, err := needFirewall()
 	if err != nil {
 		return err
 	}
-	st, err := tool.state(c)
-	if err != nil {
-		return err
-	}
-	deny := incomingOf(st.Incoming) != "deny"
-	if !deny && st.Enabled && st.Running {
+	return convergeFirewall(c, tool, current)
+}
+
+// convergeFirewall denies incoming connections, then turns the firewall
+// on, changing only what differs in current. Before any change, the ssh
+// guard checks that the saved rules let ssh in, so a failure halfway locks
+// nobody out, and the next apply goes on from there.
+func convergeFirewall(c *resource.Ctx, tool firewallTool, current firewallObserved) error {
+	deny := current.Incoming != "deny"
+	if !deny && current.Enabled && current.Running {
 		return nil
 	}
-	if err := turnOnGuard(c, tool); err != nil {
+	if err := turnOnGuard(c, tool, deny); err != nil {
 		return err
 	}
 	if deny {
@@ -94,7 +104,7 @@ func convergeFirewall(c *resource.Ctx) error {
 			return err
 		}
 	}
-	return tool.turnOn(c, st)
+	return tool.turnOn(c, !current.Enabled, !current.Running)
 }
 
 // Trigger reloads the saved rules into a running firewall, unless that
@@ -405,10 +415,11 @@ type firewallTool interface {
 	// state reads the firewall's state.
 	state(c *resource.Ctx) (fwState, error)
 	// denyIncoming sets the incoming policy, or the default zone's target,
-	// to deny. A saved one that denies already is only loaded, as it is.
+	// to deny, in a running firewall too, and neither starts nor enables it.
+	// A saved one that denies already is only loaded, as it is.
 	denyIncoming(c *resource.Ctx) error
-	// turnOn starts the firewall and enables it at boot.
-	turnOn(c *resource.Ctx, st fwState) error
+	// turnOn enables the firewall at boot, starts it now, or both.
+	turnOn(c *resource.Ctx, enable, start bool) error
 	// reload loads the saved rules into a running firewall.
 	reload(c *resource.Ctx) error
 

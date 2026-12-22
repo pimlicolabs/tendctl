@@ -919,7 +919,7 @@ func TestSSHGuards(t *testing.T) {
 		{"everything is let in until the next reload", rules{}, rules{"accept": ""}, true, true, false},
 	} {
 		tool, c := fakeFirewall{saved: tc.saved, live: tc.live}, &resource.Ctx{Context: t.Context()}
-		if err := turnOnGuard(c, tool); (err != nil) != tc.noTurnOn {
+		if err := turnOnGuard(c, tool, true); (err != nil) != tc.noTurnOn {
 			t.Errorf("%s: turn on: %v", tc.name, err)
 		}
 		if err := reloadGuard(c, tool); (err != nil) != tc.noReload {
@@ -930,6 +930,73 @@ func TestSSHGuards(t *testing.T) {
 		}
 		if err := deleteGuard(c, tool, ufwRule(t, "443", "tcp", ""), "443/tcp"); err != nil {
 			t.Errorf("%s: delete another port: %v", tc.name, err)
+		}
+	}
+}
+
+// recordingFirewall is a firewall that lets no one in but by accept, and
+// records what is done to it.
+type recordingFirewall struct {
+	firewallTool
+	accept, ssh bool
+	did         *[]string
+}
+
+func (recordingFirewall) name() string { return "ufw" }
+func (f recordingFirewall) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
+	return ruleSet{accept: f.accept, lets: func(int, bool, []portRule) (bool, error) { return f.ssh, nil }}, nil, nil
+}
+func (f recordingFirewall) denyIncoming(*resource.Ctx) error {
+	*f.did = append(*f.did, "deny")
+	return nil
+}
+func (f recordingFirewall) turnOn(_ *resource.Ctx, enable, start bool) error {
+	*f.did = append(*f.did, map[[2]bool]string{{true, true}: "enable and start", {true, false}: "enable", {false, true}: "start", {}: "nothing"}[[2]bool{enable, start}])
+	return nil
+}
+
+// An update changes only what differs in current, where an ignored attribute
+// shows its desired value.
+func TestConvergeFirewall(t *testing.T) {
+	fakeSSHD(t)
+	for _, tc := range []struct {
+		name        string
+		current     firewallObserved
+		accept, ssh bool
+		want        string // what is done, or "refused"
+	}{
+		{"as it should be", firewallObserved{Enabled: true, Running: true, Incoming: "deny"}, false, false, ""},
+		{"off", firewallObserved{Incoming: "deny"}, false, true, "enable and start"},
+		{"off, allowing", firewallObserved{Incoming: "allow"}, true, true, "deny, enable and start"},
+		{"stopped", firewallObserved{Enabled: true, Incoming: "deny"}, false, true, "start"},
+		{"off at boot", firewallObserved{Running: true, Incoming: "deny"}, false, true, "enable"},
+		{"on, allowing", firewallObserved{Enabled: true, Running: true, Incoming: "allow"}, true, true, "deny, nothing"},
+		{"off, no rule for ssh", firewallObserved{Incoming: "deny"}, false, false, "refused"},
+		{"on, allowing, no rule for ssh", firewallObserved{Enabled: true, Running: true, Incoming: "allow"}, true, false, "refused"},
+		{"off, allowing and ignored, no rule for ssh", firewallObserved{Incoming: "deny"}, true, false, "enable and start"},
+	} {
+		var did []string
+		err := convergeFirewall(&resource.Ctx{Context: t.Context()}, recordingFirewall{accept: tc.accept, ssh: tc.ssh, did: &did}, tc.current)
+		got := strings.Join(did, ", ")
+		if err != nil {
+			got = "refused"
+		}
+		if got != tc.want || err != nil && len(did) > 0 {
+			t.Errorf("%s: %q, did %q, %v; want %q", tc.name, got, did, err, tc.want)
+		}
+	}
+}
+
+func TestUfwSetEnabled(t *testing.T) {
+	for in, want := range map[string]string{
+		"# conf\n\nENABLED=no\n\nLOGLEVEL=low\n":     "# conf\n\nENABLED=yes\n\nLOGLEVEL=low\n",
+		"ENABLED=\"no\"\nLOGLEVEL=low\nenabled=no\n": "ENABLED=yes\nLOGLEVEL=low\nENABLED=yes\n",
+		"#ENABLED=no\nLOGLEVEL=low":                  "#ENABLED=no\nLOGLEVEL=low\nENABLED=yes\n",
+		"":                                           "ENABLED=yes\n",
+	} {
+		got := string(ufwSetEnabled([]byte(in)))
+		if got != want || ufwSettings(got)["enabled"] != "yes" {
+			t.Errorf("%q: got %q, want %q", in, got, want)
 		}
 	}
 }
