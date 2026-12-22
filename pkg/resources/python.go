@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -293,4 +294,29 @@ func probeLines(python, out string, n int) ([]string, error) {
 		lines[i] = filepath.Clean(lines[i])
 	}
 	return lines, nil
+}
+
+// installedDists gives the version of each distribution installed in venv's
+// site-packages, by its name (PEP 503), as its .dist-info or .egg-info
+// directory is named: what an installer finds there, without running one.
+func installedDists(venv string) map[string]string {
+	dists := map[string]string{}
+	dirs, _ := filepath.Glob(filepath.Join(venv, "lib", "python*", "site-packages"))
+	for _, dir := range dirs {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			base, ok := strings.CutSuffix(e.Name(), ".dist-info")
+			if !ok {
+				base, ok = strings.CutSuffix(e.Name(), ".egg-info")
+			}
+			if !ok {
+				continue
+			}
+			// "six-1.16.0", or an egg-info's "six-1.16.0-py3.12".
+			name, rest, _ := strings.Cut(base, "-")
+			version, _, _ := strings.Cut(rest, "-")
+			dists[pep503(name)] = version
+		}
+	}
+	return dists
 }

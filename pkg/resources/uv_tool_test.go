@@ -592,8 +592,33 @@ python = "3.12"
 	}
 }
 
+// TestUvToolFoundWithoutUv: with uv not installed yet, a tool that is there
+// already is found by its receipt, so it is adopted rather than taken for
+// tend's own.
+func TestUvToolFoundWithoutUv(t *testing.T) {
+	_, me, home, _, _ := uvToolHost(t)
+	t.Setenv("PATH", strings.Join(slices.DeleteFunc(filepath.SplitList(os.Getenv("PATH")), func(dir string) bool {
+		_, err := os.Stat(filepath.Join(dir, "uv"))
+		return err == nil
+	}), string(os.PathListSeparator)))
+	c := &resource.Ctx{Context: context.Background()}
+	s := &UvToolSpec{Name: "pycowsay", User: me, Version: "0.0.0.1"}
+	env := filepath.Join(home, ".local", "share", "uv", "tools", "pycowsay")
+	if err := os.MkdirAll(env, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if o, ok, err := UvTool.Read(c, s); err != nil || ok {
+		t.Fatalf("a directory without a receipt: %v, %v, %v", o, ok, err)
+	}
+	mustWrite(t, filepath.Join(env, "uv-receipt.toml"), "[tool]\n", 0o644)
+	if o, ok, err := UvTool.Read(c, s); err != nil || !ok || !reflect.DeepEqual(o, map[string]any{"problems": []any{"uv is not installed"}}) {
+		t.Fatalf("Read = %v, %v, %v", o, ok, err)
+	}
+}
+
 // TestUvToolDeleteKeepsForeign: uv tool uninstall removes every command its
-// record lists, whatever is there; the removal of a tool keeps what is not the tool's command, and leaves no second link behind.
+// record lists, whatever is there; the removal of a tool keeps what is not
+// the tool's command, and leaves no second link behind.
 func TestUvToolDeleteKeepsForeign(t *testing.T) {
 	c, me, home, argsLog, dir := uvToolHost(t)
 	var logs []string

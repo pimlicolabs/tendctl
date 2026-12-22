@@ -430,6 +430,33 @@ uv_tool "cowsay" {
 	})
 }
 
+// TestUvToolAdoptedBeforeUv: a tool a person installed is found before uv is
+// on the agent's PATH, in the apply that puts it there: it is adopted, not
+// taken for tend's own.
+func TestUvToolAdoptedBeforeUv(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		// tester's own tool: removing tester takes it.
+		h.fixture("su -l -s /bin/sh tester -c '/usr/local/bin/uv tool install pycowsay==0.0.0.1' >/dev/null 2>&1", "")
+		h.apply(h.graph(""))
+		p := h.apply(h.graph(uvToolUv + `
+uv_tool "cowsay" {
+  user       = "tester"
+  name       = "pycowsay"
+  version    = "0.0.0.1"
+  depends_on = [symlink.uv]
+}`))
+		if got := summary(p); !strings.Contains(got, "uv_tool.cowsay:create(adopt)") {
+			t.Fatalf("got %s", got)
+		}
+		h.undecided(h.graph(uvToolUv), "uv_tool.cowsay")
+		h.apply(h.graph(uvToolUv + removed("uv_tool.cowsay", "delete")))
+		if uvToolPresent(h, "/home/tester/.local/share/uv/tools/pycowsay") {
+			t.Fatal("the tool is left")
+		}
+	})
+}
+
 // TestUvToolAdoptKeepsPin: what uv's receipt asks for of a tool a person
 // pinned stays through tend's installs where the spec does not set the
 // version.

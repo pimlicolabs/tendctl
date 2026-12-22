@@ -532,6 +532,44 @@ func TestUvPythonToolNeedsIt(t *testing.T) {
 	})
 }
 
+// TestUvPythonLeavesWithTool: a Python taken on after the tool that runs on
+// it leaves the config with it, and is removed first: it stays for the tool,
+// then goes after it, in the same apply.
+func TestUvPythonLeavesWithTool(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		tool := `
+uv_tool "cowsay" {
+  name       = "pycowsay"
+  python     = "3.12"
+  depends_on = [symlink.uv]
+}
+`
+		// uv may choose the host's own 3.12 otherwise.
+		h.apply(h.graph(uvPythonUv))
+		uvPythonBy(h, "tool install --managed-python --python 3.12 pycowsay")
+		if got := summary(h.apply(h.graph(uvPythonUv + tool))); got != "uv_tool.cowsay:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := summary(h.apply(uvPythonEveryUser(h, uvPythonUv+tool, "3.12"))); !strings.HasPrefix(got, "uv_python.py:create") {
+			t.Fatalf("got %s", got)
+		}
+		g := h.graph(uvPythonUv + removed("uv_tool.cowsay", "delete") + removed("uv_python.py", "delete"))
+		if got := summary(h.plan(g)); got != "uv_python.py:delete uv_tool.cowsay:delete" {
+			t.Fatalf("got %s", got)
+		}
+		logs := uvPythonApplyLogs(h, g)
+		if !slices.ContainsFunc(logs, func(l string) bool {
+			return strings.HasPrefix(l, "keeping /opt/uv/python/cpython-3.12.") && strings.HasSuffix(l, ": uv tool pycowsay needs it")
+		}) {
+			t.Fatalf("logs %q", logs)
+		}
+		if got := uvPythonReleases(h, "/opt/uv/python"); got != "" || uvPythonPresent(h, "/opt/uv/tools/pycowsay") {
+			t.Fatalf("left: releases %q\n%s", got, h.sh("ls -la /opt/uv/tools"))
+		}
+	})
+}
+
 // TestUvPythonDamagedRelease: a release the command runs that lost its
 // interpreter shows as a broken command, and the apply reinstalls it: the
 // pinned release, or the newest of the minor version for "3.12".

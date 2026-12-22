@@ -122,6 +122,10 @@ func (uvToolImpl) ID(s *UvToolSpec) string {
 // uv python uninstall or a distribution upgrade: uv lists it nowhere.
 const uvPythonGone = "its Python is gone: bin/python is a broken link"
 
+// uvGone is the problem of a tool whose uv is not on the agent's PATH: what
+// uv would list of it is not known.
+const uvGone = "uv is not installed"
+
 // uvListed is a tool as uv tool list shows it, and what uv's receipt of it
 // asks for besides (listUvToolReceipt).
 type uvListed struct {
@@ -365,7 +369,13 @@ func (uvToolImpl) Read(c *resource.Ctx, s *UvToolSpec) (uvToolObserved, bool, er
 	}
 	v, err := uvVersion(c)
 	if resource.CommandMissing(err) {
-		return uvToolObserved{}, false, nil // the same apply may install uv
+		// The same apply may install uv. A tool that is there already, by
+		// its receipt, is still not tend's.
+		fi, err := lstat(filepath.Join(uvToolEnv(sc, s.Name), uvReceipt))
+		if err != nil || fi == nil {
+			return uvToolObserved{}, false, err
+		}
+		return uvToolObserved{Problems: []string{uvGone}}, true, nil
 	}
 	if err != nil {
 		return uvToolObserved{}, false, err
@@ -720,5 +730,8 @@ func (impl uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, _ struct{}) error 
 	if err != nil {
 		return err
 	}
-	return errors.Join(uvToolUninstall(c, sc, s.Name), putBack())
+	if err := errors.Join(uvToolUninstall(c, sc, s.Name), putBack()); err != nil {
+		return err
+	}
+	return uvPythonDropKept(c, sc)
 }

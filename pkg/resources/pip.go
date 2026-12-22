@@ -72,10 +72,20 @@ type pipImpl struct{}
 
 // PipPackage manages a Python package in a virtual environment.
 var PipPackage = resource.Define[PipPackageSpec, pipObserved, struct{}]("pip_package",
-	"A Python package installed in a virtual environment, from the index or from a local file or URL, by pip or uv running as the owner of the environment's directory; never in a system Python, which Debian and Ubuntu protect (PEP 668). A change in triggers reinstalls it: list the python_venv there, so a rebuilt environment gets it again. Removing it uninstalls the package, unless other installed packages or their extras need it, or it is the pip that other pip_package resources run, and leaves its dependencies.",
+	"A Python package installed in a virtual environment, from the index or from a local file or URL, by pip or uv running as the owner of the environment's directory; never in a system Python, which Debian and Ubuntu protect (PEP 668). A change in triggers reinstalls it: list the python_venv there, so a rebuilt environment gets it again. When the environment's pip is a pip_package too, those that run it list it in depends_on. Removing it uninstalls the package and leaves its dependencies. A package that other installed packages or their extras need stays, and so does the pip that other pip_package resources run.",
 	false, pipImpl{})
 
 func (pipImpl) ID(s *PipPackageSpec) string { return s.Venv + ": " + s.Name }
+
+// Needs: installer pip runs the venv's pip, so a pip_package of that pip
+// comes first, and is removed last. Removed before them, it would leave
+// tend unable to uninstall the others.
+func (pipImpl) Needs(s *PipPackageSpec) []resource.Need {
+	if s.Installer != "pip" || s.Name == "pip" {
+		return nil
+	}
+	return []resource.Need{{Type: "pip_package", ID: s.Venv + ": pip", What: "the pip it runs"}}
+}
 
 // pipMinDryRun is the first pip with install --dry-run, which checks extras.
 const pipMinDryRun = "22.2"
@@ -88,6 +98,10 @@ type pipVenv struct {
 	installer string // "pip" or "uv"
 	sc        scope  // the owner's
 }
+
+// errNoOwner is what venvAt says of a venv whose owner was deleted, after
+// their uid.
+var errNoOwner = errors.New("which no user has")
 
 // venvAt finds s's virtual environment. found is false when it has no
 // pyvenv.cfg: not a venv, or not one yet. The owner of its directory must
@@ -107,7 +121,7 @@ func venvAt(s *PipPackageSpec) (v pipVenv, found bool, err error) {
 	uid := fi.Sys().(*syscall.Stat_t).Uid
 	owner := userName(uid)
 	if owner == strconv.FormatUint(uint64(uid), 10) {
-		return pipVenv{}, false, fmt.Errorf("%s is owned by uid %d, which no user has", s.Venv, uid)
+		return pipVenv{}, false, fmt.Errorf("%s is owned by uid %d, %w", s.Venv, uid, errNoOwner)
 	}
 	return pipVenv{
 		path:      s.Venv,
@@ -146,26 +160,8 @@ func (v pipVenv) pythonProblem(c *resource.Ctx) (string, error) {
 	return "", nil
 }
 
-// ready reports whether the installer can run: the venv's Python can run
-// its packages, and uv is there for installer uv. When they cannot, Read
-// reports the package absent: the same apply may rebuild the venv or
-// install uv. An error is one other than that.
-func (v pipVenv) ready(c *resource.Ctx) (bool, error) {
-	if problem, err := v.pythonProblem(c); err != nil || problem != "" {
-		return false, err
-	}
-	if v.installer == "uv" {
-		if _, err := uvVersion(c); resource.CommandMissing(err) {
-			return false, nil
-		} else if err != nil {
-			return false, err
-		}
-	}
-	return true, nil
-}
-
-// needVenv is venvAt and ready for what installs: what they lack is an
-// error.
+// needVenv is venvAt for what installs: no venv, a Python that cannot run
+// its packages and a missing uv are errors.
 func needVenv(c *resource.Ctx, s *PipPackageSpec) (pipVenv, error) {
 	v, found, err := venvAt(s)
 	if err != nil {
@@ -343,8 +339,23 @@ func (pipImpl) Read(c *resource.Ctx, s *PipPackageSpec) (pipObserved, bool, erro
 	if err != nil || !found {
 		return pipObserved{}, false, err
 	}
-	if ok, err := v.ready(c); err != nil || !ok {
-		return pipObserved{}, false, err
+	if problem, err := v.pythonProblem(c); err != nil || problem != "" {
+		return pipObserved{}, false, err // the same apply may rebuild the venv
+	}
+	if v.installer == "uv" {
+		if _, err := uvVersion(c); resource.CommandMissing(err) {
+			// The same apply may install uv. A package that is there already
+			// is still not tend's, so it is found without uv; its extras
+			// read as not met until uv can check them.
+			version, exists := installedDists(v.path)[s.Name]
+			st := pipState{dist: pipDist{Name: s.Name, Version: version}}
+			if !exists {
+				return pipObserved{}, false, nil
+			}
+			return st.observed(s), true, nil
+		} else if err != nil {
+			return pipObserved{}, false, err
+		}
 	}
 	st, err := v.read(c, s)
 	if err != nil || !st.exists {
@@ -624,6 +635,11 @@ func parseRequiredBy(out string) (by []string, known bool) {
 
 func (pipImpl) Delete(c *resource.Ctx, s *PipPackageSpec, _ struct{}) error {
 	v, found, err := venvAt(s)
+	if errors.Is(err, errNoOwner) {
+		// Nobody is left to run the installer as.
+		c.Logf("keeping %s: %v", s.Name, err)
+		return nil
+	}
 	if err != nil || !found {
 		return err
 	}

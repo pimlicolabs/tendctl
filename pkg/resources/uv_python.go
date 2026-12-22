@@ -502,7 +502,44 @@ func (impl uvPythonImpl) Delete(c *resource.Ctx, s *UvPythonSpec, _ struct{}) er
 	if resource.CommandMissing(err) {
 		return fmt.Errorf("uv is needed to remove uv_python %q: remove it before uv (depends_on), or set lifecycle { on_remove = \"forget\" }", impl.ID(s))
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	dir, _, _ := uvPythonPaths(s, sc)
+	if left, err := cpythonReleases(dir, s.minor()); err != nil || len(left) == 0 {
+		return err
+	}
+	kept := uvPythonsKept(c)
+	*kept = append(*kept, uvPythonKept{s, sc})
+	return nil
+}
+
+// uvPythonKept is a Python that a removal in this run kept a release of,
+// because a uv tool runs on it. Its record went with that removal.
+type uvPythonKept struct {
+	s  *UvPythonSpec
+	sc scope
+}
+
+// uvPythonsKept is the list of Pythons that removals in this run kept
+// releases of.
+func uvPythonsKept(c *resource.Ctx) *[]uvPythonKept {
+	return resource.RunValue[[]uvPythonKept](c, "uv_python kept")
+}
+
+// uvPythonDropKept removes, after a uv tool of sc was uninstalled, what
+// removals earlier in this run kept for the uv tools of sc and none needs any
+// more: the tool left the config with its Python, and was removed after it.
+func uvPythonDropKept(c *resource.Ctx, sc scope) error {
+	for _, k := range *uvPythonsKept(c) {
+		if k.sc.User != sc.User {
+			continue
+		}
+		if err := uvPythonRemove(c, k.s, k.sc); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // uvPythonRemove uninstalls the releases of s's minor version, but those a

@@ -71,7 +71,7 @@ type venvImpl struct{}
 
 // PythonVenv manages a Python virtual environment.
 var PythonVenv = resource.Define[PythonVenvSpec, venvObserved, struct{}]("python_venv",
-	"A Python virtual environment, built by the venv module of an interpreter as the one user who owns it. tend manages the Python it is built on, whether it sees the interpreter's own packages, and that the user owns everything in it; its packages are pip_package resources. When that Python changes version, place or build (such as free-threaded or PyPy), by a change of python or an upgrade of the host's Python, tend rebuilds it empty, keeping files other resources manage in it: list it in the triggers of its pip_package resources so they install again. Removing it deletes the environment with everything in it, but what other resources manage.",
+	"A Python virtual environment, built by the venv module of an interpreter as the one user who owns it. tend manages the Python it is built on, whether it sees the interpreter's own packages, and that the user owns everything in it; its packages are pip_package resources. When that Python changes version, place or build (such as free-threaded or PyPy), by a change of python or an upgrade of the host's Python, tend rebuilds it empty, keeping files other resources manage in it: list it in the triggers of its pip_package resources so they install again. Removing it deletes the environment with everything in it, but what other resources manage; anything else that has taken its place since, such as a directory without a pyvenv.cfg, stays.",
 	true, venvImpl{})
 
 func (venvImpl) ID(s *PythonVenvSpec) string { return s.Path }
@@ -580,16 +580,47 @@ func withSystemSite(cfg []byte, v bool) []byte {
 	return []byte(out.String())
 }
 
+// Delete deletes the environment, and nothing else that took its place: Read
+// refuses that, and asks for another path in the config, which removes the
+// record of this one.
 func (venvImpl) Delete(c *resource.Ctx, s *PythonVenvSpec, _ struct{}) error {
-	if !stayingUnder(c, s.Path) {
-		// os.RemoveAll follows no link, at path or under it.
-		return removeTree(s.Path)
+	fi, err := lstat(s.Path)
+	if err != nil || fi == nil {
+		return err
+	}
+	if !fi.IsDir() {
+		c.Logf("keeping %s: it is no longer a directory", s.Path)
+		return nil
 	}
 	r, err := openVenv(s.Path)
 	if err != nil || r == nil {
 		return err
 	}
 	defer r.Close()
+	if _, err := r.Lstat("pyvenv.cfg"); errors.Is(err, fs.ErrNotExist) {
+		c.Logf("keeping %s: it is no longer a Python virtual environment (no pyvenv.cfg)", s.Path)
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := deleteVenv(c, r, s.Path); err != nil {
+		// What is left, such as a locked file, is still the environment's
+		// for the next removal.
+		if _, cerr := r.Lstat("pyvenv.cfg"); errors.Is(cerr, fs.ErrNotExist) {
+			err = errors.Join(err, r.WriteFile("pyvenv.cfg", []byte("# tend could not delete all of this environment\n"), 0o644))
+		}
+		return err
+	}
+	return nil
+}
+
+// deleteVenv deletes the environment at path, opened as r, but what a
+// resource staying in the config manages in it.
+func deleteVenv(c *resource.Ctx, r *os.Root, path string) error {
+	if !stayingUnder(c, path) {
+		// os.RemoveAll follows no link, at path or under it.
+		return removeTree(path)
+	}
 	// What a resource staying in the config manages in it stays, with the
 	// directories that hold it, as directory's removal keeps them.
 	return sweepIn(c, r, ".", func(p string) bool {

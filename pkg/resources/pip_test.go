@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -813,6 +814,53 @@ func TestPipPackageWhenPythonMoved(t *testing.T) {
 	if _, err := (pipImpl{}).Create(c, s, nil); err == nil ||
 		err.Error() != venv+" cannot run its packages: its Python is gone: bin/python is missing or a broken link; rebuild it with python_venv" {
 		t.Fatalf("create with a dangling python: %v", err)
+	}
+}
+
+// TestPipPackageNeedsPip: a package pip installs needs the pip_package of its
+// venv's pip, which so comes first and is removed last; one uv installs, and
+// pip itself, need none.
+func TestPipPackageNeedsPip(t *testing.T) {
+	got := PipPackage.Needs(&PipPackageSpec{Venv: "/v", Name: "six", Installer: "pip"})
+	if len(got) != 1 || got[0].Type != PipPackage.Name || got[0].ID != PipPackage.ID(&PipPackageSpec{Venv: "/v", Name: "pip"}) || got[0].What != "the pip it runs" {
+		t.Fatalf("needs %+v", got)
+	}
+	for _, s := range []PipPackageSpec{{Venv: "/v", Name: "six", Installer: "uv"}, {Venv: "/v", Name: "pip", Installer: "pip"}} {
+		if got := PipPackage.Needs(&s); got != nil {
+			t.Fatalf("%+v needs %+v", s, got)
+		}
+	}
+}
+
+// TestPipPackageFoundWithoutUv: with uv not installed yet, a package that is
+// in the venv already is found, so it is adopted rather than taken for
+// tend's own; its extras are not known to be met.
+func TestPipPackageFoundWithoutUv(t *testing.T) {
+	c := &resource.Ctx{Context: context.Background()}
+	venv, _, _ := fakeVenv(t)
+	fakeTool(t, filepath.Join(venv, "bin"), "python", "echo 3.12; echo /usr/bin\n")
+	t.Setenv("PATH", t.TempDir())
+	site := filepath.Join(venv, "lib", "python3.12", "site-packages")
+	for _, d := range []string{"Junit_XML-1.9.dist-info", "six-1.16.0-py3.12.egg-info"} {
+		if err := os.MkdirAll(filepath.Join(site, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		s      PipPackageSpec
+		exists bool
+		want   map[string]any
+	}{
+		{PipPackageSpec{Name: "junit-xml"}, true, map[string]any{}},
+		{PipPackageSpec{Name: "junit-xml", Version: "1.9.0"}, true, map[string]any{"version": "1.9.0"}},
+		{PipPackageSpec{Name: "six", Version: "1.17.0", Extras: []string{"x"}}, true, map[string]any{"version": "1.16.0"}},
+		{PipPackageSpec{Name: "idna"}, false, map[string]any{}},
+	} {
+		tc.s.Venv, tc.s.Installer = venv, "uv"
+		o, ok, err := PipPackage.Read(c, &tc.s)
+		if err != nil || ok != tc.exists || !maps.Equal(o, tc.want) {
+			t.Errorf("%+v: %v %v %v", tc.s, o, ok, err)
+		}
 	}
 }
 

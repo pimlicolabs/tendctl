@@ -328,9 +328,9 @@ type pipxEnv struct {
 	// "" when it does not run as the environment was built for.
 	Interpreter string
 	Problems    []string
-	// Installed holds the names (PEP 503) of the distributions installed
-	// in its site-packages.
-	Installed map[string]bool
+	// Installed holds the distributions in its site-packages
+	// (installedDists).
+	Installed map[string]string
 }
 
 // inspectPipx reads the environment venv that pipx made for name in sc:
@@ -361,32 +361,8 @@ func inspectPipx(c *resource.Ctx, sc scope, name, venv string) (pipxEnv, error) 
 	if e.HasMeta {
 		e.Problems = append(e.Problems, pipxAppProblems(sc.Bin, venv, name, e.Meta.MainPackage)...)
 	}
-	e.Installed = pipxInstalled(venv)
+	e.Installed = installedDists(venv)
 	return e, nil
-}
-
-// pipxInstalled is the set of the names (PEP 503) of the distributions
-// installed in venv's site-packages, as pip names their .dist-info and
-// .egg-info directories: what pipx 1.7 and later count as there already
-// when asked to inject one.
-func pipxInstalled(venv string) map[string]bool {
-	installed := map[string]bool{}
-	dirs, _ := filepath.Glob(filepath.Join(venv, "lib", "python*", "site-packages"))
-	for _, dir := range dirs {
-		entries, _ := os.ReadDir(dir)
-		for _, e := range entries {
-			base, ok := strings.CutSuffix(e.Name(), ".dist-info")
-			if !ok {
-				base, ok = strings.CutSuffix(e.Name(), ".egg-info")
-			}
-			if !ok {
-				continue
-			}
-			name, _, _ := strings.Cut(base, "-")
-			installed[pep503(name)] = true
-		}
-	}
-	return installed
 }
 
 // pipxPythonProblem says what keeps venv's Python from running: gone, a
@@ -534,7 +510,7 @@ func observePipx(s *PipxPackageSpec, e pipxEnv) pipxObserved {
 	o.IncludeDeps = mp.IncludeDependencies
 	o.Inject = e.Meta.injected()
 	for _, p := range s.Inject {
-		if e.Installed[p] && !slices.Contains(o.Inject, p) {
+		if _, ok := e.Installed[p]; ok && !slices.Contains(o.Inject, p) {
 			o.Inject = append(o.Inject, p)
 		}
 	}

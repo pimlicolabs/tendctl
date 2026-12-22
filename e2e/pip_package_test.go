@@ -400,6 +400,70 @@ pip_package "pysocks" {
 	})
 }
 
+// TestPipPackageLeavesBeforePip: a pip_package of the venv's own pip comes
+// before those that run it, or the plan fails; so they leave together, pip
+// last. Alone it stays, as they still run it.
+func TestPipPackageLeavesBeforePip(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const venv = "/opt/tend-pip-self"
+		h.pipVenv(venv, "root", false)
+		// Its extras list pip, which they would keep.
+		h.sh("if " + venv + "/bin/python -m pip show -q setuptools 2>/dev/null; then " + venv + "/bin/python -m pip uninstall -q -y --disable-pip-version-check setuptools; fi")
+		six := func(extra string) string {
+			return `
+pip_package "six" {
+  venv = "` + venv + `"
+  name = "six"
+  ` + extra + `
+}`
+		}
+		pip := `
+pip_package "pip" {
+  venv = "` + venv + `"
+  name = "pip"
+}`
+		if _, err := h.target.Plan(context.Background(), h.graph(pip+six(""))); err == nil || !strings.Contains(err.Error(), "pip_package.six must come after pip_package.pip, the pip it runs") {
+			t.Fatalf("err = %v", err)
+		}
+		both := h.graph(pip + six("depends_on = [pip_package.pip]"))
+		if got := summary(h.apply(both)); got != "pip_package.pip:create(adopt) pip_package.six:create" {
+			t.Fatalf("got %s", got)
+		}
+		logs := pipApplyLogs(h, h.graph(six("")+removed("pip_package.pip", "delete")))
+		if want := "keeping pip in " + venv + ": other pip_package resources run it"; !slices.Contains(logs, want) {
+			t.Fatalf("logs %q, want %q", logs, want)
+		}
+		h.apply(both)
+		if got := summary(h.apply(h.graph(removed("pip_package.pip", "delete")))); got != "pip_package.six:delete pip_package.pip:delete" {
+			t.Fatalf("got %s", got)
+		}
+		pipHas(h, venv, map[string]string{"six": "", "pip": ""})
+	})
+}
+
+// TestPipPackageOwnerGone: the venv's owner is deleted by hand, and the
+// package leaves the config: nobody is left to run pip as, so it stays,
+// rather than fail every apply from then on.
+func TestPipPackageOwnerGone(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const venv = "/opt/tend-pip-orphan"
+		h.fixture("useradd tend-orphan", "userdel -r tend-orphan 2>/dev/null || true")
+		h.pipVenv(venv, "tend-orphan", false)
+		h.apply(h.graph(`
+pip_package "six" {
+  venv = "` + venv + `"
+  name = "six"
+  version = "1.17.0"
+}`))
+		h.sh("userdel -r tend-orphan 2>/dev/null")
+		logs := pipApplyLogs(h, h.graph(""))
+		if len(logs) != 1 || !strings.HasPrefix(logs[0], "keeping six: "+venv+" is owned by uid ") {
+			t.Fatalf("logs %q", logs)
+		}
+		pipHas(h, venv, map[string]string{"six": "1.17.0"})
+	})
+}
+
 // TestPipPackageSource: a package from a local wheel; a trigger reinstalls
 // it, which repairs its files.
 func TestPipPackageSource(t *testing.T) {
@@ -659,6 +723,22 @@ symlink "uv" {
 		if h.exists("/usr/local/bin/uv") {
 			t.Fatal("the uv link stayed")
 		}
+
+		// PySocks, which stayed, is found before uv is there: it is
+		// adopted, not taken for tend's own.
+		one := `
+pip_package "one" {
+  venv       = "` + venv + `"
+  name       = "PySocks"
+  installer  = "uv"
+  depends_on = [symlink.uv]
+}`
+		if got := summary(h.apply(h.graph(link + one))); got != "symlink.uv:create pip_package.one:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.undecided(h.graph(link), "pip_package.one")
+		h.apply(h.graph(link + removed("pip_package.one", "delete")))
+		pipHas(h, venv, map[string]string{"PySocks": ""})
 	})
 }
 
@@ -703,7 +783,7 @@ pip_package "six" {
 
 // TestPipPackageExtrasNeedPip22: a pip that cannot check extras fails the
 // create with the hint and leaves nothing; upgrading pip in the same apply
-// works, and removal keeps the pip that other pip_package resources run.
+// works.
 func TestPipPackageExtrasNeedPip22(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-old"
@@ -738,24 +818,8 @@ pip_package "pip" {
 			t.Fatalf("got %s", got)
 		}
 		pipHas(h, venv, map[string]string{"pip": "24.3.1", "urllib3": "2.2.3", "PySocks": "1.7.1"})
-		logs := pipApplyLogs(h, h.graph(removed("pip_package.pip", "delete")+urllib3("")))
-		if want := "keeping pip in " + venv + ": other pip_package resources run it"; !slices.Contains(logs, want) {
-			t.Fatalf("logs %q, want %q", logs, want)
-		}
-		h.apply(h.graph(""))
+		h.apply(h.graph(removed("pip_package.pip", "forget")))
 		pipHas(h, venv, map[string]string{"pip": "24.3.1", "urllib3": ""})
-
-		// With the others gone, and setuptools, whose extras need it, pip
-		// goes too.
-		h.sh(venv + "/bin/python -m pip uninstall -q -y setuptools")
-		pip := h.graph(`
-pip_package "pip" {
-  venv = "` + venv + `"
-  name = "pip"
-}`)
-		h.apply(pip)
-		h.apply(h.graph(removed("pip_package.pip", "delete")))
-		pipHas(h, venv, map[string]string{"pip": ""})
 	})
 }
 

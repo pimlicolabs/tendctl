@@ -990,6 +990,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 		}
 		return st.Ino
 	}
+
 	// Installed, then injected, and checked.
 	ctlFile("extra", "tool-old")
 	tool := spec(PipxPackageSpec{Name: "tool", Version: "1.0", Inject: []string{"six"}})

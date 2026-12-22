@@ -674,6 +674,23 @@ func TestUvPythonRepairsAndKeeps(t *testing.T) {
 	if want := "keeping " + filepath.Join(dir, rel("3.12.4")) + ": uv tool pycowsay needs it"; !slices.Equal(logs, []string{want}) || !slices.Equal(releases(), []string{"3.12.4"}) {
 		t.Errorf("logs %q, releases %v", logs, releases())
 	}
+
+	// That tool is removed later in the run: the release goes after it, but
+	// not for a tool of every user.
+	os.RemoveAll(filepath.Join(tools, "pycowsay"))
+	if err := uvPythonDropKept(c, everyUser); err != nil || uvPythonRan(argsLog) != nil {
+		t.Fatalf("a tool of every user: %v", err)
+	}
+	if err := uvPythonDropKept(c, sc); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := uvPythonRan(argsLog), []string{"python uninstall --no-cache " + rel("3.12.4")}; !slices.Equal(got, want) || len(releases()) != 0 {
+		t.Errorf("release ran %q, want %q; releases %v", got, want, releases())
+	}
+	// In another run, nothing is kept.
+	if err := uvPythonDropKept(&resource.Ctx{Context: context.Background()}, sc); err != nil || uvPythonRan(argsLog) != nil {
+		t.Errorf("another run: %v", err)
+	}
 }
 
 func TestUvPythonLinks(t *testing.T) {
