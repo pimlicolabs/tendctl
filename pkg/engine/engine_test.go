@@ -1646,6 +1646,98 @@ func TestReplacedPathRecords(t *testing.T) {
 	}
 }
 
+// kvBlind is the kv type that notes in its data what it found, and cannot
+// see a key right after creating it: Read fails, or finds nothing, once.
+type kvBlind struct {
+	kvImpl
+	blind  *string // the key just created
+	absent bool    // Read finds nothing rather than failing
+}
+
+func (k kvBlind) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
+	if *k.blind == s.Key {
+		*k.blind = ""
+		if k.absent {
+			return kvObserved{}, false, nil
+		}
+		return kvObserved{}, false, errors.New("cannot see it")
+	}
+	return k.kvImpl.Read(c, s)
+}
+
+func (k kvBlind) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (string, error) {
+	found := "nothing"
+	if existing != nil {
+		found = existing.Value
+	}
+	_, err := k.kvImpl.Create(c, s, existing)
+	*k.blind = s.Key
+	return "found " + found, err
+}
+
+func (k kvBlind) Update(c *resource.Ctx, s *kvSpec, current kvObserved, d string) error {
+	return k.kvImpl.Update(c, s, current, kvData{})
+}
+
+func (k kvBlind) Delete(c *resource.Ctx, s *kvSpec, d string) error {
+	*k.calls = append(*k.calls, d)
+	return k.kvImpl.Delete(c, s, kvData{})
+}
+
+// TestCreatedIsRecordedUnread: what an apply created or adopted is recorded
+// with its ownership and data even when it cannot be read back, which fails
+// the apply. The next plan does not take tend's own work for what was there
+// before, nor the other way round, and removal gets the data.
+func TestCreatedIsRecordedUnread(t *testing.T) {
+	for _, absent := range []bool{false, true} {
+		for _, original := range []string{"", "original"} {
+			t.Run(fmt.Sprintf("absent %v, original %q", absent, original), func(t *testing.T) {
+				f := newFixture(t)
+				var blind string
+				f.engine.Registry = resource.NewRegistry(resource.Define[kvSpec, kvObserved, string]("kv", "", false, kvBlind{f.kv(), &blind, absent}))
+				own, data := state.Owned, "found nothing"
+				if original != "" {
+					f.host["k1"], own, data = original, state.Adopted, "found "+original
+				}
+				a := res(t, "a", "k1", "v")
+				a.Lifecycle.OnRemove = graph.OnRemoveDelete
+				_, err := f.engine.Apply(context.Background(), graphOf(a), nil)
+				want := "kv.a: read after apply: cannot see it"
+				if absent {
+					want = "kv.a: k1 does not exist after apply"
+				}
+				if err == nil || err.Error() != want {
+					t.Fatalf("err = %v", err)
+				}
+				if got := f.ownership("kv.a"); got != own {
+					t.Fatalf("ownership %s, want %s", got, own)
+				}
+				if p := f.apply(a); !p.Empty() || p.HasDrift() {
+					t.Fatalf("not converged: %s, drift %+v", actions(p), p.Drift)
+				}
+				f.calls = nil
+				f.apply()
+				if got := strings.Join(f.calls, ", "); got != data+", delete k1" {
+					t.Fatalf("calls %s", got)
+				}
+			})
+		}
+	}
+
+	// What really is not there is created again.
+	f := newFixture(t)
+	var blind string
+	f.engine.Registry = resource.NewRegistry(resource.Define[kvSpec, kvObserved, string]("kv", "", false, kvBlind{f.kv(), &blind, true}))
+	a := res(t, "a", "k1", "v")
+	if _, err := f.engine.Apply(context.Background(), graphOf(a), nil); err == nil {
+		t.Fatal("apply did not fail")
+	}
+	delete(f.host, "k1")
+	if p := f.plan(a); actions(p) != "kv.a:create" || len(p.Drift) != 1 || !p.Drift[0].Gone {
+		t.Fatalf("plan %s, drift %+v", actions(p), p.Drift)
+	}
+}
+
 // kvWatch calls onCreate before each Create.
 type kvWatch struct {
 	kvImpl

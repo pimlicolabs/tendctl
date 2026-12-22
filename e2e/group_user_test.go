@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -162,6 +163,49 @@ user "same" {
 			if h.root("getent passwd "+u).Run() == nil {
 				t.Fatalf("user %s exists", u)
 			}
+		}
+	})
+}
+
+// TestUserCreatedButNotReadBack: an account useradd made is tend's own even
+// when the look at it right after that fails, and the apply with it: the
+// next plan is empty, and removing the user deletes the account.
+func TestUserCreatedButNotReadBack(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		// /usr/local/sbin comes first in the agent's PATH: of the looks at
+		// the account after useradd, the one that is part of creating it
+		// works, and the next fails, as when sssd or nscd restarts.
+		h.fixture(`cat > /usr/local/sbin/useradd <<'EOF'
+#!/bin/sh
+/usr/sbin/useradd "$@" && touch /run/tend-getent-1
+EOF
+cat > /usr/local/sbin/getent <<'EOF'
+#!/bin/sh
+if [ "$1" = passwd ]; then
+  rm /run/tend-getent-2 2>/dev/null && exit 1
+  mv /run/tend-getent-1 /run/tend-getent-2 2>/dev/null
+fi
+exec /usr/bin/getent "$@"
+EOF
+chmod 755 /usr/local/sbin/useradd /usr/local/sbin/getent`,
+			"rm -f /usr/local/sbin/useradd /usr/local/sbin/getent /run/tend-getent-*")
+		g := h.graph(`
+user "u" {
+  name = "tend-unread"
+}`)
+		_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+		if err == nil || !strings.Contains(err.Error(), "user.u: read after apply: ") {
+			t.Fatalf("err = %v", err)
+		}
+		h.sh("/usr/bin/getent passwd tend-unread")
+		if p := h.apply(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("got %s, drift %+v", summary(p), p.Drift)
+		}
+		if got := summary(h.apply(h.graph(""))); got != "user.u:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if h.root("/usr/bin/getent passwd tend-unread").Run() == nil {
+			t.Fatal("the account is left")
 		}
 	})
 }

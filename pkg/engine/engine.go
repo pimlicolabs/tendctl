@@ -283,13 +283,23 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 // previous observation), attributes whose manual changes are ignored keep
 // their previous value, or its absence, unless the config changed them, so
 // they stay ignored.
+//
+// One that was created but cannot be observed is recorded all the same, as
+// it was meant to be, and the error returned: without the record, the next
+// plan would take tend's own work for what was there before, and the data
+// its removal needs would be lost.
 func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ownership, data []byte, prev map[string]any, serial int) error {
 	live, ok, err := it.typ.Read(c, it.spec)
 	if err != nil {
-		return fmt.Errorf("read after apply: %w", err)
+		err = fmt.Errorf("read after apply: %w", err)
+	} else if !ok {
+		err = fmt.Errorf("%s does not exist after apply", it.id)
 	}
-	if !ok {
-		return fmt.Errorf("%s does not exist after apply", it.id)
+	if err != nil {
+		if prev != nil {
+			return err
+		}
+		live = it.desired
 	}
 	if prev != nil {
 		keepIgnored(it.res.Lifecycle, live, prev, it.desired)
@@ -307,7 +317,7 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		Lifecycle: it.res.Lifecycle,
 		Serial:    serial,
 	}
-	return e.Store.Commit(st, it.res.Address())
+	return errors.Join(err, e.Store.Commit(st, it.res.Address()))
 }
 
 // refreshRecord takes a resource's new spec, dependencies and lifecycle
