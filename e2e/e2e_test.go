@@ -1,5 +1,7 @@
-// Package e2e runs tend against real Ubuntu containers through the SDK, the
-// same path the CLI takes. Run with TEND_E2E=1; it needs Docker.
+// Package e2e runs tend against real hosts through the SDK, the same path
+// the CLI takes: containers of every supported distribution, and a sandbox
+// droplet for what containers cannot do. Run with TEND_E2E=1; containers
+// need Docker.
 package e2e
 
 import (
@@ -8,13 +10,16 @@ import (
 	"encoding/hex"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
 	"github.com/pimlicolabs/tendctl/pkg/target"
@@ -41,25 +46,109 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// host is an Ubuntu host under test: a throwaway container, or a sandbox
-// droplet reached over SSH.
+// images are the container images tests run on: one or two of each
+// supported distribution, both families.
+var images = []string{"ubuntu:24.04", "debian:13", "fedora:45", "rockylinux/rockylinux:9", "almalinux:10"}
+
+// testImages are the images this run uses: TEND_E2E_IMAGES, a
+// comma-separated list, or "none" to run on the droplet only; all of them by
+// default.
+func testImages() []string {
+	v := os.Getenv("TEND_E2E_IMAGES")
+	switch v {
+	case "":
+		return images
+	case "none":
+		return nil
+	}
+	return strings.Split(v, ",")
+}
+
+// hosts says which hosts a test can run on.
+type hosts struct {
+	// family limits the test to hosts of one family, "debian" or "rhel".
+	family string
+	// droplet is set when the test needs a real host, such as for systemd,
+	// the kernel or mounts, which containers do not have.
+	droplet bool
+}
+
+var (
+	anyHost     = hosts{}
+	debianHosts = hosts{family: "debian"}
+	rhelHosts   = hosts{family: "rhel"}
+	droplets    = hosts{droplet: true}
+)
+
+// onHosts runs fn on every host the test can run on: a container of each
+// test image, in parallel, and the droplet in TEND_E2E_SSH when it is set.
+// Each runs as a subtest named after the image, or "droplet".
+func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
+	t.Helper()
+	ran := false
+	if !where.droplet {
+		for _, image := range testImages() {
+			ran = true
+			t.Run(imageName(image), func(t *testing.T) {
+				t.Parallel()
+				h := newHost(t, image)
+				if where.family != "" && h.family != where.family {
+					t.Skipf("needs a %s host; %s is %s", where.family, image, h.family)
+				}
+				fn(t, h)
+			})
+		}
+	}
+	if os.Getenv("TEND_E2E_SSH") != "" {
+		ran = true
+		// Not parallel: tests on the droplet share its state.
+		t.Run("droplet", func(t *testing.T) {
+			h := newSSHHost(t)
+			if where.family != "" && h.family != where.family {
+				t.Skipf("needs a %s host; the droplet is %s", where.family, h.family)
+			}
+			fn(t, h)
+		})
+	}
+	if !ran {
+		t.Skip("no host to run on: set TEND_E2E_SSH to a sandbox droplet, or TEND_E2E_IMAGES")
+	}
+}
+
+// imageName names a subtest after an image: "rockylinux/rockylinux:9" is
+// "rockylinux-9".
+func imageName(image string) string {
+	return strings.ReplaceAll(path.Base(image), ":", "-")
+}
+
+// host is a host under test: a throwaway container, or a sandbox droplet
+// reached over SSH.
 type host struct {
 	t      *testing.T
 	target target.Target
+	// os is the host's distribution; family is os.Family.
+	os     facts.OS
+	family string
 	// root builds a command that runs a shell command as root on the host.
 	root func(command string) *exec.Cmd
+	// shared is set for a droplet, which outlives the test: everything the
+	// test applied, and the fixtures it made, are removed afterwards.
+	shared bool
+	// undo holds the commands that remove fixtures, in the order made.
+	undo []string
 }
 
-func newHost(t *testing.T) *host {
+// newHost starts a container of image.
+func newHost(t *testing.T, image string) *host {
 	t.Helper()
 	var nonce [4]byte
 	rand.Read(nonce[:])
 	name := "tend-e2e-" + hex.EncodeToString(nonce[:])
-	if out, err := exec.Command("docker", "run", "-d", "--name", name, "ubuntu:24.04", "sleep", "infinity").CombinedOutput(); err != nil {
+	if out, err := exec.Command("docker", "run", "-d", "--name", name, image, "sleep", "infinity").CombinedOutput(); err != nil {
 		t.Fatalf("start container: %v: %s", err, out)
 	}
 	t.Cleanup(func() { exec.Command("docker", "rm", "-f", name).Run() })
-	return &host{
+	h := &host{
 		t: t,
 		target: &target.Remote{
 			Transport: &target.Docker{Container: name},
@@ -69,12 +158,15 @@ func newHost(t *testing.T) *host {
 			return exec.Command("docker", "exec", name, "sh", "-c", command)
 		},
 	}
+	h.readOS()
+	return h
 }
 
 // newSSHHost reaches the host in TEND_E2E_SSH (an ssh destination) as a user
 // whose sudo needs the password in TEND_E2E_SUDO_PASSWORD. Extra ssh
-// arguments come from TEND_E2E_SSH_OPTIONS, separated by spaces. Tests on it
-// remove everything they applied, since the host is shared.
+// arguments come from TEND_E2E_SSH_OPTIONS, separated by spaces. The host is
+// shared: once the test ends, everything it applied is removed, then its
+// fixtures.
 func newSSHHost(t *testing.T) *host {
 	t.Helper()
 	dest := os.Getenv("TEND_E2E_SSH")
@@ -91,21 +183,42 @@ func newSSHHost(t *testing.T) *host {
 			SudoPassword: password,
 		},
 		root: func(command string) *exec.Cmd {
-			quoted := "'" + strings.ReplaceAll(command, "'", `'\''`) + "'"
-			args := append(append([]string{}, opts...), dest, "--", "sudo -k -S -p '' sh -c "+quoted)
+			// From /, as in a container: the login user's home may be
+			// closed to the other users that commands switch to.
+			args := append(append([]string{}, opts...), dest, "--", "sudo -k -S -p '' sh -c "+quote("cd / && "+command))
 			cmd := exec.Command("ssh", args...)
 			cmd.Stdin = strings.NewReader(password + "\n")
 			return cmd
 		},
+		shared: true,
 	}
 	t.Cleanup(func() {
+		defer h.target.Close()
 		g := h.graph("")
-		if p, err := h.target.Plan(context.Background(), g); err == nil {
-			h.target.Apply(context.Background(), g, p, nil)
+		p, err := h.target.Plan(context.Background(), g)
+		if err == nil {
+			_, err = h.target.Apply(context.Background(), g, p, nil)
 		}
-		h.target.Close()
+		if err != nil {
+			t.Errorf("remove what the test applied: %v", err)
+		}
+		for _, cmd := range slices.Backward(h.undo) {
+			if out, err := h.root(cmd).CombinedOutput(); err != nil {
+				t.Errorf("remove fixture: %s: %v: %s", cmd, err, out)
+			}
+		}
 	})
+	h.readOS()
 	return h
+}
+
+func (h *host) readOS() {
+	h.t.Helper()
+	fs, err := h.target.Facts(context.Background())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.os, h.family = fs.OS, fs.OS.Family
 }
 
 // sh runs a shell command as root on the host and returns its output.
@@ -118,12 +231,63 @@ func (h *host) sh(cmd string) string {
 	return string(out)
 }
 
+// fixture runs a shell command that prepares the host, and on a shared host
+// runs undo, if not empty, once the test's resources are removed.
+func (h *host) fixture(cmd, undo string) {
+	h.t.Helper()
+	if h.shared && undo != "" {
+		h.undo = append(h.undo, undo)
+	}
+	h.sh(cmd)
+}
+
+// user makes a login user with a home directory, as a fixture.
+func (h *host) user(name string) {
+	h.t.Helper()
+	h.fixture("useradd --create-home --shell /bin/bash "+name, "userdel --remove "+name)
+}
+
+// as runs a shell command as a user, in a login shell from their home, and
+// returns its output.
+func (h *host) as(user, cmd string) string {
+	h.t.Helper()
+	if h.root("command -v su").Run() != nil {
+		h.install("util-linux") // the fedora image has only util-linux-core
+	}
+	return h.sh("su -l -s /bin/sh " + user + " -c " + quote(cmd))
+}
+
+// quote quotes s for sh.
+func quote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// install installs packages with the host's package manager, outside tend.
+// They stay installed on a shared host.
+func (h *host) install(pkgs ...string) {
+	h.t.Helper()
+	list := strings.Join(pkgs, " ")
+	switch h.family {
+	case "debian":
+		h.sh("export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null && apt-get install -y -q " + list + " >/dev/null")
+	case "rhel":
+		h.sh("dnf install -y -q " + list + " >/dev/null")
+	default:
+		h.t.Fatalf("no package manager for %s", h.os.ID)
+	}
+}
+
+// selinux reports whether the host runs SELinux.
+func (h *host) selinux() bool {
+	return h.root("test -e /sys/fs/selinux/enforce").Run() == nil
+}
+
 // exists reports whether a path exists on the host.
 func (h *host) exists(path string) bool {
 	return h.root("test -e "+path).Run() == nil
 }
 
-// graph evaluates a config against the container's facts.
+// graph evaluates a config against the host's facts.
 func (h *host) graph(src string, extra ...string) *graph.Graph {
 	h.t.Helper()
 	dir := h.t.TempDir()
@@ -181,68 +345,82 @@ func summary(p *engine.Plan) string {
 }
 
 func TestFileLifecycle(t *testing.T) {
-	h := newHost(t)
-	cfg := func(content, mode string) *graph.Graph {
-		return h.graph(`
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cfg := func(content, mode string) *graph.Graph {
+			return h.graph(`
 file "f" {
   path    = "/etc/tend-test"
   content = "` + content + `"
   mode    = "` + mode + `"
-  owner   = "nobody"
-  group   = "nogroup"
+  owner   = "daemon"
+  group   = "daemon"
 }`)
-	}
-	if got := summary(h.apply(cfg("one", "0640"))); got != "file.f:create" {
-		t.Fatalf("got %s", got)
-	}
-	if got := h.sh("stat -c '%a %U %G' /etc/tend-test; cat /etc/tend-test"); got != "640 nobody nogroup\none" {
-		t.Fatalf("file: %q", got)
-	}
-	if got := summary(h.apply(cfg("two", "0600"))); got != "file.f:update" {
-		t.Fatalf("got %s", got)
-	}
+		}
+		if got := summary(h.apply(cfg("one", "0640"))); got != "file.f:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("stat -c '%a %U %G' /etc/tend-test; cat /etc/tend-test"); got != "640 daemon daemon\none" {
+			t.Fatalf("file: %q", got)
+		}
+		if got := summary(h.apply(cfg("two", "0600"))); got != "file.f:update" {
+			t.Fatalf("got %s", got)
+		}
 
-	// A change by hand is reported as drift and overwritten.
-	h.sh("echo edited > /etc/tend-test")
-	p := h.plan(cfg("two", "0600"))
-	if len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "sha256" {
-		t.Fatalf("drift: %+v", p.Drift)
-	}
-	h.apply(cfg("two", "0600"))
-	if got := h.sh("cat /etc/tend-test"); got != "two" {
-		t.Fatalf("content: %q", got)
-	}
+		// A change by hand is reported as drift and overwritten.
+		h.sh("echo edited > /etc/tend-test")
+		p := h.plan(cfg("two", "0600"))
+		if len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "sha256" {
+			t.Fatalf("drift: %+v", p.Drift)
+		}
+		h.apply(cfg("two", "0600"))
+		if got := h.sh("cat /etc/tend-test"); got != "two" {
+			t.Fatalf("content: %q", got)
+		}
 
-	// Removing an owned file deletes it.
-	h.apply(h.graph(""))
-	if h.exists("/etc/tend-test") {
-		t.Fatal("file not deleted")
-	}
+		// Removing an owned file deletes it.
+		h.apply(h.graph(""))
+		if h.exists("/etc/tend-test") {
+			t.Fatal("file not deleted")
+		}
+	})
 }
 
 func TestAdoptedFileIsRestored(t *testing.T) {
-	h := newHost(t)
-	h.sh("printf original > /etc/adopted && chmod 0604 /etc/adopted")
-	g := h.graph(`
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("printf original > /etc/adopted && chmod 0604 /etc/adopted", "rm -f /etc/adopted")
+		// The file keeps its own SELinux label, not its directory's, while
+		// tend manages it and once restored.
+		label := func() {
+			if h.selinux() && !strings.Contains(h.sh("stat -c %C /etc/adopted"), ":net_conf_t:") {
+				t.Fatalf("label lost: %s", h.sh("stat -c %C /etc/adopted"))
+			}
+		}
+		if h.selinux() {
+			h.sh("chcon -t net_conf_t /etc/adopted")
+		}
+		g := h.graph(`
 file "f" {
   path    = "/etc/adopted"
   content = "managed"
 }`)
-	if got := summary(h.apply(g)); got != "file.f:create(adopt)" {
-		t.Fatalf("got %s", got)
-	}
-	h.apply(h.graph(""))
-	if got := h.sh("stat -c %a /etc/adopted; cat /etc/adopted"); got != "604\noriginal" {
-		t.Fatalf("not restored: %q", got)
-	}
-	if got := h.sh("ls -A /var/lib/tend/backups"); got != "" {
-		t.Fatalf("backup left behind: %q", got)
-	}
+		if got := summary(h.apply(g)); got != "file.f:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		label()
+		h.apply(h.graph(""))
+		if got := h.sh("stat -c %a /etc/adopted; cat /etc/adopted"); got != "604\noriginal" {
+			t.Fatalf("not restored: %q", got)
+		}
+		label()
+		if got := h.sh("ls -A /var/lib/tend/backups"); got != "" {
+			t.Fatalf("backup left behind: %q", got)
+		}
+	})
 }
 
 func TestDirectoryPurgeAndDelete(t *testing.T) {
-	h := newHost(t)
-	g := h.graph(`
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		g := h.graph(`
 directory "app" {
   path            = "/opt/app"
   purge_unmanaged = true
@@ -254,82 +432,87 @@ file "conf" {
   path    = "/opt/app/sub/conf"
   content = "x"
 }`)
-	h.apply(g)
-	h.sh("touch /opt/app/stray && mkdir /opt/app/straydir && touch /opt/app/sub/kept")
-	p := h.plan(g)
-	if got := summary(p); got != "directory.app:update" {
-		t.Fatalf("got %s", got)
-	}
-	h.apply(g)
-	if h.exists("/opt/app/stray") || h.exists("/opt/app/straydir") {
-		t.Fatal("unmanaged entries not purged")
-	}
-	if !h.exists("/opt/app/sub/kept") || !h.exists("/opt/app/sub/conf") {
-		t.Fatal("purge reached into a managed directory")
-	}
+		h.apply(g)
+		h.sh("touch /opt/app/stray && mkdir /opt/app/straydir && touch /opt/app/sub/kept")
+		p := h.plan(g)
+		if got := summary(p); got != "directory.app:update" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(g)
+		if h.exists("/opt/app/stray") || h.exists("/opt/app/straydir") {
+			t.Fatal("unmanaged entries not purged")
+		}
+		if !h.exists("/opt/app/sub/kept") || !h.exists("/opt/app/sub/conf") {
+			t.Fatal("purge reached into a managed directory")
+		}
 
-	// Removing everything deletes in dependency order, recursively.
-	h.apply(h.graph(""))
-	if h.exists("/opt/app") {
-		t.Fatal("directory not deleted")
-	}
+		// Removing everything deletes in dependency order, recursively.
+		h.apply(h.graph(""))
+		if h.exists("/opt/app") {
+			t.Fatal("directory not deleted")
+		}
+	})
 }
 
 func TestDataDirectoryIsForgotten(t *testing.T) {
-	h := newHost(t)
-	h.apply(h.graph(`
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -rf /srv/data")
+		h.apply(h.graph(`
 directory "data" {
   path = "/srv/data"
   lifecycle {
     on_remove = "forget"
   }
 }`))
-	h.sh("touch /srv/data/precious")
-	if got := summary(h.apply(h.graph(""))); got != "directory.data:forget" {
-		t.Fatalf("got %s", got)
-	}
-	if !h.exists("/srv/data/precious") {
-		t.Fatal("forgotten directory was deleted")
-	}
+		h.sh("touch /srv/data/precious")
+		if got := summary(h.apply(h.graph(""))); got != "directory.data:forget" {
+			t.Fatalf("got %s", got)
+		}
+		if !h.exists("/srv/data/precious") {
+			t.Fatal("forgotten directory was deleted")
+		}
+	})
 }
 
 func TestSymlinkAdoptsAndRestores(t *testing.T) {
-	h := newHost(t)
-	h.sh("echo real > /etc/linked")
-	g := h.graph(`
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("echo real > /etc/linked", "rm -f /etc/linked")
+		g := h.graph(`
 symlink "l" {
   path   = "/etc/linked"
   target = "/etc/hostname"
 }`)
-	if got := summary(h.apply(g)); got != "symlink.l:create(adopt)" {
-		t.Fatalf("got %s", got)
-	}
-	if got := h.sh("readlink /etc/linked"); got != "/etc/hostname\n" {
-		t.Fatalf("link: %q", got)
-	}
-	h.apply(h.graph(""))
-	if got := h.sh("cat /etc/linked"); got != "real\n" {
-		t.Fatalf("not restored: %q", got)
-	}
+		if got := summary(h.apply(g)); got != "symlink.l:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("readlink /etc/linked"); got != "/etc/hostname\n" {
+			t.Fatalf("link: %q", got)
+		}
+		h.apply(h.graph(""))
+		if got := h.sh("cat /etc/linked"); got != "real\n" {
+			t.Fatalf("not restored: %q", got)
+		}
+	})
 }
 
 func TestReplaceByTypeAtTheSamePath(t *testing.T) {
-	h := newHost(t)
-	h.apply(h.graph(`
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.apply(h.graph(`
 file "x" {
   path    = "/etc/swap"
   content = "file"
 }`))
-	if got := summary(h.apply(h.graph(`
+		if got := summary(h.apply(h.graph(`
 symlink "x" {
   path   = "/etc/swap"
   target = "/etc/hostname"
 }`))); got != "file.x:delete symlink.x:create" {
-		t.Fatalf("got %s", got)
-	}
-	if got := h.sh("readlink /etc/swap"); got != "/etc/hostname\n" {
-		t.Fatalf("link: %q", got)
-	}
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("readlink /etc/swap"); got != "/etc/hostname\n" {
+			t.Fatalf("link: %q", got)
+		}
+	})
 }
 
 func installed(h *host, pkg string) bool {
@@ -339,110 +522,121 @@ func installed(h *host, pkg string) bool {
 // TestAptWaitsForLocks holds the package-list and archive locks the way
 // apt-daily does on a new machine, which apt does not wait for itself.
 func TestAptWaitsForLocks(t *testing.T) {
-	h := newHost(t)
-	// apt takes fcntl locks. Hold the lists lock for 5 seconds, so apt-get
-	// update waits, and the archives lock until 5 seconds after the update
-	// has written the lists and let go of their lock, so apt-get install,
-	// which runs next, waits too. /tmp/locked says the locks are held.
-	h.sh(`nohup perl -MFcntl -e '
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		// apt takes fcntl locks. Hold the lists lock for 5 seconds, so apt-get
+		// update waits, and the archives lock until 5 seconds after the update
+		// has written the lists and let go of their lock (taking it and
+		// letting it go at once tells when), so apt-get install, which runs
+		// next, waits too. /tmp/locked says the locks are held. Lists already
+		// in place, as on a droplet, are removed first, so that the update has
+		// to write them.
+		h.fixture(`rm -f /tmp/locked /var/lib/apt/lists/*_Packages*; mkdir -p /var/cache/apt/archives; nohup perl -MFcntl -e '
 sub hold { open(my $f, ">>", $_[0]) or die; my $l = pack("ssx4qqix4", F_WRLCK, 0, 0, 0, 0); fcntl($f, $_[1] // F_SETLK, $l) or die "$_[0]: $!"; $f }
 my $lists = hold("/var/lib/apt/lists/lock"); my $archives = hold("/var/cache/apt/archives/lock");
 open(my $m, ">", "/tmp/locked"); close($m);
 sleep 5; close($lists);
-sleep 1 until glob("/var/lib/apt/lists/*_Packages*");
-hold("/var/lib/apt/lists/lock", F_SETLKW);
+for (1..120) { last if glob("/var/lib/apt/lists/*_Packages*"); sleep 1 }
+close(hold("/var/lib/apt/lists/lock", F_SETLKW));
 sleep 5;' >/tmp/hold.log 2>&1 &
-for i in $(seq 50); do test -e /tmp/locked && exit; sleep 0.1; done; cat /tmp/hold.log; exit 1`)
-	g := h.graph(`
-apt_package "jq" {
-  name = "jq"
+for i in $(seq 50); do test -e /tmp/locked && exit; sleep 0.1; done; cat /tmp/hold.log; exit 1`,
+			"pkill -f 'perl -[M]Fcntl'; rm -f /tmp/locked /tmp/hold.log")
+		// hello is on no image, so apt has to install it.
+		g := h.graph(`
+apt_package "hello" {
+  name = "hello"
 }`)
-	var waits []string
-	if _, err := h.target.Apply(context.Background(), g, h.plan(g), func(e engine.Event) {
-		if e.Kind == "log" && strings.HasPrefix(e.Message, "waiting: ") {
-			waits = append(waits, e.Message)
+		var waits []string
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), func(e engine.Event) {
+			if e.Kind == "log" && strings.HasPrefix(e.Message, "waiting: ") {
+				waits = append(waits, e.Message)
+			}
+		}); err != nil {
+			t.Fatal(err)
 		}
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if !installed(h, "jq") {
-		t.Fatal("jq not installed")
-	}
-	want := []string{"/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock"}
-	if len(waits) != len(want) {
-		t.Fatalf("waits: %q", waits)
-	}
-	for i, lock := range want {
-		if !strings.Contains(waits[i], lock) {
+		if !installed(h, "hello") {
+			t.Fatal("hello not installed")
+		}
+		want := []string{"/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock"}
+		if len(waits) != len(want) {
 			t.Fatalf("waits: %q", waits)
 		}
-	}
+		for i, lock := range want {
+			if !strings.Contains(waits[i], lock) {
+				t.Fatalf("waits: %q", waits)
+			}
+		}
+	})
 }
 
 func TestAptPackage(t *testing.T) {
-	h := newHost(t)
-	g := h.graph(`
-apt_package "jq" {
-  name = "jq"
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		g := h.graph(`
+apt_package "hello" {
+  name = "hello"
 }
 apt_package "coreutils" {
   name = "coreutils"
 }`)
-	if got := summary(h.apply(g)); got != "apt_package.jq:create apt_package.coreutils:create(adopt)" {
-		t.Fatalf("got %s", got)
-	}
-	if !installed(h, "jq") {
-		t.Fatal("jq not installed")
-	}
-	h.apply(h.graph(""))
-	if installed(h, "jq") {
-		t.Fatal("jq, which tend installed, was not removed")
-	}
-	if !installed(h, "coreutils") {
-		t.Fatal("coreutils, which was there before, was removed")
-	}
+		if got := summary(h.apply(g)); got != "apt_package.hello:create apt_package.coreutils:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if !installed(h, "hello") {
+			t.Fatal("hello not installed")
+		}
+		h.apply(h.graph(""))
+		if installed(h, "hello") {
+			t.Fatal("hello, which tend installed, was not removed")
+		}
+		if !installed(h, "coreutils") {
+			t.Fatal("coreutils, which was there before, was removed")
+		}
+	})
 }
 
 func TestExecAsUserWithUndo(t *testing.T) {
-	h := newHost(t)
-	g := h.graph(`
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tester")
+		g := h.graph(`
 exec "marker" {
   command = "echo $GREETING > ~/marker"
   creates = "~/marker"
   undo    = "rm ~/marker"
-  user    = "ubuntu"
+  user    = "tester"
   env     = { GREETING = "hi" }
 }`)
-	if got := summary(h.apply(g)); got != "exec.marker:create" {
-		t.Fatalf("got %s", got)
-	}
-	if got := h.sh("stat -c %U /home/ubuntu/marker; cat /home/ubuntu/marker"); got != "ubuntu\nhi\n" {
-		t.Fatalf("marker: %q", got)
-	}
-	h.apply(h.graph(""))
-	if h.exists("/home/ubuntu/marker") {
-		t.Fatal("undo did not run")
-	}
+		if got := summary(h.apply(g)); got != "exec.marker:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("stat -c %U /home/tester/marker; cat /home/tester/marker"); got != "tester\nhi\n" {
+			t.Fatalf("marker: %q", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists("/home/tester/marker") {
+			t.Fatal("undo did not run")
+		}
+	})
 }
 
 func TestExecGuardFailingAfterRunIsAnError(t *testing.T) {
-	h := newHost(t)
-	g := h.graph(`
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		g := h.graph(`
 exec "broken" {
   command      = "true"
   creates      = "/never-created"
   irreversible = true
 }`)
-	p := h.plan(g)
-	if _, err := h.target.Apply(context.Background(), g, p, nil); err == nil || !strings.Contains(err.Error(), "does not exist after apply") {
-		t.Fatalf("err = %v", err)
-	}
+		p := h.plan(g)
+		if _, err := h.target.Apply(context.Background(), g, p, nil); err == nil || !strings.Contains(err.Error(), "does not exist after apply") {
+			t.Fatalf("err = %v", err)
+		}
+	})
 }
 
 func TestExecTriggers(t *testing.T) {
-	h := newHost(t)
-	cfg := func(content string) *graph.Graph {
-		return h.graph(`
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f /var/log/reloads")
+		cfg := func(content string) *graph.Graph {
+			return h.graph(`
 file "conf" {
   path    = "/etc/app.conf"
   content = "` + content + `"
@@ -453,13 +647,14 @@ exec "reload" {
   irreversible = true
   triggers     = [file.conf]
 }`)
-	}
-	h.apply(cfg("v1"))
-	if got := summary(h.apply(cfg("v2"))); got != "file.conf:update exec.reload:trigger" {
-		t.Fatalf("got %s", got)
-	}
-	h.apply(cfg("v2"))
-	if got := h.sh("cat /var/log/reloads"); got != "v1v2" {
-		t.Fatalf("reload log: %q", got)
-	}
+		}
+		h.apply(cfg("v1"))
+		if got := summary(h.apply(cfg("v2"))); got != "file.conf:update exec.reload:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(cfg("v2"))
+		if got := h.sh("cat /var/log/reloads"); got != "v1v2" {
+			t.Fatalf("reload log: %q", got)
+		}
+	})
 }

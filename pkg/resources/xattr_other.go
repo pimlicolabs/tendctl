@@ -12,3 +12,5 @@ var errXattr = errors.New("extended attributes are only supported on linux")
 func setXattr(path, name, value string) error { return errXattr }
 
 func getXattr(path, name string) (string, error) { return "", errXattr }
+
+func copyLabel(src, dst string) error { return nil }

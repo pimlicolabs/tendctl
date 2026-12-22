@@ -9,7 +9,7 @@ directory "app" {
 
 file "config" {
   path    = "${directory.app.path}/config.txt"
-  content = templatefile("config.tmpl", { greeting = var.greeting, user = host.user })
+  content = templatefile("config.tmpl", { greeting = var.greeting, user = host.user, os = host.os.id })
   mode    = "0640"
 }
 

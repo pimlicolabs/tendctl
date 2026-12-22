@@ -138,7 +138,8 @@ func applyMeta(path string, m meta) error {
 	return os.Chmod(path, fileMode(m.Mode))
 }
 
-// writeFile replaces path's content atomically with the given metadata.
+// writeFile replaces path's content atomically with the given metadata,
+// keeping the SELinux label of the file it replaces.
 // A non-empty validate is a shell command that must accept the new content
 // first; %s in it is the path of the new content.
 func writeFile(path string, content []byte, m meta, validate string) error {
@@ -161,6 +162,9 @@ func writeFile(path string, content []byte, m meta, validate string) error {
 		return err
 	}
 	if err := applyMeta(tmp.Name(), m); err != nil {
+		return err
+	}
+	if err := copyLabel(path, tmp.Name()); err != nil {
 		return err
 	}
 	if validate != "" {
@@ -211,7 +215,7 @@ func moveToBackup(c *resource.Ctx, path string) (string, error) {
 }
 
 // copyToBackup copies the regular file at path into the backup directory,
-// with its permissions and ownership.
+// with its permissions, ownership and SELinux label.
 func copyToBackup(c *resource.Ctx, path string) (string, error) {
 	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
 		return "", err
@@ -244,7 +248,8 @@ func move(src, dst string) error {
 	return os.Remove(src)
 }
 
-// copyFile copies a regular file with its permissions and ownership.
+// copyFile copies a regular file with its permissions, ownership and SELinux
+// label.
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -273,7 +278,10 @@ func copyFile(src, dst string) error {
 	if err := os.Lchown(dst, int(st.Uid), int(st.Gid)); err != nil {
 		return err
 	}
-	return os.Chmod(dst, fi.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky))
+	if err := os.Chmod(dst, fi.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky)); err != nil {
+		return err
+	}
+	return copyLabel(src, dst)
 }
 
 // lstat returns the file info, or nil when nothing exists at path.
