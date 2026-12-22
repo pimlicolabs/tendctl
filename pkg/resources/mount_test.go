@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -809,6 +810,68 @@ func TestMountDelete(t *testing.T) {
 		}
 		if _, err := os.Stat(point); (err == nil) != (k.kept || k.only) {
 			t.Errorf("%s: mount point: %v", k.name, err)
+		}
+	}
+}
+
+// TestUnmountServerDown: the unmount of a network share whose server does
+// not answer, where umount's helper waits after the share is out of the
+// mounts, is cut short; another filesystem's takes the time it needs.
+func TestUnmountServerDown(t *testing.T) {
+	old := serverTimeout
+	serverTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { serverTimeout = old })
+	dir := t.TempDir()
+	// umount writes $TEND_AFTER_UMOUNT over mountinfo, as the kernel
+	// detaches first, and waits for a child that takes $TEND_WAIT seconds
+	// and holds the output.
+	script := `#!/bin/sh
+cat "$TEND_AFTER_UMOUNT" > "$TEND_MOUNTINFO"
+sh -c 'trap "" TERM HUP; sleep $TEND_WAIT; true'
+`
+	if err := os.WriteFile(filepath.Join(dir, "umount"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const root = "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n"
+	const share = "30 2 0:40 / /mnt/x rw - %s nas:/export rw\n"
+	for _, k := range []struct {
+		name, fstype, wait string
+		detached           bool
+		err, logged        string
+	}{
+		{"detached", "nfs4", "20", true, "",
+			"/mnt/x is unmounted, but the server of nas:/export did not answer in 300ms: the kernel goes on releasing the share"},
+		{"not detached", "nfs4", "20", false,
+			"umount /mnt/x did not finish in 300ms: the server of nas:/export does not answer; bring it back, or detach the share with umount -l /mnt/x, and apply again", ""},
+		{"a server that answers", "cifs", "0", true, "", ""},
+		{"no network share", "ext4", "1", true, "", ""},
+	} {
+		mounts := root + fmt.Sprintf(share, k.fstype)
+		after := filepath.Join(dir, "after")
+		left := root
+		if !k.detached {
+			left = mounts
+		}
+		if err := os.WriteFile(after, []byte(left), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mountinfoAt(t, mounts)
+		t.Setenv("TEND_MOUNTINFO", mountinfoPath)
+		t.Setenv("TEND_AFTER_UMOUNT", after)
+		t.Setenv("TEND_WAIT", k.wait)
+		var logged []string
+		c := &resource.Ctx{Context: context.Background(), Log: func(m string) { logged = append(logged, m) }}
+		start := time.Now()
+		_, err := unmount(c, "/mnt/x", &mountInfo{ID: 30, Point: "/mnt/x", FSType: k.fstype, Source: "nas:/export"})
+		if fmt.Sprint(err) != fmt.Sprint(errorOrNil(k.err)) {
+			t.Errorf("%s: %v, want %q", k.name, err, k.err)
+		}
+		if got := strings.Join(logged, "\n"); got != k.logged {
+			t.Errorf("%s: logged %q, want %q", k.name, got, k.logged)
+		}
+		if took := time.Since(start); took > 10*time.Second {
+			t.Errorf("%s: took %s", k.name, took)
 		}
 	}
 }

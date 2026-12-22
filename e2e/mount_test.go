@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
@@ -18,6 +19,18 @@ func mountApplyErr(h *host, g *graph.Graph) error {
 	h.t.Helper()
 	_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
 	return err
+}
+
+// mountApplyLogs is mountApplyErr, with what the apply logged, a line each.
+func mountApplyLogs(h *host, g *graph.Graph) (string, error) {
+	h.t.Helper()
+	var logs strings.Builder
+	_, err := h.target.Apply(context.Background(), g, h.plan(g), func(e engine.Event) {
+		if e.Kind == "log" {
+			logs.WriteString(e.Message + "\n")
+		}
+	})
+	return logs.String(), err
 }
 
 // mountSaveFstab keeps a copy of /etc/fstab, put back after the test, as
@@ -628,6 +641,55 @@ mount "nfs" {
 		h.apply(h.graph(""))
 		if got := mountedAt(h, "/mnt/tend-down"); len(got) != 0 || h.exists("/mnt/tend-down") {
 			t.Fatalf("left: %q", got)
+		}
+	})
+}
+
+// TestMountNFSRemovedServerDown: removing an NFS mount whose server is gone
+// ends within a minute. umount takes the share out of the mounts at once,
+// and then waits minutes for the server.
+func TestMountNFSRemovedServerDown(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-gone", "tend-gone")
+		h.fixture("true", "systemctl start nfs-server; umount -f -l /mnt/tend-gone 2>/dev/null; rmdir /mnt/tend-gone 2>/dev/null; true")
+		h.apply(h.graph(`
+mount "nfs" {
+  path    = "/mnt/tend-gone"
+  source  = "127.0.0.1:/srv/tend-gone"
+  fstype  = "nfs"
+  options = ["_netdev", "hard"]
+}`))
+		h.sh("systemctl stop nfs-server && sleep 3")
+		start := time.Now()
+		done := make(chan struct{})
+		var logs string
+		var err error
+		go func() {
+			defer close(done)
+			logs, err = mountApplyLogs(h, h.graph(""))
+		}()
+		select {
+		case <-done:
+		case <-time.After(75 * time.Second):
+			ps := h.sh("ps -eo pid,ppid,pgid,stat,wchan:32,etime,args | grep '[u]mount'")
+			h.sh("systemctl start nfs-server")
+			<-done
+			t.Fatalf("the removal still waits after 75 seconds: %s", ps)
+		}
+		took := time.Since(start).Round(time.Second)
+		if want := "the server of 127.0.0.1:/srv/tend-gone did not answer"; err != nil || !strings.Contains(logs, want) {
+			t.Fatalf("removal: %v after %s, logged %q, want %q", err, took, logs, want)
+		}
+		if got := mountedAt(h, "/mnt/tend-gone"); len(got) != 0 || h.exists("/mnt/tend-gone") || strings.Contains(h.sh("cat /etc/fstab"), "tend-gone") {
+			t.Fatalf("left: %q", got)
+		}
+		// Nothing of the removal goes on, and tend's lock is free.
+		if out, _ := h.root("pgrep -a umount").Output(); len(out) != 0 {
+			t.Fatalf("still running: %s", out)
+		}
+		if p := h.plan(h.graph("")); !p.Empty() {
+			t.Fatalf("plan: %+v", p)
 		}
 	})
 }
