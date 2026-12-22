@@ -51,6 +51,14 @@ var GitConfig = resource.Define[GitConfigSpec, gitConfigObserved, struct{}]("git
 
 func (gitConfigImpl) ID(s *GitConfigSpec) string { return s.User + ": " + s.Key }
 
+// needGit fails, for Create and Update, while git is not installed.
+func needGit() error {
+	if _, err := exec.LookPath("git"); err != nil {
+		return errors.New(`git is not installed: install it first, with apt_package "git" (Debian family) or dnf_package "git-core" (RHEL family) in depends_on`)
+	}
+	return nil
+}
+
 func gitAs(c *resource.Ctx, user string, args ...string) (string, error) {
 	return c.Run(resource.Command{Name: "git", Args: args, User: user})
 }
@@ -61,10 +69,34 @@ func (gitConfigImpl) Read(c *resource.Ctx, s *GitConfigSpec) (gitConfigObserved,
 	if (errors.As(err, &exit) && exit.ExitCode() == 1) || resource.UserMissing(err) {
 		return gitConfigObserved{}, false, nil // not set
 	}
+	if resource.CommandMissing(err) {
+		// The key may be set, and must not pass for tend's own then. The
+		// apply looks again once git is there: a key not set is created.
+		has, err := hasGlobalConfig(s.User)
+		return gitConfigObserved{Values: []string{gitUnknown}}, has, err
+	}
 	if err != nil {
 		return gitConfigObserved{}, false, err
 	}
 	return gitConfigObserved{Values: strings.Split(strings.TrimSuffix(out, "\n"), "\n")}, true, nil
+}
+
+// gitUnknown is what is observed of a repository or key that is there while
+// git, which the same apply may install, is not.
+const gitUnknown = "unknown: git is not installed"
+
+// hasGlobalConfig reports whether user has a file git keeps global config in.
+func hasGlobalConfig(user string) (bool, error) {
+	for _, file := range []string{"~/.gitconfig", "~/.config/git/config"} {
+		path, err := expandHome(file, user)
+		if err != nil {
+			return false, err
+		}
+		if fi, err := lstat(path); err != nil || fi != nil {
+			return err == nil, err
+		}
+	}
+	return false, nil
 }
 
 func (gitConfigImpl) Desired(c *resource.Ctx, s *GitConfigSpec) (gitConfigObserved, error) {
@@ -72,10 +104,17 @@ func (gitConfigImpl) Desired(c *resource.Ctx, s *GitConfigSpec) (gitConfigObserv
 }
 
 func (gitConfigImpl) Create(c *resource.Ctx, s *GitConfigSpec, _ *gitConfigObserved) (struct{}, error) {
-	return struct{}{}, setGitConfig(c, s.User, s.Key, s.Values)
+	return struct{}{}, convergeGitConfig(c, s)
 }
 
 func (gitConfigImpl) Update(c *resource.Ctx, s *GitConfigSpec, _ gitConfigObserved, _ struct{}) error {
+	return convergeGitConfig(c, s)
+}
+
+func convergeGitConfig(c *resource.Ctx, s *GitConfigSpec) error {
+	if err := needGit(); err != nil {
+		return err
+	}
 	return setGitConfig(c, s.User, s.Key, s.Values)
 }
 
@@ -102,18 +141,11 @@ func (gitConfigImpl) Delete(c *resource.Ctx, s *GitConfigSpec, _ struct{}) error
 	case resource.CommandMissing(err):
 		// Without git the key can only be left where it is, or be gone
 		// with the files that hold a user's global config.
-		for _, file := range []string{"~/.gitconfig", "~/.config/git/config"} {
-			path, err := expandHome(file, s.User)
-			if err != nil {
-				return err
-			}
-			if fi, err := lstat(path); err != nil {
-				return err
-			} else if fi != nil {
-				return fmt.Errorf("git is needed to remove git_config %q: remove it before the git or git-core package (depends_on), or forget it with a removed block", gitConfigImpl{}.ID(s))
-			}
+		has, err := hasGlobalConfig(s.User)
+		if has {
+			err = fmt.Errorf("git is needed to remove git_config %q: remove it before the git or git-core package (depends_on), or forget it with a removed block", gitConfigImpl{}.ID(s))
 		}
-		return nil
+		return err
 	}
 	return err
 }
@@ -156,6 +188,9 @@ var GitRepo = resource.Define[GitRepoSpec, gitRepoObserved, struct{}]("git_repo"
 
 func (gitRepoImpl) ID(s *GitRepoSpec) string { return s.Path }
 
+// Read works before the same apply has installed git or created the user:
+// the checkout at the path is there, to be adopted, though git cannot tell
+// its URL and commit yet.
 func (gitRepoImpl) Read(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, bool, error) {
 	fi, err := lstat(s.Path)
 	if err != nil || fi == nil {
@@ -165,6 +200,9 @@ func (gitRepoImpl) Read(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, bool,
 		return gitRepoObserved{}, false, fmt.Errorf("%s exists but is not a git checkout", s.Path)
 	}
 	commit, err := gitAs(c, s.User, "-C", s.Path, "rev-parse", "HEAD")
+	if what := cannotAsk(err, s.User); what != "" {
+		return gitRepoObserved{URL: what, Commit: what}, true, nil
+	}
 	if err != nil {
 		return gitRepoObserved{}, false, err
 	}
@@ -175,9 +213,21 @@ func (gitRepoImpl) Read(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, bool,
 	return gitRepoObserved{URL: strings.TrimSpace(url), Commit: strings.TrimSpace(commit)}, true, nil
 }
 
+// cannotAsk is what is observed of a checkout when err says that git, or the
+// user to run it as, does not exist; "" for another err.
+func cannotAsk(err error, user string) string {
+	switch {
+	case resource.CommandMissing(err):
+		return gitUnknown
+	case resource.UserMissing(err):
+		return "unknown: user " + user + " does not exist"
+	}
+	return ""
+}
+
 // Desired asks the remote for the branch's latest commit. A checkout that
 // does not exist yet is cloned without asking first: the credentials it
-// needs may be set up earlier in the same apply.
+// needs may be set up earlier in the same apply, as may git and the user.
 func (gitRepoImpl) Desired(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, error) {
 	o := gitRepoObserved{URL: s.URL, Commit: "latest commit of " + s.Branch}
 	if _, err := os.Stat(s.Path); err != nil {
@@ -186,6 +236,9 @@ func (gitRepoImpl) Desired(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, er
 	// The branch's latest commit is the desired state: without it there is
 	// nothing to plan against, so the plan fails rather than plan a change.
 	out, err := gitAs(c, s.User, "ls-remote", s.URL, "refs/heads/"+s.Branch)
+	if cannotAsk(err, s.User) != "" {
+		return o, nil
+	}
 	f := strings.Fields(out)
 	if err != nil || len(f) == 0 {
 		return o, fmt.Errorf("find the latest commit of %s on %s: %s", s.Branch, s.URL, errOrMissing(err, s.Branch))
@@ -202,6 +255,9 @@ func errOrMissing(err error, branch string) string {
 }
 
 func (gitRepoImpl) Create(c *resource.Ctx, s *GitRepoSpec, existing *gitRepoObserved) (struct{}, error) {
+	if err := needGit(); err != nil {
+		return struct{}{}, err
+	}
 	if existing != nil {
 		return struct{}{}, updateRepo(c, s, *existing)
 	}
@@ -211,6 +267,9 @@ func (gitRepoImpl) Create(c *resource.Ctx, s *GitRepoSpec, existing *gitRepoObse
 }
 
 func (gitRepoImpl) Update(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved, _ struct{}) error {
+	if err := needGit(); err != nil {
+		return err
+	}
 	return updateRepo(c, s, cur)
 }
 
@@ -239,6 +298,9 @@ func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, _ struct{}) error {
 // it, except what resources staying in the config manage and the
 // directories that hold it.
 func removeRepo(c *resource.Ctx, path string) error {
+	if path == "/" {
+		return errors.New(`tend does not delete /: set on_remove = "forget"`)
+	}
 	if !stayingUnder(c, path) {
 		// os.RemoveAll follows no link, at path or under it.
 		return removeTree(path)
@@ -329,9 +391,6 @@ var GitBareRepo = resource.Define[GitBareRepoSpec, gitBareRepoObserved, struct{}
 	"A bare git repository to push to, such as /srv/git/app.git: created empty with git init --bare and owned by one user, as whom people push to it, over SSH (user@host:/srv/git/app.git) or by path. tend manages its default branch and that the user owns everything in it, not what is pushed; its hooks are file resources in its hooks directory. Removing it deletes the repository with everything pushed to it, but keeps what other resources manage in it: use lifecycle { prevent_destroy = true } or on_remove = \"forget\" to keep it all.",
 	true, gitBareRepoImpl{})
 
-// errGitMissing is Create's error while git is not installed.
-var errGitMissing = fmt.Errorf("%s is not installed: install it first, with apt_package %q (Debian family) or dnf_package %q (RHEL family) in depends_on", "git", "git", "git-core")
-
 func (gitBareRepoImpl) ID(s *GitBareRepoSpec) string { return s.Path }
 
 // gitDir runs a git command that only reads, as root, on the repository at
@@ -384,9 +443,6 @@ func gitExit(err error) int {
 	return -1
 }
 
-// branchUnknown is the default branch observed while git is not installed.
-const branchUnknown = "unknown: git is not installed"
-
 // Read works without git, which the same apply may install: what is at the
 // path is then there, to be adopted, not made by tend, though only git can
 // tell its branch, or whether it is a repository at all, which Create and
@@ -400,7 +456,7 @@ func (gitBareRepoImpl) Read(c *resource.Ctx, s *GitBareRepoSpec) (gitBareRepoObs
 	if !fi.IsDir() {
 		return gitBareRepoObserved{}, false, fmt.Errorf("%s exists but is not a bare git repository", s.Path)
 	}
-	branch := branchUnknown
+	branch := gitUnknown
 	out, err := gitDir(c, s.Path, "rev-parse", "--is-bare-repository")
 	switch {
 	case resource.CommandMissing(err):
@@ -461,8 +517,8 @@ func (gitBareRepoImpl) Create(c *resource.Ctx, s *GitBareRepoSpec, existing *git
 	if err != nil {
 		return none, err
 	}
-	if _, err := exec.LookPath("git"); err != nil {
-		return none, errGitMissing
+	if err := needGit(); err != nil {
+		return none, err
 	}
 	// tend makes the directory and gives it to the user, and git init runs
 	// as the user in it (gitWrite): what it finds at the path, should
@@ -512,8 +568,8 @@ func convergeBareRepo(c *resource.Ctx, s *GitBareRepoSpec, cur gitBareRepoObserv
 	if err != nil {
 		return err
 	}
-	if _, err := exec.LookPath("git"); err != nil {
-		return errGitMissing
+	if err := needGit(); err != nil {
+		return err
 	}
 	var keep map[string]bool
 	if slices.Equal(cur.Owners, []string{s.User}) {

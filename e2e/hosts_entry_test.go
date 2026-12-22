@@ -242,7 +242,7 @@ func TestHostsEntry(t *testing.T) {
 			t.Fatalf("got %s", got)
 		}
 		if got := heSum(h, heHosts); got != before {
-			t.Fatalf("not restored:\n%s", h.sh("cat "+heHosts))
+			t.Fatalf("not as before:\n%s", h.sh("cat "+heHosts))
 		}
 	})
 }
@@ -289,6 +289,55 @@ func TestHostsEntryAdopted(t *testing.T) {
 		}
 		if got := heLines(h, heHosts); !slices.Equal(got, []string{"10.0.0.12 x.tend.test", "fd00::10 db.tend.test"}) {
 			t.Fatalf("deleted: lines %q", got)
+		}
+	})
+}
+
+// TestHostsEntryReplacedAdopted: an adopted entry that loses a name is
+// another entry, whose old line is deleted first, or left with the names the
+// new entry does not take.
+func TestHostsEntryReplacedAdopted(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const line = "10.0.0.30 r.tend.test r-alias.tend.test"
+		heAppend(h, line+"\n10.0.0.31 other.tend.test\n")
+		entry := func(onRemove string, names ...string) string {
+			e := heEntry("r", "10.0.0.30", names...)
+			if onRemove == "" {
+				return e
+			}
+			return strings.TrimSuffix(strings.TrimSpace(e), "}") + "  lifecycle {\n    on_remove = \"" + onRemove + "\"\n  }\n}\n"
+		}
+		for _, tc := range []struct {
+			onRemove string
+			lines    []string
+			adopted  bool
+		}{
+			// What the forgotten line held of the new name is taken over.
+			{"forget", []string{"10.0.0.30 r-alias.tend.test", "10.0.0.30 r.tend.test", "10.0.0.31 other.tend.test"}, true},
+			{"delete", []string{"10.0.0.30 r.tend.test", "10.0.0.31 other.tend.test"}, false},
+		} {
+			if got := summary(h.apply(h.graph(entry("", "r.tend.test", "r-alias.tend.test")))); got != "hosts_entry.r:create(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+			h.undecided(h.graph(entry("", "r.tend.test")), "hosts_entry.r")
+			h.apply(h.graph(entry(tc.onRemove, "r.tend.test")))
+			if got := heLines(h, heHosts); !slices.Equal(got, tc.lines) {
+				t.Fatalf("%s: lines %q", tc.onRemove, got)
+			}
+			// Without the on_remove, whose entry it is shows.
+			h.apply(h.graph(entry("", "r.tend.test")))
+			if tc.adopted {
+				h.undecided(h.graph(""), "hosts_entry.r")
+				h.apply(h.graph(removed("hosts_entry.r", "delete")))
+			} else {
+				h.apply(h.graph(""))
+			}
+			left := slices.DeleteFunc(tc.lines, func(l string) bool { return l == "10.0.0.30 r.tend.test" })
+			if got := heLines(h, heHosts); !slices.Equal(got, left) {
+				t.Fatalf("%s, removed: lines %q", tc.onRemove, got)
+			}
+			heEdit(h, heHosts, `/r-alias\.tend\.test/d`)
+			heEdit(h, heHosts, `s/^10\.0\.0\.31 other\.tend\.test$/`+line+`\n&/`)
 		}
 	})
 }
@@ -360,7 +409,7 @@ hosts_entry "blocked" {
 
 		h.apply(h.graph(""))
 		if got := heSum(h, heHosts); got != before {
-			t.Fatalf("not restored:\n%s", h.sh("cat "+heHosts))
+			t.Fatalf("not as before:\n%s", h.sh("cat "+heHosts))
 		}
 	})
 }
@@ -484,7 +533,7 @@ func TestHostsEntryCloudInitTemplate(t *testing.T) {
 		// Removing it takes the line off both files.
 		h.apply(h.graph(""))
 		if heSum(h, heHosts) != hostsSum || heSum(h, tmpl) != tmplSum {
-			t.Fatalf("not restored:\n%s\n%s", h.sh("cat "+heHosts), h.sh("cat "+tmpl))
+			t.Fatalf("not as before:\n%s\n%s", h.sh("cat "+heHosts), h.sh("cat "+tmpl))
 		}
 
 		// "localhost" edits /etc/hosts in place: the template is no business
@@ -499,7 +548,7 @@ func TestHostsEntryCloudInitTemplate(t *testing.T) {
 		}
 		h.apply(h.graph(""))
 		if heSum(h, heHosts) != hostsSum || heSum(h, tmpl) != tmplSum {
-			t.Fatalf("not restored:\n%s\n%s", h.sh("cat "+heHosts), h.sh("cat "+tmpl))
+			t.Fatalf("not as before:\n%s\n%s", h.sh("cat "+heHosts), h.sh("cat "+tmpl))
 		}
 	})
 }
@@ -576,7 +625,7 @@ func TestHostsEntryTemplateNoLongerRendered(t *testing.T) {
 		h.sh("rm " + heCloudConfig)
 		h.apply(h.graph(""))
 		if heSum(h, heHosts) != hostsSum || heSum(h, tmpl) != tmplSum {
-			t.Fatalf("not restored:\n%s\n%s", h.sh("cat "+heHosts), h.sh("cat "+tmpl))
+			t.Fatalf("not as before:\n%s\n%s", h.sh("cat "+heHosts), h.sh("cat "+tmpl))
 		}
 	})
 }
@@ -674,7 +723,7 @@ func TestHostsEntrySurvivesReboot(t *testing.T) {
 			t.Fatalf("rendered again: %q", got)
 		}
 		if got := heSum(h, tmpl); got != tmplSum {
-			t.Fatalf("template not restored:\n%s", h.sh("cat "+tmpl))
+			t.Fatalf("template not as before:\n%s", h.sh("cat "+tmpl))
 		}
 		if tmplLabel != "" {
 			if got := h.sh("stat -c %C " + tmpl); got != tmplLabel {

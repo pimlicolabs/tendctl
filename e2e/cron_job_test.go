@@ -643,6 +643,40 @@ cron_env "q" {
 			t.Fatalf("deleted: crontab %q", got)
 		}
 
+		// Another name is another variable: an adopted one that is replaced
+		// is deleted or left as on_remove says, and the new one is tend's.
+		renamed := func(name, onRemove string) *graph.Graph {
+			return h.graph(`
+cron_env "tz" {
+  user  = "tend-cron"
+  name  = "` + name + `"
+  value = "Europe/Amsterdam"
+  ` + onRemove + `
+}`)
+		}
+		for _, on := range []string{"forget", "delete"} {
+			if got := summary(h.apply(renamed("cron_tz", ""))); got != "cron_env.tz:create(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+			h.undecided(renamed("TEND_TZ", ""), "cron_env.tz")
+			if got := summary(h.apply(renamed("TEND_TZ", "lifecycle {\n    on_remove = \""+on+"\"\n  }"))); got != "cron_env.tz:replace" {
+				t.Fatalf("got %s", got)
+			}
+			left := rest
+			if on == "delete" {
+				left = strings.TrimPrefix(rest, "cron_tz = Europe/Amsterdam\n")
+			}
+			if got := crontabOf(h, "tend-cron"); got != "TEND_TZ=\"Europe/Amsterdam\"\n"+left {
+				t.Fatalf("%s: crontab %q", on, got)
+			}
+			h.apply(renamed("TEND_TZ", ""))
+			h.apply(h.graph(""))
+			if got := crontabOf(h, "tend-cron"); got != left {
+				t.Fatalf("%s, removed: crontab %q", on, got)
+			}
+		}
+		byHand(h, setCrontab("tend-cron", rest))
+
 		// The longest variable line Debian's crontab takes, 998 bytes (one
 		// more is refused there, and the config's Normalize refuses it), is
 		// written everywhere.

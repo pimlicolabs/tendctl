@@ -37,9 +37,37 @@ exec "kept" {
 }`))); got != "exec.kept:create" {
 			t.Fatalf("got %s", got)
 		}
+		// Given an undo, it is a command that ran before tend could undo it:
+		// adopted. Irreversible again, it needs no decision, and undo is not
+		// run.
+		undoable := h.graph(`
+exec "kept" {
+  command = "echo tend > ` + kept + `"
+  unless  = "test -e ` + kept + `"
+  undo    = "rm -f ` + kept + `"
+}`)
+		h.apply(undoable)
+		h.undecided(h.graph(""), "exec.kept")
+		h.apply(h.graph(`
+exec "kept" {
+  command      = "echo tend > ` + kept + `"
+  unless       = "test -e ` + kept + `"
+  irreversible = true
+}`))
 		h.apply(h.graph(""))
 		if got := h.sh("cat " + kept); got != "before\n" {
 			t.Fatalf("kept %q", got)
+		}
+
+		// Undone by hand and run again by tend, it is tend's own.
+		h.apply(undoable)
+		h.sh("rm " + kept)
+		if got := summary(h.apply(undoable)); got != "exec.kept:create" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists(kept) {
+			t.Fatal("undo did not run")
 		}
 	})
 }

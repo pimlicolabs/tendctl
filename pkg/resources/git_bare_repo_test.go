@@ -168,6 +168,16 @@ func TestRemoveRepo(t *testing.T) {
 			}
 		}
 	}
+	// A checkout reached through a link: the link goes, not what it names.
+	if err := os.Symlink(outside, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeRepo(&resource.Ctx{}, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Errorf("%s: %v", path, err)
+	}
 	if _, err := os.Lstat(kept); err != nil {
 		t.Errorf("removal followed a link: %v", err)
 	}
@@ -193,10 +203,10 @@ func TestGitBareRepoReadWithoutGit(t *testing.T) {
 		t.Fatal(err)
 	}
 	o, exists, err := gitBareRepoImpl{}.Read(c, s)
-	if err != nil || !exists || o.DefaultBranch != branchUnknown || len(o.Owners) != 1 {
+	if err != nil || !exists || o.DefaultBranch != gitUnknown || len(o.Owners) != 1 {
 		t.Fatalf("%+v, %v, %v", o, exists, err)
 	}
-	if _, err := (gitBareRepoImpl{}).Create(c, s, &o); err != errGitMissing {
+	if _, err := (gitBareRepoImpl{}).Create(c, s, &o); err == nil || !strings.Contains(err.Error(), "git is not installed") {
 		t.Fatalf("create: %v", err)
 	}
 }
