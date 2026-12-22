@@ -962,24 +962,29 @@ func TestMountAutomountSwitchedOff(t *testing.T) {
 	}
 	c := &resource.Ctx{Context: context.Background()}
 	for _, k := range []struct {
-		name, source, fstype, onTop, fail string
-		cmds                              []string
-		err                               string
+		name, was, source, fstype, onTop, fail string
+		cmds                                   []string
+		err                                    string
 	}{
-		{"idle", "tmpfs", "tmpfs", "", "",
+		{"idle", "tmpfs", "tmpfs", "tmpfs", "", "",
 			[]string{"systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
-		{"an NFS share it mounted", "127.0.0.1:/srv/x", "nfs", "41 40 0:51 / " + point + " rw - nfs4 127.0.0.1:/srv/x rw\n", "",
-			[]string{"systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
-		{"a tmpfs it mounted", "tmpfs", "tmpfs", "41 40 0:51 / " + point + " rw - tmpfs tmpfs rw\n", "",
+		// umount waits for the server, not systemd.
+		{"an NFS share it mounted", "127.0.0.1:/srv/x", "127.0.0.1:/srv/x", "nfs", "41 40 0:51 / " + point + " rw - nfs4 127.0.0.1:/srv/x rw\n", "",
+			[]string{"umount " + point, "systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
+		{"a busy NFS share", "127.0.0.1:/srv/x", "127.0.0.1:/srv/x", "nfs", "41 40 0:51 / " + point + " rw - nfs4 127.0.0.1:/srv/x rw\n", "umount",
+			[]string{"umount " + point, "systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
+		{"an NFS share, and the source changes", "127.0.0.1:/srv/x", "127.0.0.2:/srv/x", "nfs", "41 40 0:51 / " + point + " rw - nfs4 127.0.0.1:/srv/x rw\n", "",
+			[]string{"umount " + point, "systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
+		{"a tmpfs it mounted", "tmpfs", "tmpfs", "tmpfs", "41 40 0:51 / " + point + " rw - tmpfs tmpfs rw\n", "",
 			nil, "x-systemd.automount dropped from " + point + ": stopping its automount unmounts the tmpfs it mounted, which deletes its files; stop tend-m.automount yourself, and the next apply mounts it"},
 		// The new entry does not mount: the old one is back, its
 		// automount started again.
-		{"a failed mount", "tmpfs", "tmpfs", "", "mount",
+		{"a failed mount", "tmpfs", "tmpfs", "tmpfs", "", "mount",
 			[]string{"systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point, "systemctl daemon-reload", "systemctl start tend-m.automount"},
 			"mount: exit status 32\nmount: wrong fs type"},
 	} {
 		t.Setenv("TEND_FAIL", k.fail)
-		old := k.source + " " + fstabEscape(point) + " " + k.fstype + " x-systemd.automount,size=8m 0 0\n"
+		old := k.was + " " + fstabEscape(point) + " " + k.fstype + " x-systemd.automount,size=8m 0 0\n"
 		if err := os.WriteFile(fstab, []byte(old), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -1004,6 +1009,45 @@ func TestMountAutomountSwitchedOff(t *testing.T) {
 		}
 		if b, _ := os.ReadFile(fstab); string(b) != want {
 			t.Errorf("%s: fstab %q, want %q", k.name, b, want)
+		}
+	}
+}
+
+// TestMountDeleteAutomount: removal stops the automount after umount took
+// away the network share over it, also one listed under another source than
+// the spec's.
+func TestMountDeleteAutomount(t *testing.T) {
+	dir := t.TempDir()
+	bootedAt(t, dir)
+	log := fakeMount(t)
+	fakeSystemctl(t, log)
+	fstabAt(t, filepath.Join(dir, "fstab"))
+	point := filepath.Join(dir, "m")
+	const root = "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n"
+	autofs := "40 2 0:50 / " + point + " rw - autofs systemd-1 rw,fd=5,direct\n"
+	idle := filepath.Join(dir, "idle")
+	if err := os.WriteFile(idle, []byte(root+autofs), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &MountSpec{Path: point, Source: "nas:/export/media", FSType: "nfs", Options: []string{"x-systemd.automount"}}
+	stop := "systemctl stop tend-m.automount"
+	for _, k := range []struct {
+		name, mounts string
+		cmds         []string
+	}{
+		{"idle", autofs, []string{stop}},
+		{"mounted", autofs + "41 40 0:51 / " + point + " rw - nfs4 nas:/export/media rw\n", []string{"umount " + point, stop}},
+		{"listed under another source", autofs + "41 40 0:51 / " + point + " rw - nfs4 nas:/export/pool/media rw\n", []string{"umount " + point, stop}},
+		{"another share, and no automount runs", "41 2 0:51 / " + point + " rw - nfs4 nas:/other rw\n", []string{stop}},
+	} {
+		mountinfoAt(t, root+k.mounts)
+		t.Setenv("TEND_MOUNTINFO", mountinfoPath)
+		t.Setenv("TEND_AFTER_UMOUNT", idle)
+		if err := (mountImpl{}).Delete(&resource.Ctx{Context: context.Background()}, s, mountData{}); err != nil {
+			t.Errorf("%s: %v", k.name, err)
+		}
+		if got := mountRan(t, log); !reflect.DeepEqual(got, k.cmds) {
+			t.Errorf("%s: ran %q, want %q", k.name, got, k.cmds)
 		}
 	}
 }

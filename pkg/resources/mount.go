@@ -303,10 +303,24 @@ func (s *MountSpec) switchOffAutomount(c *resource.Ctx) error {
 }
 
 // stopAutomount stops the automount unit for path, which unmounts its
-// autofs and what it mounted. A unit that is not loaded (exit 5) is gone
-// with its entry already.
+// autofs and whatever is mounted over that. A unit that is not loaded (exit
+// 5) is gone with its entry already.
 func stopAutomount(c *resource.Ctx, path string) error {
-	err := systemctlUnit(c, "stop", path, "automount")
+	top, on, err := automounted(path)
+	if err != nil {
+		return err
+	}
+	if on && slices.Contains(networkFilesystems, top.FSType) {
+		// systemd would unmount it in its own process, and every unit of the
+		// host would wait with it for a server that does not answer. What
+		// umount refuses, as a busy share, it only detaches, without waiting.
+		if _, err := unmount(c, path, top); err != nil {
+			if _, refused := errors.AsType[*exec.ExitError](err); !refused {
+				return err
+			}
+		}
+	}
+	err = systemctlUnit(c, "stop", path, "automount")
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 5 {
 		return nil
 	}
@@ -329,7 +343,7 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 			// The automount of this same entry may have mounted it, which no
 			// apply saw. It may also be another share: one mounted by hand, or
 			// by an earlier entry.
-			on, err := automounted(s.Path)
+			_, on, err := automounted(s.Path)
 			if err != nil {
 				return "", false, err
 			}
@@ -383,7 +397,7 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 // automount starts at the next boot, as logged (conventions 3.14). It
 // reports whether it unmounted.
 func switchOnAutomount(c *resource.Ctx, s *MountSpec, top *mountInfo) (bool, error) {
-	if on, err := automounted(s.Path); err != nil || on {
+	if _, on, err := automounted(s.Path); err != nil || on {
 		return false, err // it runs: top is what it mounted
 	}
 	why := ""
@@ -399,14 +413,15 @@ func switchOnAutomount(c *resource.Ctx, s *MountSpec, top *mountInfo) (bool, err
 }
 
 // automounted reports whether an automount's autofs is mounted at path,
-// alone or under what it mounted.
-func automounted(path string) (bool, error) {
+// alone or under what it mounted, and gives the top mount there, nil when
+// nothing is mounted.
+func automounted(path string) (top *mountInfo, on bool, err error) {
 	content, err := os.ReadFile(mountinfoPath)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
-	point := kernelPath(path)
-	return slices.ContainsFunc(parseMountinfo(content), func(m mountInfo) bool {
+	mounts, point := parseMountinfo(content), kernelPath(path)
+	return topMount(mounts, point), slices.ContainsFunc(mounts, func(m mountInfo) bool {
 		return m.Point == point && m.FSType == "autofs"
 	}), nil
 }

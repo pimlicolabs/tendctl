@@ -694,6 +694,115 @@ mount "nfs" {
 	})
 }
 
+// mountApplySystemdUp applies g, which unmounts the share at path whose
+// server is gone, and returns the apply's error. It fails the test when
+// systemd stops answering meanwhile.
+func mountApplySystemdUp(h *host, g *graph.Graph, path string) error {
+	h.t.Helper()
+	p := h.plan(g)
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.target.Apply(context.Background(), g, p, nil)
+		done <- err
+	}()
+	for start := time.Now(); ; {
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Second):
+			if out, _ := h.root("timeout 20 systemctl show -p Version >/dev/null; echo $?").Output(); strings.TrimSpace(string(out)) != "0" || time.Since(start) > 2*time.Minute {
+				h.root("umount -f " + path).Run()
+				h.root("systemctl start nfs-server").Run()
+				<-done
+				h.t.Fatalf("%s into the apply: systemctl show exits %q", time.Since(start).Round(time.Second), out)
+			}
+		}
+	}
+}
+
+// TestMountNFSAutomountDroppedServerDown: dropping x-systemd.automount while
+// the server of the share it mounted is gone does not leave the unmount to
+// systemd, whose every unit would wait with it. The entry cannot be mounted
+// without its server, so the apply fails and puts the automount back.
+func TestMountNFSAutomountDroppedServerDown(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-gone-auto", "tend-gone-auto")
+		h.fixture("true", `systemctl start nfs-server; systemctl stop "$(systemd-escape --path --suffix=automount /mnt/tend-gone-auto)" 2>/dev/null; umount -f -l /mnt/tend-gone-auto 2>/dev/null; rmdir /mnt/tend-gone-auto 2>/dev/null; true`)
+		cfg := func(auto string) *graph.Graph {
+			return h.graph(`
+mount "nfs" {
+  path    = "/mnt/tend-gone-auto"
+  source  = "127.0.0.1:/srv/tend-gone-auto"
+  fstype  = "nfs"
+  options = ["_netdev", "retry=0"` + auto + `]
+}`)
+		}
+		h.apply(cfg(`, "x-systemd.automount"`))
+		h.sh("cat /mnt/tend-gone-auto/f")
+		withLine := mountFstabSum(h)
+		// Set off before the server goes: systemd may answer no more.
+		h.fixture("systemd-run --quiet --unit=tend-gone-back --on-active=300 systemctl start nfs-server", "systemctl stop tend-gone-back.timer 2>/dev/null; true")
+		h.sh("systemctl stop nfs-server && sleep 3")
+		g := cfg("")
+		err := mountApplySystemdUp(h, g, "/mnt/tend-gone-auto")
+		if err == nil || !strings.Contains(err.Error(), "mount") {
+			t.Fatalf("apply: %v", err)
+		}
+		if got := mountedAt(h, "/mnt/tend-gone-auto"); len(got) != 1 || !strings.HasPrefix(got[0], "autofs|") || mountFstabSum(h) != withLine {
+			t.Fatalf("not put back: %q, %s", got, h.sh("cat /etc/fstab"))
+		}
+		h.sh("systemctl start nfs-server")
+		h.apply(g)
+		if got := mountedAt(h, "/mnt/tend-gone-auto"); len(got) != 1 || !strings.HasPrefix(got[0], "nfs") {
+			t.Fatalf("mounted: %q", got)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
+// TestMountNFSMovedOffServerDown: the server is gone, so the config takes
+// another source, and drops x-systemd.automount with it. The share that the
+// automount mounted is not the new source's, and is not left to systemd
+// either.
+func TestMountNFSMovedOffServerDown(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-moved", "tend-moved")
+		h.fixture("mkdir -p /srv/tend-local && echo local > /srv/tend-local/f", "rm -rf /srv/tend-local")
+		h.fixture("true", `systemctl start nfs-server; systemctl stop "$(systemd-escape --path --suffix=automount /mnt/tend-moved)" 2>/dev/null; umount -f -l /mnt/tend-moved 2>/dev/null; rmdir /mnt/tend-moved 2>/dev/null; true`)
+		h.apply(h.graph(`
+mount "data" {
+  path    = "/mnt/tend-moved"
+  source  = "127.0.0.1:/srv/tend-moved"
+  fstype  = "nfs"
+  options = ["_netdev", "x-systemd.automount"]
+}`))
+		h.sh("cat /mnt/tend-moved/f")
+		// Set off before the server goes: systemd may answer no more.
+		h.fixture("systemd-run --quiet --unit=tend-moved-back --on-active=300 systemctl start nfs-server", "systemctl stop tend-moved-back.timer 2>/dev/null; true")
+		h.sh("systemctl stop nfs-server && sleep 3")
+		g := h.graph(`
+mount "data" {
+  path    = "/mnt/tend-moved"
+  source  = "/srv/tend-local"
+  fstype  = "none"
+  options = ["bind"]
+}`)
+		if err := mountApplySystemdUp(h, g, "/mnt/tend-moved"); err != nil {
+			t.Fatal(err)
+		}
+		if got := mountedAt(h, "/mnt/tend-moved"); len(got) != 1 || h.sh("cat /mnt/tend-moved/f") != "local\n" {
+			t.Fatalf("mounted: %q", got)
+		}
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan: %+v", p)
+		}
+		h.sh("systemctl start nfs-server")
+		h.apply(h.graph(""))
+	})
+}
+
 // TestMountNFSSymlinkInExport: an NFSv4 client follows a symlink inside the
 // export, and the kernel lists where it leads. tend cannot tell that share
 // from another, so the apply fails, says what to write, and leaves nothing;
