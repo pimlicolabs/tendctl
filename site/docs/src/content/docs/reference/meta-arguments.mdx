@@ -1,0 +1,87 @@
+---
+title: Meta-arguments
+description: The arguments every resource takes besides its own attributes.
+---
+
+Every resource takes these besides its own attributes, except that only some
+types take [`triggers`](#triggers).
+
+```hcl
+file "site" {
+  for_each   = { blog = "example.org", shop = "example.com" }
+  when       = host.os.id == "ubuntu"
+  path       = "/etc/caddy/sites/${each.key}"
+  content    = "${each.value} {\n}\n"
+  depends_on = [apt_package.caddy]
+
+  lifecycle {
+    ignore_changes = ["mode"]
+  }
+}
+
+apt_package "caddy" {
+  name = "caddy"
+}
+```
+
+## `when`
+
+Include the resource only if this is true. A resource whose `when` becomes false
+is removed from the host, as if it had left the config.
+
+Other resources can still list a skipped resource in `depends_on` and
+`triggers`, where it adds nothing. Using its attributes is an error, unless they are skipped too.
+
+## `for_each`
+
+Make one instance per element of a map, or of a set or list of strings. In the
+block, `each.key` and `each.value` are the element's key and value; for a set or
+list, both are the string.
+
+An instance's address has its key, as in `file.site["blog"]`.
+
+## `depends_on`
+
+A list of resources to apply first, such as
+`[apt_package.caddy, file.site["blog"]]`. A resource with `for_each` stands for
+all its instances.
+
+Use it only when no attribute refers to them: a reference already orders the two
+resources.
+
+## `triggers`
+
+A list of resources, written as in `depends_on`. When one of them is created,
+updated, replaced, triggered or deleted, this resource's trigger action runs:
+
+- [`exec`](/docs/reference/resources/exec/) runs its command again.
+- [`systemd_service`](/docs/reference/resources/systemd_service/) restarts or
+  reloads the unit, if it is running.
+
+Other types have no trigger action, and `triggers` is an error on them.
+
+## `lifecycle`
+
+A block of policies. Its values must be literals.
+
+### `prevent_destroy`
+
+If true, a plan that would delete or replace the resource fails. Default false.
+
+### `on_remove`
+
+What happens when the resource leaves the config. `"delete"`, the default,
+deletes what tend created and restores what it adopted. `"forget"` drops the
+resource from state and leaves the host as it is.
+
+### `ignore_changes`
+
+A list of attributes to leave alone when someone changes them on the host, or
+`["all"]`. A change in the config is still applied.
+
+:::caution
+These are the attributes tend observes on the host, which are not always the
+ones you set. A file's content is observed as `sha256`, so
+`ignore_changes = ["content"]` does nothing. Each [resource
+type](/docs/reference/resources/) lists its own, under "Observed attributes".
+:::

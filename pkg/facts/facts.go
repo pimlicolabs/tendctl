@@ -15,35 +15,30 @@ import (
 
 // OS identifies the distribution, from /etc/os-release.
 type OS struct {
-	ID        string `json:"id"`         // "ubuntu"
-	VersionID string `json:"version_id"` // "24.04"
-	Codename  string `json:"codename"`   // "noble"; empty on the RHEL family
-	// Family is "debian" for Debian and its derivatives, such as Ubuntu,
-	// "rhel" for Fedora, RHEL and its rebuilds, and empty for others.
-	Family string `json:"family"`
+	ID        string `json:"id" doc:"Distribution, such as \"ubuntu\" or \"fedora\"."`
+	VersionID string `json:"version_id" doc:"Release, such as \"24.04\"."`
+	Codename  string `json:"codename" doc:"Release codename, such as \"noble\". Empty on the RHEL family."`
+	Family    string `json:"family" doc:"\"debian\" for Debian and its derivatives, such as Ubuntu; \"rhel\" for Fedora, RHEL and its rebuilds; empty for others."`
 }
 
-// Facts describes a host. In configs it is the read-only `host` object.
+// Facts describes a host. In configs it is the read-only `host` object. The
+// doc tags are its documentation.
 type Facts struct {
 	OS       OS     `json:"os"`
-	Arch     string `json:"arch"` // Go's name: "amd64", "arm64"
-	Hostname string `json:"hostname"`
-	// User and Home are the login user: the user tend connects as, or the
-	// user who ran sudo for a local run.
-	User string `json:"user"`
-	Home string `json:"home"`
-	// Interfaces holds the addresses of each network interface that has
-	// any, by name: host.interfaces["tailscale0"].ipv4[0].
+	Arch     string `json:"arch" doc:"CPU architecture, by Go's name: \"amd64\" or \"arm64\"."`
+	Hostname string `json:"hostname" doc:"The host's name."`
+	User     string `json:"user" doc:"The login user: the user tend connects as, or the user who ran sudo for a local run."`
+	Home     string `json:"home" doc:"The login user's home directory."`
+	// Interfaces holds each network interface that has an address, by name:
+	// host.interfaces["tailscale0"].ipv4[0].
 	Interfaces map[string]Interface `json:"interfaces"`
-	// SELinux is the running kernel's SELinux state: "enforcing",
-	// "permissive" or "disabled", from /sys/fs/selinux/enforce (1, 0, missing).
-	SELinux string `json:"selinux"`
+	SELinux    string               `json:"selinux" doc:"The running kernel's SELinux state: \"enforcing\", \"permissive\" or \"disabled\"."`
 }
 
 // Interface is a network interface's addresses, without prefix lengths.
 type Interface struct {
-	IPv4 []string `json:"ipv4"`
-	IPv6 []string `json:"ipv6"`
+	IPv4 []string `json:"ipv4" doc:"The interface's IPv4 addresses, without prefix lengths. Interfaces without any address are not listed."`
+	IPv6 []string `json:"ipv6" doc:"The interface's IPv6 addresses, without prefix lengths."`
 }
 
 // Gather reads the facts of the host it runs on.

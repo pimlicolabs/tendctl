@@ -1,0 +1,102 @@
+[
+  {
+    "label": "Files",
+    "collapsed": true,
+    "items": [
+      "reference/resources/file",
+      "reference/resources/file_line",
+      "reference/resources/file_block",
+      "reference/resources/file_replace",
+      "reference/resources/directory",
+      "reference/resources/symlink",
+      "reference/resources/download",
+      "reference/resources/archive"
+    ]
+  },
+  {
+    "label": "Packages",
+    "collapsed": true,
+    "items": [
+      "reference/resources/apt_package",
+      "reference/resources/apt_repository",
+      "reference/resources/debconf",
+      "reference/resources/dnf_package",
+      "reference/resources/dnf_repository",
+      "reference/resources/snap_package",
+      "reference/resources/flatpak_package",
+      "reference/resources/flatpak_remote"
+    ]
+  },
+  {
+    "label": "Language packages",
+    "collapsed": true,
+    "items": [
+      "reference/resources/python_venv",
+      "reference/resources/pip_package",
+      "reference/resources/pipx_package",
+      "reference/resources/uv_tool",
+      "reference/resources/uv_python",
+      "reference/resources/npm_package",
+      "reference/resources/pnpm_package",
+      "reference/resources/gem_package",
+      "reference/resources/cargo_package",
+      "reference/resources/go_package"
+    ]
+  },
+  {
+    "label": "Users and access",
+    "collapsed": true,
+    "items": [
+      "reference/resources/user",
+      "reference/resources/group",
+      "reference/resources/authorized_key",
+      "reference/resources/known_host"
+    ]
+  },
+  {
+    "label": "Git",
+    "collapsed": true,
+    "items": [
+      "reference/resources/git_config",
+      "reference/resources/git_repo",
+      "reference/resources/git_bare_repo"
+    ]
+  },
+  {
+    "label": "Services and commands",
+    "collapsed": true,
+    "items": [
+      "reference/resources/systemd_service",
+      "reference/resources/supervisor_program",
+      "reference/resources/cron_job",
+      "reference/resources/cron_env",
+      "reference/resources/exec"
+    ]
+  },
+  {
+    "label": "System",
+    "collapsed": true,
+    "items": [
+      "reference/resources/hostname",
+      "reference/resources/hosts_entry",
+      "reference/resources/timezone",
+      "reference/resources/locale",
+      "reference/resources/system_locale",
+      "reference/resources/sysctl",
+      "reference/resources/kernel_module",
+      "reference/resources/mount",
+      "reference/resources/swap_file"
+    ]
+  },
+  {
+    "label": "Firewall and SELinux",
+    "collapsed": true,
+    "items": [
+      "reference/resources/firewall",
+      "reference/resources/firewall_port",
+      "reference/resources/selinux_boolean",
+      "reference/resources/selinux_file_context",
+      "reference/resources/selinux_port"
+    ]
+  }
+]

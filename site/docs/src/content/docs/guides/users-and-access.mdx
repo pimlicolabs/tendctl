@@ -1,0 +1,81 @@
+---
+title: Users and access
+description: Create users, let them in with SSH keys, and close everything else.
+---
+
+## Users and their keys
+
+`authorized_key` manages one key and leaves others in the file alone. The user's
+home must exist first, and `user` does not create it, so add a directory:
+
+```hcl
+locals {
+  team = {
+    ada   = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ada"
+    grace = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB1D2dA3Qh0xw3zVh5Yd0uZ5yqg3vJf7m6l1x0o9n8bC grace"
+  }
+}
+
+group "deploy" {
+  name = "deploy"
+}
+
+user "team" {
+  for_each = local.team
+  name     = each.key
+  home     = "/home/${each.key}"
+  shell    = "/bin/bash"
+  groups   = [group.deploy.name]
+}
+
+directory "home" {
+  for_each   = local.team
+  path       = "/home/${each.key}"
+  owner      = each.key
+  group      = each.key
+  mode       = "0750"
+  depends_on = [user.team]
+
+  lifecycle {
+    on_remove = "forget" # keep the files of people who leave
+  }
+}
+
+authorized_key "team" {
+  for_each   = local.team
+  user       = each.key
+  key        = each.value
+  depends_on = [directory.home]
+}
+```
+
+Take someone out of `team`, and the next apply removes their key and account.
+Their home stays, because of `on_remove = "forget"`.
+
+A new user gets a group of the same name. If the config also has that `group`,
+the user must refer to it (`name = group.app.name`) or list it in `depends_on`.
+
+## Firewall
+
+`firewall` refuses every incoming connection that no `firewall_port` allows. It
+needs ufw or firewalld installed; [Packages and
+distributions](/docs/guides/packages/#one-config-two-families) shows how to
+install the right one.
+
+```hcl
+firewall_port "ssh" {
+  port = 22
+}
+
+firewall_port "web" {
+  for_each = toset(["80", "443"])
+  port     = each.key
+}
+
+firewall "host" {
+  depends_on = [firewall_port.ssh, firewall_port.web]
+}
+```
+
+tend will not turn the firewall on while no rule allows new SSH connections, so
+an apply cannot lock you out that way.

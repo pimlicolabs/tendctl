@@ -1,0 +1,59 @@
+---
+title: Existing hosts
+description: Bring a host that is already set up under tend, by hand or from another tool.
+---
+
+tend can take over a host that is already running. Describe what is there, a
+piece at a time, and plan: anything that exists is adopted rather than created.
+
+```text
+Changes:
+  + file.motd (/etc/motd), adopting what is there
+      sha256: "fcf86ce5…" → "389a0236…"
+        @@ -1 +1 @@
+        -Welcome to web-1.
+        +Managed by tend.
+
+Plan: 1 to create.
+```
+
+The diff shows what adopting changes. Edit the config until the only differences
+are the ones you want, then apply. tend backs up the original first.
+
+## Going back
+
+Removing an adopted resource from the config restores what was there before
+tend, so you can try tend on one service and undo it completely.
+
+## Taking over from another tool
+
+When another tool set up the host, the "original" is that tool's work, and
+restoring it is rarely what you want. After the first apply, mark those
+resources as tend's own:
+
+```sh
+tend own --host you@server file.motd apt_package.nginx
+```
+
+Removing them from the config now deletes them, as if tend had created them.
+`tend own` changes only the state, and drops the backups it no longer needs, so
+the originals cannot be restored afterwards.
+
+## Unmanaged files
+
+tend ignores what the config does not mention. To make a directory hold exactly
+what the config says, purge the rest:
+
+```hcl
+directory "sites" {
+  path            = "/etc/caddy/sites"
+  purge_unmanaged = true
+}
+
+file "site" {
+  path    = "${directory.sites.path}/example.com"
+  content = "example.com {\n}\n"
+}
+```
+
+Every plan lists what it would delete.

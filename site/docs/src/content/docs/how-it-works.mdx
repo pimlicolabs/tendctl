@@ -1,0 +1,82 @@
+---
+title: How it works
+description: State, ownership and drift, and what happens when tend runs.
+---
+
+## A run, step by step
+
+1. **Read the facts.** tend connects to the host over SSH, enters a Docker
+   container, or stays on the local machine, and reads the [host's
+   facts](/docs/reference/facts/).
+2. **Evaluate the config.** The HCL becomes a graph of resources. This happens
+   on your machine, so variables, templates and environment variables are read
+   there.
+3. **Copy itself over.** The same binary runs on the host as an agent, as root.
+   It exits when the run ends: there is no daemon.
+4. **Lock, plan, apply.** The agent locks the host, reads every resource, plans
+   and applies, saving state after every resource. A run that fails partway
+   leaves an accurate record, and the next one continues from there.
+
+### The environment commands run in
+
+What a command does should not depend on who runs tend. Every command gets the
+same `PATH` (`/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/usr/bin`,
+`/sbin`, `/bin`), the C locale and umask 022. A command run as a user, such as an
+`exec` with `user`, also starts in that user's home and sees only `HOME`,
+`USER`, `LOGNAME`, `PATH`, `LC_ALL` and the variables its resource sets.
+
+## State
+
+State is the record of what tend manages on a host: each resource, how it
+looked after the last apply, and how to undo it. It lives on the host itself,
+in `/var/lib/tend`, readable only by root, with backups of what tend replaced.
+There is no state to store or share elsewhere, and anyone who can apply to the
+host sees the same record.
+
+## Ownership
+
+State also records how each resource came to be managed:
+
+| | Created | Adopted |
+| --- | --- | --- |
+| When | It did not exist, so tend made it. | It was already there. |
+| Removing it from the config | Deletes it. | Restores what was there before. |
+
+So pointing tend at a host that already runs something is safe to undo. When
+the original is not worth restoring, `tend own` marks adopted resources as
+created. See [Existing hosts](/docs/guides/existing-hosts/).
+
+The [`lifecycle`](/docs/reference/meta-arguments/#lifecycle) block changes what
+removal does: `on_remove = "forget"` leaves the resource on the host, and
+`prevent_destroy` refuses to delete it.
+
+Resources removed together go in reverse order: each before those it depends on,
+and a path before the directory that holds it.
+
+## Drift
+
+Every plan compares the host with what the last apply left. Differences are
+listed first, under "Changed outside tend since the last apply", and the next
+apply overwrites them. To leave an attribute to someone else, list it in
+[`ignore_changes`](/docs/reference/meta-arguments/#ignore_changes).
+
+## Reading a plan
+
+| Symbol | Meaning |
+| --- | --- |
+| `+` | Create it, or adopt what is there. |
+| `~` | Update it. |
+| `-/+` | Replace it: its identity, such as a file's path, changed. |
+| `-` | Remove it from the host, or forget it and leave it there. |
+| `!` | Run its trigger action, such as restarting a service. |
+| `>` | Record its new name. The host is not touched. |
+
+Renaming a resource in the config moves its record, because tend recognizes the
+same file, package or service under the new name:
+
+```text
+Changes:
+  > file.banner (/etc/motd), moved from file.motd
+
+Plan: 1 to move.
+```

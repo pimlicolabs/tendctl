@@ -75,7 +75,7 @@ type dirImpl struct{}
 
 // Directory manages a directory.
 var Directory = resource.Define[DirectorySpec, dirObserved, dirData]("directory",
-	"A directory. Removing a directory tend created deletes it with everything in it, except what other resources in the config manage and the directories that hold it; use lifecycle { on_remove = \"forget\" } for directories that hold data. Removing an adopted directory restores its original permissions, ownership and attributes.",
+	"A directory: its permissions, its ownership and, optionally, exactly what it holds. Removing a directory tend created deletes it with everything in it, except what other resources in the config manage and the directories that hold it; use lifecycle { on_remove = \"forget\" } for directories that hold data. Removing an adopted directory restores its original permissions, ownership and attributes.",
 	true, dirImpl{})
 
 func (dirImpl) ID(s *DirectorySpec) string { return s.Path }

@@ -1,0 +1,72 @@
+---
+title: Config language
+description: The blocks and expressions a config is made of.
+---
+
+A config is one or more directories of `*.hcl` files, read as one. The syntax is
+[HCL](https://github.com/hashicorp/hcl/blob/main/hclsyntax/spec.md).
+
+## Blocks
+
+```hcl
+variable "domain" {
+  description = "Where the site is served."
+  default     = "example.com"
+}
+
+locals {
+  root = "/srv/${var.domain}"
+}
+
+directory "site" {
+  path = local.root
+}
+```
+
+### `variable`
+
+Declares an input. Its value comes from `--var name=value`, then from the
+environment (`TEND_VAR_<name>`), then from `default`.
+
+- Without a `default`, a value is required.
+- Values from flags and the environment are strings. An attribute of another
+  type converts them, so `"true"` works for a bool.
+- `default` must be a literal: it cannot use other values or functions.
+
+### `locals`
+
+Names values to share. Locals can use variables, host facts and other locals,
+but not resources.
+
+### Resources
+
+Any other block is a resource: its [type](/docs/reference/resources/), then a
+name of your choice. Together they are its address, such as `directory.site`,
+which must be unique in the config. Names use letters, digits, `_` and `-`.
+
+## References
+
+| Expression | Value |
+| --- | --- |
+| `var.<name>` | A variable. |
+| `local.<name>` | A local. |
+| `host.<fact>` | A [fact](/docs/reference/facts/) about the host. |
+| `<type>.<name>.<attribute>` | An attribute of another resource, defaults included. |
+| `<type>.<name>["<key>"].<attribute>` | An attribute of one instance of a resource with `for_each`. |
+| `each.key`, `each.value` | The current element, in a resource with `for_each`. |
+
+A resource is applied after every resource it refers to. References in a cycle
+are an error.
+
+## Numbers
+
+A number given to a string attribute becomes its text, so `port = 443` works. A
+number written differently from how it reads, such as `3.10` (which is 3.1),
+`0644` or `1.0`, is an error, because only the number would be kept. Quote it:
+`version = "3.10"`.
+
+## Paths
+
+Functions that read files, such as `file` and `fileset`, take paths relative to
+the config file that calls them.
+Paths on the host, such as a file's `path`, must be absolute.

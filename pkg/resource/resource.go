@@ -254,6 +254,9 @@ type Type struct {
 	ClaimsPath bool
 	// SpecType is the spec struct; its fields carry hcl and doc tags.
 	SpecType reflect.Type
+	// ObservedType is the struct the type observes the live resource as;
+	// plans compare, and ignore_changes names, its attributes.
+	ObservedType reflect.Type
 
 	decode    func(raw json.RawMessage) (any, error)
 	id        func(spec any) string
@@ -283,6 +286,8 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		Doc:        doc,
 		ClaimsPath: claimsPath,
 		SpecType:   reflect.TypeFor[S](),
+
+		ObservedType: reflect.TypeFor[O](),
 	}
 	t.decode = func(raw json.RawMessage) (any, error) {
 		s := new(S)

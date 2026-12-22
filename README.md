@@ -1,5 +1,11 @@
 # tendctl (`tend`): declarative host configuration in HCL
 
+> [!WARNING]
+> tend is alpha software. The config language, state format and CLI can
+> change in any release, with no migration path: try it on hosts you can
+> rebuild before you rely on it. It is provided as is, with no warranty, no
+> security guarantees and no bug bounty. See [SECURITY.md](SECURITY.md).
+
 Declarative, stateful configuration for Linux hosts. Like Terraform, tend
 keeps state: a resource removed from the config is removed from the host.
 Unlike Terraform, it manages what is inside a host — files, packages,
@@ -71,96 +77,14 @@ directory "data" {
   on the package of each family, as in
   `depends_on = [apt_package.ufw, dnf_package.firewalld]`. A reference from
   an attribute to a disabled resource is an error.
-- Functions: `file` (UTF-8 text), `filebase64` (any bytes, for a file's
-  `content_base64`), `templatefile` (HCL template syntax), `fileset`, `dirset`
-  and `symlinkset` (list a directory of the config), `fileexecutable`, `env`,
-  and a fixed set of string and collection functions, `setsubtract` among
-  them. Paths are relative to the config file's directory. Configs cannot
-  define functions.
-- Resource types: `file`, `file_line`, `file_block`, `file_replace`,
-  `directory`, `symlink`, `download`, `archive`, `apt_repository`,
-  `apt_package`, `debconf`, `dnf_package`, `dnf_repository`,
-  `snap_package`, `flatpak_remote`, `flatpak_package`, `python_venv`,
-  `pip_package`, `pipx_package`, `uv_tool`, `uv_python`, `npm_package`,
-  `pnpm_package`, `gem_package`, `cargo_package`, `go_package`, `group`,
-  `user`, `authorized_key`, `known_host`, `git_config`, `git_repo`,
-  `git_bare_repo`, `exec`, `systemd_service`, `cron_job`, `cron_env`,
-  `supervisor_program`, `hostname`, `hosts_entry`, `timezone`, `locale`,
-  `system_locale`, `sysctl`, `kernel_module`, `mount`, `swap_file`,
-  `firewall`, `firewall_port`, `selinux_boolean`, `selinux_file_context`,
-  `selinux_port`.
-  `tend schema` prints every type and attribute as JSON. A `user` takes the
-  `group` of its name as its primary group: when the config has both, the
-  user must refer to the group (`name = group.app.name`) or list it in
-  `depends_on`, or the plan fails. Removing the user then keeps the group.
-  Language packages (`pipx_package`, `uv_tool`, `uv_python`,
-  `npm_package`, `gem_package`, `cargo_package`) put their commands in
-  `/usr/local/bin`, or a user's `~/.local/bin`, without claiming those
-  paths, whose names a tool may know only once it installs: don't purge
-  those directories (`purge_unmanaged`), or each apply deletes the
-  commands and the next puts them back.
-  A `file` and a `file_line`, `file_block` or `file_replace` on one path
-  fight: each apply undoes the other, and every plan shows the change. So
-  do a `file` or `symlink` and a type that writes the same path:
-  - `timezone`: /etc/localtime and /etc/timezone;
-  - `sysctl`: its drop-in, /etc/sysctl.d/tend-<key>.conf;
-  - `kernel_module`: /etc/modules-load.d/tend-<name>.conf and
-    /etc/modprobe.d/tend-<name>.conf;
-  - `mount` and `swap_file`: /etc/fstab.
+- Functions read files next to the config (`file`, `templatefile`, `fileset`)
+  and work on strings and collections. Configs cannot define functions.
+- Resource types cover files, packages, language packages, users and access,
+  git, services, system settings, the firewall and SELinux.
 
-### Mirroring a directory
-
-`fileset`, `dirset` and `symlinkset` mirror a tree of the config onto one
-resource per path, each with its own diff, drift, adoption and restore:
-
-```hcl
-locals {
-  src  = "files/app"                        # relative to this .hcl file's directory
-  skip = "{**/__pycache__/**,**/.DS_Store}" # left out of the mirror
-}
-
-directory "app" {
-  path            = "/opt/app"
-  purge_unmanaged = true
-  purge_exclude   = ["__pycache__"] # what Python writes on the host
-}
-
-directory "app_tree" {
-  for_each        = setsubtract(dirset(local.src, "**"), dirset(local.src, local.skip))
-  path            = "${directory.app.path}/${each.key}"
-  purge_unmanaged = true
-  purge_exclude   = ["__pycache__"]
-}
-
-file "app" {
-  for_each       = setsubtract(fileset(local.src, "**"), fileset(local.src, local.skip))
-  path           = "${directory.app.path}/${each.key}"
-  content_base64 = filebase64("${local.src}/${each.key}")
-  mode           = fileexecutable("${local.src}/${each.key}") ? "0755" : "0644"
-  depends_on     = [directory.app_tree]
-}
-
-symlink "app" {
-  for_each   = symlinkset(local.src, "**")
-  path       = "${directory.app.path}/${each.key}"
-  target     = each.value
-  depends_on = [directory.app_tree]
-}
-```
-
-- Directories come from `dirset`, empty ones included; files and links
-  depend on them, since tend never creates a missing parent.
-- Links are mirrored as links, their targets as written; none is followed.
-- Of the local modes, only the owner's exec bit is read, the one bit git
-  keeps; modes and owners are set in the blocks.
-- `purge_unmanaged` deletes what the source no longer has and what was added
-  by hand. `setsubtract` leaves paths out of the mirror; `purge_exclude`
-  keeps them on the host. Without it, the `__pycache__` a Python program
-  writes beside its modules is deleted at every apply.
-- `filebase64` keeps bytes exactly: `file` fails on binary content, and
-  strings are normalized to Unicode NFC.
-- Content travels in the plan and sits in state. Mirror config trees you
-  edit; put large or versioned artifacts in an `archive` or a `download`.
+The [documentation](site/docs/src/content/docs), served at `/docs/` on the
+site, has guides and a reference of every resource type, meta-argument, host
+fact, function and command. `tend schema` prints the resource types as JSON.
 
 ## How it works
 
@@ -226,7 +150,10 @@ pkg/config     HCL loader: directories of *.hcl -> graph
 pkg/facts      host facts
 pkg/target     local, SSH and Docker targets; the remote side of a run
 pkg/agent      the host side of a remote run (`tend agent`)
-cmd/tend       the CLI: flags and rendering only
+cmd/tend       the tend binary
+internal/cli   the CLI: flags and rendering only
+internal/docs  generates the documentation's reference pages from the code
+site/          the website: a landing page, and the documentation in site/docs
 e2e/           end-to-end tests on containers and droplets of every distribution
 scripts/       sandbox droplets for testing
 ```
@@ -250,7 +177,7 @@ agent. To manage a host of another architecture, build for it and pass
 ## Testing
 
 ```sh
-go test ./pkg/...                      # unit tests
+go test ./pkg/... ./internal/...       # unit tests
 TEND_E2E=1 go test -timeout 60m ./e2e/ # containers of five distributions (needs Docker)
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
 ```
@@ -281,8 +208,22 @@ scripts/sandbox down tend-dev-1
 
 Lint: `gofmt -l . && go vet ./...`.
 
+## Documentation
+
+```sh
+go generate ./internal/docs            # rewrite the reference pages after changing the code
+cd site/docs && npm ci && npm run dev  # preview at http://localhost:4321/docs/
+```
+
+The unit tests fail when a reference page is out of date, something has no
+description or example, or a config in the documentation does not load.
+
 ## Releases
 
 Push a tag such as `v0.1.0`. CI tests it and publishes static binaries,
 `tend-linux-amd64` and `tend-linux-arm64`, with `SHA256SUMS`, as a GitHub
 release.
+
+## License
+
+MIT: see [LICENSE](LICENSE).

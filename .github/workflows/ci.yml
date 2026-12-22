@@ -22,6 +22,14 @@ jobs:
         # Programs that drive tend from a laptop, like perch, embed these packages.
         run: GOOS=darwin go build ./...
       - name: Unit tests
-        run: go test ./pkg/...
+        run: go test ./pkg/... ./internal/...
       - name: End-to-end tests (containers of every distribution)
         run: TEND_E2E=1 go test -timeout 60m -parallel 5 ./e2e/
+
+  site:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the website
+        # The documentation's build also checks its internal links.
+        run: docker build site

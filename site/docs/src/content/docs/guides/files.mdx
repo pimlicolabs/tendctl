@@ -1,0 +1,102 @@
+---
+title: Managing files
+description: Own a whole file, edit part of one, or mirror a directory of your config.
+---
+
+Pick the resource by how much of the file is yours:
+
+| To manage | Use |
+| --- | --- |
+| The whole file | [`file`](/docs/reference/resources/file/) |
+| One setting in a file a package owns | [`file_line`](/docs/reference/resources/file_line/) |
+| A few lines, between markers | [`file_block`](/docs/reference/resources/file_block/) |
+| Every match of a pattern | [`file_replace`](/docs/reference/resources/file_replace/) |
+| A file from a URL | [`download`](/docs/reference/resources/download/) |
+| Everything in a tar or zip file | [`archive`](/docs/reference/resources/archive/) |
+
+## Edit part of a file
+
+The rest of the file is left alone, so a package or a person can keep changing
+it. Removing the resource puts back what it replaced:
+
+```hcl
+file_line "journal_size" {
+  path   = "/etc/systemd/journald.conf"
+  line   = "SystemMaxUse=500M"
+  regexp = "^#?SystemMaxUse="
+}
+
+file_block "ssh_hardening" {
+  path          = "/etc/ssh/sshd_config"
+  insert_before = "^"
+  content       = <<-EOT
+    PasswordAuthentication no
+    PermitRootLogin prohibit-password
+  EOT
+  validate      = "/usr/sbin/sshd -t -f %s"
+}
+```
+
+Manage each path one way. A `file` and a `file_line` on the same path undo each
+other at every apply. The same goes for a `file` on a path another type writes:
+
+| Type | Writes |
+| --- | --- |
+| [`timezone`](/docs/reference/resources/timezone/) | `/etc/localtime`, `/etc/timezone` |
+| [`sysctl`](/docs/reference/resources/sysctl/) | `/etc/sysctl.d/tend-<key>.conf` |
+| [`kernel_module`](/docs/reference/resources/kernel_module/) | `/etc/modules-load.d/tend-<name>.conf`, `/etc/modprobe.d/tend-<name>.conf` |
+| [`mount`](/docs/reference/resources/mount/), [`swap_file`](/docs/reference/resources/swap_file/) | `/etc/fstab` |
+
+:::caution[Files in users' homes]
+tend runs as root, and the types in the first table follow symbolic links. A user
+could point a path in their home at a system file, and tend would change that
+file. Don't use these types inside the home of a user you wouldn't trust with
+root.
+:::
+
+## Mirror a directory
+
+`dirset`, `fileset` and `symlinkset` list a directory next to your config. With
+`for_each`, they mirror it onto the host, one resource per path:
+
+```hcl
+locals {
+  src = "files/app" # relative to this file's directory
+}
+
+directory "app" {
+  path            = "/opt/app"
+  purge_unmanaged = true
+}
+
+directory "app_tree" {
+  for_each        = dirset(local.src, "**")
+  path            = "${directory.app.path}/${each.key}"
+  purge_unmanaged = true
+}
+
+file "app" {
+  for_each       = fileset(local.src, "**")
+  path           = "${directory.app.path}/${each.key}"
+  content_base64 = filebase64("${local.src}/${each.key}")
+  mode           = fileexecutable("${local.src}/${each.key}") ? "0755" : "0644"
+  depends_on     = [directory.app_tree]
+}
+
+symlink "app" {
+  for_each   = symlinkset(local.src, "**")
+  path       = "${directory.app.path}/${each.key}"
+  target     = each.value
+  depends_on = [directory.app_tree]
+}
+```
+
+Every file has its own diff in the plan. `purge_unmanaged` deletes what you
+removed from the source, and anything added by hand.
+
+- **To leave paths out of the mirror,** subtract them:
+  `setsubtract(fileset(local.src, "**"), fileset(local.src, "**/*.md"))`.
+- **To keep what a program writes there,** such as Python's `__pycache__`, list
+  its name in `purge_exclude` on both directories.
+- **For large files or whole releases,** use an `archive` or a `download`. The
+  content of a `file` travels in the plan and is kept in state.
