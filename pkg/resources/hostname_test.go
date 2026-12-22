@@ -404,6 +404,39 @@ func TestHostnameUpdate(t *testing.T) {
 	}
 }
 
+// One name that ignore_changes keeps stays as it is: the other is written to
+// its file, as hostnamed and NetworkManager would run the host under the
+// static name.
+func TestHostnameUpdateOneName(t *testing.T) {
+	old := etcHostnameMeta
+	etcHostnameMeta = myMeta(t, "0644")
+	t.Cleanup(func() { etcHostnameMeta = old })
+	for _, tc := range []struct {
+		name, kernel, etc string // before
+		kept              string
+		want              hostnameObserved
+	}{
+		{"static kept", "x", "hand\n", "static", hostnameObserved{Name: "web1", Static: "hand"}},
+		{"no static name, kept", "x", "-", "static", hostnameObserved{Name: "web1"}},
+		{"running name kept", "hand", "x\n", "name", hostnameObserved{Name: "hand", Static: "web1"}},
+		{"running name kept, no static name", "hand", "-", "name", hostnameObserved{Name: "hand", Static: "web1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := hostnameAt(t, tc.kernel, tc.etc)
+			sc, hc := fakeHostnamed(t, dir, hostnamed())
+			if err := Hostname.Update(hostnameCtx(), &HostnameSpec{Name: "web1"}, []byte("{}"), map[string]any{tc.kept: "web1"}); err != nil {
+				t.Fatal(err)
+			}
+			if o, err := readHostname(hostnameCtx()); o != tc.want || err != nil {
+				t.Errorf("names %+v, %v; want %+v", o, err, tc.want)
+			}
+			if ran(t, hc) != nil || ran(t, sc) != nil {
+				t.Errorf("ran hostnamectl %q, systemctl %q", ran(t, hc), ran(t, sc))
+			}
+		})
+	}
+}
+
 // A setting: removal leaves both names, and runs nothing.
 func TestHostnameDelete(t *testing.T) {
 	c := hostnameCtx()
