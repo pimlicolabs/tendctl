@@ -24,7 +24,7 @@ import (
 // point.
 type MountSpec struct {
 	Path      string   `hcl:"path" json:"path" doc:"Absolute path of the mount point. A missing one is created, mode 0755, when tend mounts it, and deleted, if empty, when the resource is removed."`
-	Source    string   `hcl:"source" json:"source" doc:"What to mount, as fstab writes it: \"/dev/vdb1\", \"UUID=...\", \"LABEL=...\", \"host:/export\" for NFS, \"//host/share\" for CIFS, a directory for a bind mount, an image file, or \"tmpfs\"."`
+	Source    string   `hcl:"source" json:"source" doc:"What to mount, as fstab writes it: \"/dev/vdb1\", \"UUID=...\", \"LABEL=...\", \"host:/export\" for NFS, \"//host/share\" for CIFS, a directory for a bind mount, an image file, or \"tmpfs\". A network share is written as the kernel lists it (findmnt -no SOURCE), without the symlinks an NFS server follows inside its export."`
 	FSType    string   `hcl:"fstype" json:"fstype" doc:"Filesystem type: \"ext4\", \"xfs\", \"nfs\", \"cifs\", \"tmpfs\", or \"none\" for a bind mount."`
 	Options   []string `hcl:"options,optional" json:"options,omitempty" doc:"Mount options, one per element, as in fstab: [\"noatime\", \"nofail\"]. A change remounts the filesystem; when the kernel refuses the remount, or an option of the filesystem is dropped, which a remount keeps, tend unmounts and mounts it. A change never unmounts tmpfs, which would delete its files: a remount the kernel refuses fails, and a dropped option stays until the next mount, as on a busy filesystem. Adding x-systemd.automount unmounts the filesystem and starts its automount; for tmpfs and a busy filesystem, that waits for the next boot. Dropping x-systemd.automount stops the automount, which unmounts what it mounted, unless that is tmpfs: then it fails. Default [\"defaults\"]."`
 	Passno    int      `hcl:"passno,optional" json:"passno,omitempty" doc:"fsck order at boot: 0 (never, the default), 1 for the root filesystem, 2 for the others."`
@@ -325,6 +325,24 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 		return "", false, err
 	}
 	if top != nil && !matched {
+		if !changed && top.FSType == "nfs4" && strings.HasPrefix(s.FSType, "nfs") {
+			// The automount of this same entry may have mounted it, which no
+			// apply saw. It may also be another share: one mounted by hand, or
+			// by an earlier entry.
+			on, err := automounted(s.Path)
+			if err != nil {
+				return "", false, err
+			}
+			if on {
+				source, err := s.listed(c)
+				if err != nil {
+					return "", false, err
+				}
+				if source == top.Source {
+					return "", false, s.misnamed(top)
+				}
+			}
+		}
 		if _, err := unmount(c, s.Path, top); err != nil {
 			return "", false, err
 		}
@@ -341,7 +359,10 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 		if created, err = makeMountPoint(s.Path); err != nil {
 			return "", unmounted, err
 		}
-		return created, unmounted, mountEntry(c, s.Path, s.Options)
+		if err := mountEntry(c, s.Path, s.Options); err != nil {
+			return created, unmounted, err
+		}
+		return created, unmounted, s.checkListed(c)
 	case changed && top.FSType != "autofs":
 		if s.automount() && systemdBooted() {
 			again, err := switchOnAutomount(c, s, top)
@@ -362,12 +383,8 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 // automount starts at the next boot, as logged (conventions 3.14). It
 // reports whether it unmounted.
 func switchOnAutomount(c *resource.Ctx, s *MountSpec, top *mountInfo) (bool, error) {
-	content, err := os.ReadFile(mountinfoPath)
-	if err != nil {
-		return false, err
-	}
-	if automounted(parseMountinfo(content), kernelPath(s.Path)) {
-		return false, nil // it runs: top is what it mounted
+	if on, err := automounted(s.Path); err != nil || on {
+		return false, err // it runs: top is what it mounted
 	}
 	why := ""
 	if slices.Contains(memoryFilesystems, top.FSType) {
@@ -381,10 +398,71 @@ func switchOnAutomount(c *resource.Ctx, s *MountSpec, top *mountInfo) (bool, err
 	return false, nil
 }
 
-// automounted reports whether an automount's autofs is mounted at point,
+// automounted reports whether an automount's autofs is mounted at path,
 // alone or under what it mounted.
-func automounted(mounts []mountInfo, point string) bool {
-	return slices.ContainsFunc(mounts, func(m mountInfo) bool { return m.Point == point && m.FSType == "autofs" })
+func automounted(path string) (bool, error) {
+	content, err := os.ReadFile(mountinfoPath)
+	if err != nil {
+		return false, err
+	}
+	point := kernelPath(path)
+	return slices.ContainsFunc(parseMountinfo(content), func(m mountInfo) bool {
+		return m.Point == point && m.FSType == "autofs"
+	}), nil
+}
+
+// checkListed fails when the kernel lists the network share that the spec's
+// entry just mounted under another source, and unmounts it: an NFSv4 client
+// follows a symlink in the export, and lists where it leads. Read could not
+// tell such a share from another one, so every apply would mount it again,
+// and its removal would leave it mounted.
+func (s *MountSpec) checkListed(c *resource.Ctx) error {
+	content, err := os.ReadFile(mountinfoPath)
+	if err != nil {
+		return err
+	}
+	top := topMount(parseMountinfo(content), kernelPath(s.Path))
+	if top == nil || !slices.Contains(networkFilesystems, top.FSType) {
+		return nil
+	}
+	if matched, err := s.mounts(*top, hostProbe(c)); err != nil || matched {
+		return err
+	}
+	_, err = unmount(c, s.Path, top)
+	return errors.Join(s.misnamed(top), err)
+}
+
+// listed is the source the kernel lists for the spec's NFS share. To see it,
+// the share is mounted once more, in a mount namespace that ends with the
+// command, so nothing else on the host sees that mount. It is "" when the
+// share cannot be mounted now.
+func (s *MountSpec) listed(c *resource.Ctx) (string, error) {
+	dir, err := os.MkdirTemp("", "tend-mount-")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(dir)
+	ctx, cancel := context.WithTimeout(c, serverTimeout)
+	defer cancel()
+	out, err := (&resource.Ctx{Context: ctx}).Output(resource.Command{Name: "unshare", Args: []string{
+		"--mount", "sh", "-c", `mount -t "$1" -o "$2" --source "$3" --target "$4" && cat /proc/self/mountinfo`, "sh",
+		// One try, in the foreground, whatever the options say. The share may
+		// be mounted already, and SELinux can refuse to mount it again with
+		// what that mount caches.
+		s.FSType, strings.Join(s.Options, ",") + ",fg,retry=0,nosharecache", s.Source, dir}})
+	if err != nil {
+		return "", c.Err()
+	}
+	if top := topMount(parseMountinfo([]byte(out)), kernelPath(dir)); top != nil {
+		return top.Source, nil
+	}
+	return "", nil
+}
+
+// misnamed is the error for a share the spec's entry mounted as top, whose
+// source is not the spec's.
+func (s *MountSpec) misnamed(top *mountInfo) error {
+	return fmt.Errorf("the kernel lists %s, mounted at %s, as %s: write source = %q", s.Source, s.Path, top.Source, top.Source)
 }
 
 // networkFilesystems have a server, as the kernel names their types.

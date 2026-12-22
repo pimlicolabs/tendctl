@@ -694,6 +694,124 @@ mount "nfs" {
 	})
 }
 
+// TestMountNFSSymlinkInExport: an NFSv4 client follows a symlink inside the
+// export, and the kernel lists where it leads. tend cannot tell that share
+// from another, so the apply fails, says what to write, and leaves nothing;
+// with that source it settles.
+func TestMountNFSSymlinkInExport(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-links", "tend-links")
+		h.fixture("mkdir -p /srv/tend-links/real && echo real > /srv/tend-links/real/f && ln -s real /srv/tend-links/rel && ln -s /srv/tend-links/real /srv/tend-links/abs", "true")
+		for _, p := range []string{"/mnt/tend-link", "/mnt/tend-autolink"} {
+			h.fixture("true", `systemctl stop "$(systemd-escape --path --suffix=automount `+p+`)" 2>/dev/null; umount -l `+p+` 2>/dev/null; rmdir `+p+` 2>/dev/null; true`)
+		}
+		before := mountFstabSum(h)
+		cfg := func(dir string) *graph.Graph {
+			return h.graph(`
+mount "media" {
+  path    = "/mnt/tend-link"
+  source  = "127.0.0.1:/srv/tend-links/` + dir + `"
+  fstype  = "nfs"
+  options = ["_netdev"]
+}`)
+		}
+		const want = `write source = "127.0.0.1:/srv/tend-links/real"`
+		for _, link := range []string{"rel", "abs"} {
+			if err := mountApplyErr(h, cfg(link)); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s: apply: %v, want %q", link, err, want)
+			}
+			if got := mountedAt(h, "/mnt/tend-link"); len(got) != 0 || h.exists("/mnt/tend-link") || mountFstabSum(h) != before {
+				t.Fatalf("%s left: %q, %s", link, got, h.sh("cat /etc/fstab"))
+			}
+		}
+		h.apply(cfg("real"))
+		// Changed to the link, the share stays as it was.
+		withLine := mountFstabSum(h)
+		if err := mountApplyErr(h, cfg("rel")); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("changed: apply: %v, want %q", err, want)
+		}
+		if h.sh("cat /mnt/tend-link/f") != "real\n" || mountFstabSum(h) != withLine {
+			t.Fatalf("changed: %q, %s", mountedAt(h, "/mnt/tend-link"), h.sh("cat /etc/fstab"))
+		}
+		if p := h.plan(cfg("real")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan after the failed change: %+v", p)
+		}
+		h.apply(h.graph(""))
+
+		// An automount mounts the share only when it is used: the apply
+		// after that says so, and does not unmount it.
+		auto := h.graph(`
+mount "auto" {
+  path    = "/mnt/tend-autolink"
+  source  = "127.0.0.1:/srv/tend-links/rel"
+  fstype  = "nfs"
+  options = ["_netdev", "x-systemd.automount"]
+}`)
+		h.apply(auto)
+		h.sh("cat /mnt/tend-autolink/f")
+		if err := mountApplyErr(h, auto); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("automount: apply: %v, want %q", err, want)
+		}
+		if got := mountedAt(h, "/mnt/tend-autolink"); len(got) != 2 {
+			t.Fatalf("automount: %q", got)
+		}
+		h.apply(h.graph(""))
+		for _, p := range []string{"/mnt/tend-link", "/mnt/tend-autolink"} {
+			if got := mountedAt(h, p); len(got) != 0 || h.exists(p) {
+				t.Fatalf("left at %s: %q", p, got)
+			}
+		}
+	})
+}
+
+// TestMountNFSOverAutomount: another share over the automount of the entry,
+// which an earlier entry left there or a person mounted, is unmounted, and is
+// not taken for the entry's own under another name.
+func TestMountNFSOverAutomount(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-over-a", "tend-over-a")
+		mountNFSExport(h, "/srv/tend-over-b", "tend-over-b")
+		h.sh("echo b > /srv/tend-over-b/f")
+		h.fixture("true", `systemctl stop "$(systemd-escape --path --suffix=automount /mnt/tend-over)" 2>/dev/null; umount -l /mnt/tend-over 2>/dev/null; rmdir /mnt/tend-over 2>/dev/null; true`)
+		cfg := func(dir string) *graph.Graph {
+			return h.graph(`
+mount "nfs" {
+  path    = "/mnt/tend-over"
+  source  = "127.0.0.1:/srv/tend-over-` + dir + `"
+  fstype  = "nfs"
+  options = ["_netdev", "x-systemd.automount"]
+}`)
+		}
+		settled := func(when string) {
+			t.Helper()
+			if got := mountedAt(h, "/mnt/tend-over"); len(got) != 1 || !strings.HasPrefix(got[0], "autofs|") {
+				t.Fatalf("%s: mounted %q, want the automount alone", when, got)
+			}
+			if f := h.sh("cat /mnt/tend-over/f"); f != "b\n" {
+				t.Fatalf("%s: the automount mounts %q", when, f)
+			}
+			if out := h.sh("ls -d /tmp/tend-mount-* 2>/dev/null; true"); out != "" {
+				t.Fatalf("%s: left %s", when, out)
+			}
+		}
+		// The entry is moved to b by hand while a is still mounted.
+		h.apply(cfg("a"))
+		h.sh("cat /mnt/tend-over/f && sed -i s,/srv/tend-over-a,/srv/tend-over-b, /etc/fstab && systemctl daemon-reload")
+		h.apply(cfg("b"))
+		settled("entry moved by hand")
+		// a is mounted by hand over the automount of b.
+		h.sh("umount /mnt/tend-over && mount -t nfs 127.0.0.1:/srv/tend-over-a /mnt/tend-over")
+		if got := mountedAt(h, "/mnt/tend-over"); len(got) != 2 || !strings.HasSuffix(got[1], "/srv/tend-over-a") {
+			t.Fatalf("by hand: mounted %q", got)
+		}
+		h.apply(cfg("b"))
+		settled("mounted by hand")
+		h.apply(h.graph(""))
+	})
+}
+
 // TestMountFailureRollsBack: a mount that fails leaves nothing behind,
 // not even the fstab line that could stop the next boot (Ansible #59183).
 // Containers cannot mount, so it runs there too.

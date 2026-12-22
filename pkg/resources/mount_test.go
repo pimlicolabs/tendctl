@@ -516,17 +516,29 @@ func TestMountFileBind(t *testing.T) {
 // fakeMount puts mount and umount first on PATH, without anything else:
 // each logs its name and arguments to the returned file, a line per run,
 // and fails while TEND_FAIL names it ("umount": busy) or, for a remount,
-// "remount" (the kernel refuses).
+// "remount" (the kernel refuses). mount --target writes the file
+// $TEND_AFTER_MOUNT, when set, over $TEND_MOUNTINFO, and umount
+// $TEND_AFTER_UMOUNT. unshare, which mounts a share to see how the kernel
+// lists it, lists $TEND_LISTED, and fails without it.
 func fakeMount(t *testing.T) (log string) {
 	t.Helper()
 	dir := t.TempDir()
 	log = filepath.Join(dir, "log")
 	for name, fail := range map[string]string{
 		"mount": `case " $TEND_FAIL $1 $2" in *" remount -o remount"*) echo "mount: cannot remount" >&2; exit 32;; esac
-case " $TEND_FAIL mount $1" in *" mount mount --target"*) echo "mount: wrong fs type" >&2; exit 32;; esac`,
-		"umount": `case " $TEND_FAIL " in *" umount "*) echo "umount: $1: target is busy." >&2; exit 32;; esac`,
+case " $TEND_FAIL mount $1" in *" mount mount --target"*) echo "mount: wrong fs type" >&2; exit 32;; esac
+if [ "$1" = --target ] && [ -n "$TEND_AFTER_MOUNT" ]; then cat "$TEND_AFTER_MOUNT" > "$TEND_MOUNTINFO"; fi`,
+		"umount": `case " $TEND_FAIL " in *" umount "*) echo "umount: $1: target is busy." >&2; exit 32;; esac
+if [ -n "$TEND_AFTER_UMOUNT" ]; then cat "$TEND_AFTER_UMOUNT" > "$TEND_MOUNTINFO"; fi`,
+		"unshare": `[ -n "$TEND_LISTED" ] || exit 32
+for dir; do :; done
+echo "90 2 0:90 / $dir rw - nfs4 $TEND_LISTED rw"`,
 	} {
-		script := "#!/bin/sh\necho \"" + name + " $*\" >> " + log + "\n" + fail + "\n"
+		args := " $*"
+		if name == "unshare" {
+			args = "" // they hold a directory with a random name
+		}
+		script := "#!/bin/sh\necho \"" + name + args + "\" >> " + log + "\n" + fail + "\n"
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -1052,6 +1064,99 @@ func TestMountAutomountSwitchedOn(t *testing.T) {
 		}
 		if b, _ := os.ReadFile(fstab); string(b) != s.line()+"\n" {
 			t.Errorf("%s: fstab %q", k.name, b)
+		}
+	}
+}
+
+// TestMountListedElsewhere: a network share that the kernel lists under
+// another source than the entry's, as NFSv4 does for a symlink in the
+// export, fails the apply, which leaves the host as it was and says what to
+// write. Another share over the entry's automount is unmounted.
+func TestMountListedElsewhere(t *testing.T) {
+	dir := t.TempDir()
+	bootedAt(t, dir)
+	log := fakeMount(t)
+	fakeSystemctl(t, log)
+	fstab := filepath.Join(dir, "fstab")
+	fstabAt(t, fstab)
+	point := filepath.Join(dir, "m")
+	const root = "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n"
+	autofs := "40 2 0:50 / " + point + " rw - autofs systemd-1 rw,fd=5,direct\n"
+	share := "41 40 0:51 / " + point + " rw - nfs4 nas:/export/pool/media rw\n"
+	for name, content := range map[string]string{"unmounted": root, "mounted": root + share, "idle": root + autofs} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mount, unmount, reload := "mount --target "+point, "umount "+point, "systemctl daemon-reload"
+	old := "nas:/export/pool/media " + point + " nfs _netdev 0 0\n"
+	auto := "nas:/export/media " + point + " nfs x-systemd.automount 0 0\n"
+	for _, k := range []struct {
+		name, source, options string
+		fstab, mounted        string
+		listed                string // how the kernel lists the entry's share
+		cmds                  []string
+		fails                 bool
+	}{
+		{"new", "nas:/export/media", "_netdev", "", "", "", []string{reload, mount, unmount, reload}, true},
+		{"the source changed", "nas:/export/media", "_netdev", old, share, "",
+			[]string{reload, unmount, mount, unmount, reload, mount}, true},
+		{"what the automount of the entry mounted", "nas:/export/media", "x-systemd.automount",
+			auto, autofs + share, "nas:/export/pool/media", []string{"unshare", reload}, true},
+		// The automount of an earlier entry, or a person, mounted it.
+		{"another share over the automount", "nas:/export/media", "x-systemd.automount",
+			auto, autofs + share, "nas:/export/media", []string{"unshare", unmount}, false},
+		{"another share, and the server is gone", "nas:/export/media", "x-systemd.automount",
+			auto, autofs + share, "", []string{"unshare", unmount}, false},
+		{"as listed", "nas:/export/pool/media", "_netdev", "", "", "", []string{reload, mount}, false},
+	} {
+		if err := os.WriteFile(fstab, []byte(k.fstab), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(point)
+		if k.fstab != "" {
+			if err := os.Mkdir(point, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mountinfoAt(t, root+k.mounted)
+		t.Setenv("TEND_MOUNTINFO", mountinfoPath)
+		t.Setenv("TEND_AFTER_MOUNT", filepath.Join(dir, "mounted"))
+		after := "unmounted"
+		if k.fstab == auto {
+			after = "idle"
+		}
+		t.Setenv("TEND_AFTER_UMOUNT", filepath.Join(dir, after))
+		t.Setenv("TEND_LISTED", k.listed)
+		c := &resource.Ctx{Context: context.Background()}
+		s := &MountSpec{Path: point, Source: k.source, FSType: "nfs", Options: []string{k.options}}
+		cur, exists, err := (mountImpl{}).Read(c, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			err = (mountImpl{}).Update(c, s, cur, mountData{})
+		} else {
+			_, err = (mountImpl{}).Create(c, s, nil)
+		}
+		want := ""
+		if k.fails {
+			want = "the kernel lists nas:/export/media, mounted at " + point + `, as nas:/export/pool/media: write source = "nas:/export/pool/media"`
+		}
+		if fmt.Sprint(err) != fmt.Sprint(errorOrNil(want)) {
+			t.Errorf("%s: %v, want %q", k.name, err, want)
+		}
+		if got := mountRan(t, log); !reflect.DeepEqual(got, k.cmds) {
+			t.Errorf("%s: ran %q, want %q", k.name, got, k.cmds)
+		}
+		if !k.fails {
+			continue
+		}
+		if b, _ := os.ReadFile(fstab); string(b) != k.fstab {
+			t.Errorf("%s: fstab %q, want %q", k.name, b, k.fstab)
+		}
+		if _, err := os.Stat(point); (err == nil) != (k.fstab != "") {
+			t.Errorf("%s: mount point: %v", k.name, err)
 		}
 	}
 }
