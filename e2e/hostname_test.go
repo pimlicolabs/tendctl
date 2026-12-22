@@ -85,12 +85,13 @@ func hostnameDrift(p *engine.Plan) []string {
 func TestHostnameLifecycle(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		hostsLine(h)
+		keepHostname(h)
 		pretty := hostnameOut(h, "hostnamectl --pretty")
 		h.fixture("hostnamectl set-hostname --pretty 'Tend E2E'", "hostnamectl set-hostname --pretty "+quote(pretty))
 		orig, origStatic := hostNames(h)
 
-		// The names it has: adopted, nothing changes.
-		if got := summary(h.apply(hostnameConfig(h, orig))); got != "hostname.h:create(adopt)" {
+		// The names it has: nothing changes.
+		if got := summary(h.apply(hostnameConfig(h, orig))); got != "hostname.h:create" {
 			t.Fatalf("got %s", got)
 		}
 		if running, static := hostNames(h); running != orig || static != origStatic {
@@ -140,11 +141,14 @@ func TestHostnameLifecycle(t *testing.T) {
 			t.Fatalf("a comment and a trailing dot: %+v", p)
 		}
 
-		// Removed: the names it had come back; the pretty name was never
-		// touched.
-		h.apply(h.graph(""))
-		if running, static := hostNames(h); running != orig || static != origStatic {
-			t.Fatalf("not restored: %q, %q; want %q, %q", running, static, orig, origStatic)
+		// Removed: the name stays, and nothing has to be decided. The pretty
+		// name was never touched.
+		_, static := hostNames(h)
+		if got := summary(h.apply(h.graph(""))); got != "hostname.h:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if r, st := hostNames(h); r != "tend-e2e-one" || st != static {
+			t.Fatalf("the removal changed the names: %q, %q", r, st)
 		}
 		if got := hostnameOut(h, "hostnamectl --pretty"); got != "Tend E2E" {
 			t.Fatalf("pretty name %q", got)
@@ -152,38 +156,27 @@ func TestHostnameLifecycle(t *testing.T) {
 	})
 }
 
-// Ansible's case of a missing /etc/hostname: removal removes it again and
-// puts back the running name.
-func TestHostnameAdoptedWithoutStaticName(t *testing.T) {
+// Ansible's case of a missing /etc/hostname.
+func TestHostnameWithoutStaticName(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		hostsLine(h)
-		_, static := hostNames(h)
-		h.fixture("hostnamectl set-hostname --static ''", "hostnamectl set-hostname --static "+quote(static))
+		keepHostname(h)
+		h.sh("hostnamectl set-hostname --static ''")
 		if h.exists("/etc/hostname") {
 			t.Fatal("hostnamed left /etc/hostname")
 		}
-		before, _ := hostNames(h)
-
-		if got := summary(h.apply(hostnameConfig(h, "tend-e2e-one"))); got != "hostname.h:create(adopt)" {
+		if got := summary(h.apply(hostnameConfig(h, "tend-e2e-one"))); got != "hostname.h:create" {
 			t.Fatalf("got %s", got)
 		}
 		wantHostname(h, "tend-e2e-one")
-
-		h.apply(h.graph(""))
-		if h.exists("/etc/hostname") {
-			t.Fatalf("/etc/hostname is back: %q", hostnameOut(h, "cat /etc/hostname"))
-		}
-		if running, _ := hostNames(h); running != before {
-			t.Fatalf("running name %q, want %q", running, before)
-		}
 	})
 }
 
 func TestHostnameSurvivesReboot(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		hostsLine(h)
-		orig, origStatic := hostNames(h)
-		if got := summary(h.apply(hostnameConfig(h, "tend-e2e-one"))); got != "hostname.h:create(adopt)" {
+		keepHostname(h)
+		if got := summary(h.apply(hostnameConfig(h, "tend-e2e-one"))); got != "hostname.h:create" {
 			t.Fatalf("got %s", got)
 		}
 
@@ -198,12 +191,6 @@ func TestHostnameSurvivesReboot(t *testing.T) {
 		// What the Doc's advice for Debian rests on.
 		t.Logf("cloud-init: %s", hostnameOut(h, "grep -rhsE '^ *(preserve_hostname|manage_etc_hosts):' /etc/cloud/cloud.cfg /etc/cloud/cloud.cfg.d /var/lib/cloud/instance/vendor-data.txt | sort -u || true"))
 		t.Logf("systemd-resolved: %s", hostnameOut(h, "systemctl is-active systemd-resolved || true"))
-
-		// The undo data outlived the reboot.
-		h.apply(h.graph(""))
-		if running, static := hostNames(h); running != orig || static != origStatic {
-			t.Fatalf("not restored: %q, %q; want %q, %q", running, static, orig, origStatic)
-		}
 	})
 }
 
@@ -221,52 +208,24 @@ func TestHostnameFailedCreateLeavesNothing(t *testing.T) {
 				"rm -f "+units+" && systemctl daemon-reload")
 			want = regexp.MustCompile(`^hostname\.h: hostnamectl: exit status 1\n`)
 		}
-		failedCreateLeavesNothing(h, want)
-	})
-}
-
-// systemd 239's hostnamed sets the running name before it writes
-// /etc/hostname: when the file cannot be written, the failed create puts
-// the running name back.
-func TestHostnameFailedCreateOnAnImmutableFile(t *testing.T) {
-	onHosts(t, droplets, func(t *testing.T, h *host) {
-		if h.root("command -v chattr").Run() != nil {
-			t.Skip("no chattr")
+		running, static := hostNames(h)
+		g := hostnameConfig(h, "tend-e2e-one")
+		_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+		if err == nil || !want.MatchString(err.Error()) {
+			t.Fatalf("err = %v, want %s", err, want)
 		}
-		hostsLine(h)
-		h.fixture("chattr +i /etc/hostname", "chattr -i /etc/hostname")
-		failedCreateLeavesNothing(h, regexp.MustCompile(`^hostname\.h: hostnamectl: exit status 1\n`))
+		t.Logf("failed as it should: %v", err)
+		if r, s := hostNames(h); r != running || s != static {
+			t.Fatalf("changed: %q, %q; was %q, %q", r, s, running, static)
+		}
+		if got := summary(h.plan(g)); got != "hostname.h:create" {
+			t.Fatalf("after the failure: %s", got)
+		}
 	})
 }
 
-// failedCreateLeavesNothing applies a hostname that fails with an error
-// that want matches, and checks that both names and /etc/hostname stay as
-// they were, and that the next plan still adopts them.
-func failedCreateLeavesNothing(h *host, want *regexp.Regexp) {
-	h.t.Helper()
-	running, static := hostNames(h)
-	sum := hostnameOut(h, "sha256sum /etc/hostname")
-
-	g := hostnameConfig(h, "tend-e2e-one")
-	p := h.plan(g)
-	if got := summary(p); got != "hostname.h:create(adopt)" {
-		h.t.Fatalf("got %s", got)
-	}
-	_, err := h.target.Apply(context.Background(), g, p, nil)
-	if err == nil || !want.MatchString(err.Error()) {
-		h.t.Fatalf("err = %v, want %s", err, want)
-	}
-	h.t.Logf("failed as it should: %v", err)
-	if r, s := hostNames(h); r != running || s != static || hostnameOut(h, "sha256sum /etc/hostname") != sum {
-		h.t.Fatalf("changed: %q, %q; was %q, %q", r, s, running, static)
-	}
-	if got := summary(h.plan(g)); got != "hostname.h:create(adopt)" {
-		h.t.Fatalf("after the failure: %s", got)
-	}
-}
-
-// A host's own name, adopted: nothing runs, also where systemd does not.
-func TestHostnameAdoptedAsIs(t *testing.T) {
+// A host's own name: nothing runs, also where systemd does not.
+func TestHostnameOwnName(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		running, static := hostNames(h)
 		if strings.Trim(running, "0123456789") == "" {
@@ -276,7 +235,7 @@ func TestHostnameAdoptedAsIs(t *testing.T) {
 hostname "h" {
   name = host.hostname
 }`)
-		if got := summary(h.apply(g)); got != "hostname.h:create(adopt)" {
+		if got := summary(h.apply(g)); got != "hostname.h:create" {
 			t.Fatalf("got %s", got)
 		}
 		h.apply(h.graph(""))
@@ -393,8 +352,7 @@ func TestHostnameReadsTheFileAsSystemd(t *testing.T) {
 
 // /etc/hostname holds the name in a form systemd cleans up, and the host
 // runs another name: hostnamed keeps the file, which it reads as the name,
-// and sets the running name. The apply converges, and removal leaves the
-// name systemd read.
+// and sets the running name. The apply converges.
 func TestHostnameFileSystemdCleansUp(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		hostsLine(h)
@@ -409,7 +367,7 @@ func TestHostnameFileSystemdCleansUp(t *testing.T) {
 			// one: "tend-e2e-one-" on 239.
 			p := h.plan(g)
 			old, changes := staticDiff(p)
-			if summary(p) != "hostname.h:create(adopt)" || changes != (booted != "tend-e2e-one") || changes && old != booted {
+			if summary(p) != "hostname.h:create" || changes != (booted != "tend-e2e-one") || changes && old != booted {
 				t.Fatalf("%q, which hostnamed reads as %q: plan %s %+v", content, booted, summary(p), p.Changes)
 			}
 			h.apply(g)
@@ -420,28 +378,6 @@ func TestHostnameFileSystemdCleansUp(t *testing.T) {
 				t.Fatalf("%q: hostnamed's static name %q", content, got)
 			}
 			h.apply(h.graph(""))
-			if got := hostnameOut(h, "hostnamectl --static"); got != booted {
-				t.Fatalf("%q, removed: hostnamed's static name %q, want %q", content, got, booted)
-			}
-		}
-	})
-}
-
-// Adopted from such a file: removal puts back the name systemd read, which
-// hostnamectl takes.
-func TestHostnameRestoresTheNameSystemdRead(t *testing.T) {
-	onHosts(t, droplets, func(t *testing.T, h *host) {
-		hostsLine(h)
-		keepHostname(h)
-		handHostname(h, systemdVersion(h), "tend-e2e-one..", "tend-e2e-one")
-		if got := summary(h.apply(hostnameConfig(h, "tend-e2e-hand"))); got != "hostname.h:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		wantHostname(h, "tend-e2e-hand")
-		h.apply(h.graph(""))
-		wantHostname(h, "tend-e2e-one")
-		if got := hostnameOut(h, "hostnamectl --static"); got != "tend-e2e-one" {
-			t.Fatalf("hostnamed's static name %q", got)
 		}
 	})
 }
@@ -452,7 +388,7 @@ func TestHostnameRestoresTheNameSystemdRead(t *testing.T) {
 func TestHostnameRenamesInARow(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		hostsLine(h)
-		orig, origStatic := hostNames(h)
+		keepHostname(h)
 		for i := range 8 {
 			name := []string{"tend-e2e-one", "tend-e2e-hand"}[i%2]
 			g := hostnameConfig(h, name)
@@ -462,10 +398,6 @@ func TestHostnameRenamesInARow(t *testing.T) {
 			}
 		}
 		wantHostname(h, "tend-e2e-hand")
-		h.apply(h.graph(""))
-		if running, static := hostNames(h); running != orig || static != origStatic {
-			t.Fatalf("not restored: %q, %q; want %q, %q", running, static, orig, origStatic)
-		}
 	})
 }
 
@@ -505,67 +437,32 @@ func TestHostnameLineEnds(t *testing.T) {
 	})
 }
 
-// A failed update leaves the names as they were: systemd 239's hostnamed
-// sets the running name before it writes /etc/hostname, so tend puts it
-// back. The next plan then shows no drift: tend's own change did not stay.
-func TestHostnameFailedUpdateOnAnImmutableFile(t *testing.T) {
+// An /etc/hostname that cannot be written fails the apply, and the next one,
+// once it can, converges: systemd 239's hostnamed has set the running name
+// by then, and remembers both.
+func TestHostnameImmutableFile(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		if h.root("command -v chattr").Run() != nil {
 			t.Skip("no chattr")
 		}
 		hostsLine(h)
+		keepHostname(h)
 		h.apply(hostnameConfig(h, "tend-e2e-one"))
 		h.fixture("chattr +i /etc/hostname", "chattr -i /etc/hostname")
-		// Writable again before the test's resources are removed.
-		defer h.root("chattr -i /etc/hostname").Run()
 
 		g := hostnameConfig(h, "tend-e2e-hand")
-		p := h.plan(g)
-		if got := summary(p); got != "hostname.h:update" {
-			t.Fatalf("got %s", got)
-		}
-		_, err := h.target.Apply(context.Background(), g, p, nil)
+		_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
 		if err == nil || !regexp.MustCompile(`^hostname\.h: hostnamectl: exit status 1\n`).MatchString(err.Error()) {
 			t.Fatalf("err = %v", err)
 		}
 		t.Logf("failed as it should: %v", err)
-		wantHostname(h, "tend-e2e-one")
-		again := h.plan(g)
-		if got := summary(again); got != "hostname.h:update" || again.HasDrift() {
-			t.Fatalf("after the failure: %s, drift on %q", got, hostnameDrift(again))
+		if _, static := hostNames(h); static != "tend-e2e-one" {
+			t.Fatalf("/etc/hostname %q", static)
 		}
-	})
-}
-
-// Removal asks hostnamed for the running name it gives the host, not the
-// one tend adopted: with a static name, hostnamed runs that one (239: unless
-// it is a name for localhost), and 249 and later refuse a request for a
-// running name such as "tend_e2e_hand", set by hand before tend adopted the
-// host, even though they would not use it.
-func TestHostnameRestoresTheNameHostnamedRuns(t *testing.T) {
-	onHosts(t, droplets, func(t *testing.T, h *host) {
-		hostsLine(h)
-		keepHostname(h)
-		v := systemdVersion(h)
-		_, static := hostNames(h)
-		// 239 runs the transient name over a static name for localhost;
-		// 248 and later run the static name whatever it is.
-		overLocalhost := "localhost.localdomain"
-		if v < 248 {
-			overLocalhost = "tend-e2e-hand"
+		h.sh("chattr -i /etc/hostname")
+		if got := summary(h.apply(g)); got != "hostname.h:update" {
+			t.Fatalf("got %s", got)
 		}
-		for _, tc := range []struct{ static, running, want string }{
-			{static, "tend_e2e_hand", static},
-			{"localhost.localdomain", "tend-e2e-hand", overLocalhost},
-		} {
-			handHostname(h, v, tc.static, tc.running)
-			if got := summary(h.apply(hostnameConfig(h, "tend-e2e-one"))); got != "hostname.h:create(adopt)" {
-				t.Fatalf("%q, %q: got %s", tc.static, tc.running, got)
-			}
-			h.apply(h.graph(""))
-			if running, s := hostNames(h); running != tc.want || s != tc.static {
-				t.Errorf("adopted %q, %q: removal left %q, %q; want %q, %q", tc.static, tc.running, running, s, tc.want, tc.static)
-			}
-		}
+		wantHostname(h, "tend-e2e-hand")
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func TestLocaleNormalize(t *testing.T) {
@@ -173,47 +174,36 @@ func TestEnableLine(t *testing.T) {
 		name, content, id string
 		supported         func() (genEntry, error)
 		want              string
-		d                 localeData
 	}{
 		{"commented", "# de_CH ISO-8859-1\n# de_CH.UTF-8 UTF-8\n# eo UTF-8\n", "de_CH.utf8", none,
-			"# de_CH ISO-8859-1\nde_CH.UTF-8 UTF-8\n# eo UTF-8\n", localeData{Line: "# de_CH.UTF-8 UTF-8"}},
+			"# de_CH ISO-8859-1\nde_CH.UTF-8 UTF-8\n# eo UTF-8\n"},
 		{"no space after #", "#de_CH.UTF-8 UTF-8\n", "de_CH.utf8", none,
-			"de_CH.UTF-8 UTF-8\n", localeData{Line: "#de_CH.UTF-8 UTF-8"}},
+			"de_CH.UTF-8 UTF-8\n"},
 		{"blanks after #", "#  de_CH.UTF-8   UTF-8\r\n", "de_CH.utf8", none,
-			"de_CH.UTF-8 UTF-8\r\n", localeData{Line: "#  de_CH.UTF-8   UTF-8"}},
+			"de_CH.UTF-8 UTF-8\r\n"},
 		{"the first of two", "# eo UTF-8\n# eo UTF-8\n", "eo", none,
-			"eo UTF-8\n# eo UTF-8\n", localeData{Line: "# eo UTF-8"}},
+			"eo UTF-8\n# eo UTF-8\n"},
 		{"another spelling", "# de_CH.utf8 UTF-8\n", "de_CH.utf8", none,
-			"de_CH.utf8 UTF-8\n", localeData{Line: "# de_CH.utf8 UTF-8"}},
+			"de_CH.utf8 UTF-8\n"},
 		{"traditional codeset", "# pt_BR ISO-8859-1\n# pt_BR.UTF-8 UTF-8\n", "pt_BR", none,
-			"pt_BR ISO-8859-1\n# pt_BR.UTF-8 UTF-8\n", localeData{Line: "# pt_BR ISO-8859-1"}},
+			"pt_BR ISO-8859-1\n# pt_BR.UTF-8 UTF-8\n"},
 		{"missing: appended", "# de_CH.UTF-8 UTF-8\n", "en_US@iso", supported("en_US@iso", "UTF-8"),
-			"# de_CH.UTF-8 UTF-8\nen_US@iso UTF-8\n", localeData{Unlisted: true}},
+			"# de_CH.UTF-8 UTF-8\nen_US@iso UTF-8\n"},
 		{"missing, no final newline", "# de_CH.UTF-8 UTF-8", "eo", supported("eo", "UTF-8"),
-			"# de_CH.UTF-8 UTF-8\neo UTF-8\n", localeData{Unlisted: true}},
+			"# de_CH.UTF-8 UTF-8\neo UTF-8\n"},
 		{"missing, empty file", "", "eo", supported("eo", "UTF-8"),
-			"eo UTF-8\n", localeData{Unlisted: true}},
+			"eo UTF-8\n"},
 		{"already enabled", "# eo UTF-8\n  eo UTF-8\n", "eo", none,
-			"# eo UTF-8\n  eo UTF-8\n", localeData{Enabled: true}},
+			"# eo UTF-8\n  eo UTF-8\n"},
 	} {
-		got, d, err := enableLocale([]byte(c.content), c.id, c.supported)
-		if err != nil || string(got) != c.want || d != c.d {
-			t.Errorf("%s: %q %+v %v\nwant %q %+v", c.name, got, d, err, c.want, c.d)
-			continue
-		}
-		// Disabling puts the bytes back, but for the newline added before
-		// an appended line.
-		back := c.content
-		if c.name == "missing, no final newline" {
-			back += "\n"
-		}
-		if got := disableLocale(got, c.id, d); string(got) != back {
-			t.Errorf("%s: disabled %q, want %q", c.name, got, back)
+		got, err := enableLocale([]byte(c.content), c.id, c.supported)
+		if err != nil || string(got) != c.want {
+			t.Errorf("%s: %q %v\nwant %q", c.name, got, err, c.want)
 		}
 	}
 
 	// A locale in no list fails with the lookup's error.
-	if _, _, err := enableLocale([]byte("# eo UTF-8\n"), "xx_YY.utf8", func() (genEntry, error) {
+	if _, err := enableLocale([]byte("# eo UTF-8\n"), "xx_YY.utf8", func() (genEntry, error) {
 		return genEntry{}, os.ErrNotExist
 	}); err != os.ErrNotExist {
 		t.Errorf("err %v", err)
@@ -226,9 +216,9 @@ func TestEnableLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"pt_BR", "eo", "ar_BH.utf8", "tr_CY.utf8", "de_CH.utf8", "fr_FR.utf8", "sr_RS@latin", "en_IN"} {
-		got, d, err := enableLocale(real, id, none)
-		if err != nil || d.Line == "" || d.Unlisted || d.Enabled {
-			t.Fatalf("%s: %+v %v", id, d, err)
+		got, err := enableLocale(real, id, none)
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
 		}
 		if _, ok := genLine(got, id, true); !ok {
 			t.Errorf("%s: not enabled", id)
@@ -236,35 +226,21 @@ func TestEnableLine(t *testing.T) {
 		if n := len(parseLocaleGen(got)); n != len(parseLocaleGen(real)) {
 			t.Errorf("%s: %d entries", id, n)
 		}
-		if back := disableLocale(got, id, d); string(back) != string(real) {
-			t.Errorf("%s: not restored", id)
-		}
-		// Without undo data, as after tend own, disabling comments tend's
-		// line out as the package wrote it.
-		if back := disableLocale(got, id, localeData{}); string(back) != string(real) {
+		if back := disableLocale(got, id); string(back) != string(real) {
 			t.Errorf("%s: not disabled as the package's line", id)
 		}
 	}
 }
 
 func TestDisableLine(t *testing.T) {
-	for _, c := range []struct {
-		name, content, id string
-		d                 localeData
-		want              string
-	}{
-		{"adopted enabled", "eo UTF-8\n", "eo", localeData{Enabled: true, Generated: true}, "eo UTF-8\n"},
-		{"commented by hand since", "# eo UTF-8\n", "eo", localeData{Line: "# eo UTF-8"}, "# eo UTF-8\n"},
-		{"appended, others edited since", "a\neo UTF-8\nb\n", "eo", localeData{Unlisted: true}, "a\nb\n"},
-		{"nothing recorded (tend own): commented out", "a\neo UTF-8\nb\n", "eo", localeData{}, "a\n# eo UTF-8\nb\n"},
-		{"nothing recorded, only the first", "  eo  UTF-8\r\neo UTF-8\n", "eo", localeData{}, "#   eo  UTF-8\r\neo UTF-8\n"},
-		{"nothing recorded, generated before", "eo UTF-8\n", "eo", localeData{Generated: true}, "# eo UTF-8\n"},
-		{"nothing recorded, disabled already", "# eo UTF-8\n", "eo", localeData{}, "# eo UTF-8\n"},
-		{"the first enabled one", "#eo UTF-8\neo UTF-8\neo UTF-8\n", "eo", localeData{Line: "##eo UTF-8"}, "#eo UTF-8\n##eo UTF-8\neo UTF-8\n"},
-		{"another spelling", "de_CH.utf8 UTF-8\n", "de_CH.utf8", localeData{Line: "# de_CH.UTF-8 UTF-8"}, "# de_CH.UTF-8 UTF-8\n"},
-		{"CRLF kept", "eo UTF-8\r\n", "eo", localeData{Line: "# eo UTF-8"}, "# eo UTF-8\r\n"},
+	for _, c := range []struct{ name, content, id, want string }{
+		{"enabled", "a\neo UTF-8\nb\n", "eo", "a\n# eo UTF-8\nb\n"},
+		{"every line that enables it", "  eo  UTF-8\r\n#eo UTF-8\neo UTF-8", "eo", "#   eo  UTF-8\r\n#eo UTF-8\n# eo UTF-8"},
+		{"another spelling", "de_CH.utf8 UTF-8\nde_CH.UTF-8 UTF-8\n", "de_CH.utf8", "# de_CH.utf8 UTF-8\n# de_CH.UTF-8 UTF-8\n"},
+		{"another codeset stays", "de_CH ISO-8859-1\n", "de_CH.utf8", "de_CH ISO-8859-1\n"},
+		{"disabled already", "# eo UTF-8\n", "eo", "# eo UTF-8\n"},
 	} {
-		if got := disableLocale([]byte(c.content), c.id, c.d); string(got) != c.want {
+		if got := disableLocale([]byte(c.content), c.id); string(got) != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
@@ -290,8 +266,8 @@ func TestArchiveNames(t *testing.T) {
 }
 
 // The alias of a name without a codeset comes from the compiled locale's
-// charmap, so removal needs neither its line nor undo data, which tend own
-// clears. A locale locale -a does not list has nothing to delete.
+// charmap, so removal needs no line of it. A locale locale -a does not list
+// has nothing to delete.
 func TestLocaleArchiveNames(t *testing.T) {
 	bin := t.TempDir()
 	onPath(t, bin)
@@ -392,26 +368,6 @@ func TestSetLangLine(t *testing.T) {
 	if got := setLangLine(nil, "LANG=C"); string(got) != "LANG=C\n" {
 		t.Errorf("nil: %q", got)
 	}
-	// Restoring a recorded line gives the bytes back.
-	orig := "LC_TIME=C\n" + `LANG="C.UTF-8"` + "\n"
-	set := setLangLine([]byte(orig), "LANG=de_CH.UTF-8")
-	if got := setLangLine(set, langLine([]byte(orig))); string(got) != orig {
-		t.Errorf("restored %q", got)
-	}
-}
-
-func TestDropLangLines(t *testing.T) {
-	for content, want := range map[string]string{
-		"LANG=a\n":                      "",
-		"LANG=a\nLC_TIME=C\n  LANG=b\n": "LC_TIME=C\n",
-		"# LANG=a\nLANGUAGE=de\n":       "# LANG=a\nLANGUAGE=de\n",
-		"X=1\nLANG=a":                   "X=1\n",
-		"":                              "",
-	} {
-		if got := dropLangLines([]byte(content)); string(got) != want {
-			t.Errorf("dropLangLines(%q) = %q, want %q", content, got, want)
-		}
-	}
 }
 
 func TestLangFile(t *testing.T) {
@@ -426,7 +382,7 @@ func TestLangFile(t *testing.T) {
 	}
 }
 
-// Telling systemd about LANG stops a running systemd-localed, so the next
+// Writing LANG tells PID 1 and stops a running systemd-localed, so the next
 // query starts it with the new value, and never restarts it: restarts count
 // against systemd's start limit, and try-restart fails on a masked unit
 // before systemd 255. Without systemd, nothing is run.
@@ -448,61 +404,74 @@ func TestSystemLocaleStopsLocaled(t *testing.T) {
 		os.Remove(args)
 		return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
 	}
+	c := &resource.Ctx{Context: context.Background()}
 	path := filepath.Join(t.TempDir(), "locale.conf")
-	write := func(content string) {
+	if err := os.WriteFile(path, []byte("LC_TIME=C\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	write := func(lang string) {
 		t.Helper()
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		if err := writeLang(c, path, lang); err != nil {
 			t.Fatal(err)
 		}
+		if b, _ := os.ReadFile(path); string(b) != "LC_TIME=C\nLANG="+lang+"\n" {
+			t.Fatalf("file %q", b)
+		}
 	}
-	c := &resource.Ctx{Context: context.Background()}
 	isActive := "is-active --quiet systemd-localed.service"
 	stop := "stop systemd-localed.service"
 
 	booted := t.TempDir()
-	for _, tc := range []struct {
-		name    string
-		running bool
-		run     func() error
-		want    []string
-	}{
-		{"running", true, func() error { write("LANG=C.UTF-8\n"); return announceLang(c, path, "C.UTF-8") },
-			[]string{"set-environment LANG=C.UTF-8", isActive, stop}},
-		{"not running", false, func() error { write("LANG=C.UTF-8\n"); return announceLang(c, path, "C.UTF-8") },
-			[]string{"set-environment LANG=C.UTF-8", isActive}},
-		{"restored", true, func() error { return restoreLang(c, path, systemLocaleData{Line: `LANG="C.utf8"`}) },
-			[]string{"set-environment LANG=C.utf8", isActive, stop}},
-		{"restored unset", true, func() error { return restoreLang(c, path, systemLocaleData{}) },
-			[]string{"unset-environment LANG", isActive, stop}},
-		{"restored unset, not running", false, func() error { write("LANG=C\n"); return restoreLang(c, path, systemLocaleData{}) },
-			[]string{"unset-environment LANG", isActive}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			bootedAt(t, booted)
-			os.Remove(active)
-			if tc.running {
-				if err := os.WriteFile(active, nil, 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := tc.run(); err != nil {
-				t.Fatal(err)
-			}
-			if got := runs(); !slices.Equal(got, tc.want) {
-				t.Fatalf("systemctl %q, want %q", got, tc.want)
-			}
-		})
+	bootedAt(t, booted)
+	write("C.UTF-8")
+	if got, want := runs(), []string{"set-environment LANG=C.UTF-8", isActive}; !slices.Equal(got, want) {
+		t.Fatalf("localed not running: systemctl %q, want %q", got, want)
+	}
+	if err := os.WriteFile(active, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	write("C")
+	if got, want := runs(), []string{"set-environment LANG=C", isActive, stop}; !slices.Equal(got, want) {
+		t.Fatalf("localed running: systemctl %q, want %q", got, want)
 	}
 
 	bootedAt(t, filepath.Join(booted, "missing"))
-	write("LANG=C.UTF-8\n")
-	if err := announceLang(c, path, "C.UTF-8"); err != nil {
-		t.Fatal(err)
-	}
-	if err := restoreLang(c, path, systemLocaleData{}); err != nil {
-		t.Fatal(err)
-	}
+	write("POSIX")
 	if got := runs(); got != nil {
 		t.Fatalf("without systemd: systemctl %q", got)
+	}
+}
+
+// PID 1 is told before the file is written: when that fails, the file still
+// differs, so the next apply tries again.
+func TestSystemLocalePID1Fails(t *testing.T) {
+	bin := t.TempDir()
+	onPath(t, bin)
+	fakeTool(t, bin, "systemctl", "exit 1\n")
+	bootedAt(t, bin)
+	path := filepath.Join(t.TempDir(), "locale.conf")
+	if err := writeLang(&resource.Ctx{Context: context.Background()}, path, "C"); err == nil {
+		t.Fatal("no error")
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("the file was written: %v", err)
+	}
+}
+
+// A setting: removal leaves LANG.
+func TestSystemLocaleDelete(t *testing.T) {
+	bin := t.TempDir()
+	onPath(t, bin)
+	args := fakeTool(t, bin, "systemctl", "")
+	bootedAt(t, bin)
+	c := &resource.Ctx{Context: context.Background()}
+	if !SystemLocale.IsSetting(c, &SystemLocaleSpec{Lang: "C"}) {
+		t.Error("not a setting")
+	}
+	if err := SystemLocale.Delete(c, &state.Record{Spec: []byte(`{"lang":"C"}`), Data: []byte("{}")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(args); !os.IsNotExist(err) {
+		t.Errorf("systemctl ran: %q", readLines(t, args))
 	}
 }

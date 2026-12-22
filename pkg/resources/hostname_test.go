@@ -1,7 +1,6 @@
 package resources
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -255,53 +254,16 @@ func hostnameCtx() *resource.Ctx { return &resource.Ctx{Context: context.Backgro
 // returns the files their arguments are logged to.
 func fakeHostnamed(t *testing.T, dir, body string) (systemctlArgs, hostnamectlArgs string) {
 	t.Helper()
-	return fakeHostnamedOf(t, dir, 257, body)
-}
-
-// fakeHostnamedOf is fakeHostnamed with a systemctl of systemd version v.
-func fakeHostnamedOf(t *testing.T, dir string, v int, body string) (systemctlArgs, hostnamectlArgs string) {
-	t.Helper()
 	onPath(t, dir)
 	bootedAt(t, dir)
-	return fakeTool(t, dir, "systemctl", systemctlOf(v)), fakeTool(t, dir, "hostnamectl", body)
+	return fakeTool(t, dir, "systemctl", systemctlOf(257)), fakeTool(t, dir, "hostnamectl", body)
 }
 
-// hostnamed is hostnamedOf(257).
-func hostnamed() string { return hostnamedOf(257) }
-
-// hostnamedOf is a hostnamectl that does what hostnamed of systemd version
-// v does: --static sets /etc/hostname (removes it when empty) and the
-// running name. --transient sets the running name: the static one when
-// there is one, except that before 248 a static name for localhost gives
-// way. From 240 on it refuses a name with "_", though it would not use it.
-// From 258 on the running name has each "?" of a template filled in, with
-// "a" here.
-func hostnamedOf(v int) string {
+// hostnamed is a hostnamectl that sets both names to its last argument.
+func hostnamed() string {
 	return `for name; do :; done
-fill() { if [ ` + fmt.Sprint(v) + ` -ge 258 ]; then tr '?' a; else cat; fi; }
-case "$2" in
---static)
-	if [ -n "$name" ]; then
-		printf '%s\n' "$name" > ` + etcHostname + `
-		printf '%s\n' "$name" | fill > ` + kernelHostname + `
-	else
-		rm -f ` + etcHostname + `
-	fi ;;
---transient)
-	case "$name" in *_*)
-		if [ ` + fmt.Sprint(v) + ` -ge 240 ]; then
-			echo "Could not set transient hostname: Invalid hostname '$name'" >&2
-			exit 1
-		fi ;;
-	esac
-	running=$(head -n 1 ` + etcHostname + ` 2>/dev/null)
-	case "$running" in
-	"") running=$name ;;
-	localhost | localhost.localdomain | *.localhost | *.localhost.localdomain)
-		[ ` + fmt.Sprint(v) + ` -lt 248 ] && running=$name ;;
-	esac
-	printf '%s\n' "$running" | fill > ` + kernelHostname + ` ;;
-esac
+printf '%s\n' "$name" > ` + etcHostname + `
+printf '%s\n' "$name" > ` + kernelHostname + `
 `
 }
 
@@ -324,12 +286,12 @@ func ran(t *testing.T, argsLog string) []string {
 func TestHostnameCreate(t *testing.T) {
 	c := hostnameCtx()
 
-	t.Run("the names it has: adopted, nothing runs", func(t *testing.T) {
+	t.Run("the names it has: nothing runs", func(t *testing.T) {
 		dir := hostnameAt(t, "web1", "web1\n")
 		sc, hc := fakeHostnamed(t, dir, "exit 1\n")
-		d, own, err := Hostname.Create(c, &HostnameSpec{Name: "web1"})
-		if err != nil || !own || string(d) != `{"name":"web1","static":"web1"}` {
-			t.Fatalf("%v, %v, %v", d, own, err)
+		d, _, err := Hostname.Create(c, &HostnameSpec{Name: "web1"})
+		if err != nil || string(d) != "{}" {
+			t.Fatalf("%s, %v", d, err)
 		}
 		if ran(t, sc) != nil || ran(t, hc) != nil {
 			t.Fatalf("ran systemctl %q, hostnamectl %q", ran(t, sc), ran(t, hc))
@@ -338,12 +300,11 @@ func TestHostnameCreate(t *testing.T) {
 
 	// hostnamed is not restarted: restarts before every change hit its
 	// start limit when names change in a row.
-	t.Run("other names: adopted, both set, hostnamed not restarted", func(t *testing.T) {
+	t.Run("other names: both set, hostnamed not restarted", func(t *testing.T) {
 		dir := hostnameAt(t, "localhost", "-")
 		sc, hc := fakeHostnamed(t, dir, hostnamed())
-		d, own, err := Hostname.Create(c, &HostnameSpec{Name: "web1"})
-		if err != nil || !own || string(d) != `{"name":"localhost"}` {
-			t.Fatalf("%v, %v, %v", d, own, err)
+		if _, _, err := Hostname.Create(c, &HostnameSpec{Name: "web1"}); err != nil {
+			t.Fatal(err)
 		}
 		if got := ran(t, sc); got != nil {
 			t.Errorf("systemctl %q", got)
@@ -358,26 +319,15 @@ func TestHostnameCreate(t *testing.T) {
 
 	// /etc/hostname holds the name in a form systemd cleans up: hostnamed
 	// reads it as the name and keeps the file, and sets the running name
-	// from it. That converges, and D holds the name systemd read, which
-	// hostnamectl takes back at removal.
+	// from it. That converges.
 	t.Run("a file systemd reads as the name", func(t *testing.T) {
 		dir := hostnameAt(t, "web0", "web1..\n")
 		_, hc := fakeHostnamed(t, dir, "printf 'web1\\n' > "+kernelHostname+"\n")
-		d, _, err := Hostname.Create(c, &HostnameSpec{Name: "web1"})
-		if err != nil || string(d) != `{"name":"web0","static":"web1"}` {
-			t.Fatalf("%s, %v", d, err)
+		if _, _, err := Hostname.Create(c, &HostnameSpec{Name: "web1"}); err != nil {
+			t.Fatal(err)
 		}
 		if got := ran(t, hc); len(got) != 1 {
 			t.Errorf("hostnamectl %q", got)
-		}
-	})
-
-	t.Run("adopting a file systemd cleans up records the name it read", func(t *testing.T) {
-		dir := hostnameAt(t, "web0", ".web0..\n")
-		fakeHostnamed(t, dir, hostnamed())
-		d, _, err := Hostname.Create(c, &HostnameSpec{Name: "web1"})
-		if err != nil || string(d) != `{"name":"web0","static":"web0"}` {
-			t.Fatalf("%s, %v", d, err)
 		}
 	})
 
@@ -398,23 +348,17 @@ func TestHostnameCreate(t *testing.T) {
 		}
 	})
 
-	// A failed create leaves nothing: hostnamed set the running name, never
-	// the file, so the running name is put back.
-	t.Run("a hostnamed that keeps the file fails, and the running name is put back", func(t *testing.T) {
+	t.Run("a hostnamed that keeps the file fails", func(t *testing.T) {
 		dir := hostnameAt(t, "web0", "web0\n")
-		_, hc := fakeHostnamed(t, dir, `case "$*" in
-*--static\ --transient*) printf 'web1\n' > `+kernelHostname+` ;;
-*) `+strings.ReplaceAll(hostnamed(), "\n", "\n\t")+` ;;
-esac
-`)
+		sc, hc := fakeHostnamed(t, dir, "printf 'web1\\n' > "+kernelHostname+"\n")
 		_, _, err := Hostname.Create(c, &HostnameSpec{Name: "web1"})
 		if err == nil || err.Error() != `hostnamectl did not set "web1": /etc/hostname gives "web0", the running name is "web1"` {
 			t.Fatalf("err = %v", err)
 		}
-		if o, _ := readHostname(c); o != (hostnameObserved{Name: "web0", Static: "web0"}) {
-			t.Errorf("names %+v", o)
+		if got := ran(t, sc); !reflect.DeepEqual(got, []string{"try-restart systemd-hostnamed.service"}) {
+			t.Errorf("systemctl %q", got)
 		}
-		if got := ran(t, hc); !reflect.DeepEqual(got[2:], []string{"set-hostname --static -- web0", "set-hostname --transient -- web0"}) {
+		if got := ran(t, hc); len(got) != 2 {
 			t.Errorf("hostnamectl %q", got)
 		}
 	})
@@ -446,128 +390,35 @@ esac
 }
 
 func TestHostnameUpdate(t *testing.T) {
-	t.Run("only the running name drifted: both are set again, once", func(t *testing.T) {
-		dir := hostnameAt(t, "x", "web1\n")
-		sc, hc := fakeHostnamed(t, dir, hostnamed())
-		if err := Hostname.Update(hostnameCtx(), &HostnameSpec{Name: "web1"}, []byte(`{"name":"web0","static":"web0"}`), nil); err != nil {
-			t.Fatal(err)
-		}
-		if got := ran(t, sc); got != nil {
-			t.Errorf("systemctl %q", got)
-		}
-		if got := ran(t, hc); !reflect.DeepEqual(got, []string{"set-hostname --static --transient -- web1"}) {
-			t.Errorf("hostnamectl %q", got)
-		}
-	})
-
-	// systemd 239's hostnamed sets the running name, then fails to write
-	// /etc/hostname: the names the update found are put back, not those
-	// adopted.
-	t.Run("a failed update puts back the names it found", func(t *testing.T) {
-		dir := hostnameAt(t, "web1", "web1\n")
-		_, hc := fakeHostnamed(t, dir, `case "$*" in
-*--static\ --transient*) printf 'web2\n' > `+kernelHostname+`; echo 'Could not set property: Access denied' >&2; exit 1 ;;
-*) `+strings.ReplaceAll(hostnamed(), "\n", "\n\t")+` ;;
-esac
-`)
-		err := Hostname.Update(hostnameCtx(), &HostnameSpec{Name: "web2"}, []byte(`{"name":"web0","static":"web0"}`), nil)
-		if err == nil || err.Error() != "hostnamectl: exit status 1\nCould not set property: Access denied" {
-			t.Fatalf("err = %v", err)
-		}
-		if o, _ := readHostname(hostnameCtx()); o != (hostnameObserved{Name: "web1", Static: "web1"}) {
-			t.Errorf("names %+v", o)
-		}
-		if got := ran(t, hc); !reflect.DeepEqual(got, []string{"set-hostname --static --transient -- web2", "set-hostname --static -- web1", "set-hostname --transient -- web1"}) {
-			t.Errorf("hostnamectl %q", got)
-		}
-	})
+	// Only the running name drifted: both are set again, once.
+	dir := hostnameAt(t, "x", "web1\n")
+	sc, hc := fakeHostnamed(t, dir, hostnamed())
+	if err := Hostname.Update(hostnameCtx(), &HostnameSpec{Name: "web1"}, []byte("{}"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := ran(t, sc); got != nil {
+		t.Errorf("systemctl %q", got)
+	}
+	if got := ran(t, hc); !reflect.DeepEqual(got, []string{"set-hostname --static --transient -- web1"}) {
+		t.Errorf("hostnamectl %q", got)
+	}
 }
 
+// A setting: removal leaves both names, and runs nothing.
 func TestHostnameDelete(t *testing.T) {
-	record := func(own state.Ownership, data string) *state.Record {
-		return &state.Record{Type: "hostname", Spec: []byte(`{"name":"web1"}`), Ownership: own, Data: []byte(data)}
+	c := hostnameCtx()
+	dir := hostnameAt(t, "web1", "web1\n")
+	sc, hc := fakeHostnamed(t, dir, hostnamed())
+	if !Hostname.IsSetting(c, &HostnameSpec{Name: "web1"}) {
+		t.Error("not a setting")
 	}
-	for _, tc := range []struct {
-		name, kernel, etc, data string
-		v                       int
-		own                     state.Ownership
-		hostnamectl             []string
-		want                    hostnameObserved
-	}{
-		{"both names restored", "web1", "web1\n", `{"name":"web0","static":"web0"}`, 0, state.Adopted,
-			[]string{"set-hostname --static -- web0", "set-hostname --transient -- web0"}, hostnameObserved{Name: "web0", Static: "web0"}},
-		{"an owned record restores too", "web1", "web1\n", `{"name":"web0","static":"web0"}`, 0, state.Owned,
-			[]string{"set-hostname --static -- web0", "set-hostname --transient -- web0"}, hostnameObserved{Name: "web0", Static: "web0"}},
-		{"no static name: the file goes, the running name comes back", "web1", "web1\n", `{"name":"localhost"}`, 0, state.Adopted,
-			[]string{"set-hostname --static -- ", "set-hostname --transient -- localhost"}, hostnameObserved{Name: "localhost"}},
-		// hostnamed runs the static name: the running name adopted with
-		// another one cannot come back, and is not asked for.
-		{"names that differed: the static one runs", "web1", "web1\n", `{"name":"web9","static":"web0"}`, 0, state.Adopted,
-			[]string{"set-hostname --static -- web0", "set-hostname --transient -- web0"}, hostnameObserved{Name: "web0", Static: "web0"}},
-		// 249 and later refuse "_" in a running name, which only a change
-		// by hand makes.
-		{"a running name hostnamed refuses, with a static name", "web1", "web1\n", `{"name":"web_9","static":"web0"}`, 0, state.Adopted,
-			[]string{"set-hostname --static -- web0", "set-hostname --transient -- web0"}, hostnameObserved{Name: "web0", Static: "web0"}},
-		{"the names hostnamed runs with D's static name: nothing runs", "web0", "web0\n", `{"name":"web_9","static":"web0"}`, 0, state.Adopted, nil,
-			hostnameObserved{Name: "web0", Static: "web0"}},
-		// Before 248, the transient name runs over a static localhost.
-		{"a static localhost on 239: the running name comes back", "web1", "web1\n", `{"name":"web9","static":"localhost.localdomain"}`, 239, state.Adopted,
-			[]string{"set-hostname --static -- localhost.localdomain", "set-hostname --transient -- web9"}, hostnameObserved{Name: "web9", Static: "localhost.localdomain"}},
-		{"a static localhost on 257: it runs", "web1", "web1\n", `{"name":"web9","static":"localhost"}`, 0, state.Adopted,
-			[]string{"set-hostname --static -- localhost", "set-hostname --transient -- localhost"}, hostnameObserved{Name: "localhost", Static: "localhost"}},
-		// The running name as adopted, which hostnamed filled in from the
-		// template, passes.
-		{"a template on 259: it runs filled in, as adopted", "web1", "web1\n", `{"name":"web-aa","static":"web-??"}`, 259, state.Adopted,
-			[]string{"set-hostname --static -- web-??", "set-hostname --transient -- web-??"}, hostnameObserved{Name: "web-aa", Static: "web-??"}},
-		{"names as they were: nothing runs", "web0", "web0\n", `{"name":"web0","static":"web0"}`, 0, state.Adopted, nil,
-			hostnameObserved{Name: "web0", Static: "web0"}},
-		{"a file systemd reads as they were: nothing runs", "web0", "web0..\n", `{"name":"web0","static":"web0"}`, 0, state.Adopted, nil,
-			hostnameObserved{Name: "web0", Static: "web0"}},
-		{"no static name as before: nothing runs", "localhost", "-", `{"name":"localhost"}`, 0, state.Adopted, nil,
-			hostnameObserved{Name: "localhost"}},
-		{"no undo data, as tend own leaves: the names stay", "web1", "web1\n", ``, 0, state.Owned, nil,
-			hostnameObserved{Name: "web1", Static: "web1"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			v := cmp.Or(tc.v, 257)
-			dir := hostnameAt(t, tc.kernel, tc.etc)
-			sc, hc := fakeHostnamedOf(t, dir, v, hostnamedOf(v))
-			if err := Hostname.Delete(hostnameCtx(), record(tc.own, tc.data)); err != nil {
-				t.Fatal(err)
-			}
-			if got := ran(t, hc); !reflect.DeepEqual(got, tc.hostnamectl) {
-				t.Errorf("hostnamectl %q, want %q", got, tc.hostnamectl)
-			}
-			if got := ran(t, sc); got != nil {
-				t.Errorf("systemctl %q", got)
-			}
-			if o, err := readHostname(hostnameCtx()); err != nil || o != tc.want {
-				t.Errorf("names %+v, %v; want %+v", o, err, tc.want)
-			}
-		})
+	if err := Hostname.Delete(c, &state.Record{Spec: []byte(`{"name":"web1"}`), Data: []byte("{}")}); err != nil {
+		t.Fatal(err)
 	}
-
-	t.Run("a hostnamed that ignores the request is restarted, then asked again", func(t *testing.T) {
-		dir := hostnameAt(t, "web1", "web1\n")
-		sc, hc := fakeHostnamed(t, dir, `[ "$n" -le 2 ] && exit 0
-`+hostnamed())
-		if err := Hostname.Delete(hostnameCtx(), record(state.Adopted, `{"name":"web0","static":"web0"}`)); err != nil {
-			t.Fatal(err)
-		}
-		if got := ran(t, sc); !reflect.DeepEqual(got, []string{"try-restart systemd-hostnamed.service"}) {
-			t.Errorf("systemctl %q", got)
-		}
-		if got := ran(t, hc); len(got) != 4 {
-			t.Errorf("hostnamectl %q", got)
-		}
-	})
-
-	t.Run("a hostnamed that never takes it fails", func(t *testing.T) {
-		dir := hostnameAt(t, "web1", "web1\n")
-		fakeHostnamed(t, dir, "")
-		err := Hostname.Delete(hostnameCtx(), record(state.Adopted, `{"name":"web0","static":"web0"}`))
-		if err == nil || err.Error() != `hostnamectl did not restore the running name "web0" and the static name "web0": /etc/hostname gives "web1", the running name is "web1"` {
-			t.Fatalf("err = %v", err)
-		}
-	})
+	if ran(t, sc) != nil || ran(t, hc) != nil {
+		t.Errorf("ran systemctl %q, hostnamectl %q", ran(t, sc), ran(t, hc))
+	}
+	if o, err := readHostname(c); err != nil || o != (hostnameObserved{Name: "web1", Static: "web1"}) {
+		t.Errorf("names %+v, %v", o, err)
+	}
 }
