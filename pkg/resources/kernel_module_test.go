@@ -534,7 +534,7 @@ func TestBlockModuleUnloadsItAlone(t *testing.T) {
 	c := modulesAt(t)
 	runs := fakeModuleTools(t, "")
 	liveModule(t, "br_netfilter")
-	if err := blockModule(c, "br_netfilter"); err != nil {
+	if err := blockModule(c, "br_netfilter", moduleChange{Loaded: true, Blocked: true}); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := readRuns(t, runs), []string{"modprobe --showconfig", "rmmod br_netfilter"}; !reflect.DeepEqual(got, want) {
@@ -786,6 +786,66 @@ func TestKernelModuleReadBlocked(t *testing.T) {
 	}
 	writeModuleFile(t, kernelModulesDir+"/"+release+"/modules.builtin", "kernel/drivers/net/dummy.ko\n")
 	read(moduleObserved{Boot: true}, true)
+}
+
+// TestKernelModuleUpdate: an update changes only what differs from current,
+// where an attribute that ignore_changes keeps shows its desired value.
+func TestKernelModuleUpdate(t *testing.T) {
+	const blacklist = "blacklist dummy\n"
+	params := map[string]string{"numdummies": "3"}
+	block := moduleBlockContent("dummy")
+	for _, tc := range []struct {
+		name          string
+		load, options string // tend's files before
+		absent        bool
+		unloaded      bool
+		current       moduleObserved
+		wantLoad      string
+		wantOptions   string
+		runs          []string
+	}{
+		{"boot kept", "", "options dummy numdummies=2\n", false, false, moduleObserved{Boot: true, Params: map[string]string{"numdummies": "2"}},
+			"", "options dummy numdummies=3\n", []string{"modprobe --showconfig"}},
+		{"params kept", "", "options dummy numdummies=5\n", false, false, moduleObserved{Params: params},
+			"dummy\n", "options dummy numdummies=5\n", []string{"modprobe --showconfig"}},
+		{"params kept, the block beside them not", "dummy\n", "# by hand\noptions dummy numdummies=5\n" + blacklist, false, false, moduleObserved{Boot: true, Params: params, Blocked: true},
+			"dummy\n", "options dummy numdummies=5\n", []string{"modprobe --showconfig"}},
+		{"a block kept, the params beside it not", "dummy\n", "options dummy numdummies=2\n" + blacklist, false, false, moduleObserved{Boot: true, Params: map[string]string{"numdummies": "2"}},
+			"dummy\n", "options dummy numdummies=3\n" + blacklist, []string{"modprobe --showconfig"}},
+		{"a block kept, the module unloaded", "", block, false, true, moduleObserved{Params: params},
+			"dummy\n", block, []string{"modprobe --showconfig"}},
+		{"loaded kept", "dummy\n", "", true, false, moduleObserved{},
+			"", block, []string{"modprobe --showconfig"}},
+		{"absent, the block kept away", "dummy\n", "", true, false, moduleObserved{Loaded: true, Blocked: true},
+			"dummy\n", "", []string{"rmmod dummy"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := modulesAt(t)
+			runs := fakeModuleTools(t, "")
+			if !tc.unloaded {
+				liveModule(t, "dummy")
+			}
+			load, options := moduleLoadPath("dummy"), moduleOptionsPath("dummy")
+			if tc.load != "" {
+				writeModuleFile(t, load, tc.load)
+			}
+			if tc.options != "" {
+				writeModuleFile(t, options, tc.options)
+			}
+			s := &KernelModuleSpec{Name: "dummy", Absent: tc.absent}
+			if !tc.absent {
+				s.Params = params
+			}
+			if err := (kernelModuleImpl{}).Update(c, s, tc.current, struct{}{}); err != nil {
+				t.Fatal(err)
+			}
+			moduleFileIs(t, load, tc.wantLoad)
+			moduleFileIs(t, options, tc.wantOptions)
+			if got := readRuns(t, runs); !reflect.DeepEqual(got, tc.runs) {
+				t.Errorf("runs %q, want %q", got, tc.runs)
+			}
+		})
+	}
 }
 
 // TestKernelModuleInstallLoadsNothing: another file's install command that
