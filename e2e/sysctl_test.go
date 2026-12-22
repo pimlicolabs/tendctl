@@ -408,7 +408,7 @@ func TestSysctlRejectedValues(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		for _, tc := range []struct{ key, path, value, want string }{
 			{"vm.mmap_rnd_bits", "vm/mmap_rnd_bits", "1024", `the kernel rejected "1024" for vm.mmap_rnd_bits`},
-			{"vm.swappiness", "vm/swappiness", "010", `the kernel set vm.swappiness to "8", not "010": give the value as /proc/sys prints it, in decimal, with every field`},
+			{"vm.swappiness", "vm/swappiness", "010", `the kernel reads "010" for vm.swappiness as octal or hexadecimal: give the value as /proc/sys prints it, in decimal`},
 			{"net.ipv4.ip_local_port_range", "net/ipv4/ip_local_port_range", "2000", `the kernel set net.ipv4.ip_local_port_range to "2000 `},
 			{"test.invalid", "test/invalid", "1", "no key test.invalid (/proc/sys/test/invalid does not exist): check its name, or load the module that provides it first, with a kernel_module in depends_on"},
 		} {
@@ -436,6 +436,28 @@ sysctl "x" {
 				t.Fatalf("%s: then %s", tc.key, got)
 			}
 		}
+	})
+}
+
+// A value in hexadecimal is refused before it is written. Written, it could
+// not be undone: the kernel takes no 0 for vm.dirty_bytes, and sets
+// vm.dirty_ratio to 0.
+func TestSysctlHexadecimal(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if got := live(h, "vm/dirty_bytes"); got != "0" {
+			t.Skipf("vm.dirty_bytes is %s", got)
+		}
+		ratio := keepLive(h, "vm/dirty_ratio")[0]
+		err := sysctlApplyErr(h, h.graph(`
+sysctl "x" {
+  key   = "vm.dirty_bytes"
+  value = "0x10000000"
+}`))
+		if want := `the kernel reads "0x10000000" for vm.dirty_bytes as octal or hexadecimal: give the value as /proc/sys prints it, in decimal`; err == nil || !strings.HasSuffix(err.Error(), want) {
+			t.Errorf("error %v, want %q", err, want)
+		}
+		wantLive(h, "vm/dirty_bytes", "0")
+		wantLive(h, "vm/dirty_ratio", ratio)
 	})
 }
 

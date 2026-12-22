@@ -279,9 +279,26 @@ func writeLive(s *SysctlSpec, value string) error {
 // key: it makes one at random when a server first needs it.
 const tfoNoKey = "00000000-00000000-00000000-00000000"
 
+var (
+	sysctlDecimal = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
+	sysctlBased   = regexp.MustCompile(`^-?0[0-9xX]`)
+)
+
+// otherBase reports whether value has a field in octal or hexadecimal ("010",
+// "0x1") for a key that reads as before. Only a key that prints plain
+// decimal numbers counts: a CPU mask prints leading zeros itself.
+func otherBase(before, value string) bool {
+	fields := strings.Fields(before)
+	return len(fields) > 0 &&
+		!slices.ContainsFunc(fields, func(f string) bool { return !sysctlDecimal.MatchString(f) }) &&
+		slices.ContainsFunc(strings.Fields(value), sysctlBased.MatchString)
+}
+
 // setLive makes the key's live value s.Value. A value the kernel reads
-// otherwise than written, such as "010" (octal) or one field of two, is one
-// nobody asked for: the value before is put back, and it fails.
+// otherwise than written is one nobody asked for. One in another base fails
+// before it is written, as the write could not always be undone: the kernel
+// takes no 0 for vm.dirty_bytes, which sets vm.dirty_ratio to 0. After
+// another, such as one field of two, the value before is put back.
 func setLive(s *SysctlSpec) error {
 	before, ok, err := readLive(s)
 	if err != nil {
@@ -289,6 +306,9 @@ func setLive(s *SysctlSpec) error {
 	}
 	if !ok {
 		return noKey(s)
+	}
+	if otherBase(before, s.Value) {
+		return fmt.Errorf("the kernel reads %q for %s as octal or hexadecimal: give the value as /proc/sys prints it, in decimal", s.Value, s.Key)
 	}
 	if err := writeLive(s, s.Value); err != nil {
 		return err

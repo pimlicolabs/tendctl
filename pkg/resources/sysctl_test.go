@@ -651,6 +651,40 @@ func TestSysctlSetLive(t *testing.T) {
 	}
 }
 
+// A value in another base than the kernel prints is not written.
+func TestSysctlSetLiveOtherBase(t *testing.T) {
+	_, proc := sysctlAt(t)
+	for _, tc := range []struct {
+		before, value string
+		refused       bool
+	}{
+		{"0", "0x10000000", true},
+		{"60", "010", true},
+		{"60", "00", true},
+		{"-1", "-01", true},
+		{"32768 60999", "2000 0X9c40", true},
+		{"60", "0", false},
+		{"60", "10", false},
+		{"60", "-1", false},
+		// Keys whose own values can start with 0.
+		{"00000000,00000003", "00000000,00000001", false},
+		{"ff", "0f", false},
+		{"", "0-3", false},
+	} {
+		s := sysctlSpec(t, "vm.x", tc.value)
+		sysctlFiles(t, proc, map[string]string{"vm/x": tc.before + "\n"})
+		err := setLive(s)
+		want, live := "", tc.value
+		if tc.refused {
+			want, live = `the kernel reads "`+tc.value+`" for vm.x as octal or hexadecimal: give the value as /proc/sys prints it, in decimal`, tc.before
+		}
+		b, _ := os.ReadFile(filepath.Join(proc, "vm/x"))
+		if got, _, _ := strings.Cut(string(b), "\n"); errString(err) != want || got != live {
+			t.Errorf("%q over %q: error %v, live %q; want %q, %q", tc.value, tc.before, err, got, want, live)
+		}
+	}
+}
+
 // A value read back otherwise than written fails, and the value before is
 // put back, unless it is tcp_fastopen_key's "no key": zeros written back
 // would be a key anyone knows. A regular file keeps the bytes a shorter
