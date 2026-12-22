@@ -2,7 +2,6 @@ package resources
 
 import (
 	"encoding/json"
-	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -10,8 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 func decodeHostsEntry(raw string) (*HostsEntrySpec, error) {
@@ -246,7 +243,7 @@ func TestStripNames(t *testing.T) {
 	}
 }
 
-func TestConvergeAndRestoreNames(t *testing.T) {
+func TestConvergeNames(t *testing.T) {
 	db := hrule(t, "10.0.0.10", "db.internal", "db")
 	for _, tc := range []struct {
 		name     string
@@ -254,60 +251,39 @@ func TestConvergeAndRestoreNames(t *testing.T) {
 		nilInput bool
 		r        nameRule
 		want     string
-		orig     []origLine
-		// restored is what restoreNames gives back; the input when empty.
-		restored string
 	}{
 		{name: "append", in: "127.0.0.1 localhost\n", r: db, want: "127.0.0.1 localhost\n10.0.0.10 db.internal db\n"},
-		{name: "append, no final newline", in: "127.0.0.1 localhost", r: db, want: "127.0.0.1 localhost\n10.0.0.10 db.internal db\n", restored: "127.0.0.1 localhost\n"},
+		{name: "append, no final newline", in: "127.0.0.1 localhost", r: db, want: "127.0.0.1 localhost\n10.0.0.10 db.internal db\n"},
 		{name: "nil", nilInput: true, r: db, want: "10.0.0.10 db.internal db\n"},
 		{name: "empty", in: "", r: db, want: "10.0.0.10 db.internal db\n"},
 		{name: "in place", in: "127.0.0.1 localhost\n192.168.1.10 db.internal\n::1 localhost\n", r: db,
-			want: "127.0.0.1 localhost\n10.0.0.10 db.internal db\n::1 localhost\n",
-			orig: []origLine{ol(1, "192.168.1.10 db.internal\n", "127.0.0.1 localhost")}},
+			want: "127.0.0.1 localhost\n10.0.0.10 db.internal db\n::1 localhost\n"},
 		{name: "already right", in: "127.0.0.1 localhost\n10.0.0.10 db.internal db\n", r: db,
-			want: "127.0.0.1 localhost\n10.0.0.10 db.internal db\n",
-			orig: []origLine{ol(1, "10.0.0.10 db.internal db\n", "127.0.0.1 localhost")}},
+			want: "127.0.0.1 localhost\n10.0.0.10 db.internal db\n"},
 		{name: "already right, written otherwise", in: "a\n  10.0.0.10\tdb.internal   db # main\n", r: db,
-			want: "a\n  10.0.0.10\tdb.internal   db # main\n",
-			orig: []origLine{ol(1, "  10.0.0.10\tdb.internal   db # main\n", "a")}},
-		{name: "IPv6 written otherwise", in: "FD00:0::10 db\n", r: hrule(t, "fd00::10", "db"), want: "FD00:0::10 db\n",
-			orig: []origLine{ol(0, "FD00:0::10 db\n", "")}},
+			want: "a\n  10.0.0.10\tdb.internal   db # main\n"},
+		{name: "IPv6 written otherwise", in: "FD00:0::10 db\n", r: hrule(t, "fd00::10", "db"), want: "FD00:0::10 db\n"},
 		{name: "duplicates", in: "192.168.1.10  db.internal\n192.168.1.10  db   # duplicate IP, extra alias\nnohostname\n", r: db,
-			want: "10.0.0.10 db.internal db\nnohostname\n",
-			orig: []origLine{ol(0, "192.168.1.10  db.internal\n", ""), ol(1, "192.168.1.10  db   # duplicate IP, extra alias\n", "192.168.1.10  db.internal")}},
+			want: "10.0.0.10 db.internal db\nnohostname\n"},
 		{name: "a shared line loses the names, its comment kept", in: "10.0.0.12 x db # shared\nb\n", r: db,
-			want: "10.0.0.12 x # shared\nb\n10.0.0.10 db.internal db\n",
-			orig: []origLine{ol(0, "10.0.0.12 x db # shared\n", "")}},
+			want: "10.0.0.12 x # shared\nb\n10.0.0.10 db.internal db\n"},
 		{name: "a shared line before the entry's", in: "10.0.0.12 x db\n10.0.0.11 db\n", r: db,
-			want: "10.0.0.12 x\n10.0.0.10 db.internal db\n",
-			orig: []origLine{ol(0, "10.0.0.12 x db\n", ""), ol(1, "10.0.0.11 db\n", "10.0.0.12 x db")}},
+			want: "10.0.0.12 x\n10.0.0.10 db.internal db\n"},
 		{name: "the other version untouched", in: "fd00::10 db\n", r: db, want: "fd00::10 db\n10.0.0.10 db.internal db\n"},
 		{name: "IPv4-mapped lines are IPv4's", in: "::ffff:10.0.0.99 db\n::ffff:10.0.0.98 x db.internal\n", r: db,
-			want: "10.0.0.10 db.internal db\n::ffff:10.0.0.98 x\n",
-			orig: []origLine{ol(0, "::ffff:10.0.0.99 db\n", ""), ol(1, "::ffff:10.0.0.98 x db.internal\n", "::ffff:10.0.0.99 db")}},
+			want: "10.0.0.10 db.internal db\n::ffff:10.0.0.98 x\n"},
 		{name: "an IPv6 entry leaves IPv4-mapped lines", in: "::ffff:10.0.0.99 db\n", r: hrule(t, "fd00::10", "db"), want: "::ffff:10.0.0.99 db\nfd00::10 db\n"},
-		{name: "case", in: "10.0.0.10 DB.Internal\n", r: hrule(t, "10.0.0.10", "db.internal"), want: "10.0.0.10 db.internal\n",
-			orig: []origLine{ol(0, "10.0.0.10 DB.Internal\n", "")}},
-		{name: "crlf", in: "a\r\n10.0.0.11 db\r\n10.0.0.12 x db\r\n", r: db, want: "a\r\n10.0.0.10 db.internal db\r\n10.0.0.12 x\r\n",
-			orig: []origLine{ol(1, "10.0.0.11 db\r\n", "a"), ol(2, "10.0.0.12 x db\r\n", "10.0.0.11 db")}},
-		{name: "last line without newline replaced", in: "a\n10.0.0.11 db", r: db, want: "a\n10.0.0.10 db.internal db",
-			orig: []origLine{ol(1, "10.0.0.11 db", "a")}},
+		{name: "case", in: "10.0.0.10 DB.Internal\n", r: hrule(t, "10.0.0.10", "db.internal"), want: "10.0.0.10 db.internal\n"},
+		{name: "crlf", in: "a\r\n10.0.0.11 db\r\n10.0.0.12 x db\r\n", r: db, want: "a\r\n10.0.0.10 db.internal db\r\n10.0.0.12 x\r\n"},
+		{name: "last line without newline replaced", in: "a\n10.0.0.11 db", r: db, want: "a\n10.0.0.10 db.internal db"},
 		{name: "the card's adoption", in: "a\n10.0.0.10\tDB.tend.test # legacy\n10.0.0.11 db.tend.test\n10.0.0.12 x.tend.test db.tend.test\nfd00::10 db.tend.test\n",
 			r:    hrule(t, "10.0.0.20", "db.tend.test"),
-			want: "a\n10.0.0.20 db.tend.test\n10.0.0.12 x.tend.test\nfd00::10 db.tend.test\n",
-			orig: []origLine{
-				ol(1, "10.0.0.10\tDB.tend.test # legacy\n", "a"),
-				ol(2, "10.0.0.11 db.tend.test\n", "10.0.0.10\tDB.tend.test # legacy"),
-				ol(3, "10.0.0.12 x.tend.test db.tend.test\n", "10.0.0.11 db.tend.test"),
-			}},
+			want: "a\n10.0.0.20 db.tend.test\n10.0.0.12 x.tend.test\nfd00::10 db.tend.test\n"},
 		{name: "localhost on RHEL", in: "127.0.0.1   localhost localhost.localdomain localhost4 localhost4.localdomain4\n::1         localhost localhost.localdomain localhost6 localhost6.localdomain6\n",
 			r:    hrule(t, "127.0.0.1", "localhost"),
-			want: "127.0.0.1 localhost.localdomain localhost4 localhost4.localdomain4\n::1         localhost localhost.localdomain localhost6 localhost6.localdomain6\n127.0.0.1 localhost\n",
-			orig: []origLine{ol(0, "127.0.0.1   localhost localhost.localdomain localhost4 localhost4.localdomain4\n", "")}},
+			want: "127.0.0.1 localhost.localdomain localhost4 localhost4.localdomain4\n::1         localhost localhost.localdomain localhost6 localhost6.localdomain6\n127.0.0.1 localhost\n"},
 		{name: "the host's own name", in: "127.0.1.1 web1 web1\n127.0.0.1 localhost\n", r: hrule(t, "127.0.1.1", "web1.example.com", "web1"),
-			want: "127.0.1.1 web1.example.com web1\n127.0.0.1 localhost\n",
-			orig: []origLine{ol(0, "127.0.1.1 web1 web1\n", "")}},
+			want: "127.0.1.1 web1.example.com web1\n127.0.0.1 localhost\n"},
 		{name: "a template's Jinja", in: "## template:jinja\n{#\nmanage_etc_hosts: True\n-#}\n127.0.1.1 {{fqdn}} {{hostname}}\n127.0.0.1 localhost\n\n",
 			r: db, want: "## template:jinja\n{#\nmanage_etc_hosts: True\n-#}\n127.0.1.1 {{fqdn}} {{hostname}}\n127.0.0.1 localhost\n\n10.0.0.10 db.internal db\n"},
 	} {
@@ -316,226 +292,56 @@ func TestConvergeAndRestoreNames(t *testing.T) {
 			if !tc.nilInput {
 				in = []byte(tc.in)
 			}
-			out, orig := convergeNames(in, tc.r)
+			out := convergeNames(in, tc.r)
 			if string(out) != tc.want {
 				t.Fatalf("converge: %q, want %q", out, tc.want)
 			}
-			if len(orig) != len(tc.orig) || !equalOrig(orig, tc.orig) {
-				t.Fatalf("orig: %s, want %s", origText(orig), origText(tc.orig))
-			}
-			if again, more := convergeNames(out, tc.r); string(again) != string(out) {
+			if again := convergeNames(out, tc.r); string(again) != string(out) {
 				t.Fatalf("converging twice: %q", again)
-			} else if len(more) != 1 {
-				t.Fatalf("converged file holds the names on %d lines", len(more))
 			}
-			restored := restoreNames(out, tc.r, orig)
-			want := tc.in
-			if tc.restored != "" {
-				want = tc.restored
-			}
-			if string(restored) != want {
-				t.Fatalf("restore: %q, want %q", restored, want)
-			}
-			if again := restoreNames(restored, tc.r, orig); string(again) != string(restored) {
-				t.Fatalf("restoring twice: %q", again)
+			if n := len(entryLines(out, tc.r)); n != 1 {
+				t.Fatalf("converged file holds the names on %d lines", n)
 			}
 		})
 	}
 }
 
-func TestRestoreNamesAfterOthersEdited(t *testing.T) {
-	db := hrule(t, "10.0.0.20", "db")
-	const in = "a\n10.0.0.10 db\nb\n10.0.0.12 x db\nc\n"
-	converged, orig := convergeNames([]byte(in), db)
-	if string(converged) != "a\n10.0.0.20 db\nb\n10.0.0.12 x\nc\n" {
-		t.Fatalf("converge: %q", converged)
-	}
+func TestRemoveNames(t *testing.T) {
+	db := hrule(t, "10.0.0.20", "db.tend.test", "db")
 	for _, tc := range []struct {
-		name    string
-		content string
-		orig    []origLine
-		want    string
-		twice   string // what a second restore gives, when not want
+		name, in, want string
 	}{
-		{name: "nothing changed", content: string(converged), orig: orig, want: in},
-		{name: "lines added above", content: "n1\nn2\n" + string(converged), orig: orig, want: "n1\nn2\n" + in},
-		{name: "lines added between", content: "a\n10.0.0.20 db\nn1\nb\nn2\n10.0.0.12 x\nc\n", orig: orig,
-			want: "a\n10.0.0.10 db\nn1\nb\nn2\n10.0.0.12 x db\nc\n"},
-		{name: "the line before deleted: at its index", content: "10.0.0.20 db\nb\n10.0.0.12 x\nc\n", orig: orig, want: "b\n10.0.0.10 db\n10.0.0.12 x db\nc\n"},
-		{name: "a remnant edited by hand goes back at its index", content: "a\n10.0.0.20 db\nb\n10.0.0.12 y\nc\n", orig: orig,
-			want: "a\n10.0.0.10 db\nb\n10.0.0.12 x db\n10.0.0.12 y\nc\n"},
-		{name: "tend's line edited by hand", content: "a\n10.0.0.99 db\nb\n10.0.0.12 x\nc\n", orig: orig, want: in},
-		{name: "tend's line deleted by hand", content: "a\nb\n10.0.0.12 x\nc\n", orig: orig, want: in},
-		{name: "tend's line moved to the end", content: "a\nb\n10.0.0.12 x\nc\n10.0.0.20 db\n", orig: orig, want: in},
-		{name: "the name added by hand to another line", content: "a\n10.0.0.20 db\nb\n10.0.0.12 x\nc\n10.0.0.30 z db\n", orig: orig,
-			want: in + "10.0.0.30 z\n"},
-		{name: "the name added by hand alone", content: "a\n10.0.0.20 db\nb\n10.0.0.12 x\nc\n10.0.0.30 db\n", orig: orig, want: in},
-		{name: "the other version kept", content: "a\n10.0.0.20 db\nb\n10.0.0.12 x\nc\nfd00::1 db\n", orig: orig, want: in + "fd00::1 db\n"},
-		{name: "added: tend's line goes", content: "a\n10.0.0.20 db\nb\n", want: "a\nb\n"},
-		{name: "added, written otherwise by hand", content: "a\n10.0.0.20\tdb # mine\nb\n", want: "a\nb\n"},
-		{name: "an original at 0", content: "x\n", orig: []origLine{{Index: 0, Text: []byte("10.0.0.10 db\n")}}, want: "10.0.0.10 db\nx\n"},
-		{name: "an original past the end", content: "a\n", orig: []origLine{{Index: 3, Text: []byte("10.0.0.10 db\n")}}, want: "a\n10.0.0.10 db\n"},
-		{name: "an original past the end of a file without a final newline", content: "a", orig: []origLine{{Index: 3, Text: []byte("10.0.0.10 db\n")}}, want: "a\n10.0.0.10 db\n"},
-		{name: "an original without a newline lands before a line", content: "a\nb\n", orig: []origLine{{Index: 1, Text: []byte("10.0.0.10 db")}}, want: "a\n10.0.0.10 db\nb\n"},
-		// Nothing left to place the originals by: at their indexes, clamped,
-		// and a second restore places them by each other.
-		{name: "emptied by hand", content: "", orig: orig, want: "10.0.0.10 db\n10.0.0.12 x db\n", twice: "10.0.0.12 x db\n10.0.0.10 db\n"},
+		{"the entry's line", "a\n10.0.0.20 db.tend.test db\nb\n", "a\nb\n"},
+		{"written otherwise by hand", "a\n  10.0.0.99\tDB db.tend.test # mine\nb\n", "a\nb\n"},
+		{"the last line", "a\n10.0.0.20 db.tend.test db", "a\n"},
+		{"nothing else", "10.0.0.20 db.tend.test db\n", ""},
+		{"gone already", "a\nb", "a\nb"},
+		{"empty", "", ""},
+		{"a name others put on it stays", "10.0.0.20 db.tend.test db x # c\r\n", "10.0.0.20 x # c\r\n"},
+		{"a name added to another line", "10.0.0.20 db.tend.test db\n10.0.0.30 z db\n10.0.0.31 db\n", "10.0.0.30 z\n"},
+		{"the other version", "10.0.0.20 db.tend.test db\nfd00::1 db\n", "fd00::1 db\n"},
+		{"foreign lines", "10.1 db\n# 10.0.0.20 db\n127.0.1.1 {{fqdn}} db\n", "10.1 db\n# 10.0.0.20 db\n127.0.1.1 {{fqdn}}\n"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := restoreNames([]byte(tc.content), db, tc.orig)
-			if string(got) != tc.want {
-				t.Fatalf("restore: %q, want %q", got, tc.want)
-			}
-			twice := tc.twice
-			if twice == "" {
-				twice = tc.want
-			}
-			if again := restoreNames(got, db, tc.orig); string(again) != twice {
-				t.Fatalf("restoring twice: %q", again)
-			}
-		})
-	}
-
-	// Lines deleted above, the line before the entry's kept.
-	const in2 = "p1\np2\na\n10.0.0.10 db\nb\n10.0.0.12 x db\nc\n"
-	converged, orig = convergeNames([]byte(in2), db)
-	edited := strings.Replace(string(converged), "p1\np2\n", "", 1)
-	if got := restoreNames([]byte(edited), db, orig); string(got) != strings.TrimPrefix(in2, "p1\np2\n") {
-		t.Fatalf("lines deleted above: %q", got)
-	}
-}
-
-// Two entries split one line: a takes sa off it, then b takes what is
-// left in place. Removed in the reverse order, they give the line back.
-// Removing a while b stays puts sa back but not sb, which b keeps on its
-// own line, where a line put back before it would answer first.
-func TestRestoreNamesKeepsOthersNamesOff(t *testing.T) {
-	a, b := hrule(t, "10.0.0.1", "sa"), hrule(t, "10.0.0.2", "sb")
-	const in = "x\n10.0.0.5 sa sb\ny\n"
-	withA, origA := convergeNames([]byte(in), a)
-	if string(withA) != "x\n10.0.0.5 sb\ny\n10.0.0.1 sa\n" {
-		t.Fatalf("a: %q", withA)
-	}
-	withB, origB := convergeNames(withA, b)
-	if string(withB) != "x\n10.0.0.2 sb\ny\n10.0.0.1 sa\n" {
-		t.Fatalf("b: %q", withB)
-	}
-	restore := func(content []byte, r nameRule, orig []origLine, staying ...[]string) []byte {
-		t.Helper()
-		out := restoreNames(content, r, keepOff(content, orig, r.IPv6, staying))
-		if again := restoreNames(out, r, keepOff(out, orig, r.IPv6, staying)); string(again) != string(out) {
-			t.Fatalf("restoring twice: %q, then %q", out, again)
+		got := removeNames([]byte(tc.in), db, nil)
+		if string(got) != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
 		}
-		return out
-	}
-
-	// b removed while a stays, then a: the input.
-	if got := restore(withB, b, origB, []string{"sa"}); string(got) != string(withA) {
-		t.Fatalf("b removed: %q", got)
-	} else if got := restore(got, a, origA); string(got) != in {
-		t.Fatalf("then a: %q", got)
-	}
-
-	// a removed while b stays: sa back on a line of its own, b converged.
-	aGone := restore(withB, a, origA, []string{"sb"})
-	if string(aGone) != "x\n10.0.0.5 sa\n10.0.0.2 sb\ny\n" {
-		t.Fatalf("a removed: %q", aGone)
-	}
-	if got := entryLines(aGone, b); !slices.Equal(got, []string{"10.0.0.2 sb"}) {
-		t.Fatalf("b's lines: %q", got)
-	}
-	if got, _ := convergeNames(aGone, b); string(got) != string(aGone) {
-		t.Fatalf("b converges again: %q", got)
-	}
-	// Then b: its undo data holds the line as a left it, so the two names
-	// come back on two lines of the address.
-	if got := restore(aGone, b, origB); string(got) != "x\n10.0.0.5 sb\n10.0.0.5 sa\ny\n" {
-		t.Fatalf("then b: %q", got)
-	}
-
-	// a replaced by a2, with a name more, while b stays: a2's line is not
-	// there yet, so its names go back for it to take on.
-	a2 := hrule(t, "10.0.0.1", "sa", "sa2")
-	replaced := restore(withB, a, origA, []string{"sb"}, []string{"sa", "sa2"})
-	if string(replaced) != string(aGone) {
-		t.Fatalf("a replaced: %q", replaced)
-	}
-	withA2, origA2 := convergeNames(replaced, a2)
-	if string(withA2) != "x\n10.0.0.1 sa sa2\n10.0.0.2 sb\ny\n" || !equalOrig(origA2, []origLine{ol(1, "10.0.0.5 sa\n", "x")}) {
-		t.Fatalf("a2: %q, %s", withA2, origText(origA2))
-	}
-
-	// A line that holds exactly an entry's names is taken for its own, the
-	// entry created after the removal in the same apply too: it takes the
-	// line on in place.
-	if got := restore(withA, a, origA, []string{"sb"}); string(got) != "x\n10.0.0.5 sa\n10.0.0.5 sb\ny\n" {
-		t.Fatalf("b's names on a's remnant: %q", got)
-	}
-
-	// Lines of the other version, or with names besides the entry's, are
-	// not its own; case does not matter.
-	for _, content := range []string{
-		"x\nfd00::2 sb\ny\n10.0.0.1 sa\n",
-		"x\n10.0.0.2 sb z\ny\n10.0.0.1 sa\n",
-	} {
-		if got := keepOff([]byte(content), origA, false, [][]string{{"sb"}}); !equalOrig(got, origA) {
-			t.Errorf("%q: %s", content, origText(got))
+		if again := removeNames(got, db, nil); string(again) != string(got) {
+			t.Errorf("%s: removed twice: %q", tc.name, again)
 		}
 	}
-	if got := keepOff([]byte("x\n10.0.0.2 SB\n"), origA, false, [][]string{{"sb"}}); !equalOrig(got, []origLine{ol(1, "10.0.0.5 sa\n", "x")}) {
-		t.Errorf("case: %s", origText(got))
-	}
-	// An original left without a name stays away; line breaks are kept.
-	orig := []origLine{ol(0, "10.0.0.5 sb\r\n", ""), ol(1, "10.0.0.6 sa sb # c\r\n", "10.0.0.5 sb")}
-	if got := keepOff([]byte("10.0.0.2 sb\n"), orig, false, [][]string{{"sb"}}); !equalOrig(got, []origLine{ol(1, "10.0.0.6 sa # c\r\n", "10.0.0.5 sb")}) {
-		t.Errorf("emptied: %s", origText(got))
-	}
-}
 
-func TestDeclaredEntries(t *testing.T) {
-	c := &resource.Ctx{Declared: map[string]any{
-		"hosts_entry sb (IPv4)":             &HostsEntrySpec{Address: "10.0.0.2", Names: []string{"sb"}},
-		"hosts_entry db,db.internal (IPv4)": &HostsEntrySpec{Address: "10.0.0.3", Names: []string{"db", "db.internal"}},
-		"hosts_entry v6 (IPv6)":             &HostsEntrySpec{Address: "fd00::1", Names: []string{"v6"}},
-		"file /etc/hosts":                   &FileSpec{Path: "/etc/hosts"},
-		"known_host db (IPv4)":              &KnownHostSpec{Hosts: []string{"db"}},
-	}}
-	for v6, want := range map[bool][][]string{
-		false: {{"db", "db.internal"}, {"sb"}},
-		true:  {{"v6"}},
-	} {
-		got := declaredEntries(c, v6)
-		slices.SortFunc(got, func(x, y []string) int { return strings.Compare(x[0], y[0]) })
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("IPv6 %v: %q, want %q", v6, got, want)
+	// A line that is another entry's in the config stays, and only that.
+	declared := map[string]any{}
+	for _, s := range []*HostsEntrySpec{{Address: "10.0.0.3", Names: []string{"x", "DB"}}, {Address: "fd00::3", Names: []string{"db"}}} {
+		if err := s.Normalize(); err != nil {
+			t.Fatal(err)
 		}
+		declared[hostsEntryType+" "+HostsEntry.ID(s)] = s
 	}
-	// The names of an entry's ID, as it builds them.
-	s := &HostsEntrySpec{Address: "10.0.0.2", Names: []string{"DB.Internal", "db"}}
-	if err := s.Normalize(); err != nil {
-		t.Fatal(err)
-	}
-	c.Declared = map[string]any{hostsEntryType + " " + HostsEntry.ID(s): s}
-	if got := declaredEntries(c, false); !reflect.DeepEqual(got, [][]string{{"db", "db.internal"}}) {
-		t.Errorf("from the ID: %q", got)
-	}
-}
-
-// An untouched file, such as a template cloud-init does not render from,
-// is its own restore: Create records its originals all the same.
-func TestRestoreNamesOfAnUntouchedFile(t *testing.T) {
-	const redhat = "## template:jinja\n{#\n  manage_etc_hosts: True\n-#}\n# The following lines are desirable for IPv4 capable hosts\n127.0.0.1 {{fqdn}} {{hostname}}\n127.0.0.1 localhost.localdomain localhost\n127.0.0.1 localhost4.localdomain4 localhost4\n\n::1 {{fqdn}} {{hostname}}\n::1 localhost.localdomain localhost\n::1 localhost6.localdomain6 localhost6\n\n"
-	for _, r := range []nameRule{
-		hrule(t, "127.0.0.1", "localhost"),
-		hrule(t, "127.0.0.1", "localhost.localdomain", "localhost"),
-		hrule(t, "10.0.0.1", "localhost4"),
-		hrule(t, "::1", "localhost6", "localhost"),
-		hrule(t, "10.0.0.1", "db"),
-	} {
-		_, orig := convergeNames([]byte(redhat), r)
-		if got := restoreNames([]byte(redhat), r, orig); string(got) != redhat {
-			t.Errorf("%q: %q", r.Want, got)
-		}
+	const in = "10.0.0.3 db X\n10.0.0.20 db\n10.0.0.4 x db y\n"
+	if got, want := string(removeNames([]byte(in), db, declared)), "10.0.0.3 db X\n10.0.0.4 x y\n"; got != want {
+		t.Errorf("beside another entry: %q, want %q", got, want)
 	}
 }
 
@@ -617,19 +423,10 @@ func TestHostsEntryDesiredLine(t *testing.T) {
 	}
 }
 
-// origText shows originals in test failures.
-func origText(orig []origLine) string {
-	var b strings.Builder
-	for _, o := range orig {
-		fmt.Fprintf(&b, "%d:%q after %q; ", o.Index, o.Text, o.Prev)
-	}
-	return b.String()
-}
-
 // Random files of lines that hold the names in every way: converging twice
-// equals once, restoring after converging gives the file back, and
-// restoring twice equals once.
-func TestConvergeAndRestoreNamesRandom(t *testing.T) {
+// equals once, and removing the names gives the same file before and after,
+// with none of them left.
+func TestConvergeAndRemoveNamesRandom(t *testing.T) {
 	pool := []string{
 		"a", "# c", "", "  ", "10.0.0.1 db", "10.0.0.2 x db", "10.0.0.3 db x # c",
 		"10.0.0.4 DB", "fd00::1 db", "10.0.0.9 db.tend.test db", "10.0.0.9\tdb.tend.test", "\t10.0.0.6\tx\tdb",
@@ -654,16 +451,13 @@ func TestConvergeAndRestoreNamesRandom(t *testing.T) {
 		}
 		in := b.String()
 		r := rules[rng.IntN(len(rules))]
-		out, orig := convergeNames([]byte(in), r)
-		if again, _ := convergeNames(out, r); string(again) != string(out) {
+		out := convergeNames([]byte(in), r)
+		if again := convergeNames(out, r); string(again) != string(out) {
 			t.Fatalf("%q in %q: converging twice: %q, then %q", r.Want, in, out, again)
 		}
-		restored := restoreNames(out, r, orig)
-		if string(restored) != in {
-			t.Fatalf("%q in %q: converged %q, restored %q", r.Want, in, out, restored)
-		}
-		if again := restoreNames(restored, r, orig); string(again) != string(restored) {
-			t.Fatalf("%q in %q: restoring twice: %q", r.Want, in, again)
+		removed := removeNames(out, r, nil)
+		if want := removeNames([]byte(in), r, nil); string(removed) != string(want) || len(entryLines(removed, r)) != 0 {
+			t.Fatalf("%q in %q: converged %q, removed %q, want %q", r.Want, in, out, removed, want)
 		}
 	}
 }

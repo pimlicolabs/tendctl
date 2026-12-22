@@ -3,11 +3,15 @@ package resources
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/pimlicolabs/tendctl/pkg/state"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 func TestCheckBranchName(t *testing.T) {
@@ -100,28 +104,6 @@ func TestGitBareRepoNormalize(t *testing.T) {
 	}
 }
 
-func TestGitBareRepoHead(t *testing.T) {
-	const id = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-	for _, tc := range []struct {
-		head, branch string
-		set          []string
-	}{
-		{"refs/heads/main", "main", []string{"symbolic-ref", "HEAD", "refs/heads/main"}},
-		{"refs/heads/master", "master", []string{"symbolic-ref", "HEAD", "refs/heads/master"}},
-		{"refs/heads/feature/x", "feature/x", []string{"symbolic-ref", "HEAD", "refs/heads/feature/x"}},
-		// HEAD naming no branch shows as is, and is put back as is.
-		{"refs/tags/v1", "refs/tags/v1", []string{"symbolic-ref", "HEAD", "refs/tags/v1"}},
-		{id, id, []string{"update-ref", "--no-deref", "HEAD", id}},
-	} {
-		if got := headBranch(tc.head); got != tc.branch {
-			t.Errorf("headBranch(%q) = %q, want %q", tc.head, got, tc.branch)
-		}
-		if got := setHeadArgs(tc.head); !reflect.DeepEqual(got, tc.set) {
-			t.Errorf("setHeadArgs(%q) = %q, want %q", tc.head, got, tc.set)
-		}
-	}
-}
-
 func TestGitBareRepoDesired(t *testing.T) {
 	s, err := decodeGitBareRepo(`{"path":"/srv/app.git","user":"git","default_branch":"trunk"}`)
 	if err != nil {
@@ -133,23 +115,98 @@ func TestGitBareRepoDesired(t *testing.T) {
 	}
 }
 
-func TestGitBareRepoDeleteChoice(t *testing.T) {
-	adopted := gitBareRepoData{Head: "refs/heads/master", Owner: "0:0"}
-	for _, tc := range []struct {
-		own    state.Ownership
-		d      gitBareRepoData
-		delete bool
-	}{
-		{state.Owned, gitBareRepoData{}, true},
-		{state.Adopted, adopted, false},
-		// Found by the apply while the plan, made without git, said create.
-		{state.Owned, adopted, false},
-		// An adopted record always has an owner; without one, it is still
-		// adopted.
-		{state.Adopted, gitBareRepoData{}, false},
-	} {
-		if got := deletesRepo(tc.own, tc.d); got != tc.delete {
-			t.Errorf("%s %+v: deletes %v, want %v", tc.own, tc.d, got, tc.delete)
+// TestRemoveRepo: removal deletes the repository, but what a resource
+// staying in the config manages in it, and follows no link.
+func TestRemoveRepo(t *testing.T) {
+	outside := t.TempDir()
+	kept := filepath.Join(outside, "f")
+	path := filepath.Join(t.TempDir(), "app")
+	write := func(p string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
 		}
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(kept)
+	hook, old := filepath.Join(path, "hooks/post-receive"), filepath.Join(path, "hooks/update")
+	c := &resource.Ctx{Managed: map[string]bool{path: true, hook: true, old: true}, Leaving: map[string]bool{path: true, old: true}}
+	for _, tc := range []struct {
+		c    *resource.Ctx
+		want []string // what is left of path
+	}{
+		{c, []string{hook}},
+		{&resource.Ctx{}, nil},
+		{c, nil}, // gone already
+	} {
+		if tc.c == c && tc.want != nil {
+			write(hook)
+			write(old)
+			write(filepath.Join(path, "HEAD"))
+			if err := os.Symlink(outside, filepath.Join(path, "objects")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := removeRepo(tc.c, path); err != nil {
+			t.Fatal(err)
+		}
+		var left []string
+		filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				left = append(left, p)
+			}
+			return nil
+		})
+		if !reflect.DeepEqual(left, tc.want) {
+			t.Errorf("left %q, want %q", left, tc.want)
+		}
+		if tc.want == nil {
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Errorf("%s: %v", path, err)
+			}
+		}
+	}
+	// A checkout reached through a link: the link goes, not what it names.
+	if err := os.Symlink(outside, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeRepo(&resource.Ctx{}, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Errorf("%s: %v", path, err)
+	}
+	if _, err := os.Lstat(kept); err != nil {
+		t.Errorf("removal followed a link: %v", err)
+	}
+}
+
+// TestGitBareRepoReadWithoutGit: a directory is there, to be adopted, also
+// while git is missing.
+func TestGitBareRepoReadWithoutGit(t *testing.T) {
+	bin := t.TempDir()
+	if getent, err := exec.LookPath("getent"); err != nil {
+		t.Skip("needs getent")
+	} else if err := os.Symlink(getent, filepath.Join(bin, "getent")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	c := &resource.Ctx{Context: t.Context()}
+	path := filepath.Join(t.TempDir(), "app.git")
+	s := &GitBareRepoSpec{Path: path, User: "root", DefaultBranch: "main"}
+	if _, exists, err := (gitBareRepoImpl{}).Read(c, s); exists || err != nil {
+		t.Fatalf("nothing there: %v, %v", exists, err)
+	}
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	o, exists, err := gitBareRepoImpl{}.Read(c, s)
+	if err != nil || !exists || o.DefaultBranch != gitUnknown || len(o.Owners) != 1 {
+		t.Fatalf("%+v, %v, %v", o, exists, err)
+	}
+	if _, err := (gitBareRepoImpl{}).Create(c, s, &o); err == nil || !strings.Contains(err.Error(), "git is not installed") {
+		t.Fatalf("create: %v", err)
 	}
 }

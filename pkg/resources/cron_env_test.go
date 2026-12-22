@@ -2,7 +2,7 @@ package resources
 
 import (
 	"encoding/json"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -147,101 +147,61 @@ func TestFindVar(t *testing.T) {
 }
 
 // TestConvergeAndRemoveVar converges the variable, converges again
-// (nothing changes) and removes it: the crontab is as it was.
+// (nothing changes) and removes it: its line goes, whoever wrote it, and no
+// other.
 func TestConvergeAndRemoveVar(t *testing.T) {
 	s := &CronEnvSpec{User: "tend-cron", Name: "MAILTO", Value: "ops@example.com"}
 	for _, tc := range []struct {
-		name  string
-		lines []string
-		out   []string
-		d     cronEnvData
+		name                string
+		lines, out, removed []string
 	}{
-		{"empty", nil, []string{`MAILTO="ops@example.com"`}, cronEnvData{}},
-		{"on top, over a marker", []string{"# tend: x", "@daily x"}, []string{`MAILTO="ops@example.com"`, "# tend: x", "@daily x"}, cronEnvData{}},
-		{"adopted as it is", []string{"MAILTO = ops@example.com", "@daily x"}, []string{"MAILTO = ops@example.com", "@daily x"}, cronEnvData{Line: "MAILTO = ops@example.com"}},
-		{"adopted, the last of two above every entry", []string{"MAILTO=me@example.com", "MAILTO = ops@example.com", "@daily x"}, []string{"MAILTO=me@example.com", "MAILTO = ops@example.com", "@daily x"}, cronEnvData{Line: "MAILTO = ops@example.com"}},
+		{"empty", nil, []string{`MAILTO="ops@example.com"`}, nil},
+		{"on top, over a marker", []string{"# tend: x", "@daily x"}, []string{`MAILTO="ops@example.com"`, "# tend: x", "@daily x"}, []string{"# tend: x", "@daily x"}},
+		{"there as it is", []string{"MAILTO = ops@example.com", "@daily x"}, []string{"MAILTO = ops@example.com", "@daily x"}, []string{"@daily x"}},
+		{"the last of two above every entry", []string{"MAILTO=me@example.com", "MAILTO = ops@example.com", "@daily x"}, []string{"MAILTO=me@example.com", "MAILTO = ops@example.com", "@daily x"}, []string{"MAILTO=me@example.com", "@daily x"}},
 		{
 			"one under an entry is someone's own: one goes on top",
 			[]string{"@daily x", "MAILTO = me@example.com"},
 			[]string{`MAILTO="ops@example.com"`, "@daily x", "MAILTO = me@example.com"},
-			cronEnvData{},
+			[]string{"@daily x", "MAILTO = me@example.com"},
 		},
 		{
-			"adopted, rewritten; a later one stays",
+			"rewritten; a later one stays",
 			[]string{"MAILTO = me@example.com", "cron_tz = Europe/Amsterdam", "@daily x", "MAILTO=late@example.com"},
 			[]string{`MAILTO="ops@example.com"`, "cron_tz = Europe/Amsterdam", "@daily x", "MAILTO=late@example.com"},
-			cronEnvData{Line: "MAILTO = me@example.com"},
+			[]string{"cron_tz = Europe/Amsterdam", "@daily x", "MAILTO=late@example.com"},
 		},
 	} {
-		out, d, err := convergeVar(tc.lines, s)
-		if err != nil || !reflect.DeepEqual(out, tc.out) || d != tc.d {
-			t.Errorf("%s: %q, %+v, %v; want %q, %+v", tc.name, out, d, err, tc.out, tc.d)
+		out, err := convergeVar(tc.lines, s)
+		if err != nil || !slices.Equal(out, tc.out) {
+			t.Errorf("%s: %q, %v; want %q", tc.name, out, err, tc.out)
 			continue
 		}
-		if again, _, err := convergeVar(out, s); err != nil || !reflect.DeepEqual(again, out) {
+		if again, err := convergeVar(out, s); err != nil || !slices.Equal(again, out) {
 			t.Errorf("%s: converged again: %q, %v", tc.name, again, err)
 		}
-		removed, err := removeVar(out, s, d)
-		if err != nil || strings.Join(removed, "\n") != strings.Join(tc.lines, "\n") {
-			t.Errorf("%s: removed: %q, %v", tc.name, removed, err)
-		}
-		if again, err := removeVar(removed, s, d); err != nil || !reflect.DeepEqual(again, removed) {
-			t.Errorf("%s: removed again: %q, %v", tc.name, again, err)
+		removed, err := removeVar(out, s)
+		if err != nil || !slices.Equal(removed, tc.removed) {
+			t.Errorf("%s: removed: %q, %v; want %q", tc.name, removed, err, tc.removed)
 		}
 	}
-	// Deleted by hand: nothing to put back, nothing added.
-	if got, err := removeVar([]string{"@daily x"}, s, cronEnvData{Line: "MAILTO=me"}); err != nil || !reflect.DeepEqual(got, []string{"@daily x"}) {
+	// Deleted by hand already: nothing changes.
+	if got, err := removeVar([]string{"@daily x"}, s); err != nil || !slices.Equal(got, []string{"@daily x"}) {
 		t.Errorf("deleted by hand: %q, %v", got, err)
 	}
 }
 
-// TestCronEnvOthersLines: lines someone adds or deletes beside tend's.
-func TestCronEnvOthersLines(t *testing.T) {
-	const job = "0 0 31 2 * true"
+// TestCronEnvLineUnderTends: a line someone adds under tend's, above every
+// entry: cron uses theirs, and tend cannot tell its own line: it changes and
+// removes nothing.
+func TestCronEnvLineUnderTends(t *testing.T) {
 	off := &CronEnvSpec{User: "tend-cron", Name: "MAILTO", Value: ""}
-
-	// An earlier line someone adds above the one tend created: cron uses
-	// tend's, nothing changes, and removal deletes tend's alone.
-	out, d, err := convergeVar([]string{job}, off)
-	if want := []string{`MAILTO=""`, job}; err != nil || !reflect.DeepEqual(out, want) || d != (cronEnvData{}) {
-		t.Fatalf("created: %q, %+v, %v", out, d, err)
-	}
-	earlier := []string{"MAILTO=me@example.com", `MAILTO=""`, job}
-	if again, _, err := convergeVar(earlier, off); err != nil || !reflect.DeepEqual(again, earlier) {
-		t.Errorf("an earlier line: converged %q, %v", again, err)
-	}
-	if removed, err := removeVar(earlier, off, d); err != nil || !reflect.DeepEqual(removed, []string{"MAILTO=me@example.com", job}) {
-		t.Errorf("an earlier line: removed %q, %v", removed, err)
-	}
-
-	// A line someone adds under tend's, above every entry: cron uses theirs,
-	// and tend cannot tell its own line: it changes and removes nothing.
-	later := []string{`MAILTO=""`, "MAILTO=me@example.com", job}
+	lines := []string{`MAILTO=""`, "MAILTO=me@example.com", "0 0 31 2 * true"}
 	const two = `tend-cron's crontab sets MAILTO 2 times above its first entry: delete the extra lines`
-	if _, _, err := convergeVar(later, off); err == nil || err.Error() != two {
-		t.Errorf("a line under tend's: converged, %v", err)
+	if _, err := convergeVar(lines, off); err == nil || err.Error() != two {
+		t.Errorf("converged, %v", err)
 	}
-	if _, err := removeVar(later, off, d); err == nil || err.Error() != two {
-		t.Errorf("a line under tend's: removed, %v", err)
-	}
-
-	// The adopted line deleted by hand: a line under an entry is someone's
-	// own, never rewritten; a line goes on top, and removal puts back the
-	// adopted one there.
-	me := &CronEnvSpec{User: "tend-cron", Name: "MAILTO", Value: "me@example.com"}
-	fixture := []string{"MAILTO=me@example.com", job, "MAILTO=late@example.com", "0 0 30 2 * true"}
-	out, d, err = convergeVar(fixture, me)
-	if err != nil || !reflect.DeepEqual(out, fixture) || d != (cronEnvData{Line: "MAILTO=me@example.com"}) {
-		t.Fatalf("adopted: %q, %+v, %v", out, d, err)
-	}
-	if i, err := findVar(fixture[1:], me); err != nil || i != -1 {
-		t.Errorf("the adopted line deleted: found %d, %v", i, err)
-	}
-	out, _, err = convergeVar(fixture[1:], me)
-	if want := append([]string{`MAILTO="me@example.com"`}, fixture[1:]...); err != nil || !reflect.DeepEqual(out, want) {
-		t.Errorf("the adopted line deleted: converged %q, %v; want %q", out, err, want)
-	}
-	if removed, err := removeVar(out, me, d); err != nil || !reflect.DeepEqual(removed, fixture) {
-		t.Errorf("the adopted line deleted: removed %q, %v", removed, err)
+	if _, err := removeVar(lines, off); err == nil || err.Error() != two {
+		t.Errorf("removed, %v", err)
 	}
 }
