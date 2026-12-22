@@ -9,13 +9,12 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // SystemdServiceSpec is a systemd unit, optionally with its unit file.
 type SystemdServiceSpec struct {
 	Name          string `hcl:"name" json:"name" doc:"Unit name. Without a suffix, \".service\" is added."`
-	UnitFile      string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage a unit a package installs."`
+	UnitFile      string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. Taken out of the config, it leaves the file in place until the resource is removed."`
 	Enabled       *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true."`
 	Running       *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true."`
 	TriggerAction string `hcl:"trigger_action,optional" json:"trigger_action,omitempty" doc:"What a change to a resource in triggers does while it runs: \"restart\" (default) or \"reload\"."`
@@ -54,9 +53,10 @@ func (s *SystemdServiceSpec) Normalize() error {
 	return nil
 }
 
-func (s *SystemdServiceSpec) unitPath() string {
-	return filepath.Join("/etc/systemd/system", s.Name)
-}
+// unitDir holds the unit files tend writes. Unit tests point it elsewhere.
+var unitDir = "/etc/systemd/system"
+
+func (s *SystemdServiceSpec) unitPath() string { return filepath.Join(unitDir, s.Name) }
 
 type unitObserved struct {
 	// UnitSHA256 is set when the spec manages the unit file.
@@ -66,21 +66,22 @@ type unitObserved struct {
 }
 
 type unitData struct {
-	// Backup holds an adopted unit file that tend replaced.
-	Backup string `json:"backup,omitempty"`
-	// WroteFile is set when tend created the unit file.
-	WroteFile bool `json:"wrote_file,omitempty"`
-	// The adopted unit's state, restored when it is removed.
-	Enabled bool `json:"enabled,omitempty"`
-	Running bool `json:"running,omitempty"`
+	// HadFile is set when something was at the unit file's path before tend
+	// managed the unit. Otherwise a file there with tend's mark is one tend
+	// wrote for this resource, also when unit_file left the spec since.
+	HadFile bool `json:"had_file,omitempty"`
 }
 
 type unitImpl struct{}
 
 // SystemdService manages a systemd unit.
 var SystemdService = resource.Define[SystemdServiceSpec, unitObserved, unitData]("systemd_service",
-	"A systemd unit: its unit file, whether it starts at boot and whether it runs. Removing a unit tend created stops, disables and deletes it; removing an adopted unit restores its unit file and state.",
+	"A systemd unit: its unit file, whether it starts at boot and whether it runs. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is.",
 	false, unitImpl{})
+
+// Setting: without a unit file only the unit's state is managed. Whoever
+// provides the unit, such as a package, decides whether it is there.
+func (unitImpl) Setting(c *resource.Ctx, s *SystemdServiceSpec) bool { return s.UnitFile == "" }
 
 func (unitImpl) ID(s *SystemdServiceSpec) string {
 	if s.User != "" {
@@ -174,30 +175,56 @@ func (unitImpl) Desired(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, e
 }
 
 func (unitImpl) Create(c *resource.Ctx, s *SystemdServiceSpec, existing *unitObserved) (unitData, error) {
-	var d unitData
+	fi, err := lstat(s.unitPath())
+	if err != nil {
+		return unitData{}, err
+	}
+	var cur unitObserved
 	if existing != nil {
-		d.Enabled, d.Running = existing.Enabled, existing.Running
+		cur = *existing
 	}
-	if s.UnitFile != "" {
-		if _, err := os.Stat(s.unitPath()); err == nil {
-			b, err := moveToBackup(c, s.unitPath(), s.unitPath())
-			if err != nil {
-				return d, err
-			}
-			d.Backup = b
-		} else {
-			d.WroteFile = true
+	if err := applyUnit(c, s, cur); err != nil {
+		// A new unit that does not start goes again: left behind, the next
+		// apply would adopt it as someone else's.
+		if s.UnitFile != "" && existing == nil {
+			err = errors.Join(err, deleteUnit(c, s, false))
 		}
-		if err := writeUnit(c, s); err != nil {
-			return d, err
-		}
+		return unitData{}, err
 	}
-	return d, convergeUnit(c, s, false)
+	return unitData{HadFile: fi != nil}, nil
 }
 
+// applyUnit writes the unit file when it differs from cur, and sets the
+// unit's state. A running unit whose file changed is restarted.
+func applyUnit(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved) error {
+	changed := s.UnitFile != "" && cur.UnitSHA256 != sha256Hex([]byte(s.UnitFile))
+	if changed {
+		if err := writeUnit(c, s); err != nil {
+			return err
+		}
+	}
+	return convergeUnit(c, s, changed)
+}
+
+// writeUnit writes the unit file, marked as tend's when it is new, and makes
+// systemd read it.
 func writeUnit(c *resource.Ctx, s *SystemdServiceSpec) error {
+	fi, err := lstat(s.unitPath())
+	if err != nil {
+		return err
+	}
 	if err := writeFile(s.unitPath(), []byte(s.UnitFile), meta{Mode: "0644", Owner: "root", Group: "root"}, nil, ""); err != nil {
 		return err
+	}
+	if fi == nil {
+		f, err := os.Open(s.unitPath())
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err := markCreated(f); err != nil {
+			return err
+		}
 	}
 	return daemonReload(c)
 }
@@ -227,13 +254,7 @@ func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, restart bool) error {
 }
 
 func (unitImpl) Update(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved, _ unitData) error {
-	changedFile := s.UnitFile != "" && cur.UnitSHA256 != sha256Hex([]byte(s.UnitFile))
-	if changedFile {
-		if err := writeUnit(c, s); err != nil {
-			return err
-		}
-	}
-	return convergeUnit(c, s, changedFile)
+	return applyUnit(c, s, cur)
 }
 
 func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec) error {
@@ -244,41 +265,53 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec) error {
 	return err
 }
 
+// Delete stops, disables and deletes the unit. Without unit_file it leaves
+// the unit as it is, unless tend wrote its file while unit_file was set: that
+// file goes, and a unit the file hid, such as a package's, takes over the
+// state.
 func (unitImpl) Delete(c *resource.Ctx, s *SystemdServiceSpec, d unitData) error {
-	own := state.Owned // TODO(ownership): remove
-	if own == state.Owned {
-		s.systemctl(c, "disable", "--now", s.Name)
-		if s.UnitFile == "" {
-			return nil
-		}
-		if err := removeFile(s.unitPath()); err != nil {
-			return err
-		}
-		if err := daemonReload(c); err != nil {
-			return err
-		}
-		c.Exec("systemctl", "reset-failed", s.Name)
+	if s.UnitFile != "" {
+		return deleteUnit(c, s, staying(c, s.unitPath()))
+	}
+	if wrote, err := s.wroteUnit(c, d); err != nil || !wrote {
+		return err
+	}
+	if err := deleteUnit(c, s, false); err != nil {
+		return err
+	}
+	if _, exists, err := (unitImpl{}).Read(c, s); err != nil || !exists {
+		return err
+	}
+	return convergeUnit(c, s, false)
+}
+
+// wroteUnit reports whether the unit's file is one tend wrote for this
+// resource and no other resource, such as a file, has taken over.
+func (s *SystemdServiceSpec) wroteUnit(c *resource.Ctx, d unitData) (bool, error) {
+	if s.User != "" || d.HadFile || c.Managed[s.unitPath()] {
+		return false, nil
+	}
+	if fi, err := lstat(s.unitPath()); err != nil || fi == nil {
+		return false, err
+	}
+	return createdByTend(s.unitPath())
+}
+
+// deleteUnit stops and disables the unit and deletes its file, unless
+// keepFile is set: another resource in the config manages that file.
+func deleteUnit(c *resource.Ctx, s *SystemdServiceSpec, keepFile bool) error {
+	s.systemctl(c, "disable", "--now", s.Name)
+	if keepFile {
 		return nil
 	}
-	// Adopted: put back the unit file and the state it had.
-	switch {
-	case d.Backup != "":
-		if err := restoreBackup(d.Backup, s.unitPath()); err != nil {
-			return err
-		}
-	case d.WroteFile:
-		if err := removeFile(s.unitPath()); err != nil {
-			return err
-		}
+	if err := removeFile(s.unitPath()); err != nil {
+		return err
 	}
-	if d.Backup != "" || d.WroteFile {
-		if err := daemonReload(c); err != nil {
-			return err
-		}
+	if err := daemonReload(c); err != nil {
+		return err
 	}
-	orig := *s
-	orig.UnitFile, orig.Enabled, orig.Running = "", &d.Enabled, &d.Running
-	return convergeUnit(c, &orig, false)
+	c.Exec("systemctl", "reset-failed", s.Name)
+	return nil
 }
 
 // systemdRunDir is the directory systemd makes when it boots the host,

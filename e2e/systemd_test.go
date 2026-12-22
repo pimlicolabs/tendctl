@@ -76,27 +76,161 @@ func TestSystemdServiceLifecycle(t *testing.T) {
 	})
 }
 
-func TestAdoptedServiceIsRestored(t *testing.T) {
+// Without unit_file, tend sets the state of someone else's unit: there is
+// nothing to adopt, and removing it leaves the state, without a decision.
+func TestSystemdServiceState(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		// A service set up by hand, enabled and running.
-		h.fixture(`printf '[Service]\nExecStart=/usr/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/tend-fixture.service && systemctl daemon-reload && systemctl enable --now tend-fixture 2>/dev/null`,
-			"systemctl disable --now tend-fixture 2>/dev/null; rm -f /etc/systemd/system/tend-fixture.service; systemctl daemon-reload")
+		h.unit("/etc/systemd/system/tend-fixture.service", "infinity")
+		h.sh("systemctl enable --now tend-fixture 2>/dev/null")
 		g := h.graph(`
 systemd_service "fixture" {
   name    = "tend-fixture"
   enabled = false
   running = false
 }`)
-		if got := summary(h.apply(g)); got != "systemd_service.fixture:create(adopt)" {
+		if got := summary(h.apply(g)); got != "systemd_service.fixture:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("systemctl is-enabled tend-fixture; systemctl is-active tend-fixture || true"); got != "disabled\ninactive\n" {
+		state := func() string {
+			return h.sh("systemctl is-enabled tend-fixture; systemctl is-active tend-fixture || true")
+		}
+		if got := state(); got != "disabled\ninactive\n" {
 			t.Fatalf("state: %q", got)
 		}
-		h.apply(h.graph(""))
-		if got := h.sh("systemctl is-enabled tend-fixture; systemctl is-active tend-fixture"); got != "enabled\nactive\n" {
-			t.Fatalf("not restored: %q", got)
+		if got := summary(h.apply(h.graph(""))); got != "systemd_service.fixture:delete" {
+			t.Fatalf("got %s", got)
 		}
+		if got := state(); got != "disabled\ninactive\n" || !h.exists("/etc/systemd/system/tend-fixture.service") {
+			t.Fatalf("after removal: %q", got)
+		}
+	})
+}
+
+// unit is a fixture: a service made by hand, which sleeps for the given time.
+func (h *host) unit(path, sleep string) {
+	h.t.Helper()
+	name := path[strings.LastIndex(path, "/")+1:]
+	h.fixture(`printf '[Service]\nExecStart=/usr/bin/sleep `+sleep+`\n[Install]\nWantedBy=multi-user.target\n' > `+path+` && systemctl daemon-reload`,
+		"systemctl disable --now "+name+" 2>/dev/null; rm -f "+path+" /etc/systemd/system/"+name+"; systemctl daemon-reload")
+}
+
+// sleepService is a systemd_service.s with a unit file that sleeps for the
+// given time, or without unit_file for "".
+func sleepService(h *host, name, sleep string) *graph.Graph {
+	src := "systemd_service \"s\" {\n  name = \"" + name + "\"\n"
+	if sleep != "" {
+		src += "  unit_file = <<-EOT\n    [Service]\n    ExecStart=/usr/bin/sleep " + sleep + "\n    [Install]\n    WantedBy=multi-user.target\n  EOT\n"
+	}
+	return h.graph(src + "}\n")
+}
+
+// sleeping is what the service's process sleeps for, "" when it does not run.
+func sleeping(h *host, name string) string {
+	h.t.Helper()
+	return strings.TrimSpace(h.sh("pid=$(systemctl show -p MainPID --value " + name + "); [ \"$pid\" = 0 ] || tr '\\0' ' ' < /proc/$pid/cmdline | cut -d' ' -f2"))
+}
+
+func TestSystemdServiceAdopted(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const file = "/etc/systemd/system/tend-theirs.service"
+		h.unit(file, "10001")
+		h.sh("systemctl enable --now tend-theirs 2>/dev/null")
+		g := sleepService(h, "tend-theirs", "10002")
+		if got := summary(h.apply(g)); got != "systemd_service.s:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		// It runs from the new file.
+		if got := sleeping(h, "tend-theirs"); got != "10002" {
+			t.Fatalf("sleeps for %q", got)
+		}
+
+		h.undecided(h.graph(""), "systemd_service.s")
+		if got := summary(h.apply(h.graph(removed("systemd_service.s", "forget")))); got != "systemd_service.s:forget" {
+			t.Fatalf("got %s", got)
+		}
+		if got := sleeping(h, "tend-theirs"); got != "10002" || !h.exists(file) {
+			t.Fatalf("forgotten: sleeps for %q", got)
+		}
+
+		if got := summary(h.apply(g)); got != "systemd_service.s:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := summary(h.apply(h.graph(removed("systemd_service.s", "delete")))); got != "systemd_service.s:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := strings.TrimSpace(h.sh("systemctl show -p LoadState --value tend-theirs")); got != "not-found" || h.exists(file) {
+			t.Fatalf("left: %s", got)
+		}
+	})
+}
+
+// A unit file whose unit_file left the config stays while the resource does,
+// and goes with it. A unit that the file hid, such as a package's, then
+// keeps the state.
+func TestSystemdUnitFileDropped(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		drop := func(name string) {
+			t.Helper()
+			file := "/etc/systemd/system/" + name + ".service"
+			if got := summary(h.apply(sleepService(h, name, ""))); got != "" {
+				t.Fatalf("dropped: %s", got)
+			}
+			if !h.exists(file) || sleeping(h, name) != "10002" {
+				t.Fatalf("dropped: sleeps for %q", sleeping(h, name))
+			}
+			if got := summary(h.apply(h.graph(""))); got != "systemd_service.s:delete" {
+				t.Fatalf("got %s", got)
+			}
+			if h.exists(file) {
+				t.Fatal("unit file left behind")
+			}
+		}
+
+		h.apply(sleepService(h, "tend-dropped", "10002"))
+		drop("tend-dropped")
+		if got := strings.TrimSpace(h.sh("systemctl show -p LoadState --value tend-dropped")); got != "not-found" {
+			t.Fatalf("still loaded: %q", got)
+		}
+
+		h.unit("/usr/lib/systemd/system/tend-packaged.service", "10001")
+		if got := summary(h.apply(sleepService(h, "tend-packaged", "10002"))); got != "systemd_service.s:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		drop("tend-packaged")
+		if got := h.sh("systemctl is-enabled tend-packaged; systemctl is-active tend-packaged"); got != "enabled\nactive\n" || sleeping(h, "tend-packaged") != "10001" {
+			t.Fatalf("the package's unit: %q, sleeps for %q", got, sleeping(h, "tend-packaged"))
+		}
+	})
+}
+
+// A new unit that does not start leaves nothing behind, so the next apply
+// makes it as tend's own.
+func TestSystemdServiceFailedCreate(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		cfg := func(cmd string) *graph.Graph {
+			return h.graph(`
+systemd_service "s" {
+  name      = "tend-fails"
+  unit_file = <<-EOT
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/usr/bin/env ` + cmd + `
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+}`)
+		}
+		if err := mountApplyErr(h, cfg("false")); err == nil || !strings.Contains(err.Error(), "tend-fails") {
+			t.Fatalf("apply: %v", err)
+		}
+		if got := h.sh("ls -A /etc/systemd/system /etc/systemd/system/multi-user.target.wants | grep tend-fails || true; systemctl show -p LoadState --value tend-fails"); got != "not-found\n" {
+			t.Fatalf("left: %s", got)
+		}
+		if got := summary(h.apply(cfg("true"))); got != "systemd_service.s:create" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(""))
 	})
 }
 
@@ -190,15 +324,15 @@ systemd_service "mine" {
   name = "tend-user"
   user = "tend-linger"
 }`)
-		if got := summary(h.apply(g)); got != "systemd_service.mine:create(adopt)" {
+		if got := summary(h.apply(g)); got != "systemd_service.mine:create" {
 			t.Fatalf("got %s", got)
 		}
 		if got := userctl(); got != "enabled\nactive\n" {
 			t.Fatalf("after apply: %q", got)
 		}
 		h.apply(h.graph(""))
-		if got := userctl(); got != "disabled\ninactive\n" {
-			t.Fatalf("not restored: %q", got)
+		if got := userctl(); got != "enabled\nactive\n" {
+			t.Fatalf("after removal: %q", got)
 		}
 	})
 }

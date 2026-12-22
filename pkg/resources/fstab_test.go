@@ -155,26 +155,20 @@ func TestFstabPasswordHidden(t *testing.T) {
 	}
 }
 
-// TestFstabConverge converges and restores entries through lines.go, as
-// mount does: duplicates go, one line is kept, all come back.
+// TestFstabConverge converges entries through lines.go, as mount does:
+// duplicates go and one line is kept.
 func TestFstabConverge(t *testing.T) {
 	orig := "# fstab\n/dev/vdb1 /data/ ext4 defaults 0 2\nUUID=x / ext4 defaults 0 1\n/dev/vdb1\t/data\text4 defaults\n"
 	line := "/dev/vdb1 /data ext4 noatime 0 2"
 	r := fstabRule(fstabMountKey, "/data", &line)
-	out, origLines := convergeLines([]byte(orig), r)
+	out, _ := convergeLines([]byte(orig), r)
 	if want := "# fstab\n" + line + "\nUUID=x / ext4 defaults 0 1\n"; string(out) != want {
 		t.Fatalf("converged: %q, want %q", out, want)
 	}
-	if len(origLines) != 2 {
-		t.Fatalf("originals: %+v", origLines)
-	}
-	if back := restoreLines(out, r, origLines); string(back) != orig {
-		t.Fatalf("restored: %q, want %q", back, orig)
-	}
 	// A new entry goes at the end, after a missing final newline.
-	out, origLines = convergeLines([]byte("UUID=x / ext4 defaults 0 1"), r)
-	if string(out) != "UUID=x / ext4 defaults 0 1\n"+line+"\n" || len(origLines) != 0 {
-		t.Fatalf("added: %q %+v", out, origLines)
+	out, _ = convergeLines([]byte("UUID=x / ext4 defaults 0 1"), r)
+	if string(out) != "UUID=x / ext4 defaults 0 1\n"+line+"\n" {
+		t.Fatalf("added: %q", out)
 	}
 	// Absent: every entry goes.
 	out, _ = convergeLines([]byte(orig), fstabRule(fstabMountKey, "/data", nil))
@@ -190,16 +184,10 @@ func TestEditFstab(t *testing.T) {
 	fstabAt(t, path)
 	c := &resource.Ctx{Context: context.Background(), Managed: map[string]bool{}}
 	line := "tmpfs /mnt/x tmpfs defaults 0 0"
-	r := fstabRule(fstabMountKey, "/mnt/x", &line)
-	add := func(b []byte) []byte { out, _ := convergeLines(b, r); return out }
-	drop := func(b []byte) []byte { return restoreLines(b, r, nil) }
+	add, drop := fstabRule(fstabMountKey, "/mnt/x", &line), fstabRule(fstabMountKey, "/mnt/x", nil)
 
-	// A removal leaves a missing file missing; so does an edit that
-	// writes nothing.
-	if err := editFstab(c, drop, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := editFstab(c, func([]byte) []byte { return nil }, false); err != nil {
+	// A removal leaves a missing file missing.
+	if err := editFstab(c, drop); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
@@ -211,7 +199,7 @@ func TestEditFstab(t *testing.T) {
 	if err := os.WriteFile(path, []byte("# fstab\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if err := editFstab(c, add, false); err != nil {
+	if err := editFstab(c, add); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(path); string(b) != "# fstab\n"+line+"\n" {
@@ -223,7 +211,7 @@ func TestEditFstab(t *testing.T) {
 	if err := os.WriteFile(path, []byte(line+"\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if err := editFstab(c, drop, true); err != nil {
+	if err := editFstab(c, drop); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(path); err != nil || len(b) != 0 {

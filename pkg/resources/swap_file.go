@@ -19,7 +19,7 @@ import (
 type SwapFileSpec struct {
 	Path   string `hcl:"path" json:"path" doc:"Absolute path of the swap file, such as \"/swapfile\". Its directory must exist, on ext4, XFS or Btrfs (where tend makes the file no-copy-on-write)."`
 	Size   string `hcl:"size,optional" json:"size,omitempty" doc:"Size in mebibytes or gibibytes: \"512M\", \"2G\". Required unless absent is set."`
-	Absent bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure no swap file is at path: one tend did not make is turned off, taken out of /etc/fstab and deleted. Removing the resource makes it again as it was."`
+	Absent bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure no swap file is at path: one tend did not make is turned off, taken out of /etc/fstab and deleted. Removing the resource then changes nothing."`
 }
 
 var swapSizeRe = regexp.MustCompile(`^([1-9][0-9]*)([MG])$`)
@@ -68,12 +68,13 @@ func (s *SwapFileSpec) rule() lineRule {
 	return fstabRule(fstabSwapKey, s.Path, &line)
 }
 
-// want is the swap file the spec asks for: nil when absent.
-func (s *SwapFileSpec) want() *swapState {
+// want is the swap file the spec asks for, without its fstab entry: the
+// zero value, no file, when absent.
+func (s *SwapFileSpec) want() swapObserved {
 	if s.Absent {
-		return nil
+		return swapObserved{}
 	}
-	return &swapState{Size: s.Size, Mode: "0600", Owner: "root", Active: true}
+	return swapObserved{Size: s.Size, Mode: "0600", Owner: "root", Active: true}
 }
 
 type swapObserved struct {
@@ -86,36 +87,15 @@ type swapObserved struct {
 	Fstab []string `json:"fstab"`
 }
 
-// state is the file o shows, nil when there is none.
-func (o swapObserved) state() *swapState {
-	if o.Size == "" {
-		return nil
-	}
-	return &swapState{Size: o.Size, Mode: o.Mode, Owner: o.Owner, Active: o.Active}
-}
-
-// swapState is a swap file as removal puts it back.
-type swapState struct {
-	Size   string `json:"size"`
-	Mode   string `json:"mode"`
-	Owner  string `json:"owner"`
-	Active bool   `json:"active"`
-}
-
-type swapData struct {
-	// Original is the file tend found, adopted or deleted; nil when there
-	// was none.
-	Original *swapState `json:"original,omitempty"`
-	// Lines are the entries for the file tend replaced or deleted.
-	Lines []origLine `json:"lines,omitempty"`
-}
-
 type swapFileImpl struct{}
 
 // SwapFile manages a swap file.
-var SwapFile = resource.Define[SwapFileSpec, swapObserved, swapData]("swap_file",
-	"A swap file: made fully allocated with mode 0600, formatted with mkswap, turned on, and listed in /etc/fstab. An existing swap file is never formatted again; a new size turns it off, makes it again and turns it back on. Removing one tend made turns it off and deletes it with its fstab line; removing an adopted one, or one made absent, puts it back as it was.",
+var SwapFile = resource.Define[SwapFileSpec, swapObserved, struct{}]("swap_file",
+	"A swap file: made fully allocated with mode 0600, formatted with mkswap, turned on, and listed in /etc/fstab. An existing swap file is never formatted again; a new size turns it off, makes it again and turns it back on. Removing it turns it off and deletes it with its fstab line.",
 	true, swapFileImpl{})
+
+// Setting: absent keeps a file off the host, so there is nothing to delete.
+func (swapFileImpl) Setting(c *resource.Ctx, s *SwapFileSpec) bool { return s.Absent }
 
 func (swapFileImpl) ID(s *SwapFileSpec) string { return s.Path }
 
@@ -129,87 +109,71 @@ func (swapFileImpl) Read(c *resource.Ctx, s *SwapFileSpec) (swapObserved, bool, 
 		return swapObserved{}, false, err
 	}
 	o.Fstab = fstabEntries(content, fstabSwapKey, s.Path)
-	// A swap file that must be absent always exists: tend adopts what it
-	// deletes.
+	// No file is a value too, the one absent wants.
 	return o, s.Absent || o.Size != "", nil
 }
 
 func (swapFileImpl) Desired(c *resource.Ctx, s *SwapFileSpec) (swapObserved, error) {
-	if s.Absent {
-		return swapObserved{Fstab: []string{}}, nil
+	o := s.want()
+	o.Fstab = []string{}
+	if !s.Absent {
+		o.Fstab = append(o.Fstab, s.line())
 	}
-	w := s.want()
-	return swapObserved{Size: w.Size, Mode: w.Mode, Owner: w.Owner, Active: w.Active, Fstab: []string{s.line()}}, nil
+	return o, nil
 }
 
 func (swapFileImpl) Preview(c *resource.Ctx, s *SwapFileSpec) (resource.Preview, error) {
 	return fstabPreview(c, s.rule())
 }
 
-func (swapFileImpl) Create(c *resource.Ctx, s *SwapFileSpec, existing *swapObserved) (swapData, error) {
-	var cur swapObserved
+func (swapFileImpl) Create(c *resource.Ctx, s *SwapFileSpec, existing *swapObserved) (struct{}, error) {
+	var none struct{}
 	if existing != nil {
-		cur = *existing
+		return none, convergeSwapFile(c, s, *existing)
 	}
-	d := swapData{Original: cur.state()}
-	if !s.Absent && cur.Size == "" {
-		if err := checkParent(s.Path); err != nil {
-			return swapData{}, err
-		}
+	if err := checkParent(s.Path); err != nil {
+		return none, err
 	}
-	err := convergeSwapFile(c, s, cur, d.Original, func(content []byte) []byte {
-		out, orig := convergeLines(content, s.rule())
-		d.Lines = orig
-		return out
-	})
-	if err != nil {
-		return swapData{}, err
-	}
-	return d, nil
+	return none, convergeSwapFile(c, s, swapObserved{})
 }
 
-// Update converges again; the undo data stays as Create recorded it.
-func (swapFileImpl) Update(c *resource.Ctx, s *SwapFileSpec, cur swapObserved, _ swapData) error {
-	return convergeSwapFile(c, s, cur, cur.state(), func(content []byte) []byte {
-		out, _ := convergeLines(content, s.rule())
-		return out
-	})
+func (swapFileImpl) Update(c *resource.Ctx, s *SwapFileSpec, cur swapObserved, _ struct{}) error {
+	return convergeSwapFile(c, s, cur)
 }
 
 // convergeSwapFile makes the file and /etc/fstab what the spec asks, from
-// cur. A failure puts back /etc/fstab and the file as before, nil for no
-// file (conventions 3.11).
-func convergeSwapFile(c *resource.Ctx, s *SwapFileSpec, cur swapObserved, before *swapState, edit func([]byte) []byte) error {
+// cur. A failure puts back /etc/fstab, and the file as cur shows it
+// (conventions 3.11).
+func convergeSwapFile(c *resource.Ctx, s *SwapFileSpec, cur swapObserved) error {
 	old, existed, err := readText(fstabPath)
 	if err != nil {
 		return err
 	}
-	err = convergeSwap(c, s.Path, cur, s.want(), edit, false)
+	err = convergeSwap(c, s.Path, cur, s.want(), func() error { return editFstab(c, s.rule()) })
 	if err == nil {
 		return nil
 	}
-	now, rerr := readSwap(s.Path)
-	if rerr == nil {
-		rerr = convergeSwap(c, s.Path, now, before, nil, false)
+	errs := []error{err, putFstab(c, old, existed)}
+	now, err := readSwap(s.Path)
+	if err == nil {
+		err = convergeSwap(c, s.Path, now, cur, nil)
 	}
-	return errors.Join(err, rerr, putFstab(c, old, existed))
+	return errors.Join(append(errs, err)...)
 }
 
-// Delete puts back what Create found, from the undo data alone: the file
-// as it was, or none, and the fstab entries it replaced. Absent with no
-// file found leaves the file alone: nothing is to be put back.
-func (swapFileImpl) Delete(c *resource.Ctx, s *SwapFileSpec, d swapData) error {
+// Delete turns the swap file off and deletes it with its fstab entries.
+// Absent leaves nothing to delete.
+func (swapFileImpl) Delete(c *resource.Ctx, s *SwapFileSpec, _ struct{}) error {
+	if s.Absent {
+		return nil
+	}
 	cur, err := readSwap(s.Path)
 	if err != nil {
 		return err
 	}
-	want := d.Original
-	if s.Absent && want == nil {
-		want = cur.state()
-	}
-	return convergeSwap(c, s.Path, cur, want, func(content []byte) []byte {
-		return restoreLines(content, s.rule(), d.Lines)
-	}, true)
+	return convergeSwap(c, s.Path, cur, swapObserved{}, func() error {
+		return editFstab(c, fstabRule(fstabSwapKey, s.Path, nil))
+	})
 }
 
 // Steps of convergeSwap.
@@ -222,40 +186,39 @@ const (
 	swapStepOn     = "swapon"
 )
 
-// swapSteps lists what turns the swap file cur into want, nil for no
-// file, in order. swapoff comes first, so one that fails for want of
+// swapSteps lists what turns the swap file cur into want, in order; a zero
+// Size is no file. swapoff comes first, so one that fails for want of
 // memory changes nothing. A new size makes the file again, 0600 and
 // root's. /etc/fstab is edited before swapon, so systemd's swap unit
 // matches it.
-func swapSteps(cur swapObserved, want *swapState) []string {
+func swapSteps(cur, want swapObserved) []string {
 	var steps []string
-	off := cur.Active && (want == nil || want.Size != cur.Size || !want.Active)
+	off := cur.Active && (want.Size != cur.Size || !want.Active)
 	if off {
 		steps = append(steps, swapStepOff)
 	}
 	mode, owner := cur.Mode, cur.Owner
-	switch {
-	case want == nil:
-		if cur.Size != "" {
+	if want.Size != cur.Size {
+		if want.Size == "" {
 			steps = append(steps, swapStepRemove)
+		} else {
+			steps = append(steps, swapStepMake)
+			mode, owner = "0600", "root"
 		}
-	case want.Size != cur.Size:
-		steps = append(steps, swapStepMake)
-		mode, owner = "0600", "root"
 	}
-	if want != nil && (want.Mode != mode || want.Owner != owner) {
+	if want.Size != "" && (want.Mode != mode || want.Owner != owner) {
 		steps = append(steps, swapStepMeta)
 	}
 	steps = append(steps, swapStepFstab)
-	if want != nil && want.Active && (!cur.Active || off) {
+	if want.Active && (!cur.Active || off) {
 		steps = append(steps, swapStepOn)
 	}
 	return steps
 }
 
-// convergeSwap runs swapSteps on the file at path, editing /etc/fstab with
-// edit (nil: left alone; removal: as editFstab takes it).
-func convergeSwap(c *resource.Ctx, path string, cur swapObserved, want *swapState, edit func([]byte) []byte, removal bool) error {
+// convergeSwap runs swapSteps on the file at path, with fstab as the step
+// that edits /etc/fstab (nil: left alone).
+func convergeSwap(c *resource.Ctx, path string, cur, want swapObserved, fstab func() error) error {
 	for _, step := range swapSteps(cur, want) {
 		var err error
 		switch step {
@@ -268,8 +231,8 @@ func convergeSwap(c *resource.Ctx, path string, cur swapObserved, want *swapStat
 		case swapStepMeta:
 			err = chownChmod(path, want.Owner, want.Mode)
 		case swapStepFstab:
-			if edit != nil {
-				err = editFstab(c, edit, removal)
+			if fstab != nil {
+				err = fstab()
 			}
 		case swapStepOn:
 			_, err = c.Exec("swapon", path)
