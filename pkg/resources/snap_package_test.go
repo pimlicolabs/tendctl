@@ -237,41 +237,6 @@ func TestSnapCanonical(t *testing.T) {
 	}
 }
 
-func TestSnapRestoreOptions(t *testing.T) {
-	orig := json.RawMessage(`{"ports":{"http":80},"mode":"a","rate":1.50}`)
-	now := json.RawMessage(`{"ports":{"http":8080},"mode":"b","rate":1.50,"added":"x"}`)
-	got, err := snapRestoreOptions(orig, now, []string{"rate", "mode", "ports.http", "added", "gone"})
-	want := []string{`added=null`, `mode="a"`, `ports.http=80`}
-	if err != nil || !reflect.DeepEqual(got, want) {
-		t.Errorf("got %q %v, want %q", got, err, want)
-	}
-	// Gone since: put back. Unchanged: nothing.
-	got, err = snapRestoreOptions(orig, json.RawMessage(`{"rate":1.50}`), []string{"mode", "rate"})
-	if err != nil || !reflect.DeepEqual(got, []string{`mode="a"`}) {
-		t.Errorf("got %q %v", got, err)
-	}
-	// Nothing at adoption, a nested option since.
-	got, err = snapRestoreOptions(json.RawMessage(`{}`), json.RawMessage(`{"a":{"b":true}}`), []string{"a.b"})
-	if err != nil || !reflect.DeepEqual(got, []string{"a.b=null"}) {
-		t.Errorf("got %q %v", got, err)
-	}
-	// After the unset, the parent stays {}: nothing more to do.
-	got, err = snapRestoreOptions(json.RawMessage(`{}`), json.RawMessage(`{"a":{}}`), []string{"a.b"})
-	if err != nil || got != nil {
-		t.Errorf("got %q %v", got, err)
-	}
-	// Numbers compare as written, objects whatever their order.
-	got, err = snapRestoreOptions(json.RawMessage(`{"r":1.5,"o":{"a":1,"b":2}}`), json.RawMessage(`{"r":1.50,"o":{"b":2,"a":1}}`), []string{"r", "o"})
-	if err != nil || !reflect.DeepEqual(got, []string{"r=1.5"}) {
-		t.Errorf("got %q %v", got, err)
-	}
-	// No data recorded counts as {}.
-	got, err = snapRestoreOptions(nil, json.RawMessage(`{"k":"v"}`), []string{"k"})
-	if err != nil || !reflect.DeepEqual(got, []string{"k=null"}) {
-		t.Errorf("got %q %v", got, err)
-	}
-}
-
 func TestSnapBusy(t *testing.T) {
 	for _, tc := range []struct{ out, want string }{
 		{`error: snap "hello-world" has "install-snap" change in progress`, `snap "hello-world" has "install-snap" change in progress`},
@@ -299,10 +264,10 @@ func TestSnapArgs(t *testing.T) {
 	for _, tc := range []struct {
 		got, want []string
 	}{
-		{snapInstallArgs(full), []string{"install", "--classic", "--channel=latest/edge", "--revision=28", "xy"}},
-		{snapInstallArgs(bare), []string{"install", "xy"}},
-		{snapRefreshArgs(full), []string{"refresh", "--classic", "--channel=latest/edge", "--revision=28", "xy"}},
-		{snapRefreshArgs(&SnapPackageSpec{Name: "xy", Channel: "1.35/stable"}), []string{"refresh", "--channel=1.35/stable", "xy"}},
+		{snapMoveArgs("install", full), []string{"install", "--classic", "--channel=latest/edge", "--revision=28", "xy"}},
+		{snapMoveArgs("install", bare), []string{"install", "xy"}},
+		{snapMoveArgs("refresh", full), []string{"refresh", "--classic", "--channel=latest/edge", "--revision=28", "xy"}},
+		{snapMoveArgs("refresh", &SnapPackageSpec{Name: "xy", Channel: "1.35/stable"}), []string{"refresh", "--channel=1.35/stable", "xy"}},
 		{snapHoldArgs("xy", true), []string{"refresh", "--hold", "xy"}},
 		{snapHoldArgs("xy", false), []string{"refresh", "--unhold", "xy"}},
 		// Options as written, those that differ, sorted.
@@ -313,34 +278,6 @@ func TestSnapArgs(t *testing.T) {
 	} {
 		if !reflect.DeepEqual(tc.got, tc.want) {
 			t.Errorf("got %q, want %q", tc.got, tc.want)
-		}
-	}
-
-	// Removal of an adopted snap: back to the channel, and to the revision
-	// only when it was held, also when it is at it still (a refresh to the
-	// channel alone would take the channel's revision); nothing when the
-	// spec managed neither, or they are as they were.
-	held := snapData{Channel: "latest/candidate", Revision: "27", Hold: true}
-	free := snapData{Channel: "latest/candidate", Revision: "27"}
-	moved := snapInfo{TrackingChannel: "latest/edge", Revision: "29"}
-	for _, tc := range []struct {
-		s    *SnapPackageSpec
-		d    snapData
-		now  snapInfo
-		want []string
-	}{
-		{&SnapPackageSpec{Name: "xy", Channel: "latest/edge"}, held, moved, []string{"refresh", "--channel=latest/candidate", "--revision=27", "xy"}},
-		{&SnapPackageSpec{Name: "xy", Channel: "latest/edge"}, free, moved, []string{"refresh", "--channel=latest/candidate", "xy"}},
-		{&SnapPackageSpec{Name: "xy", Channel: "latest/edge", Classic: true}, held, snapInfo{TrackingChannel: "latest/edge", Revision: "27"}, []string{"refresh", "--classic", "--channel=latest/candidate", "--revision=27", "xy"}},
-		{&SnapPackageSpec{Name: "xy", Revision: 29, Hold: true}, free, snapInfo{TrackingChannel: "latest/candidate", Revision: "29"}, []string{"refresh", "--channel=latest/candidate", "xy"}},
-		{&SnapPackageSpec{Name: "xy", Revision: 29, Hold: true}, held, snapInfo{TrackingChannel: "latest/candidate", Revision: "29"}, []string{"refresh", "--channel=latest/candidate", "--revision=27", "xy"}},
-		{&SnapPackageSpec{Name: "xy"}, held, moved, nil},
-		{&SnapPackageSpec{Name: "xy", Channel: "latest/edge"}, held, snapInfo{TrackingChannel: "latest/candidate", Revision: "29"}, nil},
-		{&SnapPackageSpec{Name: "xy", Revision: 27, Hold: true}, held, snapInfo{TrackingChannel: "latest/edge", Revision: "27"}, nil},
-		{&SnapPackageSpec{Name: "xy", Channel: "latest/stable"}, snapData{Revision: "x1"}, snapInfo{TrackingChannel: "latest/stable", Revision: "x1"}, []string{"refresh", "xy"}},
-	} {
-		if got := snapRestoreRefresh(tc.s, tc.d, tc.now); !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("%+v %+v %+v: got %q, want %q", tc.s, tc.d, tc.now, got, tc.want)
 		}
 	}
 }
@@ -533,54 +470,15 @@ func TestSnapPackageCreate(t *testing.T) {
 		t.Fatalf("commands: %q", got)
 	}
 
-	// Adopted: the state before is recorded whatever the spec manages,
-	// then converged.
-	conf := `{"a":"y","n":{"m":1.50}}`
+	// Adopted: converged, from what it is; no data is kept.
 	f.set("/v2/snaps/xy", strings.ReplaceAll(helloWorldBody, `"hello-world"`, `"xy"`))
-	f.set("/v2/snaps/xy/conf", `{"type":"sync","status-code":200,"result":`+conf+`}`)
+	f.set("/v2/snaps/xy/conf", `{"type":"sync","status-code":200,"result":{"a":"y"}}`)
 	log = fakeSnapCLI(t, "exit 0")
-	s = snapSpec(t, `{"name":"xy","channel":"latest/edge","options":{"a":"x"}}`)
-	d, own, err = SnapPackage.Create(snapCtx(&logs), s)
-	if err != nil || !own {
-		t.Fatalf("adopt: %v %v", own, err)
-	}
-	var data snapData
-	if err := json.Unmarshal(d, &data); err != nil {
-		t.Fatal(err)
-	}
-	if data.Channel != "latest/candidate" || data.Revision != "29" || !data.Hold || string(data.Options) != conf {
-		t.Fatalf("data: %+v %s", data, data.Options)
+	d, own, err = SnapPackage.Create(snapCtx(&logs), snapSpec(t, `{"name":"xy","channel":"latest/edge","options":{"a":"x"}}`))
+	if err != nil || !own || string(d) != "{}" {
+		t.Fatalf("adopt: %s %v %v", d, own, err)
 	}
 	want = []string{"wait system seed.loaded", "refresh --channel=latest/edge xy", "refresh --unhold xy", "set xy a=x"}
-	if got := readArgs(t, log); !reflect.DeepEqual(got, want) {
-		t.Fatalf("commands: %q", got)
-	}
-
-	// An adoption that fails at its last step puts back what the steps
-	// before changed: the channel, at the revision it was held at, and the
-	// hold. The fake snap moves the fake snapd's snap as snapd would.
-	installed := strings.ReplaceAll(helloWorldBody, `"hello-world"`, `"xy"`)
-	edgeHeld := strings.Replace(installed, `"tracking-channel":"latest/candidate"`, `"tracking-channel":"latest/edge"`, 1)
-	edge := strings.Replace(edgeHeld, `"hold":"2319-03-31T07:20:07.456917813Z"`, `"hold":null`, 1)
-	bodies := t.TempDir()
-	for name, body := range map[string]string{"edge-held": edgeHeld, "edge": edge} {
-		if err := os.WriteFile(filepath.Join(bodies, name), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	f.set("/v2/snaps/xy", installed)
-	snap := f.file("/v2/snaps/xy")
-	log = fakeSnapCLI(t, `case "$*" in
-"refresh --channel=latest/edge xy") cp '`+filepath.Join(bodies, "edge-held")+`' '`+snap+`' ;;
-"refresh --unhold xy") cp '`+filepath.Join(bodies, "edge")+`' '`+snap+`' ;;
-"set xy a=x") echo 'error: snap "xy" has no "configure" hook' >&2; exit 1 ;;
-esac
-exit 0`)
-	if d, _, err := SnapPackage.Create(snapCtx(&logs), s); err == nil || !strings.Contains(err.Error(), `has no "configure" hook`) || d != nil {
-		t.Fatalf("failed adoption: %s %v", d, err)
-	}
-	want = []string{"wait system seed.loaded", "refresh --channel=latest/edge xy", "refresh --unhold xy", "set xy a=x",
-		"refresh --channel=latest/candidate --revision=29 xy", "refresh --hold xy"}
 	if got := readArgs(t, log); !reflect.DeepEqual(got, want) {
 		t.Fatalf("commands: %q", got)
 	}
@@ -588,8 +486,7 @@ exit 0`)
 
 func TestSnapPackageUpdate(t *testing.T) {
 	f := newFakeSnapd(t)
-	installed := strings.ReplaceAll(helloWorldBody, `"hello-world"`, `"xy"`)
-	f.set("/v2/snaps/xy", installed)
+	f.set("/v2/snaps/xy", strings.ReplaceAll(helloWorldBody, `"hello-world"`, `"xy"`))
 	f.set("/v2/snaps/xy/conf", `{"type":"sync","status-code":200,"result":{}}`)
 	var logs []string
 	// The spec held the snap without a channel; this one adds a channel and
@@ -601,29 +498,6 @@ func TestSnapPackageUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := readArgs(t, log); !reflect.DeepEqual(got, []string{"wait system seed.loaded", "refresh --channel=latest/edge xy", "set xy greeting=hi"}) {
-		t.Fatalf("commands: %q", got)
-	}
-
-	// An update that fails at its last step puts back the channel the step
-	// before changed, at the revision the snap was held at: the record
-	// keeps the earlier spec, which does not manage the channel, so neither
-	// a plan nor removal would put it back. The fake snap moves the fake
-	// snapd's snap as snapd would.
-	edge := filepath.Join(t.TempDir(), "edge")
-	if err := os.WriteFile(edge, []byte(strings.Replace(installed, `"tracking-channel":"latest/candidate"`, `"tracking-channel":"latest/edge"`, 1)), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	snap := f.file("/v2/snaps/xy")
-	log = fakeSnapCLI(t, `case "$*" in
-"refresh --channel=latest/edge xy") cp '`+edge+`' '`+snap+`' ;;
-"set xy greeting=hi") echo 'error: snap "xy" has no "configure" hook' >&2; exit 1 ;;
-esac
-exit 0`)
-	if err := SnapPackage.Update(snapCtx(&logs), s, json.RawMessage(`{}`), nil); err == nil || !strings.Contains(err.Error(), `has no "configure" hook`) {
-		t.Fatalf("err = %v", err)
-	}
-	want := []string{"wait system seed.loaded", "refresh --channel=latest/edge xy", "set xy greeting=hi", "refresh --channel=latest/candidate --revision=29 xy"}
-	if got := readArgs(t, log); !reflect.DeepEqual(got, want) {
 		t.Fatalf("commands: %q", got)
 	}
 }
@@ -646,10 +520,8 @@ func TestSnapPackageNeedsSnapd(t *testing.T) {
 	}
 
 	// Removal without snapd: fails while a file of the snap remains.
-	rec := func(own state.Ownership) *state.Record {
-		return &state.Record{Type: "snap_package", Spec: json.RawMessage(`{"name":"xy"}`), Ownership: own, Data: json.RawMessage(`{}`)}
-	}
-	if err := SnapPackage.Delete(snapCtx(&logs), rec(state.Owned)); err != nil {
+	rec := &state.Record{Type: "snap_package", Spec: json.RawMessage(`{"name":"xy"}`), Data: json.RawMessage(`{}`)}
+	if err := SnapPackage.Delete(snapCtx(&logs), rec); err != nil {
 		t.Fatalf("no file: %v", err)
 	}
 	if err := os.MkdirAll(snapBlobDir, 0o755); err != nil {
@@ -660,17 +532,15 @@ func TestSnapPackageNeedsSnapd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := SnapPackage.Delete(snapCtx(&logs), rec(state.Adopted)); err != nil {
+	if err := SnapPackage.Delete(snapCtx(&logs), rec); err != nil {
 		t.Fatalf("other snaps' files: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(snapBlobDir, "xy_x1.snap"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	want := `snapd is needed to remove snap_package "xy": remove it before snapd (depends_on), or set lifecycle { on_remove = "forget" }`
-	for _, own := range []state.Ownership{state.Owned, state.Adopted} {
-		if err := SnapPackage.Delete(snapCtx(&logs), rec(own)); err == nil || err.Error() != want {
-			t.Fatalf("%s: err = %v", own, err)
-		}
+	if err := SnapPackage.Delete(snapCtx(&logs), rec); err == nil || err.Error() != want {
+		t.Fatalf("err = %v", err)
 	}
 	if got := readArgs(t, log); got != nil {
 		t.Fatalf("commands: %q", got)
@@ -678,57 +548,15 @@ func TestSnapPackageNeedsSnapd(t *testing.T) {
 }
 
 func TestSnapPackageDelete(t *testing.T) {
-	f := newFakeSnapd(t)
-	rec := func(spec string, own state.Ownership, d snapData) *state.Record {
-		raw, err := json.Marshal(d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return &state.Record{Type: "snap_package", Spec: json.RawMessage(spec), Ownership: own, Data: raw}
-	}
-	var logs []string
-
-	// Created: removed, gone or not.
+	newFakeSnapd(t)
+	// Removed, gone already or not: snap remove takes both.
 	log := fakeSnapCLI(t, "exit 0")
-	if err := SnapPackage.Delete(snapCtx(&logs), rec(`{"name":"xy","hold":true}`, state.Owned, snapData{})); err != nil {
+	var logs []string
+	rec := &state.Record{Type: "snap_package", Spec: json.RawMessage(`{"name":"xy","hold":true}`), Data: json.RawMessage(`{}`)}
+	if err := SnapPackage.Delete(snapCtx(&logs), rec); err != nil {
 		t.Fatal(err)
 	}
 	if got := readArgs(t, log); !reflect.DeepEqual(got, []string{"wait system seed.loaded", "remove xy"}) {
-		t.Fatalf("commands: %q", got)
-	}
-
-	orig := snapData{Channel: "latest/candidate", Revision: "29", Hold: true, Options: json.RawMessage(`{"a":"y","n":{"m":1.50},"other":1}`)}
-
-	// Adopted, no longer installed: nothing.
-	log = fakeSnapCLI(t, "exit 0")
-	if err := SnapPackage.Delete(snapCtx(&logs), rec(`{"name":"xy","channel":"latest/edge"}`, state.Adopted, orig)); err != nil {
-		t.Fatal(err)
-	}
-	if got := readArgs(t, log); !reflect.DeepEqual(got, []string{"wait system seed.loaded"}) {
-		t.Fatalf("commands: %q", got)
-	}
-
-	// Adopted: its channel, hold and the spec's options put back, those
-	// that differ; an option the spec gained after adoption is unset.
-	f.set("/v2/snaps/xy", `{"type":"sync","status-code":200,"result":{"name":"xy","tracking-channel":"latest/edge","revision":"29"}}`)
-	f.set("/v2/snaps/xy/conf", `{"type":"sync","status-code":200,"result":{"a":"x","n":{"m":1.50},"added":"z","other":2}}`)
-	log = fakeSnapCLI(t, "exit 0")
-	if err := SnapPackage.Delete(snapCtx(&logs), rec(`{"name":"xy","channel":"latest/edge","options":{"a":"x","n.m":"1.50","added":"z"}}`, state.Adopted, orig)); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"wait system seed.loaded", "refresh --channel=latest/candidate --revision=29 xy", "refresh --hold xy", `set -t xy a="y" added=null`}
-	if got := readArgs(t, log); !reflect.DeepEqual(got, want) {
-		t.Fatalf("commands: %q", got)
-	}
-
-	// As it was at adoption: nothing to do.
-	f.set("/v2/snaps/xy", helloWorldBody)
-	f.set("/v2/snaps/xy/conf", `{"type":"sync","status-code":200,"result":{"a":"y"}}`)
-	log = fakeSnapCLI(t, "exit 0")
-	if err := SnapPackage.Delete(snapCtx(&logs), rec(`{"name":"xy","channel":"latest/edge","options":{"a":"x"}}`, state.Adopted, orig)); err != nil {
-		t.Fatal(err)
-	}
-	if got := readArgs(t, log); !reflect.DeepEqual(got, []string{"wait system seed.loaded"}) {
 		t.Fatalf("commands: %q", got)
 	}
 }

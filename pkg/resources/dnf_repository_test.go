@@ -205,34 +205,38 @@ func TestKeyIDMatches(t *testing.T) {
 }
 
 func TestKeysToRemove(t *testing.T) {
-	spec := []string{ghKey2022, ghKey2026}
+	added := []string{ghKey2022, ghKey2026}
 	for name, tc := range map[string]struct {
-		ids, before []string
-		held        []string
-		want        []string
+		ids, held []string
+		want      []string
 	}{
-		"both added by tend":              {[]string{"c2a1e572", "75716059", "62313325"}, []string{"c2a1e572"}, nil, []string{"62313325", "75716059"}},
-		"one there before":                {[]string{"75716059", "62313325"}, []string{"75716059"}, nil, []string{"62313325"}},
-		"one held by another repository":  {[]string{"75716059", "62313325"}, nil, []string{ghKey2026}, []string{"75716059"}},
-		"already removed":                 {[]string{"c2a1e572"}, nil, nil, nil},
-		"rpm 6 fingerprints":              {[]string{strings.ToLower(ghKey2022), strings.ToLower(ghKey2026)}, nil, nil, []string{strings.ToLower(ghKey2022), strings.ToLower(ghKey2026)}},
-		"before in rpm 4 form, now rpm 6": {[]string{strings.ToLower(ghKey2022), strings.ToLower(ghKey2026)}, []string{"75716059"}, nil, []string{strings.ToLower(ghKey2026)}},
-		"both there before, both held":    {[]string{"75716059", "62313325"}, []string{"75716059"}, []string{ghKey2026}, nil},
+		"both there":                     {[]string{"c2a1e572", "75716059", "62313325"}, nil, []string{"62313325", "75716059"}},
+		"one held by another repository": {[]string{"75716059", "62313325"}, []string{ghKey2026}, []string{"75716059"}},
+		"already removed":                {[]string{"c2a1e572"}, nil, nil},
+		"rpm 6 fingerprints":             {[]string{strings.ToLower(ghKey2022), strings.ToLower(ghKey2026)}, nil, []string{strings.ToLower(ghKey2022), strings.ToLower(ghKey2026)}},
 	} {
 		held := map[string]bool{}
 		for _, fp := range tc.held {
 			held[fp] = true
 		}
-		if got := keysToRemove(spec, tc.ids, tc.before, held); !reflect.DeepEqual(got, tc.want) {
+		if got := keysToRemove(added, tc.ids, held); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}
 	}
-	ours := []string{ghKey2026, "4F50A6114CD5C6976A7F1179655A4B02F577861E"}
-	if got := keysBefore([]string{"c2a1e572", "62313325", "75716059", "4f50a6114cd5c6976a7f1179655a4b02f577861e"}, ours); !reflect.DeepEqual(got, []string{"75716059", "c2a1e572"}) {
-		t.Fatalf("keysBefore %q", got)
-	}
-	if got := keysBefore([]string{"c2a1e572"}, nil); !reflect.DeepEqual(got, []string{"c2a1e572"}) {
-		t.Fatalf("keysBefore without tend's keys %q", got)
+}
+
+func TestOwnKeys(t *testing.T) {
+	s := &DnfRepositorySpec{keys: []pgpKey{{Fingerprint: ghKey2022}, {Fingerprint: ghKey2026}, {Fingerprint: v6Key}}}
+	for name, tc := range map[string]struct{ ids, ours, want []string }{
+		"an empty keyring":        {nil, nil, []string{ghKey2022, v6Key, ghKey2026}},
+		"two there without tend":  {[]string{"75716059", "3b0f51ea", "c2a1e572"}, nil, []string{ghKey2026}},
+		"rpm 6 ids":               {[]string{strings.ToLower(ghKey2022)}, nil, []string{v6Key, ghKey2026}},
+		"one there, tend's":       {[]string{"75716059", "3b0f51ea"}, []string{ghKey2022, tendKey}, []string{ghKey2022, ghKey2026}},
+		"tend's, removed by hand": {nil, []string{ghKey2022}, []string{ghKey2022, v6Key, ghKey2026}},
+	} {
+		if got := s.ownKeys(tc.ids, tc.ours); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
 	}
 }
 
@@ -353,46 +357,6 @@ func TestHeldKeys(t *testing.T) {
 	write(filepath.Join(keys, "key-2026-x"), blocks[1])
 	if held, err := heldKeys(spec("gh-cli")); err != nil || !held[ghKey2026] {
 		t.Fatalf("held with key-2026-x: %v, %v", held, err)
-	}
-}
-
-func TestRestoreOrRemove(t *testing.T) {
-	dir := t.TempDir()
-	path, backup := filepath.Join(dir, "gh-cli.repo"), filepath.Join(dir, "backup")
-	write := func(p, content string) {
-		t.Helper()
-		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	read := func(p string) string {
-		t.Helper()
-		b, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
-	}
-	write(path, "tend's\n")
-	write(backup, "original\n")
-	for range 2 { // the second run finds the backup restored, and leaves it
-		if err := restoreOrRemove(path, backup); err != nil {
-			t.Fatal(err)
-		}
-		if got := read(path); got != "original\n" {
-			t.Fatalf("restored %q", got)
-		}
-		if _, err := os.Lstat(backup); !os.IsNotExist(err) {
-			t.Fatalf("backup left: %v", err)
-		}
-	}
-	for range 2 { // without a backup the file goes; nothing there is nothing to do
-		if err := restoreOrRemove(path, ""); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Lstat(path); !os.IsNotExist(err) {
-			t.Fatalf("not removed: %v", err)
-		}
 	}
 }
 
@@ -675,12 +639,5 @@ func TestLeftKeys(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Errorf("held read %d times, want 3: only when a dropped key is listed", calls)
-	}
-	s = &DnfRepositorySpec{keys: []pgpKey{{Fingerprint: ghKey2022}, {Fingerprint: ghKey2026}, {Fingerprint: v6Key}}}
-	if got := s.ownKeys([]string{"75716059", "3b0f51ea", "c2a1e572"}); !reflect.DeepEqual(got, []string{ghKey2026}) {
-		t.Fatalf("ownKeys %q", got)
-	}
-	if got := s.ownKeys(nil); !reflect.DeepEqual(got, []string{ghKey2022, v6Key, ghKey2026}) {
-		t.Fatalf("ownKeys without keys before %q", got)
 	}
 }

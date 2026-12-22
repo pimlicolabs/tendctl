@@ -293,13 +293,12 @@ snap_package "certbot" {
 	})
 }
 
-func TestSnapPackageAdoptedIsRestored(t *testing.T) {
+// TestSnapPackageAdopted: an adopted snap is converged, and removing it
+// needs a decision: delete removes the snap, forget leaves it as it is.
+func TestSnapPackageAdopted(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		h.snapd()
 		snapForget(h, "hello-world", "certbot")
-		// One snap per removal: snapd removing two in one change unmounts
-		// one while it lists mount units for the other, and systemd 239
-		// (EL8) refuses that listing with "Access denied".
 		h.fixture(snapRetry("snap install --channel=latest/candidate hello-world")+" && "+snapRetry("snap refresh --hold hello-world"),
 			"snap remove --purge hello-world >/dev/null")
 		h.fixture(snapRetry("snap install --classic certbot"), "snap remove --purge certbot >/dev/null")
@@ -326,140 +325,17 @@ snap_package "certbot" {
 		if got := summary(h.apply(cfg(`options = { "trust-plugin-with-root" = "ok" }`))); got != "snap_package.certbot:update" {
 			t.Fatalf("got %s", got)
 		}
-		if v, _ := snapGet(h, "certbot", "trust-plugin-with-root"); v != "ok" {
-			t.Fatalf("trust-plugin-with-root: %q", v)
-		}
 
-		// Both stay, as they were: hello-world on its channel, held; the
-		// option unset again.
-		h.apply(h.graph(""))
-		if s, ok := snapList(h, "hello-world"); !ok || s.tracking != "latest/candidate" || !s.held {
-			t.Fatalf("hello-world: %+v %v", s, ok)
+		h.undecided(h.graph(""), "snap_package.certbot", "snap_package.hello")
+		h.apply(h.graph(removed("snap_package.hello", "delete") + removed("snap_package.certbot", "forget")))
+		if _, ok := snapList(h, "hello-world"); ok {
+			t.Fatal("hello-world not removed")
 		}
 		if _, ok := snapList(h, "certbot"); !ok {
 			t.Fatal("certbot removed")
 		}
-		if v, ok := snapGet(h, "certbot", "trust-plugin-with-root"); ok {
-			t.Fatalf("trust-plugin-with-root still set: %q", v)
-		}
-	})
-}
-
-// TestSnapPackageAdoptedHeldRevisionIsRestored: a snap held at a revision
-// that is not its channel's (hello-world's channels are at 29), adopted by a
-// spec that keeps that revision on another channel, comes back at its
-// revision, on its channel, held.
-func TestSnapPackageAdoptedHeldRevisionIsRestored(t *testing.T) {
-	onHosts(t, droplets, func(t *testing.T, h *host) {
-		h.snapd()
-		snapForget(h, "hello-world")
-		h.fixture(snapRetry("snap install --channel=latest/candidate --revision=27 hello-world")+" && "+snapRetry("snap refresh --hold hello-world"),
-			"snap remove --purge hello-world >/dev/null")
-		before, _ := snapList(h, "hello-world")
-		if before.rev != "27" || before.tracking != "latest/candidate" || !before.held {
-			t.Fatalf("fixture: %+v", before)
-		}
-		g := h.graph(`
-snap_package "hello" {
-  name     = "hello-world"
-  channel  = "latest/edge"
-  revision = 27
-  hold     = true
-}`)
-		if got := summary(h.apply(g)); got != "snap_package.hello:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		if s, _ := snapList(h, "hello-world"); s.rev != "27" || s.tracking != "latest/edge" || !s.held {
-			t.Fatalf("hello-world: %+v", s)
-		}
-		h.apply(h.graph(""))
-		if s, ok := snapList(h, "hello-world"); !ok || s != before {
-			t.Fatalf("not restored: before %+v, after %+v", before, s)
-		}
-	})
-}
-
-// TestSnapPackageFailedAdoptionLeavesNothing (conventions 3.11): an
-// adoption that fails at its last step (hello-world has no configure hook)
-// puts back the channel, revision and hold the steps before changed, so
-// the next adoption records the snap as it was, and its removal restores
-// that.
-func TestSnapPackageFailedAdoptionLeavesNothing(t *testing.T) {
-	onHosts(t, droplets, func(t *testing.T, h *host) {
-		h.snapd()
-		snapForget(h, "hello-world")
-		h.fixture(snapRetry("snap install --channel=latest/candidate --revision=27 hello-world")+" && "+snapRetry("snap refresh --hold hello-world"),
-			"snap remove --purge hello-world >/dev/null")
-		before, _ := snapList(h, "hello-world")
-		g := h.graph(`
-snap_package "hello" {
-  name    = "hello-world"
-  channel = "latest/edge"
-  options = { greeting = "hi" }
-}`)
-		if err := snapApplyErr(h, g); err == nil || !strings.Contains(err.Error(), `has no "configure" hook`) {
-			t.Fatalf("err = %v", err)
-		}
-		if s, _ := snapList(h, "hello-world"); s != before {
-			t.Fatalf("after the failed adoption: %+v, before %+v", s, before)
-		}
-		if got := summary(h.plan(g)); got != "snap_package.hello:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-
-		h.apply(h.graph(`
-snap_package "hello" {
-  name    = "hello-world"
-  channel = "latest/edge"
-}`))
-		if s, _ := snapList(h, "hello-world"); s.tracking != "latest/edge" || s.held {
-			t.Fatalf("hello-world: %+v", s)
-		}
-		h.apply(h.graph(""))
-		if s, _ := snapList(h, "hello-world"); s != before {
-			t.Fatalf("after adoption and removal: %+v, before %+v", s, before)
-		}
-	})
-}
-
-// TestSnapPackageFailedUpdateIsUndone (conventions 3.11): an update of an
-// adopted snap that adds a channel and fails at its last step (hello-world
-// has no configure hook) puts the channel back. The record keeps the spec
-// applied before, which does not manage the channel: else its plan would be
-// empty with the snap on the new channel, and removal would leave it there.
-func TestSnapPackageFailedUpdateIsUndone(t *testing.T) {
-	onHosts(t, droplets, func(t *testing.T, h *host) {
-		h.snapd()
-		snapForget(h, "hello-world")
-		h.fixture(snapRetry("snap install --channel=latest/candidate hello-world"), "snap remove --purge hello-world >/dev/null")
-		before, _ := snapList(h, "hello-world")
-		g := h.graph(`
-snap_package "hello" {
-  name = "hello-world"
-  hold = true
-}`)
-		if got := summary(h.apply(g)); got != "snap_package.hello:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		held, _ := snapList(h, "hello-world")
-		if err := snapApplyErr(h, h.graph(`
-snap_package "hello" {
-  name    = "hello-world"
-  hold    = true
-  channel = "latest/edge"
-  options = { greeting = "hi" }
-}`)); err == nil || !strings.Contains(err.Error(), `has no "configure" hook`) {
-			t.Fatalf("err = %v", err)
-		}
-		if s, _ := snapList(h, "hello-world"); s != held {
-			t.Fatalf("after the failed update: %+v, before it %+v", s, held)
-		}
-		if p := h.plan(g); !p.Empty() || p.HasDrift() {
-			t.Fatalf("plan with the config applied before: %s %+v", summary(p), p.Drift)
-		}
-		h.apply(h.graph(""))
-		if s, _ := snapList(h, "hello-world"); s != before {
-			t.Fatalf("after removal: %+v, before %+v", s, before)
+		if v, _ := snapGet(h, "certbot", "trust-plugin-with-root"); v != "ok" {
+			t.Fatalf("trust-plugin-with-root: %q", v)
 		}
 	})
 }

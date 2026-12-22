@@ -91,8 +91,7 @@ func dnfApplyLogs(h *host, g *graph.Graph) []string {
 }
 
 // TestDnfPackageLifecycle: create, pins up and down across an epoch,
-// changes by hand as drift, and removal of what tend installed with the
-// dependency dnf pulled in.
+// changes by hand as drift, and removal with the dependency dnf pulled in.
 func TestDnfPackageLifecycle(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		h.rpmRepo()
@@ -239,20 +238,20 @@ dnf_package "rpm" {
 		if got := h.sh("dos2unix --version | head -1"); !strings.HasPrefix(got, "dos2unix ") {
 			t.Fatalf("dos2unix --version: %q", got)
 		}
-		h.apply(h.graph(""))
+		h.apply(h.graph(removed("dnf_package.rpm", "forget")))
 		if rpmEVR(h, "dos2unix") != "" {
 			t.Fatal("dos2unix, which tend installed, was not removed")
 		}
 		if rpmEVR(h, "rpm") == "" {
-			t.Fatal("rpm, which was there before, was removed")
+			t.Fatal("rpm, which was forgotten, was removed")
 		}
 	})
 }
 
-// TestDnfPackageAdoptedIsRestored: an adopted package stays installed at
-// the pinned version, and a dependency tend made user-installed is a
-// dependency again.
-func TestDnfPackageAdoptedIsRestored(t *testing.T) {
+// TestDnfPackageAdopted: adopting a package pins its version and makes a
+// dependency user-installed; removing it needs a decision: forget leaves it
+// as it is, delete uninstalls it with the dependencies nothing needs.
+func TestDnfPackageAdopted(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		h.rpmRepo()
 		h.fixture("dnf -y -q install tend-test-1.0-2 tend-test-app", "") // rpmRepo's undo removes them
@@ -277,15 +276,26 @@ dnf_package "lib" {
 			t.Fatalf("tend-test-lib's reason %q", got)
 		}
 
-		h.apply(h.graph(""))
-		if got := tendTestPackages(h); got != "tend-test\ntend-test-app\ntend-test-lib" {
+		h.undecided(h.graph(""), "dnf_package.lib", "dnf_package.test")
+		h.apply(h.graph(removed("dnf_package.test", "delete") + removed("dnf_package.lib", "forget")))
+		if got := tendTestPackages(h); got != "tend-test-app\ntend-test-lib" {
 			t.Fatalf("installed: %q", got)
 		}
-		if got := rpmEVR(h, "tend-test"); got != "1.0-1" {
-			t.Fatalf("tend-test %q", got)
-		}
-		if got := rpmReason(h, "tend-test-lib"); got != "dependency" {
+		if got := rpmReason(h, "tend-test-lib"); got != "user" {
 			t.Fatalf("tend-test-lib's reason %q", got)
+		}
+
+		// tend-test-lib as the dependency it was: it goes with app.
+		h.sh("dnf -y -q remove tend-test-app && dnf -y -q remove tend-test-lib && dnf -y -q install tend-test-app")
+		if got := summary(h.apply(h.graph(`
+dnf_package "app" {
+  name = "tend-test-app"
+}`))); got != "dnf_package.app:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(removed("dnf_package.app", "delete")))
+		if got := tendTestPackages(h); got != "" {
+			t.Fatalf("left installed: %q", got)
 		}
 	})
 }
@@ -342,7 +352,7 @@ dnf_package "test" {
   name   = "tend-test"
   absent = true
 }`
-		if got := summary(h.apply(h.graph(cfg))); got != "dnf_package.test:create(adopt)" {
+		if got := summary(h.apply(h.graph(cfg))); got != "dnf_package.test:create" {
 			t.Fatalf("got %s", got)
 		}
 		if got := tendTestPackages(h); got != "" {
@@ -376,47 +386,17 @@ dnf_package "lib" {
 			t.Fatalf("installed: %q", got)
 		}
 
-		// Removing the resource installs the newest again.
+		// Removing the resource needs no decision and installs nothing.
 		h.apply(h.graph(""))
-		if got := rpmEVR(h, "tend-test"); got != "1:2.0-1" {
-			t.Fatalf("tend-test %q", got)
-		}
-	})
-}
-
-// TestDnfPackageAbsentCannotRestore: absent removed a package no enabled
-// repository has; removal cannot put it back and says how to go on.
-func TestDnfPackageAbsentCannotRestore(t *testing.T) {
-	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
-		h.rpmRepo()
-		h.sh("sed -i 's/^enabled=1/enabled=0/' /etc/yum.repos.d/tend-test.repo")
-		h.fixture("dnf -y -q install /var/tmp/tend-test-repo/tend-test-1.0-1.noarch.rpm", "") // rpmRepo's undo removes it
-		g := h.graph(`
-dnf_package "test" {
-  name   = "tend-test"
-  absent = true
-}`)
-		if got := summary(h.apply(g)); got != "dnf_package.test:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		for range 2 { // and again: nothing changed
-			err := dnfApplyErr(h, h.graph(""))
-			if err == nil || !strings.Contains(err.Error(), "cannot restore tend-test: dnf: exit status 1") ||
-				!strings.HasSuffix(err.Error(), `; set lifecycle { on_remove = "forget" } to remove the resource without restoring it`) {
-				t.Fatalf("err = %v", err)
-			}
-		}
-		// With the repository back, removal restores it.
-		h.sh("sed -i 's/^enabled=0/enabled=1/' /etc/yum.repos.d/tend-test.repo")
-		h.apply(h.graph(""))
-		if got := rpmEVR(h, "tend-test"); got != "1:2.0-1" {
-			t.Fatalf("tend-test %q", got)
+		if got := tendTestPackages(h); got != "tend-test-app\ntend-test-lib" {
+			t.Fatalf("installed: %q", got)
 		}
 	})
 }
 
 // TestDnfPackageAbsentSwitched: absent switched on and off converges the
-// same resource, which keeps the ownership of its first apply.
+// same resource. Switched off, the package is tend's own when tend installs
+// it, and adopted when it is there; switched on, removal needs no decision.
 func TestDnfPackageAbsentSwitched(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		h.rpmRepo()
@@ -427,32 +407,30 @@ dnf_package "test" {
   absent = ` + absent + `
 }`)
 		}
-		// Absent from the start: adopted, so removal leaves what the
-		// switch installed.
-		if got := summary(h.apply(cfg("true"))); got != "dnf_package.test:create(adopt)" {
-			t.Fatalf("got %s", got)
+		step := func(absent, plan, installed string) {
+			t.Helper()
+			if got := summary(h.apply(cfg(absent))); got != plan {
+				t.Fatalf("got %s, want %s", got, plan)
+			}
+			if got := tendTestPackages(h); got != installed {
+				t.Fatalf("installed: %q", got)
+			}
 		}
-		if got := summary(h.apply(cfg("false"))); got != "dnf_package.test:update" {
-			t.Fatalf("got %s", got)
-		}
-		if got := tendTestPackages(h); got != "tend-test" {
-			t.Fatalf("installed: %q", got)
-		}
+		step("true", "dnf_package.test:create", "")
+		step("false", "dnf_package.test:update", "tend-test")
 		h.apply(h.graph(""))
-		if got := tendTestPackages(h); got != "tend-test" {
-			t.Fatalf("installed: %q", got)
+		if got := tendTestPackages(h); got != "" {
+			t.Fatalf("left installed: %q", got)
 		}
 
-		// Adopted, then absent: removed, and removal leaves it removed.
-		if got := summary(h.apply(cfg("false"))); got != "dnf_package.test:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		if got := summary(h.apply(cfg("true"))); got != "dnf_package.test:update" {
-			t.Fatalf("got %s", got)
-		}
-		if got := tendTestPackages(h); got != "" {
-			t.Fatalf("installed: %q", got)
-		}
+		h.sh("dnf -y -q install tend-test")
+		step("false", "dnf_package.test:create(adopt)", "tend-test")
+		step("true", "dnf_package.test:update", "")
+		h.sh("dnf -y -q install tend-test")
+		// Nothing to change on the host, but the package is adopted.
+		step("false", "", "tend-test")
+		h.undecided(h.graph(""), "dnf_package.test")
+		step("true", "dnf_package.test:update", "")
 		h.apply(h.graph(""))
 		if got := tendTestPackages(h); got != "" {
 			t.Fatalf("installed: %q", got)
@@ -541,8 +519,7 @@ dnf_package "x" {
 // TestDnfPackageKeepsDeclaredDependency: one apply drops the resource of
 // tend-test-app and adds one for tend-test-lib, its dependency. The removal
 // runs first, and takes the dependencies nothing needs any more, but not
-// lib, which the new resource manages: it stays installed and is adopted as
-// the dependency it was.
+// lib, which the new resource manages: it stays installed and is adopted.
 func TestDnfPackageKeepsDeclaredDependency(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		h.rpmRepo()
@@ -569,13 +546,9 @@ dnf_package "lib" {
 		if got := rpmReason(h, "tend-test-lib"); got != "user" {
 			t.Fatalf("tend-test-lib's reason %q", got)
 		}
-		// Adopted as a dependency: a dependency again.
-		h.apply(h.graph(""))
-		if got := tendTestPackages(h); got != "tend-test-lib" {
+		h.apply(h.graph(removed("dnf_package.lib", "delete")))
+		if got := tendTestPackages(h); got != "" {
 			t.Fatalf("installed: %q", got)
-		}
-		if got := rpmReason(h, "tend-test-lib"); got != "dependency" {
-			t.Fatalf("tend-test-lib's reason %q", got)
 		}
 	})
 }
@@ -583,8 +556,7 @@ dnf_package "lib" {
 // TestDnfPackageRemovesDependencyDeclaredAbsent: one apply drops the
 // resource of tend-test-app, which tend installed with tend-test-lib, and
 // adds absent for lib. The removal takes lib, as the absent resource asks,
-// so that resource finds nothing to remove and its removal installs
-// nothing: before tend, neither package was installed.
+// so that resource finds nothing to remove.
 func TestDnfPackageRemovesDependencyDeclaredAbsent(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		h.rpmRepo()
@@ -597,7 +569,7 @@ dnf_package "lib" {
   name   = "tend-test-lib"
   absent = true
 }`)
-		if got := summary(h.plan(g)); got != "dnf_package.app:delete dnf_package.lib:create(adopt)" {
+		if got := summary(h.plan(g)); got != "dnf_package.app:delete dnf_package.lib:create" {
 			t.Fatalf("got %s", got)
 		}
 		if logs := dnfApplyLogs(h, g); !slices.Equal(logs, []string{"dnf remove tend-test-app"}) {
@@ -606,20 +578,13 @@ dnf_package "lib" {
 		if got := tendTestPackages(h); got != "" {
 			t.Fatalf("installed: %q", got)
 		}
-		if logs := dnfApplyLogs(h, h.graph("")); len(logs) != 0 {
-			t.Fatalf("logs: %q", logs)
-		}
-		if got := tendTestPackages(h); got != "" {
-			t.Fatalf("after removing every resource, installed: %q", got)
-		}
 	})
 }
 
 // TestDnfPackageAbsentPair: absent on a package and on the package that
 // needs it. Declared in that order, absent cannot remove the first while
 // the second is installed: the error says to order them with depends_on,
-// and with it one apply removes both. Removal installs both again, lib as
-// the dependency it was.
+// and with it one apply removes both.
 func TestDnfPackageAbsentPair(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		h.rpmRepo()
@@ -647,19 +612,12 @@ dnf_package "app" {
 		if got := tendTestPackages(h); got != "" {
 			t.Fatalf("installed: %q", got)
 		}
-		h.apply(h.graph(""))
-		if got := tendTestPackages(h); got != "tend-test-app\ntend-test-lib" {
-			t.Fatalf("installed: %q", got)
-		}
-		if got := rpmReason(h, "tend-test-lib"); got != "dependency" {
-			t.Fatalf("tend-test-lib's reason %q", got)
-		}
 	})
 }
 
 // TestDnfPackageAbsentOnCreated: absent switched on for a package tend
-// installed removes it with the dependency tend installed for it, as its
-// removal would; removing the resource then leaves nothing.
+// installed removes it with the dependency dnf pulled in, as its removal
+// would.
 func TestDnfPackageAbsentOnCreated(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		h.rpmRepo()
