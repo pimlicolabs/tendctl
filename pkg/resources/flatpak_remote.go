@@ -1,7 +1,6 @@
 package resources
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"net/url"
@@ -11,7 +10,6 @@ import (
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // FlatpakRemoteSpec is a flatpak remote pinned to its signing keys.
@@ -77,26 +75,11 @@ type flatpakRemoteObserved struct {
 	Keys []string `json:"keys"`
 }
 
-type flatpakRemoteData struct {
-	// Original is an adopted remote as found.
-	Original *flatpakRemoteObserved `json:"original,omitempty"`
-	// Keyring is an adopted remote's keyring file as found, its bytes; nil
-	// when it had none. A public keyring of a few KB.
-	Keyring []byte `json:"keyring,omitempty"`
-	// URLIsSet is set when an adopted remote's config had url-is-set, which
-	// remote-modify --url sets and no flatpak command unsets: it keeps the
-	// URL a summary's xa.redirect-url would change.
-	URLIsSet bool `json:"url_is_set,omitempty"`
-}
-
-// urlIsSet is the key of a remote's config that remote-modify --url sets.
-const urlIsSet = "url-is-set"
-
 type flatpakRemoteImpl struct{}
 
 // FlatpakRemote manages a flatpak remote.
-var FlatpakRemote = resource.Define[FlatpakRemoteSpec, flatpakRemoteObserved, flatpakRemoteData]("flatpak_remote",
-	"A flatpak remote: a repository URL pinned to its signing key, in the system's flatpak installation or a user's. flatpak_package resources that refer to it install from it. Removing a remote tend added deletes it after the rest of the config is applied, and fails while refs installed from it remain; removing an adopted one restores its URL, keys and state.",
+var FlatpakRemote = resource.Define[FlatpakRemoteSpec, flatpakRemoteObserved, struct{}]("flatpak_remote",
+	"A flatpak remote: a repository URL pinned to its signing key, in the system's flatpak installation or a user's. flatpak_package resources that refer to it install from it. Removing it deletes the remote after the rest of the config is applied, and fails while refs installed from it remain.",
 	false, flatpakRemoteImpl{})
 
 func (flatpakRemoteImpl) ID(s *FlatpakRemoteSpec) string { return flatpakID(s.Name, s.User) }
@@ -171,39 +154,17 @@ func (s *FlatpakRemoteSpec) fingerprints() []string {
 	return fps
 }
 
-// Create adds the remote, or adopts the one there, recording it and its
-// keyring, and converges it.
-func (flatpakRemoteImpl) Create(c *resource.Ctx, s *FlatpakRemoteSpec, existing *flatpakRemoteObserved) (flatpakRemoteData, error) {
+func (flatpakRemoteImpl) Create(c *resource.Ctx, s *FlatpakRemoteSpec, existing *flatpakRemoteObserved) (struct{}, error) {
+	var none struct{}
 	in, err := needInstallation(c, s.User)
 	if err != nil {
-		return flatpakRemoteData{}, err
+		return none, err
 	}
 	defer in.Close()
-	if existing == nil {
-		return flatpakRemoteData{}, in.addRemote(c, s)
+	if existing != nil {
+		return none, in.convergeRemote(c, s, *existing)
 	}
-	d := flatpakRemoteData{Original: existing}
-	keyring, ok, err := in.readFile(keyringName(s.Name))
-	if err != nil {
-		return flatpakRemoteData{}, err
-	}
-	if ok {
-		d.Keyring = keyring
-	}
-	config, _, err := in.readFile("repo/config")
-	if err != nil {
-		return flatpakRemoteData{}, err
-	}
-	_, d.URLIsSet = withoutRemoteKey(config, s.Name, urlIsSet)
-	if err := in.convergeRemote(c, s, *existing); err != nil {
-		// A failed Create leaves nothing: the next plan must not adopt a
-		// half-converged remote as the original.
-		if rerr := in.restoreRemote(c, s.Name, d); rerr != nil {
-			return flatpakRemoteData{}, errors.Join(err, rerr)
-		}
-		return flatpakRemoteData{}, err
-	}
-	return d, nil
+	return none, in.addRemote(c, s)
 }
 
 // addRemote adds the remote with its keys. flatpak imports them from a
@@ -247,7 +208,7 @@ func (in *installation) addRemote(c *resource.Ctx, s *FlatpakRemoteSpec) error {
 	return err
 }
 
-func (flatpakRemoteImpl) Update(c *resource.Ctx, s *FlatpakRemoteSpec, current flatpakRemoteObserved, _ flatpakRemoteData) error {
+func (flatpakRemoteImpl) Update(c *resource.Ctx, s *FlatpakRemoteSpec, current flatpakRemoteObserved, _ struct{}) error {
 	in, err := needInstallation(c, s.User)
 	if err != nil {
 		return err
@@ -265,7 +226,7 @@ func (in *installation) convergeRemote(c *resource.Ctx, s *FlatpakRemoteSpec, cu
 			return err
 		}
 	}
-	args := remoteModifyArgs(current, flatpakRemoteObserved{URL: s.URL, Enabled: true, GPGVerify: true})
+	args := remoteModifyArgs(current, s.URL)
 	if len(args) == 0 {
 		return nil
 	}
@@ -273,35 +234,25 @@ func (in *installation) convergeRemote(c *resource.Ctx, s *FlatpakRemoteSpec, cu
 	return err
 }
 
-// remoteModifyArgs are the remote-modify options that take a remote from
-// current to want's URL and state; none when they agree.
-func remoteModifyArgs(current, want flatpakRemoteObserved) []string {
+// remoteModifyArgs are the remote-modify options that take the remote
+// current to url, enabled and verified; none when it is.
+func remoteModifyArgs(current flatpakRemoteObserved, url string) []string {
 	var args []string
-	if current.URL != want.URL {
-		args = append(args, "--url="+want.URL)
+	if current.URL != url {
+		args = append(args, "--url="+url)
 	}
-	switch {
-	case current.Enabled == want.Enabled:
-	case want.Enabled:
+	if !current.Enabled {
 		args = append(args, "--enable")
-	default:
-		args = append(args, "--disable")
 	}
-	switch {
-	case current.GPGVerify == want.GPGVerify:
-	case want.GPGVerify:
+	if !current.GPGVerify {
 		args = append(args, "--gpg-verify")
-	default:
-		args = append(args, "--no-gpg-verify")
 	}
 	return args
 }
 
-// Delete deletes a remote tend added, which flatpak refuses while refs
-// installed from it remain, and restores an adopted one's keyring, URL and
-// state as Create found them.
-func (flatpakRemoteImpl) Delete(c *resource.Ctx, s *FlatpakRemoteSpec, d flatpakRemoteData) error {
-	own := state.Owned // TODO(ownership): remove
+// Delete deletes the remote with its keyring, which flatpak refuses while
+// refs installed from it remain.
+func (flatpakRemoteImpl) Delete(c *resource.Ctx, s *FlatpakRemoteSpec, _ struct{}) error {
 	in, ok, err := flatpakInstallation(c, s.User)
 	if err != nil || !ok {
 		return err
@@ -321,56 +272,11 @@ func (flatpakRemoteImpl) Delete(c *resource.Ctx, s *FlatpakRemoteSpec, d flatpak
 	if err != nil || !exists {
 		return err
 	}
-	if own == state.Adopted {
-		return in.restoreRemote(c, s.Name, d)
-	}
 	// Without --force: it would cut the refs installed from it off their
 	// updates. flatpak's prompt reads no from the empty stdin and lists them.
-	_, err = in.mustRun(c, "remote-delete", s.Name)
+	out, err := in.mustRun(c, "remote-delete", s.Name)
+	if err != nil && strings.Contains(out, "with installed refs") {
+		return fmt.Errorf("%w\nuninstall them first, or set lifecycle { on_remove = \"forget\" }", err)
+	}
 	return err
-}
-
-// restoreRemote puts back an adopted remote's keyring, URL and state where
-// they differ from d's, and takes out the url-is-set it did not have.
-func (in *installation) restoreRemote(c *resource.Ctx, name string, d flatpakRemoteData) error {
-	if d.Original == nil {
-		return nil
-	}
-	current, ok, err := in.readRemote(c, name)
-	if resource.CommandMissing(err) {
-		return errFlatpakMissing
-	}
-	if err != nil || !ok {
-		return err
-	}
-	keyring, ok, err := in.readFile(keyringName(name))
-	if err != nil {
-		return err
-	}
-	switch {
-	case d.Keyring == nil && ok:
-		if err := in.removeFile(keyringName(name)); err != nil {
-			return err
-		}
-	case d.Keyring != nil && !bytes.Equal(keyring, d.Keyring):
-		if err := in.writeFile(keyringName(name), d.Keyring); err != nil {
-			return err
-		}
-	}
-	if args := remoteModifyArgs(current, *d.Original); len(args) > 0 {
-		if _, err := in.mustRun(c, append(append([]string{"remote-modify"}, args...), name)...); err != nil {
-			return err
-		}
-	}
-	if d.URLIsSet {
-		return nil
-	}
-	config, _, err := in.readFile("repo/config")
-	if err != nil {
-		return err
-	}
-	if config, set := withoutRemoteKey(config, name, urlIsSet); set {
-		return in.writeFile("repo/config", config)
-	}
-	return nil
 }

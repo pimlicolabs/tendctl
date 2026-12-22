@@ -306,46 +306,17 @@ func TestRemoteInConfig(t *testing.T) {
 	}
 }
 
-func TestWithoutRemoteKey(t *testing.T) {
-	// As flatpak 1.12 to 1.18 write it: url-is-set after remote-modify --url.
-	config := "[core]\nrepo_version=1\nurl-is-set=true\n\n[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\nurl-is-set=true\n\n[remote \"tend-test\"]\ngpg-verify=true\nurl=file:///var/tmp/repo\nurl-is-set = true\nxa.url-is-set-x=1\n"
-	for _, tc := range []struct {
-		name, want string
-		found      bool
-	}{
-		{"tend-test", strings.Replace(config, "url-is-set = true\n", "", 1), true},
-		{"flathub", strings.Replace(config, "repo/\nurl-is-set=true\n", "repo/\n", 1), true},
-		{"tend", config, false},
-		{"core", config, false},
-	} {
-		got, found := withoutRemoteKey([]byte(config), tc.name, "url-is-set")
-		if string(got) != tc.want || found != tc.found {
-			t.Errorf("%q: %v\n%s", tc.name, found, got)
-		}
-	}
-	// No newline at the end.
-	if got, found := withoutRemoteKey([]byte("[remote \"x\"]\nurl=a\nurl-is-set=true"), "x", "url-is-set"); string(got) != "[remote \"x\"]\nurl=a\n" || !found {
-		t.Errorf("%v %q", found, got)
-	}
-}
-
 func TestRemoteModifyArgs(t *testing.T) {
-	want := flatpakRemoteObserved{URL: "https://a/", Enabled: true, GPGVerify: true}
 	for _, tc := range []struct {
 		current flatpakRemoteObserved
 		args    []string
 	}{
-		{want, nil},
-		{flatpakRemoteObserved{URL: "https://b/", Enabled: false, GPGVerify: false}, []string{"--url=https://a/", "--enable", "--gpg-verify"}},
-		{flatpakRemoteObserved{URL: "https://a/", Enabled: false, GPGVerify: true}, []string{"--enable"}},
+		{flatpakRemoteObserved{URL: "https://a/", Enabled: true, GPGVerify: true}, nil},
+		{flatpakRemoteObserved{URL: "https://b/"}, []string{"--url=https://a/", "--enable", "--gpg-verify"}},
+		{flatpakRemoteObserved{URL: "https://a/", GPGVerify: true}, []string{"--enable"}},
 	} {
-		if got := remoteModifyArgs(tc.current, want); !reflect.DeepEqual(got, tc.args) {
+		if got := remoteModifyArgs(tc.current, "https://a/"); !reflect.DeepEqual(got, tc.args) {
 			t.Errorf("%+v: %v, want %v", tc.current, got, tc.args)
 		}
-	}
-	// Restoring an adopted remote that was disabled and unverified.
-	orig := flatpakRemoteObserved{URL: "file:///elsewhere", Enabled: false, GPGVerify: false}
-	if got := remoteModifyArgs(want, orig); !reflect.DeepEqual(got, []string{"--url=file:///elsewhere", "--disable", "--no-gpg-verify"}) {
-		t.Errorf("restore: %v", got)
 	}
 }

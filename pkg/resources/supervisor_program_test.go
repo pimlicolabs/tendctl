@@ -259,48 +259,55 @@ func TestSupervisorProgramStartedInRun(t *testing.T) {
 	}
 }
 
-// An adopted program's restored file keeps it stopped when supervisord
-// loads it only with autostart off, in supervisor's spellings.
-func TestSupervisorProgramKeepsStopped(t *testing.T) {
+// What supervisord rejects is replaced by what was at the path: nothing, a
+// file with its mode, or a link, also a dangling one.
+func TestSupervisorProgramHeld(t *testing.T) {
 	dir := t.TempDir()
-	cases := []struct {
-		content string
-		want    bool
-	}{
-		{"[program:web]\ncommand=sleep 1\nautostart=false\n", true},
-		{"[program:web]\nautostart = No ; on demand\ncommand=sleep 1\n", true},
-		{"[program:web]\nautostart=off\n", true},
-		{"[program:web]\nautostart=0\n", true},
-		{"[program: web ]\nautostart=false\n", true},
-		{"[program:web]\ncommand=sleep 1\n", false},
-		{"[program:web]\nautostart=true\n", false},
-		{"[program:web]\nautostart=%(ENV_AUTOSTART)s\n", false},
-		{"[program:other]\nautostart=false\n", false},
-		{"; disabled for now\n", false},
-	}
-	for i, c := range cases {
-		path := filepath.Join(dir, fmt.Sprintf("%d.conf", i))
-		if err := os.WriteFile(path, []byte(c.content), 0o644); err != nil {
+	path := filepath.Join(dir, "web.conf")
+	replaced := func() func() error {
+		t.Helper()
+		putBack, err := heldProgram(path)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if got := keepsStopped(path, "web"); got != c.want {
-			t.Errorf("%q: %v", c.content, got)
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
 		}
+		if err := os.WriteFile(path, []byte("rejected"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return putBack
 	}
-	// Through a symlink; a dangling one defines nothing.
-	link := filepath.Join(dir, "link.conf")
-	if err := os.Symlink(filepath.Join(dir, "0.conf"), link); err != nil {
+
+	if err := replaced()(); err != nil {
 		t.Fatal(err)
 	}
-	if !keepsStopped(link, "web") {
-		t.Error("through a link: false")
+	if fi, err := lstat(path); err != nil || fi != nil {
+		t.Errorf("nothing before: %v, %v", fi, err)
 	}
-	dangling := filepath.Join(dir, "dangling.conf")
-	if err := os.Symlink(filepath.Join(dir, "nothing.conf"), dangling); err != nil {
+
+	if err := os.WriteFile(path, []byte("original"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if keepsStopped(dangling, "web") {
-		t.Error("dangling link: true")
+	if err := replaced()(); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	if fi, err := os.Lstat(path); err != nil || string(b) != "original" || fi.Mode() != 0o640 {
+		t.Errorf("a file before: %q, %v, %v", b, fi, err)
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("nowhere.conf", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaced()(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(path); err != nil || got != "nowhere.conf" {
+		t.Errorf("a link before: %q, %v", got, err)
 	}
 }
 

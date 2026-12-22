@@ -183,13 +183,6 @@ func fpPins(h *host) string {
 	return strings.TrimSpace(h.sh("flatpak --system pin"))
 }
 
-// fpSection is the section of the remote name in the system installation's
-// repository config, its lines sorted.
-func fpSection(h *host, name string) string {
-	h.t.Helper()
-	return h.sh(`awk -v s='[remote "` + name + `"]' '/^\[/ { on = ($0 == s) } on' /var/lib/flatpak/repo/config | sort`)
-}
-
 // fpCleanup is the undo of tests whose failure can leave tend's refs, pin
 // and remotes in the system's installation.
 const fpCleanup = "flatpak --system pin --remove runtime/org.tend.Platform/x86_64/1 >/dev/null 2>&1; for r in app/org.tend.Hello/x86_64/stable app/org.tend.Other/x86_64/stable runtime/org.tend.Platform/x86_64/1; do flatpak --system uninstall --noninteractive $r >/dev/null 2>&1; done; for r in tend-test tend-second; do flatpak --system remote-delete --force $r >/dev/null 2>&1; done; true"
@@ -347,16 +340,13 @@ func TestFlatpakRemoteLifecycle(t *testing.T) {
 	})
 }
 
-func TestFlatpakRemoteAdoptedIsRestored(t *testing.T) {
+func TestFlatpakRemoteAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		fpSetup(h)
 		h.fixture("flatpak --system remote-add --disable --gpg-import="+fpDir+"/other.asc tend-test file:///var/tmp/tend-elsewhere",
-			"flatpak --system remote-delete --force tend-test")
-		before := fpRemotes(h, "")
-		keyring := h.sh("sha256sum " + fpKeyring)
-		section := fpSection(h, "tend-test")
-		if !strings.Contains(before, "tend-test file:///var/tmp/tend-elsewhere disabled\n") {
-			t.Fatalf("remotes: %q", before)
+			"flatpak --system remote-delete --force tend-test 2>/dev/null || true")
+		if got := fpRemotes(h, ""); !strings.Contains(got, "tend-test file:///var/tmp/tend-elsewhere disabled\n") {
+			t.Fatalf("remotes: %q", got)
 		}
 
 		key := fpFile(t, "key.asc")
@@ -364,38 +354,40 @@ func TestFlatpakRemoteAdoptedIsRestored(t *testing.T) {
 		if got := summary(h.apply(g)); got != "flatpak_remote.tend:create(adopt) flatpak_package.hello:create" {
 			t.Fatalf("plan: %s", got)
 		}
-		if got := fpRemotes(h, ""); !strings.Contains(got, "tend-test "+fpURL+"\n") {
-			t.Fatalf("remotes: %q", got)
+		converged := func() {
+			t.Helper()
+			if got := fpRemotes(h, ""); !strings.Contains(got, "tend-test "+fpURL+"\n") {
+				t.Fatalf("remotes: %q", got)
+			}
+			if got, want := fpHostKeys(h, fpKeyring), fpFingerprints(t, []byte(key)); got != want {
+				t.Fatalf("keyring: %s, want %s", got, want)
+			}
 		}
-		if got, want := fpHostKeys(h, fpKeyring), fpFingerprints(t, []byte(key)); got != want {
-			t.Fatalf("keyring: %s, want %s", got, want)
-		}
+		converged()
 		if got := fpRefs(h, ""); got != "org.tend.Hello/x86_64/stable tend-test\norg.tend.Platform/x86_64/1 tend-test" {
 			t.Fatalf("refs: %q", got)
 		}
 
-		// Removing it uninstalls Hello and its runtime, then restores the
-		// remote: its URL, state and keyring, byte for byte, and its config
-		// without the url-is-set that tend's change of URL wrote, which
-		// would keep it from following a summary's redirect.
-		h.apply(h.graph(""))
-		if got := fpRemotes(h, ""); got != before {
-			t.Fatalf("remotes: %q, want %q", got, before)
-		}
-		if got := h.sh("sha256sum " + fpKeyring); got != keyring {
-			t.Fatalf("keyring: %s, want %s", got, keyring)
-		}
-		if got := fpSection(h, "tend-test"); got != section {
-			t.Fatalf("config:\n%s\nwant\n%s", got, section)
-		}
-		// The rewritten config keeps its label.
-		if h.selinux() {
-			if out := h.sh("restorecon -n -v /var/lib/flatpak/repo/config"); strings.Contains(out, "Would relabel") {
-				t.Fatalf("config mislabeled: %s", out)
-			}
-		}
+		h.undecided(h.graph(""), "flatpak_remote.tend")
+
+		// Forgotten, it stays as tend left it; Hello, which tend installed,
+		// goes.
+		h.apply(h.graph(removed("flatpak_remote.tend", "forget")))
+		converged()
 		if got := fpRefs(h, ""); got != "" {
 			t.Fatalf("refs: %q", got)
+		}
+
+		// Deleted, it goes with its keyring.
+		if got := summary(h.apply(h.graph(fpRemote(fpURL), "key.asc", key))); got != "flatpak_remote.tend:create(adopt)" {
+			t.Fatalf("plan: %s", got)
+		}
+		h.apply(h.graph(removed("flatpak_remote.tend", "delete")))
+		if got := fpRemotes(h, ""); strings.Contains(got, "tend-test") {
+			t.Fatalf("remotes: %q", got)
+		}
+		if h.exists(fpKeyring) {
+			t.Fatal("keyring left")
 		}
 	})
 }
@@ -409,7 +401,7 @@ func TestFlatpakRemoteWithInstalledRefs(t *testing.T) {
 
 		// flatpak refuses, naming the refs; tend does not force it.
 		err := fpApplyErr(h, h.graph(""))
-		if err == nil || !strings.Contains(err.Error(), "app/org.tend.Other/x86_64/stable") {
+		if err == nil || !strings.Contains(err.Error(), "app/org.tend.Other/x86_64/stable") || !strings.Contains(err.Error(), `uninstall them first, or set lifecycle { on_remove = "forget" }`) {
 			t.Fatalf("err = %v", err)
 		}
 		if got := fpRemotes(h, ""); !strings.Contains(got, "tend-test "+fpURL+"\n") {
@@ -666,24 +658,24 @@ func TestFlatpakPackageSharedRuntime(t *testing.T) {
 	})
 }
 
-func TestFlatpakPackageAdoptedIsRestored(t *testing.T) {
+func TestFlatpakPackageAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		fpSetup(h)
 		key := fpFile(t, "key.asc")
 		h.fixture("flatpak --system remote-add --gpg-import="+fpDir+"/key.asc tend-a "+fpURL+" && flatpak --system install --noninteractive tend-a org.tend.Hello//stable >/dev/null 2>&1",
 			"flatpak --system uninstall --noninteractive app/org.tend.Hello/x86_64/stable runtime/org.tend.Platform/x86_64/1 >/dev/null 2>&1; flatpak --system remote-delete --force tend-a")
-		before := "org.tend.Hello/x86_64/stable tend-a\norg.tend.Platform/x86_64/1 tend-a"
-		if got := fpRefs(h, ""); got != before {
+		if got := fpRefs(h, ""); got != "org.tend.Hello/x86_64/stable tend-a\norg.tend.Platform/x86_64/1 tend-a" {
 			t.Fatalf("refs: %q", got)
 		}
 
-		g := h.graph(`
+		const remote = `
 flatpak_remote "b" {
   name = "tend-b"
-  url  = "`+fpURL+`"
+  url  = "` + fpURL + `"
   key  = file("key.asc")
 }
-
+`
+		g := h.graph(remote+`
 flatpak_package "hello" {
   name   = "org.tend.Hello"
   remote = flatpak_remote.b.name
@@ -697,55 +689,38 @@ flatpak_package "platform" {
 		if got := summary(h.apply(g)); got != "flatpak_remote.b:create flatpak_package.hello:create(adopt) flatpak_package.platform:create(adopt)" {
 			t.Fatalf("plan: %s", got)
 		}
-		if got := fpRefs(h, ""); got != "org.tend.Hello/x86_64/stable tend-b\norg.tend.Platform/x86_64/1 tend-b" {
-			t.Fatalf("refs: %q", got)
+		installed := func() {
+			t.Helper()
+			if got := fpRefs(h, ""); got != "org.tend.Hello/x86_64/stable tend-b\norg.tend.Platform/x86_64/1 tend-b" {
+				t.Fatalf("refs: %q", got)
+			}
+			if got := fpPins(h); got != "runtime/org.tend.Platform/x86_64/1" {
+				t.Fatalf("pins: %q", got)
+			}
 		}
-		if got := fpPins(h); got != "runtime/org.tend.Platform/x86_64/1" {
-			t.Fatalf("pins: %q", got)
-		}
+		installed()
 
-		// Removal reinstalls both from tend-a, unpins Platform, uninstalls
-		// nothing, and deletes tend-b.
-		h.apply(h.graph(""))
-		if got := fpRefs(h, ""); got != before {
-			t.Fatalf("refs: %q, want %q", got, before)
+		without := func(onRemove string) *graph.Graph {
+			return h.graph(remote+removed("flatpak_package.hello", onRemove)+removed("flatpak_package.platform", onRemove), "key.asc", key)
+		}
+		h.undecided(h.graph(remote, "key.asc", key), "flatpak_package.platform", "flatpak_package.hello")
+		h.apply(without("forget"))
+		installed()
+
+		if got := summary(h.apply(g)); got != "flatpak_package.hello:create(adopt) flatpak_package.platform:create(adopt)" {
+			t.Fatalf("plan: %s", got)
+		}
+		h.apply(without("delete"))
+		if got := fpRefs(h, ""); got != "" {
+			t.Fatalf("refs: %q", got)
 		}
 		if got := fpPins(h); got != "" {
 			t.Fatalf("pins: %q", got)
 		}
+		h.apply(h.graph(""))
 		if got := fpRemotes(h, ""); strings.Contains(got, "tend-b") {
 			t.Fatalf("remotes: %q", got)
 		}
-	})
-}
-
-func TestFlatpakPackageAdoptedOriginGone(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		fpSetup(h)
-		key := fpFile(t, "key.asc")
-		h.fixture("flatpak --system remote-add --gpg-import="+fpDir+"/key.asc tend-a "+fpURL+" && flatpak --system install --noninteractive tend-a org.tend.Hello//stable >/dev/null 2>&1",
-			"flatpak --system uninstall --noninteractive app/org.tend.Hello/x86_64/stable runtime/org.tend.Platform/x86_64/1 >/dev/null 2>&1; flatpak --system remote-delete --force tend-a 2>/dev/null || true")
-		g := h.graph(fpRemote(fpURL)+fpPackage("hello", "org.tend.Hello"), "key.asc", key)
-		h.apply(g)
-
-		// The original remote deleted by hand: removal cannot restore.
-		h.sh("flatpak --system remote-delete --force tend-a")
-		err := fpApplyErr(h, h.graph(fpRemote(fpURL), "key.asc", key))
-		want := `cannot restore app/org.tend.Hello/x86_64/stable from tend-a: remote "tend-a" is not in the system's flatpak installation; set lifecycle { on_remove = "forget" } to remove the resource without restoring it`
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("err = %v", err)
-		}
-
-		// Forgetting it leaves Hello as it is.
-		h.apply(h.graph(fpRemote(fpURL)+fpPackage("hello", "org.tend.Hello", `lifecycle {
-    on_remove = "forget"
-  }`), "key.asc", key))
-		h.apply(h.graph(fpRemote(fpURL), "key.asc", key))
-		if got := fpRefs(h, ""); got != "org.tend.Hello/x86_64/stable tend-test\norg.tend.Platform/x86_64/1 tend-a" {
-			t.Fatalf("refs: %q", got)
-		}
-		h.sh("flatpak --system uninstall --noninteractive app/org.tend.Hello/x86_64/stable runtime/org.tend.Platform/x86_64/1 >/dev/null 2>&1")
-		h.apply(h.graph(""))
 	})
 }
 
@@ -928,8 +903,8 @@ file "marker" {
 }
 
 // The runtime an app of the config pulled in, added to the config later,
-// is adopted and pinned. Removing the config removes it, though its app
-// goes first and its --unused finds it pinned, and then the remote.
+// is adopted and pinned. Deleting it removes it, though its app goes first
+// and its --unused finds it pinned, and then the remote.
 func TestFlatpakPackageRuntimeAddedLater(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		fpSetup(h)
@@ -943,7 +918,7 @@ func TestFlatpakPackageRuntimeAddedLater(t *testing.T) {
 		if got := fpPins(h); got != "runtime/org.tend.Platform/x86_64/1" {
 			t.Fatalf("pins: %q", got)
 		}
-		if got := summary(h.apply(h.graph(""))); got != "flatpak_package.hello:delete flatpak_package.platform:delete flatpak_remote.tend:delete" {
+		if got := summary(h.apply(h.graph(removed("flatpak_package.platform", "delete")))); got != "flatpak_package.hello:delete flatpak_package.platform:delete flatpak_remote.tend:delete" {
 			t.Fatalf("plan: %s", got)
 		}
 		if got := fpRefs(h, ""); got != "" {
@@ -991,10 +966,9 @@ func TestFlatpakPackageReplacedByItsRuntime(t *testing.T) {
 	})
 }
 
-// An adopted runtime that tend pinned, owned with tend own, is removed as
-// one tend installed: its pin goes, and an app still needs it, so it
-// stays.
-func TestFlatpakPackageOwnedRuntimeUnpinned(t *testing.T) {
+// An adopted runtime that tend pinned, then imported, is removed without a
+// decision: its pin goes, and an app still needs it, so it stays.
+func TestFlatpakPackageImportedRuntimeUnpinned(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		fpSetup(h)
 		h.fixture("flatpak --system remote-add --gpg-import="+fpDir+"/key.asc tend-a "+fpURL+" && flatpak --system install --noninteractive tend-a org.tend.Hello//stable >/dev/null 2>&1",
@@ -1012,7 +986,7 @@ flatpak_remote "a" {
 		if got := fpPins(h); got != "runtime/org.tend.Platform/x86_64/1" {
 			t.Fatalf("pins: %q", got)
 		}
-		if got := summary(h.apply(h.graph(remote+fpFrom("platform", "org.tend.Platform", "a", `branch = "1"`)+imported("flatpak_remote.a")+imported("flatpak_package.platform"), "key.asc", key))); got != "flatpak_remote.a:import(import) flatpak_package.platform:import(import)" {
+		if got := summary(h.apply(h.graph(remote+fpFrom("platform", "org.tend.Platform", "a", `branch = "1"`)+imported("flatpak_package.platform"), "key.asc", key))); got != "flatpak_package.platform:import(import)" {
 			t.Fatalf("plan: %s", got)
 		}
 		logs := fpApplyLogs(h, h.graph(remote, "key.asc", key))
@@ -1025,7 +999,7 @@ flatpak_remote "a" {
 		if got := fpRefs(h, ""); got != "org.tend.Hello/x86_64/stable tend-a\norg.tend.Platform/x86_64/1 tend-a" {
 			t.Fatalf("refs: %q", got)
 		}
-		h.apply(h.graph(""))
+		h.apply(h.graph(removed("flatpak_remote.a", "forget")))
 	})
 }
 

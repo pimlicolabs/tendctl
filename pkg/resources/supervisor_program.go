@@ -19,7 +19,6 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // SupervisorProgramSpec is a program Supervisor runs.
@@ -47,8 +46,7 @@ var (
 
 // supervisorNameMax is the longest program name: a file name holds 255
 // bytes, and the longest made from the name are supervisor's log files
-// (<name>-stdout---supervisor-XXXXXXXX.log, 33 more) and tend's temporary
-// copies of the program's file and its backup (up to 44 more).
+// (<name>-stdout---supervisor-XXXXXXXX.log, 33 more).
 const supervisorNameMax = 200
 
 // supervisorSettings are the [program:x] keys settings takes: those of
@@ -234,19 +232,11 @@ type supervisorObserved struct {
 	Running bool `json:"running"`
 }
 
-type supervisorData struct {
-	// Backup is where what was at the program's path (a file or a symlink)
-	// went: moveToBackup with the path as key.
-	Backup string `json:"backup,omitempty"`
-	// Running is whether an adopted program had a process up.
-	Running bool `json:"running,omitempty"`
-}
-
 type supervisorProgramImpl struct{}
 
 // SupervisorProgram manages a program Supervisor runs.
-var SupervisorProgram = resource.Define[SupervisorProgramSpec, supervisorObserved, supervisorData]("supervisor_program",
-	"A program run by Supervisor: its [program:<name>] file, /etc/supervisor/conf.d/<name>.conf on the Debian family or /etc/supervisord.d/<name>.ini on the RHEL family, loaded with supervisorctl update, and whether it runs. supervisor must be installed and supervisord running first: a systemd_service in depends_on. A file supervisord rejects is never left in place. Removing a program tend created stops and unloads it and deletes its file; removing an adopted one restores its file and whether it ran: one that did not run is left unloaded when its file would start it (autostart), until supervisord's next start or update.",
+var SupervisorProgram = resource.Define[SupervisorProgramSpec, supervisorObserved, struct{}]("supervisor_program",
+	"A program run by Supervisor: its [program:<name>] file, /etc/supervisor/conf.d/<name>.conf on the Debian family or /etc/supervisord.d/<name>.ini on the RHEL family, loaded with supervisorctl update, and whether it runs. supervisor must be installed and supervisord running first: a systemd_service in depends_on. A file supervisord rejects is never left in place. Removing it stops and unloads the program and deletes its file.",
 	false, supervisorProgramImpl{})
 
 func (supervisorProgramImpl) ID(s *SupervisorProgramSpec) string { return s.Name }
@@ -357,43 +347,33 @@ func (supervisorProgramImpl) Preview(c *resource.Ctx, s *SupervisorProgramSpec) 
 	return textPreview(path, current, s.render(), s.Sensitive || hidden(c, path)), nil
 }
 
-func (supervisorProgramImpl) Create(c *resource.Ctx, s *SupervisorProgramSpec, existing *supervisorObserved) (supervisorData, error) {
-	var d supervisorData
+func (supervisorProgramImpl) Create(c *resource.Ctx, s *SupervisorProgramSpec, existing *supervisorObserved) (struct{}, error) {
+	var none struct{}
 	l, err := supervisorPaths()
 	if err != nil {
-		return d, err
+		return none, err
 	}
 	if err := l.guard(s.Name); err != nil {
-		return d, err
+		return none, err
 	}
-	st, err := l.reachable(c, s.Name)
+	if _, err := l.reachable(c, s.Name); err != nil {
+		return none, err
+	}
+	reloaded, err := l.apply(c, s)
 	if err != nil {
-		return d, err
+		return none, err
 	}
-	path := l.program(s.Name)
-	putBack := func() error { return removeFile(path) }
-	if existing != nil {
-		d.Running = upCount(st.Procs) > 0
-		if d.Backup, err = moveToBackup(c, path, path); err != nil {
-			return d, err
+	err = l.converge(c, s, reloaded)
+	if err != nil && existing == nil {
+		// A failed Create leaves nothing for the next plan to adopt.
+		if uerr := (supervisorProgramImpl{}).Delete(c, s, none); uerr != nil {
+			err = fmt.Errorf("%w; and undoing it: %w", err, uerr)
 		}
-		putBack = func() error { return restoreBackup(d.Backup, path) }
 	}
-	reloaded, err := l.apply(c, s, putBack)
-	if err != nil {
-		return d, err
-	}
-	if err := l.converge(c, s, reloaded); err != nil {
-		// A failed Create leaves nothing: undo it as its removal would.
-		if uerr := (supervisorProgramImpl{}).Delete(c, s, d); uerr != nil {
-			return d, fmt.Errorf("%w; and undoing it: %w", err, uerr)
-		}
-		return d, err
-	}
-	return d, nil
+	return none, err
 }
 
-func (supervisorProgramImpl) Update(c *resource.Ctx, s *SupervisorProgramSpec, cur supervisorObserved, _ supervisorData) error {
+func (supervisorProgramImpl) Update(c *resource.Ctx, s *SupervisorProgramSpec, cur supervisorObserved, _ struct{}) error {
 	l, err := supervisorPaths()
 	if err != nil {
 		return err
@@ -405,21 +385,10 @@ func (supervisorProgramImpl) Update(c *resource.Ctx, s *SupervisorProgramSpec, c
 	if err != nil {
 		return err
 	}
-	path := l.program(s.Name)
 	reloaded := false
 	switch {
 	case cur.ConfigSHA256 != sha256Hex(s.render()):
-		prev, err := readProgram(path)
-		if err != nil {
-			return err
-		}
-		putBack := func() error {
-			if prev == nil {
-				return removeFile(path)
-			}
-			return writeFile(path, prev, supervisorFileMeta, nil, "")
-		}
-		if reloaded, err = l.apply(c, s, putBack); err != nil {
+		if reloaded, err = l.apply(c, s); err != nil {
 			return err
 		}
 	case len(st.Procs) == 0:
@@ -490,39 +459,21 @@ func startedInRun(c *resource.Ctx, name, proc string) bool {
 	return errors.Is(c.Once(startedKey(name, proc), func() error { return nil }), errStartedInRun)
 }
 
-// Delete works on the file, and tells supervisord only when it answers:
-// with supervisord stopped or supervisor removed, the file is gone, so its
-// next start does not load the program.
-func (supervisorProgramImpl) Delete(c *resource.Ctx, s *SupervisorProgramSpec, d supervisorData) error {
-	own := state.Owned // TODO(ownership): remove
+// Delete deletes the file, and tells supervisord only when it answers: with
+// supervisord stopped or supervisor removed, its next start does not load
+// the program. It unloads it with stop and remove, not update, which another
+// file supervisord rejects would fail.
+func (supervisorProgramImpl) Delete(c *resource.Ctx, s *SupervisorProgramSpec, _ struct{}) error {
 	l, err := supervisorPaths()
 	if err != nil {
 		return err
 	}
-	path := l.program(s.Name)
-	adopted := own == state.Adopted && d.Backup != ""
-	if adopted {
-		// A backup that is gone was put back by an earlier run, which
-		// failed after: the file is left alone.
-		if err := restoreBackup(d.Backup, path); err != nil {
-			return err
-		}
-	} else if err := removeFile(path); err != nil {
+	if err := removeFile(l.program(s.Name)); err != nil {
 		return err
 	}
 	st, ok, err := l.answers(c, s.Name)
-	if err != nil || !ok {
+	if err != nil || !ok || len(st.Procs) == 0 {
 		return err
-	}
-	if adopted && (d.Running || keepsStopped(path, s.Name)) {
-		return l.reload(c, s.Name, d.Running)
-	}
-	// Otherwise the program is unloaded: stop and remove need no reread,
-	// which another file supervisord rejects would fail, and a restored
-	// file that would start the program stays unloaded, so its command
-	// does not run.
-	if len(st.Procs) == 0 {
-		return nil
 	}
 	for _, args := range [][]string{{"stop", s.Name + ":*"}, {"remove", s.Name}} {
 		if _, err := l.ctl(c, args...); err != nil {
@@ -530,43 +481,6 @@ func (supervisorProgramImpl) Delete(c *resource.Ctx, s *SupervisorProgramSpec, d
 		}
 	}
 	return nil
-}
-
-// reload has supervisord load an adopted program's restored file, then
-// starts or stops its processes as they were. A restored file that defines
-// no program of the name leaves no group, and nothing to start or stop.
-func (l supervisorLayout) reload(c *resource.Ctx, name string, running bool) error {
-	if out, err := l.ctl(c, "update", name); err != nil {
-		if noSuchGroup(out, name) {
-			return nil
-		}
-		return updateError(name, out, err)
-	}
-	verb := "stop"
-	if running {
-		verb = "start"
-	}
-	if out, err := l.ctl(c, verb, name+":*"); err != nil && !noSuchGroup(out, name) {
-		return err
-	}
-	return nil
-}
-
-// keepsStopped reports whether the file at path, read through a symlink,
-// defines the program with autostart off: supervisord loads it stopped.
-func keepsStopped(path, name string) bool {
-	content, err := readProgram(path)
-	if err != nil {
-		return false
-	}
-	for _, sec := range parseINI(content) {
-		if definesProgram(sec.Name, name) {
-			// supervisor's booleans, case-insensitive; an expansion is
-			// unknown here, and counts as autostart.
-			return slices.Contains([]string{"false", "no", "off", "0"}, strings.ToLower(sec.Values["autostart"]))
-		}
-	}
-	return false
 }
 
 // supervisorFileMeta is a program file's ownership and mode: root's alone,
@@ -731,26 +645,50 @@ func (l supervisorLayout) answers(c *resource.Ctx, name string) (st groupStatus,
 
 // apply writes the program's file and has supervisord load it: update
 // rereads every file, and adds, restarts or removes this group alone.
-// reloaded is whether update added the group or loaded it anew. When the
-// write or supervisord fails, putBack restores what was at the path, and
-// supervisord, which changed nothing, never loads, nor finds at its next
-// start, a file it rejects.
-func (l supervisorLayout) apply(c *resource.Ctx, s *SupervisorProgramSpec, putBack func() error) (reloaded bool, err error) {
-	err = writeFile(l.program(s.Name), s.render(), supervisorFileMeta, nil, "")
-	if err == nil {
-		var out string
-		if out, err = l.ctl(c, "update", s.Name); err != nil {
-			err = updateError(s.Name, out, err)
-		}
-		reloaded = loadedAnew(s.Name, out)
+// reloaded is whether update added the group or loaded it anew. When
+// supervisord fails, what was at the path is put back: supervisord changed
+// nothing, and must not find a file it rejects at its next start.
+func (l supervisorLayout) apply(c *resource.Ctx, s *SupervisorProgramSpec) (reloaded bool, err error) {
+	path := l.program(s.Name)
+	putBack, err := heldProgram(path)
+	if err != nil {
+		return false, err
 	}
-	if err == nil {
-		return reloaded, nil
+	if err := writeFile(path, s.render(), supervisorFileMeta, nil, ""); err != nil {
+		return false, err
 	}
+	out, err := l.ctl(c, "update", s.Name)
+	if err == nil {
+		return loadedAnew(s.Name, out), nil
+	}
+	err = updateError(s.Name, out, err)
 	if perr := putBack(); perr != nil {
-		return false, fmt.Errorf("%w; and putting back %s: %w", err, l.program(s.Name), perr)
+		err = fmt.Errorf("%w; and putting back %s: %w", err, path, perr)
 	}
 	return false, err
+}
+
+// heldProgram holds what is at path, a file, a link or nothing, in memory,
+// and returns what puts it back.
+func heldProgram(path string) (putBack func() error, err error) {
+	fi, err := lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi == nil {
+		return func() error { return removeFile(path) }, nil
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		target, err := os.Readlink(path)
+		return func() error {
+			if err := removeFile(path); err != nil {
+				return err
+			}
+			return os.Symlink(target, path)
+		}, err
+	}
+	content, err := os.ReadFile(path)
+	return func() error { return writeFile(path, content, statMeta(fi), nil, "") }, err
 }
 
 // loadedAnew reports whether supervisorctl update <name> added the group

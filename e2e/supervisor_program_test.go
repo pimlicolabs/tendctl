@@ -2,8 +2,6 @@ package e2e
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -144,11 +142,20 @@ func supervisorInstalled(h *host) string {
 
 // TestSupervisorProgramInstalledInTheSameApply comes first in this file:
 // on a new droplet it then runs before the other tests install supervisor,
-// so the apply installs it. After them, it adopts their supervisor.
+// so the apply installs it. After them, it adopts their supervisor, and
+// forgets it.
 func TestSupervisorProgramInstalledInTheSameApply(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		// The configuration of supervisor_program's documentation, on both
 		// families.
+		if strings.HasPrefix(supervisorInstalled(h), "installed") {
+			// The service is a setting: its removal leaves it running.
+			unit := "supervisord"
+			if h.family == "debian" {
+				unit = "supervisor"
+			}
+			h.daemon(unit, "")
+		}
 		before := supervisorInstalled(h)
 		t.Logf("supervisor before the apply: %q", before)
 		g := h.graph(`
@@ -183,13 +190,18 @@ supervisor_program "worker" {
   settings   = { user = user.app.name }
   depends_on = [systemd_service.supervisord]
 }`)
-		h.apply(g)
+		var forget string
+		for _, c := range h.apply(g).Changes {
+			if c.Adopt {
+				forget += removed(c.Address, "forget")
+			}
+		}
 		pid := h.runningPids("tend-worker")[0]
 		if got := h.sh("stat -c %U /proc/" + pid); got != "tend-app\n" {
 			t.Fatalf("runs as %q", got)
 		}
 
-		h.apply(h.graph(""))
+		h.apply(h.graph(forget))
 		if _, path := supervisorFiles(h, "tend-worker"); h.exists(path) {
 			t.Fatal("file left behind")
 		}
@@ -312,63 +324,53 @@ supervisor_program "sleep" {
 	})
 }
 
-func TestSupervisorProgramAdoptedIsRestored(t *testing.T) {
+func TestSupervisorProgramAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.supervisor()
 		conf, path := supervisorFiles(h, "tend-adopt")
 		ctl := "supervisorctl -c " + conf + " "
 		const original = "[program:tend-adopt]\ncommand=sleep 1000\n"
 		// A program the application's repository ships, linked into place.
-		h.fixture("mkdir -p /srv && printf '"+strings.ReplaceAll(original, "\n", `\n`)+"' > /srv/tend-adopt.conf && ln -s /srv/tend-adopt.conf "+path+" && "+ctl+"update tend-adopt",
+		h.fixture("mkdir -p /srv && printf %s "+quote(original)+" > /srv/tend-adopt.conf && ln -s /srv/tend-adopt.conf "+path+" && "+ctl+"update tend-adopt",
 			"rm -f "+path+" /srv/tend-adopt.conf; "+ctl+"update tend-adopt || true")
-		sum := sha256.Sum256([]byte(path))
-		backup := "/var/lib/tend/backups/" + hex.EncodeToString(sum[:])[:16] + "-" + filepath.Base(path)
 		g := h.graph(`
 supervisor_program "adopt" {
   name    = "tend-adopt"
   command = "sleep 2000"
 }`)
-		// The command line: coreutils' single binary on EL9 runs sleep as
-		// "/usr/bin/coreutils --coreutils-prog-shebang=sleep /usr/bin/sleep".
-		cmdline := func(pid string) string {
-			t.Helper()
-			return h.sh("tr '\\0' ' ' < /proc/" + pid + "/cmdline")
+		if got := summary(h.apply(g)); got != "supervisor_program.adopt:create(adopt)" {
+			t.Fatalf("got %s", got)
 		}
-
-		for _, stopped := range []bool{false, true} {
-			if stopped {
-				h.sh(ctl + "stop tend-adopt")
-			}
-			if got := summary(h.apply(g)); got != "supervisor_program.adopt:create(adopt)" {
-				t.Fatalf("got %s", got)
-			}
+		converged := func() {
+			t.Helper()
 			if got := h.sh("test ! -L " + path + " && cat " + path); got != "[program:tend-adopt]\ncommand=sleep 2000\nautostart=true\n" {
 				t.Fatalf("file: %q", got)
 			}
-			if got := cmdline(h.runningPids("tend-adopt")[0]); !strings.HasSuffix(got, "sleep 2000 ") {
+			// coreutils' single binary on EL9 runs sleep as "/usr/bin/coreutils
+			// --coreutils-prog-shebang=sleep /usr/bin/sleep".
+			if got := h.sh("tr '\\0' ' ' < /proc/" + h.runningPids("tend-adopt")[0] + "/cmdline"); !strings.HasSuffix(got, "sleep 2000 ") {
 				t.Fatalf("command: %q", got)
 			}
+		}
+		converged()
 
-			// Removed: the link is back, the original program runs, or, when
-			// it was stopped, stays unloaded, since loading its file would
-			// start it; no backup is left.
-			h.apply(h.graph(""))
-			if got := h.sh("readlink " + path); got != "/srv/tend-adopt.conf\n" {
-				t.Fatalf("link: %q", got)
-			}
-			if got := h.sh("cat /srv/tend-adopt.conf"); got != original {
-				t.Fatalf("original: %q", got)
-			}
-			if h.exists(backup) {
-				t.Fatal("backup left behind")
-			}
-			if stopped {
-				if got := h.supervisorctl("status tend-adopt:*"); got != "tend-adopt: ERROR (no such group)\n" {
-					t.Fatalf("not unloaded: %q", got)
-				}
-			} else if got := cmdline(h.runningPids("tend-adopt")[0]); !strings.HasSuffix(got, "sleep 1000 ") {
-				t.Fatalf("command: %q", got)
-			}
+		h.undecided(h.graph(""), "supervisor_program.adopt")
+		h.apply(h.graph(removed("supervisor_program.adopt", "forget")))
+		converged()
+
+		if got := summary(h.apply(g)); got != "supervisor_program.adopt:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(removed("supervisor_program.adopt", "delete")))
+		if h.exists(path) {
+			t.Fatal("file left behind")
+		}
+		if got := h.supervisorctl("status tend-adopt:*"); got != "tend-adopt: ERROR (no such group)\n" {
+			t.Fatalf("still loaded: %q", got)
+		}
+		// What the link led to is not tend's.
+		if got := h.sh("cat /srv/tend-adopt.conf"); got != original {
+			t.Fatalf("the link's target: %q", got)
 		}
 	})
 }
@@ -556,36 +558,50 @@ supervisor_program "new" {
 			t.Fatalf("plan: %+v", p)
 		}
 
-		// An adopted program whose command cannot start: the file tend
-		// writes is the original's, so update leaves it stopped, and start
-		// fails. The Create undoes itself: the original is back, and not
-		// running; it stays unloaded, since loading it would start it.
+		// A program that was there, whose command cannot start: the file tend
+		// writes is the one found, so update leaves it stopped, and start
+		// fails. It stays, for the next apply to adopt.
 		const nocmd = "[program:tend-nocmd]\ncommand=/nonexistent/tend-cmd\nautostart=true\n"
 		_, path := supervisorFiles(h, "tend-nocmd")
-		h.fixture("printf '"+strings.ReplaceAll(nocmd, "\n", `\n`)+"' > "+path+" && "+ctl+"update tend-nocmd && "+ctl+"stop tend-nocmd",
+		h.fixture("printf %s "+quote(nocmd)+" > "+path+" && "+ctl+"update tend-nocmd && "+ctl+"stop tend-nocmd",
 			"rm -f "+path+"; "+ctl+"update tend-nocmd || true")
 		g := h.graph(other + `
 supervisor_program "nocmd" {
   name    = "tend-nocmd"
   command = "/nonexistent/tend-cmd"
 }`)
-		if got := summary(h.plan(g)); got != "supervisor_program.nocmd:create(adopt)" {
-			t.Fatalf("got %s", got)
+		for range 2 {
+			if got := summary(h.plan(g)); got != "supervisor_program.nocmd:create(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+			if err := supervisorApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "tend-nocmd: ERROR (no such file)") {
+				t.Fatalf("got %v", err)
+			}
+			if got := h.sh("cat " + path); got != nocmd {
+				t.Fatalf("file: %q", got)
+			}
 		}
-		if err := supervisorApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "tend-nocmd: ERROR (no such file)") {
+
+		// supervisord rejects what tend makes of a program that was there: it
+		// is as it was, a link here, and still runs.
+		_, link := supervisorFiles(h, "tend-linked")
+		h.fixture("mkdir -p /srv && printf '[program:tend-linked]\\ncommand=sleep 1000\\n' > /srv/tend-linked.conf && ln -s /srv/tend-linked.conf "+link+" && "+ctl+"update tend-linked",
+			"rm -f "+link+" /srv/tend-linked.conf; "+ctl+"update tend-linked || true")
+		linked := h.runningPids("tend-linked")
+		err = supervisorApplyErr(h, h.graph(other+`
+supervisor_program "linked" {
+  name     = "tend-linked"
+  command  = "sleep 2000"
+  settings = { user = "tend-nosuch" }
+}`))
+		if err == nil || !strings.Contains(err.Error(), "Invalid user name tend-nosuch") {
 			t.Fatalf("got %v", err)
 		}
-		if got := h.sh("test ! -L " + path + " && cat " + path); got != nocmd {
-			t.Fatalf("file: %q", got)
+		if got := h.sh("readlink " + link); got != "/srv/tend-linked.conf\n" {
+			t.Fatalf("link: %q", got)
 		}
-		if got := h.supervisorctl("status tend-nocmd:*"); got != "tend-nocmd: ERROR (no such group)\n" {
-			t.Fatalf("status: %q", got)
-		}
-		if got := h.sh("ls -A /var/lib/tend/backups 2>/dev/null | grep -c tend-nocmd || true"); got != "0\n" {
-			t.Fatalf("backups: %q", got)
-		}
-		if got := summary(h.plan(g)); got != "supervisor_program.nocmd:create(adopt)" {
-			t.Fatalf("got %s", got)
+		if got := h.runningPids("tend-linked"); !slices.Equal(got, linked) {
+			t.Fatalf("the linked program changed: %q, was %q", got, linked)
 		}
 		unchanged()
 	})
@@ -689,69 +705,8 @@ supervisor_program "sleep" {
 	})
 }
 
-// An adopted program that did not run is restored without running its
-// command: one whose file starts it (autostart, the default) stays
-// unloaded, one with autostart off is loaded, stopped.
-func TestSupervisorProgramAdoptedStoppedNeverRuns(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.supervisor()
-		conf, onPath := supervisorFiles(h, "tend-astop")
-		_, offPath := supervisorFiles(h, "tend-aoff")
-		ctl := "supervisorctl -c " + conf + " "
-		// Each start of the originals' command adds a line to its marker.
-		marker := func(name string) string { return "/var/tmp/" + name + "-starts" }
-		command := func(name string) string {
-			return "command=sh -c 'echo start >> " + marker(name) + "; exec sleep 1000'\n"
-		}
-		starts := func(name string) string {
-			t.Helper()
-			return strings.TrimSpace(h.sh("cat " + marker(name) + " 2>/dev/null | wc -l"))
-		}
-		on := "[program:tend-astop]\n" + command("tend-astop")
-		off := "[program:tend-aoff]\n" + command("tend-aoff") + "autostart=false\n"
-		h.fixture("printf %s "+quote(on)+" > "+onPath+" && printf %s "+quote(off)+" > "+offPath+" && "+ctl+"update tend-astop tend-aoff",
-			"rm -f "+onPath+" "+offPath+" "+marker("tend-astop")+" "+marker("tend-aoff")+"; "+ctl+"update tend-astop tend-aoff || true")
-		// tend-astop ran and was stopped by hand; tend-aoff never started.
-		h.runningPids("tend-astop")
-		h.sh(ctl + "stop tend-astop")
-		if got := h.programStates("tend-aoff"); !slices.Equal(got, []string{"STOPPED"}) {
-			t.Fatalf("tend-aoff: %q", got)
-		}
-
-		g := h.graph(`
-supervisor_program "on" {
-  name    = "tend-astop"
-  command = "sleep 2000"
-  running = false
-}
-
-supervisor_program "off" {
-  name    = "tend-aoff"
-  command = "sleep 2000"
-}`)
-		if got := attrSorted(summary(h.apply(g))); got != "supervisor_program.off:create(adopt) supervisor_program.on:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		h.runningPids("tend-aoff")
-		h.apply(h.graph(""))
-		if got := h.sh("cat " + onPath + " " + offPath); got != on+off {
-			t.Fatalf("not restored: %q", got)
-		}
-		if got := h.supervisorctl("status tend-astop:*"); got != "tend-astop: ERROR (no such group)\n" {
-			t.Fatalf("tend-astop is loaded: %q", got)
-		}
-		if got := h.programStates("tend-aoff"); !slices.Equal(got, []string{"STOPPED"}) {
-			t.Fatalf("tend-aoff: %q", got)
-		}
-		if got := starts("tend-astop") + " " + starts("tend-aoff"); got != "1 0" {
-			t.Fatalf("the originals' commands ran %q times; before tend: 1 and 0", got)
-		}
-	})
-}
-
 // An adopted file that defines no program, commented out or a link to a
-// file not deployed yet, is put back on removal, and supervisord has no
-// group of its name, as before.
+// file not deployed yet, is taken over and deleted as any other.
 func TestSupervisorProgramAdoptedWithoutProgram(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.supervisor()
@@ -774,12 +729,11 @@ supervisor_program "dangle" {
 		}
 		h.runningPids("tend-empty")
 		h.runningPids("tend-dangle")
-		if got := attrSorted(summary(h.apply(h.graph("")))); got != "supervisor_program.dangle:delete supervisor_program.empty:delete" {
+		gone := removed("supervisor_program.dangle", "delete") + removed("supervisor_program.empty", "delete")
+		if got := attrSorted(summary(h.apply(h.graph(gone)))); got != "supervisor_program.dangle:delete supervisor_program.empty:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cat " + empty + "; readlink " + dangling); got != "; disabled for now\n/srv/tend-not-deployed.conf\n" {
-			t.Fatalf("not restored: %q", got)
-		}
+		h.sh("test ! -e " + empty + " && test ! -L " + dangling + " && test ! -e " + dangling + " && test ! -e /srv/tend-not-deployed.conf")
 		for _, name := range []string{"tend-empty", "tend-dangle"} {
 			if got := h.supervisorctl("status " + name + ":*"); got != name+": ERROR (no such group)\n" {
 				t.Fatalf("%s is loaded: %q", name, got)
@@ -825,14 +779,10 @@ supervisor_program "a" {
 		h.apply(g)
 		h.runningPids("tend-brk")
 
-		// Removed: both are unloaded, the created one's file is gone, the
-		// adopted one's is back.
-		h.apply(h.graph(""))
-		if h.exists(path) {
+		// Removed: both are unloaded and their files gone.
+		h.apply(h.graph(removed("supervisor_program.a", "delete")))
+		if h.exists(path) || h.exists(adopted) {
 			t.Fatal("file left behind")
-		}
-		if got := h.sh("cat " + adopted); got != original {
-			t.Fatalf("not restored: %q", got)
 		}
 		for _, name := range []string{"tend-brk", "tend-brkadopt"} {
 			if got := h.supervisorctl("status " + name + ":*"); got != name+": ERROR (no such group)\n" {
@@ -931,8 +881,8 @@ supervisor_program "x" {
 // Names as supervisor reads them: the longest name tend takes fits in the
 // names of the files made from it, the program's and its log files; a
 // header with spaces around the name, such as [program: x], is the same
-// program to supervisor: adopted and restored in the program's own file,
-// refused in another.
+// program to supervisor: adopted in the program's own file, refused in
+// another.
 func TestSupervisorProgramNames(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.supervisor()
@@ -959,7 +909,7 @@ supervisor_program "p" {
 			t.Fatal("the long-named program is left behind")
 		}
 
-		// The program's own file, its header spaced: adopted, and restored.
+		// The program's own file, its header spaced: adopted, and deleted.
 		const original = "[program: tend-spaced ]\ncommand=sleep 1000\n"
 		h.fixture("printf %s "+quote(original)+" > "+path+" && "+ctl+"update tend-spaced",
 			"rm -f "+path+"; "+ctl+"update tend-spaced || true")
@@ -972,12 +922,9 @@ supervisor_program "p" {
 		if got := cmdline("tend-spaced"); !strings.HasSuffix(got, "sleep 2000 ") {
 			t.Fatalf("tend's: %q", got)
 		}
-		h.apply(h.graph(""))
-		if got := h.sh("cat " + path); got != original {
-			t.Fatalf("not restored: %q", got)
-		}
-		if got := cmdline("tend-spaced"); !strings.HasSuffix(got, "sleep 1000 ") {
-			t.Fatalf("restored program runs %q", got)
+		h.apply(h.graph(removed("supervisor_program.p", "delete")))
+		if h.exists(path) || h.programStates("tend-spaced") != nil {
+			t.Fatal("the program is left behind")
 		}
 
 		// Another file's: refused before anything is written, though

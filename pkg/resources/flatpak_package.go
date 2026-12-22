@@ -83,21 +83,11 @@ type flatpakPackageObserved struct {
 	Origin string `json:"origin"`
 }
 
-type flatpakPackageData struct {
-	// Ref is kind/name/arch/branch, as installed.
-	Ref string `json:"ref"`
-	// Origin is an adopted ref's remote, as found; set only for an adopted
-	// ref, which Delete tells by it.
-	Origin string `json:"origin,omitempty"`
-	// Pinned is set for a runtime tend pinned.
-	Pinned bool `json:"pinned,omitempty"`
-}
-
 type flatpakPackageImpl struct{}
 
 // FlatpakPackage manages a flatpak application or runtime.
-var FlatpakPackage = resource.Define[FlatpakPackageSpec, flatpakPackageObserved, flatpakPackageData]("flatpak_package",
-	"A flatpak application or runtime, installed from a remote into the system's flatpak installation or a user's. tend does not update it: flatpak update does. Removing one tend installed uninstalls it, then the runtimes nothing in that installation uses any more (flatpak uninstall --unused); a runtime an app still needs stays. Removing an adopted one reinstalls it from its original remote if tend changed that; an adopted runtime that came in as a dependency, which tend pins, is unpinned again and goes with flatpak uninstall --unused once nothing uses it.",
+var FlatpakPackage = resource.Define[FlatpakPackageSpec, flatpakPackageObserved, struct{}]("flatpak_package",
+	"A flatpak application or runtime, installed from a remote into the system's flatpak installation or a user's. tend does not update it: flatpak update does. It pins a runtime, so that flatpak uninstall --unused keeps it. Removing it uninstalls it, then the runtimes nothing in that installation uses any more (flatpak uninstall --unused); a runtime an app still needs stays, unpinned.",
 	false, flatpakPackageImpl{})
 
 func (flatpakPackageImpl) ID(s *FlatpakPackageSpec) string {
@@ -108,11 +98,7 @@ func (flatpakPackageImpl) ID(s *FlatpakPackageSpec) string {
 // installation has, and the system's --unused does not look at users' apps.
 // Created first, a ref that moves from the system to a user would find its
 // runtime there, which the old ref's removal then takes. The old ref goes
-// first, as when one resource leaves the config and another comes in. Its
-// Delete works from D and the old spec, not from the ownership: the plan's
-// Adopt flag is computed while the old ref is installed, and its removal
-// can take the new one, such as the runtime an app pulled in, which Create
-// then installs.
+// first, as when one resource leaves the config and another comes in.
 func (flatpakPackageImpl) DeleteBeforeReplace() {}
 
 // Read reports the ref absent while its user, their home, the
@@ -189,14 +175,19 @@ func (in *installation) pins(c *resource.Ctx) ([]string, error) {
 	return parsePins(out), nil
 }
 
-// pin pins ref unless it is pinned, and reports whether it did.
-func (in *installation) pin(c *resource.Ctx, ref string) (bool, error) {
-	pins, err := in.pins(c)
-	if err != nil || slices.Contains(pins, ref) {
-		return false, err
+// pinRuntime pins r if it is a runtime, so that another removal's --unused
+// keeps it. flatpak pins one it installs on request, but not one that came
+// along with an app.
+func (in *installation) pinRuntime(c *resource.Ctx, r flatpakRef) error {
+	if !r.Runtime {
+		return nil
 	}
-	_, err = in.mustRun(c, "pin", ref)
-	return err == nil, err
+	pins, err := in.pins(c)
+	if err != nil || slices.Contains(pins, r.String()) {
+		return err
+	}
+	_, err = in.mustRun(c, "pin", r.String())
+	return err
 }
 
 // unpin removes the pin of ref; one already gone is fine.
@@ -208,111 +199,72 @@ func (in *installation) unpin(c *resource.Ctx, ref string) error {
 	return nil
 }
 
-// Create installs the ref from the remote, or adopts the one installed,
-// pinning an adopted runtime so that another removal's --unused keeps it,
-// and reinstalling it from the remote when it came from another.
-func (flatpakPackageImpl) Create(c *resource.Ctx, s *FlatpakPackageSpec, existing *flatpakPackageObserved) (flatpakPackageData, error) {
+func (flatpakPackageImpl) Create(c *resource.Ctx, s *FlatpakPackageSpec, existing *flatpakPackageObserved) (struct{}, error) {
+	var none struct{}
 	in, err := needInstallation(c, s.User)
 	if err != nil {
-		return flatpakPackageData{}, err
+		return none, err
 	}
 	defer in.Close()
 	if existing != nil {
-		return in.adoptRef(c, s)
+		return none, in.converge(c, s)
 	}
 	if err := in.checkRemote(c, s.Remote); err != nil {
-		return flatpakPackageData{}, err
-	}
-	pins, err := in.pins(c)
-	if err != nil {
-		return flatpakPackageData{}, err
+		return none, err
 	}
 	_, ierr := in.mustRun(c, "install", "--noninteractive", s.Remote, s.Name+"//"+s.Branch)
 	r, ok, err := in.installed(c, s)
 	if err != nil {
-		return flatpakPackageData{}, errors.Join(ierr, err)
+		return none, errors.Join(ierr, err)
 	}
-	pinned := ok && r.Runtime && !slices.Contains(pins, r.String())
-	if ierr == nil && ok && r.Origin == s.Remote {
-		d := flatpakPackageData{Ref: r.String(), Pinned: pinned}
-		// flatpak pins a runtime it installs on request; tend makes sure,
-		// so that another removal's --unused keeps it.
-		if pinned {
-			_, ierr = in.pin(c, d.Ref)
-		}
-		if ierr == nil {
-			return d, nil
-		}
-	}
-	if ierr == nil {
+	if ierr == nil && (!ok || r.Origin != s.Remote) {
 		ierr = fmt.Errorf("flatpak install succeeded, but %s//%s is not installed from %s", s.Name, s.Branch, s.Remote)
 	}
-	// A failed Create leaves nothing.
-	if ok {
-		if _, err := in.run(c, "uninstall", "--noninteractive", r.String()); err != nil {
-			return flatpakPackageData{}, errors.Join(ierr, err)
-		}
-		if pinned {
-			if err := in.unpin(c, r.String()); err != nil {
-				return flatpakPackageData{}, errors.Join(ierr, err)
-			}
+	if ierr == nil {
+		ierr = in.pinRuntime(c, r)
+	}
+	if ierr == nil || !ok {
+		return none, ierr
+	}
+	// A failed install leaves nothing for the next plan to adopt.
+	if _, err := in.run(c, "uninstall", "--noninteractive", r.String()); err != nil {
+		return none, errors.Join(ierr, err)
+	}
+	if r.Runtime {
+		if err := in.unpin(c, r.String()); err != nil {
+			return none, errors.Join(ierr, err)
 		}
 	}
-	return flatpakPackageData{}, ierr
+	return none, ierr
 }
 
-// adoptRef records the installed ref and its origin, pins it if it is a
-// runtime nothing pinned, and reinstalls it from the spec's remote when it
-// came from another.
-func (in *installation) adoptRef(c *resource.Ctx, s *FlatpakPackageSpec) (flatpakPackageData, error) {
+// converge moves the installed ref to the spec's remote, if it came from
+// another, and pins a runtime.
+func (in *installation) converge(c *resource.Ctx, s *FlatpakPackageSpec) error {
 	r, ok, err := in.installed(c, s)
 	if resource.CommandMissing(err) {
-		return flatpakPackageData{}, errFlatpakMissing
+		return errFlatpakMissing
 	}
 	if err != nil {
-		return flatpakPackageData{}, err
-	}
-	if !ok {
-		return flatpakPackageData{}, fmt.Errorf("%s//%s disappeared during apply", s.Name, s.Branch)
-	}
-	d := flatpakPackageData{Ref: r.String(), Origin: r.Origin}
-	// Before any reinstall, which pins a runtime too.
-	if r.Runtime {
-		if d.Pinned, err = in.pin(c, d.Ref); err != nil {
-			return flatpakPackageData{}, err
-		}
-	}
-	if r.Origin == s.Remote {
-		return d, nil
-	}
-	if err := in.reinstall(c, s.Remote, d.Ref); err != nil {
-		// A failed Create leaves nothing.
-		if d.Pinned {
-			if uerr := in.unpin(c, d.Ref); uerr != nil {
-				return flatpakPackageData{}, errors.Join(err, uerr)
-			}
-		}
-		return flatpakPackageData{}, err
-	}
-	return d, nil
-}
-
-// reinstall installs ref again, from remote. Without --reinstall flatpak
-// refuses a ref installed from another remote; with it, a runtime in use
-// switches too.
-func (in *installation) reinstall(c *resource.Ctx, remote, ref string) error {
-	if err := in.checkRemote(c, remote); err != nil {
 		return err
 	}
-	_, err := in.mustRun(c, "install", "--noninteractive", "--reinstall", remote, ref)
-	return err
+	if !ok {
+		return fmt.Errorf("%s//%s disappeared during apply", s.Name, s.Branch)
+	}
+	if r.Origin != s.Remote {
+		if err := in.move(c, s.Remote, r); err != nil {
+			return err
+		}
+	}
+	return in.pinRuntime(c, r)
 }
 
 // move reinstalls the installed ref r from remote, with what flatpak
-// installed along with it from its origin (pulledIn): install --reinstall
-// moves only the refs it names, and the old remote's removal fails while
-// any remains. Those come back unpinned, as they were: flatpak pins a
-// runtime it installs by name.
+// installed along with it from its origin (pulledIn): flatpak refuses a ref
+// installed from another remote without --reinstall, which moves only the
+// refs it names, and the old remote's removal fails while any remains.
+// Those come back unpinned, as they were: flatpak pins a runtime it
+// installs by name.
 func (in *installation) move(c *resource.Ctx, remote string, r flatpakRef) error {
 	if err := in.checkRemote(c, remote); err != nil {
 		return err
@@ -423,34 +375,18 @@ func (in *installation) sharesRuntime(c *resource.Ctx, rt string, r flatpakRef) 
 	return false, nil
 }
 
-// Update reinstalls the ref from the spec's remote, with what flatpak
-// installed along with it from the old one.
-func (flatpakPackageImpl) Update(c *resource.Ctx, s *FlatpakPackageSpec, _ flatpakPackageObserved, _ flatpakPackageData) error {
+func (flatpakPackageImpl) Update(c *resource.Ctx, s *FlatpakPackageSpec, _ flatpakPackageObserved, _ struct{}) error {
 	in, err := needInstallation(c, s.User)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	r, ok, err := in.installed(c, s)
-	if resource.CommandMissing(err) {
-		return errFlatpakMissing
-	}
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("%s//%s disappeared during apply", s.Name, s.Branch)
-	}
-	return in.move(c, s.Remote, r)
+	return in.converge(c, s)
 }
 
-// Delete uninstalls a ref tend installed, unless an app still needs it,
-// then the runtimes nothing uses any more; it reinstalls an adopted one
-// from its original remote if tend changed that. Pins tend made go. It
-// works from D, not from the ownership, which a replace that deletes first
-// computes before the old ref's removal (resource.DeleteBeforeReplace):
-// D.Origin is set when Create adopted the ref.
-func (flatpakPackageImpl) Delete(c *resource.Ctx, s *FlatpakPackageSpec, d flatpakPackageData) error {
+// Delete unpins and uninstalls the ref, unless an app still needs it, then
+// uninstalls the runtimes nothing uses any more.
+func (flatpakPackageImpl) Delete(c *resource.Ctx, s *FlatpakPackageSpec, _ struct{}) error {
 	in, ok, err := flatpakInstallation(c, s.User)
 	if err != nil || !ok {
 		return err
@@ -459,54 +395,26 @@ func (flatpakPackageImpl) Delete(c *resource.Ctx, s *FlatpakPackageSpec, d flatp
 	if ok, err := in.hasRepo(); err != nil || !ok {
 		return err
 	}
+	app := flatpakRef{App: s.Name, Arch: flatpakArch(runtime.GOARCH), Branch: s.Branch}
+	rt := app
+	rt.Runtime = true
 	r, exists, err := in.installed(c, s)
 	if resource.CommandMissing(err) {
-		if d.Ref == "" {
-			return nil
+		for _, ref := range []flatpakRef{app, rt} {
+			if fi, err := in.lstat(ref.String()); err != nil {
+				return err
+			} else if fi != nil {
+				return flatpakNeeded("flatpak_package", flatpakID(s.Name+"//"+s.Branch, s.User))
+			}
 		}
-		if fi, err := in.lstat(d.Ref); err != nil || fi == nil {
-			return err
-		}
-		return flatpakNeeded("flatpak_package", flatpakID(s.Name+"//"+s.Branch, s.User))
+		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if d.Origin != "" {
-		if exists && r.Origin != d.Origin {
-			ok, err := in.hasRemote(c, d.Origin)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf("cannot restore %s from %s: %s; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", r, d.Origin, in.noRemote(d.Origin))
-			}
-			if err := in.move(c, d.Origin, r); err != nil {
-				return err
-			}
-		}
-		if !d.Pinned {
-			return nil
-		}
-		// After the reinstall, which pins a runtime.
-		if err := in.unpin(c, d.Ref); err != nil {
-			return err
-		}
-		// Unpinned, it is a dependency again, as Create found it: it goes
-		// once nothing uses it, as it would have gone with the app that
-		// pulled it in had tend not pinned it, such as an app of the config
-		// removed before it.
-		_, err = in.mustRun(c, "uninstall", "--noninteractive", "--unused")
-		return err
-	}
-	// tend own drops D: the ref goes as one tend installed, and Create pins
-	// a runtime it installs.
-	if d.Ref == "" {
-		d.Ref = flatpakRef{App: s.Name, Arch: flatpakArch(runtime.GOARCH), Branch: s.Branch, Runtime: true}.String()
-		d.Pinned = !exists || r.Runtime
-	}
-	if d.Pinned {
-		if err := in.unpin(c, d.Ref); err != nil {
+	// The pin of a runtime uninstalled by hand is still there.
+	if !exists || r.Runtime {
+		if err := in.unpin(c, rt.String()); err != nil {
 			return err
 		}
 	}
