@@ -372,21 +372,6 @@ func parseUvReceipt(name string, content []byte) (specifier, python string, err 
 // --show-python came in 0.9.2.
 const uvMinVersion = "0.9.2"
 
-// errUvMissing is checkUv's error when uv is not on the agent's PATH.
-var errUvMissing = errors.New("uv is not installed: install it first, with an apt_package or dnf_package in depends_on")
-
-// checkUv finds uv and checks its version, once per run.
-func checkUv(c *resource.Ctx) error {
-	v, err := uvVersion(c)
-	if resource.CommandMissing(err) {
-		return errUvMissing
-	}
-	if err != nil {
-		return err
-	}
-	return requireVersion(c, "uv", v, uvMinVersion, "uv_tool")
-}
-
 func (uvToolImpl) Read(c *resource.Ctx, s *UvToolSpec) (uvToolObserved, bool, error) {
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
@@ -561,7 +546,7 @@ func (uvToolImpl) Create(c *resource.Ctx, s *UvToolSpec, existing *uvToolObserve
 	if err != nil {
 		return uvToolData{}, err
 	}
-	if err := checkUv(c); err != nil {
+	if err := checkUv(c, uvMinVersion, "uv_tool"); err != nil {
 		return uvToolData{}, err
 	}
 	if existing == nil {
@@ -621,7 +606,7 @@ func (uvToolImpl) Update(c *resource.Ctx, s *UvToolSpec, current uvToolObserved,
 	if err != nil {
 		return err
 	}
-	if err := checkUv(c); err != nil {
+	if err := checkUv(c, uvMinVersion, "uv_tool"); err != nil {
 		return err
 	}
 	t, listed, err := listUvToolReceipt(c, sc, s.Name)
@@ -643,7 +628,7 @@ func (uvToolImpl) Trigger(c *resource.Ctx, s *UvToolSpec) error {
 	if err != nil {
 		return err
 	}
-	if err := checkUv(c); err != nil {
+	if err := checkUv(c, uvMinVersion, "uv_tool"); err != nil {
 		return err
 	}
 	t, listed, err := listUvToolReceipt(c, sc, s.Name)
@@ -763,7 +748,7 @@ func (uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, own state.Ownership, d 
 	if own == state.Adopted && d.Original == nil {
 		return nil
 	}
-	if err := checkUv(c); err != nil {
+	if err := checkUv(c, uvMinVersion, "uv_tool"); err != nil {
 		if errors.Is(err, errUvMissing) {
 			return fmt.Errorf("uv is needed to remove uv_tool %q: remove it before uv (depends_on), or set lifecycle { on_remove = \"forget\" }", uvToolImpl{}.ID(s))
 		}

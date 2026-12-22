@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -68,4 +69,21 @@ func parseUvVersion(out string) (string, error) {
 		return "", fmt.Errorf("uv --version printed %q, not its version", out)
 	}
 	return f[1], nil
+}
+
+// errUvMissing is checkUv's error when uv is not on the agent's PATH.
+var errUvMissing = errors.New("uv is not installed: install it first, with an apt_package or dnf_package in depends_on")
+
+// checkUv finds uv on the agent's PATH and checks that it is min or later,
+// the oldest uv typeName works with, once per run: errUvMissing when it is
+// not there.
+func checkUv(c *resource.Ctx, min, typeName string) error {
+	v, err := uvVersion(c)
+	if resource.CommandMissing(err) {
+		return errUvMissing
+	}
+	if err != nil {
+		return err
+	}
+	return requireVersion(c, "uv", v, min, typeName)
 }

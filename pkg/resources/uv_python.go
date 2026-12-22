@@ -256,18 +256,6 @@ func (uvPythonImpl) Desired(c *resource.Ctx, s *UvPythonSpec) (uvPythonObserved,
 // uvPythonMinUv is the oldest uv that links a Python's command.
 const uvPythonMinUv = "0.8"
 
-// uvPythonCheckUv finds uv on the agent's PATH and checks its version.
-func uvPythonCheckUv(c *resource.Ctx) error {
-	v, err := uvVersion(c)
-	if resource.CommandMissing(err) {
-		return errors.New("uv is not installed: install it first, with an apt_package or dnf_package in depends_on")
-	}
-	if err != nil {
-		return err
-	}
-	return requireVersion(c, "uv", v, uvPythonMinUv, "uv_python")
-}
-
 // uvPythonCheckCommand refuses to install over a command that is not uv's,
 // such as a Python make altinstall put there: uv would only warn, and
 // --force would replace it.
@@ -493,7 +481,7 @@ func (impl uvPythonImpl) Create(c *resource.Ctx, s *UvPythonSpec, existing *uvPy
 			return d, nil
 		}
 	}
-	if err := uvPythonCheckUv(c); err != nil {
+	if err := checkUv(c, uvPythonMinUv, "uv_python"); err != nil {
 		return uvPythonData{}, err
 	}
 	if err := uvPythonCheckCommand(dir, bin, path); err != nil {
@@ -515,7 +503,7 @@ func (uvPythonImpl) Update(c *resource.Ctx, s *UvPythonSpec, _ uvPythonObserved,
 	if err != nil {
 		return err
 	}
-	if err := uvPythonCheckUv(c); err != nil {
+	if err := checkUv(c, uvPythonMinUv, "uv_python"); err != nil {
 		return err
 	}
 	dir, bin, path := uvPythonPaths(s, sc)

@@ -835,18 +835,3 @@ func TestUvPythonSpare(t *testing.T) {
 		}
 	}
 }
-
-func TestUvPythonCheckUv(t *testing.T) {
-	c := &resource.Ctx{Context: context.Background()}
-	c.Keep("uv --version", func() (string, error) { return "0.7.22", nil })
-	if err := uvPythonCheckUv(c); err == nil || err.Error() != "uv 0.7.22 is too old: uv_python needs 0.8 or later" {
-		t.Errorf("0.7.22: %v", err)
-	}
-	for _, v := range []string{"0.8.0", "0.12.7", "0.13.14", "0.14.0", "1.0.0"} {
-		c := &resource.Ctx{Context: context.Background()}
-		c.Keep("uv --version", func() (string, error) { return v, nil })
-		if err := uvPythonCheckUv(c); err != nil {
-			t.Errorf("%s: %v", v, err)
-		}
-	}
-}

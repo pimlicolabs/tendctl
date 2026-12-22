@@ -189,7 +189,7 @@ func needVenv(c *resource.Ctx, s *PipPackageSpec) (pipVenv, error) {
 	}
 	if s.Installer == "uv" {
 		if _, err := uvVersion(c); resource.CommandMissing(err) {
-			return pipVenv{}, errors.New("uv is not installed: install it first, with an apt_package or dnf_package in depends_on")
+			return pipVenv{}, errUvMissing
 		} else if err != nil {
 			return pipVenv{}, err
 		}
