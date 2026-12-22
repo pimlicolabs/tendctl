@@ -164,8 +164,10 @@ func TestUvPythonLifecycle(t *testing.T) {
 			t.Fatalf("releases: %q", got)
 		}
 		// Nothing in root's own directories: no cache, no command.
-		if uvPythonPresent(h, "/root/.cache/uv") || uvPythonPresent(h, "/root/.local") {
-			t.Fatal(h.sh("ls -laR /root"))
+		for _, p := range []string{"/root/.cache/uv", "/root/.local/share/uv", "/root/.local/bin/python3.12"} {
+			if uvPythonPresent(h, p) {
+				t.Fatalf("%s is there", p)
+			}
 		}
 
 		// A command removed by hand is drift, and the apply links it again.

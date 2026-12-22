@@ -113,6 +113,9 @@ apt_package "snapd" {
 dnf_package "epel" {
   when = host.os.family == "rhel" && host.os.id != "fedora"
   name = "epel-release"
+  lifecycle {
+    on_remove = "delete" # a shared host may have it already
+  }
 }
 dnf_package "snapd" {
   when       = host.os.family == "rhel"
