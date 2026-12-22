@@ -14,7 +14,7 @@ The host's time zone: `/etc/localtime`, a link to the zone's file in `/usr/share
 
 An alias counts as the zone it links to, as tzdata's upgrades on Debian and Ubuntu rewrite it: there `"UTC"` is `"Etc/UTC"`. Needs tzdata, and tzdata-legacy for old names such as `"US/Eastern"` on Debian 13 and Ubuntu 24.04 and later. Programs that read the zone once, such as cron, keep the old one: list this resource in their triggers. One per host.
 
-Removing it restores both files as they were.
+Removing it leaves the zone as it is.
 
 ## Example
 

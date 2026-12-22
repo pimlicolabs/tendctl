@@ -14,7 +14,7 @@ An entry in `/etc/hosts`: an address and its names, the first being the canonica
 
 After an apply the names are on this one line and on no other line of the address's IP version, IPv4-mapped lines counting as IPv4: a line holding none but these names is replaced in place, other lines lose just these names, and the line is added at the end when no line held them. Other lines and names are left alone, so entries can share an address. Where cloud-init rewrites `/etc/hosts` from its template at every boot (`manage_etc_hosts`: true, as on DigitalOcean), the template is edited too. Plans show it and state keeps it: keep secrets out.
 
-Removing it deletes the line and puts back what it replaced, less the names other entries keep.
+Removing it deletes the line, in the template too; a file tend created goes when it is left empty.
 
 ## Example
 

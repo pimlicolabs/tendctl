@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host.
 
-Removing it uninstalls the package only if tend installed it, and puts back the hold it had before; one that absent removed is installed again.
+Removing it uninstalls the package, held or not, with the packages that depend on it, but keeps it while one of those is an `apt_package` in the config; with absent, the package stays uninstalled.
 
 ## Example
 
@@ -64,7 +64,7 @@ Keep the package on hold (apt-mark hold): apt, unattended upgrades included, doe
 
 ### `absent`
 
-Make sure the package is not installed: remove it (apt-get remove, keeping its configuration files), and again if it comes back. Fails, removing nothing, while other installed packages depend on it. Removing the resource installs it again. Excludes version, deb and hold.
+Make sure the package is not installed: remove it (apt-get remove, keeping its configuration files), and again if it comes back. Fails, removing nothing, while other installed packages depend on it. Removing the resource leaves it uninstalled. Excludes version, deb and hold.
 
 </Attribute>
 

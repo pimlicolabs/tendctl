@@ -14,7 +14,7 @@ A Python application installed with pipx in its own virtual environment: for one
 
 pipx must be on PATH first. tend manages its version or source when set, its Python when set, whether its dependencies' commands are linked, the packages injected into it, and that it runs: an environment whose Python is gone or was upgraded, or whose commands are no longer linked, is reinstalled. A reinstall changes only what tend manages, and one that fails puts the environment back as it was.
 
-Removing an application tend installed uninstalls it; removing an adopted one reinstalls it as pipx had recorded it, if tend changed what it manages.
+Removing it uninstalls the application, with the packages injected into it.
 
 ## Example
 

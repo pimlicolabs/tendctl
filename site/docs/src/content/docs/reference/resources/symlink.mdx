@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A symbolic link.
 
-Removing it deletes the link, or restores what was at the path before tend managed it.
+Removing it deletes the link.
 
 ## Example
 
@@ -32,7 +32,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `path`
 
-Absolute path of the link. Its parent directory must exist.
+Absolute path of the link. Its parent directory must exist. Anything but a symbolic link at the path is an error.
 
 </Attribute>
 

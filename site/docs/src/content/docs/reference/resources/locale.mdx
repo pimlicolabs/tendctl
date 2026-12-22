@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 A compiled locale programs can use, such as `"de_DE.UTF-8"`.
 
-On the Debian family it is enabled in `/etc/locale.gen`, so locale-gen keeps it when the locales package (install it first) is upgraded, and compiled with locale-gen. On the RHEL family tend installs its language's langpack, glibc-langpack-&lt;language>.
+On the Debian family it is enabled in `/etc/locale.gen`, so locale-gen keeps it when the locales package (install it first) is upgraded, and compiled with locale-gen. On the RHEL family tend installs its language's langpack, glibc-langpack-&lt;language>. Make it the default with `system_locale`.
 
-Removing it disables and deletes a locale tend compiled, and leaves an adopted one as it was. On the RHEL family removing it leaves the langpack installed, since every locale of its language shares it: to remove the langpack, manage it with a `dnf_package`. Make it the default with `system_locale`.
+Removing it disables and deletes the locale, unless it is the host's default (LANG) or an Ubuntu language pack needs it. On the RHEL family removing it leaves the langpack, which every locale of its language shares: to remove that, manage it with a `dnf_package`.
 
 ## Example
 

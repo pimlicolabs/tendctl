@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 An rpm package on the RHEL family (dnf 4 or dnf5), installed from a dnf repository or a local .rpm file, or with absent kept off the host.
 
-Removing it uninstalls a package tend installed, with the dependencies dnf no longer needs, but keeps one that other packages need, marked as a dependency; an adopted package stays installed, and one that absent removed is installed again.
+Removing it uninstalls the package, with the dependencies dnf no longer needs, but keeps it while other packages need it, marked as a dependency; with absent, the package stays uninstalled.
 
 ## Example
 
@@ -61,7 +61,7 @@ Install from this local .rpm file, such as a download resource's path, instead o
 
 ### `absent`
 
-Make sure the package is not installed: remove it, and again if it comes back; one tend installed goes with the dependencies dnf no longer needs. Fails, removing nothing, while other installed packages need it. Excludes version and rpm.
+Make sure the package is not installed: remove it with the dependencies dnf no longer needs, and again if it comes back. Fails, removing nothing, while other installed packages need it. Excludes version and rpm.
 
 </Attribute>
 

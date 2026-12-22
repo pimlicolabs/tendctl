@@ -14,7 +14,7 @@ A swap file: made fully allocated with mode 0600, formatted with mkswap, turned 
 
 An existing swap file is never formatted again; a new size turns it off, makes it again and turns it back on.
 
-Removing one tend made turns it off and deletes it with its fstab line; removing an adopted one, or one made absent, puts it back as it was.
+Removing it turns it off and deletes it with its fstab line.
 
 ## Example
 
@@ -55,7 +55,7 @@ Size in mebibytes or gibibytes: `"512M"`, `"2G"`. Required unless absent is set.
 
 ### `absent`
 
-Make sure no swap file is at path: one tend did not make is turned off, taken out of `/etc/fstab` and deleted. Removing the resource makes it again as it was.
+Make sure no swap file is at path: one tend did not make is turned off, taken out of `/etc/fstab` and deleted. Removing the resource then changes nothing.
 
 </Attribute>
 

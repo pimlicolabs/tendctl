@@ -176,9 +176,9 @@ func groupName(gid uint32) string {
 
 // lookupIDs resolves an owner and a group: names, or, for a uid or gid
 // without a name, its decimal number, as chown takes it and as statMeta
-// records it, so an original owned by an unnamed id can be put back, also
-// once the id has a name. Specs name owners and groups (checkMeta), so only
-// recorded originals come here as numbers.
+// records it, so what an unnamed id owns can be replaced and keep its owner.
+// Specs name owners and groups (checkMeta), so only what was read from the
+// host comes here as numbers.
 func lookupIDs(owner, group string) (uid, gid int, err error) {
 	u, err := user.Lookup(owner)
 	switch {

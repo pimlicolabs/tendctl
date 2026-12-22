@@ -14,7 +14,7 @@ A program run by Supervisor: its [program:&lt;name>] file, `/etc/supervisor/conf
 
 supervisor must be installed and supervisord running first: a `systemd_service` in `depends_on`. A file supervisord rejects is never left in place.
 
-Removing a program tend created stops and unloads it and deletes its file; removing an adopted one restores its file and whether it ran: one that did not run is left unloaded when its file would start it (autostart), until supervisord's next start or update.
+Removing it stops and unloads the program and deletes its file, and fails while the file defines another program or a [group:x] lists this one.
 
 ## Example
 

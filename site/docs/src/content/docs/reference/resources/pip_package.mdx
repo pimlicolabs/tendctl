@@ -12,7 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 A Python package installed in a virtual environment, from the index or from a local file or URL, by pip or uv running as the owner of the environment's directory; never in a system Python, which Debian and Ubuntu protect (PEP 668).
 
-Removing it uninstalls a package tend installed, unless other installed packages or their extras need it, and leaves its dependencies; an adopted package stays, put back to the version it had if tend changed a version it set. A change in triggers reinstalls it: list the `python_venv` there, so a rebuilt environment gets it again.
+A change in triggers reinstalls it: list the `python_venv` there, so a rebuilt environment gets it again. When the environment's pip is a `pip_package` too, those that run it list it in `depends_on`.
+
+Removing it uninstalls the package and leaves its dependencies. A package that other installed packages or their extras need stays, and so does the pip that other `pip_package` resources run.
 
 ## Example
 

@@ -603,7 +603,7 @@ func (venvImpl) Delete(c *resource.Ctx, s *PythonVenvSpec, _ struct{}) error {
 	} else if err != nil {
 		return err
 	}
-	if err := deleteVenv(c, r, s.Path); err != nil {
+	if err := removeOwnDir(c, s.Path); err != nil {
 		// What is left, such as a locked file, is still the environment's
 		// for the next removal.
 		if _, cerr := r.Lstat("pyvenv.cfg"); errors.Is(cerr, fs.ErrNotExist) {
@@ -614,18 +614,24 @@ func (venvImpl) Delete(c *resource.Ctx, s *PythonVenvSpec, _ struct{}) error {
 	return nil
 }
 
-// deleteVenv deletes the environment at path, opened as r, but what a
-// resource staying in the config manages in it.
-func deleteVenv(c *resource.Ctx, r *os.Root, path string) error {
-	if !stayingUnder(c, path) {
+// removeOwnDir removes the directory at path with everything in it, except
+// what resources staying in the config manage and the directories that hold
+// it. When one of them, such as a directory, has path too, only what is in
+// it goes.
+func removeOwnDir(c *resource.Ctx, path string) error {
+	if !staying(c, path) && !stayingUnder(c, path) {
 		// os.RemoveAll follows no link, at path or under it.
 		return removeTree(path)
 	}
-	// What a resource staying in the config manages in it stays, with the
-	// directories that hold it, as directory's removal keeps them.
+	// Its user may put links in it meanwhile: every step goes through r.
+	r, err := openVenv(path)
+	if err != nil || r == nil {
+		return err
+	}
+	defer r.Close()
 	return sweepIn(c, r, ".", func(p string) bool {
 		if staying(c, p) {
-			c.Logf("keeping %s: %s needs it", filepath.Dir(p), p)
+			c.Logf("keeping %s: %s needs it", path, p)
 			return true
 		}
 		return false

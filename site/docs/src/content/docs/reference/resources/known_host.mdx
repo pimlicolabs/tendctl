@@ -14,7 +14,7 @@ Host keys pinned in a `known_hosts` file: `/etc/ssh/ssh_known_hosts`, which ever
 
 After an apply the file holds exactly these keys for each of these names, under the marker: other keys for them are removed, a name is taken off a line it shares with other names, and the rest of the file is left alone.
 
-Removing it deletes what tend added, and the file and `~/.ssh` if tend created them and they are left empty, and puts back the lines it changed.
+Removing it deletes the names' keys under the marker, and the file and `~/.ssh` if tend created them and they are left empty. With keys = [], removing it changes no entry.
 
 ## Example
 

@@ -14,7 +14,7 @@ The host's name, set through systemd-hostnamed: the static name in `/etc/hostnam
 
 One per host. `/etc/hosts` is left alone: where nothing else resolves the name (Debian without systemd-resolved), map it to 127.0.1.1 with a `hosts_entry`.
 
-Removing it restores the names the host had before.
+Removing it leaves the name as it is.
 
 ## Example
 

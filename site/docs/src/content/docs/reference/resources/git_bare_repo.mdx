@@ -14,7 +14,7 @@ A bare git repository to push to, such as `/srv/git/app.git`: created empty with
 
 tend manages its default branch and that the user owns everything in it, not what is pushed; its hooks are file resources in its hooks directory.
 
-Removing a repository tend created deletes it with everything pushed to it: use `lifecycle { prevent_destroy = true }` or `on_remove` = `"forget"` to keep it. Removing an adopted one restores its default branch and owner, and keeps its content.
+Removing it deletes the repository with everything pushed to it, but keeps what other resources manage in it: use `lifecycle { prevent_destroy = true }` or `on_remove` = `"forget"` to keep it all.
 
 ## Example
 

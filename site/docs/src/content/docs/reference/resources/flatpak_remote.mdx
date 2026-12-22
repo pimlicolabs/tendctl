@@ -14,7 +14,7 @@ A flatpak remote: a repository URL pinned to its signing key, in the system's fl
 
 `flatpak_package` resources that refer to it install from it.
 
-Removing a remote tend added deletes it after the rest of the config is applied, and fails while refs installed from it remain; removing an adopted one restores its URL, keys and state.
+Removing it deletes the remote after the rest of the config is applied, and fails while refs installed from it remain.
 
 ## Example
 

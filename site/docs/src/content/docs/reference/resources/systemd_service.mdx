@@ -12,7 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 A systemd unit: its unit file, whether it starts at boot and whether it runs.
 
-Removing a unit tend created stops, disables and deletes it; removing an adopted unit restores its unit file and state.
+A new unit file whose unit does not start is taken back.
+
+Removing it stops, disables and deletes a unit with `unit_file`, and leaves one without it as it is.
 
 ## Example
 
@@ -55,7 +57,7 @@ Unit name. Without a suffix, `".service"` is added.
 
 ### `unit_file`
 
-Content of `/etc/systemd/system/<unit>`. Omit it to manage a unit a package installs.
+Content of `/etc/systemd/system/<unit>`. Omit it to manage only the state of a unit that something else provides, such as a package. Taken out of the config, it leaves the file in place until the resource is removed.
 
 </Attribute>
 

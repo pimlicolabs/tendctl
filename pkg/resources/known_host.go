@@ -1012,16 +1012,3 @@ func convergeKnownHosts(content []byte, r knownHostRule) []byte {
 	out = append(out, add...)
 	return []byte(strings.Join(out, ""))
 }
-
-// nearestLine is the index of the line whose text is text nearest to at,
-// the earlier of two as near, or -1.
-// TODO(ownership): only hosts_entry's restore uses it: it goes with that.
-func nearestLine(lines []string, text string, at int) int {
-	best := -1
-	for i, l := range lines {
-		if lineText(l) == text && (best < 0 || abs(i-at) < abs(best-at)) {
-			best = i
-		}
-	}
-	return best
-}

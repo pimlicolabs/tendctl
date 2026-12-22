@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 The host's default locale: LANG in `/etc/locale.conf` (`/etc/default/locale` on the Debian family), which logins and services get.
 
-tend writes the file, then, where systemd runs, gives the new LANG to services started next and stops systemd-localed if it is running, so that it reads the file when next asked. One per host. Other variables there, such as `LC_TIME`, are left alone. The locale must exist: create it with a locale resource first.
+Where systemd runs, tend also gives the new LANG to services started next, and stops systemd-localed if it is running, so that it reads the file when next asked. One per host. Other variables there, such as `LC_TIME`, are left alone. The locale must exist: create it with a locale resource first.
 
-Removing it restores the LANG the host had before.
+Removing it leaves LANG as it is.
 
 ## Example
 

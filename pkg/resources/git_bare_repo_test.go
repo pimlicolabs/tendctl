@@ -183,6 +183,21 @@ func TestRemoveRepo(t *testing.T) {
 	}
 }
 
+// A directory resource that stays in the config at the repository's path
+// keeps the directory: only what is in it goes.
+func TestRemoveRepoKeepsADirectoryResource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app")
+	if err := os.MkdirAll(filepath.Join(path, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeRepo(&resource.Ctx{Managed: map[string]bool{path: true}, Log: func(string) {}}, path); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(path); err != nil || len(entries) != 0 {
+		t.Errorf("left %v, %v", entries, err)
+	}
+}
+
 // TestGitBareRepoReadWithoutGit: a directory is there, to be adopted, also
 // while git is missing.
 func TestGitBareRepoReadWithoutGit(t *testing.T) {

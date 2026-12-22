@@ -294,30 +294,13 @@ func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, _ struct{}) error {
 	return removeRepo(c, s.Path)
 }
 
-// removeRepo removes the repository or checkout at path with everything in
-// it, except what resources staying in the config manage and the
-// directories that hold it.
+// removeRepo removes the repository or checkout at path, as removeOwnDir
+// does.
 func removeRepo(c *resource.Ctx, path string) error {
 	if path == "/" {
 		return errors.New(`tend does not delete /: set on_remove = "forget"`)
 	}
-	if !stayingUnder(c, path) {
-		// os.RemoveAll follows no link, at path or under it.
-		return removeTree(path)
-	}
-	// Its user may put links in it meanwhile: every step goes through r.
-	r, err := openVenv(path)
-	if err != nil || r == nil {
-		return err
-	}
-	defer r.Close()
-	return sweepIn(c, r, ".", func(p string) bool {
-		if staying(c, p) {
-			c.Logf("keeping %s: %s needs it", path, p)
-			return true
-		}
-		return false
-	}, r.RemoveAll)
+	return removeOwnDir(c, path)
 }
 
 // GitBareRepoSpec is an empty bare repository that people push to.

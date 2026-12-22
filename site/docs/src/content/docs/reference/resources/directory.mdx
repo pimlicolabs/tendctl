@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A directory: its permissions, its ownership and, optionally, exactly what it holds.
 
-Removing a directory tend created deletes it with everything in it, except what other resources in the config manage and the directories that hold it; use `lifecycle { on_remove = "forget" }` for directories that hold data. Removing an adopted directory restores its original permissions, ownership and attributes.
+Removing it deletes the directory with everything in it, except what other resources in the config manage, such as an archive at the same path, and the directories that hold it. That fails while a file system is mounted in it, unless a mount in the config mounts it. Use `lifecycle { on_remove = "forget" }` for directories that hold data.
 
 ## Example
 

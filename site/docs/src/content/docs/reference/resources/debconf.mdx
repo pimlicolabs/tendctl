@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 A preseeded debconf answer on the Debian family: the value debconf holds for a package's question, which the package reads when it is installed or reconfigured.
 
-tend reconfigures nothing: list the answer in the `apt_package`'s `depends_on`, so it is in place before the package is installed.
+tend reconfigures nothing: list the answer in the `apt_package`'s `depends_on`, so it is in place before the package is installed. For tzdata/\* and locales/\* questions, use the timezone and locale types instead.
 
-Removing an answer tend created deletes it, or resets the question to the package's default once the package has registered it; removing an adopted answer restores the original. For tzdata/\* and locales/\* questions, use the timezone and locale types instead.
+Removing it leaves the answer.
 
 ## Example
 

@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 A Python application installed with uv tool install, in its own environment: for one user, as them, in `~/.local/share/uv/tools/<name>` with its executables in `~/.local/bin`, which login shells on both families put on PATH; or for every user, as root, in `/opt/uv/tools/<name>` with its executables in `/usr/local/bin`.
 
-Needs uv 0.9.2 or later on PATH first. The environment's Python follows uv's rules and the host's uv config, unless python asks for a version.
+Needs uv 0.9.2 or later on PATH first. The environment's Python follows uv's rules and the host's uv config, unless python asks for a version. A change in triggers reinstalls it.
 
-Removing it uninstalls a tool tend installed; an adopted tool is put back as it was, if tend changed what it manages. A change in triggers reinstalls it.
+Removing it uninstalls the tool.
 
 ## Example
 

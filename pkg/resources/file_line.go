@@ -230,8 +230,8 @@ func (fileLineImpl) Create(c *resource.Ctx, s *FileLineSpec, existing *fileLineO
 		newMeta = &m
 	}
 	if _, err := editFile(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) {
-		out, orig := convergeLines(old, s.rule())
-		d.Added = !s.Absent && (len(orig) == 0 || slices.Contains(*keptLines(c), s.place()))
+		out, matched := convergeLines(old, s.rule())
+		d.Added = !s.Absent && (!matched || slices.Contains(*keptLines(c), s.place()))
 		return out, nil
 	}); err != nil {
 		return fileLineData{}, err

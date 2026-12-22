@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 A filesystem listed in `/etc/fstab` and mounted at its mount point: a block device, an image file, a bind mount, tmpfs, NFS or CIFS.
 
-A missing mount point is created. A changed entry is remounted with its new options; a different source is mounted in place of what was there, which `/etc/fstab` must list so that removal can mount it again.
+A missing mount point is created. A changed entry is remounted with its new options; a different source is mounted in place of what was there, unless `/etc/fstab` did not list that: then the apply fails until you unmount it.
 
-Removing it unmounts it and deletes its line, or puts back the entry that was there and what was mounted.
+Removing it unmounts it and deletes its line, and the mount point if tend made it and it is empty; a filesystem in use fails the removal. With `fstab_only`, only the line goes.
 
 ## Example
 

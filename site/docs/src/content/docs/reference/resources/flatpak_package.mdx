@@ -12,9 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 A flatpak application or runtime, installed from a remote into the system's flatpak installation or a user's.
 
-tend does not update it: flatpak update does.
+tend does not update it: flatpak update does. It pins a runtime, so that flatpak uninstall `--unused` keeps it.
 
-Removing one tend installed uninstalls it, then the runtimes nothing in that installation uses any more (flatpak uninstall `--unused`); a runtime an app still needs stays. Removing an adopted one reinstalls it from its original remote if tend changed that; an adopted runtime that came in as a dependency, which tend pins, is unpinned again and goes with flatpak uninstall `--unused` once nothing uses it.
+Removing it uninstalls it, then the runtimes nothing in that installation uses any more (flatpak uninstall `--unused`); a runtime an app still needs stays, unpinned.
 
 ## Example
 
