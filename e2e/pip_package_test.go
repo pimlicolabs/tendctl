@@ -109,11 +109,15 @@ func pipWheel(h *host, venv, dir string) string {
 
 // pipUv installs uv 0.14.0 in a tools venv and links it as
 // /usr/local/bin/uv, as fixtures, then makes a venv with it at venv, owned
-// by root. It skips where a uv is there already.
+// by root. It skips where a uv is there already. uv run as root fills
+// root's cache: it goes at the end when it was not there before.
 func pipUv(h *host, tools, venv string) {
 	h.t.Helper()
 	if h.exists("/usr/local/bin/uv") {
 		h.t.Skip("/usr/local/bin/uv is there already")
+	}
+	if !h.exists("/root/.cache/uv") {
+		h.fixture("true", "rm -rf /root/.cache/uv")
 	}
 	py := pipPython(h)
 	h.pipVenv(tools, "root", false)
