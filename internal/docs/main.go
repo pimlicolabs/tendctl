@@ -1,0 +1,167 @@
+// Command docs writes the generated pages of the documentation site's
+// reference (site/docs) from the code: resource types and facts from their
+// doc tags, functions from their descriptions, and commands from the CLI.
+// Examples of resource types are in examples/ and of functions in
+// functions.go. Run it with go generate ./internal/docs.
+package main
+
+import (
+	"bytes"
+	"embed"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strings"
+	"text/template"
+
+	"github.com/pimlicolabs/tendctl/internal/cli"
+	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/resources"
+)
+
+//go:generate go run .
+
+// content holds the site's pages, relative to this package, where go
+// generate and go test run.
+const content = "../../site/docs/src/content/docs"
+
+// typesDir holds only generated pages, one per resource type and an index.
+const typesDir = "reference/resources"
+
+//go:embed templates/*.tmpl examples/*.hcl
+var sources embed.FS
+
+func main() {
+	log.SetFlags(0)
+	pages, err := generate()
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Pages of types that no longer exist go too.
+	if err := os.RemoveAll(filepath.Join(content, typesDir)); err != nil {
+		log.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(content, typesDir), 0o755); err != nil {
+		log.Fatal(err)
+	}
+	for path, page := range pages {
+		if err := os.WriteFile(filepath.Join(content, path), page, 0o644); err != nil {
+			log.Fatal(err)
+		}
+	}
+}
+
+// generate returns the generated pages by path under content.
+func generate() (map[string][]byte, error) {
+	tmpl, err := template.New("").Funcs(template.FuncMap{
+		"example": example,
+		"text":    text,
+		"summary": summary,
+	}).ParseFS(sources, "templates/*.tmpl")
+	if err != nil {
+		return nil, err
+	}
+	fns, err := functionEntries()
+	if err != nil {
+		return nil, err
+	}
+	pages := map[string][]byte{}
+	render := func(path, name string, data any) error {
+		var out bytes.Buffer
+		if err := tmpl.ExecuteTemplate(&out, name, data); err != nil {
+			return err
+		}
+		pages[path] = out.Bytes()
+		return nil
+	}
+	types := resources.Registry().Schemas()
+	for _, t := range types {
+		if err := render(typesDir+"/"+t.Name+".mdx", "resource.mdx.tmpl", t); err != nil {
+			return nil, err
+		}
+	}
+	for path, data := range map[string]any{
+		typesDir + "/index.mdx":   types,
+		"reference/facts.mdx":     factEntries("host", reflect.TypeFor[facts.Facts]()),
+		"reference/functions.mdx": fns,
+		"reference/cli.mdx":       commandEntries(cli.Root("")),
+	} {
+		name := strings.TrimPrefix(path, "reference/")
+		name = strings.TrimSuffix(name, "/index.mdx")
+		name = strings.TrimSuffix(name, ".mdx") + ".mdx.tmpl"
+		if err := render(path, name, data); err != nil {
+			return nil, err
+		}
+	}
+	return pages, nil
+}
+
+// example returns the example config of a resource type.
+func example(typ string) (string, error) {
+	src, err := sources.ReadFile("examples/" + typ + ".hcl")
+	if err != nil {
+		return "", fmt.Errorf("resource type %s has no example: %w", typ, err)
+	}
+	return strings.TrimSpace(string(src)), nil
+}
+
+// codeLike matches what docs in the code, which are plain text, write as
+// code: spans in backticks, lifecycle blocks, literals, flags, paths,
+// function calls, verbs, facts, assignments and names with an underscore.
+var codeLike = regexp.MustCompile("`[^`]+`" +
+	`|lifecycle \{[^}]*\}|\["[^\]]*\]|"[^"]+"` +
+	`|--[a-z][\w-]*(?:=\S+| [\w/]+=\S*\w)?` +
+	`|~/[\w./-]*|/(?:etc|var)/[\w./<>-]*[\w>]` +
+	`|\b\w+\(\)|%s|\bhost(?:\.\w+)+|\b\w+ = (?:true|false)\b|\b\w+_\w+\b`)
+
+// text formats plain text as MDX.
+func text(s string) string {
+	var out strings.Builder
+	escape := strings.NewReplacer("&", "&amp;", "<", "&lt;", "{", "&#123;", "}", "&#125;", "|", `\|`)
+	last := 0
+	for _, m := range codeLike.FindAllStringIndex(s, -1) {
+		out.WriteString(escape.Replace(s[last:m[0]]))
+		out.WriteString("`" + strings.Trim(s[m[0]:m[1]], "`") + "`")
+		last = m[1]
+	}
+	out.WriteString(escape.Replace(s[last:]))
+	return out.String()
+}
+
+// summary returns the first sentence of a doc.
+func summary(doc string) string {
+	first, _, more := strings.Cut(doc, ". ")
+	if more {
+		first += "."
+	}
+	return first
+}
+
+// entry documents one fact or function.
+type entry struct {
+	Name, Type, Doc string
+	// Example shows a function call and its result.
+	Example string
+}
+
+// factEntries lists the facts under prefix, as configs write them.
+func factEntries(prefix string, t reflect.Type) []entry {
+	var out []entry
+	for _, f := range reflect.VisibleFields(t) {
+		name, doc := prefix+"."+f.Tag.Get("json"), f.Tag.Get("doc")
+		switch f.Type {
+		case reflect.TypeFor[string]():
+			out = append(out, entry{Name: name, Type: "string", Doc: doc})
+		case reflect.TypeFor[[]string]():
+			out = append(out, entry{Name: name, Type: "list of string", Doc: doc})
+		case reflect.TypeFor[map[string]facts.Interface]():
+			out = append(out, factEntries(name+`["<name>"]`, f.Type.Elem())...)
+		default:
+			out = append(out, factEntries(name, f.Type)...)
+		}
+	}
+	return out
+}

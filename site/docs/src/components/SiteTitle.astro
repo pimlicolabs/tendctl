@@ -1,0 +1,49 @@
+---
+// The landing page's logo, linking to it, next to a link to the docs' start.
+---
+
+<div class="title">
+	<a href="/" class="logo">
+		<svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+			<rect x="1" y="1" width="26" height="26" rx="7" class="tile"></rect>
+			<path d="M14 21V11M14 11c0-3 2-5 5-5M14 14c0-2.5-2-4-4.5-4" stroke="#8FD3A6" stroke-width="2" stroke-linecap="round"
+			></path>
+		</svg>
+		<span translate="no">tend</span>
+	</a>
+	<a href={import.meta.env.BASE_URL.replace(/\/?$/, '/')} class="docs">Docs</a>
+</div>
+
+<style>
+	.title {
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
+	}
+	a {
+		color: var(--sl-color-white);
+		text-decoration: none;
+	}
+	.logo {
+		display: flex;
+		align-items: center;
+		gap: 0.625rem;
+		font-family: 'Space Grotesk', sans-serif;
+		font-size: 1.375rem;
+		font-weight: 700;
+		letter-spacing: -0.02em;
+	}
+	.tile {
+		fill: var(--tend-tile);
+	}
+	.docs {
+		border-inline-start: 1px solid var(--sl-color-gray-5);
+		padding-inline-start: 0.75rem;
+		color: var(--sl-color-gray-3);
+		font-size: var(--sl-text-sm);
+		font-weight: 500;
+	}
+	.docs:hover {
+		color: var(--sl-color-white);
+	}
+</style>

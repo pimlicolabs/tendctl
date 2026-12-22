@@ -1,0 +1,56 @@
+---
+title: Running in CI
+description: Check configs, watch for drift, and apply reviewed plans.
+---
+
+tend prints plain lines and says how a run went with its [exit
+code](/docs/reference/cli/#exit-codes), so scripts never need to parse its output.
+
+## Check every change
+
+```sh
+tend fmt --check -c config/
+tend validate -c config/
+tend test -c config/
+```
+
+`tend validate` needs no host, variables or secrets. `tend test` needs Docker.
+
+## Watch for drift
+
+On a schedule, plan with `--detailed-exitcode`. It exits 2 when the host no
+longer matches the config:
+
+```sh
+tend plan -c config/ --host deploy@web-1 --detailed-exitcode
+```
+
+Exit code 3 means the host could not be reached, so a script can retry that and
+report the rest.
+
+## Apply what was reviewed
+
+Save the plan, review it, then apply that plan and nothing else:
+
+```sh
+tend plan  -c config/ --host deploy@web-1 --json > plan.json
+tend apply -c config/ --host deploy@web-1 --plan plan.json
+```
+
+Run both with the same config, variables and environment. If the host would now
+be changed differently, tend changes nothing, says what is different and exits 4:
+
+```text
+Error: the host changed since the plan was made; run plan again:
+  drift file.env: new
+  change file.env: mode was unchanged, now "0644" → "0600"
+```
+
+To apply without a review, pass `--yes`. Outside a terminal, `tend apply` needs
+either `--yes` or `--plan`.
+
+## Connect to the host
+
+tend uses the system's `ssh`, so its keys, agent and `~/.ssh/config` work as
+usual. Give the login user passwordless `sudo`, or set `TEND_SUDO_PASSWORD` from
+the CI system's secrets.

@@ -64,7 +64,10 @@ directory "data" {
   set of string and collection functions. Configs cannot define functions.
 - Resource types: `file`, `directory`, `symlink`, `download`, `apt_repository`,
   `apt_package`, `user`, `git_config`, `git_repo`, `exec`, `systemd_service`.
-  `tend schema` prints every type and attribute as JSON.
+
+The [documentation](site/docs/src/content/docs), served at `/docs/` on the
+site, has guides and a reference of every resource type, meta-argument, host
+fact, function and command. `tend schema` prints the resource types as JSON.
 
 ## How it works
 
@@ -112,7 +115,10 @@ pkg/config     HCL loader: directories of *.hcl -> graph
 pkg/facts      host facts
 pkg/target     local, SSH and Docker targets; the remote side of a run
 pkg/agent      the host side of a remote run (`tend agent`)
-cmd/tend       the CLI: flags and rendering only
+cmd/tend       the tend binary
+internal/cli   the CLI: flags and rendering only
+internal/docs  generates the documentation's reference pages from the code
+site/          the website: a landing page, and the documentation in site/docs
 e2e/           end-to-end tests on real Ubuntu
 scripts/       sandbox droplets for testing
 ```
@@ -136,7 +142,7 @@ agent. To manage a host of another architecture, build for it and pass
 ## Testing
 
 ```sh
-go test ./pkg/...                      # unit tests
+go test ./pkg/... ./internal/...       # unit tests
 TEND_E2E=1 go test ./e2e/              # Ubuntu 24.04 containers (needs Docker)
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
 ```
@@ -153,6 +159,16 @@ scripts/sandbox down tend-dev-1
 ```
 
 Lint: `gofmt -l . && go vet ./...`.
+
+## Documentation
+
+```sh
+go generate ./internal/docs            # rewrite the reference pages after changing the code
+cd site/docs && npm ci && npm run dev  # preview at http://localhost:4321/docs/
+```
+
+The unit tests fail when a reference page is out of date, something has no
+description or example, or a config in the documentation does not load.
 
 ## Releases
 

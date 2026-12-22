@@ -12,6 +12,10 @@ import (
 	"github.com/zclconf/go-cty/cty/function/stdlib"
 )
 
+// Functions returns the functions configs can call, by name, for
+// documentation.
+func Functions() map[string]function.Function { return functions(".", true) }
+
 // functions returns the functions available to a config file in dir. The
 // set is fixed: configs cannot define their own. env() returns an unknown
 // value for unset variables when partial is true.
@@ -22,7 +26,7 @@ func functions(dir string, partial bool) map[string]function.Function {
 		"contains":   stdlib.ContainsFunc,
 		"distinct":   stdlib.DistinctFunc,
 		"flatten":    stdlib.FlattenFunc,
-		"format":     stdlib.FormatFunc,
+		"format":     describe(stdlib.FormatFunc, "Formats the arguments with a printf-style format string, such as \"%s:%d\"."),
 		"indent":     stdlib.IndentFunc,
 		"join":       stdlib.JoinFunc,
 		"jsonencode": stdlib.JSONEncodeFunc,
@@ -34,12 +38,12 @@ func functions(dir string, partial bool) map[string]function.Function {
 		"replace":    stdlib.ReplaceFunc,
 		"sort":       stdlib.SortFunc,
 		"split":      stdlib.SplitFunc,
-		"tolist":     stdlib.MakeToFunc(cty.List(cty.DynamicPseudoType)),
-		"tomap":      stdlib.MakeToFunc(cty.Map(cty.DynamicPseudoType)),
-		"toset":      stdlib.MakeToFunc(cty.Set(cty.DynamicPseudoType)),
+		"tolist":     describe(stdlib.MakeToFunc(cty.List(cty.DynamicPseudoType)), "Converts a set or tuple to a list."),
+		"tomap":      describe(stdlib.MakeToFunc(cty.Map(cty.DynamicPseudoType)), "Converts an object to a map, whose values all have one type."),
+		"toset":      describe(stdlib.MakeToFunc(cty.Set(cty.DynamicPseudoType)), "Converts a list or tuple to a set, dropping duplicates and order."),
 		"trimprefix": stdlib.TrimPrefixFunc,
 		"trimspace":  stdlib.TrimSpaceFunc,
-		"trimsuffix": stdlib.TrimSuffixFunc,
+		"trimsuffix": describe(stdlib.TrimSuffixFunc, "Removes the given suffix from the end of the given string, if present."),
 		"upper":      stdlib.UpperFunc,
 		"values":     stdlib.ValuesFunc,
 		"env":        envFunc(partial),
@@ -47,6 +51,12 @@ func functions(dir string, partial bool) map[string]function.Function {
 	}
 	fns["templatefile"] = templateFileFunc(dir, fns)
 	return fns
+}
+
+// describe replaces a library function's description, where the original is
+// wrong or unclear in tend's reference.
+func describe(f function.Function, doc string) function.Function {
+	return f.WithNewDescriptions(doc, make([]string, len(f.Params())))
 }
 
 // resolve makes a path relative to the config file's directory.

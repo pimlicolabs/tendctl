@@ -25,7 +25,7 @@ type Field struct {
 
 // MetaArguments are the attribute and block names every resource block
 // takes in configs. Spec attributes cannot use them.
-var MetaArguments = []string{"depends_on", "triggers", "when", "lifecycle"}
+var MetaArguments = []string{"depends_on", "triggers", "when", "for_each", "lifecycle"}
 
 // Fields lists the attributes of a spec struct type.
 func Fields(spec reflect.Type) []Field {
@@ -65,15 +65,18 @@ type Attribute struct {
 
 // TypeSchema describes a resource type for agents and documentation.
 type TypeSchema struct {
-	Name        string      `json:"name"`
-	Doc         string      `json:"doc"`
-	Attributes  []Attribute `json:"attributes"`
-	Triggerable bool        `json:"triggerable"`
+	Name       string      `json:"name"`
+	Doc        string      `json:"doc"`
+	Attributes []Attribute `json:"attributes"`
+	// Observed names the attributes read from the live resource: what plans
+	// compare and what ignore_changes takes.
+	Observed    []string `json:"observed"`
+	Triggerable bool     `json:"triggerable"`
 }
 
 // Schema describes the type.
 func (t *Type) Schema() TypeSchema {
-	s := TypeSchema{Name: t.Name, Doc: t.Doc, Triggerable: t.triggered}
+	s := TypeSchema{Name: t.Name, Doc: t.Doc, Observed: []string{}, Triggerable: t.triggered}
 	for _, f := range Fields(t.SpecType) {
 		s.Attributes = append(s.Attributes, Attribute{
 			Name:     f.Name,
@@ -81,6 +84,13 @@ func (t *Type) Schema() TypeSchema {
 			Required: f.Required,
 			Doc:      f.Doc,
 		})
+	}
+	for _, f := range reflect.VisibleFields(t.ObservedType) {
+		if f.Anonymous {
+			continue // its fields are visible themselves
+		}
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		s.Observed = append(s.Observed, name)
 	}
 	return s
 }

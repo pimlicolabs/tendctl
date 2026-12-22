@@ -1,0 +1,121 @@
+---
+title: Writing configs
+description: Split a config into files and layers, take inputs, and repeat or skip resources.
+---
+
+A config is a directory of `*.hcl` files. tend reads them all as one, so split
+them however you like; order does not matter. This guide covers the common
+patterns, and [Config language](/docs/reference/config-language/) has the rules.
+
+## Take inputs
+
+Declare a variable for what differs between runs, and name shared values with
+`locals`:
+
+```hcl
+variable "domain" {
+  description = "Where the site is served."
+}
+
+variable "app" {
+  default = "web"
+}
+
+locals {
+  root = "/srv/${var.app}"
+}
+
+directory "root" {
+  path = local.root
+}
+
+file "robots" {
+  path    = "${directory.root.path}/robots.txt"
+  content = "Sitemap: https://${var.domain}/sitemap.xml\n"
+}
+```
+
+Set variables with flags, or from the environment:
+
+```sh
+tend plan -c config/ --var domain=example.com
+TEND_VAR_domain=example.com tend plan -c config/
+```
+
+## Fill in templates
+
+`templatefile` renders a file next to the config, with the variables you pass:
+
+```hcl
+file "caddyfile" {
+  path    = "/etc/caddy/Caddyfile"
+  content = templatefile("Caddyfile.tmpl", { domain = "example.com" })
+}
+```
+
+```text title="Caddyfile.tmpl"
+${domain} {
+  reverse_proxy :8080
+}
+```
+
+Templates use the same syntax as configs, and can call the same
+[functions](/docs/reference/functions/).
+
+## Repeat a resource
+
+`for_each` makes one instance per element of a set or a map:
+
+```hcl
+apt_package "tools" {
+  for_each = toset(["curl", "git", "jq"])
+  name     = each.key
+}
+
+git_repo "code" {
+  for_each = {
+    api = "https://github.com/example/api.git"
+    web = "https://github.com/example/web.git"
+  }
+  url  = each.value
+  path = "${host.home}/${each.key}"
+  user = host.user
+}
+```
+
+Each instance has its own address, such as `git_repo.code["api"]`, so removing
+one from the map removes only that one from the host.
+
+## Skip a resource
+
+`when` includes a resource only where it applies:
+
+```hcl
+apt_package "guest_agent" {
+  when = host.arch == "amd64" && host.os.id == "ubuntu"
+  name = "qemu-guest-agent"
+}
+```
+
+## Layer directories
+
+Repeat `-c` to combine directories into one config. A team can share a base and
+let each person add their own:
+
+```sh
+tend apply -c base/ -c people/ada/ --host ada@devbox
+```
+
+Layers add to each other. They can refer to each other's resources and
+variables, but declaring the same resource twice is an error.
+
+## Check your work
+
+```sh
+tend fmt -c config/        # rewrite files in the canonical format
+tend validate -c config/   # find mistakes without a host
+tend test -c config/       # apply in a container, then require an empty plan
+```
+
+Containers do not run systemd, so `tend test` cannot apply a config that has
+`systemd_service` resources. Try those on a host you can rebuild.

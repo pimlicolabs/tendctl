@@ -1,0 +1,128 @@
+---
+title: Quickstart
+description: Install tend, then plan and apply a first config.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+You need a Linux machine to run tend on, and Docker to try a config without
+touching a real host. The hosts tend manages need SSH, and `sudo` unless you
+log in as root. The apt resource types need Debian or Ubuntu.
+
+## Install
+
+Every release has static binaries for `linux/amd64` and `linux/arm64`:
+
+```sh
+curl -fsSLo tend https://github.com/pimlicolabs/tendctl/releases/latest/download/tend-linux-amd64
+chmod +x tend
+sudo mv tend /usr/local/bin/
+```
+
+`SHA256SUMS`, next to the binaries in the release, has their checksums.
+
+:::note[Running tend on a Mac]
+Releases have no macOS binary. Build one with `go build -o tend ./cmd/tend`, and
+pass the Linux binary to run on the host with
+`--agent-binary linux/amd64=./tend-linux-amd64`.
+:::
+
+## Apply a first config
+
+<Steps>
+
+1. Create a directory with one file:
+
+   ```hcl title="config/main.hcl"
+   variable "greeting" {
+     default = "Hello from tend."
+   }
+
+   directory "app" {
+     path = "/opt/app"
+   }
+
+   file "motd" {
+     path    = "/etc/motd"
+     content = "${var.greeting}\n"
+   }
+
+   file "config" {
+     path    = "${directory.app.path}/config.txt"
+     content = "user = ${host.user}\n"
+   }
+   ```
+
+   `file.config` uses `directory.app.path`, so tend creates the directory first.
+
+2. Test it in a throwaway container:
+
+   ```sh
+   tend test -c config/
+   ```
+
+   This applies the config in a new Ubuntu container, then checks that a second
+   plan is empty.
+
+3. See what it would do to a real host:
+
+   ```sh
+   tend plan -c config/ --host you@server
+   ```
+
+   ```text
+   Changes:
+     + directory.app (/opt/app)
+     + file.motd (/etc/motd)
+     + file.config (/opt/app/config.txt)
+
+   Plan: 3 to create.
+   ```
+
+   If `sudo` asks for a password on the host, put it in `TEND_SUDO_PASSWORD`.
+   Without `--host`, tend manages the machine it runs on.
+
+4. Apply it. tend shows the plan again and asks before it changes anything:
+
+   ```sh
+   tend apply -c config/ --host you@server
+   ```
+
+</Steps>
+
+## Change something by hand
+
+Edit `/etc/motd` on the host, then plan again. tend lists the edit, and what it
+would do about it:
+
+```text
+Changed outside tend since the last apply:
+  ~ file.motd (/etc/motd)
+      sha256: "8cd1838f…" → "f7f39f98…"
+
+Changes:
+  ~ file.motd (/etc/motd)
+      sha256: "f7f39f98…" → "8cd1838f…"
+        @@ -1 +1 @@
+        -Edited by hand.
+        +Hello from tend.
+
+Plan: 1 to update.
+```
+
+Apply to undo the edit, or change the config to keep it.
+
+## Remove something
+
+Delete the `file "config"` block and plan once more:
+
+```text
+Changes:
+  - file.config (/opt/app/config.txt)
+
+Plan: 1 to delete.
+```
+
+tend created that file, so it deletes it. Had the file been there before tend,
+the original would come back instead. [How it works](/docs/how-it-works/)
+explains the difference.

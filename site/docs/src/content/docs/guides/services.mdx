@@ -1,0 +1,89 @@
+---
+title: Running a service
+description: Wire a service to the files it depends on, and restart it only when they change.
+---
+
+A service usually needs a package or binary, some files, and a unit. This config
+runs a small web server with a unit file of its own:
+
+```hcl title="config/main.hcl"
+user "hello" {
+  name   = "hello"
+  system = true
+}
+
+directory "www" {
+  path  = "/srv/hello"
+  owner = user.hello.name
+}
+
+file "page" {
+  path    = "${directory.www.path}/index.html"
+  content = "Hello from tend.\n"
+}
+
+systemd_service "hello" {
+  name      = "hello"
+  unit_file = <<-EOT
+    [Unit]
+    Description=Hello page
+
+    [Service]
+    ExecStart=/usr/bin/python3 -m http.server 8099 --directory ${directory.www.path}
+    User=${user.hello.name}
+
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+  triggers  = [file.page]
+}
+```
+
+By default a `systemd_service` starts at boot and is kept running.
+
+## Restart on changes
+
+`triggers` lists what the service depends on. When one of those resources
+changes, the plan shows the restart next to it:
+
+```text
+Changes:
+  ~ file.page (/srv/hello/index.html)
+      sha256: "8cd1838f…" → "51c93d0a…"
+        @@ -1 +1 @@
+        -Hello from tend.
+        +Hello again.
+  ! systemd_service.hello (hello.service), triggered by file.page
+
+Plan: 1 to update, 1 to trigger.
+```
+
+Set `trigger_action = "reload"` for services that can reload without a restart.
+
+## Services from packages
+
+Leave `unit_file` out to manage a unit that a package installs. Nothing in the
+unit refers to the package, so say that it depends on it:
+
+```hcl
+apt_package "caddy" {
+  name = "caddy"
+}
+
+file "caddyfile" {
+  path       = "/etc/caddy/Caddyfile"
+  content    = file("Caddyfile")
+  validate   = "caddy validate --adapter caddyfile --config %s"
+  depends_on = [apt_package.caddy]
+}
+
+systemd_service "caddy" {
+  name           = "caddy"
+  trigger_action = "reload"
+  triggers       = [file.caddyfile]
+  depends_on     = [apt_package.caddy]
+}
+```
+
+`validate` runs before the file is replaced: a Caddyfile with a mistake never
+reaches the service.

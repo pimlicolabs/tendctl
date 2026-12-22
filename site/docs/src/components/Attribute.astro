@@ -1,0 +1,13 @@
+---
+// One attribute or fact: its heading, from the slot, with its type beside it.
+interface Props {
+	type: string;
+	required?: boolean;
+}
+const { type, required = false } = Astro.props;
+---
+
+<div class="attribute">
+	<p class="meta">{type}{required && <strong>required</strong>}</p>
+	<slot />
+</div>
