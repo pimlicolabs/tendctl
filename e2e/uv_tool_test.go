@@ -326,6 +326,12 @@ func TestUvToolEveryUserUmask(t *testing.T) {
 			t.Fatalf("umask under sudo: %q", got)
 		}
 		const env = "/opt/uv/tools/pycowsay"
+		paths := "/opt/uv /opt/uv/tools " + env + " " + env + "/bin/pycowsay"
+		// uv downloads Python 3.11 into /opt/uv/python, unless the host
+		// has its own, which another test on a droplet may have installed.
+		if h.root("command -v python3.11").Run() != nil {
+			paths += " /opt/uv/python"
+		}
 		h.apply(h.graph(uvToolUv + `
 uv_tool "cowsay" {
   name       = "pycowsay"
@@ -333,7 +339,7 @@ uv_tool "cowsay" {
   python     = "3.11"
   depends_on = [symlink.uv]
 }`))
-		if got := h.sh("stat -c '%a %U' /opt/uv /opt/uv/tools " + env + " " + env + "/bin/pycowsay /opt/uv/python | sort -u"); got != "755 root\n" {
+		if got := h.sh("stat -c '%a %U' " + paths + " | sort -u"); got != "755 root\n" {
 			t.Fatalf("modes: %q", got)
 		}
 		// Nothing under /opt/uv is kept from other users.
