@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // AptPackageSpec is a Debian package, installed, held or kept absent.
@@ -20,7 +19,7 @@ type AptPackageSpec struct {
 	Version string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as dpkg writes it. Omit it to accept any version, so upgrades are not drift."`
 	Deb     string `hcl:"deb,optional" json:"deb,omitempty" doc:"Install from this local .deb file, such as a download resource's path, instead of from a repository. Set version to the file's version, so that a new file is installed."`
 	Hold    bool   `hcl:"hold,optional" json:"hold,omitempty" doc:"Keep the package on hold (apt-mark hold): apt, unattended upgrades included, does not upgrade, downgrade or remove it. tend lifts the hold only to install a changed version. Default false, which releases a hold made by hand."`
-	Absent  bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the package is not installed: remove it (apt-get remove, keeping its configuration files), and again if it comes back. Fails, removing nothing, while other installed packages depend on it. Removing the resource installs it again. Excludes version, deb and hold."`
+	Absent  bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the package is not installed: remove it (apt-get remove, keeping its configuration files), and again if it comes back. Fails, removing nothing, while other installed packages depend on it. Removing the resource leaves it uninstalled. Excludes version, deb and hold."`
 }
 
 // debName is Debian Policy's rule for a package name (5.6.1), with dpkg's
@@ -68,32 +67,11 @@ type aptObserved struct {
 	Absent  bool   `json:"absent,omitempty"`
 }
 
-// aptData is what removal restores.
-type aptData struct {
-	// Held is whether the package was on hold before tend first acted on
-	// it: an adopted package's hold, or a hold that kept a package tend
-	// installed from being installed (selection h, status n or c).
-	Held bool `json:"held,omitempty"`
-	// Removed: with absent, the packages, one per architecture, that were
-	// installed when tend took the resource on, and that tend removed.
-	Removed []aptRemoved `json:"removed,omitempty"`
-}
-
-// aptRemoved is a package that absent removed, as it was.
-type aptRemoved struct {
-	// Package is "<name>:<arch>", as tend gives it to apt (aptTarget).
-	Package string `json:"package"`
-	// Held: it was on hold, which tend lifted to remove it.
-	Held bool `json:"held,omitempty"`
-	// Auto: apt had it marked as automatically installed.
-	Auto bool `json:"auto,omitempty"`
-}
-
 type aptImpl struct{}
 
 // AptPackage manages an apt package.
-var AptPackage = resource.Define[AptPackageSpec, aptObserved, aptData]("apt_package",
-	"An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host. Removing it uninstalls the package only if tend installed it, and puts back the hold it had before; one that absent removed is installed again.",
+var AptPackage = resource.Define[AptPackageSpec, aptObserved, struct{}]("apt_package",
+	"An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host. Removing it uninstalls the package, held or not, with the packages that depend on it, but keeps it while one of those is an apt_package in the config; with absent, the package stays uninstalled.",
 	false, aptImpl{})
 
 // ID is the name without a qualifier of the host's architecture, which
@@ -101,6 +79,10 @@ var AptPackage = resource.Define[AptPackageSpec, aptObserved, aptData]("apt_pack
 func (aptImpl) ID(s *AptPackageSpec) string {
 	return strings.TrimSuffix(s.Name, ":"+runtime.GOARCH)
 }
+
+// Setting: absent keeps a package off the host, so there is nothing to
+// delete.
+func (aptImpl) Setting(_ *resource.Ctx, s *AptPackageSpec) bool { return s.Absent }
 
 // aptLockWait is how long apt, dpkg and debconf tools wait for other runs,
 // such as unattended upgrades, to release their locks.
@@ -202,73 +184,63 @@ func (aptImpl) Desired(c *resource.Ctx, s *AptPackageSpec) (aptObserved, error) 
 	return aptObserved{Version: s.Version, Hold: s.Hold}, nil
 }
 
-func (aptImpl) Create(c *resource.Ctx, s *AptPackageSpec, existing *aptObserved) (aptData, error) {
+func (aptImpl) Create(c *resource.Ctx, s *AptPackageSpec, existing *aptObserved) (struct{}, error) {
 	if s.Absent {
-		return aptRemove(c, s, true)
+		return struct{}{}, aptKeepOff(c, s)
 	}
-	// Adopted: the hold it had. Created: a hold that kept it out, which
-	// removal puts back.
-	held, err := aptConverge(c, s, existing)
-	return aptData{Held: held}, err
+	return struct{}{}, aptConverge(c, s, existing)
 }
 
-func (aptImpl) Update(c *resource.Ctx, s *AptPackageSpec, current aptObserved, _ aptData) error {
+func (aptImpl) Update(c *resource.Ctx, s *AptPackageSpec, current aptObserved, _ struct{}) error {
 	if s.Absent {
-		// It came back, or absent was switched on. The undo data, written
-		// at Create, stays as it is.
-		_, err := aptRemove(c, s, false)
-		return err
+		return aptKeepOff(c, s)
 	}
-	_, err := aptConverge(c, s, &current)
-	return err
+	return aptConverge(c, s, &current)
 }
 
 // aptConverge installs and holds or releases the package as s says, from
-// cur, what Read showed (nil when the package is not installed). It
-// returns whether dpkg had the package on hold before.
-func aptConverge(c *resource.Ctx, s *AptPackageSpec, cur *aptObserved) (held bool, err error) {
+// cur, what Read showed (nil when the package is not installed).
+func aptConverge(c *resource.Ctx, s *AptPackageSpec, cur *aptObserved) error {
 	if _, install, _ := aptSteps(s, cur, false); install {
 		// Before the name is looked up, so that it is taken for the
 		// package apt-get install will find.
 		if err := aptUpdate(c, false); err != nil {
-			return false, err
+			return err
 		}
 	}
 	p, err := aptLookup(c, s.Name)
 	if err != nil {
-		return false, err
+		return err
 	}
-	held = p.held()
-	unhold, install, mark := aptSteps(s, cur, held)
+	unhold, install, mark := aptSteps(s, cur, p.held())
 	if unhold {
-		if _, err := aptMark(c, "unhold", p.Target); err != nil {
-			return held, err
+		if err := aptMark(c, "unhold", p.Target); err != nil {
+			return err
 		}
 	}
 	if install {
 		if err := aptInstall(c, s, p.Target); err != nil {
 			if unhold {
-				// A failed install leaves the hold as it found it.
-				if _, herr := aptMark(c, "hold", p.Target); herr != nil {
-					return held, errors.Join(err, herr)
-				}
+				// A failed install must not leave a held package open to
+				// upgrades.
+				err = errors.Join(err, aptMark(c, "hold", p.Target))
 			}
-			return held, err
+			return err
 		}
 		if s.Deb != "" {
 			// The file can bring a package apt did not know.
 			if p, err = aptLookup(c, s.Name); err != nil {
-				return held, err
+				return err
 			}
 		}
 	}
-	if mark != "" {
-		if p.Target == "" {
-			return held, errNoPackage(s.Name)
-		}
-		_, err = aptMark(c, mark, p.Target)
+	if mark == "" {
+		return nil
 	}
-	return held, err
+	if p.Target == "" {
+		return errNoPackage(s.Name)
+	}
+	return aptMark(c, mark, p.Target)
 }
 
 // errNoPackage is the error for a name that is no package dpkg or the
@@ -302,7 +274,12 @@ func aptSteps(s *AptPackageSpec, cur *aptObserved, held bool) (unholdFirst, inst
 
 // aptInstall installs s's .deb file, or target, the package apt takes the
 // name for ("" when it knows none), at s's version. The package lists are
-// up to date (aptUpdate).
+// up to date (aptUpdate). dpkg asks what to do with a configuration file
+// someone changed that the new version changes too, and with no terminal to
+// answer it fails, leaving the package unpacked but not configured: tend
+// has it keep the changed file (--force-confold), and take the new
+// version's for a file nobody changed (--force-confdef), as Ansible's and
+// pyinfra's apt do.
 func aptInstall(c *resource.Ctx, s *AptPackageSpec, target string) error {
 	pkg := target
 	switch {
@@ -313,19 +290,8 @@ func aptInstall(c *resource.Ctx, s *AptPackageSpec, target string) error {
 	case s.Version != "":
 		pkg += "=" + s.Version
 	}
-	return aptGetInstall(c, []string{"--allow-downgrades"}, pkg)
-}
-
-// aptGetInstall logs and runs apt-get install with opts, of pkgs. dpkg asks
-// what to do with a configuration file someone changed that the new
-// version changes too, and with no terminal to answer it fails, leaving the
-// package unpacked but not configured: tend has it keep the changed file
-// (--force-confold), and take the new version's for a file nobody changed
-// (--force-confdef), as Ansible's and pyinfra's apt do.
-func aptGetInstall(c *resource.Ctx, opts []string, pkgs ...string) error {
-	c.Logf("apt-get install %s", strings.Join(pkgs, " "))
-	args := append([]string{"install", "-y", "-q", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"}, opts...)
-	_, err := aptGet(c, append(args, pkgs...)...)
+	c.Logf("apt-get install %s", pkg)
+	_, err := aptGet(c, "install", "-y", "-q", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "--allow-downgrades", pkg)
 	return err
 }
 
@@ -348,79 +314,77 @@ func aptUpdate(c *resource.Ctx, force bool) error {
 	return err
 }
 
-// aptMark runs apt-mark verb on names through aptRun: apt-mark ignores
-// DPkg::Lock::Timeout, and its dpkg --set-selections fails at once while
-// another apt or dpkg holds dpkg's locks. Verbs that change the host are
-// logged.
-func aptMark(c *resource.Ctx, verb string, names ...string) (string, error) {
-	if verb != "showauto" {
-		c.Logf("apt-mark %s %s", verb, strings.Join(names, " "))
-	}
-	return aptRun(c, func(int) resource.Command {
+// aptMark logs and runs apt-mark verb on names through aptRun: apt-mark
+// ignores DPkg::Lock::Timeout, and its dpkg --set-selections fails at once
+// while another apt or dpkg holds dpkg's locks.
+func aptMark(c *resource.Ctx, verb string, names ...string) error {
+	c.Logf("apt-mark %s %s", verb, strings.Join(names, " "))
+	_, err := aptRun(c, func(int) resource.Command {
 		return resource.Command{Name: "apt-mark", Args: append([]string{"-o", aptPatternOnly, verb}, names...)}
 	})
+	return err
 }
 
-// aptRemove removes every installed architecture of the package, or the
-// one the name is qualified with, for absent. It returns what removal
-// restores: each package it removed, with its hold and, when create is
-// set, its auto mark. It fails, removing nothing, while other installed
-// packages depend on it, which apt-get -y remove would remove with it.
-func aptRemove(c *resource.Ctx, s *AptPackageSpec, create bool) (aptData, error) {
+// aptKeepOff removes every installed architecture of the package, or the
+// one the name is qualified with, for absent. It fails, removing nothing,
+// while other installed packages depend on it, which apt-get -y remove
+// would remove with it.
+func aptKeepOff(c *resource.Ctx, s *AptPackageSpec) error {
 	lines, err := dpkgQuery(c, s.Name)
 	if err != nil {
-		return aptData{}, err
+		return err
 	}
-	var d aptData
-	var instances, held []string
+	var pkgs, held []string
 	for _, l := range lines {
-		if l.installed() {
-			r := aptRemoved{Package: aptTarget(l.Package, l.Arch), Held: l.held()}
-			d.Removed = append(d.Removed, r)
-			instances = append(instances, r.Package)
-			if r.Held {
-				held = append(held, r.Package)
-			}
+		if !l.installed() {
+			continue
+		}
+		pkg := aptTarget(l.Package, l.Arch)
+		pkgs = append(pkgs, pkg)
+		if l.held() {
+			held = append(held, pkg)
 		}
 	}
-	if len(instances) == 0 {
-		return aptData{}, nil
+	if len(pkgs) == 0 {
+		return nil
 	}
-	// apt's simulation takes no lock, passes for a held package, and lists
-	// every package the removal would take, dependents first.
-	sim, err := aptGet(c, append([]string{"-s", "remove"}, instances...)...)
+	others, err := aptDependents(c, s.Name, pkgs)
 	if err != nil {
-		return aptData{}, err
+		return err
 	}
-	if others := removedOthers(sim, s.Name); len(others) > 0 {
-		return aptData{}, fmt.Errorf("%s is needed by %s: remove those too, or drop absent", s.Name, strings.Join(others, ", "))
+	if len(others) > 0 {
+		return fmt.Errorf("%s is needed by %s: remove those too, or drop absent", s.Name, strings.Join(others, ", "))
 	}
-	if create {
-		// Read before the removal clears the mark.
-		out, err := aptMark(c, "showauto", instances...)
-		if err != nil {
-			return aptData{}, err
-		}
-		for i := range d.Removed {
-			d.Removed[i].Auto = markedAuto(out, d.Removed[i].Package, runtime.GOARCH)
-		}
+	return aptRemove(c, pkgs, held)
+}
+
+// aptDependents returns the packages other than name that removing pkgs,
+// architectures of it, would take along. apt's simulation takes no lock,
+// passes for a held package, and lists every package the removal would
+// take, dependents first.
+func aptDependents(c *resource.Ctx, name string, pkgs []string) ([]string, error) {
+	sim, err := aptGet(c, append([]string{"-s", "remove"}, pkgs...)...)
+	if err != nil {
+		return nil, err
 	}
-	// apt-get -y remove refuses a held package.
+	return removedOthers(sim, name), nil
+}
+
+// aptRemove removes pkgs, lifting the holds of those in held first:
+// apt-get -y remove refuses a held package.
+func aptRemove(c *resource.Ctx, pkgs, held []string) error {
 	if len(held) > 0 {
-		if _, err := aptMark(c, "unhold", held...); err != nil {
-			return aptData{}, err
+		if err := aptMark(c, "unhold", held...); err != nil {
+			return err
 		}
 	}
-	c.Logf("apt-get remove %s", strings.Join(instances, " "))
-	if _, err := aptGet(c, append([]string{"remove", "-y", "-q"}, instances...)...); err != nil {
-		if len(held) > 0 {
-			if _, herr := aptMark(c, "hold", held...); herr != nil {
-				return aptData{}, errors.Join(err, herr)
-			}
-		}
-		return aptData{}, err
+	c.Logf("apt-get remove %s", strings.Join(pkgs, " "))
+	_, err := aptGet(c, append([]string{"remove", "-y", "-q"}, pkgs...)...)
+	if err != nil && len(held) > 0 {
+		// Still installed, they must not be left open to upgrades.
+		err = errors.Join(err, aptMark(c, "hold", held...))
 	}
-	return d, nil
+	return err
 }
 
 // removedOthers returns the packages apt-get -s remove's "Remv <package>
@@ -439,164 +403,38 @@ func removedOthers(out, name string) []string {
 	return others
 }
 
-// markedAuto reports whether apt-mark showauto printed pkg, "<name>:<arch>"
-// (aptTarget): it prints each package it was given that is marked
-// automatically installed, without the qualifier when it is of native, the
-// host's architecture, or of all.
-func markedAuto(out, pkg, native string) bool {
-	for line := range strings.Lines(out) {
-		name := strings.TrimSpace(line)
-		if !strings.Contains(name, ":") {
-			name += ":" + native
-		}
-		if name == pkg {
-			return true
-		}
-	}
-	return false
-}
-
 // debBase is a package name without its ":<arch>" qualifier.
 func debBase(name string) string {
 	base, _, _ := strings.Cut(name, ":")
 	return base
 }
 
-func (aptImpl) Delete(c *resource.Ctx, s *AptPackageSpec, d aptData) error {
-	own := state.Owned // TODO(ownership): remove
-	if s.Absent && len(d.Removed) > 0 {
-		return aptReinstall(c, s.Name, d.Removed)
+func (aptImpl) Delete(c *resource.Ctx, s *AptPackageSpec, _ struct{}) error {
+	if s.Absent {
+		return nil
 	}
 	p, err := aptLookup(c, s.Name)
+	if err != nil || !p.installed() {
+		return err
+	}
+	others, err := aptDependents(c, s.Name, []string{p.Target})
 	if err != nil {
 		return err
 	}
-	if own == state.Adopted {
-		// Installed, it stays so, as it was. Removed by hand, or by absent
-		// (switched on after tend took it on, or on from the start with
-		// nothing to remove), it stays removed and gets no hold: a hold
-		// would keep a later install out.
-		if s.Absent || !p.installed() {
-			return nil
+	if kept := aptDeclared(c, others); len(kept) > 0 {
+		c.Logf("keeping %s: %s needs it", s.Name, strings.Join(kept, ", "))
+		if s.Hold && p.held() {
+			// The hold is the resource's: with nothing managing it, the
+			// package gets its upgrades again.
+			return aptMark(c, "unhold", p.Target)
 		}
-		return aptKeep(c, p, d)
+		return nil
 	}
-	// Created, also when absent was switched on later: removed, with the
-	// hold that kept it out given back.
-	held := p.held()
-	if p.installed() {
-		// apt-get -y remove takes the packages that depend on it along.
-		sim, err := aptGet(c, "-s", "remove", p.Target)
-		if err != nil {
-			return err
-		}
-		if kept := aptDeclared(c, removedOthers(sim, s.Name)); len(kept) > 0 {
-			c.Logf("keeping %s: %s needs it", s.Name, strings.Join(kept, ", "))
-			return aptKeep(c, p, d)
-		}
-		// apt-get -y remove refuses a held package; tend managed the hold.
-		if held {
-			if _, err := aptMark(c, "unhold", p.Target); err != nil {
-				return err
-			}
-		}
-		c.Logf("apt-get remove %s", p.Target)
-		if _, err := aptGet(c, "remove", "-y", "-q", p.Target); err != nil {
-			if held {
-				if _, herr := aptMark(c, "hold", p.Target); herr != nil {
-					return errors.Join(err, herr)
-				}
-			}
-			return err
-		}
-		held = false
+	var held []string
+	if p.held() {
+		held = []string{p.Target}
 	}
-	// A name apt no longer knows, such as a removed .deb's, takes no hold.
-	if d.Held && !held && p.Target != "" {
-		_, err := aptMark(c, "hold", p.Target)
-		return err
-	}
-	return nil
-}
-
-// aptKeep leaves an installed package as it was before tend: held or not as
-// d says, and, when absent removed it and it was installed again, marked
-// automatically installed again if it was.
-func aptKeep(c *resource.Ctx, p aptPkg, d aptData) error {
-	was := aptRemoved{Package: p.Target, Held: d.Held}
-	if i := slices.IndexFunc(d.Removed, func(r aptRemoved) bool { return r.Package == p.Target }); i >= 0 {
-		was = d.Removed[i]
-	}
-	return aptMarkAsWas(c, []aptRemoved{was}, map[string]bool{p.Target: p.held()})
-}
-
-// aptMarkAsWas gives the packages back their auto marks and holds, where
-// held says which are on hold now.
-func aptMarkAsWas(c *resource.Ctx, pkgs []aptRemoved, held map[string]bool) error {
-	marks := map[string][]string{}
-	for _, r := range pkgs {
-		if r.Auto {
-			marks["auto"] = append(marks["auto"], r.Package)
-		}
-		if r.Held != held[r.Package] {
-			marks[markVerb(r.Held)] = append(marks[markVerb(r.Held)], r.Package)
-		}
-	}
-	for _, verb := range []string{"auto", "hold", "unhold"} {
-		if len(marks[verb]) > 0 {
-			if _, err := aptMark(c, verb, marks[verb]...); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// aptReinstall installs again the packages that absent removed, and gives
-// them back their auto marks and holds. It installs the newest the
-// repositories offer: the build removed may be gone. One installed already,
-// after a partial failure or by hand, is not installed again. A hold put
-// on one since, such as to keep it out, is lifted to install it, as tend
-// does for a package it creates: apt-get refuses to install a held package.
-func aptReinstall(c *resource.Ctx, name string, removed []aptRemoved) error {
-	lines, err := dpkgQuery(c, debBase(name))
-	if err != nil {
-		return err
-	}
-	held := map[string]bool{}
-	var missing, unhold []string
-	for _, r := range removed {
-		_, arch, _ := strings.Cut(r.Package, ":")
-		l, _ := dpkgEntry(lines, arch, runtime.GOARCH)
-		switch {
-		case l.installed():
-			held[r.Package] = l.held()
-		case l.held():
-			missing, unhold = append(missing, r.Package), append(unhold, r.Package)
-		default:
-			missing = append(missing, r.Package)
-		}
-	}
-	if len(missing) > 0 {
-		if err := aptUpdate(c, false); err != nil {
-			return err
-		}
-		if len(unhold) > 0 {
-			if _, err := aptMark(c, "unhold", unhold...); err != nil {
-				return err
-			}
-		}
-		if err := aptGetInstall(c, nil, missing...); err != nil {
-			if len(unhold) > 0 {
-				// A failed install leaves the holds as it found them.
-				if _, herr := aptMark(c, "hold", unhold...); herr != nil {
-					err = errors.Join(err, herr)
-				}
-			}
-			return fmt.Errorf("cannot restore %s: %w; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", name, err)
-		}
-	}
-	return aptMarkAsWas(c, removed, held)
+	return aptRemove(c, []string{p.Target}, held)
 }
 
 // aptDeclared returns the packages of pkgs, as apt-get -s prints them, that

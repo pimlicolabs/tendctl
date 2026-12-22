@@ -782,7 +782,7 @@ apt_package "coreutils" {
 		if !installed(h, "hello") {
 			t.Fatal("hello not installed")
 		}
-		h.apply(h.graph(""))
+		h.apply(h.graph(removed("apt_package.coreutils", "forget")))
 		if installed(h, "hello") {
 			t.Fatal("hello, which tend installed, was not removed")
 		}
