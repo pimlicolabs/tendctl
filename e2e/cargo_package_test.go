@@ -40,13 +40,6 @@ func cargoInstalled(h *host, root, name string) string {
 	return strings.TrimSpace(h.sh("cargo install --list --root " + root + " | sed -n 's/^" + name + " v\\([^ :]*\\).*/\\1/p'"))
 }
 
-// cargoSource is the source cargo install --list shows for name in root,
-// such as "file:///var/tmp/tend-cargo?tag=v1.0.0#6085049b", or "".
-func cargoSource(h *host, root, name string) string {
-	h.t.Helper()
-	return strings.TrimSpace(h.sh("cargo install --list --root " + root + " | sed -n 's/^" + name + " v[^ :]* (\\(.*\\)):$/\\1/p'"))
-}
-
 // cargoPresent reports whether anything is at path, a dangling link
 // included.
 func cargoPresent(h *host, path string) bool {

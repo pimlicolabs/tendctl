@@ -497,12 +497,13 @@ func TestNpmPackageCreateAndDelete(t *testing.T) {
 	argsLog := fakeTool(t, tools, "npm", `case $1 in
 --version) echo 10.9.9 ;;
 install)
+	if [ -e `+tools+`/fail-early ]; then exit 1; fi
 	mkdir -p `+dir+" "+bin+`
 	ln -sf ../lib/node_modules/x/x.js `+bin+`/x
 	if [ -e `+tools+`/fail ]; then rm -rf `+dir+`; echo 'npm error boom' >&2; exit 1; fi
 	touch `+dir+`/x.js
 	echo '{"name":"x","version":"1.0.0","bin":"x.js"}' > `+dir+`/package.json ;;
-uninstall) rm -rf `+dir+` ;;
+uninstall) rm -rf `+dir+" "+bin+`/x ;;
 esac
 `)
 	onPath(t, tools)
@@ -537,16 +538,27 @@ esac
 	gone("a failed create", dir, bin+"/x")
 	os.Remove(tools + "/fail")
 
-	// What the check refuses goes too, but not where something was before.
+	// What the check refuses goes too, also over an alias npm replaced.
 	pinned := &NpmPackageSpec{Name: "x", User: s.User, Version: "2.0.0"}
 	if _, err := g.Create(c, pinned, nil); err == nil || !strings.Contains(err.Error(), "installed version 1.0.0, not 2.0.0") {
 		t.Fatalf("refused create: %v", err)
 	}
 	gone("a refused create", dir, bin+"/x")
 	npmWriteFile(t, dir+"/package.json", `{"name":"y","version":"1.0.0"}`)
+	if _, err := g.Create(c, pinned, nil); err == nil {
+		t.Fatal("refused create over an alias: no error")
+	}
+	gone("a refused create over an alias", dir, bin+"/x")
+	// An alias npm fails to replace stays.
+	npmWriteFile(t, dir+"/package.json", `{"name":"y","version":"1.0.0"}`)
+	npmWriteFile(t, tools+"/fail-early", "")
 	runs := uninstalls()
-	if _, err := g.Create(c, pinned, nil); err == nil || uninstalls() != runs {
-		t.Fatalf("refused create over an alias: %v, %d uninstalls", err, uninstalls()-runs)
+	if _, err := g.Create(c, s, nil); err == nil || uninstalls() != runs {
+		t.Fatalf("failed create over an alias: %v, %d uninstalls", err, uninstalls()-runs)
+	}
+	os.Remove(tools + "/fail-early")
+	if _, err := g.Create(c, s, nil); err != nil {
+		t.Fatal(err)
 	}
 
 	// Adopted as it is: npm does not run.
@@ -567,6 +579,37 @@ esac
 	if err := g.Delete(c, s, struct{}{}); err != nil {
 		t.Fatal(err)
 	}
+
+	// npm deletes whatever is at the command's name: another program there
+	// stays, and a link of the package's that leads to its file another way
+	// goes.
+	if _, err := g.Create(c, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(bin + "/x")
+	npmWriteFile(t, bin+"/x", "mine")
+	if err := g.Delete(c, s, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(bin + "/x"); string(b) != "mine" {
+		t.Errorf("another program at the command's name: %q, %v", b, err)
+	}
+	gone("delete beside another program", dir, bin+"/.tend-kept-x")
+	os.Remove(bin + "/x")
+	if _, err := g.Create(c, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(bin + "/x")
+	if err := os.Symlink(home+"/.local", home+"/other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../other/lib/node_modules/x/x.js", bin+"/x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Delete(c, s, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	gone("delete of a package linked another way", dir, bin+"/x")
 
 	// Deleted by hand but for its command, and npm gone: the link goes.
 	if err := os.Symlink("../lib/node_modules/x/x.js", bin+"/x"); err != nil {

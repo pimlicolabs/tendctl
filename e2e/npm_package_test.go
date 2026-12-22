@@ -710,6 +710,65 @@ npm_package "chg" {
 	})
 }
 
+// A source that holds another package than name: npm installs it under
+// name, where it reads as absent and no removal would find it, so a failed
+// update takes it away.
+func TestNpmPackageSourceOfAnotherPackage(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		npmTool(h)
+		npmChg(h)
+		const dir = "/usr/local/lib/node_modules/tend-npm-chg"
+		cfg := func(tarball string) *graph.Graph {
+			return h.graph(`
+npm_package "chg" {
+  name   = "tend-npm-chg"
+  source = "` + npmFiles + `/` + tarball + `.tgz"
+}`)
+		}
+		h.apply(cfg("tend-npm-chg-1.0.0"))
+		h.sh("rm /usr/local/bin/tend-npm-chg") // so that there is something to do
+		if err := npmApplyErr(h, cfg("tend-npm-test-1.0.0")); err == nil || !strings.Contains(err.Error(), "tend-npm-test-1.0.0.tgz holds package tend-npm-test, not tend-npm-chg") {
+			t.Fatalf("err = %v", err)
+		}
+		h.apply(h.graph(""))
+		for _, p := range []string{dir, "/usr/local/bin/tend-npm-chg", "/usr/local/bin/tend-npm-test", "/usr/local/bin/tnt"} {
+			if npmPresent(h, p) {
+				t.Fatalf("%s is left", p)
+			}
+		}
+	})
+}
+
+// npm uninstall deletes whatever is at the names of a package's commands. A
+// program a person put there, or another package's command, stays.
+func TestNpmPackageRemovalKeepsForeignCommands(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		npmTool(h)
+		npmTarballs(h)
+		h.user("tester")
+		for user, prefix := range map[string]string{"": "/usr/local", "tester": "/home/tester/.local"} {
+			bin := prefix + "/bin"
+			h.apply(h.graph(`
+npm_package "tool" {
+  name   = "tend-npm-test"
+  user   = "` + user + `"
+  source = "` + npmFiles + `/tend-npm-test-1.0.0.tgz"
+}`))
+			h.fixture("rm "+bin+"/tend-npm-test "+bin+"/tnt && printf mine > "+bin+"/tend-npm-test && chmod 700 "+bin+"/tend-npm-test && ln -s /usr/bin/env "+bin+"/tnt",
+				"rm -f "+bin+"/tend-npm-test "+bin+"/tnt")
+			state := "stat -c '%i %a %U %C' " + bin + "/tend-npm-test " + bin + "/tnt 2>/dev/null || stat -c '%i %a %U' " + bin + "/tend-npm-test " + bin + "/tnt"
+			before := h.sh(state)
+			h.apply(h.graph(""))
+			if npmPresent(h, prefix+"/lib/node_modules/tend-npm-test") {
+				t.Fatalf("%s: the package is left", prefix)
+			}
+			if got := h.sh(state); got != before || h.sh("cat "+bin+"/tend-npm-test; readlink "+bin+"/tnt; ls -A "+bin+" | grep tend-kept || true") != "mine/usr/bin/env\n" {
+				t.Fatalf("%s: %q, was %q", bin, got, before)
+			}
+		}
+	})
+}
+
 // A user's ~/.local may be a link to another directory in their home, as
 // npm, run as them, follows it. One that leads out of the home fails the
 // plan: tend works there as root.

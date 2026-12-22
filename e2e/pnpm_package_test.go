@@ -307,8 +307,8 @@ func TestPnpmPackageAdopted(t *testing.T) {
 }
 
 // TestPnpmPackageGroup: pnpm 11 and later remove the whole group a package
-// was installed in, so tend refuses to remove one that tester installed
-// together with another.
+// was installed in, also to install another version of it, so tend refuses
+// to change or remove one that tester installed together with another.
 func TestPnpmPackageGroup(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		pnpmSetup(h)
@@ -321,15 +321,21 @@ func TestPnpmPackageGroup(t *testing.T) {
 			t.Fatalf("got %s", got)
 		}
 		gone := h.graph(removed("pnpm_package.semver", "delete"))
-		if err := pnpmApplyErr(h, gone); err == nil || !strings.Contains(err.Error(), "pnpm installed semver in one group with is-odd") {
-			t.Fatalf("err = %v", err)
+		for _, g := range []*graph.Graph{pnpmSemver(h, "tester", "7.6.2"), gone} {
+			if err := pnpmApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "pnpm installed semver in one group with is-odd") {
+				t.Fatalf("err = %v", err)
+			}
+			if pkgs := pnpmGlobals(h, "tester"); pkgs["semver"].Version != "7.6.0" || pkgs["is-odd"].Version != "3.0.0" {
+				t.Fatalf("installed: %+v", pkgs)
+			}
 		}
-		if pkgs := pnpmGlobals(h, "tester"); pkgs["semver"].Version != "7.6.0" || pkgs["is-odd"].Version != "3.0.0" {
+		// As the error says: is-odd on its own, which drops its group. tend
+		// then installs semver on its own.
+		pnpmAs(h, "tester", "add --global is-odd@3.0.0")
+		h.apply(pnpmSemver(h, "tester", "7.6.2"))
+		if pkgs := pnpmGlobals(h, "tester"); pkgs["semver"].Version != "7.6.2" || pkgs["is-odd"].Version != "3.0.0" {
 			t.Fatalf("installed: %+v", pkgs)
 		}
-		// As the error says: each on its own (adding one drops its group).
-		pnpmAs(h, "tester", "add --global is-odd@3.0.0")
-		pnpmAs(h, "tester", "add --global semver@7.6.0")
 		h.apply(gone)
 		if pkgs := pnpmGlobals(h, "tester"); pkgs["semver"].Version != "" || pkgs["is-odd"].Version != "3.0.0" {
 			t.Fatalf("installed: %+v", pkgs)

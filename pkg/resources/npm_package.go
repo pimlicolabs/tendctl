@@ -101,7 +101,7 @@ type npmImpl struct{}
 
 // NpmPackage manages a package npm installs globally.
 var NpmPackage = resource.Define[NpmPackageSpec, npmObserved, struct{}]("npm_package",
-	"An npm package installed with npm install --global: for every user, as root, in /usr/local/lib/node_modules with its commands in /usr/local/bin; or for one user, as that user, in ~/.local/lib/node_modules with its commands in ~/.local/bin. Needs npm 7 or later. tend manages its version when set, and that its commands are linked. A change in triggers reinstalls it. Removing it uninstalls the package.",
+	"An npm package installed with npm install --global: for every user, as root, in /usr/local/lib/node_modules with its commands in /usr/local/bin; or for one user, as that user, in ~/.local/lib/node_modules with its commands in ~/.local/bin. Needs npm 7 or later. tend manages its version when set, and that its commands are linked. A change in triggers reinstalls it. Removing it uninstalls the package; another program at one of its commands' paths stays.",
 	false, npmImpl{})
 
 func (npmImpl) ID(s *NpmPackageSpec) string {
@@ -247,14 +247,22 @@ func npmProblems(bin, dir, name string, p pkgJSON) []string {
 			problems = append(problems, link+" is missing")
 			continue
 		}
-		have, errHave := os.Stat(link)
-		want, errWant := os.Stat(filepath.Join(dir, target))
-		if err != nil || errHave != nil || errWant != nil || !os.SameFile(have, want) {
+		if err != nil || !sameFile(link, filepath.Join(dir, target)) {
 			problems = append(problems, link+" is not "+name+"'s command")
 		}
 	}
 	slices.Sort(problems)
 	return problems
+}
+
+// sameFile reports whether a and b lead to one file.
+func sameFile(a, b string) bool {
+	fa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	fb, err := os.Stat(b)
+	return err == nil && os.SameFile(fa, fb)
 }
 
 func (npmImpl) Read(c *resource.Ctx, s *NpmPackageSpec) (npmObserved, bool, error) {
@@ -365,10 +373,13 @@ func npmInstall(c *resource.Ctx, pl npmPlace, npm string, s *NpmPackageSpec, tar
 		return err
 	case !ok:
 		return fmt.Errorf("npm install %s left no package at %s", target, pl.dir)
-	case p.Name != s.Name && s.Source != "":
-		return fmt.Errorf("source %s holds package %s, not %s", s.Source, p.Name, s.Name)
 	case p.Name != s.Name:
-		return fmt.Errorf("npm install %s installed package %s, not %s", target, p.Name, s.Name)
+		err := fmt.Errorf("npm install %s installed package %s, not %s", target, p.Name, s.Name)
+		if s.Source != "" {
+			err = fmt.Errorf("source %s holds package %s, not %s", s.Source, p.Name, s.Name)
+		}
+		// It reads as absent: no removal would find it.
+		return npmUndo(c, pl, npm, s.Name, err)
 	case s.Version != "" && p.Version != s.Version:
 		return fmt.Errorf("%s installed version %s, not %s", target, p.Version, s.Version)
 	}
@@ -387,12 +398,51 @@ func npmRemove(c *resource.Ctx, pl npmPlace, npm, name string) error {
 		return err
 	}
 	if fi != nil {
-		c.Logf("npm uninstall %s", name)
-		if err := npmRun(c, pl.sc, npm, "uninstall", name); err != nil {
+		if err := npmUninstall(c, pl, npm, name); err != nil {
 			return err
 		}
 	}
 	return removeDeadLinks(pl.within, pl.bin, pl.dir)
+}
+
+// npmUndo is npmRemove after an install of name that failed with err, which
+// it returns.
+func npmUndo(c *resource.Ctx, pl npmPlace, npm, name string, err error) error {
+	if uerr := npmRemove(c, pl, npm, name); uerr != nil {
+		return fmt.Errorf("%w\nremoving what it left: %v", err, uerr)
+	}
+	return err
+}
+
+// npmUninstall runs npm uninstall for name. npm deletes whatever is at the
+// names of the package's commands: what does not lead into the package, such
+// as a program a person put there, waits aside meanwhile.
+func npmUninstall(c *resource.Ctx, pl npmPlace, npm, name string) (err error) {
+	p, _, err := pl.installed()
+	if err != nil {
+		return err
+	}
+	b, err := openWithin(pl.within, pl.bin)
+	if err != nil {
+		return err
+	}
+	if b != nil {
+		defer b.Close()
+		for cmd, target := range packageBins(p) {
+			if _, ok := linkInto(b, pl.bin, cmd, pl.dir); ok || sameFile(filepath.Join(pl.bin, cmd), filepath.Join(pl.dir, target)) {
+				continue
+			}
+			aside := ".tend-kept-" + cmd
+			if err := b.Rename(cmd, aside); errors.Is(err, fs.ErrNotExist) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			defer func() { err = errors.Join(err, b.Rename(aside, cmd)) }()
+		}
+	}
+	c.Logf("npm uninstall %s", name)
+	return npmRun(c, pl.sc, npm, "uninstall", name)
 }
 
 func (npmImpl) Create(c *resource.Ctx, s *NpmPackageSpec, existing *npmObserved) (struct{}, error) {
@@ -413,10 +463,11 @@ func (npmImpl) Create(c *resource.Ctx, s *NpmPackageSpec, existing *npmObserved)
 		return struct{}{}, err
 	}
 	err = npmInstall(c, pl, npm, s, npmTarget(s, ""))
-	if err != nil && before == nil {
-		// A failed Create leaves nothing, which the next plan would adopt.
-		if uerr := npmRemove(c, pl, npm, s.Name); uerr != nil {
-			err = fmt.Errorf("%w\nremoving what it left: %v", err, uerr)
+	if err != nil {
+		// A failed Create leaves none of its own, which the next plan would
+		// adopt: Read found no package of this name.
+		if _, installed, _ := pl.version(s.Name); installed || before == nil {
+			err = npmUndo(c, pl, npm, s.Name, err)
 		}
 	}
 	return struct{}{}, err

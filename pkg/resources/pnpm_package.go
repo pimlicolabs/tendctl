@@ -65,7 +65,7 @@ type pnpmPackageImpl struct{}
 
 // PnpmPackage manages a package pnpm installs globally for a user.
 var PnpmPackage = resource.Define[PnpmPackageSpec, pnpmObserved, struct{}]("pnpm_package",
-	"A Node.js package installed globally with pnpm for a user, in pnpm's default home ~/.local/share/pnpm. Its commands go in pnpm's global bin directory, ~/.local/share/pnpm/bin (pnpm 10: ~/.local/share/pnpm), which tend does not put on the user's PATH. pnpm must be installed first: the one in that home, else the one on PATH. Packages for every user are npm_package's. Removing it uninstalls the package; it fails for one that pnpm 11 or later installed in a group with others (pnpm add --global a,b), as pnpm would remove them all.",
+	"A Node.js package installed globally with pnpm for a user, in pnpm's default home ~/.local/share/pnpm. Its commands go in pnpm's global bin directory, ~/.local/share/pnpm/bin (pnpm 10: ~/.local/share/pnpm), which tend does not put on the user's PATH. pnpm must be installed first: the one in that home, else the one on PATH. Packages for every user are npm_package's. Removing it uninstalls the package. tend neither changes nor removes one that pnpm 11 or later installed in a group with others (pnpm add --global a,b), and fails: pnpm would remove them all.",
 	false, pnpmPackageImpl{})
 
 func (pnpmPackageImpl) ID(s *PnpmPackageSpec) string { return s.User + ": " + s.Name }
@@ -124,12 +124,16 @@ func pnpmConverge(c *resource.Ctx, s *PnpmPackageSpec, current pnpmObserved) err
 	if err != nil {
 		return err
 	}
-	g, ok, err := p.list(c, s.Name)
+	pkgs, err := p.listAll(c)
 	if err != nil {
 		return err
 	}
+	g, ok := pkgs[s.Name]
 	if !ok {
 		return fmt.Errorf("pnpm list --global no longer shows %s", s.Name)
+	}
+	if err := pnpmGrouped(pkgs, s.Name); err != nil {
+		return err
 	}
 	version := g.Version
 	if s.Version != "" && current.Version != s.Version {
@@ -235,9 +239,8 @@ func (p pnpm) add(c *resource.Ctx, s *PnpmPackageSpec, version string) error {
 	return err
 }
 
-// uninstall removes the package name, if pnpm lists it, unless that would
-// remove others: pnpm 11 and later remove the whole group a package was
-// installed in.
+// uninstall removes the package name, if pnpm lists it, unless it is
+// grouped with others (pnpmGrouped).
 func (p pnpm) uninstall(c *resource.Ctx, name string) error {
 	pkgs, err := p.listAll(c)
 	if err != nil {
@@ -246,8 +249,8 @@ func (p pnpm) uninstall(c *resource.Ctx, name string) error {
 	if _, ok := pkgs[name]; !ok {
 		return nil
 	}
-	if with := pnpmGroup(pkgs, name); len(with) > 0 {
-		return fmt.Errorf("pnpm installed %s in one group with %s, and would remove them all: install those again on their own first (pnpm add --global), or set lifecycle { on_remove = \"forget\" }", name, strings.Join(with, ", "))
+	if err := pnpmGrouped(pkgs, name); err != nil {
+		return fmt.Errorf("%w, or set lifecycle { on_remove = \"forget\" }", err)
 	}
 	c.Logf("pnpm remove --global %s (user %s)", name, p.sc.User)
 	_, err = c.Run(p.command(false, "remove", "--global", name))
@@ -362,6 +365,17 @@ func pnpmGroup(pkgs map[string]pnpmGlobal, name string) []string {
 		}
 	}
 	return with
+}
+
+// pnpmGrouped is the error for a package pnpm installed in a group with
+// others: pnpm 11 and later remove the whole group when they remove one of
+// it, or add one of it again.
+func pnpmGrouped(pkgs map[string]pnpmGlobal, name string) error {
+	with := pnpmGroup(pkgs, name)
+	if len(with) == 0 {
+		return nil
+	}
+	return fmt.Errorf("pnpm installed %s in one group with %s, and would remove them all: install those again on their own first (pnpm add --global)", name, strings.Join(with, ", "))
 }
 
 // list looks name up among the user's global packages.

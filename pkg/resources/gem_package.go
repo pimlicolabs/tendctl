@@ -887,8 +887,8 @@ func gemRemoveOwn(c *resource.Ctx, sc scope, install, name string, exes []string
 
 // Delete uninstalls the version from the install directory, unless other
 // gems depend on it. A copy Ruby or the distribution provides is not
-// gem's to uninstall. Without the user, their home, Ruby or RubyGems, tend
-// cannot tell where the gem is, so nothing is known to remain.
+// gem's to uninstall. Without the user or their home it is gone; without
+// Ruby or RubyGems, tend cannot tell where it is.
 func (gemImpl) Delete(c *resource.Ctx, s *GemPackageSpec, _ struct{}) error {
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
@@ -896,6 +896,7 @@ func (gemImpl) Delete(c *resource.Ctx, s *GemPackageSpec, _ struct{}) error {
 	}
 	st, err := gemProbe(c, sc, s, "")
 	if gemMissing(err) {
+		c.Logf("%v: %s %s is left if it is still there", err, s.Name, s.Version)
 		return nil
 	}
 	if err != nil {

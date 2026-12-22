@@ -123,7 +123,7 @@ type goObserved struct {
 type goPackageImpl struct{}
 
 var GoPackage = resource.Define[GoPackageSpec, goObserved, struct{}]("go_package",
-	"A Go program built with go install: for every user, as root, into /usr/local/bin; or for one user, as them, into ~/.local/bin. go must be on PATH first: Go's own archive or a versioned Debian toolchain is linked as /usr/local/bin/go. tend reads the package, version and build tags a program was built from out of the binary itself, so a program replaced or rebuilt by hand shows as drift. The host's Go configuration (go env: GOPROXY, GOPRIVATE, GOTOOLCHAIN) applies. A change in triggers rebuilds it. Removing it deletes the program.",
+	"A Go program built with go install: for every user, as root, into /usr/local/bin; or for one user, as them, into ~/.local/bin. go must be on PATH first: Go's own archive or a versioned Debian toolchain is linked as /usr/local/bin/go. tend reads the package, version and build tags a program was built from out of the binary itself, so a program replaced or rebuilt by hand shows as drift. The host's Go configuration (go env: GOPROXY, GOPRIVATE, GOTOOLCHAIN) applies. A change in triggers rebuilds it. Removing it deletes the program, unless another package's has taken its place.",
 	false, goPackageImpl{})
 
 // ID is the program's file: its name, and whose it is.

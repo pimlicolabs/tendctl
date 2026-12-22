@@ -156,15 +156,8 @@ func removeDeadLinks(within, bin, dir string) error {
 		return err
 	}
 	for _, name := range names {
-		target, err := b.Readlink(name)
-		if err != nil {
-			continue // not a link
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(bin, target)
-		}
-		target = filepath.Clean(target)
-		if !strings.HasPrefix(target, dir+"/") {
+		target, ok := linkInto(b, bin, name, dir)
+		if !ok {
 			continue
 		}
 		if _, err := os.Stat(target); !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
@@ -175,6 +168,21 @@ func removeDeadLinks(within, bin, dir string) error {
 		}
 	}
 	return nil
+}
+
+// linkInto reads the symlink name in the opened directory b, whose path is
+// bin. ok is false when it is not one, or when its target, read lexically
+// from bin, does not lie under dir.
+func linkInto(b *os.Root, bin, name, dir string) (target string, ok bool) {
+	target, err := b.Readlink(name)
+	if err != nil {
+		return "", false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(bin, target)
+	}
+	target = filepath.Clean(target)
+	return target, strings.HasPrefix(target, dir+"/")
 }
 
 // openWithin opens the directory path through an os.Root at within, which
