@@ -675,6 +675,23 @@ supervisor_program "sleep" {
 		if h.exists(path) {
 			t.Fatal("file left behind")
 		}
+
+		// So does removing it once supervisor is gone.
+		h.supervisor()
+		h.apply(g)
+		h.supervisorShutdown()
+		if h.family == "debian" {
+			h.sh("dpkg --remove supervisor")
+		} else {
+			h.sh("rpm -e supervisor")
+		}
+		if !h.exists(path) {
+			t.Fatal("supervisor's package took the file")
+		}
+		h.apply(h.graph(""))
+		if h.exists(path) {
+			t.Fatal("file left behind")
+		}
 	})
 }
 
@@ -940,6 +957,144 @@ supervisor_program "p" {
 		}
 		if h.exists(path2) {
 			t.Fatalf("%s written", path2)
+		}
+	})
+}
+
+// What a person added to the program's file, another program here, is not
+// tend's to delete: the removal fails and says so, and goes through once it
+// moved to a file of its own.
+func TestSupervisorProgramFileHoldsAnother(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		conf, path := supervisorFiles(h, "tend-main")
+		_, helper := supervisorFiles(h, "tend-helper")
+		ctl := "supervisorctl -c " + conf + " "
+		h.apply(h.graph(`
+supervisor_program "main" {
+  name    = "tend-main"
+  command = "sleep infinity"
+}`))
+		h.fixture("printf '[program:tend-helper]\\ncommand=sleep 1000\\n' >> "+path+" && "+ctl+"update tend-helper",
+			"rm -f "+helper+"; "+ctl+"update tend-helper || true")
+		pids := append(h.runningPids("tend-main"), h.runningPids("tend-helper")...)
+		file := h.sh("cat " + path)
+
+		err := supervisorApplyErr(h, h.graph(""))
+		if want := path + " also defines [program:tend-helper]: move it to a file of its own first"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got %v, want %q", err, want)
+		}
+		if got := h.sh("cat " + path); got != file {
+			t.Fatalf("file: %q, was %q", got, file)
+		}
+		if got := append(h.runningPids("tend-main"), h.runningPids("tend-helper")...); !slices.Equal(got, pids) {
+			t.Fatalf("pids: %q, were %q", got, pids)
+		}
+
+		h.sh("sed -n '/tend-helper/,$p' " + path + " > " + helper + " && sed -i '/tend-helper/,$d' " + path)
+		h.apply(h.graph(""))
+		if h.exists(path) || h.programStates("tend-main") != nil {
+			t.Fatal("the program is left behind")
+		}
+		if got := h.runningPids("tend-helper"); !slices.Equal(got, pids[1:]) {
+			t.Fatalf("tend-helper: %q, was %q", got, pids[1:])
+		}
+	})
+}
+
+// A renamed program that was adopted needs a decision about the old one,
+// which lifecycle makes: forgotten, it keeps running beside the new one;
+// deleted, it goes. One deleted by hand and made again is tend's, and needs
+// none.
+func TestSupervisorProgramAdoptedReplaced(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		conf, a := supervisorFiles(h, "tend-ren-a")
+		_, b := supervisorFiles(h, "tend-ren-b")
+		_, c := supervisorFiles(h, "tend-ren-c")
+		ctl := "supervisorctl -c " + conf + " "
+		h.fixture("printf '[program:tend-ren-a]\\ncommand=sleep 1000\\n' > "+a+" && printf '[program:tend-ren-b]\\ncommand=sleep 1000\\n' > "+b+" && "+ctl+"update",
+			"rm -f "+a+" "+b+" "+c+"; "+ctl+"update || true")
+		cfg := func(name, onRemove string) *graph.Graph {
+			src := `
+supervisor_program "x" {
+  name    = "` + name + `"
+  command = "sleep infinity"
+`
+			if onRemove != "" {
+				src += `  lifecycle {
+    on_remove = "` + onRemove + `"
+  }
+`
+			}
+			return h.graph(src + "}")
+		}
+		if got := summary(h.apply(cfg("tend-ren-a", ""))); got != "supervisor_program.x:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.undecided(cfg("tend-ren-b", ""), "supervisor_program.x")
+		if got := summary(h.apply(cfg("tend-ren-b", "forget"))); got != "supervisor_program.x:replace(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.runningPids("tend-ren-a")
+		h.runningPids("tend-ren-b")
+		if !h.exists(a) {
+			t.Fatal("the forgotten program's file is gone")
+		}
+		if got := summary(h.apply(cfg("tend-ren-c", "delete"))); got != "supervisor_program.x:replace" {
+			t.Fatalf("got %s", got)
+		}
+		h.runningPids("tend-ren-c")
+		if h.exists(b) || h.programStates("tend-ren-b") != nil {
+			t.Fatal("the replaced program is left behind")
+		}
+
+		if got := summary(h.apply(cfg("tend-ren-a", "delete"))); got != "supervisor_program.x:replace(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.sh("rm " + a + " && " + ctl + "update tend-ren-a")
+		if got := summary(h.apply(cfg("tend-ren-a", ""))); got != "supervisor_program.x:create" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists(a) || h.programStates("tend-ren-a") != nil {
+			t.Fatal("the program is left behind")
+		}
+	})
+}
+
+// A program a person listed in a [group:x] is not deleted: supervisord
+// would keep it running in the group, and reject its configuration at its
+// next start.
+func TestSupervisorProgramInAGroup(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		conf, path := supervisorFiles(h, "tend-main")
+		_, group := supervisorFiles(h, "tend-grouped")
+		ctl := "supervisorctl -c " + conf + " "
+		h.apply(h.graph(`
+supervisor_program "main" {
+  name    = "tend-main"
+  command = "sleep infinity"
+}`))
+		h.fixture("printf '[group:tend-grouped]\\nprograms=tend-main\\n' > "+group+" && "+ctl+"update",
+			"rm -f "+group+"; "+ctl+"update || true")
+
+		err := supervisorApplyErr(h, h.graph(""))
+		if want := group + " lists tend-main in the programs of [group:tend-grouped]: remove it there first"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got %v, want %q", err, want)
+		}
+		if !h.exists(path) {
+			t.Fatal("file deleted")
+		}
+		if out := h.supervisorctl("reread"); strings.Contains(out, "ERROR") {
+			t.Fatalf("reread: %q", out)
+		}
+
+		h.sh("rm " + group + " && " + ctl + "update")
+		h.apply(h.graph(""))
+		if h.exists(path) || h.programStates("tend-main") != nil {
+			t.Fatal("the program is left behind")
 		}
 	})
 }

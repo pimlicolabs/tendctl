@@ -236,7 +236,7 @@ type supervisorProgramImpl struct{}
 
 // SupervisorProgram manages a program Supervisor runs.
 var SupervisorProgram = resource.Define[SupervisorProgramSpec, supervisorObserved, struct{}]("supervisor_program",
-	"A program run by Supervisor: its [program:<name>] file, /etc/supervisor/conf.d/<name>.conf on the Debian family or /etc/supervisord.d/<name>.ini on the RHEL family, loaded with supervisorctl update, and whether it runs. supervisor must be installed and supervisord running first: a systemd_service in depends_on. A file supervisord rejects is never left in place. Removing it stops and unloads the program and deletes its file.",
+	"A program run by Supervisor: its [program:<name>] file, /etc/supervisor/conf.d/<name>.conf on the Debian family or /etc/supervisord.d/<name>.ini on the RHEL family, loaded with supervisorctl update, and whether it runs. supervisor must be installed and supervisord running first: a systemd_service in depends_on. A file supervisord rejects is never left in place. Removing it stops and unloads the program and deletes its file, and fails while the file defines another program or a [group:x] lists this one.",
 	false, supervisorProgramImpl{})
 
 func (supervisorProgramImpl) ID(s *SupervisorProgramSpec) string { return s.Name }
@@ -459,13 +459,20 @@ func startedInRun(c *resource.Ctx, name, proc string) bool {
 	return errors.Is(c.Once(startedKey(name, proc), func() error { return nil }), errStartedInRun)
 }
 
-// Delete deletes the file, and tells supervisord only when it answers: with
+// Delete deletes the file, unless that would take another program with it
+// or keep supervisord from starting (alone, ungrouped), and tells supervisord only when it answers: with
 // supervisord stopped or supervisor removed, its next start does not load
 // the program. It unloads it with stop and remove, not update, which another
 // file supervisord rejects would fail.
 func (supervisorProgramImpl) Delete(c *resource.Ctx, s *SupervisorProgramSpec, _ struct{}) error {
 	l, err := supervisorPaths()
 	if err != nil {
+		return err
+	}
+	if err := l.alone(s.Name); err != nil {
+		return err
+	}
+	if err := l.ungrouped(s.Name); err != nil {
 		return err
 	}
 	if err := removeFile(l.program(s.Name)); err != nil {
@@ -796,42 +803,97 @@ func (l supervisorLayout) guard(name string) error {
 	if err := checkParent(path); err != nil {
 		return err
 	}
-	others := []string{l.Conf}
+	others, err := l.sections(conf, patterns, path)
+	if err != nil {
+		return err
+	}
+	for _, sec := range others {
+		if n, ok := definedName(sec.Name); ok && n == name {
+			return fmt.Errorf("%s also defines [%s]; supervisor would merge them: remove it there", sec.File, sec.Name)
+		}
+	}
+	return l.alone(name)
+}
+
+// alone checks that the program's file holds no section but the program's,
+// which writing or deleting the file would drop.
+func (l supervisorLayout) alone(name string) error {
+	path := l.program(name)
+	content, err := readProgram(path)
+	if err != nil {
+		return err
+	}
+	for _, sec := range parseINI(content) {
+		if !definesProgram(sec.Name, name) {
+			return fmt.Errorf("%s also defines [%s]: move it to a file of its own first", path, sec.Name)
+		}
+	}
+	return nil
+}
+
+// ungrouped checks that no [group:x] section lists the program: without
+// its file supervisord would reject the configuration, and not start again.
+func (l supervisorLayout) ungrouped(name string) error {
+	conf, err := os.ReadFile(l.Conf)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	secs, err := l.sections(conf, includePatterns(conf, filepath.Dir(l.Conf)), l.program(name))
+	if err != nil {
+		return err
+	}
+	for _, sec := range secs {
+		if !strings.HasPrefix(sec.Name, "group:") {
+			continue
+		}
+		for p := range strings.SplitSeq(sec.Values["programs"], ",") {
+			if strings.TrimSpace(p) == name {
+				return fmt.Errorf("%s lists %s in the programs of [%s]: remove it there first", sec.File, name, sec.Name)
+			}
+		}
+	}
+	return nil
+}
+
+// fileSection is a section and the file that holds it.
+type fileSection struct {
+	File string
+	iniSection
+}
+
+// sections are the sections of the main configuration, conf, and of the
+// files its include patterns match, but the one at except.
+func (l supervisorLayout) sections(conf []byte, patterns []string, except string) ([]fileSection, error) {
+	files := []string{l.Conf}
 	for _, p := range patterns {
 		m, err := filepath.Glob(p)
 		if err != nil {
 			continue // a bad pattern matches nothing, as for supervisor
 		}
-		others = append(others, m...)
+		files = append(files, m...)
 	}
-	for _, f := range slices.Compact(others) {
-		if f == path {
+	var out []fileSection
+	for _, f := range slices.Compact(files) {
+		if f == except {
 			continue
 		}
 		content := conf
 		if f != l.Conf {
+			var err error
 			if content, err = os.ReadFile(f); errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.EISDIR) {
 				continue // gone, or a directory supervisor skips too
 			} else if err != nil {
-				return err
+				return nil, err
 			}
 		}
-		for _, sec := range iniSections(content) {
-			if n, ok := definedName(sec); ok && n == name {
-				return fmt.Errorf("%s also defines [%s]; supervisor would merge them: remove it there", f, sec)
-			}
+		for _, sec := range parseINI(content) {
+			out = append(out, fileSection{f, sec})
 		}
 	}
-	own, err := readProgram(path)
-	if err != nil {
-		return err
-	}
-	for _, sec := range iniSections(own) {
-		if !definesProgram(sec, name) {
-			return fmt.Errorf("%s also defines [%s]: move it to a file of its own first", path, sec)
-		}
-	}
-	return nil
+	return out, nil
 }
 
 // iniSection is a section of a file in supervisor's ini syntax.
@@ -894,15 +956,6 @@ func cutOption(line string) (key, value string, ok bool) {
 		return "", "", false
 	}
 	return strings.TrimSpace(line[:i]), strings.TrimSpace(line[i+1:]), true
-}
-
-// iniSections lists the names of the sections in content.
-func iniSections(content []byte) []string {
-	var names []string
-	for _, s := range parseINI(content) {
-		names = append(names, s.Name)
-	}
-	return names
 }
 
 // includePatterns are the patterns of the [include] files setting of a

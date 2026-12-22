@@ -1035,6 +1035,123 @@ func TestFlatpakPackageChangesUser(t *testing.T) {
 	})
 }
 
+// An adopted ref that is replaced needs a decision, which lifecycle makes:
+// forgotten, the old one stays beside the new; deleted, it goes, though the
+// remote it came from is gone. One uninstalled by hand and installed again
+// is tend's, and its removal needs no decision.
+func TestFlatpakPackageAdoptedReplaced(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		fpSetup(h)
+		h.fixture("flatpak --system remote-add --gpg-import="+fpDir+"/key.asc tend-a "+fpURL+" && flatpak --system install --noninteractive tend-a org.tend.Hello//stable org.tend.Hello//beta >/dev/null 2>&1",
+			"flatpak --system uninstall --noninteractive app/org.tend.Hello/x86_64/beta >/dev/null 2>&1; "+fpCleanup+"; flatpak --system remote-delete --force tend-a 2>/dev/null || true")
+		key := fpFile(t, "key.asc")
+		cfg := func(name, branch, onRemove string) *graph.Graph {
+			extra := []string{`branch = "` + branch + `"`}
+			if onRemove != "" {
+				extra = append(extra, "lifecycle {\n    on_remove = \""+onRemove+"\"\n  }")
+			}
+			return h.graph(fpRemote(fpURL)+fpPackage("x", name, extra...), "key.asc", key)
+		}
+		refs := func(want ...string) {
+			t.Helper()
+			if got := fpRefs(h, ""); got != strings.Join(want, "\n") {
+				t.Fatalf("refs: %q, want %q", got, want)
+			}
+		}
+		if got := summary(h.apply(cfg("org.tend.Hello", "stable", ""))); got != "flatpak_remote.tend:create flatpak_package.x:create(adopt)" {
+			t.Fatalf("plan: %s", got)
+		}
+		h.undecided(cfg("org.tend.Hello", "beta", ""), "flatpak_package.x")
+		if got := summary(h.apply(cfg("org.tend.Hello", "beta", "forget"))); got != "flatpak_package.x:replace(adopt)" {
+			t.Fatalf("plan: %s", got)
+		}
+		refs("org.tend.Hello/x86_64/beta tend-test", "org.tend.Hello/x86_64/stable tend-test", "org.tend.Platform/x86_64/1 tend-test")
+
+		// The remote beta came from is gone: it is uninstalled all the same.
+		h.sh("flatpak --system install --noninteractive --reinstall tend-a app/org.tend.Hello/x86_64/beta >/dev/null 2>&1 && flatpak --system remote-delete --force tend-a")
+		if got := summary(h.apply(cfg("org.tend.Other", "stable", "delete"))); got != "flatpak_package.x:replace" {
+			t.Fatalf("plan: %s", got)
+		}
+		refs("org.tend.Hello/x86_64/stable tend-test", "org.tend.Other/x86_64/stable tend-test", "org.tend.Platform/x86_64/1 tend-test")
+
+		if got := summary(h.apply(cfg("org.tend.Hello", "stable", "delete"))); got != "flatpak_package.x:replace(adopt)" {
+			t.Fatalf("plan: %s", got)
+		}
+		refs("org.tend.Hello/x86_64/stable tend-test", "org.tend.Platform/x86_64/1 tend-test")
+		h.sh("flatpak --system uninstall --noninteractive app/org.tend.Hello/x86_64/stable >/dev/null 2>&1")
+		if got := summary(h.apply(cfg("org.tend.Hello", "stable", ""))); got != "flatpak_package.x:create" {
+			t.Fatalf("plan: %s", got)
+		}
+		h.apply(h.graph(""))
+		refs("")
+		if got := fpRemotes(h, ""); strings.Contains(got, "tend-") {
+			t.Fatalf("remotes: %q", got)
+		}
+	})
+}
+
+// A renamed remote that was adopted needs a decision, which lifecycle
+// makes. Forgotten, it stays, without the package that moved off it;
+// deleted, it goes once the package moved.
+func TestFlatpakRemoteAdoptedReplaced(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		fpSetup(h)
+		h.fixture("for r in tend-a tend-b; do flatpak --system remote-add --gpg-import="+fpDir+"/key.asc $r "+fpURL+" || exit 1; done",
+			fpCleanup+"; for r in tend-a tend-b tend-c; do flatpak --system remote-delete --force $r 2>/dev/null; done; true")
+		key := fpFile(t, "key.asc")
+		cfg := func(name, lifecycle string) *graph.Graph {
+			return h.graph(`
+flatpak_remote "tend" {
+  name = "`+name+`"
+  url  = "`+fpURL+`"
+  key  = file("key.asc")
+  `+lifecycle+`
+}`+fpPackage("hello", "org.tend.Hello"), "key.asc", key)
+		}
+		remotes := func(want ...string) {
+			t.Helper()
+			var got []string
+			for line := range strings.Lines(fpRemotes(h, "")) {
+				got = append(got, strings.Fields(line)[0])
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Fatalf("remotes: %q, want %q", got, want)
+			}
+		}
+		if got := summary(h.apply(cfg("tend-a", ""))); got != "flatpak_remote.tend:create(adopt) flatpak_package.hello:create" {
+			t.Fatalf("plan: %s", got)
+		}
+		h.undecided(cfg("tend-b", ""), "flatpak_remote.tend")
+		if got := summary(h.apply(cfg("tend-b", "lifecycle {\n on_remove = \"forget\"\n }"))); got != "flatpak_remote.tend:replace(adopt) flatpak_package.hello:update" {
+			t.Fatalf("plan: %s", got)
+		}
+		remotes("tend-a", "tend-b")
+
+		if got := summary(h.apply(cfg("tend-c", "lifecycle {\n on_remove = \"delete\"\n }"))); got != "flatpak_remote.tend:replace flatpak_package.hello:update" {
+			t.Fatalf("plan: %s", got)
+		}
+		remotes("tend-a", "tend-c")
+		h.apply(h.graph(""))
+		remotes("tend-a")
+	})
+}
+
+// With its user deleted by hand, what was in their installation is out of
+// tend's reach: the removal goes through.
+func TestFlatpakUserGone(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		fpSetup(h)
+		h.fixture("useradd --create-home --shell /bin/bash tend-fp-grace", "if getent passwd tend-fp-grace; then userdel --remove tend-fp-grace; fi")
+		h.apply(h.graph(fpRemote(fpURL, `user = "tend-fp-grace"`)+fpPackage("hello", "org.tend.Hello", `user = "tend-fp-grace"`), "key.asc", fpFile(t, "key.asc")))
+		h.sh(fpEndSessions("tend-fp-grace"))
+		h.sh("userdel -r tend-fp-grace")
+		if got := summary(h.apply(h.graph(""))); got != "flatpak_package.hello:delete flatpak_remote.tend:delete" {
+			t.Fatalf("plan: %s", got)
+		}
+	})
+}
+
 func TestFlatpakPackageInTheSameApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		if h.shared || h.root("command -v flatpak").Run() == nil {

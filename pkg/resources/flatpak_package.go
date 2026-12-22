@@ -144,26 +144,14 @@ func (flatpakPackageImpl) Desired(c *resource.Ctx, s *FlatpakPackageSpec) (flatp
 // installation: flatpak takes an unknown remote for one more ref and
 // searches every remote, so it could install from another.
 func (in *installation) checkRemote(c *resource.Ctx, remote string) error {
-	ok, err := in.hasRemote(c, remote)
-	if err != nil || ok {
-		return err
-	}
-	return fmt.Errorf("%s: add it with flatpak_remote", in.noRemote(remote))
-}
-
-// hasRemote reports whether remote is an enabled remote of the
-// installation.
-func (in *installation) hasRemote(c *resource.Ctx, remote string) (bool, error) {
 	out, err := in.mustRun(c, "remote-list", "--columns=name:f")
 	if err != nil {
-		return false, err
+		return err
 	}
-	return slices.Contains(enabledRemotes(out), remote), nil
-}
-
-// noRemote says that remote is not in the installation.
-func (in *installation) noRemote(remote string) string {
-	return fmt.Sprintf("remote %q is not in %s flatpak installation", remote, in.whose())
+	if !slices.Contains(enabledRemotes(out), remote) {
+		return fmt.Errorf("remote %q is not in %s flatpak installation: add it with flatpak_remote", remote, in.whose())
+	}
+	return nil
 }
 
 // pins lists the installation's pinned patterns.

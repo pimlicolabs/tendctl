@@ -486,4 +486,21 @@ func TestSupervisorProgramGuard(t *testing.T) {
 	if err := l.guard("web"); err == nil || !strings.Contains(err.Error(), "also defines [program:other]") {
 		t.Errorf("linked file: %v", err)
 	}
+
+	// Listed in a group: a [group:x] of another program, of one whose name
+	// begins with the program's, and one in a comment pass.
+	for _, c := range []struct{ content, err string }{
+		{"[group:g]\nprograms=a, web2\n;programs=web\n[program:a]\nprograms=web\n", ""},
+		{"[group:g]\nprograms=a, web\n", "{file} lists web in the programs of [group:g]: remove it there first"},
+		{"[group:g]\nprograms=a,\n  web\n", "{file} lists web in the programs of [group:g]"},
+	} {
+		l := setup(t, relative, map[string]string{"g.conf": c.content})
+		err := l.ungrouped("web")
+		if want := strings.ReplaceAll(c.err, "{file}", l.program("g")); want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%q: got %v, want %q", c.content, err, want)
+		}
+	}
+	if err := setup(t, "", nil).ungrouped("web"); err != nil {
+		t.Errorf("without supervisor: %v", err)
+	}
 }
