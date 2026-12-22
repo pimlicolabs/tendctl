@@ -637,8 +637,10 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				} else {
 					rm.at = 0
 				}
-				if i, ok := triggering[rec.Address]; ok {
-					rm.by = min(rm.by, i)
+				for _, n := range graph.Names(rec.Address) {
+					if i, ok := triggering[n]; ok {
+						rm.by = min(rm.by, i)
+					}
 				}
 			}
 			leave[rec] = rm
@@ -718,23 +720,36 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// Triggers fire when a resource they list, now or at the last apply, is
 	// created, updated, replaced, triggered or deleted. A resource that is
 	// itself being created or replaced starts fresh and needs no trigger.
+	// byName holds the addresses that can change, by each of their
+	// graph.Names.
+	byName := map[string][]string{}
+	for _, addr := range slices.Sorted(maps.Keys(byAddr)) {
+		for _, n := range graph.Names(addr) {
+			byName[n] = append(byName[n], addr)
+		}
+	}
+	for _, addr := range slices.Sorted(maps.Keys(deleting)) {
+		for _, n := range graph.Names(addr) {
+			byName[n] = append(byName[n], addr)
+		}
+	}
 	for _, it := range items {
 		if !it.typ.Triggerable() {
 			continue
 		}
-		sources := slices.Clone(it.res.Triggers)
+		sources := it.res.Triggers
 		if it.rec != nil {
-			for _, src := range it.rec.Triggers {
-				if !slices.Contains(sources, src) {
-					sources = append(sources, src)
-				}
-			}
+			sources = slices.Concat(sources, it.rec.Triggers)
 		}
 		var by []string
-		for _, src := range sources {
-			s := byAddr[src]
-			if deleting[src] || (s != nil && s.change != nil && s.change.Action != Move && s.change.Action != Import) {
-				by = append(by, src)
+		listed := map[string]bool{}
+		for _, name := range sources {
+			for _, src := range byName[name] {
+				s := byAddr[src]
+				if !listed[src] && (deleting[src] || (s != nil && s.change != nil && s.change.Action != Move && s.change.Action != Import)) {
+					by = append(by, src)
+				}
+				listed[src] = true
 			}
 		}
 		if len(by) == 0 {
@@ -963,14 +978,16 @@ func (e *Engine) isSetting(c *resource.Ctx, rec *state.Record) bool {
 // direct or not, orders that resource first. ids maps "<type> <id>" to the
 // address that manages it.
 func checkNeeds(items []*item, ids map[string]string) error {
-	byAddr := map[string]graph.Resource{}
+	byName := map[string][]graph.Resource{}
 	for _, it := range items {
-		byAddr[it.res.Address()] = it.res
+		for _, n := range graph.Names(it.res.Address()) {
+			byName[n] = append(byName[n], it.res)
+		}
 	}
 	for _, it := range items {
 		for _, n := range it.typ.Needs(it.spec) {
 			addr, ok := ids[n.Type+" "+n.ID]
-			if ok && addr != it.res.Address() && !dependsOn(byAddr, it.res, addr) {
+			if ok && addr != it.res.Address() && !dependsOn(byName, it.res, addr) {
 				return fmt.Errorf("%s must come after %s, %s: refer to it or list it in depends_on", it.res.Address(), addr, n.What)
 			}
 		}
@@ -979,18 +996,20 @@ func checkNeeds(items []*item, ids map[string]string) error {
 }
 
 // dependsOn reports whether r comes after addr: it depends on addr or is
-// triggered by it, directly or through other resources.
-func dependsOn(byAddr map[string]graph.Resource, r graph.Resource, addr string) bool {
+// triggered by it, directly or through other resources. byName holds the
+// resources by each of their graph.Names.
+func dependsOn(byName map[string][]graph.Resource, r graph.Resource, addr string) bool {
+	names := graph.Names(addr)
 	seen := map[string]bool{}
 	var visit func(r graph.Resource) bool
 	visit = func(r graph.Resource) bool {
 		for _, d := range deps(r) {
-			if d == addr {
+			if slices.Contains(names, d) {
 				return true
 			}
 			if !seen[d] {
 				seen[d] = true
-				if dr, ok := byAddr[d]; ok && visit(dr) {
+				if slices.ContainsFunc(byName[d], visit) {
 					return true
 				}
 			}
@@ -1180,20 +1199,24 @@ func waitsForRepair(items []*item, st *state.State) func(rec *state.Record) int 
 			repaired[it.rec] = i + 1
 		}
 	}
+	byName := map[string][]*state.Record{} // by each of their graph.Names
+	for addr, rec := range st.Resources {
+		for _, n := range graph.Names(addr) {
+			byName[n] = append(byName[n], rec)
+		}
+	}
 	steps := map[string]int{}
 	var step func(rec *state.Record) int
 	step = func(rec *state.Record) int {
 		n := 0
-		for _, addr := range rec.DependsOn {
-			dep := st.Resources[addr]
-			if dep == nil {
-				continue
+		for _, d := range rec.DependsOn {
+			if _, ok := steps[d]; !ok {
+				steps[d] = 0 // a cycle ends here
+				for _, dep := range byName[d] {
+					steps[d] = max(steps[d], repaired[dep], step(dep))
+				}
 			}
-			if _, ok := steps[addr]; !ok {
-				steps[addr] = 0 // a cycle ends here
-				steps[addr] = max(repaired[dep], step(dep))
-			}
-			n = max(n, steps[addr])
+			n = max(n, steps[d])
 		}
 		return n
 	}
@@ -1254,17 +1277,19 @@ func deleteOrder(c *resource.Ctx, leave map[*state.Record]removal, last int, typ
 		before[other] = append(before[other], r)
 		after[r] = append(after[r], other)
 	}
-	byAddr := map[string][]*state.Record{}
+	byName := map[string][]*state.Record{} // by each of their graph.Names
 	atPath := map[string][]*state.Record{}
 	for _, r := range recs {
-		byAddr[r.Address] = append(byAddr[r.Address], r)
+		for _, n := range graph.Names(r.Address) {
+			byName[n] = append(byName[n], r)
+		}
 		if t, ok := types[r.Type]; ok && t.ClaimsPath {
 			atPath[r.ID] = append(atPath[r.ID], r)
 		}
 	}
 	for _, r := range recs {
 		for _, d := range r.DependsOn {
-			for _, dep := range byAddr[d] {
+			for _, dep := range byName[d] {
 				precedes(r, dep)
 			}
 		}

@@ -134,6 +134,87 @@ func TestDeleteOrderBeforeAPathChangesType(t *testing.T) {
 	}
 }
 
+// recorded rewrites the dependencies that addr's record holds.
+func (f *fixture) recorded(addr string, deps ...string) {
+	f.t.Helper()
+	st, err := f.engine.Store.Load()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	st.Resources[addr].DependsOn = deps
+	if err := f.engine.Store.Save(st); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// TestBlockDependencies: a dependency on a for_each block is kept as the
+// block's address and stands for every instance, in the order of creation
+// and of removal. The instances' own addresses, in a record or the config,
+// order the same.
+func TestBlockDependencies(t *testing.T) {
+	x, y, z := typed(t, `kv.b["x"]`, "x"), typed(t, `kv.b["y"]`, "y"), typed(t, `kv.b["z"]`, "z")
+	top := typed(t, "kv.top", "top", "kv.b")
+	for _, expanded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("instances in the record %v", expanded), func(t *testing.T) {
+			f := newFixture(t)
+			// Created before y and z, so only the dependency orders it last.
+			f.apply(typed(t, "kv.top", "top"))
+			f.checkRun([]graph.Resource{top, x, y, z}, `kv.b["x"]:create kv.b["y"]:create kv.b["z"]:create`, "create x, create y, create z")
+			st, err := f.engine.Store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(st.Resources["kv.top"].DependsOn, " "); got != "kv.b" {
+				t.Fatalf("recorded %s", got)
+			}
+			if expanded {
+				f.recorded("kv.top", `kv.b["x"]`, `kv.b["y"]`, `kv.b["z"]`)
+			}
+			// An instance leaves: nothing else changes, not even a record.
+			if p := f.plan(top, x, z); actions(p) != `kv.b["y"]:delete` || expanded != (len(p.Unrecorded) == 1) {
+				t.Fatalf("plan %s, unrecorded %v", actions(p), p.Unrecorded)
+			}
+			f.checkRun([]graph.Resource{x}, `kv.top:delete kv.b["z"]:delete kv.b["y"]:delete`, "delete top, delete z, delete y")
+		})
+	}
+
+	// A new block is made before what depends on it.
+	f := newFixture(t)
+	f.checkRun([]graph.Resource{top, x, y}, `kv.b["x"]:create kv.b["y"]:create kv.top:create`, "create x, create y, create top")
+}
+
+// TestBlockTriggers: a trigger that names a for_each block fires when an
+// instance changes, is made or leaves the config, before its resource.
+func TestBlockTriggers(t *testing.T) {
+	site := func(key, value string) graph.Resource { return res(t, fmt.Sprintf("site[%q]", key), key, value) }
+	svc := typed(t, "kv.svc", "svc")
+	svc.Triggers = []string{"kv.site"}
+	f := newFixture(t)
+	f.apply(site("a", "v"), site("b", "v"), svc)
+	unlisted := typed(t, "kv.svc", "svc")
+	for i, tc := range []struct {
+		rs         []graph.Resource
+		plan, from string
+	}{
+		{[]graph.Resource{site("a", "v2"), site("b", "v"), svc}, `kv.site["a"]:update kv.svc:trigger`, `kv.site["a"]`},
+		{[]graph.Resource{site("a", "v2"), site("b", "v"), site("c", "v"), svc}, `kv.site["c"]:create kv.svc:trigger`, `kv.site["c"]`},
+		{[]graph.Resource{site("a", "v3"), site("c", "v"), svc}, `kv.site["b"]:delete kv.site["a"]:update kv.svc:trigger`, `kv.site["a"] kv.site["b"]`},
+		// The last ones leave, with the block and the trigger on it.
+		{[]graph.Resource{unlisted}, `kv.site["c"]:delete kv.site["a"]:delete kv.svc:trigger`, `kv.site["a"] kv.site["c"]`},
+	} {
+		p := f.apply(tc.rs...)
+		if got := actions(p); got != tc.plan {
+			t.Fatalf("%d: plan %s", i, got)
+		}
+		if got := strings.Join(p.Changes[len(p.Changes)-1].TriggeredBy, " "); got != tc.from || len(f.triggers) != i+1 {
+			t.Fatalf("%d: triggered by %s, triggers %v", i, got, f.triggers)
+		}
+		if p := f.plan(tc.rs...); !p.Done() {
+			t.Fatalf("%d: not converged: %s, unrecorded %v", i, actions(p), p.Unrecorded)
+		}
+	}
+}
+
 // kvTooled is the kv type whose removal needs its tool, the host's key
 // "tool" as it was made, as uv_python needs uv.
 type kvTooled struct{ kvImpl }
@@ -194,6 +275,12 @@ func TestRemovalWaitsForItsTool(t *testing.T) {
 			[]graph.Resource{typed(t, "kv.source", "source"), typed(t, "kv.link", "link", "kv.source"), typed(t, "file.path", "/path", "kv.link"), typed(t, "pkg.a", "a", "file.path"), tool},
 			[]graph.Resource{typed(t, "kv.source", "source"), typed(t, "kv.link", "link", "kv.source"), tool},
 			"source", "kv.source:create pkg.a:delete file.path:delete", "create source, delete a, delete /path",
+		},
+		{
+			"the tool is of a block",
+			[]graph.Resource{typed(t, `kv.t["x"]`, "x"), typed(t, `kv.t["tool"]`, "tool"), typed(t, "pkg.a", "a", "kv.t")},
+			[]graph.Resource{typed(t, `kv.t["x"]`, "x"), typed(t, `kv.t["tool"]`, "tool")},
+			"tool", `kv.t["tool"]:create pkg.a:delete`, "create tool, delete a",
 		},
 		{
 			"the tool has another address",

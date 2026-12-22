@@ -603,11 +603,11 @@ file "code_only" {
 	for _, r := range g.Resources {
 		switch r.Address() {
 		case "systemd_service.caddy":
-			if strings.Join(r.Triggers, " ") != `file.site["code"] file.site["terminal"]` {
+			if strings.Join(r.Triggers, " ") != "file.site" {
 				t.Fatalf("triggers: %v", r.Triggers)
 			}
 		case "file.code_only":
-			if strings.Join(r.DependsOn, " ") != `apt_package.tools["jq"] file.site["code"] file.site["terminal"]` {
+			if strings.Join(r.DependsOn, " ") != `apt_package.tools["jq"] file.site` {
 				t.Fatalf("depends_on: %v", r.DependsOn)
 			}
 		}

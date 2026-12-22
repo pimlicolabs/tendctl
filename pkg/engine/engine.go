@@ -504,5 +504,5 @@ func takeLifecycles(st *state.State, g *graph.Graph, items []*item) []string {
 
 // deps lists everything a resource must be deleted before.
 func deps(r graph.Resource) []string {
-	return append(append([]string{}, r.DependsOn...), r.Triggers...)
+	return slices.Concat(r.DependsOn, r.Triggers)
 }

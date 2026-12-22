@@ -341,11 +341,14 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 	}
 
 	// depends_on and triggers are not evaluation dependencies, so they are
-	// resolved to instances once every block is evaluated. A disabled block
-	// or instance adds nothing: ordering after it, or being triggered by
-	// it, is a no-op, which lets a resource depend on an optional one, such
-	// as the package of each distribution family. These lists carry no
-	// values, unlike references from attributes, which stay errors.
+	// resolved once every block is evaluated. A for_each block stays its
+	// own address, which stands for its instances (graph.Names): listing
+	// them in every resource that depends on it would make the graph and
+	// the state grow with their product. A disabled block or instance adds
+	// nothing: ordering after it, or being triggered by it, is a no-op,
+	// which lets a resource depend on an optional one, such as the package
+	// of each distribution family. These lists carry no values, unlike
+	// references from attributes, which stay errors.
 	instances, disabled := map[string]bool{}, map[string]bool{}
 	for _, b := range blocks {
 		for _, r := range b.instances {
@@ -368,8 +371,8 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 				out = append(out, addr)
 				continue
 			}
-			for _, r := range byAddr[addr].instances {
-				out = append(out, r.Address())
+			if len(byAddr[addr].instances) > 0 {
+				out = append(out, addr)
 			}
 		}
 		slices.Sort(out)

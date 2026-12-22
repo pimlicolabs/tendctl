@@ -5,6 +5,7 @@ package graph
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -49,8 +50,7 @@ type Removed struct {
 // OnRemove returns the on_remove the graph has for a resource that left it,
 // or "": an entry for the address itself goes before one for its block.
 func (g *Graph) OnRemove(addr string) string {
-	block, _, _ := strings.Cut(addr, "[")
-	for _, from := range []string{addr, block} {
+	for _, from := range Names(addr) {
 		for _, r := range g.Removed {
 			if r.From == from {
 				return r.OnRemove
@@ -60,13 +60,24 @@ func (g *Graph) OnRemove(addr string) string {
 	return ""
 }
 
+// Names returns the addresses that stand for the resource at addr in
+// DependsOn, Triggers and Removed: its own and, for an instance of a
+// for_each block, such as file.app["x"], the block's, file.app.
+func Names(addr string) []string {
+	if block, _, instance := strings.Cut(addr, "["); instance {
+		return []string{addr, block}
+	}
+	return []string{addr}
+}
+
 // Resource is one managed thing. Its address is "<type>.<name>".
 type Resource struct {
 	Type string          `json:"type"`
 	Name string          `json:"name"`
 	Spec json.RawMessage `json:"spec"`
 	// DependsOn lists addresses that must be applied before this resource,
-	// including those referenced in its spec.
+	// including those referenced in its spec. That of a for_each block
+	// stands for all its instances, here and in Triggers.
 	DependsOn []string `json:"depends_on,omitempty"`
 	// Triggers lists addresses whose change during an apply fires this
 	// resource's trigger action (for example, restarting a service).
@@ -122,7 +133,7 @@ func (g *Graph) Add(typ, name string, spec any) error {
 // Validate checks addresses are unique and every reference and import
 // points at a resource in the graph.
 func (g *Graph) Validate() error {
-	seen := make(map[string]bool, len(g.Resources))
+	seen, named := make(map[string]bool, len(g.Resources)), map[string]bool{}
 	for _, r := range g.Resources {
 		if r.Type == "" || r.Name == "" {
 			return fmt.Errorf("resource %q: type and name are required", r.Address())
@@ -131,6 +142,9 @@ func (g *Graph) Validate() error {
 			return fmt.Errorf("duplicate resource %s", r.Address())
 		}
 		seen[r.Address()] = true
+		for _, n := range Names(r.Address()) {
+			named[n] = true
+		}
 		if on := r.Lifecycle.OnRemove; on != "" && !ValidOnRemove(on) {
 			return fmt.Errorf("%s: %s", r.Address(), OnRemoveHelp)
 		}
@@ -146,8 +160,8 @@ func (g *Graph) Validate() error {
 		}
 	}
 	for _, r := range g.Resources {
-		for _, d := range append(append([]string{}, r.DependsOn...), r.Triggers...) {
-			if !seen[d] {
+		for _, d := range slices.Concat(r.DependsOn, r.Triggers) {
+			if !named[d] {
 				return fmt.Errorf("%s: refers to unknown resource %s", r.Address(), d)
 			}
 		}
@@ -160,8 +174,13 @@ func (g *Graph) Validate() error {
 // after everything it depends on or is triggered by.
 func (g *Graph) Order() ([]Resource, error) {
 	byAddr := make(map[string]Resource, len(g.Resources))
+	instances := map[string][]string{} // by their block's address
 	for _, r := range g.Resources {
-		byAddr[r.Address()] = r
+		addr := r.Address()
+		byAddr[addr] = r
+		for _, block := range Names(addr)[1:] {
+			instances[block] = append(instances[block], addr)
+		}
 	}
 	const (
 		unvisited = iota
@@ -179,17 +198,22 @@ func (g *Graph) Order() ([]Resource, error) {
 			return fmt.Errorf("dependency cycle: %v", append(path, addr))
 		}
 		mark[addr] = visiting
-		r := byAddr[addr]
-		for _, d := range append(append([]string{}, r.DependsOn...), r.Triggers...) {
-			if _, ok := byAddr[d]; !ok {
-				continue // reported by Validate
-			}
+		// A block comes after its instances. An address that is neither a
+		// resource nor a block is reported by Validate.
+		r, ok := byAddr[addr]
+		before := instances[addr]
+		if ok {
+			before = slices.Concat(r.DependsOn, r.Triggers)
+		}
+		for _, d := range before {
 			if err := visit(d, append(path, addr)); err != nil {
 				return err
 			}
 		}
 		mark[addr] = done
-		out = append(out, r)
+		if ok {
+			out = append(out, r)
+		}
 		return nil
 	}
 	// Visit in input order so the result is deterministic.
