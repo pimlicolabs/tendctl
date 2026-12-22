@@ -640,14 +640,43 @@ func TestSysctlReadLive(t *testing.T) {
 func TestSysctlSetLive(t *testing.T) {
 	_, proc := sysctlAt(t)
 	sysctlFiles(t, proc, map[string]string{"vm/swappiness": "60\n"})
-	if err := setLive(sysctlSpec(t, "vm.swappiness", "17")); err != nil {
+	if err := setLive(&resource.Ctx{}, sysctlSpec(t, "vm.swappiness", "17")); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(proc, "vm/swappiness")); string(b) != "17\n" {
 		t.Fatalf("%q", b)
 	}
-	if err := setLive(sysctlSpec(t, "vm.dirty_ratio", "17")); err == nil || !strings.HasPrefix(err.Error(), "no key vm.dirty_ratio ("+proc+"/vm/dirty_ratio does not exist): check its name, or load the module that provides it first, with a kernel_module in depends_on") {
+	if err := setLive(&resource.Ctx{}, sysctlSpec(t, "vm.dirty_ratio", "17")); err == nil || !strings.HasPrefix(err.Error(), "no key vm.dirty_ratio ("+proc+"/vm/dirty_ratio does not exist): check its name, or load the module that provides it first, with a kernel_module in depends_on") {
 		t.Fatalf("error %v", err)
+	}
+}
+
+// One variable under two keys, for which a hard link stands in: the write
+// of one is not undone for the other, whatever the config gives that one.
+func TestSysctlSetLiveSameVariable(t *testing.T) {
+	for _, other := range []string{"1", "0"} {
+		_, proc := sysctlAt(t)
+		sysctlFiles(t, proc, map[string]string{"net/ipv4/ip_forward": "0\n", "net/ipv4/conf/all/": "", "vm/swappiness": "60\n"})
+		if err := os.Link(filepath.Join(proc, "net/ipv4/ip_forward"), filepath.Join(proc, "net/ipv4/conf/all/forwarding")); err != nil {
+			t.Fatal(err)
+		}
+		s := sysctlSpec(t, "net.ipv4.ip_forward", "1")
+		c := &resource.Ctx{Declared: map[string]any{
+			"sysctl net.ipv4.ip_forward":          s,
+			"sysctl net.ipv4.conf.all.forwarding": sysctlSpec(t, "net.ipv4.conf.all.forwarding", other),
+			"sysctl vm.swappiness":                sysctlSpec(t, "vm.swappiness", "17"),
+			"sysctl vm.missing":                   sysctlSpec(t, "vm.missing", "17"),
+			"kernel_module dummy":                 &KernelModuleSpec{Name: "dummy"},
+		}}
+		if err := setLive(c, s); err != nil {
+			t.Fatal(err)
+		}
+		if v, _, _ := readLive(s); v != "1" {
+			t.Errorf("the other key at %s: ip_forward %s", other, v)
+		}
+		if b, _ := os.ReadFile(filepath.Join(proc, "vm/swappiness")); string(b) != "60\n" {
+			t.Errorf("vm.swappiness %q", b)
+		}
 	}
 }
 
@@ -673,7 +702,7 @@ func TestSysctlSetLiveOtherBase(t *testing.T) {
 	} {
 		s := sysctlSpec(t, "vm.x", tc.value)
 		sysctlFiles(t, proc, map[string]string{"vm/x": tc.before + "\n"})
-		err := setLive(s)
+		err := setLive(&resource.Ctx{}, s)
 		want, live := "", tc.value
 		if tc.refused {
 			want, live = `the kernel reads "`+tc.value+`" for vm.x as octal or hexadecimal: give the value as /proc/sys prints it, in decimal`, tc.before
@@ -698,7 +727,7 @@ func TestSysctlSetLiveMisread(t *testing.T) {
 		// Not normalized: that writes the key in the kernel's form.
 		s := &SysctlSpec{Key: tc.key, Value: tc.value}
 		sysctlFiles(t, "/", map[string]string{s.procPath(): tc.before + "\n"})
-		err := setLive(s)
+		err := setLive(&resource.Ctx{}, s)
 		if err == nil || !strings.HasPrefix(err.Error(), "the kernel set "+tc.key+" to ") {
 			t.Fatalf("%s: error %v", tc.key, err)
 		}

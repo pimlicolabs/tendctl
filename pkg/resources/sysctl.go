@@ -196,7 +196,7 @@ type sysctlImpl struct{}
 
 // Sysctl manages a kernel parameter.
 var Sysctl = resource.Define[SysctlSpec, sysctlObserved, struct{}]("sysctl",
-	"A kernel parameter: its live value in /proc/sys, and a drop-in, /etc/sysctl.d/tend-<key>.conf, that sets it at boot, over the files that sort before it. An apply fails when a file applied after the drop-in sets the key to another value: one sorting after it, ufw's sysctl file while ufw is enabled, or, where tuned is installed, /etc/sysctl.conf, which tuned applies last at each start. A key that a module provides, such as net.bridge.bridge-nf-call-iptables, needs the module loaded first: a kernel_module in depends_on. Removing it deletes the drop-in; the live value stays until something sets it, such as the next boot.",
+	"A kernel parameter: its live value in /proc/sys, and a drop-in, /etc/sysctl.d/tend-<key>.conf, that sets it at boot, over the files that sort before it. An apply fails when a file applied after the drop-in sets the key to another value: one sorting after it, ufw's sysctl file while ufw is enabled, or, where tuned is installed, /etc/sysctl.conf, which tuned applies last at each start. A key that a module provides, such as net.bridge.bridge-nf-call-iptables, needs the module loaded first: a kernel_module in depends_on. When setting the value makes the kernel change the key of another sysctl in the config, as net.ipv4.ip_forward does net.ipv4.conf.all.accept_redirects, that one is put back in the same apply. Removing it deletes the drop-in; the live value stays until something sets it, such as the next boot.",
 	false, sysctlImpl{})
 
 func (sysctlImpl) ID(s *SysctlSpec) string { return s.Key }
@@ -299,7 +299,7 @@ func otherBase(before, value string) bool {
 // before it is written, as the write could not always be undone: the kernel
 // takes no 0 for vm.dirty_bytes, which sets vm.dirty_ratio to 0. After
 // another, such as one field of two, the value before is put back.
-func setLive(s *SysctlSpec) error {
+func setLive(c *resource.Ctx, s *SysctlSpec) error {
 	before, ok, err := readLive(s)
 	if err != nil {
 		return err
@@ -310,10 +310,8 @@ func setLive(s *SysctlSpec) error {
 	if otherBase(before, s.Value) {
 		return fmt.Errorf("the kernel reads %q for %s as octal or hexadecimal: give the value as /proc/sys prints it, in decimal", s.Value, s.Key)
 	}
-	if err := writeLive(s, s.Value); err != nil {
-		return err
-	}
-	got, _, err := readLive(s)
+	others := otherSysctls(c, s)
+	got, err := writeAlone(s, s.Value, others)
 	if err != nil || got == s.Value {
 		return err
 	}
@@ -322,10 +320,67 @@ func setLive(s *SysctlSpec) error {
 		// Written back, zeros would be a key anyone knows.
 		return err
 	}
-	if rerr := writeLive(s, before); rerr != nil {
+	if _, rerr := writeAlone(s, before, others); rerr != nil {
 		return fmt.Errorf("%w; and put back %q: %w", err, s.shown(before), rerr)
 	}
 	return err
+}
+
+// otherSysctl is a sysctl of the config and its key's live value.
+type otherSysctl struct {
+	spec  *SysctlSpec
+	value string
+}
+
+// otherSysctls returns the config's sysctls but s that have a live value.
+// One whose key cannot be read is its own resource's to report.
+func otherSysctls(c *resource.Ctx, s *SysctlSpec) []otherSysctl {
+	var others []otherSysctl
+	for _, id := range slices.Sorted(maps.Keys(c.Declared)) {
+		o, ok := c.Declared[id].(*SysctlSpec)
+		if !ok || o.Key == s.Key {
+			continue
+		}
+		if v, _, err := readLive(o); err == nil && v != "" {
+			others = append(others, otherSysctl{o, v})
+		}
+	}
+	return others
+}
+
+// writeAlone writes value to the key, puts back the others the kernel
+// changed along with it, and returns the key's value then. Writing
+// net.ipv4.ip_forward, for one, sets net.ipv4.conf.all.accept_redirects to
+// its opposite, and a sysctl whose turn has passed, or that has nothing to
+// change, would not set it again.
+func writeAlone(s *SysctlSpec, value string, others []otherSysctl) (got string, err error) {
+	if err := writeLive(s, value); err != nil {
+		return "", err
+	}
+	if got, _, err = readLive(s); err != nil {
+		return "", err
+	}
+	for _, o := range others {
+		now, ok, err := readLive(o.spec)
+		// One the write gave the value the config has for it is as it
+		// should be, such as the same variable under its other key.
+		if err != nil || !ok || now == o.value || now == o.spec.Value {
+			continue
+		}
+		if err := writeLive(o.spec, o.value); err != nil {
+			return "", fmt.Errorf("put back %s, which %s changed: %w", o.spec.Key, s.Key, err)
+		}
+		// Of two keys that cannot both have their value, such as
+		// vm.dirty_bytes and vm.dirty_ratio, this one's turn it is.
+		if again, _, err := readLive(s); err != nil {
+			return "", err
+		} else if again != got {
+			if err := writeLive(s, value); err != nil {
+				return "", err
+			}
+		}
+	}
+	return got, nil
 }
 
 func (sysctlImpl) Read(c *resource.Ctx, s *SysctlSpec) (sysctlObserved, bool, error) {
@@ -401,7 +456,7 @@ func (i sysctlImpl) Update(c *resource.Ctx, s *SysctlSpec, cur sysctlObserved, _
 		return err
 	}
 	if cur.Value != want.Value {
-		if err := setLive(s); err != nil {
+		if err := setLive(c, s); err != nil {
 			return err
 		}
 	}

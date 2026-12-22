@@ -461,6 +461,80 @@ sysctl "x" {
 	})
 }
 
+// Writing ip_forward sets conf.all.accept_redirects to its opposite: a
+// sysctl the config has for it keeps its value, whichever comes first, also
+// when it has nothing to change.
+func TestSysctlKeepsOtherKeys(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const forward, redirects = "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects"
+		keepLive(h, forward, redirects)
+		sysctl := func(name, key, value string) string {
+			return fmt.Sprintf("\nsysctl %q {\n  key   = %q\n  value = %q\n}\n", name, key, value)
+		}
+		forwarding := func(value string) string { return sysctl("forwarding", "net.ipv4.ip_forward", value) }
+		noRedirects := sysctl("no_redirects", "net.ipv4.conf.all.accept_redirects", "0")
+		for _, tc := range []struct {
+			name string
+			cfg  func(value string) string
+		}{
+			{"no_redirects first", func(v string) string { return noRedirects + forwarding(v) }},
+			{"forwarding first", func(v string) string { return forwarding(v) + noRedirects }},
+		} {
+			// A host that forwards.
+			h.sh("echo 0 > /proc/sys/" + forward + " && echo 1 > /proc/sys/" + forward)
+			wantLive(h, redirects, "0")
+			for _, value := range []string{"0", "1", "0"} {
+				g := h.graph(tc.cfg(value))
+				if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err != nil {
+					t.Fatalf("%s: %v", tc.name, err)
+				}
+				if f, r := live(h, forward), live(h, redirects); f != value || r != "0" {
+					t.Errorf("%s: with forwarding %s, ip_forward is %s and accept_redirects %s", tc.name, value, f, r)
+				}
+				if p := h.plan(g); !p.Empty() || p.HasDrift() {
+					t.Errorf("%s: with forwarding %s, then %s, drift %+v", tc.name, value, summary(p), p.Drift)
+				}
+			}
+			h.apply(h.graph(""))
+		}
+	})
+}
+
+// Two keys that are one variable, and two of which the kernel keeps one:
+// the write of one is not undone for the other.
+func TestSysctlTiedKeys(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if got := live(h, "vm/dirty_bytes"); got != "0" {
+			t.Skipf("vm.dirty_bytes is %s", got)
+		}
+		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects", "vm/dirty_ratio")
+		h.sh("echo 0 > /proc/sys/net/ipv4/ip_forward")
+		h.apply(h.graph(`
+sysctl "forward" {
+  key   = "net.ipv4.ip_forward"
+  value = "1"
+}
+
+sysctl "all" {
+  key   = "net.ipv4.conf.all.forwarding"
+  value = "1"
+}
+
+sysctl "bytes" {
+  key   = "vm.dirty_bytes"
+  value = "268435456"
+}
+
+sysctl "ratio" {
+  key   = "vm.dirty_ratio"
+  value = "0"
+}`))
+		wantLive(h, "net/ipv4/ip_forward", "1")
+		wantLive(h, "vm/dirty_bytes", "268435456")
+		wantLive(h, "vm/dirty_ratio", "0")
+	})
+}
+
 // A drop-in sorting after tend's that sets the key to another value would
 // win at boot: the apply fails, naming it, whatever form of the key it has
 // that systemd-sysctl reads as this one.
