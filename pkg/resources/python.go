@@ -55,6 +55,36 @@ func checkPyVersion(v string) error {
 	return err
 }
 
+// pyVersionCut cuts a version in normal form into what == compares: the
+// epoch ("1!"), the release, the pre-, post- and dev-release suffix, and
+// the local label.
+var pyVersionCut = regexp.MustCompile(`^([0-9]+!)?([0-9]+(?:\.[0-9]+)*)([^+]*)(?:\+(.*))?$`)
+
+// pyVersionMatches reports whether have, a version as pip or uv lists it,
+// is want, one in normal form, as PEP 440's == and the installers decide
+// it: the release compared as if padded with zeros, so "0.14" is 0.14.0,
+// and have's local label ignored when want has none, so "2.1.0" is
+// 2.1.0+cpu. An installer asked for name==want keeps such a have.
+func pyVersionMatches(want, have string) bool {
+	if want == have {
+		return true
+	}
+	if !pyVersion.MatchString(want) || !pyVersion.MatchString(have) {
+		return false
+	}
+	w, h := pyVersionCut.FindStringSubmatch(want), pyVersionCut.FindStringSubmatch(have)
+	if w[4] == "" {
+		h[4] = ""
+	}
+	release := func(r string) string {
+		for strings.HasSuffix(r, ".0") {
+			r = strings.TrimSuffix(r, ".0")
+		}
+		return r
+	}
+	return w[1] == h[1] && release(w[2]) == release(h[2]) && w[3] == h[3] && w[4] == h[4]
+}
+
 // checkExtras checks extras as names and returns them normalized
 // (PEP 685), sorted, without duplicates; nil when there are none.
 func checkExtras(extras []string) ([]string, error) {

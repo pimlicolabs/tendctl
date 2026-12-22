@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
@@ -46,15 +47,22 @@ type Message struct {
 // tools go.
 const hostPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
+// hostUmask is the umask every command the agent runs gets, as systemd
+// gives services: what a tool installs for every user (in /usr/local,
+// /opt/uv, /opt/pipx) is readable by every user.
+const hostUmask = 0o022
+
 // hostEnv sets what every command the agent runs inherits: systemd's
-// default PATH, and the C locale, so the operator's ssh session (such as
-// LANG=de_DE.UTF-8) changes neither where tools are found nor how they
-// print. LANGUAGE goes too: Python's gettext, which dnf 4, semanage, ufw
-// and firewalld's tools use, reads it before LC_ALL.
+// default PATH, the C locale and umask 022, so the operator's ssh session
+// and sudo (such as LANG=de_DE.UTF-8, or a hardened host's umask 027)
+// change neither where tools are found, nor how they print, nor who can
+// read what they make. LANGUAGE goes too: Python's gettext, which dnf 4,
+// semanage, ufw and firewalld's tools use, reads it before LC_ALL.
 func hostEnv() {
 	os.Setenv("PATH", hostPath)
 	os.Setenv("LC_ALL", "C")
 	os.Unsetenv("LANGUAGE")
+	syscall.Umask(hostUmask)
 }
 
 // Facts writes the host's facts.

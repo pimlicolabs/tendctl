@@ -94,6 +94,47 @@ func TestCheckPyVersion(t *testing.T) {
 	}
 }
 
+// TestPyVersionMatches: == as PEP 440 and the installers take it.
+func TestPyVersionMatches(t *testing.T) {
+	for _, tc := range []struct {
+		want, have string
+		match      bool
+	}{
+		{"0.0.0.2", "0.0.0.2", true},
+		{"0.0.0.2.0", "0.0.0.2", true},
+		{"0.14", "0.14.0", true},
+		{"0.14.0.0", "0.14", true},
+		{"0", "0.0", true},
+		{"1.0", "1.0.1", false},
+		{"1.1", "1.10", false},
+		{"10.0", "1.0", false},
+		{"1.20", "1.2", false},
+		{"1.0rc1", "1.0.0rc1", true},
+		{"1.0rc1", "1.0", false},
+		{"1.0", "1.0rc1", false},
+		{"1.0.post1", "1.0.0.post1", true},
+		{"1.0.post1", "1.0", false},
+		{"1.0.dev0", "1.0", false},
+		{"1!1.0", "1!1.0.0", true},
+		{"1!1.0", "1.0", false},
+		{"1.0", "1!1.0", false},
+		// A local label: ignored on have when want has none.
+		{"2.1.0", "2.1.0+cpu", true},
+		{"2.1", "2.1.0+cpu", true},
+		{"2.1.0+cpu", "2.1.0", false},
+		{"2.1.0+cpu", "2.1+cpu", true},
+		{"2.1.0+cpu", "2.1.0+cu121", false},
+		{"1.0+1", "1.0+1.0", false},
+		// have not in normal form: only the same string matches.
+		{"1.0", "1.0-1", false},
+		{"1.0", "01.0", false},
+	} {
+		if got := pyVersionMatches(tc.want, tc.have); got != tc.match {
+			t.Errorf("pyVersionMatches(%q, %q) = %v, want %v", tc.want, tc.have, got, tc.match)
+		}
+	}
+}
+
 func TestCheckExtras(t *testing.T) {
 	for _, tc := range []struct {
 		in, want []string

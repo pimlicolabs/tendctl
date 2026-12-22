@@ -75,12 +75,12 @@ directory "data" {
   `directory`, `symlink`, `download`, `archive`, `apt_repository`,
   `apt_package`, `debconf`, `dnf_package`, `dnf_repository`,
   `snap_package`, `flatpak_remote`, `flatpak_package`, `python_venv`,
-  `pip_package`, `pipx_package`, `group`, `user`, `authorized_key`,
-  `known_host`, `git_config`, `git_repo`, `git_bare_repo`, `exec`,
-  `systemd_service`, `cron_job`, `cron_env`, `supervisor_program`,
-  `hostname`, `hosts_entry`, `timezone`, `locale`, `system_locale`,
-  `sysctl`, `kernel_module`, `mount`, `swap_file`, `firewall`,
-  `firewall_port`, `selinux_boolean`, `selinux_file_context`,
+  `pip_package`, `pipx_package`, `uv_tool`, `group`, `user`,
+  `authorized_key`, `known_host`, `git_config`, `git_repo`,
+  `git_bare_repo`, `exec`, `systemd_service`, `cron_job`, `cron_env`,
+  `supervisor_program`, `hostname`, `hosts_entry`, `timezone`, `locale`,
+  `system_locale`, `sysctl`, `kernel_module`, `mount`, `swap_file`,
+  `firewall`, `firewall_port`, `selinux_boolean`, `selinux_file_context`,
   `selinux_port`.
   `tend schema` prints every type and attribute as JSON. A `user` takes the
   `group` of its name as its primary group: when the config has both, the
@@ -158,9 +158,11 @@ the password in `TEND_SUDO_PASSWORD` when one is needed). The agent locks the
 host, reads the state in `/var/lib/tend`, refreshes every resource, plans, and
 applies, saving state after every resource. Every command it runs, an
 `exec`'s included, gets systemd's default `PATH`
-(`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`) and the C
-locale (`LC_ALL=C`, without `LANGUAGE`), whatever the ssh session and sudo
-pass on, so tools print the same English messages on every host. Commands
+(`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), the C
+locale (`LC_ALL=C`, without `LANGUAGE`) and umask 022, whatever the ssh
+session and sudo pass on, so tools print the same English messages on every
+host, and what they install for every user, such as a language package's
+commands, is readable by every user under a hardened umask too. Commands
 run as a user, root included (an `exec`'s, a `git_repo`'s, the language
 packages' tools), get a clean environment: exactly `HOME`, `USER`,
 `LOGNAME`, that `PATH` and `LC_ALL=C`, plus the resource's own variables,

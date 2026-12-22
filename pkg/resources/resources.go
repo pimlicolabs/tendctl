@@ -25,6 +25,7 @@ func Registry() resource.Registry {
 		PythonVenv,
 		PipPackage,
 		PipxPackage,
+		UvTool,
 		Group,
 		User,
 		AuthorizedKey,
