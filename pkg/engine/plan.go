@@ -62,6 +62,9 @@ type Change struct {
 	// it: Delete, Forget or Undecided.
 	OldID     string `json:"old_id,omitempty"`
 	OldAction Action `json:"old_action,omitempty"`
+	// Takes lists what deleting the resource, or the one a replace deletes,
+	// takes along, such as packages installed only for it.
+	Takes []string `json:"takes,omitempty"`
 	// MovedFrom is the resource's previous address, when it was renamed in
 	// the config.
 	MovedFrom string      `json:"moved_from,omitempty"`
@@ -86,8 +89,8 @@ type Drift struct {
 	Diff []FieldDiff `json:"diff,omitempty"`
 }
 
-// Problem is a decision the plan needs from the config before it can be
-// applied.
+// Problem is what the config must settle before the plan can be applied: a
+// decision it needs, or a removal that cannot go ahead.
 type Problem struct {
 	Address string `json:"address"`
 	Message string `json:"message"`
@@ -688,7 +691,54 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	p.Changes = append(p.Changes, lateChanges...)
 
-	return &planned{plan: p, items: items, first: first, late: late, actions: actions, deleted: map[*state.Record]bool{}}, nil
+	pl := &planned{plan: p, items: items, first: first, late: late, actions: actions, deleted: map[*state.Record]bool{}}
+	if err := e.checkRemovals(c, pl); err != nil {
+		return nil, err
+	}
+	return pl, nil
+}
+
+// checkRemovals has each type check the deletes pl plans of it
+// (resource.RemovalChecker), all together and in the order they run: a
+// refusal becomes a problem, and what a delete takes along goes on the
+// change that announces it.
+func (e *Engine) checkRemovals(c *resource.Ctx, pl *planned) error {
+	recs := slices.Clone(pl.first)
+	for _, it := range pl.items {
+		if it.deleteFirst != nil {
+			recs = append(recs, it.deleteFirst)
+		}
+	}
+	recs = append(recs, pl.late...)
+	byType := map[string][]*state.Record{}
+	for _, rec := range recs {
+		if pl.actions[recKey(rec)] == Delete {
+			byType[rec.Type] = append(byType[rec.Type], rec)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(byType)) {
+		t, ok := e.Registry[name]
+		if !ok {
+			continue
+		}
+		checks, err := t.CheckRemovals(c, byType[name])
+		if err != nil {
+			return err
+		}
+		for i, check := range checks {
+			rec := byType[name][i]
+			if check.Problem != "" {
+				pl.plan.Problems = append(pl.plan.Problems, Problem{Address: rec.Address, Message: check.Problem})
+			}
+			for j := range pl.plan.Changes {
+				ch := &pl.plan.Changes[j]
+				if ch.Address == rec.Address && (ch.Action == Delete && ch.ID == rec.ID || ch.Action == Replace && ch.OldID == rec.ID) {
+					ch.Takes = check.Takes
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // setImports gives each item the import that covers it: the config's, or one

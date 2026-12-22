@@ -213,6 +213,9 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 			line += ", also triggered by " + strings.Join(c.TriggeredBy, ", ")
 		}
 		fmt.Fprintln(w, line)
+		if len(c.Takes) > 0 {
+			fmt.Fprintf(w, "      takes along: %s\n", strings.Join(c.Takes, ", "))
+		}
 		if showsDiff(c) {
 			renderDiff(w, c.Diff)
 		}

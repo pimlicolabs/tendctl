@@ -61,6 +61,10 @@ Each [resource type](/docs/reference/resources/) says what removing it does.
 Resources removed together go in reverse order: each before those it depends on,
 and a path before the directory that holds it.
 
+The plan also says what else a removal takes along, under "takes along". One that
+cannot go ahead, or that would take what the config has to decide about, fails
+the plan before anything changes.
+
 ## Drift
 
 Every plan compares the host with what the last apply left. Differences are
