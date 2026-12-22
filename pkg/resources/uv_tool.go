@@ -14,7 +14,6 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // UvToolSpec is a Python application uv installs in its own environment.
@@ -105,36 +104,11 @@ type uvToolObserved struct {
 	Problems []string `json:"problems,omitempty"`
 }
 
-// uvToolData is the undo data: empty for a tool tend installed.
-type uvToolData struct {
-	// Original is an adopted tool as uv listed it when tend took it on,
-	// whatever the spec set; nil when its Python was already gone.
-	Original *uvToolRecord `json:"original,omitempty"`
-}
-
-// uvToolRecord is a tool as uv tool list shows it, and what uv's receipt
-// of it asks for besides.
-type uvToolRecord struct {
-	Version string   `json:"version"`
-	Extras  []string `json:"extras,omitempty"`
-	With    []string `json:"with,omitempty"`
-	Python  string   `json:"python,omitempty"` // major.minor
-	// Specifier is the version specifier of the receipt's requirement of
-	// the tool, such as "==0.0.0.1" or ">=1.0,<2": empty for any version,
-	// and for a requirement that is more than a name, extras and a
-	// specifier (a URL, a path, a marker), which tend's installs do not
-	// reproduce.
-	Specifier string `json:"specifier,omitempty"`
-	// PythonRequest is the receipt's Python request, what --python asked
-	// for, such as "3.12"; empty for none.
-	PythonRequest string `json:"python_request,omitempty"`
-}
-
 type uvToolImpl struct{}
 
 // UvTool manages a Python application installed with uv tool install.
-var UvTool = resource.Define[UvToolSpec, uvToolObserved, uvToolData]("uv_tool",
-	"A Python application installed with uv tool install, in its own environment: for one user, as them, in ~/.local/share/uv/tools/<name> with its executables in ~/.local/bin, which login shells on both families put on PATH; or for every user, as root, in /opt/uv/tools/<name> with its executables in /usr/local/bin. Needs uv 0.9.2 or later on PATH first. The environment's Python follows uv's rules and the host's uv config, unless python asks for a version. Removing it uninstalls a tool tend installed; an adopted tool is put back as it was, if tend changed what it manages. A change in triggers reinstalls it.",
+var UvTool = resource.Define[UvToolSpec, uvToolObserved, struct{}]("uv_tool",
+	"A Python application installed with uv tool install, in its own environment: for one user, as them, in ~/.local/share/uv/tools/<name> with its executables in ~/.local/bin, which login shells on both families put on PATH; or for every user, as root, in /opt/uv/tools/<name> with its executables in /usr/local/bin. Needs uv 0.9.2 or later on PATH first. The environment's Python follows uv's rules and the host's uv config, unless python asks for a version. A change in triggers reinstalls it. Removing it uninstalls the tool.",
 	false, uvToolImpl{})
 
 func (uvToolImpl) ID(s *UvToolSpec) string {
@@ -148,11 +122,23 @@ func (uvToolImpl) ID(s *UvToolSpec) string {
 // uv python uninstall or a distribution upgrade: uv lists it nowhere.
 const uvPythonGone = "its Python is gone: bin/python is a broken link"
 
-// uvListed is a tool in uv tool list's output: its record and the names of
-// its executables.
+// uvListed is a tool as uv tool list shows it, and what uv's receipt of it
+// asks for besides (listUvToolReceipt).
 type uvListed struct {
-	uvToolRecord
-	Executables []string
+	Version     string
+	Extras      []string
+	With        []string
+	Python      string   // major.minor
+	Executables []string // their names
+	// Specifier is the version specifier of the receipt's requirement of
+	// the tool, such as "==0.0.0.1" or ">=1.0,<2": empty for any version,
+	// and for a requirement that is more than a name, extras and a
+	// specifier (a URL, a path, a marker), which tend's installs do not
+	// reproduce.
+	Specifier string
+	// PythonRequest is the receipt's Python request, what --python asked
+	// for, such as "3.12"; empty for none.
+	PythonRequest string
 }
 
 var (
@@ -187,7 +173,7 @@ func parseUvToolList(out string) map[string]uvListed {
 			last = ""
 			continue
 		}
-		t := uvListed{uvToolRecord: uvToolRecord{Version: m[2]}}
+		t := uvListed{Version: m[2]}
 		for _, g := range uvListGroup.FindAllStringSubmatch(m[3], -1) {
 			label, list, ok := strings.Cut(g[1], ": ")
 			switch {
@@ -541,58 +527,33 @@ func uvSourceVersion(c *resource.Ctx, sc scope, s *UvToolSpec) error {
 	return nil
 }
 
-func (uvToolImpl) Create(c *resource.Ctx, s *UvToolSpec, existing *uvToolObserved) (uvToolData, error) {
+func (impl uvToolImpl) Create(c *resource.Ctx, s *UvToolSpec, existing *uvToolObserved) (struct{}, error) {
+	if existing != nil {
+		if uvToolConverged(*existing, s) {
+			return struct{}{}, nil
+		}
+		return struct{}{}, impl.Update(c, s, *existing, struct{}{})
+	}
 	sc, err := needScope(c, s.User)
 	if err != nil {
-		return uvToolData{}, err
+		return struct{}{}, err
 	}
 	if err := checkUv(c, uvMinVersion, "uv_tool"); err != nil {
-		return uvToolData{}, err
+		return struct{}{}, err
 	}
-	if existing == nil {
-		// A failed install leaves nothing: uv removes the environment it
-		// was making.
-		in, _ := uvSpecInstall(s, uvToolObserved{}, uvListed{}, false)
-		if err := uvToolInstall(c, sc, in, ""); err != nil {
-			return uvToolData{}, err
-		}
-		if err := uvSourceVersion(c, sc, s); err != nil {
-			if uerr := uvToolUninstall(c, sc, s.Name); uerr != nil {
-				err = fmt.Errorf("%w\nremoving what it installed: %v", err, uerr)
-			}
-			return uvToolData{}, err
-		}
-		return uvToolData{}, nil
-	}
-	t, listed, err := listUvToolReceipt(c, sc, s.Name)
-	if err != nil {
-		return uvToolData{}, err
-	}
-	var d uvToolData
-	if listed {
-		d.Original = &t.uvToolRecord
-	}
-	if uvToolConverged(*existing, s) {
-		return d, nil
-	}
-	// A failed install leaves the tool as it was: uv keeps the environment
-	// it had.
-	in, keep := uvSpecInstall(s, *existing, t, listed)
-	if err := uvToolInstall(c, sc, in, keep); err != nil {
-		return uvToolData{}, err
+	// A failed install leaves nothing: uv removes the environment it was
+	// making.
+	in, _ := uvSpecInstall(s, uvToolObserved{}, uvListed{}, false)
+	if err := uvToolInstall(c, sc, in, ""); err != nil {
+		return struct{}{}, err
 	}
 	if err := uvSourceVersion(c, sc, s); err != nil {
-		// What the source installed is not the spec's version: put the
-		// original back, as far as it can.
-		if d.Original != nil {
-			back, keep, _ := uvRestore(s, *d.Original, uvListed{}, false)
-			if rerr := uvToolInstall(c, sc, back, keep); rerr != nil {
-				err = fmt.Errorf("%w\nputting back %s %s: %v", err, s.Name, d.Original.Version, rerr)
-			}
+		if uerr := uvToolUninstall(c, sc, s.Name); uerr != nil {
+			err = fmt.Errorf("%w\nremoving what it installed: %v", err, uerr)
 		}
-		return uvToolData{}, err
+		return struct{}{}, err
 	}
-	return d, nil
+	return struct{}{}, nil
 }
 
 // uvToolConverged reports whether o is what Desired gives for s.
@@ -601,7 +562,7 @@ func uvToolConverged(o uvToolObserved, s *UvToolSpec) bool {
 		slices.Equal(o.With, s.With) && len(o.Problems) == 0
 }
 
-func (uvToolImpl) Update(c *resource.Ctx, s *UvToolSpec, current uvToolObserved, _ uvToolData) error {
+func (uvToolImpl) Update(c *resource.Ctx, s *UvToolSpec, current uvToolObserved, _ struct{}) error {
 	sc, err := needScope(c, s.User)
 	if err != nil {
 		return err
@@ -654,13 +615,12 @@ func uvToolUninstall(c *resource.Ctx, sc scope, name string) error {
 // uvKeepForeign keeps, through uv tool uninstall of the tool name whose
 // environment is env, what sits in bin under its commands' names without
 // being the environment's command: uv removes every path its record of the
-// tool lists, whatever is there now, and what tend did not install is not
-// tend's to remove. The names are exes, the commands uv lists, or, for a
-// tool uv does not list because its Python is gone, every name in the
-// environment's bin. Each such file gets a second link beside it, so the
-// uninstall removes only a name; putBack, run after the uninstall, puts
-// back those uv removed and drops the second links. A directory is left
-// alone: uv cannot remove it either.
+// tool lists, whatever is there now. The names are exes, the commands uv
+// lists, or, for a tool uv does not list because its Python is gone, every
+// name in the environment's bin. Each such file gets a second link beside
+// it, so the uninstall removes only a name; putBack, run after the
+// uninstall, puts back those uv removed and drops the second links. A
+// directory is left alone: uv cannot remove it either.
 func uvKeepForeign(c *resource.Ctx, bin, env, name string, exes []string) (putBack func() error, err error) {
 	if len(exes) == 0 {
 		entries, err := os.ReadDir(filepath.Join(env, "bin"))
@@ -735,8 +695,7 @@ func uvOwnCommand(r *os.Root, bin, env, exe string) bool {
 	return errHave == nil && errWant == nil && os.SameFile(have, w)
 }
 
-func (uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, d uvToolData) error {
-	own := state.Owned // TODO(ownership): remove
+func (impl uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, _ struct{}) error {
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
 		return err
@@ -746,12 +705,9 @@ func (uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, d uvToolData) error {
 	if err != nil || fi == nil {
 		return err
 	}
-	if own == state.Adopted && d.Original == nil {
-		return nil
-	}
 	if err := checkUv(c, uvMinVersion, "uv_tool"); err != nil {
 		if errors.Is(err, errUvMissing) {
-			return fmt.Errorf("uv is needed to remove uv_tool %q: remove it before uv (depends_on), or set lifecycle { on_remove = \"forget\" }", uvToolImpl{}.ID(s))
+			return fmt.Errorf("uv is needed to remove uv_tool %q: remove it before uv (depends_on), or set lifecycle { on_remove = \"forget\" }", impl.ID(s))
 		}
 		return err
 	}
@@ -759,63 +715,10 @@ func (uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, d uvToolData) error {
 	if err != nil || !listed && !uvEnvBroken(env) {
 		return err // not a tool uv knows
 	}
-	if own != state.Adopted {
-		_, _, bin := uvDirs(sc.User, sc.Owner.Home)
-		putBack, err := uvKeepForeign(c, bin, env, s.Name, t.Executables)
-		if err != nil {
-			return err
-		}
-		return errors.Join(uvToolUninstall(c, sc, s.Name), putBack())
+	_, _, bin := uvDirs(sc.User, sc.Owner.Home)
+	putBack, err := uvKeepForeign(c, bin, env, s.Name, t.Executables)
+	if err != nil {
+		return err
 	}
-	if listed {
-		if t.Specifier, t.PythonRequest, err = readUvReceipt(sc, s.Name); err != nil {
-			return err
-		}
-	}
-	in, keep, needed := uvRestore(s, *d.Original, t, listed)
-	if !needed {
-		return nil
-	}
-	if err := uvToolInstall(c, sc, in, keep); err != nil {
-		return fmt.Errorf("cannot restore %s: %w; set lifecycle { on_remove = \"forget\" } to remove the resource without restoring it", s.Name, err)
-	}
-	return nil
-}
-
-// uvRestore is the install that puts back what tend changed of an adopted
-// tool, orig as it was, now as uv lists it, or did not list because its
-// Python is gone (conventions 3.5): extras and with always, the version
-// and python only when s, the last applied spec, set them. The version
-// comes back held, under its receipt's specifier (pinned, a range or none,
-// as it was), and the interpreter under its receipt's Python request; one
-// that had no request comes back as its version, which the receipt then
-// asks for, unless the interpreter is still the one it had: without
-// --python, uv keeps the environment's. Where s left them unset, the tool
-// keeps its current ones, as its receipt asks now; with its Python gone,
-// orig's throughout. needed is false when nothing differs.
-func uvRestore(s *UvToolSpec, orig uvToolRecord, now uvListed, listed bool) (in uvInstall, keep string, needed bool) {
-	in = uvInstall{Name: s.Name, Specifier: orig.Specifier, Python: orig.PythonRequest, Extras: orig.Extras, With: orig.With}
-	keep = orig.Version
-	if !listed {
-		if in.Python == "" {
-			in.Python = orig.Python
-		}
-		return in, keep, true
-	}
-	versionChanged := now.Version != orig.Version || now.Specifier != orig.Specifier
-	pythonChanged := now.Python != orig.Python || orig.PythonRequest != "" && now.PythonRequest != orig.PythonRequest
-	if slices.Equal(now.Extras, orig.Extras) && slices.Equal(now.With, orig.With) &&
-		(s.Version == "" || !versionChanged) && (s.Python == "" || !pythonChanged) {
-		return uvInstall{}, "", false
-	}
-	if s.Version == "" {
-		keep, in.Specifier = now.Version, now.Specifier
-	}
-	switch {
-	case s.Python == "":
-		in.Python = now.PythonRequest
-	case in.Python == "" && now.Python != orig.Python:
-		in.Python = orig.Python
-	}
-	return in, keep, true
+	return errors.Join(uvToolUninstall(c, sc, s.Name), putBack())
 }

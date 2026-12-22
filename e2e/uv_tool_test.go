@@ -354,8 +354,7 @@ uv_tool "cowsay" {
 }
 
 // TestUvToolRemovalKeepsForeignCommand: a command a person put in place of
-// the tool's link stays when the tool is removed, as uv would not: what tend
-// did not install is not tend's to remove.
+// the tool's link stays when the tool is removed; uv alone would delete it.
 func TestUvToolRemovalKeepsForeignCommand(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		uvToolHost(h)
@@ -379,7 +378,9 @@ uv_tool "cowsay" {
 	})
 }
 
-func TestUvToolAdoptedIsRestored(t *testing.T) {
+// TestUvToolAdopted: a tool a person installed is adopted; removing it needs
+// a decision, which leaves it as it is or uninstalls it.
+func TestUvToolAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		uvToolHost(h)
 		// tester's own tool: removing tester takes it.
@@ -400,19 +401,14 @@ uv_tool "cowsay" {
 		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [with: six==1.16.0] ") {
 			t.Fatalf("uv tool list: %q", got)
 		}
-		// Removing it puts back the version it had.
-		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
-			t.Fatalf("got %s", got)
-		}
-		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.1 [required: ==0.0.0.1] [with: six==1.16.0] ") {
-			t.Fatalf("not restored: %q", got)
-		}
-		if got := h.sh("su -l tester -c 'pycowsay hi'"); !strings.Contains(got, "< hi >") {
-			t.Fatalf("pycowsay: %q", got)
+		h.undecided(h.graph(uvToolUv), "uv_tool.cowsay")
+		h.apply(h.graph(uvToolUv + removed("uv_tool.cowsay", "forget")))
+		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [required: ==0.0.0.2] [with: six==1.16.0] ") {
+			t.Fatalf("forgotten: %q", got)
 		}
 
-		// An unpinned config the tool matches: adopted as it is. An upgrade
-		// by hand is no drift, and its removal keeps it.
+		// An unpinned config the tool matches: adopted as it is. A change of
+		// version by hand is no drift.
 		const receipt = "/home/tester/.local/share/uv/tools/pycowsay/uv-receipt.toml"
 		before := h.sh("stat -c '%i %Y' " + receipt + "; cat " + receipt)
 		if got := summary(h.apply(cfg(""))); got != "uv_tool.cowsay:create(adopt)" {
@@ -421,82 +417,53 @@ uv_tool "cowsay" {
 		if after := h.sh("stat -c '%i %Y' " + receipt + "; cat " + receipt); after != before {
 			t.Fatalf("adopting changed the tool: %q, was %q", after, before)
 		}
-		uvToolBy(h, "tool install pycowsay==0.0.0.2 --with six==1.16.0")
+		uvToolBy(h, "tool install pycowsay==0.0.0.1 --with six==1.16.0")
 		if p := h.plan(cfg("")); !p.Empty() || p.HasDrift() {
-			t.Fatalf("upgraded by hand: %+v", p)
+			t.Fatalf("another version by hand: %+v", p)
 		}
-		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
+		if got := summary(h.apply(h.graph(uvToolUv + removed("uv_tool.cowsay", "delete")))); got != "uv_tool.cowsay:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [with: six==1.16.0] ") {
-			t.Fatalf("the upgrade was undone: %q", got)
+		if uvToolLine(h, "pycowsay", false) != "" || uvToolPresent(h, "/home/tester/.local/bin/pycowsay") || uvToolPresent(h, "/home/tester/.local/share/uv/tools/pycowsay") {
+			t.Fatal("the tool is left")
 		}
 	})
 }
 
 // TestUvToolAdoptKeepsPin: what uv's receipt asks for of a tool a person
 // pinned stays through tend's installs where the spec does not set the
-// version, and comes back as it was where it does.
+// version.
 func TestUvToolAdoptKeepsPin(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		uvToolHost(h)
 		// tester's own tool: removing tester takes it.
 		h.fixture("su -l -s /bin/sh tester -c '/usr/local/bin/uv tool install pycowsay==0.0.0.1 --with six==1.16.0' >/dev/null 2>&1", "")
-		before := uvToolLine(h, "pycowsay", true)
-		if !strings.HasPrefix(before, "pycowsay v0.0.0.1 [required: ==0.0.0.1] [with: six==1.16.0] [CPython ") {
+		if before := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(before, "pycowsay v0.0.0.1 [required: ==0.0.0.1] [with: six==1.16.0] [CPython ") {
 			t.Fatalf("fixture: %q", before)
 		}
 		// An unpinned config without with: adopting it drops with and keeps
 		// the person's pin.
-		cfg := func(version string) *graph.Graph {
-			return h.graph(uvToolUv + `
+		if got := summary(h.apply(h.graph(uvToolUv + `
 uv_tool "cowsay" {
   user       = "tester"
   name       = "pycowsay"
-  ` + uvToolPin(version) + `
   depends_on = [symlink.uv]
-}`)
-		}
-		if got := summary(h.apply(cfg(""))); got != "uv_tool.cowsay:create(adopt)" {
+}`))); got != "uv_tool.cowsay:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
 		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.1 [required: ==0.0.0.1] [CPython ") {
 			t.Fatalf("adopted: %q", got)
 		}
-		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
-			t.Fatalf("got %s", got)
-		}
-		if got := uvToolLine(h, "pycowsay", true); got != before {
-			t.Fatalf("not restored as it was: %q, was %q", got, before)
-		}
 		uvToolBy(h, "tool upgrade pycowsay")
 		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.1 ") {
-			t.Fatalf("uv tool upgrade after the removal upgraded the tool the person had pinned: %q", got)
-		}
-
-		// The person unpins it. A config that sets the version pins it;
-		// removing it puts back the version it had, unpinned again.
-		uvToolBy(h, "tool install pycowsay --with six==1.16.0")
-		before = uvToolLine(h, "pycowsay", true)
-		if !strings.HasPrefix(before, "pycowsay v0.0.0.1 [with: six==1.16.0] [CPython ") {
-			t.Fatalf("unpinned by hand: %q", before)
-		}
-		h.apply(cfg("0.0.0.2"))
-		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [required: ==0.0.0.2] [CPython ") {
-			t.Fatalf("adopted with version 0.0.0.2: %q", got)
-		}
-		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
-			t.Fatalf("got %s", got)
-		}
-		if got := uvToolLine(h, "pycowsay", true); got != before {
-			t.Fatalf("not restored as it was: %q, was %q", got, before)
+			t.Fatalf("uv tool upgrade upgraded the tool the person had pinned: %q", got)
 		}
 	})
 }
 
 // TestUvToolAdoptKeepsPythonRequest: the Python a person asked for with
 // --python, which uv's receipt records, stays through tend's installs on
-// a spec without python, adoption and removal alike.
+// a spec without python.
 func TestUvToolAdoptKeepsPythonRequest(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		uvToolHost(h)
@@ -506,8 +473,7 @@ func TestUvToolAdoptKeepsPythonRequest(t *testing.T) {
 		if got := request(); got != "python = \"3.12\"\n" {
 			t.Fatalf("fixture receipt: %s", h.sh("cat "+receipt))
 		}
-		before := uvToolLine(h, "pycowsay", true)
-		if !strings.HasPrefix(before, "pycowsay v0.0.0.2 [with: six==1.16.0] [CPython 3.12.") {
+		if before := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(before, "pycowsay v0.0.0.2 [with: six==1.16.0] [CPython 3.12.") {
 			t.Fatalf("fixture: %q", before)
 		}
 		if got := summary(h.apply(h.graph(uvToolUv + `
@@ -520,12 +486,6 @@ uv_tool "cowsay" {
 		}
 		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [CPython 3.12.") || request() != "python = \"3.12\"\n" {
 			t.Fatalf("adopted: %q; receipt:\n%s", got, h.sh("cat "+receipt))
-		}
-		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
-			t.Fatalf("got %s", got)
-		}
-		if got := uvToolLine(h, "pycowsay", true); got != before || request() != "python = \"3.12\"\n" {
-			t.Fatalf("not restored as it was: %q, was %q; receipt:\n%s", got, before, h.sh("cat "+receipt))
 		}
 	})
 }

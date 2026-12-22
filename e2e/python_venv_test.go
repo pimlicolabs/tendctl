@@ -156,7 +156,7 @@ python_venv "app" {
 	})
 }
 
-func TestPythonVenvAdoptedIsRestored(t *testing.T) {
+func TestPythonVenvAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.user("tester")
 		pvPython(h)
@@ -181,17 +181,19 @@ python_venv "app" {
 			t.Fatalf("system site-packages seen: %s", got)
 		}
 
-		// Removing it restores the owner and system_site_packages, and
-		// keeps the environment with its packages.
-		h.apply(h.graph(""))
-		if !pvHasMarker(h, venv) {
-			t.Fatal("environment or packages gone")
+		// Removing it needs a decision: forget leaves the environment as
+		// tend made it, delete deletes it.
+		h.undecided(h.graph(""), "python_venv.app")
+		h.apply(h.graph(removed("python_venv.app", "forget")))
+		if !pvHasMarker(h, venv) || pvNotOwnedBy(h, venv, "tester") != "" || pvSystemSite(h, venv) != "False" {
+			t.Fatal("forgetting it changed it")
 		}
-		if got := pvNotOwnedBy(h, venv, "root"); got != "" {
-			t.Fatalf("not root's again: %s", got)
+		if got := summary(h.apply(g)); got != "python_venv.app:create(adopt)" {
+			t.Fatalf("got %s", got)
 		}
-		if got := pvSystemSite(h, venv); got != "True" {
-			t.Fatalf("system site-packages not restored: %s", got)
+		h.apply(h.graph(removed("python_venv.app", "delete")))
+		if h.exists(venv) {
+			t.Fatal("environment left")
 		}
 	})
 }
@@ -358,7 +360,8 @@ python_venv "app" {
 		if out := h.sh("/opt/tend-same-apply/bin/python -m pip --version"); !strings.HasPrefix(out, "pip ") {
 			t.Fatalf("pip: %q", out)
 		}
-		h.apply(h.graph(""))
+		// The host may have had the package before: it stays.
+		h.apply(h.graph(removed("apt_package.venv", "forget") + removed("dnf_package.python", "forget")))
 		if h.exists("/opt/tend-same-apply") {
 			t.Fatal("environment left")
 		}
@@ -708,8 +711,7 @@ python_venv "app" {
 		if got := pvNotOwnedBy(h, venv, "root"); got != "" {
 			t.Fatalf("not root's: %s", got)
 		}
-		h.apply(h.graph(""))
-		h.sh("rm -rf " + venv)
+		h.apply(h.graph(removed("python_venv.app", "delete")))
 
 		// tester's own environment, in /opt, which only root changes, left
 		// for anyone to write in: adopted as root's, rebuilt by root alone.

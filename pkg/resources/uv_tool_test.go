@@ -112,7 +112,7 @@ func TestUvToolID(t *testing.T) {
 
 func TestParseUvToolList(t *testing.T) {
 	rec := func(version, python string, extras, with []string, exes ...string) uvListed {
-		return uvListed{uvToolRecord: uvToolRecord{Version: version, Python: python, Extras: extras, With: with}, Executables: exes}
+		return uvListed{Version: version, Python: python, Extras: extras, With: with, Executables: exes}
 	}
 	for name, tc := range map[string]struct {
 		out  string
@@ -279,7 +279,7 @@ func TestUvToolProblems(t *testing.T) {
 	}
 
 	// A listed tool: version and python only when the spec sets them.
-	listed := uvListed{uvToolRecord: uvToolRecord{Version: "1.0", Python: "3.12", Extras: []string{"a"}, With: []string{"six"}}, Executables: []string{"good"}}
+	listed := uvListed{Version: "1.0", Python: "3.12", Extras: []string{"a"}, With: []string{"six"}, Executables: []string{"good"}}
 	mustLink(t, filepath.Join(env, "bin", "good"), filepath.Join(root, ".local", "bin", "good"))
 	o, ok, err = uvToolObserve(&UvToolSpec{Name: "x", User: "dev"}, sc, listed, true)
 	if err != nil || !ok || !reflect.DeepEqual(o, uvToolObserved{Extras: []string{"a"}, With: []string{"six"}}) {
@@ -333,7 +333,7 @@ func TestUvToolInstallArgs(t *testing.T) {
 // differs from it, else as uv lists the tool, and the version an unpinned
 // spec keeps.
 func TestUvToolSpecInstall(t *testing.T) {
-	listed := uvListed{uvToolRecord: uvToolRecord{Version: "1.0", Python: "3.12", Extras: []string{"old"}, With: []string{"six"}}}
+	listed := uvListed{Version: "1.0", Python: "3.12", Extras: []string{"old"}, With: []string{"six"}}
 	requested := listed
 	requested.Specifier, requested.PythonRequest = "==1.0", "cpython@3.12"
 	for name, tc := range map[string]struct {
@@ -430,105 +430,6 @@ func TestUvToolSpecInstall(t *testing.T) {
 	}
 }
 
-func TestUvToolRestore(t *testing.T) {
-	unpinned := uvToolRecord{Version: "1.0", Python: "3.12", Extras: []string{"a"}, With: []string{"six==1.16.0"}}
-	// A tool a person pinned, with --python.
-	pinned := unpinned
-	pinned.Specifier, pinned.PythonRequest = "==1.0", "3.12"
-	now := func(version, python string, extras, with []string) uvListed {
-		return uvListed{uvToolRecord: uvToolRecord{Version: version, Python: python, Extras: extras, With: with}}
-	}
-	asks := func(l uvListed, specifier, python string) uvListed {
-		l.Specifier, l.PythonRequest = specifier, python
-		return l
-	}
-	for name, tc := range map[string]struct {
-		s      UvToolSpec
-		orig   *uvToolRecord
-		now    uvListed
-		listed bool
-		want   uvInstall
-		keep   string
-		needed bool
-	}{
-		"unchanged": {
-			s:   UvToolSpec{Name: "x", Version: "2.0", Python: "3.13"},
-			now: now("1.0", "3.12", []string{"a"}, []string{"six==1.16.0"}), listed: true,
-		},
-		"upgraded by hand, unpinned spec": {
-			s:   UvToolSpec{Name: "x"},
-			now: now("1.5", "3.13", []string{"a"}, []string{"six==1.16.0"}), listed: true,
-		},
-		// The original version comes back held, and unpinned as it was.
-		"pinned spec": {
-			s:   UvToolSpec{Name: "x", Version: "2.0"},
-			now: asks(now("2.0", "3.12", []string{"a"}, []string{"six==1.16.0"}), "==2.0", ""), listed: true,
-			want: uvInstall{Name: "x", Extras: []string{"a"}, With: []string{"six==1.16.0"}}, keep: "1.0", needed: true,
-		},
-		"pinned spec, the pin alone": {
-			s:   UvToolSpec{Name: "x", Version: "1.0"},
-			now: asks(now("1.0", "3.12", []string{"a"}, []string{"six==1.16.0"}), "==1.0", ""), listed: true,
-			want: uvInstall{Name: "x", Extras: []string{"a"}, With: []string{"six==1.16.0"}}, keep: "1.0", needed: true,
-		},
-		"pinned spec, a person's pin": {
-			s: UvToolSpec{Name: "x", Version: "2.0"}, orig: &pinned,
-			now: asks(now("2.0", "3.12", []string{"a"}, []string{"six==1.16.0"}), "==2.0", "3.12"), listed: true,
-			want: uvInstall{Name: "x", Specifier: "==1.0", Python: "3.12", Extras: []string{"a"}, With: []string{"six==1.16.0"}}, keep: "1.0", needed: true,
-		},
-		// tend's installs kept the pin and the Python request the spec
-		// does not set: removal keeps them too.
-		"with changed, a person's pin and python request": {
-			s: UvToolSpec{Name: "x"}, orig: &pinned,
-			now: asks(now("1.0", "3.12", nil, nil), "==1.0", "3.12"), listed: true,
-			want: uvInstall{Name: "x", Specifier: "==1.0", Python: "3.12", Extras: []string{"a"}, With: []string{"six==1.16.0"}}, keep: "1.0", needed: true,
-		},
-		"python set, a python request": {
-			s: UvToolSpec{Name: "x", Python: "3.13"}, orig: &pinned,
-			now: asks(now("1.0", "3.13", []string{"a"}, []string{"six==1.16.0"}), "==1.0", "3.13"), listed: true,
-			want: uvInstall{Name: "x", Specifier: "==1.0", Python: "3.12", Extras: []string{"a"}, With: []string{"six==1.16.0"}}, keep: "1.0", needed: true,
-		},
-		// The interpreter it had, without the request tend's install
-		// added: nothing for python alone; an install for another reason
-		// leaves out --python, which drops the request.
-		"python set, the request alone": {
-			s:   UvToolSpec{Name: "x", Python: "3.12"},
-			now: asks(now("1.0", "3.12", []string{"a"}, []string{"six==1.16.0"}), "", "3.12"), listed: true,
-		},
-		"python set, with changed": {
-			s:   UvToolSpec{Name: "x", Python: "3.12"},
-			now: asks(now("1.0", "3.12", nil, nil), "", "3.12"), listed: true,
-			want: uvInstall{Name: "x", Extras: []string{"a"}, With: []string{"six==1.16.0"}}, keep: "1.0", needed: true,
-		},
-		"python set": {
-			s:   UvToolSpec{Name: "x", Python: "3.13"},
-			now: now("1.5", "3.13", []string{"a"}, []string{"six==1.16.0"}), listed: true,
-			want: uvInstall{Name: "x", Python: "3.12", Extras: []string{"a"}, With: []string{"six==1.16.0"}}, keep: "1.5", needed: true,
-		},
-		"with changed, unpinned spec": {
-			s:   UvToolSpec{Name: "x"},
-			now: now("1.5", "3.13", nil, nil), listed: true,
-			want: uvInstall{Name: "x", Extras: []string{"a"}, With: []string{"six==1.16.0"}}, keep: "1.5", needed: true,
-		},
-		"its Python gone": {
-			s:    UvToolSpec{Name: "x"},
-			want: uvInstall{Name: "x", Python: "3.12", Extras: []string{"a"}, With: []string{"six==1.16.0"}}, keep: "1.0", needed: true,
-		},
-		"its Python gone, a person's pin and python request": {
-			s: UvToolSpec{Name: "x"}, orig: &pinned,
-			want: uvInstall{Name: "x", Specifier: "==1.0", Python: "3.12", Extras: []string{"a"}, With: []string{"six==1.16.0"}}, keep: "1.0", needed: true,
-		},
-	} {
-		orig := unpinned
-		if tc.orig != nil {
-			orig = *tc.orig
-		}
-		in, keep, needed := uvRestore(&tc.s, orig, tc.now, tc.listed)
-		if !reflect.DeepEqual(in, tc.want) || keep != tc.keep || needed != tc.needed {
-			t.Errorf("%s: uvRestore = %+v, keep %q, needed %v; want %+v, %q, %v", name, in, keep, needed, tc.want, tc.keep, tc.needed)
-		}
-	}
-}
-
 // uvToolHost runs uv_tool against a fake uv on PATH, for a user that is the
 // one running the test, so commands run without switching. The fake prints
 // the content of <dir>/list for tool list, fails for an install that names a
@@ -585,6 +486,7 @@ func TestUvToolOnAFakeUv(t *testing.T) {
 	mustWrite(t, filepath.Join(env, "bin", "pycowsay"), "#!/bin/sh\n", 0o755)
 
 	s := &UvToolSpec{Name: "pycowsay", User: me, With: []string{"six==1.16.0"}}
+	rec := &state.Record{Type: "uv_tool", Spec: mustJSON(t, s)}
 	if _, ok, err := UvTool.Read(c, s); err != nil || ok {
 		t.Fatalf("Read of a tool uv does not list: %v, %v", ok, err)
 	}
@@ -608,34 +510,16 @@ func TestUvToolOnAFakeUv(t *testing.T) {
 		t.Errorf("update ran %q, want %q", got, want)
 	}
 
-	// Removing a tool tend installed uninstalls it.
-	if err := UvTool.Delete(c, &state.Record{Type: "uv_tool", Spec: mustJSON(t, s), Ownership: state.Owned}); err != nil {
+	// Removing it uninstalls it, created or adopted.
+	if err := UvTool.Delete(c, rec); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := ran(), []string{"tool uninstall pycowsay"}; !slices.Equal(got, want) {
 		t.Errorf("delete ran %q, want %q", got, want)
 	}
 
-	// Removing an adopted one puts back what tend changed: its with.
-	data := mustJSON(t, uvToolData{Original: &uvToolRecord{Version: "0.0.0.1", With: []string{"six"}}})
-	if err := UvTool.Delete(c, &state.Record{Type: "uv_tool", Spec: mustJSON(t, s), Ownership: state.Adopted, Data: data}); err != nil {
-		t.Fatal(err)
-	}
-	want = []string{"tool install --with six pycowsay==0.0.0.1", "tool install --with six pycowsay"}
-	if got := ran(); !slices.Equal(got, want) {
-		t.Errorf("restore ran %q, want %q", got, want)
-	}
-	// A failed restore says how to remove the resource without it.
-	mustWrite(t, filepath.Join(dir, "fail"), "pycowsay==0.0.0.1\n", 0o644)
-	err = UvTool.Delete(c, &state.Record{Type: "uv_tool", Spec: mustJSON(t, s), Ownership: state.Adopted, Data: data})
-	if err == nil || !strings.HasPrefix(err.Error(), "cannot restore pycowsay: uv: exit status 2\nerror: pycowsay==0.0.0.1 failed; set lifecycle { on_remove = \"forget\" }") {
-		t.Errorf("failed restore: %v", err)
-	}
-	ran()
-	os.Remove(filepath.Join(dir, "fail"))
-
 	// A person pinned the tool and asked for a Python: the receipt says
-	// so. An update keeps both, in one install, and so does a restore.
+	// so. An update keeps both, in one install.
 	receipt := filepath.Join(env, "uv-receipt.toml")
 	mustWrite(t, receipt, `[tool]
 requirements = [
@@ -650,13 +534,6 @@ python = "3.12"
 	want = []string{"tool install --python 3.12 --reinstall-package pycowsay --with six==1.16.0 pycowsay==0.0.0.1"}
 	if got := ran(); !slices.Equal(got, want) {
 		t.Errorf("update over a person's pin ran %q, want %q", got, want)
-	}
-	if err := UvTool.Delete(c, &state.Record{Type: "uv_tool", Spec: mustJSON(t, s), Ownership: state.Adopted, Data: data}); err != nil {
-		t.Fatal(err)
-	}
-	want = []string{"tool install --python 3.12 --with six pycowsay==0.0.0.1"}
-	if got := ran(); !slices.Equal(got, want) {
-		t.Errorf("restore over a person's pin ran %q, want %q", got, want)
 	}
 	// A user's receipt is read inside their home: a link out of it is an
 	// error, and nothing runs.
@@ -676,20 +553,16 @@ python = "3.12"
 		t.Fatal(err)
 	}
 
-	// Nothing to remove without the environment, and nothing to restore
-	// for an adopted tool whose Python was already gone.
-	if err := UvTool.Delete(c, &state.Record{Type: "uv_tool", Spec: mustJSON(t, s), Ownership: state.Adopted}); err != nil {
-		t.Fatal(err)
-	}
-	// Nor with an environment uv does not list, whose Python is there.
+	// Nothing to remove with an environment uv does not list, whose Python
+	// is there, nor without the environment.
 	list("")
-	if err := UvTool.Delete(c, &state.Record{Type: "uv_tool", Spec: mustJSON(t, s), Ownership: state.Owned}); err != nil {
+	if err := UvTool.Delete(c, rec); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.RemoveAll(env); err != nil {
 		t.Fatal(err)
 	}
-	if err := UvTool.Delete(c, &state.Record{Type: "uv_tool", Spec: mustJSON(t, s), Ownership: state.Owned}); err != nil {
+	if err := UvTool.Delete(c, rec); err != nil {
 		t.Fatal(err)
 	}
 	if got := ran(); got != nil {
@@ -720,8 +593,7 @@ python = "3.12"
 }
 
 // TestUvToolDeleteKeepsForeign: uv tool uninstall removes every command its
-// record lists, whatever is there; the removal of a tool tend installed
-// keeps what is not the tool's command, and leaves no second link behind.
+// record lists, whatever is there; the removal of a tool keeps what is not the tool's command, and leaves no second link behind.
 func TestUvToolDeleteKeepsForeign(t *testing.T) {
 	c, me, home, argsLog, dir := uvToolHost(t)
 	var logs []string
@@ -756,7 +628,7 @@ func TestUvToolDeleteKeepsForeign(t *testing.T) {
 		return out
 	}
 	s := &UvToolSpec{Name: "pycowsay", User: me}
-	rec := &state.Record{Type: "uv_tool", Spec: mustJSON(t, s), Ownership: state.Owned}
+	rec := &state.Record{Type: "uv_tool", Spec: mustJSON(t, s)}
 
 	// uv lists four commands: its own link, its own link whose file in the
 	// environment is gone, a person's script and a person's link.
