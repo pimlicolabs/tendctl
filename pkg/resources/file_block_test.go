@@ -197,7 +197,7 @@ func TestFileBlockRender(t *testing.T) {
 	}
 }
 
-func TestFileBlockRemoveAndSet(t *testing.T) {
+func TestFileBlockRemove(t *testing.T) {
 	// Rendering then removing gives the file back, bar a newline added to
 	// a last line that had none when the block went after it.
 	for _, in := range []string{blockLines, "", "a\r\nb\r\n", "x\nMatch a\n", "no newline"} {
@@ -216,27 +216,19 @@ func TestFileBlockRemoveAndSet(t *testing.T) {
 	}
 
 	s := blockOf(t, "/etc/x", "new", "", "")
-	cases := []struct{ name, in, removed, set string }{
-		{"middle", "x\n" + blockBegin + "new\n" + blockEnd + "y\n", "x\ny\n", "x\n" + blockBegin + "old\n" + blockEnd + "y\n"},
-		{"end marker without newline", "x\n" + blockBegin + "new\n# END TEND MANAGED BLOCK", "x\n", "x\n" + blockBegin + "old\n# END TEND MANAGED BLOCK"},
-		{"crlf markers", "x\r\n# BEGIN TEND MANAGED BLOCK\r\nnew\n# END TEND MANAGED BLOCK\r\ny\r\n", "x\r\ny\r\n", "x\r\n# BEGIN TEND MANAGED BLOCK\r\nold\n# END TEND MANAGED BLOCK\r\ny\r\n"},
-		{"moved and surrounded", blockBegin + "new\n" + blockEnd + "x\n", "x\n", blockBegin + "old\n" + blockEnd + "x\n"},
-		{"no block", "x\ny\n", "x\ny\n", "x\ny\n"},
-		{"empty", "", "", ""},
+	cases := []struct{ name, in, removed string }{
+		{"middle", "x\n" + blockBegin + "new\n" + blockEnd + "y\n", "x\ny\n"},
+		{"end marker without newline", "x\n" + blockBegin + "new\n# END TEND MANAGED BLOCK", "x\n"},
+		{"crlf markers", "x\r\n# BEGIN TEND MANAGED BLOCK\r\nnew\n# END TEND MANAGED BLOCK\r\ny\r\n", "x\r\ny\r\n"},
+		{"moved and surrounded", blockBegin + "new\n" + blockEnd + "x\n", "x\n"},
+		{"no block", "x\ny\n", "x\ny\n"},
+		{"empty", "", ""},
 	}
 	for _, c := range cases {
 		got, err := removeBlock([]byte(c.in), s)
 		if err != nil || string(got) != c.removed {
 			t.Errorf("%s: removed %q, %v", c.name, got, err)
 		}
-		got, err = setBlock([]byte(c.in), s, "old\n")
-		if err != nil || string(got) != c.set {
-			t.Errorf("%s: set %q, %v", c.name, got, err)
-		}
-	}
-	// An adopted empty block is set back empty.
-	if got, _ := setBlock([]byte(blockBegin+"new\n"+blockEnd), s, ""); string(got) != blockBegin+blockEnd {
-		t.Errorf("set empty: %q", got)
 	}
 }
 
@@ -279,10 +271,6 @@ func blockFile(t *testing.T, content string) string {
 	return path
 }
 
-func blockCtx(t *testing.T) *resource.Ctx {
-	return &resource.Ctx{BackupDir: t.TempDir()}
-}
-
 // marked reports whether the file at path carries tend's created mark; the
 // test is skipped where user xattrs are not supported.
 func marked(t *testing.T, path string) bool {
@@ -299,13 +287,13 @@ func marked(t *testing.T, path string) bool {
 
 func TestFileBlockCreateAndDelete(t *testing.T) {
 	impl := fileBlockImpl{}
-	c := blockCtx(t)
+	c := &resource.Ctx{}
 
 	// Inserted, then removed with its markers.
 	path := blockFile(t, "a\nb")
 	s := blockOf(t, path, "x", "", "")
 	d, err := impl.Create(c, s, nil)
-	if err != nil || d.Original != nil || marked(t, path) {
+	if err != nil || marked(t, path) {
 		t.Fatalf("create: %+v, %v", d, err)
 	}
 	if got := read(t, path); got != "a\nb\n"+blockBegin+"x\n"+blockEnd {
@@ -324,11 +312,11 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 		}
 	}
 
-	// Found, then set back with the markers kept, whatever the ownership.
+	// Found, converged, and deleted all the same.
 	path = blockFile(t, "a\n"+blockBegin+"old\n"+blockEnd+"b\n")
 	s = blockOf(t, path, "new", "", "")
 	d, err = impl.Create(c, s, nil)
-	if err != nil || d.Original == nil || *d.Original != "old\n" || marked(t, path) {
+	if err != nil || marked(t, path) {
 		t.Fatalf("adopt: %+v, %v", d, err)
 	}
 	if got := read(t, path); got != "a\n"+blockBegin+"new\n"+blockEnd+"b\n" {
@@ -341,17 +329,10 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 		if err := impl.Delete(c, s, d); err != nil {
 			t.Fatal(err)
 		}
-		if got := read(t, path); got != "a\n"+blockBegin+"old\n"+blockEnd+"b\n" {
-			t.Fatalf("restored %q", got)
+		if got := read(t, path); got != "a\nb\n" {
+			t.Fatalf("deleted %q", got)
 		}
 	}
-	// An adopted empty block is recorded as "", not nil.
-	path = blockFile(t, blockBegin+blockEnd)
-	d, err = impl.Create(c, blockOf(t, path, "new", "", ""), nil)
-	if err != nil || d.Original == nil || *d.Original != "" {
-		t.Fatalf("adopt empty: %+v, %v", d, err)
-	}
-
 	// A missing file needs create.
 	missing := filepath.Join(t.TempDir(), "new.conf")
 	if _, err := impl.Create(c, blockOf(t, missing, "x", "", ""), nil); err == nil ||
@@ -372,7 +353,7 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 	// once emptied.
 	sc = blockSpec(t, `{"path":"`+missing+`","content":"x","create":true}`)
 	d, err = impl.Create(c, sc, nil)
-	if err != nil || !marked(t, missing) || d.Original != nil {
+	if err != nil || !marked(t, missing) {
 		t.Fatalf("create file: %+v, %v", d, err)
 	}
 	if fi, _ := os.Stat(missing); fi.Mode().Perm() != 0o644 || read(t, missing) != blockBegin+"x\n"+blockEnd {
@@ -388,7 +369,7 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 		t.Fatalf("again: %v", err)
 	}
 	// Nothing at path: nothing to do.
-	if err := impl.Delete(c, blockOf(t, missing, "x", "", ""), fileBlockData{}); err != nil {
+	if err := impl.Delete(c, blockOf(t, missing, "x", "", ""), struct{}{}); err != nil {
 		t.Fatalf("missing: %v", err)
 	}
 	// A created file with others' lines stays.
@@ -419,7 +400,7 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 	if err := os.Chmod(missing, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	kept := &resource.Ctx{BackupDir: t.TempDir(), Managed: map[string]bool{missing: true}}
+	kept := &resource.Ctx{Managed: map[string]bool{missing: true}}
 	if err := impl.Delete(kept, sc, d); err != nil {
 		t.Fatal(err)
 	}
@@ -449,11 +430,11 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 	if d, err = impl.Create(c, sc, nil); err != nil {
 		t.Fatal(err)
 	}
-	kept = &resource.Ctx{BackupDir: t.TempDir(), Managed: map[string]bool{missing: true}}
+	kept = &resource.Ctx{Managed: map[string]bool{missing: true}}
 	if err := impl.Delete(kept, sc, d); err != nil || read(t, missing) != "" {
 		t.Fatalf("kept: %v", err)
 	}
-	if d, err = impl.Create(c, other, nil); err != nil || d.Original != nil {
+	if d, err = impl.Create(c, other, nil); err != nil {
 		t.Fatalf("create in the kept file: %+v, %v", d, err)
 	}
 	if err := impl.Delete(c, other, d); err != nil {
@@ -487,8 +468,8 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 			t.Fatalf("created file kept when %s went first", first.Marker)
 		}
 	}
-	// Created again after it was deleted by hand, with the record's first
-	// undo data, it is tend's file all the same.
+	// Created again after it was deleted by hand, it is tend's file all the
+	// same.
 	if d, err = impl.Create(c, sc, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -520,7 +501,7 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 	if d, err = impl.Create(c, sl, nil); err != nil || !marked(t, missing) {
 		t.Fatalf("create through a linked directory: %v", err)
 	}
-	kept = &resource.Ctx{BackupDir: t.TempDir(), Managed: map[string]bool{missing: true}}
+	kept = &resource.Ctx{Managed: map[string]bool{missing: true}}
 	if err := impl.Delete(kept, sl, d); err != nil || read(t, missing) != "" {
 		t.Fatalf("kept through the link: %v", err)
 	}
@@ -537,7 +518,7 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 	if _, err := impl.Create(c, s, nil); err == nil || !strings.Contains(err.Error(), "fix the file") {
 		t.Fatalf("create malformed: %v", err)
 	}
-	if err := impl.Delete(c, s, fileBlockData{}); err == nil || !strings.Contains(err.Error(), "fix the file") {
+	if err := impl.Delete(c, s, struct{}{}); err == nil || !strings.Contains(err.Error(), "fix the file") {
 		t.Fatalf("delete malformed: %v", err)
 	}
 	if got := read(t, path); got != blockBegin+"x\n" {
@@ -547,7 +528,7 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 
 func TestFileBlockValidates(t *testing.T) {
 	impl := fileBlockImpl{}
-	c := blockCtx(t)
+	c := &resource.Ctx{}
 	path := blockFile(t, "a\n")
 	dir := filepath.Dir(path)
 	s := blockSpec(t, `{"path":"`+path+`","content":"bad","validate":"grep -q ok %s"}`)
@@ -593,7 +574,7 @@ func TestFileBlockValidates(t *testing.T) {
 	if d, err = impl.Create(c, sc, nil); err != nil {
 		t.Fatal(err)
 	}
-	kept := &resource.Ctx{BackupDir: t.TempDir(), Managed: map[string]bool{created: true}}
+	kept := &resource.Ctx{Managed: map[string]bool{created: true}}
 	if err := impl.Delete(kept, sc, d); err == nil || !strings.HasPrefix(err.Error(), "validate "+created) {
 		t.Fatalf("delete kept: %v", err)
 	}
@@ -604,7 +585,7 @@ func TestFileBlockValidates(t *testing.T) {
 
 func TestFileBlockFollowsSymlinks(t *testing.T) {
 	impl := fileBlockImpl{}
-	c := blockCtx(t)
+	c := &resource.Ctx{}
 	target := blockFile(t, "a\n")
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(target, link); err != nil {
@@ -632,7 +613,7 @@ func TestFileBlockFollowsSymlinks(t *testing.T) {
 		t.Fatalf("directory: %v", err)
 	}
 	// The file a link leads to deleted since the block went in: removal has
-	// nothing to undo, and leaves the link.
+	// nothing to delete, and leaves the link.
 	gone := filepath.Join(t.TempDir(), "gone")
 	write(t, gone, "a\n", 0o644)
 	glink := filepath.Join(t.TempDir(), "glink")
@@ -663,7 +644,7 @@ func TestFileBlockFollowsSymlinks(t *testing.T) {
 
 func TestFileBlockPreview(t *testing.T) {
 	impl := fileBlockImpl{}
-	c := blockCtx(t)
+	c := &resource.Ctx{}
 	path := blockFile(t, "a\n")
 	pv, err := impl.Preview(c, blockOf(t, path, "x", "", ""))
 	if err != nil || !strings.Contains(pv.TextDiff, "+# BEGIN TEND MANAGED BLOCK\n+x\n+# END TEND MANAGED BLOCK\n") || pv.Sensitive {

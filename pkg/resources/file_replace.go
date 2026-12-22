@@ -4,9 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -14,15 +11,13 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	udiff "github.com/aymanbagabas/go-udiff"
-
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 // FileReplaceSpec is every match of a regular expression in a text file,
 // replaced.
 type FileReplaceSpec struct {
-	Path        string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed, and removal puts the text back in the file it led to when the replacement was first applied. The file must exist then: tend never creates it."`
+	Path        string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed. The file must exist when the replacement is applied: tend never creates it."`
 	Regexp      string `hcl:"regexp" json:"regexp" doc:"Regular expression (Go RE2 syntax), matched against the whole file, not each line: ^ and $ match at the start and end of every line, and . does not match a line break unless (?s) is set. Every match is replaced. The replaced text must not change when replaced again, or the plan fails."`
 	Replacement string `hcl:"replacement" json:"replacement" doc:"Text that replaces each match: $1 or ${1} is a group's text, ${name} a named group's, $0 the whole match, $$ a $. In HCL, write ${1} as $${1}. An empty string deletes the matches."`
 	// Validate and sensitive are not observed: they guard and hide writes.
@@ -233,200 +228,16 @@ func expandMatches(re *regexp.Regexp, repl string, content []byte) (out []byte, 
 	return append(out, content[last:]...), changed, from, to
 }
 
-// undoLeft is text revert did not put back: tend wrote Mine where Orig was,
-// and Mine was changed since. Both are whole lines, each ending in a line
-// break, also the file's last line when it has none.
-type undoLeft struct{ Orig, Mine string }
-
-// revert puts back in cur what tend changed when it turned orig into mine,
-// and keeps every change made to the file since: a three-way merge, with
-// mine as the base, of others' edits (mine to cur) and tend's undo (mine to
-// orig), line by line. An undo edit whose lines were changed since is left
-// out and returned; one whose lines are back already is dropped, so
-// reverting twice equals reverting once. It takes time about linear in the
-// file's size.
-//
-// The lines are merged with a line break added to a last line that lacks
-// one, so an editor adding the final line break changes no line. Whether
-// the result ends in a line break is merged apart: as cur has it when
-// others changed it, else as orig has it.
-func revert(orig, mine, cur []byte) (out []byte, left []undoLeft, err error) {
-	o, m, c := terminated(orig), terminated(mine), terminated(cur)
-	others := diffLines(m, c)
-	written := make([]*lineIndex, len(others)) // built when first needed
-	var kept []udiff.Edit
-	// Both lists are sorted and do not overlap, so the edits of others that
-	// overlap or touch an undo edit, others[lo:hi], move forward with it.
-	lo := 0
-	for _, e := range lineEdits(m, diffLines(m, o)) {
-		for lo < len(others) && others[lo].End < e.Start {
-			lo++
-		}
-		hi := lo
-		for hi < len(others) && others[hi].Start <= e.End {
-			hi++
-		}
-		if alreadyBack(others[lo:hi], written[lo:hi], e) {
-			continue
-		}
-		// A conflict comes from the edits that overlap or touch: merged
-		// with those alone, e merges with all others as it does here.
-		if mergesWith(others[lo:hi], e) {
-			kept = append(kept, e)
-		} else {
-			left = append(left, undoLeft{Orig: e.New, Mine: m[e.Start:e.End]})
-		}
-	}
-	merged, ok := udiff.Merge(others, kept)
-	if !ok {
-		return nil, nil, errors.New("merge the removal with the file's other changes: the edits conflict")
-	}
-	res, err := udiff.Apply(m, merged)
-	if err != nil {
-		return nil, nil, fmt.Errorf("merge the removal with the file's other changes: %w", err)
-	}
-	open := unterminated(orig)
-	if unterminated(cur) != unterminated(mine) {
-		open = unterminated(cur)
-	}
-	if open {
-		res = strings.TrimSuffix(res, "\n")
-	}
-	return []byte(res), left, nil
-}
-
-// mergesWith reports whether the undo edit e merges with the edits of
-// others that overlap or touch it. Besides udiff.Merge's conflicts, an
-// insertion strictly inside the lines the other side changed is one: Merge
-// splits the change around it without a word, which would put a line tend
-// deleted back where neither of its neighbours is any more (into the
-// section before a section deleted since), or move a line someone inserted
-// among tend's lines out of them. An insertion next to a changed line, with
-// a neighbour on its other side, still merges.
-func mergesWith(others []udiff.Edit, e udiff.Edit) bool {
-	for _, x := range others {
-		if insertsInside(x, e) || insertsInside(e, x) {
-			return false
-		}
-	}
-	_, ok := udiff.Merge(others, []udiff.Edit{e})
-	return ok
-}
-
-// insertsInside reports whether ins only inserts, at a point strictly
-// inside the text e replaces.
-func insertsInside(ins, e udiff.Edit) bool {
-	return ins.Start == ins.End && e.Start < ins.Start && ins.Start < e.End
-}
-
-// unterminated reports whether content's last line lacks a line break.
-func unterminated(content []byte) bool {
-	return len(content) > 0 && content[len(content)-1] != '\n'
-}
-
-// terminated is content with a line break added to a last line that lacks
-// one.
-func terminated(content []byte) string {
-	if unterminated(content) {
-		return string(content) + "\n"
-	}
-	return string(content)
-}
-
-// alreadyBack reports whether others already write e's lines where e would:
-// an edit of others that overlaps e, or that touches the point where e only
-// inserts, writes them, one after another, among its own. Lines put back
-// by hand, or by an earlier revert, are not put back twice. written holds
-// the index of each edit's lines, built here when first needed, so an edit
-// that rewrote a large region is read once, not once per undo edit.
-func alreadyBack(others []udiff.Edit, written []*lineIndex, e udiff.Edit) bool {
-	if e.New == "" {
-		return false
-	}
-	want := splitLines([]byte(e.New))
-	for k, x := range others {
-		overlaps := x.Start < e.End && e.Start < x.End
-		touches := e.Start == e.End && x.Start <= e.Start && e.Start <= x.End
-		if !overlaps && !touches {
-			continue
-		}
-		if written[k] == nil {
-			written[k] = newLineIndex(x.New)
-		}
-		if written[k].has(want) {
-			return true
-		}
-	}
-	return false
-}
-
-// lineIndex finds runs of whole lines in a text.
-type lineIndex struct {
-	lines []string
-	at    map[string][]int // every line number of each line
-}
-
-func newLineIndex(text string) *lineIndex {
-	x := &lineIndex{lines: splitLines([]byte(text)), at: map[string][]int{}}
-	for i, l := range x.lines {
-		x.at[l] = append(x.at[l], i)
-	}
-	return x
-}
-
-// has reports whether the text holds lines, one after another.
-func (x *lineIndex) has(lines []string) bool {
-	for _, i := range x.at[lines[0]] {
-		if i+len(lines) <= len(x.lines) && slices.Equal(x.lines[i:i+len(lines)], lines) {
-			return true
-		}
-	}
-	return false
-}
-
-// lineEdits splits each edit of src that replaces as many lines as it
-// writes into one edit per line that differs, so that a line changed by
-// someone else keeps only itself from being put back.
-func lineEdits(src string, edits []udiff.Edit) []udiff.Edit {
-	var out []udiff.Edit
-	for _, e := range edits {
-		olds, news := splitLines([]byte(src[e.Start:e.End])), splitLines([]byte(e.New))
-		if len(olds) != len(news) {
-			out = append(out, e)
-			continue
-		}
-		at := e.Start
-		for i, l := range olds {
-			if l != news[i] {
-				out = append(out, udiff.Edit{Start: at, End: at + len(l), New: news[i]})
-			}
-			at += len(l)
-		}
-	}
-	return out
-}
-
 type fileReplaceObserved struct {
 	// Pending is how many matches would change the file.
 	Pending int `json:"pending"`
 }
 
-type fileReplaceData struct {
-	// Backup is the file's content just before Create first changed it, at
-	// backupPath(c, "file_replace "+ID, path); empty when Create changed
-	// nothing.
-	Backup string `json:"backup,omitempty"`
-	// File is the file Create changed: path with its symlinks resolved.
-	// Removal puts the text back there, wherever path leads by then: a link
-	// pointed at another file since must not get this file's original.
-	File string `json:"file,omitempty"`
-}
-
 type fileReplaceImpl struct{}
 
 // FileReplace replaces every match of a regular expression in a text file.
-var FileReplace = resource.Define[FileReplaceSpec, fileReplaceObserved, fileReplaceData]("file_replace",
-	"Every match of a regular expression in a text file, replaced; the rest of the file is left alone, so packages and people can edit it too. Changing path, regexp or replacement puts the old text back first. Removing it puts back the text it replaced when first applied, except text changed since, and keeps every other change to the file. One that rewrites text another file_replace wrote lists that one in depends_on, so removing both undoes the later edit first and puts the original back.",
+var FileReplace = resource.Define[FileReplaceSpec, fileReplaceObserved, struct{}]("file_replace",
+	"Every match of a regular expression in a text file, replaced; the rest of the file is left alone, so packages and people can edit it too. A changed regexp or replacement works on the file as it is: text replaced before stays, unless the new regexp matches it. Removing it leaves the text as it is.",
 	false, fileReplaceImpl{})
 
 func (fileReplaceImpl) ID(s *FileReplaceSpec) string { return s.id() }
@@ -447,8 +258,6 @@ func (fileReplaceImpl) Desired(c *resource.Ctx, s *FileReplaceSpec) (fileReplace
 	return fileReplaceObserved{}, nil
 }
 
-// Preview diffs the file as it is now; a replace first puts the old
-// resource's text back.
 func (fileReplaceImpl) Preview(c *resource.Ctx, s *FileReplaceSpec) (resource.Preview, error) {
 	current, _, err := readText(s.Path)
 	if err != nil {
@@ -470,47 +279,24 @@ func (fileReplaceImpl) SecretPaths(c *resource.Ctx, s *FileReplaceSpec) []string
 	return followLinks(s.Path)
 }
 
-// Create replaces the matches in the file as it is, keeping what it found
-// as the backup Delete merges from. A failed write removes the backup.
-func (fileReplaceImpl) Create(c *resource.Ctx, s *FileReplaceSpec, _ *fileReplaceObserved) (fileReplaceData, error) {
-	var d fileReplaceData
-	if _, exists, err := readText(s.Path); err != nil {
-		return d, err
-	} else if !exists {
-		return d, fmt.Errorf("%s does not exist: make the resource that provides it run first (depends_on)", s.Path)
+// Setting: a regexp finds text by a pattern, and what it replaced is not
+// kept, so there is nothing to adopt or to delete.
+func (fileReplaceImpl) Setting(c *resource.Ctx, s *FileReplaceSpec) bool { return true }
+
+func (fileReplaceImpl) Create(c *resource.Ctx, s *FileReplaceSpec, existing *fileReplaceObserved) (struct{}, error) {
+	var none struct{}
+	if existing == nil {
+		return none, fmt.Errorf("%s does not exist: make the resource that provides it run first (depends_on)", s.Path)
 	}
-	file, err := filepath.EvalSymlinks(s.Path)
-	if err != nil {
-		return d, err
-	}
-	_, err = editFile(file, nil, s.Validate, func(old []byte) ([]byte, error) {
-		out, pending, err := s.replace(old)
-		if err != nil || pending == 0 {
-			return old, err
-		}
-		if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
-			return nil, err
-		}
-		backup := backupPath(c, "file_replace "+s.id(), s.Path)
-		if err := os.WriteFile(backup, old, 0o600); err != nil {
-			return nil, fmt.Errorf("back up %s: %w", s.Path, err)
-		}
-		d.Backup, d.File = backup, file
-		return out, nil
-	})
-	if err != nil {
-		if d.Backup != "" {
-			os.Remove(d.Backup)
-		}
-		return fileReplaceData{}, err
-	}
-	return d, nil
+	return none, s.apply()
 }
 
-// Update replaces matching text that came back. The undo data stays as
-// Create recorded it, so these replacements stay when the resource is
-// removed.
-func (fileReplaceImpl) Update(c *resource.Ctx, s *FileReplaceSpec, _ fileReplaceObserved, _ fileReplaceData) error {
+func (fileReplaceImpl) Update(c *resource.Ctx, s *FileReplaceSpec, _ fileReplaceObserved, _ struct{}) error {
+	return s.apply()
+}
+
+// apply replaces the matches in the file as it is.
+func (s *FileReplaceSpec) apply() error {
 	_, err := editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) {
 		out, _, err := s.replace(old)
 		return out, err
@@ -518,56 +304,8 @@ func (fileReplaceImpl) Update(c *resource.Ctx, s *FileReplaceSpec, _ fileReplace
 	return err
 }
 
-// Delete puts back the text Create replaced in the file it changed, from
-// the undo data alone, keeping every other change made to the file since.
-// s is the spec that wrote the file: a change of path, regexp or
-// replacement replaces the resource.
-func (fileReplaceImpl) Delete(c *resource.Ctx, s *FileReplaceSpec, d fileReplaceData) error {
-	if d.Backup == "" {
-		return nil
-	}
-	orig, err := os.ReadFile(d.Backup)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil // put back by an earlier run
-	}
-	if err != nil {
-		return fmt.Errorf("read backup: %w", err)
-	}
-	if _, err := os.Stat(d.File); errors.Is(err, fs.ErrNotExist) {
-		c.Logf("%s is gone: nothing to put back", d.File)
-		return removeFile(d.Backup)
-	}
-	mine, _, err := s.replace(orig)
-	if err != nil {
-		return err
-	}
-	var left []undoLeft
-	_, err = editFile(d.File, nil, s.Validate, func(cur []byte) (out []byte, err error) {
-		out, left, err = revert(orig, mine, cur)
-		return out, err
-	})
-	if err != nil {
-		return removalRejected(d.File, err)
-	}
-	// The lines are quoted without their last line break, which the file's
-	// last line may not have.
-	for _, l := range left {
-		was, wrote := strings.TrimSuffix(l.Orig, "\n"), strings.TrimSuffix(l.Mine, "\n")
-		switch {
-		case s.Sensitive && l.Mine == "":
-			c.Logf("%s: did not put back text tend deleted: the lines around it were changed since", d.File)
-		case s.Sensitive:
-			c.Logf("%s: did not put back text tend replaced: what tend wrote there was changed since", d.File)
-		case l.Orig == "":
-			c.Logf("%s: left %q as it is: changed since tend wrote it", d.File, wrote)
-		case l.Mine == "":
-			c.Logf("%s: did not put back %q, which tend deleted: the lines around it were changed since", d.File, was)
-		default:
-			c.Logf("%s: did not put back %q: %q, which tend wrote there, was changed since", d.File, was, wrote)
-		}
-	}
-	return removeFile(d.Backup)
-}
+// Delete leaves the replaced text.
+func (fileReplaceImpl) Delete(c *resource.Ctx, s *FileReplaceSpec, _ struct{}) error { return nil }
 
 // ManagedPaths keeps the file from a directory that purges: the path, and
 // when it is a symlink or passes through one, the links on the way and the
@@ -575,8 +313,3 @@ func (fileReplaceImpl) Delete(c *resource.Ctx, s *FileReplaceSpec, d fileReplace
 func (fileReplaceImpl) ManagedPaths(c *resource.Ctx, s *FileReplaceSpec) ([]string, error) {
 	return followLinks(s.Path), nil
 }
-
-// DeleteBeforeReplace: the new resource must not back up the old one's
-// replacements as the original, or the old one's removal would revert text
-// the new one keeps.
-func (fileReplaceImpl) DeleteBeforeReplace() {}
