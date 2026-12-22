@@ -1,0 +1,1047 @@
+package e2e
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+)
+
+// supervisorFiles are the main configuration of the host's supervisor and
+// the file of the program name.
+func supervisorFiles(h *host, name string) (conf, path string) {
+	if h.family == "debian" {
+		return "/etc/supervisor/supervisord.conf", "/etc/supervisor/conf.d/" + name + ".conf"
+	}
+	return "/etc/supervisord.conf", "/etc/supervisord.d/" + name + ".ini"
+}
+
+// supervisor installs supervisor, EPEL first on the RHEL family but
+// Fedora, starts supervisord, and waits up to 30 s until it answers.
+func (h *host) supervisor() {
+	h.t.Helper()
+	if h.family == "rhel" && h.os.ID != "fedora" {
+		h.install("epel-release")
+	}
+	h.install("supervisor")
+	conf, _ := supervisorFiles(h, "")
+	if h.family == "debian" {
+		h.daemon("supervisor", "supervisord -c "+conf)
+	} else {
+		h.daemon("supervisord", "supervisord -c "+conf)
+	}
+	for i := 0; h.root("supervisorctl -c "+conf+" pid").Run() != nil; i++ {
+		if i == 300 {
+			h.t.Fatalf("supervisord does not answer: %s", h.supervisorctl("pid"))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// supervisorShutdown stops supervisord, if it runs, and waits up to 30 s
+// until it is gone: supervisorctl then finds no socket, or nobody behind
+// it.
+func (h *host) supervisorShutdown() {
+	h.t.Helper()
+	h.supervisorctl("shutdown")
+	for i := 0; ; i++ {
+		out := h.supervisorctl("pid")
+		if strings.HasPrefix(out, "unix://") {
+			return
+		}
+		if i == 300 {
+			h.t.Fatalf("supervisord does not stop: %s", out)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// supervisorctl runs supervisorctl with the main configuration and returns
+// its output, whatever its exit status.
+func (h *host) supervisorctl(args string) string {
+	h.t.Helper()
+	conf, _ := supervisorFiles(h, "")
+	out, _ := h.root("supervisorctl -c " + conf + " " + args).CombinedOutput()
+	return string(out)
+}
+
+// processOf reports whether a name in supervisorctl status is a process
+// of the program: the program itself, or <name>:<process>.
+func processOf(f, name string) bool {
+	proc, ok := strings.CutPrefix(f, name+":")
+	return f == name || (ok && proc != "")
+}
+
+// programStates are the states of the program's processes, in order: none
+// when supervisord has no such group.
+func (h *host) programStates(name string) []string {
+	h.t.Helper()
+	var states []string
+	for line := range strings.Lines(h.supervisorctl("status " + name + ":*")) {
+		if f := strings.Fields(line); len(f) >= 2 && processOf(f[0], name) {
+			states = append(states, f[1])
+		}
+	}
+	return states
+}
+
+// runningPids waits up to 30 s for every process of the program to be
+// RUNNING, and returns their pids, in order.
+func (h *host) runningPids(name string) []string {
+	h.t.Helper()
+	for i := 0; ; i++ {
+		out := h.supervisorctl("status " + name + ":*")
+		var pids []string
+		all := true
+		for line := range strings.Lines(out) {
+			f := strings.Fields(line)
+			if len(f) < 2 || !processOf(f[0], name) {
+				continue
+			}
+			if f[1] != "RUNNING" || len(f) < 4 || f[2] != "pid" {
+				all = false
+				continue
+			}
+			pids = append(pids, strings.TrimSuffix(f[3], ","))
+		}
+		if all && len(pids) > 0 {
+			return pids
+		}
+		if i == 300 {
+			h.t.Fatalf("%s is not running: %s", name, out)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// supervisorApplyErr plans and applies g, and returns the apply's error.
+func supervisorApplyErr(h *host, g *graph.Graph) error {
+	h.t.Helper()
+	_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+	return err
+}
+
+// supervisorInstalled is whether supervisor's package is installed, with
+// whether its service starts at boot, and whether supervisord runs, to
+// compare before and after a test that installs them. A package removed
+// but for its configuration files counts as not installed: its service is
+// then masked on the Debian family (dh_installsystemd's postrm), or gone.
+func supervisorInstalled(h *host) string {
+	h.t.Helper()
+	unit := "supervisord"
+	pkg := "rpm -q supervisor >/dev/null 2>&1"
+	if h.family == "debian" {
+		unit, pkg = "supervisor", "test \"$(dpkg-query -W -f '${db:Status-Status}' supervisor 2>/dev/null)\" = installed"
+	}
+	return h.sh("if " + pkg + "; then echo installed; systemctl is-enabled " + unit + " 2>&1; else echo absent; fi; systemctl is-active " + unit + " 2>&1; true")
+}
+
+// TestSupervisorProgramInstalledInTheSameApply comes first in this file:
+// on a new droplet it then runs before the other tests install supervisor,
+// so the apply installs it. After them, it adopts their supervisor.
+func TestSupervisorProgramInstalledInTheSameApply(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		// The configuration of supervisor_program's documentation, on both
+		// families.
+		before := supervisorInstalled(h)
+		t.Logf("supervisor before the apply: %q", before)
+		g := h.graph(`
+dnf_package "epel" {
+  when = host.os.family == "rhel" && host.os.id != "fedora"
+  name = "epel-release"
+}
+
+dnf_package "supervisor" {
+  when       = host.os.family == "rhel"
+  name       = "supervisor"
+  depends_on = [dnf_package.epel]
+}
+
+apt_package "supervisor" {
+  when = host.os.family == "debian"
+  name = "supervisor"
+}
+
+systemd_service "supervisord" {
+  name       = host.os.family == "debian" ? "supervisor" : "supervisord"
+  depends_on = [apt_package.supervisor, dnf_package.supervisor]
+}
+
+user "app" {
+  name = "tend-app"
+}
+
+supervisor_program "worker" {
+  name       = "tend-worker"
+  command    = "sleep infinity"
+  settings   = { user = user.app.name }
+  depends_on = [systemd_service.supervisord]
+}`)
+		h.apply(g)
+		pid := h.runningPids("tend-worker")[0]
+		if got := h.sh("stat -c %U /proc/" + pid); got != "tend-app\n" {
+			t.Fatalf("runs as %q", got)
+		}
+
+		h.apply(h.graph(""))
+		if _, path := supervisorFiles(h, "tend-worker"); h.exists(path) {
+			t.Fatal("file left behind")
+		}
+		if after := supervisorInstalled(h); after != before {
+			t.Fatalf("supervisor before:\n%s\nafter:\n%s", before, after)
+		}
+	})
+}
+
+func TestSupervisorProgramLifecycle(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		_, path := supervisorFiles(h, "tend-sleep")
+		cfg := func(name, greeting, extra string) *graph.Graph {
+			return h.graph(`
+supervisor_program "sleep" {
+  name        = "` + name + `"
+  command     = "sleep infinity"
+  environment = { GREETING = "` + greeting + `" }
+  ` + extra + `
+}`)
+		}
+		greeting := func(pid, want string) {
+			t.Helper()
+			if got := h.sh("tr '\\0' '\\n' < /proc/" + pid + "/environ | grep '^GREETING='"); got != "GREETING="+want+"\n" {
+				t.Fatalf("environment: %q, want %q", got, want)
+			}
+		}
+
+		// The plan shows the file, unless the program is sensitive.
+		p := h.plan(cfg("tend-sleep", `50% \"hi\" there`, ""))
+		if summary(p) != "supervisor_program.sleep:create" || !strings.Contains(p.Changes[0].TextDiff, "+command=sleep infinity\n") {
+			t.Fatalf("plan: %+v", p.Changes)
+		}
+		if p := h.plan(cfg("tend-sleep", `50% \"hi\" there`, "sensitive = true")); !p.Changes[0].Sensitive || p.Changes[0].TextDiff != "" {
+			t.Fatalf("sensitive: %+v", p.Changes)
+		}
+
+		if got := summary(h.apply(cfg("tend-sleep", `50% \"hi\" there`, ""))); got != "supervisor_program.sleep:create" {
+			t.Fatalf("got %s", got)
+		}
+		want := "[program:tend-sleep]\ncommand=sleep infinity\nautostart=true\nenvironment=GREETING='50%% \"hi\" there'\n"
+		if got := h.sh("cat " + path); got != want {
+			t.Fatalf("file:\n%s\nwant\n%s", got, want)
+		}
+		if got := h.sh("stat -c '%a %U %G' " + path); got != "600 root root\n" {
+			t.Fatalf("file mode: %q", got)
+		}
+		pid := h.runningPids("tend-sleep")[0]
+		greeting(pid, `50% "hi" there`)
+
+		// A new environment restarts it.
+		if got := summary(h.apply(cfg("tend-sleep", "hello", ""))); got != "supervisor_program.sleep:update" {
+			t.Fatalf("got %s", got)
+		}
+		again := h.runningPids("tend-sleep")[0]
+		if again == pid {
+			t.Fatal("not restarted for its new environment")
+		}
+		greeting(again, "hello")
+
+		// Stopped by hand: drift on running, and the apply starts it.
+		h.supervisorctl("stop tend-sleep")
+		p = h.plan(cfg("tend-sleep", "hello", ""))
+		if len(p.Drift) != 1 || len(p.Drift[0].Diff) != 1 || p.Drift[0].Diff[0].Attr != "running" || summary(p) != "supervisor_program.sleep:update" {
+			t.Fatalf("drift: %+v", p)
+		}
+		h.apply(cfg("tend-sleep", "hello", ""))
+		h.runningPids("tend-sleep")
+
+		// Edited by hand: drift on config_sha256, and the apply writes it back.
+		h.sh("echo 'user=nobody' >> " + path)
+		p = h.plan(cfg("tend-sleep", "hello", ""))
+		if len(p.Drift) != 1 || len(p.Drift[0].Diff) != 1 || p.Drift[0].Diff[0].Attr != "config_sha256" || summary(p) != "supervisor_program.sleep:update" {
+			t.Fatalf("drift: %+v", p)
+		}
+		h.apply(cfg("tend-sleep", "hello", ""))
+		if got := h.sh("cat " + path); got != "[program:tend-sleep]\ncommand=sleep infinity\nautostart=true\nenvironment=GREETING=\"hello\"\n" {
+			t.Fatalf("file: %q", got)
+		}
+
+		// Removed from supervisord by hand: the apply adds it again.
+		h.supervisorctl("stop tend-sleep")
+		h.supervisorctl("remove tend-sleep")
+		if got := summary(h.apply(cfg("tend-sleep", "hello", ""))); got != "supervisor_program.sleep:update" {
+			t.Fatalf("got %s", got)
+		}
+		h.runningPids("tend-sleep")
+
+		// running = false stops it, also at supervisord's next start.
+		h.apply(cfg("tend-sleep", "hello", "running = false"))
+		if got := h.programStates("tend-sleep"); !slices.Equal(got, []string{"STOPPED"}) {
+			t.Fatalf("states: %q", got)
+		}
+		if !strings.Contains(h.sh("cat "+path), "\nautostart=false\n") {
+			t.Fatal("autostart is not false")
+		}
+
+		// Another name replaces it: the new program first, then the old one
+		// goes.
+		if got := summary(h.apply(cfg("tend-sleep2", "hello", ""))); got != "supervisor_program.sleep:replace" {
+			t.Fatalf("got %s", got)
+		}
+		_, path2 := supervisorFiles(h, "tend-sleep2")
+		h.runningPids("tend-sleep2")
+		if h.exists(path) || h.programStates("tend-sleep") != nil {
+			t.Fatal("the old program is left behind")
+		}
+
+		// Removed: stopped, unloaded and deleted.
+		if got := summary(h.apply(h.graph(""))); got != "supervisor_program.sleep:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if h.exists(path2) {
+			t.Fatal("file left behind")
+		}
+		if got := h.supervisorctl("status tend-sleep2:*"); got != "tend-sleep2: ERROR (no such group)\n" {
+			t.Fatalf("still loaded: %q", got)
+		}
+	})
+}
+
+func TestSupervisorProgramAdoptedIsRestored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		conf, path := supervisorFiles(h, "tend-adopt")
+		ctl := "supervisorctl -c " + conf + " "
+		const original = "[program:tend-adopt]\ncommand=sleep 1000\n"
+		// A program the application's repository ships, linked into place.
+		h.fixture("mkdir -p /srv && printf '"+strings.ReplaceAll(original, "\n", `\n`)+"' > /srv/tend-adopt.conf && ln -s /srv/tend-adopt.conf "+path+" && "+ctl+"update tend-adopt",
+			"rm -f "+path+" /srv/tend-adopt.conf; "+ctl+"update tend-adopt || true")
+		sum := sha256.Sum256([]byte(path))
+		backup := "/var/lib/tend/backups/" + hex.EncodeToString(sum[:])[:16] + "-" + filepath.Base(path)
+		g := h.graph(`
+supervisor_program "adopt" {
+  name    = "tend-adopt"
+  command = "sleep 2000"
+}`)
+		// The command line: coreutils' single binary on EL9 runs sleep as
+		// "/usr/bin/coreutils --coreutils-prog-shebang=sleep /usr/bin/sleep".
+		cmdline := func(pid string) string {
+			t.Helper()
+			return h.sh("tr '\\0' ' ' < /proc/" + pid + "/cmdline")
+		}
+
+		for _, stopped := range []bool{false, true} {
+			if stopped {
+				h.sh(ctl + "stop tend-adopt")
+			}
+			if got := summary(h.apply(g)); got != "supervisor_program.adopt:create(adopt)" {
+				t.Fatalf("got %s", got)
+			}
+			if got := h.sh("test ! -L " + path + " && cat " + path); got != "[program:tend-adopt]\ncommand=sleep 2000\nautostart=true\n" {
+				t.Fatalf("file: %q", got)
+			}
+			if got := cmdline(h.runningPids("tend-adopt")[0]); !strings.HasSuffix(got, "sleep 2000 ") {
+				t.Fatalf("command: %q", got)
+			}
+
+			// Removed: the link is back, the original program runs, or, when
+			// it was stopped, stays unloaded, since loading its file would
+			// start it; no backup is left.
+			h.apply(h.graph(""))
+			if got := h.sh("readlink " + path); got != "/srv/tend-adopt.conf\n" {
+				t.Fatalf("link: %q", got)
+			}
+			if got := h.sh("cat /srv/tend-adopt.conf"); got != original {
+				t.Fatalf("original: %q", got)
+			}
+			if h.exists(backup) {
+				t.Fatal("backup left behind")
+			}
+			if stopped {
+				if got := h.supervisorctl("status tend-adopt:*"); got != "tend-adopt: ERROR (no such group)\n" {
+					t.Fatalf("not unloaded: %q", got)
+				}
+			} else if got := cmdline(h.runningPids("tend-adopt")[0]); !strings.HasSuffix(got, "sleep 1000 ") {
+				t.Fatalf("command: %q", got)
+			}
+		}
+	})
+}
+
+func TestSupervisorProgramNumprocs(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		cfg := func(running string) *graph.Graph {
+			return h.graph(`
+supervisor_program "pool" {
+  name     = "tend-pool"
+  command  = "sleep infinity"
+  settings = { numprocs = 2, process_name = "%(program_name)s_%(process_num)02d" }
+  running  = ` + running + `
+}`)
+		}
+		h.apply(cfg("true"))
+		if got := h.runningPids("tend-pool"); len(got) != 2 {
+			t.Fatalf("pids: %q", got)
+		}
+
+		// One stopped by hand: drift on running; the apply starts it and
+		// leaves the other alone.
+		other := h.runningPids("tend-pool")[1]
+		h.supervisorctl("stop tend-pool:tend-pool_00")
+		p := h.plan(cfg("true"))
+		if len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "running" || summary(p) != "supervisor_program.pool:update" {
+			t.Fatalf("drift: %+v", p)
+		}
+		h.apply(cfg("true"))
+		if got := h.runningPids("tend-pool"); len(got) != 2 || got[1] != other {
+			t.Fatalf("pids: %q, the second was %s", got, other)
+		}
+
+		// running = false stops both.
+		h.apply(cfg("false"))
+		if got := h.programStates("tend-pool"); !slices.Equal(got, []string{"STOPPED", "STOPPED"}) {
+			t.Fatalf("states: %q", got)
+		}
+		// One started by hand: drift, and the apply stops it.
+		h.supervisorctl("start tend-pool:tend-pool_01")
+		if p := h.plan(cfg("false")); len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "running" {
+			t.Fatalf("drift: %+v", p)
+		}
+		h.apply(cfg("false"))
+		if got := h.programStates("tend-pool"); !slices.Equal(got, []string{"STOPPED", "STOPPED"}) {
+			t.Fatalf("states: %q", got)
+		}
+	})
+}
+
+func TestSupervisorProgramTriggers(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		h.fixture("true", "rm -f /tmp/tend-hup")
+		cfg := func(content, extra string) *graph.Graph {
+			return h.graph(`
+file "conf" {
+  path    = "/etc/tend-trigger.conf"
+  content = "` + content + `"
+}
+
+supervisor_program "x" {
+  name     = "tend-trigger"
+  command  = "sh -c 'trap \"echo hup >> /tmp/tend-hup\" HUP; while :; do sleep 0.2; done'"
+  triggers = [file.conf]
+  ` + extra + `
+}`)
+		}
+		h.apply(cfg("one", ""))
+		pid := h.runningPids("tend-trigger")[0]
+
+		// A change in triggers restarts it.
+		if got := summary(h.apply(cfg("two", ""))); got != "file.conf:update supervisor_program.x:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		again := h.runningPids("tend-trigger")[0]
+		if again == pid {
+			t.Fatal("not restarted")
+		}
+
+		// With trigger_signal, it gets the signal instead.
+		h.apply(cfg("two", `trigger_signal = "HUP"`))
+		pid = h.runningPids("tend-trigger")[0]
+		if got := summary(h.apply(cfg("three", `trigger_signal = "HUP"`))); got != "file.conf:update supervisor_program.x:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		for i := 0; !h.exists("/tmp/tend-hup"); i++ {
+			if i == 50 {
+				t.Fatal("the program did not get SIGHUP")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if got := h.runningPids("tend-trigger")[0]; got != pid {
+			t.Fatalf("restarted: pid %s, was %s", got, pid)
+		}
+
+		// Not running: a trigger does nothing.
+		h.apply(cfg("three", "running = false"))
+		h.apply(cfg("four", "running = false"))
+		if got := h.programStates("tend-trigger"); !slices.Equal(got, []string{"STOPPED"}) {
+			t.Fatalf("states: %q", got)
+		}
+	})
+}
+
+func TestSupervisorProgramRejectsConfig(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		conf, _ := supervisorFiles(h, "")
+		ctl := "supervisorctl -c " + conf + " "
+		other := `
+supervisor_program "other" {
+  name    = "tend-other"
+  command = "sleep infinity"
+}`
+		h.apply(h.graph(other))
+		pid := h.runningPids("tend-other")[0]
+		unchanged := func() {
+			t.Helper()
+			if got := h.runningPids("tend-other"); !slices.Equal(got, []string{pid}) {
+				t.Fatalf("the other program changed: %q, was %s", got, pid)
+			}
+		}
+		// absent says the program has no file, and supervisord no group.
+		absent := func(name string) {
+			t.Helper()
+			if _, path := supervisorFiles(h, name); h.exists(path) {
+				t.Fatalf("%s is left behind", path)
+			}
+			if got := h.supervisorctl("status " + name + ":*"); got != name+": ERROR (no such group)\n" {
+				t.Fatalf("%s is loaded: %q", name, got)
+			}
+		}
+
+		// supervisord rejects a user that does not exist: nothing is left.
+		err := supervisorApplyErr(h, h.graph(other+`
+supervisor_program "bad" {
+  name     = "tend-bad"
+  command  = "sleep infinity"
+  settings = { user = "tend-nosuch" }
+}`))
+		if err == nil || !strings.Contains(err.Error(), "Invalid user name tend-nosuch") {
+			t.Fatalf("got %v", err)
+		}
+		absent("tend-bad")
+		unchanged()
+
+		// A section of the name in another file: refused before anything is
+		// written.
+		_, dup := supervisorFiles(h, "tend-dupx")
+		h.fixture("printf '[program:tend-dup]\\ncommand=sleep 1\\nautostart=false\\n' > "+dup, "rm -f "+dup+"; "+ctl+"update tend-dup || true")
+		err = supervisorApplyErr(h, h.graph(other+`
+supervisor_program "dup" {
+  name    = "tend-dup"
+  command = "sleep infinity"
+}`))
+		if want := dup + " also defines [program:tend-dup]; supervisor would merge them: remove it there"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got %v, want %q", err, want)
+		}
+		if _, path := supervisorFiles(h, "tend-dup"); h.exists(path) {
+			t.Fatalf("%s written", path)
+		}
+		h.sh("rm -f " + dup)
+
+		// Another file supervisord rejects fails every update: the new
+		// program is rolled back, and the host is as it was.
+		_, broken := supervisorFiles(h, "tend-broken")
+		h.fixture("printf '[program:tend-broken]\\ncommand=sleep 1\\nnumprocs=two\\n' > "+broken, "rm -f "+broken)
+		err = supervisorApplyErr(h, h.graph(other+`
+supervisor_program "new" {
+  name    = "tend-new"
+  command = "sleep infinity"
+}`))
+		if err == nil || !strings.Contains(err.Error(), "supervisord rejects its configuration") || !strings.Contains(err.Error(), broken) {
+			t.Fatalf("got %v", err)
+		}
+		absent("tend-new")
+		if got := h.supervisorctl("status tend-broken:*"); got != "tend-broken: ERROR (no such group)\n" {
+			t.Fatalf("tend-broken is loaded: %q", got)
+		}
+		unchanged()
+		h.sh("rm -f " + broken)
+		if p := h.plan(h.graph(other)); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan: %+v", p)
+		}
+
+		// An adopted program whose command cannot start: the file tend
+		// writes is the original's, so update leaves it stopped, and start
+		// fails. The Create undoes itself: the original is back, and not
+		// running; it stays unloaded, since loading it would start it.
+		const nocmd = "[program:tend-nocmd]\ncommand=/nonexistent/tend-cmd\nautostart=true\n"
+		_, path := supervisorFiles(h, "tend-nocmd")
+		h.fixture("printf '"+strings.ReplaceAll(nocmd, "\n", `\n`)+"' > "+path+" && "+ctl+"update tend-nocmd && "+ctl+"stop tend-nocmd",
+			"rm -f "+path+"; "+ctl+"update tend-nocmd || true")
+		g := h.graph(other + `
+supervisor_program "nocmd" {
+  name    = "tend-nocmd"
+  command = "/nonexistent/tend-cmd"
+}`)
+		if got := summary(h.plan(g)); got != "supervisor_program.nocmd:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if err := supervisorApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "tend-nocmd: ERROR (no such file)") {
+			t.Fatalf("got %v", err)
+		}
+		if got := h.sh("test ! -L " + path + " && cat " + path); got != nocmd {
+			t.Fatalf("file: %q", got)
+		}
+		if got := h.supervisorctl("status tend-nocmd:*"); got != "tend-nocmd: ERROR (no such group)\n" {
+			t.Fatalf("status: %q", got)
+		}
+		if got := h.sh("ls -A /var/lib/tend/backups 2>/dev/null | grep -c tend-nocmd || true"); got != "0\n" {
+			t.Fatalf("backups: %q", got)
+		}
+		if got := summary(h.plan(g)); got != "supervisor_program.nocmd:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		unchanged()
+	})
+}
+
+func TestSupervisorProgramNeedsSupervisord(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		if h.shared {
+			t.Skip("installs supervisor and stops supervisord: containers only")
+		}
+		_, path := supervisorFiles(h, "tend-sleep")
+		g := h.graph(`
+supervisor_program "sleep" {
+  name    = "tend-sleep"
+  command = "sleep infinity"
+}`)
+		// Without supervisor, the plan works, and the apply says what is
+		// missing, writing nothing.
+		if got := summary(h.plan(g)); got != "supervisor_program.sleep:create" {
+			t.Fatalf("got %s", got)
+		}
+		err := supervisorApplyErr(h, g)
+		if err == nil || !strings.Contains(err.Error(), "supervisor is not installed: install it first, with an apt_package or dnf_package in depends_on") {
+			t.Fatalf("got %v", err)
+		}
+		if h.exists(path) {
+			t.Fatal("file written")
+		}
+
+		// Installed, with supervisord stopped.
+		if h.family == "rhel" && h.os.ID != "fedora" {
+			h.install("epel-release")
+		}
+		h.install("supervisor")
+		h.supervisorShutdown()
+		if got := summary(h.plan(g)); got != "supervisor_program.sleep:create" {
+			t.Fatalf("got %s", got)
+		}
+		err = supervisorApplyErr(h, g)
+		if err == nil || !strings.Contains(err.Error(), `supervisord is not running: add systemd_service "supervisor" (Debian family) or "supervisord" (RHEL family) to depends_on`) {
+			t.Fatalf("got %v", err)
+		}
+		if h.exists(path) {
+			t.Fatal("file written")
+		}
+
+		// supervisord runs, but the program's directory is gone: the apply
+		// says so, creating nothing.
+		h.supervisor()
+		dir := filepath.Dir(path)
+		h.sh("mv " + dir + " " + dir + ".tend-moved")
+		err = supervisorApplyErr(h, g)
+		if want := "parent directory " + dir + " does not exist: create it first, with a directory resource in depends_on"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got %v, want %q", err, want)
+		}
+		if h.exists(dir) {
+			t.Fatalf("%s created", dir)
+		}
+		h.sh("mv " + dir + ".tend-moved " + dir)
+
+		// Created, then supervisord stops: plans still work, and removing
+		// the program deletes its file, which its next start does not load.
+		h.apply(g)
+		h.supervisorShutdown()
+		if p := h.plan(g); len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "running" {
+			t.Fatalf("plan while supervisord is down: %+v", p)
+		}
+		if got := summary(h.apply(h.graph(""))); got != "supervisor_program.sleep:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if h.exists(path) {
+			t.Fatal("file left behind")
+		}
+	})
+}
+
+func TestSupervisorProgramSurvivesReboot(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.supervisor()
+		_, path := supervisorFiles(h, "tend-sleep")
+		g := h.graph(`
+supervisor_program "sleep" {
+  name    = "tend-sleep"
+  command = "sleep infinity"
+}`)
+		h.apply(g)
+		pid := h.runningPids("tend-sleep")[0]
+
+		h.reboot()
+		if got := h.runningPids("tend-sleep")[0]; got == pid {
+			t.Fatalf("pid %s after a reboot", got)
+		}
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan after the reboot: %+v", p)
+		}
+
+		h.apply(h.graph(""))
+		if h.exists(path) {
+			t.Fatal("file left behind")
+		}
+	})
+}
+
+// An adopted program that did not run is restored without running its
+// command: one whose file starts it (autostart, the default) stays
+// unloaded, one with autostart off is loaded, stopped.
+func TestSupervisorProgramAdoptedStoppedNeverRuns(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		conf, onPath := supervisorFiles(h, "tend-astop")
+		_, offPath := supervisorFiles(h, "tend-aoff")
+		ctl := "supervisorctl -c " + conf + " "
+		// Each start of the originals' command adds a line to its marker.
+		marker := func(name string) string { return "/var/tmp/" + name + "-starts" }
+		command := func(name string) string {
+			return "command=sh -c 'echo start >> " + marker(name) + "; exec sleep 1000'\n"
+		}
+		starts := func(name string) string {
+			t.Helper()
+			return strings.TrimSpace(h.sh("cat " + marker(name) + " 2>/dev/null | wc -l"))
+		}
+		on := "[program:tend-astop]\n" + command("tend-astop")
+		off := "[program:tend-aoff]\n" + command("tend-aoff") + "autostart=false\n"
+		h.fixture("printf %s "+quote(on)+" > "+onPath+" && printf %s "+quote(off)+" > "+offPath+" && "+ctl+"update tend-astop tend-aoff",
+			"rm -f "+onPath+" "+offPath+" "+marker("tend-astop")+" "+marker("tend-aoff")+"; "+ctl+"update tend-astop tend-aoff || true")
+		// tend-astop ran and was stopped by hand; tend-aoff never started.
+		h.runningPids("tend-astop")
+		h.sh(ctl + "stop tend-astop")
+		if got := h.programStates("tend-aoff"); !slices.Equal(got, []string{"STOPPED"}) {
+			t.Fatalf("tend-aoff: %q", got)
+		}
+
+		g := h.graph(`
+supervisor_program "on" {
+  name    = "tend-astop"
+  command = "sleep 2000"
+  running = false
+}
+
+supervisor_program "off" {
+  name    = "tend-aoff"
+  command = "sleep 2000"
+}`)
+		if got := attrSorted(summary(h.apply(g))); got != "supervisor_program.off:create(adopt) supervisor_program.on:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.runningPids("tend-aoff")
+		h.apply(h.graph(""))
+		if got := h.sh("cat " + onPath + " " + offPath); got != on+off {
+			t.Fatalf("not restored: %q", got)
+		}
+		if got := h.supervisorctl("status tend-astop:*"); got != "tend-astop: ERROR (no such group)\n" {
+			t.Fatalf("tend-astop is loaded: %q", got)
+		}
+		if got := h.programStates("tend-aoff"); !slices.Equal(got, []string{"STOPPED"}) {
+			t.Fatalf("tend-aoff: %q", got)
+		}
+		if got := starts("tend-astop") + " " + starts("tend-aoff"); got != "1 0" {
+			t.Fatalf("the originals' commands ran %q times; before tend: 1 and 0", got)
+		}
+	})
+}
+
+// An adopted file that defines no program, commented out or a link to a
+// file not deployed yet, is put back on removal, and supervisord has no
+// group of its name, as before.
+func TestSupervisorProgramAdoptedWithoutProgram(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		_, empty := supervisorFiles(h, "tend-empty")
+		_, dangling := supervisorFiles(h, "tend-dangle")
+		h.fixture("printf '; disabled for now\\n' > "+empty+" && ln -s /srv/tend-not-deployed.conf "+dangling,
+			"rm -f "+empty+" "+dangling)
+		g := h.graph(`
+supervisor_program "empty" {
+  name    = "tend-empty"
+  command = "sleep infinity"
+}
+
+supervisor_program "dangle" {
+  name    = "tend-dangle"
+  command = "sleep infinity"
+}`)
+		if got := attrSorted(summary(h.apply(g))); got != "supervisor_program.dangle:create(adopt) supervisor_program.empty:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.runningPids("tend-empty")
+		h.runningPids("tend-dangle")
+		if got := attrSorted(summary(h.apply(h.graph("")))); got != "supervisor_program.dangle:delete supervisor_program.empty:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat " + empty + "; readlink " + dangling); got != "; disabled for now\n/srv/tend-not-deployed.conf\n" {
+			t.Fatalf("not restored: %q", got)
+		}
+		for _, name := range []string{"tend-empty", "tend-dangle"} {
+			if got := h.supervisorctl("status " + name + ":*"); got != name+": ERROR (no such group)\n" {
+				t.Fatalf("%s is loaded: %q", name, got)
+			}
+		}
+	})
+}
+
+// Another program's file supervisord rejects fails every reread: tend
+// still starts a program stopped by hand, and removes programs, created or
+// adopted, since none of that needs a reread.
+func TestSupervisorProgramOtherFileBroken(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		conf, path := supervisorFiles(h, "tend-brk")
+		_, adopted := supervisorFiles(h, "tend-brkadopt")
+		_, broken := supervisorFiles(h, "tend-broken")
+		ctl := "supervisorctl -c " + conf + " "
+		const original = "[program:tend-brkadopt]\ncommand=sleep 1000\n"
+		h.fixture("printf %s "+quote(original)+" > "+adopted+" && "+ctl+"update tend-brkadopt && "+ctl+"stop tend-brkadopt",
+			"rm -f "+adopted+"; "+ctl+"update tend-brkadopt || true")
+		g := h.graph(`
+supervisor_program "b" {
+  name    = "tend-brk"
+  command = "sleep infinity"
+}
+
+supervisor_program "a" {
+  name    = "tend-brkadopt"
+  command = "sleep 2000"
+}`)
+		h.apply(g)
+		h.fixture("printf '[program:tend-broken]\\ncommand=sleep 1\\nnumprocs=two\\n' > "+broken, "rm -f "+broken)
+		if out := h.supervisorctl("reread"); !strings.Contains(out, "invalid literal") {
+			t.Fatalf("reread: %q", out)
+		}
+
+		// Stopped by hand: the apply starts it.
+		h.supervisorctl("stop tend-brk")
+		if got := summary(h.plan(g)); got != "supervisor_program.b:update" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(g)
+		h.runningPids("tend-brk")
+
+		// Removed: both are unloaded, the created one's file is gone, the
+		// adopted one's is back.
+		h.apply(h.graph(""))
+		if h.exists(path) {
+			t.Fatal("file left behind")
+		}
+		if got := h.sh("cat " + adopted); got != original {
+			t.Fatalf("not restored: %q", got)
+		}
+		for _, name := range []string{"tend-brk", "tend-brkadopt"} {
+			if got := h.supervisorctl("status " + name + ":*"); got != name+": ERROR (no such group)\n" {
+				t.Fatalf("%s is loaded: %q", name, got)
+			}
+		}
+		h.sh("rm -f " + broken)
+	})
+}
+
+// A trigger leaves alone the processes the same apply started: an update
+// that restarts the program is not followed by a second restart, nor by a
+// signal the new process may not handle yet; a process that was running
+// still gets it.
+func TestSupervisorProgramTriggerAfterUpdate(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		const starts, hups = "/var/tmp/tend-trup-starts", "/var/tmp/tend-trup-hup"
+		h.fixture("true", "rm -f /etc/tend-trup.conf "+starts+" "+hups)
+		cfg := func(content, program string) *graph.Graph {
+			return h.graph(`
+file "conf" {
+  path    = "/etc/tend-trup.conf"
+  content = "` + content + `"
+}
+
+supervisor_program "x" {
+  name     = "tend-trup"
+  triggers = [file.conf]
+` + program + `
+}`)
+		}
+
+		// A restart trigger: the command runs once for the update.
+		restart := func(v string) string {
+			return `  command     = "sh -c 'echo start >> ` + starts + `; exec sleep infinity'"
+  environment = { V = "` + v + `" }`
+		}
+		h.apply(cfg("one", restart("1")))
+		h.runningPids("tend-trup")
+		if got := summary(h.apply(cfg("two", restart("2")))); got != "file.conf:update supervisor_program.x:update" {
+			t.Fatalf("got %s", got)
+		}
+		h.runningPids("tend-trup")
+		if got := h.sh("wc -l < " + starts); strings.TrimSpace(got) != "2" {
+			t.Fatalf("started %s times, want 2: restarted twice", strings.TrimSpace(got))
+		}
+
+		// A signal trigger, to a command that handles HUP only after 2 s:
+		// the restarted process gets no HUP, which would end it.
+		signal := func(v string) string {
+			return `  command        = "sh -c 'sleep 2; trap \"\" HUP; while :; do sleep 0.2; done'"
+  environment    = { V = "` + v + `" }
+  settings       = { startsecs = 0, autorestart = false }
+  trigger_signal = "HUP"`
+		}
+		h.apply(cfg("two", signal("1")))
+		h.runningPids("tend-trup")
+		time.Sleep(3 * time.Second) // the handler is in place
+		if got := summary(h.apply(cfg("three", signal("2")))); got != "file.conf:update supervisor_program.x:update" {
+			t.Fatalf("got %s", got)
+		}
+		time.Sleep(3 * time.Second)
+		if got := h.programStates("tend-trup"); !slices.Equal(got, []string{"RUNNING"}) {
+			t.Fatalf("after an update with a signal trigger: %q", got)
+		}
+
+		// Two processes, one stopped by hand: the apply starts it, and only
+		// the other gets the signal.
+		pool := `  command        = "sh -c 'trap \"echo %(process_num)d >> ` + hups + `\" HUP; while :; do sleep 0.2; done'"
+  settings       = { numprocs = 2, process_name = "%(program_name)s_%(process_num)d" }
+  trigger_signal = "HUP"`
+		h.apply(cfg("three", pool))
+		h.runningPids("tend-trup")
+		h.supervisorctl("stop tend-trup:tend-trup_0")
+		if got := summary(h.plan(cfg("four", pool))); got != "file.conf:update supervisor_program.x:update" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(cfg("four", pool))
+		if got := h.runningPids("tend-trup"); len(got) != 2 {
+			t.Fatalf("pids: %q", got)
+		}
+		for i := 0; !h.exists(hups); i++ {
+			if i == 50 {
+				t.Fatal("no process got SIGHUP")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		time.Sleep(time.Second)
+		if got := h.sh("cat " + hups); got != "1\n" {
+			t.Fatalf("signalled: %q, want process 1 alone", got)
+		}
+	})
+}
+
+// Names as supervisor reads them: the longest name tend takes fits in the
+// names of the files made from it, the program's and its log files; a
+// header with spaces around the name, such as [program: x], is the same
+// program to supervisor: adopted and restored in the program's own file,
+// refused in another.
+func TestSupervisorProgramNames(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		conf, path := supervisorFiles(h, "tend-spaced")
+		ctl := "supervisorctl -c " + conf + " "
+		cfg := func(name, command string) *graph.Graph {
+			return h.graph(`
+supervisor_program "p" {
+  name    = "` + name + `"
+  command = "` + command + `"
+}`)
+		}
+		cmdline := func(name string) string {
+			t.Helper()
+			return h.sh("tr '\\0' ' ' < /proc/" + h.runningPids(name)[0] + "/cmdline")
+		}
+
+		long := "tend-" + strings.Repeat("x", 195)
+		_, longPath := supervisorFiles(h, long)
+		h.apply(cfg(long, "sleep infinity"))
+		h.runningPids(long)
+		h.apply(h.graph(""))
+		if h.exists(longPath) || h.programStates(long) != nil {
+			t.Fatal("the long-named program is left behind")
+		}
+
+		// The program's own file, its header spaced: adopted, and restored.
+		const original = "[program: tend-spaced ]\ncommand=sleep 1000\n"
+		h.fixture("printf %s "+quote(original)+" > "+path+" && "+ctl+"update tend-spaced",
+			"rm -f "+path+"; "+ctl+"update tend-spaced || true")
+		if got := cmdline("tend-spaced"); !strings.HasSuffix(got, "sleep 1000 ") {
+			t.Fatalf("original: %q", got)
+		}
+		if got := summary(h.apply(cfg("tend-spaced", "sleep 2000"))); got != "supervisor_program.p:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := cmdline("tend-spaced"); !strings.HasSuffix(got, "sleep 2000 ") {
+			t.Fatalf("tend's: %q", got)
+		}
+		h.apply(h.graph(""))
+		if got := h.sh("cat " + path); got != original {
+			t.Fatalf("not restored: %q", got)
+		}
+		if got := cmdline("tend-spaced"); !strings.HasSuffix(got, "sleep 1000 ") {
+			t.Fatalf("restored program runs %q", got)
+		}
+
+		// Another file's: refused before anything is written, though
+		// supervisord runs the other file's command.
+		_, other := supervisorFiles(h, "aa-tend-spaced2")
+		_, path2 := supervisorFiles(h, "tend-spaced2")
+		h.fixture("printf '[program: tend-spaced2]\\ncommand=sleep 111\\n' > "+other+" && "+ctl+"update tend-spaced2",
+			"rm -f "+other+"; "+ctl+"update tend-spaced2 || true")
+		h.runningPids("tend-spaced2")
+		err := supervisorApplyErr(h, cfg("tend-spaced2", "sleep 222"))
+		if want := other + " also defines [program: tend-spaced2]; supervisor would merge them: remove it there"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got %v, want %q", err, want)
+		}
+		if h.exists(path2) {
+			t.Fatalf("%s written", path2)
+		}
+	})
+}
+
+// h.daemon's undo puts the unit back as it was, enabled or not, running or
+// not: the Debian family's supervisor package leaves its unit enabled and
+// running, the RHEL family's neither.
+func TestSupervisorProgramDaemonUndo(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if h.family == "rhel" && h.os.ID != "fedora" {
+			h.install("epel-release")
+		}
+		h.install("supervisor")
+		unit := "supervisord"
+		if h.family == "debian" {
+			unit = "supervisor"
+		}
+		state := func() string {
+			t.Helper()
+			return h.sh("systemctl is-enabled " + unit + "; systemctl is-active " + unit + "; true")
+		}
+		// The unit as the test found it, put back at its end.
+		restore := "systemctl disable " + unit
+		if h.root("systemctl -q is-enabled "+unit).Run() == nil {
+			restore = "systemctl enable " + unit
+		}
+		if h.root("systemctl -q is-active "+unit).Run() == nil {
+			restore += " && systemctl start " + unit
+		} else {
+			restore += " && systemctl stop " + unit
+		}
+		h.fixture("true", restore)
+
+		for _, before := range []string{"enable --now", "disable --now"} {
+			h.sh("systemctl " + before + " " + unit)
+			want := state()
+			n := len(h.undo)
+			h.daemon(unit, "")
+			if got := state(); got != "enabled\nactive\n" {
+				t.Fatalf("after h.daemon: %q", got)
+			}
+			undo := slices.Clone(h.undo[n:])
+			h.undo = h.undo[:n]
+			for _, cmd := range slices.Backward(undo) {
+				h.sh(cmd)
+			}
+			if got := state(); got != want {
+				t.Errorf("systemctl %s, then h.daemon and its undo %q: %q, want %q", before, undo, got, want)
+			}
+		}
+	})
+}

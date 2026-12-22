@@ -1,0 +1,143 @@
+package resources
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+)
+
+func TestClassifyLine(t *testing.T) {
+	job := func(schedule, command string) cronLine {
+		return cronLine{kind: cronJob, schedule: schedule, command: command}
+	}
+	variable := func(name, value string) cronLine {
+		return cronLine{kind: cronVariable, name: name, value: value}
+	}
+	for _, tc := range []struct {
+		text string
+		want cronLine
+	}{
+		// pyinfra's fact tests.
+		{"* * * * * apt update", job("* * * * *", "apt update")},
+		{"*\t*\t*\t*\t*\tapt update", job("* * * * *", "apt update")},
+		{"0 0 * * * apt install -fy", job("0 0 * * *", "apt install -fy")},
+		{"@daily echo daily", job("@daily", "echo daily")},
+		{"@reboot echo rebooted", job("@reboot", "echo rebooted")},
+		{"# this is a comment", cronLine{kind: cronComment}},
+		{"MAILTO=me@example.com", variable("MAILTO", "me@example.com")},
+		{"CRON_TZ=Europe/Amsterdam", variable("CRON_TZ", "Europe/Amsterdam")},
+		{"MAILTO = me@example.com", variable("MAILTO", "me@example.com")},
+		{"cron_tz = Europe/Amsterdam", variable("cron_tz", "Europe/Amsterdam")},
+		{"SHELL=/bin/bash", variable("SHELL", "/bin/bash")},
+		// Quoted names and values, blanks around them.
+		{`"I"=3`, variable("I", "3")},
+		{`'A B' = x`, variable("A B", "x")},
+		{`  MAILTO=""  `, variable("MAILTO", "")},
+		{`Q='a"b'`, variable("Q", `a"b`)},
+		{`S="it's"`, variable("S", "it's")},
+		{`S="half`, variable("S", `"half`)},
+		{`P=a=b`, variable("P", "a=b")},
+		{"\tX\t=\ty", variable("X", "y")},
+		// Leading blanks, inner blanks of the command kept, trailing cut.
+		{"  0   0  31 2 *   echo  a\tb \t", job("0 0 31 2 *", "echo  a\tb")},
+		{"@weekly   borg prune --glob-archives weekly-* --keep-last 6", job("@weekly", "borg prune --glob-archives weekly-* --keep-last 6")},
+		{"0 3 * * * echo a=b", job("0 3 * * *", "echo a=b")},
+		// A CRLF line keeps its \r.
+		{"0 0 * * * echo hi\r", job("0 0 * * *", "echo hi\r")},
+		{"A=b\r", variable("A", "b\r")},
+		// Not jobs.
+		{"", cronLine{kind: cronBlank}},
+		{" \t ", cronLine{kind: cronBlank}},
+		{"   # indented", cronLine{kind: cronComment}},
+		{"0 0 * * *", cronLine{kind: cronOther}},
+		{"0 0 * * *   ", cronLine{kind: cronOther}},
+		{"0 0 *", cronLine{kind: cronOther}},
+		{"@daily", cronLine{kind: cronOther}},
+		{"@ echo", cronLine{kind: cronOther}},
+		{"\r", cronLine{kind: cronOther}},
+	} {
+		if got := classifyLine(tc.text); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%q: %+v, want %+v", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestSplitCrontab(t *testing.T) {
+	for _, tc := range []struct {
+		out  string
+		want []string
+	}{
+		{"", nil},
+		{"\n", []string{""}},
+		{"a\n", []string{"a"}},
+		{"a\n\nb\n", []string{"a", "", "b"}},
+		{"a\nb", []string{"a", "b"}},
+	} {
+		if got := splitCrontab(tc.out); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%q: %q, want %q", tc.out, got, tc.want)
+		}
+	}
+}
+
+func TestBlankLines(t *testing.T) {
+	for _, tc := range []struct {
+		lines []string
+		want  bool
+	}{
+		{nil, true},
+		{[]string{"", " \t"}, true},
+		{[]string{"", "# c"}, false},
+		{[]string{"\r"}, false},
+	} {
+		if got := blankLines(tc.lines); got != tc.want {
+			t.Errorf("%q: %v", tc.lines, got)
+		}
+	}
+}
+
+// TestCrontabListError reads the errors of commands that print what
+// crontab -l prints, exit as it does, or are missing.
+func TestCrontabListError(t *testing.T) {
+	c := &resource.Ctx{Context: context.Background()}
+	run := func(script string) error {
+		_, err := c.Output(resource.Command{Name: "sh", Args: []string{"-c", script}})
+		return err
+	}
+	if err := crontabListError(nil); err != nil {
+		t.Errorf("nil: %v", err)
+	}
+	if err := crontabListError(run("echo 'no crontab for tend-cron' >&2; exit 1")); err != nil {
+		t.Errorf("no crontab: %v", err)
+	}
+	if err := crontabListError(run("echo 'The user tend-cron cannot use this program (crontab)' >&2; exit 1")); !errors.Is(err, errDenied) {
+		t.Errorf("denied: %v", err)
+	}
+	_, missing := c.Output(resource.Command{Name: "tend-no-such-crontab"})
+	if err := crontabListError(missing); !errors.Is(err, errNoCrontab) {
+		t.Errorf("missing: %v", err)
+	}
+	for _, script := range []string{
+		"echo 'no crontab for tend-cron' >&2; exit 2", // another status
+		"echo 'something else' >&2; exit 1",
+		"exit 1",
+	} {
+		err := run(script)
+		if got := crontabListError(err); got != err {
+			t.Errorf("%s: %v, want the error itself", script, got)
+		}
+	}
+}
+
+func TestCronSpool(t *testing.T) {
+	for family, want := range map[string]string{
+		"debian": "/var/spool/cron/crontabs/tend-cron",
+		"rhel":   "/var/spool/cron/tend-cron",
+	} {
+		if got := cronSpool(family, "tend-cron"); got != want {
+			t.Errorf("%s: %s, want %s", family, got, want)
+		}
+	}
+}

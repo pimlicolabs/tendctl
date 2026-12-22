@@ -18,7 +18,7 @@ tend facts --host you@server
 
 ### `host.os.id`
 
-Distribution, such as `"ubuntu"`.
+Distribution, such as `"ubuntu"` or `"fedora"`.
 
 </Attribute>
 
@@ -34,7 +34,15 @@ Release, such as `"24.04"`.
 
 ### `host.os.codename`
 
-Release codename, such as `"noble"`.
+Release codename, such as `"noble"`. Empty on the RHEL family.
+
+</Attribute>
+
+<Attribute type="string">
+
+### `host.os.family`
+
+`"debian"` for Debian and its derivatives, such as Ubuntu; `"rhel"` for Fedora, RHEL and its rebuilds; empty for others.
 
 </Attribute>
 
@@ -83,5 +91,13 @@ The interface's IPv4 addresses, without prefix lengths. Interfaces without any a
 ### `host.interfaces["<name>"].ipv6`
 
 The interface's IPv6 addresses, without prefix lengths.
+
+</Attribute>
+
+<Attribute type="string">
+
+### `host.selinux`
+
+The running kernel's SELinux state: `"enforcing"`, `"permissive"` or `"disabled"`.
 
 </Attribute>

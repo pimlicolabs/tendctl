@@ -39,7 +39,7 @@ func (s *ExecSpec) Normalize() error {
 	if s.User == "" {
 		s.User = "root"
 	}
-	return nil
+	return checkAccountName("user", s.User)
 }
 
 // execObserved is empty: the resource exists when its guard says the
@@ -120,17 +120,8 @@ func shell(s *ExecSpec, command string) resource.Command {
 	for _, k := range keys {
 		cmd.Env = append(cmd.Env, k+"="+s.Env[k])
 	}
-	cmd.User = asUser(s.User)
+	cmd.User = s.User
 	return cmd
-}
-
-// currentUser is the name of the user tend runs as.
-func currentUser() (string, error) {
-	u, err := user.Current()
-	if err != nil {
-		return "", err
-	}
-	return u.Username, nil
 }
 
 // expandHome replaces a leading ~/ with the user's home directory.

@@ -97,6 +97,10 @@ apt_package "guest_agent" {
 }
 ```
 
+Resources can still list a skipped one in `depends_on`. [Packages and
+distributions](/docs/guides/packages/) uses that to support two distribution
+families in one config.
+
 ## Layer directories
 
 Repeat `-c` to combine directories into one config. A team can share a base and

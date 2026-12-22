@@ -2,6 +2,7 @@ import starlight from '@astrojs/starlight';
 import { defineConfig } from 'astro/config';
 import starlightLinksValidator from 'starlight-links-validator';
 
+import resourceTypes from './src/resource-types.json' with { type: 'json' };
 import codeTheme from './src/styles/code-theme.json' with { type: 'json' };
 
 const fonts =
@@ -52,6 +53,9 @@ export default defineConfig({
 					label: 'Guides',
 					items: [
 						'guides/writing-configs',
+						'guides/files',
+						'guides/packages',
+						'guides/users-and-access',
 						'guides/services',
 						'guides/secrets-and-data',
 						'guides/existing-hosts',
@@ -63,7 +67,7 @@ export default defineConfig({
 					items: [
 						'reference/config-language',
 						'reference/meta-arguments',
-						{ label: 'Resource types', items: [{ autogenerate: { directory: 'reference/resources' } }] },
+						{ label: 'Resource types', items: ['reference/resources', ...resourceTypes] },
 						'reference/facts',
 						'reference/functions',
 						'reference/cli',

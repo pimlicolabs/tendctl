@@ -1,0 +1,1344 @@
+package e2e
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+)
+
+// cargoTool installs cargo and git outside tend, unless both are there:
+// the cargo package pulls rustc and a C compiler on every family. They
+// stay installed on a shared host.
+func cargoTool(h *host) {
+	h.t.Helper()
+	if h.root("command -v cargo && command -v git").Run() == nil {
+		return
+	}
+	if h.family == "debian" {
+		h.install("cargo", "git", "ca-certificates")
+		return
+	}
+	h.install("cargo", "git")
+}
+
+// cargoBy runs cargo as root on the host, from /, as a person would.
+func cargoBy(h *host, args string) {
+	h.t.Helper()
+	h.sh("cd / && cargo " + args)
+}
+
+// cargoInstalled is the version cargo install --list shows for name in
+// root, or "".
+func cargoInstalled(h *host, root, name string) string {
+	h.t.Helper()
+	return strings.TrimSpace(h.sh("cargo install --list --root " + root + " | sed -n 's/^" + name + " v\\([^ :]*\\).*/\\1/p'"))
+}
+
+// cargoSource is the source cargo install --list shows for name in root,
+// such as "file:///var/tmp/tend-cargo?tag=v1.0.0#6085049b", or "".
+func cargoSource(h *host, root, name string) string {
+	h.t.Helper()
+	return strings.TrimSpace(h.sh("cargo install --list --root " + root + " | sed -n 's/^" + name + " v[^ :]* (\\(.*\\)):$/\\1/p'"))
+}
+
+// cargoPresent reports whether anything is at path, a dangling link
+// included.
+func cargoPresent(h *host, path string) bool {
+	return h.root("test -e "+path+" || test -L "+path).Run() == nil
+}
+
+// cargoApplyErr plans and applies g, and returns the apply's error.
+func cargoApplyErr(h *host, g *graph.Graph) error {
+	h.t.Helper()
+	_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+	return err
+}
+
+// cargoProblemsIn is the problems a plan shows, as a list.
+func cargoProblemsIn(v any) []string {
+	var problems []string
+	list, _ := v.([]any)
+	for _, p := range list {
+		if s, ok := p.(string); ok {
+			problems = append(problems, s)
+		}
+	}
+	return problems
+}
+
+// cargoHello is a cargo_package for helloworld-yliu, a crate without
+// dependencies that builds in seconds, pinned to version unless it is
+// empty, for user unless it is empty.
+func cargoHello(h *host, version, user string) *graph.Graph {
+	h.t.Helper()
+	extra := ""
+	if version != "" {
+		extra += "\n  version = \"" + version + "\""
+	}
+	if user != "" {
+		extra += "\n  user    = \"" + user + "\""
+	}
+	return h.graph(`
+cargo_package "hello" {
+  name = "helloworld-yliu"` + extra + `
+}`)
+}
+
+const cargoRepoDir = "/var/tmp/tend-cargo"
+
+// cargoCrate writes the files of the crate tend-cargo-test at version into
+// dir: executables tct and tct2 print the version, the features enabled
+// and src/stamp.txt; features base (the default) and extra; a Cargo.lock
+// of format lock.
+func cargoCrate(dir, version string, lock int) string {
+	manifest := `[package]
+name = "tend-cargo-test"
+version = "` + version + `"
+edition = "2021"
+
+[features]
+default = ["base"]
+base = []
+extra = []
+
+[[bin]]
+name = "tct"
+path = "src/main.rs"
+
+[[bin]]
+name = "tct2"
+path = "src/bin/tct2.rs"
+`
+	main := `fn main() {
+    let mut f = Vec::new();
+    if cfg!(feature = "base") { f.push("base"); }
+    if cfg!(feature = "extra") { f.push("extra"); }
+    println!("{} {} {}", env!("CARGO_PKG_VERSION"), f.join(","), include_str!("STAMP").trim());
+}
+`
+	lockfile := "version = " + strconv.Itoa(lock) + "\n\n[[package]]\nname = \"tend-cargo-test\"\nversion = \"" + version + "\"\n"
+	return "mkdir -p " + dir + "/src/bin" +
+		" && printf '%s' " + quote(manifest) + " > " + dir + "/Cargo.toml" +
+		" && printf '%s' " + quote(lockfile) + " > " + dir + "/Cargo.lock" +
+		" && printf '%s' " + quote(strings.ReplaceAll(main, "STAMP", "stamp.txt")) + " > " + dir + "/src/main.rs" +
+		" && printf '%s' " + quote(strings.ReplaceAll(main, "STAMP", "../stamp.txt")) + " > " + dir + "/src/bin/tct2.rs" +
+		" && echo none > " + dir + "/src/stamp.txt"
+}
+
+// cargoRepo makes the test's git repository at /var/tmp/tend-cargo, as a
+// fixture: tend-cargo-test 1.0.0 tagged v1.0.0, then 2.0.0 tagged v2.0.0,
+// checked out. It returns the tags' commits.
+func cargoRepo(h *host) (v1, v2 string) {
+	h.t.Helper()
+	commits := cargoRepoIn(h, cargoRepoDir, false)
+	return commits[0], commits[1]
+}
+
+// cargoRepoIn makes cargoRepo's repository at dir. With v3, it also holds
+// 3.0.0, tagged v3.0.0, whose one executable is tct3: none of those of the
+// versions before; v2.0.0 stays checked out. It returns the tags' commits.
+func cargoRepoIn(h *host, dir string, v3 bool) []string {
+	h.t.Helper()
+	git := "git -C " + dir + " -c user.name=tend -c user.email=tend@example.com"
+	cmd := "rm -rf " + dir + " && mkdir -p " + dir +
+		" && git -c init.defaultBranch=main init -q " + dir +
+		" && " + cargoCrate(dir, "1.0.0", 3) + " && " + git + " add -A && " + git + " commit -q -m v1 && " + git + " tag v1.0.0" +
+		" && " + cargoCrate(dir, "2.0.0", 3) + " && " + git + " add -A && " + git + " commit -q -m v2 && " + git + " tag v2.0.0"
+	tags := "v1.0.0^{commit} v2.0.0^{commit}"
+	if v3 {
+		manifest := "[package]\nname = \"tend-cargo-test\"\nversion = \"3.0.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"tct3\"\npath = \"src/main.rs\"\n"
+		lock := "version = 3\n\n[[package]]\nname = \"tend-cargo-test\"\nversion = \"3.0.0\"\n"
+		cmd += " && rm -rf " + dir + "/src/bin && printf '%s' " + quote(manifest) + " > " + dir + "/Cargo.toml" +
+			" && printf '%s' " + quote(lock) + " > " + dir + "/Cargo.lock" +
+			" && " + git + " add -A && " + git + " commit -q -m v3 && " + git + " tag v3.0.0 && " + git + " checkout -q v2.0.0"
+		tags += " v3.0.0^{commit}"
+	}
+	h.fixture(cmd, "rm -rf "+dir)
+	commits := strings.Fields(h.sh("git -C " + dir + " rev-parse " + tags))
+	if want := strings.Count(tags, " ") + 1; len(commits) != want {
+		h.t.Fatalf("commits: %q", commits)
+	}
+	return commits
+}
+
+// cargoSays checks what the executables at bin print.
+func cargoSays(h *host, bin, want string) {
+	h.t.Helper()
+	if got := h.sh(bin + "/tct; " + bin + "/tct2"); got != want+"\n"+want+"\n" {
+		h.t.Fatalf("tct: %q, want %s", got, want)
+	}
+}
+
+func TestCargoPackageLifecycle(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		const exe = "/usr/local/bin/helloworld-yliu"
+
+		if got := summary(h.apply(cargoHello(h, "0.1.0", ""))); got != "cargo_package.hello:create" {
+			t.Fatalf("got %s", got)
+		}
+		// Executables run by their path: EL's sudo leaves /usr/local/bin
+		// out of PATH on a droplet.
+		if got := h.sh(exe); got != "Hello, world!\n" || cargoInstalled(h, "/usr/local", "helloworld-yliu") != "0.1.0" {
+			t.Fatalf("%s: %q", exe, got)
+		}
+
+		// Another version: an update.
+		p := h.apply(cargoHello(h, "0.1.1", ""))
+		if got := summary(p); got != "cargo_package.hello:update" || len(p.Changes[0].Diff) != 1 || p.Changes[0].Diff[0].Attr != "version" {
+			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
+		}
+		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.1" {
+			t.Fatalf("version %q", v)
+		}
+
+		// A version installed by hand is drift, and the apply puts it back.
+		cargoBy(h, "install --root /usr/local helloworld-yliu@0.1.0")
+		p = h.plan(cargoHello(h, "0.1.1", ""))
+		if len(p.Drift) != 1 || len(p.Drift[0].Diff) != 1 || p.Drift[0].Diff[0].Attr != "version" || p.Drift[0].Diff[0].New != "0.1.0" || summary(p) != "cargo_package.hello:update" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(cargoHello(h, "0.1.1", ""))
+		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.1" {
+			t.Fatalf("version %q", v)
+		}
+
+		// An executable removed by hand is a problem; the apply puts it back.
+		h.sh("rm " + exe)
+		p = h.plan(cargoHello(h, "0.1.1", ""))
+		if len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "problems" || summary(p) != "cargo_package.hello:update" ||
+			!slices.Equal(cargoProblemsIn(p.Drift[0].Diff[0].New), []string{exe + " is missing"}) {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(cargoHello(h, "0.1.1", ""))
+		if got := h.sh(exe); got != "Hello, world!\n" {
+			t.Fatalf("%s: %q", exe, got)
+		}
+
+		// With the version in ignore_changes, one installed by hand stays,
+		// through a repair too.
+		ignored := h.graph(`
+cargo_package "hello" {
+  name    = "helloworld-yliu"
+  version = "0.1.1"
+  lifecycle {
+    ignore_changes = ["version"]
+  }
+}`)
+		cargoBy(h, "install --root /usr/local helloworld-yliu@0.1.0")
+		if got := summary(h.plan(ignored)); got != "" {
+			t.Fatalf("ignored: %s", got)
+		}
+		h.sh("rm " + exe)
+		if got := summary(h.apply(ignored)); got != "cargo_package.hello:update" {
+			t.Fatalf("repair: %s", got)
+		}
+		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.0" || h.sh(exe) != "Hello, world!\n" {
+			t.Fatalf("version %q", v)
+		}
+
+		// Unpinned: no update, and another version is no drift.
+		if got := summary(h.apply(cargoHello(h, "", ""))); got != "" {
+			t.Fatalf("unpinning: %s", got)
+		}
+		cargoBy(h, "install --root /usr/local helloworld-yliu@0.1.0")
+		if p := h.plan(cargoHello(h, "", "")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("unpinned: %+v", p)
+		}
+		// A repair keeps the version there: a bare name would upgrade it.
+		h.sh("rm " + exe)
+		if got := summary(h.apply(cargoHello(h, "", ""))); got != "cargo_package.hello:update" {
+			t.Fatalf("repair: %s", got)
+		}
+		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.0" || h.sh(exe) != "Hello, world!\n" {
+			t.Fatalf("version %q", v)
+		}
+
+		// Removing it uninstalls it.
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if cargoPresent(h, exe) || cargoInstalled(h, "/usr/local", "helloworld-yliu") != "" {
+			t.Fatal("helloworld-yliu is left")
+		}
+	})
+}
+
+func TestCargoPackageForAUser(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		h.user("tester")
+		const local = "/home/tester/.local"
+		h.as("tester", "true") // su, for the login shell below
+		cfg := cargoHello(h, "0.1.1", "tester")
+		if got := summary(h.apply(cfg)); got != "cargo_package.hello:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("stat -c %U " + local + " " + local + "/bin " + local + "/bin/helloworld-yliu " + local + "/.crates2.json | sort -u"); got != "tester\n" {
+			t.Fatalf("owners: %q", got)
+		}
+		if got := h.sh("su -l tester -c 'command -v helloworld-yliu; helloworld-yliu'"); got != local+"/bin/helloworld-yliu\nHello, world!\n" {
+			t.Fatalf("in tester's login shell: %q", got)
+		}
+		if v := cargoInstalled(h, local, "helloworld-yliu"); v != "0.1.1" {
+			t.Fatalf("version %q", v)
+		}
+		if cargoPresent(h, "/usr/local/bin/helloworld-yliu") || cargoInstalled(h, "/usr/local", "helloworld-yliu") != "" {
+			t.Fatal("installed for every user")
+		}
+		// The build directory is gone; the build ran in tester's ~/.cargo.
+		if got := h.sh("ls -A /home/tester/.cargo | grep tend-build || true"); got != "" {
+			t.Fatalf("left in ~/.cargo: %q", got)
+		}
+
+		// An executable removed by hand is drift of the user's resource.
+		h.sh("rm " + local + "/bin/helloworld-yliu")
+		p := h.plan(cfg)
+		if len(p.Drift) != 1 || p.Drift[0].ID != "helloworld-yliu (user tester)" ||
+			!slices.Equal(cargoProblemsIn(p.Drift[0].Diff[0].New), []string{local + "/bin/helloworld-yliu is missing"}) {
+			t.Fatalf("drift: %+v", p.Drift)
+		}
+		h.apply(cfg)
+		if got := h.sh("stat -c %U " + local + "/bin/helloworld-yliu"); got != "tester\n" {
+			t.Fatalf("owner: %q", got)
+		}
+
+		// Removing it uninstalls it; ~/.local/bin stays.
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if cargoPresent(h, local+"/bin/helloworld-yliu") || cargoInstalled(h, local, "helloworld-yliu") != "" || !h.exists(local+"/bin") {
+			t.Fatal(h.sh("ls -lA " + local + " " + local + "/bin"))
+		}
+	})
+}
+
+func TestCargoPackageAdoptedIsRestored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		v1, _ := cargoRepo(h)
+		const exe = "/usr/local/bin/helloworld-yliu"
+		h.fixture("cd / && cargo install --root /usr/local helloworld-yliu@0.1.0",
+			"cd / && cargo uninstall --root /usr/local helloworld-yliu")
+
+		if got := summary(h.apply(cargoHello(h, "0.1.1", ""))); got != "cargo_package.hello:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.1" {
+			t.Fatalf("version %q", v)
+		}
+		// Removing it puts the version it had back.
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.0" || h.sh(exe) != "Hello, world!\n" {
+			t.Fatalf("restored: version %q", v)
+		}
+
+		// Unpinned, an adopted crate is left as it is, and stays at removal.
+		before := h.sh("stat -c '%i %Y' " + exe + " /usr/local/.crates2.json")
+		if got := summary(h.apply(cargoHello(h, "", ""))); got != "cargo_package.hello:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if after := h.sh("stat -c '%i %Y' " + exe + " /usr/local/.crates2.json"); after != before || cargoInstalled(h, "/usr/local", "helloworld-yliu") != "0.1.0" {
+			t.Fatalf("changed: %q, was %q", after, before)
+		}
+
+		// A crate from git, built with other features: removal rebuilds it
+		// from its tag, with its features.
+		h.fixture("cd / && cargo install --root /usr/local --git file://"+cargoRepoDir+" --tag v1.0.0 --no-default-features --features extra tend-cargo-test",
+			"cd / && cargo uninstall --root /usr/local tend-cargo-test")
+		cfg := h.graph(`
+cargo_package "t" {
+  name = "tend-cargo-test"
+  git  = "file://` + cargoRepoDir + `"
+  tag  = "v2.0.0"
+}`)
+		if got := summary(h.apply(cfg)); got != "cargo_package.t:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, "/usr/local/bin", "2.0.0 base none")
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, "/usr/local/bin", "1.0.0 extra none")
+		if got := cargoSource(h, "/usr/local", "tend-cargo-test"); got != "file://"+cargoRepoDir+"?tag=v1.0.0#"+v1[:8] {
+			t.Fatalf("source %q", got)
+		}
+	})
+}
+
+func TestCargoPackageGit(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		v1, _ := cargoRepo(h)
+		cfg := func(name, git, rest string) *graph.Graph {
+			return h.graph(`
+cargo_package "t" {
+  name = "` + name + `"
+  git  = "` + git + `"
+  ` + rest + `
+}`)
+		}
+		const url = "file://" + cargoRepoDir
+		const bin = "/usr/local/bin"
+
+		// file://localhost/<dir> is the repository cargo records as
+		// file:///<dir>: the install matches it, and the next plan is empty.
+		if got := summary(h.apply(cfg("tend-cargo-test", "file://localhost"+cargoRepoDir, `tag = "v1.0.0"`))); got != "cargo_package.t:create" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "1.0.0 base none")
+		p := h.apply(cfg("tend-cargo-test", url, `tag = "v2.0.0"`))
+		if got := summary(p); got != "cargo_package.t:update" || p.Changes[0].Diff[0].Attr != "source" || p.Changes[0].Diff[0].New != "git "+url+" tag v2.0.0" {
+			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
+		}
+		cargoSays(h, bin, "2.0.0 base none")
+		atV1 := `rev = "` + v1 + `"`
+		if got := summary(h.apply(cfg("tend-cargo-test", url, atV1))); got != "cargo_package.t:update" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "1.0.0 base none")
+
+		// Features: exactly these, without the default ones.
+		extra := atV1 + "\n  features = [\"extra\"]\n  default_features = false"
+		if got := summary(h.apply(cfg("tend-cargo-test", url, extra))); got != "cargo_package.t:update" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "1.0.0 extra none")
+
+		// Reinstalled by hand without them: drift on both, fixed.
+		cargoBy(h, "install --root /usr/local --git "+url+" --rev "+v1+" tend-cargo-test")
+		p = h.plan(cfg("tend-cargo-test", url, extra))
+		var attrs []string
+		for _, d := range p.Drift {
+			for _, f := range d.Diff {
+				attrs = append(attrs, f.Attr)
+			}
+		}
+		if slices.Sort(attrs); !slices.Equal(attrs, []string{"default_features", "features"}) || summary(p) != "cargo_package.t:update" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(cfg("tend-cargo-test", url, extra))
+		cargoSays(h, bin, "1.0.0 extra none")
+
+		// One executable of two removed: cargo holds the crate up to date,
+		// so tend forces the rebuild.
+		h.sh("rm " + bin + "/tct2")
+		p = h.plan(cfg("tend-cargo-test", url, extra))
+		if len(p.Drift) != 1 || !slices.Equal(cargoProblemsIn(p.Drift[0].Diff[0].New), []string{bin + "/tct2 is missing"}) {
+			t.Fatalf("drift: %+v", p.Drift)
+		}
+		h.apply(cfg("tend-cargo-test", url, extra))
+		cargoSays(h, bin, "1.0.0 extra none")
+
+		// The same repository written another way is no change.
+		if p := h.plan(cfg("tend-cargo-test", url+"/", extra)); !p.Empty() || p.HasDrift() {
+			t.Fatalf("trailing slash: %s %+v", summary(p), p.Drift)
+		}
+
+		// A package the repository lacks, or a version it does not hold:
+		// cargo's errors, and the build there stays.
+		for _, tc := range []struct {
+			g    *graph.Graph
+			want string
+		}{
+			{cfg("other", url, atV1), "could not find `other`"},
+			{cfg("tend-cargo-test", url, atV1+"\n  version = \"3.0.0\""), "with version `=3.0.0`"},
+		} {
+			if err := cargoApplyErr(h, tc.g); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %s", err, tc.want)
+			}
+			cargoSays(h, bin, "1.0.0 extra none")
+			if got := cargoInstalled(h, "/usr/local", "other"); got != "" {
+				t.Fatalf("other installed: %s", got)
+			}
+		}
+
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if cargoPresent(h, bin+"/tct") || cargoPresent(h, bin+"/tct2") || cargoInstalled(h, "/usr/local", "tend-cargo-test") != "" {
+			t.Fatal("tend-cargo-test is left")
+		}
+	})
+}
+
+func TestCargoPackagePathAndTriggers(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		cargoRepo(h)
+		h.user("tester")
+		const bin = "/home/tester/.local/bin"
+		crate := `
+cargo_package "t" {
+  name     = "tend-cargo-test"
+  user     = "tester"
+  path     = "` + cargoRepoDir + `"
+}`
+		stamp := func(content string) string {
+			return `
+cargo_package "t" {
+  name     = "tend-cargo-test"
+  user     = "tester"
+  path     = "` + cargoRepoDir + `"
+  triggers = [file.stamp]
+}
+file "stamp" {
+  path    = "` + cargoRepoDir + `/src/stamp.txt"
+  content = "` + content + `\n"
+}`
+		}
+		// tester builds root's checkout, which stays as it was.
+		if got := summary(h.apply(h.graph(crate))); got != "cargo_package.t:create" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "2.0.0 base none")
+		if got := h.sh("stat -c %U " + bin + "/tct; git -C " + cargoRepoDir + " status --porcelain --ignored"); got != "tester\n" {
+			t.Fatalf("owner, and the checkout's changes: %q", got)
+		}
+
+		// A source changed under the same version is rebuilt when what
+		// changes it does.
+		if got := summary(h.apply(h.graph(stamp("one")))); got != "file.stamp:create(adopt) cargo_package.t:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "2.0.0 base one")
+		if got := summary(h.apply(h.graph(stamp("two")))); got != "file.stamp:update cargo_package.t:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "2.0.0 base two")
+
+		if got := summary(h.apply(h.graph(""))); !strings.Contains(got, "cargo_package.t:delete") {
+			t.Fatalf("got %s", got)
+		}
+		if cargoPresent(h, bin+"/tct") || h.sh("cat "+cargoRepoDir+"/src/stamp.txt") != "none\n" {
+			t.Fatal("not removed")
+		}
+	})
+}
+
+func TestCargoPackageRemovedWithExecutableMissing(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		cargoRepo(h)
+		h.user("tester")
+		const local = "/home/tester/.local"
+		g := h.graph(`
+cargo_package "t" {
+  name = "tend-cargo-test"
+  user = "tester"
+  git  = "file://` + cargoRepoDir + `"
+  tag  = "v2.0.0"
+}`)
+		h.apply(g)
+		cargoSays(h, local+"/bin", "2.0.0 base none")
+		h.sh("rm " + local + "/bin/tct2")
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if cargoPresent(h, local+"/bin/tct") || cargoPresent(h, local+"/bin/tct2") || cargoInstalled(h, local, "tend-cargo-test") != "" {
+			t.Fatal(h.sh("ls -lA " + local + "/bin; cat " + local + "/.crates2.json"))
+		}
+	})
+}
+
+func TestCargoPackageErrors(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		fails := func(g *graph.Graph, want string) {
+			t.Helper()
+			err := cargoApplyErr(h, g)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("err = %v, want %s", err, want)
+			}
+			// Nothing recorded: the next plan creates it again.
+			if p := h.plan(g); len(p.Changes) != 1 || p.Changes[0].Action != "create" || p.Changes[0].Adopt {
+				t.Fatalf("next plan: %s", summary(p))
+			}
+		}
+
+		// Without cargo the plan works, and the apply says what to do.
+		if h.root("command -v cargo").Run() != nil {
+			fails(cargoHello(h, "0.1.1", ""), "cargo is not installed: install it first, with an apt_package or dnf_package in depends_on")
+		}
+		cargoTool(h)
+
+		// cargo's own errors: a crate the registry lacks, a library.
+		fails(h.graph(`
+cargo_package "missing" {
+  name = "tend-cargo-no-such-crate-4f1c"
+}`), "could not find `tend-cargo-no-such-crate-4f1c`")
+		fails(h.graph(`
+cargo_package "itoa" {
+  name    = "itoa"
+  version = "1.0.11"
+}`), "because it has no binaries")
+		if got := cargoInstalled(h, "/usr/local", "itoa"); got != "" {
+			t.Fatalf("itoa recorded: %s", got)
+		}
+
+		// An executable another file holds: cargo refuses, and the file
+		// stays.
+		h.fixture("printf keep > /usr/local/bin/helloworld-yliu", "rm -f /usr/local/bin/helloworld-yliu")
+		fails(cargoHello(h, "0.1.1", ""), "already exists in destination")
+		if got := h.sh("cat /usr/local/bin/helloworld-yliu"); got != "keep" || cargoInstalled(h, "/usr/local", "helloworld-yliu") != "" {
+			t.Fatalf("/usr/local/bin/helloworld-yliu: %q", got)
+		}
+		h.sh("rm /usr/local/bin/helloworld-yliu")
+
+		// A user without a home, or no user at all.
+		h.fixture("useradd -r -M -d /home/tend-svc tend-svc", "userdel tend-svc")
+		fails(cargoHello(h, "0.1.1", "tend-svc"), "home directory /home/tend-svc of tend-svc does not exist: create it first, with a directory resource in depends_on")
+		fails(cargoHello(h, "0.1.1", "tend-nobody"), "user tend-nobody does not exist")
+
+		// A user whose ~/.local is a link out of the home: tend follows
+		// none, as the doc says, and the plan says why.
+		h.user("tester")
+		const elsewhere = "/var/tmp/tend-tester-local"
+		h.fixture("rm -rf "+elsewhere+" && mkdir "+elsewhere+" && chown tester: "+elsewhere+" && ln -s "+elsewhere+" /home/tester/.local", "rm -rf "+elsewhere)
+		_, err := h.target.Plan(context.Background(), cargoHello(h, "0.1.1", "tester"))
+		if want := "/home/tester/.local/.crates2.json leads outside /home/tester: tend follows only relative links inside the home"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %v, want %s", err, want)
+		}
+	})
+}
+
+func TestCargoPackageFindsRustup(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		h.user("tester")
+		cargo := strings.TrimSpace(h.sh("command -v cargo"))
+		// rustup's cargo in tester's ~/.cargo/bin, standing in: it logs
+		// its arguments, then runs the distribution's.
+		const log = "/home/tester/.cargo/rustup.log"
+		script := "#!/bin/sh\necho \"$*\" >> " + log + "\nexec " + cargo + " \"$@\"\n"
+		h.sh("mkdir -p /home/tester/.cargo/bin && printf '%s' " + quote(script) + " > /home/tester/.cargo/bin/cargo" +
+			" && chmod 755 /home/tester/.cargo/bin/cargo && chown -R tester: /home/tester/.cargo")
+
+		h.apply(cargoHello(h, "0.1.1", "tester"))
+		if got := h.sh("cat " + log); !strings.HasPrefix(got, "install --root /home/tester/.local --target-dir /home/tester/.cargo/tend-build-") ||
+			!strings.HasSuffix(got, " --locked helloworld-yliu@0.1.1\n") || strings.Count(got, "\n") != 1 {
+			t.Fatalf("rustup's cargo ran: %q", got)
+		}
+		// Every user's crate is root's: tester's cargo is not run.
+		h.apply(h.graph(`
+cargo_package "hello" {
+  name    = "helloworld-yliu"
+  version = "0.1.1"
+  user    = "tester"
+}
+cargo_package "root" {
+  name    = "helloworld-yliu"
+  version = "0.1.1"
+}`))
+		if got := strings.Count(h.sh("cat "+log), "\n"); got != 1 {
+			t.Fatalf("tester's cargo ran %d times", got)
+		}
+		// Without it, the cargo on PATH.
+		h.sh("rm /home/tester/.cargo/bin/cargo")
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete cargo_package.root:delete" && got != "cargo_package.root:delete cargo_package.hello:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if cargoInstalled(h, "/home/tester/.local", "helloworld-yliu") != "" || cargoInstalled(h, "/usr/local", "helloworld-yliu") != "" {
+			t.Fatal("left installed")
+		}
+	})
+}
+
+func TestCargoPackageOldCargoLockfile(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		const dir = "/var/tmp/tend-cargo-v4"
+		h.fixture("rm -rf "+dir+" && "+cargoCrate(dir, "4.0.0", 4), "rm -rf "+dir)
+		crate := func(deps string) string {
+			return `
+cargo_package "t" {
+  name       = "tend-cargo-test"
+  path       = "` + dir + `"
+  depends_on = [` + deps + `]
+}`
+		}
+		// cargo reads a Cargo.lock of version 4 from 1.78.
+		v := strings.Fields(h.sh("cargo --version"))
+		minor := 0
+		if parts := strings.Split(v[1], "."); len(parts) > 1 {
+			minor, _ = strconv.Atoi(parts[1])
+		}
+		if minor >= 78 {
+			h.apply(h.graph(crate("")))
+			cargoSays(h, "/usr/local/bin", "4.0.0 base none")
+			return
+		}
+		if h.os.ID != "ubuntu" {
+			t.Fatalf("cargo %s on %s", v[1], h.os.ID)
+		}
+		cargo := strings.TrimSpace(h.sh("command -v cargo"))
+		err := cargoApplyErr(h, h.graph(crate("")))
+		if want := cargo + " is too old for this crate's Cargo.lock (it needs cargo 1.78 or later): link a newer cargo into /usr/local/bin with a symlink resource, such as Ubuntu's /usr/bin/cargo-1.91, with its rustc-1.91 as /usr/local/bin/rustc, or use rustup"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %v", err)
+		}
+		// With Ubuntu's cargo-1.91 and its rustc linked first on PATH.
+		h.apply(h.graph(crate("symlink.cargo, symlink.rustc") + `
+apt_package "cargo_191" {
+  name = "cargo-1.91"
+}
+symlink "cargo" {
+  path       = "/usr/local/bin/cargo"
+  target     = "/usr/bin/cargo-1.91"
+  depends_on = [apt_package.cargo_191]
+}
+symlink "rustc" {
+  path       = "/usr/local/bin/rustc"
+  target     = "/usr/bin/rustc-1.91"
+  depends_on = [apt_package.cargo_191]
+}`))
+		cargoSays(h, "/usr/local/bin", "4.0.0 base none")
+		if got := h.sh("grep -o '\"rustc\":\"rustc [0-9.]*' /usr/local/.crates2.json"); !strings.HasPrefix(got, `"rustc":"rustc 1.91.`) {
+			t.Fatalf("built by %q", got)
+		}
+	})
+}
+
+func TestCargoPackageInOneApply(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		// The tool of each family in depends_on: the other family's adds
+		// nothing.
+		g := h.graph(`
+apt_package "cargo" {
+  when = host.os.family == "debian"
+  name = "cargo"
+}
+dnf_package "cargo" {
+  when = host.os.family == "rhel"
+  name = "cargo"
+}
+user "dev" {
+  name = "tend-dev"
+  home = "/home/tend-dev"
+}
+directory "home" {
+  path  = "/home/tend-dev"
+  owner = user.dev.name
+  group = user.dev.name
+}
+cargo_package "hello" {
+  name       = "helloworld-yliu"
+  user       = "tend-dev"
+  version    = "0.1.1"
+  depends_on = [apt_package.cargo, dnf_package.cargo, directory.home]
+}`)
+		if got := summary(h.apply(g)); !strings.HasSuffix(got, "cargo_package.hello:create") {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("stat -c %U /home/tend-dev/.local/bin/helloworld-yliu; /home/tend-dev/.local/bin/helloworld-yliu"); got != "tend-dev\nHello, world!\n" {
+			t.Fatalf("got %q", got)
+		}
+		// Removal goes in reverse: the crate first, while cargo is there.
+		if got := summary(h.apply(h.graph(""))); !strings.Contains(got, "cargo_package.hello:delete") {
+			t.Fatalf("got %s", got)
+		}
+		if h.exists("/home/tend-dev") {
+			t.Fatal("/home/tend-dev is left")
+		}
+	})
+}
+
+func TestCargoPackageSELinuxLabels(t *testing.T) {
+	onHosts(t, hosts{family: "rhel", droplet: true}, func(t *testing.T, h *host) {
+		if !h.selinux() {
+			t.Skip("needs SELinux")
+		}
+		cargoTool(h)
+		h.user("tester")
+		const exe = "/usr/local/bin/helloworld-yliu"
+		const userExe = "/home/tester/.local/bin/helloworld-yliu"
+		// A service runs the every-user executable: a confined domain
+		// that a label kept from the build directory would stop.
+		h.apply(h.graph(`
+cargo_package "hello" {
+  name    = "helloworld-yliu"
+  version = "0.1.1"
+}
+cargo_package "mine" {
+  name    = "helloworld-yliu"
+  version = "0.1.1"
+  user    = "tester"
+}
+systemd_service "hello" {
+  name       = "tend-cargo-hello"
+  enabled    = false
+  unit_file  = <<-EOT
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=` + exe + `
+  EOT
+  depends_on = [cargo_package.hello]
+}`))
+		if got := h.sh("stat -c %C " + exe); !strings.Contains(got, ":bin_t:") {
+			t.Fatalf("label %q", got)
+		}
+		if got := h.sh("restorecon -n -v " + exe + " " + userExe); got != "" {
+			t.Fatalf("labels the policy would change: %s", got)
+		}
+		if got := h.sh("systemctl show -p ActiveState --value tend-cargo-hello; systemctl show -p ExecMainStatus --value tend-cargo-hello"); got != "active\n0\n" {
+			t.Fatalf("the service: %q", got)
+		}
+	})
+}
+
+// cargoListed is cargo install --list's versions of name in root, one per
+// line.
+func cargoListed(h *host, root, name string) string {
+	h.t.Helper()
+	return h.sh("cargo install --list --root " + root + " | sed -n 's/^" + name + " v\\([^ :]*\\).*/\\1/p'")
+}
+
+// A version with none of the executables of the one before: cargo keeps
+// the old install, its record and executables, beside the new one. tend
+// keeps one install: it uninstalls the old one after its own update and
+// after a restore, and as a problem when a person's install left it.
+func TestCargoPackageExecutablesRenamed(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		const dir = "/var/tmp/tend-cargo-ren"
+		const url = "file://" + dir
+		const bin = "/usr/local/bin"
+		cargoRepoIn(h, dir, true)
+		// Whatever a failure leaves.
+		h.fixture("true", "cd / && for v in 1.0.0 3.0.0; do cargo uninstall --root /usr/local tend-cargo-test@$v; done >/dev/null 2>&1; true")
+		cfg := func(tag string) *graph.Graph {
+			return h.graph(`
+cargo_package "t" {
+  name = "tend-cargo-test"
+  git  = "` + url + `"
+  tag  = "` + tag + `"
+}`)
+		}
+		byHand := func() {
+			t.Helper()
+			cargoBy(h, "install --root /usr/local --git "+url+" --tag v1.0.0 tend-cargo-test")
+			if got := cargoListed(h, "/usr/local", "tend-cargo-test"); got != "1.0.0\n3.0.0\n" {
+				t.Fatalf("installs %q", got)
+			}
+		}
+		// Only 3.0.0, whose tct3 prints its version and no features.
+		only3 := func() {
+			t.Helper()
+			if got := cargoListed(h, "/usr/local", "tend-cargo-test"); got != "3.0.0\n" || cargoPresent(h, bin+"/tct") || cargoPresent(h, bin+"/tct2") || h.sh(bin+"/tct3") != "3.0.0  none\n" {
+				t.Fatalf("installs %q: %s", got, h.sh("ls "+bin))
+			}
+		}
+
+		h.apply(cfg("v1.0.0"))
+		cargoSays(h, bin, "1.0.0 base none")
+		if got := summary(h.apply(cfg("v3.0.0"))); got != "cargo_package.t:update" {
+			t.Fatalf("got %s", got)
+		}
+		only3()
+
+		// 1.0.0 installed by hand stays beside it: a problem, fixed.
+		byHand()
+		p := h.plan(cfg("v3.0.0"))
+		if len(p.Drift) != 1 || summary(p) != "cargo_package.t:update" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		problems := cargoProblemsIn(p.Drift[0].Diff[0].New)
+		if len(problems) != 1 || !strings.HasPrefix(problems[0], "tend-cargo-test 1.0.0 (git+"+url+"?tag=v1.0.0#") || !strings.HasSuffix(problems[0], ") is installed too") {
+			t.Fatalf("problems %q", problems)
+		}
+		h.apply(cfg("v3.0.0"))
+		only3()
+
+		// Removal takes both.
+		byHand()
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := cargoListed(h, "/usr/local", "tend-cargo-test"); got != "" || cargoPresent(h, bin+"/tct") || cargoPresent(h, bin+"/tct3") {
+			t.Fatalf("left: %q", got)
+		}
+
+		// Adopted at 1.0.0, updated to 3.0.0: removal brings 1.0.0 back,
+		// alone.
+		cargoBy(h, "install --root /usr/local --git "+url+" --tag v1.0.0 tend-cargo-test")
+		if got := summary(h.apply(cfg("v3.0.0"))); got != "cargo_package.t:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		only3()
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := cargoListed(h, "/usr/local", "tend-cargo-test"); got != "1.0.0\n" || cargoPresent(h, bin+"/tct3") {
+			t.Fatalf("restored: %q", got)
+		}
+		cargoSays(h, bin, "1.0.0 base none")
+		cargoBy(h, "uninstall --root /usr/local tend-cargo-test")
+	})
+}
+
+// features is "exactly these, besides the default ones": a build with
+// every feature on (--all-features) differs from it, and is drift. tend
+// builds for release, whatever profile a build by hand used.
+func TestCargoPackageAllFeatures(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		cargoRepo(h)
+		const url = "file://" + cargoRepoDir
+		const bin = "/usr/local/bin"
+		h.fixture("cd / && cargo install --root /usr/local --git "+url+" --tag v1.0.0 --all-features --debug tend-cargo-test",
+			"cd / && cargo uninstall --root /usr/local tend-cargo-test")
+		cargoSays(h, bin, "1.0.0 base,extra none")
+		profileIs := func() string {
+			t.Helper()
+			return h.sh(`grep -o '"tend-cargo-test [^"]*":{[^}]*}' /usr/local/.crates2.json | grep -o '"profile":"[a-z]*"'`)
+		}
+		// "dev" for cargo 1.75, "debug" for 1.100.
+		debug := profileIs()
+		if debug != `"profile":"dev"`+"\n" && debug != `"profile":"debug"`+"\n" {
+			t.Fatalf("profile of a debug build: %q", debug)
+		}
+		profile := func(want string) {
+			t.Helper()
+			if got := profileIs(); got != want {
+				t.Fatalf("profile %q, want %q", got, want)
+			}
+		}
+		const release = `"profile":"release"` + "\n"
+		cfg := func(tag string) *graph.Graph {
+			return h.graph(`
+cargo_package "t" {
+  name = "tend-cargo-test"
+  git  = "` + url + `"
+  tag  = "` + tag + `"
+}`)
+		}
+
+		// Adopted under another tag: rebuilt with the default features
+		// alone, for release.
+		if got := summary(h.apply(cfg("v2.0.0"))); got != "cargo_package.t:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "2.0.0 base none")
+		profile(release)
+		// Removal brings the build by hand back.
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "1.0.0 base,extra none")
+		profile(debug)
+
+		// Under its own tag, every feature on is the one difference.
+		p := h.apply(cfg("v1.0.0"))
+		if got := summary(p); got != "cargo_package.t:create(adopt)" || len(p.Changes[0].Diff) != 1 || p.Changes[0].Diff[0].Attr != "all_features" {
+			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
+		}
+		cargoSays(h, bin, "1.0.0 base none")
+		// Rebuilt by hand with every feature: drift, fixed.
+		cargoBy(h, "install --root /usr/local --git "+url+" --tag v1.0.0 --all-features tend-cargo-test")
+		cargoSays(h, bin, "1.0.0 base,extra none")
+		p = h.plan(cfg("v1.0.0"))
+		if len(p.Drift) != 1 || len(p.Drift[0].Diff) != 1 || p.Drift[0].Diff[0].Attr != "all_features" || summary(p) != "cargo_package.t:update" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(cfg("v1.0.0"))
+		cargoSays(h, bin, "1.0.0 base none")
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "1.0.0 base,extra none")
+		profile(debug)
+	})
+}
+
+// A crate a person installed from a URL with a token in it, as for a
+// private repository: cargo records the URL as given. tend's plans, state
+// and logs never show the token (conventions 3.8): it reads the source
+// without it and builds from there, with git's own credentials.
+func TestCargoPackageAdoptedCredentials(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		if h.root("command -v python3").Run() != nil {
+			h.install("python3")
+		}
+		cargoRepo(h)
+		const srv = "/var/tmp/tend-cargo-http"
+		const remote = "127.0.0.1:18999/r.git"
+		const secret = "s3cret-tok3n"
+		// A git server over dumb HTTP, which takes any user and password.
+		// Its shell keeps none of the session's descriptors: bash waits in
+		// it for python, and the session would not end.
+		h.fixture("rm -rf "+srv+" && mkdir -p "+srv+" && git clone -q --bare "+cargoRepoDir+" "+srv+"/r.git && git -C "+srv+"/r.git update-server-info"+
+			" && { (cd "+srv+" && exec python3 -m http.server 18999 --bind 127.0.0.1) </dev/null >/dev/null 2>&1 & }"+
+			" && for i in $(seq 20); do git ls-remote -q http://"+remote+" >/dev/null 2>&1 && break; sleep 0.5; done && git ls-remote -q http://"+remote+" >/dev/null",
+			"pkill -f 'http[.]server 18999'; rm -rf "+srv)
+		// git's own fetch, as the card says for private repositories (and
+		// cargo's own does not speak dumb HTTP).
+		h.fixture("test ! -e /root/.cargo/config.toml && mkdir -p /root/.cargo && printf '[net]\\ngit-fetch-with-cli = true\\n' > /root/.cargo/config.toml",
+			"rm -f /root/.cargo/config.toml")
+		h.fixture("cd / && cargo install -q --root /usr/local --git http://tend:"+secret+"@"+remote+" --tag v1.0.0 tend-cargo-test",
+			"cd / && cargo uninstall --root /usr/local tend-cargo-test")
+		if got := h.sh("cat /usr/local/.crates2.json"); !strings.Contains(got, secret) {
+			t.Fatalf("cargo did not record the token: %s", got)
+		}
+
+		g := h.graph(`
+cargo_package "t" {
+  name = "tend-cargo-test"
+  git  = "http://` + remote + `"
+  tag  = "v2.0.0"
+}`)
+		p := h.plan(g)
+		if b, _ := json.Marshal(p); strings.Contains(string(b), secret) || summary(p) != "cargo_package.t:create(adopt)" ||
+			p.Changes[0].Diff[0].Old != "git http://127.0.0.1:18999/r tag v1.0.0" {
+			t.Fatalf("plan: %s", b)
+		}
+		var logs []string
+		apply := func(g *graph.Graph) {
+			t.Helper()
+			if _, err := h.target.Apply(context.Background(), g, h.plan(g), func(e engine.Event) { logs = append(logs, e.Message) }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		apply(g)
+		cargoSays(h, "/usr/local/bin", "2.0.0 base none")
+		if got := h.sh("grep -rl " + secret + " /var/lib/tend || true"); got != "" {
+			t.Errorf("the state keeps the token: %s", got)
+		}
+		// Removal rebuilds 1.0.0 from the repository, without the token.
+		apply(h.graph(""))
+		cargoSays(h, "/usr/local/bin", "1.0.0 base none")
+		if !slices.ContainsFunc(logs, func(l string) bool { return strings.Contains(l, "--git http://"+remote+" --tag v1.0.0 ") }) {
+			t.Errorf("no restore in the logs: %q", logs)
+		}
+		for _, l := range logs {
+			if strings.Contains(l, secret) {
+				t.Errorf("a log shows the token: %s", l)
+			}
+		}
+	})
+}
+
+// On SELinux hosts, every executable cargo builds for tend gets the
+// policy's label: after an adoption's rebuild, a trigger's rebuild and a
+// removal's restore, a service can still run it.
+func TestCargoPackageSELinuxRebuilds(t *testing.T) {
+	onHosts(t, hosts{family: "rhel", droplet: true}, func(t *testing.T, h *host) {
+		if !h.selinux() {
+			t.Skip("needs SELinux")
+		}
+		cargoTool(h)
+		const exe = "/usr/local/bin/helloworld-yliu"
+		const dir = "/var/tmp/tend-cargo-se"
+		cargoRepoIn(h, dir, false)
+		h.fixture("cd / && cargo install -q --root /usr/local helloworld-yliu@0.1.0",
+			"cd / && cargo uninstall --root /usr/local helloworld-yliu")
+		runs := func(what, path string) {
+			t.Helper()
+			if got := h.sh("stat -c %C " + path); !strings.Contains(got, ":bin_t:") {
+				t.Errorf("%s: label %q", what, got)
+			}
+			if out, err := h.root("systemd-run --wait --quiet -p Type=oneshot " + path).CombinedOutput(); err != nil {
+				t.Errorf("%s: a service running %s: %v: %s", what, path, err, out)
+			}
+		}
+		cfg := func(content string) *graph.Graph {
+			return h.graph(`
+cargo_package "hello" {
+  name    = "helloworld-yliu"
+  version = "0.1.1"
+}
+cargo_package "t" {
+  name     = "tend-cargo-test"
+  path     = "` + dir + `"
+  triggers = [file.stamp]
+}
+file "stamp" {
+  path    = "` + dir + `/src/stamp.txt"
+  content = "` + content + `\n"
+}`)
+		}
+		if got := summary(h.apply(cfg("one"))); !strings.Contains(got, "cargo_package.hello:create(adopt)") {
+			t.Fatalf("got %s", got)
+		}
+		runs("adopted and rebuilt", exe)
+		runs("created", "/usr/local/bin/tct")
+		if got := summary(h.apply(cfg("two"))); !strings.Contains(got, "cargo_package.t:trigger") {
+			t.Fatalf("got %s", got)
+		}
+		runs("triggered", "/usr/local/bin/tct")
+		h.apply(h.graph(""))
+		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.0" {
+			t.Fatalf("restored version %q", v)
+		}
+		runs("restored", exe)
+	})
+}
+
+// A source as cargo records it: a tag with "+" (semver's build metadata,
+// as v1.0.0+b), which cargo writes raw, not as a URL query, and a git URL
+// written "file:///" + an absolute path, as "file:///${dir}" makes it,
+// whose four slashes cargo records as three. Both install, converge and
+// are adopted as written.
+func TestCargoPackageSourcesAsRecorded(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		v1, _ := cargoRepo(h)
+		h.sh("git -C " + cargoRepoDir + " tag 'v1.0.0+b' " + v1)
+		const bin = "/usr/local/bin"
+		h.fixture("true", "cd / && cargo uninstall --root /usr/local tend-cargo-test >/dev/null 2>&1; true")
+		// cargo's record, as cargo wrote it: cargo 1.75's install --list
+		// reads the tag back as a URL query, "v1.0.0 b".
+		recorded := func() {
+			t.Helper()
+			key := `"tend-cargo-test 1.0.0 (git+file://` + cargoRepoDir + `?tag=v1.0.0+b#` + v1 + `)"`
+			if h.root("grep -qF "+quote(key)+" /usr/local/.crates2.json").Run() != nil {
+				t.Fatalf("no %s in %s", key, h.sh("cat /usr/local/.crates2.json"))
+			}
+		}
+		cfg := h.graph(`
+cargo_package "t" {
+  name = "tend-cargo-test"
+  git  = "file:///` + cargoRepoDir + `"
+  tag  = "v1.0.0+b"
+}`)
+		if got := summary(h.apply(cfg)); got != "cargo_package.t:create" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "1.0.0 base none")
+		recorded()
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
+			t.Fatalf("got %s", got)
+		}
+
+		// Installed by hand from that tag: adopted with nothing to change.
+		cargoBy(h, "install -q --root /usr/local --git file://"+cargoRepoDir+" --tag 'v1.0.0+b' tend-cargo-test")
+		p := h.plan(cfg)
+		if got := summary(p); got != "cargo_package.t:create(adopt)" || len(p.Changes[0].Diff) != 0 {
+			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
+		}
+		h.apply(cfg)
+		// A trigger's rebuild asks cargo for the tag it recorded.
+		h.apply(h.graph(`
+cargo_package "t" {
+  name     = "tend-cargo-test"
+  git      = "file:///` + cargoRepoDir + `"
+  tag      = "v1.0.0+b"
+  triggers = [file.stamp]
+}
+file "stamp" {
+  path    = "/var/tmp/tend-cargo-stamp"
+  content = "one\n"
+}`))
+		cargoSays(h, bin, "1.0.0 base none")
+		h.apply(h.graph(""))
+		recorded()
+	})
+}
+
+// A version with build metadata names the release cargo installs for it:
+// helloworld-yliu@0.1.1+meta is recorded as 0.1.1.
+func TestCargoPackageVersionMetadata(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		h.fixture("cd / && cargo install -q --root /usr/local helloworld-yliu@0.1.0",
+			"cd / && cargo uninstall --root /usr/local helloworld-yliu >/dev/null 2>&1; true")
+		p := h.apply(cargoHello(h, "0.1.1+meta", ""))
+		if got := summary(p); got != "cargo_package.hello:create(adopt)" || len(p.Changes[0].Diff) != 1 ||
+			p.Changes[0].Diff[0].Old != "0.1.0" || p.Changes[0].Diff[0].New != "0.1.1" {
+			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
+		}
+		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.1" {
+			t.Fatalf("version %q", v)
+		}
+		// The same release written without it: no change.
+		if p := h.plan(cargoHello(h, "0.1.1", "")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("0.1.1: %s %+v", summary(p), p.Drift)
+		}
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.0" {
+			t.Fatalf("restored: version %q", v)
+		}
+	})
+}
+
+// A build cargo completes but whose result tend's check refuses puts back
+// what was there (conventions 3.11): an adopted crate, so that the next
+// plan does not adopt tend's build as the original; tend's own earlier
+// build on an update; nothing, on a create. tester's rustup cargo stands
+// in for a build that goes wrong: it runs the distribution's, then, after
+// a build of the tag in ~/tend-break, deletes tct2.
+func TestCargoPackageFailedBuildPutsBack(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		cargoRepo(h)
+		h.user("tester")
+		const local = "/home/tester/.local"
+		const bin = local + "/bin"
+		cargo := strings.TrimSpace(h.sh("command -v cargo"))
+		script := "#!/bin/sh\n" + cargo + " \"$@\" || exit\n" +
+			"b=$(cat /home/tester/tend-break 2>/dev/null) || exit 0\n" +
+			"case \" $* \" in *\" --tag $b \"*) rm -f " + bin + "/tct2 ;; esac\n"
+		h.sh("mkdir -p /home/tester/.cargo/bin && printf '%s' " + quote(script) + " > /home/tester/.cargo/bin/cargo" +
+			" && chmod 755 /home/tester/.cargo/bin/cargo && chown -R tester: /home/tester/.cargo")
+		breaks := func(tag string) {
+			t.Helper()
+			h.sh("echo " + tag + " > /home/tester/tend-break")
+		}
+		cfg := func(tag string) *graph.Graph {
+			return h.graph(`
+cargo_package "t" {
+  name = "tend-cargo-test"
+  user = "tester"
+  git  = "file://` + cargoRepoDir + `"
+  tag  = "` + tag + `"
+}`)
+		}
+		fails := func(g *graph.Graph) {
+			t.Helper()
+			if err := cargoApplyErr(h, g); err == nil || !strings.Contains(err.Error(), bin+"/tct2 is missing") {
+				t.Fatalf("err = %v", err)
+			}
+		}
+		says := func(want string) {
+			t.Helper()
+			cargoSays(h, bin, want)
+			if got := cargoListed(h, local, "tend-cargo-test"); got != strings.Fields(want)[0]+"\n" {
+				t.Fatalf("installs %q", got)
+			}
+		}
+
+		// tester's 2.0.0, adopted under v1.0.0: the build fails the check,
+		// and 2.0.0 comes back; the next plan adopts it again.
+		h.as("tester", "cd && "+cargo+" install -q --root "+local+" --git file://"+cargoRepoDir+" --tag v2.0.0 tend-cargo-test")
+		breaks("v1.0.0")
+		fails(cfg("v1.0.0"))
+		says("2.0.0 base none")
+		p := h.plan(cfg("v1.0.0"))
+		if got := summary(p); got != "cargo_package.t:create(adopt)" || len(p.Changes[0].Diff) != 1 ||
+			p.Changes[0].Diff[0].Old != "git file://"+cargoRepoDir+" tag v2.0.0" {
+			t.Fatalf("next plan: %s %+v", got, p.Changes[0].Diff)
+		}
+		// Adopted for real; then an update that fails puts back tend's
+		// 1.0.0; removal still restores tester's 2.0.0.
+		breaks("none")
+		h.apply(cfg("v1.0.0"))
+		says("1.0.0 base none")
+		breaks("v2.0.0")
+		fails(cfg("v2.0.0"))
+		says("1.0.0 base none")
+		breaks("none")
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
+			t.Fatalf("got %s", got)
+		}
+		says("2.0.0 base none")
+
+		// Nothing there before: the failed create leaves nothing.
+		h.as("tester", "cd && "+cargo+" uninstall -q --root "+local+" tend-cargo-test")
+		breaks("v1.0.0")
+		fails(cfg("v1.0.0"))
+		if got := cargoListed(h, local, "tend-cargo-test"); got != "" || cargoPresent(h, bin+"/tct") {
+			t.Fatalf("left: %q", got)
+		}
+		if got := summary(h.plan(cfg("v1.0.0"))); got != "cargo_package.t:create" {
+			t.Fatalf("next plan: %s", got)
+		}
+	})
+}
+
+// root's ~/.cargo a link to a directory elsewhere, as when /root is
+// small: cargo builds there (it is cargo's home too), and so does tend for
+// every user: only root makes links in /root.
+func TestCargoPackageRootCargoLink(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		const elsewhere = "/var/tmp/tend-root-cargo"
+		h.fixture("test ! -e /root/.cargo.tend-aside && { test ! -e /root/.cargo || mv /root/.cargo /root/.cargo.tend-aside; } && rm -rf "+elsewhere+" && mkdir "+elsewhere+" && ln -s "+elsewhere+" /root/.cargo",
+			"rm -f /root/.cargo; rm -rf "+elsewhere+"; test ! -e /root/.cargo.tend-aside || mv /root/.cargo.tend-aside /root/.cargo")
+		if got := summary(h.apply(cargoHello(h, "0.1.1", ""))); got != "cargo_package.hello:create" {
+			t.Fatalf("got %s", got)
+		}
+		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.1" {
+			t.Fatalf("version %q", v)
+		}
+		if got := h.sh("ls -A " + elsewhere); strings.Contains(got, "tend-build-") {
+			t.Fatalf("build directory left: %s", got)
+		}
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "" {
+			t.Fatalf("left: %q", v)
+		}
+	})
+}
+
+// A crate built by hand with some of its executables (cargo install --bin)
+// is restored with those alone: after another version, and after tend
+// added the others to the same version, which cargo then records together.
+func TestCargoPackageAdoptedSomeExecutables(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		cargoRepo(h)
+		const bin = "/usr/local/bin"
+		// The executables cargo records for tend-cargo-test, one line per
+		// install.
+		bins := func() string {
+			t.Helper()
+			return h.sh(`grep -o '"tend-cargo-test [^"]*":{[^}]*}' /usr/local/.crates2.json | grep -o '"bins":\[[^]]*\]'`)
+		}
+		h.fixture("cd / && cargo install -q --root /usr/local --git file://"+cargoRepoDir+" --tag v1.0.0 --bin tct tend-cargo-test",
+			"cd / && cargo uninstall --root /usr/local tend-cargo-test >/dev/null 2>&1; true")
+		if got := bins(); got != `"bins":["tct"]`+"\n" || cargoPresent(h, bin+"/tct2") {
+			t.Fatalf("fixture: %s", got)
+		}
+		restored := func() {
+			t.Helper()
+			if got := h.sh(bin + "/tct"); got != "1.0.0 base none\n" || bins() != `"bins":["tct"]`+"\n" || cargoPresent(h, bin+"/tct2") {
+				t.Fatalf("restored: tct %q, %s, tct2 there %t", got, bins(), cargoPresent(h, bin+"/tct2"))
+			}
+		}
+		cfg := func(rest string) *graph.Graph {
+			return h.graph(`
+cargo_package "t" {
+  name = "tend-cargo-test"
+  git  = "file://` + cargoRepoDir + `"
+  ` + rest + `
+}`)
+		}
+
+		if got := summary(h.apply(cfg(`tag = "v2.0.0"`))); got != "cargo_package.t:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "2.0.0 base none")
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
+			t.Fatalf("got %s", got)
+		}
+		restored()
+
+		// The same version with another feature: cargo adds tct2 to the
+		// record of 1.0.0; removal takes it out again.
+		if got := summary(h.apply(cfg("tag = \"v1.0.0\"\n  features = [\"extra\"]"))); got != "cargo_package.t:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "1.0.0 base,extra none")
+		if got := bins(); got != `"bins":["tct","tct2"]`+"\n" {
+			t.Fatalf("bins %s", got)
+		}
+		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
+			t.Fatalf("got %s", got)
+		}
+		restored()
+	})
+}

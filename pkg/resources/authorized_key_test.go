@@ -1,0 +1,703 @@
+package resources
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+)
+
+func TestAuthorizedKeyNormalize(t *testing.T) {
+	_, edBlob, _ := strings.Cut(testEd25519, " ")
+	allOptions := []string{
+		"restrict", "cert-authority",
+		"agent-forwarding", "port-forwarding", "x11-forwarding", "pty", "user-rc", "touch-required", "verify-required",
+		"no-agent-forwarding", "no-port-forwarding", "no-X11-forwarding", "no-pty", "no-user-rc", "no-touch-required", "no-verify-required",
+		"NO-PTY", "Restrict",
+		`command="echo \"hi\" 'bar baz'"`, `environment="A=b c"`, `expiry-time="20300101"`, `from="10.0.0.0/8,!10.0.0.1"`,
+		`permitlisten="localhost:8080"`, `permitopen="a:1"`, `permitopen="b:2"`, `principals="alice,bob"`, `tunnel="1"`,
+	}
+	for _, tc := range []struct {
+		name string
+		in   AuthorizedKeySpec
+		// key, comment and id of the normalized spec.
+		key, comment, id string
+		options          []string
+	}{
+		{"comment and newline", AuthorizedKeySpec{User: "tester", Key: testEd25519 + " alice@example\n"},
+			testEd25519 + " alice@example", "alice@example", "tester: SHA256:rvImtSndnVNL49HhqE6rvz4RcQgahHH/uWeZuo7rWis", nil},
+		{"no comment", AuthorizedKeySpec{User: "tester", Key: testEd25519},
+			testEd25519, "", "tester: SHA256:rvImtSndnVNL49HhqE6rvz4RcQgahHH/uWeZuo7rWis", nil},
+		{"blanks", AuthorizedKeySpec{User: "tester", Key: " \tssh-ed25519\t " + edBlob + "  two  words \t\n"},
+			testEd25519 + " two  words", "two  words", "tester: SHA256:rvImtSndnVNL49HhqE6rvz4RcQgahHH/uWeZuo7rWis", nil},
+		{"rsa", AuthorizedKeySpec{User: "root", Key: testRSA + " rsa key"},
+			testRSA + " rsa key", "rsa key", "root: SHA256:HG029ORyZxHci97Mx4FIKm4kB54IlWzBfJiBSG60gJM", nil},
+		{"ecdsa", AuthorizedKeySpec{User: "a.b-c_d", Key: testECDSA256},
+			testECDSA256, "", "a.b-c_d: SHA256:mWiWzfAkSUKYPbSZfcgnHQgDx5WOrFEjQU4Q152MKP0", nil},
+		{"sk", AuthorizedKeySpec{User: "tester", Key: testSKEd25519 + " user@host"},
+			testSKEd25519 + " user@host", "user@host", "tester: SHA256:DHjX6VrEP/o3SrJoKklwB2G3WlCxTaPABrpKBH6ZmQw", nil},
+		{"every option", AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: allOptions},
+			testEd25519, "", "tester: SHA256:rvImtSndnVNL49HhqE6rvz4RcQgahHH/uWeZuo7rWis", allOptions},
+		{"no options", AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{}},
+			testEd25519, "", "tester: SHA256:rvImtSndnVNL49HhqE6rvz4RcQgahHH/uWeZuo7rWis", nil},
+		// principals with cert-authority, in any order and case.
+		{"principals of a CA", AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`principals="deploy"`, "Cert-Authority"}},
+			testEd25519, "", "tester: SHA256:rvImtSndnVNL49HhqE6rvz4RcQgahHH/uWeZuo7rWis", []string{`principals="deploy"`, "Cert-Authority"}},
+		{"rsa 1024 bits", AuthorizedKeySpec{User: "tester", Key: testRSA1024},
+			testRSA1024, "", "tester: SHA256:TmSdNd3srqMNoW9o0wUlDDpp95ZqXdroNK3QuD6eWjI", nil},
+		// absent keeps the comment in the spec; the ID has none.
+		{"absent", AuthorizedKeySpec{User: "tester", Key: testEd25519 + " old", Absent: true},
+			testEd25519 + " old", "old", "tester: SHA256:rvImtSndnVNL49HhqE6rvz4RcQgahHH/uWeZuo7rWis", nil},
+	} {
+		s := tc.in
+		if err := s.Normalize(); err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if s.Key != tc.key || s.comment != tc.comment || !reflect.DeepEqual(s.Options, tc.options) {
+			t.Errorf("%s: key %q, comment %q, options %q", tc.name, s.Key, s.comment, s.Options)
+		}
+		if id := AuthorizedKey.ID(&s); id != tc.id {
+			t.Errorf("%s: id %q, want %q", tc.name, id, tc.id)
+		}
+		// Normalizing again changes nothing: state keeps the normalized
+		// spec.
+		again := s
+		if err := again.Normalize(); err != nil || !reflect.DeepEqual(again, s) {
+			t.Errorf("%s: again: %v, %+v", tc.name, err, again)
+		}
+	}
+
+	_, rsaBlob, _ := strings.Cut(testRSA, " ")
+	for _, tc := range []struct {
+		in   AuthorizedKeySpec
+		want string
+	}{
+		{AuthorizedKeySpec{Key: testEd25519}, `user "" must be a user or group name`},
+		{AuthorizedKeySpec{User: "my user", Key: testEd25519}, `user "my user" must be a user or group name`},
+		{AuthorizedKeySpec{User: "tester"}, "key: empty"},
+		{AuthorizedKeySpec{User: "tester", Key: " \n"}, "key: empty"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519 + " a\n" + testRSA + " b\n"}, "key: one key per resource: use for_each"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519 + " a\rb"}, "key: one key per resource: use for_each"},
+		{AuthorizedKeySpec{User: "tester", Key: "no-pty " + testEd25519 + " a"}, "key: put options in options"},
+		{AuthorizedKeySpec{User: "tester", Key: `from="10.0.0.0/8",command="echo hi" ` + testEd25519}, "key: put options in options"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519Cert + " alice"}, `key: authorize a certificate's CA with options = ["cert-authority"]`},
+		{AuthorizedKeySpec{User: "tester", Key: "ssh-dss AAAAB3NzaC1kc3MAAAACAAEAAAACAAEAAAACAAEAAAACAAE= old"}, "key: ssh-dss (DSA) keys are not supported"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519[:60]}, "key: invalid ssh-ed25519 key: ssh: short read"},
+		{AuthorizedKeySpec{User: "tester", Key: "rsa-sha2-512 " + rsaBlob}, "key: the key data is a ssh-rsa key, not rsa-sha2-512"},
+		{AuthorizedKeySpec{User: "tester", Key: "ssh-ed25519"}, `key: a public key is written "<type> <base64> [comment]"`},
+		{AuthorizedKeySpec{User: "tester", Key: "ssh-ed25519 not*base64"}, "key: the key data is not base64"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Absent: true, Options: []string{"no-pty"}}, "absent excludes options"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{""}}, "options: an option is empty"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{"idle-timeout=5m"}}, `options: unknown option "idle-timeout=5m"`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{"no-restrict"}}, `options: unknown option "no-restrict"`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{"no-cert-authority"}}, `options: unknown option "no-cert-authority"`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{"ptyx"}}, `options: unknown option "ptyx"`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{"no-pty "}}, `options: unknown option "no-pty "`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{"no-pty,no-x11-forwarding"}}, `options: "no-pty,no-x11-forwarding" holds several options: write one per element`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`restrict="x"`}}, "options: restrict takes no value"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{"command"}}, `options: command needs a value: command="..."`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{"from=10.0.0.0/8"}}, `options: the value of from must be in double quotes: from="..."`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`command="echo`}}, `options: "command=\"echo" has no closing quote`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`command="echo \"`}}, `has no closing quote`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`command="a"b"`}}, `text after the closing quote; write a " inside the value as \"`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`command="a", no-pty`}}, `text after the closing quote`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{"command=\"a\nb\""}}, "must be one line, without NUL"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{"command=\"a\x00\""}}, "must be one line, without NUL"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`command="a"`, `command="b"`}}, "options: command is set twice: sshd refuses the key"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`from="a"`, `FROM="b"`}}, "options: from is set twice"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`principals="a"`, `principals="b"`}}, "options: principals is set twice"},
+		// Values sshd refuses: it skips the line.
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`expiry-time="2030-01-01"`}}, `options: "expiry-time=\"2030-01-01\"": the value must be a date and time from 1970 on, in the host's time zone, written YYYYMMDD, YYYYMMDDHHMM or YYYYMMDDHHMMSS`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`tunnel="tun0"`}}, `options: "tunnel=\"tun0\"": the value must be a tun device number from 0 to 2147483645, or "any"`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`permitopen="db.internal"`}}, `options: "permitopen=\"db.internal\"": the value must be host:port, the port a number from 1 to 65535 or *, an IPv6 address in brackets, such as "[::1]:5432"`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`environment="DEBUG"`}}, `options: "environment=\"DEBUG\"": the value must be NAME=value, the name made of letters, digits and _`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`from="10.0.0.1/8"`}}, `options: "from=\"10.0.0.1/8\"": 10.0.0.1/8 has host bits set: write 10.0.0.0/8`},
+		// Lines sshd reads, but that log nobody in.
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`principals="deploy"`}}, "options: principals needs cert-authority: sshd refuses principals on a key that is not a CA"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{"no-pty", `PRINCIPALS="deploy"`, "restrict"}}, "options: principals needs cert-authority"},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`from="127.1/8"`}}, `options: "from=\"127.1/8\"": 127.1/8 has host bits set: write 127.0.0.0/8`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`from="10.1/16,192.168.0.0/16"`}}, `options: "from=\"10.1/16,192.168.0.0/16\"": 10.1/16 has host bits set: write 10.0.0.0/16`},
+		{AuthorizedKeySpec{User: "tester", Key: testEd25519, Options: []string{`from="010.0.0.1/8"`}}, `options: "from=\"010.0.0.1/8\"": 010.0.0.1/8 has host bits set: write 8.0.0.0/8`},
+		{AuthorizedKeySpec{User: "tester", Key: testRSA768 + " small"}, "key: invalid ssh-rsa key: its modulus has 768 bits: OpenSSH reads RSA keys of 1024 bits or more"},
+	} {
+		s := tc.in
+		if err := s.Normalize(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%+v: %v, want %q", tc.in, err, tc.want)
+		}
+	}
+}
+
+func TestParseKeyLine(t *testing.T) {
+	_, ed, _ := strings.Cut(testEd25519, " ")
+	_, rsa, _ := strings.Cut(testRSA, " ")
+	_, ecdsa, _ := strings.Cut(testECDSA256, " ")
+	_, sk, _ := strings.Cut(testSKECDSA, " ")
+	for _, tc := range []struct {
+		// key is the key looked for; the lines checked with sshd on
+		// OpenSSH 8.0 to 10.6 say what it reads.
+		text, key string
+		want      *keyLine
+	}{
+		{"ssh-ed25519 " + ed, testEd25519, &keyLine{[]string{}, ""}},
+		{"ssh-ed25519 " + ed + " alice@example", testEd25519, &keyLine{[]string{}, "alice@example"}},
+		{" \tssh-ed25519\t" + ed + "  root@testing foo  bar baz \t", testEd25519, &keyLine{[]string{}, "root@testing foo  bar baz"}},
+		{"no-pty ssh-ed25519 " + ed + " c", testEd25519, &keyLine{[]string{"no-pty"}, "c"}},
+		{"no-pty \t ssh-ed25519 \t" + ed, testEd25519, &keyLine{[]string{"no-pty"}, ""}},
+		{`command="echo foo 'bar baz'" ssh-ed25519 ` + ed, testEd25519, &keyLine{[]string{`command="echo foo 'bar baz'"`}, ""}},
+		{`no-port-forwarding,command="/bin/true" ssh-ed25519 ` + ed + " x", testEd25519, &keyLine{[]string{"no-port-forwarding", `command="/bin/true"`}, "x"}},
+		{`permitopen="a:1",permitopen="b:2" ssh-ed25519 ` + ed, testEd25519, &keyLine{[]string{`permitopen="a:1"`, `permitopen="b:2"`}, ""}},
+		{`command="a,b \"c\" d",no-pty ssh-ed25519 ` + ed, testEd25519, &keyLine{[]string{`command="a,b \"c\" d"`, "no-pty"}, ""}},
+		// sshd takes a signature algorithm of the key's type before it.
+		{"rsa-sha2-512 " + rsa + " r", testRSA, &keyLine{[]string{}, "r"}},
+		{"no-pty rsa-sha2-256 " + rsa, testRSA, &keyLine{[]string{"no-pty"}, ""}},
+		{"webauthn-sk-ecdsa-sha2-nistp256@openssh.com " + sk, testSKECDSA, &keyLine{[]string{}, ""}},
+		// A type name before the type is an option for sshd, which it
+		// refuses; the line is the key's all the same.
+		{"ssh-ed25519 ssh-ed25519 " + ed, testEd25519, &keyLine{[]string{"ssh-ed25519"}, ""}},
+		{"", testEd25519, nil},
+		{" \t ", testEd25519, nil},
+		{"# ssh-ed25519 " + ed, testEd25519, nil},
+		{"  #ssh-ed25519 " + ed, testEd25519, nil},
+		{"ssh-ed25519 " + rsa, testEd25519, nil},
+		{"ssh-ed25519 " + ed + "x", testEd25519, nil},
+		{"ssh-ed25519 " + ed, testRSA, nil},
+		{`command="unclosed ssh-ed25519 ` + ed, testEd25519, nil},
+		{"garbage", testEd25519, nil},
+		{"a key: ssh-ed25519 " + ed, testEd25519, nil},
+		// The blob in an option belongs to the key after the options.
+		{`command="/usr/local/bin/audit ` + ed + ` --strict" ` + testRSA + " rsa-owner", testEd25519, nil},
+		{`command="/usr/local/bin/audit ` + ed + ` --strict" ` + testRSA + " rsa-owner", testRSA, &keyLine{[]string{`command="/usr/local/bin/audit ` + ed + ` --strict"`}, "rsa-owner"}},
+		// Without its type, or with another type's, the blob is no key.
+		{"no-pty " + ed + " alice", testEd25519, nil},
+		{"restrict " + ed, testEd25519, nil},
+		{"ssh-rsa " + ed, testEd25519, nil},
+		{"ED25519 " + ed, testEd25519, nil},
+		{"RSA " + rsa, testRSA, nil},
+		{"rsa-sha2-512 " + ed, testEd25519, nil},
+		{"ecdsa-sha2-nistp384 " + ecdsa, testECDSA256, nil},
+		{"ecdsa-sha2-nistp256 " + sk, testSKECDSA, nil},
+	} {
+		typ, blob, _ := strings.Cut(tc.key, " ")
+		k, ok := parseKeyLine(tc.text, typ, blob)
+		if ok != (tc.want != nil) || ok && !reflect.DeepEqual(k, *tc.want) {
+			t.Errorf("%q: %+v, %v", tc.text, k, ok)
+		}
+		// A line written from what was read reads the same.
+		if ok {
+			again, ok := parseKeyLine(keyText(k.options, typ, blob, k.comment), typ, blob)
+			if !ok || !reflect.DeepEqual(again, k) {
+				t.Errorf("%q: rendered, %+v, %v", tc.text, again, ok)
+			}
+		}
+	}
+}
+
+// akSpec is a normalized spec for the test keys.
+func akSpec(t *testing.T, key string, absent bool, options ...string) *AuthorizedKeySpec {
+	t.Helper()
+	s := &AuthorizedKeySpec{User: "tester", Key: key, Options: options, Absent: absent}
+	if err := s.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestAuthorizedKeyObserve(t *testing.T) {
+	present := akSpec(t, testEd25519+" new", false, "no-pty")
+	absent := akSpec(t, testEd25519+" new", true)
+	content := []byte("# keys\n" + testRSA + " other\nrestrict " + testEd25519 + " old\r\n" + testEd25519 + "\n")
+	if o := observeKey(content, present); !reflect.DeepEqual(o, authorizedKeyObserved{Options: []string{"restrict"}, Comment: "old", Lines: 2}) {
+		t.Errorf("observed %+v", o)
+	}
+	if o := observeKey(nil, present); !reflect.DeepEqual(o, authorizedKeyObserved{Options: []string{}}) {
+		t.Errorf("nothing: %+v", o)
+	}
+	for _, s := range []*AuthorizedKeySpec{present, absent} {
+		d, _ := authorizedKeyImpl{}.Desired(nil, s)
+		var want authorizedKeyObserved
+		if s.Absent {
+			want = authorizedKeyObserved{Options: []string{}}
+		} else {
+			want = authorizedKeyObserved{Options: []string{"no-pty"}, Comment: "new", Lines: 1}
+		}
+		if !reflect.DeepEqual(d, want) {
+			t.Errorf("absent %v: desired %+v", s.Absent, d)
+		}
+		// Desired is what Read finds once converged.
+		out, _ := convergeLines(content, s.rule(s.want(content)))
+		if o := observeKey(out, s); !reflect.DeepEqual(o, want) {
+			t.Errorf("absent %v: converged %+v, want %+v", s.Absent, o, want)
+		}
+	}
+	if d, _ := (authorizedKeyImpl{}).Desired(nil, akSpec(t, testEd25519, false)); d.Options == nil {
+		t.Error("desired options are null")
+	}
+}
+
+func TestAuthorizedKeyConverge(t *testing.T) {
+	ed := testEd25519
+	other := testRSA + " other"
+	_, edBlob, _ := strings.Cut(ed, " ")
+	_, rsaBlob, _ := strings.Cut(testRSA, " ")
+	// The RSA key's line, whose forced command holds the ed25519 data.
+	rsaLine := `command="/usr/local/bin/audit ` + edBlob + ` --strict" ` + testRSA + " rsa-owner\n"
+	for _, tc := range []struct {
+		name, in string
+		spec     *AuthorizedKeySpec
+		want     string
+		// restored is the content after removal; in when empty.
+		restored string
+	}{
+		{"append", "# keys\n" + other + "\n", akSpec(t, ed+" c", false, "no-pty"),
+			"# keys\n" + other + "\nno-pty " + ed + " c\n", ""},
+		{"append to empty", "", akSpec(t, ed, false),
+			ed + "\n", ""},
+		// A missing final newline is added first; removal keeps it.
+		{"append without final newline", other, akSpec(t, ed, false),
+			other + "\n" + ed + "\n", other + "\n"},
+		{"replace in place", "a\nno-pty " + ed + " old\nb\n", akSpec(t, ed+" new", false, "restrict", `command="echo hi"`),
+			"a\nrestrict,command=\"echo hi\" " + ed + " new\nb\n", ""},
+		{"copies", ed + " first\n" + other + "\n" + `from="10.9.9.9" ` + ed + "\n" + ed + " third", akSpec(t, ed+" first", false, `from="10.0.0.0/8"`),
+			`from="10.0.0.0/8" ` + ed + " first\n" + other + "\n", ""},
+		{"replace without final newline", other + "\n" + ed + " old", akSpec(t, ed+" new", false),
+			other + "\n" + ed + " new", ""},
+		{"crlf", other + "\r\n" + ed + " old\r\n", akSpec(t, ed+" new", false),
+			other + "\r\n" + ed + " new\r\n", ""},
+		// The line already as wanted keeps its spacing.
+		{"kept as written", "no-pty  " + ed + "\t c \n", akSpec(t, ed+" c", false, "no-pty"),
+			"no-pty  " + ed + "\t c \n", ""},
+		{"spacing kept, tabbed neighbours", "\t" + other + "\n" + ed + "  c\n\t# x\n", akSpec(t, ed+" c", false),
+			"\t" + other + "\n" + ed + "  c\n\t# x\n", ""},
+		{"absent", "no-pty " + ed + " a\n" + other + "\n# " + ed + "\n" + ed + " b\n", akSpec(t, ed, true),
+			other + "\n# " + ed + "\n", ""},
+		{"absent, no final newline", other + "\n" + ed, akSpec(t, ed, true),
+			other + "\n", ""},
+		{"absent crlf", ed + "\r\n" + other + "\r\n", akSpec(t, ed, true),
+			other + "\r\n", ""},
+		{"absent, none", other + "\n", akSpec(t, ed, true),
+			other + "\n", ""},
+		// Lines sshd reads as another key's, or as none, are left alone.
+		{"another key's line", rsaLine + "no-pty " + edBlob + " alice\nrestrict " + edBlob + "\n", akSpec(t, ed+" added", false),
+			rsaLine + "no-pty " + edBlob + " alice\nrestrict " + edBlob + "\n" + ed + " added\n", ""},
+		{"absent, another key's line", rsaLine + "ssh-rsa " + edBlob + "\n", akSpec(t, ed, true),
+			rsaLine + "ssh-rsa " + edBlob + "\n", ""},
+		// A signature algorithm as the type is kept when nothing else
+		// changes.
+		{"type alias kept", "rsa-sha2-512 " + rsaBlob + " c\n", akSpec(t, testRSA+" c", false),
+			"rsa-sha2-512 " + rsaBlob + " c\n", ""},
+	} {
+		s := tc.spec
+		out, orig := convergeLines([]byte(tc.in), s.rule(s.want([]byte(tc.in))))
+		if string(out) != tc.want {
+			t.Errorf("%s: converged %q, want %q", tc.name, out, tc.want)
+			continue
+		}
+		if again, _ := convergeLines(out, s.rule(s.want(out))); string(again) != tc.want {
+			t.Errorf("%s: converged twice %q", tc.name, again)
+		}
+		want := tc.restored
+		if want == "" {
+			want = tc.in
+		}
+		if got := restoreLines(out, s.rule(""), orig); string(got) != want {
+			t.Errorf("%s: restored %q, want %q", tc.name, got, want)
+		}
+	}
+}
+
+// akCtx is a context for removals, with paths resources in the config
+// keep.
+func akCtx(managed ...string) *resource.Ctx {
+	c := &resource.Ctx{Managed: map[string]bool{}, Leaving: map[string]bool{}}
+	for _, p := range managed {
+		c.Managed[p] = true
+	}
+	return c
+}
+
+func TestAuthorizedKeyInHome(t *testing.T) {
+	t.Run("created, then removed", func(t *testing.T) {
+		home, r, a := testHome(t)
+		needXattr(t, home, "x")
+		s := akSpec(t, testEd25519+" c", false, "no-pty")
+		orig, err := convergeKeyIn(r, a, s)
+		if err != nil || orig != nil {
+			t.Fatalf("%v, %v", orig, err)
+		}
+		dir, file := filepath.Join(home, ".ssh"), filepath.Join(home, ".ssh", "authorized_keys")
+		if got := mustRead(t, file); got != "no-pty "+testEd25519+" c\n" {
+			t.Fatalf("file %q", got)
+		}
+		for path, mode := range map[string]os.FileMode{dir: 0o700 | os.ModeDir, file: 0o600} {
+			fi, err := os.Stat(path)
+			if err != nil || fi.Mode() != mode {
+				t.Fatalf("%s: %v, %v", path, fi.Mode(), err)
+			}
+			if st := fi.Sys().(*syscall.Stat_t); int(st.Uid) != a.UID || int(st.Gid) != a.GID {
+				t.Errorf("%s: owner %d:%d", path, st.Uid, st.Gid)
+			}
+		}
+		// Kept while a resource in the config keeps them, though empty.
+		if err := restoreKeyIn(akCtx(dir, file), r, s, authorizedKeyData{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := mustRead(t, file); got != "" {
+			t.Fatalf("file %q", got)
+		}
+		for range 2 { // idempotent
+			if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+				t.Fatalf(".ssh: %v", err)
+			}
+		}
+	})
+
+	t.Run("others' files stay", func(t *testing.T) {
+		home, r, a := testHome(t)
+		needXattr(t, home, "x")
+		ed, ecdsa := akSpec(t, testEd25519, false), akSpec(t, testECDSA256, false)
+		for _, s := range []*AuthorizedKeySpec{ed, ecdsa} {
+			if _, err := convergeKeyIn(r, a, s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustWrite(t, filepath.Join(home, ".ssh", "config"), "Host x\n", 0o600)
+		// The file the first key created stays while the second key is in
+		// it, then goes with the second key; ~/.ssh holds the user's file.
+		for _, s := range []*AuthorizedKeySpec{ed, ecdsa} {
+			if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(home, ".ssh", "authorized_keys")); !os.IsNotExist(err) {
+			t.Fatalf("authorized_keys: %v", err)
+		}
+		if got := mustRead(t, filepath.Join(home, ".ssh", "config")); got != "Host x\n" {
+			t.Fatalf("config %q", got)
+		}
+	})
+
+	t.Run("adopted, then restored", func(t *testing.T) {
+		home, r, a := testHome(t)
+		const before = "# keys\n" + testRSA + " other\nno-pty " + testEd25519 + " old\n" + testEd25519
+		file := filepath.Join(home, ".ssh", "authorized_keys")
+		mustWrite(t, file, before, 0o644)
+		if err := os.Chmod(filepath.Join(home, ".ssh"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		s := akSpec(t, testEd25519+" new", false, `from="10.0.0.0/8"`)
+		orig, err := convergeKeyIn(r, a, s)
+		if err != nil || len(orig) != 2 {
+			t.Fatalf("%v, %v", orig, err)
+		}
+		if got := mustRead(t, file); got != "# keys\n"+testRSA+" other\nfrom=\"10.0.0.0/8\" "+testEd25519+" new\n" {
+			t.Fatalf("file %q", got)
+		}
+		if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{Original: orig}); err != nil {
+			t.Fatal(err)
+		}
+		if got := mustRead(t, file); got != before {
+			t.Fatalf("restored %q", got)
+		}
+		for path, mode := range map[string]os.FileMode{filepath.Dir(file): 0o755 | os.ModeDir, file: 0o644} {
+			if fi, err := os.Stat(path); err != nil || fi.Mode() != mode {
+				t.Fatalf("%s: %v, %v", path, fi.Mode(), err)
+			}
+		}
+	})
+
+	t.Run("adopted empty file stays", func(t *testing.T) {
+		home, r, a := testHome(t)
+		file := filepath.Join(home, ".ssh", "authorized_keys")
+		mustWrite(t, file, "", 0o600)
+		s := akSpec(t, testEd25519, false)
+		if _, err := convergeKeyIn(r, a, s); err != nil {
+			t.Fatal(err)
+		}
+		if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := mustRead(t, file); got != "" {
+			t.Fatalf("file %q", got)
+		}
+	})
+
+	t.Run("absent creates nothing", func(t *testing.T) {
+		home, r, a := testHome(t)
+		s := akSpec(t, testEd25519, true)
+		if orig, err := convergeKeyIn(r, a, s); err != nil || orig != nil {
+			t.Fatalf("%v, %v", orig, err)
+		}
+		if _, err := os.Lstat(filepath.Join(home, ".ssh")); !os.IsNotExist(err) {
+			t.Fatalf(".ssh: %v", err)
+		}
+		if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("absent deletes and restores", func(t *testing.T) {
+		home, r, a := testHome(t)
+		const before = testRSA + " other\n" + testEd25519 + " old\n# c\nno-pty " + testEd25519 + "\n"
+		file := filepath.Join(home, ".ssh", "authorized_keys")
+		mustWrite(t, file, before, 0o600)
+		s := akSpec(t, testEd25519, true)
+		orig, err := convergeKeyIn(r, a, s)
+		if err != nil || len(orig) != 2 {
+			t.Fatalf("%v, %v", orig, err)
+		}
+		if got := mustRead(t, file); got != testRSA+" other\n# c\n" {
+			t.Fatalf("file %q", got)
+		}
+		// A copy added by hand since stays at removal.
+		mustWrite(t, file, testRSA+" other\n# c\n"+testEd25519+" again\n", 0o600)
+		if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{Original: orig}); err != nil {
+			t.Fatal(err)
+		}
+		if got := mustRead(t, file); got != testRSA+" other\n"+testEd25519+" old\n# c\nno-pty "+testEd25519+"\n"+testEd25519+" again\n" {
+			t.Fatalf("restored %q", got)
+		}
+	})
+
+	t.Run("links", func(t *testing.T) {
+		home, r, a := testHome(t)
+		needXattr(t, home, "x")
+		mustLink(t, "dotfiles/ssh", filepath.Join(home, ".ssh"))
+		mustWrite(t, filepath.Join(home, "dotfiles", "ak"), testRSA+" other\n", 0o600)
+		mustLink(t, "../ak", filepath.Join(home, "dotfiles", "ssh", "authorized_keys"))
+		s := akSpec(t, testEd25519, false)
+		if _, err := convergeKeyIn(r, a, s); err != nil {
+			t.Fatal(err)
+		}
+		if got := mustRead(t, filepath.Join(home, "dotfiles", "ak")); got != testRSA+" other\n"+testEd25519+"\n" {
+			t.Fatalf("file %q", got)
+		}
+		if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{}); err != nil {
+			t.Fatal(err)
+		}
+		// The links stay links; nothing tend did not create goes.
+		for _, p := range []string{".ssh", "dotfiles/ssh/authorized_keys"} {
+			if fi, err := os.Lstat(filepath.Join(home, p)); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("%s: %v", p, err)
+			}
+		}
+		if got := mustRead(t, filepath.Join(home, "dotfiles", "ak")); got != testRSA+" other\n" {
+			t.Fatalf("restored %q", got)
+		}
+	})
+
+	t.Run("outside the home", func(t *testing.T) {
+		outside := filepath.Join(t.TempDir(), "target")
+		mustWrite(t, outside, "root's\n", 0o600)
+		home, r, a := testHome(t)
+		mustLink(t, outside, filepath.Join(home, ".ssh", "authorized_keys"))
+		s := akSpec(t, testEd25519, false)
+		if _, err := convergeKeyIn(r, a, s); err == nil || !strings.Contains(err.Error(), "leads outside") {
+			t.Fatalf("err = %v", err)
+		}
+		if err := restoreKeyIn(akCtx(), r, s, authorizedKeyData{}); err == nil || !strings.Contains(err.Error(), "leads outside") {
+			t.Fatalf("removal: err = %v", err)
+		}
+		if got := mustRead(t, outside); got != "root's\n" {
+			t.Fatalf("target %q", got)
+		}
+	})
+}
+
+func TestKeyOptionValues(t *testing.T) {
+	// Each refused value was refused by sshd on OpenSSH 8.0, 8.9, 9.6, 9.9,
+	// 10.0, 10.2 and 10.6, unless its comment says otherwise; each accepted
+	// one logged in on all of them.
+	for _, tc := range []struct {
+		name, value string
+		// err is a substring of the error; "" when accepted.
+		err string
+	}{
+		{"command", `echo "hi" 'a b'`, ""},
+		{"principals", "", ""},
+		{"environment", "A=b", ""},
+		{"environment", "A_1=b c", ""},
+		{"environment", "1A=", ""},
+		{"environment", "a=b=c", ""},
+		{"environment", "DEBUG", "NAME=value"},
+		{"environment", "=b", "NAME=value"},
+		{"environment", "A-B=c", "NAME=value"},
+		{"environment", "A.B=c", "NAME=value"},
+		{"environment", "", "NAME=value"},
+		{"expiry-time", "20991231", ""},
+		{"expiry-time", "209912312359", ""},
+		{"expiry-time", "20991231235959", ""},
+		{"expiry-time", "19700101", ""},
+		{"expiry-time", "2030-01-01", "YYYYMMDD"},
+		{"expiry-time", "20991232", "YYYYMMDD"},
+		{"expiry-time", "20991300", "YYYYMMDD"},
+		{"expiry-time", "20991231240000", "YYYYMMDD"},
+		{"expiry-time", "209912312", "YYYYMMDD"},
+		{"expiry-time", " 20991231", "YYYYMMDD"},
+		{"expiry-time", "2099123a", "YYYYMMDD"}, // 8.0 and 8.9 take it
+		{"expiry-time", "19691231", "from 1970 on"},
+		// sshd takes these, as other dates; tend wants a date that exists.
+		{"expiry-time", "20990231", "YYYYMMDD"},
+		{"expiry-time", "20991231235960", "YYYYMMDD"},
+		// 9.6 and later take a suffix for UTC.
+		{"expiry-time", "20991231Z", "refuse a Z or UTC suffix"},
+		{"expiry-time", "20991231235959z", "refuse a Z or UTC suffix"},
+		{"expiry-time", "20991231UTC", "refuse a Z or UTC suffix"},
+		{"from", "127.0.0.1", ""},
+		{"from", "127.0.0.0/8,!10.0.0.1,*.example.com", ""},
+		{"from", "::1/128", ""},
+		{"from", "fe80::/10", ""},
+		{"from", "foo/8", ""}, // matched as text
+		// Addresses in inet_aton's forms, which sshd reads through glibc's
+		// getaddrinfo: 127.0/8 is 127.0.0.0/8, 0x7f.0.0.1 is 127.0.0.1.
+		{"from", "127.0/8,2130706432/8,0177.0.0.1,0x7f.0.0.1,0X7F.1", ""},
+		// Not addresses to glibc, so matched as text: no 0b or _, no 08, a
+		// part too large for the bytes left, 64 bytes or more.
+		{"from", "0b1.0.0.1/8,1_0.0.0.1/8,08.0.0.1/8,0x.0.0.1/8,4294967296/8,1.16777216/8", ""},
+		{"from", "127.0.0.1 x/8", ""},
+		{"from", strings.Repeat("0", 53) + "127.0.0.1/8", ""},
+		{"from", "fe80::%lo/64", ""},
+		{"from", "", "a pattern is empty"},
+		{"from", "127.0.0.1,", "a pattern is empty"},
+		{"from", "127.0.0.1,,x", "a pattern is empty"},
+		{"from", "!", "a pattern is empty"},
+		{"from", "127.0.0.1/8", "127.0.0.1/8 has host bits set: write 127.0.0.0/8"},
+		{"from", "!fe80::1/10", "fe80::1/10 has host bits set: write fe80::/10"},
+		{"from", "127.0.0.0/33", "127.0.0.0/33: the mask is longer than 32 bits"},
+		{"from", "::/129", "::/129: the mask is longer than 128 bits"}, // 9.9 and later refuse it, earlier ones match it as text
+		{"from", "127.1/8", "127.1/8 has host bits set: write 127.0.0.0/8"},
+		{"from", "10.1/16,127.0.0.0/8", "10.1/16 has host bits set: write 10.0.0.0/16"},
+		{"from", "127.0.1/8", "127.0.1/8 has host bits set: write 127.0.0.0/8"},
+		{"from", "2130706433/8", "2130706433/8 has host bits set: write 127.0.0.0/8"},
+		{"from", "010.0.0.1/8", "010.0.0.1/8 has host bits set: write 8.0.0.0/8"},
+		{"from", "0x7f.0.0.1/8", "0x7f.0.0.1/8 has host bits set: write 127.0.0.0/8"},
+		{"from", "0X7F.0.0.1/8", "0X7F.0.0.1/8 has host bits set"},
+		{"from", "!127.1/8", "127.1/8 has host bits set"},
+		{"from", "127.0.0.1/0", "127.0.0.1/0 has host bits set: write 0.0.0.0/0"},
+		// 63 bytes, the most addr_pton_cidr reads, ! not counted: 0127 is 87.
+		{"from", strings.Repeat("0", 52) + "127.0.0.1/8", "has host bits set: write 87.0.0.0/8"},
+		{"from", "!" + strings.Repeat("0", 52) + "127.0.0.1/8", "has host bits set: write 87.0.0.0/8"},
+		// A zone glibc resolves (lo, a number) leaves the address one.
+		{"from", "fe80::1%lo/64", "fe80::1%lo/64 has host bits set: write fe80::/64"},
+		{"from", "fe80::1%1/64", "fe80::1%1/64 has host bits set"},
+		{"from", "fe80::1%nosuch/64", "has host bits set"}, // text where no such interface: refused all the same
+		// 8.0, 8.9, 9.9, 10.0, 10.2 and 10.6 read /+8 and / 8 as /8; 9.6
+		// matches them as text.
+		{"from", "127.0.0.1/+8", "127.0.0.1/+8: the mask must be a number of bits"},
+		{"from", "127.0.0.1/ 8", "the mask must be a number of bits"},
+		{"from", "10.0.0.0/+8", "the mask must be a number of bits"},
+		{"from", "127.0.0.1/8x", "the mask must be a number of bits"}, // text everywhere: never matches
+		{"from", "10.0.0.0/x", "the mask must be a number of bits"},   // likewise
+		{"permitopen", "host:22", ""},
+		{"permitopen", "host:*", ""},
+		{"permitopen", "*:*", ""},
+		{"permitopen", "[::1]:22", ""},
+		{"permitopen", "host/22", ""},
+		{"permitopen", ":22", ""},
+		{"permitopen", "host:65535", ""},
+		{"permitopen", "db.internal", "must be host:port"},
+		{"permitopen", "22", "must be host:port"},
+		{"permitopen", "::1:22", "must be host:port"},
+		{"permitopen", "host:0", "must be host:port"},
+		{"permitopen", "host:65536", "must be host:port"},
+		{"permitopen", "host:22:33", "must be host:port"},
+		{"permitopen", "h:22,x", "must be host:port"},
+		{"permitopen", "[::1]22", "must be host:port"},
+		{"permitopen", "[::1]", "must be host:port"},
+		{"permitopen", "[::1", "must be host:port"},
+		{"permitopen", "host:ssh", "must be host:port"}, // found in /etc/services by 9.6 and later
+		{"permitopen", "host:+22", "must be host:port"}, // sshd's strtonum takes it
+		{"permitopen", strings.Repeat("h", 1025) + ":22", "must be host:port"},
+		{"permitlisten", "8080", ""},
+		{"permitlisten", "*", ""},
+		{"permitlisten", "localhost:8080", ""},
+		{"permitlisten", "[::1]:8080", ""},
+		{"permitlisten", "localhost", "must be a port or host:port"},
+		{"permitlisten", "localhost/8080", "must be a port or host:port"},
+		{"permitlisten", "0", "must be a port or host:port"},
+		{"permitlisten", "/8080", "must be a port or host:port"},
+		{"tunnel", "0", ""},
+		{"tunnel", "05", ""},
+		{"tunnel", "any", ""},
+		{"tunnel", "ANY", ""},
+		{"tunnel", "2147483645", ""},
+		{"tunnel", "2147483646", "tun device number"},
+		{"tunnel", "tun0", "tun device number"},
+		{"tunnel", "-1", "tun device number"},
+		{"tunnel", "", "tun device number"},
+		{"tunnel", "+5", "tun device number"}, // sshd's strtonum takes it
+	} {
+		err := checkKeyOptionValue(tc.name, tc.value)
+		if tc.err == "" && err != nil || tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {
+			t.Errorf("%s=%q: %v, want %q", tc.name, tc.value, err, tc.err)
+		}
+	}
+	// The value is checked without its quotes and escapes.
+	if err := checkKeyOption(`environment="A=\"b\""`, map[string]bool{}); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestAuthorizedKeyOptionNames(t *testing.T) {
+	// sshd(8)'s AUTHORIZED_KEYS FILE FORMAT, OpenSSH 10.
+	names := slices.Concat(keyFlags, keyNegatable, keyValued)
+	slices.Sort(names)
+	want := []string{"agent-forwarding", "cert-authority", "command", "environment", "expiry-time", "from", "permitlisten", "permitopen", "port-forwarding", "principals", "pty", "restrict", "touch-required", "tunnel", "user-rc", "verify-required", "x11-forwarding"}
+	if !slices.Equal(names, want) {
+		t.Errorf("names %q", names)
+	}
+}
+
+func TestInetAton(t *testing.T) {
+	// glibc's inet_aton, as getaddrinfo with AI_NUMERICHOST calls it.
+	for s, want := range map[string]string{
+		"127.0.0.1":    "127.0.0.1",
+		"127.1":        "127.0.0.1",
+		"10.1":         "10.0.0.1",
+		"127.0.1":      "127.0.0.1",
+		"1.2.65535":    "1.2.255.255",
+		"1.16777215":   "1.255.255.255",
+		"2130706433":   "127.0.0.1",
+		"4294967295":   "255.255.255.255",
+		"0":            "0.0.0.0",
+		"00":           "0.0.0.0",
+		"010.0.0.1":    "8.0.0.1",
+		"0177.0.0.01":  "127.0.0.1",
+		"0x7f.0.0.1":   "127.0.0.1",
+		"0X7F.0x1":     "127.0.0.1",
+		"0x0.0xff.0.0": "0.255.0.0",
+		"1.2.3.4.5":    "",
+		"256.0.0.1":    "",
+		"1.256.0.1":    "",
+		"1.2.65536":    "",
+		"1.16777216":   "",
+		"4294967296":   "",
+		"1..2":         "",
+		"1.2.3.":       "",
+		".1":           "",
+		"":             "",
+		"08":           "",
+		"0x":           "",
+		"0xg":          "",
+		"0b1":          "",
+		"1_0":          "",
+		"+1":           "",
+		" 1":           "",
+		"1 ":           "",
+		"::1":          "",
+		"a.b.c.d":      "",
+	} {
+		a, ok := inetAton(s)
+		if got := a.String(); ok != (want != "") || ok && got != want {
+			t.Errorf("%q: %s %v, want %q", s, got, ok, want)
+		}
+	}
+}

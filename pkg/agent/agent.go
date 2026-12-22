@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
@@ -41,8 +42,32 @@ type Message struct {
 	PlanChanged bool `json:"plan_changed,omitempty"`
 }
 
+// hostPath is systemd's default PATH. sudo's secure_path on the RHEL
+// family lacks /usr/local/bin, where uv, Go archives and pip-installed
+// tools go.
+const hostPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+// hostUmask is the umask every command the agent runs gets, as systemd
+// gives services: what a tool installs for every user (in /usr/local,
+// /opt/uv, /opt/pipx) is readable by every user.
+const hostUmask = 0o022
+
+// hostEnv sets what every command the agent runs inherits: systemd's
+// default PATH, the C locale and umask 022, so the operator's ssh session
+// and sudo (such as LANG=de_DE.UTF-8, or a hardened host's umask 027)
+// change neither where tools are found, nor how they print, nor who can
+// read what they make. LANGUAGE goes too: Python's gettext, which dnf 4,
+// semanage, ufw and firewalld's tools use, reads it before LC_ALL.
+func hostEnv() {
+	os.Setenv("PATH", hostPath)
+	os.Setenv("LC_ALL", "C")
+	os.Unsetenv("LANGUAGE")
+	syscall.Umask(hostUmask)
+}
+
 // Facts writes the host's facts.
 func Facts(w io.Writer) error {
+	hostEnv()
 	f, err := facts.Gather()
 	if err != nil {
 		return send(w, Message{Error: err.Error()})
@@ -53,6 +78,7 @@ func Facts(w io.Writer) error {
 // Run executes "plan", "apply" or "own" with the input file at inputPath,
 // which it deletes once read.
 func Run(ctx context.Context, command, inputPath string, w io.Writer) error {
+	hostEnv()
 	raw, err := os.ReadFile(inputPath)
 	os.Remove(inputPath)
 	if err != nil {

@@ -11,16 +11,94 @@ sidebar:
 A resource is one thing on the host that tend manages. These types are built
 in; `tend schema` prints them, with their attributes, as JSON.
 
+## Files
+
 | Type | What it manages |
 | --- | --- |
-| [`apt_package`](/docs/reference/resources/apt_package/) | An installed apt package, from a repository or a local .deb file. |
-| [`apt_repository`](/docs/reference/resources/apt_repository/) | A third-party apt repository: a deb822 source pinned to its signing key. |
-| [`directory`](/docs/reference/resources/directory/) | A directory: its permissions, its ownership and, optionally, exactly what it holds. |
-| [`download`](/docs/reference/resources/download/) | A file downloaded from a URL, such as a release binary. |
-| [`exec`](/docs/reference/resources/exec/) | A command that runs once: when its creates path is missing or its unless command fails. |
 | [`file`](/docs/reference/resources/file/) | A regular file with fixed content. |
+| [`file_line`](/docs/reference/resources/file_line/) | A line in a text file, such as a setting in a config file a package installs: after an apply it is the only line that matches regexp, or that equals line when regexp is unset. |
+| [`file_block`](/docs/reference/resources/file_block/) | A block of lines in a text file, between a begin and an end marker line; the rest of the file is left alone, so packages and people can edit it too. |
+| [`file_replace`](/docs/reference/resources/file_replace/) | Every match of a regular expression in a text file, replaced; the rest of the file is left alone, so packages and people can edit it too. |
+| [`directory`](/docs/reference/resources/directory/) | A directory: its permissions, its ownership and, optionally, exactly what it holds. |
+| [`symlink`](/docs/reference/resources/symlink/) | A symbolic link. |
+| [`download`](/docs/reference/resources/download/) | A file downloaded from a URL, such as a release binary. |
+| [`archive`](/docs/reference/resources/archive/) | An archive extracted into a directory: a tar (plain, or compressed with gzip, bzip2, xz or zstd) or zip file on the host, such as a download resource's path, pinned by its SHA-256. |
+
+## Packages
+
+| Type | What it manages |
+| --- | --- |
+| [`apt_package`](/docs/reference/resources/apt_package/) | An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host. |
+| [`apt_repository`](/docs/reference/resources/apt_repository/) | A third-party apt repository: a deb822 source pinned to its signing key. |
+| [`debconf`](/docs/reference/resources/debconf/) | A preseeded debconf answer on the Debian family: the value debconf holds for a package's question, which the package reads when it is installed or reconfigured. |
+| [`dnf_package`](/docs/reference/resources/dnf_package/) | An rpm package on the RHEL family (dnf 4 or dnf5), installed from a dnf repository or a local .rpm file, or with absent kept off the host. |
+| [`dnf_repository`](/docs/reference/resources/dnf_repository/) | A third-party dnf repository on the RHEL family: a .repo file pinned to its signing key, which the rpm keyring trusts. |
+| [`snap_package`](/docs/reference/resources/snap_package/) | A snap from the Snap Store, installed by snapd: the channel it tracks, a pinned revision, whether snapd's automatic refreshes are held, and its configuration options. |
+| [`flatpak_package`](/docs/reference/resources/flatpak_package/) | A flatpak application or runtime, installed from a remote into the system's flatpak installation or a user's. |
+| [`flatpak_remote`](/docs/reference/resources/flatpak_remote/) | A flatpak remote: a repository URL pinned to its signing key, in the system's flatpak installation or a user's. |
+
+## Language packages
+
+| Type | What it manages |
+| --- | --- |
+| [`python_venv`](/docs/reference/resources/python_venv/) | A Python virtual environment, built by the venv module of an interpreter as the one user who owns it. |
+| [`pip_package`](/docs/reference/resources/pip_package/) | A Python package installed in a virtual environment, from the index or from a local file or URL, by pip or uv running as the owner of the environment's directory; never in a system Python, which Debian and Ubuntu protect (PEP 668). |
+| [`pipx_package`](/docs/reference/resources/pipx_package/) | A Python application installed with pipx in its own virtual environment: for one user, with its commands in `~/.local/bin`, or for every user, in `/opt/pipx` with its commands in `/usr/local/bin` (pipx `--global`'s layout). |
+| [`uv_tool`](/docs/reference/resources/uv_tool/) | A Python application installed with uv tool install, in its own environment: for one user, as them, in `~/.local/share/uv/tools/<name>` with its executables in `~/.local/bin`, which login shells on both families put on PATH; or for every user, as root, in `/opt/uv/tools/<name>` with its executables in `/usr/local/bin`. |
+| [`uv_python`](/docs/reference/resources/uv_python/) | A CPython release installed with uv python install, with its command python3.X: for one user, in `~/.local/share/uv/python` with the command in `~/.local/bin`, or for every user, in `/opt/uv/python` with the command in `/usr/local/bin`. |
+| [`npm_package`](/docs/reference/resources/npm_package/) | An npm package installed with npm install `--global`: for every user, as root, in `/usr/local/lib/node_modules` with its commands in `/usr/local/bin`; or for one user, as that user, in `~/.local/lib/node_modules` with its commands in `~/.local/bin`. |
+| [`pnpm_package`](/docs/reference/resources/pnpm_package/) | A Node.js package installed globally with pnpm for a user, in pnpm's default home `~/.local/share/pnpm`. |
+| [`gem_package`](/docs/reference/resources/gem_package/) | One version of a Ruby gem, installed with the distribution's gem command: for every user, as root, where gem installs as root (`/var/lib/gems/<ruby` version> on the Debian family, `/usr/local/share/gems` on the RHEL family), with its commands in `/usr/local/bin`; or for one user, as them, in RubyGems' user directory, with its commands in `~/.local/bin`. |
+| [`cargo_package`](/docs/reference/resources/cargo_package/) | A Rust program installed with cargo install, built from crates.io, a git repository or a local directory: for every user, as root, into `/usr/local`, with its executables in `/usr/local/bin`; or for one user, as them, into `~/.local`, with its executables in `~/.local/bin`. |
+| [`go_package`](/docs/reference/resources/go_package/) | A Go program built with go install: for every user, as root, into `/usr/local/bin`; or for one user, as them, into `~/.local/bin`. |
+
+## Users and access
+
+| Type | What it manages |
+| --- | --- |
+| [`user`](/docs/reference/resources/user/) | A user account. |
+| [`group`](/docs/reference/resources/group/) | A group. |
+| [`authorized_key`](/docs/reference/resources/authorized_key/) | A public key in a user's `~/.ssh/authorized_keys`: one line with the key, its options and its comment. |
+| [`known_host`](/docs/reference/resources/known_host/) | Host keys pinned in a `known_hosts` file: `/etc/ssh/ssh_known_hosts`, which every user's ssh reads, or a user's `~/.ssh/known_hosts`. |
+
+## Git
+
+| Type | What it manages |
+| --- | --- |
 | [`git_config`](/docs/reference/resources/git_config/) | A key of a user's global git config, with one value or a list. |
 | [`git_repo`](/docs/reference/resources/git_repo/) | A git checkout that tracks a branch: plan compares it with the branch's latest commit, and apply fetches and checks it out, refusing to overwrite local changes. |
-| [`symlink`](/docs/reference/resources/symlink/) | A symbolic link. |
+| [`git_bare_repo`](/docs/reference/resources/git_bare_repo/) | A bare git repository to push to, such as `/srv/git/app.git`: created empty with git init `--bare` and owned by one user, as whom people push to it, over SSH (user@host:`/srv/git/app.git`) or by path. |
+
+## Services and commands
+
+| Type | What it manages |
+| --- | --- |
 | [`systemd_service`](/docs/reference/resources/systemd_service/) | A systemd unit: its unit file, whether it starts at boot and whether it runs. |
-| [`user`](/docs/reference/resources/user/) | A user account. |
+| [`supervisor_program`](/docs/reference/resources/supervisor_program/) | A program run by Supervisor: its [program:&lt;name>] file, `/etc/supervisor/conf.d/<name>.conf` on the Debian family or `/etc/supervisord.d/<name>.ini` on the RHEL family, loaded with supervisorctl update, and whether it runs. |
+| [`cron_job`](/docs/reference/resources/cron_job/) | An entry in a user's crontab: a schedule and a command, under the comment line `"# tend: <name>"`. |
+| [`cron_env`](/docs/reference/resources/cron_env/) | A variable in a user's crontab, such as MAILTO or PATH: the line above every entry that sets it, or a NAME=`"value"` line added at the top. |
+| [`exec`](/docs/reference/resources/exec/) | A command that runs once: when its creates path is missing or its unless command fails. |
+
+## System
+
+| Type | What it manages |
+| --- | --- |
+| [`hostname`](/docs/reference/resources/hostname/) | The host's name, set through systemd-hostnamed: the static name in `/etc/hostname`, which the host boots with, and the running name. |
+| [`hosts_entry`](/docs/reference/resources/hosts_entry/) | An entry in `/etc/hosts`: an address and its names, the first being the canonical name. |
+| [`timezone`](/docs/reference/resources/timezone/) | The host's time zone: `/etc/localtime`, a link to the zone's file in `/usr/share/zoneinfo`, and `/etc/timezone` where it is a file, not a link (Debian and Ubuntu; Java reads it). |
+| [`locale`](/docs/reference/resources/locale/) | A compiled locale programs can use, such as `"de_DE.UTF-8"`. |
+| [`system_locale`](/docs/reference/resources/system_locale/) | The host's default locale: LANG in `/etc/locale.conf` (`/etc/default/locale` on the Debian family), which logins and services get. |
+| [`sysctl`](/docs/reference/resources/sysctl/) | A kernel parameter: its live value in `/proc/sys`, and a drop-in, `/etc/sysctl.d/tend-<key>.conf`, that sets it at boot, over the files that sort before it. |
+| [`kernel_module`](/docs/reference/resources/kernel_module/) | A kernel module, loaded now and at every boot: tend loads it with modprobe, lists it in `/etc/modules-load.d/tend-<name>.conf` and writes its parameters to `/etc/modprobe.d/tend-<name>.conf`, which sorts after the distribution's files so its values win. |
+| [`mount`](/docs/reference/resources/mount/) | A filesystem listed in `/etc/fstab` and mounted at its mount point: a block device, an image file, a bind mount, tmpfs, NFS or CIFS. |
+| [`swap_file`](/docs/reference/resources/swap_file/) | A swap file: made fully allocated with mode 0600, formatted with mkswap, turned on, and listed in `/etc/fstab`. |
+
+## Firewall and SELinux
+
+| Type | What it manages |
+| --- | --- |
+| [`firewall`](/docs/reference/resources/firewall/) | The host firewall, on now and at boot: ufw on the Debian family, firewalld on the RHEL family, installed first (an `apt_package` or `dnf_package` in `depends_on`). |
+| [`firewall_port`](/docs/reference/resources/firewall_port/) | An incoming TCP or UDP port, or range, the host firewall allows, saved so it survives a reboot and live while the firewall runs: a ufw rule on the Debian family, a rich rule in firewalld's default zone on the RHEL family, whether or not a firewall resource turns it on. |
+| [`selinux_boolean`](/docs/reference/resources/selinux_boolean/) | An SELinux boolean, on or off now and at boot (setsebool -P). |
+| [`selinux_file_context`](/docs/reference/resources/selinux_file_context/) | An SELinux file context (semanage fcontext): the type of the paths a regular expression matches, or a directory whose labels a path and everything in it share; the paths that exist are relabeled to it (restorecon). |
+| [`selinux_port`](/docs/reference/resources/selinux_port/) | The SELinux type of a port or port range, such as `http_port_t` for 8080/tcp, so a confined service may use it (semanage port). |

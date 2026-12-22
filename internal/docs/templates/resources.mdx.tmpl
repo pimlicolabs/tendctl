@@ -10,9 +10,12 @@ sidebar:
 
 A resource is one thing on the host that tend manages. These types are built
 in; `tend schema` prints them, with their attributes, as JSON.
+{{range .}}
+## {{.Label}}
 
 | Type | What it manages |
 | --- | --- |
-{{- range .}}
+{{- range .Types}}
 | [`{{.Name}}`](/docs/reference/resources/{{.Name}}/) | {{text (summary .Doc)}} |
 {{- end}}
+{{end -}}

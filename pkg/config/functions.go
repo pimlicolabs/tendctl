@@ -1,9 +1,11 @@
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
+	"unicode/utf8"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
@@ -49,6 +51,13 @@ func functions(dir string, partial bool) map[string]function.Function {
 		"env":        envFunc(partial),
 		"file":       fileFunc(dir),
 	}
+	// Listing and reading a directory of the config, to mirror it.
+	fns["fileset"] = listFunc(dir, filesetDoc, listFiles)
+	fns["dirset"] = listFunc(dir, dirsetDoc, listDirs)
+	fns["symlinkset"] = listFunc(dir, symlinksetDoc, listLinks)
+	fns["filebase64"] = fileBase64Func(dir)
+	fns["fileexecutable"] = fileExecutableFunc(dir)
+	fns["setsubtract"] = stdlib.SetSubtractFunc
 	fns["templatefile"] = templateFileFunc(dir, fns)
 	return fns
 }
@@ -88,15 +97,76 @@ func envFunc(partial bool) function.Function {
 
 func fileFunc(dir string) function.Function {
 	return function.New(&function.Spec{
-		Description: "Returns the content of a file, relative to the config file's directory.",
+		Description: "Returns the content of a file, relative to the config file's directory. Fails if it is not valid UTF-8: use filebase64 for binary files.",
 		Params:      []function.Parameter{{Name: "path", Type: cty.String}},
 		Type:        function.StaticReturnType(cty.String),
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
-			raw, err := os.ReadFile(resolve(dir, args[0].AsString()))
+			raw, err := readUTF8(resolve(dir, args[0].AsString()))
 			if err != nil {
 				return cty.NilVal, err
 			}
 			return cty.StringVal(string(raw)), nil
+		},
+	})
+}
+
+// readUTF8 reads a text file. A string holds UTF-8 only: other bytes would
+// reach the host as U+FFFD.
+func readUTF8(path string) ([]byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("%s is not valid UTF-8: use filebase64 for binary files", path)
+	}
+	return raw, nil
+}
+
+// regularFile resolves path and requires a regular file there, following
+// symbolic links.
+func regularFile(dir, path string) (string, os.FileInfo, error) {
+	p := resolve(dir, path)
+	fi, err := os.Stat(p)
+	if err != nil {
+		return "", nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("%s is not a regular file", p)
+	}
+	return p, fi, nil
+}
+
+func fileBase64Func(dir string) function.Function {
+	return function.New(&function.Spec{
+		Description: "Returns the content of a file, relative to the config file's directory, base64-encoded: use it for a file's content_base64.",
+		Params:      []function.Parameter{{Name: "path", Type: cty.String}},
+		Type:        function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			p, _, err := regularFile(dir, args[0].AsString())
+			if err != nil {
+				return cty.NilVal, err
+			}
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return cty.NilVal, err
+			}
+			return cty.StringVal(base64.StdEncoding.EncodeToString(raw)), nil
+		},
+	})
+}
+
+func fileExecutableFunc(dir string) function.Function {
+	return function.New(&function.Spec{
+		Description: `Reports whether a file, relative to the config file's directory, is executable by its owner, the one permission bit git keeps, as in mode = fileexecutable(p) ? "0755" : "0644".`,
+		Params:      []function.Parameter{{Name: "path", Type: cty.String}},
+		Type:        function.StaticReturnType(cty.Bool),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			_, fi, err := regularFile(dir, args[0].AsString())
+			if err != nil {
+				return cty.NilVal, err
+			}
+			return cty.BoolVal(fi.Mode()&0o100 != 0), nil
 		},
 	})
 }
@@ -113,7 +183,7 @@ func templateFileFunc(dir string, fns map[string]function.Function) function.Fun
 		Type: function.StaticReturnType(cty.String),
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
 			path := resolve(dir, args[0].AsString())
-			src, err := os.ReadFile(path)
+			src, err := readUTF8(path)
 			if err != nil {
 				return cty.NilVal, err
 			}

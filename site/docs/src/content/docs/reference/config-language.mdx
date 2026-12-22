@@ -58,7 +58,15 @@ which must be unique in the config. Names use letters, digits, `_` and `-`.
 A resource is applied after every resource it refers to. References in a cycle
 are an error.
 
+## Numbers
+
+A number given to a string attribute becomes its text, so `port = 443` works. A
+number written differently from how it reads, such as `3.10` (which is 3.1),
+`0644` or `1.0`, is an error, because only the number would be kept. Quote it:
+`version = "3.10"`.
+
 ## Paths
 
-`file` and `templatefile` read paths relative to the config file that calls them.
+Functions that read files, such as `file` and `fileset`, take paths relative to
+the config file that calls them.
 Paths on the host, such as a file's `path`, must be absolute.

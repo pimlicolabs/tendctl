@@ -28,6 +28,9 @@ import (
 // generate and go test run.
 const content = "../../site/docs/src/content/docs"
 
+// sidebar lists the resource types for the site's navigation.
+const sidebar = "../../resource-types.json"
+
 // typesDir holds only generated pages, one per resource type and an index.
 const typesDir = "reference/resources"
 
@@ -60,6 +63,7 @@ func generate() (map[string][]byte, error) {
 		"example": example,
 		"text":    text,
 		"summary": summary,
+		"split":   split,
 	}).ParseFS(sources, "templates/*.tmpl")
 	if err != nil {
 		return nil, err
@@ -77,14 +81,18 @@ func generate() (map[string][]byte, error) {
 		pages[path] = out.Bytes()
 		return nil
 	}
-	types := resources.Registry().Schemas()
-	for _, t := range types {
+	reg := resources.Registry()
+	groups, err := typeGroups(reg)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range reg.Schemas() {
 		if err := render(typesDir+"/"+t.Name+".mdx", "resource.mdx.tmpl", t); err != nil {
 			return nil, err
 		}
 	}
 	for path, data := range map[string]any{
-		typesDir + "/index.mdx":   types,
+		typesDir + "/index.mdx":   groups,
 		"reference/facts.mdx":     factEntries("host", reflect.TypeFor[facts.Facts]()),
 		"reference/functions.mdx": fns,
 		"reference/cli.mdx":       commandEntries(cli.Root("")),
@@ -95,6 +103,9 @@ func generate() (map[string][]byte, error) {
 		if err := render(path, name, data); err != nil {
 			return nil, err
 		}
+	}
+	if pages[sidebar], err = sidebarItems(groups); err != nil {
+		return nil, err
 	}
 	return pages, nil
 }
@@ -109,18 +120,19 @@ func example(typ string) (string, error) {
 }
 
 // codeLike matches what docs in the code, which are plain text, write as
-// code: spans in backticks, lifecycle blocks, literals, flags, paths,
+// code: spans in backticks, lifecycle blocks, literals, flags, URLs, paths,
 // function calls, verbs, facts, assignments and names with an underscore.
 var codeLike = regexp.MustCompile("`[^`]+`" +
-	`|lifecycle \{[^}]*\}|\["[^\]]*\]|"[^"]+"` +
+	`|lifecycle \{[^}]*\}|\["[^\]]*\]|"(?:[^"\\]|\\.)+"` +
 	`|--[a-z][\w-]*(?:=\S+| [\w/]+=\S*\w)?` +
-	`|~/[\w./-]*|/(?:etc|var)/[\w./<>-]*[\w>]` +
+	`|\b\w+://[^\s,)]*[\w/>]` +
+	`|~/(?:[\w./<>-]*[\w>])?|/(?:etc|var|usr|opt|srv|proc|sys|dev|bin|snap)/[\w./<>-]*[\w>]` +
 	`|\b\w+\(\)|%s|\bhost(?:\.\w+)+|\b\w+ = (?:true|false)\b|\b\w+_\w+\b`)
 
 // text formats plain text as MDX.
 func text(s string) string {
 	var out strings.Builder
-	escape := strings.NewReplacer("&", "&amp;", "<", "&lt;", "{", "&#123;", "}", "&#125;", "|", `\|`)
+	escape := strings.NewReplacer("&", "&amp;", "<", "&lt;", "{", "&#123;", "}", "&#125;", "|", `\|`, "*", `\*`)
 	last := 0
 	for _, m := range codeLike.FindAllStringIndex(s, -1) {
 		out.WriteString(escape.Replace(s[last:m[0]]))
@@ -138,6 +150,21 @@ func summary(doc string) string {
 		first += "."
 	}
 	return first
+}
+
+// split breaks a doc into paragraphs: what the resource is, how it behaves,
+// and what removing it does.
+func split(doc string) []string {
+	var out []string
+	first := summary(doc)
+	rest := strings.TrimSpace(strings.TrimPrefix(doc, first))
+	if i := strings.Index(" "+rest, " Removing "); i > 0 {
+		out, rest = append(out, strings.TrimSpace(rest[:i])), rest[i:]
+	}
+	if rest != "" {
+		out = append(out, rest)
+	}
+	return append([]string{first}, out...)
 }
 
 // entry documents one fact or function.

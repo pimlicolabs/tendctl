@@ -1,9 +1,5 @@
-locals {
-  tend_version = "v0.2.6"
-}
-
-download "tend" {
-  url  = "https://github.com/pimlicolabs/tendctl/releases/download/${local.tend_version}/tend-linux-${host.arch}"
-  path = "/usr/local/bin/tend"
+download "jq" {
+  url  = "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-${host.arch}"
+  path = "/usr/local/bin/jq"
   mode = "0755"
 }

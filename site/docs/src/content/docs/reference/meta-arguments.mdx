@@ -30,7 +30,7 @@ Include the resource only if this is true. A resource whose `when` becomes false
 is removed from the host, as if it had left the config.
 
 Other resources can still list a skipped resource in `depends_on` and
-`triggers`. Using its attributes is an error, unless they are skipped too.
+`triggers`, where it adds nothing. Using its attributes is an error, unless they are skipped too.
 
 ## `for_each`
 

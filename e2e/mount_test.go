@@ -1,0 +1,1327 @@
+package e2e
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+)
+
+// mountApplyErr plans and applies g, and returns the apply's error.
+func mountApplyErr(h *host, g *graph.Graph) error {
+	h.t.Helper()
+	_, err := mountApplyLogs(h, g)
+	return err
+}
+
+// mountApplyLogs plans and applies g, and returns the messages resources
+// logged and the apply's error.
+func mountApplyLogs(h *host, g *graph.Graph) ([]string, error) {
+	h.t.Helper()
+	var logs []string
+	_, err := h.target.Apply(context.Background(), g, h.plan(g), func(e engine.Event) {
+		if e.Kind == "log" {
+			logs = append(logs, e.Message)
+		}
+	})
+	return logs, err
+}
+
+// mountSaveFstab keeps a copy of /etc/fstab, put back after the test, as
+// a fixture: the tests edit it by hand. Register it first, so its undo
+// runs last.
+func mountSaveFstab(h *host) {
+	h.t.Helper()
+	h.fixture("cp -a /etc/fstab /var/tmp/tend-fstab.orig 2>/dev/null || true",
+		"if [ -e /var/tmp/tend-fstab.orig ]; then cat /var/tmp/tend-fstab.orig > /etc/fstab && rm -f /var/tmp/tend-fstab.orig; fi; systemctl daemon-reload")
+}
+
+// mountFstabSum is the SHA-256 of /etc/fstab, or "none" without one.
+func mountFstabSum(h *host) string {
+	h.t.Helper()
+	return h.sh("sha256sum /etc/fstab 2>/dev/null || echo none")
+}
+
+// mountHasLine reports whether /etc/fstab holds line, whole.
+func mountHasLine(h *host, line string) bool {
+	return h.root("grep -qFx -- "+quote(line)+" /etc/fstab").Run() == nil
+}
+
+// mountedAt lists "<fstype> <source>" for each mount at path, in the order
+// /proc/self/mountinfo lists them: the last is on top.
+func mountedAt(h *host, path string) []string {
+	h.t.Helper()
+	escaped := strings.ReplaceAll(path, " ", `\040`)
+	out := h.sh("P=" + quote(escaped) + ` awk '$5 == ENVIRON["P"] { for (i = 7; i <= NF; i++) if ($i == "-") { print $(i+1), $(i+2); break } }' /proc/self/mountinfo`)
+	return strings.Fields(strings.ReplaceAll(strings.TrimSpace(out), " ", "|"))
+}
+
+// mountImage makes an ext4 image of 64M at path, as a fixture, and
+// returns its UUID. With loop, it is attached to a loop device, also
+// returned, which udev has seen when it returns.
+func mountImage(h *host, path string, loop bool) (uuid, dev string) {
+	h.t.Helper()
+	if h.root("command -v mkfs.ext4").Run() != nil {
+		h.install("e2fsprogs")
+	}
+	h.fixture("truncate -s 64M "+path+" && mkfs.ext4 -q -F "+path,
+		"losetup -j "+path+" | cut -d: -f1 | xargs -r -n1 losetup -d; rm -f "+path)
+	uuid = strings.TrimSpace(h.sh("blkid -s UUID -o value " + path))
+	if loop {
+		dev = strings.TrimSpace(h.sh("losetup -f --show " + path))
+		h.sh("udevadm settle")
+	}
+	return uuid, dev
+}
+
+// mountSwapCmd is a shell command that makes a swap file of size bytes
+// at path that swapon takes: no-copy-on-write on Btrfs (chattr +C fails
+// on other filesystems, which need none), fully allocated, formatted.
+func mountSwapCmd(path string, size int) string {
+	return fmt.Sprintf("touch %[1]s && chmod 600 %[1]s && { chattr +C %[1]s 2>/dev/null || true; } && fallocate -l %[2]d %[1]s && mkswap %[1]s >/dev/null", path, size)
+}
+
+// mountDrift checks that the plan of g shows one drift on attr, and an
+// update of addr.
+func mountDrift(t *testing.T, h *host, g *graph.Graph, addr, attr string) {
+	t.Helper()
+	p := h.plan(g)
+	if len(p.Drift) != 1 || p.Drift[0].Address != addr || len(p.Drift[0].Diff) != 1 || p.Drift[0].Diff[0].Attr != attr {
+		t.Fatalf("drift: %+v", p.Drift)
+	}
+	if got := summary(p); got != addr+":update" {
+		t.Fatalf("changes: %s", got)
+	}
+}
+
+func TestMountFstabOnly(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		before := mountFstabSum(h)
+		cfg := func(path, options string) *graph.Graph {
+			return h.graph(`
+mount "x" {
+  path       = "` + path + `"
+  source     = "tmpfs"
+  fstype     = "tmpfs"
+  options    = [` + options + `]
+  fstab_only = true
+}`)
+		}
+		const line = "tmpfs /mnt/tend-fstab-only tmpfs noauto,size=8m 0 0"
+		g := cfg("/mnt/tend-fstab-only", `"noauto", "size=8m"`)
+		p := h.apply(g)
+		if got := summary(p); got != "mount.x:create" {
+			t.Fatalf("got %s", got)
+		}
+		if d := p.Changes[0].TextDiff; !strings.Contains(d, "\n+"+line+"\n") {
+			t.Fatalf("text diff: %q", d)
+		}
+		if !mountHasLine(h, line) || h.exists("/mnt/tend-fstab-only") {
+			t.Fatalf("fstab: %s; mount point made: %v", h.sh("cat /etc/fstab"), h.exists("/mnt/tend-fstab-only"))
+		}
+		if before == "none\n" {
+			// EL containers have no fstab: tend made one, root's, 0644.
+			if got := h.sh("stat -c '%a %U %G' /etc/fstab"); got != "644 root root\n" {
+				t.Fatalf("new fstab: %s", got)
+			}
+		}
+
+		// Options edited by hand, in place: drift, and the line is written
+		// again. (sed -i would replace the file, which then is no longer
+		// the one tend made, and stays at removal.)
+		h.sh(`c=$(sed 's|^tmpfs /mnt/tend-fstab-only tmpfs noauto,size=8m|tmpfs\t/mnt/tend-fstab-only/ tmpfs size=9m|' /etc/fstab) && printf '%s\n' "$c" > /etc/fstab`)
+		mountDrift(t, h, g, "mount.x", "fstab")
+		h.apply(g)
+		if !mountHasLine(h, line) || strings.Contains(h.sh("cat /etc/fstab"), "size=9m") {
+			t.Fatalf("fstab: %s", h.sh("cat /etc/fstab"))
+		}
+
+		// Removing it deletes the line, and a file tend made.
+		if got := summary(h.apply(h.graph(""))); got != "mount.x:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := mountFstabSum(h); got != before {
+			t.Fatalf("fstab %s, want %s: %s", got, before, h.sh("cat /etc/fstab 2>&1 || true"))
+		}
+
+		// An entry with tabs, two spaces and a comment is the same entry:
+		// adopted, and its bytes come back at removal.
+		h.sh(`printf 'tmpfs\t/mnt/tend-x  tmpfs\tdefaults # c' >> /etc/fstab`)
+		adopted := mountFstabSum(h)
+		p = h.apply(cfg("/mnt/tend-x", `"defaults"`))
+		if got := summary(p); got != "mount.x:create(adopt)" || len(p.Changes[0].Diff) != 0 {
+			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
+		}
+		if !mountHasLine(h, "tmpfs /mnt/tend-x tmpfs defaults 0 0") {
+			t.Fatalf("fstab: %s", h.sh("cat /etc/fstab"))
+		}
+		h.apply(h.graph(""))
+		if got := mountFstabSum(h); got != adopted {
+			t.Fatalf("not restored: %q", h.sh("cat /etc/fstab"))
+		}
+	})
+}
+
+func TestMountTmpfs(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		before := mountFstabSum(h)
+		// pyinfra's input that needs quoting; noauto is Ansible's boot: false.
+		const path = "/mnt/tend dir;x"
+		cfg := func(options string) *graph.Graph {
+			return h.graph(`
+mount "t" {
+  path    = "` + path + `"
+  source  = "tmpfs"
+  fstype  = "tmpfs"
+  options = [` + options + `]
+}`)
+		}
+		g := cfg(`"noauto", "size=16m"`)
+		if got := summary(h.apply(g)); got != "mount.t:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := mountedAt(h, path); len(got) != 1 || got[0] != "tmpfs|tmpfs" {
+			t.Fatalf("mounted: %q", got)
+		}
+		if !mountHasLine(h, `tmpfs /mnt/tend\040dir;x tmpfs noauto,size=16m 0 0`) {
+			t.Fatalf("fstab: %s", h.sh("cat /etc/fstab"))
+		}
+		if got := h.sh("findmnt -n -o OPTIONS --mountpoint " + quote(path)); !strings.Contains(got, "size=16384k") {
+			t.Fatalf("options: %s", got)
+		}
+
+		// New options remount: what is in the filesystem stays.
+		h.sh("echo kept > " + quote(path+"/f"))
+		g = cfg(`"size=32m", "noexec"`)
+		if got := summary(h.apply(g)); got != "mount.t:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("findmnt -n -o OPTIONS --mountpoint " + quote(path)); !strings.Contains(got, "size=32768k") || !strings.Contains(got, "noexec") {
+			t.Fatalf("options: %s", got)
+		}
+		if got := h.sh("cat " + quote(path+"/f")); got != "kept\n" {
+			t.Fatalf("file: %q", got)
+		}
+
+		// Unmounted by hand: drift on mounted, and mounted again.
+		h.sh("umount " + quote(path))
+		mountDrift(t, h, g, "mount.t", "mounted")
+		h.apply(g)
+		if got := mountedAt(h, path); len(got) != 1 || got[0] != "tmpfs|tmpfs" {
+			t.Fatalf("mounted: %q", got)
+		}
+
+		// Removing it unmounts it, deletes the line and the mount point.
+		if got := summary(h.apply(h.graph(""))); got != "mount.t:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := mountedAt(h, path); len(got) != 0 || h.exists(quote(path)) || mountFstabSum(h) != before {
+			t.Fatalf("left: %q, %v, %s", got, h.exists(quote(path)), h.sh("cat /etc/fstab"))
+		}
+	})
+}
+
+func TestMountBind(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		h.fixture("mkdir -p /var/tmp/tend-bind-src && echo a > /var/tmp/tend-bind-src/a", "rm -rf /var/tmp/tend-bind-src")
+		cfg := func(options string) *graph.Graph {
+			return h.graph(`
+mount "b" {
+  path    = "/mnt/tend-bind"
+  source  = "/var/tmp/tend-bind-src"
+  fstype  = "none"
+  options = [` + options + `]
+}`)
+		}
+		rootRW := func() {
+			t.Helper()
+			if got := h.sh("findmnt -n -o OPTIONS /"); !strings.HasPrefix(got, "rw") {
+				t.Fatalf("the root filesystem went read-only: %s", got)
+			}
+		}
+		if got := summary(h.apply(cfg(`"bind", "ro"`))); got != "mount.b:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat /mnt/tend-bind/a"); got != "a\n" {
+			t.Fatalf("bind: %q", got)
+		}
+		// Only the bind is read-only.
+		if h.root("touch /mnt/tend-bind/x").Run() == nil {
+			t.Fatal("the bind is writable")
+		}
+		h.sh("touch /var/tmp/tend-bind-src/y")
+		rootRW()
+
+		if got := summary(h.apply(cfg(`"bind"`))); got != "mount.b:update" {
+			t.Fatalf("got %s", got)
+		}
+		h.sh("touch /mnt/tend-bind/x")
+		rootRW()
+
+		h.apply(h.graph(""))
+		if got := mountedAt(h, "/mnt/tend-bind"); len(got) != 0 || h.exists("/mnt/tend-bind") {
+			t.Fatalf("left: %q", got)
+		}
+		if got := h.sh("ls /var/tmp/tend-bind-src"); got != "a\nx\ny\n" {
+			t.Fatalf("source: %q", got)
+		}
+	})
+}
+
+func TestMountAdoptedIsRestored(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		uuid, dev := mountImage(h, "/var/tmp/tend-adopt.img", true)
+		h.fixture("mkdir -p /mnt/tend-adopt && echo 'UUID="+uuid+" /mnt/tend-adopt ext4 defaults 0 0' >> /etc/fstab && systemctl daemon-reload && mount /mnt/tend-adopt",
+			"umount /mnt/tend-adopt; rmdir /mnt/tend-adopt")
+		before := mountFstabSum(h)
+		options := h.sh("findmnt -n -o OPTIONS --mountpoint /mnt/tend-adopt")
+		if strings.Contains(options, "noatime") {
+			t.Fatalf("options: %s", options)
+		}
+
+		p := h.apply(h.graph(`
+mount "a" {
+  path    = "/mnt/tend-adopt"
+  source  = "UUID=` + uuid + `"
+  fstype  = "ext4"
+  options = ["noatime"]
+  passno  = 2
+}`))
+		if got := summary(p); got != "mount.a:create(adopt)" || len(p.Changes[0].Diff) != 1 || p.Changes[0].Diff[0].Attr != "fstab" {
+			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
+		}
+		if !mountHasLine(h, "UUID="+uuid+" /mnt/tend-adopt ext4 noatime 0 2") {
+			t.Fatalf("fstab: %s", h.sh("cat /etc/fstab"))
+		}
+		if got := h.sh("findmnt -n -o SOURCE,OPTIONS --mountpoint /mnt/tend-adopt"); !strings.HasPrefix(got, dev+" ") || !strings.Contains(got, "noatime") {
+			t.Fatalf("not remounted: %s", got)
+		}
+
+		// Removal: the entry's bytes back, still mounted, its options too.
+		h.apply(h.graph(""))
+		if got := mountFstabSum(h); got != before {
+			t.Fatalf("fstab: %s", h.sh("cat /etc/fstab"))
+		}
+		if got := h.sh("findmnt -n -o OPTIONS --mountpoint /mnt/tend-adopt"); got != options {
+			t.Fatalf("options %s, want %s", got, options)
+		}
+		if got := mountedAt(h, "/mnt/tend-adopt"); len(got) != 1 || got[0] != "ext4|"+dev {
+			t.Fatalf("mounted: %q", got)
+		}
+	})
+}
+
+func TestMountSourceChange(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		a, devA := mountImage(h, "/var/tmp/tend-src-a.img", true)
+		b, devB := mountImage(h, "/var/tmp/tend-src-b.img", true)
+		cfg := func(uuid string) *graph.Graph {
+			return h.graph(`
+mount "s" {
+  path   = "/mnt/tend-src"
+  source = "UUID=` + uuid + `"
+  fstype = "ext4"
+}`)
+		}
+		h.apply(cfg(a))
+		if got := mountedAt(h, "/mnt/tend-src"); len(got) != 1 || got[0] != "ext4|"+devA {
+			t.Fatalf("mounted: %q", got)
+		}
+		p := h.apply(cfg(b))
+		if got := summary(p); got != "mount.s:update" {
+			t.Fatalf("got %s", got)
+		}
+		// systemd read the new entry first: its unit for the old device
+		// does not take the new mount down.
+		time.Sleep(2 * time.Second)
+		if got := mountedAt(h, "/mnt/tend-src"); len(got) != 1 || got[0] != "ext4|"+devB {
+			t.Fatalf("mounted: %q", got)
+		}
+		if p := h.plan(cfg(b)); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan: %+v", p)
+		}
+		h.apply(h.graph(""))
+		if got := mountedAt(h, "/mnt/tend-src"); len(got) != 0 || h.exists("/mnt/tend-src") {
+			t.Fatalf("left: %q", got)
+		}
+	})
+}
+
+func TestMountImageFile(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		const img = "/var/tmp/tend-image.img"
+		mountImage(h, img, false)
+		h.apply(h.graph(`
+mount "i" {
+  path    = "/mnt/tend-image"
+  source  = "` + img + `"
+  fstype  = "ext4"
+  options = ["loop"]
+}`))
+		got := mountedAt(h, "/mnt/tend-image")
+		if len(got) != 1 || !strings.HasPrefix(got[0], "ext4|/dev/loop") {
+			t.Fatalf("mounted: %q", got)
+		}
+		if loops := h.sh("losetup -j " + img); !strings.HasPrefix(loops, strings.TrimPrefix(got[0], "ext4|")+":") {
+			t.Fatalf("loop devices: %s", loops)
+		}
+		h.apply(h.graph(""))
+		if got := mountedAt(h, "/mnt/tend-image"); len(got) != 0 || h.exists("/mnt/tend-image") {
+			t.Fatalf("left: %q", got)
+		}
+		if loops := h.sh("losetup -j " + img); loops != "" {
+			t.Fatalf("loop device left: %s", loops)
+		}
+	})
+}
+
+func TestMountAutomount(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		g := h.graph(`
+mount "auto" {
+  path    = "/mnt/tend-auto"
+  source  = "tmpfs"
+  fstype  = "tmpfs"
+  options = ["x-systemd.automount", "size=8m"]
+}`)
+		h.apply(g)
+		if got := mountedAt(h, "/mnt/tend-auto"); len(got) != 1 || !strings.HasPrefix(got[0], "autofs|") {
+			t.Fatalf("mounted: %q", got)
+		}
+		h.sh("ls /mnt/tend-auto")
+		if got := mountedAt(h, "/mnt/tend-auto"); len(got) != 2 || got[1] != "tmpfs|tmpfs" {
+			t.Fatalf("mounted after access: %q", got)
+		}
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan: %+v", p)
+		}
+		h.apply(h.graph(""))
+		if got := mountedAt(h, "/mnt/tend-auto"); len(got) != 0 || h.exists("/mnt/tend-auto") {
+			t.Fatalf("left: %q", got)
+		}
+	})
+}
+
+// mountNFSExport exports dir, holding a file f, to 127.0.0.1 over NFS
+// as fixtures, through /etc/exports.d/<name>.exports, and starts the NFS
+// server unless it runs.
+func mountNFSExport(h *host, dir, name string) {
+	h.t.Helper()
+	if h.family == "debian" {
+		h.install("nfs-kernel-server")
+	} else {
+		h.install("nfs-utils")
+	}
+	h.fixture("mkdir -p "+dir+" && echo nfs > "+dir+"/f", "rm -rf "+dir)
+	h.fixture("mkdir -p /etc/exports.d && echo '"+dir+" 127.0.0.1(rw,sync,no_subtree_check,no_root_squash)' > /etc/exports.d/"+name+".exports && exportfs -ra",
+		"rm -f /etc/exports.d/"+name+".exports; exportfs -ra")
+	// After the export: on a fresh Fedora 45 install, rpc.mountd exits at
+	// once when /var/lib/nfs/etab is missing, which exportfs makes, and
+	// every mount then hangs.
+	h.fixture("systemctl is-active -q nfs-server || { systemctl start nfs-server && touch /var/tmp/"+name+"-started; }",
+		"if [ -e /var/tmp/"+name+"-started ]; then systemctl stop nfs-server; rm -f /var/tmp/"+name+"-started; fi")
+}
+
+func TestMountNFS(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-export", "tend")
+		// The kernel shows nfs4: fstype is not compared. NFSv4 lists the
+		// export path rebuilt from its directories, without the slash
+		// fstabs often end it with: the plan after the apply is empty
+		// all the same (h.apply), and removal unmounts it.
+		h.apply(h.graph(`
+mount "nfs" {
+  path    = "/mnt/tend-nfs"
+  source  = "127.0.0.1:/srv/tend-export"
+  fstype  = "nfs"
+  options = ["_netdev"]
+}
+mount "slash" {
+  path    = "/mnt/tend-nfs-slash"
+  source  = "127.0.0.1:/srv/tend-export/"
+  fstype  = "nfs"
+  options = ["_netdev"]
+}`))
+		for _, p := range []string{"/mnt/tend-nfs", "/mnt/tend-nfs-slash"} {
+			if got := mountedAt(h, p); len(got) != 1 || !strings.HasPrefix(got[0], "nfs") || !strings.HasSuffix(got[0], "|127.0.0.1:/srv/tend-export") {
+				t.Fatalf("mounted at %s: %q", p, got)
+			}
+			if got := h.sh("cat " + p + "/f"); got != "nfs\n" {
+				t.Fatalf("file: %q", got)
+			}
+		}
+		h.apply(h.graph(""))
+		for _, p := range []string{"/mnt/tend-nfs", "/mnt/tend-nfs-slash"} {
+			if got := mountedAt(h, p); len(got) != 0 || h.exists(p) {
+				t.Fatalf("left at %s: %q", p, got)
+			}
+		}
+	})
+}
+
+// TestMountNFSServerDown: a plan reads what is mounted from
+// /proc/self/mountinfo alone. A stat of a hard NFS mount whose server does
+// not answer waits for the server: one unreachable NAS would hang every
+// plan on the host.
+func TestMountNFSServerDown(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-down", "tend-down")
+		// Undone before the export's undo stops the server: never leave a
+		// hard NFS mount behind.
+		h.fixture("true", "systemctl start nfs-server; umount -f -l /mnt/tend-down 2>/dev/null; rmdir /mnt/tend-down 2>/dev/null; true")
+		// actimeo=1: a stat goes to the server after a second, not 60.
+		g := h.graph(`
+mount "nfs" {
+  path    = "/mnt/tend-down"
+  source  = "127.0.0.1:/srv/tend-down"
+  fstype  = "nfs"
+  options = ["_netdev", "actimeo=1"]
+}`)
+		h.apply(g)
+		h.sh("systemctl stop nfs-server && sleep 3")
+		// Whatever happens below, the server comes back, and with it a
+		// plan stuck on the host, which holds tend's lock.
+		h.fixture("systemd-run --unit=tend-nfs-back --on-active=120 systemctl start nfs-server",
+			"systemctl stop tend-nfs-back.timer 2>/dev/null; true")
+		if out, _ := h.root("timeout -k 5 10 stat /mnt/tend-down >/dev/null 2>&1; echo $?").CombinedOutput(); strings.TrimSpace(string(out)) != "124" {
+			t.Fatalf("a stat of the mount point does not wait for the server (exit %s): the test shows nothing", strings.TrimSpace(string(out)))
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		start := time.Now()
+		p, err := h.target.Plan(ctx, g)
+		took := time.Since(start)
+		cancel()
+		h.sh("systemctl start nfs-server")
+		if err != nil || !p.Empty() || p.HasDrift() {
+			for i := 0; i < 20; i++ { // until the stuck plan ends
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				_, perr := h.target.Plan(ctx, g)
+				cancel()
+				if perr == nil {
+					break
+				}
+				time.Sleep(10 * time.Second)
+			}
+			t.Fatalf("plan with the NFS server down: %v after %s, %+v", err, took.Round(time.Second), p)
+		}
+		h.apply(h.graph(""))
+		if got := mountedAt(h, "/mnt/tend-down"); len(got) != 0 || h.exists("/mnt/tend-down") {
+			t.Fatalf("left: %q", got)
+		}
+	})
+}
+
+// TestMountFailureRollsBack: a mount that fails leaves nothing behind,
+// not even the fstab line that could stop the next boot (Ansible #59183).
+// Containers cannot mount, so it runs there too.
+func TestMountFailureRollsBack(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		before := mountFstabSum(h)
+		g := h.graph(`
+mount "bad" {
+  path   = "/mnt/tend-fail/deep"
+  source = "UUID=00000000-0000-0000-0000-000000000000"
+  fstype = "ext4"
+}`)
+		err := mountApplyErr(h, g)
+		if err == nil || h.shared && !strings.Contains(err.Error(), "UUID=00000000-0000-0000-0000-000000000000") {
+			t.Fatalf("apply: %v", err)
+		}
+		if got := mountFstabSum(h); got != before || h.exists("/mnt/tend-fail") {
+			t.Fatalf("left: fstab %s (was %s), mount point %v", got, before, h.exists("/mnt/tend-fail"))
+		}
+		if got := summary(h.plan(g)); got != "mount.bad:create" {
+			t.Fatalf("got %s", got)
+		}
+	})
+}
+
+func TestMountInputs(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		for attrs, want := range map[string]string{
+			`path = "mnt/x"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"":                                           `path "mnt/x" must be absolute`,
+			`path = "/mnt/x/"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"":                                         `path "/mnt/x/" is not clean`,
+			`path = "/mnt/x\ty"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"":                                       "control character",
+			`path = "/mnt/x"` + "\nsource = \"#tmpfs\"\nfstype = \"tmpfs\"":                                         "starts with #",
+			`path = "/mnt/x"` + "\nsource = \"\"\nfstype = \"tmpfs\"":                                               "source must not be empty",
+			`path = "/mnt/x"` + "\nsource = \"srv/a\"\nfstype = \"none\"\noptions = [\"bind\"]":                     "source of a bind mount",
+			`path = "/mnt/x"` + "\nsource = \"tmpfs\"\nfstype = \"tmp fs\"":                                         "must be a filesystem type",
+			`path = "/mnt/x"` + "\nsource = \"/swapfile\"\nfstype = \"swap\"":                                       "use a swap_file resource",
+			`path = "/mnt/x"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"\noptions = [\"\"]":                        "empty option",
+			`path = "/mnt/x"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"\noptions = [\"size=1m noexec\"]":          "holds whitespace",
+			`path = "/mnt/x"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"\noptions = [\"size=1m,noexec\"]":          "holds a comma",
+			`path = "/mnt/x"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"\noptions = [\"remount\"]":                 "tend remounts when the entry changes",
+			`path = "/mnt/x"` + "\nsource = \"//h/s\"\nfstype = \"cifs\"\noptions = [\"password=x\"]":               "use credentials=<file>",
+			`path = "/mnt/x"` + "\nsource = \"//h/s\"\nfstype = \"cifs\"\noptions = [\"pass=x\"]":                   "holds a password",
+			`path = "/mnt/x"` + "\nsource = \"//h/s\"\nfstype = \"cifs\"\noptions = [\"password2=x\"]":              "holds a password",
+			`path = "/mnt/x"` + "\nsource = \"//h/s\"\nfstype = \"cifs\"\noptions = [\"username=bob%x\"]":           `option "username" holds a password`,
+			`path = "/mnt/x"` + "\nsource = \"//h/s\"\nfstype = \"cifs\"\noptions = [\"user=bob%x\"]":               `option "user" holds a password`,
+			`path = "/mnt/x"` + "\nsource = \"//h/s\"\nfstype = \"cifs\"\noptions = [\"username=WG/bob%x\"]":        "use credentials=<file>",
+			`path = "/mnt/x"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"\npassno = 3":                              "passno 3 must be 0, 1 or 2",
+			`path = "/mnt/x"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"\noptions = [\"context=\\\"a,b\"]":         "does not close",
+			`path = "/mnt/x"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"\noptions = [\"#x\"]":                      "starts with #",
+			`path = "/mnt/x"` + "\nsource = \"/srv/a/\"\nfstype = \"none\"\noptions = [\"rbind\"]":                  "is not clean",
+			`path = "/mnt/x"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"\noptions = [\"context=\\\"a\\\"\", \"\"]": "empty option",
+		} {
+			if err := fileBlockLoadErr(h, "mount \"bad\" {\n"+attrs+"\n}\n"); !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %v, want %q", attrs, err, want)
+			}
+		}
+		for attrs, want := range map[string]string{
+			`path = "swapfile"` + "\nsize = \"1G\"":                 "must be absolute",
+			`path = "/"` + "\nsize = \"1G\"":                        "root directory",
+			`path = "/swap file"` + "\nsize = \"1G\"":               "holds whitespace, a backslash or a control character",
+			`path = "/swap\\\\file"` + "\nsize = \"1G\"":            "a backslash",
+			`path = "/swapfile"` + "\nsize = \"1G\"\nabsent = true": "absent excludes size",
+			`path = "/swapfile"`:                                    "size is required unless absent is set",
+			`path = "/swapfile"` + "\nsize = \"512\"":               `size "512" must be mebibytes or gibibytes, such as "512M" or "2G"`,
+			`path = "/swapfile"` + "\nsize = \"1.5G\"":              "must be mebibytes or gibibytes",
+			`path = "/swapfile"` + "\nsize = \"0M\"":                "must be mebibytes or gibibytes",
+		} {
+			if err := fileBlockLoadErr(h, "swap_file \"bad\" {\n"+attrs+"\n}\n"); !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %v, want %q", attrs, err, want)
+			}
+		}
+		// One path, one resource (E2).
+		for typ, attrs := range map[string]string{
+			"mount":     `path = "/mnt/tend-dup"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"\nfstab_only = true",
+			"swap_file": `path = "/tend-dup-swap"` + "\nsize = \"1024M\"",
+		} {
+			g := h.graph(fmt.Sprintf("%s \"a\" {\n%s\n}\n%s \"b\" {\n%s\n}\n", typ, attrs, typ, strings.Replace(attrs, "1024M", "1G", 1)))
+			if _, err := h.target.Plan(context.Background(), g); err == nil || !strings.Contains(err.Error(), "both manage "+typ) {
+				t.Errorf("%s twice: %v", typ, err)
+			}
+		}
+	})
+}
+
+func TestSwapFile(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		before := mountFstabSum(h)
+		const path = "/tend-swapfile"
+		cfg := func(size string) *graph.Graph {
+			return h.graph(`
+swap_file "s" {
+  path = "` + path + `"
+  size = "` + size + `"
+}`)
+		}
+		active := func() bool { return h.root("grep -q '^"+path+" ' /proc/swaps").Run() == nil }
+		file := func(size int) string {
+			t.Helper()
+			st := strings.Fields(h.sh("stat -c '%a %U %s %b %B %i' " + path))
+			blocks, _ := strconv.Atoi(st[3])
+			unit, _ := strconv.Atoi(st[4])
+			if st[0] != "600" || st[1] != "root" || st[2] != strconv.Itoa(size) || blocks*unit < size {
+				t.Fatalf("file: %q", st)
+			}
+			sig := h.sh("dd if=" + path + " bs=1 skip=$(( $(getconf PAGESIZE) - 10 )) count=10 2>/dev/null")
+			if sig != "SWAPSPACE2" {
+				t.Fatalf("signature: %q", sig)
+			}
+			return st[5]
+		}
+
+		g := cfg("64M")
+		if got := summary(h.apply(g)); got != "swap_file.s:create" {
+			t.Fatalf("got %s", got)
+		}
+		ino := file(64 << 20)
+		if !active() || !mountHasLine(h, path+" none swap sw 0 0") {
+			t.Fatalf("swaps: %s, fstab: %s", h.sh("cat /proc/swaps"), h.sh("cat /etc/fstab"))
+		}
+
+		// Turned off by hand: drift, turned on again, the same file.
+		h.sh("swapoff " + path)
+		mountDrift(t, h, g, "swap_file.s", "active")
+		h.apply(g)
+		if !active() || file(64<<20) != ino {
+			t.Fatalf("swaps: %s", h.sh("cat /proc/swaps"))
+		}
+
+		// Permissions changed by hand: drift, set back.
+		h.sh("chmod 644 " + path)
+		mountDrift(t, h, g, "swap_file.s", "mode")
+		h.apply(g)
+		file(64 << 20)
+
+		// A new size makes it again, and turns it on.
+		g = cfg("128M")
+		if got := summary(h.apply(g)); got != "swap_file.s:update" {
+			t.Fatalf("got %s", got)
+		}
+		file(128 << 20)
+		if !active() {
+			t.Fatalf("swaps: %s", h.sh("cat /proc/swaps"))
+		}
+
+		if got := summary(h.apply(h.graph(""))); got != "swap_file.s:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if active() || h.exists(path) || mountFstabSum(h) != before {
+			t.Fatalf("left: %s %v %s", h.sh("cat /proc/swaps"), h.exists(path), h.sh("cat /etc/fstab"))
+		}
+	})
+}
+
+func TestSwapFileAdoptedIsRestored(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		const path = "/tend-swapfile-adopt"
+		h.fixture(mountSwapCmd(path, 64<<20)+" && echo '"+path+" none swap defaults 0 0' >> /etc/fstab",
+			"swapoff "+path+" 2>/dev/null; rm -f "+path)
+		before := mountFstabSum(h)
+		ino := h.sh("stat -c %i " + path)
+		active := func() bool { return h.root("grep -q '^"+path+" ' /proc/swaps").Run() == nil }
+
+		p := h.apply(h.graph(`
+swap_file "a" {
+  path = "` + path + `"
+  size = "64M"
+}`))
+		if got := summary(p); got != "swap_file.a:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if !active() || !mountHasLine(h, path+" none swap sw 0 0") || h.sh("stat -c %i "+path) != ino {
+			t.Fatalf("swaps: %s, fstab: %s", h.sh("cat /proc/swaps"), h.sh("cat /etc/fstab"))
+		}
+
+		h.apply(h.graph(""))
+		if active() || mountFstabSum(h) != before || h.sh("stat -c %i "+path) != ino {
+			t.Fatalf("not restored: %s, %s", h.sh("cat /proc/swaps"), h.sh("cat /etc/fstab"))
+		}
+	})
+}
+
+func TestSwapFileAbsent(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		// Ansible's swap1 and swap2, active and listed.
+		sizes := map[string]int{"/tend-swap1": 32 << 20, "/tend-swap2": 48 << 20}
+		for _, path := range []string{"/tend-swap1", "/tend-swap2"} {
+			h.fixture(mountSwapCmd(path, sizes[path])+" && swapon "+path+" && echo '"+path+" none swap sw 0 0' >> /etc/fstab",
+				"swapoff "+path+" 2>/dev/null; rm -f "+path)
+		}
+		before := mountFstabSum(h)
+		active := func(path string) bool { return h.root("grep -q '^"+path+" ' /proc/swaps").Run() == nil }
+		g := h.graph(`
+swap_file "gone" {
+  for_each = toset(["/tend-swap1", "/tend-swap2"])
+  path     = each.key
+  absent   = true
+}`)
+		p := h.apply(g)
+		if got := summary(p); got != `swap_file.gone["/tend-swap1"]:create(adopt) swap_file.gone["/tend-swap2"]:create(adopt)` {
+			t.Fatalf("got %s", got)
+		}
+		for path := range sizes {
+			if active(path) || h.exists(path) || strings.Contains(h.sh("cat /etc/fstab"), path) {
+				t.Fatalf("%s left: %s %s", path, h.sh("cat /proc/swaps"), h.sh("cat /etc/fstab"))
+			}
+		}
+
+		// One made again by hand is drift, and goes again.
+		h.sh(mountSwapCmd("/tend-swap1", 16<<20) + " && swapon /tend-swap1")
+		p = h.plan(g)
+		if len(p.Drift) != 1 || p.Drift[0].Address != `swap_file.gone["/tend-swap1"]` || summary(p) != `swap_file.gone["/tend-swap1"]:update` {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(g)
+		if active("/tend-swap1") || h.exists("/tend-swap1") {
+			t.Fatalf("left: %s", h.sh("cat /proc/swaps"))
+		}
+
+		// Removal makes both again as they were, active and listed.
+		h.apply(h.graph(""))
+		for path, size := range sizes {
+			if !active(path) || h.sh("stat -c '%a %U %s' "+path) != fmt.Sprintf("600 root %d\n", size) {
+				t.Fatalf("%s not restored: %s", path, h.sh("cat /proc/swaps; ls -l /tend-swap*"))
+			}
+		}
+		if got := mountFstabSum(h); got != before {
+			t.Fatalf("fstab: %s", h.sh("cat /etc/fstab"))
+		}
+	})
+}
+
+// TestSwapFileFailedCreateLeavesNothing: swapon refuses a file on tmpfs,
+// and the Create puts everything back. Containers refuse swapon too.
+func TestSwapFileFailedCreateLeavesNothing(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		before, swaps := mountFstabSum(h), h.sh("cat /proc/swaps")
+		g := h.graph(`
+swap_file "shm" {
+  path = "/dev/shm/tend-swapfile"
+  size = "16M"
+}`)
+		err := mountApplyErr(h, g)
+		if err == nil || h.shared && !strings.Contains(err.Error(), "swapon") {
+			t.Fatalf("apply: %v", err)
+		}
+		if mountFstabSum(h) != before || h.sh("cat /proc/swaps") != swaps || h.sh("ls -A /dev/shm | grep tend || true") != "" {
+			t.Fatalf("left: %s %s %s", h.sh("cat /etc/fstab 2>&1 || true"), h.sh("cat /proc/swaps"), h.sh("ls -A /dev/shm"))
+		}
+	})
+}
+
+func TestSwapFileRefusesOtherFiles(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const path = "/var/tmp/tend-notswap"
+		h.fixture("dd if=/dev/zero of="+path+" bs=1M count=1 status=none && chmod 600 "+path, "rm -f "+path)
+		sum := h.sh("sha256sum " + path)
+		for _, attrs := range []string{`size = "1M"`, "absent = true"} {
+			g := h.graph("swap_file \"s\" {\npath = \"" + path + "\"\n" + attrs + "\n}\n")
+			_, err := h.target.Plan(context.Background(), g)
+			if err == nil || !strings.Contains(err.Error(), path+" is not a swap file (no mkswap signature): tend does not format or delete it") {
+				t.Fatalf("%s: %v", attrs, err)
+			}
+		}
+		if got := h.sh("sha256sum " + path); got != sum {
+			t.Fatalf("file changed")
+		}
+	})
+}
+
+// TestMountSurvivesReboot: what tend mounted and turned on comes back at
+// boot from /etc/fstab. nofail keeps a broken entry from stopping the
+// droplet's boot.
+func TestMountSurvivesReboot(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		const img = "/var/tmp/tend-reboot.img"
+		mountImage(h, img, false)
+		g := h.graph(`
+mount "tmp" {
+  path    = "/mnt/tend-reboot-tmp"
+  source  = "tmpfs"
+  fstype  = "tmpfs"
+  options = ["size=16m", "nofail"]
+}
+
+mount "img" {
+  path    = "/mnt/tend-reboot-img"
+  source  = "` + img + `"
+  fstype  = "ext4"
+  options = ["loop", "nofail"]
+}
+
+swap_file "swap" {
+  path = "/tend-reboot-swapfile"
+  size = "64M"
+}`)
+		h.apply(g)
+		h.reboot()
+		if got := mountedAt(h, "/mnt/tend-reboot-tmp"); len(got) != 1 || got[0] != "tmpfs|tmpfs" {
+			t.Fatalf("tmpfs after the reboot: %q", got)
+		}
+		if got := mountedAt(h, "/mnt/tend-reboot-img"); len(got) != 1 || !strings.HasPrefix(got[0], "ext4|/dev/loop") {
+			t.Fatalf("image after the reboot: %q", got)
+		}
+		if h.root("grep -q '^/tend-reboot-swapfile ' /proc/swaps").Run() != nil {
+			t.Fatalf("swap after the reboot: %s", h.sh("cat /proc/swaps"))
+		}
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("after the reboot: %+v", p)
+		}
+		h.apply(h.graph(""))
+		for _, path := range []string{"/mnt/tend-reboot-tmp", "/mnt/tend-reboot-img"} {
+			if got := mountedAt(h, path); len(got) != 0 || h.exists(path) {
+				t.Fatalf("%s left: %q", path, got)
+			}
+		}
+		if h.exists("/tend-reboot-swapfile") || strings.Contains(h.sh("cat /proc/swaps /etc/fstab"), "tend-reboot") {
+			t.Fatalf("swap left: %s", h.sh("cat /proc/swaps /etc/fstab"))
+		}
+	})
+}
+
+// TestMountUnicodeSpacePath: libmount and the kernel split fields at ASCII
+// blanks only, so a no-break space (U+00A0, from a copy-paste) belongs to
+// the path, and tend reads back the line it wrote.
+func TestMountUnicodeSpacePath(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		before := mountFstabSum(h)
+		const path = "/mnt/tend-nb\u00a0sp"
+		g := h.graph(`
+mount "u" {
+  path       = "` + path + `"
+  source     = "tmpfs"
+  fstype     = "tmpfs"
+  fstab_only = true
+}`)
+		if got := summary(h.apply(g)); got != "mount.u:create" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(g)
+		if !mountHasLine(h, "tmpfs "+path+" tmpfs defaults 0 0") || strings.Count(h.sh("cat /etc/fstab"), "tend-nb") != 1 {
+			t.Fatalf("fstab: %q", h.sh("cat /etc/fstab"))
+		}
+		// findmnt reads the path whole.
+		if got := h.sh("findmnt -s -n -o TARGET | grep -c 'tend-nb.*sp$' || true"); got != "1\n" {
+			t.Fatalf("findmnt --fstab: %s", h.sh("findmnt -s -n -o TARGET"))
+		}
+		h.apply(h.graph(""))
+		if got := mountFstabSum(h); got != before {
+			t.Fatalf("fstab not restored: %q", h.sh("cat /etc/fstab 2>&1 || true"))
+		}
+	})
+}
+
+// TestMountSymlinkedParentPurge: a purging directory at the real parent
+// of a mount point reached through a symlink keeps out of the mounted
+// filesystem: ManagedPaths gives the path the link leads to too.
+func TestMountSymlinkedParentPurge(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		before := mountFstabSum(h)
+		h.fixture("mkdir -p /var/tmp/tend-real && ln -sfn /var/tmp/tend-real /tend-mlink",
+			"umount /var/tmp/tend-real/data 2>/dev/null; rm -rf /tend-mlink /var/tmp/tend-real; true")
+		g := h.graph(`
+directory "real" {
+  path            = "/var/tmp/tend-real"
+  purge_unmanaged = true
+}
+mount "d" {
+  path       = "/tend-mlink/data"
+  source     = "tmpfs"
+  fstype     = "tmpfs"
+  options    = ["size=8m"]
+  depends_on = [directory.real]
+}`)
+		h.apply(g)
+		h.sh("echo keep > /tend-mlink/data/f")
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan: %s, drift %+v", summary(p), p.Drift)
+		}
+		h.apply(g)
+		if got := h.sh("cat /var/tmp/tend-real/data/f"); got != "keep\n" {
+			t.Fatalf("file in the mounted filesystem: %q", got)
+		}
+		h.apply(h.graph(""))
+		if got := mountedAt(h, "/var/tmp/tend-real/data"); len(got) != 0 || h.exists("/var/tmp/tend-real/data") || !h.exists("/tend-mlink") || mountFstabSum(h) != before {
+			t.Fatalf("left: %q, %s", got, h.sh("ls -la /var/tmp/tend-real; cat /etc/fstab"))
+		}
+	})
+}
+
+// TestMountFstabOnlyTurnedOff: fstab_only observes no mounts, but Create
+// records what was mounted, and mount points an Update makes carry tend's
+// mark: removal after fstab_only is turned off restores both.
+func TestMountFstabOnlyTurnedOff(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		cfg := func(path string, only bool) *graph.Graph {
+			return h.graph(fmt.Sprintf(`
+mount "m" {
+  path       = %q
+  source     = "tmpfs"
+  fstype     = "tmpfs"
+  options    = ["size=8m"]
+  fstab_only = %v
+}`, path, only))
+		}
+
+		// Mounted before tend, with its entry: still mounted after removal,
+		// its files there.
+		h.fixture("mkdir -p /mnt/tend-pre && echo 'tmpfs /mnt/tend-pre tmpfs size=8m 0 0' >> /etc/fstab && systemctl daemon-reload && mount /mnt/tend-pre && echo kept > /mnt/tend-pre/marker",
+			"umount /mnt/tend-pre 2>/dev/null; rmdir /mnt/tend-pre 2>/dev/null; true")
+		adopted := mountFstabSum(h)
+		if got := summary(h.apply(cfg("/mnt/tend-pre", true))); got != "mount.m:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(cfg("/mnt/tend-pre", false))
+		h.apply(h.graph(""))
+		if got := mountedAt(h, "/mnt/tend-pre"); len(got) != 1 || h.sh("cat /mnt/tend-pre/marker") != "kept\n" || mountFstabSum(h) != adopted {
+			t.Fatalf("after removal: mounted %q, fstab %s", got, h.sh("cat /etc/fstab"))
+		}
+
+		// Its mount point made by the Update that mounts it: removed.
+		h.fixture("true", "umount /mnt/tend-fo/x 2>/dev/null; rmdir /mnt/tend-fo/x /mnt/tend-fo 2>/dev/null; true")
+		h.apply(cfg("/mnt/tend-fo/x", true))
+		if h.exists("/mnt/tend-fo") {
+			t.Fatal("fstab_only made the mount point")
+		}
+		if got := summary(h.apply(cfg("/mnt/tend-fo/x", false))); got != "mount.m:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := mountedAt(h, "/mnt/tend-fo/x"); len(got) != 1 {
+			t.Fatalf("mounted: %q", got)
+		}
+		h.apply(h.graph(""))
+		if got := mountedAt(h, "/mnt/tend-fo/x"); len(got) != 0 || h.exists("/mnt/tend-fo") || mountFstabSum(h) != adopted {
+			t.Fatalf("left: mounted %q, %s", got, h.sh("ls -ld /mnt/tend-fo /mnt/tend-fo/x 2>&1 || true"))
+		}
+	})
+}
+
+// TestMountUnlistedIsKept: a filesystem mounted by hand, which /etc/fstab
+// does not list, is not replaced: removal could not mount it again. The
+// apply fails before anything changes.
+func TestMountUnlistedIsKept(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		before := mountFstabSum(h)
+		const img = "/var/tmp/tend-hand.img"
+		mountImage(h, img, false)
+		h.fixture("mkdir -p /mnt/tend-hand && mount -o loop "+img+" /mnt/tend-hand && echo kept > /mnt/tend-hand/marker",
+			"umount /mnt/tend-hand 2>/dev/null; rmdir /mnt/tend-hand 2>/dev/null; true")
+		was := mountedAt(h, "/mnt/tend-hand")
+		g := h.graph(`
+mount "h" {
+  path    = "/mnt/tend-hand"
+  source  = "tmpfs"
+  fstype  = "tmpfs"
+  options = ["size=8m"]
+}`)
+		if got := summary(h.plan(g)); got != "mount.h:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		err := mountApplyErr(h, g)
+		if err == nil || !strings.Contains(err.Error(), "/mnt/tend-hand has "+strings.TrimPrefix(was[0], "ext4|")+" mounted, which /etc/fstab does not list: tend could not mount it again when the resource is removed; unmount it first, or list it in /etc/fstab") {
+			t.Fatalf("apply: %v", err)
+		}
+		if got := mountedAt(h, "/mnt/tend-hand"); len(got) != 1 || got[0] != was[0] || h.sh("cat /mnt/tend-hand/marker") != "kept\n" || mountFstabSum(h) != before {
+			t.Fatalf("changed: mounted %q (was %q), fstab %s", got, was, h.sh("cat /etc/fstab"))
+		}
+	})
+}
+
+// TestMountAdoptedOptionsRestored: removal gives an adopted mount its
+// entry's options back, also those a remount keeps (ext4 data=), by
+// mounting it afresh. A tmpfs is not unmounted, which would delete its
+// files: the option stays until the next mount, as the apply logs.
+func TestMountAdoptedOptionsRestored(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		uuid, _ := mountImage(h, "/var/tmp/tend-opts.img", true)
+		h.fixture("mkdir -p /mnt/tend-sz /mnt/tend-dm && printf 'tmpfs /mnt/tend-sz tmpfs defaults 0 0\\nUUID="+uuid+" /mnt/tend-dm ext4 defaults 0 0\\n' >> /etc/fstab && systemctl daemon-reload && mount /mnt/tend-sz && mount /mnt/tend-dm && echo kept > /mnt/tend-sz/marker && echo kept > /mnt/tend-dm/marker",
+			"umount /mnt/tend-sz /mnt/tend-dm 2>/dev/null; rmdir /mnt/tend-sz /mnt/tend-dm 2>/dev/null; true")
+		before := mountFstabSum(h)
+		opts := func(p string) string { return h.sh("findmnt -n -o OPTIONS --mountpoint " + p) }
+		dm := opts("/mnt/tend-dm")
+		p := h.apply(h.graph(`
+mount "sz" {
+  path    = "/mnt/tend-sz"
+  source  = "tmpfs"
+  fstype  = "tmpfs"
+  options = ["size=8m"]
+}
+mount "dm" {
+  path    = "/mnt/tend-dm"
+  source  = "UUID=` + uuid + `"
+  fstype  = "ext4"
+  options = ["data=journal"]
+}`))
+		if got := summary(p); !strings.Contains(got, "mount.sz:create(adopt)") || !strings.Contains(got, "mount.dm:create(adopt)") {
+			t.Fatalf("got %s", got)
+		}
+		if got := opts("/mnt/tend-dm"); !strings.Contains(got, "data=journal") {
+			t.Fatalf("ext4 under tend: %s", got)
+		}
+		logs, err := mountApplyLogs(h, h.graph(""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mountFstabSum(h) != before {
+			t.Fatalf("fstab: %s", h.sh("cat /etc/fstab"))
+		}
+		if got := opts("/mnt/tend-dm"); got != dm || h.sh("cat /mnt/tend-dm/marker") != "kept\n" {
+			t.Errorf("ext4 options before tend %q, after removal %q", dm, got)
+		}
+		if got := opts("/mnt/tend-sz"); !strings.Contains(got, "size=8192k") || h.sh("cat /mnt/tend-sz/marker") != "kept\n" {
+			t.Errorf("tmpfs after removal: %q", got)
+		}
+		if want := "dropping size=8m from /mnt/tend-sz applies at its next mount: a remount keeps it, and unmounting tmpfs would delete its files"; !slices.Contains(logs, want) {
+			t.Errorf("logs %q, want %q", logs, want)
+		}
+	})
+}
+
+// TestMountDroppedOption: an option of the filesystem dropped from the
+// entry is gone after the update, as after a fresh mount of the entry,
+// and the files stay.
+func TestMountDroppedOption(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		const img = "/var/tmp/tend-drop.img"
+		mountImage(h, img, false)
+		cfg := func(opts string) *graph.Graph {
+			return h.graph(`
+mount "d" {
+  path    = "/mnt/tend-drop"
+  source  = "` + img + `"
+  fstype  = "ext4"
+  options = [` + opts + `]
+}`)
+		}
+		h.apply(cfg(`"loop", "data=journal"`))
+		h.sh("echo kept > /mnt/tend-drop/marker")
+		if got := summary(h.apply(cfg(`"loop"`))); got != "mount.d:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("findmnt -n -o OPTIONS --mountpoint /mnt/tend-drop"); strings.Contains(got, "data=journal") || h.sh("cat /mnt/tend-drop/marker") != "kept\n" {
+			t.Fatalf("after data=journal was dropped: %s", got)
+		}
+		h.apply(h.graph(""))
+		if got := mountedAt(h, "/mnt/tend-drop"); len(got) != 0 || h.exists("/mnt/tend-drop") {
+			t.Fatalf("left: %q", got)
+		}
+		if loops := h.sh("losetup -j " + img); loops != "" {
+			t.Fatalf("loop device left: %s", loops)
+		}
+	})
+}
+
+// TestSwapFileSymlinkedDir: /proc/swaps names the file where the symlinked
+// directory leads, and tend sees it active there.
+func TestSwapFileSymlinkedDir(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		before := mountFstabSum(h)
+		h.fixture("mkdir -p /var/tmp/tend-swapdir && ln -sfn /var/tmp/tend-swapdir /tend-swaplink",
+			"swapoff /var/tmp/tend-swapdir/swapfile 2>/dev/null; rm -rf /tend-swaplink /var/tmp/tend-swapdir; true")
+		g := h.graph(`
+swap_file "l" {
+  path = "/tend-swaplink/swapfile"
+  size = "32M"
+}`)
+		if got := summary(h.apply(g)); got != "swap_file.l:create" {
+			t.Fatalf("got %s", got)
+		}
+		if h.root("grep -q '^/var/tmp/tend-swapdir/swapfile ' /proc/swaps").Run() != nil {
+			t.Fatalf("swaps: %s", h.sh("cat /proc/swaps"))
+		}
+		h.apply(h.graph(""))
+		if strings.Contains(h.sh("cat /proc/swaps"), "tend-swapdir") || h.exists("/var/tmp/tend-swapdir/swapfile") || mountFstabSum(h) != before {
+			t.Fatalf("left: %s %s", h.sh("cat /proc/swaps"), h.sh("cat /etc/fstab"))
+		}
+	})
+}
+
+// TestMountTmpfsRefusedRemount: options the kernel refuses to remount a
+// tmpfs with, a size below what it holds or a limit on one mounted
+// without, fail the apply, which puts the entry back. The tmpfs keeps
+// its files: a fresh mount would delete them.
+func TestMountTmpfsRefusedRemount(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		paths := []string{"/mnt/tend-shrink", "/mnt/tend-unlimit"}
+		for _, p := range paths {
+			h.fixture("true", "umount "+p+" 2>/dev/null; rmdir "+p+" 2>/dev/null; true")
+		}
+		cfg := func(shrink, unlimit string) *graph.Graph {
+			return h.graph(fmt.Sprintf(`
+mount "shrink" {
+  path    = "/mnt/tend-shrink"
+  source  = "tmpfs"
+  fstype  = "tmpfs"
+  options = [%q]
+}
+mount "unlimit" {
+  path    = "/mnt/tend-unlimit"
+  source  = "tmpfs"
+  fstype  = "tmpfs"
+  options = [%q]
+}`, shrink, unlimit))
+		}
+		h.apply(cfg("size=32m", "size=0"))
+		for _, p := range paths {
+			h.sh("dd if=/dev/zero of=" + p + "/data bs=1M count=16 status=none && echo kept > " + p + "/marker")
+		}
+		withLines := mountFstabSum(h)
+		// One apply each: an apply stops at the first failure.
+		for i, g := range []*graph.Graph{cfg("size=8m", "size=0"), cfg("size=32m", "size=8m")} {
+			err := mountApplyErr(h, g)
+			if want := "the kernel refuses to remount tmpfs at " + paths[i] + " with size=8m: "; err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("apply: %v, want %q", err, want)
+			}
+			if mountFstabSum(h) != withLines {
+				t.Fatalf("fstab not put back: %s", h.sh("cat /etc/fstab"))
+			}
+			for _, p := range paths {
+				if got := h.sh("cat " + p + "/marker 2>&1 || true"); got != "kept\n" {
+					t.Fatalf("%s: marker %q, mounted %s", p, got, h.sh("findmnt -n -o OPTIONS --mountpoint "+p))
+				}
+			}
+		}
+		h.apply(h.graph(""))
+		for _, p := range paths {
+			if got := mountedAt(h, p); len(got) != 0 || h.exists(p) {
+				t.Fatalf("%s left: %q", p, got)
+			}
+		}
+	})
+}
+
+// TestMountAdoptedTmpfsRefusedRestore: removing an adopted tmpfs puts its
+// entry back; the kernel refuses its size, below what the tmpfs now holds,
+// so the tmpfs keeps its files, those from before tend among them, and the
+// size applies at its next mount, as logged.
+func TestMountAdoptedTmpfsRefusedRestore(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		const path = "/mnt/tend-adopt-sz"
+		h.fixture("mkdir -p "+path+" && echo 'tmpfs "+path+" tmpfs size=8m 0 0' >> /etc/fstab && systemctl daemon-reload && mount "+path+" && echo kept > "+path+"/marker",
+			"umount "+path+" 2>/dev/null; rmdir "+path+" 2>/dev/null; true")
+		before := mountFstabSum(h)
+		p := h.apply(h.graph(`
+mount "a" {
+  path    = "` + path + `"
+  source  = "tmpfs"
+  fstype  = "tmpfs"
+  options = ["size=32m"]
+}`))
+		if got := summary(p); got != "mount.a:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.sh("dd if=/dev/zero of=" + path + "/data bs=1M count=16 status=none")
+		logs, err := mountApplyLogs(h, h.graph(""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mountFstabSum(h) != before || h.sh("cat "+path+"/marker") != "kept\n" {
+			t.Fatalf("fstab %s; marker gone", h.sh("cat /etc/fstab"))
+		}
+		if got := h.sh("findmnt -n -o OPTIONS --mountpoint " + path); !strings.Contains(got, "size=32768k") {
+			t.Fatalf("options: %s", got)
+		}
+		want := "size=8m on " + path + " applies at its next mount: the kernel refuses to remount tmpfs with it ("
+		if !slices.ContainsFunc(logs, func(l string) bool { return strings.HasPrefix(l, want) }) {
+			t.Fatalf("logs %q, want %q", logs, want)
+		}
+	})
+}
+
+// TestMountAutomountSwitchedOff: x-systemd.automount dropped from the
+// options stops the automount, which unmounts its autofs and what it
+// mounted, and mounts the entry: no autofs stays under it, nor after
+// removal. A tmpfs the automount mounted is refused: unmounting it would
+// delete its files.
+func TestMountAutomountSwitchedOff(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		paths := []string{"/mnt/tend-auto-idle", "/mnt/tend-auto-bind", "/mnt/tend-auto-tmp"}
+		for _, p := range paths {
+			h.fixture("true", `systemctl stop "$(systemd-escape --path --suffix=automount `+p+`)" 2>/dev/null; umount -l `+p+` 2>/dev/null; umount -l `+p+` 2>/dev/null; rmdir `+p+` 2>/dev/null; true`)
+		}
+		h.fixture("mkdir -p /var/tmp/tend-auto-src && echo src > /var/tmp/tend-auto-src/f", "rm -rf /var/tmp/tend-auto-src")
+		unit := func(p string) string {
+			return strings.TrimSpace(h.sh(`systemctl is-active "$(systemd-escape --path --suffix=automount ` + p + `)" || true`))
+		}
+		cfg := func(idle, bind, tmp string) *graph.Graph {
+			return h.graph(`
+mount "idle" {
+  path    = "/mnt/tend-auto-idle"
+  source  = "tmpfs"
+  fstype  = "tmpfs"
+  options = [` + idle + `"size=8m"]
+}
+mount "bind" {
+  path    = "/mnt/tend-auto-bind"
+  source  = "/var/tmp/tend-auto-src"
+  fstype  = "none"
+  options = [` + bind + `"bind"]
+}
+mount "tmp" {
+  path    = "/mnt/tend-auto-tmp"
+  source  = "tmpfs"
+  fstype  = "tmpfs"
+  options = [` + tmp + `"size=8m"]
+}`)
+		}
+		const auto = `"x-systemd.automount", `
+		h.apply(cfg(auto, auto, auto))
+		h.sh("ls /mnt/tend-auto-bind /mnt/tend-auto-tmp && echo kept > /mnt/tend-auto-tmp/marker")
+		for _, p := range paths[1:] {
+			if got := mountedAt(h, p); len(got) != 2 || !strings.HasPrefix(got[0], "autofs|") {
+				t.Fatalf("%s after access: %q", p, got)
+			}
+		}
+
+		// The idle one and the bind: the entry mounted alone, the
+		// automount stopped.
+		if got := summary(h.apply(cfg("", "", auto))); !strings.Contains(got, "mount.bind:update") || !strings.Contains(got, "mount.idle:update") || strings.Contains(got, "mount.tmp") {
+			t.Fatalf("got %s", got)
+		}
+		if got := mountedAt(h, paths[0]); !slices.Equal(got, []string{"tmpfs|tmpfs"}) || unit(paths[0]) == "active" {
+			t.Fatalf("%s: %q, automount %s", paths[0], got, unit(paths[0]))
+		}
+		if got := mountedAt(h, paths[1]); len(got) != 1 || strings.HasPrefix(got[0], "autofs|") || h.sh("cat "+paths[1]+"/f") != "src\n" || unit(paths[1]) == "active" {
+			t.Fatalf("%s: %q, automount %s", paths[1], got, unit(paths[1]))
+		}
+
+		// The tmpfs: refused, files and automount kept.
+		withLines := mountFstabSum(h)
+		err := mountApplyErr(h, cfg("", "", ""))
+		if want := "x-systemd.automount dropped from /mnt/tend-auto-tmp: stopping its automount unmounts the tmpfs it mounted, which deletes its files"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("apply: %v, want %q", err, want)
+		}
+		if mountFstabSum(h) != withLines || h.sh("cat /mnt/tend-auto-tmp/marker") != "kept\n" || unit(paths[2]) != "active" {
+			t.Fatalf("fstab %s, automount %s", h.sh("cat /etc/fstab"), unit(paths[2]))
+		}
+
+		h.apply(h.graph(""))
+		for _, p := range paths {
+			if got := mountedAt(h, p); len(got) != 0 || h.exists(p) {
+				t.Fatalf("%s left: %q", p, got)
+			}
+		}
+	})
+}
+
+// TestMountAdoptedPasswordHidden: a CIFS entry written by hand with a
+// password, which a mount moves to credentials=, as Normalize says to:
+// plans and state show the password as its SHA-256 (conventions 3.8), and
+// removal puts the entry back as it was.
+func TestMountAdoptedPasswordHidden(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		h.sh(`printf '//nas/tend /mnt/tend-cifs cifs username=bob,password=hunter2secret,uid=0 0 0\n' >> /etc/fstab`)
+		before := mountFstabSum(h)
+		g := h.graph(`
+mount "c" {
+  path       = "/mnt/tend-cifs"
+  source     = "//nas/tend"
+  fstype     = "cifs"
+  options    = ["credentials=/etc/tend.creds", "uid=0"]
+  fstab_only = true
+}`)
+		p := h.plan(g)
+		if got := summary(p); got != "mount.c:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		digest := "password=sha256:" + fmt.Sprintf("%x", sha256.Sum256([]byte("hunter2secret")))
+		diff, text := fmt.Sprint(p.Changes[0].Diff), p.Changes[0].TextDiff
+		if strings.Contains(diff, "hunter2secret") || strings.Contains(text, "hunter2secret") || !strings.Contains(diff, digest) || !strings.Contains(text, digest) {
+			t.Fatalf("diff %s\ntext diff %s", diff, text)
+		}
+		h.apply(g)
+		if got := h.sh("grep -rl hunter2secret /var/lib/tend 2>/dev/null || true"); got != "" {
+			t.Fatalf("state files holding the password: %s", got)
+		}
+		h.apply(h.graph(""))
+		if mountFstabSum(h) != before {
+			t.Fatalf("not restored: %s", h.sh("cat /etc/fstab"))
+		}
+	})
+}

@@ -42,6 +42,16 @@ contains(["dev", "staging"], "dev")
 # true
 ```
 
+### `dirset`
+
+`dirset(path, pattern)`
+
+Returns the set of directories under a directory, relative to the config file's directory, whose paths relative to it match pattern, as fileset does; never the directory itself. With fileset and symlinkset, it mirrors a tree onto directory, file and symlink resources.
+
+```hcl
+dirset("files/app", "**")
+```
+
 ### `distinct`
 
 `distinct(list)`
@@ -67,10 +77,40 @@ env("DATABASE_URL")
 
 `file(path)`
 
-Returns the content of a file, relative to the config file's directory.
+Returns the content of a file, relative to the config file's directory. Fails if it is not valid UTF-8: use filebase64 for binary files.
 
 ```hcl
 file("keys/docker.asc")
+```
+
+### `filebase64`
+
+`filebase64(path)`
+
+Returns the content of a file, relative to the config file's directory, base64-encoded: use it for a file's `content_base64`.
+
+```hcl
+filebase64("files/logo.png")
+```
+
+### `fileexecutable`
+
+`fileexecutable(path)`
+
+Reports whether a file, relative to the config file's directory, is executable by its owner, the one permission bit git keeps, as in mode = fileexecutable(p) ? `"0755"` : `"0644"`.
+
+```hcl
+fileexecutable("files/deploy.sh") ? "0755" : "0644"
+```
+
+### `fileset`
+
+`fileset(path, pattern)`
+
+Returns the set of regular files under a directory, relative to the config file's directory, whose paths relative to it match pattern: \* and ? within a name, \*\* across directories, [abc], &#123;a,b&#125;; hidden files match. Paths use /. Symbolic links are neither followed nor returned: symlinkset lists them. Fails if the directory does not exist or cannot be read.
+
+```hcl
+fileset("files/app", "**/*.conf")
 ```
 
 ### `flatten`
@@ -198,6 +238,17 @@ replace("web.example.com", ".", "-")
 # "web-example-com"
 ```
 
+### `setsubtract`
+
+`setsubtract(a, b)`
+
+Returns the relative complement of the two given sets.
+
+```hcl
+setsubtract(["api", "web", "db"], ["db"])
+# ["api", "web"]
+```
+
 ### `sort`
 
 `sort(list)`
@@ -218,6 +269,16 @@ Produces a list of one or more strings by splitting the given string at all inst
 ```hcl
 split(",", "curl,git,jq")
 # ["curl", "git", "jq"]
+```
+
+### `symlinkset`
+
+`symlinkset(path, pattern)`
+
+Returns the symbolic links under a directory, relative to the config file's directory, whose paths relative to it match pattern, as fileset does: a map from each link's relative path to its target, as written in the link.
+
+```hcl
+symlinkset("files/app", "**")
 ```
 
 ### `templatefile`

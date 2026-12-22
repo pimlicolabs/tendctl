@@ -11,6 +11,9 @@ keeps state: a resource removed from the config is removed from the host.
 Unlike Terraform, it manages what is inside a host — files, packages,
 services — and runs on the host itself.
 
+Hosts: Ubuntu 22.04 and later, Debian 13, Fedora 44 and later, CentOS Stream
+9 and 10, AlmaLinux and Rocky Linux 8 to 10.
+
 ```sh
 tend plan  -c config/ --host dev@my-server     # what would change, and what was changed by hand
 tend apply -c config/ --host dev@my-server     # plan, ask, apply
@@ -51,7 +54,17 @@ directory "data" {
 
 - Expressions can use `var.<name>`, `local.<name>`, `host.<fact>` (`tend facts`
   lists them, including network interfaces) and `<type>.<name>.<attribute>`; a
-  reference also orders the two resources.
+  reference also orders the two resources. `host.os.family` is `"debian"` or
+  `"rhel"` (Fedora, RHEL and its rebuilds), for `when` on resources that only
+  one family has. `host.selinux` is `"enforcing"`, `"permissive"` or
+  `"disabled"`, for `when = host.selinux != "disabled"` on resources that need
+  SELinux.
+- A number written for a string attribute is its text (`content = 42` is
+  `"42"`). A number written otherwise than it reads, such as `3.10` (the
+  number 3.1), `0644` or `1.0`, is an error wherever it is, in a local, a
+  variable's default or a template too, since only the number would be
+  kept: quote it for text, as in `version = "3.10"`, or write the number
+  as it reads.
 - `variable` blocks take values from `--var name=value` or the environment
   (`TEND_VAR_<name>`); one without a default is required. `locals` blocks name
   shared values.
@@ -59,11 +72,15 @@ directory "data" {
   `for_each` (a map or a set of strings; `each.key`, `each.value`; instances
   are `type.name["key"]`), `depends_on`, `triggers`, and a `lifecycle` block
   with `prevent_destroy`, `on_remove` (`"delete"` or `"forget"`) and
-  `ignore_changes`.
-- Functions: `file`, `templatefile` (HCL template syntax), `env`, and a fixed
-  set of string and collection functions. Configs cannot define functions.
-- Resource types: `file`, `directory`, `symlink`, `download`, `apt_repository`,
-  `apt_package`, `user`, `git_config`, `git_repo`, `exec`, `systemd_service`.
+  `ignore_changes`. `depends_on` and `triggers` may name a resource, or an
+  instance, whose `when` is false: it adds nothing, so a resource can depend
+  on the package of each family, as in
+  `depends_on = [apt_package.ufw, dnf_package.firewalld]`. A reference from
+  an attribute to a disabled resource is an error.
+- Functions read files next to the config (`file`, `templatefile`, `fileset`)
+  and work on strings and collections. Configs cannot define functions.
+- Resource types cover files, packages, language packages, users and access,
+  git, services, system settings, the firewall and SELinux.
 
 The [documentation](site/docs/src/content/docs), served at `/docs/` on the
 site, has guides and a reference of every resource type, meta-argument, host
@@ -76,23 +93,41 @@ JSON graph, using facts it first collects from the host. It copies its own
 binary to the host and runs it there as an agent, as root (via `sudo`, with
 the password in `TEND_SUDO_PASSWORD` when one is needed). The agent locks the
 host, reads the state in `/var/lib/tend`, refreshes every resource, plans, and
-applies, saving state after every resource.
+applies, saving state after every resource. Every command it runs, an
+`exec`'s included, gets systemd's default `PATH`
+(`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), the C
+locale (`LC_ALL=C`, without `LANGUAGE`) and umask 022, whatever the ssh
+session and sudo pass on, so tools print the same English messages on every
+host, and what they install for every user, such as a language package's
+commands, is readable by every user under a hardened umask too. Commands
+run as a user, root included (an `exec`'s, a `git_repo`'s, the language
+packages' tools), get a clean environment: exactly `HOME`, `USER`,
+`LOGNAME`, that `PATH` and `LC_ALL=C`, plus the resource's own variables,
+and start in the user's home (`/` when it is missing). Nothing else of the
+ssh session or sudo reaches them, such as `SUDO_USER` or `XDG_*`.
 
 State records whether tend **created** each resource or **adopted** one that
 was already there. Removing a created resource deletes it; removing an adopted
-one restores the original (tend keeps a backup). Renaming a resource in the
-config moves its record without touching the host.
+one restores the original (tend keeps a backup). Resources removed together
+go in reverse order: each before those it depends on, and a path before the
+directory that holds it, the old path of a resource that moves out of it
+included. Renaming a resource in the config, or giving its identity (such as
+its path) to another resource of the same type, moves its record without
+touching the host.
 
 Changes made by hand to managed resources are shown as "changed outside tend"
 and overwritten by the next apply, except attributes listed in
 `ignore_changes`.
 
 Plans show a unified diff for every file they change. Set `sensitive = true`
-on files that hold secrets: their changes show as sensitive, with no
-content. `tend plan --json` holds no variable values, so it can be stored and
-shown as it is. `tend apply --plan plan.json` applies exactly that plan, with
-the same config and inputs: if the host would now be changed differently, it
-changes nothing and exits 4.
+on files, lines and blocks that hold secrets: every change to such a file,
+whichever resource makes it, shows as sensitive, with no content, also in the
+plan that turns `sensitive` off. A user's `password_hash` shows only as its
+SHA-256; the state, which root alone can read, keeps it. `tend plan --json`
+holds no variable values,
+so it can be stored and shown as it is. `tend apply --plan plan.json` applies
+exactly that plan, with the same config and inputs: if the host would now be
+changed differently, it changes nothing and exits 4.
 
 Exit codes: 0 success, 1 error, 2 changes (`plan --detailed-exitcode`), 3 the
 host could not be reached (retrying may help), 4 the plan changed
@@ -119,7 +154,7 @@ cmd/tend       the tend binary
 internal/cli   the CLI: flags and rendering only
 internal/docs  generates the documentation's reference pages from the code
 site/          the website: a landing page, and the documentation in site/docs
-e2e/           end-to-end tests on real Ubuntu
+e2e/           end-to-end tests on containers and droplets of every distribution
 scripts/       sandbox droplets for testing
 ```
 
@@ -143,15 +178,28 @@ agent. To manage a host of another architecture, build for it and pass
 
 ```sh
 go test ./pkg/... ./internal/...       # unit tests
-TEND_E2E=1 go test ./e2e/              # Ubuntu 24.04 containers (needs Docker)
+TEND_E2E=1 go test -timeout 60m ./e2e/ # containers of five distributions (needs Docker)
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
 ```
 
-Containers do not run systemd. Tests that need it run on a sandbox droplet:
+The e2e tests run on containers of `ubuntu:24.04`, `debian:13`, `fedora:45`,
+`rockylinux/rockylinux:9` and `almalinux:10`, in parallel; `TEND_E2E_IMAGES`
+picks some, comma-separated. A test that only one family has, or that needs
+a real host, says so with `onHosts`.
+
+Containers do not run systemd, load kernel modules or mount filesystems.
+Every test, including those, runs on a sandbox droplet of any image:
 
 ```sh
-scripts/sandbox up tend-dev-1          # prints the address; a "dev" user with password sudo
-TEND_E2E=1 TEND_E2E_SSH=dev@<address> \
+SANDBOX_IMAGE=rockylinux-9-x64 scripts/sandbox test tend-dev-1 -run TestSystemd
+```
+
+`scripts/sandbox test` creates the droplet, runs the tests on it alone, and
+destroys it. To keep one for a while, `scripts/sandbox up tend-dev-1` prints
+its address (a "dev" user with password sudo), and the tests run on it with:
+
+```sh
+TEND_E2E=1 TEND_E2E_IMAGES=none TEND_E2E_SSH=dev@<address> \
   TEND_E2E_SSH_OPTIONS="-i $HOME/.ssh/tend-sandbox -o UserKnownHostsFile=$HOME/.config/tend-sandbox/known_hosts" \
   TEND_E2E_SUDO_PASSWORD=$(cat ~/.config/tend-sandbox/password) \
   go test ./e2e/

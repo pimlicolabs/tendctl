@@ -144,7 +144,7 @@ func TestErrors(t *testing.T) {
   pth     = "/a"
   content = ""
 }`, nil, `Did you mean "path"?`},
-		"missing required": {`file "a" { path = "/a" }`, nil, `"content" is required`},
+		"missing required": {`file "a" { content = "" }`, nil, `"path" is required`},
 		"relative path": {`file "a" {
   path    = "a"
   content = ""
@@ -190,6 +190,24 @@ file "b" {
   lifecycle { on_remove = "keep" }
 }`, nil, "on_remove must be"},
 		"unknown block type": {`fiel "a" {}`, nil, `Did you mean "file"?`},
+		"depends_on a missing instance": {`apt_package "tools" {
+  for_each = toset(["jq", "htop"])
+  name     = each.value
+  when     = each.key != "htop"
+}
+file "a" {
+  path       = "/a"
+  content    = ""
+  depends_on = [apt_package.tools["nope"]]
+}`, nil, `refers to apt_package.tools["nope"], which does not exist`},
+		"triggers a missing instance": {`apt_package "tools" {
+  for_each = toset(["jq"])
+  name     = each.value
+}
+systemd_service "s" {
+  name     = "ssh"
+  triggers = [apt_package.tools["nope"]]
+}`, nil, `refers to apt_package.tools["nope"], which does not exist`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -199,6 +217,269 @@ file "b" {
 				t.Fatalf("error %q does not contain %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestNumbersForStrings: a number written as it reads is that number, and
+// as a string its text; one written otherwise, such as 3.10 (the number
+// 3.1), is an error wherever it is, since HCL keeps only the number: on the
+// attribute, through a local, a variable's default, for_each or a template,
+// and in a number context too.
+func TestNumbersForStrings(t *testing.T) {
+	for src, want := range map[string]string{
+		`uv_python "py" { version = 3.10 }`:  `3.10 is a number, which reads as 3.1: write "3.10", in quotes, for text, or 3.1 for the number`,
+		`uv_python "py" { version = 3.120 }`: `3.120 is a number, which reads as 3.12: write "3.120", in quotes, for text, or 3.12 for the number`,
+		`file "a" {
+  path    = "/a"
+  content = ""
+  mode    = 0644
+}`: `0644 is a number, which reads as 644: write "0644", in quotes, for text, or 644 for the number`,
+		`exec "a" {
+  command = "true"
+  creates = "/a"
+  env     = { RATIO = 1.50 }
+}`: `1.50 is a number, which reads as 1.5: write "1.50", in quotes, for text, or 1.5 for the number`,
+		`directory "a" {
+  path          = "/a"
+  purge_exclude = ["x", 1.0]
+}`: `1.0 is a number, which reads as 1: write "1.0", in quotes, for text, or 1 for the number`,
+		`locals { py = 3.10 }
+uv_python "py" { version = local.py }`: `main.hcl:1,15-19: 3.10 is a number`,
+		`variable "py" { default = 3.10 }
+uv_python "py" { version = var.py }`: `main.hcl:1,27-31: 3.10 is a number`,
+		`uv_python "py" {
+  for_each = { a = 3.10 }
+  version  = each.value
+}`: `main.hcl:2,20-24: 3.10 is a number`,
+		`uv_python "py" { version = "${3.10}" }`:          `main.hcl:1,31-35: 3.10 is a number`,
+		`uv_python "py" { version = format("%v", 3.10) }`: `main.hcl:1,41-45: 3.10 is a number`,
+		// A number context: the number is right, but its text is not.
+		`archive "a" {
+  path             = "/a"
+  source           = "/a.tar.gz"
+  sha256           = "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
+  strip_components = 1.0
+}`: `1.0 is a number, which reads as 1: write "1.0", in quotes, for text, or 1 for the number`,
+		`locals { new = 24.10 }
+file "a" {
+  path    = "/a"
+  content = ""
+  when    = 24.04 < local.new
+}`: `24.10 is a number, which reads as 24.1`,
+		`user "a" {
+  name = "a"
+  uid  = 1e3
+}`: `1e3 is a number, which reads as 1000: write "1e3", in quotes, for text, or 1000 for the number`,
+	} {
+		_, err := load(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": src})}, Facts: testFacts})
+		if !strings.Contains(err, want) {
+			t.Errorf("%s:\nerror %q does not contain %q", src, err, want)
+		}
+	}
+	// A number written as it reads is that number, and as a string its
+	// text, wherever it comes from.
+	g, err := load(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": `
+locals { py = 3.13 }
+variable "workers" { default = 4 }
+uv_python "py" { version = 3.12 }
+uv_python "local" {
+  user    = "a"
+  version = local.py
+}
+uv_python "each" {
+  for_each = { b = 3.11 }
+  user     = each.key
+  version  = "${each.value}"
+}
+file "a" {
+  path    = "/a"
+  content = 42
+}
+exec "a" {
+  command      = "true"
+  creates      = "/a"
+  irreversible = true
+  env          = { WORKERS = var.workers, OFFSET = -1, RATIO = 0.5 }
+}
+user "a" {
+  name = "a"
+  uid  = 1000
+}
+`})}, Facts: testFacts})
+	if err != "" {
+		t.Fatal(err)
+	}
+	for addr, want := range map[string]string{`uv_python.py`: "3.12", `uv_python.local`: "3.13", `uv_python.each["b"]`: "3.11"} {
+		if v := spec(t, g, addr)["version"]; v != want {
+			t.Errorf("%s: version %v, want %s", addr, v, want)
+		}
+	}
+	if c := spec(t, g, "file.a")["content"]; c != "42" {
+		t.Errorf("content = 42: %v", c)
+	}
+	if e := spec(t, g, "exec.a")["env"].(map[string]any); e["WORKERS"] != "4" || e["OFFSET"] != "-1" || e["RATIO"] != "0.5" {
+		t.Errorf("env: %v", e)
+	}
+	if u := spec(t, g, "user.a")["uid"]; u != 1000.0 {
+		t.Errorf("uid: %v", u)
+	}
+}
+
+// TestDependsOnDisabledBlocks: depends_on and triggers naming a disabled
+// block, or a disabled instance of a for_each block, add nothing and are
+// no error, so a config can list the tool of each family (E6).
+func TestDependsOnDisabledBlocks(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": `
+apt_package "a" {
+  when = host.os.family == "debian"
+  name = "openssh-client"
+}
+file "b" {
+  when    = host.os.family == "rhel"
+  path    = "/etc/b"
+  content = ""
+}
+apt_package "tools" {
+  for_each = toset(["jq", "htop"])
+  name     = each.value
+  when     = each.key != "htop"
+}
+file "c" {
+  path       = "/etc/c"
+  content    = ""
+  depends_on = [apt_package.a, file.b, apt_package.tools["htop"]]
+}
+systemd_service "s" {
+  name     = "ssh"
+  triggers = [apt_package.a, file.b, apt_package.tools["htop"]]
+}
+`})
+	edges := func(g *graph.Graph, addr string) (deps, triggers string) {
+		t.Helper()
+		for _, r := range g.Resources {
+			if r.Address() == addr {
+				return strings.Join(r.DependsOn, " "), strings.Join(r.Triggers, " ")
+			}
+		}
+		t.Fatalf("%s not in graph", addr)
+		return "", ""
+	}
+	for _, tc := range []struct {
+		os   facts.OS
+		want string
+	}{
+		{facts.OS{ID: "ubuntu", VersionID: "24.04", Family: "debian"}, "apt_package.a"},
+		{facts.OS{ID: "rocky", VersionID: "9.6", Family: "rhel"}, "file.b"},
+	} {
+		t.Run(tc.os.Family, func(t *testing.T) {
+			f := *testFacts
+			f.OS = tc.os
+			g, errs := load(t, Options{Dirs: []string{dir}, Facts: &f})
+			if errs != "" {
+				t.Fatal(errs)
+			}
+			if deps, _ := edges(g, "file.c"); deps != tc.want {
+				t.Errorf("file.c depends on %q, want %q", deps, tc.want)
+			}
+			if _, triggers := edges(g, "systemd_service.s"); triggers != tc.want {
+				t.Errorf("systemd_service.s is triggered by %q, want %q", triggers, tc.want)
+			}
+		})
+	}
+	// Checking without facts, every `when` is unknown: every instance
+	// counts, and none is an error.
+	if _, errs := load(t, Options{Dirs: []string{dir}}); errs != "" {
+		t.Fatalf("partial load: %s", errs)
+	}
+}
+
+// TestHostSELinux: configs guard SELinux resources with host.selinux,
+// which is known from facts and type-checks without them.
+func TestHostSELinux(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": `
+file "label" {
+  when    = host.selinux != "disabled"
+  path    = "/etc/tend-selinux"
+  content = host.selinux
+}
+file "always" {
+  path    = "/etc/tend-always"
+  content = ""
+}
+`})
+	for _, tc := range []struct{ selinux, want string }{
+		{"disabled", "file.always"},
+		{"enforcing", "file.label file.always"},
+		{"permissive", "file.label file.always"},
+	} {
+		t.Run(tc.selinux, func(t *testing.T) {
+			f := *testFacts
+			f.SELinux = tc.selinux
+			g, errs := load(t, Options{Dirs: []string{dir}, Facts: &f})
+			if errs != "" {
+				t.Fatal(errs)
+			}
+			var addrs []string
+			for _, r := range g.Resources {
+				addrs = append(addrs, r.Address())
+			}
+			if got := strings.Join(addrs, " "); got != tc.want {
+				t.Fatalf("resources: %s, want %s", got, tc.want)
+			}
+			if tc.selinux != "disabled" {
+				if got := spec(t, g, "file.label")["content"]; got != tc.selinux {
+					t.Fatalf("content = %v", got)
+				}
+			}
+		})
+	}
+	if _, errs := load(t, Options{Dirs: []string{dir}}); errs != "" {
+		t.Fatalf("partial load: %s", errs)
+	}
+	bad := write(t, map[string]string{"main.hcl": `
+file "a" {
+  when    = host.selinux.mode == "enforcing"
+  path    = "/etc/a"
+  content = ""
+}
+`})
+	if _, errs := load(t, Options{Dirs: []string{bad}}); !strings.Contains(errs, "primitive-typed value (string)") {
+		t.Fatalf("host.selinux is not a string: %q", errs)
+	}
+}
+
+func TestSELinuxBooleanValue(t *testing.T) {
+	boolean := func(value string) string {
+		return write(t, map[string]string{"main.hcl": `
+selinux_boolean "b" {
+  when  = host.selinux != "disabled"
+  name  = "httpd_can_network_connect"
+  value = ` + value + `
+}
+`})
+	}
+	f := *testFacts
+	f.SELinux = "enforcing"
+	for value, want := range map[string]bool{`true`: true, `false`: false, `"true"`: true, `"off" == "on"`: false} {
+		g, errs := load(t, Options{Dirs: []string{boolean(value)}, Facts: &f})
+		if errs != "" {
+			t.Fatalf("value = %s: %s", value, errs)
+		}
+		if got := spec(t, g, "selinux_boolean.b")["value"]; got != want {
+			t.Fatalf("value = %s: %v, want %v", value, got, want)
+		}
+	}
+	for value, want := range map[string]string{`"really-off"`: "value: a bool is required", `"on"`: "value: a bool is required", `1`: "value: bool required, but have number"} {
+		if _, errs := load(t, Options{Dirs: []string{boolean(value)}, Facts: &f}); !strings.Contains(errs, want) {
+			t.Fatalf("value = %s: %q", value, errs)
+		}
+	}
+	if _, errs := load(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": `
+selinux_boolean "b" {
+  name = "httpd_can_network_connect"
+}
+`})}, Facts: &f}); !strings.Contains(errs, `"value" is required`) {
+		t.Fatalf("without value: %q", errs)
 	}
 }
 

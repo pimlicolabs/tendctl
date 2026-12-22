@@ -1,0 +1,87 @@
+---
+title: Packages and distributions
+description: Install packages from any source, and share one config between distributions.
+---
+
+## One config, two families
+
+tend manages hosts of the Debian family (Debian, Ubuntu) and the RHEL family
+(Fedora, CentOS Stream, AlmaLinux, Rocky Linux). `host.os.family` says which one
+a host is, so a config can hold both variants:
+
+```hcl
+apt_package "ufw" {
+  when = host.os.family == "debian"
+  name = "ufw"
+}
+
+dnf_package "firewalld" {
+  when = host.os.family == "rhel"
+  name = "firewalld"
+}
+
+firewall_port "ssh" {
+  port       = 22
+  depends_on = [apt_package.ufw, dnf_package.firewalld]
+}
+
+firewall "host" {
+  depends_on = [firewall_port.ssh]
+}
+```
+
+`depends_on` can list both packages: the one this host skips adds nothing.
+
+## Third-party repositories
+
+Add the repository with its signing key, kept in your config so that a change to
+it gets reviewed. Then depend on it:
+
+```hcl
+apt_repository "github_cli" {
+  name  = "github-cli"
+  url   = "https://cli.github.com/packages"
+  suite = "stable"
+  key   = file("github-cli.asc")
+}
+
+apt_package "gh" {
+  name       = "gh"
+  depends_on = [apt_repository.github_cli]
+}
+```
+
+[`dnf_repository`](/docs/reference/resources/dnf_repository/) and
+[`flatpak_remote`](/docs/reference/resources/flatpak_remote/) work the same way.
+
+## Pinning versions
+
+Without `version`, any installed version is fine and upgrades are not drift. Set
+it to keep exactly that version. Quote versions: `3.10` without quotes is the
+number 3.1, so tend refuses it.
+
+## Python, Node.js, Ruby, Rust and Go
+
+The language package types install programs for every user, or for one user when
+you set `user`:
+
+```hcl
+uv_tool "ruff" {
+  name = "ruff"
+  user = host.user
+}
+
+npm_package "typescript" {
+  name    = "typescript"
+  version = "5.6.3"
+}
+```
+
+They need their tool (uv, npm and so on) on the host first. Their commands go in
+`/usr/local/bin`, or in the user's `~/.local/bin`. Don't set `purge_unmanaged` on
+those directories: each apply would delete the commands, and the next would put
+them back.
+
+A Python application's own dependencies belong in a virtual environment. See
+[`python_venv`](/docs/reference/resources/python_venv/) and
+[`pip_package`](/docs/reference/resources/pip_package/).

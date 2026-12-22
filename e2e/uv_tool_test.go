@@ -1,0 +1,871 @@
+package e2e
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+)
+
+// uvToolUv installs Astral's uv 0.14.0 as uv_tool's doc recommends: the
+// release archive, unpacked outside /opt/uv, linked into /usr/local/bin.
+const uvToolUv = `
+download "uv" {
+  url    = "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz"
+  path   = "/var/cache/uv-0.14.0.tar.gz"
+  sha256 = "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
+}
+archive "uv" {
+  path             = "/opt/uv-bin"
+  source           = download.uv.path
+  sha256           = download.uv.sha256
+  strip_components = 1
+}
+symlink "uv" {
+  path       = "/usr/local/bin/uv"
+  target     = "/opt/uv-bin/uv"
+  depends_on = [archive.uv]
+}
+`
+
+// uvToolPrepare readies h for a test that installs tools: a system Python
+// (the ubuntu, debian and fedora images have none), and on a shared host
+// the removal, once the test is done, of what uv keeps for every user and
+// leaves at a tool's removal (its caches, Pythons and tools directory).
+func uvToolPrepare(h *host) {
+	h.t.Helper()
+	if h.root("command -v python3").Run() != nil {
+		h.install("python3")
+	}
+	h.fixture("true", "rm -rf /opt/uv /root/.cache/uv")
+}
+
+// uvToolHost readies h for a test of tester's tools: uvToolPrepare, the
+// login user tester, whose removal takes what uv kept in their home, and
+// uv, applied.
+func uvToolHost(h *host) {
+	h.t.Helper()
+	uvToolPrepare(h)
+	h.user("tester")
+	h.as("tester", "true") // su, for the login shells below
+	h.apply(h.graph(uvToolUv))
+}
+
+// uvToolBy runs uv as tester, in a login shell, as a person would.
+func uvToolBy(h *host, args string) {
+	h.t.Helper()
+	h.as("tester", "/usr/local/bin/uv --no-progress "+args+" >/dev/null 2>&1")
+}
+
+// uvToolLine is the line uv tool list prints for tester's tool name, with
+// extras, with and the interpreter, and with the version specifier when
+// specifiers is set; "" when it lists none.
+func uvToolLine(h *host, name string, specifiers bool) string {
+	h.t.Helper()
+	flags := " --show-with --show-extras --show-python"
+	if specifiers {
+		flags += " --show-version-specifiers"
+	}
+	return uvToolLineIn(h.as("tester", "/usr/local/bin/uv tool list --no-cache"+flags+" 2>/dev/null"), name)
+}
+
+// uvToolLineIn is the line for the tool name in uv tool list's output.
+func uvToolLineIn(out, name string) string {
+	for line := range strings.Lines(out) {
+		if strings.HasPrefix(line, name+" ") {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
+}
+
+// uvToolEveryUserLine is uvToolLine for every user's tools, run as root.
+func uvToolEveryUserLine(h *host, name string) string {
+	h.t.Helper()
+	return uvToolLineIn(h.sh("cd /root && UV_TOOL_DIR=/opt/uv/tools UV_TOOL_BIN_DIR=/usr/local/bin /usr/local/bin/uv tool list --no-cache --show-with --show-extras --show-python 2>/dev/null"), name)
+}
+
+// uvToolPresent reports whether anything is at path, a dangling link
+// included.
+func uvToolPresent(h *host, path string) bool {
+	return h.root("test -e "+path+" || test -L "+path).Run() == nil
+}
+
+// uvToolApplyErr plans and applies g, and returns the apply's error.
+func uvToolApplyErr(h *host, g *graph.Graph) error {
+	h.t.Helper()
+	_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+	return err
+}
+
+// uvToolDiff is the diff of attr in diffs, as strings: a list's elements,
+// or a string alone.
+func uvToolDiff(diffs []engine.FieldDiff, attr string) (old, new []string, ok bool) {
+	strs := func(v any) []string {
+		switch v := v.(type) {
+		case string:
+			return []string{v}
+		case []any:
+			var out []string
+			for _, e := range v {
+				s, _ := e.(string)
+				out = append(out, s)
+			}
+			return out
+		}
+		return nil
+	}
+	for _, d := range diffs {
+		if d.Attr == attr {
+			return strs(d.Old), strs(d.New), true
+		}
+	}
+	return nil, nil, false
+}
+
+// uvToolDrift checks that p shows drift of the tool at address on attr,
+// with now as its new value, and an update.
+func uvToolDrift(t *testing.T, p *engine.Plan, address, attr string, now ...string) {
+	t.Helper()
+	if len(p.Drift) != 1 || p.Drift[0].Address != address || summary(p) != address+":update" {
+		t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+	}
+	if _, got, ok := uvToolDiff(p.Drift[0].Diff, attr); !ok || !slices.Equal(got, now) {
+		t.Fatalf("drift of %s: %+v, want %q", attr, p.Drift[0].Diff, now)
+	}
+}
+
+// uvToolPin is a version attribute, or nothing for "".
+func uvToolPin(version string) string {
+	if version == "" {
+		return ""
+	}
+	return `version = "` + version + `"`
+}
+
+func TestUvToolLifecycle(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		const local = "/home/tester/.local"
+		const env = local + "/share/uv/tools/pycowsay"
+		cfg := func(version string) *graph.Graph {
+			return h.graph(uvToolUv + `
+uv_tool "cowsay" {
+  user       = "tester"
+  name       = "pycowsay"
+  ` + uvToolPin(version) + `
+  with       = ["six==1.16.0"]
+  depends_on = [symlink.uv]
+}`)
+		}
+		if got := summary(h.apply(cfg("0.0.0.1"))); got != "uv_tool.cowsay:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("su -l tester -c 'command -v pycowsay; pycowsay hi'"); !strings.HasPrefix(got, local+"/bin/pycowsay\n") || !strings.Contains(got, "< hi >") {
+			t.Fatalf("pycowsay in tester's login shell: %q", got)
+		}
+		if got := h.sh("stat -c %U " + local + " " + local + "/bin " + local + "/bin/pycowsay " + env + " " + env + "/bin/pycowsay /home/tester/.cache/uv | sort -u"); got != "tester\n" {
+			t.Fatalf("owners: %q", got)
+		}
+		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.1 [with: six==1.16.0] [CPython ") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+		if uvToolPresent(h, "/opt/uv/tools/pycowsay") || uvToolPresent(h, "/usr/local/bin/pycowsay") {
+			t.Fatal("installed for every user")
+		}
+
+		// Another version: an update.
+		p := h.apply(cfg("0.0.0.2"))
+		if got := summary(p); got != "uv_tool.cowsay:update" || p.Changes[0].Diff[0].Attr != "version" {
+			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
+		}
+		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [with: six==1.16.0] [CPython ") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+
+		// A version installed by hand is drift, and the apply puts it back.
+		uvToolBy(h, "tool install pycowsay==0.0.0.1 --with six==1.16.0")
+		uvToolDrift(t, h.plan(cfg("0.0.0.2")), "uv_tool.cowsay", "version", "0.0.0.1")
+		h.apply(cfg("0.0.0.2"))
+		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [with: six==1.16.0] ") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+
+		// So is a with list changed by hand.
+		uvToolBy(h, "tool install pycowsay==0.0.0.2")
+		uvToolDrift(t, h.plan(cfg("0.0.0.2")), "uv_tool.cowsay", "with")
+		h.apply(cfg("0.0.0.2"))
+		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [with: six==1.16.0] ") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+
+		// A command removed by hand is a problem, and the apply links it
+		// again, as tester.
+		h.sh("rm " + local + "/bin/pycowsay")
+		uvToolDrift(t, h.plan(cfg("0.0.0.2")), "uv_tool.cowsay", "problems", local+"/bin/pycowsay is missing")
+		h.apply(cfg("0.0.0.2"))
+		if got := h.sh("readlink " + local + "/bin/pycowsay; stat -c %U " + local + "/bin/pycowsay"); got != env+"/bin/pycowsay\ntester\n" {
+			t.Fatalf("link: %q", got)
+		}
+
+		// So is a command that is not the tool's.
+		h.sh("ln -sfn /bin/true " + local + "/bin/pycowsay")
+		uvToolDrift(t, h.plan(cfg("0.0.0.2")), "uv_tool.cowsay", "problems", local+"/bin/pycowsay is not pycowsay's command")
+		h.apply(cfg("0.0.0.2"))
+		if got := h.sh("readlink " + local + "/bin/pycowsay"); got != env+"/bin/pycowsay\n" {
+			t.Fatalf("link: %q", got)
+		}
+
+		// Unpinned: no update, and another version is no drift.
+		if got := summary(h.apply(cfg(""))); got != "" {
+			t.Fatalf("unpinning: %s", got)
+		}
+		uvToolBy(h, "tool install pycowsay==0.0.0.1 --with six==1.16.0")
+		if p := h.plan(cfg("")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("unpinned: %+v", p)
+		}
+		// A repair keeps the version installed, which uv would upgrade,
+		// and uv's record of the tool as it is: pinned by hand here, then
+		// unpinned by hand.
+		h.sh("rm " + local + "/bin/pycowsay")
+		h.apply(cfg(""))
+		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.1 [required: ==0.0.0.1] [with: six==1.16.0] [CPython ") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+		uvToolBy(h, "tool install pycowsay --with six==1.16.0")
+		h.sh("rm " + local + "/bin/pycowsay")
+		h.apply(cfg(""))
+		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.1 [with: six==1.16.0] [CPython ") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+
+		// Removing it uninstalls it; ~/.local/bin stays.
+		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if uvToolPresent(h, env) || uvToolPresent(h, local+"/bin/pycowsay") || !h.exists(local+"/bin") {
+			t.Fatal(h.sh("ls -lR " + local))
+		}
+	})
+}
+
+func TestUvToolEveryUser(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		const env = "/opt/uv/tools/pycowsay"
+		// Python 3.11 is on none of the hosts: uv downloads it into
+		// /opt/uv/python.
+		cfg := h.graph(uvToolUv + `
+uv_tool "cowsay" {
+  name       = "pycowsay"
+  version    = "0.0.0.2"
+  python     = "3.11"
+  depends_on = [symlink.uv]
+}`)
+		if got := summary(h.apply(cfg)); got != "uv_tool.cowsay:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("readlink /usr/local/bin/pycowsay; readlink -f " + env + "/bin/python; stat -c %U " + env + " /usr/local/bin/pycowsay | sort -u"); !strings.HasPrefix(got, env+"/bin/pycowsay\n/opt/uv/python/cpython-3.11.") || !strings.HasSuffix(got, "\nroot\n") {
+			t.Fatalf("every user's tool: %q", got)
+		}
+		if got := uvToolEveryUserLine(h, "pycowsay"); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [CPython 3.11.") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+		// Every user runs it, on the Python uv downloaded.
+		if got := h.as("tester", "pycowsay hi; "+env+"/bin/python -c 'import sys; print(sys.version_info[:2])'"); !strings.Contains(got, "< hi >") || !strings.HasSuffix(got, "(3, 11)\n") {
+			t.Fatalf("tester runs pycowsay: %q", got)
+		}
+		// Nothing went to root's own directories.
+		for _, p := range []string{"/root/.local/share/uv", "/root/.local/bin/pycowsay", "/usr/local/bin/python3.11"} {
+			if uvToolPresent(h, p) {
+				t.Fatalf("%s is there", p)
+			}
+		}
+		// Under SELinux, what uv made in /opt/uv takes the labels of new
+		// files there (usr_t, or locale_t by the policy's name rules; a
+		// relabel would give bin/ bin_t and lib/ lib_t), and none keeps the
+		// label of uv's cache in /root or of a temporary directory; the
+		// command's link takes /usr/local/bin's.
+		if h.selinux() {
+			if got := h.sh("find /opt/uv -printf '%Z\\n' | cut -d: -f3 | sort -u | grep -e home -e tmp; stat -c %C /usr/local/bin/pycowsay | cut -d: -f3"); got != "bin_t\n" {
+				t.Fatalf("labels: %q", got)
+			}
+		}
+
+		// A command removed by hand is a problem; the apply links it again.
+		h.sh("rm /usr/local/bin/pycowsay")
+		uvToolDrift(t, h.plan(cfg), "uv_tool.cowsay", "problems", "/usr/local/bin/pycowsay is missing")
+		h.apply(cfg)
+		if got := h.sh("readlink /usr/local/bin/pycowsay"); got != env+"/bin/pycowsay\n" {
+			t.Fatalf("link: %q", got)
+		}
+
+		// Removing it uninstalls it; uv's Pythons stay.
+		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if uvToolPresent(h, env) || uvToolPresent(h, "/usr/local/bin/pycowsay") || !h.exists("/opt/uv/python") {
+			t.Fatal(h.sh("ls -l /opt/uv/* /usr/local/bin"))
+		}
+	})
+}
+
+// TestUvToolEveryUserUmask: under a hardened host's umask, which sudo
+// passes on (027 here, from sudoers), every user's tool and the Python uv
+// downloads for it are still every user's: the agent runs uv with umask 022.
+// Droplets only: the agent runs through sudo there.
+func TestUvToolEveryUserUmask(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		login := strings.TrimSpace(h.sh("echo $SUDO_USER"))
+		h.fixture("printf 'Defaults:"+login+" umask=0027\\n' > /etc/sudoers.d/tend-umask && chmod 440 /etc/sudoers.d/tend-umask", "rm -f /etc/sudoers.d/tend-umask")
+		if got := h.sh("umask"); got != "0027\n" {
+			t.Fatalf("umask under sudo: %q", got)
+		}
+		const env = "/opt/uv/tools/pycowsay"
+		paths := "/opt/uv /opt/uv/tools " + env + " " + env + "/bin/pycowsay"
+		// uv downloads Python 3.11 into /opt/uv/python, unless the host
+		// has its own, which another test on a droplet may have installed.
+		if h.root("command -v python3.11").Run() != nil {
+			paths += " /opt/uv/python"
+		}
+		h.apply(h.graph(uvToolUv + `
+uv_tool "cowsay" {
+  name       = "pycowsay"
+  version    = "0.0.0.2"
+  python     = "3.11"
+  depends_on = [symlink.uv]
+}`))
+		if got := h.sh("stat -c '%a %U' " + paths + " | sort -u"); got != "755 root\n" {
+			t.Fatalf("modes: %q", got)
+		}
+		// Nothing under /opt/uv is kept from other users.
+		if got := h.sh("find /opt/uv ! -type l \\( ! -perm -o+r -o -type d ! -perm -o+x \\) | head -3"); got != "" {
+			t.Fatalf("not every user's: %q", got)
+		}
+		if got := h.as("tester", "/usr/local/bin/pycowsay hi"); !strings.Contains(got, "< hi >") {
+			t.Fatalf("tester runs pycowsay: %q", got)
+		}
+		h.apply(h.graph(uvToolUv))
+	})
+}
+
+// TestUvToolRemovalKeepsForeignCommand: a command a person put in place of
+// the tool's link stays when the tool is removed, as uv would not: what tend
+// did not install is not tend's to remove.
+func TestUvToolRemovalKeepsForeignCommand(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		const local = "/home/tester/.local"
+		h.apply(h.graph(uvToolUv + `
+uv_tool "cowsay" {
+  user       = "tester"
+  name       = "pycowsay"
+  depends_on = [symlink.uv]
+}`))
+		h.as("tester", `rm ~/.local/bin/pycowsay && printf '#!/bin/sh\necho mine\n' > ~/.local/bin/pycowsay && chmod 755 ~/.local/bin/pycowsay`)
+		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.as("tester", "~/.local/bin/pycowsay; ls -A ~/.local/bin"); got != "mine\npycowsay\n" {
+			t.Fatalf("tester's own pycowsay: %q", got)
+		}
+		if uvToolPresent(h, local+"/share/uv/tools/pycowsay") || uvToolLine(h, "pycowsay", false) != "" {
+			t.Fatal("the tool is left")
+		}
+	})
+}
+
+func TestUvToolAdoptedIsRestored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		// tester's own tool: removing tester takes it.
+		h.fixture("su -l -s /bin/sh tester -c '/usr/local/bin/uv tool install pycowsay==0.0.0.1 --with six==1.16.0' >/dev/null 2>&1", "")
+		cfg := func(version string) *graph.Graph {
+			return h.graph(uvToolUv + `
+uv_tool "cowsay" {
+  user       = "tester"
+  name       = "pycowsay"
+  ` + uvToolPin(version) + `
+  with       = ["six==1.16.0"]
+  depends_on = [symlink.uv]
+}`)
+		}
+		if got := summary(h.apply(cfg("0.0.0.2"))); got != "uv_tool.cowsay:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [with: six==1.16.0] ") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+		// Removing it puts back the version it had.
+		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.1 [required: ==0.0.0.1] [with: six==1.16.0] ") {
+			t.Fatalf("not restored: %q", got)
+		}
+		if got := h.sh("su -l tester -c 'pycowsay hi'"); !strings.Contains(got, "< hi >") {
+			t.Fatalf("pycowsay: %q", got)
+		}
+
+		// An unpinned config the tool matches: adopted as it is. An upgrade
+		// by hand is no drift, and its removal keeps it.
+		const receipt = "/home/tester/.local/share/uv/tools/pycowsay/uv-receipt.toml"
+		before := h.sh("stat -c '%i %Y' " + receipt + "; cat " + receipt)
+		if got := summary(h.apply(cfg(""))); got != "uv_tool.cowsay:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if after := h.sh("stat -c '%i %Y' " + receipt + "; cat " + receipt); after != before {
+			t.Fatalf("adopting changed the tool: %q, was %q", after, before)
+		}
+		uvToolBy(h, "tool install pycowsay==0.0.0.2 --with six==1.16.0")
+		if p := h.plan(cfg("")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("upgraded by hand: %+v", p)
+		}
+		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [with: six==1.16.0] ") {
+			t.Fatalf("the upgrade was undone: %q", got)
+		}
+	})
+}
+
+// TestUvToolAdoptKeepsPin: what uv's receipt asks for of a tool a person
+// pinned stays through tend's installs where the spec does not set the
+// version, and comes back as it was where it does.
+func TestUvToolAdoptKeepsPin(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		// tester's own tool: removing tester takes it.
+		h.fixture("su -l -s /bin/sh tester -c '/usr/local/bin/uv tool install pycowsay==0.0.0.1 --with six==1.16.0' >/dev/null 2>&1", "")
+		before := uvToolLine(h, "pycowsay", true)
+		if !strings.HasPrefix(before, "pycowsay v0.0.0.1 [required: ==0.0.0.1] [with: six==1.16.0] [CPython ") {
+			t.Fatalf("fixture: %q", before)
+		}
+		// An unpinned config without with: adopting it drops with and keeps
+		// the person's pin.
+		cfg := func(version string) *graph.Graph {
+			return h.graph(uvToolUv + `
+uv_tool "cowsay" {
+  user       = "tester"
+  name       = "pycowsay"
+  ` + uvToolPin(version) + `
+  depends_on = [symlink.uv]
+}`)
+		}
+		if got := summary(h.apply(cfg(""))); got != "uv_tool.cowsay:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.1 [required: ==0.0.0.1] [CPython ") {
+			t.Fatalf("adopted: %q", got)
+		}
+		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvToolLine(h, "pycowsay", true); got != before {
+			t.Fatalf("not restored as it was: %q, was %q", got, before)
+		}
+		uvToolBy(h, "tool upgrade pycowsay")
+		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.1 ") {
+			t.Fatalf("uv tool upgrade after the removal upgraded the tool the person had pinned: %q", got)
+		}
+
+		// The person unpins it. A config that sets the version pins it;
+		// removing it puts back the version it had, unpinned again.
+		uvToolBy(h, "tool install pycowsay --with six==1.16.0")
+		before = uvToolLine(h, "pycowsay", true)
+		if !strings.HasPrefix(before, "pycowsay v0.0.0.1 [with: six==1.16.0] [CPython ") {
+			t.Fatalf("unpinned by hand: %q", before)
+		}
+		h.apply(cfg("0.0.0.2"))
+		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [required: ==0.0.0.2] [CPython ") {
+			t.Fatalf("adopted with version 0.0.0.2: %q", got)
+		}
+		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvToolLine(h, "pycowsay", true); got != before {
+			t.Fatalf("not restored as it was: %q, was %q", got, before)
+		}
+	})
+}
+
+// TestUvToolAdoptKeepsPythonRequest: the Python a person asked for with
+// --python, which uv's receipt records, stays through tend's installs on
+// a spec without python, adoption and removal alike.
+func TestUvToolAdoptKeepsPythonRequest(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		h.fixture("su -l -s /bin/sh tester -c '/usr/local/bin/uv python install 3.12 && /usr/local/bin/uv tool install --python 3.12 pycowsay --with six==1.16.0' >/dev/null 2>&1", "")
+		const receipt = "/home/tester/.local/share/uv/tools/pycowsay/uv-receipt.toml"
+		request := func() string { return h.sh("grep -e '^python' " + receipt + " || true") }
+		if got := request(); got != "python = \"3.12\"\n" {
+			t.Fatalf("fixture receipt: %s", h.sh("cat "+receipt))
+		}
+		before := uvToolLine(h, "pycowsay", true)
+		if !strings.HasPrefix(before, "pycowsay v0.0.0.2 [with: six==1.16.0] [CPython 3.12.") {
+			t.Fatalf("fixture: %q", before)
+		}
+		if got := summary(h.apply(h.graph(uvToolUv + `
+uv_tool "cowsay" {
+  user       = "tester"
+  name       = "pycowsay"
+  depends_on = [symlink.uv]
+}`))); got != "uv_tool.cowsay:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [CPython 3.12.") || request() != "python = \"3.12\"\n" {
+			t.Fatalf("adopted: %q; receipt:\n%s", got, h.sh("cat "+receipt))
+		}
+		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvToolLine(h, "pycowsay", true); got != before || request() != "python = \"3.12\"\n" {
+			t.Fatalf("not restored as it was: %q, was %q; receipt:\n%s", got, before, h.sh("cat "+receipt))
+		}
+	})
+}
+
+// TestUvToolVersionPadded: a version == holds equal to the one uv installs
+// and lists ("0.0.0.2.0" for 0.0.0.2) is that version: the apply
+// converges, and a change by hand is drift as for any version.
+func TestUvToolVersionPadded(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		cfg := h.graph(uvToolUv + `
+uv_tool "cowsay" {
+  user       = "tester"
+  name       = "pycowsay"
+  version    = "0.0.0.2.0"
+  depends_on = [symlink.uv]
+}`)
+		if got := summary(h.apply(cfg)); got != "uv_tool.cowsay:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [required: ==0.0.0.2.0] [CPython ") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+		uvToolBy(h, "tool install pycowsay==0.0.0.1")
+		uvToolDrift(t, h.plan(cfg), "uv_tool.cowsay", "version", "0.0.0.1")
+		h.apply(cfg)
+		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [CPython ") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.cowsay:delete" {
+			t.Fatalf("got %s", got)
+		}
+	})
+}
+
+func TestUvToolExtras(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		if h.root("python3 -c 'import sys; sys.exit(sys.version_info < (3, 7))'").Run() != nil {
+			t.Skip("tqdm 4.67.1 needs Python 3.7 or later")
+		}
+		cfg := h.graph(uvToolUv + `
+uv_tool "tqdm" {
+  user       = "tester"
+  name       = "tqdm"
+  version    = "4.67.1"
+  extras     = ["Telegram"]
+  depends_on = [symlink.uv]
+}`)
+		if got := summary(h.apply(cfg)); got != "uv_tool.tqdm:create" {
+			t.Fatalf("got %s", got)
+		}
+		check := func() {
+			t.Helper()
+			if got := uvToolLine(h, "tqdm", false); !strings.HasPrefix(got, "tqdm v4.67.1 [extras: telegram] [CPython ") {
+				t.Fatalf("uv tool list: %q", got)
+			}
+			// The extra's dependency is in the environment.
+			h.as("tester", "~/.local/share/uv/tools/tqdm/bin/python -c 'import requests'")
+		}
+		check()
+
+		// Reinstalled by hand without it: drift, and the apply puts it back.
+		uvToolBy(h, "tool install tqdm==4.67.1")
+		uvToolDrift(t, h.plan(cfg), "uv_tool.tqdm", "extras")
+		h.apply(cfg)
+		check()
+
+		if got := summary(h.apply(h.graph(uvToolUv))); got != "uv_tool.tqdm:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if uvToolPresent(h, "/home/tester/.local/share/uv/tools/tqdm") || uvToolPresent(h, "/home/tester/.local/bin/tqdm") {
+			t.Fatal("tqdm is left")
+		}
+	})
+}
+
+func TestUvToolPython(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		// tester's Pythons: removing tester takes them.
+		h.fixture("su -l -s /bin/sh tester -c '/usr/local/bin/uv python install 3.12 3.13' >/dev/null 2>&1", "")
+		const env = "/home/tester/.local/share/uv/tools/pycowsay"
+		cfg := func(python string) *graph.Graph {
+			return h.graph(uvToolUv + `
+uv_tool "cowsay" {
+  user       = "tester"
+  name       = "pycowsay"
+  python     = "` + python + `"
+  depends_on = [symlink.uv]
+}`)
+		}
+		if got := summary(h.apply(cfg("3.12"))); got != "uv_tool.cowsay:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [CPython 3.12.") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+
+		// Another Python: an update, which makes the environment anew.
+		p := h.apply(cfg("3.13"))
+		if got := summary(p); got != "uv_tool.cowsay:update" || p.Changes[0].Diff[0].Attr != "python" {
+			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
+		}
+		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [CPython 3.13.") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+
+		// Its Python removed: uv lists it nowhere, the plan shows why, and
+		// the apply makes the environment again, as tester.
+		uvToolBy(h, "python uninstall 3.13")
+		uvToolDrift(t, h.plan(cfg("3.13")), "uv_tool.cowsay", "problems", "its Python is gone: bin/python is a broken link")
+		h.apply(cfg("3.13"))
+		if got := uvToolLine(h, "pycowsay", false); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [CPython 3.13.") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+		if got := h.sh("find " + env + " ! -user tester | head -3"); got != "" {
+			t.Fatalf("not tester's: %q", got)
+		}
+	})
+}
+
+func TestUvToolSource(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolHost(h)
+		const wheel = "/var/tmp/pycowsay-0.0.0.2-py3-none-any.whl"
+		const env = "/home/tester/.local/share/uv/tools/pycowsay"
+		const files = uvToolUv + `
+download "wheel" {
+  url    = "https://files.pythonhosted.org/packages/eb/bd/17f894b13037499e615048a6daeb9cae28142ee85ce6eb8d24d10504860b/pycowsay-0.0.0.2-py3-none-any.whl"
+  path   = "` + wheel + `"
+  sha256 = "5c03d8a9c7666ec102aaed4bbd6c7d35228489ce236f95f6e5d079529c6a5050"
+}
+`
+		cfg := func(version, marker string) *graph.Graph {
+			return h.graph(files + `
+file "marker" {
+  path    = "/var/tmp/tend-uv-marker"
+  content = "` + marker + `"
+}
+uv_tool "cowsay" {
+  user       = "tester"
+  name       = "pycowsay"
+  version    = "` + version + `"
+  source     = download.wheel.path
+  triggers   = [file.marker]
+  depends_on = [symlink.uv]
+}`)
+		}
+		if got := summary(h.apply(cfg("0.0.0.2", "1"))); !strings.Contains(got, "uv_tool.cowsay:create") {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvToolLine(h, "pycowsay", true); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [required: file://"+wheel+"] ") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+
+		// A change in triggers installs the source again: an edit to the
+		// environment is gone. Without the cache, uv's hard links do not
+		// carry the edit back.
+		main := strings.TrimSpace(h.sh("ls " + env + "/lib/python3*/site-packages/pycowsay/main.py"))
+		uvToolBy(h, "cache clean")
+		h.sh("echo '# tend-edited' >> " + main)
+		if got := summary(h.apply(cfg("0.0.0.2", "2"))); got != "file.marker:update uv_tool.cowsay:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		if h.root("grep -q tend-edited "+main).Run() == nil {
+			t.Fatal("not reinstalled: the edit is still there")
+		}
+
+		// A source that holds another version than version: the apply
+		// fails, naming both, and leaves no tool.
+		if got := summary(h.apply(h.graph(files))); got != "uv_tool.cowsay:delete file.marker:delete" && got != "file.marker:delete uv_tool.cowsay:delete" {
+			t.Fatalf("got %s", got)
+		}
+		err := uvToolApplyErr(h, cfg("0.0.0.1", "2"))
+		if err == nil || !strings.Contains(err.Error(), wheel+" installs pycowsay 0.0.0.2, not 0.0.0.1") {
+			t.Fatalf("err = %v", err)
+		}
+		if uvToolPresent(h, env) || uvToolPresent(h, "/home/tester/.local/bin/pycowsay") {
+			t.Fatal("a failed create left the tool")
+		}
+	})
+}
+
+func TestUvToolErrors(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolPrepare(h)
+		cowsay := `
+uv_tool "cowsay" {
+  name = "pycowsay"
+}`
+		// Without uv the tool reads absent, and the apply says what to do.
+		g := h.graph(cowsay)
+		if got := summary(h.plan(g)); got != "uv_tool.cowsay:create" {
+			t.Fatalf("got %s", got)
+		}
+		if err := uvToolApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "uv is not installed: install it first, with an apt_package or dnf_package in depends_on") {
+			t.Fatalf("err = %v", err)
+		}
+		// A uv too old fails the plan.
+		h.fixture(`printf '#!/bin/sh\necho "uv 0.8.0"\n' > /usr/local/bin/uv && chmod 755 /usr/local/bin/uv`, "rm -f /usr/local/bin/uv")
+		if _, err := h.target.Plan(context.Background(), h.graph(cowsay)); err == nil || !strings.Contains(err.Error(), "uv 0.8.0 is too old: uv_tool needs 0.9.2 or later") {
+			t.Fatalf("err = %v", err)
+		}
+		h.sh("rm /usr/local/bin/uv")
+
+		h.user("tester")
+		h.as("tester", "true")
+		h.apply(h.graph(uvToolUv))
+		tool := func(user, name string) *graph.Graph {
+			return h.graph(uvToolUv + `
+uv_tool "t" {
+  user       = "` + user + `"
+  name       = "` + name + `"
+  depends_on = [symlink.uv]
+}`)
+		}
+		// A package without executables: uv's error, and no environment.
+		if err := uvToolApplyErr(h, tool("tester", "six")); err == nil || !strings.Contains(err.Error(), "No executables are provided by package `six`") {
+			t.Fatalf("err = %v", err)
+		}
+		if uvToolPresent(h, "/home/tester/.local/share/uv/tools/six") {
+			t.Fatal("six's environment is left")
+		}
+
+		// A command of that name that is not uv's stays, and the apply
+		// fails.
+		h.fixture(`su -l -s /bin/sh tester -c 'mkdir -p ~/.local/bin && printf "#!/bin/sh\necho mine\n" > ~/.local/bin/pycowsay && chmod 755 ~/.local/bin/pycowsay'`, "")
+		if err := uvToolApplyErr(h, tool("tester", "pycowsay")); err == nil || !strings.Contains(err.Error(), "Executable already exists: pycowsay") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := h.sh("cat /home/tester/.local/bin/pycowsay"); got != "#!/bin/sh\necho mine\n" || uvToolPresent(h, "/home/tester/.local/share/uv/tools/pycowsay") {
+			t.Fatalf("the command: %q", got)
+		}
+
+		// A user without a home, and no user.
+		h.fixture("useradd -r -M -d /home/tend-svc tend-svc", "userdel tend-svc")
+		if err := uvToolApplyErr(h, tool("tend-svc", "pycowsay")); err == nil || !strings.Contains(err.Error(), "home directory /home/tend-svc of tend-svc does not exist: create it first, with a directory resource in depends_on") {
+			t.Fatalf("err = %v", err)
+		}
+		if err := uvToolApplyErr(h, tool("tend-nobody", "pycowsay")); err == nil || !strings.Contains(err.Error(), "user tend-nobody does not exist") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+// TestUvToolInOneApply: uv, the user, their home and the tool in one
+// apply, and removed in one, the tool before uv.
+func TestUvToolInOneApply(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvToolPrepare(h)
+		g := h.graph(uvToolUv + `
+user "dev" {
+  name  = "tend-dev"
+  home  = "/home/tend-dev"
+  shell = "/bin/bash"
+}
+directory "home" {
+  path  = "/home/tend-dev"
+  owner = user.dev.name
+  group = user.dev.name
+  mode  = "0700"
+}
+uv_tool "cowsay" {
+  user       = user.dev.name
+  name       = "pycowsay"
+  depends_on = [symlink.uv, directory.home]
+}`)
+		p := h.apply(g)
+		for _, c := range p.Changes {
+			if c.Action != engine.Create || c.Adopt {
+				t.Fatalf("got %s", summary(p))
+			}
+		}
+		if !strings.Contains(summary(p), "uv_tool.cowsay:create") {
+			t.Fatalf("got %s", summary(p))
+		}
+		if got := h.as("tend-dev", "~/.local/bin/pycowsay hi"); !strings.Contains(got, "< hi >") {
+			t.Fatalf("pycowsay: %q", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists("/home/tend-dev") || h.exists("/usr/local/bin/uv") || h.root("getent passwd tend-dev").Run() == nil {
+			t.Fatal("left behind")
+		}
+	})
+}
+
+// TestUvToolPackagedUv: the distribution's uv, whose /etc/uv/uv.toml
+// prefers the system Python and downloads none, as uv_tool's doc says.
+func TestUvToolPackagedUv(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		if h.os.ID != "fedora" && (strings.HasPrefix(h.os.VersionID, "8") || strings.HasPrefix(h.os.VersionID, "9")) {
+			t.Skip("EL8 and EL9 have no uv package")
+		}
+		uvToolPrepare(h)
+		h.user("tester")
+		h.as("tester", "true")
+		if h.os.ID != "fedora" {
+			h.fixture("rpm -q epel-release >/dev/null || { dnf install -y -q epel-release >/dev/null && touch /var/tmp/tend-uv-epel; }",
+				"if [ -e /var/tmp/tend-uv-epel ]; then dnf remove -y -q epel-release >/dev/null; rm -f /var/tmp/tend-uv-epel; fi")
+		}
+		h.fixture("rpm -q uv >/dev/null || { dnf install -y -q uv >/dev/null && touch /var/tmp/tend-uv-rpm; }",
+			"if [ -e /var/tmp/tend-uv-rpm ]; then dnf remove -y -q uv >/dev/null; rm -f /var/tmp/tend-uv-rpm; fi")
+		if !h.exists("/etc/uv/uv.toml") {
+			t.Fatal("the uv package has no /etc/uv/uv.toml")
+		}
+		system := strings.TrimSpace(h.sh(`python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])'`))
+		cfg := func(python string) *graph.Graph {
+			attr := ""
+			if python != "" {
+				attr = `python = "` + python + `"`
+			}
+			return h.graph(`
+uv_tool "cowsay" {
+  user = "tester"
+  name = "pycowsay"
+  ` + attr + `
+}`)
+		}
+		if got := summary(h.apply(cfg(""))); got != "uv_tool.cowsay:create" {
+			t.Fatalf("got %s", got)
+		}
+		line := func() string {
+			return uvToolLineIn(h.as("tester", "uv tool list --no-cache --show-python 2>/dev/null"), "pycowsay")
+		}
+		if got := line(); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [CPython "+system+".") {
+			t.Fatalf("uv tool list: %q, system Python %s", got, system)
+		}
+
+		// A Python the host does not have: uv downloads none, the apply
+		// fails, and the tool stays as it was.
+		err := uvToolApplyErr(h, cfg("3.11"))
+		if err == nil || !strings.Contains(err.Error(), "No interpreter found for Python 3.11") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := summary(h.plan(cfg("3.11"))); got != "uv_tool.cowsay:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := line(); !strings.HasPrefix(got, "pycowsay v0.0.0.2 [CPython "+system+".") {
+			t.Fatalf("uv tool list: %q", got)
+		}
+	})
+}

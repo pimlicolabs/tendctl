@@ -1,0 +1,296 @@
+package resources
+
+import (
+	"fmt"
+	"io/fs"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+)
+
+// What the Python types share: package names, versions, extras and sources
+// as pip, pipx and uv take them, a virtual environment's pyvenv.cfg, and
+// the version of an interpreter.
+
+var (
+	pyName      = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$`)
+	pyNameRun   = regexp.MustCompile(`[-_.]+`)
+	pyVersion   = regexp.MustCompile(`^([1-9][0-9]*!)?(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))*((a|b|rc)(0|[1-9][0-9]*))?(\.post(0|[1-9][0-9]*))?(\.dev(0|[1-9][0-9]*))?(\+([a-z0-9]*[a-z][a-z0-9]*|0|[1-9][0-9]*)(\.([a-z0-9]*[a-z][a-z0-9]*|0|[1-9][0-9]*))*)?$`)
+	leadingZero = regexp.MustCompile(`(^|[^0-9])0+([0-9])`)
+	sourceURL   = regexp.MustCompile(`^[a-z][a-z0-9+.-]*://\S+$`)
+)
+
+// pep503 is name's normalized form: lowercased, each run of "-", "_"
+// and "." made one "-".
+func pep503(name string) string {
+	return pyNameRun.ReplaceAllString(strings.ToLower(name), "-")
+}
+
+// checkPyName checks a distribution name (PEP 508). Its error names attr;
+// callers add their hint.
+func checkPyName(attr, name string) error {
+	if !pyName.MatchString(name) {
+		return fmt.Errorf("%s %q must be a Python package name, such as \"requests\"", attr, name)
+	}
+	return nil
+}
+
+// checkPyVersion checks that v is one version in PEP 440's normal form, as
+// pip list shows it: a local label's numeric parts too have no leading
+// zeros. When only leading zeros keep it from that form, the error gives
+// the version without them.
+func checkPyVersion(v string) error {
+	if pyVersion.MatchString(v) {
+		return nil
+	}
+	err := fmt.Errorf("version %q must be one exact version in PEP 440's normal form, as pip list shows it, such as \"2.32.3\", \"1.0rc1\" or \"2024.1.15\"", v)
+	// Each number without its leading zeros: 2024.01.15 is 2024.1.15.
+	if fixed := leadingZero.ReplaceAllString(v, "$1$2"); fixed != v && pyVersion.MatchString(fixed) {
+		return fmt.Errorf("%w: write it as %q", err, fixed)
+	}
+	return err
+}
+
+// pyVersionCut cuts a version in normal form into what == compares: the
+// epoch ("1!"), the release, the pre-, post- and dev-release suffix, and
+// the local label.
+var pyVersionCut = regexp.MustCompile(`^([0-9]+!)?([0-9]+(?:\.[0-9]+)*)([^+]*)(?:\+(.*))?$`)
+
+// pyVersionMatches reports whether have, a version as pip or uv lists it,
+// is want, one in normal form, as PEP 440's == and the installers decide
+// it: the release compared as if padded with zeros, so "0.14" is 0.14.0,
+// and have's local label ignored when want has none, so "2.1.0" is
+// 2.1.0+cpu. An installer asked for name==want keeps such a have.
+func pyVersionMatches(want, have string) bool {
+	if want == have {
+		return true
+	}
+	if !pyVersion.MatchString(want) || !pyVersion.MatchString(have) {
+		return false
+	}
+	w, h := pyVersionCut.FindStringSubmatch(want), pyVersionCut.FindStringSubmatch(have)
+	if w[4] == "" {
+		h[4] = ""
+	}
+	release := func(r string) string {
+		for strings.HasSuffix(r, ".0") {
+			r = strings.TrimSuffix(r, ".0")
+		}
+		return r
+	}
+	return w[1] == h[1] && release(w[2]) == release(h[2]) && w[3] == h[3] && w[4] == h[4]
+}
+
+// checkExtras checks extras as names and returns them normalized
+// (PEP 685), sorted, without duplicates; nil when there are none.
+func checkExtras(extras []string) ([]string, error) {
+	var out []string
+	for _, e := range extras {
+		if err := checkPyName("extras", e); err != nil {
+			return nil, err
+		}
+		out = append(out, pep503(e))
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+// checkSource accepts an absolute, clean path or a URL without
+// credentials: plans, state and logs show a source.
+func checkSource(s string) error {
+	if strings.HasPrefix(s, "/") {
+		if err := checkPath(s); err != nil {
+			return fmt.Errorf("source: %w", err)
+		}
+		return nil
+	}
+	u, err := url.Parse(s)
+	if !sourceURL.MatchString(s) || err != nil {
+		return fmt.Errorf("source %q must be an absolute path or a URL; write git@host:org/repo as git+ssh://git@host/org/repo", s)
+	}
+	if hasCredentials(u) {
+		return fmt.Errorf("source %q holds credentials, which plans, state and logs would show: put them in the tool's configuration (pip.conf, uv.toml, ~/.netrc) with a sensitive file", s)
+	}
+	return nil
+}
+
+// hasCredentials reports whether u holds a secret: a password, or any user
+// name in an http or https URL (https://<token>@host), where it can only
+// be a token. ssh's user, as in ssh://git@host, is none.
+func hasCredentials(u *url.URL) bool {
+	if u.User == nil {
+		return false
+	}
+	if _, ok := u.User.Password(); ok {
+		return true
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return u.User.Username() != "" && (strings.HasSuffix(scheme, "http") || strings.HasSuffix(scheme, "https"))
+}
+
+// pyRequirement is the PEP 508 requirement pip and uv install: name, its
+// extras, then " @ <url>" for a source (a path as a file: URL), else
+// "==<version>" when version is set. With a source the version is not part
+// of it ("name==v @ url" is not PEP 508): callers check it after
+// installing.
+func pyRequirement(name string, extras []string, version, source string) string {
+	req := name
+	if len(extras) > 0 {
+		req += "[" + strings.Join(extras, ",") + "]"
+	}
+	switch {
+	case strings.HasPrefix(source, "/"):
+		req += " @ " + (&url.URL{Scheme: "file", Path: source}).String()
+	case source != "":
+		req += " @ " + source
+	case version != "":
+		req += "==" + version
+	}
+	return req
+}
+
+// pyvenv is what a virtual environment's pyvenv.cfg says.
+type pyvenv struct {
+	Home       string // the home key, as written
+	Version    string // major.minor
+	SystemSite bool   // include-system-site-packages
+	// Executable is the executable key, as written: the real path of the
+	// interpreter's file, which venv records from 3.11 on. "" when absent.
+	Executable string
+}
+
+// parsePyvenvCfg reads a pyvenv.cfg as site.py does: lines with "=", the
+// key trimmed and lowercased, the value trimmed, the last line of a key
+// winning. version, else virtualenv's and uv's version_info, is cut to
+// major.minor. include-system-site-packages is true when absent or "true"
+// in any case; executable is kept as written. A missing file gives an
+// error for which errors.Is(err, fs.ErrNotExist) holds; a dangling link or
+// a file that is not regular is another error.
+func parsePyvenvCfg(path string) (pyvenv, error) {
+	content, exists, err := readText(path)
+	if err != nil {
+		return pyvenv{}, err
+	}
+	if !exists {
+		return pyvenv{}, &fs.PathError{Op: "open", Path: path, Err: fs.ErrNotExist}
+	}
+	return parsePyvenv(path, content)
+}
+
+// parsePyvenv is parsePyvenvCfg of content, read from the pyvenv.cfg at
+// path.
+func parsePyvenv(path string, content []byte) (pyvenv, error) {
+	keys := map[string]string{}
+	for line := range strings.Lines(string(content)) {
+		k, v, ok := strings.Cut(line, "=")
+		if ok {
+			keys[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+		}
+	}
+	var p pyvenv
+	var home bool
+	if p.Home, home = keys["home"]; !home {
+		return pyvenv{}, fmt.Errorf("%s: no home", path)
+	}
+	version, ok := keys["version"]
+	if !ok {
+		version = keys["version_info"]
+	}
+	if p.Version, ok = majorMinor(version); !ok {
+		return pyvenv{}, fmt.Errorf("%s: no Python version", path)
+	}
+	site, ok := keys["include-system-site-packages"]
+	p.SystemSite = !ok || strings.EqualFold(site, "true")
+	p.Executable = keys["executable"]
+	return p, nil
+}
+
+// majorMinor is v's first two fields, "3.12" of "3.12.3", "3.13" or
+// "3.12.3.final.0"; ok is false unless both are numbers.
+func majorMinor(v string) (string, bool) {
+	f := strings.SplitN(v, ".", 3)
+	if len(f) < 2 || !isDigits(f[0]) || !isDigits(f[1]) {
+		return "", false
+	}
+	return f[0] + "." + f[1], true
+}
+
+func isDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
+
+// probeScript prints the interpreter's major.minor version, then the
+// directory venv writes as home in pyvenv.cfg: that of the base
+// interpreter (sys._base_executable, from 3.7 on), else of sys.executable.
+const probeScript = `import os,sys; print("%d.%d" % sys.version_info[:2]); print(os.path.dirname(os.path.abspath(getattr(sys, "_base_executable", sys.executable))))`
+
+// venvProbeScript is probeScript, then the real path of the interpreter's
+// file, as venv writes it as executable in pyvenv.cfg from 3.11 on.
+const venvProbeScript = probeScript + `; print(os.path.realpath(sys.executable))`
+
+// probePython runs python as user ("root" for root) and returns its
+// major.minor version. A missing interpreter gives an error that
+// resource.CommandMissing recognises; a missing user one that
+// resource.UserMissing recognises. The interpreter runs isolated (-I):
+// PYTHON* variables and the user's site-packages do not apply.
+func probePython(c *resource.Ctx, python, user string) (version string, err error) {
+	out, err := c.Output(resource.Command{Name: python, Args: []string{"-I", "-c", probeScript}, User: user})
+	if err != nil {
+		return "", err
+	}
+	version, _, err = parseProbe(python, out)
+	return version, err
+}
+
+// probeInterpreter is probePython that also returns what a venv built on
+// the interpreter records of it: its home, with its symlinks resolved (as
+// written when that fails), and the real path of its file.
+func probeInterpreter(c *resource.Ctx, python, user string) (version, home, executable string, err error) {
+	out, err := c.Output(resource.Command{Name: python, Args: []string{"-I", "-c", venvProbeScript}, User: user})
+	if err != nil {
+		return "", "", "", err
+	}
+	lines, err := probeLines(python, out, 3)
+	if err != nil {
+		return "", "", "", err
+	}
+	version, home, executable = lines[0], lines[1], lines[2]
+	if real, err := filepath.EvalSymlinks(home); err == nil {
+		home = real
+	}
+	return version, home, executable, nil
+}
+
+// parseProbe reads probeScript's output: an X.Y line and an absolute
+// directory.
+func parseProbe(python, out string) (version, home string, err error) {
+	lines, err := probeLines(python, out, 2)
+	if err != nil {
+		return "", "", err
+	}
+	return lines[0], lines[1], nil
+}
+
+// probeLines reads a probe's output, n lines: an X.Y version, then
+// absolute paths, which it returns cleaned.
+func probeLines(python, out string, n int) ([]string, error) {
+	bad := fmt.Errorf("%s printed %q, not its version", python, out)
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != n {
+		return nil, bad
+	}
+	if v, ok := majorMinor(lines[0]); !ok || v != lines[0] {
+		return nil, bad
+	}
+	for i := 1; i < n; i++ {
+		if !filepath.IsAbs(lines[i]) {
+			return nil, bad
+		}
+		lines[i] = filepath.Clean(lines[i])
+	}
+	return lines, nil
+}

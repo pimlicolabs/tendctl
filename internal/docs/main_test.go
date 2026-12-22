@@ -145,14 +145,27 @@ func load(t *testing.T, src string) *graph.Graph {
 	if formatted := string(hclwrite.Format([]byte(src))); src != formatted {
 		t.Errorf("not formatted as tend fmt does:\n%s", formatted)
 	}
+	key, err := os.ReadFile("../../e2e/testdata/github-cli.asc")
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	for name, content := range map[string]string{
-		"main.hcl":       src,
-		"Caddyfile":      "example.com {\n}\n",
-		"Caddyfile.tmpl": "${domain} {\n}\n",
-		"github-cli.asc": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n",
+		"main.hcl":          src,
+		"Caddyfile":         "example.com {\n}\n",
+		"Caddyfile.tmpl":    "${domain} {\n}\n",
+		"ada.pub":           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ada\n",
+		"docker.asc":        string(key),
+		"flathub.asc":       string(key),
+		"github-cli.asc":    string(key),
+		"files/app/run.sh":  "#!/bin/sh\n",
+		"files/app/a/b.txt": "b\n",
 	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -161,7 +174,7 @@ func load(t *testing.T, src string) *graph.Graph {
 		Dirs:     []string{dir},
 		EnvVars:  map[string]string{"domain": "example.com"},
 		Registry: resources.Registry(),
-		Facts:    &facts.Facts{OS: facts.OS{ID: "ubuntu", VersionID: "24.04", Codename: "noble"}, Arch: "amd64", User: "dev", Home: "/home/dev"},
+		Facts:    &facts.Facts{OS: facts.OS{ID: "ubuntu", VersionID: "24.04", Codename: "noble", Family: "debian"}, Arch: "amd64", User: "dev", Home: "/home/dev", SELinux: "enforcing"},
 	})
 	if diags.HasErrors() {
 		t.Fatal(diags)
