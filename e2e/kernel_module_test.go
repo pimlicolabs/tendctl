@@ -547,7 +547,7 @@ kernel_module "dummy" {
 				t.Fatalf("apply: %v, want %q", err, want)
 			}
 		}
-		for _, line := range []string{"install dummy /sbin/modprobe --ignore-install dummy", "install dumm? /sbin/modprobe --ignore-install dummy"} {
+		for _, line := range []string{"install dummy /sbin/modprobe --ignore-install dummy", "install dumm? /sbin/modprobe --ignore-install dummy", "install dumm[!x] /sbin/modprobe --ignore-install dummy"} {
 			h.sh("echo " + quote(line) + " > " + conf)
 			// kmod would run it for modprobe dummy.
 			if out := h.sh("modprobe -n -v dummy"); !strings.Contains(out, "install /sbin/modprobe --ignore-install dummy") {

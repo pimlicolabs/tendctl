@@ -843,7 +843,7 @@ func parseModprobeConfig(out, name string) modprobeConfig {
 		}
 		kind, rest := cutModprobeField(line)
 		mod, args := cutModprobeField(rest)
-		mod = moduleUnderscores(mod)
+		mod = modulePattern(mod)
 		if kind == "install" && cfg.Install == "" {
 			if match, err := path.Match(mod, name); match && err == nil {
 				cfg.Install = strings.TrimSpace(line)
@@ -864,14 +864,18 @@ func parseModprobeConfig(out, name string) modprobeConfig {
 	return cfg
 }
 
-// moduleUnderscores writes a module's name, or an install line's pattern,
-// as kmod keeps it: "-" becomes "_", except inside brackets.
-func moduleUnderscores(s string) string {
+// modulePattern writes a module's name, or an install line's pattern, as
+// kmod keeps it: "-" becomes "_", except inside brackets. "[!", which
+// negates a class for kmod's fnmatch, becomes "[^", as path.Match has it.
+func modulePattern(s string) string {
 	b, inBrackets := []byte(s), false
 	for i, ch := range b {
 		switch {
-		case ch == '[':
+		case ch == '[' && !inBrackets:
 			inBrackets = true
+			if i+1 < len(b) && b[i+1] == '!' {
+				b[i+1] = '^'
+			}
 		case ch == ']':
 			inBrackets = false
 		case ch == '-' && !inBrackets:
