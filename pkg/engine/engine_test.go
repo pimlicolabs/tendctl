@@ -1202,6 +1202,8 @@ func TestDriftUnderTheLastManagedPaths(t *testing.T) {
 // lacks an entry whose file resource goes.
 type kvWhole struct{ kvImpl }
 
+func (kvWhole) Refills() {}
+
 func (k kvWhole) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
 	o, ok, err := k.kvImpl.Read(c, s)
 	for p := range c.Leaving {
@@ -1226,6 +1228,69 @@ func TestLeavingPathComesBack(t *testing.T) {
 	if p := f.plan(whole); !p.Empty() || p.HasDrift() {
 		t.Fatalf("not converged: %s, drift %+v", actions(p), p.Drift)
 	}
+
+	// A path that moves out goes before that resource is applied, not after
+	// its replacement exists; elsewhere the old one goes last.
+	f.apply(whole, res(t, "a", "/w/a", "v"), res(t, "b", "/b", "v"))
+	f.calls = nil
+	moved := []graph.Resource{whole, res(t, "a", "/a", "v"), res(t, "b", "/b2", "v")}
+	if p := f.apply(moved...); actions(p) != "kv.whole:update kv.a:replace kv.b:replace" || p.HasDrift() {
+		t.Fatalf("plan %s, drift %+v", actions(p), p.Drift)
+	}
+	if got := strings.Join(f.calls, ", "); got != "delete /w/a, update /w, create /a, create /b2, delete /b" {
+		t.Fatalf("calls %s", got)
+	}
+	if p := f.plan(moved...); !p.Empty() || p.HasDrift() {
+		t.Fatalf("not converged: %s, drift %+v", actions(p), p.Drift)
+	}
+}
+
+// kvShared is the kv type that says when its Delete runs while another
+// resource has its path.
+type kvShared struct{ kvImpl }
+
+func (k kvShared) Delete(c *resource.Ctx, s *kvSpec, d kvData) error {
+	if c.Managed[s.Key] && !c.Leaving[s.Key] {
+		*k.calls = append(*k.calls, "shared")
+		return nil
+	}
+	return k.kvImpl.Delete(c, s, d)
+}
+
+// TestPathOfTwoTypes: a record that leaves a path which a resource in the
+// config has too, as a directory does an archive's, is told so. One that
+// gives way to a resource of another type there is not: nothing of that is
+// on the host yet.
+func TestPathOfTwoTypes(t *testing.T) {
+	f := newFixture(t)
+	f.engine.Registry = resource.NewRegistry(
+		resource.Define[kvSpec, kvObserved, kvData]("dir", "", true, kvShared{f.kv()}),
+		resource.Define[kvSpec, kvObserved, kvData]("kv", "", true, f.kv()))
+	dir := func(key string) graph.Resource {
+		r := res(t, "d", key, "v")
+		r.Type = "dir"
+		return r
+	}
+	a := res(t, "a", "/p", "v")
+	deletes := func(want string, rs ...graph.Resource) {
+		t.Helper()
+		f.calls = nil
+		f.apply(rs...)
+		if got := strings.Join(f.calls, ", "); got != want {
+			t.Fatalf("calls %q, want %q", got, want)
+		}
+		if p := f.plan(rs...); !p.Empty() || p.HasDrift() {
+			t.Fatalf("not converged: %s, drift %+v", actions(p), p.Drift)
+		}
+	}
+	f.apply(dir("/p"), a)
+	deletes("shared", a)
+	f.apply()
+	f.apply(dir("/p"), a)
+	deletes("create /q, shared", dir("/q"), a)
+	f.apply()
+	f.apply(dir("/p"))
+	deletes("delete /p, create /p", a)
 }
 
 // kvKind is the kv type for one kind of thing at a path, as file and

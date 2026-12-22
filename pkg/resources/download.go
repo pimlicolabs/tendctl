@@ -112,6 +112,10 @@ func (downloadImpl) Update(c *resource.Ctx, s *DownloadSpec, cur downloadObserve
 }
 
 func (downloadImpl) Delete(c *resource.Ctx, s *DownloadSpec, _ struct{}) error {
+	there, err := isStill(c, s.Path, "regular file", os.FileMode.IsRegular)
+	if err != nil || !there {
+		return err
+	}
 	return removeFile(s.Path)
 }
 

@@ -148,6 +148,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		if err := e.applyItem(c, st, it, changed); err != nil {
 			return pl.plan, fmt.Errorf("%s: %w", addr, err)
 		}
+		it.there = true
 		e.emit(Event{Kind: "done", Address: addr, Action: it.change.Action})
 	}
 	// Every change is in the journal: the whole state is written once, and
@@ -174,9 +175,19 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 
 // deleteRecord deletes (or forgets) a resource and removes its record.
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
+	t := e.Registry[rec.Type]
 	if pl.actions[recKey(rec)] == Delete {
-		if err := e.Registry[rec.Type].Delete(c, rec); err != nil {
+		// A resource still to be made at its path, as when the config changes
+		// the type there, keeps nothing of it.
+		wanted := t.ClaimsPath && !c.Leaving[rec.ID] && !pl.holds(rec.ID)
+		if wanted {
+			c.Leaving[rec.ID] = true
+		}
+		if err := t.Delete(c, rec); err != nil {
 			return fmt.Errorf("delete %s: %w", rec.ID, err)
+		}
+		if wanted {
+			delete(c.Leaving, rec.ID)
 		}
 	}
 	if st.Resources[rec.Address] == rec {
@@ -186,7 +197,7 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	pl.deleted[rec] = true
 	// Its path is no longer one that a removal still to come deletes: what
 	// an archive puts there next is the archive's.
-	if t := e.Registry[rec.Type]; t != nil && t.ClaimsPath && c.Leaving[rec.ID] {
+	if t != nil && t.ClaimsPath && c.Leaving[rec.ID] {
 		delete(c.Leaving, rec.ID)
 		delete(c.Managed, rec.ID)
 	}

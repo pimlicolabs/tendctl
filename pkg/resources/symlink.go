@@ -88,5 +88,9 @@ func link(path, target string) error {
 }
 
 func (linkImpl) Delete(c *resource.Ctx, s *SymlinkSpec, _ struct{}) error {
+	there, err := isStill(c, s.Path, "symbolic link", func(m os.FileMode) bool { return m&os.ModeSymlink != 0 })
+	if err != nil || !there {
+		return err
+	}
 	return removeFile(s.Path)
 }

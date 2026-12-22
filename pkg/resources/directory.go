@@ -67,7 +67,7 @@ type dirImpl struct{}
 
 // Directory manages a directory.
 var Directory = resource.Define[DirectorySpec, dirObserved, struct{}]("directory",
-	"A directory: its permissions, its ownership and, optionally, exactly what it holds. Removing it deletes the directory with everything in it, except what other resources in the config manage and the directories that hold it; use lifecycle { on_remove = \"forget\" } for directories that hold data.",
+	"A directory: its permissions, its ownership and, optionally, exactly what it holds. Removing it deletes the directory with everything in it, except what other resources in the config manage, such as an archive at the same path, and the directories that hold it. That fails while a file system is mounted in it, unless a mount in the config mounts it. Use lifecycle { on_remove = \"forget\" } for directories that hold data.",
 	true, dirImpl{})
 
 func (dirImpl) ID(s *DirectorySpec) string { return s.Path }
@@ -228,6 +228,14 @@ func purge(c *resource.Ctx, s *DirectorySpec) error {
 func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, _ struct{}) error {
 	if s.Path == "/" {
 		return fmt.Errorf("tend does not delete /: set on_remove = \"forget\"")
+	}
+	if staying(c, s.Path) {
+		c.Logf("keeping %s: another resource manages it", s.Path)
+		return nil
+	}
+	there, err := isStill(c, s.Path, "directory", os.FileMode.IsDir)
+	if err != nil || !there {
+		return err
 	}
 	return removeUnlocked(s.Path, s.Attributes != nil, func(path string) error { return removeTreeKeeping(c, path) })
 }

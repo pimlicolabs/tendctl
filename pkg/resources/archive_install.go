@@ -18,7 +18,8 @@ import (
 
 // extractNew extracts the archive into s.Path, which does not exist: into a
 // scratch directory beside it first, renamed into place once complete, so
-// a failure leaves nothing at s.Path.
+// a failure leaves nothing at s.Path. An entry whose path a symlink resource
+// has is left out.
 func extractNew(c *resource.Ctx, s *ArchiveSpec) error {
 	c.Logf("extract %s into %s", s.Source, s.Path)
 	scratch := filepath.Join(filepath.Dir(s.Path), "."+filepath.Base(s.Path)+scratchName)
@@ -37,6 +38,13 @@ func extractNew(c *resource.Ctx, s *ArchiveSpec) error {
 		m, err := extract(s, root)
 		if err != nil {
 			return err
+		}
+		for _, e := range m.Entries {
+			if isLink(c, filepath.Join(s.Path, e.Path)) {
+				if err := root.RemoveAll(e.Path); err != nil {
+					return err
+				}
+			}
 		}
 		if err := writeManifest(c, s.Path, m); err != nil {
 			return err
@@ -79,11 +87,11 @@ type installer struct {
 // archive lacks are deleted, directories only when empty; entries already
 // there as the new archive has them stay as they are, and a file or link in
 // the way of the others is replaced. A directory in the way of a file or a
-// link, which an extraction did not make, fails it: nobody said that what
-// it holds may go. What is not in the way is left alone. The archive is
-// extracted into a scratch directory first, so a bad archive changes
-// nothing, and a failure while entries move into place puts back everything
-// moved, so the directory is as it was.
+// link fails it, unless an extraction made it and nothing else is in it:
+// nobody said that what it holds may go. What is not in the way is left
+// alone. The archive is extracted into a scratch directory first, so a bad
+// archive changes nothing, and a failure while entries move into place puts
+// back everything moved, so the directory is as it was.
 func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest) (err error) {
 	c.Logf("extract %s into %s", s.Source, s.Path)
 	t, err := openTree(s.Path)
@@ -185,7 +193,8 @@ func (in *installer) apply(old, m *archiveManifest) error {
 		found := fi != nil && fi.IsDir() && (prev == nil || prev.Found)
 		e.Found = found && e.Type == "dir"
 		managed := in.c.Managed[in.t.path(e.Path)]
-		if !managed && in.others(e.Path) {
+		// A symlink resource would refuse an entry at its path.
+		if isLink(in.c, in.t.path(e.Path)) || underOthers(in.c, in.t.dir, e.Path, in.t.lstat) {
 			continue
 		}
 		switch {
@@ -195,8 +204,20 @@ func (in *installer) apply(old, m *archiveManifest) error {
 			// Another resource's: written only where nothing is.
 		case fi.IsDir() && e.Type == "dir":
 			in.dirs = append(in.dirs, *e)
-		case found:
-			return fmt.Errorf("%s is a directory that tend did not extract, and the archive has a %s there: move it away first", in.t.path(e.Path), e.Type)
+		case fi.IsDir():
+			// What the old archive had in it is gone by now.
+			if !found {
+				if err := in.removeDir(e.Path, fi); err != nil {
+					return err
+				}
+				if fi, err = in.t.lstat(e.Path); err != nil {
+					return err
+				}
+			}
+			if fi != nil {
+				return fmt.Errorf("%s is a directory with what tend did not extract, and the archive has a %s there: move it away first", in.t.path(e.Path), e.Type)
+			}
+			err = in.place(e, false)
 		default:
 			var same bool
 			if same, err = in.same(e, fi, prev); err == nil && !same {

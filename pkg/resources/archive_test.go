@@ -983,8 +983,8 @@ func TestArchiveInADirectoryThatWasThere(t *testing.T) {
 }
 
 // TestArchiveKeepsADirectoryInTheWay refuses to extract a file or a link
-// where a directory is that tend did not extract, and changes nothing; a
-// directory of the last archive, or one in place of its file, is replaced.
+// where a directory is that tend did not extract, or that holds something it
+// did not, and changes nothing; an empty one of the last archive is replaced.
 func TestArchiveKeepsADirectoryInTheWay(t *testing.T) {
 	for name, e := range map[string]tarEntry{
 		"file":    {name: "conf", mode: 0o644, body: "x"},
@@ -996,15 +996,17 @@ func TestArchiveKeepsADirectoryInTheWay(t *testing.T) {
 		mkTree(t, app, "a", "conf/precious")
 		before := treeListing(t, app)
 		s := archiveSpec(t, dir, buildTar(t, []tarEntry{{name: "a", mode: 0o600, body: "new"}, e}), 0)
-		want := app + "/conf is a directory that tend did not extract, and the archive has a " + name + " there: move it away first"
+		want := app + "/conf is a directory with what tend did not extract, and the archive has a " + name + " there: move it away first"
 		if _, err := createArchive(c, s); err == nil || err.Error() != want {
 			t.Fatalf("%s: err = %v, want %s", name, err, want)
 		}
 		sameListing(t, treeListing(t, app), before)
 
-		// The archive has the directory, met or made, then the file.
-		for _, met := range []bool{true, false} {
-			if !met {
+		// The archive has the directory, then the file. The directory was
+		// there before, or holds what someone wrote since, or only what the
+		// archive put there.
+		for _, since := range []string{"there", "written", ""} {
+			if since != "there" {
 				os.RemoveAll(app)
 			}
 			c := archiveCtx(t)
@@ -1013,13 +1015,22 @@ func TestArchiveKeepsADirectoryInTheWay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if since == "written" {
+				write(t, filepath.Join(app, "conf/precious"), "x", 0o600)
+			}
+			before := treeListing(t, app)
 			err = archiveImpl{}.Update(c, s, archiveObserved{}, d)
-			if met && (err == nil || err.Error() != want) || !met && err != nil {
-				t.Fatalf("%s, met %v: err = %v", name, met, err)
+			if since != "" {
+				if err == nil || err.Error() != want {
+					t.Fatalf("%s, %s: err = %v", name, since, err)
+				}
+				sameListing(t, treeListing(t, app), before)
+				continue
 			}
-			if !met {
-				archiveConverged(t, c, s)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
 			}
+			archiveConverged(t, c, s)
 		}
 	}
 }
@@ -1238,7 +1249,7 @@ func TestArchiveReplacesOnlyWhatDiffers(t *testing.T) {
 }
 
 // nestedPair returns a server's archive, extracted into dir/app, and an
-// application's archive into its webapps/ROOT, both in c.Managed: the
+// application's archive into its webapps/ROOT, both in the config: the
 // application is created after the server, as in one apply where its path
 // refers to the server's, so its Create finds the directory there and
 // replaces the server's page.
@@ -1254,6 +1265,7 @@ func nestedPair(t *testing.T, c *resource.Ctx, dir, page string) (outer, inner *
 	}), 0)
 	inner.Path = filepath.Join(outer.Path, "webapps/ROOT")
 	c.Managed[outer.Path], c.Managed[inner.Path] = true, true
+	c.Declared = map[string]any{"archive " + outer.Path: outer, "archive " + inner.Path: inner}
 	if _, err := createArchive(c, outer); err != nil {
 		t.Fatal(err)
 	}
@@ -1302,12 +1314,13 @@ func TestArchiveNested(t *testing.T) {
 		t.Fatalf("index.html: %q", got)
 	}
 	// Removing the server keeps the application.
+	c.Leaving = map[string]bool{outer.Path: true}
 	if err := (archiveImpl{}).Delete(c, v2, archiveData{Made: true}); err != nil {
 		t.Fatal(err)
 	}
 	archiveConverged(t, c, inner)
 	gone(t, filepath.Join(outer.Path, "bin"))
-	c.Leaving = map[string]bool{inner.Path: true}
+	c.Declared, c.Leaving = nil, map[string]bool{inner.Path: true}
 	if err := (archiveImpl{}).Delete(c, inner, d); err != nil {
 		t.Fatal(err)
 	}
@@ -1325,6 +1338,7 @@ func TestArchiveNestedRemoval(t *testing.T) {
 		c := archiveCtx(t)
 		// The same page: only that the application leaves says it goes.
 		outer, inner, d := nestedPair(t, c, t.TempDir(), "app's page")
+		delete(c.Declared, "archive "+inner.Path)
 		c.Leaving = map[string]bool{inner.Path: true}
 		o, _, err := archiveImpl{}.Read(c, outer)
 		if want := []string{"webapps/ROOT: missing", "webapps/ROOT/index.html: missing"}; err != nil || !slices.Equal(o.Changed, want) {
@@ -1345,7 +1359,7 @@ func TestArchiveNestedRemoval(t *testing.T) {
 		t.Run(first+" first", func(t *testing.T) {
 			c := archiveCtx(t)
 			outer, inner, d := nestedPair(t, c, t.TempDir(), "server's page")
-			c.Leaving = map[string]bool{outer.Path: true, inner.Path: true}
+			c.Declared, c.Leaving = nil, map[string]bool{outer.Path: true, inner.Path: true}
 			removals := []func() error{
 				func() error { return archiveImpl{}.Delete(c, inner, d) },
 				func() error { return archiveImpl{}.Delete(c, outer, archiveData{Made: true}) },
@@ -1448,6 +1462,43 @@ func TestArchiveMovesIntoItself(t *testing.T) {
 	}
 	if _, err := os.Lstat(manifestPath(c, old.Path)); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("the old manifest is left: %v", err)
+	}
+}
+
+// TestArchiveLeavesASymlinkItsPath extracts an archive where the config has
+// a symlink on one of its entries, such as a server's logs: what the archive
+// has there is not extracted, so the symlink finds its path free.
+func TestArchiveLeavesASymlinkItsPath(t *testing.T) {
+	entries := func(tool string) []tarEntry {
+		return []tarEntry{{name: "tool", mode: 0o755, body: tool}, {name: "logs/x", mode: 0o644, body: "x"}, {name: "conf", mode: 0o644, body: "conf"}}
+	}
+	for _, there := range []bool{false, true} {
+		c := archiveCtx(t)
+		dir := t.TempDir()
+		s := archiveSpec(t, dir, buildTar(t, entries("v1")), 0)
+		if there {
+			os.Mkdir(s.Path, 0o755)
+		}
+		c.Declared = map[string]any{}
+		for _, link := range []string{"logs", "conf"} {
+			p := filepath.Join(s.Path, link)
+			c.Managed[p], c.Declared["symlink "+p] = true, &SymlinkSpec{}
+		}
+		// So does a file resource on what the archive has through the link.
+		c.Managed[filepath.Join(s.Path, "logs/x")] = true
+		d, err := createArchive(c, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archiveConverged(t, c, s)
+		s = archiveSpec(t, dir, buildTar(t, entries("v2")), 0)
+		if err := (archiveImpl{}).Update(c, s, archiveObserved{}, d); err != nil {
+			t.Fatal(err)
+		}
+		archiveConverged(t, c, s)
+		if got := listTree(t, s.Path); got != "tool" {
+			t.Fatalf("there %v: extracted %s", there, got)
+		}
 	}
 }
 

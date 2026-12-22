@@ -14,7 +14,7 @@ import (
 
 // ArchiveSpec is an archive extracted into a directory.
 type ArchiveSpec struct {
-	Path            string `hcl:"path" json:"path" doc:"Absolute path of the directory to extract into. Its parent directory must exist. The directory gets mode 0755 and the given owner and group. Entries that are not in the archive are left alone; a file or link in the way of one that is gets replaced, and a directory in the way of a file or link is an error."`
+	Path            string `hcl:"path" json:"path" doc:"Absolute path of the directory to extract into. Its parent directory must exist. The directory gets mode 0755 and the given owner and group. Entries that are not in the archive are left alone; a file or link in the way of one that is gets replaced, and a directory with other things in it in the way of a file or link is an error. An entry with a symlink resource at its path is not extracted."`
 	Source          string `hcl:"source" json:"source" doc:"Absolute path of the archive on the host, such as a download resource's path. The format is read from the content: tar, plain or compressed with gzip, bzip2, xz or zstd, or zip."`
 	SHA256          string `hcl:"sha256" json:"sha256" doc:"SHA-256 of the archive, in hex, such as download.<name>.sha256. It is checked before extracting; changing it extracts the new archive."`
 	StripComponents int    `hcl:"strip_components,optional" json:"strip_components,omitempty" doc:"Leading components to remove from each entry's name, as tar's --strip-components: 1 extracts node-v22.12.0-linux-x64/bin/node as bin/node. Entries left without a name are skipped. Default 0."`
@@ -108,8 +108,10 @@ type archiveImpl struct{}
 
 // Archive manages an archive extracted into a directory.
 var Archive = resource.Define[ArchiveSpec, archiveObserved, archiveData]("archive",
-	"An archive extracted into a directory: a tar (plain, or compressed with gzip, bzip2, xz or zstd) or zip file on the host, such as a download resource's path, pinned by its SHA-256. Every extracted entry gets the given owner and group. tend records what it extracted, so an entry changed, replaced or deleted by hand is drift; entries the archive does not have, such as files the software writes, are left alone, and a new archive deletes only the old one's entries and replaces only those that differ. Removing it deletes a directory tend made with everything in it but what other resources manage there, such as another archive extracted into one of its directories; use lifecycle { on_remove = \"forget\" } for directories that hold data. In a directory that was there before, it deletes only the extracted entries.",
+	"An archive extracted into a directory: a tar (plain, or compressed with gzip, bzip2, xz or zstd) or zip file on the host, such as a download resource's path, pinned by its SHA-256. Every extracted entry gets the given owner and group. tend records what it extracted, so an entry changed, replaced or deleted by hand is drift; entries the archive does not have, such as files the software writes, are left alone, and a new archive deletes only the old one's entries and replaces only those that differ. Removing it deletes a directory tend made with everything in it but what other resources manage there, such as another archive extracted into one of its directories, and fails while a file system is mounted in it; use lifecycle { on_remove = \"forget\" } for directories that hold data. In a directory that was there before, it deletes only the extracted entries.",
 	true, archiveImpl{})
+
+func (archiveImpl) Refills() {}
 
 func (archiveImpl) ID(s *ArchiveSpec) string { return s.Path }
 
@@ -155,12 +157,18 @@ func (archiveImpl) Update(c *resource.Ctx, s *ArchiveSpec, _ archiveObserved, _ 
 }
 
 func (archiveImpl) Delete(c *resource.Ctx, s *ArchiveSpec, d archiveData) error {
-	remove := removeExtracted
-	if d.Made {
-		remove = removeMade
-	}
-	if err := remove(c, s.Path); err != nil {
+	there, err := isStill(c, s.Path, "directory", fs.FileMode.IsDir)
+	if err != nil {
 		return err
+	}
+	if there {
+		remove := removeExtracted
+		if d.Made && !staying(c, s.Path) {
+			remove = removeMade
+		}
+		if err := remove(c, s.Path); err != nil {
+			return err
+		}
 	}
 	return removeManifest(c, s.Path)
 }
@@ -316,21 +324,24 @@ func entryType(fi fs.FileInfo) string {
 }
 
 // others reports whether the entry rel under dir is another resource's: it
-// is in c.Managed, or something above it is and is not a directory there,
-// such as a symlink resource on a directory of the archive, or is another
-// archive's directory, such as an application extracted into a server's
-// webapps/ROOT: what is under those is theirs. lstat describes a path
-// relative to dir, nil when nothing is there.
+// is in c.Managed, or under what another resource has (underOthers).
 func others(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.FileInfo, error)) bool {
-	if c.Managed[filepath.Join(dir, rel)] {
-		return true
-	}
+	return c.Managed[filepath.Join(dir, rel)] || underOthers(c, dir, rel, lstat)
+}
+
+// underOthers reports whether the entry rel under dir is another resource's
+// because of what is above it: something there is in c.Managed, and is not a
+// directory there, is a symlink resource's, such as logs leading out of the
+// archive's directory, or is another archive's directory, such as an
+// application extracted into a server's webapps/ROOT. lstat describes a path
+// relative to dir, nil when nothing is there.
+func underOthers(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.FileInfo, error)) bool {
 	for p := filepath.Dir(rel); p != "."; p = filepath.Dir(p) {
 		full := filepath.Join(dir, p)
 		if !c.Managed[full] {
 			continue
 		}
-		if hasManifest(c, full) {
+		if isLink(c, full) || declared(c, "archive", full) {
 			return true
 		}
 		if fi, err := lstat(p); err == nil && fi != nil && !fi.IsDir() {
@@ -352,8 +363,13 @@ func going(c *resource.Ctx, dir, rel string) bool {
 	return false
 }
 
-// hasManifest reports whether an archive is extracted into dir.
-func hasManifest(c *resource.Ctx, dir string) bool {
-	_, err := os.Lstat(manifestPath(c, dir))
-	return err == nil
+// isLink reports whether a symlink resource manages path.
+func isLink(c *resource.Ctx, path string) bool {
+	return c.Managed[path] && declared(c, "symlink", path)
+}
+
+// declared reports whether the config has a resource of the type with that ID.
+func declared(c *resource.Ctx, typ, id string) bool {
+	_, ok := c.Declared[typ+" "+id]
+	return ok
 }

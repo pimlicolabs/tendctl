@@ -159,5 +159,9 @@ func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ str
 }
 
 func (fileImpl) Delete(c *resource.Ctx, s *FileSpec, _ struct{}) error {
+	there, err := isStill(c, s.Path, "regular file", os.FileMode.IsRegular)
+	if err != nil || !there {
+		return err
+	}
 	return removeUnlocked(s.Path, s.Attributes != nil, removeFile)
 }

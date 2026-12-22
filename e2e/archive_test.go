@@ -901,6 +901,115 @@ symlink "current" {
 	})
 }
 
+// TestArchiveTakesBackItsPaths moves what other resources have on an
+// archive's entries out of it, a file and another archive, and changes the
+// type of one: the archive's own entries are back after the same apply.
+func TestArchiveTakesBackItsPaths(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dir = "/opt/tend-e2e-back"
+		h.fixture("true", "rm -rf "+dir+" "+dir+"-*")
+		src, sum := putArchive(h, "back.tar", tarOf(t, []archiveEntry{
+			{name: "etc/app.conf", mode: 0o644, body: "archive's"},
+			{name: "web/index.html", mode: 0o644, body: "archive's"},
+		}))
+		inner, is := putArchive(h, "back-in.tar", tarOf(t, []archiveEntry{{name: "index.html", mode: 0o644, body: "app's"}}))
+		cfg := func(conf, web string) string {
+			return archiveBlock("app", dir, src, sum, 0) + `
+file "conf" {
+  path       = "` + conf + `"
+  content    = "tend's"
+  depends_on = [archive.app]
+}` + web
+		}
+		web := func(path string) string {
+			return archiveBlock("web", path, inner, is, 0, "depends_on = [archive.app]")
+		}
+		check := func(want string) {
+			t.Helper()
+			if got := h.sh("cat " + dir + "/etc/app.conf " + dir + "/web/index.html"); got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		}
+		h.apply(h.graph(cfg(dir+"/etc/app.conf", web(dir+"/web"))))
+		check("tend'sapp's")
+		if p := h.apply(h.graph(cfg(dir+"-conf", web(dir+"-web")))); summary(p) != "archive.app:update file.conf:replace archive.web:replace" || p.HasDrift() {
+			t.Fatalf("got %s, drift %+v", summary(p), p.Drift)
+		}
+		check("archive'sarchive's")
+		h.apply(h.graph(cfg(dir+"-conf", web(dir+"/web"))))
+		check("archive'sapp's")
+		h.apply(h.graph(archiveBlock("app", dir, src, sum, 0) + removed("archive.web", "delete") + `
+directory "web" {
+  path  = "${archive.app.path}/web"
+  owner = "daemon"
+}`))
+		check("archive'sarchive's")
+		h.apply(h.graph(""))
+		if got := h.sh("ls -d " + dir + "* 2>/dev/null || true"); got != "" {
+			t.Fatalf("left %q", got)
+		}
+	})
+}
+
+// TestArchiveLeavesASymlinkItsPath puts a symlink where the archive has a
+// directory, as for a server's logs: one apply makes both, and removing the
+// symlink brings the archive's directory.
+func TestArchiveLeavesASymlinkItsPath(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dir, logs = "/opt/tend-e2e-logs", "/srv/tend-e2e-logs"
+		h.fixture("mkdir "+logs, "rm -rf "+dir+" "+logs)
+		tree := func(version string) (string, string) {
+			return putArchive(h, "logs-"+version+".tar", tarOf(t, []archiveEntry{
+				{name: "tool", mode: 0o755, body: version},
+				{name: "logs/README", mode: 0o644, body: version},
+			}))
+		}
+		const link = `
+symlink "logs" {
+  path   = "${archive.app.path}/logs"
+  target = "` + logs + `"
+}`
+		v1, s1 := tree("v1")
+		if got := summary(h.apply(h.graph(archiveBlock("app", dir, v1, s1, 0) + link))); got != "archive.app:create symlink.logs:create" {
+			t.Fatalf("got %s", got)
+		}
+		v2, s2 := tree("v2")
+		if got := summary(h.apply(h.graph(archiveBlock("app", dir, v2, s2, 0) + link))); got != "archive.app:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat " + dir + "/tool && readlink " + dir + "/logs"); got != "v2"+logs+"\n" || h.exists(logs+"/README") {
+			t.Fatalf("got %q", got)
+		}
+		if got := summary(h.apply(h.graph(archiveBlock("app", dir, v2, s2, 0)))); got != "symlink.logs:delete archive.app:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat " + dir + "/logs/README"); got != "v2" {
+			t.Fatalf("got %q", got)
+		}
+	})
+}
+
+// TestArchiveInADirectoryResource has an archive and a directory at one
+// path: the directory leaves the config, and what the archive put there
+// stays.
+func TestArchiveInADirectoryResource(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dir = "/opt/tend-e2e-both"
+		h.fixture("true", "rm -rf "+dir)
+		src, sum := putArchive(h, "both.tar", tarOf(t, []archiveEntry{{name: "a", mode: 0o644, body: "a"}}))
+		h.apply(h.graph(`
+directory "d" {
+  path = "` + dir + `"
+}` + archiveBlock("app", "${directory.d.path}", src, sum, 0)))
+		if got := summary(h.apply(h.graph(archiveBlock("app", dir, src, sum, 0)))); got != "directory.d:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat " + dir + "/a"); got != "a" {
+			t.Fatalf("got %q", got)
+		}
+	})
+}
+
 // TestArchiveNumericOwner: owners and groups are names. A uid or gid
 // written as a number fails the config, where Read, which reports names,
 // would differ from it on every plan.

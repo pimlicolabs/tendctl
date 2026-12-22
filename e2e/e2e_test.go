@@ -723,6 +723,60 @@ symlink "l" {
 	})
 }
 
+// TestRemovalKeepsWhatTookItsPlace puts something else by hand where tend
+// made a link, a file and a directory: removing those leaves it.
+func TestRemovalKeepsWhatTookItsPlace(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dir = "/srv/tend-place"
+		h.fixture("mkdir "+dir, "rm -rf "+dir)
+		h.apply(h.graph(`
+symlink "l" {
+  path   = "` + dir + `/l"
+  target = "/etc"
+}
+file "f" {
+  path    = "` + dir + `/f"
+  content = "f"
+}
+directory "d" {
+  path = "` + dir + `/d"
+}`))
+		h.sh("cd " + dir + " && rm -r l f d && printf mine > l && mkdir f && printf mine > f/x && mkdir moved && printf mine > moved/x && ln -s moved d")
+		h.apply(h.graph(""))
+		if got := h.sh("cd " + dir + " && cat l f/x d/x"); got != "mineminemine" {
+			t.Fatalf("got %q", got)
+		}
+	})
+}
+
+// TestDirectoryDeletesNoMount (droplets) removes a directory in which
+// someone mounted a file system: it fails and deletes nothing, until that is
+// unmounted.
+func TestDirectoryDeletesNoMount(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const dir = "/srv/tend-mounted"
+		g := h.graph(`
+directory "d" {
+  path = "` + dir + `"
+}`)
+		h.apply(g)
+		h.fixture("mkdir "+dir+"/disk && touch "+dir+"/a && mount -t tmpfs -o size=1m tmpfs "+dir+"/disk && printf precious > "+dir+"/disk/x",
+			"umount "+dir+"/disk; rm -rf "+dir)
+		empty := h.graph("")
+		if _, err := h.target.Apply(context.Background(), empty, h.plan(empty), nil); err == nil || !strings.Contains(err.Error(), "tmpfs is mounted at "+dir+"/disk: unmount it first") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := h.sh("ls " + dir + " && cat " + dir + "/disk/x"); got != "a\ndisk\nprecious" {
+			t.Fatalf("got %q", got)
+		}
+		h.sh("umount " + dir + "/disk")
+		h.apply(empty)
+		if h.exists(dir) {
+			t.Fatal("not deleted")
+		}
+	})
+}
+
 // TestSymlinkKeepsTheLinkLabel: a link tend puts in place of another keeps
 // the replaced link's SELinux label, which restorecon would otherwise flag.
 func TestSymlinkKeepsTheLinkLabel(t *testing.T) {
