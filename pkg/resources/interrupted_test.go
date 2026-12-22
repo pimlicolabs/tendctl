@@ -31,6 +31,8 @@ func TestInterruptedIsNoAnswer(t *testing.T) {
 			func(c *resource.Ctx) error { return stopRunning(c, "x.service") }, "is-active --quiet x.service"},
 		{"whether firewalld runs", "systemctl", slow,
 			func(c *resource.Ctx) error { _, err := openFirewalld(c); return err }, "is-active --quiet firewalld"},
+		{"whether NetworkManager runs", "systemctl", slow,
+			func(c *resource.Ctx) error { _, _, err := (&fwd{c: c}).networkManagerZone("eth0"); return err }, "is-active --quiet NetworkManager"},
 		{"whether a remote has a dependency", "flatpak", `case "$2" in
 list) printf 'org.example.App\tx86_64\tstable\told\t\norg.example.App.Locale\tx86_64\tstable\told\truntime\n';;
 info) echo '  Extension: runtime/org.example.App.Locale/x86_64/stable';;

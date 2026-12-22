@@ -1518,6 +1518,112 @@ firewall "fw" {
 	})
 }
 
+// TestFirewalldOtherZoneKeepsSSHOpen: where the interface with the default
+// route is in a zone other than the default one, that zone's rules decide
+// whether firewalld is turned on, or reloaded.
+func TestFirewalldOtherZoneKeepsSSHOpen(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		fwInstall(h)
+		if h.shared {
+			fwOff(h)
+		} else {
+			h.install("openssh-server")
+			h.sh("ssh-keygen -A >/dev/null && mkdir -p /run/sshd && /usr/sbin/sshd")
+		}
+		iface := strings.TrimSpace(h.sh(`awk '$2 == "00000000" && $8 == "00000000" { print $1; exit }' /proc/net/route`))
+		if iface == "" {
+			t.Fatal("no default route")
+		}
+		cfg := func(note string) *graph.Graph {
+			return h.graph(`
+file "note" {
+  path    = "/etc/tend-fw-note"
+  content = "` + note + `"
+}
+firewall_port "ssh" {
+  port = 22
+}
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+  triggers   = [file.note]
+}`)
+		}
+		refused := func(note string, want ...string) {
+			t.Helper()
+			err := fwApplyErr(h, cfg(note))
+			for _, w := range want {
+				if err == nil || !strings.Contains(err.Error(), w) {
+					t.Fatalf("got %v, want %q", err, w)
+				}
+			}
+		}
+		in := func(zone string) string {
+			return iface + " is in firewalld's zone " + zone + ", which does not allow port 22, where sshd listens"
+		}
+		h.fixture("firewall-offline-cmd --zone=drop --add-interface="+iface+" >/dev/null", "firewall-offline-cmd --zone=drop --remove-interface="+iface+" >/dev/null 2>&1; true")
+		if !h.shared {
+			refused("one", in("drop"), "turning on firewalld would refuse new ssh connections. A firewall_port goes to the default zone, public: move "+iface+" there, or allow port 22 in drop")
+			return
+		}
+
+		// Should firewalld start and shut ssh out, it stops again.
+		h.fixture("systemd-run --quiet --unit=tend-fw-rescue --on-active=600 systemctl stop firewalld", "systemctl stop tend-fw-rescue.timer 2>/dev/null; true")
+		uuid := strings.TrimSpace(h.sh("nmcli -g GENERAL.CON-UUID device show " + iface))
+		zone := func(zone string) string {
+			return "nmcli connection modify uuid " + uuid + " connection.zone '" + zone + "'"
+		}
+		h.fixture(zone("drop"), "systemctl stop firewalld; "+zone(""))
+		refused("one", in("drop"), "turning on firewalld would refuse new ssh connections")
+		if fwdRunning(h) {
+			t.Fatal("firewalld runs")
+		}
+
+		// NetworkManager's zone, the default one, wins over firewalld's.
+		h.sh(zone(""))
+		h.apply(cfg("one"))
+		fwWantOn(h)
+		live := func() string { return strings.TrimSpace(h.sh("firewall-cmd --get-zone-of-interface=" + iface)) }
+		if got := live(); got != "public" {
+			t.Fatalf("%s is in zone %s", iface, got)
+		}
+
+		// In a zone that lets ssh in, now but not by its saved rules.
+		h.sh(zone("work"))
+		if got := live(); got != "work" {
+			t.Fatalf("%s is in zone %s", iface, got)
+		}
+		h.fixture("firewall-cmd --permanent --zone=work --remove-service=ssh >/dev/null", "firewall-offline-cmd --zone=work --add-service=ssh >/dev/null 2>&1; true")
+		refused("two", in("work"), "by firewalld's saved settings", "loading them would refuse new ssh connections")
+		h.sh("firewall-cmd --permanent --zone=work --add-service=ssh >/dev/null")
+		h.apply(cfg("three"))
+		fwWantOn(h)
+
+		// firewalld runs with the interface in a zone that refuses ssh, which
+		// comes in by a source in another one: tend's changes take nothing
+		// from it.
+		client := strings.TrimSpace(h.sh(`p=$$; while [ $p -gt 1 ]; do tr '\0' '\n' </proc/$p/environ | sed -n 's/^SSH_CONNECTION=\([^ ]*\) .*/\1/p' | grep . && break; p=$(sed -n 's/^PPid:[[:space:]]*//p' /proc/$p/status); done`))
+		h.fixture("firewall-cmd --permanent --zone=trusted --add-source="+client+" >/dev/null && firewall-cmd --reload >/dev/null",
+			"firewall-offline-cmd --zone=trusted --remove-source="+client+" >/dev/null 2>&1; true")
+		h.sh(zone("drop"))
+		if got := live(); got != "drop" {
+			t.Fatalf("%s is in zone %s", iface, got)
+		}
+		for _, hand := range []string{
+			"systemctl disable firewalld 2>/dev/null",
+			"firewall-cmd --permanent --set-target=ACCEPT >/dev/null && firewall-cmd --reload >/dev/null",
+		} {
+			h.sh(hand)
+			if got := summary(h.apply(cfg("three"))); got != "firewall.fw:update" {
+				t.Fatalf("%s: %s", hand, got)
+			}
+			fwWantOn(h)
+			if got := live(); got != "drop" {
+				t.Fatalf("%s: %s is in zone %s", hand, iface, got)
+			}
+		}
+	})
+}
+
 // TestFirewallTrigger: a change in triggers reloads the saved rules,
 // dropping one made live by hand.
 func TestFirewallTrigger(t *testing.T) {

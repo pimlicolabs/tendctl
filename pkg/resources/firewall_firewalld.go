@@ -234,12 +234,12 @@ func (f *fwd) offlineQuery(args ...string) (bool, error) {
 	return err == nil, err
 }
 
-// target is the default zone's saved target.
-func (f *fwd) target() (string, error) {
+// target is a zone's saved target.
+func (f *fwd) target(zone string) (string, error) {
 	if !f.running {
-		return f.offlineLine("--zone="+f.zone, "--get-target")
+		return f.offlineLine("--zone="+zone, "--get-target")
 	}
-	p, err := f.zonePath(f.zone)
+	p, err := f.zonePath(zone)
 	if err != nil {
 		return "", err
 	}
@@ -276,12 +276,12 @@ func (firewalldTool) state(c *resource.Ctx) (fwState, error) {
 	if err != nil {
 		return fwState{}, err
 	}
-	target, err := f.target()
+	target, err := f.target(f.zone)
 	if err != nil {
 		return fwState{}, err
 	}
 	if f.running && incomingOf(target) == "deny" {
-		live, err := f.liveTarget()
+		live, err := f.liveTarget(f.zone)
 		if err != nil {
 			return fwState{}, err
 		}
@@ -300,7 +300,7 @@ func (t firewalldTool) denyIncoming(c *resource.Ctx) error {
 	if err != nil {
 		return err
 	}
-	target, err := f.target()
+	target, err := f.target(f.zone)
 	if err != nil {
 		return err
 	}
@@ -445,21 +445,20 @@ type fwdZoneRules struct {
 	Ports, Services, Rich []string
 }
 
-// savedRules reads the default zone's saved configuration.
-func (f *fwd) savedRules() (fwdZoneRules, error) {
-	target, err := f.target()
+// savedRules reads a zone's saved configuration.
+func (f *fwd) savedRules(zone string) (fwdZoneRules, error) {
+	target, err := f.target(zone)
 	z := fwdZoneRules{Target: target}
 	if err != nil {
 		return z, err
 	}
 	if !f.running {
-		zone := "--zone=" + f.zone
 		for _, q := range []struct {
 			opt  string
 			to   *[]string
 			list bool
 		}{{"--list-ports", &z.Ports, false}, {"--list-services", &z.Services, false}, {"--list-rich-rules", &z.Rich, true}} {
-			out, err := f.offline(zone, q.opt)
+			out, err := f.offline("--zone="+zone, q.opt)
 			if err != nil {
 				return z, err
 			}
@@ -473,7 +472,7 @@ func (f *fwd) savedRules() (fwdZoneRules, error) {
 		}
 		return z, nil
 	}
-	p, err := f.zonePath(f.zone)
+	p, err := f.zonePath(zone)
 	if err != nil {
 		return z, err
 	}
@@ -481,22 +480,22 @@ func (f *fwd) savedRules() (fwdZoneRules, error) {
 	return z, err
 }
 
-// liveRules reads what a running firewalld's default zone has in force.
-func (f *fwd) liveRules() (fwdZoneRules, error) {
-	target, err := f.liveTarget()
+// liveRules reads what a zone of a running firewalld has in force.
+func (f *fwd) liveRules(zone string) (fwdZoneRules, error) {
+	target, err := f.liveTarget(zone)
 	z := fwdZoneRules{Target: target}
 	if err != nil {
 		return z, err
 	}
-	err = f.lists(&z, fwdPath, fwdZone, "s", f.zone)
+	err = f.lists(&z, fwdPath, fwdZone, "s", zone)
 	return z, err
 }
 
-// liveTarget is the default zone's target in force in a running firewalld:
-// a saved one is not until the next reload.
-func (f *fwd) liveTarget() (string, error) {
+// liveTarget is a zone's target in force in a running firewalld: a saved
+// one is not until the next reload.
+func (f *fwd) liveTarget(zone string) (string, error) {
 	// (version, name, description, unused, target, ...)
-	v, err := f.call(fwdPath, fwdName, "getZoneSettings", "s", f.zone)
+	v, err := f.call(fwdPath, fwdName, "getZoneSettings", "s", zone)
 	if err != nil {
 		return "", err
 	}
@@ -544,26 +543,112 @@ func (f *fwd) servicePorts(name string) ([]string, error) {
 	return ports, nil
 }
 
-// ruleSets: the saved rules, and those a running firewalld has in force,
-// which rules added or removed without --permanent make another set.
+// ruleSets: the default zone's saved rules, and those a running firewalld
+// has in force, which rules added or removed without --permanent make
+// another set. Each says when the interface with the default route is in
+// another zone, which judges what comes in there.
 func (firewalldTool) ruleSets(c *resource.Ctx) (saved ruleSet, live *ruleSet, err error) {
 	f, err := openFirewalld(c)
 	if err != nil {
 		return saved, nil, err
 	}
-	z, err := f.savedRules()
+	iface, err := defaultRouteInterface(procRoot)
 	if err != nil {
 		return saved, nil, err
 	}
-	saved = f.ruleSet(z)
+	if saved, err = f.zoneSet(iface, f.savedZone, f.savedRules); err != nil {
+		return saved, nil, err
+	}
 	if f.running {
-		if z, err = f.liveRules(); err != nil {
+		set, err := f.zoneSet(iface, f.liveZone, f.liveRules)
+		if err != nil {
 			return saved, nil, err
 		}
-		set := f.ruleSet(z)
 		live = &set
 	}
 	return saved, live, nil
+}
+
+// zoneSet is the default zone's rules, with those of the zone iface is in
+// when that is another one.
+func (f *fwd) zoneSet(iface string, zoneOf func(string) (string, error), rules func(string) (fwdZoneRules, error)) (ruleSet, error) {
+	z, err := rules(f.zone)
+	if err != nil {
+		return ruleSet{}, err
+	}
+	set := f.ruleSet(z)
+	if iface == "" {
+		return set, nil
+	}
+	zone, err := zoneOf(iface)
+	if err != nil {
+		return set, fmt.Errorf("find firewalld's zone of %s: %w", iface, err)
+	}
+	if zone == "" || zone == f.zone {
+		return set, nil
+	}
+	if z, err = rules(zone); err != nil {
+		return set, fmt.Errorf("read firewalld's zone %s, which %s is in: %w", zone, iface, err)
+	}
+	set.other = &otherZone{ruleSet: f.ruleSet(z), iface: iface, zone: zone, dflt: f.zone}
+	return set, nil
+}
+
+// liveZone is the zone iface is in now, "" for the default one.
+func (f *fwd) liveZone(iface string) (string, error) {
+	return f.callString(fwdPath, fwdZone, "getZoneOfInterface", "s", iface)
+}
+
+// savedZone is the zone iface is in once firewalld starts or reloads, ""
+// for the default one: NetworkManager's for its connections, whatever
+// firewalld saved, else firewalld's.
+func (f *fwd) savedZone(iface string) (string, error) {
+	if zone, ok, err := f.networkManagerZone(iface); ok || err != nil {
+		return zone, err
+	}
+	if f.running {
+		return f.callString(fwdConfigPath, fwdConfig, "getZoneOfInterface", "s", iface)
+	}
+	out, err := f.offline("--get-zone-of-interface=" + iface)
+	lines := offlineLines(out)
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee.ExitCode() == 2 && slices.Equal(lines, []string{"no zone"}) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if len(lines) != 1 {
+		return "", fmt.Errorf("firewall-offline-cmd --get-zone-of-interface: unexpected output %q", out)
+	}
+	return lines[0], nil
+}
+
+// networkManagerZone is the zone in iface's NetworkManager connection, ""
+// for the default one. ok is false when NetworkManager gives iface none: it
+// does not run or manage it, or only shows what others set up ("externally").
+func (f *fwd) networkManagerZone(iface string) (zone string, ok bool, err error) {
+	if !systemdBooted() {
+		return "", false, nil
+	}
+	if _, err := f.c.Exec("systemctl", "is-active", "--quiet", "NetworkManager"); resource.Interrupted(err) {
+		return "", false, err
+	} else if err != nil {
+		return "", false, nil
+	}
+	nmcli := func(args ...string) (string, error) {
+		out, err := f.c.Output(resource.Command{Name: "nmcli", Args: args, Env: []string{"LC_ALL=C"}})
+		return strings.TrimSpace(out), err
+	}
+	out, err := nmcli("-g", "GENERAL.STATE,GENERAL.CON-UUID", "device", "show", iface)
+	if err != nil {
+		return "", false, err
+	}
+	state, uuid, _ := strings.Cut(out, "\n")
+	if uuid == "" || strings.Contains(state, "externally") {
+		return "", false, nil
+	}
+	zone, err = nmcli("-g", "connection.zone", "connection", "show", "uuid", uuid)
+	return zone, err == nil, err
 }
 
 func (f *fwd) ruleSet(z fwdZoneRules) ruleSet {

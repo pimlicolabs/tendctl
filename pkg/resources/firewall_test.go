@@ -895,6 +895,136 @@ func fakeSSHD(t *testing.T) {
 	t.Cleanup(func() { procRoot, systemdRunDir = oldProc, oldRun })
 }
 
+// The interface with the default route may be in another firewalld zone than
+// the default one, now or once firewalld reloads.
+func TestSSHGuardsOtherZone(t *testing.T) {
+	fakeSSHD(t)
+	set := func(ssh bool, zone string, zoneSSH bool) ruleSet {
+		lets := func(ssh bool) func(int, bool, []portRule) (bool, error) {
+			return func(int, bool, []portRule) (bool, error) { return ssh, nil }
+		}
+		s := ruleSet{lets: lets(ssh)}
+		if zone != "" {
+			s.other = &otherZone{ruleSet: ruleSet{lets: lets(zoneSSH)}, iface: "eth0", zone: zone, dflt: "public"}
+		}
+		return s
+	}
+	accept := set(true, "trusted", false)
+	accept.other.accept = true
+	const (
+		none = "Add a firewall_port for 22 to this firewall's depends_on"
+		drop = "eth0 is in firewalld's zone drop, which does not allow port 22, where sshd listens"
+		fix  = "A firewall_port goes to the default zone, public: move eth0 there, or allow port 22 in drop"
+	)
+	for _, tc := range []struct {
+		name           string
+		saved, live    ruleSet
+		turnOn, reload []string // what the refusals say
+	}{
+		{"both let ssh in", set(true, "work", true), set(true, "work", true), nil, nil},
+		{"the other zone accepts everything", accept, accept, nil, nil},
+		{"the other zone refuses already", set(true, "drop", false), set(true, "drop", false), nil, nil},
+		{"the other zone no longer lets ssh in", set(true, "drop", false), set(true, "drop", true), []string{drop, fix}, []string{drop, fix}},
+		{"to the other zone, ssh gets in by neither", set(true, "drop", false), set(false, "", false), nil, nil},
+		{"to the other zone on reload", set(true, "drop", false), set(true, "", false), []string{drop, fix}, []string{drop, fix}},
+		{"to the default zone on reload", set(false, "", false), set(false, "work", true), []string{none}, []string{none}},
+		{"the default zone's rule is not saved", set(false, "work", true), set(true, "work", true), []string{none}, []string{none}},
+	} {
+		c, tool := &resource.Ctx{Context: t.Context()}, setsFirewall{saved: tc.saved, live: &tc.live}
+		for what, got := range map[string]struct {
+			err  error
+			want []string
+		}{"turn on": {turnOnGuard(c, tool, true), tc.turnOn}, "reload": {reloadGuard(c, tool), tc.reload}} {
+			if (got.err != nil) != (got.want != nil) {
+				t.Errorf("%s: %s: %v, want %q", tc.name, what, got.err, got.want)
+				continue
+			}
+			for _, w := range got.want {
+				if !strings.Contains(got.err.Error(), w) {
+					t.Errorf("%s: %s: %v, want %q", tc.name, what, got.err, w)
+				}
+			}
+		}
+	}
+	// A stopped firewalld has nothing in force: its zone must let ssh in.
+	// Incoming connections stay allowed in the default zone only.
+	allow := set(false, "drop", false)
+	allow.accept = true
+	if err := turnOnGuard(&resource.Ctx{Context: t.Context()}, setsFirewall{saved: allow}, false); err == nil || !strings.Contains(err.Error(), drop) {
+		t.Errorf("default zone allows, the other refuses: %v", err)
+	}
+}
+
+// setsFirewall is a firewalld with these rules.
+type setsFirewall struct {
+	firewallTool
+	saved ruleSet
+	live  *ruleSet
+}
+
+func (setsFirewall) name() string { return "firewalld" }
+func (f setsFirewall) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
+	return f.saved, f.live, nil
+}
+
+func TestDefaultRouteInterface(t *testing.T) {
+	const head = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+	const v6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 "
+	const reject = v6 + "00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo\n"
+	const eth2 = v6 + "fe800000000000000000000000000001 00000400 00000001 00000000 00000003     eth2\n"
+	for _, tc := range []struct{ name, v4, v6, want string }{
+		{"no tables", "", "", ""},
+		{"one", head + "eth0\t00000000\t01D0B744\t0003\t0\t0\t100\t00000000\t0\t0\t0\neth0\t0000130A\t00000000\t0001\t0\t0\t100\t0000FFFF\t0\t0\t0\n", eth2, "eth0"},
+		{"the lowest metric", head + "eth0\t00000000\t01D0B744\t0003\t0\t0\t200\t00000000\t0\t0\t0\neth1\t00000000\t01D0B744\t0003\t0\t0\t100\t00000000\t0\t0\t0\n", "", "eth1"},
+		{"half of all addresses, as a VPN adds", head + "tun0\t00000000\t00000000\t0001\t0\t0\t0\t00000080\t0\t0\t0\n", "", ""},
+		{"IPv6 only", head, reject + eth2, "eth2"},
+		{"unreachable", head, reject, ""},
+	} {
+		proc := t.TempDir()
+		if err := os.Mkdir(filepath.Join(proc, "net"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, text := range map[string]string{"route": tc.v4, "ipv6_route": tc.v6} {
+			if text == "" {
+				continue
+			}
+			if err := os.WriteFile(filepath.Join(proc, "net", name), []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, err := defaultRouteInterface(proc); got != tc.want || err != nil {
+			t.Errorf("%s: got %q, %v; want %q", tc.name, got, err, tc.want)
+		}
+	}
+}
+
+// Where NetworkManager has a connection of its own on the interface, its zone
+// is the one that comes back; else firewalld's saved one is.
+func TestFirewalldSavedZone(t *testing.T) {
+	for _, tc := range []struct {
+		name, device, connection, saved, want string
+	}{
+		{"NetworkManager's", "100 (connected)\nabc", "work", "drop", "work"},
+		{"NetworkManager's, the default", "100 (connected)\nabc", "", "drop", ""},
+		{"only shown by NetworkManager", "100 (connected (externally))\nabc", "", "drop", "drop"},
+		{"not managed by NetworkManager", "10 (unmanaged)", "", "drop", "drop"},
+	} {
+		fakeRunningFirewalld(t, map[string]string{
+			"getZoneOfInterface s eth0": `s "` + tc.saved + `"`,
+		})
+		dir := t.TempDir()
+		nmcli := "#!/bin/sh\ncase \"$*\" in\n*device\\ show\\ eth0) printf '%s\\n' '" + tc.device + "';;\n*connection\\ show\\ uuid\\ abc) echo '" + tc.connection + "';;\n*) exit 1;;\nesac\n"
+		if err := os.WriteFile(filepath.Join(dir, "nmcli"), []byte(nmcli), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		f := &fwd{c: &resource.Ctx{Context: t.Context()}, running: true, zone: "public"}
+		if got, err := f.savedZone("eth0"); got != tc.want || err != nil {
+			t.Errorf("%s: got %q, %v; want %q", tc.name, got, err, tc.want)
+		}
+	}
+}
+
 func TestSSHGuards(t *testing.T) {
 	fakeSSHD(t)
 	type rules = map[string]string
