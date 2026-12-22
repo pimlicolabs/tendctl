@@ -24,7 +24,7 @@ import (
 type KernelModuleSpec struct {
 	Name   string            `hcl:"name" json:"name" doc:"The module's name as /proc/modules lists it, such as \"br_netfilter\": letters, digits and \"_\". Not an alias."`
 	Params map[string]string `hcl:"params,optional" json:"params,omitempty" doc:"Parameters passed whenever the module loads, such as { numdummies = 2 }. If the module is loaded already they take effect at its next load, such as the next boot. Not for a module built into the kernel."`
-	Absent bool              `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the module is not loaded and cannot be: tend unloads it with rmmod, leaving the modules it pulled in loaded, and writes /etc/modprobe.d/tend-<name>.conf with \"blacklist <name>\" and \"install <name> /bin/false\". kmod runs only the first install command it reads for a module: tend fails when a file read before its own gives the module one that loads anything. Excludes params."`
+	Absent bool              `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the module is not loaded and cannot be: tend unloads it with rmmod, leaving the modules it pulled in loaded, and writes /etc/modprobe.d/tend-<name>.conf with \"blacklist <name>\" and \"install <name> /bin/false\". kmod runs only the first install command it reads for a module: when a file read before tend's gives it one, tend fails unless that runs /bin/false or /bin/true, with any arguments or # comment. It cannot tell whether another, such as /bin/echo, loads the module. Excludes params."`
 }
 
 var (
@@ -798,16 +798,22 @@ type modprobeConfig struct {
 	Install string
 }
 
-// noLoadCommands are install commands that load nothing, as CIS benchmarks
-// and Ubuntu block modules with them.
+// noLoadCommands are the programs of install commands that load nothing, as
+// CIS benchmarks and Ubuntu block modules with them.
 var noLoadCommands = []string{"/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true", "false", "true"}
 
 // installLoadsNothing reports whether kmod's install command for the module
-// is one that loads nothing. Without one, kmod loads the module.
+// is one that loads nothing: true or false, whatever its arguments, which
+// both ignore, as the shell that runs the command ignores a # comment.
+// Without an install command, kmod loads the module.
 func (cfg modprobeConfig) installLoadsNothing() bool {
 	_, rest := cutModprobeField(cfg.Install)
 	_, cmd := cutModprobeField(rest)
-	return cfg.Install != "" && slices.Contains(noLoadCommands, strings.TrimSpace(cmd))
+	program, args := cutModprobeField(cmd)
+	// Quotes are refused like the characters that start another command: a #
+	// inside them starts no comment.
+	args, _, _ = strings.Cut(strings.ReplaceAll(args, "\t", " "), " #")
+	return slices.Contains(noLoadCommands, program) && !strings.ContainsAny(args, ";&|`$()<>\"'\\\n")
 }
 
 // keepsFromBoot reports whether the configuration keeps a loadable module

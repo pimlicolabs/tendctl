@@ -560,15 +560,20 @@ kernel_module "dummy" {
 			}
 		}
 
-		h.sh("echo 'install dummy /bin/true' > " + conf)
-		if got := summary(h.apply(g)); got != "kernel_module.dummy:create" {
-			t.Fatalf("create: %s", got)
+		// The shell that runs the command ignores the comment.
+		for _, line := range []string{"install dummy /bin/true", "install dummy /bin/true # CIS", "install dummy /bin/true\t# CIS 1.1.1 (off)"} {
+			h.sh("echo " + quote(line) + " > " + conf)
+			if got := summary(h.apply(g)); got != "kernel_module.dummy:create" {
+				t.Fatalf("%s: create: %s", line, got)
+			}
+			kmIs(h, options, block)
+			h.sh("modprobe dummy")
+			if kmLive(h, "dummy") {
+				t.Fatalf("%s: modprobe dummy loaded dummy", line)
+			}
+			h.apply(h.graph(""))
 		}
-		kmIs(h, options, block)
-		h.sh("modprobe dummy")
-		if kmLive(h, "dummy") {
-			t.Fatal("modprobe dummy loaded dummy")
-		}
+		h.apply(g)
 
 		line := "install dummy /sbin/modprobe --ignore-install dummy"
 		h.sh("echo " + quote(line) + " > " + conf)
@@ -674,7 +679,7 @@ func TestKernelModuleInstallLoadsNothing(t *testing.T) {
 kernel_module "dummy" {
   name = "dummy"
 }`)
-		for _, line := range []string{"install dummy /bin/false", "install dummy /bin/true"} {
+		for _, line := range []string{"install dummy /bin/false", "install dummy /bin/true", "install dummy /bin/true # CIS", "install dummy /bin/true\t# CIS 1.1.1 (off)"} {
 			h.sh("echo " + quote(line) + " > " + conf)
 			err := kmApplyErr(h, g)
 			want := fmt.Sprintf(`module dummy has an install command that loads nothing (modprobe --showconfig lists %q), so systemd-modules-load cannot load it at boot`, line)
