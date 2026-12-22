@@ -107,11 +107,16 @@ func TestGemCommands(t *testing.T) {
 		t.Errorf("install from a source: %q, %+v", got, cmd)
 	}
 
-	cmd = gemUninstallCommand(user, st, "gist", "5.1.0")
+	cmd = gemUninstallCommand(user, st, "gist", "5.1.0", false)
 	// The directory as gem uninstall resolves it.
-	want = "uninstall --no-user-install --install-dir /srv/dev/.local/share/gem/ruby/3.2.0 --bindir /home/dev/.local/bin --no-format-executable --no-force --no-ignore-dependencies --executables --all --abort-on-dependent --version 5.1.0 gist"
+	want = "uninstall --no-user-install --install-dir /srv/dev/.local/share/gem/ruby/3.2.0 --bindir /home/dev/.local/bin --no-format-executable --no-force --no-ignore-dependencies --abort-on-dependent --executables --all --version 5.1.0 gist"
 	if got := gemArgs(cmd, "/home/dev/.local/bin"); got != want || cmd.User != "dev" || cmd.Dir != "" {
 		t.Errorf("uninstall: %q, %+v", got, cmd)
+	}
+	cmd = gemUninstallCommand(user, st, "gist", "5.1.0", true)
+	want = "uninstall --no-user-install --install-dir /srv/dev/.local/share/gem/ruby/3.2.0 --bindir /home/dev/.local/bin --no-format-executable --no-force --ignore-dependencies --no-executables --all --version 5.1.0 gist"
+	if got := gemArgs(cmd, "/home/dev/.local/bin"); got != want {
+		t.Errorf("uninstall after a failed install: %q", got)
 	}
 }
 
@@ -127,8 +132,6 @@ func TestParseGemProbe(t *testing.T) {
 		"tend-dependent\trails-html-sanitizer\t1.6.0\n" +
 		"tend-dependent\tloofah\t2.22.0\n" +
 		"tend-dependent\tloofah\t2.22.0\n" +
-		"tend-left\t/usr/local/share/gems/gems/nokogiri-1.16.0-arm64-darwin\n" +
-		"tend-left\t/usr/local/share/gems/cache/nokogiri-1.16.0-arm64-darwin.gem\n" +
 		"tend-source\tnokogiri\t1.16.0\n"
 	st, err := parseGemProbe(out)
 	if err != nil {
@@ -146,7 +149,6 @@ func TestParseGemProbe(t *testing.T) {
 			{Version: "1.0", Platform: "ruby", Here: true, SpecFile: "/s/nokogiri-1.0.gemspec", GemDir: "/g/nokogiri-1.0", Dir: "notdir", Commands: []gemCommand{{"one", "missing"}, {"two", "notfile"}}},
 		},
 		Dependents: []string{"rails-html-sanitizer 1.6.0", "loofah 2.22.0"},
-		Left:       []string{"/usr/local/share/gems/gems/nokogiri-1.16.0-arm64-darwin", "/usr/local/share/gems/cache/nokogiri-1.16.0-arm64-darwin.gem"},
 		Source:     "nokogiri 1.16.0",
 	}
 	if !gemStatesEqual(st, want) {
@@ -183,7 +185,7 @@ func TestParseGemProbe(t *testing.T) {
 		dirs + "tend-gem\t1.0\truby\t1\t/s\t/g\tok\t0\t\tgist\n",         // a command without its state
 		dirs + "tend-gem\t1.0\truby\t1\t/s\t/g\tok\t0\t\tgist\tbroken\n", // an unknown state
 		dirs + "tend-gem\t1.0\truby\t1\t/s\t/g\tgone\t0\t\n",             // an unknown state of the files
-		dirs + "tend-dependent\tx\n", dirs + "tend-left\t\n", dirs + "tend-left\t/a\t/b\n",
+		dirs + "tend-dependent\tx\n",
 	} {
 		if _, err := parseGemProbe(bad); err == nil {
 			t.Errorf("parseGemProbe(%q): no error", bad)
@@ -193,7 +195,7 @@ func TestParseGemProbe(t *testing.T) {
 
 func gemStatesEqual(a, b gemState) bool {
 	if a.Install != b.Install || a.UninstallDir != b.UninstallDir || a.Extensions != b.Extensions || a.Soname != b.Soname || a.Source != b.Source ||
-		!slices.Equal(a.Dependents, b.Dependents) || !slices.Equal(a.Left, b.Left) || len(a.Specs) != len(b.Specs) {
+		!slices.Equal(a.Dependents, b.Dependents) || len(a.Specs) != len(b.Specs) {
 		return false
 	}
 	for i := range a.Specs {
@@ -440,19 +442,32 @@ func TestGemProblems(t *testing.T) {
 	}
 }
 
-func TestGemLeft(t *testing.T) {
-	before := gemState{Install: "/g", Left: []string{"/g/gems/x-1.0-java"}}
-	after := gemState{Install: "/g", Extensions: "/e", Left: []string{
-		"/g/gems/x-1.0-java", // there before
-		"/g/gems/x-1.0", "/e/x-1.0", "/g/cache/x-1.0.gem",
-		"/g/cache/x-1.0.gem", // twice
-		"/etc", "/g",         // outside the directories, or one of them
-	}}
-	if got := gemLeft(before, after); !slices.Equal(got, []string{"/g/gems/x-1.0", "/e/x-1.0", "/g/cache/x-1.0.gem"}) {
-		t.Errorf("got %q", got)
+func TestGemNew(t *testing.T) {
+	before, err := parseGemEntries("a warning\ntend-entry\t/g/specifications/a-1.gemspec\ta\t1\ntend-entry\t/g/gems/a-1\ntend-entry\t/g/gems/broken-1\n")
+	if err != nil || !slices.Equal(before, []gemEntry{{"/g/specifications/a-1.gemspec", "a", "1"}, {"/g/gems/a-1", "", ""}, {"/g/gems/broken-1", "", ""}}) {
+		t.Fatalf("entries: %q, %v", before, err)
 	}
-	if got := gemLeft(after, after); got != nil {
-		t.Errorf("nothing new: %q", got)
+	for _, bad := range []string{"tend-entry\n", "tend-entry\t\n", "tend-entry\t/g\ta\n"} {
+		if _, err := parseGemEntries(bad); err == nil {
+			t.Errorf("parseGemEntries(%q): no error", bad)
+		}
+	}
+	after := append([]gemEntry{
+		{"/g/specifications/a-1-java.gemspec", "a", "1"}, // another platform of one that was there
+		{"/g/specifications/a-2.gemspec", "a", "2"},
+		{"/g/specifications/a-2-java.gemspec", "a", "2"},
+		{"/g/gems/a-2", "", ""},
+		{"/e/c-1", "", ""},
+	}, before...)
+	gems, paths := gemNew(before, after)
+	if !slices.Equal(gems, after[1:2]) {
+		t.Errorf("gems: %q", gems)
+	}
+	if !slices.Equal(paths, []string{after[0].Path, after[1].Path, after[2].Path, "/g/gems/a-2", "/e/c-1"}) {
+		t.Errorf("paths: %q", paths)
+	}
+	if gems, paths := gemNew(after, after); gems != nil || paths != nil {
+		t.Errorf("nothing new: %q, %q", gems, paths)
 	}
 }
 
@@ -476,11 +491,12 @@ func TestGemRemoveOwn(t *testing.T) {
 	install := filepath.Join(home, "gems")
 	mine := func(exe string) string { return "load Gem.activate_bin_path('gist', '" + exe + "', version)\n" }
 	files := map[string]string{
-		filepath.Join(install, "bin/gist"):  mine("gist"),
-		filepath.Join(home, "bin/gist"):     mine("gist"),
-		filepath.Join(home, "bin/other"):    mine("other"), // not among exes
-		filepath.Join(home, "bin/script"):   "#!/bin/sh\n",
-		filepath.Join(install, "bin/taken"): "load Gem.activate_bin_path('taken', 'taken', version)\n",
+		filepath.Join(install, "bin/gist"):     mine("gist"),
+		filepath.Join(home, "bin/gist"):        mine("gist"),
+		filepath.Join(home, ".local/bin/gist"): mine("gist"),
+		filepath.Join(home, "bin/other"):       mine("other"), // not among exes
+		filepath.Join(home, "bin/script"):      "#!/bin/sh\n",
+		filepath.Join(install, "bin/taken"):    "load Gem.activate_bin_path('taken', 'taken', version)\n",
 	}
 	for p, content := range files {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
