@@ -46,9 +46,10 @@ type Ctx struct {
 	// (absent).
 	Declared map[string]any
 	// Log reports progress to the person running tend.
-	Log  func(msg string)
-	once map[string]error
-	kept map[string]string
+	Log    func(msg string)
+	once   map[string]error
+	kept   map[string]string
+	values map[string]any
 }
 
 // Once runs fn the first time key is seen in this run and returns its
@@ -82,6 +83,22 @@ func (c *Ctx) Keep(key string, fn func() (string, error)) (string, error) {
 	}
 	c.kept[key] = v
 	return v, nil
+}
+
+// RunValue returns the value of type T that this run keeps under key, the
+// zero value until an operation changes it: what one resource's operation
+// leaves for another's later in the same run, such as the packages a
+// removal kept because others leaving after it still needed them.
+func RunValue[T any](c *Ctx, key string) *T {
+	if v, ok := c.values[key].(*T); ok {
+		return v
+	}
+	if c.values == nil {
+		c.values = map[string]any{}
+	}
+	v := new(T)
+	c.values[key] = v
+	return v
 }
 
 // Logf reports progress.

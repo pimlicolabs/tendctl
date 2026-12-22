@@ -324,6 +324,24 @@ func TestKeep(t *testing.T) {
 	}
 }
 
+func TestRunValue(t *testing.T) {
+	c := &Ctx{Context: context.Background()}
+	if v := RunValue[[]string](c, "k"); *v != nil {
+		t.Fatalf("first = %q, want the zero value", *v)
+	}
+	*RunValue[[]string](c, "k") = append(*RunValue[[]string](c, "k"), "a")
+	if v := RunValue[[]string](c, "k"); !slices.Equal(*v, []string{"a"}) {
+		t.Errorf("kept = %q", *v)
+	}
+	// Keys are apart, and each run has its own.
+	if v := RunValue[[]string](c, "other"); *v != nil {
+		t.Errorf("other key = %q", *v)
+	}
+	if v := RunValue[[]string](&Ctx{}, "k"); *v != nil {
+		t.Errorf("new run = %q", *v)
+	}
+}
+
 func TestSwitchTo(t *testing.T) {
 	u := self(t)
 	if attr, err := switchTo(u); err != nil || attr != nil {
