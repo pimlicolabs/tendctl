@@ -53,6 +53,12 @@ directory "data" {
   one family has. `host.selinux` is `"enforcing"`, `"permissive"` or
   `"disabled"`, for `when = host.selinux != "disabled"` on resources that need
   SELinux.
+- A number written for a string attribute is its text (`content = 42` is
+  `"42"`). A number written otherwise than it reads, such as `3.10` (the
+  number 3.1), `0644` or `1.0`, is an error wherever it is, in a local, a
+  variable's default or a template too, since only the number would be
+  kept: quote it for text, as in `version = "3.10"`, or write the number
+  as it reads.
 - `variable` blocks take values from `--var name=value` or the environment
   (`TEND_VAR_<name>`); one without a default is required. `locals` blocks name
   shared values.
@@ -75,7 +81,7 @@ directory "data" {
   `directory`, `symlink`, `download`, `archive`, `apt_repository`,
   `apt_package`, `debconf`, `dnf_package`, `dnf_repository`,
   `snap_package`, `flatpak_remote`, `flatpak_package`, `python_venv`,
-  `pip_package`, `pipx_package`, `uv_tool`, `group`, `user`,
+  `pip_package`, `pipx_package`, `uv_tool`, `uv_python`, `group`, `user`,
   `authorized_key`, `known_host`, `git_config`, `git_repo`,
   `git_bare_repo`, `exec`, `systemd_service`, `cron_job`, `cron_env`,
   `supervisor_program`, `hostname`, `hosts_entry`, `timezone`, `locale`,

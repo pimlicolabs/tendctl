@@ -220,6 +220,111 @@ systemd_service "s" {
 	}
 }
 
+// TestNumbersForStrings: a number written as it reads is that number, and
+// as a string its text; one written otherwise, such as 3.10 (the number
+// 3.1), is an error wherever it is, since HCL keeps only the number: on the
+// attribute, through a local, a variable's default, for_each or a template,
+// and in a number context too.
+func TestNumbersForStrings(t *testing.T) {
+	for src, want := range map[string]string{
+		`uv_python "py" { version = 3.10 }`:  `3.10 is a number, which reads as 3.1: write "3.10", in quotes, for text, or 3.1 for the number`,
+		`uv_python "py" { version = 3.120 }`: `3.120 is a number, which reads as 3.12: write "3.120", in quotes, for text, or 3.12 for the number`,
+		`file "a" {
+  path    = "/a"
+  content = ""
+  mode    = 0644
+}`: `0644 is a number, which reads as 644: write "0644", in quotes, for text, or 644 for the number`,
+		`exec "a" {
+  command = "true"
+  creates = "/a"
+  env     = { RATIO = 1.50 }
+}`: `1.50 is a number, which reads as 1.5: write "1.50", in quotes, for text, or 1.5 for the number`,
+		`directory "a" {
+  path          = "/a"
+  purge_exclude = ["x", 1.0]
+}`: `1.0 is a number, which reads as 1: write "1.0", in quotes, for text, or 1 for the number`,
+		`locals { py = 3.10 }
+uv_python "py" { version = local.py }`: `main.hcl:1,15-19: 3.10 is a number`,
+		`variable "py" { default = 3.10 }
+uv_python "py" { version = var.py }`: `main.hcl:1,27-31: 3.10 is a number`,
+		`uv_python "py" {
+  for_each = { a = 3.10 }
+  version  = each.value
+}`: `main.hcl:2,20-24: 3.10 is a number`,
+		`uv_python "py" { version = "${3.10}" }`:          `main.hcl:1,31-35: 3.10 is a number`,
+		`uv_python "py" { version = format("%v", 3.10) }`: `main.hcl:1,41-45: 3.10 is a number`,
+		// A number context: the number is right, but its text is not.
+		`archive "a" {
+  path             = "/a"
+  source           = "/a.tar.gz"
+  sha256           = "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
+  strip_components = 1.0
+}`: `1.0 is a number, which reads as 1: write "1.0", in quotes, for text, or 1 for the number`,
+		`locals { new = 24.10 }
+file "a" {
+  path    = "/a"
+  content = ""
+  when    = 24.04 < local.new
+}`: `24.10 is a number, which reads as 24.1`,
+		`user "a" {
+  name = "a"
+  uid  = 1e3
+}`: `1e3 is a number, which reads as 1000: write "1e3", in quotes, for text, or 1000 for the number`,
+	} {
+		_, err := load(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": src})}, Facts: testFacts})
+		if !strings.Contains(err, want) {
+			t.Errorf("%s:\nerror %q does not contain %q", src, err, want)
+		}
+	}
+	// A number written as it reads is that number, and as a string its
+	// text, wherever it comes from.
+	g, err := load(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": `
+locals { py = 3.13 }
+variable "workers" { default = 4 }
+uv_python "py" { version = 3.12 }
+uv_python "local" {
+  user    = "a"
+  version = local.py
+}
+uv_python "each" {
+  for_each = { b = 3.11 }
+  user     = each.key
+  version  = "${each.value}"
+}
+file "a" {
+  path    = "/a"
+  content = 42
+}
+exec "a" {
+  command      = "true"
+  creates      = "/a"
+  irreversible = true
+  env          = { WORKERS = var.workers, OFFSET = -1, RATIO = 0.5 }
+}
+user "a" {
+  name = "a"
+  uid  = 1000
+}
+`})}, Facts: testFacts})
+	if err != "" {
+		t.Fatal(err)
+	}
+	for addr, want := range map[string]string{`uv_python.py`: "3.12", `uv_python.local`: "3.13", `uv_python.each["b"]`: "3.11"} {
+		if v := spec(t, g, addr)["version"]; v != want {
+			t.Errorf("%s: version %v, want %s", addr, v, want)
+		}
+	}
+	if c := spec(t, g, "file.a")["content"]; c != "42" {
+		t.Errorf("content = 42: %v", c)
+	}
+	if e := spec(t, g, "exec.a")["env"].(map[string]any); e["WORKERS"] != "4" || e["OFFSET"] != "-1" || e["RATIO"] != "0.5" {
+		t.Errorf("env: %v", e)
+	}
+	if u := spec(t, g, "user.a")["uid"]; u != 1000.0 {
+		t.Errorf("uid: %v", u)
+	}
+}
+
 // TestDependsOnDisabledBlocks: depends_on and triggers naming a disabled
 // block, or a disabled instance of a for_each block, add nothing and are
 // no error, so a config can list the tool of each family (E6).
