@@ -1,0 +1,783 @@
+package e2e
+
+import (
+	"context"
+	"crypto/rsa"
+	"encoding/base64"
+	"fmt"
+	"math/big"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+)
+
+// Public keys made with ssh-keygen; akEd25519's fingerprint is
+// SHA256:rvImtSndnVNL49HhqE6rvz4RcQgahHH/uWeZuo7rWis.
+const (
+	akEd25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIcBZLkUtWYH/wAfDxSV4KVs6zaBcYhCyhoZR8isnTnq"
+	akECDSA   = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBD4GxnD5FsUhip6c2c4NPd+nz272WUh4SPyUiRXs4dIxWNY3BKnJUvwP5elba2e6pLQTIE0gpFFa9xa9LApDCXM="
+	akRSA     = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCpqZ3rSAnPobCbSis1Ezou4A0Gjsfm7I9VLC3fbWUtZ/coEM/f1z7OoHUvrPOhr7xTs8x995QEFS1fvkW6zam/0isQDQghVB7vBzatzg7uU5VInS+22KWvAewzs0WBOj5kJcCkT01GmEvv/XRLZQlHRbTT3KsLE9g2Mvw7/LJbqU2ngS+nAStsB68tuU7ClklvemMp25qY23y8O5Hn4KUBEwR4HOzaWKHp/4dSXXN6SWHJc1XLm42webaiQ9Y5NuVpPy1ezHxIBTjmWzbljKoSbGwSiLrgbgozccerU7ZXzBxqi6RToA5hOPNaMQP8nun5swd3gWDfUxA4sIfsjqQx"
+)
+
+// akKeys is the path of user's authorized_keys.
+func akKeys(user string) string { return "/home/" + user + "/.ssh/authorized_keys" }
+
+// akWrite writes content to path, byte for byte, owned by user with mode,
+// as a fixture; the directories on the way are made the user's, 0700.
+func akWrite(h *host, user, path, content, mode string) {
+	h.t.Helper()
+	dir := path[:strings.LastIndex(path, "/")]
+	h.fixture(fmt.Sprintf("install -d -m 0700 -o %[1]s -g %[1]s %[2]s && echo '%[3]s' | base64 -d > %[4]s && chown %[1]s:%[1]s %[4]s && chmod %[5]s %[4]s",
+		user, dir, base64.StdEncoding.EncodeToString([]byte(content)), path, mode), "rm -f "+path)
+}
+
+// akSet rewrites path's content in place, as a person editing it would.
+func akSet(h *host, path, content string) {
+	h.t.Helper()
+	h.sh("echo '" + base64.StdEncoding.EncodeToString([]byte(content)) + "' | base64 -d > " + path)
+}
+
+// akApplyErr plans and applies g, and returns the apply's error.
+func akApplyErr(h *host, g *graph.Graph) error {
+	h.t.Helper()
+	_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+	return err
+}
+
+// akDiff is a change's or drift's diff as "attr: old -> new" lines.
+func akDiff(d []engine.FieldDiff) string {
+	var out []string
+	for _, f := range d {
+		out = append(out, fmt.Sprintf("%s: %v -> %v", f.Attr, f.Old, f.New))
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestAuthorizedKeyLifecycle(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tend-ak")
+		keys := akKeys("tend-ak")
+		cfg := func(attrs string) *graph.Graph {
+			return h.graph(`
+authorized_key "alice" {
+  user = "tend-ak"
+  key  = "` + akEd25519 + ` alice@example\n"
+  ` + attrs + `
+}`)
+		}
+		content := func(want string) {
+			t.Helper()
+			if got := h.sh("cat " + keys); got != want {
+				t.Fatalf("authorized_keys: %q, want %q", got, want)
+			}
+		}
+
+		p := h.apply(cfg(`options = ["no-pty"]`))
+		if got := summary(p); got != "authorized_key.alice:create" {
+			t.Fatalf("got %s", got)
+		}
+		if id := p.Changes[0].ID; id != "tend-ak: SHA256:rvImtSndnVNL49HhqE6rvz4RcQgahHH/uWeZuo7rWis" {
+			t.Fatalf("id %q", id)
+		}
+		if got := h.sh("stat -c '%a %U %G' /home/tend-ak/.ssh " + keys); got != "700 tend-ak tend-ak\n600 tend-ak tend-ak\n" {
+			t.Fatalf("modes: %q", got)
+		}
+		content("no-pty " + akEd25519 + " alice@example\n")
+
+		// Other options rewrite the line in place.
+		restricted := `options = ["restrict", "command=\"echo hi\""]`
+		p = h.apply(cfg(restricted))
+		if got := summary(p); got != "authorized_key.alice:update" || akDiff(p.Changes[0].Diff) != `options: [no-pty] -> [restrict command="echo hi"]` {
+			t.Fatalf("got %s %s", got, akDiff(p.Changes[0].Diff))
+		}
+		const line = `restrict,command="echo hi" ` + akEd25519 + " alice@example\n"
+		content(line)
+
+		// Options changed by hand are drift, and set back.
+		akSet(h, keys, "no-pty "+akEd25519+" alice@example\n")
+		p = h.plan(cfg(restricted))
+		if len(p.Drift) != 1 || akDiff(p.Drift[0].Diff) != `options: [restrict command="echo hi"] -> [no-pty]` || summary(p) != "authorized_key.alice:update" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(cfg(restricted))
+		content(line)
+
+		// A copy added by hand is drift, and deleted.
+		h.sh("echo '" + akEd25519 + " copy' >> " + keys)
+		p = h.plan(cfg(restricted))
+		if len(p.Drift) != 1 || akDiff(p.Drift[0].Diff) != "lines: 1 -> 2" || summary(p) != "authorized_key.alice:update" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(cfg(restricted))
+		content(line)
+
+		// A line deleted by hand is gone, and added again.
+		akSet(h, keys, "")
+		p = h.plan(cfg(restricted))
+		if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "authorized_key.alice:create" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(cfg(restricted))
+		content(line)
+
+		// absent deletes it: an update.
+		p = h.apply(cfg("absent = true"))
+		if got := summary(p); got != "authorized_key.alice:update" || !strings.Contains(akDiff(p.Changes[0].Diff), "lines: 1 -> 0") {
+			t.Fatalf("got %s %s", got, akDiff(p.Changes[0].Diff))
+		}
+		content("")
+
+		// Removing it deletes the file and ~/.ssh tend created.
+		if got := summary(h.apply(h.graph(""))); got != "authorized_key.alice:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if h.exists("/home/tend-ak/.ssh") {
+			t.Fatalf("~/.ssh left: %s", h.sh("ls -la /home/tend-ak/.ssh"))
+		}
+	})
+}
+
+func TestAuthorizedKeyAdoptedIsRestored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tend-ak")
+		keys := akKeys("tend-ak")
+		// Ansible's existing_authorized_keys, another key, the key with
+		// another comment, and again with options, without a final
+		// newline.
+		const theirs = "# I like candy\nssh-rsa somekeydata somekeyalias\n# It is a very pleasant temperature outside today.\nssh-rsa otherkeydata otherkeyalias\n" + akRSA + " other@host\n"
+		akWrite(h, "tend-ak", keys, theirs+akEd25519+" old\n"+`from="10.9.9.9" `+akEd25519, "0644")
+		h.sh("chmod 0755 /home/tend-ak/.ssh")
+		meta := func() string { return h.sh("stat -c '%a %U %G' /home/tend-ak/.ssh " + keys) }
+		label := func() string {
+			if h.selinux() {
+				return h.sh("stat -c %C /home/tend-ak/.ssh " + keys)
+			}
+			return ""
+		}
+		before, beforeMeta, beforeLabel := h.sh("sha256sum "+keys), meta(), label()
+		if beforeMeta != "755 tend-ak tend-ak\n644 tend-ak tend-ak\n" {
+			t.Fatalf("fixture: %q", beforeMeta)
+		}
+		kept := func() {
+			t.Helper()
+			if got := meta(); got != beforeMeta {
+				t.Fatalf("modes: %q, want %q", got, beforeMeta)
+			}
+			if got := label(); got != beforeLabel {
+				t.Fatalf("labels: %q, want %q", got, beforeLabel)
+			}
+		}
+
+		p := h.apply(h.graph(`
+authorized_key "alice" {
+  user    = "tend-ak"
+  key     = "` + akEd25519 + ` alice@example"
+  options = ["from=\"10.0.0.0/8\""]
+}`))
+		if got := summary(p); got != "authorized_key.alice:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		if got := akDiff(p.Changes[0].Diff); got != "comment: old -> alice@example\nlines: 2 -> 1\noptions: [] -> [from=\"10.0.0.0/8\"]" {
+			t.Fatalf("diff:\n%s", got)
+		}
+		if got := h.sh("cat " + keys); got != theirs+`from="10.0.0.0/8" `+akEd25519+" alice@example\n" {
+			t.Fatalf("authorized_keys: %q", got)
+		}
+		kept()
+
+		h.apply(h.graph(""))
+		if got := h.sh("sha256sum " + keys); got != before {
+			t.Fatalf("not restored: %q", h.sh("cat "+keys))
+		}
+		kept()
+	})
+}
+
+func TestAuthorizedKeyAbsent(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tend-ak")
+		h.user("tend-ak-nossh")
+		keys := akKeys("tend-ak")
+		const rest = akRSA + " other\n# a comment\n"
+		akWrite(h, "tend-ak", keys, akRSA+" other\n"+akEd25519+" old\n# a comment\nno-pty "+akEd25519+"\n", "0600")
+		before := h.sh("sha256sum " + keys)
+		// The key is revoked for a user without ~/.ssh, and for one who
+		// does not exist.
+		g := h.graph(`
+authorized_key "revoked" {
+  for_each = toset(["tend-ak", "tend-ak-nossh", "tend-ak-nobody"])
+  user     = each.key
+  key      = "` + akEd25519 + ` departed@example"
+  absent   = true
+}`)
+		p := h.apply(g)
+		if got := summary(p); got != `authorized_key.revoked["tend-ak"]:create(adopt) authorized_key.revoked["tend-ak-nobody"]:create(adopt) authorized_key.revoked["tend-ak-nossh"]:create(adopt)` {
+			t.Fatalf("got %s", got)
+		}
+		for _, c := range p.Changes {
+			want := ""
+			if c.Address == `authorized_key.revoked["tend-ak"]` {
+				want = "lines: 2 -> 0"
+			}
+			if got := akDiff(c.Diff); got != want {
+				t.Fatalf("%s: diff %q, want %q", c.Address, got, want)
+			}
+		}
+		if got := h.sh("cat " + keys); got != rest {
+			t.Fatalf("authorized_keys: %q", got)
+		}
+		if h.exists("/home/tend-ak-nossh/.ssh") {
+			t.Fatal("~/.ssh created for an absent key")
+		}
+
+		// A key that comes back is drift, and deleted again.
+		h.sh("echo '" + akEd25519 + " again' >> " + keys)
+		p = h.plan(g)
+		if len(p.Drift) != 1 || akDiff(p.Drift[0].Diff) != "lines: 0 -> 1" || summary(p) != `authorized_key.revoked["tend-ak"]:update` {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(g)
+		if got := h.sh("cat " + keys); got != rest {
+			t.Fatalf("authorized_keys: %q", got)
+		}
+
+		// Removing it puts back the lines it deleted, where they were.
+		h.apply(h.graph(""))
+		if got := h.sh("sha256sum " + keys); got != before {
+			t.Fatalf("not restored: %q", h.sh("cat "+keys))
+		}
+		if h.exists("/home/tend-ak-nossh/.ssh") {
+			t.Fatal("~/.ssh created at removal")
+		}
+	})
+}
+
+func TestAuthorizedKeyInputs(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const k, other = akEd25519, akRSA + " bob"
+		const candy = "# I like candy\nssh-rsa somekeydata somekeyalias\n"
+		inputs := []struct {
+			name, orig, key, options, want string
+			adopt                          bool
+			// restored is the file after removal; orig when empty.
+			restored string
+		}{
+			// Ansible's.
+			{"quoted", candy, k + " root@testing", `["command=\"echo foo 'bar baz'\""]`, candy + `command="echo foo 'bar baz'" ` + k + " root@testing\n", false, ""},
+			{"command", "", k + " root@testing", `["no-port-forwarding", "command=\"/bin/true\""]`, `no-port-forwarding,command="/bin/true" ` + k + " root@testing\n", false, ""},
+			{"permitopen", "no-pty " + k + " root@testing\n", k + " root@testing", `["permitopen=\"a:1\"", "permitopen=\"b:2\""]`, `permitopen="a:1",permitopen="b:2" ` + k + " root@testing\n", true, ""},
+			{"comment", k + " root@testing foo bar baz\n", k + " root@testing foo bar baz", "[]", k + " root@testing foo bar baz\n", true, ""},
+			// pyinfra's: present already; no final newline.
+			{"present", k + " alice\n" + other + "\n", k + " alice", "[]", k + " alice\n" + other + "\n", true, ""},
+			{"noeol", other, k + " alice", "[]", other + "\n" + k + " alice\n", false, other + "\n"},
+			// CRLF, blanks and tabs; a key in a comment is no key.
+			{"crlf", other + "\r\n\t# " + k + "\r\n \t" + k + "\told\r\n", k + " new", "[]", other + "\r\n\t# " + k + "\r\n" + k + " new\r\n", true, ""},
+		}
+		var cfg strings.Builder
+		for _, in := range inputs {
+			user := "tend-ak-" + in.name
+			h.user(user)
+			akWrite(h, user, akKeys(user), in.orig, "0600")
+			fmt.Fprintf(&cfg, "authorized_key %q {\n  user    = %q\n  key     = %q\n  options = %s\n}\n", in.name, user, in.key, in.options)
+		}
+		p := h.apply(h.graph(cfg.String()))
+		actions := map[string]bool{}
+		for _, c := range p.Changes {
+			actions[strings.TrimPrefix(c.Address, "authorized_key.")] = c.Adopt
+		}
+		for _, in := range inputs {
+			if adopt, ok := actions[in.name]; !ok || adopt != in.adopt {
+				t.Errorf("%s: planned %v, adopt %v: %s", in.name, ok, adopt, summary(p))
+			}
+			if got := h.sh("cat " + akKeys("tend-ak-"+in.name)); got != in.want {
+				t.Errorf("%s: %q, want %q", in.name, got, in.want)
+			}
+		}
+
+		h.apply(h.graph(""))
+		for _, in := range inputs {
+			want := in.restored
+			if want == "" {
+				want = in.orig
+			}
+			if got := h.sh("cat " + akKeys("tend-ak-"+in.name)); got != want {
+				t.Errorf("%s: restored %q, want %q", in.name, got, want)
+			}
+		}
+	})
+}
+
+// Lines that hold the key's data but that sshd reads as another key's, or
+// as no key, are not the key's: absent leaves them, and the key is added
+// after them. A signature algorithm before the RSA key's data is that key,
+// for sshd and for tend.
+func TestAuthorizedKeyLinesOfOtherKeys(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		ed, rsa := strings.Fields(akEd25519)[1], strings.Fields(akRSA)[1]
+		// The RSA key's line, whose forced command holds the ed25519 data;
+		// then lines sshd skips: the data without its type, or with
+		// another type or a short name.
+		others := `command="/usr/local/bin/audit ` + ed + ` --strict" ` + akRSA + " rsa-owner\nno-pty " + ed + " alice\nrestrict " + ed + "\nssh-rsa " + ed + "\nED25519 " + ed + "\n"
+		const alias = "rsa-sha2-512 "
+		files := map[string]string{"tend-ak": others, "tend-ak-2": others, "tend-ak-alias": alias + rsa + " alias\n"}
+		for u, content := range files {
+			h.user(u)
+			akWrite(h, u, akKeys(u), content, "0600")
+		}
+		p := h.apply(h.graph(`
+authorized_key "revoked" {
+  user   = "tend-ak"
+  key    = "` + akEd25519 + `"
+  absent = true
+}
+
+authorized_key "added" {
+  user = "tend-ak-2"
+  key  = "` + akEd25519 + ` added"
+}
+
+authorized_key "alias" {
+  user = "tend-ak-alias"
+  key  = "` + akRSA + ` alias"
+}`))
+		changes := map[string]string{}
+		for _, c := range p.Changes {
+			changes[c.Address] = fmt.Sprintf("%s adopt=%v [%s]", c.Action, c.Adopt, akDiff(c.Diff))
+		}
+		for addr, want := range map[string]string{
+			"authorized_key.revoked": "create adopt=true []",
+			"authorized_key.alias":   "create adopt=true []",
+		} {
+			if changes[addr] != want {
+				t.Errorf("%s: %s, want %s", addr, changes[addr], want)
+			}
+		}
+		if got := changes["authorized_key.added"]; !strings.HasPrefix(got, "create adopt=false") {
+			t.Errorf("added: %s, want a new create", got)
+		}
+		check := func(added string) {
+			t.Helper()
+			for u, content := range files {
+				if u == "tend-ak-2" {
+					content += added
+				}
+				if got := h.sh("cat " + akKeys(u)); got != content {
+					t.Errorf("%s: %q, want %q", u, got, content)
+				}
+			}
+		}
+		check(akEd25519 + " added\n")
+		h.apply(h.graph(""))
+		check("")
+	})
+}
+
+// Option values sshd refuses, so that the key would log nobody in: the
+// config fails to load, naming the option. The from= addresses are in
+// forms glibc's getaddrinfo reads (127.1 is 127.0.0.1, 010 is 8, 0x7f is
+// 127), or have a zone glibc resolves, or a mask sshd reads as /8: each
+// leaves host bits set, and sshd fails every login with "invalid from
+// criteria", the valid pattern beside it included.
+func TestAuthorizedKeyOptionValuesSshdRefuses(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cfg := func(key, options string) string {
+			return `
+authorized_key "k" {
+  user    = "tend-ak"
+  key     = "` + key + `"
+  options = [` + options + `]
+}`
+		}
+		for _, o := range []string{
+			`expiry-time="2030-01-01"`, `expiry-time="20300101Z"`, `tunnel="tun0"`, `permitopen="db.internal"`,
+			`permitlisten="localhost"`, `environment="DEBUG"`, `from="10.0.0.1/8"`,
+			`from="127.1/8"`, `from="10.1/16,127.0.0.0/8"`, `from="010.0.0.1/8,127.0.0.0/8"`, `from="0x7f.0.0.1/8"`,
+			`from="fe80::1%lo/64,127.0.0.0/8"`, `from="127.0.0.1/+8,127.0.0.0/8"`,
+		} {
+			err := fileBlockLoadErr(h, cfg(akEd25519, strconv.Quote(o)))
+			if want := "authorized_key.k: options: " + strconv.Quote(o) + ": "; !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: err = %v, want %q", o, err, want)
+			}
+		}
+		// sshd denies a key with principals that is not a CA ("principals
+		// on non-CA key").
+		err := fileBlockLoadErr(h, cfg(akEd25519, `"no-pty", "principals=\"tend\""`))
+		if want := "authorized_key.k: options: principals needs cert-authority"; !strings.Contains(err.Error(), want) {
+			t.Errorf("principals: err = %v, want %q", err, want)
+		}
+	})
+}
+
+// akRSAKey is an ssh-rsa public key whose modulus has the given bits:
+// 2^(bits-1)+1, no real key, but one that parsers read like any other.
+func akRSAKey(t *testing.T, bits int) string {
+	n := new(big.Int).Lsh(big.NewInt(1), uint(bits-1))
+	pub, err := ssh.NewPublicKey(&rsa.PublicKey{N: n.Or(n, big.NewInt(1)), E: 65537})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub.Type() + " " + base64.StdEncoding.EncodeToString(pub.Marshal())
+}
+
+// OpenSSH reads no RSA key under 1024 bits: sshd skips its line, which
+// would be pinned and do nothing. The host's own parser (ssh-keygen -l
+// uses sshkey_read, as sshd does) refuses those the config cannot load,
+// and reads the smallest one the config takes, as tend writes it.
+func TestAuthorizedKeyRSASizes(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		if h.family == "debian" {
+			h.install("openssh-client")
+		} else {
+			h.install("openssh-clients")
+		}
+		h.user("tend-ak")
+		h.fixture("true", "rm -f /root/tend-ak-rsa.pub")
+		cfg := func(key string) string {
+			return `
+authorized_key "k" {
+  user = "tend-ak"
+  key  = "` + key + `"
+}`
+		}
+		for _, bits := range []int{768, 1023} {
+			key := akRSAKey(t, bits)
+			h.sh("echo '" + key + "' > /root/tend-ak-rsa.pub")
+			if out, err := h.root("ssh-keygen -lf /root/tend-ak-rsa.pub").CombinedOutput(); err == nil {
+				t.Errorf("%d bits: ssh-keygen -l read it: %s", bits, out)
+			}
+			err := fileBlockLoadErr(h, cfg(key))
+			if want := fmt.Sprintf("authorized_key.k: key: invalid ssh-rsa key: its modulus has %d bits", bits); !strings.Contains(err.Error(), want) {
+				t.Errorf("%d bits: err = %v, want %q", bits, err, want)
+			}
+		}
+		if got := summary(h.apply(h.graph(cfg(akRSAKey(t, 1024))))); got != "authorized_key.k:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("ssh-keygen -lf " + akKeys("tend-ak")); !strings.HasPrefix(got, "1024 SHA256:TmSdNd3srqMNoW9o0wUlDDpp95ZqXdroNK3QuD6eWjI ") {
+			t.Fatalf("ssh-keygen -l: %q", got)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
+func TestAuthorizedKeyLogsIn(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		port := "22"
+		if h.family == "debian" {
+			h.install("openssh-server", "openssh-client")
+		} else {
+			h.install("openssh-server", "openssh-clients")
+		}
+		if !h.shared {
+			// Containers run no init: sshd by hand, without PAM, whose
+			// sessions fail in the RHEL images.
+			port = "2222"
+			h.sh("ssh-keygen -A >/dev/null && mkdir -p /run/sshd && /usr/sbin/sshd -p 2222 -o UsePAM=no")
+		}
+		h.user("tend-ak-login")
+		// A login on a droplet starts the user's systemd instance, which
+		// outlives the session for a while: end it before the user goes.
+		h.fixture("true", "loginctl terminate-user tend-ak-login 2>/dev/null; for i in $(seq 50); do pgrep -u tend-ak-login >/dev/null || exit 0; sleep 0.2; done; pkill -KILL -u tend-ak-login; sleep 1")
+		// An account with no password, which sshd without PAM refuses as
+		// locked otherwise.
+		h.sh("usermod -p '*' tend-ak-login")
+		h.fixture("ssh-keygen -q -t ed25519 -N '' -C tend-ak-login -f /root/tend-ak-id", "rm -f /root/tend-ak-id /root/tend-ak-id.pub")
+		pub := strings.TrimSpace(h.sh("cat /root/tend-ak-id.pub"))
+
+		cfg := `
+authorized_key "login" {
+  user    = "tend-ak-login"
+  key     = "` + pub + `"
+  options = ["command=\"echo via-tend\""]
+}
+`
+		if got := summary(h.apply(h.graph(cfg))); got != "authorized_key.login:create" {
+			t.Fatalf("got %s", got)
+		}
+		login := func(id string) string {
+			t.Helper()
+			cmd := "ssh -i " + id + " -p " + port + " -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR tend-ak-login@127.0.0.1 echo in"
+			var out []byte
+			var err error
+			for range 20 { // sshd starting
+				if out, err = h.root(cmd).CombinedOutput(); err == nil || strings.Contains(string(out), "Permission denied") {
+					break
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+			if err != nil {
+				t.Errorf("login with %s: %v: %s", id, err, out)
+			}
+			return string(out)
+		}
+		if out := login("/root/tend-ak-id"); out != "via-tend\n" {
+			t.Fatalf("login: %q", out)
+		}
+
+		// Values at the edges of what Normalize takes are taken by sshd:
+		// a key with each logs in.
+		values := []string{
+			`expiry-time="20991231"`, `expiry-time="209912312359"`, `expiry-time="20991231235959"`,
+			`tunnel="any"`, `tunnel="2147483645"`,
+			`permitopen="[::1]:5432"`, `permitopen="db.internal:*"`, `permitopen="db/5432"`,
+			`permitlisten="8080"`, `permitlisten="*"`,
+			`environment="TEND_1=a b"`,
+			`from="127.0.0.0/8,!10.0.0.1,*.example.com"`,
+			// inet_aton's forms, read by glibc: 127.0.0.0/8 and 127.0.0.1.
+			`from="127.0/8"`, `from="0x7f.0.0.1"`,
+			`from="fe80::%lo/64,127.0.0.0/8"`,
+		}
+		h.fixture(fmt.Sprintf("for i in $(seq 0 %d); do ssh-keygen -q -t ed25519 -N '' -f /root/tend-ak-v$i; done", len(values)-1), "rm -f /root/tend-ak-v*")
+		for i, v := range values {
+			pub := strings.TrimSpace(h.sh(fmt.Sprintf("cat /root/tend-ak-v%d.pub", i)))
+			cfg += fmt.Sprintf("\nauthorized_key \"v%d\" {\n  user    = \"tend-ak-login\"\n  key     = %q\n  options = [%s]\n}\n", i, pub, strconv.Quote(v))
+		}
+		// principals beside cert-authority: a certificate the CA key
+		// signed for the user logs in (ssh loads tend-ak-c-cert.pub).
+		h.fixture("ssh-keygen -q -t ed25519 -N '' -f /root/tend-ak-ca && ssh-keygen -q -t ed25519 -N '' -f /root/tend-ak-c && ssh-keygen -q -s /root/tend-ak-ca -I tend -n tend-ak-login /root/tend-ak-c.pub",
+			"rm -f /root/tend-ak-ca /root/tend-ak-ca.pub /root/tend-ak-c /root/tend-ak-c.pub /root/tend-ak-c-cert.pub")
+		cfg += fmt.Sprintf("\nauthorized_key \"ca\" {\n  user    = \"tend-ak-login\"\n  key     = %q\n  options = [\"cert-authority\", \"principals=\\\"tend-ak-login\\\"\"]\n}\n", strings.TrimSpace(h.sh("cat /root/tend-ak-ca.pub")))
+		h.apply(h.graph(cfg))
+		for i, v := range values {
+			if out := login(fmt.Sprintf("/root/tend-ak-v%d", i)); out != "in\n" {
+				t.Errorf("%s: %q", v, out)
+			}
+		}
+		if out := login("/root/tend-ak-c"); out != "in\n" {
+			t.Errorf("certificate: %q", out)
+		}
+		if h.selinux() {
+			got := h.sh("stat -c %C /home/tend-ak-login/.ssh " + akKeys("tend-ak-login"))
+			if strings.Count(got, ":ssh_home_t:") != 2 {
+				t.Fatalf("labels: %s", got)
+			}
+			t.Logf("labels: %s", got)
+		}
+	})
+}
+
+func TestAuthorizedKeyStaysInTheHome(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("printf 'root only\\n' > /etc/tend-ak-target && chmod 0600 /etc/tend-ak-target && mkdir -p /etc/tend-ak-dir && cp /etc/tend-ak-target /etc/tend-ak-dir/authorized_keys",
+			"rm -rf /etc/tend-ak-target /etc/tend-ak-dir")
+		targets := h.sh("sha256sum /etc/tend-ak-target /etc/tend-ak-dir/authorized_keys; stat -c '%a %U' /etc/tend-ak-target /etc/tend-ak-dir/authorized_keys")
+		cfg := func(user string) *graph.Graph {
+			return h.graph(`
+authorized_key "k" {
+  user = "` + user + `"
+  key  = "` + akEd25519 + `"
+}`)
+		}
+		// Each home leads out of itself in its own way; planning fails,
+		// and nothing is written.
+		for user, prepare := range map[string]string{
+			"tend-ak-abs": "install -d -o tend-ak-abs /home/tend-ak-abs/.ssh && ln -s /etc/tend-ak-target /home/tend-ak-abs/.ssh/authorized_keys",
+			"tend-ak-dir": "ln -s /etc/tend-ak-dir /home/tend-ak-dir/.ssh",
+			"tend-ak-rel": "install -d -o tend-ak-rel /home/tend-ak-rel/.ssh && ln -s ../../../etc/tend-ak-target /home/tend-ak-rel/.ssh/authorized_keys",
+			// Absolute, though inside the home: relative links are the fix.
+			"tend-ak-in": "install -d -o tend-ak-in /home/tend-ak-in/.ssh && touch /home/tend-ak-in/ak && ln -s /home/tend-ak-in/ak /home/tend-ak-in/.ssh/authorized_keys",
+		} {
+			h.user(user)
+			h.sh(prepare)
+			if _, err := h.target.Plan(context.Background(), cfg(user)); err == nil || !strings.Contains(err.Error(), "leads outside /home/"+user+": tend follows only relative links inside the home") {
+				t.Fatalf("%s: err = %v", user, err)
+			}
+		}
+		if got := h.sh("sha256sum /etc/tend-ak-target /etc/tend-ak-dir/authorized_keys; stat -c '%a %U' /etc/tend-ak-target /etc/tend-ak-dir/authorized_keys"); got != targets {
+			t.Fatalf("targets changed: %s", got)
+		}
+		if got := h.sh("cat /home/tend-ak-in/ak"); got != "" {
+			t.Fatalf("absolute link followed: %q", got)
+		}
+
+		// A FIFO fails at once.
+		h.user("tend-ak-fifo")
+		h.sh("install -d -o tend-ak-fifo /home/tend-ak-fifo/.ssh && mkfifo /home/tend-ak-fifo/.ssh/authorized_keys")
+		start := time.Now()
+		if _, err := h.target.Plan(context.Background(), cfg("tend-ak-fifo")); err == nil || !strings.Contains(err.Error(), "/home/tend-ak-fifo/.ssh/authorized_keys is not a regular file") {
+			t.Fatalf("fifo: err = %v", err)
+		}
+		if d := time.Since(start); d > 30*time.Second {
+			t.Fatalf("fifo: %s", d)
+		}
+
+		// Relative links inside the home are followed, and stay links.
+		h.user("tend-ak-dot")
+		h.sh("install -d -o tend-ak-dot /home/tend-ak-dot/dotfiles /home/tend-ak-dot/dotfiles/ssh && ln -s dotfiles/ssh /home/tend-ak-dot/.ssh")
+		if got := summary(h.apply(cfg("tend-ak-dot"))); got != "authorized_key.k:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("readlink /home/tend-ak-dot/.ssh; cat /home/tend-ak-dot/dotfiles/ssh/authorized_keys"); got != "dotfiles/ssh\n"+akEd25519+"\n" {
+			t.Fatalf("dotfiles: %q", got)
+		}
+		h.apply(h.graph(""))
+		if got := h.sh("readlink /home/tend-ak-dot/.ssh; ls -A /home/tend-ak-dot/dotfiles/ssh"); got != "dotfiles/ssh\n" {
+			t.Fatalf("after removal: %q", got)
+		}
+	})
+}
+
+func TestAuthorizedKeyRotation(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tend-ak")
+		h.user("tend-ak-2")
+		cfg := func(user, key string) *graph.Graph {
+			return h.graph(`
+authorized_key "k" {
+  user = "` + user + `"
+  key  = "` + key + ` deploy"
+}`)
+		}
+		h.apply(cfg("tend-ak", akEd25519))
+		// A new key replaces the old one, which goes after the new one is
+		// written.
+		if got := summary(h.apply(cfg("tend-ak", akECDSA))); got != "authorized_key.k:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat " + akKeys("tend-ak")); got != akECDSA+" deploy\n" {
+			t.Fatalf("authorized_keys: %q", got)
+		}
+		// Another user: the key moves, and what tend created for the first
+		// user goes.
+		if got := summary(h.apply(cfg("tend-ak-2", akECDSA))); got != "authorized_key.k:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat " + akKeys("tend-ak-2")); got != akECDSA+" deploy\n" {
+			t.Fatalf("authorized_keys: %q", got)
+		}
+		if h.exists("/home/tend-ak/.ssh") {
+			t.Fatal("first user's ~/.ssh left")
+		}
+	})
+}
+
+func TestAuthorizedKeySeveralInOneFile(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tend-ak")
+		all := []string{akEd25519, akECDSA, akRSA}
+		cfg := func(from int) *graph.Graph {
+			var b strings.Builder
+			for i, k := range all[from:] {
+				fmt.Fprintf(&b, "authorized_key \"k%d\" {\n  user = \"tend-ak\"\n  key  = %q\n}\n", from+i, k)
+			}
+			return h.graph(b.String())
+		}
+		lines := func(want ...string) {
+			t.Helper()
+			got := strings.Split(strings.TrimSuffix(h.sh("cat "+akKeys("tend-ak")), "\n"), "\n")
+			slices.Sort(got)
+			want = slices.Sorted(slices.Values(want))
+			if !slices.Equal(got, want) {
+				t.Fatalf("authorized_keys: %q, want %q", got, want)
+			}
+		}
+		h.apply(cfg(0))
+		lines(all...)
+		// Whichever key created the file, it stays while other keys are
+		// in it, and goes with the last one, with ~/.ssh: tend created
+		// both.
+		h.apply(cfg(1))
+		lines(all[1:]...)
+		h.apply(h.graph(""))
+		if h.exists("/home/tend-ak/.ssh") {
+			t.Fatalf("~/.ssh left: %s", h.sh("ls -la /home/tend-ak/.ssh"))
+		}
+	})
+}
+
+func TestAuthorizedKeyNeedsTheHome(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("useradd -M tend-ak-nohome", "userdel tend-ak-nohome")
+		for user, want := range map[string]string{
+			"tend-ak-nohome": "home directory /home/tend-ak-nohome of tend-ak-nohome does not exist: create it first, with a directory resource in depends_on",
+			"tend-ak-nobody": "user tend-ak-nobody does not exist",
+		} {
+			g := h.graph(`
+authorized_key "k" {
+  user = "` + user + `"
+  key  = "` + akEd25519 + `"
+}`)
+			if got := summary(h.plan(g)); got != "authorized_key.k:create" {
+				t.Fatalf("%s: got %s", user, got)
+			}
+			if err := akApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s: err = %v", user, err)
+			}
+		}
+		// A failed create leaves nothing.
+		if h.exists("/home/tend-ak-nohome") {
+			t.Fatal("home created")
+		}
+	})
+}
+
+func TestAuthorizedKeyOfAUserCreatedInTheSameApply(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		g := h.graph(`
+user "app" {
+  name = "tend-ak-app"
+  home = "/home/tend-ak-app"
+}
+
+directory "home" {
+  path  = "/home/tend-ak-app"
+  owner = user.app.name
+  group = user.app.name
+  mode  = "0700"
+}
+
+authorized_key "deploy" {
+  user       = user.app.name
+  key        = "` + akEd25519 + ` deploy"
+  depends_on = [directory.home]
+}`)
+		p := h.plan(g)
+		for _, c := range p.Changes {
+			if c.Action != engine.Create || c.Adopt {
+				t.Errorf("%s: %s, want a new create", c.Address, c.Action)
+			}
+		}
+		h.apply(g)
+		if got := h.sh("stat -c '%a %U %G' /home/tend-ak-app/.ssh " + akKeys("tend-ak-app") + "; cat " + akKeys("tend-ak-app")); got != "700 tend-ak-app tend-ak-app\n600 tend-ak-app tend-ak-app\n"+akEd25519+" deploy\n" {
+			t.Fatalf("authorized_keys: %q", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists("/home/tend-ak-app") {
+			t.Fatal("home left")
+		}
+	})
+}
+
+func TestAuthorizedKeyInAPurgedHome(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tend-ak")
+		keys := akKeys("tend-ak")
+		akWrite(h, "tend-ak", keys, akRSA+" other\n", "0600")
+		h.sh("touch /home/tend-ak/stray")
+		mode := strings.TrimSpace(h.sh("stat -c %a /home/tend-ak"))
+		// The purge keeps ~/.ssh, whichever runs first.
+		h.apply(h.graph(`
+directory "home" {
+  path            = "/home/tend-ak"
+  mode            = "0` + mode + `"
+  owner           = "tend-ak"
+  group           = "tend-ak"
+  purge_unmanaged = true
+}
+
+authorized_key "k" {
+  user = "tend-ak"
+  key  = "` + akEd25519 + `"
+}`))
+		if got := h.sh("ls -A /home/tend-ak; cat " + keys); got != ".ssh\n"+akRSA+" other\n"+akEd25519+"\n" {
+			t.Fatalf("home: %q", got)
+		}
+	})
+}

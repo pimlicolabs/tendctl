@@ -122,6 +122,10 @@ type item struct {
 	// created: the item's own old record, when its type deletes before it
 	// replaces (resource.DeleteBeforeReplace), or prior.
 	deleteFirst *state.Record
+	// settled holds, for an update, the attributes the lifecycle ignores
+	// and the config did not change, with their desired values: the update
+	// leaves them as they are while it converges the others.
+	settled map[string]any
 }
 
 // continues reports whether the item goes on with a record of its own
@@ -154,7 +158,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// Decode everything first: directories that purge need every managed
 	// path before they are read.
 	items := make([]*item, 0, len(ordered))
-	c.Managed, c.Secret = map[string]bool{}, map[string]bool{}
+	c.Managed, c.Secret, c.Declared = map[string]bool{}, map[string]bool{}, map[string]bool{}
 	// ids maps "<type> <id>" to the address that manages it: two resources
 	// with one identity would rewrite each other on every apply.
 	ids := map[string]string{}
@@ -173,6 +177,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			return nil, fmt.Errorf("%s and %s both manage %s %q: keep one", prev, r.Address(), r.Type, it.id)
 		}
 		ids[key] = r.Address()
+		c.Declared[key] = true
 		if t.ClaimsPath {
 			c.Managed[it.id] = true
 		}
@@ -187,6 +192,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			c.Secret[p] = true
 		}
 		items = append(items, it)
+	}
+	if err := checkNeeds(items, ids); err != nil {
+		return nil, err
 	}
 
 	byAddr := map[string]*item{}
@@ -293,15 +301,13 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				break
 			}
 			// An ignored attribute is still changed when the config changed
-			// it, i.e. when the desired value differs from the one recorded
-			// at the last apply.
-			ignoredUnlessConfigChanged := func(attr string) bool {
-				return lc.Ignores(attr) && reflect.DeepEqual(it.desired[attr], it.rec.Observed[attr])
-			}
-			if d := diff(it.live, it.desired, ignoredUnlessConfigChanged); len(d) > 0 {
+			// it.
+			ignored := func(attr string) bool { return ignoredUnchanged(lc, attr, it.desired, it.rec.Observed) }
+			if d := diff(it.live, it.desired, ignored); len(d) > 0 {
 				ch := base
 				ch.Action, ch.Diff = Update, d
 				it.change = &ch
+				it.settled = settled(it.live, it.desired, ignored)
 			}
 		}
 
@@ -451,6 +457,48 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 
 	return &planned{plan: p, items: items, first: first, late: late, actions: actions, deleted: map[*state.Record]bool{}}, nil
+}
+
+// checkNeeds fails when a resource needs an object (resource.Needer) that
+// another resource in the config manages, and no reference or depends_on,
+// direct or not, orders that resource first. ids maps "<type> <id>" to the
+// address that manages it.
+func checkNeeds(items []*item, ids map[string]string) error {
+	byAddr := map[string]graph.Resource{}
+	for _, it := range items {
+		byAddr[it.res.Address()] = it.res
+	}
+	for _, it := range items {
+		for _, n := range it.typ.Needs(it.spec) {
+			addr, ok := ids[n.Type+" "+n.ID]
+			if ok && addr != it.res.Address() && !dependsOn(byAddr, it.res, addr) {
+				return fmt.Errorf("%s must come after %s, %s: refer to it or list it in depends_on", it.res.Address(), addr, n.What)
+			}
+		}
+	}
+	return nil
+}
+
+// dependsOn reports whether r comes after addr: it depends on addr or is
+// triggered by it, directly or through other resources.
+func dependsOn(byAddr map[string]graph.Resource, r graph.Resource, addr string) bool {
+	seen := map[string]bool{}
+	var visit func(r graph.Resource) bool
+	visit = func(r graph.Resource) bool {
+		for _, d := range deps(r) {
+			if d == addr {
+				return true
+			}
+			if !seen[d] {
+				seen[d] = true
+				if dr, ok := byAddr[d]; ok && visit(dr) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return visit(r)
 }
 
 // allRecords returns the current records, by address, then the deposed ones.
@@ -679,6 +727,46 @@ func recordPaths(c *resource.Ctx, t *resource.Type, r *state.Record) []string {
 		paths = append(paths, kept...)
 	}
 	return paths
+}
+
+// ignoredUnchanged reports whether attr keeps what was done to it by hand:
+// the lifecycle ignores it, and the config did not change it, its desired
+// value being the one recorded at the last apply (both absent included).
+func ignoredUnchanged(lc graph.Lifecycle, attr string, desired, recorded map[string]any) bool {
+	return lc.Ignores(attr) && reflect.DeepEqual(desired[attr], recorded[attr])
+}
+
+// keepIgnored puts back in observed the recorded value of each attribute
+// that keeps what was done to it by hand (ignoredUnchanged), and leaves out
+// one the record has none of, so the next plan ignores it too.
+func keepIgnored(lc graph.Lifecycle, observed, recorded, desired map[string]any) {
+	attrs := slices.Concat(slices.Collect(maps.Keys(observed)), slices.Collect(maps.Keys(recorded)))
+	for _, attr := range attrs {
+		if !ignoredUnchanged(lc, attr, desired, recorded) {
+			continue
+		}
+		if v, ok := recorded[attr]; ok {
+			observed[attr] = v
+		} else {
+			delete(observed, attr)
+		}
+	}
+}
+
+// settled returns the attributes of live and desired that ignored reports
+// true for, with their desired values (nil where desired leaves one out):
+// an update must not change them, though they may differ, while it
+// converges the others.
+func settled(live, desired map[string]any, ignored func(string) bool) map[string]any {
+	out := map[string]any{}
+	for _, m := range []map[string]any{live, desired} {
+		for attr := range m {
+			if ignored(attr) {
+				out[attr] = desired[attr]
+			}
+		}
+	}
+	return out
 }
 
 // diff lists attributes whose values differ between from and to, skipping

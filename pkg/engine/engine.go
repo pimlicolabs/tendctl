@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -228,7 +229,7 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 		changed[addr] = true
 		return nil
 	case ch.Action == Update:
-		if err := t.Update(c, it.spec, old.Data); err != nil {
+		if err := t.Update(c, it.spec, old.Data, it.settled); err != nil {
 			return err
 		}
 		if err := e.record(c, st, it, old.Ownership, old.Data, old.Observed, old.Serial); err != nil {
@@ -254,9 +255,10 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 
 // record observes a resource after it was applied and saves its record,
 // with serial as its place in the order of removal: the state's serial for
-// a resource tend just created or adopted. For attributes whose manual
-// changes are ignored, the previous observation is kept unless the config
-// changed them, so they stay ignored.
+// a resource tend just created or adopted. After an update (prev is the
+// previous observation), attributes whose manual changes are ignored keep
+// their previous value, or its absence, unless the config changed them, so
+// they stay ignored.
 func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ownership, data []byte, prev map[string]any, serial int) error {
 	live, ok, err := it.typ.Read(c, it.spec)
 	if err != nil {
@@ -266,17 +268,7 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		return fmt.Errorf("%s does not exist after apply", it.id)
 	}
 	if prev != nil {
-		for attr, v := range prev {
-			changedByConfig := false
-			for _, d := range it.change.Diff {
-				if d.Attr == attr {
-					changedByConfig = true
-				}
-			}
-			if it.res.Lifecycle.Ignores(attr) && !changedByConfig {
-				live[attr] = v
-			}
-		}
+		keepIgnored(it.res.Lifecycle, live, prev, it.desired)
 	}
 	st.Resources[it.res.Address()] = &state.Record{
 		Address:   it.res.Address(),
@@ -297,10 +289,11 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 // refreshRecord takes a resource's new spec, dependencies and lifecycle
 // into its record, and its live state as observed by the plan: the host
 // matches the config, so a manual change that made it match is accepted.
-// Attributes whose manual changes are ignored keep their recorded value, so
-// they stay ignored. A record this changes is committed, as a changed
-// resource's is: a lifecycle such as prevent_destroy or on_remove =
-// "forget" holds even when a later resource fails.
+// Attributes whose manual changes are ignored keep their recorded value, or
+// its absence, unless the config changed them, so they stay ignored. A
+// record this changes is committed, as a changed resource's is: a
+// lifecycle such as prevent_destroy or on_remove = "forget" holds even when
+// a later resource fails.
 func (e *Engine) refreshRecord(st *state.State, it *item) error {
 	rec := st.Resources[it.res.Address()]
 	before, err := json.Marshal(rec)
@@ -309,12 +302,8 @@ func (e *Engine) refreshRecord(st *state.State, it *item) error {
 	}
 	rec.Spec, rec.DependsOn, rec.Triggers, rec.Lifecycle = it.res.Spec, deps(it.res), it.res.Triggers, it.res.Lifecycle
 	observed := map[string]any{}
-	for attr, v := range it.live {
-		observed[attr] = v
-		if old, ok := rec.Observed[attr]; ok && it.res.Lifecycle.Ignores(attr) {
-			observed[attr] = old
-		}
-	}
+	maps.Copy(observed, it.live)
+	keepIgnored(it.res.Lifecycle, observed, rec.Observed, it.desired)
 	rec.Observed = observed
 	after, err := json.Marshal(rec)
 	if err != nil {

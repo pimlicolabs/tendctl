@@ -58,7 +58,11 @@ directory "data" {
   `for_each` (a map or a set of strings; `each.key`, `each.value`; instances
   are `type.name["key"]`), `depends_on`, `triggers`, and a `lifecycle` block
   with `prevent_destroy`, `on_remove` (`"delete"` or `"forget"`) and
-  `ignore_changes`.
+  `ignore_changes`. `depends_on` and `triggers` may name a resource, or an
+  instance, whose `when` is false: it adds nothing, so a resource can depend
+  on the package of each family, as in
+  `depends_on = [apt_package.ufw, dnf_package.firewalld]`. A reference from
+  an attribute to a disabled resource is an error.
 - Functions: `file` (UTF-8 text), `filebase64` (any bytes, for a file's
   `content_base64`), `templatefile` (HCL template syntax), `fileset`, `dirset`
   and `symlinkset` (list a directory of the config), `fileexecutable`, `env`,
@@ -67,10 +71,14 @@ directory "data" {
   define functions.
 - Resource types: `file`, `file_line`, `file_block`, `file_replace`,
   `directory`, `symlink`, `download`, `archive`, `apt_repository`,
-  `apt_package`, `user`, `git_config`, `git_repo`, `exec`, `systemd_service`.
+  `apt_package`, `group`, `user`, `authorized_key`, `known_host`,
+  `git_config`, `git_repo`, `exec`, `systemd_service`.
   `tend schema` prints every type and attribute as JSON. A `file` and a
   `file_line`, `file_block` or `file_replace` on one path fight: each apply
-  undoes the other, and every plan shows the change.
+  undoes the other, and every plan shows the change. A `user` takes the
+  `group` of its name as its primary group: when the config has both, the
+  user must refer to the group (`name = group.app.name`) or list it in
+  `depends_on`, or the plan fails. Removing the user then keeps the group.
 
 ### Mirroring a directory
 
@@ -151,7 +159,9 @@ and overwritten by the next apply, except attributes listed in
 Plans show a unified diff for every file they change. Set `sensitive = true`
 on files, lines and blocks that hold secrets: every change to such a file,
 whichever resource makes it, shows as sensitive, with no content, also in the
-plan that turns `sensitive` off. `tend plan --json` holds no variable values,
+plan that turns `sensitive` off. A user's `password_hash` shows only as its
+SHA-256; the state, which root alone can read, keeps it. `tend plan --json`
+holds no variable values,
 so it can be stored and shown as it is. `tend apply --plan plan.json` applies
 exactly that plan, with the same config and inputs: if the host would now be
 changed differently, it changes nothing and exits 4.

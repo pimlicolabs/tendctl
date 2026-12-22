@@ -38,6 +38,11 @@ type Ctx struct {
 	// config hold: their resource left it, or now has another path. Their
 	// removal deletes them, so they keep no directory above them in place.
 	Leaving map[string]bool
+	// Declared holds "<type> <id>" for every resource in the config. A
+	// removal that would take along what one of them manages leaves it in
+	// place, as a user's removal keeps the group of its name that a group
+	// resource manages.
+	Declared map[string]bool
 	// Log reports progress to the person running tend.
 	Log  func(msg string)
 	once map[string]error
@@ -83,7 +88,11 @@ type Impl[S, O, D any] interface {
 	// there before, or nil; when it is not nil the resource is adopted and
 	// the returned data must be enough for Delete to restore it.
 	Create(c *Ctx, s *S, existing *O) (D, error)
-	// Update converges an existing resource to its spec.
+	// Update converges an existing resource to its spec, from current: what
+	// Read returns, except that an attribute the lifecycle ignores
+	// (ignore_changes) and the config did not change shows its desired
+	// value. Update changes only what differs from current, so it leaves
+	// such an attribute as it is, also while it converges others.
 	Update(c *Ctx, s *S, current O, data D) error
 	// Delete undoes the resource: removes it if it was created, restores the
 	// original if it was adopted. It works from state alone: s is the spec
@@ -104,6 +113,25 @@ type Triggered[S any] interface {
 // The plan's Adopt flag is computed while the old resource is still there,
 // so such a type must Delete from its undo data, not from ownership.
 type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
+
+// Needer is implemented by types whose resource needs an object another
+// resource type manages without naming it in an attribute, as a user needs
+// the group of its name, its primary group. When the config manages that
+// object too, the plan fails unless a reference or depends_on, direct or
+// not, orders its resource first: they alone order resources, and removal
+// goes in reverse. In the other order the object can still come into being,
+// made by the needing resource (useradd makes the group), for the other
+// resource to take over; but removing both then fails, the object first.
+type Needer[S any] interface {
+	Needs(s *S) []Need
+}
+
+// Need is an object a resource needs: the type and ID of a resource that
+// would manage it, and what it is to the resource, such as "its primary
+// group", for the plan's error.
+type Need struct {
+	Type, ID, What string
+}
 
 // PathKeeper is implemented by types whose ID is not a path but which write
 // or keep files at host paths: edited files, drop-ins, mount points, programs.
@@ -181,7 +209,7 @@ type Type struct {
 	read      func(c *Ctx, spec any) (map[string]any, bool, error)
 	desired   func(c *Ctx, spec any) (map[string]any, error)
 	create    func(c *Ctx, spec any) (json.RawMessage, state.Ownership, error)
-	update    func(c *Ctx, spec any, data json.RawMessage) error
+	update    func(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error
 	delete    func(c *Ctx, rec *state.Record) error
 	trigger   func(c *Ctx, spec any) error
 	triggered bool
@@ -189,6 +217,7 @@ type Type struct {
 	// managedPaths is set for PathKeeper types.
 	managedPaths        func(c *Ctx, spec any) ([]string, error)
 	secretPaths         func(c *Ctx, spec any) []string
+	needs               func(spec any) []Need
 	deleteBeforeReplace bool
 	// conceal is set for Concealer types.
 	conceal func(from, to any, o map[string]any) (map[string]any, error)
@@ -255,7 +284,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		raw, err := json.Marshal(d)
 		return raw, own, err
 	}
-	t.update = func(c *Ctx, spec any, data json.RawMessage) error {
+	t.update = func(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error {
 		s := spec.(*S)
 		o, exists, err := impl.Read(c, s)
 		if err != nil {
@@ -263,6 +292,11 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		}
 		if !exists {
 			return fmt.Errorf("%s %s disappeared during apply", name, impl.ID(s))
+		}
+		if len(settled) > 0 {
+			if o, err = settle(o, settled); err != nil {
+				return fmt.Errorf("%s %s: %w", name, impl.ID(s), err)
+			}
 		}
 		var d D
 		if len(data) > 0 {
@@ -297,6 +331,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	if sk, ok := impl.(SecretKeeper[S]); ok {
 		t.secretPaths = func(c *Ctx, spec any) []string { return sk.SecretPaths(c, spec.(*S)) }
+	}
+	if nd, ok := impl.(Needer[S]); ok {
+		t.needs = func(spec any) []Need { return nd.Needs(spec.(*S)) }
 	}
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	if cc, ok := impl.(Concealer[S, O]); ok {
@@ -342,8 +379,13 @@ func (t *Type) Create(c *Ctx, spec any) (json.RawMessage, state.Ownership, error
 	return t.create(c, spec)
 }
 
-// Update converges an existing resource.
-func (t *Type) Update(c *Ctx, spec any, data json.RawMessage) error { return t.update(c, spec, data) }
+// Update converges an existing resource. settled holds the attributes it
+// must leave as they are, those the lifecycle ignores and the config did
+// not change, with their desired values: Update sees them as converged. A
+// nil value is an attribute Desired leaves out.
+func (t *Type) Update(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error {
+	return t.update(c, spec, data, settled)
+}
 
 // Delete undoes a resource from its state record.
 func (t *Type) Delete(c *Ctx, rec *state.Record) error { return t.delete(c, rec) }
@@ -357,6 +399,15 @@ func (t *Type) Trigger(c *Ctx, spec any) error { return t.trigger(c, spec) }
 // DeletesBeforeReplace reports whether a replace removes the old record
 // before the new resource is created (DeleteBeforeReplace).
 func (t *Type) DeletesBeforeReplace() bool { return t.deleteBeforeReplace }
+
+// Needs returns the objects of other resources a Needer type's spec needs,
+// and nil for other types.
+func (t *Type) Needs(spec any) []Need {
+	if t.needs == nil {
+		return nil
+	}
+	return t.needs(spec)
+}
 
 // ManagedPaths returns the host paths a PathKeeper type keeps for spec, and
 // nil for other types.
@@ -389,6 +440,31 @@ func (t *Type) Conceal(from, to any, o map[string]any) map[string]any {
 		return o
 	}
 	return c
+}
+
+// settle returns o with the attributes in settled set to their values
+// there; nil leaves an attribute at its zero value. The other attributes go
+// through as JSON, unchanged, numbers included.
+func settle[O any](o O, settled map[string]any) (O, error) {
+	var out O
+	raw, err := json.Marshal(o)
+	if err != nil {
+		return out, err
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return out, err
+	}
+	for attr, v := range settled {
+		if m[attr], err = json.Marshal(v); err != nil {
+			return out, err
+		}
+	}
+	if raw, err = json.Marshal(m); err != nil {
+		return out, err
+	}
+	err = json.Unmarshal(raw, &out)
+	return out, err
 }
 
 // toMap turns an observation into the generic form stored in state, so a

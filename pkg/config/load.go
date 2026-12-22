@@ -99,6 +99,9 @@ type block struct {
 	// instances holds the block's resources: one, or none when `when` is
 	// false, or one per for_each key.
 	instances []*graph.Resource
+	// disabled holds the addresses of the block's instances whose `when`
+	// is false.
+	disabled []string
 	// value is what expressions see: the instance's attributes, or for a
 	// for_each block an object of instances by key.
 	value cty.Value
@@ -310,20 +313,28 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 
 	// depends_on and triggers are not evaluation dependencies, so they are
 	// resolved to instances once every block is evaluated. A disabled block
-	// has no instances: ordering after it, or being triggered by it, is a
-	// no-op, which lets a resource depend on an optional one.
-	instances := map[string]bool{}
+	// or instance adds nothing: ordering after it, or being triggered by
+	// it, is a no-op, which lets a resource depend on an optional one, such
+	// as the package of each distribution family. These lists carry no
+	// values, unlike references from attributes, which stay errors.
+	instances, disabled := map[string]bool{}, map[string]bool{}
 	for _, b := range blocks {
 		for _, r := range b.instances {
 			instances[r.Address()] = true
+		}
+		for _, addr := range b.disabled {
+			disabled[addr] = true
 		}
 	}
 	resolve := func(b *block, raw []string) []string {
 		var out []string
 		for _, addr := range raw {
 			if blockAddr, _, indexed := strings.Cut(addr, "["); indexed {
-				if !instances[addr] && !byAddr[blockAddr].unknownForEach {
-					diags = append(diags, errDiag(fmt.Sprintf("%s refers to %s, which does not exist or is disabled", b.address(), addr), b.def.DefRange.Ptr()))
+				switch {
+				case disabled[addr]:
+					continue
+				case !instances[addr] && !byAddr[blockAddr].unknownForEach:
+					diags = append(diags, errDiag(fmt.Sprintf("%s refers to %s, which does not exist", b.address(), addr), b.def.DefRange.Ptr()))
 				}
 				out = append(out, addr)
 				continue
@@ -568,6 +579,7 @@ func evalInstance(b *block, ctx *hcl.EvalContext, name string, partial bool) (*g
 			// Only possible when checking without facts: check the block
 			// as if it were enabled.
 		} else if v.False() {
+			b.disabled = append(b.disabled, b.typ.Name+"."+name)
 			return nil, none, diags
 		}
 	}
