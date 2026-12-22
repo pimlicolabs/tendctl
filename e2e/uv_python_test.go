@@ -572,6 +572,80 @@ uv_tool "cowsay" {
 	})
 }
 
+// TestUvPythonToolMoves: a Python that leaves the config in the apply that
+// moves its tool to another one is removed first, so its release stays for
+// the tool, then goes once the tool has moved, whether the tool names its
+// Python in depends_on or in triggers.
+func TestUvPythonToolMoves(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		cmds := uvPythonCmd + " /usr/local/bin/python3.13"
+		h.fixture("true", "rm -rf /opt/uv "+cmds+" /usr/local/bin/pycowsay")
+		h.apply(h.graph(uvPythonUv))
+		releases := func() string {
+			t.Helper()
+			return h.sh("ls -1 /opt/uv/python | sed -n 's/^cpython-\\(3\\.[0-9]*\\)\\.[0-9]*-.*/\\1/p'")
+		}
+		for _, after := range []string{"depends_on", "triggers"} {
+			cfg := func(version string) *graph.Graph {
+				name := "py" + strings.ReplaceAll(version, ".", "")
+				return h.graph(uvPythonUv + `
+uv_python "` + name + `" {
+  version    = "` + version + `"
+  depends_on = [symlink.uv]
+}
+uv_tool "cow" {
+  name   = "pycowsay"
+  python = "` + version + `"
+  ` + after + ` = [uv_python.` + name + `]
+}`)
+			}
+			h.apply(cfg("3.12"))
+			if got := releases(); got != "3.12\n" {
+				t.Fatalf("%s: releases: %q", after, got)
+			}
+
+			if got := summary(h.plan(cfg("3.13"))); got != "uv_python.py312:delete uv_python.py313:create uv_tool.cow:update" {
+				t.Fatalf("%s: got %s", after, got)
+			}
+			logs := uvPythonApplyLogs(h, cfg("3.13"))
+			if got := releases(); got != "3.13\n" || uvPythonPresent(h, uvPythonCmd) {
+				t.Fatalf("%s: releases %q, or the command stays; logs %q", after, got, logs)
+			}
+			if got := h.sh("/usr/local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
+				t.Fatalf("%s: pycowsay: %q", after, got)
+			}
+
+			// Both leaving: the tool first, then its Python.
+			if got := summary(h.apply(h.graph(uvPythonUv))); got != "uv_tool.cow:delete uv_python.py313:delete" {
+				t.Fatalf("%s: got %s", after, got)
+			}
+			if got := releases(); got != "" {
+				t.Fatalf("%s: releases: %q", after, got)
+			}
+		}
+	})
+}
+
+// TestUvPythonLeavesWithUv: a Python that names uv in no depends_on leaves
+// the config with uv, in one apply: it goes first, while uv is there.
+func TestUvPythonLeavesWithUv(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		h.apply(h.graph(uvPythonUv))
+		h.apply(h.graph(uvPythonUv + `
+uv_python "py" {
+  version = "3.12"
+}`))
+		if got := summary(h.apply(h.graph(""))); !strings.HasPrefix(got, "uv_python.py:delete ") {
+			t.Fatalf("got %s", got)
+		}
+		if got := uvPythonReleases(h, "/opt/uv/python"); got != "" || uvPythonPresent(h, uvPythonCmd) {
+			t.Fatalf("left: releases %q", got)
+		}
+	})
+}
+
 // TestUvPythonDamagedRelease: a release the command runs that lost its
 // interpreter shows as a broken command, and the apply reinstalls it: the
 // pinned release, or the newest of the minor version for "3.12".

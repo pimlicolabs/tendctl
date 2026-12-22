@@ -591,7 +591,10 @@ func (uvToolImpl) Update(c *resource.Ctx, s *UvToolSpec, current uvToolObserved,
 	if err := uvToolInstall(c, sc, in, keep); err != nil {
 		return err
 	}
-	return uvSourceVersion(c, sc, s)
+	if err := uvSourceVersion(c, sc, s); err != nil {
+		return err
+	}
+	return uvPythonDropKept(c, sc)
 }
 
 // Trigger reinstalls the tool as it is: a wheel rebuilt under one version,
@@ -614,7 +617,10 @@ func (uvToolImpl) Trigger(c *resource.Ctx, s *UvToolSpec) error {
 	if err := uvToolInstall(c, sc, in, keep); err != nil {
 		return err
 	}
-	return uvSourceVersion(c, sc, s)
+	if err := uvSourceVersion(c, sc, s); err != nil {
+		return err
+	}
+	return uvPythonDropKept(c, sc)
 }
 
 // uvToolUninstall runs uv tool uninstall name in sc: its environment and

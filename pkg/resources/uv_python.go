@@ -58,7 +58,7 @@ type uvPythonImpl struct{}
 
 // UvPython manages a CPython release that uv installs.
 var UvPython = resource.Define[UvPythonSpec, uvPythonObserved, struct{}]("uv_python",
-	"A CPython release installed with uv python install, with its command python3.X: for one user, in ~/.local/share/uv/python with the command in ~/.local/bin, or for every user, in /opt/uv/python with the command in /usr/local/bin. Needs uv 0.8 or later. tend manages that a release of the version is installed and which release the command runs: \"3.12\" accepts any 3.12 release, so uv python upgrade is not drift; \"3.12.4\" keeps the command on exactly that release, and a new pin uninstalls the release the command ran before. Removing it uninstalls every release of the minor version, but not one a uv tool still runs on (in /opt/uv/tools, or the user's ~/.local/share/uv/tools), and deletes the command.",
+	"A CPython release installed with uv python install, with its command python3.X: for one user, in ~/.local/share/uv/python with the command in ~/.local/bin, or for every user, in /opt/uv/python with the command in /usr/local/bin. Needs uv 0.8 or later. tend manages that a release of the version is installed and which release the command runs: \"3.12\" accepts any 3.12 release, so uv python upgrade is not drift; \"3.12.4\" keeps the command on exactly that release, and a new pin uninstalls the release the command ran before. Removing it uninstalls every release of the minor version, but not one a uv tool still runs on (in /opt/uv/tools, or the user's ~/.local/share/uv/tools), and deletes the command. A release kept for a uv tool goes in the same apply when that moves the tool to another Python or removes it, and stays when a later one does.",
 	false, uvPythonImpl{})
 
 func (uvPythonImpl) ID(s *UvPythonSpec) string {
@@ -527,9 +527,10 @@ func uvPythonsKept(c *resource.Ctx) *[]uvPythonKept {
 	return resource.RunValue[[]uvPythonKept](c, "uv_python kept")
 }
 
-// uvPythonDropKept removes, after a uv tool of sc was uninstalled, what
-// removals earlier in this run kept for the uv tools of sc and none needs any
-// more: the tool left the config with its Python, and was removed after it.
+// uvPythonDropKept removes, after a uv tool of sc was uninstalled or
+// installed anew, what removals earlier in this run kept for the uv tools of
+// sc and none needs any more: the tool left the config with its Python, or
+// moved to another one as it left, and that was removed before it.
 func uvPythonDropKept(c *resource.Ctx, sc scope) error {
 	for _, k := range *uvPythonsKept(c) {
 		if k.sc.User != sc.User {
