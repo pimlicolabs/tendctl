@@ -389,6 +389,14 @@ func TestSnapPackageRead(t *testing.T) {
 		t.Fatalf("stale socket: up %v %v", up, err)
 	}
 
+	// Without snapd, its file tells that the snap is installed.
+	if err := os.WriteFile(filepath.Join(snapBlobDir, "hello-world_29.snap"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := SnapPackage.Read(snapCtx(&logs), s); !ok || err != nil || !reflect.DeepEqual(got, map[string]any{"hold": false}) {
+		t.Fatalf("installed, snapd stopped: %v %v %v", got, ok, err)
+	}
+
 	f := newFakeSnapd(t)
 	if _, ok, err := SnapPackage.Read(snapCtx(&logs), s); ok || err != nil {
 		t.Fatalf("not installed: %v %v", ok, err)

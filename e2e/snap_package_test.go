@@ -407,8 +407,8 @@ snap_package "x" {
 	})
 }
 
-// TestSnapPackageWithoutSnapd: with snapd stopped, a snap reads as absent,
-// its create fails, and its removal fails while it is installed.
+// TestSnapPackageWithoutSnapd: with snapd stopped, a change to a snap and
+// its removal fail; the snap, whose file is there, is not gone.
 func TestSnapPackageWithoutSnapd(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		h.snapd()
@@ -421,10 +421,15 @@ snap_package "hello" {
 		h.apply(g)
 
 		h.fixture("systemctl stop snapd.socket snapd.service", "systemctl start snapd.socket")
-		if got := summary(h.plan(g)); got != "snap_package.hello:create" {
-			t.Fatalf("got %s", got)
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("got %s %+v", summary(p), p.Drift)
 		}
-		if err := snapApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "snapd is not running: start snapd.socket first, with a systemd_service in depends_on") {
+		held := h.graph(`
+snap_package "hello" {
+  name = "hello-world"
+  hold = true
+}`)
+		if err := snapApplyErr(h, held); err == nil || !strings.Contains(err.Error(), "snapd is not running: start snapd.socket first, with a systemd_service in depends_on") {
 			t.Fatalf("err = %v", err)
 		}
 		if err := snapApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(), `snapd is needed to remove snap_package "hello-world": remove it before snapd (depends_on), or set lifecycle { on_remove = "forget" }`) {
@@ -435,6 +440,41 @@ snap_package "hello" {
 		h.apply(h.graph(""))
 		if _, ok := snapList(h, "hello-world"); ok {
 			t.Fatal("hello-world not removed")
+		}
+	})
+}
+
+// TestSnapPackageAdoptedWithoutSnapd: a snap that a person installed is
+// theirs also when snapd is stopped while tend plans, and the same apply
+// starts it: the snap is adopted, stays adopted when snapd stops again, and
+// removing it needs a decision.
+func TestSnapPackageAdoptedWithoutSnapd(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.snapd()
+		snapForget(h, "hello-world")
+		h.fixture(snapRetry("snap install hello-world"), "snap remove --purge hello-world >/dev/null")
+		h.fixture("systemctl stop snapd.socket snapd.service", "systemctl start snapd.socket")
+		g := h.graph(`
+systemd_service "snapd" {
+  name = "snapd.socket"
+}
+snap_package "hello" {
+  name       = "hello-world"
+  channel    = "latest/candidate"
+  depends_on = [systemd_service.snapd]
+}`)
+		if got := summary(h.apply(g)); !strings.HasSuffix(got, " snap_package.hello:create(adopt)") {
+			t.Fatalf("got %s", got)
+		}
+		h.sh("systemctl stop snapd.socket snapd.service")
+		if got := summary(h.apply(g)); got != "systemd_service.snapd:update snap_package.hello:update" {
+			t.Fatalf("got %s", got)
+		}
+		service := removed("systemd_service.snapd", "forget")
+		h.undecided(h.graph(service), "snap_package.hello")
+		h.apply(h.graph(service + removed("snap_package.hello", "forget")))
+		if s, _ := snapList(h, "hello-world"); s.tracking != "latest/candidate" {
+			t.Fatalf("hello-world: %+v", s)
 		}
 	})
 }

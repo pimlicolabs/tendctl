@@ -180,7 +180,7 @@ type dnfRepoImpl struct{}
 // DnfRepository manages a dnf repository, its key file and the keys the
 // rpm keyring trusts for it.
 var DnfRepository = resource.Define[DnfRepositorySpec, dnfRepoObserved, struct{}]("dnf_repository",
-	"A third-party dnf repository on the RHEL family: a .repo file pinned to its signing key, which the rpm keyring trusts. A change to an enabled one is written only once dnf has downloaded the repository's metadata with it; dnf_package resources that refer to it install from it. Removing it deletes its files and takes the keys tend added out of the rpm keyring, unless another repository's key file holds them.",
+	"A third-party dnf repository on the RHEL family: a .repo file pinned to its signing key, which the rpm keyring trusts. A change to an enabled one is written only once dnf has downloaded the repository's metadata with it; dnf_package resources that refer to it install from it. Removing it deletes its files and takes the keys tend added out of the rpm keyring, unless another repository's key file holds them; it fails while its .repo file defines another repository, or another takes its key from its key file.",
 	false, dnfRepoImpl{})
 
 func (dnfRepoImpl) ID(s *DnfRepositorySpec) string { return s.Name }
@@ -263,6 +263,27 @@ func checkRepoConflicts(s *DnfRepositorySpec, own, others []repoSection) error {
 		for _, k := range sec.GPGKeys {
 			if namesKeyFile(k, s.keyPath()) {
 				return fmt.Errorf("repository %s in %s takes its key from %s, this resource's key file: name this resource differently", sec.ID, sec.File, k)
+			}
+		}
+	}
+	return nil
+}
+
+// checkRepoRemoval fails when deleting the repository's files would take
+// more than the repository: another one a person put in its .repo file, or
+// the key file another one names. own and others are as for
+// checkRepoConflicts, whose error stops every plan meanwhile; but its advice
+// to name the resource differently, like dropping it, ends in this removal.
+func checkRepoRemoval(s *DnfRepositorySpec, own, others []repoSection) error {
+	for _, sec := range own {
+		if sec.ID != s.Name {
+			return fmt.Errorf("repository %s is defined in %s, which removing this resource deletes: move it to a file of its own", sec.ID, sec.File)
+		}
+	}
+	for _, sec := range others {
+		for _, k := range sec.GPGKeys {
+			if namesKeyFile(k, s.keyPath()) {
+				return fmt.Errorf("repository %s in %s takes its key from %s, which removing this resource deletes: give it a key file of its own", sec.ID, sec.File, k)
 			}
 		}
 	}
@@ -408,6 +429,13 @@ func retireKeys(c *resource.Ctx, s *DnfRepositorySpec, kr rpmKeyring, record, ow
 // keyring, then deletes the files. Running it again after a failure skips
 // the keys no longer listed and the files already gone.
 func (dnfRepoImpl) Delete(c *resource.Ctx, s *DnfRepositorySpec, _ struct{}) error {
+	own, others, err := scanRepos(s.Name)
+	if err != nil {
+		return err
+	}
+	if err := checkRepoRemoval(s, own, others); err != nil {
+		return err
+	}
 	record, err := readTrustRecord(c, s.Name)
 	if err != nil {
 		return err
@@ -417,11 +445,7 @@ func (dnfRepoImpl) Delete(c *resource.Ctx, s *DnfRepositorySpec, _ struct{}) err
 		if err != nil {
 			return err
 		}
-		held, err := heldKeys(s)
-		if err != nil {
-			return err
-		}
-		if err := kr.remove(c, keysToRemove(record, kr.ids, held)); err != nil {
+		if err := kr.remove(c, keysToRemove(record, kr.ids, heldIn(s, others))); err != nil {
 			return err
 		}
 	}

@@ -527,6 +527,33 @@ func TestCheckRepoConflicts(t *testing.T) {
 	}
 }
 
+func TestCheckRepoRemoval(t *testing.T) {
+	s := &DnfRepositorySpec{Name: "tend-x"}
+	own := []repoSection{{File: "/etc/yum.repos.d/tend-x.repo", ID: "tend-x", GPGKeys: []string{"file://" + s.keyPath()}}}
+	other := repoSection{File: "/etc/yum.repos.d/a.repo", ID: "a", GPGKeys: []string{"file:///etc/pki/rpm-gpg/RPM-GPG-KEY-a"}}
+	for name, tc := range map[string]struct {
+		own, others []repoSection
+		want        string
+	}{
+		"its files are gone": {nil, []repoSection{other}, ""},
+		"others elsewhere":   {own, []repoSection{other}, ""},
+		// The plan refuses a second definition; removing this one is a way out.
+		"its id in another file": {own, []repoSection{{File: other.File, ID: "tend-x"}}, ""},
+		"another section in its file": {append(own[:1:1], repoSection{File: own[0].File, ID: "b"}), nil,
+			"repository b is defined in /etc/yum.repos.d/tend-x.repo, which removing this resource deletes: move it to a file of its own"},
+		"its key file another's key": {own, []repoSection{{File: other.File, ID: "a", GPGKeys: []string{"file://" + s.keyPath()}}},
+			"repository a in /etc/yum.repos.d/a.repo takes its key from file:///etc/pki/rpm-gpg/RPM-GPG-KEY-tend-x, which removing this resource deletes: give it a key file of its own"},
+	} {
+		got := ""
+		if err := checkRepoRemoval(s, tc.own, tc.others); err != nil {
+			got = err.Error()
+		}
+		if got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
 func TestRepoCredentials(t *testing.T) {
 	for text, want := range map[string]bool{
 		"[x]\nname=x\nbaseurl=https://cli.github.com/packages/rpm\ngpgkey=https://example.com/key\n": false,

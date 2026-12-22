@@ -1086,3 +1086,88 @@ dnf_repository "l" {
 		}
 	})
 }
+
+// TestDnfRepositoryRemovalLeavesOthersAlone: a person put another
+// repository in the resource's .repo file, or pointed another one at its key
+// file. The plan refuses to go on, and doing as it says, naming the
+// resource differently, does not delete what the other repository needs:
+// the removal of the old one fails until that is moved.
+func TestDnfRepositoryRemovalLeavesOthersAlone(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f "+dnfRepoRepoPath+"tend-r1.repo "+dnfRepoRepoPath+"tend-other.repo "+dnfRepoKeyPath+"tend-r1; "+dnfRepoUntrust(dnfRepoKey2026))
+		before := dnfRepoKeyring(h)
+		repo := func(name string) *graph.Graph {
+			return dnfRepoGraph(t, h, `
+dnf_repository "r" {
+  name    = "`+name+`"
+  url     = "`+dnfRepoGH+`"
+  key     = file("github-cli-2026.asc")
+  enabled = false
+}`)
+		}
+		fails := func(g *graph.Graph, want string) {
+			t.Helper()
+			if err := dnfRepoApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("err = %v, want %q", err, want)
+			}
+			if !h.exists(dnfRepoRepoPath+"tend-r1.repo") || !h.exists(dnfRepoKeyPath+"tend-r1") || !dnfRepoTrusts(h, dnfRepoKey2026) {
+				t.Fatal("the failed removal took part of the repository")
+			}
+		}
+		h.apply(repo("tend-r1"))
+		h.sh(`printf '\n[tend-other]\nbaseurl=https://example.com/o\nenabled=0\n' >> ` + dnfRepoRepoPath + `tend-r1.repo`)
+		inFile := "repository tend-other is defined in " + dnfRepoRepoPath + "tend-r1.repo, which removing this resource deletes: move it to a file of its own"
+		fails(repo("tend-r2"), inFile)
+		fails(h.graph(""), inFile)
+
+		h.sh(`printf '[tend-other]\nbaseurl=https://example.com/o\nenabled=0\ngpgkey=file://` + dnfRepoKeyPath + `tend-r1\n' > ` + dnfRepoRepoPath + `tend-other.repo
+sed -i '/^$/,$d' ` + dnfRepoRepoPath + `tend-r1.repo`)
+		fails(h.graph(""), "repository tend-other in "+dnfRepoRepoPath+"tend-other.repo takes its key from file://"+dnfRepoKeyPath+"tend-r1, which removing this resource deletes: give it a key file of its own")
+
+		h.sh("rm " + dnfRepoRepoPath + "tend-other.repo")
+		h.apply(h.graph(""))
+		dnfRepoAbsent(h, "tend-r1")
+		dnfRepoAbsent(h, "tend-r2")
+		if got := dnfRepoKeyring(h); !slices.Equal(got, before) {
+			t.Fatalf("keyring %q, before %q", got, before)
+		}
+	})
+}
+
+// TestDnfRepositoryReplaceForgets: a rename with on_remove forget leaves the
+// old repository whole: its key stays trusted when the new one, which
+// shares it, is removed. Taken on again and deleted, it goes with the key,
+// which tend added.
+func TestDnfRepositoryReplaceForgets(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f "+dnfRepoRepoPath+"tend-f1.repo "+dnfRepoKeyPath+"tend-f1; "+dnfRepoUntrust(dnfRepoKey2026))
+		before := dnfRepoKeyring(h)
+		repo := func(name string) *graph.Graph {
+			return dnfRepoGraph(t, h, `
+dnf_repository "r" {
+  name    = "`+name+`"
+  url     = "`+dnfRepoGH+`"
+  key     = file("github-cli-2026.asc")
+  enabled = false
+  lifecycle {
+    on_remove = "forget"
+  }
+}`)
+		}
+		h.apply(repo("tend-f1"))
+		h.apply(repo("tend-f2"))
+		h.apply(h.graph(removed("dnf_repository.r", "delete")))
+		dnfRepoAbsent(h, "tend-f2")
+		if !h.exists(dnfRepoRepoPath+"tend-f1.repo") || !h.exists(dnfRepoKeyPath+"tend-f1") || !dnfRepoTrusts(h, dnfRepoKey2026) {
+			t.Fatal("the forgotten repository did not stay whole")
+		}
+		if got := summary(h.apply(repo("tend-f1"))); got != "dnf_repository.r:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(removed("dnf_repository.r", "delete")))
+		dnfRepoAbsent(h, "tend-f1")
+		if got := dnfRepoKeyring(h); !slices.Equal(got, before) {
+			t.Fatalf("keyring %q, before %q", got, before)
+		}
+	})
+}

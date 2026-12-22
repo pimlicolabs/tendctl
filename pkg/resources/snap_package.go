@@ -252,12 +252,9 @@ func parseSnapInfo(body []byte) (info snapInfo, exists bool, err error) {
 }
 
 // snapAbout reads an installed snap; exists is false when it is not
-// installed, or snapd is not there.
+// installed. snapdDown recognizes the error when snapd is not there.
 func snapAbout(c *resource.Ctx, name string) (info snapInfo, exists bool, err error) {
 	body, err := snapdGet(c, "/v2/snaps/"+name)
-	if snapdDown(err) {
-		return snapInfo{}, false, nil
-	}
 	if err != nil {
 		return snapInfo{}, false, err
 	}
@@ -390,6 +387,13 @@ func snapObservedOptions(conf json.RawMessage, keys []string) (map[string]string
 
 func (snapImpl) Read(c *resource.Ctx, s *SnapPackageSpec) (snapObserved, bool, error) {
 	info, ok, err := snapAbout(c, s.Name)
+	if snapdDown(err) {
+		// Its file still tells that the snap is installed: read as absent, a
+		// snap that was there before tend would be tend's own once the apply
+		// starts snapd. Its attributes read as unset until then.
+		ok, err := snapInstalledFiles(s.Name)
+		return snapObserved{}, ok, err
+	}
 	if err != nil || !ok {
 		return snapObserved{}, false, err
 	}
