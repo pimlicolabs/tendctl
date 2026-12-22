@@ -481,3 +481,47 @@ snap_package "hello" {
 		}
 	})
 }
+
+// An update moves the snap by the attribute that differs alone: the channel
+// or the revision that ignore_changes keeps stays as it was made by hand.
+func TestSnapPackageIgnoreChanges(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.snapd()
+		snapForget(h, "hello-world")
+		h.fixture("true", "snap remove --purge hello-world >/dev/null")
+		for _, tc := range []struct {
+			ignore, hand, channel string // channel and revision are the config's new ones
+			revision              string
+			want                  snapState
+		}{
+			{"channel", "snap switch --channel=latest/beta hello-world", "latest/edge", "27", snapState{rev: "27", tracking: "latest/beta", held: true}},
+			{"revision", "snap refresh --revision=27 hello-world", "latest/beta", "28", snapState{rev: "27", tracking: "latest/beta", held: true}},
+		} {
+			cfg := func(channel, revision string) *graph.Graph {
+				return h.graph(`
+snap_package "hello" {
+  name     = "hello-world"
+  channel  = "` + channel + `"
+  revision = ` + revision + `
+  hold     = true
+  lifecycle {
+    ignore_changes = ["` + tc.ignore + `"]
+  }
+}`)
+			}
+			g := cfg("latest/edge", "28")
+			h.apply(g)
+			h.sh(snapRetry(tc.hand))
+			if p := h.plan(g); !p.Empty() || p.HasDrift() {
+				t.Fatalf("%s: %+v", tc.hand, p)
+			}
+			if got := summary(h.apply(cfg(tc.channel, tc.revision))); got != "snap_package.hello:update" {
+				t.Fatalf("got %s", got)
+			}
+			if s, ok := snapList(h, "hello-world"); !ok || s != tc.want {
+				t.Errorf("%s ignored: %+v, want %+v", tc.ignore, s, tc.want)
+			}
+			h.apply(h.graph(""))
+		}
+	})
+}

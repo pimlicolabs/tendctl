@@ -510,6 +510,26 @@ func snapMoveArgs(verb string, s *SnapPackageSpec) []string {
 	return append(args, s.Name)
 }
 
+// snapChangeArgs returns the snap command that changes what differs between
+// cur and the spec, of the channel and the revision, and leaves the other as
+// it is on the host; nil when neither does. A refresh to a channel also moves
+// the snap to its revision there: with a revision to keep, a switch changes
+// the channel alone.
+func snapChangeArgs(s *SnapPackageSpec, cur snapObserved) []string {
+	channel := s.Channel != "" && cur.Channel != s.Channel
+	revision := s.Revision > 0 && cur.Revision != strconv.Itoa(s.Revision)
+	move := *s
+	switch {
+	case !channel && !revision:
+		return nil
+	case !channel:
+		move.Channel = ""
+	case !revision && s.Revision > 0:
+		return []string{"switch", "--channel=" + s.Channel, s.Name}
+	}
+	return snapMoveArgs("refresh", &move)
+}
+
 func snapHoldArgs(name string, hold bool) []string {
 	if hold {
 		return []string{"refresh", "--hold", name}
@@ -562,8 +582,8 @@ func (snapImpl) Update(c *resource.Ctx, s *SnapPackageSpec, cur snapObserved, _ 
 // revision, its hold, then its options, in one snap set so that the
 // snap's configure hook runs once.
 func snapConverge(c *resource.Ctx, s *SnapPackageSpec, cur snapObserved) error {
-	if (s.Channel != "" && cur.Channel != s.Channel) || (s.Revision > 0 && cur.Revision != strconv.Itoa(s.Revision)) {
-		if _, err := snapCmd(c, snapMoveArgs("refresh", s)...); err != nil {
+	if args := snapChangeArgs(s, cur); args != nil {
+		if _, err := snapCmd(c, args...); err != nil {
 			return err
 		}
 	}
