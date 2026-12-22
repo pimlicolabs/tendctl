@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -135,25 +134,22 @@ type npmPlace struct {
 
 // npmLocate finds the package name of sc.
 func npmLocate(sc scope, name string) (npmPlace, error) {
-	pl := npmPlace{sc: sc, within: "/"}
-	if sc.User != "" {
-		home, err := filepath.EvalSymlinks(sc.Owner.Home)
-		if err != nil {
-			return npmPlace{}, err
-		}
-		pl.within = home
-	}
-	dir := npmDir(sc, name)
-	modules, err := pl.resolve(filepath.Dir(dir))
+	within, err := sc.within()
 	if err != nil {
 		return npmPlace{}, err
 	}
-	if pl.bin, err = pl.resolve(sc.Bin); err != nil {
+	pl := npmPlace{sc: sc, within: within}
+	dir := npmDir(sc, name)
+	modules, err := sc.resolve(within, filepath.Dir(dir))
+	if err != nil {
+		return npmPlace{}, err
+	}
+	if pl.bin, err = sc.resolve(within, sc.Bin); err != nil {
 		return npmPlace{}, err
 	}
 	pl.dir = filepath.Join(modules, filepath.Base(dir))
 	// npm resolves the links to its prefix's lib, but none below it.
-	lib, err := pl.resolve(filepath.Join(sc.Prefix, "lib"))
+	lib, err := sc.resolve(within, filepath.Join(sc.Prefix, "lib"))
 	if err != nil {
 		return npmPlace{}, err
 	}
@@ -202,29 +198,6 @@ func (pl npmPlace) cleanUp() error {
 		}
 	}
 	return putBackKept(b)
-}
-
-// resolve is p with the links on the part of it that exists resolved, and
-// the rest as written. It must stay inside within.
-func (pl npmPlace) resolve(p string) (string, error) {
-	got, rest := p, ""
-	for {
-		r, err := filepath.EvalSymlinks(got)
-		if err == nil {
-			got = filepath.Join(r, rest)
-			break
-		}
-		parent := filepath.Dir(got)
-		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) || parent == got {
-			return "", err
-		}
-		rest = filepath.Join(filepath.Base(got), rest)
-		got = parent
-	}
-	if rel, err := filepath.Rel(pl.within, got); err != nil || !filepath.IsLocal(rel) && rel != "." {
-		return "", fmt.Errorf("%s leads outside %s: tend follows only links that stay inside the home", p, pl.sc.Owner.Home)
-	}
-	return got, nil
 }
 
 // removeHidden removes the hidden old version from d, the directory of

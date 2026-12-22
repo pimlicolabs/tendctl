@@ -559,27 +559,133 @@ func TestCargoConverge(t *testing.T) {
 	}
 }
 
+// cargoELF writes a file that starts as an executable cargo builds does.
+func cargoELF(t *testing.T, path string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte("\x7fELF\x02\x01"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCargoProblems(t *testing.T) {
-	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "a"), nil, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// Something there, even a dangling link, is not missing.
-	if err := os.Symlink("/nonexistent", filepath.Join(bin, "c")); err != nil {
-		t.Fatal(err)
-	}
-	got, err := cargoProblems(bin, []string{"d", "c", "b", "a"})
-	if want := []string{bin + "/b is missing", bin + "/d is missing"}; err != nil || !slices.Equal(got, want) {
-		t.Errorf("cargoProblems = %q, %v, want %q", got, err, want)
-	}
-	if got, err := cargoProblems(bin, []string{"a"}); err != nil || got != nil {
-		t.Errorf("cargoProblems = %q, %v, want none", got, err)
+	home := realTempDir(t)
+	for _, sc := range []scope{cargoUserScope(home), rootScope(home)} {
+		if err := os.MkdirAll(filepath.Join(sc.Bin, "dir"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cargoELF(t, filepath.Join(sc.Bin, "a"))
+		for name, content := range map[string]string{"script": "#!/bin/sh\necho mine\n", "short": "x", "empty": ""} {
+			if err := os.WriteFile(filepath.Join(sc.Bin, name), []byte(content), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// A link is not cargo's, even to an executable of its own.
+		for name, target := range map[string]string{"dangling": "/nonexistent", "link": "a"} {
+			if err := os.Symlink(target, filepath.Join(sc.Bin, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := cargoProblems(sc, "x", []string{"short", "script", "none", "link", "empty", "dir", "dangling", "a"})
+		var want []string
+		for _, p := range []string{"dangling is not x's executable", "dir is not x's executable", "empty is missing", "link is not x's executable", "none is missing", "script is not x's executable", "short is not x's executable"} {
+			want = append(want, sc.Bin+"/"+p)
+		}
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("cargoProblems =\n%q, %v, want\n%q", got, err, want)
+		}
+		if got, err := cargoProblems(sc, "x", []string{"a"}); err != nil || got != nil {
+			t.Errorf("cargoProblems = %q, %v, want none", got, err)
+		}
+		if err := cargoRefuse(sc, "x", cargoRecord{Bins: []string{"a", "none", "script"}}); err == nil || err.Error() != sc.Bin+"/script is not x's executable: cargo would overwrite it, so move it elsewhere first" {
+			t.Errorf("cargoRefuse = %v", err)
+		}
+		if err := cargoRefuse(sc, "x", cargoRecord{Bins: []string{"a", "none"}}); err != nil {
+			t.Errorf("cargoRefuse = %v, want nil", err)
+		}
 	}
 	// A missing bin directory, or a file in its place.
-	for _, dir := range []string{filepath.Join(bin, "missing"), filepath.Join(bin, "a")} {
-		got, err := cargoProblems(dir, []string{"x"})
-		if want := []string{dir + "/x is missing"}; err != nil || !slices.Equal(got, want) {
-			t.Errorf("cargoProblems(%s) = %q, %v, want %q", dir, got, err, want)
+	file := realTempDir(t)
+	if err := os.Mkdir(filepath.Join(file, ".local"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(file, ".local", "bin"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, home := range []string{realTempDir(t), file} {
+		sc := cargoUserScope(home)
+		got, err := cargoProblems(sc, "x", []string{"x"})
+		if want := []string{sc.Bin + "/x is missing"}; err != nil || !slices.Equal(got, want) {
+			t.Errorf("cargoProblems(%s) = %q, %v, want %q", sc.Bin, got, err, want)
+		}
+	}
+}
+
+// cargo uninstall, which stops at a missing executable, finds a file for
+// each, and what it did not build is back when it is done, or fails. So is
+// what a killed run left aside. ~/.local/bin may be a link in the home.
+func TestCargoUninstall(t *testing.T) {
+	home := realTempDir(t)
+	goFakeUser(t, goCurrentUser(t), home)
+	sc := cargoUserScope(home)
+	sc.Owner.Name = goCurrentUser(t)
+	tools := t.TempDir()
+	fakeTool(t, tools, "cargo", `cd `+sc.Bin+` && for b in a script gone killed; do test -f $b || exit 101; grep -q mine $b && exit 102; done
+test ! -e `+tools+`/fail || exit 1
+rm a script gone killed`)
+	c := &resource.Ctx{Context: context.Background()}
+	for _, dir := range []string{home + "/bin", sc.Prefix} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(home+"/bin", sc.Bin); err != nil {
+		t.Fatal(err)
+	}
+	for _, fail := range []bool{true, false} {
+		os.Remove(tools + "/fail")
+		if fail {
+			npmWriteFile(t, tools+"/fail", "")
+		}
+		cargoELF(t, sc.Bin+"/a")
+		npmWriteFile(t, sc.Bin+"/script", "mine")
+		npmWriteFile(t, sc.Bin+"/killed", "")
+		npmWriteFile(t, sc.Bin+"/.tend-kept-killed", "mine too")
+		err := cargoUninstall(c, sc, filepath.Join(tools, "cargo"), "x", []string{"a", "script", "gone", "killed"})
+		if (err != nil) != fail || err != nil && !strings.Contains(err.Error(), "exit status 1") {
+			t.Errorf("cargoUninstall: %v, want an error: %v", err, fail)
+		}
+		for name, want := range map[string]string{"script": "mine", "killed": "mine too"} {
+			if b, err := os.ReadFile(filepath.Join(sc.Bin, name)); string(b) != want {
+				t.Errorf("%s: %q, %v, want %q", name, b, err, want)
+			}
+			if exists(filepath.Join(sc.Bin, keptPrefix+name)) {
+				t.Errorf("%s left aside", name)
+			}
+		}
+		if exists(sc.Bin+"/a") != fail {
+			t.Errorf("a there: %v", !fail)
+		}
+	}
+
+	// Killed once cargo had dropped its record: removal still puts it back.
+	os.Remove(sc.Bin + "/script")
+	npmWriteFile(t, sc.Bin+"/.tend-kept-script", "mine")
+	s := cargoSpec(t, CargoPackageSpec{Name: "x", User: sc.Owner.Name})
+	if err := (cargoImpl{}).Delete(c, s, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(sc.Bin + "/script"); string(b) != "mine" {
+		t.Errorf("after cargo dropped its record: %q, %v", b, err)
+	}
+
+	// One that waits is never overwritten by another.
+	npmWriteFile(t, sc.Bin+"/.tend-kept-script", "old")
+	if err := cargoUninstall(c, sc, filepath.Join(tools, "cargo"), "x", []string{"script"}); err == nil || !strings.Contains(err.Error(), "move one of them elsewhere first") {
+		t.Errorf("a program aside and another at its name: %v", err)
+	}
+	for name, want := range map[string]string{"script": "mine", ".tend-kept-script": "old"} {
+		if b, err := os.ReadFile(filepath.Join(sc.Bin, name)); string(b) != want {
+			t.Errorf("%s: %q, %v, want %q", name, b, err, want)
 		}
 	}
 }
@@ -755,13 +861,21 @@ func rootScope(home string) scope {
 }
 
 func TestCargoPlaceholders(t *testing.T) {
-	home := t.TempDir()
+	place := func(sc scope, bins ...string) error {
+		b, err := cargoBin(sc)
+		if err != nil {
+			return err
+		}
+		defer b.Close()
+		return cargoPlaceholders(b, sc.Owner, bins)
+	}
+	home := realTempDir(t)
 	sc := cargoUserScope(home)
 	if err := os.MkdirAll(sc.Prefix, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// ~/.local/bin is missing: it comes back, with the executables.
-	if err := cargoPlaceholders(sc, []string{"a", "b"}); err != nil {
+	if err := place(sc, "a", "b"); err != nil {
 		t.Fatal(err)
 	}
 	for _, b := range []string{"a", "b"} {
@@ -773,21 +887,15 @@ func TestCargoPlaceholders(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sc.Bin, "a"), []byte("real"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(sc.Bin, "b")); err != nil {
-		t.Fatal(err)
-	}
-	if err := cargoPlaceholders(sc, []string{"a", "b"}); err != nil {
+	if err := place(sc, "a", "b"); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(filepath.Join(sc.Bin, "a")); err != nil || string(b) != "real" {
 		t.Errorf("a: %q, %v", b, err)
 	}
-	if !exists(filepath.Join(sc.Bin, "b")) {
-		t.Error("b not made")
-	}
 
 	// ~/.local/bin a link out of the home: nothing made there.
-	linked, outside := t.TempDir(), t.TempDir()
+	linked, outside := realTempDir(t), realTempDir(t)
 	sc = cargoUserScope(linked)
 	if err := os.MkdirAll(sc.Prefix, 0o755); err != nil {
 		t.Fatal(err)
@@ -795,11 +903,18 @@ func TestCargoPlaceholders(t *testing.T) {
 	if err := os.Symlink(outside, sc.Bin); err != nil {
 		t.Fatal(err)
 	}
-	if err := cargoPlaceholders(sc, []string{"x"}); err == nil {
+	if err := place(sc, "x"); err == nil {
 		t.Error("a link out of the home: no error")
 	}
 	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
 		t.Errorf("made outside the home: %v", entries)
+	}
+
+	// ~/.local/bin a file: an error.
+	os.Remove(sc.Bin)
+	npmWriteFile(t, sc.Bin, "")
+	if err := place(sc, "x"); err == nil {
+		t.Error("a file: no error")
 	}
 
 	// Every user's /usr/local/bin may link anywhere: root's.
@@ -810,7 +925,7 @@ func TestCargoPlaceholders(t *testing.T) {
 	if err := os.Symlink(outside, sc.Bin); err != nil {
 		t.Fatal(err)
 	}
-	if err := cargoPlaceholders(sc, []string{"x"}); err != nil {
+	if err := place(sc, "x"); err != nil {
 		t.Errorf("every user's bin a link: %v", err)
 	}
 	if !exists(filepath.Join(outside, "x")) {
@@ -859,9 +974,7 @@ func TestReadCrate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, b := range []string{"x", "x2", "x3"} {
-		if err := os.WriteFile(filepath.Join(sc.Bin, b), nil, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		cargoELF(t, filepath.Join(sc.Bin, b))
 	}
 	if err := os.WriteFile(filepath.Join(sc.Prefix, cratesFile), []byte(twice), 0o644); err != nil {
 		t.Fatal(err)

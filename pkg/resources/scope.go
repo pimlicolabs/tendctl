@@ -82,6 +82,52 @@ func lookupScope(c *resource.Ctx, user string) (sc scope, exists, ok bool, err e
 	return sc, true, true, nil
 }
 
+// within is the directory that holds all of sc's: the user's home, with
+// links resolved, or / for every user.
+func (sc scope) within() (string, error) {
+	if sc.User == "" {
+		return "/", nil
+	}
+	return filepath.EvalSymlinks(sc.Owner.Home)
+}
+
+// resolve is p with the links on the part of it that exists resolved, and
+// the rest as written. It must stay inside within, which sc.within gave.
+func (sc scope) resolve(within, p string) (string, error) {
+	got, rest := p, ""
+	for {
+		r, err := filepath.EvalSymlinks(got)
+		if err == nil {
+			got = filepath.Join(r, rest)
+			break
+		}
+		parent := filepath.Dir(got)
+		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) || parent == got {
+			return "", err
+		}
+		rest = filepath.Join(filepath.Base(got), rest)
+		got = parent
+	}
+	if rel, err := filepath.Rel(within, got); err != nil || !filepath.IsLocal(rel) && rel != "." {
+		return "", fmt.Errorf("%s leads outside %s: tend follows only links that stay inside the home", p, sc.Owner.Home)
+	}
+	return got, nil
+}
+
+// openBin opens sc's directory of commands: a user's inside their home,
+// which no link on the way may lead out of. A missing one gives nil.
+func (sc scope) openBin() (*os.Root, error) {
+	within, err := sc.within()
+	if err != nil {
+		return nil, err
+	}
+	bin, err := sc.resolve(within, sc.Bin)
+	if err != nil {
+		return nil, err
+	}
+	return openWithin(within, bin)
+}
+
 // command runs name as sc.Owner.Name, root for every user, with E9's
 // clean environment, then env, from the owner's home.
 func (sc scope) command(name string, args []string, env ...string) resource.Command {

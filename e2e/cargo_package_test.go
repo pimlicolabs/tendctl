@@ -1283,3 +1283,127 @@ cargo_package "t" {
 		h.apply(h.graph(""))
 	})
 }
+
+// What is at an executable's path and cargo did not build, a script or a
+// link, is someone else's: a problem the plan shows. An apply that would
+// overwrite it fails and names it, and removal leaves it.
+func TestCargoPackageForeignProgram(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		cargoRepo(h)
+		h.user("tester")
+		for user, prefix := range map[string]string{"": "/usr/local", "tester": "/home/tester/.local"} {
+			bin := prefix + "/bin"
+			cfg := func(tag, build string) *graph.Graph {
+				return h.graph(`
+file "build" {
+  path    = "/var/tmp/tend-cargo-build"
+  content = "` + build + `"
+}
+cargo_package "t" {
+  name     = "tend-cargo-test"
+  user     = "` + user + `"
+  git      = "file://` + cargoRepoDir + `"
+  tag      = "` + tag + `"
+  triggers = [file.build]
+}`)
+			}
+			h.apply(cfg("v1.0.0", "1"))
+			script := cargoScript(bin + "/tct")
+			h.fixture(script, "rm -f "+bin+"/tct "+bin+"/tct2")
+			foreign := bin + "/tct is not tend-cargo-test's executable"
+			p := h.plan(cfg("v1.0.0", "1"))
+			if len(p.Drift) != 1 || summary(p) != "cargo_package.t:update" || !slices.Equal(cargoProblemsIn(p.Drift[0].Diff[0].New), []string{foreign}) {
+				t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+			}
+			fails := func(what string, g *graph.Graph) {
+				t.Helper()
+				if err := cargoApplyErr(h, g); err == nil || !strings.Contains(err.Error(), foreign) {
+					t.Fatalf("%s: err = %v", what, err)
+				}
+				if got := h.sh(bin + "/tct"); got != "mine\n" || cargoInstalled(h, prefix, "tend-cargo-test") != "1.0.0" {
+					t.Fatalf("%s: tct: %q", what, got)
+				}
+			}
+			fails("as it is", cfg("v1.0.0", "1"))
+			fails("a trigger", cfg("v1.0.0", "2"))
+			fails("another version", cfg("v2.0.0", "2"))
+			h.sh("rm " + bin + "/tct2")
+			fails("a repair", cfg("v1.0.0", "2"))
+
+			// Out of the way, the apply goes ahead.
+			h.sh("mv " + bin + "/tct " + bin + "/tend-cargo-mine")
+			h.apply(cfg("v1.0.0", "2"))
+			cargoSays(h, bin, "1.0.0 base none")
+
+			// A link is no more cargo's than a script is.
+			h.sh("mv " + bin + "/tend-cargo-mine " + bin + "/tct && ln -sf /usr/bin/env " + bin + "/tct2")
+			before := h.sh("stat -c '%i %a %U' " + bin + "/tct " + bin + "/tct2")
+			h.apply(h.graph(""))
+			if got := h.sh("stat -c '%i %a %U' " + bin + "/tct " + bin + "/tct2"); got != before || cargoInstalled(h, prefix, "tend-cargo-test") != "" {
+				t.Fatalf("%s: %q, was %q", bin, got, before)
+			}
+			if got := h.sh(bin + "/tct; readlink " + bin + "/tct2; ls -A " + bin + " | grep tend || true"); got != "mine\n/usr/bin/env\n" {
+				t.Fatalf("%s: %q", bin, got)
+			}
+			h.sh("rm " + bin + "/tct " + bin + "/tct2")
+
+			// Killed once cargo had uninstalled the crate, before the
+			// script was back: the next apply, a removal or another
+			// install, gives it its name.
+			killed := func() {
+				t.Helper()
+				h.sh("rm -f " + bin + "/tct " + bin + "/tct2")
+				h.apply(cfg("v1.0.0", "2"))
+				h.sh(script + " && mv " + bin + "/tct " + bin + "/.tend-kept-tct && touch " + bin + "/tct")
+				uninstall := "cargo uninstall -q --root " + prefix + " tend-cargo-test"
+				if user == "" {
+					h.sh(uninstall)
+				} else {
+					h.as(user, uninstall)
+				}
+			}
+			back := func(what string) {
+				t.Helper()
+				if got := h.sh("ls -A " + bin + " | grep tct; " + bin + "/tct"); got != "tct\nmine\n" {
+					t.Fatalf("%s: %s: %q", what, bin, got)
+				}
+			}
+			killed()
+			h.apply(h.graph(""))
+			back("removed")
+			killed()
+			if err := cargoApplyErr(h, cfg("v1.0.0", "2")); err == nil || !strings.Contains(err.Error(), "binary `tct` already exists in destination") {
+				t.Fatalf("installed again: err = %v", err)
+			}
+			back("installed again")
+			h.apply(h.graph(""))
+			h.sh("rm " + bin + "/tct")
+		}
+	})
+}
+
+// A user's ~/.local/bin may be an absolute link inside their home: removal
+// goes ahead with a script in place of one executable and the other missing.
+func TestCargoPackageLinkedBin(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		cargoRepo(h)
+		h.user("tester")
+		const bin = "/home/tester/bin"
+		h.as("tester", "cd && mkdir bin .local && ln -s "+bin+" .local/bin")
+		h.apply(h.graph(`
+cargo_package "t" {
+  name = "tend-cargo-test"
+  user = "tester"
+  git  = "file://` + cargoRepoDir + `"
+  tag  = "v1.0.0"
+}`))
+		cargoSays(h, bin, "1.0.0 base none")
+		h.sh(cargoScript(bin+"/tct") + " && rm " + bin + "/tct2")
+		h.apply(h.graph(""))
+		if got := h.sh("ls -A " + bin + "; " + bin + "/tct"); got != "tct\nmine\n" || cargoInstalled(h, "/home/tester/.local", "tend-cargo-test") != "" {
+			t.Fatalf("%s: %q", bin, got)
+		}
+	})
+}

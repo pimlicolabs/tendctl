@@ -221,7 +221,8 @@ func setAside(b *os.Root, bin, name string) error {
 
 // putBackKept gives the programs that wait aside in b (keptPrefix) their
 // names back, also those a killed run left there. One whose name something
-// else has taken since stays aside.
+// else has taken since stays aside, but an empty file, such as
+// cargoPlaceholders makes, gives way.
 func putBackKept(b *os.Root) error {
 	names, err := readNames(b)
 	if err != nil {
@@ -232,9 +233,14 @@ func putBackKept(b *os.Root) error {
 		if !ok || name == "" {
 			continue
 		}
-		if _, err := b.Lstat(name); err == nil {
+		switch fi, err := b.Lstat(name); {
+		case err == nil && fi.Mode().IsRegular() && fi.Size() == 0:
+			if err := b.Remove(name); err != nil {
+				return err
+			}
+		case err == nil:
 			continue
-		} else if !errors.Is(err, fs.ErrNotExist) {
+		case !errors.Is(err, fs.ErrNotExist):
 			return err
 		}
 		if err := b.Rename(aside, name); err != nil {
@@ -271,7 +277,7 @@ func linkInto(b *os.Root, bin, name, dir string) (target string, ok bool) {
 
 // openWithin opens the directory path through an os.Root at within, which
 // holds it, so that no link on the way leads out of within. A missing
-// within or path gives nil, without error.
+// within or path, or a path that is a file, gives nil, without error.
 func openWithin(within, path string) (*os.Root, error) {
 	rel, err := filepath.Rel(within, path)
 	if err != nil || !filepath.IsLocal(rel) && rel != "." {
@@ -280,6 +286,10 @@ func openWithin(within, path string) (*os.Root, error) {
 	r, err := os.OpenRoot(within)
 	if err == nil {
 		defer r.Close()
+		// os.Root's error for a file is no ENOTDIR.
+		if fi, serr := r.Stat(rel); serr == nil && !fi.IsDir() {
+			return nil, nil
+		}
 		var p *os.Root
 		if p, err = r.OpenRoot(rel); err == nil {
 			return p, nil

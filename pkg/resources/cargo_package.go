@@ -1,9 +1,11 @@
 package resources
 
 import (
+	"debug/elf"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/url"
@@ -12,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode"
 
 	modsemver "golang.org/x/mod/semver"
@@ -169,7 +172,7 @@ type cargoImpl struct{}
 
 // CargoPackage manages a Rust program cargo install builds.
 var CargoPackage = resource.Define[CargoPackageSpec, cargoObserved, struct{}]("cargo_package",
-	"A Rust program installed with cargo install, built from crates.io, a git repository or a local directory: for every user, as root, into /usr/local, with its executables in /usr/local/bin; or for one user, as them, into ~/.local, with its executables in ~/.local/bin. cargo must be installed first: the user's rustup cargo when there is one, else the one on PATH. tend manages its version when set, its source, its features, and that its executables are in place, reading cargo's own records, so plans work before cargo is installed. A change in triggers rebuilds it. Removing it uninstalls the crate.",
+	"A Rust program installed with cargo install, built from crates.io, a git repository or a local directory: for every user, as root, into /usr/local, with its executables in /usr/local/bin; or for one user, as them, into ~/.local, with its executables in ~/.local/bin. cargo must be installed first: the user's rustup cargo when there is one, else the one on PATH. tend manages its version when set, its source, its features, and that its executables are in place, reading cargo's own records, so plans work before cargo is installed. A change in triggers rebuilds it. A script or a link that someone put at the path of one of its executables is a problem the plan shows: a change that would overwrite it fails, and removing the resource leaves it. Another compiled program there cannot be told from the crate's. Removing it uninstalls the crate.",
 	false, cargoImpl{})
 
 func (cargoImpl) ID(s *CargoPackageSpec) string {
@@ -345,22 +348,96 @@ func cargoRead(sc scope, s *CargoPackageSpec, want cargoObserved) (in cargoRecor
 	return in, others, true, nil
 }
 
-// cargoProblems lists the executables of the install missing from bin,
-// sorted.
-func cargoProblems(bin string, bins []string) ([]string, error) {
+// cargoExecutables looks for the executables bins of an install in sc's
+// Bin, and gives the names of those missing and of those at whose path
+// something else is.
+func cargoExecutables(sc scope, bins []string) (missing, foreign []string, err error) {
+	b, err := sc.openBin()
+	if err != nil {
+		return nil, nil, err
+	}
+	if b == nil {
+		return bins, nil, nil
+	}
+	defer b.Close()
+	for _, name := range bins {
+		switch there, own, err := cargoExecutable(b, name); {
+		case err != nil:
+			return nil, nil, err
+		case !there:
+			missing = append(missing, name)
+		case !own:
+			foreign = append(foreign, name)
+		}
+	}
+	return missing, foreign, nil
+}
+
+// cargoExecutable reports whether anything is at name in b, and whether
+// cargo may have built it: a regular ELF file. cargo records no checksum, so
+// another compiled program cannot be told apart. An empty file counts as
+// nothing: a killed cargoUninstall leaves its placeholders.
+func cargoExecutable(b *os.Root, name string) (there, own bool, err error) {
+	f, err := openNoFollowIn(b, name)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, false, nil
+	case errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO): // a link, a socket
+		return true, false, nil
+	case err != nil:
+		return false, false, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return true, false, err
+	}
+	if fi.Size() == 0 {
+		return false, false, nil
+	}
+	magic := make([]byte, len(elf.ELFMAG))
+	if _, err := io.ReadFull(f, magic); err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false, false, err
+	}
+	return true, string(magic) == elf.ELFMAG, nil
+}
+
+// cargoProblems lists the executables bins of the crate name that are
+// missing from sc's Bin, and those at whose path something else is, sorted.
+func cargoProblems(sc scope, name string, bins []string) ([]string, error) {
+	missing, foreign, err := cargoExecutables(sc, bins)
+	if err != nil {
+		return nil, err
+	}
 	var problems []string
-	for _, b := range bins {
-		p := filepath.Join(bin, b)
-		fi, err := lstat(p)
-		if err != nil {
-			return nil, err
-		}
-		if fi == nil {
-			problems = append(problems, p+" is missing")
-		}
+	for _, b := range missing {
+		problems = append(problems, filepath.Join(sc.Bin, b)+" is missing")
+	}
+	for _, b := range foreign {
+		problems = append(problems, cargoForeign(sc, name, b))
 	}
 	slices.Sort(problems)
 	return problems, nil
+}
+
+// cargoForeign is the problem of something else at the path of the
+// executable bin of the crate name.
+func cargoForeign(sc scope, name, bin string) string {
+	return filepath.Join(sc.Bin, bin) + " is not " + name + "'s executable"
+}
+
+// cargoRefuse is the error for a build of the crate name over its install
+// cur when someone else's program is at the path of one of its executables:
+// cargo takes the file for its own, and would overwrite it.
+func cargoRefuse(sc scope, name string, cur cargoRecord) error {
+	_, foreign, err := cargoExecutables(sc, cur.Bins)
+	if err != nil || len(foreign) == 0 {
+		return err
+	}
+	for i, b := range foreign {
+		foreign[i] = cargoForeign(sc, name, b)
+	}
+	return fmt.Errorf("%s: cargo would overwrite it, so move it elsewhere first", strings.Join(foreign, "; "))
 }
 
 // cargoMissing reports whether p, one of the problems Read observes, is a
@@ -374,7 +451,7 @@ func cargoMissing(p string) bool {
 // problems: an update uninstalls them.
 func cargoObserve(sc scope, s *CargoPackageSpec, in cargoRecord, others []cargoRecord) (cargoObserved, error) {
 	o := in.observe(s)
-	problems, err := cargoProblems(sc.Bin, in.Bins)
+	problems, err := cargoProblems(sc, s.Name, in.Bins)
 	if err != nil {
 		return cargoObserved{}, err
 	}
@@ -777,7 +854,6 @@ type cargoDir interface {
 	Name() string
 	Mkdir(name string, perm fs.FileMode) error
 	Lchown(name string, uid, gid int) error
-	OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error)
 	RemoveAll(name string) error
 	Close() error
 }
@@ -793,9 +869,6 @@ func (d linkedDir) Mkdir(name string, perm fs.FileMode) error { return os.Mkdir(
 func (d linkedDir) Lchown(name string, uid, gid int) error    { return os.Lchown(d.path(name), uid, gid) }
 func (d linkedDir) RemoveAll(name string) error               { return os.RemoveAll(d.path(name)) }
 func (d linkedDir) Close() error                              { return nil }
-func (d linkedDir) OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error) {
-	return os.OpenFile(d.path(name), flag, perm)
-}
 
 // mkdirIn makes the directory name in d, its owner's, unless it is there.
 func mkdirIn(d cargoDir, name string, owner account) error {
@@ -899,7 +972,7 @@ func cargoInstalled(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec
 			return err
 		}
 	}
-	if got.Problems, err = cargoProblems(sc.Bin, in.Bins); err != nil {
+	if got.Problems, err = cargoProblems(sc, s.Name, in.Bins); err != nil {
 		return err
 	}
 	if err := cargoMismatch(key, got, expect); err != nil {
@@ -996,6 +1069,9 @@ func (cargoImpl) Update(c *resource.Ctx, s *CargoPackageSpec, current cargoObser
 	if err != nil {
 		return err
 	}
+	if err := cargoPutBack(sc); err != nil {
+		return err
+	}
 	want, _ := cargoImpl{}.Desired(c, s)
 	in, _, ok, err := cargoRead(sc, s, want)
 	if err != nil {
@@ -1003,6 +1079,9 @@ func (cargoImpl) Update(c *resource.Ctx, s *CargoPackageSpec, current cargoObser
 	}
 	var cur *cargoRecord
 	if ok {
+		if err := cargoRefuse(sc, s.Name, in); err != nil {
+			return err
+		}
 		cur = &in
 	}
 	return cargoInstall(c, sc, cargo, s, current, cur)
@@ -1025,22 +1104,44 @@ func (cargoImpl) Trigger(c *resource.Ctx, s *CargoPackageSpec) error {
 	if err != nil {
 		return err
 	}
+	if err := cargoRefuse(sc, s.Name, in); err != nil {
+		return err
+	}
 	// As it is: whatever ignore_changes keeps stays.
 	b, expect := cargoConverge(s, want, &in)
 	return cargoBuildOver(c, sc, cargo, s, b.again(&in), expect, &in)
 }
 
 // cargoUninstall uninstalls target, name or name@version, whose
-// executables are bins, from sc's root. An executable deleted by hand gets
-// an empty file in its place first: cargo uninstall stops at it, as
-// corrupt metadata.
-func cargoUninstall(c *resource.Ctx, sc scope, cargo, target string, bins []string) error {
-	if err := cargoPlaceholders(sc, bins); err != nil {
+// executables are bins, from sc's root. cargo deletes whatever is at their
+// paths: what it did not build waits aside meanwhile. An executable that is
+// not there gets an empty file in its place first: cargo uninstall stops at
+// it, as corrupt metadata.
+func cargoUninstall(c *resource.Ctx, sc scope, cargo, target string, bins []string) (err error) {
+	b, err := cargoBin(sc)
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	if err := putBackKept(b); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, putBackKept(b)) }()
+	missing, foreign, err := cargoExecutables(sc, bins)
+	if err != nil {
+		return err
+	}
+	for _, name := range foreign {
+		if err := setAside(b, sc.Bin, name); err != nil {
+			return err
+		}
+	}
+	if err := cargoPlaceholders(b, sc.Owner, slices.Concat(missing, foreign)); err != nil {
 		return err
 	}
 	args := []string{"uninstall", "--root", sc.Prefix, target}
 	c.Logf("%s %s", cargo, strings.Join(args, " "))
-	_, err := c.Run(sc.command(cargo, args))
+	_, err = c.Run(sc.command(cargo, args))
 	return err
 }
 
@@ -1060,30 +1161,37 @@ func cargoUninstallAll(c *resource.Ctx, sc scope, cargo, name string, installs [
 	return nil
 }
 
-// cargoPlaceholders makes an empty file, sc's owner's, for each of bins
-// missing from sc.Bin, and sc.Bin itself when it is missing. A user's are
-// made inside their home, never through a link out of it.
-func cargoPlaceholders(sc scope, bins []string) error {
-	problems, err := cargoProblems(sc.Bin, bins)
-	if err != nil || len(problems) == 0 {
-		return err
+// cargoBin opens sc's directory of commands, as sc.openBin does, and makes
+// it, its owner's, when it is missing.
+func cargoBin(sc scope) (*os.Root, error) {
+	within, err := sc.within()
+	if err != nil {
+		return nil, err
 	}
-	var d cargoDir = linkedDir(sc.Prefix)
-	bin := "bin"
-	if sc.User != "" {
-		r, err := os.OpenRoot(sc.Owner.Home)
-		if err != nil {
-			return err
-		}
-		d, bin = r, filepath.Join(".local", "bin")
+	bin, err := sc.resolve(within, sc.Bin)
+	if err != nil {
+		return nil, err
 	}
-	defer d.Close()
-	if err := mkdirIn(d, bin, sc.Owner); err != nil {
-		return err
+	rel, err := filepath.Rel(within, bin)
+	if err != nil {
+		return nil, err
 	}
-	for _, b := range bins {
-		name := filepath.Join(bin, b)
-		f, err := d.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	r, err := os.OpenRoot(within)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	if err := mkdirIn(r, rel, sc.Owner); err != nil {
+		return nil, err
+	}
+	return r.OpenRoot(rel)
+}
+
+// cargoPlaceholders makes an empty file, owner's, in b for each of bins
+// that is not there.
+func cargoPlaceholders(b *os.Root, owner account, bins []string) error {
+	for _, name := range bins {
+		f, err := b.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
 		if errors.Is(err, fs.ErrExist) {
 			continue
 		}
@@ -1091,11 +1199,22 @@ func cargoPlaceholders(sc scope, bins []string) error {
 			return err
 		}
 		f.Close()
-		if err := d.Lchown(name, sc.Owner.UID, sc.Owner.GID); err != nil {
+		if err := b.Lchown(name, owner.UID, owner.GID); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// cargoPutBack gives the programs a killed cargoUninstall left aside their
+// names back.
+func cargoPutBack(sc scope) error {
+	b, err := sc.openBin()
+	if err != nil || b == nil {
+		return err
+	}
+	defer b.Close()
+	return putBackKept(b)
 }
 
 func (cargoImpl) Delete(c *resource.Ctx, s *CargoPackageSpec, _ struct{}) error {
@@ -1104,8 +1223,11 @@ func (cargoImpl) Delete(c *resource.Ctx, s *CargoPackageSpec, _ struct{}) error 
 		return err
 	}
 	installs, err := readCrate(sc, s.Name)
-	if err != nil || len(installs) == 0 {
+	if err != nil {
 		return err
+	}
+	if len(installs) == 0 {
+		return cargoPutBack(sc) // killed once cargo had uninstalled it
 	}
 	cargo, err := findCargo(sc)
 	if err != nil {
