@@ -15,8 +15,8 @@ import (
 // no capability. The locks need CAP_LINUX_IMMUTABLE: the e2e tests on
 // droplets cover them.
 
-func attrCtx(t *testing.T) *resource.Ctx {
-	return &resource.Ctx{Context: context.Background(), BackupDir: filepath.Join(t.TempDir(), "backups")}
+func attrCtx() *resource.Ctx {
+	return &resource.Ctx{Context: context.Background()}
 }
 
 // attrsOf returns the names of path's flags among the four.
@@ -50,7 +50,7 @@ func converged(t *testing.T, typ *resource.Type, c *resource.Ctx, spec any) {
 func TestFileAttributesLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	needFlags(t, dir)
-	c := attrCtx(t)
+	c := attrCtx()
 	path := filepath.Join(dir, "f")
 	impl := fileImpl{}
 
@@ -123,10 +123,10 @@ func TestFileAttributesLifecycle(t *testing.T) {
 	}
 }
 
-func TestFileAttributesFailedCreateLeavesNothing(t *testing.T) {
+func TestFileFailedCreateChangesNothing(t *testing.T) {
 	dir := t.TempDir()
 	needFlags(t, dir)
-	c := attrCtx(t)
+	c := attrCtx()
 	path := filepath.Join(dir, "f")
 	write(t, path, "original", 0o644)
 	s := mySpec(t, path, "rejected", "0644", []string{"nodump"})
@@ -141,15 +141,15 @@ func TestFileAttributesFailedCreateLeavesNothing(t *testing.T) {
 	if read(t, path) != "original" || len(attrsOf(t, path)) != 0 {
 		t.Fatalf("changed: %q %v", read(t, path), attrsOf(t, path))
 	}
-	if entries, _ := os.ReadDir(c.BackupDir); len(entries) != 0 || len(tempFiles(t, dir)) != 0 {
-		t.Fatalf("left: %v %v", entries, tempFiles(t, dir))
+	if left := tempFiles(t, dir); len(left) != 0 {
+		t.Fatalf("left: %v", left)
 	}
 }
 
 func TestDirectoryAttributesLifecycle(t *testing.T) {
 	root := t.TempDir()
 	needFlags(t, root)
-	c := attrCtx(t)
+	c := attrCtx()
 	impl := dirImpl{}
 	m := myMeta(t, "0750")
 	path := filepath.Join(root, "d")
@@ -173,11 +173,9 @@ func TestDirectoryAttributesLifecycle(t *testing.T) {
 		t.Fatalf("not deleted: %v", err)
 	}
 
-	// Adopted: the mode and flags come back.
-	if err := os.Mkdir(path, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	os.Chmod(path, 0o700)
+	// One that is there takes the spec's mode and flags, and goes with what
+	// it held.
+	mkTree(t, root, "d/held/x")
 	if err := setAttributes(path, []string{"nodump"}); err != nil {
 		t.Fatal(err)
 	}
@@ -189,26 +187,19 @@ func TestDirectoryAttributesLifecycle(t *testing.T) {
 	if d, err = impl.Create(c, s, &existing); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(d.Attributes, []string{"nodump"}) {
-		t.Fatalf("recorded %v", d.Attributes)
-	}
 	converged(t, Directory, c, s)
-	if err := impl.Delete(c, s, d); err != nil {
-		t.Fatal(err)
-	}
-	fi, err := os.Stat(path)
-	if err != nil || fi.Mode().Perm() != 0o700 || !reflect.DeepEqual(attrsOf(t, path), []string{"nodump"}) {
-		t.Fatalf("not restored: %v %v", fi.Mode(), attrsOf(t, path))
-	}
-	// Nothing differs: nothing runs.
-	if err := impl.Delete(c, s, d); err != nil {
-		t.Fatal(err)
+	// Again: nothing there is no error.
+	for range 2 {
+		if err := impl.Delete(c, s, d); err != nil {
+			t.Fatal(err)
+		}
+		gone(t, path)
 	}
 }
 
 func TestDirectoryFailedCreateLeavesNothing(t *testing.T) {
 	root := t.TempDir()
-	c := attrCtx(t)
+	c := attrCtx()
 	path := filepath.Join(root, "parent", "d")
 	s := &DirectorySpec{Path: path, Mode: "0755", Owner: "tend-no-such-user", Group: "root", Attributes: []string{"nodump"}}
 	if _, err := (dirImpl{}).Create(c, s, nil); err == nil {

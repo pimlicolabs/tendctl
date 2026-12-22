@@ -10,7 +10,6 @@ import (
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
-	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // DirectorySpec is a directory.
@@ -64,18 +63,11 @@ type dirObserved struct {
 	Attributes []string `json:"attributes,omitempty"`
 }
 
-type dirData struct {
-	Original *meta `json:"original,omitempty"`
-	// Attributes are the adopted directory's flags among the four,
-	// recorded whether or not the spec manages them.
-	Attributes []string `json:"attributes,omitempty"`
-}
-
 type dirImpl struct{}
 
 // Directory manages a directory.
-var Directory = resource.Define[DirectorySpec, dirObserved, dirData]("directory",
-	"A directory: its permissions, its ownership and, optionally, exactly what it holds. Removing a directory tend created deletes it with everything in it, except what other resources in the config manage and the directories that hold it; use lifecycle { on_remove = \"forget\" } for directories that hold data. Removing an adopted directory restores its original permissions, ownership and attributes.",
+var Directory = resource.Define[DirectorySpec, dirObserved, struct{}]("directory",
+	"A directory: its permissions, its ownership and, optionally, exactly what it holds. Removing it deletes the directory with everything in it, except what other resources in the config manage, such as an archive at the same path, and the directories that hold it. That fails while a file system is mounted in it, unless a mount in the config mounts it. Use lifecycle { on_remove = \"forget\" } for directories that hold data.",
 	true, dirImpl{})
 
 func (dirImpl) ID(s *DirectorySpec) string { return s.Path }
@@ -151,43 +143,29 @@ func (dirImpl) Desired(c *resource.Ctx, s *DirectorySpec) (dirObserved, error) {
 	return dirObserved{meta: s.meta(), Attributes: s.Attributes}, nil
 }
 
-func (dirImpl) Create(c *resource.Ctx, s *DirectorySpec, existing *dirObserved) (dirData, error) {
-	converge := func() error {
-		return withAttributes(s.Path, s.Attributes, func() error { return convergeDir(c, s) })
+func (dirImpl) Create(c *resource.Ctx, s *DirectorySpec, existing *dirObserved) (struct{}, error) {
+	var none struct{}
+	if existing != nil {
+		return none, convergeDir(c, s)
 	}
-	if existing == nil {
-		// A failed Create leaves nothing: the directory it made goes, empty
-		// as it is. Parents it made stay, as they do at removal.
-		err := mkdirParents(s.Path, s.meta())
-		if err == nil {
-			err = converge()
-		}
-		if err != nil {
-			if fi, _ := lstat(s.Path); fi != nil && fi.IsDir() {
-				// A lock a half-taken flag change left; os.Remove says
-				// if it stays.
-				l, _ := liftLock(s.Path)
-				err = errors.Join(err, os.Remove(s.Path))
-				l.release()
-			}
-			return dirData{}, err
-		}
-		return dirData{}, nil
+	// A failed Create leaves no directory, which the next plan would adopt:
+	// the one it made goes, empty as it is. Parents it made stay, as they do
+	// at removal.
+	err := mkdirParents(s.Path, s.meta())
+	if err == nil {
+		err = convergeDir(c, s)
 	}
-	flags, _, err := readFlags(s.Path)
-	if err != nil {
-		return dirData{}, err
+	if err == nil {
+		return none, nil
 	}
-	m := existing.meta
-	d := dirData{Original: &m, Attributes: attrNames(flags)}
-	if err := converge(); err != nil {
-		// Put back what changed, as a removal would.
-		if fi, lerr := lstat(s.Path); lerr == nil && fi != nil {
-			err = errors.Join(err, restoreMeta(s.Path, fi, m, managedOriginal(s.Attributes, d.Attributes)))
-		}
-		return dirData{}, err
+	if fi, _ := lstat(s.Path); fi != nil && fi.IsDir() {
+		// A lock a half-taken flag change left; os.Remove says if it
+		// stays.
+		l, _ := liftLock(s.Path)
+		err = errors.Join(err, os.Remove(s.Path))
+		l.release()
 	}
-	return d, nil
+	return none, err
 }
 
 // mkdirParents creates path and its missing parents; the parents get mode
@@ -215,14 +193,22 @@ func mkdirParents(path string, m meta) error {
 	return applyMeta(path, meta{Mode: "0755", Owner: m.Owner, Group: m.Group})
 }
 
-func (dirImpl) Update(c *resource.Ctx, s *DirectorySpec, _ dirObserved, _ dirData) error {
-	return withAttributes(s.Path, s.Attributes, func() error { return convergeDir(c, s) })
+func (dirImpl) Update(c *resource.Ctx, s *DirectorySpec, _ dirObserved, _ struct{}) error {
+	return convergeDir(c, s)
 }
 
+// convergeDir gives the directory its metadata and attributes, and purges
+// it.
 func convergeDir(c *resource.Ctx, s *DirectorySpec) error {
-	if err := applyMeta(s.Path, s.meta()); err != nil {
-		return err
-	}
+	return withAttributes(s.Path, s.Attributes, func() error {
+		if err := applyMeta(s.Path, s.meta()); err != nil {
+			return err
+		}
+		return purge(c, s)
+	})
+}
+
+func purge(c *resource.Ctx, s *DirectorySpec) error {
 	if !s.PurgeUnmanaged {
 		return nil
 	}
@@ -239,16 +225,19 @@ func convergeDir(c *resource.Ctx, s *DirectorySpec) error {
 	return nil
 }
 
-func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, d dirData) error {
-	own := state.Owned // TODO(ownership): remove
-	if own != state.Adopted {
-		return removeUnlocked(s.Path, s.Attributes != nil, func(path string) error { return removeTreeKeeping(c, path) })
+func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, _ struct{}) error {
+	if s.Path == "/" {
+		return fmt.Errorf("tend does not delete /: set on_remove = \"forget\"")
 	}
-	fi, err := lstat(s.Path)
-	if err != nil || fi == nil {
+	if staying(c, s.Path) {
+		c.Logf("keeping %s: another resource manages it", s.Path)
+		return nil
+	}
+	there, err := isStill(c, s.Path, "directory", os.FileMode.IsDir)
+	if err != nil || !there {
 		return err
 	}
-	return restoreMeta(s.Path, fi, *d.Original, managedOriginal(s.Attributes, d.Attributes))
+	return removeUnlocked(s.Path, s.Attributes != nil, func(path string) error { return removeTreeKeeping(c, path) })
 }
 
 // removeTreeKeeping removes path with everything in it, except what

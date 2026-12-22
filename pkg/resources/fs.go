@@ -1184,6 +1184,21 @@ func lstat(path string) (os.FileInfo, error) {
 	return fi, err
 }
 
+// isStill reports whether what is at path is of the kind a resource has
+// there, named what, so its removal may delete it. Something else that took
+// its place is not the resource's: it stays.
+func isStill(c *resource.Ctx, path, what string, is func(fs.FileMode) bool) (bool, error) {
+	fi, err := lstat(path)
+	if err != nil || fi == nil {
+		return false, err
+	}
+	if !is(fi.Mode()) {
+		c.Logf("keeping %s: it is no longer a %s", path, what)
+		return false, nil
+	}
+	return true, nil
+}
+
 // keepInode gives tmp what the file it replaces has besides content, owner
 // and mode: every extended attribute (ACLs, the SELinux label, user.*,
 // file capabilities) and the kept inode flags (FS_FL_USER_MODIFIABLE and
@@ -1384,12 +1399,32 @@ func removeFile(path string) error {
 	return nil
 }
 
-// removeTree is os.RemoveAll after refuseLockedEntry. An entry inside that
-// was locked by hand fails it with lockedError of that entry, or of the
-// directory that holds it: tend lifts no lock it did not set. Entries
-// removed before it stay removed.
+// refuseMounted fails when a file system is mounted at path or under it:
+// removing the tree would delete what that holds, and still fail at the
+// mount point.
+func refuseMounted(path string) error {
+	content, err := os.ReadFile(mountinfoPath)
+	if err != nil {
+		return err
+	}
+	at := kernelPath(path)
+	for _, m := range parseMountinfo(content) {
+		if m.Point == at || strings.HasPrefix(m.Point, at+"/") {
+			return fmt.Errorf("tend does not delete %s while %s is mounted at %s: unmount it first", path, m.Source, m.Point)
+		}
+	}
+	return nil
+}
+
+// removeTree is os.RemoveAll after refuseLockedEntry and refuseMounted. An
+// entry inside that was locked by hand fails it with lockedError of that
+// entry, or of the directory that holds it: tend lifts no lock it did not
+// set. Entries removed before it stay removed.
 func removeTree(path string) error {
 	if err := refuseLockedEntry(path); err != nil {
+		return err
+	}
+	if err := refuseMounted(path); err != nil {
 		return err
 	}
 	err := os.RemoveAll(path)

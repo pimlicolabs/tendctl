@@ -422,14 +422,15 @@ func TestArchiveRejects(t *testing.T) {
 	})
 }
 
-func TestArchiveAdoptsAndRestores(t *testing.T) {
+// TestArchiveAdopted extracts into a directory that was there: it stays
+// when the archive is deleted, with the directories tend did not make in it
+// and what the archive does not have. Only the extracted entries go.
+func TestArchiveAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const dir = "/opt/tend-e2e-app"
 		h.fixture("mkdir -p "+dir+"/bin "+dir+"/share "+dir+"/conf && cd "+dir+
-			" && printf old > bin/tool && chmod 0700 bin/tool && touch -d 2020-01-02 bin/tool"+
-			" && printf local > conf/local.cfg && chmod 0750 share . && chown daemon:daemon .",
+			" && printf old > bin/tool && chmod 0700 bin/tool && printf local > conf/local.cfg && chown daemon:daemon .",
 			"rm -rf "+dir)
-		before := archiveListing(h, dir)
 		src, sum := putArchive(h, "app.tar", tarOf(t, archiveTreeV1))
 		g := h.graph(archiveBlock("app", dir, src, sum, 1))
 		if got := summary(h.apply(g)); got != "archive.app:create(adopt)" {
@@ -444,33 +445,22 @@ func TestArchiveAdoptsAndRestores(t *testing.T) {
 			t.Fatalf("drift %+v", p.Drift)
 		}
 		h.apply(g)
+		h.sh("printf precious > " + dir + "/lib/written")
 
-		// Removing it restores the directory as it was, byte for byte.
-		h.apply(h.graph(""))
-		if got := archiveListing(h, dir); got != before {
-			t.Fatalf("not restored:\n%s\nwant:\n%s", got, before)
+		// Removing it needs a decision: forget leaves everything.
+		h.undecided(h.graph(""), "archive.app")
+		listing := archiveListing(h, dir)
+		h.apply(h.graph(removed("archive.app", "forget")))
+		if got := archiveListing(h, dir); got != listing {
+			t.Fatalf("forgotten:\n%s\nwant:\n%s", got, listing)
 		}
-		if got := h.sh("stat -c %y " + dir + "/bin/tool"); !strings.HasPrefix(got, "2020-01-02 00:00:00") {
-			t.Fatalf("mtime %s", got)
+		h.apply(g)
+		h.apply(h.graph(removed("archive.app", "delete")))
+		if got := h.sh("cd " + dir + " && find . -mindepth 1 | LC_ALL=C sort"); got != "./bin\n./conf\n./conf/local.cfg\n./lib\n./lib/written\n./share\n" {
+			t.Fatalf("left:\n%s", got)
 		}
-		if h.exists(manifestOf(dir)) || h.sh("ls -A /var/lib/tend/backups") != "" {
-			t.Fatal("manifest or backup left behind")
-		}
-
-		// A directory shared with other things: removal leaves only them.
-		const bin = "/opt/tend-e2e-bin"
-		h.fixture("mkdir -p "+bin+" && printf other > "+bin+"/other", "rm -rf "+bin)
-		before = archiveListing(h, bin)
-		src, sum = putArchive(h, "bin.tgz", gzipOf(tarOf(t, []archiveEntry{
-			{name: "tool", mode: 0o755, body: "tool"},
-			{name: "README", mode: 0o644, body: "readme"},
-		})))
-		if got := summary(h.apply(h.graph(archiveBlock("bin", bin, src, sum, 0)))); got != "archive.bin:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		h.apply(h.graph(""))
-		if got := archiveListing(h, bin); got != before {
-			t.Fatalf("not restored:\n%s\nwant:\n%s", got, before)
+		if h.exists(manifestOf(dir)) {
+			t.Fatal("manifest left behind")
 		}
 	})
 }
@@ -519,13 +509,20 @@ directory "logs" {
   owner = "daemon"
   group = "daemon"
 }`
-		g := h.graph(archiveBlock("app", dir, v2, v2sum, 1) + logsOnly)
-		if got := summary(h.plan(g)); got != "file.conf:delete archive.app:update" {
-			t.Fatalf("got %s", got)
+		g := h.graph(archiveBlock("app", dir, v2, v2sum, 1) + logsOnly + removed("file.conf", "delete"))
+		if p := h.apply(g); summary(p) != "file.conf:delete archive.app:update" || p.HasDrift() {
+			t.Fatalf("got %s, drift %+v", summary(p), p.Drift)
 		}
-		h.apply(g)
 		if got := h.sh("cat " + dir + "/etc/app.conf"); got != "archive v2" {
 			t.Fatalf("app.conf: %q", got)
+		}
+		// So does the directory, with the archive's owner.
+		g = h.graph(archiveBlock("app", dir, v2, v2sum, 1) + removed("directory.logs", "delete"))
+		if got := summary(h.apply(g)); got != "directory.logs:delete archive.app:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("stat -c %U " + dir + "/logs"); got != "root\n" {
+			t.Fatalf("logs: %q", got)
 		}
 		h.apply(h.graph(""))
 		if h.exists(dir) {
@@ -601,47 +598,6 @@ func TestArchiveSELinuxLabels(t *testing.T) {
 	})
 }
 
-// TestArchiveAcrossFilesystems adopts a mount point: the originals go to a
-// backup on another filesystem and come back with their metadata.
-func TestArchiveAcrossFilesystems(t *testing.T) {
-	onHosts(t, droplets, func(t *testing.T, h *host) {
-		const dir = "/mnt/tend-e2e"
-		h.fixture("mkdir -p "+dir+" && mount -t tmpfs -o size=16m tmpfs "+dir+
-			" && mkdir "+dir+"/bin "+dir+"/share && printf old > "+dir+"/bin/tool && chmod 0700 "+dir+"/bin/tool"+
-			" && touch -d 2020-01-02 "+dir+"/bin/tool && printf mine > "+dir+"/share/link && chmod 0750 "+dir+"/share",
-			"umount "+dir+" && rmdir "+dir)
-		labels := func() string {
-			if !h.selinux() {
-				return ""
-			}
-			return h.sh("cd " + dir + " && ls -dZ . bin bin/tool share share/link")
-		}
-		before, beforeLabels := archiveListing(h, dir), labels()
-		if !strings.HasPrefix(before, "1777 root root\n") {
-			t.Fatalf("tmpfs root:\n%s", before)
-		}
-		v1, v1sum := putArchive(h, "app-1.tgz", gzipOf(tarOf(t, archiveTreeV1)))
-		v2, v2sum := putArchive(h, "app-2.tgz", gzipOf(tarOf(t, append(slices.Clone(archiveTreeV1),
-			archiveEntry{name: "app-1.0/share/new.txt", mode: 0o644, body: "new"}))))
-		if got := summary(h.apply(h.graph(archiveBlock("app", dir, v1, v1sum, 1)))); got != "archive.app:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		if got := summary(h.apply(h.graph(archiveBlock("app", dir, v2, v2sum, 1)))); got != "archive.app:update" {
-			t.Fatalf("got %s", got)
-		}
-		h.apply(h.graph(""))
-		if got := archiveListing(h, dir); got != before {
-			t.Fatalf("not restored:\n%s\nwant:\n%s", got, before)
-		}
-		if got := labels(); got != beforeLabels {
-			t.Fatalf("labels:\n%s\nwant:\n%s", got, beforeLabels)
-		}
-		if got := h.sh("stat -c %y " + dir + "/bin/tool"); !strings.HasPrefix(got, "2020-01-02 00:00:00") {
-			t.Fatalf("mtime %s", got)
-		}
-	})
-}
-
 // TestArchiveLinkInPlaceOfDirectory replaces a directory of the archive by
 // a link, to another directory of the tree or out of it, holding a file of
 // the name of an entry: an upgrade that drops the entry, and removing an
@@ -687,31 +643,12 @@ func TestArchiveLinkInPlaceOfDirectory(t *testing.T) {
 				t.Fatalf("%s: got %s", c.name, got)
 			}
 			h.sh(replace)
-			h.apply(h.graph(""))
+			h.apply(h.graph(removed("archive.l", "delete")))
 			intact("removed")
 			if got := h.sh("cd " + dir + " && ls -A | LC_ALL=C sort && cat keep"); !strings.HasPrefix(got, "keep\n") || strings.Contains(got, "bin") {
 				t.Fatalf("%s: after removal:\n%s", c.name, got)
 			}
 			h.sh("rm -rf " + dir + " /opt/tend-e2e-link-out")
-		}
-	})
-}
-
-// TestArchiveUnnamedOwner adopts a directory owned by a uid and gid without
-// names, as GNU tar leaves a tree it extracted as root (fzf's 501 and
-// staff), and puts them back at removal.
-func TestArchiveUnnamedOwner(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const dir = "/opt/tend-e2e-uid"
-		h.fixture("mkdir -p "+dir+" && printf mine > "+dir+"/keep && chown -R 4242:4243 "+dir+" && chmod 0750 "+dir, "rm -rf "+dir)
-		before := archiveListing(h, dir)
-		src, sum := putArchive(h, "uid.tar", tarOf(t, []archiveEntry{{name: "tool", mode: 0o755, body: "tool"}}))
-		if got := summary(h.apply(h.graph(archiveBlock("uid", dir, src, sum, 0)))); got != "archive.uid:create(adopt)" {
-			t.Fatalf("got %s", got)
-		}
-		h.apply(h.graph(""))
-		if got := archiveListing(h, dir); got != before {
-			t.Fatalf("not restored:\n%s\nwant:\n%s", got, before)
 		}
 	})
 }
@@ -737,11 +674,10 @@ func TestArchiveMovesIntoItself(t *testing.T) {
 // TestArchiveNested extracts an application into a directory of a server's
 // archive, as into Tomcat's webapps/ROOT: everything under it is the
 // application's, so one apply converges and a new server leaves it alone.
-// Removing both leaves nothing, not the backup of the server's page that
-// the application replaced either.
+// Removing both leaves nothing.
 func TestArchiveNested(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("true", "rm -rf /opt/tend-e2e-outer "+archiveBackupOf("/opt/tend-e2e-outer/webapps/ROOT"))
+		h.fixture("true", "rm -rf /opt/tend-e2e-outer")
 		server := func(version string) (string, string) {
 			return putArchive(h, "outer-"+version+".tar", tarOf(t, []archiveEntry{
 				{name: "bin/tool", mode: 0o755, body: "tool " + version},
@@ -768,9 +704,6 @@ func TestArchiveNested(t *testing.T) {
 		h.apply(h.graph(""))
 		if h.exists("/opt/tend-e2e-outer") {
 			t.Fatal("not deleted")
-		}
-		if b := archiveBackupOf("/opt/tend-e2e-outer/webapps/ROOT"); h.exists(b) {
-			t.Fatalf("backup left: %s", b)
 		}
 	})
 }
@@ -910,22 +843,15 @@ func TestArchiveImmutableEntry(t *testing.T) {
 	})
 }
 
-// archiveBackupOf is the backup directory of an archive adopted at dir.
-func archiveBackupOf(dir string) string {
-	s := sha256.Sum256([]byte(dir))
-	return "/var/lib/tend/backups/" + hex.EncodeToString(s[:])[:16] + "-" + filepath.Base(dir)
-}
-
 // TestArchiveNestedRemoveInner removes the application of TestArchiveNested
-// alone. Created in the apply that extracts the server, it backed up the
-// server's page it replaced: its removal puts the page back, so one apply
-// converges and the server shows no drift. Removing the server then leaves
-// nothing, no backup either.
+// alone: its entries go, and the server puts back its page that the
+// application replaced, in the same apply. Removing the server then leaves
+// nothing.
 func TestArchiveNestedRemoveInner(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const outer = "/opt/tend-e2e-inner"
 		inner := outer + "/webapps/ROOT"
-		h.fixture("true", "rm -rf "+outer+" "+archiveBackupOf(inner))
+		h.fixture("true", "rm -rf "+outer)
 		server, ss := putArchive(h, "inner-outer.tar", tarOf(t, []archiveEntry{
 			{name: "bin/tool", mode: 0o755, body: "tool"},
 			{name: "webapps/ROOT/index.html", mode: 0o644, body: "server's page"},
@@ -935,14 +861,14 @@ func TestArchiveNestedRemoveInner(t *testing.T) {
 		if got := summary(h.apply(h.graph(cfg + archiveBlock("inner", "${archive.outer.path}/webapps/ROOT", app, as, 0)))); got != "archive.outer:create archive.inner:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := summary(h.apply(h.graph(cfg))); got != "archive.inner:delete" {
-			t.Fatalf("got %s", got)
+		if p := h.apply(h.graph(cfg)); summary(p) != "archive.inner:delete archive.outer:update" || p.HasDrift() {
+			t.Fatalf("got %s, drift %+v", summary(p), p.Drift)
 		}
 		if got := h.sh("cat " + inner + "/index.html"); got != "server's page" {
 			t.Fatalf("index.html: %q", got)
 		}
-		if h.exists(archiveBackupOf(inner)) || h.exists(manifestOf(inner)) {
-			t.Fatal("the application's backup or manifest is left")
+		if h.exists(manifestOf(inner)) {
+			t.Fatal("the application's manifest is left")
 		}
 		h.apply(h.graph(""))
 		if h.exists(outer) {
@@ -975,73 +901,111 @@ symlink "current" {
 	})
 }
 
-// TestArchiveAdoptedUpgradeUnderReplacedFile upgrades an archive adopted
-// where its directory conf/ replaced an original file conf. A file put in
-// conf/ since then, in the way of the new version's conf/b, cannot be an
-// original: it is replaced, and removal puts the file conf back.
-func TestArchiveAdoptedUpgradeUnderReplacedFile(t *testing.T) {
+// TestArchiveTakesBackItsPaths moves what other resources have on an
+// archive's entries out of it, a file and another archive, and changes the
+// type of one: the archive's own entries are back after the same apply.
+func TestArchiveTakesBackItsPaths(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const dir = "/opt/tend-e2e-under"
-		h.fixture("mkdir -p "+dir+" && printf original > "+dir+"/conf && chmod 0640 "+dir+"/conf", "rm -rf "+dir+" "+archiveBackupOf(dir))
-		before := archiveListing(h, dir)
-		v1, s1 := putArchive(h, "under1.tar", tarOf(t, []archiveEntry{{name: "conf/a", mode: 0o644, body: "a"}}))
-		v2, s2 := putArchive(h, "under2.tar", tarOf(t, []archiveEntry{
-			{name: "conf/a", mode: 0o644, body: "a"},
-			{name: "conf/b", mode: 0o644, body: "b from v2"},
-			{name: "conf/sub/x", mode: 0o644, body: "x"},
+		const dir = "/opt/tend-e2e-back"
+		h.fixture("true", "rm -rf "+dir+" "+dir+"-*")
+		src, sum := putArchive(h, "back.tar", tarOf(t, []archiveEntry{
+			{name: "etc/app.conf", mode: 0o644, body: "archive's"},
+			{name: "web/index.html", mode: 0o644, body: "archive's"},
 		}))
-		if got := summary(h.apply(h.graph(archiveBlock("u", dir, v1, s1, 0)))); got != "archive.u:create(adopt)" {
-			t.Fatalf("got %s", got)
+		inner, is := putArchive(h, "back-in.tar", tarOf(t, []archiveEntry{{name: "index.html", mode: 0o644, body: "app's"}}))
+		cfg := func(conf, web string) string {
+			return archiveBlock("app", dir, src, sum, 0) + `
+file "conf" {
+  path       = "` + conf + `"
+  content    = "tend's"
+  depends_on = [archive.app]
+}` + web
 		}
-		h.sh("printf mine > " + dir + "/conf/b && mkdir " + dir + "/conf/sub")
-		if got := summary(h.apply(h.graph(archiveBlock("u", dir, v2, s2, 0)))); got != "archive.u:update" {
-			t.Fatalf("got %s", got)
+		web := func(path string) string {
+			return archiveBlock("web", path, inner, is, 0, "depends_on = [archive.app]")
 		}
-		if got := h.sh("cat " + dir + "/conf/b"); got != "b from v2" {
-			t.Fatalf("conf/b: %q", got)
+		check := func(want string) {
+			t.Helper()
+			if got := h.sh("cat " + dir + "/etc/app.conf " + dir + "/web/index.html"); got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
 		}
+		h.apply(h.graph(cfg(dir+"/etc/app.conf", web(dir+"/web"))))
+		check("tend'sapp's")
+		if p := h.apply(h.graph(cfg(dir+"-conf", web(dir+"-web")))); summary(p) != "archive.app:update file.conf:replace archive.web:replace" || p.HasDrift() {
+			t.Fatalf("got %s, drift %+v", summary(p), p.Drift)
+		}
+		check("archive'sarchive's")
+		h.apply(h.graph(cfg(dir+"-conf", web(dir+"/web"))))
+		check("archive'sapp's")
+		h.apply(h.graph(archiveBlock("app", dir, src, sum, 0) + removed("archive.web", "delete") + `
+directory "web" {
+  path  = "${archive.app.path}/web"
+  owner = "daemon"
+}`))
+		check("archive'sarchive's")
 		h.apply(h.graph(""))
-		if got := archiveListing(h, dir); got != before {
-			t.Fatalf("not restored:\n%s\nwant:\n%s", got, before)
-		}
-		if h.exists(archiveBackupOf(dir)) {
-			t.Fatal("backup left")
+		if got := h.sh("ls -d " + dir + "* 2>/dev/null || true"); got != "" {
+			t.Fatalf("left %q", got)
 		}
 	})
 }
 
-// TestArchiveRemovalKeepsWhatItDidNotExtract removes an archive adopted
-// where its directory conf/ replaced an original file conf, after the
-// software wrote conf/local there: the file conf cannot go back without
-// deleting conf/local, so the removal fails, naming it, and changes
-// nothing. Once conf/local is moved away, the removal restores the
-// directory as it was.
-func TestArchiveRemovalKeepsWhatItDidNotExtract(t *testing.T) {
+// TestArchiveLeavesASymlinkItsPath puts a symlink where the archive has a
+// directory, as for a server's logs: one apply makes both, and removing the
+// symlink brings the archive's directory.
+func TestArchiveLeavesASymlinkItsPath(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const dir = "/opt/tend-e2e-local"
-		h.fixture("mkdir -p "+dir+" && printf original > "+dir+"/conf", "rm -rf "+dir+" "+archiveBackupOf(dir))
-		before := archiveListing(h, dir)
-		src, sum := putArchive(h, "local.tar", tarOf(t, []archiveEntry{{name: "conf/a", mode: 0o644, body: "a"}}))
-		cfg := archiveBlock("d", dir, src, sum, 0)
-		h.apply(h.graph(cfg))
-		h.sh("printf precious > " + dir + "/conf/local")
-		held := archiveListing(h, dir)
-		g := h.graph("")
-		want := "cannot restore " + dir + "/conf: the archive's directory there holds " + dir + "/conf/local, which it did not extract: move that away first; " +
-			`set lifecycle { on_remove = "forget" } to remove the resource without restoring it`
-		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("err = %v, want %q", err, want)
+		const dir, logs = "/opt/tend-e2e-logs", "/srv/tend-e2e-logs"
+		h.fixture("mkdir "+logs, "rm -rf "+dir+" "+logs)
+		tree := func(version string) (string, string) {
+			return putArchive(h, "logs-"+version+".tar", tarOf(t, []archiveEntry{
+				{name: "tool", mode: 0o755, body: version},
+				{name: "logs/README", mode: 0o644, body: version},
+			}))
 		}
-		if got := archiveListing(h, dir); got != held {
-			t.Fatalf("the failed removal changed the directory:\n%s\nwant:\n%s", got, held)
+		const link = `
+symlink "logs" {
+  path   = "${archive.app.path}/logs"
+  target = "` + logs + `"
+}`
+		v1, s1 := tree("v1")
+		if got := summary(h.apply(h.graph(archiveBlock("app", dir, v1, s1, 0) + link))); got != "archive.app:create symlink.logs:create" {
+			t.Fatalf("got %s", got)
 		}
-		if p := h.plan(h.graph(cfg)); !p.Empty() || p.HasDrift() {
-			t.Fatalf("the archive is not as it was: %s", summary(p))
+		v2, s2 := tree("v2")
+		if got := summary(h.apply(h.graph(archiveBlock("app", dir, v2, s2, 0) + link))); got != "archive.app:update" {
+			t.Fatalf("got %s", got)
 		}
-		h.sh("mv " + dir + "/conf/local /root/tend-e2e-local.saved && rm /root/tend-e2e-local.saved")
-		h.apply(g)
-		if got := archiveListing(h, dir); got != before {
-			t.Fatalf("not restored:\n%s\nwant:\n%s", got, before)
+		if got := h.sh("cat " + dir + "/tool && readlink " + dir + "/logs"); got != "v2"+logs+"\n" || h.exists(logs+"/README") {
+			t.Fatalf("got %q", got)
+		}
+		if got := summary(h.apply(h.graph(archiveBlock("app", dir, v2, s2, 0)))); got != "symlink.logs:delete archive.app:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat " + dir + "/logs/README"); got != "v2" {
+			t.Fatalf("got %q", got)
+		}
+	})
+}
+
+// TestArchiveInADirectoryResource has an archive and a directory at one
+// path: the directory leaves the config, and what the archive put there
+// stays.
+func TestArchiveInADirectoryResource(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dir = "/opt/tend-e2e-both"
+		h.fixture("true", "rm -rf "+dir)
+		src, sum := putArchive(h, "both.tar", tarOf(t, []archiveEntry{{name: "a", mode: 0o644, body: "a"}}))
+		h.apply(h.graph(`
+directory "d" {
+  path = "` + dir + `"
+}` + archiveBlock("app", "${directory.d.path}", src, sum, 0)))
+		if got := summary(h.apply(h.graph(archiveBlock("app", dir, src, sum, 0)))); got != "directory.d:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat " + dir + "/a"); got != "a" {
+			t.Fatalf("got %q", got)
 		}
 	})
 }

@@ -14,7 +14,7 @@ import (
 
 // ArchiveSpec is an archive extracted into a directory.
 type ArchiveSpec struct {
-	Path            string `hcl:"path" json:"path" doc:"Absolute path of the directory to extract into. Its parent directory must exist. The directory gets mode 0755 and the given owner and group; entries that are not in the archive are left alone."`
+	Path            string `hcl:"path" json:"path" doc:"Absolute path of the directory to extract into. Its parent directory must exist. The directory gets mode 0755 and the given owner and group. Entries that are not in the archive are left alone; a file or link in the way of one that is gets replaced, and a directory with other things in it in the way of a file or link is an error. An entry with a symlink resource at its path is not extracted."`
 	Source          string `hcl:"source" json:"source" doc:"Absolute path of the archive on the host, such as a download resource's path. The format is read from the content: tar, plain or compressed with gzip, bzip2, xz or zstd, or zip."`
 	SHA256          string `hcl:"sha256" json:"sha256" doc:"SHA-256 of the archive, in hex, such as download.<name>.sha256. It is checked before extracting; changing it extracts the new archive."`
 	StripComponents int    `hcl:"strip_components,optional" json:"strip_components,omitempty" doc:"Leading components to remove from each entry's name, as tar's --strip-components: 1 extracts node-v22.12.0-linux-x64/bin/node as bin/node. Entries left without a name are skipped. Default 0."`
@@ -64,16 +64,13 @@ type archiveObserved struct {
 }
 
 type archiveData struct {
-	// Backup (adopted) is a directory in the backup directory holding, at
-	// their relative paths, what extraction replaced; its directories carry
-	// the originals' mode, owner and group.
-	Backup string `json:"backup,omitempty"`
-	// Original is the adopted directory's own mode, owner and group.
-	Original *meta `json:"original,omitempty"`
+	// Made says that tend made the directory, so removal deletes it with
+	// everything in it, and not only the extracted entries.
+	Made bool `json:"made,omitempty"`
 }
 
 // archiveManifest records what tend extracted into a directory. It is kept
-// in the data directory, not in undo data: Read needs it.
+// in the data directory, not in state: Read needs it.
 type archiveManifest struct {
 	SHA256          string `json:"sha256"`
 	StripComponents int    `json:"strip_components"`
@@ -89,6 +86,9 @@ type extracted struct {
 	Path string `json:"path"`
 	// Type is "dir", "file" or "symlink".
 	Type string `json:"type"`
+	// Found is set for a directory that was there before tend extracted
+	// one: tend did not make it, so it does not delete it.
+	Found bool `json:"found,omitempty"`
 	// Mode is not kept for symlinks.
 	Mode string `json:"mode,omitempty"`
 	UID  int    `json:"uid"`
@@ -108,8 +108,10 @@ type archiveImpl struct{}
 
 // Archive manages an archive extracted into a directory.
 var Archive = resource.Define[ArchiveSpec, archiveObserved, archiveData]("archive",
-	"An archive extracted into a directory: a tar (plain, or compressed with gzip, bzip2, xz or zstd) or zip file on the host, such as a download resource's path, pinned by its SHA-256. Every extracted entry gets the given owner and group. tend records what it extracted, so an entry changed, replaced or deleted by hand is drift; entries the archive does not have, such as files the software writes, are left alone, and a new archive deletes only the old one's entries and replaces only those that differ. Removing it deletes a directory tend created with everything in it but what other resources manage there, such as another archive extracted into one of its directories (use lifecycle { on_remove = \"forget\" } for directories that hold data), or, for a directory that existed before, deletes the extracted entries and restores what they replaced.",
+	"An archive extracted into a directory: a tar (plain, or compressed with gzip, bzip2, xz or zstd) or zip file on the host, such as a download resource's path, pinned by its SHA-256. Every extracted entry gets the given owner and group. tend records what it extracted, so an entry changed, replaced or deleted by hand is drift; entries the archive does not have, such as files the software writes, are left alone, and a new archive deletes only the old one's entries and replaces only those that differ. Removing it deletes a directory tend made with everything in it but what other resources manage there, such as another archive extracted into one of its directories, and fails while a file system is mounted in it; use lifecycle { on_remove = \"forget\" } for directories that hold data. In a directory that was there before, it deletes only the extracted entries.",
 	true, archiveImpl{})
+
+func (archiveImpl) Refills() {}
 
 func (archiveImpl) ID(s *ArchiveSpec) string { return s.Path }
 
@@ -137,64 +139,36 @@ func (archiveImpl) Desired(c *resource.Ctx, s *ArchiveSpec) (archiveObserved, er
 }
 
 func (archiveImpl) Create(c *resource.Ctx, s *ArchiveSpec, existing *archiveObserved) (archiveData, error) {
-	var d archiveData
 	if err := checkParent(s.Path); err != nil {
-		return d, err
+		return archiveData{}, err
 	}
 	if existing == nil {
-		return d, extractNew(c, s)
+		return archiveData{Made: true}, extractNew(c, s)
 	}
-	fi, err := os.Lstat(s.Path)
-	if err != nil {
-		return d, err
-	}
-	original := statMeta(fi)
-	// Everything there is original: what extraction replaces goes into the
-	// backup, which starts empty.
-	if err := os.MkdirAll(c.BackupDir, 0o700); err != nil {
-		return d, err
-	}
-	backup := backupPath(c, s.Path, s.Path)
-	if err := removeTree(backup); err != nil {
-		return d, err
-	}
-	if err := os.Mkdir(backup, 0o700); err != nil {
-		return d, err
-	}
-	if err := install(c, s, nil, backup); err != nil {
-		os.RemoveAll(backup)
-		return d, err
-	}
-	return archiveData{Backup: backup, Original: &original}, nil
+	return archiveData{}, install(c, s, nil)
 }
 
-func (archiveImpl) Update(c *resource.Ctx, s *ArchiveSpec, _ archiveObserved, d archiveData) error {
+func (archiveImpl) Update(c *resource.Ctx, s *ArchiveSpec, _ archiveObserved, _ archiveData) error {
 	m, err := readManifest(c, s.Path)
 	if err != nil {
 		return err
 	}
-	if d.Backup != "" {
-		if err := os.MkdirAll(d.Backup, 0o700); err != nil {
-			return err
-		}
-	}
-	return install(c, s, m, d.Backup)
+	return install(c, s, m)
 }
 
-// Delete undoes what Create did, which the undo data says, as Update works
-// from it: a backup means Create found the directory there, so removal
-// deletes the extracted entries and puts back what they replaced; else
-// Create made the directory, and removal deletes it. Ownership says the
-// same, but for a directory an earlier resource of the same apply made,
-// such as another archive's webapps/ROOT: the engine records the archive
-// owned, and deleting the directory would delete that resource's entries.
-// tend own drops the undo data, so removal then deletes.
 func (archiveImpl) Delete(c *resource.Ctx, s *ArchiveSpec, d archiveData) error {
-	if d.Backup != "" {
-		return restoreArchive(c, s, d)
-	}
-	if err := removeOwned(c, s.Path); err != nil {
+	there, err := isStill(c, s.Path, "directory", fs.FileMode.IsDir)
+	if err != nil {
 		return err
+	}
+	if there {
+		remove := removeExtracted
+		if d.Made && !staying(c, s.Path) {
+			remove = removeMade
+		}
+		if err := remove(c, s.Path); err != nil {
+			return err
+		}
 	}
 	return removeManifest(c, s.Path)
 }
@@ -244,7 +218,9 @@ func removeManifest(c *resource.Ctx, dir string) error {
 
 // changes lists how the entries under dir differ from what tend extracted:
 // one "<entry>: <what>" per entry, in the manifest's order, at most
-// maxChanged, then "and N more". What another resource manages is skipped.
+// maxChanged, then "and N more". What another resource manages is skipped,
+// but what is about to go with a record leaving the config is missing: the
+// archive puts its own back once that record is removed.
 // An entry under something that is no longer a directory, such as a link
 // put in place of one, is missing: the link is not followed.
 func changes(c *resource.Ctx, dir string, entries []extracted) ([]string, error) {
@@ -255,6 +231,10 @@ func changes(c *resource.Ctx, dir string, entries []extracted) ([]string, error)
 	defer t.Close()
 	var out []string
 	for _, e := range entries {
+		if going(c, dir, e.Path) {
+			out = append(out, e.Path+": missing")
+			continue
+		}
 		if e.Path != "." && others(c, dir, e.Path, t.lstat) {
 			continue
 		}
@@ -344,21 +324,24 @@ func entryType(fi fs.FileInfo) string {
 }
 
 // others reports whether the entry rel under dir is another resource's: it
-// is in c.Managed, or something above it is and is not a directory there,
-// such as a symlink resource on a directory of the archive, or is another
-// archive's directory, such as an application extracted into a server's
-// webapps/ROOT: what is under those is theirs. lstat describes a path
-// relative to dir, nil when nothing is there.
+// is in c.Managed, or under what another resource has (underOthers).
 func others(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.FileInfo, error)) bool {
-	if c.Managed[filepath.Join(dir, rel)] {
-		return true
-	}
+	return c.Managed[filepath.Join(dir, rel)] || underOthers(c, dir, rel, lstat)
+}
+
+// underOthers reports whether the entry rel under dir is another resource's
+// because of what is above it: something there is in c.Managed, and is not a
+// directory there, is a symlink resource's, such as logs leading out of the
+// archive's directory, or is another archive's directory, such as an
+// application extracted into a server's webapps/ROOT. lstat describes a path
+// relative to dir, nil when nothing is there.
+func underOthers(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.FileInfo, error)) bool {
 	for p := filepath.Dir(rel); p != "."; p = filepath.Dir(p) {
 		full := filepath.Join(dir, p)
 		if !c.Managed[full] {
 			continue
 		}
-		if hasManifest(c, full) {
+		if isLink(c, full) || declared(c, "archive", full) {
 			return true
 		}
 		if fi, err := lstat(p); err == nil && fi != nil && !fi.IsDir() {
@@ -368,8 +351,25 @@ func others(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.FileInf
 	return false
 }
 
-// hasManifest reports whether an archive is extracted into dir.
-func hasManifest(c *resource.Ctx, dir string) bool {
-	_, err := os.Lstat(manifestPath(c, dir))
-	return err == nil
+// going reports whether the removal of a record leaving the config takes the
+// entry rel under dir with it: the nearest path at or above rel that a
+// resource manages is one only such a record holds.
+func going(c *resource.Ctx, dir, rel string) bool {
+	for p := rel; p != "."; p = filepath.Dir(p) {
+		if full := filepath.Join(dir, p); c.Managed[full] {
+			return c.Leaving[full]
+		}
+	}
+	return false
+}
+
+// isLink reports whether a symlink resource manages path.
+func isLink(c *resource.Ctx, path string) bool {
+	return c.Managed[path] && declared(c, "symlink", path)
+}
+
+// declared reports whether the config has a resource of the type with that ID.
+func declared(c *resource.Ctx, typ, id string) bool {
+	_, ok := c.Declared[typ+" "+id]
+	return ok
 }

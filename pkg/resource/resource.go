@@ -37,6 +37,9 @@ type Ctx struct {
 	// Leaving holds the paths in Managed that only records leaving the
 	// config hold: their resource left it, or now has another path. Their
 	// removal deletes them, so they keep no directory above them in place.
+	// While a record is deleted, its path is among them too unless a
+	// resource in the config has that path on the host, such as an archive
+	// extracted into a directory that leaves the config: then it stays.
 	Leaving map[string]bool
 	// Declared maps "<type> <id>" of every resource in the config to its
 	// decoded spec (a *S of its type). A removal that would take along
@@ -203,6 +206,14 @@ type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 // path that is forgotten, for a purging directory.
 type DeleteLast interface{ DeleteLast() }
 
+// Refiller marks a type that claims its path and has content of its own under
+// it that another resource can take, such as an archive one of whose entries
+// a file resource writes: when that resource's path leaves, Read misses the
+// entry and Update puts it back. A replaced record whose path is under one's
+// is therefore removed before the resources in the config are applied, not
+// after them, so one apply does both.
+type Refiller interface{ Refills() }
+
 // Needer is implemented by types whose resource needs an object another
 // resource type manages without naming it in an attribute, as a user needs
 // the group of its name, its primary group. When the config manages that
@@ -316,6 +327,7 @@ type Type struct {
 	needs               func(spec any) []Need
 	deleteBeforeReplace bool
 	deleteLast          bool
+	refills             bool
 	// conceal is set for Concealer types.
 	conceal func(from, to any, o map[string]any) (map[string]any, error)
 }
@@ -444,6 +456,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	_, t.deleteLast = impl.(DeleteLast)
+	_, t.refills = impl.(Refiller)
 	if cc, ok := impl.(Concealer[S, O]); ok {
 		t.conceal = func(from, to any, m map[string]any) (map[string]any, error) {
 			raw, err := json.Marshal(m)
@@ -538,6 +551,10 @@ func (t *Type) DeletesBeforeReplace() bool { return t.deleteBeforeReplace }
 // DeletesLast reports whether a record leaving the config is removed after
 // the resources in the config are applied (DeleteLast).
 func (t *Type) DeletesLast() bool { return t.deleteLast }
+
+// Refills reports whether the type puts back content of its own under its
+// path once another resource's leaves it (Refiller).
+func (t *Type) Refills() bool { return t.refills }
 
 // Needs returns the objects of other resources a Needer type's spec needs,
 // and nil for other types.
