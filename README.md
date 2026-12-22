@@ -47,7 +47,7 @@ exec "bun" {
 directory "data" {
   path = "/srv/data"
   lifecycle {
-    on_remove = "forget"   # never delete data
+    on_remove = "forget"   # leave it on the host when it leaves the config
   }
 }
 ```
@@ -77,6 +77,9 @@ directory "data" {
   on the package of each family, as in
   `depends_on = [apt_package.ufw, dnf_package.firewalld]`. A reference from
   an attribute to a disabled resource is an error.
+- An `import` block (`to`, and `id` for a `cron_job`) takes over something
+  already on the host as if tend had created it. A `removed` block (`from`,
+  `on_remove`) says what happens to an adopted resource that left the config.
 - Functions read files next to the config (`file`, `templatefile`, `fileset`)
   and work on strings and collections. Configs cannot define functions.
 - Resource types cover files, packages, language packages, users and access,
@@ -107,8 +110,13 @@ and start in the user's home (`/` when it is missing). Nothing else of the
 ssh session or sudo reaches them, such as `SUDO_USER` or `XDG_*`.
 
 State records whether tend **created** each resource or **adopted** one that
-was already there. Removing a created resource deletes it; removing an adopted
-one restores the original (tend keeps a backup). Resources removed together
+was already there, which it recognizes by a stable identity such as a path or
+a name. It keeps no copy of what it changes. Removing a created resource
+deletes it. Removing an adopted one fails the plan until `on_remove`, in its
+`lifecycle` or in a `removed` block, says `"delete"` or `"forget"`. Removing a
+setting, such as a time zone or a kernel parameter, leaves its value and needs
+no decision. A `cron_job` has no such identity: when a matching entry is there,
+the plan fails until an `import` says it is the same job. Resources removed together
 go in reverse order: each before those it depends on, and a path before the
 directory that holds it, the old path of a resource that moves out of it
 included. Renaming a resource in the config, or giving its identity (such as
@@ -134,9 +142,9 @@ host could not be reached (retrying may help), 4 the plan changed
 (`apply --plan`). Output is plain lines, with no colour or progress bars.
 
 When tend takes over a host another tool set up, everything it finds is
-adopted, so removing it later would restore the state before tend. `tend own
-<address>...` marks the resources that tool created as owned, so removing
-them deletes them, as on a host tend set up itself.
+adopted. An `import` block, or `tend import <address> [id]`, takes over what
+that tool created as owned, so removing it deletes it, as on a host tend set
+up itself.
 
 ## Layout
 

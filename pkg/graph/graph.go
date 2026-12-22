@@ -76,7 +76,7 @@ type Resource struct {
 
 // Lifecycle holds per-resource policies.
 type Lifecycle struct {
-	// PreventDestroy turns a planned delete or replace into an error.
+	// PreventDestroy turns a planned delete, a replace's included, into an error.
 	PreventDestroy bool `json:"prevent_destroy,omitempty"`
 	// OnRemove is OnRemoveDelete or OnRemoveForget. Without it, a resource
 	// tend created is deleted, and removing one it adopted is an error.

@@ -17,7 +17,8 @@ Pick the resource by how much of the file is yours:
 ## Edit part of a file
 
 The rest of the file is left alone, so a package or a person can keep changing
-it. Removing the resource puts back what it replaced:
+it. Removing a `file_block` deletes the block; removing a `file_line` deletes the
+line if tend added it, and leaves a line it changed:
 
 ```hcl
 file_line "journal_size" {

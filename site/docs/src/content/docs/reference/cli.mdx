@@ -26,7 +26,7 @@ tend plan [flags]
 | `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for a host platform: `--agent-binary linux/arm64=./tend-arm64` |
 | `--json` | bool | Print the plan as JSON |
-| `--detailed-exitcode` | bool | Exit 2 when the plan has changes |
+| `--detailed-exitcode` | bool | Exit 2 when an apply has something to do |
 
 ## `tend apply`
 
@@ -144,6 +144,6 @@ tend test [flags]
 | --- | --- |
 | 0 | Success. |
 | 1 | Error. |
-| 2 | The plan has changes (`tend plan --detailed-exitcode`). |
+| 2 | An apply has something to do (`tend plan --detailed-exitcode`). |
 | 3 | The host could not be reached; retrying may help. |
 | 4 | The host now plans differently from the saved plan, so nothing was changed (`tend apply --plan`). |

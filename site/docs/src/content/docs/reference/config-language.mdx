@@ -38,6 +38,51 @@ environment (`TEND_VAR_<name>`), then from `default`.
 Names values to share. Locals can use variables, host facts and other locals,
 but not resources.
 
+### `import`
+
+Takes over something already on the host as if tend had created it, so removing
+the resource later deletes it. Once it is taken over, the block does nothing.
+
+```hcl
+cron_job "backup" {
+  name     = "backup"
+  user     = "root"
+  schedule = "30 2 * * *"
+  command  = "/usr/local/bin/backup-etc --all"
+}
+
+import {
+  to = cron_job.backup
+  id = "/usr/local/bin/backup-etc"
+}
+```
+
+- `to` is the resource, or one instance of it, such as `file.site["blog"]`.
+- `id` says which existing thing it is, for the types that can't tell by
+  themselves: [`cron_job`](/docs/reference/resources/cron_job/). For the others
+  it is an error.
+
+[`tend import`](/docs/reference/cli/) does the same without a block.
+
+### `removed`
+
+Decides what happens to a resource that left the config.
+
+```hcl
+removed {
+  from      = file.motd
+  on_remove = "forget"
+}
+```
+
+- `from` is the resource. One with `for_each` stands for all its instances.
+- `on_remove` is `"delete"` or `"forget"`, as in
+  [`lifecycle`](/docs/reference/meta-arguments/#on_remove), and takes precedence
+  over it.
+
+It is an error while the resource is still in the config, and does nothing on a
+host that has no record of it.
+
 ### Resources
 
 Any other block is a resource: its [type](/docs/reference/resources/), then a
