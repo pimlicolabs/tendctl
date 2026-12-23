@@ -4,8 +4,11 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -226,8 +229,13 @@ type planned struct {
 	// decided reports whether the config says what happens to a record that
 	// is removed.
 	decided func(*state.Record) bool
-	deleted map[*state.Record]bool
 	left    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
+	// forgotten holds the paths of what the plan forgets, by all their names:
+	// no removal takes them along. forgot holds the records already forgotten
+	// in this run, which are kept until every removal is done: an apply that
+	// stops before leaves the next one to know what must stay.
+	forgotten []string
+	forgot    []*state.Record
 }
 
 // holds reports whether a resource in the config has path on the host by
@@ -383,13 +391,21 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 	// What is forgotten stays on the host as well: no removal takes
-	// it along. A setting keeps no object.
+	// it along. A setting keeps no object, but the files it wrote stay.
+	forgotten := map[string]bool{}
 	for _, rec := range allRecords(st) {
 		key := rec.Type + " " + rec.ID
-		if t, ok := e.Registry[rec.Type]; ok && forgets(rec) && c.Declared[key] == nil {
-			if spec, err := t.Decode(rec.Spec); err == nil && !t.IsSetting(c, spec) {
-				c.Declared[key], c.Forgotten[key] = spec, true
+		t, ok := e.Registry[rec.Type]
+		if !ok || !forgets(rec) || c.Declared[key] != nil || e.wasAbsent(rec) {
+			continue
+		}
+		for _, p := range recordPaths(c, t, rec) {
+			if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+				names.mark(forgotten, p)
 			}
+		}
+		if spec, err := t.Decode(rec.Spec); err == nil && !t.IsSetting(c, spec) {
+			c.Declared[key], c.Forgotten[key] = spec, true
 		}
 	}
 	// What a spec hid when it was last applied is on the host until the
@@ -811,7 +827,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	announce(steps[last])
 
-	pl := &planned{plan: p, items: items, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, deleted: map[*state.Record]bool{}}
+	pl := &planned{plan: p, items: items, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, forgotten: slices.Sorted(maps.Keys(forgotten))}
 	if err := e.checkRemovals(c, pl); err != nil {
 		return nil, err
 	}
