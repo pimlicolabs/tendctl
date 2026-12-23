@@ -41,29 +41,41 @@ func TestMain(m *testing.M) {
 	if os.Getenv("TEND_E2E") != "1" {
 		os.Exit(0)
 	}
-	dir, err := os.MkdirTemp("", "tend-e2e-")
-	if err != nil {
-		panic(err)
+	// scripts/e2e starts a process per test: they share what the first builds.
+	dir, shared := os.LookupEnv("TEND_E2E_BUILD")
+	if !shared {
+		var err error
+		if dir, err = os.MkdirTemp("", "tend-e2e-"); err != nil {
+			panic(err)
+		}
 	}
 	agentBinary = filepath.Join(dir, "tend")
-	build := exec.Command("go", "build", "-o", agentBinary, "../cmd/tend")
-	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
-	if out, err := build.CombinedOutput(); err != nil {
-		panic(string(out))
+	_, err := os.Stat(agentBinary)
+	built := err == nil
+	if !built {
+		build := exec.Command("go", "build", "-o", agentBinary, "../cmd/tend")
+		build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+		if out, err := build.CombinedOutput(); err != nil {
+			panic(string(out))
+		}
 	}
 	for _, name := range []string{"docker", "postgres"} {
 		release := filepath.Join(dir, name)
-		build := exec.Command("../scripts/build-provider", name, release)
-		build.Env = append(os.Environ(), "ARCHS="+runtime.GOARCH)
-		if out, err := build.CombinedOutput(); err != nil {
-			panic(string(out))
+		if !built {
+			build := exec.Command("../scripts/build-provider", name, release)
+			build.Env = append(os.Environ(), "ARCHS="+runtime.GOARCH)
+			if out, err := build.CombinedOutput(); err != nil {
+				panic(string(out))
+			}
 		}
 		if providers[name], err = provider.OpenRelease(name, release); err != nil {
 			panic(err)
 		}
 	}
 	code := m.Run()
-	os.RemoveAll(dir)
+	if !shared {
+		os.RemoveAll(dir)
+	}
 	os.Exit(code)
 }
 
@@ -117,6 +129,11 @@ func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 		t.Parallel()
 	}
 	ran := false
+	if os.Getenv("TEND_E2E_LIST") == "1" {
+		// scripts/e2e asks where the test can run, and does not run it.
+		fmt.Printf("onHosts: %s family=%q droplet=%t docker=%t\n", t.Name(), where.family, where.droplet, where.docker)
+		t.SkipNow()
+	}
 	if !where.droplet {
 		for _, image := range testImages() {
 			ran = true
