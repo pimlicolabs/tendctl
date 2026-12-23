@@ -14,17 +14,18 @@ import (
 
 // fakeAptHost puts apt and dpkg tools first on PATH that work on a package
 // database in dir: db/<package> holds the version of an installed package,
-// repo/<package> the one apt installs, and held/<package> says that one is on
-// hold. While fails/<package> exists, an install of it does what apt does when
-// its script fails: it installs the others, fails, and marks it pending, and
-// every later install fails until that works. fails/<package> lists the
-// packages it is a dependency of, which stay out with it. A .deb file is
-// installed without a trace. It returns the file the apt-get install and apt-mark commands are logged to.
+// repo/<package> the one apt installs, held/<package> says that one is on hold,
+// and brings/<package> lists what it depends on or recommends. bad/<package>
+// makes an install of the package, or of one that brings it, fail as a script
+// does: "configure" leaves it broken (broken/<package>), and every apt-get
+// install fails while it is; "unpack" leaves the others of the install unpacked
+// (broken/<package>) until dpkg --configure. A .deb file is installed without a
+// trace. It returns the file the commands that change the host are logged to.
 func fakeAptHost(t *testing.T, repo ...string) (dir, log string) {
 	t.Helper()
 	dir = t.TempDir()
 	log = filepath.Join(dir, "log")
-	for _, d := range []string{"db", "repo", "held", "fails"} {
+	for _, d := range []string{"db", "repo", "held", "brings", "bad", "broken"} {
 		if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -34,30 +35,42 @@ func fakeAptHost(t *testing.T, repo ...string) (dir, log string) {
 	}
 	tools := map[string]string{
 		"dpkg-query": `for n; do :; done
-s=i; test -e held/$n && s=h
-if test -e db/$n; then printf '%s\tARCH\t%si \t%s\n' $n $s "$(cat db/$n)"; elif test $s = h; then printf '%s\tARCH\thn \t\n' $n; else exit 1; fi`,
+show() { s=i; test -e held/$1 && s=h
+	if test -e broken/$1; then printf '%s\tARCH\t%sF \t1.0\n' $1 $s
+	elif test -e db/$1; then printf '%s\tARCH\t%si \t%s\n' $1 $s "$(cat db/$1)"
+	elif test $s = h; then printf '%s\tARCH\thn \t\n' $1; else return 1; fi; }
+case $n in -*) for f in db/* broken/*; do show ${f#*/}; done; exit 0;; esac
+show $n`,
 		"apt-cache": `for n; do :; done
+case $* in *" depends "*) n=${n%%:*}; echo $n; for d in $(cat brings/$n); do echo "  Recommends: $d"; echo $d; done; exit 0;; esac
 test ! -e repo/$n || printf '%s:\n  Candidate: 1.0\n' $n`,
 		"apt-get": `shift 4
 test $1 = install || exit 0
 while case $1 in install|-y|-q|--*) true;; -o) shift;; *) false;; esac; do shift; done
 echo "install $*" >> log
 case $1 in /*) exit 0;; esac
-for a; do n=${a%%:*}; v=${a#*=}
+names=
+for a; do n=${a%%:*}; v=${a#*=}; names="$names $n $(cat brings/$n)"
 	test "$v" = "$a" && v=1.0
 	test "$(cat repo/$n)" = $v || { echo "E: Version '$v' for '$n' was not found"; exit 100; }
 done
-rc=0
-for a; do n=${a%%:*}
-	for f in fails/*; do test -e $f && for d in $(cat $f); do test $d != $n || { touch pending; continue 3; }; done; done
-	if test -e fails/$n; then touch pending; else cat repo/$n > db/$n; fi
+stop=
+for n in $names; do case $(cat bad/$n) in unpack) stop=1;; configure) touch broken/$n;; esac; done
+for a; do n=${a%%:*}; test -e db/$n && continue
+	case $(cat bad/$n) in ?*) continue;; esac
+	if test -n "$stop"; then touch broken/$n; else rm -f broken/$n; cat repo/$n > db/$n; fi
 done
-test ! -e pending || { echo "E: Sub-process /usr/bin/dpkg returned an error code (1)"; exit 100; }`,
+test -z "$stop$(ls broken)" || { echo "E: Sub-process /usr/bin/dpkg returned an error code (1)"; exit 100; }`,
+		"dpkg": `echo "configure" >> log
+for f in broken/*; do n=${f#*/}
+	for d in $n $(cat brings/$n); do test ! -e bad/$d || continue 2; done
+	rm $f; echo 1.0 > db/$n
+done`,
 		"apt-mark": `shift 2; echo "$*" >> log
 n=${2%%:*}; case $1 in hold) touch held/$n;; unhold) rm -f held/$n;; esac`,
 	}
 	for name, body := range tools {
-		script := "#!/bin/sh\ncd " + dir + "\n" + strings.ReplaceAll(body, "ARCH", runtime.GOARCH) + "\n"
+		script := "#!/bin/sh\nexec 2>/dev/null\ncd " + dir + "\n" + strings.ReplaceAll(body, "ARCH", runtime.GOARCH) + "\n"
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -113,19 +126,25 @@ func TestAptPackageBatch(t *testing.T) {
 			want: []string{"install a1 b1"}, err: "nonesuch: unable to locate package nonesuch"},
 		{name: "a version there is not", specs: []*AptPackageSpec{pkg("a1"), {Name: "b1", Version: "9"}, pkg("c1")},
 			want: []string{"install a1 b1=9 c1", "install a1", "install b1=9"}, err: "b1: Version '9' for 'b1' was not found"},
-		{name: "one that fails", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), pkg("c1")},
-			files: map[string]string{"fails/b1": ""},
-			want:  []string{"install a1 b1 c1", "install b1"}, err: "b1: returned an error code",
-			logs: []string{"apt-get install failed: going on with one package at a time", "installed by the apt-get install that failed"}},
-		{name: "the last fails", specs: []*AptPackageSpec{pkg("a1"), pkg("b1")},
-			files: map[string]string{"fails/b1": ""},
-			want:  []string{"install a1 b1", "install b1"}, err: "b1: apt-get: exit status 100"},
-		{name: "a dependency of one fails", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), pkg("c1")},
-			files: map[string]string{"fails/dep": "b1"},
-			want:  []string{"install a1 b1 c1", "install b1"}, err: "b1: apt-get: exit status 100"},
-		{name: "one that is none of them is broken", specs: []*AptPackageSpec{pkg("a1"), pkg("b1")},
-			files: map[string]string{"pending": ""},
-			want:  []string{"install a1 b1", "install b1"}, err: "b1: b1 is installed, but another package"},
+		{name: "one whose script fails", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), pkg("c1")},
+			files: map[string]string{"bad/b1": "configure"},
+			want:  []string{"install a1 b1 c1", "configure", "install b1"}, err: "b1: returned an error code",
+			logs: []string{"installed by the apt-get install that failed"}},
+		{name: "the last one's script fails", specs: []*AptPackageSpec{pkg("a1"), pkg("b1")},
+			files: map[string]string{"bad/b1": "configure"},
+			want:  []string{"install a1 b1", "configure", "install b1"}, err: "b1: apt-get: exit status 100"},
+		{name: "one that cannot be unpacked", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), pkg("c1")},
+			files: map[string]string{"bad/b1": "unpack"},
+			want:  []string{"install a1 b1 c1", "configure", "install b1"}, err: "b1: apt-get: exit status 100"},
+		{name: "a dependency that cannot be unpacked", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), pkg("c1")},
+			files: map[string]string{"bad/dep": "unpack", "brings/b1": "dep"},
+			want:  []string{"install a1 b1 c1", "configure", "install b1"}, err: "b1: apt-get: exit status 100"},
+		{name: "a recommended one is broken", specs: []*AptPackageSpec{pkg("a1"), pkg("b1"), pkg("c1")},
+			files: map[string]string{"bad/dep": "configure", "brings/b1": "dep"},
+			want:  []string{"install a1 b1 c1", "configure", "install b1"}, err: "b1: b1 is installed, but another package is broken"},
+		{name: "one none of them brought is broken", specs: []*AptPackageSpec{pkg("a1"), pkg("b1")},
+			files: map[string]string{"broken/other": "", "bad/other": "configure"},
+			want:  []string{"install a1 b1", "configure", "install b1"}, err: "b1: b1 is installed, but another package is broken"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, log := fakeAptHost(t, "a1", "b1", "c1", "d1", "e1")
@@ -189,9 +208,17 @@ func TestDnfPackageBatch(t *testing.T) {
 			files: map[string]string{"provides/wget": "wget2-wget\n"},
 			want: []string{"makecache --refresh", "install a wget", "remove --noautoremove a-0:1.0-1.noarch wget2-wget-0:1.0-1.noarch",
 				"install a", "install wget", "remove --noautoremove wget2-wget-0:1.0-1.noarch"}, err: `wget: no package is named "wget"`},
+		{name: "a file", specs: []*DnfPackageSpec{pkg("a"), pkg("b"), {Name: "c", RPM: "/c.rpm"}},
+			want: []string{"makecache --refresh", "install a b"}, err: "c: /c.rpm"},
+		{name: "one that brings a repository", specs: []*DnfPackageSpec{pkg("a"), pkg("release"), pkg("z")},
+			files: map[string]string{"repos/release": "extra"},
+			want: []string{"makecache --refresh", "install a release z", "remove --noautoremove a-0:1.0-1.noarch release-0:1.0-1.noarch z-0:1.0-1.noarch",
+				"install a", "install release", "install z"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, log := fakeRPMHost(t)
+			defer func(dirs []string) { dnfRepoDirs = dirs }(dnfRepoDirs)
+			dnfRepoDirs = []string{filepath.Join(dir, "yum.repos.d")}
 			writeFiles(t, dir, tc.files)
 			var logs []string
 			c := busyCtx(context.Background(), &logs)

@@ -67,7 +67,8 @@ func wantDiff(t *testing.T, diff []engine.FieldDiff, attr string, old, new any) 
 // packages are 1.0, Architecture all: tend-test; tend-test-needy, which depends
 // on it; tend-test-mta-a and tend-test-mta-b, which provide tend-test-mta;
 // tend-test-mailer, which depends on that; tend-test-badpost, whose postinst
-// fails; and tend-test-slow, whose postinst touches /tmp/tend-test-slow.started,
+// fails; tend-test-badpre, whose preinst fails; tend-test-app, which depends on
+// that; tend-test-fan, which recommends tend-test-badpost; and tend-test-slow, whose postinst touches /tmp/tend-test-slow.started,
 // then waits until /tmp/tend-test-slow.release exists, for 120 seconds at most.
 // Its undo purges them and removes the repository.
 func (h *host) debRepo() {
@@ -78,7 +79,7 @@ rm -rf $R && mkdir -p $R/b
 deb() {
 	mkdir -p $R/b/$1/DEBIAN
 	printf "Package: $1\nVersion: 1.0\nArchitecture: all\nMaintainer: tend\n$2Description: test\n" > $R/b/$1/DEBIAN/control
-	if [ -n "$3" ]; then printf '%s\n' '#!/bin/sh' "$3" > $R/b/$1/DEBIAN/postinst; chmod 755 $R/b/$1/DEBIAN/postinst; fi
+	if [ -n "$3" ]; then printf '%s\n' '#!/bin/sh' "$4" > $R/b/$1/DEBIAN/$3; chmod 755 $R/b/$1/DEBIAN/$3; fi
 	dpkg-deb -b $R/b/$1 $R/$1_1.0_all.deb >/dev/null
 }
 deb tend-test
@@ -86,14 +87,17 @@ deb tend-test-needy "Depends: tend-test\n"
 deb tend-test-mta-a "Provides: tend-test-mta\n"
 deb tend-test-mta-b "Provides: tend-test-mta\n"
 deb tend-test-mailer "Depends: tend-test-mta\n"
-deb tend-test-badpost "" "exit 1"
-deb tend-test-slow "" 'touch /tmp/tend-test-slow.started; for i in $(seq 1200); do test ! -e /tmp/tend-test-slow.release || exit 0; sleep 0.1; done'
+deb tend-test-badpost "" postinst "exit 1"
+deb tend-test-badpre "" preinst "exit 1"
+deb tend-test-app "Depends: tend-test-badpre\n"
+deb tend-test-fan "Recommends: tend-test-badpost\n"
+deb tend-test-slow "" postinst 'touch /tmp/tend-test-slow.started; for i in $(seq 1200); do test ! -e /tmp/tend-test-slow.release || exit 0; sleep 0.1; done'
 rm -rf $R/b
 cd $R
 for f in *.deb; do dpkg-deb -f $f; echo "Filename: ./$f"; echo "Size: $(stat -c %s $f)"; echo "SHA256: $(sha256sum $f | cut -d' ' -f1)"; echo; done > Packages
 echo 'deb [trusted=yes] file:/var/tmp/tend-test-repo ./' > /etc/apt/sources.list.d/tend-test.list
 `+aptWait+`w apt-get update -q >/dev/null`,
-		aptWait+`p="tend-test-needy tend-test tend-test-mailer tend-test-mta-a tend-test-mta-b tend-test-badpost tend-test-slow"
+		aptWait+`p="tend-test-needy tend-test tend-test-mailer tend-test-mta-a tend-test-mta-b tend-test-fan tend-test-badpost tend-test-app tend-test-badpre tend-test-slow"
 w apt-mark unhold $p >/dev/null; w dpkg --purge $p >/dev/null; rm -rf /tmp/tend-test-slow.* /var/tmp/tend-test-repo /etc/apt/sources.list.d/tend-test.list /var/lib/apt/lists/*tend-test-repo*`)
 }
 

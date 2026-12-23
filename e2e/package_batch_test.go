@@ -128,45 +128,48 @@ func (h *host) hasPackage(pkg string) bool {
 }
 
 // TestPackageBatchFails: of packages installed together, the one at fault
-// fails, whether no repository has it or its script fails, and the state has
-// those that are installed.
+// fails: no repository has it, or its script fails, or that of one it depends
+// on or recommends. The others are as if each was installed by itself, and the
+// state has those that are installed.
 func TestPackageBatchFails(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		typ := h.packageRepo()
-		broken := "tend-test-badpost"
-		if h.family == "rhel" {
-			broken = "tend-test-badpre" // dnf 4 ignores a failed %post
+		// Each is between the two others in the order of for_each.
+		const before, after = "tend-test", "tend-test-mta-a"
+		bad := []string{"tend-test-a-nonesuch", "tend-test-badpre"}
+		if h.family == "debian" {
+			// dnf 4 ignores a failed %post.
+			bad = append(bad, "tend-test-badpost", "tend-test-app", "tend-test-fan")
 		}
-		for _, tc := range []struct{ name, before, after string }{
-			{"tend-test-a-nonesuch", "tend-test", "tend-test-needy"},
-			{broken, "tend-test", "tend-test-mta-a"},
-		} {
-			g := h.graph(packages(typ, tc.before, tc.name, tc.after))
+		for _, name := range bad {
+			g := h.graph(packages(typ, before, name, after))
 			_, logs, err := h.applyLogged(context.Background(), g)
-			if err == nil || !strings.Contains(err.Error(), typ+`.t["`+tc.name+`"]: `) {
-				t.Fatalf("%s: err = %v; logs %q", tc.name, err, logs)
+			if err == nil || !strings.Contains(err.Error(), typ+`.t["`+name+`"]: `) {
+				t.Fatalf("%s: err = %v; logs %q", name, err, logs)
 			}
-			if !h.hasPackage(tc.before) {
-				t.Errorf("%s: %s is not installed", tc.name, tc.before)
+			if !h.hasPackage(before) {
+				t.Errorf("%s: %s is not installed", name, before)
 			}
 			// What is installed is recorded as tend's, and nothing else is.
-			want := typ + `.t["` + tc.name + `"]:create`
-			if !h.hasPackage(tc.after) {
-				want += " " + typ + `.t["` + tc.after + `"]:create`
-			}
-			if got := summary(h.plan(g)); got != want {
-				t.Errorf("%s: next plan %s, want %s", tc.name, got, want)
-			}
-			if h.family == "debian" && tc.name == broken {
-				if !h.hasPackage(tc.after) {
-					t.Errorf("%s, which nothing is wrong with, is not installed", tc.after)
+			var want []string
+			for _, pkg := range []string{name, after} {
+				if !h.hasPackage(pkg) {
+					want = append(want, typ+`.t["`+pkg+`"]:create`)
 				}
-				h.sh(aptWait + "w dpkg --purge " + broken)
+			}
+			if got := summary(h.plan(g)); got != strings.Join(want, " ") {
+				t.Errorf("%s: next plan %s, want %s", name, got, want)
+			}
+			if h.family == "debian" {
+				if name != bad[0] && !h.hasPackage(after) {
+					t.Errorf("%s: %s, which nothing is wrong with, is not installed", name, after)
+				}
+				h.sh(aptWait + "w dpkg --purge tend-test-fan tend-test-app tend-test-badpre tend-test-badpost")
 			}
 			h.apply(h.graph(""))
-			for _, pkg := range []string{tc.before, tc.after} {
+			for _, pkg := range []string{before, after} {
 				if h.hasPackage(pkg) {
-					t.Errorf("%s: %s is left", tc.name, pkg)
+					t.Errorf("%s: %s is left", name, pkg)
 				}
 			}
 		}

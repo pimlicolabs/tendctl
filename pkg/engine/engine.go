@@ -306,24 +306,33 @@ func drop(st *state.State, rec *state.Record) {
 // batch returns the items from pl.items[i] on that a resource.Batcher type may
 // make in one go: resources of its type to create, none of them there. Nothing
 // the apply does to the host comes between them: they end at a removal, at
-// another type's resource and at any other change.
+// another type's resource and at any other change. None depends on another,
+// also not through an unchanged one: what a resource depends on is done
+// before it, such as a package that brings the repository of the next.
 func (pl *planned) batch(i int) []*item {
 	first := pl.items[i]
 	if !first.typ.Batches() {
 		return nil
 	}
 	var items []*item
+	waits := map[string]bool{} // the addresses of items, and of what depends on them
 	for j, it := range pl.items[i:] {
 		if it.typ != first.typ || j > 0 && len(pl.steps[i+j]) > 0 {
 			break
 		}
+		after := slices.ContainsFunc(deps(it.res), func(addr string) bool { return waits[addr] })
 		if it.change == nil {
+			waits[it.res.Address()] = after
 			continue
+		}
+		if after {
+			break
 		}
 		if it.exists || it.claim != nil || it.deleteFirst != nil || !(it.recreate || it.change.Action == Create || it.change.Action == Replace) {
 			break
 		}
 		items = append(items, it)
+		waits[it.res.Address()] = true
 	}
 	return items
 }

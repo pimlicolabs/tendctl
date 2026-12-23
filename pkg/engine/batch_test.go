@@ -132,6 +132,73 @@ func TestBatch(t *testing.T) {
 	}
 }
 
+// TestBatchEndsAtDependent: a resource waits for the one it depends on, also
+// through one that does not change.
+func TestBatchEndsAtDependent(t *testing.T) {
+	for _, before := range []string{"", "b=v"} {
+		f := batchFixture(t, nil)
+		f.apply(kvs(t, before)...)
+		f.calls = nil
+		rs := kvs(t, "a=v b=v c=v d=v")
+		rs[1].DependsOn = []string{"kv.a"}
+		rs[2].DependsOn = []string{"kv.b"}
+		f.apply(rs...)
+		want := "create a, create b, batch c+d, finish c, finish d"
+		if before != "" {
+			want = "create a, batch c+d, finish c, finish d"
+		}
+		if got := strings.Join(f.calls, ", "); got != want {
+			t.Errorf("before %q: calls\n got %s\nwant %s", before, got, want)
+		}
+	}
+}
+
+// TestBatchEndsAtAdopted: what was there before the apply stays out of a
+// batch, and is adopted.
+func TestBatchEndsAtAdopted(t *testing.T) {
+	f := batchFixture(t, nil)
+	f.host["c"] = "v"
+	f.apply(kvs(t, "a=v b=v c=v d=v e=v")...)
+	if got := strings.Join(f.calls, ", "); got != "batch a+b, finish a, finish b, finish c, batch d+e, finish d, finish e" {
+		t.Errorf("calls %s", got)
+	}
+	if own := f.ownership("kv.c"); own != state.Adopted {
+		t.Errorf("kv.c is %s", own)
+	}
+}
+
+// TestBatchFailsThenStopped: of a batch that failed, each resource is applied
+// by itself, so a run that is stopped does not go on with the next one. What
+// the batch made is still read, with a context that has not ended.
+func TestBatchFailsThenStopped(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	f := newFixture(t)
+	impl := kvBatch{f.kv(), func() error { return errors.New("the batch failed") }}
+	impl.onRead = func(c *resource.Ctx, s *kvSpec) {
+		if c.Err() != nil {
+			t.Errorf("%s is read with a context that has ended", s.Key)
+		}
+	}
+	f.use(false, impl)
+	f.engine.OnEvent = func(ev Event) {
+		if ev.Kind == "done" {
+			cancel(errStop)
+		}
+	}
+	config := kvs(t, "a=v b=v c=v")
+	_, err := f.engine.Apply(ctx, &graph.Graph{Resources: config}, nil)
+	if err == nil || err.Error() != "stop now: stopped before kv.b; what came before it is done and recorded" {
+		t.Fatalf("err = %v", err)
+	}
+	if got := strings.Join(f.calls, ", "); got != "batch a+b+c, finish a" {
+		t.Errorf("calls %s", got)
+	}
+	if got := actions(f.plan(config...)); got != "" {
+		t.Errorf("next plan: %s", got)
+	}
+}
+
 // TestBatchEndsAtRemoval: a removal between two resources stays between them.
 func TestBatchEndsAtRemoval(t *testing.T) {
 	a, b, c := &item{}, &item{}, &item{}

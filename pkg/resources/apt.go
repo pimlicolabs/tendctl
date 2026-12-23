@@ -240,20 +240,83 @@ func (aptImpl) CreateBatch(c *resource.Ctx, specs []*AptPackageSpec) (int, error
 	}
 	err := aptInstallPkgs(c, pkgs...)
 	newBatch(c, "apt_package", names, err != nil)
-	if err != nil && !resource.Interrupted(err) {
-		c.Logf("apt-get install failed: going on with one package at a time")
+	if err != nil {
+		if c.Err() == nil {
+			c.Logf("going on with one package at a time: %v", err)
+		}
+		// When one cannot be unpacked, dpkg leaves the others unpacked but not
+		// configured, and apt-get then refuses each of them while a dependency
+		// of any is missing. This fails for the broken ones only.
+		if broken, berr := aptBroken(c); berr == nil && len(broken) > 0 {
+			c.Logf("dpkg --configure --pending")
+			aptRun(c, func(int) resource.Command {
+				return resource.Command{Name: "dpkg", Args: []string{"--force-confdef", "--force-confold", "--configure", "--pending"}, Units: len(pkgs)}
+			})
+		}
 	}
 	return len(pkgs), err
+}
+
+// aptBroken returns the names of the packages on the host that are not fully
+// installed: unpacked, or with a script that failed.
+func aptBroken(c *resource.Ctx) ([]string, error) {
+	out, err := c.Exec("dpkg-query", "-W", "-f="+dpkgFormat)
+	if err != nil {
+		return nil, err
+	}
+	var broken []string
+	for _, l := range dpkgLines(out) {
+		if l.present() && !l.installed() {
+			broken = append(broken, debBase(l.Package))
+		}
+	}
+	return broken, nil
+}
+
+// aptBrought reports whether any of the packages named is one that installing
+// target can bring: what it depends on or recommends, directly or not.
+func aptBrought(c *resource.Ctx, target string, names []string) (bool, error) {
+	out, err := c.Exec("apt-cache", "-o", aptPatternOnly, "depends", "--recurse",
+		"--no-suggests", "--no-conflicts", "--no-breaks", "--no-replaces", "--no-enhances", target)
+	if err != nil {
+		return false, err
+	}
+	for line := range strings.Lines(out) {
+		// Each package it gets to is a line of its own, its relations are
+		// indented below it.
+		if !strings.HasPrefix(line, " ") && slices.Contains(names, debBase(strings.TrimSpace(line))) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// aptOthers reports whether s's package is as it should be after b, its batch,
+// failed, so that the failure is for another package's Create to report. It
+// is this one's when it brought what is broken, as a package it recommends,
+// and the last one's when nothing says whose it is.
+func aptOthers(c *resource.Ctx, s *AptPackageSpec, target string, b batch) bool {
+	if !b.failed || b.last(s.Name) || c.Err() != nil {
+		return false
+	}
+	p, err := aptLookup(c, s.Name)
+	if err != nil || !p.installed() || s.Version != "" && p.Version != s.Version {
+		return false
+	}
+	broken, err := aptBroken(c)
+	if err != nil {
+		return false
+	}
+	brought, err := aptBrought(c, target, broken)
+	return err == nil && !brought
 }
 
 // aptConverge installs and holds or releases the package as s says, from
 // cur, what Read showed (nil when the package is not installed).
 //
 // After a batch that failed, apt-get install fails for any package while one
-// that another brought is broken: dpkg tries that one again each time. Such a
-// failure is left to the package it is about, which is not installed. When
-// all of the batch are, what is broken is none of them, such as a package one
-// recommends: the last one asks apt-get, and fails when it does.
+// that another brought is broken, since dpkg tries that one again each time:
+// the failure is left to the package it is about (aptOthers).
 func aptConverge(c *resource.Ctx, s *AptPackageSpec, cur *aptObserved) error {
 	b := batchOf(c, "apt_package", s.Name)
 	if cur != nil {
@@ -271,13 +334,11 @@ func aptConverge(c *resource.Ctx, s *AptPackageSpec, cur *aptObserved) error {
 		return err
 	}
 	unhold, install, mark := aptSteps(s, cur, p.held())
-	if b.failed && cur != nil && !install {
-		if b.last(s.Name) {
-			if err := aptInstallPkgs(c, aptVersioned(s, p.Target)); err != nil {
-				return aptOtherBroken(s, err)
-			}
-		} else {
+	if b.failed && !install {
+		if aptOthers(c, s, p.Target, b) {
 			c.Logf("installed by the apt-get install that failed")
+		} else if err := aptInstallPkgs(c, aptVersioned(s, p.Target)); err != nil {
+			return fmt.Errorf("%s is installed, but another package is broken: %w", s.Name, err)
 		}
 	}
 	if unhold {
@@ -287,14 +348,9 @@ func aptConverge(c *resource.Ctx, s *AptPackageSpec, cur *aptObserved) error {
 	}
 	if install {
 		err := aptInstall(c, s, p.Target)
-		if err != nil && b.failed && !resource.Interrupted(err) {
-			if now, lerr := aptLookup(c, s.Name); lerr == nil && now.installed() && (s.Version == "" || now.Version == s.Version) {
-				if b.last(s.Name) {
-					return aptOtherBroken(s, err)
-				}
-				c.Logf("installed, though apt-get failed: another package is broken")
-				err = nil
-			}
+		if err != nil && aptOthers(c, s, p.Target, b) {
+			c.Logf("installed, though apt-get failed: another package is broken")
+			err = nil
 		}
 		if err != nil {
 			if unhold {
@@ -318,12 +374,6 @@ func aptConverge(c *resource.Ctx, s *AptPackageSpec, cur *aptObserved) error {
 		return errNoPackage(s.Name)
 	}
 	return aptMark(c, mark, p.Target)
-}
-
-// aptOtherBroken is the error of an apt-get install that failed with s's
-// package installed, and all those before it in its batch.
-func aptOtherBroken(s *AptPackageSpec, err error) error {
-	return fmt.Errorf("%s is installed, but another package that was installed with it, or with one before it, is broken: %w", s.Name, err)
 }
 
 // errNoPackage is the error for a name that is no package dpkg or the

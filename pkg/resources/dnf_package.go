@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -167,7 +168,9 @@ func (dnfImpl) Create(c *resource.Ctx, s *DnfPackageSpec, existing *dnfObserved)
 // CreateBatch installs packages with one dnf install: those from a
 // repository, at a version or not, up to the first that comes from an rpm file
 // or is there by now. When it fails, dnfTransact undoes it: each package's own
-// Create then starts from the host as it was.
+// Create then starts from the host as it was. So it does when one of them
+// brings a repository, such as epel-release: dnf chose the packages after it
+// without that repository, and may have taken another version of one.
 func (dnfImpl) CreateBatch(c *resource.Ctx, specs []*DnfPackageSpec) (int, error) {
 	var names, args []string
 	for _, s := range specs {
@@ -193,19 +196,37 @@ func (dnfImpl) CreateBatch(c *resource.Ctx, specs []*DnfPackageSpec) (int, error
 	if err := c.Err(); err != nil {
 		return 0, err
 	}
+	repos := dnfRepoFiles()
 	err := dnfTransact(c, func() error {
 		for _, name := range names {
 			if err := dnfNamed(c, name); err != nil {
 				return err
 			}
 		}
+		if more := without(dnfRepoFiles(), repos); len(more) > 0 {
+			return fmt.Errorf("the packages bring a repository that others may come from: %s", strings.Join(more, ", "))
+		}
 		return nil
 	}, args...)
 	newBatch(c, "dnf_package", names, err != nil)
-	if err != nil {
-		c.Logf("dnf install failed: going on with one package at a time")
+	if err != nil && c.Err() == nil {
+		c.Logf("going on with one package at a time: %v", err)
 	}
 	return len(names), err
+}
+
+// dnfRepoDirs are the directories dnf reads repositories from: reposdir's
+// default in dnf 4 and dnf5. A var so tests can point it elsewhere.
+var dnfRepoDirs = []string{"/etc/yum.repos.d", "/etc/yum/repos.d", "/etc/distro.repos.d", "/usr/share/dnf5/repos.d"}
+
+// dnfRepoFiles lists the files in dnfRepoDirs.
+func dnfRepoFiles() []string {
+	var files []string
+	for _, dir := range dnfRepoDirs {
+		m, _ := filepath.Glob(dir + "/*.repo") // fails for a malformed pattern only
+		files = append(files, m...)
+	}
+	return files
 }
 
 func (dnfImpl) Update(c *resource.Ctx, s *DnfPackageSpec, current dnfObserved, _ struct{}) error {

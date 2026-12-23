@@ -338,12 +338,13 @@ func TestUndoSteps(t *testing.T) {
 // dnf history info prints. When dir/fails/<package> exists, the install
 // installs the packages it lists, then fails, as when the package's %pre
 // fails; when dir/unavailable/<argument> exists, it fails at once, as when
-// no repository has it. It returns the file the dnf commands that change the
+// no repository has it. dir/repos/<package> names the repository file it puts
+// in dir/yum.repos.d. It returns the file the dnf commands that change the
 // host are logged to, a line each.
 func fakeRPMHost(t *testing.T) (dir, dnfLog string) {
 	t.Helper()
 	dir = t.TempDir()
-	for _, d := range []string{"db", "provides", "needs", "takes", "fails", "unavailable", "unused"} {
+	for _, d := range []string{"db", "provides", "needs", "takes", "fails", "unavailable", "unused", "repos", "yum.repos.d"} {
 		if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -408,6 +409,7 @@ install)
 			failed="$failed $p"
 		else
 			echo user > $db/$p
+			test ! -e $d/repos/$p || touch $d/yum.repos.d/$(cat $d/repos/$p).repo
 			printf '    Install %s-1.0-1.noarch @fake\n' $p >> $d/history
 		fi
 	done

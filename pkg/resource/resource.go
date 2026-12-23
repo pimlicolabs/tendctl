@@ -218,13 +218,14 @@ type Import struct {
 // The engine calls CreateBatch before it creates the resource of specs[0].
 // specs are those of the resources that it creates from there on, in order,
 // with nothing else in between that changes the host; none of them was there
-// when the plan was made. CreateBatch makes the first n of them, or fewer than
+// when the plan was made, and none depends on another. CreateBatch makes the first n of them, or fewer than
 // two (n is 0) when specs[0] cannot share the work. The Create of each still
 // runs in its turn: it finds the resource there, says so, and does the rest.
 //
-// With an error, some of the n may be there and some not. CreateBatch logs
-// it, and the Create of each makes what is missing by itself, so that the
-// resource at fault is the one that fails. An apply that ends before the turn
+// With an error, some of the n may be there and some not, and the Create of
+// each makes what is missing by itself, so that the resource at fault is the
+// one that fails. The error ends the apply only when the run was stopped, so
+// CreateBatch logs one that a Create may not meet again. An apply that ends before the turn
 // of a resource that is there by then records it without data (D).
 type Batcher[S any] interface {
 	CreateBatch(c *Ctx, specs []*S) (n int, err error)
