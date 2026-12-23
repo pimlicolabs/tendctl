@@ -1112,6 +1112,64 @@ swap_file "a" {
 	})
 }
 
+// TestSwapFileOfAUser: a swap file that a user owns, active, with memory
+// swapped out to it, is made anew for root: a process of theirs that has the
+// old one open reads nothing of what the host swaps out from then on.
+func TestSwapFileOfAUser(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		h.user("tester")
+		const path = "/tend-swapfile-user"
+		h.fixture(mountSwapCmd(path, 512<<20)+" && chown tester: "+path+" && swapon --priority 1000 "+path,
+			"swapoff "+path+" 2>/dev/null; rm -f "+path)
+		// tester's process, which prints the UUID in the header of the file it
+		// has open once it is told to.
+		h.fixture("rm -f /tmp/tend-swap-*", "touch /tmp/tend-swap-read; sleep 1; rm -f /tmp/tend-swap-*")
+		h.as("tester", "nohup sh -c 'exec 3<"+path+"; touch /tmp/tend-swap-open; while [ ! -e /tmp/tend-swap-read ]; do sleep 0.2; done; dd bs=1 skip=1036 count=16 <&3 2>/dev/null | od -An -tx1 > /tmp/tend-swap-uuid; touch /tmp/tend-swap-done' >/dev/null 2>&1 </dev/null &")
+		h.sh("for i in $(seq 50); do test -e /tmp/tend-swap-open && exit 0; sleep 0.2; done; exit 1")
+		if h.exists("/sys/fs/cgroup/cgroup.controllers") {
+			h.fixture("systemd-run --quiet --unit=tend-swapper bash -c 'x=$(head -c 90000000 /dev/zero | tr \"\\0\" x); while :; do if [ ! -e /run/tend-swapper ]; then printf %s \"$x\" | md5sum > /run/tend-swapper.new; mv /run/tend-swapper.new /run/tend-swapper; fi; sleep 0.2; done'"+
+				" && for i in $(seq 300); do test -s /run/tend-swapper && exit 0; sleep 0.2; done; exit 1",
+				"systemctl stop tend-swapper; rm -f /run/tend-swapper /run/tend-swapper.new")
+			h.sh("systemctl set-property --runtime tend-swapper MemorySwapMax=infinity MemoryMax=40M")
+			if used, _ := strconv.Atoi(strings.TrimSpace(h.sh("awk '$1 == \"" + path + "\" { print $4 }' /proc/swaps"))); used < 10<<10 {
+				t.Fatalf("swapped out: %d KiB", used)
+			}
+			// So that swapoff can take it back.
+			h.sh("systemctl set-property --runtime tend-swapper MemoryMax=infinity")
+		}
+
+		g := h.graph(`
+swap_file "u" {
+  path = "` + path + `"
+  size = "512M"
+}`)
+		p := h.apply(g)
+		if got := summary(p); got != "swap_file.u:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		uuid := h.sh("dd if=" + path + " bs=1 skip=1036 count=16 2>/dev/null | od -An -tx1")
+		h.sh("touch /tmp/tend-swap-read; for i in $(seq 50); do test -e /tmp/tend-swap-done && exit 0; sleep 0.2; done; exit 1")
+		if held := h.sh("cat /tmp/tend-swap-uuid"); held == uuid || len(held) < 32 {
+			t.Fatalf("tester has the host's swap open: %q, the swap file %q", held, uuid)
+		}
+		if got := h.sh("stat -c '%a %U %s' " + path); got != "600 root 536870912\n" || h.root("grep -q '^"+path+" ' /proc/swaps").Run() != nil {
+			t.Fatalf("file %q, swaps %s", got, h.sh("cat /proc/swaps"))
+		}
+		if h.exists("/run/tend-swapper") {
+			// Its memory came through.
+			got := h.sh("systemctl is-active tend-swapper; rm /run/tend-swapper; for i in $(seq 100); do test -s /run/tend-swapper && break; sleep 0.2; done; cat /run/tend-swapper")
+			if want := "active\n" + h.sh(`head -c 90000000 /dev/zero | tr '\0' x | md5sum`); got != want {
+				t.Fatalf("the process whose memory was swapped out: %q, want %q", got, want)
+			}
+		}
+		h.apply(h.graph(removed("swap_file.u", "delete")))
+		if h.exists(path) {
+			t.Fatal("swap file left")
+		}
+	})
+}
+
 func TestSwapFileAbsent(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		mountSaveFstab(h)

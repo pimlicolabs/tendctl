@@ -91,7 +91,7 @@ type swapFileImpl struct{}
 
 // SwapFile manages a swap file.
 var SwapFile = resource.Define[SwapFileSpec, swapObserved, struct{}]("swap_file",
-	"A swap file: made fully allocated with mode 0600, formatted with mkswap, turned on, and listed in /etc/fstab. An existing swap file is never formatted again; a new size turns it off, makes it again and turns it back on. Removing it turns it off and deletes it with its fstab line.",
+	"A swap file: made fully allocated with mode 0600, formatted with mkswap, turned on, and listed in /etc/fstab. An existing swap file is not formatted again, but for a new size, or when it is another user's than root, who may still have it open and could read what is swapped out: tend then turns it off, makes it anew and turns it back on. Removing it turns it off and deletes it with its fstab line.",
 	true, swapFileImpl{})
 
 // Setting: absent keeps a file off the host, so there is nothing to delete.
@@ -256,16 +256,18 @@ const (
 // swapSteps lists what turns the swap file cur into want, in order; a zero
 // Size is no file. swapoff comes first, so one that fails for want of
 // memory changes nothing. A new size makes the file again, 0600 and
-// root's. /etc/fstab is edited before swapon, so systemd's swap unit
-// matches it.
+// root's, and so does taking it from another user: a process of theirs that
+// has it open goes on reading it, whatever its owner and mode are by then.
+// /etc/fstab is edited before swapon, so systemd's swap unit matches it.
 func swapSteps(cur, want swapObserved) []string {
 	var steps []string
-	off := cur.Active && (want.Size != cur.Size || !want.Active)
+	anew := want.Size != cur.Size || cur.Owner != "root" && want.Owner == "root"
+	off := cur.Active && (anew || !want.Active)
 	if off {
 		steps = append(steps, swapStepOff)
 	}
 	mode, owner := cur.Mode, cur.Owner
-	if want.Size != cur.Size {
+	if anew {
 		if want.Size == "" {
 			steps = append(steps, swapStepRemove)
 		} else {
