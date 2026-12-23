@@ -607,10 +607,7 @@ python = "3.12"
 // tend's own.
 func TestUvToolFoundWithoutUv(t *testing.T) {
 	_, me, home, _, _ := uvToolHost(t)
-	t.Setenv("PATH", strings.Join(slices.DeleteFunc(filepath.SplitList(os.Getenv("PATH")), func(dir string) bool {
-		_, err := os.Stat(filepath.Join(dir, "uv"))
-		return err == nil
-	}), string(os.PathListSeparator)))
+	offPath(t, "uv")
 	c := &resource.Ctx{Context: context.Background()}
 	s := &UvToolSpec{Name: "pycowsay", User: me, Version: "0.0.0.1"}
 	env := filepath.Join(home, ".local", "share", "uv", "tools", "pycowsay")
