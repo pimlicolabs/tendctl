@@ -1321,7 +1321,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	// Without pipx: creating fails, removing what tend made too, removing
 	// what is gone does not.
 	byHand("install", "tool")
-	t.Setenv("PATH", strings.Join(slices.DeleteFunc(filepath.SplitList(os.Getenv("PATH")), func(p string) bool { return p == ctl }), string(os.PathListSeparator)))
+	offPath(t, "pipx")
 	if err := create(spec(PipxPackageSpec{Name: "other"})); err == nil || err.Error() != "pipx is not installed: install it first, with an apt_package or dnf_package in depends_on" {
 		t.Fatalf("no pipx: %v", err)
 	}

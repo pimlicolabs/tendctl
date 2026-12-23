@@ -543,13 +543,7 @@ func TestUvPythonOnAFakeUv(t *testing.T) {
 	os.Remove(cmd)
 
 	// Removal with uv gone, when a release would go.
-	var keep []string
-	for _, p := range filepath.SplitList(os.Getenv("PATH")) {
-		if _, err := os.Stat(filepath.Join(p, "uv")); err != nil {
-			keep = append(keep, p)
-		}
-	}
-	t.Setenv("PATH", strings.Join(keep, string(os.PathListSeparator)))
+	offPath(t, "uv")
 	err = UvPython.Delete(c, record("3.12"))
 	if want := `uv is needed to remove uv_python "3.12 (user ` + me + `)": remove it before uv (depends_on), or forget it with a removed block (on_remove = "forget")`; err == nil || err.Error() != want {
 		t.Errorf("delete without uv: %v", err)
