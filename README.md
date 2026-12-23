@@ -193,7 +193,7 @@ agent. To manage a host of another architecture, build for it and pass
 ## Testing
 
 ```sh
-go test ./pkg/... ./internal/...       # unit tests
+go test ./...                          # unit tests
 TEND_E2E=1 go test -timeout 60m ./e2e/ # containers of five distributions (needs Docker)
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
 ```
@@ -202,6 +202,18 @@ The e2e tests run on containers of `ubuntu:24.04`, `debian:13`, `fedora:45`,
 `rockylinux/rockylinux:9` and `almalinux:10`, in parallel; `TEND_E2E_IMAGES`
 picks some, comma-separated. A test that only one family has, or that needs
 a real host, says so with `onHosts`.
+
+`go run ./e2e/pick` prints the tests that a change needs, everything since the
+tree left `origin/main`: those of the resource types that the changed functions
+serve, or, for the engine and for what more than eight types share, a core set
+with a lifecycle test of every type.
+
+```sh
+TEND_E2E=1 go test -timeout 60m -run "^($(go run ./e2e/pick | paste -sd '|' -))\$" ./e2e/
+```
+
+It finds the tests that go with a change, not every surprise: the whole suite
+still runs once for a batch of changes, and before a release.
 
 Containers do not run systemd, load kernel modules or mount filesystems.
 Every test, including those, runs on a sandbox droplet of any image:
