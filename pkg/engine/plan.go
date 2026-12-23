@@ -164,8 +164,10 @@ type item struct {
 	// imp is the import that covers the resource, or nil; claim is set when
 	// it takes over what a resource.Matcher type matched: the spec that
 	// matched it, the item's own or its record's.
-	imp   *resource.Import
-	claim any
+	// unmarked is set when that type matched anything, with an import or not.
+	imp      *resource.Import
+	claim    any
+	unmarked bool
 	// ownership is what the record gets. For one created after deleteFirst
 	// was deleted, apply decides: what is left there then is adopted.
 	ownership state.Ownership
@@ -701,8 +703,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 // checkRemovals has each type check the deletes pl plans of it
 // (resource.RemovalChecker), all together and in the order they run: a
 // refusal becomes a problem, and what a delete takes along goes on the
-// change that announces it.
+// change that announces it. The record of an item whose match is a problem,
+// or taken over by an import first, is not checked: the host is not yet as
+// its removal finds it.
 func (e *Engine) checkRemovals(c *resource.Ctx, pl *planned) error {
+	matched := map[*state.Record]bool{}
+	for _, it := range pl.items {
+		matched[it.rec] = it.unmarked
+	}
 	recs := slices.Clone(pl.first)
 	for _, it := range pl.items {
 		if it.deleteFirst != nil {
@@ -712,7 +720,7 @@ func (e *Engine) checkRemovals(c *resource.Ctx, pl *planned) error {
 	recs = append(recs, pl.late...)
 	byType := map[string][]*state.Record{}
 	for _, rec := range recs {
-		if pl.actions[recKey(rec)] == Delete {
+		if pl.actions[recKey(rec)] == Delete && !matched[rec] {
 			byType[rec.Type] = append(byType[rec.Type], rec)
 		}
 	}
@@ -793,6 +801,7 @@ func match(c *resource.Ctx, it *item, p *Plan) error {
 		if live == nil {
 			continue
 		}
+		it.unmarked = true
 		if it.imp != nil {
 			it.live, it.exists, it.claim = live, true, try.spec
 			return nil

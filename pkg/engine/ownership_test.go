@@ -561,3 +561,39 @@ func TestRemovalsDeletedFirstAreChecked(t *testing.T) {
 		t.Fatalf("problems %+v, checked %v", p.Problems, checked)
 	}
 }
+
+// kvEntryChecked is kvEntry whose removal is refused while its entry is
+// there without its mark, as cron_job's is.
+type kvEntryChecked struct{ kvEntry }
+
+func (k kvEntryChecked) CheckRemovals(c *resource.Ctx, specs []*kvSpec) ([]resource.RemovalCheck, error) {
+	checks := make([]resource.RemovalCheck, len(specs))
+	for i, s := range specs {
+		if _, ok := k.host["?"+s.Value]; ok {
+			checks[i].Problem = "lost its mark"
+		}
+	}
+	return checks, nil
+}
+
+// A replaced entry that lost its mark is a problem once, and none when an
+// import gives it the mark back before it is removed; one that leaves the
+// config is a problem.
+func TestRemovalOfWhatAnImportTakesOver(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvEntryChecked{kvEntry{f.kv()}})
+	f.apply(res(t, "a", "k", "v1"))
+	delete(f.host, "k")
+	f.host["?v1"] = "v1"
+	if p := f.plan(); len(p.Problems) != 1 || p.Problems[0].Message != "lost its mark" {
+		t.Fatalf("problems %+v", p.Problems)
+	}
+	g := graphOf(res(t, "a", "k2", "v2"))
+	if p := f.plan(g.Resources...); len(p.Problems) != 1 || p.Problems[0].Message == "lost its mark" {
+		t.Fatalf("problems %+v", p.Problems)
+	}
+	g.Imports = []graph.Import{{To: "kv.a"}}
+	if got := actions(f.applyGraph(g)); got != "kv.a:replace(import)" || len(f.host) != 1 || f.host["k2"] != "v2" {
+		t.Fatalf("plan %s, host %v", got, f.host)
+	}
+}
