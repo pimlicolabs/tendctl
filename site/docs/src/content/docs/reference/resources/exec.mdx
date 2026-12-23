@@ -25,6 +25,12 @@ exec "bun" {
   undo    = "rm -rf ~/.bun"
   user    = host.user
 }
+
+exec "app_setup" {
+  command = file("setup.sh")
+  creates = "/var/lib/app/ready"
+  undo    = "rm -rf /var/lib/app"
+}
 ```
 
 ## Attributes
@@ -35,7 +41,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `command`
 
-Shell command, run with sh -c.
+Shell command, run with sh -c. A script, whose first line names its interpreter, as `"#!/bin/bash"` does, is run by that instead: use `file()` for one next to the config. The same goes for unless and undo.
 
 </Attribute>
 

@@ -1,6 +1,9 @@
 package e2e
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestExecAdopted: a command whose guard says it has run already is adopted:
 // it does not run again, and undo runs only when the config decides so. One
@@ -67,6 +70,43 @@ exec "kept" {
 		}
 		h.apply(h.graph(""))
 		if h.exists(kept) {
+			t.Fatal("undo did not run")
+		}
+	})
+}
+
+// TestExecScript: a script from a file next to the config is run by the
+// interpreter its first line names, as the user, also for unless and undo, and
+// leaves no copy.
+func TestExecScript(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tester")
+		setup := `#!/bin/bash
+set -euo pipefail
+words=(from "$GREETING")
+[[ ${#words[@]} == 2 ]]
+echo "$(id -un) ${words[*]} $PWD" >> ~/ran
+touch ~/done
+`
+		cfg := h.graph(`
+exec "setup" {
+  command = file("setup.sh")
+  unless  = "#!/bin/bash\n[[ -e ~/done ]]"
+  undo    = file("undo.sh")
+  user    = "tester"
+  env     = { GREETING = "tend" }
+}`, "setup.sh", setup, "undo.sh", "#!/bin/bash\nfiles=(~/ran ~/done)\nrm -f \"${files[@]}\"\n")
+		if got := summary(h.apply(cfg)); got != "exec.setup:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat /home/tester/ran"); got != "tester from tend /home/tester\n" {
+			t.Fatalf("the script wrote %q", got)
+		}
+		if got := h.sh("ls /tmp"); strings.Contains(got, "tend-exec-") {
+			t.Fatalf("left in /tmp: %s", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists("/home/tester/ran") || h.exists("/home/tester/done") {
 			t.Fatal("undo did not run")
 		}
 	})

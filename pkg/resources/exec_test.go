@@ -2,7 +2,10 @@ package resources
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -13,13 +16,17 @@ import (
 func TestExecDelete(t *testing.T) {
 	ran := filepath.Join(t.TempDir(), "ran")
 	undo := "echo undo >> " + ran
+	me, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name    string
 		s       ExecSpec
 		setting bool
 		runs    bool
 	}{
-		{"undo", ExecSpec{Creates: "/nonexistent", Undo: undo}, false, true},
+		{"undo", ExecSpec{Creates: "/nonexistent", Undo: undo, User: me.Username}, false, true},
 		{"irreversible", ExecSpec{Creates: "/", Irreversible: true}, true, false},
 		{"no such user", ExecSpec{Creates: "/", Undo: undo, User: "tend-no-such-user"}, false, false},
 	} {
@@ -34,5 +41,76 @@ func TestExecDelete(t *testing.T) {
 		if _, err := os.Stat(ran); (err == nil) != tc.runs {
 			t.Errorf("%s: undo ran: %v, want %v", tc.name, err == nil, tc.runs)
 		}
+	}
+}
+
+func TestShebang(t *testing.T) {
+	for _, tc := range []struct {
+		command, name string
+		args          []string
+		err           string
+	}{
+		{"echo hi", "", nil, ""},
+		{"\n#!/bin/bash", "", nil, ""},
+		{"#!/bin/bash\necho hi\n", "/bin/bash", nil, ""},
+		{"#!/bin/sh", "/bin/sh", nil, ""},
+		{"#! /bin/bash -eu \necho hi", "/bin/bash", []string{"-eu"}, ""},
+		{"#!/usr/bin/env -S python3 -u\n", "/usr/bin/env", []string{"-S python3 -u"}, ""},
+		{"#!/bin/bash\r\necho hi\r\n", "", nil, "Windows line endings"},
+		{"#!bash\n", "", nil, "full path"},
+		{"#!\n", "", nil, "full path"},
+	} {
+		name, args, err := shebang(tc.command)
+		if name != tc.name || !slices.Equal(args, tc.args) {
+			t.Errorf("%q: got %q %q", tc.command, name, args)
+		}
+		if (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
+			t.Errorf("%q: error %v, want %q", tc.command, err, tc.err)
+		}
+	}
+	for _, s := range []ExecSpec{
+		{Command: "#!bash", Creates: "/x", Irreversible: true},
+		{Command: "true", Unless: "#!bash", Irreversible: true},
+		{Command: "true", Creates: "/x", Undo: "#!bash"},
+	} {
+		if err := s.Normalize(); err == nil {
+			t.Errorf("%+v: accepted", s)
+		}
+	}
+}
+
+// TestExecScript: a script is run by its interpreter, from a directory only
+// the user can reach, which is gone afterwards. An unless whose interpreter is
+// not installed yet has not run.
+func TestExecScript(t *testing.T) {
+	me, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &resource.Ctx{Context: t.Context()}
+	out := filepath.Join(t.TempDir(), "out")
+	s := &ExecSpec{User: me.Username, Env: map[string]string{"OUT": out}, Command: `#!/bin/sh -e
+printf '%s\n' "$0" "$(stat -c %a "$(dirname "$0")")" > "$OUT"
+false
+echo not reached >> "$OUT"
+`}
+	if _, err := (execImpl{}).Create(c, s, nil); err == nil || !strings.HasPrefix(err.Error(), "/bin/sh: exit status 1") {
+		t.Errorf("error %v", err)
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, mode, _ := strings.Cut(string(got), "\n")
+	if mode != "700\n" {
+		t.Errorf("got %q", got)
+	}
+	if _, err := os.Stat(filepath.Dir(script)); !os.IsNotExist(err) {
+		t.Errorf("%s is left: %v", script, err)
+	}
+
+	s.Unless = "#!/nonexistent/python3\n"
+	if _, exists, err := (execImpl{}).Read(c, s); exists || err != nil {
+		t.Errorf("missing interpreter: exists %v, %v", exists, err)
 	}
 }
