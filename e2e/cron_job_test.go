@@ -14,14 +14,14 @@ import (
 )
 
 // cronUser makes tend-cron, the user whose crontab the tests change. On a
-// shared host its crontab goes before the user does, should a failed test
-// leave one, and so do its processes: on the RHEL family, crond's PAM
-// session starts the user's systemd manager when a job runs, and userdel
-// refuses a user who has processes.
+// shared host its crontab goes before the user does, should a test leave
+// one, also where crontab is gone, and so do its processes: on the RHEL
+// family, crond's PAM session starts the user's systemd manager when a job
+// runs, and userdel refuses a user who has processes.
 func cronUser(h *host) {
 	h.t.Helper()
 	h.user("tend-cron")
-	h.fixture("true", `d=$(mktemp -d); XDG_CACHE_HOME=$d crontab -r -u tend-cron 2>/dev/null; rm -rf $d
+	h.fixture("true", "rm -f "+cronSpoolOf(h, "tend-cron")+`
 loginctl terminate-user tend-cron 2>/dev/null
 for i in $(seq 60); do pgrep -u tend-cron >/dev/null || break; sleep 0.5; done; true`)
 }
