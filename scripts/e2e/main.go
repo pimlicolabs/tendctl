@@ -56,7 +56,12 @@ func main() {
 }
 
 func command(args []string) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	// Each of these ends a run in order: it deletes its droplets.
+	ends := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) { // as nohup has it
+		ends = append(ends, syscall.SIGHUP)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), ends...)
 	defer stop()
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		return runTests(ctx, args)
