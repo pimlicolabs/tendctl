@@ -60,7 +60,7 @@ Parameters passed whenever the module loads, such as &#123; numdummies = 2 &#125
 
 ### `absent`
 
-Make sure the module is not loaded and cannot be: tend unloads it with rmmod, leaving the modules it pulled in loaded, and writes `/etc/modprobe.d/tend-<name>.conf` with `"blacklist <name>"` and `"install <name> /bin/false"`. kmod runs only the first install command it reads for a module: tend fails when a file read before its own gives the module one that loads anything. Excludes params.
+Make sure the module is not loaded and cannot be: tend unloads it with rmmod, leaving the modules it pulled in loaded, and writes `/etc/modprobe.d/tend-<name>.conf` with `"blacklist <name>"` and `"install <name> /bin/false"`. kmod runs only the first install command it reads for a module: when a file read before tend's gives it one, tend fails unless that runs `/bin/false` or `/bin/true`, with any arguments or # comment. It cannot tell whether another, such as `/bin/echo`, loads the module. Excludes params.
 
 </Attribute>
 

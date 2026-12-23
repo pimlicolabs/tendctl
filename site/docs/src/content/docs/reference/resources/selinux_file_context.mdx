@@ -43,7 +43,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `path`
 
-The paths, as semanage's file spec: a regular expression matched against whole paths, such as `"/srv/www(/.*)?"` for `/srv/www` and everything in it, starting with a fixed directory. It covers the paths it matches and everything in them. Of two local mappings matching a path, the one added last wins: give a more specific mapping inside another's (a longer fixed start, or an exact path) that one in triggers, so it comes after it and wins again whenever it changes. With equal, a plain absolute path.
+The paths, as semanage's file spec: a regular expression matched against whole paths, such as `"/srv/www(/.*)?"` for `/srv/www` and everything in it, starting with a fixed directory. It covers the paths it matches and everything in them. Of two local mappings matching a path, the one added last wins: give a more specific mapping inside another's (a longer fixed start, or an exact path) that one in triggers, so it comes after it and wins again whenever it changes. Two mappings to different types that match the same path, neither more specific, fail the plan. With equal, a plain absolute path.
 
 </Attribute>
 
@@ -59,7 +59,7 @@ The SELinux type they get, such as `"httpd_sys_content_t"`; `"<<none>>"` makes r
 
 ### `equal`
 
-Label path and everything in it as the same paths under this directory are labeled (semanage fcontext -e), such as `"/var/lib/containers"` for container storage moved to path = `"/data/containers"`. Set type or equal.
+Label path and everything in it as the same paths under this directory are labeled (semanage fcontext -e), such as `"/var/lib/containers"` for container storage moved to path = `"/data/containers"`. No other `selinux_file_context` can be under path: map the same path under equal instead. Set type or equal.
 
 </Attribute>
 

@@ -14,7 +14,7 @@ A line in a text file, such as a setting in a config file a package installs: af
 
 The first matching line is replaced and the others are deleted; when none matches, the line is added. With `absent = true`, every matching line is deleted instead. The file keeps its owner, permissions, ACLs and SELinux label.
 
-Removing it deletes a line it added, unless that line was changed since or another `file_line` keeps it too, and leaves every other line as it is.
+Removing it deletes a line it added, unless that line was changed since or another `file_line` keeps or changes it, and leaves every other line as it is.
 
 ## Example
 
@@ -97,7 +97,7 @@ Create the file when it is missing, with mode 0644 and its directory's owner and
 
 ### `sensitive`
 
-Hide the lines in plans: plans show only each line's SHA-256, and a change to the file, by this or another resource, shows as sensitive, without a diff. Set it on lines that hold secrets, and pass strong secrets through a variable or `env()`: a weak one can be guessed from its SHA-256.
+Hide the lines in plans: plans show only each line's SHA-256, and a change to the file, by this or another resource, shows as sensitive, without a diff; other lines that another `file_line` finds in the file show as their SHA-256 too. Set it on lines that hold secrets, and pass strong secrets through a variable or `env()`: a weak one can be guessed from its SHA-256.
 
 </Attribute>
 

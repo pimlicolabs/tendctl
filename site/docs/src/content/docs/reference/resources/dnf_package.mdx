@@ -61,7 +61,7 @@ Install from this local .rpm file, such as a download resource's path, instead o
 
 ### `absent`
 
-Make sure the package is not installed: remove it with the dependencies dnf no longer needs, and again if it comes back. Fails, removing nothing, while other installed packages need it. Excludes version and rpm.
+Make sure the package is not installed: remove it with the dependencies dnf no longer needs, and again if it comes back. Packages that need it go with it when the config keeps them absent too, or when dnf installed them only as dependencies; while any other installed package needs it, it fails, removing nothing. Excludes version and rpm.
 
 </Attribute>
 
