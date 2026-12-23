@@ -362,6 +362,60 @@ output "url" { value = "${var.url}/x" }
 	})
 }
 
+// An output whose resource is disabled brings nothing along: neither one that is
+// listed, nor one that is passed on or in an expression that does not read it.
+func TestDependsOnOfDisabledOutputs(t *testing.T) {
+	g := loaded(t, map[string]string{
+		"config/main.hcl": `
+module "m" {
+  source   = "./m"
+  for_each = { on = true, off = false }
+  on       = each.value
+}
+module "outer" { source = "./outer" }
+file "listed" {
+  path       = "/listed"
+  depends_on = [module.m["off"].opt, module.outer.opt]
+}
+file "copies" {
+  path       = "/copies"
+  depends_on = [module.m.opt]
+}
+file "read" {
+  path    = "/read"
+  content = join("", [for k in ["on"] : module.m[k].opt.path])
+}
+`,
+		"config/outer/main.hcl": `
+module "m" {
+  source = "../m"
+  on     = false
+}
+file "conf" { path = "/outer" }
+output "opt" {
+  value      = module.m.opt
+  depends_on = [file.conf]
+}
+`,
+		"config/m/main.hcl": `
+variable "on" {}
+file "conf" { path = "/conf/${var.on}" }
+file "opt" {
+  when = var.on
+  path = "/opt/${var.on}"
+}
+output "opt" {
+  value      = file.opt
+  depends_on = [file.conf]
+}
+`,
+	}, Options{})
+	same(t, "edges", edges(g), []string{
+		`file.copies: module.m["on"].file.conf module.m["on"].file.opt |`,
+		`file.read: module.m["on"].file.conf module.m["on"].file.opt |`,
+	})
+}
+
 // each comes from what for_each does, also where only an output passes it on.
 func TestOrderFollowsEach(t *testing.T) {
 	g := loaded(t, map[string]string{

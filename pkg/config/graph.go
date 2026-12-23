@@ -141,30 +141,19 @@ type found struct {
 // resolve finds what t, in a list of d, stands for in f.
 func (l *loader) resolve(f *frame, d *decl, t target) found {
 	name := join(f.module, t.step.String())
-	missing := func() {
-		l.failIn(f.module, errDiag(fmt.Sprintf("%s refers to %s, which does not exist", join(f.module, d.name), name), &d.rng))
-	}
 	if t.block != nil {
 		is := f.blocks[t.block]
 		all, ok := is.pick(t.step)
 		if !ok && !is.unknown {
-			missing()
+			l.missing(f, d, t)
 		}
 		if ok && len(all) == 0 {
 			return found{}
 		}
 		return found{[]string{name}, all}
 	}
-	made := f.calls[t.call]
-	if made.unknown {
-		return found{}
-	}
-	all, ok := made.pick(t.step)
-	if !ok {
-		missing()
-	}
 	var out found
-	for _, in := range all {
+	for _, in := range l.copiesOf(f, d, t) {
 		if t.output != nil {
 			r := l.resolve(in, &t.output.decl, *t.output.target())
 			out.names, out.resources = append(out.names, r.names...), append(out.resources, r.resources...)
@@ -175,19 +164,41 @@ func (l *loader) resolve(f *frame, d *decl, t target) found {
 	return out
 }
 
+// copiesOf returns the copies of a call that t, in a list of d, names in f, or
+// none when they are not known.
+func (l *loader) copiesOf(f *frame, d *decl, t target) []*frame {
+	made := f.calls[t.call]
+	if made.unknown {
+		return nil
+	}
+	all, ok := made.pick(t.step)
+	if !ok {
+		l.missing(f, d, t)
+	}
+	return all
+}
+
+// missing reports a key in a list of d that does not exist in f.
+func (l *loader) missing(f *frame, d *decl, t target) {
+	l.failIn(f.module, errDiag(fmt.Sprintf("%s refers to %s, which does not exist", join(f.module, d.name), join(f.module, t.step.String())), &d.rng))
+}
+
 // dependencies returns the addresses that a depends_on of d stands for. An
-// output brings its own depends_on along.
+// output brings its own depends_on along, but not when its resource is
+// disabled.
 func (l *loader) dependencies(f *frame, d *decl, list []target) []string {
 	var out []string
 	for _, t := range list {
-		out = append(out, l.resolve(f, d, t).names...)
-		if t.output == nil || f.calls[t.call].unknown {
+		if t.output == nil {
+			out = append(out, l.resolve(f, d, t).names...)
 			continue
 		}
-		all, _ := f.calls[t.call].pick(t.step)
-		for _, in := range all {
-			o := t.output
-			out = append(out, l.dependencies(in, &o.decl, append([]target{*o.target()}, o.lists.dependsOn...))...)
+		o := t.output
+		for _, in := range l.copiesOf(f, d, t) {
+			if names := l.dependencies(in, &o.decl, []target{*o.target()}); len(names) > 0 {
+				out = append(out, names...)
+				out = append(out, l.dependencies(in, &o.decl, o.lists.dependsOn)...)
+			}
 		}
 	}
 	return out
