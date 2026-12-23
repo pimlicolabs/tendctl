@@ -1022,6 +1022,61 @@ pip_package "urllib3" {
 	h.apply(h.graph(""))
 }
 
+// TestPipPackageChangedWithItsVenv: a package whose version changes in the
+// apply that switches its environment to another Python, as an application's
+// upgrade does, is installed at the new version, though the plan updates it:
+// the rebuild took it away. It is tend's own from then on, and what comes after
+// it is applied too.
+func TestPipPackageChangedWithItsVenv(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		py := pipPython(h)
+		const venv, other = "/opt/tend-pip-with-venv", "/opt/tend-other-python"
+		h.fixture("mkdir "+other+" && cp \"$(readlink -f \"$(command -v "+py+")\")\" "+other+"/python3", "rm -rf "+venv+" "+other)
+		env := func(python string) string {
+			return `
+python_venv "app" {
+  path   = "` + venv + `"
+  python = "` + python + `"
+}`
+		}
+		cfg := func(python, six string) *graph.Graph {
+			return h.graph(env(python) + `
+pip_package "six" {
+  venv     = python_venv.app.path
+  name     = "six"
+  version  = "` + six + `"
+  triggers = [python_venv.app]
+}
+file "after" {
+  path       = "` + venv + `.after"
+  content    = "` + six + `"
+  depends_on = [pip_package.six]
+}`)
+		}
+		// The environment's own, before tend manages the package: adopted.
+		h.apply(h.graph(env(py)))
+		h.sh(venv + "/bin/python -m pip install -q --disable-pip-version-check six==1.16.0")
+		if got := summary(h.apply(cfg(py, "1.16.0"))); got != "pip_package.six:create(adopt) file.after:create" {
+			t.Fatalf("got %s", got)
+		}
+		h.sh("touch " + venv + "/tend-old")
+		if got := summary(h.apply(cfg(other+"/python3", "1.17.0"))); got != "python_venv.app:update pip_package.six:update file.after:update" {
+			t.Fatalf("got %s", got)
+		}
+		if h.exists(venv + "/tend-old") {
+			t.Fatal("the venv was not rebuilt")
+		}
+		pipHas(h, venv, map[string]string{"six": "1.17.0"})
+		if got := h.sh("cat " + venv + ".after"); got != "1.17.0" {
+			t.Fatalf("after: %q", got)
+		}
+		// Removed without a decision.
+		h.apply(h.graph(env(other + "/python3")))
+		pipHas(h, venv, map[string]string{"six": ""})
+		h.apply(h.graph(""))
+	})
+}
+
 // TestPipPackageHostPythonUpgraded: a release upgrade moves the host's
 // Python to another minor version under the same name, and the venv's
 // bin/python then runs it, which imports none of the venv's packages, pip

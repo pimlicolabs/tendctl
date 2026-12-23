@@ -152,8 +152,11 @@ type item struct {
 	desired map[string]any
 	// rec is the record the resource goes on with (same ID), or the one it
 	// replaces (another ID), or nil.
-	rec    *state.Record
-	change *Change
+	rec *state.Record
+	// depended is what rec depended on when the plan was made: the apply
+	// updates rec.
+	depended []string
+	change   *Change
 	// recreate: managed, but absent under the new spec, because it was
 	// deleted by hand (a Create) or the spec changed (an Update). Create
 	// makes it exist, and the record keeps its place in the order of
@@ -296,6 +299,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	names := e.pathNames(c, items, st)
 	for _, it := range items {
 		it.there = it.continues()
+		if it.rec != nil {
+			it.depended = it.rec.DependsOn
+		}
 		if it.typ.ClaimsPath {
 			for _, p := range names.of(it.id) {
 				c.Declared[it.res.Type+" "+p] = it.spec

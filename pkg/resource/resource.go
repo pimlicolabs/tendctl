@@ -5,6 +5,7 @@ package resource
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -514,7 +515,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 			return err
 		}
 		if !exists {
-			return fmt.Errorf("%s %s disappeared during apply", name, impl.ID(s))
+			return fmt.Errorf("%s %s %w", name, impl.ID(s), ErrDisappeared)
 		}
 		if len(settled) > 0 {
 			if o, err = settle(o, settled); err != nil {
@@ -684,6 +685,10 @@ func (t *Type) Match(c *Ctx, spec any, imp *Import) (map[string]any, error) {
 
 // Claim gives what Match finds the ID of spec.
 func (t *Type) Claim(c *Ctx, spec any, imp *Import) error { return t.claim(c, spec, imp) }
+
+// ErrDisappeared is what Type.Update's error wraps when the resource is no
+// longer there: nothing was changed.
+var ErrDisappeared = errors.New("disappeared during apply")
 
 // Update converges an existing resource. settled holds the attributes it
 // must leave as they are, those the lifecycle ignores and the config did

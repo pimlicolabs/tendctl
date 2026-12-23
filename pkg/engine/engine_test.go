@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1963,6 +1964,214 @@ func TestCreatedIsRecordedUnread(t *testing.T) {
 	delete(f.host, "k1")
 	if p := f.plan(a); actions(p) != "kv.a:create" || len(p.Drift) != 1 || !p.Drift[0].Gone {
 		t.Fatalf("plan %s, drift %+v", actions(p), p.Drift)
+	}
+}
+
+// kvBox is the kv type of things with others in them, as an environment has
+// packages: an update of key empties it, taking along every key under key/.
+type kvBox struct{ kvImpl }
+
+func (k kvBox) Update(c *resource.Ctx, s *kvSpec, current kvObserved, d kvData) error {
+	maps.DeleteFunc(k.host, func(key, _ string) bool { return strings.HasPrefix(key, s.Key+"/") })
+	return k.kvImpl.Update(c, s, current, d)
+}
+
+// TestUpdateOfWhatTheApplyTookAway: a resource that the plan updates and that
+// a change of what it depends on took away meanwhile is created, and tend's
+// own from then on, as one found missing is. When nothing it depends on
+// changed, someone else took it away: the apply fails.
+func TestUpdateOfWhatTheApplyTookAway(t *testing.T) {
+	r := func(name, key, value string, deps ...string) graph.Resource {
+		r := res(t, name, key, value)
+		r.DependsOn = deps
+		return r
+	}
+	triggered := func(r graph.Resource, by ...string) graph.Resource {
+		r.Triggers = by
+		return r
+	}
+	venv := func(value string) graph.Resource { return r("venv", "venv", value) }
+	const pkg = "venv/pkg"
+	for _, tc := range []struct {
+		name          string
+		before, after []graph.Resource
+		calls, err    string
+	}{
+		{"it depends on that",
+			[]graph.Resource{venv("1"), r("pkg", pkg, "1", "kv.venv")},
+			[]graph.Resource{venv("2"), r("pkg", pkg, "2", "kv.venv")},
+			"update venv, create venv/pkg", ""},
+		{"it lists that in triggers",
+			[]graph.Resource{venv("1"), triggered(r("pkg", pkg, "1"), "kv.venv")},
+			[]graph.Resource{venv("2"), triggered(r("pkg", pkg, "2"), "kv.venv")},
+			"update venv, create venv/pkg", ""},
+		{"it depends on that through another",
+			[]graph.Resource{venv("1"), r("pip", "pip", "1", "kv.venv"), r("pkg", pkg, "1", "kv.pip")},
+			[]graph.Resource{venv("2"), r("pip", "pip", "1", "kv.venv"), r("pkg", pkg, "2", "kv.pip")},
+			"update venv, create venv/pkg", ""},
+		{"it depended on that until now",
+			[]graph.Resource{venv("1"), r("pkg", pkg, "1", "kv.venv")},
+			[]graph.Resource{venv("2"), r("pkg", pkg, "2")},
+			"update venv, create venv/pkg", ""},
+		{"another, that it depends on, did until now",
+			[]graph.Resource{venv("1"), r("pip", "pip", "1", "kv.venv"), r("pkg", pkg, "1", "kv.pip")},
+			[]graph.Resource{venv("2"), r("pip", "pip", "1"), r("pkg", pkg, "2", "kv.pip")},
+			"update venv, create venv/pkg", ""},
+		{"it does not depend on that",
+			[]graph.Resource{venv("1"), r("other", "other", "1"), r("pkg", pkg, "1", "kv.other")},
+			[]graph.Resource{venv("2"), r("other", "other", "1"), r("pkg", pkg, "2", "kv.other")},
+			"update venv", "kv.pkg: kv venv/pkg disappeared during apply"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.use(false, kvBox{f.kv()})
+			f.host[pkg] = "by hand"
+			f.apply(tc.before...)
+			if own := f.ownership("kv.pkg"); own != state.Adopted {
+				t.Fatalf("ownership %s", own)
+			}
+			before, err := f.engine.Store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.calls, f.triggers = nil, nil
+			p, err := f.engine.Apply(context.Background(), graphOf(tc.after...), nil)
+			if fmt.Sprint(err) != cmp.Or(tc.err, "<nil>") {
+				t.Fatalf("err = %v", err)
+			}
+			if got := actions(p); got != "kv.venv:update kv.pkg:update" {
+				t.Fatalf("plan %s", got)
+			}
+			if got := strings.Join(f.calls, ", "); got != tc.calls || len(f.triggers) != 0 {
+				t.Fatalf("calls %s, triggers %v", got, f.triggers)
+			}
+			if tc.err != "" {
+				// The next apply finds it missing.
+				if got := actions(f.apply(tc.after...)); got != "kv.pkg:create" {
+					t.Fatalf("next plan %s", got)
+				}
+			}
+			after, err := f.engine.Store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a, b := after.Resources["kv.pkg"], before.Resources["kv.pkg"]; a.Ownership != state.Owned || a.Serial != b.Serial {
+				t.Fatalf("%s, number %d, was %d", a.Ownership, a.Serial, b.Serial)
+			}
+			if p := f.plan(tc.after...); !p.Done() || p.HasDrift() {
+				t.Fatalf("not converged: %s, drift %+v", actions(p), p.Drift)
+			}
+		})
+	}
+}
+
+// kvUnmarks is kvMark whose update of key takes the mark away from everything
+// under key/, as loading a crontab from a file does.
+type kvUnmarks struct{ kvMark }
+
+func (k kvUnmarks) Update(c *resource.Ctx, s *kvSpec, current kvObserved, d kvData) error {
+	for key, v := range maps.Clone(k.host) {
+		if strings.HasPrefix(key, s.Key+"/") {
+			delete(k.host, key)
+			k.host["?"+key] = v
+		}
+	}
+	return k.kvMark.Update(c, s, current, d)
+}
+
+// TestUpdateOfWhatTheApplyUnmarked: one that needs an import to be taken over
+// is not made again in the place of its update, since what is there now may be
+// the same thing: the apply fails, and the next plan asks.
+func TestUpdateOfWhatTheApplyUnmarked(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvUnmarks{kvMark{f.kv()}})
+	config := func(value string) []graph.Resource {
+		job := res(t, "job", "tab/job", value)
+		job.DependsOn = []string{"kv.tab"}
+		return []graph.Resource{res(t, "tab", "tab", value), job}
+	}
+	f.apply(config("1")...)
+	f.calls = nil
+	_, err := f.engine.Apply(context.Background(), graphOf(config("2")...), nil)
+	if fmt.Sprint(err) != "kv.job: kv tab/job disappeared during apply" || strings.Join(f.calls, ", ") != "update tab" {
+		t.Fatalf("err %v, calls %v", err, f.calls)
+	}
+	if p := f.plan(config("2")...); len(p.Problems) != 1 || !strings.Contains(p.Problems[0].Message, "to = kv.job") {
+		t.Fatalf("next plan %s, problems %+v", actions(p), p.Problems)
+	}
+}
+
+// kvBoxStops is kvBox whose Create of venv/pkg ends as after says: it refuses
+// ("refused"), the run is stopped once it is made ("stopped") or it cannot be
+// read back ("unread").
+type kvBoxStops struct {
+	kvBox
+	after  *string
+	cancel func()
+	unread *bool
+}
+
+func (k kvBoxStops) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
+	after := *k.after
+	*k.after = ""
+	switch after {
+	case "refused":
+		return kvData{}, errors.New("refused")
+	case "stopped":
+		k.cancel()
+	case "unread":
+		*k.unread = true
+	}
+	return k.kvImpl.Create(c, s, existing)
+}
+
+func (k kvBoxStops) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
+	if *k.unread {
+		*k.unread = false
+		return kvObserved{}, false, errors.New("cannot see it")
+	}
+	return k.kvImpl.Read(c, s)
+}
+
+// TestStopAfterWhatTheApplyTookAway: a resource made again in the place of its
+// update is recorded as tend's own also when the run ends right after, and one
+// that could not be made is made by the next apply.
+func TestStopAfterWhatTheApplyTookAway(t *testing.T) {
+	config := func(value string) []graph.Resource {
+		pkg, last := res(t, "pkg", "venv/pkg", value), res(t, "last", "last", value)
+		pkg.DependsOn, last.DependsOn = []string{"kv.venv"}, []string{"kv.pkg"}
+		return []graph.Resource{res(t, "venv", "venv", value), pkg, last}
+	}
+	for _, tc := range []struct{ after, err, next string }{
+		{"refused", "kv.pkg: refused", "kv.pkg:create kv.last:update"},
+		{"stopped", "context canceled: stopped before kv.last; what came before it is done and recorded", "kv.last:update"},
+		{"unread", "kv.pkg: read after apply: cannot see it", "kv.last:update"},
+	} {
+		t.Run(tc.after, func(t *testing.T) {
+			f := newFixture(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			after, unread := "", false
+			f.use(false, kvBoxStops{kvBox{f.kv()}, &after, cancel, &unread})
+			f.host["venv/pkg"] = "by hand"
+			f.apply(config("1")...)
+			after = tc.after
+			if _, err := f.engine.Apply(ctx, graphOf(config("2")...), nil); err == nil || err.Error() != tc.err {
+				t.Fatalf("err = %v", err)
+			}
+			if own := f.ownership("kv.pkg"); tc.after != "refused" && own != state.Owned {
+				t.Fatalf("ownership %s", own)
+			}
+			if p := f.apply(config("2")...); actions(p) != tc.next || p.HasDrift() != (tc.after == "refused") {
+				t.Fatalf("next plan %s, drift %+v", actions(p), p.Drift)
+			}
+			if own := f.ownership("kv.pkg"); own != state.Owned {
+				t.Fatalf("ownership %s", own)
+			}
+			if p := f.plan(config("2")...); !p.Done() || p.HasDrift() {
+				t.Fatalf("not converged: %s, drift %+v", actions(p), p.Drift)
+			}
+		})
 	}
 }
 
