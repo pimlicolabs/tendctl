@@ -179,3 +179,20 @@ func TestCompare(t *testing.T) {
 		t.Fatalf("changed %q, want %q", c.decls, want)
 	}
 }
+
+// TestLoadSaysWhy: what keeps go from reading the module is in the error.
+func TestLoadSaysWhy(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod": "module " + modulePath + "\n\ngo 1.27\n\nrequire golang.org/x/tools v0.38.0\n",
+		"go.sum": "broken\n",
+		"a.go":   "package a\n\nimport _ \"golang.org/x/tools/go/packages\"\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := load(dir); err == nil || !strings.Contains(err.Error(), "malformed go.sum") {
+		t.Fatalf("load: %v", err)
+	}
+}

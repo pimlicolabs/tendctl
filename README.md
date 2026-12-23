@@ -209,7 +209,7 @@ serve, or, for the engine and for what more than eight types share, a core set
 with a lifecycle test of every type.
 
 ```sh
-TEND_E2E=1 go test -timeout 60m -run "^($(go run ./e2e/pick | paste -sd '|' -))\$" ./e2e/
+tests=$(go run ./e2e/pick) && TEND_E2E=1 go test -timeout 60m -run "^($(echo "$tests" | paste -sd '|' -))\$" ./e2e/
 ```
 
 It finds the tests that go with a change, not every surprise: the whole suite

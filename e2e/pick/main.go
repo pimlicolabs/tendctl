@@ -5,7 +5,8 @@
 //
 // The change is everything between the merge base with -base and the working
 // tree, uncommitted and new files included. Why each test was picked goes to
-// standard error. No output means that no e2e test covers the change.
+// standard error, with what no test covers. No name on standard output means
+// that the change needs no e2e test.
 package main
 
 import (
