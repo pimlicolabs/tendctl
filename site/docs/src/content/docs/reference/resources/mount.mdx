@@ -44,7 +44,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `path`
 
-Absolute path of the mount point. A missing one is created, mode 0755, when tend mounts it, and deleted, if empty, when the resource is removed.
+Absolute path of the mount point. A missing one is created, mode 0755, when tend mounts it, and deleted, if empty, when the resource is removed. Only root may be able to change the path, not a user, as in their home: mount elsewhere and lead there with a symlink resource.
 
 </Attribute>
 

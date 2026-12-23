@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A block of lines in a text file, between a begin and an end marker line; the rest of the file is left alone, so packages and people can edit it too.
 
-Removing it deletes the block and its markers.
+Removing it deletes the block and its markers from the file they were put in. When a symlink on the path is moved to another file, the next apply puts the block there too, and tend no longer cleans up the file the link led to before.
 
 ## Example
 
@@ -37,7 +37,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `path`
 
-Absolute path of the file. A symlink is followed. The file must exist when the block is added, unless create is set.
+Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the block is added, unless create is set.
 
 </Attribute>
 
@@ -85,7 +85,7 @@ Create the file when it is missing, with mode 0644 and its directory's owner and
 
 ### `validate`
 
-Shell command that must accept the new content before it replaces the file, also on removal; `%s` in it is the path of the new content, as in `"sshd -t -f %s"`.
+Shell command that must accept the new content before it replaces the file, also on removal; `%s` in it is the path of the new content, as in `"sshd -t -f %s"`. Where not only root can write the directory, `%s` is a copy that has no files beside it: the guide on files, Files in users' homes, has the rules.
 
 </Attribute>
 
