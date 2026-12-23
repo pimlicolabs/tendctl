@@ -332,7 +332,7 @@ func TestUndoSteps(t *testing.T) {
 // dir/needs/<package> (a name or NEVRA, as rpm -e is given it) the NEVRA of
 // an installed package that needs it. dir/unused/<package> lists the
 // dependencies dnf remove of it takes along. dnf
-// install of an argument installs the package named in dir/takes/<argument>,
+// install installs for each argument the package named in dir/takes/<argument>,
 // else the first provider of it as a capability, else the package of that
 // name, and writes the transaction, with its comment, to dir/history, which
 // dnf history info prints. When dir/fails/<package> exists, the install
@@ -390,20 +390,31 @@ case "$1" in --comment=*) comment=${1#--comment=}; shift ;; esac
 case "$1 $2" in "remove --assumeno") ;; makecache*|install*|remove*|mark*) echo "$*" >> ` + dnfLog + ` ;; esac
 case "$1" in
 install)
-	a=$2
-	if test -e $d/unavailable/$a; then echo "No match for argument: $a"; echo "Error: Unable to find a match: $a"; exit 1; fi
-	p=$a
-	if test -e $d/takes/$a; then p=$(cat $d/takes/$a); elif test -e $d/provides/$a; then p=$(head -1 $d/provides/$a); fi
-	test -e $db/$p && exit 0
+	shift
+	for a in "$@"; do
+		if test -e $d/unavailable/$a; then echo "No match for argument: $a"; echo "Error: Unable to find a match: $a"; exit 1; fi
+	done
+	new= failed=
+	for a in "$@"; do
+		p=${a%-0:1.0-1}
+		if test -e $d/takes/$a; then p=$(cat $d/takes/$a); elif test -e $d/provides/$a; then p=$(head -1 $d/provides/$a); fi
+		test -e $db/$p || new="$new $p"
+	done
+	test -n "$new" || exit 0
 	printf 'Transaction ID : 1\nComment        : %s\nPackages Altered:\n' "$comment" > $d/history
-	if test -e $d/fails/$p; then
-		for q in $(cat $d/fails/$p); do echo dependency > $db/$q; printf '    Install %s-1.0-1.noarch @fake\n' $q >> $d/history; done
+	for p in $new; do
+		if test -e $d/fails/$p; then
+			for q in $(cat $d/fails/$p); do echo dependency > $db/$q; printf '    Install %s-1.0-1.noarch @fake\n' $q >> $d/history; done
+			failed="$failed $p"
+		else
+			echo user > $db/$p
+			printf '    Install %s-1.0-1.noarch @fake\n' $p >> $d/history
+		fi
+	done
+	for p in $failed; do
 		printf ' ** Install %s-1.0-1.noarch @fake\nScriptlet output:\n   1 error: %%prein(%s-1.0-1.noarch) scriptlet failed, exit status 1\n' $p $p >> $d/history
-		echo "Error: Transaction failed"
-		exit 1
-	fi
-	echo user > $db/$p
-	printf '    Install %s-1.0-1.noarch @fake\n' $p >> $d/history ;;
+	done
+	test -z "$failed" || { echo "Error: Transaction failed"; exit 1; } ;;
 remove)
 	shift; test "$1" = --noautoremove && shift
 	if test "$1" = --assumeno; then

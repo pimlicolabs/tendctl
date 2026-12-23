@@ -108,10 +108,17 @@ func aptRun(c *resource.Ctx, cmd func(waitSeconds int) resource.Command) (string
 // machine, apt-daily's update and download of upgrades. aptRun runs it
 // again until they are free, within the same wait.
 func aptGet(c *resource.Ctx, args ...string) (string, error) {
+	return aptGetUnits(c, 1, args...)
+}
+
+// aptGetUnits is aptGet for a command that does units things in one
+// (resource.Command.Units).
+func aptGetUnits(c *resource.Ctx, units int, args ...string) (string, error) {
 	return aptRun(c, func(wait int) resource.Command {
 		return resource.Command{
-			Name: "apt-get",
-			Args: append([]string{"-o", fmt.Sprintf("DPkg::Lock::Timeout=%d", wait), "-o", aptPatternOnly}, args...),
+			Name:  "apt-get",
+			Args:  append([]string{"-o", fmt.Sprintf("DPkg::Lock::Timeout=%d", wait), "-o", aptPatternOnly}, args...),
+			Units: units,
 		}
 	})
 }
@@ -198,9 +205,60 @@ func (aptImpl) Update(c *resource.Ctx, s *AptPackageSpec, current aptObserved, _
 	return aptConverge(c, s, &current)
 }
 
+// CreateBatch installs packages with one apt-get install: those from a
+// repository, at a version or not, up to the first that needs steps of its
+// own. That is one from a .deb file, one that is on hold though not installed,
+// one that is there by now, or one apt does not know, whose own Create says
+// so. A hold the config wants is made by the package's Create, after this.
+func (aptImpl) CreateBatch(c *resource.Ctx, specs []*AptPackageSpec) (int, error) {
+	if specs[0].Deb != "" {
+		return 0, nil
+	}
+	if err := aptUpdate(c, false); err != nil {
+		return 0, err
+	}
+	var names, pkgs []string
+	for _, s := range specs {
+		if s.Deb != "" {
+			break
+		}
+		p, err := aptLookup(c, s.Name)
+		if err != nil {
+			return 0, err
+		}
+		if p.Target == "" || p.held() || p.installed() {
+			break
+		}
+		names, pkgs = append(names, s.Name), append(pkgs, aptVersioned(s, p.Target))
+	}
+	if len(pkgs) < 2 {
+		return 0, nil
+	}
+	// A look-up that ended well as the run was stopped does not start this.
+	if err := c.Err(); err != nil {
+		return 0, err
+	}
+	err := aptInstallPkgs(c, pkgs...)
+	newBatch(c, "apt_package", names, err != nil)
+	if err != nil && !resource.Interrupted(err) {
+		c.Logf("apt-get install failed: going on with one package at a time")
+	}
+	return len(pkgs), err
+}
+
 // aptConverge installs and holds or releases the package as s says, from
 // cur, what Read showed (nil when the package is not installed).
+//
+// After a batch that failed, apt-get install fails for any package while one
+// that another brought is broken: dpkg tries that one again each time. Such a
+// failure is left to the package it is about, which is not installed. When
+// all of the batch are, what is broken is none of them, such as a package one
+// recommends: the last one asks apt-get, and fails when it does.
 func aptConverge(c *resource.Ctx, s *AptPackageSpec, cur *aptObserved) error {
+	b := batchOf(c, "apt_package", s.Name)
+	if cur != nil {
+		b.installed(c, s.Name)
+	}
 	if _, install, _ := aptSteps(s, cur, false); install {
 		// Before the name is looked up, so that it is taken for the
 		// package apt-get install will find.
@@ -213,13 +271,32 @@ func aptConverge(c *resource.Ctx, s *AptPackageSpec, cur *aptObserved) error {
 		return err
 	}
 	unhold, install, mark := aptSteps(s, cur, p.held())
+	if b.failed && cur != nil && !install {
+		if b.last(s.Name) {
+			if err := aptInstallPkgs(c, aptVersioned(s, p.Target)); err != nil {
+				return aptOtherBroken(s, err)
+			}
+		} else {
+			c.Logf("installed by the apt-get install that failed")
+		}
+	}
 	if unhold {
 		if err := aptMark(c, "unhold", p.Target); err != nil {
 			return err
 		}
 	}
 	if install {
-		if err := aptInstall(c, s, p.Target); err != nil {
+		err := aptInstall(c, s, p.Target)
+		if err != nil && b.failed && !resource.Interrupted(err) {
+			if now, lerr := aptLookup(c, s.Name); lerr == nil && now.installed() && (s.Version == "" || now.Version == s.Version) {
+				if b.last(s.Name) {
+					return aptOtherBroken(s, err)
+				}
+				c.Logf("installed, though apt-get failed: another package is broken")
+				err = nil
+			}
+		}
+		if err != nil {
 			if unhold {
 				// A failed install must not leave a held package open to
 				// upgrades.
@@ -241,6 +318,12 @@ func aptConverge(c *resource.Ctx, s *AptPackageSpec, cur *aptObserved) error {
 		return errNoPackage(s.Name)
 	}
 	return aptMark(c, mark, p.Target)
+}
+
+// aptOtherBroken is the error of an apt-get install that failed with s's
+// package installed, and all those before it in its batch.
+func aptOtherBroken(s *AptPackageSpec, err error) error {
+	return fmt.Errorf("%s is installed, but another package that was installed with it, or with one before it, is broken: %w", s.Name, err)
 }
 
 // errNoPackage is the error for a name that is no package dpkg or the
@@ -273,25 +356,35 @@ func aptSteps(s *AptPackageSpec, cur *aptObserved, held bool) (unholdFirst, inst
 }
 
 // aptInstall installs s's .deb file, or target, the package apt takes the
-// name for ("" when it knows none), at s's version. The package lists are
-// up to date (aptUpdate). dpkg asks what to do with a configuration file
+// name for ("" when it knows none), at s's version.
+func aptInstall(c *resource.Ctx, s *AptPackageSpec, target string) error {
+	switch {
+	case s.Deb != "":
+		return aptInstallPkgs(c, s.Deb)
+	case target == "":
+		return errNoPackage(s.Name)
+	}
+	return aptInstallPkgs(c, aptVersioned(s, target))
+}
+
+// aptVersioned is target as apt-get install takes it at s's version.
+func aptVersioned(s *AptPackageSpec, target string) string {
+	if s.Version != "" {
+		return target + "=" + s.Version
+	}
+	return target
+}
+
+// aptInstallPkgs installs pkgs, packages or .deb files, in one transaction.
+// The package lists are up to date (aptUpdate). dpkg asks what to do with a configuration file
 // someone changed that the new version changes too, and with no terminal to
 // answer it fails, leaving the package unpacked but not configured: tend
 // has it keep the changed file (--force-confold), and take the new
 // version's for a file nobody changed (--force-confdef), as Ansible's and
 // pyinfra's apt do.
-func aptInstall(c *resource.Ctx, s *AptPackageSpec, target string) error {
-	pkg := target
-	switch {
-	case s.Deb != "":
-		pkg = s.Deb
-	case target == "":
-		return errNoPackage(s.Name)
-	case s.Version != "":
-		pkg += "=" + s.Version
-	}
-	c.Logf("apt-get install %s", pkg)
-	_, err := aptGet(c, "install", "-y", "-q", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "--allow-downgrades", pkg)
+func aptInstallPkgs(c *resource.Ctx, pkgs ...string) error {
+	c.Logf("apt-get install %s", strings.Join(pkgs, " "))
+	_, err := aptGetUnits(c, len(pkgs), append([]string{"install", "-y", "-q", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "--allow-downgrades"}, pkgs...)...)
 	return err
 }
 

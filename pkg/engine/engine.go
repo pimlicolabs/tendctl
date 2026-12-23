@@ -170,6 +170,18 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			return pl.plan, err
 		}
 	}
+	// batch holds the items that were made in one go with the one Apply is
+	// at, and have no record yet: that one, then those whose turn is still to
+	// come. made says that all of them were.
+	var batch []*item
+	made := false
+	// stop is err, once what is there of the batch is recorded.
+	stop := func(err error) error {
+		if _, kerr := e.keep(c, st, batch); kerr != nil {
+			return errors.Join(err, kerr)
+		}
+		return err
+	}
 	for i, it := range pl.items {
 		for _, rec := range pl.steps[i] {
 			if err := remove(rec); err != nil {
@@ -180,16 +192,38 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		current = addr
 		if it.change == nil {
 			if err := e.refreshRecord(st, it); err != nil {
-				return pl.plan, err
+				return pl.plan, stop(err)
 			}
 			continue
 		}
-		if err := before(addr); err != nil {
-			return pl.plan, err
+		batched := len(batch) > 0
+		// What a batch made is there: its own Create only finishes it.
+		if !batched || !made {
+			if err := before(addr); err != nil {
+				return pl.plan, stop(err)
+			}
 		}
 		e.emit(Event{Kind: "start", Address: addr, Action: it.change.Action})
+		if next := pl.batch(i); !batched && len(next) > 1 {
+			specs := make([]any, len(next))
+			for j, n := range next {
+				specs[j] = n.spec
+			}
+			n, err := it.typ.CreateBatch(c, specs)
+			batch, made = next[:n], err == nil
+			if err != nil && ctx.Err() != nil {
+				missing, kerr := e.keep(c, st, batch)
+				if missing != nil {
+					addr = missing.res.Address()
+				}
+				return pl.plan, errors.Join(failed(addr, err), kerr)
+			}
+		}
 		if err := e.applyItem(c, st, pl, it, changed); err != nil {
-			return pl.plan, failed(addr, err)
+			return pl.plan, stop(failed(addr, err))
+		}
+		if len(batch) > 0 {
+			batch = batch[1:]
 		}
 		it.there = true
 		e.emit(Event{Kind: "done", Address: addr, Action: it.change.Action})
@@ -269,6 +303,64 @@ func drop(st *state.State, rec *state.Record) {
 	st.Deposed = slices.DeleteFunc(st.Deposed, func(r *state.Record) bool { return r == rec })
 }
 
+// batch returns the items from pl.items[i] on that a resource.Batcher type may
+// make in one go: resources of its type to create, none of them there. Nothing
+// the apply does to the host comes between them: they end at a removal, at
+// another type's resource and at any other change.
+func (pl *planned) batch(i int) []*item {
+	first := pl.items[i]
+	if !first.typ.Batches() {
+		return nil
+	}
+	var items []*item
+	for j, it := range pl.items[i:] {
+		if it.typ != first.typ || j > 0 && len(pl.steps[i+j]) > 0 {
+			break
+		}
+		if it.change == nil {
+			continue
+		}
+		if it.exists || it.claim != nil || it.deleteFirst != nil || !(it.recreate || it.change.Action == Create || it.change.Action == Replace) {
+			break
+		}
+		items = append(items, it)
+	}
+	return items
+}
+
+// keep records the items of a batch that are on the host by now, when the
+// apply ends before their turn: tend made them. It returns the first that is
+// not, or nil.
+func (e *Engine) keep(c *resource.Ctx, st *state.State, batch []*item) (missing *item, err error) {
+	// The run may have been stopped.
+	defer func(ctx context.Context) { c.Context = ctx }(c.Context)
+	c.Context = context.WithoutCancel(c.Context)
+	for _, it := range batch {
+		if _, ok, rerr := it.typ.Read(c, it.spec); rerr != nil || !ok {
+			err = errors.Join(err, rerr)
+			if missing == nil {
+				missing = it
+			}
+			continue
+		}
+		if rerr := e.record(c, st, it, it.ownership, nil, nil, serial(st, it)); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("%s: %w", it.res.Address(), rerr))
+			continue
+		}
+		e.emit(Event{Kind: "log", Address: it.res.Address(), Message: "recorded: it is there, though the apply ended before it was done with it"})
+	}
+	return missing, err
+}
+
+// serial is the place in the order of removal of an item that is created:
+// one created again keeps its own.
+func serial(st *state.State, it *item) int {
+	if it.recreate {
+		return st.Resources[it.res.Address()].Serial
+	}
+	return st.Serial
+}
+
 // applyItem executes one desired resource's change and records the result.
 func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *item, changed map[string]bool) error {
 	addr := it.res.Address()
@@ -306,12 +398,7 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 		if existed && ch.Action == Replace && it.deleteFirst == nil && realID(t, it.spec, it.id) == pl.plan.names.records[it.rec] && !linkedOver(t, it.rec) {
 			own, data = it.rec.Ownership, it.rec.Data
 		}
-		// One created again keeps its place in the order of removal.
-		serial := st.Serial
-		if it.recreate {
-			serial = old.Serial
-		}
-		if err := e.record(c, st, it, own, data, nil, serial); err != nil {
+		if err := e.record(c, st, it, own, data, nil, serial(st, it)); err != nil {
 			return err
 		}
 		changed[addr] = true

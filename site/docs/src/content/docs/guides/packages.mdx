@@ -59,6 +59,26 @@ rather than installing the distribution's version of the package. A minimal host
 may lack the certificates apt needs for `https`: install the `ca-certificates`
 package before the repository.
 
+## Several packages at once
+
+`apt_package` resources that follow each other in the plan are installed by one
+`apt-get install`, which is much faster than one for each. So are `dnf_package`
+resources, by one `dnf install`. The instances of a `for_each` follow each
+other:
+
+```hcl
+apt_package "tools" {
+  for_each = toset(["curl", "jq", "ripgrep"])
+  name     = each.key
+}
+```
+
+Each package keeps its own line in the plan and its own record. When the install
+fails, tend goes on with one package at a time, so the error names the package at
+fault. Any other change between two packages, such as a file to write, keeps them
+in separate installs, and a package from a local file, with `deb` or `rpm`, is
+always installed by itself.
+
 ## Pinning versions
 
 Without `version`, any installed version is fine and upgrades are not drift. Set
