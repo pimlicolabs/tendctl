@@ -45,6 +45,9 @@ func (j *job) String() string { return j.test + " " + j.image }
 func jobsFor(tests []test, images []string, timings map[string]float64) []*job {
 	var jobs []*job
 	for _, t := range tests {
+		if t.docker {
+			continue // no droplet runs it
+		}
 		for _, image := range images {
 			if t.family == "" || t.family == family(image) {
 				jobs = append(jobs, &job{test: t.name, image: image})

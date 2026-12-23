@@ -435,6 +435,9 @@ func (r *run) report(tests []test, full bool, took time.Duration) bool {
 	nowhere, inContainers := 0, 0
 	for _, t := range tests {
 		reason, skippedAll := why[t.name]
+		if t.docker {
+			reason, skippedAll = "it needs a container with Docker", true
+		}
 		switch {
 		case ran[t.name]:
 		case skippedAll && !t.droplet:

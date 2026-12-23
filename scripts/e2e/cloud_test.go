@@ -274,9 +274,10 @@ func TestJudge(t *testing.T) {
 }
 
 func TestParseList(t *testing.T) {
-	out := "onHosts: TestA family=\"\" droplet=false\nonHosts: TestB family=\"rhel\" droplet=true\nPASS\n"
-	tests, err := parseList(out, []string{"TestA", "TestB"})
-	if want := []test{{name: "TestA"}, {name: "TestB", family: "rhel", droplet: true}}; err != nil || !slices.Equal(tests, want) {
+	out := "onHosts: TestA family=\"\" droplet=false docker=false\nonHosts: TestB family=\"rhel\" droplet=true docker=false\n" +
+		"onHosts: TestD family=\"\" droplet=false docker=true\nPASS\n"
+	tests, err := parseList(out, []string{"TestA", "TestB", "TestD"})
+	if want := []test{{name: "TestA"}, {name: "TestB", family: "rhel", droplet: true}, {name: "TestD", docker: true}}; err != nil || !slices.Equal(tests, want) {
 		t.Errorf("%+v, %v", tests, err)
 	}
 	if _, err := parseList(out, []string{"TestA", "TestB", "TestC"}); err == nil || !strings.Contains(err.Error(), "TestC") {

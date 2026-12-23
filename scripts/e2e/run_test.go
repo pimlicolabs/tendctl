@@ -387,6 +387,20 @@ func TestRunStops(t *testing.T) {
 	})
 }
 
+// No droplet runs a test that needs a container with Docker in it.
+func TestRunLeavesDockerTestsToContainers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tests := append(testsNamed(2), test{name: "TestDocker", docker: true})
+		r, err, green, out := play(t, t.Context(), &farm{}, tests, images, 88)
+		if err != nil || !green || len(r.jobs) != 2*len(images) || !strings.Contains(out, "CONTAINER TestDocker: ") {
+			t.Fatalf("err %v, green %t, %d jobs\n%s", err, green, len(r.jobs), out)
+		}
+		if jobs := jobsFor(tests[2:], images, nil); len(jobs) != 0 {
+			t.Errorf("%d jobs for the test alone", len(jobs))
+		}
+	})
+}
+
 func TestReportATestThatRanNowhere(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := &farm{run: func(_ context.Context, h *fakeHost, name string) outcome {

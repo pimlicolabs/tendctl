@@ -128,7 +128,7 @@ func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 	ran := false
 	if os.Getenv("TEND_E2E_LIST") == "1" {
 		// scripts/e2e asks where the test can run, and does not run it.
-		fmt.Printf("onHosts: %s family=%q droplet=%t\n", t.Name(), where.family, where.droplet)
+		fmt.Printf("onHosts: %s family=%q droplet=%t docker=%t\n", t.Name(), where.family, where.droplet, where.docker)
 		t.SkipNow()
 	}
 	if !where.droplet {
