@@ -48,7 +48,10 @@ type Options struct {
 	// EnvVars sets variables from the environment (the CLI reads
 	// TEND_VAR_<name>). Vars take precedence, and values for variables the
 	// config does not declare are ignored.
-	EnvVars  map[string]string
+	EnvVars map[string]string
+	// Fleet is what a fleet file gives the config. Vars and EnvVars are not
+	// used with it.
+	Fleet    *Fleet
 	Registry resource.Registry
 	// Providers gives the types of a provider that the config declares. Nil
 	// means there are none to declare.
@@ -57,6 +60,20 @@ type Options struct {
 	// config is only checked, missing variables and environment variables
 	// are allowed, and the returned graph is not complete.
 	Facts *facts.Facts
+}
+
+// Fleet is what a fleet file gives the config of one of its hosts.
+type Fleet struct {
+	// Host is the host's name, for errors about Values.
+	Host string
+	// Values sets variables; each must be declared by the config.
+	Values map[string]Input
+}
+
+// Input is a variable's value, without marks, and where it is written.
+type Input struct {
+	cty.Value
+	Range hcl.Range
 }
 
 // Result is a loaded config.

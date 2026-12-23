@@ -7,6 +7,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
@@ -93,7 +94,7 @@ func (l *loader) declare() {
 		}
 		dirs = append(dirs, dir)
 	}
-	m := l.readModule(dirs, func(dir *directory) map[string]function.Function { return functions(dir.path, l.partial) })
+	m := l.readModule(dirs, func(dir *directory) map[string]function.Function { return Functions(dir.path, l.partial) })
 	if m != nil {
 		l.root = l.declareScope(m, nil)
 	}
@@ -203,6 +204,30 @@ func (l *loader) declareLocals(s *scope, f *source, def *hcl.Block) {
 		}
 		s.locals[a.Name] = &local{decl{scope: s, name: "local." + a.Name, rng: a.Range, source: f}, a.Name, a.Expr}
 	}
+}
+
+// Locals evaluates the locals blocks of a file that is not a config, which can
+// call fns and refer only to each other. It returns them by name, or nil after
+// an error.
+func Locals(f *hcl.File, blocks hcl.Blocks, fns map[string]function.Function) (map[string]cty.Value, hcl.Diagnostics) {
+	s := &scope{module: &module{}, locals: map[string]*local{}}
+	l := &loader{partial: true, root: s, scopes: []*scope{s}}
+	for _, def := range blocks {
+		l.declareLocals(s, &source{File: f, functions: fns}, def)
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.locals)) {
+		s.nodes = append(s.nodes, s.locals[name])
+	}
+	for _, phase := range []func(){l.link, l.evaluate} {
+		if phase(); l.diags.HasErrors() {
+			return nil, l.diags
+		}
+	}
+	values := map[string]cty.Value{}
+	for name, o := range s.locals {
+		values[name] = s.frames[0].values[o].Value
+	}
+	return values, l.diags
 }
 
 // inOrder returns the attributes of a body as they are written.

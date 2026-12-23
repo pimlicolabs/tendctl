@@ -61,7 +61,7 @@ var readsInputs = map[string]bool{
 }
 
 func functionEntries() ([]entry, error) {
-	fns := config.Functions()
+	fns := config.Functions(".", true)
 	var out []entry
 	for name, f := range fns {
 		example, ok := functionExamples[name]

@@ -80,7 +80,7 @@ func (l *loader) readModule(dirs []*directory, newFunctions func(*directory) map
 		return nil
 	}
 	for _, f := range m.files {
-		l.fail(numberTexts(f.File)...)
+		l.fail(NumberTexts(f.File)...)
 	}
 	m.schema = topLevel(m.types)
 	return m

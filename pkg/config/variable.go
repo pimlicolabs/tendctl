@@ -152,8 +152,16 @@ func fromJSON(raw []byte) (cty.Value, error) {
 }
 
 // giveVariables gives the config's variables their values: from the command
-// line, the environment or their defaults, in this order.
+// line, the environment or their defaults, in this order. With a fleet file
+// they come from that or their defaults.
 func (l *loader) giveVariables() {
+	if l.Fleet != nil {
+		for _, d := range l.giveFleetValues() {
+			d.Summary = l.Fleet.Host + ": " + d.Summary
+			l.fail(d)
+		}
+		return
+	}
 	for _, name := range slices.Sorted(maps.Keys(l.Vars)) {
 		if _, ok := l.root.vars[name]; !ok {
 			l.fail(errDiag(fmt.Sprintf("a value was given for variable %q, which no config declares", name), nil))
@@ -182,6 +190,33 @@ func (l *loader) giveVariables() {
 	}
 }
 
+// giveFleetValues gives the variables what the fleet file says, and returns
+// what is wrong with that. The file says every value, so that one is missing is
+// an error also when the config is only checked.
+func (l *loader) giveFleetValues() (diags hcl.Diagnostics) {
+	for _, name := range slices.Sorted(maps.Keys(l.Fleet.Values)) {
+		if _, ok := l.root.vars[name]; !ok {
+			diags = append(diags, errDiag(fmt.Sprintf("a value was given for variable %q, which no config declares", name), l.Fleet.Values[name].Range.Ptr()))
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(l.root.vars)) {
+		v := l.root.vars[name]
+		in, ok := l.Fleet.Values[name]
+		switch {
+		case ok:
+			var errs hcl.Diagnostics
+			v.given, errs = v.convert(in.Value, in.Range)
+			diags = append(diags, errs...)
+		case v.byDefault != nil:
+			l.fail(v.defaultErrs...)
+			v.given = *v.byDefault
+		default:
+			diags = append(diags, errDiag(fmt.Sprintf("variable %q has no default, and the fleet file gives it no value: set it in vars of the host", name), &v.rng))
+		}
+	}
+	return diags
+}
+
 func (v *variable) eval(l *loader, f *frame) hcl.Diagnostics {
 	switch a := v.input(); {
 	case a != nil:
@@ -203,12 +238,12 @@ func (v *variable) eval(l *loader, f *frame) hcl.Diagnostics {
 	return nil
 }
 
-// numberTexts refuses the number literals in f written otherwise than the
+// NumberTexts refuses the number literals in f written otherwise than the
 // number reads, such as 3.10, 0644 or 1.0. HCL keeps only the number, so
 // wherever it becomes text, a version or a mode is another one: as a string
 // attribute, through a local, a variable's default, for_each or a template
 // alike.
-func numberTexts(f *hcl.File) hcl.Diagnostics {
+func NumberTexts(f *hcl.File) hcl.Diagnostics {
 	body, ok := f.Body.(*hclsyntax.Body)
 	if !ok {
 		return nil

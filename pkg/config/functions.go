@@ -14,14 +14,11 @@ import (
 	"github.com/zclconf/go-cty/cty/function/stdlib"
 )
 
-// Functions returns the functions configs can call, by name, for
-// documentation.
-func Functions() map[string]function.Function { return functions(".", true) }
-
-// functions returns the functions available to a config file in dir. The
-// set is fixed: configs cannot define their own. env() returns an unknown
-// value for unset variables when partial is true.
-func functions(dir string, partial bool) map[string]function.Function {
+// Functions returns the functions available to a config file in dir, by name.
+// The set is fixed: configs cannot define their own. env() returns an unknown
+// value for unset variables when partial is true. Templates can call what is
+// in the map that it returns.
+func Functions(dir string, partial bool) map[string]function.Function {
 	fns := functionsOver(files{dir: dir})
 	fns["env"] = envFunc(partial)
 	return fns
@@ -269,7 +266,7 @@ func templateFileFunc(dir files, fns map[string]function.Function) function.Func
 				return cty.NilVal, diags
 			}
 			if !out.IsKnown() {
-				return cty.UnknownVal(cty.String), nil
+				return cty.UnknownVal(cty.String).WithSameMarks(out), nil
 			}
 			return out, nil
 		},

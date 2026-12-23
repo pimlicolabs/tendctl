@@ -1,0 +1,143 @@
+package config
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/function"
+)
+
+// at is a place on a line of the fleet file.
+func at(line int) hcl.Range {
+	return hcl.Range{Filename: "fleet.hcl", Start: hcl.Pos{Line: line, Column: 5}, End: hcl.Pos{Line: line, Column: 9}}
+}
+
+func TestFleetValues(t *testing.T) {
+	list := cty.TupleVal([]cty.Value{cty.StringVal("a"), cty.NumberIntVal(5)})
+	object := cty.ObjectVal(map[string]cty.Value{"name": cty.StringVal("x"), "port": cty.StringVal("80")})
+	for name, c := range map[string]struct {
+		variable string
+		value    cty.Value
+		want     string
+	}{
+		"string":              {`type = string`, cty.StringVal("3.10"), `"3.10"`},
+		"number to string":    {`type = string`, cty.NumberIntVal(8080), `"8080"`},
+		"number":              {`type = number`, cty.NumberIntVal(5), `5`},
+		"bool":                {`type = bool`, cty.True, `true`},
+		"list":                {`type = list(string)`, list, `["a","5"]`},
+		"set":                 {`type = set(string)`, list, `["5","a"]`},
+		"map":                 {`type = map(string)`, object, `{"name":"x","port":"80"}`},
+		"object":              {`type = object({ name = string, port = number })`, object, `{"name":"x","port":80}`},
+		"any":                 {`type = any`, list, `["a",5]`},
+		"no type":             {``, object, `{"name":"x","port":"80"}`},
+		"no type, a number":   {``, cty.NumberIntVal(5), `5`},
+		"null":                {`type = string`, cty.NullVal(cty.DynamicPseudoType), `null`},
+		"over the default":    {"type = number\n default = 1", cty.NumberIntVal(2), `2`},
+		"none, but a default": {"type = number\n default = 1", cty.NilVal, `1`},
+	} {
+		dir := write(t, map[string]string{"main.hcl": "variable \"x\" {\n " + c.variable + "\n}\nfile \"out\" {\n path = \"/out\"\n content = jsonencode(var.x)\n}"})
+		values := map[string]Input{"x": {c.value, at(3)}}
+		if c.value == cty.NilVal {
+			values = nil
+		}
+		// What the command line and the environment say does not count.
+		others := map[string]string{"x": "other", "y": "other"}
+		g, err := load(t, Options{Dirs: []string{dir}, Facts: testFacts, Vars: others, EnvVars: others, Fleet: &Fleet{Host: "web-1", Values: values}})
+		if err != "" {
+			t.Errorf("%s: %s", name, err)
+			continue
+		}
+		if got := spec(t, g, "file.out")["content"]; got != c.want {
+			t.Errorf("%s: %v, want %s", name, got, c.want)
+		}
+	}
+}
+
+func TestFleetValueErrors(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": "variable \"port\" {\n type = number\n}\nvariable \"name\" {}\n"})
+	name := Input{cty.StringVal("x"), at(2)}
+	for what, c := range map[string]struct {
+		values map[string]Input
+		want   string
+	}{
+		"wrong type": {map[string]Input{"name": name, "port": {cty.StringVal("many"), at(7)}},
+			`fleet.hcl:7,5-9: web-1: variable "port" must be number: a number is required`},
+		"undeclared": {map[string]Input{"name": name, "port": {cty.NumberIntVal(1), at(7)}, "prot": {cty.NumberIntVal(1), at(8)}},
+			`fleet.hcl:8,5-9: web-1: a value was given for variable "prot", which no config declares`},
+		"missing": {map[string]Input{"port": {cty.NumberIntVal(1), at(7)}},
+			`main.hcl:4,1-16: web-1: variable "name" has no default, and the fleet file gives it no value: set it in vars of the host`},
+	} {
+		others := map[string]string{"name": "x", "port": "1"}
+		for _, opts := range []Options{{Facts: testFacts}, {}} { // only checking finds the same
+			opts.Vars, opts.EnvVars, opts.Fleet = others, others, &Fleet{Host: "web-1", Values: c.values}
+			if got := diags(t, dir, opts); !strings.HasPrefix(got, c.want+"; ") || strings.Contains(got, "\n") {
+				t.Errorf("%s: %q, want %q", what, got, c.want)
+			}
+		}
+	}
+	// A value that is not known yet is no error when only checking.
+	unknown := map[string]Input{"name": name, "port": {cty.UnknownVal(cty.String), at(7)}}
+	if got := diags(t, dir, Options{Fleet: &Fleet{Host: "web-1", Values: unknown}}); got != "" {
+		t.Error(got)
+	}
+}
+
+func TestLocals(t *testing.T) {
+	fns := Functions(t.TempDir(), true)
+	read := func(src string) (map[string]cty.Value, string) {
+		t.Helper()
+		f, diags := hclsyntax.ParseConfig([]byte(src), "fleet.hcl", hcl.InitialPos)
+		if diags.HasErrors() {
+			t.Fatal(diags)
+		}
+		content, diags := f.Body.Content(&hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{{Type: "locals"}}})
+		if diags.HasErrors() {
+			t.Fatal(diags)
+		}
+		values, diags := Locals(f, content.Blocks, fns)
+		var msgs []string
+		for _, d := range diags {
+			msgs = append(msgs, d.Error())
+		}
+		return values, strings.Join(msgs, "\n")
+	}
+	got, err := read("locals {\n a = \"${local.b}!\"\n}\nlocals {\n b = upper(local.c)\n c = \"x\"\n}")
+	if err != "" || len(got) != 3 || got["a"] != cty.StringVal("X!") {
+		t.Errorf("%v %s", got, err)
+	}
+	if got, err := read(""); err != "" || got == nil || len(got) != 0 {
+		t.Errorf("no locals: %v %s", got, err)
+	}
+	for src, want := range map[string]string{
+		"locals {\n a = local.b\n b = local.a\n}":       "fleet.hcl:2,2-13: local reference cycle: [local.a local.b local.a]",
+		"locals {\n a = local.x\n}":                     `fleet.hcl:2,6-13: reference to undeclared local "x"`,
+		"locals {\n a = 1\n}\nlocals {\n a = 2\n}":      `fleet.hcl:5,2-7: local "a" is already declared at fleet.hcl:2,2-7`,
+		"locals {\n a = upper(\"x\", \"y\")\n b = 1\n}": "fleet.hcl:2,",
+	} {
+		if got, err := read(src); got != nil || !strings.HasPrefix(err, want) {
+			t.Errorf("%q: %v %q, want %q", src, got, err, want)
+		}
+	}
+}
+
+// A mark that a function in a template sets stays on the text, also when that is
+// not known.
+func TestTemplateKeepsMarks(t *testing.T) {
+	const mark = "from the environment"
+	dir := write(t, map[string]string{"x.tmpl": `x ${env("X")}`})
+	for _, v := range []cty.Value{cty.StringVal("a"), cty.UnknownVal(cty.String)} {
+		fns := Functions(dir, true)
+		fns["env"] = function.New(&function.Spec{
+			Params: []function.Parameter{{Name: "name", Type: cty.String}},
+			Type:   function.StaticReturnType(cty.String),
+			Impl:   func([]cty.Value, cty.Type) (cty.Value, error) { return v.Mark(mark), nil },
+		})
+		out, err := fns["templatefile"].Call([]cty.Value{cty.StringVal("x.tmpl"), cty.EmptyObjectVal})
+		if err != nil || !out.HasMark(mark) || out.IsKnown() != v.IsKnown() {
+			t.Errorf("%#v: %#v %v", v, out, err)
+		}
+	}
+}

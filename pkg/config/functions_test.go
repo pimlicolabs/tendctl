@@ -45,7 +45,7 @@ func tree(t *testing.T, entries ...string) string {
 
 // call calls a config function as a config in dir would.
 func call(dir, name string, args ...cty.Value) (cty.Value, error) {
-	return functions(dir, false)[name].Call(args)
+	return Functions(dir, false)[name].Call(args)
 }
 
 // strs lists a set's strings, or a map's keys and values as "key=value",
