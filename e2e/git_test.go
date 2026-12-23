@@ -537,7 +537,7 @@ git_repo "app" {
 		// state is the directory's owner and mode, and what is in it.
 		state := func() string {
 			t.Helper()
-			return strings.Join(strings.Fields(h.sh("stat -c '%U %a' "+app+" 2>/dev/null; ls -A "+app+" 2>/dev/null || true")), " ")
+			return strings.Join(strings.Fields(h.sh("stat -c '%U %a' "+app+" 2>/dev/null; LC_ALL=C ls -A "+app+" 2>/dev/null || true")), " ")
 		}
 		want := func(what string) {
 			t.Helper()

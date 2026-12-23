@@ -194,7 +194,7 @@ file "readme" {
   absent = true
 }`)
 		h.apply(g)
-		if got := h.sh("ls -A /srv/tend-purged; cd /opt/tend-absent && find . | sort"); got != ".\n./run\n" {
+		if got := h.sh("ls -A /srv/tend-purged; cd /opt/tend-absent && find . | LC_ALL=C sort"); got != ".\n./run\n" {
 			t.Fatalf("got %q", got)
 		}
 		if p := h.plan(g); !p.Done() {
@@ -202,7 +202,7 @@ file "readme" {
 		}
 		// Once nothing keeps them absent, the archive's entries are its own.
 		h.apply(h.graph(app + removed("directory.purged", "forget")))
-		if got := h.sh("cd /opt/tend-absent && find . | sort"); got != ".\n./README\n./docs\n./docs/a\n./docs/more\n./docs/more/b\n./run\n" {
+		if got := h.sh("cd /opt/tend-absent && find . | LC_ALL=C sort"); got != ".\n./README\n./docs\n./docs/a\n./docs/more\n./docs/more/b\n./run\n" {
 			t.Fatalf("got %q", got)
 		}
 		if p := h.plan(h.graph(app)); !p.Done() {
