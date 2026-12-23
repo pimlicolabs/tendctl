@@ -538,7 +538,7 @@ func TestUvPythonToolNeedsIt(t *testing.T) {
 		cfg := func(version string) *graph.Graph { return uvPythonEveryUser(h, uvPythonUv, version) }
 		runs := func(tool string) {
 			t.Helper()
-			if out, err := h.root(tool + " hi 2>&1").CombinedOutput(); err != nil || !strings.Contains(string(out), "hi") {
+			if out, err := h.try(tool + " hi"); err != nil || !strings.Contains(out, "hi") {
 				t.Fatalf("%s: %v: %s", tool, err, out)
 			}
 		}

@@ -617,8 +617,8 @@ mount "nfs" {
 		// plan stuck on the host, which holds tend's lock.
 		h.fixture("systemd-run --unit=tend-nfs-back --on-active=120 systemctl start nfs-server",
 			"systemctl stop tend-nfs-back.timer 2>/dev/null; true")
-		if out, _ := h.root("timeout -k 5 10 stat /mnt/tend-down >/dev/null 2>&1; echo $?").CombinedOutput(); strings.TrimSpace(string(out)) != "124" {
-			t.Fatalf("a stat of the mount point does not wait for the server (exit %s): the test shows nothing", strings.TrimSpace(string(out)))
+		if out, _ := h.try("timeout -k 5 10 stat /mnt/tend-down >/dev/null 2>&1; echo $?"); strings.TrimSpace(out) != "124" {
+			t.Fatalf("a stat of the mount point does not wait for the server (exit %s): the test shows nothing", strings.TrimSpace(out))
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		start := time.Now()

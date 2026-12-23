@@ -701,7 +701,7 @@ authorized_key "k" {
 		for _, bits := range []int{768, 1023} {
 			key := akRSAKey(t, bits)
 			h.sh("echo '" + key + "' > /root/tend-ak-rsa.pub")
-			if out, err := h.root("ssh-keygen -lf /root/tend-ak-rsa.pub").CombinedOutput(); err == nil {
+			if out, err := h.try("ssh-keygen -lf /root/tend-ak-rsa.pub"); err == nil {
 				t.Errorf("%d bits: ssh-keygen -l read it: %s", bits, out)
 			}
 			err := fileBlockLoadErr(h, cfg(key))
@@ -756,10 +756,10 @@ authorized_key "login" {
 		login := func(id string) string {
 			t.Helper()
 			cmd := "ssh -i " + id + " -p " + port + " -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR tend-ak-login@127.0.0.1 echo in"
-			var out []byte
+			var out string
 			var err error
 			for range 20 { // sshd starting
-				if out, err = h.root(cmd).CombinedOutput(); err == nil || strings.Contains(string(out), "Permission denied") {
+				if out, err = h.try(cmd); err == nil || strings.Contains(out, "Permission denied") {
 					break
 				}
 				time.Sleep(500 * time.Millisecond)
@@ -767,7 +767,7 @@ authorized_key "login" {
 			if err != nil {
 				t.Errorf("login with %s: %v: %s", id, err, out)
 			}
-			return string(out)
+			return out
 		}
 		if out := login("/root/tend-ak-id"); out != "via-tend\n" {
 			t.Fatalf("login: %q", out)

@@ -46,8 +46,8 @@ func crontabOf(h *host, user string) string {
 // noCrontab fails the test unless user has no crontab.
 func noCrontab(t *testing.T, h *host, user string) {
 	t.Helper()
-	out, err := h.root("crontab -l -u " + user).CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "no crontab for "+user) {
+	out, err := h.try("crontab -l -u " + user)
+	if err == nil || !strings.Contains(out, "no crontab for "+user) {
 		t.Fatalf("crontab of %s: %v: %s", user, err, out)
 	}
 }

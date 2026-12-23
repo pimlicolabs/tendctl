@@ -877,7 +877,7 @@ func fwOff(h *host) {
 	}
 	h.fixture(off, strings.Join(append(undo, "true"), " && "))
 	h.t.Cleanup(func() {
-		if out, err := h.root(off).CombinedOutput(); err != nil {
+		if out, err := h.try(off); err != nil {
 			h.t.Errorf("turn the firewall off: %v: %s", err, out)
 		}
 	})

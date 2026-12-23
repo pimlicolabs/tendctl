@@ -443,12 +443,11 @@ git_bare_repo "odd" {
 func pushAs(h *host, user, repo, msg string) (string, error) {
 	h.t.Helper()
 	h.as(user, "true") // installs su where missing
-	out, err := h.root("su -l -s /bin/sh " + user + " -c " + quote(`set -e
+	return h.try("su -l -s /bin/sh " + user + " -c " + quote(`set -e
 rm -rf w; git init -q w; cd w
 if git fetch -q `+repo+` main 2>/dev/null; then git reset -q FETCH_HEAD; fi
 git -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m `+msg+`
-git push -q `+repo+` HEAD:main 2>&1`)).CombinedOutput()
-	return string(out), err
+git push -q `+repo+` HEAD:main`))
 }
 
 // TestGitBareRepoShared: a shared repository (git init --shared=group,
@@ -731,7 +730,7 @@ git_bare_repo "app" {
 		if got := h.sh("stat -c '%U:%G %a' " + repo + "/objects/tend-secret " + repo + "/objects/stray"); got != "root:root 600\ntend-git:tend-git 444\n" {
 			t.Fatalf("owners: %q", got)
 		}
-		if out, err := h.root("su -l -s /bin/sh tend-git -c 'cat " + repo + "/objects/tend-secret'").CombinedOutput(); err == nil {
+		if out, err := h.try("su -l -s /bin/sh tend-git -c 'cat " + repo + "/objects/tend-secret'"); err == nil {
 			t.Fatalf("tend-git reads root's file: %s", out)
 		}
 		// Removed by hand, the repository converges.

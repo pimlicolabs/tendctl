@@ -67,8 +67,8 @@ func (h *host) supervisorShutdown() {
 func (h *host) supervisorctl(args string) string {
 	h.t.Helper()
 	conf, _ := supervisorFiles(h, "")
-	out, _ := h.root("supervisorctl -c " + conf + " " + args).CombinedOutput()
-	return string(out)
+	out, _ := h.try("supervisorctl -c " + conf + " " + args)
+	return out
 }
 
 // processOf reports whether a name in supervisorctl status is a process

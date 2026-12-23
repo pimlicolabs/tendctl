@@ -241,7 +241,7 @@ func newSSHHost(t *testing.T) *host {
 			t.Errorf("remove what the test applied: %v", err)
 		}
 		for _, cmd := range slices.Backward(h.undo) {
-			if out, err := h.root(cmd).CombinedOutput(); err != nil {
+			if out, err := h.try(cmd); err != nil {
 				t.Errorf("remove fixture: %s: %v: %s", cmd, err, out)
 			}
 		}
@@ -276,11 +276,24 @@ func (h *host) readOS() {
 // sh runs a shell command as root on the host and returns its output.
 func (h *host) sh(cmd string) string {
 	h.t.Helper()
-	out, err := h.root(cmd).CombinedOutput()
+	out, err := h.try(cmd)
 	if err != nil {
 		h.t.Fatalf("%s: %v: %s", cmd, err, out)
 	}
-	return string(out)
+	return out
+}
+
+// try runs a shell command as root on the host and returns its output,
+// standard output and standard error in one. The host joins them, so that
+// what sudo or ssh itself writes to standard error stays out of the output
+// and goes into the error: sudo-rs writes a line break there after it has
+// read the password.
+func (h *host) try(cmd string) (string, error) {
+	out, err := h.root("exec 2>&1; " + cmd).Output()
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok && len(ee.Stderr) > 0 {
+		err = fmt.Errorf("%w: %s", err, bytes.TrimSpace(ee.Stderr))
+	}
+	return string(out), err
 }
 
 // fixture runs a shell command that prepares the host, and on a shared host
@@ -362,7 +375,7 @@ func (h *host) reboot() {
 		}
 	}
 	if h.root("command -v cloud-init").Run() == nil {
-		out, err := h.root("cloud-init status --wait").CombinedOutput()
+		out, err := h.try("cloud-init status --wait")
 		if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee.ExitCode() == 2 {
 			// cloud-init 23.4 and later: done, with recoverable errors, such
 			// as deprecated keys.

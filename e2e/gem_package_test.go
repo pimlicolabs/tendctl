@@ -534,7 +534,7 @@ gem_package "tester" {
 				t.Fatalf("%s: %v; logs: %q", step.addr, err, logs)
 			}
 		}
-		if out, err := h.root(works).CombinedOutput(); err != nil || string(out) != "60" {
+		if out, err := h.try(works); err != nil || out != "60" {
 			t.Fatalf("every user's bcrypt after the failed reinstall: %s", out)
 		}
 		if got := h.as("tester", works); got != "60" {
@@ -661,7 +661,7 @@ gem_package "tzinfo" {
 		if got := h.sh("/usr/local/bin/gist --version"); got != "gist v5.1.0\n" || !gemHas(h, dir, "gist", "5.1.0") || h.root("test -L /usr/local/bin/gist").Run() == nil {
 			t.Fatalf("gist --version: %q, %s", got, h.sh("ls -l /usr/local/bin"))
 		}
-		if out, err := h.root(`ruby -e 'gem "tzinfo", "2.0.6"; require "tzinfo"; print TZInfo::VERSION'`).CombinedOutput(); err != nil || string(out) != "2.0.6" {
+		if out, err := h.try(`ruby -e 'gem "tzinfo", "2.0.6"; require "tzinfo"; print TZInfo::VERSION'`); err != nil || out != "2.0.6" {
 			t.Fatalf("tzinfo: %v: %s", err, out)
 		}
 		// A gem installed by hand needs rack; the undo also removes rack,

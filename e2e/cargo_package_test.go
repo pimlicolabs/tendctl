@@ -979,7 +979,7 @@ func TestCargoPackageSELinuxRebuilds(t *testing.T) {
 			if got := h.sh("stat -c %C " + path); !strings.Contains(got, ":bin_t:") {
 				t.Errorf("%s: label %q", what, got)
 			}
-			if out, err := h.root("systemd-run --wait --quiet -p Type=oneshot " + path).CombinedOutput(); err != nil {
+			if out, err := h.try("systemd-run --wait --quiet -p Type=oneshot " + path); err != nil {
 				t.Errorf("%s: a service running %s: %v: %s", what, path, err, out)
 			}
 		}

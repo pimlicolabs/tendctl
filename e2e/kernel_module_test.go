@@ -347,7 +347,7 @@ kernel_module "dummy" {
 		}
 		kmIs(h, options, block)
 		kmIs(h, kmLoadPath("dummy"), "")
-		if out, err := h.root("modprobe dummy").CombinedOutput(); err == nil {
+		if out, err := h.try("modprobe dummy"); err == nil {
 			t.Fatalf("modprobe dummy succeeded: %s", out)
 		}
 		if h.exists("/sys/module/dummy") {
