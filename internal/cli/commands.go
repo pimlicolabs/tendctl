@@ -117,6 +117,11 @@ func factsCmd() *cobra.Command {
 		Short: "Print the facts configs see as `host`",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if onFleet, err := f.checkFleet(cmd); err != nil {
+				return err
+			} else if onFleet {
+				return f.factsFleet(cmd.Context())
+			}
 			t, err := f.target()
 			if err != nil {
 				return err
@@ -132,6 +137,7 @@ func factsCmd() *cobra.Command {
 		},
 	}
 	f.addTarget(cmd)
+	f.addFleet(cmd)
 	return cmd
 }
 

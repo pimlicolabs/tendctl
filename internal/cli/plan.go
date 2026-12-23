@@ -46,6 +46,11 @@ func planCmd() *cobra.Command {
 		Short: "Show what apply would change, and what was changed by hand",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if onFleet, err := f.checkFleet(cmd); err != nil {
+				return err
+			} else if onFleet {
+				return f.planFleet(cmd.Context(), detailed)
+			}
 			t, g, err := prepare(cmd, &f)
 			if err != nil {
 				return err
@@ -75,6 +80,7 @@ func planCmd() *cobra.Command {
 	}
 	f.addConfig(cmd)
 	f.addTarget(cmd)
+	f.addFleet(cmd)
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the plan as JSON")
 	cmd.Flags().BoolVar(&detailed, "detailed-exitcode", false, "exit 2 when an apply has something to do")
 	return cmd
@@ -89,6 +95,11 @@ func applyCmd() *cobra.Command {
 		Short: "Plan, ask for approval, then change the host to match the config",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if onFleet, err := f.checkFleet(cmd); err != nil {
+				return err
+			} else if onFleet {
+				return f.applyFleet(cmd.Context(), yes)
+			}
 			t, g, err := prepare(cmd, &f)
 			if err != nil {
 				return err
@@ -113,16 +124,8 @@ func applyCmd() *cobra.Command {
 			}
 			// What only updates tend's records needs no approval.
 			if !yes && planFile == "" && !p.Empty() {
-				if !term.IsTerminal(int(os.Stdin.Fd())) {
-					return errors.New("not applying without approval: pass --yes, or run in a terminal")
-				}
-				fmt.Print("\nApply these changes? Only 'yes' is accepted: ")
-				answer, err := readLine(cmd.Context(), os.Stdin)
-				if err != nil {
+				if err := approve(cmd.Context(), os.Stdin, os.Stdout, term.IsTerminal(int(os.Stdin.Fd())), "Apply these changes?"); err != nil {
 					return err
-				}
-				if answer != "yes" {
-					return &exitError{code: 1, msg: "apply cancelled"}
 				}
 			}
 			fmt.Println()
@@ -136,9 +139,28 @@ func applyCmd() *cobra.Command {
 	}
 	f.addConfig(cmd)
 	f.addTarget(cmd)
+	f.addFleet(cmd)
+	cmd.Flags().BoolVar(&f.keepGoing, "keep-going", false, "with a fleet file: start the remaining hosts also after one has failed")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "apply without asking")
 	cmd.Flags().StringVar(&planFile, "plan", "", "apply exactly this plan, saved by plan --json, without asking; exit 4 if the host now plans differently")
 	return cmd
+}
+
+// approve asks question on out and fails unless the answer from in, which must
+// be a terminal, is yes.
+func approve(ctx context.Context, in io.Reader, out io.Writer, terminal bool, question string) error {
+	if !terminal {
+		return errors.New("not applying without approval: pass --yes, or run in a terminal")
+	}
+	fmt.Fprintf(out, "\n%s Only 'yes' is accepted: ", question)
+	answer, err := readLine(ctx, in)
+	if err != nil {
+		return err
+	}
+	if answer != "yes" {
+		return &exitError{code: 1, msg: "apply cancelled"}
+	}
+	return nil
 }
 
 // readLine reads a line from in, trimmed, or fails when ctx ends first.

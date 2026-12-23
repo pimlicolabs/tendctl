@@ -1,0 +1,306 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/hashicorp/hcl/v2"
+
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/fleet"
+	"github.com/pimlicolabs/tendctl/pkg/target"
+)
+
+// plan creates the files it is given.
+func plan(paths ...string) *engine.Plan {
+	p := &engine.Plan{}
+	for _, path := range paths {
+		p.Changes = append(p.Changes, engine.Change{Address: "file.x", ID: path, Action: engine.Create})
+	}
+	return p
+}
+
+// result is that of a planned host. Its plan is nil when it failed before it
+// had one.
+func result(name string, p *engine.Plan, err error) *fleet.Result {
+	return &fleet.Result{Host: &fleet.Host{Name: name}, Plan: p, Err: err}
+}
+
+func applied(name string) *fleet.Result {
+	res := result(name, plan("/x"), nil)
+	res.Applied = true
+	return res
+}
+
+var (
+	errUnreachable = fmt.Errorf("connect to db-2: %w: ssh db-2: exit status 255: No route to host", target.ErrUnreachable)
+	errCancelled   = fmt.Errorf("%w: stopped in the middle of exec.wait", cancelled{syscall.SIGINT})
+	errChanged     = fmt.Errorf("%w:\n  file.x differs", engine.ErrPlanChanged)
+	errWaiting     = fmt.Errorf("%w: %w", fleet.ErrNotStarted, cancelled{syscall.SIGINT})
+)
+
+func TestRenderPlans(t *testing.T) {
+	warning := &hcl.Diagnostic{Severity: hcl.DiagWarning, Summary: "careful"}
+	misconfigured := result("stage-1", nil, fleet.ErrConfig)
+	src := []byte("file \"x\" {\n  paht = \"/x\"\n}\n")
+	misconfigured.Files = map[string]*hcl.File{"base/main.hcl": {Bytes: src}}
+	misconfigured.Diags = hcl.Diagnostics{warning, {
+		Severity: hcl.DiagError, Summary: "Unsupported argument", Detail: "Did you mean \"path\"?",
+		Subject: &hcl.Range{Filename: "base/main.hcl", Start: hcl.Pos{Line: 2, Column: 3, Byte: 13}, End: hcl.Pos{Line: 2, Column: 7, Byte: 17}},
+	}}
+	undecided := plan("/x")
+	undecided.Problems = []engine.Problem{{Address: "file.old", Message: "tend adopted it"}}
+	warned := result("web-3", plan("/x"), nil)
+	warned.Diags = hcl.Diagnostics{warning}
+
+	var out strings.Builder
+	renderPlans(&out, []*fleet.Result{
+		result("web-1", plan("/x"), nil),
+		result("db-1", plan(), nil),
+		result("web-2", plan("/x"), nil),
+		warned,
+		result("db-2", nil, errUnreachable),
+		misconfigured,
+		result("mon-1", undecided, undecided.Err()),
+		result("rec-1", &engine.Plan{Unrecorded: []string{"file.x"}}, nil),
+	}, 100)
+	want := `web-1, web-2:
+  Changes:
+    + file.x (/x)
+
+  Plan: 1 to create.
+
+db-1:
+  No changes: the host matches the config.
+
+web-3:
+  Warning: careful
+
+  Changes:
+    + file.x (/x)
+
+  Plan: 1 to create.
+
+db-2:
+  Error: connect to db-2: host unreachable: ssh db-2: exit status 255: No route to host
+
+stage-1:
+  Warning: careful
+
+  Error: Unsupported argument
+
+    on base/main.hcl line 2:
+     2:   paht = "/x"
+
+  Did you mean "path"?
+
+mon-1:
+  Changes:
+    + file.x (/x)
+
+  Plan: 1 to create.
+
+  Error: ` + strings.ReplaceAll(undecided.Err().Error(), "\n\n", "\n\n  ") + `
+
+rec-1:
+  No changes: the host matches the config.
+  An apply records what the config now says about file.x.
+
+Fleet: 3 hosts to change, 2 match their config, 3 failed.
+`
+	if out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}
+
+// The last lines of a plan and of an apply, and the question between them, for
+// one host and for several.
+func TestFleetSummaries(t *testing.T) {
+	change, match, bad := result("a", plan("/x"), nil), result("b", plan(), nil), result("c", nil, errUnreachable)
+	for want, results := range map[string][]*fleet.Result{
+		"Fleet: 1 host to change.":                                 {change},
+		"Fleet: 2 hosts to change, 1 matches its config.":          {change, match, change},
+		"Fleet: 1 host matches its config.":                        {match},
+		"Fleet: 3 hosts match their config.":                       {match, match, match},
+		"Fleet: 1 host matches its config, 1 failed.":              {match, bad},
+		"Fleet: 2 hosts failed.":                                   {bad, bad},
+		"Fleet: 1 host to change, 2 match their config, 1 failed.": {bad, match, change, match},
+	} {
+		var out strings.Builder
+		renderPlans(&out, results, 100)
+		if _, last, _ := strings.Cut(out.String(), "Fleet:"); "Fleet:"+last != want+"\n" {
+			t.Errorf("got %q, want %q", "Fleet:"+last, want)
+		}
+	}
+
+	records := result("d", &engine.Plan{Unrecorded: []string{"file.x"}}, nil)
+	undecided := result("e", plan("/x"), errors.New("undecided"))
+	for _, c := range []struct {
+		results []*fleet.Result
+		apply   string
+		changes int
+	}{
+		{[]*fleet.Result{match, bad, undecided}, "", 0},
+		{[]*fleet.Result{records, match}, "d", 0},
+		{[]*fleet.Result{records, change, bad, undecided}, "d, a", 1},
+		{[]*fleet.Result{change, change}, "a, a", 2},
+	} {
+		if todo := toApply(c.results); names(todo) != c.apply || changing(todo) != c.changes {
+			t.Errorf("applies %q with %d changes, want %q with %d", names(todo), changing(todo), c.apply, c.changes)
+		}
+	}
+	if got := question(1) + question(2); got != "Apply these changes on 1 host?Apply these changes on 2 hosts?" {
+		t.Error(got)
+	}
+}
+
+func TestRenderApplied(t *testing.T) {
+	for _, c := range []struct {
+		results []*fleet.Result
+		want    string
+	}{
+		{[]*fleet.Result{applied("a")}, "\nFleet: 1 host applied.\n"},
+		{[]*fleet.Result{applied("a"), result("b", plan(), nil), applied("c")}, "\nFleet: 2 hosts applied.\n"},
+		{[]*fleet.Result{applied("a"), result("b", nil, fleet.ErrConfig), result("c", plan("/x"), errChanged), applied("d"), result("e", plan("/x"), fleet.ErrNotStarted)}, `
+Applied: a, d
+Failed:
+  b: the config has errors
+  c: the host changed since the plan was made; run plan again:
+      file.x differs
+Not started: e
+
+Fleet: 2 hosts applied, 2 failed, 1 not started.
+`},
+		{[]*fleet.Result{result("a", plan("/x"), errCancelled), result("b", plan("/x"), errWaiting), result("c", plan("/x"), errWaiting)}, `
+Failed:
+  a: cancelled: stopped in the middle of exec.wait
+Not started: b, c
+
+Fleet: 1 host failed, 2 not started.
+`},
+		{[]*fleet.Result{result("a", plan("/x"), errWaiting)}, "\nNot started: a\n\nFleet: 1 host not started.\n"},
+	} {
+		var out strings.Builder
+		renderApplied(&out, c.results)
+		if out.String() != c.want {
+			t.Errorf("got\n%s\nwant\n%s", out.String(), c.want)
+		}
+	}
+}
+
+func TestExitCode(t *testing.T) {
+	change, match := result("a", plan("/x"), nil), result("b", plan(), nil)
+	records := result("c", &engine.Plan{Unrecorded: []string{"file.x"}}, nil)
+	unreachable, moved := result("d", nil, errUnreachable), result("e", plan("/x"), errChanged)
+	other, waiting := result("f", nil, fleet.ErrConfig), result("g", plan("/x"), fleet.ErrNotStarted)
+	for _, c := range []struct {
+		name           string
+		results        []*fleet.Result
+		code, detailed int
+	}{
+		{"match", []*fleet.Result{match, match}, 0, 0},
+		{"to change", []*fleet.Result{match, change}, 0, 2},
+		{"records", []*fleet.Result{records}, 0, 2},
+		{"unreachable", []*fleet.Result{change, unreachable, unreachable}, 3, 3},
+		{"changed", []*fleet.Result{applied("a"), moved, waiting}, 4, 4},
+		{"failed", []*fleet.Result{other}, 1, 1},
+		{"unreachable and changed", []*fleet.Result{unreachable, moved}, 1, 1},
+		{"unreachable and failed", []*fleet.Result{unreachable, other}, 1, 1},
+		{"cancelled", []*fleet.Result{unreachable, result("a", plan("/x"), errCancelled)}, 130, 130},
+		{"cancelled before it started", []*fleet.Result{applied("a"), result("b", plan("/x"), errWaiting)}, 130, 130},
+		{"terminated", []*fleet.Result{result("a", nil, cancelled{syscall.SIGTERM})}, 143, 143},
+	} {
+		if code, detailed := exitCode(c.results, false), exitCode(c.results, true); code != c.code || detailed != c.detailed {
+			t.Errorf("%s: %d, detailed %d, want %d and %d", c.name, code, detailed, c.code, c.detailed)
+		}
+	}
+}
+
+func TestApprove(t *testing.T) {
+	never, _ := io.Pipe()
+	defer never.Close()
+	ended, cancel := context.WithCancelCause(t.Context())
+	cancel(cancelled{syscall.SIGINT})
+	const asked = "\nApply these changes on 2 hosts? Only 'yes' is accepted: "
+	for _, c := range []struct {
+		name     string
+		ctx      context.Context
+		in       io.Reader
+		terminal bool
+		out, err string
+	}{
+		{"yes", t.Context(), strings.NewReader("yes\n"), true, asked, "<nil>"},
+		{"another answer", t.Context(), strings.NewReader("y\n"), true, asked, "apply cancelled"},
+		{"end of input", t.Context(), strings.NewReader(""), true, asked, "apply cancelled"},
+		{"cancel", ended, never, true, asked, "cancelled: nothing was changed"},
+		{"no terminal", t.Context(), strings.NewReader("yes\n"), false, "", "not applying without approval: pass --yes, or run in a terminal"},
+	} {
+		var out strings.Builder
+		if err := approve(c.ctx, c.in, &out, c.terminal, question(2)); fmt.Sprint(err) != c.err || out.String() != c.out {
+			t.Errorf("%s: %q, err = %v", c.name, out.String(), err)
+		}
+	}
+}
+
+// Every line about a host has its name in front, also those of a log message.
+func TestFleetEvents(t *testing.T) {
+	a, b := applied("web-1"), applied("db")
+	prefix := prefixes([]*fleet.Result{a, b})
+	var out strings.Builder
+	for _, ev := range []engine.Event{{Kind: "start", Address: "exec.x", Action: engine.Create}, {Kind: "log", Address: "exec.x", Message: "one\ntwo"}} {
+		var text strings.Builder
+		renderEvent(&text, ev)
+		renderLines(&out, prefix[b.Host], text.String())
+	}
+	renderLines(&out, prefix[a.Host], "Apply complete.\n")
+	if want := "db     exec.x: create...\ndb     exec.x: one\ndb     two\nweb-1  Apply complete.\n"; out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}
+
+func TestCheckFleet(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "none.hcl"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	none := filepath.Join(dir, "none.hcl")
+	missing := filepath.Join(dir, "missing.hcl")
+	const perHost = " cannot be used with -f: the fleet file says how each host is reached and what it gets"
+	for args, want := range map[string]string{
+		"plan -f F -c .":           "--config" + perHost,
+		"plan -f F --var a=b":      "--var" + perHost,
+		"apply -f F --host h":      "--host" + perHost,
+		"facts -f F --container c": "--container" + perHost,
+		"plan -f F --state-dir /x": "--state-dir" + perHost,
+		"plan -f F --json":         "--json cannot be used with -f",
+		"apply -f F --plan p.json": "--plan cannot be used with -f",
+		"plan --on a":              "--on needs a fleet file, given with -f",
+		"facts --parallel 2":       "--parallel needs a fleet file, given with -f",
+		"apply --keep-going":       "--keep-going needs a fleet file, given with -f",
+		"plan -f F --parallel 0":   "--parallel must be at least 1",
+		"plan -f F --on=":          "--on names no host",
+		"facts --fleet=":           "-f names no fleet file",
+		"plan -f M":                "the fleet file has errors",
+		"plan -f F":                none + " has no hosts",
+		"apply -f F --on a,b --parallel 1 --keep-going --ssh-option=-v --agent-binary linux/arm64=x -y": none + " has no hosts",
+	} {
+		cmd := Root("")
+		argv := strings.Fields(args)
+		for i, a := range argv {
+			if path := map[string]string{"F": none, "M": missing}[a]; path != "" {
+				argv[i] = path
+			}
+		}
+		cmd.SetArgs(argv)
+		if err := cmd.ExecuteContext(t.Context()); err == nil || err.Error() != want {
+			t.Errorf("%s: %v, want %s", args, err, want)
+		}
+	}
+}
