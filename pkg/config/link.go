@@ -5,97 +5,203 @@ import (
 	"slices"
 
 	"github.com/hashicorp/hcl/v2"
-	"github.com/hashicorp/hcl/v2/hclsyntax"
-	"github.com/zclconf/go-cty/cty"
-	"github.com/zclconf/go-cty/cty/convert"
+
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
 // use is a reference in an expression to a node.
 type use struct {
 	in hcl.Expression
 	to node
-	// key says which instance of a for_each block it reads, or is nil.
+	// call is the one whose output or whole module is read, or nil.
+	call *moduleCall
+	// key says which instance of a for_each block, or which copy of a call, is
+	// read. Nil is every one.
 	key hcl.Expression
 }
 
 // link finds what every node refers to, and the order that gives.
 func (l *loader) link() {
-	for _, n := range l.root.nodes {
-		switch n := n.(type) {
-		case *local:
-			l.uses(l.root, n, n.expr)
-		case *block:
-			for _, expr := range n.expressions() {
-				l.uses(l.root, n, expr)
-			}
-			l.linkLists(l.root, n)
+	for _, s := range l.scopes {
+		for _, n := range s.nodes {
+			l.linkNode(s, n)
 		}
 	}
-	l.sort()
+	if !l.diags.HasErrors() {
+		l.sort()
+	}
 }
 
-// uses adds what expr, an expression of n, refers to. What it leaves out, such
-// as an undeclared variable, evaluation reports.
+func (l *loader) linkNode(s *scope, n node) {
+	if s.call != nil {
+		// The call makes the frames that everything in its module is in.
+		need(n.declaration(), s.call)
+	}
+	switch n := n.(type) {
+	case *variable:
+		if a := n.input(); a != nil {
+			n.source = s.call.source
+			l.uses(s.call.scope, n, a.Expr)
+		}
+	case *local:
+		l.uses(s, n, n.expr)
+	case *output:
+		l.uses(s, n, n.value)
+		if n.dependsOn != nil {
+			var diags hcl.Diagnostics
+			n.lists.dependsOn, diags = s.targets(n.dependsOn.Expr)
+			l.fail(diags...)
+		}
+	case *moduleCall:
+		for _, name := range []string{"when", "for_each"} {
+			if a, ok := n.meta[name]; ok {
+				l.uses(s, n, a.Expr)
+			}
+		}
+		var diags hcl.Diagnostics
+		n.lists, diags = s.lists(n.path(), n.meta)
+		l.fail(diags...)
+	case *block:
+		for _, expr := range n.expressions() {
+			l.uses(s, n, expr)
+		}
+		n.lists, n.listErrs = s.lists(n.path(), n.meta.Attributes)
+		if a, ok := n.meta.Attributes["triggered_by"]; ok && !n.typ.Triggerable() {
+			n.listErrs = append(n.listErrs, errDiag(fmt.Sprintf("%s resources have no trigger action, so triggered_by does nothing", n.typ.Name), a.Expr.Range().Ptr()))
+		}
+	}
+}
+
+func need(d *decl, n node) {
+	if !slices.Contains(d.needs, n) {
+		d.needs = append(d.needs, n)
+	}
+}
+
+// uses adds what expr, an expression of n that sees the names in s, refers to.
+// What it leaves out, such as an undeclared variable, evaluation reports.
 func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 	d := n.declaration()
-	add := func(to node, key hcl.Expression) {
-		d.uses = append(d.uses, use{in: expr, to: to, key: key})
-		if !slices.Contains(d.needs, to) {
-			d.needs = append(d.needs, to)
-		}
+	add := func(u use) {
+		u.in = expr
+		d.uses = append(d.uses, u)
+		need(d, u.to)
 	}
 	_, isLocal := n.(*local)
 	for _, ref := range references(expr) {
 		root, name := ref.RootName(), ""
-		if len(ref.Traversal) > 1 {
-			name = stepName(ref.Traversal[1])
+		if len(ref.steps) > 0 {
+			name = ref.steps[0].name
 		}
 		rng := ref.SourceRange()
 		switch {
 		case root == "var" && name == "":
 			for _, other := range s.nodes {
 				if v, ok := other.(*variable); ok {
-					add(v, nil)
+					add(use{to: v})
 				}
 			}
 		case root == "var":
 			if v := s.vars[name]; v != nil {
-				add(v, nil)
+				add(use{to: v})
 			}
 		case root == "local" && name == "":
 			for _, other := range s.nodes {
 				if o, ok := other.(*local); ok && other != n {
-					add(o, nil)
+					add(use{to: o})
 				}
 			}
 		case root == "local":
 			if o := s.locals[name]; o != nil {
-				add(o, nil)
+				add(use{to: o})
 			} else if isLocal {
 				l.fail(errDiag(fmt.Sprintf("reference to undeclared local %q", name), &rng))
+			}
+		case root == graph.ModuleType && isLocal:
+			l.fail(errDiag("locals cannot refer to the outputs of modules", &ref.rng))
+		case root == graph.ModuleType:
+			uses, diag := s.moduleUses(ref)
+			if diag != nil {
+				l.fail(diag)
+			}
+			for _, u := range uses {
+				add(u)
 			}
 		case s.module.types[root] == nil:
 			// host, each, or an error that evaluation reports.
 		case isLocal:
 			l.fail(errDiag("locals cannot refer to resources", &rng))
+		case len(ref.steps) == 0 || ref.steps[0].index != nil || ref.steps[0].splat:
+			// It names no resource: evaluation reports it.
 		default:
-			if len(ref.Traversal) < 2 {
-				continue
-			}
-			if _, ok := ref.Traversal[1].(hcl.TraverseAttr); !ok {
-				continue
-			}
 			b := s.blocks[root+"."+name]
 			switch {
 			case b == nil:
 				l.fail(errDiag(fmt.Sprintf("reference to undeclared resource %s.%s", root, name), &rng))
 			case node(b) == n:
-				l.fail(errDiag(fmt.Sprintf("%s refers to itself", d.name), &rng))
+				l.fail(errDiag(fmt.Sprintf("%s refers to itself", d.path()), &rng))
+			case len(ref.steps) > 1:
+				add(use{to: b, key: ref.steps[1].index})
 			default:
-				add(b, ref.key)
+				add(use{to: b})
 			}
 		}
 	}
+}
+
+// moduleUses returns what a reference to module reads: one output, found also
+// where a copy is named before it, or all of them.
+func (s *scope) moduleUses(ref *reference) ([]use, *hcl.Diagnostic) {
+	fail := func(format string, args ...any) ([]use, *hcl.Diagnostic) {
+		return nil, errDiag(fmt.Sprintf(format, args...), &ref.rng)
+	}
+	if len(ref.steps) == 0 || ref.steps[0].index != nil || ref.steps[0].splat {
+		return fail("module is not a value: name a call and an output of it, such as module.caddy.service")
+	}
+	c := s.calls[ref.steps[0].name]
+	if c == nil {
+		return fail("reference to undeclared module %q", ref.steps[0].name)
+	}
+	all := use{to: c, call: c}
+	steps := ref.steps[1:]
+	if c.forEach() != nil && len(steps) > 0 {
+		switch {
+		case steps[0].splat:
+			if _, ok := ref.splat.Source.(allCopies); !ok {
+				ref.splat.Source = allCopies{ref.splat.Source}
+			}
+		case steps[0].index != nil:
+			all.key = steps[0].index
+		default:
+			return fail(`%s has for_each: name a copy before the output, as in %s["key"].%s`, c.path(), c.name, steps[0].name)
+		}
+		steps = steps[1:]
+	} else if len(steps) > 0 && steps[0].splat {
+		steps = steps[1:]
+	}
+	uses := []use{all}
+	if len(steps) > 0 && steps[0].name != "" {
+		o := c.body.outputs[steps[0].name]
+		if o == nil {
+			return nil, errDiag(c.noOutput(steps[0].name), &ref.rng)
+		}
+		return append(uses, use{to: o, call: c, key: all.key}), nil
+	}
+	for _, n := range c.body.nodes {
+		if o, ok := n.(*output); ok {
+			uses = append(uses, use{to: o, call: c, key: all.key})
+		}
+	}
+	return uses, nil
+}
+
+// noOutput is the error of a reference to an output that c does not have.
+func (c *moduleCall) noOutput(name string) string {
+	msg := fmt.Sprintf("%s has no output %q: %s", c.path(), name, listed("its outputs are", "it has none", c.body.outputs))
+	if name == "var" || name == "local" || name == graph.ModuleType || c.body.module.types[name] != nil {
+		msg += ". A caller sees only the outputs of a module, not what is in it"
+	}
+	return msg
 }
 
 // sort fills l.order. Nodes that need each other are an error.
@@ -124,9 +230,11 @@ func (l *loader) sort() {
 		l.order = append(l.order, n)
 		return true
 	}
-	for _, n := range l.root.nodes {
-		if !visit(n) {
-			return
+	for _, s := range l.scopes {
+		for _, n := range s.nodes {
+			if !visit(n) {
+				return
+			}
 		}
 	}
 }
@@ -138,87 +246,7 @@ func cycle(path []node) *hcl.Diagnostic {
 		if _, ok := n.(*local); !ok {
 			what = "reference cycle"
 		}
-		names = append(names, n.declaration().name)
+		names = append(names, n.declaration().path())
 	}
 	return errDiag(fmt.Sprintf("%s: %v", what, names), path[0].declaration().rng.Ptr())
-}
-
-// reference is a variable that an expression reads, as hcl.Expression's
-// Variables gives it, and what follows.
-type reference struct {
-	hcl.Traversal
-	// key is the index after a name of two steps, as in file.site[each.key].
-	key hcl.Expression
-}
-
-// references returns the variables that expr reads, in the order written.
-func references(expr hcl.Expression) []*reference {
-	w := &referenceWalker{at: map[hclsyntax.Node]*reference{}}
-	if n, ok := expr.(hclsyntax.Node); ok {
-		hclsyntax.Walk(n, w) // it returns what w does: nothing
-	}
-	return w.found
-}
-
-// referenceWalker finds references from the inside out: what follows a
-// variable is around it in the syntax tree.
-type referenceWalker struct {
-	found []*reference
-	// at is the reference that an expression is, as far as it is a variable
-	// and what follows.
-	at map[hclsyntax.Node]*reference
-	// names are the variables of the for expressions the walk is in.
-	names []map[string]struct{}
-}
-
-func (w *referenceWalker) Enter(n hclsyntax.Node) hcl.Diagnostics {
-	if s, ok := n.(hclsyntax.ChildScope); ok {
-		w.names = append(w.names, s.LocalNames)
-	}
-	return nil
-}
-
-func (w *referenceWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
-	switch n := n.(type) {
-	case hclsyntax.ChildScope:
-		w.names = w.names[:len(w.names)-1]
-	case *hclsyntax.ScopeTraversalExpr:
-		for _, names := range w.names {
-			if _, ok := names[n.Traversal.RootName()]; ok {
-				return nil
-			}
-		}
-		ref := &reference{Traversal: n.Traversal}
-		if len(n.Traversal) > 2 {
-			if i, ok := n.Traversal[2].(hcl.TraverseIndex); ok {
-				ref.key = hcl.StaticExpr(i.Key, i.SrcRange)
-			}
-		}
-		w.found = append(w.found, ref)
-		w.at[n] = ref
-	case *hclsyntax.ParenthesesExpr:
-		if ref := w.at[n.Expression]; ref != nil {
-			w.at[n] = ref
-		}
-	case *hclsyntax.IndexExpr:
-		if ref := w.at[n.Collection]; ref != nil && len(ref.Traversal) == 2 && ref.key == nil {
-			ref.key = n.Key
-			w.at[n] = ref
-		}
-	}
-	return nil
-}
-
-// stepName is the attribute that a step reads, written .name or ["name"], or
-// "".
-func stepName(step hcl.Traverser) string {
-	switch s := step.(type) {
-	case hcl.TraverseAttr:
-		return s.Name
-	case hcl.TraverseIndex:
-		if key, err := convert.Convert(s.Key, cty.String); err == nil && !key.IsNull() {
-			return key.AsString()
-		}
-	}
-	return ""
 }

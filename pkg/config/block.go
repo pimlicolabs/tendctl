@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
-	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/zclconf/go-cty/cty"
@@ -68,38 +67,56 @@ func (b *block) expressions() []hcl.Expression {
 	return out
 }
 
-// instances are what a block makes in a frame.
+// instances are the resources that a block makes in a frame. With an unknown
+// for_each there are none.
 type instances struct {
-	// forEach is set for a block with for_each, and unknown when its value is
-	// unknown because the config is only checked: resources is empty then.
-	forEach, unknown bool
-	resources        []*graph.Resource
-	// disabled holds the instances whose `when` is false.
-	disabled map[graph.Step]bool
+	copies[*instance]
 	// value is what expressions see: the instance's attributes, or for a
 	// for_each block an object of instances by key.
 	value cty.Value
 }
 
+// instance is a resource, and what it comes after because it uses a value.
+type instance struct {
+	graph.Resource
+	from []origin
+}
+
+func (b *block) forEach() *hcl.Attribute { return b.meta.Attributes["for_each"] }
+
 // enabled reports whether expressions can refer to the block.
-func (is *instances) enabled() bool { return is.forEach || len(is.resources) > 0 }
+func (is *instances) enabled() bool { return is.forEach || len(is.all) > 0 }
+
+// withDisabled is the value of a for_each block with an unknown for each
+// instance whose when is false.
+func (is *instances) withDisabled() cty.Value {
+	objs := map[string]cty.Value{}
+	for key := range is.byKey {
+		if is.disabled(key) {
+			objs[key] = cty.DynamicVal
+		} else {
+			objs[key] = is.value.GetAttr(key)
+		}
+	}
+	return cty.ObjectVal(objs)
+}
 
 // eval evaluates the block into its instances.
 func (b *block) eval(l *loader, f *frame) hcl.Diagnostics {
-	forEach := b.meta.Attributes["for_each"]
-	is := &instances{forEach: forEach != nil, disabled: map[graph.Step]bool{}}
+	is := &instances{copies: newCopies[*instance](b.forEach())}
 	f.blocks[b] = is
-	items, unknown, diags := l.items(b.step(), forEach, f.context(l, &b.decl))
+	items, unknown, diags := l.items(f, &b.decl, b.step(), b.forEach())
 	objs := map[string]cty.Value{}
 	for _, it := range items {
-		res, val, d := b.evalInstance(l, f, it)
+		r, val, d := b.evalInstance(l, f, it)
 		diags = append(diags, d...)
 		switch {
-		case res == nil:
-			is.disabled[it.step] = !d.HasErrors()
-		case unknown:
-		default:
-			is.resources = append(is.resources, res)
+		case d.HasErrors():
+		case r == nil:
+			is.disable(it.step.Key)
+		case !unknown:
+			is.add(it.step.Key, r)
+			f.use()
 			objs[it.step.Key], is.value = val, val
 		}
 	}
@@ -141,21 +158,24 @@ func (b *block) evalLifecycle() hcl.Diagnostics {
 	return diags
 }
 
-// evalInstance evaluates one instance of the block. It returns a nil resource
-// when the instance's `when` is false.
-func (b *block) evalInstance(l *loader, f *frame, it item) (*graph.Resource, cty.Value, hcl.Diagnostics) {
+// evalInstance evaluates one instance of the block. It returns nil when the
+// instance's `when` is false.
+func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value, hcl.Diagnostics) {
 	none := cty.NilVal
-	on, diags := evalWhen(b.meta.Attributes["when"], it.ctx)
+	on, _, diags := l.when(f, &b.decl, b.meta.Attributes["when"], it.each)
 	if !on || diags.HasErrors() {
 		return nil, none, diags
 	}
-	after, disabled := f.trace(b.uses)
-	if len(disabled) > 0 {
-		return nil, none, append(diags, errDiag(fmt.Sprintf("%s refers to %s, which is disabled", b.name, strings.Join(disabled, ", ")), &b.rng))
+	used := f.trace(l, &b.decl, nil, it.each)
+	if len(used.disabled) > 0 {
+		return nil, none, append(diags, f.refersTo(&b.decl, used.disabled, b.rng))
 	}
 	diags = append(diags, b.listErrs...)
 
-	res := &graph.Resource{Type: b.typ.Name, Name: it.step.Instance(), Lifecycle: b.lifecycle, DependsOn: after}
+	res := &instance{
+		Resource: graph.Resource{Module: f.module, Type: b.typ.Name, Name: it.step.Instance(), Lifecycle: b.lifecycle},
+		from:     used.from,
+	}
 	fields := resource.Fields(b.typ.SpecType)
 	schema := &hcl.BodySchema{}
 	for _, f := range fields {
@@ -169,22 +189,22 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*graph.Resource, cty
 	spec := reflect.New(b.typ.SpecType)
 	attrs := map[string]cty.Value{}
 	known := true
-	for _, f := range fields {
-		a, ok := content.Attributes[f.Name]
+	for _, field := range fields {
+		a, ok := content.Attributes[field.Name]
 		if !ok {
-			attrs[f.Name] = cty.NullVal(f.Type)
+			attrs[field.Name] = cty.NullVal(field.Type)
 			continue
 		}
-		v, d := a.Expr.Value(it.ctx)
+		v, d := l.read(f, &b.decl, a.Expr, it.each)
 		diags = append(diags, d...)
 		if d.HasErrors() {
 			return nil, none, diags
 		}
-		v, err := convert.Convert(v, f.Type)
+		v, err := convert.Convert(v, field.Type)
 		if err != nil {
-			return nil, none, append(diags, errDiag(fmt.Sprintf("%s: %s", f.Name, err), a.Expr.Range().Ptr()))
+			return nil, none, append(diags, errDiag(fmt.Sprintf("%s: %s", field.Name, err), a.Expr.Range().Ptr()))
 		}
-		attrs[f.Name] = v
+		attrs[field.Name] = v
 		if !v.IsWhollyKnown() {
 			known = false
 			continue
@@ -192,8 +212,8 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*graph.Resource, cty
 		if v.IsNull() {
 			continue
 		}
-		if err := gocty.FromCtyValue(v, spec.Elem().Field(f.Index).Addr().Interface()); err != nil {
-			return nil, none, append(diags, errDiag(fmt.Sprintf("%s: %s", f.Name, err), a.Expr.Range().Ptr()))
+		if err := gocty.FromCtyValue(v, spec.Elem().Field(field.Index).Addr().Interface()); err != nil {
+			return nil, none, append(diags, errDiag(fmt.Sprintf("%s: %s", field.Name, err), a.Expr.Range().Ptr()))
 		}
 	}
 
@@ -213,7 +233,7 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*graph.Resource, cty
 	// Decoding normalizes the spec: defaults and checks.
 	norm, err := b.typ.Decode(raw)
 	if err != nil {
-		return nil, none, append(diags, errDiag(fmt.Sprintf("%s: %s", b.name, err), &b.rng))
+		return nil, none, append(diags, errDiag(fmt.Sprintf("%s: %s", join(f.module, b.name), err), &b.rng))
 	}
 	if raw, err = json.Marshal(norm); err != nil {
 		return nil, none, append(diags, errDiag(err.Error(), &b.rng))

@@ -10,83 +10,182 @@ import (
 // graph makes the graph of what was evaluated.
 //
 // depends_on, triggered_by and triggers are not evaluation dependencies, so
-// they are resolved here, once every block is evaluated. A for_each block
-// stays its own address, which stands for its instances (graph.Names): listing
-// them in every resource that depends on it would make the graph and the state
-// grow with their product. A disabled block or instance adds nothing: ordering
+// they are resolved here, once everything is evaluated. A for_each block or a
+// module stays its own address, which stands for what is in it (graph.Names):
+// listing that in every resource that depends on it would make the graph and
+// the state grow with their product. What is disabled adds nothing: ordering
 // after it, or being triggered by it, is a no-op, which lets a resource depend
 // on an optional one, such as the package of each distribution family. These
 // lists carry no values, unlike references from attributes, which stay errors.
 func (l *loader) graph() *graph.Graph {
-	f := l.root.frame
-	// The graph has one direction: what a block triggers is triggered by it.
-	for _, b := range l.root.resources {
-		if len(f.blocks[b].resources) == 0 {
-			continue
-		}
-		for _, t := range b.lists.triggers {
-			for _, r := range l.resolve(f, b, t).resources {
-				r.TriggeredBy = append(r.TriggeredBy, b.name)
-			}
-		}
-	}
 	g := &graph.Graph{}
-	for _, b := range l.root.resources {
-		is := f.blocks[b]
-		if len(is.resources) == 0 {
-			continue
-		}
-		dependsOn, triggeredBy := l.names(f, b, b.lists.dependsOn), l.names(f, b, b.lists.triggeredBy)
-		for _, r := range is.resources {
-			// What it refers to can be a for_each block without instances.
-			r.DependsOn = slices.DeleteFunc(r.DependsOn, func(name string) bool { return len(f.blocks[l.root.blocks[name]].resources) == 0 })
-			r.DependsOn = unique(slices.Concat(r.DependsOn, dependsOn))
-			r.TriggeredBy = unique(slices.Concat(r.TriggeredBy, triggeredBy))
-			g.Resources = append(g.Resources, *r)
-			if p := l.providerOf[r.Type]; p != "" && !slices.Contains(g.Providers, p) {
-				g.Providers = append(g.Providers, p)
-			}
-		}
-	}
+	// The graph has one direction: what something triggers is triggered by it.
+	l.addTriggers(l.root.frames[0], l.root)
+	l.addResources(g, l.root.frames[0], l.root)
 	g.Imports = l.imports()
 	g.Removed = l.removed()
 	return g
 }
 
-// found is what a target stands for: its address in the lists of the graph, or
-// "" when it is disabled, and the resources there.
-type found struct {
-	name      string
-	resources []*graph.Resource
+func (l *loader) addTriggers(f *frame, s *scope) {
+	trigger := func(d *decl, targets []target) {
+		for _, t := range targets {
+			for _, r := range l.resolve(f, d, t).resources {
+				r.TriggeredBy = append(r.TriggeredBy, join(f.module, d.name))
+			}
+		}
+	}
+	for _, n := range s.declared {
+		switch n := n.(type) {
+		case *block:
+			if len(f.blocks[n].all) > 0 {
+				trigger(&n.decl, n.lists.triggers)
+			}
+		case *moduleCall:
+			all := f.calls[n].all
+			if slices.ContainsFunc(all, (*frame).inGraph) {
+				trigger(&n.decl, n.lists.triggers)
+			}
+			for _, in := range all {
+				l.addTriggers(in, n.body)
+			}
+		}
+	}
 }
 
-// resolve finds what t, in a list of b, stands for.
-func (l *loader) resolve(f *frame, b *block, t target) found {
-	is, name := f.blocks[t.block], t.step.String()
-	if !t.step.Keyed {
-		if len(is.resources) == 0 {
+// addResources adds what is in f to g, with the lists of each resource.
+func (l *loader) addResources(g *graph.Graph, f *frame, s *scope) {
+	for _, n := range s.declared {
+		switch n := n.(type) {
+		case *block:
+			all := f.blocks[n].all
+			if len(all) == 0 {
+				continue
+			}
+			dependsOn := slices.Concat(l.dependencies(f, &n.decl, n.lists.dependsOn), l.inherited(f, s))
+			var triggeredBy []string
+			for _, t := range n.lists.triggeredBy {
+				triggeredBy = append(triggeredBy, l.resolve(f, &n.decl, t).names...)
+			}
+			for _, r := range all {
+				r.DependsOn = unique(slices.Concat(l.origins(r.from), dependsOn))
+				r.TriggeredBy = unique(slices.Concat(r.TriggeredBy, triggeredBy))
+				g.Resources = append(g.Resources, r.Resource)
+				if p := l.providerOf[r.Type]; p != "" && !slices.Contains(g.Providers, p) {
+					g.Providers = append(g.Providers, p)
+				}
+			}
+		case *moduleCall:
+			for _, in := range f.calls[n].all {
+				to := g
+				if in.unknown {
+					to = &graph.Graph{} // it is only checked
+				}
+				l.inherited(in, n.body) // is checked also without a resource
+				l.addResources(to, in, n.body)
+			}
+		}
+	}
+	for _, o := range s.outputs { // are checked also when nothing uses them
+		l.dependencies(f, &o.decl, o.lists.dependsOn)
+	}
+}
+
+// inGraph reports whether a resource in f is in the graph.
+func (f *frame) inGraph() bool { return f.used && !f.unknown }
+
+// inherited returns what everything in f comes after: what the call refers to
+// in its when and for_each, what is in its depends_on, and the same of the
+// calls around it.
+func (l *loader) inherited(f *frame, s *scope) []string {
+	if f.parent == nil {
+		return nil
+	}
+	if f.inherited == nil {
+		names := unique(slices.Concat(
+			l.inherited(f.parent, s.call.scope),
+			l.origins(f.after),
+			l.dependencies(f.parent, &s.call.decl, s.call.lists.dependsOn),
+		))
+		f.inherited = &names
+	}
+	return *f.inherited
+}
+
+// origins returns the addresses of what values come from. A for_each block can
+// have no instances.
+func (l *loader) origins(from []origin) []string {
+	var out []string
+	for _, o := range from {
+		switch n := o.node.(type) {
+		case *block:
+			if len(o.frame.blocks[n].all) > 0 {
+				out = append(out, join(o.frame.module, n.name))
+			}
+		case *output:
+			out = append(out, l.dependencies(o.frame, &n.decl, n.lists.dependsOn)...)
+		}
+	}
+	return out
+}
+
+// found is what a target stands for: its addresses in the lists of the graph,
+// and the resources there. Both are empty when it is disabled.
+type found struct {
+	names     []string
+	resources []*instance
+}
+
+// resolve finds what t, in a list of d, stands for in f.
+func (l *loader) resolve(f *frame, d *decl, t target) found {
+	name := join(f.module, t.step.String())
+	missing := func() {
+		l.fail(errDiag(fmt.Sprintf("%s refers to %s, which does not exist", join(f.module, d.name), name), &d.rng))
+	}
+	if t.block != nil {
+		is := f.blocks[t.block]
+		all, ok := is.pick(t.step)
+		if !ok && !is.unknown {
+			missing()
+		}
+		if ok && len(all) == 0 {
 			return found{}
 		}
-		return found{name, is.resources}
+		return found{[]string{name}, all}
 	}
-	i := slices.IndexFunc(is.resources, func(r *graph.Resource) bool { return r.Address() == name })
-	switch {
-	case i >= 0:
-		return found{name, is.resources[i : i+1]}
-	case is.disabled[t.step]:
+	made := f.calls[t.call]
+	if made.unknown {
 		return found{}
-	case !is.unknown:
-		l.fail(errDiag(fmt.Sprintf("%s refers to %s, which does not exist", b.name, name), &b.rng))
 	}
-	return found{name: name}
+	all, ok := made.pick(t.step)
+	if !ok {
+		missing()
+	}
+	var out found
+	for _, in := range all {
+		if t.output != nil {
+			r := l.resolve(in, &t.output.decl, *t.output.target())
+			out.names, out.resources = append(out.names, r.names...), append(out.resources, r.resources...)
+		} else if in.inGraph() {
+			out.names = []string{name}
+		}
+	}
+	return out
 }
 
-// names returns the addresses that the targets in a list of b stand for.
-func (l *loader) names(f *frame, b *block, list []target) []string {
+// dependencies returns the addresses that a depends_on of d stands for. An
+// output brings its own depends_on along.
+func (l *loader) dependencies(f *frame, d *decl, list []target) []string {
 	var out []string
 	for _, t := range list {
-		if name := l.resolve(f, b, t).name; name != "" {
-			out = append(out, name)
+		out = append(out, l.resolve(f, d, t).names...)
+		if t.output == nil || f.calls[t.call].unknown {
+			continue
+		}
+		all, _ := f.calls[t.call].pick(t.step)
+		for _, in := range all {
+			o := t.output
+			out = append(out, l.dependencies(in, &o.decl, append([]target{*o.target()}, o.lists.dependsOn...))...)
 		}
 	}
 	return out

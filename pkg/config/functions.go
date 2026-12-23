@@ -22,6 +22,23 @@ func Functions() map[string]function.Function { return functions(".", true) }
 // set is fixed: configs cannot define their own. env() returns an unknown
 // value for unset variables when partial is true.
 func functions(dir string, partial bool) map[string]function.Function {
+	fns := functionsOver(files{dir: dir})
+	fns["env"] = envFunc(partial)
+	return fns
+}
+
+// moduleFunctions returns the functions available to the files of a module.
+// What a module takes from the machine that runs tend, its call shows: it has
+// no env, and reads only what is in dir.
+func moduleFunctions(dir *directory) map[string]function.Function {
+	return functionsOver(files{dir: dir.path, within: dir.real})
+}
+
+const noEnv = `env cannot be used in a module: pass the value in from the call, such as token = env("TOKEN")`
+
+// functionsOver returns the functions but for env. Templates can call what is
+// in the map that it returns.
+func functionsOver(dir files) map[string]function.Function {
 	fns := map[string]function.Function{
 		"coalesce":   stdlib.CoalesceFunc,
 		"concat":     stdlib.ConcatFunc,
@@ -48,7 +65,6 @@ func functions(dir string, partial bool) map[string]function.Function {
 		"trimsuffix": describe(stdlib.TrimSuffixFunc, "Removes the given suffix from the end of the given string, if present."),
 		"upper":      stdlib.UpperFunc,
 		"values":     stdlib.ValuesFunc,
-		"env":        envFunc(partial),
 		"file":       fileFunc(dir),
 	}
 	// Listing and reading a directory of the config, to mirror it.
@@ -68,12 +84,47 @@ func describe(f function.Function, doc string) function.Function {
 	return f.WithNewDescriptions(doc, make([]string, len(f.Params())))
 }
 
-// resolve makes a path relative to the config file's directory.
-func resolve(dir, p string) string {
-	if filepath.IsAbs(p) {
-		return p
+// files are what the functions of a config file can read.
+type files struct {
+	// dir is the directory that paths are relative to.
+	dir string
+	// within is the one directory that can be read, without links in its path,
+	// or "" for any.
+	within string
+}
+
+// resolve returns where path is, and refuses what is not within f.
+func (f files) resolve(path string) (string, error) {
+	at := path
+	if !filepath.IsAbs(path) {
+		at = filepath.Join(f.dir, path)
 	}
-	return filepath.Join(dir, p)
+	if f.within == "" {
+		return at, nil
+	}
+	real, err := realPath(at)
+	if err != nil {
+		return "", err
+	}
+	if rel, err := filepath.Rel(f.within, real); err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("%s is outside the directory of the module, %s, and a module reads only its own files: pass the content in from the call", path, f.dir)
+	}
+	return at, nil
+}
+
+// realPath follows the symbolic links in path. Where path stops to exist, the
+// rest is taken as it is.
+func realPath(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if parent := filepath.Dir(path); err != nil && parent != path {
+		real, err = realPath(parent)
+		return filepath.Join(real, filepath.Base(path)), err
+	}
+	return real, err
 }
 
 func envFunc(partial bool) function.Function {
@@ -95,13 +146,17 @@ func envFunc(partial bool) function.Function {
 	})
 }
 
-func fileFunc(dir string) function.Function {
+func fileFunc(dir files) function.Function {
 	return function.New(&function.Spec{
 		Description: "Returns the content of a file, relative to the config file's directory. Fails if it is not valid UTF-8: use filebase64 for binary files.",
 		Params:      []function.Parameter{{Name: "path", Type: cty.String}},
 		Type:        function.StaticReturnType(cty.String),
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
-			raw, err := readUTF8(resolve(dir, args[0].AsString()))
+			path, err := dir.resolve(args[0].AsString())
+			if err != nil {
+				return cty.NilVal, err
+			}
+			raw, err := readUTF8(path)
 			if err != nil {
 				return cty.NilVal, err
 			}
@@ -125,8 +180,11 @@ func readUTF8(path string) ([]byte, error) {
 
 // regularFile resolves path and requires a regular file there, following
 // symbolic links.
-func regularFile(dir, path string) (string, os.FileInfo, error) {
-	p := resolve(dir, path)
+func regularFile(dir files, path string) (string, os.FileInfo, error) {
+	p, err := dir.resolve(path)
+	if err != nil {
+		return "", nil, err
+	}
 	fi, err := os.Stat(p)
 	if err != nil {
 		return "", nil, err
@@ -137,7 +195,7 @@ func regularFile(dir, path string) (string, os.FileInfo, error) {
 	return p, fi, nil
 }
 
-func fileBase64Func(dir string) function.Function {
+func fileBase64Func(dir files) function.Function {
 	return function.New(&function.Spec{
 		Description: "Returns the content of a file, relative to the config file's directory, base64-encoded: use it for a file's content_base64.",
 		Params:      []function.Parameter{{Name: "path", Type: cty.String}},
@@ -156,7 +214,7 @@ func fileBase64Func(dir string) function.Function {
 	})
 }
 
-func fileExecutableFunc(dir string) function.Function {
+func fileExecutableFunc(dir files) function.Function {
 	return function.New(&function.Spec{
 		Description: `Reports whether a file, relative to the config file's directory, is executable by its owner, the one permission bit git keeps, as in mode = fileexecutable(p) ? "0755" : "0644".`,
 		Params:      []function.Parameter{{Name: "path", Type: cty.String}},
@@ -173,7 +231,7 @@ func fileExecutableFunc(dir string) function.Function {
 
 // templateFileFunc renders a file as an HCL template (${...} and %{...}),
 // with the given variables and the same functions.
-func templateFileFunc(dir string, fns map[string]function.Function) function.Function {
+func templateFileFunc(dir files, fns map[string]function.Function) function.Function {
 	return function.New(&function.Spec{
 		Description: "Renders a file, relative to the config file's directory, as an HCL template with the given variables.",
 		Params: []function.Parameter{
@@ -182,7 +240,10 @@ func templateFileFunc(dir string, fns map[string]function.Function) function.Fun
 		},
 		Type: function.StaticReturnType(cty.String),
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
-			path := resolve(dir, args[0].AsString())
+			path, err := dir.resolve(args[0].AsString())
+			if err != nil {
+				return cty.NilVal, err
+			}
 			src, err := readUTF8(path)
 			if err != nil {
 				return cty.NilVal, err
@@ -191,10 +252,15 @@ func templateFileFunc(dir string, fns map[string]function.Function) function.Fun
 			if !vars.Type().IsObjectType() && !vars.Type().IsMapType() {
 				return cty.NilVal, fmt.Errorf("vars must be an object, such as { domain = var.domain }")
 			}
+			expr, diags := hclsyntax.ParseTemplate(src, path, hcl.InitialPos)
+			if dir.within != "" && !diags.HasErrors() {
+				if diags := envCalls(expr); diags.HasErrors() {
+					return cty.NilVal, diags
+				}
+			}
 			if !vars.IsWhollyKnown() {
 				return cty.UnknownVal(cty.String), nil
 			}
-			expr, diags := hclsyntax.ParseTemplate(src, path, hcl.InitialPos)
 			if diags.HasErrors() {
 				return cty.NilVal, diags
 			}

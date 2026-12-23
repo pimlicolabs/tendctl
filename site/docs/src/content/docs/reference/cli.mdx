@@ -52,7 +52,7 @@ tend apply [flags]
 
 ## `tend import`
 
-Make what is on one host tend's own, as if tend had created it: removing it from the config then deletes it, without asking what to do. The resource must be in the config. One tend adopted becomes its own at once. One it does not manage yet is taken over by the next apply, whose plan shows it. The id names what to take over for a type that needs one, such as a `cron_job`'s command. An import block does the same on every host. It changes only tend's state on the host.
+Make what is on one host tend's own, as if tend had created it: removing it from the config then deletes it, without asking what to do. The resource must be in the config, such as file.motd or module.site`["blog"]`.file.vhost. An address without a key stands for every instance of a `for_each` block, and for every copy of a module. One tend adopted becomes its own at once. One it does not manage yet is taken over by the next apply, whose plan shows it. The id names what to take over for a type that needs one, such as a `cron_job`'s command. An import block does the same on every host. It changes only tend's state on the host.
 
 ```sh frame="none"
 tend import <address> [id] [flags]

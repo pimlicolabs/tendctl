@@ -17,7 +17,8 @@ import (
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
 
-// variable is a variable block.
+// variable is a variable block. In a module it is evaluated in the scope of
+// the call that sets it, and its uses are the call's.
 type variable struct {
 	decl
 	label string
@@ -27,8 +28,16 @@ type variable struct {
 	// wrong with it.
 	byDefault   *cty.Value
 	defaultErrs hcl.Diagnostics
-	// given is its value.
+	// given is its value in the config that is run.
 	given cty.Value
+}
+
+// input is the attribute of the call that sets v, or nil.
+func (v *variable) input() *hcl.Attribute {
+	if v.scope.call == nil {
+		return nil
+	}
+	return v.scope.call.inputs[v.label]
 }
 
 var variableSchema = &hcl.BodySchema{
@@ -171,8 +180,21 @@ func (l *loader) giveVariables() {
 	}
 }
 
-func (v *variable) eval(_ *loader, f *frame) hcl.Diagnostics {
-	f.values[v] = v.given
+func (v *variable) eval(l *loader, f *frame) hcl.Diagnostics {
+	switch a := v.input(); {
+	case a != nil:
+		// What the call says is evaluated where the call is.
+		val, diags := l.value(f.parent, &v.decl, a.Expr, f.each)
+		if !diags.HasErrors() {
+			val.Value, diags = v.convert(val.Value, a.Expr.Range())
+		}
+		f.values[v] = val
+		return diags
+	case v.scope.call != nil:
+		f.values[v] = value{Value: *v.byDefault}
+		return v.defaultErrs
+	}
+	f.values[v] = value{Value: v.given}
 	return nil
 }
 

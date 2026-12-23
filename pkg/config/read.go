@@ -14,36 +14,65 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
-// module is a parsed config: the files of its directories, and the resource
-// types they can use.
+// module is a parsed config: the files of the directories it is read from, and
+// the resource types that they can use. A call has one directory; the config
+// that is run can have many.
 type module struct {
-	files []source
+	files []*source
 	types resource.Registry
+	// schema has the top-level blocks.
+	schema *hcl.BodySchema
 }
 
 // source is a parsed config file.
 type source struct {
 	*hcl.File
+	dir *directory
 	// functions are those the file can call: some read from its directory.
 	functions map[string]function.Function
 }
 
-// read parses the config files of dirs. It leaves out files that are not HCL,
-// and returns nil when a directory cannot be read or a provider is missing.
-func (l *loader) read(dirs []string) *module {
+// directory is one with config files.
+type directory struct {
+	// path is how errors name it, and real where it really is.
+	path, real string
+	// files are the paths of the *.hcl files directly in it, by name.
+	files []string
+}
+
+func openDirectory(path string) (*directory, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	dir := &directory{path: path}
+	if dir.real, err = filepath.EvalSymlinks(abs); err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".hcl") {
+			dir.files = append(dir.files, filepath.Join(path, e.Name()))
+		}
+	}
+	return dir, nil
+}
+
+// readModule parses the config files in dirs, which can call what newFunctions
+// returns for their directory. It leaves out files that are not HCL, and
+// returns nil when a provider is missing.
+func (l *loader) readModule(dirs []*directory, newFunctions func(*directory) map[string]function.Function) *module {
 	m := &module{}
 	for _, dir := range dirs {
-		paths, err := hclFiles(dir)
-		if err != nil {
-			l.fail(errDiag(fmt.Sprintf("config directory %s: %v", dir, err), nil))
-			return nil
-		}
-		fns := functions(dir, l.partial)
-		for _, path := range paths {
+		fns := newFunctions(dir)
+		for _, path := range dir.files {
 			f, diags := l.parser.ParseHCLFile(path)
 			l.fail(diags...)
 			if f != nil {
-				m.files = append(m.files, source{f, fns})
+				m.files = append(m.files, &source{f, dir, fns})
 			}
 		}
 	}
@@ -53,25 +82,28 @@ func (l *loader) read(dirs []string) *module {
 	for _, f := range m.files {
 		l.fail(numberTexts(f.File)...)
 	}
+	m.schema = topLevel(m.types)
 	return m
 }
 
-// hclFiles lists the *.hcl files directly in dir, by name.
-func hclFiles(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	var paths []string
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".hcl") {
-			paths = append(paths, filepath.Join(dir, e.Name()))
-		}
-	}
-	return paths, nil
-}
-
 var providerBlock = hcl.BlockHeaderSchema{Type: "provider", LabelNames: []string{"name"}}
+
+// topLevel returns the blocks of a config file that can use types.
+func topLevel(types resource.Registry) *hcl.BodySchema {
+	s := &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
+		{Type: "variable", LabelNames: []string{"name"}},
+		{Type: "locals"},
+		{Type: "module", LabelNames: []string{"name"}},
+		{Type: "output", LabelNames: []string{"name"}},
+		{Type: "import"},
+		{Type: "removed"},
+		providerBlock,
+	}}
+	for _, t := range slices.Sorted(maps.Keys(types)) {
+		s.Blocks = append(s.Blocks, hcl.BlockHeaderSchema{Type: t, LabelNames: []string{"name"}})
+	}
+	return s
+}
 
 // loadProviders gives m its types: tend's own, and those of the providers its
 // files declare. Config directories that are layered can each declare the
@@ -115,4 +147,22 @@ func (l *loader) loadProviders(m *module) bool {
 	}
 	l.fail(diags...)
 	return !diags.HasErrors()
+}
+
+// undeclaredProvider returns the provider that a type of a block comes from
+// though the module does not declare it, or "".
+func (l *loader) undeclaredProvider(typ string) string {
+	if l.Providers == nil {
+		return ""
+	}
+	for i, c := range typ {
+		if c != '_' {
+			continue
+		}
+		// The types of a provider are called <provider>_<name>.
+		if types, err := l.Providers(typ[:i]); err == nil && types[typ] != nil {
+			return typ[:i]
+		}
+	}
+	return ""
 }

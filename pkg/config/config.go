@@ -3,19 +3,34 @@
 // A config is one or more directories of *.hcl files, loaded together into
 // one graph: a shared base plus per-host or per-person directories. Top-level
 // blocks are `variable "name" {}`, `locals {}`, `provider "name" {}`,
-// `<resource type> "name" {}`, `import {}` and `removed {}`.
+// `<resource type> "name" {}`, `module "name" {}`, `output "name" {}`,
+// `import {}` and `removed {}`.
 // Expressions may refer to var.<name>, local.<name>, host.<fact>,
-// <type>.<name>.<attribute> and, in a block with for_each, each.key and
-// each.value. An instance of a for_each block is <type>.<name>["<key>"].
+// <type>.<name>.<attribute>, module.<name>.<output> and, in a block with
+// for_each, each.key and each.value. An instance of a for_each block is
+// <type>.<name>["<key>"].
+//
+// A module is a config directory that another config calls: its variables are
+// set by the call, and the caller sees nothing of it but its outputs. In the
+// graph its resources have the address of the call in front, such as
+// module.caddy.file.caddyfile or module.site["blog"].file.vhost.
 //
 // Loading goes in phases, each of which needs the one before without errors:
-// read the files and declare what is in them (read.go, scope.go), give the
-// variables their values (variable.go), link what refers to what (link.go),
-// evaluate everything in that order (eval.go, block.go), and make the graph of
-// it (graph.go, ownership.go).
+// read the files and declare what is in them (read.go, scope.go, module.go),
+// give the variables their values (variable.go), link what refers to what
+// (link.go, lists.go), evaluate everything in that order (eval.go, block.go),
+// and make the graph of it (graph.go, ownership.go).
+//
+// What a config declares is in a scope, one for each call, and what that
+// evaluates to in a frame, one for each copy that for_each makes of the call.
+// All declarations of all scopes are nodes of one graph. A value knows which
+// resources it comes from, however far it was passed, so that a resource
+// depends on those and on nothing else.
 package config
 
 import (
+	"slices"
+
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
 	"github.com/zclconf/go-cty/cty"
@@ -57,9 +72,15 @@ type loader struct {
 	// partial is set when the config is only checked: Facts is nil.
 	partial bool
 	parser  *hclparse.Parser
+	// modules are the directories that calls name, by where they really are,
+	// so that each is read once.
+	modules map[string]*module
 	// providerOf is the provider of each type that is not tend's own.
 	providerOf map[string]string
 	root       *scope
+	// scopes are the root and those of all calls, a caller before what it
+	// calls.
+	scopes []*scope
 	// order holds every node after those it needs.
 	order []node
 	host  cty.Value
@@ -68,9 +89,12 @@ type loader struct {
 
 // Load parses and evaluates the config.
 func Load(opts Options) (*Result, hcl.Diagnostics) {
-	l := &loader{Options: opts, partial: opts.Facts == nil, parser: hclparse.NewParser()}
+	l := &loader{
+		Options: opts, partial: opts.Facts == nil, parser: hclparse.NewParser(),
+		modules: map[string]*module{}, providerOf: map[string]string{},
+	}
 	g := l.load()
-	return &Result{Graph: g, Files: l.parser.Files()}, l.diags
+	return &Result{Graph: g, Files: l.parser.Files()}, once(l.diags)
 }
 
 // load runs the phases and returns the graph, or nil after an error in any
@@ -90,4 +114,15 @@ func (l *loader) fail(diags ...*hcl.Diagnostic) { l.diags = append(l.diags, diag
 
 func errDiag(msg string, rng *hcl.Range) *hcl.Diagnostic {
 	return &hcl.Diagnostic{Severity: hcl.DiagError, Summary: msg, Subject: rng}
+}
+
+// once leaves out what is reported again: an expression is evaluated for every
+// instance, and a module declared for every call.
+func once(diags hcl.Diagnostics) hcl.Diagnostics {
+	seen := map[string]bool{}
+	return slices.DeleteFunc(diags, func(d *hcl.Diagnostic) bool {
+		text := d.Error()
+		defer func() { seen[text] = true }()
+		return seen[text]
+	})
 }

@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-// moduleType is the type of the steps of an address that are modules.
-const moduleType = "module"
+// ModuleType is the type of the steps of an address that are modules.
+const ModuleType = "module"
 
 // Step is one part of an address: "<type>.<name>", then ["<key>"] for one
 // instance of a for_each block. That of a module has the type "module", and
@@ -31,7 +31,7 @@ func (s Step) Instance() string {
 }
 
 // Module is the step of a module, or of all its copies.
-func Module(name string) Step { return Step{Type: moduleType, Name: name} }
+func Module(name string) Step { return Step{Type: ModuleType, Name: name} }
 
 // At returns the step of the instance of s with a key.
 func (s Step) At(key string) Step {
@@ -52,8 +52,17 @@ func (a Address) String() string {
 	return strings.Join(parts, ".")
 }
 
+// Bare returns a without keys: every instance or copy.
+func (a Address) Bare() Address {
+	bare := make(Address, len(a))
+	for i, s := range a {
+		bare[i] = Step{Type: s.Type, Name: s.Name}
+	}
+	return bare
+}
+
 // IsModule reports whether a names a module, not a resource.
-func (a Address) IsModule() bool { return a[len(a)-1].Type == moduleType }
+func (a Address) IsModule() bool { return a[len(a)-1].Type == ModuleType }
 
 // Covers reports whether a stands for b: it is b, b without some of its keys,
 // or a module that b is in.
@@ -163,7 +172,7 @@ func scan(addr string) ([]span, bool) {
 		if at == len(addr) {
 			return spans, true
 		}
-		if addr[at] != '.' || s.Type != moduleType {
+		if addr[at] != '.' || s.Type != ModuleType {
 			return nil, false
 		}
 	}

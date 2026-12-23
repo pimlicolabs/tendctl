@@ -245,7 +245,7 @@ func (g *Graph) Order() ([]Resource, error) {
 		case done:
 			return nil
 		case visiting:
-			return fmt.Errorf("dependency cycle: %v", append(path, addr))
+			return fmt.Errorf("dependency cycle: %v", append(path[slices.Index(path, addr):], addr))
 		}
 		mark[addr] = visiting
 		// A block comes after its instances, and a module after what is in it.

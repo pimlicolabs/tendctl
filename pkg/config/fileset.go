@@ -46,7 +46,7 @@ var (
 	listLinks = lister{cty.Map(cty.String), linkMap}
 )
 
-func listFunc(dir, doc string, l lister) function.Function {
+func listFunc(dir files, doc string, l lister) function.Function {
 	return function.New(&function.Spec{
 		Description: doc,
 		Params: []function.Parameter{
@@ -55,7 +55,11 @@ func listFunc(dir, doc string, l lister) function.Function {
 		},
 		Type: function.StaticReturnType(l.typ),
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
-			entries, err := walk(resolve(dir, args[0].AsString()), args[1].AsString())
+			root, err := dir.resolve(args[0].AsString())
+			if err != nil {
+				return cty.NilVal, err
+			}
+			entries, err := walk(root, args[1].AsString())
 			if err != nil {
 				return cty.NilVal, err
 			}
