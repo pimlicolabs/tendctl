@@ -32,6 +32,9 @@ type request struct {
 	// Spec is as in the config, or, for delete, as in the state.
 	Spec json.RawMessage `json:"spec,omitempty"`
 	Data json.RawMessage `json:"data,omitempty"`
+	// Files has the content of the files that the spec's HostFile attributes
+	// name, by path, where the config gives it: resource.Ctx.Files.
+	Files map[string][]byte `json:"files,omitempty"`
 	// Settled is for update, and for trigger, which finds it in
 	// resource.Ctx.Ignored.
 	Settled map[string]any `json:"settled,omitempty"`

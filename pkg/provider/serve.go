@@ -88,6 +88,7 @@ func serve(schema Schema, types []*resource.Type, in io.Reader, out io.Writer) e
 	// of all its calls.
 	c := &resource.Ctx{}
 	for r := range calls {
+		c.Files = r.Files
 		c.Context = resource.WithInterrupt(r.ctx)
 		c.Log = func(msg string) { send(reply{ID: r.ID, Log: msg}) }
 		var ans reply

@@ -6,9 +6,10 @@
 // providers: the controller reads their types from schema.json.
 //
 // A provider is for software with an API or server of its own. Its types find
-// what they manage by a stable ID, and know nothing of the host's files: of
-// resource.Ctx they have DataDir, Ignored, Logf, Once, Keep, RunValue and the
-// commands, and no interface that resource.Type.CoreOnly names.
+// what they manage by a stable ID, and know of the host's files only what a
+// HostFile attribute names: of resource.Ctx they have DataDir, Ignored, Logf,
+// Once, Keep, RunValue and the commands, and no interface that
+// resource.Type.CoreOnly names.
 package provider
 
 import (
@@ -24,7 +25,7 @@ import (
 
 // Protocol is the version of the protocol, the schema included. tend and a
 // provider work together only when theirs are the same.
-const Protocol = 1
+const Protocol = 2
 
 // Schema describes a provider: what schema.json holds.
 type Schema struct {
@@ -35,11 +36,11 @@ type Schema struct {
 
 // Type describes one of a provider's resource types.
 type Type struct {
-	Name        string      `json:"name"`
-	Doc         string      `json:"doc"`
-	Attributes  []Attribute `json:"attributes"`
-	Observed    []string    `json:"observed"`
-	Triggerable bool        `json:"triggerable"`
+	Name       string      `json:"name"`
+	Doc        string      `json:"doc"`
+	Attributes []Attribute `json:"attributes"`
+	Observed   []string    `json:"observed"`
+	resource.Traits
 }
 
 // Attribute is one attribute of a type's spec.
@@ -47,9 +48,11 @@ type Attribute struct {
 	Name     string   `json:"name"`
 	Type     cty.Type `json:"type"`
 	Required bool     `json:"required"`
-	// Sensitive is set for a Secret.
-	Sensitive bool   `json:"sensitive,omitempty"`
-	Doc       string `json:"doc"`
+	// Sensitive is set for a Secret, and for a map of them.
+	Sensitive bool `json:"sensitive,omitempty"`
+	// HostFile is set for a HostFile.
+	HostFile bool   `json:"host_file,omitempty"`
+	Doc      string `json:"doc"`
 }
 
 // describe makes the schema of a provider, and refuses types that a provider
@@ -60,12 +63,15 @@ func describe(name string, types []*resource.Type) (Schema, error) {
 		if only := t.CoreOnly(); len(only) > 0 {
 			return s, fmt.Errorf("%s has what a provider's type cannot have: %s", t.Name, strings.Join(only, ", "))
 		}
-		d := Type{Name: t.Name, Doc: t.Doc, Attributes: []Attribute{}, Observed: t.ObservedAttributes(), Triggerable: t.Triggerable()}
+		d := Type{Name: t.Name, Doc: t.Doc, Attributes: []Attribute{}, Observed: t.ObservedAttributes(), Traits: t.Traits()}
 		for _, f := range resource.Fields(t.SpecType) {
 			ft := t.SpecType.Field(f.Index).Type
+			if ft.Kind() == reflect.Pointer || ft.Kind() == reflect.Map {
+				ft = ft.Elem()
+			}
 			d.Attributes = append(d.Attributes, Attribute{
 				Name: f.Name, Type: f.Type, Required: f.Required, Doc: f.Doc,
-				Sensitive: ft == reflect.TypeFor[Secret]() || ft == reflect.TypeFor[*Secret](),
+				Sensitive: ft == reflect.TypeFor[Secret](), HostFile: ft == reflect.TypeFor[HostFile](),
 			})
 		}
 		s.Types = append(s.Types, d)
@@ -164,7 +170,7 @@ func (s Schema) registry(ops func(t Type, spec reflect.Type) resource.Operations
 		if err != nil {
 			return nil, err
 		}
-		reg[t.Name] = resource.External(t.Name, t.Doc, spec, t.observed(), t.Triggerable, ops(t, spec))
+		reg[t.Name] = resource.External(t.Name, t.Doc, spec, t.observed(), t.Traits, ops(t, spec))
 	}
 	return reg, nil
 }

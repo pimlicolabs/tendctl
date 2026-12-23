@@ -35,6 +35,10 @@ type Ctx struct {
 	// resource makes it: the diff's context lines, or the lines it removes,
 	// could be the hidden ones.
 	Secret map[string]bool
+	// Files holds the content that the config gives files (ContentGiver), by
+	// their paths: what they have once their resources are applied, which a
+	// plan runs before.
+	Files map[string][]byte
 	// Leaving holds the paths in Managed that only records leaving the
 	// config hold: their resource left it, or now has another path. Their
 	// removal deletes them, so they keep no directory above them in place.
@@ -334,6 +338,15 @@ type FileOwner[S any] interface {
 	OwnedFiles(c *Ctx, s *S) ([]string, error)
 }
 
+// ContentGiver is implemented by types whose ID is the path of a file that
+// they write whole, for those that read the file: see Ctx.Files.
+//
+// GivesContent returns what the file will hold, and the observed attribute that
+// stands for it, or "" when no file is to be there.
+type ContentGiver[S any] interface {
+	GivesContent(s *S) (content []byte, attr string)
+}
+
 // FileHider is implemented by FileOwner types whose file can hide another one
 // that gives the host the resource as well, as a unit file does a package's.
 //
@@ -392,6 +405,10 @@ type RemovalCheck struct {
 	// OrForget is set when forgetting the resource settles Problem as well:
 	// the plan then says how.
 	OrForget bool
+	// Loses says what the removal loses for good, such as "the volume pgdata
+	// holds data", or is empty. The plan then fails unless the config says
+	// what happens to the resource (on_remove).
+	Loses string
 	// Takes names what the removal takes along, such as packages installed
 	// only for this one. The plan lists it under the removal.
 	Takes []string
@@ -506,6 +523,7 @@ type Type struct {
 	editedFile          func(spec any) string
 	madeAt              func(data json.RawMessage) string
 	secretPaths         func(c *Ctx, spec any) []string
+	givesContent        func(spec any) ([]byte, string)
 	needs               func(spec any) []Need
 	deleteBeforeReplace bool
 	deleteLast          bool
@@ -670,6 +688,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	if sk, ok := impl.(SecretKeeper[S]); ok {
 		t.secretPaths = func(c *Ctx, spec any) []string { return sk.SecretPaths(c, spec.(*S)) }
+	}
+	if cg, ok := impl.(ContentGiver[S]); ok {
+		t.givesContent = func(spec any) ([]byte, string) { return cg.GivesContent(spec.(*S)) }
 	}
 	if nd, ok := impl.(Needer[S]); ok {
 		t.needs = func(spec any) []Need { return nd.Needs(spec.(*S)) }
@@ -852,6 +873,16 @@ func (t *Type) Needs(spec any) []Need {
 		return nil
 	}
 	return t.needs(spec)
+}
+
+// GivesContent returns what the file at the ID of a ContentGiver type's spec
+// will hold, with the attribute that stands for it, which is "" when there is
+// to be none and for other types.
+func (t *Type) GivesContent(spec any) ([]byte, string) {
+	if t.givesContent == nil {
+		return nil, ""
+	}
+	return t.givesContent(spec)
 }
 
 // ManagedPaths returns the host paths a PathKeeper or FileOwner type has for

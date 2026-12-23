@@ -59,7 +59,7 @@ func TestMain(m *testing.M) {
 			panic(string(out))
 		}
 	}
-	for _, name := range []string{"postgres"} {
+	for _, name := range []string{"docker", "postgres"} {
 		release := filepath.Join(dir, name)
 		if !built {
 			build := exec.Command("../scripts/build-provider", name, release)
@@ -104,6 +104,9 @@ type hosts struct {
 	// droplet is set when the test needs a real host, such as for systemd,
 	// the kernel or mounts, which containers do not have.
 	droplet bool
+	// docker gives the test a container in which Docker is installed, and
+	// runs. Such a test does not run on the droplet.
+	docker bool
 }
 
 var (
@@ -111,6 +114,7 @@ var (
 	debianHosts = hosts{family: "debian"}
 	rhelHosts   = hosts{family: "rhel"}
 	droplets    = hosts{droplet: true}
+	dockerHosts = hosts{docker: true}
 )
 
 // onHosts runs fn on every host the test can run on: a container of each
@@ -118,6 +122,9 @@ var (
 // Each runs as a subtest named after the image, or "droplet".
 func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 	t.Helper()
+	if where.docker {
+		t.Parallel() // it has a container to itself, and shares no droplet
+	}
 	ran := false
 	if os.Getenv("TEND_E2E_LIST") == "1" {
 		// scripts/e2e asks where the test can run, and does not run it.
@@ -129,7 +136,12 @@ func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 			ran = true
 			t.Run(imageName(image), func(t *testing.T) {
 				t.Parallel()
-				h := newHost(t, image)
+				var h *host
+				if where.docker {
+					h = newDockerHost(t, image)
+				} else {
+					h = newHost(t, image)
+				}
 				if where.family != "" && h.family != where.family {
 					t.Skipf("needs a %s host; %s is %s", where.family, image, h.family)
 				}
@@ -137,7 +149,7 @@ func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 			})
 		}
 	}
-	if os.Getenv("TEND_E2E_SSH") != "" {
+	if os.Getenv("TEND_E2E_SSH") != "" && !where.docker {
 		ran = true
 		// Not parallel: tests on the droplet share its state.
 		t.Run("droplet", func(t *testing.T) {
@@ -176,16 +188,16 @@ type host struct {
 	undo []string
 }
 
-// newHost starts a container of image.
-func newHost(t *testing.T, image string) *host {
+// newHost starts a container of image, with more arguments for docker run.
+func newHost(t *testing.T, image string, args ...string) *host {
 	t.Helper()
 	var nonce [4]byte
 	rand.Read(nonce[:])
 	name := "tend-e2e-" + hex.EncodeToString(nonce[:])
-	if out, err := exec.Command("docker", "run", "-d", "--name", name, image, "sleep", "infinity").CombinedOutput(); err != nil {
+	if out, err := exec.Command("docker", slices.Concat([]string{"run", "-d", "--name", name}, args, []string{image, "sleep", "infinity"})...).CombinedOutput(); err != nil {
 		t.Fatalf("start container: %v: %s", err, out)
 	}
-	t.Cleanup(func() { exec.Command("docker", "rm", "-f", name).Run() })
+	t.Cleanup(func() { exec.Command("docker", "rm", "-f", "-v", name).Run() })
 	h := &host{
 		t: t,
 		target: &target.Remote{

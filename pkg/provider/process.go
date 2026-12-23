@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -194,11 +196,26 @@ type spec struct {
 	raw     json.RawMessage
 	id      string
 	setting bool
+	files   []string // that its HostFile attributes name
 }
 
 func (r *remote) call(c *resource.Ctx, req request) (reply, error) {
 	req.Type = r.t.Name
 	return r.p.call(c, c.Log, req)
+}
+
+// callFor is call with a spec and the files it names.
+func (r *remote) callFor(c *resource.Ctx, s any, req request) (reply, error) {
+	req.Spec = s.(*spec).raw
+	for _, path := range s.(*spec).files {
+		if content, ok := c.Files[path]; ok {
+			if req.Files == nil {
+				req.Files = map[string][]byte{}
+			}
+			req.Files[path] = content
+		}
+	}
+	return r.call(c, req)
 }
 
 func (r *remote) Decode(raw json.RawMessage) (any, error) {
@@ -217,6 +234,22 @@ func (r *remote) Decode(raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 	s := &spec{raw: raw, id: ans.Resource, setting: ans.Setting}
+	var attrs map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &attrs); err != nil {
+		return nil, err
+	}
+	for _, a := range r.t.Attributes {
+		var path string
+		if !a.HostFile || attrs[a.Name] == nil {
+			continue
+		}
+		if err := json.Unmarshal(attrs[a.Name], &path); err != nil {
+			return nil, fmt.Errorf("%s: %w", a.Name, err)
+		}
+		if path != "" {
+			s.files = append(s.files, path)
+		}
+	}
 	r.p.checked[key] = s
 	return s, nil
 }
@@ -227,25 +260,39 @@ func (r *remote) Stored(c *resource.Ctx, raw json.RawMessage) (json.RawMessage, 
 	if err := json.Unmarshal(raw, &attrs); err != nil {
 		return nil, err
 	}
+	digest := func(attr, value string) (string, error) {
+		if Secret(value).Kept() {
+			return "", fmt.Errorf("%s: a value that starts with %q is one that tend made: use another", attr, digestPrefix)
+		}
+		return Digest(c, value)
+	}
 	for _, a := range r.t.Attributes {
-		var value *string
-		if !a.Sensitive || attrs[a.Name] == nil {
+		raw := attrs[a.Name]
+		if !a.Sensitive || raw == nil || string(raw) == "null" {
 			continue
 		}
-		if err := json.Unmarshal(attrs[a.Name], &value); err != nil {
-			return nil, fmt.Errorf("%s: %w", a.Name, err)
+		var kept any
+		var err error
+		if a.Type.IsMapType() {
+			var values map[string]string
+			if err = json.Unmarshal(raw, &values); err == nil {
+				for _, k := range slices.Sorted(maps.Keys(values)) {
+					if values[k], err = digest(a.Name+"."+k, values[k]); err != nil {
+						break
+					}
+				}
+			}
+			kept = values
+		} else {
+			var value string
+			if err = json.Unmarshal(raw, &value); err == nil {
+				kept, err = digest(a.Name, value)
+			}
 		}
-		if value == nil {
-			continue
-		}
-		if Secret(*value).Kept() {
-			return nil, fmt.Errorf("%s: a value that starts with %q is one that tend made: use another", a.Name, digestPrefix)
-		}
-		digest, err := Digest(c, *value)
 		if err != nil {
 			return nil, err
 		}
-		if attrs[a.Name], err = json.Marshal(digest); err != nil {
+		if attrs[a.Name], err = json.Marshal(kept); err != nil {
 			return nil, err
 		}
 	}
@@ -256,28 +303,37 @@ func (r *remote) ID(s any) string { return s.(*spec).id }
 
 func (r *remote) Setting(s any) bool { return s.(*spec).setting }
 
+// Needs orders a resource after the ones that write the files it names.
+func (r *remote) Needs(s any) []resource.Need {
+	var out []resource.Need
+	for _, path := range s.(*spec).files {
+		out = append(out, resource.Need{Type: "file", ID: path, What: "which writes the file it reads"})
+	}
+	return out
+}
+
 func (r *remote) Read(c *resource.Ctx, s any) (map[string]any, bool, error) {
-	ans, err := r.call(c, request{Call: callRead, Spec: s.(*spec).raw})
+	ans, err := r.callFor(c, s, request{Call: callRead})
 	return ans.Observed, ans.Exists, err
 }
 
 func (r *remote) Desired(c *resource.Ctx, s any) (map[string]any, error) {
-	ans, err := r.call(c, request{Call: callDesired, Spec: s.(*spec).raw})
+	ans, err := r.callFor(c, s, request{Call: callDesired})
 	return ans.Observed, err
 }
 
 func (r *remote) Create(c *resource.Ctx, s any) (json.RawMessage, bool, error) {
-	ans, err := r.call(c, request{Call: callCreate, Spec: s.(*spec).raw})
+	ans, err := r.callFor(c, s, request{Call: callCreate})
 	return ans.Data, ans.Exists, err
 }
 
 func (r *remote) Update(c *resource.Ctx, s any, data json.RawMessage, settled map[string]any) error {
-	_, err := r.call(c, request{Call: callUpdate, Spec: s.(*spec).raw, Data: data, Settled: settled})
+	_, err := r.callFor(c, s, request{Call: callUpdate, Data: data, Settled: settled})
 	return err
 }
 
 func (r *remote) Trigger(c *resource.Ctx, s any) error {
-	_, err := r.call(c, request{Call: callTrigger, Spec: s.(*spec).raw, Settled: c.Ignored})
+	_, err := r.callFor(c, s, request{Call: callTrigger, Settled: c.Ignored})
 	return err
 }
 
