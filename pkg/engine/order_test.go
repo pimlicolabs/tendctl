@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -52,26 +54,24 @@ func typed(t *testing.T, addr, key string, deps ...string) graph.Resource {
 	return r
 }
 
-// checkRun applies before, then after, whose plan, calls and convergence it
-// checks.
-func (f *fixture) checkRun(before, after []graph.Resource, plan, calls string) {
+// checkRun applies rs and checks the plan, the calls and that it converged.
+func (f *fixture) checkRun(rs []graph.Resource, plan, calls string) {
 	f.t.Helper()
-	f.apply(before...)
 	f.calls = nil
-	if got := actions(f.apply(after...)); got != plan {
+	if got := actions(f.apply(rs...)); got != plan {
 		f.t.Errorf("plan\n%s, want\n%s", got, plan)
 	}
 	if got := strings.Join(f.calls, ", "); got != calls {
 		f.t.Errorf("calls\n%s, want\n%s", got, calls)
 	}
-	if p := f.plan(after...); !p.Empty() || p.HasDrift() {
+	if p := f.plan(rs...); !p.Empty() || p.HasDrift() {
 		f.t.Errorf("not converged: %s, drift %+v", actions(p), p.Drift)
 	}
 	st, err := f.engine.Store.Load()
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if len(st.Resources) != len(after) || len(st.Deposed) != 0 {
+	if len(st.Resources) != len(rs) || len(st.Deposed) != 0 {
 		f.t.Errorf("state: %v, deposed %v", st.Resources, st.Deposed)
 	}
 }
@@ -128,9 +128,172 @@ func TestDeleteOrderBeforeAPathChangesType(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := pathFixture(t)
 			f.t = t
-			f.checkRun(tc.before, tc.after, tc.plan, tc.calls)
+			f.apply(tc.before...)
+			f.checkRun(tc.after, tc.plan, tc.calls)
 		})
 	}
+}
+
+// kvTooled is the kv type whose removal needs its tool, the host's key
+// "tool" as it was made, as uv_python needs uv.
+type kvTooled struct{ kvImpl }
+
+func (k kvTooled) Delete(c *resource.Ctx, s *kvSpec, d kvData) error {
+	if k.host["tool"] != "v" {
+		return errors.New("tool is needed to remove it")
+	}
+	return k.kvImpl.Delete(c, s, d)
+}
+
+// kvRefill is the kv type as archive is: it puts its own back under its key.
+type kvRefill struct{ kvImpl }
+
+func (kvRefill) Refills() {}
+
+// TestRemovalWaitsForItsTool: a resource that leaves the config, and depends
+// on one deleted or changed by hand, is removed as soon as the apply has put
+// that one back: before the items that come next, and before what else it
+// depends on leaves.
+func TestRemovalWaitsForItsTool(t *testing.T) {
+	tool := typed(t, "kv.tool", "tool")
+	forget := func(r graph.Resource) graph.Resource {
+		r.Lifecycle.OnRemove = graph.OnRemoveForget
+		return r
+	}
+	triggered := func(r graph.Resource, by ...string) graph.Resource {
+		r.Triggers = by
+		return r
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after []graph.Resource
+		gone          string // by hand
+		plan, calls   string
+	}{
+		{
+			"the tool",
+			[]graph.Resource{tool, typed(t, "pkg.a", "a", "kv.tool")},
+			[]graph.Resource{tool, typed(t, "kv.next", "next", "kv.tool")},
+			"tool", "kv.tool:create pkg.a:delete kv.next:create", "create tool, delete a, create next",
+		},
+		{
+			"the tool is there",
+			[]graph.Resource{tool, typed(t, "pkg.a", "a", "kv.tool")},
+			[]graph.Resource{tool, typed(t, "kv.next", "next", "kv.tool")},
+			"", "pkg.a:delete kv.next:create", "delete a, create next",
+		},
+		{
+			"another leaves with it",
+			[]graph.Resource{tool, typed(t, "kv.user", "user"), typed(t, "pkg.a", "a", "kv.tool", "kv.user"), typed(t, "kv.other", "other")},
+			[]graph.Resource{tool},
+			"tool", "kv.other:delete kv.tool:create pkg.a:delete kv.user:delete", "delete other, create tool, delete a, delete user",
+		},
+		{
+			// Through what leaves too, and what stays as it is.
+			"the tool's own source",
+			[]graph.Resource{typed(t, "kv.source", "source"), typed(t, "kv.link", "link", "kv.source"), typed(t, "file.path", "/path", "kv.link"), typed(t, "pkg.a", "a", "file.path"), tool},
+			[]graph.Resource{typed(t, "kv.source", "source"), typed(t, "kv.link", "link", "kv.source"), tool},
+			"source", "kv.source:create pkg.a:delete file.path:delete", "create source, delete a, delete /path",
+		},
+		{
+			"the tool has another address",
+			[]graph.Resource{tool, typed(t, "pkg.a", "a", "kv.tool")},
+			[]graph.Resource{typed(t, "kv.renamed", "tool")},
+			"tool", "kv.renamed:create pkg.a:delete", "create tool, delete a",
+		},
+		{
+			// A path needs no tool, and what is forgotten nothing at all.
+			"no need of a tool",
+			[]graph.Resource{tool, typed(t, "file.f", "/f", "kv.tool"), forget(typed(t, "pkg.a", "a", "kv.tool"))},
+			[]graph.Resource{tool},
+			"tool", "pkg.a:forget file.f:delete kv.tool:create", "delete /f, create tool",
+		},
+		{
+			// Its replacement comes first; what it depends on goes after it.
+			"replaced, its user leaves",
+			[]graph.Resource{tool, typed(t, "kv.user", "user"), typed(t, "pkg.a", "a", "kv.tool", "kv.user")},
+			[]graph.Resource{tool, typed(t, "pkg.a", "b", "kv.tool")},
+			"tool", "kv.tool:create kv.user:delete pkg.a:replace", "create tool, delete a, delete user, create b",
+		},
+		{
+			// The trigger still sees it go.
+			"a trigger lists it",
+			[]graph.Resource{tool, typed(t, "pkg.a", "a", "kv.tool"), triggered(typed(t, "kv.svc", "svc"), "pkg.a")},
+			[]graph.Resource{tool, typed(t, "kv.svc", "svc", "kv.tool")},
+			"tool", "kv.tool:create pkg.a:delete kv.svc:trigger", "create tool, delete a",
+		},
+		{
+			// Nothing else orders its resource after the tool.
+			"a trigger that comes first lists it",
+			[]graph.Resource{tool, typed(t, "pkg.a", "a", "kv.tool"), triggered(typed(t, "kv.svc", "svc"), "pkg.a"), typed(t, "kv.app", "app", "kv.svc")},
+			[]graph.Resource{typed(t, "kv.svc", "svc"), typed(t, "kv.app", "app", "kv.svc"), tool},
+			"tool", "kv.tool:create pkg.a:delete kv.svc:trigger", "create tool, delete a",
+		},
+		{
+			"a path it depends on is forgotten",
+			[]graph.Resource{tool, forget(typed(t, "file.d", "/d")), typed(t, "pkg.a", "a", "kv.tool", "file.d")},
+			[]graph.Resource{tool},
+			"tool", "kv.tool:create pkg.a:delete file.d:forget", "create tool, delete a",
+		},
+		{
+			"a path it depends on is put back by another",
+			[]graph.Resource{tool, typed(t, "file.x", "/arc/x"), typed(t, "pkg.a", "a", "kv.tool", "file.x")},
+			[]graph.Resource{typed(t, "arc.r", "/arc"), tool},
+			"tool", "kv.tool:create pkg.a:delete file.x:delete arc.r:create", "create tool, delete a, delete /arc/x, create /arc",
+		},
+		{
+			// It is still the old one that the removal finds.
+			"the config changes the tool",
+			[]graph.Resource{tool, typed(t, "pkg.a", "a", "kv.tool")},
+			[]graph.Resource{res(t, "tool", "tool", "v2")},
+			"", "pkg.a:delete kv.tool:update", "delete a, update tool",
+		},
+		{
+			"a DeleteLast record",
+			[]graph.Resource{tool, typed(t, "last.remote", "remote", "kv.tool")},
+			[]graph.Resource{tool, typed(t, "kv.next", "next")},
+			"tool", "kv.tool:create kv.next:create last.remote:delete", "create tool, create next, delete remote",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := toolFixture(t)
+			f.apply(tc.before...)
+			delete(f.host, tc.gone)
+			f.checkRun(tc.after, tc.plan, tc.calls)
+		})
+		if tc.gone == "" {
+			continue
+		}
+		t.Run(tc.name+", changed", func(t *testing.T) {
+			f := toolFixture(t)
+			f.apply(tc.before...)
+			f.host[tc.gone] = "broken"
+			f.checkRun(tc.after, strings.Replace(tc.plan, ":create", ":update", 1),
+				strings.Replace(tc.calls, "create "+tc.gone, "update "+tc.gone, 1))
+		})
+	}
+
+	// The tool comes after the resource whose trigger must see the removal:
+	// nothing can give the removal its tool.
+	f := toolFixture(t)
+	f.apply(tool, typed(t, "pkg.a", "a", "kv.tool"), triggered(typed(t, "kv.svc", "svc"), "pkg.a"))
+	delete(f.host, "tool")
+	_, err := f.engine.Apply(context.Background(), graphOf(typed(t, "kv.svc", "svc"), typed(t, "kv.tool", "tool", "kv.svc")), nil)
+	if err == nil || !strings.Contains(err.Error(), "tool is needed to remove it") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func toolFixture(t *testing.T) *fixture {
+	f := newFixture(t)
+	f.engine.Registry = resource.NewRegistry(
+		resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, f.kv()),
+		resource.Define[kvSpec, kvObserved, kvData]("file", "", true, f.kv()),
+		resource.Define[kvSpec, kvObserved, kvData]("arc", "", true, kvRefill{f.kv()}),
+		resource.Define[kvSpec, kvObserved, kvData]("pkg", "", false, kvTooled{f.kv()}),
+		resource.Define[kvSpec, kvObserved, kvData]("last", "", false, kvLast{f.kv()}),
+	)
+	return f
 }
 
 // TestForgottenPathStillTriggers: a replaced path that is forgotten only
@@ -282,7 +445,7 @@ func TestDeleteOrderKeepsEveryRule(t *testing.T) {
 			case 3:
 				leave[r] = removal{at: 0, by: last}
 			case 4:
-				leave[r] = removal{at: 0, from: k + 1, by: last}
+				leave[r] = removal{at: rnd.IntN(2) * last, from: k + 1, by: last - rnd.IntN(3)}
 			case 5:
 				if cleared[k] {
 					leave[r] = removal{at: 0, by: last}

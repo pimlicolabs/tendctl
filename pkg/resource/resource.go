@@ -230,17 +230,16 @@ type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 // resource that used it, such as a package that moves to another remote,
 // lets go of it first. What it depends on, leaving the config too, such as
 // its user, waits with it. A record that a resource's triggers list is
-// still removed first, so the trigger reacts to its removal, and so is one
-// that a record which must go first waits for: one a trigger lists, or a
-// path that is forgotten, for a purging directory.
+// still removed before that resource is applied, so the trigger reacts to
+// its removal, and so is one that a record which must go by then waits for.
 type DeleteLast interface{ DeleteLast() }
 
 // Refiller marks a type that claims its path and has content of its own under
 // it that another resource can take, such as an archive one of whose entries
 // a file resource writes: when that resource's path leaves, Read misses the
 // entry and Update puts it back. A replaced record whose path is under one's
-// is therefore removed before the resources in the config are applied, not
-// after them, so one apply does both.
+// is therefore removed before that resource is applied, not after them all, so
+// one apply does both.
 type Refiller interface{ Refills() }
 
 // Redirector marks a type that claims its path and leads from it to another

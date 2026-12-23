@@ -1064,6 +1064,69 @@ cron_job "backup" {
 	})
 }
 
+// TestCronJobRemovedOnceCronIsBack: with cron removed by hand, dropping a
+// cron_job waits for the same apply to install cron again, also when the
+// config has the resource whose trigger listed the job before cron, and when
+// a directory the job depends on is forgotten with it.
+func TestCronJobRemovedOnceCronIsBack(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cronUser(h)
+		pkg, remove := "apt_package.cron", "DEBIAN_FRONTEND=noninteractive apt-get remove -y -q cron >/dev/null"
+		if h.family == "rhel" {
+			pkg, remove = "dnf_package.cronie", "dnf remove -y -q cronie >/dev/null"
+		}
+		first := h.apply(h.graph(cronPackages + `
+cron_job "backup" {
+  name       = "backup"
+  user       = "tend-cron"
+  schedule   = "0 0 31 2 *"
+  command    = "true"
+  depends_on = [apt_package.cron, dnf_package.cronie]
+}`))
+		h.sh(remove)
+		if !h.exists(cronSpoolOf(h, "tend-cron")) {
+			t.Fatal("the crontab went with the package")
+		}
+		if got := summary(h.apply(h.graph(cronPackages))); got != pkg+":create cron_job.backup:delete" {
+			t.Fatalf("got %s", got)
+		}
+		noCrontab(t, h, "tend-cron")
+
+		h.fixture("true", "rm -rf /opt/tend-cron-log /opt/tend-cron-dir")
+		log := func(triggers string) string {
+			return `
+exec "log" {
+  command      = "echo ran >> /opt/tend-cron-log"
+  creates      = "/opt/tend-cron-log"
+  irreversible = true
+  triggers     = [` + triggers + `]
+}
+` + cronPackages
+		}
+		h.apply(h.graph(log("cron_job.backup") + `
+directory "d" {
+  path = "/opt/tend-cron-dir"
+}
+
+cron_job "backup" {
+  name       = "backup"
+  user       = "tend-cron"
+  schedule   = "0 0 31 2 *"
+  command    = "true"
+  depends_on = [apt_package.cron, dnf_package.cronie, directory.d]
+}`))
+		h.sh(remove)
+		if got := summary(h.apply(h.graph(log("") + removed("directory.d", "forget")))); got != pkg+":create cron_job.backup:delete directory.d:forget exec.log:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		noCrontab(t, h, "tend-cron")
+		if got := h.sh("cat /opt/tend-cron-log; ls -d /opt/tend-cron-dir"); got != "ran\nran\n/opt/tend-cron-dir\n" {
+			t.Fatalf("got %q", got)
+		}
+		h.apply(h.graph(forgetAdopted(first)))
+	})
+}
+
 // TestCronJobForgottenWithoutCrontab: with crontab gone, a cron_job cannot be
 // removed, but it can be forgotten, by a removed block or by its own
 // on_remove, though the apply that sets that fails without crontab, there or
