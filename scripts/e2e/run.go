@@ -75,7 +75,8 @@ type run struct {
 	// alive counts an image's droplets, those being made too; fresh the ones
 	// that have not run a test yet.
 	alive, fresh map[string]int
-	total, made  int
+	total        int
+	asked, made  int // droplets so far
 	making       int // droplets asked for and not yet there
 	left         int // jobs without a result
 	failing      map[string]int
@@ -163,11 +164,11 @@ func (r *run) fill(ctx context.Context) {
 			return
 		}
 		r.total++
-		r.made++
+		r.asked++
 		r.making++
 		r.alive[image]++
 		r.fresh[image]++
-		name := fmt.Sprintf("%s-%d", image, r.made)
+		name := fmt.Sprintf("%s-%d", image, r.asked)
 		r.wg.Go(func() { r.serve(ctx, name, image) })
 	}
 }
@@ -236,6 +237,7 @@ func (r *run) serve(ctx context.Context, name, image string) {
 	r.total--
 	r.alive[image]--
 	if h != nil {
+		r.made++
 		r.lived += time.Since(start)
 		r.cost += price(time.Since(start))
 	}

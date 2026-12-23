@@ -33,7 +33,7 @@ func fakeDoctl(args []string) {
 	flags, words := map[string]string{}, []string{}
 	for i := 0; i < len(args); i++ {
 		switch {
-		case args[i] == "--force":
+		case args[i] == "--force", strings.Contains(args[i], "="):
 		case strings.HasPrefix(args[i], "-"):
 			flags[strings.TrimLeft(args[i], "-")] = args[i+1]
 			i++

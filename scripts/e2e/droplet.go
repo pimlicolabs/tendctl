@@ -106,10 +106,12 @@ func create(name, image, id, key, userData string) (droplet, error) {
 		tags += "," + runTag(id)
 	}
 	var err error
+	// Without DigitalOcean's agent, which only serves its console, the first
+	// boot takes 20 to 90 seconds less.
 	for _, size := range sizes {
 		var out []byte
 		out, err = doctl("droplet", "create", name, "--image", image+"-x64", "--size", size, "--region", region,
-			"--ssh-keys", key, "--tag-names", tags, "--user-data", userData, "-o", "json")
+			"--ssh-keys", key, "--tag-names", tags, "--user-data", userData, "--droplet-agent=false", "-o", "json")
 		if err == nil {
 			var made []droplet
 			if err := json.Unmarshal(out, &made); err != nil || len(made) != 1 {
