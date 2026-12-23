@@ -226,7 +226,7 @@ func (gitConfigImpl) Delete(c *resource.Ctx, s *GitConfigSpec, _ struct{}) error
 // a commit.
 type GitRepoSpec struct {
 	URL    string `hcl:"url" json:"url" doc:"Repository URL."`
-	Path   string `hcl:"path" json:"path" doc:"Absolute path of the checkout. Its parent directory must exist. An empty directory there, such as one a directory resource gives to user where they could not make it, is cloned into: it must belong to user."`
+	Path   string `hcl:"path" json:"path" doc:"Absolute path of the checkout. Its parent directory must exist. The checkout's directory is made for user, also where they could not make it themselves, with permissions 0755. For others, manage it with a directory resource and refer to its path: an empty directory that belongs to user is cloned into."`
 	Branch string `hcl:"branch,optional" json:"branch" doc:"Branch to track: every apply moves the checkout to the branch's latest commit. Default \"main\", unless tag or commit is set."`
 	Tag    string `hcl:"tag,optional" json:"tag,omitempty" doc:"Check out this tag's commit, detached, instead of a branch. When the tag is moved in the repository, the next apply follows it. Set only one of branch, tag and commit."`
 	Commit string `hcl:"commit,optional" json:"commit,omitempty" doc:"Check out this commit, detached, instead of a branch: its full ID, 40 (or, in a SHA-256 repository, 64) lowercase hexadecimal digits. Plans do not contact the repository for it. Set only one of branch, tag and commit."`
@@ -425,7 +425,8 @@ func (gitRepoImpl) Create(c *resource.Ctx, s *GitRepoSpec, existing *gitRepoObse
 }
 
 // cloneRepo clones the repository where Read found nothing, or an empty
-// directory: inDir says which. When it fails, that is what it leaves.
+// directory: inDir says which. When it fails, that is what it leaves. tend
+// makes a missing directory: the user may not write its parent, such as /srv.
 func cloneRepo(c *resource.Ctx, s *GitRepoSpec) (inDir bool, err error) {
 	if err := checkParent(s.Path); err != nil {
 		return false, err
@@ -437,38 +438,41 @@ func cloneRepo(c *resource.Ctx, s *GitRepoSpec) (inDir bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	if inDir = fi != nil; inDir {
-		// git works only in a directory of the user it runs as.
-		a, err := needAccount(c, s.User)
-		if err != nil {
-			return false, err
-		}
-		if uid := statOf(fi).Uid; int(uid) != a.UID {
-			return false, fmt.Errorf("%s is empty, but belongs to %s, and %s clones into it: give it to %s, with a directory resource in depends_on", s.Path, userName(uid), s.User, s.User)
-		}
+	a, err := needAccount(c, s.User)
+	if err != nil {
+		return false, err
 	}
 	c.Logf("git clone %s", s.URL)
+	if fi == nil {
+		return false, inNewDir(s.Path, a, func() error { return cloneInto(c, s) })
+	}
+	// git works only in a directory of the user it runs as.
+	if uid := statOf(fi).Uid; int(uid) != a.UID {
+		return true, fmt.Errorf("%s is empty, but belongs to %s, and %s clones into it: give it to %s, with a directory resource in depends_on", s.Path, userName(uid), s.User, s.User)
+	}
+	return true, cloneInto(c, s)
+}
+
+// cloneInto clones the repository into the empty directory at the path, and
+// leaves that empty when it fails.
+func cloneInto(c *resource.Ctx, s *GitRepoSpec) error {
 	if !s.pinned() {
 		// git removes what a failed clone made.
 		_, err := gitAs(c, s.User, "clone", "--branch", s.Branch, s.URL, s.Path)
-		return inDir, err
+		return err
 	}
 	if _, err := gitAs(c, s.User, "clone", "--no-checkout", s.URL, s.Path); err != nil {
-		return inDir, err
+		return err
 	}
 	if err := checkOut(c, s, "origin"); err != nil {
 		// The next plan must not adopt half a checkout.
-		return inDir, errors.Join(err, removeClone(s.Path, inDir))
+		return errors.Join(err, clearDir(s.Path))
 	}
-	return inDir, nil
+	return nil
 }
 
-// removeClone removes what a clone just made at path, or in the directory
-// there.
-func removeClone(path string, inDir bool) error {
-	if !inDir {
-		return removeTree(path)
-	}
+// clearDir removes everything in the directory at path.
+func clearDir(path string) error {
 	e, err := walkTo(path)
 	if err != nil {
 		return err
@@ -836,7 +840,16 @@ func initBareRepo(c *resource.Ctx, s *GitBareRepoSpec) error {
 	// someone who may write the parent put a repository there since Read,
 	// runs nothing as root. --initial-branch overrides init.defaultBranch.
 	c.Logf("git init --bare %s", s.Path)
-	e, err := walkTo(s.Path)
+	return inNewDir(s.Path, a, func() error {
+		return gitWrite(c, s.Path, "init", "--quiet", "--bare", "--initial-branch="+s.DefaultBranch)
+	})
+}
+
+// inNewDir makes the directory at path, gives it to a, and runs fill, which
+// makes a repository in it. When that fails, the directory goes with everything
+// in it: the next plan must not adopt half a repository.
+func inNewDir(path string, a account, fill func() error) error {
+	e, err := walkTo(path)
 	if err != nil {
 		return err
 	}
@@ -846,13 +859,10 @@ func initBareRepo(c *resource.Ctx, s *GitBareRepoSpec) error {
 		return err
 	}
 	defer d.Close()
-	err = giveNewDir(d, a)
-	if err == nil {
-		err = gitWrite(c, s.Path, "init", "--quiet", "--bare", "--initial-branch="+s.DefaultBranch)
+	if err = giveNewDir(d, a); err == nil {
+		err = fill()
 	}
 	if err != nil {
-		// Everything at the path is what Create made: the next plan must
-		// not adopt half a repository.
 		return errors.Join(err, e.removeAll())
 	}
 	return nil

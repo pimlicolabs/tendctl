@@ -560,6 +560,27 @@ git_repo "app" {
 		}
 		const cloned, empty = "tend-git-app 755 .git f", "tend-git-app 755"
 
+		// Without the directory resource, git_repo makes the directory, in /srv
+		// where the user could not, and it is git_repo's: a clone that fails
+		// leaves none, and removal deletes it.
+		for _, at := range []string{"", `commit = "` + one + `"`} {
+			if err := akApplyErr(h, h.graph(user+repo(`tag = "gone"`))); err == nil {
+				t.Fatal("no error")
+			}
+			want("")
+			h.apply(h.graph(user + repo(at)))
+			want(cloned)
+			if p := h.plan(h.graph(user + repo(at))); !p.Done() {
+				t.Fatalf("not converged: %+v", p)
+			}
+			// A directory resource that comes later adopts it, and keeps it.
+			h.apply(both(after + at))
+			h.apply(h.graph(user + directory("")))
+			want(empty)
+			h.apply(h.graph(user + removed("directory.app", "delete")))
+			want("")
+		}
+
 		for _, attrs := range []string{after, pinned, after + `tag = "v1"`} {
 			if got := summary(h.apply(both(attrs))); got != "user.app:create directory.app:create git_repo.app:create" && got != "directory.app:create git_repo.app:create" {
 				t.Fatalf("got %s", got)
