@@ -380,12 +380,18 @@ func TestReportATestThatRanNowhere(t *testing.T) {
 			}
 			return passed
 		}}
-		r, _, green, out := play(t, t.Context(), f, testsNamed(3), []string{"debian-13", "fedora-45"}, 88)
-		if green || !strings.Contains(out, "NOWHERE  Test1: skipped: because") || strings.Contains(out, "NOWHERE  Test2") {
-			t.Fatalf("green %t\n%s", green, out)
+		tests := testsNamed(3)
+		_, _, green, out := play(t, t.Context(), f, tests, []string{"debian-13", "fedora-45"}, 88)
+		if !green || !strings.Contains(out, "CONTAINER Test1: no droplet runs it: because") {
+			t.Fatalf("a test that can run in a container: green %t\n%s", green, out)
+		}
+		tests[1].droplet, tests[2].droplet = true, true
+		r, _, green, out := play(t, t.Context(), f, tests, []string{"debian-13", "fedora-45"}, 88)
+		if green || !strings.Contains(out, "NOWHERE  Test1: because") || strings.Contains(out, "NOWHERE  Test2") {
+			t.Fatalf("a test that needs a droplet: green %t\n%s", green, out)
 		}
 		// A run of some tests need not cover them all.
-		if !r.report(testsNamed(3), false, 0) {
+		if !r.report(tests, false, 0) {
 			t.Error("a run of some tests is red for a test that skipped itself")
 		}
 	})

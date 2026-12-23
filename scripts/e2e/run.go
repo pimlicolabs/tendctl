@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -397,7 +398,8 @@ func (r *run) timings() map[string]float64 {
 
 // report prints how the run ended, and reports whether it is green. tests are
 // those that were chosen; full is set when they are all there are, on all the
-// images: then each must have run somewhere, and a flaky one is only listed.
+// images: then each must have run or be left to containers, and a flaky one is
+// only listed.
 func (r *run) report(tests []test, full bool, took time.Duration) bool {
 	count := map[outcome]int{}
 	images := map[string][]string{} // of each failed test
@@ -424,7 +426,7 @@ func (r *run) report(tests []test, full bool, took time.Duration) bool {
 		case passed, failed, flaky:
 			ran[j.test] = true
 		case skipped:
-			why[j.test] = "skipped: " + short(j.reason)
+			why[j.test] = short(j.reason)
 		}
 		if j.result == failed {
 			if images[j.test] == nil {
@@ -433,22 +435,26 @@ func (r *run) report(tests []test, full bool, took time.Duration) bool {
 			images[j.test] = append(images[j.test], j.image)
 		}
 	}
-	nowhere := 0
+	// A test that every droplet skipped, and that needs a droplet, is run by
+	// nothing. Others can still run in a container.
+	nowhere, inContainers := 0, 0
 	for _, t := range tests {
-		if ran[t.name] {
-			continue
-		}
-		nowhere++
-		reason, ok := why[t.name]
-		if !ok {
-			reason = "it was never started"
-		}
-		if count[""] == 0 { // else there is no end to them
-			fmt.Fprintf(r.out, "NOWHERE  %s: %s\n", t.name, reason)
+		reason, skippedAll := why[t.name]
+		switch {
+		case ran[t.name]:
+		case skippedAll && !t.droplet:
+			inContainers++
+			fmt.Fprintf(r.out, "CONTAINER %s: no droplet runs it: %s\n", t.name, reason)
+		default:
+			nowhere++
+			if count[""] == 0 { // else there is no end to them
+				fmt.Fprintf(r.out, "NOWHERE  %s: %s\n", t.name, cmp.Or(reason, "it has no image to run on"))
+			}
 		}
 	}
-	fmt.Fprintf(r.out, "%d jobs: %d passed, %d failed, %d flaky, %d skipped, %d not run; %d of %d tests ran nowhere\n",
-		len(r.jobs), count[passed], count[failed], count[flaky], count[skipped], count[""], nowhere, len(tests))
+	fmt.Fprintf(r.out, "%d jobs: %d passed, %d failed, %d flaky, %d skipped, %d not run\n",
+		len(r.jobs), count[passed], count[failed], count[flaky], count[skipped], count[""])
+	fmt.Fprintf(r.out, "%d tests: %d ran nowhere, %d run only in containers\n", len(tests), nowhere, inContainers)
 	fmt.Fprintf(r.out, "%s min, %d droplets, %.0f droplet-minutes, $%.2f\n", clock(took), r.made, r.lived.Minutes(), r.cost)
 	if len(failedTests) > 0 {
 		var on []string
