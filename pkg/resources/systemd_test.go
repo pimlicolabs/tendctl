@@ -3,6 +3,7 @@ package resources
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -92,7 +93,7 @@ func TestDaemonReload(t *testing.T) {
 func TestSystemdServiceDelete(t *testing.T) {
 	needXattr(t, t.TempDir(), "x")
 	const gone = "stop x.service, disable x.service, daemon-reload, reset-failed x.service"
-	const props = "show x.service -p LoadState,UnitFileState,ActiveState,Type"
+	const props = "show x.service -p LoadState,UnitFileState,ActiveState,Type,FragmentPath"
 	for _, k := range []struct {
 		name           string
 		s              SystemdServiceSpec
@@ -164,6 +165,44 @@ func TestSystemdServiceDelete(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// TestCompareInstall: a unit is enabled again only for a section that enables
+// something else, and that names a target or an alias at all.
+func TestCompareInstall(t *testing.T) {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		t.Skip("no systemctl")
+	}
+	const unit = "[Unit]\nWants=x\n[Service]\nExecStart=/bin/x\n"
+	for _, tc := range []struct {
+		name, old, new string
+		relink         bool
+	}{
+		{"other sections", "[Install]\nWantedBy=a.target\n" + unit, "[Service]\nExecStart=/bin/y\n[Install]\nWantedBy=a.target", false},
+		{"comments, blanks and order", unit + "[Install]\n# why\nWantedBy=a.target b.target\nAlias=y.service\n", "[Install]\n\n; x\n Alias = y.service\nWantedBy=b.target\nWantedBy=a.target\n", false},
+		{"a continued line", "[Install]\nWantedBy=a.target \\\n  b.target\n", "[Install]\nWantedBy=a.target b.target\n", false},
+		{"an empty value", "[Install]\nWantedBy=a.target\nWantedBy=\nWantedBy=b.target\n", "[Install]\nWantedBy=b.target\n", false},
+		{"another target", "[Install]\nWantedBy=a.target\n", "[Install]\nWantedBy=b.target\n", true},
+		{"another key", "[Install]\nWantedBy=a.target\n", "[Install]\nRequiredBy=a.target\n", true},
+		{"one more unit", "[Install]\nWantedBy=a.target\n", "[Install]\nWantedBy=a.target\nAlso=x.socket\n", true},
+		{"a specifier", "[Install]\nWantedBy=%p.target\n", "[Install]\nWantedBy=x.target\n", false},
+		{"the first section", unit, "[Install]\nWantedBy=a.target\n", true},
+		{"commented out", "[Install]\nWantedBy=a.target\n", "[Install]\n#WantedBy=a.target\n", false},
+		{"no section", "[Install]\nWantedBy=a.target\n", unit, false},
+		{"other units alone", "[Install]\nWantedBy=a.target\n", "[Install]\nAlso=x.socket\n", false},
+	} {
+		c := &resource.Ctx{Context: t.Context()}
+		var ch unitChange
+		if err := ch.compareInstall(c, "x.service", []byte(tc.old), []byte(tc.new)); err != nil || ch.relink != tc.relink {
+			t.Errorf("%s: relink is %v (%v)", tc.name, ch.relink, err)
+		}
+	}
+
+	t.Setenv("TMPDIR", "/nonexistent")
+	c := &resource.Ctx{Context: t.Context()}
+	if err := new(unitChange).compareInstall(c, "x.service", []byte("[Install]\nWantedBy=a.target\n"), []byte("[Install]\nWantedBy=b.target\n")); err == nil {
+		t.Error("no error without a temporary directory")
 	}
 }
 
