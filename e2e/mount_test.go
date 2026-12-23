@@ -1762,6 +1762,120 @@ mount "` + n + `" {
 	})
 }
 
+// TestMountIdleTimeout: a new x-systemd.idle-timeout applies at once to an
+// automount that has nothing mounted, and touches nothing else on the host.
+// One in use keeps its mount and its old timeout, as logged. Stopping tend at
+// any moment leaves the path with its automount, and the entry it has.
+func TestMountIdleTimeout(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		names := []string{"idle", "used"}
+		unit := func(n string) string { return "mnt-tend\\x2dtimeout\\x2d" + n + ".automount" }
+		for _, n := range names {
+			p := "/mnt/tend-timeout-" + n
+			h.fixture("true", "systemctl stop '"+unit(n)+"' 2>/dev/null; umount -l "+p+" 2>/dev/null; rmdir "+p+" 2>/dev/null; systemctl start local-fs.target")
+		}
+		h.fixture("mkdir -p /var/tmp/tend-timeout && echo src > /var/tmp/tend-timeout/f", "rm -rf /var/tmp/tend-timeout")
+		cfg := func(more string) *graph.Graph {
+			var b strings.Builder
+			for _, n := range names {
+				b.WriteString(`
+mount "` + n + `" {
+  path    = "/mnt/tend-timeout-` + n + `"
+  source  = "/var/tmp/tend-timeout"
+  fstype  = "none"
+  options = ["bind", "x-systemd.automount"` + more + `]
+}`)
+			}
+			return h.graph(b.String())
+		}
+		set := func(v string) string { return `, "x-systemd.idle-timeout=` + v + `"` }
+		// timeout is the idle timeout, in seconds, the kernel has for the
+		// automount of n, "" when the path has none.
+		timeout := func(n string) string {
+			return strings.TrimSpace(h.sh(`awk '$5 == "/mnt/tend-timeout-` + n + `" && / - autofs / { print }' /proc/self/mountinfo | grep -o 'timeout=[0-9]*' | cut -d= -f2`))
+		}
+		h.apply(cfg(set("600")))
+		h.fixture(`printf '[Unit]\nRequires=local-fs.target\n[Service]\nExecStart=/bin/sleep infinity\n' > /run/systemd/system/tend-needs-fs.service && systemctl daemon-reload && systemctl start tend-needs-fs`,
+			"systemctl stop tend-needs-fs; rm /run/systemd/system/tend-needs-fs.service; systemctl daemon-reload")
+		running := "systemctl show -p MainPID,ActiveState tend-needs-fs; systemctl is-active local-fs.target"
+		before := h.sh(running)
+		h.sh("cat /mnt/tend-timeout-used/f")
+		if len(mountedAt(h, "/mnt/tend-timeout-used")) != 2 || timeout("idle") != "600" {
+			t.Fatalf("used: %q; idle: %s", mountedAt(h, "/mnt/tend-timeout-used"), timeout("idle"))
+		}
+
+		// More changes in a row than systemd allows a unit starts.
+		for _, k := range []struct{ more, want string }{
+			{set("300"), "300"}, {set("5min20s"), "320"}, {"", "0"}, {set("200"), "200"}, {set("210"), "210"}, {set("220"), "220"}, {set("230"), "230"},
+		} {
+			g := cfg(k.more)
+			logs, err := mountApplyLogs(h, g)
+			if err != nil {
+				t.Fatalf("%s: %v", k.more, err)
+			}
+			if got := timeout("idle"); got != k.want {
+				t.Fatalf("%s: timeout %q, want %s", k.more, got, k.want)
+			}
+			if got := timeout("used"); got != "600" || len(mountedAt(h, "/mnt/tend-timeout-used")) != 2 {
+				t.Fatalf("%s: used: timeout %q, mounts %q", k.more, got, mountedAt(h, "/mnt/tend-timeout-used"))
+			}
+			if !strings.Contains(logs, "the new x-systemd.idle-timeout of /mnt/tend-timeout-used applies when its automount next starts") || strings.Contains(logs, "timeout-idle") {
+				t.Fatalf("%s: logged %q", k.more, logs)
+			}
+			if p := h.plan(g); !p.Empty() || p.HasDrift() {
+				t.Fatalf("%s: plan %+v", k.more, p)
+			}
+			if got := h.sh(running); got != before {
+				t.Fatalf("%s: was %s, now %s", k.more, before, got)
+			}
+		}
+		// Another option leaves the automount as it is.
+		h.apply(cfg(set("230") + `, "noexec"`))
+		if got := timeout("idle"); got != "230" {
+			t.Fatalf("timeout %q", got)
+		}
+
+		// Stopped at any moment.
+		const wait = 70 * time.Millisecond
+		stopped, restarted := 0, 0
+		for i := range 16 {
+			value := strconv.Itoa(700 + i)
+			ctx, cancel := context.WithCancel(context.Background())
+			_, err := h.target.Apply(ctx, cfg(set(value)), nil, func(e engine.Event) {
+				if e.Kind == "start" && e.Address == "mount.idle" {
+					time.AfterFunc(time.Duration(i)*wait, cancel)
+				}
+			})
+			cancel()
+			if err != nil {
+				stopped++
+			}
+			entry := h.sh("grep ' /mnt/tend-timeout-idle ' /etc/fstab")
+			if got := timeout("idle"); got == "" || !strings.Contains(entry, "idle-timeout="+got+",") && !strings.Contains(entry, "idle-timeout="+got+" ") {
+				t.Fatalf("stopped after %v (%v): timeout %q, entry %s", time.Duration(i)*wait, err, got, entry)
+			}
+			if timeout("idle") == value {
+				restarted++
+			}
+			if got := h.sh(running); got != before {
+				t.Fatalf("stopped after %v: was %s, now %s", time.Duration(i)*wait, before, got)
+			}
+		}
+		if stopped == 0 || restarted == 0 || restarted == 16 {
+			t.Errorf("of 16 applies, %d were stopped, and %d restarted the automount", stopped, restarted)
+		}
+		t.Logf("of 16 applies, %d were stopped, and %d restarted the automount", stopped, restarted)
+		h.sh("cat /mnt/tend-timeout-idle/f")
+		h.apply(h.graph(""))
+		for _, n := range names {
+			if got := mountedAt(h, "/mnt/tend-timeout-"+n); len(got) != 0 || h.exists("/mnt/tend-timeout-"+n) {
+				t.Fatalf("%s left: %q", n, got)
+			}
+		}
+	})
+}
+
 // TestMountAdoptedPasswordHidden: a CIFS entry written by hand with a
 // password, which a mount moves to credentials=, as Normalize says to:
 // plans and state show the password as its SHA-256 (conventions 3.8).
@@ -1910,5 +2024,49 @@ swap_file "s" {
 				t.Fatalf("%s left", k.ignored)
 			}
 		}
+	})
+}
+
+// Someone who uses an automounted path while its idle timeout changes waits
+// for the mount that systemd is making for them, and gets it: the automount is
+// not restarted under it.
+func TestMountIdleTimeoutWhileMounting(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		const path = "/mnt/tend-mounting"
+		unit := func(suffix string) string { return "'mnt-tend\\x2dmounting." + suffix + "'" }
+		// A filesystem that takes three seconds to mount.
+		h.fixture(`printf '#!/bin/sh\ncase "$*" in *remount*) exec mount -i -t tmpfs "$@";; esac\nsleep 3\nexec mount -i -t tmpfs tmpfs "$2"\n' > /sbin/mount.tendslow && chmod 755 /sbin/mount.tendslow`,
+			"systemctl stop "+unit("automount")+"; umount -l "+path+"; rm -f /sbin/mount.tendslow /tmp/tend-reader; rmdir "+path+"; true")
+		cfg := func(timeout int) *graph.Graph {
+			return h.graph(fmt.Sprintf(`
+mount "slow" {
+  path    = %q
+  source  = "tmpfs"
+  fstype  = "tendslow"
+  options = ["x-systemd.automount", "x-systemd.idle-timeout=%d"]
+}`, path, timeout))
+		}
+		h.apply(cfg(600))
+		for i := range 4 {
+			// As soon as the entry changes, before the automount is looked at.
+			timeout := 300 + i
+			h.sh(fmt.Sprintf(`rm -f /tmp/tend-reader; nohup sh -c 'until grep -q idle-timeout=%d /etc/fstab; do sleep 0.01; done; ls %s; echo rc=$? > /tmp/tend-reader' >/dev/null 2>&1 </dev/null &`, timeout, path))
+			logs, err := mountApplyLogs(h, cfg(timeout))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := h.sh("for i in $(seq 100); do test -e /tmp/tend-reader && exec cat /tmp/tend-reader; sleep 0.1; done; echo none"); got != "rc=0\n" {
+				t.Fatalf("the reader got %q; logged %q", got, logs)
+			}
+			if !strings.Contains(logs, "applies when its automount next starts, at the next boot at the latest: tmpfs is in use now") {
+				t.Fatalf("logged %q", logs)
+			}
+			if m := mountedAt(h, path); len(m) != 2 || !strings.HasPrefix(m[0], "autofs") {
+				t.Fatalf("mounts %q", m)
+			}
+			h.sh("umount " + path)
+		}
+		h.apply(h.graph(""))
 	})
 }

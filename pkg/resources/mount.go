@@ -26,7 +26,7 @@ type MountSpec struct {
 	Path      string   `hcl:"path" json:"path" doc:"Absolute path of the mount point. A missing one is created, mode 0755, when tend mounts it, and deleted, if empty, when the resource is removed. Only root may be able to change the path, not a user, as in their home: mount elsewhere and lead there with a symlink resource."`
 	Source    string   `hcl:"source" json:"source" doc:"What to mount, as fstab writes it: \"/dev/vdb1\", \"UUID=...\", \"LABEL=...\", \"host:/export\" for NFS, \"//host/share\" for CIFS, a directory for a bind mount, an image file, or \"tmpfs\". A network share is written as the kernel lists it (findmnt -no SOURCE), without the symlinks an NFS server follows inside its export."`
 	FSType    string   `hcl:"fstype" json:"fstype" doc:"Filesystem type: \"ext4\", \"xfs\", \"nfs\", \"cifs\", \"tmpfs\", or \"none\" for a bind mount."`
-	Options   []string `hcl:"options,optional" json:"options,omitempty" doc:"Mount options, one per element, as in fstab: [\"noatime\", \"nofail\"]. A change remounts the filesystem; when the kernel refuses the remount, or an option of the filesystem is dropped, which a remount keeps, tend unmounts and mounts it. A change never unmounts tmpfs, which would delete its files: a remount the kernel refuses fails, and a dropped option stays until the next mount, as on a busy filesystem. Adding x-systemd.automount unmounts the filesystem and starts its automount; for tmpfs and a busy filesystem, that waits for the next boot. Dropping x-systemd.automount stops the automount, which unmounts what it mounted, unless that is tmpfs: then it fails. Default [\"defaults\"]."`
+	Options   []string `hcl:"options,optional" json:"options,omitempty" doc:"Mount options, one per element, as in fstab: [\"noatime\", \"nofail\"]. A change remounts the filesystem; when the kernel refuses the remount, or an option of the filesystem is dropped, which a remount keeps, tend unmounts and mounts it. A change never unmounts tmpfs, which would delete its files: a remount the kernel refuses fails, and a dropped option stays until the next mount, as on a busy filesystem. Adding x-systemd.automount unmounts the filesystem and starts its automount; for tmpfs and a busy filesystem, that waits for the next boot. A new x-systemd.idle-timeout restarts an automount that has nothing mounted; for one in use, it waits for the automount's next start, at the next boot at the latest. Dropping x-systemd.automount stops the automount, which unmounts what it mounted, unless that is tmpfs: then it fails. Default [\"defaults\"]."`
 	Passno    int      `hcl:"passno,optional" json:"passno,omitempty" doc:"fsck order at boot: 0 (never, the default), 1 for the root filesystem, 2 for the others."`
 	FstabOnly bool     `hcl:"fstab_only,optional" json:"fstab_only,omitempty" doc:"Only write the fstab line: tend neither mounts nor unmounts the filesystem, as for removable media."`
 }
@@ -110,6 +110,20 @@ func hasOption(options []string, names ...string) bool {
 
 func (s *MountSpec) bind() bool      { return hasOption(s.Options, "bind", "rbind") }
 func (s *MountSpec) automount() bool { return hasOption(s.Options, "x-systemd.automount") }
+
+// sameIdleTimeout reports whether two lists of options say the same about
+// how long an automount leaves what it mounted unused before it unmounts it.
+func sameIdleTimeout(a, b []string) bool {
+	of := func(options []string) (values []string) {
+		for _, o := range options {
+			if strings.HasPrefix(o, "x-systemd.idle-timeout=") {
+				values = append(values, o)
+			}
+		}
+		return values
+	}
+	return slices.Equal(of(a), of(b))
+}
 
 // line is the spec's fstab line, escaped, in the form fstabEntry shows.
 func (s *MountSpec) line() string {
@@ -369,8 +383,8 @@ func stopAutomount(c *resource.Ctx, path string) error {
 // fstab line already written: something else on top is unmounted, then
 // the line is mounted (an automount is started); a mount of the source
 // whose entry changed from one with the options old (nil: none) takes the
-// new one (switchOnAutomount, remount). It returns the topmost directory it made, and whether
-// it unmounted anything.
+// new one (restartAutomount, switchOnAutomount, remount). It returns the
+// topmost directory it made, and whether it unmounted anything.
 func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (created string, unmounted bool, err error) {
 	top, matched, err := s.top(c)
 	if err != nil {
@@ -415,9 +429,15 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 			return created, unmounted, err
 		}
 		return created, unmounted, s.checkListed(c)
-	case changed && top.FSType != "autofs":
+	case changed && top.FSType == "autofs":
+		if sameIdleTimeout(old, s.Options) || !systemdBooted() {
+			return "", unmounted, nil // the next mount takes the entry
+		}
+		again, err := restartAutomount(c, s)
+		return "", unmounted || again || err != nil, err
+	case changed:
 		if s.automount() && systemdBooted() {
-			again, err := switchOnAutomount(c, s, top)
+			again, err := switchOnAutomount(c, s, top, old)
 			if again || err != nil {
 				return "", unmounted || again, err
 			}
@@ -432,11 +452,18 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 // written, while its source, top, is mounted without one. systemd starts
 // none over a mount, so the source is unmounted first, and mounted when it
 // is used. One that is busy or memory-backed stays mounted, and the
-// automount starts at the next boot, as logged (conventions 3.14). It
+// automount starts at the next boot, as logged (conventions 3.14). So does a
+// new idle timeout wait, when the automount runs already: top is what it
+// mounted, and restarting it would take that away from who uses it. It
 // reports whether it unmounted.
-func switchOnAutomount(c *resource.Ctx, s *MountSpec, top *mountInfo) (bool, error) {
-	if _, on, err := automounted(s.Path); err != nil || on {
-		return false, err // it runs: top is what it mounted
+func switchOnAutomount(c *resource.Ctx, s *MountSpec, top *mountInfo, old []string) (bool, error) {
+	if _, on, err := automounted(s.Path); err != nil {
+		return false, err
+	} else if on {
+		if !sameIdleTimeout(old, s.Options) {
+			idleTimeoutWaits(c, s)
+		}
+		return false, nil
 	}
 	why := ""
 	if slices.Contains(memoryFilesystems, top.FSType) {
@@ -450,6 +477,54 @@ func switchOnAutomount(c *resource.Ctx, s *MountSpec, top *mountInfo) (bool, err
 	}
 	c.Logf("the automount of %s starts at the next boot: %s", s.Path, why)
 	return false, nil
+}
+
+// idleTimeoutWaits logs that the spec's new idle timeout is not in force yet.
+func idleTimeoutWaits(c *resource.Ctx, s *MountSpec) {
+	c.Logf("the new x-systemd.idle-timeout of %s applies when its automount next starts, at the next boot at the latest: %s is in use now", s.Path, s.Source)
+}
+
+// mountUsed reports whether systemd mounts something at path, or has it mounted
+// or unmounts it: someone used the path since tend looked, and waits for the
+// mount. Without its automount they would get an error.
+func mountUsed(c *resource.Ctx, path string) (bool, error) {
+	unit, err := unitName(c, path, "mount")
+	if err != nil {
+		return false, err
+	}
+	out, err := c.Output(resource.Command{Name: "systemctl", Args: []string{"show", "-p", "ActiveState", unit}})
+	if err != nil {
+		return false, err
+	}
+	_, state, _ := strings.Cut(strings.TrimSpace(out), "=")
+	return state != "inactive" && state != "failed", nil
+}
+
+// restartAutomount restarts the automount of the spec's entry, which has
+// nothing mounted: the kernel takes its idle timeout only when it starts. It
+// reports whether it did: one that someone uses by now is left, as logged, so
+// that is asked last. systemd does both halves as one job, which goes on when
+// tend is stopped or lost, so the path is not left without its automount. It
+// must not fail for the starts before it, of which systemd allows 5 in 10 s:
+// reset-failed forgets them. The job is the automount's alone: without nofail
+// in the entry, local-fs.target requires it, and would restart too, with every
+// service that requires that.
+func restartAutomount(c *resource.Ctx, s *MountSpec) (bool, error) {
+	if err := systemctlUnit(c, "reset-failed", s.Path, "automount"); err != nil {
+		return false, err
+	}
+	if used, err := mountUsed(c, s.Path); err != nil || used {
+		if used {
+			idleTimeoutWaits(c, s)
+		}
+		return false, err
+	}
+	unit, err := unitName(c, s.Path, "automount")
+	if err != nil {
+		return false, err
+	}
+	_, err = c.Run(resource.Command{Name: "systemctl", Args: []string{"restart", "--job-mode=ignore-dependencies", unit}, Finish: true})
+	return true, err
 }
 
 // automounted reports whether an automount's autofs is mounted at path,

@@ -54,7 +54,7 @@ esac`,
 			func(c *resource.Ctx) error {
 				mountinfoAt(t, "40 1 0:50 / /x rw - nfs4 srv:/a rw\n")
 				s := &MountSpec{Path: "/x", Source: "srv:/a", FSType: "nfs4", Options: []string{"x-systemd.automount"}}
-				_, err := switchOnAutomount(c, s, &mountInfo{FSType: "nfs4", ID: 40, Point: "/x", Source: "srv:/a"})
+				_, err := switchOnAutomount(c, s, &mountInfo{FSType: "nfs4", ID: 40, Point: "/x", Source: "srv:/a"}, nil)
 				return err
 			}, "/x"},
 		{"whether ufw is loaded while off at boot", "ufw", `case "$1" in status) ` + slow + `;; esac`,

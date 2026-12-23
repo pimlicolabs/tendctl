@@ -923,12 +923,15 @@ func TestMountTopReadsMountinfo(t *testing.T) {
 // fakeSystemctl puts systemctl and systemd-escape on PATH: systemctl logs
 // to log as fakeMount does, and its stop writes the file
 // $TEND_AFTER_STOP over $TEND_MOUNTINFO, as stopping an automount
-// unmounts what it mounted. Every unit is "tend-m.<suffix>".
+// unmounts what it mounted, and the verb $TEND_FAIL_SYSTEMCTL fails. Every
+// unit is "tend-m.<suffix>".
 func fakeSystemctl(t *testing.T, log string) {
 	t.Helper()
 	dir := t.TempDir()
 	for name, script := range map[string]string{
-		"systemctl":      "echo \"systemctl $*\" >> " + log + "\n" + `if [ "$1" = stop ] && [ -n "$TEND_AFTER_STOP" ]; then cat "$TEND_AFTER_STOP" > "$TEND_MOUNTINFO"; fi`,
+		"systemctl": "echo \"systemctl $*\" >> " + log + "\n" + `if [ "$1" = stop ] && [ -n "$TEND_AFTER_STOP" ]; then cat "$TEND_AFTER_STOP" > "$TEND_MOUNTINFO"; fi
+if [ "$1" = show ]; then echo "ActiveState=${TEND_UNIT_STATE:-inactive}"; fi
+if [ "$1" = "$TEND_FAIL_SYSTEMCTL" ]; then echo "Job failed"; exit 1; fi`,
 		"systemd-escape": `echo "tend-m.${2#--suffix=}"`,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
@@ -1108,6 +1111,75 @@ func TestMountAutomountSwitchedOn(t *testing.T) {
 		}
 		if b, _ := os.ReadFile(fstab); string(b) != s.line()+"\n" {
 			t.Errorf("%s: fstab %q", k.name, b)
+		}
+	}
+}
+
+// TestMountIdleTimeout: a new idle timeout restarts an automount that has
+// nothing mounted, and waits, as logged, for one in use. When the restart
+// fails, the entry is put back and the automount started again.
+func TestMountIdleTimeout(t *testing.T) {
+	dir := t.TempDir()
+	bootedAt(t, dir)
+	log := fakeMount(t)
+	fakeSystemctl(t, log)
+	fstab := filepath.Join(dir, "fstab")
+	fstabAt(t, fstab)
+	point := filepath.Join(dir, "m")
+	idle := "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n40 2 0:50 / " + point + " rw - autofs systemd-1 rw,fd=5,timeout=600,direct\n"
+	used := idle + "41 40 0:51 / " + point + " rw - nfs4 127.0.0.1:/srv/x rw\n"
+	const reload, reset, start = "systemctl daemon-reload", "systemctl reset-failed tend-m.automount", "systemctl start tend-m.automount"
+	const show, restart = "systemctl show -p ActiveState tend-m.mount", "systemctl restart --job-mode=ignore-dependencies tend-m.automount"
+	remount := "mount -o remount,relatime --target " + point
+	waits := "the new x-systemd.idle-timeout of " + point + " applies when its automount next starts, at the next boot at the latest: 127.0.0.1:/srv/x is in use now"
+	for _, k := range []struct {
+		name, mounts, fail, old, options string
+		cmds                             []string
+		logged, err                      string
+	}{
+		{"idle", idle, "", "x-systemd.idle-timeout=600", "x-systemd.idle-timeout=300", []string{reload, reset, show, restart}, "", ""},
+		{"added", idle, "", "_netdev", "x-systemd.idle-timeout=300", []string{reload, reset, show, restart}, "", ""},
+		{"dropped", idle, "", "x-systemd.idle-timeout=600", "_netdev", []string{reload, reset, show, restart}, "", ""},
+		{"the same", idle, "", "x-systemd.idle-timeout=600", "x-systemd.idle-timeout=600,_netdev", []string{reload}, "", ""},
+		{"used", used, "", "x-systemd.idle-timeout=600", "x-systemd.idle-timeout=300", []string{reload, remount}, waits, ""},
+		{"being mounted", idle, "activating", "x-systemd.idle-timeout=600", "x-systemd.idle-timeout=300", []string{reload, reset, show}, waits, ""},
+		{"used, the same", used, "", "x-systemd.idle-timeout=600", "x-systemd.idle-timeout=600,_netdev", []string{reload, remount}, "", ""},
+		{"fails", idle, "restart", "x-systemd.idle-timeout=600", "x-systemd.idle-timeout=300", []string{reload, reset, show, restart, reload, start}, "", "Job failed"},
+	} {
+		t.Setenv("TEND_FAIL_SYSTEMCTL", k.fail)
+		t.Setenv("TEND_UNIT_STATE", "")
+		if k.fail == "activating" {
+			t.Setenv("TEND_UNIT_STATE", k.fail)
+		}
+		line := func(options string) string {
+			return "127.0.0.1:/srv/x " + point + " nfs x-systemd.automount," + options + " 0 0\n"
+		}
+		if err := os.WriteFile(fstab, []byte(line(k.old)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mountinfoAt(t, k.mounts)
+		var logged []string
+		c := &resource.Ctx{Context: context.Background(), Log: func(m string) { logged = append(logged, m) }}
+		s := &MountSpec{Path: point, Source: "127.0.0.1:/srv/x", FSType: "nfs", Options: strings.Split("x-systemd.automount,"+k.options, ",")}
+		cur, _, err := (mountImpl{}).Read(c, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		left := line(k.options)
+		if k.err != "" {
+			left = line(k.old)
+		}
+		if err := (mountImpl{}).Update(c, s, cur, mountData{}); (err == nil) != (k.err == "") || err != nil && !strings.Contains(err.Error(), k.err) {
+			t.Errorf("%s: err = %v, want %q", k.name, err, k.err)
+		}
+		if got := mountRan(t, log); !reflect.DeepEqual(got, k.cmds) {
+			t.Errorf("%s: ran %q, want %q", k.name, got, k.cmds)
+		}
+		if got := strings.Join(logged, "\n"); got != k.logged {
+			t.Errorf("%s: logged %q, want %q", k.name, got, k.logged)
+		}
+		if b, _ := os.ReadFile(fstab); string(b) != left {
+			t.Errorf("%s: fstab %q, want %q", k.name, b, left)
 		}
 	}
 }
