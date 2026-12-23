@@ -139,7 +139,7 @@ download "ttyd" {
 	})
 }
 
-func TestAptRepositoryAndPackages(t *testing.T) {
+func TestAptRepositoryLifecycle(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		key, err := os.ReadFile("testdata/github-cli.asc")
 		if err != nil {

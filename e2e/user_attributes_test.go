@@ -118,7 +118,7 @@ func uaEL8(h *host) bool {
 	return h.family == "rhel" && h.os.ID != "fedora" && (h.os.VersionID == "8" || strings.HasPrefix(h.os.VersionID, "8."))
 }
 
-func TestUserAttributes(t *testing.T) {
+func TestUserLifecycle(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		cfg := func(attrs string) *graph.Graph {
 			return h.graph(`

@@ -252,9 +252,9 @@ firewall_port "telnet" {
 	})
 }
 
-// TestFirewallPortSaved: ports saved with the firewall off, as on
+// TestFirewallPortLifecycle: ports saved with the firewall off, as on
 // containers, or through a running firewalld on a droplet.
-func TestFirewallPortSaved(t *testing.T) {
+func TestFirewallPortLifecycle(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		fwInstall(h)
 		// A rule made by hand, with a comment on ufw.

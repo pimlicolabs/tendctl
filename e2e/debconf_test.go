@@ -95,9 +95,9 @@ func dcDrift(p *engine.Plan, address string) []string {
 	return nil
 }
 
-// TestDebconfAnswer: answers to questions no package registered, their
+// TestDebconfLifecycle: answers to questions no package registered, their
 // drift, an update, and their removal, which leaves them.
-func TestDebconfAnswer(t *testing.T) {
+func TestDebconfLifecycle(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		h.fixture("true", dcForget("tend-e2e-debconf/string", "tend-e2e-debconf/odd", "tend-e2e-debconf/boolean", "tend-e2e-debconf/multi"))
 		cfg := func(str string) string {
