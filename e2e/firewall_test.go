@@ -190,7 +190,7 @@ func fwLoadErr(h *host, src string) string {
 }
 
 // TestFirewallInstallsToolFirst: the tool and a firewall_port in one
-// apply, through E6's cross-family depends_on.
+// apply, through a depends_on that names each family's tool.
 func TestFirewallInstallsToolFirst(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		if fwInstalled(h) {

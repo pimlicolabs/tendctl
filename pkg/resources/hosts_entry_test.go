@@ -276,7 +276,7 @@ func TestConvergeNames(t *testing.T) {
 		{name: "case", in: "10.0.0.10 DB.Internal\n", r: hrule(t, "10.0.0.10", "db.internal"), want: "10.0.0.10 db.internal\n"},
 		{name: "crlf", in: "a\r\n10.0.0.11 db\r\n10.0.0.12 x db\r\n", r: db, want: "a\r\n10.0.0.10 db.internal db\r\n10.0.0.12 x\r\n"},
 		{name: "last line without newline replaced", in: "a\n10.0.0.11 db", r: db, want: "a\n10.0.0.10 db.internal db"},
-		{name: "the card's adoption", in: "a\n10.0.0.10\tDB.tend.test # legacy\n10.0.0.11 db.tend.test\n10.0.0.12 x.tend.test db.tend.test\nfd00::10 db.tend.test\n",
+		{name: "several lines name it", in: "a\n10.0.0.10\tDB.tend.test # legacy\n10.0.0.11 db.tend.test\n10.0.0.12 x.tend.test db.tend.test\nfd00::10 db.tend.test\n",
 			r:    hrule(t, "10.0.0.20", "db.tend.test"),
 			want: "a\n10.0.0.20 db.tend.test\n10.0.0.12 x.tend.test\nfd00::10 db.tend.test\n"},
 		{name: "localhost on RHEL", in: "127.0.0.1   localhost localhost.localdomain localhost4 localhost4.localdomain4\n::1         localhost localhost.localdomain localhost6 localhost6.localdomain6\n",

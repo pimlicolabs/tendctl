@@ -452,8 +452,8 @@ git push -q `+repo+` HEAD:main 2>&1`)).CombinedOutput()
 }
 
 // TestGitBareRepoShared: a shared repository (git init --shared=group,
-// whose members push to it), adopted with ignore_changes = ["owners"], as
-// the card's edge case says. The adoption gives the user what others own
+// whose members push to it), adopted with ignore_changes = ["owners"].
+// The adoption gives the user what others own
 // and keeps every group, so members keep pushing; an update of
 // default_branch leaves the entries members pushed since theirs.
 func TestGitBareRepoShared(t *testing.T) {

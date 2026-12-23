@@ -226,8 +226,8 @@ func TestParsePipxMetadata(t *testing.T) {
 	}
 }
 
-// pipxTestUser is the user tests run as, whom E9 can switch to without
-// privileges.
+// pipxTestUser is the user tests run as, whom a command can switch
+// to without privileges.
 func pipxTestUser(t *testing.T) string {
 	t.Helper()
 	me, err := user.Current()

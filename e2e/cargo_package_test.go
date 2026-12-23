@@ -899,7 +899,7 @@ cargo_package "t" {
 
 // A crate a person installed from a URL with a token in it, as for a
 // private repository: cargo records the URL as given. tend's plans, state
-// and logs never show the token (conventions 3.8): it reads the source
+// and logs never show the token: it reads the source
 // without it and builds from there, with git's own credentials.
 func TestCargoPackageAdoptedCredentials(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
@@ -918,7 +918,7 @@ func TestCargoPackageAdoptedCredentials(t *testing.T) {
 			" && { (cd "+srv+" && exec python3 -m http.server 18999 --bind 127.0.0.1) </dev/null >/dev/null 2>&1 & }"+
 			" && for i in $(seq 20); do git ls-remote -q http://"+remote+" >/dev/null 2>&1 && break; sleep 0.5; done && git ls-remote -q http://"+remote+" >/dev/null",
 			"pkill -f 'http[.]server 18999'; rm -rf "+srv)
-		// git's own fetch, as the card says for private repositories (and
+		// git's own fetch, as a private repository needs (and
 		// cargo's own does not speak dumb HTTP).
 		h.fixture("test ! -e /root/.cargo/config.toml && mkdir -p /root/.cargo && printf '[net]\\ngit-fetch-with-cli = true\\n' > /root/.cargo/config.toml",
 			"rm -f /root/.cargo/config.toml")

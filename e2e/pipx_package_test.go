@@ -861,8 +861,7 @@ pipx_package "d" {
 }
 
 // A rebuild that fails, here as the index is out of reach, puts the
-// environment back as it was: nothing is installed again (conventions
-// 3.11).
+// environment back as it was: nothing is installed again.
 func TestPipxPackageRebuildIndexDown(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		pipxTool(h)

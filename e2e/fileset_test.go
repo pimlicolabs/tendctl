@@ -829,7 +829,7 @@ func TestDirectoryMirrorMovesIntoItself(t *testing.T) {
 func TestDirectoryMirrorAdoptedLeavesPurging(t *testing.T) {
 	// Adopted entries of every kind leave a purging mirror, an adopted
 	// directory holding a created file among them: one apply forgets them,
-	// then purges them, as it does one that is deleted (E4).
+	// then purges them, as it does one that is deleted.
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const dest = "/opt/tend-e4"
 		h.fixture("mkdir -p "+dest+"/olddir && echo orig > "+dest+"/f && ln -s /etc "+dest+"/l1 && ln -s /etc "+dest+"/l2",

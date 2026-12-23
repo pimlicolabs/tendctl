@@ -9,3 +9,5 @@
 - Prefer established, well-maintained libraries when they reduce overall complexity or improve reliability. Do not reimplement common functionality without a clear reason.
 - Make architectural decisions for the long term. Do not accept a stopgap that only works for now and is meant to be replaced later.
 - Propose best practices, even when they require refactoring.
+
+Before you add or change a resource type, read [CONTRIBUTING.md](CONTRIBUTING.md): the rules the types share.
