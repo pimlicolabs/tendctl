@@ -219,7 +219,7 @@ file "unit" {
   path    = "` + file + `"
   content = "[Service]\nExecStart=/usr/bin/sleep 10001\n[Install]\nWantedBy=multi-user.target\n"
 }`)
-		if got := summary(h.apply(g)); got != "file.unit:create(adopt)" {
+		if got := summary(h.apply(g)); got != "file.unit:create" {
 			t.Fatalf("got %s", got)
 		}
 		if got := attrSorted(summary(h.apply(h.graph(removed("file.unit", "forget"))))); got != "file.unit:forget systemd_service.s:delete" {
@@ -227,6 +227,130 @@ file "unit" {
 		}
 		if got := h.sh("systemctl is-enabled tend-handed"); got != "enabled\n" || !h.exists(file) || sleeping(h, "tend-handed") != "10001" {
 			t.Fatalf("state: %q, file there: %v, sleeps for %q", got, h.exists(file), sleeping(h, "tend-handed"))
+		}
+	})
+}
+
+// A unit file that went from a file resource to unit_file is tend's own, whether
+// the service was in the config before, up or down, or not: removing it stops
+// the unit and deletes the file without a decision.
+func TestSystemdUnitFileFromAFile(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const path = "/etc/systemd/system/tend-inlined.service"
+		h.fixture("true", "systemctl disable --now tend-inlined; rm -f "+path+"; systemctl daemon-reload")
+		unit := func(sleep string) string {
+			return `[Service]\nExecStart=/usr/bin/sleep ` + sleep + `\n[Install]\nWantedBy=multi-user.target\n`
+		}
+		service := func(running, sleep string) string {
+			src := `
+systemd_service "s" {
+  name    = "tend-inlined"
+  enabled = false
+  running = ` + running + `
+`
+			if sleep != "" {
+				src += `  unit_file = "` + unit(sleep) + "\"\n"
+			}
+			return src + "}\n"
+		}
+		file := `
+file "unit" {
+  path    = "` + path + `"
+  content = "` + unit("10001") + `"
+}`
+		reload := func(src string) string {
+			return file + strings.Replace(src, "\n}", "\n  depends_on = [exec.reload]\n}", 1) + `
+exec "reload" {
+  command      = "systemctl daemon-reload"
+  unless       = "systemctl cat tend-inlined"
+  irreversible = true
+  depends_on   = [file.unit]
+}`
+		}
+		for _, tc := range []struct{ name, before, running, sleep string }{
+			{"new", file, "true", "10001"},
+			{"new, another text", file, "true", "10002"},
+			{"up", reload(service("true", "")), "true", "10001"},
+			{"up, another text", reload(service("true", "")), "true", "10002"},
+			{"down", reload(service("false", "")), "false", "10001"},
+			{"down, another text", reload(service("false", "")), "false", "10002"},
+		} {
+			h.apply(h.graph(tc.before))
+			p := h.apply(h.graph(service(tc.running, tc.sleep)))
+			if got := summary(p); strings.Contains(got, "adopt") {
+				t.Fatalf("%s: got %s", tc.name, got)
+			}
+			want := ""
+			if tc.running == "true" {
+				want = tc.sleep
+			}
+			if got := sleeping(h, "tend-inlined"); got != want || !h.exists(path) {
+				t.Fatalf("%s: sleeps for %q", tc.name, got)
+			}
+			if got := summary(h.apply(h.graph(""))); got != "systemd_service.s:delete" {
+				t.Fatalf("%s: got %s", tc.name, got)
+			}
+			if got := strings.TrimSpace(h.sh("systemctl show -p LoadState --value tend-inlined")); got != "not-found" || h.exists(path) {
+				t.Fatalf("%s: left: %s", tc.name, got)
+			}
+		}
+
+		// The unit was there before the file, a package's or an instance of
+		// one's template: what becomes of it needs a decision.
+		for _, tc := range []struct{ name, packaged string }{
+			{"tend-hidden.service", "tend-hidden.service"},
+			{"tend-hidden@a.service", "tend-hidden@.service"},
+		} {
+			h.unit("/usr/lib/systemd/system/"+tc.packaged, "10001")
+			h.apply(h.graph(`
+file "unit" {
+  path    = "/etc/systemd/system/` + tc.name + `"
+  content = "` + unit("10002") + `"
+}`))
+			if got := summary(h.apply(sleepService(h, tc.name, "10002"))); got != "file.unit:delete systemd_service.s:create(adopt)" {
+				t.Fatalf("%s: got %s", tc.name, got)
+			}
+			h.undecided(h.graph(""), "systemd_service.s")
+			h.apply(h.graph(removed("systemd_service.s", "delete")))
+			if h.exists("/etc/systemd/system/"+tc.name) || !h.exists("/usr/lib/systemd/system/"+tc.packaged) {
+				t.Fatalf("%s: the wrong file went", tc.name)
+			}
+		}
+
+		// So was one that systemd makes from an init script, until a unit file
+		// has its name.
+		if !h.exists("/usr/lib/systemd/system-generators/systemd-sysv-generator") {
+			return
+		}
+		script := "/etc/init.d/tend-script"
+		if h.family == "rhel" {
+			script = "/etc/rc.d/init.d/tend-script"
+		}
+		h.fixture(`printf '#!/bin/sh\n### BEGIN INIT INFO\n# Provides: tend-script\n# Required-Start: $remote_fs\n# Required-Stop: $remote_fs\n# Default-Start: 2 3 4 5\n# Default-Stop: 0 1 6\n# Short-Description: tend\n### END INIT INFO\n' > `+script+` && chmod 755 `+script+` && systemctl daemon-reload && systemctl start tend-script`,
+			"systemctl stop tend-script; rm -f "+script+" /etc/systemd/system/tend-script.service; systemctl daemon-reload")
+		h.apply(h.graph(`
+file "unit" {
+  path    = "/etc/systemd/system/tend-script.service"
+  content = "` + unit("10002") + `"
+}
+exec "reload" {
+  command      = "systemctl daemon-reload"
+  unless       = "! test -e /run/systemd/generator.late/tend-script.service"
+  irreversible = true
+  depends_on   = [file.unit]
+}`))
+		if got := summary(h.apply(h.graph(`
+systemd_service "s" {
+  name      = "tend-script"
+  enabled   = false
+  unit_file = "` + unit("10002") + `"
+}`))); !strings.Contains(got, "systemd_service.s:create(adopt)") {
+			t.Fatalf("got %s", got)
+		}
+		h.undecided(h.graph(""), "systemd_service.s")
+		h.apply(h.graph(removed("systemd_service.s", "delete")))
+		if h.exists("/etc/systemd/system/tend-script.service") || !h.exists(script) {
+			t.Fatal("the wrong file went")
 		}
 	})
 }

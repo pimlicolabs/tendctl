@@ -1,0 +1,312 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/state"
+)
+
+// diskImpl is a type that writes its value to each of its files on the real
+// file system. With an empty value it is a setting that has no file, as a
+// systemd_service without unit_file is, unless always makes it a setting that
+// writes one, as hostname is.
+type diskImpl struct {
+	kvImpl
+	files  func(key string) []string
+	always bool
+}
+
+func (d diskImpl) Setting(_ *resource.Ctx, s *kvSpec) bool { return d.always || s.Value == "" }
+
+func (d diskImpl) OwnedFiles(_ *resource.Ctx, s *kvSpec) ([]string, error) {
+	if s.Value == "" {
+		return nil, nil
+	}
+	return d.files(s.Key), nil
+}
+
+func (d diskImpl) Read(_ *resource.Ctx, s *kvSpec) (o kvObserved, exists bool, err error) {
+	for _, path := range d.files(s.Key) {
+		fi, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil || !fi.Mode().IsRegular() {
+			return o, false, errors.Join(err, errors.New(path+" is not a file"))
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return o, false, err
+		}
+		exists = true
+		if s.Value != "" {
+			o.Value += string(b)
+		}
+	}
+	return o, exists, nil
+}
+
+func (d diskImpl) Desired(_ *resource.Ctx, s *kvSpec) (kvObserved, error) {
+	return kvObserved{Value: strings.Repeat(s.Value, len(d.files(s.Key)))}, nil
+}
+
+func (d diskImpl) Create(c *resource.Ctx, s *kvSpec, _ *kvObserved) (placedData, error) {
+	files := d.files(s.Key)
+	return placedData{At: resource.RealEntry(files[0])}, d.Update(c, s, kvObserved{}, placedData{})
+}
+
+func (d diskImpl) Update(_ *resource.Ctx, s *kvSpec, _ kvObserved, _ placedData) error {
+	if s.Value == "" {
+		return nil
+	}
+	for _, path := range d.files(s.Key) {
+		if err := os.WriteFile(path, []byte(s.Value), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Delete leaves a setting's file, one that another resource has by now, and
+// what someone put in the place of one.
+func (d diskImpl) Delete(c *resource.Ctx, s *kvSpec, data placedData) error {
+	if d.Setting(c, s) {
+		return nil
+	}
+	for i, path := range d.files(s.Key) {
+		if c.Managed[path] && !c.Leaving[path] {
+			continue
+		}
+		if i == 0 {
+			path = data.At
+		}
+		if fi, err := os.Lstat(path); err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestFileTendMadeIsNotAdopted: a resource that takes over a file which tend
+// made through another resource is tend's own, and removing it needs no
+// decision. Anything else that is there is adopted.
+func TestFileTendMadeIsNotAdopted(t *testing.T) {
+	const byHand = "by hand"
+	r := func(typ, key, value string) func(root string) graph.Resource {
+		return func(root string) graph.Resource {
+			return resOfType(t, typ, strings.NewReplacer("/", "_", ".", "_").Replace(strings.Trim(key, "/")), strings.ReplaceAll(key, "ROOT", root), value)
+		}
+	}
+	type rs = []func(string) graph.Resource
+	file := func(path string) func(string) graph.Resource {
+		return func(root string) graph.Resource { return resOfType(t, "file", "f", root+path, "v") }
+	}
+	onRemove := func(on string, make func(string) graph.Resource) func(string) graph.Resource {
+		return func(root string) graph.Resource {
+			r := make(root)
+			r.Lifecycle.OnRemove = on
+			return r
+		}
+	}
+	link := func(target string) func(string) graph.Resource {
+		return func(root string) graph.Resource { return resOfType(t, "link", "current", root+"/current", target) }
+	}
+	theirs := func(t *testing.T, root string) {
+		if err := errors.Join(os.Remove(root+"/etc/a"), os.WriteFile(root+"/etc/a", []byte(byHand), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name          string
+		host          map[string]string // files made by hand first
+		before        rs
+		meanwhile     func(t *testing.T, root string) // done by hand after before
+		after         rs
+		plan, adopted string // the plan, and the address of the one adopted
+	}{
+		{name: "from a file", before: rs{file("/etc/a")}, after: rs{r("unit", "a", "v")},
+			plan: "file.f:delete unit.a:create"},
+		{name: "from a file, with other text", before: rs{file("/etc/a")}, after: rs{r("unit", "a", "w")},
+			plan: "file.f:delete unit.a:create"},
+		{name: "a setting until now", before: rs{file("/etc/a"), r("unit", "a", "")}, after: rs{r("unit", "a", "v")},
+			plan: "file.f:delete"},
+		{name: "a setting until now, with other text", before: rs{file("/etc/a"), r("unit", "a", "")}, after: rs{r("unit", "a", "w")},
+			plan: "file.f:delete unit.a:update"},
+		{name: "a file, from what has another name now", before: rs{r("unit", "a", "v")},
+			after: rs{func(string) graph.Resource { return resOfType(t, "unit", "a", "b", "v") }, file("/etc/a")},
+			plan:  "unit.a:replace file.f:create"},
+		{name: "a file, from what stays without it", before: rs{r("unit", "a", "v")}, after: rs{r("unit", "a", ""), file("/etc/a")},
+			plan: "file.f:create"},
+		{name: "from a file that moves", before: rs{file("/etc/a")}, after: rs{file("/etc/b"), r("unit", "a", "v")},
+			plan: "file.f:replace unit.a:create"},
+		{name: "by another path", before: rs{file("/link/a")}, after: rs{r("unit", "a", "v")},
+			plan: "file.f:delete unit.a:create"},
+		{name: "all of its files", before: rs{r("unit", "a", "v"), r("unit", "a.key", "v")}, after: rs{r("repo", "a", "v")},
+			plan: "unit.a_key:delete unit.a:delete repo.a:create"},
+		{name: "one of its files, and no other is there", before: rs{r("unit", "a.key", "v")}, after: rs{r("repo", "a", "v")},
+			plan: "unit.a_key:delete repo.a:create"},
+
+		{name: "a file adopted before", host: map[string]string{"/etc/a": byHand}, before: rs{file("/etc/a")},
+			after: rs{onRemove("delete", file("/etc/b")), r("unit", "a", "v")}, plan: "file.f:replace unit.a:create(adopt)", adopted: "unit.a"},
+		{name: "one of its files was there", host: map[string]string{"/etc/a": byHand}, before: rs{r("unit", "a.key", "v")},
+			after: rs{r("repo", "a", "v")}, plan: "unit.a_key:delete repo.a:create(adopt)", adopted: "repo.a"},
+		{name: "its file hides another", before: rs{file("/etc/a")}, after: rs{r("over", "a", "v")},
+			plan: "file.f:delete over.a:create(adopt)", adopted: "over.a"},
+		{name: "a file beside tend's", host: map[string]string{"/etc/b": byHand}, before: rs{file("/etc/a")},
+			after: rs{r("unit", "b", "v")}, plan: "file.f:delete unit.b:create(adopt)", adopted: "unit.b"},
+		{name: "a file that a setting writes", host: map[string]string{"/etc/a": byHand}, before: rs{r("name", "a", "v")},
+			after: rs{file("/etc/a")}, plan: "name.a:delete file.f:create(adopt)", adopted: "file.f"},
+		{name: "a file that is forgotten", before: rs{onRemove("forget", file("/etc/a"))}, after: rs{r("unit", "a", "v")},
+			plan: "file.f:forget unit.a:create(adopt)", adopted: "unit.a"},
+		{name: "a file someone put in the place of what has another name now", before: rs{r("unit", "a", "v")}, meanwhile: theirs,
+			after: rs{func(string) graph.Resource { return resOfType(t, "unit", "a", "b", "v") }, file("/etc/a")},
+			plan:  "unit.a:replace file.f:create(adopt)", adopted: "file.f"},
+		{name: "a file someone put in the place of what leaves it", before: rs{r("prog", "a", "v")}, meanwhile: theirs,
+			after: rs{file("/etc/a")}, plan: "prog.a:delete file.f:create(adopt)", adopted: "file.f"},
+		{name: "a setting until now, with a file someone put there", before: rs{file("/etc/a"), r("unit", "a", "")}, meanwhile: theirs,
+			after: rs{r("unit", "a", "v")}, plan: "file.f:delete unit.a:update(adopt)", adopted: "unit.a"},
+		{name: "a link someone put in its place", before: rs{file("/etc/a")},
+			meanwhile: func(t *testing.T, root string) {
+				if err := errors.Join(os.WriteFile(root+"/theirs", []byte(byHand), 0o644), os.Remove(root+"/etc/a"), os.Symlink("../theirs", root+"/etc/a")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			after: rs{r("lax", "a", "v")}, plan: "file.f:delete lax.a:create(adopt)", adopted: "lax.a"},
+		{name: "where a link led elsewhere since", host: map[string]string{"/r2/a": byHand}, before: rs{file("/current/a")},
+			meanwhile: func(t *testing.T, root string) { relink(t, root+"/current", "r2") },
+			after:     rs{r("app", "a", "v")}, plan: "file.f:delete app.a:create(adopt)", adopted: "app.a"},
+		{name: "where this apply points a link", host: map[string]string{"/r2/a": byHand}, before: rs{onRemove("delete", link("r1")), file("/r1/a")},
+			after: rs{onRemove("delete", link("r2")), func(root string) graph.Resource {
+				r := resOfType(t, "app", "a", "a", "v")
+				r.DependsOn = []string{"link.current"}
+				return r
+			}}, plan: "file.f:delete link.current:update app.a:create(adopt)", adopted: "app.a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.t = t
+			root := withLinks(t, f)
+			if err := errors.Join(os.Symlink("etc", root+"/link"), os.Symlink("r1", root+"/current")); err != nil {
+				t.Fatal(err)
+			}
+			disk := func(always bool, files ...string) diskImpl {
+				return diskImpl{f.kv(), func(key string) (out []string) {
+					for _, file := range files {
+						out = append(out, strings.ReplaceAll(file, "KEY", key))
+					}
+					return out
+				}, always}
+			}
+			for name, impl := range map[string]resource.Impl[kvSpec, kvObserved, placedData]{
+				"file": disk(false, "KEY"),
+				"unit": disk(false, root+"/etc/KEY"),
+				"repo": disk(false, root+"/etc/KEY", root+"/etc/KEY.key"),
+				"app":  disk(false, root+"/current/KEY"),
+				"name": disk(true, root+"/etc/KEY"),
+				"lax":  laxImpl{disk(false, root+"/etc/KEY")},
+				"prog": progImpl{disk(false, root+"/etc/KEY")},
+				"over": overImpl{disk(false, root+"/etc/KEY")},
+			} {
+				f.engine.Registry[name] = resource.Define[kvSpec, kvObserved, placedData](name, "", name == "file", impl)
+			}
+			resources := func(rs rs) (out []graph.Resource) {
+				for _, r := range rs {
+					out = append(out, r(root))
+				}
+				return out
+			}
+			for path, content := range tc.host {
+				if err := os.WriteFile(filepath.Join(root, path), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.apply(resources(tc.before)...)
+			if tc.meanwhile != nil {
+				tc.meanwhile(t, root)
+			}
+			after := resources(tc.after)
+			if got := actions(f.apply(after...)); got != tc.plan {
+				t.Errorf("plan\n%s, want\n%s", got, tc.plan)
+			}
+			if p := f.plan(after...); !p.Done() || p.HasDrift() {
+				t.Errorf("not converged: %s, drift %+v", actions(p), p.Drift)
+			}
+			for _, r := range after {
+				if r.Type == "link" {
+					continue // it was there
+				}
+				want := state.Owned
+				if r.Address() == tc.adopted {
+					want = state.Adopted
+				}
+				if got := f.ownership(r.Address()); got != want {
+					t.Errorf("%s is %s", r.Address(), got)
+				}
+			}
+			// Removing it all needs a decision for what was adopted alone.
+			p, err := f.engine.Plan(context.Background(), graphOf())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var undecided string
+			for _, problem := range p.Problems {
+				undecided += problem.Address
+			}
+			if undecided != tc.adopted {
+				t.Errorf("undecided %q, want %q", undecided, tc.adopted)
+			}
+		})
+	}
+}
+
+// laxImpl is diskImpl that takes a link for a file, as supervisor_program
+// does.
+type laxImpl struct{ diskImpl }
+
+func (l laxImpl) Read(_ *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
+	b, err := os.ReadFile(l.files(s.Key)[0])
+	if errors.Is(err, fs.ErrNotExist) {
+		return kvObserved{}, false, nil
+	}
+	return kvObserved{Value: string(b)}, err == nil, err
+}
+
+// progImpl is diskImpl whose removal leaves a file that is not its own, as
+// go_package does.
+type progImpl struct{ diskImpl }
+
+func (p progImpl) Delete(c *resource.Ctx, s *kvSpec, data placedData) error {
+	if live, _, err := p.Read(c, s); err != nil || live.Value != s.Value {
+		return err
+	}
+	return p.diskImpl.Delete(c, s, data)
+}
+
+// overImpl is diskImpl whose file hides another, which is there without it.
+type overImpl struct{ diskImpl }
+
+func (overImpl) HidesFile(*resource.Ctx, *kvSpec) (bool, error) { return true, nil }
+
+func (o overImpl) Read(c *resource.Ctx, s *kvSpec) (kvObserved, bool, error) {
+	live, _, err := o.diskImpl.Read(c, s)
+	return live, err == nil, err
+}
+
+// relink points the link at path to target.
+func relink(t *testing.T, path, target string) {
+	t.Helper()
+	if err := errors.Join(os.Remove(path), os.Symlink(target, path)); err != nil {
+		t.Fatal(err)
+	}
+}

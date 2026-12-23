@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -401,6 +402,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		})
 	}
 
+	fileRecords := sync.OnceValue(func() map[string][]*state.Record { return e.fileRecords(c, st) })
+	// made reports whether tend made file, and does not forget it now: each
+	// record of it says so.
+	made := func(file string) bool {
+		recs := fileRecords()[file]
+		return len(recs) > 0 && !slices.ContainsFunc(recs, func(rec *state.Record) bool { return forgets(rec) || !e.madeFile(c, rec) })
+	}
+
 	p := &Plan{Drift: []Drift{}, Changes: []Change{}, names: names}
 	for _, it := range items {
 		if err := c.Err(); err != nil {
@@ -429,11 +438,15 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		base := Change{Address: addr, Type: it.res.Type, ID: it.id, Setting: it.setting}
 		shown := func(o map[string]any) map[string]any { return it.typ.Conceal(c, it.spec, it.spec, o) }
 		// Only what is there and found by its ID is adopted; an import, or
-		// tend's own mark on what a Matcher type manages, makes it owned.
+		// tend's own mark on what a Matcher type manages, makes it owned. So is
+		// a file that tend made through another resource, for one that is new
+		// or was a setting until now.
 		adopts := it.exists && !it.setting && !it.typ.NeedsImport()
 		imports := it.exists && !it.setting && it.imp != nil
+		wasSetting := it.continues() && e.isSetting(c, it.rec)
+		takesOver := adopts && (!it.continues() || wasSetting) && madeFilesOf(c, it, links, made)
 		it.ownership = state.Owned
-		if adopts && !imports {
+		if adopts && !imports && !takesOver {
 			it.ownership = state.Adopted
 		}
 
@@ -460,7 +473,6 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			// The record goes on as it is, but for one an import makes
 			// tend's own, one tend makes again, and one that was a setting
 			// until now, whose ownership begins here.
-			wasSetting := e.isSetting(c, it.rec)
 			adopting := it.ownership == state.Adopted && wasSetting
 			importing := it.claim != nil || (imports && it.rec.Ownership == state.Adopted)
 			if it.exists && !it.setting && !wasSetting && !importing {

@@ -159,6 +159,47 @@ func (unitImpl) OwnedFiles(c *resource.Ctx, s *SystemdServiceSpec) ([]string, er
 	return []string{s.unitPath()}, nil
 }
 
+// HidesFile: a unit file in unitDir hides one of its name, or for an instance
+// of its template's, in the other directories systemd reads, such as a
+// package's or those of transient units and of what generators wrote. It also
+// hides an init script of its name, for which systemd generates a unit only
+// while there is no other. A mount, a swap or a slice can be there without any
+// file.
+func (unitImpl) HidesFile(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) {
+	switch filepath.Ext(s.Name) {
+	case ".mount", ".swap", ".slice":
+		return true, nil
+	}
+	out, err := s.systemctl(c, "show", "-p", "UnitPath")
+	if err != nil {
+		return false, err
+	}
+	names := []string{s.Name}
+	if prefix, instance, ok := strings.Cut(s.Name, "@"); ok {
+		names = append(names, prefix+"@"+filepath.Ext(instance))
+	}
+	var paths []string
+	for _, dir := range strings.Fields(strings.TrimPrefix(strings.TrimSpace(out), "UnitPath=")) {
+		for _, name := range names {
+			paths = append(paths, filepath.Join(dir, name))
+		}
+	}
+	if script, ok := strings.CutSuffix(s.Name, ".service"); ok {
+		for _, dir := range []string{"/etc/init.d", "/etc/rc.d/init.d"} {
+			paths = append(paths, filepath.Join(dir, script), filepath.Join(dir, script+".sh"))
+		}
+	}
+	for _, path := range paths {
+		if path == s.unitPath() {
+			continue
+		}
+		if fi, err := lstat(path); err != nil || fi != nil {
+			return fi != nil, err
+		}
+	}
+	return false, nil
+}
+
 func (unitImpl) Read(c *resource.Ctx, s *SystemdServiceSpec) (unitObserved, bool, error) {
 	var o unitObserved
 	fileExists := false

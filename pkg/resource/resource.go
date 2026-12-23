@@ -287,6 +287,15 @@ type FileOwner[S any] interface {
 	OwnedFiles(c *Ctx, s *S) ([]string, error)
 }
 
+// FileHider is implemented by FileOwner types whose file can hide another one
+// that gives the host the resource as well, as a unit file does a package's.
+//
+// HidesFile reports whether it does, or may: the resource was then on the host
+// before its file, whoever wrote that.
+type FileHider[S any] interface {
+	HidesFile(c *Ctx, s *S) (bool, error)
+}
+
 // FileEditor is implemented by types that edit part of the file at a path in
 // their spec, following a symlink there, and whose ID starts with that path.
 // Several resources can edit one file, a FileOwner's too, as long as they
@@ -435,6 +444,7 @@ type Type struct {
 	// types.
 	managedPaths        func(c *Ctx, spec any) ([]string, error)
 	ownedFiles          func(c *Ctx, spec any) ([]string, error)
+	hidesFile           func(c *Ctx, spec any) (bool, error)
 	editedFile          func(spec any) string
 	madeAt              func(data json.RawMessage) string
 	secretPaths         func(c *Ctx, spec any) []string
@@ -570,6 +580,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	if fo, ok := impl.(FileOwner[S]); ok {
 		t.ownedFiles = func(c *Ctx, spec any) ([]string, error) { return fo.OwnedFiles(c, spec.(*S)) }
+	}
+	if fh, ok := impl.(FileHider[S]); ok {
+		t.hidesFile = func(c *Ctx, spec any) (bool, error) { return fh.HidesFile(c, spec.(*S)) }
 	}
 	if fe, ok := impl.(FileEditor[S]); ok {
 		t.editedFile = func(spec any) string { return fe.EditedFile(spec.(*S)) }
@@ -759,6 +772,15 @@ func (t *Type) OwnedFiles(c *Ctx, spec any) ([]string, error) {
 		return nil, nil
 	}
 	return t.ownedFiles(c, spec)
+}
+
+// HidesFile reports whether the file a FileHider type writes for spec hides
+// another that gives the resource, and false for other types.
+func (t *Type) HidesFile(c *Ctx, spec any) (bool, error) {
+	if t.hidesFile == nil {
+		return false, nil
+	}
+	return t.hidesFile(c, spec)
 }
 
 // EditedFile returns the path of the file a FileEditor type's spec edits, and

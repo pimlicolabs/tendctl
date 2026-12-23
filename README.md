@@ -126,7 +126,10 @@ under a symlink before that leads elsewhere. One that depends on what was
 deleted or changed by hand, such as the package with the tool that removes it,
 goes once the same apply has put that back. Renaming a resource in the config,
 or giving its identity (such as its path) to another resource of the same type,
-moves its record without touching the host.
+moves its record without touching the host. A file that tend made and that
+a resource of another type writes from then on, such as a unit file that moves
+into a service's `unit_file`, stays tend's own if no one changed it since: it
+counts as created, not as adopted.
 
 Changes made by hand to managed resources are shown as "changed outside tend"
 and overwritten by the next apply, except attributes listed in

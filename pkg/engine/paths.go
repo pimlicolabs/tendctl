@@ -2,8 +2,11 @@ package engine
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -267,6 +270,81 @@ func linkedOver(t *resource.Type, rec *state.Record) bool {
 		return resource.RealEntry(at) != at
 	}
 	return resource.RealFile(at) != at
+}
+
+// fileRecords returns the records that hold each file, by its
+// resource.RealEntry: those whose type writes it whole for the spec they were
+// last applied with.
+func (e *Engine) fileRecords(c *resource.Ctx, st *state.State) map[string][]*state.Record {
+	held := map[string][]*state.Record{}
+	for _, rec := range allRecords(st) {
+		t, ok := e.Registry[rec.Type]
+		if !ok {
+			continue
+		}
+		spec, err := t.Decode(rec.Spec)
+		if err != nil {
+			continue
+		}
+		files, _ := t.OwnedFiles(c, spec)
+		for _, p := range files {
+			real := resource.RealEntry(p)
+			held[real] = append(held[real], rec)
+		}
+	}
+	return held
+}
+
+// madeFilesOf reports whether tend made the files that the item writes whole:
+// made says so of each that is on the host, and one is. No other resource in
+// the config writes them (checkFiles), so none that made them goes on with
+// them. A path through a link that the apply changes leads to another file
+// after it, and a file that hides another (resource.FileHider) is not all there
+// was of the resource.
+func madeFilesOf(c *resource.Ctx, it *item, links *planLinks, made func(file string) bool) bool {
+	files, err := it.typ.OwnedFiles(c, it.spec)
+	if err != nil {
+		return false
+	}
+	found := false
+	for _, p := range files {
+		if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if links.change(p, false) || !made(resource.RealEntry(p)) {
+			return false
+		}
+		found = true
+	}
+	if !found {
+		return false
+	}
+	hides, err := it.typ.HidesFile(c, it.spec)
+	return err == nil && !hides
+}
+
+// madeFile reports whether tend made, through rec, the file that rec holds: it
+// owns rec, and would delete the file with it without asking. A setting's file
+// can have been there before. So can what is at the path by now, when a link on
+// the way was moved since rec was made, or when it is not as the last apply left
+// it: someone can have put their own file there. Nothing says which of the
+// attributes tell the two apart, so any that differs counts.
+func (e *Engine) madeFile(c *resource.Ctx, rec *state.Record) bool {
+	t := e.Registry[rec.Type]
+	spec, err := t.Decode(rec.Spec)
+	if err != nil || rec.Ownership != state.Owned || t.IsSetting(c, spec) {
+		return false
+	}
+	files, err := t.OwnedFiles(c, spec)
+	if err != nil {
+		return false
+	}
+	at := t.MadeAt(rec.Data)
+	if at != "" && !slices.ContainsFunc(files, func(p string) bool { return resource.RealEntry(p) == at }) {
+		return false
+	}
+	live, exists, err := t.Read(c, spec)
+	return err == nil && exists && len(diff(rec.Observed, live, nil)) == 0
 }
 
 // notIts says why a delete of rec would take what is not rec's, or is "": a
