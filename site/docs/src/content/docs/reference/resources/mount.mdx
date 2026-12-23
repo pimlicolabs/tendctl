@@ -68,7 +68,7 @@ Filesystem type: `"ext4"`, `"xfs"`, `"nfs"`, `"cifs"`, `"tmpfs"`, or `"none"` fo
 
 ### `options`
 
-Mount options, one per element, as in fstab: `["noatime", "nofail"]`. A change remounts the filesystem; when the kernel refuses the remount, or an option of the filesystem is dropped, which a remount keeps, tend unmounts and mounts it. A change never unmounts tmpfs, which would delete its files: a remount the kernel refuses fails, and a dropped option stays until the next mount, as on a busy filesystem. Adding x-systemd.automount unmounts the filesystem and starts its automount; for tmpfs and a busy filesystem, that waits for the next boot. Dropping x-systemd.automount stops the automount, which unmounts what it mounted, unless that is tmpfs: then it fails. Default `["defaults"]`.
+Mount options, one per element, as in fstab: `["noatime", "nofail"]`. A change remounts the filesystem; when the kernel refuses the remount, or an option of the filesystem is dropped, which a remount keeps, tend unmounts and mounts it. A change never unmounts tmpfs, which would delete its files: a remount the kernel refuses fails, and a dropped option stays until the next mount, as on a busy filesystem. Adding x-systemd.automount unmounts the filesystem and starts its automount; for tmpfs and a busy filesystem, that waits for the next boot. A new x-systemd.idle-timeout restarts an automount that has nothing mounted; for one in use, it waits for the automount's next start, at the next boot at the latest. Dropping x-systemd.automount stops the automount, which unmounts what it mounted, unless that is tmpfs: then it fails. Default `["defaults"]`.
 
 </Attribute>
 
