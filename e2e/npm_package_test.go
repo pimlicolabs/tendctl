@@ -538,7 +538,9 @@ func TestNpmPackageInOneApply(t *testing.T) {
 		if npmEL8(h) {
 			t.Skip("EL8 needs the nodejs:22 module stream enabled first")
 		}
-		h.absent("npm", "nodejs")
+		// Fedora's nodejs conflicts with nodejs22-bin, which dnf install npm
+		// brings.
+		h.absent("npm", "nodejs*")
 		// The tool of each family in depends_on: the other family's adds
 		// nothing. The RHEL family's nodejs brings npm.
 		g := h.graph(`
