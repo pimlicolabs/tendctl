@@ -47,10 +47,8 @@ func notOwnedBy(h *host, repo, user string) string {
 
 func TestGitBareRepoGitInTheSameApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.absent(gitCore(h))
-		if h.root("command -v find").Run() != nil {
-			h.install("findutils") // for notOwnedBy: EL8's image has none
-		}
 		h.user("tend-git")
 
 		// The repository alone: the plan creates it, as Read cannot look
@@ -263,6 +261,7 @@ file "hook" {
 
 func TestGitBareRepoAdopt(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		h.user("tend-git")
 		const repo = "/srv/tend-adopt/old.git"
@@ -442,6 +441,7 @@ git push -q `+repo+` HEAD:main`))
 // default_branch leaves the entries members pushed since theirs.
 func TestGitBareRepoShared(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		h.fixture("groupadd tend-devs", "groupdel tend-devs")
 		h.user("tend-git")
@@ -516,6 +516,7 @@ git_bare_repo "shared" {
 // owner's group goes with the owner.
 func TestGitBareRepoAdoptDetached(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		h.user("tend-git")
 		h.user("tend-old")
@@ -556,6 +557,7 @@ git_bare_repo "old" {
 // owners nor an apply's chown follows the link.
 func TestGitBareRepoStaysInTheRepository(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		h.user("tend-alice")
 		h.as("tend-alice", "true") // installs su where missing
@@ -732,6 +734,7 @@ git_bare_repo "app" {
 // goes to tend-git.
 func TestGitBareRepoHookLeaves(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		h.user("tend-git")
 		const repo = "/srv/tend-hookleaves/app.git"

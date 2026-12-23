@@ -344,6 +344,14 @@ func (h *host) install(pkgs ...string) {
 	}
 }
 
+// findutils installs find for a test that runs it: the EL8 image has none.
+func (h *host) findutils() {
+	h.t.Helper()
+	if h.root("command -v find").Run() != nil {
+		h.install("findutils")
+	}
+}
+
 // absent removes packages with the host's package manager, outside tend, and
 // fails the test when one stays: for a test that needs a host without them,
 // which another test may have installed on a shared host. Names are patterns

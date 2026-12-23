@@ -132,6 +132,7 @@ git_repo "app" {
 // stays.
 func TestGitRepoReplaced(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		gitCheckout(h)
 		const app, moved = "/home/tend-git/app", "/home/tend-git/moved"
