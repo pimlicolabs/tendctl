@@ -443,18 +443,28 @@ func (h *host) exists(path string) bool {
 	return h.root("test -e "+path).Run() == nil
 }
 
-// graph evaluates a config against the host's facts.
-func (h *host) graph(src string, extra ...string) *graph.Graph {
+// config writes a config to a new directory, which it returns: src, and extra
+// files, each a path in that directory and a content.
+func (h *host) config(src string, extra ...string) string {
 	h.t.Helper()
 	dir := h.t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "main.hcl"), []byte(src), 0o644); err != nil {
-		h.t.Fatal(err)
-	}
-	for i := 0; i+1 < len(extra); i += 2 {
-		if err := os.WriteFile(filepath.Join(dir, extra[i]), []byte(extra[i+1]), 0o644); err != nil {
+	files := append([]string{"main.hcl", src}, extra...)
+	for i := 0; i+1 < len(files); i += 2 {
+		name := filepath.Join(dir, files[i])
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			h.t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(files[i+1]), 0o644); err != nil {
 			h.t.Fatal(err)
 		}
 	}
+	return dir
+}
+
+// graph evaluates a config (see config) against the host's facts.
+func (h *host) graph(src string, extra ...string) *graph.Graph {
+	h.t.Helper()
+	dir := h.config(src, extra...)
 	fs, err := h.target.Facts(context.Background())
 	if err != nil {
 		h.t.Fatal(err)
