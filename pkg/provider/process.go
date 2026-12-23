@@ -1,0 +1,292 @@
+package provider
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"reflect"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+)
+
+// stopWait is how long a provider has to end a call that is interrupted: more
+// than its command has to end by itself (resource.WithInterrupt). Unit tests
+// shorten it.
+var stopWait = 3 * time.Minute
+
+// Process is a provider that runs for one plan or apply. Its calls come one
+// after another.
+type Process struct {
+	cmd    *exec.Cmd
+	in     io.WriteCloser
+	mu     sync.Mutex // of in
+	out    *json.Decoder
+	stderr tail
+	id     int
+	dead   error // why it answers no more
+	types  resource.Registry
+	// checked keeps the answers to check, by type and spec: the engine
+	// decodes the same specs again and again.
+	checked map[string]*spec
+}
+
+// start runs a provider's binary. sum is its SHA-256, and dataDir the types'
+// resource.Ctx.DataDir.
+func start(path, sum, dataDir string) (*Process, error) {
+	p := &Process{cmd: exec.Command(path, "serve"), checked: map[string]*spec{}}
+	// In a session of its own, so a Ctrl-C in the terminal reaches it only
+	// through callStop.
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	p.cmd.Dir = "/"
+	p.cmd.Stderr = &p.stderr
+	p.cmd.WaitDelay = time.Second
+	var err error
+	if p.in, err = p.cmd.StdinPipe(); err != nil {
+		return nil, err
+	}
+	out, err := p.cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	p.out = json.NewDecoder(out)
+	if err := p.cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start it: %w", err)
+	}
+	hello, err := p.call(context.Background(), nil, request{Call: callHello, DataDir: dataDir})
+	if err == nil && hello.Schema == nil {
+		err = errors.New("it did not say what types it has")
+	}
+	if err == nil {
+		err = hello.Schema.check()
+	}
+	if err == nil {
+		p.types, err = hello.Schema.registry(func(t Type, _ reflect.Type) resource.Operations { return &remote{p, t} })
+	}
+	if err != nil {
+		p.Close()
+		return nil, err
+	}
+	for _, t := range p.types {
+		t.Provider = sum
+	}
+	return p, nil
+}
+
+// Types are the provider's types, which run in p.
+func (p *Process) Types() resource.Registry { return p.types }
+
+// Close ends the provider.
+func (p *Process) Close() {
+	p.in.Close()
+	kill := time.AfterFunc(5*time.Second, p.kill)
+	defer kill.Stop()
+	p.cmd.Wait()
+}
+
+func (p *Process) kill() { syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL) }
+
+func (p *Process) send(r request) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	_, err = p.in.Write(append(raw, '\n'))
+	return err
+}
+
+// call sends a request and waits for its reply. When ctx ends before that, the
+// provider is told to stop, and its reply says how that went.
+func (p *Process) call(ctx context.Context, log func(string), r request) (reply, error) {
+	if p.dead != nil {
+		return reply{}, p.dead
+	}
+	if err := ctx.Err(); err != nil {
+		return reply{}, err
+	}
+	p.id++
+	r.ID = p.id
+	// When it is gone, reading its reply says so, with what it printed.
+	p.send(r)
+	done := make(chan struct{})
+	defer close(done)
+	defer context.AfterFunc(ctx, func() {
+		p.send(request{ID: r.ID, Call: callStop})
+		select {
+		case <-done:
+		case <-time.After(stopWait):
+			p.kill()
+		}
+	})()
+	for {
+		var ans reply
+		if err := p.out.Decode(&ans); err != nil {
+			p.kill()
+			p.cmd.Wait()
+			p.dead = errors.New("the provider ended without an answer")
+			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				p.dead = fmt.Errorf("the provider's answer cannot be read: %w", err)
+			}
+			if printed := p.stderr.String(); printed != "" {
+				p.dead = fmt.Errorf("%w\n%s", p.dead, printed)
+			}
+			return reply{}, p.dead
+		}
+		switch {
+		case ans.ID != r.ID:
+		case ans.Log != "":
+			if log != nil {
+				log(ans.Log)
+			}
+		case ans.Disappeared:
+			return ans, disappeared(ans.Error)
+		case ans.Error != "":
+			return ans, errors.New(ans.Error)
+		default:
+			return ans, nil
+		}
+	}
+}
+
+// disappeared is the text of an error that wraps resource.ErrDisappeared.
+type disappeared string
+
+func (e disappeared) Error() string { return string(e) }
+func (e disappeared) Unwrap() error { return resource.ErrDisappeared }
+
+// tail keeps the end of what is written to it.
+type tail struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (t *tail) Write(b []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, b...)
+	t.buf = t.buf[max(0, len(t.buf)-8<<10):]
+	return len(b), nil
+}
+
+func (t *tail) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(string(t.buf))
+}
+
+// remote runs the operations of one type in a provider.
+type remote struct {
+	p *Process
+	t Type
+}
+
+// spec is a decoded spec: the provider has decoded it too, and found no fault.
+type spec struct {
+	raw     json.RawMessage
+	id      string
+	setting bool
+}
+
+func (r *remote) call(c *resource.Ctx, req request) (reply, error) {
+	req.Type = r.t.Name
+	return r.p.call(c, c.Log, req)
+}
+
+func (r *remote) Decode(raw json.RawMessage) (any, error) {
+	// The state is written with other whitespace than a graph.
+	var text bytes.Buffer
+	if err := json.Compact(&text, raw); err != nil {
+		return nil, err
+	}
+	raw = text.Bytes()
+	key := r.t.Name + " " + string(raw)
+	if s := r.p.checked[key]; s != nil {
+		return s, nil
+	}
+	ans, err := r.p.call(context.Background(), nil, request{Call: callCheck, Type: r.t.Name, Spec: raw})
+	if err != nil {
+		return nil, err
+	}
+	s := &spec{raw: raw, id: ans.Resource, setting: ans.Setting}
+	r.p.checked[key] = s
+	return s, nil
+}
+
+// Stored puts the digest of each sensitive value in its place.
+func (r *remote) Stored(c *resource.Ctx, raw json.RawMessage) (json.RawMessage, error) {
+	var attrs map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &attrs); err != nil {
+		return nil, err
+	}
+	for _, a := range r.t.Attributes {
+		var value *string
+		if !a.Sensitive || attrs[a.Name] == nil {
+			continue
+		}
+		if err := json.Unmarshal(attrs[a.Name], &value); err != nil {
+			return nil, fmt.Errorf("%s: %w", a.Name, err)
+		}
+		if value == nil {
+			continue
+		}
+		if Secret(*value).Kept() {
+			return nil, fmt.Errorf("%s: a value that starts with %q is one that tend made: use another", a.Name, digestPrefix)
+		}
+		digest, err := Digest(c, *value)
+		if err != nil {
+			return nil, err
+		}
+		if attrs[a.Name], err = json.Marshal(digest); err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(attrs)
+}
+
+func (r *remote) ID(s any) string { return s.(*spec).id }
+
+func (r *remote) Setting(s any) bool { return s.(*spec).setting }
+
+func (r *remote) Read(c *resource.Ctx, s any) (map[string]any, bool, error) {
+	ans, err := r.call(c, request{Call: callRead, Spec: s.(*spec).raw})
+	return ans.Observed, ans.Exists, err
+}
+
+func (r *remote) Desired(c *resource.Ctx, s any) (map[string]any, error) {
+	ans, err := r.call(c, request{Call: callDesired, Spec: s.(*spec).raw})
+	return ans.Observed, err
+}
+
+func (r *remote) Create(c *resource.Ctx, s any) (json.RawMessage, bool, error) {
+	ans, err := r.call(c, request{Call: callCreate, Spec: s.(*spec).raw})
+	return ans.Data, ans.Exists, err
+}
+
+func (r *remote) Update(c *resource.Ctx, s any, data json.RawMessage, settled map[string]any) error {
+	_, err := r.call(c, request{Call: callUpdate, Spec: s.(*spec).raw, Data: data, Settled: settled})
+	return err
+}
+
+func (r *remote) Trigger(c *resource.Ctx, s any) error {
+	_, err := r.call(c, request{Call: callTrigger, Spec: s.(*spec).raw, Settled: c.Ignored})
+	return err
+}
+
+func (r *remote) Delete(c *resource.Ctx, spec, data json.RawMessage) error {
+	_, err := r.call(c, request{Call: callDelete, Spec: spec, Data: data})
+	return err
+}
+
+func (r *remote) CheckRemovals(c *resource.Ctx, specs []json.RawMessage) ([]resource.RemovalCheck, error) {
+	ans, err := r.call(c, request{Call: callCheckRemovals, Specs: specs})
+	return ans.Checks, err
+}

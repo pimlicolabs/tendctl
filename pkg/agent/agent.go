@@ -11,11 +11,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
@@ -28,7 +30,14 @@ type Input struct {
 	Approved *engine.Plan `json:"approved,omitempty"`
 	// Import is what the import command makes tend's own.
 	Import graph.Import `json:"import"`
+	// Providers are the binaries of the graph's providers. Each is next to
+	// the input file, under the name ProviderFile gives.
+	Providers []provider.Binary `json:"providers,omitempty"`
 }
+
+// ProviderFile is the name of the file in which the controller sends the
+// provider binary with that SHA-256.
+func ProviderFile(sum string) string { return "provider-" + sum }
 
 // Message is one line of agent output. Exactly one field is set; the last
 // line carries Plan, Facts or Error.
@@ -118,10 +127,14 @@ func Run(ctx context.Context, command, inputPath string, in io.Reader, w io.Writ
 	if err := json.Unmarshal(raw, &input); err != nil {
 		return send(w, Message{Error: fmt.Sprintf("parse input: %v", err)})
 	}
+	for i, b := range input.Providers {
+		input.Providers[i].Path = filepath.Join(filepath.Dir(inputPath), ProviderFile(b.SHA256))
+	}
 	e := &engine.Engine{
-		Registry: resources.Registry(),
-		Store:    state.Store{Dir: state.DefaultDir},
-		OnEvent:  func(ev engine.Event) { send(w, Message{Event: &ev}) },
+		Registry:  resources.Registry(),
+		Store:     state.Store{Dir: state.DefaultDir},
+		OnEvent:   func(ev engine.Event) { send(w, Message{Event: &ev}) },
+		Providers: input.Providers,
 	}
 	if input.Graph == nil {
 		return send(w, Message{Error: "input has no graph"})

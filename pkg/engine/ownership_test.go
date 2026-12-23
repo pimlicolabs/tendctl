@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -623,5 +624,28 @@ func TestRemovalOfWhatAnImportTakesOver(t *testing.T) {
 	g.Imports = []graph.Import{{To: "kv.a"}}
 	if got := actions(f.applyGraph(g)); got != "kv.a:replace(import)" || len(f.host) != 1 || f.host["k2"] != "v2" {
 		t.Fatalf("plan %s, host %v", got, f.host)
+	}
+}
+
+// kvApplied notes the spec each Update finds in Ctx.Applied.
+type kvApplied struct {
+	kvImpl
+	applied *[]any
+}
+
+func (k kvApplied) Update(c *resource.Ctx, s *kvSpec, o kvObserved, d kvData) error {
+	*k.applied = append(*k.applied, c.Applied)
+	return k.kvImpl.Update(c, s, o, d)
+}
+
+func TestUpdateKnowsTheSpecAppliedLast(t *testing.T) {
+	f := newFixture(t)
+	var applied []any
+	f.use(false, kvApplied{f.kv(), &applied})
+	f.apply(res(t, "a", "k1", "v1"))
+	f.apply(res(t, "a", "k1", "v2"))
+	f.apply(res(t, "a", "k1", "v3"))
+	if want := []any{&kvSpec{Key: "k1", Value: "v1"}, &kvSpec{Key: "k1", Value: "v2"}}; !reflect.DeepEqual(applied, want) {
+		t.Fatalf("applied %v", applied)
 	}
 }

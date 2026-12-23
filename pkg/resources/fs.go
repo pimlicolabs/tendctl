@@ -28,9 +28,9 @@ import (
 
 // meta is the ownership and permissions of a path.
 type meta struct {
-	Mode  string `json:"mode"`
-	Owner string `json:"owner"`
-	Group string `json:"group"`
+	Mode  string `json:"mode,omitempty"`
+	Owner string `json:"owner,omitempty"`
+	Group string `json:"group,omitempty"`
 }
 
 // keep is m, with live's value of each field that c.Ignored has: what an
@@ -93,14 +93,16 @@ func checkParent(path string) error {
 
 // staying reports whether a resource that stays in the config manages p:
 // it is in c.Managed, and not only because a record leaving the config
-// deletes it (c.Leaving).
-func staying(c *resource.Ctx, p string) bool { return c.Managed[p] && !c.Leaving[p] }
+// deletes it (c.Leaving), or a resource keeps it off the host (c.Absent).
+func staying(c *resource.Ctx, p string) bool {
+	return c.Managed[p] && !c.Leaving[p] && !c.Absent[p]
+}
 
 // stayingUnder reports whether a resource that stays in the config manages
 // a path under dir.
 func stayingUnder(c *resource.Ctx, dir string) bool {
 	for p := range c.Managed {
-		if strings.HasPrefix(p, dir+"/") && !c.Leaving[p] {
+		if strings.HasPrefix(p, dir+"/") && staying(c, p) {
 			return true
 		}
 	}

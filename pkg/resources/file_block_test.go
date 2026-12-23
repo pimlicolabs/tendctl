@@ -656,7 +656,7 @@ func TestFileBlockPreview(t *testing.T) {
 		t.Fatalf("sensitive: %+v, %v", pv, err)
 	}
 	write(t, path, "a\n"+blockBegin+"x\n"+blockEnd, 0o640)
-	if pv, err := impl.Preview(c, blockOf(t, path, "x", "", "")); err != nil || pv != (resource.Preview{}) {
+	if pv, err := impl.Preview(c, blockOf(t, path, "x", "", "")); err != nil || !reflect.DeepEqual(pv, resource.Preview{}) {
 		t.Fatalf("unchanged: %+v, %v", pv, err)
 	}
 	// The diff holds the block's own lines, never another block's, which

@@ -711,7 +711,7 @@ func (s *SELinuxFileContextSpec) checkRivals(c *resource.Ctx, others []*SELinuxF
 func (s *SELinuxFileContextSpec) contested(c *resource.Ctx, covered []string, rivals, others []*SELinuxFileContextSpec, local []fcSpec, eq fcEquivalences) error {
 	paths := slices.Clone(covered)
 	for _, p := range slices.Sorted(maps.Keys(c.Managed)) {
-		if !c.Leaving[p] && s.heads(p, eq) && !slices.Contains(paths, p) {
+		if staying(c, p) && s.heads(p, eq) && !slices.Contains(paths, p) {
 			paths = append(paths, p)
 		}
 	}

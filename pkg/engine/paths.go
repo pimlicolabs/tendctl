@@ -71,6 +71,34 @@ func checkFiles(c *resource.Ctx, items []*item, links *planLinks) error {
 	return nil
 }
 
+// checkAbsent fails when a resource that keeps something off the host
+// (resource.Absenter) contradicts the config: another resource manages
+// something at its path, or under it, which that deletes and the other puts
+// back, or cannot; or it has prevent_destroy. Two that keep one path clear, or
+// one in the other, agree.
+func checkAbsent(items []*item, names pathNames) error {
+	for _, it := range items {
+		if !it.absent {
+			continue
+		}
+		addr := it.res.Address()
+		if it.res.Lifecycle.PreventDestroy {
+			return fmt.Errorf("%s has absent, which deletes what is at %s, and prevent_destroy, which forbids that: drop one", addr, it.id)
+		}
+		for _, other := range items {
+			if other.absent {
+				continue
+			}
+			for _, p := range other.paths {
+				if names.within(p, it.id) {
+					return fmt.Errorf("%s keeps %s absent, but %s manages %s: drop one", addr, it.id, other.res.Address(), p)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // realID is the ID of a resource with the path in it resolved: that of its
 // entry for a type that claims it, and of the file it leads to for one that
 // edits that. The ID of any other type is returned as it is.
@@ -192,6 +220,11 @@ type pathNames struct {
 
 // of returns the names of path, which is one of them.
 func (n pathNames) of(path string) []string { return n.names[n.real[path]] }
+
+// within reports whether path is dir or in it, by any of its names.
+func (n pathNames) within(path, dir string) bool {
+	return slices.ContainsFunc(n.of(path), func(p string) bool { return p == dir || strings.HasPrefix(p, dir+"/") })
+}
 
 // mark adds every name of path to set.
 func (n pathNames) mark(set map[string]bool, path string) {

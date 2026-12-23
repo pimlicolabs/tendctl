@@ -2,8 +2,8 @@
 //
 // A config is one or more directories of *.hcl files, loaded together into
 // one graph: a shared base plus per-host or per-person directories. Top-level
-// blocks are `variable "name" {}`, `locals {}`, `<resource type> "name" {}`,
-// `import {}` and `removed {}`.
+// blocks are `variable "name" {}`, `locals {}`, `provider "name" {}`,
+// `<resource type> "name" {}`, `import {}` and `removed {}`.
 // Expressions may refer to var.<name>, local.<name>, host.<fact>,
 // <type>.<name>.<attribute> and, in a block with for_each, each.key and
 // each.value. An instance of a for_each block is <type>.<name>["<key>"].
@@ -12,7 +12,6 @@ package config
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -42,6 +41,9 @@ type Options struct {
 	// config does not declare are ignored.
 	EnvVars  map[string]string
 	Registry resource.Registry
+	// Providers gives the types of a provider that the config declares. Nil
+	// means there are none to declare.
+	Providers func(name string) (resource.Registry, error)
 	// Facts are the target host's facts. Nil means they are unknown: the
 	// config is only checked, missing variables and environment variables
 	// are allowed, and the returned graph is not complete.
@@ -140,7 +142,19 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 		{Type: "locals"},
 		{Type: "import"},
 		{Type: "removed"},
+		providerBlock,
 	}}
+	files, d := parseDirs(parser, opts.Dirs)
+	diags = append(diags, d...)
+	if files == nil {
+		return nil, diags
+	}
+	// The types come first: they say which blocks a config can have.
+	providerOf, d := loadProviders(&opts, files)
+	diags = append(diags, d...)
+	if d.HasErrors() {
+		return &Result{Files: parser.Files()}, diags
+	}
 	names := make([]string, 0, len(opts.Registry))
 	for n := range opts.Registry {
 		names = append(names, n)
@@ -160,71 +174,58 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 	byAddr := map[string]*block{}
 	var imports, removed []*hcl.Block
 
-	for _, dir := range opts.Dirs {
-		paths, err := filepath.Glob(filepath.Join(dir, "*.hcl"))
-		if err != nil {
-			return nil, append(diags, errDiag(fmt.Sprintf("list %s: %v", dir, err), nil))
-		}
-		if len(paths) == 0 {
-			if _, err := os.Stat(dir); err != nil {
-				return nil, append(diags, errDiag(fmt.Sprintf("config directory %s: %v", dir, err), nil))
-			}
-		}
-		for _, path := range paths {
-			f, d := parser.ParseHCLFile(path)
-			diags = append(diags, d...)
-			if f == nil {
-				continue
-			}
-			diags = append(diags, numberTexts(f)...)
-			content, d := f.Body.Content(top)
-			diags = append(diags, d...)
-			for _, def := range content.Blocks {
-				if def.Type == "locals" {
-					attrs, d := def.Body.JustAttributes()
-					diags = append(diags, d...)
-					for name, a := range attrs {
-						if prev, ok := locals[name]; ok {
-							diags = append(diags, errDiag(fmt.Sprintf("local %q is already declared at %s", name, prev.attr.Range), &a.Range))
-							continue
-						}
-						locals[name] = localDef{attr: a, dir: filepath.Dir(path)}
-					}
-					continue
-				}
-				if def.Type == "import" {
-					imports = append(imports, def)
-					continue
-				}
-				if def.Type == "removed" {
-					removed = append(removed, def)
-					continue
-				}
-				name := def.Labels[0]
-				if !hclsyntax.ValidIdentifier(name) {
-					diags = append(diags, errDiag(fmt.Sprintf("%q is not a valid name: use letters, digits, _ and -", name), &def.LabelRanges[0]))
-					continue
-				}
-				if def.Type == "variable" {
-					if prev, ok := vars[name]; ok {
-						diags = append(diags, errDiag(fmt.Sprintf("variable %q is already declared at %s", name, prev.def.DefRange), &def.DefRange))
+	for _, f := range files {
+		diags = append(diags, numberTexts(f.File)...)
+		content, d := f.Body.Content(top)
+		diags = append(diags, d...)
+		for _, def := range content.Blocks {
+			if def.Type == "locals" {
+				attrs, d := def.Body.JustAttributes()
+				diags = append(diags, d...)
+				for name, a := range attrs {
+					if prev, ok := locals[name]; ok {
+						diags = append(diags, errDiag(fmt.Sprintf("local %q is already declared at %s", name, prev.attr.Range), &a.Range))
 						continue
 					}
-					body, d := def.Body.Content(variableSchema)
-					diags = append(diags, d...)
-					vars[name] = varDef{def: def, body: body}
-					continue
+					locals[name] = localDef{attr: a, dir: filepath.Dir(f.path)}
 				}
-				b := &block{typ: opts.Registry[def.Type], name: name, dir: filepath.Dir(path), def: def, byAddr: byAddr}
-				if prev, ok := byAddr[b.address()]; ok {
-					diags = append(diags, errDiag(fmt.Sprintf("%s is already declared at %s", b.address(), prev.def.DefRange), &def.DefRange))
-					continue
-				}
-				b.meta, b.body, d = def.Body.PartialContent(metaSchema)
-				diags = append(diags, d...)
-				blocks = append(blocks, b)
-				byAddr[b.address()] = b
+				continue
 			}
+			if def.Type == "import" {
+				imports = append(imports, def)
+				continue
+			}
+			if def.Type == "removed" {
+				removed = append(removed, def)
+				continue
+			}
+			if def.Type == providerBlock.Type {
+				continue // loadProviders read it
+			}
+			name := def.Labels[0]
+			if !hclsyntax.ValidIdentifier(name) {
+				diags = append(diags, errDiag(fmt.Sprintf("%q is not a valid name: use letters, digits, _ and -", name), &def.LabelRanges[0]))
+				continue
+			}
+			if def.Type == "variable" {
+				if prev, ok := vars[name]; ok {
+					diags = append(diags, errDiag(fmt.Sprintf("variable %q is already declared at %s", name, prev.def.DefRange), &def.DefRange))
+					continue
+				}
+				body, d := def.Body.Content(variableSchema)
+				diags = append(diags, d...)
+				vars[name] = varDef{def: def, body: body}
+				continue
+			}
+			b := &block{typ: opts.Registry[def.Type], name: name, dir: filepath.Dir(f.path), def: def, byAddr: byAddr}
+			if prev, ok := byAddr[b.address()]; ok {
+				diags = append(diags, errDiag(fmt.Sprintf("%s is already declared at %s", b.address(), prev.def.DefRange), &def.DefRange))
+				continue
+			}
+			b.meta, b.body, d = def.Body.PartialContent(metaSchema)
+			diags = append(diags, d...)
+			blocks = append(blocks, b)
+			byAddr[b.address()] = b
 		}
 	}
 	if diags.HasErrors() {
@@ -384,6 +385,9 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 			r.DependsOn = resolve(b, append(r.DependsOn, b.refs...))
 			r.Triggers = resolve(b, r.Triggers)
 			g.Resources = append(g.Resources, *r)
+			if p := providerOf[r.Type]; p != "" && !slices.Contains(g.Providers, p) {
+				g.Providers = append(g.Providers, p)
+			}
 		}
 	}
 	g.Imports, d = evalImports(imports, byAddr)
@@ -469,7 +473,7 @@ func evalRemoved(defs []*hcl.Block, blocks []*block, byAddr map[string]*block, r
 		blockAddr, _, indexed := strings.Cut(addr, "[")
 		typ, _, _ := strings.Cut(blockAddr, ".")
 		if _, ok := reg[typ]; !ok {
-			diags = append(diags, errDiag(fmt.Sprintf("unknown resource type %q", typ), from.Expr.Range().Ptr()))
+			diags = append(diags, errDiag(fmt.Sprintf("unknown resource type %q (a type of a provider needs its provider block until the removal is applied)", typ), from.Expr.Range().Ptr()))
 			continue
 		}
 		if b := byAddr[blockAddr]; b != nil {
