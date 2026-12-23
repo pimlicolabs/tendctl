@@ -963,6 +963,31 @@ selinux_file_context "inner" {
 	})
 }
 
+// TestSELinuxFileContextFailedCreate: a create whose relabel fails (an
+// immutable file) leaves no mapping, and the labels as they were.
+func TestSELinuxFileContextFailedCreate(t *testing.T) {
+	onHosts(t, fcHosts, func(t *testing.T, h *host) {
+		fcHost(h)
+		const spec = "/srv/tend-fc(/.*)?"
+		fcTree(h, "/srv/tend-fc", "a", "b")
+		paths := []string{"/srv/tend-fc", "/srv/tend-fc/a", "/srv/tend-fc/b"}
+		h.fixture("chattr +i /srv/tend-fc/b", "chattr -i /srv/tend-fc/b")
+		g := fcConfig(h, spec, "httpd_sys_content_t")
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), "restorecon") {
+			t.Fatalf("relabeling an immutable file: %v", err)
+		}
+		if got := fcMapping(h, spec, false); got != "" {
+			t.Fatalf("mapping after the failed create: %q", got)
+		}
+		fcLabels(h, "var_t", paths...)
+		h.sh("chattr -i /srv/tend-fc/b")
+		if got := summary(h.apply(g)); got != "selinux_file_context.fc:create" {
+			t.Fatalf("retry: %s", got)
+		}
+		fcLabels(h, "httpd_sys_content_t", paths...)
+	})
+}
+
 // TestSELinuxFileContextDeleteRetry: a removal whose relabel fails (an
 // immutable file) has deleted the mapping already; the next apply finishes
 // it, the mapping's customizable type included (3.11).
