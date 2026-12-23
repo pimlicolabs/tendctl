@@ -304,6 +304,8 @@ func TestKernelModuleRefused(t *testing.T) {
 				[]string{"Module tend_e2e_missing not found", ": install its package (linux-modules-extra-", ", kernel-modules-extra, DKMS), or reboot into the kernel it was built for"}},
 			{"options dummy numdummies=4", "dummy", "params = { numdummies = 2 }", "dummy",
 				[]string{`parameter numdummies of dummy: a file sorting after tend-dummy.conf, or the kernel command line, sets it to "4" (modprobe --showconfig | grep "^options dummy ")`}},
+			{"", "dummy", `params = { numdummies = "abc" }`, "dummy",
+				[]string{"could not insert 'dummy': Invalid argument"}},
 		} {
 			h.sh("printf '%s\\n' " + quote(tc.fixture) + " > " + conf)
 			err := kmApplyErr(h, h.graph(`
@@ -766,7 +768,8 @@ fi`).Output()
 // TestKernelModuleInitramfs: a module the initramfs loads at boot, before
 // the root filesystem (raid0 on Ubuntu, from mdadm's hook), gets its
 // parameters, then its block, from the start of the boot: the image's
-// copy of /etc/modprobe.d is older than tend's file, and tend rebuilds it.
+// copy of /etc/modprobe.d is older than tend's file, and tend rebuilds it,
+// also when the parameters are dropped.
 func TestKernelModuleInitramfs(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		if h.root("command -v dracut").Run() == nil {
@@ -809,6 +812,13 @@ kernel_module "raid0" {
 		}
 		if got := strings.TrimSpace(h.sh("cat " + layout)); got != "2" {
 			t.Errorf("raid0 booted with default_layout %s, want 2", got)
+		}
+
+		if got := summary(h.apply(cfg(""))); got != "kernel_module.raid0:update" {
+			t.Fatalf("without parameters: %s", got)
+		}
+		if l, ok := kmInitramfs(h); !ok || strings.Contains(l, tendFile) {
+			t.Fatalf("the initramfs still holds %s, or cannot be read", tendFile)
 		}
 
 		g = cfg(`absent = true`)
