@@ -103,7 +103,7 @@ type flags struct {
 
 func (f *flags) addConfig(cmd *cobra.Command) {
 	cmd.Flags().StringArrayVarP(&f.dirs, "config", "c", []string{"."}, "config directory; repeat to layer directories into one graph")
-	cmd.Flags().StringArrayVar(&f.vars, "var", nil, "set a variable: --var name=value (or set TEND_VAR_name in the environment)")
+	cmd.Flags().StringArrayVar(&f.vars, "var", nil, "set a variable: --var name=value, with a list, map or object as JSON (or set TEND_VAR_name in the environment)")
 	cmd.Flags().StringArrayVar(&f.providers, "provider", nil, "directory with the release of a provider that the config declares: --provider name=./dir")
 }
 

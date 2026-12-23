@@ -1,37 +1,143 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 
 	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/ext/typeexpr"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
+	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
 
 // variable is a variable block.
 type variable struct {
 	decl
-	// byDefault is its default, or nil without one.
-	byDefault *hcl.Attribute
-	// fixed is its value, given or by default.
-	fixed cty.Value
+	label string
+	// typ is its type, or the zero type without one, which takes any value.
+	typ cty.Type
+	// byDefault is its default, or nil without one, and defaultErrs what is
+	// wrong with it.
+	byDefault   *cty.Value
+	defaultErrs hcl.Diagnostics
+	// given is its value.
+	given cty.Value
 }
 
 var variableSchema = &hcl.BodySchema{
 	Attributes: []hcl.AttributeSchema{
 		{Name: "default"},
 		{Name: "description"},
+		{Name: "type"},
 	},
 }
 
 func (l *loader) declareVariable(name string, d decl, def *hcl.Block) *variable {
 	d.name = "var." + name
+	v := &variable{decl: d, label: name}
 	body, diags := def.Body.Content(variableSchema)
 	l.fail(diags...)
-	return &variable{decl: d, byDefault: body.Attributes["default"]}
+	if a, ok := body.Attributes["type"]; ok {
+		typ, diags := typeexpr.TypeConstraint(a.Expr)
+		l.fail(diags...)
+		if diags.HasErrors() {
+			typ = cty.DynamicPseudoType
+		}
+		v.typ = typ
+	}
+	if a, ok := body.Attributes["default"]; ok {
+		val, diags := a.Expr.Value(nil)
+		if !diags.HasErrors() {
+			val, diags = v.convert(val, a.Expr.Range())
+		}
+		v.byDefault, v.defaultErrs = &val, diags
+		if v.typed() {
+			l.fail(diags...) // also when the default is not used
+		}
+	}
+	return v
+}
+
+func (v *variable) typed() bool { return v.typ != cty.NilType }
+
+// convert converts a value written at rng to the variable's type.
+func (v *variable) convert(val cty.Value, rng hcl.Range) (cty.Value, hcl.Diagnostics) {
+	if !v.typed() {
+		return val, nil
+	}
+	out, err := convert.Convert(val, v.typ)
+	if err != nil {
+		return cty.DynamicVal, hcl.Diagnostics{errDiag(v.mismatch(err), &rng)}
+	}
+	return out, nil
+}
+
+func (v *variable) mismatch(err error) string {
+	return fmt.Sprintf("variable %q must be %s: %s", v.label, typeexpr.TypeString(v.typ), err)
+}
+
+// unknown is the value of a variable that has none, because the config is
+// only checked.
+func (v *variable) unknown() cty.Value {
+	if !v.typed() {
+		return cty.UnknownVal(cty.String)
+	}
+	return cty.UnknownVal(v.typ)
+}
+
+// fromText returns the value that text stands for, from the command line or
+// the environment. Text says nothing about its type, so it is text without
+// one, and for a list, a map or an object it is JSON.
+func (v *variable) fromText(text string) (cty.Value, error) {
+	val := cty.StringVal(text)
+	switch {
+	case !v.typed() || v.typ == cty.DynamicPseudoType:
+		return val, nil
+	case v.typ == cty.Number:
+		if as, ok := readsAs(text); !ok {
+			return cty.NilVal, errors.New(v.mismatch(fmt.Errorf("%s reads as %s: write that, or give the variable the type string", text, as)))
+		}
+	case !v.typ.IsPrimitiveType():
+		var err error
+		if val, err = fromJSON([]byte(text)); err != nil {
+			return cty.NilVal, errors.New(v.mismatch(fmt.Errorf("the value given is read as JSON: %w", err)))
+		}
+	}
+	out, err := convert.Convert(val, v.typ)
+	if err != nil {
+		return cty.NilVal, errors.New(v.mismatch(err))
+	}
+	return out, nil
+}
+
+func fromJSON(raw []byte) (cty.Value, error) {
+	typ, err := ctyjson.ImpliedType(raw)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return ctyjson.Unmarshal(raw, typ)
+		}
+		if err != nil {
+			return cty.NilVal, err
+		}
+		if n, ok := tok.(json.Number); ok {
+			if as, ok := readsAs(n.String()); !ok {
+				return cty.NilVal, errors.New(numberText(n.String(), as))
+			}
+		}
+	}
 }
 
 // giveVariables gives the config's variables their values: from the command
@@ -44,19 +150,21 @@ func (l *loader) giveVariables() {
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.root.vars)) {
 		v := l.root.vars[name]
-		given, ok := l.Vars[name]
+		text, ok := l.Vars[name]
 		if !ok {
-			given, ok = l.EnvVars[name]
+			text, ok = l.EnvVars[name]
 		}
 		switch {
 		case ok:
-			v.fixed = cty.StringVal(given)
+			var err error
+			if v.given, err = v.fromText(text); err != nil {
+				l.fail(errDiag(err.Error(), &v.rng))
+			}
 		case v.byDefault != nil:
-			val, diags := v.byDefault.Expr.Value(nil)
-			l.fail(diags...)
-			v.fixed = val
+			l.fail(v.defaultErrs...)
+			v.given = *v.byDefault
 		case l.partial:
-			v.fixed = cty.UnknownVal(cty.String)
+			v.given = v.unknown()
 		default:
 			l.fail(errDiag(fmt.Sprintf("variable %q has no default and no value was given (--var %s=... or TEND_VAR_%s)", name, name, name), &v.rng))
 		}
@@ -64,15 +172,15 @@ func (l *loader) giveVariables() {
 }
 
 func (v *variable) eval(_ *loader, f *frame) hcl.Diagnostics {
-	f.values[v] = v.fixed
+	f.values[v] = v.given
 	return nil
 }
 
 // numberTexts refuses the number literals in f written otherwise than the
-// number reads, such as 3.10 (the number 3.1), 0644 or 1.0. HCL keeps only
-// the number, so wherever it becomes text, a version or a mode is another
-// one: as a string attribute, through a local, a variable's default,
-// for_each or a template alike.
+// number reads, such as 3.10, 0644 or 1.0. HCL keeps only the number, so
+// wherever it becomes text, a version or a mode is another one: as a string
+// attribute, through a local, a variable's default, for_each or a template
+// alike.
 func numberTexts(f *hcl.File) hcl.Diagnostics {
 	body, ok := f.Body.(*hclsyntax.Body)
 	if !ok {
@@ -84,10 +192,27 @@ func numberTexts(f *hcl.File) hcl.Diagnostics {
 			return nil
 		}
 		text := string(lit.SrcRange.SliceBytes(f.Bytes))
-		as, err := convert.Convert(lit.Val, cty.String)
-		if err != nil || as.AsString() == text {
-			return nil
+		if as, ok := readsAs(text); !ok {
+			return hcl.Diagnostics{errDiag(numberText(text, as), lit.SrcRange.Ptr())}
 		}
-		return hcl.Diagnostics{errDiag(fmt.Sprintf("%s is a number, which reads as %s: write %q, in quotes, for text, or %s for the number", text, as.AsString(), text, as.AsString()), lit.SrcRange.Ptr())}
+		return nil
 	})
+}
+
+// readsAs returns the text of the number that text stands for, and whether it
+// is the same: 3.10 reads as 3.1. Text that is not a number is.
+func readsAs(text string) (string, bool) {
+	n, err := convert.Convert(cty.StringVal(text), cty.Number)
+	if err != nil {
+		return text, true
+	}
+	as, err := convert.Convert(n, cty.String)
+	if err != nil {
+		return text, true
+	}
+	return as.AsString(), as.AsString() == text
+}
+
+func numberText(text, as string) string {
+	return fmt.Sprintf("%s is a number, which reads as %s: write %q, in quotes, for text, or %s for the number", text, as, text, as)
 }
