@@ -100,8 +100,9 @@ func (l *loader) declare() {
 	}
 }
 
-// declareScope declares what is in m, for a call or for the config that is run.
-func (l *loader) declareScope(m *module, c *moduleCall) *scope {
+// newScope is the one place that makes a scope: that of m, for a call or for
+// the config that is run. Nothing is declared in it yet.
+func (l *loader) newScope(m *module, c *moduleCall) *scope {
 	s := &scope{
 		module: m, call: c,
 		vars: map[string]*variable{}, locals: map[string]*local{}, blocks: map[string]*block{},
@@ -111,6 +112,12 @@ func (l *loader) declareScope(m *module, c *moduleCall) *scope {
 		s.path = c.path()
 	}
 	l.scopes = append(l.scopes, s)
+	return s
+}
+
+// declareScope declares what is in m, for a call or for the config that is run.
+func (l *loader) declareScope(m *module, c *moduleCall) *scope {
+	s := l.newScope(m, c)
 	for _, f := range m.files {
 		schema := m.schema
 		if c != nil {
@@ -122,6 +129,12 @@ func (l *loader) declareScope(m *module, c *moduleCall) *scope {
 			l.declareBlock(s, f, def)
 		}
 	}
+	s.collectNodes()
+	return s
+}
+
+// collectNodes fills s.nodes, once everything is declared.
+func (s *scope) collectNodes() {
 	for _, name := range slices.Sorted(maps.Keys(s.vars)) {
 		s.nodes = append(s.nodes, s.vars[name])
 	}
@@ -132,7 +145,6 @@ func (l *loader) declareScope(m *module, c *moduleCall) *scope {
 	for _, name := range slices.Sorted(maps.Keys(s.outputs)) {
 		s.nodes = append(s.nodes, s.outputs[name])
 	}
-	return s
 }
 
 // declareBlock declares one top-level block of a file.
@@ -210,22 +222,20 @@ func (l *loader) declareLocals(s *scope, f *source, def *hcl.Block) {
 // call fns and refer only to each other. It returns them by name, or nil after
 // an error.
 func Locals(f *hcl.File, blocks hcl.Blocks, fns map[string]function.Function) (map[string]cty.Value, hcl.Diagnostics) {
-	s := &scope{module: &module{}, locals: map[string]*local{}}
-	l := &loader{partial: true, root: s, scopes: []*scope{s}}
+	l := newLoader(Options{})
+	l.root = l.newScope(&module{}, nil)
 	for _, def := range blocks {
-		l.declareLocals(s, &source{File: f, functions: fns}, def)
+		l.declareLocals(l.root, &source{File: f, functions: fns}, def)
 	}
-	for _, name := range slices.Sorted(maps.Keys(s.locals)) {
-		s.nodes = append(s.nodes, s.locals[name])
-	}
+	l.root.collectNodes()
 	for _, phase := range []func(){l.link, l.evaluate} {
 		if phase(); l.diags.HasErrors() {
 			return nil, l.diags
 		}
 	}
 	values := map[string]cty.Value{}
-	for name, o := range s.locals {
-		values[name] = s.frames[0].values[o].Value
+	for name, o := range l.root.locals {
+		values[name] = l.root.frames[0].values[o].Value
 	}
 	return values, l.diags
 }

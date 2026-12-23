@@ -106,12 +106,17 @@ type loader struct {
 	seen map[string]bool
 }
 
-// Load parses and evaluates the config.
-func Load(opts Options) (*Result, hcl.Diagnostics) {
-	l := &loader{
+// newLoader is the one place that makes a loader.
+func newLoader(opts Options) *loader {
+	return &loader{
 		Options: opts, partial: opts.Facts == nil, parser: hclparse.NewParser(),
 		modules: map[string]*module{}, providerOf: map[string]string{}, seen: map[string]bool{},
 	}
+}
+
+// Load parses and evaluates the config.
+func Load(opts Options) (*Result, hcl.Diagnostics) {
+	l := newLoader(opts)
 	g := l.load()
 	return &Result{Graph: g, Files: l.parser.Files()}, l.diags
 }
