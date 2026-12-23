@@ -43,8 +43,8 @@ func fwInstall(h *host) bool {
 	}
 	switch h.family {
 	case "debian":
-		h.fixture("export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null && apt-get install -y -q ufw >/dev/null",
-			"DEBIAN_FRONTEND=noninteractive apt-get purge -y -q ufw >/dev/null; rm -rf /etc/ufw")
+		h.fixture(aptWait+"w apt-get update -q >/dev/null && w apt-get install -y -q ufw >/dev/null",
+			aptWait+"w apt-get purge -y -q ufw >/dev/null; rm -rf /etc/ufw")
 	default:
 		h.fixture("dnf install -y -q firewalld >/dev/null",
 			"systemctl disable --now firewalld >/dev/null 2>&1; dnf remove -y -q firewalld >/dev/null; rm -rf /etc/firewalld")
@@ -460,7 +460,7 @@ firewall_port "telnet" {
 }`))
 		tool, dir := "ufw", "/etc/ufw"
 		if h.family == "debian" {
-			h.sh("DEBIAN_FRONTEND=noninteractive apt-get remove -y -q ufw >/dev/null")
+			h.sh(aptWait + "w apt-get remove -y -q ufw >/dev/null")
 		} else {
 			tool, dir = "firewalld", "/etc/firewalld"
 			// Only firewalld: on Fedora's containers, removing ipset fails.

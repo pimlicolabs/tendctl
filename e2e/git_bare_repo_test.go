@@ -111,7 +111,7 @@ git_bare_repo "app" {
 		if h.family == "rhel" {
 			h.sh("dnf remove -y -q git-core >/dev/null")
 		} else {
-			h.sh("apt-get remove -y -q git >/dev/null")
+			h.sh(aptWait + "w apt-get remove -y -q git >/dev/null")
 		}
 		repo := `
 git_bare_repo "app" {
@@ -317,7 +317,7 @@ git_bare_repo "old" {
 			if h.family == "rhel" {
 				h.sh("dnf remove -y -q git-core >/dev/null")
 			} else {
-				h.sh("apt-get remove -y -q git >/dev/null")
+				h.sh(aptWait + "w apt-get remove -y -q git >/dev/null")
 			}
 		}
 

@@ -70,7 +70,7 @@ func pnpmSetup(h *host) {
 // what it installs. They stay installed on a shared host.
 func pnpmApt(h *host, pkgs ...string) {
 	h.t.Helper()
-	h.sh("export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends " + strings.Join(pkgs, " ") + " >/dev/null")
+	h.sh(aptWait + "w apt-get update -q >/dev/null && w apt-get install -y -q --no-install-recommends " + strings.Join(pkgs, " ") + " >/dev/null")
 }
 
 // pnpmLeftovers removes, once the test is done, what pnpm leaves in a

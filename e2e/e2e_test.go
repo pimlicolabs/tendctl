@@ -263,10 +263,12 @@ func (h *host) fixture(cmd, undo string) {
 	h.sh(cmd)
 }
 
-// user makes a login user with a home directory, as a fixture.
+// user makes a login user with a home directory, as a fixture. A mailbox that
+// an earlier user of that name left on a shared host goes first: userdel
+// --remove fails on one that is not the user's.
 func (h *host) user(name string) {
 	h.t.Helper()
-	h.fixture("useradd --create-home --shell /bin/bash "+name, "userdel --remove "+name)
+	h.fixture("rm -f /var/mail/"+name+" && useradd --create-home --shell /bin/bash "+name, "userdel --remove "+name)
 }
 
 // as runs a shell command as a user, in a login shell from their home, and
@@ -291,7 +293,7 @@ func (h *host) install(pkgs ...string) {
 	list := strings.Join(pkgs, " ")
 	switch h.family {
 	case "debian":
-		h.sh("export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null && apt-get install -y -q " + list + " >/dev/null")
+		h.sh(aptWait + "w apt-get update -q >/dev/null && w apt-get install -y -q " + list + " >/dev/null")
 	case "rhel":
 		h.sh("dnf install -y -q " + list + " >/dev/null")
 	default:
