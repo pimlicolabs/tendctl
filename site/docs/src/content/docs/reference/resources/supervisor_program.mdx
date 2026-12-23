@@ -77,7 +77,7 @@ Other [program:x] settings, in supervisor's syntax, such as &#123; user = `"app"
 
 ### `running`
 
-Keep it running, and start it when supervisord starts (autostart). Default true.
+Keep it running, and start it when supervisord starts (autostart). Default true. With `"running"` in `ignore_changes`, one that someone stopped stays stopped, but a change to its file starts it for a moment, and one that exited or crashed is started again by a change to it or in triggers.
 
 </Attribute>
 
@@ -85,7 +85,7 @@ Keep it running, and start it when supervisord starts (autostart). Default true.
 
 ### `trigger_signal`
 
-What a change to a resource in triggers does while it runs: send this signal, such as `"HUP"`, instead of restarting it. Processes the same apply started or restarted get neither.
+What a change to a resource in triggers does while it runs: send this signal, such as `"HUP"`, instead of restarting it. With `"running"` in `ignore_changes`, stopped processes stay stopped. Processes the same apply started or restarted get neither.
 
 </Attribute>
 
