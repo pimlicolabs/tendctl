@@ -63,6 +63,11 @@ type archiveObserved struct {
 	// Changed lists extracted entries that differ from what tend extracted,
 	// as "<entry>: <what>", at most maxChanged, then "and N more".
 	Changed []string `json:"changed,omitempty"`
+	// TakenBack lists the entries, cut as Changed is, whose place another
+	// resource has until this apply: it leaves the config, its removal clears
+	// the place, and the archive puts its own there. Nobody changed them by
+	// hand, so ignoring Changed leaves them out.
+	TakenBack []string `json:"taken_back,omitempty"`
 }
 
 type archiveData struct {
@@ -102,6 +107,10 @@ type extracted struct {
 	SHA256 string `json:"sha256,omitempty"`
 	// Target is a symlink's.
 	Target string `json:"target,omitempty"`
+
+	// edited, of a new entry, says that the content there stays: it was
+	// changed by hand, and that is ignored.
+	edited bool
 }
 
 // maxChanged is how many changed entries an observation names.
@@ -130,11 +139,34 @@ func (archiveImpl) Read(c *resource.Ctx, s *ArchiveSpec) (archiveObserved, bool,
 	if err != nil || m == nil {
 		return archiveObserved{}, true, err
 	}
-	changed, err := changes(c, s.Path, m.Entries)
+	changed, back, err := changes(c, s.Path, m.Entries)
 	if err != nil {
 		return archiveObserved{}, false, err
 	}
-	return archiveObserved{SHA256: m.SHA256, StripComponents: m.StripComponents, Owner: m.Owner, Group: m.Group, Changed: changed}, true, nil
+	for _, rel := range back {
+		taken := takenBack(c, s.Path)
+		if *taken == nil {
+			*taken = map[string]bool{}
+		}
+		(*taken)[rel] = true
+	}
+	return archiveObserved{SHA256: m.SHA256, StripComponents: m.StripComponents, Owner: m.Owner, Group: m.Group,
+		Changed: atMost(changed), TakenBack: atMost(back)}, true, nil
+}
+
+// takenBack holds the entries of the archive at dir that Read observed as
+// TakenBack in this run. By the time Update puts them back, their removal is
+// done, and nothing else tells them from entries deleted by hand.
+func takenBack(c *resource.Ctx, dir string) *map[string]bool {
+	return resource.RunValue[map[string]bool](c, "archive taken back "+dir)
+}
+
+// atMost is list, cut after maxChanged with a last "and N more".
+func atMost(list []string) []string {
+	if len(list) > maxChanged {
+		return append(list[:maxChanged:maxChanged], fmt.Sprintf("and %d more", len(list)-maxChanged))
+	}
+	return list
 }
 
 func (archiveImpl) Desired(c *resource.Ctx, s *ArchiveSpec) (archiveObserved, error) {
@@ -150,17 +182,19 @@ func (archiveImpl) Create(c *resource.Ctx, s *ArchiveSpec, existing *archiveObse
 	if d.Made {
 		d.placed, err = extractNew(c, s)
 	} else {
-		d.placed, err = install(c, s, nil)
+		d.placed, err = install(c, s, nil, false)
 	}
 	return d, err
 }
 
+// Update puts back entries changed by hand, unless the lifecycle ignores
+// them.
 func (archiveImpl) Update(c *resource.Ctx, s *ArchiveSpec, _ archiveObserved, _ archiveData) error {
 	m, err := readManifest(c, s.Path)
 	if err != nil {
 		return err
 	}
-	_, err = install(c, s, m)
+	_, err = install(c, s, m, ignored(c, "changed"))
 	return err
 }
 
@@ -230,22 +264,21 @@ func removeManifest(c *resource.Ctx, dir string) error {
 }
 
 // changes lists how the entries under dir differ from what tend extracted:
-// one "<entry>: <what>" per entry, in the manifest's order, at most
-// maxChanged, then "and N more". What another resource manages is skipped,
-// but what is about to go with a record leaving the config is missing: the
-// archive puts its own back once that record is removed.
+// one "<entry>: <what>" per entry, in the manifest's order. What another
+// resource manages is skipped, but what is about to go with a record leaving
+// the config is in back: the archive puts its own there once that record is
+// removed.
 // An entry under something that is no longer a directory, such as a link
 // put in place of one, is missing: the link is not followed.
-func changes(c *resource.Ctx, dir string, entries []extracted) ([]string, error) {
+func changes(c *resource.Ctx, dir string, entries []extracted) (out, back []string, err error) {
 	t, err := openTree(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer t.Close()
-	var out []string
 	for _, e := range entries {
 		if going(c, dir, e.Path) {
-			out = append(out, e.Path+": missing")
+			back = append(back, e.Path)
 			continue
 		}
 		if e.Path != "." && others(c, dir, e.Path, t.lstat) {
@@ -263,7 +296,7 @@ func changes(c *resource.Ctx, dir string, entries []extracted) ([]string, error)
 		switch {
 		case errors.Is(err, errNotReached):
 		case err != nil:
-			return nil, t.fail(err, e.Path)
+			return nil, nil, t.fail(err, e.Path)
 		}
 		if kinds == nil {
 			out = append(out, e.Path+": missing")
@@ -271,10 +304,7 @@ func changes(c *resource.Ctx, dir string, entries []extracted) ([]string, error)
 			out = append(out, e.Path+": "+strings.Join(kinds, ", "))
 		}
 	}
-	if len(out) > maxChanged {
-		out = append(out[:maxChanged], fmt.Sprintf("and %d more", len(out)-maxChanged))
-	}
-	return out, nil
+	return out, back, nil
 }
 
 // differences names what differs between an extracted entry and fi, what is

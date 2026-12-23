@@ -32,6 +32,28 @@ type meta struct {
 	Group string `json:"group"`
 }
 
+// keep is m, with live's value of each field that c.Ignored has: what an
+// update writes, as it leaves those as they are.
+func (m meta) keep(c *resource.Ctx, live meta) meta {
+	if ignored(c, "mode") {
+		m.Mode = live.Mode
+	}
+	if ignored(c, "owner") {
+		m.Owner = live.Owner
+	}
+	if ignored(c, "group") {
+		m.Group = live.Group
+	}
+	return m
+}
+
+// ignored reports whether an update leaves the observed attribute attr as it
+// is on the host (resource.Ctx.Ignored).
+func ignored(c *resource.Ctx, attr string) bool {
+	_, ok := c.Ignored[attr]
+	return ok
+}
+
 // idMeta is a new file's numeric owner, group and permissions.
 type idMeta struct {
 	UID, GID int
@@ -521,6 +543,14 @@ func writeFile(path string, content []byte, m meta, attrs []string, validate str
 
 // write is writeFile for the entry, which the config names path.
 func (e *entry) write(path string, content []byte, m meta, attrs []string, validate string) error {
+	return e.replace(path, bytes.NewReader(content), m, attrs, func(tmp *os.File) error {
+		return runValidate(validate, content, tmp, e, path, func(f *os.File) error { return applyMeta(f, m) })
+	})
+}
+
+// replace is write for content that is read as it is written, where check
+// must accept the temp file that holds it.
+func (e *entry) replace(path string, content io.Reader, m meta, attrs []string, check func(tmp *os.File) error) error {
 	uid, _, err := lookupIDs(m.Owner, m.Group)
 	if err != nil {
 		return err
@@ -590,7 +620,7 @@ func (e *entry) write(path string, content []byte, m meta, attrs []string, valid
 	if err := tmp.Chmod(0o600); err != nil {
 		return named(err, path)
 	}
-	if _, err := tmp.Write(content); err != nil {
+	if _, err := io.Copy(tmp, content); err != nil {
 		return named(err, path)
 	}
 	if err := tmp.Sync(); err != nil {
@@ -603,7 +633,7 @@ func (e *entry) write(path string, content []byte, m meta, attrs []string, valid
 			return named(err, path)
 		}
 	}
-	if err := runValidate(validate, content, tmp, e, path, func(f *os.File) error { return applyMeta(f, m) }); err != nil {
+	if err := check(tmp); err != nil {
 		return err
 	}
 	if e.shared != "" {

@@ -78,13 +78,19 @@ func (downloadImpl) Read(c *resource.Ctx, s *DownloadSpec) (downloadObserved, bo
 		return downloadObserved{}, false, err
 	}
 	defer f.Close()
-	o := downloadObserved{meta: statMeta(fi)}
+	o, err := s.observe(f, fi)
+	return o, true, err
+}
+
+// observe describes the file f.
+func (s *DownloadSpec) observe(f *os.File, fi os.FileInfo) (o downloadObserved, err error) {
+	o.meta = statMeta(fi)
 	if s.SHA256 != "" {
 		o.SHA256, err = sha256Of(f)
-		return o, true, err
+	} else {
+		o.URL, err = getXattr(f, urlXattr)
 	}
-	o.URL, err = getXattr(f, urlXattr)
-	return o, true, err
+	return o, err
 }
 
 func (downloadImpl) Desired(c *resource.Ctx, s *DownloadSpec) (downloadObserved, error) {
@@ -117,12 +123,32 @@ func (s *DownloadSpec) content(cur *downloadObserved) bool {
 }
 
 func (downloadImpl) Update(c *resource.Ctx, s *DownloadSpec, cur downloadObserved, _ placed) error {
+	live, err := openLive(s.Path)
+	if err != nil {
+		return err
+	}
+	defer live.Close()
+	m, err := live.keep(c, s.meta())
+	if err != nil {
+		return err
+	}
 	if s.content(&cur) {
-		if done, err := setMeta(s.Path, s.meta(), nil); done || err != nil {
+		if done, err := setMeta(s.Path, m, nil); done || err != nil {
 			return err
 		}
+		if ignored(c, "sha256") || ignored(c, "url") {
+			o, err := s.observe(live.f, live.fi)
+			if err != nil {
+				return err
+			}
+			if !s.content(&o) {
+				return live.rewrite(s.Path, m, nil)
+			}
+		}
 	}
-	_, err := fetch(c, s)
+	w := *s
+	w.Mode, w.Owner, w.Group = m.Mode, m.Owner, m.Group
+	_, err = fetch(c, &w)
 	return err
 }
 
