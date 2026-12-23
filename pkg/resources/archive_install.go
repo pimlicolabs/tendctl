@@ -21,7 +21,7 @@ import (
 // extractNew extracts the archive into s.Path, which does not exist: into a
 // scratch directory beside it first, renamed into place once complete, so
 // a failure leaves nothing at s.Path. An entry whose path a symlink resource
-// has is left out. It returns where it put it.
+// has, or one keeps absent, is left out. It returns where it put it.
 func extractNew(c *resource.Ctx, s *ArchiveSpec) (placed, error) {
 	c.Logf("extract %s into %s", s.Source, s.Path)
 	e, err := walkTo(s.Path)
@@ -49,7 +49,7 @@ func extractNew(c *resource.Ctx, s *ArchiveSpec) (placed, error) {
 			return err
 		}
 		for _, e := range m.Entries {
-			if isLink(c, filepath.Join(s.Path, e.Path)) {
+			if p := filepath.Join(s.Path, e.Path); isLink(c, p) || c.Absent[p] {
 				if err := root.RemoveAll(e.Path); err != nil {
 					return err
 				}
@@ -232,8 +232,9 @@ func (in *installer) apply(old, m *archiveManifest) error {
 		// found: a directory that no extraction made.
 		found := e.Path != "." && fi != nil && fi.IsDir() && (prev == nil || prev.Found)
 		entry.Found = found && e.Type == "dir"
-		// A symlink resource would refuse an entry at its path.
-		if isLink(in.c, in.t.path(e.Path)) || underOthers(in.c, in.t.dir, e.Path, in.t.lstat) {
+		// A symlink resource would refuse an entry at its path, and an absent
+		// one would delete it.
+		if isLink(in.c, in.t.path(e.Path)) || in.c.Absent[in.t.path(e.Path)] || underOthers(in.c, in.t.dir, e.Path, in.t.lstat) {
 			continue
 		}
 		managed := e.Path != "." && in.c.Managed[in.t.path(e.Path)]

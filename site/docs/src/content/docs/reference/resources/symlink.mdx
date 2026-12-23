@@ -21,6 +21,17 @@ symlink "python" {
   path   = "/usr/local/bin/python"
   target = "/usr/bin/python3"
 }
+
+apt_package "nginx" {
+  name = "nginx"
+}
+
+# A package's default site, deleted in the apply that installs the package too.
+symlink "nginx_default" {
+  path       = "/etc/nginx/sites-enabled/default"
+  absent     = true
+  depends_on = [apt_package.nginx]
+}
 ```
 
 ## Attributes
@@ -32,15 +43,23 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `path`
 
-Absolute path of the link. Its parent directory must exist. Anything but a symbolic link at the path is an error.
+Absolute path of the link. Its parent directory must exist, unless absent is set. Anything but a symbolic link at the path is an error.
 
 </Attribute>
 
-<Attribute type="string" required>
+<Attribute type="string">
 
 ### `target`
 
-What the link points to, written into the link as is.
+What the link points to, written into the link as is. Required unless absent is set.
+
+</Attribute>
+
+<Attribute type="bool">
+
+### `absent`
+
+Make sure no symbolic link is at path: one that is there is deleted, whoever made it, and again if it comes back. What it points to stays. Removing the resource then changes nothing.
 
 </Attribute>
 

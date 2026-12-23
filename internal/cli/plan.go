@@ -210,7 +210,7 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 	for _, c := range p.Changes {
 		line := fmt.Sprintf("  %s %s (%s)", symbols[c.Action], c.Address, c.ID)
 		if c.Action == engine.Replace {
-			line = fmt.Sprintf("  %s %s (%s, replacing %s: %s)", symbols[c.Action], c.Address, c.ID, c.OldID, removal(c.OldAction, c.Setting))
+			line = fmt.Sprintf("  %s %s (%s, replacing %s: %s)", symbols[c.Action], c.Address, c.ID, c.OldID, removal(c.OldAction, c.OldSetting))
 		}
 		switch {
 		case c.Import:
@@ -224,6 +224,13 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 			line += ": " + removal(c.Action, c.Setting)
 		case c.Action == engine.Trigger:
 			line += ", triggered by " + strings.Join(c.TriggeredBy, ", ")
+		}
+		if c.Absent && c.Action != engine.Move {
+			if len(c.Diff)+len(c.Takes) > 0 {
+				line += ", deleting what is there"
+			} else {
+				line += ", nothing is there"
+			}
 		}
 		if c.MovedFrom != "" {
 			line += ", moved from " + c.MovedFrom
