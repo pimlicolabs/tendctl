@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
@@ -39,6 +40,8 @@ type Event struct {
 type Engine struct {
 	Registry resource.Registry
 	Store    state.Store
+	// Providers are the providers of the graph's resources (graph.Providers).
+	Providers []provider.Binary
 	// OnEvent receives progress; it may be nil.
 	OnEvent func(Event)
 }
@@ -80,6 +83,11 @@ func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
+	e, end, err := e.withProviders(st)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
 	var current string
 	pl, err := e.plan(e.newCtx(ctx, &current), g, st)
 	// Also without an error: a type can take a command that was stopped for
@@ -112,6 +120,11 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	if err != nil {
 		return nil, err
 	}
+	e, end, err := e.withProviders(st)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
 	var current string
 	c := e.newCtx(ctx, &current)
 	pl, err := e.plan(c, g, st)
@@ -175,6 +188,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	// come. made says that all of them were.
 	var batch []*item
 	made := false
+	// unplanned holds the resources that recheck gave a change.
+	unplanned := changes{}
 	// stop is err, once what is there of the batch is recorded.
 	stop := func(err error) error {
 		if _, kerr := e.keep(c, st, batch); kerr != nil {
@@ -190,6 +205,12 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		}
 		addr := it.res.Address()
 		current = addr
+		if back, err := e.recheck(c, pl, it, changed); err != nil {
+			return pl.plan, stop(failed(addr, err))
+		} else if back {
+			unplanned.add(addr)
+		}
+		it.fire(unplanned)
 		if it.change == nil {
 			if err := e.refreshRecord(st, it); err != nil {
 				return pl.plan, stop(err)
@@ -242,7 +263,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	}
 	late := pl.steps[len(pl.items)]
 	if len(late) == 0 {
-		return pl.plan, nil
+		return pl.plan, e.pruneProviders(st)
 	}
 	for _, rec := range late {
 		if err := remove(rec); err != nil {
@@ -250,7 +271,10 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		}
 	}
 	dropLeft()
-	return pl.plan, e.Store.Save(st)
+	if err := e.Store.Save(st); err != nil {
+		return pl.plan, err
+	}
+	return pl.plan, e.pruneProviders(st)
 }
 
 // deleteRecord deletes (or forgets) a resource and removes its record, or
@@ -394,7 +418,9 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 	case it.recreate, ch.Action == Replace, ch.Action == Create:
 		return e.create(c, st, pl, it, changed)
 	case ch.Action == Update:
+		c.Applied, _ = t.Decode(old.Spec)
 		err := t.Update(c, it.spec, old.Data, it.settled)
+		c.Applied = nil
 		if errors.Is(err, resource.ErrDisappeared) && !t.NeedsImport() && pl.disturbed(it, changed) {
 			// Gone with what this run changed, as a package is with the
 			// environment it was in, not deleted by someone else: it is made
@@ -433,6 +459,12 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 // create makes the resource of an item exist, or adopts it, and records it.
 func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item, changed map[string]bool) error {
 	t, addr := it.typ, it.res.Address()
+	if came, err := treeCame(c, it); err != nil {
+		return err
+	} else if came {
+		c.Logf(leftForPlan, it.id)
+		return e.record(c, st, it, it.ownership, nil, nil, serial(st, it))
+	}
 	data, existed, err := t.Create(c, it.spec)
 	if err != nil {
 		return err
@@ -460,6 +492,43 @@ func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item,
 	}
 	changed[addr] = true
 	return nil
+}
+
+// leftForPlan says that a resource.TreeDeleter type left what is at a path.
+const leftForPlan = "%s came during this apply, so it is left there: the next plan lists what is in it, and its apply deletes it"
+
+// treeCame reports whether the tree that an item is to delete came since the
+// plan was made, which found nothing there.
+func treeCame(c *resource.Ctx, it *item) (bool, error) {
+	if !it.absent || !it.typ.DeletesTree() || len(diff(it.live, it.desired, nil)) > 0 {
+		return false, nil
+	}
+	live, _, err := it.typ.Read(c, it.spec)
+	return err == nil && len(diff(live, it.desired, nil)) > 0, err
+}
+
+// recheck gives an item that is to be absent, and was when the plan was made,
+// an update when a resource it depends on brought it back in this run, as a
+// package does the default site that the config wants gone. The plan could not
+// see it, and a next one would only undo what this apply did.
+func (e *Engine) recheck(c *resource.Ctx, pl *planned, it *item, changed map[string]bool) (back bool, err error) {
+	if !it.absent || it.change != nil && it.change.Action != Move || !pl.disturbed(it, changed) {
+		return false, nil
+	}
+	live, _, err := it.typ.Read(c, it.spec)
+	if err != nil {
+		return false, fmt.Errorf("read: %w", err)
+	}
+	ignored := func(attr string) bool { _, ok := it.settled[attr]; return ok }
+	if len(diff(live, it.desired, ignored)) == 0 {
+		return false, nil
+	}
+	if it.typ.DeletesTree() {
+		c.Logf(leftForPlan, it.id)
+		return false, nil
+	}
+	it.change = &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Update, Setting: it.setting, Absent: true}
+	return true, nil
 }
 
 // disturbed reports whether a resource that the item depends on, or did at the
@@ -520,7 +589,8 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		Type:      it.res.Type,
 		ID:        it.id,
 		Ownership: own,
-		Spec:      it.res.Spec,
+		Provider:  it.typ.Provider,
+		Spec:      it.stored,
 		Observed:  live,
 		Data:      data,
 		DependsOn: deps(it.res),
@@ -553,7 +623,7 @@ func (e *Engine) refreshRecord(st *state.State, it *item) error {
 func refreshed(it *item) (state.Record, bool, error) {
 	rec := *it.rec
 	rec.Ownership = it.ownership
-	rec.Spec, rec.DependsOn, rec.Triggers, rec.Lifecycle = it.res.Spec, deps(it.res), it.res.Triggers, it.res.Lifecycle
+	rec.Provider, rec.Spec, rec.DependsOn, rec.Triggers, rec.Lifecycle = it.typ.Provider, it.stored, deps(it.res), it.res.Triggers, it.res.Lifecycle
 	rec.Observed = map[string]any{}
 	maps.Copy(rec.Observed, it.live)
 	keepIgnored(it.res.Lifecycle, rec.Observed, it.rec.Observed, it.desired)

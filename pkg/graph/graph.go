@@ -24,6 +24,8 @@ func ValidOnRemove(v string) bool { return v == OnRemoveDelete || v == OnRemoveF
 // Graph is the full desired state of one host.
 type Graph struct {
 	Resources []Resource `json:"resources"`
+	// Providers names the providers that the types of Resources come from.
+	Providers []string `json:"providers,omitempty"`
 	// Imports lists the resources that are tend's own though they are on
 	// the host already.
 	Imports []Import `json:"imports,omitempty"`

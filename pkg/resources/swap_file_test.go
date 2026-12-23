@@ -219,8 +219,8 @@ func TestSwapFileDelete(t *testing.T) {
 	c := &resource.Ctx{Context: context.Background()}
 
 	absent := &SwapFileSpec{Path: path, Absent: true}
-	if !(swapFileImpl{}).Setting(c, absent) || (swapFileImpl{}).Setting(c, &SwapFileSpec{Path: path, Size: "2M"}) {
-		t.Fatal("only absent is a setting")
+	if !(swapFileImpl{}).Absent(absent) || (swapFileImpl{}).Absent(&SwapFileSpec{Path: path, Size: "2M"}) {
+		t.Fatal("only absent is absent")
 	}
 	if err := (swapFileImpl{}).Delete(c, absent, struct{}{}); err != nil {
 		t.Fatal(err)

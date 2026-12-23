@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,6 +30,17 @@ func gitHome(t *testing.T, config string) {
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_ASKPASS", "")
 	t.Setenv("LC_ALL", "C")
+}
+
+// checkoutPath is a directory that passes for a checkout, so Desired asks the
+// remote.
+func checkoutPath(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 // TestGitRepoDesiredError: when git cannot ask the remote, the plan's error
@@ -58,7 +70,7 @@ func TestGitRepoDesiredError(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gitHome(t, tc.config)
-			s := &GitRepoSpec{URL: tc.url, Path: t.TempDir(), Branch: "main"}
+			s := &GitRepoSpec{URL: tc.url, Path: checkoutPath(t), Branch: "main"}
 			_, err := gitRepoImpl{}.Desired(&resource.Ctx{Context: context.Background()}, s)
 			if err == nil {
 				t.Fatal("no error")
@@ -116,7 +128,7 @@ func TestGitRepoDesiredSecret(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gitHome(t, tc.config)
-			s := &GitRepoSpec{URL: tc.url, Path: t.TempDir(), Branch: "main"}
+			s := &GitRepoSpec{URL: tc.url, Path: checkoutPath(t), Branch: "main"}
 			_, err := gitRepoImpl{}.Desired(&resource.Ctx{Context: context.Background()}, s)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error %v, want %q in it", err, tc.want)
@@ -198,7 +210,7 @@ func TestGitRepoDesiredOtherRef(t *testing.T) {
 	git("update-ref", "refs/backup/refs/heads/gone", "HEAD")
 	git("commit", "-q", "--allow-empty", "-m", "two")
 
-	s := &GitRepoSpec{URL: dir, Path: t.TempDir(), Branch: "main"}
+	s := &GitRepoSpec{URL: dir, Path: checkoutPath(t), Branch: "main"}
 	o, err := gitRepoImpl{}.Desired(&resource.Ctx{Context: context.Background()}, s)
 	if want := git("rev-parse", "HEAD"); err != nil || o.Commit != want {
 		t.Errorf("commit %q, %v; want %s", o.Commit, err, want)
@@ -233,9 +245,333 @@ func TestGitRepoDesiredRedirected(t *testing.T) {
 	moved := httptest.NewServer(mux)
 	defer moved.Close()
 
-	s := &GitRepoSpec{URL: moved.URL + "/old", Path: t.TempDir(), Branch: "main"}
+	s := &GitRepoSpec{URL: moved.URL + "/old", Path: checkoutPath(t), Branch: "main"}
 	o, err := gitRepoImpl{}.Desired(&resource.Ctx{Context: context.Background()}, s)
 	if want := git("rev-parse", "HEAD"); err != nil || o.Commit != want {
 		t.Fatalf("commit %q, %v; want %s", o.Commit, err, want)
+	}
+}
+
+func TestGitRepoNormalize(t *testing.T) {
+	sha := strings.Repeat("a1", 20)
+	for _, tc := range []struct{ attrs, branch, err string }{
+		{"", "main", ""},
+		{`, "branch": "dev"`, "dev", ""},
+		{`, "tag": "v1.0"`, "", ""},
+		{`, "tag": "release/v1.0", "branch": ""`, "", ""},
+		{`, "commit": "` + sha + `"`, "", ""},
+		{`, "commit": "` + strings.Repeat("a1", 32) + `"`, "", ""},
+		{`, "tag": "v1.0", "branch": "main"`, "", "set only one of branch, tag and commit"},
+		{`, "commit": "` + sha + `", "branch": "main"`, "", "set only one of branch, tag and commit"},
+		{`, "commit": "` + sha + `", "tag": "v1.0"`, "", "set only one of branch, tag and commit"},
+		{`, "commit": "a1a1a1a"`, "", `commit "a1a1a1a" must be a commit's full ID`},
+		{`, "commit": "` + strings.ToUpper(sha) + `"`, "", "must be a commit's full ID"},
+		{`, "tag": "refs/tags/v1"`, "", `tag "refs/tags/v1" must be a tag name, such as "v1.2.0"`},
+		{`, "tag": "*"`, "", `tag "*" must be a tag name`},
+	} {
+		spec, err := GitRepo.Decode([]byte(`{"url": "u", "path": "/srv/app", "user": ""` + tc.attrs + `}`))
+		if tc.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("%s: error %v, want %q in it", tc.attrs, err, tc.err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.attrs, err)
+		} else if got := spec.(*GitRepoSpec).Branch; got != tc.branch {
+			t.Errorf("%s: branch %q, want %q", tc.attrs, got, tc.branch)
+		}
+	}
+}
+
+// gitRemote is a repository to clone, with these commits:
+//
+//	one -- two  main
+//	  \ v1 (annotated)
+//	hidden, which no branch or tag holds
+type gitRemote struct {
+	t                *testing.T
+	dir              string
+	one, two, hidden string
+}
+
+func newGitRemote(t *testing.T) *gitRemote {
+	t.Helper()
+	gitHome(t, "[user]\n\tname = tend\n\temail = tend@tend.test\n")
+	r := &gitRemote{t: t, dir: t.TempDir()}
+	r.git("init", "-q", "-b", "main")
+	r.one = r.commit("one")
+	r.git("tag", "-a", "-m", "v1", "v1")
+	r.two = r.commit("two")
+	r.hidden = r.git("commit-tree", "-m", "hidden", "HEAD^{tree}")
+	return r
+}
+
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %q: %v: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (r *gitRemote) git(args ...string) string { r.t.Helper(); return gitIn(r.t, r.dir, args...) }
+
+// commit makes the file "f" hold text, and commits that.
+func (r *gitRemote) commit(text string) string {
+	r.t.Helper()
+	if err := os.WriteFile(filepath.Join(r.dir, "f"), []byte(text), 0o644); err != nil {
+		r.t.Fatal(err)
+	}
+	r.git("add", "f")
+	r.git("commit", "-q", "-m", text)
+	return r.git("rev-parse", "HEAD")
+}
+
+// spec is a checkout at path. Over file://, git asks for objects as it does
+// over a network; for a path it links them all.
+func (r *gitRemote) spec(path, branch, tag, commit string) *GitRepoSpec {
+	r.t.Helper()
+	me, err := user.Current()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	s := &GitRepoSpec{URL: "file://" + r.dir, Path: path, Branch: branch, Tag: tag, Commit: commit, User: me.Username}
+	if err := s.Normalize(); err != nil {
+		r.t.Fatal(err)
+	}
+	return s
+}
+
+func gitCtx() *resource.Ctx { return &resource.Ctx{Context: context.Background()} }
+
+// gitConverged fails unless the checkout is as s says, at commit.
+func gitConverged(t *testing.T, s *GitRepoSpec, commit string) {
+	t.Helper()
+	want, err := gitRepoImpl{}.Desired(gitCtx(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := gitRepoImpl{}.Read(gitCtx(), s)
+	if err != nil || !ok || got != want || got.Commit != commit {
+		t.Fatalf("read %+v, %v, %v; desired %+v; want commit %s", got, ok, err, want, commit)
+	}
+	if status := gitIn(t, s.Path, "status", "--porcelain", "-uno"); status != "" {
+		t.Fatalf("changed files: %s", status)
+	}
+}
+
+// TestGitRepoMoves: a checkout goes from any of a branch, a tag and a commit to
+// any other by an update, which is planned also when the commit is the same.
+func TestGitRepoMoves(t *testing.T) {
+	r := newGitRemote(t)
+	r.git("tag", "tip")
+	path := filepath.Join(t.TempDir(), "app")
+	if _, err := (gitRepoImpl{}).Create(gitCtx(), r.spec(path, "", "", ""), nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, to := range []struct{ branch, tag, commit, at string }{
+		{"", "v1", "", r.one},
+		{"main", "", "", r.two},
+		{"", "", r.one, r.one},
+		{"", "", r.hidden, r.hidden},
+		{"", "v1", "", r.one},
+		{"", "", r.two, r.two},
+		{"main", "", "", r.two},
+		{"", "tip", "", r.two},
+		{"main", "", "", r.two},
+		{"", "", r.two, r.two},
+	} {
+		s := r.spec(path, to.branch, to.tag, to.commit)
+		cur, ok, err := gitRepoImpl{}.Read(gitCtx(), s)
+		if err != nil || !ok {
+			t.Fatalf("%+v: %v, %v", to, ok, err)
+		}
+		want, err := gitRepoImpl{}.Desired(gitCtx(), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Between a tag and a commit at one commit there is nothing to do.
+		if cur == want {
+			t.Fatalf("%+v: no change planned from %+v", to, cur)
+		}
+		if err := (gitRepoImpl{}).Update(gitCtx(), s, cur, gitRepoData{}); err != nil {
+			t.Fatalf("%+v: %v", to, err)
+		}
+		gitConverged(t, s, to.at)
+	}
+}
+
+// TestGitRepoTagMoved: a tag moved in the repository is followed.
+func TestGitRepoTagMoved(t *testing.T) {
+	r := newGitRemote(t)
+	s := r.spec(filepath.Join(t.TempDir(), "app"), "", "v1", "")
+	if _, err := (gitRepoImpl{}).Create(gitCtx(), s, nil); err != nil {
+		t.Fatal(err)
+	}
+	gitConverged(t, s, r.one)
+	three := r.commit("three")
+	r.git("tag", "-f", "-a", "-m", "moved", "v1")
+	cur, _, err := gitRepoImpl{}.Read(gitCtx(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (gitRepoImpl{}).Update(gitCtx(), s, cur, gitRepoData{}); err != nil {
+		t.Fatal(err)
+	}
+	gitConverged(t, s, three)
+}
+
+// TestGitRepoServerWithoutIDs: a server that gives no commit by its ID still
+// gives one that a branch holds, also a branch that took the place of a
+// directory of branches; for another, the error says why.
+func TestGitRepoServerWithoutIDs(t *testing.T) {
+	r := newGitRemote(t)
+	r.git("branch", "topic/old")
+	path := filepath.Join(t.TempDir(), "app")
+	if _, err := (gitRepoImpl{}).Create(gitCtx(), r.spec(path, "", "", ""), nil); err != nil {
+		t.Fatal(err)
+	}
+	// Protocol 0 refuses what is not at a branch or tag.
+	gitIn(t, path, "config", "protocol.version", "0")
+	r.git("branch", "-D", "topic/old")
+	r.git("checkout", "-q", "-b", "topic")
+	three := r.commit("three")
+	r.commit("four")
+	move := func(commit string) error {
+		s := r.spec(path, "", "", commit)
+		cur, _, err := gitRepoImpl{}.Read(gitCtx(), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return gitRepoImpl{}.Update(gitCtx(), s, cur, gitRepoData{})
+	}
+	if err := move(three); err != nil {
+		t.Fatal(err)
+	}
+	gitConverged(t, r.spec(path, "", "", three), three)
+	err := move(r.hidden)
+	if want := "commit " + r.hidden + " is on no branch or tag of file://" + r.dir + ", and asking for it by its ID failed: "; err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("error %v, want %q in it", err, want)
+	}
+	gitConverged(t, r.spec(path, "", "", three), three)
+	if err := move(r.git("rev-parse", "v1")); err == nil || !strings.Contains(err.Error(), "is the ID of a tag, not of a commit: set commit to "+r.one) {
+		t.Fatalf("a tag's ID: %v", err)
+	}
+}
+
+// TestGitRepoCommitOfAnotherKind: an ID that the server has, but not of a
+// commit, is an error that says so.
+func TestGitRepoCommitOfAnotherKind(t *testing.T) {
+	r := newGitRemote(t)
+	path := filepath.Join(t.TempDir(), "app")
+	tree := r.git("rev-parse", "HEAD^{tree}")
+	_, err := gitRepoImpl{}.Create(gitCtx(), r.spec(path, "", "", tree), nil)
+	if want := tree + " is the ID of something else than a commit on file://" + r.dir; err == nil || err.Error() != want {
+		t.Fatalf("error %v, want %s", err, want)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the clone is left: %v", err)
+	}
+}
+
+// TestGitRepoLocalChanges: a pinned checkout keeps local changes that the move
+// would overwrite, and fails.
+func TestGitRepoLocalChanges(t *testing.T) {
+	r := newGitRemote(t)
+	path := filepath.Join(t.TempDir(), "app")
+	if _, err := (gitRepoImpl{}).Create(gitCtx(), r.spec(path, "", "", r.two), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "f"), []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*GitRepoSpec{r.spec(path, "", "", r.one), r.spec(path, "", "v1", "")} {
+		cur, _, err := gitRepoImpl{}.Read(gitCtx(), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := (gitRepoImpl{}).Update(gitCtx(), s, cur, gitRepoData{}); err == nil || !strings.Contains(err.Error(), "Your local changes to the following files would be overwritten") {
+			t.Fatalf("error %v", err)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(path, "f")); err != nil || string(got) != "mine" {
+		t.Fatalf("%q, %v", got, err)
+	}
+}
+
+// TestGitRepoEmptyDirectory: an empty directory is no checkout yet and is
+// cloned into; a clone that fails leaves it, and one that fails without it
+// leaves nothing. Removal empties it.
+func TestGitRepoEmptyDirectory(t *testing.T) {
+	r := newGitRemote(t)
+	missing := strings.Repeat("0", 40)
+	for _, tc := range []struct{ name, branch, tag, commit string }{
+		{"branch", "main", "", ""}, {"tag", "", "v1", ""}, {"commit", "", "", r.one},
+	} {
+		for _, inDir := range []bool{true, false} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "app")
+				if inDir {
+					if err := os.Mkdir(path, 0o750); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before := func() {
+					t.Helper()
+					entries, err := os.ReadDir(path)
+					if inDir && (err != nil || len(entries) > 0) || !inDir && !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("left %v, %v", entries, err)
+					}
+				}
+				for _, bad := range []*GitRepoSpec{r.spec(path, "nope", "", ""), r.spec(path, "", "nope", ""), r.spec(path, "", "", missing)} {
+					if _, ok, err := (gitRepoImpl{}).Read(gitCtx(), bad); ok || err != nil {
+						t.Fatalf("read: %v, %v", ok, err)
+					}
+					if _, err := (gitRepoImpl{}).Create(gitCtx(), bad, nil); err == nil {
+						t.Fatal("no error")
+					}
+					before()
+				}
+				s := r.spec(path, tc.branch, tc.tag, tc.commit)
+				d, err := gitRepoImpl{}.Create(gitCtx(), s, nil)
+				if err != nil || d.InDir != inDir || d.At == "" {
+					t.Fatalf("%+v, %v", d, err)
+				}
+				at := r.one
+				if tc.branch != "" {
+					at = r.two
+				}
+				gitConverged(t, s, at)
+				if err := (gitRepoImpl{}).Delete(gitCtx(), s, d); err != nil {
+					t.Fatal(err)
+				}
+				before()
+			})
+		}
+	}
+
+	path := t.TempDir()
+	if err := os.WriteFile(filepath.Join(path, "x"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := (gitRepoImpl{}).Read(gitCtx(), r.spec(path, "", "", "")); err == nil || err.Error() != path+" exists but is not a git checkout, nor an empty directory to clone into" {
+		t.Fatalf("error %v", err)
+	}
+}
+
+// TestGitRepoPurgingDirectory: a directory at the same path that purges would
+// delete the checkout.
+func TestGitRepoPurgingDirectory(t *testing.T) {
+	c := gitCtx()
+	s := &GitRepoSpec{URL: "u", Path: "/srv/app", Branch: "main", User: "root"}
+	c.Declared = map[string]any{"directory /srv/app": &DirectorySpec{Path: "/srv/app"}}
+	if _, err := (gitRepoImpl{}).Desired(c, s); err != nil {
+		t.Fatal(err)
+	}
+	c.Declared = map[string]any{"directory /srv/app": &DirectorySpec{Path: "/srv/app", PurgeUnmanaged: true}}
+	if _, err := (gitRepoImpl{}).Desired(c, s); err == nil || !strings.Contains(err.Error(), "purge_unmanaged, which would delete the checkout") {
+		t.Fatalf("error %v", err)
 	}
 }

@@ -37,11 +37,16 @@ const (
 
 // Record is one managed resource as of the last apply.
 type Record struct {
-	Address   string          `json:"address"`
-	Type      string          `json:"type"`
-	ID        string          `json:"id"`
-	Ownership Ownership       `json:"ownership"`
-	Spec      json.RawMessage `json:"spec"`
+	Address   string    `json:"address"`
+	Type      string    `json:"type"`
+	ID        string    `json:"id"`
+	Ownership Ownership `json:"ownership"`
+	// Provider is the SHA-256 of the provider binary that last applied the
+	// resource, or "" for one of tend's own types.
+	Provider string `json:"provider,omitempty"`
+	// Spec is the spec as of the last apply, with a digest in place of each
+	// value that a provider marks sensitive.
+	Spec json.RawMessage `json:"spec"`
 	// Observed is the resource's live state right after it was last applied.
 	// A difference from the live state now means someone changed it by hand.
 	Observed map[string]any `json:"observed"`

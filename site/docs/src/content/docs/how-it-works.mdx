@@ -76,7 +76,8 @@ Two kinds of resources work differently:
 
 - **A setting** is a value the host always has, such as its time zone, a kernel
   parameter or whether a service runs. Removing one leaves the value as it is,
-  and deletes the files tend wrote for it. It never needs a decision.
+  and deletes the files tend wrote for it. It never needs a decision. A resource
+  with `absent = true`, which keeps something off the host, counts as one.
 - **A [`cron_job`](/docs/reference/resources/cron_job/)** has no name that tells
   it apart from a line someone wrote. When a matching one is there, the plan
   fails until you [import](/docs/reference/config-language/#import) it.
@@ -89,7 +90,7 @@ and a path before the directory that holds it. They go before anything is
 created, except what still needs something first: when someone deleted or
 broke `uv` by hand, a Python that uv installed is removed once the apply has put uv back.
 
-The plan also says what else a removal takes along, under "takes along". One that
+The plan also says what else a removal, or `absent`, takes along, under "takes along". One that
 cannot go ahead, or that would take what the config has to decide about, fails
 the plan before anything changes.
 

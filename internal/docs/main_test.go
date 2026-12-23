@@ -158,6 +158,7 @@ func load(t *testing.T, src string) *graph.Graph {
 		"docker.asc":        string(key),
 		"flathub.asc":       string(key),
 		"github-cli.asc":    string(key),
+		"setup.sh":          "#!/bin/bash\n",
 		"files/app/run.sh":  "#!/bin/sh\n",
 		"files/app/a/b.txt": "b\n",
 	} {

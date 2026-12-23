@@ -56,15 +56,21 @@ type Change struct {
 	// Setting is set for a value the host always has: there is nothing to
 	// adopt, and removing it leaves the value.
 	Setting bool `json:"setting,omitempty"`
+	// Absent is set when the resource keeps what is at its paths off the host:
+	// Diff then has what is there now, to be deleted, and is empty when nothing
+	// is.
+	Absent bool `json:"absent,omitempty"`
 	// Ownership is, for a resource that leaves the config, how it came
 	// under tend's management.
 	Ownership state.Ownership `json:"ownership,omitempty"`
 	// OldID is the identity being replaced, and OldAction what happens to
-	// it: Delete, Forget or Undecided.
-	OldID     string `json:"old_id,omitempty"`
-	OldAction Action `json:"old_action,omitempty"`
+	// it: Delete, Forget or Undecided. OldSetting is Setting of that.
+	OldID      string `json:"old_id,omitempty"`
+	OldAction  Action `json:"old_action,omitempty"`
+	OldSetting bool   `json:"old_setting,omitempty"`
 	// Takes lists what deleting the resource, or the one a replace deletes,
-	// takes along, such as packages installed only for it.
+	// takes along, such as packages installed only for it, or what is in a
+	// directory that is to be absent.
 	Takes []string `json:"takes,omitempty"`
 	// MovedFrom is the resource's previous address, when it was renamed in
 	// the config.
@@ -147,6 +153,7 @@ type item struct {
 	res     graph.Resource
 	typ     *resource.Type
 	spec    any
+	stored  json.RawMessage // the spec as the state keeps it
 	id      string
 	live    map[string]any
 	exists  bool
@@ -165,8 +172,9 @@ type item struct {
 	recreate bool
 	// repairs: the change puts back what someone deleted or changed by hand.
 	repairs bool
-	// setting: the spec sets a value the host always has.
-	setting bool
+	// setting: the spec sets a value the host always has. absent: it keeps
+	// what is at its paths off the host.
+	setting, absent bool
 	// imp is the import that covers the resource, or nil; claim is set when
 	// it takes over what a resource.Matcher type matched: the spec that
 	// matched it, the item's own or its record's.
@@ -220,11 +228,11 @@ type planned struct {
 }
 
 // holds reports whether a resource in the config has path on the host by
-// now, by any path that leads there now.
+// now, by any path that leads there now. One that is absent has nothing there.
 func (pl *planned) holds(path string) bool {
 	real := resource.RealEntry(path)
 	return slices.ContainsFunc(pl.items, func(it *item) bool {
-		return it.there && slices.ContainsFunc(it.paths, func(p string) bool {
+		return it.there && !it.absent && slices.ContainsFunc(it.paths, func(p string) bool {
 			return filepath.Base(p) == filepath.Base(real) && resource.RealEntry(p) == real
 		})
 	})
@@ -256,13 +264,16 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
 		}
 		it := &item{res: r, typ: t, spec: spec, id: t.ID(spec), rec: st.Resources[r.Address()]}
+		if it.stored, err = t.Stored(c, r.Spec); err != nil {
+			return nil, fmt.Errorf("%s: %w", r.Address(), err)
+		}
 		key := r.Type + " " + it.id
 		if prev, ok := ids[key]; ok {
 			return nil, fmt.Errorf("%s and %s both manage %s %q: keep one", prev, r.Address(), r.Type, it.id)
 		}
 		ids[key] = r.Address()
 		c.Declared[key] = spec
-		it.setting = t.IsSetting(c, spec)
+		it.setting, it.absent = t.IsSetting(c, spec), t.IsAbsent(spec)
 		if it.paths, err = t.ManagedPaths(c, spec); err != nil {
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
 		}
@@ -298,6 +309,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		double[rec] = !taken[rec] && ids[rec.Type+" "+rec.ID] != ""
 	}
 	names := e.pathNames(c, items, st)
+	if err := checkAbsent(items, names); err != nil {
+		return nil, err
+	}
 	for _, it := range items {
 		it.there = it.continues()
 		if it.rec != nil {
@@ -325,21 +339,37 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		return rec.Lifecycle.OnRemove
 	}
 	forgets := func(rec *state.Record) bool { return onRemove(rec) == graph.OnRemoveForget }
+	// What is forgotten is to stay on the host, which a resource that is to be
+	// absent above it would not let it.
+	for _, rec := range allRecords(st) {
+		if t, ok := e.Registry[rec.Type]; !ok || !t.ClaimsPath || !forgets(rec) || ids[rec.Type+" "+rec.ID] != "" || e.wasAbsent(rec) {
+			continue
+		}
+		for _, it := range items {
+			if it.absent && names.within(rec.ID, it.id) {
+				return nil, fmt.Errorf("%s keeps %s absent, but %s leaves %s on the host (on_remove = \"forget\"): delete that too, or drop %s", it.res.Address(), it.id, rec.Address, rec.ID, it.res.Address())
+			}
+		}
+	}
 	// A path whose record leaves the config, and whose removal deletes it, is
 	// left to that record: a purging directory must not delete it too. A
 	// path that is forgotten is not managed: the record runs first, then the
 	// purge deletes what it left, in the same apply. A path only records
 	// leaving the config hold is also in c.Leaving: their removal deletes
 	// it, so it keeps no directory above it in place. Records an item goes on
-	// with have its path, so they add nothing.
-	c.Leaving = map[string]bool{}
+	// with have its path, so they add nothing, and neither does one that kept
+	// its path clear: its removal deletes nothing.
+	c.Leaving, c.Absent = map[string]bool{}, map[string]bool{}
 	for _, it := range items {
 		for _, p := range it.paths {
 			names.mark(c.Managed, p)
+			if it.absent {
+				names.mark(c.Absent, p)
+			}
 		}
 	}
 	for _, rec := range allRecords(st) {
-		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath && !forgets(rec) {
+		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath && !forgets(rec) && !e.wasAbsent(rec) {
 			if !c.Managed[rec.ID] {
 				names.mark(c.Leaving, rec.ID)
 			}
@@ -361,10 +391,10 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// record leaves the config, is replaced, or stops hiding it.
 	//
 	// kept holds the paths the records hold that no resource in the config
-	// manages, or only one of another type: a path of a record leaving the
-	// config, or one a spec kept until now. The last apply managed them, so
-	// drift is read as if it still did (readSince); declared is what
-	// c.Declared lacks of it.
+	// manages, or only one of another type, or one that is to be absent now: a
+	// path of a record leaving the config, or one a spec kept until now. The
+	// last apply managed them, so drift is read as if it still did (readSince);
+	// declared is what c.Declared lacks of it.
 	kept, declared := map[string]bool{}, map[string]any{}
 	for _, rec := range allRecords(st) {
 		t, ok := e.Registry[rec.Type]
@@ -388,7 +418,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			paths = append(paths, kp...)
 		}
 		for _, p := range paths {
-			if left || !c.Managed[p] {
+			if left || !c.Managed[p] || c.Absent[p] && !e.wasAbsent(rec) {
 				names.mark(kept, p)
 			}
 		}
@@ -421,7 +451,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		// path, what is there now, of the other type, is not read: it will
 		// be gone.
 		prior := it.prior
-		if prior != nil && !forgets(prior) {
+		if prior != nil && !forgets(prior) && !e.wasAbsent(prior) {
 			it.live, it.exists = nil, false
 		} else if it.live, it.exists, err = it.typ.Read(c, it.spec); err != nil {
 			return nil, fmt.Errorf("%s: read: %w", addr, err)
@@ -435,7 +465,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", addr, err)
 		}
-		base := Change{Address: addr, Type: it.res.Type, ID: it.id, Setting: it.setting}
+		base := Change{Address: addr, Type: it.res.Type, ID: it.id, Setting: it.setting, Absent: it.absent}
 		shown := func(o map[string]any) map[string]any { return it.typ.Conceal(c, it.spec, it.spec, o) }
 		// Only what is there and found by its ID is adopted; an import, or
 		// tend's own mark on what a Matcher type manages, makes it owned. So is
@@ -508,6 +538,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				ch := base
 				ch.Action, ch.Diff = Update, d
 				it.change, it.repairs = &ch, len(drift) > 0
+				if it.absent && !e.wasAbsent(it.rec) && it.rec.Lifecycle.PreventDestroy {
+					return nil, fmt.Errorf("%s: absent deletes %s, and it has prevent_destroy: apply the config without prevent_destroy first", addr, it.id)
+				}
 			}
 			it.settled = settled(it.typ.ObservedAttributes(), it.desired, ignored)
 			if importing && it.change == nil {
@@ -527,7 +560,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			if err != nil {
 				return nil, fmt.Errorf("%s: preview: %w", addr, err)
 			}
-			ch.TextDiff, ch.Sensitive = pv.TextDiff, pv.Sensitive
+			ch.TextDiff, ch.Sensitive, ch.Takes = pv.TextDiff, pv.Sensitive, pv.Takes
 		}
 		if it.movedFrom != "" {
 			if it.change == nil {
@@ -569,7 +602,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 		actions[recKey(rec)] = ch.Action
 		if it := byAddr[rec.Address]; it != nil && it.rec == rec && it.change != nil {
-			it.change.OldAction = ch.Action
+			it.change.OldAction, it.change.OldSetting = ch.Action, ch.Setting
 		}
 		return ch, nil
 	}
@@ -666,10 +699,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 			leave[rec] = rm
 		}
-		// A path that a link leads elsewhere from now on is removed while it
-		// is still the one it was. A link changed by hand is put back first.
+		// A path that a link leads elsewhere from now on, or that is in a
+		// directory to be absent, is removed while it is still the one it was.
+		// A link changed by hand is put back first.
 		for i, it := range items {
-			if !it.typ.Redirects() || it.continues() && reflect.DeepEqual(it.desired, it.rec.Observed) {
+			if !it.typ.Redirects() && !it.absent || it.continues() && reflect.DeepEqual(it.desired, it.rec.Observed) {
 				continue
 			}
 			link := resource.RealEntry(it.id)
@@ -739,49 +773,17 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// this apply: one that they no longer list can change after it, too late.
 	// A resource that is itself being created or replaced starts fresh and
 	// needs no trigger.
-	// changed holds the addresses that did, by each of their graph.Names.
-	changed := map[string][]string{}
-	change := func(addr string) {
-		for _, n := range graph.Names(addr) {
-			changed[n] = append(changed[n], addr)
-		}
-	}
+	changed := changes{}
 	for i, it := range items {
 		for _, rec := range steps[i] {
 			if removals[rec].Action == Delete {
-				change(rec.Address)
+				changed.add(rec.Address)
 			}
 		}
 		if it.change != nil && it.change.Action != Move && it.change.Action != Import {
-			change(it.res.Address())
+			changed.add(it.res.Address())
 		}
-		if !it.typ.Triggerable() {
-			continue
-		}
-		sources := it.res.Triggers
-		if it.rec != nil {
-			sources = slices.Concat(sources, it.rec.Triggers)
-		}
-		var by []string
-		listed := map[string]bool{}
-		for _, name := range sources {
-			for _, src := range slices.Sorted(slices.Values(changed[name])) {
-				if !listed[src] {
-					by = append(by, src)
-				}
-				listed[src] = true
-			}
-		}
-		if len(by) == 0 {
-			continue
-		}
-		switch {
-		case it.change == nil:
-			it.change = &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Trigger, TriggeredBy: by}
-			change(it.res.Address())
-		case (it.change.Action == Update && !it.recreate) || it.change.Action == Move || it.change.Action == Import:
-			it.change.TriggeredBy = by
-		}
+		it.fire(changed)
 	}
 
 	for i, it := range items {
@@ -805,6 +807,49 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		return nil, err
 	}
 	return pl, nil
+}
+
+// changes holds the addresses of changing resources, by each of their
+// graph.Names.
+type changes map[string][]string
+
+func (c changes) add(addr string) {
+	for _, n := range graph.Names(addr) {
+		c[n] = append(c[n], addr)
+	}
+}
+
+// fire makes the item's change run its trigger action when changed holds a
+// resource that it lists in triggers, now or at the last apply. When that is
+// all it does, the item is added to changed.
+func (it *item) fire(changed changes) {
+	if !it.typ.Triggerable() {
+		return
+	}
+	sources := it.res.Triggers
+	if it.rec != nil {
+		sources = slices.Concat(sources, it.rec.Triggers)
+	}
+	var by []string
+	listed := map[string]bool{}
+	for _, name := range sources {
+		for _, src := range slices.Sorted(slices.Values(changed[name])) {
+			if !listed[src] {
+				by = append(by, src)
+			}
+			listed[src] = true
+		}
+	}
+	if len(by) == 0 {
+		return
+	}
+	switch {
+	case it.change == nil:
+		it.change = &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Trigger, TriggeredBy: by}
+		changed.add(it.res.Address())
+	case it.change.Action == Trigger || (it.change.Action == Update && !it.recreate) || it.change.Action == Move || it.change.Action == Import:
+		it.change.TriggeredBy = slices.Concat(it.change.TriggeredBy, by)
+	}
 }
 
 // checkRemovals has each type check the deletes pl plans of it
@@ -994,6 +1039,17 @@ func (e *Engine) isSetting(c *resource.Ctx, rec *state.Record) bool {
 	return err == nil && t.IsSetting(c, spec)
 }
 
+// wasAbsent reports whether rec, by the spec it was last applied with, kept
+// what is at its paths off the host.
+func (e *Engine) wasAbsent(rec *state.Record) bool {
+	t, ok := e.Registry[rec.Type]
+	if !ok {
+		return false
+	}
+	spec, err := t.Decode(rec.Spec)
+	return err == nil && t.IsAbsent(spec)
+}
+
 // checkNeeds fails when a resource needs an object (resource.Needer) that
 // another resource in the config manages, and no reference or depends_on,
 // direct or not, orders that resource first. ids maps "<type> <id>" to the
@@ -1149,8 +1205,12 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 // it, not a change outside tend.
 func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[string]any) (was, now map[string]any, exists bool) {
 	spec, specChanged := it.spec, false
-	if !bytes.Equal(it.rec.Spec, it.res.Spec) {
-		if old, err := it.typ.Decode(it.rec.Spec); err == nil && !reflect.DeepEqual(old, it.spec) {
+	if !bytes.Equal(it.rec.Spec, it.stored) {
+		// Both as the state keeps them: one can have a digest where the
+		// config has a value.
+		old, err := it.typ.Decode(it.rec.Spec)
+		stored, serr := it.typ.Decode(it.stored)
+		if err == nil && serr == nil && !reflect.DeepEqual(old, stored) {
 			spec, specChanged = old, true
 		}
 	}
@@ -1183,10 +1243,11 @@ func lastView(c *resource.Ctx, path string, kept map[string]bool, declared map[s
 		return c
 	}
 	v := *c
-	v.Managed, v.Leaving, v.Declared = maps.Clone(c.Managed), map[string]bool{}, maps.Clone(c.Declared)
+	v.Managed, v.Leaving, v.Absent, v.Declared = maps.Clone(c.Managed), map[string]bool{}, maps.Clone(c.Absent), maps.Clone(c.Declared)
 	maps.Copy(v.Declared, declared)
 	for _, p := range under {
 		v.Managed[p] = true
+		delete(v.Absent, p)
 	}
 	return &v
 }
