@@ -8,7 +8,7 @@ import (
 )
 
 type pluginSpec struct {
-	Name     string            `hcl:"name" json:"name" doc:"The plugin to install, as docker plugin install takes it, such as \"grafana/loki-docker-driver:3.6.0\". Without a tag it is \"latest\"."`
+	Name     string            `hcl:"name" json:"name" doc:"The plugin to install, as docker plugin install takes it, such as \"grafana/loki-docker-driver:3.6.0-amd64\". Without a tag it is \"latest\"."`
 	Alias    string            `hcl:"alias,optional" json:"alias,omitempty" doc:"The name the plugin has on the host, which a container's log_driver or a volume's driver names. With one, another version is an upgrade in place. Omit it to use name."`
 	Enabled  *bool             `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Whether the plugin is enabled. Default true."`
 	Settings map[string]string `hcl:"settings,optional" json:"settings,omitempty" doc:"Settings of the plugin, as docker plugin set takes them. Those it does not list are left alone. Plans show them and state keeps them: keep secrets out."`

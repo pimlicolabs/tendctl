@@ -3,11 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-
-	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
-// groups orders the resource types for readers. Every type is in one.
+// groups orders the resource types for readers. Every type is in one, and the
+// types of a provider are in groups of their own.
 var groups = []struct {
 	label string
 	types []string
@@ -20,33 +19,39 @@ var groups = []struct {
 	{"Services and commands", []string{"systemd_service", "supervisor_program", "cron_job", "cron_env", "exec"}},
 	{"System", []string{"hostname", "hosts_entry", "timezone", "locale", "system_locale", "sysctl", "kernel_module", "mount", "swap_file"}},
 	{"Firewall and SELinux", []string{"firewall", "firewall_port", "selinux_boolean", "selinux_file_context", "selinux_port"}},
+	{"Docker", []string{"docker_compose", "docker_container", "docker_image", "docker_network", "docker_volume", "docker_login", "docker_plugin"}},
+	{"PostgreSQL", []string{"postgres_role"}},
 }
 
 // typeGroup is a group with its types' documentation.
 type typeGroup struct {
 	Label string
-	Types []resource.TypeSchema
+	// Provider is the provider that has the types, or empty for tend itself.
+	Provider string
+	Types    []docType
 }
 
-func typeGroups(reg resource.Registry) ([]typeGroup, error) {
+func typeGroups(types []docType) ([]typeGroup, error) {
 	var out []typeGroup
-	grouped := map[string]bool{}
+	ungrouped := map[string]docType{}
+	for _, t := range types {
+		ungrouped[t.Name] = t
+	}
 	for _, g := range groups {
 		tg := typeGroup{Label: g.label}
 		for _, name := range g.types {
-			t, ok := reg[name]
-			if !ok || grouped[name] {
+			t, ok := ungrouped[name]
+			if !ok {
 				return nil, fmt.Errorf("group %q: %s is not a resource type, or is in two groups", g.label, name)
 			}
-			grouped[name] = true
-			tg.Types = append(tg.Types, t.Schema())
+			delete(ungrouped, name)
+			tg.Types = append(tg.Types, t)
 		}
+		tg.Provider = tg.Types[0].Provider
 		out = append(out, tg)
 	}
-	for name := range reg {
-		if !grouped[name] {
-			return nil, fmt.Errorf("resource type %s is in no group: add it in groups.go", name)
-		}
+	for name := range ungrouped {
+		return nil, fmt.Errorf("resource type %s is in no group: add it in groups.go", name)
 	}
 	return out, nil
 }

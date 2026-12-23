@@ -1,0 +1,154 @@
+---
+title: Docker
+description: Run Compose projects and containers, and see in the plan what a change does to them.
+---
+
+The types for Docker are in the `docker` [provider](/docs/guides/providers/), so
+the commands here need `--provider docker=./tend-docker`.
+
+## Install Docker
+
+On Ubuntu, Docker and Compose are packages of the distribution:
+
+```hcl
+apt_package "docker" {
+  for_each = toset(["docker.io", "docker-compose-v2"])
+  name     = each.key
+}
+
+systemd_service "docker" {
+  name       = "docker"
+  depends_on = [apt_package.docker]
+}
+```
+
+Give the first Docker resources `depends_on = [systemd_service.docker]`, and one
+apply installs Docker and starts them.
+
+## Run a Compose project
+
+Write the compose file with a `file`, and refer to it:
+
+```hcl
+provider "docker" {}
+
+directory "app" {
+  path = "/srv/app"
+}
+
+file "compose" {
+  path    = "${directory.app.path}/compose.yaml"
+  content = file("compose.yaml")
+}
+
+file "nginx_conf" {
+  path    = "${directory.app.path}/nginx.conf"
+  content = file("nginx.conf")
+}
+
+docker_compose "app" {
+  name         = "app"
+  file         = file.compose.path
+  triggered_by = [file.nginx_conf]
+}
+```
+
+The plan works out what a new compose file does before it is written, and an
+apply makes only the containers again whose service changed. `services` has a
+hash of each service's config:
+
+```text
+Changes:
+  ~ file.compose (/srv/app/compose.yaml)
+      sha256: "fd0a9d35…" → "8f11c00b…"
+        @@ -4,4 +4,4 @@
+             ports: ["80:80"]
+             volumes: ["./nginx.conf:/etc/nginx/conf.d/default.conf:ro"]
+           cache:
+        -    image: redis:8
+        +    image: redis:8.2
+  ~ docker_compose.app (app)
+      services: {"cache":"running (config c53e51ba7a92)","web":"running (config 478... → {"cache":"running (config 7796f2cb5f00)","web":"running (config 478...
+
+Plan: 2 to update.
+```
+
+Long values are cut short here. `tend plan --json` has them whole.
+
+### Files the containers use
+
+Docker does not notice when a file that a container mounts changes, so list it in
+`triggered_by`, as `file.nginx_conf` is above. Do the same for an `env_file` that
+tend writes. Such a change makes all the project's containers again.
+
+## Run a single container
+
+[`docker_container`](/docs/reference/resources/docker_container/) takes what
+`docker run` does:
+
+```hcl
+provider "docker" {}
+
+docker_volume "pgdata" {
+  name = "pgdata"
+}
+
+docker_container "db" {
+  name       = "db"
+  image      = "postgres:17"
+  secret_env = { POSTGRES_PASSWORD = env("APP_DB_PASSWORD") }
+  volumes    = ["${docker_volume.pgdata.name}:/var/lib/postgresql/data"]
+  ports      = ["127.0.0.1:5432:5432"]
+}
+```
+
+- **A change makes the container again,** so it is down for a moment. If the new
+  one does not start, the old one is put back and the apply fails. Only `restart`
+  and `running` change in place.
+- **It comes back after a reboot,** unlike one from `docker run`: `restart` is
+  `"unless-stopped"` by default.
+- **Published ports bypass the host's firewall,** because Docker opens them
+  itself. Name an address, such as `127.0.0.1`, to keep a port on the host.
+
+## Update images
+
+tend pulls an image that the host does not have, and does not check whether a tag
+such as `latest` has moved. Name a version, and change it in the config to
+update.
+
+For a private registry, log in first with a
+[`docker_login`](/docs/reference/resources/docker_login/). To build an image on
+the host, set `context` on a
+[`docker_image`](/docs/reference/resources/docker_image/).
+
+## Keep data
+
+Removing a `docker_compose` keeps its named volumes. Removing a `docker_volume`
+that holds data fails the plan until you decide, even if tend made the volume:
+
+```text
+docker_volume.pgdata: The volume pgdata holds data, which deleting it loses for good. Say what happens to it with
+  removed {
+    from      = docker_volume.pgdata
+    on_remove = "delete"   # or "forget", which leaves it on the host
+  }
+```
+
+## Commands and cleanup
+
+What is done once, rather than kept in a state, has no type of its own. Run a
+command in a container with an [`exec`](/docs/reference/resources/exec/) that
+calls `docker exec`, and clean up on a schedule:
+
+```hcl
+cron_job "image_prune" {
+  name     = "docker-image-prune"
+  user     = "root"
+  schedule = "0 4 * * 0"
+  command  = "docker image prune --force"
+}
+```
+
+This deletes the images that lost their name to a newer build or pull. `docker
+system prune` goes further: it also deletes stopped containers and unused
+networks, which may be tend's.

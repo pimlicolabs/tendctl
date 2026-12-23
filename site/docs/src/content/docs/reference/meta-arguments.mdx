@@ -71,9 +71,13 @@ once, after all of them:
   [`pip_package`](/docs/reference/resources/pip_package/) and
   [`uv_tool`](/docs/reference/resources/uv_tool/) build or install the package
   again.
+- [`docker_container`](/docs/reference/resources/docker_container/) and
+  [`docker_compose`](/docs/reference/resources/docker_compose/) make their
+  containers again.
+- [`docker_image`](/docs/reference/resources/docker_image/) pulls or builds the
+  image again.
 
-Other types have no trigger action, and `triggered_by` is an error on them. The
-types of a provider can have one too, such as `docker_compose`.
+Other types have no trigger action, and `triggered_by` is an error on them.
 
 ## `triggers`
 

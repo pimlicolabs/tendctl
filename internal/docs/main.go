@@ -1,6 +1,6 @@
 // Command docs writes the generated pages of the documentation site's
-// reference (site/docs) from the code: resource types and facts from their
-// doc tags, functions from their descriptions, and commands from the CLI.
+// reference (site/docs) from the code: resource types, those of tend's
+// providers included, and facts from their doc tags, functions from their descriptions, and commands from the CLI.
 // Examples of resource types are in examples/ and of functions in
 // functions.go. Run it with go generate ./internal/docs.
 package main
@@ -19,7 +19,6 @@ import (
 
 	"github.com/pimlicolabs/tendctl/internal/cli"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
-	"github.com/pimlicolabs/tendctl/pkg/resources"
 )
 
 //go:generate go run .
@@ -81,12 +80,15 @@ func generate() (map[string][]byte, error) {
 		pages[path] = out.Bytes()
 		return nil
 	}
-	reg := resources.Registry()
-	groups, err := typeGroups(reg)
+	types, err := docTypes()
 	if err != nil {
 		return nil, err
 	}
-	for _, t := range reg.Schemas() {
+	groups, err := typeGroups(types)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range types {
 		if err := render(typesDir+"/"+t.Name+".mdx", "resource.mdx.tmpl", t); err != nil {
 			return nil, err
 		}
