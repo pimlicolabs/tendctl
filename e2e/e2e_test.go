@@ -107,11 +107,14 @@ var (
 
 // onHosts runs fn on every host the test can run on: a container of each
 // test image, in parallel, and the droplet in TEND_E2E_SSH when it is set.
-// Each runs as a subtest named after the image, or "droplet".
+// Each runs as a subtest named after the image, or "droplet". Without a
+// droplet the tests run beside each other too, as every container is a host of
+// its own: go test's -parallel is the number of containers at once. A docker
+// test shares no droplet, so it always runs beside the others.
 func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 	t.Helper()
-	if where.docker {
-		t.Parallel() // it has a container to itself, and shares no droplet
+	if where.docker || os.Getenv("TEND_E2E_SSH") == "" {
+		t.Parallel()
 	}
 	ran := false
 	if !where.droplet {

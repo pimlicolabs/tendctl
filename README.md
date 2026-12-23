@@ -201,11 +201,12 @@ tend test -c examples/basic            # a config: apply in a container, then re
 ```
 
 The e2e tests run on containers of `ubuntu:24.04`, `debian:13`, `fedora:45`,
-`rockylinux/rockylinux:9` and `almalinux:10`, in parallel; `TEND_E2E_IMAGES`
-picks some, comma-separated. A test that only one family has, or that needs
-a real host, says so with `onHosts`. The Docker provider's tests run a Docker
-of their own in privileged containers, made from an image that the first run
-builds for each distribution.
+`rockylinux/rockylinux:9` and `almalinux:10`, as many at once as the machine
+has CPUs; `-parallel` sets another number. `TEND_E2E_IMAGES` picks some
+images, comma-separated. A test that only one family has, or that needs a real
+host, says so with `onHosts`. The Docker provider's tests run a Docker of their
+own in privileged containers, made from an image that the first run builds for
+each distribution.
 
 Containers do not run systemd, load kernel modules or mount filesystems.
 Every test, including those but not the Docker provider's, runs on a sandbox
