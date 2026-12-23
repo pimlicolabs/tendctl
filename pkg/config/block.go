@@ -84,6 +84,9 @@ type instances struct {
 type instance struct {
 	graph.Resource
 	from []origin
+	// unsure is set when it can be that there is no such instance, because the
+	// config is only checked and when is not known.
+	unsure bool
 }
 
 func (b *block) forEach() *hcl.Attribute { return b.meta.Attributes["for_each"] }
@@ -151,7 +154,7 @@ func (b *block) evalLifecycle() hcl.Diagnostics {
 // instance's `when` is false.
 func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value, hcl.Diagnostics) {
 	none := cty.NilVal
-	on, _, diags := l.when(f, &b.decl, b.meta.Attributes["when"], it.each)
+	on, sure, diags := l.when(f, &b.decl, b.meta.Attributes["when"], it.each)
 	if !on || diags.HasErrors() {
 		return nil, none, diags
 	}
@@ -164,6 +167,7 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 	res := &instance{
 		Resource: graph.Resource{Module: f.module, Type: b.typ.Name, Name: it.step.Instance(), Lifecycle: b.lifecycle},
 		from:     used.from,
+		unsure:   !sure,
 	}
 	fields := resource.Fields(b.typ.SpecType)
 	schema := &hcl.BodySchema{}

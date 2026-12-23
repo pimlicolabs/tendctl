@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -152,6 +153,21 @@ func TestRemovedInModules(t *testing.T) {
 	}
 	if got := failed(t, ownedFiles("removed {\n from = module.x"+how+"\nremoved {\n from = module.x"+how), Options{Facts: testFacts}); !strings.Contains(got, "module.x has two removed blocks") {
 		t.Error(got)
+	}
+
+	// When only checking, when can turn out false on the host: only what is
+	// there in any case is an error.
+	const file = "file \"x\" {\n for_each = [\"a\"]\n when = %s\n path = \"/x\"\n}\n"
+	for when, want := range map[string]string{`host.hostname == "web"`: "", `host.hostname != ""`: "", "true": `file.x["a"] is still in the config`} {
+		src := fmt.Sprintf(file, when)
+		for _, files := range []map[string]string{
+			{"config/main.hcl": src + "removed {\n from = file.x[\"a\"]" + how},
+			{"config/main.hcl": "module \"m\" { source = \"./m\" }\nremoved {\n from = module.m.file.x[\"a\"]" + how, "config/m/main.hcl": src},
+		} {
+			if got := failed(t, files, Options{}); !strings.Contains(got, want) || want == "" && got != "" {
+				t.Errorf("when = %s: %q, want %q", when, got, want)
+			}
+		}
 	}
 }
 
