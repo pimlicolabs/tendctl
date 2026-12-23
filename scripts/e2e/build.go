@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -26,6 +27,9 @@ type test struct {
 type build struct {
 	dir   string
 	tests []test
+	// pack makes the file that goes to the builders.
+	pack    sync.Once
+	packErr error
 }
 
 // bin holds e2e.test and what the tests' TestMain builds: tend and the
@@ -90,6 +94,7 @@ func (b *build) env() []string {
 func (b *build) remove() {
 	os.RemoveAll(b.bin())
 	os.RemoveAll(b.src())
+	os.Remove(filepath.Join(b.dir, "build.tar.gz"))
 }
 
 // claim marks the directory of a run as in use, until the file it returns is

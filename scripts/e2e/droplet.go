@@ -96,12 +96,9 @@ func doctl(args ...string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
-// droplets lists the droplets of this program, those of a run when id is set.
-func droplets(id string) ([]droplet, error) {
-	tag := ownTag
-	if id != "" {
-		tag = runTag(id)
-	}
+// droplets lists the droplets of this program that have a tag: ownTag, for
+// all of them, runTag or builderTag.
+func droplets(tag string) ([]droplet, error) {
 	out, err := doctl("droplet", "list", "--tag-name", tag, "-o", "json")
 	if err != nil {
 		return nil, err
@@ -113,11 +110,12 @@ func droplets(id string) ([]droplet, error) {
 	return slices.DeleteFunc(all, func(d droplet) bool { return !d.own() || !slices.Contains(d.Tags, tag) }), nil
 }
 
-// create makes a droplet, for a run when id is set.
-func create(name, image, id, key, userData string) (droplet, error) {
+// create makes a droplet of the first of sizes that there is, with ownTag and,
+// when it is set, tag.
+func create(name, image, tag, key, userData string, sizes []string) (droplet, error) {
 	tags := ownTag
-	if id != "" {
-		tags += "," + runTag(id)
+	if tag != "" {
+		tags += "," + tag
 	}
 	var err error
 	// Without DigitalOcean's agent, which only serves its console, the first
@@ -173,7 +171,7 @@ func sweep(id string) error {
 			time.Sleep(5 * time.Second)
 		}
 		var left []droplet
-		if left, err = droplets(id); err != nil {
+		if left, err = droplets(runTag(id)); err != nil {
 			continue
 		}
 		if len(left) == 0 {
@@ -187,20 +185,26 @@ func sweep(id string) error {
 	return fmt.Errorf("delete the droplets of run %s: %w; e2e reap deletes them once they are %s old", id, err, staleAfter)
 }
 
-// reap deletes the droplets of runs that ended without doing so, and what
-// those runs built.
+// reap deletes the droplets of runs that ended without doing so, the builders
+// that no run has used for a while, and what dead runs built.
 func reap(now time.Time) error {
-	return errors.Join(reapDroplets(now), reapBuilds())
+	all, err := droplets(ownTag)
+	if err == nil {
+		fmt.Printf("%d droplets have the tag %s\n", len(all), ownTag)
+		err = errors.Join(destroyStale(all, now), reapBuilders(all, now))
+	}
+	return errors.Join(err, reapBuilds())
 }
 
-func reapDroplets(now time.Time) error {
-	all, err := droplets("")
-	if err != nil {
-		return err
-	}
-	stale := slices.DeleteFunc(all, func(d droplet) bool { return !d.ofRun() || now.Sub(d.Created) < staleAfter })
-	for _, d := range stale {
+// stale picks the droplets of runs that must be over.
+func stale(all []droplet, now time.Time) []droplet {
+	return slices.DeleteFunc(slices.Clone(all), func(d droplet) bool { return !d.ofRun() || now.Sub(d.Created) < staleAfter })
+}
+
+func destroyStale(all []droplet, now time.Time) error {
+	old := stale(all, now)
+	for _, d := range old {
 		fmt.Printf("deleting %s, made %s ago\n", d.Name, now.Sub(d.Created).Round(time.Minute))
 	}
-	return destroy(stale...)
+	return destroy(old...)
 }

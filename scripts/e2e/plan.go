@@ -9,27 +9,49 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 )
 
 const (
-	// perDroplet is the work worth a droplet: a run takes more droplets for an
-	// image while each has more than this to do.
+	// perDroplet and perBuilder are the work worth another droplet of an image,
+	// and another builder: a run takes more while each has more than this to do.
 	perDroplet = 3 * time.Minute
-	// A droplet costs dropletHour an hour by the second, and at least
-	// dropletLeast.
-	dropletHour, dropletLeast = 0.0417, 0.01
+	perBuilder = 10 * time.Minute
+	// A droplet costs dropletHour an hour by the second, a builder builderHour,
+	// and each at least dropletLeast.
+	dropletHour, builderHour, dropletLeast = 0.0417, 0.50, 0.01
 )
 
-// job is one test on one image.
+// containers is the pool of the tests that run in containers of any image, on
+// builders. The others are named after the image of their droplets.
+const containers = "containers"
+
+// contained reports whether an image is one of a container, such as
+// "debian:13", and not of a droplet, such as "debian-13".
+func contained(image string) bool { return strings.Contains(image, ":") }
+
+// slots is how many tests run at once on a machine of a pool.
+func slots(pool string) int {
+	if pool == containers {
+		return builderCPUs
+	}
+	return 1
+}
+
+// job is one test on one image, of a droplet or of a container.
 type job struct {
 	test, image string
+	// pool names the machines that can run it.
+	pool string
 	// takes is how long the test took there before, or a guess.
 	takes time.Duration
 
 	tries int
-	// lost counts the tries that ended with the droplet.
-	lost int
+	// lost counts the machines that went away while they ran it, lostOn is the
+	// last of them. The slots of a builder do not all find out at once.
+	lost   int
+	lostOn string
 	// result is how the job ended; empty until then.
 	result outcome
 	// These are of the try that says most: the first failure, or else the
@@ -45,13 +67,15 @@ func (j *job) String() string { return j.test + " " + j.image }
 func jobsFor(tests []test, images []string, timings map[string]float64) []*job {
 	var jobs []*job
 	for _, t := range tests {
-		if t.docker {
-			continue // no droplet runs it
-		}
 		for _, image := range images {
-			if t.family == "" || t.family == family(image) {
-				jobs = append(jobs, &job{test: t.name, image: image})
+			pool := image
+			if contained(image) {
+				pool = containers
 			}
+			if t.droplet && pool == containers || t.docker && pool != containers || t.family != "" && t.family != family(image) {
+				continue
+			}
+			jobs = append(jobs, &job{test: t.name, image: image, pool: pool})
 		}
 	}
 	// A test that is new, or new on an image, counts as an average one.
@@ -75,51 +99,58 @@ func jobsFor(tests []test, images []string, timings map[string]float64) []*job {
 	return jobs
 }
 
-// wanted is how many droplets are worth making for this much work.
-func wanted(work time.Duration) int {
-	return int(math.Ceil(float64(work) / float64(perDroplet)))
+// share is the time a machine of the job's pool spends on it.
+func (j *job) share() time.Duration { return j.takes / time.Duration(slots(j.pool)) }
+
+// wanted is how many machines of a pool are worth having for this much work.
+func wanted(pool string, work time.Duration) int {
+	per := perDroplet
+	if pool == containers {
+		per = perBuilder
+	}
+	return int(math.Ceil(float64(work) / float64(per)))
 }
 
-// neediest is the image that the next droplet helps most: of those with fewer
-// droplets than they want, the one with the most work for each.
+// neediest is the pool that the next machine helps most: of those with fewer
+// machines than they want, the one with the most work for each.
 func neediest(work map[string]time.Duration, have map[string]int) (string, bool) {
 	best, most := "", -1.0
-	for _, image := range slices.Sorted(maps.Keys(work)) {
-		if have[image] >= wanted(work[image]) {
+	for _, pool := range slices.Sorted(maps.Keys(work)) {
+		if have[pool] >= wanted(pool, work[pool]) {
 			continue
 		}
-		if each := float64(work[image]) / float64(have[image]); each > most {
-			best, most = image, each
+		if each := float64(work[pool]) / float64(have[pool]); each > most {
+			best, most = pool, each
 		}
 	}
 	return best, best != ""
 }
 
-// estimate says what a run of jobs takes: droplets, time and money.
+// estimate says what a run of jobs takes: machines, time and money.
 func estimate(jobs []*job, limit int, timings map[string]float64) string {
 	work := map[string]time.Duration{}
-	perImage := map[string][]*job{}
+	perPool := map[string][]*job{}
 	for _, j := range jobs {
-		work[j.image] += j.takes
-		perImage[j.image] = append(perImage[j.image], j)
+		work[j.pool] += j.share()
+		perPool[j.pool] = append(perPool[j.pool], j)
 	}
 	have, total := map[string]int{}, 0
 	for total < limit {
-		image, ok := neediest(work, have)
+		pool, ok := neediest(work, have)
 		if !ok {
 			break
 		}
-		have[image]++
+		have[pool]++
 		total++
 	}
 	var longest, sum time.Duration
 	cost := 0.0
-	for image, jobs := range perImage {
+	for pool, jobs := range perPool {
 		boot := 100 * time.Second
-		if s, ok := timings["boot "+image]; ok {
+		if s, ok := timings["boot "+pool]; ok {
 			boot = seconds(s)
 		}
-		busy := make([]time.Duration, max(1, have[image]))
+		busy := make([]time.Duration, max(1, have[pool])*slots(pool))
 		for i := range busy {
 			busy[i] = boot
 		}
@@ -128,17 +159,34 @@ func estimate(jobs []*job, limit int, timings map[string]float64) string {
 			busy[i] += j.takes
 		}
 		longest = max(longest, slices.Max(busy))
-		for _, b := range busy {
-			cost += price(b)
-			sum += b
+		for slot := range slices.Chunk(busy, slots(pool)) {
+			lived := slices.Max(slot)
+			cost += price(pool, lived)
+			sum += lived
 		}
 	}
-	// With fewer droplets than images, one image waits for another.
+	// With fewer machines than pools, one pool waits for another.
 	longest = max(longest, sum/time.Duration(max(1, total)))
-	return fmt.Sprintf("%d jobs, %d droplets, about %d min, about $%.2f", len(jobs), total, int(math.Ceil(longest.Minutes())), cost)
+	return fmt.Sprintf("%d jobs, %s, about %d min, about $%.2f", len(jobs), machineCount(total-have[containers], have[containers]), int(math.Ceil(longest.Minutes())), cost)
 }
 
-func price(lived time.Duration) float64 { return max(dropletLeast, lived.Hours()*dropletHour) }
+func price(pool string, lived time.Duration) float64 {
+	hour := dropletHour
+	if pool == containers {
+		hour = builderHour
+	}
+	return max(dropletLeast, lived.Hours()*hour)
+}
+
+func machineCount(droplets, builders int) string {
+	switch {
+	case builders == 0:
+		return fmt.Sprintf("%d droplets", droplets)
+	case droplets == 0:
+		return fmt.Sprintf("%d builders", builders)
+	}
+	return fmt.Sprintf("%d droplets, %d builders", droplets, builders)
+}
 
 // byLength sorts jobs, the longest first.
 func byLength(jobs []*job) []*job {
@@ -147,34 +195,35 @@ func byLength(jobs []*job) []*job {
 
 func seconds(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
 
-// Timings are the seconds that each job took when it last ended without a
-// failure, and "boot <image>" the seconds until a droplet was ready.
+// Two files in the cache hold what a run leaves for the next, by job, which is
+// the test and the image.
+const (
+	// timingsFile has the seconds that each job took when it last ended without
+	// a failure, and "boot <pool>" the seconds until a machine was ready.
+	timingsFile = "timings.json"
+	// lastFullFile has how each job of the last full run ended.
+	lastFullFile = "last-full.json"
+)
 
-func timingsFile() (string, error) {
-	dir, err := cacheDir()
-	return filepath.Join(dir, "timings.json"), err
-}
-
-func loadTimings() map[string]float64 {
-	timings := map[string]float64{}
-	if file, err := timingsFile(); err == nil {
-		if data, err := os.ReadFile(file); err == nil {
-			json.Unmarshal(data, &timings)
+func load[V any](name string) map[string]V {
+	kept := map[string]V{}
+	if dir, err := cacheDir(); err == nil {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
+			json.Unmarshal(data, &kept)
 		}
 	}
-	return timings
+	return kept
 }
 
-// saveTimings adds newer timings to the file. Without it a run is only
-// slower, so a failure is no more than a warning.
-func saveTimings(newer map[string]float64) {
-	timings := loadTimings()
-	maps.Copy(timings, newer)
-	data, err := json.MarshalIndent(timings, "", " ")
+// save writes a file of the cache. Without it a run is only slower or says
+// less, so a failure is no more than a warning.
+func save[V any](name string, kept map[string]V) {
+	data, err := json.MarshalIndent(kept, "", " ")
 	if err == nil {
-		var file string
-		if file, err = timingsFile(); err == nil {
+		var dir string
+		if dir, err = cacheDir(); err == nil {
 			// Another run may read it now.
+			file := filepath.Join(dir, name)
 			temp := fmt.Sprintf("%s.%d", file, os.Getpid())
 			if err = os.WriteFile(temp, data, 0o644); err == nil {
 				err = os.Rename(temp, file)
@@ -182,7 +231,7 @@ func saveTimings(newer map[string]float64) {
 		}
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "e2e: keep the times:", err)
+		fmt.Fprintf(os.Stderr, "e2e: keep %s: %v\n", name, err)
 	}
 }
 

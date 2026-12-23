@@ -34,15 +34,16 @@ type farm struct {
 type fakeHost struct {
 	farm    *farm
 	id      string
-	image   string
+	pool    string
 	made    time.Time
 	ran     []string
-	busy    bool
+	busy    int
+	most    int
 	dead    bool
 	deleted bool
 }
 
-func (f *farm) create(ctx context.Context, name, image string) (host, error) {
+func (f *farm) create(ctx context.Context, name, pool string) (host, error) {
 	time.Sleep(2 * time.Second)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -54,7 +55,7 @@ func (f *farm) create(ctx context.Context, name, image string) (host, error) {
 	if f.limit > 0 && f.up >= f.limit {
 		return nil, errFull
 	}
-	h := &fakeHost{farm: f, id: name, image: image, made: time.Now()}
+	h := &fakeHost{farm: f, id: name, pool: pool, made: time.Now()}
 	f.hosts = append(f.hosts, h)
 	f.up++
 	f.most = max(f.most, f.up)
@@ -72,12 +73,17 @@ func (h *fakeHost) boot(ctx context.Context) error {
 	}
 }
 
-func (h *fakeHost) test(ctx context.Context, name, log string) (outcome, string) {
+func (h *fakeHost) slots() int { return slots(h.pool) }
+
+func (h *fakeHost) test(ctx context.Context, j *job, log string) verdict {
+	name := j.test
 	h.farm.mu.Lock()
-	if h.busy || h.deleted {
-		h.farm.t.Errorf("%s runs %s while busy (%t) or deleted (%t)", h.id, name, h.busy, h.deleted)
+	if h.busy == h.slots() || h.deleted {
+		h.farm.t.Errorf("%s runs %s while %d others run or deleted (%t)", h.id, name, h.busy, h.deleted)
 	}
-	h.busy = true
+	h.busy++
+	h.most = max(h.most, h.busy)
+	start := time.Now()
 	h.ran = append(h.ran, name)
 	h.farm.mu.Unlock()
 	how := passed
@@ -87,12 +93,13 @@ func (h *fakeHost) test(ctx context.Context, name, log string) (outcome, string)
 		time.Sleep(time.Minute)
 	}
 	h.farm.mu.Lock()
-	h.busy = false
+	h.busy--
 	h.farm.mu.Unlock()
-	if how == passed {
-		return how, ""
+	v := verdict{how: how, took: time.Since(start)}
+	if how != passed {
+		v.why = "because"
 	}
-	return how, "because"
+	return v
 }
 
 func (h *fakeHost) answers(context.Context) bool { return !h.dead }
@@ -107,11 +114,11 @@ func (h *fakeHost) destroy() {
 	h.farm.up--
 }
 
-// tried is the hosts that ran a job, in order.
-func (f *farm) tried(test, image string) []*fakeHost {
+// tried is the hosts of a pool that ran a test, in order.
+func (f *farm) tried(test, pool string) []*fakeHost {
 	var hosts []*fakeHost
 	for _, h := range f.hosts {
-		if h.image == image && slices.Contains(h.ran, test) {
+		if h.pool == pool && slices.Contains(h.ran, test) {
 			hosts = append(hosts, h)
 		}
 	}
@@ -134,7 +141,7 @@ func play(t *testing.T, ctx context.Context, f *farm, tests []test, on []string,
 	var printed, results bytes.Buffer
 	r = newRun(f, jobsFor(tests, on, map[string]float64{}), limit, t.TempDir(), &printed, &results)
 	stopped = r.run(ctx)
-	green = r.report(tests, true, time.Since(r.start))
+	green = r.report(tests, true, nil, time.Since(r.start))
 	tries := 0
 	for _, j := range r.jobs {
 		tries += j.tries
@@ -145,7 +152,7 @@ func play(t *testing.T, ctx context.Context, f *farm, tests []test, on []string,
 	if stopped == nil {
 		for _, h := range f.hosts {
 			// Those still there when the last job ends go with the run's tag.
-			if h.busy {
+			if h.busy > 0 {
 				t.Errorf("%s still runs a test", h.id)
 			}
 		}
@@ -418,16 +425,87 @@ func TestRunStops(t *testing.T) {
 	})
 }
 
-// No droplet runs a test that needs a container with Docker in it.
-func TestRunLeavesDockerTestsToContainers(t *testing.T) {
+// A builder runs a test in each of its slots, of any image, and goes on after a
+// failure: the container goes, not the builder.
+func TestRunFillsTheSlotsOfBuilders(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		tests := append(testsNamed(2), test{name: "TestDocker", docker: true})
-		r, err, green, out := play(t, t.Context(), &farm{}, tests, images, 88)
-		if err != nil || !green || len(r.jobs) != 2*len(images) || !strings.Contains(out, "CONTAINER TestDocker: ") {
+		tries := map[string]int{}
+		var mu sync.Mutex
+		f := &farm{run: func(_ context.Context, _ *fakeHost, name string) outcome {
+			time.Sleep(time.Minute)
+			mu.Lock()
+			defer mu.Unlock()
+			if tries[name]++; name == "Test1" || name == "Test2" && tries[name] == 1 {
+				return failed
+			}
+			return passed
+		}}
+		// 480 tests of 20 seconds are 10 minutes of a builder's work.
+		r, err, green, out := play(t, t.Context(), f, testsNamed(480), []string{"debian:13"}, 88)
+		if err != nil || green {
+			t.Fatalf("err %v, green %t\n%s", err, green, out)
+		}
+		if len(f.hosts) != 1 || f.hosts[0].most != builderCPUs {
+			t.Fatalf("%d builders, the first with %d tests at once", len(f.hosts), f.hosts[0].most)
+		}
+		for i, want := range []outcome{passed, failed, flaky} {
+			if r.jobs[i].result != want {
+				t.Errorf("%s: %s, want %s", r.jobs[i], r.jobs[i].result, want)
+			}
+		}
+		if took := time.Since(r.start); took > 33*time.Minute {
+			t.Errorf("it took %s", took)
+		}
+	})
+}
+
+func TestRunMovesTheTestsOfALostBuilder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &farm{run: func(_ context.Context, h *fakeHost, name string) outcome {
+			time.Sleep(20 * time.Second)
+			if name == "Test30" && h.id == "containers-1" {
+				h.dead = true
+			}
+			if h.dead {
+				return failed
+			}
+			return passed
+		}}
+		r, err, green, out := play(t, t.Context(), f, testsNamed(100), []string{"debian:13"}, 88)
+		if err != nil || !green {
 			t.Fatalf("err %v, green %t, %d jobs\n%s", err, green, len(r.jobs), out)
 		}
-		if jobs := jobsFor(tests[2:], images, nil); len(jobs) != 0 {
-			t.Errorf("%d jobs for the test alone", len(jobs))
+		if len(f.hosts) != 2 {
+			t.Errorf("%d builders, want one for the lost one", len(f.hosts))
+		}
+	})
+}
+
+// Each test goes where it can run, and a full run is red for one that cannot.
+func TestRunGivesEachTestItsKindOfHost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tests := []test{{name: "TestAny"}, {name: "TestReal", droplet: true}, {name: "TestDocker", docker: true}, {name: "TestApt", family: "debian"}}
+		f := &farm{}
+		r, err, green, out := play(t, t.Context(), f, tests, []string{"debian-13", "fedora-45", "ubuntu:24.04", "fedora:45"}, 88)
+		if err != nil || !green {
+			t.Fatalf("err %v, green %t\n%s", err, green, out)
+		}
+		var got []string
+		for _, j := range r.jobs {
+			got = append(got, strings.TrimPrefix(j.String(), "Test"))
+		}
+		if got, want := strings.Join(got, ", "), "Any debian-13, Any fedora-45, Any ubuntu:24.04, Any fedora:45, Real debian-13, Real fedora-45, "+
+			"Docker ubuntu:24.04, Docker fedora:45, Apt debian-13, Apt ubuntu:24.04"; got != want {
+			t.Errorf("jobs %s\nwant %s", got, want)
+		}
+		for _, h := range f.hosts {
+			if slices.Contains(h.ran, "TestReal") && h.pool == containers || slices.Contains(h.ran, "TestDocker") && h.pool != containers {
+				t.Errorf("%s ran %q", h.id, h.ran)
+			}
+		}
+		_, _, green, out = play(t, t.Context(), &farm{}, tests, images, 88)
+		if green || !strings.Contains(out, "NOWHERE  TestDocker: none of the images can run it") {
+			t.Errorf("without containers: green %t\n%s", green, out)
 		}
 	})
 }
@@ -435,24 +513,29 @@ func TestRunLeavesDockerTestsToContainers(t *testing.T) {
 func TestReportATestThatRanNowhere(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := &farm{run: func(_ context.Context, h *fakeHost, name string) outcome {
-			if name == "Test1" || name == "Test2" && h.image == "debian-13" {
+			if name == "Test1" || name == "Test2" && h.pool == "debian-13" {
 				return skipped
 			}
 			return passed
 		}}
 		tests := testsNamed(3)
-		_, _, green, out := play(t, t.Context(), f, tests, []string{"debian-13", "fedora-45"}, 88)
-		if !green || !strings.Contains(out, "CONTAINER Test1: no droplet runs it: because") {
-			t.Fatalf("a test that can run in a container: green %t\n%s", green, out)
-		}
-		tests[1].droplet, tests[2].droplet = true, true
 		r, _, green, out := play(t, t.Context(), f, tests, []string{"debian-13", "fedora-45"}, 88)
 		if green || !strings.Contains(out, "NOWHERE  Test1: because") || strings.Contains(out, "NOWHERE  Test2") {
-			t.Fatalf("a test that needs a droplet: green %t\n%s", green, out)
+			t.Fatalf("green %t\n%s", green, out)
 		}
 		// A run of some tests need not cover them all.
-		if !r.report(tests, false, 0) {
+		if !r.report(tests, false, nil, 0) {
 			t.Error("a run of some tests is red for a test that skipped itself")
+		}
+		// A test that skips itself now and did not before is listed.
+		var again bytes.Buffer
+		r.out = &again
+		last := r.outcomes()
+		last["Test2 debian-13"] = passed
+		r.report(tests, true, last, 0)
+		if out := again.String(); !strings.Contains(out, "SKIPPED  Test2 debian-13 (passed in the last full run): because") ||
+			strings.Contains(out, "SKIPPED  Test1") || !strings.Contains(out, "3 skipped (1 that ran in the last full run)") {
+			t.Errorf("against the last full run:\n%s", out)
 		}
 	})
 }

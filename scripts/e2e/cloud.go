@@ -15,8 +15,10 @@ import (
 )
 
 const (
-	// testLimit is the time one test gets: the longest take 9 minutes, and 17
-	// on a slow droplet.
+	// testLimit is the time one test gets, half more than the longest ever took:
+	// TestKernelModuleInitramfs, 17 minutes on a slow droplet. No other took
+	// more than 13, nor one in a container more than 12, on a builder with twice
+	// the containers it should have.
 	testLimit = 25 * time.Minute
 	// bootLimit is the time a droplet gets until tests can run on it.
 	bootLimit = 10 * time.Minute
@@ -35,15 +37,17 @@ type cloud struct {
 	making chan struct{}
 
 	mu sync.Mutex
-	// machines are the droplets in use, by ID.
+	// machines are the droplets in use, by ID, and builders those of them that
+	// run containers.
 	machines map[int]*machine
+	builders map[int]*builder
+	offers   offers
 }
 
 // machine is a droplet of a run.
 type machine struct {
 	cloud      *cloud
 	droplet    droplet
-	image      string
 	knownHosts string
 	// address is set when addressed is closed.
 	address   string
@@ -70,11 +74,16 @@ func newCloud(id, dir string, b *build) (*cloud, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &cloud{id: id, dir: dir, build: b, login: l, key: key, making: make(chan struct{}, 8), machines: map[int]*machine{}}, nil
+	return &cloud{id: id, dir: dir, build: b, login: l, key: key, making: make(chan struct{}, 8),
+		machines: map[int]*machine{}, builders: map[int]*builder{}}, nil
 }
 
-// create makes a droplet for the run.
-func (c *cloud) create(ctx context.Context, name, image string) (host, error) {
+// create makes a droplet for the run, or finds a builder.
+func (c *cloud) create(ctx context.Context, name, pool string) (host, error) {
+	if pool == containers {
+		return c.builder(ctx, name)
+	}
+	image := pool
 	userData, err := c.login.userData(image)
 	if err != nil {
 		return nil, err
@@ -84,19 +93,27 @@ func (c *cloud) create(ctx context.Context, name, image string) (host, error) {
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)
 	}
-	d, err := create(c.id+"-"+name, image, c.id, c.key, userData)
+	d, err := create(c.id+"-"+name, image, runTag(c.id), c.key, userData, sizes)
 	if err != nil {
 		return nil, err
 	}
-	m := &machine{cloud: c, droplet: d, image: image, addressed: make(chan struct{}), knownHosts: filepath.Join(c.dir, "known_hosts-"+name)}
-	m.ctx, m.lose = context.WithCancelCause(context.Background())
-	c.mu.Lock()
-	c.machines[d.ID] = m
-	c.mu.Unlock()
-	return m, nil
+	return c.add(d, name), nil
 }
 
-// watch looks at the run's droplets until ctx ends, with one request for all:
+// add puts a droplet under watch.
+func (c *cloud) add(d droplet, name string) *machine {
+	m := &machine{cloud: c, droplet: d, address: d.address(), addressed: make(chan struct{}), knownHosts: filepath.Join(c.dir, "known_hosts-"+name)}
+	m.ctx, m.lose = context.WithCancelCause(context.Background())
+	if m.address != "" {
+		close(m.addressed)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.machines[d.ID] = m
+	return m
+}
+
+// watch looks at the run's machines until ctx ends, with one request for all:
 // it finds their addresses, and those that somebody else deleted.
 func (c *cloud) watch(ctx context.Context) {
 	soon, late := 5*time.Second, 15*time.Second
@@ -117,7 +134,7 @@ func (c *cloud) watch(ctx context.Context) {
 			}
 		}
 		c.mu.Unlock()
-		ds, err := droplets(c.id)
+		ds, err := droplets(ownTag)
 		if err != nil {
 			continue
 		}
@@ -168,8 +185,16 @@ func (m *machine) boot(ctx context.Context) error {
 	return m.cloud.login.boot(ctx, m.address, m.knownHosts)
 }
 
+func (m *machine) slots() int { return 1 }
+
 // test runs one test on the droplet and writes what it prints to log.
-func (m *machine) test(ctx context.Context, name, log string) (outcome, string) {
+func (m *machine) test(ctx context.Context, j *job, log string) verdict {
+	start := time.Now()
+	how, why := m.process(ctx, j.test, log)
+	return verdict{how: how, why: why, took: time.Since(start)}
+}
+
+func (m *machine) process(ctx context.Context, name, log string) (outcome, string) {
 	ctx, done := m.within(ctx)
 	defer done()
 	// The process stops itself, and says where it was.
@@ -235,7 +260,8 @@ func (m *machine) destroy() {
 }
 
 var (
-	skipLine = regexp.MustCompile(`(?m)^ *--- SKIP: (Test\w+)(/droplet)? \(`)
+	// The test's only host is "droplet" or an image, such as "debian-13".
+	skipLine = regexp.MustCompile(`(?m)^ *--- SKIP: (Test\w+)(/[^/ ]+)? \(`)
 	passLine = regexp.MustCompile(`(?m)^--- PASS: (Test\w+) \(`)
 	// said is what a test logged, or failed with: a line, and those after it
 	// that the testing package indents more.

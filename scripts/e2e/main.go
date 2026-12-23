@@ -1,20 +1,25 @@
-// Command e2e runs tend's end-to-end tests on droplets of its own, as many at
-// a time as the work needs, and deletes them.
+// Command e2e runs tend's end-to-end tests on machines of its own, as many as
+// the work needs: droplets, and containers on builders.
 //
 //	go run ./scripts/e2e                          every test on every image
 //	go run ./scripts/e2e -run '^TestSysctl'       some tests
-//	go run ./scripts/e2e -on fedora-45,debian-13  on some images
+//	go run ./scripts/e2e -on containers           only in containers, or droplets
+//	go run ./scripts/e2e -on fedora-45,debian:13  a droplet and a container image
 //	go run ./scripts/e2e -n -run '^TestSysctl'    only print what that takes
 //
 //	go run ./scripts/e2e up <name> [image]        a droplet to work on by hand
 //	go run ./scripts/e2e ip|down <name>           its address; delete it
 //	go run ./scripts/e2e list                     the droplets this program made
-//	go run ./scripts/e2e reap                     delete what killed runs left
+//	go run ./scripts/e2e reap                     delete what killed runs left, and idle builders
 //
-// Each test runs in a process of its own, one at a time on a droplet. A
-// droplet on which a test failed is not used again, and the test runs once
-// more on a fresh one: it "failed" when it fails there too, and is "flaky"
-// when it passes. A test whose droplet went away runs on another.
+// Each test runs in a process of its own on each image: one at a time on a
+// droplet, which the run deletes at the end, and one for each CPU of a builder,
+// which it shares with the other runs. A run leaves two builders for the next,
+// and reap deletes them when none came for half an hour.
+//
+// A droplet on which a test failed is not used again. The test runs once more
+// on a fresh host: it "failed" when it fails there too, and is "flaky" when it
+// passes. A test whose machine went away runs on another.
 //
 // It needs doctl, signed in to the account that holds the droplets.
 package main
@@ -24,23 +29,28 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 	"time"
 )
 
-// images are the droplet images a full run covers, by the slug of
-// DigitalOcean's image without its -x64.
-var images = []string{"ubuntu-22-04", "ubuntu-24-04", "debian-13", "fedora-45", "rockylinux-8", "rockylinux-9", "almalinux-10"}
+// images and containerImages are what a full run covers: droplet images, by the
+// slug of DigitalOcean's image without its -x64, and container images.
+var (
+	images          = []string{"ubuntu-22-04", "ubuntu-24-04", "debian-13", "fedora-45", "rockylinux-8", "rockylinux-9", "almalinux-10"}
+	containerImages = []string{"ubuntu:24.04", "debian:13", "fedora:45", "rockylinux/rockylinux:9", "almalinux:10"}
+)
 
 // family is the family of an image's distribution, as the tests name it.
 func family(image string) string {
-	if strings.HasPrefix(image, "ubuntu-") || strings.HasPrefix(image, "debian-") {
+	if strings.HasPrefix(image, "ubuntu") || strings.HasPrefix(image, "debian") {
 		return "debian"
 	}
 	return "rhel"
@@ -56,7 +66,7 @@ func main() {
 }
 
 func command(args []string) error {
-	// Each of these ends a run in order: it deletes its droplets.
+	// Each of these ends a run in order: it gives up its machines.
 	ends := []os.Signal{os.Interrupt, syscall.SIGTERM}
 	if !signal.Ignored(syscall.SIGHUP) { // as nohup has it
 		ends = append(ends, syscall.SIGHUP)
@@ -90,12 +100,32 @@ func command(args []string) error {
 	return usage
 }
 
+// imagesNamed reads -on: images, and the words for all of a kind.
+func imagesNamed(on string) []string {
+	var chosen []string
+	for name := range strings.SplitSeq(on, ",") {
+		named := []string{strings.TrimSuffix(strings.TrimSpace(name), "-x64")}
+		switch named[0] {
+		case "droplets":
+			named = images
+		case "containers":
+			named = containerImages
+		}
+		for _, image := range named {
+			if image != "" && !slices.Contains(chosen, image) {
+				chosen = append(chosen, image)
+			}
+		}
+	}
+	return chosen
+}
+
 // runTests is the command without a name: it runs tests and reports them.
 func runTests(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("e2e", flag.ContinueOnError)
 	pattern := flags.String("run", "", "run the tests whose name matches this `regexp` (default all)")
-	on := flags.String("on", strings.Join(images, ","), "the droplet `images` to run on, separated by commas")
-	most := flags.Int("max", 88, "the most droplets at a time; the account holds 100, for everybody")
+	on := flags.String("on", "droplets,containers", "the `images` to run on, separated by commas: debian-13 is a droplet, debian:13 a container, and droplets and containers are all of a kind")
+	most := flags.Int("max", 88, "the most droplets and builders at a time; the account holds 100, for everybody")
 	dry := flags.Bool("n", false, "only print what the run takes")
 	label := flags.String("name", "", "what the names of the droplets start with (default the name of the checkout's directory)")
 	if err := flags.Parse(args); err != nil {
@@ -111,14 +141,12 @@ func runTests(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("-run: %w", err)
 	}
-	var chosen []string
-	for image := range strings.SplitSeq(*on, ",") {
-		if image = strings.TrimSuffix(strings.TrimSpace(image), "-x64"); image != "" && !slices.Contains(chosen, image) {
-			chosen = append(chosen, image)
-		}
-	}
+	chosen := imagesNamed(*on)
 	// A run of everything also vouches that every test ran somewhere.
-	full := *pattern == "" && !slices.ContainsFunc(images, func(i string) bool { return !slices.Contains(chosen, i) })
+	full := *pattern == "" && !slices.ContainsFunc(slices.Concat(images, containerImages), func(i string) bool { return !slices.Contains(chosen, i) })
+	if platform := runtime.GOOS + "/" + runtime.GOARCH; platform != "linux/amd64" && slices.ContainsFunc(chosen, contained) {
+		return fmt.Errorf("the builders run linux/amd64, and the tests built here are for %s: use -on droplets", platform)
+	}
 
 	top, err := checkout()
 	if err != nil {
@@ -151,7 +179,7 @@ func runTests(ctx context.Context, args []string) error {
 			tests = append(tests, t)
 		}
 	}
-	timings := loadTimings()
+	timings := load[float64](timingsFile)
 	jobs := jobsFor(tests, chosen, timings)
 	if len(jobs) == 0 {
 		return errors.New("no test matches that can run on these images")
@@ -178,9 +206,15 @@ func runTests(ctx context.Context, args []string) error {
 	start := time.Now()
 	stopped := r.run(ctx)
 	stopWatching()
+	c.leaveBuilders()
 	swept := sweep(id)
-	saveTimings(r.timings())
-	ok := r.report(tests, full, time.Since(start))
+	timings = load[float64](timingsFile) // other runs may have ended
+	maps.Copy(timings, r.timings())
+	save(timingsFile, timings)
+	ok := r.report(tests, full, load[outcome](lastFullFile), time.Since(start))
+	if full && stopped == nil {
+		save(lastFullFile, r.outcomes())
+	}
 	switch {
 	case swept != nil:
 		return swept

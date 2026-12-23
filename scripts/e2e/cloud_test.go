@@ -16,8 +16,16 @@ import (
 // The test binary is also the doctl that the tests find on PATH: it keeps the
 // account in the file $FAKE_ACCOUNT.
 func TestMain(m *testing.M) {
-	if filepath.Base(os.Args[0]) == "doctl" {
+	switch filepath.Base(os.Args[0]) {
+	case "doctl":
 		fakeDoctl(os.Args[1:])
+		return
+	case "ssh":
+		fakeSSH(os.Args[1:])
+		return
+	}
+	if os.Getenv("TEND_E2E_RUN") != "" {
+		fakeTest(os.Args[1:])
 		return
 	}
 	os.Exit(m.Run())
@@ -25,6 +33,9 @@ func TestMain(m *testing.M) {
 
 func fakeDoctl(args []string) {
 	file := os.Getenv("FAKE_ACCOUNT")
+	if lock, err := claim(filepath.Dir(file), true); err == nil {
+		defer lock.Close()
+	}
 	var account []droplet
 	data, _ := os.ReadFile(file)
 	if err := json.Unmarshal(data, &account); err != nil {
@@ -67,6 +78,13 @@ func fakeDoctl(args []string) {
 		}
 		d := droplet{ID: 1000 + len(account), Name: words[3], Tags: strings.Split(flags["tag-names"], ","), Created: time.Now()}
 		d.Image.Slug = flags["image"]
+		if d.builder() {
+			address := fmt.Sprintf("10.0.0.%d", d.ID-1000)
+			if err := os.MkdirAll(filepath.Join(os.Getenv("FAKE_BUILDERS"), address), 0o755); err != nil {
+				panic(err)
+			}
+			d = at(address, d)
+		}
 		account = append(account, d)
 		json.NewEncoder(os.Stdout).Encode([]droplet{d})
 	case "droplet delete":
@@ -96,6 +114,7 @@ func fakeDoctl(args []string) {
 // droplets beside ds. The function it returns lists the names there are.
 func account(t *testing.T, ds ...droplet) func() []string {
 	t.Helper()
+	t.Setenv("TEND_E2E_RUN", "") // these tests may run in an e2e run's shell
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -256,24 +275,24 @@ func TestReapDeletesDropletsWithoutACache(t *testing.T) {
 func TestCreate(t *testing.T) {
 	names := account(t)
 	t.Setenv("FAKE_SOLD_OUT", sizes[0])
-	d, err := create("run-debian-13-1", "debian-13", "run", "key", "data")
+	d, err := create("run-debian-13-1", "debian-13", runTag("run"), "key", "data", sizes)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !d.own() || !d.ofRun() || d.Image.Slug != "debian-13-x64" {
 		t.Errorf("made %+v", d)
 	}
-	if d, err = create("by-hand", "fedora-45", "", "key", "data"); err != nil || !d.own() || d.ofRun() {
+	if d, err = create("by-hand", "fedora-45", "", "key", "data", sizes); err != nil || !d.own() || d.ofRun() {
 		t.Errorf("made %+v, %v", d, err)
 	}
 	if got := names(); len(got) != len(others)+2 {
 		t.Errorf("there are %q", got)
 	}
-	if _, err := create("typo", "debian-99", "run", "key", "data"); !errors.Is(err, errRefused) {
+	if _, err := create("typo", "debian-99", runTag("run"), "key", "data", sizes); !errors.Is(err, errRefused) {
 		t.Errorf("an image that does not exist: %v", err)
 	}
 	t.Setenv("FAKE_LIMIT", "3")
-	if _, err := create("more", "debian-13", "run", "key", "data"); !errors.Is(err, errFull) {
+	if _, err := create("more", "debian-13", runTag("run"), "key", "data", sizes); !errors.Is(err, errFull) {
 		t.Errorf("in a full account: %v", err)
 	}
 }
@@ -288,6 +307,7 @@ func TestJudge(t *testing.T) {
 	}{
 		{"passes", "=== RUN   TestX\n=== RUN   TestX/droplet\n    x_test.go:1: a log\n--- PASS: TestX (1.00s)\n    --- PASS: TestX/droplet (1.00s)\nPASS\n", nil, passed, ""},
 		{"skips itself", "=== RUN   TestX/droplet\n    x_test.go:9: semanage is there\n--- PASS: TestX (1.00s)\n    --- SKIP: TestX/droplet (1.00s)\nPASS\n", nil, skipped, "semanage is there"},
+		{"skips itself in a container", "    x_test.go:9: needs a rhel host\n--- PASS: TestX (0.00s)\n    --- SKIP: TestX/debian-13 (1.00s)\nPASS\n", nil, skipped, "needs a rhel host"},
 		{"skips a part", "--- PASS: TestX (1.00s)\n    --- PASS: TestX/droplet (1.00s)\n        --- SKIP: TestX/droplet/a (0.00s)\nPASS\n", nil, passed, ""},
 		{"fails", "    x_test.go:3: a log\n    x_test.go:9: wrong\n    e2e_test.go:220: remove fixture: rm: exit 1\n--- FAIL: TestX (1.00s)\n", exit, failed, "wrong; remove fixture: rm: exit 1"},
 		{"fails with more lines", "    x_test.go:9: apply: snap: exit status 1\n        error: cannot refresh: Post\n               no such host\n--- FAIL: TestX (1.00s)\n    --- FAIL: TestX/droplet (1.00s)\n", exit, failed, "apply: snap: exit status 1 error: cannot refresh: Post no such host"},

@@ -22,44 +22,57 @@ const (
 	passed  outcome = "passed"
 	failed  outcome = "failed"
 	skipped outcome = "skipped"
-	// flaky is a job that failed, and then passed on a fresh droplet.
+	// flaky is a job that failed, and then passed on a fresh host.
 	flaky outcome = "flaky"
-	// lost is a try that says nothing: its droplet stopped answering.
+	// lost is a try that says nothing: its machine stopped answering.
 	lost outcome = "lost"
 )
+
+// verdict is how a try ended, and why.
+type verdict struct {
+	how outcome
+	why string
+	// took leaves out the time that the try waited for a slot, waited.
+	took, waited time.Duration
+}
 
 const (
 	// failLimit is how many tests may fail before the run stops: each costs
 	// a droplet, and so many have one cause.
 	failLimit = 20
-	// loseLimit is how many droplets a job may lose. One can always go away; a
+	// loseLimit is how many machines a job may lose. One can always go away; a
 	// test that loses them all cuts them off itself.
 	loseLimit = 2
-	// errorLimit is how many times in a row droplets may fail to come up.
+	// errorLimit is how many times in a row machines may fail to come up.
 	errorLimit = 10
-	// again is how long to wait before asking for a droplet after a refusal.
+	// again is how long to wait before asking for a machine after a refusal.
 	again = 30 * time.Second
 	// useFor is how old a droplet may be when it takes another job. The job may
-	// take testLimit, and reap must not find the droplet at staleAfter.
+	// take testLimit, and reap must not find the droplet at staleAfter. A
+	// builder has no such age: reap sees that a run uses it.
 	useFor = staleAfter - 2*testLimit
 )
 
-// machines makes the hosts of a run.
+// machines makes the hosts of a run, or finds them, by their pool.
 type machines interface {
-	create(ctx context.Context, name, image string) (host, error)
+	create(ctx context.Context, name, pool string) (host, error)
 }
 
-// host is a machine that runs one test at a time.
+// host is a machine that runs as many tests at a time as it has slots, once it
+// has booted: a droplet, which the tests share, or a builder, on which each
+// has a container of its own.
 type host interface {
 	name() string
 	boot(ctx context.Context) error
-	test(ctx context.Context, name, log string) (outcome, string)
+	slots() int
+	test(ctx context.Context, j *job, log string) verdict
 	answers(ctx context.Context) bool
+	// destroy ends the run's use of it.
 	destroy()
 }
 
-// run gives jobs to droplets until none is left. Each image has a queue, and
-// its droplets take the longest job from it when they are free.
+// run gives jobs to machines until none is left. Each pool has a queue, and its
+// machines take the longest job from it when they have a free slot.
 type run struct {
 	machines machines
 	limit    int
@@ -69,22 +82,23 @@ type run struct {
 	start    time.Time
 	jobs     []*job
 	wg       sync.WaitGroup
-	// wake says that something changed that can call for a droplet.
+	// wake says that something changed that can call for a machine.
 	wake chan struct{}
 
 	mu sync.Mutex
-	// queue holds the jobs of an image that any droplet can take. retries are
-	// those that failed: they need a droplet that no test has used.
+	// queue holds the jobs of a pool that any of its machines can take. retries
+	// are those that failed on a droplet: they need one that no test has used.
 	queue, retries map[string][]*job
-	// alive counts an image's droplets, those being made too; fresh the ones
+	// alive counts a pool's machines, those being made too; fresh the ones
 	// that have not run a test yet.
 	alive, fresh map[string]int
 	total        int
-	asked, made  int // droplets so far
-	making       int // droplets asked for and not yet there
-	left         int // jobs without a result
+	asked        int            // machines so far
+	made         map[string]int // machines that there were, by pool
+	making       int            // machines asked for and not yet there
+	left         int            // jobs without a result
 	failing      map[string]int
-	// refused is set while the last droplet asked for could not be made, until
+	// refused is set while the last machine asked for could not be made, until
 	// when to wait.
 	refused  bool
 	waitTill time.Time
@@ -92,7 +106,7 @@ type run struct {
 	errors   int
 	err      error // why the run stops early
 	boots    map[string]time.Duration
-	lived    time.Duration
+	lived    map[string]time.Duration // by pool
 	cost     float64
 }
 
@@ -100,10 +114,10 @@ func newRun(m machines, jobs []*job, limit int, dir string, out, results io.Writ
 	r := &run{
 		machines: m, limit: limit, dir: dir, out: out, results: results, jobs: jobs, left: len(jobs), start: time.Now(), wake: make(chan struct{}, 1),
 		queue: map[string][]*job{}, retries: map[string][]*job{}, alive: map[string]int{}, fresh: map[string]int{},
-		failing: map[string]int{}, boots: map[string]time.Duration{},
+		failing: map[string]int{}, made: map[string]int{}, boots: map[string]time.Duration{}, lived: map[string]time.Duration{},
 	}
 	for _, j := range byLength(jobs) {
-		r.queue[j.image] = append(r.queue[j.image], j)
+		r.queue[j.pool] = append(r.queue[j.pool], j)
 	}
 	return r
 }
@@ -121,7 +135,7 @@ func (r *run) run(ctx context.Context) error {
 		left, stop := r.left, r.err
 		if time.Since(told) >= 2*time.Minute {
 			told = time.Now()
-			r.say("%d of %d jobs done, %d droplets", len(r.jobs)-left, len(r.jobs), r.total)
+			r.say("%d of %d jobs done, %s", len(r.jobs)-left, len(r.jobs), machineCount(r.total-r.alive[containers], r.alive[containers]))
 		}
 		r.mu.Unlock()
 		if left == 0 || stop != nil {
@@ -156,46 +170,46 @@ func clock(d time.Duration) string {
 	return fmt.Sprintf("%d:%02d", int(d.Minutes()), int(d.Seconds())%60)
 }
 
-// fill asks for the droplets that the work left is worth.
+// fill asks for the machines that the work left is worth.
 func (r *run) fill(ctx context.Context) {
 	for r.total < r.limit && r.err == nil {
 		// While the account refuses, one at a time.
 		if r.refused && (r.making > 0 || time.Now().Before(r.waitTill)) {
 			return
 		}
-		image, ok := r.wants()
+		pool, ok := r.wants()
 		if !ok {
 			return
 		}
 		r.total++
 		r.asked++
 		r.making++
-		r.alive[image]++
-		r.fresh[image]++
-		name := fmt.Sprintf("%s-%d", image, r.asked)
-		r.wg.Go(func() { r.serve(ctx, name, image) })
+		r.alive[pool]++
+		r.fresh[pool]++
+		name := fmt.Sprintf("%s-%d", pool, r.asked)
+		r.wg.Go(func() { r.serve(ctx, name, pool) })
 	}
 }
 
-// wants is the image to make a droplet for.
+// wants is the pool to make a machine for.
 func (r *run) wants() (string, bool) {
 	work := map[string]time.Duration{}
-	for image, jobs := range r.queue {
+	for pool, jobs := range r.queue {
 		// First what failed: its droplet has just made room.
-		if r.fresh[image] < len(r.retries[image]) {
-			return image, true
+		if r.fresh[pool] < len(r.retries[pool]) {
+			return pool, true
 		}
 		for _, j := range jobs {
-			work[image] += j.takes
+			work[pool] += j.share()
 		}
 	}
 	return neediest(work, r.alive)
 }
 
-// serve makes a droplet, runs jobs on it while it can, and deletes it.
-func (r *run) serve(ctx context.Context, name, image string) {
+// serve makes a machine, runs jobs on it while it can, and gives it up.
+func (r *run) serve(ctx context.Context, name, pool string) {
 	start := time.Now()
-	h, err := r.machines.create(ctx, name, image)
+	h, err := r.machines.create(ctx, name, pool)
 	r.mu.Lock()
 	r.making--
 	r.refused = err != nil && ctx.Err() == nil
@@ -209,7 +223,7 @@ func (r *run) serve(ctx context.Context, name, image string) {
 			r.trouble(err)
 		} else if time.Since(r.toldFull) >= 5*time.Minute {
 			r.toldFull = time.Now()
-			r.say("%v: going on with fewer droplets, and asking again", err)
+			r.say("%v: going on with fewer machines, and asking again", err)
 		}
 	}
 	r.mu.Unlock()
@@ -217,16 +231,26 @@ func (r *run) serve(ctx context.Context, name, image string) {
 		err = h.boot(ctx)
 		r.mu.Lock()
 		if err == nil {
-			r.boots[image], r.errors = time.Since(start), 0
+			r.boots[pool], r.errors = max(r.boots[pool], time.Since(start)), 0
 		} else if ctx.Err() == nil {
 			r.trouble(err)
 		}
 		r.mu.Unlock()
 	}
-	for j := r.next(image, true, err == nil); j != nil; {
-		fit := r.try(ctx, h, j)
-		j = r.next(image, false, fit && time.Since(start) < useFor)
+	work := func(fresh bool) {
+		for j := r.next(pool, fresh, err == nil); j != nil; {
+			fit := r.try(ctx, h, j)
+			j = r.next(pool, false, fit && (pool == containers || time.Since(start) < useFor))
+		}
 	}
+	var slots sync.WaitGroup
+	if err == nil {
+		for range h.slots() - 1 {
+			slots.Go(func() { work(false) })
+		}
+	}
+	work(true)
+	slots.Wait()
 	// The end of the run deletes what is left, all at once.
 	if h != nil && ctx.Err() == nil {
 		h.destroy()
@@ -234,44 +258,54 @@ func (r *run) serve(ctx context.Context, name, image string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.total--
-	r.alive[image]--
+	r.alive[pool]--
 	if h != nil {
-		r.made++
-		r.lived += time.Since(start)
-		r.cost += price(time.Since(start))
+		r.made[pool]++
+		r.lived[pool] += time.Since(start)
+		r.cost += price(pool, time.Since(start))
 	}
 	r.changed()
 }
 
-// trouble counts a droplet that did not come up.
+// trouble counts a machine that did not come up.
 func (r *run) trouble(err error) {
 	r.say("%v", err)
 	if r.errors++; r.errors >= errorLimit && r.err == nil {
-		r.err = fmt.Errorf("no droplet came up in %d tries; the last: %w", r.errors, err)
+		r.err = fmt.Errorf("no machine came up in %d tries; the last: %w", r.errors, err)
 	}
 }
 
-// next takes a job for a droplet of image, if the droplet is fit for one. fresh
-// is set the first time a droplet asks.
-func (r *run) next(image string, fresh, fit bool) *job {
+// next takes a job for a machine of a pool, if the machine is fit for one.
+// fresh is set the first time a machine asks.
+func (r *run) next(pool string, fresh, fit bool) *job {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	from := r.queue
 	if fresh {
-		r.fresh[image]--
-		if len(r.retries[image]) > 0 {
+		r.fresh[pool]--
+		if len(r.retries[pool]) > 0 {
 			from = r.retries
 		}
 	}
-	if !fit || len(from[image]) == 0 || r.err != nil {
+	if !fit || len(from[pool]) == 0 || r.err != nil {
 		return nil
 	}
-	j := from[image][0]
-	from[image] = from[image][1:]
+	j := from[pool][0]
+	from[pool] = from[pool][1:]
 	return j
 }
 
-// try runs a job on a droplet once, and reports whether the droplet can take
+// again puts a job back, for a host that no test has used. A container always
+// is one.
+func (r *run) again(j *job) {
+	if j.reason != "" && j.pool != containers {
+		r.retries[j.pool] = append(r.retries[j.pool], j)
+	} else {
+		r.queue[j.pool] = slices.Insert(r.queue[j.pool], 0, j)
+	}
+}
+
+// try runs a job on a machine once, and reports whether the machine can take
 // another.
 func (r *run) try(ctx context.Context, h host, j *job) bool {
 	r.mu.Lock()
@@ -282,17 +316,20 @@ func (r *run) try(ctx context.Context, h host, j *job) bool {
 		r.stop(err)
 		return false
 	}
-	start := time.Now()
-	how, why := h.test(ctx, j.test, log)
-	took := time.Since(start)
+	v := h.test(ctx, j, log)
 	if ctx.Err() != nil {
 		return false // the run ended, not the test
 	}
-	if how == failed && !h.answers(ctx) {
-		if ctx.Err() != nil {
+	fit := true
+	if v.how == failed || v.how == lost {
+		if fit = h.answers(ctx); ctx.Err() != nil {
 			return false
 		}
-		how, why = lost, "its droplet stopped answering"
+		if v.how == failed && !fit {
+			v.how, v.why = lost, "its machine stopped answering"
+		}
+		// What failed can have left anything on a droplet.
+		fit = fit && j.pool == containers
 	}
 
 	r.mu.Lock()
@@ -305,55 +342,54 @@ func (r *run) try(ctx context.Context, h host, j *job) bool {
 		Outcome outcome `json:"outcome"`
 		Reason  string  `json:"reason,omitempty"`
 		Seconds float64 `json:"seconds"`
-		Host    string  `json:"host"`
-	}{j.test, j.image, j.tries, how, why, took.Seconds(), h.name()})
+		// Waited is for a slot of a builder, before the test began.
+		Waited float64 `json:"waited,omitempty"`
+		Host   string  `json:"host"`
+	}{j.test, j.image, j.tries, v.how, v.why, v.took.Seconds(), v.waited.Seconds(), h.name()})
 
 	retry := j.reason != ""
 	if !retry {
-		j.seconds, j.log, j.host = took.Seconds(), log, h.name()
+		j.seconds, j.log, j.host = v.took.Seconds(), log, h.name()
 	}
-	switch how {
+	switch v.how {
 	case passed, skipped:
 		if !retry {
-			j.reason = why
-			r.end(j, how)
-			return true
+			j.reason = v.why
+			r.end(j, v.how)
+			break
 		}
-		r.say("flaky  %s: it passed on a fresh droplet", j)
+		r.say("flaky  %s: it passed on a fresh host", j)
 		r.recovered(j)
 		r.end(j, flaky)
-		return true
 	case lost:
-		j.lost++
+		if j.lostOn != h.name() {
+			j.lost, j.lostOn = j.lost+1, h.name()
+		}
 		r.say("lost   %s: %s stopped answering", j, h.name())
 		if j.lost < loseLimit {
-			if retry {
-				r.retries[j.image] = append(r.retries[j.image], j)
-			} else {
-				r.queue[j.image] = slices.Insert(r.queue[j.image], 0, j)
-			}
-			return false
+			r.again(j)
+			break
 		}
 		if !retry {
-			j.reason = fmt.Sprintf("%d droplets stopped answering while it ran", j.lost)
+			j.reason = fmt.Sprintf("%d machines stopped answering while it ran", j.lost)
 			r.failing[j.test]++
 		}
 		r.end(j, failed)
 	case failed:
 		if retry {
-			r.say("FAIL   %s: again on a fresh droplet", j)
+			r.say("FAIL   %s: again on a fresh host", j)
 			r.end(j, failed)
-			return false
+			break
 		}
-		j.reason = why
-		r.say("fail   %s (%.0f s): %s\n       %s", j, took.Seconds(), short(why), log)
-		r.retries[j.image] = append(r.retries[j.image], j)
+		j.reason = v.why
+		r.say("fail   %s (%.0f s): %s\n       %s", j, v.took.Seconds(), short(v.why), log)
+		r.again(j)
 		r.failing[j.test]++
 	}
 	if len(r.failing) >= failLimit && r.err == nil {
 		r.err = fmt.Errorf("stopped: %d tests failed", len(r.failing))
 	}
-	return false
+	return fit
 }
 
 func (r *run) stop(err error) {
@@ -391,25 +427,46 @@ func (r *run) timings() map[string]float64 {
 			timings[j.String()] = j.seconds
 		}
 	}
-	for image, took := range r.boots {
-		timings["boot "+image] = took.Seconds()
+	for pool, took := range r.boots {
+		timings["boot "+pool] = took.Seconds()
 	}
 	return timings
 }
 
+// outcomes is how each job ended.
+func (r *run) outcomes() map[string]outcome {
+	outcomes := map[string]outcome{}
+	for _, j := range r.jobs {
+		outcomes[j.String()] = j.result
+	}
+	return outcomes
+}
+
 // report prints how the run ended, and reports whether it is green. tests are
 // those that were chosen; full is set when they are all there are, on all the
-// images: then each must have run or be left to containers, and a flaky one is
-// only listed.
-func (r *run) report(tests []test, full bool, took time.Duration) bool {
+// images: then each must have run somewhere, and a flaky one is only listed.
+// last is how the jobs of the last full run ended: a test that skips itself by
+// mistake is green, so only the comparison shows it.
+func (r *run) report(tests []test, full bool, last map[string]outcome, took time.Duration) bool {
 	count := map[outcome]int{}
 	images := map[string][]string{} // of each failed test
 	var failedTests []string
 	ran, why := map[string]bool{}, map[string]string{}
 	line := func(label string, j *job) {
-		fmt.Fprintf(r.out, "%-8s %s: %s\n         %s\n         on %s\n", label, j, short(j.reason), j.log, j.host)
+		before := ""
+		if was := last[j.String()]; was != "" {
+			before = fmt.Sprintf(" (%s in the last full run)", was)
+		}
+		fmt.Fprintf(r.out, "%-8s %s%s: %s\n         %s\n         on %s\n", label, j, before, short(j.reason), j.log, j.host)
 	}
 	fmt.Fprintln(r.out)
+	newSkips := 0
+	for _, j := range r.jobs {
+		if was := last[j.String()]; j.result == skipped && was != "" && was != skipped {
+			newSkips++
+			line("SKIPPED", j)
+		}
+	}
 	for _, how := range []outcome{flaky, failed} {
 		for _, j := range r.jobs {
 			// A failure stands also when the run stopped before the second try.
@@ -436,30 +493,28 @@ func (r *run) report(tests []test, full bool, took time.Duration) bool {
 			images[j.test] = append(images[j.test], j.image)
 		}
 	}
-	// A test that every droplet skipped, and that needs a droplet, is run by
-	// nothing. Others can still run in a container.
-	nowhere, inContainers := 0, 0
+	nowhere := 0
 	for _, t := range tests {
-		reason, skippedAll := why[t.name]
-		if t.docker {
-			reason, skippedAll = "it needs a container with Docker", true
+		if ran[t.name] {
+			continue
 		}
-		switch {
-		case ran[t.name]:
-		case skippedAll && !t.droplet:
-			inContainers++
-			fmt.Fprintf(r.out, "CONTAINER %s: no droplet runs it: %s\n", t.name, reason)
-		default:
-			nowhere++
-			if count[""] == 0 { // else there is no end to them
-				fmt.Fprintf(r.out, "NOWHERE  %s: %s\n", t.name, cmp.Or(reason, "it has no image to run on"))
-			}
+		nowhere++
+		if count[""] == 0 { // else there is no end to them
+			fmt.Fprintf(r.out, "NOWHERE  %s: %s\n", t.name, cmp.Or(why[t.name], "none of the images can run it"))
 		}
 	}
-	fmt.Fprintf(r.out, "%d jobs: %d passed, %d failed, %d flaky, %d skipped, %d not run\n",
-		len(r.jobs), count[passed], count[failed], count[flaky], count[skipped], count[""])
-	fmt.Fprintf(r.out, "%d tests: %d ran nowhere, %d run only in containers\n", len(tests), nowhere, inContainers)
-	fmt.Fprintf(r.out, "%s min, %d droplets, %.0f droplet-minutes, $%.2f\n", clock(took), r.made, r.lived.Minutes(), r.cost)
+	fmt.Fprintf(r.out, "%d jobs: %d passed, %d failed, %d flaky, %d skipped (%d that ran in the last full run), %d not run\n",
+		len(r.jobs), count[passed], count[failed], count[flaky], count[skipped], newSkips, count[""])
+	fmt.Fprintf(r.out, "%d tests: %d ran nowhere\n", len(tests), nowhere)
+	droplets, dropletTime := 0, time.Duration(0)
+	for pool, n := range r.made {
+		if pool != containers {
+			droplets += n
+			dropletTime += r.lived[pool]
+		}
+	}
+	fmt.Fprintf(r.out, "%s min, %s, %.0f droplet-minutes, %.0f builder-minutes, $%.2f\n",
+		clock(took), machineCount(droplets, r.made[containers]), dropletTime.Minutes(), r.lived[containers].Minutes(), r.cost)
 	if len(failedTests) > 0 {
 		var on []string
 		for _, name := range failedTests {

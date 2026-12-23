@@ -197,7 +197,9 @@ func newHost(t *testing.T, image string, args ...string) *host {
 	var nonce [4]byte
 	rand.Read(nonce[:])
 	name := "tend-e2e-" + hex.EncodeToString(nonce[:])
-	if out, err := exec.Command("docker", slices.Concat([]string{"run", "-d", "--name", name}, args, []string{image, "sleep", "infinity"})...).CombinedOutput(); err != nil {
+	// scripts/e2e removes by the label what a killed test leaves.
+	run := []string{"run", "-d", "--name", name, "--label", "tend-e2e-run=" + os.Getenv("TEND_E2E_RUN")}
+	if out, err := exec.Command("docker", slices.Concat(run, args, []string{image, "sleep", "infinity"})...).CombinedOutput(); err != nil {
 		t.Fatalf("start container: %v: %s", err, out)
 	}
 	t.Cleanup(func() { exec.Command("docker", "rm", "-f", "-v", name).Run() })

@@ -12,13 +12,13 @@ import (
 	"time"
 )
 
-// Droplets made by up, to work on by hand. They carry no run's tag, so only
-// down deletes them.
+// Droplets made by up, to work on by hand. They carry neither a run's tag nor
+// the builders', so only down deletes them.
 
 // byHand finds the droplet that up made with a name.
 func byHand(name string) (droplet, bool, error) {
-	all, err := droplets("")
-	i := slices.IndexFunc(all, func(d droplet) bool { return d.Name == name && !d.ofRun() })
+	all, err := droplets(ownTag)
+	i := slices.IndexFunc(all, func(d droplet) bool { return d.Name == name && !d.ofRun() && !d.builder() })
 	if err != nil || i < 0 {
 		return droplet{}, false, err
 	}
@@ -52,7 +52,7 @@ func up(ctx context.Context, name, image string) error {
 		if err != nil {
 			return err
 		}
-		if d, err = create(name, image, "", key, userData); err != nil {
+		if d, err = create(name, image, "", key, userData, sizes); err != nil {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "made droplet %s (%d)\n", name, d.ID)
@@ -119,11 +119,14 @@ func down(name string) error {
 
 // list prints every droplet of this program.
 func list() error {
-	all, err := droplets("")
+	all, err := droplets(ownTag)
 	for _, d := range all {
 		what := "by hand"
-		if d.ofRun() {
+		switch {
+		case d.ofRun():
 			what = "of a run"
+		case d.builder():
+			what = "builder"
 		}
 		fmt.Println(d.Name, d.Image.Slug, d.address(), what, time.Since(d.Created).Round(time.Minute))
 	}
