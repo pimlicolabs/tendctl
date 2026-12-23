@@ -55,7 +55,7 @@ func (h *host) route() route {
 	if h.shared {
 		return sshRoute(os.Getenv("TEND_E2E_SSH"), os.Getenv("TEND_E2E_SUDO_PASSWORD"), strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS")))
 	}
-	container := h.target.(*target.Remote).Transport.(*target.Docker).Container
+	container := h.container()
 	return route{[]string{"--container", container}, "/root/.cache/tend", nil, "", func() target.Transport { return &target.Docker{Container: container} }}
 }
 
