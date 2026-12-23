@@ -135,11 +135,7 @@ func (c *cloud) builder(ctx context.Context, name string) (host, error) {
 		o.mu.Unlock()
 	}()
 	if !found {
-		c.making <- struct{}{}
-		defer func() { <-c.making }()
-		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
-		}
+		// Not through c.making: other runs wait for the lock meanwhile.
 		userData, err := c.login.builderData()
 		if err != nil {
 			return nil, err

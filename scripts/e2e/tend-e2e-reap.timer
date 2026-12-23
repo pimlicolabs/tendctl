@@ -1,5 +1,5 @@
 [Unit]
-Description=Delete the droplets that killed e2e runs left, every 15 minutes
+Description=Delete what killed e2e runs left, and idle builders, every 15 minutes
 
 [Timer]
 OnBootSec=5min
