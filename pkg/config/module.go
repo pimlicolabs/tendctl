@@ -76,18 +76,22 @@ func (l *loader) declareCall(c *moduleCall, def *hcl.Block) {
 	}
 	content, body, diags := def.Body.PartialContent(&hcl.BodySchema{
 		Attributes: []hcl.AttributeSchema{{Name: "source"}, {Name: "triggered_by"}, {Name: "for_each"}, {Name: "when"}, {Name: "depends_on"}, {Name: "triggers"}},
-		Blocks:     []hcl.BlockHeaderSchema{{Type: "lifecycle"}},
 	})
 	l.fail(diags...)
 	c.meta = content.Attributes
+	c.inputs, _ = body.JustAttributes() // its error is about blocks
 	if a, ok := c.meta["triggered_by"]; ok {
-		l.fail(errDiag(fmt.Sprintf("%s cannot take triggered_by: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [%s.service]", name, c.name), a.Range.Ptr()))
+		fail(a.Range, "%s cannot take triggered_by: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [%s.service]", name, c.name)
 	}
-	for _, b := range content.Blocks {
-		l.fail(errDiag(fmt.Sprintf("%s cannot take lifecycle: set it in the resources of the module", name), &b.DefRange))
+	if body, ok := def.Body.(*hclsyntax.Body); ok {
+		for _, b := range body.Blocks {
+			if b.Type == "lifecycle" {
+				fail(b.DefRange(), "%s cannot take lifecycle: set it in the resources of the module", name)
+			} else {
+				fail(b.TypeRange, "Unexpected %q block: the call of a module takes none", b.Type)
+			}
+		}
 	}
-	c.inputs, diags = body.JustAttributes()
-	l.fail(diags...)
 
 	m := l.openModule(c)
 	if m == nil {

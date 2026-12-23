@@ -328,8 +328,8 @@ output "x" { value = file.x }
 	} {
 		files := with(module, map[string]string{"config/main.hcl": c.call, "config/empty/readme": ""})
 		for _, facts := range []*facts.Facts{testFacts, nil} {
-			if got := failed(t, files, Options{Facts: facts}); !strings.Contains(got, c.want) {
-				t.Errorf("%s: %q, want %q", name, got, c.want)
+			if got := failed(t, files, Options{Facts: facts}); !strings.Contains(got, c.want) || strings.Contains(got, "\n") {
+				t.Errorf("%s: %q, want only %q", name, got, c.want)
 			}
 		}
 	}
