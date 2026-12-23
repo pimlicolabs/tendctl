@@ -167,6 +167,7 @@ directory "d" {
 // back or fights over what another resource keeps absent.
 func TestDirectoryAbsentInAnother(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.fixture("mkdir -p /srv/tend-purged && touch /srv/tend-purged/gone /srv/tend-purged/stray", "rm -rf /srv/tend-purged")
 		src, sum := putArchive(h, "tend-absent.tar", tarOf(t, []archiveEntry{
 			{name: "app/run", mode: 0o755, body: "run"},
