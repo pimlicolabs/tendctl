@@ -41,7 +41,7 @@ func TestMain(m *testing.M) {
 	if os.Getenv("TEND_E2E") != "1" {
 		os.Exit(0)
 	}
-	// scripts/e2e starts a process per test: they share what is built here.
+	// scripts/e2e starts a process per test: they share what the first builds.
 	dir, shared := os.LookupEnv("TEND_E2E_BUILD")
 	if !shared {
 		var err error
@@ -50,7 +50,9 @@ func TestMain(m *testing.M) {
 		}
 	}
 	agentBinary = filepath.Join(dir, "tend")
-	if _, err := os.Stat(agentBinary); err != nil {
+	_, err := os.Stat(agentBinary)
+	built := err == nil
+	if !built {
 		build := exec.Command("go", "build", "-o", agentBinary, "../cmd/tend")
 		build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
 		if out, err := build.CombinedOutput(); err != nil {
@@ -59,10 +61,12 @@ func TestMain(m *testing.M) {
 	}
 	for _, name := range []string{"postgres"} {
 		release := filepath.Join(dir, name)
-		build := exec.Command("../scripts/build-provider", name, release)
-		build.Env = append(os.Environ(), "ARCHS="+runtime.GOARCH)
-		if out, err := build.CombinedOutput(); err != nil {
-			panic(string(out))
+		if !built {
+			build := exec.Command("../scripts/build-provider", name, release)
+			build.Env = append(os.Environ(), "ARCHS="+runtime.GOARCH)
+			if out, err := build.CombinedOutput(); err != nil {
+				panic(string(out))
+			}
 		}
 		if providers[name], err = provider.OpenRelease(name, release); err != nil {
 			panic(err)

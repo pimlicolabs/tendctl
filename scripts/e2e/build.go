@@ -25,7 +25,8 @@ type build struct {
 	tests []test
 }
 
-// bin holds e2e.test and what the tests' TestMain builds, tend among it.
+// bin holds e2e.test and what the tests' TestMain builds: tend and the
+// providers.
 func (b *build) bin() string { return filepath.Join(b.dir, "bin") }
 
 // src holds the files the tests read, as they lie in the repository.
@@ -59,7 +60,8 @@ func (b *build) make(ctx context.Context, top string) error {
 	if out, err := compile.CombinedOutput(); err != nil {
 		return fmt.Errorf("build the tests: %w\n%s", err, out)
 	}
-	// The first process also builds tend, which needs the checkout.
+	// The first process also builds tend and the providers, which needs the
+	// checkout.
 	ask := exec.CommandContext(ctx, filepath.Join(b.bin(), "e2e.test"))
 	ask.Dir = filepath.Join(top, "e2e")
 	ask.Env = append(b.env(), "TEND_E2E_LIST=1")
