@@ -62,9 +62,9 @@ type dirObserved struct {
 	meta
 	// Unmanaged lists entries a purging directory will delete.
 	Unmanaged []string `json:"unmanaged,omitempty"`
-	// Attributes is observed only when the spec manages them. None set
-	// and [] are both absent.
-	Attributes []string `json:"attributes,omitempty"`
+	// Attributes is observed only when the spec manages them: absent, which
+	// differs from [] (none set).
+	Attributes []string `json:"attributes,omitzero"`
 }
 
 type dirImpl struct{}

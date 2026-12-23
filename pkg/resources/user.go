@@ -95,13 +95,14 @@ func validComment(c string) bool {
 	return utf8.ValidString(c) && !strings.ContainsFunc(c, func(r rune) bool { return r == ':' || unicode.IsControl(r) })
 }
 
-// userObserved holds the attributes the spec manages.
+// userObserved holds the attributes the spec manages. Groups not managed are
+// absent, which differs from [] (none).
 type userObserved struct {
 	Home    string   `json:"home,omitempty"`
 	Shell   string   `json:"shell,omitempty"`
 	Comment *string  `json:"comment,omitempty"`
 	UID     *int     `json:"uid,omitempty"`
-	Groups  []string `json:"groups,omitempty"`
+	Groups  []string `json:"groups,omitzero"`
 	// PasswordHash is "sha256:" and the hex digest of the shadow field.
 	PasswordHash string `json:"password_hash,omitempty"`
 }
@@ -187,7 +188,7 @@ func managedUser(s *UserSpec, a userAccount, field string) userObserved {
 		o.Comment = &a.Comment
 	}
 	if s.Groups != nil {
-		o.Groups = a.Groups
+		o.Groups = append([]string{}, a.Groups...)
 	}
 	if s.PasswordHash != "" {
 		o.PasswordHash = passwordDigest(field)

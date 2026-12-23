@@ -149,6 +149,55 @@ directory "d" {
 	})
 }
 
+// A list that the config begins to set to none is applied, though it is
+// ignored: that is a change in the config. Then it is left alone.
+func TestIgnoredListSetToNone(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		attrFlags(h, "/etc") // installs lsattr
+		const file, dir = "/etc/tend-ignored-none", "/opt/tend-ignored-none"
+		cfg := func(groups, attributes string) *graph.Graph {
+			return h.graph(`
+user "u" {
+  name = "tend-u-none"
+  ` + groups + `
+  lifecycle {
+    ignore_changes = ["groups"]
+  }
+}
+file "f" {
+  path    = "` + file + `"
+  content = "f"
+  ` + attributes + `
+  lifecycle {
+    ignore_changes = ["attributes"]
+  }
+}
+directory "d" {
+  path = "` + dir + `"
+  ` + attributes + `
+  lifecycle {
+    ignore_changes = ["attributes"]
+  }
+}`)
+		}
+		byHand := func() { h.sh("usermod -G mail tend-u-none && chattr +d " + file + " " + dir) }
+		h.apply(cfg("", ""))
+		byHand()
+		none := cfg("groups = []", "attributes = []")
+		h.apply(none)
+		if got := uaGroups(h, "tend-u-none"); got != "" {
+			t.Errorf("groups %q", got)
+		}
+		attrCheck(h, file, "", "d")
+		attrCheck(h, dir, "", "d")
+		byHand()
+		if p := h.plan(none); !p.Empty() || p.HasDrift() {
+			t.Errorf("not ignored: %s %+v", summary(p), p.Drift)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
 // What an earlier resource of the same apply does to an attribute that
 // ignore_changes lists stays too, when there was nothing of it yet as the plan
 // was made.

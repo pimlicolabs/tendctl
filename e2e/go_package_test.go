@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -464,7 +465,7 @@ go_package "tagged" {
 		h.sh(goAsRoot("GOBIN=/usr/local/bin go install example.com/tagged@v1.0.0"))
 		goRuns(h, prog, "none")
 		p := h.plan(withTags)
-		if d, ok := goDrift(p, "tags"); !ok || d.New != nil || summary(p) != "go_package.tagged:update" {
+		if d, ok := goDrift(p, "tags"); !ok || fmt.Sprint(d.New) != "[]" || summary(p) != "go_package.tagged:update" {
 			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
 		}
 		h.apply(withTags)
@@ -480,10 +481,21 @@ go_package "tagged" {
 		noTags := tagged(`
   tags    = []`)
 		p = h.plan(noTags)
-		if p.HasDrift() || summary(p) != "go_package.tagged:update" || len(p.Changes[0].Diff) != 1 || p.Changes[0].Diff[0].Attr != "tags" || p.Changes[0].Diff[0].New != nil {
+		if p.HasDrift() || summary(p) != "go_package.tagged:update" || len(p.Changes[0].Diff) != 1 || p.Changes[0].Diff[0].Attr != "tags" || fmt.Sprint(p.Changes[0].Diff[0].New) != "[]" {
 			t.Fatalf("drift: %+v, changes: %s %+v", p.Drift, summary(p), p.Changes)
 		}
 		h.apply(noTags)
+		goRuns(h, prog, "none")
+
+		// So it is with tags ignored: the config begins to set them.
+		ignored := `
+  lifecycle {
+    ignore_changes = ["tags"]
+  }`
+		h.apply(tagged(ignored))
+		h.sh(goAsRoot("GOBIN=/usr/local/bin go install -tags=postgres example.com/tagged@v1.0.0"))
+		h.apply(tagged(`
+  tags    = []` + ignored))
 		goRuns(h, prog, "none")
 		h.apply(h.graph(""))
 	})
@@ -521,7 +533,7 @@ go_package "tagged" {
 		h.sh(goAsRoot("GOBIN=/usr/local/bin go install example.com/tagged@v1.0.0"))
 		goRuns(h, prog, "postgres")
 		p := h.plan(tagged("1", noTags))
-		if d, ok := goDrift(p, "tags"); !ok || d.Old != nil || d.New == nil || summary(p) != "go_package.tagged:update" {
+		if d, ok := goDrift(p, "tags"); !ok || fmt.Sprint(d.Old, d.New) != "[] [postgres]" || summary(p) != "go_package.tagged:update" {
 			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
 		}
 		h.apply(tagged("1", noTags))
