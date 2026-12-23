@@ -60,9 +60,10 @@ func needGit() error {
 	return nil
 }
 
-// gitAs runs git as user, and returns its combined output.
+// gitAs runs git as user, and returns its standard output: on the other, git
+// and the ssh it runs write warnings also when all is well.
 func gitAs(c *resource.Ctx, user string, args ...string) (string, error) {
-	out, err := c.Run(resource.Command{Name: "git", Args: args, User: user})
+	out, err := c.Output(resource.Command{Name: "git", Args: args, User: user})
 	if err != nil {
 		err = gitError{err}
 	}

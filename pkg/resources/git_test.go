@@ -178,3 +178,34 @@ func TestRedactGitURLs(t *testing.T) {
 		}
 	}
 }
+
+// TestGitRepoDesiredRedirected: git's warning that the remote redirects it is
+// not taken for the commit.
+func TestGitRepoDesiredRedirected(t *testing.T) {
+	gitHome(t, "[user]\n\tname = tend\n\temail = tend@tend.test\n")
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %q: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q", "-b", "main")
+	git("commit", "-q", "--allow-empty", "-m", "one")
+	git("update-server-info")
+	mux := http.NewServeMux()
+	mux.Handle("/new/", http.StripPrefix("/new/", http.FileServer(http.Dir(filepath.Join(dir, ".git")))))
+	mux.HandleFunc("/old/", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/new/"+strings.TrimPrefix(r.URL.String(), "/old/"), http.StatusMovedPermanently)
+	})
+	moved := httptest.NewServer(mux)
+	defer moved.Close()
+
+	s := &GitRepoSpec{URL: moved.URL + "/old", Path: t.TempDir(), Branch: "main"}
+	o, err := gitRepoImpl{}.Desired(&resource.Ctx{Context: context.Background()}, s)
+	if want := git("rev-parse", "HEAD"); err != nil || o.Commit != want {
+		t.Fatalf("commit %q, %v; want %s", o.Commit, err, want)
+	}
+}
