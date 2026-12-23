@@ -562,7 +562,7 @@ func (firewalldTool) ruleSets(c *resource.Ctx) (saved ruleSet, live *ruleSet, er
 func (f *fwd) ruleSet(z fwdZoneRules) ruleSet {
 	return ruleSet{
 		accept: incomingOf(z.Target) == "allow",
-		lets: func(n int, v6 bool, without *portRule) (bool, error) {
+		lets: func(n int, v6 bool, without []portRule) (bool, error) {
 			return z.lets(n, v6, without, f.servicePorts)
 		},
 	}
@@ -573,19 +573,15 @@ func (f *fwd) ruleSet(z fwdZoneRules) ruleSet {
 // everywhere comes before. firewalld applies rich rules by priority, the
 // lowest first, and of one priority those that refuse first; ports and
 // services come at priority 0, after its rich rules that refuse.
-func (z fwdZoneRules) lets(n int, v6 bool, without *portRule, servicePorts func(string) ([]string, error)) (bool, error) {
+func (z fwdZoneRules) lets(n int, v6 bool, without []portRule, servicePorts func(string) ([]string, error)) (bool, error) {
 	covered := func(service string) (bool, error) {
 		ports, err := servicePorts(service)
 		return slices.ContainsFunc(ports, func(p string) bool { return tcpCovers(p, n) }), err
 	}
-	var skip []string
-	if without != nil {
-		skip = richTokens(richRule(*without))
-	}
 	accepted, refused := math.MaxInt, math.MaxInt
 	for _, rule := range z.Rich {
 		tokens := richTokens(rule)
-		if slices.Equal(tokens, skip) {
+		if slices.ContainsFunc(without, func(r portRule) bool { return slices.Equal(tokens, richTokens(richRule(r))) }) {
 			continue
 		}
 		accepts, refuses := richVerdict(tokens, v6)

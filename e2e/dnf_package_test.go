@@ -306,45 +306,130 @@ dnf_package "app" {
 	})
 }
 
-// TestDnfPackageKeepsWhatOthersNeed: removal keeps a package another needs,
-// as a dependency, which dnf removes with the last package needing it.
-func TestDnfPackageKeepsWhatOthersNeed(t *testing.T) {
+// TestDnfPackageRemovalTakesDependents removes a package that another needs.
+// One that a person installed makes the plan fail, until the config forgets
+// the first or keeps the other absent; those dnf installed as dependencies go
+// along, and the plan says so. Two that leave the config together both go.
+func TestDnfPackageRemovalTakesDependents(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		h.rpmRepo()
-		h.apply(h.graph(`
-dnf_package "test" {
+		const base = `
+dnf_package "base" {
   name = "tend-test"
-}`))
+}`
+		installed := func(want string) {
+			t.Helper()
+			if got := tendTestPackages(h); got != want {
+				t.Fatalf("installed: %q, want %q", got, want)
+			}
+		}
+		h.apply(h.graph(base))
 		h.fixture("dnf -y -q install tend-test-needy", "") // rpmRepo's undo removes it
-		logs := dnfApplyLogs(h, h.graph(""))
-		if !strings.Contains(strings.Join(logs, "\n"), "keeping tend-test: tend-test-needy needs it") {
-			t.Fatalf("logs: %q", logs)
+		p := h.undecided(h.graph(""), "dnf_package.base")
+		if got, want := p.Problems[0].Message, `removing it also removes tend-test-needy, which is marked as installed by hand. To let it go too, add
+  dnf_package "tend-test-needy" {
+    name   = "tend-test-needy"
+    absent = true
+  }
+To leave tend-test on the host instead, set
+  removed {
+    from      = dnf_package.base
+    on_remove = "forget"
+  }`; got != want {
+			t.Fatalf("got\n%s\nwant\n%s", got, want)
 		}
-		if got := tendTestPackages(h); got != "tend-test\ntend-test-needy" {
-			t.Fatalf("installed: %q", got)
-		}
-		if got := rpmReason(h, "tend-test"); got != "dependency" {
-			t.Fatalf("tend-test's reason %q", got)
-		}
-		h.sh("dnf -y -q remove tend-test-needy")
-		if got := tendTestPackages(h); got != "" {
-			t.Fatalf("installed: %q", got)
-		}
+		installed("tend-test\ntend-test-needy")
+		h.apply(h.graph(removed("dnf_package.base", "forget")))
+		installed("tend-test\ntend-test-needy")
 
-		// Both created, the dependency by the first: removing them in any
-		// order removes both.
-		if got := summary(h.apply(h.graph(`
+		// Adopted, and removed with the other one kept absent.
+		h.apply(h.graph(base))
+		p = h.apply(h.graph(removed("dnf_package.base", "delete") + `
+dnf_package "needy" {
+  name   = "tend-test-needy"
+  absent = true
+}`))
+		if got := summary(p); got != "dnf_package.base:delete dnf_package.needy:create" || p.Changes[0].Takes != nil {
+			t.Fatalf("got %s, %+v", got, p.Changes)
+		}
+		installed("")
+
+		h.apply(h.graph(base))
+		h.sh("dnf -y -q install tend-test-needy")
+		h.markDependency("tend-test-needy")
+		p = h.apply(h.graph(""))
+		if got := summary(p); got != "dnf_package.base:delete" || !slices.Equal(p.Changes[0].Takes, []string{"tend-test-needy"}) {
+			t.Fatalf("got %s, %+v", got, p.Changes)
+		}
+		installed("")
+
+		// A dependency nothing else needs goes too, unless the config wants
+		// it from now on.
+		const app = `
 dnf_package "app" {
   name = "tend-test-app"
-}
+}`
+		const lib = `
 dnf_package "lib" {
   name = "tend-test-lib"
-}`))); got != "dnf_package.app:create dnf_package.lib:create" {
-			t.Fatalf("got %s", got)
+}`
+		h.apply(h.graph(app))
+		if p := h.plan(h.graph(lib)); p.Changes[0].Address != "dnf_package.app" || p.Changes[0].Takes != nil {
+			t.Fatalf("got %+v", p.Changes)
 		}
-		h.apply(h.graph(""))
-		if got := tendTestPackages(h); got != "" {
-			t.Fatalf("left installed: %q", got)
+		if p := h.apply(h.graph("")); !slices.Equal(p.Changes[0].Takes, []string{"tend-test-lib"}) {
+			t.Fatalf("got %+v", p.Changes)
+		}
+		installed("")
+
+		for _, src := range []string{app + lib, lib + app} {
+			h.apply(h.graph(src))
+			for _, ch := range h.apply(h.graph("")).Changes {
+				if ch.Takes != nil {
+					t.Fatalf("%s takes %q", ch.Address, ch.Takes)
+				}
+			}
+			installed("")
+		}
+	})
+}
+
+// TestDnfPackageRemovalKeepsWhatTheConfigNeeds: a package that one in the
+// config, or one the apply forgets, needs stays, as a dependency, which dnf
+// removes with the last package needing it.
+func TestDnfPackageRemovalKeepsWhatTheConfigNeeds(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		h.rpmRepo()
+		const base = `
+dnf_package "test" {
+  name = "tend-test"
+}`
+		const needy = `
+dnf_package "needy" {
+  name = "tend-test-needy"
+}`
+		for _, after := range []string{needy, removed("dnf_package.needy", "forget")} {
+			h.apply(h.graph(base + needy))
+			g := h.graph(after)
+			for _, ch := range h.plan(g).Changes {
+				if ch.Takes != nil {
+					t.Fatalf("%s takes %q", ch.Address, ch.Takes)
+				}
+			}
+			logs := dnfApplyLogs(h, g)
+			if !strings.Contains(strings.Join(logs, "\n"), "keeping tend-test: tend-test-needy needs it") {
+				t.Fatalf("logs: %q", logs)
+			}
+			if got := tendTestPackages(h); got != "tend-test\ntend-test-needy" {
+				t.Fatalf("installed: %q", got)
+			}
+			if got := rpmReason(h, "tend-test"); got != "dependency" {
+				t.Fatalf("tend-test's reason %q", got)
+			}
+			h.sh("dnf -y -q remove tend-test-needy")
+			if got := tendTestPackages(h); got != "" {
+				t.Fatalf("installed: %q", got)
+			}
 		}
 	})
 }

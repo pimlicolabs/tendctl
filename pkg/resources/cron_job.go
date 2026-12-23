@@ -176,7 +176,7 @@ type cronJobImpl struct{}
 
 // CronJob manages an entry in a user's crontab.
 var CronJob = resource.Define[CronJobSpec, cronJobObserved, struct{}]("cron_job",
-	`An entry in a user's crontab: a schedule and a command, under the comment line "# tend: <name>". Written with the crontab command, from the cron package (Debian, Ubuntu) or cronie (Fedora, EL); jobs run while the cron or crond service runs. tend finds its entry by that comment line, so keep it: without it the entry is anyone's, and the plan fails until an import takes it back. For the same reason an entry that is there already is never adopted: while one with the same schedule and command exists, the plan fails, unless an import block or tend import takes it over. An import looks for the entry whose command, or whole line, is its id; without an id, for one with the same schedule and command, then for one with the same command, whose schedule it then changes. Other entries are left alone. Removing it deletes the entry; a crontab left empty is removed. For a system job in /etc/cron.d, use a file resource.`,
+	`An entry in a user's crontab: a schedule and a command, under the comment line "# tend: <name>". Written with the crontab command, from the cron package (Debian, Ubuntu) or cronie (Fedora, EL); jobs run while the cron or crond service runs. tend finds its entry by that comment line, so keep it: without it the entry is anyone's, and the plan fails until an import takes it back. For the same reason an entry that is there already is never adopted: while one with the same schedule and command exists, the plan fails, unless an import block or tend import takes it over. An import looks for the entry whose command, or whole line, is its id; without an id, for one with the same schedule and command, then for one with the same command, whose schedule it then changes. Other entries are left alone. Removing it deletes the entry, or fails the plan while one with its command has lost the comment line; a crontab left empty is removed. For a system job in /etc/cron.d, use a file resource.`,
 	false, cronJobImpl{})
 
 func (cronJobImpl) ID(s *CronJobSpec) string { return s.User + ": " + s.Name }
@@ -394,11 +394,18 @@ func (cronJobImpl) Delete(c *resource.Ctx, s *CronJobSpec, _ struct{}) error {
 }
 
 // removeJob is lines without the entry of s: its marker, also when it has no
-// job under it, and its job line.
+// job under it, and its job line. A job without its marker is anyone's, so
+// one that runs the command is an error: it could be the one tend wrote.
 func removeJob(lines []string, s *CronJobSpec) ([]string, error) {
 	marker, job, err := findJob(lines, s)
 	if err != nil {
 		return nil, err
+	}
+	if job < 0 {
+		if left := unmarkedJobs(lines, func(_, _, command string) bool { return command == s.Command }); len(left) > 0 {
+			return nil, fmt.Errorf("%s's crontab has %q without the line %q right above it: put that line back for tend to remove the entry, delete the entry by hand, or forget it with a removed block (on_remove = \"forget\")",
+				s.User, lines[left[0]], cronMarker(s.Name))
+		}
 	}
 	var out []string
 	for i, l := range lines {
@@ -407,4 +414,23 @@ func removeJob(lines []string, s *CronJobSpec) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// CheckRemovals finds the jobs removeJob cannot tell from anyone's. A crontab
+// that cannot be read yet is left to Delete.
+func (cronJobImpl) CheckRemovals(c *resource.Ctx, specs []*CronJobSpec) ([]resource.RemovalCheck, error) {
+	checks := make([]resource.RemovalCheck, len(specs))
+	for i, s := range specs {
+		lines, err := readCrontab(c, s.User)
+		if errors.Is(err, errNoUser) || errors.Is(err, errNoCrontab) || errors.Is(err, errDenied) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if _, err := removeJob(lines, s); err != nil {
+			checks[i].Problem = err.Error()
+		}
+	}
+	return checks, nil
 }

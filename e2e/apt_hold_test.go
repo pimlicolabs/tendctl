@@ -62,25 +62,34 @@ func wantDiff(t *testing.T, diff []engine.FieldDiff, attr string, old, new any) 
 	t.Fatalf("no %s in %+v", attr, diff)
 }
 
-// debRepo makes a local apt repository, to install from by name: tend-test 1.0 and tend-test-needy 1.0, which
-// depends on it, both Architecture all, in a flat repository whose
-// Packages index is written by hand (no dpkg-dev needed). Its undo purges
-// both packages and removes the repository.
+// debRepo makes a local apt repository, to install from by name, in a flat
+// repository whose Packages index is written by hand (no dpkg-dev needed). Its
+// packages are 1.0, Architecture all: tend-test; tend-test-needy, which depends
+// on it; tend-test-mta-a and tend-test-mta-b, which provide tend-test-mta; and
+// tend-test-mailer, which depends on that. Its undo purges them and removes the
+// repository.
 func (h *host) debRepo() {
 	h.t.Helper()
 	h.fixture(`set -e
 R=/var/tmp/tend-test-repo
-rm -rf $R && mkdir -p $R/b/tend-test/DEBIAN $R/b/tend-test-needy/DEBIAN
-printf 'Package: tend-test\nVersion: 1.0\nArchitecture: all\nMaintainer: tend\nDescription: test\n' > $R/b/tend-test/DEBIAN/control
-printf 'Package: tend-test-needy\nVersion: 1.0\nArchitecture: all\nMaintainer: tend\nDepends: tend-test\nDescription: test\n' > $R/b/tend-test-needy/DEBIAN/control
-dpkg-deb -b $R/b/tend-test $R/tend-test_1.0_all.deb >/dev/null
-dpkg-deb -b $R/b/tend-test-needy $R/tend-test-needy_1.0_all.deb >/dev/null
+rm -rf $R && mkdir -p $R/b
+deb() {
+	mkdir -p $R/b/$1/DEBIAN
+	printf "Package: $1\nVersion: 1.0\nArchitecture: all\nMaintainer: tend\n$2Description: test\n" > $R/b/$1/DEBIAN/control
+	dpkg-deb -b $R/b/$1 $R/$1_1.0_all.deb >/dev/null
+}
+deb tend-test
+deb tend-test-needy "Depends: tend-test\n"
+deb tend-test-mta-a "Provides: tend-test-mta\n"
+deb tend-test-mta-b "Provides: tend-test-mta\n"
+deb tend-test-mailer "Depends: tend-test-mta\n"
 rm -rf $R/b
 cd $R
 for f in *.deb; do dpkg-deb -f $f; echo "Filename: ./$f"; echo "Size: $(stat -c %s $f)"; echo "SHA256: $(sha256sum $f | cut -d' ' -f1)"; echo; done > Packages
 echo 'deb [trusted=yes] file:/var/tmp/tend-test-repo ./' > /etc/apt/sources.list.d/tend-test.list
 `+aptWait+`w apt-get update -q >/dev/null`,
-		aptWait+"w apt-mark unhold tend-test tend-test-needy >/dev/null; w dpkg --purge tend-test-needy tend-test >/dev/null; rm -rf /var/tmp/tend-test-repo /etc/apt/sources.list.d/tend-test.list /var/lib/apt/lists/*tend-test-repo*")
+		aptWait+`p="tend-test-needy tend-test tend-test-mailer tend-test-mta-a tend-test-mta-b"
+w apt-mark unhold $p >/dev/null; w dpkg --purge $p >/dev/null; rm -rf /var/tmp/tend-test-repo /etc/apt/sources.list.d/tend-test.list /var/lib/apt/lists/*tend-test-repo*`)
 }
 
 func TestAptPackageHold(t *testing.T) {
@@ -619,10 +628,13 @@ apt_package "group" {
 			t.Fatalf("not removed: tend-test %q, tend-test-needy %q", dpkgStatus(h, "tend-test"), dpkgStatus(h, "tend-test-needy"))
 		}
 
-		// A person's hold on the needy one keeps both.
+		// A person's hold on the needy one keeps both, and asks for no
+		// decision, though it was installed by hand.
 		h.apply(h.graph(cfg("")))
 		h.sh(aptWait + "w apt-get install -y -q tend-test-needy >/dev/null && w apt-mark hold tend-test-needy")
-		h.apply(h.graph(""))
+		if p := h.apply(h.graph("")); len(p.Changes) != 1 || p.Changes[0].Takes != nil {
+			t.Fatalf("got %+v", p.Changes)
+		}
 		wantStatus(t, h, "tend-test", "ii")
 		wantStatus(t, h, "tend-test-needy", "hi")
 
@@ -655,6 +667,82 @@ apt_package "needy" {
 		}
 		wantStatus(t, h, "tend-test", "ii")
 		wantStatus(t, h, "tend-test-needy", "hi")
+	})
+}
+
+// TestAptPackageRemovalTakesDependents removes a package that another
+// depends on. One that a person installed makes the plan fail, until the
+// config forgets the first or keeps the other absent; one that apt installed
+// as a dependency goes along, and the plan says so. Two that leave the
+// config together both go.
+func TestAptPackageRemovalTakesDependents(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo()
+		const base = `
+apt_package "base" {
+  name = "tend-test"
+}`
+		const needy = `
+apt_package "needy" {
+  name = "tend-test-needy"
+}`
+		const install = aptWait + "w apt-get install -y -q tend-test-needy >/dev/null"
+		status := func(want string) {
+			t.Helper()
+			wantStatus(t, h, "tend-test", want)
+			wantStatus(t, h, "tend-test-needy", want)
+		}
+		gone := func(how string) {
+			t.Helper()
+			if dpkgInstalled(h, "tend-test") || dpkgInstalled(h, "tend-test-needy") {
+				t.Fatalf("%s: tend-test %q, tend-test-needy %q", how, dpkgStatus(h, "tend-test"), dpkgStatus(h, "tend-test-needy"))
+			}
+		}
+		h.apply(h.graph(base))
+		h.sh(install)
+		p := h.undecided(h.graph(""), "apt_package.base")
+		if got, want := p.Problems[0].Message, `removing it also removes tend-test-needy, which is marked as installed by hand. To let it go too, add
+  apt_package "tend-test-needy" {
+    name   = "tend-test-needy"
+    absent = true
+  }
+To leave tend-test on the host instead, set
+  removed {
+    from      = apt_package.base
+    on_remove = "forget"
+  }`; got != want {
+			t.Fatalf("got\n%s\nwant\n%s", got, want)
+		}
+		status("ii")
+		h.apply(h.graph(removed("apt_package.base", "forget")))
+		status("ii")
+
+		// Adopted, and removed with the other one kept absent.
+		h.apply(h.graph(base))
+		h.undecided(h.graph(removed("apt_package.base", "delete")), "apt_package.base")
+		p = h.apply(h.graph(removed("apt_package.base", "delete") + strings.Replace(needy, "\n}", "\n  absent = true\n}", 1)))
+		if got := summary(p); got != "apt_package.base:delete apt_package.needy:create" || p.Changes[0].Takes != nil {
+			t.Fatalf("got %s, %+v", got, p.Changes)
+		}
+		gone("kept absent")
+
+		h.apply(h.graph(base))
+		h.sh(install + "; w apt-mark auto tend-test-needy")
+		p = h.apply(h.graph(""))
+		if got := summary(p); got != "apt_package.base:delete" || !slices.Equal(p.Changes[0].Takes, []string{"tend-test-needy"}) {
+			t.Fatalf("got %s, %+v", got, p.Changes)
+		}
+		gone("a dependency")
+
+		for _, src := range []string{base + needy, needy + base} {
+			h.apply(h.graph(src))
+			for _, ch := range h.apply(h.graph("")).Changes {
+				if ch.Takes != nil {
+					t.Fatalf("%s takes %q", ch.Address, ch.Takes)
+				}
+			}
+			gone(src)
+		}
 	})
 }
 

@@ -71,7 +71,7 @@ type aptImpl struct{}
 
 // AptPackage manages an apt package.
 var AptPackage = resource.Define[AptPackageSpec, aptObserved, struct{}]("apt_package",
-	"An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host. Removing it uninstalls the package, held or not, with the packages that depend on it, and leaves configuration files and the dependencies it brought. The package stays when one that depends on it is an apt_package in the config or forgotten in the same apply, or is on hold; with absent, it stays uninstalled.",
+	"An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host. Removing it uninstalls the package, held or not, and leaves configuration files and the dependencies it brought. The packages that depend on it go too, and the plan lists them; when one of them was installed by hand, the plan fails until the config forgets this package or keeps that one absent. The package stays when one that depends on it is an apt_package in the config or forgotten in the same apply, or is on hold; with absent, it stays uninstalled.",
 	false, aptImpl{})
 
 // ID is the name without a qualifier of the host's architecture, which
@@ -350,7 +350,7 @@ func aptKeepOff(c *resource.Ctx, s *AptPackageSpec) error {
 	if len(pkgs) == 0 {
 		return nil
 	}
-	others, err := aptDependents(c, s.Name, pkgs)
+	others, err := aptDependents(c, pkgs)
 	if err != nil {
 		return err
 	}
@@ -358,7 +358,7 @@ func aptKeepOff(c *resource.Ctx, s *AptPackageSpec) error {
 	if staying := without(others, absent); len(staying) > 0 {
 		return fmt.Errorf("%s is needed by %s: remove those too, or drop absent", s.Name, strings.Join(staying, ", "))
 	}
-	heldToo, err := aptHeld(c, absent)
+	heldToo, err := aptMarked(c, "showhold", absent)
 	if err != nil {
 		return err
 	}
@@ -379,21 +379,17 @@ func aptTargets(pkgs []string) []string {
 	return targets
 }
 
-// without returns the strings of list that are not in drop.
-func without(list, drop []string) []string {
-	return slices.DeleteFunc(slices.Clone(list), func(s string) bool { return slices.Contains(drop, s) })
-}
-
-// aptDependents returns the packages other than name that removing pkgs,
-// architectures of it, would take along. apt's simulation takes no lock and
-// lists every package the removal would take, dependents first. Without
-// --ignore-hold it fails when one of those is on hold.
-func aptDependents(c *resource.Ctx, name string, pkgs []string) ([]string, error) {
+// aptDependents returns the packages, as apt-get -s prints them, that
+// removing pkgs would take along, other than any architecture of these.
+// apt's simulation takes no lock and lists every package the removal would
+// take, dependents first. Without --ignore-hold it fails when one of those
+// is on hold.
+func aptDependents(c *resource.Ctx, pkgs []string) ([]string, error) {
 	sim, err := aptGet(c, append([]string{"-s", "--ignore-hold", "remove"}, pkgs...)...)
 	if err != nil {
 		return nil, err
 	}
-	return removedOthers(sim, name), nil
+	return removedOthers(sim, pkgs), nil
 }
 
 // aptRemove removes pkgs, lifting the holds of those in held first:
@@ -437,15 +433,16 @@ func aptKept(c *resource.Ctx) *[]*AptPackageSpec {
 }
 
 // removedOthers returns the packages apt-get -s remove's "Remv <package>
-// [<version>]" lines name, other than name itself in any architecture.
-func removedOthers(out, name string) []string {
+// [<version>]" lines name, other than those of pkgs in any architecture.
+func removedOthers(out string, pkgs []string) []string {
 	var others []string
 	for line := range strings.Lines(out) {
 		f := strings.Fields(line)
 		if len(f) < 2 || f[0] != "Remv" {
 			continue
 		}
-		if debBase(f[1]) != debBase(name) && !slices.Contains(others, f[1]) {
+		own := slices.ContainsFunc(pkgs, func(p string) bool { return debBase(p) == debBase(f[1]) })
+		if !own && !slices.Contains(others, f[1]) {
 			others = append(others, f[1])
 		}
 	}
@@ -459,24 +456,17 @@ func debBase(name string) string {
 }
 
 func (aptImpl) Delete(c *resource.Ctx, s *AptPackageSpec, _ struct{}) error {
-	if s.Absent {
-		return nil
-	}
-	lines, err := dpkgQuery(c, s.Name)
-	if err != nil || !anyPresent(lines) {
+	p, err := aptLeaving(c, s)
+	if err != nil || p.Target == "" {
 		return err
 	}
-	p, err := aptResolve(c, s.Name, lines)
-	if err != nil || !p.present() {
-		return err
-	}
-	others, err := aptDependents(c, s.Name, []string{p.Target})
+	others, err := aptDependents(c, []string{p.Target})
 	if err != nil {
 		return err
 	}
 	why, by := "needs it", aptDeclared(c, others)
 	if len(by) == 0 {
-		if by, err = aptHeld(c, others); err != nil {
+		if by, err = aptMarked(c, "showhold", others); err != nil {
 			return err
 		}
 		if len(by) > 0 {
@@ -494,6 +484,18 @@ func (aptImpl) Delete(c *resource.Ctx, s *AptPackageSpec, _ struct{}) error {
 		}
 		return nil
 	}
+	// The plan checked this, but for a removal that waits for the apply's
+	// installs; and the apply can have installed more since.
+	if more := without(others, *resource.RunValue[[]string](c, aptPlanned)); len(more) > 0 {
+		byHand, err := aptByHand(c, more)
+		if err != nil {
+			return err
+		}
+		if len(byHand) > 0 {
+			return errors.New(takesByHand("apt_package", byHand))
+		}
+		c.Logf("removing %s takes along %s", s.Name, strings.Join(more, ", "))
+	}
 	var held []string
 	if p.held() {
 		held = []string{p.Target}
@@ -501,18 +503,96 @@ func (aptImpl) Delete(c *resource.Ctx, s *AptPackageSpec, _ struct{}) error {
 	return aptRemove(c, []string{p.Target}, held)
 }
 
-// aptHeld returns the packages of pkgs, as apt-get -s prints them, that are
-// on hold: apt-get -y remove refuses to take them along.
-func aptHeld(c *resource.Ctx, pkgs []string) ([]string, error) {
-	if len(pkgs) == 0 {
-		return nil, nil // apt-mark would list every hold
+// aptLeaving returns the package that deleting the resource removes, zero
+// when there is none on the host.
+func aptLeaving(c *resource.Ctx, s *AptPackageSpec) (aptPkg, error) {
+	if s.Absent {
+		return aptPkg{}, nil
 	}
-	out, err := c.Exec("apt-mark", append([]string{"-o", aptPatternOnly, "showhold"}, pkgs...)...)
+	lines, err := dpkgQuery(c, s.Name)
+	if err != nil || !anyPresent(lines) {
+		return aptPkg{}, err
+	}
+	p, err := aptResolve(c, s.Name, lines)
+	if err != nil || !p.present() {
+		return aptPkg{}, err
+	}
+	return p, nil
+}
+
+// aptPlanned is the key of the run's value that holds the packages, as
+// apt-get -s prints them, whose removal the plan checked together.
+const aptPlanned = "apt_package planned removals"
+
+// CheckRemovals simulates the removals of the plan together: apt takes along
+// whatever depends on a package. A package that Delete would keep takes
+// nothing along.
+func (aptImpl) CheckRemovals(c *resource.Ctx, specs []*AptPackageSpec) ([]resource.RemovalCheck, error) {
+	names, ids := make([]string, len(specs)), make([]string, len(specs))
+	for i, s := range specs {
+		ids[i] = aptImpl{}.ID(s)
+		p, err := aptLeaving(c, s)
+		if err != nil {
+			return nil, err
+		}
+		names[i] = strings.TrimSuffix(p.Target, ":"+runtime.GOARCH)
+	}
+	*resource.RunValue[[]string](c, aptPlanned) = without(names, []string{""})
+	var wanted []string
+	for _, spec := range c.Declared {
+		if s, ok := spec.(*AptPackageSpec); ok && !s.Absent {
+			wanted = append(wanted, s.Name)
+		}
+	}
+	later, err := removedAfterInstalls(c, "apt_package", ids, wanted, func(name string) (bool, error) {
+		lines, err := dpkgQuery(c, name)
+		return anyInstalled(lines), err
+	})
 	if err != nil {
 		return nil, err
 	}
-	held := strings.Fields(out)
-	return slices.DeleteFunc(slices.Clone(pkgs), func(p string) bool { return !slices.Contains(held, p) }), nil
+	return checkPackageRemovals("apt_package", names, later, aptRemovals{c})
+}
+
+type aptRemovals struct{ c *resource.Ctx }
+
+func (r aptRemovals) takes(going, _ []string) ([]string, error) {
+	return aptDependents(r.c, aptTargets(going))
+}
+
+func (r aptRemovals) judge(others []string) (keep, byHand []string, err error) {
+	if keep = aptDeclared(r.c, others); len(keep) > 0 {
+		return keep, nil, nil
+	}
+	keep, err = aptMarked(r.c, "showhold", without(others, aptAbsent(r.c, others)))
+	if err != nil || len(keep) > 0 {
+		return keep, nil, err
+	}
+	byHand, err = aptByHand(r.c, others)
+	return nil, byHand, err
+}
+
+func (r aptRemovals) absent(others []string) []string { return aptAbsent(r.c, others) }
+
+// aptByHand returns the packages of pkgs, as apt-get -s prints them, that
+// apt has as installed by hand, but those the config keeps absent.
+func aptByHand(c *resource.Ctx, pkgs []string) ([]string, error) {
+	return aptMarked(c, "showmanual", without(pkgs, aptAbsent(c, pkgs)))
+}
+
+// aptMarked returns the packages of pkgs, as apt-get -s prints them, that
+// apt-mark's show lists: showhold those on hold, which apt-get -y remove
+// refuses to take along, showmanual those installed by hand.
+func aptMarked(c *resource.Ctx, show string, pkgs []string) ([]string, error) {
+	if len(pkgs) == 0 {
+		return nil, nil // apt-mark would list every package
+	}
+	out, err := c.Exec("apt-mark", append([]string{"-o", aptPatternOnly, show}, pkgs...)...)
+	if err != nil {
+		return nil, err
+	}
+	marked := strings.Fields(out)
+	return slices.DeleteFunc(slices.Clone(pkgs), func(p string) bool { return !slices.Contains(marked, p) }), nil
 }
 
 // aptDeclared returns the packages of pkgs, as apt-get -s prints them, that

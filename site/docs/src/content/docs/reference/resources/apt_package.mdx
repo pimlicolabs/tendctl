@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 An apt package on the Debian family, installed from a repository or a local .deb file, held or not, or with absent kept off the host.
 
-Removing it uninstalls the package, held or not, with the packages that depend on it, and leaves configuration files and the dependencies it brought. The package stays when one that depends on it is an `apt_package` in the config or forgotten in the same apply, or is on hold; with absent, it stays uninstalled.
+Removing it uninstalls the package, held or not, and leaves configuration files and the dependencies it brought. The packages that depend on it go too, and the plan lists them; when one of them was installed by hand, the plan fails until the config forgets this package or keeps that one absent. The package stays when one that depends on it is an `apt_package` in the config or forgotten in the same apply, or is on hold; with absent, it stays uninstalled.
 
 ## Example
 

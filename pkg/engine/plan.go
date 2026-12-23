@@ -62,6 +62,9 @@ type Change struct {
 	// it: Delete, Forget or Undecided.
 	OldID     string `json:"old_id,omitempty"`
 	OldAction Action `json:"old_action,omitempty"`
+	// Takes lists what deleting the resource, or the one a replace deletes,
+	// takes along, such as packages installed only for it.
+	Takes []string `json:"takes,omitempty"`
 	// MovedFrom is the resource's previous address, when it was renamed in
 	// the config.
 	MovedFrom string      `json:"moved_from,omitempty"`
@@ -86,8 +89,8 @@ type Drift struct {
 	Diff []FieldDiff `json:"diff,omitempty"`
 }
 
-// Problem is a decision the plan needs from the config before it can be
-// applied.
+// Problem is what the config must settle before the plan can be applied: a
+// decision it needs, or a removal that cannot go ahead.
 type Problem struct {
 	Address string `json:"address"`
 	Message string `json:"message"`
@@ -161,8 +164,10 @@ type item struct {
 	// imp is the import that covers the resource, or nil; claim is set when
 	// it takes over what a resource.Matcher type matched: the spec that
 	// matched it, the item's own or its record's.
-	imp   *resource.Import
-	claim any
+	// unmarked is set when that type matched anything, with an import or not.
+	imp      *resource.Import
+	claim    any
+	unmarked bool
 	// ownership is what the record gets. For one created after deleteFirst
 	// was deleted, apply decides: what is left there then is adopted.
 	ownership state.Ownership
@@ -688,7 +693,68 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	p.Changes = append(p.Changes, lateChanges...)
 
-	return &planned{plan: p, items: items, first: first, late: late, actions: actions, deleted: map[*state.Record]bool{}}, nil
+	pl := &planned{plan: p, items: items, first: first, late: late, actions: actions, deleted: map[*state.Record]bool{}}
+	if err := e.checkRemovals(c, pl); err != nil {
+		return nil, err
+	}
+	return pl, nil
+}
+
+// checkRemovals has each type check the deletes pl plans of it
+// (resource.RemovalChecker), all together and in the order they run: a
+// refusal becomes a problem, and what a delete takes along goes on the
+// change that announces it. The record of an item whose match is a problem,
+// or taken over by an import first, is not checked: the host is not yet as
+// its removal finds it.
+func (e *Engine) checkRemovals(c *resource.Ctx, pl *planned) error {
+	matched := map[*state.Record]bool{}
+	for _, it := range pl.items {
+		matched[it.rec] = it.unmarked
+	}
+	recs := slices.Clone(pl.first)
+	for _, it := range pl.items {
+		if it.deleteFirst != nil {
+			recs = append(recs, it.deleteFirst)
+		}
+	}
+	recs = append(recs, pl.late...)
+	c.RemovedLast = map[string]bool{}
+	for _, rec := range pl.late {
+		c.RemovedLast[rec.Type+" "+rec.ID] = true
+	}
+	byType := map[string][]*state.Record{}
+	for _, rec := range recs {
+		if pl.actions[recKey(rec)] == Delete && !matched[rec] {
+			byType[rec.Type] = append(byType[rec.Type], rec)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(byType)) {
+		t, ok := e.Registry[name]
+		if !ok {
+			continue
+		}
+		checks, err := t.CheckRemovals(c, byType[name])
+		if err != nil {
+			return err
+		}
+		for i, check := range checks {
+			rec := byType[name][i]
+			if msg := check.Problem; msg != "" {
+				if check.OrForget {
+					inConfig := slices.ContainsFunc(pl.items, func(it *item) bool { return it.res.Address() == rec.Address })
+					msg += fmt.Sprintf("\nTo leave %s on the host instead, set\n%s", rec.ID, onRemoveBlock(rec, inConfig, `"forget"`))
+				}
+				pl.plan.Problems = append(pl.plan.Problems, Problem{Address: rec.Address, Message: msg})
+			}
+			for j := range pl.plan.Changes {
+				ch := &pl.plan.Changes[j]
+				if ch.Address == rec.Address && (ch.Action == Delete && ch.ID == rec.ID || ch.Action == Replace && ch.OldID == rec.ID) {
+					ch.Takes = check.Takes
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // setImports gives each item the import that covers it: the config's, or one
@@ -743,6 +809,7 @@ func match(c *resource.Ctx, it *item, p *Plan) error {
 		if live == nil {
 			continue
 		}
+		it.unmarked = true
 		if it.imp != nil {
 			it.live, it.exists, it.claim = live, true, try.spec
 			return nil
@@ -782,18 +849,26 @@ func lostSpec(c *resource.Ctx, it *item) any {
 // the config replaces (inConfig) or no longer has.
 func undecided(rec *state.Record, inConfig bool) string {
 	was := fmt.Sprintf("%s was on the host before tend managed it, so tend does not delete it unasked. ", rec.ID)
+	block := onRemoveBlock(rec, inConfig, `"delete"   # or "forget", which leaves it on the host`)
 	if inConfig {
-		return was + `The config now manages another one instead: say what happens to the old one with
-  lifecycle {
-    on_remove = "delete"   # or "forget", which leaves it on the host
-  }
-in the resource.`
+		return was + "The config now manages another one instead: say what happens to the old one with\n" + block
 	}
-	return was + fmt.Sprintf(`Say what happens to it with
-  removed {
+	return was + "Say what happens to it with\n" + block
+}
+
+// onRemoveBlock is the config that sets on_remove for rec, whose address is
+// still in the config (inConfig), as when it is replaced, or no longer.
+func onRemoveBlock(rec *state.Record, inConfig bool, onRemove string) string {
+	if inConfig {
+		return fmt.Sprintf(`  lifecycle {
+    on_remove = %s
+  }
+in the resource.`, onRemove)
+	}
+	return fmt.Sprintf(`  removed {
     from      = %s
-    on_remove = "delete"   # or "forget", which leaves it on the host
-  }`, rec.Address)
+    on_remove = %s
+  }`, rec.Address, onRemove)
 }
 
 // shellQuote quotes an address for a shell when it has a for_each key.

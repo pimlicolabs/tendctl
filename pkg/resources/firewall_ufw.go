@@ -645,7 +645,7 @@ func (u ufwTool) ruleSets(c *resource.Ctx) (ruleSet, *ruleSet, error) {
 	}
 	saved := ruleSet{
 		accept: incomingOf(defaults["default_input_policy"]) == "allow",
-		lets: func(n int, ipv6 bool, without *portRule) (bool, error) {
+		lets: func(n int, ipv6 bool, without []portRule) (bool, error) {
 			if ipv6 {
 				return ufwLets(v6, n, true, without), nil
 			}
@@ -660,11 +660,11 @@ func (u ufwTool) ruleSets(c *resource.Ctx) (ruleSet, *ruleSet, error) {
 }
 
 // ufwLets is ruleSet.lets over one family's tuples, which ufw applies in
-// order, as deletePort of without, if any, leaves them.
-func ufwLets(tuples []ufwTuple, n int, v6 bool, without *portRule) bool {
+// order, as deletePort of those in without leaves them.
+func ufwLets(tuples []ufwTuple, n int, v6 bool, without []portRule) bool {
 	for _, t := range tuples {
 		switch {
-		case without != nil && t.inSlot(*without, v6) && t.allows():
+		case t.allows() && slices.ContainsFunc(without, func(r portRule) bool { return t.inSlot(r, v6) }):
 		case t.allowsSSH(n):
 			return true
 		case t.shutsSSH(n, v6):

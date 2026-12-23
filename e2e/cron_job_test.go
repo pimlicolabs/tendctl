@@ -535,6 +535,48 @@ cron_job "backup" {
 	})
 }
 
+// TestCronJobRemovedWithoutItsMarker: a job that lost its marker by hand is
+// not dropped as if it were gone: the plan fails, also when its schedule was
+// changed too, until the line is back or the job is forgotten.
+func TestCronJobRemovedWithoutItsMarker(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		g := h.graph(`
+cron_job "backup" {
+  name     = "backup"
+  user     = "tend-cron"
+  schedule = "0 0 31 2 *"
+  command  = "true --all"
+}`)
+		h.apply(g)
+		for _, job := range []string{"0 0 31 2 * true --all\n", "0 0 30 2 * true --all\n"} {
+			byHand(h, setCrontab("tend-cron", job))
+			p := h.undecided(h.graph(""), "cron_job.backup")
+			if want := `without the line "# tend: backup" right above it`; !strings.Contains(p.Problems[0].Message, want) {
+				t.Fatalf("problem %q, want %q", p.Problems[0].Message, want)
+			}
+			if got := crontabOf(h, "tend-cron"); got != job {
+				t.Fatalf("crontab: %q", got)
+			}
+		}
+		h.apply(h.graph(removed("cron_job.backup", "forget")))
+		if got := crontabOf(h, "tend-cron"); got != "0 0 30 2 * true --all\n" {
+			t.Fatalf("forgotten: crontab %q", got)
+		}
+
+		byHand(h, "crontab -r -u tend-cron")
+		h.apply(g)
+		editCrontab(h, "tend-cron", "/^# tend: backup$/d")
+		h.undecided(h.graph(""), "cron_job.backup")
+		editCrontab(h, "tend-cron", "1i # tend: backup")
+		if got := summary(h.apply(h.graph(""))); got != "cron_job.backup:delete" {
+			t.Fatalf("got %s", got)
+		}
+		noCrontab(t, h, "tend-cron")
+	})
+}
+
 // TestCronJobFoundByItsMarker: an entry whose marker is in place already, as
 // when the state was lost, is tend's own; renamed, it is the same single job
 // under the new marker; removed, it goes.

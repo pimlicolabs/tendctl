@@ -25,16 +25,16 @@ type ruleSet struct {
 	// accept: connections no rule names are let in.
 	accept bool
 	// lets reports whether a rule lets new TCP connections from somewhere
-	// reach port n, over IPv4 or IPv6, once the rest is denied; the rule
-	// without, if not nil, does not count.
-	lets func(n int, v6 bool, without *portRule) (bool, error)
+	// reach port n, over IPv4 or IPv6, once the rest is denied; the rules in
+	// without do not count.
+	lets func(n int, v6 bool, without []portRule) (bool, error)
 }
 
 // reach is whether new ssh connections get in, by address family.
 type reach struct{ v4, v6 bool }
 
 // reach reports how port n is reached while the set is in force.
-func (s ruleSet) reach(n int, without *portRule) (r reach, err error) {
+func (s ruleSet) reach(n int, without []portRule) (r reach, err error) {
 	if s.accept {
 		return reach{true, true}, nil
 	}
@@ -103,48 +103,79 @@ func reloadGuard(c *resource.Ctx, tool firewallTool) error {
 }
 
 // deleteGuard fails when a firewall_port's removal would refuse new ssh
-// connections: the firewall is on, now or at boot, and its rule is the last
-// one, saved or in force, that lets them reach a port sshd listens on.
+// connections. The plan checked that too (CheckRemovals); the host can have
+// changed since.
 func deleteGuard(c *resource.Ctx, tool firewallTool, r portRule, id string) error {
-	if r.Proto != "tcp" {
-		return nil
-	}
-	ports, err := sshPorts(c)
+	sets, ports, err := sshRules(c, tool, r)
 	if err != nil {
 		return err
 	}
-	ports = slices.DeleteFunc(ports, func(n int) bool { return !portCovers(r.Port, n) })
+	n, err := lastForSSH(sets, ports, nil, r)
+	if err != nil || n == 0 {
+		return err
+	}
+	return errors.New(lastRuleRefusal(tool, id, n) + ". " + keepLastRule(tool))
+}
+
+// lastRuleRefusal says that the firewall_port id is the last rule for ssh.
+func lastRuleRefusal(tool firewallTool, id string, n int) string {
+	return fmt.Sprintf("deleting %s would make %s refuse new ssh connections: no other rule allows port %d, where sshd listens", id, tool.name(), n)
+}
+
+// keepLastRule says how a config can leave the last rule for ssh.
+func keepLastRule(tool firewallTool) string {
+	return fmt.Sprintf("Turn %s off first, or keep the rule with on_remove = \"forget\"", tool.name())
+}
+
+// sshRules reads what the removal of rules must not take from ssh: the sets
+// of rules to look at, the saved ones and those in force, and the ports sshd
+// listens on that rules cover. There are none while the firewall is off, now
+// and at boot.
+func sshRules(c *resource.Ctx, tool firewallTool, rules ...portRule) ([]ruleSet, []int, error) {
+	ports, err := sshPorts(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	ports = slices.DeleteFunc(ports, func(n int) bool {
+		return !slices.ContainsFunc(rules, func(r portRule) bool { return r.Proto == "tcp" && portCovers(r.Port, n) })
+	})
 	if len(ports) == 0 {
-		return nil
+		return nil, nil, nil
 	}
 	st, err := tool.state(c)
 	if err != nil || !st.Running && !st.Enabled {
-		return err
+		return nil, nil, err
 	}
 	saved, live, err := tool.ruleSets(c)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	sets := []ruleSet{saved}
 	if live != nil {
 		sets = append(sets, *live)
 	}
+	return sets, ports, nil
+}
+
+// lastForSSH returns the port of ports that new ssh connections no longer
+// reach, in one of sets, once r is deleted after those in gone, or 0.
+func lastForSSH(sets []ruleSet, ports []int, gone []portRule, r portRule) (int, error) {
 	for _, set := range sets {
 		for _, n := range ports {
-			now, err := set.reach(n, nil)
+			now, err := set.reach(n, gone)
 			if err != nil {
-				return err
+				return 0, err
 			}
-			after, err := set.reach(n, &r)
+			after, err := set.reach(n, append(slices.Clone(gone), r))
 			if err != nil {
-				return err
+				return 0, err
 			}
 			if now.shutBy(after) {
-				return fmt.Errorf("deleting %s would make %s refuse new ssh connections: no other rule allows port %d, where sshd listens. Turn %s off first, or keep the rule with on_remove = \"forget\"", id, tool.name(), n, tool.name())
+				return n, nil
 			}
 		}
 	}
-	return nil
+	return 0, nil
 }
 
 // sshPorts lists the TCP ports ssh is served on, other than on loopback

@@ -21,7 +21,8 @@ import (
 var ErrPlanChanged = errors.New("the host changed since the plan was made; run plan again")
 
 // ErrUndecided means the plan has problems only the config can settle, such
-// as what happens to an adopted resource it no longer has.
+// as what happens to an adopted resource it no longer has, or a removal that
+// cannot go ahead.
 var ErrUndecided = errors.New("the plan needs decisions")
 
 // Event reports apply progress.

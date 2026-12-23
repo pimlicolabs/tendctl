@@ -223,23 +223,124 @@ authorized_key "root" {
 }`))
 		before := h.sh("cat " + keys)
 		gone := h.graph(removed("authorized_key.root", "delete"))
-		if err := akApplyErr(h, gone); err == nil || !strings.Contains(err.Error(), "deleting the last key that logs in from "+keys+" could lock root out of the host") {
-			t.Fatalf("err = %v", err)
+		refused := func() {
+			t.Helper()
+			p := h.undecided(gone, "authorized_key.root")
+			if !strings.Contains(p.Problems[0].Message, "deleting the last key that logs in from "+keys+" could lock root out of the host") {
+				t.Fatalf("problem: %s", p.Problems[0].Message)
+			}
 		}
+		refused()
 		if got := h.sh("cat " + keys); got != before {
 			t.Fatalf("authorized_keys: %q, want %q", got, before)
 		}
 		// With another key there, it goes, but not for one that only runs a
 		// command.
 		h.sh("echo 'command=\"/bin/true\" " + akECDSA + "' >> " + keys)
-		if err := akApplyErr(h, gone); err == nil || !strings.Contains(err.Error(), "could lock root out") {
-			t.Fatalf("err = %v", err)
-		}
+		refused()
 		h.sh("sed -i '$d' " + keys + " && echo '" + akRSA + " other' >> " + keys)
 		h.apply(gone)
 		if got := h.sh("cat " + keys); got != strings.Replace(before, akEd25519+" root\n", "", 1)+akRSA+" other\n" {
 			t.Fatalf("authorized_keys: %q", got)
 		}
+	})
+}
+
+// Swapping the last key that logs root in fails the plan, whichever way the
+// config does it, and takes two applies; a block whose key changes adds the
+// new one first, and needs one.
+func TestAuthorizedKeySwapOfTheLastKey(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const keys = "/root/.ssh/authorized_keys"
+		h.fixture("mkdir -p -m 0700 /root/.ssh && if [ -e "+keys+" ]; then mv "+keys+" "+keys+".tend-saved; fi",
+			"rm -f "+keys+"; if [ -e "+keys+".tend-saved ]; then mv "+keys+".tend-saved "+keys+"; fi")
+		// other is applied with the keys: a refused plan leaves it out too.
+		const other = `
+file "other" {
+  path    = "/root/tend-ak-other"
+  content = "x"
+}
+`
+		block := func(name, key, more string) string {
+			return "authorized_key \"" + name + "\" {\n  user = \"root\"\n  key  = \"" + key + "\"\n" + more + "}\n"
+		}
+		each := func(ks ...string) string {
+			return `
+authorized_key "root" {
+  for_each = toset(["` + strings.Join(ks, `", "`) + `"])
+  user     = "root"
+  key      = each.value
+}
+`
+		}
+		at := func(key string) string { return `authorized_key.root["` + key + `"]` }
+		refused := func(src, addr string) {
+			t.Helper()
+			before := h.sh("cat " + keys)
+			p := h.undecided(h.graph(src+other), addr)
+			for _, want := range []string{"could lock root out of the host", "take two applies"} {
+				if !strings.Contains(p.Problems[0].Message, want) {
+					t.Fatalf("problem without %q: %s", want, p.Problems[0].Message)
+				}
+			}
+			if got := h.sh("cat " + keys); got != before || h.exists("/root/tend-ak-other") {
+				t.Fatalf("the refused plan was applied: %q, was %q", got, before)
+			}
+		}
+		holds := func(want string) {
+			t.Helper()
+			if got := h.sh("cat " + keys); got != want {
+				t.Fatalf("authorized_keys: %q, want %q", got, want)
+			}
+		}
+
+		// Through for_each, then through another block.
+		h.apply(h.graph(each(akEd25519)))
+		refused(each(akECDSA), at(akEd25519))
+		h.apply(h.graph(each(akEd25519, akECDSA)))
+		h.apply(h.graph(each(akECDSA)))
+		holds(akECDSA + "\n")
+		refused(block("one", akEd25519, ""), at(akECDSA))
+
+		// Several at once: only the one that would be the last is refused, and
+		// a key the file holds without tend lets them all go.
+		h.apply(h.graph(each(akECDSA, akEd25519)))
+		p := h.plan(h.graph(each(akRSA)))
+		if len(p.Problems) != 1 || p.Count("delete") != 2 {
+			t.Fatalf("got %s, problems %+v", summary(p), p.Problems)
+		}
+		h.sh("echo '" + akRSA + " by hand' >> " + keys)
+		h.apply(h.graph(""))
+		holds(akRSA + " by hand\n")
+
+		// absent leaves the config with no line changed.
+		h.apply(h.graph(block("gone", akECDSA, "  absent = true\n")))
+		h.apply(h.graph(""))
+		holds(akRSA + " by hand\n")
+
+		// One block: the new key is there when the old one goes.
+		h.sh("rm " + keys)
+		h.apply(h.graph(block("one", akEd25519, "")))
+		if got := summary(h.apply(h.graph(block("one", akECDSA, "")))); got != "authorized_key.one:replace" {
+			t.Fatalf("got %s", got)
+		}
+		holds(akECDSA + "\n")
+		// But not when the new one only runs a command.
+		h.undecided(h.graph(block("one", akEd25519, "  options = [\"command=\\\"/bin/true\\\"\"]\n")), "authorized_key.one")
+		holds(akECDSA + "\n")
+
+		// Forgotten, the old key stays beside the new one. A file resource
+		// that then has the whole file ends it.
+		h.apply(h.graph(block("new", akEd25519, "") + removed("authorized_key.one", "forget")))
+		holds(akECDSA + "\n" + akEd25519 + "\n")
+		// What the file resource holds counts as it is on the host.
+		file := func(content string) string {
+			return "file \"keys\" {\n  path = \"" + keys + "\"\n  content = \"" + content + "\\n\"\n  mode = \"0600\"\n  lifecycle {\n    on_remove = \"delete\"\n  }\n}\n"
+		}
+		h.sh("echo '" + akEd25519 + "' > " + keys)
+		refused(file(akRSA), "authorized_key.new")
+		h.apply(h.graph(file(akRSA) + removed("authorized_key.new", "forget")))
+		holds(akRSA + "\n")
 	})
 }
 
@@ -254,9 +355,15 @@ func TestAuthorizedKeyOfTheLoginUserStays(t *testing.T) {
 			t.Skipf("%s holds more than one line", keys)
 		}
 		h.apply(h.graph(fmt.Sprintf("authorized_key \"login\" {\n  user = %q\n  key  = %q\n}", login, key)))
-		err := akApplyErr(h, h.graph(removed("authorized_key.login", "delete")))
-		if err == nil || !strings.Contains(err.Error(), "could lock "+login+" out of the host") {
-			t.Fatalf("err = %v", err)
+		// Without a word, and swapped for a new one.
+		for _, src := range []string{
+			removed("authorized_key.login", "delete"),
+			fmt.Sprintf("authorized_key \"new\" {\n  user = %q\n  key  = %q\n}\n", login, akEd25519) + removed("authorized_key.login", "delete"),
+		} {
+			p := h.undecided(h.graph(src), "authorized_key.login")
+			if !strings.Contains(p.Problems[0].Message, "could lock "+login+" out of the host") {
+				t.Fatalf("problem: %s", p.Problems[0].Message)
+			}
 		}
 		if got := h.sh("cat " + keys); got != before {
 			t.Fatalf("authorized_keys: %q, want %q", got, before)

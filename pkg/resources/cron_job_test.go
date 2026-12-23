@@ -2,6 +2,7 @@ package resources
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -381,7 +382,7 @@ func TestRemoveJob(t *testing.T) {
 	}{
 		{"gone", []string{"@hourly x"}, []string{"@hourly x"}},
 		{"changed by hand", []string{"# tend: backup", "@weekly backup"}, nil},
-		{"marker deleted by hand: anyone's", []string{"@daily backup", "@hourly x"}, []string{"@daily backup", "@hourly x"}},
+		{"deleted by hand, its command under another marker", []string{"# tend: other", "@daily backup"}, []string{"# tend: other", "@daily backup"}},
 		{"job deleted by hand", []string{"# tend: backup", "", "@hourly x"}, []string{"", "@hourly x"}},
 		{"a note under the marker", []string{"# tend: backup", "# note", "@daily backup", "@hourly x"}, []string{"# note", "@hourly x"}},
 		{"the marker moved under the job", []string{"@daily backup", "@hourly x", "# tend: backup"}, []string{"@hourly x"}},
@@ -393,5 +394,16 @@ func TestRemoveJob(t *testing.T) {
 	}
 	if _, err := removeJob([]string{"# tend: backup", "# tend: backup"}, s); err == nil {
 		t.Error("duplicate markers: no error")
+	}
+	// Without its marker it is anyone's, also when its schedule was changed.
+	for _, lines := range [][]string{
+		{"@hourly x", "@daily backup"},
+		{"@hourly x", "@weekly backup"},
+		{"# tend: backup", "# note", "@weekly backup"},
+	} {
+		want := fmt.Sprintf("tend-cron's crontab has %q without the line \"# tend: backup\" right above it: ", lines[len(lines)-1])
+		if _, err := removeJob(lines, s); err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("%q: %v, want %s", lines, err, want)
+		}
 	}
 }

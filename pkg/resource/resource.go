@@ -54,6 +54,11 @@ type Ctx struct {
 	// Forgotten holds the keys of Declared that a forgotten record alone
 	// has: what it describes stays on the host, and no apply changes it.
 	Forgotten map[string]bool
+	// RemovedLast holds "<type> <id>" of every record the plan deletes only
+	// once the resources in the config are applied, such as the old one of a
+	// replaced resource: its removal finds them on the host, as
+	// RemovalChecker's CheckRemovals must know. It is set for that call.
+	RemovedLast map[string]bool
 	// Replacement is the decoded spec of the resource that is created right
 	// after the record being deleted, or nil: a file_line whose replacement
 	// finds its line leaves it where it is.
@@ -292,6 +297,28 @@ type PathKeeper[S any] interface {
 	ManagedPaths(c *Ctx, s *S) ([]string, error)
 }
 
+// RemovalChecker is implemented by types whose removal can be refused, or
+// takes other things along, in ways the plan can see.
+type RemovalChecker[S any] interface {
+	// CheckRemovals checks the removal of every resource of the type that the
+	// plan deletes, together: specs are theirs as of the last apply. It
+	// returns one RemovalCheck per spec, in their order, and changes nothing.
+	CheckRemovals(c *Ctx, specs []*S) ([]RemovalCheck, error)
+}
+
+// RemovalCheck is what a planned removal comes to beyond the resource itself.
+type RemovalCheck struct {
+	// Problem says why the removal cannot go ahead and what to change in the
+	// config, or is empty. The plan then fails, and nothing is applied.
+	Problem string
+	// OrForget is set when forgetting the resource settles Problem as well:
+	// the plan then says how.
+	OrForget bool
+	// Takes names what the removal takes along, such as packages installed
+	// only for this one. The plan lists it under the removal.
+	Takes []string
+}
+
 // SecretKeeper is implemented by types whose spec can hide part of a file's
 // content from plans, such as file_block's sensitive.
 //
@@ -392,6 +419,8 @@ type Type struct {
 	deleteBeforeReplace bool
 	deleteLast          bool
 	refills             bool
+	// checkRemovals is set for RemovalChecker types.
+	checkRemovals func(c *Ctx, recs []*state.Record) ([]RemovalCheck, error)
 	// conceal is set for Concealer types, concealID for IDConcealer types.
 	conceal   func(c *Ctx, from, to any, o map[string]any) (map[string]any, error)
 	concealID func(c *Ctx, spec any) string
@@ -537,6 +566,26 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	_, t.deleteLast = impl.(DeleteLast)
 	_, t.refills = impl.(Refiller)
+	if rc, ok := impl.(RemovalChecker[S]); ok {
+		t.checkRemovals = func(c *Ctx, recs []*state.Record) ([]RemovalCheck, error) {
+			specs := make([]*S, len(recs))
+			for i, rec := range recs {
+				spec, err := t.decode(rec.Spec)
+				if err != nil {
+					return nil, fmt.Errorf("%s: %w", rec.Address, err)
+				}
+				specs[i] = spec.(*S)
+			}
+			checks, err := rc.CheckRemovals(c, specs)
+			if err == nil && len(checks) != len(recs) {
+				err = fmt.Errorf("got %d checks for %d removals", len(checks), len(recs))
+			}
+			if err != nil {
+				return nil, fmt.Errorf("check the removals of %s: %w", name, err)
+			}
+			return checks, nil
+		}
+	}
 	if cc, ok := impl.(Concealer[S, O]); ok {
 		t.conceal = func(c *Ctx, from, to any, m map[string]any) (map[string]any, error) {
 			raw, err := json.Marshal(m)
@@ -620,6 +669,15 @@ func (t *Type) Update(c *Ctx, spec any, data json.RawMessage, settled map[string
 
 // Delete deletes a resource from its state record.
 func (t *Type) Delete(c *Ctx, rec *state.Record) error { return t.delete(c, rec) }
+
+// CheckRemovals checks the planned deletes of recs, all of the type, for a
+// RemovalChecker type: one RemovalCheck per record. Other types return nil.
+func (t *Type) CheckRemovals(c *Ctx, recs []*state.Record) ([]RemovalCheck, error) {
+	if t.checkRemovals == nil {
+		return nil, nil
+	}
+	return t.checkRemovals(c, recs)
+}
 
 // Triggerable reports whether the type reacts to triggers.
 func (t *Type) Triggerable() bool { return t.triggered }

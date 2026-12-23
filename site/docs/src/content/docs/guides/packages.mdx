@@ -65,6 +65,46 @@ Without `version`, any installed version is fine and upgrades are not drift. Set
 it to keep exactly that version. Quote versions: `3.10` without quotes is the
 number 3.1, so tend refuses it.
 
+## Removing packages
+
+Removing an `apt_package` or a `dnf_package` from the config uninstalls it, and
+the packages that depend on it go too. The plan lists those that apt or dnf
+installed as dependencies:
+
+```text
+Changes:
+  - dnf_package.cron (cronie), owned: deleted
+      takes along: cronie-anacron, crontabs
+```
+
+When one of them was installed by hand, the plan fails and names it, until the
+config decides. To keep both packages, forget the one that left the config:
+
+```hcl
+removed {
+  from      = apt_package.nginx
+  on_remove = "forget"
+}
+```
+
+To remove both, keep the other one off the host:
+
+```hcl
+apt_package "nginx_geoip2" {
+  name   = "libnginx-mod-http-geoip2"
+  absent = true
+}
+```
+
+A package that another resource in the config needs stays installed. So does one
+that a package on hold needs (`apt-mark hold`).
+
+When a resource's `name` changes, the new package is installed before the old one
+goes, so what both serve stays: one mail server can replace another. Whether the
+new one serves everything only shows then. If a package installed by hand still
+needs the old one, the apply fails, leaves it installed, and the next plan says
+how to decide.
+
 ## Python, Node.js, Ruby, Rust and Go
 
 The language package types install programs for every user, or for one user when

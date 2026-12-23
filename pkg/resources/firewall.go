@@ -247,7 +247,7 @@ type firewallPortImpl struct{}
 
 // FirewallPort allows an incoming port through the host firewall.
 var FirewallPort = resource.Define[FirewallPortSpec, portObserved, struct{}]("firewall_port",
-	"An incoming TCP or UDP port, or range, the host firewall allows, saved so it survives a reboot and live while the firewall runs: a ufw rule on the Debian family, a rich rule in firewalld's default zone on the RHEL family, whether or not a firewall resource turns it on. Without a source it covers IPv4 and IPv6; with one, that address's family. Other rules are left alone, except a ufw deny, reject or limit rule for the same port and source, which ufw replaces with this one. Removing it deletes the rule, saved and live; that fails for the last rule letting new ssh connections in while the firewall is on and denies the rest: turn the firewall off first, or keep the rule with on_remove = \"forget\".",
+	"An incoming TCP or UDP port, or range, the host firewall allows, saved so it survives a reboot and live while the firewall runs: a ufw rule on the Debian family, a rich rule in firewalld's default zone on the RHEL family, whether or not a firewall resource turns it on. Without a source it covers IPv4 and IPv6; with one, that address's family. Other rules are left alone, except a ufw deny, reject or limit rule for the same port and source, which ufw replaces with this one. Removing it deletes the rule, saved and live; the plan fails when that is the last rule letting new ssh connections in while the firewall is on and denies the rest, also when the firewall resource leaves the config too, as the firewall then stays on: turn the firewall off first, or keep the rule with on_remove = \"forget\". Rules that leave the config are deleted before new ones are added, so swapping that last rule for another resource's takes two applies.",
 	false, firewallPortImpl{})
 
 // ID is "<port>/<protocol>", and " from <source>" with a source.
@@ -298,6 +298,53 @@ func (firewallPortImpl) Update(c *resource.Ctx, s *FirewallPortSpec, current por
 		return err
 	}
 	return tool.addLive(c, s.rule())
+}
+
+// CheckRemovals goes through the removals in the order they run, on the
+// host's rules as they are: what Delete would refuse is a problem. Those of
+// rules that leave the config run before anything in it is applied, so what
+// it adds does not count. That of a replaced rule runs last, when the new
+// rule is there and sshd may listen on another port: only Delete can tell.
+func (firewallPortImpl) CheckRemovals(c *resource.Ctx, specs []*FirewallPortSpec) ([]resource.RemovalCheck, error) {
+	tool, err := hostFirewall()
+	if err != nil {
+		return nil, err
+	}
+	if ok, err := toolInstalled(tool); !ok || err != nil {
+		// Delete says whether it needs the tool.
+		return make([]resource.RemovalCheck, len(specs)), err
+	}
+	return checkPortRemovals(c, tool, specs)
+}
+
+func checkPortRemovals(c *resource.Ctx, tool firewallTool, specs []*FirewallPortSpec) ([]resource.RemovalCheck, error) {
+	rules := make([]portRule, len(specs))
+	for i, s := range specs {
+		rules[i] = s.rule()
+	}
+	sets, ports, err := sshRules(c, tool, rules...)
+	if err != nil {
+		return nil, err
+	}
+	checks := make([]resource.RemovalCheck, len(specs))
+	var gone []portRule
+	for i, r := range rules {
+		id := firewallPortImpl{}.ID(specs[i])
+		if c.RemovedLast["firewall_port "+id] {
+			continue
+		}
+		n, err := lastForSSH(sets, ports, gone, r)
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			gone = append(gone, r)
+			continue
+		}
+		checks[i].Problem = lastRuleRefusal(tool, id, n) + ". " + keepLastRule(tool) +
+			". To let ssh in by another rule, take two applies: one that adds it and keeps this one, then one that removes this one"
+	}
+	return checks, nil
 }
 
 // Delete deletes the rule, unless it is the last one letting ssh in.

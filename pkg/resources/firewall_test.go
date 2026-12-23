@@ -541,12 +541,12 @@ func TestUfwLets(t *testing.T) {
 		allow  = "allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"
 		allow6 = "allow tcp 22 ::/0 any ::/0 in"
 	)
-	ssh := ufwRule(t, "22", "tcp", "")
+	ssh := []portRule{ufwRule(t, "22", "tcp", "")}
 	for _, tc := range []struct {
 		name    string
 		lines   []string
 		n       int
-		without *portRule
+		without []portRule
 		want    bool
 	}{
 		{"none", nil, 22, nil, false},
@@ -578,13 +578,13 @@ func TestUfwLets(t *testing.T) {
 		{"IPv6 denied before", []string{"deny any 22 ::/0 any ::/0 in", allow6}, 22, nil, false},
 
 		// What a removal leaves.
-		{"the only one", []string{allow}, 22, &ssh, false},
-		{"with a comment", []string{allow + " comment=707265"}, 22, &ssh, false},
-		{"logged by hand", []string{"allow_log tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, &ssh, false},
-		{"the IPv6 one", []string{allow6}, 22, &ssh, false},
-		{"another stays", []string{allow, "allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"}, 22, &ssh, true},
-		{"another stays, behind a deny", []string{allow, "deny any 22 0.0.0.0/0 any 0.0.0.0/0 in", "allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"}, 22, &ssh, false},
-		{"a limit made by hand since stays", []string{"limit tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, &ssh, true},
+		{"the only one", []string{allow}, 22, ssh, false},
+		{"with a comment", []string{allow + " comment=707265"}, 22, ssh, false},
+		{"logged by hand", []string{"allow_log tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, ssh, false},
+		{"the IPv6 one", []string{allow6}, 22, ssh, false},
+		{"another stays", []string{allow, "allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"}, 22, ssh, true},
+		{"another stays, behind a deny", []string{allow, "deny any 22 0.0.0.0/0 any 0.0.0.0/0 in", "allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"}, 22, ssh, false},
+		{"a limit made by hand since stays", []string{"limit tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"}, 22, ssh, true},
 	} {
 		tuples := parseUfwTuples("### tuple ### " + strings.Join(tc.lines, "\n### tuple ### "))
 		if len(tuples) != len(tc.lines) {
@@ -629,14 +629,14 @@ func TestFwdLets(t *testing.T) {
 		}
 		return p, nil
 	}
-	ssh := ufwRule(t, "22", "tcp", "")
-	tendRule := richRule(ssh)
+	ssh := []portRule{ufwRule(t, "22", "tcp", "")}
+	tendRule := richRule(ssh[0])
 	rich := func(rules ...string) fwdZoneRules { return fwdZoneRules{Rich: rules} }
 	for _, tc := range []struct {
 		name    string
 		zone    fwdZoneRules
 		n       int
-		without *portRule
+		without []portRule
 		v4, v6  bool
 	}{
 		{"shipped public zone", fwdZoneRules{Services: []string{"ssh", "mdns", "dhcpv6-client"}}, 22, nil, true, true},
@@ -646,8 +646,8 @@ func TestFwdLets(t *testing.T) {
 		{"a port range", fwdZoneRules{Ports: []string{"20-30/tcp"}}, 22, nil, true, true},
 		{"udp port", fwdZoneRules{Ports: []string{"22/udp"}}, 22, nil, false, false},
 		{"tend's rule", rich(tendRule), 22, nil, true, true},
-		{"tend's rule, left out", rich(tendRule), 22, &ssh, false, false},
-		{"left out, the service stays", fwdZoneRules{Services: []string{"ssh"}, Rich: []string{tendRule}}, 22, &ssh, true, true},
+		{"tend's rule, left out", rich(tendRule), 22, ssh, false, false},
+		{"left out, the service stays", fwdZoneRules{Services: []string{"ssh"}, Rich: []string{tendRule}}, 22, ssh, true, true},
 		{"from a network", rich(`rule family="ipv4" source address="10.0.0.0/8" port port="22" protocol="tcp" accept`), 22, nil, true, false},
 		{"IPv6 only", rich(`rule family="ipv6" source address="2001:db8::/32" port port="22" protocol="tcp" accept`), 22, nil, false, true},
 		{"everything from a network", rich(`rule family="ipv4" source address="10.0.0.0/8" accept`), 22, nil, true, false},
@@ -853,9 +853,9 @@ func (fakeFirewall) state(*resource.Ctx) (fwState, error) {
 func (f fakeFirewall) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
 	set := func(rules map[string]string) ruleSet {
 		_, accept := rules["accept"]
-		return ruleSet{accept: accept, lets: func(_ int, v6 bool, without *portRule) (bool, error) {
+		return ruleSet{accept: accept, lets: func(_ int, v6 bool, without []portRule) (bool, error) {
 			for name, families := range rules {
-				if (without == nil || name != "tend") && strings.Contains(families, map[bool]string{false: "4", true: "6"}[v6]) {
+				if (len(without) == 0 || name != "tend") && strings.Contains(families, map[bool]string{false: "4", true: "6"}[v6]) {
 					return true, nil
 				}
 			}
@@ -869,7 +869,9 @@ func (f fakeFirewall) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
 	return set(f.saved), &live, nil
 }
 
-func TestSSHGuards(t *testing.T) {
+// fakeSSHD makes sshd listen on port 22, as far as the guards can see.
+func fakeSSHD(t *testing.T) {
+	t.Helper()
 	proc := t.TempDir()
 	for name, content := range map[string]string{
 		"net/tcp":  "   0: " + procHex(netip.MustParseAddr("0.0.0.0")) + ":0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 1001 1\n",
@@ -891,7 +893,10 @@ func TestSSHGuards(t *testing.T) {
 	oldProc, oldRun := procRoot, systemdRunDir
 	procRoot, systemdRunDir = proc, filepath.Join(proc, "none")
 	t.Cleanup(func() { procRoot, systemdRunDir = oldProc, oldRun })
+}
 
+func TestSSHGuards(t *testing.T) {
+	fakeSSHD(t)
 	type rules = map[string]string
 	both := rules{"tend": "46"}
 	for _, tc := range []struct {
@@ -925,6 +930,81 @@ func TestSSHGuards(t *testing.T) {
 		}
 		if err := deleteGuard(c, tool, ufwRule(t, "443", "tcp", ""), "443/tcp"); err != nil {
 			t.Errorf("%s: delete another port: %v", tc.name, err)
+		}
+	}
+}
+
+// tupleFirewall is a firewall with ufw's rules, on or off.
+type tupleFirewall struct {
+	firewallTool
+	on     bool
+	tuples []string
+}
+
+func (tupleFirewall) name() string { return "ufw" }
+func (f tupleFirewall) state(*resource.Ctx) (fwState, error) {
+	return fwState{Enabled: f.on}, nil
+}
+func (f tupleFirewall) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
+	tuples := parseUfwTuples("### tuple ### " + strings.Join(f.tuples, "\n### tuple ### "))
+	return ruleSet{lets: func(n int, v6 bool, without []portRule) (bool, error) {
+		return !v6 && ufwLets(tuples, n, false, without), nil
+	}}, nil, nil
+}
+
+// The plan refuses the removal that Delete would, of those that run before
+// the config is applied, and no other.
+func TestFirewallPortCheckRemovals(t *testing.T) {
+	fakeSSHD(t)
+	const (
+		ssh  = "allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"
+		lan  = "allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"
+		low  = "allow tcp 20:30 0.0.0.0/0 any 0.0.0.0/0 in"
+		web  = "allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 in"
+		hand = "allow tcp 22 0.0.0.0/0 any 192.0.2.7 in"
+	)
+	for _, tc := range []struct {
+		name   string
+		off    bool
+		tuples []string
+		// removed are the ports removed, "port" or "port source"; one with
+		// a "+" at the end is a replaced one's, removed last.
+		removed []string
+		refused string // the one refused, "" for none
+	}{
+		{name: "the last one", tuples: []string{ssh, web}, removed: []string{"443", "22"}, refused: "22"},
+		{name: "another port", tuples: []string{ssh, web}, removed: []string{"443"}},
+		{name: "one of two", tuples: []string{ssh, lan}, removed: []string{"22"}},
+		{name: "both", tuples: []string{ssh, lan}, removed: []string{"22", "22 10.0.0.0/8"}, refused: "22 10.0.0.0/8"},
+		{name: "both, in the other order", tuples: []string{ssh, lan}, removed: []string{"22 10.0.0.0/8", "22"}, refused: "22"},
+		{name: "all three", tuples: []string{ssh, low, lan}, removed: []string{"22", "20-30", "22 10.0.0.0/8"}, refused: "22 10.0.0.0/8"},
+		{name: "the refused one stays", tuples: []string{ssh, web}, removed: []string{"22", "20-30"}, refused: "22"},
+		{name: "one made by hand is left", tuples: []string{ssh, lan, hand}, removed: []string{"22", "22 10.0.0.0/8"}},
+		{name: "the firewall is off", off: true, tuples: []string{ssh}, removed: []string{"22"}},
+		{name: "gone from the host already", tuples: []string{web}, removed: []string{"22"}},
+		{name: "a replaced one", tuples: []string{ssh}, removed: []string{"22+"}},
+		{name: "a replaced one does not count as gone", tuples: []string{ssh, lan}, removed: []string{"22 10.0.0.0/8", "22+"}},
+	} {
+		c := &resource.Ctx{Context: t.Context(), RemovedLast: map[string]bool{}}
+		var specs []*FirewallPortSpec
+		for _, r := range tc.removed {
+			r, last := strings.CutSuffix(r, "+")
+			port, source, _ := strings.Cut(r, " ")
+			s := &FirewallPortSpec{Port: port, Source: source}
+			if err := s.Normalize(); err != nil {
+				t.Fatal(err)
+			}
+			specs = append(specs, s)
+			c.RemovedLast["firewall_port "+firewallPortImpl{}.ID(s)] = last
+		}
+		checks, err := checkPortRemovals(c, tupleFirewall{on: !tc.off, tuples: tc.tuples}, specs)
+		if err != nil || len(checks) != len(specs) {
+			t.Fatalf("%s: %d checks, %v", tc.name, len(checks), err)
+		}
+		for i, r := range tc.removed {
+			if got := checks[i].Problem; (got != "") != (r == tc.refused) || got != "" && !strings.Contains(got, "no other rule allows port 22, where sshd listens. Turn ufw off first") {
+				t.Errorf("%s: %s: problem %q", tc.name, r, got)
+			}
 		}
 	}
 }

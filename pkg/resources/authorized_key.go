@@ -544,7 +544,7 @@ func (authorizedKeyImpl) Setting(_ *resource.Ctx, s *AuthorizedKeySpec) bool { r
 
 // AuthorizedKey manages a public key in a user's authorized_keys.
 var AuthorizedKey = resource.Define[AuthorizedKeySpec, authorizedKeyObserved, struct{}]("authorized_key",
-	"A public key in a user's ~/.ssh/authorized_keys: one line with the key, its options and its comment. Other lines with the same key are deleted; the rest of the file is left alone. The user's home directory must exist; ~/.ssh (0700) and the file (0600) are created for the user when missing, and symbolic links are followed only inside the home. With absent = true, every line with the key is deleted instead. Removing it deletes the lines with the key, and the file and ~/.ssh if tend created them and they are left empty; it fails rather than delete the last key that logs in root or the user tend connects as. With absent = true, removing it changes no line.",
+	"A public key in a user's ~/.ssh/authorized_keys: one line with the key, its options and its comment. Other lines with the same key are deleted; the rest of the file is left alone. The user's home directory must exist; ~/.ssh (0700) and the file (0600) are created for the user when missing, and symbolic links are followed only inside the home. With absent = true, every line with the key is deleted instead. Removing it deletes the lines with the key, and the file and ~/.ssh if tend created them and they are left empty; the plan fails rather than delete the last key that logs in root or the user tend connects as. Keys that leave the config are deleted before new ones are added, so swapping that last key takes two applies: one with both keys, one with the new key alone. With absent = true, removing it changes no line.",
 	false, authorizedKeyImpl{})
 
 func (authorizedKeyImpl) ID(s *AuthorizedKeySpec) string { return s.User + ": " + s.fingerprint }
@@ -558,6 +558,18 @@ func openKeysHome(c *resource.Ctx, user string) (r *os.Root, ok bool, err error)
 		return nil, false, err
 	}
 	return openHome(a)
+}
+
+// readKeys reads user's authorized_keys, at path; content is nil when the
+// user, their home or the file does not exist.
+func readKeys(c *resource.Ctx, user string) (path string, content []byte, err error) {
+	r, ok, err := openKeysHome(c, user)
+	if err != nil || !ok {
+		return "", nil, err
+	}
+	defer r.Close()
+	content, _, err = readFileIn(r, authorizedKeysName)
+	return filepath.Join(r.Name(), authorizedKeysName), content, err
 }
 
 // observeKey is what content says of the key: the first line holding it,
@@ -576,16 +588,9 @@ func observeKey(content []byte, s *AuthorizedKeySpec) authorizedKeyObserved {
 }
 
 func (authorizedKeyImpl) Read(c *resource.Ctx, s *AuthorizedKeySpec) (authorizedKeyObserved, bool, error) {
-	r, ok, err := openKeysHome(c, s.User)
+	_, content, err := readKeys(c, s.User)
 	if err != nil {
 		return authorizedKeyObserved{}, false, err
-	}
-	var content []byte
-	if ok {
-		defer r.Close()
-		if content, _, err = readFileIn(r, authorizedKeysName); err != nil {
-			return authorizedKeyObserved{}, false, err
-		}
 	}
 	o := observeKey(content, s)
 	// The key's absence always exists: a Setting.
@@ -679,6 +684,68 @@ func convergeKeyIn(r *os.Root, a account, s *AuthorizedKeySpec) error {
 	return nil
 }
 
+// CheckRemovals goes through the removals in order, on the lines the files
+// hold now: the one Delete would refuse (lastLogin) is a problem. Those of
+// keys that left the config run before its new keys are added, however the
+// config swaps them; that of a replaced key runs after.
+func (authorizedKeyImpl) CheckRemovals(c *resource.Ctx, specs []*AuthorizedKeySpec) ([]resource.RemovalCheck, error) {
+	type keysFile struct {
+		path    string
+		content []byte
+		// applied is set once content has the config's keys.
+		applied bool
+	}
+	files := map[string]*keysFile{}
+	checks := make([]resource.RemovalCheck, len(specs))
+	login := loginUser()
+	for i, s := range specs {
+		if s.Absent || !guarded(s.User, login) {
+			continue
+		}
+		f := files[s.User]
+		if f == nil {
+			f = &keysFile{}
+			var err error
+			if f.path, f.content, err = readKeys(c, s.User); err != nil {
+				return nil, err
+			}
+			files[s.User] = f
+		}
+		last := c.RemovedLast["authorized_key "+authorizedKeyImpl{}.ID(s)]
+		if last && !f.applied {
+			f.applied = true
+			for _, d := range c.Declared {
+				if k, ok := d.(*AuthorizedKeySpec); ok && k.User == s.User {
+					f.content = k.converge(f.content)
+				}
+			}
+		}
+		out := s.remove(f.content)
+		if lastLogin(f.content, out) {
+			checks[i].Problem = lastKeyRefusal(f.path, s.User) + ". "
+			if last {
+				checks[i].Problem += "Add another key first, in an apply of its own, or forget this one (on_remove = \"forget\")."
+			} else {
+				checks[i].Problem += `Keys that leave the config are deleted before new ones are added, so take two applies: put this key back in the config beside the new one and apply, log in with the new one, then remove this one and apply again. Or forget this one (on_remove = "forget"), which leaves it in the file.`
+			}
+		}
+		f.content = out
+	}
+	return checks, nil
+}
+
+// guarded reports whether user is one that must keep a key to log in with:
+// root, or login, the user tend connects as.
+func guarded(user, login string) bool { return user == "root" || user == login }
+
+// lastLogin reports whether going from before to after loses the last key
+// that logs in.
+func lastLogin(before, after []byte) bool { return logsIn(before) && !logsIn(after) }
+
+func lastKeyRefusal(path, user string) string {
+	return fmt.Sprintf("deleting the last key that logs in from %s could lock %s out of the host", path, user)
+}
+
 // Delete deletes the key's lines, and leaves those that came back since
 // under absent. The file, then ~/.ssh, go when tend created them, they are
 // empty and no resource staying in the config keeps them.
@@ -692,7 +759,8 @@ func (authorizedKeyImpl) Delete(c *resource.Ctx, s *AuthorizedKeySpec, _ struct{
 }
 
 // deleteKeyIn is Delete in the user's home, r. login is the user tend
-// connects as: neither they nor root lose the last key that logs them in.
+// connects as: neither they nor root lose the last key that logs them in. The
+// plan checked that too (CheckRemovals); the file can have changed since.
 func deleteKeyIn(c *resource.Ctx, r *os.Root, s *AuthorizedKeySpec, login string) error {
 	_, exists, err := readFileIn(r, authorizedKeysName)
 	if err != nil {
@@ -702,8 +770,8 @@ func deleteKeyIn(c *resource.Ctx, r *os.Root, s *AuthorizedKeySpec, login string
 		if !s.Absent {
 			if _, err := editFileIn(r, authorizedKeysName, nil, func(old []byte) ([]byte, error) {
 				out := s.remove(old)
-				if (s.User == "root" || s.User == login) && logsIn(old) && !logsIn(out) {
-					return nil, fmt.Errorf("deleting the last key that logs in from %s could lock %s out of the host: add another key first, in an apply of its own, or forget it (on_remove = \"forget\")", filepath.Join(r.Name(), authorizedKeysName), s.User)
+				if guarded(s.User, login) && lastLogin(old, out) {
+					return nil, errors.New(lastKeyRefusal(filepath.Join(r.Name(), authorizedKeysName), s.User) + ": add another key first, in an apply of its own, or forget it (on_remove = \"forget\")")
 				}
 				return out, nil
 			}); err != nil {

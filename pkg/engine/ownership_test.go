@@ -472,3 +472,149 @@ func TestMatcherNeedsAnImport(t *testing.T) {
 		t.Fatalf("got %s, host %v", got, f.host)
 	}
 }
+
+// kvChecked is the kv type whose removals the plan checks: each takes along
+// what the host holds under "<key>/dep", unless a removal of that key is
+// checked with it, and one whose value is "last" is refused. checked gets the
+// keys of each check, those removed last with a "+".
+type kvChecked struct {
+	kvImpl
+	checked *[]string
+}
+
+func (k kvChecked) CheckRemovals(c *resource.Ctx, specs []*kvSpec) ([]resource.RemovalCheck, error) {
+	leaving := map[string]bool{}
+	var keys []string
+	for _, s := range specs {
+		leaving[s.Key] = true
+		if c.RemovedLast["kv "+s.Key] {
+			keys = append(keys, s.Key+"+")
+		} else {
+			keys = append(keys, s.Key)
+		}
+	}
+	*k.checked = append(*k.checked, strings.Join(keys, " "))
+	checks := make([]resource.RemovalCheck, len(specs))
+	for i, s := range specs {
+		if s.Value == "last" {
+			checks[i].Problem, checks[i].OrForget = s.Key+" is the last one", true
+		}
+		if dep := s.Key + "/dep"; k.host[dep] != "" && !leaving[dep] {
+			checks[i].Takes = []string{dep}
+		}
+	}
+	return checks, nil
+}
+
+// The removals of a type that checks them are checked together, in the order
+// they run: those of resources that left the config, then of replaced ones.
+// A refused one fails the plan and nothing is applied; what one takes along
+// is listed with its change, a replace too. Nothing but a delete is checked.
+func TestRemovalsAreChecked(t *testing.T) {
+	f := newFixture(t)
+	var checked []string
+	f.use(false, kvChecked{f.kv(), &checked})
+	a, b, d := res(t, "a", "k1", "v"), res(t, "b", "k2", "v"), res(t, "d", "k2/dep", "v")
+	gone, last := res(t, "gone", "k3", "v"), res(t, "last", "k4", "last")
+	gone.Lifecycle.OnRemove = graph.OnRemoveForget
+	f.host["k1/dep"] = "installed for k1"
+	f.apply(a, b, d, gone, last)
+	if len(checked) != 0 {
+		t.Fatalf("checked without a removal: %v", checked)
+	}
+
+	f.calls = nil
+	moved := res(t, "a", "k5", "v")
+	p, err := f.engine.Apply(context.Background(), graphOf(moved), nil)
+	if !errors.Is(err, ErrUndecided) || !strings.Contains(err.Error(), "kv.last: k4 is the last one") || len(p.Problems) != 1 {
+		t.Fatalf("err = %v, problems %+v", err, p.Problems)
+	}
+	if want := `k4 is the last one
+To leave k4 on the host instead, set
+  removed {
+    from      = kv.last
+    on_remove = "forget"
+  }`; p.Problems[0].Message != want {
+		t.Fatalf("got\n%s\nwant\n%s", p.Problems[0].Message, want)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("applied %v", f.calls)
+	}
+	if got := strings.Join(checked, ", "); got != "k4 k2/dep k2 k1+" {
+		t.Fatalf("checked %s", got)
+	}
+	if got := actions(p); got != "kv.last:delete kv.gone:forget kv.d:delete kv.b:delete kv.a:replace" {
+		t.Fatalf("got %s", got)
+	}
+	for _, ch := range p.Changes {
+		if got, want := strings.Join(ch.Takes, " "), map[string]string{"kv.a": "k1/dep"}[ch.Address]; got != want {
+			t.Errorf("%s takes %q, want %q", ch.Address, got, want)
+		}
+	}
+
+	// With the refused one kept, it goes ahead; b alone takes its dep.
+	f.apply(moved, last)
+	f.apply(moved, last, b)
+	f.host["k2/dep"] = "installed for k2"
+	if p := f.apply(moved, last); actions(p) != "kv.b:delete" || strings.Join(p.Changes[0].Takes, " ") != "k2/dep" {
+		t.Fatalf("got %+v", p.Changes)
+	}
+}
+
+// kvCheckedFirst is kvChecked with the old record deleted before its
+// replacement is created.
+type kvCheckedFirst struct{ kvChecked }
+
+func (kvCheckedFirst) DeleteBeforeReplace() {}
+
+// A record deleted before its replacement is created is checked too.
+func TestRemovalsDeletedFirstAreChecked(t *testing.T) {
+	f := newFixture(t)
+	var checked []string
+	f.use(false, kvCheckedFirst{kvChecked{f.kv(), &checked}})
+	f.apply(res(t, "a", "k1", "last"))
+	p := f.plan(res(t, "a", "k2", "v"))
+	if len(p.Problems) != 1 || strings.Join(checked, ", ") != "k1" {
+		t.Fatalf("problems %+v, checked %v", p.Problems, checked)
+	}
+	// The address is still in the config: its lifecycle decides.
+	if !strings.Contains(p.Problems[0].Message, "lifecycle {\n    on_remove = \"forget\"\n  }\nin the resource.") {
+		t.Fatalf("message: %s", p.Problems[0].Message)
+	}
+}
+
+// kvEntryChecked is kvEntry whose removal is refused while its entry is
+// there without its mark, as cron_job's is.
+type kvEntryChecked struct{ kvEntry }
+
+func (k kvEntryChecked) CheckRemovals(c *resource.Ctx, specs []*kvSpec) ([]resource.RemovalCheck, error) {
+	checks := make([]resource.RemovalCheck, len(specs))
+	for i, s := range specs {
+		if _, ok := k.host["?"+s.Value]; ok {
+			checks[i].Problem = "lost its mark"
+		}
+	}
+	return checks, nil
+}
+
+// A replaced entry that lost its mark is a problem once, and none when an
+// import gives it the mark back before it is removed; one that leaves the
+// config is a problem.
+func TestRemovalOfWhatAnImportTakesOver(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvEntryChecked{kvEntry{f.kv()}})
+	f.apply(res(t, "a", "k", "v1"))
+	delete(f.host, "k")
+	f.host["?v1"] = "v1"
+	if p := f.plan(); len(p.Problems) != 1 || p.Problems[0].Message != "lost its mark" {
+		t.Fatalf("problems %+v", p.Problems)
+	}
+	g := graphOf(res(t, "a", "k2", "v2"))
+	if p := f.plan(g.Resources...); len(p.Problems) != 1 || p.Problems[0].Message == "lost its mark" {
+		t.Fatalf("problems %+v", p.Problems)
+	}
+	g.Imports = []graph.Import{{To: "kv.a"}}
+	if got := actions(f.applyGraph(g)); got != "kv.a:replace(import)" || len(f.host) != 1 || f.host["k2"] != "v2" {
+		t.Fatalf("plan %s, host %v", got, f.host)
+	}
+}

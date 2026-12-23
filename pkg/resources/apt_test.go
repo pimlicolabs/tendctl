@@ -386,7 +386,7 @@ Remv procps [2:4.0.4-4ubuntu3.3]
 Remv libncursesw6 [6.4+20240113-1ubuntu2.2]
 `
 	for _, tc := range []struct {
-		out, name string
+		out, pkgs string
 		want      []string
 	}{
 		{sim, "libncursesw6:amd64", []string{"procps"}},
@@ -395,10 +395,11 @@ Remv libncursesw6 [6.4+20240113-1ubuntu2.2]
 		{"Remv tend-test-needy [1.0]\nRemv tend-test [1.0]\n", "tend-test", []string{"tend-test-needy"}},
 		{"Remv zlib1g:i386 [1:1.3]\nRemv zlib1g [1:1.3]\n", "zlib1g", nil},
 		{"Remv a [1]\nRemv b:i386 [1]\nRemv a [1]\nRemv x [1]\n", "x", []string{"a", "b:i386"}},
+		{"Remv a [1]\nRemv b [1]\nRemv x [1]\n", "x:amd64 b:amd64", []string{"a"}},
 		{"", "hello", nil},
 	} {
-		if got := removedOthers(tc.out, tc.name); !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("removedOthers(%q, %q) = %q, want %q", tc.out, tc.name, got, tc.want)
+		if got := removedOthers(tc.out, strings.Fields(tc.pkgs)); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("removedOthers(%q, %q) = %q, want %q", tc.out, tc.pkgs, got, tc.want)
 		}
 	}
 }
@@ -406,7 +407,8 @@ Remv libncursesw6 [6.4+20240113-1ubuntu2.2]
 // fakeApt puts dpkg-query, apt-cache, apt-get and apt-mark first on PATH.
 // Each logs "<tool> <args>" to the returned log. dpkg-query prints the file
 // dpkg-query.out of dir, exiting 1 when it is empty; apt-cache prints
-// policy.out; apt-get -s prints sim.out; apt-mark showhold prints held.out.
+// policy.out; apt-get -s prints sim.out; apt-mark showhold prints held.out
+// and apt-mark showmanual manual.out.
 // apt-get install and remove fail while dir has a file "fail", and make
 // after.out, if there, what dpkg-query prints.
 // Other runs print nothing.
@@ -418,14 +420,14 @@ func fakeApt(t *testing.T) (dir, log string) {
 		"dpkg-query": `test -s "$D/dpkg-query.out" || exit 1; cat "$D/dpkg-query.out"`,
 		"apt-cache":  `cat "$D/policy.out"`,
 		"apt-get":    `case " $* " in *" -s "*) cat "$D/sim.out";; esac; if [ -e "$D/fail" ] && [ "$5" = install -o "$5" = remove ]; then test ! -e "$D/after.out" || cp "$D/after.out" "$D/dpkg-query.out"; echo "E: failed"; exit 100; fi`,
-		"apt-mark":   `case " $* " in *" showhold "*) cat "$D/held.out";; esac`,
+		"apt-mark":   `case " $* " in *" showhold "*) cat "$D/held.out";; *" showmanual "*) cat "$D/manual.out";; esac`,
 	} {
 		script := "#!/bin/sh\nD=" + dir + "\nprintf '%s\\n' \"" + name + " $*\" >> " + log + "\n" + body + "\n"
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, f := range []string{"dpkg-query.out", "policy.out", "sim.out", "held.out"} {
+	for _, f := range []string{"dpkg-query.out", "policy.out", "sim.out", "held.out", "manual.out"} {
 		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -637,9 +639,14 @@ func TestAptPackageCommands(t *testing.T) {
 			step{files: map[string]string{"dpkg-query.out": line("tend-test", "ii ", "1.0"), "sim.out": "Remv tend-test-needy [1.0]\nRemv tend-test [1.0]\n"},
 				declared: []string{"tend-test-needy"}, f: remove(s),
 				want: []string{"apt-get -s --ignore-hold remove " + q("tend-test")}, log: "keeping tend-test: tend-test-needy needs it"},
-			// Not managed: it goes, as apt-get remove takes it.
-			step{declared: []string{"other"}, f: remove(s),
-				want: []string{"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-mark showhold tend-test-needy", "apt-get remove -y -q " + q("tend-test")}},
+			// Installed by hand since the plan was made: nothing is removed.
+			step{files: map[string]string{"manual.out": "tend-test-needy\n"}, declared: []string{"other"}, f: remove(s),
+				want: []string{"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-mark showhold tend-test-needy", "apt-mark showmanual tend-test-needy"},
+				err:  "removing it also removes tend-test-needy, which is marked as installed by hand"},
+			// Installed as a dependency: it goes, as apt-get remove takes it.
+			step{files: map[string]string{"manual.out": ""}, declared: []string{"other"}, f: remove(s),
+				want: []string{"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-mark showhold tend-test-needy", "apt-mark showmanual tend-test-needy", "apt-get remove -y -q " + q("tend-test")},
+				log:  "removing tend-test takes along tend-test-needy"},
 			// Kept, it loses the hold of its resource, not one that
 			// resource did not make.
 			step{files: map[string]string{"dpkg-query.out": line("tend-test", "hi ", "1.0")}, declared: []string{"tend-test-needy"}, f: remove(held),
@@ -671,20 +678,23 @@ func TestAptPackageCommands(t *testing.T) {
 				"dpkg-query.out": line("tend-test", "hi ", "1.0"),
 				"sim.out":        "Remv tend-test-needy [1.0]\nRemv tend-test [1.0]\n",
 				"held.out":       "tend-test-needy\n",
+				"manual.out":     "tend-test-needy\n",
 			},
 			f: func(c *resource.Ctx) error {
 				if err := remove(&AptPackageSpec{Name: "tend-test", Hold: true})(c); err != nil {
 					return err
 				}
-				if err := os.WriteFile(filepath.Join(fakes[t][0], "held.out"), nil, 0o644); err != nil {
-					return err
+				for _, f := range []string{"held.out", "manual.out"} {
+					if err := os.WriteFile(filepath.Join(fakes[t][0], f), nil, 0o644); err != nil {
+						return err
+					}
 				}
 				return remove(&AptPackageSpec{Name: "hello"})(c)
 			},
 			want: []string{
 				"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-mark showhold tend-test-needy", "apt-mark unhold " + q("tend-test"),
-				"apt-get -s --ignore-hold remove " + q("hello"), "apt-mark showhold tend-test-needy tend-test", "apt-mark unhold " + q("hello"), "apt-get remove -y -q " + q("hello"),
-				"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-mark showhold tend-test-needy", "apt-mark unhold " + q("tend-test"), "apt-get remove -y -q " + q("tend-test"),
+				"apt-get -s --ignore-hold remove " + q("hello"), "apt-mark showhold tend-test-needy tend-test", "apt-mark showmanual tend-test-needy tend-test", "apt-mark unhold " + q("hello"), "apt-get remove -y -q " + q("hello"),
+				"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-mark showhold tend-test-needy", "apt-mark showmanual tend-test-needy", "apt-mark unhold " + q("tend-test"), "apt-get remove -y -q " + q("tend-test"),
 			},
 			log: "keeping tend-test: tend-test-needy is on hold and needs it",
 		})

@@ -94,6 +94,10 @@ plan fails, even if the config has changed since: an `import` takes the entry
 back. If the schedule was changed by hand too, tend finds the entry only when the
 job has `ignore_changes`; otherwise it writes a new one.
 
+Dropping the `cron_job` fails the plan as well while an entry with its command
+has lost the line. Put the line back, delete the entry, or leave it on the host
+with a `removed` block that says `on_remove = "forget"`.
+
 ## Unmanaged files
 
 tend ignores what the config does not mention. To make a directory hold exactly

@@ -1135,7 +1135,7 @@ firewall "fw" {
 // TestFirewallKeepsSSHOpen: tend turns the firewall on only with a rule
 // for ssh, and never deletes the last one while the firewall is on: not
 // alone, not together with the firewall, which stays on, and not one it
-// adopted.
+// adopted. The plan says so, and nothing else in it is applied.
 func TestFirewallKeepsSSHOpen(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		fwInstall(h)
@@ -1166,11 +1166,20 @@ firewall "fw" {
 			t.Fatalf("got %s", got)
 		}
 		fwWantOn(h)
+		const note = `
+file "note" {
+  path    = "/etc/tend-fw-note"
+  content = "x"
+}`
 		want = "deleting 22/tcp would make " + tool + " refuse new ssh connections: no other rule allows port 22, where sshd listens. Turn " + tool + " off first, or keep the rule with on_remove = \"forget\""
 		keeps := func(src string) {
 			t.Helper()
-			if err := fwApplyErr(h, h.graph(src)); err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("got %v, want %q", err, want)
+			p := h.undecided(h.graph(src+note), "firewall_port.ssh")
+			if !strings.Contains(p.Problems[0].Message, want) {
+				t.Fatalf("got %q, want %q", p.Problems[0].Message, want)
+			}
+			if h.exists("/etc/tend-fw-note") {
+				t.Fatal("the refused plan was applied")
 			}
 			fwWantOn(h)
 			if !fwLive(h, "22") {
@@ -1193,6 +1202,93 @@ firewall "fw" {
 		if rules := fwRules(h); slices.Contains(rules, tuple("tcp", "22", "0.0.0.0/0")) || slices.Contains(rules, rich("22", "tcp", "")) {
 			t.Fatalf("the ssh rule is still there: %q", rules)
 		}
+	})
+}
+
+// TestFirewallPortRemovalsKeepSSHOpen: the plan refuses to take the last rule
+// for ssh out of a firewall that is on at boot, before anything is applied:
+// alone, with the others, and swapped for another resource's, which takes two
+// applies. A replaced rule goes in one, after the new one is there, also
+// when sshd moves to its port in the same apply.
+func TestFirewallPortRemovalsKeepSSHOpen(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		fwInstall(h)
+		if h.shared {
+			fwOff(h)
+		} else {
+			h.install("openssh-server")
+			h.sh("ssh-keygen -A >/dev/null && mkdir -p /run/sshd && /usr/sbin/sshd")
+		}
+		if h.root("firewall-offline-cmd --query-service=ssh").Run() == nil {
+			h.fixture("firewall-offline-cmd --remove-service=ssh >/dev/null", "firewall-offline-cmd --add-service=ssh >/dev/null")
+		}
+		before := fwRules(h)
+		if slices.ContainsFunc(before, func(r string) bool { return strings.Contains(r, `"22"`) }) {
+			t.Skip("the host has a rule for 22")
+		}
+		// Stopped, so ssh stays open here whatever the rules say.
+		h.fixture("systemctl enable firewalld 2>/dev/null", "for p in 22 443; do firewall-offline-cmd --remove-rich-rule='rule port port=\"'$p'\" protocol=\"tcp\" accept' >/dev/null 2>&1; done; true")
+		port := func(name, port, more string) string {
+			return "\nfirewall_port \"" + name + "\" {\n  port = \"" + port + "\"\n" + more + "}\n"
+		}
+		note := func(content string) string {
+			return "\nfile \"note\" {\n  path    = \"/etc/tend-fw-note\"\n  content = \"" + content + "\"\n}\n"
+		}
+		ssh, lan := port("ssh", "22", ""), port("lan", "22", "  source = \"10.0.0.0/8\"\n")
+		both := []string{rich("22", "tcp", ""), rich("22", "tcp", "10.0.0.0/8")}
+		h.apply(h.graph(ssh + lan + note("one")))
+
+		refused := func(src string) {
+			t.Helper()
+			g := h.graph(src)
+			p := h.plan(g)
+			if len(p.Problems) != 1 || !strings.Contains(p.Problems[0].Message, "would make firewalld refuse new ssh connections: no other rule allows port 22, where sshd listens") ||
+				!strings.Contains(p.Problems[0].Message, "take two applies") {
+				t.Fatalf("got %s, problems %+v", summary(p), p.Problems)
+			}
+			if _, err := h.target.Apply(context.Background(), g, p, nil); err == nil {
+				t.Fatal("the refused plan was applied")
+			}
+			wantRules(h, before, both)
+			if got := h.sh("cat /etc/tend-fw-note"); got != "one" {
+				t.Fatalf("the refused plan was applied: note %q", got)
+			}
+		}
+		refused("")
+		refused(port("low", "20-30", "") + note("two"))
+
+		// One rule stays: the other can go.
+		h.apply(h.graph(ssh + note("one")))
+		h.apply(h.graph(ssh + port("low", "20-30", "")))
+		if got := summary(h.apply(h.graph(port("low", "20-30", "")))); got != "firewall_port.ssh:delete" {
+			t.Fatalf("got %s", got)
+		}
+		wantRules(h, before, []string{rich("20-30", "tcp", "")})
+
+		// Replaced, in one apply.
+		if got := summary(h.apply(h.graph(port("low", "22", "")))); got != "firewall_port.low:replace" {
+			t.Fatalf("got %s", got)
+		}
+		wantRules(h, before, []string{rich("22", "tcp", "")})
+		now := "22"
+		if !h.shared {
+			now = "2222"
+			h.apply(h.graph(port("low", "2222", "") + `
+exec "sshd" {
+  command = "kill $(cat /run/sshd.pid) && /usr/sbin/sshd -p 2222 && touch /run/tend-sshd-moved"
+  creates = "/run/tend-sshd-moved"
+  undo    = "rm /run/tend-sshd-moved"
+}`))
+			wantRules(h, before, []string{rich("2222", "tcp", "")})
+		}
+		// Replaced by a port sshd does not listen on: the new rule is there,
+		// and the old one stays.
+		if err := fwApplyErr(h, h.graph(port("low", "443", ""))); err == nil || !strings.Contains(err.Error(), "no other rule allows port "+now+", where sshd listens") {
+			t.Fatalf("got %v", err)
+		}
+		wantRules(h, before, []string{rich(now, "tcp", ""), rich("443", "tcp", "")})
+		h.apply(h.graph(port("low", "443", "  lifecycle {\n    on_remove = \"forget\"\n  }\n")))
+		wantRules(h, before, []string{rich(now, "tcp", ""), rich("443", "tcp", "")})
 	})
 }
 
@@ -1260,8 +1356,9 @@ firewall "fw" {
 
 		keeps := func(when string) {
 			t.Helper()
-			if err := fwApplyErr(h, cfg("one", "")); err == nil || !strings.Contains(err.Error(), "deleting 22/tcp would make firewalld refuse new ssh connections") {
-				t.Fatalf("%s: got %v", when, err)
+			p := h.undecided(cfg("one", ""), "firewall_port.ssh")
+			if !strings.Contains(p.Problems[0].Message, "deleting 22/tcp would make firewalld refuse new ssh connections") {
+				t.Fatalf("%s: got %q", when, p.Problems[0].Message)
 			}
 			h.sh("firewall-cmd --query-rich-rule=" + r + " && firewall-cmd --permanent --query-rich-rule=" + r)
 		}
