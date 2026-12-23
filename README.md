@@ -86,6 +86,10 @@ directory "data" {
   and work on strings and collections. Configs cannot define functions.
 - Resource types cover files, packages, language packages, users and access,
   git, services, system settings, the firewall and SELinux.
+- A `provider "docker" {}` block adds the types of a provider, a separate
+  program. tend has two, for Docker and PostgreSQL. Releases do not include them
+  yet: `scripts/build-provider docker ./tend-docker` builds one, and
+  `--provider docker=./tend-docker` says where it is.
 
 The [documentation](site/docs/src/content/docs), served at `/docs/` on the
 site, has guides and a reference of every resource type, meta-argument, host
@@ -175,7 +179,7 @@ internal/cli   the CLI: flags and rendering only
 internal/docs  generates the documentation's reference pages from the code
 site/          the website: a landing page, and the documentation in site/docs
 e2e/           end-to-end tests on containers and droplets of every distribution
-scripts/       sandbox droplets for testing
+scripts/       sandbox droplets for testing, and building providers
 ```
 
 The SDK is the product: everything the CLI does is a call into `pkg/`.

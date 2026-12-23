@@ -1,0 +1,90 @@
+---
+title: Providers
+description: Add the resource types for Docker and PostgreSQL to a config.
+---
+
+tend itself manages the operating system: files, packages, users, services. The
+types for software with an API or server of its own are in providers, separate
+programs that tend runs on the host. There are two:
+
+| Provider | Types |
+| --- | --- |
+| `docker` | [Containers, Compose projects, images and more](/docs/reference/resources/#docker) |
+| `postgres` | [PostgreSQL roles](/docs/reference/resources/#postgresql) |
+
+Installing the software is still up to tend's own types. The provider manages
+what is inside it.
+
+## Get a provider
+
+Releases don't include providers yet, so build them from tend's source, with Go.
+Use the commit your `tend` was built from: the two refuse to work together when
+the protocol between them differs.
+
+```sh
+git clone https://github.com/pimlicolabs/tendctl
+tendctl/scripts/build-provider postgres ./tend-postgres
+```
+
+This makes a directory with the provider's types and its Linux binaries for
+`amd64` and `arm64`.
+
+## Use it in a config
+
+Declare the provider, then use its types like any other:
+
+```hcl
+provider "postgres" {}
+
+apt_package "postgresql" {
+  name = "postgresql"
+}
+
+systemd_service "postgresql" {
+  name       = "postgresql"
+  depends_on = [apt_package.postgresql]
+}
+
+postgres_role "app" {
+  name       = "app"
+  password   = env("APP_DB_PASSWORD")
+  depends_on = [systemd_service.postgresql]
+}
+```
+
+Tell each command where the provider is:
+
+```sh
+tend plan -c config/ --provider postgres=./tend-postgres --host you@server
+```
+
+`tend validate` and `tend test` need the flag too. There is nothing to install on
+the host: tend copies the provider there, as it does itself.
+
+One apply can install the server and create the role. While PostgreSQL or Docker
+is not running, the plan shows everything in it as new.
+
+## Secrets
+
+Plans and state never hold a secret of a provider's type, such as a password.
+They have a digest in its place, made with a key that only root can read on the
+host. You see that a password changed, but not what it is:
+
+```text
+Changed outside tend since the last apply:
+  ~ postgres_role.app (app)
+      password: "hmac:8066cf73…" → "hmac:2e2aad5f…"
+```
+
+Only the attributes meant for secrets work this way, such as `password`, or
+`secret_env` of a `docker_container`. Plans show the others.
+
+## Stop using a provider
+
+Delete the `provider` block together with its resources, and the next apply
+removes them. It needs no `--provider`: the host keeps the provider's program for
+as long as it has something to remove.
+
+To decide what happens to a resource with a
+[`removed`](/docs/reference/config-language/#removed) block, keep the `provider`
+block until that is applied.

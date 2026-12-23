@@ -38,6 +38,19 @@ environment (`TEND_VAR_<name>`), then from `default`.
 Names values to share. Locals can use variables, host facts and other locals,
 but not resources.
 
+### `provider`
+
+Adds the resource types of a [provider](/docs/guides/providers/).
+
+```hcl
+provider "docker" {}
+```
+
+- The block is empty. [`--provider`](/docs/reference/cli/) says where the
+  provider is, and a config that declares one is an error without it.
+- [Layers](/docs/guides/writing-configs/#layer-directories) can each declare the
+  same provider.
+
 ### `import`
 
 Takes over something already on the host as if tend had created it, so removing

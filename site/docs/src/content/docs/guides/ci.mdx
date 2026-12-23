@@ -15,6 +15,8 @@ tend test -c config/
 ```
 
 `tend validate` needs no host, variables or secrets. `tend test` needs Docker.
+When the config declares a [provider](/docs/guides/providers/), every command but
+`tend fmt` needs its `--provider` flag.
 
 ## Watch for drift
 

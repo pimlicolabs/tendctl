@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -48,7 +49,11 @@ func TestEverythingIsDescribed(t *testing.T) {
 			t.Errorf("%s has no description", name)
 		}
 	}
-	for _, typ := range resources.Registry().Schemas() {
+	types, err := docTypes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, typ := range types {
 		check(typ.Name, typ.Doc)
 		for _, a := range typ.Attributes {
 			check(typ.Name+"."+a.Name, a.Doc)
@@ -76,7 +81,7 @@ func TestEverythingIsDescribed(t *testing.T) {
 			t.Errorf("reference/meta-arguments.mdx does not describe %s", name)
 		}
 	}
-	for _, typ := range resources.Registry().Schemas() {
+	for _, typ := range types {
 		if typ.Triggerable && !strings.Contains(string(page), "\n- [`"+typ.Name+"`]") && !strings.Contains(string(page), "\n  [`"+typ.Name+"`]") {
 			t.Errorf("reference/meta-arguments.mdx does not say what triggering %s does", typ.Name)
 		}
@@ -85,7 +90,11 @@ func TestEverythingIsDescribed(t *testing.T) {
 
 // TestExamples loads each resource type's example.
 func TestExamples(t *testing.T) {
-	for _, typ := range resources.Registry().Schemas() {
+	types, err := docTypes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, typ := range types {
 		t.Run(typ.Name, func(t *testing.T) {
 			src, err := example(typ.Name)
 			if err != nil {
@@ -163,6 +172,8 @@ func load(t *testing.T, src string) *graph.Graph {
 		"docker.asc":        string(key),
 		"flathub.asc":       string(key),
 		"github-cli.asc":    string(key),
+		"compose.yaml":      "services: {}\n",
+		"nginx.conf":        "server {\n}\n",
 		"setup.sh":          "#!/bin/bash\n",
 		"files/app/run.sh":  "#!/bin/sh\n",
 		"files/app/a/b.txt": "b\n",
@@ -176,11 +187,23 @@ func load(t *testing.T, src string) *graph.Graph {
 		}
 	}
 	t.Setenv("DATABASE_URL", "postgres://localhost/app")
+	t.Setenv("APP_DB_PASSWORD", "secret")
+	t.Setenv("GHCR_TOKEN", "secret")
+	byProvider, err := providers()
+	if err != nil {
+		t.Fatal(err)
+	}
 	res, diags := config.Load(config.Options{
 		Dirs:     []string{dir},
 		EnvVars:  map[string]string{"domain": "example.com"},
 		Registry: resources.Registry(),
 		Facts:    &facts.Facts{OS: facts.OS{ID: "ubuntu", VersionID: "24.04", Codename: "noble", Family: "debian"}, Arch: "amd64", User: "dev", Home: "/home/dev", SELinux: "enforcing"},
+		Providers: func(name string) (resource.Registry, error) {
+			if reg, ok := byProvider[name]; ok {
+				return reg, nil
+			}
+			return nil, fmt.Errorf("tend has no provider %s", name)
+		},
 	})
 	if diags.HasErrors() {
 		t.Fatal(diags)

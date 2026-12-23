@@ -98,5 +98,25 @@
       "reference/resources/selinux_file_context",
       "reference/resources/selinux_port"
     ]
+  },
+  {
+    "label": "Docker",
+    "collapsed": true,
+    "items": [
+      "reference/resources/docker_compose",
+      "reference/resources/docker_container",
+      "reference/resources/docker_image",
+      "reference/resources/docker_network",
+      "reference/resources/docker_volume",
+      "reference/resources/docker_login",
+      "reference/resources/docker_plugin"
+    ]
+  },
+  {
+    "label": "PostgreSQL",
+    "collapsed": true,
+    "items": [
+      "reference/resources/postgres_role"
+    ]
   }
 ]

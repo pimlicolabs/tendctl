@@ -57,6 +57,8 @@ export default defineConfig({
 						'guides/packages',
 						'guides/users-and-access',
 						'guides/services',
+						'guides/providers',
+						'guides/docker',
 						'guides/secrets-and-data',
 						'guides/existing-hosts',
 						'guides/ci',
