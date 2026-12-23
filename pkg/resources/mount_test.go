@@ -970,20 +970,20 @@ func TestMountAutomountSwitchedOff(t *testing.T) {
 		err                                    string
 	}{
 		{"idle", "tmpfs", "tmpfs", "tmpfs", "", "",
-			[]string{"systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
+			[]string{"systemctl stop --job-mode=ignore-dependencies tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
 		// umount waits for the server, not systemd.
 		{"an NFS share it mounted", "127.0.0.1:/srv/x", "127.0.0.1:/srv/x", "nfs", "41 40 0:51 / " + point + " rw - nfs4 127.0.0.1:/srv/x rw\n", "",
-			[]string{"umount " + point, "systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
+			[]string{"umount " + point, "systemctl stop --job-mode=ignore-dependencies tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
 		{"a busy NFS share", "127.0.0.1:/srv/x", "127.0.0.1:/srv/x", "nfs", "41 40 0:51 / " + point + " rw - nfs4 127.0.0.1:/srv/x rw\n", "umount",
-			[]string{"umount " + point, "systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
+			[]string{"umount " + point, "systemctl stop --job-mode=ignore-dependencies tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
 		{"an NFS share, and the source changes", "127.0.0.1:/srv/x", "127.0.0.2:/srv/x", "nfs", "41 40 0:51 / " + point + " rw - nfs4 127.0.0.1:/srv/x rw\n", "",
-			[]string{"umount " + point, "systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
+			[]string{"umount " + point, "systemctl stop --job-mode=ignore-dependencies tend-m.automount", "systemctl daemon-reload", "mount --target " + point}, ""},
 		{"a tmpfs it mounted", "tmpfs", "tmpfs", "tmpfs", "41 40 0:51 / " + point + " rw - tmpfs tmpfs rw\n", "",
 			nil, "x-systemd.automount dropped from " + point + ": stopping its automount unmounts the tmpfs it mounted, which deletes its files; stop tend-m.automount yourself, and the next apply mounts it"},
 		// The new entry does not mount: the old one is back, its
 		// automount started again.
 		{"a failed mount", "tmpfs", "tmpfs", "tmpfs", "", "mount",
-			[]string{"systemctl stop tend-m.automount", "systemctl daemon-reload", "mount --target " + point, "systemctl daemon-reload", "systemctl start tend-m.automount"},
+			[]string{"systemctl stop --job-mode=ignore-dependencies tend-m.automount", "systemctl daemon-reload", "mount --target " + point, "systemctl daemon-reload", "systemctl start tend-m.automount"},
 			"mount: exit status 32\nmount: wrong fs type"},
 	} {
 		t.Setenv("TEND_FAIL", k.fail)
@@ -1033,7 +1033,7 @@ func TestMountDeleteAutomount(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &MountSpec{Path: point, Source: "nas:/export/media", FSType: "nfs", Options: []string{"x-systemd.automount"}}
-	stop := "systemctl stop tend-m.automount"
+	stop := "systemctl stop --job-mode=ignore-dependencies tend-m.automount"
 	for _, k := range []struct {
 		name, mounts string
 		cmds         []string
@@ -1366,7 +1366,7 @@ func TestMountUpdateKeepsIgnored(t *testing.T) {
 	if err := (mountImpl{}).Update(c, s, mountObserved{Fstab: []string{"old"}, Mounted: &s.Source}, mountData{}); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := mountRan(t, log), []string{"systemctl stop tend-m.automount", reload, mount}; !reflect.DeepEqual(got, want) {
+	if got, want := mountRan(t, log), []string{"systemctl stop --job-mode=ignore-dependencies tend-m.automount", reload, mount}; !reflect.DeepEqual(got, want) {
 		t.Errorf("idle automount: ran %q, want %q", got, want)
 	}
 	// Another filesystem that no entry lists is kept, ignored or not.

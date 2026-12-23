@@ -372,7 +372,7 @@ func stopAutomount(c *resource.Ctx, path string) error {
 			}
 		}
 	}
-	err = systemctlUnit(c, "stop", path, "automount")
+	err = automountJob(c, path, resource.Command{Args: []string{"stop"}})
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 5 {
 		return nil
 	}
@@ -506,9 +506,7 @@ func mountUsed(c *resource.Ctx, path string) (bool, error) {
 // that is asked last. systemd does both halves as one job, which goes on when
 // tend is stopped or lost, so the path is not left without its automount. It
 // must not fail for the starts before it, of which systemd allows 5 in 10 s:
-// reset-failed forgets them. The job is the automount's alone: without nofail
-// in the entry, local-fs.target requires it, and would restart too, with every
-// service that requires that.
+// reset-failed forgets them.
 func restartAutomount(c *resource.Ctx, s *MountSpec) (bool, error) {
 	if err := systemctlUnit(c, "reset-failed", s.Path, "automount"); err != nil {
 		return false, err
@@ -519,12 +517,23 @@ func restartAutomount(c *resource.Ctx, s *MountSpec) (bool, error) {
 		}
 		return false, err
 	}
-	unit, err := unitName(c, s.Path, "automount")
+	return true, automountJob(c, s.Path, resource.Command{Args: []string{"restart"}, Finish: true})
+}
+
+// automountJob runs systemctl with cmd's verb, stop or restart, on the
+// automount of path, and on nothing else. Without nofail in the entry,
+// local-fs.target requires the automount: it would stop or restart too, with
+// every service that requires it, and can take the host to emergency mode when
+// the automount does not start again.
+func automountJob(c *resource.Ctx, path string, cmd resource.Command) error {
+	unit, err := unitName(c, path, "automount")
 	if err != nil {
-		return false, err
+		return err
 	}
-	_, err = c.Run(resource.Command{Name: "systemctl", Args: []string{"restart", "--job-mode=ignore-dependencies", unit}, Finish: true})
-	return true, err
+	cmd.Name = "systemctl"
+	cmd.Args = append(cmd.Args, "--job-mode=ignore-dependencies", unit)
+	_, err = c.Run(cmd)
+	return err
 }
 
 // automounted reports whether an automount's autofs is mounted at path,

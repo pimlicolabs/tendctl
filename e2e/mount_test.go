@@ -1876,6 +1876,45 @@ mount "` + n + `" {
 	})
 }
 
+// TestMountAutomountStopsNoService: stopping an automount, because its entry
+// drops x-systemd.automount or is removed, leaves local-fs.target, which
+// requires it, and the services that require that as they are.
+func TestMountAutomountStopsNoService(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		names := []string{"dropped", "removed"}
+		for _, n := range names {
+			p := "/mnt/tend-stop-" + n
+			h.fixture("true", `systemctl stop "$(systemd-escape --path --suffix=automount `+p+`)" 2>/dev/null; umount -l `+p+` 2>/dev/null; rmdir `+p+` 2>/dev/null; systemctl start local-fs.target`)
+		}
+		mount := func(n, options string) string {
+			return `
+mount "` + n + `" {
+  path    = "/mnt/tend-stop-` + n + `"
+  source  = "tmpfs"
+  fstype  = "tmpfs"
+  options = ["size=8m"` + options + `]
+}`
+		}
+		const auto = `, "x-systemd.automount"`
+		h.apply(h.graph(mount("dropped", auto) + mount("removed", auto)))
+		h.fixture(`printf '[Unit]\nRequires=local-fs.target\n[Service]\nExecStart=/bin/sleep infinity\n' > /run/systemd/system/tend-needs-fs.service && systemctl daemon-reload && systemctl start tend-needs-fs`,
+			"systemctl stop tend-needs-fs; rm /run/systemd/system/tend-needs-fs.service; systemctl daemon-reload")
+		const running = "systemctl show -p MainPID,ActiveState tend-needs-fs; systemctl is-active local-fs.target || true"
+		before := h.sh(running)
+		for _, cfg := range []string{mount("dropped", "") + mount("removed", auto), mount("dropped", "")} {
+			h.apply(h.graph(cfg))
+			if got := h.sh(running); got != before {
+				t.Fatalf("was %s, now %s, after %s", before, got, cfg)
+			}
+		}
+		if got := mountedAt(h, "/mnt/tend-stop-dropped"); len(got) != 1 || !strings.HasPrefix(got[0], "tmpfs|") || h.exists("/mnt/tend-stop-removed") {
+			t.Fatalf("dropped: %q", got)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
 // TestMountAdoptedPasswordHidden: a CIFS entry written by hand with a
 // password, which a mount moves to credentials=, as Normalize says to:
 // plans and state show the password as its SHA-256 (conventions 3.8).
