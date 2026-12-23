@@ -42,6 +42,10 @@ type Command struct {
 	// Finish lets the command end by itself when the run is stopped while it
 	// runs, for one that leaves the host broken when it is interrupted.
 	Finish bool
+	// Units is how many things the command does in one, such as the packages
+	// it installs, when that is more than one: interrupted, it has that many
+	// times as long to end by itself.
+	Units int
 }
 
 // Run runs the command and returns its combined output. A failure's error
@@ -53,7 +57,7 @@ func (c *Ctx) Run(cmd Command) (string, error) {
 	}
 	// One writer for both: the command's output keeps its order.
 	var out bytes.Buffer
-	if err := c.runGroup(p, cmd.Finish, &out, &out); err != nil {
+	if err := c.runGroup(p, cmd, &out, &out); err != nil {
 		text := strings.TrimSpace(out.String())
 		return text, commandError(cmd.Name, err, text)
 	}
@@ -75,7 +79,7 @@ func (c *Ctx) Output(cmd Command) (string, error) {
 		return "", err
 	}
 	var stdout, stderr bytes.Buffer
-	if err := c.runGroup(p, cmd.Finish, &stdout, &stderr); err != nil {
+	if err := c.runGroup(p, cmd, &stdout, &stderr); err != nil {
 		var printed []string
 		for _, text := range []string{stderr.String(), stdout.String()} {
 			if text = strings.TrimSpace(text); text != "" {
@@ -205,15 +209,17 @@ var errLeft = errors.New("what it left running was killed")
 // When c ends, the whole group is killed, so nothing p started, such as the
 // helper that umount waits for, goes on without it. When c ends because the
 // run does, the group first gets the interrupt a Ctrl-C sends, and
-// interruptWait to end by itself. A command that still succeeds did its work,
-// and is no failure. Of one that fails, nothing is left running: a shell's
-// background jobs ignore the interrupt. finish, and the way back after an
-// interrupt, get none: only a timeout of the type's own ends them.
-func (c *Ctx) runGroup(p *exec.Cmd, finish bool, stdout, stderr *bytes.Buffer) error {
+// interruptWait, for each of cmd's Units, to end by itself. A command that
+// still succeeds did its work, and is no failure. Of one that fails, nothing
+// is left running: a shell's background jobs ignore the interrupt. Finish, and
+// the way back after an interrupt, get none: only a timeout of the type's own
+// ends them.
+func (c *Ctx) runGroup(p *exec.Cmd, cmd Command, stdout, stderr *bytes.Buffer) error {
 	r, _ := c.Value(runKey{}).(*run)
 	if err := c.mayStart(r); err != nil {
 		return err
 	}
+	finish := cmd.Finish
 	if r != nil {
 		finish = finish || r.interrupted.Load()
 		defer func() {
@@ -282,7 +288,7 @@ func (c *Ctx) runGroup(p *exec.Cmd, finish bool, stdout, stderr *bytes.Buffer) e
 			if !finish {
 				interrupted = true
 				signal(syscall.SIGINT)
-				patience, left = time.After(interruptWait), exited
+				patience, left = time.After(interruptWait*time.Duration(max(cmd.Units, 1))), exited
 			}
 		case <-left:
 			patience, left = time.After(pipeDelay), nil
