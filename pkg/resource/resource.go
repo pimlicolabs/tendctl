@@ -243,6 +243,12 @@ type DeleteLast interface{ DeleteLast() }
 // after them, so one apply does both.
 type Refiller interface{ Refills() }
 
+// Redirector marks a type that claims its path and leads from it to another
+// one, as a symlink does. A record that leaves the host and whose path passes
+// through it is removed before the config makes it lead elsewhere: after
+// that, the path is another file's.
+type Redirector interface{ Redirects() }
+
 // Needer is implemented by types whose resource needs an object another
 // resource type manages without naming it in an attribute, as a user needs
 // the group of its name, its primary group. When the config manages that
@@ -428,6 +434,7 @@ type Type struct {
 	deleteBeforeReplace bool
 	deleteLast          bool
 	refills             bool
+	redirects           bool
 	// checkRemovals is set for RemovalChecker types.
 	checkRemovals func(c *Ctx, recs []*state.Record) ([]RemovalCheck, error)
 	// conceal is set for Concealer types, concealID for IDConcealer types.
@@ -577,6 +584,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	_, t.deleteLast = impl.(DeleteLast)
 	_, t.refills = impl.(Refiller)
+	_, t.redirects = impl.(Redirector)
 	if rc, ok := impl.(RemovalChecker[S]); ok {
 		t.checkRemovals = func(c *Ctx, recs []*state.Record) ([]RemovalCheck, error) {
 			specs := make([]*S, len(recs))
@@ -707,6 +715,10 @@ func (t *Type) DeletesLast() bool { return t.deleteLast }
 // Refills reports whether the type puts back content of its own under its
 // path once another resource's leaves it (Refiller).
 func (t *Type) Refills() bool { return t.refills }
+
+// Redirects reports whether the type leads from its path to another
+// (Redirector).
+func (t *Type) Redirects() bool { return t.redirects }
 
 // Needs returns the objects of other resources a Needer type's spec needs,
 // and nil for other types.

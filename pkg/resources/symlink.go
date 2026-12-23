@@ -40,6 +40,8 @@ func (linkImpl) OwnedFiles(_ *resource.Ctx, s *SymlinkSpec) ([]string, error) {
 	return []string{s.Path}, nil
 }
 
+func (linkImpl) Redirects() {}
+
 func (linkImpl) Read(c *resource.Ctx, s *SymlinkSpec) (linkObserved, bool, error) {
 	e, err := walkTo(s.Path)
 	if isGone(err) {

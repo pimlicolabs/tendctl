@@ -121,7 +121,8 @@ no decision. A `cron_job` has no such identity: when a matching entry is there,
 the plan fails until an `import` says it is the same job. Resources removed together
 go in reverse order: each before those it depends on, and a path before the
 directory that holds it, the old path of a resource that moves out of it
-included. Renaming a resource in the config, or giving its identity (such as
+included, also when that directory gives way to a symlink; and a path under a symlink
+before that leads elsewhere. Renaming a resource in the config, or giving its identity (such as
 its path) to another resource of the same type, moves its record without
 touching the host.
 

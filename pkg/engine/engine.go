@@ -147,12 +147,21 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		if err := before(rec.Address); err != nil {
 			return err
 		}
+		if it := pl.clears[rec]; it != nil {
+			// The resource is made anew after this: it keeps nothing of
+			// what its old record deletes, which would then look adopted.
+			key := it.res.Type + " " + it.id
+			delete(c.Declared, key)
+			c.Replacement = it.spec
+			defer func() { c.Declared[key], c.Replacement = it.spec, nil }()
+		}
 		a := pl.actions[recKey(rec)]
 		e.emit(Event{Kind: "start", Address: rec.Address, Action: a})
 		if err := e.deleteRecord(c, st, pl, rec); err != nil {
 			return failed(rec.Address, err)
 		}
-		changed[rec.Address] = a == Delete
+		// A replaced record can be forgotten after its replacement was made.
+		changed[rec.Address] = changed[rec.Address] || a == Delete
 		e.emit(Event{Kind: "done", Address: rec.Address, Action: a})
 		return nil
 	}
@@ -161,26 +170,14 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			return pl.plan, err
 		}
 	}
-	for _, rec := range pl.first {
-		if err := remove(rec); err != nil {
-			return pl.plan, err
-		}
-	}
-	for _, it := range pl.items {
-		addr := it.res.Address()
-		current = addr
-		if rec := it.deleteFirst; rec != nil {
-			// The resource is made anew after this: it keeps nothing of
-			// what its old record deletes, which would then look adopted.
-			key := it.res.Type + " " + it.id
-			delete(c.Declared, key)
-			c.Replacement = it.spec
+	for i, it := range pl.items {
+		for _, rec := range pl.steps[i] {
 			if err := remove(rec); err != nil {
 				return pl.plan, err
 			}
-			c.Declared[key], c.Replacement = it.spec, nil
-			current = addr
 		}
+		addr := it.res.Address()
+		current = addr
 		if it.change == nil {
 			if err := e.refreshRecord(st, it); err != nil {
 				return pl.plan, err
@@ -209,21 +206,17 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	if err := e.Store.Save(st); err != nil {
 		return pl.plan, err
 	}
-	late := false
-	for _, rec := range pl.late {
-		if pl.deleted[rec] {
-			continue
-		}
+	late := pl.steps[len(pl.items)]
+	if len(late) == 0 {
+		return pl.plan, nil
+	}
+	for _, rec := range late {
 		if err := remove(rec); err != nil {
 			return pl.plan, err
 		}
-		late = true
 	}
-	if late {
-		dropLeft()
-		return pl.plan, e.Store.Save(st)
-	}
-	return pl.plan, nil
+	dropLeft()
+	return pl.plan, e.Store.Save(st)
 }
 
 // deleteRecord deletes (or forgets) a resource and removes its record, or

@@ -602,6 +602,101 @@ func TestDirectoryMirrorPathChangesType(t *testing.T) {
 	})
 }
 
+func TestDirectoryBecomesALinkAsItsFileMoves(t *testing.T) {
+	// A directory gives way to a link, and the file in it moves: to the
+	// directory the link leads to, or elsewhere. The old file is removed
+	// while its path is still the old one, never through the link: there it
+	// is the new file, or one tend does not manage.
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -rf /opt/tend-old /opt/tend-new /opt/tend-moved")
+		const before = `
+directory "old" {
+  path = "/opt/tend-old"
+}
+
+file "conf" {
+  path    = "${directory.old.path}/app.conf"
+  content = "port = 8080"
+}`
+		h.apply(h.graph(before))
+		p := h.apply(h.graph(`
+directory "new" {
+  path = "/opt/tend-new"
+}
+
+symlink "old" {
+  path   = "/opt/tend-old"
+  target = directory.new.path
+}
+
+file "conf" {
+  path    = "${directory.new.path}/app.conf"
+  content = "port = 8080"
+}`))
+		if got := summary(p); got != "directory.new:create directory.old:delete symlink.old:create file.conf:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat /opt/tend-old/app.conf"); got != "port = 8080" {
+			t.Fatalf("file: %q", got)
+		}
+		h.apply(h.graph(""))
+
+		h.sh("mkdir /opt/tend-new && printf theirs > /opt/tend-new/app.conf")
+		h.apply(h.graph(before))
+		h.apply(h.graph(`
+symlink "old" {
+  path   = "/opt/tend-old"
+  target = "/opt/tend-new"
+}
+
+file "conf" {
+  path    = "/opt/tend-moved"
+  content = "port = 8080"
+}`))
+		if got := h.sh("cat /opt/tend-old/app.conf /opt/tend-moved"); got != "theirsport = 8080" {
+			t.Fatalf("files: %q", got)
+		}
+	})
+}
+
+func TestSymlinkLeadsElsewhereAsItsFileMoves(t *testing.T) {
+	// A link leads elsewhere, and the file that was managed through it
+	// moves: to the link's new target, or elsewhere. The old file is removed
+	// while the link still leads to it.
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -rf /opt/tend-cur /opt/tend-rev-1 /opt/tend-rev-2 /opt/tend-moved")
+		cfg := func(target, path string) *graph.Graph {
+			return h.graph(`
+symlink "cur" {
+  path   = "/opt/tend-cur"
+  target = "` + target + `"
+}
+
+file "conf" {
+  path       = "` + path + `"
+  content    = "port = 8080"
+  depends_on = [symlink.cur]
+}`)
+		}
+		h.sh("mkdir /opt/tend-rev-1 /opt/tend-rev-2")
+		h.apply(cfg("/opt/tend-rev-1", "/opt/tend-cur/conf"))
+		if got := summary(h.apply(cfg("/opt/tend-rev-2", "/opt/tend-rev-2/conf"))); got != "symlink.cur:update file.conf:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat /opt/tend-cur/conf; ls -A /opt/tend-rev-1"); got != "port = 8080" {
+			t.Fatalf("files: %q", got)
+		}
+		h.apply(h.graph(""))
+
+		h.sh("printf theirs > /opt/tend-rev-2/conf")
+		h.apply(cfg("/opt/tend-rev-1", "/opt/tend-cur/conf"))
+		h.apply(cfg("/opt/tend-rev-2", "/opt/tend-moved"))
+		if got := h.sh("cat /opt/tend-cur/conf /opt/tend-moved; ls -A /opt/tend-rev-1"); got != "theirsport = 8080" {
+			t.Fatalf("files: %q", got)
+		}
+	})
+}
+
 func TestDirectoryMirrorMovesIntoItself(t *testing.T) {
 	// The old destination's removal keeps the new one, which is inside it;
 	// the other way round, the new one adopts the parent the old one made.

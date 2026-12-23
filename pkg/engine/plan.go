@@ -184,8 +184,9 @@ type item struct {
 	// its record, or was applied in this run.
 	there bool
 	// deleteFirst is a record that is removed before this resource is
-	// created: the item's own old record, when its type deletes before it
-	// replaces (resource.DeleteBeforeReplace), or prior.
+	// created, right before unless another removal must wait for it: the
+	// item's own old record, when its type deletes before it replaces
+	// (resource.DeleteBeforeReplace), or prior.
 	deleteFirst *state.Record
 	// settled holds the attributes the lifecycle ignores and the config did
 	// not change, with their desired values: an update leaves them as they
@@ -201,13 +202,11 @@ func (it *item) continues() bool { return it.rec != nil && it.rec.ID == it.id }
 type planned struct {
 	plan  *Plan
 	items []*item // desired resources in dependency order
-	// first holds the records removed before items: those that left the
-	// config, replaced paths that are forgotten or under a
-	// resource.Refiller's, and the replaced and deposed records one of them
-	// must wait for. late holds the other replaced and deposed records,
-	// removed after items.
-	first   []*state.Record
-	late    []*state.Record
+	// steps holds the records to remove, in order (deleteOrder): those of
+	// steps[i] right before items[i], those of the last step after them all.
+	steps [][]*state.Record
+	// clears maps a deleteFirst record to its item.
+	clears  map[*state.Record]*item
 	actions map[string]Action // delete/forget action per record key
 	deleted map[*state.Record]bool
 	left    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
@@ -522,9 +521,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 
 	actions := map[string]Action{}
-	// removal decides what happens to rec: a resource tend adopted is only
+	// decide says what happens to rec: a resource tend adopted is only
 	// deleted when something says so.
-	removal := func(rec *state.Record) (Change, error) {
+	decide := func(rec *state.Record) (Change, error) {
 		ch := Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: Delete,
 			Ownership: rec.Ownership, Setting: e.isSetting(c, rec)}
 		if t, ok := e.Registry[rec.Type]; ok {
@@ -560,8 +559,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// the config does, so a purging directory removes what it leaves in the
 	// same apply, and so do a replaced path under a resource that puts its
 	// own back there (resource.Refiller) and one that a record going first
-	// must wait for (deleteOrder).
-	var first, late []*state.Record
+	// must wait for (deleteOrder). A deleteFirst record goes right before
+	// the item it makes way for, and a path under a resource.Redirector's
+	// before that leads elsewhere.
 	orphan := map[*state.Record]bool{}
 	for _, addr := range slices.Sorted(maps.Keys(st.Resources)) {
 		if rec := st.Resources[addr]; byAddr[addr] == nil && !taken[rec] {
@@ -569,10 +569,10 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 	// A record of a resource.DeleteLast type that leaves the config waits
-	// for the items, which may still use it (waits), unless one lists it in
+	// for the items, which may still use it, unless one lists it in
 	// triggers, now or at the last apply: that trigger reacts to its
 	// removal. A record leaving the config that a trigger lists, and a path
-	// that is forgotten or refilled, must go first (fixed).
+	// that is forgotten or refilled, must go first.
 	triggering := map[string]bool{}
 	for _, it := range items {
 		for _, src := range it.res.Triggers {
@@ -584,7 +584,15 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 		}
 	}
-	waits, fixed := map[*state.Record]bool{}, map[*state.Record]bool{}
+	last := len(items)
+	leave := map[*state.Record]removal{}
+	clears := map[*state.Record]*item{}
+	for i, it := range items {
+		if it.deleteFirst != nil {
+			leave[it.deleteFirst] = removal{at: i, by: i, clears: true}
+			clears[it.deleteFirst] = it
+		}
+	}
 	for _, rec := range allRecords(st) {
 		if taken[rec] {
 			continue
@@ -592,36 +600,57 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		t := e.Registry[rec.Type]
 		switch {
 		case (t != nil && t.ClaimsPath && (forgets(rec) || refilled(rec.ID))) || (orphan[rec] && triggering[rec.Address]):
-			fixed[rec] = true
-			first = append(first, rec)
+			leave[rec] = removal{at: 0, by: 0}
 		case orphan[rec] && t != nil && t.DeletesLast():
-			waits[rec] = true
-			late = append(late, rec)
+			leave[rec] = removal{at: last, from: last, by: last}
 		case orphan[rec]:
-			first = append(first, rec)
+			leave[rec] = removal{at: 0, by: last}
 		default:
-			late = append(late, rec)
+			leave[rec] = removal{at: last, by: last}
 		}
 	}
-	first, late = deleteOrder(c, first, late, fixed, waits, e.Registry)
+	// A path that a link leads elsewhere from now on is removed while it is
+	// still the one it was. A link changed by hand is put back first.
+	for i, it := range items {
+		if !it.typ.Redirects() || it.continues() && reflect.DeepEqual(it.desired, it.rec.Observed) {
+			continue
+		}
+		link := resource.RealEntry(it.id)
+		for rec, rm := range leave {
+			if !forgets(rec) && slices.ContainsFunc(recordPaths(c, e.Registry[rec.Type], rec), func(p string) bool {
+				return strings.HasPrefix(p, it.id+"/") || slices.Contains(resource.Links(filepath.Dir(p)), link)
+			}) {
+				rm.by = min(rm.by, i)
+				leave[rec] = rm
+			}
+		}
+	}
+	steps := deleteOrder(c, leave, last, e.Registry)
 	// announced reports whether a replace change announces the removal of
 	// rec: the item's own record, replaced.
 	announced := func(rec *state.Record) bool {
 		it, ok := byAddr[rec.Address]
 		return ok && it.rec == rec
 	}
+	// Decided before the items' changes are listed: a replace says what
+	// happens to the old one.
+	removals := map[*state.Record]Change{}
 	deleting := map[string]bool{}
-	for _, rec := range first {
-		ch, err := removal(rec)
+	for _, rec := range slices.Concat(steps...) {
+		ch, err := decide(rec)
 		if err != nil {
 			return nil, err
 		}
-		if announced(rec) {
-			continue
-		}
-		p.Changes = append(p.Changes, ch)
+		removals[rec] = ch
 		if ch.Action == Delete && orphan[rec] {
 			deleting[rec.Address] = true
+		}
+	}
+	announce := func(recs []*state.Record) {
+		for _, rec := range recs {
+			if !announced(rec) {
+				p.Changes = append(p.Changes, removals[rec])
+			}
 		}
 	}
 
@@ -658,30 +687,8 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 
-	// Decided first: a replace in items says what happens to the old one.
-	var lateChanges []Change
-	for _, rec := range late {
-		ch, err := removal(rec)
-		if err != nil {
-			return nil, err
-		}
-		// A replace change already announces the delete of the record it
-		// replaces; a deposed record is announced here.
-		if !announced(rec) {
-			lateChanges = append(lateChanges, ch)
-		}
-	}
-	for _, it := range items {
-		if rec := it.deleteFirst; rec != nil {
-			ch, err := removal(rec)
-			if err != nil {
-				return nil, err
-			}
-			// The item's own old record is announced by its Replace.
-			if rec != it.rec {
-				p.Changes = append(p.Changes, ch)
-			}
-		}
+	for i, it := range items {
+		announce(steps[i])
 		if it.change != nil {
 			p.Changes = append(p.Changes, *it.change)
 			continue
@@ -694,9 +701,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			p.Unrecorded = append(p.Unrecorded, it.res.Address())
 		}
 	}
-	p.Changes = append(p.Changes, lateChanges...)
+	announce(steps[last])
 
-	pl := &planned{plan: p, items: items, first: first, late: late, actions: actions, deleted: map[*state.Record]bool{}}
+	pl := &planned{plan: p, items: items, steps: steps, clears: clears, actions: actions, deleted: map[*state.Record]bool{}}
 	if err := e.checkRemovals(c, pl); err != nil {
 		return nil, err
 	}
@@ -714,19 +721,16 @@ func (e *Engine) checkRemovals(c *resource.Ctx, pl *planned) error {
 	for _, it := range pl.items {
 		matched[it.rec] = it.unmarked
 	}
-	recs := slices.Clone(pl.first)
-	for _, it := range pl.items {
-		if it.deleteFirst != nil {
-			recs = append(recs, it.deleteFirst)
+	c.RemovedLast = map[string]bool{}
+	// Without items, the first step is the last one too: nothing is applied
+	// before it.
+	if last := len(pl.items); last > 0 {
+		for _, rec := range pl.steps[last] {
+			c.RemovedLast[rec.Type+" "+rec.ID] = true
 		}
 	}
-	recs = append(recs, pl.late...)
-	c.RemovedLast = map[string]bool{}
-	for _, rec := range pl.late {
-		c.RemovedLast[rec.Type+" "+rec.ID] = true
-	}
 	byType := map[string][]*state.Record{}
-	for _, rec := range recs {
+	for _, rec := range slices.Concat(pl.steps...) {
 		if pl.actions[recKey(rec)] == Delete && !matched[rec] {
 			byType[rec.Type] = append(byType[rec.Type], rec)
 		}
@@ -1089,32 +1093,44 @@ func lastView(c *resource.Ctx, path string, kept map[string]bool, declared map[s
 // recKey identifies a record among current and deposed ones.
 func recKey(r *state.Record) string { return r.Address + " " + r.ID }
 
-// deleteOrder orders the records that leave the host: first are removed
-// before the desired resources are applied, late after them, once their
-// replacements exist. Each record comes before the records it depends on,
-// and before the records of the directories that hold its paths:
-// dependents, and what is inside a directory, are removed first. A
-// directory's removal deletes everything in it, and nothing in it is left
-// to remove then; creating it needed no depends_on when it existed
+// removal says when a record leaves the host, in steps: step i comes right
+// before item i, the last one after all items.
+type removal struct {
+	at   int // when it goes if nothing else matters
+	from int // it must not go sooner
+	by   int // it must not go later; this wins over from
+	// clears: it goes at the end of step at, to make way for that item.
+	clears bool
+}
+
+// deleteOrder orders the records that leave the host, those of leave, and
+// returns them by step, up to step last. Each record comes before the
+// records it depends on, and before the records of the directories that
+// hold its paths: dependents, and what is inside a directory, are removed
+// first. A directory's removal deletes everything in it, and nothing in it
+// is left to remove then; creating it needed no depends_on when it existed
 // already. Otherwise records go in reverse of the order tend created or
 // adopted them, which undoes what no depends_on can order, such as
 // instances of one for_each.
 //
-// The order holds across both lists: a late record that a record of first
-// must wait for, such as the old path of a file that moves out of a
-// directory leaving the config, is removed in first, before its
-// replacement exists. That directory would have deleted the old path before
-// the late removal ran, so waiting keeps nothing.
+// The order holds across the steps, and moves records from the step they
+// ask for:
 //
-// A late record in waits (resource.DeleteLast) waits for the items, and
-// so do the records of first it must be removed before, such as what it
-// depends on: removed first, they would take it along before the items
-// let go of it. A record of first in fixed must go first, such as a path
-// a purging directory removes once it is forgotten, and the records it
-// waits for go first with it, waits included.
-func deleteOrder(c *resource.Ctx, first, late []*state.Record, fixed, waits map[*state.Record]bool, types resource.Registry) ([]*state.Record, []*state.Record) {
-	recs := slices.Concat(first, late)
-	slices.SortFunc(recs, func(a, b *state.Record) int {
+//   - A record goes no later than one that must wait for it, such as the old
+//     path of a file that moves out of a directory leaving the config, or
+//     out of one a symlink takes the place of. It is removed before its
+//     replacement exists, but waiting would keep nothing: the directory's
+//     removal deletes it, and past that its path can lead through the
+//     symlink to another file.
+//   - A record goes no sooner than those it must wait for: what a
+//     resource.DeleteLast record depends on, removed first, would take that
+//     along before the items let go of it.
+//
+// A record that must go by a step, such as a path a purging directory
+// removes once it is forgotten, takes the records it waits for with it,
+// whatever those wait for.
+func deleteOrder(c *resource.Ctx, leave map[*state.Record]removal, last int, types resource.Registry) [][]*state.Record {
+	recs := slices.SortedFunc(maps.Keys(leave), func(a, b *state.Record) int {
 		if a.Serial != b.Serial {
 			return b.Serial - a.Serial
 		}
@@ -1168,57 +1184,56 @@ func deleteOrder(c *resource.Ctx, first, late []*state.Record, fixed, waits map[
 		visit(r)
 	}
 
-	// early holds first and everything removed before one of its records,
-	// directly or not, but for what waits with a record of waits (held).
-	early := map[*state.Record]bool{}
-	var pull func(r *state.Record)
-	pull = func(r *state.Record) {
-		if early[r] {
-			return
-		}
-		early[r] = true
+	// by is the last step each record can go at: its own, or that of a
+	// record that waits for it.
+	by := map[*state.Record]int{}
+	for _, r := range recs {
+		by[r] = leave[r].by
+	}
+	for _, r := range slices.Backward(order) {
 		for _, other := range before[r] {
-			pull(other)
+			by[other] = min(by[other], by[r])
 		}
 	}
-	for _, r := range first {
-		if fixed[r] {
-			pull(r)
-		}
+	// clears says that a record goes right before its item, at the end of
+	// the step: nothing removed after it has to go sooner.
+	clears := func(r *state.Record) bool {
+		return leave[r].clears && by[r] == leave[r].at &&
+			!slices.ContainsFunc(after[r], func(other *state.Record) bool { return by[other] == by[r] })
 	}
-	// A record of waits that nothing fixed pulled, and everything removed
-	// after it, directly or not, wait: none of those is early, or it would
-	// have pulled the record.
-	held := map[*state.Record]bool{}
-	var hold func(r *state.Record)
-	hold = func(r *state.Record) {
-		if held[r] || early[r] {
-			return
-		}
-		held[r] = true
-		for _, other := range after[r] {
-			hold(other)
-		}
-	}
-	for _, r := range late {
-		if waits[r] {
-			hold(r)
-		}
-	}
-	for _, r := range first {
-		if !held[r] {
-			pull(r)
-		}
-	}
-	var outFirst, outLate []*state.Record
+	// from is the first step each can go at: its own, or that of a record it
+	// waits for, or the one after, when that goes right before its item.
+	// at is where it goes: as asked, within from and by.
+	from, at := map[*state.Record]int{}, map[*state.Record]int{}
 	for _, r := range order {
-		if early[r] {
-			outFirst = append(outFirst, r)
-		} else {
-			outLate = append(outLate, r)
+		from[r] = min(max(from[r], leave[r].from), by[r])
+		at[r] = min(max(leave[r].at, from[r]), by[r])
+		next := from[r]
+		if clears(r) {
+			next = by[r] + 1
+		}
+		for _, other := range after[r] {
+			from[other] = max(from[other], next)
 		}
 	}
-	return outFirst, outLate
+	for _, r := range slices.Backward(order) {
+		for _, other := range before[r] {
+			at[other] = min(at[other], at[r])
+		}
+	}
+
+	steps, clearing := make([][]*state.Record, last+1), make([][]*state.Record, last+1)
+	for _, r := range order {
+		if clears(r) {
+			clearing[at[r]] = append(clearing[at[r]], r)
+		} else {
+			steps[at[r]] = append(steps[at[r]], r)
+		}
+	}
+	for i := range steps {
+		steps[i] = append(steps[i], clearing[i]...)
+	}
+	return steps
 }
 
 // recordPaths is the host paths a record manages: its ID for a type that

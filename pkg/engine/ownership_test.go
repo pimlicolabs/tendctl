@@ -559,6 +559,13 @@ To leave k4 on the host instead, set
 	if p := f.apply(moved, last); actions(p) != "kv.b:delete" || strings.Join(p.Changes[0].Takes, " ") != "k2/dep" {
 		t.Fatalf("got %+v", p.Changes)
 	}
+
+	// With nothing left in the config, no removal waits for a resource.
+	checked = nil
+	f.plan()
+	if got := strings.Join(checked, ", "); got != "k5 k4" {
+		t.Fatalf("checked %s", got)
+	}
 }
 
 // kvCheckedFirst is kvChecked with the old record deleted before its
