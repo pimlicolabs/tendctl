@@ -40,16 +40,22 @@ var uvPythonUv = uvPythonUvOf("0.14.0", "5ef099434875a9c9178db4c6d058b829f9b0619
 // uvPythonCmd is every user's python3.12.
 const uvPythonCmd = "/usr/local/bin/python3.12"
 
-// uvPythonPrepare readies h for a test of uv_python: CA certificates, which
-// tend's download of uv needs (the ubuntu and debian images have none),
-// and on a shared host the removal, once the test is done, of what uv
-// keeps at a removal (/opt/uv/python with its lock and temp files) and of
-// a command a failed test may leave.
-func uvPythonPrepare(h *host) {
+// uvCertificates installs CA certificates, which tend's download of uv
+// needs: the ubuntu and debian images have none.
+func uvCertificates(h *host) {
 	h.t.Helper()
 	if h.family == "debian" && !h.exists("/etc/ssl/certs/ca-certificates.crt") {
 		h.install("ca-certificates")
 	}
+}
+
+// uvPythonPrepare readies h for a test of uv_python: CA certificates
+// (uvCertificates), and on a shared host the removal, once the test is done, of what uv
+// keeps at a removal (/opt/uv/python with its lock and temp files) and of
+// a command a failed test may leave.
+func uvPythonPrepare(h *host) {
+	h.t.Helper()
+	uvCertificates(h)
 	h.fixture("true", "rm -rf /opt/uv "+uvPythonCmd)
 }
 
@@ -239,6 +245,7 @@ func TestUvPythonLifecycle(t *testing.T) {
 // TestUvPythonForUser: a user's Python, in their home, made by them.
 func TestUvPythonForUser(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		uvPythonPrepare(h)
 		h.user("tester")
 		h.apply(h.graph(uvPythonUv))
@@ -538,7 +545,7 @@ func TestUvPythonToolNeedsIt(t *testing.T) {
 		cfg := func(version string) *graph.Graph { return uvPythonEveryUser(h, uvPythonUv, version) }
 		runs := func(tool string) {
 			t.Helper()
-			if out, err := h.root(tool + " hi 2>&1").CombinedOutput(); err != nil || !strings.Contains(string(out), "hi") {
+			if out, err := h.try(tool + " hi"); err != nil || !strings.Contains(out, "hi") {
 				t.Fatalf("%s: %v: %s", tool, err, out)
 			}
 		}

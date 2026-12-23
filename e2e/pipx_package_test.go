@@ -744,6 +744,7 @@ func TestPipxPackageInTheSameApply(t *testing.T) {
 		if pipxEL(h, "8", "9") {
 			t.Skip("EL8 and EL9 have no pipx package")
 		}
+		h.absent("pipx", "epel-release")
 		// The tool of each family in depends_on: the other family's adds
 		// nothing. EL10's pipx is EPEL's.
 		g := h.graph(`
@@ -781,8 +782,7 @@ pipx_package "cow" {
 		if got := h.sh("stat -c %U /home/tend-dev/.local/bin; /home/tend-dev/.local/bin/pycowsay moo"); !strings.HasPrefix(got, "tend-dev\n") || !strings.Contains(got, "moo") {
 			t.Fatalf("got %q", got)
 		}
-		// The host may have had the packages before: they stay.
-		if got := summary(h.apply(h.graph(removed("apt_package.pipx", "forget") + removed("dnf_package.pipx", "forget") + removed("dnf_package.epel", "forget")))); !strings.Contains(got, "pipx_package.cow:delete") {
+		if got := summary(h.apply(h.graph(""))); !strings.Contains(got, "pipx_package.cow:delete") {
 			t.Fatalf("got %s", got)
 		}
 		if h.exists("/home/tend-dev") {

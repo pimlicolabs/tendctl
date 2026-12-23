@@ -120,9 +120,7 @@ func TestSELinuxPortInstallsSemanageFirst(t *testing.T) {
 		if !h.selinux() {
 			t.Skip("SELinux is disabled on this host")
 		}
-		if h.root("command -v semanage").Run() == nil {
-			t.Skip("semanage is installed")
-		}
+		h.absent("policycoreutils-python-utils")
 		spModule(h)
 		g := h.graph(`
 dnf_package "semanage" {

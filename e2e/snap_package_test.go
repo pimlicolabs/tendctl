@@ -57,15 +57,15 @@ type snapState struct {
 // installed.
 func snapList(h *host, name string) (s snapState, ok bool) {
 	h.t.Helper()
-	out, err := h.root("snap list " + name).CombinedOutput()
+	out, err := h.try("snap list " + name)
 	if err != nil {
-		if !strings.Contains(string(out), "no matching snaps installed") {
+		if !strings.Contains(out, "no matching snaps installed") {
 			h.t.Fatalf("snap list %s: %v: %s", name, err, out)
 		}
 		return s, false
 	}
 	// Name  Version  Rev  Tracking  Publisher  Notes
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	lines := strings.Split(strings.TrimSpace(out), "\n")
 	f := strings.Fields(lines[len(lines)-1])
 	if len(lines) != 2 || len(f) != 6 || f[0] != name {
 		h.t.Fatalf("snap list %s: %s", name, out)
@@ -74,8 +74,8 @@ func snapList(h *host, name string) (s snapState, ok bool) {
 }
 
 func snapGet(h *host, name, key string) (string, bool) {
-	out, err := h.root("snap get " + name + " " + key).CombinedOutput()
-	return strings.TrimSpace(string(out)), err == nil
+	out, err := h.try("snap get " + name + " " + key)
+	return strings.TrimSpace(out), err == nil
 }
 
 // snapApplyErr applies g and returns its error.
@@ -96,14 +96,14 @@ func snapDrift(t *testing.T, h *host, g *graph.Graph, attr string) {
 	}
 }
 
-// TestSnapPackageInTheSameApply installs snapd and a snap in one apply,
-// where snapd is not installed yet (Debian, Fedora, EL; EL takes it from
-// EPEL).
+// TestSnapPackageInTheSameApply installs snapd and a snap in one apply (EL
+// takes snapd from EPEL).
 func TestSnapPackageInTheSameApply(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		if h.exists("/usr/bin/snap") {
-			t.Skip("snapd is installed already")
+		if h.os.ID == "ubuntu" {
+			t.Skip("Ubuntu's droplet image has snapd")
 		}
+		h.absent("snapd", "epel-release")
 		snapForget(h, "hello-world")
 		g := h.graph(`
 apt_package "snapd" {
@@ -113,9 +113,6 @@ apt_package "snapd" {
 dnf_package "epel" {
   when = host.os.family == "rhel" && host.os.id != "fedora"
   name = "epel-release"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 dnf_package "snapd" {
   when       = host.os.family == "rhel"

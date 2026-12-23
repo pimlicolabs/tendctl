@@ -798,11 +798,7 @@ sysctl "b" {
 // systemd-modules-load has loaded it.
 func TestSysctlSurvivesReboot(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		// Fedora 45 and EL9 have it in kernel-modules-core, EL8 in
-		// kernel-core; AlmaLinux 10 in kernel-modules-extra.
-		if h.family == "rhel" && h.root("modprobe -n br_netfilter").Run() != nil {
-			h.install("kernel-modules-$(uname -r)", "kernel-modules-extra-$(uname -r)")
-		}
+		kmModulesExtra(h)
 		if h.root("test -d /sys/module/br_netfilter").Run() == nil {
 			t.Skip("br_netfilter is loaded already")
 		}

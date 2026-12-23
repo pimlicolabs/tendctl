@@ -47,17 +47,10 @@ git_config "helper" {
 			t.Fatalf("deleted: %q", got)
 		}
 
-		if h.shared {
-			return // the rest removes git by hand
-		}
 		// git gone: the key cannot be unset while the file that holds it is
 		// there, and is gone with it.
 		h.apply(g)
-		if h.family == "rhel" {
-			h.sh("dnf remove -y -q git-core >/dev/null")
-		} else {
-			h.sh(aptWait + "w apt-get remove -y -q git >/dev/null")
-		}
+		h.absent(gitCore(h))
 		err := akApplyErr(h, h.graph(""))
 		if want := `git is needed to remove git_config "tend-git: `; err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v", err)
@@ -139,6 +132,7 @@ git_repo "app" {
 // stays.
 func TestGitRepoReplaced(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		gitCheckout(h)
 		const app, moved = "/home/tend-git/app", "/home/tend-git/moved"
@@ -268,24 +262,17 @@ cd ~/work && git commit -q --allow-empty -m three && git push -q origin main`)
 // TestGitInstalledInTheSameApply: a checkout and a global config that are
 // there while git is not are adopted by the apply that installs git; a key
 // that turns out not to be set is tend's own. So is a checkout whose user
-// the apply creates again. Containers only: it removes git.
+// the apply creates again. Containers only: it deletes its login user by
+// hand.
 func TestGitInstalledInTheSameApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		if h.shared {
-			t.Skip("removes git: a droplet may need it")
+			t.Skip("deletes a login user by hand: containers only")
 		}
 		h.install(gitCore(h))
 		gitCheckout(h)
 		h.as("tend-git", "git config --global user.email orig@tend.test")
-		removeGit := func() {
-			t.Helper()
-			if h.family == "rhel" {
-				h.sh("dnf remove -y -q git-core >/dev/null")
-			} else {
-				h.sh(aptWait + "w apt-get remove -y -q git >/dev/null")
-			}
-		}
-		removeGit()
+		h.absent(gitCore(h))
 
 		cfg := func(deps string) string {
 			return `
@@ -328,7 +315,7 @@ git_repo "app" {
 		}
 
 		// git removed by hand: the plan still works, and shows it.
-		removeGit()
+		h.absent(gitCore(h))
 		if got := summary(h.plan(g)); !strings.HasSuffix(got, "git_config.email:update git_config.name:update git_repo.app:update") {
 			t.Fatalf("got %s", got)
 		}
@@ -550,7 +537,7 @@ git_repo "app" {
 		// state is the directory's owner and mode, and what is in it.
 		state := func() string {
 			t.Helper()
-			return strings.Join(strings.Fields(h.sh("stat -c '%U %a' "+app+" 2>/dev/null; ls -A "+app+" 2>/dev/null || true")), " ")
+			return strings.Join(strings.Fields(h.sh("stat -c '%U %a' "+app+" 2>/dev/null; LC_ALL=C ls -A "+app+" 2>/dev/null || true")), " ")
 		}
 		want := func(what string) {
 			t.Helper()

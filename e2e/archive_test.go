@@ -172,6 +172,7 @@ archive %q {
 // each file's SHA-256 and path, in byte order.
 func archiveListing(h *host, dir string) string {
 	h.t.Helper()
+	h.findutils()
 	return h.sh("cd " + dir + " && stat -c '%a %U %G' . && find . -mindepth 1 -printf '%P %y %m %u %g -> %l\\n' | sed 's/ -> $//' | LC_ALL=C sort && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2")
 }
 
@@ -202,6 +203,7 @@ func changedDrift(p *engine.Plan, addr string) []string {
 
 func TestArchiveLifecycle(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		const dir = "/opt/tend-e2e-app"
 		v1, v1sum := putArchive(h, "app-1.tgz", gzipOf(tarOf(t, []archiveEntry{
 			{name: "app-1.0/bin/tool", mode: 0o755, body: "#!/bin/sh\necho 1.0\n"},
@@ -291,6 +293,7 @@ share/other.txt f 644 daemon daemon
 
 func TestArchiveFormats(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		bz2, err := os.ReadFile("../pkg/resources/testdata/archive-tree.tar.bz2")
 		if err != nil {
 			t.Fatal(err)
@@ -448,6 +451,7 @@ func TestArchiveRejects(t *testing.T) {
 // and what the archive does not have. Only the extracted entries go.
 func TestArchiveAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		const dir = "/opt/tend-e2e-app"
 		h.fixture("mkdir -p "+dir+"/bin "+dir+"/share "+dir+"/conf && cd "+dir+
 			" && printf old > bin/tool && chmod 0700 bin/tool && printf local > conf/local.cfg && chown daemon:daemon .",
@@ -678,6 +682,7 @@ func TestArchiveLinkInPlaceOfDirectory(t *testing.T) {
 // one: the old archive's removal keeps the new one.
 func TestArchiveMovesIntoItself(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		const dir = "/opt/tend-e2e-nest"
 		h.fixture("true", "rm -rf "+dir)
 		src, sum := putArchive(h, "nest.tar", tarOf(t, []archiveEntry{{name: "a", mode: 0o644, body: "a"}}))

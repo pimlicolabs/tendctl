@@ -163,6 +163,7 @@ func wantMirror(t *testing.T, src, dest string) (string, map[string]string) {
 // line per entry, and the SHA-256 of each file.
 func hostMirror(h *host, dest string) (string, map[string]string) {
 	h.t.Helper()
+	h.findutils()
 	lines := strings.Split(strings.TrimSuffix(h.sh("find "+dest+" -printf '%y %m %p %l\\n'"), "\n"), "\n")
 	slices.Sort(lines)
 	sums := map[string]string{}
@@ -800,6 +801,7 @@ func TestDirectoryMirrorMovesIntoItself(t *testing.T) {
 	// The old destination's removal keeps the new one, which is inside it;
 	// the other way round, the new one adopts the parent the old one made.
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.fixture("true", "rm -rf /opt/tend-nest /opt/tend-up")
 		src := t.TempDir()
 		mirrorSource(t, src, "f:a.conf", "f:sub/b.conf", "l:l:a.conf")
@@ -989,6 +991,7 @@ func TestDirectoryMirrorKeepsExcludedHostFiles(t *testing.T) {
 	// purge_exclude: it is neither purged nor shown as changed outside
 	// tend. A stray file still is.
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		const dest = "/opt/tend-mirror-py"
 		h.fixture("true", "rm -rf "+dest)
 		src := t.TempDir()

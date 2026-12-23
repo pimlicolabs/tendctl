@@ -241,7 +241,7 @@ func newSSHHost(t *testing.T) *host {
 			t.Errorf("remove what the test applied: %v", err)
 		}
 		for _, cmd := range slices.Backward(h.undo) {
-			if out, err := h.root(cmd).CombinedOutput(); err != nil {
+			if out, err := h.try(cmd); err != nil {
 				t.Errorf("remove fixture: %s: %v: %s", cmd, err, out)
 			}
 		}
@@ -276,11 +276,24 @@ func (h *host) readOS() {
 // sh runs a shell command as root on the host and returns its output.
 func (h *host) sh(cmd string) string {
 	h.t.Helper()
-	out, err := h.root(cmd).CombinedOutput()
+	out, err := h.try(cmd)
 	if err != nil {
 		h.t.Fatalf("%s: %v: %s", cmd, err, out)
 	}
-	return string(out)
+	return out
+}
+
+// try runs a shell command as root on the host and returns its output,
+// standard output and standard error in one. The host joins them, so that
+// what sudo or ssh itself writes to standard error stays out of the output
+// and goes into the error: sudo-rs writes a line break there after it has
+// read the password.
+func (h *host) try(cmd string) (string, error) {
+	out, err := h.root("exec 2>&1; " + cmd).Output()
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok && len(ee.Stderr) > 0 {
+		err = fmt.Errorf("%w: %s", err, bytes.TrimSpace(ee.Stderr))
+	}
+	return string(out), err
 }
 
 // fixture runs a shell command that prepares the host, and on a shared host
@@ -323,11 +336,52 @@ func (h *host) install(pkgs ...string) {
 	list := strings.Join(pkgs, " ")
 	switch h.family {
 	case "debian":
-		h.sh(aptWait + "w apt-get update -q >/dev/null && w apt-get install -y -q " + list + " >/dev/null")
+		h.sh(aptWait + "w apt-get update -q && w apt-get install -y -q " + list)
 	case "rhel":
-		h.sh("dnf install -y -q " + list + " >/dev/null")
+		h.sh("dnf install -y -q " + list)
 	default:
 		h.t.Fatalf("no package manager for %s", h.os.ID)
+	}
+}
+
+// findutils installs find for a test that runs it: EL8's container image has
+// none, every droplet's has it.
+func (h *host) findutils() {
+	h.t.Helper()
+	if !h.shared && h.root("command -v find").Run() != nil {
+		h.install("findutils")
+	}
+}
+
+// absent removes packages with the host's package manager, outside tend, and
+// fails the test when one stays: for a test that needs a host without them,
+// which another test may have installed on a shared host. Names are patterns
+// for dpkg-query and rpm, and need not be packages of the host's family. What
+// depends on a package goes with it, so a test installs all it needs itself.
+func (h *host) absent(pkgs ...string) {
+	h.t.Helper()
+	var names []string
+	for _, p := range pkgs {
+		names = append(names, quote(p))
+	}
+	list, remove := "", ""
+	switch h.family {
+	case "debian":
+		list = "dpkg-query -W -f='${db:Status-Status} ${Package}\n' " + strings.Join(names, " ") + " 2>/dev/null | sed -n 's/^installed //p'"
+		remove = aptWait + "w apt-get remove -y -q "
+	case "rhel":
+		list = "rpm -qa --qf '%{NAME}\n' " + strings.Join(names, " ")
+		remove = "dnf remove -y -q "
+	default:
+		h.t.Fatalf("no package manager for %s", h.os.ID)
+	}
+	installed := strings.Fields(h.sh(list))
+	if len(installed) == 0 {
+		return
+	}
+	h.sh(remove + strings.Join(installed, " "))
+	if left := strings.Fields(h.sh(list)); len(left) > 0 {
+		h.t.Fatalf("still installed after their removal: %q", left)
 	}
 }
 
@@ -362,7 +416,7 @@ func (h *host) reboot() {
 		}
 	}
 	if h.root("command -v cloud-init").Run() == nil {
-		out, err := h.root("cloud-init status --wait").CombinedOutput()
+		out, err := h.try("cloud-init status --wait")
 		if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee.ExitCode() == 2 {
 			// cloud-init 23.4 and later: done, with recoverable errors, such
 			// as deprecated keys.

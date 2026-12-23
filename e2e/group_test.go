@@ -18,7 +18,7 @@ import (
 // ok false when getent exits 2: no such group.
 func groupEntry(h *host, name string) (gid, members string, ok bool) {
 	h.t.Helper()
-	out, err := h.root("getent group " + name).CombinedOutput()
+	out, err := h.try("getent group " + name)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 2 {
 		return "", "", false
@@ -26,7 +26,7 @@ func groupEntry(h *host, name string) (gid, members string, ok bool) {
 	if err != nil {
 		h.t.Fatalf("getent group %s: %v: %s", name, err, out)
 	}
-	f := strings.Split(strings.TrimSuffix(string(out), "\n"), ":")
+	f := strings.Split(strings.TrimSuffix(out, "\n"), ":")
 	if len(f) != 4 || f[0] != name {
 		h.t.Fatalf("getent group %s: %q", name, out)
 	}

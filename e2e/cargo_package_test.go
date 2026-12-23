@@ -679,22 +679,17 @@ symlink "rustc" {
 
 func TestCargoPackageInOneApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.absent("cargo")
 		// The tool of each family in depends_on: the other family's adds
 		// nothing.
 		g := h.graph(`
 apt_package "cargo" {
   when = host.os.family == "debian"
   name = "cargo"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 dnf_package "cargo" {
   when = host.os.family == "rhel"
   name = "cargo"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 user "dev" {
   name = "tend-dev"
@@ -979,7 +974,7 @@ func TestCargoPackageSELinuxRebuilds(t *testing.T) {
 			if got := h.sh("stat -c %C " + path); !strings.Contains(got, ":bin_t:") {
 				t.Errorf("%s: label %q", what, got)
 			}
-			if out, err := h.root("systemd-run --wait --quiet -p Type=oneshot " + path).CombinedOutput(); err != nil {
+			if out, err := h.try("systemd-run --wait --quiet -p Type=oneshot " + path); err != nil {
 				t.Errorf("%s: a service running %s: %v: %s", what, path, err, out)
 			}
 		}

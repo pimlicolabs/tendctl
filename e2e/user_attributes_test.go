@@ -66,7 +66,7 @@ func uaGroups(h *host, name string) string {
 // uaGone fails the test unless the NSS database has no entry for key.
 func uaGone(h *host, db, key string) {
 	h.t.Helper()
-	if out, err := h.root("getent " + db + " " + key).CombinedOutput(); err == nil {
+	if out, err := h.try("getent " + db + " " + key); err == nil {
 		h.t.Fatalf("%s %s still exists: %s", db, key, out)
 	}
 }
@@ -289,7 +289,7 @@ user "old" {
 		}
 		converged()
 		// The password it had is kept nowhere.
-		if out, err := h.root("grep -r tendsalt0 /var/lib/tend").CombinedOutput(); err == nil {
+		if out, err := h.try("grep -r tendsalt0 /var/lib/tend"); err == nil {
 			t.Fatalf("the old password hash is kept: %s", out)
 		}
 

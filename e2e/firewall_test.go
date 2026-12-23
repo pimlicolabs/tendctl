@@ -34,22 +34,21 @@ func fwInstalled(h *host) bool {
 }
 
 // fwInstall installs the host's firewall tool, as a fixture: removed,
-// with its configuration, after the test when the test installed it. It
-// reports whether it did.
-func fwInstall(h *host) bool {
+// with its configuration, after the test when the test installed it.
+func fwInstall(h *host) {
 	h.t.Helper()
 	if fwInstalled(h) {
-		return false
+		return
 	}
 	switch h.family {
 	case "debian":
 		h.fixture(aptWait+"w apt-get update -q >/dev/null && w apt-get install -y -q ufw >/dev/null",
 			aptWait+"w apt-get purge -y -q ufw >/dev/null; rm -rf /etc/ufw")
 	default:
+		kmModulesExtra(h)
 		h.fixture("dnf install -y -q firewalld >/dev/null",
 			"systemctl disable --now firewalld >/dev/null 2>&1; dnf remove -y -q firewalld >/dev/null; rm -rf /etc/firewalld")
 	}
-	return true
 }
 
 // fwdRunning reports whether firewalld runs.
@@ -189,13 +188,22 @@ func fwLoadErr(h *host, src string) string {
 	return ""
 }
 
+// fwAbsent removes the host's firewall tool for a test that installs it.
+// Ubuntu's droplet image has ufw, which other tests need: it skips there.
+func fwAbsent(h *host) {
+	h.t.Helper()
+	if h.shared && h.os.ID == "ubuntu" {
+		h.t.Skip("Ubuntu's droplet image has ufw")
+	}
+	h.absent("ufw", "firewalld")
+}
+
 // TestFirewallInstallsToolFirst: the tool and a firewall_port in one
 // apply, through a depends_on that names each family's tool.
 func TestFirewallInstallsToolFirst(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		if fwInstalled(h) {
-			t.Skip("the firewall's tool is installed")
-		}
+		fwAbsent(h)
+		kmModulesExtra(h)
 		// dnf_package's removal takes along the dependencies nothing needs,
 		// ipset among them, whose %preun refuses while the kernel has xt_set
 		// loaded and rmmod fails: always in a container on a host that
@@ -451,9 +459,8 @@ firewall_port "smtp6" {
 // are purged.
 func TestFirewallPortToolRemovedByHand(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		if !fwInstall(h) {
-			t.Skip("the firewall's tool was installed before: the test would remove it")
-		}
+		fwAbsent(h)
+		fwInstall(h)
 		h.apply(h.graph(`
 firewall_port "telnet" {
   port = 23
@@ -877,7 +884,7 @@ func fwOff(h *host) {
 	}
 	h.fixture(off, strings.Join(append(undo, "true"), " && "))
 	h.t.Cleanup(func() {
-		if out, err := h.root(off).CombinedOutput(); err != nil {
+		if out, err := h.try(off); err != nil {
 			h.t.Errorf("turn the firewall off: %v: %s", err, out)
 		}
 	})

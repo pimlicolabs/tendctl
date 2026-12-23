@@ -47,11 +47,11 @@ func (h *host) rpmRepo() {
 // rpmEVR returns the installed EVRs of a package as rpm prints them, or ""
 // when it is not installed.
 func rpmEVR(h *host, pkg string) string {
-	out, err := h.root("rpm -q --qf '%{EVR} ' " + pkg).CombinedOutput()
+	out, err := h.try("rpm -q --qf '%{EVR} ' " + pkg)
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(out)
 }
 
 // rpmReason returns dnf's install reason for an installed package, lower
@@ -228,9 +228,7 @@ dnf_package "test" {
 // own repositories and adopts one every host has.
 func TestDnfPackageFromDistroRepo(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
-		if rpmEVR(h, "dos2unix") != "" {
-			t.Skip("dos2unix is installed")
-		}
+		h.absent("dos2unix")
 		g := h.graph(`
 dnf_package "dos2unix" {
   name = "dos2unix"
@@ -789,12 +787,12 @@ dnf_package "test" {
   name = "tend-test"
 }`)
 		var waits []string
-		var release []byte
+		var release string
 		var releaseErr error
 		if _, err := h.target.Apply(context.Background(), g, h.plan(g), func(e engine.Event) {
 			if e.Kind == "log" && strings.HasPrefix(e.Message, "waiting: ") {
 				if waits = append(waits, e.Message); len(waits) == 1 {
-					release, releaseErr = h.root("touch /tmp/tend-test-slow.release").CombinedOutput()
+					release, releaseErr = h.try("touch /tmp/tend-test-slow.release")
 				}
 			}
 		}); err != nil {
