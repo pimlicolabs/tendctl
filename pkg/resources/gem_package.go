@@ -18,7 +18,7 @@ type GemPackageSpec struct {
 	Name    string `hcl:"name" json:"name" doc:"Gem name, such as \"rake\"."`
 	Version string `hcl:"version" json:"version" doc:"Exact version, as gem list shows it, such as \"13.2.1\" or \"2.0.0.rc1\". Other versions may be installed beside it, and the gem's commands run the highest; two versions are two resources. Changing it installs the new version, then removes the old one."`
 	User    string `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user, running gem as them: in RubyGems' user directory (~/.local/share/gem/ruby/..., or ~/.gem/ruby/... when ~/.gem exists), with its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user, as root, with its commands in /usr/local/bin."`
-	Source  string `hcl:"source,optional" json:"source,omitempty" doc:"Install from this .gem file instead of the gem sources, such as a download resource's path. It must hold this gem at this version; its dependencies come from the sources, or from .gem files beside it. List what makes the file in triggers, so that a rebuilt file is installed."`
+	Source  string `hcl:"source,optional" json:"source,omitempty" doc:"Install from this .gem file instead of the gem sources, such as a download resource's path. It must hold this gem at this version; its dependencies come from the sources, or from .gem files beside it. List what makes the file in triggered_by, so that a rebuilt file is installed."`
 }
 
 var (
@@ -67,7 +67,7 @@ type gemImpl struct{}
 
 // GemPackage manages one version of a Ruby gem.
 var GemPackage = resource.Define[GemPackageSpec, gemObserved, struct{}]("gem_package",
-	"One version of a Ruby gem, installed with the distribution's gem command: for every user, as root, where gem installs as root (/var/lib/gems/<ruby version> on the Debian family, /usr/local/share/gems on the RHEL family), with its commands in /usr/local/bin; or for one user, as them, in RubyGems' user directory, with its commands in ~/.local/bin. A version that Ruby or a distribution package already provides counts as installed. tend checks that its files and commands are in place and its native extensions are built for the Ruby that runs, and reinstalls it otherwise. Another program at one of its commands' paths is never overwritten or removed: the install fails, and leaves none of the gems it added. A change in triggers reinstalls it. Removing it uninstalls that version, unless other gems depend on it; the dependencies gem installed with it stay, as does what Ruby or a distribution package provides.",
+	"One version of a Ruby gem, installed with the distribution's gem command: for every user, as root, where gem installs as root (/var/lib/gems/<ruby version> on the Debian family, /usr/local/share/gems on the RHEL family), with its commands in /usr/local/bin; or for one user, as them, in RubyGems' user directory, with its commands in ~/.local/bin. A version that Ruby or a distribution package already provides counts as installed. tend checks that its files and commands are in place and its native extensions are built for the Ruby that runs, and reinstalls it otherwise. Another program at one of its commands' paths is never overwritten or removed: the install fails, and leaves none of the gems it added. A change in triggered_by reinstalls it. Removing it uninstalls that version, unless other gems depend on it; the dependencies gem installed with it stay, as does what Ruby or a distribution package provides.",
 	false, gemImpl{})
 
 func (gemImpl) ID(s *GemPackageSpec) string {

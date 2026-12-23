@@ -563,8 +563,8 @@ go_package "tagged" {
 		// by a trigger as installed: with no tags, not GOFLAGS'.
 		h.sh(goAsRoot("GOBIN=/usr/local/bin go install -tags= example.com/tagged@v1.0.0"))
 		held := `
-  tags     = ["other"]
-  triggers = [file.stamp]
+  tags         = ["other"]
+  triggered_by = [file.stamp]
   lifecycle {
     ignore_changes = ["tags"]
   }`
@@ -594,8 +594,8 @@ file "stamp" {
   content = "` + stamp + `"
 }
 go_package "hello" {
-  package  = "example.com/hello"
-  triggers = [file.stamp]
+  package      = "example.com/hello"
+  triggered_by = [file.stamp]
 }`)
 		}
 		// v1.0.0, unpinned: a version older than the latest, v1.1.0.

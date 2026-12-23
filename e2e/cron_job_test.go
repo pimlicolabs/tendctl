@@ -557,7 +557,7 @@ exec "load" {
   command      = "crontab -u tend-cron /etc/tend-app.cron"
   unless       = "crontab -u tend-cron -l"
   irreversible = true
-  triggers     = [file.cron]
+  triggered_by = [file.cron]
 }
 cron_job "backup" {
   name       = "backup"
@@ -1139,7 +1139,7 @@ exec "log" {
   command      = "echo ran >> /opt/tend-cron-log"
   creates      = "/opt/tend-cron-log"
   irreversible = true
-  triggers     = [` + triggers + `]
+  triggered_by = [` + triggers + `]
 }
 ` + cronPackages
 		}

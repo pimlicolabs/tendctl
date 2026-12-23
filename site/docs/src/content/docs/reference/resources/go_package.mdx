@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A Go program built with go install: for every user, as root, into `/usr/local/bin`; or for one user, as them, into `~/.local/bin`.
 
-go must be on PATH first: Go's own archive or a versioned Debian toolchain is linked as `/usr/local/bin/go`. tend reads the package, version and build tags a program was built from out of the binary itself, so a program replaced or rebuilt by hand shows as drift. The host's Go configuration (go env: GOPROXY, GOPRIVATE, GOTOOLCHAIN) applies. A change in triggers rebuilds it.
+go must be on PATH first: Go's own archive or a versioned Debian toolchain is linked as `/usr/local/bin/go`. tend reads the package, version and build tags a program was built from out of the binary itself, so a program replaced or rebuilt by hand shows as drift. The host's Go configuration (go env: GOPROXY, GOPRIVATE, GOTOOLCHAIN) applies. A change in `triggered_by` rebuilds it.
 
 Removing it deletes the program, unless another package's has taken its place.
 
@@ -28,7 +28,7 @@ go_package "gopls" {
 
 ## Attributes
 
-It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggers`](/docs/reference/meta-arguments/#triggers).
+It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by).
 
 <Attribute type="string" required>
 

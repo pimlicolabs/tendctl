@@ -1482,7 +1482,7 @@ file "rules" {
   content = "` + content + `"
 }
 firewall "fw" {
-  triggers = [file.rules]
+  triggered_by = [file.rules]
 }`)
 		}
 		// Applied first, so the firewall finds it.
@@ -1544,8 +1544,8 @@ firewall_port "ssh" {
   port = 22
 }
 firewall "fw" {
-  depends_on = [firewall_port.ssh]
-  triggers   = [file.note]
+  depends_on   = [firewall_port.ssh]
+  triggered_by = [file.note]
 }`)
 		}
 		refused := func(note string, want ...string) {
@@ -1624,7 +1624,7 @@ firewall "fw" {
 	})
 }
 
-// TestFirewallTrigger: a change in triggers reloads the saved rules,
+// TestFirewallTrigger: a change in triggered_by reloads the saved rules,
 // dropping one made live by hand.
 func TestFirewallTrigger(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
@@ -1644,8 +1644,8 @@ firewall_port "https" {
   port = 443
 }
 firewall "fw" {
-  depends_on = [firewall_port.ssh]
-  triggers   = [file.rules]
+  depends_on   = [firewall_port.ssh]
+  triggered_by = [file.rules]
 }`)
 		}
 		h.apply(cfg("one"))

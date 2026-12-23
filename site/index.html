@@ -175,9 +175,9 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 }
 
 <span class="k">systemd_service</span> <span class="s">"caddy"</span> {
-  <span class="a">name</span>       = <span class="s">"caddy"</span>
-  <span class="a">depends_on</span> = [apt_package.caddy]
-  <span class="a">triggers</span>   = [file.caddyfile]   <span class="c"># restart when the Caddyfile changes</span>
+  <span class="a">name</span>         = <span class="s">"caddy"</span>
+  <span class="a">depends_on</span>   = [apt_package.caddy]
+  <span class="a">triggered_by</span> = [file.caddyfile]   <span class="c"># restart when the Caddyfile changes</span>
 }</pre>
 </div>
 <div data-panel="dev" hidden>
@@ -229,7 +229,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <div data-panel="service">
 <div style="display: flex; flex-direction: column; gap: 16px">
 <h3 style="margin: 0; font-size: 21px; font-weight: 600">A service and its config, wired together</h3>
-<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">A reference orders resources; <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">triggers</code> restarts Caddy only when its file actually changed. Templates use the same HCL syntax as the config.</p>
+<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">A reference orders resources; <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">triggered_by</code> restarts Caddy only when its file actually changed. Templates use the same HCL syntax as the config.</p>
 <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">Delete the three blocks and apply: the package, the file and the unit are gone.</p>
 </div>
 </div>

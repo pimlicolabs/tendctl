@@ -25,7 +25,7 @@ type Field struct {
 
 // MetaArguments are the attribute and block names every resource block
 // takes in configs. Spec attributes cannot use them.
-var MetaArguments = []string{"depends_on", "triggers", "when", "for_each", "lifecycle"}
+var MetaArguments = []string{"depends_on", "triggered_by", "triggers", "when", "for_each", "lifecycle"}
 
 // Fields lists the attributes of a spec struct type.
 func Fields(spec reflect.Type) []Field {

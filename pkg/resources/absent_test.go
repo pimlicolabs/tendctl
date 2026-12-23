@@ -126,7 +126,7 @@ func after(addrs ...string) func(*graph.Resource) {
 }
 
 func triggeredBy(addrs ...string) func(*graph.Resource) {
-	return func(r *graph.Resource) { r.Triggers = addrs }
+	return func(r *graph.Resource) { r.TriggeredBy = addrs }
 }
 
 func (h *absentHost) plan(rs ...graph.Resource) (*engine.Plan, error) {

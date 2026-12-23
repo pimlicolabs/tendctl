@@ -20,7 +20,7 @@ import (
 // SELinuxFileContextSpec is a local SELinux file context: a type for the
 // paths a regular expression matches, or an equivalence.
 type SELinuxFileContextSpec struct {
-	Path  string `hcl:"path" json:"path" doc:"The paths, as semanage's file spec: a regular expression matched against whole paths, such as \"/srv/www(/.*)?\" for /srv/www and everything in it, starting with a fixed directory. It covers the paths it matches and everything in them. Of two local mappings matching a path, the one added last wins: give a more specific mapping inside another's (a longer fixed start, or an exact path) that one in triggers, so it comes after it and wins again whenever it changes. Two mappings to different types that match the same path, neither more specific, fail the plan. With equal, a plain absolute path."`
+	Path  string `hcl:"path" json:"path" doc:"The paths, as semanage's file spec: a regular expression matched against whole paths, such as \"/srv/www(/.*)?\" for /srv/www and everything in it, starting with a fixed directory. It covers the paths it matches and everything in them. Of two local mappings matching a path, the one added last wins: give a more specific mapping inside another's (a longer fixed start, or an exact path) that one in triggered_by, so it comes after it and wins again whenever it changes. Two mappings to different types that match the same path, neither more specific, fail the plan. With equal, a plain absolute path."`
 	Type  string `hcl:"type,optional" json:"type,omitempty" doc:"The SELinux type they get, such as \"httpd_sys_content_t\"; \"<<none>>\" makes relabeling leave them alone. Set type or equal."`
 	Equal string `hcl:"equal,optional" json:"equal,omitempty" doc:"Label path and everything in it as the same paths under this directory are labeled (semanage fcontext -e), such as \"/var/lib/containers\" for container storage moved to path = \"/data/containers\". No other selinux_file_context can be under path: map the same path under equal instead. Set type or equal."`
 }
@@ -132,7 +132,7 @@ type selinuxFileContextImpl struct{}
 // SELinuxFileContext maps paths to an SELinux type, or to the labels of
 // another directory, and relabels them.
 var SELinuxFileContext = resource.Define[SELinuxFileContextSpec, selinuxFileContextObserved, struct{}]("selinux_file_context",
-	"An SELinux file context (semanage fcontext): the type of the paths a regular expression matches, or a directory whose labels a path and everything in it share; the paths that exist are relabeled to it (restorecon). Plans count the covered paths whose label is not the policy's, and applies relabel them. A path made later takes its directory's label: list the resources that make covered paths in triggers, so their changes are relabeled. Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first. Removing it deletes the mapping and relabels the paths as the policy says.",
+	"An SELinux file context (semanage fcontext): the type of the paths a regular expression matches, or a directory whose labels a path and everything in it share; the paths that exist are relabeled to it (restorecon). Plans count the covered paths whose label is not the policy's, and applies relabel them. A path made later takes its directory's label: list the resources that make covered paths in triggered_by, so their changes are relabeled. Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first. Removing it deletes the mapping and relabels the paths as the policy says.",
 	false, selinuxFileContextImpl{})
 
 func (selinuxFileContextImpl) ID(s *SELinuxFileContextSpec) string { return s.Path }
@@ -241,9 +241,9 @@ func (selinuxFileContextImpl) Delete(c *resource.Ctx, s *SELinuxFileContextSpec,
 }
 
 // Trigger relabels the covered paths, such as those a resource in
-// triggers made after the mapping, which took their directory's label.
+// triggered_by made after the mapping, which took their directory's label.
 // First it adds the mapping again if one added since shadows it: a mapping
-// in triggers that was created or replaced is the newest, and wins.
+// in triggered_by that was created or replaced is the newest, and wins.
 func (selinuxFileContextImpl) Trigger(c *resource.Ctx, s *SELinuxFileContextSpec) error {
 	roots, err := s.covered()
 	if err != nil {

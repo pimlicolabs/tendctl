@@ -8,9 +8,9 @@ python_venv "app" {
 }
 
 pip_package "requests" {
-  venv     = python_venv.app.path
-  name     = "requests"
-  version  = "2.32.3"
-  extras   = ["socks"]
-  triggers = [python_venv.app] # install again when the environment is rebuilt
+  venv         = python_venv.app.path
+  name         = "requests"
+  version      = "2.32.3"
+  extras       = ["socks"]
+  triggered_by = [python_venv.app] # install again when the environment is rebuilt
 }

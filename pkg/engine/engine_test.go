@@ -428,7 +428,7 @@ func TestIgnoreChangesForTrigger(t *testing.T) {
 	f.use(false, triggeredKV{f.kv(), &ignored})
 	svc := func(value string, ignore ...string) graph.Resource {
 		r := res(t, "svc", "svc", value)
-		r.Triggers = []string{"kv.conf"}
+		r.TriggeredBy = []string{"kv.conf"}
 		r.Lifecycle.IgnoreChanges = ignore
 		return r
 	}
@@ -548,7 +548,7 @@ func TestTriggers(t *testing.T) {
 	f := newFixture(t)
 	svc := func() graph.Resource {
 		s := res(t, "svc", "svc", "on")
-		s.Triggers = []string{"kv.conf"}
+		s.TriggeredBy = []string{"kv.conf"}
 		return s
 	}
 	f.apply(res(t, "conf", "conf", "v1"), svc())
@@ -826,7 +826,7 @@ func TestRemovedTriggerFiresAfterItIsDeleted(t *testing.T) {
 	}
 	svc := func(triggers ...string) graph.Resource {
 		s := res(t, "svc", "svc", "on")
-		s.Triggers = triggers
+		s.TriggeredBy = triggers
 		return s
 	}
 	f.apply(res(t, "site1", "site1", "v"), res(t, "site2", "site2", "v"), svc("kv.site1", "kv.site2"))
@@ -852,7 +852,7 @@ func (kvLast) DeleteLast() {}
 // TestDeleteLast: a record of a DeleteLast type that leaves the config is
 // removed after the items, so a resource that used it lets go of it first,
 // as a package that moves to another remote before the old remote goes;
-// but one that a resource's triggers listed still goes before that
+// but one that a resource's triggered_by listed still goes before that
 // resource, so the trigger reacts to its removal.
 func TestDeleteLast(t *testing.T) {
 	var order []string
@@ -894,7 +894,7 @@ func TestDeleteLast(t *testing.T) {
 	f = fixture()
 	svc := func(triggers ...string) graph.Resource {
 		s := res(t, "svc", "svc", "on")
-		s.Triggers = triggers
+		s.TriggeredBy = triggers
 		return s
 	}
 	f.apply(res(t, "site", "site", "v"), svc("kv.site"))
@@ -956,7 +956,7 @@ func TestDeleteLastHoldsWhatItDependsOn(t *testing.T) {
 	f = fixture()
 	svc := func(triggers ...string) graph.Resource {
 		s := res(t, "svc", "svc", "on")
-		s.Triggers = triggers
+		s.TriggeredBy = triggers
 		return s
 	}
 	f.apply(marker, old, pkg("old"), svc("file.marker"))
@@ -974,12 +974,12 @@ func TestTriggerActionFiresTriggers(t *testing.T) {
 	f := newFixture(t)
 	mid := func() graph.Resource {
 		m := res(t, "mid", "mid", "v")
-		m.Triggers = []string{"kv.src"}
+		m.TriggeredBy = []string{"kv.src"}
 		return m
 	}
 	top := func() graph.Resource {
 		s := res(t, "top", "top", "v")
-		s.Triggers = []string{"kv.mid"}
+		s.TriggeredBy = []string{"kv.mid"}
 		return s
 	}
 	f.apply(res(t, "src", "src", "v1"), mid(), top())
@@ -1987,7 +1987,7 @@ func TestUpdateOfWhatTheApplyTookAway(t *testing.T) {
 		return r
 	}
 	triggered := func(r graph.Resource, by ...string) graph.Resource {
-		r.Triggers = by
+		r.TriggeredBy = by
 		return r
 	}
 	venv := func(value string) graph.Resource { return r("venv", "venv", value) }
@@ -2001,7 +2001,7 @@ func TestUpdateOfWhatTheApplyTookAway(t *testing.T) {
 			[]graph.Resource{venv("1"), r("pkg", pkg, "1", "kv.venv")},
 			[]graph.Resource{venv("2"), r("pkg", pkg, "2", "kv.venv")},
 			"update venv, create venv/pkg", ""},
-		{"it lists that in triggers",
+		{"it lists that in triggered_by",
 			[]graph.Resource{venv("1"), triggered(r("pkg", pkg, "1"), "kv.venv")},
 			[]graph.Resource{venv("2"), triggered(r("pkg", pkg, "2"), "kv.venv")},
 			"update venv, create venv/pkg", ""},
@@ -2531,7 +2531,7 @@ func TestNeedsComeFirst(t *testing.T) {
 	// trigger; or not in the config at all.
 	other := res(t, "o", "o", "v")
 	triggered := user
-	triggered.Triggers = []string{"kv.g"}
+	triggered.TriggeredBy = []string{"kv.g"}
 	for _, rs := range [][]graph.Resource{
 		{after(user, "kv.g"), group},
 		{group, after(user, "kv.o"), after(other, "kv.g")},

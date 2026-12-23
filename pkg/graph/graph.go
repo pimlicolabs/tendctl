@@ -63,7 +63,7 @@ func (g *Graph) OnRemove(addr string) string {
 }
 
 // Names returns the addresses that stand for the resource at addr in
-// DependsOn, Triggers and Removed: its own and, for an instance of a
+// DependsOn, TriggeredBy and Removed: its own and, for an instance of a
 // for_each block, such as file.app["x"], the block's, file.app.
 func Names(addr string) []string {
 	if block, _, instance := strings.Cut(addr, "["); instance {
@@ -79,12 +79,13 @@ type Resource struct {
 	Spec json.RawMessage `json:"spec"`
 	// DependsOn lists addresses that must be applied before this resource,
 	// including those referenced in its spec. That of a for_each block
-	// stands for all its instances, here and in Triggers.
+	// stands for all its instances, here and in TriggeredBy.
 	DependsOn []string `json:"depends_on,omitempty"`
-	// Triggers lists addresses whose change during an apply fires this
-	// resource's trigger action (for example, restarting a service).
-	Triggers  []string  `json:"triggers,omitempty"`
-	Lifecycle Lifecycle `json:"lifecycle"`
+	// TriggeredBy lists addresses whose change during an apply fires this
+	// resource's trigger action (for example, restarting a service). A
+	// config can also say it from the other side, with triggers.
+	TriggeredBy []string  `json:"triggered_by,omitempty"`
+	Lifecycle   Lifecycle `json:"lifecycle"`
 }
 
 // Lifecycle holds per-resource policies.
@@ -162,7 +163,7 @@ func (g *Graph) Validate() error {
 		}
 	}
 	for _, r := range g.Resources {
-		for _, d := range slices.Concat(r.DependsOn, r.Triggers) {
+		for _, d := range slices.Concat(r.DependsOn, r.TriggeredBy) {
 			if !named[d] {
 				return fmt.Errorf("%s: refers to unknown resource %s", r.Address(), d)
 			}
@@ -205,7 +206,7 @@ func (g *Graph) Order() ([]Resource, error) {
 		r, ok := byAddr[addr]
 		before := instances[addr]
 		if ok {
-			before = slices.Concat(r.DependsOn, r.Triggers)
+			before = slices.Concat(r.DependsOn, r.TriggeredBy)
 		}
 		for _, d := range before {
 			if err := visit(d, append(path, addr)); err != nil {

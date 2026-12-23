@@ -585,18 +585,18 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		keepIgnored(it.res.Lifecycle, live, prev, it.desired)
 	}
 	st.Resources[it.res.Address()] = &state.Record{
-		Address:   it.res.Address(),
-		Type:      it.res.Type,
-		ID:        it.id,
-		Ownership: own,
-		Provider:  it.typ.Provider,
-		Spec:      it.stored,
-		Observed:  live,
-		Data:      data,
-		DependsOn: deps(it.res),
-		Triggers:  it.res.Triggers,
-		Lifecycle: it.res.Lifecycle,
-		Serial:    serial,
+		Address:     it.res.Address(),
+		Type:        it.res.Type,
+		ID:          it.id,
+		Ownership:   own,
+		Provider:    it.typ.Provider,
+		Spec:        it.stored,
+		Observed:    live,
+		Data:        data,
+		DependsOn:   deps(it.res),
+		TriggeredBy: it.res.TriggeredBy,
+		Lifecycle:   it.res.Lifecycle,
+		Serial:      serial,
 	}
 	return errors.Join(err, e.Store.Commit(st, it.res.Address()))
 }
@@ -623,7 +623,7 @@ func (e *Engine) refreshRecord(st *state.State, it *item) error {
 func refreshed(it *item) (state.Record, bool, error) {
 	rec := *it.rec
 	rec.Ownership = it.ownership
-	rec.Provider, rec.Spec, rec.DependsOn, rec.Triggers, rec.Lifecycle = it.typ.Provider, it.stored, deps(it.res), it.res.Triggers, it.res.Lifecycle
+	rec.Provider, rec.Spec, rec.DependsOn, rec.TriggeredBy, rec.Lifecycle = it.typ.Provider, it.stored, deps(it.res), it.res.TriggeredBy, it.res.Lifecycle
 	rec.Observed = map[string]any{}
 	maps.Copy(rec.Observed, it.live)
 	keepIgnored(it.res.Lifecycle, rec.Observed, it.rec.Observed, it.desired)
@@ -715,5 +715,5 @@ func takeLifecycles(st *state.State, g *graph.Graph, items []*item) []string {
 
 // deps lists everything a resource must be deleted before.
 func deps(r graph.Resource) []string {
-	return slices.Concat(r.DependsOn, r.Triggers)
+	return slices.Concat(r.DependsOn, r.TriggeredBy)
 }

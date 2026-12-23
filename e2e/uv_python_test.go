@@ -630,7 +630,7 @@ uv_tool "cowsay" {
 // TestUvPythonToolMoves: a Python that leaves the config in the apply that
 // moves its tool to another one is removed first, so its release stays for
 // the tool, then goes once the tool has moved, whether the tool names its
-// Python in depends_on or in triggers.
+// Python in depends_on or in triggered_by.
 func TestUvPythonToolMoves(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		uvPythonPrepare(h)
@@ -641,7 +641,7 @@ func TestUvPythonToolMoves(t *testing.T) {
 			t.Helper()
 			return h.sh("ls -1 /opt/uv/python | sed -n 's/^cpython-\\(3\\.[0-9]*\\)\\.[0-9]*-.*/\\1/p'")
 		}
-		for _, after := range []string{"depends_on", "triggers"} {
+		for _, after := range []string{"depends_on", "triggered_by"} {
 			cfg := func(version string) *graph.Graph {
 				name := "py" + strings.ReplaceAll(version, ".", "")
 				return h.graph(uvPythonUv + `

@@ -31,7 +31,7 @@ type CargoPackageSpec struct {
 	Git             string   `hcl:"git,optional" json:"git,omitempty" doc:"Build from this git repository instead of crates.io: an https://, ssh:// or file:// URL. Without tag or rev, the default branch as it is when tend installs; later commits are not drift."`
 	Tag             string   `hcl:"tag,optional" json:"tag,omitempty" doc:"With git: the tag to build, such as \"v1.2.0\"."`
 	Rev             string   `hcl:"rev,optional" json:"rev,omitempty" doc:"With git: the commit to build, as a full hash."`
-	Path            string   `hcl:"path,optional" json:"path,omitempty" doc:"Build from this local source directory instead of crates.io, such as a git_repo's path. List what changes it in triggers, so that it is rebuilt."`
+	Path            string   `hcl:"path,optional" json:"path,omitempty" doc:"Build from this local source directory instead of crates.io, such as a git_repo's path. List what changes it in triggered_by, so that it is rebuilt."`
 	Features        []string `hcl:"features,optional" json:"features,omitempty" doc:"Features to enable, such as [\"pcre2\"]: exactly these, besides the default ones."`
 	DefaultFeatures *bool    `hcl:"default_features,optional" json:"default_features,omitempty" doc:"Enable the crate's default features. Default true."`
 	Locked          *bool    `hcl:"locked,optional" json:"locked,omitempty" doc:"Build with the dependency versions of the crate's Cargo.lock, as its authors tested them (cargo install --locked). Only used when tend builds it. Default true."`
@@ -172,7 +172,7 @@ type cargoImpl struct{}
 
 // CargoPackage manages a Rust program cargo install builds.
 var CargoPackage = resource.Define[CargoPackageSpec, cargoObserved, struct{}]("cargo_package",
-	"A Rust program installed with cargo install, built from crates.io, a git repository or a local directory: for every user, as root, into /usr/local, with its executables in /usr/local/bin; or for one user, as them, into ~/.local, with its executables in ~/.local/bin. cargo must be installed first: the user's rustup cargo when there is one, else the one on PATH. tend manages its version when set, its source, its features, and that its executables are in place, reading cargo's own records, so plans work before cargo is installed. A change in triggers rebuilds it. A script or a link that someone put at the path of one of its executables is a problem the plan shows: a change that would overwrite it fails, and removing the resource leaves it. Another compiled program there cannot be told from the crate's. Removing it uninstalls the crate.",
+	"A Rust program installed with cargo install, built from crates.io, a git repository or a local directory: for every user, as root, into /usr/local, with its executables in /usr/local/bin; or for one user, as them, into ~/.local, with its executables in ~/.local/bin. cargo must be installed first: the user's rustup cargo when there is one, else the one on PATH. tend manages its version when set, its source, its features, and that its executables are in place, reading cargo's own records, so plans work before cargo is installed. A change in triggered_by rebuilds it. A script or a link that someone put at the path of one of its executables is a problem the plan shows: a change that would overwrite it fails, and removing the resource leaves it. Another compiled program there cannot be told from the crate's. Removing it uninstalls the crate.",
 	false, cargoImpl{})
 
 func (cargoImpl) ID(s *CargoPackageSpec) string {

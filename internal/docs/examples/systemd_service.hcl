@@ -4,8 +4,8 @@ file "page" {
 }
 
 systemd_service "hello" {
-  name      = "hello"
-  unit_file = <<-EOT
+  name         = "hello"
+  unit_file    = <<-EOT
     [Unit]
     Description=Hello page
 
@@ -16,5 +16,5 @@ systemd_service "hello" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggers  = [file.page] # restart when the page changes
+  triggered_by = [file.page] # restart when the page changes
 }

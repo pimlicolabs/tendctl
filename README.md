@@ -33,8 +33,8 @@ file "caddyfile" {
 }
 
 systemd_service "caddy" {
-  name     = "caddy"
-  triggers = [file.caddyfile]   # restart when the Caddyfile changes
+  name         = "caddy"
+  triggered_by = [file.caddyfile]   # restart when the Caddyfile changes
 }
 
 exec "bun" {
@@ -70,11 +70,13 @@ directory "data" {
   shared values.
 - Meta-arguments on every resource: `when` (include it only if true),
   `for_each` (a map or a set of strings; `each.key`, `each.value`; instances
-  are `type.name["key"]`), `depends_on`, `triggers`, and a `lifecycle` block
-  with `prevent_destroy`, `on_remove` (`"delete"` or `"forget"`) and
-  `ignore_changes`. `depends_on` and `triggers` may name a resource, or an
-  instance, whose `when` is false: it adds nothing, so a resource can depend
-  on the package of each family, as in
+  are `type.name["key"]`), `depends_on`, `triggered_by` (react to a change
+  of these resources, such as by restarting), `triggers` (the same from the
+  other side: have these resources react), and a `lifecycle` block with
+  `prevent_destroy`, `on_remove` (`"delete"` or `"forget"`) and
+  `ignore_changes`. The three lists may name a resource, or an instance,
+  whose `when` is false: it adds nothing, so a resource can depend on the
+  package of each family, as in
   `depends_on = [apt_package.ufw, dnf_package.firewalld]`. A reference from
   an attribute to a disabled resource is an error.
 - An `import` block (`to`, and `id` for a `cron_job`) takes over something

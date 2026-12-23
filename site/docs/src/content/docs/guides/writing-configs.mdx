@@ -86,7 +86,8 @@ git_repo "code" {
 Each instance has its own address, such as `git_repo.code["api"]`, so removing
 one from the map removes only that one from the host.
 
-In `depends_on` and `triggers`, `git_repo.code` stands for every instance.
+In `depends_on`, `triggered_by` and `triggers`, `git_repo.code` stands for every
+instance.
 
 ## Skip a resource
 
@@ -114,6 +115,25 @@ tend apply -c base/ -c people/ada/ --host ada@devbox
 
 Layers add to each other. They can refer to each other's resources and
 variables, but declaring the same resource twice is an error.
+
+When a layer adds something that a service of the base has to pick up, say so in
+the layer with [`triggers`](/docs/reference/meta-arguments/#triggers). The base
+stays as it is:
+
+```hcl
+# base/caddy.hcl
+systemd_service "caddy" {
+  name           = "caddy"
+  trigger_action = "reload"
+}
+
+# people/ada/site.hcl
+file "ada_site" {
+  path     = "/etc/caddy/sites/ada"
+  content  = "ada.example.com {\n}\n"
+  triggers = [systemd_service.caddy]
+}
+```
 
 ## Check your work
 

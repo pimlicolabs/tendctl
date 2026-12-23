@@ -272,7 +272,7 @@ type Batcher[S any] interface {
 }
 
 // Triggered is implemented by resource types that react when a resource
-// listed in their triggers changes, such as restarting a service.
+// listed in their triggered_by changes, such as restarting a service.
 type Triggered[S any] interface {
 	Trigger(c *Ctx, s *S) error
 }
@@ -288,7 +288,7 @@ type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 // config are applied, as a replaced record is, instead of before them: a
 // resource that used it, such as a package that moves to another remote,
 // lets go of it first. What it depends on, leaving the config too, such as
-// its user, waits with it. A record that a resource's triggers list is
+// its user, waits with it. A record that a resource's triggered_by lists is
 // still removed before that resource is applied, so the trigger reacts to
 // its removal, and so is one that a record which must go by then waits for.
 type DeleteLast interface{ DeleteLast() }

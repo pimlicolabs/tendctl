@@ -23,8 +23,8 @@ file "page" {
 }
 
 systemd_service "hello" {
-  name      = "hello"
-  unit_file = <<-EOT
+  name         = "hello"
+  unit_file    = <<-EOT
     [Unit]
     Description=Hello page
 
@@ -35,7 +35,7 @@ systemd_service "hello" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggers  = [file.page]
+  triggered_by = [file.page]
 }
 ```
 
@@ -43,7 +43,7 @@ By default a `systemd_service` starts at boot and is kept running.
 
 ## Restart on changes
 
-`triggers` lists what the service depends on. When one of those resources
+`triggered_by` lists what the service reacts to. When one of those resources
 changes, the plan shows the restart next to it:
 
 ```text
@@ -60,6 +60,10 @@ Plan: 1 to update, 1 to trigger.
 
 Set `trigger_action = "reload"` for services that can reload without a restart.
 
+A resource can also say itself what it triggers, with
+[`triggers`](/docs/reference/meta-arguments/#triggers). Use that when the service
+is declared [in another layer](/docs/guides/writing-configs/#layer-directories).
+
 ## Services that something else starts and stops
 
 When a tool such as keepalived decides on which host a service runs, let tend
@@ -72,8 +76,8 @@ file "worker_conf" {
 }
 
 systemd_service "worker" {
-  name     = "worker"
-  triggers = [file.worker_conf]
+  name         = "worker"
+  triggered_by = [file.worker_conf]
 
   lifecycle {
     ignore_changes = ["running"]
@@ -81,7 +85,7 @@ systemd_service "worker" {
 }
 ```
 
-A change to the unit file or in `triggers` then restarts the service where it
+A change to the unit file or in `triggered_by` then restarts the service where it
 runs, and leaves it stopped where it does not. A service that crashed and that
 systemd no longer restarts counts as stopped too, because a stop can leave a
 service failed as well. Start it yourself once you have fixed it:
@@ -90,7 +94,7 @@ service failed as well. Start it yourself once you have fixed it:
 The same holds for a `supervisor_program`, with two differences. supervisor
 starts a stopped program for a moment when its own file changes. A program that
 exited or crashed does not count as stopped: supervisor tells the two apart, so
-the next change to it or in `triggers` starts it again.
+the next change to it or in `triggered_by` starts it again.
 
 ## Services from packages
 
@@ -112,7 +116,7 @@ file "caddyfile" {
 systemd_service "caddy" {
   name           = "caddy"
   trigger_action = "reload"
-  triggers       = [file.caddyfile]
+  triggered_by   = [file.caddyfile]
   depends_on     = [apt_package.caddy]
 }
 ```

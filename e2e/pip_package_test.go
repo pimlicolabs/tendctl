@@ -478,11 +478,11 @@ file "marker" {
   content = "` + marker + `"
 }
 pip_package "six" {
-  venv     = "` + venv + `"
-  name     = "six"
-  version  = "1.16.0"
-  source   = "` + wheel + `"
-  triggers = [file.marker]
+  venv         = "` + venv + `"
+  name         = "six"
+  version      = "1.16.0"
+  source       = "` + wheel + `"
+  triggered_by = [file.marker]
 }`)
 		}
 		if got := summary(h.apply(cfg("v1"))); got != "file.marker:create pip_package.six:create" {
@@ -543,7 +543,7 @@ func TestPipPackageUvSourceRebuilt(t *testing.T) {
 
 // pipSourceRebuilt installs tendpipdemo from an sdist with installer in
 // venv, then rebuilds the sdist: with the same version, and a change in
-// the package's triggers; then, for pip, with a new version, set in the
+// the package's triggered_by; then, for pip, with a new version, set in the
 // config.
 func pipSourceRebuilt(h *host, venv, installer string) {
 	h.t.Helper()
@@ -557,12 +557,12 @@ file "marker" {
   content = "` + content + `"
 }
 pip_package "demo" {
-  venv      = "` + venv + `"
-  name      = "tendpipdemo"
-  version   = "` + version + `"
-  source    = "` + sdist + `"
-  installer = "` + installer + `"
-  triggers  = [file.marker]
+  venv         = "` + venv + `"
+  name         = "tendpipdemo"
+  version      = "` + version + `"
+  source       = "` + sdist + `"
+  installer    = "` + installer + `"
+  triggered_by = [file.marker]
 }`)
 	}
 	value := func() string {
@@ -757,11 +757,11 @@ file "marker" {
   content = "` + content + `"
 }
 pip_package "six" {
-  venv      = "` + venv + `"
-  name      = "six"
-  version   = "1.16.0"
-  installer = "uv"
-  triggers  = [file.marker]
+  venv         = "` + venv + `"
+  name         = "six"
+  version      = "1.16.0"
+  installer    = "uv"
+  triggered_by = [file.marker]
 }`)
 		}
 		h.apply(cfg("v1"))
@@ -890,11 +890,11 @@ python_venv "app" {
   depends_on = [apt_package.venv, dnf_package.python]
 }
 pip_package "app" {
-  for_each = { "six" = "1.16.0", "PySocks" = "1.7.1" }
-  venv     = python_venv.app.path
-  name     = each.key
-  version  = each.value
-  triggers = [python_venv.app]
+  for_each     = { "six" = "1.16.0", "PySocks" = "1.7.1" }
+  venv         = python_venv.app.path
+  name         = each.key
+  version      = each.value
+  triggered_by = [python_venv.app]
 }`)
 		p := h.apply(g)
 		if p.Count(engine.Create) != len(p.Changes) || !strings.Contains(summary(p), "python_venv.app:create") || !strings.Contains(summary(p), `pip_package.app["six"]:create`) || !strings.Contains(summary(p), `pip_package.app["PySocks"]:create`) {
@@ -924,16 +924,16 @@ file "marker" {
   content = "` + marker + `"
 }
 exec "venv" {
-  command  = "rm -rf ` + venv + ` && ` + py + ` -m venv ` + venv + `"
-  creates  = "` + venv + `/pyvenv.cfg"
-  undo     = "rm -rf ` + venv + `"
-  triggers = [file.marker]
+  command      = "rm -rf ` + venv + ` && ` + py + ` -m venv ` + venv + `"
+  creates      = "` + venv + `/pyvenv.cfg"
+  undo         = "rm -rf ` + venv + `"
+  triggered_by = [file.marker]
 }
 pip_package "dateutil" {
-  venv     = "` + venv + `"
-  name     = "python-dateutil"
-  version  = "2.9.0.post0"
-  triggers = [exec.venv]
+  venv         = "` + venv + `"
+  name         = "python-dateutil"
+  version      = "2.9.0.post0"
+  triggered_by = [exec.venv]
 }`)
 		}
 		h.apply(cfg("v1"))
@@ -982,34 +982,34 @@ file "marker" {
   content = "` + marker + `"
 }
 exec "venv" {
-  command  = "rm -rf ` + venv + ` && ` + py + ` -m venv ` + venv + `"
-  creates  = "` + venv + `/pyvenv.cfg"
-  undo     = "rm -rf ` + venv + `"
-  triggers = [file.marker]
+  command      = "rm -rf ` + venv + ` && ` + py + ` -m venv ` + venv + `"
+  creates      = "` + venv + `/pyvenv.cfg"
+  undo         = "rm -rf ` + venv + `"
+  triggered_by = [file.marker]
 }
 pip_package "pip" {
-  venv      = "` + venv + `"
-  name      = "pip"
-  version   = "25.2"
-  installer = "` + installer + `"
-  triggers  = [exec.venv]
+  venv         = "` + venv + `"
+  name         = "pip"
+  version      = "25.2"
+  installer    = "` + installer + `"
+  triggered_by = [exec.venv]
 }
 pip_package "requests" {
-  venv       = "` + venv + `"
-  name       = "requests"
-  version    = "2.32.3"
-  installer  = "` + installer + `"
-  triggers   = [exec.venv]
-  depends_on = [pip_package.pip]
+  venv         = "` + venv + `"
+  name         = "requests"
+  version      = "2.32.3"
+  installer    = "` + installer + `"
+  triggered_by = [exec.venv]
+  depends_on   = [pip_package.pip]
 }
 pip_package "urllib3" {
-  venv       = "` + venv + `"
-  name       = "urllib3"
-  version    = "2.2.2"
-  extras     = ["socks"]
-  installer  = "` + installer + `"
-  triggers   = [exec.venv]
-  depends_on = [pip_package.requests]
+  venv         = "` + venv + `"
+  name         = "urllib3"
+  version      = "2.2.2"
+  extras       = ["socks"]
+  installer    = "` + installer + `"
+  triggered_by = [exec.venv]
+  depends_on   = [pip_package.requests]
 }`)
 	}
 	want := map[string]string{"pip": "25.2", "requests": "2.32.3", "urllib3": "2.2.2", "PySocks": "1.7.1"}
@@ -1042,10 +1042,10 @@ python_venv "app" {
 		cfg := func(python, six string) *graph.Graph {
 			return h.graph(env(python) + `
 pip_package "six" {
-  venv     = python_venv.app.path
-  name     = "six"
-  version  = "` + six + `"
-  triggers = [python_venv.app]
+  venv         = python_venv.app.path
+  name         = "six"
+  version      = "` + six + `"
+  triggered_by = [python_venv.app]
 }
 file "after" {
   path       = "` + venv + `.after"
@@ -1213,12 +1213,12 @@ file "marker" {
   content = "` + content + `"
 }
 pip_package "urllib3" {
-  venv      = "` + venv + `"
-  name      = "urllib3"
-  version   = "` + version + `"
-  extras    = [` + extras + `]
-  installer = "` + installer + `"
-  triggers  = [file.marker]
+  venv         = "` + venv + `"
+  name         = "urllib3"
+  version      = "` + version + `"
+  extras       = [` + extras + `]
+  installer    = "` + installer + `"
+  triggered_by = [file.marker]
 
   lifecycle {
     ignore_changes = ["` + ignore + `"]
