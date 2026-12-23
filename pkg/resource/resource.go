@@ -68,6 +68,11 @@ type Ctx struct {
 	// apply has made every resource: a failure before that does not forget
 	// that it is tend's, and the next apply runs the Delete again.
 	Left bool
+	// Ignored holds, while a resource's trigger runs, its attributes that the
+	// lifecycle ignores (ignore_changes) and the config did not change, with
+	// their desired values: Trigger leaves them as they are. What else
+	// differs from the spec by then, an earlier resource of the run changed.
+	Ignored map[string]any
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
 	once   map[string]error

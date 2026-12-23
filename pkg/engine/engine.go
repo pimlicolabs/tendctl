@@ -304,6 +304,8 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 	for _, src := range ch.TriggeredBy {
 		if changed[src] {
 			changed[addr] = true
+			c.Ignored = it.settled
+			defer func() { c.Ignored = nil }()
 			return t.Trigger(c, it.spec)
 		}
 	}

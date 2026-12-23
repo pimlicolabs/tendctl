@@ -187,9 +187,9 @@ type item struct {
 	// created: the item's own old record, when its type deletes before it
 	// replaces (resource.DeleteBeforeReplace), or prior.
 	deleteFirst *state.Record
-	// settled holds, for an update, the attributes the lifecycle ignores
-	// and the config did not change, with their desired values: the update
-	// leaves them as they are while it converges the others.
+	// settled holds the attributes the lifecycle ignores and the config did
+	// not change, with their desired values: an update leaves them as they
+	// are while it converges the others, and so does a trigger's action.
 	settled map[string]any
 }
 
@@ -484,8 +484,8 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				ch := base
 				ch.Action, ch.Diff = Update, d
 				it.change = &ch
-				it.settled = settled(it.live, it.desired, ignored)
 			}
+			it.settled = settled(it.live, it.desired, ignored)
 			if importing && it.change == nil {
 				ch := base
 				ch.Action = Import
