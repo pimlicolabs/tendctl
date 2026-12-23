@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -9,6 +10,7 @@ import (
 	"go/types"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -19,6 +21,13 @@ import (
 )
 
 const modulePath = "github.com/pimlicolabs/tendctl"
+
+// registry lists every resource type.
+const registry = "pkg/resources.Registry"
+
+// tools are the packages of programs that no host runs: the generator of the
+// site's reference, and this one.
+var tools = []string{"internal/docs", "e2e/pick"}
 
 // shared is how many resource types may reach a declaration before it counts
 // as shared by all. The tests of so many types are most of the suite, and a
@@ -41,19 +50,60 @@ var engineFiles = []string{
 	"user_links_test.go",
 }
 
+// engineTests are the tests of the engine among those of a type that shows
+// the rule best. A test written for a change of pkg/engine belongs here, or
+// in one of engineFiles.
+var engineTests = []string{
+	// What another resource takes over, and in whose name.
+	"TestFileBlockSwapMarkers",
+	"TestSupervisorProgramFileHandedOver",
+	"TestSystemdUnitFileFromAFile",
+	// The order of removals.
+	"TestArchiveRemovesALinkInsideWithIt",
+	"TestCronJobRemovedOnceCronIsBack",
+	"TestDirectoryRemovedWhileAdoptedFileMovesOut",
+	"TestFileBlockCreatedFileGoesLast",
+	"TestFlatpakRemoteLeavesWithItsDependency",
+	"TestUvPythonLeavesOnceUvIsBack",
+	// What a removal takes along, and what stays.
+	"TestAptPackageRemovalTakesDependents",
+	"TestDnfPackageRemovalTakesDependents",
+	"TestGroupForgottenWithItsUser",
+	"TestGroupOfTheLoginUsersSudoStays",
+	// What an earlier change of the same apply does to a resource.
+	"TestArchiveTakesBackItsPaths",
+	"TestCronJobInALoadedCrontab",
+	"TestGitBareRepoHookLeaves",
+	"TestPipPackageChangedWithItsVenv",
+	// Records, and the lifecycle in them.
+	"TestCronJobForgottenWithoutCrontab",
+	"TestFileLineRegexpChangeKeepsThePlace",
+	"TestUserCreatedButNotReadBack",
+	// Imports.
+	"TestCronJobImport",
+	"TestCronJobMarkerDeletedByHand",
+	"TestCronJobRemovedWithoutItsMarker",
+	// Objects that the config must order.
+	"TestGroupUserOfItsNameComesAfter",
+}
+
 // suite is what the source says about the e2e tests and what they cover.
 // Declarations are named by their directory and name, such as
 // "pkg/resources.fileImpl.Read".
 type suite struct {
-	// registered are the names of the resource types.
+	// registered are the names of the resource types, and defines the
+	// declarations that define them.
 	registered []string
+	defines    map[string]string
+	// decls holds every declaration outside e2e.
+	decls map[string]bool
 	// types are the resource types that reach a declaration.
 	types map[string]map[string]bool
 	// engine holds the declarations tend reaches other than through a type.
 	engine map[string]bool
-	// lists holds the declarations that name resource types, as a registry
-	// does.
-	lists map[string]bool
+	// harness holds the declarations of the e2e package that every test
+	// needs: TestMain, and what it uses.
+	harness map[string]bool
 	// tests are the e2e tests by name.
 	tests map[string]*test
 }
@@ -96,7 +146,7 @@ func load(root string) (*suite, error) {
 		return nil, err
 	}
 
-	s := &suite{types: map[string]map[string]bool{}, lists: map[string]bool{}, tests: map[string]*test{}}
+	s := &suite{defines: tend.defines, decls: map[string]bool{}, types: map[string]map[string]bool{}, tests: map[string]*test{}}
 	isType := func(decl string) bool { return tend.defines[decl] != "" }
 	names := map[string]bool{}
 	for decl, name := range tend.defines {
@@ -110,11 +160,9 @@ func load(root string) (*suite, error) {
 	}
 	s.registered = sorted(names)
 	var entries []string
-	for decl, uses := range tend.uses {
-		if slices.ContainsFunc(sorted(uses), isType) && !isType(decl) {
-			s.lists[decl] = true
-		}
-		if decl == "cmd/tend.main" || strings.HasSuffix(decl, ".init") {
+	for decl := range tend.uses {
+		s.decls[decl] = true
+		if (strings.HasSuffix(decl, ".main") || strings.HasSuffix(decl, ".init")) && !ofTool(decl) {
 			entries = append(entries, decl)
 		}
 	}
@@ -128,12 +176,14 @@ func load(root string) (*suite, error) {
 	}
 	s.engine = tend.reach(isType, entries...)
 
+	outside := func(d string) bool { return !strings.HasPrefix(d, "e2e.") }
+	s.harness = e2e.reach(outside, "e2e.TestMain")
 	for decl, file := range e2e.files {
 		name, ok := strings.CutPrefix(decl, "e2e.Test")
 		if !ok || name == "Main" || !strings.HasSuffix(file, "_test.go") {
 			continue
 		}
-		t := &test{file: file, decls: e2e.reach(func(d string) bool { return !strings.HasPrefix(d, "e2e.") }, decl)}
+		t := &test{file: file, decls: e2e.reach(outside, decl)}
 		for d := range t.decls {
 			t.strings = append(t.strings, e2e.strings[d]...)
 		}
@@ -144,6 +194,11 @@ func load(root string) (*suite, error) {
 		return nil, fmt.Errorf("%s has %d resource types and %d e2e tests", root, len(names), len(s.tests))
 	}
 	return s, nil
+}
+
+// ofTool reports whether a declaration belongs to one of tools.
+func ofTool(decl string) bool {
+	return slices.ContainsFunc(tools, func(dir string) bool { return strings.HasPrefix(decl, dir+".") })
 }
 
 var (
@@ -199,8 +254,17 @@ func read(root string, tests bool, pattern string) (*source, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(pkgs) == 0 {
+		// Load does not say why it finds nothing, such as a broken go.sum.
+		cmd := exec.Command("go", "list", pattern)
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		return nil, fmt.Errorf("go list %s: %v: %s", pattern, err, bytes.TrimSpace(out))
+	}
 	var errs []error
-	methods := map[string]bool{"Error": true}
+	// The errors package calls these through interfaces inside its functions,
+	// which the loop below does not see.
+	methods := map[string]bool{"Error": true, "Unwrap": true, "Is": true, "As": true}
 	seen := map[*types.Package]bool{}
 	for _, p := range pkgs {
 		for _, e := range p.Errors {
@@ -279,6 +343,7 @@ func (s *source) add(p *packages.Package, d ast.Decl, methods map[string]bool) {
 			case *ast.ValueSpec:
 				for i, n := range spec.Names {
 					decl := declName(p.TypesInfo.Defs[n])
+					s.body(p, decl, n) // a constant can have neither type nor value
 					if spec.Type != nil {
 						s.body(p, decl, spec.Type)
 					}

@@ -4,7 +4,16 @@ import "github.com/pimlicolabs/tendctl/pkg/resource"
 
 func Registry() []*resource.Type { return []*resource.Type{A1, A2, A3, A4, A5, A6, A7, A8, A9} }
 
-func one() int { return 1 }
+func one() int {
+	_ = wrapped{}
+	return 1
+}
+
+type wrapped struct{ err error }
+
+func (wrapped) Error() string { return "" }
+
+func (w wrapped) Unwrap() error { return w.err }
 
 func two() int { return 2 }
 

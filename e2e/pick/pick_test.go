@@ -33,6 +33,44 @@ func TestSuite(t *testing.T) {
 			t.Error(err)
 		}
 	}
+	for _, name := range engineTests {
+		if test := s.tests[name]; test == nil {
+			t.Errorf("engineTests names %s, which is no test", name)
+		} else if slices.Contains(engineFiles, test.file) {
+			t.Errorf("engineTests names %s, whose file is in engineFiles", name)
+		}
+	}
+}
+
+// TestNames holds compare and load to the same names for declarations: pick
+// would miss one they name differently.
+func TestNames(t *testing.T) {
+	s, err := load("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := git("../..", "ls-files", "-z", "--", "*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range strings.Split(strings.TrimSuffix(out, "\x00"), "\x00") {
+		if strings.Contains(f, "/testdata/") || strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Join("../..", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		decls := map[string]string{}
+		if err := declarations(decls, f, src); err != nil {
+			t.Fatal(err)
+		}
+		for d := range decls {
+			if !s.decls[d] {
+				t.Errorf("load does not know %s of %s", d, f)
+			}
+		}
+	}
 }
 
 // TestPick edits a small copy of tend's layout, and picks its tests. Its
@@ -40,20 +78,26 @@ func TestSuite(t *testing.T) {
 // resources.two.
 func TestPick(t *testing.T) {
 	core := "TestA1Lifecycle TestA2 TestA3 TestA4 TestA5 TestA6 TestA7 TestA8 TestA9 TestCancel"
+	// These change no declaration of tend on Linux.
+	same := []string{"comment and layout", "another system's file", "a unit test"}
 	for name, tc := range map[string]struct {
-		file, old, new string // an empty old replaces the file
+		file, old, new string // an empty old replaces the file, or adds to one of Go
 		want           string
 	}{
-		"nothing":                    {"README.md", "", "changed", ""},
+		"documentation":              {"README.md", "", "changed", ""},
 		"comment and layout":         {"pkg/resources/a.go", "func two() int { return 2 }", "// two is 2.\nfunc two() int {\n\treturn 2 // two\n}", ""},
 		"what one type uses":         {"pkg/resources/a.go", "return 1", "return 11", "TestA1File TestA1Lifecycle TestA1More TestBoth"},
 		"what two types use":         {"pkg/resources/a.go", "return 2", "return 22", "TestA1File TestA1Lifecycle TestA1More TestA2 TestBoth"},
 		"what more than 8 types use": {"pkg/resources/a.go", "return 9", "return 99", core},
 		"an interface's method":      {"pkg/resources/a.go", "return true", "return false", "TestA1File TestA1Lifecycle TestA1More TestBoth"},
 		"an interface's method gone": {"pkg/resources/a.go", "func (impl1) Trigger() bool { return true }", "", "TestA1File TestA1Lifecycle TestA1More TestBoth"},
-		"the registry":               {"pkg/resources/a.go", "{A1, A2,", "{A2, A1,", ""},
-		"what nothing uses":          {"pkg/resources/a.go", "", "package resources\n\nvar unused = 1\n", ""},
+		"the registry":               {"pkg/resources/a.go", "{A1, A2,", "{A2, A1,", core},
+		"the registry, for a type":   {"pkg/resources/a.go", "A9} }", "A9, A10} }\n\nvar A10 = resource.Define[spec, int, struct{}](\"a10\", 1)", ""},
+		"what nothing uses":          {"pkg/resources/a.go", "", "package resources\n\nvar unused = 1\n", core},
 		"the engine":                 {"pkg/engine/engine.go", "return 5", "return 55", core},
+		"what wraps an error":        {"pkg/resources/a.go", "return w.err", "return nil", "TestA1File TestA1Lifecycle TestA1More TestBoth"},
+		"another program":            {"pkg/provider/provider.go", "return 7", "return 77", core},
+		"a tool":                     {"internal/docs/main.go", "println(8)", "println(88)", ""},
 		"another system's file":      {"pkg/engine/engine_darwin.go", "return 6", "return 66", ""},
 		"a unit test":                {"pkg/engine/engine_test.go", "", "package engine\n\nvar x = 1\n", ""},
 		"a new embedded file":        {"pkg/engine/table.txt", "", "x", core},
@@ -111,6 +155,9 @@ func TestPick(t *testing.T) {
 			}
 			if got := strings.Join(tests, " "); got != tc.want {
 				t.Errorf("picked %s\nwant   %s\n%s", got, tc.want, strings.Join(reasons, "\n"))
+			}
+			if len(tests)+len(reasons) == 0 && !slices.Contains(same, name) {
+				t.Error("picked no test, and did not say so")
 			}
 		})
 	}

@@ -11,52 +11,64 @@ import (
 // pick chooses the tests that changes need, and says why.
 func (s *suite) pick(c changes) (tests, reasons []string) {
 	picked := map[string]bool{}
-	take := func(names map[string]bool, why string, because []string) {
-		if len(names) == 0 {
-			return
-		}
-		for t := range names {
-			picked[t] = true
-		}
+	say := func(n int, why string, because []string) {
 		slices.Sort(because)
 		because = slices.Compact(because)
 		if more := len(because) - 5; more > 0 {
 			because = append(slices.Clone(because[:5]), fmt.Sprintf("%d more", more))
 		}
-		reasons = append(reasons, fmt.Sprintf("%s (%d): %s", why, len(names), strings.Join(because, ", ")))
+		reasons = append(reasons, fmt.Sprintf("%s (%d): %s", why, n, strings.Join(because, ", ")))
+	}
+	var none []string // what no test covers
+	take := func(names map[string]bool, why string, because []string) {
+		if len(names) == 0 {
+			none = append(none, because...)
+			return
+		}
+		maps.Copy(picked, names)
+		say(len(names), why, because)
 	}
 
 	byType := map[string][]string{}
 	coreTests := s.core()
 	var core, own []string
 	ownTests := map[string]bool{}
+	typeChanged := slices.ContainsFunc(c.decls, func(d string) bool { return s.defines[d] != "" })
 	for _, d := range c.decls {
-		if strings.HasPrefix(d, "e2e.") {
-			names := s.testsReaching(d)
-			if d == "e2e.TestMain" || len(names) > len(coreTests) {
-				core = append(core, d)
-			} else {
-				own = append(own, strings.TrimPrefix(d, "e2e."))
-				maps.Copy(ownTests, names)
-			}
-			continue
-		}
-		types := s.types[d]
-		if len(types) <= shared {
+		types, users := s.types[d], s.testsReaching(d)
+		switch {
+		case s.harness[d] || len(users) > len(coreTests):
+			core = append(core, d)
+		case len(users) > 0:
+			own = append(own, strings.TrimPrefix(d, "e2e."))
+			maps.Copy(ownTests, users)
+		case strings.HasPrefix(d, "e2e.") || ofTool(d):
+			none = append(none, d)
+		case !s.decls[d]:
+			// A type that is gone with its methods: what used it changed too.
+		case d == registry && typeChanged:
+			// It gained that type, whose tests are picked.
+		case len(types) == 0 || len(types) > shared:
+			// What nothing seems to reach is taken for the engine's: more
+			// likely this program missed a use than there is none.
+			core = append(core, d)
+		default:
 			for t := range types {
 				byType[t] = append(byType[t], d)
 			}
-		}
-		if len(types) > shared || s.engine[d] && !s.lists[d] {
-			core = append(core, d)
+			if s.engine[d] {
+				core = append(core, d)
+			}
 		}
 	}
 	for _, f := range c.files {
 		switch {
 		case strings.Contains(f, "/testdata/"):
 			take(s.testsReading(f), "tests that read a changed file", []string{f})
-		case f == "go.mod" || strings.HasPrefix(f, "pkg/") || strings.HasPrefix(f, "cmd/"):
+		case f == "go.mod" || f == "scripts/build-provider" || built(f):
 			core = append(core, f)
+		default:
+			none = append(none, f)
 		}
 	}
 	take(ownTests, "changed in e2e", own)
@@ -66,7 +78,17 @@ func (s *suite) pick(c changes) (tests, reasons []string) {
 	if len(core) > 0 {
 		take(coreTests, "core", core)
 	}
+	if len(none) > 0 {
+		say(0, "no e2e test", none)
+	}
 	return sorted(picked), reasons
+}
+
+// built reports whether a file that is not Go source can be part of a program
+// that runs on a host, as an embedded one is.
+func built(file string) bool {
+	return slices.ContainsFunc([]string{"cmd/", "internal/", "pkg/", "providers/"}, func(dir string) bool { return strings.HasPrefix(file, dir) }) &&
+		!slices.ContainsFunc(tools, func(dir string) bool { return strings.HasPrefix(file, dir+"/") })
 }
 
 // core is a small set of tests for a change that every type may feel: the
@@ -74,7 +96,7 @@ func (s *suite) pick(c changes) (tests, reasons []string) {
 func (s *suite) core() map[string]bool {
 	names := map[string]bool{}
 	for name, t := range s.tests {
-		if slices.Contains(engineFiles, t.file) {
+		if slices.Contains(engineFiles, t.file) || slices.Contains(engineTests, name) {
 			names[name] = true
 		}
 	}
