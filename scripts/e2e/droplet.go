@@ -35,8 +35,13 @@ const (
 // on the first than on the second.
 var sizes = []string{"s-2vcpu-4gb-amd", "s-2vcpu-4gb", "s-2vcpu-4gb-intel"}
 
-// errFull is returned when the account holds as many droplets as it may.
-var errFull = errors.New("the account's droplet limit is reached")
+var (
+	// errFull is returned when the account holds as many droplets as it may.
+	errFull = errors.New("the account's droplet limit is reached")
+	// errRefused is returned when DigitalOcean will never make such a droplet,
+	// for example because there is no such image.
+	errRefused = errors.New("DigitalOcean refuses the droplet")
+)
 
 // droplet is a droplet as doctl prints it.
 type droplet struct {
@@ -129,6 +134,9 @@ func create(name, image, id, key, userData string) (droplet, error) {
 			return droplet{}, errFull
 		}
 		if !strings.Contains(err.Error(), "not available in this region") {
+			if strings.Contains(err.Error(), ": 422 ") {
+				err = fmt.Errorf("%w: %w", errRefused, err)
+			}
 			break
 		}
 	}

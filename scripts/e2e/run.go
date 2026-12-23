@@ -196,8 +196,11 @@ func (r *run) serve(ctx context.Context, name, image string) {
 	r.mu.Lock()
 	r.making--
 	r.refused = err != nil && ctx.Err() == nil
+	if errors.Is(err, errRefused) && r.err == nil {
+		r.err = err // asking again would not help
+	}
 	// Those asked for at the same time have the same trouble: it counts once.
-	if r.refused && time.Now().After(r.waitTill) {
+	if r.refused && r.err == nil && time.Now().After(r.waitTill) {
 		r.waitTill = time.Now().Add(again)
 		if !errors.Is(err, errFull) {
 			r.trouble(err)

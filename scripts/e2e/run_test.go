@@ -367,6 +367,15 @@ func TestRunStops(t *testing.T) {
 			}
 		})
 	})
+	t.Run("at once when DigitalOcean refuses the droplet", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := &farm{refuse: func(int) error { return fmt.Errorf("%w: invalid image", errRefused) }}
+			r, err, green, _ := play(t, t.Context(), f, testsNamed(100), images, 88)
+			if !errors.Is(err, errRefused) || green || time.Since(r.start) > again {
+				t.Fatalf("err %v after %s, green %t", err, time.Since(r.start), green)
+			}
+		})
+	})
 	t.Run("when it is interrupted", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)

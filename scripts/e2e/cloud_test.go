@@ -58,8 +58,12 @@ func fakeDoctl(args []string) {
 		if limit, err := strconv.Atoi(os.Getenv("FAKE_LIMIT")); err == nil && len(account) >= limit {
 			fail("creating this/these droplet(s) will exceed your droplet limit")
 		}
+		const refused = "POST https://api.digitalocean.com/v2/droplets: 422 (request \"1\") "
 		if flags["size"] == os.Getenv("FAKE_SOLD_OUT") {
-			fail("Size is not available in this region.")
+			fail(refused + "Size is not available in this region.")
+		}
+		if flags["image"] == "debian-99-x64" {
+			fail(refused + "You specified an invalid image for Droplet creation.")
 		}
 		d := droplet{ID: 1000 + len(account), Name: words[3], Tags: strings.Split(flags["tag-names"], ","), Created: time.Now()}
 		d.Image.Slug = flags["image"]
@@ -240,6 +244,9 @@ func TestCreate(t *testing.T) {
 	}
 	if got := names(); len(got) != len(others)+2 {
 		t.Errorf("there are %q", got)
+	}
+	if _, err := create("typo", "debian-99", "run", "key", "data"); !errors.Is(err, errRefused) {
+		t.Errorf("an image that does not exist: %v", err)
 	}
 	t.Setenv("FAKE_LIMIT", "3")
 	if _, err := create("more", "debian-13", "run", "key", "data"); !errors.Is(err, errFull) {
