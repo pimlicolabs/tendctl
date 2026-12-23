@@ -35,7 +35,8 @@ type Transport interface {
 type SSH struct {
 	// Destination is what ssh takes: "host", "user@host", or a config alias.
 	Destination string
-	// Options are extra ssh options, such as "-p", "2222".
+	// Options are extra ssh options, such as "-p", "2222". They win over
+	// keepAlive.
 	Options []string
 
 	controlDir string
@@ -45,6 +46,14 @@ type SSH struct {
 // process that keeps the shared connection can hold it open for as long as
 // the command on the host runs.
 const outputDelay = time.Second
+
+// keepAlive makes ssh ask the host for a sign of life, which it answers also
+// while a command prints nothing, and give up after 2 minutes and 20 seconds
+// without one: when the network goes away without a word, nothing else ends a
+// connection on which nothing is sent. A lost connection stops the run on the
+// host too, so the limit leaves room for a busy host or a poor link. ssh takes
+// the first value it is given: these come after Options.
+var keepAlive = []string{"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8"}
 
 // ownGroup keeps a Ctrl-C in the terminal, which signals tend's whole process
 // group, from a client. tend stops the agent through the client, which then
@@ -74,6 +83,7 @@ func (s *SSH) args(extra ...string) ([]string, error) {
 		"-o", "ControlPersist=120",
 	}
 	args = append(args, s.Options...)
+	args = append(args, keepAlive...)
 	return append(args, extra...), nil
 }
 

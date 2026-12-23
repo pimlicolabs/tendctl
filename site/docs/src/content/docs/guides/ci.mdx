@@ -55,3 +55,7 @@ either `--yes` or `--plan`.
 tend uses the system's `ssh`, so its keys, agent and `~/.ssh/config` work as
 usual. Give the login user passwordless `sudo`, or set `TEND_SUDO_PASSWORD` from
 the CI system's secrets.
+
+tend gives up on a host that does not answer for about 2 minutes and 20 seconds,
+such as when the network goes away. `--ssh-option=-oServerAliveInterval=60` makes
+it about 9 minutes; a `ServerAliveInterval` in `~/.ssh/config` does not count.

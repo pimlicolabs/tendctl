@@ -417,6 +417,76 @@ done; echo "no sshd above an agent"; exit 1`)
 	}
 }
 
+// TestNetworkGone drops the packets of the connection while a command runs,
+// so that neither side hears that it is gone: tend gives up after a while,
+// and what the host does is recorded. A command that takes long and prints
+// nothing is not taken for that.
+func TestNetworkGone(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if h.root("command -v nft").Run() != nil {
+			h.install("nftables")
+		}
+		h.fixture("mkdir "+cancelDir, "rm -rf "+cancelDir)
+
+		dest, password := os.Getenv("TEND_E2E_SSH"), os.Getenv("TEND_E2E_SUDO_PASSWORD")
+		opts := strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS"))
+		quiet := sshRoute(dest, password, append(slices.Clone(opts), "-o", "ServerAliveInterval=1", "-o", "ServerAliveCountMax=3")).remote()
+		defer quiet.Close()
+		if _, err := quiet.Apply(context.Background(), h.graph(cancelConfig("sleep 15 && touch "+cancelDir+"/done")), nil, nil); err != nil {
+			t.Fatalf("a command that prints nothing for 15 seconds, with a limit of 3: %v", err)
+		}
+		h.apply(h.graph(""))
+
+		remote := sshRoute(dest, password, opts).remote()
+		defer remote.Close()
+		if _, err := remote.Facts(context.Background()); err != nil { // connects
+			t.Fatal(err)
+		}
+		// Every command of the run shares the one connection.
+		var conn bytes.Buffer
+		if err := remote.Transport.Run(context.Background(), "echo $SSH_CONNECTION", nil, &conn, &conn); err != nil {
+			t.Fatal(err)
+		}
+		port := strings.Fields(conn.String())[1]
+		h.fixture("true", "nft delete table inet tend_gone 2>/dev/null || true")
+		g := h.graph(cancelConfig(slowCommand))
+		var gone time.Time
+		result := make(chan error, 1)
+		go func() {
+			_, err := remote.Apply(context.Background(), g, nil, func(e engine.Event) {
+				if e.Kind == "start" && e.Address == "exec.wait" {
+					time.Sleep(time.Second)
+					h.sh(`nft -f - <<'EOF'
+table inet tend_gone {
+  chain in { type filter hook input priority -300; tcp sport ` + port + ` drop; }
+  chain out { type filter hook output priority -300; tcp dport ` + port + ` drop; }
+}
+EOF`)
+					gone = time.Now()
+				}
+			})
+			result <- err
+		}()
+		select {
+		case err := <-result:
+			if !errors.Is(err, target.ErrUnreachable) || !strings.Contains(err.Error(), "the host stopped answering") {
+				t.Fatalf("err = %v", err)
+			}
+			took := time.Since(gone)
+			t.Logf("it gave up after %s: %v", took, err)
+			if took < time.Minute {
+				t.Errorf("it gave up after %s", took)
+			}
+		case <-time.After(4 * time.Minute):
+			t.Fatal("tend still waits")
+		}
+		h.idle(5 * time.Second) // the command took 47 seconds
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("next plan: %s, drift %+v", summary(p), p.Drift)
+		}
+	})
+}
+
 // cli starts tend apply over the route in a process group of its own, as a
 // shell does, and waits until it runs exec.wait.
 func (h *host) cli(r route, command string) (cmd *exec.Cmd, out *syncBuffer) {

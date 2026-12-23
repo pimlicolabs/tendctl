@@ -190,6 +190,32 @@ func TestUploadCutShort(t *testing.T) {
 	}
 }
 
+// gone loses the connection without a word during commands that hold part.
+type gone struct {
+	*shell
+	part string
+}
+
+func (g gone) Run(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if strings.Contains(command, g.part) {
+		return fmt.Errorf("%w: ssh h: exit status 255", ErrUnreachable)
+	}
+	return g.shell.Run(ctx, command, stdin, stdout, stderr)
+}
+
+// TestConnectionGone: ssh says nothing when it gives up on a host, so tend
+// says what may have happened, during the upload as during the apply.
+func TestConnectionGone(t *testing.T) {
+	for _, part := range []string{"cat >", " agent apply"} {
+		r, s := fakeRemote(t, "")
+		r.Transport = gone{s, part}
+		_, err := r.apply(context.Background(), nil)
+		if !errors.Is(err, ErrUnreachable) || !strings.Contains(err.Error(), "the connection was closed or the host stopped answering") {
+			t.Errorf("during %q: %v", part, err)
+		}
+	}
+}
+
 // TestSudoPassword: a wrong password fails at once, though the agent's
 // input stays open.
 func TestSudoPassword(t *testing.T) {
