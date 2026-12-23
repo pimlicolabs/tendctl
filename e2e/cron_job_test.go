@@ -1041,16 +1041,10 @@ cron_env "m" {
 
 // TestCronJobNeedsCron: without crontab, the plan creates the job and the
 // apply fails, leaving nothing; with the package in depends_on, one apply
-// installs it and writes the job. Containers only: a droplet may have
-// crontab already.
+// installs it and writes the job.
 func TestCronJobNeedsCron(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		if h.shared {
-			t.Skip("needs a host without crontab: a container")
-		}
-		if h.root("command -v crontab").Run() == nil {
-			t.Fatal("the image has crontab")
-		}
+		h.absent(cronPackage(h))
 		cronUser(h)
 		const job = `
 cron_job "backup" {
@@ -1089,13 +1083,13 @@ cron_job "backup" {
 		// needs crontab back. Debian 13's apt puts cronie in cron's place,
 		// so this runs on the RHEL family.
 		if h.family == "rhel" {
-			h.absent("cronie")
+			h.absent(cronPackage(h))
 			g := h.graph("")
 			_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
 			if want := `crontab is needed to remove cron_job "tend-cron: backup": remove it before the cron or cronie package (depends_on), or forget it with a removed block (on_remove = "forget")`; err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("err = %v", err)
 			}
-			h.install("cronie")
+			installCron(h)
 		}
 		h.apply(h.graph(""))
 		if h.exists(cronSpoolOf(h, "tend-cron")) {
