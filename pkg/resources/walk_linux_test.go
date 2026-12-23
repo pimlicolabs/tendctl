@@ -509,7 +509,7 @@ func TestTakingAFileOver(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			return fileImpl{}.Update(nil, s, o, placed{})
+			return fileImpl{}.Update(&resource.Ctx{}, s, o, placed{})
 		},
 		"download": func(p string) error {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("good")) }))

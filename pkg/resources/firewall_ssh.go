@@ -51,16 +51,16 @@ func (r reach) shutBy(after reach) bool {
 	return !after.v4 && (r.v4 || r.v6 && !after.v6)
 }
 
-// turnOnGuard fails when turning the firewall on, with incoming
-// connections denied, would refuse new ssh connections: sshd listens on a
-// port no saved rule allows over IPv4.
-func turnOnGuard(c *resource.Ctx, tool firewallTool) error {
+// turnOnGuard fails when turning the firewall on would refuse new ssh
+// connections: sshd listens on a port no saved rule allows over IPv4, and
+// incoming connections are denied, or will be (deny).
+func turnOnGuard(c *resource.Ctx, tool firewallTool, deny bool) error {
 	ports, err := sshPorts(c)
 	if err != nil || len(ports) == 0 {
 		return err
 	}
 	saved, _, err := tool.ruleSets(c)
-	if err != nil {
+	if err != nil || saved.accept && !deny {
 		return err
 	}
 	for _, n := range ports {

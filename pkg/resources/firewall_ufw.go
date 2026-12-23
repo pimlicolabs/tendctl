@@ -131,78 +131,137 @@ func (u ufwTool) denyIncoming(c *resource.Ctx) error {
 }
 
 // turnOn: ufw enable loads the rules and sets ENABLED=yes in ufw.conf,
-// which ufw.service reads at boot.
-func (ufwTool) turnOn(c *resource.Ctx, st fwState) error {
-	conf, err := readUfwSettings(ufwConf)
-	if err != nil {
-		return err
-	}
-	if !st.Running || !strings.EqualFold(conf["enabled"], "yes") {
+// which ufw.service reads at boot. To load them alone where ENABLED is not
+// yes, ufw runs on a view where it is; to set ENABLED alone, it has no
+// command.
+func (ufwTool) turnOn(c *resource.Ctx, enable, start bool) error {
+	switch {
+	case enable && start:
+		if _, err := runLogged(c, "ufw", "--force", "enable"); err != nil {
+			return err
+		}
+	case enable:
+		if err := ufwEnableAtBoot(c); err != nil {
+			return err
+		}
+	case start:
+		conf, err := readUfwSettings(ufwConf)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(conf["enabled"], "yes") {
+			return ufwRunAs(c, true, "ufw stays off at boot", "--force", "enable")
+		}
 		if _, err := runLogged(c, "ufw", "--force", "enable"); err != nil {
 			return err
 		}
 	}
-	if !unitEnabled(c, "ufw") {
-		_, err = runLogged(c, "systemctl", "enable", "ufw")
+	if !enable || unitEnabled(c, "ufw") {
+		return nil
 	}
+	_, err := runLogged(c, "systemctl", "enable", "ufw")
 	return err
 }
 
+// ufwEnableAtBoot sets ENABLED=yes in ufw.conf, as ufw does.
+func ufwEnableAtBoot(c *resource.Ctx) error {
+	return ufwLocked(func() error {
+		_, err := editFile(ufwConf, nil, "", func(old []byte) ([]byte, error) {
+			if strings.EqualFold(ufwSettings(string(old))["enabled"], "yes") {
+				return old, nil
+			}
+			c.Logf("set ENABLED=yes in %s", ufwConf)
+			return ufwSetEnabled(old), nil
+		})
+		return err
+	})
+}
+
+var ufwEnabledLine = regexp.MustCompile(`(?mi)^ENABLED=.*$`)
+
+// ufwSetEnabled is the content of ufw.conf with ENABLED=yes in place of
+// each line that sets it, or added at the end.
+func ufwSetEnabled(conf []byte) []byte {
+	if ufwEnabledLine.Match(conf) {
+		return ufwEnabledLine.ReplaceAll(conf, []byte("ENABLED=yes"))
+	}
+	if len(conf) > 0 && conf[len(conf)-1] != '\n' {
+		conf = append(conf, '\n')
+	}
+	return append(conf, "ENABLED=yes\n"...)
+}
+
 // ufwRun runs a ufw command that changes its saved rules or defaults,
-// such as "allow ...", "delete allow ..." or "default deny incoming".
-// While ENABLED=yes ufw changes the running firewall too, and on at boot
-// but stopped (its rules not loaded, as systemctl stop ufw leaves it) it
-// cannot: a rule's change fails after saving its IPv4 half, and a
-// default's change starts the firewall. Then tend runs ufw as while off, on
-// ufwView: it changes its saved files only, as the next start loads them.
+// such as "allow ...", "delete allow ..." or "default deny incoming". ufw
+// takes ENABLED for whether its rules are loaded: while it says yes ufw
+// changes the running firewall too, else its saved files only. Where the two
+// differ, tend runs it as if ENABLED were right. On at boot but stopped, as
+// systemctl stop ufw leaves it, a rule's change would fail after saving its
+// IPv4 half, and a default's start the firewall; loaded but off at boot, a
+// change would not be in force.
 func ufwRun(c *resource.Ctx, args ...string) error {
-	stopped, err := ufwOnButStopped(c)
+	conf, err := readUfwSettings(ufwConf)
 	if err != nil {
 		return err
 	}
-	if !stopped {
-		_, err := runLogged(c, "ufw", args...)
+	enabled := strings.EqualFold(conf["enabled"], "yes")
+	out, err := c.Exec("ufw", "status")
+	// It fails where ufw cannot run, as in a container: off, it has nothing
+	// loaded there.
+	if err != nil && enabled {
 		return err
 	}
-	c.Logf("ufw %s, on its saved rules only: ufw is on at boot but stopped", strings.Join(args, " "))
-	dir, err := ufwView()
+	switch loaded := err == nil && ufwStatusActive(out); {
+	case enabled && !loaded:
+		return ufwRunAs(c, false, "on its saved rules only: ufw is on at boot but stopped", args...)
+	case !enabled && loaded:
+		return ufwRunAs(c, true, "on the running firewall too: ufw is off at boot but running", args...)
+	}
+	_, err = runLogged(c, "ufw", args...)
+	return err
+}
+
+// ufwRunAs runs a ufw command as if ENABLED were yes, or no; note says why
+// in the log.
+func ufwRunAs(c *resource.Ctx, enabled bool, note string, args ...string) error {
+	c.Logf("ufw %s, %s", strings.Join(args, " "), note)
+	dir, err := ufwView(enabled)
 	if dir != "" {
 		defer os.RemoveAll(dir)
 	}
 	if err != nil {
 		return err
 	}
-	_, err = c.Exec("ufw", append([]string{"--datadir=" + dir}, args...)...)
+	// ufw hands the data directory on to ufw-init, which loads and unloads
+	// the rules, only with a root directory.
+	_, err = c.Exec("ufw", append([]string{"--rootdir=/", "--datadir=" + dir}, args...)...)
 	return err
-}
-
-// ufwOnButStopped reports whether ufw is on at boot (ENABLED=yes) while
-// its rules are not loaded. ufw status is run only when ENABLED=yes: it
-// fails where ufw cannot run, as in a container.
-func ufwOnButStopped(c *resource.Ctx) (bool, error) {
-	conf, err := readUfwSettings(ufwConf)
-	if err != nil || !strings.EqualFold(conf["enabled"], "yes") {
-		return false, err
-	}
-	out, err := c.Exec("ufw", "status")
-	if err != nil {
-		return false, err
-	}
-	return !ufwStatusActive(out), nil
 }
 
 // ufwLock is the lock every ufw command takes.
 const ufwLock = "/run/ufw.lock"
 
-// ufwView makes a data directory for ufw --datadir in which ufw runs as
-// while off: its etc/ufw links to the files of /etc/ufw but ufw.conf, a
-// copy that ends with ENABLED=no; its etc/default/ufw links to
+// ufwLocked runs fn while it holds ufw's lock.
+func ufwLocked(fn func() error) error {
+	lock, err := os.OpenFile(ufwLock, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.FcntlFlock(lock.Fd(), syscall.F_SETLKW, &syscall.Flock_t{Type: syscall.F_WRLCK, Whence: io.SeekStart}); err != nil {
+		return fmt.Errorf("lock %s: %w", ufwLock, err)
+	}
+	return fn()
+}
+
+// ufwView makes a data directory for ufw --datadir in which ufw runs as if
+// ENABLED were yes, or no: its etc/ufw links to the files of /etc/ufw but
+// ufw.conf, a copy that ends with that setting; its etc/default/ufw links to
 // /etc/default/ufw, and its lib/ufw/ufw.lock to ufw's lock. ufw takes a
 // setting's last value and writes through the links, so it changes its saved
-// rules and defaults in place, under its own lock, and never the running
-// firewall; /etc/ufw/ufw.conf stays as it is. The caller removes the
-// directory, also after an error.
-func ufwView() (string, error) {
+// rules and defaults in place, under its own lock; /etc/ufw/ufw.conf stays
+// as it is. The caller removes the directory, also after an error.
+func ufwView(enabled bool) (string, error) {
 	dir, err := os.MkdirTemp("/run", "tend-ufw-")
 	if err != nil {
 		return "", err
@@ -229,7 +288,8 @@ func ufwView() (string, error) {
 	if err != nil {
 		return dir, err
 	}
-	if err := os.WriteFile(filepath.Join(etc, "ufw.conf"), append(conf, "\nENABLED=no\n"...), 0o644); err != nil {
+	setting := map[bool]string{true: "\nENABLED=yes\n", false: "\nENABLED=no\n"}[enabled]
+	if err := os.WriteFile(filepath.Join(etc, "ufw.conf"), append(conf, setting...), 0o644); err != nil {
 		return dir, err
 	}
 	if err := os.Symlink(ufwDefaults, filepath.Join(dir, "etc", "default", "ufw")); err != nil {
@@ -243,8 +303,7 @@ func (u ufwTool) reload(c *resource.Ctx) error {
 	if err != nil || !st.Running {
 		return err
 	}
-	_, err = runLogged(c, "ufw", "reload")
-	return err
+	return ufwRun(c, "reload")
 }
 
 // ufwTuple is one rule of a user rules file, from its "### tuple ###"
@@ -587,18 +646,12 @@ func ufwDropDormant(c *resource.Ctx, r portRule, text string) error {
 		why = "while the kernel has no IPv6"
 	}
 	c.Logf("delete the rule %q from %s: ufw changes no IPv6 rules %s", text, ufwRules6, why)
-	lock, err := os.OpenFile(ufwLock, os.O_RDWR|os.O_CREATE, 0o644)
-	if err != nil {
+	return ufwLocked(func() error {
+		_, err := editFile(ufwRules6, nil, "", func(old []byte) ([]byte, error) {
+			return []byte(ufwWithout6(string(old), r)), nil
+		})
 		return err
-	}
-	defer lock.Close()
-	if err := syscall.FcntlFlock(lock.Fd(), syscall.F_SETLKW, &syscall.Flock_t{Type: syscall.F_WRLCK, Whence: io.SeekStart}); err != nil {
-		return fmt.Errorf("lock %s: %w", ufwLock, err)
-	}
-	_, err = editFile(ufwRules6, nil, "", func(old []byte) ([]byte, error) {
-		return []byte(ufwWithout6(string(old), r)), nil
 	})
-	return err
 }
 
 // ufwWithout6 is the content of user6.rules without r's allow. ufw writes a

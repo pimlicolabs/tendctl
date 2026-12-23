@@ -321,7 +321,7 @@ func TestClaimJob(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, tc.claimed) {
 			t.Errorf("%q: claimed %q, %v", tc.lines, got, err)
 		}
-		if got, err = convergeJob(got, s); err != nil || !reflect.DeepEqual(got, tc.converged) {
+		if got, err = convergeJob(got, s, nil); err != nil || !reflect.DeepEqual(got, tc.converged) {
 			t.Errorf("%q: converged %q, %v", tc.lines, got, err)
 		}
 	}
@@ -353,12 +353,12 @@ func TestConvergeAndRemoveJob(t *testing.T) {
 		{"the marker under the job", []string{"@hourly x", want, "# tend: backup"}, []string{"@hourly x", "# tend: backup", want}, []string{"@hourly x"}},
 		{"the same job under another marker is not taken", []string{"# tend: other", want}, []string{"# tend: other", want, "# tend: backup", want}, []string{"# tend: other", want}},
 	} {
-		out, err := convergeJob(tc.lines, s)
+		out, err := convergeJob(tc.lines, s, nil)
 		if err != nil || !reflect.DeepEqual(out, tc.out) {
 			t.Errorf("%s: %q, %v; want %q", tc.name, out, err, tc.out)
 			continue
 		}
-		if again, err := convergeJob(out, s); err != nil || !reflect.DeepEqual(again, out) {
+		if again, err := convergeJob(out, s, nil); err != nil || !reflect.DeepEqual(again, out) {
 			t.Errorf("%s: converged again: %q, %v", tc.name, again, err)
 		}
 		if o, exists, err := observeJob(out, s); err != nil || !exists || o != (cronJobObserved{s.Schedule, s.Command, true}) {
@@ -370,6 +370,30 @@ func TestConvergeAndRemoveJob(t *testing.T) {
 		}
 		if again, err := removeJob(removed, s); err != nil || !reflect.DeepEqual(again, removed) {
 			t.Errorf("%s: removed again: %q, %v", tc.name, again, err)
+		}
+	}
+}
+
+// TestConvergeJobKeepsWhatIsSettled: an update changes only what differs in
+// current, and takes the rest of the line from the crontab.
+func TestConvergeJobKeepsWhatIsSettled(t *testing.T) {
+	s := cronJobSpec(t, "backup", "0 6 * * *", "report --pdf")
+	parted := []string{"# tend: backup", "# note", "0 6 * * * report --pdf"}
+	for _, tc := range []struct {
+		name    string
+		lines   []string
+		current cronJobObserved
+		want    []string
+	}{
+		{"the schedule", []string{"# tend: backup", "0 9 * * * report"}, cronJobObserved{"0 6 * * *", "report", true}, []string{"# tend: backup", "0 9 * * * report --pdf"}},
+		{"the command", []string{"# tend: backup", "0 9 * * * report -v"}, cronJobObserved{"0 9 * * *", "report --pdf", true}, []string{"# tend: backup", "0 6 * * * report -v"}},
+		{"neither", []string{"# tend: backup", "0 9 * * * report -v"}, cronJobObserved{"0 9 * * *", "report -v", true}, []string{"# tend: backup", "0 6 * * * report --pdf"}},
+		{"both", []string{"# tend: backup", "0 9 * * *\treport -v"}, cronJobObserved{"0 6 * * *", "report --pdf", true}, []string{"# tend: backup", "0 9 * * *\treport -v"}},
+		{"the marker's place", parted, cronJobObserved{"0 6 * * *", "report --pdf", true}, parted},
+		{"all but the marker's place", parted, cronJobObserved{"0 6 * * *", "report --pdf", false}, []string{"# note", "# tend: backup", "0 6 * * * report --pdf"}},
+	} {
+		if got, err := convergeJob(tc.lines, s, &tc.current); err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: %q, %v; want %q", tc.name, got, err, tc.want)
 		}
 	}
 }

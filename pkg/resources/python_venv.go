@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -465,24 +467,56 @@ func convergeVenv(c *resource.Ctx, s *PythonVenvSpec, a account, current venvObs
 	defer r.Close()
 	// First: a rebuilds it in a tree that is theirs alone.
 	if give {
-		if err := ownTree(c, s.Path, a.UID, a.GID); err != nil {
-			return err
-		}
+		err = ownTree(c, s.Path, a.UID, a.GID)
+	} else if rebuild {
+		// The lifecycle may ignore the owners.
+		err = ownKept(c, s.Path, a)
+	}
+	if err != nil {
+		return err
 	}
 	switch {
 	case rebuild:
+		build := *s
+		if current.SystemSitePackages == s.SystemSitePackages {
+			// As the environment has it: the lifecycle may ignore what was
+			// set by hand.
+			cfg, ok, err := readVenvCfg(r)
+			if err != nil {
+				return err
+			}
+			if ok {
+				build.SystemSitePackages = cfg.SystemSite
+			}
+		}
 		if a.UID == 0 {
 			if err := sealIn(c, r, "."); err != nil {
 				return err
 			}
 		}
 		c.Logf("rebuild %s: Python %s → %s; its packages are removed", s.Path, current.Python, want)
-		return rebuildVenv(c, r, func() error { return makeVenv(c, s) })
+		return rebuildVenv(c, r, func() error { return makeVenv(c, &build) })
 	case current.SystemSitePackages != s.SystemSitePackages:
 		// Python reads the line at each start.
 		return setSystemSite(r, s.SystemSitePackages)
 	}
 	return nil
+}
+
+// ownKept gives a the environment at path and the directories under it that
+// a rebuild keeps (sweepIn), as ownTree does: a could not build in them
+// otherwise. What the rebuild throws away stays whose it is.
+func ownKept(c *resource.Ctx, path string, a account) error {
+	thrown := map[string]bool{}
+	err := walkTree(c, path, func(e treeEntry) error {
+		dir := e.stat.Mode&unix.S_IFMT == unix.S_IFDIR
+		thrown[e.path] = e.path != path && !(dir && stayingUnder(c, e.path))
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return ownTreeExcept(c, path, a.UID, a.GID, thrown)
 }
 
 // makeVenv builds the environment at s.Path with the venv module of

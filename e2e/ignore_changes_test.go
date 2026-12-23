@@ -1,0 +1,308 @@
+package e2e
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+)
+
+// ignoredAttr is an attribute of a type, for ignoredPairs.
+type ignoredAttr struct {
+	name string // as observed
+	// base and next are its lines in the config, before and after a change.
+	base, next string
+	// hand changes it by hand on the resource at $p.
+	hand string
+	// show prints it, for the resource at $p.
+	show string
+}
+
+// ignoredPairs has, for each two of attrs, a resource of typ that ignores the
+// first and whose config then changes the second. The first is changed by hand
+// before, and must stay as it was made, while the second is changed and the
+// others stay.
+func ignoredPairs(h *host, typ, common string, attrs []ignoredAttr) {
+	h.t.Helper()
+	const dir = "/opt/tend-ignored"
+	h.fixture("mkdir -p "+dir, "rm -rf "+dir)
+	cfg := func(changed bool) *graph.Graph {
+		var src strings.Builder
+		for _, a := range attrs {
+			for _, b := range attrs {
+				if a.name == b.name {
+					continue
+				}
+				id := a.name + "-" + b.name
+				fmt.Fprintf(&src, "%s %q {\n  path = \"%s/%s\"\n%s\n", typ, id, dir, id, common)
+				for _, x := range attrs {
+					line := x.base
+					if changed && x.name == b.name {
+						line = x.next
+					}
+					src.WriteString("  " + line + "\n")
+				}
+				fmt.Fprintf(&src, "  lifecycle {\n    ignore_changes = [%q]\n  }\n}\n", a.name)
+			}
+		}
+		return h.graph(src.String())
+	}
+	show := func(id string) []string {
+		var cmds []string
+		for _, x := range attrs {
+			cmds = append(cmds, "echo $("+x.show+")")
+		}
+		return strings.Split(strings.TrimSuffix(h.sh("p="+dir+"/"+id+"; "+strings.Join(cmds, "; ")), "\n"), "\n")
+	}
+	h.apply(cfg(false))
+	before := map[string][]string{}
+	for _, a := range attrs {
+		for _, b := range attrs {
+			if a.name != b.name {
+				id := a.name + "-" + b.name
+				was := show(id)
+				h.sh("p=" + dir + "/" + id + "; " + a.hand)
+				before[id] = show(id)
+				if slices.Equal(was, before[id]) {
+					h.t.Fatalf("%s %s: nothing changed by hand", typ, id)
+				}
+			}
+		}
+	}
+	if p := h.plan(cfg(false)); !p.Empty() {
+		h.t.Fatalf("%s: not ignored: %s", typ, summary(p))
+	}
+	p := h.apply(cfg(true))
+	diffs := map[string][]engine.FieldDiff{}
+	for _, ch := range p.Changes {
+		diffs[ch.Address] = ch.Diff
+	}
+	for i, a := range attrs {
+		for j, b := range attrs {
+			if i == j {
+				continue
+			}
+			id := a.name + "-" + b.name
+			if d := diffs[typ+"."+id]; len(d) != 1 || d[0].Attr != b.name {
+				h.t.Errorf("%s %s: planned %+v", typ, id, d)
+			}
+			for k, now := range show(id) {
+				if (now != before[id][k]) != (k == j) {
+					h.t.Errorf("%s with %s ignored, once %s changed: %s is %q, was %q", typ, a.name, b.name, attrs[k].name, now, before[id][k])
+				}
+			}
+		}
+	}
+	h.apply(h.graph(""))
+}
+
+// ignoredMeta are the attributes files and directories share, a directory's
+// with the x bits.
+func ignoredMeta(x int) []ignoredAttr {
+	return []ignoredAttr{
+		{"mode", fmt.Sprintf(`mode = "%04o"`, 0o640|x), fmt.Sprintf(`mode = "%04o"`, 0o600|x&0o700), fmt.Sprintf("chmod %04o $p", 0o604|x), "stat -c %a $p"},
+		{"owner", `owner = "daemon"`, `owner = "mail"`, "chown bin $p", "stat -c %U $p"},
+		{"group", `group = "daemon"`, `group = "mail"`, "chgrp bin $p", "stat -c %G $p"},
+	}
+}
+
+var ignoredFlags = ignoredAttr{"attributes", `attributes = ["nodump"]`, `attributes = []`, "chattr +A $p", "lsattr -d $p | cut -d' ' -f1 | tr -cd dA"}
+
+// Changing one attribute keeps what was done by hand to another one that
+// ignore_changes lists.
+func TestFileKeepsIgnoredAttributes(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		attrFlags(h, "/etc") // installs lsattr
+		ignoredPairs(h, "file", "", append(ignoredMeta(0), ignoredFlags,
+			ignoredAttr{"sha256", `content = "one"`, `content = "two"`, "printf hand > $p", "cat $p"}))
+	})
+}
+
+func TestDirectoryKeepsIgnoredAttributes(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		attrFlags(h, "/etc")
+		ignoredPairs(h, "directory", "", append(ignoredMeta(0o111), ignoredFlags))
+
+		// Entries that nothing manages stay, when they are ignored, through a
+		// change of the rest.
+		cfg := func(mode string) *graph.Graph {
+			return h.graph(`
+directory "d" {
+  path            = "/opt/tend-ignored-purge"
+  mode            = "` + mode + `"
+  purge_unmanaged = true
+  lifecycle {
+    ignore_changes = ["unmanaged"]
+  }
+}`)
+		}
+		h.apply(cfg("0755"))
+		h.sh("touch /opt/tend-ignored-purge/by-hand")
+		h.apply(cfg("0750"))
+		if got := h.sh("stat -c %a /opt/tend-ignored-purge; ls /opt/tend-ignored-purge"); got != "750\nby-hand\n" {
+			t.Fatalf("got %q", got)
+		}
+	})
+}
+
+func TestDownloadKeepsIgnoredAttributes(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.install("ca-certificates")
+		pin := func(version, sum string) string {
+			return `url = "https://raw.githubusercontent.com/junegunn/fzf/v` + version + `/CHANGELOG.md"
+  sha256 = "` + sum + `"`
+		}
+		ignoredPairs(h, "download", "", append(ignoredMeta(0), ignoredAttr{"sha256",
+			pin("0.56.3", "776c61c0d4299b9d446712311701295af037adbde7a5d0629ab4cf088cd83b95"), pin("0.57.0", "126e36a3402a6e66e8c5d0abfb8e54fad781f50acc7ad17c8c028e2510f8fa32"), "printf hand > $p", "sha256sum < $p"}))
+
+		// Without a hash, the content is known by where it came from, which a
+		// file put there by hand does not say.
+		ignoredPairs(h, "download", "", append(ignoredMeta(0), ignoredAttr{"url",
+			`url = "https://raw.githubusercontent.com/junegunn/fzf/v0.56.3/CHANGELOG.md"`,
+			`url = "https://raw.githubusercontent.com/junegunn/fzf/v0.57.0/CHANGELOG.md"`,
+			"printf hand > $p.new && chown --reference=$p $p.new && chmod --reference=$p $p.new && mv $p.new $p", "sha256sum < $p"}))
+	})
+}
+
+// A new archive, owner or group leaves entries changed by hand as they are,
+// when that is ignored, but for the owner and group.
+func TestArchiveKeepsIgnoredChanges(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dir = "/opt/tend-ignored-app"
+		tree := func(version string) []byte {
+			return tarOf(t, []archiveEntry{
+				{name: "app/bin/tool", mode: 0o755, body: "tool " + version},
+				{name: "app/conf", mode: 0o640, body: "conf " + version},
+				{name: "app/deleted", mode: 0o644, body: "deleted " + version},
+				{name: "app/plain", mode: 0o644, body: "plain " + version},
+			})
+		}
+		v1, sum1 := putArchive(h, "ignored-1.tar", tree("1"))
+		v2, sum2 := putArchive(h, "ignored-2.tar", tree("2"))
+		cfg := func(source, sum, owner, group string, strip int) *graph.Graph {
+			return h.graph(archiveBlock("app", dir, source, sum, strip, `owner = "`+owner+`"`, `group = "`+group+`"`,
+				"lifecycle {\n    ignore_changes = [\"changed\"]\n  }"))
+		}
+		list := func() string {
+			return h.sh("cd " + dir + " && for f in $(find . -type f | LC_ALL=C sort); do echo \"$f $(stat -c '%a %U %G' $f) $(cat $f)\"; done")
+		}
+		h.apply(cfg(v1, sum1, "daemon", "daemon", 1))
+		h.sh("cd " + dir + " && printf 'by hand' > conf && rm deleted && chmod 0700 bin/tool")
+		if p := h.plan(cfg(v1, sum1, "daemon", "daemon", 1)); !p.Empty() {
+			t.Fatalf("not ignored: %s", summary(p))
+		}
+		for _, tc := range []struct {
+			g    *graph.Graph
+			attr string
+			want string
+		}{
+			{cfg(v1, sum1, "mail", "daemon", 1), "owner", "./bin/tool 700 mail daemon tool 1\n./conf 640 mail daemon by hand\n./plain 644 mail daemon plain 1\n"},
+			{cfg(v1, sum1, "mail", "mail", 1), "group", "./bin/tool 700 mail mail tool 1\n./conf 640 mail mail by hand\n./plain 644 mail mail plain 1\n"},
+			{cfg(v2, sum2, "mail", "mail", 1), "sha256", "./bin/tool 700 mail mail tool 2\n./conf 640 mail mail by hand\n./plain 644 mail mail plain 2\n"},
+		} {
+			p := h.apply(tc.g)
+			if d := p.Changes[0].Diff; len(d) != 1 || d[0].Attr != tc.attr {
+				t.Errorf("%s: planned %+v", tc.attr, d)
+			}
+			if got := list(); got != tc.want {
+				t.Errorf("%s:\n%s\nwant\n%s", tc.attr, got, tc.want)
+			}
+		}
+		// Edited entries the new layout has no place for stay as well.
+		h.apply(cfg(v2, sum2, "mail", "mail", 0))
+		if got, want := list(), "./app/bin/tool 755 mail mail tool 2\n./app/conf 640 mail mail conf 2\n./app/deleted 644 mail mail deleted 2\n./app/plain 644 mail mail plain 2\n./bin/tool 700 mail mail tool 2\n./conf 640 mail mail by hand\n"; got != want {
+			t.Errorf("strip_components:\n%s\nwant\n%s", got, want)
+		}
+	})
+}
+
+// An archive puts its own back where another resource leaves the config, also
+// when it ignores what was changed by hand: that removal is tend's.
+func TestArchiveTakesBackWhenChangesAreIgnored(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dir = "/opt/tend-ignored-back"
+		tree := func(version string) []byte {
+			return tarOf(t, []archiveEntry{
+				{name: "conf", mode: 0o644, body: "conf " + version},
+				{name: "deleted", mode: 0o644, body: "deleted " + version},
+				{name: "logs", mode: 0o644, body: "logs " + version},
+				{name: "x", mode: 0o644, body: "x " + version},
+			})
+		}
+		v1, sum1 := putArchive(h, "ignored-back-1.tar", tree("1"))
+		v2, sum2 := putArchive(h, "ignored-back-2.tar", tree("2"))
+		cfg := func(source, sum, others string) *graph.Graph {
+			return h.graph(archiveBlock("app", dir, source, sum, 0, "lifecycle {\n    ignore_changes = [\"changed\"]\n  }") + others)
+		}
+		const conf = `
+file "conf" {
+  path    = "` + dir + `/conf"
+  content = "ours"
+}
+`
+		const logs = `
+symlink "logs" {
+  path   = "` + dir + `/logs"
+  target = "/var/log"
+}
+`
+		check := func(p *engine.Plan, plan, want string) {
+			t.Helper()
+			if got := summary(p); got != plan || p.HasDrift() {
+				t.Errorf("got %s, drift %+v; want %s", got, p.Drift, plan)
+			}
+			if got := h.sh("cd " + dir + " && for f in *; do echo \"$f: $(cat $f 2>/dev/null)\"; done"); got != want {
+				t.Errorf("%s:\n%s\nwant\n%s", plan, got, want)
+			}
+		}
+		h.apply(cfg(v1, sum1, conf+logs))
+		h.sh("rm " + dir + "/deleted")
+		if p := h.plan(cfg(v1, sum1, conf+logs)); !p.Empty() {
+			t.Fatalf("not ignored: %s", summary(p))
+		}
+		// With a new archive, and without one.
+		check(h.apply(cfg(v2, sum2, conf)), "symlink.logs:delete archive.app:update", "conf: ours\nlogs: logs 2\nx: x 2\n")
+		check(h.apply(cfg(v2, sum2, "")), "file.conf:delete archive.app:update", "conf: conf 2\nlogs: logs 2\nx: x 2\n")
+		h.apply(h.graph(""))
+	})
+}
+
+// Locks set by hand are lifted for a change of the rest, and set again.
+func TestIgnoredLocksStay(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		cfg := func(content, mode string) *graph.Graph {
+			return h.graph(`
+file "f" {
+  path       = "/etc/tend-ignored-lock"
+  content    = "` + content + `"
+  attributes = ["nodump"]
+  lifecycle {
+    ignore_changes = ["attributes"]
+  }
+}
+
+directory "d" {
+  path       = "/etc/tend-ignored-lock.d"
+  mode       = "` + mode + `"
+  attributes = []
+  lifecycle {
+    ignore_changes = ["attributes"]
+  }
+}`)
+		}
+		h.apply(cfg("one", "0755"))
+		h.sh("chattr +i /etc/tend-ignored-lock /etc/tend-ignored-lock.d")
+		if got := summary(h.apply(cfg("two", "0700"))); attrSorted(got) != "directory.d:update file.f:update" {
+			t.Fatalf("got %s", got)
+		}
+		attrCheck(h, "/etc/tend-ignored-lock", "id", "")
+		attrCheck(h, "/etc/tend-ignored-lock.d", "i", "d")
+		if got := h.sh("cat /etc/tend-ignored-lock; stat -c ' %a' /etc/tend-ignored-lock.d"); got != "two 700\n" {
+			t.Fatalf("got %q", got)
+		}
+		h.apply(h.graph(""))
+	})
+}

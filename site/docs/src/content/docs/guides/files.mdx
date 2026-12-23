@@ -67,6 +67,32 @@ are before the apply. Changing a resource from one such path to the other
 changes nothing on the host, unless the same apply changes a link on the way: the
 new path is then another file, and the old one is deleted.
 
+## Keep a change made by hand
+
+An attribute in `ignore_changes` keeps what was done to it by hand, also when
+tend changes the rest of the resource:
+
+```hcl
+directory "uploads" {
+  path  = "/srv/app/uploads"
+  owner = "www-data"
+  group = "www-data"
+  mode  = "0750"
+
+  lifecycle {
+    # The app's installer opens it to its worker group.
+    ignore_changes = ["mode"]
+  }
+}
+```
+
+Use the names a plan shows: `sha256` is a file's content, and `changed` is what
+was done to the entries of an `archive`. With `changed` ignored, a new archive
+keeps a file you edited and does not bring back one you deleted, but a new
+`owner` or `group` applies to the files you edited too. A plan shows as
+`taken_back` the entries whose place another resource had and leaves: the
+archive puts its own there, also with `changed` ignored.
+
 ## Files in users' homes
 
 tend runs as root, and a user can put a symbolic link in their home that leads
@@ -103,6 +129,13 @@ Other rules for a place where someone besides root can write:
   or `runuser`: `sudo` closes the copy.
 - ACLs that a user set do not stay on a file or directory that tend gives to
   someone else.
+- Setuid and setgid bits that a user set do not stay on a file that gets another
+  owner or group, also with `mode` in `ignore_changes`.
+- With `mode`, `group` or the content of a file in `ignore_changes`, giving the
+  file from one user to another is an error if it differs there from the config,
+  as someone could have put it there. Change its owner yourself, or remove it.
+  With `owner` in `ignore_changes`, whoever has put a file there keeps it, with
+  the content tend writes to it.
 - A directory that its new owner may not read, and that is not empty, is not
   given to them, as they could have moved it there: remove it, or change its owner
   yourself.

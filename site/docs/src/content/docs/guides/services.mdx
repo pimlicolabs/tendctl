@@ -60,6 +60,38 @@ Plan: 1 to update, 1 to trigger.
 
 Set `trigger_action = "reload"` for services that can reload without a restart.
 
+## Services that something else starts and stops
+
+When a tool such as keepalived decides on which host a service runs, let tend
+ignore that:
+
+```hcl
+file "worker_conf" {
+  path    = "/etc/worker.conf"
+  content = "queue = jobs\n"
+}
+
+systemd_service "worker" {
+  name     = "worker"
+  triggers = [file.worker_conf]
+
+  lifecycle {
+    ignore_changes = ["running"]
+  }
+}
+```
+
+A change to the unit file or in `triggers` then restarts the service where it
+runs, and leaves it stopped where it does not. A service that crashed and that
+systemd no longer restarts counts as stopped too, because a stop can leave a
+service failed as well. Start it yourself once you have fixed it:
+`tend plan` does not show that it is down.
+
+The same holds for a `supervisor_program`, with two differences. supervisor
+starts a stopped program for a moment when its own file changes. A program that
+exited or crashed does not count as stopped: supervisor tells the two apart, so
+the next change to it or in `triggers` starts it again.
+
 ## Services from packages
 
 Leave `unit_file` out to manage a unit that a package installs. Nothing in the

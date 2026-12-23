@@ -231,7 +231,7 @@ func TestAuthorizedKeyObserve(t *testing.T) {
 			t.Errorf("absent %v: desired %+v", s.Absent, d)
 		}
 		// Desired is what Read finds once converged.
-		out := s.converge(content)
+		out := s.converge(content, nil)
 		if o := observeKey(out, s); !reflect.DeepEqual(o, want) {
 			t.Errorf("absent %v: converged %+v, want %+v", s.Absent, o, want)
 		}
@@ -295,12 +295,12 @@ func TestAuthorizedKeyConverge(t *testing.T) {
 			"rsa-sha2-512 " + rsaBlob + " c\n", ""},
 	} {
 		s := tc.spec
-		out := s.converge([]byte(tc.in))
+		out := s.converge([]byte(tc.in), nil)
 		if string(out) != tc.want {
 			t.Errorf("%s: converged %q, want %q", tc.name, out, tc.want)
 			continue
 		}
-		if again := s.converge(out); string(again) != tc.want {
+		if again := s.converge(out, nil); string(again) != tc.want {
 			t.Errorf("%s: converged twice %q", tc.name, again)
 		}
 		if got := s.remove(out); string(got) != tc.removed {
@@ -344,7 +344,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		home, r, a := testHome(t)
 		needXattr(t, home, "x")
 		s := akSpec(t, testEd25519+" c", false, "no-pty")
-		if err := convergeKeyIn(r, a, s); err != nil {
+		if err := convergeKeyIn(r, a, s, nil); err != nil {
 			t.Fatal(err)
 		}
 		dir, file := filepath.Join(home, ".ssh"), filepath.Join(home, ".ssh", "authorized_keys")
@@ -382,7 +382,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		needXattr(t, home, "x")
 		ed, ecdsa := akSpec(t, testEd25519, false), akSpec(t, testECDSA256, false)
 		for _, s := range []*AuthorizedKeySpec{ed, ecdsa} {
-			if err := convergeKeyIn(r, a, s); err != nil {
+			if err := convergeKeyIn(r, a, s, nil); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -410,7 +410,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 			t.Fatal(err)
 		}
 		s := akSpec(t, testEd25519+" new", false, `from="10.0.0.0/8"`)
-		if err := convergeKeyIn(r, a, s); err != nil {
+		if err := convergeKeyIn(r, a, s, nil); err != nil {
 			t.Fatal(err)
 		}
 		if got := mustRead(t, file); got != "# keys\n"+testRSA+" other\nfrom=\"10.0.0.0/8\" "+testEd25519+" new\n" {
@@ -468,7 +468,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		file := filepath.Join(home, ".ssh", "authorized_keys")
 		mustWrite(t, file, "", 0o600)
 		s := akSpec(t, testEd25519, false)
-		if err := convergeKeyIn(r, a, s); err != nil {
+		if err := convergeKeyIn(r, a, s, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := deleteKeyIn(akCtx(), r, s, "root"); err != nil {
@@ -482,7 +482,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 	t.Run("absent creates nothing", func(t *testing.T) {
 		home, r, a := testHome(t)
 		s := akSpec(t, testEd25519, true)
-		if err := convergeKeyIn(r, a, s); err != nil {
+		if err := convergeKeyIn(r, a, s, nil); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Lstat(filepath.Join(home, ".ssh")); !os.IsNotExist(err) {
@@ -501,7 +501,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		if !(authorizedKeyImpl{}).Setting(nil, s) || (authorizedKeyImpl{}).Setting(nil, akSpec(t, testEd25519, false)) {
 			t.Fatal("only absent is a setting")
 		}
-		if err := convergeKeyIn(r, a, s); err != nil {
+		if err := convergeKeyIn(r, a, s, nil); err != nil {
 			t.Fatal(err)
 		}
 		if got := mustRead(t, file); got != testRSA+" other\n# c\n" {
@@ -525,7 +525,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		mustWrite(t, filepath.Join(home, "dotfiles", "ak"), testRSA+" other\n", 0o600)
 		mustLink(t, "../ak", filepath.Join(home, "dotfiles", "ssh", "authorized_keys"))
 		s := akSpec(t, testEd25519, false)
-		if err := convergeKeyIn(r, a, s); err != nil {
+		if err := convergeKeyIn(r, a, s, nil); err != nil {
 			t.Fatal(err)
 		}
 		if got := mustRead(t, filepath.Join(home, "dotfiles", "ak")); got != testRSA+" other\n"+testEd25519+"\n" {
@@ -551,7 +551,7 @@ func TestAuthorizedKeyInHome(t *testing.T) {
 		home, r, a := testHome(t)
 		mustLink(t, outside, filepath.Join(home, ".ssh", "authorized_keys"))
 		s := akSpec(t, testEd25519, false)
-		if err := convergeKeyIn(r, a, s); err == nil || !strings.Contains(err.Error(), "leads outside") {
+		if err := convergeKeyIn(r, a, s, nil); err == nil || !strings.Contains(err.Error(), "leads outside") {
 			t.Fatalf("err = %v", err)
 		}
 		if err := deleteKeyIn(akCtx(), r, s, "root"); err == nil || !strings.Contains(err.Error(), "leads outside") {
@@ -825,5 +825,28 @@ func TestAuthorizedKeyCheckRemovals(t *testing.T) {
 				t.Errorf("file changed: %q", got)
 			}
 		})
+	}
+}
+
+// An update changes what differs from current, and keeps the first line's
+// own options or comment, or the other lines, where current equals the spec
+// but the file does not: ignore_changes lists them.
+func TestAuthorizedKeyConvergeFromCurrent(t *testing.T) {
+	ed := testEd25519
+	content := "restrict " + ed + " by hand\n" + ed + " copy\n"
+	s := akSpec(t, ed+" new", false, "no-pty")
+	for _, tc := range []struct {
+		current authorizedKeyObserved
+		want    string
+	}{
+		{authorizedKeyObserved{[]string{"restrict"}, "by hand", 2}, "no-pty " + ed + " new\n"},
+		{authorizedKeyObserved{[]string{"no-pty"}, "by hand", 2}, "restrict " + ed + " new\n"},
+		{authorizedKeyObserved{[]string{"restrict"}, "new", 2}, "no-pty " + ed + " by hand\n"},
+		{authorizedKeyObserved{[]string{"no-pty"}, "new", 2}, "restrict " + ed + " by hand\n"},
+		{authorizedKeyObserved{[]string{"restrict"}, "by hand", 1}, "no-pty " + ed + " new\n" + ed + " copy\n"},
+	} {
+		if got := string(s.converge([]byte(content), &tc.current)); got != tc.want {
+			t.Errorf("%+v: %q, want %q", tc.current, got, tc.want)
+		}
 	}
 }

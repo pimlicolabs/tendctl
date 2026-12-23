@@ -612,6 +612,29 @@ firewall "fw" {
 		if !fwLive(h, "8443") {
 			t.Fatal("8443 is not live")
 		}
+		if h.family != "debian" {
+			return
+		}
+
+		// Stopped again, ufw is only started: the log does not say that it
+		// is off at boot.
+		h.sh("systemctl restart ufw && systemctl stop ufw")
+		g := h.graph(ports + `
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}`)
+		var logs []string
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), func(e engine.Event) {
+			if e.Kind == "log" {
+				logs = append(logs, e.Message)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(logs, []string{"ufw --force enable"}) {
+			t.Fatalf("logs: %q", logs)
+		}
+		fwWantOn(h)
 	})
 }
 
@@ -1086,6 +1109,120 @@ firewall "fw" {
 			}
 		} else if got := h.sh("firewall-cmd --list-all"); !strings.Contains(got, "target: DROP") {
 			t.Fatalf("in force: %s", got)
+		}
+	})
+}
+
+// fwSettings is the firewall's state as the host's own tools say: whether it
+// is on at boot, whether it runs, and what it does with incoming connections
+// by its saved settings and, while it runs, by those in force.
+func fwSettings(h *host) string {
+	h.t.Helper()
+	saved := "firewall-offline-cmd --get-target"
+	enabled, running := h.root("systemctl is-enabled --quiet firewalld").Run() == nil, fwdRunning(h)
+	if h.family == "debian" {
+		enabled = h.root("grep -qx ENABLED=yes /etc/ufw/ufw.conf && systemctl is-enabled --quiet ufw").Run() == nil
+		running = strings.Contains(h.sh("ufw status"), "Status: active")
+		saved = ". /etc/default/ufw && echo $DEFAULT_INPUT_POLICY"
+	} else if running {
+		saved = "firewall-cmd --permanent --get-target"
+	}
+	out := map[bool]string{true: "enabled", false: "disabled"}[enabled] + map[bool]string{true: ", running", false: ", stopped"}[running]
+	out += map[bool]string{true: ", allow", false: ", deny"}[strings.TrimSpace(h.sh(saved)) == "ACCEPT"]
+	if running {
+		out += map[bool]string{true: ", deny now", false: ", allow now"}[fwDeniesNow(h)]
+	}
+	return out
+}
+
+// TestFirewallIgnoredAttributeStays: with an attribute ignored and changed by
+// hand, an apply that fixes another leaves it as it is, for each pair that
+// the firewall's tools change together.
+func TestFirewallIgnoredAttributeStays(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		fwInstall(h)
+		fwOff(h)
+		if h.family == "debian" {
+			h.fixture("true", "ufw default "+ufwIncomingWord(h)+" incoming >/dev/null")
+		} else {
+			target := strings.TrimSpace(h.sh("firewall-offline-cmd --get-target"))
+			h.fixture("true", "firewall-offline-cmd --set-target="+target+" >/dev/null")
+		}
+		cfg := func(ignored, more string) *graph.Graph {
+			return h.graph(`
+firewall_port "ssh" {
+  port = 22
+}
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+  lifecycle {
+    ignore_changes = [` + ignored + `]
+  }
+}` + more)
+		}
+		const on = "enabled, running, deny, deny now"
+		// By hand: off at boot only, stopped now only, off both, and
+		// incoming connections allowed, in force while it runs.
+		hand := map[string]string{
+			"disable": "systemctl disable firewalld 2>/dev/null",
+			"stop":    "systemctl stop firewalld",
+			"off":     "systemctl disable --now firewalld 2>/dev/null",
+			"allow":   "firewall-cmd --permanent --set-target=ACCEPT >/dev/null && firewall-cmd --reload >/dev/null",
+		}
+		if h.family == "debian" {
+			hand = map[string]string{
+				"disable": "sed -i 's/^ENABLED=.*/ENABLED=no/' /etc/ufw/ufw.conf",
+				"stop":    "/lib/ufw/ufw-init force-stop",
+				"off":     "ufw disable >/dev/null",
+				"allow":   "ufw default allow incoming >/dev/null",
+			}
+		}
+		for _, tc := range []struct {
+			ignored string
+			hand    []string
+			want    string
+		}{
+			{`"enabled"`, []string{"off"}, "disabled, running, deny, deny now"},
+			{`"enabled"`, []string{"allow", "disable"}, "disabled, running, deny, deny now"},
+			{`"enabled"`, []string{"allow", "off"}, "disabled, running, deny, deny now"},
+			{`"running"`, []string{"off"}, "enabled, stopped, deny"},
+			{`"running"`, []string{"allow", "stop"}, "enabled, stopped, deny"},
+			{`"running"`, []string{"allow", "off"}, "enabled, stopped, deny"},
+			{`"incoming"`, []string{"allow", "off"}, "enabled, running, allow, allow now"},
+			{`"incoming"`, []string{"allow", "stop"}, "enabled, running, allow, allow now"},
+			{`"enabled", "running"`, []string{"allow", "off"}, "disabled, stopped, deny"},
+		} {
+			h.apply(cfg("", ""))
+			if got := fwSettings(h); got != on {
+				t.Fatalf("before %s ignored: %s", tc.ignored, got)
+			}
+			for _, k := range tc.hand {
+				h.sh(hand[k])
+			}
+			if got := summary(h.apply(cfg(tc.ignored, ""))); got != "firewall.fw:update" {
+				t.Fatalf("%s ignored, %q by hand: %s", tc.ignored, tc.hand, got)
+			}
+			if got := fwSettings(h); got != tc.want {
+				t.Fatalf("%s ignored, %q by hand: %s, want %s", tc.ignored, tc.hand, got, tc.want)
+			}
+		}
+
+		// Loaded but off at boot, ufw takes a port, and gives it back, live.
+		h.apply(cfg("", ""))
+		h.sh(hand["disable"])
+		h.apply(cfg(`"enabled"`, `
+firewall_port "web" {
+  port = 8443
+}`))
+		if !fwLive(h, "8443") {
+			t.Fatal("8443 is not live")
+		}
+		h.apply(cfg(`"enabled"`, ""))
+		if fwLive(h, "8443") {
+			t.Fatal("8443 is still live")
+		}
+		if got := fwSettings(h); got != "disabled, running, deny, deny now" {
+			t.Fatalf("the port changed the firewall: %s", got)
 		}
 	})
 }

@@ -254,10 +254,38 @@ func TestDebconfTemplateGuard(t *testing.T) {
 		{"multiselect", debconfQuestion{Type: "string", Description: "Dummy template", Value: "b, a"}, debconfObserved{"string", "a, b"}},
 		{"string", debconfQuestion{Type: "password", Description: "Dummy template", Value: debconfSecret}, debconfObserved{"password", "sha256:" + sha256Hex([]byte(debconfSecret))}},
 		{"password", debconfQuestion{Type: "string", Description: "Dummy template", Value: debconfSecret}, debconfObserved{"string", "sha256:" + sha256Hex([]byte(debconfSecret))}},
+		{"string", debconfQuestion{Type: "password", Description: "Dummy template", Value: "a, b"}, debconfObserved{"password", "a, b"}},
+		{"password", debconfQuestion{Type: "password", Description: "Dummy template", Value: "a, b"}, debconfObserved{"password", "sha256:" + sha256Hex([]byte("a, b"))}},
 	} {
 		s := &DebconfSpec{Package: "p1", Question: "p/q", Type: tc.typ, Value: "a, b"}
 		if o, err := observeQuestion(s, tc.q); err != nil || o != tc.want {
 			t.Errorf("%s over %+v: %+v %v", tc.typ, tc.q, o, err)
+		}
+	}
+}
+
+// TestUpdatedAnswer: an update writes what differs from current, and what
+// the host has for the rest, but no password as another type.
+func TestUpdatedAnswer(t *testing.T) {
+	digest := "sha256:" + sha256Hex([]byte("new"))
+	for _, tc := range []struct {
+		typ                 string
+		q                   debconfQuestion
+		current             debconfObserved
+		wantType, wantValue string
+		err                 bool
+	}{
+		{"string", debconfQuestion{Type: "string", Value: "old"}, debconfObserved{"string", "old"}, "string", "new", false},
+		{"string", debconfQuestion{Type: "select", Value: "by hand"}, debconfObserved{"select", "new"}, "string", "by hand", false},
+		{"string", debconfQuestion{Type: "select", Value: "old"}, debconfObserved{"string", "old"}, "select", "new", false},
+		{"password", debconfQuestion{Type: "password", Value: "old"}, debconfObserved{"password", "sha256:00"}, "password", "new", false},
+		{"password", debconfQuestion{Type: "string", Value: "by hand"}, debconfObserved{"string", digest}, "password", "by hand", false},
+		{"password", debconfQuestion{Type: "string", Value: "old"}, debconfObserved{"password", "sha256:00"}, "", "", true},
+	} {
+		s := &DebconfSpec{Package: "p1", Question: "p/q", Type: tc.typ, Value: "new"}
+		typ, value, err := updatedAnswer(s, tc.q, tc.current)
+		if typ != tc.wantType || value != tc.wantValue || (err != nil) != tc.err {
+			t.Errorf("%+v: %q %q %v", tc, typ, value, err)
 		}
 	}
 }

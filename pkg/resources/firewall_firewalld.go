@@ -307,11 +307,15 @@ func (t firewalldTool) denyIncoming(c *resource.Ctx) error {
 	return f.setTarget("default")
 }
 
-func (firewalldTool) turnOn(c *resource.Ctx, st fwState) error {
-	if st.Enabled && st.Running {
-		return nil
+func (firewalldTool) turnOn(c *resource.Ctx, enable, start bool) (err error) {
+	switch {
+	case enable && start:
+		_, err = runLogged(c, "systemctl", "enable", "--now", "firewalld")
+	case enable:
+		_, err = runLogged(c, "systemctl", "enable", "firewalld")
+	case start:
+		_, err = runLogged(c, "systemctl", "start", "firewalld")
 	}
-	_, err := runLogged(c, "systemctl", "enable", "--now", "firewalld")
 	return err
 }
 

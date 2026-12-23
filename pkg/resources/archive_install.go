@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -80,6 +82,8 @@ type installer struct {
 	t *tree
 	// scratch holds the new extraction.
 	scratch *os.Root
+	// keep leaves what was done by hand to the last extraction's entries.
+	keep bool
 	// n counts what is in asideName.
 	n int
 	// undo holds what puts back each change, in the order made.
@@ -103,7 +107,14 @@ type installer struct {
 // archive changes nothing, and a failure while entries move into place puts
 // back everything moved, so the directory is as it was. It returns where that
 // is.
-func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest) (at placed, err error) {
+//
+// keep leaves what was done by hand to old's entries as it is: one that was
+// deleted or replaced by something of another type is not put back, and of any
+// other the content, link target, owner, group or mode that was changed stays,
+// while the rest becomes the new archive's. What tend itself removed there in
+// this run (takenBack) is put back all the same. The manifest has what the
+// archive says, so what stays still shows as changed.
+func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest, keep bool) (at placed, err error) {
 	c.Logf("extract %s into %s", s.Source, s.Path)
 	e, err := walkTo(s.Path)
 	if err != nil {
@@ -144,7 +155,7 @@ func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest) (at placed, 
 		return at, err
 	}
 	aside.Close()
-	in := &installer{c: c, t: t, scratch: scratch, placed: map[uint64]*extracted{}}
+	in := &installer{c: c, t: t, scratch: scratch, keep: keep, placed: map[uint64]*extracted{}}
 	defer func() {
 		if err == nil {
 			return
@@ -185,6 +196,13 @@ func (in *installer) apply(old, m *archiveManifest) error {
 			if err != nil {
 				return err
 			}
+			if fi != nil && in.keep {
+				if kinds, err := in.byHand(e, fi); err != nil {
+					return err
+				} else if len(kinds) > 0 {
+					continue
+				}
+			}
 			switch {
 			case fi == nil, e.Found:
 			case fi.IsDir() && e.Type == "dir":
@@ -199,26 +217,48 @@ func (in *installer) apply(old, m *archiveManifest) error {
 		}
 	}
 
-	// New entries, parents first.
+	// New entries, parents first. e is what is to be there: the manifest's
+	// entry, but for what keep leaves.
+	top, back := m.Entries[0], *takenBack(in.c, in.t.dir)
 	for i := range m.Entries {
-		e := &m.Entries[i]
-		if e.Path == "." {
-			continue
-		}
+		entry := &m.Entries[i]
+		kept := *entry
+		e := &kept
 		fi, err := in.t.lstat(e.Path)
 		if err != nil {
 			return err
 		}
-		// found: a directory that no extraction made.
 		prev := was[e.Path]
-		found := fi != nil && fi.IsDir() && (prev == nil || prev.Found)
-		e.Found = found && e.Type == "dir"
-		managed := in.c.Managed[in.t.path(e.Path)]
+		// found: a directory that no extraction made.
+		found := e.Path != "." && fi != nil && fi.IsDir() && (prev == nil || prev.Found)
+		entry.Found = found && e.Type == "dir"
 		// A symlink resource would refuse an entry at its path.
 		if isLink(in.c, in.t.path(e.Path)) || underOthers(in.c, in.t.dir, e.Path, in.t.lstat) {
 			continue
 		}
+		managed := e.Path != "." && in.c.Managed[in.t.path(e.Path)]
+		if in.keep && prev != nil && !managed && !back[e.Path] {
+			if fi == nil {
+				continue
+			}
+			kinds, err := in.byHand(*prev, fi)
+			if err != nil {
+				return err
+			}
+			if len(kinds) > 0 && (kinds[0] == "type" || e.Type != prev.Type) {
+				continue
+			}
+			if err := in.keepByHand(e, fi, kinds); err != nil {
+				return err
+			}
+		}
+		if e.Path == "." {
+			top = *e
+			continue
+		}
 		switch {
+		case fi == nil && in.keep && !in.reached(e.Path):
+			// Under a directory that was deleted or replaced by hand.
 		case fi == nil:
 			err = in.place(e, false)
 		case managed:
@@ -239,6 +279,10 @@ func (in *installer) apply(old, m *archiveManifest) error {
 				return fmt.Errorf("%s is a directory with what tend did not extract, and the archive has a %s there: move it away first", in.t.path(e.Path), e.Type)
 			}
 			err = in.place(e, false)
+		case e.edited:
+			if st := statOf(fi); int(st.Uid) != e.UID || int(st.Gid) != e.GID || modeString(fi.Mode()) != e.Mode {
+				err = in.place(e, true)
+			}
 		default:
 			var same bool
 			if same, err = in.same(e, fi, prev); err == nil && !same {
@@ -248,6 +292,9 @@ func (in *installer) apply(old, m *archiveManifest) error {
 		if err != nil {
 			return err
 		}
+		if !e.edited { // else the edit would pass for the archive's content
+			entry.MTime = e.MTime
+		}
 	}
 
 	for _, e := range slices.Backward(in.dirs) {
@@ -255,7 +302,57 @@ func (in *installer) apply(old, m *archiveManifest) error {
 			return err
 		}
 	}
-	return in.setMeta(m.Entries[0])
+	return in.setMeta(top)
+}
+
+// byHand names what was done by hand to e, an entry of the last extraction,
+// which fi describes now, as differences does.
+func (in *installer) byHand(e extracted, fi fs.FileInfo) (kinds []string, err error) {
+	err = in.t.at(e.Path, func(p string) (err error) {
+		kinds, err = differences(e, p, fi, true)
+		return err
+	})
+	return kinds, in.t.fail(err, e.Path)
+}
+
+// keepByHand gives e, the new entry, what was done by hand to the one there,
+// which fi describes: kinds, as byHand names it. Setuid and setgid bits of a
+// file whose mode or content its owner may have chosen do not stay on one that
+// gets another owner or group, as chown clears them: they would let that user
+// act as the new one.
+func (in *installer) keepByHand(e *extracted, fi fs.FileInfo, kinds []string) (err error) {
+	st := statOf(fi)
+	theirs := false
+	for _, k := range kinds {
+		switch k {
+		case "mode":
+			e.Mode, theirs = modeString(fi.Mode()), true
+		case "owner":
+			e.UID = int(st.Uid)
+		case "group":
+			e.GID = int(st.Gid)
+		case "content":
+			e.edited, theirs = true, true
+		case "target":
+			err = in.t.at(e.Path, func(p string) (err error) {
+				e.Target, err = os.Readlink(p)
+				return err
+			})
+		}
+	}
+	if e.Type == "file" && theirs && st.Uid != 0 && (int(st.Uid) != e.UID || int(st.Gid) != e.GID) {
+		e.Mode = modeString(fileMode(e.Mode) &^ (fs.ModeSetuid | fs.ModeSetgid))
+	}
+	return in.t.fail(err, e.Path)
+}
+
+// reached reports whether the directory of rel is there.
+func (in *installer) reached(rel string) bool {
+	d, _, err := in.t.parent(rel)
+	if err == nil {
+		d.Close()
+	}
+	return err == nil
 }
 
 // others reports whether the entry rel is another resource's.
@@ -344,7 +441,9 @@ func (in *installer) place(e *extracted, taken bool) error {
 // make makes the file or link e at tmp, a path beside e's own: a link with
 // its target and owner; a file with the content, owner, mode and
 // modification time it has in the scratch directory, or, when it is a hard
-// link of a file placed already, as a link to that file.
+// link of a file placed already with the same owner and mode, as a link to
+// that file. An edited file is made anew, too: whoever had it may still have it
+// open.
 func (in *installer) make(e *extracted, tmp string) error {
 	if e.Type == "symlink" {
 		if err := os.Symlink(e.Target, tmp); err != nil {
@@ -352,7 +451,7 @@ func (in *installer) make(e *extracted, tmp string) error {
 		}
 		return in.t.fail(chownLink(tmp, e.UID, e.GID), e.Path)
 	}
-	src, err := in.scratch.Open(e.Path)
+	src, err := in.source(e)
 	if err != nil {
 		return err
 	}
@@ -362,7 +461,7 @@ func (in *installer) make(e *extracted, tmp string) error {
 		return err
 	}
 	ino := statOf(sfi).Ino
-	if first := in.placed[ino]; first != nil {
+	if first := in.placed[ino]; first != nil && first.UID == e.UID && first.GID == e.GID && first.Mode == e.Mode {
 		e.MTime = first.MTime
 		return in.t.fail(in.t.at(first.Path, func(p string) error { return os.Link(p, tmp) }), e.Path)
 	}
@@ -398,6 +497,42 @@ func (in *installer) make(e *extracted, tmp string) error {
 	}
 	in.placed[ino] = e
 	return nil
+}
+
+// source opens the content of the new file e: the archive's, in the scratch
+// directory, or that of the edited file there now. That goes to a new owner
+// only where ownTree would give it to them.
+func (in *installer) source(e *extracted) (*os.File, error) {
+	if !e.edited {
+		return in.scratch.Open(e.Path)
+	}
+	d, name, err := in.t.parent(e.Path)
+	if err != nil {
+		return nil, in.t.fail(err, e.Path)
+	}
+	defer d.Close()
+	f, err := openAt(int(d.Fd()), name, 0, in.t.path(e.Path))
+	if err != nil {
+		return nil, err
+	}
+	var now treeEntry
+	err = unix.Fstat(int(f.Fd()), &now.stat)
+	if err == nil {
+		err = unix.Fstat(int(d.Fd()), &now.parent)
+	}
+	if err != nil {
+		err = in.t.fail(err, e.Path)
+	} else if int(now.stat.Uid) != e.UID {
+		if why := refuseGive(now, e.UID, accountGroups(e.UID, e.GID)); why != "" {
+			err = fmt.Errorf("%s was changed by hand and is %s's, and %s: tend does not give it to %s, since someone could have moved it there; remove it, or change its owner by hand",
+				in.t.path(e.Path), userName(now.stat.Uid), why, userName(uint32(e.UID)))
+		}
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // placeHook, set by tests, runs before each entry is placed; an error fails

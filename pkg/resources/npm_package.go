@@ -322,21 +322,31 @@ func (pl npmPlace) version(name string) (version string, ok bool, err error) {
 	return p.Version, true, nil
 }
 
-// npmProblems lists what keeps the commands of the package installed at dir
-// from working, sorted: a command missing from bin, or one that is not the
-// package's file.
-func npmProblems(bin, dir, name string, p pkgJSON) []string {
-	var problems []string
+// npmBroken gives the commands of the package p installed at dir that do not
+// work: those missing from bin, and those that are not the package's file
+// there.
+func npmBroken(bin, dir string, p pkgJSON) (missing, foreign []string) {
 	for cmd, target := range packageBins(p) {
 		link := filepath.Join(bin, cmd)
-		fi, err := lstatPlain(link)
-		if err == nil && fi == nil {
-			problems = append(problems, link+" is missing")
-			continue
+		if fi, err := lstatPlain(link); err == nil && fi == nil {
+			missing = append(missing, cmd)
+		} else if err != nil || !sameFile(link, filepath.Join(dir, target)) {
+			foreign = append(foreign, cmd)
 		}
-		if err != nil || !sameFile(link, filepath.Join(dir, target)) {
-			problems = append(problems, link+" is not "+name+"'s command")
-		}
+	}
+	return missing, foreign
+}
+
+// npmProblems lists what keeps the commands of the package installed at dir
+// from working (npmBroken), sorted.
+func npmProblems(bin, dir, name string, p pkgJSON) []string {
+	var problems []string
+	missing, foreign := npmBroken(bin, dir, p)
+	for _, cmd := range missing {
+		problems = append(problems, filepath.Join(bin, cmd)+" is missing")
+	}
+	for _, cmd := range foreign {
+		problems = append(problems, filepath.Join(bin, cmd)+" is not "+name+"'s command")
 	}
 	slices.Sort(problems)
 	return problems
@@ -442,14 +452,11 @@ func lastLine(out string) string {
 }
 
 // npmInstall installs target in pl, then checks what it installed: the
-// package s names, at s's version when set, with its commands linked. npm
+// package s names, at version unless it is empty, with its commands linked. npm
 // replaces what is at the package's directory, with its commands, and
 // itself puts that back when its install fails. npm 6 to 10 leave the links
 // to a failed version's commands: npmInstall removes those that dangle.
-func npmInstall(c *resource.Ctx, pl npmPlace, npm string, s *NpmPackageSpec, target string) error {
-	if err := pl.cleanUp(); err != nil {
-		return err
-	}
+func npmInstall(c *resource.Ctx, pl npmPlace, npm string, s *NpmPackageSpec, target, version string) error {
 	c.Logf("npm install %s", target)
 	if err := npmRun(c, pl.sc, npm, "install", target); err != nil {
 		if lerr := removeDeadLinks(pl.within, pl.bin, pl.dir); lerr != nil {
@@ -470,20 +477,36 @@ func npmInstall(c *resource.Ctx, pl npmPlace, npm string, s *NpmPackageSpec, tar
 		}
 		// It reads as absent: no removal would find it.
 		return npmUndo(c, pl, npm, s.Name, err)
-	case s.Version != "" && p.Version != s.Version:
-		return fmt.Errorf("%s installed version %s, not %s", target, p.Version, s.Version)
+	case version != "" && p.Version != version:
+		return fmt.Errorf("%s installed version %s, not %s", target, p.Version, version)
 	}
-	problems := npmProblems(pl.bin, pl.dir, s.Name, p)
-	if len(problems) > 0 && len(p.BinFiles) > 0 {
+	if len(p.BinFiles) > 0 && len(npmProblems(pl.bin, pl.dir, s.Name, p)) > 0 {
 		// npm 10 and later do not link a tarball's directories.bin when they
 		// install it, only when they build it again. Its scripts ran.
-		if err := npmRun(c, pl.sc, npm, "rebuild", "--ignore-scripts", s.Name); err != nil {
-			return err
-		}
-		problems = npmProblems(pl.bin, pl.dir, s.Name, p)
+		return npmRebuild(c, pl, npm, s.Name, "--ignore-scripts")
 	}
-	if len(problems) > 0 {
-		return fmt.Errorf("npm install %s left its commands broken: %s", target, strings.Join(problems, "; "))
+	return npmLinked(pl, s.Name, p, "npm install "+target)
+}
+
+// npmRebuild has npm build the package name that is there again, which runs
+// its install scripts and links its commands, and changes no file of it.
+func npmRebuild(c *resource.Ctx, pl npmPlace, npm, name string, flags ...string) error {
+	c.Logf("npm rebuild %s", name)
+	if err := npmRun(c, pl.sc, npm, "rebuild", append(flags, name)...); err != nil {
+		return err
+	}
+	p, _, err := pl.installed()
+	if err != nil {
+		return err
+	}
+	return npmLinked(pl, name, p, "npm rebuild "+name)
+}
+
+// npmLinked is the error for commands of the package p that did does not
+// leave working.
+func npmLinked(pl npmPlace, name string, p pkgJSON, did string) error {
+	if problems := npmProblems(pl.bin, pl.dir, name, p); len(problems) > 0 {
+		return fmt.Errorf("%s left its commands broken: %s", did, strings.Join(problems, "; "))
 	}
 	return nil
 }
@@ -549,7 +572,7 @@ func (npmImpl) Create(c *resource.Ctx, s *NpmPackageSpec, existing *npmObserved)
 		if existing.Version == s.Version && len(existing.Problems) == 0 {
 			return struct{}{}, nil
 		}
-		return struct{}{}, npmReinstall(c, s)
+		return struct{}{}, npmReinstall(c, s, *existing)
 	}
 	pl, npm, err := npmReady(c, s)
 	if err != nil {
@@ -561,7 +584,7 @@ func (npmImpl) Create(c *resource.Ctx, s *NpmPackageSpec, existing *npmObserved)
 	if err != nil {
 		return struct{}{}, err
 	}
-	err = npmInstall(c, pl, npm, s, npmTarget(s, ""))
+	err = npmInstall(c, pl, npm, s, npmTarget(s, ""), s.Version)
 	if err != nil {
 		// A failed Create leaves none of its own, which the next plan would
 		// adopt: Read found no package of this name.
@@ -572,18 +595,20 @@ func (npmImpl) Create(c *resource.Ctx, s *NpmPackageSpec, existing *npmObserved)
 	return struct{}{}, err
 }
 
-func (npmImpl) Update(c *resource.Ctx, s *NpmPackageSpec, _ npmObserved, _ struct{}) error {
-	return npmReinstall(c, s)
+func (npmImpl) Update(c *resource.Ctx, s *NpmPackageSpec, current npmObserved, _ struct{}) error {
+	return npmReinstall(c, s, current)
 }
 
 // Trigger installs the package again: npm replaces a global package on
 // every explicit install, so a tarball rebuilt under one version is
-// installed, and native addons are built again after Node changes.
+// installed, and native addons are built again after Node changes. What
+// ignore_changes keeps stays.
 func (npmImpl) Trigger(c *resource.Ctx, s *NpmPackageSpec) error {
-	return npmReinstall(c, s)
+	return npmReinstall(c, s, npmObserved{Version: s.Version})
 }
 
-// npmReady finds what an install of s needs: the package's place, and npm.
+// npmReady finds what an install of s needs: the package's place, cleaned
+// up, and npm.
 func npmReady(c *resource.Ctx, s *NpmPackageSpec) (npmPlace, string, error) {
 	sc, err := needScope(c, s.User)
 	if err != nil {
@@ -594,21 +619,81 @@ func npmReady(c *resource.Ctx, s *NpmPackageSpec) (npmPlace, string, error) {
 		return npmPlace{}, "", err
 	}
 	npm, err := checkNpm(c, sc)
+	if err == nil {
+		err = pl.cleanUp()
+	}
 	return pl, npm, err
 }
 
-// npmReinstall installs the package the spec names over what is there:
-// the installed version when the spec sets none.
-func npmReinstall(c *resource.Ctx, s *NpmPackageSpec) error {
+// npmReinstall installs the package the spec names over what is there: the
+// installed version when the spec sets none, or when current, Read's
+// observation with what the lifecycle ignores shown as desired, shows the
+// spec's version and another is there.
+func npmReinstall(c *resource.Ctx, s *NpmPackageSpec, current npmObserved) (err error) {
 	pl, npm, err := npmReady(c, s)
 	if err != nil {
 		return err
 	}
-	version, _, err := pl.version(s.Name)
+	p, ok, err := pl.installed()
 	if err != nil {
 		return err
 	}
-	return npmInstall(c, pl, npm, s, npmTarget(s, version))
+	if !ok || p.Name != s.Name {
+		return npmInstall(c, pl, npm, s, npmTarget(s, ""), s.Version)
+	}
+	if len(current.Problems) == 0 {
+		var back func() error
+		if back, err = npmKeepBroken(pl, p); err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, back()) }()
+	}
+	switch {
+	case s.Version == "" || current.Version != s.Version || p.Version == s.Version:
+		return npmInstall(c, pl, npm, s, npmTarget(s, p.Version), s.Version)
+	case s.Source != "":
+		// The source holds another version than the one there, and the
+		// registry may hold another package of this name.
+		return npmRebuild(c, pl, npm, s.Name)
+	}
+	return npmInstall(c, pl, npm, s, s.Name+"@"+p.Version, p.Version)
+}
+
+// npmKeepBroken keeps the commands of the package p that do not work as they
+// are while npm, which would link them, installs it: the lifecycle ignores
+// them. What is at their names waits aside until back.
+func npmKeepBroken(pl npmPlace, p pkgJSON) (back func() error, err error) {
+	missing, foreign := npmBroken(pl.bin, pl.dir, p)
+	if len(missing)+len(foreign) == 0 {
+		return func() error { return nil }, nil
+	}
+	b, err := openWithin(pl.within, pl.bin)
+	if err != nil {
+		return nil, err
+	}
+	if b != nil {
+		defer b.Close()
+		for _, cmd := range foreign {
+			if err := setAside(b, pl.bin, cmd); err != nil {
+				return nil, errors.Join(err, putBackKept(b))
+			}
+		}
+	}
+	return func() error {
+		b, err := openWithin(pl.within, pl.bin)
+		if err != nil || b == nil {
+			return err
+		}
+		defer b.Close()
+		for _, cmd := range slices.Concat(missing, foreign) {
+			if _, ok := linkInto(b, pl.bin, cmd, pl.dir); ok {
+				if err := b.Remove(cmd); err != nil {
+					return err
+				}
+			}
+		}
+		return putBackKept(b)
+	}, nil
 }
 
 // Delete uninstalls the package. What is at its directory and is not the

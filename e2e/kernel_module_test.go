@@ -879,3 +879,66 @@ kernel_module "vlan" {
 		}
 	})
 }
+
+// An update changes only the attributes that differ: one that
+// ignore_changes keeps stays as it was made by hand, also where both are in
+// one file.
+func TestKernelModuleIgnoreChanges(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		kmSkipLoaded(t, h, "dummy")
+		load, options, conf := kmLoadPath("dummy"), kmProbePath("dummy"), kmProbeDir+"/zz-tend-e2e.conf"
+		h.fixture("true", "rm -f "+conf)
+		block := "blacklist dummy\ninstall dummy /bin/false\n"
+		for _, tc := range []struct {
+			name, ignore, before, after string // before and after are the config's attributes
+			hand, change                string // the ignored change by hand, and another one
+			load, options               string // the files afterwards
+			live                        bool
+		}{
+			{"boot", "boot", `params = { numdummies = 2 }`, `params = { numdummies = 3 }`, "rm " + load, "true",
+				"", "options dummy numdummies=3\n", true},
+			{"params", "params", `params = { numdummies = 2 }`, `params = { numdummies = 2 }`, "echo 'options dummy numdummies=5' > " + options, "rm " + load,
+				"dummy\n", "options dummy numdummies=5\n", true},
+			{"params, beside a block", "params", `params = { numdummies = 2 }`, `params = { numdummies = 2 }`, "echo 'options dummy numdummies=5' > " + options, "echo 'blacklist dummy' >> " + options,
+				"dummy\n", "options dummy numdummies=5\n", true},
+			{"blocked", "blocked", `params = { numdummies = 2 }`, `params = { numdummies = 3 }`, "echo 'blacklist dummy' > " + conf, "true",
+				"dummy\n", "options dummy numdummies=3\n", true},
+			{"blocked, in tend's file", "blocked", `params = { numdummies = 2 }`, `params = { numdummies = 3 }`, "echo 'blacklist dummy' >> " + options, "true",
+				"dummy\n", "options dummy numdummies=3\nblacklist dummy\n", true},
+			{"loaded", "loaded", `absent = true`, `absent = true`, "modprobe --ignore-install dummy", "rm " + options,
+				"", block, true},
+			{"blocked, absent", "blocked", `absent = true`, `absent = true`, "rm " + options, "modprobe dummy",
+				"", "", false},
+		} {
+			cfg := func(attrs string) *graph.Graph {
+				return h.graph(`
+kernel_module "dummy" {
+  name = "dummy"
+  ` + attrs + `
+  lifecycle {
+    ignore_changes = ["` + tc.ignore + `"]
+  }
+}`)
+			}
+			h.apply(cfg(tc.before))
+			h.sh(tc.hand)
+			if p := h.plan(cfg(tc.before)); !p.Empty() || p.HasDrift() {
+				t.Fatalf("%s: the ignored change: %s, drift %q", tc.name, summary(p), kmDrift(p, "kernel_module.dummy"))
+			}
+			h.sh(tc.change)
+			if got := summary(h.apply(cfg(tc.after))); got != "kernel_module.dummy:update" {
+				t.Fatalf("%s: got %s", tc.name, got)
+			}
+			for path, want := range map[string]string{load: tc.load, options: tc.options} {
+				if got := h.sh("cat " + path + " 2>/dev/null || true"); got != want {
+					t.Errorf("%s: %s holds %q, want %q", tc.name, path, got, want)
+				}
+			}
+			if kmLive(h, "dummy") != tc.live {
+				t.Errorf("%s: loaded: %v", tc.name, !tc.live)
+			}
+			h.apply(h.graph(""))
+			h.sh("rm -f " + conf + "; if [ -e /sys/module/dummy ]; then rmmod dummy; fi")
+		}
+	})
+}

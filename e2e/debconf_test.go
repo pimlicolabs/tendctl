@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
 // dcShow is debconf-show's lines for an owner's questions, sorted: "*"
@@ -217,6 +218,61 @@ debconf "kept" {
 		}
 		if got := dcLine(h, "tend-e2e-debconf", "tend-e2e-debconf/kept"); got != "* tend-e2e-debconf/kept: by hand" {
 			t.Fatalf("debconf-show: %q", got)
+		}
+	})
+}
+
+// TestDebconfKeepsIgnoredType: a new answer keeps the type set by hand when
+// type is in ignore_changes, a password's too, but never puts a password in
+// the database every user can read.
+func TestDebconfKeepsIgnoredType(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.fixture("true", dcForget("tend-e2e-debconf/typed-select", "tend-e2e-debconf/typed-password", "tend-e2e-debconf/typed-secret"))
+		cfg := func(q, typ, value string) *graph.Graph {
+			return h.graph(`
+debconf "typed" {
+  package  = "tend-e2e-debconf"
+  question = "` + q + `"
+  type     = "` + typ + `"
+  value    = "` + value + `"
+  lifecycle {
+    ignore_changes = ["type"]
+  }
+}`)
+		}
+		retype := func(q, typ, value string) {
+			t.Helper()
+			h.sh("echo 'tend-e2e-debconf " + q + " " + typ + " " + value + "' | debconf-set-selections")
+		}
+		for _, typ := range []string{"select", "password"} {
+			q := "tend-e2e-debconf/typed-" + typ
+			h.apply(cfg(q, "string", "first"))
+			retype(q, typ, "first")
+			if p := h.plan(cfg(q, "string", "first")); !p.Empty() {
+				t.Fatalf("%s: got %s", typ, summary(p))
+			}
+			p := h.apply(cfg(q, "string", "second"))
+			if d := p.Changes[0].Diff; summary(p) != "debconf.typed:update" || len(d) != 1 || d[0].Attr != "value" {
+				t.Fatalf("%s: got %s, diff %+v", typ, summary(p), d)
+			}
+			if got := dcTemplateType(h, q); got != typ {
+				t.Fatalf("template type %q, want %q", got, typ)
+			}
+			if got := dcGet(h, q); got != "second" {
+				t.Fatalf("%s: GET %q", typ, got)
+			}
+			h.apply(h.graph(""))
+		}
+
+		const q = "tend-e2e-debconf/typed-secret"
+		h.apply(cfg(q, "password", "Se-cret1"))
+		retype(q, "string", "Se-cret1")
+		g := cfg(q, "password", "Se-cret2")
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), "take type out of ignore_changes") || strings.Contains(err.Error(), "Se-cret2") {
+			t.Fatalf("err = %v", err)
+		}
+		if h.root("grep -q Se-cret2 /var/cache/debconf/config.dat").Run() == nil {
+			t.Fatal("the password is in config.dat")
 		}
 	})
 }

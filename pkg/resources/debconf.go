@@ -167,13 +167,13 @@ func (debconfImpl) Read(c *resource.Ctx, s *DebconfSpec) (debconfObserved, bool,
 // of another type fails: debconf-set-selections would retype it. The
 // answer is compared as the spec's type compares it, since an update gives
 // the question that type; a password the host holds shows only its digest,
-// whatever the spec's type.
+// whatever the spec's type, unless it is the answer the spec has in clear.
 func observeQuestion(s *DebconfSpec, q debconfQuestion) (debconfObserved, error) {
 	if !q.dummy() && q.Type != s.Type {
 		return debconfObserved{}, fmt.Errorf("question %s is a %s in its package's template, not a %s: set type = %q", s.Question, q.Type, s.Type, q.Type)
 	}
 	typ := s.Type
-	if q.Type == "password" {
+	if q.Type == "password" && answerView(q.Value, typ) != answerView(s.Value, typ) {
 		typ = q.Type
 	}
 	return debconfObserved{Type: q.Type, Value: answerView(q.Value, typ)}, nil
@@ -266,19 +266,35 @@ func (debconfImpl) Create(c *resource.Ctx, s *DebconfSpec, existing *debconfObse
 }
 
 func (debconfImpl) Update(c *resource.Ctx, s *DebconfSpec, current debconfObserved, _ struct{}) error {
-	value := s.Value
-	if current.Value == answerView(s.Value, s.Type) {
-		// Only the type changes: the answer stays as the host has it, which
-		// differs when value is in ignore_changes.
-		q, ok, err := readQuestion(c, s.Question)
-		if err != nil {
+	q, ok, err := readQuestion(c, s.Question)
+	if err != nil {
+		return err
+	}
+	typ, value := s.Type, s.Value
+	if ok {
+		if typ, value, err = updatedAnswer(s, q, current); err != nil {
 			return err
 		}
-		if ok {
-			value = q.Value
-		}
 	}
-	return writeAnswer(c, s.Package, s.Question, s.Type, value)
+	return writeAnswer(c, s.Package, s.Question, typ, value)
+}
+
+// updatedAnswer is the type and answer an update of question q writes: the
+// spec's, but what current already has equal stays as q has it, which
+// differs when ignore_changes lists it. A password is never written as
+// another type, which every user could read.
+func updatedAnswer(s *DebconfSpec, q debconfQuestion, current debconfObserved) (typ, value string, err error) {
+	typ, value = s.Type, s.Value
+	if current.Type == s.Type {
+		typ = q.Type
+	}
+	if current.Value == answerView(s.Value, s.Type) {
+		value = q.Value
+	}
+	if s.Type == "password" && typ != "password" {
+		return "", "", fmt.Errorf("question %s is a %s on the host, whose answers every user can read: take type out of ignore_changes, so tend makes it a password", s.Question, typ)
+	}
+	return typ, value, nil
 }
 
 func (debconfImpl) Delete(*resource.Ctx, *DebconfSpec, struct{}) error { return nil }

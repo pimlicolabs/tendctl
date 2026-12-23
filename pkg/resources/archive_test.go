@@ -1391,8 +1391,8 @@ func TestArchiveNestedRemoval(t *testing.T) {
 		delete(c.Declared, "archive "+inner.Path)
 		c.Leaving = map[string]bool{inner.Path: true}
 		o, _, err := archiveImpl{}.Read(c, outer)
-		if want := []string{"webapps/ROOT: missing", "webapps/ROOT/index.html: missing"}; err != nil || !slices.Equal(o.Changed, want) {
-			t.Fatalf("the server's changes: %q, %v", o.Changed, err)
+		if want := []string{"webapps/ROOT", "webapps/ROOT/index.html"}; err != nil || len(o.Changed) > 0 || !slices.Equal(o.TakenBack, want) {
+			t.Fatalf("the server's changes: %q, %q, %v", o.Changed, o.TakenBack, err)
 		}
 		if err := (archiveImpl{}).Delete(c, inner, d); err != nil {
 			t.Fatal(err)
@@ -1594,4 +1594,101 @@ func TestArchiveExtractsWhatItHashed(t *testing.T) {
 	if left := listTree(t, dir); left != "src" {
 		t.Errorf("left %s", left)
 	}
+}
+
+// A new archive leaves what was done by hand to the entries of the last one
+// when the lifecycle ignores it.
+func TestArchiveKeepsChangesByHand(t *testing.T) {
+	entries := func(body string, more ...tarEntry) []byte {
+		return buildTar(t, append([]tarEntry{
+			{name: "conf", mode: 0o644, body: body},
+			{name: "deleted", mode: 0o644, body: body},
+			{name: "dir/f", mode: 0o644, body: body},
+			{name: "gone/f", mode: 0o644, body: body},
+			{name: "linked/f", mode: 0o644, body: body},
+			{name: "link", mode: 0o777, link: body},
+			{name: "opened", mode: 0o644, body: body},
+			{name: "plain", mode: 0o644, body: body},
+			{name: "retyped", mode: 0o644, body: body},
+			{name: "tool", mode: 0o755, body: body},
+			{name: "hard", hard: "tool"},
+		}, more...))
+	}
+	dir, elsewhere := t.TempDir(), t.TempDir()
+	c := archiveCtx(t)
+	v1 := archiveSpec(t, dir, entries("one", tarEntry{name: "old", mode: 0o644, body: "one"}, tarEntry{name: "oldedited", mode: 0o644, body: "one"}), 0)
+	d, err := createArchive(c, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := func(rel string) string { return filepath.Join(v1.Path, rel) }
+	for _, err := range []error{
+		os.WriteFile(p("conf"), []byte("by hand"), 0),
+		os.WriteFile(p("oldedited"), []byte("by hand"), 0),
+		os.Remove(p("deleted")),
+		os.Chmod(p("dir"), 0o700),
+		os.RemoveAll(p("gone")),
+		os.RemoveAll(p("linked")), os.Symlink(elsewhere, p("linked")),
+		os.Remove(p("link")), os.Symlink("hand", p("link")),
+		os.Chmod(p("opened"), 0o666),
+		os.Remove(p("retyped")), os.Symlink("conf", p("retyped")),
+		// No longer one file with tool.
+		os.Remove(p("hard")), os.WriteFile(p("hard"), []byte("one"), 0o700), os.Chmod(p("hard"), 0o700),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	v2 := archiveSpec(t, dir, entries("two", tarEntry{name: "gone/new", mode: 0o644, body: "two"}, tarEntry{name: "linked/new", mode: 0o644, body: "two"}, tarEntry{name: "new/f", mode: 0o644, body: "two"}), 0)
+	o, _, err := archiveImpl{}.Read(c, v2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Changed) == 0 {
+		t.Fatal("nothing changed")
+	}
+	o.Changed, c.Ignored = nil, map[string]any{"changed": nil}
+	if err := (archiveImpl{}).Update(c, v2, o, d); err != nil {
+		t.Fatal(err)
+	}
+	c.Ignored = nil
+	if got, want := listTree(t, v1.Path), "conf dir/ dir/f hard link linked new/ new/f oldedited opened plain retyped tool"; got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	for rel, want := range map[string]string{
+		"conf": "by hand 0644", "dir/f": "two 0644", "hard": "two 0700", "new/f": "two 0644", "oldedited": "by hand 0644",
+		"opened": "two 0666", "plain": "two 0644", "tool": "two 0755",
+	} {
+		fi, err := os.Stat(p(rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := read(t, p(rel)) + " " + modeString(fi.Mode()); got != want {
+			t.Errorf("%s: %s, want %s", rel, got, want)
+		}
+	}
+	if fi, err := os.Stat(p("dir")); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("dir: %v, %v", fi, err)
+	}
+	if target, _ := os.Readlink(p("link")); target != "hand" {
+		t.Errorf("link leads to %s", target)
+	}
+	if got := listTree(t, elsewhere); got != "" {
+		t.Errorf("written through a link: %s", got)
+	}
+
+	// They still show, and once they are not ignored, they are put back.
+	o, _, err = archiveImpl{}.Read(c, v2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"conf: content", "deleted: missing", "dir: mode", "gone: missing", "gone/f: missing", "gone/new: missing",
+		"hard: mode", "link: target", "linked: type", "linked/f: missing", "and 3 more"}
+	if !slices.Equal(o.Changed, want) {
+		t.Errorf("changed %q\nwant %q", o.Changed, want)
+	}
+	if err := (archiveImpl{}).Update(c, v2, o, d); err != nil {
+		t.Fatal(err)
+	}
+	archiveConverged(t, c, v2)
 }

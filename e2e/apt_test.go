@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
 // planFails plans src on h and fails the test unless the plan fails with
@@ -95,6 +97,54 @@ apt_repository "github_cli" {
 		h.apply(h.graph(removed("apt_repository.github_cli", "delete")))
 		if h.exists(sources) || h.exists(keyring) {
 			t.Fatal("not deleted")
+		}
+	})
+}
+
+// TestAptRepositoryIgnoredFile changes one of a repository's files in the
+// config while the other, changed by hand, is ignored: that one stays as it
+// is, whichever it is, also when it is gone.
+func TestAptRepositoryIgnoredFile(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.install("ca-certificates")
+		h.fixture("true", dropTendRepos)
+		const sources, keyring = "/etc/apt/sources.list.d/tend-gh.sources", "/etc/apt/keyrings/tend-gh.asc"
+		src, extra := githubCLI(t, "tend-gh", "")
+		for _, tc := range []struct {
+			ignored, attr, path, changed string
+			edit, src, key               string
+		}{
+			{ignored: "sources_sha256", attr: "key_sha256", path: sources, changed: keyring,
+				edit: "echo '# by hand' >> " + sources, src: src, key: extra[1] + "\n"},
+			{ignored: "key_sha256", attr: "sources_sha256", path: keyring, changed: sources,
+				edit: "echo >> " + keyring, src: strings.Replace(src, "/packages", "/packages/", 1), key: extra[1]},
+			{ignored: "sources_sha256", attr: "key_sha256", path: sources, changed: keyring,
+				edit: "rm " + sources, src: src, key: extra[1] + "\n"},
+		} {
+			cfg := func(src, key string) *graph.Graph {
+				return h.graph(strings.Replace(src, "\n}", "\n  lifecycle {\n    ignore_changes = [\""+tc.ignored+"\"]\n  }\n}", 1), extra[0], key)
+			}
+			read := func(path string) string { return h.sh("cat " + path + " 2>/dev/null || echo gone") }
+			h.apply(cfg(src, extra[1]))
+			h.sh(tc.edit)
+			byHand, before := read(tc.path), read(tc.changed)
+			if p := h.plan(cfg(src, extra[1])); !p.Empty() {
+				t.Fatalf("%s is not ignored: %+v", tc.ignored, p.Changes)
+			}
+			p := h.apply(cfg(tc.src, tc.key))
+			if got := summary(p); got != "apt_repository.r:update" || len(p.Changes[0].Diff) != 1 || p.Changes[0].Diff[0].Attr != tc.attr {
+				t.Fatalf("got %+v", p.Changes)
+			}
+			if got := read(tc.path); got != byHand {
+				t.Fatalf("%s after %q: %q, want %q", tc.path, tc.edit, got, byHand)
+			}
+			if got := read(tc.changed); got == before {
+				t.Fatalf("%s did not change", tc.changed)
+			}
+			h.apply(h.graph(""))
+			if got := tendRepoFiles(h); got != "" {
+				t.Fatalf("left %q", got)
+			}
 		}
 	})
 }

@@ -68,13 +68,15 @@ type hostnameImpl struct{}
 
 // Hostname manages the host's name.
 var Hostname = resource.Define[HostnameSpec, hostnameObserved, struct{}]("hostname",
-	"The host's name, set through systemd-hostnamed: the static name in /etc/hostname, which the host boots with, and the running name. One per host. /etc/hosts is left alone: where nothing else resolves the name (Debian without systemd-resolved), map it to 127.0.1.1 with a hosts_entry. Removing it leaves the name as it is.",
+	"The host's name, set through systemd-hostnamed: the static name in /etc/hostname, which the host boots with, and the running name. When ignore_changes keeps one of the two, tend writes the other directly, without systemd-hostnamed. One per host. /etc/hosts is left alone: where nothing else resolves the name (Debian without systemd-resolved), map it to 127.0.1.1 with a hosts_entry. Removing it leaves the name as it is.",
 	false, hostnameImpl{})
 
 // The files the names are read from. Unit tests point them elsewhere.
 var (
 	etcHostname    = "/etc/hostname"
 	kernelHostname = "/proc/sys/kernel/hostname"
+	// etcHostnameMeta is what hostnamed gives the file.
+	etcHostnameMeta = meta{Owner: "root", Group: "root", Mode: "0644"}
 )
 
 // Setting: every host has a name.
@@ -240,7 +242,26 @@ func (hostnameImpl) Create(c *resource.Ctx, s *HostnameSpec, existing *hostnameO
 	return struct{}{}, setHostname(c, s.Name)
 }
 
-func (hostnameImpl) Update(c *resource.Ctx, s *HostnameSpec, _ hostnameObserved, _ struct{}) error {
+func (hostnameImpl) Update(c *resource.Ctx, s *HostnameSpec, cur hostnameObserved, _ struct{}) error {
+	live, err := readHostname(c)
+	if err != nil {
+		return err
+	}
+	// Where ignore_changes keeps one of the names at another, the other one is
+	// written to its file. hostnamed would not leave the running name alone:
+	// from 249 on it runs the host under its static name, and NetworkManager
+	// does so as soon as hostnamed says that the static name changed.
+	if cur.Static == s.Name && live.Static != s.Name {
+		return os.WriteFile(kernelHostname, []byte(s.Name+"\n"), 0o644)
+	}
+	if cur.Name == s.Name && live.Name != s.Name {
+		if err := writeFile(etcHostname, []byte(s.Name+"\n"), etcHostnameMeta, nil, ""); err != nil {
+			return err
+		}
+		// A new file has /etc's label, with which SELinux keeps hostnamed
+		// from changing it.
+		return labelNew(c, etcHostname)
+	}
 	return setHostname(c, s.Name)
 }
 

@@ -466,3 +466,42 @@ func TestHostnameImmutableFile(t *testing.T) {
 		wantHostname(h, "tend-e2e-hand")
 	})
 }
+
+// An update sets only the name that differs: the one ignore_changes keeps
+// stays as it was made by hand.
+func TestHostnameIgnoreChanges(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		hostsLine(h)
+		keepHostname(h)
+		for _, tc := range []struct{ ignore, hand, change, running, static string }{
+			{"static", "echo tend-e2e-hand > /etc/hostname", "echo tend-e2e-other > /proc/sys/kernel/hostname", "tend-e2e-one", "tend-e2e-hand"},
+			{"static", "rm /etc/hostname", "echo tend-e2e-other > /proc/sys/kernel/hostname", "tend-e2e-one", ""},
+			{"name", "echo tend-e2e-hand > /proc/sys/kernel/hostname", "echo tend-e2e-other > /etc/hostname", "tend-e2e-hand", "tend-e2e-one"},
+			{"name", "echo tend-e2e-hand > /proc/sys/kernel/hostname", "rm /etc/hostname", "tend-e2e-hand", "tend-e2e-one"},
+		} {
+			g := h.graph(`
+hostname "h" {
+  name = "tend-e2e-one"
+  lifecycle {
+    ignore_changes = ["` + tc.ignore + `"]
+  }
+}`)
+			// Without the lifecycle, so both names are set again.
+			h.apply(hostnameConfig(h, "tend-e2e-one"))
+			h.apply(g)
+			h.sh(tc.hand)
+			if p := h.plan(g); !p.Empty() || p.HasDrift() {
+				t.Fatalf("%s: %+v", tc.hand, p)
+			}
+			h.sh(tc.change)
+			if got := summary(h.apply(g)); got != "hostname.h:update" {
+				t.Fatalf("%s: got %s", tc.change, got)
+			}
+			if running, static := hostNames(h); running != tc.running || static != tc.static {
+				t.Errorf("%s, then %s: running name %q, /etc/hostname %q; want %q, %q", tc.hand, tc.change, running, static, tc.running, tc.static)
+			}
+			// hostnamed still sets both, under SELinux too.
+			h.sh("hostnamectl set-hostname --static --transient tend-e2e-other")
+		}
+	})
+}

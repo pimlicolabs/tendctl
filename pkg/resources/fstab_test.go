@@ -101,11 +101,11 @@ func TestFstabEntries(t *testing.T) {
 	if got := fstabEntries(nil, fstabMountKey, "/data"); got == nil || len(got) != 0 {
 		t.Errorf("no file: %#v", got)
 	}
-	if got := fstabOptions(content, "/data"); !reflect.DeepEqual(got, []string{"noatime"}) {
-		t.Errorf("options: %q", got)
+	if source, options := fstabMount(content, "/data"); source != "/dev/vdb1" || !reflect.DeepEqual(options, []string{"noatime"}) {
+		t.Errorf("mount: %q %q", source, options)
 	}
-	if got := fstabOptions(content, "/nope"); got != nil {
-		t.Errorf("options of no entry: %q", got)
+	if source, options := fstabMount(content, "/nope"); source != "" || options != nil {
+		t.Errorf("mount of no entry: %q %q", source, options)
 	}
 }
 

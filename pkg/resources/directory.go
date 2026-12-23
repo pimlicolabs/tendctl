@@ -314,8 +314,23 @@ func isEmpty(d *os.File) (bool, error) {
 	return false, err
 }
 
-func (dirImpl) Update(c *resource.Ctx, s *DirectorySpec, _ dirObserved, _ placed) error {
-	_, err := convergeDir(c, s)
+// Update leaves what the lifecycle ignores as the directory has it.
+func (i dirImpl) Update(c *resource.Ctx, s *DirectorySpec, _ dirObserved, _ placed) error {
+	live, exists, err := i.Read(c, s)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("%s does not exist", s.Path)
+	}
+	w := *s
+	m := s.meta().keep(c, live.meta)
+	w.Mode, w.Owner, w.Group = m.Mode, m.Owner, m.Group
+	if s.Attributes != nil && ignored(c, "attributes") {
+		w.Attributes = live.Attributes
+	}
+	w.PurgeUnmanaged = s.PurgeUnmanaged && !ignored(c, "unmanaged")
+	_, err = convergeDir(c, &w)
 	return err
 }
 

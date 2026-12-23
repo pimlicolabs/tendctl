@@ -68,6 +68,12 @@ type Ctx struct {
 	// apply has made every resource: a failure before that does not forget
 	// that it is tend's, and the next apply runs the Delete again.
 	Left bool
+	// Ignored holds, while a resource is updated or its trigger runs, its
+	// attributes that the lifecycle ignores (ignore_changes) and the config
+	// did not change, with their desired values: Update and Trigger leave them
+	// as they are. What else differs from the spec by then, an earlier resource
+	// of the run changed, or, since Update's current was read, someone else.
+	Ignored map[string]any
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
 	once   map[string]error
@@ -160,7 +166,10 @@ type Impl[S, O, D any] interface {
 	// Read returns, except that an attribute the lifecycle ignores
 	// (ignore_changes) and the config did not change shows its desired
 	// value. Update changes only what differs from current, so it leaves
-	// such an attribute as it is, also while it converges others.
+	// such an attribute as it is, also while it converges others. Where it has
+	// to write one along with them, it takes what the host has only for those
+	// in c.Ignored: anything else that is not as current says was changed
+	// since, perhaps by a user the resource is being taken from.
 	Update(c *Ctx, s *S, current O, data D) error
 	// Delete deletes the resource, whether tend created it or adopted it:
 	// the engine calls it only once that is decided. A Setting has nothing
@@ -497,6 +506,8 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 			if o, err = settle(o, settled); err != nil {
 				return fmt.Errorf("%s %s: %w", name, impl.ID(s), err)
 			}
+			c.Ignored = settled
+			defer func() { c.Ignored = nil }()
 		}
 		var d D
 		if len(data) > 0 {

@@ -161,7 +161,11 @@ func TestDirectoryAttributesLifecycle(t *testing.T) {
 	converged(t, Directory, c, s)
 
 	s.Attributes = []string{}
-	if err := impl.Update(c, s, dirObserved{}, d); err != nil {
+	cur, _, err := impl.Read(c, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := impl.Update(c, s, cur, d); err != nil {
 		t.Fatal(err)
 	}
 	converged(t, Directory, c, s)

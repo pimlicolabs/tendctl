@@ -165,10 +165,9 @@ func (kernelModuleImpl) Read(c *resource.Ctx, s *KernelModuleSpec) (moduleObserv
 	if err != nil {
 		return moduleObserved{}, false, err
 	}
-	ownBlock := string(options) == moduleBlockContent(s.Name)
 	if s.Absent {
 		o := moduleObserved{Loaded: live}
-		if ownBlock {
+		if string(options) == moduleBlockContent(s.Name) {
 			// tend's install line holds only if kmod reads no other one
 			// for the module before it.
 			cfg, err := showModprobeConfig(c, s.Name)
@@ -179,10 +178,11 @@ func (kernelModuleImpl) Read(c *resource.Ctx, s *KernelModuleSpec) (moduleObserv
 		}
 		return o, true, nil
 	}
-	// tend's block makes it exist too: the resource was absent until
-	// this apply, and switching absent off is an update that loads it.
+	// A block in tend's file makes it exist too: the resource was absent
+	// until this apply, and switching absent off is an update that loads it.
+	own := parseModprobeConfig(string(options), s.Name)
 	builtin := false
-	if !live && !ownBlock {
+	if !live && !own.keepsFromBoot() {
 		if builtin, err = moduleBuiltin(s.Name); err != nil || !builtin {
 			return moduleObserved{}, false, err
 		}
@@ -198,7 +198,7 @@ func (kernelModuleImpl) Read(c *resource.Ctx, s *KernelModuleSpec) (moduleObserv
 	// Nothing keeps a built-in module from loading.
 	o := moduleObserved{Boot: listsModule(string(list), s.Name), Blocked: !builtin && cfg.keepsFromBoot()}
 	keys := slices.Collect(maps.Keys(s.Params))
-	for k := range parseModprobeConfig(string(options), s.Name).Params {
+	for k := range own.Params {
 		keys = append(keys, k)
 	}
 	if len(keys) == 0 {
@@ -242,24 +242,33 @@ func (kernelModuleImpl) Create(c *resource.Ctx, s *KernelModuleSpec, existing *m
 		}
 		return none, fmt.Errorf("%s: install its package (linux-modules-extra-%s, kernel-modules-extra, DKMS), or reboot into the kernel it was built for", missing, release)
 	}
-	var params map[string]string
-	if existing != nil {
-		params = existing.Params
-	}
-	return none, setModule(c, s, params)
+	return none, setModule(c, s, moduleChange{Boot: true, Params: true, Loaded: true, Blocked: true})
 }
 
-func (kernelModuleImpl) Update(c *resource.Ctx, s *KernelModuleSpec, current moduleObserved, _ struct{}) error {
-	return setModule(c, s, current.Params)
+func (i kernelModuleImpl) Update(c *resource.Ctx, s *KernelModuleSpec, current moduleObserved, _ struct{}) error {
+	want, err := i.Desired(c, s)
+	if err != nil {
+		return err
+	}
+	return setModule(c, s, moduleChange{
+		Boot:    current.Boot != want.Boot,
+		Params:  !maps.Equal(current.Params, want.Params),
+		Loaded:  current.Loaded != want.Loaded,
+		Blocked: current.Blocked != want.Blocked,
+	})
 }
+
+// moduleChange says which attributes of moduleObserved a change sets. The
+// others stay as they are on the host.
+type moduleChange struct{ Boot, Params, Loaded, Blocked bool }
 
 // setModule loads or blocks the module, as s says, and builds the initramfs
-// images that hold it again. params is what Read observed before.
+// images that hold it again.
 //
 // When it fails, both files are put back, and the images built with the new
 // ones are built again: files left as s wants them would keep the next plan
 // from trying again, and could keep a driver from loading at boot.
-func setModule(c *resource.Ctx, s *KernelModuleSpec, params map[string]string) error {
+func setModule(c *resource.Ctx, s *KernelModuleSpec, ch moduleChange) error {
 	builds, err := moduleInitramfs(c, s.Name)
 	if err != nil {
 		return err
@@ -269,9 +278,9 @@ func setModule(c *resource.Ctx, s *KernelModuleSpec, params map[string]string) e
 		return err
 	}
 	if s.Absent {
-		err = blockModule(c, s.Name)
+		err = blockModule(c, s.Name, ch)
 	} else {
-		err = enableModule(c, s, params)
+		err = enableModule(c, s, ch)
 	}
 	rebuilt := 0
 	if err == nil {
@@ -313,46 +322,99 @@ func (kernelModuleImpl) Delete(c *resource.Ctx, s *KernelModuleSpec, _ struct{})
 // enableModule writes the module's files, checks that kmod takes their
 // values, and loads the module unless it is loaded: a loaded module keeps
 // the parameters it was loaded with, and a change to them is logged.
-// params is what Read observed before.
-func enableModule(c *resource.Ctx, s *KernelModuleSpec, params map[string]string) error {
-	if err := writeModuleFiles(s); err != nil {
-		return err
-	}
-	if err := checkModuleConfig(c, s); err != nil {
-		return err
-	}
-	loaded, err := moduleLive(s.Name)
-	if err == nil && !loaded {
-		loaded, err = moduleBuiltin(s.Name)
-	}
+func enableModule(c *resource.Ctx, s *KernelModuleSpec, ch moduleChange) error {
+	newParams, err := writeModuleFiles(s, ch)
 	if err != nil {
 		return err
 	}
-	if !loaded {
-		return loadModule(c, s.Name)
+	cfg, err := showModprobeConfig(c, s.Name)
+	if err != nil {
+		return err
 	}
-	if !maps.Equal(params, s.Params) {
+	builtin, err := moduleBuiltin(s.Name)
+	if err != nil {
+		return err
+	}
+	// Nothing keeps a built-in module from loading.
+	blocked := !builtin && cfg.keepsFromBoot()
+	if ch.Blocked && blocked {
+		return blockedError(s.Name, cfg)
+	}
+	if ch.Params {
+		if err := checkModuleParams(s, cfg); err != nil {
+			return err
+		}
+	}
+	live, err := moduleLive(s.Name)
+	switch {
+	case err != nil:
+		return err
+	case !live && !builtin && !blocked:
+		return loadModule(c, s.Name)
+	case newParams:
 		c.Logf("parameters of %s apply at its next load", s.Name)
 	}
 	return nil
 }
 
 // writeModuleFiles lists the module in tend's modules-load file and writes
-// its parameters to tend's options file, or removes that file when there
-// are none. Directories it makes stay at removal.
-func writeModuleFiles(s *KernelModuleSpec) error {
+// its parameters to tend's options file, without tend's block, or removes
+// that file when it is empty. That file holds two attributes: of one that
+// ch leaves alone, its lines stay. newParams is whether the parameters in it
+// changed. Directories it makes stay at removal.
+func writeModuleFiles(s *KernelModuleSpec, ch moduleChange) (newParams bool, err error) {
 	for _, dir := range []string{modulesLoadDir, modprobeDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
+			return false, err
 		}
 	}
-	if err := writeFile(moduleLoadPath(s.Name), []byte(s.Name+"\n"), moduleFileMeta, nil, ""); err != nil {
-		return err
+	if ch.Boot {
+		if err := writeFile(moduleLoadPath(s.Name), []byte(s.Name+"\n"), moduleFileMeta, nil, ""); err != nil {
+			return false, err
+		}
 	}
-	if s.Params == nil {
-		return removeFile(moduleOptionsPath(s.Name))
+	if !ch.Params && !ch.Blocked {
+		return false, nil
 	}
-	return writeFile(moduleOptionsPath(s.Name), []byte(renderModuleOptions(s.Name, s.Params)), moduleFileMeta, nil, "")
+	path := moduleOptionsPath(s.Name)
+	old, _, err := readText(path)
+	if err != nil {
+		return false, err
+	}
+	options, block := splitModprobeFile(string(old))
+	if ch.Params {
+		options = ""
+		if s.Params != nil {
+			options = renderModuleOptions(s.Name, s.Params)
+		}
+	}
+	if ch.Blocked {
+		block = ""
+	}
+	if options+block == "" {
+		err = removeFile(path)
+	} else {
+		err = writeFile(path, []byte(options+block), moduleFileMeta, nil, "")
+	}
+	was, now := parseModprobeConfig(string(old), s.Name), parseModprobeConfig(options, s.Name)
+	return !maps.Equal(was.Params, now.Params), err
+}
+
+// splitModprobeFile returns a modprobe.d file's lines that give a module
+// parameters, and those that keep one from loading.
+func splitModprobeFile(content string) (options, block string) {
+	for line := range strings.Lines(content) {
+		if !strings.HasSuffix(line, "\n") {
+			line += "\n"
+		}
+		switch kind, _ := cutModprobeField(line); kind {
+		case "options":
+			options += line
+		case "blacklist", "install":
+			block += line
+		}
+	}
+	return options, block
 }
 
 // blockModule writes the block, removes the module from tend's
@@ -364,22 +426,27 @@ func writeModuleFiles(s *KernelModuleSpec) error {
 // one in a file read before tend's that loads anything fails the block,
 // naming it, before the module is unloaded. A module in use is not
 // unloaded: that fails, naming its holders.
-func blockModule(c *resource.Ctx, name string) error {
-	if err := os.MkdirAll(modprobeDir, 0o755); err != nil {
-		return err
+func blockModule(c *resource.Ctx, name string, ch moduleChange) error {
+	if ch.Blocked {
+		if err := os.MkdirAll(modprobeDir, 0o755); err != nil {
+			return err
+		}
+		if err := writeFile(moduleOptionsPath(name), []byte(moduleBlockContent(name)), moduleFileMeta, nil, ""); err != nil {
+			return err
+		}
+		if err := removeFile(moduleLoadPath(name)); err != nil {
+			return err
+		}
+		cfg, err := showModprobeConfig(c, name)
+		if err != nil {
+			return err
+		}
+		if !cfg.installLoadsNothing() {
+			return fmt.Errorf("module %s cannot be blocked: kmod runs only the first install command it reads for a module, and a file read before tend-%s.conf gives it %q (modprobe --showconfig | grep \"^install \"): remove that line, or make it load nothing, such as with /bin/false", name, name, cfg.Install)
+		}
 	}
-	if err := writeFile(moduleOptionsPath(name), []byte(moduleBlockContent(name)), moduleFileMeta, nil, ""); err != nil {
-		return err
-	}
-	if err := removeFile(moduleLoadPath(name)); err != nil {
-		return err
-	}
-	cfg, err := showModprobeConfig(c, name)
-	if err != nil {
-		return err
-	}
-	if !cfg.installLoadsNothing() {
-		return fmt.Errorf("module %s cannot be blocked: kmod runs only the first install command it reads for a module, and a file read before tend-%s.conf gives it %q (modprobe --showconfig | grep \"^install \"): remove that line, or make it load nothing, such as with /bin/false", name, name, cfg.Install)
+	if !ch.Loaded {
+		return nil
 	}
 	if live, err := moduleLive(name); err != nil || !live {
 		return err
@@ -410,29 +477,20 @@ func loadModule(c *resource.Ctx, name string) error {
 	return fmt.Errorf("modprobe %s ran but the kernel lists no module %s: an install command replaces loading it (modprobe --showconfig | grep \"^install %s \")", name, name, name)
 }
 
-// checkModuleConfig fails when kmod's configuration, with tend's files
-// written, keeps the module from loading at boot or gives a parameter
-// another value than the spec's. An install command that loads anything
-// is the admin's: tend cannot tell what it does, and loadModule checks
-// that a module it loads is loaded.
-func checkModuleConfig(c *resource.Ctx, s *KernelModuleSpec) error {
-	cfg, err := showModprobeConfig(c, s.Name)
-	if err != nil {
-		return err
+// blockedError says what in kmod's configuration keeps the module from
+// loading at boot. An install command that loads anything does not: it is the
+// admin's, tend cannot tell what it does, and loadModule checks that a module
+// it loads is loaded.
+func blockedError(name string, cfg modprobeConfig) error {
+	if cfg.Blacklisted {
+		return fmt.Errorf("module %s is blacklisted (modprobe --showconfig lists \"blacklist %s\"), so systemd-modules-load skips it at boot", name, name)
 	}
-	if cfg.keepsFromBoot() {
-		// Nothing keeps a built-in module from loading.
-		builtin, err := moduleBuiltin(s.Name)
-		switch {
-		case err != nil:
-			return err
-		case builtin:
-		case cfg.Blacklisted:
-			return fmt.Errorf("module %s is blacklisted (modprobe --showconfig lists \"blacklist %s\"), so systemd-modules-load skips it at boot", s.Name, s.Name)
-		default:
-			return fmt.Errorf("module %s has an install command that loads nothing (modprobe --showconfig lists %q), so systemd-modules-load cannot load it at boot", s.Name, cfg.Install)
-		}
-	}
+	return fmt.Errorf("module %s has an install command that loads nothing (modprobe --showconfig lists %q), so systemd-modules-load cannot load it at boot", name, cfg.Install)
+}
+
+// checkModuleParams fails when kmod's configuration, with tend's files
+// written, gives a parameter another value than the spec's.
+func checkModuleParams(s *KernelModuleSpec, cfg modprobeConfig) error {
 	for _, k := range slices.Sorted(maps.Keys(s.Params)) {
 		if v := cfg.Params[k]; v != s.Params[k] {
 			return fmt.Errorf("parameter %s of %s: a file sorting after tend-%s.conf, or the kernel command line, sets it to %q (modprobe --showconfig | grep \"^options %s \")", k, s.Name, s.Name, v, s.Name)

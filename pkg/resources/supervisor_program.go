@@ -27,9 +27,9 @@ type SupervisorProgramSpec struct {
 	Command     string            `hcl:"command" json:"command" doc:"The command line, in supervisor's syntax: expansions such as %(program_name)s work and %% is a literal %. supervisor splits it like a shell but runs no shell: use sh -c for pipes and variables."`
 	Environment map[string]string `hcl:"environment,optional" json:"environment,omitempty" doc:"Environment variables of the program. Values are literal: tend quotes them and escapes %."`
 	Settings    map[string]string `hcl:"settings,optional" json:"settings,omitempty" doc:"Other [program:x] settings, in supervisor's syntax, such as { user = \"app\", directory = \"/srv/app\", numprocs = 2, process_name = \"%(program_name)s_%(process_num)02d\" }. A user, and a log file's directory, must exist before supervisord reads the file: reference their resources."`
-	Running     *bool             `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running, and start it when supervisord starts (autostart). Default true."`
+	Running     *bool             `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running, and start it when supervisord starts (autostart). Default true. With \"running\" in ignore_changes, one that someone stopped stays stopped, but a change to its file starts it for a moment, and one that exited or crashed is started again by a change to it or in triggers."`
 	// TriggerSignal is not observed: it says what a trigger does.
-	TriggerSignal string `hcl:"trigger_signal,optional" json:"trigger_signal,omitempty" doc:"What a change to a resource in triggers does while it runs: send this signal, such as \"HUP\", instead of restarting it. Processes the same apply started or restarted get neither."`
+	TriggerSignal string `hcl:"trigger_signal,optional" json:"trigger_signal,omitempty" doc:"What a change to a resource in triggers does while it runs: send this signal, such as \"HUP\", instead of restarting it. With \"running\" in ignore_changes, stopped processes stay stopped. Processes the same apply started or restarted get neither."`
 	// Sensitive is not observed: it only hides the file in plans.
 	Sensitive bool `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the program's file in plans: a change to it, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off; plans show only the file's SHA-256. Set it when environment or settings hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
 }
@@ -364,7 +364,7 @@ func (supervisorProgramImpl) Create(c *resource.Ctx, s *SupervisorProgramSpec, e
 	if err != nil {
 		return none, err
 	}
-	err = l.converge(c, s, reloaded)
+	err = l.converge(c, s, reloaded, func(string) bool { return *s.Running })
 	if err != nil && existing == nil {
 		// A failed Create leaves nothing for the next plan to adopt.
 		if uerr := l.remove(c, s.Name, false); uerr != nil {
@@ -374,6 +374,10 @@ func (supervisorProgramImpl) Create(c *resource.Ctx, s *SupervisorProgramSpec, e
 	return none, err
 }
 
+// Update leaves each process up or down as it is when cur shows running as
+// converged: with ignore_changes, someone else may have stopped them. A
+// changed file that autostarts the program starts a stopped one for a
+// moment: supervisord cannot load it otherwise.
 func (supervisorProgramImpl) Update(c *resource.Ctx, s *SupervisorProgramSpec, cur supervisorObserved, _ struct{}) error {
 	l, err := supervisorPaths()
 	if err != nil {
@@ -399,15 +403,31 @@ func (supervisorProgramImpl) Update(c *resource.Ctx, s *SupervisorProgramSpec, c
 			return err
 		}
 	}
-	return l.converge(c, s, reloaded)
+	return l.converge(c, s, reloaded, s.toBeUp(st.Procs, cur.Running == *s.Running))
 }
 
-// Trigger restarts the program's processes, or sends them trigger_signal,
-// except those tend started in this run (an Update that changes the file
-// restarts them all): they started with what the triggers' resources hold
-// now, and a signal could reach one before it handles the signal.
+// toBeUp returns which processes are to be up, for a program whose processes
+// are procs: as the spec says, or with keep as they are.
+func (s *SupervisorProgramSpec) toBeUp(procs []supervisorProc, keep bool) func(proc string) bool {
+	return func(proc string) bool {
+		if keep {
+			return wasUp(procs, proc, *s.Running)
+		}
+		return *s.Running
+	}
+}
+
+// Trigger restarts the program's processes that are up, or sends them
+// trigger_signal, except those tend started in this run (an Update that
+// changes the file restarts them all): they started with what the triggers'
+// resources hold now, and a signal could reach one before it handles the
+// signal. It first starts those that are down and should be up: an earlier
+// resource of the same run stopped them, such as for a migration, or with
+// running ignored they ended by themselves. Those that someone stopped stay
+// down when running is ignored.
 func (supervisorProgramImpl) Trigger(c *resource.Ctx, s *SupervisorProgramSpec) error {
-	if !*s.Running {
+	_, ignored := c.Ignored["running"]
+	if !ignored && !*s.Running {
 		return nil
 	}
 	l, err := supervisorPaths()
@@ -418,24 +438,28 @@ func (supervisorProgramImpl) Trigger(c *resource.Ctx, s *SupervisorProgramSpec) 
 	if err != nil {
 		return err
 	}
-	targets := []string{s.Name + ":*"}
-	if slices.ContainsFunc(st.Procs, func(p supervisorProc) bool { return startedInRun(c, s.Name, p.Name) }) {
-		targets = nil
-		for _, p := range st.Procs {
-			if isUp(p.State) && !startedInRun(c, s.Name, p.Name) {
-				targets = append(targets, s.Name+":"+p.Name)
-			}
+	up := s.toBeUp(st.Procs, ignored)
+	down := func(p supervisorProc) bool { return up(p.Name) && !isUp(p.State) }
+	if slices.ContainsFunc(st.Procs, down) || !ignored && len(st.Procs) == 0 {
+		cur := supervisorObserved{ConfigSHA256: sha256Hex(s.render()), Running: ignored && *s.Running}
+		if err := (supervisorProgramImpl{}).Update(c, s, cur, struct{}{}); err != nil {
+			return err
 		}
-		if len(targets) == 0 {
-			return nil
+		if st, err = l.status(c, s.Name); err != nil {
+			return err
 		}
 	}
+	var procs []string
+	for _, p := range st.Procs {
+		if isUp(p.State) && !startedInRun(c, s.Name, p.Name) {
+			procs = append(procs, p.Name)
+		}
+	}
+	verb := []string{"restart"}
 	if s.TriggerSignal != "" {
-		_, err = l.ctl(c, append([]string{"signal", s.TriggerSignal}, targets...)...)
-	} else {
-		_, err = l.ctl(c, append([]string{"restart"}, targets...)...)
+		verb = []string{"signal", s.TriggerSignal}
 	}
-	return err
+	return l.act(c, s.Name, procs, len(procs) == len(st.Procs), verb...)
 }
 
 // errStartedInRun marks, in the run's c.Once, a process tend started in
@@ -613,6 +637,24 @@ func programRunning(procs []supervisorProc, want bool) bool {
 	return up > 0
 }
 
+// wasUp reports whether the process proc is to run after a reload that
+// leaves the program's processes as they were, in procs: whether it was up,
+// or for one that was not there, whether any was. In a program to keep
+// running (want), only STOPPED means that someone stopped it: one that exited
+// or crashed counts as up, and so does a program that had no processes.
+func wasUp(procs []supervisorProc, proc string, want bool) bool {
+	if len(procs) == 0 {
+		return want
+	}
+	up := func(p supervisorProc) bool {
+		return isUp(p.State) || want && (p.State == "EXITED" || p.State == "FATAL")
+	}
+	if i := slices.IndexFunc(procs, func(p supervisorProc) bool { return p.Name == proc }); i >= 0 {
+		return up(procs[i])
+	}
+	return slices.ContainsFunc(procs, up)
+}
+
 var (
 	errSupervisorMissing = errors.New("supervisor is not installed: install it first, with an apt_package or dnf_package in depends_on")
 	errSupervisordDown   = errors.New(`supervisord is not running: add systemd_service "supervisor" (Debian family) or "supervisord" (RHEL family) to depends_on`)
@@ -747,36 +789,64 @@ func loadedAnew(name, out string) bool {
 	return false
 }
 
-// converge starts the program's processes that are not up when it should
-// run, or stops those up when it should not. start waits startsecs for
-// each, and fails on a spawn error or a missing command; it does not wait
-// for them to stay up after. The processes tend starts here, all of them
-// when the group was just loaded anew (reloaded), are marked as started in
-// this run, for Trigger. A program without processes cannot run.
-func (l supervisorLayout) converge(c *resource.Ctx, s *SupervisorProgramSpec, reloaded bool) error {
-	st, err := l.status(c, s.Name)
-	if err != nil {
-		return err
+// act runs supervisorctl verb on the program's processes procs, if any: with
+// all, on its whole group, which supervisorctl does at once instead of
+// waiting for one process after the other.
+func (l supervisorLayout) act(c *resource.Ctx, name string, procs []string, all bool, verb ...string) error {
+	if len(procs) == 0 {
+		return nil
 	}
-	up := upCount(st.Procs)
-	if !*s.Running {
-		if up > 0 {
-			_, err = l.ctl(c, "stop", s.Name+":*")
+	targets := []string{name + ":*"}
+	if !all {
+		targets = nil
+		for _, p := range procs {
+			targets = append(targets, name+":"+p)
 		}
-		return err
 	}
-	if len(st.Procs) == 0 && !st.Down {
+	_, err := l.ctl(c, append(verb, targets...)...)
+	return err
+}
+
+// converge starts the program's processes that are not up and should be, by
+// up, and stops those that are up and should not be. start waits startsecs
+// for each, and fails on a spawn error or a missing command; it does not
+// wait for them to stay up after. The processes tend starts here, all of
+// them when the group was just loaded anew (reloaded), are marked as
+// started in this run, for Trigger. A program without processes cannot run.
+func (l supervisorLayout) converge(c *resource.Ctx, s *SupervisorProgramSpec, reloaded bool, up func(proc string) bool) error {
+	st, err := l.status(c, s.Name)
+	switch {
+	case err != nil:
+		return err
+	case st.Missing:
+		return errSupervisorMissing
+	case st.Down:
+		return errSupervisordDown
+	case len(st.Procs) == 0 && *s.Running:
 		return fmt.Errorf("supervisord loaded %s with no processes: settings numprocs = %q comes to less than 1 there", s.Name, s.Settings["numprocs"])
 	}
+	var start, stop []string
+	wanted := 0
 	for _, p := range st.Procs {
-		if reloaded || !isUp(p.State) {
-			markStarted(c, s.Name, p.Name)
+		switch want, is := up(p.Name), isUp(p.State); {
+		case want:
+			wanted++
+			if reloaded || !is {
+				markStarted(c, s.Name, p.Name)
+			}
+			if !is {
+				start = append(start, p.Name)
+			}
+		case is:
+			stop = append(stop, p.Name)
 		}
 	}
-	if up == 0 || up < len(st.Procs) {
-		_, err = l.ctl(c, "start", s.Name+":*")
+	// start on the whole group leaves its processes that are up alone, as
+	// stop leaves those that are not.
+	if err := l.act(c, s.Name, stop, wanted == 0, "stop"); err != nil {
+		return err
 	}
-	return err
+	return l.act(c, s.Name, start, wanted == len(st.Procs), "start")
 }
 
 // cantReread is supervisord's reason for rejecting its configuration, in

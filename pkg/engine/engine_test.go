@@ -313,6 +313,46 @@ func TestIgnoreChangesSettledForUpdate(t *testing.T) {
 	}
 }
 
+// triggeredKV records what each trigger is told is ignored.
+type triggeredKV struct {
+	kvImpl
+	ignored *[]map[string]any
+}
+
+func (k triggeredKV) Trigger(c *resource.Ctx, s *kvSpec) error {
+	*k.ignored = append(*k.ignored, c.Ignored)
+	return nil
+}
+
+// A trigger's action is told which attributes the lifecycle ignores, but
+// for one the config changed, also when nothing on the host differs.
+func TestIgnoreChangesForTrigger(t *testing.T) {
+	f := newFixture(t)
+	var ignored []map[string]any
+	f.use(false, triggeredKV{f.kv(), &ignored})
+	svc := func(value string, ignore ...string) graph.Resource {
+		r := res(t, "svc", "svc", value)
+		r.Triggers = []string{"kv.conf"}
+		r.Lifecycle.IgnoreChanges = ignore
+		return r
+	}
+	f.apply(res(t, "conf", "conf", "v0"), svc("on"))
+	for i, c := range []struct {
+		svc  graph.Resource
+		want map[string]any
+	}{
+		{svc("on"), map[string]any{}},
+		{svc("on", "value"), map[string]any{"value": "on"}},
+		{svc("off", "value"), map[string]any{}},
+	} {
+		ignored = nil
+		f.apply(res(t, "conf", "conf", fmt.Sprint("v", i+1)), c.svc)
+		if len(ignored) != 1 || !reflect.DeepEqual(ignored[0], c.want) {
+			t.Errorf("%d: told %v, want %v", i, ignored, c.want)
+		}
+	}
+}
+
 // observingKV is convergingKV whose Read observes the key's attributes
 // whatever the spec says, while Desired leaves them out when the spec has
 // none, as user's groups = [] does.

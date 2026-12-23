@@ -268,6 +268,12 @@ func TestSnapArgs(t *testing.T) {
 		{snapMoveArgs("install", bare), []string{"install", "xy"}},
 		{snapMoveArgs("refresh", full), []string{"refresh", "--classic", "--channel=latest/edge", "--revision=28", "xy"}},
 		{snapMoveArgs("refresh", &SnapPackageSpec{Name: "xy", Channel: "1.35/stable"}), []string{"refresh", "--channel=1.35/stable", "xy"}},
+		{snapChangeArgs(full, snapObserved{Channel: "latest/stable", Revision: "27"}), []string{"refresh", "--classic", "--channel=latest/edge", "--revision=28", "xy"}},
+		{snapChangeArgs(full, snapObserved{Channel: "latest/edge", Revision: "27"}), []string{"refresh", "--classic", "--revision=28", "xy"}},
+		{snapChangeArgs(full, snapObserved{Channel: "latest/stable", Revision: "28"}), []string{"switch", "--channel=latest/edge", "xy"}},
+		{snapChangeArgs(full, snapObserved{Channel: "latest/edge", Revision: "28"}), nil},
+		{snapChangeArgs(&SnapPackageSpec{Name: "xy", Channel: "latest/edge"}, snapObserved{Channel: "latest/stable"}), []string{"refresh", "--channel=latest/edge", "xy"}},
+		{snapChangeArgs(bare, snapObserved{}), nil},
 		{snapHoldArgs("xy", true), []string{"refresh", "--hold", "xy"}},
 		{snapHoldArgs("xy", false), []string{"refresh", "--unhold", "xy"}},
 		// Options as written, those that differ, sorted.

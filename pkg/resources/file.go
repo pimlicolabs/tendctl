@@ -3,6 +3,7 @@ package resources
 import (
 	"encoding/base64"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -147,12 +148,122 @@ func (fileImpl) Create(c *resource.Ctx, s *FileSpec, _ *fileObserved) (placed, e
 }
 
 func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ placed) error {
-	if current.SHA256 == sha256Hex(s.bytes()) {
-		if done, err := setMeta(s.Path, s.meta(), s.Attributes); done || err != nil {
+	live, err := openLive(s.Path)
+	if err != nil {
+		return err
+	}
+	defer live.Close()
+	m, err := live.keep(c, s.meta())
+	if err != nil {
+		return err
+	}
+	attrs := s.Attributes
+	if attrs != nil && ignored(c, "attributes") {
+		if attrs, err = readAttributes(live.f); err != nil {
 			return err
 		}
 	}
-	return concealOutput(c, s.Path, writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate))
+	if current.SHA256 == sha256Hex(s.bytes()) {
+		if done, err := setMeta(s.Path, m, attrs); done || err != nil {
+			return err
+		}
+		if ignored(c, "sha256") {
+			if sum, err := sha256Of(live.f); err != nil {
+				return err
+			} else if sum != current.SHA256 {
+				return live.rewrite(s.Path, m, attrs)
+			}
+		}
+	}
+	return concealOutput(c, s.Path, writeFile(s.Path, s.bytes(), m, attrs, s.Validate))
+}
+
+// liveFile is a regular file about to be updated, as it is on the host. What
+// the lifecycle ignores of it and is written along with the rest is taken from
+// the file. Nothing else is: its owner can have changed it since the update
+// read it, and may be about to lose it.
+type liveFile struct {
+	e  *entry
+	f  *os.File
+	fi os.FileInfo
+}
+
+func openLive(path string) (*liveFile, error) {
+	e, err := walkTo(path)
+	if err != nil {
+		return nil, err
+	}
+	l := &liveFile{e: e}
+	if l.f, err = e.openInode(); err == nil && l.f != nil {
+		l.fi, err = l.f.Stat()
+	}
+	if err == nil && (l.fi == nil || !l.fi.Mode().IsRegular()) {
+		err = fmt.Errorf("%s is no longer a regular file", path)
+	}
+	if err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+func (l *liveFile) Close() {
+	if l.f != nil {
+		l.f.Close()
+	}
+	l.e.Close()
+}
+
+// keep is want, with the file's own value of each field that is ignored.
+// Setuid and setgid bits that a user gave their file do not stay on one that
+// gets another owner or group, as chown clears them: they would let that user
+// act as the new one.
+func (l *liveFile) keep(c *resource.Ctx, want meta) (meta, error) {
+	m := want.keep(c, statMeta(l.fi))
+	if m == want {
+		return m, nil
+	}
+	uid, gid, err := lookupIDs(m.Owner, m.Group)
+	if err != nil {
+		return meta{}, err
+	}
+	if m.Mode != want.Mode || m.Group != want.Group {
+		if err := l.refuseOthers(uid); err != nil {
+			return meta{}, err
+		}
+	}
+	if st := statOf(l.fi); m.Mode != want.Mode && st.Uid != 0 && (int(st.Uid) != uid || int(st.Gid) != gid) {
+		m.Mode = modeString(l.fi.Mode() &^ (os.ModeSetuid | os.ModeSetgid))
+	}
+	return m, nil
+}
+
+// rewrite replaces the file at path with one that has its content, which was
+// changed by hand and is ignored: it is not new content to validate.
+func (l *liveFile) rewrite(path string, m meta, attrs []string) error {
+	uid, _, err := lookupIDs(m.Owner, m.Group)
+	if err != nil {
+		return err
+	}
+	if err := l.refuseOthers(uid); err != nil {
+		return err
+	}
+	if _, err := l.f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	return l.e.replace(path, l.f, m, attrs, func(*os.File) error { return nil })
+}
+
+// refuseOthers is an error when the file is another user's than root and its
+// new owner, uid, and someone besides root could have put it there: what it
+// has may then be that user's choice, not a change made by hand to keep.
+func (l *liveFile) refuseOthers(uid int) error {
+	owner := statOf(l.fi).Uid
+	if l.e.movable == "" || owner == 0 || int(owner) == uid {
+		return nil
+	}
+	return fmt.Errorf("%s is %s's, and not only root could have put it there (%s): tend does not keep what ignore_changes lists of it; remove it, or change its owner to %s by hand",
+		l.e.path, userName(owner), l.e.movable, userName(uint32(uid)))
 }
 
 // setMeta gives the regular file at path its owner, group, mode and

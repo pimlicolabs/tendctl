@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -154,9 +155,9 @@ func (swapFileImpl) Update(c *resource.Ctx, s *SwapFileSpec, cur swapObserved, _
 	return convergeSwapFile(c, s, cur)
 }
 
-// convergeSwapFile makes the file and /etc/fstab what the spec asks, from
-// cur. A failure puts back /etc/fstab, and the file as cur shows it
-// (conventions 3.11).
+// convergeSwapFile makes the file and /etc/fstab what the spec asks, where
+// cur differs from it. A failure puts back /etc/fstab, and the file as it
+// was (conventions 3.11).
 func convergeSwapFile(c *resource.Ctx, s *SwapFileSpec, cur swapObserved) error {
 	if !s.Absent {
 		if err := refuseMovableSwap(s.Path); err != nil {
@@ -167,14 +168,24 @@ func convergeSwapFile(c *resource.Ctx, s *SwapFileSpec, cur swapObserved) error 
 	if err != nil {
 		return err
 	}
-	err = convergeSwap(c, s.Path, cur, s.want(), func() error { return editFstab(c, s.rule()) })
+	live, err := readSwap(s.Path)
+	if err != nil {
+		return err
+	}
+	fstab := func() error { return editFstab(c, s.rule()) }
+	if desired, err := (swapFileImpl{}).Desired(c, s); err != nil {
+		return err
+	} else if slices.Equal(cur.Fstab, desired.Fstab) && !slices.Equal(cur.Fstab, fstabEntries(old, fstabSwapKey, s.Path)) {
+		fstab = nil // changed by hand, which the lifecycle ignores
+	}
+	err = convergeSwap(c, s.Path, live, keepSwap(s.want(), cur, live), fstab)
 	if err == nil {
 		return nil
 	}
 	errs := []error{err, putFstab(c, old, existed)}
 	now, err := readSwap(s.Path)
 	if err == nil {
-		err = convergeSwap(c, s.Path, now, cur, nil)
+		err = convergeSwap(c, s.Path, now, live, nil)
 	}
 	return errors.Join(append(errs, err)...)
 }
@@ -193,6 +204,31 @@ func refuseMovableSwap(path string) error {
 		err = fmt.Errorf("%s could be swapped for another file (%s), and the memory of every process goes to it: choose a directory only root can change", path, who)
 	}
 	return err
+}
+
+// keepSwap is want with the live value of each attribute that cur, what an
+// update starts from, shows as wanted already: the lifecycle ignores its
+// change by hand, and the file made again for a new size keeps it too.
+func keepSwap(want, cur, live swapObserved) swapObserved {
+	if live.Size == "" || want.Size == "" && cur.Size != "" {
+		return want // no file, or none is to stay
+	}
+	if cur.Size == want.Size {
+		if want.Size == "" { // absent, but the file stays
+			want.Mode, want.Owner = live.Mode, live.Owner
+		}
+		want.Size = live.Size
+	}
+	if cur.Mode == want.Mode {
+		want.Mode = live.Mode
+	}
+	if cur.Owner == want.Owner {
+		want.Owner = live.Owner
+	}
+	if cur.Active == want.Active {
+		want.Active = live.Active
+	}
+	return want
 }
 
 // Delete turns the swap file off and deletes it with its fstab entries.

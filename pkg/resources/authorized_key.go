@@ -458,12 +458,23 @@ func (s *AuthorizedKeySpec) holds(text string) bool {
 }
 
 // converge is content with the key on one line, at the end when no line
-// held it, or on none when absent.
-func (s *AuthorizedKeySpec) converge(content []byte) []byte {
+// held it, or on none when absent. current is what an update starts from,
+// or nil: what it has as the spec wants it stays as content has it, which
+// can differ (resource.Impl's Update).
+func (s *AuthorizedKeySpec) converge(content []byte, current *authorizedKeyObserved) []byte {
 	r := lineRule{Match: s.holds}
 	if !s.Absent {
-		want := s.want(content)
+		want := s.want(content, current)
 		r.Want = &want
+		if current != nil && current.Lines == 1 {
+			// Only the first line is the resource's; there may be others.
+			first := true
+			r.Match = func(text string) bool {
+				ok := first && s.holds(text)
+				first = first && !ok
+				return ok
+			}
+		}
 	}
 	out, _ := convergeLines(content, r)
 	return out
@@ -510,22 +521,34 @@ func readsAsKey(fields string) bool {
 
 // want is the line the spec keeps in content: the first line holding the
 // key as it is, spacing and type name included, when its options and
-// comment are the spec's; else the line written anew.
-func (s *AuthorizedKeySpec) want(content []byte) string {
-	options := s.Options
-	if options == nil {
-		options = []string{}
-	}
+// comment are the wanted ones; else the line written anew. The wanted ones
+// are the spec's, but those current already has equal stay the line's.
+func (s *AuthorizedKeySpec) want(content []byte, current *authorizedKeyObserved) string {
+	options, comment := s.options(), s.comment
 	for _, l := range splitLines(content) {
 		text := lineText(l)
 		if k, ok := parseKeyLine(text, s.typ, s.blob); ok {
-			if k.comment == s.comment && slices.Equal(k.options, options) {
+			if current != nil && slices.Equal(current.Options, options) {
+				options = k.options
+			}
+			if current != nil && current.Comment == comment {
+				comment = k.comment
+			}
+			if k.comment == comment && slices.Equal(k.options, options) {
 				return text
 			}
 			break
 		}
 	}
-	return keyText(s.Options, s.typ, s.blob, s.comment)
+	return keyText(options, s.typ, s.blob, comment)
+}
+
+// options are the spec's options, never nil, as they are observed.
+func (s *AuthorizedKeySpec) options() []string {
+	if s.Options == nil {
+		return []string{}
+	}
+	return s.Options
 }
 
 type authorizedKeyObserved struct {
@@ -616,27 +639,23 @@ func (authorizedKeyImpl) Desired(c *resource.Ctx, s *AuthorizedKeySpec) (authori
 	if s.Absent {
 		return authorizedKeyObserved{Options: []string{}}, nil
 	}
-	options := s.Options
-	if options == nil {
-		options = []string{}
-	}
-	return authorizedKeyObserved{Options: options, Comment: s.comment, Lines: 1}, nil
+	return authorizedKeyObserved{Options: s.options(), Comment: s.comment, Lines: 1}, nil
 }
 
 func (authorizedKeyImpl) Create(c *resource.Ctx, s *AuthorizedKeySpec, _ *authorizedKeyObserved) (struct{}, error) {
-	return struct{}{}, convergeKey(c, s)
+	return struct{}{}, convergeKey(c, s, nil)
 }
 
-func (authorizedKeyImpl) Update(c *resource.Ctx, s *AuthorizedKeySpec, _ authorizedKeyObserved, _ struct{}) error {
-	return convergeKey(c, s)
+func (authorizedKeyImpl) Update(c *resource.Ctx, s *AuthorizedKeySpec, current authorizedKeyObserved, _ struct{}) error {
+	return convergeKey(c, s, &current)
 }
 
 // convergeKey makes the user's authorized_keys hold the key on one line,
 // or on none when absent. For a key to add, the user and home must exist,
 // and ~/.ssh and the file are created when missing; a failure leaves
 // nothing it created. Under absent, a missing user, home, ~/.ssh or file
-// has no line to delete.
-func convergeKey(c *resource.Ctx, s *AuthorizedKeySpec) error {
+// has no line to delete. current is what an update starts from, or nil.
+func convergeKey(c *resource.Ctx, s *AuthorizedKeySpec, current *authorizedKeyObserved) error {
 	a, ok, err := lookupAccount(c, s.User)
 	switch {
 	case err != nil:
@@ -656,12 +675,12 @@ func convergeKey(c *resource.Ctx, s *AuthorizedKeySpec) error {
 		return fmt.Errorf("home directory %s of %s does not exist: create it first, with a directory resource in depends_on", a.Home, s.User)
 	}
 	defer r.Close()
-	return convergeKeyIn(r, a, s)
+	return convergeKeyIn(r, a, s, current)
 }
 
 // convergeKeyIn is convergeKey in a's home, r.
-func convergeKeyIn(r *os.Root, a account, s *AuthorizedKeySpec) error {
-	edit := func(old []byte) ([]byte, error) { return s.converge(old), nil }
+func convergeKeyIn(r *os.Root, a account, s *AuthorizedKeySpec, current *authorizedKeyObserved) error {
+	edit := func(old []byte) ([]byte, error) { return s.converge(old, current), nil }
 	if s.Absent {
 		if _, exists, err := readFileIn(r, authorizedKeysName); err != nil || !exists {
 			return err
@@ -716,7 +735,7 @@ func (authorizedKeyImpl) CheckRemovals(c *resource.Ctx, specs []*AuthorizedKeySp
 			f.applied = true
 			for _, d := range c.Declared {
 				if k, ok := d.(*AuthorizedKeySpec); ok && k.User == s.User {
-					f.content = k.converge(f.content)
+					f.content = k.converge(f.content, nil)
 				}
 			}
 		}

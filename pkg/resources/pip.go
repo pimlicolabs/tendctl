@@ -487,17 +487,12 @@ func (v pipVenv) check(c *resource.Ctx, s *PipPackageSpec) error {
 }
 
 // extrasCheckable fails, before anything is installed, when s has extras
-// that the venv's pip, as the list l has it, cannot check after
-// installing.
-func (v pipVenv) extrasCheckable(c *resource.Ctx, s *PipPackageSpec, l []pipDist) error {
-	if v.installer != "pip" || len(s.Extras) == 0 {
+// that the venv's pip, of version pip, cannot check after installing.
+func (v pipVenv) extrasCheckable(c *resource.Ctx, s *PipPackageSpec, pip string) error {
+	if v.installer != "pip" || len(s.Extras) == 0 || pipCanDryRun(pip) {
 		return nil
 	}
-	p, _ := findDist(l, "pip")
-	if pipCanDryRun(p.Version) {
-		return nil
-	}
-	return v.oldPip(c, p.Version)
+	return v.oldPip(c, pip)
 }
 
 // oldPip is the error for a pip that cannot check extras, with the remedy
@@ -572,7 +567,8 @@ func (impl pipImpl) Create(c *resource.Ctx, s *PipPackageSpec, existing *pipObse
 	if err != nil {
 		return struct{}{}, err
 	}
-	if err := v.converge(c, s, before); err != nil {
+	pip, _ := findDist(before, "pip")
+	if err := v.converge(c, s, pip.Version); err != nil {
 		// A failed Create leaves nothing, so the next plan does not adopt
 		// what it installed.
 		if uerr := v.uninstallNew(c, before); uerr != nil {
@@ -588,23 +584,38 @@ func pipEqual(a, b pipObserved) bool {
 	return a.Version == b.Version && strings.Join(a.Extras, ",") == strings.Join(b.Extras, ",")
 }
 
-func (pipImpl) Update(c *resource.Ctx, s *PipPackageSpec, _ pipObserved, _ struct{}) error {
+func (pipImpl) Update(c *resource.Ctx, s *PipPackageSpec, current pipObserved, _ struct{}) error {
 	v, err := needVenv(c, s)
 	if err != nil {
 		return err
 	}
-	l, err := v.list(c)
+	st, err := v.read(c, s)
 	if err != nil {
 		return err
 	}
-	return v.converge(c, s, l)
+	return v.converge(c, st.keep(s, current), st.pip)
 }
 
-// converge installs the package as s wants it in the venv, whose packages
-// are l. Without a version, no --upgrade: extras add their dependencies and
-// leave the package's version alone.
-func (v pipVenv) converge(c *resource.Ctx, s *PipPackageSpec, l []pipDist) error {
-	if err := v.extrasCheckable(c, s, l); err != nil {
+// keep is s with what current, what Read returns with the attributes the
+// lifecycle ignores settled, has as s wants it, as st found it: an install
+// for another attribute leaves an ignored one as it is. A version put there
+// by hand is not the source's.
+func (st pipState) keep(s *PipPackageSpec, current pipObserved) *PipPackageSpec {
+	k := *s
+	if s.Version != "" && current.Version == s.Version && !pyVersionMatches(s.Version, st.dist.Version) {
+		k.Version, k.Source = st.dist.Version, ""
+	}
+	if slices.Equal(current.Extras, s.Extras) && !st.extrasMet {
+		k.Extras = nil
+	}
+	return &k
+}
+
+// converge installs the package as s wants it in the venv, whose pip is of
+// version pip. Without a version, no --upgrade: extras add their
+// dependencies and leave the package's version alone.
+func (v pipVenv) converge(c *resource.Ctx, s *PipPackageSpec, pip string) error {
+	if err := v.extrasCheckable(c, s, pip); err != nil {
 		return err
 	}
 	if err := v.install(c, pyRequirement(s.Name, s.Extras, s.Version, s.Source), sourceArgs(s)...); err != nil {
@@ -632,6 +643,22 @@ func (pipImpl) Trigger(c *resource.Ctx, s *PipPackageSpec) error {
 			return err
 		}
 		return v.check(c, s)
+	}
+	current := st.observed(s)
+	if _, ok := c.Ignored["version"]; ok {
+		current.Version = s.Version
+	}
+	if _, ok := c.Ignored["extras"]; ok {
+		current.Extras = s.Extras
+	}
+	s = st.keep(s, current)
+	if !pipEqual(st.observed(s), pipObserved{Version: s.Version, Extras: s.Extras}) {
+		// Not as the last apply left it: in a venv rebuilt in this apply,
+		// a package installed before it brought it in as a dependency.
+		// What it needs is installed too.
+		if err := v.converge(c, s, st.pip); err != nil {
+			return err
+		}
 	}
 	if err := v.install(c, reinstallRequirement(s, st.dist.Version), reinstallArgs(v.installer, s.Name)...); err != nil {
 		return err

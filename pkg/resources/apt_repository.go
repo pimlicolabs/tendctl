@@ -106,18 +106,32 @@ func (repoImpl) Create(c *resource.Ctx, s *AptRepositorySpec, existing *repoObse
 	if want, err := (repoImpl{}).Desired(c, s); err != nil || existing != nil && *existing == want {
 		return struct{}{}, err
 	}
-	return struct{}{}, writeRepo(c, s)
+	return struct{}{}, writeRepo(c, s, s.files())
 }
 
-func (repoImpl) Update(c *resource.Ctx, s *AptRepositorySpec, _ repoObserved, _ struct{}) error {
-	return writeRepo(c, s)
+// Update writes only the file that differs: the other one may be a changed
+// one that the lifecycle ignores.
+func (i repoImpl) Update(c *resource.Ctx, s *AptRepositorySpec, current repoObserved, _ struct{}) error {
+	want, err := i.Desired(c, s)
+	if err != nil {
+		return err
+	}
+	files := s.files()
+	if current.KeySHA256 == want.KeySHA256 {
+		delete(files, s.keyPath())
+	}
+	if current.SourcesSHA256 == want.SourcesSHA256 {
+		delete(files, s.sourcesPath())
+	}
+	return writeRepo(c, s, files)
 }
 
-// writeRepo writes the files and refreshes the package lists. When that
+// writeRepo writes files, those of the repository's that are to change by
+// path, and refreshes the package lists. When that
 // fails, the files are as they were: a source apt cannot use fails every
 // apt-get update on the host, and the next plan would find the files as
 // specified, as if they had worked.
-func writeRepo(c *resource.Ctx, s *AptRepositorySpec) (err error) {
+func writeRepo(c *resource.Ctx, s *AptRepositorySpec, files map[string]string) (err error) {
 	for _, dir := range []string{"/etc/apt/keyrings", "/etc/apt/sources.list.d"} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
@@ -126,7 +140,7 @@ func writeRepo(c *resource.Ctx, s *AptRepositorySpec) (err error) {
 	write := func(path string, content []byte) error {
 		return writeFile(path, content, meta{Mode: "0644", Owner: "root", Group: "root"}, nil, "")
 	}
-	for path, content := range s.files() {
+	for path, content := range files {
 		before, rerr := os.ReadFile(path)
 		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			return rerr

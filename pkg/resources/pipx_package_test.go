@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -655,6 +656,43 @@ func TestPipxInstallRecord(t *testing.T) {
 	// include_deps as the spec says.
 	if got := pipxSteps("black", "", pipxInstallRecord(&PipxPackageSpec{Name: "black", IncludeDeps: true}, now)); !slices.Contains(got[0].Args, "--include-deps") {
 		t.Errorf("include_deps: %q", got)
+	}
+}
+
+// What is as the spec wants it in current but not in the environment is
+// ignored: it stays as pipx recorded it.
+func TestPipxKeep(t *testing.T) {
+	env := func(source string) pipxEnv {
+		return pipxEnv{HasMeta: true, Python: "3.13", Meta: pipxMetadata{
+			MainPackage:      pipxPackage{Package: "black", PackageOrURL: source, PackageVersion: "24.4.2", IncludeDependencies: true},
+			InjectedPackages: map[string]pipxPackage{"six": {}, "toml": {}},
+		}}
+	}
+	s := PipxPackageSpec{Name: "black", Version: "24.1.0", Source: "/srv/b.whl", Python: "python3.12", Inject: []string{"six"}}
+	want := pipxObserved{Version: "24.1.0", Source: "/srv/b.whl", Python: "3.12", Inject: []string{"six"}}
+	all := PipxPackageSpec{Name: "black", IncludeDeps: true, Inject: []string{"six", "toml"}}
+	path, python := all, s
+	path.Source, python.Python = "https://tok:s3cret@h/b.whl", ""
+	for _, tc := range []struct {
+		what    string
+		current pipxObserved
+		env     pipxEnv
+		want    PipxPackageSpec
+	}{
+		{"nothing ignored", observePipx(&s, env("black")), env("black"), s},
+		{"all ignored", want, env("black[d]"), all},
+		{"all ignored, from elsewhere", want, env(path.Source), path},
+		{"all ignored, no record", want, pipxEnv{Python: "3.13"}, python},
+	} {
+		if got := pipxKeep(&s, tc.current, want, tc.env); !reflect.DeepEqual(*got, tc.want) {
+			t.Errorf("%s: %+v, want %+v", tc.what, *got, tc.want)
+		}
+	}
+	// As the spec has it, a version written otherwise too.
+	same := PipxPackageSpec{Name: "black", Version: "24.4.2.0", IncludeDeps: true, Inject: []string{"six", "toml"}}
+	o := observePipx(&same, env("black"))
+	if got := pipxKeep(&same, o, o, env("black")); !reflect.DeepEqual(*got, same) {
+		t.Errorf("converged: %+v, want %+v", *got, same)
 	}
 }
 
