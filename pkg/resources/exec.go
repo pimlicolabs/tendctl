@@ -3,10 +3,11 @@ package resources
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/nss"
@@ -16,7 +17,7 @@ import (
 // ExecSpec is a command that brings the host into a state tend cannot
 // describe with other resources, such as running an installer.
 type ExecSpec struct {
-	Command      string            `hcl:"command" json:"command" doc:"Shell command, run with sh -c."`
+	Command      string            `hcl:"command" json:"command" doc:"Shell command, run with sh -c. A script, whose first line names its interpreter, as \"#!/bin/bash\" does, is run by that instead: use file() for one next to the config. The same goes for unless and undo."`
 	Creates      string            `hcl:"creates,optional" json:"creates,omitempty" doc:"The command has run when this path exists. A leading ~/ is the user's home. Set creates or unless."`
 	Unless       string            `hcl:"unless,optional" json:"unless,omitempty" doc:"The command has run when this shell command exits 0. Set creates or unless."`
 	Undo         string            `hcl:"undo,optional" json:"undo,omitempty" doc:"Shell command that undoes the command, run when the resource is removed, whatever creates or unless says then: write it to succeed when nothing is left to undo, as rm -f does. Set undo or irreversible = true."`
@@ -34,6 +35,11 @@ func (s *ExecSpec) Normalize() error {
 	}
 	if (s.Undo == "") == !s.Irreversible {
 		return errors.New("set undo, or irreversible = true when the command cannot be undone")
+	}
+	for _, a := range []struct{ name, command string }{{"command", s.Command}, {"unless", s.Unless}, {"undo", s.Undo}} {
+		if _, _, err := shebang(a.command); err != nil {
+			return fmt.Errorf("%s: %w", a.name, err)
+		}
 	}
 	if s.User == "" {
 		s.User = "root"
@@ -77,9 +83,9 @@ func (execImpl) Read(c *resource.Ctx, s *ExecSpec) (execObserved, bool, error) {
 		}
 		return execObserved{}, err == nil, err
 	}
-	_, err := c.Run(shell(s, s.Unless))
+	err := run(c, s, s.Unless)
 	var exit *exec.ExitError
-	if errors.As(err, &exit) || resource.UserMissing(err) {
+	if errors.As(err, &exit) || resource.UserMissing(err) || resource.CommandMissing(err) {
 		return execObserved{}, false, nil
 	}
 	return execObserved{}, err == nil, err
@@ -93,8 +99,7 @@ func (execImpl) Create(c *resource.Ctx, s *ExecSpec, existing *execObserved) (st
 	if existing != nil {
 		return struct{}{}, nil // done before tend managed it
 	}
-	_, err := c.Run(shell(s, s.Command))
-	return struct{}{}, err
+	return struct{}{}, run(c, s, s.Command)
 }
 
 func (execImpl) Update(c *resource.Ctx, s *ExecSpec, _ execObserved, _ struct{}) error { return nil }
@@ -103,7 +108,7 @@ func (execImpl) Delete(c *resource.Ctx, s *ExecSpec, _ struct{}) error {
 	if s.Irreversible {
 		return nil
 	}
-	_, err := c.Run(shell(s, s.Undo))
+	err := run(c, s, s.Undo)
 	if resource.UserMissing(err) {
 		// As in Read, nothing of a user who is gone exists.
 		c.Logf("undo not run: user %s does not exist", s.User)
@@ -113,22 +118,87 @@ func (execImpl) Delete(c *resource.Ctx, s *ExecSpec, _ struct{}) error {
 }
 
 func (execImpl) Trigger(c *resource.Ctx, s *ExecSpec) error {
-	_, err := c.Run(shell(s, s.Command))
+	return run(c, s, s.Command)
+}
+
+// run runs command, a shell command or a script, as s's user with its
+// variables.
+func run(c *resource.Ctx, s *ExecSpec, command string) error {
+	cmd := resource.Command{Name: "sh", Args: []string{"-c", command}, User: s.User}
+	for _, k := range slices.Sorted(maps.Keys(s.Env)) {
+		cmd.Env = append(cmd.Env, k+"="+s.Env[k])
+	}
+	name, args, err := shebang(command)
+	if err != nil {
+		return err
+	}
+	if name != "" {
+		script, err := writeScript(c, command, s.User)
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(filepath.Dir(script))
+		cmd.Name, cmd.Args = name, append(args, script)
+	}
+	_, err = c.Run(cmd)
 	return err
 }
 
-func shell(s *ExecSpec, command string) resource.Command {
-	cmd := resource.Command{Name: "sh", Args: []string{"-c", command}}
-	keys := make([]string, 0, len(s.Env))
-	for k := range s.Env {
-		keys = append(keys, k)
+// shebang reads the #! line of a script as the kernel does: the path of
+// the interpreter and at most one argument, whatever spaces that has. name is
+// empty for a shell command.
+func shebang(command string) (name string, args []string, err error) {
+	line, ok := strings.CutPrefix(command, "#!")
+	if !ok {
+		return "", nil, nil
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		cmd.Env = append(cmd.Env, k+"="+s.Env[k])
+	line, _, _ = strings.Cut(line, "\n")
+	if strings.HasSuffix(line, "\r") {
+		return "", nil, errors.New("the script has Windows line endings (CRLF): save it with LF")
 	}
-	cmd.User = s.User
-	return cmd
+	line = strings.Trim(line, " \t")
+	if !strings.HasPrefix(line, "/") {
+		return "", nil, fmt.Errorf("the script's first line, %q, must name its interpreter by its full path, such as #!/bin/bash or #!/usr/bin/env python3", "#!"+line)
+	}
+	if i := strings.IndexAny(line, " \t"); i >= 0 {
+		return line[:i], []string{strings.TrimLeft(line[i:], " \t")}, nil
+	}
+	return line, nil, nil
+}
+
+// writeScript writes a script to a file for its interpreter, and returns its
+// path in a directory of its own, which the caller removes. Only the user can
+// reach that: Python imports modules from the script's directory, and anyone
+// can put some in /tmp. It is not under the agent's TMPDIR, which may be
+// root's alone. An unnamed file would not do: Node.js looks its script up by
+// its real path.
+func writeScript(c *resource.Ctx, script, user string) (path string, err error) {
+	dir, err := os.MkdirTemp("/tmp", "tend-exec-")
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if err != nil {
+			os.RemoveAll(dir)
+		}
+	}()
+	path = filepath.Join(dir, "script")
+	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
+		return "", err
+	}
+	a, exists, err := lookupAccount(c, user)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return path, nil // running it says so
+	}
+	for _, p := range []string{path, dir} {
+		if err := os.Chown(p, a.UID, a.GID); err != nil {
+			return "", err
+		}
+	}
+	return path, nil
 }
 
 // expandHome replaces a leading ~/ with the user's home directory.
