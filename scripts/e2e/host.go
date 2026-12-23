@@ -142,8 +142,12 @@ write_files:
 
 // options are the ssh options that reach a droplet whose host key is kept in
 // the file knownHosts. Each droplet has its own: addresses are used again.
+//
+// The key exchange is named because the one that ssh agrees on with Ubuntu and
+// Debian by itself takes ten times the CPU here, and a run makes a connection
+// for every command of dozens of tests at once.
 func (l login) options(knownHosts string) []string {
-	return []string{"-i", l.key, "-o", "UserKnownHostsFile=" + knownHosts}
+	return []string{"-i", l.key, "-o", "UserKnownHostsFile=" + knownHosts, "-o", "KexAlgorithms=curve25519-sha256"}
 }
 
 // ssh runs a command on the droplet at address.
