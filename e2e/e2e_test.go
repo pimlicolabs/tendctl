@@ -336,9 +336,9 @@ func (h *host) install(pkgs ...string) {
 	list := strings.Join(pkgs, " ")
 	switch h.family {
 	case "debian":
-		h.sh(aptWait + "w apt-get update -q >/dev/null && w apt-get install -y -q " + list + " >/dev/null")
+		h.sh(aptWait + "w apt-get update -q && w apt-get install -y -q " + list)
 	case "rhel":
-		h.sh("dnf install -y -q " + list + " >/dev/null")
+		h.sh("dnf install -y -q " + list)
 	default:
 		h.t.Fatalf("no package manager for %s", h.os.ID)
 	}
@@ -379,7 +379,7 @@ func (h *host) absent(pkgs ...string) {
 	if len(installed) == 0 {
 		return
 	}
-	h.sh(remove + strings.Join(installed, " ") + " >/dev/null")
+	h.sh(remove + strings.Join(installed, " "))
 	if left := strings.Fields(h.sh(list)); len(left) > 0 {
 		h.t.Fatalf("still installed after their removal: %q", left)
 	}
