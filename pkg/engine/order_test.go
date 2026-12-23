@@ -215,6 +215,38 @@ func TestBlockTriggers(t *testing.T) {
 	}
 }
 
+// TestTriggerTheConfigDrops: a resource that stops listing another in the
+// apply that changes that one is triggered all the same when that comes before
+// it, and else the plan announces no trigger, since none would run.
+func TestTriggerTheConfigDrops(t *testing.T) {
+	listed, svc := typed(t, "kv.svc", "svc"), typed(t, "kv.svc", "svc")
+	listed.Triggers = []string{"kv.conf"}
+	conf := func(value string, deps ...string) graph.Resource {
+		r := res(t, "conf", "conf", value)
+		r.DependsOn = deps
+		return r
+	}
+	for _, tc := range []struct {
+		name           string
+		after          []graph.Resource
+		plan, triggers string
+	}{
+		{"before it in the config", []graph.Resource{conf("v2"), svc}, "kv.conf:update kv.svc:trigger", "svc"},
+		{"after it in the config", []graph.Resource{svc, conf("v2")}, "kv.conf:update", ""},
+		{"depends on it now", []graph.Resource{svc, conf("v2", "kv.svc")}, "kv.conf:update", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.t = t
+			f.apply(conf("v"), listed)
+			f.checkRun(tc.after, tc.plan, "update conf")
+			if got := strings.Join(f.triggers, " "); got != tc.triggers {
+				t.Errorf("triggers %q, want %q", got, tc.triggers)
+			}
+		})
+	}
+}
+
 // kvTooled is the kv type whose removal needs its tool, the host's key
 // "tool" as it was made, as uv_python needs uv.
 type kvTooled struct{ kvImpl }

@@ -701,16 +701,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// Decided before the items' changes are listed: a replace says what
 	// happens to the old one.
 	removals := map[*state.Record]Change{}
-	deleting := map[string]bool{}
 	for _, rec := range slices.Concat(steps...) {
 		ch, err := decide(rec)
 		if err != nil {
 			return nil, err
 		}
 		removals[rec] = ch
-		if ch.Action == Delete && orphan[rec] {
-			deleting[rec.Address] = true
-		}
 	}
 	announce := func(recs []*state.Record) {
 		for _, rec := range recs {
@@ -720,23 +716,27 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 
-	// Triggers fire when a resource they list, now or at the last apply, is
-	// created, updated, replaced, triggered or deleted. A resource that is
-	// itself being created or replaced starts fresh and needs no trigger.
-	// byName holds the addresses that can change, by each of their
-	// graph.Names.
-	byName := map[string][]string{}
-	for _, addr := range slices.Sorted(maps.Keys(byAddr)) {
+	// Triggers fire when a resource they list, now or at the last apply, was
+	// created, updated, replaced, triggered or deleted before their turn in
+	// this apply: one that they no longer list can change after it, too late.
+	// A resource that is itself being created or replaced starts fresh and
+	// needs no trigger.
+	// changed holds the addresses that did, by each of their graph.Names.
+	changed := map[string][]string{}
+	change := func(addr string) {
 		for _, n := range graph.Names(addr) {
-			byName[n] = append(byName[n], addr)
+			changed[n] = append(changed[n], addr)
 		}
 	}
-	for _, addr := range slices.Sorted(maps.Keys(deleting)) {
-		for _, n := range graph.Names(addr) {
-			byName[n] = append(byName[n], addr)
+	for i, it := range items {
+		for _, rec := range steps[i] {
+			if removals[rec].Action == Delete && !taken[rec] {
+				change(rec.Address)
+			}
 		}
-	}
-	for _, it := range items {
+		if it.change != nil && it.change.Action != Move && it.change.Action != Import {
+			change(it.res.Address())
+		}
 		if !it.typ.Triggerable() {
 			continue
 		}
@@ -747,9 +747,8 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		var by []string
 		listed := map[string]bool{}
 		for _, name := range sources {
-			for _, src := range byName[name] {
-				s := byAddr[src]
-				if !listed[src] && (deleting[src] || (s != nil && s.change != nil && s.change.Action != Move && s.change.Action != Import)) {
+			for _, src := range slices.Sorted(slices.Values(changed[name])) {
+				if !listed[src] {
 					by = append(by, src)
 				}
 				listed[src] = true
@@ -761,6 +760,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		switch {
 		case it.change == nil:
 			it.change = &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Trigger, TriggeredBy: by}
+			change(it.res.Address())
 		case (it.change.Action == Update && !it.recreate) || it.change.Action == Move || it.change.Action == Import:
 			it.change.TriggeredBy = by
 		}
