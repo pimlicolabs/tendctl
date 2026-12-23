@@ -73,7 +73,7 @@ func (linkImpl) Create(c *resource.Ctx, s *SymlinkSpec, _ *linkObserved) (placed
 		return placed{}, err
 	}
 	defer e.Close()
-	return e.placed(s.Path), e.link(s.Path, s.Target)
+	return e.placed(), e.link(s.Path, s.Target)
 }
 
 func (linkImpl) Update(c *resource.Ctx, s *SymlinkSpec, _ linkObserved, _ placed) error {

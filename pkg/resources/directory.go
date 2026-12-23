@@ -332,7 +332,7 @@ func convergeDir(c *resource.Ctx, s *DirectorySpec) (placed, error) {
 		return placed{}, err
 	}
 	defer d.Close()
-	return e.placed(s.Path), withAttributes(d, s.Attributes, func() error {
+	return e.placed(), withAttributes(d, s.Attributes, func() error {
 		if err := e.applyDirMeta(d, s.meta()); err != nil {
 			return err
 		}

@@ -68,7 +68,7 @@ func extractNew(c *resource.Ctx, s *ArchiveSpec) (placed, error) {
 	if err != nil {
 		scratch.removeAll()
 	}
-	return e.placed(s.Path), err
+	return e.placed(), err
 }
 
 // installer puts a new extraction in place in a directory that exists. It
@@ -110,7 +110,7 @@ func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest) (at placed, 
 		return placed{}, err
 	}
 	defer e.Close()
-	at = e.placed(s.Path)
+	at = e.placed()
 	t, err := e.tree(s.Path)
 	if err != nil {
 		return at, err

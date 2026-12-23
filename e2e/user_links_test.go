@@ -92,7 +92,7 @@ git init -q src && cd src && git config user.name a && git config user.email a@t
 			}
 			unchanged(name + " applied")
 			// Leaving the config: what tend made is no longer there.
-			if _, err := tryApply(h, h.graph(removed(strings.Fields(cfg)[0]+".x", "delete"))); err != nil && !strings.Contains(err.Error(), want) {
+			if _, err := tryApply(h, h.graph(removed(strings.Fields(cfg)[0]+".x", "delete"))); err != nil {
 				t.Errorf("%s: removal: %v", name, err)
 			}
 			unchanged(name + " removed")

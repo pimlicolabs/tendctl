@@ -948,3 +948,62 @@ file_line "` + name + `" {
 		}
 	})
 }
+
+// A deploy tool moves the link /srv/tend-app/current to the next release:
+// removal takes tend's line and block out of the release they were added to,
+// and a setting the next one had stays there.
+func TestFileEditsAfterTheirLinkMoved(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("mkdir -p /srv/tend-app/a /srv/tend-app/b && cd /srv/tend-app && echo name=a > a/app.ini && printf 'name=b\\nlog_level = info\\n' > b/app.ini && ln -s /srv/tend-app/a current", "rm -rf /srv/tend-app")
+		line := `
+file_line "level" {
+  path   = "/srv/tend-app/current/app.ini"
+  regexp = "^log_level\\s*="
+  line   = "log_level = warn"
+}`
+		block := `
+file_block "metrics" {
+  path    = "/srv/tend-app/current/app.ini"
+  content = "[metrics]\nenabled = true\n"
+}`
+		files := func(when, a, b string) {
+			t.Helper()
+			if got := h.sh("cat /srv/tend-app/a/app.ini"); got != a {
+				t.Errorf("%s: a holds %q, want %q", when, got, a)
+			}
+			if got := h.sh("cat /srv/tend-app/b/app.ini"); got != b {
+				t.Errorf("%s: b holds %q, want %q", when, got, b)
+			}
+		}
+		const tends = "log_level = warn\n"
+		blockText := fileBlockBegin + "[metrics]\nenabled = true\n" + fileBlockEnd
+		move := func(to string) { h.sh("ln -sfn /srv/tend-app/" + to + " /srv/tend-app/current") }
+
+		// The line, which b has too: it is changed there, not added.
+		h.apply(h.graph(line))
+		files("applied", "name=a\n"+tends, "name=b\nlog_level = info\n")
+		move("b")
+		if got := summary(h.apply(h.graph(line))); got != "file_line.level:update" {
+			t.Errorf("in b: %q", got)
+		}
+		h.apply(h.graph(""))
+		files("line removed", "name=a\n", "name=b\n"+tends)
+
+		// The block, removed while the link leads elsewhere.
+		move("a")
+		h.apply(h.graph(block))
+		move("b")
+		h.apply(h.graph(""))
+		files("block removed", "name=a\n", "name=b\n"+tends)
+
+		// Added again in b, the block is b's: a keeps the one it has.
+		move("a")
+		h.apply(h.graph(block))
+		move("b")
+		if got := summary(h.apply(h.graph(block))); got != "file_block.metrics:create" {
+			t.Errorf("block in b: %q", got)
+		}
+		h.apply(h.graph(""))
+		files("block of b removed", "name=a\n"+blockText, "name=b\n"+tends)
+	})
+}

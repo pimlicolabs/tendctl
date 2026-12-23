@@ -85,8 +85,8 @@ type fileBlockObserved struct {
 type fileBlockImpl struct{}
 
 // FileBlock manages a block of lines in a text file.
-var FileBlock = resource.Define[FileBlockSpec, fileBlockObserved, struct{}]("file_block",
-	"A block of lines in a text file, between a begin and an end marker line; the rest of the file is left alone, so packages and people can edit it too. Removing it deletes the block and its markers.",
+var FileBlock = resource.Define[FileBlockSpec, fileBlockObserved, placed]("file_block",
+	"A block of lines in a text file, between a begin and an end marker line; the rest of the file is left alone, so packages and people can edit it too. Removing it deletes the block and its markers from the file they were put in. When a symlink on the path is moved to another file, the next apply puts the block there too, and tend no longer cleans up the file the link led to before.",
 	false, fileBlockImpl{})
 
 func (fileBlockImpl) ID(s *FileBlockSpec) string { return s.Path + ": " + s.Marker }
@@ -144,57 +144,38 @@ func (fileBlockImpl) Preview(c *resource.Ctx, s *FileBlockSpec) (resource.Previe
 	return editPreview(s.Path, current, rendered, s.Sensitive || hidden(c, s.Path)), nil
 }
 
-func (fileBlockImpl) Create(c *resource.Ctx, s *FileBlockSpec, _ *fileBlockObserved) (struct{}, error) {
-	var none struct{}
+func (fileBlockImpl) Create(c *resource.Ctx, s *FileBlockSpec, _ *fileBlockObserved) (placed, error) {
 	_, exists, err := readText(s.Path)
 	if err != nil {
-		return none, err
+		return placed{}, err
 	}
 	var newMeta *idMeta
 	if !exists {
 		if !s.Create {
-			return none, fmt.Errorf("%s does not exist: set create = true, or make the resource that provides it run first", s.Path)
+			return placed{}, fmt.Errorf("%s does not exist: set create = true, or make the resource that provides it run first", s.Path)
 		}
 		if err := checkParent(s.Path); err != nil {
-			return none, err
+			return placed{}, err
 		}
 		m, err := dirMeta(s.Path)
 		if err != nil {
-			return none, err
+			return placed{}, err
 		}
 		newMeta = &m
 	}
-	_, err = editFile(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) { return renderBlock(old, s) })
-	return none, concealOutput(c, s.Path, err)
+	at, _, err := editFileAt(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) { return renderBlock(old, s) })
+	return at, concealOutput(c, s.Path, err)
 }
 
-func (fileBlockImpl) Update(c *resource.Ctx, s *FileBlockSpec, _ fileBlockObserved, _ struct{}) error {
+func (fileBlockImpl) Update(c *resource.Ctx, s *FileBlockSpec, _ fileBlockObserved, _ placed) error {
 	_, err := editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) { return renderBlock(old, s) })
 	return concealOutput(c, s.Path, err)
 }
 
-func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, _ struct{}) error {
-	if !leadsToFile(s.Path) {
-		return nil
-	}
-	drop, err := dropEmptied(c, s.Path)
-	if err != nil {
-		return err
-	}
-	emptied := false
-	_, err = editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) {
-		out, err := removeBlock(old, s)
-		// Deleted rather than written: no content is left to validate.
-		if err == nil && drop && len(out) == 0 {
-			emptied = true
-			return old, nil
-		}
-		return out, err
-	})
-	if err != nil || !emptied {
-		return removalRejected(s.Path, concealOutput(c, s.Path, err))
-	}
-	return removeFile(s.Path)
+// Delete deletes the block from the file Create put it in, and the file if
+// tend created it and nothing is left in it.
+func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, d placed) error {
+	return removeText(c, s.Path, d, s.Validate, func(old []byte) ([]byte, error) { return removeBlock(old, s) })
 }
 
 // findBlock locates s's block in content: start is the offset of the begin

@@ -143,7 +143,7 @@ func (fileImpl) Create(c *resource.Ctx, s *FileSpec, _ *fileObserved) (placed, e
 		return placed{}, err
 	}
 	defer e.Close()
-	return e.placed(s.Path), concealOutput(c, s.Path, e.write(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate))
+	return e.placed(), concealOutput(c, s.Path, e.write(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate))
 }
 
 func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ placed) error {

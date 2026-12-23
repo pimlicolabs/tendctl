@@ -824,6 +824,46 @@ func dropEmptied(c *resource.Ctx, path string) (bool, error) {
 	return createdByTend(path)
 }
 
+// removeText takes what a resource added to the text file its path led to
+// when it was made (made) out of that file, wherever the path leads now.
+// remove returns the content without it. A file tend created is deleted once
+// nothing is left in it, as dropEmptied says.
+func removeText(c *resource.Ctx, path string, made placed, validate string, remove func(old []byte) ([]byte, error)) error {
+	e, err := made.reach(c, path, "regular file", os.FileMode.IsRegular)
+	if err != nil || e == nil {
+		return err
+	}
+	defer e.Close()
+	f, err := e.open()
+	if err != nil || f == nil {
+		return err
+	}
+	defer f.Close()
+	name := path
+	if !slices.Contains(followLinks(path), e.path) {
+		name = e.path
+	}
+	drop, err := dropEmptied(c, name)
+	if err != nil {
+		return err
+	}
+	emptied := false
+	_, err = editOpened(e, f, name, nil, validate, func(old []byte) ([]byte, error) {
+		out, err := remove(old)
+		// Deleted rather than written: no content is left to validate.
+		if err == nil && drop && len(out) == 0 {
+			emptied = true
+			return old, nil
+		}
+		return out, err
+	})
+	if err != nil || !emptied {
+		// A resource that hides the file can name it either way.
+		return removalRejected(name, concealOutput(c, path, concealOutput(c, name, err)))
+	}
+	return e.remove()
+}
+
 // removalRejected is err, from editFile in a removal, with the way out
 // when validate rejected what the removal writes: a merge of tend's undo
 // with everyone else's edits since, which nobody has checked. Other errors
@@ -844,14 +884,32 @@ func removalRejected(path string, err error) error {
 // on EBUSY it writes in place. A write to an immutable or append-only file,
 // or directory, is refused; an edit that changes nothing is not.
 func editFile(path string, newMeta *idMeta, validate string, edit func(old []byte) ([]byte, error)) (created bool, err error) {
+	_, created, err = editFileAt(path, newMeta, validate, edit)
+	return created, err
+}
+
+// editFileAt is editFile, and returns the placed of the file it edited, which
+// path need not lead to any more: validate may run for long.
+func editFileAt(path string, newMeta *idMeta, validate string, edit func(old []byte) ([]byte, error)) (at placed, created bool, err error) {
 	// A link stays a link: its target is what gets replaced.
 	e, f, err := openTextAt(path)
 	if err != nil {
-		return false, err
+		return placed{}, false, err
 	}
 	if e != nil {
 		defer e.Close()
+		at = e.placed()
 	}
+	if f != nil {
+		defer f.Close()
+	}
+	created, err = editOpened(e, f, path, newMeta, validate, edit)
+	return at, created, err
+}
+
+// editOpened is editFile for the file at path, opened: e and f are
+// openTextAt's.
+func editOpened(e *entry, f *os.File, path string, newMeta *idMeta, validate string, edit func(old []byte) ([]byte, error)) (created bool, err error) {
 	var old []byte
 	var fi os.FileInfo
 	if f == nil {
@@ -859,7 +917,6 @@ func editFile(path string, newMeta *idMeta, validate string, edit func(old []byt
 			return false, fmt.Errorf("%s does not exist", path)
 		}
 	} else {
-		defer f.Close()
 		if fi, err = f.Stat(); err != nil {
 			return false, err
 		}

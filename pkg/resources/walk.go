@@ -600,8 +600,9 @@ func rootOf(d *os.File, path string) (*os.Root, error) {
 // the resource is removed, such as /srv/app/current to the next release, and
 // what is there is not what tend made.
 type placed struct {
-	// At is that path, with no link on the way; empty when it is the
-	// resource's own.
+	// At is that path, with no link on the way, nor at its end when the
+	// resource is in the file it names. Only a record from before this field
+	// has none: the resource's own path then stands for it.
 	At string `json:"at,omitempty"`
 }
 
@@ -613,7 +614,7 @@ func placeOf(path string) (placed, error) {
 		return placed{}, err
 	}
 	defer e.Close()
-	return e.placed(path), nil
+	return e.placed(), nil
 }
 
 // madeAt runs make, a command's work at path, and gives the placed of path.
@@ -635,9 +636,20 @@ func madeAt(path string, make func() error) (placed, error) {
 	return after, nil
 }
 
-func (e *entry) placed(path string) placed {
-	return placed{At: e.path}
+// placeOfFile is the placed of the file path names, a link at path itself
+// followed.
+func placeOfFile(path string) (placed, error) {
+	e, err := walkToFile(path)
+	if err != nil {
+		return placed{}, err
+	}
+	defer e.Close()
+	return e.placed(), nil
 }
+
+// placed records the entry's path, also when the config names it by that very
+// path: it can name it by one through a link by the time it is removed.
+func (e *entry) placed() placed { return placed{At: e.path} }
 
 // name is what the config calls what was made at path: path, or, once a link
 // on the way leads path elsewhere, where it was made.
