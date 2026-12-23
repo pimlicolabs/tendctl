@@ -38,6 +38,11 @@ func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 	if err != nil {
 		return nil, err
 	}
+	e, end, err := e.withProviders(st)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
 	var current string
 	c := e.newCtx(ctx, &current)
 	var out []Imported

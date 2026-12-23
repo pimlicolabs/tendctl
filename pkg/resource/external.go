@@ -1,0 +1,97 @@
+package resource
+
+import (
+	"encoding/json"
+	"fmt"
+	"reflect"
+
+	"github.com/pimlicolabs/tendctl/pkg/state"
+)
+
+// Operations is what a type does whose implementation runs in another
+// process, a provider. Decode gives the spec that the others take.
+type Operations interface {
+	Decode(raw json.RawMessage) (any, error)
+	// Stored returns a spec from the config as the state keeps it.
+	Stored(c *Ctx, raw json.RawMessage) (json.RawMessage, error)
+	ID(spec any) string
+	Setting(spec any) bool
+	Read(c *Ctx, spec any) (observed map[string]any, exists bool, err error)
+	Desired(c *Ctx, spec any) (map[string]any, error)
+	Create(c *Ctx, spec any) (data json.RawMessage, existed bool, err error)
+	// Update returns an error that wraps ErrDisappeared when the resource is
+	// not there.
+	Update(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error
+	Trigger(c *Ctx, spec any) error
+	// Delete and CheckRemovals take specs as the state has them.
+	Delete(c *Ctx, spec, data json.RawMessage) error
+	CheckRemovals(c *Ctx, specs []json.RawMessage) ([]RemovalCheck, error)
+}
+
+// External makes a Type of ops. spec and observed are struct types with the
+// tags that Define's have.
+func External(name, doc string, spec, observed reflect.Type, triggerable bool, ops Operations) *Type {
+	return &Type{
+		Name:         name,
+		Doc:          doc,
+		SpecType:     spec,
+		ObservedType: observed,
+		triggered:    triggerable,
+
+		decode:  ops.Decode,
+		stored:  ops.Stored,
+		id:      ops.ID,
+		setting: func(_ *Ctx, spec any) bool { return ops.Setting(spec) },
+		read:    ops.Read,
+		desired: ops.Desired,
+		create:  ops.Create,
+		update:  ops.Update,
+		trigger: ops.Trigger,
+		delete:  func(c *Ctx, rec *state.Record) error { return ops.Delete(c, rec.Spec, rec.Data) },
+		checkRemovals: func(c *Ctx, recs []*state.Record) ([]RemovalCheck, error) {
+			specs := make([]json.RawMessage, len(recs))
+			for i, rec := range recs {
+				specs[i] = rec.Spec
+			}
+			checks, err := ops.CheckRemovals(c, specs)
+			if err == nil && len(checks) != len(recs) {
+				err = fmt.Errorf("check the removals of %s: got %d checks for %d removals", name, len(checks), len(recs))
+			}
+			return checks, err
+		},
+	}
+}
+
+// CoreOnly names what the type implements that a provider's type cannot: the
+// interfaces through which a type tells the engine about paths and files, or
+// changes the order of an apply. Operations has none of them.
+func (t *Type) CoreOnly() []string {
+	var out []string
+	for _, h := range []struct {
+		name string
+		has  bool
+	}{
+		{"a claimed path", t.ClaimsPath},
+		{"Batcher", t.createBatch != nil},
+		{"Matcher", t.match != nil},
+		{"Previewer", t.preview != nil},
+		{"PathKeeper", t.managedPaths != nil},
+		{"FileOwner", t.ownedFiles != nil},
+		{"FileHider", t.hidesFile != nil},
+		{"FileEditor", t.editedFile != nil},
+		{"Placed", t.madeAt != nil},
+		{"SecretKeeper", t.secretPaths != nil},
+		{"Needer", t.needs != nil},
+		{"Concealer", t.conceal != nil},
+		{"IDConcealer", t.concealID != nil},
+		{"DeleteBeforeReplace", t.deleteBeforeReplace},
+		{"DeleteLast", t.deleteLast},
+		{"Refiller", t.refills},
+		{"Redirector", t.redirects},
+	} {
+		if h.has {
+			out = append(out, h.name)
+		}
+	}
+	return out
+}

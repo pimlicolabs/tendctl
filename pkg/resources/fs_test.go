@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -428,22 +429,22 @@ func TestInsertIndex(t *testing.T) {
 }
 
 func TestTextPreview(t *testing.T) {
-	if p := textPreview("/x", []byte("a\n"), []byte("a\n"), true); p != (resource.Preview{}) {
+	if p := textPreview("/x", []byte("a\n"), []byte("a\n"), true); !reflect.DeepEqual(p, resource.Preview{}) {
 		t.Errorf("equal: %+v", p)
 	}
-	if p := textPreview("/x", nil, []byte{}, false); p != (resource.Preview{}) {
+	if p := textPreview("/x", nil, []byte{}, false); !reflect.DeepEqual(p, resource.Preview{}) {
 		t.Errorf("nil and empty: %+v", p)
 	}
-	if p := textPreview("/x", []byte("a\n"), []byte("b\n"), true); p != (resource.Preview{Sensitive: true}) {
+	if p := textPreview("/x", []byte("a\n"), []byte("b\n"), true); !reflect.DeepEqual(p, resource.Preview{Sensitive: true}) {
 		t.Errorf("sensitive: %+v", p)
 	}
-	if p := textPreview("/x", []byte("a\n"), []byte("a\x00\n"), false); p != (resource.Preview{}) {
+	if p := textPreview("/x", []byte("a\n"), []byte("a\x00\n"), false); !reflect.DeepEqual(p, resource.Preview{}) {
 		t.Errorf("binary: %+v", p)
 	}
-	if p := textPreview("/x", []byte("a\n"), []byte{0xff, 0xfe}, false); p != (resource.Preview{}) {
+	if p := textPreview("/x", []byte("a\n"), []byte{0xff, 0xfe}, false); !reflect.DeepEqual(p, resource.Preview{}) {
 		t.Errorf("not UTF-8: %+v", p)
 	}
-	if p := textPreview("/x", []byte("a\n"), []byte(strings.Repeat("a", maxDiffSize+1)), false); p != (resource.Preview{}) {
+	if p := textPreview("/x", []byte("a\n"), []byte(strings.Repeat("a", maxDiffSize+1)), false); !reflect.DeepEqual(p, resource.Preview{}) {
 		t.Errorf("too large: %+v", p)
 	}
 	p := textPreview("/x", []byte("a\n"), []byte("b\n"), false)
@@ -460,13 +461,13 @@ func TestTextPreview(t *testing.T) {
 // A part of a file shows its own lines alone: the others may be another
 // resource's secret.
 func TestEditPreview(t *testing.T) {
-	if p := editPreview("/x", []byte("a\n"), []byte("a\n"), false); p != (resource.Preview{}) {
+	if p := editPreview("/x", []byte("a\n"), []byte("a\n"), false); !reflect.DeepEqual(p, resource.Preview{}) {
 		t.Errorf("equal: %+v", p)
 	}
-	if p := editPreview("/x", []byte("a\n"), []byte("b\n"), true); p != (resource.Preview{Sensitive: true}) {
+	if p := editPreview("/x", []byte("a\n"), []byte("b\n"), true); !reflect.DeepEqual(p, resource.Preview{Sensitive: true}) {
 		t.Errorf("sensitive: %+v", p)
 	}
-	if p := editPreview("/x", []byte("a\n"), []byte("a\x00\n"), false); p != (resource.Preview{}) {
+	if p := editPreview("/x", []byte("a\n"), []byte("a\x00\n"), false); !reflect.DeepEqual(p, resource.Preview{}) {
 		t.Errorf("binary: %+v", p)
 	}
 	for _, tc := range []struct{ old, new, want string }{

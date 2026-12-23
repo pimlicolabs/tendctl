@@ -13,6 +13,7 @@ Pick the resource by how much of the file is yours:
 | Every match of a pattern | [`file_replace`](/docs/reference/resources/file_replace/) |
 | A file from a URL | [`download`](/docs/reference/resources/download/) |
 | Everything in a tar or zip file | [`archive`](/docs/reference/resources/archive/) |
+| A path where nothing may be | [`file`, `directory` or `symlink` with `absent`](#keep-a-path-clear) |
 
 ## Edit part of a file
 
@@ -66,6 +67,46 @@ file, and the plan fails until both use one path. tend reads the links as they
 are before the apply. Changing a resource from one such path to the other
 changes nothing on the host, unless the same apply changes a link on the way: the
 new path is then another file, and the old one is deleted.
+
+## Keep a path clear
+
+tend deletes what it manages when its resource leaves the config. For what
+something else made, such as a package's default site, set `absent`:
+
+```hcl
+apt_package "nginx" {
+  name = "nginx"
+}
+
+symlink "nginx_default" {
+  path       = "/etc/nginx/sites-enabled/default"
+  absent     = true
+  depends_on = [apt_package.nginx]
+}
+```
+
+tend deletes what is at the path, whoever made it, and again if it comes back. A
+missing path, or a missing directory above it, is fine. Removing the resource
+changes nothing on the host.
+
+- **Name what brings it in `depends_on`.** When the package is installed or
+  upgraded, tend then deletes the link in the same apply, although the plan could
+  not see it yet. Without it, the next apply may have to.
+- **Use the type of what is there.** `file` deletes only a file, `directory` only
+  a directory and `symlink` only a link, never what it points to. Anything else at
+  the path is an error that names the type to use.
+- **A `directory` goes with everything in it.** The plan lists its entries under
+  "takes along", and tend deletes no directory before a plan has shown it: one
+  that a package makes during an apply stays until the next. The plan fails for `/`, for a directory that holds tend's own state
+  (`/var/lib/tend`), and when another resource manages something in the directory,
+  unless that is absent too, or leaves something there with `on_remove = "forget"`.
+  While a file system is mounted in it, the apply fails
+  and deletes nothing.
+- **Setting `absent` on a resource you have** deletes what it manages, also when
+  tend adopted it. `on_remove` has no say in that, and with `prevent_destroy` the
+  plan fails. Take `absent` away again, and tend makes the resource anew.
+
+It counts as a change for `triggers`, so a service can reload when the link goes.
 
 ## Keep a change made by hand
 

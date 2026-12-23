@@ -26,11 +26,16 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
 var agentBinary string
+
+// providers are the providers a test's config can declare, built from this
+// repository.
+var providers = target.Providers{}
 
 func TestMain(m *testing.M) {
 	if os.Getenv("TEND_E2E") != "1" {
@@ -45,6 +50,17 @@ func TestMain(m *testing.M) {
 	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
 	if out, err := build.CombinedOutput(); err != nil {
 		panic(string(out))
+	}
+	for _, name := range []string{"postgres"} {
+		release := filepath.Join(dir, name)
+		build := exec.Command("../scripts/build-provider", name, release)
+		build.Env = append(os.Environ(), "ARCHS="+runtime.GOARCH)
+		if out, err := build.CombinedOutput(); err != nil {
+			panic(string(out))
+		}
+		if providers[name], err = provider.OpenRelease(name, release); err != nil {
+			panic(err)
+		}
 	}
 	code := m.Run()
 	os.RemoveAll(dir)
@@ -158,6 +174,7 @@ func newHost(t *testing.T, image string) *host {
 		target: &target.Remote{
 			Transport: &target.Docker{Container: name},
 			Binary:    target.SelfBinary(map[string]string{"linux/" + runtime.GOARCH: agentBinary}),
+			Providers: providers,
 		},
 		root: func(command string) *exec.Cmd {
 			return exec.Command("docker", "exec", name, "sh", "-c", command)
@@ -231,6 +248,7 @@ func sshTarget() *target.Remote {
 		},
 		Binary:       target.SelfBinary(map[string]string{"linux/" + runtime.GOARCH: agentBinary}),
 		SudoPassword: os.Getenv("TEND_E2E_SUDO_PASSWORD"),
+		Providers:    providers,
 	}
 }
 
@@ -429,7 +447,7 @@ func (h *host) graph(src string, extra ...string) *graph.Graph {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	res, diags := config.Load(config.Options{Dirs: []string{dir}, Facts: &fs, Registry: resources.Registry()})
+	res, diags := config.Load(config.Options{Dirs: []string{dir}, Facts: &fs, Registry: resources.Registry(), Providers: providers.Types})
 	if diags.HasErrors() {
 		h.t.Fatal(diags.Error())
 	}

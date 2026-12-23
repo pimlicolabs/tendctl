@@ -622,7 +622,7 @@ func (s *SystemdServiceSpec) wroteUnit(c *resource.Ctx, d unitData) (bool, error
 // path as it is (on_remove = "forget") had it: such a path is in c.Declared
 // alone, not in c.Managed.
 func forgottenFile(c *resource.Ctx, path string) bool {
-	return slices.ContainsFunc([]string{"file", "download", "symlink"}, func(typ string) bool { return declared(c, typ, path) })
+	return !c.Absent[path] && slices.ContainsFunc([]string{"file", "download", "symlink"}, func(typ string) bool { return declared(c, typ, path) })
 }
 
 // replaceUnitFile changes the file of a stopped unit with edit, and gives the

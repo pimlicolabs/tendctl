@@ -27,11 +27,21 @@ type DirectorySpec struct {
 	// Attributes has no omitempty: null (not managed) and [] (none set)
 	// differ.
 	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags, as chattr sets them: any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The directory has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the directory, then sets them again, and to remove it. No path tend manages may be inside an immutable or append-only directory."`
+	Absent     bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure no directory is at path: one that is there is deleted with everything in it, whoever made it, and again if it comes back, but never before a plan has listed what is in it: one that comes during an apply is deleted by the next. The plan fails for / and for a directory that holds tend's own state, and when another resource manages something in the directory. An apply fails while a file system is mounted in it. A file or symbolic link at path is an error. Removing the resource then changes nothing."`
 }
 
 func (s *DirectorySpec) Normalize() error {
 	if err := checkPath(s.Path); err != nil {
 		return err
+	}
+	if s.Absent {
+		if s.Path == "/" {
+			return errors.New("tend does not delete /")
+		}
+		return absentExcludes(map[string]bool{
+			"mode": s.Mode != "", "owner": s.Owner != "", "group": s.Group != "", "attributes": s.Attributes != nil,
+			"purge_unmanaged": s.PurgeUnmanaged, "purge_exclude": s.PurgeExclude != nil,
+		})
 	}
 	if len(s.PurgeExclude) > 0 && !s.PurgeUnmanaged {
 		return fmt.Errorf("purge_exclude needs purge_unmanaged = true")
@@ -58,6 +68,7 @@ func (s *DirectorySpec) Normalize() error {
 
 func (s *DirectorySpec) meta() meta { return meta{Mode: s.Mode, Owner: s.Owner, Group: s.Group} }
 
+// dirObserved is empty when no directory is there, which absent wants.
 type dirObserved struct {
 	meta
 	// Unmanaged lists entries a purging directory will delete.
@@ -76,7 +87,19 @@ var Directory = resource.Define[DirectorySpec, dirObserved, placed]("directory",
 
 func (dirImpl) ID(s *DirectorySpec) string { return s.Path }
 
+func (dirImpl) Absent(s *DirectorySpec) bool { return s.Absent }
+
+func (dirImpl) DeletesTree() {}
+
 func (dirImpl) Read(c *resource.Ctx, s *DirectorySpec) (dirObserved, bool, error) {
+	if s.Absent {
+		e, fi, err := unwanted(s.Path, aDirectory)
+		if err != nil || e == nil {
+			return dirObserved{}, err == nil, err
+		}
+		defer e.Close()
+		return dirObserved{meta: statMeta(fi)}, true, nil
+	}
 	e, err := walkTo(s.Path)
 	if isGone(err) {
 		return dirObserved{}, false, nil
@@ -147,13 +170,16 @@ func excluded(name string, exclude []string) bool {
 }
 
 func (dirImpl) Desired(c *resource.Ctx, s *DirectorySpec) (dirObserved, error) {
+	if s.Absent {
+		return dirObserved{}, refuseTree(c, resource.RealEntry(s.Path))
+	}
 	// A locked directory refuses every write in it: the config contradicts
-	// itself when it manages a path inside one. A path whose record leaves
-	// the config is removed before the directory is locked.
+	// itself when it manages a path inside one, also to keep it absent. A path
+	// whose record leaves the config is removed before the directory is locked.
 	if what, _ := lockWords(attrBits(s.Attributes)); what != "" && c != nil {
 		var inside []string
 		for p := range c.Managed {
-			if p != s.Path && staying(c, p) && (s.Path == "/" || strings.HasPrefix(p, s.Path+"/")) {
+			if p != s.Path && !c.Leaving[p] && (s.Path == "/" || strings.HasPrefix(p, s.Path+"/")) {
 				inside = append(inside, p)
 			}
 		}
@@ -165,7 +191,65 @@ func (dirImpl) Desired(c *resource.Ctx, s *DirectorySpec) (dirObserved, error) {
 	return dirObserved{meta: s.meta(), Attributes: s.Attributes}, nil
 }
 
+// maxTaken is the most entries of a directory that a plan lists as deleted
+// with it.
+const maxTaken = 20
+
+// Preview lists what is in a directory that is to be absent.
+func (dirImpl) Preview(c *resource.Ctx, s *DirectorySpec) (resource.Preview, error) {
+	if !s.Absent {
+		return resource.Preview{}, nil
+	}
+	// Something else can be there that another resource's removal deletes
+	// first.
+	if fi, err := lstat(s.Path); err != nil || fi == nil || !fi.IsDir() {
+		return resource.Preview{}, err
+	}
+	e, err := walkTo(s.Path)
+	if err != nil {
+		return resource.Preview{}, err
+	}
+	defer e.Close()
+	d, err := e.openAsDir()
+	if err != nil {
+		return resource.Preview{}, err
+	}
+	defer d.Close()
+	entries, err := d.ReadDir(-1)
+	if err != nil {
+		return resource.Preview{}, err
+	}
+	var names []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() {
+			name += "/"
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if more := len(names) - maxTaken; more > 0 {
+		names = append(names[:maxTaken], fmt.Sprintf("and %d more", more))
+	}
+	return resource.Preview{Takes: names}, nil
+}
+
+// clear deletes the directory at the path of an absent one, with everything
+// in it.
+func (s *DirectorySpec) clear(c *resource.Ctx) (placed, error) {
+	was, _ := c.Applied.(*DirectorySpec)
+	return clearPath(c, s.Path, aDirectory, was != nil && was.Attributes != nil, func(e *entry) error {
+		if err := errors.Join(refuseTree(c, e.path), refuseManaged(c, e.path)); err != nil {
+			return err
+		}
+		return e.removeAll()
+	})
+}
+
 func (dirImpl) Create(c *resource.Ctx, s *DirectorySpec, existing *dirObserved) (placed, error) {
+	if s.Absent {
+		return s.clear(c)
+	}
 	var err error
 	if existing == nil {
 		err = mkdirParents(s.Path, s.meta())
@@ -316,6 +400,10 @@ func isEmpty(d *os.File) (bool, error) {
 
 // Update leaves what the lifecycle ignores as the directory has it.
 func (i dirImpl) Update(c *resource.Ctx, s *DirectorySpec, _ dirObserved, _ placed) error {
+	if s.Absent {
+		_, err := s.clear(c)
+		return err
+	}
 	live, exists, err := i.Read(c, s)
 	if err != nil {
 		return err
@@ -368,7 +456,11 @@ func convergeDir(c *resource.Ctx, s *DirectorySpec) (placed, error) {
 	})
 }
 
+// Delete has nothing to delete when absent.
 func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, d placed) error {
+	if s.Absent {
+		return nil
+	}
 	if s.Path == "/" {
 		return fmt.Errorf("tend does not delete /: forget it (on_remove = \"forget\")")
 	}
@@ -396,6 +488,25 @@ func removeTreeKeeping(c *resource.Ctx, e *entry, path string) error {
 	if !fi.IsDir() || !stayingUnder(c, path) {
 		return e.removeAll()
 	}
+	return clearKeeping(c, e, path)
+}
+
+// clearKeeping is removeTreeKeeping for everything in the directory e, but not
+// e itself.
+func clearKeeping(c *resource.Ctx, e *entry, path string) error {
+	return e.clear(func(e *entry, name string) error {
+		p := filepath.Join(path, name)
+		if staying(c, p) {
+			c.Logf("keeping %s: %s needs it", path, p)
+			return nil
+		}
+		return removeTreeKeeping(c, e, p)
+	})
+}
+
+// clear calls remove with every entry of the directory e and its name, in
+// order.
+func (e *entry) clear(remove func(e *entry, name string) error) error {
 	d, err := e.openAsDir()
 	if err != nil {
 		return err
@@ -407,12 +518,7 @@ func removeTreeKeeping(c *resource.Ctx, e *entry, path string) error {
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		p := filepath.Join(path, n)
-		if staying(c, p) {
-			c.Logf("keeping %s: %s needs it", path, p)
-			continue
-		}
-		if err := removeTreeKeeping(c, e.in(d, n), p); err != nil {
+		if err := remove(e.in(d, n), n); err != nil {
 			return err
 		}
 	}

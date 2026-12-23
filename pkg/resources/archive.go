@@ -381,8 +381,9 @@ func others(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.FileInf
 // underOthers reports whether the entry rel under dir is another resource's
 // because of what is above it: something there is in c.Managed, and is not a
 // directory there, is a symlink resource's, such as logs leading out of the
-// archive's directory, or is another archive's directory, such as an
-// application extracted into a server's webapps/ROOT. lstat describes a path
+// archive's directory, is another archive's directory, such as an
+// application extracted into a server's webapps/ROOT, or is kept off the host
+// (c.Absent), such as the archive's docs. lstat describes a path
 // relative to dir, nil when nothing is there.
 func underOthers(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.FileInfo, error)) bool {
 	for p := filepath.Dir(rel); p != "."; p = filepath.Dir(p) {
@@ -390,7 +391,7 @@ func underOthers(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.Fi
 		if !c.Managed[full] {
 			continue
 		}
-		if isLink(c, full) || declared(c, "archive", full) {
+		if c.Absent[full] || isLink(c, full) || declared(c, "archive", full) {
 			return true
 		}
 		if fi, err := lstat(p); err == nil && fi != nil && !fi.IsDir() {

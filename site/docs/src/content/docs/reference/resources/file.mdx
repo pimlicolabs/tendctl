@@ -26,6 +26,11 @@ file "caddyfile" {
   content  = templatefile("Caddyfile.tmpl", { domain = var.domain })
   validate = "caddy validate --adapter caddyfile --config %s"
 }
+
+file "old_sudoers" {
+  path   = "/etc/sudoers.d/90-old-admins"
+  absent = true
+}
 ```
 
 ## Attributes
@@ -37,7 +42,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `path`
 
-Absolute path of the file. Its parent directory must exist.
+Absolute path of the file. Its parent directory must exist, unless absent is set.
 
 </Attribute>
 
@@ -102,6 +107,14 @@ Shell command that must accept new content before it replaces the file; `%s` in 
 ### `attributes`
 
 Inode flags, as chattr sets them: any of `"immutable"`, `"append_only"`, `"nodump"` and `"noatime"`. The file has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and `append_only` to change the file, then sets them again, and to remove it.
+
+</Attribute>
+
+<Attribute type="bool">
+
+### `absent`
+
+Make sure no file is at path: one that is there is deleted, whoever made it, and again if it comes back. A directory or symbolic link there is an error. Removing the resource then changes nothing.
 
 </Attribute>
 
