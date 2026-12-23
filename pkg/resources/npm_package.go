@@ -228,7 +228,7 @@ func (pl npmPlace) removeHidden(d *os.Root) error {
 // package.
 func (pl npmPlace) installed() (p pkgJSON, ok bool, err error) {
 	dir := pl.dir
-	fi, err := lstat(dir)
+	fi, err := lstatPlain(dir)
 	switch {
 	case err != nil:
 		return pkgJSON{}, false, err
@@ -297,7 +297,7 @@ func (pl npmPlace) readManifest(dir string) (pkgJSON, error) {
 	if err != nil {
 		return pkgJSON{}, err
 	}
-	r, err := os.OpenRoot(pl.within)
+	r, err := openRoot(pl.within)
 	if err != nil {
 		return pkgJSON{}, err
 	}
@@ -329,7 +329,7 @@ func npmProblems(bin, dir, name string, p pkgJSON) []string {
 	var problems []string
 	for cmd, target := range packageBins(p) {
 		link := filepath.Join(bin, cmd)
-		fi, err := lstat(link)
+		fi, err := lstatPlain(link)
 		if err == nil && fi == nil {
 			problems = append(problems, link+" is missing")
 			continue
@@ -495,7 +495,7 @@ func npmRemove(c *resource.Ctx, pl npmPlace, npm, name string) error {
 	if err := pl.cleanUp(); err != nil {
 		return err
 	}
-	fi, err := lstat(pl.dir)
+	fi, err := lstatPlain(pl.dir)
 	if err != nil {
 		return err
 	}
@@ -557,7 +557,7 @@ func (npmImpl) Create(c *resource.Ctx, s *NpmPackageSpec, existing *npmObserved)
 	}
 	// An alias, or a directory without a package.json, reads as absent: npm
 	// replaces it, or leaves it when it fails.
-	before, err := lstat(pl.dir)
+	before, err := lstatPlain(pl.dir)
 	if err != nil {
 		return struct{}{}, err
 	}
@@ -626,7 +626,7 @@ func (npmImpl) Delete(c *resource.Ctx, s *NpmPackageSpec, _ struct{}) error {
 	if err := pl.cleanUp(); err != nil {
 		return err
 	}
-	fi, err := lstat(pl.dir)
+	fi, err := lstatPlain(pl.dir)
 	if err != nil {
 		return err
 	}

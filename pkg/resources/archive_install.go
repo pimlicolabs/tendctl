@@ -19,18 +19,25 @@ import (
 // extractNew extracts the archive into s.Path, which does not exist: into a
 // scratch directory beside it first, renamed into place once complete, so
 // a failure leaves nothing at s.Path. An entry whose path a symlink resource
-// has is left out.
-func extractNew(c *resource.Ctx, s *ArchiveSpec) error {
+// has is left out. It returns where it put it.
+func extractNew(c *resource.Ctx, s *ArchiveSpec) (placed, error) {
 	c.Logf("extract %s into %s", s.Source, s.Path)
-	scratch := filepath.Join(filepath.Dir(s.Path), "."+filepath.Base(s.Path)+scratchName)
-	if err := removeTree(scratch); err != nil {
-		return err
+	e, err := walkTo(s.Path)
+	if err != nil {
+		return placed{}, err
 	}
-	if err := os.Mkdir(scratch, 0o700); err != nil {
-		return err
+	defer e.Close()
+	scratch := e.beside("." + e.name + scratchName)
+	if err := scratch.removeAll(); err != nil {
+		return placed{}, err
 	}
-	err := func() error {
-		root, err := os.OpenRoot(scratch)
+	d, err := scratch.mkdir(0o700)
+	if err != nil {
+		return placed{}, err
+	}
+	defer d.Close()
+	err = func() error {
+		root, err := rootOf(d, scratch.path)
 		if err != nil {
 			return err
 		}
@@ -49,16 +56,19 @@ func extractNew(c *resource.Ctx, s *ArchiveSpec) error {
 		if err := writeManifest(c, s.Path, m); err != nil {
 			return err
 		}
-		if err := os.Rename(scratch, s.Path); err != nil {
+		if err := chownDir(d, m.Entries[0].UID, m.Entries[0].GID, fileMode(m.Entries[0].Mode)); err != nil {
+			return err
+		}
+		if err := e.rename(scratch.at()); err != nil {
 			removeManifest(c, s.Path)
 			return err
 		}
 		return nil
 	}()
 	if err != nil {
-		os.RemoveAll(scratch)
+		scratch.removeAll()
 	}
-	return err
+	return e.placed(s.Path), err
 }
 
 // installer puts a new extraction in place in a directory that exists. It
@@ -91,38 +101,49 @@ type installer struct {
 // nobody said that what it holds may go. What is not in the way is left
 // alone. The archive is extracted into a scratch directory first, so a bad
 // archive changes nothing, and a failure while entries move into place puts
-// back everything moved, so the directory is as it was.
-func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest) (err error) {
+// back everything moved, so the directory is as it was. It returns where that
+// is.
+func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest) (at placed, err error) {
 	c.Logf("extract %s into %s", s.Source, s.Path)
-	t, err := openTree(s.Path)
+	e, err := walkTo(s.Path)
 	if err != nil {
-		return err
+		return placed{}, err
+	}
+	defer e.Close()
+	at = e.placed(s.Path)
+	t, err := e.tree(s.Path)
+	if err != nil {
+		return at, err
 	}
 	defer t.Close()
 	// Left by an interrupted run.
 	for _, n := range []string{scratchName, asideName} {
 		if err := t.removeAll(n); err != nil {
-			return err
+			return at, err
 		}
 	}
 	defer t.removeAll(scratchName)
 	defer t.removeAll(asideName)
-	if err := t.mkdir(scratchName, 0o700); err != nil {
-		return err
-	}
-	scratch, err := t.openRoot(scratchName)
+	d, err := t.mkdir(scratchName)
 	if err != nil {
-		return err
+		return at, err
+	}
+	defer d.Close()
+	scratch, err := rootOf(d, filepath.Join(t.real, scratchName))
+	if err != nil {
+		return at, err
 	}
 	defer scratch.Close()
 	m, err := extract(s, scratch)
 	if err != nil {
-		return err
+		return at, err
 	}
 
-	if err := t.mkdir(asideName, 0o700); err != nil {
-		return err
+	aside, err := t.mkdir(asideName)
+	if err != nil {
+		return at, err
 	}
+	aside.Close()
 	in := &installer{c: c, t: t, scratch: scratch, placed: map[uint64]*extracted{}}
 	defer func() {
 		if err == nil {
@@ -136,9 +157,9 @@ func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest) (err error) 
 		}
 	}()
 	if err := in.apply(old, m); err != nil {
-		return err
+		return at, err
 	}
-	return writeManifest(c, s.Path, m)
+	return at, writeManifest(c, s.Path, m)
 }
 
 // apply deletes old entries the new manifest m lacks and puts m's entries
@@ -290,12 +311,14 @@ func (in *installer) place(e *extracted, taken bool) error {
 				return err
 			}
 		}
-		if err := in.t.mkdir(e.Path, 0o700); err != nil {
+		d, err := in.t.mkdir(e.Path)
+		if err != nil {
 			return err
 		}
+		defer d.Close()
 		in.undo = append(in.undo, func() error { return in.t.remove(e.Path) })
 		in.dirs = append(in.dirs, *e)
-		return in.t.lchown(e.Path, e.UID, e.GID)
+		return in.t.fail(d.Chown(e.UID, e.GID), e.Path)
 	}
 	d, name, err := in.t.parent(e.Path)
 	if err != nil {
@@ -327,7 +350,7 @@ func (in *installer) make(e *extracted, tmp string) error {
 		if err := os.Symlink(e.Target, tmp); err != nil {
 			return in.t.fail(err, e.Path)
 		}
-		return in.t.fail(os.Lchown(tmp, e.UID, e.GID), e.Path)
+		return in.t.fail(chownLink(tmp, e.UID, e.GID), e.Path)
 	}
 	src, err := in.scratch.Open(e.Path)
 	if err != nil {
@@ -420,10 +443,12 @@ func (in *installer) removeDir(rel string, fi fs.FileInfo) error {
 	st := statOf(fi)
 	uid, gid, mode := int(st.Uid), int(st.Gid), fi.Mode()&permBits
 	in.undo = append(in.undo, func() error {
-		if err := in.t.mkdir(rel, 0o700); err != nil {
+		d, err := in.t.mkdir(rel)
+		if err != nil {
 			return err
 		}
-		return in.t.setDirMeta(rel, uid, gid, mode)
+		defer d.Close()
+		return in.t.fail(chownDir(d, uid, gid, mode), rel)
 	})
 	return nil
 }
@@ -435,19 +460,17 @@ func fdPath(d *os.File, name string) string { return fdDir(d) + "/" + name }
 // statOf is the stat structure behind fi.
 func statOf(fi fs.FileInfo) *syscall.Stat_t { return fi.Sys().(*syscall.Stat_t) }
 
-// removeExtracted deletes the entries tend extracted into dir, which it did
-// not make, keeping what others manage, directories that were there before,
-// and those that hold what someone else put there. Entries under something
-// that is no longer a directory are not reached, so not deleted.
-func removeExtracted(c *resource.Ctx, dir string) error {
-	if fi, err := lstat(dir); err != nil || fi == nil || !fi.IsDir() {
-		return err
-	}
-	m, err := readManifest(c, dir)
+// removeExtracted deletes the entries tend extracted into dir, at the entry
+// at, which it did not make, keeping what others manage, directories that
+// were there before, and those that hold what someone else put there.
+// Entries under something that is no longer a directory are not reached, so
+// not deleted. path is the resource's, whose manifest it is.
+func removeExtracted(c *resource.Ctx, at *entry, dir, path string) error {
+	m, err := readManifest(c, path)
 	if err != nil || m == nil {
 		return err
 	}
-	t, err := openTree(dir)
+	t, err := at.tree(dir)
 	if err != nil {
 		return err
 	}
@@ -464,21 +487,18 @@ func removeExtracted(c *resource.Ctx, dir string) error {
 	return nil
 }
 
-// removeMade deletes dir, which tend made, with everything in it,
+// removeMade deletes dir, at the entry at, which tend made, with everything in it,
 // except what resources that stay in the config manage under it and the
 // directories on the way there: the path the archive moves to, when it is
 // inside the old one, or another archive extracted into one of its
 // directories. What records leaving the config manage there goes with it,
 // whichever of them is removed first. A directory kept on the way to a
 // path that is gone by then is removed too.
-func removeMade(c *resource.Ctx, dir string) error {
+func removeMade(c *resource.Ctx, at *entry, dir string) error {
 	if !stayingUnder(c, dir) {
-		return removeTree(dir)
+		return at.removeAll()
 	}
-	if fi, err := lstat(dir); err != nil || fi == nil {
-		return err
-	}
-	t, err := openTree(dir)
+	t, err := at.tree(dir)
 	if err != nil {
 		return err
 	}
@@ -486,8 +506,8 @@ func removeMade(c *resource.Ctx, dir string) error {
 	if err := removeExcept(c, t, "."); err != nil {
 		return err
 	}
-	if err := os.Remove(dir); !notEmpty(err) {
-		return err
+	if err := os.Remove(at.at()); !notEmpty(err) {
+		return named(err, dir)
 	}
 	return nil
 }

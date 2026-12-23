@@ -17,7 +17,7 @@ import (
 
 // FileLineSpec is one line in a text file.
 type FileLineSpec struct {
-	Path         string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed. The file must exist when the line is applied, unless create is set."`
+	Path         string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the line is applied, unless create is set."`
 	Line         string `hcl:"line,optional" json:"line,omitempty" doc:"The whole line, without a line break. Required unless absent is set."`
 	Regexp       string `hcl:"regexp,optional" json:"regexp,omitempty" doc:"Regular expression (Go RE2 syntax) that finds the line, matched against each line without its line break; it must match line. Omit it to find the line by exact match."`
 	InsertAfter  string `hcl:"insert_after,optional" json:"insert_after,omitempty" doc:"Where an added line goes: after the last line that matches this regular expression, or at the end of the file if none does. Not used once the line exists."`
@@ -28,7 +28,7 @@ type FileLineSpec struct {
 	Absent    bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Delete every line that matches regexp, instead of keeping line. Removing the resource leaves the file as it is."`
 	Create    bool   `hcl:"create,optional" json:"create,omitempty" doc:"Create the file when it is missing, with mode 0644 and its directory's owner and group; the directory must exist. Removing the resource deletes a file tend created, by this or another resource, when nothing is left in it and no other resource in the config manages it."`
 	Sensitive bool   `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the lines in plans: plans show only each line's SHA-256, and a change to the file, by this or another resource, shows as sensitive, without a diff; other lines that another file_line finds in the file show as their SHA-256 too. Set it on lines that hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
-	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\"."`
+	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\". Where not only root can write the directory, %s is a copy that has no files beside it: the guide on files, Files in users' homes, has the rules."`
 
 	// re, after and before are Regexp, InsertAfter and InsertBefore,
 	// compiled by Normalize.

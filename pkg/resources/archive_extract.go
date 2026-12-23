@@ -367,32 +367,32 @@ type extraction struct {
 }
 
 // extract checks the archive at s.Source against s.SHA256 and extracts it
-// into dst, an empty directory, giving every entry s's owner and group and
-// dst itself mode 0755. It returns the manifest of what it extracted.
+// into dst, an empty directory, giving every entry s's owner and group. It
+// returns the manifest of what it extracted, whose first entry is dst itself
+// as it is to be, with mode 0755: until everything is in place it stays
+// root's, or its owner could move something else into it.
 func extract(s *ArchiveSpec, dst *os.Root) (*archiveManifest, error) {
 	uid, gid, err := lookupIDs(s.Owner, s.Group)
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(s.Source)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("%s does not exist: refer to the resource that makes it, as in source = download.<name>.path", s.Source)
-	}
+	f, err := openText(s.Source)
 	if err != nil {
 		return nil, err
 	}
+	if f == nil {
+		return nil, fmt.Errorf("%s does not exist: refer to the resource that makes it, as in source = download.<name>.path", s.Source)
+	}
 	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	src, sum, err := copyHashed(dst, f)
+	if err != nil {
 		return nil, err
 	}
-	if sum := hex.EncodeToString(h.Sum(nil)); sum != s.SHA256 {
+	defer src.Close()
+	if sum != s.SHA256 {
 		return nil, fmt.Errorf("%s has SHA-256 %s, not the expected %s", s.Source, sum, s.SHA256)
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-	ar, err := openArchive(f, s.Source)
+	ar, err := openArchive(src, s.Source)
 	if err != nil {
 		return nil, err
 	}
@@ -432,15 +432,10 @@ func extract(s *ArchiveSpec, dst *os.Root) (*archiveManifest, error) {
 			}
 		}
 	}
-	if err := dst.Chown(".", uid, gid); err != nil {
-		return nil, err
-	}
-	if err := dst.Chmod(".", 0o755); err != nil {
-		return nil, err
-	}
 
-	m := &archiveManifest{SHA256: s.SHA256, StripComponents: s.StripComponents, Owner: s.Owner, Group: s.Group}
-	for _, p := range append([]string{"."}, paths...) {
+	m := &archiveManifest{SHA256: s.SHA256, StripComponents: s.StripComponents, Owner: s.Owner, Group: s.Group,
+		Entries: []extracted{{Path: ".", Type: "dir", UID: uid, GID: gid, Mode: "0755"}}}
+	for _, p := range paths {
 		e, err := x.lstat(p)
 		if err != nil {
 			return nil, err
@@ -448,6 +443,29 @@ func extract(s *ArchiveSpec, dst *os.Root) (*archiveManifest, error) {
 		m.Entries = append(m.Entries, e)
 	}
 	return m, nil
+}
+
+// copyHashed copies f into a file without a name on dst's filesystem, and
+// returns that, rewound, with the SHA-256 of what is in it: whoever may write
+// f could change it once it is hashed.
+func copyHashed(dst *os.Root, f io.Reader) (*os.File, string, error) {
+	const name = "source"
+	src, err := dst.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, "", err
+	}
+	h := sha256.New()
+	if err = dst.Remove(name); err == nil {
+		_, err = io.Copy(io.MultiWriter(src, h), f)
+	}
+	if err == nil {
+		_, err = src.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		src.Close()
+		return nil, "", err
+	}
+	return src, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // lstat describes the entry at rel as the manifest keeps it.

@@ -3,6 +3,7 @@ package resources
 import (
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -151,37 +152,45 @@ func lockWords(flags uint32) (what, letters string) {
 	return "", ""
 }
 
-// withAttributes runs change on path, then sets exactly the flags of attrs.
-// The lock is lifted around change, and set again if change or the flags
-// fail. attrs nil: change runs alone, and refuses a locked path itself.
-func withAttributes(path string, attrs []string, change func() error) error {
+// withAttributes runs change on f, a regular file or directory, then sets
+// exactly the flags of attrs. The lock is lifted around change, and set
+// again if change or the flags fail. attrs nil: change runs alone, and
+// refuses a locked f itself.
+func withAttributes(f *os.File, attrs []string, change func() error) error {
 	if attrs == nil {
 		return change()
 	}
-	l, err := liftLock(path)
+	l, err := liftLock(f)
 	if err != nil {
 		return err
 	}
 	if err := change(); err != nil {
 		return errors.Join(err, l.restore())
 	}
-	if err := setAttributes(path, attrs); err != nil {
+	if err := setAttributes(f, attrs); err != nil {
 		return errors.Join(err, l.restore())
 	}
-	l.release()
 	return nil
 }
 
-// removeUnlocked removes path with remove (removeFile or removeTree). When
-// managed, its lock is lifted first, and set again if the removal fails, or
-// on a hard link that is left; otherwise a locked path is refused.
-func removeUnlocked(path string, managed bool, remove func(string) error) error {
-	var l lifted
-	if managed {
-		var err error
-		if l, err = liftLock(path); err != nil {
-			return err
-		}
+// removeUnlocked removes the entry with remove. When managed, its lock is
+// lifted first, and set again if the removal fails, or on a hard link that
+// is left; otherwise remove refuses a locked one.
+func (e *entry) removeUnlocked(managed bool, remove func() error) error {
+	if !managed {
+		return remove()
 	}
-	return errors.Join(remove(path), l.restore())
+	f, err := e.openInode()
+	if err != nil {
+		return err
+	}
+	if f == nil {
+		return remove()
+	}
+	defer f.Close()
+	l, err := liftLock(f)
+	if err != nil {
+		return err
+	}
+	return errors.Join(remove(), l.restore())
 }

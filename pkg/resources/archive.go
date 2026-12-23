@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -64,6 +66,7 @@ type archiveObserved struct {
 }
 
 type archiveData struct {
+	placed
 	// Made says that tend made the directory, so removal deletes it with
 	// everything in it, and not only the extracted entries.
 	Made bool `json:"made,omitempty"`
@@ -142,10 +145,14 @@ func (archiveImpl) Create(c *resource.Ctx, s *ArchiveSpec, existing *archiveObse
 	if err := checkParent(s.Path); err != nil {
 		return archiveData{}, err
 	}
-	if existing == nil {
-		return archiveData{Made: true}, extractNew(c, s)
+	d := archiveData{Made: existing == nil}
+	var err error
+	if d.Made {
+		d.placed, err = extractNew(c, s)
+	} else {
+		d.placed, err = install(c, s, nil)
 	}
-	return archiveData{}, install(c, s, nil)
+	return d, err
 }
 
 func (archiveImpl) Update(c *resource.Ctx, s *ArchiveSpec, _ archiveObserved, _ archiveData) error {
@@ -153,20 +160,24 @@ func (archiveImpl) Update(c *resource.Ctx, s *ArchiveSpec, _ archiveObserved, _ 
 	if err != nil {
 		return err
 	}
-	return install(c, s, m)
+	_, err = install(c, s, m)
+	return err
 }
 
 func (archiveImpl) Delete(c *resource.Ctx, s *ArchiveSpec, d archiveData) error {
-	there, err := isStill(c, s.Path, "directory", fs.FileMode.IsDir)
+	e, err := d.reach(c, s.Path, "directory", fs.FileMode.IsDir)
 	if err != nil {
 		return err
 	}
-	if there {
-		remove := removeExtracted
-		if d.Made && !staying(c, s.Path) {
-			remove = removeMade
+	if e != nil {
+		defer e.Close()
+		name := d.name(s.Path)
+		if d.Made && !staying(c, name) {
+			err = removeMade(c, e, name)
+		} else {
+			err = removeExtracted(c, e, name, s.Path)
 		}
-		if err := remove(c, s.Path); err != nil {
+		if err != nil {
 			return err
 		}
 	}
@@ -240,7 +251,7 @@ func changes(c *resource.Ctx, dir string, entries []extracted) ([]string, error)
 		}
 		var kinds []string
 		err := t.at(e.Path, func(p string) error {
-			fi, err := lstat(p)
+			fi, err := lstatPlain(p)
 			if err != nil || fi == nil {
 				return err
 			}
@@ -265,11 +276,12 @@ func changes(c *resource.Ctx, dir string, entries []extracted) ([]string, error)
 }
 
 // differences names what differs between an extracted entry and fi, what is
-// at its path now: "type", or any of "mode", "owner", "group", "content"
-// and "target", and is empty, not nil, when nothing does. A file of another
-// size has other content. With quick, a file whose size and mtime are e's
-// has e's content, and only a moved mtime makes it hashed, so a touch alone
-// is no change: that holds for a file tend wrote with those values.
+// at path, through a descriptor, now: "type", or any of "mode", "owner",
+// "group", "content" and "target", and is empty, not nil, when nothing does.
+// A file of another size has other content. With quick, a file whose size
+// and mtime are e's has e's content, and only a moved mtime makes it hashed,
+// so a touch alone is no change: that holds for a file tend wrote with those
+// values.
 func differences(e extracted, path string, fi fs.FileInfo, quick bool) ([]string, error) {
 	if entryType(fi) != e.Type {
 		return []string{"type"}, nil
@@ -289,7 +301,12 @@ func differences(e extracted, path string, fi fs.FileInfo, quick bool) ([]string
 	case "file":
 		differs := fi.Size() != e.Size
 		if !differs && (!quick || fi.ModTime().UnixNano() != e.MTime) {
-			sum, err := sha256File(path)
+			f, err := openAt(unix.AT_FDCWD, path, 0, path)
+			if err != nil {
+				return nil, err
+			}
+			defer f.Close()
+			sum, err := sha256Of(f)
 			if err != nil {
 				return nil, err
 			}

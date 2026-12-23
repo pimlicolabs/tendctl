@@ -49,6 +49,32 @@ func TestFileSpecContent(t *testing.T) {
 	}
 }
 
+// What validate prints about a sensitive file, on a create as on an update, is
+// not in the error: it can quote the file.
+func TestFileValidateHidesASensitiveFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	m := myMeta(t, "0600")
+	s := &FileSpec{Path: path, Content: "s3cret\n", Mode: m.Mode, Owner: m.Owner, Group: m.Group, Sensitive: true, Validate: "cat %s; false"}
+	c := &resource.Ctx{Secret: map[string]bool{}}
+	for _, p := range (fileImpl{}).SecretPaths(c, s) {
+		c.Secret[p] = true
+	}
+	rejected := func(when string, err error) {
+		t.Helper()
+		if err == nil || !strings.HasPrefix(err.Error(), "validate "+path) || strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "not shown") {
+			t.Errorf("%s: %v", when, err)
+		}
+	}
+	_, err := fileImpl{}.Create(c, s, nil)
+	rejected("create", err)
+	write(t, path, "old\n", 0o600)
+	rejected("update", fileImpl{}.Update(c, s, fileObserved{meta: m, SHA256: sha256Hex([]byte("old\n"))}, placed{}))
+	// Shown when nothing hides the file.
+	if _, err := (fileImpl{}).Create(&resource.Ctx{}, s, nil); err == nil || !strings.Contains(err.Error(), "s3cret") {
+		t.Errorf("not hidden: %v", err)
+	}
+}
+
 func TestFilePreview(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "f")

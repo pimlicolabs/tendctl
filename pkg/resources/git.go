@@ -3,13 +3,13 @@ package resources
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -155,7 +155,7 @@ type GitRepoSpec struct {
 	URL    string `hcl:"url" json:"url" doc:"Repository URL."`
 	Path   string `hcl:"path" json:"path" doc:"Absolute path of the checkout. Its parent directory must exist."`
 	Branch string `hcl:"branch,optional" json:"branch" doc:"Branch to track: every apply moves the checkout to the branch's latest commit. Default \"main\"."`
-	User   string `hcl:"user,optional" json:"user" doc:"Clone and update as this user, who owns the checkout and whose git credentials are used. Default \"root\"."`
+	User   string `hcl:"user,optional" json:"user" doc:"Clone and update as this user, who owns the checkout and whose git credentials are used. Root needs a directory that no other user can change. Default \"root\"."`
 }
 
 func (s *GitRepoSpec) Normalize() error {
@@ -182,7 +182,7 @@ type gitRepoObserved struct {
 type gitRepoImpl struct{}
 
 // GitRepo manages a git checkout.
-var GitRepo = resource.Define[GitRepoSpec, gitRepoObserved, struct{}]("git_repo",
+var GitRepo = resource.Define[GitRepoSpec, gitRepoObserved, placed]("git_repo",
 	"A git checkout that tracks a branch: plan compares it with the branch's latest commit, and apply fetches and checks it out, refusing to overwrite local changes. For a repository to push to, use git_bare_repo. Removing it deletes the checkout, local changes included, but keeps what other resources manage in it.",
 	true, gitRepoImpl{})
 
@@ -254,19 +254,36 @@ func errOrMissing(err error, branch string) string {
 	return "no branch " + branch
 }
 
-func (gitRepoImpl) Create(c *resource.Ctx, s *GitRepoSpec, existing *gitRepoObserved) (struct{}, error) {
+func (gitRepoImpl) Create(c *resource.Ctx, s *GitRepoSpec, existing *gitRepoObserved) (placed, error) {
 	if err := needGit(); err != nil {
-		return struct{}{}, err
+		return placed{}, err
 	}
-	if existing != nil {
-		return struct{}{}, updateRepo(c, s, *existing)
-	}
-	c.Logf("git clone %s", s.URL)
-	_, err := gitAs(c, s.User, "clone", "--branch", s.Branch, s.URL, s.Path)
-	return struct{}{}, err
+	return madeAt(s.Path, func() error {
+		if existing != nil {
+			return updateRepo(c, s, *existing)
+		}
+		if err := checkParent(s.Path); err != nil {
+			return err
+		}
+		if err := s.refuseRootWork(c); err != nil {
+			return err
+		}
+		c.Logf("git clone %s", s.URL)
+		_, err := gitAs(c, s.User, "clone", "--branch", s.Branch, s.URL, s.Path)
+		return err
+	})
 }
 
-func (gitRepoImpl) Update(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved, _ struct{}) error {
+// refuseRootWork is refuseRootWork for git, which runs as the spec's user.
+func (s *GitRepoSpec) refuseRootWork(c *resource.Ctx) error {
+	a, ok, err := lookupAccount(c, s.User)
+	if err != nil || !ok {
+		return err // no such user: git says so
+	}
+	return refuseRootWork(s.Path, a.UID)
+}
+
+func (gitRepoImpl) Update(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved, _ placed) error {
 	if err := needGit(); err != nil {
 		return err
 	}
@@ -277,6 +294,9 @@ func (gitRepoImpl) Update(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved, 
 // commit. git refuses to overwrite local changes, so the apply fails
 // instead of losing work.
 func updateRepo(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved) error {
+	if err := s.refuseRootWork(c); err != nil {
+		return err
+	}
 	if cur.URL != s.URL {
 		if _, err := gitAs(c, s.User, "-C", s.Path, "remote", "set-url", "origin", s.URL); err != nil {
 			return err
@@ -290,23 +310,28 @@ func updateRepo(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved) error {
 	return err
 }
 
-func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, _ struct{}) error {
-	return removeRepo(c, s.Path)
+func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, d placed) error {
+	return removeRepo(c, s.Path, d)
 }
 
-// removeRepo removes the repository or checkout at path, as removeOwnDir
-// does.
-func removeRepo(c *resource.Ctx, path string) error {
+// removeRepo removes the repository or checkout made at path, as
+// removeOwnDir does.
+func removeRepo(c *resource.Ctx, path string, d placed) error {
 	if path == "/" {
 		return errors.New(`tend does not delete /: forget it (on_remove = "forget")`)
 	}
-	return removeOwnDir(c, path)
+	e, err := d.reach(c, path, "directory", fs.FileMode.IsDir)
+	if err != nil || e == nil {
+		return err
+	}
+	defer e.Close()
+	return removeOwnDir(c, e, d.name(path))
 }
 
 // GitBareRepoSpec is an empty bare repository that people push to.
 type GitBareRepoSpec struct {
 	Path          string `hcl:"path" json:"path" doc:"Absolute path of the repository, such as \"/srv/git/app.git\". Its parent directory must exist."`
-	User          string `hcl:"user,optional" json:"user" doc:"Owns the repository and everything in it: people push to it as this user. An entry in its previous owner's primary group gets this user's; any other group, such as a shared repository's, stays. An entry this user may not read, in a directory others may write, could have been moved in to get it: it stays as it is, and the apply fails naming it. Default \"root\"."`
+	User          string `hcl:"user,optional" json:"user" doc:"Owns the repository and everything in it: people push to it as this user. An entry in its previous owner's primary group gets this user's; any other group, such as a shared repository's, stays. An entry this user may not read, in a directory others may write, could have been moved in to get it: it stays as it is, and the apply fails naming it. Root needs a directory that no other user can change. Default \"root\"."`
 	DefaultBranch string `hcl:"default_branch,optional" json:"default_branch" doc:"The branch HEAD names: the one a clone checks out. Default \"main\"."`
 }
 
@@ -370,7 +395,7 @@ type gitBareRepoObserved struct {
 type gitBareRepoImpl struct{}
 
 // GitBareRepo manages a bare git repository to push to.
-var GitBareRepo = resource.Define[GitBareRepoSpec, gitBareRepoObserved, struct{}]("git_bare_repo",
+var GitBareRepo = resource.Define[GitBareRepoSpec, gitBareRepoObserved, placed]("git_bare_repo",
 	"A bare git repository to push to, such as /srv/git/app.git: created empty with git init --bare and owned by one user, as whom people push to it, over SSH (user@host:/srv/git/app.git) or by path. tend manages its default branch and that the user owns everything in it, not what is pushed; its hooks are file resources in its hooks directory. Removing it deletes the repository with everything pushed to it, but keeps what other resources manage in it: use lifecycle { prevent_destroy = true } or on_remove = \"forget\" to keep it all.",
 	true, gitBareRepoImpl{})
 
@@ -395,27 +420,33 @@ func gitDir(c *resource.Ctx, path string, args ...string) (string, error) {
 // as root. Its owner runs nothing it could not run itself; git's
 // safe.directory trusts that same account.
 func gitWrite(c *resource.Ctx, path string, args ...string) error {
-	owner, err := repoOwner(path)
+	owner, uid, err := repoOwner(path)
 	if err != nil {
+		return err
+	}
+	if err := refuseRootWork(path, uid); err != nil {
 		return err
 	}
 	_, err = gitAs(c, owner, append([]string{"--git-dir=" + path}, args...)...)
 	return err
 }
 
-// repoOwner is the name of the account that owns the repository's
+// repoOwner is the name and uid of the account that owns the repository's
 // directory at path, not following a link.
-func repoOwner(path string) (string, error) {
-	fi, err := os.Lstat(path)
-	if err != nil {
-		return "", err
+func repoOwner(path string) (string, int, error) {
+	fi, err := lstat(path)
+	if err == nil && fi == nil {
+		err = &fs.PathError{Op: "lstat", Path: path, Err: fs.ErrNotExist}
 	}
-	uid := fi.Sys().(*syscall.Stat_t).Uid
+	if err != nil {
+		return "", 0, err
+	}
+	uid := statOf(fi).Uid
 	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
 	if err != nil {
-		return "", fmt.Errorf("%s belongs to uid %d, which has no account: tend runs git in a repository as the account that owns it; change its owner by hand", path, uid)
+		return "", 0, fmt.Errorf("%s belongs to uid %d, which has no account: tend runs git in a repository as the account that owns it; change its owner by hand", path, uid)
 	}
-	return u.Username, nil
+	return u.Username, int(uid), nil
 }
 
 // gitExit is the exit status of a git command that ran and failed, or -1.
@@ -488,60 +519,73 @@ func needAccount(c *resource.Ctx, user string) (account, error) {
 	return a, err
 }
 
-func (gitBareRepoImpl) Create(c *resource.Ctx, s *GitBareRepoSpec, existing *gitBareRepoObserved) (struct{}, error) {
-	var none struct{}
-	if existing != nil {
-		return none, convergeBareRepo(c, s, *existing)
-	}
+func (gitBareRepoImpl) Create(c *resource.Ctx, s *GitBareRepoSpec, existing *gitBareRepoObserved) (placed, error) {
+	return madeAt(s.Path, func() error {
+		if existing != nil {
+			return convergeBareRepo(c, s, *existing)
+		}
+		return initBareRepo(c, s)
+	})
+}
+
+// initBareRepo makes the repository, where Read found nothing.
+func initBareRepo(c *resource.Ctx, s *GitBareRepoSpec) error {
 	if err := checkParent(s.Path); err != nil {
-		return none, err
+		return err
 	}
 	a, err := needAccount(c, s.User)
 	if err != nil {
-		return none, err
+		return err
 	}
 	if err := needGit(); err != nil {
-		return none, err
+		return err
 	}
 	// tend makes the directory and gives it to the user, and git init runs
 	// as the user in it (gitWrite): what it finds at the path, should
 	// someone who may write the parent put a repository there since Read,
 	// runs nothing as root. --initial-branch overrides init.defaultBranch.
 	c.Logf("git init --bare %s", s.Path)
-	if err := os.Mkdir(s.Path, 0o777); err != nil {
-		return none, err
+	e, err := walkTo(s.Path)
+	if err != nil {
+		return err
 	}
-	err = giveNewDir(s.Path, a)
+	defer e.Close()
+	d, err := e.mkdir(0o777)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	err = giveNewDir(d, a)
 	if err == nil {
 		err = gitWrite(c, s.Path, "init", "--quiet", "--bare", "--initial-branch="+s.DefaultBranch)
 	}
 	if err != nil {
 		// Everything at the path is what Create made: the next plan must
 		// not adopt half a repository.
-		return none, errors.Join(err, removeTree(s.Path))
+		return errors.Join(err, e.removeAll())
 	}
-	return none, nil
+	return nil
 }
 
-// giveNewDir gives a the directory tend just made at path, not following a
-// link: its group too, unless it took its parent's group (setgid), as
-// ownTree gives groups.
-func giveNewDir(path string, a account) error {
-	fi, err := os.Lstat(path)
+// giveNewDir gives a the directory d tend just made: its group too, unless
+// it took its parent's group (setgid), as ownTree gives groups.
+func giveNewDir(d *os.File, a account) error {
+	fi, err := d.Stat()
 	if err != nil {
 		return err
 	}
-	gid := ownGID(fi.Sys().(*syscall.Stat_t).Gid, primaryGID(uint32(os.Getuid())), a.GID)
-	return os.Lchown(path, a.UID, gid)
+	gid := ownGID(statOf(fi).Gid, primaryGID(uint32(os.Getuid())), a.GID)
+	return d.Chown(a.UID, gid)
 }
 
-func (gitBareRepoImpl) Update(c *resource.Ctx, s *GitBareRepoSpec, cur gitBareRepoObserved, _ struct{}) error {
+func (gitBareRepoImpl) Update(c *resource.Ctx, s *GitBareRepoSpec, cur gitBareRepoObserved, _ placed) error {
 	return convergeBareRepo(c, s, cur)
 }
 
 // convergeBareRepo points HEAD at the default branch, as the account that
 // owns the repository now (gitWrite), then gives the user what tend
-// manages of the owners. When cur's owners are other than the user alone,
+// manages of the owners: first, when the owner is root, who does not work
+// where the repository is. When cur's owners are other than the user alone,
 // that is every entry someone else owns, such as objects root pushed or
 // packed. Otherwise, as when ignore_changes keeps them, an entry another
 // account owns stays theirs, and only what the HEAD change wrote goes to
@@ -568,6 +612,15 @@ func convergeBareRepo(c *resource.Ctx, s *GitBareRepoSpec, cur gitBareRepoObserv
 		}
 	}
 	if cur.DefaultBranch != s.DefaultBranch {
+		_, uid, err := repoOwner(s.Path)
+		if err != nil {
+			return err
+		}
+		if a.UID != 0 && refuseRootWork(s.Path, uid) != nil {
+			if err := ownTreeExcept(c, s.Path, a.UID, a.GID, keep); err != nil {
+				return err
+			}
+		}
 		if err := gitWrite(c, s.Path, "symbolic-ref", "HEAD", "refs/heads/"+s.DefaultBranch); err != nil {
 			return err
 		}
@@ -575,6 +628,6 @@ func convergeBareRepo(c *resource.Ctx, s *GitBareRepoSpec, cur gitBareRepoObserv
 	return ownTreeExcept(c, s.Path, a.UID, a.GID, keep)
 }
 
-func (gitBareRepoImpl) Delete(c *resource.Ctx, s *GitBareRepoSpec, _ struct{}) error {
-	return removeRepo(c, s.Path)
+func (gitBareRepoImpl) Delete(c *resource.Ctx, s *GitBareRepoSpec, d placed) error {
+	return removeRepo(c, s.Path, d)
 }

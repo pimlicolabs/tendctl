@@ -586,7 +586,7 @@ python_venv "app" {
 python_venv "root" {
   path = "/home/tester/root-venv"
 }`))
-		if err == nil || !strings.Contains(err.Error(), `parent directory /home/tester is tester's, who could swap /home/tester/root-venv for a link while root builds it: set user = "tester", or choose a directory only root can change`) {
+		if err == nil || !strings.Contains(err.Error(), `/home/tester/root-venv could be swapped for a link while root works in it (tester owns /home/tester): set user to the user it is for, or choose a directory only root can change`) {
 			t.Fatalf("err = %v", err)
 		}
 		if h.exists("/home/tester/root-venv") {
@@ -713,12 +713,6 @@ func TestPythonVenvRootBuildsAlone(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.user("tester")
 		pvPython(h)
-		const sticky, venv = "/opt/tend-sticky", "/opt/tend-sticky/venv"
-		h.fixture("mkdir -m 1777 "+sticky, "rm -rf "+sticky)
-		g := h.graph(`
-python_venv "app" {
-  path = "` + venv + `"
-}`)
 		sealed := func(dir string) {
 			t.Helper()
 			if got := h.sh("stat -c '%U %a' " + dir); got != "root 755\n" {
@@ -726,11 +720,16 @@ python_venv "app" {
 			}
 		}
 
-		// An empty directory tester made, for anyone to write in, in a
-		// directory whose sticky bit lets root build there: built in once
-		// it is root's alone. The loop starts writing once it is root's,
-		// which, before root seals it, fails the apply instead.
-		h.as("tester", "mkdir -m 777 "+venv)
+		// An empty directory of tester's, for anyone to write in, in /opt,
+		// which only root changes: built in once it is root's alone. The loop
+		// starts writing once it is root's, which, before root seals it,
+		// fails the apply instead.
+		const venv = "/opt/tend-empty-venv"
+		h.fixture("mkdir -m 777 "+venv+" && chown tester: "+venv, "rm -rf "+venv)
+		g := h.graph(`
+python_venv "app" {
+  path = "` + venv + `"
+}`)
 		pvSquat(h, venv, `while [ "$(stat -c %u .)" != 0 ]; do [ -e /opt/tend-squat-stop ] && exit 0; done`)
 		if got := summary(h.plan(g)); got != "python_venv.app:create" {
 			t.Fatalf("plan %s", got)
@@ -743,22 +742,6 @@ python_venv "app" {
 		} else if !strings.Contains(err.Error(), venv+" is not empty any more") {
 			t.Fatalf("err = %v", err)
 		}
-		h.sh("rm -rf " + venv)
-
-		// An environment tester made there, for anyone to write in, on
-		// another Python: adopted, given to root and rebuilt by root alone.
-		h.as("tester", "mkdir -m 777 "+venv+" && printf 'home = /usr/bin\\ninclude-system-site-packages = false\\nversion = 3.1.0\\n' > "+venv+"/pyvenv.cfg")
-		pvSquat(h, venv, "")
-		err = pvApplyErr(h, g)
-		pvSquatDone(h, err)
-		if err != nil {
-			t.Fatalf("adopt and rebuild: %v", err)
-		}
-		sealed(venv)
-		if got := pvNotOwnedBy(h, venv, "root"); got != "" {
-			t.Fatalf("not root's: %s", got)
-		}
-		h.apply(h.graph(removed("python_venv.app", "delete")))
 
 		// tester's own environment, in /opt, which only root changes, left
 		// for anyone to write in: adopted as root's, rebuilt by root alone.

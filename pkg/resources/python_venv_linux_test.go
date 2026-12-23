@@ -16,7 +16,7 @@ func TestSealDirRefusesDefaultACL(t *testing.T) {
 		t.Fatal(err)
 	}
 	grant := acl([3]int{aclUserObj, 7, -1}, [3]int{aclUser, 7, 65534}, [3]int{aclGroupObj, 5, -1}, [3]int{aclMask, 7, -1}, [3]int{aclOther, 5, -1})
-	if err := setXattr(dir, "system.posix_acl_default", grant); err != nil {
+	if err := setXattrAt(dir, "system.posix_acl_default", grant); err != nil {
 		t.Skipf("no default ACLs here: %v", err)
 	}
 	d, err := os.Open(dir)
@@ -31,7 +31,7 @@ func TestSealDirRefusesDefaultACL(t *testing.T) {
 	if fi, _ := os.Stat(dir); fi.Mode() != fs.ModeDir|0o777 {
 		t.Fatalf("mode %v", fi.Mode())
 	}
-	if got, err := getXattr(dir, "system.posix_acl_default"); err != nil || !strings.HasPrefix(got, grant[:4]) {
+	if got, err := getXattrAt(dir, "system.posix_acl_default"); err != nil || !strings.HasPrefix(got, grant[:4]) {
 		t.Fatalf("ACL %q, %v", got, err)
 	}
 }

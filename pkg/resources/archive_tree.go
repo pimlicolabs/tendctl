@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // errNotReached says that an entry of a tree is not reached: a directory
@@ -25,23 +27,48 @@ var errNotReached = errors.New("a directory above it is not a directory")
 // link points inside the tree or out of it, and a link swapped in while
 // tend works is not followed either.
 type tree struct {
+	// dir is the directory as the config names it, for messages and for
+	// what the config manages in it.
 	dir string
-	top *os.File
+	// real is where dir leads, with no link on the way.
+	real string
+	top  *os.File
 }
 
-// openTree opens dir, a directory and not a link to one.
+// openTree opens dir, a directory and not a link to one, as walkTo reaches
+// it.
 func openTree(dir string) (*tree, error) {
-	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	e, err := walkTo(dir)
 	if err != nil {
 		return nil, err
 	}
-	return &tree{dir: dir, top: f}, nil
+	defer e.Close()
+	return e.tree(dir)
+}
+
+// tree opens the directory at the entry as a tree; dir is what the config
+// calls it.
+func (e *entry) tree(dir string) (*tree, error) {
+	f, err := e.openAsDir()
+	if err != nil {
+		return nil, err
+	}
+	return &tree{dir: dir, real: e.path, top: f}, nil
 }
 
 func (t *tree) Close() error { return t.top.Close() }
 
-// path is where rel is on the host, for messages.
+// path is rel's path as the config names it.
 func (t *tree) path(rel string) string { return filepath.Join(t.dir, rel) }
+
+// entry reaches rel; the caller closes it.
+func (t *tree) entry(rel string) (*entry, error) {
+	d, name, err := t.parent(rel)
+	if err != nil {
+		return nil, err
+	}
+	return &entry{dir: d, name: name, path: filepath.Join(t.real, rel)}, nil
+}
 
 // openDir opens the directory rel, "." being the tree's own.
 func (t *tree) openDir(rel string) (*os.File, error) {
@@ -88,7 +115,7 @@ func (t *tree) at(rel string, f func(p string) error) error {
 func (t *tree) lstat(rel string) (fs.FileInfo, error) {
 	var fi fs.FileInfo
 	err := t.at(rel, func(p string) (err error) {
-		fi, err = lstat(p)
+		fi, err = lstatPlain(p)
 		return err
 	})
 	if errors.Is(err, errNotReached) {
@@ -105,29 +132,26 @@ func (t *tree) remove(rel string) error {
 // removeAll removes what is at rel with everything in it; nothing there, or
 // rel not reached, is no error.
 func (t *tree) removeAll(rel string) error {
-	if err := refuseMounted(t.path(rel)); err != nil {
-		return err
-	}
-	err := t.at(rel, os.RemoveAll)
+	e, err := t.entry(rel)
 	if errors.Is(err, errNotReached) {
 		return nil
 	}
-	if errors.Is(err, fs.ErrPermission) {
-		if locked := lockedUnder(t.path(rel)); locked != nil {
-			return locked
-		}
+	if err != nil {
+		return err
 	}
-	return t.fail(err, rel)
+	defer e.Close()
+	return e.removeAll()
 }
 
-// mkdir makes the directory rel.
-func (t *tree) mkdir(rel string, perm fs.FileMode) error {
-	return t.fail(t.at(rel, func(p string) error { return os.Mkdir(p, perm) }), rel)
-}
-
-// lchown sets the owner and group of rel itself.
-func (t *tree) lchown(rel string, uid, gid int) error {
-	return t.fail(t.at(rel, func(p string) error { return os.Lchown(p, uid, gid) }), rel)
+// mkdir makes the directory rel, mode 0700, and opens it.
+func (t *tree) mkdir(rel string) (*os.File, error) {
+	e, err := t.entry(rel)
+	if err != nil {
+		return nil, t.fail(err, rel)
+	}
+	defer e.Close()
+	d, err := e.mkdir(0o700)
+	return d, t.fail(err, rel)
 }
 
 // rename moves from to to, both in the tree.
@@ -161,36 +185,15 @@ func (t *tree) setDirMeta(rel string, uid, gid int, mode fs.FileMode) error {
 		return t.fail(err, rel)
 	}
 	defer d.Close()
-	if err := d.Chown(uid, gid); err != nil {
-		return t.fail(err, rel)
-	}
-	return t.fail(d.Chmod(mode), rel)
+	return t.fail(chownDir(d, uid, gid, mode), rel)
 }
 
-// openRoot opens the directory rel as an os.Root: the one the tree
-// reaches, never one a link leads to.
-func (t *tree) openRoot(rel string) (*os.Root, error) {
-	d, err := t.openDir(rel)
-	if err != nil {
-		return nil, t.fail(err, rel)
+// chownDir gives the directory d an owner, a group and a mode.
+func chownDir(d *os.File, uid, gid int, mode fs.FileMode) error {
+	if err := d.Chown(uid, gid); err != nil {
+		return err
 	}
-	defer d.Close()
-	r, err := os.OpenRoot(t.path(rel))
-	if err != nil {
-		return nil, err
-	}
-	a, err := d.Stat()
-	if err == nil {
-		var b fs.FileInfo
-		if b, err = r.Stat("."); err == nil && !os.SameFile(a, b) {
-			err = fmt.Errorf("%s changed while tend opened it", t.path(rel))
-		}
-	}
-	if err != nil {
-		r.Close()
-		return nil, err
-	}
-	return r, nil
+	return d.Chmod(mode)
 }
 
 // fail names rel by its path on the host in an error of an operation done
@@ -208,38 +211,33 @@ func (t *tree) fail(err error, rel string, also ...string) error {
 		for _, a := range also {
 			locked = append(locked, t.path(a))
 		}
-		if lerr := refuseLocked(locked...); lerr != nil {
-			return lerr
+		for _, p := range locked {
+			if flags, ok, _ := readFlags(p); ok {
+				if lerr := lockedError(p, flags); lerr != nil {
+					return lerr
+				}
+			}
 		}
 	}
-	var errno syscall.Errno
-	if !errors.As(err, &errno) {
-		return err
-	}
-	op := "access"
-	var pe *fs.PathError
-	var le *os.LinkError
-	switch {
-	case errors.As(err, &pe):
-		op = pe.Op
-	case errors.As(err, &le):
-		op = le.Op
-	}
-	return &fs.PathError{Op: op, Path: t.path(rel), Err: errno}
+	return named(err, t.path(rel))
 }
 
-// lockedUnder returns lockedError for the first entry under path, path
-// included, that is immutable or append-only, or nil.
-func lockedUnder(path string) error {
+// lockedUnder returns lockedError for the first entry under the one at p, a
+// path through a descriptor, itself included, that is immutable or
+// append-only, or nil. path is p's own path, for the error.
+func lockedUnder(p, path string) error {
 	var locked error
-	filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+	filepath.WalkDir(p, func(at string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() && !d.Type().IsRegular() {
+			return nil
+		}
+		shown := path + strings.TrimPrefix(at, p)
+		f, err := openAt(unix.AT_FDCWD, at, 0, shown)
 		if err != nil {
 			return nil
 		}
-		if flags, ok, _ := readFlags(p); ok {
-			locked = lockedError(p, flags)
-		}
-		if locked != nil {
+		defer f.Close()
+		if locked = refuseLockedFile(f); locked != nil {
 			return filepath.SkipAll
 		}
 		return nil

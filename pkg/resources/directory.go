@@ -3,12 +3,16 @@ package resources
 import (
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
+	"golang.org/x/sys/unix"
+
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -66,14 +70,22 @@ type dirObserved struct {
 type dirImpl struct{}
 
 // Directory manages a directory.
-var Directory = resource.Define[DirectorySpec, dirObserved, struct{}]("directory",
+var Directory = resource.Define[DirectorySpec, dirObserved, placed]("directory",
 	"A directory: its permissions, its ownership and, optionally, exactly what it holds. Removing it deletes the directory with everything in it, except what other resources in the config manage, such as an archive at the same path, and the directories that hold it. That fails while a file system is mounted in it, unless a mount in the config mounts it. Use lifecycle { on_remove = \"forget\" } for directories that hold data.",
 	true, dirImpl{})
 
 func (dirImpl) ID(s *DirectorySpec) string { return s.Path }
 
 func (dirImpl) Read(c *resource.Ctx, s *DirectorySpec) (dirObserved, bool, error) {
-	fi, err := lstat(s.Path)
+	e, err := walkTo(s.Path)
+	if isGone(err) {
+		return dirObserved{}, false, nil
+	}
+	if err != nil {
+		return dirObserved{}, false, err
+	}
+	defer e.Close()
+	fi, err := e.lstat()
 	if err != nil || fi == nil {
 		return dirObserved{}, false, err
 	}
@@ -81,33 +93,43 @@ func (dirImpl) Read(c *resource.Ctx, s *DirectorySpec) (dirObserved, bool, error
 		return dirObserved{}, false, fmt.Errorf("%s exists but is not a directory", s.Path)
 	}
 	o := dirObserved{meta: statMeta(fi)}
+	if !s.PurgeUnmanaged && s.Attributes == nil {
+		// Not opened: root may not list it, such as a home on NFS with
+		// root_squash.
+		return o, true, nil
+	}
+	d, err := e.openAsDir()
+	if err != nil {
+		return dirObserved{}, false, err
+	}
+	defer d.Close()
 	if s.PurgeUnmanaged {
-		if o.Unmanaged, err = unmanaged(c, s.Path, s.PurgeExclude); err != nil {
+		if o.Unmanaged, err = unmanaged(c, d, s.Path, s.PurgeExclude); err != nil {
 			return dirObserved{}, false, err
 		}
 	}
 	if s.Attributes != nil {
-		if o.Attributes, err = readAttributes(s.Path); err != nil {
+		if o.Attributes, err = readAttributes(d); err != nil {
 			return dirObserved{}, false, err
 		}
 	}
 	return o, true, nil
 }
 
-// unmanaged lists the entries of dir that no resource manages, either
-// directly or by keeping something inside them, and whose names match no
-// pattern in exclude. A path that a record leaving the config deletes is
+// unmanaged lists the entries of d, open at dir, that no resource manages,
+// either directly or by keeping something inside them, and whose names match
+// no pattern in exclude. A path that a record leaving the config deletes is
 // left to that record, but keeps nothing above it.
-func unmanaged(c *resource.Ctx, dir string, exclude []string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
+func unmanaged(c *resource.Ctx, d *os.File, dir string, exclude []string) ([]string, error) {
+	names, err := d.Readdirnames(-1)
 	if err != nil {
 		return nil, err
 	}
 	var out []string
-	for _, e := range entries {
-		p := filepath.Join(dir, e.Name())
-		if !c.Managed[p] && !stayingUnder(c, p) && !excluded(e.Name(), exclude) {
-			out = append(out, e.Name())
+	for _, n := range names {
+		p := filepath.Join(dir, n)
+		if !c.Managed[p] && !stayingUnder(c, p) && !excluded(n, exclude) {
+			out = append(out, n)
 		}
 	}
 	sort.Strings(out)
@@ -143,125 +165,239 @@ func (dirImpl) Desired(c *resource.Ctx, s *DirectorySpec) (dirObserved, error) {
 	return dirObserved{meta: s.meta(), Attributes: s.Attributes}, nil
 }
 
-func (dirImpl) Create(c *resource.Ctx, s *DirectorySpec, existing *dirObserved) (struct{}, error) {
-	var none struct{}
-	if existing != nil {
-		return none, convergeDir(c, s)
+func (dirImpl) Create(c *resource.Ctx, s *DirectorySpec, existing *dirObserved) (placed, error) {
+	var err error
+	if existing == nil {
+		err = mkdirParents(s.Path, s.meta())
 	}
-	// A failed Create leaves no directory, which the next plan would adopt:
-	// the one it made goes, empty as it is. Parents it made stay, as they do
-	// at removal.
-	err := mkdirParents(s.Path, s.meta())
+	var at placed
 	if err == nil {
-		err = convergeDir(c, s)
+		at, err = convergeDir(c, s)
 	}
 	if err == nil {
-		return none, nil
+		return at, nil
 	}
-	if fi, _ := lstat(s.Path); fi != nil && fi.IsDir() {
-		// A lock a half-taken flag change left; os.Remove says if it
-		// stays.
-		l, _ := liftLock(s.Path)
-		err = errors.Join(err, os.Remove(s.Path))
-		l.release()
+	if existing == nil {
+		// A failed Create leaves no directory, which the next plan would
+		// adopt: the one it made goes, empty as it is. Parents it made stay,
+		// as they do at removal.
+		err = errors.Join(err, removeFailed(s.Path))
 	}
-	return none, err
+	return placed{}, err
+}
+
+// removeFailed removes the directory a failed Create made at path, if it got
+// that far.
+func removeFailed(path string) error {
+	if fi, err := lstat(path); err != nil || fi == nil || !fi.IsDir() {
+		return nil // what failed Create says why
+	}
+	e, err := walkTo(path)
+	if err != nil {
+		return err
+	}
+	defer e.Close()
+	// A lock a half-taken flag change left is lifted.
+	return e.removeUnlocked(true, e.removeEmpty)
+}
+
+// removeEmpty removes the empty directory at path.
+func removeEmpty(path string) error {
+	e, err := walkTo(path)
+	if err != nil {
+		return err
+	}
+	defer e.Close()
+	return e.removeEmpty()
+}
+
+func (e *entry) removeEmpty() error {
+	return named(unix.Unlinkat(int(e.dir.Fd()), e.name, unix.AT_REMOVEDIR), e.path)
 }
 
 // mkdirParents creates path and its missing parents; the parents get mode
 // 0755 and m's owner and group, so a directory in a home directory does not
-// leave root-owned parents behind. applyMeta sets path's own metadata.
+// leave root-owned parents behind. convergeDir sets path's own metadata.
 func mkdirParents(path string, m meta) error {
-	if fi, err := os.Stat(path); err == nil {
+	e, err := walkToFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		if err := mkdirParents(filepath.Dir(path), m); err != nil {
+			return err
+		}
+		e, err = walkToFile(path)
+	}
+	if err != nil {
+		return err
+	}
+	defer e.Close()
+	fi, err := e.lstat()
+	if err != nil {
+		return err
+	}
+	if fi != nil {
 		if !fi.IsDir() {
 			return fmt.Errorf("%s exists but is not a directory", path)
 		}
 		return nil
 	}
-	parent := filepath.Dir(path)
-	if parent != path {
-		if err := mkdirParents(parent, m); err != nil {
-			return err
-		}
+	if link, err := lstat(path); err != nil {
+		return err
+	} else if link != nil && link.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink to a missing directory", path)
 	}
-	if err := refuseLockedDir(parent); err != nil {
+	if err := e.refuseLockedDir(); err != nil {
 		return err
 	}
-	if err := os.Mkdir(path, 0o700); err != nil && !os.IsExist(err) {
-		return err
+	d, err := e.mkdir(0o700)
+	if errors.Is(err, fs.ErrExist) {
+		// Another resource made it meanwhile, on its own way down.
+		return mkdirParents(path, m)
 	}
-	return applyMeta(path, meta{Mode: "0755", Owner: m.Owner, Group: m.Group})
-}
-
-func (dirImpl) Update(c *resource.Ctx, s *DirectorySpec, _ dirObserved, _ struct{}) error {
-	return convergeDir(c, s)
-}
-
-// convergeDir gives the directory its metadata and attributes, and purges
-// it.
-func convergeDir(c *resource.Ctx, s *DirectorySpec) error {
-	return withAttributes(s.Path, s.Attributes, func() error {
-		if err := applyMeta(s.Path, s.meta()); err != nil {
-			return err
-		}
-		return purge(c, s)
-	})
-}
-
-func purge(c *resource.Ctx, s *DirectorySpec) error {
-	if !s.PurgeUnmanaged {
-		return nil
-	}
-	names, err := unmanaged(c, s.Path, s.PurgeExclude)
 	if err != nil {
 		return err
 	}
-	for _, n := range names {
-		c.Logf("purge %s", filepath.Join(s.Path, n))
-		if err := removeTree(filepath.Join(s.Path, n)); err != nil {
-			return err
-		}
-	}
-	return nil
+	defer d.Close()
+	return e.applyDirMeta(d, meta{Mode: "0755", Owner: m.Owner, Group: m.Group})
 }
 
-func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, _ struct{}) error {
+// applyDirMeta is applyMeta for d, the directory at the entry. ACLs that may
+// be another user's go (keepsACLs), and a directory is not given to someone
+// who may have moved it there to get it, as ownTree does not.
+func (e *entry) applyDirMeta(d *os.File, m meta) error {
+	uid, gid, err := lookupIDs(m.Owner, m.Group)
+	if err != nil {
+		return err
+	}
+	if err := e.refuseGiveDir(d, uid, gid); err != nil {
+		return err
+	}
+	if err := refuseLockedFile(d); err != nil {
+		return err
+	}
+	if err := e.dropOthersACLs(d, uid); err != nil {
+		return err
+	}
+	return applyMeta(d, m)
+}
+
+// refuseGiveDir is an error when d, the directory at the entry, is not empty,
+// uid may not read it, and someone besides root could have moved it there.
+func (e *entry) refuseGiveDir(d *os.File, uid, gid int) error {
+	if e.movable == "" {
+		return nil
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(d.Fd()), &st); err != nil {
+		return &fs.PathError{Op: "fstat", Path: e.path, Err: err}
+	}
+	if int(st.Uid) == uid || mayRead(st, uid, accountGroups(uid, gid)) {
+		return nil
+	}
+	empty, err := isEmpty(d)
+	if err != nil || empty {
+		return err
+	}
+	return fmt.Errorf("%s is %s's, not empty, and %s may not read it: tend does not give it to them, since someone could have moved it there (%s); remove it, or change its owner by hand",
+		e.path, userName(st.Uid), userName(uint32(uid)), e.movable)
+}
+
+// isEmpty reports whether the directory d, not read from yet, has no
+// entries, and rewinds it.
+func isEmpty(d *os.File) (bool, error) {
+	_, err := d.Readdirnames(1)
+	if _, serr := d.Seek(0, io.SeekStart); serr != nil {
+		return false, serr
+	}
+	if err == io.EOF {
+		return true, nil
+	}
+	return false, err
+}
+
+func (dirImpl) Update(c *resource.Ctx, s *DirectorySpec, _ dirObserved, _ placed) error {
+	_, err := convergeDir(c, s)
+	return err
+}
+
+// convergeDir gives the directory its metadata and attributes, and purges
+// it. It returns where it found it.
+func convergeDir(c *resource.Ctx, s *DirectorySpec) (placed, error) {
+	e, err := walkTo(s.Path)
+	if err != nil {
+		return placed{}, err
+	}
+	defer e.Close()
+	d, err := e.openAsDir()
+	if err != nil {
+		return placed{}, err
+	}
+	defer d.Close()
+	return e.placed(s.Path), withAttributes(d, s.Attributes, func() error {
+		if err := e.applyDirMeta(d, s.meta()); err != nil {
+			return err
+		}
+		if !s.PurgeUnmanaged {
+			return nil
+		}
+		names, err := unmanaged(c, d, s.Path, s.PurgeExclude)
+		if err != nil {
+			return err
+		}
+		for _, n := range names {
+			c.Logf("purge %s", filepath.Join(s.Path, n))
+			if err := e.in(d, n).removeAll(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (dirImpl) Delete(c *resource.Ctx, s *DirectorySpec, d placed) error {
 	if s.Path == "/" {
 		return fmt.Errorf("tend does not delete /: forget it (on_remove = \"forget\")")
 	}
-	if leftToAnother(c, s.Path) {
+	name := d.name(s.Path)
+	if leftToAnother(c, name) {
 		return nil
 	}
-	there, err := isStill(c, s.Path, "directory", os.FileMode.IsDir)
-	if err != nil || !there {
+	e, err := d.reach(c, s.Path, "directory", os.FileMode.IsDir)
+	if err != nil || e == nil {
 		return err
 	}
-	return removeUnlocked(s.Path, s.Attributes != nil, func(path string) error { return removeTreeKeeping(c, path) })
+	defer e.Close()
+	return e.removeUnlocked(s.Attributes != nil, func() error { return removeTreeKeeping(c, e, name) })
 }
 
-// removeTreeKeeping removes path with everything in it, except what
-// resources in the config manage and the directories that hold it, such as
-// a directory moved into its own old path: those stay, unmanaged, as the
-// parents a directory creates do.
-func removeTreeKeeping(c *resource.Ctx, path string) error {
-	fi, err := lstat(path)
+// removeTreeKeeping removes e, which the config names path, with everything
+// in it, except what resources in the config manage and the directories that
+// hold it, such as a directory moved into its own old path: those stay,
+// unmanaged, as the parents a directory creates do.
+func removeTreeKeeping(c *resource.Ctx, e *entry, path string) error {
+	fi, err := e.lstat()
 	if err != nil || fi == nil {
 		return err
 	}
 	if !fi.IsDir() || !stayingUnder(c, path) {
-		return removeTree(path)
+		return e.removeAll()
 	}
-	entries, err := os.ReadDir(path)
+	d, err := e.openAsDir()
 	if err != nil {
 		return err
 	}
-	for _, e := range entries {
-		p := filepath.Join(path, e.Name())
+	defer d.Close()
+	names, err := d.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		p := filepath.Join(path, n)
 		if staying(c, p) {
 			c.Logf("keeping %s: %s needs it", path, p)
 			continue
 		}
-		if err := removeTreeKeeping(c, p); err != nil {
+		if err := removeTreeKeeping(c, e.in(d, n), p); err != nil {
 			return err
 		}
 	}

@@ -103,22 +103,48 @@ type pipVenv struct {
 // their uid.
 var errNoOwner = errors.New("which no user has")
 
+// errNotRoots is the error of a venv of root's that not only root can change.
+type errNotRoots struct{ venv, who string }
+
+func (e errNotRoots) Error() string {
+	return fmt.Sprintf("%s is root's, but not only root can change it (%s), and root would run its Python: give it to the user it is for, with user on its python_venv resource or with chown -R, or let only root change it", e.venv, e.who)
+}
+
 // venvAt finds s's virtual environment. found is false when it has no
 // pyvenv.cfg: not a venv, or not one yet. The owner of its directory must
-// be a user.
+// be a user, as whom its Python runs. A venv of root's that someone else could
+// put their own Python in is found with errNotRoots.
 func venvAt(s *PipPackageSpec) (v pipVenv, found bool, err error) {
-	_, err = os.Stat(filepath.Join(s.Venv, "pyvenv.cfg"))
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+	r, err := openRoot(s.Venv)
+	if isGone(err) {
 		return pipVenv{}, false, nil
 	}
 	if err != nil {
 		return pipVenv{}, false, err
 	}
-	fi, err := os.Stat(s.Venv)
+	defer r.Close()
+	if _, err := r.Lstat("pyvenv.cfg"); errors.Is(err, fs.ErrNotExist) {
+		return pipVenv{}, false, nil
+	} else if err != nil {
+		return pipVenv{}, false, err
+	}
+	fi, err := r.Stat(".")
 	if err != nil {
 		return pipVenv{}, false, err
 	}
-	uid := fi.Sys().(*syscall.Stat_t).Uid
+	uid := statOf(fi).Uid
+	if uid == 0 {
+		who, err := swappable(s.Venv)
+		if err == nil && who == "" {
+			who, err = writableBy(s.Venv)
+		}
+		if err != nil {
+			return pipVenv{}, false, err
+		}
+		if who != "" {
+			return pipVenv{}, true, errNotRoots{s.Venv, who}
+		}
+	}
 	owner := userName(uid)
 	if owner == strconv.FormatUint(uint64(uid), 10) {
 		return pipVenv{}, false, fmt.Errorf("%s is owned by uid %d, %w", s.Venv, uid, errNoOwner)
@@ -336,6 +362,9 @@ func (st pipState) observed(s *PipPackageSpec) pipObserved {
 
 func (pipImpl) Read(c *resource.Ctx, s *PipPackageSpec) (pipObserved, bool, error) {
 	v, found, err := venvAt(s)
+	if _, ok := errors.AsType[errNotRoots](err); ok && givenAway(c, s.Venv) {
+		return s.readFiles()
+	}
 	if err != nil || !found {
 		return pipObserved{}, false, err
 	}
@@ -344,15 +373,7 @@ func (pipImpl) Read(c *resource.Ctx, s *PipPackageSpec) (pipObserved, bool, erro
 	}
 	if v.installer == "uv" {
 		if _, err := uvVersion(c); resource.CommandMissing(err) {
-			// The same apply may install uv. A package that is there already
-			// is still not tend's, so it is found without uv; its extras
-			// read as not met until uv can check them.
-			version, exists := installedDists(v.path)[s.Name]
-			st := pipState{dist: pipDist{Name: s.Name, Version: version}}
-			if !exists {
-				return pipObserved{}, false, nil
-			}
-			return st.observed(s), true, nil
+			return s.readFiles() // the same apply may install uv
 		} else if err != nil {
 			return pipObserved{}, false, err
 		}
@@ -362,6 +383,29 @@ func (pipImpl) Read(c *resource.Ctx, s *PipPackageSpec) (pipObserved, bool, erro
 		return pipObserved{}, false, err
 	}
 	return st.observed(s), true, nil
+}
+
+// readFiles is Read where nothing can be run in the venv before the apply. A
+// package that is there already is still not tend's, so it is found by its
+// files; its extras read as not met until the installer can check them.
+func (s *PipPackageSpec) readFiles() (pipObserved, bool, error) {
+	version, exists := installedDists(s.Venv)[s.Name]
+	if !exists {
+		return pipObserved{}, false, nil
+	}
+	st := pipState{dist: pipDist{Name: s.Name, Version: version}}
+	return st.observed(s), true, nil
+}
+
+// givenAway reports whether a python_venv in the config gives venv to a user
+// other than root, which the same apply then does first.
+func givenAway(c *resource.Ctx, venv string) bool {
+	for _, d := range c.Declared {
+		if s, ok := d.(*PythonVenvSpec); ok && s.Path == venv && s.User != "root" {
+			return true
+		}
+	}
+	return false
 }
 
 func (pipImpl) Desired(c *resource.Ctx, s *PipPackageSpec) (pipObserved, error) {

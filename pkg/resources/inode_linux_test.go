@@ -70,16 +70,16 @@ func TestReadAndSetAttributes(t *testing.T) {
 		} else {
 			os.Mkdir(path, 0o755)
 		}
-		if err := setAttributes(path, []string{"noatime", "nodump"}); err != nil {
+		if err := setAttributesAt(path, []string{"noatime", "nodump"}); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := readAttributes(path); err != nil || !reflect.DeepEqual(got, []string{"nodump", "noatime"}) {
+		if got, err := readAttributesAt(path); err != nil || !reflect.DeepEqual(got, []string{"nodump", "noatime"}) {
 			t.Fatalf("%s: %v, %v", path, got, err)
 		}
-		if err := setAttributes(path, []string{}); err != nil {
+		if err := setAttributesAt(path, []string{}); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := readAttributes(path); err != nil || len(got) != 0 {
+		if got, err := readAttributesAt(path); err != nil || len(got) != 0 {
 			t.Fatalf("%s cleared: %v, %v", path, got, err)
 		}
 	}
@@ -90,8 +90,8 @@ func TestKeepInode(t *testing.T) {
 	needFlags(t, dir)
 	replaced := filepath.Join(dir, "replaced")
 	write(t, replaced, "old", 0o644)
-	xattrs := setXattr(replaced, "user.tend", "kept") == nil
-	if err := setAttributes(replaced, []string{"nodump"}); err != nil {
+	xattrs := setXattrAt(replaced, "user.tend", "kept") == nil
+	if err := setAttributesAt(replaced, []string{"nodump"}); err != nil {
 		t.Fatal(err)
 	}
 	tmp, err := os.CreateTemp(dir, "tmp")
@@ -99,35 +99,24 @@ func TestKeepInode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tmp.Close()
-	if err := keepInode(tmp, replaced, 0); err != nil {
+	if err := keepInode(tmp, opened(t, replaced), 0, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := flagsOf(t, tmp.Name()) & attrFlags; got != FS_NODUMP_FL {
 		t.Fatalf("flags %#x", got)
 	}
-	if v, _ := getXattr(tmp.Name(), "user.tend"); xattrs && v != "kept" {
+	if v, _ := getXattrAt(tmp.Name(), "user.tend"); xattrs && v != "kept" {
 		t.Fatalf("xattr %q", v)
 	}
 
 	// Managed bits are left as tmp has them.
 	tmp2, _ := os.CreateTemp(dir, "tmp")
 	defer tmp2.Close()
-	if err := keepInode(tmp2, replaced, FS_NODUMP_FL); err != nil {
+	if err := keepInode(tmp2, opened(t, replaced), FS_NODUMP_FL, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := flagsOf(t, tmp2.Name()) & attrFlags; got != 0 {
 		t.Fatalf("managed: %#x", got)
-	}
-
-	// Nothing to replace: tmp keeps what it has.
-	tmp3, _ := os.CreateTemp(dir, "tmp")
-	defer tmp3.Close()
-	setFlags(tmp3, FS_NOATIME_FL, 0)
-	if err := keepInode(tmp3, filepath.Join(dir, "missing"), 0); err != nil {
-		t.Fatal(err)
-	}
-	if got := flagsOf(t, tmp3.Name()) & attrFlags; got != FS_NOATIME_FL {
-		t.Fatalf("missing replaced: %#x", got)
 	}
 }
 
@@ -137,10 +126,10 @@ func TestKeepInodeDropsInheritedFlags(t *testing.T) {
 	needFlags(t, dir)
 	replaced := filepath.Join(dir, "replaced")
 	write(t, replaced, "old", 0o644)
-	if err := setAttributes(replaced, []string{}); err != nil {
+	if err := setAttributesAt(replaced, []string{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := setAttributes(dir, []string{"noatime"}); err != nil {
+	if err := setAttributesAt(dir, []string{"noatime"}); err != nil {
 		t.Fatal(err)
 	}
 	tmp, err := os.CreateTemp(dir, "tmp")
@@ -151,7 +140,7 @@ func TestKeepInodeDropsInheritedFlags(t *testing.T) {
 	if flagsOf(t, tmp.Name())&FS_NOATIME_FL == 0 {
 		t.Skip("this filesystem does not pass noatime on to new files")
 	}
-	if err := keepInode(tmp, replaced, 0); err != nil {
+	if err := keepInode(tmp, opened(t, replaced), 0, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := flagsOf(t, tmp.Name()) & attrFlags; got != 0 {
@@ -191,11 +180,15 @@ func TestUnlockedPathsPass(t *testing.T) {
 	link := filepath.Join(dir, "link")
 	os.Symlink(file, link)
 	paths := []string{dir, file, fifo, link, filepath.Join(dir, "missing")}
-	if err := refuseLocked(paths...); err != nil {
-		t.Fatal(err)
-	}
 	for _, p := range paths {
-		l, err := liftLock(p)
+		if err := refuseLockedAt(p); err != nil {
+			t.Fatal(err)
+		}
+		f := opened(t, p)
+		if f == nil {
+			continue
+		}
+		l, err := liftLock(f)
 		if err != nil || l.f != nil {
 			t.Fatalf("liftLock(%s): %v, held %v", p, err, l.f)
 		}
@@ -213,7 +206,7 @@ func TestUnlockedPathsPass(t *testing.T) {
 
 func TestReadAttributesWithoutFlags(t *testing.T) {
 	// /proc has no inode flags.
-	if _, err := readAttributes("/proc/self/status"); err == nil || !strings.Contains(err.Error(), "the filesystem does not support attributes") {
+	if _, err := readAttributesAt("/proc/self/status"); err == nil || !strings.Contains(err.Error(), "the filesystem does not support attributes") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -246,7 +239,7 @@ func lock(t *testing.T, path string, bits uint32) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if f, err := openInode(path); err == nil && f != nil {
+		if f, err := os.Open(path); err == nil {
 			setFlags(f, 0, lockFlags)
 			f.Close()
 		}
@@ -267,7 +260,7 @@ func TestLockedPaths(t *testing.T) {
 			t.Errorf("%s: %v, want %q", what, err, want)
 		}
 	}
-	check("refuseLocked", refuseLocked(dir, f), immutable)
+	check("refuseLocked", refuseLockedAt(f), immutable)
 	check("removeFile", removeFile(f), immutable)
 	check("writeFile", writeFile(f, []byte("x"), m, nil, ""), immutable)
 	_, err := editFile(f, nil, "", func(old []byte) ([]byte, error) { return []byte("x"), nil })
@@ -288,13 +281,13 @@ func TestLockedPaths(t *testing.T) {
 	if _, err := editFileIn(r, "f", nil, same); err != nil {
 		t.Errorf("editFileIn, nothing changed: %v", err)
 	}
-	check("applyMeta", applyMeta(f, m), immutable)
+	check("applyMeta", applyMeta(opened(t, f), m), immutable)
 	if read(t, f) != "locked" || len(tempFiles(t, dir)) > 0 {
 		t.Fatalf("content %q, left %v", read(t, f), tempFiles(t, dir))
 	}
 
 	// liftLock and restore.
-	l, err := liftLock(f)
+	l, err := liftLock(opened(t, f))
 	if err != nil || flagsOf(t, f)&lockFlags != 0 {
 		t.Fatalf("liftLock: %v, %#x", err, flagsOf(t, f))
 	}
@@ -325,7 +318,7 @@ func TestLockedPaths(t *testing.T) {
 	a := filepath.Join(dir, "a")
 	write(t, a, "a", 0o644)
 	lock(t, a, FS_APPEND_FL)
-	check("append-only", refuseLocked(a), a+" is append-only (chattr +a)")
+	check("append-only", refuseLockedAt(a), a+" is append-only (chattr +a)")
 }
 
 // TestLockedHardLinkKeepsItsLock: tend lifts a lock only for the change at
@@ -359,7 +352,8 @@ func TestLockedHardLinkKeepsItsLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	lock(t, gTwin, FS_APPEND_FL)
-	if err := removeUnlocked(g, true, removeFile); err != nil {
+	e := entryAt(t, g)
+	if err := e.removeUnlocked(true, e.remove); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(g); !os.IsNotExist(err) || flagsOf(t, gTwin)&lockFlags != FS_APPEND_FL {

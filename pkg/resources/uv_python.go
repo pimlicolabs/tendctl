@@ -142,7 +142,7 @@ func uvPythonLook(s *UvPythonSpec, dir, bin string) (uvPythonState, error) {
 		return st, err
 	}
 	path := filepath.Join(bin, s.command())
-	fi, err := lstat(path)
+	fi, err := lstatPlain(path)
 	switch {
 	case err != nil:
 		return st, err
@@ -258,7 +258,7 @@ const uvPythonMinUv = "0.8"
 // such as a Python make altinstall put there: uv would only warn, and
 // --force would replace it.
 func uvPythonCheckCommand(dir, bin, path string) error {
-	fi, err := lstat(path)
+	fi, err := lstatPlain(path)
 	if err != nil || fi == nil {
 		return err
 	}
@@ -582,7 +582,7 @@ func uvPythonRemove(c *resource.Ctx, s *UvPythonSpec, sc scope) error {
 	if err := uvPythonUninstall(c, sc, s.minor(), releases, drop); err != nil {
 		return err
 	}
-	fi, err := lstat(path)
+	fi, err := lstatPlain(path)
 	if err != nil || fi == nil || fi.Mode()&fs.ModeSymlink == 0 {
 		return err // gone, or not uv's
 	}

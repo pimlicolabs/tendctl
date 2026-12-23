@@ -38,6 +38,10 @@ type idMeta struct {
 	Mode     fs.FileMode
 }
 
+// apply gives f the owner, the group and then the mode: chown clears the
+// setuid and setgid bits.
+func (m *idMeta) apply(f *os.File) error { return chownDir(f, m.UID, m.GID, m.Mode) }
+
 // checkPath requires an absolute, clean path.
 func checkPath(p string) error {
 	if !filepath.IsAbs(p) {
@@ -51,17 +55,17 @@ func checkPath(p string) error {
 
 // checkParent requires path's parent to be a directory, so a type can
 // tell a missing parent apart from its own errors. tend never creates it.
-// A parent that is a symlink to a directory, such as /var/run, is followed.
+// A parent that is a symlink to a directory, such as /var/run, is followed
+// as walk follows it.
 func checkParent(path string) error {
-	dir := filepath.Dir(path)
-	fi, err := os.Stat(dir)
-	switch {
-	case err == nil && fi.IsDir():
-		return nil
-	case err == nil, errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
-		return fmt.Errorf("parent directory %s does not exist: create it first, with a directory resource in depends_on", dir)
+	e, err := walkTo(path)
+	if isGone(err) {
+		return fmt.Errorf("parent directory %s does not exist: create it first, with a directory resource in depends_on", filepath.Dir(path))
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return e.Close()
 }
 
 // staying reports whether a resource that stays in the config manages p:
@@ -221,11 +225,16 @@ func isID(s string) bool {
 // mode 0644. A directory that is a symlink is followed, as checkParent
 // follows it.
 func dirMeta(path string) (idMeta, error) {
-	fi, err := os.Stat(filepath.Dir(path))
+	e, err := walkTo(path)
 	if err != nil {
 		return idMeta{}, err
 	}
-	st := fi.Sys().(*syscall.Stat_t)
+	defer e.Close()
+	fi, err := e.dir.Stat()
+	if err != nil {
+		return idMeta{}, err
+	}
+	st := statOf(fi)
 	return idMeta{UID: int(st.Uid), GID: int(st.Gid), Mode: 0o644}, nil
 }
 
@@ -385,10 +394,11 @@ type treeEntry struct {
 
 // walkTree calls visit with root and every entry under it, directories
 // before what they hold, in lexical order. Links are visited, not
-// followed. It goes through descriptors: each directory is opened without
-// following a link, and what it holds is reached through it, so the
-// user who owns the tree, swapping a directory for a link while tend walks
-// it as root, never leads the walk, or visit's chown, outside the tree.
+// followed. It goes through descriptors: root is reached by walkTo, each
+// directory is opened without following a link, and what it holds is reached
+// through it, so the user who owns the tree, swapping a directory for a link
+// while tend walks it as root, never leads the walk, or visit's chown,
+// outside the tree.
 //
 // A path in c.Managed other than root is skipped, with what is under it;
 // root is in c.Managed as the caller's own ID. An entry other than root
@@ -396,16 +406,16 @@ type treeEntry struct {
 // skipped: the walk's error, or visit's, is fs.ErrNotExist. So is a
 // directory that is a link or a file by the time it is opened.
 func walkTree(c *resource.Ctx, root string, visit func(e treeEntry) error) error {
-	dir, err := os.Open(filepath.Dir(root))
+	e, err := walkTo(root)
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
+	defer e.Close()
 	var parent unix.Stat_t
-	if err := unix.Fstat(int(dir.Fd()), &parent); err != nil {
-		return &fs.PathError{Op: "fstat", Path: dir.Name(), Err: err}
+	if err := unix.Fstat(int(e.dir.Fd()), &parent); err != nil {
+		return &fs.PathError{Op: "fstat", Path: e.dir.Name(), Err: err}
 	}
-	return walkEntry(c, int(dir.Fd()), parent, root, true, visit)
+	return walkEntry(c, int(e.dir.Fd()), parent, root, true, visit)
 }
 
 // walkEntry visits p, the entry of the directory open as dirfd, whose lstat
@@ -431,19 +441,16 @@ func walkEntry(c *resource.Ctx, dirfd int, parent unix.Stat_t, p string, isRoot 
 			return nil
 		}}))
 	}
-	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	for err == unix.EINTR {
-		fd, err = unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	}
+	d, err := openAt(dirfd, name, unix.O_DIRECTORY, p)
 	if err != nil {
-		if !isRoot && (err == unix.ELOOP || err == unix.ENOTDIR) {
+		if !isRoot && (errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR)) {
 			// Replaced by a link or a file since its lstat.
 			return nil
 		}
-		return gone(&fs.PathError{Op: "open", Path: p, Err: err})
+		return gone(err)
 	}
-	d := os.NewFile(uintptr(fd), p)
 	defer d.Close()
+	fd := int(d.Fd())
 	if err := unix.Fstat(fd, &st); err != nil {
 		return &fs.PathError{Op: "fstat", Path: p, Err: err}
 	}
@@ -473,28 +480,29 @@ func walkEntry(c *resource.Ctx, dirfd int, parent unix.Stat_t, p string, isRoot 
 	return nil
 }
 
-// applyMeta sets ownership, then permissions (chown clears setuid bits). A
-// locked path is refused: a caller that manages its attributes lifts the
-// lock first.
-func applyMeta(path string, m meta) error {
-	if err := refuseLocked(path); err != nil {
+// applyMeta sets the ownership of the regular file or directory f, then its
+// permissions (chown clears setuid bits). A locked one is refused: a caller
+// that manages its attributes lifts the lock first.
+func applyMeta(f *os.File, m meta) error {
+	if err := refuseLockedFile(f); err != nil {
 		return err
 	}
 	uid, gid, err := lookupIDs(m.Owner, m.Group)
 	if err != nil {
 		return err
 	}
-	if err := os.Lchown(path, uid, gid); err != nil {
+	if err := f.Chown(uid, gid); err != nil {
 		return err
 	}
-	return os.Chmod(path, fileMode(m.Mode))
+	return f.Chmod(fileMode(m.Mode))
 }
 
 // writeFile replaces path's content atomically with the given metadata. The
 // new file keeps what the regular file it replaces has besides content,
 // owner and mode: its extended attributes (ACLs, the SELinux label, user.*)
 // and its inode flags (keepInode). A new file, or one replacing a link,
-// keeps what it inherits from its directory.
+// keeps what it inherits from its directory. ACLs that may be another
+// user's are not kept (entry.keepsACLs).
 //
 // attrs nil keeps the replaced file's flags and refuses a locked file.
 // attrs non-nil sets exactly those of the four flags attributes manages,
@@ -503,18 +511,36 @@ func applyMeta(path string, m meta) error {
 // A non-empty validate is a shell command that must accept the new content
 // first; %s in it is the path of the new content.
 func writeFile(path string, content []byte, m meta, attrs []string, validate string) error {
-	dir := filepath.Dir(path)
-	if attrs == nil {
-		if err := refuseLocked(path); err != nil {
-			return err
-		}
-	}
-	if err := refuseLockedDir(dir); err != nil {
+	e, err := walkTo(path)
+	if err != nil {
 		return err
 	}
-	// The name starts with a dot and contains one, so directories that skip
-	// such names, like sudoers.d, never read a half-written file.
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tend-*")
+	defer e.Close()
+	return e.write(path, content, m, attrs, validate)
+}
+
+// write is writeFile for the entry, which the config names path.
+func (e *entry) write(path string, content []byte, m meta, attrs []string, validate string) error {
+	uid, _, err := lookupIDs(m.Owner, m.Group)
+	if err != nil {
+		return err
+	}
+	old, err := e.openInode()
+	if err != nil {
+		return err
+	}
+	if old != nil {
+		defer old.Close()
+		if attrs == nil {
+			if err := refuseLockedFile(old); err != nil {
+				return err
+			}
+		}
+	}
+	if err := e.refuseLockedDir(); err != nil {
+		return err
+	}
+	tmp, err := e.temp()
 	if err != nil {
 		return err
 	}
@@ -525,10 +551,21 @@ func writeFile(path string, content []byte, m meta, attrs []string, validate str
 	if attrs != nil {
 		managed, want = attrFlags, attrBits(attrs)
 	}
-	if fi, err := lstat(path); err != nil {
-		return err
-	} else if fi != nil && fi.Mode().IsRegular() {
-		if err := keepInode(tmp, path, managed); err != nil {
+	acls := false
+	if old != nil {
+		if fi, err := old.Stat(); err != nil {
+			return err
+		} else if fi.Mode().IsRegular() {
+			if acls, err = e.keepsACLs(old, uid); err != nil {
+				return err
+			}
+			if err := keepInode(tmp, old, managed, acls); err != nil {
+				return err
+			}
+		}
+	}
+	if !acls {
+		if err := e.dropOthersACLs(tmp, uid); err != nil {
 			return err
 		}
 	}
@@ -548,25 +585,39 @@ func writeFile(path string, content []byte, m meta, attrs []string, validate str
 		}
 	}
 
+	// Until it has its owner and mode, the file is root's alone: its ACLs
+	// grant what its group's bits let them.
+	if err := tmp.Chmod(0o600); err != nil {
+		return named(err, path)
+	}
 	if _, err := tmp.Write(content); err != nil {
-		return err
+		return named(err, path)
 	}
 	if err := tmp.Sync(); err != nil {
+		return named(err, path)
+	}
+	// Where others can write the directory, they could open the file by its
+	// name: its owner gets it only once nothing is written or checked any more.
+	if e.shared == "" {
+		if err := applyMeta(tmp, m); err != nil {
+			return named(err, path)
+		}
+	}
+	if err := runValidate(validate, content, tmp, e, path, func(f *os.File) error { return applyMeta(f, m) }); err != nil {
 		return err
 	}
-	if err := applyMeta(tmp.Name(), m); err != nil {
-		return err
-	}
-	if err := runValidate(validate, tmp.Name(), path); err != nil {
-		return err
+	if e.shared != "" {
+		if err := applyMeta(tmp, m); err != nil {
+			return named(err, path)
+		}
 	}
 	var replaced lifted
-	if attrs != nil {
-		if replaced, err = liftLock(path); err != nil {
+	if attrs != nil && old != nil {
+		if replaced, err = liftLock(old); err != nil {
 			return err
 		}
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if err := e.rename(tmp.Name()); err != nil {
 		if rerr := replaced.restore(); rerr != nil {
 			return fmt.Errorf("%w; and %w", err, rerr)
 		}
@@ -585,15 +636,31 @@ func writeFile(path string, content []byte, m meta, attrs []string, validate str
 	return tmp.Close()
 }
 
-// runValidate runs a validate command on the new content of path, kept at
-// tmp: %s in it becomes the shell-quoted tmp.
-func runValidate(validate, tmp, path string) error {
+// runValidate runs a validate command on content, the new content of path,
+// kept in tmp beside e: %s in it becomes a shell-quoted path of tmp, so what
+// the content refers to beside it is found. Where someone besides root could
+// put another file there meanwhile, it is the path of a copy that has none of
+// its own, to which own gives the owner and mode of the new file: a command
+// that validate runs as the owner can read it, and nobody else can reach it.
+func runValidate(validate string, content []byte, tmp *os.File, e *entry, path string, own func(*os.File) error) error {
 	if validate == "" {
 		return nil
 	}
-	cmd := strings.ReplaceAll(validate, "%s", "'"+strings.ReplaceAll(tmp, "'", `'\''`)+"'")
-	if out, err := exec.Command("sh", "-c", cmd).CombinedOutput(); err != nil {
-		return &validateError{path: path, output: strings.TrimSpace(string(out)), err: err}
+	cmd := exec.Command("sh", "-c")
+	at, hint := e.beside(filepath.Base(tmp.Name())).path, ""
+	if e.shared != "" {
+		f, err := unnamedCopy(content, own)
+		if err != nil {
+			return fmt.Errorf("validate %s: %w", path, err)
+		}
+		defer f.Close()
+		cmd.ExtraFiles = []*os.File{f}
+		at = "/proc/self/fd/3" // the first of ExtraFiles
+		hint = fmt.Sprintf("\n%%s was a copy of the new content outside %s, as not only root can change that (%s): name other files by their full path, and switch users with su or runuser, as sudo closes the copy", filepath.Dir(e.path), e.shared)
+	}
+	cmd.Args = append(cmd.Args, strings.ReplaceAll(validate, "%s", "'"+strings.ReplaceAll(at, "'", `'\''`)+"'"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return &validateError{path: path, output: strings.TrimSpace(string(out)), hint: hint, err: err}
 	}
 	return nil
 }
@@ -601,11 +668,12 @@ func runValidate(validate, tmp, path string) error {
 // validateError is a validate command that rejected new content for path.
 type validateError struct {
 	path, output string
+	hint         string // about %s, shown after the output
 	err          error
 }
 
 func (e *validateError) Error() string {
-	return fmt.Sprintf("validate %s: %v\n%s", e.path, e.err, e.output)
+	return fmt.Sprintf("validate %s: %v\n%s%s", e.path, e.err, e.output, e.hint)
 }
 
 func (e *validateError) Unwrap() error { return e.err }
@@ -618,36 +686,84 @@ func concealOutput(c *resource.Ctx, path string, err error) error {
 	if !errors.As(err, &rejected) || !hidden(c, path) {
 		return err
 	}
-	return &validateError{path: rejected.path, output: "what the command printed is not shown: it can quote the file, which a resource marks sensitive", err: rejected.err}
+	return &validateError{path: rejected.path, output: "what the command printed is not shown: it can quote the file, which a resource marks sensitive", hint: rejected.hint, err: rejected.err}
 }
 
-// openText opens the regular file at path for reading, following symlinks,
-// without blocking on a FIFO. f is nil when nothing is at path; a dangling
-// symlink, a directory or any other non-regular file is an error.
-func openText(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
-	if errors.Is(err, fs.ErrNotExist) {
-		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%s is a symlink to a missing file", path)
-		}
-		return nil, nil
-	}
+// unnamedCopy is content in a file without a name, reached through its
+// descriptor alone, with the owner and mode that own gives it.
+func unnamedCopy(content []byte, own func(*os.File) error) (*os.File, error) {
+	f, err := os.CreateTemp("", "tend-validate-*")
 	if err != nil {
 		return nil, err
 	}
-	fi, err := f.Stat()
+	if err = os.Remove(f.Name()); err == nil {
+		_, err = f.Write(content)
+	}
+	if err == nil {
+		err = own(f)
+	}
 	if err != nil {
 		f.Close()
 		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		f.Close()
-		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
 	return f, nil
 }
 
-// readText reads a regular file, following symlinks. exists is false when
+// openTextAt reaches the file path names (walkToFile) and opens it, a regular
+// file. f is nil when nothing is there, and e too when its directory is
+// missing; a dangling symlink, a directory or any other non-regular file is
+// an error. The caller closes both.
+func openTextAt(path string) (e *entry, f *os.File, err error) {
+	e, err = walkToFile(path)
+	if err == nil {
+		if f, err = e.open(); err != nil {
+			e.Close()
+			return nil, nil, err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, err
+	}
+	if f != nil {
+		fi, err := f.Stat()
+		if err == nil && !fi.Mode().IsRegular() {
+			err = fmt.Errorf("%s is not a regular file", path)
+		}
+		if err != nil {
+			f.Close()
+			e.Close()
+			return nil, nil, err
+		}
+		return e, f, nil
+	}
+	fi, err := lstat(path)
+	switch {
+	case err != nil:
+	case fi != nil && fi.Mode()&os.ModeSymlink != 0:
+		err = fmt.Errorf("%s is a symlink to a missing file", path)
+	case fi != nil:
+		err = fmt.Errorf("%s is not a regular file", path)
+	default:
+		return e, nil, nil
+	}
+	if e != nil {
+		e.Close()
+	}
+	return nil, nil, err
+}
+
+// openText opens the regular file path names for reading, following a
+// symlink as walk does, without blocking on a FIFO. f is nil when nothing is
+// at path; a dangling symlink, a directory or any other non-regular file is
+// an error.
+func openText(path string) (*os.File, error) {
+	e, f, err := openTextAt(path)
+	if e != nil {
+		e.Close()
+	}
+	return f, err
+}
+
+// readText reads a regular file, as openText opens it. exists is false when
 // nothing is at path; a dangling symlink, a directory or any other
 // non-regular file is an error.
 func readText(path string) (content []byte, exists bool, err error) {
@@ -720,7 +836,7 @@ func removalRejected(path string, err error) error {
 	return err
 }
 
-// editFile replaces the file at path, symlinks followed, with what edit
+// editFile replaces the file path names (openTextAt), with what edit
 // returns for its content, atomically, keeping uid, gid, mode, xattrs,
 // label and flags. A missing file reaches edit as nil and is created with
 // newMeta and marked as tend's (markCreated), or is an error when newMeta
@@ -729,15 +845,12 @@ func removalRejected(path string, err error) error {
 // or directory, is refused; an edit that changes nothing is not.
 func editFile(path string, newMeta *idMeta, validate string, edit func(old []byte) ([]byte, error)) (created bool, err error) {
 	// A link stays a link: its target is what gets replaced.
-	target, err := filepath.EvalSymlinks(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		target = path
-	} else if err != nil {
-		return false, err
-	}
-	f, err := openText(target)
+	e, f, err := openTextAt(path)
 	if err != nil {
 		return false, err
+	}
+	if e != nil {
+		defer e.Close()
 	}
 	var old []byte
 	var fi os.FileInfo
@@ -761,71 +874,61 @@ func editFile(path string, newMeta *idMeta, validate string, edit func(old []byt
 	if f != nil && bytes.Equal(old, content) {
 		return false, nil
 	}
+	if e == nil {
+		return false, checkParent(path)
+	}
 	// A lock refuses writes, not edits that change nothing, such as adopting
 	// what a locked file already holds.
 	if f != nil {
-		flags, ok, err := fdFlags(f)
-		if err != nil {
+		if err := refuseLockedFile(f); err != nil {
 			return false, err
 		}
-		if ok {
-			if err := lockedError(target, flags); err != nil {
-				return false, err
-			}
-		}
 	}
-	dir := filepath.Dir(target)
-	if err := refuseLockedDir(dir); err != nil {
+	if err := e.refuseLockedDir(); err != nil {
 		return false, err
 	}
 
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".tend-*")
+	tmp, err := e.temp()
 	if err != nil {
 		return false, err
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
-	// Owner and mode while the file is empty; chown clears setuid, so the
-	// mode comes after it. A new file gets its directory's label.
+	// Owner and mode while the file is empty. A new file gets its directory's
+	// label.
+	m := newMeta
 	if f != nil {
-		st := fi.Sys().(*syscall.Stat_t)
-		if err := tmp.Chown(int(st.Uid), int(st.Gid)); err != nil {
-			return false, err
-		}
-		if err := tmp.Chmod(fi.Mode() & permBits); err != nil {
-			return false, err
-		}
-		if err := keepInode(tmp, target, 0); err != nil {
-			return false, err
-		}
+		st := statOf(fi)
+		m = &idMeta{UID: int(st.Uid), GID: int(st.Gid), Mode: fi.Mode() & permBits}
+	}
+	if err := m.apply(tmp); err != nil {
+		return false, named(err, path)
+	}
+	if f != nil {
+		err = keepInode(tmp, f, 0, true)
 	} else {
-		if err := tmp.Chown(newMeta.UID, newMeta.GID); err != nil {
-			return false, err
-		}
-		if err := tmp.Chmod(newMeta.Mode); err != nil {
-			return false, err
-		}
-		if err := markCreated(tmp); err != nil {
-			return false, err
-		}
+		err = markCreated(tmp)
+	}
+	if err != nil {
+		return false, named(err, path)
 	}
 	if _, err := tmp.Write(content); err != nil {
-		return false, err
+		return false, named(err, path)
 	}
 	if err := tmp.Sync(); err != nil {
+		return false, named(err, path)
+	}
+	if err := runValidate(validate, content, tmp, e, path, m.apply); err != nil {
 		return false, err
 	}
 	if err := tmp.Close(); err != nil {
-		return false, err
+		return false, named(err, path)
 	}
-	if err := runValidate(validate, tmp.Name(), path); err != nil {
-		return false, err
-	}
-	err = os.Rename(tmp.Name(), target)
-	if errors.Is(err, syscall.EBUSY) {
+	err = e.rename(tmp.Name())
+	if errors.Is(err, syscall.EBUSY) && f != nil {
 		// A bind-mounted file, such as a container's /etc/hosts: write it in
 		// place, so the inode keeps its metadata and label.
-		err = writeInPlace(target, content)
+		err = named(writeInPlace(fdDir(f), content), path)
 	}
 	if err != nil {
 		return false, err
@@ -925,17 +1028,63 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// sha256File hashes the file path names, reached by walkToFile.
 func sha256File(path string) (string, error) {
-	f, err := os.Open(path)
+	e, err := walkToFile(path)
 	if err != nil {
 		return "", err
 	}
+	defer e.Close()
+	f, err := e.open()
+	if err != nil {
+		return "", err
+	}
+	if f == nil {
+		return "", &fs.PathError{Op: "open", Path: path, Err: fs.ErrNotExist}
+	}
 	defer f.Close()
+	return sha256Of(f)
+}
+
+func sha256Of(r io.Reader) (string, error) {
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, r); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// openRegular opens the regular file at path and describes it. A link there
+// is not followed: it is an error, as anything else but a regular file is.
+// f is nil when nothing is there.
+func openRegular(path string) (f *os.File, fi os.FileInfo, err error) {
+	e, err := walkTo(path)
+	if isGone(err) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer e.Close()
+	if fi, err = e.lstat(); err != nil || fi == nil {
+		return nil, nil, err
+	}
+	if fi.Mode().IsRegular() {
+		if f, err = e.open(); err != nil || f == nil {
+			return nil, nil, err
+		}
+		if fi, err = f.Stat(); err != nil {
+			f.Close()
+			return nil, nil, err
+		}
+	}
+	if !fi.Mode().IsRegular() {
+		if f != nil {
+			f.Close()
+		}
+		return nil, nil, fmt.Errorf("%s exists but is not a regular file", path)
+	}
+	return f, fi, nil
 }
 
 // fileKind names a file type that is neither a regular file, a directory
@@ -955,57 +1104,39 @@ func fileKind(m os.FileMode) string {
 // lstat returns the file info, or nil when nothing exists at path,
 // including when something on the way is not a directory (ENOTDIR): a path
 // under a file that becomes a directory in the same apply does not exist
-// yet.
+// yet. The links on the way are followed as walkTo follows them.
 func lstat(path string) (os.FileInfo, error) {
+	e, err := walkTo(path)
+	if isGone(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer e.Close()
+	return e.lstat()
+}
+
+// lstatPlain is lstat with every link on the way followed, as the kernel
+// does, whoever made it. It is for a path through a descriptor (entry.at),
+// and for looking at what a tool that runs as a user keeps in their home,
+// where it follows their links: what that says of a file is no secret, and
+// root changes nothing by such a path.
+func lstatPlain(path string) (os.FileInfo, error) {
 	fi, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+	if isGone(err) {
 		return nil, nil
 	}
 	return fi, err
-}
-
-// isStill reports whether what is at path is of the kind a resource has
-// there, named what, so its removal may delete it. Something else that took
-// its place is not the resource's: it stays.
-func isStill(c *resource.Ctx, path, what string, is func(fs.FileMode) bool) (bool, error) {
-	fi, err := lstat(path)
-	if err != nil || fi == nil {
-		return false, err
-	}
-	if !is(fi.Mode()) {
-		c.Logf("keeping %s: it is no longer a %s", path, what)
-		return false, nil
-	}
-	return true, nil
 }
 
 // keepInode gives tmp what the file it replaces has besides content, owner
 // and mode: every extended attribute (ACLs, the SELinux label, user.*,
 // file capabilities) and the kept inode flags (FS_FL_USER_MODIFIABLE and
 // FS_NOCOW_FL), never the lock bits. Bits in managed are left as tmp has
-// them: the caller sets them. replaced is followed if it is a link, so
-// callers may pass /proc/self/fd/<n>. Nothing at replaced: tmp keeps what it
-// inherited from its directory.
-func keepInode(tmp *os.File, replaced string, managed uint32) error {
-	fi, err := os.Stat(replaced)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", replaced)
-	}
-	src, err := os.OpenFile(replaced, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	if err := copyFdXattrs(tmp, src, replaced); err != nil {
+// them: the caller sets them. Without acls, src's ACLs stay behind.
+func keepInode(tmp, src *os.File, managed uint32, acls bool) error {
+	if err := copyFdXattrs(tmp, src, src.Name(), acls); err != nil {
 		return err
 	}
 	from, ok, err := fdFlags(src)
@@ -1027,6 +1158,43 @@ func keepInode(tmp *os.File, replaced string, managed uint32) error {
 	return setFlags(tmp, target&^cur, cur&^target)
 }
 
+// keepsACLs reports whether what tend puts at the entry, as uid's, keeps the
+// ACLs of from: what is there, or what root just made there. Another user may
+// have set them, to read or write what tend keeps from them: who owns from,
+// or, when it is root's, who owns the entry's directory, whose default ACL it
+// inherited. What uid set stays, and what root did, in a directory that only
+// root can move.
+func (e *entry) keepsACLs(from *os.File, uid int) (bool, error) {
+	ffi, err := from.Stat()
+	if err != nil {
+		return false, err
+	}
+	dfi, err := e.dir.Stat()
+	if err != nil {
+		return false, err
+	}
+	owner, dir := int(statOf(ffi).Uid), int(statOf(dfi).Uid)
+	switch {
+	case owner != 0:
+		return owner == uid, nil
+	case e.shared == "":
+		return true, nil
+	case dir != 0:
+		return dir == uid, nil
+	}
+	// Others may write root's directory, but not move it.
+	return e.shared == e.writable, nil
+}
+
+// dropOthersACLs removes the ACLs of f, at the entry and about to be uid's,
+// unless keepsACLs says they stay.
+func (e *entry) dropOthersACLs(f *os.File, uid int) error {
+	if keep, err := e.keepsACLs(f, uid); keep || err != nil {
+		return err
+	}
+	return dropACLs(f)
+}
+
 // lockedError is the one error for a path whose flags hold a lock bit, and
 // nil when they hold none.
 func lockedError(path string, flags uint32) error {
@@ -1037,81 +1205,58 @@ func lockedError(path string, flags uint32) error {
 	return fmt.Errorf("%s is %s (chattr +%s): clear the flag, or manage it with attributes on its file or directory resource", path, what, letters)
 }
 
-// openInode opens a regular file or directory for its flags, without
-// following a final link. f is nil when nothing is at path or it is
-// something else: devices and FIFOs are never opened.
-func openInode(path string) (*os.File, error) {
-	fi, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() && !fi.IsDir() {
-		return nil, nil
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
-		return nil, nil // replaced meanwhile
-	}
-	return f, err
-}
-
 // readFlags returns path's inode flags, without following a final link.
 // ok is false when nothing is at path, it is neither a regular file nor a
 // directory, or its filesystem has no flags.
 func readFlags(path string) (flags uint32, ok bool, err error) {
-	f, err := openInode(path)
-	if err != nil || f == nil {
+	e, err := walkTo(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
 		return 0, false, err
 	}
-	defer f.Close()
-	return fdFlags(f)
+	defer e.Close()
+	return e.flags()
 }
 
-// refuseLocked returns lockedError for the first of paths that has a lock
-// bit. Paths readFlags reports !ok for pass, a link among them: a directory
-// reached through a link is refuseLockedDir's.
-func refuseLocked(paths ...string) error {
-	for _, p := range paths {
-		flags, ok, err := readFlags(p)
-		if err != nil {
-			return err
-		}
-		if ok {
-			if err := lockedError(p, flags); err != nil {
-				return err
-			}
-		}
+// refuseLockedFile returns lockedError when f, a regular file or directory,
+// has a lock bit.
+func refuseLockedFile(f *os.File) error {
+	flags, ok, err := fdFlags(f)
+	if err != nil || !ok {
+		return err
 	}
-	return nil
+	return lockedError(f.Name(), flags)
 }
 
-// refuseLockedDir is refuseLocked for a directory a writer creates, renames
-// or removes an entry in. dir is followed if it is a link, as the kernel
-// follows it (/var/run, or /lib on merged-/usr hosts), and the error names
-// the directory it reaches, which chattr takes. Nothing at dir passes: the
-// write fails with its own error.
-func refuseLockedDir(dir string) error {
-	reached, err := filepath.EvalSymlinks(dir)
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-		return nil
-	}
+// refuseLockedDir is refuseLockedFile for the entry's directory, in which a
+// writer creates, renames or removes an entry. The error names the
+// directory the walk reached, which chattr takes, not a link to it, such as
+// /var/run, or /lib on merged-/usr hosts.
+func (e *entry) refuseLockedDir() error {
+	d, err := e.openDir()
 	if err != nil {
 		return err
 	}
-	return refuseLocked(reached)
+	defer d.Close()
+	return refuseLockedFile(d)
 }
 
-// refuseLockedEntry refuses a write that replaces or removes path: path
-// itself (a final link is not followed: the link is what changes) and its
-// directory (refuseLockedDir).
-func refuseLockedEntry(path string) error {
-	if err := refuseLocked(path); err != nil {
+// refuseLocked refuses a write that replaces or removes the entry: what is
+// there (a link is not followed: it is what changes) and its directory
+// (refuseLockedDir).
+func (e *entry) refuseLocked() error {
+	flags, ok, err := e.flags()
+	if err != nil {
 		return err
 	}
-	return refuseLockedDir(filepath.Dir(path))
+	if ok {
+		if err := lockedError(e.path, flags); err != nil {
+			return err
+		}
+	}
+	return e.refuseLockedDir()
 }
 
 // lifted is the inode whose lock bits liftLock cleared, held open; the zero
@@ -1122,137 +1267,191 @@ type lifted struct {
 	lock uint32
 }
 
-// liftLock clears the lock bits of the regular file or directory at path,
-// if it has any, not following a final link. Nothing at path, no lock bit
-// or no flags support: nothing is done, and the lifted lock holds none.
-func liftLock(path string) (lifted, error) {
-	f, err := openInode(path)
-	if err != nil || f == nil {
+// liftLock clears the lock bits of the regular file or directory f, if it
+// has any. No lock bit or no flags support: nothing is done, and the lifted
+// lock holds none. f stays open until the lock is restored.
+func liftLock(f *os.File) (lifted, error) {
+	flags, ok, err := fdFlags(f)
+	if err != nil || !ok || flags&lockFlags == 0 {
 		return lifted{}, err
 	}
-	flags, ok, err := fdFlags(f)
-	if err == nil && ok && flags&lockFlags != 0 {
-		err = setFlags(f, 0, flags&lockFlags)
-		if err == nil {
-			return lifted{f: f, lock: flags & lockFlags}, nil
-		}
+	if err := setFlags(f, 0, flags&lockFlags); err != nil {
+		return lifted{}, err
 	}
-	f.Close()
-	return lifted{}, err
+	return lifted{f: f, lock: flags & lockFlags}, nil
 }
 
-// restore sets the lifted bits again on the inode and lets it go, unless no
-// link to it is left. Call it when the change fails, and after a change
-// that took the inode away from its path (renaming over it, removing it): a
-// hard link elsewhere, which tend does not manage, keeps its lock.
+// restore sets the lifted bits again on the inode, unless no link to it is
+// left. Call it when the change fails, and after a change that took the
+// inode away from its path (renaming over it, removing it): a hard link
+// elsewhere, which tend does not manage, keeps its lock.
 func (l lifted) restore() error {
 	if l.f == nil {
 		return nil
 	}
-	defer l.f.Close()
 	fi, err := l.f.Stat()
 	if err != nil {
 		return err
 	}
-	if fi.Sys().(*syscall.Stat_t).Nlink == 0 {
+	if statOf(fi).Nlink == 0 {
 		return nil
 	}
 	return setFlags(l.f, l.lock, 0)
 }
 
-// release lets the inode go as it is: the caller set its flags anew.
-func (l lifted) release() {
-	if l.f != nil {
-		l.f.Close()
+// removeFile removes the file or link at path, unless it or its directory is
+// locked; nothing there is no error.
+func removeFile(path string) error {
+	e, err := walkTo(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
 	}
+	if err != nil {
+		return err
+	}
+	defer e.Close()
+	return e.remove()
 }
 
-// removeFile removes the file or link at path, after refuseLockedEntry;
-// nothing there is no error.
-func removeFile(path string) error {
-	if err := refuseLockedEntry(path); err != nil {
+// remove is removeFile for the entry. It takes a name, not what is there:
+// other hard links keep that, whoever made them.
+func (e *entry) remove() error {
+	if err := e.refuseLocked(); err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	if err := os.Remove(e.at()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return named(err, e.path)
 	}
 	return nil
 }
 
-// refuseMounted fails when a file system is mounted at path or under it:
-// removing the tree would delete what that holds, and still fail at the
-// mount point.
+// refuseMounted fails when a file system is mounted at path, which has no
+// link on the way, or under it: removing the tree would delete what that
+// holds, and still fail at the mount point.
 func refuseMounted(path string) error {
 	content, err := os.ReadFile(mountinfoPath)
 	if err != nil {
 		return err
 	}
-	at := kernelPath(path)
 	for _, m := range parseMountinfo(content) {
-		if m.Point == at || strings.HasPrefix(m.Point, at+"/") {
+		if m.Point == path || strings.HasPrefix(m.Point, path+"/") {
 			return fmt.Errorf("tend does not delete %s while %s is mounted at %s: unmount it first", path, m.Source, m.Point)
 		}
 	}
 	return nil
 }
 
-// removeTree is os.RemoveAll after refuseLockedEntry and refuseMounted. An
-// entry inside that was locked by hand fails it with lockedError of that
-// entry, or of the directory that holds it: tend lifts no lock it did not
-// set. Entries removed before it stay removed.
+// removeTree removes what is at path with everything in it, unless it or
+// its directory is locked (refuseLocked) or something is mounted in it
+// (refuseMounted). An entry inside that was locked by hand fails it with
+// lockedError of that entry, or of the directory that holds it: tend lifts
+// no lock it did not set. Entries removed before it stay removed.
 func removeTree(path string) error {
-	if err := refuseLockedEntry(path); err != nil {
-		return err
-	}
-	if err := refuseMounted(path); err != nil {
-		return err
-	}
-	err := os.RemoveAll(path)
-	if err == nil || !errors.Is(err, fs.ErrPermission) {
-		return err
-	}
-	// Name what is locked among what is left.
-	var locked error
-	filepath.WalkDir(path, func(p string, d fs.DirEntry, werr error) error {
-		if werr != nil {
-			return nil
-		}
-		if flags, ok, _ := readFlags(p); ok {
-			locked = lockedError(p, flags)
-		}
-		if locked != nil {
-			return filepath.SkipAll
-		}
+	e, err := walkTo(path)
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
-	})
-	if locked != nil {
-		return locked
+	}
+	if err != nil {
+		return err
+	}
+	defer e.Close()
+	return e.removeAll()
+}
+
+// removeAll is removeTree for the entry.
+func (e *entry) removeAll() error {
+	if err := e.refuseLocked(); err != nil {
+		return err
+	}
+	if err := refuseMounted(e.path); err != nil {
+		return err
+	}
+	mount, err := mountID(e.dir)
+	if err != nil {
+		return err
+	}
+	err = e.removeOn(mount)
+	if errors.Is(err, fs.ErrPermission) {
+		// Name what is locked among what is left.
+		if locked := lockedUnder(e.at(), e.path); locked != nil {
+			return locked
+		}
 	}
 	return err
 }
 
-// readAttributes returns the names of path's flags among the four
-// attributes manages. A filesystem without flags is an error.
-func readAttributes(path string) ([]string, error) {
-	flags, ok, err := readFlags(path)
+// removeOn removes the entry with everything in it, all on the mount with the
+// ID mount. It looks at each directory it opened, not at paths: a user who
+// renames a directory above a mount point after refuseMounted carries the
+// mount along.
+func (e *entry) removeOn(mount string) error {
+	err := unix.Unlinkat(int(e.dir.Fd()), e.name, 0)
+	if err == nil || err == unix.ENOENT {
+		return nil
+	}
+	d, derr := e.openAsDir()
+	if isGone(derr) || errors.Is(derr, syscall.ELOOP) {
+		return &fs.PathError{Op: "unlink", Path: e.path, Err: err} // no directory
+	}
+	if derr != nil {
+		return derr
+	}
+	defer d.Close()
+	if on, err := mountID(d); err != nil {
+		return err
+	} else if on != mount {
+		return fmt.Errorf("tend does not delete %s: a file system is mounted there; unmount it first", e.path)
+	}
+	names, err := d.Readdirnames(-1)
+	if err != nil {
+		return named(err, e.path)
+	}
+	for _, n := range names {
+		if err := e.in(d, n).removeOn(mount); err != nil {
+			return err
+		}
+	}
+	if err := e.removeEmpty(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// mountID is the ID of the mount that f was opened on. st_dev does not tell
+// a bind mount from what is around it, and statx, which has the ID too, only
+// does from Linux 5.8 on.
+func mountID(f *os.File) (string, error) {
+	path := fmt.Sprintf("/proc/self/fdinfo/%d", f.Fd())
+	info, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.Lines(string(info)) {
+		if id, ok := strings.CutPrefix(line, "mnt_id:"); ok {
+			return strings.TrimSpace(id), nil
+		}
+	}
+	return "", fmt.Errorf("%s holds no mnt_id", path)
+}
+
+// readAttributes returns the names of the four flags f, a regular file or
+// directory, has, in table order, never nil, or an error when the
+// filesystem has no flags.
+func readAttributes(f *os.File) ([]string, error) {
+	flags, ok, err := fdFlags(f)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("%s: the filesystem does not support attributes", path)
+		return nil, fmt.Errorf("%s: the filesystem does not support attributes", f.Name())
 	}
 	return attrNames(flags), nil
 }
 
-// setAttributes sets exactly the four flags of names on path, a regular file
-// or directory, not following a final link. Call it with the lock lifted:
-// ext4 refuses any other change to an inode that stays immutable.
-func setAttributes(path string, names []string) error {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
+// setAttributes sets exactly the four flags of names on f, a regular file
+// or directory. Call it with the lock lifted: ext4 refuses any other change
+// to an inode that stays immutable.
+func setAttributes(f *os.File, names []string) error {
 	want := attrBits(names)
 	return setFlags(f, want, attrFlags&^want)
 }

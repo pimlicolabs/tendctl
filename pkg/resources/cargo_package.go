@@ -853,7 +853,7 @@ func cargoError(cargo string, err error) error {
 type cargoDir interface {
 	Name() string
 	Mkdir(name string, perm fs.FileMode) error
-	Lchown(name string, uid, gid int) error
+	OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error)
 	RemoveAll(name string) error
 	Close() error
 }
@@ -866,20 +866,28 @@ type linkedDir string
 func (d linkedDir) Name() string                              { return string(d) }
 func (d linkedDir) path(name string) string                   { return filepath.Join(string(d), name) }
 func (d linkedDir) Mkdir(name string, perm fs.FileMode) error { return os.Mkdir(d.path(name), perm) }
-func (d linkedDir) Lchown(name string, uid, gid int) error    { return os.Lchown(d.path(name), uid, gid) }
 func (d linkedDir) RemoveAll(name string) error               { return os.RemoveAll(d.path(name)) }
 func (d linkedDir) Close() error                              { return nil }
+func (d linkedDir) OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error) {
+	return os.OpenFile(d.path(name), flag, perm)
+}
 
-// mkdirIn makes the directory name in d, its owner's, unless it is there.
-func mkdirIn(d cargoDir, name string, owner account) error {
-	switch err := d.Mkdir(name, 0o755); {
-	case err == nil:
-		return d.Lchown(name, owner.UID, owner.GID)
-	case errors.Is(err, fs.ErrExist):
-		return nil
-	default:
+// mkdirIn makes the directory name in d, with mode perm less the umask, its
+// owner's. The owner is set through the directory itself: by name, the user
+// whose directory it is in could have something else there by then.
+func mkdirIn(d cargoDir, name string, perm fs.FileMode, owner account) error {
+	if err := d.Mkdir(name, perm); err != nil {
 		return err
 	}
+	f, err := d.OpenFile(name, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := justMade(f, filepath.Join(d.Name(), name), os.Geteuid()); err != nil {
+		return err
+	}
+	return f.Chown(owner.UID, owner.GID)
 }
 
 // cargoBuildDir makes a fresh directory for cargo to build in, tend-build
@@ -902,7 +910,7 @@ func cargoBuildDir(sc scope) (dir string, remove func() error, err error) {
 		}
 		d = r
 	}
-	if err := mkdirIn(d, ".cargo", a); err != nil {
+	if err := mkdirIn(d, ".cargo", 0o755, a); err != nil && !errors.Is(err, fs.ErrExist) {
 		d.Close()
 		return "", nil, err
 	}
@@ -915,11 +923,7 @@ func cargoBuildDir(sc scope) (dir string, remove func() error, err error) {
 		d.Close()
 		return "", nil, err
 	}
-	if err := d.Mkdir(name, 0o700); err != nil {
-		d.Close()
-		return "", nil, err
-	}
-	if err := d.Lchown(name, a.UID, a.GID); err != nil {
+	if err := mkdirIn(d, name, 0o700, a); err != nil {
 		remove()
 		return "", nil, err
 	}
@@ -1176,12 +1180,12 @@ func cargoBin(sc scope) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := os.OpenRoot(within)
+	r, err := openRoot(within)
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
-	if err := mkdirIn(r, rel, sc.Owner); err != nil {
+	if err := mkdirIn(r, rel, 0o755, sc.Owner); err != nil && !errors.Is(err, fs.ErrExist) {
 		return nil, err
 	}
 	return r.OpenRoot(rel)
@@ -1198,8 +1202,9 @@ func cargoPlaceholders(b *os.Root, owner account, bins []string) error {
 		if err != nil {
 			return err
 		}
+		err = f.Chown(owner.UID, owner.GID)
 		f.Close()
-		if err := b.Lchown(name, owner.UID, owner.GID); err != nil {
+		if err != nil {
 			return err
 		}
 	}

@@ -95,7 +95,7 @@ func TestFileAttributesLifecycle(t *testing.T) {
 	converged(t, File, c, s)
 
 	// Unmanaged: a content change keeps what is set, by hand too.
-	if err := setAttributes(path, []string{"nodump"}); err != nil {
+	if err := setAttributesAt(path, []string{"nodump"}); err != nil {
 		t.Fatal(err)
 	}
 	s.Content, s.Attributes = "three", nil
@@ -176,7 +176,7 @@ func TestDirectoryAttributesLifecycle(t *testing.T) {
 	// One that is there takes the spec's mode and flags, and goes with what
 	// it held.
 	mkTree(t, root, "d/held/x")
-	if err := setAttributes(path, []string{"nodump"}); err != nil {
+	if err := setAttributesAt(path, []string{"nodump"}); err != nil {
 		t.Fatal(err)
 	}
 	s.Attributes = []string{"noatime"}

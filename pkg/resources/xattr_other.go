@@ -12,9 +12,9 @@ import (
 // tend over ssh from a Mac, can embed it.
 var errXattr = errors.New("extended attributes are only supported on linux")
 
-func setXattr(path, name, value string) error { return errXattr }
+func setXattr(f *os.File, name, value string) error { return errXattr }
 
-func getXattr(path, name string) (string, error) { return "", errXattr }
+func getXattr(f *os.File, name string) (string, error) { return "", errXattr }
 
 func markCreated(f *os.File) error { return nil }
 
@@ -22,7 +22,9 @@ func createdByTend(path string) (bool, error) { return false, nil }
 
 func fdCreatedByTend(f *os.File) (bool, error) { return false, nil }
 
-func copyFdXattrs(dst, src *os.File, name string) error { return nil }
+func copyFdXattrs(dst, src *os.File, name string, acls bool) error { return nil }
+
+func dropACLs(f *os.File) error { return nil }
 
 func defaultACL(f *os.File) (bool, error) { return false, nil }
 

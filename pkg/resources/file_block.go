@@ -16,7 +16,7 @@ const fileBlockMarker = "# {mark} TEND MANAGED BLOCK"
 
 // FileBlockSpec is a block of lines between two marker lines in a text file.
 type FileBlockSpec struct {
-	Path         string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed. The file must exist when the block is added, unless create is set."`
+	Path         string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the block is added, unless create is set."`
 	Content      string `hcl:"content" json:"content" doc:"The lines between the markers. A final newline is added when missing; an empty content leaves only the markers."`
 	Marker       string `hcl:"marker,optional" json:"marker,omitempty" doc:"The marker line: {mark} becomes BEGIN on the first and END on the last. Each block in a file needs its own marker. Default \"# {mark} TEND MANAGED BLOCK\"."`
 	InsertAfter  string `hcl:"insert_after,optional" json:"insert_after,omitempty" doc:"Regular expression (Go RE2 syntax), matched against each line without its line break: a block that is not in the file yet goes after the last line that matches, or at the end of the file if none does. A match inside another block, from a line with BEGIN through the next line that reads the same with END in its place, puts it after that block: blocks never nest. A block already in the file stays where it is."`
@@ -24,7 +24,7 @@ type FileBlockSpec struct {
 	// Create, Validate and Sensitive are not observed: they guard writes
 	// and hide plans, and change nothing on the host.
 	Create    bool   `hcl:"create,optional" json:"create,omitempty" doc:"Create the file when it is missing, with mode 0644 and its directory's owner and group; the directory must exist. tend marks a file it creates with the extended attribute user.tend.created, and removing a block deletes such a file when nothing else is left in it and no other resource in the config manages it (a filesystem without user extended attributes keeps it, empty)."`
-	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file, also on removal; %s in it is the path of the new content, as in \"sshd -t -f %s\"."`
+	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file, also on removal; %s in it is the path of the new content, as in \"sshd -t -f %s\". Where not only root can write the directory, %s is a copy that has no files beside it: the guide on files, Files in users' homes, has the rules."`
 	Sensitive bool   `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the file's content in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off; plans show only the block's SHA-256. Set it on blocks that hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
 
 	// after and before are InsertAfter and InsertBefore, compiled.

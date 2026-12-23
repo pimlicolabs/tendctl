@@ -17,7 +17,7 @@ import (
 
 // SwapFileSpec is a swap file, turned on and listed in /etc/fstab.
 type SwapFileSpec struct {
-	Path   string `hcl:"path" json:"path" doc:"Absolute path of the swap file, such as \"/swapfile\". Its directory must exist, on ext4, XFS or Btrfs (where tend makes the file no-copy-on-write)."`
+	Path   string `hcl:"path" json:"path" doc:"Absolute path of the swap file, such as \"/swapfile\". Its directory must exist, be one that no other user than root can change, and be on ext4, XFS or Btrfs (where tend makes the file no-copy-on-write)."`
 	Size   string `hcl:"size,optional" json:"size,omitempty" doc:"Size in mebibytes or gibibytes: \"512M\", \"2G\". Required unless absent is set."`
 	Absent bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure no swap file is at path: one tend did not make is turned off, taken out of /etc/fstab and deleted. Removing the resource then changes nothing."`
 }
@@ -158,6 +158,11 @@ func (swapFileImpl) Update(c *resource.Ctx, s *SwapFileSpec, cur swapObserved, _
 // cur. A failure puts back /etc/fstab, and the file as cur shows it
 // (conventions 3.11).
 func convergeSwapFile(c *resource.Ctx, s *SwapFileSpec, cur swapObserved) error {
+	if !s.Absent {
+		if err := refuseMovableSwap(s.Path); err != nil {
+			return err
+		}
+	}
 	old, existed, err := readText(fstabPath)
 	if err != nil {
 		return err
@@ -172,6 +177,22 @@ func convergeSwapFile(c *resource.Ctx, s *SwapFileSpec, cur swapObserved) error 
 		err = convergeSwap(c, s.Path, now, cur, nil)
 	}
 	return errors.Join(append(errs, err)...)
+}
+
+// refuseMovableSwap refuses a swap file at path where someone besides root
+// could put another file in its place: mkswap, swapon and, at boot, systemd
+// take a path, and what is swapped out is the memory of every process.
+func refuseMovableSwap(path string) error {
+	e, err := walkTo(path)
+	if err != nil {
+		return err
+	}
+	defer e.Close()
+	who, err := e.swappedBy()
+	if err == nil && who != "" {
+		err = fmt.Errorf("%s could be swapped for another file (%s), and the memory of every process goes to it: choose a directory only root can change", path, who)
+	}
+	return err
 }
 
 // Delete turns the swap file off and deletes it with its fstab entries.
@@ -274,10 +295,18 @@ func chownChmod(path, owner, mode string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Chown(path, uid, -1); err != nil {
+	f, _, err := openRegular(path)
+	if err != nil {
 		return err
 	}
-	return os.Chmod(path, fileMode(mode))
+	if f == nil {
+		return fmt.Errorf("%s does not exist", path)
+	}
+	defer f.Close()
+	if err := f.Chown(uid, -1); err != nil {
+		return err
+	}
+	return f.Chmod(fileMode(mode))
 }
 
 // makeSwap makes a swap file of size at path, replacing what is there: a
@@ -289,19 +318,18 @@ func makeSwap(c *resource.Ctx, path, size string) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tend-*")
+	e, err := walkTo(path)
 	if err != nil {
 		return err
 	}
-	tmp, done := f.Name(), false
-	defer func() {
-		f.Close()
-		if !done {
-			os.Remove(tmp)
-		}
-	}()
-	btrfs, err := isBtrfs(dir)
+	defer e.Close()
+	f, err := e.temp()
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	defer os.Remove(f.Name()) // gone once renamed
+	btrfs, err := isBtrfs(fdDir(e.dir))
 	if err != nil {
 		return err
 	}
@@ -313,7 +341,7 @@ func makeSwap(c *resource.Ctx, path, size string) error {
 		}
 	}
 	if err := allocate(f, n); err != nil {
-		return fmt.Errorf("allocate %s: %w", tmp, err)
+		return fmt.Errorf("allocate %s: %w", path, err)
 	}
 	if err := f.Sync(); err != nil {
 		return err
@@ -321,14 +349,11 @@ func makeSwap(c *resource.Ctx, path, size string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if _, err := c.Exec("mkswap", tmp); err != nil {
+	// By its own path: only root can put another file there.
+	if _, err := c.Exec("mkswap", e.beside(filepath.Base(f.Name())).path); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	done = true
-	return nil
+	return e.rename(f.Name())
 }
 
 // writeZeros writes n zero bytes to f, for filesystems without fallocate.
@@ -364,8 +389,8 @@ func readSwap(path string) (swapObserved, error) {
 	if !fi.Mode().IsRegular() {
 		return swapObserved{}, refuse("not a regular file")
 	}
-	f, err := os.Open(path)
-	if err != nil {
+	f, fi, err := openRegular(path)
+	if err != nil || f == nil {
 		return swapObserved{}, err
 	}
 	defer f.Close()

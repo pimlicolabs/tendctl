@@ -1519,3 +1519,33 @@ func unnamedIDs(t *testing.T) (uid, gid int) {
 	t.Skip("no unnamed uid and gid")
 	return 0, 0
 }
+
+// What is extracted is what was hashed, whatever is written to the source
+// afterwards.
+func TestArchiveExtractsWhatItHashed(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	write(t, src, "good", 0o644)
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	f, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got, sum, err := copyHashed(r, f)
+	if err != nil || sum != sha256Hex([]byte("good")) {
+		t.Fatalf("%s, %v", sum, err)
+	}
+	defer got.Close()
+	write(t, src, "EVIL", 0o644)
+	if b, err := io.ReadAll(got); err != nil || string(b) != "good" {
+		t.Errorf("holds %q, %v", b, err)
+	}
+	if left := listTree(t, dir); left != "src" {
+		t.Errorf("left %s", left)
+	}
+}

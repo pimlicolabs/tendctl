@@ -191,20 +191,12 @@ func TestSetSystemSite(t *testing.T) {
 	}
 }
 
-func TestMayBuild(t *testing.T) {
-	for m, want := range map[fs.FileMode]bool{
-		fs.ModeDir | 0o755:                 false,
-		fs.ModeDir | 0o700:                 false,
-		fs.ModeDir | fs.ModeSticky | 0o777: false, // /tmp: an entry is its owner's
-		fs.ModeDir | 0o775:                 true,
-		fs.ModeDir | 0o757:                 true,
-	} {
-		if got := othersRename(m); got != want {
-			t.Errorf("%v: %v, want %v", m, got, want)
-		}
-	}
+func TestRefuseRootWork(t *testing.T) {
 	// Root's builds: refused in a user's directory, not where only root
 	// writes. Another user's are theirs to make.
+	relaxed := rootsAlone
+	rootsAlone = strictRootsAlone
+	t.Cleanup(func() { rootsAlone = relaxed })
 	dir := t.TempDir()
 	uid := os.Getuid()
 	if uid == 0 {
@@ -214,15 +206,18 @@ func TestMayBuild(t *testing.T) {
 		}
 	}
 	owner := userName(uint32(uid))
-	root := account{Name: "root"}
-	if err := mayBuild(filepath.Join(dir, "venv"), root); err == nil ||
-		err.Error() != fmt.Sprintf("parent directory %s is %s's, who could swap %s/venv for a link while root builds it: set user = %q, or choose a directory only root can change", dir, owner, dir, owner) {
-		t.Errorf("err = %v", err)
+	// The parent, or a directory above it, is the other user's.
+	for _, venv := range []string{filepath.Join(dir, "venv"), filepath.Join(dir, "sub", "venv")} {
+		os.MkdirAll(filepath.Dir(venv), 0o755)
+		err := refuseRootWork(venv, 0)
+		if want := fmt.Sprintf("%s could be swapped for a link while root works in it (%s owns ", venv, owner); err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("err = %v", err)
+		}
+		if err := refuseRootWork(venv, 1000); err != nil {
+			t.Error(err)
+		}
 	}
-	if err := mayBuild("/usr/venv", root); err != nil {
-		t.Error(err)
-	}
-	if err := mayBuild(filepath.Join(dir, "venv"), account{Name: "app", UID: 1000}); err != nil {
+	if err := refuseRootWork("/usr/venv", 0); err != nil {
 		t.Error(err)
 	}
 }
@@ -616,7 +611,7 @@ func TestPythonVenvDelete(t *testing.T) {
 	mkTree(t, venv, "pyvenv.cfg", "bin/python", "conf/pip.conf")
 	c.Managed[filepath.Join(venv, "conf/pip.conf")] = true
 	s := &PythonVenvSpec{Path: venv, Python: "python3", User: "root"}
-	if err := (venvImpl{}).Delete(c, s, struct{}{}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, placed{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := listTree(t, venv); got != "conf/ conf/pip.conf" {
@@ -626,7 +621,7 @@ func TestPythonVenvDelete(t *testing.T) {
 	outside := t.TempDir()
 	mkTree(t, outside, "precious")
 	mkTree(t, venv, "pyvenv.cfg", "lib>"+outside, "conf/stray>"+outside)
-	if err := (venvImpl{}).Delete(c, s, struct{}{}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, placed{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := listTree(t, venv) + "; " + listTree(t, outside); got != "conf/ conf/pip.conf; precious" {
@@ -634,7 +629,7 @@ func TestPythonVenvDelete(t *testing.T) {
 	}
 	clear(c.Managed)
 	os.RemoveAll(venv)
-	if err := (venvImpl{}).Delete(c, s, struct{}{}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, placed{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -643,7 +638,7 @@ func TestPythonVenvDelete(t *testing.T) {
 	var logs []string
 	c.Log = func(m string) { logs = append(logs, m) }
 	mkTree(t, venv, "data")
-	if err := (venvImpl{}).Delete(c, s, struct{}{}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, placed{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := listTree(t, venv); got != "data" || !slices.Equal(logs, []string{"keeping " + venv + ": it is no longer a Python virtual environment (no pyvenv.cfg)"}) {
@@ -653,7 +648,7 @@ func TestPythonVenvDelete(t *testing.T) {
 	for _, name := range []string{"file", "link"} {
 		logs = nil
 		p := filepath.Join(dir, name)
-		if err := (venvImpl{}).Delete(c, &PythonVenvSpec{Path: p, Python: "python3", User: "root"}, struct{}{}); err != nil {
+		if err := (venvImpl{}).Delete(c, &PythonVenvSpec{Path: p, Python: "python3", User: "root"}, placed{}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Lstat(p); err != nil || !slices.Equal(logs, []string{"keeping " + p + ": it is no longer a directory"}) {
@@ -681,14 +676,14 @@ func TestPythonVenvDeleteAgain(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(held, 0o755) })
 	c := &resource.Ctx{}
 	s := &PythonVenvSpec{Path: venv, Python: "python3", User: "root"}
-	if err := (venvImpl{}).Delete(c, s, struct{}{}); err == nil {
+	if err := (venvImpl{}).Delete(c, s, placed{}); err == nil {
 		t.Fatal("deleted a file in a directory it may not change")
 	}
 	if got := listTree(t, venv); got != "lib/ lib/held/ lib/held/file pyvenv.cfg" {
 		t.Fatalf("left %s", got)
 	}
 	os.Chmod(held, 0o755)
-	if err := (venvImpl{}).Delete(c, s, struct{}{}); err != nil {
+	if err := (venvImpl{}).Delete(c, s, placed{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(venv); !os.IsNotExist(err) {

@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -22,7 +21,7 @@ type FileSpec struct {
 	// Sensitive is not observed: it only hides the content in plans.
 	Sensitive bool `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the content in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off. Set it on files that hold secrets."`
 	// Validate is not observed: it guards writes and changes nothing.
-	Validate string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\"."`
+	Validate string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\". Where not only root can write the directory, %s is a copy that has no files beside it: the guide on files, Files in users' homes, has the rules."`
 	// Attributes has no omitempty: null (not managed) and [] (none set)
 	// differ.
 	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags, as chattr sets them: any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The file has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the file, then sets them again, and to remove it."`
@@ -79,7 +78,7 @@ type fileObserved struct {
 type fileImpl struct{}
 
 // File manages a regular file.
-var File = resource.Define[FileSpec, fileObserved, struct{}]("file",
+var File = resource.Define[FileSpec, fileObserved, placed]("file",
 	"A regular file with fixed content. Removing it deletes the file.",
 	true, fileImpl{})
 
@@ -90,20 +89,18 @@ func (fileImpl) OwnedFiles(_ *resource.Ctx, s *FileSpec) ([]string, error) {
 }
 
 func (fileImpl) Read(c *resource.Ctx, s *FileSpec) (fileObserved, bool, error) {
-	fi, err := lstat(s.Path)
-	if err != nil || fi == nil {
+	f, fi, err := openRegular(s.Path)
+	if err != nil || f == nil {
 		return fileObserved{}, false, err
 	}
-	if !fi.Mode().IsRegular() {
-		return fileObserved{}, false, fmt.Errorf("%s exists but is not a regular file", s.Path)
-	}
-	sum, err := sha256File(s.Path)
+	defer f.Close()
+	sum, err := sha256Of(f)
 	if err != nil {
 		return fileObserved{}, false, err
 	}
 	o := fileObserved{SHA256: sum, meta: statMeta(fi)}
 	if s.Attributes != nil {
-		if o.Attributes, err = readAttributes(s.Path); err != nil {
+		if o.Attributes, err = readAttributes(f); err != nil {
 			return fileObserved{}, false, err
 		}
 	}
@@ -121,7 +118,7 @@ func (fileImpl) Preview(c *resource.Ctx, s *FileSpec) (resource.Preview, error) 
 	if fi, err := lstat(s.Path); err != nil {
 		return resource.Preview{}, err
 	} else if fi != nil && fi.Mode().IsRegular() {
-		if current, err = os.ReadFile(s.Path); err != nil {
+		if current, _, err = readText(s.Path); err != nil {
 			return resource.Preview{}, err
 		}
 	}
@@ -137,38 +134,58 @@ func (fileImpl) SecretPaths(c *resource.Ctx, s *FileSpec) []string {
 	return followLinks(s.Path)
 }
 
-func (fileImpl) Create(c *resource.Ctx, s *FileSpec, _ *fileObserved) (struct{}, error) {
-	var none struct{}
+func (fileImpl) Create(c *resource.Ctx, s *FileSpec, _ *fileObserved) (placed, error) {
 	if err := checkParent(s.Path); err != nil {
-		return none, err
+		return placed{}, err
 	}
-	// A file whose attributes the spec manages may be locked: writeFile
-	// lifts it. One locked by hand is refused.
-	if s.Attributes == nil {
-		if err := refuseLocked(s.Path); err != nil {
-			return none, err
+	e, err := walkTo(s.Path)
+	if err != nil {
+		return placed{}, err
+	}
+	defer e.Close()
+	return e.placed(s.Path), concealOutput(c, s.Path, e.write(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate))
+}
+
+func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ placed) error {
+	if current.SHA256 == sha256Hex(s.bytes()) {
+		if done, err := setMeta(s.Path, s.meta(), s.Attributes); done || err != nil {
+			return err
 		}
 	}
-	if err := refuseLockedDir(filepath.Dir(s.Path)); err != nil {
-		return none, err
-	}
-	return none, concealOutput(c, s.Path, writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate))
+	return concealOutput(c, s.Path, writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate))
 }
 
-func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ struct{}) error {
-	if current.SHA256 != sha256Hex(s.bytes()) {
-		return concealOutput(c, s.Path, writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate))
+// setMeta gives the regular file at path its owner, group, mode and
+// attributes. done is false when the file is another user's than root and its
+// new owner: it stays as it is, to be replaced. That user may hold it open or
+// mapped, and would go on writing it once it is, say, root's and setuid.
+func setMeta(path string, m meta, attrs []string) (done bool, err error) {
+	f, fi, err := openRegular(path)
+	if err != nil {
+		return false, err
 	}
-	return withAttributes(s.Path, s.Attributes, func() error { return applyMeta(s.Path, s.meta()) })
+	if f == nil {
+		return false, fmt.Errorf("%s does not exist", path)
+	}
+	defer f.Close()
+	uid, _, err := lookupIDs(m.Owner, m.Group)
+	if err != nil {
+		return false, err
+	}
+	if owner := int(statOf(fi).Uid); owner != 0 && owner != uid {
+		return false, nil
+	}
+	return true, withAttributes(f, attrs, func() error { return applyMeta(f, m) })
 }
 
-func (fileImpl) Delete(c *resource.Ctx, s *FileSpec, _ struct{}) error {
-	if leftToAnother(c, s.Path) {
+func (fileImpl) Delete(c *resource.Ctx, s *FileSpec, d placed) error {
+	if leftToAnother(c, d.name(s.Path)) {
 		return nil
 	}
-	there, err := isStill(c, s.Path, "regular file", os.FileMode.IsRegular)
-	if err != nil || !there {
+	e, err := d.reach(c, s.Path, "regular file", os.FileMode.IsRegular)
+	if err != nil || e == nil {
 		return err
 	}
-	return removeUnlocked(s.Path, s.Attributes != nil, removeFile)
+	defer e.Close()
+	return e.removeUnlocked(s.Attributes != nil, e.remove)
 }

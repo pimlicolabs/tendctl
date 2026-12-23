@@ -17,11 +17,11 @@ import (
 // FileReplaceSpec is every match of a regular expression in a text file,
 // replaced.
 type FileReplaceSpec struct {
-	Path        string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed. The file must exist when the replacement is applied: tend never creates it."`
+	Path        string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the replacement is applied: tend never creates it."`
 	Regexp      string `hcl:"regexp" json:"regexp" doc:"Regular expression (Go RE2 syntax), matched against the whole file, not each line: ^ and $ match at the start and end of every line, and . does not match a line break unless (?s) is set. Every match is replaced. The replaced text must not change when replaced again, or the plan fails."`
 	Replacement string `hcl:"replacement" json:"replacement" doc:"Text that replaces each match: $1 or ${1} is a group's text, ${name} a named group's, $0 the whole match, $$ a $. In HCL, write ${1} as $${1}. An empty string deletes the matches."`
 	// Validate and sensitive are not observed: they guard and hide writes.
-	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file; %s in it is the path of the new content, as in \"sshd -t -f %s\"."`
+	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file; %s in it is the path of the new content, as in \"sshd -t -f %s\". Where not only root can write the directory, %s is a copy that has no files beside it: the guide on files, Files in users' homes, has the rules."`
 	Sensitive bool   `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the change in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off, and the ID shows only the replacement's SHA-256. Set it when the replacement or the lines around it hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
 
 	// re is Regexp compiled by Normalize, multi-line.
