@@ -25,8 +25,9 @@ longer matches the config:
 tend plan -c config/ --host deploy@web-1 --detailed-exitcode
 ```
 
-Exit code 3 means the host could not be reached, so a script can retry that and
-report the rest.
+Exit code 3 means the host could not be reached, or the connection to it broke,
+so a script can retry that and report the rest. When the CI system cancels a job,
+tend [stops the run on the host](/docs/how-it-works/#stopping-a-run) as well.
 
 ## Apply what was reviewed
 

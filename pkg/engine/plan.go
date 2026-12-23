@@ -395,6 +395,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 
 	p := &Plan{Drift: []Drift{}, Changes: []Change{}, names: names}
 	for _, it := range items {
+		if err := c.Err(); err != nil {
+			return nil, err
+		}
 		addr := it.res.Address()
 		// A path held until now by a record of another type, which leaves
 		// the config: that record goes first. When its removal deletes the
@@ -1009,6 +1012,18 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 		}
 	}
 	release()
+	// An apply that stopped before it reached a replacement left the old
+	// record deposed: it still goes before the item is created.
+	for _, it := range items {
+		if it.rec != nil || !it.typ.DeletesBeforeReplace() {
+			continue
+		}
+		for _, rec := range st.Deposed {
+			if !taken[rec] && rec.Address == it.res.Address() {
+				it.rec = rec
+			}
+		}
+	}
 	return taken
 }
 

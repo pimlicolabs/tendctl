@@ -967,6 +967,40 @@ func TestReplaceDeletesFirst(t *testing.T) {
 	}
 }
 
+// An apply that stops before it reaches a replacement that deletes first
+// leaves the next one the same replacement: the old key still goes first.
+func TestReplaceDeletesFirstAfterAStop(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, kvFirst{f.kv()})
+	f.apply(res(t, "a", "k1", "v1"))
+	a := res(t, "a", "k2", "v1")
+	a.DependsOn = []string{"kv.b"}
+	rs := []graph.Resource{res(t, "b", "b", "v"), a}
+	ctx, cancel := context.WithCancel(context.Background())
+	f.engine.OnEvent = func(e Event) {
+		if e.Kind == "done" {
+			cancel()
+		}
+	}
+	if _, err := f.engine.Apply(ctx, &graph.Graph{Resources: rs}, nil); err == nil {
+		t.Fatal("the apply was not stopped")
+	}
+	f.engine.OnEvent = nil
+	if f.host["b"] == "" || f.host["k1"] == "" {
+		t.Fatalf("host: %v", f.host)
+	}
+	f.calls = nil
+	if got := actions(f.apply(rs...)); got != "kv.a:replace" {
+		t.Errorf("plan: %s", got)
+	}
+	if got := strings.Join(f.calls, ", "); got != "delete k1, create k2" {
+		t.Errorf("calls: %s", got)
+	}
+	if p := f.plan(rs...); !p.Done() {
+		t.Errorf("not converged: %s", actions(p))
+	}
+}
+
 // kvLeft is the kv type with a Delete that leaves the key to the resources
 // in the config, and a Create that fails for the value "bad".
 type kvLeft struct{ kvFirst }

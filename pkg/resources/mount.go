@@ -442,7 +442,9 @@ func switchOnAutomount(c *resource.Ctx, s *MountSpec, top *mountInfo) (bool, err
 	why := ""
 	if slices.Contains(memoryFilesystems, top.FSType) {
 		why = "unmounting " + top.FSType + " would delete its files"
-	} else if out, err := unmount(c, s.Path, top); err != nil {
+	} else if out, err := unmount(c, s.Path, top); resource.Interrupted(err) {
+		return false, err
+	} else if err != nil {
 		why = "it cannot be unmounted now: " + execMessage(out, err)
 	} else {
 		return true, mountEntry(c, s.Path, s.Options)
@@ -600,14 +602,18 @@ func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string
 	if len(dropped) > 0 && !hasOption(options, "bind", "rbind") {
 		if memory {
 			why = "unmounting " + top.FSType + " would delete its files"
-		} else if out, err := unmount(c, path, top); err != nil {
+		} else if out, err := unmount(c, path, top); resource.Interrupted(err) {
+			return false, err
+		} else if err != nil {
 			why = "it cannot be unmounted now: " + execMessage(out, err)
 		} else {
 			_, err := c.Exec("mount", "--target", path)
 			return true, err
 		}
 	}
-	if out, err := c.Exec("mount", "-o", remountOptions(options), "--target", path); err != nil {
+	if out, err := c.Exec("mount", "-o", remountOptions(options), "--target", path); resource.Interrupted(err) {
+		return false, err
+	} else if err != nil {
 		if memory {
 			return false, fmt.Errorf("the kernel refuses to remount %s at %s with %s: %s; tend does not unmount it, which would delete its files: unmount it yourself, and the next apply mounts it with these options", top.FSType, path, fstabRedact(strings.Join(options, ",")), execMessage(out, err))
 		}

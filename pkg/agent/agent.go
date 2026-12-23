@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
@@ -40,6 +41,9 @@ type Message struct {
 	Error    string            `json:"error,omitempty"`
 	// PlanChanged is set with Error when the approved plan no longer matches.
 	PlanChanged bool `json:"plan_changed,omitempty"`
+	// Stopped is set with Error when the end of the agent's input stopped
+	// the run. Error says how far it came.
+	Stopped bool `json:"stopped,omitempty"`
 }
 
 // hostPath is systemd's default PATH. sudo's secure_path on the RHEL
@@ -75,17 +79,43 @@ func Facts(w io.Writer) error {
 	return send(w, Message{Facts: &f})
 }
 
+// ErrInputEnded is what ends a run that its controller stopped or left: the
+// error of a Message with Stopped starts with it.
+var ErrInputEnded = errors.New("the agent's input ended")
+
+// whileOpen returns a context that ends when in does.
+func whileOpen(ctx context.Context, in io.Reader) context.Context {
+	ctx, cancel := context.WithCancelCause(ctx)
+	go func() {
+		// All it can hold is the sudo password, when sudo asked for none.
+		io.Copy(io.Discard, in)
+		cancel(ErrInputEnded)
+	}()
+	return ctx
+}
+
 // Run executes "plan", "apply" or "import" with the input file at inputPath,
 // which it deletes once read.
-func Run(ctx context.Context, command, inputPath string, w io.Writer) error {
+//
+// The controller keeps in open for as long as the run is to go on. It closes
+// it to stop the run, and in ends as well when the controller dies or the
+// connection breaks: a run nobody waits for does not go on, holding the
+// host's lock. This needs no process ID, which could name another process by
+// the time a signal arrives, and no second command on the host.
+func Run(ctx context.Context, command, inputPath string, in io.Reader, w io.Writer) error {
 	hostEnv()
+	ctx = whileOpen(ctx, in)
+	// Once the connection is broken, writing to it must fail, not kill the
+	// agent while it stops. Ignoring the signal instead would make every
+	// command the agent runs ignore it.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	raw, err := os.ReadFile(inputPath)
 	os.Remove(inputPath)
 	if err != nil {
 		return send(w, Message{Error: fmt.Sprintf("read input: %v", err)})
 	}
-	var in Input
-	if err := json.Unmarshal(raw, &in); err != nil {
+	var input Input
+	if err := json.Unmarshal(raw, &input); err != nil {
 		return send(w, Message{Error: fmt.Sprintf("parse input: %v", err)})
 	}
 	e := &engine.Engine{
@@ -93,11 +123,11 @@ func Run(ctx context.Context, command, inputPath string, w io.Writer) error {
 		Store:    state.Store{Dir: state.DefaultDir},
 		OnEvent:  func(ev engine.Event) { send(w, Message{Event: &ev}) },
 	}
-	if in.Graph == nil {
+	if input.Graph == nil {
 		return send(w, Message{Error: "input has no graph"})
 	}
 	if command == "import" {
-		imported, err := e.Import(ctx, in.Graph, in.Import)
+		imported, err := e.Import(ctx, input.Graph, input.Import)
 		if err != nil {
 			return send(w, Message{Error: err.Error()})
 		}
@@ -106,14 +136,18 @@ func Run(ctx context.Context, command, inputPath string, w io.Writer) error {
 	var p *engine.Plan
 	switch command {
 	case "plan":
-		p, err = e.Plan(ctx, in.Graph)
+		p, err = e.Plan(ctx, input.Graph)
 	case "apply":
-		p, err = e.Apply(ctx, in.Graph, in.Approved)
+		p, err = e.Apply(ctx, input.Graph, input.Approved)
 	default:
 		return fmt.Errorf("unknown agent command %q", command)
 	}
 	if err != nil {
-		return send(w, Message{Error: err.Error(), PlanChanged: errors.Is(err, engine.ErrPlanChanged)})
+		return send(w, Message{
+			Error:       err.Error(),
+			PlanChanged: errors.Is(err, engine.ErrPlanChanged),
+			Stopped:     errors.Is(err, ErrInputEnded),
+		})
 	}
 	return send(w, Message{Plan: p})
 }

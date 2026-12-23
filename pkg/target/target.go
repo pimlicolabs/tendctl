@@ -13,6 +13,12 @@ import (
 )
 
 // Target is a host that tend manages.
+//
+// When a call's context ends, the run on the host stops: it interrupts the
+// command it is at, changes nothing more, keeps in the state what it had done,
+// and releases the lock. The call returns then, with an error that wraps
+// context.Cause of its context and says how far the run came, or without one
+// if the run was done by then.
 type Target interface {
 	// Facts gathers the host's facts, which configs evaluate against.
 	Facts(ctx context.Context) (facts.Facts, error)

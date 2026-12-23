@@ -522,3 +522,171 @@ func TestCommandSession(t *testing.T) {
 		}
 	}
 }
+
+// TestCommandInterrupted ends a run's context while a command runs: the
+// command gets a SIGINT and time to end by itself, and the commands after it,
+// an operation's way back, run.
+func TestCommandInterrupted(t *testing.T) {
+	defer func(d time.Duration) { interruptWait = d }(interruptWait)
+	interruptWait = time.Second
+	for _, tc := range []struct {
+		name, script string
+		ok           bool
+		out          string
+	}{
+		{"ends at once", "echo started; sleep 60; echo not here", false, "started"},
+		{"finishes what it is at", `trap 'echo finishing; sleep 0.3; echo finished; exit 0' INT; echo started; while :; do sleep 0.05; done`, true, "started\nfinishing\nfinished\n"},
+		{"fails after cleaning up", `trap 'echo cleaned; exit 3' INT; echo started; while :; do sleep 0.05; done`, false, "started\ncleaned"},
+		{"ignores it and is killed", `trap '' INT; echo started; sleep 60`, false, "started"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c := &Ctx{Context: WithInterrupt(ctx)}
+			time.AfterFunc(300*time.Millisecond, cancel)
+			start := time.Now()
+			out, err := c.Run(sh(tc.script))
+			if (err == nil) != tc.ok || out != tc.out {
+				t.Errorf("got %q, %v", out, err)
+			}
+			if took := time.Since(start); took > 10*time.Second {
+				t.Errorf("took %s", took)
+			}
+			if out, err := c.Run(sh("sleep 0.1; echo next")); err != nil || out != "next\n" {
+				t.Errorf("the next command: %q, %v", out, err)
+			}
+			// A timeout of the type's own still ends a command, and at once.
+			timed, stop := context.WithTimeout(c, 200*time.Millisecond)
+			defer stop()
+			if _, err := (&Ctx{Context: timed}).Run(sh("sleep 60")); err == nil {
+				t.Error("a command outlived its timeout")
+			}
+		})
+	}
+}
+
+// TestCommandInterruptedWhole: of an interrupted command nothing goes on, with
+// its output closed as well, wherever the work is done.
+func TestCommandInterruptedWhole(t *testing.T) {
+	defer func(d time.Duration) { interruptWait = d }(interruptWait)
+	for _, tc := range []struct {
+		name, script string
+		wait         time.Duration
+	}{
+		{"a child, with its output in a log", `exec >"$DIR/log" 2>&1; sh -c 'echo $$ >"$DIR/pid"; exec sleep 60'; touch "$DIR/after"`, time.Minute},
+		{"a background job", `sh -c 'echo $$ >"$DIR/pid"; exec sleep 60' >"$DIR/log" 2>&1 & wait`, time.Minute},
+		{"a background job that holds the output", `sh -c 'echo $$ >"$DIR/pid"; exec sleep 60' & wait`, time.Minute},
+		{"a background job of a script that is done", `sh -c 'echo $$ >"$DIR/pid"; exec sleep 60' &`, time.Minute},
+		{"a child that ignores it, with its output in a log", `exec >"$DIR/log" 2>&1; sh -c 'trap "" INT; echo $$ >"$DIR/pid"; exec sleep 60'; true`, 300 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			interruptWait = tc.wait
+			dir := t.TempDir()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			time.AfterFunc(500*time.Millisecond, cancel)
+			cmd := sh(tc.script)
+			cmd.Env = []string{"DIR=" + dir}
+			start := time.Now()
+			_, err := (&Ctx{Context: WithInterrupt(ctx)}).Run(cmd)
+			if !Interrupted(err) || !errors.Is(err, context.Canceled) {
+				t.Errorf("err = %v", err)
+			}
+			// How it ended is no answer to what it was run for.
+			if _, ok := errors.AsType[*exec.ExitError](err); ok {
+				t.Error("the error gives an exit status")
+			}
+			if took := time.Since(start); took > 10*time.Second {
+				t.Errorf("took %s", took)
+			}
+			b, _ := os.ReadFile(filepath.Join(dir, "pid"))
+			pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+			if pid == 0 {
+				t.Fatal("the work did not start")
+			}
+			defer syscall.Kill(pid, syscall.SIGKILL)
+			for deadline := time.Now().Add(2 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the work goes on")
+				}
+			}
+			if _, err := os.Stat(filepath.Join(dir, "after")); err == nil {
+				t.Error("the script went on")
+			}
+		})
+	}
+}
+
+// TestCommandLeavesDaemon: a command that does its work though it is
+// interrupted keeps the daemon it started, as in any run.
+func TestCommandLeavesDaemon(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	time.AfterFunc(500*time.Millisecond, cancel)
+	out, err := (&Ctx{Context: WithInterrupt(ctx)}).Run(sh(`trap 'exit 0' INT; sleep 60 >/dev/null 2>&1 & echo $!; wait`))
+	pid, _ := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || pid == 0 {
+		t.Fatalf("%q, %v", out, err)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Errorf("the daemon is gone: %v", err)
+	}
+}
+
+// TestCommandTimeoutAfterTheEnd: a timeout of a type's own holds for the
+// command that the end of the run interrupts, and for the ones after it.
+func TestCommandTimeoutAfterTheEnd(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	timed, stop := context.WithTimeout(WithInterrupt(ctx), time.Second)
+	defer stop()
+	time.AfterFunc(200*time.Millisecond, cancel)
+	c := &Ctx{Context: timed}
+	start := time.Now()
+	if _, err := c.Run(sh("trap '' INT; sleep 60")); !Interrupted(err) {
+		t.Errorf("err = %v", err)
+	}
+	if out, err := c.Run(sh("echo late")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("after the timeout: %q, %v", out, err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("took %s", took)
+	}
+}
+
+// TestCommandFinishes: a run that ends lets a command with Finish end by
+// itself, and the operation go on, but does not start one.
+func TestCommandFinishes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &Ctx{Context: WithInterrupt(ctx)}
+	time.AfterFunc(200*time.Millisecond, cancel)
+	cmd := sh("sleep 0.6; echo done")
+	cmd.Finish = true
+	for _, when := range []string{"while it runs", "the rest"} {
+		if out, err := c.Run(cmd); err != nil || out != "done\n" {
+			t.Errorf("%s: %q, %v", when, out, err)
+		}
+	}
+	c = &Ctx{Context: WithInterrupt(ctx)}
+	if out, err := c.Run(cmd); !errors.Is(err, context.Canceled) {
+		t.Errorf("started after the end: %q, %v", out, err)
+	}
+}
+
+// TestCommandTimeoutInARun: a timeout of a type's own kills the command, and
+// does not count as the end of the run.
+func TestCommandTimeoutInARun(t *testing.T) {
+	c := &Ctx{Context: WithInterrupt(context.Background())}
+	timed, stop := context.WithTimeout(c, 200*time.Millisecond)
+	defer stop()
+	start := time.Now()
+	if _, err := (&Ctx{Context: timed}).Run(sh("trap '' INT; sleep 60")); err == nil || time.Since(start) > 10*time.Second {
+		t.Errorf("err = %v after %s", err, time.Since(start))
+	}
+	timed, stop = context.WithTimeout(c, 0)
+	defer stop()
+	if _, err := (&Ctx{Context: timed}).Run(sh("true")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v", err)
+	}
+}

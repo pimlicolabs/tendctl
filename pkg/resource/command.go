@@ -2,6 +2,7 @@ package resource
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -35,6 +37,9 @@ type Command struct {
 	// Dir is the working directory. Empty: the user's home when User is set
 	// and the home is a directory, else "/"; without User, "/".
 	Dir string
+	// Finish lets the command end by itself when the run is stopped while it
+	// runs, for one that leaves the host broken when it is interrupted.
+	Finish bool
 }
 
 // Run runs the command and returns its combined output. A failure's error
@@ -46,7 +51,7 @@ func (c *Ctx) Run(cmd Command) (string, error) {
 	}
 	// One writer for both: the command's output keeps its order.
 	var out bytes.Buffer
-	if err := runGroup(p, &out, &out); err != nil {
+	if err := c.runGroup(p, cmd.Finish, &out, &out); err != nil {
 		text := strings.TrimSpace(out.String())
 		return text, commandError(cmd.Name, err, text)
 	}
@@ -60,14 +65,15 @@ func (c *Ctx) Run(cmd Command) (string, error) {
 //
 // A failure returns stdout with the error, which is "<name>: <exec error>"
 // then stderr and stdout, each trimmed, on lines of their own: errors.As
-// finds the *exec.ExitError, and CommandMissing works.
+// finds the *exec.ExitError, unless the command was Interrupted, and
+// CommandMissing works.
 func (c *Ctx) Output(cmd Command) (string, error) {
 	p, err := c.command(cmd)
 	if err != nil {
 		return "", err
 	}
 	var stdout, stderr bytes.Buffer
-	if err := runGroup(p, &stdout, &stderr); err != nil {
+	if err := c.runGroup(p, cmd.Finish, &stdout, &stderr); err != nil {
 		var printed []string
 		for _, text := range []string{stderr.String(), stdout.String()} {
 			if text = strings.TrimSpace(text); text != "" {
@@ -82,7 +88,7 @@ func (c *Ctx) Output(cmd Command) (string, error) {
 // command builds the process cmd describes, for Run and Output: they differ
 // only in where its output goes.
 func (c *Ctx) command(cmd Command) (*exec.Cmd, error) {
-	p := exec.CommandContext(c, cmd.Name, cmd.Args...)
+	p := exec.Command(cmd.Name, cmd.Args...)
 	if cmd.User == "" {
 		p.Dir = workDir(cmd.Dir, "", false)
 		// Environ adds PWD for Dir, replacing the agent's.
@@ -104,29 +110,121 @@ func (c *Ctx) command(cmd Command) (*exec.Cmd, error) {
 	return p, nil
 }
 
-// pipeDelay is how long a cancelled command's output is still read after its
-// process group was killed: a process that left the group can hold it open.
+// run is one plan or apply, found in its context and in every context a type
+// derives from that.
+type run struct {
+	context.Context
+	// interrupted is set once a command met the end of the context.
+	interrupted atomic.Bool
+}
+
+type runKey struct{}
+
+// WithInterrupt returns a context for the Ctx of one plan or apply. When ctx
+// ends, the command that runs then is interrupted, or the next one does not
+// start, and the operation fails as it does when that command fails by
+// itself (Interrupted tells the two apart). The commands after it run to their
+// end: they are the operation's way back, such as mounting again what it
+// unmounted, or the rest of it when the command did its work all the same.
+func WithInterrupt(ctx context.Context) context.Context {
+	return context.WithValue(ctx, runKey{}, &run{Context: ctx})
+}
+
+// interruptedError is the error of a command that the end of the run cut
+// short, or kept from starting. It hides an *exec.ExitError: how the command
+// ended then is no answer to what it was run for.
+type interruptedError struct {
+	err error
+	end error // of the run's context
+}
+
+func (e interruptedError) Error() string { return e.err.Error() }
+func (e interruptedError) Unwrap() error { return e.end }
+
+// Interrupted reports whether err is of a command that failed because the run
+// was stopped. A type that takes a failed command for an answer, such as "it
+// does not run", returns this error instead, so that the operation ends there.
+func Interrupted(err error) bool {
+	_, ok := errors.AsType[interruptedError](err)
+	return ok
+}
+
+// timeout is when a timeout of the type's own ends c, if it has one. The
+// deadline of the run is none: it ends the run.
+func (c *Ctx) timeout(r *run) (time.Time, bool) {
+	d, ok := c.Deadline()
+	if ok && r != nil {
+		if end, has := r.Deadline(); has && !d.Before(end) {
+			return time.Time{}, false
+		}
+	}
+	return d, ok
+}
+
+// mayStart returns why a command cannot start under c: its context has ended,
+// unless it did because the run did and an earlier command met that.
+func (c *Ctx) mayStart(r *run) error {
+	switch {
+	case c.Err() == nil:
+		return nil
+	case r == nil || r.Err() == nil:
+		return c.Err()
+	case !r.interrupted.Swap(true):
+		return interruptedError{r.Err(), r.Err()}
+	}
+	if d, ok := c.timeout(r); ok && !time.Now().Before(d) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// interruptWait is how long an interrupted command has to end before it is
+// killed. apt finishes the package it is at: killed there, it leaves a
+// database that needs repair by hand. Unit tests shorten it.
+var interruptWait = 2 * time.Minute
+
+// pipeDelay is how long the output of a command that ended or was killed is
+// still read: a process it left can hold it open.
 const pipeDelay = 2 * time.Second
 
-// runGroup runs p, made with a context, in a process group of its own, and
-// collects its output in stdout and stderr, which may be the same buffer.
-// When the context ends, the whole group is killed, so nothing p started,
-// such as the helper that umount waits for, goes on without it.
+// errLeft is the error of an interrupted command that ended well, but left
+// processes that went on writing its output.
+var errLeft = errors.New("what it left running was killed")
+
+// runGroup runs p in a process group of its own, and collects its output in
+// stdout and stderr, which may be the same buffer. p is done when it has
+// exited and its output has ended, which a child can hold open for longer.
 //
 // The group is in a session of its own too, without a terminal. In tend's
 // session it would be a background group, and a command that asks something
 // on the terminal, as git does for a password, would be stopped there for
 // good. Now it fails at once, as on a host reached over SSH.
 //
-// The output ends when the last process that holds it closes it, which a
-// child can do long after p. So p is waited for only then: Wait stops
-// watching the context, and until it runs, p's pid, which names the group,
-// is not given to another process.
-func runGroup(p *exec.Cmd, stdout, stderr *bytes.Buffer) error {
+// When c ends, the whole group is killed, so nothing p started, such as the
+// helper that umount waits for, goes on without it. When c ends because the
+// run does, the group first gets the interrupt a Ctrl-C sends, and
+// interruptWait to end by itself. A command that still succeeds did its work,
+// and is no failure. Of one that fails, nothing is left running: a shell's
+// background jobs ignore the interrupt. finish, and the way back after an
+// interrupt, get none: only a timeout of the type's own ends them.
+func (c *Ctx) runGroup(p *exec.Cmd, finish bool, stdout, stderr *bytes.Buffer) error {
+	r, _ := c.Value(runKey{}).(*run)
+	if err := c.mayStart(r); err != nil {
+		return err
+	}
+	if r != nil {
+		finish = finish || r.interrupted.Load()
+		defer func() {
+			if r.Err() != nil {
+				r.interrupted.Store(true)
+			}
+		}()
+	}
 	if p.SysProcAttr == nil {
 		p.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	p.SysProcAttr.Setsid = true
+	p.WaitDelay = pipeDelay // for its standard input
 	outPipe, err := p.StdoutPipe()
 	if err != nil {
 		return err
@@ -137,29 +235,80 @@ func runGroup(p *exec.Cmd, stdout, stderr *bytes.Buffer) error {
 	} else if pipes[stderr], err = p.StderrPipe(); err != nil {
 		return err
 	}
-	p.Cancel = func() error {
-		time.AfterFunc(pipeDelay, func() {
-			for _, pipe := range pipes {
-				pipe.Close()
-			}
-		})
-		err := syscall.Kill(-p.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
-	}
-	p.WaitDelay = pipeDelay // the same for its standard input
 	if err := p.Start(); err != nil {
 		return err
 	}
 	var readers sync.WaitGroup
 	for buf, pipe := range pipes {
-		// An error is the pipe closed by Cancel, which Wait reports.
+		// An error is the pipe closed below, after a kill.
 		readers.Go(func() { io.Copy(buf, pipe) })
 	}
-	readers.Wait()
-	return p.Wait()
+	// p is waited for only when it is done or killed: until then its pid,
+	// which names the group, is not given to another process.
+	exited, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		awaitExit(p.Process.Pid)
+		close(exited)
+	}()
+	go func() {
+		readers.Wait()
+		<-exited
+		close(done)
+	}()
+	signal := func(sig syscall.Signal) { syscall.Kill(-p.Process.Pid, sig) }
+
+	var patience, timeout <-chan time.Time
+	var left <-chan struct{} // exited, once p was interrupted
+	interrupted := false
+	var killed error // why, once p is to be killed
+	for ended, over := c.Done(), false; !over && killed == nil; {
+		select {
+		case <-done:
+			over = true
+		case <-timeout:
+			killed = context.DeadlineExceeded
+		case <-ended:
+			ended = nil
+			if r == nil || r.Err() == nil {
+				killed = c.Err()
+				break
+			}
+			// c no longer tells when its own timeout ends.
+			if d, ok := c.timeout(r); ok {
+				timeout = time.After(time.Until(d))
+			}
+			if !finish {
+				interrupted = true
+				signal(syscall.SIGINT)
+				patience, left = time.After(interruptWait), exited
+			}
+		case <-left:
+			patience, left = time.After(pipeDelay), nil
+		case <-patience:
+			killed = errLeft
+		}
+	}
+	if killed != nil {
+		signal(syscall.SIGKILL)
+		select {
+		case <-done:
+		case <-time.After(pipeDelay): // held by a process that left the group
+			for _, pipe := range pipes {
+				pipe.Close()
+			}
+			<-done
+		}
+	}
+	if err = p.Wait(); err == nil {
+		err = killed
+	}
+	if interrupted && err != nil {
+		// What is left of the group keeps its number from being given to
+		// another process, though p is gone.
+		signal(syscall.SIGKILL)
+		return interruptedError{err, r.Err()}
+	}
+	return err
 }
 
 // switchTo gives the process attributes that run a command as u: its uid,

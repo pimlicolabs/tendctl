@@ -56,6 +56,9 @@ func openFirewalld(c *resource.Ctx) (*fwd, error) {
 	f := &fwd{c: c, services: map[string][]string{}}
 	if systemdBooted() {
 		_, err := c.Exec("systemctl", "is-active", "--quiet", "firewalld")
+		if resource.Interrupted(err) {
+			return nil, err
+		}
 		f.running = err == nil
 	}
 	var err error

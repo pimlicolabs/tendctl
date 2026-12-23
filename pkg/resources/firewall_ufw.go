@@ -15,10 +15,12 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
-// ufw's files: its own settings, the defaults it reads with them, and the
-// saved user rules, IPv4 and IPv6.
+// ufwConf holds ufw's own settings. Unit tests point it elsewhere.
+var ufwConf = "/etc/ufw/ufw.conf"
+
+// The defaults ufw reads with its settings, and its saved user rules, IPv4
+// and IPv6.
 const (
-	ufwConf     = "/etc/ufw/ufw.conf"
 	ufwDefaults = "/etc/default/ufw"
 	ufwRules4   = "/etc/ufw/user.rules"
 	ufwRules6   = "/etc/ufw/user6.rules"
@@ -208,7 +210,7 @@ func ufwRun(c *resource.Ctx, args ...string) error {
 	out, err := c.Exec("ufw", "status")
 	// It fails where ufw cannot run, as in a container: off, it has nothing
 	// loaded there.
-	if err != nil && enabled {
+	if err != nil && (enabled || resource.Interrupted(err)) {
 		return err
 	}
 	switch loaded := err == nil && ufwStatusActive(out); {
