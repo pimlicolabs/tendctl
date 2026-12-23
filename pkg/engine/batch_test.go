@@ -153,6 +153,39 @@ func TestBatchEndsAtDependent(t *testing.T) {
 	}
 }
 
+// TestBatchEndsAtDependentOnBlock: a dependency on a for_each block is one on
+// each of its instances, also through one that does not change.
+func TestBatchEndsAtDependentOnBlock(t *testing.T) {
+	for _, before := range []string{"", "c=v"} {
+		f := batchFixture(t, nil)
+		config := func(list string) []graph.Resource {
+			rs := kvs(t, list)
+			for i, r := range rs {
+				switch r.Name {
+				case "a", "b":
+					rs[i].Name = `base["` + r.Name + `"]`
+				case "c":
+					rs[i].Name = `mid["c"]`
+				}
+			}
+			return rs
+		}
+		f.apply(config(before)...)
+		f.calls = nil
+		rs := config("a=v b=v c=v d=v e=v")
+		rs[2].DependsOn = []string{"kv.base"}
+		rs[3].DependsOn = []string{"kv.mid"}
+		f.apply(rs...)
+		want := "batch a+b, finish a, finish b, create c, batch d+e, finish d, finish e"
+		if before != "" {
+			want = "batch a+b, finish a, finish b, batch d+e, finish d, finish e"
+		}
+		if got := strings.Join(f.calls, ", "); got != want {
+			t.Errorf("before %q: calls\n got %s\nwant %s", before, got, want)
+		}
+	}
+}
+
 // TestBatchEndsAtAdopted: what was there before the apply stays out of a
 // batch, and is adopted.
 func TestBatchEndsAtAdopted(t *testing.T) {

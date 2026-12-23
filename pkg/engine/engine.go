@@ -315,14 +315,21 @@ func (pl *planned) batch(i int) []*item {
 		return nil
 	}
 	var items []*item
-	waits := map[string]bool{} // the addresses of items, and of what depends on them
+	waits := map[string]bool{} // the graph.Names of items, and of what depends on them
+	wait := func(it *item) {
+		for _, n := range graph.Names(it.res.Address()) {
+			waits[n] = true
+		}
+	}
 	for j, it := range pl.items[i:] {
 		if it.typ != first.typ || j > 0 && len(pl.steps[i+j]) > 0 {
 			break
 		}
 		after := slices.ContainsFunc(deps(it.res), func(addr string) bool { return waits[addr] })
 		if it.change == nil {
-			waits[it.res.Address()] = after
+			if after {
+				wait(it)
+			}
 			continue
 		}
 		if after {
@@ -332,7 +339,7 @@ func (pl *planned) batch(i int) []*item {
 			break
 		}
 		items = append(items, it)
-		waits[it.res.Address()] = true
+		wait(it)
 	}
 	return items
 }
