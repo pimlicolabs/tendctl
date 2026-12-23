@@ -15,9 +15,9 @@ import (
 )
 
 const (
-	// testLimit is the time one test gets: the longest take 7 minutes, and 14
-	// with a slow mirror.
-	testLimit = 15 * time.Minute
+	// testLimit is the time one test gets: the longest take 9 minutes, and 17
+	// on a slow droplet.
+	testLimit = 25 * time.Minute
 	// bootLimit is the time a droplet gets until tests can run on it.
 	bootLimit = 10 * time.Minute
 )
