@@ -380,8 +380,8 @@ func (c *cloud) leaveBuilders() {
 }
 
 // alone takes the lock of a builder that no run uses, says for how many
-// seconds none did, or 0 when none ever has, and keeps the lock until its
-// input ends.
+// seconds none did, or that none ever has, and keeps the lock until its input
+// ends.
 const alone = `mkdir -p e2e && cd e2e && exec 8>use.lock && flock -n 8 || { echo used; exit; }
 [ -e used ] && echo free $(($(date +%s) - $(stat -c %Y used))) || echo new
 cat >/dev/null`
