@@ -96,6 +96,13 @@ func (fileImpl) ID(s *FileSpec) string { return s.Path }
 
 func (fileImpl) Absent(s *FileSpec) bool { return s.Absent }
 
+func (fileImpl) GivesContent(s *FileSpec) ([]byte, string) {
+	if s.Absent {
+		return nil, ""
+	}
+	return s.bytes(), "sha256"
+}
+
 func (fileImpl) OwnedFiles(_ *resource.Ctx, s *FileSpec) ([]string, error) {
 	return []string{s.Path}, nil
 }

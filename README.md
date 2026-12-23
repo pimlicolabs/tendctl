@@ -166,6 +166,8 @@ pkg/config     HCL loader: directories of *.hcl -> graph
 pkg/facts      host facts
 pkg/target     local, SSH and Docker targets; the remote side of a run
 pkg/agent      the host side of a remote run (`tend agent`)
+pkg/provider   the contract of providers, programs that add resource types
+providers      tend's own: docker (images, containers, Compose projects...) and postgres
 cmd/tend       the tend binary
 internal/cli   the CLI: flags and rendering only
 internal/docs  generates the documentation's reference pages from the code
@@ -193,7 +195,7 @@ agent. To manage a host of another architecture, build for it and pass
 ## Testing
 
 ```sh
-go test ./pkg/... ./internal/...       # unit tests
+go test ./pkg/... ./internal/... ./providers/... # unit tests
 TEND_E2E=1 go test -timeout 60m ./e2e/ # containers of five distributions (needs Docker)
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
 ```
@@ -201,10 +203,13 @@ tend test -c examples/basic            # a config: apply in a container, then re
 The e2e tests run on containers of `ubuntu:24.04`, `debian:13`, `fedora:45`,
 `rockylinux/rockylinux:9` and `almalinux:10`, in parallel; `TEND_E2E_IMAGES`
 picks some, comma-separated. A test that only one family has, or that needs
-a real host, says so with `onHosts`.
+a real host, says so with `onHosts`. The Docker provider's tests run a Docker
+of their own in privileged containers, made from an image that the first run
+builds for each distribution.
 
 Containers do not run systemd, load kernel modules or mount filesystems.
-Every test, including those, runs on a sandbox droplet of any image:
+Every test, including those but not the Docker provider's, runs on a sandbox
+droplet of any image:
 
 ```sh
 SANDBOX_IMAGE=rockylinux-9-x64 scripts/sandbox test tend-dev-1 -run TestSystemd
