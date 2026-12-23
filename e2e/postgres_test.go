@@ -166,6 +166,7 @@ func TestPostgresRole(t *testing.T) {
 // TestPostgresStopped plans and removes a role while its server is down.
 func TestPostgresStopped(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.absent("postgresql*")
 		cfg := func(role string) *graph.Graph {
 			return h.graph("provider \"postgres\" {}\n" + role)
 		}
