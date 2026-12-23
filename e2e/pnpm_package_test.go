@@ -54,8 +54,9 @@ func pnpmSetup(h *host) {
 		case h.family == "debian":
 			pnpmApt(h, "nodejs", "npm")
 		case major == "8" || major == "9":
-			// Node.js 10 and 16 run no pnpm: the module stream of 22.
-			h.sh("dnf module enable -y -q nodejs:22 >/dev/null")
+			// Node.js 10 and 16 run no pnpm: the module stream of 22, whose
+			// nodejs brings no npm, so the stream does not stay enabled.
+			h.fixture("dnf module enable -y -q nodejs:22 >/dev/null", "dnf module reset -y -q nodejs >/dev/null")
 			fallthrough
 		default:
 			h.install("nodejs", "npm")
