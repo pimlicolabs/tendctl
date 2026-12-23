@@ -1,0 +1,14 @@
+#!/bin/sh
+# build-provider <name> <directory>
+#
+# Builds the provider in providers/<name> into a directory with the layout of a
+# release, for `tend --provider <name>=<directory>`.
+set -eu
+cd "$(dirname "$0")/.."
+name=$1
+mkdir -p "$2"
+dir=$(cd "$2" && pwd)
+go run "./providers/$name" schema > "$dir/schema.json"
+for arch in ${ARCHS:-amd64 arm64}; do
+  CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o "$dir/tend-$name-linux-$arch" "./providers/$name"
+done

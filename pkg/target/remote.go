@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +19,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/provider"
 )
 
 // AgentBinary returns the path of a tend binary built for a host's OS and
@@ -49,11 +49,14 @@ type Remote struct {
 	// SudoPassword is used when the login user is not root. Empty means
 	// sudo must not ask for a password.
 	SudoPassword string
+	// Providers finds the providers that graphs name.
+	Providers Providers
 
-	prepared bool
-	bin      string // agent path on the host
-	root     bool   // the login user is root
-	sudo     bool   // sudo took SudoPassword
+	goos, goarch string // of the host, once prepared
+	prepared     bool
+	bin          string // agent path on the host
+	root         bool   // the login user is root
+	sudo         bool   // sudo took SudoPassword
 }
 
 const remoteDir = "${HOME}/.cache/tend"
@@ -85,20 +88,26 @@ func (r *Remote) prepare(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read agent binary: %w", err)
 	}
-	sum := sha256.Sum256(bin)
-	r.bin = remoteDir + "/tend-" + hex.EncodeToString(sum[:])[:16]
-	if _, err := r.output(ctx, "test -x "+r.bin, nil); err != nil {
-		// cat ends well when the upload is cut short, by a cancel or a broken
-		// connection: only a whole binary becomes the agent.
-		tmp := r.bin + "." + nonce()
-		upload := fmt.Sprintf("umask 077 && mkdir -p %s && cat > %s && test $(wc -c < %s) -eq %d && chmod 700 %s && mv %s %s || { rm -f %s; exit 1; }",
-			remoteDir, tmp, tmp, len(bin), tmp, tmp, r.bin, tmp)
-		if _, err := r.output(ctx, upload, bytes.NewReader(bin)); err != nil {
-			return fmt.Errorf("upload agent to %s: %w", r.Transport, err)
-		}
+	r.bin = remoteDir + "/tend-" + provider.Sum(bin)[:16]
+	if err := r.upload(ctx, r.bin, bin); err != nil {
+		return fmt.Errorf("upload agent to %s: %w", r.Transport, err)
 	}
-	r.prepared = true
+	r.goos, r.goarch, r.prepared = goos, goarch, true
 	return nil
+}
+
+// upload makes sure the binary bin is on the host at path, whose name is made
+// of its hash.
+func (r *Remote) upload(ctx context.Context, path string, bin []byte) error {
+	if _, err := r.output(ctx, "test -x "+path, nil); err == nil {
+		return nil
+	}
+	// cat ends well when the upload is cut short, by a cancel or a broken
+	// connection: only a whole binary gets its name.
+	tmp := path + "." + nonce()
+	_, err := r.output(ctx, fmt.Sprintf("umask 077 && mkdir -p %s && cat > %s && test $(wc -c < %s) -eq %d && chmod 700 %s && mv %s %s || { rm -f %s; exit 1; }",
+		remoteDir, tmp, tmp, len(bin), tmp, tmp, path, tmp), bytes.NewReader(bin))
+	return err
 }
 
 // nonce names a file on the host that no other run uses.
@@ -177,6 +186,19 @@ func (r *Remote) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEvent func(engine.Event)) (*agent.Message, error) {
 	if err := r.prepare(ctx); err != nil {
 		return nil, err
+	}
+	var err error
+	if in.Providers, err = r.Providers.binaries(in.Graph, r.goos, r.goarch); err != nil {
+		return nil, err
+	}
+	for _, b := range in.Providers {
+		bin, err := os.ReadFile(b.Path)
+		if err == nil {
+			err = r.upload(ctx, remoteDir+"/"+agent.ProviderFile(b.SHA256), bin)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("upload provider %s to %s: %w", b.Name, r.Transport, err)
+		}
 	}
 	raw, err := json.Marshal(in)
 	if err != nil {

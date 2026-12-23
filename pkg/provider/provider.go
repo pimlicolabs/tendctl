@@ -1,0 +1,170 @@
+// Package provider adds resource types to tend from programs of their own.
+//
+// A provider is a binary that calls Main with types made by resource.Define.
+// tend copies it to the host, where the agent starts it and calls its types
+// through JSON lines on its standard input and output. Only the agent runs
+// providers: the controller reads their types from schema.json.
+//
+// A provider is for software with an API or server of its own. Its types find
+// what they manage by a stable ID, and know nothing of the host's files: of
+// resource.Ctx they have DataDir, Ignored, Logf, Once, Keep, RunValue and the
+// commands, and no interface that resource.Type.CoreOnly names.
+package provider
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+
+	"github.com/zclconf/go-cty/cty"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+)
+
+// Protocol is the version of the protocol, the schema included. tend and a
+// provider work together only when theirs are the same.
+const Protocol = 1
+
+// Schema describes a provider: what schema.json holds.
+type Schema struct {
+	Protocol int    `json:"protocol"`
+	Name     string `json:"name"`
+	Types    []Type `json:"types"`
+}
+
+// Type describes one of a provider's resource types.
+type Type struct {
+	Name        string      `json:"name"`
+	Doc         string      `json:"doc"`
+	Attributes  []Attribute `json:"attributes"`
+	Observed    []string    `json:"observed"`
+	Triggerable bool        `json:"triggerable"`
+}
+
+// Attribute is one attribute of a type's spec.
+type Attribute struct {
+	Name     string   `json:"name"`
+	Type     cty.Type `json:"type"`
+	Required bool     `json:"required"`
+	// Sensitive is set for a Secret.
+	Sensitive bool   `json:"sensitive,omitempty"`
+	Doc       string `json:"doc"`
+}
+
+// describe makes the schema of a provider, and refuses types that a provider
+// cannot have.
+func describe(name string, types []*resource.Type) (Schema, error) {
+	s := Schema{Protocol: Protocol, Name: name}
+	for _, t := range types {
+		if only := t.CoreOnly(); len(only) > 0 {
+			return s, fmt.Errorf("%s has what a provider's type cannot have: %s", t.Name, strings.Join(only, ", "))
+		}
+		d := Type{Name: t.Name, Doc: t.Doc, Attributes: []Attribute{}, Observed: t.ObservedAttributes(), Triggerable: t.Triggerable()}
+		for _, f := range resource.Fields(t.SpecType) {
+			ft := t.SpecType.Field(f.Index).Type
+			d.Attributes = append(d.Attributes, Attribute{
+				Name: f.Name, Type: f.Type, Required: f.Required, Doc: f.Doc,
+				Sensitive: ft == reflect.TypeFor[Secret]() || ft == reflect.TypeFor[*Secret](),
+			})
+		}
+		s.Types = append(s.Types, d)
+	}
+	return s, s.check()
+}
+
+// check reports what is wrong with the schema of a provider.
+func (s Schema) check() error {
+	switch {
+	case s.Protocol > Protocol:
+		return fmt.Errorf("it needs a newer tend: it speaks protocol %d, and this tend %d", s.Protocol, Protocol)
+	case s.Protocol < Protocol:
+		return fmt.Errorf("it is too old for this tend: it speaks protocol %d, and this tend %d", s.Protocol, Protocol)
+	case s.Name == "":
+		return errors.New("it has no name")
+	}
+	seen := map[string]bool{}
+	for _, t := range s.Types {
+		if !strings.HasPrefix(t.Name, s.Name+"_") {
+			return fmt.Errorf("its type %s must have a name that starts with %s_", t.Name, s.Name)
+		}
+		if seen[t.Name] {
+			return fmt.Errorf("it has the type %s twice", t.Name)
+		}
+		seen[t.Name] = true
+		if _, err := t.spec(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// spec is a struct type with the attributes of t, for evaluating a config:
+// an optional attribute is a pointer, nil when the config does not set it.
+func (t Type) spec() (reflect.Type, error) {
+	var fields []reflect.StructField
+	for i, a := range t.Attributes {
+		ty, err := goType(a.Type)
+		if err != nil {
+			return nil, fmt.Errorf("%s.%s: %w", t.Name, a.Name, err)
+		}
+		hcl, js := a.Name, a.Name
+		if !a.Required {
+			ty, hcl, js = reflect.PointerTo(ty), hcl+",optional", js+",omitempty"
+		}
+		fields = append(fields, reflect.StructField{
+			Name: fmt.Sprintf("F%d", i),
+			Type: ty,
+			Tag:  reflect.StructTag(fmt.Sprintf("hcl:%q json:%q doc:%q", hcl, js, a.Doc)),
+		})
+	}
+	return reflect.StructOf(fields), nil
+}
+
+// goType is the Go type of a spec's attribute.
+func goType(t cty.Type) (reflect.Type, error) {
+	switch {
+	case t == cty.String:
+		return reflect.TypeFor[string](), nil
+	case t == cty.Bool:
+		return reflect.TypeFor[bool](), nil
+	case t == cty.Number:
+		return reflect.TypeFor[float64](), nil
+	case t.IsListType(), t.IsMapType():
+		elem, err := goType(t.ElementType())
+		if err != nil {
+			return nil, err
+		}
+		if t.IsMapType() {
+			return reflect.MapOf(reflect.TypeFor[string](), elem), nil
+		}
+		return reflect.SliceOf(elem), nil
+	}
+	return nil, fmt.Errorf("a provider's attribute cannot be %s", t.FriendlyName())
+}
+
+// observed is a struct type with the names of what t observes.
+func (t Type) observed() reflect.Type {
+	var fields []reflect.StructField
+	for i, name := range t.Observed {
+		fields = append(fields, reflect.StructField{
+			Name: fmt.Sprintf("F%d", i),
+			Type: reflect.TypeFor[any](),
+			Tag:  reflect.StructTag(fmt.Sprintf("json:%q", name)),
+		})
+	}
+	return reflect.StructOf(fields)
+}
+
+// registry makes tend's types of the schema's, which ops runs.
+func (s Schema) registry(ops func(t Type, spec reflect.Type) resource.Operations) (resource.Registry, error) {
+	reg := resource.Registry{}
+	for _, t := range s.Types {
+		spec, err := t.spec()
+		if err != nil {
+			return nil, err
+		}
+		reg[t.Name] = resource.External(t.Name, t.Doc, spec, t.observed(), t.Triggerable, ops(t, spec))
+	}
+	return reg, nil
+}

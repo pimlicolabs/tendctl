@@ -153,6 +153,7 @@ type item struct {
 	res     graph.Resource
 	typ     *resource.Type
 	spec    any
+	stored  json.RawMessage // the spec as the state keeps it
 	id      string
 	live    map[string]any
 	exists  bool
@@ -263,6 +264,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
 		}
 		it := &item{res: r, typ: t, spec: spec, id: t.ID(spec), rec: st.Resources[r.Address()]}
+		if it.stored, err = t.Stored(c, r.Spec); err != nil {
+			return nil, fmt.Errorf("%s: %w", r.Address(), err)
+		}
 		key := r.Type + " " + it.id
 		if prev, ok := ids[key]; ok {
 			return nil, fmt.Errorf("%s and %s both manage %s %q: keep one", prev, r.Address(), r.Type, it.id)
@@ -1201,8 +1205,12 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 // it, not a change outside tend.
 func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[string]any) (was, now map[string]any, exists bool) {
 	spec, specChanged := it.spec, false
-	if !bytes.Equal(it.rec.Spec, it.res.Spec) {
-		if old, err := it.typ.Decode(it.rec.Spec); err == nil && !reflect.DeepEqual(old, it.spec) {
+	if !bytes.Equal(it.rec.Spec, it.stored) {
+		// Both as the state keeps them: one can have a digest where the
+		// config has a value.
+		old, err := it.typ.Decode(it.rec.Spec)
+		stored, serr := it.typ.Decode(it.stored)
+		if err == nil && serr == nil && !reflect.DeepEqual(old, stored) {
 			spec, specChanged = old, true
 		}
 	}
