@@ -26,8 +26,8 @@ const modulePath = "github.com/pimlicolabs/tendctl"
 const registry = "pkg/resources.Registry"
 
 // tools are the packages of programs that no host runs: the generator of the
-// site's reference, and this one.
-var tools = []string{"internal/docs", "e2e/pick"}
+// site's reference, the runner of the e2e tests, and this one.
+var tools = []string{"internal/docs", "scripts/e2e", "e2e/pick"}
 
 // shared is how many resource types may reach a declaration before it counts
 // as shared by all. The tests of so many types are most of the suite, and a
@@ -85,6 +85,16 @@ var engineTests = []string{
 	"TestCronJobRemovedWithoutItsMarker",
 	// Objects that the config must order.
 	"TestGroupUserOfItsNameComesAfter",
+}
+
+// pairs are the lifecycle tests of types that one test takes through their
+// lives together, so that none has the name of one: an image is pulled with a
+// login, and a container ties a network to a volume.
+var pairs = map[string]string{
+	"docker_image":   "TestDockerImageAndLogin",
+	"docker_login":   "TestDockerImageAndLogin",
+	"docker_network": "TestDockerNetworkAndVolume",
+	"docker_volume":  "TestDockerNetworkAndVolume",
 }
 
 // suite is what the source says about the e2e tests and what they cover.

@@ -16,7 +16,7 @@ func TestSuite(t *testing.T) {
 	}
 	for _, typ := range s.registered {
 		if s.lifecycle(typ) == "" {
-			t.Errorf("%s has no lifecycle test: name the test that creates, changes and removes one TestX or TestXLifecycle, after the type", typ)
+			t.Errorf("%s has no lifecycle test: name the test that creates, changes and removes one TestX or TestXLifecycle, after the type, or list it in pairs", typ)
 		}
 	}
 	core := s.core()

@@ -109,9 +109,12 @@ func (s *suite) core() map[string]bool {
 }
 
 // lifecycle is the test that takes a resource type through its life. It is
-// named after the type: TestFileBlockLifecycle or TestFileBlock for
-// file_block.
+// named after the type, TestFileBlockLifecycle or TestFileBlock for
+// file_block, or listed in pairs.
 func (s *suite) lifecycle(typ string) string {
+	if test := pairs[typ]; s.tests[test] != nil {
+		return test
+	}
 	name := "test" + strings.ReplaceAll(typ, "_", "")
 	for _, want := range []string{name + "lifecycle", name} {
 		for test := range s.tests {
