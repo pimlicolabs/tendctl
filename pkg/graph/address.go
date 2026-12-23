@@ -20,11 +20,14 @@ type Step struct {
 	Keyed      bool // it has a key, which can be empty
 }
 
-func (s Step) String() string {
+func (s Step) String() string { return s.Type + "." + s.Instance() }
+
+// Instance returns the step without its type: "<name>", or "<name>["<key>"]".
+func (s Step) Instance() string {
 	if s.Keyed {
-		return s.Type + "." + s.Name + "[" + strconv.Quote(s.Key) + "]"
+		return s.Name + "[" + strconv.Quote(s.Key) + "]"
 	}
-	return s.Type + "." + s.Name
+	return s.Name
 }
 
 // Module is the step of a module, or of all its copies.
