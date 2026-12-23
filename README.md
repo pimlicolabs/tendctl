@@ -202,17 +202,27 @@ agent. To manage a host of another architecture, build for it and pass
 
 ```sh
 go test ./...                          # unit tests
-TEND_E2E=1 go test -timeout 60m ./e2e/ # containers of five distributions (needs Docker)
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
+go run ./scripts/e2e -run '^TestFile'  # some e2e tests, on every image
+go run ./scripts/e2e                   # all of them: about 30 minutes and $3
 ```
 
-The e2e tests run on containers of `ubuntu:24.04`, `debian:13`, `fedora:45`,
-`rockylinux/rockylinux:9` and `almalinux:10`, as many at once as the machine
-has CPUs; `-parallel` sets another number. `TEND_E2E_IMAGES` picks some
-images, comma-separated. A test that only one family has, or that needs a real
-host, says so with `onHosts`. The Docker provider's tests run a Docker of their
-own in privileged containers, made from an image that the first run builds for
-each distribution.
+`scripts/e2e` runs the e2e tests on machines that it makes at DigitalOcean, as
+many as the work needs, and removes: droplets, and containers on builders. It
+needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in, and
+prints the time and the cost before it starts; `-n` stops there. A few tests
+take 3 to 5 minutes. `-on containers` and `-on droplets` run only a part,
+`-on debian:13,fedora-45` the containers of one image and the droplets of
+another.
+
+A test that fails runs again on a fresh host: it is reported as failed when it
+fails there too, and as flaky when it passes. A full run is also red for a test
+that no host ran, and lists the tests that skipped themselves and did not in the
+last full run. The output of each test is in `~/.cache/tend-e2e/runs`.
+
+A run leaves two builders for the next one. `go run ./scripts/e2e reap` deletes
+the builders that no run has used for half an hour, and what killed runs left:
+`scripts/e2e/tend-e2e-reap.timer` runs it for you.
 
 `go run ./e2e/pick` prints the tests that a change needs, everything since the
 tree left `origin/main`: those of the resource types that the changed functions
@@ -220,30 +230,22 @@ serve, or, for the engine and for what more than eight types share, a core set
 with a lifecycle test of every type.
 
 ```sh
-tests=$(go run ./e2e/pick) && TEND_E2E=1 go test -timeout 60m -run "^($(echo "$tests" | paste -sd '|' -))\$" ./e2e/
+tests=$(go run ./e2e/pick) && go run ./scripts/e2e -run "^($(echo "$tests" | paste -sd '|' -))\$"
 ```
 
 It finds the tests that go with a change, not every surprise: the whole suite
 still runs once for a batch of changes, and before a release.
 
-Containers do not run systemd, load kernel modules or mount filesystems.
-Every test, including those but not the Docker provider's, runs on a sandbox
-droplet of any image:
+A test says with `onHosts` where it can run: on one family only, on a real host,
+since containers do not run systemd, load kernel modules or mount filesystems,
+or in a container with Docker, as the Docker provider's do. To work on a test,
+run it in containers on your own machine, as many at once as it has CPUs, or on a
+droplet that you keep:
 
 ```sh
-SANDBOX_IMAGE=rockylinux-9-x64 scripts/sandbox test tend-dev-1 -run TestSystemd
-```
-
-`scripts/sandbox test` creates the droplet, runs the tests on it alone, and
-destroys it. To keep one for a while, `scripts/sandbox up tend-dev-1` prints
-its address (a "dev" user with password sudo), and the tests run on it with:
-
-```sh
-TEND_E2E=1 TEND_E2E_IMAGES=none TEND_E2E_SSH=dev@<address> \
-  TEND_E2E_SSH_OPTIONS="-i $HOME/.ssh/tend-sandbox -o UserKnownHostsFile=$HOME/.config/tend-sandbox/known_hosts" \
-  TEND_E2E_SUDO_PASSWORD=$(cat ~/.config/tend-sandbox/password) \
-  go test ./e2e/
-scripts/sandbox down tend-dev-1
+TEND_E2E=1 TEND_E2E_IMAGES=debian:13 go test -count=1 -run '^TestFileLifecycle$' ./e2e/
+go run ./scripts/e2e up tend-dev-1 rockylinux-9  # prints how to run tests on it
+go run ./scripts/e2e down tend-dev-1
 ```
 
 Lint: `gofmt -l . && go vet ./...`.
@@ -260,10 +262,10 @@ description or example, or a config in the documentation does not load.
 
 ## Releases
 
-Run the e2e tests on the commit first: nothing runs them for you. Then push a
-tag such as `v0.1.0`. GitHub runs the lint, the unit tests and the website's
-build, and publishes static binaries, `tend-linux-amd64` and
-`tend-linux-arm64`, with `SHA256SUMS`, as a GitHub release.
+Run the e2e tests on the commit first, with `go run ./scripts/e2e`: nothing runs
+them for you. Then push a tag such as `v0.1.0`. GitHub runs the lint, the unit
+tests and the website's build, and publishes static binaries, `tend-linux-amd64`
+and `tend-linux-arm64`, with `SHA256SUMS`, as a GitHub release.
 
 ## License
 
