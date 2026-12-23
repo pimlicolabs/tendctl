@@ -404,7 +404,15 @@ pnpm_package "esbuild" {
 func pnpmInOneApply(h *host, tools string, addrs ...string) {
 	h.t.Helper()
 	h.install("ca-certificates")
-	g := h.graph(tools + `
+	// The package comes first in the config: only its depends_on and its
+	// reference to the user put it last.
+	g := h.graph(`
+pnpm_package "semver" {
+  user       = user.dev.name
+  name       = "semver"
+  version    = "7.6.0"
+  depends_on = [directory.home, ` + addrs[len(addrs)-1] + `]
+}` + tools + `
 user "dev" {
   name = "tend-dev"
   home = "/home/tend-dev"
@@ -413,12 +421,6 @@ directory "home" {
   path  = "/home/tend-dev"
   owner = user.dev.name
   group = user.dev.name
-}
-pnpm_package "semver" {
-  user       = user.dev.name
-  name       = "semver"
-  version    = "7.6.0"
-  depends_on = [directory.home, ` + addrs[len(addrs)-1] + `]
 }`)
 	// Every resource changes, pnpm_package last when they are created and
 	// first when they are deleted.
