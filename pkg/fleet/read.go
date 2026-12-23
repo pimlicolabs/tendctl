@@ -1,0 +1,387 @@
+package fleet
+
+import (
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"unicode"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/convert"
+
+	"github.com/pimlicolabs/tendctl/pkg/config"
+)
+
+var fileSchema = &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
+	{Type: "host", LabelNames: []string{"name"}},
+	{Type: "locals"},
+}}
+
+var hostSchema = &hcl.BodySchema{Attributes: []hcl.AttributeSchema{
+	{Name: "ssh"},
+	{Name: "container"},
+	{Name: "config"},
+	{Name: "vars"},
+	{Name: "ssh_options"},
+	{Name: "sudo_password"},
+}}
+
+// notText is the error of a password without quotes. It does not say what is
+// there instead.
+const notText = "sudo_password must be a string in quotes"
+
+// reader reads one fleet file.
+type reader struct {
+	fleet *Fleet
+	// ctx is what expressions see.
+	ctx   *hcl.EvalContext
+	diags hcl.Diagnostics
+}
+
+// hostBlock is a host block and its attributes.
+type hostBlock struct {
+	*hcl.Block
+	attrs hcl.Attributes
+}
+
+// Load reads the fleet file at path. It connects to nothing. It always returns
+// a Fleet; after an error it is of no use.
+func Load(path string) (*Fleet, hcl.Diagnostics) {
+	r := &reader{fleet: &Fleet{Path: path}}
+	r.read()
+	return r.fleet, r.fleet.hide(r.diags)
+}
+
+func (r *reader) read() {
+	src, err := os.ReadFile(r.fleet.Path)
+	if err != nil {
+		r.fail(&hcl.Diagnostic{Severity: hcl.DiagError, Summary: fmt.Sprintf("the fleet file: %v", err)})
+		return
+	}
+	file, diags := hclsyntax.ParseConfig(src, r.fleet.Path, hcl.InitialPos)
+	if r.fail(diags...); diags.HasErrors() {
+		return
+	}
+	content, diags := file.Body.Content(fileSchema)
+	r.fail(diags...)
+	var hosts []hostBlock
+	for _, b := range content.Blocks.OfType("host") {
+		body, diags := b.Body.Content(hostSchema)
+		r.fail(diags...)
+		hosts = append(hosts, hostBlock{b, body.Attributes})
+	}
+	r.numberTexts(file, hosts)
+	locals := content.Blocks.OfType("locals")
+	for _, b := range locals {
+		attrs, _ := b.Body.JustAttributes() // config.Locals reports what is wrong
+		for _, name := range slices.Sorted(maps.Keys(attrs)) {
+			r.checkReferences(attrs[name].Expr)
+		}
+	}
+	if r.diags.HasErrors() {
+		return
+	}
+
+	fns := functions(filepath.Dir(r.fleet.Path))
+	values, diags := config.Locals(file, locals, fns)
+	if r.fail(diags...); diags.HasErrors() {
+		return
+	}
+	r.ctx = &hcl.EvalContext{Variables: map[string]cty.Value{"local": cty.ObjectVal(values)}, Functions: fns}
+	declared := map[string]hcl.Range{}
+	for _, b := range hosts {
+		name := b.Labels[0]
+		if prev, ok := declared[name]; ok {
+			r.errorf(b.DefRange, "host %q is already declared at %s", name, line(prev))
+			continue
+		}
+		declared[name] = b.DefRange
+		r.fleet.Hosts = append(r.fleet.Hosts, r.host(b))
+	}
+}
+
+func (r *reader) fail(diags ...*hcl.Diagnostic) { r.diags = append(r.diags, diags...) }
+
+func (r *reader) errorf(rng hcl.Range, format string, args ...any) {
+	r.fail(&hcl.Diagnostic{Severity: hcl.DiagError, Summary: fmt.Sprintf(format, args...), Subject: &rng})
+}
+
+func line(rng hcl.Range) string { return fmt.Sprintf("%s:%d", rng.Filename, rng.Start.Line) }
+
+// numberTexts refuses numbers that read otherwise than they are written, as
+// configs do, without quoting a password.
+func (r *reader) numberTexts(file *hcl.File, hosts []hostBlock) {
+	for _, d := range config.NumberTexts(file) {
+		for _, b := range hosts {
+			if a := b.attrs["sudo_password"]; a != nil && a.Expr.Range().Overlaps(*d.Subject) {
+				d.Summary = notText
+			}
+		}
+		r.fail(d)
+	}
+}
+
+// checkReferences reports a reference to anything but a local. It does not say
+// to what: a password without quotes is one.
+func (r *reader) checkReferences(expr hcl.Expression) bool {
+	for _, ref := range expr.Variables() {
+		if ref.RootName() != "local" || len(ref) < 2 {
+			r.errorf(ref.SourceRange(), "a fleet file can refer only to local.<name>")
+			return false
+		}
+	}
+	return true
+}
+
+// host reads a host block. What only reaching the host needs, such as an unset
+// variable in its password, is left to Host.Target, and what only its config
+// needs to Host.Config: neither concerns the other hosts.
+func (r *reader) host(b hostBlock) *Host {
+	h := &Host{Name: b.Labels[0], fleet: r.fleet}
+	if h.Name == "" || strings.HasPrefix(h.Name, "-") || strings.ContainsFunc(h.Name, func(c rune) bool { return c == ',' || unicode.IsSpace(c) }) {
+		r.errorf(b.LabelRanges[0], "%q is not a valid host name: it cannot be empty, start with - or have a comma or white space in it", h.Name)
+	}
+
+	ssh, bySSH := r.attribute(b, "ssh")
+	container, byContainer := r.attribute(b, "container")
+	switch {
+	case bySSH && byContainer:
+		r.errorf(b.DefRange, "host %q has both ssh and container: it is reached one way", h.Name)
+	case byContainer:
+		h.Container = r.destination(h, "container", container)
+	case bySSH:
+		h.SSH = r.destination(h, "ssh", ssh)
+	default:
+		h.SSH = h.Name
+	}
+	if v, ok := r.attribute(b, "ssh_options"); ok {
+		if !v.IsWhollyKnown() {
+			h.lacks = append(h.lacks, "ssh_options "+v.needs())
+		} else if h.sshOptions, ok = stringList(v.Value); !ok {
+			r.errorf(v.Range, `ssh_options must be a list of strings, such as ["-p", "2222"]`)
+		}
+	}
+	if v, ok := r.attribute(b, "sudo_password"); ok {
+		switch {
+		case !v.IsKnown():
+			h.lacks = append(h.lacks, "sudo_password "+v.needs())
+		case v.Type() != cty.String:
+			r.errorf(v.Range, notText)
+		default:
+			password := v.AsString()
+			h.sudoPassword = &password
+		}
+	}
+
+	before := len(r.diags)
+	h.Dirs = r.dirs(b)
+	if len(h.Dirs) == 0 && len(r.diags) == before {
+		r.errorf(b.DefRange, "host %q gets no config directory", h.Name)
+	}
+	h.Values = r.values(b)
+	return h
+}
+
+// attribute evaluates an attribute. It reports false for one that is absent,
+// null or an error.
+func (r *reader) attribute(b hostBlock, name string) (Value, bool) {
+	v, ok := r.evaluate(b, name)
+	if !ok {
+		return Value{}, false
+	}
+	return newValue(v, b.attrs[name].Expr.Range()), true
+}
+
+// evaluate is attribute, with the marks of the value.
+func (r *reader) evaluate(b hostBlock, name string) (cty.Value, bool) {
+	a := b.attrs[name]
+	if a == nil || !r.checkReferences(a.Expr) {
+		return cty.NilVal, false
+	}
+	v, diags := a.Expr.Value(r.ctx)
+	r.fail(diags...)
+	return v, !diags.HasErrors() && !v.IsNull()
+}
+
+// destination returns what the attribute called name says of how h is reached,
+// or "" when only Host.Target can say that it is an error.
+func (r *reader) destination(h *Host, name string, v Value) string {
+	h.hidden = v.Env || !v.IsKnown()
+	if !v.IsKnown() {
+		h.lacks = append(h.lacks, name+" "+v.needs())
+		return ""
+	}
+	text, err := convert.Convert(v.Value, cty.String)
+	if err != nil {
+		r.errorf(v.Range, "%s must be a string", name)
+		return ""
+	}
+	if text.AsString() == "" {
+		h.lacks = append(h.lacks, name+" is empty")
+	}
+	return text.AsString()
+}
+
+// stringList returns the strings of a list that is known.
+func stringList(v cty.Value) ([]string, bool) {
+	list, err := convert.Convert(v, cty.List(cty.String))
+	if err != nil {
+		return nil, false
+	}
+	var out []string
+	for it := list.ElementIterator(); it.Next(); {
+		_, e := it.Element()
+		if e.IsNull() {
+			return nil, false
+		}
+		out = append(out, e.AsString())
+	}
+	return out, true
+}
+
+// dirs returns the config directories that b names, each once.
+func (r *reader) dirs(b hostBlock) []Dir {
+	v, ok := r.attribute(b, "config")
+	if !ok {
+		return nil
+	}
+	if !v.IsWhollyKnown() {
+		r.errorf(v.Range, "config %s", v.needs())
+		return nil
+	}
+	paths, ok := stringList(v.Value)
+	if !ok {
+		r.errorf(v.Range, `config must be a list of directories, such as ["./base"]`)
+		return nil
+	}
+	var out []Dir
+	seen := map[string]bool{}
+	for i, path := range paths {
+		rng := elementRange(b.attrs["config"].Expr, i)
+		if !strings.HasPrefix(path, "./") && !strings.HasPrefix(path, "../") {
+			r.errorf(rng, `a config directory must be a path that starts with ./ or ../, such as "./base"`)
+			continue
+		}
+		dir := filepath.Join(filepath.Dir(r.fleet.Path), path)
+		real, err := r.openDir(dir)
+		if err != nil {
+			r.errorf(rng, "config directory %s: %v", path, err)
+			continue
+		}
+		if !seen[real] {
+			seen[real] = true
+			out = append(out, Dir{Path: dir, From: b.Labels[0]})
+		}
+	}
+	return out
+}
+
+// elementRange returns where the element of a list is written, or where the
+// list is when it is not written as one.
+func elementRange(expr hcl.Expression, i int) hcl.Range {
+	if elements, diags := hcl.ExprList(expr); !diags.HasErrors() && i < len(elements) {
+		return elements[i].Range()
+	}
+	return expr.Range()
+}
+
+// openDir checks a config directory, and returns where it really is.
+func (r *reader) openDir(path string) (string, error) {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".hcl") && r.fleet.is(filepath.Join(path, e.Name())) {
+			return "", fmt.Errorf("the fleet file %s is in it, and would be read as a config: give the config a directory of its own", r.fleet.Path)
+		}
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
+}
+
+// is reports whether path is the fleet file, under any name.
+func (f *Fleet) is(path string) bool {
+	if path == f.Path {
+		return true
+	}
+	a, err := os.Stat(f.Path)
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(path)
+	return err == nil && os.SameFile(a, b)
+}
+
+// values returns the values that b gives variables, by name.
+func (r *reader) values(b hostBlock) map[string]Value {
+	out := map[string]Value{}
+	v, ok := r.evaluate(b, "vars")
+	if !ok {
+		return out
+	}
+	expr := b.attrs["vars"].Expr
+	v, marks := v.Unmark() // a mark on the whole counts for each value
+	if !v.IsKnown() {
+		r.errorf(expr.Range(), "vars %s", newValue(v.WithMarks(marks), expr.Range()).needs())
+		return out
+	}
+	if !v.Type().IsObjectType() && !v.Type().IsMapType() {
+		r.errorf(expr.Range(), `vars must be an object, such as { domain = "example.com" }`)
+		return out
+	}
+	ranges := r.valueRanges(expr)
+	for name, v := range v.AsValueMap() {
+		rng, ok := ranges[name]
+		if !ok {
+			rng = expr.Range()
+		}
+		value := newValue(v.WithMarks(marks), rng)
+		value.From = b.Labels[0]
+		out[name] = value
+	}
+	return out
+}
+
+// valueRanges returns where the values of an object are written, by name, or
+// nothing when it is not written as one, such as local.common.
+func (r *reader) valueRanges(expr hcl.Expression) map[string]hcl.Range {
+	out := map[string]hcl.Range{}
+	pairs, diags := hcl.ExprMap(expr)
+	if diags.HasErrors() {
+		return out
+	}
+	for _, p := range pairs {
+		key, _ := p.Key.Value(r.ctx) // evaluated without an error before
+		key, _ = key.Unmark()
+		if key, err := convert.Convert(key, cty.String); err == nil && key.IsKnown() && !key.IsNull() {
+			out[key.AsString()] = p.Value.Range()
+		}
+	}
+	return out
+}
+
+// hide keeps what the fleet file says out of diags. A printed diagnostic shows
+// the lines that its Subject is in, which can hold a password, and the values
+// of the variables in its Expression.
+func (f *Fleet) hide(diags hcl.Diagnostics) hcl.Diagnostics {
+	for _, d := range diags {
+		if d.Subject != nil && f.is(d.Subject.Filename) {
+			if d.Summary == "Invalid template control keyword" {
+				d.Detail = "For the characters %{ in a text, write %%{." // HCL's quotes the text
+			}
+			d.Summary = line(*d.Subject) + ": " + d.Summary
+			d.Subject, d.Context = nil, nil
+		}
+		d.Expression, d.EvalContext = nil, nil
+	}
+	return diags
+}
