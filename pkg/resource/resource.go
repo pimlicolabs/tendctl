@@ -444,6 +444,9 @@ type Type struct {
 	// ObservedType is the struct the type observes the live resource as;
 	// plans compare, and ignore_changes names, its attributes.
 	ObservedType reflect.Type
+	// Provider is the SHA-256 of the provider binary that runs the type on
+	// this host, or "" for one of tend's own.
+	Provider string
 
 	decode  func(raw json.RawMessage) (any, error)
 	id      func(spec any) string
@@ -474,6 +477,8 @@ type Type struct {
 	deleteLast          bool
 	refills             bool
 	redirects           bool
+	// stored is set for External types.
+	stored func(c *Ctx, raw json.RawMessage) (json.RawMessage, error)
 	// checkRemovals is set for RemovalChecker types.
 	checkRemovals func(c *Ctx, recs []*state.Record) ([]RemovalCheck, error)
 	// conceal is set for Concealer types, concealID for IDConcealer types.
@@ -682,6 +687,14 @@ func (t *Type) Preview(c *Ctx, spec any) (Preview, error) {
 		return Preview{}, nil
 	}
 	return t.preview(c, spec)
+}
+
+// Stored returns raw, a spec from the config, as the state keeps it.
+func (t *Type) Stored(c *Ctx, raw json.RawMessage) (json.RawMessage, error) {
+	if t.stored == nil {
+		return raw, nil
+	}
+	return t.stored(c, raw)
 }
 
 // Decode parses and normalizes a spec.

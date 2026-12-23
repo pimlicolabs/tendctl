@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/provider"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
 )
 
@@ -724,5 +727,82 @@ file "x" {
 				t.Fatalf("errors %q do not contain %q", errs, c.want)
 			}
 		})
+	}
+}
+
+// testProviders has a provider "acme" with one type, acme_thing.
+func testProviders(t *testing.T) func(string) (resource.Registry, error) {
+	dir := write(t, map[string]string{"schema.json": fmt.Sprintf(`{"protocol": %d, "name": "acme", "types": [{
+  "name": "acme_thing", "doc": "A thing.", "observed": ["size"], "attributes": [
+    {"name": "name", "type": "string", "required": true, "doc": ""},
+    {"name": "size", "type": "number", "required": false, "doc": ""},
+    {"name": "tags", "type": ["list", "string"], "required": false, "doc": ""}]}]}`, provider.Protocol)})
+	return func(name string) (resource.Registry, error) {
+		r, err := provider.OpenRelease(name, dir)
+		if err != nil {
+			return nil, err
+		}
+		return r.Types()
+	}
+}
+
+func TestProviders(t *testing.T) {
+	// Layered directories can both declare the provider.
+	base := write(t, map[string]string{"a.hcl": "provider \"acme\" {}\n"})
+	dir := write(t, map[string]string{"b.hcl": `
+provider "acme" {}
+acme_thing "one" {
+  name = "one"
+  size = 5432
+  tags = []
+}
+acme_thing "two" {
+  for_each = ["x"]
+  name     = "${acme_thing.one.name}-${each.key}-${acme_thing.one.size}"
+}
+file "f" {
+  path    = "/f"
+  content = acme_thing.two["x"].name
+}
+removed {
+  from      = acme_thing.gone
+  on_remove = "forget"
+}`})
+	g, msg := load(t, Options{Dirs: []string{base, dir}, Facts: testFacts, Providers: testProviders(t)})
+	if msg != "" {
+		t.Fatal(msg)
+	}
+	if len(g.Providers) != 1 || g.Providers[0] != "acme" {
+		t.Errorf("the graph needs the providers %v", g.Providers)
+	}
+	one, _ := json.Marshal(spec(t, g, "acme_thing.one"))
+	if want := `{"name":"one","size":5432,"tags":[]}`; string(one) != want {
+		t.Errorf("got %s, want %s", one, want)
+	}
+	if two := spec(t, g, `acme_thing.two["x"]`); len(two) != 1 || two["name"] != "one-x-5432" {
+		t.Errorf("got %v", two)
+	}
+	if f := spec(t, g, "file.f"); f["content"] != "one-x-5432" {
+		t.Errorf("got %v", f)
+	}
+
+	// One that no resource needs is not in the graph.
+	g, msg = load(t, Options{Dirs: []string{base}, Facts: testFacts, Providers: testProviders(t)})
+	if msg != "" || len(g.Providers) != 0 {
+		t.Errorf("got %+v, %s", g, msg)
+	}
+
+	for config, want := range map[string]string{
+		`acme_thing "x" { name = "x" }`:                                 `Blocks of type "acme_thing" are not expected here`,
+		`provider "other" {}`:                                           "has the provider acme",
+		"provider \"acme\" {\n  url = \"x\"\n}":                         `An argument named "url" is not expected here`,
+		"provider \"acme\" {}\nacme_thing \"x\" {}":                     `The argument "name" is required`,
+		"provider \"acme\" {}\nacme_thing \"x\" {\n  nam = 1\n}":        `An argument named "nam" is not expected here`,
+		"removed {\n  from = acme_thing.x\n  on_remove = \"forget\"\n}": "needs its provider block",
+	} {
+		dir := write(t, map[string]string{"a.hcl": config + "\n"})
+		if _, msg := load(t, Options{Dirs: []string{dir}, Facts: testFacts, Providers: testProviders(t)}); !strings.Contains(msg, want) {
+			t.Errorf("%s\ngot %q, want %q", config, msg, want)
+		}
 	}
 }

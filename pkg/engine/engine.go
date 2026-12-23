@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
@@ -39,6 +40,8 @@ type Event struct {
 type Engine struct {
 	Registry resource.Registry
 	Store    state.Store
+	// Providers are the providers of the graph's resources (graph.Providers).
+	Providers []provider.Binary
 	// OnEvent receives progress; it may be nil.
 	OnEvent func(Event)
 }
@@ -80,6 +83,11 @@ func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
+	e, end, err := e.withProviders(st)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
 	var current string
 	pl, err := e.plan(e.newCtx(ctx, &current), g, st)
 	// Also without an error: a type can take a command that was stopped for
@@ -112,6 +120,11 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	if err != nil {
 		return nil, err
 	}
+	e, end, err := e.withProviders(st)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
 	var current string
 	c := e.newCtx(ctx, &current)
 	pl, err := e.plan(c, g, st)
@@ -242,7 +255,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	}
 	late := pl.steps[len(pl.items)]
 	if len(late) == 0 {
-		return pl.plan, nil
+		return pl.plan, e.pruneProviders(st)
 	}
 	for _, rec := range late {
 		if err := remove(rec); err != nil {
@@ -250,7 +263,10 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		}
 	}
 	dropLeft()
-	return pl.plan, e.Store.Save(st)
+	if err := e.Store.Save(st); err != nil {
+		return pl.plan, err
+	}
+	return pl.plan, e.pruneProviders(st)
 }
 
 // deleteRecord deletes (or forgets) a resource and removes its record, or
@@ -520,7 +536,8 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		Type:      it.res.Type,
 		ID:        it.id,
 		Ownership: own,
-		Spec:      it.res.Spec,
+		Provider:  it.typ.Provider,
+		Spec:      it.stored,
 		Observed:  live,
 		Data:      data,
 		DependsOn: deps(it.res),
@@ -553,7 +570,7 @@ func (e *Engine) refreshRecord(st *state.State, it *item) error {
 func refreshed(it *item) (state.Record, bool, error) {
 	rec := *it.rec
 	rec.Ownership = it.ownership
-	rec.Spec, rec.DependsOn, rec.Triggers, rec.Lifecycle = it.res.Spec, deps(it.res), it.res.Triggers, it.res.Lifecycle
+	rec.Provider, rec.Spec, rec.DependsOn, rec.Triggers, rec.Lifecycle = it.typ.Provider, it.stored, deps(it.res), it.res.Triggers, it.res.Lifecycle
 	rec.Observed = map[string]any{}
 	maps.Copy(rec.Observed, it.live)
 	keepIgnored(it.res.Lifecycle, rec.Observed, it.rec.Observed, it.desired)

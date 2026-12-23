@@ -19,6 +19,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
@@ -97,11 +98,13 @@ type flags struct {
 	container string
 	stateDir  string
 	agentBins []string
+	providers []string
 }
 
 func (f *flags) addConfig(cmd *cobra.Command) {
 	cmd.Flags().StringArrayVarP(&f.dirs, "config", "c", []string{"."}, "config directory; repeat to layer directories into one graph")
 	cmd.Flags().StringArrayVar(&f.vars, "var", nil, "set a variable: --var name=value (or set TEND_VAR_name in the environment)")
+	cmd.Flags().StringArrayVar(&f.providers, "provider", nil, "directory with the release of a provider that the config declares: --provider name=./dir")
 }
 
 func (f *flags) addTarget(cmd *cobra.Command) {
@@ -124,6 +127,23 @@ func (f *flags) varMap() (map[string]string, error) {
 	return m, nil
 }
 
+// releases opens the providers the flags name.
+func (f *flags) releases() (target.Providers, error) {
+	out := target.Providers{}
+	for _, p := range f.providers {
+		name, dir, ok := strings.Cut(p, "=")
+		if !ok {
+			return nil, fmt.Errorf("--provider %q: expected name=directory", p)
+		}
+		r, err := provider.OpenRelease(name, dir)
+		if err != nil {
+			return nil, fmt.Errorf("--provider %s: %w", name, err)
+		}
+		out[name] = r
+	}
+	return out, nil
+}
+
 // target builds the target the flags name. Over SSH, a login user that is
 // not root uses sudo with the password in TEND_SUDO_PASSWORD, or without a
 // password when it is unset.
@@ -136,6 +156,10 @@ func (f *flags) target() (target.Target, error) {
 		}
 		bins[k] = v
 	}
+	providers, err := f.releases()
+	if err != nil {
+		return nil, err
+	}
 	switch {
 	case f.host != "" && f.container != "":
 		return nil, errors.New("--host and --container cannot be used together")
@@ -144,16 +168,21 @@ func (f *flags) target() (target.Target, error) {
 			Transport:    &target.SSH{Destination: f.host, Options: f.sshOpts},
 			Binary:       target.SelfBinary(bins),
 			SudoPassword: os.Getenv("TEND_SUDO_PASSWORD"),
+			Providers:    providers,
 		}, nil
 	case f.container != "":
-		return &target.Remote{Transport: &target.Docker{Container: f.container}, Binary: target.SelfBinary(bins)}, nil
+		return &target.Remote{Transport: &target.Docker{Container: f.container}, Binary: target.SelfBinary(bins), Providers: providers}, nil
 	}
-	return &target.Local{StateDir: f.stateDir}, nil
+	return &target.Local{StateDir: f.stateDir, Providers: providers}, nil
 }
 
 // load evaluates the config; nil facts only checks it.
 func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 	vars, err := f.varMap()
+	if err != nil {
+		return nil, err
+	}
+	providers, err := f.releases()
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +192,7 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 			env[strings.TrimPrefix(name, "TEND_VAR_")] = val
 		}
 	}
-	res, diags := config.Load(config.Options{Dirs: f.dirs, Vars: vars, EnvVars: env, Facts: fs, Registry: resources.Registry()})
+	res, diags := config.Load(config.Options{Dirs: f.dirs, Vars: vars, EnvVars: env, Facts: fs, Registry: resources.Registry(), Providers: providers.Types})
 	if len(diags) > 0 {
 		files := map[string]*hcl.File{}
 		if res != nil {
