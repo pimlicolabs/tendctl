@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -931,6 +932,43 @@ python_venv "app" {
 	})
 }
 
+// TestPythonVenvIgnoredPythonUpgradedSince: an earlier resource of the apply
+// puts another Python at the ignored python, and the environment with its
+// packages stays.
+func TestPythonVenvIgnoredPythonUpgradedSince(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tester")
+		pvPython(h)
+		const venv, python, upgraded = "/opt/tend-ignored-late", "/opt/tend-ignored-python", "/opt/tend-ignored-upgraded"
+		h.fixture("printf '#!/bin/sh\\nexec python3 \"$@\"\\n' > "+python+" && chmod 755 "+python, "rm -f "+python+" "+upgraded)
+		cfg := func(before, after string, systemSite bool) *graph.Graph {
+			return h.graph(before + fmt.Sprintf(`
+python_venv "app" {
+  path                 = %q
+  python               = %q
+  user                 = "tester"
+  system_site_packages = %v
+  depends_on           = [%s]
+
+  lifecycle {
+    ignore_changes = ["python"]
+  }
+}`, venv, python, systemSite, after))
+		}
+		h.apply(cfg("", "", false))
+		pvMarker(h, venv, "tester")
+		// It says it is 3.1, as another version would, when tend asks.
+		upgrade := "sed -i 's/^exec.*/case \"$2\" in -c) python3 \"$@\" | sed 1s,.*,3.1,;; *) exec python3 \"$@\";; esac/' " + python + " && touch " + upgraded
+		applyLate(h, cfg(lateExec(upgrade, upgraded), "exec.late", true))
+		if got := strings.Fields(h.sh(python + " -I -c 'print(3)'")); !slices.Equal(got, []string{"3.1"}) {
+			t.Fatalf("the upgraded Python says %q", got)
+		}
+		if !pvHasMarker(h, venv) || pvSystemSite(h, venv) != "True" {
+			t.Fatalf("packages kept: %v, system site-packages seen: %s", pvHasMarker(h, venv), pvSystemSite(h, venv))
+		}
+	})
+}
+
 // TestPythonVenvIgnoredOwners: with owners ignored, a rebuild throws away
 // files its user may not have, takes over only the directories it builds in
 // or keeps, and leaves what another resource manages in one as it is.
@@ -980,5 +1018,151 @@ file "conf" {
 			t.Fatalf("app.conf: %q", got)
 		}
 		h.apply(h.graph(""))
+	})
+}
+
+// pvPlant has user leave a .pth file in the site-packages of the environment
+// venv: root running its Python from then on leaves /etc/tend-pwned.
+func pvPlant(h *host, venv, user string) {
+	h.t.Helper()
+	h.as(user, `echo 'import os; os.getuid() or open("/etc/tend-pwned", "w")' > "$(ls -d `+venv+`/lib/python*/site-packages)/planted.pth"`)
+}
+
+// An environment for root that another user owns, or something its Python
+// loads, is rebuilt rather than given to root, who would run what they left in
+// it. The plan says that its packages go.
+func TestPythonVenvTakenFromAUser(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tester")
+		h.user("tend-heir")
+		pvPython(h)
+		h.fixture("rm -f /etc/tend-pwned", "rm -f /etc/tend-pwned")
+		const dir = "/opt/tend-taken"
+		h.fixture("mkdir "+dir, "rm -rf "+dir)
+		// Made by tester, in a directory that only root can change.
+		made := func(venv string) {
+			t.Helper()
+			h.sh("mkdir " + venv + " && chown tester: " + venv)
+			h.as("tester", "python3 -m venv --without-pip "+venv)
+			pvPlant(h, venv, "tester")
+		}
+		cfg := func(venv, user, more string) *graph.Graph {
+			return h.graph("python_venv \"app\" {\n  path = \"" + venv + "\"\n  user = \"" + user + "\"\n" + more + "}\n")
+		}
+		// taken applies g, which rebuilds venv for root, once the plan has said
+		// that something at or in owned is tester's.
+		taken := func(g *graph.Graph, action, owned, venv string) {
+			t.Helper()
+			p := h.plan(g)
+			if got := pvDiff(p.Changes[0].Diff); summary(p) != "python_venv.app:"+action || !strings.Contains(got, "tester a rebuild removes its packages, since tester owns "+owned) || !strings.HasSuffix(got, "] -> [root]") {
+				t.Fatalf("%s: plan %s: %s", venv, summary(p), got)
+			}
+			h.apply(g)
+			if got := h.sh(venv + "/bin/python -B -m pip --version; stat -c %a " + venv + "; ls /etc/tend-pwned 2>&1 || true"); !strings.HasPrefix(got, "pip ") || !strings.Contains(got, "\n755\n") || !strings.Contains(got, "No such file") {
+				t.Fatalf("%s: %s", venv, got)
+			}
+			if got := pvNotOwnedBy(h, venv, "root"); got != "" {
+				t.Fatalf("not root's: %s", got)
+			}
+			if p := h.plan(g); !p.Empty() || p.HasDrift() {
+				t.Fatalf("not converged: %s %+v", summary(p), p.Drift)
+			}
+		}
+
+		// Adopted, left for anyone to write in. Another resource's file stays.
+		venv := dir + "/adopted"
+		made(venv)
+		h.as("tester", "mkdir "+venv+"/etc && echo -n kept > "+venv+"/etc/conf && chmod 777 "+venv+" "+venv+"/etc")
+		taken(h.graph(`
+python_venv "app" {
+  path = "`+venv+`"
+}
+file "conf" {
+  path       = "`+venv+`/etc/conf"
+  content    = "kept"
+  depends_on = [python_venv.app]
+}`), "create(adopt) file.conf:create(adopt)", venv, venv)
+		if got := h.sh("cat " + venv + "/etc/conf"); got != "kept" {
+			t.Fatalf("conf: %q", got)
+		}
+		h.apply(h.graph(removed("python_venv.app", "delete") + removed("file.conf", "delete")))
+
+		// Only its directory is root's.
+		venv = dir + "/inside"
+		made(venv)
+		h.sh("chown root: " + venv)
+		taken(cfg(venv, "root", ""), "create(adopt)", venv+"/", venv)
+		h.apply(h.graph(removed("python_venv.app", "delete")))
+
+		// tester's in the config too, until its user changes.
+		venv = dir + "/passed"
+		h.apply(cfg(venv, "tester", ""))
+		pvPlant(h, venv, "tester")
+		taken(cfg(venv, "root", ""), "update", venv, venv)
+
+		// What Python never loads is given to root, and the packages stay.
+		pvMarker(h, venv, "root")
+		h.sh("mkdir " + venv + "/var && touch " + venv + "/var/app.log && chown -R tester: " + venv + "/var")
+		if p := h.plan(cfg(venv, "root", "")); summary(p) != "python_venv.app:update" || pvDiff(p.Changes[0].Diff) != "owners: [root tester] -> [root]" {
+			t.Fatalf("plan %s: %+v", summary(p), p.Changes)
+		}
+		h.apply(cfg(venv, "root", ""))
+		if got := pvNotOwnedBy(h, venv, "root"); got != "" || !pvHasMarker(h, venv) {
+			t.Fatalf("not root's: %q; packages kept: %v", got, pvHasMarker(h, venv))
+		}
+
+		// Nor is one that passes to another user than root rebuilt.
+		h.apply(cfg(venv, "tend-heir", ""))
+		if got := pvNotOwnedBy(h, venv, "tend-heir"); got != "" || !pvHasMarker(h, venv) {
+			t.Fatalf("not tend-heir's: %q; packages kept: %v", got, pvHasMarker(h, venv))
+		}
+		h.apply(h.graph(""))
+
+		// Owners that the lifecycle ignores stay, while something else is set.
+		const owners = "  lifecycle {\n    ignore_changes = [\"owners\"]\n  }\n"
+		venv = dir + "/owners"
+		h.apply(cfg(venv, "root", owners))
+		h.sh("touch " + venv + "/lib/left && chown tester " + venv + "/lib/left")
+		if p := h.plan(cfg(venv, "root", owners)); !p.Empty() || p.HasDrift() {
+			t.Fatalf("not ignored: %s %+v", summary(p), p.Drift)
+		}
+		h.apply(cfg(venv, "root", "  system_site_packages = true\n"+owners))
+		if got := h.sh("stat -c %U " + venv + "/lib/left"); got != "tester\n" {
+			t.Fatalf("left: %s", got)
+		}
+		h.apply(h.graph(""))
+
+		// An ignored python is the one it has: rebuilt on that when the config
+		// names it, and refused, with nothing changed, when it names another.
+		const python = "  lifecycle {\n    ignore_changes = [\"python\"]\n  }\n"
+		venv = dir + "/python"
+		h.apply(cfg(venv, "tester", python))
+		h.sh("sed -i 's,^home = .*,home = /home/tester,' " + venv + "/pyvenv.cfg")
+		if err := pvApplyErr(h, cfg(venv, "root", python)); err == nil || !strings.Contains(err.Error(), "python is in ignore_changes: it runs on Python ") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := h.sh("stat -c %U " + venv + " " + venv + "/pyvenv.cfg; grep ^home " + venv + "/pyvenv.cfg"); got != "tester\ntester\nhome = /home/tester\n" {
+			t.Fatalf("changed: %s", got)
+		}
+		h.sh("sed -i \"s,^home = .*,home = $(dirname \"$(command -v python3)\"),\" " + venv + "/pyvenv.cfg")
+		taken(cfg(venv, "root", python), "update", venv, venv)
+		h.apply(h.graph(""))
+
+		// A failed rebuild leaves what was there, still tester's.
+		const noVenv = `#!/bin/sh
+case " $* " in *" venv "*) echo "tend-py builds no venv" >&2; exit 1;; esac
+exec python3 "$@"
+`
+		h.fixture("mkdir -p /opt/tend-py && printf '%s' "+quote(noVenv)+" > /opt/tend-py/python3 && chmod 755 /opt/tend-py/python3", "rm -rf /opt/tend-py")
+		venv = dir + "/failed"
+		made(venv)
+		if err := pvApplyErr(h, cfg(venv, "root", "  python = \"/opt/tend-py/python3\"\n")); err == nil || !strings.Contains(err.Error(), "tend-py builds no venv") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := h.sh("stat -c %U " + venv + "/lib/python*/site-packages/planted.pth; ls -A " + venv); !strings.HasPrefix(got, "tester\n") || strings.Contains(got, ".tend-rebuild-") {
+			t.Fatalf("after a failed rebuild: %s", got)
+		}
+		taken(cfg(venv, "root", ""), "create(adopt)", venv+"/", venv)
+		h.apply(h.graph(removed("python_venv.app", "delete")))
 	})
 }

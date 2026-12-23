@@ -533,9 +533,9 @@ func TestPythonVenvRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	c := &resource.Ctx{Managed: map[string]bool{}}
+	c := &resource.Ctx{Context: context.Background(), Managed: map[string]bool{}}
 	read := func(path string) (venvObserved, bool, error) {
-		return venvImpl{}.Read(c, &PythonVenvSpec{Path: path, Python: "python3", User: "root"})
+		return venvImpl{}.Read(c, &PythonVenvSpec{Path: path, Python: "python3", User: me.Username})
 	}
 
 	// Nothing, and an empty directory: absent.

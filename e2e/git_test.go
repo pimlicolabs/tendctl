@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -115,6 +116,24 @@ git_repo "app" {
 	})
 }
 
+// A remote that is gone fails the plan with git's own reason.
+func TestGitRepoRemoteGone(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.install("git")
+		gitCheckout(h)
+		h.sh("rm -rf /home/tend-git/origin.git")
+		_, err := h.target.Plan(context.Background(), h.graph(`
+git_repo "app" {
+  url  = "/home/tend-git/origin.git"
+  path = "/home/tend-git/app"
+  user = "tend-git"
+}`))
+		if want := "fatal: '/home/tend-git/origin.git' does not appear to be a git repository"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %v, want %q in it", err, want)
+		}
+	})
+}
+
 // TestGitRepoReplaced: a new path is another checkout. The old one, adopted,
 // is left or deleted as on_remove says, but what a resource manages in it
 // stays.
@@ -185,12 +204,17 @@ git commit -q --allow-empty -m two
 git push -q origin main
 cp -r ~/origin.git ~/mirror.git`)
 		const app = "/home/tend-git/app"
-		cfg := func(repo, ignore string) *graph.Graph {
-			return h.graph(`
+		cfg := func(repo, ignore string, late ...string) *graph.Graph {
+			before, after := "", ""
+			if len(late) == 2 {
+				before, after = late[0], late[1]
+			}
+			return h.graph(before + `
 git_repo "app" {
   url  = "/home/tend-git/` + repo + `"
   path = "` + app + `"
   user = "tend-git"
+  depends_on = [` + after + `]
   lifecycle {
     ignore_changes = ["` + ignore + `"]
   }
@@ -214,6 +238,18 @@ git_repo "app" {
 			t.Fatalf("got %s", got)
 		}
 		check("mirror.git", "one")
+
+		// It stays also when it was the branch's latest commit until the
+		// apply itself pushed another one.
+		h.as("tend-git", `set -e
+cp -r origin.git third.git
+cd app && git reset -q --hard origin/main
+cd ~/work && git commit -q --allow-empty -m late && git push -q ~/third.git main:next && git reset -q --hard HEAD~1`)
+		late := cfg("third.git", "commit", lateExec("cd /home/tend-git/third.git/refs/heads && cp next main && touch /var/tmp/tend-git-late", "/var/tmp/tend-git-late"), "exec.late")
+		h.fixture("true", "rm -f /var/tmp/tend-git-late")
+		applyLate(h, late)
+		check("third.git", "two")
+		h.apply(cfg("mirror.git", "commit"))
 
 		// The other way round: origin, moved by hand to a mirror that lags
 		// behind, stays there, and the commit is still that of the config's URL.

@@ -340,7 +340,7 @@ func TestGoPackageRead(t *testing.T) {
 		t.Fatalf("program: %+v, %v, %v", o, ok, err)
 	}
 	s.Version, s.Tags = "v1.0.0", []string{"pg"}
-	if o, ok, err := read(); !ok || err != nil || o.Package != pkg || o.Version == "" || o.Version == "v1.0.0" || o.Tags != nil {
+	if o, ok, err := read(); !ok || err != nil || o.Package != pkg || o.Version == "" || o.Version == "v1.0.0" || o.Tags == nil || len(o.Tags) > 0 {
 		t.Fatalf("pinned: %+v, %v, %v", o, ok, err)
 	}
 	s.Version, s.Tags = "", nil

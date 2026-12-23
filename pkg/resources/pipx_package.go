@@ -878,6 +878,9 @@ func (impl pipxImpl) Update(c *resource.Ctx, s *PipxPackageSpec, current pipxObs
 	if err != nil {
 		return err
 	}
+	if ignored(c, "python") {
+		want.Python = current.Python // not what python leads to since the plan
+	}
 	missing, injectOnly := pipxInjectOnly(current, want)
 	if injectOnly && len(missing) == 0 {
 		return nil // adopted as it is, which needs no pipx
@@ -895,6 +898,9 @@ func (impl pipxImpl) Update(c *resource.Ctx, s *PipxPackageSpec, current pipxObs
 		return err
 	}
 	keep := pipxKeep(s, current, want, e)
+	if ignored(c, "python") {
+		keep.Python = ""
+	}
 	var ignored []string
 	if len(current.Problems) == 0 {
 		ignored = e.Problems

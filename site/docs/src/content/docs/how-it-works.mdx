@@ -68,6 +68,10 @@ tend adopts only what it can recognize for certain: the file at a path, the
 package or the user of a name. It keeps no copy of what it changes, so the diff
 in the plan is the place to see what would be lost.
 
+A file that tend made, and no one changed since, stays tend's when another
+resource takes it over: the text of a `file` that moves into the `unit_file` of
+a service, for example.
+
 Two kinds of resources work differently:
 
 - **A setting** is a value the host always has, such as its time zone, a kernel

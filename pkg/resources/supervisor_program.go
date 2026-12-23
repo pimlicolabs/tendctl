@@ -335,6 +335,9 @@ func (supervisorProgramImpl) Desired(c *resource.Ctx, s *SupervisorProgramSpec) 
 }
 
 func (supervisorProgramImpl) Preview(c *resource.Ctx, s *SupervisorProgramSpec) (resource.Preview, error) {
+	if ignored(c, "config_sha256") {
+		return resource.Preview{}, nil
+	}
 	l, err := supervisorPaths()
 	if err != nil {
 		return resource.Preview{}, err

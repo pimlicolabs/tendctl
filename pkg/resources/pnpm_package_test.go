@@ -393,3 +393,61 @@ func TestPnpmBinFiles(t *testing.T) {
 		t.Errorf("no directory: %q, %v, %v", pj.BinFiles, ok, err)
 	}
 }
+
+// The commands pnpm left behind are deleted when they lead into the package.
+func TestPnpmUnlinkLeft(t *testing.T) {
+	home := t.TempDir()
+	pkg := home + "/global/5/.pnpm/x@1.0.0/node_modules/x"
+	script := func(target string) string {
+		return "#!/bin/sh\nexec node  \"$basedir/global/5/.pnpm/" + target + "\" \"$@\"\n"
+	}
+	npmWriteFile(t, home+"/script", script("x@1.0.0/node_modules/x/cmds/script"))
+	npmWriteFile(t, home+"/other", script("x@2.0.0/node_modules/x/cmds/other"))
+	npmWriteFile(t, home+"/script11", "#!/bin/sh\nexec node  \"$basedir_abs\"/'global/5/.pnpm/x@1.0.0/node_modules/x/cmds/script11' \"$@\"\n")
+	npmWriteFile(t, home+"/mine", "#!/bin/sh\necho mine\n")
+	npmWriteFile(t, home+"/runs", "#!/bin/sh\nexec "+pkg+"/cmds/runs --mine \"$@\"\n")
+	npmWriteFile(t, home+"/more", script("x@1.0.0/node_modules/x/cmds/more"))
+	if err := os.Mkdir(home+"/dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{"link": "x@1.0.0", "otherlink": "x@2.0.0"} {
+		if err := os.Symlink("global/5/.pnpm/"+target+"/node_modules/x/cmds/"+name, filepath.Join(home, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g := pnpmGlobal{Path: pkg, BinDir: home, Bins: map[string]string{}}
+	for _, cmd := range []string{"script", "script11", "other", "mine", "runs", "dir", "link", "otherlink", "gone"} {
+		g.Bins[cmd] = "cmds/" + cmd
+	}
+	p := pnpm{sc: scope{Owner: account{Name: goCurrentUser(t)}}}
+	c := &resource.Ctx{Context: context.Background()}
+	left := func() []string {
+		t.Helper()
+		entries, err := os.ReadDir(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return names
+	}
+	if err := p.unlinkLeft(c, g); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := left(), []string{"dir", "mine", "more", "other", "otherlink", "runs"}; !slices.Equal(got, want) {
+		t.Errorf("left %q, want %q", got, want)
+	}
+	// What was missing, and is a command of the package now.
+	if err := p.unlinkAgain(c, g, []string{"mine", "more", "gone"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := left(), []string{"dir", "more", "other", "otherlink", "runs"}; !slices.Equal(got, want) {
+		t.Errorf("left %q, want %q", got, want)
+	}
+	g.BinDir = home + "/none"
+	if err := p.unlinkLeft(c, g); err != nil {
+		t.Errorf("no global bin directory: %v", err)
+	}
+}

@@ -264,6 +264,32 @@ dnf_repository "gh_cli" {
 	})
 }
 
+// A .repo file that was changed by hand and is ignored is in no text diff, and
+// stays while the keyring gets its key back.
+func TestDnfRepositoryIgnoredFile(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		cfg := dnfRepoGraph(t, h, `
+dnf_repository "gh_cli" {
+  name = "gh-cli"
+  url  = "`+dnfRepoGH+`"
+  key  = file("github-cli.asc")
+  lifecycle {
+    ignore_changes = ["repo_sha256"]
+  }
+}`)
+		h.apply(cfg)
+		h.sh("sed -i s/enabled=1/enabled=0/ " + dnfRepoRepoPath + "gh-cli.repo && " + dnfRepoUntrust(dnfRepoKey2026))
+		p := h.apply(cfg)
+		if got := heDiffAttrs(p.Changes[0].Diff); !slices.Equal(got, []string{"trusted"}) || p.Changes[0].TextDiff != "" {
+			t.Errorf("diff %q, text diff:\n%s", got, p.Changes[0].TextDiff)
+		}
+		if got := h.sh("grep enabled " + dnfRepoRepoPath + "gh-cli.repo"); got != "enabled=0\n" || !dnfRepoTrusts(h, dnfRepoKey2026) {
+			t.Errorf("repo file has %q, keyring %q", got, dnfRepoKeyring(h))
+		}
+		h.apply(h.graph(""))
+	})
+}
+
 // TestDnfRepositoryAdopted: the vendor's own .repo file, its key imported,
 // is adopted. Removing it needs a decision: forget leaves tend's files,
 // delete deletes them and keeps the keys, which tend did not add.

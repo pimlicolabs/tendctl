@@ -171,11 +171,11 @@ func TestAttributesUnsetAndEmptyStayApart(t *testing.T) {
 }
 
 func TestDesiredAttributes(t *testing.T) {
-	// [] and none set both leave the key out, as Read does for a path with
-	// none of the four; unset leaves it out too.
+	// [] is there, as Read has it for a path with none of the four; unset
+	// leaves the key out.
 	for raw, want := range map[string]any{
 		`{"path":"/x","content":""}`:                          nil,
-		`{"path":"/x","content":"","attributes":[]}`:          nil,
+		`{"path":"/x","content":"","attributes":[]}`:          []any{},
 		`{"path":"/x","content":"","attributes":["noatime"]}`: []any{"noatime"},
 	} {
 		spec, err := File.Decode(json.RawMessage(raw))

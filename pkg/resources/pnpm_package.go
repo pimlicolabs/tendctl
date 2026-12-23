@@ -101,8 +101,7 @@ func (pnpmPackageImpl) Create(c *resource.Ctx, s *PnpmPackageSpec, existing *pnp
 	if err != nil {
 		return struct{}{}, err
 	}
-	err = p.install(c, s, s.Version)
-	if err != nil {
+	if _, err = p.install(c, s, s.Version); err != nil {
 		// A failed Create leaves nothing, which the next plan would adopt.
 		if uerr := p.uninstall(c, s.Name); uerr != nil {
 			err = fmt.Errorf("%w; undoing it failed: %v", err, uerr)
@@ -118,7 +117,8 @@ func (pnpmPackageImpl) Update(c *resource.Ctx, s *PnpmPackageSpec, current pnpmO
 // pnpmConverge adds the pinned version when it differs from current, else
 // the installed one again, which relinks missing commands and never
 // upgrades. current is Read's observation, with what the lifecycle ignores
-// shown as desired: a version it ignores stays as it is.
+// shown as desired: a version it ignores stays as it is, and so do commands
+// that are missing, which pnpm add links all the same.
 func pnpmConverge(c *resource.Ctx, s *PnpmPackageSpec, current pnpmObserved) error {
 	p, err := needPnpm(c, s.User)
 	if err != nil {
@@ -135,11 +135,21 @@ func pnpmConverge(c *resource.Ctx, s *PnpmPackageSpec, current pnpmObserved) err
 	if err := pnpmGrouped(pkgs, s.Name); err != nil {
 		return err
 	}
+	if g, err = p.commands(c, g); err != nil {
+		return err
+	}
 	version := g.Version
 	if s.Version != "" && current.Version != s.Version {
 		version = s.Version
 	}
-	return p.install(c, s, version)
+	now, err := p.install(c, s, version)
+	if now.Path != "" && now.Path != g.Path {
+		err = errors.Join(err, p.unlinkLeft(c, g))
+	}
+	if ignored(c, "problems") {
+		err = errors.Join(err, p.unlinkAgain(c, now, g.Missing))
+	}
+	return err
 }
 
 func (pnpmPackageImpl) Delete(c *resource.Ctx, s *PnpmPackageSpec, _ struct{}) error {
@@ -246,41 +256,103 @@ func (p pnpm) uninstall(c *resource.Ctx, name string) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := pkgs[name]; !ok {
+	g, ok := pkgs[name]
+	if !ok {
 		return nil
 	}
 	if err := pnpmGrouped(pkgs, name); err != nil {
 		return fmt.Errorf("%w, or forget it (on_remove = \"forget\")", err)
 	}
+	// While its package.json is there to say what they are.
+	g, cerr := p.commands(c, g)
+	if cerr != nil {
+		c.Logf("commands of %s that pnpm leaves stay: %v", name, cerr)
+	}
 	c.Logf("pnpm remove --global %s (user %s)", name, p.sc.User)
-	_, err = c.Run(p.command(false, "remove", "--global", name))
-	return err
+	if _, err := c.Run(p.command(false, "remove", "--global", name)); err != nil {
+		return err
+	}
+	return p.unlinkLeft(c, g)
 }
 
 // install adds name at version, or the latest when it is empty, and checks
-// what pnpm then lists.
-func (p pnpm) install(c *resource.Ctx, s *PnpmPackageSpec, version string) error {
+// what pnpm then lists, which it returns.
+func (p pnpm) install(c *resource.Ctx, s *PnpmPackageSpec, version string) (pnpmGlobal, error) {
 	if err := p.add(c, s, version); err != nil {
-		return err
+		return pnpmGlobal{}, err
 	}
 	return p.verify(c, s.Name, version)
 }
 
 // verify checks that pnpm add installed name, at version unless it is
-// empty, with its commands.
-func (p pnpm) verify(c *resource.Ctx, name, version string) error {
+// empty, with its commands, and returns what is installed.
+func (p pnpm) verify(c *resource.Ctx, name, version string) (pnpmGlobal, error) {
 	g, ok, err := p.read(c, name)
 	switch {
 	case err != nil:
-		return err
+		return g, err
 	case !ok:
-		return fmt.Errorf("pnpm list --global does not show %s after pnpm add", name)
+		return g, fmt.Errorf("pnpm list --global does not show %s after pnpm add", name)
 	case version != "" && g.Version != version:
-		return fmt.Errorf("pnpm list --global shows %s %s after pnpm add, not %s", name, g.Version, version)
+		return g, fmt.Errorf("pnpm list --global shows %s %s after pnpm add, not %s", name, g.Version, version)
 	case len(g.Missing) > 0:
-		return fmt.Errorf("pnpm did not link %s into %s", strings.Join(g.Missing, ", "), g.BinDir)
+		return g, fmt.Errorf("pnpm did not link %s into %s", strings.Join(g.Missing, ", "), g.BinDir)
 	}
-	return nil
+	return g, nil
+}
+
+// unlinkLeft deletes the commands that pnpm left behind of g, a package that
+// it removed or replaced by another version. pnpm 10.33 on Node.js 22 leaves
+// those of directories.bin. A command is g's when it leads into g's
+// directory: a link into it, or a script of pnpm's that runs a file there.
+// What else is at its name stays, such as a script of the user's own that runs
+// the same file.
+func (p pnpm) unlinkLeft(c *resource.Ctx, g pnpmGlobal) error {
+	if len(g.Bins) == 0 {
+		return nil
+	}
+	rel, err := filepath.Rel(g.BinDir, g.Path)
+	if err != nil {
+		return err
+	}
+	args := []string{"-c", unlinkScript, "sh", g.BinDir}
+	for _, cmd := range slices.Sorted(maps.Keys(g.Bins)) {
+		args = append(args, cmd, filepath.Join(rel, g.Bins[cmd]))
+	}
+	// As the user, in whose directory they are.
+	_, err = c.Run(p.sc.command("sh", args))
+	return err
+}
+
+// unlinkScript deletes commands in the directory $1: after it come each
+// one's name and the path of its file from there. pnpm's scripts name it from
+// their own directory, up to pnpm 10 as "$basedir/<path>" and from pnpm 11 on as
+// "$basedir_abs"/'<path>'.
+const unlinkScript = `cd "$1" 2>/dev/null || exit 0
+shift
+while [ $# -gt 0 ]; do
+	if [ -L "./$1" ]; then
+		if [ "$(readlink "./$1")" = "$2" ]; then rm -f "./$1" || exit; fi
+	elif [ -f "./$1" ] && grep -qF -e "\"\$basedir/$2\"" -e "\"\$basedir_abs\"/'$2'" "./$1"; then
+		rm -f "./$1" || exit
+	fi
+	shift 2
+done`
+
+// unlinkAgain deletes the commands cmds, which were missing before pnpm add
+// installed g, and which it linked.
+func (p pnpm) unlinkAgain(c *resource.Ctx, g pnpmGlobal, cmds []string) error {
+	args := []string{"-f", "--"}
+	for _, cmd := range cmds {
+		if _, ok := g.Bins[cmd]; ok {
+			args = append(args, filepath.Join(g.BinDir, cmd))
+		}
+	}
+	if len(args) == 2 {
+		return nil
+	}
+	_, err := c.Run(p.sc.command("rm", args))
+	return err
 }
 
 // pnpmGlobal is a package installed globally, as pnpm list shows it.
@@ -289,10 +361,11 @@ type pnpmGlobal struct {
 	// Path is the package's directory.
 	Path string `json:"path"`
 	// BinDir is pnpm's global bin directory and Missing the package's
-	// commands that are not there, sorted; both are empty when the package
-	// has no commands.
-	BinDir  string   `json:"-"`
-	Missing []string `json:"-"`
+	// commands that are not there, sorted. Bins are its commands, as
+	// packageBins gives them. All are empty when the package has none.
+	BinDir  string            `json:"-"`
+	Missing []string          `json:"-"`
+	Bins    map[string]string `json:"-"`
 }
 
 // observed is g as Read shows it under s: the version only when s pins one.
@@ -313,41 +386,44 @@ func pnpmProblems(binDir string, missing []string) []string {
 	return out
 }
 
-// read is list, with the package's commands that are missing from pnpm's
-// global bin directory.
+// read is list, with the package's commands.
 func (p pnpm) read(c *resource.Ctx, name string) (g pnpmGlobal, ok bool, err error) {
 	if g, ok, err = p.list(c, name); err != nil || !ok {
 		return g, ok, err
 	}
+	g, err = p.commands(c, g)
+	return g, err == nil, err
+}
+
+// commands is g, as pnpm lists it, with its commands and those of them that
+// are missing from pnpm's global bin directory.
+func (p pnpm) commands(c *resource.Ctx, g pnpmGlobal) (pnpmGlobal, error) {
 	if !filepath.IsAbs(g.Path) {
-		return g, true, nil
+		return g, nil
 	}
 	pj, ok, err := p.manifest(c, g.Path)
-	if err != nil {
-		return g, false, err
-	}
-	if !ok {
-		// pnpm 12's runtimes (node, deno, bun) have none.
-		return g, true, nil
+	if err != nil || !ok {
+		return g, err // pnpm 12's runtimes (node, deno, bun) have no package.json
 	}
 	bins := packageBins(pj)
 	if len(bins) == 0 {
-		return g, true, nil
+		return g, nil
 	}
 	out, err := c.Output(p.command(false, "bin", "--global"))
 	if err != nil {
-		return g, false, err
+		return g, err
 	}
-	g.BinDir = strings.TrimSpace(out)
-	if !filepath.IsAbs(g.BinDir) || strings.Contains(g.BinDir, "\n") {
-		return g, false, fmt.Errorf("pnpm bin --global printed %q, not a directory", out)
+	dir := strings.TrimSpace(out)
+	if !filepath.IsAbs(dir) || strings.Contains(dir, "\n") {
+		return g, fmt.Errorf("pnpm bin --global printed %q, not a directory", out)
 	}
+	g.BinDir, g.Bins = dir, bins
 	for _, cmd := range slices.Sorted(maps.Keys(bins)) {
-		if _, err := os.Stat(filepath.Join(g.BinDir, cmd)); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, cmd)); err != nil {
 			g.Missing = append(g.Missing, cmd)
 		}
 	}
-	return g, true, nil
+	return g, nil
 }
 
 // pnpmGroup is the other packages of pkgs in the group name was installed

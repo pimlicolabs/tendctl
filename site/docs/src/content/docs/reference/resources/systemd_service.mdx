@@ -57,7 +57,7 @@ Unit name. Without a suffix, `".service"` is added.
 
 ### `unit_file`
 
-Content of `/etc/systemd/system/<unit>`. Omit it to manage only the state of a unit that something else provides, such as a package. Taken out of the config, it leaves the file in place until the resource is removed.
+Content of `/etc/systemd/system/<unit>`. Omit it to manage only the state of a unit that something else provides, such as a package. When its [Install] section changes and the unit is to start at boot, it is enabled for the new targets, and no longer for those that only the old section named; every other link to it stays, and so do all of them when the new section names none. Taken out of the config, it leaves the file in place until the resource is removed.
 
 </Attribute>
 

@@ -184,6 +184,36 @@ func TestArchiveKeepsAUsersEdit(t *testing.T) {
 	}
 }
 
+// An ignored attribute that does not identify a download's content, as its URL
+// where a hash does, keeps no content its user put there since the update read
+// it.
+func TestDownloadKeepsOnlyIgnoredContent(t *testing.T) {
+	dir := strict(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("wanted")) }))
+	defer srv.Close()
+	for _, tc := range []struct {
+		sum, ignored, want string
+	}{
+		{sha256Hex([]byte("wanted")), "url", "wanted"},
+		{sha256Hex([]byte("wanted")), "sha256", "theirs"},
+		{"", "sha256", "wanted"},
+		{"", "url", "theirs"},
+	} {
+		p := filepath.Join(dir, "f")
+		write(t, p, "theirs", 0o600)
+		must(t, os.Chown(p, walkUID, walkUID))
+		c := &resource.Ctx{Context: context.Background(), Log: func(string) {}, Ignored: map[string]any{tc.ignored: nil}}
+		s := &DownloadSpec{Path: p, URL: srv.URL, SHA256: tc.sum, Mode: "0600", Owner: "root", Group: "root"}
+		cur, err := downloadImpl{}.Desired(c, s)
+		must(t, err)
+		must(t, downloadImpl{}.Update(c, s, cur, placed{}))
+		if got := read(t, p); got != tc.want {
+			t.Errorf("sha256 %q, %s ignored: %q, want %q", tc.sum, tc.ignored, got, tc.want)
+		}
+		must(t, os.Remove(p))
+	}
+}
+
 // What the owner of an archive's entries or of a directory does to them while
 // tend takes them away is no change by hand to keep: nothing is ignored.
 func TestUpdateKeepsNothingChangedSinceItRead(t *testing.T) {

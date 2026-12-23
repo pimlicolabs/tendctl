@@ -217,11 +217,9 @@ func TestManagedUser(t *testing.T) {
 			t.Errorf("%+v: %s, want %s", tc.s, got, tc.want)
 		}
 	}
-	// No groups and [] observe alike.
-	o := managedUser(&UserSpec{Name: "app", Groups: []string{}}, userAccount{}, "")
-	got, _ := json.Marshal(o)
-	want, _ := json.Marshal(userObserved{Groups: []string{}})
-	if string(got) != string(want) {
+	// No groups are [], which differs from groups that are not managed.
+	got, _ := json.Marshal(managedUser(&UserSpec{Name: "app", Groups: []string{}}, userAccount{}, ""))
+	if want := `{"groups":[]}`; string(got) != want {
 		t.Errorf("no groups: %s, want %s", got, want)
 	}
 }

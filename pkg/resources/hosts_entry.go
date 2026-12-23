@@ -149,12 +149,20 @@ func (hostsEntryImpl) Read(c *resource.Ctx, s *HostsEntrySpec) (hostsEntryObserv
 // Conceal shows the lines as digests when a resource hides one of the files
 // they are in, but for the entry the config itself says in clear.
 func (i hostsEntryImpl) Conceal(c *resource.Ctx, _, to *HostsEntrySpec, o hostsEntryObserved) hostsEntryObserved {
-	files, _ := i.ManagedPaths(c, to) // an error fails the plan before this
-	if !slices.ContainsFunc(files, func(f string) bool { return c.Secret[f] }) {
+	hide, _ := i.hides(c, to) // an error fails the plan before this
+	if !hide {
 		return o
 	}
 	want := to.rule().Want
 	return hostsEntryObserved{Lines: concealLines(o.Lines, want), TemplateLines: concealLines(o.TemplateLines, want)}
+}
+
+// hides reports whether a resource hides one of the files the entry is in.
+// Plans then show the text of neither: cloud-init renders /etc/hosts from the
+// template, so a line of the one is in the other too.
+func (i hostsEntryImpl) hides(c *resource.Ctx, s *HostsEntrySpec) (bool, error) {
+	files, err := i.ManagedPaths(c, s)
+	return slices.ContainsFunc(files, func(f string) bool { return c.Secret[f] }), err
 }
 
 func (hostsEntryImpl) Desired(c *resource.Ctx, s *HostsEntrySpec) (hostsEntryObserved, error) {
@@ -172,9 +180,13 @@ func (hostsEntryImpl) Desired(c *resource.Ctx, s *HostsEntrySpec) (hostsEntryObs
 
 // Preview shows the edit of /etc/hosts, then that of the template when
 // cloud-init renders from it.
-func (hostsEntryImpl) Preview(c *resource.Ctx, s *HostsEntrySpec) (resource.Preview, error) {
+func (i hostsEntryImpl) Preview(c *resource.Ctx, s *HostsEntrySpec) (resource.Preview, error) {
+	hide, err := i.hides(c, s)
+	if err != nil {
+		return resource.Preview{}, err
+	}
 	r := s.rule()
-	p, err := namesPreview(c, hostsPath, r)
+	p, err := namesPreview(c, hostsPath, "lines", r, hide)
 	if err != nil {
 		return resource.Preview{}, err
 	}
@@ -182,40 +194,43 @@ func (hostsEntryImpl) Preview(c *resource.Ctx, s *HostsEntrySpec) (resource.Prev
 	if err != nil || !managed {
 		return p, err
 	}
-	tp, err := namesPreview(c, template, r)
+	tp, err := namesPreview(c, template, "template_lines", r, hide)
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	if p.Sensitive || tp.Sensitive {
-		return resource.Preview{Sensitive: true}, nil
-	}
-	return resource.Preview{TextDiff: p.TextDiff + tp.TextDiff}, nil
+	return resource.Preview{TextDiff: p.TextDiff + tp.TextDiff, Sensitive: p.Sensitive || tp.Sensitive}, nil
 }
 
-// namesPreview is the Preview of converging the file at path to r.
-func namesPreview(c *resource.Ctx, path string, r nameRule) (resource.Preview, error) {
+// namesPreview is the Preview of converging the file at path, whose lines are
+// observed as attr, to r, without its text when hide is set.
+func namesPreview(c *resource.Ctx, path, attr string, r nameRule, hide bool) (resource.Preview, error) {
+	if ignored(c, attr) {
+		return resource.Preview{}, nil
+	}
 	current, _, err := readText(path)
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	return textPreview(path, current, convergeNames(current, r), hidden(c, path)), nil
+	return textPreview(path, current, convergeNames(current, r), hide), nil
 }
 
 func (hostsEntryImpl) Create(c *resource.Ctx, s *HostsEntrySpec, _ *hostsEntryObserved) (hostsEntryData, error) {
-	managed, err := editHosts(s, hostsEntryObserved{})
+	managed, err := editHosts(c, s, hostsEntryObserved{})
 	return hostsEntryData{TemplateManaged: managed}, err
 }
 
 func (hostsEntryImpl) Update(c *resource.Ctx, s *HostsEntrySpec, current hostsEntryObserved, _ hostsEntryData) error {
-	_, err := editHosts(s, current)
+	_, err := editHosts(c, s, current)
 	return err
 }
 
 // editHosts converges the files whose lines in current are not the entry's
 // alone, and reports whether cloud-init renders /etc/hosts from its
-// template. The template comes first: Read finds the entry by /etc/hosts, so
-// a Create that fails halfway leaves nothing for the next one to adopt.
-func editHosts(s *HostsEntrySpec, current hostsEntryObserved) (managed bool, err error) {
+// template. A template it renders from only since the plan is left alone when
+// the lifecycle ignores its lines, which current does not tell. The template
+// comes first: Read finds the entry by /etc/hosts, so a Create that fails
+// halfway leaves nothing for the next one to adopt.
+func editHosts(c *resource.Ctx, s *HostsEntrySpec, current hostsEntryObserved) (managed bool, err error) {
 	r := s.rule()
 	want := []string{r.Want}
 	converge := func(old []byte) ([]byte, error) { return convergeNames(old, r), nil }
@@ -223,7 +238,7 @@ func editHosts(s *HostsEntrySpec, current hostsEntryObserved) (managed bool, err
 	if err != nil {
 		return false, err
 	}
-	if managed && !slices.Equal(current.TemplateLines, want) {
+	if managed && !ignored(c, "template_lines") && !slices.Equal(current.TemplateLines, want) {
 		if _, err := editFile(template, nil, "", converge); err != nil {
 			return false, err
 		}

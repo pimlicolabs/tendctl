@@ -50,7 +50,7 @@ types writes:
 | [`go_package`](/docs/reference/resources/go_package/) | the program |
 | [`hostname`](/docs/reference/resources/hostname/) | `/etc/hostname` |
 | [`timezone`](/docs/reference/resources/timezone/) | `/etc/localtime` |
-| [`sysctl`](/docs/reference/resources/sysctl/) | `/etc/sysctl.d/tend-<key>.conf` |
+| [`sysctl`](/docs/reference/resources/sysctl/) | `/etc/sysctl.d/tend-<key>.conf`, or `tend-00-<key>.conf` for a key that changes others, such as `net.ipv4.ip_forward` |
 | [`kernel_module`](/docs/reference/resources/kernel_module/) | `/etc/modules-load.d/tend-<name>.conf`, `/etc/modprobe.d/tend-<name>.conf` |
 
 Several resources can edit one file. A `file` on the path of such an edit, as of

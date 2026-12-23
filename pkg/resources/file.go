@@ -71,9 +71,9 @@ func (s *FileSpec) meta() meta { return meta{Mode: s.Mode, Owner: s.Owner, Group
 type fileObserved struct {
 	SHA256 string `json:"sha256"`
 	meta
-	// Attributes is observed only when the spec manages them. None set
-	// and [] are both absent.
-	Attributes []string `json:"attributes,omitempty"`
+	// Attributes is observed only when the spec manages them: absent, which
+	// differs from [] (none set).
+	Attributes []string `json:"attributes,omitzero"`
 }
 
 type fileImpl struct{}
@@ -113,6 +113,9 @@ func (fileImpl) Desired(c *resource.Ctx, s *FileSpec) (fileObserved, error) {
 }
 
 func (fileImpl) Preview(c *resource.Ctx, s *FileSpec) (resource.Preview, error) {
+	if ignored(c, "sha256") {
+		return resource.Preview{}, nil
+	}
 	// What is at the path now; nothing when it is absent or not a regular
 	// file (another resource type's path, deleted before this is created).
 	var current []byte

@@ -1032,3 +1032,69 @@ exec "reload" {
 		}
 	})
 }
+
+// TestExecTriggerDropped: a file that changes in the apply in which an exec
+// stops listing it still triggers it when the config has the file first. When
+// it has the exec first, the plan does not announce a trigger that never runs.
+func TestExecTriggerDropped(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f /var/log/tend-dropped")
+		exec := func(triggers string) string {
+			return `
+exec "reload" {
+  command      = "cat /etc/tend-dropped.conf >> /var/log/tend-dropped"
+  unless       = "test -f /var/log/tend-dropped"
+  irreversible = true
+` + triggers + `}`
+		}
+		file := func(content string) string {
+			return `
+file "conf" {
+  path    = "/etc/tend-dropped.conf"
+  content = "` + content + `"
+}`
+		}
+		listed := exec("  triggers = [file.conf]\n")
+		h.apply(h.graph(file("v1") + listed))
+		if got := summary(h.apply(h.graph(file("v2") + exec("")))); got != "file.conf:update exec.reload:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(file("v2") + listed))
+		if got := summary(h.apply(h.graph(exec("") + file("v3")))); got != "file.conf:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat /var/log/tend-dropped"); got != "v1v2" {
+			t.Fatalf("log: %q", got)
+		}
+	})
+}
+
+// TestExecTriggerPathChangesType: a file that gives way to a directory at its
+// path triggers the exec that listed it until now, once the directory is there.
+func TestExecTriggerPathChangesType(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f /var/log/tend-typed")
+		cfg := func(triggers, conf string) *graph.Graph {
+			return h.graph(conf + `
+exec "reload" {
+  command      = "stat -c %F /etc/tend-typed >> /var/log/tend-typed"
+  unless       = "test -f /var/log/tend-typed"
+  irreversible = true
+` + triggers + `}`)
+		}
+		h.apply(cfg("  triggers = [file.conf]\n", `
+file "conf" {
+  path    = "/etc/tend-typed"
+  content = "v"
+}`))
+		if got := summary(h.apply(cfg("", `
+directory "conf" {
+  path = "/etc/tend-typed"
+}`))); got != "file.conf:delete directory.conf:create exec.reload:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat /var/log/tend-typed"); got != "regular file\ndirectory\n" {
+			t.Fatalf("log: %q", got)
+		}
+	})
+}

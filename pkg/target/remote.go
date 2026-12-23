@@ -108,6 +108,10 @@ func nonce() string {
 	return hex.EncodeToString(b[:])
 }
 
+// connectionLost is said of a connection that ended while the client printed
+// nothing: ssh gives up on a host that does not answer without a word.
+const connectionLost = "the connection was closed or the host stopped answering"
+
 // output runs a command and returns its stdout; a failure includes stderr.
 // No command it runs changes what tend manages: once ctx has ended, a
 // failure says so.
@@ -117,7 +121,11 @@ func (r *Remote) output(ctx context.Context, command string, stdin io.Reader) (s
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("%w: nothing was changed", context.Cause(ctx))
 		}
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" && errors.Is(err, ErrUnreachable) {
+			msg = connectionLost
+		}
+		if msg != "" {
 			return "", fmt.Errorf("%w: %s", err, msg)
 		}
 		return "", err
@@ -211,7 +219,7 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 	if err != nil {
 		remove()
 		if command == "apply" && errors.Is(err, ErrUnreachable) {
-			return nil, fmt.Errorf("%w\nThe apply stops on the host as well: what it had done is recorded, and the next apply goes on from there", err)
+			return nil, fmt.Errorf("%w\nThe apply stops on the host as well, once the host notices: what it does until then is recorded, and the next apply goes on from there", err)
 		}
 		return nil, err
 	}
@@ -306,7 +314,7 @@ func (r *Remote) agent(ctx context.Context, command, password string, onEvent fu
 	switch {
 	case msg != "":
 	case errors.Is(runErr, ErrUnreachable):
-		msg = "the connection was closed"
+		msg = connectionLost
 	case runErr != nil:
 		msg = runErr.Error()
 	default:

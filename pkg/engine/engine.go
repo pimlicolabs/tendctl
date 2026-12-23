@@ -392,35 +392,19 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 	// kept until its delete runs, even across a crash.
 	switch {
 	case it.recreate, ch.Action == Replace, ch.Action == Create:
-		data, existed, err := t.Create(c, it.spec)
-		if err != nil {
-			return err
-		}
-		// Ownership follows the plan: what existed when the plan was made
-		// is adopted, and what an earlier resource in this run brought
-		// into being, such as a unit a package installs, is owned. When a
-		// record was deleted first, what was there after that is not
-		// tend's, such as the directory an archive was extracted into.
-		own := it.ownership
-		if it.deleteFirst != nil && existed && !it.setting && !t.NeedsImport() && it.imp == nil {
-			own = state.Adopted
-		}
-		if !existed {
-			own = state.Owned
-		}
-		// Links changed in this run lead the new path to what the old record
-		// has after all: it stays what it was. A link that took the place of
-		// that leads to what is not the record's.
-		if existed && ch.Action == Replace && it.deleteFirst == nil && realID(t, it.spec, it.id) == pl.plan.names.records[it.rec] && !linkedOver(t, it.rec) {
-			own, data = it.rec.Ownership, it.rec.Data
-		}
-		if err := e.record(c, st, it, own, data, nil, serial(st, it)); err != nil {
-			return err
-		}
-		changed[addr] = true
-		return nil
+		return e.create(c, st, pl, it, changed)
 	case ch.Action == Update:
-		if err := t.Update(c, it.spec, old.Data, it.settled); err != nil {
+		err := t.Update(c, it.spec, old.Data, it.settled)
+		if errors.Is(err, resource.ErrDisappeared) && !t.NeedsImport() && pl.disturbed(it, changed) {
+			// Gone with what this run changed, as a package is with the
+			// environment it was in, not deleted by someone else: it is made
+			// again, as when the plan finds it missing. One that needs an
+			// import may be there without tend's mark: the next plan looks
+			// (match).
+			it.recreate = true
+			return e.create(c, st, pl, it, changed)
+		}
+		if err != nil {
 			return err
 		}
 		if err := e.record(c, st, it, it.ownership, old.Data, old.Observed, old.Serial); err != nil {
@@ -444,6 +428,60 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 		}
 	}
 	return nil
+}
+
+// create makes the resource of an item exist, or adopts it, and records it.
+func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item, changed map[string]bool) error {
+	t, addr := it.typ, it.res.Address()
+	data, existed, err := t.Create(c, it.spec)
+	if err != nil {
+		return err
+	}
+	// Ownership follows the plan: what existed when the plan was made
+	// is adopted, and what an earlier resource in this run brought
+	// into being, such as a unit a package installs, is owned. When a
+	// record was deleted first, what was there after that is not
+	// tend's, such as the directory an archive was extracted into.
+	own := it.ownership
+	if it.deleteFirst != nil && existed && !it.setting && !t.NeedsImport() && it.imp == nil {
+		own = state.Adopted
+	}
+	if !existed {
+		own = state.Owned
+	}
+	// Links changed in this run lead the new path to what the old record
+	// has after all: it stays what it was. A link that took the place of
+	// that leads to what is not the record's.
+	if existed && it.change.Action == Replace && it.deleteFirst == nil && realID(t, it.spec, it.id) == pl.plan.names.records[it.rec] && !linkedOver(t, it.rec) {
+		own, data = it.rec.Ownership, it.rec.Data
+	}
+	if err := e.record(c, st, it, own, data, nil, serial(st, it)); err != nil {
+		return err
+	}
+	changed[addr] = true
+	return nil
+}
+
+// disturbed reports whether a resource that the item depends on, or did at the
+// last apply, directly or not, was changed or removed in this run.
+func (pl *planned) disturbed(it *item, changed map[string]bool) bool {
+	since := func(it *item) graph.Resource {
+		r := it.res
+		r.DependsOn = slices.Concat(r.DependsOn, it.depended)
+		return r
+	}
+	byName := map[string][]graph.Resource{}
+	for _, other := range pl.items {
+		for _, n := range graph.Names(other.res.Address()) {
+			byName[n] = append(byName[n], since(other))
+		}
+	}
+	for addr, is := range changed {
+		if is && dependsOn(byName, since(it), addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // record observes a resource after it was applied and saves its record,

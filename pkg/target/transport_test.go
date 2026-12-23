@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -68,6 +69,36 @@ func TestSSHConnectingCancelled(t *testing.T) {
 	for deadline := time.Now().Add(2 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the jump host's ssh is left")
+		}
+	}
+}
+
+// TestSSHKeepAlive: every client, the one that opens the shared connection
+// included, gives up on a host that no longer answers. The person's own
+// options come first.
+func TestSSHKeepAlive(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip(err)
+	}
+	for _, tc := range []struct{ options, want []string }{
+		{nil, []string{"serveraliveinterval 15", "serveralivecountmax 8"}},
+		{[]string{"-o", "ServerAliveInterval=60"}, []string{"serveraliveinterval 60", "serveralivecountmax 8"}},
+		{[]string{"-o", "ServerAliveInterval=0", "-oServerAliveCountMax=3"}, []string{"serveraliveinterval 0", "serveralivecountmax 3"}},
+	} {
+		s := &SSH{Destination: "host", Options: append([]string{"-F", "/dev/null"}, tc.options...), controlDir: t.TempDir()}
+		args, err := s.args(s.Destination)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// -G prints the options in effect.
+		out, err := exec.Command("ssh", append([]string{"-G"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ssh -G: %v: %s", err, out)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(string(out), "\n"+want+"\n") {
+				t.Errorf("with %q, not %q", tc.options, want)
+			}
 		}
 	}
 }

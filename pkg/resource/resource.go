@@ -5,6 +5,7 @@ package resource
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -68,11 +69,18 @@ type Ctx struct {
 	// apply has made every resource: a failure before that does not forget
 	// that it is tend's, and the next apply runs the Delete again.
 	Left bool
-	// Ignored holds, while a resource is updated or its trigger runs, its
-	// attributes that the lifecycle ignores (ignore_changes) and the config
-	// did not change, with their desired values: Update and Trigger leave them
-	// as they are. What else differs from the spec by then, an earlier resource
-	// of the run changed, or, since Update's current was read, someone else.
+	// Ignored holds, while a resource is updated, the update is previewed or
+	// its trigger runs, its attributes that the lifecycle ignores
+	// (ignore_changes) and the config did not change, with the values Desired
+	// gave when planning: Update and Trigger must leave them as they are, and
+	// Preview shows no change to them. One that Desired left out is in it too,
+	// as nil, also when the spec does not manage it at all. Update's current
+	// has these values too, so an Update that converges what differs between
+	// current and the spec leaves them alone. One that reads the host again to
+	// know what it wants must look here: an earlier resource of the run can
+	// have changed that, as by making a file or upgrading an interpreter. What
+	// else differs from the spec by then, an earlier resource of the run
+	// changed, or, since Update's current was read, someone else.
 	Ignored map[string]any
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
@@ -298,6 +306,15 @@ type FileOwner[S any] interface {
 	OwnedFiles(c *Ctx, s *S) ([]string, error)
 }
 
+// FileHider is implemented by FileOwner types whose file can hide another one
+// that gives the host the resource as well, as a unit file does a package's.
+//
+// HidesFile reports whether it does, or may: the resource was then on the host
+// before its file, whoever wrote that.
+type FileHider[S any] interface {
+	HidesFile(c *Ctx, s *S) (bool, error)
+}
+
 // FileEditor is implemented by types that edit part of the file at a path in
 // their spec, following a symlink there, and whose ID starts with that path.
 // Several resources can edit one file, a FileOwner's too, as long as they
@@ -403,7 +420,8 @@ type Preview struct {
 }
 
 // Previewer is implemented by resource types whose changes have content
-// worth reviewing, such as a file's text.
+// worth reviewing, such as a file's text. Preview shows what Update or Create
+// will write: no change to an attribute in c.Ignored.
 type Previewer[S any] interface {
 	Preview(c *Ctx, s *S) (Preview, error)
 }
@@ -447,6 +465,7 @@ type Type struct {
 	// types.
 	managedPaths        func(c *Ctx, spec any) ([]string, error)
 	ownedFiles          func(c *Ctx, spec any) ([]string, error)
+	hidesFile           func(c *Ctx, spec any) (bool, error)
 	editedFile          func(spec any) string
 	madeAt              func(data json.RawMessage) string
 	secretPaths         func(c *Ctx, spec any) []string
@@ -527,7 +546,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 			return err
 		}
 		if !exists {
-			return fmt.Errorf("%s %s disappeared during apply", name, impl.ID(s))
+			return fmt.Errorf("%s %s %w", name, impl.ID(s), ErrDisappeared)
 		}
 		if len(settled) > 0 {
 			if o, err = settle(o, settled); err != nil {
@@ -591,6 +610,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	if fo, ok := impl.(FileOwner[S]); ok {
 		t.ownedFiles = func(c *Ctx, spec any) ([]string, error) { return fo.OwnedFiles(c, spec.(*S)) }
+	}
+	if fh, ok := impl.(FileHider[S]); ok {
+		t.hidesFile = func(c *Ctx, spec any) (bool, error) { return fh.HidesFile(c, spec.(*S)) }
 	}
 	if fe, ok := impl.(FileEditor[S]); ok {
 		t.editedFile = func(spec any) string { return fe.EditedFile(spec.(*S)) }
@@ -715,6 +737,10 @@ func (t *Type) Match(c *Ctx, spec any, imp *Import) (map[string]any, error) {
 // Claim gives what Match finds the ID of spec.
 func (t *Type) Claim(c *Ctx, spec any, imp *Import) error { return t.claim(c, spec, imp) }
 
+// ErrDisappeared is what Type.Update's error wraps when the resource is no
+// longer there: nothing was changed.
+var ErrDisappeared = errors.New("disappeared during apply")
+
 // Update converges an existing resource. settled holds the attributes it
 // must leave as they are, those the lifecycle ignores and the config did
 // not change, with their desired values: Update sees them as converged. A
@@ -784,6 +810,15 @@ func (t *Type) OwnedFiles(c *Ctx, spec any) ([]string, error) {
 		return nil, nil
 	}
 	return t.ownedFiles(c, spec)
+}
+
+// HidesFile reports whether the file a FileHider type writes for spec hides
+// another that gives the resource, and false for other types.
+func (t *Type) HidesFile(c *Ctx, spec any) (bool, error) {
+	if t.hidesFile == nil {
+		return false, nil
+	}
+	return t.hidesFile(c, spec)
 }
 
 // EditedFile returns the path of the file a FileEditor type's spec edits, and

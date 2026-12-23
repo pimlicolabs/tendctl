@@ -1112,6 +1112,64 @@ swap_file "a" {
 	})
 }
 
+// TestSwapFileOfAUser: a swap file that a user owns, active, with memory
+// swapped out to it, is made anew for root: a process of theirs that has the
+// old one open reads nothing of what the host swaps out from then on.
+func TestSwapFileOfAUser(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		h.user("tester")
+		const path = "/tend-swapfile-user"
+		h.fixture(mountSwapCmd(path, 512<<20)+" && chown tester: "+path+" && swapon --priority 1000 "+path,
+			"swapoff "+path+" 2>/dev/null; rm -f "+path)
+		// tester's process, which prints the UUID in the header of the file it
+		// has open once it is told to.
+		h.fixture("rm -f /tmp/tend-swap-*", "touch /tmp/tend-swap-read; sleep 1; rm -f /tmp/tend-swap-*")
+		h.as("tester", "nohup sh -c 'exec 3<"+path+"; touch /tmp/tend-swap-open; while [ ! -e /tmp/tend-swap-read ]; do sleep 0.2; done; dd bs=1 skip=1036 count=16 <&3 2>/dev/null | od -An -tx1 > /tmp/tend-swap-uuid; touch /tmp/tend-swap-done' >/dev/null 2>&1 </dev/null &")
+		h.sh("for i in $(seq 50); do test -e /tmp/tend-swap-open && exit 0; sleep 0.2; done; exit 1")
+		if h.exists("/sys/fs/cgroup/cgroup.controllers") {
+			h.fixture("systemd-run --quiet --unit=tend-swapper bash -c 'x=$(head -c 90000000 /dev/zero | tr \"\\0\" x); while :; do if [ ! -e /run/tend-swapper ]; then printf %s \"$x\" | md5sum > /run/tend-swapper.new; mv /run/tend-swapper.new /run/tend-swapper; fi; sleep 0.2; done'"+
+				" && for i in $(seq 300); do test -s /run/tend-swapper && exit 0; sleep 0.2; done; exit 1",
+				"systemctl stop tend-swapper; rm -f /run/tend-swapper /run/tend-swapper.new")
+			h.sh("systemctl set-property --runtime tend-swapper MemorySwapMax=infinity MemoryMax=40M")
+			if used, _ := strconv.Atoi(strings.TrimSpace(h.sh("awk '$1 == \"" + path + "\" { print $4 }' /proc/swaps"))); used < 10<<10 {
+				t.Fatalf("swapped out: %d KiB", used)
+			}
+			// So that swapoff can take it back.
+			h.sh("systemctl set-property --runtime tend-swapper MemoryMax=infinity")
+		}
+
+		g := h.graph(`
+swap_file "u" {
+  path = "` + path + `"
+  size = "512M"
+}`)
+		p := h.apply(g)
+		if got := summary(p); got != "swap_file.u:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		uuid := h.sh("dd if=" + path + " bs=1 skip=1036 count=16 2>/dev/null | od -An -tx1")
+		h.sh("touch /tmp/tend-swap-read; for i in $(seq 50); do test -e /tmp/tend-swap-done && exit 0; sleep 0.2; done; exit 1")
+		if held := h.sh("cat /tmp/tend-swap-uuid"); held == uuid || len(held) < 32 {
+			t.Fatalf("tester has the host's swap open: %q, the swap file %q", held, uuid)
+		}
+		if got := h.sh("stat -c '%a %U %s' " + path); got != "600 root 536870912\n" || h.root("grep -q '^"+path+" ' /proc/swaps").Run() != nil {
+			t.Fatalf("file %q, swaps %s", got, h.sh("cat /proc/swaps"))
+		}
+		if h.exists("/run/tend-swapper") {
+			// Its memory came through.
+			got := h.sh("systemctl is-active tend-swapper; rm /run/tend-swapper; for i in $(seq 100); do test -s /run/tend-swapper && break; sleep 0.2; done; cat /run/tend-swapper")
+			if want := "active\n" + h.sh(`head -c 90000000 /dev/zero | tr '\0' x | md5sum`); got != want {
+				t.Fatalf("the process whose memory was swapped out: %q, want %q", got, want)
+			}
+		}
+		h.apply(h.graph(removed("swap_file.u", "delete")))
+		if h.exists(path) {
+			t.Fatal("swap file left")
+		}
+	})
+}
+
 func TestSwapFileAbsent(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
@@ -1704,6 +1762,159 @@ mount "` + n + `" {
 	})
 }
 
+// TestMountIdleTimeout: a new x-systemd.idle-timeout applies at once to an
+// automount that has nothing mounted, and touches nothing else on the host.
+// One in use keeps its mount and its old timeout, as logged. Stopping tend at
+// any moment leaves the path with its automount, and the entry it has.
+func TestMountIdleTimeout(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		names := []string{"idle", "used"}
+		unit := func(n string) string { return "mnt-tend\\x2dtimeout\\x2d" + n + ".automount" }
+		for _, n := range names {
+			p := "/mnt/tend-timeout-" + n
+			h.fixture("true", "systemctl stop '"+unit(n)+"' 2>/dev/null; umount -l "+p+" 2>/dev/null; rmdir "+p+" 2>/dev/null; systemctl start local-fs.target")
+		}
+		h.fixture("mkdir -p /var/tmp/tend-timeout && echo src > /var/tmp/tend-timeout/f", "rm -rf /var/tmp/tend-timeout")
+		cfg := func(more string) *graph.Graph {
+			var b strings.Builder
+			for _, n := range names {
+				b.WriteString(`
+mount "` + n + `" {
+  path    = "/mnt/tend-timeout-` + n + `"
+  source  = "/var/tmp/tend-timeout"
+  fstype  = "none"
+  options = ["bind", "x-systemd.automount"` + more + `]
+}`)
+			}
+			return h.graph(b.String())
+		}
+		set := func(v string) string { return `, "x-systemd.idle-timeout=` + v + `"` }
+		// timeout is the idle timeout, in seconds, the kernel has for the
+		// automount of n, "" when the path has none.
+		timeout := func(n string) string {
+			return strings.TrimSpace(h.sh(`awk '$5 == "/mnt/tend-timeout-` + n + `" && / - autofs / { print }' /proc/self/mountinfo | grep -o 'timeout=[0-9]*' | cut -d= -f2`))
+		}
+		h.apply(cfg(set("600")))
+		h.fixture(`printf '[Unit]\nRequires=local-fs.target\n[Service]\nExecStart=/bin/sleep infinity\n' > /run/systemd/system/tend-needs-fs.service && systemctl daemon-reload && systemctl start tend-needs-fs`,
+			"systemctl stop tend-needs-fs; rm /run/systemd/system/tend-needs-fs.service; systemctl daemon-reload")
+		running := "systemctl show -p MainPID,ActiveState tend-needs-fs; systemctl is-active local-fs.target"
+		before := h.sh(running)
+		h.sh("cat /mnt/tend-timeout-used/f")
+		if len(mountedAt(h, "/mnt/tend-timeout-used")) != 2 || timeout("idle") != "600" {
+			t.Fatalf("used: %q; idle: %s", mountedAt(h, "/mnt/tend-timeout-used"), timeout("idle"))
+		}
+
+		// More changes in a row than systemd allows a unit starts.
+		for _, k := range []struct{ more, want string }{
+			{set("300"), "300"}, {set("5min20s"), "320"}, {"", "0"}, {set("200"), "200"}, {set("210"), "210"}, {set("220"), "220"}, {set("230"), "230"},
+		} {
+			g := cfg(k.more)
+			logs, err := mountApplyLogs(h, g)
+			if err != nil {
+				t.Fatalf("%s: %v", k.more, err)
+			}
+			if got := timeout("idle"); got != k.want {
+				t.Fatalf("%s: timeout %q, want %s", k.more, got, k.want)
+			}
+			if got := timeout("used"); got != "600" || len(mountedAt(h, "/mnt/tend-timeout-used")) != 2 {
+				t.Fatalf("%s: used: timeout %q, mounts %q", k.more, got, mountedAt(h, "/mnt/tend-timeout-used"))
+			}
+			if !strings.Contains(logs, "the new x-systemd.idle-timeout of /mnt/tend-timeout-used applies when its automount next starts") || strings.Contains(logs, "timeout-idle") {
+				t.Fatalf("%s: logged %q", k.more, logs)
+			}
+			if p := h.plan(g); !p.Empty() || p.HasDrift() {
+				t.Fatalf("%s: plan %+v", k.more, p)
+			}
+			if got := h.sh(running); got != before {
+				t.Fatalf("%s: was %s, now %s", k.more, before, got)
+			}
+		}
+		// Another option leaves the automount as it is.
+		h.apply(cfg(set("230") + `, "noexec"`))
+		if got := timeout("idle"); got != "230" {
+			t.Fatalf("timeout %q", got)
+		}
+
+		// Stopped at any moment.
+		const wait = 70 * time.Millisecond
+		stopped, restarted := 0, 0
+		for i := range 16 {
+			value := strconv.Itoa(700 + i)
+			ctx, cancel := context.WithCancel(context.Background())
+			_, err := h.target.Apply(ctx, cfg(set(value)), nil, func(e engine.Event) {
+				if e.Kind == "start" && e.Address == "mount.idle" {
+					time.AfterFunc(time.Duration(i)*wait, cancel)
+				}
+			})
+			cancel()
+			if err != nil {
+				stopped++
+			}
+			entry := h.sh("grep ' /mnt/tend-timeout-idle ' /etc/fstab")
+			if got := timeout("idle"); got == "" || !strings.Contains(entry, "idle-timeout="+got+",") && !strings.Contains(entry, "idle-timeout="+got+" ") {
+				t.Fatalf("stopped after %v (%v): timeout %q, entry %s", time.Duration(i)*wait, err, got, entry)
+			}
+			if timeout("idle") == value {
+				restarted++
+			}
+			if got := h.sh(running); got != before {
+				t.Fatalf("stopped after %v: was %s, now %s", time.Duration(i)*wait, before, got)
+			}
+		}
+		if stopped == 0 || restarted == 0 || restarted == 16 {
+			t.Errorf("of 16 applies, %d were stopped, and %d restarted the automount", stopped, restarted)
+		}
+		t.Logf("of 16 applies, %d were stopped, and %d restarted the automount", stopped, restarted)
+		h.sh("cat /mnt/tend-timeout-idle/f")
+		h.apply(h.graph(""))
+		for _, n := range names {
+			if got := mountedAt(h, "/mnt/tend-timeout-"+n); len(got) != 0 || h.exists("/mnt/tend-timeout-"+n) {
+				t.Fatalf("%s left: %q", n, got)
+			}
+		}
+	})
+}
+
+// TestMountAutomountStopsNoService: stopping an automount, because its entry
+// drops x-systemd.automount or is removed, leaves local-fs.target, which
+// requires it, and the services that require that as they are.
+func TestMountAutomountStopsNoService(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		names := []string{"dropped", "removed"}
+		for _, n := range names {
+			p := "/mnt/tend-stop-" + n
+			h.fixture("true", `systemctl stop "$(systemd-escape --path --suffix=automount `+p+`)" 2>/dev/null; umount -l `+p+` 2>/dev/null; rmdir `+p+` 2>/dev/null; systemctl start local-fs.target`)
+		}
+		mount := func(n, options string) string {
+			return `
+mount "` + n + `" {
+  path    = "/mnt/tend-stop-` + n + `"
+  source  = "tmpfs"
+  fstype  = "tmpfs"
+  options = ["size=8m"` + options + `]
+}`
+		}
+		const auto = `, "x-systemd.automount"`
+		h.apply(h.graph(mount("dropped", auto) + mount("removed", auto)))
+		h.fixture(`printf '[Unit]\nRequires=local-fs.target\n[Service]\nExecStart=/bin/sleep infinity\n' > /run/systemd/system/tend-needs-fs.service && systemctl daemon-reload && systemctl start tend-needs-fs`,
+			"systemctl stop tend-needs-fs; rm /run/systemd/system/tend-needs-fs.service; systemctl daemon-reload")
+		const running = "systemctl show -p MainPID,ActiveState tend-needs-fs; systemctl is-active local-fs.target || true"
+		before := h.sh(running)
+		for _, cfg := range []string{mount("dropped", "") + mount("removed", auto), mount("dropped", "")} {
+			h.apply(h.graph(cfg))
+			if got := h.sh(running); got != before {
+				t.Fatalf("was %s, now %s, after %s", before, got, cfg)
+			}
+		}
+		if got := mountedAt(h, "/mnt/tend-stop-dropped"); len(got) != 1 || !strings.HasPrefix(got[0], "tmpfs|") || h.exists("/mnt/tend-stop-removed") {
+			t.Fatalf("dropped: %q", got)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
 // TestMountAdoptedPasswordHidden: a CIFS entry written by hand with a
 // password, which a mount moves to credentials=, as Normalize says to:
 // plans and state show the password as its SHA-256 (conventions 3.8).
@@ -1775,8 +1986,15 @@ mount %q {
 			t.Fatalf("plan: %+v", p)
 		}
 		g := cfg(false, `, "noatime"`)
-		if got := summary(h.apply(g)); got != "mount.entry:update mount.other:update mount.off:update" {
+		p := h.apply(g)
+		if got := summary(p); got != "mount.entry:update mount.other:update mount.off:update" {
 			t.Fatalf("got %s", got)
+		}
+		// Only the entry that the apply writes is shown.
+		for _, ch := range p.Changes {
+			if d := ch.TextDiff; (d != "") != (ch.Address == "mount.off") {
+				t.Errorf("%s: text diff:\n%s", ch.Address, d)
+			}
 		}
 		for _, n := range names[:2] {
 			if got := h.sh("cat /mnt/tend-ign-" + n + "/f"); got != "src\n" {
@@ -1805,7 +2023,7 @@ func TestSwapFileIgnoredChanges(t *testing.T) {
 		const path = "/tend-swapignore"
 		h.fixture("true", "swapoff "+path+" 2>/dev/null; rm -f "+path)
 		state := func() string {
-			return strings.TrimSpace(h.sh("stat -c '%s %a %U' " + path + "; grep -q '^" + path + " ' /proc/swaps && echo on || echo off; grep '^" + path + " ' /etc/fstab || echo none"))
+			return strings.TrimSpace(h.sh("stat -c '%s %a %U' " + path + "; grep -q '^" + path + " ' /proc/swaps && echo on || echo off; grep '^" + path + "[[:space:]]' /etc/fstab || echo none"))
 		}
 		const mib = 1 << 20
 		line := path + " none swap sw 0 0"
@@ -1816,6 +2034,8 @@ func TestSwapFileIgnoredChanges(t *testing.T) {
 			{"mode", "chmod 0640 " + path, "48M", fmt.Sprintf("%d 640 root\non\n%s", 48*mib, line)},
 			{"owner", "chown daemon " + path, "48M", fmt.Sprintf("%d 600 daemon\non\n%s", 48*mib, line)},
 			{"fstab", "sed -i '\\|^" + path + " |s/ sw / sw,pri=5 /' /etc/fstab", "48M", fmt.Sprintf("%d 600 root\non\n%s none swap sw,pri=5 0 0", 48*mib, path)},
+			// An entry that differs only in its spacing stays as well.
+			{"fstab", "sed -i '\\|^" + path + " |s/ /\\t/g' /etc/fstab", "48M", fmt.Sprintf("%d 600 root\non\n%s", 48*mib, strings.ReplaceAll(line, " ", "\t"))},
 			// The size stays, and the file that was made by hand is turned on.
 			{"size", "swapoff " + path + " && dd if=/dev/zero of=" + path + " bs=1M count=64 status=none && mkswap " + path + " >/dev/null", "32M", fmt.Sprintf("%d 600 root\non\n%s", 64*mib, line)},
 		} {
@@ -1831,8 +2051,9 @@ swap_file "s" {
 			}
 			h.apply(cfg("32M"))
 			h.sh(k.byHand)
-			if got := summary(h.apply(cfg(k.size))); got != "swap_file.s:update" {
-				t.Fatalf("%s: got %s", k.ignored, got)
+			p := h.apply(cfg(k.size))
+			if got := summary(p); got != "swap_file.s:update" || p.Changes[0].TextDiff != "" {
+				t.Fatalf("%s: got %s, text diff:\n%s", k.ignored, got, p.Changes[0].TextDiff)
 			}
 			if got := state(); got != k.after {
 				t.Fatalf("%s: %q, want %q", k.ignored, got, k.after)
@@ -1842,5 +2063,49 @@ swap_file "s" {
 				t.Fatalf("%s left", k.ignored)
 			}
 		}
+	})
+}
+
+// Someone who uses an automounted path while its idle timeout changes waits
+// for the mount that systemd is making for them, and gets it: the automount is
+// not restarted under it.
+func TestMountIdleTimeoutWhileMounting(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		const path = "/mnt/tend-mounting"
+		unit := func(suffix string) string { return "'mnt-tend\\x2dmounting." + suffix + "'" }
+		// A filesystem that takes three seconds to mount.
+		h.fixture(`printf '#!/bin/sh\ncase "$*" in *remount*) exec mount -i -t tmpfs "$@";; esac\nsleep 3\nexec mount -i -t tmpfs tmpfs "$2"\n' > /sbin/mount.tendslow && chmod 755 /sbin/mount.tendslow`,
+			"systemctl stop "+unit("automount")+"; umount -l "+path+"; rm -f /sbin/mount.tendslow /tmp/tend-reader; rmdir "+path+"; true")
+		cfg := func(timeout int) *graph.Graph {
+			return h.graph(fmt.Sprintf(`
+mount "slow" {
+  path    = %q
+  source  = "tmpfs"
+  fstype  = "tendslow"
+  options = ["x-systemd.automount", "x-systemd.idle-timeout=%d"]
+}`, path, timeout))
+		}
+		h.apply(cfg(600))
+		for i := range 4 {
+			// As soon as the entry changes, before the automount is looked at.
+			timeout := 300 + i
+			h.sh(fmt.Sprintf(`rm -f /tmp/tend-reader; nohup sh -c 'until grep -q idle-timeout=%d /etc/fstab; do sleep 0.01; done; ls %s; echo rc=$? > /tmp/tend-reader' >/dev/null 2>&1 </dev/null &`, timeout, path))
+			logs, err := mountApplyLogs(h, cfg(timeout))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := h.sh("for i in $(seq 100); do test -e /tmp/tend-reader && exec cat /tmp/tend-reader; sleep 0.1; done; echo none"); got != "rc=0\n" {
+				t.Fatalf("the reader got %q; logged %q", got, logs)
+			}
+			if !strings.Contains(logs, "applies when its automount next starts, at the next boot at the latest: tmpfs is in use now") {
+				t.Fatalf("logged %q", logs)
+			}
+			if m := mountedAt(h, path); len(m) != 2 || !strings.HasPrefix(m[0], "autofs") {
+				t.Fatalf("mounts %q", m)
+			}
+			h.sh("umount " + path)
+		}
+		h.apply(h.graph(""))
 	})
 }

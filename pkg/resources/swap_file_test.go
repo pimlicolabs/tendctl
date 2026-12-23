@@ -139,7 +139,10 @@ func TestSwapSteps(t *testing.T) {
 		{"converged", on("64M"), on("64M"), "fstab"},
 		{"turned off by hand", file("64M", "0600", "root", false), on("64M"), "fstab swapon"},
 		{"chmod by hand", file("64M", "0644", "root", true), on("64M"), "chown, chmod fstab"},
-		{"other owner", file("64M", "0600", "daemon", false), on("64M"), "chown, chmod fstab swapon"},
+		{"another user's", file("64M", "0600", "daemon", false), on("64M"), "make fstab swapon"},
+		{"another user's, active", file("64M", "0644", "daemon", true), on("64M"), "swapoff make fstab swapon"},
+		{"another user's, its owner kept", file("64M", "0644", "daemon", true), file("64M", "0600", "daemon", true), "chown, chmod fstab"},
+		{"rolled back to another user's", file("64M", "0600", "root", false), file("64M", "0644", "daemon", true), "chown, chmod fstab swapon"},
 		{"resized", on("64M"), on("128M"), "swapoff make fstab swapon"},
 		{"resized while off", file("64M", "0644", "root", false), on("128M"), "make fstab swapon"},
 		{"deleted, active", on("64M"), none, "swapoff remove fstab"},
@@ -241,6 +244,45 @@ func TestSwapFileDelete(t *testing.T) {
 			t.Fatalf("swapoff ran with %q", got)
 		}
 		write(fstab, "# fstab\n"+path+" none swap defaults 0 0\n") // for the second run
+	}
+}
+
+// TestSwapFileUpdateKeepsIgnoredEntry: an update leaves an ignored fstab entry
+// as it is written, also when it says what the config does.
+func TestSwapFileUpdateKeepsIgnoredEntry(t *testing.T) {
+	bootedAt(t, filepath.Join(t.TempDir(), "none"))
+	dir := t.TempDir()
+	onPath(t, dir)
+	on := fakeTool(t, dir, "swapon", "")
+	fstab, swaps := filepath.Join(dir, "fstab"), filepath.Join(dir, "swaps")
+	fstabAt(t, fstab)
+	old := swapsPath
+	swapsPath = swaps
+	t.Cleanup(func() { swapsPath = old })
+	path := filepath.Join(dir, "swapfile")
+	page := make([]byte, 2<<20)
+	copy(page[os.Getpagesize()-10:], "SWAPSPACE2")
+	for p, content := range map[string]string{swaps: "", path: string(page)} {
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &SwapFileSpec{Path: path, Size: "2M"}
+	c := &resource.Ctx{Context: context.Background(), Ignored: map[string]any{"fstab": nil}}
+	for _, entry := range []string{path + "\tnone\tswap\tsw\t0\t0\n", path + " none swap sw,pri=5 0 0\n", ""} {
+		if err := os.WriteFile(fstab, []byte(entry), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cur := swapObserved{Size: "2M", Mode: "0600", Owner: "root", Fstab: []string{s.line()}}
+		if err := (swapFileImpl{}).Update(c, s, cur, struct{}{}); err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(fstab); string(b) != entry {
+			t.Errorf("fstab %q, want %q", b, entry)
+		}
+	}
+	if got := readLines(t, on); !reflect.DeepEqual(got, []string{path, path, path}) {
+		t.Errorf("swapon ran with %q", got)
 	}
 }
 

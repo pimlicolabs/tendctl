@@ -112,11 +112,12 @@ func goMajor(s string) bool {
 }
 
 // goObserved is what a program was built from, as its build info records
-// it. Version and tags are observed only when the spec sets them.
+// it. Version and tags are observed only when the spec sets them: absent tags
+// differ from [] (none).
 type goObserved struct {
 	Package string   `json:"package"`
 	Version string   `json:"version,omitempty"`
-	Tags    []string `json:"tags,omitempty"`
+	Tags    []string `json:"tags,omitzero"`
 }
 
 type goPackageImpl struct{}
@@ -149,7 +150,7 @@ func (goPackageImpl) Read(c *resource.Ctx, s *GoPackageSpec) (goObserved, bool, 
 		o.Version = p.Version
 	}
 	if s.Tags != nil {
-		o.Tags = p.Tags
+		o.Tags = append([]string{}, p.Tags...)
 	}
 	return o, true, nil
 }

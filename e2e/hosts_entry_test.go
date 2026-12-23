@@ -553,6 +553,117 @@ func TestHostsEntryCloudInitTemplate(t *testing.T) {
 	})
 }
 
+// Of /etc/hosts and the template, both changed by hand, a plan shows and an
+// apply writes only the one that is not ignored.
+func TestHostsEntryIgnoresOneFile(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		if h.shared {
+			t.Skip("makes cloud-init's config a fixture: a droplet's is real")
+		}
+		tmpl := heInstallTemplate(h)
+		h.fixture("mkdir -p /run/cloud-init && printf '%s' "+quote(`{"manage_etc_hosts": true}`)+" > "+heCloudConfig, "")
+		const want, byHand = "10.0.0.50 ign.tend.test", "10.0.0.51 ign.tend.test"
+		for _, tc := range []struct{ ignored, planned, written, kept string }{
+			{"lines", "template_lines", tmpl, heHosts},
+			{"template_lines", "lines", heHosts, tmpl},
+		} {
+			g := h.graph(strings.TrimSuffix(heEntry("ign", "10.0.0.50", "ign.tend.test"), "}") + `
+  lifecycle {
+    ignore_changes = ["` + tc.ignored + `"]
+  }
+}`)
+			h.apply(g)
+			heEdit(h, heHosts, `s/^10\.0\.0\.50 /10.0.0.51 /`)
+			heEdit(h, tmpl, `s/^10\.0\.0\.50 /10.0.0.51 /`)
+			p := h.apply(g)
+			if got := heDiffAttrs(p.Changes[0].Diff); !slices.Equal(got, []string{tc.planned}) {
+				t.Errorf("%s ignored: diff %q", tc.ignored, got)
+			}
+			if d := p.Changes[0].TextDiff; !strings.Contains(d, "+++ "+tc.written+"\n") || strings.Contains(d, "+++ "+tc.kept+"\n") || strings.Count(d, "\n+"+want) != 1 {
+				t.Errorf("%s ignored: text diff:\n%s", tc.ignored, d)
+			}
+			if w, k := heTail(h, tc.written, 1)[0], heTail(h, tc.kept, 1)[0]; w != want || k != byHand {
+				t.Errorf("%s ignored: %s has %q, %s has %q", tc.ignored, tc.written, w, tc.kept, k)
+			}
+			h.apply(h.graph(""))
+		}
+	})
+}
+
+// A line that a resource hides in one of the two files is shown from neither:
+// cloud-init renders /etc/hosts from the template, so both hold it. Also when
+// the hidden file is the one that the lifecycle ignores, or did not change.
+func TestHostsEntryHiddenInOneFile(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		if h.shared {
+			t.Skip("makes cloud-init's config a fixture: a droplet's is real")
+		}
+		tmpl := heInstallTemplate(h)
+		h.fixture("mkdir -p /run/cloud-init && printf '%s' "+quote(`{"manage_etc_hosts": true}`)+" > "+heCloudConfig, "")
+		const secret = "10.0.0.99 secret.tend.test"
+		for _, tc := range []struct{ hidden, attr, other string }{
+			{heHosts, "lines", tmpl},
+			{tmpl, "template_lines", heHosts},
+		} {
+			g := h.graph(`
+file_line "secret" {
+  path      = "` + tc.hidden + `"
+  line      = "` + secret + `"
+  regexp    = "^10[.]0[.]0[.]99 "
+  sensitive = true
+}
+` + strings.TrimSuffix(heEntry("ign", "10.0.0.50", "ign.tend.test"), "}") + `
+  depends_on = [file_line.secret]
+  lifecycle {
+    ignore_changes = ["` + tc.attr + `"]
+  }
+}`)
+			h.sh("echo '" + secret + "' >> " + tc.other)
+			h.apply(g)
+			for _, edited := range [][]string{{tc.other}, {tc.other, tc.hidden}} {
+				for _, file := range edited {
+					heEdit(h, file, `s/^10\.0\.0\.50 /10.0.0.51 /`)
+				}
+				p := h.apply(g)
+				if c := p.Changes[0]; summary(p) != "hosts_entry.ign:update" || c.TextDiff != "" || !c.Sensitive {
+					t.Errorf("%s hidden, %q edited: %s, sensitive %v, text diff:\n%s", tc.hidden, edited, summary(p), c.Sensitive, c.TextDiff)
+				}
+			}
+			h.apply(h.graph(""))
+			heEdit(h, tc.other, `/^10\.0\.0\.99 /d`)
+		}
+	})
+}
+
+// The template's line for the entry's name, ignored, stays when cloud-init
+// comes to render /etc/hosts from it during the apply.
+func TestHostsEntryIgnoredTemplateRenderedSince(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		if h.shared {
+			t.Skip("makes cloud-init's config: a droplet's is real")
+		}
+		tmpl := heInstallTemplate(h)
+		h.sh("echo '10.0.0.77 ign.tend.test' >> " + tmpl)
+		cfg := func(before, after string) *graph.Graph {
+			return h.graph(before + strings.TrimSuffix(heEntry("ign", "10.0.0.50", "ign.tend.test"), "}") + `
+  depends_on = [` + after + `]
+  lifecycle {
+    ignore_changes = ["template_lines"]
+  }
+}`)
+		}
+		h.apply(cfg("", ""))
+		heEdit(h, heHosts, `s/^10\.0\.0\.50 /10.0.0.51 /`)
+		applyLate(h, cfg(lateExec("mkdir -p /run/cloud-init && echo '{\"manage_etc_hosts\": true}' > "+heCloudConfig, heCloudConfig), "exec.late"))
+		if got := heTail(h, heHosts, 1)[0]; got != "10.0.0.50 ign.tend.test" {
+			t.Errorf("%s has %q", heHosts, got)
+		}
+		if got := heTail(h, tmpl, 1)[0]; got != "10.0.0.77 ign.tend.test" {
+			t.Errorf("the template has %q", got)
+		}
+	})
+}
+
 // cloud-init installed after the entry was created, not rendering
 // /etc/hosts: its template holds one of the entry's names (localhost), but
 // tend never wrote it and no plan showed it, so removing the entry leaves

@@ -296,6 +296,31 @@ func TestTimezoneEtcTimezoneMadeSince(t *testing.T) {
 	})
 }
 
+// TestTimezoneIgnoredEtcTimezoneMadeSince: an /etc/timezone that an earlier
+// resource of the apply makes stays as it is when etc_timezone is ignored.
+func TestTimezoneIgnoredEtcTimezoneMadeSince(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		tzKeep(h)
+		tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime && rm -f /etc/timezone")
+		cfg := func(before, after string) *graph.Graph {
+			return h.graph(before + `
+timezone "tz" {
+  zone       = "Europe/Belgrade"
+  depends_on = [` + after + `]
+  lifecycle {
+    ignore_changes = ["etc_timezone"]
+  }
+}`)
+		}
+		h.apply(cfg("", ""))
+		tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime")
+		applyLate(h, cfg(lateExec("echo Asia/Tokyo > /etc/timezone", "/etc/timezone"), "exec.late"))
+		if link, zone := tzLink(h), tzEtcTimezone(h); link != "/usr/share/zoneinfo/Europe/Belgrade" || zone != "Asia/Tokyo\n" {
+			t.Errorf("/etc/localtime leads to %q, /etc/timezone has %q", link, zone)
+		}
+	})
+}
+
 // TestTimezoneDanglingEtcTimezone: a dangling /etc/timezone link is no
 // /etc/timezone, as for every program that reads it: the zone is managed
 // without it, the link stays as it is, and once its target appears, the

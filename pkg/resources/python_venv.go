@@ -65,7 +65,8 @@ type venvObserved struct {
 	Python             string `json:"python"`
 	SystemSitePackages bool   `json:"system_site_packages"`
 	// Owners are the distinct owners of everything in it, sorted, except
-	// what other resources manage.
+	// what other resources manage. When tend rebuilds root's environment for
+	// them (takenPython), the last one says so instead.
 	Owners []string `json:"owners"`
 }
 
@@ -73,7 +74,7 @@ type venvImpl struct{}
 
 // PythonVenv manages a Python virtual environment.
 var PythonVenv = resource.Define[PythonVenvSpec, venvObserved, placed]("python_venv",
-	"A Python virtual environment, built by the venv module of an interpreter as the one user who owns it. tend manages the Python it is built on, whether it sees the interpreter's own packages, and that the user owns everything in it; its packages are pip_package resources. When that Python changes version, place or build (such as free-threaded or PyPy), by a change of python or an upgrade of the host's Python, tend rebuilds it empty, keeping files other resources manage in it: list it in the triggers of its pip_package resources so they install again. Removing it deletes the environment with everything in it, but what other resources manage; anything else that has taken its place since, such as a directory without a pyvenv.cfg, stays.",
+	"A Python virtual environment, built by the venv module of an interpreter as the one user who owns it. tend manages the Python it is built on, whether it sees the interpreter's own packages, and that the user owns everything in it; its packages are pip_package resources. When that Python changes version, place or build (such as free-threaded or PyPy), by a change of python or an upgrade of the host's Python, or when it is for root and another user owns it or something that Python loads (its pyvenv.cfg, bin or lib), which root would run, tend rebuilds it empty, keeping files other resources manage in it: list it in the triggers of its pip_package resources so they install again; without that, the next apply installs them. Removing it deletes the environment with everything in it, but what other resources manage; anything else that has taken its place since, such as a directory without a pyvenv.cfg, stays.",
 	true, venvImpl{})
 
 func (venvImpl) ID(s *PythonVenvSpec) string { return s.Path }
@@ -106,7 +107,40 @@ func (venvImpl) Read(c *resource.Ctx, s *PythonVenvSpec) (venvObserved, bool, er
 	if o.Owners, err = treeOwners(c, s.Path); err != nil {
 		return venvObserved{}, false, err
 	}
+	a, _, err := lookupAccount(c, s.User)
+	if err != nil {
+		return venvObserved{}, false, err
+	}
+	taken, err := takenPython(c, s.Path, a)
+	if err != nil {
+		return venvObserved{}, false, err
+	}
+	if taken != "" {
+		o.Owners = append(o.Owners, "a rebuild removes its packages, since "+taken)
+	}
 	return o, true, nil
+}
+
+// takenPython says which other user owns the environment at path, or something
+// in it that its Python loads, when a, its user, is root: "alice owns
+// /opt/app/lib/x.pth". A .pth file of theirs would run as root whoever owns it
+// by then, so such an environment is rebuilt rather than given to root. It is ""
+// when there is none, and for another user than root.
+func takenPython(c *resource.Ctx, path string, a account) (taken string, err error) {
+	if a.Name == "" || a.UID != 0 {
+		return "", nil
+	}
+	err = walkTree(c, path, func(e treeEntry) error {
+		if taken != "" || e.stat.Uid == 0 {
+			return nil
+		}
+		in, _, _ := strings.Cut(strings.TrimPrefix(e.path, path+"/"), "/")
+		if e.path == path || slices.Contains([]string{"pyvenv.cfg", "bin", "lib", "lib64"}, in) {
+			taken = whoChanges(&e.stat, e.path)
+		}
+		return nil
+	})
+	return taken, err
 }
 
 // openVenv opens the directory at path, an environment, as an os.Root:
@@ -441,16 +475,26 @@ func (venvImpl) Update(c *resource.Ctx, s *PythonVenvSpec, current venvObserved,
 // convergeVenv gives everything in the environment to its user, a, when
 // someone else owns some of it, then rebuilds it as a when its Python is
 // not the one python names, else sets system_site_packages. For root, the
-// rebuild first leaves only root able to write in what it keeps (sealIn).
+// rebuild first leaves only root able to write in what it keeps (sealIn), and
+// one that was another user's is always rebuilt (takenPython).
 func convergeVenv(c *resource.Ctx, s *PythonVenvSpec, a account, current venvObserved) error {
-	want, err := interpreter(c, s.Python, s.User)
+	want, err := current.Python, error(nil)
+	if !ignored(c, "python") { // an ignored one may lead elsewhere since the plan
+		want, err = interpreter(c, s.Python, s.User)
+	}
 	if resource.CommandMissing(err) {
 		return pythonMissing(s.Python)
 	}
 	if err != nil {
 		return err
 	}
-	rebuild := current.Python != want
+	taken := ""
+	if !ignored(c, "owners") {
+		if taken, err = takenPython(c, s.Path, a); err != nil {
+			return err
+		}
+	}
+	rebuild := current.Python != want || taken != ""
 	give := !slices.Equal(current.Owners, []string{userName(uint32(a.UID))})
 	if rebuild || give {
 		if err := refuseRootBuild(s.Path, a.UID); err != nil {
@@ -465,8 +509,14 @@ func convergeVenv(c *resource.Ctx, s *PythonVenvSpec, a account, current venvObs
 		return err
 	}
 	defer r.Close()
-	// First: a rebuilds it in a tree that is theirs alone.
-	if give {
+	if taken != "" && ignored(c, "python") {
+		if err := keepsPython(c, r, s); err != nil {
+			return err
+		}
+	}
+	// First: a rebuilds it in a tree that is theirs alone. What was another
+	// user's stays so until it is gone: a failed build puts it back.
+	if give && taken == "" {
 		err = ownTree(c, s.Path, a.UID, a.GID)
 	} else if rebuild {
 		// The lifecycle may ignore the owners.
@@ -494,11 +544,33 @@ func convergeVenv(c *resource.Ctx, s *PythonVenvSpec, a account, current venvObs
 				return err
 			}
 		}
-		c.Logf("rebuild %s: Python %s → %s; its packages are removed", s.Path, current.Python, want)
+		why := fmt.Sprintf("Python %s → %s", current.Python, want)
+		if taken != "" {
+			why = taken
+		}
+		c.Logf("rebuild %s: %s; its packages are removed", s.Path, why)
 		return rebuildVenv(c, r, func() error { return makeVenv(c, &build) })
 	case current.SystemSitePackages != s.SystemSitePackages:
 		// Python reads the line at each start.
 		return setSystemSite(r, s.SystemSitePackages)
+	}
+	return nil
+}
+
+// keepsPython refuses to rebuild the environment r, which was another user's, on
+// another Python than it has, for a lifecycle that ignores python: root does not
+// run the one it has on the word of a file that was theirs.
+func keepsPython(c *resource.Ctx, r *os.Root, s *PythonVenvSpec) error {
+	cfg, ok, err := readVenvCfg(r)
+	if err != nil || !ok {
+		return err
+	}
+	want, err := interpreter(c, s.Python, s.User)
+	if err != nil {
+		return err
+	}
+	if has := pythonLabel(cfg.Version, resolvedDir(cfg.Home), cfg.Executable); has != want {
+		return fmt.Errorf("%s has to be rebuilt, since another user owned it, and python is in ignore_changes: it runs on Python %s, and %s is %s; set python to the one to build it with, or take it out of ignore_changes", s.Path, has, s.Python, want)
 	}
 	return nil
 }

@@ -377,6 +377,66 @@ supervisor_program "adopt" {
 	})
 }
 
+// TestSupervisorProgramFileHandedOver: a program that takes over its file from
+// a file resource, and a file resource that takes over the old file of a
+// program with another name now, are tend's own, since tend made the files:
+// removing them needs no decision. A file that was on the host before is
+// adopted, whichever resource had it.
+func TestSupervisorProgramFileHandedOver(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		conf, path := supervisorFiles(h, "tend-handed")
+		_, renamed := supervisorFiles(h, "tend-renamed")
+		file := func(onRemove string) string {
+			return `
+file "program" {
+  path    = "` + path + `"
+  content = "[program:tend-handed]\ncommand=sleep 1000\n"
+` + onRemove + `}`
+		}
+		program := func(name string) string {
+			return `
+supervisor_program "p" {
+  name    = "` + name + `"
+  command = "sleep 2000"
+}`
+		}
+		apply := func(want string, src ...string) {
+			t.Helper()
+			if got := summary(h.apply(h.graph(strings.Join(src, "\n")))); got != want {
+				t.Fatalf("got %s, want %s", got, want)
+			}
+		}
+		gone := func(paths ...string) {
+			t.Helper()
+			for _, p := range paths {
+				if h.exists(p) {
+					t.Fatalf("%s left behind", p)
+				}
+			}
+		}
+		apply("file.program:create", file(""))
+		apply("file.program:delete supervisor_program.p:create", program("tend-handed"))
+		h.runningPids("tend-handed")
+		apply("supervisor_program.p:replace file.program:create", program("tend-renamed"), file(""))
+		h.runningPids("tend-renamed")
+		if got := h.sh("cat " + path); got != "[program:tend-handed]\ncommand=sleep 1000\n" {
+			t.Fatalf("file: %q", got)
+		}
+		apply("file.program:delete supervisor_program.p:delete")
+		gone(path, renamed)
+
+		// Made by hand.
+		h.fixture("printf '[program:tend-handed]\\ncommand=sleep 1000\\n' > "+path, "rm -f "+path+"; supervisorctl -c "+conf+" update tend-handed || true")
+		apply("file.program:create(adopt)", file(""))
+		h.undecided(h.graph(program("tend-handed")), "file.program")
+		apply("file.program:forget supervisor_program.p:create(adopt)", program("tend-handed"), removed("file.program", "forget"))
+		h.undecided(h.graph(""), "supervisor_program.p")
+		apply("supervisor_program.p:delete", removed("supervisor_program.p", "delete"))
+		gone(path)
+	})
+}
+
 func TestSupervisorProgramNumprocs(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.supervisor()
@@ -532,6 +592,40 @@ supervisor_program "x" {
 		if got := h.programStates("tend-trigger"); !slices.Equal(got, []string{"STOPPED"}) {
 			t.Fatalf("states: %q", got)
 		}
+	})
+}
+
+// A program's file that was changed by hand and is ignored is in no text diff,
+// and stays while the program is started again.
+func TestSupervisorProgramIgnoredFile(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		cfg := func(sleep string) *graph.Graph {
+			return h.graph(`
+supervisor_program "x" {
+  name    = "tend-ignfile"
+  command = "sleep ` + sleep + `"
+  lifecycle {
+    ignore_changes = ["config_sha256"]
+  }
+}`)
+		}
+		h.apply(cfg("1001"))
+		_, file := supervisorFiles(h, "tend-ignfile")
+		h.sh("echo '; by hand' >> " + file)
+		h.supervisorctl("stop tend-ignfile")
+		p := h.apply(cfg("1001"))
+		if got := heDiffAttrs(p.Changes[0].Diff); !slices.Equal(got, []string{"running"}) || p.Changes[0].TextDiff != "" {
+			t.Errorf("diff %q, text diff:\n%s", got, p.Changes[0].TextDiff)
+		}
+		if got := h.sh("tail -n 1 " + file); got != "; by hand\n" {
+			t.Errorf("file ends with %q", got)
+		}
+		p = h.apply(cfg("1002"))
+		if d := p.Changes[0].TextDiff; !strings.Contains(d, "\n-command=sleep 1001\n+command=sleep 1002\n") || !strings.Contains(d, "\n-; by hand") {
+			t.Errorf("text diff:\n%s", d)
+		}
+		h.apply(h.graph(""))
 	})
 }
 

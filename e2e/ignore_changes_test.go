@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -145,6 +146,139 @@ directory "d" {
 		if got := h.sh("stat -c %a /opt/tend-ignored-purge; ls /opt/tend-ignored-purge"); got != "750\nby-hand\n" {
 			t.Fatalf("got %q", got)
 		}
+	})
+}
+
+// A list that the config begins to set to none is applied, though it is
+// ignored: that is a change in the config. Then it is left alone.
+func TestIgnoredListSetToNone(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		attrFlags(h, "/etc") // installs lsattr
+		const file, dir = "/etc/tend-ignored-none", "/opt/tend-ignored-none"
+		cfg := func(groups, attributes string) *graph.Graph {
+			return h.graph(`
+user "u" {
+  name = "tend-u-none"
+  ` + groups + `
+  lifecycle {
+    ignore_changes = ["groups"]
+  }
+}
+file "f" {
+  path    = "` + file + `"
+  content = "f"
+  ` + attributes + `
+  lifecycle {
+    ignore_changes = ["attributes"]
+  }
+}
+directory "d" {
+  path = "` + dir + `"
+  ` + attributes + `
+  lifecycle {
+    ignore_changes = ["attributes"]
+  }
+}`)
+		}
+		byHand := func() { h.sh("usermod -G mail tend-u-none && chattr +d " + file + " " + dir) }
+		h.apply(cfg("", ""))
+		byHand()
+		none := cfg("groups = []", "attributes = []")
+		h.apply(none)
+		if got := uaGroups(h, "tend-u-none"); got != "" {
+			t.Errorf("groups %q", got)
+		}
+		attrCheck(h, file, "", "d")
+		attrCheck(h, dir, "", "d")
+		byHand()
+		if p := h.plan(none); !p.Empty() || p.HasDrift() {
+			t.Errorf("not ignored: %s %+v", summary(p), p.Drift)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
+// What an earlier resource of the same apply does to an attribute that
+// ignore_changes lists stays too, when there was nothing of it yet as the plan
+// was made.
+func TestIgnoredChangesMadeInTheApply(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dir, app = "/opt/tend-ignored-late", "/opt/tend-ignored-late-app"
+		h.fixture("true", "rm -rf "+dir+" "+app)
+		source, sum := putArchive(h, "ignored-late.tar", tarOf(t, []archiveEntry{
+			{name: "conf", mode: 0o644, body: "conf"},
+			{name: "deleted", mode: 0o644, body: "deleted"},
+		}))
+		cfg := func(mode, owner, rest, after string) *graph.Graph {
+			return h.graph(rest + `
+directory "d" {
+  path            = "` + dir + `"
+  mode            = "` + mode + `"
+  purge_unmanaged = true
+  depends_on      = [` + after + `]
+  lifecycle {
+    ignore_changes = ["unmanaged"]
+  }
+}
+` + archiveBlock("app", app, source, sum, 0, `owner = "`+owner+`"`, "depends_on = ["+after+"]", "lifecycle {\n    ignore_changes = [\"changed\"]\n  }"))
+		}
+		h.apply(cfg("0755", "root", "", ""))
+		p := h.apply(cfg("0750", "daemon", `
+exec "make" {
+  command = "touch `+dir+`/report && printf edited > `+app+`/conf && rm `+app+`/deleted"
+  creates = "`+dir+`/report"
+  undo    = "true"
+}
+`, "exec.make"))
+		if got := summary(p); got != "exec.make:create directory.d:update archive.app:update" && got != "exec.make:create archive.app:update directory.d:update" {
+			t.Errorf("got %s", got)
+		}
+		if got := h.sh("stat -c %a " + dir + "; ls " + dir + "; cd " + app + "; ls; cat conf; stat -c ' %U' conf"); got != "750\nreport\nconf\nedited daemon\n" {
+			t.Errorf("got %q", got)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
+// The text diff of a plan holds what the apply writes: not a file's content
+// that was changed by hand and is ignored, but a change of the config to it.
+func TestFileIgnoredContentIsNotPreviewed(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const path = "/opt/tend-ignored.conf"
+		h.fixture("true", "rm -f "+path)
+		cfg := func(content, mode, extra string) *graph.Graph {
+			return h.graph(`
+file "app" {
+  path    = "` + path + `"
+  content = "` + content + `"
+  mode    = "` + mode + `"
+  ` + extra + `
+  lifecycle {
+    ignore_changes = ["sha256"]
+  }
+}`)
+		}
+		const four, eight = "workers = 4\\n", "workers = 8\\n"
+		h.apply(cfg(four, "0640", ""))
+		h.sh("echo workers = 16 > " + path)
+		if ch := h.plan(cfg(four, "0600", "sensitive = true")).Changes; len(ch) != 1 || ch[0].Sensitive || ch[0].TextDiff != "" {
+			t.Errorf("sensitive: %+v", ch)
+		}
+		p := h.apply(cfg(four, "0600", ""))
+		if got := heDiffAttrs(p.Changes[0].Diff); !slices.Equal(got, []string{"mode"}) || p.Changes[0].TextDiff != "" {
+			t.Errorf("mode: %q, text diff:\n%s", got, p.Changes[0].TextDiff)
+		}
+		if got := h.sh("stat -c %a " + path + "; cat " + path); got != "600\nworkers = 16\n" {
+			t.Errorf("got %q", got)
+		}
+		p = h.apply(cfg(eight, "0600", ""))
+		if d := p.Changes[0].TextDiff; !strings.Contains(d, "-workers = 16\n+workers = 8\n") {
+			t.Errorf("content: text diff:\n%s", d)
+		}
+		if got := h.sh("cat " + path); got != "workers = 8\n" {
+			t.Errorf("got %q", got)
+		}
+		h.apply(h.graph(""))
 	})
 }
 
@@ -305,4 +439,25 @@ directory "d" {
 		}
 		h.apply(h.graph(""))
 	})
+}
+
+// applyLate applies g, whose exec gives the host something that another
+// resource ignores and the plan did not know of. It does not plan again, as
+// h.apply does: that plan has a new desired value for it.
+func applyLate(h *host, g *graph.Graph) {
+	h.t.Helper()
+	if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// lateExec is an exec whose command makes the file creates.
+func lateExec(command, creates string) string {
+	return fmt.Sprintf(`
+exec "late" {
+  command = %q
+  creates = %q
+  undo    = "true"
+}
+`, command, creates)
 }

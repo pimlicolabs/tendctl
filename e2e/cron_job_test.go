@@ -540,6 +540,46 @@ cron_job "backup" {
 	})
 }
 
+// TestCronJobInALoadedCrontab: an apply that updates a job, and first loads a
+// crontab that has the same one without tend's marker, fails instead of adding
+// a second one, and the next plan asks for an import.
+func TestCronJobInALoadedCrontab(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		cfg := func(table, hour string) *graph.Graph {
+			return h.graph(`
+file "cron" {
+  path    = "/etc/tend-app.cron"
+  content = "` + table + `"
+}
+exec "load" {
+  command      = "crontab -u tend-cron /etc/tend-app.cron"
+  unless       = "crontab -u tend-cron -l"
+  irreversible = true
+  triggers     = [file.cron]
+}
+cron_job "backup" {
+  name       = "backup"
+  command    = "/usr/local/bin/backup"
+  user       = "tend-cron"
+  schedule   = "0 ` + hour + ` * * *"
+  depends_on = [exec.load]
+}`)
+		}
+		h.apply(cfg(`MAILTO=root\n`, "1"))
+		after := cfg(`MAILTO=root\n0 2 * * * /usr/local/bin/backup\n`, "2")
+		p := h.plan(after)
+		if _, err := h.target.Apply(context.Background(), after, p, nil); err == nil || !strings.Contains(err.Error(), "disappeared during apply") {
+			t.Fatalf("plan %s: %v", summary(p), err)
+		}
+		if tab := crontabOf(h, "tend-cron"); strings.Count(tab, "/usr/local/bin/backup") != 1 {
+			t.Fatalf("crontab:\n%s", tab)
+		}
+		h.undecided(after, "cron_job.backup")
+	})
+}
+
 // TestCronJobRemovedWithoutItsMarker: a job that lost its marker by hand is
 // not dropped as if it were gone: the plan fails, also when its schedule was
 // changed too, until the line is back or the job is forgotten.

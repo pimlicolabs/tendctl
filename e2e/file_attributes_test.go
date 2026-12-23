@@ -114,7 +114,7 @@ file "f" {
 		h.apply(cfg("two", `["nodump"]`))
 		attrCheck(h, path, "d", "A")
 		p = h.apply(cfg("two", `[]`))
-		if got := attrDiff(p.Changes[0].Diff); got != "attributes [nodump] -> <nil>" {
+		if got := attrDiff(p.Changes[0].Diff); got != "attributes [nodump] -> []" {
 			t.Fatalf("got %s", got)
 		}
 		attrCheck(h, path, "", "dA")
@@ -164,7 +164,7 @@ directory "d" {
 
 		h.sh("chattr -A " + path)
 		p := h.plan(cfg(`["noatime"]`))
-		if len(p.Drift) != 1 || attrDiff(p.Drift[0].Diff) != "attributes [noatime] -> <nil>" || summary(p) != "directory.d:update" {
+		if len(p.Drift) != 1 || attrDiff(p.Drift[0].Diff) != "attributes [noatime] -> []" || summary(p) != "directory.d:update" {
 			t.Fatalf("drift %+v, changes %s", p.Drift, summary(p))
 		}
 		h.apply(cfg(`["noatime"]`))
@@ -386,7 +386,7 @@ file "f" {
 		// The lock lifted by hand is drift; the apply sets it again.
 		h.sh("chattr -i " + path)
 		p := h.plan(cfg("ok2", "0600"))
-		if len(p.Drift) != 1 || attrDiff(p.Drift[0].Diff) != "attributes [immutable] -> <nil>" {
+		if len(p.Drift) != 1 || attrDiff(p.Drift[0].Diff) != "attributes [immutable] -> []" {
 			t.Fatalf("drift: %+v", p.Drift)
 		}
 		h.apply(cfg("ok2", "0600"))

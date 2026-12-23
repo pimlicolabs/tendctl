@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -59,9 +60,79 @@ func needGit() error {
 	return nil
 }
 
+// gitAs runs git as user, and returns its standard output: on the other, git
+// and the ssh it runs write warnings also when all is well.
 func gitAs(c *resource.Ctx, user string, args ...string) (string, error) {
-	return c.Run(resource.Command{Name: "git", Args: args, User: user})
+	out, err := c.Output(resource.Command{Name: "git", Args: args, User: user})
+	if err != nil {
+		err = gitError{err}
+	}
+	return out, err
 }
+
+// gitError is a failed git's error with only those lines of what git printed
+// that say what failed: git's own, those of the remote and of ssh. The host's
+// git config can hold secrets that nothing else shows, and the rest can have
+// them: git warns with the text of a line that a credential helper got wrong,
+// and the shell that runs a helper or core.sshCommand names it by its text.
+type gitError struct{ err error }
+
+func (e gitError) Error() string {
+	printed := strings.Split(e.err.Error(), "\n")
+	lines, shown := printed[:1], false // the first is tend's
+	hidden := false
+	for _, line := range printed[1:] {
+		// git indents the files that a message is about, below it.
+		shown = gitReason.MatchString(line) || shown && strings.HasPrefix(line, "\t")
+		if shown && line[0] == '\t' {
+			lines = append(lines, line)
+		} else if shown {
+			lines = append(lines, redactGitURLs(line))
+		} else if strings.TrimSpace(line) != "" {
+			hidden = true
+		}
+	}
+	if hidden {
+		lines = append(lines, "git printed more, which can hold secrets and is not shown: run git by hand on the host to see it")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// gitReason matches the lines gitError shows. ssh names a login it refuses as
+// git gave it, which can be user:password@host: that one is not shown.
+var gitReason = regexp.MustCompile(`^(?:(?:fatal|error|remote|ssh|kex_exchange_identification): ` +
+	`|Host key verification failed|No \S+ host key is known for |Host key for |Received disconnect from |Unable to negotiate with |Connection (?:closed|reset|timed out)|Permission denied, |[^\s:@]+@[^\s@]+: Permission denied ` +
+	`|Cloning into '|Please (?:make sure|commit|move) |and the repository exists|Aborting)`)
+
+var (
+	gitUserinfo = regexp.MustCompile(`(^|[\s'])(?:([A-Za-z][A-Za-z0-9+.-]*)://|[^\s'/:@]+[:/])(\S*)@`)
+	gitQuery    = regexp.MustCompile(`(://[^\s?]*\?)\S+`)
+	// A password with a "/" in it ends the host there for ssh, git and curl.
+	gitHost = regexp.MustCompile(`(Unsupported proxy syntax in |Could not resolve hostname |unable to look up )(?:'.*'|\S+ \(port \S*\)|[^\s:]+:\S+)`)
+)
+
+// redactGitURLs is text with the user information and the query of its URLs
+// replaced by "****", but for the user of an ssh URL without a password. A
+// password can hold any character that git takes, "/" too, so all up to the
+// last "@" goes: rather a part of a path that holds one than of a password.
+// The same goes for a user:password@host without a scheme.
+func redactGitURLs(text string) string {
+	text = gitUserinfo.ReplaceAllStringFunc(text, func(m string) string {
+		sub := gitUserinfo.FindStringSubmatch(m)
+		before, scheme, info := sub[1], sub[2], sub[3]
+		switch {
+		case scheme == "":
+			return before + "****@"
+		case !strings.HasPrefix(strings.ToLower(scheme), "http") && !strings.ContainsAny(info, ":/"):
+			return m
+		}
+		return before + scheme + "://****@"
+	})
+	text = gitQuery.ReplaceAllString(text, "${1}****")
+	return gitHost.ReplaceAllString(text, "${1}****")
+}
+
+func (e gitError) Unwrap() error { return e.err }
 
 func (gitConfigImpl) Read(c *resource.Ctx, s *GitConfigSpec) (gitConfigObserved, bool, error) {
 	out, err := gitAs(c, s.User, "config", "--global", "--get-all", s.Key)
@@ -235,23 +306,22 @@ func (gitRepoImpl) Desired(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, er
 	}
 	// The branch's latest commit is the desired state: without it there is
 	// nothing to plan against, so the plan fails rather than plan a change.
-	out, err := gitAs(c, s.User, "ls-remote", s.URL, "refs/heads/"+s.Branch)
+	ref := "refs/heads/" + s.Branch
+	out, err := gitAs(c, s.User, "ls-remote", s.URL, ref)
 	if cannotAsk(err, s.User) != "" {
 		return o, nil
 	}
-	f := strings.Fields(out)
-	if err != nil || len(f) == 0 {
-		return o, fmt.Errorf("find the latest commit of %s on %s: %s", s.Branch, s.URL, errOrMissing(err, s.Branch))
+	if err == nil {
+		// git also lists the refs whose names end in "/" and this one.
+		for line := range strings.Lines(out) {
+			if commit, name, _ := strings.Cut(strings.TrimSpace(line), "\t"); name == ref {
+				o.Commit = commit
+				return o, nil
+			}
+		}
+		err = errors.New("no branch " + s.Branch)
 	}
-	o.Commit = f[0]
-	return o, nil
-}
-
-func errOrMissing(err error, branch string) string {
-	if err != nil {
-		return strings.SplitN(err.Error(), "\n", 2)[0]
-	}
-	return "no branch " + branch
+	return o, fmt.Errorf("find the latest commit of %s on %s: %w", s.Branch, redactGitURLs(s.URL), err)
 }
 
 func (gitRepoImpl) Create(c *resource.Ctx, s *GitRepoSpec, existing *gitRepoObserved) (placed, error) {
@@ -310,7 +380,7 @@ func updateRepo(c *resource.Ctx, s *GitRepoSpec, cur, live gitRepoObserved) erro
 	} else if live.URL != s.URL {
 		from = s.URL // origin leads elsewhere, and stays so
 	}
-	if cur.Commit != live.Commit {
+	if ignored(c, "commit") {
 		return nil
 	}
 	remote := "refs/remotes/origin/" + s.Branch

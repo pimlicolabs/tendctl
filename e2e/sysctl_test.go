@@ -247,12 +247,12 @@ sysctl "f" {
 			t.Fatalf("got %s", got)
 		}
 		wantLive(h, "net/ipv4/conf/all/forwarding", want)
-		if h.exists("/etc/sysctl.d/tend-net.ipv4.ip_forward.conf") {
+		if h.exists("/etc/sysctl.d/tend-00-net.ipv4.ip_forward.conf") {
 			t.Fatal("the old key's drop-in is left")
 		}
 		h.apply(h.graph(""))
 		wantLive(h, "net/ipv4/ip_forward", want)
-		if h.exists("/etc/sysctl.d/tend-net.ipv4.conf.all.forwarding.conf") {
+		if h.exists("/etc/sysctl.d/tend-00-net.ipv4.conf.all.forwarding.conf") {
 			t.Fatal("the drop-in is left")
 		}
 	})
@@ -825,6 +825,76 @@ sysctl "bridge" {
 		if got := sysctlOut(h, "ls /etc/sysctl.d | grep '^tend-' || true"); got != "" {
 			t.Fatalf("drop-ins left: %s", got)
 		}
+	})
+}
+
+// At boot a key that makes the kernel set others is applied before a sysctl
+// of the config for one of those, which keeps its value.
+func TestSysctlOrderAtBoot(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		keys := [][2]string{
+			{"net/ipv4/ip_forward", "1"},
+			{"net/ipv4/conf/all/accept_redirects", "1"},
+			{"net/ipv4/conf/default/forwarding", "0"},
+			{"net/ipv4/conf/lo/forwarding", "0"},
+			{"net/ipv4/tcp_congestion_control", "cubic"},
+			{"net/ipv4/tcp_allowed_congestion_control", "reno"},
+			{"net/ipv6/conf/all/forwarding", "1"},
+			{"net/ipv6/conf/default/forwarding", "0"},
+			{"net/ipv6/conf/lo/forwarding", "0"},
+		}
+		// The allowed algorithms can name one whose module the reboot unloads.
+		const cc = "/proc/sys/net/ipv4/tcp_"
+		h.fixture("true", "cat "+cc+"available_congestion_control > "+cc+"allowed_congestion_control")
+		var paths []string
+		for _, k := range keys {
+			if k[0] != "net/ipv4/tcp_allowed_congestion_control" {
+				paths = append(paths, k[0])
+			}
+		}
+		keepLive(h, paths...)
+		if h.root("test -d /sys/module/dummy").Run() != nil {
+			// Adding the interface loads the module, which stays.
+			h.fixture("true", "modprobe -r dummy")
+		}
+		// Its name sorts before all and default.
+		h.fixture("ip link add aatend type dummy", "ip link del aatend 2>/dev/null || true")
+		cfg := func(keys [][2]string) *graph.Graph {
+			var src strings.Builder
+			for i, k := range keys {
+				fmt.Fprintf(&src, "sysctl \"k%d\" {\n  key   = %q\n  value = %q\n}\n", i, k[0], k[1])
+			}
+			return h.graph(src.String())
+		}
+		check := func(when string, keys [][2]string) {
+			t.Helper()
+			for _, k := range keys {
+				if got := live(h, k[0]); got != k[1] {
+					t.Errorf("%s: %s is %q, want %q", when, k[0], got, k[1])
+				}
+			}
+		}
+
+		withInterface := append(slices.Clone(keys), [][2]string{
+			{"net/ipv4/conf/aatend/forwarding", "0"},
+			{"net/ipv6/conf/aatend/forwarding", "0"},
+			{"net/ipv6/conf/aatend/addr_gen_mode", "0"},
+			{"net/ipv6/conf/aatend/stable_secret", "2001:0db8:0000:0000:0000:0000:0000:0001"},
+		}...)
+		h.apply(cfg(withInterface))
+		check("applied", withInterface)
+		// What boot does, from what the kernel starts with.
+		h.sh("echo 0 > /proc/sys/net/ipv4/ip_forward && echo 0 > /proc/sys/net/ipv6/conf/all/forwarding && systemctl restart systemd-sysctl")
+		check("systemd-sysctl", withInterface)
+		// A new interface of that name gets its keys from udev.
+		h.sh("ip link del aatend && ip link add aatend type dummy && udevadm settle")
+		check("udev", withInterface)
+
+		g := cfg(keys)
+		h.apply(g)
+		h.reboot()
+		check("rebooted", keys)
+		sysctlNoChange(t, h.plan(g))
 	})
 }
 
