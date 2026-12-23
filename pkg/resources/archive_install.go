@@ -232,8 +232,9 @@ func (in *installer) apply(old, m *archiveManifest) error {
 		// found: a directory that no extraction made.
 		found := e.Path != "." && fi != nil && fi.IsDir() && (prev == nil || prev.Found)
 		entry.Found = found && e.Type == "dir"
-		// A symlink resource would refuse an entry at its path.
-		if isLink(in.c, in.t.path(e.Path)) || underOthers(in.c, in.t.dir, e.Path, in.t.lstat) {
+		// A symlink resource would refuse an entry at its path, and an absent
+		// one would delete it.
+		if isLink(in.c, in.t.path(e.Path)) || in.c.Absent[in.t.path(e.Path)] || underOthers(in.c, in.t.dir, e.Path, in.t.lstat) {
 			continue
 		}
 		managed := e.Path != "." && in.c.Managed[in.t.path(e.Path)]

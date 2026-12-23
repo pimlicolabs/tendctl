@@ -12,7 +12,7 @@ import (
 
 // FileSpec is a regular file with fixed content.
 type FileSpec struct {
-	Path    string `hcl:"path" json:"path" doc:"Absolute path of the file. Its parent directory must exist."`
+	Path    string `hcl:"path" json:"path" doc:"Absolute path of the file. Its parent directory must exist, unless absent is set."`
 	Content string `hcl:"content,optional" json:"content,omitempty" doc:"The file's full content, as UTF-8 text. Use file() or templatefile() to read it from the config directory. With neither content nor content_base64, the file is empty."`
 	Mode    string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0644\"."`
 	Owner   string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
@@ -26,6 +26,7 @@ type FileSpec struct {
 	// Attributes has no omitempty: null (not managed) and [] (none set)
 	// differ.
 	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags, as chattr sets them: any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The file has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the file, then sets them again, and to remove it."`
+	Absent     bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure no file is at path: one that is there is deleted, whoever made it, and again if it comes back. A directory or symbolic link there is an error. Removing the resource then changes nothing."`
 
 	// decoded holds content_base64's bytes, set by Normalize.
 	decoded []byte
@@ -42,6 +43,12 @@ func (s *FileSpec) bytes() []byte {
 func (s *FileSpec) Normalize() error {
 	if err := checkPath(s.Path); err != nil {
 		return err
+	}
+	if s.Absent {
+		return absentExcludes(map[string]bool{
+			"content": s.Content != "", "content_base64": s.ContentBase64 != "", "mode": s.Mode != "", "owner": s.Owner != "", "group": s.Group != "",
+			"sensitive": s.Sensitive, "validate": s.Validate != "", "attributes": s.Attributes != nil,
+		})
 	}
 	if s.Content != "" && s.ContentBase64 != "" {
 		return fmt.Errorf("set content or content_base64, not both")
@@ -68,8 +75,10 @@ func (s *FileSpec) Normalize() error {
 
 func (s *FileSpec) meta() meta { return meta{Mode: s.Mode, Owner: s.Owner, Group: s.Group} }
 
+// fileObserved is empty when no file is there, which absent wants; what one
+// that is to be deleted holds is not read.
 type fileObserved struct {
-	SHA256 string `json:"sha256"`
+	SHA256 string `json:"sha256,omitempty"`
 	meta
 	// Attributes is observed only when the spec manages them: absent, which
 	// differs from [] (none set).
@@ -85,11 +94,21 @@ var File = resource.Define[FileSpec, fileObserved, placed]("file",
 
 func (fileImpl) ID(s *FileSpec) string { return s.Path }
 
+func (fileImpl) Absent(s *FileSpec) bool { return s.Absent }
+
 func (fileImpl) OwnedFiles(_ *resource.Ctx, s *FileSpec) ([]string, error) {
 	return []string{s.Path}, nil
 }
 
 func (fileImpl) Read(c *resource.Ctx, s *FileSpec) (fileObserved, bool, error) {
+	if s.Absent {
+		e, fi, err := unwanted(s.Path, aFile)
+		if err != nil || e == nil {
+			return fileObserved{}, err == nil, err
+		}
+		defer e.Close()
+		return fileObserved{meta: statMeta(fi)}, true, nil
+	}
 	f, fi, err := openRegular(s.Path)
 	if err != nil || f == nil {
 		return fileObserved{}, false, err
@@ -109,11 +128,14 @@ func (fileImpl) Read(c *resource.Ctx, s *FileSpec) (fileObserved, bool, error) {
 }
 
 func (fileImpl) Desired(c *resource.Ctx, s *FileSpec) (fileObserved, error) {
+	if s.Absent {
+		return fileObserved{}, nil
+	}
 	return fileObserved{SHA256: sha256Hex(s.bytes()), meta: s.meta(), Attributes: s.Attributes}, nil
 }
 
 func (fileImpl) Preview(c *resource.Ctx, s *FileSpec) (resource.Preview, error) {
-	if ignored(c, "sha256") {
+	if s.Absent || ignored(c, "sha256") {
 		return resource.Preview{}, nil
 	}
 	// What is at the path now; nothing when it is absent or not a regular
@@ -139,6 +161,9 @@ func (fileImpl) SecretPaths(c *resource.Ctx, s *FileSpec) []string {
 }
 
 func (fileImpl) Create(c *resource.Ctx, s *FileSpec, _ *fileObserved) (placed, error) {
+	if s.Absent {
+		return s.clear(c)
+	}
 	if err := checkParent(s.Path); err != nil {
 		return placed{}, err
 	}
@@ -150,7 +175,17 @@ func (fileImpl) Create(c *resource.Ctx, s *FileSpec, _ *fileObserved) (placed, e
 	return e.placed(), concealOutput(c, s.Path, e.write(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate))
 }
 
+// clear deletes the file at the path of an absent one.
+func (s *FileSpec) clear(c *resource.Ctx) (placed, error) {
+	was, _ := c.Applied.(*FileSpec)
+	return clearPath(c, s.Path, aFile, was != nil && was.Attributes != nil, (*entry).remove)
+}
+
 func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ placed) error {
+	if s.Absent {
+		_, err := s.clear(c)
+		return err
+	}
 	live, err := openLive(s.Path)
 	if err != nil {
 		return err
@@ -292,8 +327,9 @@ func setMeta(path string, m meta, attrs []string) (done bool, err error) {
 	return true, withAttributes(f, attrs, func() error { return applyMeta(f, m) })
 }
 
+// Delete has nothing to delete when absent.
 func (fileImpl) Delete(c *resource.Ctx, s *FileSpec, d placed) error {
-	if leftToAnother(c, d.name(s.Path)) {
+	if s.Absent || leftToAnother(c, d.name(s.Path)) {
 		return nil
 	}
 	e, err := d.reach(c, s.Path, "regular file", os.FileMode.IsRegular)

@@ -21,6 +21,10 @@ func TestRenderOwnership(t *testing.T) {
 		{Address: "file.e", ID: "/e", Action: engine.Create, Adopt: true, Diff: []engine.FieldDiff{{Attr: "mode", Old: "0600", New: "0644"}}},
 		{Address: "file.f", ID: "/f", Action: engine.Create, Import: true},
 		{Address: "file.g", ID: "/g", Action: engine.Import, Import: true},
+		{Address: "directory.h", ID: "/h", Action: engine.Create, Setting: true, Absent: true, Diff: []engine.FieldDiff{{Attr: "mode", Old: "0755"}}, Takes: []string{"a", "b/"}},
+		{Address: "file.i", ID: "/i", Action: engine.Create, Setting: true, Absent: true},
+		{Address: "file.j", ID: "/j2", OldID: "/j1", Action: engine.Replace, OldAction: engine.Delete, Setting: true, Absent: true},
+		{Address: "file.k", ID: "/k2", OldID: "/k1", Action: engine.Replace, OldAction: engine.Delete, OldSetting: true},
 	}}
 	var out strings.Builder
 	renderPlan(&out, p)
@@ -37,8 +41,14 @@ func TestRenderOwnership(t *testing.T) {
       mode: "0600" → "0644"
   + file.f (/f), importing what is there
   > file.g (/g), importing what is there
+  + directory.h (/h), deleting what is there
+      takes along: a, b/
+      mode: "0755" → (none)
+  + file.i (/i), nothing is there
+  -/+ file.j (/j2, replacing /j1: deleted), nothing is there
+  -/+ file.k (/k2, replacing /k1: its value stays)
 
-Plan: 2 to create, 2 to replace, 2 to delete, 1 to forget, 1 undecided, 1 to import.
+Plan: 4 to create, 4 to replace, 2 to delete, 1 to forget, 1 undecided, 1 to import.
 `
 	if out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)

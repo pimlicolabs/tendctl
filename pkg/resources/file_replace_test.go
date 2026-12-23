@@ -208,7 +208,7 @@ func TestFileReplaceReadAndPreview(t *testing.T) {
 	if _, ok, err := FileReplace.Read(c, s); ok || err != nil {
 		t.Fatalf("missing file: ok %v, err %v", ok, err)
 	}
-	if pv, err := FileReplace.Preview(c, s); err != nil || pv != (resource.Preview{}) {
+	if pv, err := FileReplace.Preview(c, s); err != nil || !reflect.DeepEqual(pv, resource.Preview{}) {
 		t.Fatalf("missing file: preview %+v, %v", pv, err)
 	}
 	if err := os.WriteFile(path, []byte("#PermitRootLogin yes\nPermitRootLogin yes\n"), 0o644); err != nil {
@@ -226,7 +226,7 @@ func TestFileReplaceReadAndPreview(t *testing.T) {
 		t.Fatalf("preview: %+v %v", pv, err)
 	}
 	secret := mustFileReplace(t, `{"path":"`+path+`","regexp":"^#?PermitRootLogin .*$","replacement":"PermitRootLogin no","sensitive":true}`)
-	if pv, err := FileReplace.Preview(c, secret); err != nil || pv != (resource.Preview{Sensitive: true}) {
+	if pv, err := FileReplace.Preview(c, secret); err != nil || !reflect.DeepEqual(pv, resource.Preview{Sensitive: true}) {
 		t.Fatalf("sensitive preview: %+v %v", pv, err)
 	}
 	// A sensitive replacement hides the file, under any of its names, from
@@ -244,7 +244,7 @@ func TestFileReplaceReadAndPreview(t *testing.T) {
 		t.Fatalf("secret paths: %v", paths)
 	}
 	hides := &resource.Ctx{Secret: map[string]bool{path: true}}
-	if pv, err := FileReplace.Preview(hides, s); err != nil || pv != (resource.Preview{Sensitive: true}) {
+	if pv, err := FileReplace.Preview(hides, s); err != nil || !reflect.DeepEqual(pv, resource.Preview{Sensitive: true}) {
 		t.Fatalf("preview of a hidden file: %+v %v", pv, err)
 	}
 	// Nor does an error quote what it matched there.

@@ -175,6 +175,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	// come. made says that all of them were.
 	var batch []*item
 	made := false
+	// unplanned holds the resources that recheck gave a change.
+	unplanned := changes{}
 	// stop is err, once what is there of the batch is recorded.
 	stop := func(err error) error {
 		if _, kerr := e.keep(c, st, batch); kerr != nil {
@@ -190,6 +192,12 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		}
 		addr := it.res.Address()
 		current = addr
+		if back, err := e.recheck(c, pl, it, changed); err != nil {
+			return pl.plan, stop(failed(addr, err))
+		} else if back {
+			unplanned.add(addr)
+		}
+		it.fire(unplanned)
 		if it.change == nil {
 			if err := e.refreshRecord(st, it); err != nil {
 				return pl.plan, stop(err)
@@ -394,7 +402,9 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 	case it.recreate, ch.Action == Replace, ch.Action == Create:
 		return e.create(c, st, pl, it, changed)
 	case ch.Action == Update:
+		c.Applied, _ = t.Decode(old.Spec)
 		err := t.Update(c, it.spec, old.Data, it.settled)
+		c.Applied = nil
 		if errors.Is(err, resource.ErrDisappeared) && !t.NeedsImport() && pl.disturbed(it, changed) {
 			// Gone with what this run changed, as a package is with the
 			// environment it was in, not deleted by someone else: it is made
@@ -460,6 +470,26 @@ func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item,
 	}
 	changed[addr] = true
 	return nil
+}
+
+// recheck gives an item that is to be absent, and was when the plan was made,
+// an update when a resource it depends on brought it back in this run, as a
+// package does the default site that the config wants gone. The plan could not
+// see it, and a next one would only undo what this apply did.
+func (e *Engine) recheck(c *resource.Ctx, pl *planned, it *item, changed map[string]bool) (back bool, err error) {
+	if !it.absent || it.change != nil && it.change.Action != Move || !pl.disturbed(it, changed) {
+		return false, nil
+	}
+	live, _, err := it.typ.Read(c, it.spec)
+	if err != nil {
+		return false, fmt.Errorf("read: %w", err)
+	}
+	ignored := func(attr string) bool { _, ok := it.settled[attr]; return ok }
+	if len(diff(live, it.desired, ignored)) == 0 {
+		return false, nil
+	}
+	it.change = &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Update, Setting: it.setting, Absent: true}
+	return true, nil
 }
 
 // disturbed reports whether a resource that the item depends on, or did at the

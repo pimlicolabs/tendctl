@@ -26,6 +26,12 @@ directory "data" {
     on_remove = "forget" # never delete data
   }
 }
+
+# Deleted with everything in it: the plan lists what is there.
+directory "old_release" {
+  path   = "/opt/app-1.0"
+  absent = true
+}
 ```
 
 ## Attributes
@@ -86,6 +92,14 @@ Entries `purge_unmanaged` keeps although no resource manages them, such as the `
 ### `attributes`
 
 Inode flags, as chattr sets them: any of `"immutable"`, `"append_only"`, `"nodump"` and `"noatime"`. The directory has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and `append_only` to change the directory, then sets them again, and to remove it. No path tend manages may be inside an immutable or append-only directory.
+
+</Attribute>
+
+<Attribute type="bool">
+
+### `absent`
+
+Make sure no directory is at path: one that is there is deleted with everything in it, whoever made it, and again if it comes back. The plan lists what is in it, and fails for / and for a directory that holds tend's own state, and when another resource manages something in the directory. An apply fails while a file system is mounted in it. A file or symbolic link at path is an error. Removing the resource then changes nothing.
 
 </Attribute>
 

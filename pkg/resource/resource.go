@@ -42,6 +42,11 @@ type Ctx struct {
 	// resource in the config has that path on the host, such as an archive
 	// extracted into a directory that leaves the config: then it stays.
 	Leaving map[string]bool
+	// Absent holds the paths in Managed that resources in the config only
+	// keep off the host (Absenter). What is at one is that resource's to
+	// delete, so a purge leaves it alone, but it keeps no directory above it in
+	// place.
+	Absent map[string]bool
 	// Declared maps "<type> <id>" of every resource in the config, and of
 	// every record that is forgotten, to its decoded spec (a *S of its
 	// type). A removal that would take along what one of them keeps leaves
@@ -64,6 +69,10 @@ type Ctx struct {
 	// after the record being deleted, or nil: a file_line whose replacement
 	// finds its line leaves it where it is.
 	Replacement any
+	// Applied is, while a resource is updated, the decoded spec it was last
+	// applied with, or nil when that no longer decodes: what tend itself did
+	// to the resource, such as locking a file that is now to be deleted.
+	Applied any
 	// Left is set by a Delete that leaves what the record made to a resource
 	// in the config, which goes on with it. The record then stays until the
 	// apply has made every resource: a failure before that does not forget
@@ -191,10 +200,23 @@ type Impl[S, O, D any] interface {
 // manage a thing that is there or not. There is nothing to adopt or to
 // delete, so removing one never needs a decision; see Impl.Delete.
 //
-// Setting reports whether s is one: a spec that keeps something off the
-// host (absent) is, whatever the type.
+// Setting reports whether s is one. A spec that keeps something off the host
+// is one whatever the type (Absenter).
 type Setting[S any] interface {
 	Setting(c *Ctx, s *S) bool
+}
+
+// Absenter is implemented by types whose spec can keep what is at its paths
+// off the host (absent), rather than manage what is there.
+//
+// Such a spec is a Setting. Its Read always reports that it exists, with what
+// is there as the observation, and Desired is that of nothing there. Create
+// and Update delete it, and Delete does nothing. When a resource it depends on
+// brings the thing back during an apply, the engine updates it in that apply,
+// although the plan had nothing to do. The plan fails when the config manages
+// something at or under the paths, or sets prevent_destroy.
+type Absenter[S any] interface {
+	Absent(s *S) bool
 }
 
 // Matcher is implemented by types whose resources have no ID on the host
@@ -417,6 +439,9 @@ type Preview struct {
 	TextDiff string
 	// Sensitive is set when the content must not be shown.
 	Sensitive bool
+	// Takes names what the change deletes along with the resource, such as
+	// what is in a directory that is to be absent.
+	Takes []string
 }
 
 // Previewer is implemented by resource types whose changes have content
@@ -459,8 +484,10 @@ type Type struct {
 	preview     func(c *Ctx, spec any) (Preview, error)
 	// setting is set for Setting types, match and claim for Matcher types.
 	setting func(c *Ctx, spec any) bool
-	match   func(c *Ctx, spec any, imp *Import) (map[string]any, error)
-	claim   func(c *Ctx, spec any, imp *Import) error
+	// absent is set for Absenter types.
+	absent func(spec any) bool
+	match  func(c *Ctx, spec any, imp *Import) (map[string]any, error)
+	claim  func(c *Ctx, spec any, imp *Import) error
 	// managedPaths is set for PathKeeper types, ownedFiles for FileOwner
 	// types.
 	managedPaths        func(c *Ctx, spec any) ([]string, error)
@@ -588,6 +615,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	if st, ok := impl.(Setting[S]); ok {
 		t.setting = func(c *Ctx, spec any) bool { return st.Setting(c, spec.(*S)) }
 	}
+	if a, ok := impl.(Absenter[S]); ok {
+		t.absent = func(spec any) bool { return a.Absent(spec.(*S)) }
+	}
 	if m, ok := impl.(Matcher[S, O]); ok {
 		t.match = func(c *Ctx, spec any, imp *Import) (map[string]any, error) {
 			o, err := m.Match(c, spec.(*S), imp)
@@ -710,8 +740,15 @@ func (t *Type) Batches() bool { return t.createBatch != nil }
 // the Create of each, for a Batcher type.
 func (t *Type) CreateBatch(c *Ctx, specs []any) (n int, err error) { return t.createBatch(c, specs) }
 
-// IsSetting reports whether spec sets a value the host always has (Setting).
-func (t *Type) IsSetting(c *Ctx, spec any) bool { return t.setting != nil && t.setting(c, spec) }
+// IsSetting reports whether spec sets a value the host always has (Setting),
+// or keeps something off it (Absenter).
+func (t *Type) IsSetting(c *Ctx, spec any) bool {
+	return t.IsAbsent(spec) || t.setting != nil && t.setting(c, spec)
+}
+
+// IsAbsent reports whether spec keeps what is at its paths off the host
+// (Absenter).
+func (t *Type) IsAbsent(spec any) bool { return t.absent != nil && t.absent(spec) }
 
 // NeedsImport reports whether what is on the host already is only taken
 // over by an import (Matcher).

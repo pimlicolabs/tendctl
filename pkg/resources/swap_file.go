@@ -94,8 +94,7 @@ var SwapFile = resource.Define[SwapFileSpec, swapObserved, struct{}]("swap_file"
 	"A swap file: made fully allocated with mode 0600, formatted with mkswap, turned on, and listed in /etc/fstab. An existing swap file is not formatted again, but for a new size, or when it is another user's than root, who may still have it open and could read what is swapped out: tend then turns it off, makes it anew and turns it back on. Removing it turns it off and deletes it with its fstab line.",
 	true, swapFileImpl{})
 
-// Setting: absent keeps a file off the host, so there is nothing to delete.
-func (swapFileImpl) Setting(c *resource.Ctx, s *SwapFileSpec) bool { return s.Absent }
+func (swapFileImpl) Absent(s *SwapFileSpec) bool { return s.Absent }
 
 func (swapFileImpl) ID(s *SwapFileSpec) string { return s.Path }
 
