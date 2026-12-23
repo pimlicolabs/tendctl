@@ -258,7 +258,7 @@ func (r *reader) dirs(b hostBlock) []Dir {
 		return nil
 	}
 	var out []Dir
-	seen := map[string]bool{}
+	var seen []os.FileInfo
 	for i, path := range paths {
 		rng := elementRange(b.attrs["config"].Expr, i)
 		if !strings.HasPrefix(path, "./") && !strings.HasPrefix(path, "../") {
@@ -266,13 +266,13 @@ func (r *reader) dirs(b hostBlock) []Dir {
 			continue
 		}
 		dir := filepath.Join(filepath.Dir(r.fleet.Path), path)
-		real, err := r.openDir(dir)
+		info, err := r.openDir(dir)
 		if err != nil {
 			r.errorf(rng, "config directory %s: %v", path, err)
 			continue
 		}
-		if !seen[real] {
-			seen[real] = true
+		if !slices.ContainsFunc(seen, func(other os.FileInfo) bool { return os.SameFile(info, other) }) {
+			seen = append(seen, info)
 			out = append(out, Dir{Path: dir, From: b.Labels[0]})
 		}
 	}
@@ -288,22 +288,19 @@ func elementRange(expr hcl.Expression, i int) hcl.Range {
 	return expr.Range()
 }
 
-// openDir checks a config directory, and returns where it really is.
-func (r *reader) openDir(path string) (string, error) {
+// openDir checks a config directory, and returns what tells it from others,
+// whatever path leads there.
+func (r *reader) openDir(path string) (os.FileInfo, error) {
 	entries, err := os.ReadDir(path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".hcl") && r.fleet.is(filepath.Join(path, e.Name())) {
-			return "", fmt.Errorf("the fleet file %s is in it, and would be read as a config: give the config a directory of its own", r.fleet.Path)
+			return nil, fmt.Errorf("the fleet file %s is in it, and would be read as a config: give the config a directory of its own", r.fleet.Path)
 		}
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	return filepath.EvalSymlinks(abs)
+	return os.Stat(path)
 }
 
 // is reports whether path is the fleet file, under any name.

@@ -137,6 +137,39 @@ deploy@203.0.113.11 deploy@203.0.113.11 infra/web infra/base shared
 	}
 }
 
+// A .. in the path of the fleet file goes up from where the working directory
+// is, not from the link that leads there.
+func TestLinkedWorkingDirectory(t *testing.T) {
+	write(t, map[string]string{
+		"real/infra/base/main.hcl": "file \"x\" {\n path = \"/x\"\n content = file(\"x.txt\")\n}",
+		"real/infra/base/x.txt":    "x",
+		"real/infra/motd":          "hi",
+		"real/infra/fleet.hcl":     "host \"a\" {\n config = [\"./base\", \"../infra/also\"]\n ssh = file(\"motd\")\n}",
+		"real/work/x":              "",
+	})
+	for link, to := range map[string]string{"work": "real/work", "real/infra/also": "base"} {
+		if err := os.Symlink(to, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Join(wd, "work")) // absolute, so that PWD names the link
+	f, diags := Load("../infra/fleet.hcl")
+	if diags.HasErrors() {
+		t.Fatal(printed(t, nil, diags))
+	}
+	h := f.Hosts[0]
+	if len(h.Dirs) != 1 || h.Dirs[0].Path != "../infra/base" || h.SSH != "hi" {
+		t.Errorf("%v, reached as %s", h.Dirs, h.SSH)
+	}
+	if res, diags := h.Config(testFacts, nil); diags.HasErrors() || len(res.Graph.Resources) != 1 {
+		t.Error(printed(t, res, diags))
+	}
+}
+
 func TestLoadErrors(t *testing.T) {
 	t.Setenv("DIR", "")
 	os.Unsetenv("DIR")
@@ -165,6 +198,7 @@ func TestLoadErrors(t *testing.T) {
 		"undeclared local":   {"host \"a\" {" + config + " ssh = local.x\n}", "fleet.hcl:3: Unsupported attribute"},
 		"cycle":              {"locals {\n a = local.b\n b = local.a\n}", "fleet.hcl:2: local reference cycle: [local.a local.b local.a]"},
 		"function":           {"locals {\n a = file(\"none\")\n}", "fleet.hcl:2: Error in function call\n\nCall to function \"file\" failed: open none: "},
+		"environment":        {"locals {\n a = env(\"PATH\").x\n b = local.a\n}", "fleet.hcl:2: Unsupported attribute"},
 		"two hosts":          {"host \"a\" {" + config + "}\nhost \"a\" {}", `fleet.hcl:4: host "a" is already declared at fleet.hcl:1`},
 		"no name":            {"host \"\" {" + config + "}", `fleet.hcl:1: "" is not a valid host name`},
 		"comma":              {"host \"a,b\" {" + config + "}", `fleet.hcl:1: "a,b" is not a valid host name`},
