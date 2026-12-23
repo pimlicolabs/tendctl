@@ -31,9 +31,16 @@ var hostSchema = &hcl.BodySchema{Attributes: []hcl.AttributeSchema{
 	{Name: "sudo_password"},
 }}
 
-// notText is the error of a password without quotes. It does not say what is
-// there instead.
-const notText = "sudo_password must be a string in quotes"
+// details replaces those details of HCL's errors that quote what is written in
+// the place of a value, by their summary: a password that lacks its quotes, or
+// has a special character in them, can be there.
+var details = map[string]string{
+	"Argument definition required":     "A block on one line can hold only one argument, written as name = value.",
+	"Call to unknown function":         "There is no function of that name. Text must be in quotes, and the characters ${ in it are written $${.",
+	"Invalid escape sequence":          `In a text, write \\ for the character \.`,
+	"Invalid legacy index syntax":      "Text must be in quotes, and an index in brackets, such as local.x[0][1].",
+	"Invalid template control keyword": "For the characters %{ in a text, write %%{.",
+}
 
 // reader reads one fleet file.
 type reader struct {
@@ -75,7 +82,11 @@ func (r *reader) read() {
 		r.fail(diags...)
 		hosts = append(hosts, hostBlock{b, body.Attributes})
 	}
-	r.numberTexts(file, hosts)
+	for _, d := range config.NumberTexts(file) {
+		// Its own text quotes the number, which can be a password.
+		d.Summary = "a number is written otherwise than it reads, as 0644 reads as 644: write it in quotes for text, or as it reads for the number"
+		r.fail(d)
+	}
 	locals := content.Blocks.OfType("locals")
 	for _, b := range locals {
 		attrs, _ := b.Body.JustAttributes() // config.Locals reports what is wrong
@@ -112,19 +123,6 @@ func (r *reader) errorf(rng hcl.Range, format string, args ...any) {
 }
 
 func line(rng hcl.Range) string { return fmt.Sprintf("%s:%d", rng.Filename, rng.Start.Line) }
-
-// numberTexts refuses numbers that read otherwise than they are written, as
-// configs do, without quoting a password.
-func (r *reader) numberTexts(file *hcl.File, hosts []hostBlock) {
-	for _, d := range config.NumberTexts(file) {
-		for _, b := range hosts {
-			if a := b.attrs["sudo_password"]; a != nil && a.Expr.Range().Overlaps(*d.Subject) {
-				d.Summary = notText
-			}
-		}
-		r.fail(d)
-	}
-}
 
 // checkReferences reports a reference to anything but a local. It does not say
 // to what: a password without quotes is one.
@@ -171,7 +169,7 @@ func (r *reader) host(b hostBlock) *Host {
 		case !v.IsKnown():
 			h.lacks = append(h.lacks, "sudo_password "+v.needs())
 		case v.Type() != cty.String:
-			r.errorf(v.Range, notText)
+			r.errorf(v.Range, "sudo_password must be a string in quotes")
 		default:
 			password := v.AsString()
 			h.sudoPassword = &password
@@ -375,8 +373,8 @@ func (r *reader) valueRanges(expr hcl.Expression) map[string]hcl.Range {
 func (f *Fleet) hide(diags hcl.Diagnostics) hcl.Diagnostics {
 	for _, d := range diags {
 		if d.Subject != nil && f.is(d.Subject.Filename) {
-			if d.Summary == "Invalid template control keyword" {
-				d.Detail = "For the characters %{ in a text, write %%{." // HCL's quotes the text
+			if detail, ok := details[d.Summary]; ok {
+				d.Detail = detail
 			}
 			d.Summary = line(*d.Subject) + ": " + d.Summary
 			d.Subject, d.Context = nil, nil

@@ -150,7 +150,7 @@ func TestLoadErrors(t *testing.T) {
 		"unknown block":      {"\ngroup \"a\" {}", "fleet.hcl:2: Unsupported block type"},
 		"unknown attribute":  {"host \"a\" {" + config + " group = \"x\"\n}", "fleet.hcl:3: Unsupported argument"},
 		"block in a host":    {"host \"a\" {" + config + " vars {}\n}", "fleet.hcl:3: Unsupported block type"},
-		"number":             {"host \"a\" {" + config + " vars = { mode = 0644 }\n}", `fleet.hcl:3: 0644 is a number, which reads as 644`},
+		"number":             {"host \"a\" {" + config + " vars = { mode = 0644 }\n}", "fleet.hcl:3: a number is written otherwise than it reads"},
 		"ssh":                {"host \"a\" {" + config + " ssh = [\"b\"]\n}", "fleet.hcl:3: ssh must be a string"},
 		"container":          {"host \"a\" {" + config + " container = {}\n}", "fleet.hcl:3: container must be a string"},
 		"config":             {"host \"a\" {\n config = \"./base\"\n}", `fleet.hcl:2: config must be a list of directories, such as ["./base"]`},
@@ -282,16 +282,31 @@ func TestPasswordIsNotShown(t *testing.T) {
 		"template":         "host \"a\" {\n sudo_password = \"x%{hunter2}\"\n}",
 		"one line":         "host \"a\" { sudo_password = \"hunter2\" }",
 		"in a local":       "locals { password = [\"hunter2\"] }\nhost \"a\" { sudo_password = local.password }",
+		"function":         "host \"a\" {\n config = [\"./base\"]\n sudo_password = hunter2(3)\n}",
+		"in a namespace":   "host \"a\" {\n config = [\"./base\"]\n sudo_password = hunter2::x(3)\n}",
+		"in a template":    "host \"a\" {\n config = [\"./base\"]\n sudo_password = \"x${hunter2(3)}\"\n}",
+		"function, local":  "locals {\n password = hunter2(3)\n}",
+		"one line, no =":   "host \"a\" { hunter2 \"x\" }",
 		"wrong next to it": "host \"a\" {\n config = [\"./base\"]\n vars = { sudo_password = \"hunter2\", mode = 0644 }\n}",
 	} {
 		if _, got := load(t, src); !strings.Contains(got, "Error: fleet.hcl:") || strings.Contains(got, secret) {
 			t.Errorf("%s: %s", name, got)
 		}
 	}
-	for _, number := range []string{"12345", "0123450", "12345.0"} {
-		_, got := load(t, "host \"a\" {\n config = [\"./base\"]\n sudo_password = "+number+"\n}")
-		if want := "Error: fleet.hcl:3: sudo_password must be a string in quotes\n\n"; got != want {
-			t.Errorf("%s: %q", number, got)
+	// Numbers, wherever they are, and in an index and an escape sequence.
+	for _, src := range []string{
+		"host \"a\" {\n config = [\"./base\"]\n sudo_password = 12345\n}",
+		"host \"a\" {\n config = [\"./base\"]\n sudo_password = 0123450\n}",
+		"host \"a\" {\n config = [\"./base\"]\n sudo_password = 12345.0\n}",
+		"host \"a\" {\n config = [\"./base\"]\n sudo_pasword = 0123450\n}",
+		"host \"a\" {\n config = [\"./base\"]\n vars = { db_password = 0123450 }\n}",
+		"locals { password = 0123450 }\nhost \"a\" {\n config = [\"./base\"]\n sudo_password = local.password\n}",
+		"host \"a\" {\n sudo_password = x.12345.6\n}",
+		"host \"a\" {\n sudo_password = x.*.12345.6\n}",
+		"host \"a\" {\n sudo_password = \"\\U00012345\\U00d12345\"\n}",
+	} {
+		if _, got := load(t, src); !strings.Contains(got, "Error: fleet.hcl:") || strings.Contains(got, "12345") {
+			t.Errorf("%q: %s", src, got)
 		}
 	}
 }
