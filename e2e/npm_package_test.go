@@ -223,7 +223,9 @@ npm_package "parser" {
 		if got := h.sh("su -l tester -c 'command -v parser'"); got != local+"/bin/parser\n" {
 			t.Fatalf("command -v parser in tester's login shell: %q", got)
 		}
-		if npmPresent(h, "/usr/local/lib/node_modules/@babel") || npmPresent(h, "/usr/local/bin/parser") {
+		// npm leaves an empty /usr/local/lib/node_modules/@babel when it
+		// uninstalls a package of that scope, as TestNpmPackageAdopted does.
+		if npmPresent(h, "/usr/local/lib/node_modules/@babel/parser") || npmPresent(h, "/usr/local/bin/parser") {
 			t.Fatal("installed for every user")
 		}
 		// ~/.local/bin takes the label of ~/.local, as any new directory
