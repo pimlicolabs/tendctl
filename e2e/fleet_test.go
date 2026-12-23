@@ -170,7 +170,22 @@ func TestFleetApply(t *testing.T) {
 		}
 
 		out, stderr, code = tend(t, nil, "plan", "-f", fleet, "--detailed-exitcode")
-		if want := "web-1, db-1, web-2:\n  No changes: the host matches the config.\n\nFleet: 3 hosts match their config.\n"; code != 0 || out != want {
+		const match = "web-1, db-1, web-2:\n  No changes: the host matches the config.\n\nFleet: 3 hosts match their config.\n"
+		if code != 0 || out != match {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
+		// What only updates tend's records is applied without a question.
+		forget := strings.Replace(fileConfig, "content = var.text", "content = var.text\n  lifecycle { on_remove = \"forget\" }", 1)
+		if err := os.WriteFile(filepath.Join(filepath.Dir(fleet), "base/main.hcl"), []byte(forget), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, stderr, code = tend(t, nil, "apply", "-f", fleet)
+		has(t, out, "An apply records what the config now says about file.x.\n", "\nFleet: 3 hosts match their config.\n", "\nFleet: 3 hosts applied.\n")
+		if code != 0 || strings.Contains(out, "Only 'yes'") {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		if out, stderr, code := tend(t, nil, "plan", "-f", fleet, "--detailed-exitcode"); code != 0 || out != match {
 			t.Fatalf("exit %d: %s%s", code, out, stderr)
 		}
 	})
@@ -325,6 +340,7 @@ host "web-1" {
   sudo_password = env("WEB_PASSWORD")
   config        = ["./base"]
 }`, s.Destination, options),
+			"plain.hcl": fmt.Sprintf("host \"web-1\" {\n  ssh = %q\n  config = [\"./base\"]\n}\n", s.Destination),
 		}), "fleet.hcl")
 		all := ""
 		run := func(env []string, want int, args ...string) string {
@@ -343,8 +359,30 @@ host "web-1" {
 		if !h[0].exists(fleetFile) {
 			t.Fatal("not applied")
 		}
+		// A host without options and a password gets those of the command.
+		plain := []string{"plan", "-f", filepath.Join(filepath.Dir(fleet), "plain.hcl")}
+		for _, o := range s.Options {
+			plain = append(plain, "--ssh-option="+o)
+		}
+		has(t, run([]string{"TEND_SUDO_PASSWORD=" + r.password}, 0, plain...), "\nFleet: 1 host matches its config.\n")
 		if strings.Contains(all, r.password) {
 			t.Fatalf("the password was printed: %s", all)
+		}
+	})
+}
+
+// The config of a host knows the providers given with --provider, and the host
+// gets their binaries: it is the provider there that finds no server.
+func TestFleetProvider(t *testing.T) {
+	onFleet(t, 1, func(t *testing.T, h []*host) {
+		fleet := filepath.Join(writeTree(t, map[string]string{
+			"base/main.hcl": "provider \"postgres\" {}\npostgres_role \"app\" { name = \"app\" }\n",
+			"fleet.hcl":     inContainer("a", h[0], `config = ["./base"]`),
+		}), "fleet.hcl")
+		out, stderr, code := tend(t, nil, "apply", "-f", fleet, "-y", "--provider", "postgres="+providers["postgres"].Dir)
+		has(t, out, "no PostgreSQL server answers")
+		if code != 1 {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
 		}
 	})
 }

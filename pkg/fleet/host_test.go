@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -34,12 +35,15 @@ func TestTarget(t *testing.T) {
 		`container = ""`:                  {"", "container is empty"},
 	} {
 		f := loaded(t, "host \"web-1\" {\n config = [\"./base\"]\n "+attrs+"\n}\nhost \"web-2\" {\n config = [\"./base\"]\n}")
-		o := Options{SSHOptions: []string{"-v"}, SudoPassword: "fallback"}
+		o := Options{Providers: target.Providers{"acme": nil}, SSHOptions: []string{"-v"}, SudoPassword: "fallback"}
 		got := ""
 		if at, err := f.Hosts[0].Target(o); err != nil {
 			got = err.Error()
 		} else {
 			r := at.(*target.Remote)
+			if !maps.Equal(r.Providers, o.Providers) {
+				t.Errorf("%s: providers %v", attrs, r.Providers)
+			}
 			switch tr := r.Transport.(type) {
 			case *target.SSH:
 				got = "ssh " + tr.Destination + " [" + strings.Join(tr.Options, " ") + "] " + r.SudoPassword

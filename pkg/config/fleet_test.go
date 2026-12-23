@@ -83,6 +83,16 @@ func TestFleetValueErrors(t *testing.T) {
 	if got := diags(t, dir, Options{Fleet: &Fleet{Host: "web-1", Values: unknown}}); got != "" {
 		t.Error(got)
 	}
+	// A bad default is the same error as without a fleet, for a variable
+	// without a type too.
+	dir = write(t, map[string]string{"main.hcl": "variable \"x\" {\n default = env(\"X\")\n}\n"})
+	for _, opts := range []Options{{Facts: testFacts}, {}} {
+		want := diags(t, dir, opts)
+		opts.Fleet = &Fleet{Host: "web-1"}
+		if got := diags(t, dir, opts); !strings.HasPrefix(got, "main.hcl:2,") || got != want {
+			t.Errorf("default: %q, want %q", got, want)
+		}
+	}
 }
 
 func TestLocals(t *testing.T) {

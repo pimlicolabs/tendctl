@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
@@ -26,6 +28,7 @@ type host struct {
 	factsErr      error
 	problem       bool
 	done          bool // the plan has nothing to do
+	logs          int  // how many messages Apply sends
 	// apply runs in Apply, if it is set.
 	apply func(ctx context.Context) error
 
@@ -58,6 +61,9 @@ func (h *host) Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan,
 		return nil, errors.New("not the plan of this host")
 	}
 	onEvent(engine.Event{Kind: "start", Address: approved.Changes[0].Address})
+	for i := range h.logs {
+		onEvent(engine.Event{Kind: "log", Message: strconv.Itoa(i)})
+	}
 	if h.apply != nil {
 		return approved, h.apply(ctx)
 	}
@@ -170,6 +176,40 @@ func TestApply(t *testing.T) {
 			if h.closed.Load() != 1 || h.facts.Load() != 1 {
 				t.Errorf("%s: closed %d times, facts %d times", h.name, h.closed.Load(), h.facts.Load())
 			}
+		}
+	}
+}
+
+// The callbacks of an apply need no lock: they run one at a time, for all hosts
+// together, and the events of each host in their order.
+func TestCallbacksTakeTurns(t *testing.T) {
+	const n, logs = 4, 10
+	r, hosts := run(t, n, Options{Parallel: n})
+	for _, h := range hosts {
+		h.logs = logs
+	}
+	r.Plan(t.Context())
+	var running atomic.Int32
+	seen := map[string][]string{} // without a lock, for the race detector
+	add := func(h *Host, what string) {
+		if running.Add(1) != 1 {
+			t.Errorf("%s of %s runs next to another callback", what, h.Name)
+		}
+		defer running.Add(-1)
+		time.Sleep(time.Millisecond)
+		seen[h.Name] = append(seen[h.Name], what)
+	}
+	r.Apply(t.Context(),
+		func(h *Host, ev engine.Event) { add(h, ev.Kind+ev.Message) },
+		func(res *Result) { add(res.Host, "end") })
+	want := []string{"start"}
+	for i := range logs {
+		want = append(want, "log"+strconv.Itoa(i))
+	}
+	want = append(want, "end")
+	for _, h := range hosts {
+		if !slices.Equal(seen[h.name], want) {
+			t.Errorf("%s: %q, want %q", h.name, seen[h.name], want)
 		}
 	}
 }
