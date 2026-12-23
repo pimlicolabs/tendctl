@@ -348,31 +348,17 @@ func TestMirrorRecipe(t *testing.T) {
 		t.Fatal(errs)
 	}
 	var addrs []string
-	dirs := map[string]bool{}
 	for _, r := range g.Resources {
 		addrs = append(addrs, r.Address())
-		if r.Type == "directory" && r.Name != "app" {
-			dirs[r.Address()] = true
+		// Each names the block of directories, not every directory in it.
+		if deps := strings.Join(r.DependsOn, " "); r.Type != "directory" && deps != "directory.app directory.app_tree" {
+			t.Errorf("%s depends on %s", r.Address(), deps)
 		}
 	}
 	want := `directory.app directory.app_tree["bin"] directory.app_tree["empty"] directory.app_tree["sub"] ` +
 		`file.app["a.conf"] file.app["bin/run.sh"] file.app["sub/b.conf"] symlink.app["sub/a"]`
 	if got := strings.Join(addrs, " "); got != want {
 		t.Fatalf("addresses:\n got %s\nwant %s", got, want)
-	}
-	for _, r := range g.Resources {
-		if r.Type == "directory" {
-			continue
-		}
-		deps := map[string]bool{}
-		for _, d := range r.DependsOn {
-			deps[d] = true
-		}
-		for d := range dirs {
-			if !deps[d] {
-				t.Errorf("%s does not depend on %s: %v", r.Address(), d, r.DependsOn)
-			}
-		}
 	}
 	run := spec(t, g, `file.app["bin/run.sh"]`)
 	if run["mode"] != "0755" || run["content_base64"] != base64.StdEncoding.EncodeToString([]byte("#!/bin/sh\n")) || run["path"] != "/opt/app/bin/run.sh" {

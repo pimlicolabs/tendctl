@@ -28,6 +28,41 @@ type ruleSet struct {
 	// reach port n, over IPv4 or IPv6, once the rest is denied; the rules in
 	// without do not count.
 	lets func(n int, v6 bool, without []portRule) (bool, error)
+	// other is set when connections on the interface with the default route,
+	// where ssh is taken to come in, are judged by other rules than these.
+	other *otherZone
+}
+
+// otherZone is the firewalld zone of an interface that is not in the
+// default one, dflt, where tend's rules and incoming policy go.
+type otherZone struct {
+	ruleSet
+	iface, zone, dflt string
+}
+
+// judge is the set that judges connections on the interface with the
+// default route.
+func (s ruleSet) judge() ruleSet {
+	if s.other != nil {
+		return s.other.ruleSet
+	}
+	return s
+}
+
+// refuses says that the zone shuts ssh out on port n.
+func (z *otherZone) refuses(n int) string {
+	return fmt.Sprintf("%s is in firewalld's zone %s, which does not allow port %d, where sshd listens", z.iface, z.zone, n)
+}
+
+// loadRefusal is why the saved settings, which have this zone, are not
+// loaded into a running firewalld.
+func (z *otherZone) loadRefusal(n int) error {
+	return fmt.Errorf("by firewalld's saved settings, %s: loading them would refuse new ssh connections. %s", z.refuses(n), z.remedy(n))
+}
+
+// remedy says how to let ssh in there.
+func (z *otherZone) remedy(n int) string {
+	return fmt.Sprintf("A firewall_port goes to the default zone, %s: move %s there, or allow port %d in %s", z.dflt, z.iface, n, z.zone)
 }
 
 // reach is whether new ssh connections get in, by address family.
@@ -53,17 +88,41 @@ func (r reach) shutBy(after reach) bool {
 
 // turnOnGuard fails when turning the firewall on would refuse new ssh
 // connections: sshd listens on a port no saved rule allows over IPv4, and
-// incoming connections are denied, or will be (deny).
+// incoming connections are denied, or will be (deny); or the zone of the
+// interface with the default route, which tend does not change, refuses it.
+// While firewalld runs, that zone counts only where its saved settings, which
+// the change or the next start loads, take from ssh what those in force give:
+// a zone that refuses ssh already is not where it comes in.
 func turnOnGuard(c *resource.Ctx, tool firewallTool, deny bool) error {
 	ports, err := sshPorts(c)
 	if err != nil || len(ports) == 0 {
 		return err
 	}
-	saved, _, err := tool.ruleSets(c)
-	if err != nil || saved.accept && !deny {
+	saved, live, err := tool.ruleSets(c)
+	if err != nil {
 		return err
 	}
 	for _, n := range ports {
+		if z := saved.other; z != nil && live != nil {
+			shut, err := shutByReload(live.judge(), z.ruleSet, n)
+			if err != nil {
+				return err
+			}
+			if shut {
+				return z.loadRefusal(n)
+			}
+		} else if z != nil {
+			r, err := z.reach(n, nil)
+			if err != nil {
+				return err
+			}
+			if !r.v4 {
+				return fmt.Errorf("%s: turning on %s would refuse new ssh connections. %s", z.refuses(n), tool.name(), z.remedy(n))
+			}
+		}
+		if saved.accept && !deny {
+			continue
+		}
 		ok, err := saved.lets(n, false, nil)
 		if err != nil {
 			return err
@@ -76,7 +135,9 @@ func turnOnGuard(c *resource.Ctx, tool firewallTool, deny bool) error {
 }
 
 // reloadGuard fails when reloading the saved rules would refuse new ssh
-// connections that only the rules in force let in.
+// connections that only the rules in force let in: in the rules tend
+// manages, and in those of the interface with the default route, which can
+// be another zone's, and another one's once reloaded.
 func reloadGuard(c *resource.Ctx, tool firewallTool) error {
 	ports, err := sshPorts(c)
 	if err != nil || len(ports) == 0 {
@@ -87,19 +148,34 @@ func reloadGuard(c *resource.Ctx, tool firewallTool) error {
 		return err
 	}
 	for _, n := range ports {
-		now, err := live.reach(n, nil)
+		shut, err := shutByReload(*live, saved, n)
 		if err != nil {
 			return err
 		}
-		after, err := saved.reach(n, nil)
-		if err != nil {
-			return err
+		if !shut && (live.other != nil || saved.other != nil) {
+			if shut, err = shutByReload(live.judge(), saved.judge(), n); err != nil {
+				return err
+			}
+			if z := saved.other; shut && z != nil {
+				return z.loadRefusal(n)
+			}
 		}
-		if now.shutBy(after) {
+		if shut {
 			return fmt.Errorf("reloading %s would refuse new ssh connections: no saved rule allows port %d, where sshd listens. Add a firewall_port for %d to this firewall's depends_on", tool.name(), n, n)
 		}
 	}
 	return nil
+}
+
+// shutByReload reports whether new ssh connections reach port n by live, and
+// no longer by saved.
+func shutByReload(live, saved ruleSet, n int) (bool, error) {
+	now, err := live.reach(n, nil)
+	if err != nil {
+		return false, err
+	}
+	after, err := saved.reach(n, nil)
+	return now.shutBy(after), err
 }
 
 // deleteGuard fails when a firewall_port's removal would refuse new ssh
@@ -176,6 +252,66 @@ func lastForSSH(sets []ruleSet, ports []int, gone []portRule, r portRule) (int, 
 		}
 	}
 	return 0, nil
+}
+
+// defaultRouteInterface is the interface of the IPv4 default route with the
+// lowest metric, else of the IPv6 one, from proc's main routing tables; ""
+// without a default route.
+func defaultRouteInterface(proc string) (string, error) {
+	const up, reject = 0x1, 0x200 // RTF_UP, RTF_REJECT
+	for _, t := range []struct {
+		name string
+		// route returns the interface, flags and metric of a default route.
+		route func(f []string) (iface, flags, metric string, base int, ok bool)
+	}{
+		// Iface Destination Gateway Flags RefCnt Use Metric Mask MTU ...
+		{"net/route", func(f []string) (string, string, string, int, bool) {
+			if len(f) < 8 || f[1] != "00000000" || f[7] != "00000000" {
+				return "", "", "", 0, false
+			}
+			return f[0], f[3], f[6], 10, true
+		}},
+		// destination prefix source prefix next-hop metric refs uses flags iface
+		{"net/ipv6_route", func(f []string) (string, string, string, int, bool) {
+			if len(f) < 10 || strings.Trim(f[0], "0") != "" || f[1] != "00" {
+				return "", "", "", 0, false
+			}
+			return f[9], f[8], f[5], 16, true
+		}},
+	} {
+		b, err := os.ReadFile(filepath.Join(proc, t.name))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		found, lowest := "", uint64(0)
+		for _, line := range strings.Split(string(b), "\n") {
+			iface, flags, metric, base, ok := t.route(strings.Fields(line))
+			if !ok {
+				continue
+			}
+			fl, err := strconv.ParseUint(flags, 16, 32)
+			if err != nil {
+				return "", fmt.Errorf("%s: %w", t.name, err)
+			}
+			m, err := strconv.ParseUint(metric, base, 32)
+			if err != nil {
+				return "", fmt.Errorf("%s: %w", t.name, err)
+			}
+			if fl&up == 0 || fl&reject != 0 {
+				continue
+			}
+			if found == "" || m < lowest {
+				found, lowest = iface, m
+			}
+		}
+		if found != "" {
+			return found, nil
+		}
+	}
+	return "", nil
 }
 
 // sshPorts lists the TCP ports ssh is served on, other than on loopback

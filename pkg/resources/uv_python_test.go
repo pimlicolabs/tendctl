@@ -298,7 +298,8 @@ func uvPythonFake(t *testing.T) (c *resource.Ctx, me, dir, bin, argsLog, fail st
 	home := t.TempDir()
 	accounts, tools := t.TempDir(), t.TempDir()
 	// The user's own ids, so the links tend makes for them can be theirs.
-	fakeTool(t, accounts, "getent", `[ "$1 $2" = "passwd `+u.Username+`" ] || exit 2
+	fakeTool(t, accounts, "getent", `[ "$1" = initgroups ] && echo "$2" && exit
+[ "$1 $2" = "passwd `+u.Username+`" ] || exit 2
 echo '`+u.Username+`:x:`+u.Uid+`:`+u.Gid+`::`+home+`:/bin/sh'
 `)
 	dir, _, bin = uvDirs(u.Username, home)

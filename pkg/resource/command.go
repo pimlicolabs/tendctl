@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/pimlicolabs/tendctl/pkg/nss"
 )
 
 // Command describes a process to run on the host.
@@ -94,7 +96,7 @@ func (c *Ctx) command(cmd Command) (*exec.Cmd, error) {
 		// Environ adds PWD for Dir, replacing the agent's.
 		p.Env = append(p.Environ(), cmd.Env...)
 	} else {
-		u, err := user.Lookup(cmd.User)
+		u, err := nss.Lookup(cmd.User)
 		if err != nil {
 			return nil, err // an UnknownUserError: UserMissing
 		}
@@ -327,7 +329,7 @@ func switchTo(u *user.User) (*syscall.SysProcAttr, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gid of %s: %w", u.Username, err)
 	}
-	gids, err := u.GroupIds()
+	gids, err := nss.GroupIDs(u)
 	if err != nil {
 		return nil, fmt.Errorf("groups of %s: %w", u.Username, err)
 	}

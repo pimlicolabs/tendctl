@@ -15,11 +15,12 @@ import (
 )
 
 // fakeAccounts puts a getent on PATH that knows the passwd entries given,
-// name → home, and exits 2 (no such entry) for any other name.
+// name → home, exits 2 (no such entry) for any other name, and puts nobody in
+// a group besides their own.
 func fakeAccounts(t *testing.T, homes map[string]string) {
 	t.Helper()
 	dir := t.TempDir()
-	body := "[ \"$1\" = passwd ] || exit 1\ncase \"$2\" in\n"
+	body := "[ \"$1\" = initgroups ] && echo \"$2\" && exit\n[ \"$1\" = passwd ] || exit 1\ncase \"$2\" in\n"
 	uid := 2000
 	for name, home := range homes {
 		body += name + ") echo '" + name + ":x:" + strconv.Itoa(uid) + ":" + strconv.Itoa(uid+1) + "::" + home + ":/bin/sh' ;;\n"

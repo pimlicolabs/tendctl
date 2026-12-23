@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // mirrorConfig mirrors src, a directory on this machine, onto dest, as the
@@ -293,6 +295,103 @@ func TestDirectoryMirror(t *testing.T) {
 		h.apply(h.graph(""))
 		if h.exists(dest) {
 			t.Fatalf("%s left behind: %s", dest, h.sh("find "+dest))
+		}
+	})
+}
+
+// TestDirectoryMirrorState: each file of a mirror records that it depends on
+// the block of directories, not on every directory in it, so the state does
+// not grow with their product. A record that names each directory is removed
+// in the same order.
+func TestDirectoryMirrorState(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dest, stateFile = "/opt/tend-mirror-state", "/var/lib/tend/state.json"
+		h.fixture("true", "rm -rf "+dest)
+		src := t.TempDir()
+		const dirs = 20
+		for i := range dirs {
+			mirrorSource(t, src, fmt.Sprintf("f:d%02d/f", i))
+		}
+		read := func() *state.State {
+			var st state.State
+			if err := json.Unmarshal([]byte(h.sh("cat "+stateFile)), &st); err != nil {
+				t.Fatal(err)
+			}
+			return &st
+		}
+		var tree []string
+		for i := range dirs {
+			tree = append(tree, fmt.Sprintf(`directory.app_tree["d%02d"]`, i))
+		}
+		for _, instances := range []bool{false, true} {
+			h.apply(h.graph(mirrorConfig(src, dest, false)))
+			checkMirror(t, h, src, dest)
+			st := read()
+			for i := range dirs {
+				rec := st.Resources[fmt.Sprintf(`file.app["d%02d/f"]`, i)]
+				if got := strings.Join(rec.DependsOn, " "); got != "directory.app directory.app_tree" {
+					t.Fatalf("recorded %s", got)
+				}
+				if instances {
+					rec.DependsOn = append([]string{"directory.app"}, tree...)
+				}
+			}
+			if instances {
+				raw, err := json.Marshal(st)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.sh("echo " + base64.StdEncoding.EncodeToString(raw) + " | base64 -d > " + stateFile)
+			}
+			// Every file goes before any directory.
+			got := strings.Fields(summary(h.apply(h.graph(""))))
+			if len(got) != 2*dirs+1 || got[2*dirs] != "directory.app:delete" {
+				t.Fatalf("removed %q", got)
+			}
+			for i, c := range got[:2*dirs] {
+				if strings.HasPrefix(c, "file.app[") != (i < dirs) {
+					t.Fatalf("removed %q", got)
+				}
+			}
+			if h.exists(dest) {
+				t.Fatal("left behind: " + h.sh("find "+dest))
+			}
+		}
+	})
+}
+
+// TestBlockTriggers: a trigger that names a for_each block fires when one of
+// its instances changes, comes or goes.
+func TestBlockTriggers(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dir, log = "/etc/tend-sites", "/var/log/tend-sites"
+		h.fixture("mkdir "+dir, "rm -rf "+dir+" "+log)
+		cfg := func(sites string) *graph.Graph {
+			return h.graph(`
+exec "reload" {
+  command      = "cat ` + dir + `/* >> ` + log + `; echo >> ` + log + `"
+  unless       = "test -f ` + log + `"
+  irreversible = true
+  triggers     = [file.site]
+}
+file "site" {
+  for_each = {` + sites + `}
+  path     = "` + dir + `/${each.key}"
+  content  = each.value
+}`)
+		}
+		for _, tc := range []struct{ sites, plan, log string }{
+			{`a = "1", b = "2"`, `file.site["a"]:create file.site["b"]:create exec.reload:create`, "12\n"},
+			{`a = "1", b = "3"`, `file.site["b"]:update exec.reload:trigger`, "12\n13\n"},
+			{`a = "1", b = "3", c = "4"`, `file.site["c"]:create exec.reload:trigger`, "12\n13\n134\n"},
+			{`b = "3", c = "4"`, `file.site["a"]:delete exec.reload:trigger`, "12\n13\n134\n34\n"},
+		} {
+			if got := summary(h.apply(cfg(tc.sites))); got != tc.plan {
+				t.Fatalf("%s: got %s", tc.sites, got)
+			}
+			if got := h.sh("cat " + log); got != tc.log {
+				t.Fatalf("%s: log %q", tc.sites, got)
+			}
 		}
 	})
 }
@@ -598,6 +697,101 @@ func TestDirectoryMirrorPathChangesType(t *testing.T) {
 			if h.exists(dest) {
 				t.Fatalf("%s: left behind: %s", c.name, h.sh("find "+dest))
 			}
+		}
+	})
+}
+
+func TestDirectoryBecomesALinkAsItsFileMoves(t *testing.T) {
+	// A directory gives way to a link, and the file in it moves: to the
+	// directory the link leads to, or elsewhere. The old file is removed
+	// while its path is still the old one, never through the link: there it
+	// is the new file, or one tend does not manage.
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -rf /opt/tend-old /opt/tend-new /opt/tend-moved")
+		const before = `
+directory "old" {
+  path = "/opt/tend-old"
+}
+
+file "conf" {
+  path    = "${directory.old.path}/app.conf"
+  content = "port = 8080"
+}`
+		h.apply(h.graph(before))
+		p := h.apply(h.graph(`
+directory "new" {
+  path = "/opt/tend-new"
+}
+
+symlink "old" {
+  path   = "/opt/tend-old"
+  target = directory.new.path
+}
+
+file "conf" {
+  path    = "${directory.new.path}/app.conf"
+  content = "port = 8080"
+}`))
+		if got := summary(p); got != "directory.new:create directory.old:delete symlink.old:create file.conf:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat /opt/tend-old/app.conf"); got != "port = 8080" {
+			t.Fatalf("file: %q", got)
+		}
+		h.apply(h.graph(""))
+
+		h.sh("mkdir /opt/tend-new && printf theirs > /opt/tend-new/app.conf")
+		h.apply(h.graph(before))
+		h.apply(h.graph(`
+symlink "old" {
+  path   = "/opt/tend-old"
+  target = "/opt/tend-new"
+}
+
+file "conf" {
+  path    = "/opt/tend-moved"
+  content = "port = 8080"
+}`))
+		if got := h.sh("cat /opt/tend-old/app.conf /opt/tend-moved"); got != "theirsport = 8080" {
+			t.Fatalf("files: %q", got)
+		}
+	})
+}
+
+func TestSymlinkLeadsElsewhereAsItsFileMoves(t *testing.T) {
+	// A link leads elsewhere, and the file that was managed through it
+	// moves: to the link's new target, or elsewhere. The old file is removed
+	// while the link still leads to it.
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -rf /opt/tend-cur /opt/tend-rev-1 /opt/tend-rev-2 /opt/tend-moved")
+		cfg := func(target, path string) *graph.Graph {
+			return h.graph(`
+symlink "cur" {
+  path   = "/opt/tend-cur"
+  target = "` + target + `"
+}
+
+file "conf" {
+  path       = "` + path + `"
+  content    = "port = 8080"
+  depends_on = [symlink.cur]
+}`)
+		}
+		h.sh("mkdir /opt/tend-rev-1 /opt/tend-rev-2")
+		h.apply(cfg("/opt/tend-rev-1", "/opt/tend-cur/conf"))
+		if got := summary(h.apply(cfg("/opt/tend-rev-2", "/opt/tend-rev-2/conf"))); got != "symlink.cur:update file.conf:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat /opt/tend-cur/conf; ls -A /opt/tend-rev-1"); got != "port = 8080" {
+			t.Fatalf("files: %q", got)
+		}
+		h.apply(h.graph(""))
+
+		h.sh("printf theirs > /opt/tend-rev-2/conf")
+		h.apply(cfg("/opt/tend-rev-1", "/opt/tend-cur/conf"))
+		h.apply(cfg("/opt/tend-rev-2", "/opt/tend-moved"))
+		if got := h.sh("cat /opt/tend-cur/conf /opt/tend-moved; ls -A /opt/tend-rev-1"); got != "theirsport = 8080" {
+			t.Fatalf("files: %q", got)
 		}
 	})
 }

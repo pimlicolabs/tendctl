@@ -117,13 +117,16 @@ a name. It keeps no copy of what it changes. Removing a created resource
 deletes it. Removing an adopted one fails the plan until `on_remove`, in its
 `lifecycle` or in a `removed` block, says `"delete"` or `"forget"`. Removing a
 setting, such as a time zone or a kernel parameter, leaves its value and needs
-no decision. A `cron_job` has no such identity: when a matching entry is there,
-the plan fails until an `import` says it is the same job. Resources removed together
-go in reverse order: each before those it depends on, and a path before the
-directory that holds it, the old path of a resource that moves out of it
-included. Renaming a resource in the config, or giving its identity (such as
-its path) to another resource of the same type, moves its record without
-touching the host.
+no decision. A `cron_job` has no such identity: when a matching entry is
+there, the plan fails until an `import` says it is the same job. Resources
+removed together go in reverse order: each before those it depends on, and a
+path before the directory that holds it, the old path of a resource that moves
+out of it included, also when that directory gives way to a symlink; and a path
+under a symlink before that leads elsewhere. One that depends on what was
+deleted or changed by hand, such as the package with the tool that removes it,
+goes once the same apply has put that back. Renaming a resource in the config,
+or giving its identity (such as its path) to another resource of the same type,
+moves its record without touching the host.
 
 Changes made by hand to managed resources are shown as "changed outside tend"
 and overwritten by the next apply, except attributes listed in

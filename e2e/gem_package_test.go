@@ -921,6 +921,122 @@ gem_package "bcrypt" {
 	})
 }
 
+// gemFailing builds local gems: app needs native, whose extension never builds,
+// and native needs lib 2.0, whose command lib 1.0 has too.
+func gemFailing(h *host) {
+	h.t.Helper()
+	h.fixture("mkdir -p "+gemFiles+" && cd "+gemFiles+` && mkdir exe && for exe in lib only; do echo "puts Gem.loaded_specs['tend-gem-lib'].version" > exe/tend-gem-$exe; done
+echo 'abort "no compiler"' > extconf.rb
+gemspec() {
+	echo "Gem::Specification.new { |s| s.name = 'tend-gem-$1'; s.version = '$2'; s.summary = 's'; s.authors = ['a']; $3 }" > $1.gemspec
+	gem build $1.gemspec >/dev/null 2>&1 && test -s tend-gem-$1-$2.gem
+}
+gemspec lib 1.0 "s.bindir = 'exe'; s.executables = ['tend-gem-lib']; s.files = ['exe/tend-gem-lib']" &&
+gemspec lib 2.0 "s.bindir = 'exe'; s.executables = ['tend-gem-lib', 'tend-gem-only']; s.files = ['exe/tend-gem-lib', 'exe/tend-gem-only']" &&
+gemspec native 1.0 "s.extensions = ['extconf.rb']; s.files = ['extconf.rb']; s.add_dependency 'tend-gem-lib', '2.0'" &&
+gemspec app 1.0 "s.add_dependency 'tend-gem-native', '1.0'" && chmod -R a+rX .`, "rm -rf "+gemFiles)
+}
+
+// A create that fails on a dependency leaves none of the dependencies gem
+// installed before it, nor their commands, and keeps the older version of
+// one that was there.
+func TestGemPackageFailedDependency(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		gemRuby(h)
+		h.user("tester")
+		gemFailing(h)
+		for _, user := range []string{"", "tester"} {
+			src, dir, bin := "", gemDir(h), "/usr/local/bin"
+			run := h.sh
+			if user != "" {
+				src, dir, bin = `user = "`+user+`"`, gemUserDir(h, user), "/home/"+user+"/.local/bin"
+				run = func(cmd string) string { return h.as(user, cmd) }
+			}
+			by := " --no-user-install --install-dir " + dir + " --bindir " + bin + " "
+			run("mkdir -p " + bin + " && gem install" + by + "--no-document --local " + gemFiles + "/tend-gem-lib-1.0.gem >/dev/null 2>&1")
+			if user == "" {
+				h.fixture("true", "gem uninstall"+by+"--executables --all tend-gem-lib")
+			}
+			list := func() string {
+				return h.sh("cd " + dir + " && ls -d specifications/* gems/* cache/* extensions/*/*/* /usr/local/lib64/gems/ruby/* " + bin + "/* 2>/dev/null || true")
+			}
+			before := list()
+			g := h.graph(`
+gem_package "app" {
+  name    = "tend-gem-app"
+  version = "1.0"
+  source  = "` + gemFiles + `/tend-gem-app-1.0.gem"
+  ` + src + `
+}`)
+			if _, err := gemApply(h, g); err == nil || !strings.Contains(err.Error(), "Failed to build gem native extension") {
+				t.Fatalf("%s: err = %v", user, err)
+			}
+			if after := list(); after != before {
+				t.Fatalf("%s: before:\n%s\nafter:\n%s", user, before, after)
+			}
+			if got := run(bin + "/tend-gem-lib"); got != "1.0\n" {
+				t.Fatalf("%s: the older version prints %q", user, got)
+			}
+			if p := h.plan(g); len(p.Changes) != 1 || p.Changes[0].Action != engine.Create || p.Changes[0].Adopt {
+				t.Fatalf("%s: next plan: %s", user, summary(p))
+			}
+		}
+	})
+}
+
+// Another version of a gem, with its command, comes from the distribution: a
+// failed install and a removal both leave the scope's bin directory as it was,
+// so that the distribution's command is not shadowed.
+func TestGemPackageDistributionCommand(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		gemRuby(h)
+		h.user("tester")
+		gemFailing(h)
+		distro := "/usr/share/gems"
+		if h.family == "debian" {
+			distro = "/usr/share/rubygems-integration/all"
+		}
+		by := " --no-user-install --install-dir " + distro + " --bindir /usr/bin "
+		h.fixture("gem install"+by+"--no-document --local "+gemFiles+"/tend-gem-lib-1.0.gem 2>&1", "gem uninstall"+by+"--executables --all tend-gem-lib")
+		for _, user := range []string{"", "tester"} {
+			src, bin, run := "", "/usr/local/bin", h.sh
+			if user != "" {
+				src, bin = `user = "`+user+`"`, "/home/"+user+"/.local/bin"
+				run = func(cmd string) string { return h.as(user, cmd) }
+			}
+			commands := func() string { return h.sh("ls -A " + bin + " 2>/dev/null || true") }
+			cfg := func(name, version string) *graph.Graph {
+				return h.graph(`
+gem_package "a" {
+  name    = "` + name + `"
+  version = "` + version + `"
+  source  = "` + gemFiles + `/` + name + `-` + version + `.gem"
+  ` + src + `
+}`)
+			}
+			before := commands()
+			if _, err := gemApply(h, cfg("tend-gem-app", "1.0")); err == nil || !strings.Contains(err.Error(), "Failed to build gem native extension") {
+				t.Fatalf("%q: err = %v", user, err)
+			}
+			if after := commands(); after != before {
+				t.Errorf("%q: a failed install: before:\n%s\nafter:\n%s", user, before, after)
+			}
+			h.sh("rm -f " + bin + "/tend-gem-*")
+			h.apply(cfg("tend-gem-lib", "2.0"))
+			if got := run(bin + "/tend-gem-lib"); got != "2.0\n" {
+				t.Errorf("%q: the command prints %q", user, got)
+			}
+			h.apply(h.graph(""))
+			if after := commands(); after != before {
+				t.Errorf("%q: a removal: before:\n%s\nafter:\n%s", user, before, after)
+			}
+			if got := h.sh("/usr/bin/tend-gem-lib"); got != "1.0\n" {
+				t.Errorf("%q: the distribution's command prints %q", user, got)
+			}
+		}
+	})
+}
+
 // A user whose ~/.local/bin is an absolute link inside their home, and one
 // whose ~/.local leads out of it: gem installs as them, through the links,
 // and tend checks their files as them.

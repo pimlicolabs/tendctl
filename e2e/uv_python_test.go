@@ -682,6 +682,30 @@ uv_tool "cow" {
 	})
 }
 
+// TestUvPythonLeavesOnceUvIsBack: a Python leaves the config while uv,
+// which removes it, was deleted by hand: it goes once the same apply has
+// put uv back, whether its link was deleted, the directory the link leads to
+// or the program alone.
+func TestUvPythonLeavesOnceUvIsBack(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		uvPythonPrepare(h)
+		for _, tc := range []struct{ deleted, want string }{
+			{"/usr/local/bin/uv", "symlink.uv:create uv_python.py:delete"},
+			{"/opt/uv-0.14.0", "archive.uv:create uv_python.py:delete"},
+			{"/opt/uv-0.14.0/uv", "archive.uv:update uv_python.py:delete"},
+		} {
+			h.apply(uvPythonEveryUser(h, uvPythonUv, "3.12"))
+			h.sh("rm -r " + tc.deleted)
+			if got := summary(h.apply(h.graph(uvPythonUv))); got != tc.want {
+				t.Fatalf("%s: got %s", tc.deleted, got)
+			}
+			if got := uvPythonReleases(h, "/opt/uv/python"); got != "" || uvPythonPresent(h, uvPythonCmd) {
+				t.Fatalf("%s: left: releases %q", tc.deleted, got)
+			}
+		}
+	})
+}
+
 // TestUvPythonLeavesWithUv: a Python that names uv in no depends_on leaves
 // the config with uv, in one apply: it goes first, while uv is there.
 func TestUvPythonLeavesWithUv(t *testing.T) {

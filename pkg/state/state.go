@@ -46,8 +46,10 @@ type Record struct {
 	// A difference from the live state now means someone changed it by hand.
 	Observed map[string]any `json:"observed"`
 	// Data is what the resource's type keeps for deleting it.
-	Data      json.RawMessage `json:"data,omitempty"`
-	DependsOn []string        `json:"depends_on,omitempty"`
+	Data json.RawMessage `json:"data,omitempty"`
+	// DependsOn is what the resource depended on or was triggered by, as
+	// graph.Resource names it.
+	DependsOn []string `json:"depends_on,omitempty"`
 	// Triggers is the resource's triggers as of the last apply: removing
 	// one of them fires the resource's trigger action.
 	Triggers  []string        `json:"triggers,omitempty"`

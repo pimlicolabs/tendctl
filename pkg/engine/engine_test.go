@@ -756,8 +756,8 @@ func (kvLast) DeleteLast() {}
 // TestDeleteLast: a record of a DeleteLast type that leaves the config is
 // removed after the items, so a resource that used it lets go of it first,
 // as a package that moves to another remote before the old remote goes;
-// but one that a resource's triggers listed still goes first, so the
-// trigger reacts to its removal.
+// but one that a resource's triggers listed still goes before that
+// resource, so the trigger reacts to its removal.
 func TestDeleteLast(t *testing.T) {
 	var order []string
 	fixture := func() *fixture {
@@ -814,8 +814,8 @@ func TestDeleteLast(t *testing.T) {
 
 // TestDeleteLastHoldsWhatItDependsOn: what a DeleteLast record depends on,
 // leaving the config with it, waits with it for the items, removed after
-// it; unless a trigger lists it, and then both go first, so the trigger
-// reacts to its removal.
+// it; when a trigger lists it, both go before that trigger's resource, so
+// the trigger reacts to its removal.
 func TestDeleteLastHoldsWhatItDependsOn(t *testing.T) {
 	var order []string
 	fixture := func() *fixture {
@@ -865,7 +865,7 @@ func TestDeleteLastHoldsWhatItDependsOn(t *testing.T) {
 	}
 	f.apply(marker, old, pkg("old"), svc("file.marker"))
 	order = nil
-	want = "kv.old:delete file.marker:delete kv.new:create kv.pkg:update kv.svc:trigger"
+	want = "kv.new:create kv.pkg:update kv.old:delete file.marker:delete kv.svc:trigger"
 	if got := actions(f.apply(remote, pkg("new"), svc())); got != want {
 		t.Fatalf("plan: %s", got)
 	}

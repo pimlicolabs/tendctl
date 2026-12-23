@@ -1,0 +1,166 @@
+// Package nss looks up users and groups as the host's name service switch
+// knows them: those of sssd, LDAP or systemd-userdb too. tend is a static
+// binary, in which os/user reads /etc/passwd and /etc/group alone.
+//
+// Each lookup reads those files first, then asks getent. So an account the
+// run just made is seen, and only what the files do not name costs a process,
+// once a run for each account found. A host without getent has the files only.
+package nss
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"os/user"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Lookup finds a user by name; user.UnknownUserError: nobody knows it.
+func Lookup(name string) (*user.User, error) {
+	if u, err := user.Lookup(name); err == nil {
+		return u, nil
+	}
+	f, err := entry("passwd", name, 7)
+	switch {
+	case err != nil:
+		return nil, err
+	case f == nil || f[0] != name && isID(name): // getent took name for a uid
+		return nil, user.UnknownUserError(name)
+	case f[0] != name:
+		return nil, fmt.Errorf("user %s is called %s on this host: use that name", name, f[0])
+	}
+	return passwdUser(f), nil
+}
+
+// LookupID finds a user by uid; user.UnknownUserIdError: nobody knows it.
+func LookupID(uid int) (*user.User, error) {
+	id := strconv.Itoa(uid)
+	if u, err := user.LookupId(id); err == nil {
+		return u, nil
+	}
+	f, err := entry("passwd", id, 7)
+	if err != nil {
+		return nil, err
+	}
+	if f == nil || f[2] != id {
+		return nil, user.UnknownUserIdError(uid)
+	}
+	return passwdUser(f), nil
+}
+
+// LookupGroup finds a group by name; user.UnknownGroupError: nobody knows it.
+func LookupGroup(name string) (*user.Group, error) {
+	if g, err := user.LookupGroup(name); err == nil {
+		return g, nil
+	}
+	f, err := entry("group", name, 4)
+	switch {
+	case err != nil:
+		return nil, err
+	case f == nil || f[0] != name && isID(name): // getent took name for a gid
+		return nil, user.UnknownGroupError(name)
+	case f[0] != name:
+		return nil, fmt.Errorf("group %s is called %s on this host: use that name", name, f[0])
+	}
+	return &user.Group{Gid: f[2], Name: f[0]}, nil
+}
+
+// LookupGroupID finds a group by gid; user.UnknownGroupIdError: nobody knows
+// it.
+func LookupGroupID(gid int) (*user.Group, error) {
+	id := strconv.Itoa(gid)
+	if g, err := user.LookupGroupId(id); err == nil {
+		return g, nil
+	}
+	f, err := entry("group", id, 4)
+	if err != nil {
+		return nil, err
+	}
+	if f == nil || f[2] != id {
+		return nil, user.UnknownGroupIdError(id)
+	}
+	return &user.Group{Gid: f[2], Name: f[0]}, nil
+}
+
+// GroupIDs lists the gids of the groups u is in, the primary one first. It
+// asks getent every time, for a local user too: a group of another source can
+// list them, and the run can change what groups they are in.
+func GroupIDs(u *user.User) ([]string, error) {
+	out, err := getent("initgroups", u.Username)
+	if errors.Is(err, exec.ErrNotFound) {
+		return u.GroupIds()
+	}
+	if err != nil {
+		return nil, err
+	}
+	// The name, then the gids of all but the primary group. A name nobody
+	// knows has none.
+	ids := []string{u.Gid}
+	for _, id := range strings.Fields(strings.TrimPrefix(out, u.Username)) {
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+func passwdUser(f []string) *user.User {
+	name, _, _ := strings.Cut(f[4], ",")
+	return &user.User{Uid: f[2], Gid: f[3], Username: f[0], Name: name, HomeDir: f[5]}
+}
+
+// isID reports whether getent reads key as a uid or gid.
+func isID(key string) bool {
+	_, err := strconv.ParseUint(key, 10, 32)
+	return err == nil
+}
+
+// found holds the entries getent gave, by database and key. What it did not
+// know is asked again: the run may bring it into being.
+var found sync.Map
+
+// entry is the entry of a name or id in a database whose entries have that
+// many fields, the third a uid or gid, or nil when there is none.
+func entry(db, key string, fields int) ([]string, error) {
+	if f, ok := found.Load(db + ":" + key); ok {
+		return f.([]string), nil
+	}
+	out, err := getent(db, key)
+	var exit *exec.ExitError
+	if errors.Is(err, exec.ErrNotFound) || errors.As(err, &exit) && exit.ExitCode() == 2 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	f := strings.Split(strings.TrimSuffix(out, "\n"), ":")
+	if len(f) != fields || !isID(f[2]) {
+		return nil, fmt.Errorf("getent %s %s: unexpected entry %q", db, key, out)
+	}
+	found.Store(db+":"+key, f)
+	return f, nil
+}
+
+// getent runs getent and returns what it prints. A directory server that does
+// not answer must not hold up the run for good.
+func getent(db, key string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "getent", db, key)
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		err = errors.New("no answer within a minute")
+	}
+	if err != nil {
+		return "", fmt.Errorf("getent %s %s: %w%s", db, key, err, strings.TrimRight("\n"+stderr.String(), "\n"))
+	}
+	return string(out), nil
+}

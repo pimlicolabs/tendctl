@@ -86,6 +86,8 @@ git_repo "code" {
 Each instance has its own address, such as `git_repo.code["api"]`, so removing
 one from the map removes only that one from the host.
 
+In `depends_on` and `triggers`, `git_repo.code` stands for every instance.
+
 ## Skip a resource
 
 `when` includes a resource only where it applies:

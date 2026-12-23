@@ -776,6 +776,21 @@ func TestOwnGID(t *testing.T) {
 	}
 }
 
+func TestPrimaryGID(t *testing.T) {
+	dir := t.TempDir()
+	fakeTool(t, dir, "getent", "case $2 in\n3999000001) echo 'far:*:3999000001:3999000002::/:/bin/sh' ;;\n3999000003) exit 2 ;;\n*) echo 'server down' >&2; exit 1 ;;\nesac\n")
+	onPath(t, dir)
+	if gid, err := primaryGID(3999000001); err != nil || gid != 3999000002 {
+		t.Errorf("an account: %d, %v", gid, err)
+	}
+	if gid, err := primaryGID(3999000003); err != nil || gid != -1 {
+		t.Errorf("no account: %d, %v", gid, err)
+	}
+	if gid, err := primaryGID(3999000004); err == nil || !strings.Contains(err.Error(), "server down") {
+		t.Errorf("getent failing: %d, %v", gid, err)
+	}
+}
+
 // TestRefuseGive: ownTree gives an entry another account owns when only
 // its owner could have put it where it is, and otherwise only when the
 // new owner may read it already and nothing else reaches it.
