@@ -236,9 +236,10 @@ description or example, or a config in the documentation does not load.
 
 ## Releases
 
-Push a tag such as `v0.1.0`. CI tests it and publishes static binaries,
-`tend-linux-amd64` and `tend-linux-arm64`, with `SHA256SUMS`, as a GitHub
-release.
+Run the e2e tests on the commit first: nothing runs them for you. Then push a
+tag such as `v0.1.0`. GitHub runs the lint, the unit tests and the website's
+build, and publishes static binaries, `tend-linux-amd64` and
+`tend-linux-arm64`, with `SHA256SUMS`, as a GitHub release.
 
 ## License
 
