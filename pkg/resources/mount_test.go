@@ -1242,6 +1242,7 @@ func TestMountUpdateKeepsIgnored(t *testing.T) {
 		{"fstab: automount dropped", "ro,x-systemd.automount", entry(source, "ro"), "", "fstab", []string{mount}, entry(source, "ro")},
 		{"fstab: automount, other options", "ro,x-systemd.automount", entry(source, "noatime,x-systemd.automount"), "", "fstab", []string{"systemctl start tend-m.automount"}, entry(source, "noatime,x-systemd.automount")},
 		{"fstab: another source", "ro,x-systemd.automount", entry("nas:/y", "ro"), "", "fstab", []string{direct}, entry("nas:/y", "ro")},
+		{"fstab: only blanks", "ro", strings.ReplaceAll(entry(source, "ro"), " ", "\t"), "", "fstab", []string{mount}, strings.ReplaceAll(entry(source, "ro"), " ", "\t")},
 		{"fstab: removed", "ro,x-systemd.automount", "", "", "fstab", []string{direct}, ""},
 		{"mounted: unmounted", "ro", entry(source, "rw"), "", "mounted", []string{reload}, entry(source, "ro")},
 		{"mounted: another", "ro", entry(source, "rw"), at("tmpfs tmpfs"), "mounted", []string{reload}, entry(source, "ro")},
@@ -1271,6 +1272,7 @@ func TestMountUpdateKeepsIgnored(t *testing.T) {
 		} else {
 			cur.Mounted = desired.Mounted
 		}
+		c.Ignored = map[string]any{k.ignored: nil}
 		if err := (mountImpl{}).Update(c, s, cur, mountData{}); err != nil {
 			t.Errorf("%s: %v", k.name, err)
 		}

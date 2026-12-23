@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -173,10 +172,8 @@ func convergeSwapFile(c *resource.Ctx, s *SwapFileSpec, cur swapObserved) error 
 		return err
 	}
 	fstab := func() error { return editFstab(c, s.rule()) }
-	if desired, err := (swapFileImpl{}).Desired(c, s); err != nil {
-		return err
-	} else if slices.Equal(cur.Fstab, desired.Fstab) && !slices.Equal(cur.Fstab, fstabEntries(old, fstabSwapKey, s.Path)) {
-		fstab = nil // changed by hand, which the lifecycle ignores
+	if ignored(c, "fstab") {
+		fstab = nil
 	}
 	err = convergeSwap(c, s.Path, live, keepSwap(s.want(), cur, live), fstab)
 	if err == nil {

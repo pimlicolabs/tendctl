@@ -248,7 +248,7 @@ func convergeMount(c *resource.Ctx, s *MountSpec, cur *mountObserved) (string, e
 	}
 	_, oldOptions := fstabMount(old, s.Path)
 	changed := cur == nil || !slices.Equal(cur.Fstab, []string{s.line()})
-	keepMount, keepEntry := s.FstabOnly, false
+	keepMount, keepEntry := s.FstabOnly, ignored(c, "fstab")
 	if cur != nil {
 		if !keepMount {
 			if keepMount, err = s.keepsMounted(c, *cur, oldOptions); err != nil {
@@ -261,7 +261,6 @@ func convergeMount(c *resource.Ctx, s *MountSpec, cur *mountObserved) (string, e
 		if err := s.keepUnlisted(&now); err != nil {
 			return "", err
 		}
-		keepEntry = !changed && !slices.Equal(now.Fstab, cur.Fstab)
 	}
 	// One that is mounted as it should be is left alone, wherever it is.
 	if !keepMount && (changed || *cur.Mounted != s.Source) {

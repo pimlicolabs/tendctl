@@ -1805,7 +1805,7 @@ func TestSwapFileIgnoredChanges(t *testing.T) {
 		const path = "/tend-swapignore"
 		h.fixture("true", "swapoff "+path+" 2>/dev/null; rm -f "+path)
 		state := func() string {
-			return strings.TrimSpace(h.sh("stat -c '%s %a %U' " + path + "; grep -q '^" + path + " ' /proc/swaps && echo on || echo off; grep '^" + path + " ' /etc/fstab || echo none"))
+			return strings.TrimSpace(h.sh("stat -c '%s %a %U' " + path + "; grep -q '^" + path + " ' /proc/swaps && echo on || echo off; grep '^" + path + "[[:space:]]' /etc/fstab || echo none"))
 		}
 		const mib = 1 << 20
 		line := path + " none swap sw 0 0"
@@ -1816,6 +1816,8 @@ func TestSwapFileIgnoredChanges(t *testing.T) {
 			{"mode", "chmod 0640 " + path, "48M", fmt.Sprintf("%d 640 root\non\n%s", 48*mib, line)},
 			{"owner", "chown daemon " + path, "48M", fmt.Sprintf("%d 600 daemon\non\n%s", 48*mib, line)},
 			{"fstab", "sed -i '\\|^" + path + " |s/ sw / sw,pri=5 /' /etc/fstab", "48M", fmt.Sprintf("%d 600 root\non\n%s none swap sw,pri=5 0 0", 48*mib, path)},
+			// An entry that differs only in its spacing stays as well.
+			{"fstab", "sed -i '\\|^" + path + " |s/ /\\t/g' /etc/fstab", "48M", fmt.Sprintf("%d 600 root\non\n%s", 48*mib, strings.ReplaceAll(line, " ", "\t"))},
 			// The size stays, and the file that was made by hand is turned on.
 			{"size", "swapoff " + path + " && dd if=/dev/zero of=" + path + " bs=1M count=64 status=none && mkswap " + path + " >/dev/null", "32M", fmt.Sprintf("%d 600 root\non\n%s", 64*mib, line)},
 		} {
