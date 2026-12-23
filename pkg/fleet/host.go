@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -27,9 +28,10 @@ func (h *Host) Reached() string {
 }
 
 // Target returns the target that reaches the host. It connects to nothing yet.
+// Its error does not name the host.
 func (h *Host) Target(o Options) (target.Target, error) {
 	if len(h.lacks) > 0 {
-		return nil, fmt.Errorf("%s: %s", h.Name, strings.Join(h.lacks, "; "))
+		return nil, errors.New(strings.Join(h.lacks, "; "))
 	}
 	r := &target.Remote{Binary: o.Binary, Providers: o.Providers}
 	if h.Container != "" {

@@ -25,13 +25,13 @@ func TestTarget(t *testing.T) {
 		`sudo_password = ""`:              {"web-1", "ssh web-1 [-v] "},
 		`sudo_password = null`:            {"web-1", "ssh web-1 [-v] fallback"},
 		`ssh = "deploy@${env("SET")}"`:    {"(from the environment)", "ssh deploy@s3cret [-v] fallback"},
-		`ssh = env("UNSET")`:              {"(from the environment)", "web-1: ssh needs the environment variable UNSET, which is not set"},
-		`container = env("UNSET")`:        {"(from the environment)", "web-1: container needs the environment variable UNSET, which is not set"},
-		`ssh = { a = "b" }[env("UNSET")]`: {"(from the environment)", "web-1: ssh needs an environment variable that is not set"},
-		`ssh_options = [env("UNSET")]`:    {"web-1", "web-1: ssh_options needs the environment variable UNSET, which is not set"},
-		`sudo_password = env("UNSET")`:    {"web-1", "web-1: sudo_password needs the environment variable UNSET, which is not set"},
-		`ssh = env("EMPTY")`:              {"(from the environment)", "web-1: ssh is empty"},
-		`container = ""`:                  {"", "web-1: container is empty"},
+		`ssh = env("UNSET")`:              {"(from the environment)", "ssh needs the environment variable UNSET, which is not set"},
+		`container = env("UNSET")`:        {"(from the environment)", "container needs the environment variable UNSET, which is not set"},
+		`ssh = { a = "b" }[env("UNSET")]`: {"(from the environment)", "ssh needs an environment variable that is not set"},
+		`ssh_options = [env("UNSET")]`:    {"web-1", "ssh_options needs the environment variable UNSET, which is not set"},
+		`sudo_password = env("UNSET")`:    {"web-1", "sudo_password needs the environment variable UNSET, which is not set"},
+		`ssh = env("EMPTY")`:              {"(from the environment)", "ssh is empty"},
+		`container = ""`:                  {"", "container is empty"},
 	} {
 		f := loaded(t, "host \"web-1\" {\n config = [\"./base\"]\n "+attrs+"\n}\nhost \"web-2\" {\n config = [\"./base\"]\n}")
 		o := Options{SSHOptions: []string{"-v"}, SudoPassword: "fallback"}
