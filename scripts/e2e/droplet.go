@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -84,6 +85,9 @@ func doctl(args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "doctl", append([]string{"compute", "--http-retry-max", "8"}, args...)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	// Apart from the terminal: a Ctrl-C must not end a request whose droplet
+	// would then be known to nobody.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Run(); err != nil {
 		// With -o json the error is on standard output.
 		said := strings.Join(strings.Fields(stderr.String()+" "+stdout.String()), " ")
