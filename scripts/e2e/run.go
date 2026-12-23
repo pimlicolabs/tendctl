@@ -499,7 +499,9 @@ func (r *run) report(tests []test, full bool, last map[string]outcome, took time
 			continue
 		}
 		nowhere++
-		if count[""] == 0 { // else there is no end to them
+		// There is no end to them when the run stopped early, and only a run on
+		// all the images needs those that the chosen ones cannot run.
+		if count[""] == 0 && (full || why[t.name] != "") {
 			fmt.Fprintf(r.out, "NOWHERE  %s: %s\n", t.name, cmp.Or(why[t.name], "none of the images can run it"))
 		}
 	}
