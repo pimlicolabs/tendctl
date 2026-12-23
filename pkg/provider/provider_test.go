@@ -18,7 +18,7 @@ import (
 // The test binary is a provider too, whose type keeps a thing in a file.
 func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == "serve" {
-		Main("fake", thing)
+		Main("fake", thing, reader)
 		return
 	}
 	os.Exit(m.Run())
@@ -233,9 +233,78 @@ func TestInstall(t *testing.T) {
 	}
 }
 
-type claimer struct{ thingImpl }
+type readerSpec struct {
+	File    HostFile          `hcl:"file" json:"file" doc:"A file."`
+	Secrets map[string]Secret `hcl:"secrets,optional" json:"secrets,omitempty" doc:"Secrets."`
+}
 
-func (claimer) DeleteLast() {}
+type readerImpl struct{}
+
+// reader observes the content of a file, and is removed late.
+var reader = resource.Define[readerSpec, readerObserved, struct{}]("fake_reader", "A reader.", false, readerImpl{})
+
+type readerObserved struct {
+	Content string `json:"content"`
+}
+
+func (readerImpl) DeleteLast()             {}
+func (readerImpl) ID(s *readerSpec) string { return "reader" }
+func (readerImpl) Read(c *resource.Ctx, s *readerSpec) (readerObserved, bool, error) {
+	return readerObserved{}, false, nil
+}
+func (readerImpl) Desired(c *resource.Ctx, s *readerSpec) (readerObserved, error) {
+	content, err := s.File.Content(c)
+	return readerObserved{string(content)}, err
+}
+func (readerImpl) Create(*resource.Ctx, *readerSpec, *readerObserved) (struct{}, error) {
+	return struct{}{}, nil
+}
+func (readerImpl) Update(*resource.Ctx, *readerSpec, readerObserved, struct{}) error { return nil }
+func (readerImpl) Delete(*resource.Ctx, *readerSpec, struct{}) error                 { return nil }
+
+// TestHostFile gives a type the content of a file before it is written.
+func TestHostFile(t *testing.T) {
+	_, c := startThing(t)
+	p, err := start(os.Args[0], "abc", c.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	typ := p.Types()["fake_reader"]
+	if !typ.DeletesLast() || typ.DeletesBeforeReplace() || typ.Triggerable() {
+		t.Errorf("the type has the traits %+v", typ.Traits())
+	}
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, []byte("host"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := decode(t, typ, map[string]any{"file": path})
+	if needs := typ.Needs(s); len(needs) != 1 || needs[0].Type != "file" || needs[0].ID != path {
+		t.Errorf("it needs %v", needs)
+	}
+	for _, tc := range []struct {
+		files map[string][]byte
+		want  string
+	}{{nil, "host"}, {map[string][]byte{path: []byte("config"), "/other": nil}, "config"}, {map[string][]byte{path: {}}, ""}, {nil, "host"}} {
+		c.Files = tc.files
+		if got, err := typ.Desired(c, s); err != nil || got["content"] != tc.want {
+			t.Errorf("with %q it reads %v, %v", tc.files, got, err)
+		}
+	}
+	stored, err := typ.Stored(c, []byte(`{"file":"/x","secrets":{"A":"hunter2","B":"hunter2"}}`))
+	if err != nil || strings.Contains(string(stored), "hunter2") || strings.Count(string(stored), digestPrefix) != 2 {
+		t.Errorf("stored as %s, %v", stored, err)
+	}
+	if _, err := typ.Stored(c, []byte(`{"file":"/x","secrets":{"A":"hmac:00"}}`)); err == nil || !strings.Contains(err.Error(), "secrets.A") {
+		t.Errorf("a value that looks like a digest: %v", err)
+	}
+}
+
+type previewer struct{ thingImpl }
+
+func (previewer) Preview(*resource.Ctx, *thingSpec) (resource.Preview, error) {
+	return resource.Preview{}, nil
+}
 
 func TestRefused(t *testing.T) {
 	for _, tc := range []struct {
@@ -244,7 +313,7 @@ func TestRefused(t *testing.T) {
 		want string
 	}{
 		{"other", thing, "must have a name that starts with other_"},
-		{"fake", resource.Define[thingSpec, thingObserved, struct{}]("fake_last", "", false, claimer{}), "DeleteLast"},
+		{"fake", resource.Define[thingSpec, thingObserved, struct{}]("fake_preview", "", false, previewer{}), "Previewer"},
 		{"fake", resource.Define[thingSpec, thingObserved, struct{}]("fake_path", "", true, thingImpl{}), "a claimed path"},
 	} {
 		if _, err := describe(tc.name, []*resource.Type{tc.typ}); err == nil || !strings.Contains(err.Error(), tc.want) {

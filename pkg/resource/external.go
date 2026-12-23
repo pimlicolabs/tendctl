@@ -16,6 +16,8 @@ type Operations interface {
 	Stored(c *Ctx, raw json.RawMessage) (json.RawMessage, error)
 	ID(spec any) string
 	Setting(spec any) bool
+	// Needs is as in Needer.
+	Needs(spec any) []Need
 	Read(c *Ctx, spec any) (observed map[string]any, exists bool, err error)
 	Desired(c *Ctx, spec any) (map[string]any, error)
 	Create(c *Ctx, spec any) (data json.RawMessage, existed bool, err error)
@@ -28,20 +30,35 @@ type Operations interface {
 	CheckRemovals(c *Ctx, specs []json.RawMessage) ([]RemovalCheck, error)
 }
 
+// Traits are what a type does without a call: it has a trigger action
+// (Triggered), and when its removal runs (DeleteBeforeReplace, DeleteLast).
+type Traits struct {
+	Triggerable         bool `json:"triggerable"`
+	DeleteBeforeReplace bool `json:"delete_before_replace,omitempty"`
+	DeleteLast          bool `json:"delete_last,omitempty"`
+}
+
+// Traits returns those of the type.
+func (t *Type) Traits() Traits { return Traits{t.triggered, t.deleteBeforeReplace, t.deleteLast} }
+
 // External makes a Type of ops. spec and observed are struct types with the
 // tags that Define's have.
-func External(name, doc string, spec, observed reflect.Type, triggerable bool, ops Operations) *Type {
+func External(name, doc string, spec, observed reflect.Type, traits Traits, ops Operations) *Type {
 	return &Type{
 		Name:         name,
 		Doc:          doc,
 		SpecType:     spec,
 		ObservedType: observed,
-		triggered:    triggerable,
+
+		triggered:           traits.Triggerable,
+		deleteBeforeReplace: traits.DeleteBeforeReplace,
+		deleteLast:          traits.DeleteLast,
 
 		decode:  ops.Decode,
 		stored:  ops.Stored,
 		id:      ops.ID,
 		setting: func(_ *Ctx, spec any) bool { return ops.Setting(spec) },
+		needs:   ops.Needs,
 		read:    ops.Read,
 		desired: ops.Desired,
 		create:  ops.Create,
@@ -64,7 +81,7 @@ func External(name, doc string, spec, observed reflect.Type, triggerable bool, o
 
 // CoreOnly names what the type implements that a provider's type cannot: the
 // interfaces through which a type tells the engine about paths and files, or
-// changes the order of an apply. Operations has none of them.
+// what only those need. Operations has none of them.
 func (t *Type) CoreOnly() []string {
 	var out []string
 	for _, h := range []struct {
@@ -81,11 +98,10 @@ func (t *Type) CoreOnly() []string {
 		{"FileEditor", t.editedFile != nil},
 		{"Placed", t.madeAt != nil},
 		{"SecretKeeper", t.secretPaths != nil},
+		{"ContentGiver", t.givesContent != nil},
 		{"Needer", t.needs != nil},
 		{"Concealer", t.conceal != nil},
 		{"IDConcealer", t.concealID != nil},
-		{"DeleteBeforeReplace", t.deleteBeforeReplace},
-		{"DeleteLast", t.deleteLast},
 		{"Refiller", t.refills},
 		{"Redirector", t.redirects},
 	} {

@@ -223,6 +223,9 @@ type planned struct {
 	// clears maps a deleteFirst record to its item.
 	clears  map[*state.Record]*item
 	actions map[string]Action // delete/forget action per record key
+	// decided reports whether the config says what happens to a record that
+	// is removed.
+	decided func(*state.Record) bool
 	deleted map[*state.Record]bool
 	left    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
 }
@@ -251,6 +254,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// path before they are read.
 	items := make([]*item, 0, len(ordered))
 	c.Managed, c.Secret, c.Declared, c.Forgotten = map[string]bool{}, map[string]bool{}, map[string]any{}, map[string]bool{}
+	c.Files = map[string][]byte{}
 	// ids maps "<type> <id>" to the address that manages it: two resources
 	// with one identity would rewrite each other on every apply.
 	ids := map[string]string{}
@@ -273,6 +277,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 		ids[key] = r.Address()
 		c.Declared[key] = spec
+		if content, attr := t.GivesContent(spec); attr != "" {
+			c.Files[it.id] = content
+		}
 		it.setting, it.absent = t.IsSetting(c, spec), t.IsAbsent(spec)
 		if it.paths, err = t.ManagedPaths(c, spec); err != nil {
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
@@ -543,6 +550,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				}
 			}
 			it.settled = settled(it.typ.ObservedAttributes(), it.desired, ignored)
+			if _, attr := it.typ.GivesContent(it.spec); attr != "" && ignored(attr) {
+				delete(c.Files, it.id) // it keeps what it holds on the host
+			}
 			if importing && it.change == nil {
 				ch := base
 				ch.Action = Import
@@ -802,7 +812,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	announce(steps[last])
 
-	pl := &planned{plan: p, items: items, steps: steps, clears: clears, actions: actions, deleted: map[*state.Record]bool{}}
+	pl := &planned{plan: p, items: items, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, deleted: map[*state.Record]bool{}}
 	if err := e.checkRemovals(c, pl); err != nil {
 		return nil, err
 	}
@@ -888,9 +898,12 @@ func (e *Engine) checkRemovals(c *resource.Ctx, pl *planned) error {
 		}
 		for i, check := range checks {
 			rec := byType[name][i]
+			inConfig := slices.ContainsFunc(pl.items, func(it *item) bool { return it.res.Address() == rec.Address })
+			if check.Problem == "" && check.Loses != "" && !pl.decided(rec) {
+				check.Problem = check.Loses + ", which deleting it loses for good. Say what happens to it with\n" + onRemoveBlock(rec, inConfig, decision)
+			}
 			if msg := check.Problem; msg != "" {
 				if check.OrForget {
-					inConfig := slices.ContainsFunc(pl.items, func(it *item) bool { return it.res.Address() == rec.Address })
 					msg += fmt.Sprintf("\nTo leave %s on the host instead, set\n%s", rec.ID, onRemoveBlock(rec, inConfig, `"forget"`))
 				}
 				pl.plan.Problems = append(pl.plan.Problems, Problem{Address: rec.Address, Message: msg})
@@ -994,11 +1007,14 @@ func lostSpec(c *resource.Ctx, it *item) any {
 	return spec
 }
 
+// decision is what on_remove can be, for a config that must say it.
+const decision = `"delete"   # or "forget", which leaves it on the host`
+
 // undecided says how to decide about rec, a resource tend adopted, which
 // the config replaces (inConfig) or no longer has.
 func undecided(rec *state.Record, inConfig bool) string {
 	was := fmt.Sprintf("%s was on the host before tend managed it, so tend does not delete it unasked. ", rec.ID)
-	block := onRemoveBlock(rec, inConfig, `"delete"   # or "forget", which leaves it on the host`)
+	block := onRemoveBlock(rec, inConfig, decision)
 	if inConfig {
 		return was + "The config now manages another one instead: say what happens to the old one with\n" + block
 	}

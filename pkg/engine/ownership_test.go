@@ -500,11 +500,45 @@ func (k kvChecked) CheckRemovals(c *resource.Ctx, specs []*kvSpec) ([]resource.R
 		if s.Value == "last" {
 			checks[i].Problem, checks[i].OrForget = s.Key+" is the last one", true
 		}
+		if s.Value == "data" {
+			checks[i].Loses = s.Key + " holds data"
+		}
 		if dep := s.Key + "/dep"; k.host[dep] != "" && !leaving[dep] {
 			checks[i].Takes = []string{dep}
 		}
 	}
 	return checks, nil
+}
+
+// A removal that loses something for good needs a decision, also of what tend
+// created: from a removed block, or from the resource when it is replaced.
+func TestRemovalThatLosesData(t *testing.T) {
+	f := newFixture(t)
+	var checked []string
+	f.use(false, kvChecked{f.kv(), &checked})
+	a := res(t, "a", "k1", "data")
+	f.apply(a)
+	for _, tc := range []struct {
+		g    *graph.Graph
+		want string
+	}{
+		{graphOf(), "k1 holds data, which deleting it loses for good. Say what happens to it with\n  removed {"},
+		{graphOf(res(t, "a", "k2", "data")), "k1 holds data, which deleting it loses for good. Say what happens to it with\n  lifecycle {"},
+	} {
+		if _, err := f.engine.Apply(context.Background(), tc.g, nil); !errors.Is(err, ErrUndecided) || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	replaced := res(t, "a", "k2", "data")
+	replaced.Lifecycle.OnRemove = graph.OnRemoveForget
+	if f.apply(replaced); f.host["k1"] != "data" {
+		t.Errorf("the forgotten one is gone: %v", f.host)
+	}
+	g := graphOf()
+	g.Removed = []graph.Removed{{From: "kv.a", OnRemove: graph.OnRemoveDelete}}
+	if _, err := f.engine.Apply(context.Background(), g, nil); err != nil || f.host["k2"] != "" {
+		t.Errorf("not deleted: %v, host %v", err, f.host)
+	}
 }
 
 // The removals of a type that checks them are checked together, in the order
