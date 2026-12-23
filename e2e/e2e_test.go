@@ -96,15 +96,14 @@ var (
 // onHosts runs fn on every host the test can run on: a container of each
 // test image, in parallel, and the droplet in TEND_E2E_SSH when it is set.
 // Each runs as a subtest named after the image, or "droplet".
-//
-// With TEND_E2E_LIST=1 it only prints where the test can run, for scripts/e2e.
 func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 	t.Helper()
+	ran := false
 	if os.Getenv("TEND_E2E_LIST") == "1" {
+		// scripts/e2e asks where the test can run, and does not run it.
 		fmt.Printf("onHosts: %s family=%q droplet=%t\n", t.Name(), where.family, where.droplet)
 		t.SkipNow()
 	}
-	ran := false
 	if !where.droplet {
 		for _, image := range testImages() {
 			ran = true
