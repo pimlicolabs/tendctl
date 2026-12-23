@@ -115,7 +115,7 @@ func (s *SystemdServiceSpec) systemctl(c *resource.Ctx, args ...string) (string,
 // show reads unit properties. With SELinux, systemd denies access to a loaded
 // unit whose file was deleted, until it reads the unit files again.
 func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
-	args := []string{"show", s.Name, "-p", "LoadState,UnitFileState,ActiveState,Type,FragmentPath"}
+	args := []string{"show", s.Name, "-p", "LoadState,UnitFileState,ActiveState,Type,FragmentPath,NeedDaemonReload"}
 	out, err := s.systemctl(c, args...)
 	if err != nil && s.User == "" && strings.Contains(err.Error(), "Access denied") {
 		if err := daemonReload(c); err != nil {
@@ -133,6 +133,21 @@ func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
 		}
 	}
 	return props, nil
+}
+
+// showReloaded is show for a unit that is about to be changed. When its file
+// or a drop-in is newer than what systemd read, such as one that a file
+// resource just wrote, systemd reads them again first: a restart alone would
+// run what it read before.
+func showReloaded(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
+	props, err := show(c, s)
+	if err != nil || props["NeedDaemonReload"] != "yes" {
+		return props, err
+	}
+	if _, err := s.systemctl(c, "daemon-reload"); err != nil {
+		return nil, err
+	}
+	return show(c, s)
 }
 
 // OwnedFiles keeps the unit file a purging directory would otherwise
@@ -451,7 +466,7 @@ func writeUnitFile(s *SystemdServiceSpec) error {
 // it neither starts nor stops it. change is what a new unit file changes, or
 // nil when the file did not change: a unit that is up is restarted for it.
 func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange) error {
-	props, err := show(c, s)
+	props, err := showReloaded(c, s)
 	if err != nil {
 		return err
 	}
@@ -504,7 +519,7 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec) error {
 	if !ignored && !*s.Running {
 		return nil
 	}
-	props, err := show(c, s)
+	props, err := showReloaded(c, s)
 	if err != nil || ignored && !unitUp(props) {
 		return err
 	}

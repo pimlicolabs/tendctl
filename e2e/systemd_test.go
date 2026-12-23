@@ -491,6 +491,26 @@ systemd_service "mine" {
 		if got := userctl(); got != "enabled\nactive\n" {
 			t.Fatalf("after apply: %q", got)
 		}
+
+		// A trigger restarts it from its file as it is by then.
+		triggered := func(content string) *graph.Graph {
+			return h.graph(`
+file "conf" {
+  path    = "/etc/tend-user.conf"
+  content = "` + content + `"
+}
+
+systemd_service "mine" {
+  name     = "tend-user"
+  user     = "tend-linger"
+  triggers = [file.conf]
+}`)
+		}
+		h.apply(triggered("1"))
+		h.as("tend-linger", "sed -i s/infinity/10007/ ~/.config/systemd/user/tend-user.service")
+		h.apply(triggered("2"))
+		h.sh("pgrep -u tend-linger -f 'sleep 10007'")
+
 		h.apply(h.graph(""))
 		if got := userctl(); got != "enabled\nactive\n" {
 			t.Fatalf("after removal: %q", got)
@@ -870,6 +890,57 @@ func TestSystemdServiceInstallOverPackage(t *testing.T) {
 			t.Errorf("got %q", got)
 		}
 		h.apply(h.graph(removed("systemd_service.s", "delete")))
+	})
+}
+
+// A unit whose file another resource manages runs from the changed file, or
+// drop-in, once the change restarts or starts it.
+func TestSystemdServiceFileOfAnother(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const unit = "/etc/systemd/system/tend-other.service"
+		h.fixture("true", "systemctl disable --now tend-other 2>/dev/null; rm -rf "+unit+" "+unit+".d; systemctl daemon-reload")
+		cfg := func(sleep, limit string) *graph.Graph {
+			return h.graph(`
+file "unit" {
+  path    = "` + unit + `"
+  content = "[Service]\nExecStart=/usr/bin/sleep ` + sleep + `\n[Install]\nWantedBy=multi-user.target\n"
+}
+
+directory "drop_ins" {
+  path = "` + unit + `.d"
+}
+
+file "limit" {
+  path    = "${directory.drop_ins.path}/limit.conf"
+  content = "[Service]\nLimitNOFILE=` + limit + `\n"
+}
+
+systemd_service "s" {
+  name     = "tend-other"
+  triggers = [file.unit, file.limit]
+}`)
+		}
+		state := func() string {
+			return serviceState(h, "tend-other") + " " + strings.TrimSpace(h.sh("systemctl show -p LimitNOFILE --value tend-other"))
+		}
+		h.apply(cfg("10001", "2001"))
+		if got := state(); got != "enabled active 10001 2001" {
+			t.Fatalf("created: %q", got)
+		}
+		h.apply(cfg("10002", "2001"))
+		if got := state(); got != "enabled active 10002 2001" {
+			t.Errorf("a changed file: %q", got)
+		}
+		h.apply(cfg("10002", "2002"))
+		if got := state(); got != "enabled active 10002 2002" {
+			t.Errorf("a changed drop-in: %q", got)
+		}
+		// Changed and stopped by hand: tend puts the file back and starts it.
+		h.sh("sed -i s/10002/10003/ " + unit + " && systemctl daemon-reload && systemctl stop tend-other")
+		h.apply(cfg("10002", "2002"))
+		if got := state(); got != "enabled active 10002 2002" {
+			t.Errorf("started: %q", got)
+		}
 	})
 }
 
