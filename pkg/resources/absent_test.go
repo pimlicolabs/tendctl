@@ -333,22 +333,31 @@ func TestAbsentBroughtBackInTheSameApply(t *testing.T) {
 	// The first apply, where the plan sees nothing there.
 	h.pkg.installed["service"], h.pkg.installed["service2"] = "1", "1"
 	h.apply("package.nginx:create symlink.default:create directory.old:create file.stray:create package.service:create package.chained:create", with("1")...)
-	h.has("enabled/")
-	if !slices.Contains(h.logs, "directory.old: deleting "+h.dir+"/old") {
+	// No plan has shown what is in the directory: the next one does.
+	h.has("enabled/ old/ old/a/ old/a/b")
+	left := "directory.old: " + h.dir + "/old came during this apply, so it is left there: the next plan lists what is in it, and its apply deletes it"
+	if !slices.Contains(h.logs, left) {
 		t.Fatalf("logs %q", h.logs)
 	}
-	h.converged(with("1")...)
+	deletesOld := func(version, others string) {
+		t.Helper()
+		if p := h.apply("directory.old:update"+others, with(version)...); !slices.Equal(p.Changes[0].Takes, []string{"a/"}) {
+			t.Fatalf("takes %q", p.Changes[0].Takes)
+		}
+		h.has("enabled/")
+		h.converged(with(version)...)
+	}
+	deletesOld("1", "")
 
 	// An upgrade: the plan has nothing to do for them.
 	fired := h.pkg.fired
 	h.apply("package.nginx:update", with("2")...)
-	h.has("enabled/ stray")
+	h.has("enabled/ old/ old/a/ old/a/b stray")
 	if h.pkg.fired != fired+2 {
 		t.Fatalf("%d triggers fired, want 2", h.pkg.fired-fired)
 	}
 	// Nothing orders the file after the package: the next plan sees it.
-	h.apply("file.stray:update", with("2")...)
-	h.converged(with("2")...)
+	deletesOld("2", " file.stray:update")
 
 	// Nothing came back: nothing fires.
 	h.pkg.brings, fired = nil, h.pkg.fired

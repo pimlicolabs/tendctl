@@ -443,6 +443,12 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 // create makes the resource of an item exist, or adopts it, and records it.
 func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item, changed map[string]bool) error {
 	t, addr := it.typ, it.res.Address()
+	if came, err := treeCame(c, it); err != nil {
+		return err
+	} else if came {
+		c.Logf(leftForPlan, it.id)
+		return e.record(c, st, it, it.ownership, nil, nil, serial(st, it))
+	}
 	data, existed, err := t.Create(c, it.spec)
 	if err != nil {
 		return err
@@ -472,6 +478,19 @@ func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item,
 	return nil
 }
 
+// leftForPlan says that a resource.TreeDeleter type left what is at a path.
+const leftForPlan = "%s came during this apply, so it is left there: the next plan lists what is in it, and its apply deletes it"
+
+// treeCame reports whether the tree that an item is to delete came since the
+// plan was made, which found nothing there.
+func treeCame(c *resource.Ctx, it *item) (bool, error) {
+	if !it.absent || !it.typ.DeletesTree() || len(diff(it.live, it.desired, nil)) > 0 {
+		return false, nil
+	}
+	live, _, err := it.typ.Read(c, it.spec)
+	return err == nil && len(diff(live, it.desired, nil)) > 0, err
+}
+
 // recheck gives an item that is to be absent, and was when the plan was made,
 // an update when a resource it depends on brought it back in this run, as a
 // package does the default site that the config wants gone. The plan could not
@@ -486,6 +505,10 @@ func (e *Engine) recheck(c *resource.Ctx, pl *planned, it *item, changed map[str
 	}
 	ignored := func(attr string) bool { _, ok := it.settled[attr]; return ok }
 	if len(diff(live, it.desired, ignored)) == 0 {
+		return false, nil
+	}
+	if it.typ.DeletesTree() {
+		c.Logf(leftForPlan, it.id)
 		return false, nil
 	}
 	it.change = &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Update, Setting: it.setting, Absent: true}

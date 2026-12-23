@@ -21,7 +21,7 @@ import (
 // extractNew extracts the archive into s.Path, which does not exist: into a
 // scratch directory beside it first, renamed into place once complete, so
 // a failure leaves nothing at s.Path. An entry whose path a symlink resource
-// has is left out. It returns where it put it.
+// has, or one keeps absent, is left out. It returns where it put it.
 func extractNew(c *resource.Ctx, s *ArchiveSpec) (placed, error) {
 	c.Logf("extract %s into %s", s.Source, s.Path)
 	e, err := walkTo(s.Path)
@@ -49,7 +49,7 @@ func extractNew(c *resource.Ctx, s *ArchiveSpec) (placed, error) {
 			return err
 		}
 		for _, e := range m.Entries {
-			if isLink(c, filepath.Join(s.Path, e.Path)) {
+			if p := filepath.Join(s.Path, e.Path); isLink(c, p) || c.Absent[p] {
 				if err := root.RemoveAll(e.Path); err != nil {
 					return err
 				}

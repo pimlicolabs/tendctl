@@ -27,7 +27,7 @@ type DirectorySpec struct {
 	// Attributes has no omitempty: null (not managed) and [] (none set)
 	// differ.
 	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags, as chattr sets them: any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The directory has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the directory, then sets them again, and to remove it. No path tend manages may be inside an immutable or append-only directory."`
-	Absent     bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure no directory is at path: one that is there is deleted with everything in it, whoever made it, and again if it comes back. The plan lists what is in it, and fails for / and for a directory that holds tend's own state, and when another resource manages something in the directory. An apply fails while a file system is mounted in it. A file or symbolic link at path is an error. Removing the resource then changes nothing."`
+	Absent     bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure no directory is at path: one that is there is deleted with everything in it, whoever made it, and again if it comes back, but never before a plan has listed what is in it: one that comes during an apply is deleted by the next. The plan fails for / and for a directory that holds tend's own state, and when another resource manages something in the directory. An apply fails while a file system is mounted in it. A file or symbolic link at path is an error. Removing the resource then changes nothing."`
 }
 
 func (s *DirectorySpec) Normalize() error {
@@ -88,6 +88,8 @@ var Directory = resource.Define[DirectorySpec, dirObserved, placed]("directory",
 func (dirImpl) ID(s *DirectorySpec) string { return s.Path }
 
 func (dirImpl) Absent(s *DirectorySpec) bool { return s.Absent }
+
+func (dirImpl) DeletesTree() {}
 
 func (dirImpl) Read(c *resource.Ctx, s *DirectorySpec) (dirObserved, bool, error) {
 	if s.Absent {

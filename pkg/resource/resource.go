@@ -213,11 +213,17 @@ type Setting[S any] interface {
 // is there as the observation, and Desired is that of nothing there. Create
 // and Update delete it, and Delete does nothing. When a resource it depends on
 // brings the thing back during an apply, the engine updates it in that apply,
-// although the plan had nothing to do. The plan fails when the config manages
+// although the plan had nothing to do, unless the type is a TreeDeleter. The plan
+// fails when the config manages
 // something at or under the paths, or sets prevent_destroy.
 type Absenter[S any] interface {
 	Absent(s *S) bool
 }
+
+// TreeDeleter is implemented by Absenter types that delete whatever is under
+// their path. The engine has them delete only what a plan has shown: a tree that
+// comes during an apply, where the plan found nothing, waits for the next plan.
+type TreeDeleter interface{ DeletesTree() }
 
 // Matcher is implemented by types whose resources have no ID on the host
 // until tend gives them one, such as a cron job, which is a line of a
@@ -485,9 +491,10 @@ type Type struct {
 	// setting is set for Setting types, match and claim for Matcher types.
 	setting func(c *Ctx, spec any) bool
 	// absent is set for Absenter types.
-	absent func(spec any) bool
-	match  func(c *Ctx, spec any, imp *Import) (map[string]any, error)
-	claim  func(c *Ctx, spec any, imp *Import) error
+	absent      func(spec any) bool
+	deletesTree bool
+	match       func(c *Ctx, spec any, imp *Import) (map[string]any, error)
+	claim       func(c *Ctx, spec any, imp *Import) error
 	// managedPaths is set for PathKeeper types, ownedFiles for FileOwner
 	// types.
 	managedPaths        func(c *Ctx, spec any) ([]string, error)
@@ -664,6 +671,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	_, t.deleteLast = impl.(DeleteLast)
+	_, t.deletesTree = impl.(TreeDeleter)
 	_, t.refills = impl.(Refiller)
 	_, t.redirects = impl.(Redirector)
 	if rc, ok := impl.(RemovalChecker[S]); ok {
@@ -807,6 +815,10 @@ func (t *Type) Trigger(c *Ctx, spec any) error { return t.trigger(c, spec) }
 // DeletesBeforeReplace reports whether a replace removes the old record
 // before the new resource is created (DeleteBeforeReplace).
 func (t *Type) DeletesBeforeReplace() bool { return t.deleteBeforeReplace }
+
+// DeletesTree reports whether an absent resource of the type deletes whatever
+// is under its path (TreeDeleter).
+func (t *Type) DeletesTree() bool { return t.deletesTree }
 
 // DeletesLast reports whether a record leaving the config is removed after
 // the resources in the config are applied (DeleteLast).

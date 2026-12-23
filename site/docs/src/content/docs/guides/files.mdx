@@ -96,7 +96,8 @@ changes nothing on the host.
   a directory and `symlink` only a link, never what it points to. Anything else at
   the path is an error that names the type to use.
 - **A `directory` goes with everything in it.** The plan lists its entries under
-  "takes along". It fails for `/`, for a directory that holds tend's own state
+  "takes along", and tend deletes no directory before a plan has shown it: one
+  that a package makes during an apply stays until the next. The plan fails for `/`, for a directory that holds tend's own state
   (`/var/lib/tend`), and when another resource manages something in the directory,
   unless that is absent too, or leaves something there with `on_remove = "forget"`.
   While a file system is mounted in it, the apply fails
