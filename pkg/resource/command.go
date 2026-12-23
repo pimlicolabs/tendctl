@@ -209,10 +209,11 @@ var errLeft = errors.New("what it left running was killed")
 // When c ends, the whole group is killed, so nothing p started, such as the
 // helper that umount waits for, goes on without it. When c ends because the
 // run does, the group first gets the interrupt a Ctrl-C sends, and
-// interruptWait, for each of cmd's Units, to end by itself. A command that still succeeds did its work,
-// and is no failure. Of one that fails, nothing is left running: a shell's
-// background jobs ignore the interrupt. Finish, and the way back after an
-// interrupt, get none: only a timeout of the type's own ends them.
+// interruptWait, for each of cmd's Units, to end by itself. A command that
+// still succeeds did its work, and is no failure. Of one that fails, nothing
+// is left running: a shell's background jobs ignore the interrupt. Finish, and
+// the way back after an interrupt, get none: only a timeout of the type's own
+// ends them.
 func (c *Ctx) runGroup(p *exec.Cmd, cmd Command, stdout, stderr *bytes.Buffer) error {
 	r, _ := c.Value(runKey{}).(*run)
 	if err := c.mayStart(r); err != nil {

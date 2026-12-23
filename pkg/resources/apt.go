@@ -376,12 +376,12 @@ func aptVersioned(s *AptPackageSpec, target string) string {
 }
 
 // aptInstallPkgs installs pkgs, packages or .deb files, in one transaction.
-// The package lists are up to date (aptUpdate). dpkg asks what to do with a configuration file
-// someone changed that the new version changes too, and with no terminal to
-// answer it fails, leaving the package unpacked but not configured: tend
-// has it keep the changed file (--force-confold), and take the new
-// version's for a file nobody changed (--force-confdef), as Ansible's and
-// pyinfra's apt do.
+// The package lists are up to date (aptUpdate). dpkg asks what to do with a
+// configuration file someone changed that the new version changes too, and
+// with no terminal to answer it fails, leaving the package unpacked but not
+// configured: tend has it keep the changed file (--force-confold), and take
+// the new version's for a file nobody changed (--force-confdef), as Ansible's
+// and pyinfra's apt do.
 func aptInstallPkgs(c *resource.Ctx, pkgs ...string) error {
 	c.Logf("apt-get install %s", strings.Join(pkgs, " "))
 	_, err := aptGetUnits(c, len(pkgs), append([]string{"install", "-y", "-q", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "--allow-downgrades"}, pkgs...)...)
