@@ -155,13 +155,14 @@ func fpEndSessions(user string) string {
 	return "loginctl terminate-user " + user + " 2>/dev/null; for i in $(seq 50); do pgrep -u " + user + " >/dev/null || exit 0; sleep 0.2; done; pkill -KILL -u " + user + "; sleep 1"
 }
 
-// fpRemotes lists the remotes of an installation, one "name url[ options]"
-// a line, each ending in a newline.
+// fpRemotes lists the tests' remotes of an installation, whose names start
+// with tend-, one "name url[ options]" a line, each ending in a newline. The
+// host may have others: Fedora's flatpak adds its own at the next boot.
 func fpRemotes(h *host, user string) string {
 	h.t.Helper()
 	var b strings.Builder
 	for _, line := range strings.Split(fpRun(h, user, "remote-list --show-disabled --columns=name:f,url:f,options:f"), "\n") {
-		if line = strings.TrimSpace(strings.ReplaceAll(line, "\t", " ")); line != "" {
+		if line = strings.TrimSpace(strings.ReplaceAll(line, "\t", " ")); strings.HasPrefix(line, "tend-") {
 			b.WriteString(line + "\n")
 		}
 	}
