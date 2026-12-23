@@ -35,8 +35,8 @@ const (
 	// loseLimit is how many droplets a job may lose. One can always go away; a
 	// test that loses them all cuts them off itself.
 	loseLimit = 2
-	// errorLimit is how many droplets in a row may fail to come up.
-	errorLimit = 5
+	// errorLimit is how many times in a row droplets may fail to come up.
+	errorLimit = 10
 	// again is how long to wait before asking for a droplet after a refusal.
 	again = 30 * time.Second
 )
@@ -196,15 +196,14 @@ func (r *run) serve(ctx context.Context, name, image string) {
 	r.mu.Lock()
 	r.making--
 	r.refused = err != nil && ctx.Err() == nil
-	if r.refused {
+	// Those asked for at the same time have the same trouble: it counts once.
+	if r.refused && time.Now().After(r.waitTill) {
 		r.waitTill = time.Now().Add(again)
-		if errors.Is(err, errFull) {
-			if time.Since(r.toldFull) >= 5*time.Minute {
-				r.toldFull = time.Now()
-				r.say("%v: going on with fewer droplets, and asking again", err)
-			}
-		} else {
+		if !errors.Is(err, errFull) {
 			r.trouble(err)
+		} else if time.Since(r.toldFull) >= 5*time.Minute {
+			r.toldFull = time.Now()
+			r.say("%v: going on with fewer droplets, and asking again", err)
 		}
 	}
 	r.mu.Unlock()
@@ -218,16 +217,9 @@ func (r *run) serve(ctx context.Context, name, image string) {
 		}
 		r.mu.Unlock()
 	}
-	r.mu.Lock()
-	r.fresh[image]--
-	r.mu.Unlock()
-	if err == nil {
-		used := false
-		for j := r.next(image, used); j != nil; j = r.next(image, used) {
-			if used = true; !r.try(ctx, h, j) {
-				break
-			}
-		}
+	for j := r.next(image, true, err == nil); j != nil; {
+		fit := r.try(ctx, h, j)
+		j = r.next(image, false, fit)
 	}
 	// The end of the run deletes what is left, all at once.
 	if h != nil && ctx.Err() == nil {
@@ -249,19 +241,23 @@ func (r *run) serve(ctx context.Context, name, image string) {
 func (r *run) trouble(err error) {
 	r.say("%v", err)
 	if r.errors++; r.errors >= errorLimit && r.err == nil {
-		r.err = fmt.Errorf("%d droplets in a row did not come up; the last: %w", r.errors, err)
+		r.err = fmt.Errorf("no droplet came up in %d tries; the last: %w", r.errors, err)
 	}
 }
 
-// next takes a job for a droplet of image.
-func (r *run) next(image string, used bool) *job {
+// next takes a job for a droplet of image, if the droplet is fit for one. fresh
+// is set the first time a droplet asks.
+func (r *run) next(image string, fresh, fit bool) *job {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	from := r.queue
-	if !used && len(r.retries[image]) > 0 {
-		from = r.retries
+	if fresh {
+		r.fresh[image]--
+		if len(r.retries[image]) > 0 {
+			from = r.retries
+		}
 	}
-	if len(from[image]) == 0 || r.err != nil {
+	if !fit || len(from[image]) == 0 || r.err != nil {
 		return nil
 	}
 	j := from[image][0]

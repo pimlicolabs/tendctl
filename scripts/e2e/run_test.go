@@ -323,6 +323,21 @@ func TestRunGoesOnWhenTheAccountIsFull(t *testing.T) {
 	})
 }
 
+func TestRunOutlastsAnOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		f := &farm{refuse: func(int) error {
+			if time.Since(start) < 3*time.Minute {
+				return errors.New("503")
+			}
+			return nil
+		}}
+		if _, err, green, out := play(t, t.Context(), f, testsNamed(100), images, 88); err != nil || !green {
+			t.Fatalf("err %v, green %t\n%s", err, green, out)
+		}
+	})
+}
+
 func TestRunStops(t *testing.T) {
 	t.Run("when many tests fail", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
