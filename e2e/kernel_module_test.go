@@ -37,12 +37,17 @@ func kmSkipLoaded(t *testing.T, h *host, mods ...string) {
 	kmUnloadAfter(h, all)
 }
 
-// kmBridgeFilter installs br_netfilter where the image's kernel packages lack
-// it: Fedora 45 and EL9 have it in kernel-modules-core, EL8 in kernel-core;
-// AlmaLinux 10 in kernel-modules-extra. It stays installed.
-func kmBridgeFilter(h *host) {
+// kmModulesExtra installs the running kernel's kernel-modules-extra on a
+// droplet of EL10, which it knows by br_netfilter: EL10 has it there, Fedora 45
+// and EL9 in kernel-modules-core, EL8 in kernel-core. It stays installed.
+//
+// Call it before anything that installs EL10's ipset or iptables-nft, as
+// firewalld does: they recommend kernel-modules-extra where a kernel is
+// installed, and dnf takes the newest, with the kernel it belongs to. That
+// kernel stays, and the next test that reboots comes up in it.
+func kmModulesExtra(h *host) {
 	h.t.Helper()
-	if h.family == "rhel" && h.root("modprobe -n br_netfilter").Run() != nil {
+	if h.shared && h.family == "rhel" && h.root("modprobe -n br_netfilter").Run() != nil {
 		h.install("kernel-modules-$(uname -r)", "kernel-modules-extra-$(uname -r)")
 	}
 }
@@ -439,7 +444,7 @@ kernel_module "llc" {
 // its bridges: the kernel does not count interfaces as users.
 func TestKernelModuleAbsentKeepsBridges(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		kmBridgeFilter(h)
+		kmModulesExtra(h)
 		kmSkipLoaded(t, h, "br_netfilter")
 		h.sh("modprobe br_netfilter")
 		h.fixture("ip link add tendbr0 type bridge", "! ip link show tendbr0 >/dev/null 2>&1 || ip link del tendbr0")
@@ -776,7 +781,8 @@ fi`).Output()
 // copy of /etc/modprobe.d is older than tend's file, and tend rebuilds it.
 func TestKernelModuleInitramfs(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		if h.root("command -v dracut").Run() == nil {
+		dracut := h.root("command -v dracut").Run() == nil
+		if dracut {
 			// The droplets' dracut builds generic images, which hold no
 			// copy of /etc/modprobe.d: build a hostonly one that loads
 			// raid0 early, as for a root on an md RAID 0, and boot it.
@@ -788,9 +794,12 @@ func TestKernelModuleInitramfs(t *testing.T) {
 		}
 		listing, ok := kmInitramfs(h)
 		if !ok || !kmLive(h, "raid0") || !strings.Contains(listing, "/raid0.ko") {
+			if dracut {
+				t.Fatalf("kernel %s did not load raid0 from the initramfs built for it", strings.TrimSpace(h.sh("uname -r")))
+			}
 			t.Skip("raid0 is not loaded from an initramfs that copies /etc/modprobe.d here")
 		}
-		if h.root("command -v dracut").Run() != nil {
+		if !dracut {
 			h.fixture("true", "modprobe raid0")
 		}
 		tendFile := "etc/modprobe.d/tend-raid0.conf"

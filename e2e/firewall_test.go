@@ -45,6 +45,7 @@ func fwInstall(h *host) {
 		h.fixture(aptWait+"w apt-get update -q >/dev/null && w apt-get install -y -q ufw >/dev/null",
 			aptWait+"w apt-get purge -y -q ufw >/dev/null; rm -rf /etc/ufw")
 	default:
+		kmModulesExtra(h)
 		h.fixture("dnf install -y -q firewalld >/dev/null",
 			"systemctl disable --now firewalld >/dev/null 2>&1; dnf remove -y -q firewalld >/dev/null; rm -rf /etc/firewalld")
 	}
@@ -202,6 +203,7 @@ func fwAbsent(h *host) {
 func TestFirewallInstallsToolFirst(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		fwAbsent(h)
+		kmModulesExtra(h)
 		// dnf_package's removal takes along the dependencies nothing needs,
 		// ipset among them, whose %preun refuses while the kernel has xt_set
 		// loaded and rmmod fails: always in a container on a host that

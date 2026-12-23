@@ -779,7 +779,7 @@ sysctl "b" {
 // systemd-modules-load has loaded it.
 func TestSysctlSurvivesReboot(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		kmBridgeFilter(h)
+		kmModulesExtra(h)
 		if h.root("test -d /sys/module/br_netfilter").Run() == nil {
 			t.Skip("br_netfilter is loaded already")
 		}
