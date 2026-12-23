@@ -29,14 +29,27 @@ Declares an input. Its value comes from `--var name=value`, then from the
 environment (`TEND_VAR_<name>`), then from `default`.
 
 - Without a `default`, a value is required.
-- Values from flags and the environment are strings. An attribute of another
-  type converts them, so `"true"` works for a bool.
 - `default` must be a literal: it cannot use other values or functions.
+- `type` says what the variable takes. A value of another type is converted, so
+  `"8080"` works for a `number`, and one that can't be is an error. Without a
+  `type`, the variable takes any value.
+- Values from flags and the environment are text. Without a `type` they stay
+  strings, and an attribute of another type converts them, so `"true"` works for
+  a bool. With one, a list, set, map, object or tuple is written as JSON:
+  `--var 'aliases=["www.example.com"]'`.
+
+| Type | Takes |
+| --- | --- |
+| `string`, `number`, `bool` | One value. |
+| `list(string)`, `set(string)`, `map(string)` | Any number of values of one type, which can be any type in this table. |
+| `object({ name = string, port = number })` | A value of its own type for each name. |
+| `tuple([string, number])` | A value of its own type for each position. |
+| `any` | Any value, and in `list(any)` and the like, any one type. |
 
 ### `locals`
 
 Names values to share. Locals can use variables, host facts and other locals,
-but not resources.
+but not resources or the outputs of modules.
 
 ### `provider`
 
@@ -49,7 +62,75 @@ provider "docker" {}
 - The block is empty. [`--provider`](/docs/reference/cli/) says where the
   provider is, and a config that declares one is an error without it.
 - [Layers](/docs/guides/writing-configs/#layer-directories) can each declare the
-  same provider.
+  same provider. A [module](#module) that uses its types must declare it itself.
+
+### `module`
+
+Calls a [module](/docs/guides/modules/): another config directory, whose
+resources become part of this config.
+
+```hcl
+module "site" {
+  source = "./modules/site"
+  for_each = {
+    blog = "localhost:3000"
+    shop = "localhost:3100"
+  }
+
+  domain    = "${each.key}.example.com"
+  upstream  = each.value
+  sites_dir = "/etc/caddy/sites"
+}
+```
+
+- `source` is the module's directory: a literal path that starts with `./` or
+  `../`, relative to the directory of this file.
+- `when`, `for_each`, `depends_on` and `triggers` are the call's
+  [meta-arguments](/docs/reference/meta-arguments/), and hold for everything in
+  the module.
+- Every other attribute sets the module's variable of that name. One that the
+  module does not declare is an error, and so is leaving out one without a
+  `default`.
+
+The files of a module are like those of any config, with these differences:
+
+- A variable can't have a name that means something else in a call: `source`,
+  `provider` or a meta-argument.
+- `import` and `removed` blocks are errors. They go in the config that is run.
+- `env` is an error, and functions that take a path read only the module's own
+  directory. The call passes other values in.
+
+### `output`
+
+Gives the caller of a module something to use, as `module.<name>.<output>`.
+
+```hcl
+directory "sites" {
+  path = "/etc/caddy/sites"
+}
+
+systemd_service "caddy" {
+  name = "caddy"
+}
+
+output "sites_dir" {
+  description = "Put one file here for each site."
+  value       = directory.sites.path
+}
+
+output "service" {
+  value = systemd_service.caddy
+}
+```
+
+- `value` is required. When it is nothing but a resource, as in `service`, or an
+  inner module's output that is one, the output stands for that resource: the
+  caller can list it in `depends_on`, `triggered_by` and `triggers`, and read its
+  attributes.
+- `depends_on` lists resources that whatever reads the output comes after, next
+  to those that the value refers to.
+
+In the config that is run, outputs are checked, and nothing reads them.
 
 ### `import`
 
@@ -70,7 +151,9 @@ import {
 }
 ```
 
-- `to` is the resource, or one instance of it, such as `file.site["blog"]`.
+- `to` is the [address](#addresses) of the resource, or of one instance of it,
+  such as `file.site["blog"]`. It can be in a module, as
+  `module.caddy.file.caddyfile` is, but not a whole module.
 - `id` says which existing thing it is, for the types that can't tell by
   themselves: [`cron_job`](/docs/reference/resources/cron_job/). For the others
   it is an error.
@@ -88,19 +171,46 @@ removed {
 }
 ```
 
-- `from` is the resource. One with `for_each` stands for all its instances.
+- `from` is the [address](#addresses) of the resource. One with `for_each` stands
+  for all its instances. It can also be a module, or one copy of it, such as
+  `module.site["shop"]`, for everything in it.
 - `on_remove` is `"delete"` or `"forget"`, as in
   [`lifecycle`](/docs/reference/meta-arguments/#on_remove), and takes precedence
-  over it.
+  over it, with one exception. A `"delete"` for a whole module leaves what the
+  module's author marked to stay: a resource whose own `lifecycle` says
+  `"forget"` is forgotten.
 
-It is an error while the resource is still in the config, and does nothing on a
-host that has no record of it.
+When several blocks cover a resource, the one that names it decides, and after
+that the one for the innermost module.
+
+It is an error while the resource or the module is still in the config, and does
+nothing on a host that has no record of it. A module whose `when` is false counts
+as gone.
 
 ### Resources
 
 Any other block is a resource: its [type](/docs/reference/resources/), then a
 name of your choice. Together they are its address, such as `directory.site`,
-which must be unique in the config. Names use letters, digits, `_` and `-`.
+which must be unique in the config or module. Names use letters, digits, `_` and
+`-`.
+
+## Addresses
+
+Plans, `import`, `removed` and [`tend import`](/docs/reference/cli/) name a
+resource by its address:
+
+| Address | Resource |
+| --- | --- |
+| `file.motd` | One of the config that is run. |
+| `file.site["blog"]` | One instance of a resource with `for_each`. |
+| `module.caddy.file.caddyfile` | One in a module. |
+| `module.site["blog"].file.vhost` | One in a copy of a module with `for_each`. |
+| `module.app.module.caddy.file.caddyfile` | One in a module that another module calls. |
+
+In `import`, `removed` and `tend import`, an address without a key stands for
+every instance or copy, so `module.site.file.vhost` is that file in every copy.
+In a shell, quote an address that has a key:
+`tend import 'module.site["blog"].file.vhost'`.
 
 ## References
 
@@ -111,10 +221,15 @@ which must be unique in the config. Names use letters, digits, `_` and `-`.
 | `host.<fact>` | A [fact](/docs/reference/facts/) about the host. |
 | `<type>.<name>.<attribute>` | An attribute of another resource, defaults included. |
 | `<type>.<name>["<key>"].<attribute>` | An attribute of one instance of a resource with `for_each`. |
-| `each.key`, `each.value` | The current element, in a resource with `for_each`. |
+| `module.<name>.<output>` | An [output](#output) of a module. |
+| `module.<name>.<output>.<attribute>` | An attribute of the resource that the output stands for. |
+| `module.<name>["<key>"].<output>` | An output of one copy of a module with `for_each`. |
+| `each.key`, `each.value` | The current element, in a resource or module with `for_each`. |
 
-A resource is applied after every resource it refers to. References in a cycle
-are an error.
+A resource is applied after every resource it refers to, also through variables,
+locals and outputs. Reading an output waits for the resources that its value
+comes from, not for the whole module, and what a call passes in orders only what
+uses that variable. References in a cycle are an error.
 
 ## Numbers
 
@@ -126,5 +241,6 @@ number written differently from how it reads, such as `3.10` (which is 3.1),
 ## Paths
 
 Functions that read files, such as `file` and `fileset`, take paths relative to
-the config file that calls them.
+the config file that calls them. In a module, what they read must be in the
+module's own directory.
 Paths on the host, such as a file's `path`, must be absolute.

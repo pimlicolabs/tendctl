@@ -61,6 +61,9 @@ tend plan -c config/ --provider postgres=./tend-postgres --host you@server
 `tend validate` and `tend test` need the flag too. There is nothing to install on
 the host: tend copies the provider there, as it does itself.
 
+A [module](/docs/guides/modules/) that uses the provider's types has the
+`provider` block itself. The flag is the same.
+
 One apply can install the server and create the role. While PostgreSQL or Docker
 is not running, the plan shows everything in it as new.
 

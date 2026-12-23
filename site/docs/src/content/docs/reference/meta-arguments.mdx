@@ -4,7 +4,9 @@ description: The arguments every resource takes besides its own attributes.
 ---
 
 Every resource takes these besides its own attributes, except that only some
-types take [`triggered_by`](#triggered_by).
+types take [`triggered_by`](#triggered_by). The call of a
+[module](/docs/reference/config-language/#module) takes `when`, `for_each`,
+`depends_on` and `triggers`, for everything in the module.
 
 ```hcl
 file "site" {
@@ -31,7 +33,8 @@ is removed from the host, as if it had left the config.
 
 Other resources can still list a skipped resource in `depends_on`,
 `triggered_by` and `triggers`, where it adds nothing. Using its attributes is an
-error, unless they are skipped too.
+error, unless they are skipped too. The same holds for a skipped module and its
+outputs.
 
 ## `for_each`
 
@@ -39,13 +42,24 @@ Make one instance per element of a map, or of a set or list of strings. In the
 block, `each.key` and `each.value` are the element's key and value; for a set or
 list, both are the string.
 
-An instance's address has its key, as in `file.site["blog"]`.
+An instance's address has its key, as in `file.site["blog"]`. A module gets one
+copy per element, such as `module.site["blog"]`.
 
 ## `depends_on`
 
 A list of resources to apply first, such as
 `[apt_package.caddy, file.site["blog"]]`. A resource with `for_each` stands for
 all its instances.
+
+An entry can also be a module or something in it:
+
+| Entry | Stands for |
+| --- | --- |
+| `module.caddy.service` | The resource that this [output](/docs/reference/config-language/#output) is. An output that is a value is an error. |
+| `module.caddy` | Everything in the module. |
+| `module.site["blog"]` | Everything in one copy of a module with `for_each`. |
+| `module.site` | Everything in every copy. |
+| `module.site.vhost` | The resource that this output is, in every copy. |
 
 Use it only when no attribute refers to them: a reference already orders the two
 resources.
@@ -77,12 +91,16 @@ once, after all of them:
 - [`docker_image`](/docs/reference/resources/docker_image/) pulls or builds the
   image again.
 
-Other types have no trigger action, and `triggered_by` is an error on them.
+Other types have no trigger action, and `triggered_by` is an error on them. So it
+is on a module: in what should trigger it, set [`triggers`](#triggers) to an
+output of the module.
 
 ## `triggers`
 
 The same from the other side: a list of resources that a change to this one
-triggers. Every type takes it, but what it lists must have a trigger action.
+triggers. Every type takes it, but what it lists must have a trigger action. A
+module has none, so name an output of it that is a resource, such as
+`module.caddy.service`.
 
 ```hcl
 file "site" {
@@ -100,14 +118,19 @@ This does what `triggered_by = [file.site]` on `systemd_service.caddy` does, and
 the plan shows it there. Prefer `triggered_by`, which keeps all that restarts a
 service in one place, unless the service's block cannot name this resource, such
 as when only some [layers](/docs/guides/writing-configs/#layer-directories) have
-it.
+it, or when the service is [in a
+module](/docs/guides/modules/#trigger-across-the-edge).
+
+On the call of a module, a change to anything in the module triggers what it
+lists.
 
 The resources it lists are applied after this one, so this one cannot refer to
 them or list them in `depends_on`.
 
 ## `lifecycle`
 
-A block of policies. Its values must be literals.
+A block of policies. Its values must be literals. The call of a module takes
+none: set it in the module's resources.
 
 ### `prevent_destroy`
 
