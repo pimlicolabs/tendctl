@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -221,13 +222,19 @@ func (gitConfigImpl) Delete(c *resource.Ctx, s *GitConfigSpec, _ struct{}) error
 	return err
 }
 
-// GitRepoSpec is a git checkout that tracks a branch.
+// GitRepoSpec is a git checkout that tracks a branch, or is pinned to a tag or
+// a commit.
 type GitRepoSpec struct {
 	URL    string `hcl:"url" json:"url" doc:"Repository URL."`
-	Path   string `hcl:"path" json:"path" doc:"Absolute path of the checkout. Its parent directory must exist."`
-	Branch string `hcl:"branch,optional" json:"branch" doc:"Branch to track: every apply moves the checkout to the branch's latest commit. Default \"main\"."`
+	Path   string `hcl:"path" json:"path" doc:"Absolute path of the checkout. Its parent directory must exist. An empty directory there, such as one a directory resource gives to user where they could not make it, is cloned into: it must belong to user."`
+	Branch string `hcl:"branch,optional" json:"branch" doc:"Branch to track: every apply moves the checkout to the branch's latest commit. Default \"main\", unless tag or commit is set."`
+	Tag    string `hcl:"tag,optional" json:"tag,omitempty" doc:"Check out this tag's commit, detached, instead of a branch. When the tag is moved in the repository, the next apply follows it. Set only one of branch, tag and commit."`
+	Commit string `hcl:"commit,optional" json:"commit,omitempty" doc:"Check out this commit, detached, instead of a branch: its full ID, 40 (or, in a SHA-256 repository, 64) lowercase hexadecimal digits. Plans do not contact the repository for it. Set only one of branch, tag and commit."`
 	User   string `hcl:"user,optional" json:"user" doc:"Clone and update as this user, who owns the checkout and whose git credentials are used. Root needs a directory that no other user can change. Default \"root\"."`
 }
+
+// gitCommitID is the full ID of a commit.
+var gitCommitID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 func (s *GitRepoSpec) Normalize() error {
 	if err := checkPath(s.Path); err != nil {
@@ -236,8 +243,23 @@ func (s *GitRepoSpec) Normalize() error {
 	if s.URL == "" {
 		return errors.New("url must not be empty")
 	}
-	if s.Branch == "" {
+	set := 0
+	for _, v := range []string{s.Branch, s.Tag, s.Commit} {
+		if v != "" {
+			set++
+		}
+	}
+	switch {
+	case set > 1:
+		return errors.New("set only one of branch, tag and commit")
+	case set == 0:
 		s.Branch = "main"
+	case s.Tag != "":
+		if err := checkRefName("tag", s.Tag, `a tag name, such as "v1.2.0"`); err != nil {
+			return err
+		}
+	case s.Commit != "" && !gitCommitID.MatchString(s.Commit):
+		return fmt.Errorf("commit %q must be a commit's full ID, 40 or 64 lowercase hexadecimal digits: git rev-parse prints it", s.Commit)
 	}
 	if s.User == "" {
 		s.User = "root"
@@ -245,43 +267,86 @@ func (s *GitRepoSpec) Normalize() error {
 	return checkAccountName("user", s.User)
 }
 
+// pinned reports whether the checkout stays at a tag or a commit, detached,
+// instead of on a branch.
+func (s *GitRepoSpec) pinned() bool { return s.Tag != "" || s.Commit != "" }
+
 type gitRepoObserved struct {
-	URL    string `json:"url"`
+	URL string `json:"url"`
+	// Commit is the commit checked out. A HEAD that is on a branch where the
+	// spec pins the checkout, or detached where it tracks a branch, is part
+	// of it: "<commit> (detached)". So a move between the two is an update
+	// also when the commit stays, and ignore_changes = ["commit"] covers it.
 	Commit string `json:"commit"`
+}
+
+// gitRepoData is what removing a checkout needs.
+type gitRepoData struct {
+	placed
+	// InDir says that the checkout was cloned into an empty directory that
+	// was there: removal empties it, and leaves it to who made it.
+	InDir bool `json:"in_dir,omitempty"`
 }
 
 type gitRepoImpl struct{}
 
 // GitRepo manages a git checkout.
-var GitRepo = resource.Define[GitRepoSpec, gitRepoObserved, placed]("git_repo",
-	"A git checkout that tracks a branch: plan compares it with the branch's latest commit, and apply fetches and checks it out, refusing to overwrite local changes. For a repository to push to, use git_bare_repo. Removing it deletes the checkout, local changes included, but keeps what other resources manage in it.",
+var GitRepo = resource.Define[GitRepoSpec, gitRepoObserved, gitRepoData]("git_repo",
+	"A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes. For a repository to push to, use git_bare_repo. Removing it deletes the checkout, local changes included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.",
 	true, gitRepoImpl{})
 
 func (gitRepoImpl) ID(s *GitRepoSpec) string { return s.Path }
 
+// hasCheckout reports whether a checkout is at path. Nothing there and an
+// empty directory, which is cloned into, are none; anything else is an error.
+func hasCheckout(path string) (bool, error) {
+	fi, err := lstat(path)
+	if err != nil || fi == nil {
+		return false, err
+	}
+	if _, err := os.Stat(path + "/.git"); err == nil {
+		return true, nil
+	}
+	if fi.IsDir() {
+		d, err := os.Open(path)
+		if err != nil {
+			return false, err
+		}
+		defer d.Close()
+		if empty, err := isEmpty(d); err != nil || empty {
+			return false, err
+		}
+	}
+	return false, fmt.Errorf("%s exists but is not a git checkout, nor an empty directory to clone into", path)
+}
+
 // Read works before the same apply has installed git or created the user:
 // the checkout at the path is there, to be adopted, though git cannot tell
-// its URL and commit yet.
+// its URL and commit yet. Whom an empty directory belongs to is for Create to
+// check: the same apply may give it to the user.
 func (gitRepoImpl) Read(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, bool, error) {
-	fi, err := lstat(s.Path)
-	if err != nil || fi == nil {
+	if there, err := hasCheckout(s.Path); err != nil || !there {
 		return gitRepoObserved{}, false, err
 	}
-	if _, err := os.Stat(s.Path + "/.git"); err != nil {
-		return gitRepoObserved{}, false, fmt.Errorf("%s exists but is not a git checkout", s.Path)
-	}
-	commit, err := gitAs(c, s.User, "-C", s.Path, "rev-parse", "HEAD")
+	// The commit, then the branch's full name, or HEAD when it is detached.
+	out, err := gitAs(c, s.User, "-C", s.Path, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD")
 	if what := cannotAsk(err, s.User); what != "" {
 		return gitRepoObserved{URL: what, Commit: what}, true, nil
 	}
 	if err != nil {
 		return gitRepoObserved{}, false, err
 	}
+	commit, head, _ := strings.Cut(strings.TrimSpace(out), "\n")
+	if detached := head == "HEAD"; detached && !s.pinned() {
+		commit += " (detached)"
+	} else if !detached && s.pinned() {
+		commit += " (on branch " + strings.TrimPrefix(head, "refs/heads/") + ")"
+	}
 	url, err := gitAs(c, s.User, "-C", s.Path, "config", "--get", "remote.origin.url")
 	if err != nil {
 		return gitRepoObserved{}, false, err
 	}
-	return gitRepoObserved{URL: strings.TrimSpace(url), Commit: strings.TrimSpace(commit)}, true, nil
+	return gitRepoObserved{URL: strings.TrimSpace(url), Commit: commit}, true, nil
 }
 
 // cannotAsk is what is observed of a checkout when err says that git, or the
@@ -296,52 +361,120 @@ func cannotAsk(err error, user string) string {
 	return ""
 }
 
-// Desired asks the remote for the branch's latest commit. A checkout that
-// does not exist yet is cloned without asking first: the credentials it
-// needs may be set up earlier in the same apply, as may git and the user.
+// Desired asks the remote for the commit of the branch or tag; a pinned commit
+// needs no asking. A checkout that does not exist yet is cloned without asking
+// first: the credentials it needs may be set up earlier in the same apply, as
+// may git and the user.
 func (gitRepoImpl) Desired(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, error) {
-	o := gitRepoObserved{URL: s.URL, Commit: "latest commit of " + s.Branch}
-	if _, err := os.Stat(s.Path); err != nil {
-		return o, nil
+	// Such a directory would delete the checkout on every apply.
+	key := Directory.Name + " " + s.Path
+	if d, ok := c.Declared[key].(*DirectorySpec); ok && d.PurgeUnmanaged && !c.Forgotten[key] {
+		return gitRepoObserved{}, fmt.Errorf("the directory resource at %s has purge_unmanaged, which would delete the checkout: remove purge_unmanaged", s.Path)
 	}
-	// The branch's latest commit is the desired state: without it there is
-	// nothing to plan against, so the plan fails rather than plan a change.
-	ref := "refs/heads/" + s.Branch
-	out, err := gitAs(c, s.User, "ls-remote", s.URL, ref)
+	if s.Commit != "" {
+		return gitRepoObserved{URL: s.URL, Commit: s.Commit}, nil
+	}
+	ref, kind, name, what := "refs/heads/"+s.Branch, "branch", s.Branch, "latest commit of "+s.Branch
+	if s.Tag != "" {
+		ref, kind, name, what = "refs/tags/"+s.Tag, "tag", s.Tag, "commit of tag "+s.Tag
+	}
+	o := gitRepoObserved{URL: s.URL, Commit: what}
+	if there, err := hasCheckout(s.Path); err != nil || !there {
+		return o, nil // an error is Read's, or of what makes way for the clone
+	}
+	// The remote's commit is the desired state: without it there is nothing
+	// to plan against, so the plan fails rather than plan a change.
+	peeled := ref + "^{}" // the commit an annotated tag leads to
+	out, err := gitAs(c, s.User, "ls-remote", s.URL, ref, peeled)
 	if cannotAsk(err, s.User) != "" {
 		return o, nil
 	}
 	if err == nil {
 		// git also lists the refs whose names end in "/" and this one.
+		commits := map[string]string{}
 		for line := range strings.Lines(out) {
-			if commit, name, _ := strings.Cut(strings.TrimSpace(line), "\t"); name == ref {
-				o.Commit = commit
-				return o, nil
-			}
+			commit, name, _ := strings.Cut(strings.TrimSpace(line), "\t")
+			commits[name] = commit
 		}
-		err = errors.New("no branch " + s.Branch)
+		if commit := cmp.Or(commits[peeled], commits[ref]); commit != "" {
+			o.Commit = commit
+			return o, nil
+		}
+		err = fmt.Errorf("no %s %s", kind, name)
 	}
-	return o, fmt.Errorf("find the latest commit of %s on %s: %w", s.Branch, redactGitURLs(s.URL), err)
+	return o, fmt.Errorf("find the %s on %s: %w", what, redactGitURLs(s.URL), err)
 }
 
-func (gitRepoImpl) Create(c *resource.Ctx, s *GitRepoSpec, existing *gitRepoObserved) (placed, error) {
+func (gitRepoImpl) Create(c *resource.Ctx, s *GitRepoSpec, existing *gitRepoObserved) (gitRepoData, error) {
 	if err := needGit(); err != nil {
-		return placed{}, err
+		return gitRepoData{}, err
 	}
-	return madeAt(s.Path, func() error {
+	var d gitRepoData
+	var err error
+	d.placed, err = madeAt(s.Path, func() (err error) {
 		if existing != nil {
 			return updateRepo(c, s, *existing, *existing)
 		}
-		if err := checkParent(s.Path); err != nil {
-			return err
-		}
-		if err := s.refuseRootWork(c); err != nil {
-			return err
-		}
-		c.Logf("git clone %s", s.URL)
-		_, err := gitAs(c, s.User, "clone", "--branch", s.Branch, s.URL, s.Path)
+		d.InDir, err = cloneRepo(c, s)
 		return err
 	})
+	if err != nil {
+		return gitRepoData{}, err
+	}
+	return d, nil
+}
+
+// cloneRepo clones the repository where Read found nothing, or an empty
+// directory: inDir says which. When it fails, that is what it leaves.
+func cloneRepo(c *resource.Ctx, s *GitRepoSpec) (inDir bool, err error) {
+	if err := checkParent(s.Path); err != nil {
+		return false, err
+	}
+	if err := s.refuseRootWork(c); err != nil {
+		return false, err
+	}
+	fi, err := lstat(s.Path)
+	if err != nil {
+		return false, err
+	}
+	if inDir = fi != nil; inDir {
+		// git works only in a directory of the user it runs as.
+		a, err := needAccount(c, s.User)
+		if err != nil {
+			return false, err
+		}
+		if uid := statOf(fi).Uid; int(uid) != a.UID {
+			return false, fmt.Errorf("%s is empty, but belongs to %s, and %s clones into it: give it to %s, with a directory resource in depends_on", s.Path, userName(uid), s.User, s.User)
+		}
+	}
+	c.Logf("git clone %s", s.URL)
+	if !s.pinned() {
+		// git removes what a failed clone made.
+		_, err := gitAs(c, s.User, "clone", "--branch", s.Branch, s.URL, s.Path)
+		return inDir, err
+	}
+	if _, err := gitAs(c, s.User, "clone", "--no-checkout", s.URL, s.Path); err != nil {
+		return inDir, err
+	}
+	if err := checkOut(c, s, "origin"); err != nil {
+		// The next plan must not adopt half a checkout.
+		return inDir, errors.Join(err, removeClone(s.Path, inDir))
+	}
+	return inDir, nil
+}
+
+// removeClone removes what a clone just made at path, or in the directory
+// there.
+func removeClone(path string, inDir bool) error {
+	if !inDir {
+		return removeTree(path)
+	}
+	e, err := walkTo(path)
+	if err != nil {
+		return err
+	}
+	defer e.Close()
+	return e.clear(func(e *entry, _ string) error { return e.removeAll() })
 }
 
 // refuseRootWork is refuseRootWork for git, which runs as the spec's user.
@@ -353,7 +486,7 @@ func (s *GitRepoSpec) refuseRootWork(c *resource.Ctx) error {
 	return refuseRootWork(s.Path, a.UID)
 }
 
-func (gitRepoImpl) Update(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved, _ placed) error {
+func (gitRepoImpl) Update(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved, _ gitRepoData) error {
 	if err := needGit(); err != nil {
 		return err
 	}
@@ -364,10 +497,9 @@ func (gitRepoImpl) Update(c *resource.Ctx, s *GitRepoSpec, cur gitRepoObserved, 
 	return updateRepo(c, s, cur, live)
 }
 
-// updateRepo points origin at the URL and checks out the branch's latest
-// commit, each where cur differs from the config: live, what is there, is
-// something else than cur only where the lifecycle ignores it. git refuses
-// to overwrite local changes, so the apply fails instead of losing work.
+// updateRepo points origin at the URL and checks out what the spec names,
+// each where cur differs from the config: live, what is there, is something
+// else than cur only where the lifecycle ignores it.
 func updateRepo(c *resource.Ctx, s *GitRepoSpec, cur, live gitRepoObserved) error {
 	if err := s.refuseRootWork(c); err != nil {
 		return err
@@ -383,16 +515,87 @@ func updateRepo(c *resource.Ctx, s *GitRepoSpec, cur, live gitRepoObserved) erro
 	if ignored(c, "commit") {
 		return nil
 	}
-	remote := "refs/remotes/origin/" + s.Branch
-	if _, err := gitAs(c, s.User, "-C", s.Path, "fetch", from, "+refs/heads/"+s.Branch+":"+remote); err != nil {
+	return checkOut(c, s, from)
+}
+
+// checkOut fetches what the spec names from the remote, a name or a URL, and
+// checks it out: the branch, or, detached, the commit of the tag or the commit.
+// git refuses to overwrite local changes, so the apply fails instead of losing
+// work.
+func checkOut(c *resource.Ctx, s *GitRepoSpec, from string) error {
+	git := func(args ...string) error {
+		_, err := gitAs(c, s.User, append([]string{"-C", s.Path}, args...)...)
 		return err
 	}
-	_, err := gitAs(c, s.User, "-C", s.Path, "checkout", "-B", s.Branch, remote)
+	switch {
+	case s.Commit != "":
+		if err := fetchCommit(c, s, from); err != nil {
+			return err
+		}
+		return git("checkout", "--detach", s.Commit)
+	case s.Tag != "":
+		// Forced: the tag may have been moved.
+		tag := "refs/tags/" + s.Tag
+		if err := git("fetch", from, "+"+tag+":"+tag); err != nil {
+			return err
+		}
+		return git("checkout", "--detach", tag)
+	}
+	remote := "refs/remotes/origin/" + s.Branch
+	if err := git("fetch", from, "+refs/heads/"+s.Branch+":"+remote); err != nil {
+		return err
+	}
+	return git("checkout", "-B", s.Branch, remote)
+}
+
+// fetchCommit makes sure that the checkout's repository has the pinned commit.
+// Asked for by its ID, a server gives also one that no branch or tag holds, but
+// not every server does that: then everything its branches and tags hold is
+// fetched.
+func fetchCommit(c *resource.Ctx, s *GitRepoSpec, from string) error {
+	has := func() (bool, error) {
+		out, err := gitAs(c, s.User, "-C", s.Path, "rev-parse", "--quiet", "--verify", s.Commit+"^{commit}")
+		if gitExit(err) == 1 {
+			return false, nil
+		}
+		if commit := strings.TrimSpace(out); err == nil && commit != s.Commit {
+			return false, fmt.Errorf("%s is the ID of a tag, not of a commit: set commit to %s, which it leads to", s.Commit, commit)
+		}
+		return err == nil, err
+	}
+	if ok, err := has(); err != nil || ok {
+		return err
+	}
+	_, byID := gitAs(c, s.User, "-C", s.Path, "fetch", from, s.Commit)
+	if resource.Interrupted(byID) {
+		return byID
+	}
+	if byID != nil {
+		if _, err := gitAs(c, s.User, "-C", s.Path, "fetch", "--prune", "--tags", "--force", from, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+			return err
+		}
+	}
+	ok, err := has()
+	switch {
+	case err != nil || ok:
+	case byID == nil:
+		err = fmt.Errorf("%s is the ID of something else than a commit on %s", s.Commit, redactGitURLs(s.URL))
+	default:
+		err = fmt.Errorf("commit %s is on no branch or tag of %s, and asking for it by its ID failed: %w", s.Commit, redactGitURLs(s.URL), byID)
+	}
 	return err
 }
 
-func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, d placed) error {
-	return removeRepo(c, s.Path, d)
+func (gitRepoImpl) Delete(c *resource.Ctx, s *GitRepoSpec, d gitRepoData) error {
+	if !d.InDir {
+		return removeRepo(c, s.Path, d.placed)
+	}
+	e, err := d.reach(c, s.Path, "directory", fs.FileMode.IsDir)
+	if err != nil || e == nil {
+		return err
+	}
+	defer e.Close()
+	return clearKeeping(c, e, d.name(s.Path))
 }
 
 // removeRepo removes the repository or checkout made at path, as
@@ -429,18 +632,22 @@ func (s *GitBareRepoSpec) Normalize() error {
 	if s.DefaultBranch == "" {
 		s.DefaultBranch = "main"
 	}
-	return checkBranchName("default_branch", s.DefaultBranch)
+	return checkRefName("default_branch", s.DefaultBranch, branchName)
 }
 
-// checkBranchName checks name against the rules of git check-ref-format
-// --branch: no component that starts with "." or ends in ".lock"; no "..",
+// branchName is what checkRefName calls a branch.
+const branchName = `a branch name, such as "main"`
+
+// checkRefName checks name, of a branch or tag, against the rules of git
+// check-ref-format --branch: no component that starts with "." or ends in ".lock"; no "..",
 // "@{", "\", blank, control character or any of ~^:?*[; no leading,
 // trailing or doubled "/"; no trailing "."; no leading "-". HEAD and names
 // that start with refs/ are refused too, though git init takes them: they
 // would make refs/heads/HEAD and refs/heads/refs/..., not the branch meant.
 // So is a component longer than maxRefComponent, which check-ref-format
-// takes but git cannot store. attr starts the error.
-func checkBranchName(attr, name string) error {
+// takes but git cannot store. attr starts the error, and kind says in it what
+// the name must be.
+func checkRefName(attr, name, kind string) error {
 	bad := name == "" || name == "HEAD" || strings.HasPrefix(name, "refs/") ||
 		strings.HasPrefix(name, "-") || strings.HasSuffix(name, ".") ||
 		strings.Contains(name, "..") || strings.Contains(name, "@{") ||
@@ -450,11 +657,11 @@ func checkBranchName(attr, name string) error {
 		bad = bad || part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock")
 	}
 	if bad {
-		return fmt.Errorf("%s %q must be a branch name, such as \"main\"", attr, name)
+		return fmt.Errorf("%s %q must be %s", attr, name, kind)
 	}
 	for _, part := range strings.Split(name, "/") {
 		if len(part) > maxRefComponent {
-			return fmt.Errorf("%s %q must be a branch name of at most %d bytes between slashes: git keeps each part of it as a file name", attr, name, maxRefComponent)
+			return fmt.Errorf("%s %q must be %s, of at most %d bytes between slashes: git keeps each part of it as a file name", attr, name, kind, maxRefComponent)
 		}
 	}
 	return nil
