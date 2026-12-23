@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -111,6 +112,24 @@ git_repo "app" {
 		h.apply(h.graph(""))
 		if h.exists(app) || !h.exists("/home/tend-git/origin.git") {
 			t.Fatal("removal deleted the wrong thing")
+		}
+	})
+}
+
+// A remote that is gone fails the plan with git's own reason.
+func TestGitRepoRemoteGone(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.install("git")
+		gitCheckout(h)
+		h.sh("rm -rf /home/tend-git/origin.git")
+		_, err := h.target.Plan(context.Background(), h.graph(`
+git_repo "app" {
+  url  = "/home/tend-git/origin.git"
+  path = "/home/tend-git/app"
+  user = "tend-git"
+}`))
+		if want := "fatal: '/home/tend-git/origin.git' does not appear to be a git repository"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %v, want %q in it", err, want)
 		}
 	})
 }
