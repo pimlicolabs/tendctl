@@ -380,6 +380,7 @@ python_venv "app" {
 
 func TestPythonVenvInTheSameApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.absent("python3*-venv")
 		missing := h.root("command -v python3").Run() != nil
 		// EL8's python3 is python36's: dnf_package takes the package's
 		// own name, not what it provides.
@@ -408,7 +409,7 @@ python_venv "app" {
 		if out := h.sh("/opt/tend-same-apply/bin/python -m pip --version"); !strings.HasPrefix(out, "pip ") {
 			t.Fatalf("pip: %q", out)
 		}
-		// The host may have had the package before: it stays.
+		// The host may have had python3 before: it stays.
 		h.apply(h.graph(removed("apt_package.venv", "forget") + removed("dnf_package.python", "forget")))
 		if h.exists("/opt/tend-same-apply") {
 			t.Fatal("environment left")
@@ -428,7 +429,8 @@ python_venv "app" {
 
 		// The Debian family without the venv module: venv's message, and
 		// nothing left, though venv leaves an environment without pip.
-		if h.family == "debian" && h.root("dpkg -l 'python3*-venv' 2>/dev/null | grep -q '^ii'").Run() != nil {
+		if h.family == "debian" {
+			h.absent("python3*-venv")
 			h.install("python3")
 			err := pvApplyErr(h, venv("/opt/tend-novenv", "python3"))
 			if err == nil || !strings.Contains(err.Error(), "apt install python3.") {

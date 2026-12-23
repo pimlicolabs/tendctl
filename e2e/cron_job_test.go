@@ -26,15 +26,18 @@ loginctl terminate-user tend-cron 2>/dev/null
 for i in $(seq 60); do pgrep -u tend-cron >/dev/null || break; sleep 0.5; done; true`)
 }
 
-// installCron installs crontab outside tend: cron on the Debian family,
-// cronie on the RHEL family.
+// cronPackage is the package that holds crontab on the host's family.
+func cronPackage(h *host) string {
+	if h.family == "rhel" {
+		return "cronie"
+	}
+	return "cron"
+}
+
+// installCron installs crontab outside tend.
 func installCron(h *host) {
 	h.t.Helper()
-	if h.family == "debian" {
-		h.install("cron")
-	} else {
-		h.install("cronie")
-	}
+	h.install(cronPackage(h))
 }
 
 // crontabOf is a user's crontab as crontab -l prints it.
@@ -116,11 +119,10 @@ func forgetAdopted(p *engine.Plan) string {
 // TestCronJobRuns: cron runs the job a cron_job writes, with the variable
 // a cron_env sets, as the user; and root's job in an /etc/cron.d file. On
 // a droplet one apply installs cron, writes the jobs and starts the
-// service; containers run no init, so the daemon starts by hand. It comes
-// first, so that on a droplet without cron (Fedora's) the apply installs
-// it, before the other tests install it by hand.
+// service; containers run no init, so the daemon starts by hand.
 func TestCronJobRuns(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.absent(cronPackage(h))
 		cronUser(h)
 		h.fixture("true", "rm -f /root/tend-cron-root")
 		src := cronPackages + `
@@ -153,8 +155,7 @@ systemd_service "cron" {
 }
 `
 		}
-		p := h.apply(h.graph(src))
-		t.Logf("apply: %s", summary(p))
+		h.apply(h.graph(src))
 		if !h.shared {
 			if h.family == "rhel" {
 				// crond's PAM account check fails in a container.
@@ -181,7 +182,7 @@ systemd_service "cron" {
 			}
 		}
 
-		h.apply(h.graph(forgetAdopted(p)))
+		h.apply(h.graph(""))
 		for _, path := range []string{cronSpoolOf(h, "tend-cron"), "/etc/cron.d/tend-canary"} {
 			if h.exists(path) {
 				t.Errorf("%s is left", path)
@@ -1086,7 +1087,7 @@ cron_job "backup" {
 		// needs crontab back. Debian 13's apt puts cronie in cron's place,
 		// so this runs on the RHEL family.
 		if h.family == "rhel" {
-			h.sh("dnf remove -y -q cronie >/dev/null")
+			h.absent("cronie")
 			g := h.graph("")
 			_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
 			if want := `crontab is needed to remove cron_job "tend-cron: backup": remove it before the cron or cronie package (depends_on), or forget it with a removed block (on_remove = "forget")`; err == nil || !strings.Contains(err.Error(), want) {
@@ -1111,9 +1112,9 @@ cron_job "backup" {
 func TestCronJobRemovedOnceCronIsBack(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		cronUser(h)
-		pkg, remove := "apt_package.cron", "DEBIAN_FRONTEND=noninteractive apt-get remove -y -q cron >/dev/null"
+		pkg := "apt_package.cron"
 		if h.family == "rhel" {
-			pkg, remove = "dnf_package.cronie", "dnf remove -y -q cronie >/dev/null"
+			pkg = "dnf_package.cronie"
 		}
 		first := h.apply(h.graph(cronPackages + `
 cron_job "backup" {
@@ -1123,7 +1124,7 @@ cron_job "backup" {
   command    = "true"
   depends_on = [apt_package.cron, dnf_package.cronie]
 }`))
-		h.sh(remove)
+		h.absent(cronPackage(h))
 		if !h.exists(cronSpoolOf(h, "tend-cron")) {
 			t.Fatal("the crontab went with the package")
 		}
@@ -1155,7 +1156,7 @@ cron_job "backup" {
   command    = "true"
   depends_on = [apt_package.cron, dnf_package.cronie, directory.d]
 }`))
-		h.sh(remove)
+		h.absent(cronPackage(h))
 		if got := summary(h.apply(h.graph(log("") + removed("directory.d", "forget")))); got != pkg+":create cron_job.backup:delete directory.d:forget exec.log:trigger" {
 			t.Fatalf("got %s", got)
 		}
@@ -1189,7 +1190,7 @@ cron_job "backup" {
 }`)
 		}
 		h.apply(job("delete"))
-		h.sh("dnf remove -y -q cronie >/dev/null")
+		h.absent("cronie")
 		failedApply(t, h, h.graph(""))
 		if got := summary(h.plan(h.graph(removed("cron_job.backup", "forget")))); got != "cron_job.backup:forget" {
 			t.Fatalf("got %s", got)
@@ -1218,7 +1219,7 @@ cron_job "other" {
   command    = "false"
   depends_on = [cron_job.backup]
 }`))
-		h.sh("dnf remove -y -q cronie >/dev/null")
+		h.absent("cronie")
 		failedApply(t, h, h.graph(removed("cron_job.backup", "forget")))
 		if got := summary(h.plan(h.graph(""))); got != "cron_job.other:delete cron_job.backup:forget" {
 			t.Fatalf("got %s", got)

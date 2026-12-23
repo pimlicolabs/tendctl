@@ -1154,9 +1154,7 @@ func TestFlatpakUserGone(t *testing.T) {
 
 func TestFlatpakPackageInTheSameApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		if h.shared || h.root("command -v flatpak").Run() == nil {
-			t.Skip("flatpak is installed")
-		}
+		h.absent("flatpak")
 		fpRepoFixture(h)
 		// The package of each family in depends_on: the other family's adds
 		// nothing.

@@ -538,22 +538,17 @@ func TestNpmPackageInOneApply(t *testing.T) {
 		if npmEL8(h) {
 			t.Skip("EL8 needs the nodejs:22 module stream enabled first")
 		}
+		h.absent("npm", "nodejs")
 		// The tool of each family in depends_on: the other family's adds
 		// nothing. The RHEL family's nodejs brings npm.
 		g := h.graph(`
 apt_package "npm" {
   when = host.os.family == "debian"
   name = "npm"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 dnf_package "nodejs" {
   when = host.os.family == "rhel"
   name = "nodejs"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 user "dev" {
   name = "tend-dev"

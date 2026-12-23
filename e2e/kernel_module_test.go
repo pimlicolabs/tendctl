@@ -37,6 +37,16 @@ func kmSkipLoaded(t *testing.T, h *host, mods ...string) {
 	kmUnloadAfter(h, all)
 }
 
+// kmBridgeFilter installs br_netfilter where the image's kernel packages lack
+// it: Fedora 45 and EL9 have it in kernel-modules-core, EL8 in kernel-core;
+// AlmaLinux 10 in kernel-modules-extra. It stays installed.
+func kmBridgeFilter(h *host) {
+	h.t.Helper()
+	if h.family == "rhel" && h.root("modprobe -n br_netfilter").Run() != nil {
+		h.install("kernel-modules-$(uname -r)", "kernel-modules-extra-$(uname -r)")
+	}
+}
+
 // kmModules is mods and the modules they need, recursively, each before the
 // modules it needs: the order rmmod unloads them in.
 func kmModules(h *host, mods ...string) []string {
@@ -429,10 +439,7 @@ kernel_module "llc" {
 // its bridges: the kernel does not count interfaces as users.
 func TestKernelModuleAbsentKeepsBridges(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		// The AlmaLinux 10 droplet's kernel packages lack it.
-		if h.root("modinfo -n br_netfilter").Run() != nil {
-			t.Skip("br_netfilter is not installed here")
-		}
+		kmBridgeFilter(h)
 		kmSkipLoaded(t, h, "br_netfilter")
 		h.sh("modprobe br_netfilter")
 		h.fixture("ip link add tendbr0 type bridge", "! ip link show tendbr0 >/dev/null 2>&1 || ip link del tendbr0")

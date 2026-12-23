@@ -228,9 +228,7 @@ dnf_package "test" {
 // own repositories and adopts one every host has.
 func TestDnfPackageFromDistroRepo(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
-		if rpmEVR(h, "dos2unix") != "" {
-			t.Skip("dos2unix is installed")
-		}
+		h.absent("dos2unix")
 		g := h.graph(`
 dnf_package "dos2unix" {
   name = "dos2unix"

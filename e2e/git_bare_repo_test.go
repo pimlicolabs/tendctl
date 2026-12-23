@@ -45,13 +45,11 @@ func notOwnedBy(h *host, repo, user string) string {
 	return h.sh("find " + quote(repo) + " ! -user " + user)
 }
 
-// TestGitBareRepoGitInTheSameApply comes first: on a droplet without git
-// (Fedora 45, Rocky 8) it runs before the other tests install git by hand.
-// A host with git skips it.
 func TestGitBareRepoGitInTheSameApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		if h.root("command -v git").Run() == nil {
-			t.Skip("git is installed: this test needs a host without it")
+		h.absent(gitCore(h))
+		if h.root("command -v find").Run() != nil {
+			h.install("findutils") // for notOwnedBy: EL8's image has none
 		}
 		h.user("tend-git")
 
@@ -101,18 +99,11 @@ git_bare_repo "app" {
 			t.Fatal("git, which tend installed, is left")
 		}
 
-		if h.shared {
-			return // the rest removes git by hand
-		}
 		// A repository there while git is missing: the plan cannot see its
 		// branch, but adopts it, so its removal needs a decision.
 		h.install(gitCore(h))
-		h.sh("git init -q --bare -b master /srv/tend-found.git")
-		if h.family == "rhel" {
-			h.sh("dnf remove -y -q git-core >/dev/null")
-		} else {
-			h.sh(aptWait + "w apt-get remove -y -q git >/dev/null")
-		}
+		h.fixture("git init -q --bare -b master /srv/tend-found.git", "rm -rf /srv/tend-found.git")
+		h.absent(gitCore(h))
 		repo := `
 git_bare_repo "app" {
   path = "/srv/tend-found.git"
@@ -312,15 +303,9 @@ git_bare_repo "old" {
 		if got := summary(h.apply(g)); got != "git_bare_repo.old:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		if !h.shared {
-			// Removal needs no git.
-			if h.family == "rhel" {
-				h.sh("dnf remove -y -q git-core >/dev/null")
-			} else {
-				h.sh(aptWait + "w apt-get remove -y -q git >/dev/null")
-			}
-		}
 
+		// Removal needs no git.
+		h.absent(gitCore(h))
 		h.apply(h.graph(removed("git_bare_repo.old", "delete")))
 		if h.exists(repo) {
 			t.Fatal("repository not deleted")

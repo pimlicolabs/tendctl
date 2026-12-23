@@ -679,22 +679,17 @@ symlink "rustc" {
 
 func TestCargoPackageInOneApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.absent("cargo")
 		// The tool of each family in depends_on: the other family's adds
 		// nothing.
 		g := h.graph(`
 apt_package "cargo" {
   when = host.os.family == "debian"
   name = "cargo"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 dnf_package "cargo" {
   when = host.os.family == "rhel"
   name = "cargo"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 user "dev" {
   name = "tend-dev"

@@ -344,6 +344,38 @@ func (h *host) install(pkgs ...string) {
 	}
 }
 
+// absent removes packages with the host's package manager, outside tend, and
+// fails the test when one stays: for a test that needs a host without them,
+// which another test may have installed on a shared host. Names are patterns
+// for dpkg-query and rpm, and need not be packages of the host's family. What
+// depends on a package goes with it, so a test installs all it needs itself.
+func (h *host) absent(pkgs ...string) {
+	h.t.Helper()
+	var names []string
+	for _, p := range pkgs {
+		names = append(names, quote(p))
+	}
+	list, remove := "", ""
+	switch h.family {
+	case "debian":
+		list = "dpkg-query -W -f='${db:Status-Status} ${Package}\n' " + strings.Join(names, " ") + " 2>/dev/null | sed -n 's/^installed //p'"
+		remove = aptWait + "w apt-get remove -y -q "
+	case "rhel":
+		list = "rpm -qa --qf '%{NAME}\n' " + strings.Join(names, " ")
+		remove = "dnf remove -y -q "
+	default:
+		h.t.Fatalf("no package manager for %s", h.os.ID)
+	}
+	installed := strings.Fields(h.sh(list))
+	if len(installed) == 0 {
+		return
+	}
+	h.sh(remove + strings.Join(installed, " ") + " >/dev/null")
+	if left := strings.Fields(h.sh(list)); len(left) > 0 {
+		h.t.Fatalf("still installed after their removal: %q", left)
+	}
+}
+
 // reboot reboots the droplet and waits until it is back: ssh answers with
 // a new boot ID, cloud-init has finished, and the facts are read again.
 // Containers do not boot: on one, reboot skips the test. Fixtures made

@@ -96,14 +96,14 @@ func snapDrift(t *testing.T, h *host, g *graph.Graph, attr string) {
 	}
 }
 
-// TestSnapPackageInTheSameApply installs snapd and a snap in one apply,
-// where snapd is not installed yet (Debian, Fedora, EL; EL takes it from
-// EPEL).
+// TestSnapPackageInTheSameApply installs snapd and a snap in one apply (EL
+// takes snapd from EPEL).
 func TestSnapPackageInTheSameApply(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		if h.exists("/usr/bin/snap") {
-			t.Skip("snapd is installed already")
+		if h.os.ID == "ubuntu" {
+			t.Skip("Ubuntu's droplet image has snapd")
 		}
+		h.absent("snapd", "epel-release")
 		snapForget(h, "hello-world")
 		g := h.graph(`
 apt_package "snapd" {
@@ -113,9 +113,6 @@ apt_package "snapd" {
 dnf_package "epel" {
   when = host.os.family == "rhel" && host.os.id != "fedora"
   name = "epel-release"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 dnf_package "snapd" {
   when       = host.os.family == "rhel"

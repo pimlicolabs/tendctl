@@ -142,24 +142,12 @@ func supervisorInstalled(h *host) string {
 	return h.sh("if " + pkg + "; then echo installed; systemctl is-enabled " + unit + " 2>&1; else echo absent; fi; systemctl is-active " + unit + " 2>&1; true")
 }
 
-// TestSupervisorProgramInstalledInTheSameApply comes first in this file:
-// on a new droplet it then runs before the other tests install supervisor,
-// so the apply installs it. After them, it adopts their supervisor, and
-// forgets it.
 func TestSupervisorProgramInstalledInTheSameApply(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		// The configuration of supervisor_program's documentation, on both
 		// families.
-		if strings.HasPrefix(supervisorInstalled(h), "installed") {
-			// The service is a setting: its removal leaves it running.
-			unit := "supervisord"
-			if h.family == "debian" {
-				unit = "supervisor"
-			}
-			h.daemon(unit, "")
-		}
+		h.absent("supervisor", "epel-release")
 		before := supervisorInstalled(h)
-		t.Logf("supervisor before the apply: %q", before)
 		g := h.graph(`
 dnf_package "epel" {
   when = host.os.family == "rhel" && host.os.id != "fedora"
@@ -192,18 +180,13 @@ supervisor_program "worker" {
   settings   = { user = user.app.name }
   depends_on = [systemd_service.supervisord]
 }`)
-		var forget string
-		for _, c := range h.apply(g).Changes {
-			if c.Adopt {
-				forget += removed(c.Address, "forget")
-			}
-		}
+		h.apply(g)
 		pid := h.runningPids("tend-worker")[0]
 		if got := h.sh("stat -c %U /proc/" + pid); got != "tend-app\n" {
 			t.Fatalf("runs as %q", got)
 		}
 
-		h.apply(h.graph(forget))
+		h.apply(h.graph(""))
 		if _, path := supervisorFiles(h, "tend-worker"); h.exists(path) {
 			t.Fatal("file left behind")
 		}
