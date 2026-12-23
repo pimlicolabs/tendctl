@@ -443,7 +443,10 @@ func (venvImpl) Update(c *resource.Ctx, s *PythonVenvSpec, current venvObserved,
 // not the one python names, else sets system_site_packages. For root, the
 // rebuild first leaves only root able to write in what it keeps (sealIn).
 func convergeVenv(c *resource.Ctx, s *PythonVenvSpec, a account, current venvObserved) error {
-	want, err := interpreter(c, s.Python, s.User)
+	want, err := current.Python, error(nil)
+	if !ignored(c, "python") { // an ignored one may lead elsewhere since the plan
+		want, err = interpreter(c, s.Python, s.User)
+	}
 	if resource.CommandMissing(err) {
 		return pythonMissing(s.Python)
 	}

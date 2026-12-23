@@ -490,7 +490,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				ch.Action, ch.Diff = Update, d
 				it.change, it.repairs = &ch, len(drift) > 0
 			}
-			it.settled = settled(it.live, it.desired, ignored)
+			it.settled = settled(it.typ.ObservedAttributes(), it.desired, ignored)
 			if importing && it.change == nil {
 				ch := base
 				ch.Action = Import
@@ -1414,17 +1414,17 @@ func keepIgnored(lc graph.Lifecycle, observed, recorded, desired map[string]any)
 	}
 }
 
-// settled returns the attributes of live and desired that ignored reports
-// true for, with their desired values (nil where desired leaves one out):
-// an update must not change them, though they may differ, while it
-// converges the others.
-func settled(live, desired map[string]any, ignored func(string) bool) map[string]any {
+// settled returns those of attrs, a type's observed attributes, that ignored
+// reports true for, with their desired values: an update must not change
+// them, though they may differ, while it converges the others. One that
+// desired leaves out is nil, whether the host has it or not: it can come to
+// have it before the update, as a file made by an earlier resource of the run
+// is unmanaged in a directory that had none.
+func settled(attrs []string, desired map[string]any, ignored func(string) bool) map[string]any {
 	out := map[string]any{}
-	for _, m := range []map[string]any{live, desired} {
-		for attr := range m {
-			if ignored(attr) {
-				out[attr] = desired[attr]
-			}
+	for _, attr := range attrs {
+		if ignored(attr) {
+			out[attr] = desired[attr]
 		}
 	}
 	return out

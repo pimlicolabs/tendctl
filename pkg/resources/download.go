@@ -117,6 +117,15 @@ func (downloadImpl) Create(c *resource.Ctx, s *DownloadSpec, existing *downloadO
 	return fetch(c, s)
 }
 
+// contentAttr is the observed attribute that identifies the content. The
+// other one says nothing about it, also when the lifecycle ignores it.
+func (s *DownloadSpec) contentAttr() string {
+	if s.SHA256 != "" {
+		return "sha256"
+	}
+	return "url"
+}
+
 // content reports whether what cur describes has the content s wants.
 func (s *DownloadSpec) content(cur *downloadObserved) bool {
 	return cur.SHA256 == s.SHA256 && (s.SHA256 != "" || cur.URL == s.URL)
@@ -136,7 +145,7 @@ func (downloadImpl) Update(c *resource.Ctx, s *DownloadSpec, cur downloadObserve
 		if done, err := setMeta(s.Path, m, nil); done || err != nil {
 			return err
 		}
-		if ignored(c, "sha256") || ignored(c, "url") {
+		if ignored(c, s.contentAttr()) {
 			o, err := s.observe(live.f, live.fi)
 			if err != nil {
 				return err

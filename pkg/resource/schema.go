@@ -86,14 +86,22 @@ func (t *Type) Schema() TypeSchema {
 			Doc:      f.Doc,
 		})
 	}
+	s.Observed = append(s.Observed, t.ObservedAttributes()...)
+	return s
+}
+
+// ObservedAttributes names the attributes of ObservedType, also those that
+// an observation leaves out when they are empty or not managed.
+func (t *Type) ObservedAttributes() []string {
+	var names []string
 	for _, f := range reflect.VisibleFields(t.ObservedType) {
 		if f.Anonymous {
 			continue // its fields are visible themselves
 		}
 		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-		s.Observed = append(s.Observed, name)
+		names = append(names, name)
 	}
-	return s
+	return names
 }
 
 // Schemas describes every type in the registry, sorted by name.

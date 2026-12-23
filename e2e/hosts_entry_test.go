@@ -553,6 +553,35 @@ func TestHostsEntryCloudInitTemplate(t *testing.T) {
 	})
 }
 
+// The template's line for the entry's name, ignored, stays when cloud-init
+// comes to render /etc/hosts from it during the apply.
+func TestHostsEntryIgnoredTemplateRenderedSince(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		if h.shared {
+			t.Skip("makes cloud-init's config: a droplet's is real")
+		}
+		tmpl := heInstallTemplate(h)
+		h.sh("echo '10.0.0.77 ign.tend.test' >> " + tmpl)
+		cfg := func(before, after string) *graph.Graph {
+			return h.graph(before + strings.TrimSuffix(heEntry("ign", "10.0.0.50", "ign.tend.test"), "}") + `
+  depends_on = [` + after + `]
+  lifecycle {
+    ignore_changes = ["template_lines"]
+  }
+}`)
+		}
+		h.apply(cfg("", ""))
+		heEdit(h, heHosts, `s/^10\.0\.0\.50 /10.0.0.51 /`)
+		applyLate(h, cfg(lateExec("mkdir -p /run/cloud-init && echo '{\"manage_etc_hosts\": true}' > "+heCloudConfig, heCloudConfig), "exec.late"))
+		if got := heTail(h, heHosts, 1)[0]; got != "10.0.0.50 ign.tend.test" {
+			t.Errorf("%s has %q", heHosts, got)
+		}
+		if got := heTail(h, tmpl, 1)[0]; got != "10.0.0.77 ign.tend.test" {
+			t.Errorf("the template has %q", got)
+		}
+	})
+}
+
 // cloud-init installed after the entry was created, not rendering
 // /etc/hosts: its template holds one of the entry's names (localhost), but
 // tend never wrote it and no plan showed it, so removing the entry leaves

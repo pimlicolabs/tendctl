@@ -70,8 +70,14 @@ type Ctx struct {
 	Left bool
 	// Ignored holds, while a resource is updated or its trigger runs, its
 	// attributes that the lifecycle ignores (ignore_changes) and the config
-	// did not change, with their desired values: Update and Trigger leave them
-	// as they are. What else differs from the spec by then, an earlier resource
+	// did not change, with the values Desired gave when planning: Update and
+	// Trigger must leave them as they are. One that Desired left out is in it
+	// too, as nil, also when the spec does not manage it at all. Update's
+	// current has these values too, so an Update that converges what differs
+	// between current and the spec leaves them alone. One that reads the host
+	// again to know what it wants must look here: an earlier resource of the
+	// run can have changed that, as by making a file or upgrading an
+	// interpreter. What else differs from the spec by then, an earlier resource
 	// of the run changed, or, since Update's current was read, someone else.
 	Ignored map[string]any
 	// Log reports progress to the person running tend.

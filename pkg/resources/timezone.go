@@ -218,7 +218,8 @@ func checkZoneFile(zone string) error {
 
 // setZone points /etc/localtime at the zone's file and writes the zone
 // into /etc/timezone where it is a regular file (Desired), each only where
-// it differs from cur.
+// it differs from cur. An /etc/timezone made since the plan is left alone
+// when the lifecycle ignores it, which cur does not tell.
 // The link is absolute, as tzdata writes it, so its upgrades leave it be.
 func setZone(c *resource.Ctx, s *TimezoneSpec, cur timezoneObserved) error {
 	want, err := desiredTimezone(s)
@@ -226,7 +227,7 @@ func setZone(c *resource.Ctx, s *TimezoneSpec, cur timezoneObserved) error {
 		return err
 	}
 	relink := cur.Zone != want.Zone
-	rewrite := want.EtcTimezone != nil && (cur.EtcTimezone == nil || *cur.EtcTimezone != want.Zone)
+	rewrite := want.EtcTimezone != nil && !ignored(c, "etc_timezone") && (cur.EtcTimezone == nil || *cur.EtcTimezone != want.Zone)
 	if !relink && !rewrite {
 		return nil
 	}

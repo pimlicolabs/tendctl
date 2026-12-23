@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -927,6 +928,43 @@ python_venv "app" {
 		rebuilt(true)
 		if got := pvNotOwnedBy(h, venv, "tester"); got != "" {
 			t.Fatalf("not tester's: %s", got)
+		}
+	})
+}
+
+// TestPythonVenvIgnoredPythonUpgradedSince: an earlier resource of the apply
+// puts another Python at the ignored python, and the environment with its
+// packages stays.
+func TestPythonVenvIgnoredPythonUpgradedSince(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.user("tester")
+		pvPython(h)
+		const venv, python, upgraded = "/opt/tend-ignored-late", "/opt/tend-ignored-python", "/opt/tend-ignored-upgraded"
+		h.fixture("printf '#!/bin/sh\\nexec python3 \"$@\"\\n' > "+python+" && chmod 755 "+python, "rm -f "+python+" "+upgraded)
+		cfg := func(before, after string, systemSite bool) *graph.Graph {
+			return h.graph(before + fmt.Sprintf(`
+python_venv "app" {
+  path                 = %q
+  python               = %q
+  user                 = "tester"
+  system_site_packages = %v
+  depends_on           = [%s]
+
+  lifecycle {
+    ignore_changes = ["python"]
+  }
+}`, venv, python, systemSite, after))
+		}
+		h.apply(cfg("", "", false))
+		pvMarker(h, venv, "tester")
+		// It says it is 3.1, as another version would, when tend asks.
+		upgrade := "sed -i 's/^exec.*/case \"$2\" in -c) python3 \"$@\" | sed 1s,.*,3.1,;; *) exec python3 \"$@\";; esac/' " + python + " && touch " + upgraded
+		applyLate(h, cfg(lateExec(upgrade, upgraded), "exec.late", true))
+		if got := strings.Fields(h.sh(python + " -I -c 'print(3)'")); !slices.Equal(got, []string{"3.1"}) {
+			t.Fatalf("the upgraded Python says %q", got)
+		}
+		if !pvHasMarker(h, venv) || pvSystemSite(h, venv) != "True" {
+			t.Fatalf("packages kept: %v, system site-packages seen: %s", pvHasMarker(h, venv), pvSystemSite(h, venv))
 		}
 	})
 }

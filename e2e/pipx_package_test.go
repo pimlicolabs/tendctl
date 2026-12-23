@@ -1453,3 +1453,57 @@ func TestPipxPackageIgnoredPython(t *testing.T) {
 		}
 	})
 }
+
+// TestPipxPackageIgnoredPythonChangedSince: an earlier resource of the apply
+// puts another Python at the ignored python. The application stays on its
+// own, both when a package is injected and when a new version reinstalls it.
+func TestPipxPackageIgnoredPythonChangedSince(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		pipxTool(h)
+		h.user("tester")
+		first, other := "python3", "python3.12"
+		switch {
+		case pipxEL(h, "8", "9"):
+			first, other = "python3.12", "python3.11"
+		case pipxEL(h, "10"):
+			other = "python3.14"
+		}
+		// Undone: TestUvToolEveryUser needs a host without python3.11.
+		h.fixture("dnf install -y -q "+other+" >/dev/null", "dnf remove -y -q "+other+" >/dev/null")
+		const python, changed = "/opt/tend-pipx-python", "/opt/tend-pipx-changed"
+		leadTo := func(to string) string {
+			return "printf '#!/bin/sh\\nexec /usr/bin/" + to + " \"$@\"\\n' > " + python + " && chmod 755 " + python
+		}
+		h.fixture("true", "rm -f "+python+" "+changed)
+		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
+		for _, tc := range []struct{ attrs, recorded string }{
+			{`version = "0.0.0.1"` + "\n  " + `inject = ["six"]`, "pycowsay==0.0.0.1 0.0.0.1 six"},
+			{`version = "0.0.0.2"`, "pycowsay==0.0.0.2 0.0.0.2"},
+		} {
+			cfg := func(before, after, attrs string) *graph.Graph {
+				return h.graph(before + `
+pipx_package "cow" {
+  name       = "pycowsay"
+  user       = "tester"
+  python     = "` + python + `"
+  depends_on = [` + after + `]
+  ` + attrs + `
+  lifecycle {
+    ignore_changes = ["python"]
+  }
+}`)
+			}
+			h.sh("rm -f " + changed + " && " + leadTo(first))
+			h.apply(cfg("", "", `version = "0.0.0.1"`))
+			built, inode := pipxBuilt(h, venv), pipxInode(h, venv)
+			applyLate(h, cfg(lateExec(leadTo(other)+" && touch "+changed, changed), "exec.late", tc.attrs))
+			if got := pipxRecorded(h, venv); got != tc.recorded || pipxBuilt(h, venv) != built {
+				t.Errorf("recorded: %q, want %q; built for %s, was %s", got, tc.recorded, pipxBuilt(h, venv), built)
+			}
+			if strings.Contains(tc.attrs, "inject") && pipxInode(h, venv) != inode {
+				t.Error("reinstalled to inject a package")
+			}
+			h.apply(h.graph(""))
+		}
+	})
+}

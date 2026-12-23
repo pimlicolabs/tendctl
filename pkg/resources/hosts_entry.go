@@ -202,20 +202,22 @@ func namesPreview(c *resource.Ctx, path string, r nameRule) (resource.Preview, e
 }
 
 func (hostsEntryImpl) Create(c *resource.Ctx, s *HostsEntrySpec, _ *hostsEntryObserved) (hostsEntryData, error) {
-	managed, err := editHosts(s, hostsEntryObserved{})
+	managed, err := editHosts(c, s, hostsEntryObserved{})
 	return hostsEntryData{TemplateManaged: managed}, err
 }
 
 func (hostsEntryImpl) Update(c *resource.Ctx, s *HostsEntrySpec, current hostsEntryObserved, _ hostsEntryData) error {
-	_, err := editHosts(s, current)
+	_, err := editHosts(c, s, current)
 	return err
 }
 
 // editHosts converges the files whose lines in current are not the entry's
 // alone, and reports whether cloud-init renders /etc/hosts from its
-// template. The template comes first: Read finds the entry by /etc/hosts, so
-// a Create that fails halfway leaves nothing for the next one to adopt.
-func editHosts(s *HostsEntrySpec, current hostsEntryObserved) (managed bool, err error) {
+// template. A template it renders from only since the plan is left alone when
+// the lifecycle ignores its lines, which current does not tell. The template
+// comes first: Read finds the entry by /etc/hosts, so a Create that fails
+// halfway leaves nothing for the next one to adopt.
+func editHosts(c *resource.Ctx, s *HostsEntrySpec, current hostsEntryObserved) (managed bool, err error) {
 	r := s.rule()
 	want := []string{r.Want}
 	converge := func(old []byte) ([]byte, error) { return convergeNames(old, r), nil }
@@ -223,7 +225,7 @@ func editHosts(s *HostsEntrySpec, current hostsEntryObserved) (managed bool, err
 	if err != nil {
 		return false, err
 	}
-	if managed && !slices.Equal(current.TemplateLines, want) {
+	if managed && !ignored(c, "template_lines") && !slices.Equal(current.TemplateLines, want) {
 		if _, err := editFile(template, nil, "", converge); err != nil {
 			return false, err
 		}

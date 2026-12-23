@@ -313,6 +313,66 @@ func TestIgnoreChangesSettledForUpdate(t *testing.T) {
 	}
 }
 
+// settingKV is kv whose Create of the key "maker" gives the key "k1"
+// attributes, and whose Update records what it converges from and what it is
+// told is ignored.
+type settingKV struct {
+	observingKV
+	ignored *[]map[string]any
+}
+
+func (k settingKV) Create(c *resource.Ctx, s *kvSpec, existing *kvObserved) (kvData, error) {
+	if s.Key == "maker" {
+		k.attrs["k1"] = []string{"made"}
+	}
+	return k.kvImpl.Create(c, s, existing)
+}
+
+func (k settingKV) Update(c *resource.Ctx, s *kvSpec, current kvObserved, d kvData) error {
+	*k.ignored = append(*k.ignored, c.Ignored)
+	return k.observingKV.Update(c, s, current, d)
+}
+
+// An ignored attribute that neither the host nor the config has when the plan
+// is made is ignored all the same by the update, when an earlier resource of
+// the run gave the host one. One that is not ignored, the update sees.
+func TestIgnoreChangesOfAnAttributeMadeInTheRun(t *testing.T) {
+	made := kvObserved{Value: "v1", Attributes: []string{"made"}}
+	for _, tc := range []struct {
+		ignore  []string
+		current kvObserved
+		ignored map[string]any
+	}{
+		{[]string{"attributes"}, kvObserved{Value: "v1"}, map[string]any{"attributes": nil}},
+		{[]string{"all"}, kvObserved{Value: "v1"}, map[string]any{"attributes": nil}},
+		{nil, made, nil},
+		{[]string{"value"}, made, nil}, // changed by the config
+	} {
+		f := newFixture(t)
+		var current []kvObserved
+		var ignored []map[string]any
+		f.use(false, settingKV{observingKV{convergingKV{f.kv(), &current}}, &ignored})
+		a := func(value string) graph.Resource {
+			r := res(t, "a", "k1", value)
+			r.DependsOn = []string{"kv.maker"}
+			r.Lifecycle.IgnoreChanges = tc.ignore
+			return r
+		}
+		first := a("v1")
+		first.DependsOn = nil
+		f.apply(first)
+		if got := actions(f.apply(res(t, "maker", "maker", "x"), a("v2"))); got != "kv.maker:create kv.a:update" {
+			t.Fatalf("%v: got %s", tc.ignore, got)
+		}
+		if want := []kvObserved{tc.current}; !reflect.DeepEqual(current, want) {
+			t.Errorf("%v: Update converged from %+v, want %+v", tc.ignore, current, want)
+		}
+		if want := []map[string]any{tc.ignored}; !reflect.DeepEqual(ignored, want) {
+			t.Errorf("%v: Update told %v, want %v", tc.ignore, ignored, want)
+		}
+	}
+}
+
 // triggeredKV records what each trigger is told is ignored.
 type triggeredKV struct {
 	kvImpl

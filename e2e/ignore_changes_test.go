@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -145,6 +146,48 @@ directory "d" {
 		if got := h.sh("stat -c %a /opt/tend-ignored-purge; ls /opt/tend-ignored-purge"); got != "750\nby-hand\n" {
 			t.Fatalf("got %q", got)
 		}
+	})
+}
+
+// What an earlier resource of the same apply does to an attribute that
+// ignore_changes lists stays too, when there was nothing of it yet as the plan
+// was made.
+func TestIgnoredChangesMadeInTheApply(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dir, app = "/opt/tend-ignored-late", "/opt/tend-ignored-late-app"
+		h.fixture("true", "rm -rf "+dir+" "+app)
+		source, sum := putArchive(h, "ignored-late.tar", tarOf(t, []archiveEntry{
+			{name: "conf", mode: 0o644, body: "conf"},
+			{name: "deleted", mode: 0o644, body: "deleted"},
+		}))
+		cfg := func(mode, owner, rest, after string) *graph.Graph {
+			return h.graph(rest + `
+directory "d" {
+  path            = "` + dir + `"
+  mode            = "` + mode + `"
+  purge_unmanaged = true
+  depends_on      = [` + after + `]
+  lifecycle {
+    ignore_changes = ["unmanaged"]
+  }
+}
+` + archiveBlock("app", app, source, sum, 0, `owner = "`+owner+`"`, "depends_on = ["+after+"]", "lifecycle {\n    ignore_changes = [\"changed\"]\n  }"))
+		}
+		h.apply(cfg("0755", "root", "", ""))
+		p := h.apply(cfg("0750", "daemon", `
+exec "make" {
+  command = "touch `+dir+`/report && printf edited > `+app+`/conf && rm `+app+`/deleted"
+  creates = "`+dir+`/report"
+  undo    = "true"
+}
+`, "exec.make"))
+		if got := summary(p); got != "exec.make:create directory.d:update archive.app:update" && got != "exec.make:create archive.app:update directory.d:update" {
+			t.Errorf("got %s", got)
+		}
+		if got := h.sh("stat -c %a " + dir + "; ls " + dir + "; cd " + app + "; ls; cat conf; stat -c ' %U' conf"); got != "750\nreport\nconf\nedited daemon\n" {
+			t.Errorf("got %q", got)
+		}
+		h.apply(h.graph(""))
 	})
 }
 
@@ -305,4 +348,25 @@ directory "d" {
 		}
 		h.apply(h.graph(""))
 	})
+}
+
+// applyLate applies g, whose exec gives the host something that another
+// resource ignores and the plan did not know of. It does not plan again, as
+// h.apply does: that plan has a new desired value for it.
+func applyLate(h *host, g *graph.Graph) {
+	h.t.Helper()
+	if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// lateExec is an exec whose command makes the file creates.
+func lateExec(command, creates string) string {
+	return fmt.Sprintf(`
+exec "late" {
+  command = %q
+  creates = %q
+  undo    = "true"
+}
+`, command, creates)
 }

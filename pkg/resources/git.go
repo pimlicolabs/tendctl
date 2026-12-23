@@ -310,7 +310,7 @@ func updateRepo(c *resource.Ctx, s *GitRepoSpec, cur, live gitRepoObserved) erro
 	} else if live.URL != s.URL {
 		from = s.URL // origin leads elsewhere, and stays so
 	}
-	if cur.Commit != live.Commit {
+	if ignored(c, "commit") {
 		return nil
 	}
 	remote := "refs/remotes/origin/" + s.Branch
