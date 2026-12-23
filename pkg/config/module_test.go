@@ -328,10 +328,64 @@ output "x" { value = file.x }
 	} {
 		files := with(module, map[string]string{"config/main.hcl": c.call, "config/empty/readme": ""})
 		for _, facts := range []*facts.Facts{testFacts, nil} {
-			if got := failed(t, files, Options{Facts: facts}); !strings.Contains(got, c.want) {
-				t.Errorf("%s: %q, want %q", name, got, c.want)
+			if got := failed(t, files, Options{Facts: facts}); !strings.Contains(got, c.want) || strings.Contains(got, "\n") {
+				t.Errorf("%s: %q, want only %q", name, got, c.want)
 			}
 		}
+	}
+}
+
+// TestMistakeInEveryCopy: one mistake in a module is reported once, however many
+// copies and calls have it, and for the first of them. Two are two.
+func TestMistakeInEveryCopy(t *testing.T) {
+	const calls = `
+module "m" {
+  source   = "./m"
+  for_each = { a = "9", b = "9", c = "8" }
+  in       = each.value
+}
+module "again" {
+  source = "./m"
+  in     = "9"
+}
+module "outer" {
+  source   = "./outer"
+  for_each = ["x", "y"]
+}
+`
+	const outer = `
+module "m" {
+  source   = "../m"
+  for_each = ["a", "b"]
+  in       = "9"
+}
+`
+	const at = "config/m/main.hcl:2,1-9: "
+	for name, c := range map[string]struct {
+		src  string
+		want []string
+	}{
+		"a wrong value": {"file \"x\" {\n path = \"/x\"\n mode = \"9\"\n}\nfile \"y\" {\n path = \"/y\"\n content = file.x.mode\n}",
+			[]string{at + `module.m["a"].file.x: mode "9" must be four octal digits, such as "0644"`}},
+		"a wrong input": {"file \"x\" {\n path = \"/x\"\n mode = var.in\n}",
+			[]string{at + `module.m["a"].file.x: mode "9" must be four octal digits, such as "0644"`, at + `module.m["c"].file.x: mode "8" must be four octal digits, such as "0644"`}},
+		"something disabled": {"file \"x\" {\n path = file.off.path\n}\nfile \"off\" {\n when = false\n path = \"/off\"\n}",
+			[]string{at + `module.m["a"].file.x refers to module.m["a"].file.off, which is disabled`}},
+		"an instance that is disabled": {"file \"x\" {\n for_each = file.off\n path = file.each[each.key].path\n}\nfile \"off\" {\n for_each = [\"a\", \"b\"]\n path = \"/off\"\n}\nfile \"each\" {\n for_each = [\"a\", \"b\"]\n when = false\n path = \"/each\"\n}",
+			[]string{`config/m/main.hcl:4,9-33: module.m["a"].file.x refers to module.m["a"].file.each["a"], which is disabled`}},
+		"an unknown key": {"file \"x\" {\n path = \"/x\"\n depends_on = [file.each[\"z\"]]\n}\nfile \"each\" {\n for_each = [\"a\"]\n path = \"/each\"\n}",
+			[]string{at + `module.m["a"].file.x refers to module.m["a"].file.each["z"], which does not exist`}},
+		"a reference to itself": {"file \"x\" {\n path = file.x.path\n}",
+			[]string{"config/m/main.hcl:3,9-20: module.m.file.x refers to itself"}},
+		"a wrong call": {"module \"n\" {\n source = \"../n\"\n nope = 1\n}",
+			[]string{"config/m/main.hcl:4,2-6: module.m.module.n has no variable \"nope\": it has none"}},
+	} {
+		files := map[string]string{"config/main.hcl": calls, "config/outer/main.hcl": outer, "config/m/main.hcl": "variable \"in\" {}\n" + c.src, "config/n/main.hcl": ""}
+		got := strings.Split(failed(t, files, Options{Facts: testFacts}), "\n")
+		for i := range got {
+			got[i] = strings.TrimSuffix(got[i], "; ")
+		}
+		same(t, name, got, c.want)
 	}
 }
 
@@ -430,9 +484,9 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 		`fileset(var.path, "**")`:                      "dir", `dirset(var.path, "**")`: "dir", `symlinkset(var.path, "**")`: "dir",
 	}
 	for expr, kind := range all {
-		inside, outside := []string{"a.txt", "./a.txt", "sub/../a.txt", "in", "indir/b.txt", filepath.Join(dir, "config/real/a.txt"), filepath.Join(dir, "config/link/a.txt")}, []string{"../secret", "out", "outdir/c.txt", "outdir/nope", "/etc/hostname", "/nope", "../nope", "sub/../../secret", filepath.Join(dir, "config/secret")}
+		inside, outside := []string{"a.txt", "./a.txt", "sub/../a.txt", "in", "indir/b.txt", filepath.Join(dir, "config/real/a.txt"), filepath.Join(dir, "config/link/a.txt"), dir + "/config/real/indir/../a.txt"}, []string{"../secret", "out", "outdir/c.txt", "outdir/nope", "/etc/hostname", "/nope", "../nope", "sub/../../secret", filepath.Join(dir, "config/secret"), dir + "/config/real/outdir/../secret", dir + "/config/real/outdir/../nope"}
 		if kind == "dir" {
-			inside, outside = []string{".", "sub", "indir", "sub/.."}, []string{"..", "../secrets", "outdir", "/etc", "outdir/nope"}
+			inside, outside = []string{".", "sub", "indir", "sub/.."}, []string{"..", "../secrets", "outdir", "/etc", "outdir/nope", dir + "/config/real/outdir/../secrets"}
 		}
 		for _, path := range inside {
 			if _, errs := run(expr, path); errs != "" {
@@ -454,6 +508,28 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 	}
 	if got, errs := run(`fileset(".", var.path)`, "outdir/*"); !strings.Contains(errs, "is a symbolic link") {
 		t.Errorf("a pattern through a link: %s%s", got, errs)
+	}
+}
+
+// TestLinkedWorkingDirectory: a .. in the path of a config goes up from where
+// the working directory is, not from the link that leads there.
+func TestLinkedWorkingDirectory(t *testing.T) {
+	dir := write(t, map[string]string{
+		"real/config/main.hcl":   `module "m" { source = "./m" }`,
+		"real/config/m/main.hcl": "file \"x\" {\n path = \"/x\"\n content = file(\"x.txt\")\n}",
+		"real/config/m/x.txt":    "x",
+		"real/work/x":            "",
+	})
+	if err := os.Symlink("real/work", filepath.Join(dir, "work")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Join(dir, "work"))
+	g, errs := load(t, Options{Dirs: []string{"../config"}, Facts: testFacts})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	if got := spec(t, g, "module.m.file.x")["content"]; got != "x" {
+		t.Fatalf("read %q", got)
 	}
 }
 

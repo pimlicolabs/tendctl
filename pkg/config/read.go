@@ -41,18 +41,15 @@ type directory struct {
 }
 
 func openDirectory(path string) (*directory, error) {
-	abs, err := filepath.Abs(path)
+	real, err := realPath(path)
 	if err != nil {
-		return nil, err
-	}
-	dir := &directory{path: path}
-	if dir.real, err = filepath.EvalSymlinks(abs); err != nil {
 		return nil, err
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		return nil, err
 	}
+	dir := &directory{path: path, real: real}
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".hcl") {
 			dir.files = append(dir.files, filepath.Join(path, e.Name()))

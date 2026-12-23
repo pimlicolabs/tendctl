@@ -74,44 +74,36 @@ type instances struct {
 	// value is what expressions see: the instance's attributes, or for a
 	// for_each block an object of instances by key.
 	value cty.Value
+	// failed has the keys of the instances with an error, and allFailed is set
+	// when for_each has one.
+	failed    []string
+	allFailed bool
 }
 
 // instance is a resource, and what it comes after because it uses a value.
 type instance struct {
 	graph.Resource
 	from []origin
+	// unsure is set when it can be that there is no such instance, because the
+	// config is only checked and when is not known.
+	unsure bool
 }
 
 func (b *block) forEach() *hcl.Attribute { return b.meta.Attributes["for_each"] }
-
-// enabled reports whether expressions can refer to the block.
-func (is *instances) enabled() bool { return is.forEach || len(is.all) > 0 }
-
-// withDisabled is the value of a for_each block with an unknown for each
-// instance whose when is false.
-func (is *instances) withDisabled() cty.Value {
-	objs := map[string]cty.Value{}
-	for key := range is.byKey {
-		if is.disabled(key) {
-			objs[key] = cty.DynamicVal
-		} else {
-			objs[key] = is.value.GetAttr(key)
-		}
-	}
-	return cty.ObjectVal(objs)
-}
 
 // eval evaluates the block into its instances.
 func (b *block) eval(l *loader, f *frame) hcl.Diagnostics {
 	is := &instances{copies: newCopies[*instance](b.forEach())}
 	f.blocks[b] = is
 	items, unknown, diags := l.items(f, &b.decl, b.step(), b.forEach())
+	is.allFailed = diags.HasErrors()
 	objs := map[string]cty.Value{}
 	for _, it := range items {
 		r, val, d := b.evalInstance(l, f, it)
 		diags = append(diags, d...)
 		switch {
 		case d.HasErrors():
+			is.failed = append(is.failed, it.step.Key)
 		case r == nil:
 			is.disable(it.step.Key)
 		case !unknown:
@@ -162,19 +154,20 @@ func (b *block) evalLifecycle() hcl.Diagnostics {
 // instance's `when` is false.
 func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value, hcl.Diagnostics) {
 	none := cty.NilVal
-	on, _, diags := l.when(f, &b.decl, b.meta.Attributes["when"], it.each)
+	on, sure, diags := l.when(f, &b.decl, b.meta.Attributes["when"], it.each)
 	if !on || diags.HasErrors() {
 		return nil, none, diags
 	}
 	used := f.trace(l, &b.decl, nil, it.each)
-	if len(used.disabled) > 0 {
-		return nil, none, append(diags, f.refersTo(&b.decl, used.disabled, b.rng))
+	if len(used.lacks) > 0 {
+		return nil, none, append(diags, f.refersTo(&b.decl, used.lacks, b.rng))
 	}
 	diags = append(diags, b.listErrs...)
 
 	res := &instance{
 		Resource: graph.Resource{Module: f.module, Type: b.typ.Name, Name: it.step.Instance(), Lifecycle: b.lifecycle},
 		from:     used.from,
+		unsure:   !sure,
 	}
 	fields := resource.Fields(b.typ.SpecType)
 	schema := &hcl.BodySchema{}

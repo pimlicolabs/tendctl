@@ -10,9 +10,13 @@ import (
 )
 
 // postgresInstall is the config that installs PostgreSQL and starts it, in a
-// container too, which has no systemd.
+// container too, which has no systemd. Removing that leaves the server's data,
+// on Debian the packages it came with, and on the RHEL family the server that the
+// command started: the undo removes them.
 func postgresInstall(h *host) string {
+	h.t.Helper()
 	if h.family == "debian" {
+		h.fixture("true", aptWait+"w apt-get purge -y -q 'postgresql*' >/dev/null && rm -rf /etc/postgresql /var/lib/postgresql")
 		return `
 apt_package "postgresql" { name = "postgresql" }
 exec "postgresql" {
@@ -23,6 +27,7 @@ exec "postgresql" {
 }
 `
 	}
+	h.fixture("true", "pkill -u postgres; rm -rf /var/lib/pgsql /run/postgresql")
 	return `
 dnf_package "postgresql" { name = "postgresql-server" }
 exec "postgresql" {
@@ -166,6 +171,7 @@ func TestPostgresRole(t *testing.T) {
 // TestPostgresStopped plans and removes a role while its server is down.
 func TestPostgresStopped(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		install := postgresInstall(h)
 		cfg := func(role string) *graph.Graph {
 			return h.graph("provider \"postgres\" {}\n" + role)
 		}
@@ -174,11 +180,11 @@ func TestPostgresStopped(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "no PostgreSQL server answers") {
 			t.Fatalf("a role without PostgreSQL: %v", err)
 		}
-		h.apply(h.graph(postgresInstall(h)))
-		both := h.graph("provider \"postgres\" {}\n" + postgresInstall(h) + role)
+		h.apply(h.graph(install))
+		both := h.graph("provider \"postgres\" {}\n" + install + role)
 		h.apply(both)
 		h.sh("pg_ctlcluster $(pg_lsclusters -h | awk '{print $1, $2}') stop")
-		p := h.undecided(h.graph(postgresInstall(h)), "postgres_role.app")
+		p := h.undecided(h.graph(install), "postgres_role.app")
 		if !strings.Contains(p.Problems[0].Message, "PostgreSQL has to run") {
 			t.Errorf("got %s", p.Problems[0].Message)
 		}

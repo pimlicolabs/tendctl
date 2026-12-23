@@ -2,8 +2,11 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/facts"
 )
 
 // app has outputs of every kind.
@@ -359,6 +362,60 @@ output "url" { value = "${var.url}/x" }
 	})
 }
 
+// An output whose resource is disabled brings nothing along: neither one that is
+// listed, nor one that is passed on or in an expression that does not read it.
+func TestDependsOnOfDisabledOutputs(t *testing.T) {
+	g := loaded(t, map[string]string{
+		"config/main.hcl": `
+module "m" {
+  source   = "./m"
+  for_each = { on = true, off = false }
+  on       = each.value
+}
+module "outer" { source = "./outer" }
+file "listed" {
+  path       = "/listed"
+  depends_on = [module.m["off"].opt, module.outer.opt]
+}
+file "copies" {
+  path       = "/copies"
+  depends_on = [module.m.opt]
+}
+file "read" {
+  path    = "/read"
+  content = join("", [for k in ["on"] : module.m[k].opt.path])
+}
+`,
+		"config/outer/main.hcl": `
+module "m" {
+  source = "../m"
+  on     = false
+}
+file "conf" { path = "/outer" }
+output "opt" {
+  value      = module.m.opt
+  depends_on = [file.conf]
+}
+`,
+		"config/m/main.hcl": `
+variable "on" {}
+file "conf" { path = "/conf/${var.on}" }
+file "opt" {
+  when = var.on
+  path = "/opt/${var.on}"
+}
+output "opt" {
+  value      = file.opt
+  depends_on = [file.conf]
+}
+`,
+	}, Options{})
+	same(t, "edges", edges(g), []string{
+		`file.copies: module.m["on"].file.conf module.m["on"].file.opt |`,
+		`file.read: module.m["on"].file.conf module.m["on"].file.opt |`,
+	})
+}
+
 // each comes from what for_each does, also where only an output passes it on.
 func TestOrderFollowsEach(t *testing.T) {
 	g := loaded(t, map[string]string{
@@ -592,6 +649,109 @@ output "in" { value = local.in }
 	}
 }
 
+// Which copy is read, evaluation finds: that another one has the output
+// disabled is no error, also where the key is not known before.
+func TestDisabledOutputOfACopy(t *testing.T) {
+	const main = `
+locals { sites = { a = true, b = false, c = false, h = true } }
+module "site" {
+  source   = "./site"
+  for_each = local.sites
+  name     = each.key
+  tls      = each.value
+}
+file "t" {
+  path    = module.site["b"].page
+  content = %s
+}
+`
+	const site = `
+variable "name" {}
+variable "tls" {}
+file "page" { path = "/page/${var.name}" }
+file "cert" {
+  when = var.tls
+  path = "/cert/${var.name}"
+}
+output "page" { value = file.page.path }
+output "cert" { value = file.cert.path }
+`
+	const cert = `module.site["b"].file.cert`
+	h := *testFacts
+	h.Hostname = "h"
+	const both = cert + `, module.site["c"].file.cert`
+	for content, want := range map[string]struct{ content, disabled, other string }{
+		`join(" ", [for k, tls in local.sites : module.site[k].cert if tls])`:         {content: "/cert/a /cert/h"},
+		`module.site[host.hostname].cert`:                                             {content: "/cert/h"},
+		`local.sites["b"] ? module.site["b"].cert : "none"`:                           {content: "none"},
+		`join(" ", [for k in ["b", "a"] : local.sites[k] ? module.site[k].cert : k])`: {content: "b /cert/a"},
+		`join(" ", [for k, tls in local.sites : module.site[k]["cert"] if tls])`:      {content: "/cert/a /cert/h"},
+		`jsonencode([for k, tls in local.sites : module.site[k] if tls && k != "h"])`: {content: `[{"cert":"/cert/a","page":"/page/a"}]`},
+		`join(" ", [for o in ["cert", "page"] : module.site[host.hostname][o]])`:      {content: "/cert/h /page/h"},
+		`module.site["b"].cert`:                                         {disabled: cert},
+		`join(" ", [for k in ["a", "b"] : module.site[k].cert])`:        {disabled: cert},
+		`join(" ", [for k in keys(local.sites) : module.site[k].cert])`: {disabled: both},
+		`jsonencode([for k in ["a", "b"] : module.site[k]])`:            {disabled: cert},
+		`jsonencode(keys(module.site["b"]))`:                            {disabled: cert},
+		`join(" ", module.site[*].cert)`:                                {disabled: both},
+		`join(" ", [for k in ["b", "z"] : module.site[k].cert])`:        {other: "Invalid index; The given key does not identify an element in this collection value."},
+		`jsonencode(module.site)`:                                       {disabled: both},
+	} {
+		files := map[string]string{"config/main.hcl": fmt.Sprintf(main, content), "config/site/main.hcl": site}
+		if want.disabled != "" {
+			if got := failed(t, files, Options{Facts: &h}); !strings.HasSuffix(got, ": file.t refers to "+want.disabled+", which is disabled; ") {
+				t.Errorf("%s: %q, want %s", content, got, want.disabled)
+			}
+			continue
+		}
+		if want.other != "" {
+			if got := failed(t, files, Options{Facts: &h}); !strings.HasSuffix(got, want.other) || strings.Contains(got, "\n") {
+				t.Errorf("%s: %q, want only %q", content, got, want.other)
+			}
+			continue
+		}
+		if got := spec(t, loaded(t, files, Options{Facts: &h}), "file.t")["content"]; got != want.content {
+			t.Errorf("%s: %q, want %q", content, got, want.content)
+		}
+	}
+}
+
+// What is disabled in a value that is passed on has its name where it is used.
+func TestDisabledInsidePassedValues(t *testing.T) {
+	files := map[string]string{
+		"config/main.hcl": `
+module "m" { source = "./m" }
+module "user" {
+  source = "./user"
+  each   = module.m.each
+}
+`,
+		"config/m/main.hcl": `
+file "each" {
+  for_each = { on = true, off = false }
+  when     = each.value
+  path     = "/${each.key}"
+}
+output "each" { value = file.each }
+`,
+		"config/user/main.hcl": `
+variable "each" { type = any }
+locals { list = { it = var.each } }
+file "x" { path = "${local.list.it["on"].path}/x" }
+`,
+	}
+	if got := spec(t, loaded(t, files, Options{}), "module.user.file.x")["path"]; got != "/on/x" {
+		t.Error(got)
+	}
+	files["config/user/main.hcl"] = strings.ReplaceAll(files["config/user/main.hcl"], `"on"`, `"off"`)
+	want := `config/user/main.hcl:4,19-51: module.user.file.x refers to module.m.file.each["off"], which is disabled; `
+	for _, facts := range []*facts.Facts{testFacts, nil} {
+		if got := failed(t, files, Options{Facts: facts}); got != want {
+			t.Errorf("%q, want %q", got, want)
+		}
+	}
+}
+
 // What uses a disabled value inside a module says where.
 func TestDisabledInputs(t *testing.T) {
 	got := failed(t, map[string]string{
@@ -600,6 +760,59 @@ func TestDisabledInputs(t *testing.T) {
 	}, Options{Facts: testFacts})
 	if want := `config/m/main.hcl:2,1-10: module.m["k"].file.in refers to file.off, which is disabled; `; got != want {
 		t.Errorf("%q, want %q", got, want)
+	}
+}
+
+// What uses something with an error is not said to use something disabled, and
+// what does not is checked all the same.
+func TestUsersOfAnError(t *testing.T) {
+	const mode = `: mode "9" must be four octal digits, such as "0644"`
+	const module = `
+variable "in" { default = "" }
+file "x" {
+  path    = "/x"
+  mode    = "9"
+  content = var.in
+}
+file "each" {
+  for_each = { good = "0644", bad = "9" }
+  path     = "/${each.key}"
+  mode     = each.value
+}
+output "x" { value = file.x.path }
+output "each" { value = file.each }
+output "bad" { value = file.each["bad"].path }
+output "good" { value = file.each["good"].path }
+`
+	const inModule = "config/m/main.hcl:3,1-9: module.m.file.x" + mode + "\nconfig/m/main.hcl:8,1-12: module.m.file.each" + mode
+	for name, c := range map[string]struct{ src, want string }{
+		"an attribute": {"file \"x\" {\n path = \"/x\"\n mode = \"9\"\n}\nfile \"t\" { path = \"${file.x.path}/t\" }\nfile \"u\" { path = file.t.path }",
+			"config/main.hcl:1,1-9: file.x" + mode},
+		"an instance": {"file \"x\" {\n for_each = [\"0644\", \"9\"]\n path = \"/x${each.key}\"\n mode = each.key\n}\nfile \"t\" { path = file.x[\"9\"].path }",
+			"config/main.hcl:1,1-9: file.x" + mode},
+		"for_each": {"file \"x\" {\n for_each = 1\n path = \"/x\"\n}\nfile \"t\" { path = file.x[\"9\"].path }\nfile \"u\" {\n for_each = file.x\n path = \"/u\"\n}",
+			"config/main.hcl:2,13-14: for_each: must be a map, or a set or list of strings, not number"},
+		"when": {"file \"x\" {\n path = \"/x\"\n mode = \"9\"\n}\nfile \"t\" {\n when = file.x.path == \"/x\"\n path = \"/t\"\n}",
+			"config/main.hcl:1,1-9: file.x" + mode},
+		"the for_each of a call": {"file \"x\" {\n path = \"/x\"\n mode = \"9\"\n}\nmodule \"n\" {\n source = \"./n\"\n for_each = [file.x.path]\n}",
+			"config/main.hcl:1,1-9: file.x" + mode},
+		"an output":             {"module \"m\" { source = \"./m\" }\nfile \"t\" { path = module.m.x }", inModule},
+		"an output's attribute": {"module \"m\" { source = \"./m\" }\nfile \"t\" { path = module.m.each[\"bad\"].path }", inModule},
+		"an output's instance":  {"module \"m\" { source = \"./m\" }\nfile \"t\" { path = module.m.bad }", inModule},
+		"through an input": {"file \"x\" {\n path = \"/x\"\n mode = \"9\"\n}\nmodule \"n\" {\n source = \"./n\"\n in = file.x.path\n}\nfile \"t\" { path = module.n.in }",
+			"config/main.hcl:1,1-9: file.x" + mode},
+		"another error": {"module \"m\" { source = \"./m\" }\nfile \"t\" {\n path = module.m.good\n mode = \"8\"\n}",
+			inModule + "\n" + strings.Replace("config/main.hcl:2,1-9: file.t"+mode, "9\"", "8\"", 1)},
+		"and something disabled": {"file \"x\" {\n path = \"/x\"\n mode = \"9\"\n}\nfile \"off\" {\n when = false\n path = \"/off\"\n}\nfile \"t\" { path = \"${file.x.path}${file.off.path}\" }",
+			"config/main.hcl:1,1-9: file.x" + mode + "\nconfig/main.hcl:9,1-9: file.t refers to file.off, which is disabled"},
+	} {
+		files := map[string]string{"config/main.hcl": c.src, "config/m/main.hcl": module,
+			"config/n/main.hcl": "variable \"in\" { default = \"/in\" }\nfile \"in\" { path = var.in }\noutput \"in\" { value = var.in }"}
+		for _, facts := range []*facts.Facts{testFacts, nil} {
+			got := strings.Split(strings.ReplaceAll(failed(t, files, Options{Facts: facts})+"\n", "; \n", "\n"), "\n")
+			slices.Sort(got)
+			same(t, name, got[1:], strings.Split(c.want, "\n"))
+		}
 	}
 }
 

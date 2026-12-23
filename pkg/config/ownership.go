@@ -284,7 +284,7 @@ func (l *loader) declared(addr graph.Address) *decl {
 	}
 	if last.Keyed && !slices.ContainsFunc(frames, func(f *frame) bool {
 		all, _ := f.blocks[b].pick(last)
-		return len(all) > 0
+		return slices.ContainsFunc(all, func(r *instance) bool { return !r.unsure })
 	}) {
 		return nil
 	}

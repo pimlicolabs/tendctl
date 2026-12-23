@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/hashicorp/hcl/v2"
@@ -90,7 +91,9 @@ type files struct {
 	within string
 }
 
-// resolve returns where path is, and refuses what is not within f.
+// resolve returns where path is, and refuses what is not within f. In a module
+// it returns the path without links that it checked, so that nothing else can
+// be read.
 func (f files) resolve(path string) (string, error) {
 	at := path
 	if !filepath.IsAbs(path) {
@@ -106,22 +109,28 @@ func (f files) resolve(path string) (string, error) {
 	if rel, err := filepath.Rel(f.within, real); err != nil || !filepath.IsLocal(rel) {
 		return "", fmt.Errorf("%s is outside the directory of the module, %s, and a module reads only its own files: pass the content in from the call", path, f.dir)
 	}
-	return at, nil
+	return real, nil
 }
 
-// realPath follows the symbolic links in path. Where path stops to exist, the
-// rest is taken as it is.
+// realPath returns the absolute path without links that path leads to. As when
+// it is opened, a .. goes up from where the links before it lead, the working
+// directory's included, so path is not cleaned before. Where path stops to
+// exist, the rest is taken as it is.
 func realPath(path string) (string, error) {
-	path, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		path = wd + "/" + path
 	}
 	real, err := filepath.EvalSymlinks(path)
-	if parent := filepath.Dir(path); err != nil && parent != path {
-		real, err = realPath(parent)
-		return filepath.Join(real, filepath.Base(path)), err
+	if err == nil || path == "/" {
+		return real, err
 	}
-	return real, err
+	parent, name := filepath.Split(strings.TrimRight(path, "/"))
+	real, err = realPath(parent)
+	return filepath.Join(real, name), err
 }
 
 func envFunc(partial bool) function.Function {

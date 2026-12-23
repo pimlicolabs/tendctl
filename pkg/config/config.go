@@ -29,7 +29,7 @@
 package config
 
 import (
-	"slices"
+	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -102,16 +102,18 @@ type loader struct {
 	order []node
 	host  cty.Value
 	diags hcl.Diagnostics
+	// seen has the text of each of diags, as failIn compares them.
+	seen map[string]bool
 }
 
 // Load parses and evaluates the config.
 func Load(opts Options) (*Result, hcl.Diagnostics) {
 	l := &loader{
 		Options: opts, partial: opts.Facts == nil, parser: hclparse.NewParser(),
-		modules: map[string]*module{}, providerOf: map[string]string{},
+		modules: map[string]*module{}, providerOf: map[string]string{}, seen: map[string]bool{},
 	}
 	g := l.load()
-	return &Result{Graph: g, Files: l.parser.Files()}, once(l.diags)
+	return &Result{Graph: g, Files: l.parser.Files()}, l.diags
 }
 
 // load runs the phases and returns the graph, or nil after an error in any
@@ -126,20 +128,44 @@ func (l *loader) load() *graph.Graph {
 	return l.graph()
 }
 
-// fail reports errors, or warnings.
-func (l *loader) fail(diags ...*hcl.Diagnostic) { l.diags = append(l.diags, diags...) }
+// fail reports errors, or warnings, but not what was reported before: an
+// expression is evaluated for every instance, and a module declared for every
+// call.
+func (l *loader) fail(diags ...*hcl.Diagnostic) { l.failIn("", diags...) }
+
+// failIn is fail for what is wrong in the module at an address, or in the config
+// that is run when that is empty. A mistake in the files of a module is in every
+// copy of it: what differs only in the address is reported for the first.
+func (l *loader) failIn(module string, diags ...*hcl.Diagnostic) {
+	for _, d := range diags {
+		if d == reported {
+			continue
+		}
+		text := d.Error()
+		if same, ok := d.Extra.(sameMistake); ok {
+			text = d.Subject.String() + string(same)
+		}
+		if module != "" {
+			for _, name := range graph.Names(module) {
+				text = strings.ReplaceAll(text, name, graph.ModuleType)
+			}
+		}
+		if !l.seen[text] {
+			l.seen[text] = true
+			l.diags = append(l.diags, d)
+		}
+	}
+}
+
+// sameMistake is the Extra of an error that names the instance of something
+// else, of which every instance of what has the error can name another one. It
+// is what such errors have in common.
+type sameMistake string
+
+// reported stands for an error that was reported where it is: what uses
+// something with an error has one too, but nothing of its own to say.
+var reported = &hcl.Diagnostic{Severity: hcl.DiagError}
 
 func errDiag(msg string, rng *hcl.Range) *hcl.Diagnostic {
 	return &hcl.Diagnostic{Severity: hcl.DiagError, Summary: msg, Subject: rng}
-}
-
-// once leaves out what is reported again: an expression is evaluated for every
-// instance, and a module declared for every call.
-func once(diags hcl.Diagnostics) hcl.Diagnostics {
-	seen := map[string]bool{}
-	return slices.DeleteFunc(diags, func(d *hcl.Diagnostic) bool {
-		text := d.Error()
-		defer func() { seen[text] = true }()
-		return seen[text]
-	})
 }
