@@ -62,9 +62,8 @@ package before the repository.
 ## Several packages at once
 
 `apt_package` resources that follow each other in the plan are installed by one
-`apt-get install`, which is much faster than one for each. So are `dnf_package`
-resources, by one `dnf install`. The instances of a `for_each` follow each
-other:
+`apt-get install`, which is much faster than one for each. The instances of a
+`for_each` follow each other:
 
 ```hcl
 apt_package "tools" {
@@ -77,7 +76,10 @@ Each package keeps its own line in the plan and its own record. When the install
 fails, tend goes on with one package at a time, so the error names the package at
 fault. Any other change between two packages, such as a file to write, keeps them
 in separate installs, and so does `depends_on` from one to the other. A package
-from a local file, with `deb` or `rpm`, is always installed by itself.
+from a local file, with `deb`, is always installed by itself.
+
+`dnf_package` resources are installed one by one, since one can bring the
+repository of the next.
 
 ## Pinning versions
 

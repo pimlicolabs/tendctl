@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -158,75 +157,8 @@ func (dnfImpl) Create(c *resource.Ctx, s *DnfPackageSpec, existing *dnfObserved)
 	if err := (dnfImpl{}).Update(c, s, *existing, none); err != nil || s.Absent {
 		return none, err
 	}
-	if batchOf(c, "dnf_package", s.Name).installed(c, s.Name) {
-		return none, nil // by its name, so dnf has it as user-installed
-	}
 	// Adopted, or brought in by an earlier resource of this apply.
 	return none, dnfKeep(c, s.Name)
-}
-
-// CreateBatch installs packages with one dnf install: those from a
-// repository, at a version or not, up to the first that comes from an rpm file
-// or is there by now. When it fails, dnfTransact undoes it: each package's own
-// Create then starts from the host as it was. So it does when one of them
-// brings a repository, such as epel-release: dnf chose the packages after it
-// without that repository, and may have taken another version of one.
-func (dnfImpl) CreateBatch(c *resource.Ctx, specs []*DnfPackageSpec) (int, error) {
-	var names, args []string
-	for _, s := range specs {
-		if s.RPM != "" {
-			break
-		}
-		_, ok, err := rpmInstalled(c, s.Name)
-		if err != nil {
-			return 0, err
-		}
-		if ok {
-			break
-		}
-		names, args = append(names, s.Name), append(args, dnfVersioned(s))
-	}
-	if len(names) < 2 {
-		return 0, nil
-	}
-	if err := dnfMakecache(c, false); err != nil {
-		return 0, err
-	}
-	// A query that ended well as the run was stopped does not start this.
-	if err := c.Err(); err != nil {
-		return 0, err
-	}
-	repos := dnfRepoFiles()
-	err := dnfTransact(c, func() error {
-		for _, name := range names {
-			if err := dnfNamed(c, name); err != nil {
-				return err
-			}
-		}
-		if more := without(dnfRepoFiles(), repos); len(more) > 0 {
-			return fmt.Errorf("the packages bring a repository that others may come from: %s", strings.Join(more, ", "))
-		}
-		return nil
-	}, args...)
-	newBatch(c, "dnf_package", names, err != nil)
-	if err != nil && c.Err() == nil {
-		c.Logf("going on with one package at a time: %v", err)
-	}
-	return len(names), err
-}
-
-// dnfRepoDirs are the directories dnf reads repositories from: reposdir's
-// default in dnf 4 and dnf5. A var so tests can point it elsewhere.
-var dnfRepoDirs = []string{"/etc/yum.repos.d", "/etc/yum/repos.d", "/etc/distro.repos.d", "/usr/share/dnf5/repos.d"}
-
-// dnfRepoFiles lists the files in dnfRepoDirs.
-func dnfRepoFiles() []string {
-	var files []string
-	for _, dir := range dnfRepoDirs {
-		m, _ := filepath.Glob(dir + "/*.repo") // fails for a malformed pattern only
-		files = append(files, m...)
-	}
-	return files
 }
 
 func (dnfImpl) Update(c *resource.Ctx, s *DnfPackageSpec, current dnfObserved, _ struct{}) error {
@@ -464,38 +396,28 @@ func dnfRun(c *resource.Ctx, args ...string) error {
 }
 
 // dnfInstall installs, upgrades or downgrades the package to the spec:
-// from its rpm file, to its version, or the newest, with dnfTransact.
+// from its rpm file, to its version, or the newest. A failed install
+// leaves the packages as they were: when dnf fails, or check (if not nil)
+// fails after it, dnfUndo undoes the transaction dnf ran.
 func dnfInstall(c *resource.Ctx, s *DnfPackageSpec, check func() error) error {
 	if err := dnfMakecache(c, false); err != nil {
 		return err
 	}
-	if s.RPM != "" {
+	arg := s.Name
+	switch {
+	case s.RPM != "":
 		if err := checkRPMFile(c, s); err != nil {
 			return err
 		}
-		return dnfTransact(c, check, s.RPM)
+		arg = s.RPM
+	case s.Version != "":
+		arg = nevr(s.Name, s.Version)
 	}
-	return dnfTransact(c, check, dnfVersioned(s))
-}
-
-// dnfVersioned is s's package as dnf install takes it at s's version.
-func dnfVersioned(s *DnfPackageSpec) string {
-	if s.Version != "" {
-		return nevr(s.Name, s.Version)
-	}
-	return s.Name
-}
-
-// dnfTransact installs args, packages or rpm files, in one transaction. A
-// failed one leaves the packages as they were: when dnf fails, or check (if
-// not nil) fails after it, dnfUndo undoes the transaction dnf ran.
-func dnfTransact(c *resource.Ctx, check func() error, args ...string) error {
 	// The comment marks the transaction in dnf's history, where dnfUndo
 	// finds it.
 	comment := fmt.Sprintf("tend %d", time.Now().UnixNano())
-	pkgs := strings.Join(args, " ")
-	c.Logf("dnf install %s", pkgs)
-	_, err := dnf(c, append([]string{"--comment=" + comment, "install"}, args...)...)
+	c.Logf("dnf install %s", arg)
+	_, err := dnf(c, "--comment="+comment, "install", arg)
 	if err == nil && check != nil {
 		err = check()
 	}
@@ -503,7 +425,7 @@ func dnfTransact(c *resource.Ctx, check func() error, args ...string) error {
 		return nil
 	}
 	if undoErr := dnfUndo(c, comment); undoErr != nil {
-		return errors.Join(err, fmt.Errorf("undoing the install of %s: %w", pkgs, undoErr))
+		return errors.Join(err, fmt.Errorf("undoing the install of %s: %w", arg, undoErr))
 	}
 	return err
 }

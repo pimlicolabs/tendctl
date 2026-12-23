@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 // fakeAptHost puts apt and dpkg tools first on PATH that work on a package
@@ -79,25 +77,6 @@ n=${2%%:*}; case $1 in hold) touch held/$n;; unhold) rm -f held/$n;; esac`,
 	return dir, log
 }
 
-// createAll creates specs as the engine does, up to the first error: a batch
-// where one is to begin, then each.
-func createAll[S, O any](c *resource.Ctx, impl interface {
-	resource.Impl[S, O, struct{}]
-	resource.Batcher[S]
-}, read func(s *S) *O, specs []*S) (failed int, err error) {
-	batched := 0
-	for i, s := range specs {
-		if i >= batched && len(specs)-i > 1 {
-			n, _ := impl.CreateBatch(c, specs[i:])
-			batched = i + n
-		}
-		if _, err := impl.Create(c, s, read(s)); err != nil {
-			return i, err
-		}
-	}
-	return -1, nil
-}
-
 func TestAptPackageBatch(t *testing.T) {
 	pkg := func(name string) *AptPackageSpec { return &AptPackageSpec{Name: name} }
 	for _, tc := range []struct {
@@ -151,16 +130,31 @@ func TestAptPackageBatch(t *testing.T) {
 			writeFiles(t, dir, tc.files)
 			var logs []string
 			c := busyCtx(context.Background(), &logs)
-			failed, err := createAll(c, aptImpl{}, func(s *AptPackageSpec) *aptObserved {
-				lines, err := dpkgQuery(c, s.Name)
-				if err != nil {
-					t.Fatal(err)
+			// As the engine does: a batch where one is to begin, then each,
+			// up to the first error.
+			batched, failed := 0, 0
+			var err error
+			for i, s := range tc.specs {
+				if i >= batched && len(tc.specs)-i > 1 {
+					n, _ := aptImpl{}.CreateBatch(c, tc.specs[i:])
+					batched = i + n
 				}
-				if !anyInstalled(lines) {
-					return nil
+				lines, qerr := dpkgQuery(c, s.Name)
+				if qerr != nil {
+					t.Fatal(qerr)
 				}
-				return &aptObserved{Hold: lines[0].held(), Version: map[bool]string{true: lines[0].Version}[s.Version != ""]}
-			}, tc.specs)
+				var existing *aptObserved
+				if anyInstalled(lines) {
+					existing = &aptObserved{Hold: lines[0].held()}
+					if s.Version != "" {
+						existing.Version = lines[0].Version
+					}
+				}
+				if _, err = (aptImpl{}).Create(c, s, existing); err != nil {
+					failed = i
+					break
+				}
+			}
 			if tc.err == "" && err != nil {
 				t.Fatal(err)
 			}
@@ -178,68 +172,6 @@ func TestAptPackageBatch(t *testing.T) {
 				if !slices.Contains(logs, l) {
 					t.Errorf("logs %q, want %q", logs, l)
 				}
-			}
-		})
-	}
-}
-
-func TestDnfPackageBatch(t *testing.T) {
-	pkg := func(name string) *DnfPackageSpec { return &DnfPackageSpec{Name: name} }
-	for _, tc := range []struct {
-		name  string
-		specs []*DnfPackageSpec
-		files map[string]string
-		want  []string
-		err   string // "<package>: <a part of its error>"
-	}{
-		{name: "all", specs: []*DnfPackageSpec{pkg("a"), {Name: "b", Version: "1.0-1"}, pkg("c")},
-			want: []string{"makecache --refresh", "install a b-0:1.0-1 c"}},
-		{name: "one an earlier package brought", specs: []*DnfPackageSpec{pkg("a"), pkg("b"), pkg("c")},
-			files: map[string]string{"db/a": "dependency"},
-			want:  []string{"mark install a", "makecache --refresh", "install b c"}},
-		{name: "one there is not", specs: []*DnfPackageSpec{pkg("a"), pkg("b"), pkg("c")},
-			files: map[string]string{"unavailable/b": ""},
-			want:  []string{"makecache --refresh", "install a b c", "install a", "install b"}, err: "b: Unable to find a match: b"},
-		{name: "one that fails", specs: []*DnfPackageSpec{pkg("a"), pkg("b"), pkg("c")},
-			files: map[string]string{"fails/b": "lib"},
-			want: []string{"makecache --refresh", "install a b c", "remove --noautoremove a-0:1.0-1.noarch lib-0:1.0-1.noarch c-0:1.0-1.noarch",
-				"install a", "install b", "remove --noautoremove lib-0:1.0-1.noarch"}, err: "b: Transaction failed"},
-		{name: "a capability", specs: []*DnfPackageSpec{pkg("a"), pkg("wget")},
-			files: map[string]string{"provides/wget": "wget2-wget\n"},
-			want: []string{"makecache --refresh", "install a wget", "remove --noautoremove a-0:1.0-1.noarch wget2-wget-0:1.0-1.noarch",
-				"install a", "install wget", "remove --noautoremove wget2-wget-0:1.0-1.noarch"}, err: `wget: no package is named "wget"`},
-		{name: "a file", specs: []*DnfPackageSpec{pkg("a"), pkg("b"), {Name: "c", RPM: "/c.rpm"}},
-			want: []string{"makecache --refresh", "install a b"}, err: "c: /c.rpm"},
-		{name: "one that brings a repository", specs: []*DnfPackageSpec{pkg("a"), pkg("release"), pkg("z")},
-			files: map[string]string{"repos/release": "extra"},
-			want: []string{"makecache --refresh", "install a release z", "remove --noautoremove a-0:1.0-1.noarch release-0:1.0-1.noarch z-0:1.0-1.noarch",
-				"install a", "install release", "install z"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir, log := fakeRPMHost(t)
-			defer func(dirs []string) { dnfRepoDirs = dirs }(dnfRepoDirs)
-			dnfRepoDirs = []string{filepath.Join(dir, "yum.repos.d")}
-			writeFiles(t, dir, tc.files)
-			var logs []string
-			c := busyCtx(context.Background(), &logs)
-			failed, err := createAll(c, dnfImpl{}, func(s *DnfPackageSpec) *dnfObserved {
-				evr, ok, err := rpmInstalled(c, s.Name)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !ok {
-					return nil
-				}
-				return &dnfObserved{Version: observedVersion(s.Version, evr)}
-			}, tc.specs)
-			if tc.err == "" && err != nil {
-				t.Fatal(err)
-			}
-			if name, part, _ := strings.Cut(tc.err, ": "); tc.err != "" && (err == nil || tc.specs[failed].Name != name || !strings.Contains(err.Error(), part)) {
-				t.Errorf("spec %d: err %v, want %q", failed, err, tc.err)
-			}
-			if got := dnfCalls(t, log); !slices.Equal(got, tc.want) {
-				t.Errorf("commands\n got %q\nwant %q", got, tc.want)
 			}
 		})
 	}

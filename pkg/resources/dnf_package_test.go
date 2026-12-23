@@ -332,19 +332,18 @@ func TestUndoSteps(t *testing.T) {
 // dir/needs/<package> (a name or NEVRA, as rpm -e is given it) the NEVRA of
 // an installed package that needs it. dir/unused/<package> lists the
 // dependencies dnf remove of it takes along. dnf
-// install installs for each argument the package named in dir/takes/<argument>,
+// install of an argument installs the package named in dir/takes/<argument>,
 // else the first provider of it as a capability, else the package of that
 // name, and writes the transaction, with its comment, to dir/history, which
 // dnf history info prints. When dir/fails/<package> exists, the install
 // installs the packages it lists, then fails, as when the package's %pre
 // fails; when dir/unavailable/<argument> exists, it fails at once, as when
-// no repository has it. dir/repos/<package> names the repository file it puts
-// in dir/yum.repos.d. It returns the file the dnf commands that change the
+// no repository has it. It returns the file the dnf commands that change the
 // host are logged to, a line each.
 func fakeRPMHost(t *testing.T) (dir, dnfLog string) {
 	t.Helper()
 	dir = t.TempDir()
-	for _, d := range []string{"db", "provides", "needs", "takes", "fails", "unavailable", "unused", "repos", "yum.repos.d"} {
+	for _, d := range []string{"db", "provides", "needs", "takes", "fails", "unavailable", "unused"} {
 		if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -391,32 +390,20 @@ case "$1" in --comment=*) comment=${1#--comment=}; shift ;; esac
 case "$1 $2" in "remove --assumeno") ;; makecache*|install*|remove*|mark*) echo "$*" >> ` + dnfLog + ` ;; esac
 case "$1" in
 install)
-	shift
-	for a in "$@"; do
-		if test -e $d/unavailable/$a; then echo "No match for argument: $a"; echo "Error: Unable to find a match: $a"; exit 1; fi
-	done
-	new= failed=
-	for a in "$@"; do
-		p=${a%-0:1.0-1}
-		if test -e $d/takes/$a; then p=$(cat $d/takes/$a); elif test -e $d/provides/$a; then p=$(head -1 $d/provides/$a); fi
-		test -e $db/$p || new="$new $p"
-	done
-	test -n "$new" || exit 0
+	a=$2
+	if test -e $d/unavailable/$a; then echo "No match for argument: $a"; echo "Error: Unable to find a match: $a"; exit 1; fi
+	p=$a
+	if test -e $d/takes/$a; then p=$(cat $d/takes/$a); elif test -e $d/provides/$a; then p=$(head -1 $d/provides/$a); fi
+	test -e $db/$p && exit 0
 	printf 'Transaction ID : 1\nComment        : %s\nPackages Altered:\n' "$comment" > $d/history
-	for p in $new; do
-		if test -e $d/fails/$p; then
-			for q in $(cat $d/fails/$p); do echo dependency > $db/$q; printf '    Install %s-1.0-1.noarch @fake\n' $q >> $d/history; done
-			failed="$failed $p"
-		else
-			echo user > $db/$p
-			test ! -e $d/repos/$p || touch $d/yum.repos.d/$(cat $d/repos/$p).repo
-			printf '    Install %s-1.0-1.noarch @fake\n' $p >> $d/history
-		fi
-	done
-	for p in $failed; do
+	if test -e $d/fails/$p; then
+		for q in $(cat $d/fails/$p); do echo dependency > $db/$q; printf '    Install %s-1.0-1.noarch @fake\n' $q >> $d/history; done
 		printf ' ** Install %s-1.0-1.noarch @fake\nScriptlet output:\n   1 error: %%prein(%s-1.0-1.noarch) scriptlet failed, exit status 1\n' $p $p >> $d/history
-	done
-	test -z "$failed" || { echo "Error: Transaction failed"; exit 1; } ;;
+		echo "Error: Transaction failed"
+		exit 1
+	fi
+	echo user > $db/$p
+	printf '    Install %s-1.0-1.noarch @fake\n' $p >> $d/history ;;
 remove)
 	shift; test "$1" = --noautoremove && shift
 	if test "$1" = --assumeno; then

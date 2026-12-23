@@ -239,7 +239,8 @@ func (aptImpl) CreateBatch(c *resource.Ctx, specs []*AptPackageSpec) (int, error
 		return 0, err
 	}
 	err := aptInstallPkgs(c, pkgs...)
-	newBatch(c, "apt_package", names, err != nil)
+	batches := aptBatches(c)
+	*batches = append(*batches, aptBatch{names, err != nil})
 	if err != nil {
 		if c.Err() == nil {
 			c.Logf("going on with one package at a time: %v", err)
@@ -255,6 +256,28 @@ func (aptImpl) CreateBatch(c *resource.Ctx, specs []*AptPackageSpec) (int, error
 		}
 	}
 	return len(pkgs), err
+}
+
+// aptBatch is an apt-get install of several packages, for the Create of each,
+// which comes after it.
+type aptBatch struct {
+	names  []string // as the config has them, in order
+	failed bool
+}
+
+// aptBatches lists the batches of this run.
+func aptBatches(c *resource.Ctx) *[]aptBatch {
+	return resource.RunValue[[]aptBatch](c, "apt_package batches")
+}
+
+// aptBatchOf returns the batch the package was in, or a zero one.
+func aptBatchOf(c *resource.Ctx, name string) aptBatch {
+	for _, b := range *aptBatches(c) {
+		if slices.Contains(b.names, name) {
+			return b
+		}
+	}
+	return aptBatch{}
 }
 
 // aptBroken returns the names of the packages on the host that are not fully
@@ -295,8 +318,8 @@ func aptBrought(c *resource.Ctx, target string, names []string) (bool, error) {
 // failed, so that the failure is for another package's Create to report. It
 // is this one's when it brought what is broken, as a package it recommends,
 // and the last one's when nothing says whose it is.
-func aptOthers(c *resource.Ctx, s *AptPackageSpec, target string, b batch) bool {
-	if !b.failed || b.last(s.Name) || c.Err() != nil {
+func aptOthers(c *resource.Ctx, s *AptPackageSpec, target string, b aptBatch) bool {
+	if !b.failed || s.Name == b.names[len(b.names)-1] || c.Err() != nil {
 		return false
 	}
 	p, err := aptLookup(c, s.Name)
@@ -318,9 +341,10 @@ func aptOthers(c *resource.Ctx, s *AptPackageSpec, target string, b batch) bool 
 // that another brought is broken, since dpkg tries that one again each time:
 // the failure is left to the package it is about (aptOthers).
 func aptConverge(c *resource.Ctx, s *AptPackageSpec, cur *aptObserved) error {
-	b := batchOf(c, "apt_package", s.Name)
-	if cur != nil {
-		b.installed(c, s.Name)
+	b := aptBatchOf(c, s.Name)
+	if len(b.names) > 0 && !b.failed && s.Name != b.names[0] {
+		// The first one's log has the command.
+		c.Logf("installed together with %s", b.names[0])
 	}
 	if _, install, _ := aptSteps(s, cur, false); install {
 		// Before the name is looked up, so that it is taken for the
