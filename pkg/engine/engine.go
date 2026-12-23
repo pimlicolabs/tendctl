@@ -691,15 +691,14 @@ func takeLifecycles(st *state.State, g *graph.Graph, items []*item) []string {
 	for _, it := range items {
 		config[it.res.Address()] = it.res.Lifecycle
 	}
+	rules := g.RemovalRules()
 	var touched []string
 	for _, rec := range allRecords(st) {
 		lc, ok := config[rec.Address]
 		switch {
 		case !ok:
 			lc = rec.Lifecycle
-			if on := g.OnRemove(rec.Address); on != "" {
-				lc.OnRemove = on
-			}
+			lc.OnRemove = rules.OnRemove(rec.Address, lc.OnRemove)
 		case st.Resources[rec.Address] != rec:
 			on := lc.OnRemove
 			lc = rec.Lifecycle

@@ -332,7 +332,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	// onRemove is the on_remove that decides about a record whose resource
 	// is removed or replaced: the config's, in the resource itself or a
-	// removed block, before the one it had at the last apply.
+	// removed block, before the one it had at the last apply
+	// (graph.RemovalRules).
+	rules := g.RemovalRules()
 	onRemove := func(rec *state.Record) string {
 		if double[rec] {
 			return graph.OnRemoveForget
@@ -340,10 +342,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		if it := byAddr[rec.Address]; it != nil {
 			return it.res.Lifecycle.OnRemove
 		}
-		if on := g.OnRemove(rec.Address); on != "" {
-			return on
-		}
-		return rec.Lifecycle.OnRemove
+		return rules.OnRemove(rec.Address, rec.Lifecycle.OnRemove)
 	}
 	forgets := func(rec *state.Record) bool { return onRemove(rec) == graph.OnRemoveForget }
 	// What is forgotten is to stay on the host, which a resource that is to be

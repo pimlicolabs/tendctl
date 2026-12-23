@@ -88,7 +88,7 @@ cron_job "backup" {
 		`file.each["x"]`:  graph.OnRemoveForget,
 		"apt_package.foo": "",
 	} {
-		if got := g.OnRemove(addr); got != want {
+		if got := g.RemovalRules().OnRemove(addr, ""); got != want {
 			t.Errorf("%s: %q, want %q", addr, got, want)
 		}
 	}
