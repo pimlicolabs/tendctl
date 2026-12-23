@@ -14,7 +14,7 @@ func TestEstimate(t *testing.T) {
 		// A test without a time counts as the average, here 5 minutes: 20
 		// minutes of work for each image.
 		{88, "8 jobs, 14 droplets, about 6 min, about $0.14"},
-		{1, "8 jobs, 1 droplets, about 42 min, about $0.02"},
+		{1, "8 jobs, 1 droplets, about 42 min, about $0.03"},
 	} {
 		jobs := jobsFor(testsNamed(4), []string{"debian-13", "fedora-45"}, timings)
 		if got := estimate(jobs, tc.limit, timings); got != tc.want {

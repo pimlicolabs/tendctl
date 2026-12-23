@@ -18,7 +18,7 @@ const (
 	perDroplet = 3 * time.Minute
 	// A droplet costs dropletHour an hour by the second, and at least
 	// dropletLeast.
-	dropletHour, dropletLeast = 0.0357, 0.01
+	dropletHour, dropletLeast = 0.0417, 0.01
 )
 
 // job is one test on one image.
