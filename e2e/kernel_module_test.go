@@ -307,6 +307,7 @@ func TestKernelModuleRefused(t *testing.T) {
 			{"", "dummy", `params = { numdummies = "abc" }`, "dummy",
 				[]string{"could not insert 'dummy': Invalid argument"}},
 		} {
+			t.Logf("%s {%s}, modprobe.d has %q", tc.name, tc.attrs, tc.fixture)
 			h.sh("printf '%s\\n' " + quote(tc.fixture) + " > " + conf)
 			err := kmApplyErr(h, h.graph(`
 kernel_module "m" {
@@ -314,17 +315,17 @@ kernel_module "m" {
   `+tc.attrs+`
 }`))
 			if err == nil {
-				t.Fatalf("%s: the apply succeeded", tc.fixture)
+				t.Fatal("the apply succeeded")
 			}
 			for _, w := range tc.want {
 				if !strings.Contains(err.Error(), w) {
-					t.Fatalf("%s: %v, want %q in it", tc.fixture, err, w)
+					t.Fatalf("%v, want %q in it", err, w)
 				}
 			}
 			kmIs(h, kmLoadPath(tc.name), "")
 			kmIs(h, kmProbePath(tc.name), "")
 			if kmLive(h, tc.module) {
-				t.Fatalf("%s: %s was loaded", tc.fixture, tc.module)
+				t.Fatalf("%s was loaded", tc.module)
 			}
 		}
 	})
