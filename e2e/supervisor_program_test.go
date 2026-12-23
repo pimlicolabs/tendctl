@@ -535,6 +535,40 @@ supervisor_program "x" {
 	})
 }
 
+// A program's file that was changed by hand and is ignored is in no text diff,
+// and stays while the program is started again.
+func TestSupervisorProgramIgnoredFile(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.supervisor()
+		cfg := func(sleep string) *graph.Graph {
+			return h.graph(`
+supervisor_program "x" {
+  name    = "tend-ignfile"
+  command = "sleep ` + sleep + `"
+  lifecycle {
+    ignore_changes = ["config_sha256"]
+  }
+}`)
+		}
+		h.apply(cfg("1001"))
+		_, file := supervisorFiles(h, "tend-ignfile")
+		h.sh("echo '; by hand' >> " + file)
+		h.supervisorctl("stop tend-ignfile")
+		p := h.apply(cfg("1001"))
+		if got := heDiffAttrs(p.Changes[0].Diff); !slices.Equal(got, []string{"running"}) || p.Changes[0].TextDiff != "" {
+			t.Errorf("diff %q, text diff:\n%s", got, p.Changes[0].TextDiff)
+		}
+		if got := h.sh("tail -n 1 " + file); got != "; by hand\n" {
+			t.Errorf("file ends with %q", got)
+		}
+		p = h.apply(cfg("1002"))
+		if d := p.Changes[0].TextDiff; !strings.Contains(d, "\n-command=sleep 1001\n+command=sleep 1002\n") || !strings.Contains(d, "\n-; by hand") {
+			t.Errorf("text diff:\n%s", d)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
 // With running ignored, the processes someone stopped or started stay so
 // whatever else changes; those that run are restarted for a change.
 func TestSupervisorProgramIgnoredRunning(t *testing.T) {

@@ -192,7 +192,8 @@ type item struct {
 	deleteFirst *state.Record
 	// settled holds the attributes the lifecycle ignores and the config did
 	// not change, with their desired values: an update leaves them as they
-	// are while it converges the others, and so does a trigger's action.
+	// are while it converges the others, its preview does not show them, and
+	// a trigger's action leaves them too.
 	settled map[string]any
 }
 
@@ -502,7 +503,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 
 		if ch := it.change; ch != nil && (ch.Action == Create || ch.Action == Update || ch.Action == Replace) {
+			c.Ignored = it.settled
 			pv, err := it.typ.Preview(c, it.spec)
+			c.Ignored = nil
 			if err != nil {
 				return nil, fmt.Errorf("%s: preview: %w", addr, err)
 			}

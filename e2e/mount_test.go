@@ -1775,8 +1775,15 @@ mount %q {
 			t.Fatalf("plan: %+v", p)
 		}
 		g := cfg(false, `, "noatime"`)
-		if got := summary(h.apply(g)); got != "mount.entry:update mount.other:update mount.off:update" {
+		p := h.apply(g)
+		if got := summary(p); got != "mount.entry:update mount.other:update mount.off:update" {
 			t.Fatalf("got %s", got)
+		}
+		// Only the entry that the apply writes is shown.
+		for _, ch := range p.Changes {
+			if d := ch.TextDiff; (d != "") != (ch.Address == "mount.off") {
+				t.Errorf("%s: text diff:\n%s", ch.Address, d)
+			}
 		}
 		for _, n := range names[:2] {
 			if got := h.sh("cat /mnt/tend-ign-" + n + "/f"); got != "src\n" {
@@ -1833,8 +1840,9 @@ swap_file "s" {
 			}
 			h.apply(cfg("32M"))
 			h.sh(k.byHand)
-			if got := summary(h.apply(cfg(k.size))); got != "swap_file.s:update" {
-				t.Fatalf("%s: got %s", k.ignored, got)
+			p := h.apply(cfg(k.size))
+			if got := summary(p); got != "swap_file.s:update" || p.Changes[0].TextDiff != "" {
+				t.Fatalf("%s: got %s, text diff:\n%s", k.ignored, got, p.Changes[0].TextDiff)
 			}
 			if got := state(); got != k.after {
 				t.Fatalf("%s: %q, want %q", k.ignored, got, k.after)

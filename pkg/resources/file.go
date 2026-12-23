@@ -113,6 +113,9 @@ func (fileImpl) Desired(c *resource.Ctx, s *FileSpec) (fileObserved, error) {
 }
 
 func (fileImpl) Preview(c *resource.Ctx, s *FileSpec) (resource.Preview, error) {
+	if ignored(c, "sha256") {
+		return resource.Preview{}, nil
+	}
 	// What is at the path now; nothing when it is absent or not a regular
 	// file (another resource type's path, deleted before this is created).
 	var current []byte

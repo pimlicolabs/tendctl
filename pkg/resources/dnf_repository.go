@@ -314,6 +314,9 @@ func (dnfRepoImpl) Desired(c *resource.Ctx, s *DnfRepositorySpec) (dnfRepoObserv
 // shows none when a resource hides the file's content (Ctx.Secret) or the
 // file it replaces holds credentials.
 func (dnfRepoImpl) Preview(c *resource.Ctx, s *DnfRepositorySpec) (resource.Preview, error) {
+	if ignored(c, "repo_sha256") {
+		return resource.Preview{}, nil
+	}
 	old, _, err := readText(s.repoPath())
 	if err != nil {
 		return resource.Preview{}, err

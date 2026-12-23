@@ -68,17 +68,18 @@ type Ctx struct {
 	// apply has made every resource: a failure before that does not forget
 	// that it is tend's, and the next apply runs the Delete again.
 	Left bool
-	// Ignored holds, while a resource is updated or its trigger runs, its
-	// attributes that the lifecycle ignores (ignore_changes) and the config
-	// did not change, with the values Desired gave when planning: Update and
-	// Trigger must leave them as they are. One that Desired left out is in it
-	// too, as nil, also when the spec does not manage it at all. Update's
-	// current has these values too, so an Update that converges what differs
-	// between current and the spec leaves them alone. One that reads the host
-	// again to know what it wants must look here: an earlier resource of the
-	// run can have changed that, as by making a file or upgrading an
-	// interpreter. What else differs from the spec by then, an earlier resource
-	// of the run changed, or, since Update's current was read, someone else.
+	// Ignored holds, while a resource is updated, the update is previewed or
+	// its trigger runs, its attributes that the lifecycle ignores
+	// (ignore_changes) and the config did not change, with the values Desired
+	// gave when planning: Update and Trigger must leave them as they are, and
+	// Preview shows no change to them. One that Desired left out is in it too,
+	// as nil, also when the spec does not manage it at all. Update's current
+	// has these values too, so an Update that converges what differs between
+	// current and the spec leaves them alone. One that reads the host again to
+	// know what it wants must look here: an earlier resource of the run can
+	// have changed that, as by making a file or upgrading an interpreter. What
+	// else differs from the spec by then, an earlier resource of the run
+	// changed, or, since Update's current was read, someone else.
 	Ignored map[string]any
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
@@ -390,7 +391,8 @@ type Preview struct {
 }
 
 // Previewer is implemented by resource types whose changes have content
-// worth reviewing, such as a file's text.
+// worth reviewing, such as a file's text. Preview shows what Update or Create
+// will write: no change to an attribute in c.Ignored.
 type Previewer[S any] interface {
 	Preview(c *Ctx, s *S) (Preview, error)
 }

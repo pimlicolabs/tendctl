@@ -149,12 +149,20 @@ func (hostsEntryImpl) Read(c *resource.Ctx, s *HostsEntrySpec) (hostsEntryObserv
 // Conceal shows the lines as digests when a resource hides one of the files
 // they are in, but for the entry the config itself says in clear.
 func (i hostsEntryImpl) Conceal(c *resource.Ctx, _, to *HostsEntrySpec, o hostsEntryObserved) hostsEntryObserved {
-	files, _ := i.ManagedPaths(c, to) // an error fails the plan before this
-	if !slices.ContainsFunc(files, func(f string) bool { return c.Secret[f] }) {
+	hide, _ := i.hides(c, to) // an error fails the plan before this
+	if !hide {
 		return o
 	}
 	want := to.rule().Want
 	return hostsEntryObserved{Lines: concealLines(o.Lines, want), TemplateLines: concealLines(o.TemplateLines, want)}
+}
+
+// hides reports whether a resource hides one of the files the entry is in.
+// Plans then show the text of neither: cloud-init renders /etc/hosts from the
+// template, so a line of the one is in the other too.
+func (i hostsEntryImpl) hides(c *resource.Ctx, s *HostsEntrySpec) (bool, error) {
+	files, err := i.ManagedPaths(c, s)
+	return slices.ContainsFunc(files, func(f string) bool { return c.Secret[f] }), err
 }
 
 func (hostsEntryImpl) Desired(c *resource.Ctx, s *HostsEntrySpec) (hostsEntryObserved, error) {
@@ -172,9 +180,13 @@ func (hostsEntryImpl) Desired(c *resource.Ctx, s *HostsEntrySpec) (hostsEntryObs
 
 // Preview shows the edit of /etc/hosts, then that of the template when
 // cloud-init renders from it.
-func (hostsEntryImpl) Preview(c *resource.Ctx, s *HostsEntrySpec) (resource.Preview, error) {
+func (i hostsEntryImpl) Preview(c *resource.Ctx, s *HostsEntrySpec) (resource.Preview, error) {
+	hide, err := i.hides(c, s)
+	if err != nil {
+		return resource.Preview{}, err
+	}
 	r := s.rule()
-	p, err := namesPreview(c, hostsPath, r)
+	p, err := namesPreview(c, hostsPath, "lines", r, hide)
 	if err != nil {
 		return resource.Preview{}, err
 	}
@@ -182,23 +194,24 @@ func (hostsEntryImpl) Preview(c *resource.Ctx, s *HostsEntrySpec) (resource.Prev
 	if err != nil || !managed {
 		return p, err
 	}
-	tp, err := namesPreview(c, template, r)
+	tp, err := namesPreview(c, template, "template_lines", r, hide)
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	if p.Sensitive || tp.Sensitive {
-		return resource.Preview{Sensitive: true}, nil
-	}
-	return resource.Preview{TextDiff: p.TextDiff + tp.TextDiff}, nil
+	return resource.Preview{TextDiff: p.TextDiff + tp.TextDiff, Sensitive: p.Sensitive || tp.Sensitive}, nil
 }
 
-// namesPreview is the Preview of converging the file at path to r.
-func namesPreview(c *resource.Ctx, path string, r nameRule) (resource.Preview, error) {
+// namesPreview is the Preview of converging the file at path, whose lines are
+// observed as attr, to r, without its text when hide is set.
+func namesPreview(c *resource.Ctx, path, attr string, r nameRule, hide bool) (resource.Preview, error) {
+	if ignored(c, attr) {
+		return resource.Preview{}, nil
+	}
 	current, _, err := readText(path)
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	return textPreview(path, current, convergeNames(current, r), hidden(c, path)), nil
+	return textPreview(path, current, convergeNames(current, r), hide), nil
 }
 
 func (hostsEntryImpl) Create(c *resource.Ctx, s *HostsEntrySpec, _ *hostsEntryObserved) (hostsEntryData, error) {

@@ -373,6 +373,41 @@ func TestIgnoreChangesOfAnAttributeMadeInTheRun(t *testing.T) {
 	}
 }
 
+// previewedKV shows, as the text of a change, what its Preview is told is
+// ignored.
+type previewedKV struct{ kvImpl }
+
+func (k previewedKV) Preview(c *resource.Ctx, s *kvSpec) (resource.Preview, error) {
+	return resource.Preview{TextDiff: fmt.Sprint(c.Ignored)}, nil
+}
+
+// A preview is told what the update leaves alone: what the lifecycle ignores
+// and the config did not change, and nothing where the resource is made.
+func TestIgnoreChangesForPreview(t *testing.T) {
+	f := newFixture(t)
+	f.use(false, previewedKV{f.kv()})
+	spec := func(value string, attrs ...string) graph.Resource {
+		r, err := graph.New("kv", "a", kvSpec{Key: "k1", Value: value, Attributes: attrs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Lifecycle.IgnoreChanges = []string{"value"}
+		return r
+	}
+	step := func(p *Plan, action, told string) {
+		t.Helper()
+		if got := actions(p); got != action || p.Changes[0].TextDiff != told {
+			t.Fatalf("got %s, told %+v; want %s, told %s", got, p.Changes, action, told)
+		}
+	}
+	step(f.apply(spec("v1", "x")), "kv.a:create", "map[]")
+	f.host["k1"] = "by hand"
+	step(f.apply(spec("v1", "y")), "kv.a:update", "map[value:v1]")
+	step(f.plan(spec("v2", "z")), "kv.a:update", "map[]")
+	delete(f.host, "k1")
+	step(f.plan(spec("v1", "z")), "kv.a:create", "map[]")
+}
+
 // triggeredKV records what each trigger is told is ignored.
 type triggeredKV struct {
 	kvImpl

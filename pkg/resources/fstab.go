@@ -253,8 +253,12 @@ func putFstab(c *resource.Ctx, old []byte, existed bool) error {
 
 // fstabPreview is the change to /etc/fstab that converging r makes, with
 // the passwords options hold shown as their SHA-256: the lines it removes
-// and those around them may be entries written by hand.
+// and those around them may be entries written by hand. An ignored entry
+// stays as it is.
 func fstabPreview(c *resource.Ctx, r lineRule) (resource.Preview, error) {
+	if ignored(c, "fstab") {
+		return resource.Preview{}, nil
+	}
 	current, _, err := readText(fstabPath)
 	if err != nil {
 		return resource.Preview{}, err
