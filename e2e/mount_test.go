@@ -173,7 +173,7 @@ mount "x" {
 	})
 }
 
-func TestMountTmpfs(t *testing.T) {
+func TestMountLifecycle(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
 		before := mountFstabSum(h)

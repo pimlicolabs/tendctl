@@ -623,7 +623,7 @@ directory "d" {
 	})
 }
 
-func TestDirectoryPurgeAndDelete(t *testing.T) {
+func TestDirectoryLifecycle(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		g := h.graph(`
 directory "app" {
@@ -679,7 +679,7 @@ directory "data" {
 	})
 }
 
-func TestAdoptedSymlink(t *testing.T) {
+func TestSymlinkLifecycle(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.fixture("ln -s /etc/hosts /etc/linked", "rm -rf /etc/linked")
 		g := h.graph(`
@@ -907,7 +907,7 @@ apt_package "coreutils" {
 	})
 }
 
-func TestExecAsUserWithUndo(t *testing.T) {
+func TestExecLifecycle(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.user("tester")
 		g := h.graph(`

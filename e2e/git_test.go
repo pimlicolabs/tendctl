@@ -8,7 +8,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
-func TestGitConfigAdopted(t *testing.T) {
+func TestGitConfigLifecycle(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.install("git")
 		h.user("tend-git")
