@@ -142,7 +142,7 @@ type found struct {
 func (l *loader) resolve(f *frame, d *decl, t target) found {
 	name := join(f.module, t.step.String())
 	missing := func() {
-		l.fail(errDiag(fmt.Sprintf("%s refers to %s, which does not exist", join(f.module, d.name), name), &d.rng))
+		l.failIn(f.module, errDiag(fmt.Sprintf("%s refers to %s, which does not exist", join(f.module, d.name), name), &d.rng))
 	}
 	if t.block != nil {
 		is := f.blocks[t.block]

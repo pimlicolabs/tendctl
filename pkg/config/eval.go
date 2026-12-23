@@ -33,8 +33,9 @@ type frame struct {
 	values map[node]value // of variables, locals and outputs
 	blocks map[*block]*instances
 	calls  map[*moduleCall]*copies[*frame]
-	// contexts are what expressions see, by the node that they are in.
-	contexts map[*decl]*hcl.EvalContext
+	// contexts are what expressions see. filled has what filled returned.
+	contexts map[hcl.Expression]*hcl.EvalContext
+	filled   map[node]cty.Value
 	// used is set when there is a resource in it.
 	used bool
 	// inherited is what everything in it comes after, once graph needs it.
@@ -44,7 +45,7 @@ type frame struct {
 func newFrame() *frame {
 	return &frame{
 		values: map[node]value{}, blocks: map[*block]*instances{}, calls: map[*moduleCall]*copies[*frame]{},
-		contexts: map[*decl]*hcl.EvalContext{},
+		contexts: map[hcl.Expression]*hcl.EvalContext{}, filled: map[node]cty.Value{},
 	}
 }
 
@@ -53,10 +54,31 @@ type value struct {
 	cty.Value
 	// from is what the value comes from.
 	from []origin
-	// disabled names the resources and modules that the value needs though
-	// they are disabled. It then has none, and only what is disabled too can
-	// use it.
-	disabled []string
+	// lacks is what the value needs and cannot have. There is no value then,
+	// and only what is disabled can use it.
+	lacks []lack
+}
+
+// lack is a resource or a module that has no value: it is disabled, or failed,
+// which is reported where it is. In the value of an expression it is also the
+// mark of what stands in for it (standIn).
+type lack struct {
+	name   string
+	failed bool
+}
+
+// standIn returns an unknown value that shows, in what is made of it, what is
+// lacking.
+func standIn(lacks ...lack) cty.Value {
+	return cty.DynamicVal.WithMarks(marks(lacks))
+}
+
+func marks(lacks []lack) cty.ValueMarks {
+	m := cty.ValueMarks{}
+	for _, k := range lacks {
+		m[k] = struct{}{}
+	}
+	return m
 }
 
 // origin is something that a resource comes after because it uses a value: a
@@ -146,7 +168,7 @@ func (l *loader) evaluate() {
 		}
 		for _, f := range d.scope.frames {
 			diags := n.eval(l, f)
-			l.fail(diags...)
+			l.failIn(f.module, diags...)
 			if _, ok := n.(*block); !ok && diags.HasErrors() {
 				failed[n] = true
 			}
@@ -161,7 +183,7 @@ func (o *local) eval(l *loader, f *frame) (diags hcl.Diagnostics) {
 
 func (o *output) eval(l *loader, f *frame) hcl.Diagnostics {
 	v, diags := l.value(f, &o.decl, o.value, cty.NilVal)
-	if len(o.lists.dependsOn) > 0 {
+	if len(o.lists.dependsOn) > 0 && v.lacks == nil {
 		v.from = append(slices.Clone(v.from), origin{f, o})
 	}
 	f.values[o] = v
@@ -211,56 +233,75 @@ func (f *frame) use() {
 // each is the value of each there, or the zero value.
 func (l *loader) value(f *frame, d *decl, expr hcl.Expression, each cty.Value) (value, hcl.Diagnostics) {
 	t := f.trace(l, d, expr, each)
-	if len(t.disabled) > 0 {
-		return value{Value: cty.DynamicVal, disabled: t.disabled}, nil
+	if len(t.lacks) > 0 {
+		return value{Value: cty.DynamicVal, lacks: t.lacks}, nil
 	}
-	v, diags := expr.Value(f.context(l, d, each))
+	v, diags := expr.Value(f.context(l, d, expr, each))
 	if diags.HasErrors() {
-		if off := l.blame(f, d, expr, each); off != nil {
-			return value{Value: cty.DynamicVal, disabled: off}, nil
-		}
-		return value{Value: cty.DynamicVal}, diags
+		lacks, diags := l.blame(f, d, expr, each, diags)
+		return value{Value: cty.DynamicVal, lacks: lacks}, diags
 	}
 	return value{Value: v, from: t.from}, diags
 }
 
 // read evaluates expr, which is in d, for d itself: that it cannot be, because
-// of something disabled, is an error.
+// of something it lacks, is an error.
 func (l *loader) read(f *frame, d *decl, expr hcl.Expression, each cty.Value) (cty.Value, hcl.Diagnostics) {
-	v, diags := expr.Value(f.context(l, d, each))
+	v, diags := expr.Value(f.context(l, d, expr, each))
 	if diags.HasErrors() {
-		if off := l.blame(f, d, expr, each); off != nil {
-			return cty.DynamicVal, hcl.Diagnostics{f.refersTo(d, off, expr.Range())}
+		lacks, others := l.blame(f, d, expr, each, diags)
+		if lacks != nil {
+			others = hcl.Diagnostics{f.refersTo(d, lacks, expr.Range())}
 		}
+		return cty.DynamicVal, others
 	}
 	return v, diags
 }
 
-func (f *frame) refersTo(d *decl, disabled []string, rng hcl.Range) *hcl.Diagnostic {
-	return errDiag(fmt.Sprintf("%s refers to %s, which is disabled", join(f.module, d.name), strings.Join(disabled, ", ")), &rng)
+// refersTo is the error of d, which uses what has no value.
+func (f *frame) refersTo(d *decl, lacks []lack, rng hcl.Range) *hcl.Diagnostic {
+	var disabled, bare []string
+	for _, k := range lacks {
+		if !k.failed {
+			disabled = append(disabled, k.name)
+			addr, _ := graph.ParseAddress(strings.TrimPrefix(k.name, f.module+"."))
+			bare = append(bare, addr.Bare().String())
+		}
+	}
+	if len(disabled) == 0 {
+		return reported
+	}
+	diag := errDiag(fmt.Sprintf("%s refers to %s, which is disabled", join(f.module, d.name), strings.Join(disabled, ", ")), &rng)
+	diag.Extra = sameMistake(d.name + " refers to " + strings.Join(slices.Compact(bare), ", "))
+	return diag
 }
 
-// blame returns what is disabled and the reason that expr is an error, which
-// it is when expr would be none if that were unknown.
-func (l *loader) blame(f *frame, d *decl, expr hcl.Expression, each cty.Value) []string {
-	t := f.trace(l, d, expr, each)
-	off := slices.Concat(t.disabled, t.missing)
-	if len(off) == 0 {
-		return nil
+// blame returns what expr lacks, if that is all that is wrong with it, or else
+// the errors it has with stand-ins too. diags are those it has without.
+func (l *loader) blame(f *frame, d *decl, expr hcl.Expression, each cty.Value, diags hcl.Diagnostics) ([]lack, hcl.Diagnostics) {
+	v, others := expr.Value(withEach(f.newContext(l, d, expr, true), each))
+	if others.HasErrors() {
+		return nil, others
 	}
-	if _, diags := expr.Value(withEach(f.newContext(l, d, true), each)); diags.HasErrors() {
-		return nil
+	_, found := v.UnmarkDeep()
+	if len(found) == 0 {
+		return nil, diags
 	}
-	return off
+	var lacks []lack
+	for m := range found {
+		lacks = append(lacks, m.(lack))
+	}
+	slices.SortFunc(lacks, func(a, b lack) int { return strings.Compare(a.name, b.name) })
+	return lacks, nil
 }
 
-// context returns what the expressions in d see: what they use, since nothing
-// else is sure to have its value yet, but for what is disabled.
-func (f *frame) context(l *loader, d *decl, each cty.Value) *hcl.EvalContext {
-	if f.contexts[d] == nil {
-		f.contexts[d] = f.newContext(l, d, false)
+// context returns what expr, which is in d, sees: what it uses, since nothing
+// else is sure to have its value yet, but for what has none.
+func (f *frame) context(l *loader, d *decl, expr hcl.Expression, each cty.Value) *hcl.EvalContext {
+	if f.contexts[expr] == nil {
+		f.contexts[expr] = f.newContext(l, d, expr, false)
 	}
-	return withEach(f.contexts[d], each)
+	return withEach(f.contexts[expr], each)
 }
 
 func withEach(ctx *hcl.EvalContext, each cty.Value) *hcl.EvalContext {
@@ -272,45 +313,85 @@ func withEach(ctx *hcl.EvalContext, each cty.Value) *hcl.EvalContext {
 	return ctx
 }
 
-// newContext makes a context, in which what is disabled is missing, or with
-// fill unknown.
-func (f *frame) newContext(l *loader, d *decl, fill bool) *hcl.EvalContext {
-	names := map[string]map[string]cty.Value{"var": {}, "local": {}}
-	set := func(root, name string, v cty.Value, disabled bool) {
-		if disabled {
-			if !fill {
-				return
-			}
-			v = cty.DynamicVal
+// fill returns the value of n, with a stand-in for what has none in it.
+func (f *frame) fill(l *loader, n node) cty.Value {
+	if v, ok := f.filled[n]; ok {
+		return v
+	}
+	v := f.values[n]
+	out := v.Value
+	in, expr, each := f, hcl.Expression(nil), cty.NilVal
+	switch n := n.(type) {
+	case *local:
+		expr = n.expr
+	case *output:
+		expr = n.value
+	case *variable:
+		if a := n.input(); a != nil {
+			in, expr, each = f.parent, a.Expr, f.each
 		}
+	}
+	if v.lacks != nil {
+		out = standIn(v.lacks...)
+	} else if expr != nil {
+		full, diags := expr.Value(withEach(in.newContext(l, n.declaration(), expr, true), each))
+		if n, ok := n.(*variable); ok && !diags.HasErrors() {
+			full, diags = n.convert(full, expr.Range())
+		}
+		if !diags.HasErrors() {
+			out = full
+		}
+	}
+	f.filled[n] = out
+	return out
+}
+
+// newContext makes a context, in which what has no value is missing, or with
+// fill has a stand-in.
+func (f *frame) newContext(l *loader, d *decl, expr hcl.Expression, fill bool) *hcl.EvalContext {
+	names := map[string]map[string]cty.Value{"var": {}, "local": {}}
+	set := func(root, name string, v cty.Value) {
 		if names[root] == nil {
 			names[root] = map[string]cty.Value{}
 		}
 		names[root][name] = v
 	}
-	outputs := map[*moduleCall][]*output{}
-	for _, u := range d.uses {
-		switch n := u.to.(type) {
-		case *variable:
-			set("var", n.label, f.values[n].Value, f.values[n].disabled != nil)
-		case *local:
-			set("local", n.label, f.values[n].Value, f.values[n].disabled != nil)
-		case *block:
-			is := f.blocks[n]
-			v := is.value
-			if fill && is.forEach && !is.unknown {
-				v = is.withDisabled()
-			}
-			set(n.typ.Name, n.label, v, !is.enabled())
-		case *moduleCall:
-			outputs[n] = outputs[n] // also without any output
-		case *output:
-			outputs[u.call] = append(outputs[u.call], n)
+	// pass is for what evaluates to a value that is passed on.
+	pass := func(root, name string, n node) {
+		if fill {
+			set(root, name, f.fill(l, n))
+		} else if v := f.values[n]; v.lacks == nil {
+			set(root, name, v.Value)
 		}
 	}
-	for c, read := range outputs {
-		v, enabled := f.moduleValue(c, read, fill)
-		set(graph.ModuleType, c.label, v, !enabled)
+	// made is for what makes things, v is their value.
+	made := func(root, name string, lacks []lack, v func() cty.Value) {
+		if lacks == nil {
+			set(root, name, v())
+		} else if fill {
+			set(root, name, standIn(lacks...))
+		}
+	}
+	reads := map[*moduleCall][]use{}
+	for _, u := range d.uses {
+		if u.in != expr {
+			continue
+		}
+		switch n := u.to.(type) {
+		case *variable:
+			pass("var", n.label, n)
+		case *local:
+			pass("local", n.label, n)
+		case *block:
+			made(n.typ.Name, n.label, f.lacksBlock(n), func() cty.Value { return f.blockValue(n, fill) })
+		case *moduleCall:
+			reads[n] = append(reads[n], u)
+		case *output:
+			reads[u.call] = append(reads[u.call], u)
+		}
+	}
+	for c, uses := range reads {
+		made(graph.ModuleType, c.label, f.lacksCall(c), func() cty.Value { return f.moduleValue(l, c, uses, fill) })
 	}
 	ctx := &hcl.EvalContext{Variables: map[string]cty.Value{"host": l.host}, Functions: d.source.functions}
 	for root, vals := range names {
@@ -319,83 +400,137 @@ func (f *frame) newContext(l *loader, d *decl, fill bool) *hcl.EvalContext {
 	return ctx
 }
 
-// moduleValue returns what expressions see of a call: an object with those of
-// its outputs, or for one with for_each an object of the copies by key. It
-// reports false for a call whose when is false.
-func (f *frame) moduleValue(c *moduleCall, outputs []*output, fill bool) (cty.Value, bool) {
+// lacksBlock returns b when it has no value: when is false, or it failed. One
+// with for_each has a value then: the instances that there are.
+func (f *frame) lacksBlock(b *block) []lack {
+	if is := f.blocks[b]; is.allFailed || !is.forEach && len(is.all) == 0 {
+		return []lack{{join(f.module, b.name), is.allFailed || len(is.failed) > 0}}
+	}
+	return nil
+}
+
+// blockValue returns what an expression sees of a block: the attributes of the
+// resource, or for a block with for_each an object of the instances by key. One
+// without a value is missing in it, or with fill has a stand-in.
+func (f *frame) blockValue(b *block, fill bool) cty.Value {
+	is := f.blocks[b]
+	if !fill || !is.forEach || is.unknown {
+		return is.value
+	}
+	objs := map[string]cty.Value{}
+	stand := func(key string, failed bool) {
+		objs[key] = standIn(lack{join(f.module, b.step().At(key).String()), failed})
+	}
+	for key, one := range is.byKey {
+		if one == nil {
+			stand(key, false)
+		} else {
+			objs[key] = is.value.GetAttr(key)
+		}
+	}
+	for _, key := range is.failed {
+		stand(key, true)
+	}
+	return cty.ObjectVal(objs)
+}
+
+// lacksCall returns c when its when is false. One with for_each has a value
+// then: the copies that there are.
+func (f *frame) lacksCall(c *moduleCall) []lack {
+	if made := f.calls[c]; made.forEach || !made.disabled("") {
+		return nil
+	}
+	return []lack{{name: join(f.module, c.name)}}
+}
+
+// moduleValue returns what an expression sees of a call, of which uses are what
+// it reads: an object with those outputs, or for a call with for_each an object
+// of the copies by key. An output without a value is missing in it, and so is a
+// copy that is read as a whole and has such an output. With fill they have
+// stand-ins.
+func (f *frame) moduleValue(l *loader, c *moduleCall, uses []use, fill bool) cty.Value {
 	made := f.calls[c]
 	if made.unknown {
-		return cty.DynamicVal, true
+		return cty.DynamicVal
 	}
 	copies := map[string]cty.Value{}
 	for key, in := range made.byKey {
 		if in == nil {
 			if fill {
-				copies[key] = cty.DynamicVal
+				copies[key] = standIn(lack{name: join(f.module, c.step().At(key).String())})
 			}
 			continue
 		}
 		vals := map[string]cty.Value{}
-		for _, o := range outputs {
-			if v := in.values[o]; v.disabled == nil || fill {
+		var lacks []lack // of the copy
+		for _, u := range uses {
+			o, ok := u.to.(*output)
+			if !ok {
+				continue
+			}
+			v := in.values[o]
+			if u.whole {
+				lacks = append(lacks, v.lacks...)
+			}
+			if fill {
+				vals[o.label] = in.fill(l, o)
+			} else if v.lacks == nil {
 				vals[o.label] = v.Value
 			}
 		}
-		copies[key] = cty.ObjectVal(vals)
+		if len(lacks) == 0 || fill {
+			copies[key] = cty.ObjectVal(vals).WithMarks(marks(lacks))
+		}
 	}
 	if made.forEach {
-		return cty.ObjectVal(copies), true
+		return cty.ObjectVal(copies)
 	}
-	v, ok := copies[""]
-	return v, ok
+	return copies[""]
 }
 
 // trace is what an expression uses.
 type trace struct {
-	from []origin
-	// disabled names what is disabled, and missing the disabled instances and
-	// copies that a key names: they are missing from their block's value or
-	// their call's, so evaluation finds whether that matters.
-	disabled, missing []string
-	seen              map[any]bool
+	from  []origin
+	lacks []lack
+	seen  map[any]bool
 }
 
 // trace finds what the expressions in d, or only expr if it is not nil, use.
+//
+// It does not say that an instance or a copy that a key names is lacking, or an
+// output of such a copy: they are missing from the value of the block or the
+// call, so evaluation finds whether that matters. A key can be one that is not
+// known here, or in a part of the expression that is not evaluated.
 func (f *frame) trace(l *loader, d *decl, expr hcl.Expression, each cty.Value) *trace {
 	t := &trace{seen: map[any]bool{}}
 	for _, u := range d.uses {
 		if expr != nil && u.in != expr {
 			continue
 		}
-		key, keyed := u.keyIn(f, l, d, each)
 		switch n := u.to.(type) {
 		case *block:
-			switch is := f.blocks[n]; {
-			case !is.enabled():
-				t.add(value{disabled: []string{join(f.module, n.name)}})
-			default:
+			if lacks := f.lacksBlock(n); lacks != nil {
+				t.add(value{lacks: lacks})
+			} else {
 				t.add(value{from: []origin{{f, n}}})
-				if keyed && is.forEach && is.disabled(key) {
-					t.miss(join(f.module, n.step().At(key).String()))
-				}
 			}
 		case *moduleCall:
-			switch made := f.calls[n]; {
-			case !made.forEach && made.disabled(""):
-				t.add(value{disabled: []string{join(f.module, n.name)}})
-			case made.forEach && keyed && made.disabled(key):
-				t.miss(join(f.module, n.step().At(key).String()))
-			}
+			t.add(value{lacks: f.lacksCall(n)})
 		case *output:
 			made := f.calls[u.call]
-			if keyed && made.forEach && !made.unknown {
+			read := made.all
+			if key, ok := u.keyIn(f, l, d, each); ok && !made.unknown {
+				read = nil
 				if in := made.byKey[key]; in != nil {
-					t.add(in.values[n])
+					read = []*frame{in}
 				}
-				continue
 			}
-			for _, in := range made.all {
-				t.add(in.values[n])
+			for _, in := range read {
+				v := in.values[n]
+				if u.key != nil {
+					v.lacks = nil
+				}
+				t.add(v)
 			}
 		default:
 			t.add(f.values[n])
@@ -411,18 +546,11 @@ func (t *trace) add(v value) {
 			t.from = append(t.from, o)
 		}
 	}
-	for _, name := range v.disabled {
-		if !t.seen[name] {
-			t.seen[name] = true
-			t.disabled = append(t.disabled, name)
+	for _, k := range v.lacks {
+		if !t.seen[k] {
+			t.seen[k] = true
+			t.lacks = append(t.lacks, k)
 		}
-	}
-}
-
-func (t *trace) miss(name string) {
-	if !t.seen[name] {
-		t.seen[name] = true
-		t.missing = append(t.missing, name)
 	}
 }
 
@@ -432,7 +560,7 @@ func (u use) keyIn(f *frame, l *loader, d *decl, each cty.Value) (string, bool) 
 	if u.key == nil {
 		return "", false
 	}
-	v, diags := u.key.Value(f.context(l, d, each))
+	v, diags := u.key.Value(f.context(l, d, u.in, each))
 	if diags.HasErrors() {
 		return "", false
 	}

@@ -71,6 +71,9 @@ func (l *loader) declareOutput(name string, d decl, def *hcl.Block) *output {
 // declareCall reads a call, and declares what is in its module.
 func (l *loader) declareCall(c *moduleCall, def *hcl.Block) {
 	name := c.path()
+	fail := func(rng hcl.Range, format string, args ...any) {
+		l.failIn(c.scope.path, errDiag(fmt.Sprintf(format, args...), &rng))
+	}
 	content, body, diags := def.Body.PartialContent(&hcl.BodySchema{
 		Attributes: []hcl.AttributeSchema{{Name: "source"}, {Name: "triggered_by"}, {Name: "for_each"}, {Name: "when"}, {Name: "depends_on"}, {Name: "triggers"}},
 		Blocks:     []hcl.BlockHeaderSchema{{Type: "lifecycle"}},
@@ -93,12 +96,12 @@ func (l *loader) declareCall(c *moduleCall, def *hcl.Block) {
 	c.body = l.declareScope(m, c)
 	for _, a := range inOrder(c.inputs) {
 		if c.body.vars[a.Name] == nil {
-			l.fail(errDiag(fmt.Sprintf("%s has no variable %q: %s", name, a.Name, listed("its variables are", "it has none", c.body.vars)), &a.NameRange))
+			fail(a.NameRange, "%s has no variable %q: %s", name, a.Name, listed("its variables are", "it has none", c.body.vars))
 		}
 	}
 	for _, v := range slices.Sorted(maps.Keys(c.body.vars)) {
 		if c.inputs[v] == nil && c.body.vars[v].byDefault == nil {
-			l.fail(errDiag(fmt.Sprintf("%s must set the variable %q, which has no default", name, v), &c.rng))
+			fail(c.rng, "%s must set the variable %q, which has no default", name, v)
 		}
 	}
 }
@@ -117,11 +120,11 @@ func (l *loader) openModule(c *moduleCall) *module {
 	const example = `a literal path that starts with ./ or ../, such as "./modules/caddy"`
 	a, ok := c.meta["source"]
 	if !ok {
-		l.fail(errDiag(fmt.Sprintf("%s needs a source: %s", c.path(), example), &c.rng))
+		l.failIn(c.scope.path, errDiag(fmt.Sprintf("%s needs a source: %s", c.path(), example), &c.rng))
 		return nil
 	}
 	fail := func(format string, args ...any) *module {
-		l.fail(errDiag(fmt.Sprintf(format, args...), a.Expr.Range().Ptr()))
+		l.failIn(c.scope.path, errDiag(fmt.Sprintf(format, args...), a.Expr.Range().Ptr()))
 		return nil
 	}
 	path, ok := literalText(a.Expr)

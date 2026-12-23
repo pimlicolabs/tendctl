@@ -335,6 +335,60 @@ output "x" { value = file.x }
 	}
 }
 
+// TestMistakeInEveryCopy: one mistake in a module is reported once, however many
+// copies and calls have it, and for the first of them. Two are two.
+func TestMistakeInEveryCopy(t *testing.T) {
+	const calls = `
+module "m" {
+  source   = "./m"
+  for_each = { a = "9", b = "9", c = "8" }
+  in       = each.value
+}
+module "again" {
+  source = "./m"
+  in     = "9"
+}
+module "outer" {
+  source   = "./outer"
+  for_each = ["x", "y"]
+}
+`
+	const outer = `
+module "m" {
+  source   = "../m"
+  for_each = ["a", "b"]
+  in       = "9"
+}
+`
+	const at = "config/m/main.hcl:2,1-9: "
+	for name, c := range map[string]struct {
+		src  string
+		want []string
+	}{
+		"a wrong value": {"file \"x\" {\n path = \"/x\"\n mode = \"9\"\n}\nfile \"y\" {\n path = \"/y\"\n content = file.x.mode\n}",
+			[]string{at + `module.m["a"].file.x: mode "9" must be four octal digits, such as "0644"`}},
+		"a wrong input": {"file \"x\" {\n path = \"/x\"\n mode = var.in\n}",
+			[]string{at + `module.m["a"].file.x: mode "9" must be four octal digits, such as "0644"`, at + `module.m["c"].file.x: mode "8" must be four octal digits, such as "0644"`}},
+		"something disabled": {"file \"x\" {\n path = file.off.path\n}\nfile \"off\" {\n when = false\n path = \"/off\"\n}",
+			[]string{at + `module.m["a"].file.x refers to module.m["a"].file.off, which is disabled`}},
+		"an instance that is disabled": {"file \"x\" {\n for_each = file.off\n path = file.each[each.key].path\n}\nfile \"off\" {\n for_each = [\"a\", \"b\"]\n path = \"/off\"\n}\nfile \"each\" {\n for_each = [\"a\", \"b\"]\n when = false\n path = \"/each\"\n}",
+			[]string{`config/m/main.hcl:4,9-33: module.m["a"].file.x refers to module.m["a"].file.each["a"], which is disabled`}},
+		"an unknown key": {"file \"x\" {\n path = \"/x\"\n depends_on = [file.each[\"z\"]]\n}\nfile \"each\" {\n for_each = [\"a\"]\n path = \"/each\"\n}",
+			[]string{at + `module.m["a"].file.x refers to module.m["a"].file.each["z"], which does not exist`}},
+		"a reference to itself": {"file \"x\" {\n path = file.x.path\n}",
+			[]string{"config/m/main.hcl:3,9-20: module.m.file.x refers to itself"}},
+		"a wrong call": {"module \"n\" {\n source = \"../n\"\n nope = 1\n}",
+			[]string{"config/m/main.hcl:4,2-6: module.m.module.n has no variable \"nope\": it has none"}},
+	} {
+		files := map[string]string{"config/main.hcl": calls, "config/outer/main.hcl": outer, "config/m/main.hcl": "variable \"in\" {}\n" + c.src, "config/n/main.hcl": ""}
+		got := strings.Split(failed(t, files, Options{Facts: testFacts}), "\n")
+		for i := range got {
+			got[i] = strings.TrimSuffix(got[i], "; ")
+		}
+		same(t, name, got, c.want)
+	}
+}
+
 // What is wrong with the inputs of a call is reported all at once.
 func TestWrongInputs(t *testing.T) {
 	got := failed(t, map[string]string{

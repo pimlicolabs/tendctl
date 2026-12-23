@@ -18,6 +18,9 @@ type use struct {
 	// key says which instance of a for_each block, or which copy of a call, is
 	// read. Nil is every one.
 	key hcl.Expression
+	// whole is set for an output that is read with all others of the copy that
+	// key names.
+	whole bool
 }
 
 // link finds what every node refers to, and the order that gives.
@@ -51,7 +54,7 @@ func (l *loader) linkNode(s *scope, n node) {
 		if n.dependsOn != nil {
 			var diags hcl.Diagnostics
 			n.lists.dependsOn, diags = s.targets(n.dependsOn.Expr)
-			l.fail(diags...)
+			l.failIn(s.path, diags...)
 		}
 	case *moduleCall:
 		for _, name := range []string{"when", "for_each"} {
@@ -61,7 +64,7 @@ func (l *loader) linkNode(s *scope, n node) {
 		}
 		var diags hcl.Diagnostics
 		n.lists, diags = s.lists(n.path(), n.meta)
-		l.fail(diags...)
+		l.failIn(s.path, diags...)
 	case *block:
 		for _, expr := range n.expressions() {
 			l.uses(s, n, expr)
@@ -116,14 +119,14 @@ func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 			if o := s.locals[name]; o != nil {
 				add(use{to: o})
 			} else if isLocal {
-				l.fail(errDiag(fmt.Sprintf("reference to undeclared local %q", name), &rng))
+				l.failIn(s.path, errDiag(fmt.Sprintf("reference to undeclared local %q", name), &rng))
 			}
 		case root == graph.ModuleType && isLocal:
-			l.fail(errDiag("locals cannot refer to the outputs of modules", &ref.rng))
+			l.failIn(s.path, errDiag("locals cannot refer to the outputs of modules", &ref.rng))
 		case root == graph.ModuleType:
 			uses, diag := s.moduleUses(ref)
 			if diag != nil {
-				l.fail(diag)
+				l.failIn(s.path, diag)
 			}
 			for _, u := range uses {
 				add(u)
@@ -131,16 +134,16 @@ func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 		case s.module.types[root] == nil:
 			// host, each, or an error that evaluation reports.
 		case isLocal:
-			l.fail(errDiag("locals cannot refer to resources", &rng))
+			l.failIn(s.path, errDiag("locals cannot refer to resources", &rng))
 		case len(ref.steps) == 0 || ref.steps[0].index != nil || ref.steps[0].splat:
 			// It names no resource: evaluation reports it.
 		default:
 			b := s.blocks[root+"."+name]
 			switch {
 			case b == nil:
-				l.fail(errDiag(fmt.Sprintf("reference to undeclared resource %s.%s", root, name), &rng))
+				l.failIn(s.path, errDiag(fmt.Sprintf("reference to undeclared resource %s.%s", root, name), &rng))
 			case node(b) == n:
-				l.fail(errDiag(fmt.Sprintf("%s refers to itself", d.path()), &rng))
+				l.failIn(s.path, errDiag(fmt.Sprintf("%s refers to itself", d.path()), &rng))
 			case len(ref.steps) > 1:
 				add(use{to: b, key: ref.steps[1].index})
 			default:
@@ -190,7 +193,7 @@ func (s *scope) moduleUses(ref *reference) ([]use, *hcl.Diagnostic) {
 	}
 	for _, n := range c.body.nodes {
 		if o, ok := n.(*output); ok {
-			uses = append(uses, use{to: o, call: c, key: all.key})
+			uses = append(uses, use{to: o, call: c, key: all.key, whole: all.key != nil})
 		}
 	}
 	return uses, nil
