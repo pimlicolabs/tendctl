@@ -548,6 +548,8 @@ func TestCronJobInALoadedCrontab(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		installCron(h)
 		cronUser(h)
+		// cronie 1.6 and later keep a backup of what the exec replaces.
+		h.fixture("true", "rm -f /root/.cache/crontab/crontab.tend-cron.bak")
 		cfg := func(table, hour string) *graph.Graph {
 			return h.graph(`
 file "cron" {
