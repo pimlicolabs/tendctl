@@ -344,10 +344,11 @@ func (h *host) install(pkgs ...string) {
 	}
 }
 
-// findutils installs find for a test that runs it: the EL8 image has none.
+// findutils installs find for a test that runs it: EL8's container image has
+// none, every droplet's has it.
 func (h *host) findutils() {
 	h.t.Helper()
-	if h.root("command -v find").Run() != nil {
+	if !h.shared && h.root("command -v find").Run() != nil {
 		h.install("findutils")
 	}
 }

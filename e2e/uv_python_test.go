@@ -245,6 +245,7 @@ func TestUvPythonLifecycle(t *testing.T) {
 // TestUvPythonForUser: a user's Python, in their home, made by them.
 func TestUvPythonForUser(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		uvPythonPrepare(h)
 		h.user("tester")
 		h.apply(h.graph(uvPythonUv))

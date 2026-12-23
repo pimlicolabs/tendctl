@@ -163,6 +163,7 @@ func wantMirror(t *testing.T, src, dest string) (string, map[string]string) {
 // line per entry, and the SHA-256 of each file.
 func hostMirror(h *host, dest string) (string, map[string]string) {
 	h.t.Helper()
+	h.findutils()
 	lines := strings.Split(strings.TrimSuffix(h.sh("find "+dest+" -printf '%y %m %p %l\\n'"), "\n"), "\n")
 	slices.Sort(lines)
 	sums := map[string]string{}
@@ -201,7 +202,6 @@ func mirrorActions(p *engine.Plan) map[string]string {
 
 func TestDirectoryMirror(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.findutils()
 		const dest = "/opt/tend-mirror"
 		h.fixture("true", "rm -rf "+dest)
 		src := t.TempDir()
@@ -306,7 +306,6 @@ func TestDirectoryMirror(t *testing.T) {
 // in the same order.
 func TestDirectoryMirrorState(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.findutils()
 		const dest, stateFile = "/opt/tend-mirror-state", "/var/lib/tend/state.json"
 		h.fixture("true", "rm -rf "+dest)
 		src := t.TempDir()
@@ -400,7 +399,6 @@ file "site" {
 
 func TestDirectoryMirrorAdopts(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.findutils()
 		const dest = "/opt/tend-adopt"
 		h.fixture("mkdir -p "+dest+"/sub && chmod 0700 "+dest+"/sub && printf original > "+dest+"/a.conf"+
 			" && chmod 0640 "+dest+"/a.conf && chown daemon:daemon "+dest+"/a.conf && echo keep > "+dest+"/keep.txt",
@@ -682,7 +680,6 @@ func TestDirectoryMirrorPathChangesType(t *testing.T) {
 			`symlink.app["x"]:delete directory.app_tree["x"]:create file.app["x/in"]:create`},
 	}
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.findutils()
 		const dest = "/opt/tend-type"
 		h.fixture("true", "rm -rf "+dest)
 		for _, c := range cases {
@@ -1028,7 +1025,6 @@ func TestDirectoryMirrorAdoptedLinkChangesType(t *testing.T) {
 	// A link that was there becomes a file or a directory in the source:
 	// once its removal is decided, one apply converges.
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.findutils()
 		const dest = "/opt/tend-mirror-al"
 		for entry, want := range map[string]string{
 			"f:x":    `symlink.app["x"]:delete file.app["x"]:create`,

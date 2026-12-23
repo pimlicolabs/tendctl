@@ -42,12 +42,12 @@ func gitHead(h *host, repo string) string {
 // notOwnedBy lists what in repo user does not own.
 func notOwnedBy(h *host, repo, user string) string {
 	h.t.Helper()
+	h.findutils()
 	return h.sh("find " + quote(repo) + " ! -user " + user)
 }
 
 func TestGitBareRepoGitInTheSameApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.findutils()
 		h.absent(gitCore(h))
 		h.user("tend-git")
 
@@ -261,7 +261,6 @@ file "hook" {
 
 func TestGitBareRepoAdopt(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.findutils()
 		h.install("git")
 		h.user("tend-git")
 		const repo = "/srv/tend-adopt/old.git"
@@ -316,6 +315,7 @@ git_bare_repo "old" {
 // fails the plan, and a create that fails leaves nothing.
 func TestGitBareRepoRefuses(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		h.user("tend-git")
 		for _, tc := range []struct{ path, fixture, err string }{

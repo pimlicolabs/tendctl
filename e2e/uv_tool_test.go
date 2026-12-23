@@ -594,6 +594,7 @@ uv_tool "tqdm" {
 
 func TestUvToolPython(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		uvToolHost(h)
 		// tester's Pythons: removing tester takes them.
 		h.fixture("su -l -s /bin/sh tester -c '/usr/local/bin/uv python install 3.12 3.13' >/dev/null 2>&1", "")

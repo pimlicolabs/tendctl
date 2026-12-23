@@ -45,6 +45,7 @@ func pvHasMarker(h *host, venv string) bool {
 // pvNotOwnedBy lists what in the environment user does not own.
 func pvNotOwnedBy(h *host, venv, user string) string {
 	h.t.Helper()
+	h.findutils()
 	return h.sh("find " + quote(venv) + " ! -user " + user)
 }
 
@@ -631,6 +632,7 @@ func TestPythonVenvRefusesLinkedCfg(t *testing.T) {
 // Two names for tester's uid: the environment of the second converges.
 func TestPythonVenvAliasUser(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.user("tester")
 		pvPython(h)
 		h.fixture("useradd -o -u $(id -u tester) -g $(id -g tester) -M -s /bin/sh tend-alias", "userdel tend-alias")

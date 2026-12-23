@@ -172,6 +172,7 @@ archive %q {
 // each file's SHA-256 and path, in byte order.
 func archiveListing(h *host, dir string) string {
 	h.t.Helper()
+	h.findutils()
 	return h.sh("cd " + dir + " && stat -c '%a %U %G' . && find . -mindepth 1 -printf '%P %y %m %u %g -> %l\\n' | sed 's/ -> $//' | LC_ALL=C sort && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2")
 }
 
