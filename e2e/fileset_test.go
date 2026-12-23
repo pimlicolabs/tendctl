@@ -372,7 +372,7 @@ exec "reload" {
   command      = "cat ` + dir + `/* >> ` + log + `; echo >> ` + log + `"
   unless       = "test -f ` + log + `"
   irreversible = true
-  triggers     = [file.site]
+  triggered_by = [file.site]
 }
 file "site" {
   for_each = {` + sites + `}

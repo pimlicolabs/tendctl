@@ -14,7 +14,7 @@ import (
 
 type imageSpec struct {
 	Name       string            `hcl:"name" json:"name" doc:"The image, as docker pull takes it, such as \"nginx:1.29\" or \"ghcr.io/acme/app@sha256:...\". Without a tag it is \"latest\". Another name is another image: tend pulls that one and removes this one."`
-	Context    string            `hcl:"context,optional" json:"context,omitempty" doc:"Build the image instead of pulling it, from this build context: an absolute path of a directory on the host, or the URL of a git repository. tend does not look for changes in it: list what writes it in triggers, such as a git_repo."`
+	Context    string            `hcl:"context,optional" json:"context,omitempty" doc:"Build the image instead of pulling it, from this build context: an absolute path of a directory on the host, or the URL of a git repository. tend does not look for changes in it: list what writes it in triggered_by, such as a git_repo."`
 	Dockerfile string            `hcl:"dockerfile,optional" json:"dockerfile,omitempty" doc:"The Dockerfile to build, relative to context. Default \"Dockerfile\"."`
 	BuildArgs  map[string]string `hcl:"build_args,optional" json:"build_args,omitempty" doc:"Values for the Dockerfile's ARGs. The image and plans show them: keep secrets out."`
 	Target     string            `hcl:"target,optional" json:"target,omitempty" doc:"The stage of the Dockerfile to build. Omit it for the last one."`
@@ -82,7 +82,7 @@ type image struct{}
 // Image is the docker_image type.
 var Image = resource.Define[imageSpec, imageObserved, struct{}](
 	"docker_image",
-	"An image in the host's Docker Engine, pulled from a registry or built on the host. tend pulls an image when there is none of its name, and does not look whether a tag such as \"latest\" has moved since: name a version, or a digest. A change of a resource in triggers pulls or builds it again; list the image in the triggers of a docker_container that is to follow. As with docker build, the image that was there stays without a name, until docker image prune deletes it. Removing the resource deletes the image, once the containers that used it are gone or have moved on.",
+	"An image in the host's Docker Engine, pulled from a registry or built on the host. tend pulls an image when there is none of its name, and does not look whether a tag such as \"latest\" has moved since: name a version, or a digest. A change of a resource in triggered_by pulls or builds it again; list the image in the triggered_by of a docker_container that is to follow. As with docker build, the image that was there stays without a name, until docker image prune deletes it. Removing the resource deletes the image, once the containers that used it are gone or have moved on.",
 	false,
 	image{},
 )

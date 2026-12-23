@@ -393,7 +393,7 @@ func TestSELinuxFileContextEqualAdopted(t *testing.T) {
 }
 
 // TestSELinuxFileContextNested: a mapping inside another's tree, which
-// lists it in triggers, is added after it and wins. When the outer one is
+// lists it in triggered_by, is added after it and wins. When the outer one is
 // added again by hand, the inner one shows as shadowed, and one apply makes
 // it the newest again. When the outer one's path changes, its new mapping
 // is the newest, and the inner one, triggered, wins again in the same
@@ -410,9 +410,9 @@ selinux_file_context "outer" {
   type = "public_content_t"
 }
 selinux_file_context "inner" {
-  path     = %q
-  type     = "httpd_sys_rw_content_t"
-  triggers = [selinux_file_context.outer]
+  path         = %q
+  type         = "httpd_sys_rw_content_t"
+  triggered_by = [selinux_file_context.outer]
 }`, outer, inner))
 		}
 		g := cfg(outer)
@@ -509,9 +509,9 @@ file "conf" {
   content = "x = 1\n"
 }
 selinux_file_context "conf" {
-  path     = "/srv/tend-fc/app[.]conf"
-  type     = "etc_t"
-  triggers = [file.conf]
+  path         = "/srv/tend-fc/app[.]conf"
+  type         = "etc_t"
+  triggered_by = [file.conf]
 }`)
 		if got := summary(h.apply(g)); got != "directory.d:create file.conf:create selinux_file_context.conf:create" {
 			t.Fatalf("got %s", got)
@@ -827,9 +827,9 @@ selinux_file_context "outer" {
   type = %q
 }
 selinux_file_context "inner" {
-  path     = %q
-  type     = "httpd_sys_rw_content_t"
-  triggers = [selinux_file_context.outer]
+  path         = %q
+  type         = "httpd_sys_rw_content_t"
+  triggered_by = [selinux_file_context.outer]
 }`, tc.outer, tc.outerType, tc.inner))
 			h.apply(g)
 			var all []string
@@ -952,9 +952,9 @@ selinux_file_context "outer" {
   type = "httpd_user_content_t"
 }
 selinux_file_context "inner" {
-  path     = "/srv/tend-fc/up(/.*)?"
-  type     = "httpd_sys_rw_content_t"
-  triggers = [selinux_file_context.outer]
+  path         = "/srv/tend-fc/up(/.*)?"
+  type         = "httpd_sys_rw_content_t"
+  triggered_by = [selinux_file_context.outer]
 }`))
 		fcLabels(h, "httpd_user_content_t", "/srv/tend-fc", "/srv/tend-fc/a")
 		fcLabels(h, "httpd_sys_rw_content_t", "/srv/tend-fc/up", "/srv/tend-fc/up/u")

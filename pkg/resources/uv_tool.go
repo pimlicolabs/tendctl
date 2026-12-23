@@ -24,7 +24,7 @@ type UvToolSpec struct {
 	Extras  []string `hcl:"extras,optional" json:"extras,omitempty" doc:"Extras of the package to install, such as [\"socks\"]."`
 	With    []string `hcl:"with,optional" json:"with,omitempty" doc:"Other packages for the tool's environment, such as plugins: a name, or name==version to pin it, such as [\"mkdocs-material==9.6.0\"]. It is the whole list: uv drops what an install does not name."`
 	Python  string   `hcl:"python,optional" json:"python,omitempty" doc:"Python version of the tool's environment, as major.minor, such as \"3.12\": a system Python, or one uv installed or may download. Omit it to let uv choose when it installs; tend's own reinstalls keep a --python given to uv tool install."`
-	Source  string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL uv accepts, such as \"git+https://github.com/org/tool@v1.2.0\". Set version to its version, so that a new source is installed, or list what makes it in triggers."`
+	Source  string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL uv accepts, such as \"git+https://github.com/org/tool@v1.2.0\". Set version to its version, so that a new source is installed, or list what makes it in triggered_by."`
 }
 
 // uvPythonVersion is python's form: major.minor, as uv's --python takes a
@@ -108,7 +108,7 @@ type uvToolImpl struct{}
 
 // UvTool manages a Python application installed with uv tool install.
 var UvTool = resource.Define[UvToolSpec, uvToolObserved, struct{}]("uv_tool",
-	"A Python application installed with uv tool install, in its own environment: for one user, as them, in ~/.local/share/uv/tools/<name> with its executables in ~/.local/bin, which login shells on both families put on PATH; or for every user, as root, in /opt/uv/tools/<name> with its executables in /usr/local/bin. Needs uv 0.9.2 or later on PATH first. The environment's Python follows uv's rules and the host's uv config, unless python asks for a version. A change in triggers reinstalls it. Removing it uninstalls the tool.",
+	"A Python application installed with uv tool install, in its own environment: for one user, as them, in ~/.local/share/uv/tools/<name> with its executables in ~/.local/bin, which login shells on both families put on PATH; or for every user, as root, in /opt/uv/tools/<name> with its executables in /usr/local/bin. Needs uv 0.9.2 or later on PATH first. The environment's Python follows uv's rules and the host's uv config, unless python asks for a version. A change in triggered_by reinstalls it. Removing it uninstalls the tool.",
 	false, uvToolImpl{})
 
 func (uvToolImpl) ID(s *UvToolSpec) string {

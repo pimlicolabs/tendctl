@@ -1049,7 +1049,7 @@ exec "reload" {
   command      = "cat /etc/app.conf >> /var/log/reloads"
   unless       = "test -f /var/log/reloads"
   irreversible = true
-  triggers     = [file.conf]
+  triggered_by = [file.conf]
 }`)
 		}
 		h.apply(cfg("v1"))
@@ -1059,6 +1059,45 @@ exec "reload" {
 		h.apply(cfg("v2"))
 		if got := h.sh("cat /var/log/reloads"); got != "v1v2" {
 			t.Fatalf("reload log: %q", got)
+		}
+	})
+}
+
+// TestExecTriggeredFromFile: a file that lists an exec in triggers runs it
+// when it is created, changed and removed, though the exec does not name it.
+func TestExecTriggeredFromFile(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f /var/log/tend-pushed")
+		// The exec comes first: the trigger orders it after the file.
+		const reload = `
+exec "reload" {
+  command      = "cat /etc/tend-pushed.conf >> /var/log/tend-pushed || printf gone >> /var/log/tend-pushed"
+  unless       = "test -f /var/log/tend-pushed"
+  irreversible = true
+}`
+		conf := func(content string) string {
+			return `
+file "conf" {
+  path     = "/etc/tend-pushed.conf"
+  content  = "` + content + ` "
+  triggers = [exec.reload]
+}`
+		}
+		h.sh("touch /var/log/tend-pushed")
+		h.apply(h.graph(reload))
+		for _, step := range []struct{ cfg, want string }{
+			{reload + conf("v1"), "file.conf:create exec.reload:trigger"},
+			{reload + conf("v2"), "file.conf:update exec.reload:trigger"},
+			{reload + conf("v2"), ""},
+			{reload, "file.conf:delete exec.reload:trigger"},
+			{reload, ""},
+		} {
+			if got := summary(h.apply(h.graph(step.cfg))); got != step.want {
+				t.Fatalf("got %q, want %q", got, step.want)
+			}
+		}
+		if got := h.sh("cat /var/log/tend-pushed"); got != "v1 v2 gone" {
+			t.Fatalf("log: %q", got)
 		}
 	})
 }
@@ -1084,7 +1123,7 @@ file "conf" {
   content = "` + content + `"
 }`
 		}
-		listed := exec("  triggers = [file.conf]\n")
+		listed := exec("  triggered_by = [file.conf]\n")
 		h.apply(h.graph(file("v1") + listed))
 		if got := summary(h.apply(h.graph(file("v2") + exec("")))); got != "file.conf:update exec.reload:trigger" {
 			t.Fatalf("got %s", got)
@@ -1112,7 +1151,7 @@ exec "reload" {
   irreversible = true
 ` + triggers + `}`)
 		}
-		h.apply(cfg("  triggers = [file.conf]\n", `
+		h.apply(cfg("  triggered_by = [file.conf]\n", `
 file "conf" {
   path    = "/etc/tend-typed"
   content = "v"

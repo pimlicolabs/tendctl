@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A Python package installed in a virtual environment, from the index or from a local file or URL, by pip or uv running as the owner of the environment's directory; never in a system Python, which Debian and Ubuntu protect (PEP 668).
 
-A change in triggers reinstalls it: list the `python_venv` there, so a rebuilt environment gets it again. When the environment's pip is a `pip_package` too, those that run it list it in `depends_on`.
+A change in `triggered_by` reinstalls it: list the `python_venv` there, so a rebuilt environment gets it again. When the environment's pip is a `pip_package` too, those that run it list it in `depends_on`.
 
 Removing it uninstalls the package and leaves its dependencies. A package that other installed packages or their extras need stays, and so does the pip that other `pip_package` resources run.
 
@@ -29,17 +29,17 @@ python_venv "app" {
 }
 
 pip_package "requests" {
-  venv     = python_venv.app.path
-  name     = "requests"
-  version  = "2.32.3"
-  extras   = ["socks"]
-  triggers = [python_venv.app] # install again when the environment is rebuilt
+  venv         = python_venv.app.path
+  name         = "requests"
+  version      = "2.32.3"
+  extras       = ["socks"]
+  triggered_by = [python_venv.app] # install again when the environment is rebuilt
 }
 ```
 
 ## Attributes
 
-It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggers`](/docs/reference/meta-arguments/#triggers).
+It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by).
 
 <Attribute type="string" required>
 
@@ -77,7 +77,7 @@ Extras to install with it, such as `["socks"]`: their dependencies are kept inst
 
 ### `source`
 
-Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL pip accepts, such as `"git+https://github.com/org/app@v1.2.0"`. Set version to its version, so that a new source is installed, or list what makes it in triggers.
+Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL pip accepts, such as `"git+https://github.com/org/app@v1.2.0"`. Set version to its version, so that a new source is installed, or list what makes it in `triggered_by`.
 
 </Attribute>
 

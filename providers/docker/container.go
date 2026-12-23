@@ -28,7 +28,7 @@ type containerSpec struct {
 	Env       map[string]string          `hcl:"env,optional" json:"env,omitempty" doc:"Environment variables. Plans show them and state keeps them: use secret_env for secrets."`
 	SecretEnv map[string]provider.Secret `hcl:"secret_env,optional" json:"secret_env,omitempty" doc:"Environment variables with secret values, of which plans and state have only a digest. Docker shows them to whoever can use it (docker inspect)."`
 	Ports     []string                   `hcl:"ports,optional" json:"ports,omitempty" doc:"Published ports, as docker run -p takes them: \"8080:80\", \"127.0.0.1:8080:80\", \"53:53/udp\" or \"8000-8010:8000-8010\". Docker opens them to other hosts past the host's firewall, unless they name an address such as 127.0.0.1."`
-	Volumes   []string                   `hcl:"volumes,optional" json:"volumes,omitempty" doc:"Volumes and host paths to mount, as docker run -v takes them: \"pgdata:/var/lib/postgresql/data\" or \"/srv/app:/app:ro\". Docker makes a volume or a directory that is not there: refer to a docker_volume or directory to have it made first. A changed file in one does not change the container: list the file in triggers to make the container again."`
+	Volumes   []string                   `hcl:"volumes,optional" json:"volumes,omitempty" doc:"Volumes and host paths to mount, as docker run -v takes them: \"pgdata:/var/lib/postgresql/data\" or \"/srv/app:/app:ro\". Docker makes a volume or a directory that is not there: refer to a docker_volume or directory to have it made first. A changed file in one does not change the container: list the file in triggered_by to make the container again."`
 	Tmpfs     []string                   `hcl:"tmpfs,optional" json:"tmpfs,omitempty" doc:"Paths in the container to mount a tmpfs at, with its options if any: \"/run\" or \"/tmp:size=64m\"."`
 	Networks  []string                   `hcl:"networks,optional" json:"networks,omitempty" doc:"The networks the container is on: refer to a docker_network's name. Or [\"host\"] for the host's own, or [\"none\"]. Default [\"bridge\"], Docker's default network."`
 
@@ -198,7 +198,7 @@ type container struct{}
 // Container is the docker_container type.
 var Container = resource.Define[containerSpec, containerObserved, struct{}](
 	"docker_container",
-	"A container of the host's Docker Engine. Docker cannot change most of a container, so a change makes it again from the config, and puts the old one back when the new one does not start; only restart and running change in place. A plan compares every attribute here with the container, also those the config omits, but for log_driver and log_options. A change of a resource in triggers makes the container again, as for a file it mounts. Volumes stay when the container is made again or removed, unnamed ones too. For several containers that belong together, use docker_compose.",
+	"A container of the host's Docker Engine. Docker cannot change most of a container, so a change makes it again from the config, and puts the old one back when the new one does not start; only restart and running change in place. A plan compares every attribute here with the container, also those the config omits, but for log_driver and log_options. A change of a resource in triggered_by makes the container again, as for a file it mounts. Volumes stay when the container is made again or removed, unnamed ones too. For several containers that belong together, use docker_compose.",
 	false,
 	container{},
 )

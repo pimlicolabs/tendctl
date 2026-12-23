@@ -60,6 +60,7 @@ type Result struct {
 var metaSchema = &hcl.BodySchema{
 	Attributes: []hcl.AttributeSchema{
 		{Name: "depends_on"},
+		{Name: "triggered_by"},
 		{Name: "triggers"},
 		{Name: "when"},
 		{Name: "for_each"},
@@ -119,6 +120,9 @@ type block struct {
 	// disabled holds the addresses of the block's instances whose `when`
 	// is false.
 	disabled []string
+	// triggers lists the addresses that the block triggers, the same for
+	// every instance.
+	triggers []string
 	// lifecycle is the block's lifecycle, the same for every instance.
 	lifecycle graph.Lifecycle
 	// value is what expressions see: the instance's attributes, or for a
@@ -341,15 +345,15 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 		return &Result{Files: parser.Files()}, diags
 	}
 
-	// depends_on and triggers are not evaluation dependencies, so they are
-	// resolved once every block is evaluated. A for_each block stays its
-	// own address, which stands for its instances (graph.Names): listing
-	// them in every resource that depends on it would make the graph and
-	// the state grow with their product. A disabled block or instance adds
-	// nothing: ordering after it, or being triggered by it, is a no-op,
-	// which lets a resource depend on an optional one, such as the package
-	// of each distribution family. These lists carry no values, unlike
-	// references from attributes, which stay errors.
+	// depends_on, triggered_by and triggers are not evaluation
+	// dependencies, so they are resolved once every block is evaluated. A
+	// for_each block stays its own address, which stands for its instances
+	// (graph.Names): listing them in every resource that depends on it would
+	// make the graph and the state grow with their product. A disabled block
+	// or instance adds nothing: ordering after it, or being triggered by it,
+	// is a no-op, which lets a resource depend on an optional one, such as
+	// the package of each distribution family. These lists carry no values,
+	// unlike references from attributes, which stay errors.
 	instances, disabled := map[string]bool{}, map[string]bool{}
 	for _, b := range blocks {
 		for _, r := range b.instances {
@@ -379,11 +383,25 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 		slices.Sort(out)
 		return slices.Compact(out)
 	}
+	// The graph has one direction: what a block triggers is triggered by it.
+	for _, b := range blocks {
+		if len(b.instances) == 0 {
+			continue
+		}
+		for _, addr := range resolve(b, b.triggers) {
+			blockAddr, _, indexed := strings.Cut(addr, "[")
+			for _, r := range byAddr[blockAddr].instances {
+				if !indexed || r.Address() == addr {
+					r.TriggeredBy = append(r.TriggeredBy, b.address())
+				}
+			}
+		}
+	}
 	g := &graph.Graph{}
 	for _, b := range blocks {
 		for _, r := range b.instances {
 			r.DependsOn = resolve(b, append(r.DependsOn, b.refs...))
-			r.Triggers = resolve(b, r.Triggers)
+			r.TriggeredBy = resolve(b, r.TriggeredBy)
 			g.Resources = append(g.Resources, *r)
 			if p := providerOf[r.Type]; p != "" && !slices.Contains(g.Providers, p) {
 				g.Providers = append(g.Providers, p)
@@ -766,19 +784,28 @@ func evalInstance(b *block, ctx *hcl.EvalContext, name string, partial bool) (*g
 	}
 
 	res := &graph.Resource{Type: b.typ.Name, Name: name, Lifecycle: b.lifecycle}
-	for _, kind := range []string{"depends_on", "triggers"} {
+	for _, kind := range []string{"depends_on", "triggered_by", "triggers"} {
 		a, ok := b.meta.Attributes[kind]
 		if !ok {
 			continue
 		}
 		addrs, d := addressList(a.Expr, b.byAddr)
 		diags = append(diags, d...)
-		if kind == "depends_on" {
+		switch kind {
+		case "depends_on":
 			res.DependsOn = addrs
-		} else {
-			res.Triggers = addrs
+		case "triggered_by":
+			res.TriggeredBy = addrs
 			if !b.typ.Triggerable() {
-				diags = append(diags, errDiag(fmt.Sprintf("%s resources have no trigger action, so triggers does nothing", b.typ.Name), a.Expr.Range().Ptr()))
+				diags = append(diags, errDiag(fmt.Sprintf("%s resources have no trigger action, so triggered_by does nothing", b.typ.Name), a.Expr.Range().Ptr()))
+			}
+		case "triggers":
+			b.triggers = addrs
+			for _, addr := range addrs {
+				blockAddr, _, _ := strings.Cut(addr, "[")
+				if typ := b.byAddr[blockAddr].typ; !typ.Triggerable() {
+					diags = append(diags, errDiag(fmt.Sprintf("%s resources have no trigger action, so %s cannot trigger %s; to react to its changes, list it in triggered_by", typ.Name, b.address(), addr), a.Expr.Range().Ptr()))
+				}
 			}
 		}
 	}

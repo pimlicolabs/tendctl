@@ -6,6 +6,6 @@ file_line "journal_size" {
 }
 
 systemd_service "journald" {
-  name     = "systemd-journald"
-  triggers = [file_line.journal_size]
+  name         = "systemd-journald"
+  triggered_by = [file_line.journal_size]
 }

@@ -57,7 +57,7 @@ type timezoneImpl struct{}
 
 // Timezone manages the host's time zone.
 var Timezone = resource.Define[TimezoneSpec, timezoneObserved, struct{}]("timezone",
-	`The host's time zone: /etc/localtime, a link to the zone's file in /usr/share/zoneinfo, and /etc/timezone where it is a file, not a link (Debian and Ubuntu; Java reads it). An alias counts as the zone it links to, as tzdata's upgrades on Debian and Ubuntu rewrite it: there "UTC" is "Etc/UTC". Needs tzdata, and tzdata-legacy for old names such as "US/Eastern" on Debian 13 and Ubuntu 24.04 and later. Programs that read the zone once, such as cron, keep the old one: list this resource in their triggers. One per host. Removing it leaves the zone as it is.`,
+	`The host's time zone: /etc/localtime, a link to the zone's file in /usr/share/zoneinfo, and /etc/timezone where it is a file, not a link (Debian and Ubuntu; Java reads it). An alias counts as the zone it links to, as tzdata's upgrades on Debian and Ubuntu rewrite it: there "UTC" is "Etc/UTC". Needs tzdata, and tzdata-legacy for old names such as "US/Eastern" on Debian 13 and Ubuntu 24.04 and later. Programs that read the zone once, such as cron, keep the old one: list this resource in their triggered_by. One per host. Removing it leaves the zone as it is.`,
 	false, timezoneImpl{})
 
 // The files the zone is read from and written to. Unit tests point them

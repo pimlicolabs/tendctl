@@ -23,8 +23,8 @@ file "caddyfile" {
 }
 
 systemd_service "caddy" {
-  name     = "caddy"
-  triggers = [file.caddyfile] # restart when the Caddyfile changes
+  name         = "caddy"
+  triggered_by = [file.caddyfile] # restart when the Caddyfile changes
 }
 ```
 

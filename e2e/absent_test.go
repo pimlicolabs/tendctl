@@ -286,7 +286,7 @@ symlink "vhost" {
 exec "tested" {
   command      = "nginx -t && touch /var/tmp/tend-tested-$(ls /etc/nginx/sites-enabled | tr '\\n' '-')"
   creates      = "/var/tmp/tend-tested"
-  triggers     = [symlink.default]
+  triggered_by = [symlink.default]
   irreversible = true
 }`)
 		h.fixture("touch /var/tmp/tend-tested", "rm -f /var/tmp/tend-tested*; apt-get purge -y -q 'nginx*' >/dev/null")

@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 An SELinux file context (semanage fcontext): the type of the paths a regular expression matches, or a directory whose labels a path and everything in it share; the paths that exist are relabeled to it (restorecon).
 
-Plans count the covered paths whose label is not the policy's, and applies relabel them. A path made later takes its directory's label: list the resources that make covered paths in triggers, so their changes are relabeled. Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first.
+Plans count the covered paths whose label is not the policy's, and applies relabel them. A path made later takes its directory's label: list the resources that make covered paths in `triggered_by`, so their changes are relabeled. Needs SELinux enabled, and semanage (policycoreutils-python-utils) installed first.
 
 Removing it deletes the mapping and relabels the paths as the policy says.
 
@@ -28,22 +28,22 @@ directory "www" {
 }
 
 selinux_file_context "www" {
-  path       = "/srv/www(/.*)?"
-  type       = "httpd_sys_content_t"
-  depends_on = [dnf_package.semanage]
-  triggers   = [directory.www]
+  path         = "/srv/www(/.*)?"
+  type         = "httpd_sys_content_t"
+  depends_on   = [dnf_package.semanage]
+  triggered_by = [directory.www]
 }
 ```
 
 ## Attributes
 
-It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggers`](/docs/reference/meta-arguments/#triggers).
+It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by).
 
 <Attribute type="string" required>
 
 ### `path`
 
-The paths, as semanage's file spec: a regular expression matched against whole paths, such as `"/srv/www(/.*)?"` for `/srv/www` and everything in it, starting with a fixed directory. It covers the paths it matches and everything in them. Of two local mappings matching a path, the one added last wins: give a more specific mapping inside another's (a longer fixed start, or an exact path) that one in triggers, so it comes after it and wins again whenever it changes. Two mappings to different types that match the same path, neither more specific, fail the plan. With equal, a plain absolute path.
+The paths, as semanage's file spec: a regular expression matched against whole paths, such as `"/srv/www(/.*)?"` for `/srv/www` and everything in it, starting with a fixed directory. It covers the paths it matches and everything in them. Of two local mappings matching a path, the one added last wins: give a more specific mapping inside another's (a longer fixed start, or an exact path) that one in `triggered_by`, so it comes after it and wins again whenever it changes. Two mappings to different types that match the same path, neither more specific, fail the plan. With equal, a plain absolute path.
 
 </Attribute>
 

@@ -55,10 +55,10 @@ type Record struct {
 	// DependsOn is what the resource depended on or was triggered by, as
 	// graph.Resource names it.
 	DependsOn []string `json:"depends_on,omitempty"`
-	// Triggers is the resource's triggers as of the last apply: removing
-	// one of them fires the resource's trigger action.
-	Triggers  []string        `json:"triggers,omitempty"`
-	Lifecycle graph.Lifecycle `json:"lifecycle"`
+	// TriggeredBy is what triggered the resource as of the last apply:
+	// removing one of them fires the resource's trigger action.
+	TriggeredBy []string        `json:"triggered_by,omitempty"`
+	Lifecycle   graph.Lifecycle `json:"lifecycle"`
 	// Serial is the state's Serial when tend created or adopted the
 	// resource. Removal goes in reverse of it, so changes that overlap on
 	// the host, such as lines in one file, are deleted in the reverse order

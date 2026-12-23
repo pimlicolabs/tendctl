@@ -332,10 +332,10 @@ file "build" {
   content = "` + build + `"
 }
 npm_package "tool" {
-  name     = "tend-npm-test"
-  source   = "` + npmFiles + `/tend-npm-test-2.0.0.tgz"
-  version  = "2.0.0"
-  triggers = [file.build]
+  name         = "tend-npm-test"
+  source       = "` + npmFiles + `/tend-npm-test-2.0.0.tgz"
+  version      = "2.0.0"
+  triggered_by = [file.build]
 }`)
 		}
 		h.apply(withBuild("1"))
@@ -690,10 +690,10 @@ file "build" {
   content = "` + build + `"
 }
 npm_package "chg" {
-  name     = "tend-npm-chg"
-  version  = "1.0.0"
-  source   = "` + npmFiles + `/tend-npm-chg-1.0.0.tgz"
-  triggers = [file.build]
+  name         = "tend-npm-chg"
+  version      = "1.0.0"
+  source       = "` + npmFiles + `/tend-npm-chg-1.0.0.tgz"
+  triggered_by = [file.build]
 }`)
 		}
 		h.apply(withBuild("1"))
@@ -1010,9 +1010,9 @@ file "build" {
   content = "` + build + `"
 }
 npm_package "p" {
-  name     = "` + name + `"
-  version  = "` + version + `"
-  triggers = [file.build]
+  name         = "` + name + `"
+  version      = "` + version + `"
+  triggered_by = [file.build]
   ` + source + `
   lifecycle {
     ignore_changes = ["` + ignore + `"]

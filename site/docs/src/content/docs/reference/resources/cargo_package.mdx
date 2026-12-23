@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A Rust program installed with cargo install, built from crates.io, a git repository or a local directory: for every user, as root, into `/usr/local`, with its executables in `/usr/local/bin`; or for one user, as them, into `~/.local`, with its executables in `~/.local/bin`.
 
-cargo must be installed first: the user's rustup cargo when there is one, else the one on PATH. tend manages its version when set, its source, its features, and that its executables are in place, reading cargo's own records, so plans work before cargo is installed. A change in triggers rebuilds it. A script or a link that someone put at the path of one of its executables is a problem the plan shows: a change that would overwrite it fails, and removing the resource leaves it. Another compiled program there cannot be told from the crate's.
+cargo must be installed first: the user's rustup cargo when there is one, else the one on PATH. tend manages its version when set, its source, its features, and that its executables are in place, reading cargo's own records, so plans work before cargo is installed. A change in `triggered_by` rebuilds it. A script or a link that someone put at the path of one of its executables is a problem the plan shows: a change that would overwrite it fails, and removing the resource leaves it. Another compiled program there cannot be told from the crate's.
 
 Removing it uninstalls the crate.
 
@@ -33,7 +33,7 @@ cargo_package "ripgrep" {
 
 ## Attributes
 
-It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggers`](/docs/reference/meta-arguments/#triggers).
+It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by).
 
 <Attribute type="string" required>
 
@@ -87,7 +87,7 @@ With git: the commit to build, as a full hash.
 
 ### `path`
 
-Build from this local source directory instead of crates.io, such as a `git_repo`'s path. List what changes it in triggers, so that it is rebuilt.
+Build from this local source directory instead of crates.io, such as a `git_repo`'s path. List what changes it in `triggered_by`, so that it is rebuilt.
 
 </Attribute>
 

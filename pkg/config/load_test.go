@@ -178,15 +178,24 @@ file "b" {
   path    = file.a.path
   content = ""
 }`, nil, "cycle"},
-		"triggers on a type without trigger action": {`file "a" {
+		"triggered_by on a type without trigger action": {`file "a" {
   path    = "/a"
   content = ""
 }
 file "b" {
-  path     = "/b"
+  path         = "/b"
+  content      = ""
+  triggered_by = [file.a]
+}`, nil, "file resources have no trigger action, so triggered_by does nothing"},
+		"triggers a type without trigger action": {`file "a" {
+  path     = "/a"
   content  = ""
-  triggers = [file.a]
-}`, nil, "no trigger action"},
+  triggers = [file.b]
+}
+file "b" {
+  path    = "/b"
+  content = ""
+}`, nil, "file resources have no trigger action, so file.a cannot trigger file.b"},
 		"bad on_remove": {`file "a" {
   path    = "/a"
   content = ""
@@ -203,14 +212,23 @@ file "a" {
   content    = ""
   depends_on = [apt_package.tools["nope"]]
 }`, nil, `refers to apt_package.tools["nope"], which does not exist`},
-		"triggers a missing instance": {`apt_package "tools" {
+		"triggered_by a missing instance": {`apt_package "tools" {
   for_each = toset(["jq"])
   name     = each.value
 }
 systemd_service "s" {
-  name     = "ssh"
-  triggers = [apt_package.tools["nope"]]
+  name         = "ssh"
+  triggered_by = [apt_package.tools["nope"]]
 }`, nil, `refers to apt_package.tools["nope"], which does not exist`},
+		"triggers a missing instance": {`file "a" {
+  path     = "/a"
+  content  = ""
+  triggers = [systemd_service.s["nope"]]
+}
+systemd_service "s" {
+  for_each = toset(["ssh"])
+  name     = each.value
+}`, nil, `refers to systemd_service.s["nope"], which does not exist`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -328,7 +346,7 @@ user "a" {
 	}
 }
 
-// TestDependsOnDisabledBlocks: depends_on and triggers naming a disabled
+// TestDependsOnDisabledBlocks: depends_on and triggered_by naming a disabled
 // block, or a disabled instance of a for_each block, add nothing and are
 // no error, so a config can list the tool of each family (E6).
 func TestDependsOnDisabledBlocks(t *testing.T) {
@@ -353,15 +371,15 @@ file "c" {
   depends_on = [apt_package.a, file.b, apt_package.tools["htop"]]
 }
 systemd_service "s" {
-  name     = "ssh"
-  triggers = [apt_package.a, file.b, apt_package.tools["htop"]]
+  name         = "ssh"
+  triggered_by = [apt_package.a, file.b, apt_package.tools["htop"]]
 }
 `})
-	edges := func(g *graph.Graph, addr string) (deps, triggers string) {
+	edges := func(g *graph.Graph, addr string) (deps, triggeredBy string) {
 		t.Helper()
 		for _, r := range g.Resources {
 			if r.Address() == addr {
-				return strings.Join(r.DependsOn, " "), strings.Join(r.Triggers, " ")
+				return strings.Join(r.DependsOn, " "), strings.Join(r.TriggeredBy, " ")
 			}
 		}
 		t.Fatalf("%s not in graph", addr)
@@ -384,8 +402,8 @@ systemd_service "s" {
 			if deps, _ := edges(g, "file.c"); deps != tc.want {
 				t.Errorf("file.c depends on %q, want %q", deps, tc.want)
 			}
-			if _, triggers := edges(g, "systemd_service.s"); triggers != tc.want {
-				t.Errorf("systemd_service.s is triggered by %q, want %q", triggers, tc.want)
+			if _, by := edges(g, "systemd_service.s"); by != tc.want {
+				t.Errorf("systemd_service.s is triggered by %q, want %q", by, tc.want)
 			}
 		})
 	}
@@ -393,6 +411,71 @@ systemd_service "s" {
 	// counts, and none is an error.
 	if _, errs := load(t, Options{Dirs: []string{dir}}); errs != "" {
 		t.Fatalf("partial load: %s", errs)
+	}
+}
+
+// TestTriggers: what a resource triggers is triggered by it in the graph.
+func TestTriggers(t *testing.T) {
+	const services = `
+systemd_service "s" {
+  name         = "ssh"
+  triggered_by = [file.listed]
+}
+systemd_service "each" {
+  for_each = toset(["a", "b"])
+  name     = each.value
+}
+systemd_service "off" {
+  when = false
+  name = "off"
+}
+file "listed" {
+  path    = "/listed"
+  content = ""
+}
+`
+	for name, tc := range map[string]struct {
+		file string // the meta-arguments of file.f
+		// want is what triggers systemd_service.s, each["a"] and each["b"].
+		want [3]string
+	}{
+		"a resource":           {`triggers = [systemd_service.s]`, [3]string{"file.f file.listed", "", ""}},
+		"listed twice":         {`triggers = [systemd_service.s, systemd_service.s]`, [3]string{"file.f file.listed", "", ""}},
+		"every instance":       {`triggers = [systemd_service.each]`, [3]string{"file.listed", "file.f", "file.f"}},
+		"one instance":         {`triggers = [systemd_service.each["b"]]`, [3]string{"file.listed", "", "file.f"}},
+		"a disabled resource":  {`triggers = [systemd_service.off]`, [3]string{"file.listed", "", ""}},
+		"by a for_each block":  {"for_each = toset([\"x\", \"y\"])\n  triggers = [systemd_service.s]", [3]string{"file.f file.listed", "", ""}},
+		"by disabled resource": {"when = false\n  triggers = [systemd_service.s]", [3]string{"file.listed", "", ""}},
+		"by an empty for_each": {"for_each = toset([])\n  triggers = [systemd_service.s]", [3]string{"file.listed", "", ""}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := `"/f"`
+			if strings.Contains(tc.file, "for_each") {
+				path = `"/f/${each.key}"`
+			}
+			// Two layers: the one with the file adds to the other's service.
+			base := write(t, map[string]string{"main.hcl": services})
+			layer := write(t, map[string]string{"main.hcl": "file \"f\" {\n  path = " + path + "\n  content = \"\"\n  " + tc.file + "\n}\n"})
+			g, errs := load(t, Options{Dirs: []string{base, layer}, Facts: testFacts})
+			if errs != "" {
+				t.Fatal(errs)
+			}
+			if err := g.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]string{}
+			for _, r := range g.Resources {
+				got[r.Address()] = strings.Join(r.TriggeredBy, " ")
+			}
+			for i, addr := range []string{"systemd_service.s", `systemd_service.each["a"]`, `systemd_service.each["b"]`} {
+				if got[addr] != tc.want[i] {
+					t.Errorf("%s is triggered by %q, want %q", addr, got[addr], tc.want[i])
+				}
+			}
+			if _, errs := load(t, Options{Dirs: []string{base, layer}}); errs != "" {
+				t.Errorf("partial load: %s", errs)
+			}
+		})
 	}
 }
 
@@ -577,8 +660,8 @@ apt_package "tools" {
 }
 
 systemd_service "caddy" {
-  name     = "caddy"
-  triggers = [file.site]
+  name         = "caddy"
+  triggered_by = [file.site]
 }
 
 file "code_only" {
@@ -606,8 +689,8 @@ file "code_only" {
 	for _, r := range g.Resources {
 		switch r.Address() {
 		case "systemd_service.caddy":
-			if strings.Join(r.Triggers, " ") != "file.site" {
-				t.Fatalf("triggers: %v", r.Triggers)
+			if strings.Join(r.TriggeredBy, " ") != "file.site" {
+				t.Fatalf("triggered_by: %v", r.TriggeredBy)
 			}
 		case "file.code_only":
 			if strings.Join(r.DependsOn, " ") != `apt_package.tools["jq"] file.site` {

@@ -25,8 +25,8 @@ file "page" {
 }
 
 systemd_service "hello" {
-  name      = "hello"
-  unit_file = <<-EOT
+  name         = "hello"
+  unit_file    = <<-EOT
     [Unit]
     Description=Hello page
 
@@ -37,13 +37,13 @@ systemd_service "hello" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggers  = [file.page] # restart when the page changes
+  triggered_by = [file.page] # restart when the page changes
 }
 ```
 
 ## Attributes
 
-It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggers`](/docs/reference/meta-arguments/#triggers).
+It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by).
 
 <Attribute type="string" required>
 
@@ -81,7 +81,7 @@ Keep it running. Default true.
 
 ### `trigger_action`
 
-What a change to a resource in triggers does while it runs: `"restart"` (default) or `"reload"`. With `"running"` in `ignore_changes`, a stopped unit stays stopped.
+What a change to a resource in `triggered_by` does while it runs: `"restart"` (default) or `"reload"`. With `"running"` in `ignore_changes`, a stopped unit stays stopped.
 
 </Attribute>
 

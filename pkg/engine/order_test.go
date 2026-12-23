@@ -188,7 +188,7 @@ func TestBlockDependencies(t *testing.T) {
 func TestBlockTriggers(t *testing.T) {
 	site := func(key, value string) graph.Resource { return res(t, fmt.Sprintf("site[%q]", key), key, value) }
 	svc := typed(t, "kv.svc", "svc")
-	svc.Triggers = []string{"kv.site"}
+	svc.TriggeredBy = []string{"kv.site"}
 	f := newFixture(t)
 	f.apply(site("a", "v"), site("b", "v"), svc)
 	unlisted := typed(t, "kv.svc", "svc")
@@ -220,7 +220,7 @@ func TestBlockTriggers(t *testing.T) {
 // it, and else the plan announces no trigger, since none would run.
 func TestTriggerTheConfigDrops(t *testing.T) {
 	listed, svc := typed(t, "kv.svc", "svc"), typed(t, "kv.svc", "svc")
-	listed.Triggers = []string{"kv.conf"}
+	listed.TriggeredBy = []string{"kv.conf"}
 	conf := func(value string, deps ...string) graph.Resource {
 		r := res(t, "conf", "conf", value)
 		r.DependsOn = deps
@@ -252,7 +252,7 @@ func TestTriggerTheConfigDrops(t *testing.T) {
 // now, once the path has its new resource, when the config has that before it.
 func TestPathChangingTypeTriggers(t *testing.T) {
 	listed, svc := typed(t, "edit.svc", "svc"), typed(t, "edit.svc", "svc")
-	listed.Triggers = []string{"file.conf"}
+	listed.TriggeredBy = []string{"file.conf"}
 	conf := typed(t, "dir.conf", "/etc/conf")
 	for _, tc := range []struct {
 		name           string
@@ -301,7 +301,7 @@ func TestRemovalWaitsForItsTool(t *testing.T) {
 		return r
 	}
 	triggered := func(r graph.Resource, by ...string) graph.Resource {
-		r.Triggers = by
+		r.TriggeredBy = by
 		return r
 	}
 	for _, tc := range []struct {
@@ -448,7 +448,7 @@ func toolFixture(t *testing.T) *fixture {
 func TestForgottenPathStillTriggers(t *testing.T) {
 	f := pathFixture(t)
 	svc := typed(t, "edit.svc", "svc")
-	svc.Triggers = []string{"dir.conf"}
+	svc.TriggeredBy = []string{"dir.conf"}
 	f.apply(typed(t, "dir.conf", "/old"), typed(t, "file.x", "/new", "dir.conf"), svc)
 	conf := typed(t, "dir.conf", "/new")
 	conf.Lifecycle.OnRemove = graph.OnRemoveForget

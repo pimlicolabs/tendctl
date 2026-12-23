@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A Python virtual environment, built by the venv module of an interpreter as the one user who owns it.
 
-tend manages the Python it is built on, whether it sees the interpreter's own packages, and that the user owns everything in it; its packages are `pip_package` resources. When that Python changes version, place or build (such as free-threaded or PyPy), by a change of python or an upgrade of the host's Python, or when it is for root and another user owns it or something that Python loads (its pyvenv.cfg, bin or lib), which root would run, tend rebuilds it empty, keeping files other resources manage in it: list it in the triggers of its `pip_package` resources so they install again; without that, the next apply installs them.
+tend manages the Python it is built on, whether it sees the interpreter's own packages, and that the user owns everything in it; its packages are `pip_package` resources. When that Python changes version, place or build (such as free-threaded or PyPy), by a change of python or an upgrade of the host's Python, or when it is for root and another user owns it or something that Python loads (its pyvenv.cfg, bin or lib), which root would run, tend rebuilds it empty, keeping files other resources manage in it: list it in the `triggered_by` of its `pip_package` resources so they install again; without that, the next apply installs them.
 
 Removing it deletes the environment with everything in it, but what other resources manage; anything else that has taken its place since, such as a directory without a pyvenv.cfg, stays.
 
@@ -43,7 +43,7 @@ python_venv "app" {
 ## Attributes
 
 It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, except
-[`triggers`](/docs/reference/meta-arguments/#triggers): it has no trigger action.
+[`triggered_by`](/docs/reference/meta-arguments/#triggered_by): it has no trigger action.
 
 <Attribute type="string" required>
 

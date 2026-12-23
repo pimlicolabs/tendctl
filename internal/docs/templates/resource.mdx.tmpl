@@ -21,8 +21,8 @@ import Attribute from '~/components/Attribute.astro';
 ## Attributes
 
 {{if .Attributes}}It also takes{{else}}It has none of its own, only {{end}} the [meta-arguments](/docs/reference/meta-arguments/) every resource takes
-{{- if .Triggerable}}, including [`triggers`](/docs/reference/meta-arguments/#triggers){{else}}, except
-[`triggers`](/docs/reference/meta-arguments/#triggers): it has no trigger action{{end}}.
+{{- if .Triggerable}}, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by){{else}}, except
+[`triggered_by`](/docs/reference/meta-arguments/#triggered_by): it has no trigger action{{end}}.
 {{range .Attributes}}
 <Attribute type="{{.Type}}"{{if .Required}} required{{end}}>
 

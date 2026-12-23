@@ -378,10 +378,10 @@ file "build" {
   content = "` + build + `"
 }
 gem_package "gist" {
-  name     = "gist"
-  version  = "5.1.0"
-  source   = "` + source + `"
-  triggers = [file.build]
+  name         = "gist"
+  version      = "5.1.0"
+  source       = "` + source + `"
+  triggered_by = [file.build]
 }`)
 		}
 
@@ -392,7 +392,7 @@ gem_package "gist" {
 			t.Fatalf("gist --version: %q", got)
 		}
 
-		// A change in triggers installs the file again: what was changed
+		// A change in triggered_by installs the file again: what was changed
 		// in the installed gem comes back.
 		lib := dir + "/gems/gist-5.1.0/lib/gist.rb"
 		h.sh("echo '# changed' >> " + lib)
@@ -507,15 +507,15 @@ file "tbuild" {
   content = "` + tbuild + `"
 }
 gem_package "bcrypt" {
-  name     = "bcrypt"
-  version  = "3.1.20"
-  triggers = [file.build]
+  name         = "bcrypt"
+  version      = "3.1.20"
+  triggered_by = [file.build]
 }
 gem_package "tester" {
-  name     = "bcrypt"
-  version  = "3.1.20"
-  user     = "tester"
-  triggers = [file.tbuild]
+  name         = "bcrypt"
+  version      = "3.1.20"
+  user         = "tester"
+  triggered_by = [file.tbuild]
 }`)
 		}
 		h.apply(cfg("1", "1"))

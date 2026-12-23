@@ -457,10 +457,10 @@ cargo_package "t" {
 		stamp := func(content string) string {
 			return `
 cargo_package "t" {
-  name     = "tend-cargo-test"
-  user     = "tester"
-  path     = "` + cargoRepoDir + `"
-  triggers = [file.stamp]
+  name         = "tend-cargo-test"
+  user         = "tester"
+  path         = "` + cargoRepoDir + `"
+  triggered_by = [file.stamp]
 }
 file "stamp" {
   path    = "` + cargoRepoDir + `/src/stamp.txt"
@@ -990,9 +990,9 @@ cargo_package "hello" {
   version = "0.1.1"
 }
 cargo_package "t" {
-  name     = "tend-cargo-test"
-  path     = "` + dir + `"
-  triggers = [file.stamp]
+  name         = "tend-cargo-test"
+  path         = "` + dir + `"
+  triggered_by = [file.stamp]
 }
 file "stamp" {
   path    = "` + dir + `/src/stamp.txt"
@@ -1058,10 +1058,10 @@ cargo_package "t" {
 		// A trigger's rebuild asks cargo for the tag it recorded.
 		h.apply(h.graph(`
 cargo_package "t" {
-  name     = "tend-cargo-test"
-  git      = "file:///` + cargoRepoDir + `"
-  tag      = "v1.0.0+b"
-  triggers = [file.stamp]
+  name         = "tend-cargo-test"
+  git          = "file:///` + cargoRepoDir + `"
+  tag          = "v1.0.0+b"
+  triggered_by = [file.stamp]
 }
 file "stamp" {
   path    = "/var/tmp/tend-cargo-stamp"
@@ -1224,7 +1224,7 @@ cargo_package "t" {
   name     = "tend-cargo-test"
   user     = "tester"
   ` + source + `
-  triggers = [file.build]
+  triggered_by = [file.build]
   lifecycle {
     on_remove = "forget"
   }
@@ -1301,11 +1301,11 @@ file "build" {
   content = "` + build + `"
 }
 cargo_package "t" {
-  name     = "tend-cargo-test"
-  user     = "` + user + `"
-  git      = "file://` + cargoRepoDir + `"
-  tag      = "` + tag + `"
-  triggers = [file.build]
+  name         = "tend-cargo-test"
+  user         = "` + user + `"
+  git          = "file://` + cargoRepoDir + `"
+  tag          = "` + tag + `"
+  triggered_by = [file.build]
 }`)
 			}
 			h.apply(cfg("v1.0.0", "1"))

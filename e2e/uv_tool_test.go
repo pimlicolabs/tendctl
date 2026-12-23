@@ -654,12 +654,12 @@ file "marker" {
   content = "` + marker + `"
 }
 uv_tool "cowsay" {
-  user       = "tester"
-  name       = "pycowsay"
-  version    = "` + version + `"
-  source     = download.wheel.path
-  triggers   = [file.marker]
-  depends_on = [symlink.uv]
+  user         = "tester"
+  name         = "pycowsay"
+  version      = "` + version + `"
+  source       = download.wheel.path
+  triggered_by = [file.marker]
+  depends_on   = [symlink.uv]
 }`)
 		}
 		if got := summary(h.apply(cfg("0.0.0.2", "1"))); !strings.Contains(got, "uv_tool.cowsay:create") {
@@ -669,7 +669,7 @@ uv_tool "cowsay" {
 			t.Fatalf("uv tool list: %q", got)
 		}
 
-		// A change in triggers installs the source again: an edit to the
+		// A change in triggered_by installs the source again: an edit to the
 		// environment is gone. Without the cache, uv's hard links do not
 		// carry the edit back.
 		main := strings.TrimSpace(h.sh("ls " + env + "/lib/python3*/site-packages/pycowsay/main.py"))

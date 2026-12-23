@@ -552,16 +552,16 @@ file "conf" {
 }
 
 supervisor_program "x" {
-  name     = "tend-trigger"
-  command  = "sh -c 'trap \"echo hup >> /tmp/tend-hup\" HUP; while :; do sleep 0.2; done'"
-  triggers = [file.conf]
+  name         = "tend-trigger"
+  command      = "sh -c 'trap \"echo hup >> /tmp/tend-hup\" HUP; while :; do sleep 0.2; done'"
+  triggered_by = [file.conf]
   ` + extra + `
 }`)
 		}
 		h.apply(cfg("one", ""))
 		pid := h.runningPids("tend-trigger")[0]
 
-		// A change in triggers restarts it.
+		// A change in triggered_by restarts it.
 		if got := summary(h.apply(cfg("two", ""))); got != "file.conf:update supervisor_program.x:trigger" {
 			t.Fatalf("got %s", got)
 		}
@@ -642,9 +642,9 @@ file "conf" {
 }
 
 supervisor_program "x" {
-  name     = "tend-ignored"
-  command  = "sleep ` + sleep + `"
-  triggers = [file.conf]
+  name         = "tend-ignored"
+  command      = "sleep ` + sleep + `"
+  triggered_by = [file.conf]
   ` + extra + `
   lifecycle {
     ignore_changes = ["running"]
@@ -729,10 +729,10 @@ exec "migrate" {
 }
 
 supervisor_program "x" {
-  name     = "tend-migrated"
-  command  = "sleep 1001"
-  settings = { numprocs = 2, process_name = "%(program_name)s_%(process_num)d" }
-  triggers = [exec.migrate]
+  name         = "tend-migrated"
+  command      = "sleep 1001"
+  settings     = { numprocs = 2, process_name = "%(program_name)s_%(process_num)d" }
+  triggered_by = [exec.migrate]
   ` + extra + `
 }`)
 		}
@@ -772,10 +772,10 @@ file "conf" {
 }
 
 supervisor_program "x" {
-  name     = "tend-crash"
-  command  = "` + command + `"
-  settings = { startretries = 0 }
-  triggers = [file.conf]
+  name         = "tend-crash"
+  command      = "` + command + `"
+  settings     = { startretries = 0 }
+  triggered_by = [file.conf]
   lifecycle {
     ignore_changes = ["running"]
   }
@@ -1189,8 +1189,8 @@ file "conf" {
 }
 
 supervisor_program "x" {
-  name     = "tend-trup"
-  triggers = [file.conf]
+  name         = "tend-trup"
+  triggered_by = [file.conf]
 ` + program + `
 }`)
 		}

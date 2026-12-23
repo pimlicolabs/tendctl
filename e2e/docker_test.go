@@ -390,9 +390,9 @@ docker_compose "app" {
 		conf := func(v string) string {
 			return "file \"conf\" {\n  path = \"/srv/app/conf\"\n  content = \"" + v + "\"\n}\n"
 		}
-		h.apply(app(base, "triggers = [file.conf]", conf("a")))
+		h.apply(app(base, "triggered_by = [file.conf]", conf("a")))
 		web = h.inspect("app-web-1", "{{.Id}}")
-		want(t, "a trigger", summary(h.apply(app(base, "triggers = [file.conf]", conf("b")))), "file.conf:update docker_compose.app:trigger")
+		want(t, "a trigger", summary(h.apply(app(base, "triggered_by = [file.conf]", conf("b")))), "file.conf:update docker_compose.app:trigger")
 		if h.inspect("app-web-1", "{{.Id}}") == web {
 			t.Error("the trigger did not make the containers again")
 		}
@@ -529,15 +529,15 @@ file "dockerfile" {
   EOT
 }
 docker_image "built" {
-  name     = "built:1"
-  context  = "/srv/src"
-  triggers = [file.greeting, file.dockerfile]
+  name         = "built:1"
+  context      = "/srv/src"
+  triggered_by = [file.greeting, file.dockerfile]
 ` + attrs + `
 }
 docker_container "built" {
-  name     = "built"
-  image    = docker_image.built.name
-  triggers = [docker_image.built]
+  name         = "built"
+  image        = docker_image.built.name
+  triggered_by = [docker_image.built]
 }
 `)
 		}
@@ -693,10 +693,10 @@ file "compose" {
   content = "services: {web: {image: \"app:1\", env_file: [app.env]}}"
 }
 docker_compose "app" {
-  name = "app"
-  file = file.compose.path
-  triggers = [file.env]
-  depends_on = [exec.docker]
+  name         = "app"
+  file         = file.compose.path
+  triggered_by = [file.env]
+  depends_on   = [exec.docker]
 }
 docker_network "n" {
   name = "nn"

@@ -650,7 +650,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	//
 	// A record of a resource.DeleteLast type that leaves the config waits
 	// for the items, which may still use it. One that an item lists in
-	// triggers, now or at the last apply, goes before that item, whose
+	// triggered_by, now or at the last apply, goes before that item, whose
 	// trigger reacts to its removal, and a path that is refilled before the
 	// item that does so. One that depends on what someone deleted or changed
 	// by hand waits until the items have put that back: its removal may need
@@ -659,11 +659,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		triggering := map[string]int{}
 		leave := map[*state.Record]removal{}
 		for i, it := range slices.Backward(items) {
-			for _, src := range it.res.Triggers {
+			for _, src := range it.res.TriggeredBy {
 				triggering[src] = i
 			}
 			if it.rec != nil {
-				for _, src := range it.rec.Triggers {
+				for _, src := range it.rec.TriggeredBy {
 					triggering[src] = i
 				}
 			}
@@ -830,15 +830,15 @@ func (c changes) add(addr string) {
 }
 
 // fire makes the item's change run its trigger action when changed holds a
-// resource that it lists in triggers, now or at the last apply. When that is
+// resource that it lists in triggered_by, now or at the last apply. When that is
 // all it does, the item is added to changed.
 func (it *item) fire(changed changes) {
 	if !it.typ.Triggerable() {
 		return
 	}
-	sources := it.res.Triggers
+	sources := it.res.TriggeredBy
 	if it.rec != nil {
-		sources = slices.Concat(sources, it.rec.Triggers)
+		sources = slices.Concat(sources, it.rec.TriggeredBy)
 	}
 	var by []string
 	listed := map[string]bool{}

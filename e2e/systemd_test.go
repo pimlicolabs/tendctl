@@ -8,7 +8,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
-// A small service, which restarts when a file in its triggers changes.
+// A small service, which restarts when a file in its triggered_by changes.
 func serviceConfig(h *host, page string) *graph.Graph {
 	return h.graph(`
 directory "www" {
@@ -32,7 +32,7 @@ systemd_service "web" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggers  = [file.page]
+  triggered_by = [file.page]
 }`)
 }
 
@@ -625,9 +625,9 @@ file "conf" {
 }
 
 systemd_service "mine" {
-  name     = "tend-user"
-  user     = "tend-linger"
-  triggers = [file.conf]
+  name         = "tend-user"
+  user         = "tend-linger"
+  triggered_by = [file.conf]
 }`)
 		}
 		h.apply(triggered("1"))
@@ -661,7 +661,7 @@ systemd_service "s" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggers  = [file.conf]
+  triggered_by = [file.conf]
   ` + extra + `
   lifecycle {
     ignore_changes = [` + attrs + `]
@@ -1040,8 +1040,8 @@ file "limit" {
 }
 
 systemd_service "s" {
-  name     = "tend-other"
-  triggers = [file.unit, file.limit]
+  name         = "tend-other"
+  triggered_by = [file.unit, file.limit]
 }`)
 		}
 		state := func() string {
@@ -1102,7 +1102,7 @@ systemd_service "s" {
     [Service]
     ExecStart=/usr/bin/sleep ` + sleep + `
   EOT
-  triggers   = [file.conf]
+  triggered_by = [file.conf]
   lifecycle {
     ignore_changes = ["running"]
   }
@@ -1173,9 +1173,9 @@ file "conf" {
 }
 
 systemd_service "mine" {
-  name     = "tend-user"
-  user     = "tend-linger"
-  triggers = [file.conf]
+  name         = "tend-user"
+  user         = "tend-linger"
+  triggered_by = [file.conf]
   ` + extra + `
   lifecycle {
     ignore_changes = ["running"]
@@ -1232,7 +1232,7 @@ systemd_service "s" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggers  = [exec.migrate]
+  triggered_by = [exec.migrate]
   ` + extra + `
 }`)
 		}

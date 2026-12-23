@@ -76,6 +76,11 @@ func TestEverythingIsDescribed(t *testing.T) {
 			t.Errorf("reference/meta-arguments.mdx does not describe %s", name)
 		}
 	}
+	for _, typ := range resources.Registry().Schemas() {
+		if typ.Triggerable && !strings.Contains(string(page), "\n- [`"+typ.Name+"`]") && !strings.Contains(string(page), "\n  [`"+typ.Name+"`]") {
+			t.Errorf("reference/meta-arguments.mdx does not say what triggering %s does", typ.Name)
+		}
+	}
 }
 
 // TestExamples loads each resource type's example.
