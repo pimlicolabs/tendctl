@@ -430,9 +430,9 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 		`fileset(var.path, "**")`:                      "dir", `dirset(var.path, "**")`: "dir", `symlinkset(var.path, "**")`: "dir",
 	}
 	for expr, kind := range all {
-		inside, outside := []string{"a.txt", "./a.txt", "sub/../a.txt", "in", "indir/b.txt", filepath.Join(dir, "config/real/a.txt"), filepath.Join(dir, "config/link/a.txt")}, []string{"../secret", "out", "outdir/c.txt", "outdir/nope", "/etc/hostname", "/nope", "../nope", "sub/../../secret", filepath.Join(dir, "config/secret")}
+		inside, outside := []string{"a.txt", "./a.txt", "sub/../a.txt", "in", "indir/b.txt", filepath.Join(dir, "config/real/a.txt"), filepath.Join(dir, "config/link/a.txt"), dir + "/config/real/indir/../a.txt"}, []string{"../secret", "out", "outdir/c.txt", "outdir/nope", "/etc/hostname", "/nope", "../nope", "sub/../../secret", filepath.Join(dir, "config/secret"), dir + "/config/real/outdir/../secret", dir + "/config/real/outdir/../nope"}
 		if kind == "dir" {
-			inside, outside = []string{".", "sub", "indir", "sub/.."}, []string{"..", "../secrets", "outdir", "/etc", "outdir/nope"}
+			inside, outside = []string{".", "sub", "indir", "sub/.."}, []string{"..", "../secrets", "outdir", "/etc", "outdir/nope", dir + "/config/real/outdir/../secrets"}
 		}
 		for _, path := range inside {
 			if _, errs := run(expr, path); errs != "" {
@@ -454,6 +454,28 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 	}
 	if got, errs := run(`fileset(".", var.path)`, "outdir/*"); !strings.Contains(errs, "is a symbolic link") {
 		t.Errorf("a pattern through a link: %s%s", got, errs)
+	}
+}
+
+// TestLinkedWorkingDirectory: a .. in the path of a config goes up from where
+// the working directory is, not from the link that leads there.
+func TestLinkedWorkingDirectory(t *testing.T) {
+	dir := write(t, map[string]string{
+		"real/config/main.hcl":   `module "m" { source = "./m" }`,
+		"real/config/m/main.hcl": "file \"x\" {\n path = \"/x\"\n content = file(\"x.txt\")\n}",
+		"real/config/m/x.txt":    "x",
+		"real/work/x":            "",
+	})
+	if err := os.Symlink("real/work", filepath.Join(dir, "work")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Join(dir, "work"))
+	g, errs := load(t, Options{Dirs: []string{"../config"}, Facts: testFacts})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	if got := spec(t, g, "module.m.file.x")["content"]; got != "x" {
+		t.Fatalf("read %q", got)
 	}
 }
 
