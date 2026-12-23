@@ -968,3 +968,33 @@ func TestPnpmPackageOwnPrograms(t *testing.T) {
 		}
 	})
 }
+
+// TestPnpmPackageIgnoreChanges: a command deleted by hand, which the
+// lifecycle ignores, stays away when the version changes.
+func TestPnpmPackageIgnoreChanges(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pnpmSetup(h)
+		h.user("tester")
+		pnpmRegistry(h)
+		cfg := func(version string) *graph.Graph {
+			return pnpmDir(h, version, "lifecycle {\n    ignore_changes = [\"problems\"]\n  }")
+		}
+		h.apply(cfg("1.0.0"))
+		bin := pnpmBinDir(h, "tester")
+		a, b := bin+"/tend-pnpm-dir-a", bin+"/tend-pnpm-dir-b"
+		h.sh("rm " + b)
+		if p := h.plan(cfg("1.0.0")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("not ignored: %s %+v", summary(p), p.Drift)
+		}
+		if got := summary(h.apply(cfg("2.0.0"))); got != "pnpm_package.dir:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.as("tester", a); got != "2.0.0\n" || h.exists(b) {
+			t.Fatalf("%q, %s", got, h.sh("ls -lA "+bin))
+		}
+		h.apply(h.graph(""))
+		if h.exists(a) || h.exists(b) {
+			t.Fatal(h.sh("ls -lA " + bin))
+		}
+	})
+}

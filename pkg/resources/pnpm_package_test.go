@@ -439,6 +439,13 @@ func TestPnpmUnlinkLeft(t *testing.T) {
 	if got, want := left(), []string{"dir", "mine", "more", "other", "otherlink", "runs"}; !slices.Equal(got, want) {
 		t.Errorf("left %q, want %q", got, want)
 	}
+	// What was missing, and is a command of the package now.
+	if err := p.unlinkAgain(c, g, []string{"mine", "more", "gone"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := left(), []string{"dir", "more", "other", "otherlink", "runs"}; !slices.Equal(got, want) {
+		t.Errorf("left %q, want %q", got, want)
+	}
 	g.BinDir = home + "/none"
 	if err := p.unlinkLeft(c, g); err != nil {
 		t.Errorf("no global bin directory: %v", err)

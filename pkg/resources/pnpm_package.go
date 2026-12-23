@@ -117,7 +117,8 @@ func (pnpmPackageImpl) Update(c *resource.Ctx, s *PnpmPackageSpec, current pnpmO
 // pnpmConverge adds the pinned version when it differs from current, else
 // the installed one again, which relinks missing commands and never
 // upgrades. current is Read's observation, with what the lifecycle ignores
-// shown as desired: a version it ignores stays as it is.
+// shown as desired: a version it ignores stays as it is, and so do commands
+// that are missing, which pnpm add links all the same.
 func pnpmConverge(c *resource.Ctx, s *PnpmPackageSpec, current pnpmObserved) error {
 	p, err := needPnpm(c, s.User)
 	if err != nil {
@@ -144,6 +145,9 @@ func pnpmConverge(c *resource.Ctx, s *PnpmPackageSpec, current pnpmObserved) err
 	now, err := p.install(c, s, version)
 	if now.Path != "" && now.Path != g.Path {
 		err = errors.Join(err, p.unlinkLeft(c, g))
+	}
+	if ignored(c, "problems") {
+		err = errors.Join(err, p.unlinkAgain(c, now, g.Missing))
 	}
 	return err
 }
@@ -334,6 +338,22 @@ while [ $# -gt 0 ]; do
 	fi
 	shift 2
 done`
+
+// unlinkAgain deletes the commands cmds, which were missing before pnpm add
+// installed g, and which it linked.
+func (p pnpm) unlinkAgain(c *resource.Ctx, g pnpmGlobal, cmds []string) error {
+	args := []string{"-f", "--"}
+	for _, cmd := range cmds {
+		if _, ok := g.Bins[cmd]; ok {
+			args = append(args, filepath.Join(g.BinDir, cmd))
+		}
+	}
+	if len(args) == 2 {
+		return nil
+	}
+	_, err := c.Run(p.sc.command("rm", args))
+	return err
+}
 
 // pnpmGlobal is a package installed globally, as pnpm list shows it.
 type pnpmGlobal struct {
