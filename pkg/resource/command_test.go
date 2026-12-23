@@ -565,6 +565,23 @@ func TestCommandInterrupted(t *testing.T) {
 	}
 }
 
+// TestCommandInterruptedUnits: an interrupted command that does several things
+// in one has the time for each of them.
+func TestCommandInterruptedUnits(t *testing.T) {
+	defer func(d time.Duration) { interruptWait = d }(interruptWait)
+	interruptWait = 300 * time.Millisecond
+	for units, ok := range map[int]bool{0: false, 20: true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(300*time.Millisecond, cancel)
+		cmd := sh(`trap '' INT; sleep 1.5`)
+		cmd.Units = units
+		if _, err := (&Ctx{Context: WithInterrupt(ctx)}).Run(cmd); (err == nil) != ok {
+			t.Errorf("%d units: err = %v", units, err)
+		}
+		cancel()
+	}
+}
+
 // TestCommandInterruptedWhole: of an interrupted command nothing goes on, with
 // its output closed as well, wherever the work is done.
 func TestCommandInterruptedWhole(t *testing.T) {

@@ -212,6 +212,25 @@ type Import struct {
 	ID string
 }
 
+// Batcher is implemented by types that make several resources in one go much
+// faster than one by one, such as packages one apt-get run installs.
+//
+// The engine calls CreateBatch before it creates the resource of specs[0].
+// specs are those of the resources that it creates from there on, in order,
+// with nothing else in between that changes the host; none of them was there
+// when the plan was made, and none depends on another. CreateBatch makes the first n of them, or fewer than
+// two (n is 0) when specs[0] cannot share the work. The Create of each still
+// runs in its turn: it finds the resource there, says so, and does the rest.
+//
+// With an error, some of the n may be there and some not, and the Create of
+// each makes what is missing by itself, so that the resource at fault is the
+// one that fails. The error ends the apply only when the run was stopped, so
+// CreateBatch logs one that a Create may not meet again. An apply that ends before the turn
+// of a resource that is there by then records it without data (D).
+type Batcher[S any] interface {
+	CreateBatch(c *Ctx, specs []*S) (n int, err error)
+}
+
 // Triggered is implemented by resource types that react when a resource
 // listed in their triggers changes, such as restarting a service.
 type Triggered[S any] interface {
@@ -408,16 +427,18 @@ type Type struct {
 	// plans compare, and ignore_changes names, its attributes.
 	ObservedType reflect.Type
 
-	decode    func(raw json.RawMessage) (any, error)
-	id        func(spec any) string
-	read      func(c *Ctx, spec any) (map[string]any, bool, error)
-	desired   func(c *Ctx, spec any) (map[string]any, error)
-	create    func(c *Ctx, spec any) (data json.RawMessage, existed bool, err error)
-	update    func(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error
-	delete    func(c *Ctx, rec *state.Record) error
-	trigger   func(c *Ctx, spec any) error
-	triggered bool
-	preview   func(c *Ctx, spec any) (Preview, error)
+	decode  func(raw json.RawMessage) (any, error)
+	id      func(spec any) string
+	read    func(c *Ctx, spec any) (map[string]any, bool, error)
+	desired func(c *Ctx, spec any) (map[string]any, error)
+	create  func(c *Ctx, spec any) (data json.RawMessage, existed bool, err error)
+	update  func(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error
+	delete  func(c *Ctx, rec *state.Record) error
+	// createBatch is set for Batcher types.
+	createBatch func(c *Ctx, specs []any) (int, error)
+	trigger     func(c *Ctx, spec any) error
+	triggered   bool
+	preview     func(c *Ctx, spec any) (Preview, error)
 	// setting is set for Setting types, match and claim for Matcher types.
 	setting func(c *Ctx, spec any) bool
 	match   func(c *Ctx, spec any, imp *Import) (map[string]any, error)
@@ -536,6 +557,15 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		}
 		return impl.Delete(c, spec.(*S), d)
 	}
+	if b, ok := impl.(Batcher[S]); ok {
+		t.createBatch = func(c *Ctx, specs []any) (int, error) {
+			typed := make([]*S, len(specs))
+			for i, spec := range specs {
+				typed[i] = spec.(*S)
+			}
+			return b.CreateBatch(c, typed)
+		}
+	}
 	if st, ok := impl.(Setting[S]); ok {
 		t.setting = func(c *Ctx, spec any) bool { return st.Setting(c, spec.(*S)) }
 	}
@@ -649,6 +679,14 @@ func (t *Type) Desired(c *Ctx, spec any) (map[string]any, error) { return t.desi
 func (t *Type) Create(c *Ctx, spec any) (data json.RawMessage, existed bool, err error) {
 	return t.create(c, spec)
 }
+
+// Batches reports whether the type makes several resources in one go
+// (Batcher).
+func (t *Type) Batches() bool { return t.createBatch != nil }
+
+// CreateBatch makes the resources of the first n specs in one go, ahead of
+// the Create of each, for a Batcher type.
+func (t *Type) CreateBatch(c *Ctx, specs []any) (n int, err error) { return t.createBatch(c, specs) }
 
 // IsSetting reports whether spec sets a value the host always has (Setting).
 func (t *Type) IsSetting(c *Ctx, spec any) bool { return t.setting != nil && t.setting(c, spec) }

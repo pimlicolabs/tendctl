@@ -22,8 +22,9 @@ description: State, ownership and drift, and what happens when tend runs.
 Ctrl-C stops the run on the host too. The command that runs there is
 interrupted, as if you had pressed Ctrl-C next to it, and what it leaves running
 is killed. No other resource is started, and the host is unlocked. `apt` finishes
-the package it is at, and `dnf` its transaction, since stopping them halfway would
-break the host's package database. tend then says how far it came and exits 130.
+the packages it installs together, and `dnf` its transaction, since stopping them
+halfway would break the host's package database. tend then says how far it came and
+exits 130.
 What was done is recorded, and the next apply goes on from there.
 
 A resource that was interrupted can be half done, and the next plan shows what is
