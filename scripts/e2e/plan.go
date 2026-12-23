@@ -32,11 +32,11 @@ type job struct {
 	lost int
 	// result is how the job ended; empty until then.
 	result outcome
-	// reason, seconds and log are of the try that says most: the first
-	// failure, or else the last try.
-	reason  string
-	seconds float64
-	log     string
+	// These are of the try that says most: the first failure, or else the
+	// last try.
+	reason    string
+	seconds   float64
+	log, host string
 }
 
 func (j *job) String() string { return j.test + " " + j.image }

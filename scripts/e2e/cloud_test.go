@@ -259,6 +259,7 @@ func TestJudge(t *testing.T) {
 		{"skips itself", "=== RUN   TestX/droplet\n    x_test.go:9: semanage is there\n--- PASS: TestX (1.00s)\n    --- SKIP: TestX/droplet (1.00s)\nPASS\n", nil, skipped, "semanage is there"},
 		{"skips a part", "--- PASS: TestX (1.00s)\n    --- PASS: TestX/droplet (1.00s)\n        --- SKIP: TestX/droplet/a (0.00s)\nPASS\n", nil, passed, ""},
 		{"fails", "    x_test.go:3: a log\n    x_test.go:9: wrong\n    e2e_test.go:220: remove fixture: rm: exit 1\n--- FAIL: TestX (1.00s)\n", exit, failed, "wrong; remove fixture: rm: exit 1"},
+		{"fails with more lines", "    x_test.go:9: apply: snap: exit status 1\n        error: cannot refresh: Post\n               no such host\n--- FAIL: TestX (1.00s)\n    --- FAIL: TestX/droplet (1.00s)\n", exit, failed, "apply: snap: exit status 1 error: cannot refresh: Post no such host"},
 		{"leaves something", "    e2e_test.go:213: remove what the test applied: no\n--- FAIL: TestX (1.00s)\n", exit, failed, "remove what the test applied: no"},
 		{"hangs", "    x_test.go:3: a log\npanic: test timed out after 15m0s\n\trunning tests:\n", exit, failed, "test timed out after 15m0s"},
 		{"says nothing", "", exit, failed, "exit status 1"},

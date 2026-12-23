@@ -304,7 +304,7 @@ func (r *run) try(ctx context.Context, h host, j *job) bool {
 
 	retry := j.reason != ""
 	if !retry {
-		j.seconds, j.log = took.Seconds(), log
+		j.seconds, j.log, j.host = took.Seconds(), log, h.name()
 	}
 	switch how {
 	case passed, skipped:
@@ -369,9 +369,8 @@ func (r *run) recovered(j *job) {
 	}
 }
 
-// short is the first line of a reason, and not all of a long one.
+// short is a reason without the end of a long one.
 func short(why string) string {
-	why, _, _ = strings.Cut(why, "\n")
 	if len(why) > 300 {
 		why = why[:300] + "..."
 	}
@@ -402,7 +401,7 @@ func (r *run) report(tests []test, full bool, took time.Duration) bool {
 	var failedTests []string
 	ran, why := map[string]bool{}, map[string]string{}
 	line := func(label string, j *job) {
-		fmt.Fprintf(r.out, "%-8s %s: %s\n         %s\n", label, j, short(j.reason), j.log)
+		fmt.Fprintf(r.out, "%-8s %s: %s\n         %s\n         on %s\n", label, j, short(j.reason), j.log, j.host)
 	}
 	fmt.Fprintln(r.out)
 	for _, how := range []outcome{flaky, failed} {

@@ -237,8 +237,9 @@ func (m *machine) destroy() {
 var (
 	skipLine = regexp.MustCompile(`(?m)^ *--- SKIP: (Test\w+)(/droplet)? \(`)
 	passLine = regexp.MustCompile(`(?m)^--- PASS: (Test\w+) \(`)
-	// said is a line that a test logged, or failed with.
-	said     = regexp.MustCompile(`(?m)^ +\w+_test\.go:\d+: (.*)`)
+	// said is what a test logged, or failed with: a line, and those after it
+	// that the testing package indents more.
+	said     = regexp.MustCompile(`(?m)^ +\w+_test\.go:\d+: (.*(?:\n {8,}[^ -].*)*)`)
 	panicked = regexp.MustCompile(`(?m)^panic: (.*)`)
 )
 
@@ -247,10 +248,11 @@ func judge(name, printed string, err error) (outcome, string) {
 	// What cannot be cleaned up often follows from the failure before it.
 	last, left := "", ""
 	for _, m := range said.FindAllStringSubmatch(printed, -1) {
-		if !strings.HasPrefix(m[1], "remove what the test applied: ") && !strings.HasPrefix(m[1], "remove fixture: ") {
-			last = m[1]
+		text := strings.Join(strings.Fields(m[1]), " ")
+		if !strings.HasPrefix(text, "remove what the test applied: ") && !strings.HasPrefix(text, "remove fixture: ") {
+			last = text
 		} else if left == "" {
-			left = m[1]
+			left = text
 		}
 	}
 	if err != nil {
