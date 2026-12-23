@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // test is a top-level test and the hosts it can run on.
@@ -89,6 +90,45 @@ func (b *build) env() []string {
 func (b *build) remove() {
 	os.RemoveAll(b.bin())
 	os.RemoveAll(b.src())
+}
+
+// claim marks the directory of a run as in use, until the file it returns is
+// closed or the process ends, however it ends. When another process has it in
+// use, claim waits if wait is set, and fails otherwise.
+func claim(dir string, wait bool) (*os.File, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	how := syscall.LOCK_EX
+	if !wait {
+		how |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("claim %s: %w", dir, err)
+	}
+	return f, nil
+}
+
+// reapBuilds removes what runs built that ended without removing it.
+func reapBuilds() error {
+	runs, err := cacheDir("runs")
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(runs)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		dir := filepath.Join(runs, e.Name())
+		if f, err := claim(dir, false); err == nil {
+			(&build{dir: dir}).remove()
+			f.Close()
+		}
+	}
+	return nil
 }
 
 // parseList reads what the tests answered with TEND_E2E_LIST=1. Each of names

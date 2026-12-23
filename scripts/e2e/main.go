@@ -134,6 +134,11 @@ func runTests(ctx context.Context, args []string) error {
 	}
 	// Without results there is nothing to keep.
 	defer os.Remove(dir)
+	claimed, err := claim(dir, true) // reap may be looking at it
+	if err != nil {
+		return err
+	}
+	defer claimed.Close()
 	b := &build{dir: dir}
 	defer b.remove()
 	if err := b.make(ctx, top); err != nil {

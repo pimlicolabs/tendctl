@@ -35,6 +35,7 @@ type fakeHost struct {
 	farm    *farm
 	id      string
 	image   string
+	made    time.Time
 	ran     []string
 	busy    bool
 	dead    bool
@@ -53,7 +54,7 @@ func (f *farm) create(ctx context.Context, name, image string) (host, error) {
 	if f.limit > 0 && f.up >= f.limit {
 		return nil, errFull
 	}
-	h := &fakeHost{farm: f, id: name, image: image}
+	h := &fakeHost{farm: f, id: name, image: image, made: time.Now()}
 	f.hosts = append(f.hosts, h)
 	f.up++
 	f.most = max(f.most, f.up)
@@ -190,6 +191,27 @@ func TestRunTakesDropletsByTheWork(t *testing.T) {
 		play(t, t.Context(), f, testsNamed(2), []string{"debian-13", "fedora-45"}, 1)
 		if len(f.hosts) != 2 || f.most != 1 {
 			t.Errorf("%d droplets, %d at once, want 2 and 1", len(f.hosts), f.most)
+		}
+	})
+}
+
+// reap takes a droplet that is staleAfter old for one whose run is dead, so a
+// run that goes on for longer must not have one.
+func TestRunGivesDropletsUpBeforeReapDoes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &farm{run: func(_ context.Context, h *fakeHost, _ string) outcome {
+			time.Sleep(testLimit)
+			if age := time.Since(h.made); age >= staleAfter {
+				t.Errorf("a test ended on a droplet that was %s old", age)
+			}
+			return passed
+		}}
+		r, err, green, out := play(t, t.Context(), f, testsNamed(40), []string{"debian-13"}, 2)
+		if err != nil || !green {
+			t.Fatalf("err %v, green %t\n%s", err, green, out)
+		}
+		if took := time.Since(r.start); took < 2*staleAfter || f.most != 2 {
+			t.Errorf("it took %s on %d droplets at once: too short to show anything", took, f.most)
 		}
 	})
 }

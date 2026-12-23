@@ -39,6 +39,9 @@ const (
 	errorLimit = 10
 	// again is how long to wait before asking for a droplet after a refusal.
 	again = 30 * time.Second
+	// useFor is how old a droplet may be when it takes another job. The job may
+	// take testLimit, and reap must not find the droplet at staleAfter.
+	useFor = staleAfter - 2*testLimit
 )
 
 // machines makes the hosts of a run.
@@ -222,7 +225,7 @@ func (r *run) serve(ctx context.Context, name, image string) {
 	}
 	for j := r.next(image, true, err == nil); j != nil; {
 		fit := r.try(ctx, h, j)
-		j = r.next(image, false, fit)
+		j = r.next(image, false, fit && time.Since(start) < useFor)
 	}
 	// The end of the run deletes what is left, all at once.
 	if h != nil && ctx.Err() == nil {

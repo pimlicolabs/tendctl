@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,7 +24,8 @@ func runTag(id string) string { return ownTag + "-run-" + id }
 
 const (
 	region = "fra1"
-	// staleAfter is how old a run's droplet is when its run must be gone.
+	// staleAfter is how old a run's droplet is when its run must be gone: a run
+	// that is still going gives one up at useFor.
 	staleAfter = 2 * time.Hour
 )
 
@@ -187,6 +186,10 @@ func sweep(id string) error {
 // reap deletes the droplets of runs that ended without doing so, and what
 // those runs built.
 func reap(now time.Time) error {
+	return errors.Join(reapDroplets(now), reapBuilds())
+}
+
+func reapDroplets(now time.Time) error {
 	all, err := droplets("")
 	if err != nil {
 		return err
@@ -194,19 +197,6 @@ func reap(now time.Time) error {
 	stale := slices.DeleteFunc(all, func(d droplet) bool { return !d.ofRun() || now.Sub(d.Created) < staleAfter })
 	for _, d := range stale {
 		fmt.Printf("deleting %s, made %s ago\n", d.Name, now.Sub(d.Created).Round(time.Minute))
-	}
-	runs, err := cacheDir("runs")
-	if err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(runs)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) >= staleAfter {
-			(&build{dir: filepath.Join(runs, e.Name())}).remove()
-		}
 	}
 	return destroy(stale...)
 }

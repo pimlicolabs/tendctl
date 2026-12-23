@@ -195,7 +195,9 @@ func TestOthersDropletsAreSafe(t *testing.T) {
 	}
 }
 
-func TestReapRemovesOldBuilds(t *testing.T) {
+// reap removes the build of a run whose process is gone, and leaves its
+// results. A run that is going keeps its build, however old it is.
+func TestReapRemovesTheBuildsOfDeadRuns(t *testing.T) {
 	account(t)
 	exists := func(elem ...string) bool {
 		dir, err := cacheDir("runs")
@@ -206,18 +208,24 @@ func TestReapRemovesOldBuilds(t *testing.T) {
 		return err == nil
 	}
 	for _, run := range []string{"killed", "live"} {
-		dir, err := cacheDir("runs", run, "bin")
+		bin, err := cacheDir("runs", run, "bin")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "..", "results.jsonl"), nil, 0o644); err != nil {
+		dir := filepath.Dir(bin)
+		if err := os.WriteFile(filepath.Join(dir, "results.jsonl"), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if run == "killed" {
-			old := time.Now().Add(-3 * time.Hour)
-			if err := os.Chtimes(filepath.Dir(dir), old, old); err != nil {
+		old := time.Now().Add(-5 * time.Hour)
+		if err := os.Chtimes(dir, old, old); err != nil {
+			t.Fatal(err)
+		}
+		if run == "live" {
+			f, err := claim(dir, true)
+			if err != nil {
 				t.Fatal(err)
 			}
+			defer f.Close()
 		}
 	}
 	if err := reap(time.Now()); err != nil {
@@ -226,6 +234,22 @@ func TestReapRemovesOldBuilds(t *testing.T) {
 	if exists("killed", "bin") || !exists("killed", "results.jsonl") || !exists("live", "bin") {
 		t.Errorf("killed run: build %t, results %t; live run: build %t",
 			exists("killed", "bin"), exists("killed", "results.jsonl"), exists("live", "bin"))
+	}
+}
+
+// Droplets cost money: a cache that cannot be read does not keep them.
+func TestReapDeletesDropletsWithoutACache(t *testing.T) {
+	names := account(t, droplet{ID: 10, Name: "killed-run", Tags: []string{ownTag, runTag("a")}, Created: time.Now().Add(-3 * time.Hour)})
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CACHE_HOME", file)
+	if err := reap(time.Now()); err == nil {
+		t.Error("no error for a cache that is a file")
+	}
+	if got := names(); !slices.Equal(got, others) {
+		t.Errorf("after reap: %q, want %q", got, others)
 	}
 }
 
