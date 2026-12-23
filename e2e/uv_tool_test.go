@@ -31,12 +31,14 @@ symlink "uv" {
 }
 `
 
-// uvToolPrepare readies h for a test that installs tools: a system Python
-// (the ubuntu, debian and fedora images have none), and on a shared host
+// uvToolPrepare readies h for a test that installs tools: CA certificates
+// (uvCertificates), a system Python (the ubuntu, debian and fedora images
+// have none), and on a shared host
 // the removal, once the test is done, of what uv keeps for every user and
 // leaves at a tool's removal (its caches, Pythons and tools directory).
 func uvToolPrepare(h *host) {
 	h.t.Helper()
+	uvCertificates(h)
 	if h.root("command -v python3").Run() != nil {
 		h.install("python3")
 	}
