@@ -50,9 +50,32 @@ func checkSemver(v string) error {
 
 // pkgJSON is the part of a package.json tend reads.
 type pkgJSON struct {
-	Name    string          `json:"name"`
-	Version string          `json:"version"`
-	Bin     json.RawMessage `json:"bin"`
+	Name        string          `json:"name"`
+	Version     string          `json:"version"`
+	Bin         json.RawMessage `json:"bin"`
+	Directories json.RawMessage `json:"directories"`
+	// BinFiles are the files in binDir and below, as paths inside the
+	// package, but for hidden ones and links: whoever reads the package
+	// lists them.
+	BinFiles []string `json:"-"`
+}
+
+// binDir is the directory inside the package whose files are its commands,
+// as directories.bin says; ok is false when it says none, or bin is set,
+// which goes first. It cannot leave the package.
+func (p pkgJSON) binDir() (dir string, ok bool) {
+	switch string(p.Bin) {
+	case "", "null", `""`:
+	default:
+		return "", false
+	}
+	var d struct {
+		Bin string `json:"bin"`
+	}
+	if json.Unmarshal(p.Directories, &d) != nil || d.Bin == "" {
+		return "", false
+	}
+	return path.Join(".", path.Join("/", d.Bin)[1:]), true
 }
 
 // readPackageJSON reads <dir>/package.json. A missing file gives an error
@@ -81,16 +104,29 @@ func decodePackageJSON(path string, content []byte) (pkgJSON, error) {
 }
 
 // packageBins gives a package's commands: command name → target path
-// inside the package, as npm-normalize-package-bin derives them, from
-// which npm and pnpm link them. A string bin is one command named after
+// inside the package, as npm and pnpm link them: those of bin, or else a
+// command for each of BinFiles, named after it; of two files with one name,
+// the later wins.
+func packageBins(p pkgJSON) map[string]string {
+	if len(p.BinFiles) == 0 {
+		return fieldBins(p)
+	}
+	bins := map[string]string{}
+	for _, f := range p.BinFiles {
+		bins[path.Base(f)] = f
+	}
+	return bins
+}
+
+// fieldBins gives the commands of p's bin, as npm-normalize-package-bin
+// derives them. A string bin is one command named after
 // the package without its scope; an array names each command after its
 // file; in an object, each key's "\" and ":" become "/" and the name is
 // its last element, while "." and ".." and empty names are dropped. A
 // target is made relative to the package and cannot leave it; empty and
 // non-string targets are dropped; of two keys giving one name, the later
-// in sorted order wins. No commands, or another bin: nil. directories.bin
-// is not expanded.
-func packageBins(p pkgJSON) map[string]string {
+// in sorted order wins. No commands, or another bin: nil.
+func fieldBins(p pkgJSON) map[string]string {
 	var bins map[string]any
 	var one string
 	var list []any
@@ -146,12 +182,7 @@ func removeDeadLinks(within, bin, dir string) error {
 		return err
 	}
 	defer b.Close()
-	f, err := b.Open(".")
-	if err != nil {
-		return err
-	}
-	names, err := f.Readdirnames(-1)
-	f.Close()
+	names, err := readNames(b)
 	if err != nil {
 		return err
 	}
@@ -168,6 +199,65 @@ func removeDeadLinks(within, bin, dir string) error {
 		}
 	}
 	return nil
+}
+
+// keptPrefix starts the name under which a program that is not the
+// package's waits in a directory of commands while a package manager
+// deletes what is at the names of the package's.
+const keptPrefix = ".tend-kept-"
+
+// setAside gives the program name in b, whose path is bin, the name under
+// which it waits (keptPrefix). One a killed run left there, which putBackKept
+// could not put back, is never overwritten.
+func setAside(b *os.Root, bin, name string) error {
+	aside := keptPrefix + name
+	if _, err := b.Lstat(aside); err == nil {
+		return fmt.Errorf("%s was at %s before an interrupted run, and another program is there now: move one of them elsewhere first", filepath.Join(bin, aside), filepath.Join(bin, name))
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return b.Rename(name, aside)
+}
+
+// putBackKept gives the programs that wait aside in b (keptPrefix) their
+// names back, also those a killed run left there. One whose name something
+// else has taken since stays aside, but an empty file, such as
+// cargoPlaceholders makes, gives way.
+func putBackKept(b *os.Root) error {
+	names, err := readNames(b)
+	if err != nil {
+		return err
+	}
+	for _, aside := range names {
+		name, ok := strings.CutPrefix(aside, keptPrefix)
+		if !ok || name == "" {
+			continue
+		}
+		switch fi, err := b.Lstat(name); {
+		case err == nil && fi.Mode().IsRegular() && fi.Size() == 0:
+			if err := b.Remove(name); err != nil {
+				return err
+			}
+		case err == nil:
+			continue
+		case !errors.Is(err, fs.ErrNotExist):
+			return err
+		}
+		if err := b.Rename(aside, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readNames is the names in the opened directory b.
+func readNames(b *os.Root) ([]string, error) {
+	f, err := b.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Readdirnames(-1)
 }
 
 // linkInto reads the symlink name in the opened directory b, whose path is
@@ -187,7 +277,7 @@ func linkInto(b *os.Root, bin, name, dir string) (target string, ok bool) {
 
 // openWithin opens the directory path through an os.Root at within, which
 // holds it, so that no link on the way leads out of within. A missing
-// within or path gives nil, without error.
+// within or path, or a path that is a file, gives nil, without error.
 func openWithin(within, path string) (*os.Root, error) {
 	rel, err := filepath.Rel(within, path)
 	if err != nil || !filepath.IsLocal(rel) && rel != "." {
@@ -196,6 +286,10 @@ func openWithin(within, path string) (*os.Root, error) {
 	r, err := os.OpenRoot(within)
 	if err == nil {
 		defer r.Close()
+		// os.Root's error for a file is no ENOTDIR.
+		if fi, serr := r.Stat(rel); serr == nil && !fi.IsDir() {
+			return nil, nil
+		}
 		var p *os.Root
 		if p, err = r.OpenRoot(rel); err == nil {
 			return p, nil

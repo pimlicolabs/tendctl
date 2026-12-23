@@ -54,6 +54,11 @@ apt_package "gh" {
 [`dnf_repository`](/docs/reference/resources/dnf_repository/) and
 [`flatpak_remote`](/docs/reference/resources/flatpak_remote/) work the same way.
 
+When apt cannot reach the repository, the apply fails and leaves no trace of it,
+rather than installing the distribution's version of the package. A minimal host
+may lack the certificates apt needs for `https`: install the `ca-certificates`
+package before the repository.
+
 ## Pinning versions
 
 Without `version`, any installed version is fine and upgrades are not drift. Set

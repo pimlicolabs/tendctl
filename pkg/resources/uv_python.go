@@ -54,11 +54,18 @@ type uvPythonObserved struct {
 	Version string `json:"version"`
 }
 
+// uvPythonData is what an update keeps to: Found are the release
+// directories that were there before tend, which are not tend's to
+// uninstall when a pin moves.
+type uvPythonData struct {
+	Found []string `json:"found,omitempty"`
+}
+
 type uvPythonImpl struct{}
 
 // UvPython manages a CPython release that uv installs.
-var UvPython = resource.Define[UvPythonSpec, uvPythonObserved, struct{}]("uv_python",
-	"A CPython release installed with uv python install, with its command python3.X: for one user, in ~/.local/share/uv/python with the command in ~/.local/bin, or for every user, in /opt/uv/python with the command in /usr/local/bin. Needs uv 0.8 or later. tend manages that a release of the version is installed and which release the command runs: \"3.12\" accepts any 3.12 release, so uv python upgrade is not drift; \"3.12.4\" keeps the command on exactly that release, and a new pin uninstalls the release the command ran before. Removing it uninstalls every release of the minor version, but not one a uv tool still runs on (in /opt/uv/tools, or the user's ~/.local/share/uv/tools), and deletes the command.",
+var UvPython = resource.Define[UvPythonSpec, uvPythonObserved, uvPythonData]("uv_python",
+	"A CPython release installed with uv python install, with its command python3.X: for one user, in ~/.local/share/uv/python with the command in ~/.local/bin, or for every user, in /opt/uv/python with the command in /usr/local/bin. Needs uv 0.8 or later. tend manages that a release of the version is installed and which release the command runs: \"3.12\" accepts any 3.12 release, so uv python upgrade is not drift; \"3.12.4\" keeps the command on exactly that release, and a new pin uninstalls the release the command ran before, unless it was there before tend. Removing it uninstalls every release of the minor version, but not one a uv tool still runs on (in /opt/uv/tools, or the user's ~/.local/share/uv/tools), and deletes the command. A release kept for a uv tool goes in the same apply when that moves the tool to another Python or removes it, and stays when a later one does.",
 	false, uvPythonImpl{})
 
 func (uvPythonImpl) ID(s *UvPythonSpec) string {
@@ -438,13 +445,25 @@ func uvPythonSpare(releases []cpythonRelease, drop []string, tools []uvPythonToo
 	return rest, kept
 }
 
-func (impl uvPythonImpl) Create(c *resource.Ctx, s *UvPythonSpec, existing *uvPythonObserved) (struct{}, error) {
-	if existing != nil && existing.Version == s.Version {
-		return struct{}{}, nil
-	}
-	sc, err := uvPythonPrepare(c, s)
+func (impl uvPythonImpl) Create(c *resource.Ctx, s *UvPythonSpec, existing *uvPythonObserved) (uvPythonData, error) {
+	var d uvPythonData
+	sc, err := needScope(c, s.User)
 	if err != nil {
-		return struct{}{}, err
+		return d, err
+	}
+	dir, _, _ := uvPythonPaths(s, sc)
+	found, err := cpythonReleases(dir, s.minor())
+	if err != nil {
+		return d, err
+	}
+	for _, r := range found {
+		d.Found = append(d.Found, r.Name)
+	}
+	if existing != nil && existing.Version == s.Version {
+		return d, nil
+	}
+	if err := uvPythonReady(c, s, sc); err != nil {
+		return d, err
 	}
 	// An adopted version's other releases stay, also the one the command
 	// ran: tend did not install them, and a project may run on one.
@@ -455,27 +474,27 @@ func (impl uvPythonImpl) Create(c *resource.Ctx, s *UvPythonSpec, existing *uvPy
 			err = fmt.Errorf("%w\nremoving what it installed: %v", err, rerr)
 		}
 	}
-	return struct{}{}, err
+	return d, err
 }
 
-// uvPythonPrepare gives s's scope once uv can install there.
-func uvPythonPrepare(c *resource.Ctx, s *UvPythonSpec) (scope, error) {
-	sc, err := needScope(c, s.User)
-	if err != nil {
-		return scope{}, err
-	}
+// uvPythonReady checks that uv can install s in sc.
+func uvPythonReady(c *resource.Ctx, s *UvPythonSpec, sc scope) error {
 	if err := checkUv(c, uvPythonMinUv, "uv_python"); err != nil {
-		return scope{}, err
+		return err
 	}
 	dir, bin, path := uvPythonPaths(s, sc)
-	return sc, uvPythonCheckCommand(dir, bin, path)
+	return uvPythonCheckCommand(dir, bin, path)
 }
 
 // Update installs s's version. A pinned one replaces the release the
-// command ran, which is uninstalled, so pin changes do not pile up releases.
-func (uvPythonImpl) Update(c *resource.Ctx, s *UvPythonSpec, _ uvPythonObserved, _ struct{}) error {
-	sc, err := uvPythonPrepare(c, s)
+// command ran, which is uninstalled, so pin changes do not pile up releases,
+// unless it was there before tend.
+func (uvPythonImpl) Update(c *resource.Ctx, s *UvPythonSpec, _ uvPythonObserved, d uvPythonData) error {
+	sc, err := needScope(c, s.User)
 	if err != nil {
+		return err
+	}
+	if err := uvPythonReady(c, s, sc); err != nil {
 		return err
 	}
 	dir, bin, _ := uvPythonPaths(s, sc)
@@ -487,20 +506,20 @@ func (uvPythonImpl) Update(c *resource.Ctx, s *UvPythonSpec, _ uvPythonObserved,
 	// The command can lead to another minor version's release, which is not
 	// s's.
 	v, _ := parseCPythonDir(before.runs)
-	if m, _ := majorMinor(v); s.exact() && m == s.minor() && v != s.Version {
+	if m, _ := majorMinor(v); s.exact() && m == s.minor() && v != s.Version && !slices.Contains(d.Found, before.runs) {
 		replaced = before.runs
 	}
 	return uvPythonInstall(c, s, sc, replaced)
 }
 
-func (impl uvPythonImpl) Delete(c *resource.Ctx, s *UvPythonSpec, _ struct{}) error {
+func (impl uvPythonImpl) Delete(c *resource.Ctx, s *UvPythonSpec, _ uvPythonData) error {
 	sc, ok, err := toolScope(c, s.User)
 	if err != nil || !ok {
 		return err
 	}
 	err = uvPythonRemove(c, s, sc)
 	if resource.CommandMissing(err) {
-		return fmt.Errorf("uv is needed to remove uv_python %q: remove it before uv (depends_on), or forget it (on_remove = \"forget\")", impl.ID(s))
+		return fmt.Errorf("uv is needed to remove uv_python %q: remove it before uv (depends_on), or forget it with a removed block (on_remove = \"forget\")", impl.ID(s))
 	}
 	if err != nil {
 		return err
@@ -527,9 +546,10 @@ func uvPythonsKept(c *resource.Ctx) *[]uvPythonKept {
 	return resource.RunValue[[]uvPythonKept](c, "uv_python kept")
 }
 
-// uvPythonDropKept removes, after a uv tool of sc was uninstalled, what
-// removals earlier in this run kept for the uv tools of sc and none needs any
-// more: the tool left the config with its Python, and was removed after it.
+// uvPythonDropKept removes, after a uv tool of sc was uninstalled or
+// installed anew, what removals earlier in this run kept for the uv tools of
+// sc and none needs any more: the tool left the config with its Python, or
+// moved to another one as it left, and that was removed before it.
 func uvPythonDropKept(c *resource.Ctx, sc scope) error {
 	for _, k := range *uvPythonsKept(c) {
 		if k.sc.User != sc.User {

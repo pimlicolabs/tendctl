@@ -317,6 +317,9 @@ func (userImpl) Create(c *resource.Ctx, s *UserSpec, existing *userObserved) (us
 	if existing != nil {
 		return userData{}, converge(c, s, *existing)
 	}
+	if _, err := putGroupBack(c, s.Name, nil); err != nil {
+		return userData{}, err // what a removal of the user left undone
+	}
 	// A group of the user's name becomes its primary group, and stays:
 	// useradd --user-group fails when it exists.
 	var d userData

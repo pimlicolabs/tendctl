@@ -305,8 +305,9 @@ func checkFrom(v string) error {
 		case n > addr.BitLen():
 			return fmt.Errorf("%s: the mask is longer than %d bits", p, addr.BitLen())
 		}
-		if masked := netip.PrefixFrom(addr, n).Masked(); masked.Addr() != addr.WithZone("") {
-			return fmt.Errorf("%s has host bits set: write %s", p, masked)
+		// A netip.Prefix holds no zone.
+		if network := netip.PrefixFrom(addr, n).Masked().Addr().WithZone(addr.Zone()); network != addr {
+			return fmt.Errorf("%s has host bits set: write %s/%d", p, network, n)
 		}
 	}
 	return nil
@@ -592,6 +593,18 @@ func (authorizedKeyImpl) Read(c *resource.Ctx, s *AuthorizedKeySpec) (authorized
 		return authorizedKeyObserved{Options: []string{}, Lines: o.Lines}, true, nil
 	}
 	return o, o.Lines > 0, nil
+}
+
+// Conceal shows the options and the comment as digests when a resource hides
+// the file, but for those the config itself says in clear.
+func (i authorizedKeyImpl) Conceal(c *resource.Ctx, _, to *AuthorizedKeySpec, o authorizedKeyObserved) authorizedKeyObserved {
+	files, _ := i.ManagedPaths(c, to) // an error fails the plan before this
+	if !slices.ContainsFunc(files, func(f string) bool { return hidden(c, f) }) {
+		return o
+	}
+	o.Options = concealLines(o.Options, to.Options...)
+	o.Comment = concealLines([]string{o.Comment}, to.comment, "")[0]
+	return o
 }
 
 func (authorizedKeyImpl) Desired(c *resource.Ctx, s *AuthorizedKeySpec) (authorizedKeyObserved, error) {

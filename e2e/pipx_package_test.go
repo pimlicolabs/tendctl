@@ -82,14 +82,14 @@ const (
 )
 
 // pipxVenvOf is the environment of the application name in the pipx home
-// of the user whose home is home ("" for every user): pipx 1.0's
-// ~/.local/pipx when it exists, else ~/.local/share/pipx.
+// of the user whose home is home ("" for every user): ~/.local/pipx when it
+// exists or pipx 1.0 is to make it, else ~/.local/share/pipx.
 func pipxVenvOf(h *host, home, name string) string {
 	h.t.Helper()
 	if home == "" {
 		return "/opt/pipx/venvs/" + name
 	}
-	if h.root("test -d "+home+"/.local/pipx").Run() == nil {
+	if h.root("test -d "+home+"/.local/pipx || case $("+pipxPath(h)+" --version) in 1.0.*) ;; *) false;; esac").Run() == nil {
 		return home + "/.local/pipx/venvs/" + name
 	}
 	return home + "/.local/share/pipx/venvs/" + name
@@ -815,7 +815,7 @@ pipx_package "six" {
 		h.apply(pipxCow(h, ""))
 		h.fixture(pipxHide, pipxUnhide)
 		if err := pipxApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(),
-			`pipx is needed to remove pipx_package "pycowsay": remove it before pipx (depends_on), or forget it (on_remove = "forget")`) {
+			`pipx is needed to remove pipx_package "pycowsay": remove it before pipx (depends_on), or forget it with a removed block (on_remove = "forget")`) {
 			t.Fatalf("err = %v", err)
 		}
 		pipxFails(h, h.graph(`
@@ -1199,6 +1199,124 @@ func TestPipxPackageKeepsPython(t *testing.T) {
 		h.apply(g)
 		if got := pipxBuilt(h, venv); got != want {
 			t.Fatalf("repaired: built for %s, not %s", got, want)
+		}
+	})
+}
+
+// A reinstall keeps the version and the source pipx recorded when the spec
+// sets neither. When that can no longer be installed, the application
+// stays as it was, and the error says which attribute to set.
+func TestPipxPackageKeptUnavailable(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pipxTool(h)
+		h.user("tester")
+		pipxWheels(h)
+		const links = "/var/tmp/tend-pipx-kept"
+		h.fixture("mkdir -p "+links+" && cp "+pipxWheelPath("tend-pipx-test", "1.0")+" "+links+"/ && chmod -R a+rX "+links, "rm -rf "+links)
+		// tester's pip.conf goes with tester's home.
+		h.sh(`mkdir -p /home/tester/.config/pip && printf '[global]\nfind-links = ` + links + `\n' > /home/tester/.config/pip/pip.conf && chown -R tester: /home/tester/.config`)
+		venv := pipxVenvOf(h, "/home/tester", "tend-pipx-test")
+		cfg := func(extra string) *graph.Graph {
+			return h.graph(`
+pipx_package "t" {
+  name = "tend-pipx-test"
+  user = "tester"
+  ` + extra + `
+}`)
+		}
+		fails := func(g *graph.Graph, want string) {
+			t.Helper()
+			inode := pipxInode(h, venv+"/pyvenv.cfg")
+			for range 2 {
+				if err := pipxApplyErr(h, g); err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("err = %v, want %s", err, want)
+				}
+			}
+			if pipxInode(h, venv+"/pyvenv.cfg") != inode {
+				t.Fatal("not put back as it was")
+			}
+		}
+
+		// The release it runs has gone from the index.
+		h.apply(cfg(""))
+		if got := pipxRecorded(h, venv); got != "tend-pipx-test 1.0" {
+			t.Fatalf("recorded: %q", got)
+		}
+		h.sh("rm " + links + "/* && cp " + pipxWheelPath("tend-pipx-test", "2.0") + " " + links + "/ && chmod a+r " + links + "/*")
+		h.sh("ln -sfn /nonexistent " + venv + "/bin/python")
+		fails(cfg(""), "a reinstall keeps the version installed, 1.0: set version to install another")
+		h.apply(cfg(`version = "2.0"`))
+		if got := h.as("tester", "~/.local/bin/tend-pipx-test"); got != "tend-pipx-test 2.0\n" {
+			t.Fatalf("tend-pipx-test: %q", got)
+		}
+		h.apply(h.graph(""))
+
+		// The wheel a person installed it from has gone.
+		h.fixture("cp "+pipxWheelPath("tend-pipx-test", "1.0")+" /var/tmp/ && "+pipxBy(h, "tester", "install /var/tmp/tend_pipx_test-1.0-py3-none-any.whl"),
+			"rm -f /var/tmp/tend_pipx_test-1.0-py3-none-any.whl")
+		if got := summary(h.apply(cfg(""))); got != "pipx_package.t:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+		h.sh("rm /var/tmp/tend_pipx_test-1.0-py3-none-any.whl")
+		fails(cfg("include_deps = true"), "a reinstall keeps the source pipx recorded, /var/tmp/tend_pipx_test-1.0-py3-none-any.whl: set source to install from another")
+		h.apply(cfg("include_deps = true\n  " + `source = "` + pipxWheelPath("tend-pipx-test", "2.0") + `"`))
+		if got := h.as("tester", "~/.local/bin/tend-pipx-test"); got != "tend-pipx-test 2.0\n" {
+			t.Fatalf("tend-pipx-test: %q", got)
+		}
+	})
+}
+
+// A person's own links to commands in the environment, which pipx did not
+// make, survive a reinstall, as long as what they lead to does.
+func TestPipxPackageKeepsOwnLinks(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		pipxTool(h)
+		pipxWheels(h)
+		pipxOptHome(h)
+		cfg := func(deps bool, inject string) *graph.Graph {
+			return h.graph(`
+pipx_package "d" {
+  name         = "tend-pipx-dep"
+  source       = "` + pipxWheelPath("tend-pipx-dep", "1.0") + `"
+  include_deps = ` + strconv.FormatBool(deps) + `
+  inject       = [` + inject + `]
+}`)
+		}
+		h.apply(cfg(false, `"typing-extensions"`))
+		const bin = "/opt/pipx/venvs/tend-pipx-dep/bin/"
+		// A dependency's command under its own name, and under another; one
+		// to a file the reinstall does not bring back.
+		h.fixture("touch "+bin+"tend-byhand && ln -s "+bin+"pycowsay /usr/local/bin/pycowsay && ln -s "+bin+"pycowsay /usr/local/bin/tend-cow && ln -s "+bin+"tend-byhand /usr/local/bin/tend-byhand",
+			"rm -f /usr/local/bin/pycowsay /usr/local/bin/tend-cow /usr/local/bin/tend-byhand")
+		if p := h.plan(cfg(false, `"typing-extensions"`)); !p.Empty() || p.HasDrift() {
+			t.Fatalf("links by hand: %s", summary(p))
+		}
+		links := func() string {
+			t.Helper()
+			return h.sh("for l in pycowsay tend-cow tend-byhand; do readlink /usr/local/bin/$l || echo none; done")
+		}
+
+		// Dropping an injected package reinstalls it.
+		logs, err := pipxApplyLogs(h, cfg(false, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := links(); got != bin+"pycowsay\n"+bin+"pycowsay\nnone\n" {
+			t.Fatalf("after a reinstall: %q, logs %q", got, logs)
+		}
+		if got := h.sh("/usr/local/bin/tend-cow moo"); !strings.Contains(got, "moo") {
+			t.Fatalf("tend-cow: %q", got)
+		}
+		if want := "not linking /usr/local/bin/tend-byhand again: " + bin + "tend-byhand is gone"; !slices.Contains(logs, want) {
+			t.Fatalf("logs %q, want %q", logs, want)
+		}
+		pipxLabels(h, "/usr/local/bin/pycowsay", "/usr/local/bin/tend-cow")
+
+		// With include_deps pycowsay is pipx's link, and goes without it.
+		h.apply(cfg(true, ""))
+		h.apply(cfg(false, ""))
+		if got := links(); got != "none\n"+bin+"pycowsay\nnone\n" {
+			t.Fatalf("after include_deps: %q", got)
 		}
 	})
 }

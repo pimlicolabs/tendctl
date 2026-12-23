@@ -23,7 +23,7 @@ type firewallObserved struct {
 	Enabled bool `json:"enabled"`
 	Running bool `json:"running"`
 	// Incoming is "deny" or "allow": what becomes of incoming connections
-	// no rule allows.
+	// no rule allows, now and by the saved settings: "deny" is both.
 	Incoming string `json:"incoming"`
 }
 
@@ -326,7 +326,8 @@ type fwState struct {
 	Running bool
 	// Incoming is ufw's DEFAULT_INPUT_POLICY ("DROP", "REJECT", "ACCEPT"),
 	// or the target of firewalld's default zone ("default", "DROP",
-	// "%%REJECT%%", "ACCEPT").
+	// "%%REJECT%%", "ACCEPT"): the saved one, or ACCEPT while the running
+	// firewall still has that in force.
 	Incoming string
 }
 
@@ -357,7 +358,7 @@ type firewallTool interface {
 	// state reads the firewall's state.
 	state(c *resource.Ctx) (fwState, error)
 	// denyIncoming sets the incoming policy, or the default zone's target,
-	// to deny.
+	// to deny. A saved one that denies already is only loaded, as it is.
 	denyIncoming(c *resource.Ctx) error
 	// turnOn starts the firewall and enables it at boot.
 	turnOn(c *resource.Ctx, st fwState) error
@@ -428,7 +429,7 @@ func toolNeededToRemove(tool firewallTool, id string) error {
 	} else if err != nil {
 		return err
 	}
-	return fmt.Errorf("%s is needed to remove firewall_port %q: remove it before %s (depends_on), or forget it (on_remove = \"forget\")", tool.name(), id, tool.name())
+	return fmt.Errorf("%s is needed to remove firewall_port %q: remove it before %s (depends_on), or forget it with a removed block (on_remove = \"forget\")", tool.name(), id, tool.name())
 }
 
 // unitEnabled reports whether systemctl is-enabled says enabled; systemctl

@@ -56,6 +56,7 @@ func TestAptRepositoryAdopted(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		h.install("ca-certificates")
 		const sources, keyring = "/etc/apt/sources.list.d/github-cli.sources", "/etc/apt/keyrings/github-cli.asc"
 		h.fixture("mkdir -p /etc/apt/keyrings; printf '%s' "+quote(string(key))+" > "+keyring+`
 printf 'Types: deb\nURIs: https://cli.github.com/packages\nSuites: stable\nComponents: main\nSigned-By: `+keyring+`\n' > `+sources,
@@ -128,6 +129,7 @@ const dropTendRepos = "rm -f /etc/apt/keyrings/tend-* /etc/apt/sources.list.d/te
 // new one is tend's own.
 func TestAptRepositoryRenamed(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.install("ca-certificates")
 		h.fixture("true", dropTendRepos)
 		for _, name := range []string{"tend-gh1", "tend-gh2"} {
 			src, extra := githubCLI(t, name, "")
@@ -148,7 +150,6 @@ func TestAptRepositoryRenamed(t *testing.T) {
 // one, the files it had for a changed one.
 func TestAptRepositoryUnusable(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
-		// Without them apt cannot fetch over https, which it only warns of.
 		h.install("ca-certificates")
 		h.fixture("true", dropTendRepos)
 		fails := func(files string) {
@@ -178,21 +179,70 @@ func TestAptRepositoryUnusable(t *testing.T) {
 	})
 }
 
-// TestAptRepositoryRemovalKeepsManagedFile removes a repository whose key a
-// file resource manages too: the key stays.
-func TestAptRepositoryRemovalKeepsManagedFile(t *testing.T) {
+// TestAptRepositoryUnreachable: a repository apt cannot reach, of which
+// apt-get update only warns, fails the apply and leaves nothing, so no
+// package comes from the distribution's archive in its place. Another
+// repository on the host that cannot be reached is no reason to fail, and
+// the lists of the others stay.
+func TestAptRepositoryUnreachable(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.install("ca-certificates")
 		h.fixture("true", dropTendRepos)
 		src, extra := githubCLI(t, "tend-gh", "")
+		src += `
+apt_package "gh" {
+  name       = "gh"
+  depends_on = [apt_repository.r]
+}
+`
+		g := h.graph(strings.Replace(src, "https://cli.github.com", "https://cli.github.invalid", 1), extra...)
+		for i := range 2 {
+			p := h.plan(g)
+			if got := summary(p); got != "apt_repository.r:create apt_package.gh:create" {
+				t.Fatalf("got %s", got)
+			}
+			if _, err := h.target.Apply(context.Background(), g, p, nil); err == nil || !strings.Contains(err.Error(), "cli.github.invalid") {
+				t.Fatalf("apply %d: err = %v", i, err)
+			}
+			if got := tendRepoFiles(h); got != "" {
+				t.Fatalf("files %q", got)
+			}
+			if installed(h, "gh") {
+				t.Fatal("gh is installed from another repository")
+			}
+		}
+
+		h.sh(`printf 'Types: deb\nURIs: https://tend.invalid/deb\nSuites: stable\nComponents: main\nTrusted: yes\n' > /etc/apt/sources.list.d/tend-broken.sources`)
+		h.apply(h.graph(src, extra...))
+		if got := h.sh("apt-cache policy gh"); !strings.Contains(got, "https://cli.github.com/packages") {
+			t.Fatalf("gh's repositories: %s", got)
+		}
+		if got := h.sh("apt-cache policy hello"); strings.Contains(got, "Candidate: (none)") || !strings.Contains(got, "Candidate: ") {
+			t.Fatalf("the distribution's lists are gone: %s", got)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
+// TestAptRepositoryRemovalKeepsManagedFile renames a repository while a file
+// resource takes over its old key: removing the old name, after that, leaves
+// the key. Both at once are refused.
+func TestAptRepositoryRemovalKeepsManagedFile(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.install("ca-certificates")
+		h.fixture("true", dropTendRepos)
+		src, extra := githubCLI(t, "tend-gh", "")
+		renamed, _ := githubCLI(t, "tend-gh2", "")
 		file := `
 file "key" {
   path    = "/etc/apt/keyrings/tend-gh.asc"
   content = file("github-cli.asc")
 }
 `
-		h.apply(h.graph(file+src, extra...))
-		h.apply(h.graph(file, extra...))
-		if got := tendRepoFiles(h); got != "keyrings/tend-gh.asc" {
+		h.refused(h.graph(file+src, extra...), "file.key and apt_repository.r both manage /etc/apt/keyrings/tend-gh.asc: keep one")
+		h.apply(h.graph(src, extra...))
+		h.apply(h.graph(file+strings.Replace(renamed, "{", "{\n  depends_on = [file.key]", 1), extra...))
+		if got := tendRepoFiles(h); got != "keyrings/tend-gh.asc keyrings/tend-gh2.asc sources.list.d/tend-gh2.sources" {
 			t.Fatalf("got %q", got)
 		}
 	})

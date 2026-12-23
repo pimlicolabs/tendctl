@@ -133,7 +133,7 @@ type pipxImpl struct{}
 
 // PipxPackage manages a Python application pipx installs.
 var PipxPackage = resource.Define[PipxPackageSpec, pipxObserved, struct{}]("pipx_package",
-	"A Python application installed with pipx in its own virtual environment: for one user, with its commands in ~/.local/bin, or for every user, in /opt/pipx with its commands in /usr/local/bin (pipx --global's layout). pipx must be on PATH first. tend manages its version or source when set, its Python when set, whether its dependencies' commands are linked, the packages injected into it, and that it runs: an environment whose Python is gone or was upgraded, or whose commands are no longer linked, is reinstalled. A reinstall changes only what tend manages, and one that fails puts the environment back as it was. Removing it uninstalls the application, with the packages injected into it.",
+	"A Python application installed with pipx in its own virtual environment: for one user, with its commands in ~/.local/bin, or for every user, in /opt/pipx with its commands in /usr/local/bin (pipx --global's layout). pipx must be on PATH first. tend manages its version or source when set, its Python when set, whether its dependencies' commands are linked, the packages injected into it, and that it runs: an environment whose Python is gone or was upgraded, or whose commands are no longer linked, is reinstalled. A reinstall changes only what tend manages, keeps links made by hand to its commands, and puts the environment back as it was when it fails. Removing it uninstalls the application, with the packages injected into it.",
 	false, pipxImpl{})
 
 func (pipxImpl) ID(s *PipxPackageSpec) string {
@@ -678,7 +678,7 @@ func pipxOtherPackage(c *resource.Ctx, sc scope, pipx, name, target, out string)
 func pipxInstall(c *resource.Ctx, sc scope, pipx string, s *PipxPackageSpec, rec pipxMetadata, python string) error {
 	steps := pipxSteps(s.Name, python, rec)
 	if err := pipxPut(c, sc, pipx, s.Name, steps[0].Hold, steps[0].Args); err != nil {
-		return err
+		return pipxKeptError(err, s, rec.MainPackage)
 	}
 	o, _, err := pipxImpl{}.Read(c, s)
 	if err != nil {
@@ -689,10 +689,47 @@ func pipxInstall(c *resource.Ctx, sc scope, pipx string, s *PipxPackageSpec, rec
 			continue
 		}
 		if _, err := pipxRunHeld(c, sc, pipx, inject.Hold, inject.Args...); err != nil {
-			return err
+			return pipxKeptInjectError(err, inject.Package, rec.InjectedPackages[inject.Package])
 		}
 	}
 	return pipxCheck(c, sc, s, steps[0].Args[len(steps[0].Args)-1])
+}
+
+// pipxKeptError adds to err, from installing the application s names as mp
+// records it, what the reinstall kept because s does not set it, and which
+// attribute changes it: a source that is gone, or a version the index no
+// longer has or the Python cannot run, fails every apply until it is set.
+func pipxKeptError(err error, s *PipxPackageSpec, mp pipxPackage) error {
+	switch {
+	case s.Source != "":
+		return err
+	case !pipxFromIndex(mp.PackageOrURL):
+		return fmt.Errorf("%w\na reinstall keeps the source pipx recorded, %s: set source to install from another", err, pipxRedact(mp.PackageOrURL))
+	case s.Version == "" && mp.PackageVersion != "":
+		return keptVersionError(err, mp.PackageVersion)
+	}
+	return err
+}
+
+// keptVersionError adds to err, from an install held to the version
+// installed because the spec sets none, how to install another.
+func keptVersionError(err error, version string) error {
+	return fmt.Errorf("%w\na reinstall keeps the version installed, %s: set version to install another", err, version)
+}
+
+// pipxKeptInjectError is pipxKeptError for the package name, injected as p
+// records it, which the spec only names.
+func pipxKeptInjectError(err error, name string, p pipxPackage) error {
+	kept := ""
+	switch {
+	case !pipxFromIndex(p.PackageOrURL):
+		kept = "source pipx recorded for " + name + ", " + pipxRedact(p.PackageOrURL)
+	case p.PackageVersion != "":
+		kept = "version of " + name + " installed, " + p.PackageVersion
+	default:
+		return err
+	}
+	return fmt.Errorf("%w\na reinstall keeps the %s: to inject another, leave %s out of inject for one apply", err, kept, name)
 }
 
 // pipxInstallRecord is how to install the application s names: as s sets
@@ -848,7 +885,7 @@ func (impl pipxImpl) Update(c *resource.Ctx, s *PipxPackageSpec, current pipxObs
 		now = &e.Meta
 	}
 	rec, python := pipxInstallRecord(s, now), cmp.Or(s.Python, e.Interpreter)
-	return pipxReplace(c, sc, s.Name, func() error { return pipxInstall(c, sc, pipx, s, rec, python) })
+	return pipxReplace(c, sc, s.Name, now, func() error { return pipxInstall(c, sc, pipx, s, rec, python) })
 }
 
 // pipxInjectOnly returns the packages to inject when injecting them is all
@@ -872,14 +909,16 @@ func pipxAside(sc scope, name string) string {
 	return filepath.Join(pipxHome(sc), ".tend-replaced-"+name)
 }
 
-// pipxReplace replaces the environment of the application name with what
-// install makes. Its links are removed first, as pipx uninstall removes
-// them, so the new one has only those pipx makes for it; the old
-// environment waits aside until install succeeds. When install fails,
+// pipxReplace replaces the environment of the application name, which now
+// describes (nil when pipx's record of it is gone), with what install
+// makes. The links into it are removed first, as pipx uninstall removes
+// them, so the new one has only those pipx makes for it, and those a person
+// made (linked), which are put back when what they lead to is there again;
+// the old environment waits aside until install succeeds. When install fails,
 // what it made is discarded and the old environment and its links put
 // back, so nothing has to be installed again, from an index that may be
 // what failed.
-func pipxReplace(c *resource.Ctx, sc scope, name string, install func() error) error {
+func pipxReplace(c *resource.Ctx, sc scope, name string, now *pipxMetadata, install func() error) error {
 	venv, aside := pipxVenv(sc, name), pipxAside(sc, name)
 	links, err := pipxUnlink(sc, venv)
 	if err == nil {
@@ -906,6 +945,20 @@ func pipxReplace(c *resource.Ctx, sc scope, name string, install func() error) e
 		}
 		return err
 	}
+	var own []pipxLink
+	for _, l := range links {
+		if now.linked(sc, l) {
+			continue
+		}
+		if _, err := os.Stat(l.Target); err != nil {
+			c.Logf("not linking %s again: %s is gone", filepath.Join(l.Dir, l.Name), l.Target)
+			continue
+		}
+		own = append(own, l)
+	}
+	if err := pipxRelink(own); err != nil {
+		c.Logf("cannot link %s's commands again: %v", name, err)
+	}
 	if _, err := c.Run(sc.command("rm", []string{"-rf", "--", aside})); err != nil {
 		c.Logf("cannot remove %s: %v", aside, err)
 	}
@@ -930,11 +983,37 @@ func pipxManDir(sc scope) string {
 	return filepath.Join(sc.Prefix, "share", "man")
 }
 
-// pipxLink is a link pipx made: Name in Dir, to Target, owned by UID and
-// GID.
+// pipxLink is a link into an environment: Name in Dir, to Target, owned by
+// UID and GID.
 type pipxLink struct {
 	Dir, Name, Target string
 	UID, GID          int
+}
+
+// linked reports whether pipx made l, a link into the environment m
+// describes, rather than a person. pipx links a command or manual page
+// under its own name: the package's commands, and its dependencies' only
+// when it includes them. Without a record, and for a manual page, which
+// pipx 1.3 and 1.4 link without recording it, the name alone tells.
+func (m *pipxMetadata) linked(sc scope, l pipxLink) bool {
+	if filepath.Base(l.Target) != l.Name {
+		return false
+	}
+	if m == nil || l.Dir != sc.Bin {
+		return true
+	}
+	linked := func(p pipxPackage) bool {
+		return slices.Contains(p.Apps, l.Name) || p.IncludeDependencies && slices.Contains(p.AppsOfDependencies, l.Name)
+	}
+	if linked(m.MainPackage) {
+		return true
+	}
+	for _, p := range m.InjectedPackages {
+		if p.IncludeApps && linked(p) {
+			return true
+		}
+	}
+	return false
 }
 
 // pipxUnlink removes the links in sc's bin directory and manual page
@@ -1024,6 +1103,12 @@ func pipxRelink(links []pipxLink) error {
 // markers, such as "black", "black[d]>=24,<25" or "tox; python_version >=
 // '3.8'".
 var pipxIndexRequirement = regexp.MustCompile(`^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(\[[^\]]*\])?\s*\(?\s*((?:(?:===|==|!=|~=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+\s*,?\s*)*)\)?\s*(?:;.*)?$`)
+
+// pipxFromIndex reports whether source names releases on the index, or is
+// "", for which pipx is given the package's name.
+func pipxFromIndex(source string) bool {
+	return source == "" || pipxIndexRequirement.MatchString(source)
+}
 
 // pipxHold is the constraint that holds source to version when source
 // names releases on the index, so that a reinstall gets that release
@@ -1127,7 +1212,7 @@ func (impl pipxImpl) Delete(c *resource.Ctx, s *PipxPackageSpec, _ struct{}) err
 	}
 	pipx, ok := sc.lookTool("pipx")
 	if !ok {
-		return fmt.Errorf("pipx is needed to remove pipx_package %q: remove it before pipx (depends_on), or forget it (on_remove = \"forget\")", impl.ID(s))
+		return fmt.Errorf("pipx is needed to remove pipx_package %q: remove it before pipx (depends_on), or forget it with a removed block (on_remove = \"forget\")", impl.ID(s))
 	}
 	_, err = pipxRun(c, sc, pipx, "uninstall", s.Name)
 	return err

@@ -293,6 +293,22 @@ func TestAptDeclared(t *testing.T) {
 	}
 }
 
+func TestAptAbsent(t *testing.T) {
+	c := &resource.Ctx{Declared: map[string]any{
+		"apt_package tend-test-needy": &AptPackageSpec{Name: "tend-test-needy", Absent: true},
+		"apt_package zlib1g:i386":     &AptPackageSpec{Name: "zlib1g:i386", Absent: true},
+		"apt_package g++":             &AptPackageSpec{Name: "g++:" + runtime.GOARCH, Absent: true},
+		"apt_package procps":          &AptPackageSpec{Name: "procps"},
+	}}
+	got := aptAbsent(c, []string{"procps", "tend-test-needy", "tend-test-needy:i386", "zlib1g", "zlib1g:i386", "g++", "g++:i386", "other"})
+	if want := []string{"tend-test-needy", "tend-test-needy:i386", "zlib1g:i386", "g++"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got, want := aptTargets(got), []string{"tend-test-needy:" + runtime.GOARCH, "tend-test-needy:i386", "zlib1g:i386", "g++:" + runtime.GOARCH}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("targets %q, want %q", got, want)
+	}
+}
+
 func TestDpkgPresent(t *testing.T) {
 	line := func(pkg, arch, status string) string { return pkg + "\t" + arch + "\t" + status + "\t1.0\n" }
 	for _, tc := range []struct {
@@ -596,6 +612,13 @@ func TestAptPackageCommands(t *testing.T) {
 			step{f: remove(s)},
 			step{files: map[string]string{"dpkg-query.out": line("tend-test", "rc ", "1.0")}, f: remove(s)},
 		)
+		// The config wants that one gone too: both go, held or not.
+		run(t, step{files: map[string]string{"dpkg-query.out": line("tend-test", "ii ", "1.0"), "sim.out": "Remv tend-test-needy [1.0]\nRemv tend-test [1.0]\n", "held.out": "tend-test-needy\n"},
+			f: func(c *resource.Ctx) error {
+				c.Declared["apt_package tend-test-needy"] = &AptPackageSpec{Name: "tend-test-needy", Absent: true}
+				return create(s, &aptObserved{})(c)
+			},
+			want: []string{"apt-get -s --ignore-hold remove " + q("tend-test"), "apt-mark showhold tend-test-needy", "apt-mark unhold " + q("tend-test-needy"), "apt-get remove -y -q " + q("tend-test") + " " + q("tend-test-needy")}})
 		// Every architecture goes, each with its hold lifted.
 		run(t, step{
 			files: map[string]string{

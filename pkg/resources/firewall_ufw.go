@@ -2,12 +2,15 @@ package resources
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -85,15 +88,46 @@ func (ufwTool) state(c *resource.Ctx) (fwState, error) {
 	if err != nil {
 		return fwState{}, err
 	}
-	return fwState{
+	st := fwState{
 		Enabled:  strings.EqualFold(conf["enabled"], "yes") && unitEnabled(c, "ufw"),
 		Running:  ufwStatusActive(out),
 		Incoming: defaults["default_input_policy"],
-	}, nil
+	}
+	if st.Running && incomingOf(st.Incoming) == "deny" {
+		// ufw loads the policy as the INPUT chain's; its status shows the
+		// one in /etc/default/ufw.
+		if out, err = c.Exec("iptables", "-S", "INPUT"); err != nil {
+			return fwState{}, err
+		}
+		if policy := inputPolicy(out); incomingOf(policy) == "allow" {
+			st.Incoming = policy
+		}
+	}
+	return st, nil
 }
 
-func (ufwTool) denyIncoming(c *resource.Ctx) error {
-	return ufwRun(c, false, "default", "deny", "incoming")
+// inputPolicy is the INPUT chain's policy in iptables -S's output, such as
+// "DROP".
+func inputPolicy(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if policy, ok := strings.CutPrefix(line, "-P INPUT "); ok {
+			return strings.TrimSpace(policy)
+		}
+	}
+	return ""
+}
+
+// denyIncoming: a saved policy that refuses connections already, DROP or
+// REJECT, is kept: it only has to be loaded.
+func (u ufwTool) denyIncoming(c *resource.Ctx) error {
+	defaults, err := readUfwSettings(ufwDefaults)
+	if err != nil {
+		return err
+	}
+	if incomingOf(defaults["default_input_policy"]) == "deny" {
+		return u.reload(c)
+	}
+	return ufwRun(c, "default", "deny", "incoming")
 }
 
 // turnOn: ufw enable loads the rules and sets ENABLED=yes in ufw.conf,
@@ -119,25 +153,19 @@ func (ufwTool) turnOn(c *resource.Ctx, st fwState) error {
 // While ENABLED=yes ufw changes the running firewall too, and on at boot
 // but stopped (its rules not loaded, as systemctl stop ufw leaves it) it
 // cannot: a rule's change fails after saving its IPv4 half, and a
-// default's change starts the firewall. Then, and for a rule's dormant
-// IPv6 half (ufw keeps no IPv6 rules now, and refuses to change them),
-// tend runs ufw as while off, on ufwView: it changes its saved files only,
-// as the next start loads them.
-func ufwRun(c *resource.Ctx, dormant bool, args ...string) error {
-	why := "ufw keeps no IPv6 rules now (IPV6 in /etc/default/ufw)"
-	if !dormant {
-		stopped, err := ufwOnButStopped(c)
-		if err != nil {
-			return err
-		}
-		if !stopped {
-			_, err := runLogged(c, "ufw", args...)
-			return err
-		}
-		why = "ufw is on at boot but stopped"
+// default's change starts the firewall. Then tend runs ufw as while off, on
+// ufwView: it changes its saved files only, as the next start loads them.
+func ufwRun(c *resource.Ctx, args ...string) error {
+	stopped, err := ufwOnButStopped(c)
+	if err != nil {
+		return err
 	}
-	c.Logf("ufw %s, on its saved rules only: %s", strings.Join(args, " "), why)
-	dir, err := ufwView(dormant)
+	if !stopped {
+		_, err := runLogged(c, "ufw", args...)
+		return err
+	}
+	c.Logf("ufw %s, on its saved rules only: ufw is on at boot but stopped", strings.Join(args, " "))
+	dir, err := ufwView()
 	if dir != "" {
 		defer os.RemoveAll(dir)
 	}
@@ -169,13 +197,12 @@ const ufwLock = "/run/ufw.lock"
 // ufwView makes a data directory for ufw --datadir in which ufw runs as
 // while off: its etc/ufw links to the files of /etc/ufw but ufw.conf, a
 // copy that ends with ENABLED=no; its etc/default/ufw links to
-// /etc/default/ufw, or, with ipv6, is a copy that ends with IPV6=yes, so
-// ufw keeps IPv6 rules; its lib/ufw/ufw.lock links to ufw's lock. ufw
-// takes a setting's last value and writes through the links, so it changes
-// its saved rules and defaults in place, under its own lock, and never the
-// running firewall; /etc/ufw/ufw.conf and /etc/default/ufw stay as they
-// are. The caller removes the directory, also after an error.
-func ufwView(ipv6 bool) (string, error) {
+// /etc/default/ufw, and its lib/ufw/ufw.lock to ufw's lock. ufw takes a
+// setting's last value and writes through the links, so it changes its saved
+// rules and defaults in place, under its own lock, and never the running
+// firewall; /etc/ufw/ufw.conf stays as it is. The caller removes the
+// directory, also after an error.
+func ufwView() (string, error) {
 	dir, err := os.MkdirTemp("/run", "tend-ufw-")
 	if err != nil {
 		return "", err
@@ -198,23 +225,14 @@ func ufwView(ipv6 bool) (string, error) {
 			return dir, err
 		}
 	}
-	appendSetting := func(src, dst, line string) error {
-		b, err := os.ReadFile(src)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(dst, append(b, "\n"+line+"\n"...), 0o644)
-	}
-	if err := appendSetting(ufwConf, filepath.Join(etc, "ufw.conf"), "ENABLED=no"); err != nil {
+	conf, err := os.ReadFile(ufwConf)
+	if err != nil {
 		return dir, err
 	}
-	defaults := filepath.Join(dir, "etc", "default", "ufw")
-	if ipv6 {
-		err = appendSetting(ufwDefaults, defaults, "IPV6=yes")
-	} else {
-		err = os.Symlink(ufwDefaults, defaults)
+	if err := os.WriteFile(filepath.Join(etc, "ufw.conf"), append(conf, "\nENABLED=no\n"...), 0o644); err != nil {
+		return dir, err
 	}
-	if err != nil {
+	if err := os.Symlink(ufwDefaults, filepath.Join(dir, "etc", "default", "ufw")); err != nil {
 		return dir, err
 	}
 	return dir, os.Symlink(ufwLock, filepath.Join(dir, "lib", "ufw", "ufw.lock"))
@@ -374,9 +392,9 @@ func ufwPort(port string) string { return strings.ReplaceAll(port, "-", ":") }
 
 // ufwHalf is one half of a rule, IPv4 or IPv6, and the tuple in its slot,
 // nil for none. kept: ufw keeps the half's rules now. An IPv6 half is
-// dormant while ufw keeps no IPv6 rules (IPV6=no in /etc/default/ufw): ufw
-// then neither loads nor changes user6.rules, and loads it again once
-// IPV6=yes.
+// dormant while ufw keeps no IPv6 rules (IPV6=no in /etc/default/ufw, or no
+// IPv6 in the kernel): ufw then neither loads nor changes user6.rules, and
+// loads it again once both are back.
 type ufwHalf struct {
 	v6    bool
 	kept  bool
@@ -389,15 +407,14 @@ type ufwHalf struct {
 func (h ufwHalf) needed(r portRule) bool { return h.kept || r.Source.IsValid() }
 
 // ufwHalves lists the halves of r, without their tuples: IPv4 unless the
-// source is IPv6; IPv6 unless the source is IPv4, and, without a source,
-// while the kernel has IPv6, as ufw writes none otherwise. ufw keeps IPv6
-// rules while IPV6=yes and the kernel has IPv6.
+// source is IPv6, and IPv6 unless the source is IPv4. ufw keeps IPv6 rules
+// while IPV6=yes and the kernel has IPv6.
 func ufwHalves(r portRule, ipv6 string, kernelIPv6 bool) []ufwHalf {
 	var halves []ufwHalf
 	if r.v4() {
 		halves = append(halves, ufwHalf{kept: true})
 	}
-	if r.v6() && (r.Source.IsValid() || kernelIPv6) {
+	if r.v6() {
 		halves = append(halves, ufwHalf{v6: true, kept: strings.EqualFold(ipv6, "yes") && kernelIPv6})
 	}
 	return halves
@@ -451,21 +468,14 @@ func ufwSaved(r portRule, halves []ufwHalf) (saved, live bool) {
 	return saved, live
 }
 
-// ufwCommand is a ufw command's arguments; dormant: it changes a dormant
-// IPv6 half, which ufwRun runs ufw for as if it kept IPv6 rules.
-type ufwCommand struct {
-	args    []string
-	dormant bool
-}
-
-// ufwCommands are the ufw commands that change r's halves, each by its verb
-// in verbs, the words before the rule, such as "allow" or "delete allow
-// log"; nil leaves the half alone. They are a single command, from any, when
-// the rule has no source, every half ufw keeps has the same verb and no
-// dormant half has one, as ufw then changes the halves it keeps; else one
-// command per half, from that half's every address or the source, so the
-// other half is left as it is.
-func ufwCommands(r portRule, halves []ufwHalf, verbs [][]string) []ufwCommand {
+// ufwCommands are the arguments of the ufw commands that change r's halves,
+// each by its verb in verbs, the words before the rule, such as "allow" or
+// "delete allow log"; nil leaves the half alone. They are a single command,
+// from any, when the rule has no source and every half ufw keeps has the same
+// verb, as ufw then changes the halves it keeps; else one command per half,
+// from that half's every address or the source, so the other half is left as
+// it is.
+func ufwCommands(r portRule, halves []ufwHalf, verbs [][]string) [][]string {
 	args := func(verb []string, from string) []string {
 		return append(slices.Clone(verb), "proto", r.Proto, "from", from, "to", "any", "port", ufwPort(r.Port))
 	}
@@ -474,7 +484,6 @@ func ufwCommands(r portRule, halves []ufwHalf, verbs [][]string) []ufwCommand {
 	for i, h := range halves {
 		switch {
 		case !h.kept:
-			same = same && verbs[i] == nil
 		case first == nil:
 			first = verbs[i]
 			same = same && first != nil
@@ -483,9 +492,9 @@ func ufwCommands(r portRule, halves []ufwHalf, verbs [][]string) []ufwCommand {
 		}
 	}
 	if same && first != nil {
-		return []ufwCommand{{args: args(first, "any")}}
+		return [][]string{args(first, "any")}
 	}
-	var out []ufwCommand
+	var out [][]string
 	for i, h := range halves {
 		if verbs[i] == nil {
 			continue
@@ -494,7 +503,7 @@ func ufwCommands(r portRule, halves []ufwHalf, verbs [][]string) []ufwCommand {
 		if r.Source.IsValid() {
 			from = sourceText(r.Source)
 		}
-		out = append(out, ufwCommand{args: args(verbs[i], from), dormant: !h.kept})
+		out = append(out, args(verbs[i], from))
 	}
 	return out
 }
@@ -512,13 +521,13 @@ func ufwAddVerbs(r portRule, halves []ufwHalf) [][]string {
 	return verbs
 }
 
-// ufwDeleteVerbs delete the allow in each half, logged or not, as ufw
-// delete matches the logging too. A rule of another action there was made
+// ufwDeleteVerbs delete the allow in each half ufw keeps, logged or not, as
+// ufw delete matches the logging too. A rule of another action there was made
 // since by hand, and stays.
 func ufwDeleteVerbs(halves []ufwHalf) [][]string {
 	verbs := make([][]string, len(halves))
 	for i, h := range halves {
-		if h.tuple != nil && h.tuple.allows() {
+		if h.kept && h.tuple != nil && h.tuple.allows() {
 			_, logType, _ := strings.Cut(h.tuple.Action, "_")
 			verbs[i] = append([]string{"delete", "allow"}, strings.Fields(logType)...)
 		}
@@ -540,7 +549,7 @@ func (ufwTool) addPort(c *resource.Ctx, r portRule) error {
 		}
 	}
 	for _, cmd := range ufwCommands(r, halves, verbs) {
-		if err := ufwRun(c, false, cmd.args...); err != nil {
+		if err := ufwRun(c, cmd...); err != nil {
 			return err
 		}
 	}
@@ -555,19 +564,70 @@ func (ufwTool) deletePort(c *resource.Ctx, r portRule) error {
 		return err
 	}
 	for _, cmd := range ufwCommands(r, halves, ufwDeleteVerbs(halves)) {
-		if err := ufwRun(c, cmd.dormant, cmd.args...); err != nil {
+		if err := ufwRun(c, cmd...); err != nil {
 			return err
 		}
 	}
+	for _, h := range halves {
+		if !h.kept && h.tuple != nil && h.tuple.allows() {
+			if err := ufwDropDormant(c, r, h.tuple.Text); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+// ufwDropDormant deletes r's dormant IPv6 half, the tuple text, from
+// user6.rules, under ufw's lock: ufw refuses to change IPv6 rules while it
+// keeps none.
+func ufwDropDormant(c *resource.Ctx, r portRule, text string) error {
+	why := "with IPV6=no in " + ufwDefaults
+	if _, err := os.Stat(ufwIPv6Dir); err != nil {
+		why = "while the kernel has no IPv6"
+	}
+	c.Logf("delete the rule %q from %s: ufw changes no IPv6 rules %s", text, ufwRules6, why)
+	lock, err := os.OpenFile(ufwLock, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.FcntlFlock(lock.Fd(), syscall.F_SETLKW, &syscall.Flock_t{Type: syscall.F_WRLCK, Whence: io.SeekStart}); err != nil {
+		return fmt.Errorf("lock %s: %w", ufwLock, err)
+	}
+	_, err = editFile(ufwRules6, nil, "", func(old []byte) ([]byte, error) {
+		return []byte(ufwWithout6(string(old), r)), nil
+	})
+	return err
+}
+
+// ufwWithout6 is the content of user6.rules without r's allow. ufw writes a
+// rule as its tuple line, the iptables rules it comes to, and a blank line.
+func ufwWithout6(content string, r portRule) string {
+	var out strings.Builder
+	drop := false
+	for line := range strings.SplitAfterSeq(content, "\n") {
+		text := strings.TrimSuffix(line, "\n")
+		if strings.HasPrefix(text, "###") {
+			rest, _ := strings.CutPrefix(text, "### tuple ### ")
+			t, ok := parseUfwTuple(rest)
+			drop = ok && t.inSlot(r, true) && t.allows()
+		}
+		if !drop {
+			out.WriteString(line)
+		}
+		drop = drop && text != ""
+	}
+	return out.String()
 }
 
 // addLive adds the half that is missing: ufw's saved rules are live
 // whenever it runs.
 func (u ufwTool) addLive(c *resource.Ctx, r portRule) error { return u.addPort(c, r) }
 
-// ruleSets: ufw's saved rules are those in force.
-func (ufwTool) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
+// ruleSets: ufw's saved rules are those in force, but its saved policy may
+// not be yet.
+func (u ufwTool) ruleSets(c *resource.Ctx) (ruleSet, *ruleSet, error) {
 	defaults, err := readUfwSettings(ufwDefaults)
 	if err != nil {
 		return ruleSet{}, nil, err
@@ -583,7 +643,7 @@ func (ufwTool) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
 			return ruleSet{}, nil, err
 		}
 	}
-	return ruleSet{
+	saved := ruleSet{
 		accept: incomingOf(defaults["default_input_policy"]) == "allow",
 		lets: func(n int, ipv6 bool, without *portRule) (bool, error) {
 			if ipv6 {
@@ -591,7 +651,12 @@ func (ufwTool) ruleSets(*resource.Ctx) (ruleSet, *ruleSet, error) {
 			}
 			return ufwLets(v4, n, false, without), nil
 		},
-	}, nil, nil
+	}
+	st, err := u.state(c)
+	if err != nil || saved.accept || incomingOf(st.Incoming) == "deny" {
+		return saved, nil, err
+	}
+	return saved, &ruleSet{accept: true, lets: saved.lets}, nil
 }
 
 // ufwLets is ruleSet.lets over one family's tuples, which ufw applies in

@@ -139,6 +139,35 @@ func TestPackageBins(t *testing.T) {
 		}
 	}
 
+	// directories.bin: each of its files, unless bin is set.
+	for _, tc := range []struct {
+		pkg, dir string
+	}{
+		{`{"directories":{"bin":"./cmds/"}}`, "cmds"},
+		{`{"directories":{"bin":"../../etc"}}`, "etc"},
+		{`{"directories":{"bin":"/abs"}}`, "abs"},
+		{`{"directories":{"bin":"."},"bin":null}`, "."},
+		{`{"directories":{"bin":"cmds"},"bin":""}`, "cmds"},
+		{`{"directories":{"bin":"cmds"},"bin":"x.js"}`, ""},
+		{`{"directories":{"bin":"cmds"},"bin":{"x":"x.js"}}`, ""},
+		{`{"directories":{"bin":""}}`, ""},
+		{`{"directories":{"bin":["a"]}}`, ""},
+		{`{"directories":{"lib":"lib"}}`, ""},
+		{`{"directories":"cmds"}`, ""},
+		{`{}`, ""},
+	} {
+		p, err := decodePackageJSON("package.json", []byte(tc.pkg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dir, ok := p.binDir(); dir != tc.dir || ok != (tc.dir != "") {
+			t.Errorf("binDir(%s) = %q, %v, want %q", tc.pkg, dir, ok, tc.dir)
+		}
+	}
+	if got, want := packageBins(pkgJSON{Name: "x", BinFiles: []string{"cmds/a", "cmds/b", "cmds/more/b"}}), map[string]string{"a": "cmds/a", "b": "cmds/more/b"}; !maps.Equal(got, want) {
+		t.Errorf("packageBins = %q, want %q", got, want)
+	}
+
 	// From a package.json without bin.
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"lodash","version":"4.17.21"}`), 0o644); err != nil {

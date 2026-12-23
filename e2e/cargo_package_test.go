@@ -594,7 +594,7 @@ func TestCargoPackageFindsRustup(t *testing.T) {
 			" && chmod 755 /home/tester/.cargo/bin/cargo && chown -R tester: /home/tester/.cargo")
 
 		h.apply(cargoHello(h, "0.1.1", "tester"))
-		if got := h.sh("cat " + log); !strings.HasPrefix(got, "install --root /home/tester/.local --target-dir /home/tester/.cargo/tend-build-") ||
+		if got := h.sh("cat " + log); !strings.HasPrefix(got, "install --root /home/tester/.local --target-dir /home/tester/.cargo/tend-build ") ||
 			!strings.HasSuffix(got, " --locked helloworld-yliu@0.1.1\n") || strings.Count(got, "\n") != 1 {
 			t.Fatalf("rustup's cargo ran: %q", got)
 		}
@@ -1179,7 +1179,7 @@ func TestCargoPackageRootCargoLink(t *testing.T) {
 		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.1" {
 			t.Fatalf("version %q", v)
 		}
-		if got := h.sh("ls -A " + elsewhere); strings.Contains(got, "tend-build-") {
+		if got := h.sh("ls -A " + elsewhere); strings.Contains(got, "tend-build") {
 			t.Fatalf("build directory left: %s", got)
 		}
 		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete" {
@@ -1187,6 +1187,223 @@ func TestCargoPackageRootCargoLink(t *testing.T) {
 		}
 		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "" {
 			t.Fatalf("left: %q", v)
+		}
+	})
+}
+
+// cargoScript puts a script of a person's own, which prints mine, at path.
+func cargoScript(path string) string {
+	return "rm -f " + path + " && printf '#!/bin/sh\necho mine\n' > " + path + " && chmod 755 " + path
+}
+
+// A rebuild, for a trigger or a repair, builds the executables cargo
+// installed: a crate a person installed with only some of them keeps those,
+// and a program of theirs at the path of another stays. A directory is
+// built with all of its executables, which may be others by now; cargo then
+// refuses to overwrite what is not the crate's.
+func TestCargoPackageSomeExecutables(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		cargoRepo(h)
+		h.user("tester")
+		const local = "/home/tester/.local"
+		const bin = local + "/bin"
+		// some: tester has tct alone from source, and a script at tct2.
+		some := func(source string) {
+			t.Helper()
+			h.as("tester", "cd && cargo uninstall -q --root "+local+" tend-cargo-test 2>/dev/null; rm -rf "+bin+"; cp -r "+cargoRepoDir+" src-copy 2>/dev/null; "+
+				"cargo install -q --root "+local+" "+source+" --bin tct tend-cargo-test && "+cargoScript(bin+"/tct2"))
+		}
+		cfg := func(source, build string) *graph.Graph {
+			return h.graph(`
+file "build" {
+  path    = "/var/tmp/tend-cargo-build"
+  content = "` + build + `"
+}
+cargo_package "t" {
+  name     = "tend-cargo-test"
+  user     = "tester"
+  ` + source + `
+  triggers = [file.build]
+  lifecycle {
+    on_remove = "forget"
+  }
+}`)
+		}
+		kept := func(what string) {
+			t.Helper()
+			if got := h.sh(bin + "/tct; " + bin + "/tct2"); !strings.HasSuffix(got, " base none\nmine\n") {
+				t.Fatalf("%s: %q", what, got)
+			}
+		}
+
+		const git = `git = "file://` + cargoRepoDir + `"
+  tag = "v1.0.0"`
+		some("--git file://" + cargoRepoDir + " --tag v1.0.0")
+		h.apply(cfg(git, "1"))
+		kept("adopted")
+		if got := summary(h.apply(cfg(git, "2"))); got != "file.build:update cargo_package.t:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		kept("a trigger")
+		h.sh("rm " + bin + "/tct")
+		if got := summary(h.apply(cfg(git, "2"))); got != "cargo_package.t:update" {
+			t.Fatalf("got %s", got)
+		}
+		kept("a repair")
+		h.apply(h.graph(""))
+
+		// An example, which cargo records like the others.
+		h.sh("mkdir " + cargoRepoDir + "/examples && cp " + cargoRepoDir + "/src/bin/tct2.rs " + cargoRepoDir + "/examples/tce.rs" +
+			" && sed -i 's|[.][.]/stamp.txt|../src/stamp.txt|' " + cargoRepoDir + "/examples/tce.rs" +
+			" && git -C " + cargoRepoDir + " add -A && git -C " + cargoRepoDir + " -c user.name=tend -c user.email=tend@example.com commit -q -m example" +
+			" && git -C " + cargoRepoDir + " tag example")
+		some("--git file://" + cargoRepoDir + " --tag example --example tce")
+		example := func(build string) *graph.Graph { return cfg(strings.Replace(git, "v1.0.0", "example", 1), build) }
+		h.apply(example("2"))
+		h.apply(example("3"))
+		kept("an example's trigger")
+		h.sh("rm " + bin + "/tce")
+		if got := summary(h.apply(example("3"))); got != "cargo_package.t:update" || h.sh(bin+"/tce") != "2.0.0 base none\n" {
+			t.Fatalf("got %s", got)
+		}
+		kept("an example's repair")
+		h.apply(h.graph(""))
+
+		const path = `path = "/home/tester/src-copy"`
+		some("--path src-copy")
+		h.apply(cfg(path, "1"))
+		if err := cargoApplyErr(h, cfg(path, "2")); err == nil || !strings.Contains(err.Error(), "binary `tct2` already exists in destination") {
+			t.Fatalf("a directory's trigger: err = %v", err)
+		}
+		kept("a directory's trigger")
+		h.sh("rm " + bin + "/tct2")
+		h.apply(cfg(path, "3"))
+		cargoSays(h, bin, "2.0.0 base none")
+		h.apply(h.graph(""))
+	})
+}
+
+// What is at an executable's path and cargo did not build, a script or a
+// link, is someone else's: a problem the plan shows. An apply that would
+// overwrite it fails and names it, and removal leaves it.
+func TestCargoPackageForeignProgram(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		cargoRepo(h)
+		h.user("tester")
+		for user, prefix := range map[string]string{"": "/usr/local", "tester": "/home/tester/.local"} {
+			bin := prefix + "/bin"
+			cfg := func(tag, build string) *graph.Graph {
+				return h.graph(`
+file "build" {
+  path    = "/var/tmp/tend-cargo-build"
+  content = "` + build + `"
+}
+cargo_package "t" {
+  name     = "tend-cargo-test"
+  user     = "` + user + `"
+  git      = "file://` + cargoRepoDir + `"
+  tag      = "` + tag + `"
+  triggers = [file.build]
+}`)
+			}
+			h.apply(cfg("v1.0.0", "1"))
+			script := cargoScript(bin + "/tct")
+			h.fixture(script, "rm -f "+bin+"/tct "+bin+"/tct2")
+			foreign := bin + "/tct is not tend-cargo-test's executable"
+			p := h.plan(cfg("v1.0.0", "1"))
+			if len(p.Drift) != 1 || summary(p) != "cargo_package.t:update" || !slices.Equal(cargoProblemsIn(p.Drift[0].Diff[0].New), []string{foreign}) {
+				t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+			}
+			fails := func(what string, g *graph.Graph) {
+				t.Helper()
+				if err := cargoApplyErr(h, g); err == nil || !strings.Contains(err.Error(), foreign) {
+					t.Fatalf("%s: err = %v", what, err)
+				}
+				if got := h.sh(bin + "/tct"); got != "mine\n" || cargoInstalled(h, prefix, "tend-cargo-test") != "1.0.0" {
+					t.Fatalf("%s: tct: %q", what, got)
+				}
+			}
+			fails("as it is", cfg("v1.0.0", "1"))
+			fails("a trigger", cfg("v1.0.0", "2"))
+			fails("another version", cfg("v2.0.0", "2"))
+			h.sh("rm " + bin + "/tct2")
+			fails("a repair", cfg("v1.0.0", "2"))
+
+			// Out of the way, the apply goes ahead.
+			h.sh("mv " + bin + "/tct " + bin + "/tend-cargo-mine")
+			h.apply(cfg("v1.0.0", "2"))
+			cargoSays(h, bin, "1.0.0 base none")
+
+			// A link is no more cargo's than a script is.
+			h.sh("mv " + bin + "/tend-cargo-mine " + bin + "/tct && ln -sf /usr/bin/env " + bin + "/tct2")
+			before := h.sh("stat -c '%i %a %U' " + bin + "/tct " + bin + "/tct2")
+			h.apply(h.graph(""))
+			if got := h.sh("stat -c '%i %a %U' " + bin + "/tct " + bin + "/tct2"); got != before || cargoInstalled(h, prefix, "tend-cargo-test") != "" {
+				t.Fatalf("%s: %q, was %q", bin, got, before)
+			}
+			if got := h.sh(bin + "/tct; readlink " + bin + "/tct2; ls -A " + bin + " | grep tend || true"); got != "mine\n/usr/bin/env\n" {
+				t.Fatalf("%s: %q", bin, got)
+			}
+			h.sh("rm " + bin + "/tct " + bin + "/tct2")
+
+			// Killed once cargo had uninstalled the crate, before the
+			// script was back: the next apply, a removal or another
+			// install, gives it its name.
+			killed := func() {
+				t.Helper()
+				h.sh("rm -f " + bin + "/tct " + bin + "/tct2")
+				h.apply(cfg("v1.0.0", "2"))
+				h.sh(script + " && mv " + bin + "/tct " + bin + "/.tend-kept-tct && touch " + bin + "/tct")
+				uninstall := "cargo uninstall -q --root " + prefix + " tend-cargo-test"
+				if user == "" {
+					h.sh(uninstall)
+				} else {
+					h.as(user, uninstall)
+				}
+			}
+			back := func(what string) {
+				t.Helper()
+				if got := h.sh("ls -A " + bin + " | grep tct; " + bin + "/tct"); got != "tct\nmine\n" {
+					t.Fatalf("%s: %s: %q", what, bin, got)
+				}
+			}
+			killed()
+			h.apply(h.graph(""))
+			back("removed")
+			killed()
+			if err := cargoApplyErr(h, cfg("v1.0.0", "2")); err == nil || !strings.Contains(err.Error(), "binary `tct` already exists in destination") {
+				t.Fatalf("installed again: err = %v", err)
+			}
+			back("installed again")
+			h.apply(h.graph(""))
+			h.sh("rm " + bin + "/tct")
+		}
+	})
+}
+
+// A user's ~/.local/bin may be an absolute link inside their home: removal
+// goes ahead with a script in place of one executable and the other missing.
+func TestCargoPackageLinkedBin(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		cargoTool(h)
+		cargoRepo(h)
+		h.user("tester")
+		const bin = "/home/tester/bin"
+		h.as("tester", "cd && mkdir bin .local && ln -s "+bin+" .local/bin")
+		h.apply(h.graph(`
+cargo_package "t" {
+  name = "tend-cargo-test"
+  user = "tester"
+  git  = "file://` + cargoRepoDir + `"
+  tag  = "v1.0.0"
+}`))
+		cargoSays(h, bin, "1.0.0 base none")
+		h.sh(cargoScript(bin+"/tct") + " && rm " + bin + "/tct2")
+		h.apply(h.graph(""))
+		if got := h.sh("ls -A " + bin + "; " + bin + "/tct"); got != "tct\nmine\n" || cargoInstalled(h, "/home/tester/.local", "tend-cargo-test") != "" {
+			t.Fatalf("%s: %q", bin, got)
 		}
 	})
 }

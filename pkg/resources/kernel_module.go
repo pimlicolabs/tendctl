@@ -24,7 +24,7 @@ import (
 type KernelModuleSpec struct {
 	Name   string            `hcl:"name" json:"name" doc:"The module's name as /proc/modules lists it, such as \"br_netfilter\": letters, digits and \"_\". Not an alias."`
 	Params map[string]string `hcl:"params,optional" json:"params,omitempty" doc:"Parameters passed whenever the module loads, such as { numdummies = 2 }. If the module is loaded already they take effect at its next load, such as the next boot. Not for a module built into the kernel."`
-	Absent bool              `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the module is not loaded and cannot be: tend unloads it with rmmod, leaving the modules it pulled in loaded, and writes /etc/modprobe.d/tend-<name>.conf with \"blacklist <name>\" and \"install <name> /bin/false\". kmod runs only the first install command it reads for a module: tend fails when a file read before its own gives the module one that loads anything. Excludes params."`
+	Absent bool              `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the module is not loaded and cannot be: tend unloads it with rmmod, leaving the modules it pulled in loaded, and writes /etc/modprobe.d/tend-<name>.conf with \"blacklist <name>\" and \"install <name> /bin/false\". kmod runs only the first install command it reads for a module: when a file read before tend's gives it one, tend fails unless that runs /bin/false or /bin/true, with any arguments or # comment. It cannot tell whether another, such as /bin/echo, loads the module. Excludes params."`
 }
 
 var (
@@ -150,9 +150,9 @@ func (kernelModuleImpl) Setting(*resource.Ctx, *KernelModuleSpec) bool { return 
 
 func (kernelModuleImpl) ID(s *KernelModuleSpec) string { return s.Name }
 
-// ManagedPaths keeps both files from a purging directory, with or without
+// OwnedFiles keeps both files from a purging directory, with or without
 // absent.
-func (kernelModuleImpl) ManagedPaths(c *resource.Ctx, s *KernelModuleSpec) ([]string, error) {
+func (kernelModuleImpl) OwnedFiles(c *resource.Ctx, s *KernelModuleSpec) ([]string, error) {
 	return modulePaths(s.Name), nil
 }
 
@@ -291,13 +291,17 @@ func setModule(c *resource.Ctx, s *KernelModuleSpec, params map[string]string) e
 }
 
 // Delete deletes both files, also from the initramfs images that hold the
-// module, and leaves the module loaded or not.
+// module, and leaves the module loaded or not. A file that another resource
+// in the config manages by now stays.
 func (kernelModuleImpl) Delete(c *resource.Ctx, s *KernelModuleSpec, _ struct{}) error {
 	builds, err := moduleInitramfs(c, s.Name)
 	if err != nil {
 		return err
 	}
 	for _, p := range modulePaths(s.Name) {
+		if leftToAnother(c, p) {
+			continue
+		}
 		if err := removeFile(p); err != nil {
 			return err
 		}
@@ -794,16 +798,22 @@ type modprobeConfig struct {
 	Install string
 }
 
-// noLoadCommands are install commands that load nothing, as CIS benchmarks
-// and Ubuntu block modules with them.
+// noLoadCommands are the programs of install commands that load nothing, as
+// CIS benchmarks and Ubuntu block modules with them.
 var noLoadCommands = []string{"/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true", "false", "true"}
 
 // installLoadsNothing reports whether kmod's install command for the module
-// is one that loads nothing. Without one, kmod loads the module.
+// is one that loads nothing: true or false, whatever its arguments, which
+// both ignore, as the shell that runs the command ignores a # comment.
+// Without an install command, kmod loads the module.
 func (cfg modprobeConfig) installLoadsNothing() bool {
 	_, rest := cutModprobeField(cfg.Install)
 	_, cmd := cutModprobeField(rest)
-	return cfg.Install != "" && slices.Contains(noLoadCommands, strings.TrimSpace(cmd))
+	program, args := cutModprobeField(cmd)
+	// Quotes are refused like the characters that start another command: a #
+	// inside them starts no comment.
+	args, _, _ = strings.Cut(strings.ReplaceAll(args, "\t", " "), " #")
+	return slices.Contains(noLoadCommands, program) && !strings.ContainsAny(args, ";&|`$()<>\"'\\\n")
 }
 
 // keepsFromBoot reports whether the configuration keeps a loadable module
@@ -833,7 +843,7 @@ func parseModprobeConfig(out, name string) modprobeConfig {
 		}
 		kind, rest := cutModprobeField(line)
 		mod, args := cutModprobeField(rest)
-		mod = moduleUnderscores(mod)
+		mod = modulePattern(mod)
 		if kind == "install" && cfg.Install == "" {
 			if match, err := path.Match(mod, name); match && err == nil {
 				cfg.Install = strings.TrimSpace(line)
@@ -854,14 +864,18 @@ func parseModprobeConfig(out, name string) modprobeConfig {
 	return cfg
 }
 
-// moduleUnderscores writes a module's name, or an install line's pattern,
-// as kmod keeps it: "-" becomes "_", except inside brackets.
-func moduleUnderscores(s string) string {
+// modulePattern writes a module's name, or an install line's pattern, as
+// kmod keeps it: "-" becomes "_", except inside brackets. "[!", which
+// negates a class for kmod's fnmatch, becomes "[^", as path.Match has it.
+func modulePattern(s string) string {
 	b, inBrackets := []byte(s), false
 	for i, ch := range b {
 		switch {
-		case ch == '[':
+		case ch == '[' && !inBrackets:
 			inBrackets = true
+			if i+1 < len(b) && b[i+1] == '!' {
+				b[i+1] = '^'
+			}
 		case ch == ']':
 			inBrackets = false
 		case ch == '-' && !inBrackets:

@@ -55,7 +55,7 @@ git_config "helper" {
 		if h.family == "rhel" {
 			h.sh("dnf remove -y -q git-core >/dev/null")
 		} else {
-			h.sh("apt-get remove -y -q git >/dev/null")
+			h.sh(aptWait + "w apt-get remove -y -q git >/dev/null")
 		}
 		err := akApplyErr(h, h.graph(""))
 		if want := `git is needed to remove git_config "tend-git: `; err == nil || !strings.Contains(err.Error(), want) {
@@ -184,7 +184,7 @@ func TestGitInstalledInTheSameApply(t *testing.T) {
 			if h.family == "rhel" {
 				h.sh("dnf remove -y -q git-core >/dev/null")
 			} else {
-				h.sh("apt-get remove -y -q git >/dev/null")
+				h.sh(aptWait + "w apt-get remove -y -q git >/dev/null")
 			}
 		}
 		removeGit()

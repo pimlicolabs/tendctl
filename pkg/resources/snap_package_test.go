@@ -546,7 +546,7 @@ func TestSnapPackageNeedsSnapd(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(snapBlobDir, "xy_x1.snap"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	want := `snapd is needed to remove snap_package "xy": remove it before snapd (depends_on), or forget it (on_remove = "forget")`
+	want := `snapd is needed to remove snap_package "xy": remove it before snapd (depends_on), or forget it with a removed block (on_remove = "forget")`
 	if err := SnapPackage.Delete(snapCtx(&logs), rec); err == nil || err.Error() != want {
 		t.Fatalf("err = %v", err)
 	}

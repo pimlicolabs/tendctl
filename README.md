@@ -130,12 +130,12 @@ and overwritten by the next apply, except attributes listed in
 Plans show a unified diff for every file they change. Set `sensitive = true`
 on files, lines and blocks that hold secrets: every change to such a file,
 whichever resource makes it, shows as sensitive, with no content, also in the
-plan that turns `sensitive` off. A user's `password_hash` shows only as its
-SHA-256; the state, which root alone can read, keeps it. `tend plan --json`
-holds no variable values,
-so it can be stored and shown as it is. `tend apply --plan plan.json` applies
-exactly that plan, with the same config and inputs: if the host would now be
-changed differently, it changes nothing and exits 4.
+plan that turns `sensitive` off, and errors leave out what `validate` printed.
+A user's `password_hash` shows only as its SHA-256; the state, which root alone
+can read, keeps it. `tend plan --json` holds no variable values, so it can be
+stored and shown as it is. `tend apply --plan plan.json` applies exactly that
+plan, with the same config and inputs: if the host would now be changed
+differently, it changes nothing and exits 4.
 
 Exit codes: 0 success, 1 error, 2 changes (`plan --detailed-exitcode`), 3 the
 host could not be reached (retrying may help), 4 the plan changed

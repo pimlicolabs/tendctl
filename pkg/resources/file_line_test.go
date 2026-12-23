@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 func decodeFileLine(t *testing.T, raw string) (*FileLineSpec, error) {
@@ -183,15 +184,48 @@ func TestFileLineConceal(t *testing.T) {
 	plain, _ := decodeFileLine(t, `{"path":"/etc/x","line":"requirepass a","regexp":"^requirepass\\s"}`)
 	hidden, _ := decodeFileLine(t, `{"path":"/etc/x","line":"requirepass a","regexp":"^requirepass\\s","sensitive":true}`)
 	observed := map[string]any{"lines": []any{"requirepass a", "requirepass b"}}
-	got := FileLine.Conceal(plain, hidden, observed)
+	got := FileLine.Conceal(&resource.Ctx{}, plain, hidden, observed)
 	want := map[string]any{"lines": []any{"sha256:" + sha256Hex([]byte("requirepass a")), "sha256:" + sha256Hex([]byte("requirepass b"))}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("concealed %v", got)
 	}
 	// Already digests, or shown in clear by the new spec: unchanged.
 	for _, specs := range [][2]*FileLineSpec{{hidden, hidden}, {hidden, plain}, {plain, plain}} {
-		if got := FileLine.Conceal(specs[0], specs[1], want); !reflect.DeepEqual(got, want) {
+		if got := FileLine.Conceal(&resource.Ctx{}, specs[0], specs[1], want); !reflect.DeepEqual(got, want) {
 			t.Fatalf("from %v to %v: %v", specs[0].Sensitive, specs[1].Sensitive, got)
+		}
+	}
+
+	// Another resource hides the file: only the config's own line is shown.
+	c := &resource.Ctx{Secret: map[string]bool{"/etc/x": true}}
+	want = map[string]any{"lines": []any{"requirepass a", "sha256:" + sha256Hex([]byte("requirepass b"))}}
+	if got := FileLine.Conceal(c, plain, plain, observed); !reflect.DeepEqual(got, want) {
+		t.Fatalf("hidden by another: %v", got)
+	}
+	if got := FileLine.Conceal(c, hidden, hidden, want); !reflect.DeepEqual(got, want) {
+		t.Fatalf("digests changed: %v", got)
+	}
+}
+
+// The ID of a line found by its text shows its digest once the file is
+// hidden and the line leaves the config.
+func TestFileLineConcealID(t *testing.T) {
+	c := &resource.Ctx{Secret: map[string]bool{"/etc/x": true}}
+	rec := func(raw string) *state.Record {
+		s, err := decodeFileLine(t, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &state.Record{ID: FileLine.ID(s), Spec: json.RawMessage(raw)}
+	}
+	text := rec(`{"path":"/etc/x","line":"requirepass a"}`)
+	if got, want := FileLine.ConcealID(c, text), "/etc/x: sha256:"+sha256Hex([]byte("requirepass a")); got != want {
+		t.Errorf("hidden: %s, want %s", got, want)
+	}
+	re := rec(`{"path":"/etc/x","line":"requirepass a","regexp":"^requirepass"}`)
+	for ctx, r := range map[*resource.Ctx]*state.Record{{}: text, c: re} {
+		if got := FileLine.ConcealID(ctx, r); got != r.ID {
+			t.Errorf("%s shown as %s", r.ID, got)
 		}
 	}
 }
@@ -316,9 +350,9 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		if d, err = impl.Create(run, by, &fileLineObserved{}); err != nil || !d.Added {
 			t.Fatalf("%+v %v", d, err)
 		}
-		// Only the same line in the same file counts.
+		// Only one that finds the line, in the same file, counts.
 		other := &resource.Ctx{Declared: map[string]any{
-			"file_line line": spec(path, `"line":"x=2","regexp":"^x="`),
+			"file_line line": spec(path, `"line":"x=2"`),
 			"file_line path": spec(filepath.Join(dir, "elsewhere"), `"line":"x=1"`),
 		}}
 		if err := impl.Delete(other, by, d); err != nil || read(path) != "a\n" {
@@ -342,6 +376,44 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 		_, err := impl.Create(c, spec(path, `"line":"a=1","create":true`), nil)
 		if err == nil || !strings.Contains(err.Error(), "parent directory "+filepath.Join(dir, "nodir")+" does not exist") {
 			t.Fatalf("err %v", err)
+		}
+	})
+
+	t.Run("a line it added stays for the one that changes it", func(t *testing.T) {
+		path := filepath.Join(dir, "successor")
+		old := spec(path, `"line":"X=1","regexp":"^X="`)
+		next := spec(path, `"line":"X=2","regexp":"^#?X="`)
+		for name, tc := range map[string]struct {
+			run           *resource.Ctx
+			content, left string
+			added         bool
+		}{
+			"the replacement":            {&resource.Ctx{Replacement: next}, "a\nX=1\nb\n", "a\nX=1\nb\n", true},
+			"another resource":           {&resource.Ctx{Declared: map[string]any{"file_line next": next}}, "a\nX=1\nb\n", "a\nX=1\nb\n", true},
+			"it changes an earlier line": {&resource.Ctx{Replacement: next}, "#X=0\nX=1\nb\n", "#X=0\nb\n", false},
+			"the line was changed":       {&resource.Ctx{Replacement: next}, "a\nX=7\nb\n", "a\nX=7\nb\n", true},
+			"it was, and not the first":  {&resource.Ctx{Replacement: next}, "#X=0\nX=7\nb\n", "#X=0\nX=7\nb\n", false},
+			"the line was deleted":       {&resource.Ctx{Replacement: next}, "a\nb\n", "a\nb\n", true},
+			"it matches another line":    {&resource.Ctx{Replacement: spec(path, `"line":"Y=2","regexp":"^Y="`)}, "a\nX=1\nb\n", "a\nb\n", true},
+			"it wants the line off":      {&resource.Ctx{Replacement: spec(path, `"regexp":"^X=","absent":true`)}, "a\nX=1\nb\n", "a\nb\n", false},
+			"it is about another file":   {&resource.Ctx{Replacement: spec(path+"2", `"line":"X=2","regexp":"^X="`)}, "a\nX=1\nb\n", "a\nb\n", true},
+			"it is of another type":      {&resource.Ctx{Replacement: &FileSpec{Path: path}}, "a\nX=1\nb\n", "a\nb\n", true},
+		} {
+			os.WriteFile(path, []byte(tc.content), 0o644)
+			os.WriteFile(path+"2", []byte("a\n"), 0o644)
+			if err := impl.Delete(tc.run, old, fileLineData{Added: true}); err != nil || read(path) != tc.left {
+				t.Errorf("%s: %v, left %q, want %q", name, err, read(path), tc.left)
+			}
+			if stays := len(*keptLines(tc.run)) > 0; tc.run.Left != stays {
+				t.Errorf("%s: Left %v, kept %v", name, tc.run.Left, *keptLines(tc.run))
+			}
+			s, ok := tc.run.Replacement.(*FileLineSpec)
+			if !ok {
+				s = next
+			}
+			if d, err := impl.Create(tc.run, s, nil); err != nil || d.Added != tc.added {
+				t.Errorf("%s: created with %+v, %v", name, d, err)
+			}
 		}
 	})
 

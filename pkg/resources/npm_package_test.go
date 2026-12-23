@@ -277,6 +277,10 @@ func TestNpmLocate(t *testing.T) {
 	if err != nil || pl.bin != home+"/dot-local/bin" || pl.dir != home+"/dot-local/lib/node_modules/x" {
 		t.Errorf("~/.local linked in the home: %+v, %v", pl, err)
 	}
+	// npm names the hidden copy after the path with ~/.local resolved.
+	if want := npmHidden(home + "/dot-local/lib/node_modules/x"); pl.hidden != want {
+		t.Errorf("hidden: %q, want %q", pl.hidden, want)
+	}
 	// Read through it: os.Root alone refuses every absolute link.
 	npmWriteFile(t, pl.dir+"/package.json", `{"name":"x","version":"1.0.0"}`)
 	if v, ok, err := pl.version("x"); v != "1.0.0" || !ok || err != nil {
@@ -320,6 +324,19 @@ func TestNpmLocate(t *testing.T) {
 	}
 }
 
+// The names npm 10.9.4's retirePath gives.
+func TestNpmHidden(t *testing.T) {
+	for path, want := range map[string]string{
+		"/usr/local/lib/node_modules/eslint":               ".eslint-cwY0eLdO",
+		"/home/tester/dot-local/lib/node_modules/@vue/cli": ".cli-cSXTOVbG",
+		"/usr/local/lib/node_modules/tend-npm-kill":        ".tend-npm-kill-Qr4Iuw3k",
+	} {
+		if got := npmHidden(path); got != want {
+			t.Errorf("npmHidden(%s) = %q, want %q", path, got, want)
+		}
+	}
+}
+
 // A user's package.json, read as root, stays in their home.
 func TestNpmReadInHome(t *testing.T) {
 	home := realTempDir(t)
@@ -360,6 +377,45 @@ func TestNpmReadInHome(t *testing.T) {
 	}
 	if _, _, err := pl.installed(); err == nil || err.Error() != pj+" is larger than 16 MiB" {
 		t.Errorf("a large package.json: %v", err)
+	}
+}
+
+// The files of directories.bin that npm links, which stay inside the home.
+func TestNpmBinFiles(t *testing.T) {
+	home := realTempDir(t)
+	pl, err := npmLocate(userScope(home), "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"b", "a", "more/c", ".hidden", ".git/d"} {
+		npmWriteFile(t, filepath.Join(pl.dir, "cmds", f), "")
+	}
+	if err := os.Symlink("a", pl.dir+"/cmds/link"); err != nil {
+		t.Fatal(err)
+	}
+	npmWriteFile(t, pl.dir+"/package.json", `{"name":"x","version":"1.0.0","directories":{"bin":"./cmds"}}`)
+	p, ok, err := pl.installed()
+	if want := []string{"cmds/a", "cmds/b", "cmds/more/c"}; err != nil || !ok || !slices.Equal(p.BinFiles, want) {
+		t.Errorf("files %q, %v, %v, want %q", p.BinFiles, ok, err, want)
+	}
+	// Every user's: the same, from the root directory.
+	every := everyPlace(home+"/.local", "x")
+	if p, _, err := every.installed(); err != nil || len(p.BinFiles) != 3 {
+		t.Errorf("every user: files %q, %v", p.BinFiles, err)
+	}
+
+	// The directory missing: no commands. A link out of the home: an error.
+	if err := os.RemoveAll(pl.dir + "/cmds"); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok, err := pl.installed(); err != nil || !ok || p.BinFiles != nil {
+		t.Errorf("no directory: %q, %v, %v", p.BinFiles, ok, err)
+	}
+	if err := os.Symlink("/etc", pl.dir+"/cmds"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _, err := pl.installed(); err == nil {
+		t.Errorf("a link out of the home: files %q", p.BinFiles)
 	}
 }
 
@@ -610,6 +666,72 @@ esac
 		t.Fatal(err)
 	}
 	gone("delete of a package linked another way", dir, bin+"/x")
+
+	// What a killed npm left goes: the old version hidden beside the
+	// package, whether npm installs or uninstalls next. A program that was
+	// aside when an uninstall was killed gets its name back, unless
+	// something else has it.
+	hidden := filepath.Dir(dir) + "/" + npmHidden(dir)
+	npmWriteFile(t, hidden+"/package.json", `{"name":"x","version":"0.9.0"}`)
+	hiddenLink := bin + "/" + npmHidden(bin+"/x")
+	if err := os.Symlink("../lib/node_modules/x/x.js", hiddenLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Create(c, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	gone("create after a killed npm", hidden, hiddenLink)
+	npmWriteFile(t, hidden+"/package.json", `{"name":"x","version":"0.9.0"}`)
+	os.Remove(bin + "/x")
+	npmWriteFile(t, bin+"/.tend-kept-x", "mine")
+	npmWriteFile(t, bin+"/.tend-kept-y", "old")
+	npmWriteFile(t, bin+"/y", "new")
+	if err := g.Delete(c, s, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	gone("delete after a killed npm", dir, hidden, bin+"/.tend-kept-x")
+	for name, want := range map[string]string{"x": "mine", "y": "new", ".tend-kept-y": "old"} {
+		if b, err := os.ReadFile(filepath.Join(bin, name)); string(b) != want {
+			t.Errorf("%s: %q, %v, want %q", name, b, err, want)
+		}
+	}
+	// One that waits is never overwritten: the removal fails, and all stays.
+	npmWriteFile(t, dir+"/package.json", `{"name":"x","version":"1.0.0","bin":"x.js"}`)
+	npmWriteFile(t, bin+"/.tend-kept-x", "old")
+	npmWriteFile(t, bin+"/x", "mine")
+	runs = uninstalls()
+	if err := g.Delete(c, s, struct{}{}); err == nil || !strings.Contains(err.Error(), bin+"/.tend-kept-x was at "+bin+"/x before") || uninstalls() != runs {
+		t.Errorf("delete with a program aside and another at its name: %v", err)
+	}
+	for name, want := range map[string]string{"x": "mine", ".tend-kept-x": "old"} {
+		if b, err := os.ReadFile(filepath.Join(bin, name)); string(b) != want {
+			t.Errorf("%s: %q, %v, want %q", name, b, err, want)
+		}
+	}
+	os.RemoveAll(dir)
+	os.Remove(bin + "/x")
+	os.Remove(bin + "/.tend-kept-x")
+
+	// Killed before it had unpacked the new version's package.json, npm
+	// leaves no package of the name: all of it goes, but an alias stays, and
+	// so does a directory without a hidden copy beside it.
+	npmWriteFile(t, hidden+"/package.json", `{"name":"x","version":"0.9.0"}`)
+	npmWriteFile(t, dir+"/README", "")
+	if err := g.Delete(c, s, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	gone("delete after npm was killed unpacking", dir, hidden)
+	npmWriteFile(t, dir+"/README", "")
+	if err := g.Delete(c, s, struct{}{}); err != nil || !exists(dir+"/README") {
+		t.Errorf("a directory that is no package's: %v", err)
+	}
+	npmWriteFile(t, hidden+"/package.json", `{"name":"x","version":"0.9.0"}`)
+	npmWriteFile(t, dir+"/package.json", `{"name":"y","version":"1.0.0"}`)
+	if err := g.Delete(c, s, struct{}{}); err != nil || !exists(dir+"/package.json") {
+		t.Errorf("an alias beside a hidden copy: %v", err)
+	}
+	gone("delete beside an alias", hidden)
+	os.RemoveAll(dir)
 
 	// Deleted by hand but for its command, and npm gone: the link goes.
 	if err := os.Symlink("../lib/node_modules/x/x.js", bin+"/x"); err != nil {

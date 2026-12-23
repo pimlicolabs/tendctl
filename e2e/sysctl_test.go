@@ -280,9 +280,41 @@ sysctl "x" {
 			t.Fatalf("got %s", got)
 		}
 		// A secret: the plan shows its digest.
-		if want := (engine.FieldDiff{Attr: "value", Old: "", New: sysctlDigest("2001:db8::1")}); !slices.Contains(p.Changes[0].Diff, want) {
+		if want := (engine.FieldDiff{Attr: "value", Old: "", New: sysctlDigest("2001:0db8:0000:0000:0000:0000:0000:0001")}); !slices.Contains(p.Changes[0].Diff, want) {
 			t.Fatalf("diff %+v", p.Changes[0].Diff)
 		}
+	})
+}
+
+// A stable_secret in the usual short form applies, and the next plan is
+// empty: the kernel prints every digit of it. The interface is the test's
+// own, as a stable_secret cannot be unset.
+func TestSysctlStableSecretShortForm(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if !h.exists("/proc/sys/net/ipv6/conf/default/stable_secret") {
+			t.Skip("no IPv6")
+		}
+		if h.root("test -d /sys/module/dummy").Run() != nil {
+			// Adding the interface loads the module, which stays.
+			h.fixture("true", "modprobe -r dummy")
+		}
+		h.fixture("ip link add tend0 type dummy", "ip link del tend0")
+		cfg := func(value string) *graph.Graph {
+			return h.graph(`
+sysctl "x" {
+  key   = "net.ipv6.conf.tend0.stable_secret"
+  value = "` + value + `"
+}`)
+		}
+		if got := summary(h.apply(cfg("2001:db8:1234::5678"))); got != "sysctl.x:create" {
+			t.Fatalf("got %s", got)
+		}
+		wantLive(h, "net/ipv6/conf/tend0/stable_secret", "2001:0db8:1234:0000:0000:0000:0000:5678")
+		sysctlNoChange(t, h.plan(cfg("2001:0db8:1234:0000:0000:0000:0000:5678")))
+		if got := summary(h.apply(cfg("2001:db8:1:2:3:4:5:6"))); got != "sysctl.x:update" {
+			t.Fatalf("got %s", got)
+		}
+		wantLive(h, "net/ipv6/conf/tend0/stable_secret", "2001:0db8:0001:0002:0003:0004:0005:0006")
 	})
 }
 
@@ -376,7 +408,7 @@ func TestSysctlRejectedValues(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		for _, tc := range []struct{ key, path, value, want string }{
 			{"vm.mmap_rnd_bits", "vm/mmap_rnd_bits", "1024", `the kernel rejected "1024" for vm.mmap_rnd_bits`},
-			{"vm.swappiness", "vm/swappiness", "010", `the kernel set vm.swappiness to "8", not "010": give the value as /proc/sys prints it, in decimal, with every field`},
+			{"vm.swappiness", "vm/swappiness", "010", `the kernel reads "010" for vm.swappiness as octal or hexadecimal: give the value as /proc/sys prints it, in decimal`},
 			{"net.ipv4.ip_local_port_range", "net/ipv4/ip_local_port_range", "2000", `the kernel set net.ipv4.ip_local_port_range to "2000 `},
 			{"test.invalid", "test/invalid", "1", "no key test.invalid (/proc/sys/test/invalid does not exist): check its name, or load the module that provides it first, with a kernel_module in depends_on"},
 		} {
@@ -404,6 +436,102 @@ sysctl "x" {
 				t.Fatalf("%s: then %s", tc.key, got)
 			}
 		}
+	})
+}
+
+// A value in hexadecimal is refused before it is written. Written, it could
+// not be undone: the kernel takes no 0 for vm.dirty_bytes, and sets
+// vm.dirty_ratio to 0.
+func TestSysctlHexadecimal(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if got := live(h, "vm/dirty_bytes"); got != "0" {
+			t.Skipf("vm.dirty_bytes is %s", got)
+		}
+		ratio := keepLive(h, "vm/dirty_ratio")[0]
+		err := sysctlApplyErr(h, h.graph(`
+sysctl "x" {
+  key   = "vm.dirty_bytes"
+  value = "0x10000000"
+}`))
+		if want := `the kernel reads "0x10000000" for vm.dirty_bytes as octal or hexadecimal: give the value as /proc/sys prints it, in decimal`; err == nil || !strings.HasSuffix(err.Error(), want) {
+			t.Errorf("error %v, want %q", err, want)
+		}
+		wantLive(h, "vm/dirty_bytes", "0")
+		wantLive(h, "vm/dirty_ratio", ratio)
+	})
+}
+
+// Writing ip_forward sets conf.all.accept_redirects to its opposite: a
+// sysctl the config has for it keeps its value, whichever comes first, also
+// when it has nothing to change.
+func TestSysctlKeepsOtherKeys(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const forward, redirects = "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects"
+		keepLive(h, forward, redirects)
+		sysctl := func(name, key, value string) string {
+			return fmt.Sprintf("\nsysctl %q {\n  key   = %q\n  value = %q\n}\n", name, key, value)
+		}
+		forwarding := func(value string) string { return sysctl("forwarding", "net.ipv4.ip_forward", value) }
+		noRedirects := sysctl("no_redirects", "net.ipv4.conf.all.accept_redirects", "0")
+		for _, tc := range []struct {
+			name string
+			cfg  func(value string) string
+		}{
+			{"no_redirects first", func(v string) string { return noRedirects + forwarding(v) }},
+			{"forwarding first", func(v string) string { return forwarding(v) + noRedirects }},
+		} {
+			// A host that forwards.
+			h.sh("echo 0 > /proc/sys/" + forward + " && echo 1 > /proc/sys/" + forward)
+			wantLive(h, redirects, "0")
+			for _, value := range []string{"0", "1", "0"} {
+				g := h.graph(tc.cfg(value))
+				if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err != nil {
+					t.Fatalf("%s: %v", tc.name, err)
+				}
+				if f, r := live(h, forward), live(h, redirects); f != value || r != "0" {
+					t.Errorf("%s: with forwarding %s, ip_forward is %s and accept_redirects %s", tc.name, value, f, r)
+				}
+				if p := h.plan(g); !p.Empty() || p.HasDrift() {
+					t.Errorf("%s: with forwarding %s, then %s, drift %+v", tc.name, value, summary(p), p.Drift)
+				}
+			}
+			h.apply(h.graph(""))
+		}
+	})
+}
+
+// Two keys that are one variable, and two of which the kernel keeps one:
+// the write of one is not undone for the other.
+func TestSysctlTiedKeys(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		if got := live(h, "vm/dirty_bytes"); got != "0" {
+			t.Skipf("vm.dirty_bytes is %s", got)
+		}
+		keepLive(h, "net/ipv4/ip_forward", "net/ipv4/conf/all/accept_redirects", "vm/dirty_ratio")
+		h.sh("echo 0 > /proc/sys/net/ipv4/ip_forward")
+		h.apply(h.graph(`
+sysctl "forward" {
+  key   = "net.ipv4.ip_forward"
+  value = "1"
+}
+
+sysctl "all" {
+  key   = "net.ipv4.conf.all.forwarding"
+  value = "1"
+}
+
+sysctl "bytes" {
+  key   = "vm.dirty_bytes"
+  value = "268435456"
+}
+
+sysctl "ratio" {
+  key   = "vm.dirty_ratio"
+  value = "0"
+}`))
+		wantLive(h, "net/ipv4/ip_forward", "1")
+		wantLive(h, "vm/dirty_bytes", "268435456")
+		wantLive(h, "vm/dirty_ratio", "0")
 	})
 }
 
@@ -603,13 +731,8 @@ func TestSysctlPlanChecks(t *testing.T) {
 			"kernel.random.boot_id": "kernel.random.boot_id is read-only",
 			"net.ipv4.route.flush":  "net.ipv4.route.flush is write-only: writing it triggers an action rather than setting a value; use an exec resource",
 			"net.ipv4.conf":         "net.ipv4.conf is a directory of keys",
-		}
-		// Write-only where the kernel gives it mode 0200; EL8's kernel gives
-		// it 0644, and it then reads as the value last written.
-		if mode := sysctlOut(h, "stat -c %a /proc/sys/vm/drop_caches"); mode == "200\n" {
-			checks["vm.drop_caches"] = "vm.drop_caches is write-only: writing it triggers an action rather than setting a value; use an exec resource"
-		} else {
-			t.Logf("vm.drop_caches has mode %s", mode)
+			// EL8's kernel lets it be read, as the value last written.
+			"vm.drop_caches": "vm.drop_caches is write-only: writing it triggers an action rather than setting a value; use an exec resource",
 		}
 		for key, want := range checks {
 			g := h.graph(`

@@ -612,7 +612,7 @@ func (snapImpl) Delete(c *resource.Ctx, s *SnapPackageSpec, _ struct{}) error {
 			return err
 		}
 		if remains {
-			return fmt.Errorf("snapd is needed to remove snap_package %q: remove it before snapd (depends_on), or forget it (on_remove = \"forget\")", s.Name)
+			return fmt.Errorf("snapd is needed to remove snap_package %q: remove it before snapd (depends_on), or forget it with a removed block (on_remove = \"forget\")", s.Name)
 		}
 		return nil
 	}

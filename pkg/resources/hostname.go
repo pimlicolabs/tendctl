@@ -84,8 +84,8 @@ func (hostnameImpl) Setting(*resource.Ctx, *HostnameSpec) bool { return true }
 // unique. A changed name is then an update, never a replace.
 func (hostnameImpl) ID(*HostnameSpec) string { return "hostname" }
 
-// ManagedPaths keeps /etc/hostname from a purging directory.
-func (hostnameImpl) ManagedPaths(*resource.Ctx, *HostnameSpec) ([]string, error) {
+// OwnedFiles keeps /etc/hostname from a purging directory.
+func (hostnameImpl) OwnedFiles(*resource.Ctx, *HostnameSpec) ([]string, error) {
 	return []string{etcHostname}, nil
 }
 

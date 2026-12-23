@@ -157,9 +157,10 @@ type item struct {
 	// setting: the spec sets a value the host always has.
 	setting bool
 	// imp is the import that covers the resource, or nil; claim is set when
-	// it takes over what a resource.Matcher type matched.
+	// it takes over what a resource.Matcher type matched: the spec that
+	// matched it, the item's own or its record's.
 	imp   *resource.Import
-	claim bool
+	claim any
 	// ownership is what the record gets. For one created after deleteFirst
 	// was deleted, apply decides: what is left there then is adopted.
 	ownership state.Ownership
@@ -202,6 +203,7 @@ type planned struct {
 	late    []*state.Record
 	actions map[string]Action // delete/forget action per record key
 	deleted map[*state.Record]bool
+	left    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
 }
 
 // holds reports whether a resource in the config has path on the host by now.
@@ -221,7 +223,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// Decode everything first: directories that purge need every managed
 	// path before they are read.
 	items := make([]*item, 0, len(ordered))
-	c.Managed, c.Secret, c.Declared = map[string]bool{}, map[string]bool{}, map[string]any{}
+	c.Managed, c.Secret, c.Declared, c.Forgotten = map[string]bool{}, map[string]bool{}, map[string]any{}, map[string]bool{}
 	// ids maps "<type> <id>" to the address that manages it: two resources
 	// with one identity would rewrite each other on every apply.
 	ids := map[string]string{}
@@ -255,6 +257,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			c.Secret[p] = true
 		}
 		items = append(items, it)
+	}
+	if err := checkFiles(c, items); err != nil {
+		return nil, err
 	}
 	if err := checkNeeds(items, ids); err != nil {
 		return nil, err
@@ -306,7 +311,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		key := rec.Type + " " + rec.ID
 		if t, ok := e.Registry[rec.Type]; ok && forgets(rec) && c.Declared[key] == nil {
 			if spec, err := t.Decode(rec.Spec); err == nil && !t.IsSetting(c, spec) {
-				c.Declared[key] = spec
+				c.Declared[key], c.Forgotten[key] = spec, true
 			}
 		}
 	}
@@ -379,6 +384,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			return nil, fmt.Errorf("%s: %w", addr, err)
 		}
 		base := Change{Address: addr, Type: it.res.Type, ID: it.id, Setting: it.setting}
+		shown := func(o map[string]any) map[string]any { return it.typ.Conceal(c, it.spec, it.spec, o) }
 		// Only what is there and found by its ID is adopted; an import, or
 		// tend's own mark on what a Matcher type manages, makes it owned.
 		adopts := it.exists && !it.setting && !it.typ.NeedsImport()
@@ -392,13 +398,13 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		case it.rec == nil:
 			ch := base
 			ch.Action, ch.Adopt, ch.Import = Create, it.ownership == state.Adopted, imports
-			ch.Diff = diff(it.live, it.desired, nil)
+			ch.Diff = diff(shown(it.live), shown(it.desired), nil)
 			it.change = &ch
 		case it.rec.ID != it.id:
 			ch := base
-			ch.Action, ch.OldID = Replace, it.rec.ID
+			ch.Action, ch.OldID = Replace, it.typ.ConcealID(c, it.rec)
 			ch.Adopt, ch.Import = it.ownership == state.Adopted, imports
-			ch.Diff = diff(it.live, it.desired, nil)
+			ch.Diff = diff(shown(it.live), shown(it.desired), nil)
 			it.change = &ch
 			// Old and new identities that can overlap on the host: the old
 			// record goes first, so the new resource takes the host as the
@@ -413,7 +419,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			// until now, whose ownership begins here.
 			wasSetting := e.isSetting(c, it.rec)
 			adopting := it.ownership == state.Adopted && wasSetting
-			importing := it.claim || (imports && it.rec.Ownership == state.Adopted)
+			importing := it.claim != nil || (imports && it.rec.Ownership == state.Adopted)
 			if it.exists && !it.setting && !wasSetting && !importing {
 				it.ownership = it.rec.Ownership
 			}
@@ -422,7 +428,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				p.Drift = append(p.Drift, Drift{Address: addr, ID: it.id, Gone: true})
 				ch := base
 				ch.Action = Create
-				ch.Diff = diff(nil, it.desired, nil)
+				ch.Diff = diff(nil, shown(it.desired), nil)
 				it.change, it.recreate = &ch, true
 				break
 			}
@@ -435,14 +441,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				// when absent is switched off. Create makes it exist.
 				ch := base
 				ch.Action = Update
-				ch.Diff = diff(nil, it.desired, nil)
+				ch.Diff = diff(nil, shown(it.desired), nil)
 				it.change, it.recreate = &ch, true
 				break
 			}
 			// An ignored attribute is still changed when the config changed
 			// it.
 			ignored := func(attr string) bool { return ignoredUnchanged(lc, attr, it.desired, it.rec.Observed) }
-			if d := diff(it.live, it.desired, ignored); len(d) > 0 {
+			if d := diff(shown(it.live), shown(it.desired), ignored); len(d) > 0 {
 				ch := base
 				ch.Action, ch.Diff = Update, d
 				it.change = &ch
@@ -486,6 +492,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	removal := func(rec *state.Record) (Change, error) {
 		ch := Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: Delete,
 			Ownership: rec.Ownership, Setting: e.isSetting(c, rec)}
+		if t, ok := e.Registry[rec.Type]; ok {
+			ch.ID = t.ConcealID(c, rec)
+		}
 		on := onRemove(rec)
 		switch {
 		case on == graph.OnRemoveForget:
@@ -679,27 +688,67 @@ func setImports(g *graph.Graph, st *state.State, items []*item) error {
 }
 
 // match looks for what a resource.Matcher type's item looks like on the
-// host, when nothing there carries its ID. An import takes it over, so the
-// item goes on as if it existed; without one it is a problem: tend cannot
-// know whether it is the same thing, and creating another would do twice
-// what the config says once.
+// host, when nothing there carries its ID: as its record has it, which is
+// what tend made when someone took the ID away by hand, then as the config
+// has it. An import takes it over, so the item goes on as if it existed;
+// without one it is a problem: tend cannot know whether it is the same
+// thing, and creating another would do twice what the config says once.
 func match(c *resource.Ctx, it *item, p *Plan) error {
-	live, err := it.typ.Match(c, it.spec, it.imp)
-	if err != nil || live == nil {
-		return err
-	}
-	if it.imp != nil {
-		it.live, it.exists, it.claim = live, true, true
+	if !it.typ.NeedsImport() {
 		return nil
 	}
-	addr := it.res.Address()
-	p.Problems = append(p.Problems, Problem{Address: addr, Message: fmt.Sprintf(
-		`the host already has one like it that tend does not manage. To take it over, add
+	recorded, imp := lostSpec(c, it), it.imp
+	if recorded != nil && imp == nil && len(it.rec.Lifecycle.IgnoreChanges) > 0 {
+		// What was ignored may not be as recorded: look as an import does.
+		imp = &resource.Import{}
+	}
+	for _, try := range []struct {
+		spec any
+		imp  *resource.Import
+	}{{recorded, imp}, {it.spec, it.imp}} {
+		if try.spec == nil {
+			continue
+		}
+		live, err := it.typ.Match(c, try.spec, try.imp)
+		if err != nil {
+			return err
+		}
+		if live == nil {
+			continue
+		}
+		if it.imp != nil {
+			it.live, it.exists, it.claim = live, true, try.spec
+			return nil
+		}
+		addr := it.res.Address()
+		p.Problems = append(p.Problems, Problem{Address: addr, Message: fmt.Sprintf(
+			`the host already has one like it that tend does not manage. To take it over, add
   import {
     to = %s
   }
 or run tend import %s. Otherwise delete it from the host.`, addr, shellQuote(addr))})
+		return nil
+	}
 	return nil
+}
+
+// lostSpec is the spec it was last applied with, when the host has nothing
+// with the ID that gave it, or nil. An item whose ID the config changed is
+// new, but what it replaces is there as long as no one took its ID away.
+func lostSpec(c *resource.Ctx, it *item) any {
+	if it.rec == nil {
+		return nil
+	}
+	spec, err := it.typ.Decode(it.rec.Spec)
+	if err != nil {
+		return nil
+	}
+	if it.rec.ID != it.id {
+		if _, there, err := it.typ.Read(c, spec); err == nil && there {
+			return nil
+		}
+	}
+	return spec
 }
 
 // undecided says how to decide about rec, a resource tend adopted, which
@@ -861,8 +910,8 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 // the last apply and the resource as it is now, and whether it exists now.
 // Both are read under the spec of the last apply, so a spec that starts or
 // stops observing an attribute changes nothing on the host, and both are
-// shown as the new spec shows them (resource.Concealer), so a value the new
-// spec hides never appears. The new spec's reading is used when the stored
+// shown as the config lets a plan show them now (resource.Concealer), so a
+// value it hides never appears. The new spec's reading is used when the stored
 // spec does not decode, equals the new spec once normalized, or cannot be
 // read; and its values, when the resource is absent under the stored spec.
 // Drift is a report: an obsolete spec must never fail a plan.
@@ -873,13 +922,13 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 // the update of a purging directory or of a repository that owns what is in
 // it, not a change outside tend.
 func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[string]any) (was, now map[string]any, exists bool) {
-	was, now, exists = it.rec.Observed, it.live, it.exists
 	spec, specChanged := it.spec, false
 	if !bytes.Equal(it.rec.Spec, it.res.Spec) {
 		if old, err := it.typ.Decode(it.rec.Spec); err == nil && !reflect.DeepEqual(old, it.spec) {
 			spec, specChanged = old, true
 		}
 	}
+	was, now, exists = it.typ.Conceal(c, spec, it.spec, it.rec.Observed), it.typ.Conceal(c, it.spec, it.spec, it.live), it.exists
 	view := lastView(c, it.id, kept, declared)
 	if !specChanged && view == c {
 		return
@@ -888,13 +937,10 @@ func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[str
 	if err != nil {
 		return
 	}
-	if specChanged {
-		was, live = it.typ.Conceal(spec, it.spec, was), it.typ.Conceal(spec, it.spec, live)
-	}
 	if !ok {
 		return was, now, false
 	}
-	return was, live, true
+	return was, it.typ.Conceal(c, spec, it.spec, live), true
 }
 
 // lastView is c with the paths in kept under path managed again and the

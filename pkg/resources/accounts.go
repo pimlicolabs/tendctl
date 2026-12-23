@@ -1,10 +1,13 @@
 package resources
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -80,47 +83,129 @@ func parseEntry(db, key, out string, fields int) ([]string, error) {
 // deletes the group of the user's name when it is the user's primary group
 // and has no other members (USERGROUPS_ENAB, on every supported host), and
 // has no option to keep it. With keepGroup, that group comes back as it was
-// just before: its gid, and the password and administrators of its
-// /etc/gshadow entry, which groupadd does not set. It must outlive the
-// user, as one that was there before the user or one a group resource
-// manages.
+// just before (keptGroup). It must outlive the user, as one that was there
+// before the user or one a group resource manages. A removal that stopped
+// halfway is finished by the next one, whatever keepGroup says by then.
 func userdel(c *resource.Ctx, name string, keepGroup bool) error {
-	var gid int
-	var kept bool
-	var shadow []string
-	if keepGroup {
-		var err error
-		if gid, kept, err = groupGID(c, name); err != nil {
-			return err
-		}
-		if kept {
-			if shadow, _, err = getentEntry(c, "gshadow", name, 4); err != nil {
+	// With the user gone, an earlier removal's record is the one that counts.
+	_, exists, err := readPasswd(c, name)
+	if err != nil {
+		return err
+	}
+	if exists {
+		var g *keptGroup
+		if keepGroup {
+			if g, err = readKeptGroup(c, name); err != nil {
 				return err
 			}
 		}
+		if err := saveKeptGroup(c, name, g); err != nil {
+			return err
+		}
 	}
-	_, err := c.Exec("userdel", name)
+	_, err = c.Exec("userdel", name)
 	var exit *exec.ExitError
 	if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 6) {
 		return err
 	}
-	if !kept {
-		return nil
-	}
-	if _, ok, err := groupGID(c, name); err != nil || ok {
-		return err
-	}
-	if _, err := c.Exec("groupadd", "--gid", strconv.Itoa(gid), name); err != nil {
-		return fmt.Errorf("userdel deleted the group %s (gid %d) with the user, and putting it back failed: %w", name, gid, err)
-	}
-	if shadow == nil {
-		return nil // a host without /etc/gshadow
-	}
-	return restoreGroupShadow(c, name, shadow)
+	_, err = putGroupBack(c, name, nil)
+	return err
 }
 
-// restoreGroupShadow gives the group groupadd just put back the password
-// and administrators of saved, its /etc/gshadow entry before userdel. Its
+// keptGroup is a group as it was just before userdel deleted the user of its
+// name: its gid, and its /etc/gshadow entry, whose password and
+// administrators groupadd does not set. It is kept in a file of tend's data
+// directory until the group is back: once userdel ran, nothing on the host
+// tells the gid.
+type keptGroup struct {
+	GID int `json:"gid"`
+	// Shadow is nil on a host without /etc/gshadow.
+	Shadow []string `json:"shadow,omitempty"`
+}
+
+func keptGroupPath(c *resource.Ctx, name string) string {
+	return filepath.Join(c.DataDir, "user-"+name+"-group.json")
+}
+
+// readKeptGroup reads the group name on the host, nil when there is none.
+func readKeptGroup(c *resource.Ctx, name string) (*keptGroup, error) {
+	gid, ok, err := groupGID(c, name)
+	if err != nil || !ok {
+		return nil, err
+	}
+	shadow, _, err := getentEntry(c, "gshadow", name, 4)
+	if err != nil {
+		return nil, err
+	}
+	return &keptGroup{GID: gid, Shadow: shadow}, nil
+}
+
+// saveKeptGroup saves g as the group name to put back, readable by root
+// alone; nil removes the record.
+func saveKeptGroup(c *resource.Ctx, name string, g *keptGroup) error {
+	if g == nil {
+		if err := os.Remove(keptGroupPath(c, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	raw, err := json.Marshal(g)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(c.DataDir, 0o700); err != nil {
+		return err
+	}
+	self := meta{Mode: "0600", Owner: userName(uint32(os.Getuid())), Group: groupName(uint32(os.Getgid()))}
+	return writeFile(keptGroupPath(c, name), raw, self, nil, "")
+}
+
+// putGroupBack makes the group name again as saveKeptGroup saved it, if it
+// did, and removes the record; made tells whether it made the group. A gid
+// that is not nil is the one the config sets, and replaces the saved one. A
+// group of that name with another gid than the record's was made since, and
+// is left alone.
+func putGroupBack(c *resource.Ctx, name string, gid *int) (made bool, err error) {
+	raw, err := os.ReadFile(keptGroupPath(c, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var kept keptGroup
+	if err := json.Unmarshal(raw, &kept); err != nil {
+		return false, fmt.Errorf("%s: %w", keptGroupPath(c, name), err)
+	}
+	now, exists, err := groupGID(c, name)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		was := kept.GID
+		if gid != nil && *gid != was {
+			// Saved first: should the rest fail, the next run knows the
+			// group by its gid.
+			kept.GID = *gid
+			if err := saveKeptGroup(c, name, &kept); err != nil {
+				return false, err
+			}
+		}
+		if _, err := c.Exec("groupadd", "--gid", strconv.Itoa(kept.GID), name); err != nil {
+			return false, fmt.Errorf("userdel deleted the group %s (gid %d) with the user, and putting it back failed: %w\nApply again, or make the group by hand, with any gid", name, was, err)
+		}
+		now = kept.GID
+	}
+	if now == kept.GID && kept.Shadow != nil {
+		if err := restoreGroupShadow(c, name, kept.Shadow); err != nil {
+			return false, err
+		}
+	}
+	return !exists, saveKeptGroup(c, name, nil)
+}
+
+// restoreGroupShadow gives the group groupadd put back the password and
+// administrators of saved, its /etc/gshadow entry before userdel. Its
 // members were none: userdel deletes only a group with no other member.
 func restoreGroupShadow(c *resource.Ctx, name string, saved []string) error {
 	now, ok, err := getentEntry(c, "gshadow", name, 4)

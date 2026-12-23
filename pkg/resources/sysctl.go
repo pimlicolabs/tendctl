@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,7 +22,7 @@ import (
 // SysctlSpec is a kernel parameter.
 type SysctlSpec struct {
 	Key   string `hcl:"key" json:"key" doc:"The key, as sysctl -a prints it: \"vm.swappiness\", or \"net.ipv4.conf.eth0/100.forwarding\", where a slash is a dot inside a name. The slash form, \"net/ipv4/conf/eth0.100/forwarding\", is accepted too."`
-	Value string `hcl:"value" json:"value" doc:"The value as /proc/sys prints it, with every field of a multi-value key, such as \"1024 65000\", and numbers in decimal. Runs of whitespace count as one space. For a secret key, net.ipv4.tcp_fastopen_key or a stable_secret, plans show only its SHA-256 and the drop-in is readable by root alone: pass it with env() or a variable."`
+	Value string `hcl:"value" json:"value" doc:"The value as /proc/sys prints it, with every field of a multi-value key, such as \"1024 65000\", and numbers in decimal. Runs of whitespace count as one space. A stable_secret can have any form of an IPv6 address. For a secret key, net.ipv4.tcp_fastopen_key or a stable_secret, plans show only its SHA-256 and the drop-in is readable by root alone: pass it with env() or a variable."`
 }
 
 func (s *SysctlSpec) Normalize() error {
@@ -33,7 +34,10 @@ func (s *SysctlSpec) Normalize() error {
 		return errors.New("kernel.hostname is the host's name: use a hostname resource")
 	}
 	s.Key = key
-	s.Value, err = sysctlValue(s.Value)
+	if s.Value, err = sysctlValue(s.Value); err != nil {
+		return err
+	}
+	s.Value, err = sysctlSecretForm(key, s.Value)
 	return err
 }
 
@@ -127,10 +131,46 @@ func (s *SysctlSpec) dropIn() string { return s.Key + " = " + s.Value + "\n" }
 // sysctlSecret reports whether a key's value is a secret, which the kernel
 // lets root alone read (mode 0600): the key TCP Fast Open cookies are made
 // with, and the one IPv6 stable-privacy addresses are made with.
-func sysctlSecret(key string) bool {
+func sysctlSecret(key string) bool { return key == tfoKey || isStableSecret(key) }
+
+const tfoKey = "net.ipv4.tcp_fastopen_key"
+
+func isStableSecret(key string) bool {
 	parts := strings.Split(key, ".")
-	return key == "net.ipv4.tcp_fastopen_key" ||
-		len(parts) == 5 && parts[0] == "net" && parts[1] == "ipv6" && parts[2] == "conf" && parts[4] == "stable_secret"
+	return len(parts) == 5 && parts[0] == "net" && parts[1] == "ipv6" && parts[2] == "conf" && parts[4] == "stable_secret"
+}
+
+var (
+	tfoKeys  = regexp.MustCompile(`^[0-9a-f]{1,8}(-[0-9a-f]{1,8}){3}(,[0-9a-f]{1,8}(-[0-9a-f]{1,8}){3})?$`)
+	tfoGroup = regexp.MustCompile(`[0-9a-f]+`)
+)
+
+// sysctlSecretForm returns the value of a secret key as the kernel prints
+// it, every digit written out and in lower case, and that of another key as
+// it is. Plans compare digests of a secret, and an error shows no more of
+// it: neither would tell that only the form differs.
+func sysctlSecretForm(key, v string) (string, error) {
+	switch {
+	case isStableSecret(key):
+		addr, err := netip.ParseAddr(v)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", errors.New("value must be an IPv6 address without a zone")
+		}
+		return addr.StringExpanded(), nil
+	case key == tfoKey:
+		v = strings.ToLower(v)
+		if !tfoKeys.MatchString(v) {
+			return "", errors.New(`value must be a key as /proc/sys prints it, four groups of eight hexadecimal digits joined by "-", or two such keys joined by ","`)
+		}
+		return tfoGroup.ReplaceAllStringFunc(v, func(g string) string { return strings.Repeat("0", 8-len(g)) + g }), nil
+	}
+	return v, nil
+}
+
+// isValue reports whether v, as a file sets it, gives the key s.Value.
+func (s *SysctlSpec) isValue(v string) bool {
+	form, err := sysctlSecretForm(s.Key, sysctlFields(v))
+	return err == nil && form == s.Value
 }
 
 // shown is a value of the key, or a drop-in's content, as plans, state and
@@ -156,7 +196,7 @@ type sysctlImpl struct{}
 
 // Sysctl manages a kernel parameter.
 var Sysctl = resource.Define[SysctlSpec, sysctlObserved, struct{}]("sysctl",
-	"A kernel parameter: its live value in /proc/sys, and a drop-in, /etc/sysctl.d/tend-<key>.conf, that sets it at boot, over the files that sort before it. An apply fails when a file applied after the drop-in sets the key to another value: one sorting after it, ufw's sysctl file while ufw is enabled, or, where tuned is installed, /etc/sysctl.conf, which tuned applies last at each start. A key that a module provides, such as net.bridge.bridge-nf-call-iptables, needs the module loaded first: a kernel_module in depends_on. Removing it deletes the drop-in; the live value stays until something sets it, such as the next boot.",
+	"A kernel parameter: its live value in /proc/sys, and a drop-in, /etc/sysctl.d/tend-<key>.conf, that sets it at boot, over the files that sort before it. An apply fails when a file applied after the drop-in sets the key to another value: one sorting after it, ufw's sysctl file while ufw is enabled, or, where tuned is installed, /etc/sysctl.conf, which tuned applies last at each start. A key that a module provides, such as net.bridge.bridge-nf-call-iptables, needs the module loaded first: a kernel_module in depends_on. When setting the value makes the kernel change the key of another sysctl in the config, as net.ipv4.ip_forward does net.ipv4.conf.all.accept_redirects, that one is put back in the same apply. Removing it deletes the drop-in; the live value stays until something sets it, such as the next boot.",
 	false, sysctlImpl{})
 
 func (sysctlImpl) ID(s *SysctlSpec) string { return s.Key }
@@ -164,23 +204,27 @@ func (sysctlImpl) ID(s *SysctlSpec) string { return s.Key }
 // Setting: every key has a value.
 func (sysctlImpl) Setting(*resource.Ctx, *SysctlSpec) bool { return true }
 
-// ManagedPaths keeps the drop-in from a purging directory.
-func (sysctlImpl) ManagedPaths(c *resource.Ctx, s *SysctlSpec) ([]string, error) {
+// OwnedFiles keeps the drop-in from a purging directory.
+func (sysctlImpl) OwnedFiles(c *resource.Ctx, s *SysctlSpec) ([]string, error) {
 	return []string{s.dropInPath()}, nil
 }
 
 // readLive reads a key's live value; ok is false when the key does not
 // exist. A key without a value yet, which the kernel reads as EIO, such as
 // an unset net.ipv6.conf.default.stable_secret, has the value "". A key that
-// cannot hold a value fails.
+// cannot hold a value fails: vm.drop_caches by its name, as EL8's kernel lets
+// it be read, as the number last written.
 func readLive(s *SysctlSpec) (value string, ok bool, err error) {
+	if s.Key == "vm.drop_caches" {
+		return "", false, writeOnly(s)
+	}
 	path := s.procPath()
 	b, err := os.ReadFile(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
 		return "", false, nil
 	case errors.Is(err, syscall.EACCES):
-		return "", false, fmt.Errorf("%s is write-only: writing it triggers an action rather than setting a value; use an exec resource", s.Key)
+		return "", false, writeOnly(s)
 	case errors.Is(err, syscall.EISDIR):
 		return "", false, fmt.Errorf("%s is a directory of keys", s.Key)
 	case errors.Is(err, syscall.EIO):
@@ -196,6 +240,10 @@ func readLive(s *SysctlSpec) (value string, ok bool, err error) {
 		return "", false, fmt.Errorf("%s is read-only", s.Key)
 	}
 	return sysctlFields(string(b)), true, nil
+}
+
+func writeOnly(s *SysctlSpec) error {
+	return fmt.Errorf("%s is write-only: writing it triggers an action rather than setting a value; use an exec resource", s.Key)
 }
 
 func noKey(s *SysctlSpec) error {
@@ -231,10 +279,27 @@ func writeLive(s *SysctlSpec, value string) error {
 // key: it makes one at random when a server first needs it.
 const tfoNoKey = "00000000-00000000-00000000-00000000"
 
+var (
+	sysctlDecimal = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
+	sysctlBased   = regexp.MustCompile(`^-?0[0-9xX]`)
+)
+
+// otherBase reports whether value has a field in octal or hexadecimal ("010",
+// "0x1") for a key that reads as before. Only a key that prints plain
+// decimal numbers counts: a CPU mask prints leading zeros itself.
+func otherBase(before, value string) bool {
+	fields := strings.Fields(before)
+	return len(fields) > 0 &&
+		!slices.ContainsFunc(fields, func(f string) bool { return !sysctlDecimal.MatchString(f) }) &&
+		slices.ContainsFunc(strings.Fields(value), sysctlBased.MatchString)
+}
+
 // setLive makes the key's live value s.Value. A value the kernel reads
-// otherwise than written, such as "010" (octal) or one field of two, is one
-// nobody asked for: the value before is put back, and it fails.
-func setLive(s *SysctlSpec) error {
+// otherwise than written is one nobody asked for. One in another base fails
+// before it is written, as the write could not always be undone: the kernel
+// takes no 0 for vm.dirty_bytes, which sets vm.dirty_ratio to 0. After
+// another, such as one field of two, the value before is put back.
+func setLive(c *resource.Ctx, s *SysctlSpec) error {
 	before, ok, err := readLive(s)
 	if err != nil {
 		return err
@@ -242,10 +307,11 @@ func setLive(s *SysctlSpec) error {
 	if !ok {
 		return noKey(s)
 	}
-	if err := writeLive(s, s.Value); err != nil {
-		return err
+	if otherBase(before, s.Value) {
+		return fmt.Errorf("the kernel reads %q for %s as octal or hexadecimal: give the value as /proc/sys prints it, in decimal", s.Value, s.Key)
 	}
-	got, _, err := readLive(s)
+	others := otherSysctls(c, s)
+	got, err := writeAlone(s, s.Value, others)
 	if err != nil || got == s.Value {
 		return err
 	}
@@ -254,10 +320,67 @@ func setLive(s *SysctlSpec) error {
 		// Written back, zeros would be a key anyone knows.
 		return err
 	}
-	if rerr := writeLive(s, before); rerr != nil {
+	if _, rerr := writeAlone(s, before, others); rerr != nil {
 		return fmt.Errorf("%w; and put back %q: %w", err, s.shown(before), rerr)
 	}
 	return err
+}
+
+// otherSysctl is a sysctl of the config and its key's live value.
+type otherSysctl struct {
+	spec  *SysctlSpec
+	value string
+}
+
+// otherSysctls returns the config's sysctls but s that have a live value.
+// One whose key cannot be read is its own resource's to report.
+func otherSysctls(c *resource.Ctx, s *SysctlSpec) []otherSysctl {
+	var others []otherSysctl
+	for _, id := range slices.Sorted(maps.Keys(c.Declared)) {
+		o, ok := c.Declared[id].(*SysctlSpec)
+		if !ok || o.Key == s.Key {
+			continue
+		}
+		if v, _, err := readLive(o); err == nil && v != "" {
+			others = append(others, otherSysctl{o, v})
+		}
+	}
+	return others
+}
+
+// writeAlone writes value to the key, puts back the others the kernel
+// changed along with it, and returns the key's value then. Writing
+// net.ipv4.ip_forward, for one, sets net.ipv4.conf.all.accept_redirects to
+// its opposite, and a sysctl whose turn has passed, or that has nothing to
+// change, would not set it again.
+func writeAlone(s *SysctlSpec, value string, others []otherSysctl) (got string, err error) {
+	if err := writeLive(s, value); err != nil {
+		return "", err
+	}
+	if got, _, err = readLive(s); err != nil {
+		return "", err
+	}
+	for _, o := range others {
+		now, ok, err := readLive(o.spec)
+		// One the write gave the value the config has for it is as it
+		// should be, such as the same variable under its other key.
+		if err != nil || !ok || now == o.value || now == o.spec.Value {
+			continue
+		}
+		if err := writeLive(o.spec, o.value); err != nil {
+			return "", fmt.Errorf("put back %s, which %s changed: %w", o.spec.Key, s.Key, err)
+		}
+		// Of two keys that cannot both have their value, such as
+		// vm.dirty_bytes and vm.dirty_ratio, this one's turn it is.
+		if again, _, err := readLive(s); err != nil {
+			return "", err
+		} else if again != got {
+			if err := writeLive(s, value); err != nil {
+				return "", err
+			}
+		}
+	}
+	return got, nil
 }
 
 func (sysctlImpl) Read(c *resource.Ctx, s *SysctlSpec) (sysctlObserved, bool, error) {
@@ -333,7 +456,7 @@ func (i sysctlImpl) Update(c *resource.Ctx, s *SysctlSpec, cur sysctlObserved, _
 		return err
 	}
 	if cur.Value != want.Value {
-		if err := setLive(s); err != nil {
+		if err := setLive(c, s); err != nil {
 			return err
 		}
 	}
@@ -359,6 +482,9 @@ func writeDropIn(s *SysctlSpec) error {
 // Delete deletes the drop-in, so the next boot gives the key what other
 // files say, and leaves the live value.
 func (sysctlImpl) Delete(c *resource.Ctx, s *SysctlSpec, _ struct{}) error {
+	if leftToAnother(c, s.dropInPath()) {
+		return nil
+	}
 	return removeFile(s.dropInPath())
 }
 
@@ -405,7 +531,7 @@ func sysctlGuard(root string, s *SysctlSpec) error {
 			file, value = later[name], v
 		}
 	}
-	if file != "" && sysctlFields(value) != s.Value {
+	if file != "" && !s.isValue(value) {
 		return fmt.Errorf("%s sets %s = %q and is applied after tend's drop-in at boot: remove that line, or mask the file with a symlink to /dev/null at /etc/sysctl.d/%s", file, s.Key, s.shown(value), filepath.Base(file))
 	}
 	if err := tunedGuard(root, s); err != nil {
@@ -436,7 +562,7 @@ func tunedGuard(root string, s *SysctlSpec) error {
 	if err != nil {
 		return err
 	}
-	if v, ok := sysctlSetting(conf, s.Key); ok && sysctlFields(v) != s.Value {
+	if v, ok := sysctlSetting(conf, s.Key); ok && !s.isValue(v) {
 		return fmt.Errorf("/etc/sysctl.conf sets %s = %q and tuned applies it at each start, after tend's drop-in: remove that line there", s.Key, s.shown(v))
 	}
 	return nil
@@ -501,7 +627,7 @@ func ufwGuard(root string, s *SysctlSpec) error {
 	if err != nil || !ok {
 		return err
 	}
-	if v, ok := sysctlSetting(content, s.Key); ok && sysctlFields(v) != s.Value {
+	if v, ok := sysctlSetting(content, s.Key); ok && !s.isValue(v) {
 		return fmt.Errorf("%s sets %s = %q and ufw applies it at each start, after tend's drop-in: remove that line there", file, s.Key, s.shown(v))
 	}
 	return nil

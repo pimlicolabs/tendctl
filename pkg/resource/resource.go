@@ -48,10 +48,18 @@ type Ctx struct {
 	// replaced resource is deleted first (DeleteBeforeReplace), the resource
 	// itself is not in it, but in Replacement.
 	Declared map[string]any
+	// Forgotten holds the keys of Declared that a forgotten record alone
+	// has: what it describes stays on the host, and no apply changes it.
+	Forgotten map[string]bool
 	// Replacement is the decoded spec of the resource that is created right
 	// after the record being deleted, or nil: a file_line whose replacement
-	// wants the same line leaves it where it is.
+	// finds its line leaves it where it is.
 	Replacement any
+	// Left is set by a Delete that leaves what the record made to a resource
+	// in the config, which goes on with it. The record then stays until the
+	// apply has made every resource: a failure before that does not forget
+	// that it is tend's, and the next apply runs the Delete again.
+	Left bool
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
 	once   map[string]error
@@ -237,8 +245,20 @@ type Need struct {
 	Type, ID, What string
 }
 
-// PathKeeper is implemented by types whose ID is not a path but which write
-// or keep files at host paths: edited files, drop-ins, mount points, programs.
+// FileOwner is implemented by types that write whole files, at their ID or
+// at other paths: files, links, drop-ins, unit files, programs. Two resources
+// of the config that write one file would rewrite each other on every apply,
+// so the plan refuses them; a type that edits part of a file is a PathKeeper,
+// which can share the file.
+//
+// OwnedFiles returns paths as PathKeeper's ManagedPaths does, and they are
+// managed paths too: a type names a path in one of the two.
+type FileOwner[S any] interface {
+	OwnedFiles(c *Ctx, s *S) ([]string, error)
+}
+
+// PathKeeper is implemented by types whose ID is not a path but which edit
+// or keep what is at host paths: edited files, mount points.
 //
 // ManagedPaths returns absolute, clean paths, or nil when a path cannot be
 // known yet, such as one in the home of a user who does not exist: it is
@@ -265,15 +285,30 @@ type SecretKeeper[S any] interface {
 	SecretPaths(c *Ctx, s *S) []string
 }
 
-// Concealer is implemented by types whose spec decides whether Read shows an
-// observed value or only its digest, as file_line's sensitive does.
+// Concealer is implemented by types that observe values a plan may have to
+// hide: their own spec says so, as file_line's sensitive does, or they are
+// text of a file another resource hides (Ctx.Secret).
 //
-// Conceal returns o, observed under the spec from, as Read under the spec to
-// shows it. Drift since the last apply is read under that apply's spec; the
-// engine shows it through Conceal with the new spec, so turning sensitive on
-// never shows a value the last apply observed in clear.
+// Conceal returns o, observed under the spec from, as a plan may show it to
+// a person whose config has the spec to. Every observation passes through it
+// on its way into a plan, and only then: the engine compares and records what
+// Read returns, so a resource that starts or stops hiding the file changes
+// nothing. from differs from to in the drift since the last apply, which is
+// read under that apply's spec: turning sensitive on never shows a value the
+// last apply observed in clear.
 type Concealer[S, O any] interface {
-	Conceal(from, to *S, o O) O
+	Conceal(c *Ctx, from, to *S, o O) O
+}
+
+// IDConcealer is implemented by types whose ID can hold text of the file they
+// edit, such as a file_line found by its text.
+//
+// ConcealID is ID as a plan shows it for a resource that is replaced or leaves
+// the config: with a digest of that text when a resource hides the file
+// (Ctx.Secret). The ID of a resource in the config is shown as it is, since
+// its config says it in clear.
+type IDConcealer[S any] interface {
+	ConcealID(c *Ctx, s *S) string
 }
 
 // Preview is what a person reviews before a create or an update, beyond
@@ -325,15 +360,18 @@ type Type struct {
 	setting func(c *Ctx, spec any) bool
 	match   func(c *Ctx, spec any, imp *Import) (map[string]any, error)
 	claim   func(c *Ctx, spec any, imp *Import) error
-	// managedPaths is set for PathKeeper types.
+	// managedPaths is set for PathKeeper types, ownedFiles for FileOwner
+	// types.
 	managedPaths        func(c *Ctx, spec any) ([]string, error)
+	ownedFiles          func(c *Ctx, spec any) ([]string, error)
 	secretPaths         func(c *Ctx, spec any) []string
 	needs               func(spec any) []Need
 	deleteBeforeReplace bool
 	deleteLast          bool
 	refills             bool
-	// conceal is set for Concealer types.
-	conceal func(from, to any, o map[string]any) (map[string]any, error)
+	// conceal is set for Concealer types, concealID for IDConcealer types.
+	conceal   func(c *Ctx, from, to any, o map[string]any) (map[string]any, error)
+	concealID func(c *Ctx, spec any) string
 }
 
 // Define wraps an implementation into a Type.
@@ -452,6 +490,9 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	if pk, ok := impl.(PathKeeper[S]); ok {
 		t.managedPaths = func(c *Ctx, spec any) ([]string, error) { return pk.ManagedPaths(c, spec.(*S)) }
 	}
+	if fo, ok := impl.(FileOwner[S]); ok {
+		t.ownedFiles = func(c *Ctx, spec any) ([]string, error) { return fo.OwnedFiles(c, spec.(*S)) }
+	}
 	if sk, ok := impl.(SecretKeeper[S]); ok {
 		t.secretPaths = func(c *Ctx, spec any) []string { return sk.SecretPaths(c, spec.(*S)) }
 	}
@@ -462,7 +503,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	_, t.deleteLast = impl.(DeleteLast)
 	_, t.refills = impl.(Refiller)
 	if cc, ok := impl.(Concealer[S, O]); ok {
-		t.conceal = func(from, to any, m map[string]any) (map[string]any, error) {
+		t.conceal = func(c *Ctx, from, to any, m map[string]any) (map[string]any, error) {
 			raw, err := json.Marshal(m)
 			if err != nil {
 				return nil, err
@@ -471,8 +512,11 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 			if err := json.Unmarshal(raw, &o); err != nil {
 				return nil, err
 			}
-			return toMap(cc.Conceal(from.(*S), to.(*S), o))
+			return toMap(cc.Conceal(c, from.(*S), to.(*S), o))
 		}
+	}
+	if ic, ok := impl.(IDConcealer[S]); ok {
+		t.concealID = func(c *Ctx, spec any) string { return ic.ConcealID(c, spec.(*S)) }
 	}
 	return t
 }
@@ -569,13 +613,24 @@ func (t *Type) Needs(spec any) []Need {
 	return t.needs(spec)
 }
 
-// ManagedPaths returns the host paths a PathKeeper type keeps for spec, and
-// nil for other types.
+// ManagedPaths returns the host paths a PathKeeper or FileOwner type has for
+// spec, and nil for other types.
 func (t *Type) ManagedPaths(c *Ctx, spec any) ([]string, error) {
-	if t.managedPaths == nil {
+	paths, err := t.OwnedFiles(c, spec)
+	if err != nil || t.managedPaths == nil {
+		return paths, err
+	}
+	kept, err := t.managedPaths(c, spec)
+	return append(paths, kept...), err
+}
+
+// OwnedFiles returns the paths of the files a FileOwner type writes whole for
+// spec, and nil for other types.
+func (t *Type) OwnedFiles(c *Ctx, spec any) ([]string, error) {
+	if t.ownedFiles == nil {
 		return nil, nil
 	}
-	return t.managedPaths(c, spec)
+	return t.ownedFiles(c, spec)
 }
 
 // SecretPaths returns the paths of the files whose content a SecretKeeper
@@ -587,19 +642,32 @@ func (t *Type) SecretPaths(c *Ctx, spec any) []string {
 	return t.secretPaths(c, spec)
 }
 
-// Conceal returns o, observed under the decoded spec from, as Read under the
-// decoded spec to shows it (Concealer). Other types, and an o that is not
+// Conceal returns o, observed under the decoded spec from, as a plan for the
+// decoded spec to may show it (Concealer). Other types, and an o that is not
 // the type's observation, such as one recorded by an older tend, are
 // returned unchanged.
-func (t *Type) Conceal(from, to any, o map[string]any) map[string]any {
+func (t *Type) Conceal(c *Ctx, from, to any, o map[string]any) map[string]any {
 	if t.conceal == nil || o == nil {
 		return o
 	}
-	c, err := t.conceal(from, to, o)
+	shown, err := t.conceal(c, from, to, o)
 	if err != nil {
 		return o
 	}
-	return c
+	return shown
+}
+
+// ConcealID returns the ID of the record rec as a plan may show it once the
+// config no longer has it (IDConcealer).
+func (t *Type) ConcealID(c *Ctx, rec *state.Record) string {
+	if t.concealID == nil {
+		return rec.ID
+	}
+	spec, err := t.decode(rec.Spec)
+	if err != nil {
+		return rec.ID
+	}
+	return t.concealID(c, spec)
 }
 
 // settle returns o with the attributes in settled set to their values

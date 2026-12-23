@@ -18,7 +18,7 @@ type DnfPackageSpec struct {
 	Name    string `hcl:"name" json:"name" doc:"Package name, as rpm knows it: not a capability it provides, a file, a group or a pattern."`
 	Version string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed: [epoch:]version-release, as rpm -q --qf '%{EVR}' writes it, such as \"1:3.2.2-6.el10\". Omit it to accept any version, so upgrades are not drift."`
 	RPM     string `hcl:"rpm,optional" json:"rpm,omitempty" doc:"Install from this local .rpm file, such as a download resource's path, instead of from a repository. Set version to the file's version, so that a new file is installed."`
-	Absent  bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the package is not installed: remove it with the dependencies dnf no longer needs, and again if it comes back. Fails, removing nothing, while other installed packages need it. Excludes version and rpm."`
+	Absent  bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the package is not installed: remove it with the dependencies dnf no longer needs, and again if it comes back. Packages that need it go with it when the config keeps them absent too, or when dnf installed them only as dependencies; while any other installed package needs it, it fails, removing nothing. Excludes version and rpm."`
 }
 
 var (
@@ -179,29 +179,29 @@ func (dnfImpl) Delete(c *resource.Ctx, s *DnfPackageSpec, _ struct{}) error {
 	if err != nil || !ok {
 		return err
 	}
-	kept, err := rpmKeptBy(c, s.Name)
+	_, staying, err := dnfDependents(c, s.Name)
 	if err != nil {
 		return err
 	}
-	if len(kept) > 0 {
+	if len(staying) > 0 {
 		// dnf removes it with the last package that needs it.
-		c.Logf("keeping %s: %s needs it", s.Name, strings.Join(kept, ", "))
+		c.Logf("keeping %s: %s needs it", s.Name, strings.Join(staying, ", "))
 		return dnfMark(c, false, s.Name)
 	}
 	return dnfRemove(c, s.Name)
 }
 
-// dnfRemove removes a package with the dependencies nothing needs any more
+// dnfRemove removes packages with the dependencies nothing needs any more
 // (clean_requirements_on_remove is on by default), but not the packages
 // other dnf_package resources in the config keep installed. Those are
 // user-installed once their resource has been applied; one added in this
 // apply, whose Create runs after this removal, may still be a dependency,
 // and dnf would take it.
-func dnfRemove(c *resource.Ctx, name string) error {
-	if err := dnfKeep(c, dnfDeclared(c, name)...); err != nil {
+func dnfRemove(c *resource.Ctx, names ...string) error {
+	if err := dnfKeep(c, dnfDeclared(c, names...)...); err != nil {
 		return err
 	}
-	return dnfRun(c, "remove", name)
+	return dnfRun(c, append([]string{"remove"}, names...)...)
 }
 
 // dnfKeep marks those of the installed packages named that dnf has as
@@ -216,11 +216,11 @@ func dnfKeep(c *resource.Ctx, names ...string) error {
 }
 
 // dnfDeclared returns the names of the packages that dnf_package resources
-// in the config keep installed, but name.
-func dnfDeclared(c *resource.Ctx, name string) []string {
+// in the config keep installed, but those of the packages going.
+func dnfDeclared(c *resource.Ctx, going ...string) []string {
 	var names []string
 	for _, spec := range c.Declared {
-		if s, ok := spec.(*DnfPackageSpec); ok && !s.Absent && s.Name != name {
+		if s, ok := spec.(*DnfPackageSpec); ok && !s.Absent && !slices.Contains(going, s.Name) {
 			names = append(names, s.Name)
 		}
 	}
@@ -621,40 +621,67 @@ func dnfMark(c *resource.Ctx, user bool, names ...string) error {
 	return dnfRun(c, append([]string{"mark", how}, names...)...)
 }
 
-// dnfRemoveAbsent removes the package for absent. It fails, removing
-// nothing, while other installed packages need it, which dnf would remove
-// too.
+// dnfRemoveAbsent removes the package for absent, with the packages that
+// need it and go with it, such as one that absent wants gone too and that it
+// needs back: neither could go first. It fails, removing nothing, while any
+// other installed package needs it, which dnf would remove too.
 func dnfRemoveAbsent(c *resource.Ctx, name string) error {
-	needed, err := rpmNeededBy(c, name)
+	others, staying, err := dnfDependents(c, name)
 	if err != nil {
 		return err
 	}
-	if len(needed) > 0 {
-		return neededError(name, needed, dnfAbsent(c))
+	if len(staying) > 0 {
+		return fmt.Errorf("%s is needed by %s: remove those too, or drop absent", name, strings.Join(staying, ", "))
 	}
-	return dnfRemove(c, name)
+	return dnfRemove(c, append([]string{name}, others...)...)
 }
 
-// neededError says that absent cannot remove the package while the
-// installed packages needed (NEVRAs) need it. When absent resources of the
-// config remove every one of them (absent holds their names), the config
-// asks for all to go, and only the order is wrong: those resources must
-// come first.
-func neededError(name string, needed, absent []string) error {
-	var by []string
-	for _, nevra := range needed {
-		p, ok := parseNEVRA(nevra)
-		if !ok || !slices.Contains(absent, p.name) {
-			return fmt.Errorf("%s is needed by %s: remove those too, or drop absent", name, strings.Join(needed, ", "))
+// dnfDependents returns the installed packages that need the package, and
+// those that need these, in turn, which dnf remove takes along; and which of
+// them have a reason to stay: they are neither kept absent by the config nor
+// there only as dependencies, or another dnf_package of the config keeps
+// them. A dependency can need the package it came with: cronie pulls in
+// cronie-anacron, which needs cronie.
+func dnfDependents(c *resource.Ctx, name string) (others, staying []string, err error) {
+	if others, err = rpmDependents(c, name); err != nil {
+		return nil, nil, err
+	}
+	deps, err := dnfDependencies(c, others...)
+	if err != nil {
+		return nil, nil, err
+	}
+	declared, absent := dnfDeclared(c), dnfAbsent(c)
+	for _, n := range others {
+		if slices.Contains(declared, n) || !slices.Contains(deps, n) && !slices.Contains(absent, n) {
+			staying = append(staying, n)
 		}
-		by = append(by, fmt.Sprintf("dnf_package %q", p.name))
 	}
-	slices.Sort(by)
-	by = slices.Compact(by)
-	if len(by) == 1 {
-		return fmt.Errorf("%s is needed by %s, which %s removes: list it in depends_on, so that it goes first", name, strings.Join(needed, ", "), by[0])
+	return others, staying, nil
+}
+
+// rpmDependents returns the names of the installed packages that need those
+// named, directly or not, sorted.
+func rpmDependents(c *resource.Ctx, names ...string) ([]string, error) {
+	var others []string
+	going := slices.Clone(names)
+	for {
+		needed, err := rpmNeededBy(c, going...)
+		if err != nil {
+			return nil, err
+		}
+		if len(needed) == 0 {
+			slices.Sort(others)
+			return slices.Compact(others), nil
+		}
+		for _, nevra := range needed {
+			p, ok := parseNEVRA(nevra)
+			if !ok {
+				return nil, fmt.Errorf("rpm -e --test names no package: %q", nevra)
+			}
+			others = append(others, p.name)
+		}
+		going = append(going, needed...)
 	}
-	return fmt.Errorf("%s is needed by %s, which %s remove: list them in depends_on, so that they go first", name, strings.Join(needed, ", "), strings.Join(by, ", "))
 }
 
 // rpmNeededBy returns the installed packages, as NEVRAs, that need the
@@ -669,46 +696,6 @@ func rpmNeededBy(c *resource.Ctx, names ...string) ([]string, error) {
 		return needed, nil
 	}
 	return nil, err
-}
-
-// rpmKeptBy returns the installed packages, as NEVRAs, that keep the
-// package installed: those that need it, unless dnf installed them as
-// dependencies, and then, in turn, those that need these. dnf remove takes
-// the packages that need what it removes along, and a dependency that needs
-// the package it came with (cronie-anacron, which cronie pulls in and which
-// needs cronie) has no other reason to stay. A package installed otherwise,
-// or one another dnf_package of the config keeps, keeps them all.
-func rpmKeptBy(c *resource.Ctx, name string) ([]string, error) {
-	declared := dnfDeclared(c, name)
-	going := []string{name}
-	for {
-		needed, err := rpmNeededBy(c, going...)
-		if err != nil || len(needed) == 0 {
-			return nil, err
-		}
-		names := make([]string, len(needed))
-		for i, nevra := range needed {
-			p, ok := parseNEVRA(nevra)
-			if !ok {
-				return needed, nil
-			}
-			names[i] = p.name
-		}
-		deps, err := dnfDependencies(c, names...)
-		if err != nil {
-			return nil, err
-		}
-		var kept []string
-		for i, n := range names {
-			if !slices.Contains(deps, n) || slices.Contains(declared, n) {
-				kept = append(kept, needed[i])
-			}
-		}
-		if len(kept) > 0 {
-			return kept, nil
-		}
-		going = append(going, needed...)
-	}
 }
 
 // neededBy reads rpm -e --test's "<capability> is needed by (installed)

@@ -467,8 +467,11 @@ func uvToolInstall(c *resource.Ctx, sc scope, in uvInstall, keep string) error {
 	if keep != "" && in.Version == "" && in.Source == "" {
 		pinned := in
 		pinned.Version = keep
-		if err := run(pinned); err != nil || in.Specifier == "=="+keep {
-			return err
+		if err := run(pinned); err != nil {
+			return keptVersionError(err, keep)
+		}
+		if in.Specifier == "=="+keep {
+			return nil
 		}
 		in.Reinstall = false
 	}
@@ -588,7 +591,10 @@ func (uvToolImpl) Update(c *resource.Ctx, s *UvToolSpec, current uvToolObserved,
 	if err := uvToolInstall(c, sc, in, keep); err != nil {
 		return err
 	}
-	return uvSourceVersion(c, sc, s)
+	if err := uvSourceVersion(c, sc, s); err != nil {
+		return err
+	}
+	return uvPythonDropKept(c, sc)
 }
 
 // Trigger reinstalls the tool as it is: a wheel rebuilt under one version,
@@ -611,7 +617,10 @@ func (uvToolImpl) Trigger(c *resource.Ctx, s *UvToolSpec) error {
 	if err := uvToolInstall(c, sc, in, keep); err != nil {
 		return err
 	}
-	return uvSourceVersion(c, sc, s)
+	if err := uvSourceVersion(c, sc, s); err != nil {
+		return err
+	}
+	return uvPythonDropKept(c, sc)
 }
 
 // uvToolUninstall runs uv tool uninstall name in sc: its environment and
@@ -717,7 +726,7 @@ func (impl uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, _ struct{}) error 
 	}
 	if err := checkUv(c, uvMinVersion, "uv_tool"); err != nil {
 		if errors.Is(err, errUvMissing) {
-			return fmt.Errorf("uv is needed to remove uv_tool %q: remove it before uv (depends_on), or forget it (on_remove = \"forget\")", impl.ID(s))
+			return fmt.Errorf("uv is needed to remove uv_tool %q: remove it before uv (depends_on), or forget it with a removed block (on_remove = \"forget\")", impl.ID(s))
 		}
 		return err
 	}

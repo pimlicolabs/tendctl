@@ -116,7 +116,7 @@ func (impl selinuxPortImpl) Update(c *resource.Ctx, s *SELinuxPortSpec, current 
 func (impl selinuxPortImpl) Delete(c *resource.Ctx, s *SELinuxPortSpec, _ struct{}) error {
 	_, ok, err := listedPort(c, true, s.Protocol, s.Port)
 	if errors.Is(err, errSemanageMissing) {
-		return fmt.Errorf("semanage is needed to remove selinux_port %q: remove it before policycoreutils-python-utils (depends_on), or forget it (on_remove = \"forget\")", impl.ID(s))
+		return fmt.Errorf("semanage is needed to remove selinux_port %q: remove it before policycoreutils-python-utils (depends_on), or forget it with a removed block (on_remove = \"forget\")", impl.ID(s))
 	}
 	if err != nil || !ok {
 		return err

@@ -423,7 +423,7 @@ func goCopyFile(t *testing.T, src, dst string) {
 	}
 }
 
-func TestGoPackageManagedPaths(t *testing.T) {
+func TestGoPackageOwnedFiles(t *testing.T) {
 	home := t.TempDir()
 	fakeAccounts(t, map[string]string{"dev": home + "/", "rel": "home/rel"})
 	c := &resource.Ctx{Context: context.Background()}
@@ -436,7 +436,7 @@ func TestGoPackageManagedPaths(t *testing.T) {
 		{GoPackageSpec{Package: "example.com/hello", User: "rel"}, nil},
 		{GoPackageSpec{Package: "example.com/hello", User: "tend-nobody"}, nil},
 	} {
-		got, err := goPackageImpl{}.ManagedPaths(c, &tc.s)
+		got, err := goPackageImpl{}.OwnedFiles(c, &tc.s)
 		if err != nil || !slices.Equal(got, tc.want) {
 			t.Errorf("%+v: got %q, %v; want %q", tc.s, got, err, tc.want)
 		}

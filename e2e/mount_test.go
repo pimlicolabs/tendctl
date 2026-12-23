@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
@@ -18,6 +19,18 @@ func mountApplyErr(h *host, g *graph.Graph) error {
 	h.t.Helper()
 	_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
 	return err
+}
+
+// mountApplyLogs is mountApplyErr, with what the apply logged, a line each.
+func mountApplyLogs(h *host, g *graph.Graph) (string, error) {
+	h.t.Helper()
+	var logs strings.Builder
+	_, err := h.target.Apply(context.Background(), g, h.plan(g), func(e engine.Event) {
+		if e.Kind == "log" {
+			logs.WriteString(e.Message + "\n")
+		}
+	})
+	return logs.String(), err
 }
 
 // mountSaveFstab keeps a copy of /etc/fstab, put back after the test, as
@@ -629,6 +642,282 @@ mount "nfs" {
 		if got := mountedAt(h, "/mnt/tend-down"); len(got) != 0 || h.exists("/mnt/tend-down") {
 			t.Fatalf("left: %q", got)
 		}
+	})
+}
+
+// TestMountNFSRemovedServerDown: removing an NFS mount whose server is gone
+// ends within a minute. umount takes the share out of the mounts at once,
+// and then waits minutes for the server.
+func TestMountNFSRemovedServerDown(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-gone", "tend-gone")
+		h.fixture("true", "systemctl start nfs-server; umount -f -l /mnt/tend-gone 2>/dev/null; rmdir /mnt/tend-gone 2>/dev/null; true")
+		h.apply(h.graph(`
+mount "nfs" {
+  path    = "/mnt/tend-gone"
+  source  = "127.0.0.1:/srv/tend-gone"
+  fstype  = "nfs"
+  options = ["_netdev", "hard"]
+}`))
+		h.sh("systemctl stop nfs-server && sleep 3")
+		start := time.Now()
+		done := make(chan struct{})
+		var logs string
+		var err error
+		go func() {
+			defer close(done)
+			logs, err = mountApplyLogs(h, h.graph(""))
+		}()
+		select {
+		case <-done:
+		case <-time.After(75 * time.Second):
+			ps := h.sh("ps -eo pid,ppid,pgid,stat,wchan:32,etime,args | grep '[u]mount'")
+			h.sh("systemctl start nfs-server")
+			<-done
+			t.Fatalf("the removal still waits after 75 seconds: %s", ps)
+		}
+		took := time.Since(start).Round(time.Second)
+		if want := "the server of 127.0.0.1:/srv/tend-gone did not answer"; err != nil || !strings.Contains(logs, want) {
+			t.Fatalf("removal: %v after %s, logged %q, want %q", err, took, logs, want)
+		}
+		if got := mountedAt(h, "/mnt/tend-gone"); len(got) != 0 || h.exists("/mnt/tend-gone") || strings.Contains(h.sh("cat /etc/fstab"), "tend-gone") {
+			t.Fatalf("left: %q", got)
+		}
+		// Nothing of the removal goes on, and tend's lock is free.
+		if out, _ := h.root("pgrep -a umount").Output(); len(out) != 0 {
+			t.Fatalf("still running: %s", out)
+		}
+		if p := h.plan(h.graph("")); !p.Empty() {
+			t.Fatalf("plan: %+v", p)
+		}
+	})
+}
+
+// mountApplySystemdUp applies g, which unmounts the share at path whose
+// server is gone, and returns the apply's error. It fails the test when
+// systemd stops answering meanwhile.
+func mountApplySystemdUp(h *host, g *graph.Graph, path string) error {
+	h.t.Helper()
+	p := h.plan(g)
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.target.Apply(context.Background(), g, p, nil)
+		done <- err
+	}()
+	for start := time.Now(); ; {
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Second):
+			if out, _ := h.root("timeout 20 systemctl show -p Version >/dev/null; echo $?").Output(); strings.TrimSpace(string(out)) != "0" || time.Since(start) > 2*time.Minute {
+				h.root("umount -f " + path).Run()
+				h.root("systemctl start nfs-server").Run()
+				<-done
+				h.t.Fatalf("%s into the apply: systemctl show exits %q", time.Since(start).Round(time.Second), out)
+			}
+		}
+	}
+}
+
+// TestMountNFSAutomountDroppedServerDown: dropping x-systemd.automount while
+// the server of the share it mounted is gone does not leave the unmount to
+// systemd, whose every unit would wait with it. The entry cannot be mounted
+// without its server, so the apply fails and puts the automount back.
+func TestMountNFSAutomountDroppedServerDown(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-gone-auto", "tend-gone-auto")
+		h.fixture("true", `systemctl start nfs-server; systemctl stop "$(systemd-escape --path --suffix=automount /mnt/tend-gone-auto)" 2>/dev/null; umount -f -l /mnt/tend-gone-auto 2>/dev/null; rmdir /mnt/tend-gone-auto 2>/dev/null; true`)
+		cfg := func(auto string) *graph.Graph {
+			return h.graph(`
+mount "nfs" {
+  path    = "/mnt/tend-gone-auto"
+  source  = "127.0.0.1:/srv/tend-gone-auto"
+  fstype  = "nfs"
+  options = ["_netdev", "retry=0"` + auto + `]
+}`)
+		}
+		h.apply(cfg(`, "x-systemd.automount"`))
+		h.sh("cat /mnt/tend-gone-auto/f")
+		withLine := mountFstabSum(h)
+		// Set off before the server goes: systemd may answer no more.
+		h.fixture("systemd-run --quiet --unit=tend-gone-back --on-active=300 systemctl start nfs-server", "systemctl stop tend-gone-back.timer 2>/dev/null; true")
+		h.sh("systemctl stop nfs-server && sleep 3")
+		g := cfg("")
+		err := mountApplySystemdUp(h, g, "/mnt/tend-gone-auto")
+		if err == nil || !strings.Contains(err.Error(), "mount") {
+			t.Fatalf("apply: %v", err)
+		}
+		if got := mountedAt(h, "/mnt/tend-gone-auto"); len(got) != 1 || !strings.HasPrefix(got[0], "autofs|") || mountFstabSum(h) != withLine {
+			t.Fatalf("not put back: %q, %s", got, h.sh("cat /etc/fstab"))
+		}
+		h.sh("systemctl start nfs-server")
+		h.apply(g)
+		if got := mountedAt(h, "/mnt/tend-gone-auto"); len(got) != 1 || !strings.HasPrefix(got[0], "nfs") {
+			t.Fatalf("mounted: %q", got)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
+// TestMountNFSMovedOffServerDown: the server is gone, so the config takes
+// another source, and drops x-systemd.automount with it. The share that the
+// automount mounted is not the new source's, and is not left to systemd
+// either.
+func TestMountNFSMovedOffServerDown(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-moved", "tend-moved")
+		h.fixture("mkdir -p /srv/tend-local && echo local > /srv/tend-local/f", "rm -rf /srv/tend-local")
+		h.fixture("true", `systemctl start nfs-server; systemctl stop "$(systemd-escape --path --suffix=automount /mnt/tend-moved)" 2>/dev/null; umount -f -l /mnt/tend-moved 2>/dev/null; rmdir /mnt/tend-moved 2>/dev/null; true`)
+		h.apply(h.graph(`
+mount "data" {
+  path    = "/mnt/tend-moved"
+  source  = "127.0.0.1:/srv/tend-moved"
+  fstype  = "nfs"
+  options = ["_netdev", "x-systemd.automount"]
+}`))
+		h.sh("cat /mnt/tend-moved/f")
+		// Set off before the server goes: systemd may answer no more.
+		h.fixture("systemd-run --quiet --unit=tend-moved-back --on-active=300 systemctl start nfs-server", "systemctl stop tend-moved-back.timer 2>/dev/null; true")
+		h.sh("systemctl stop nfs-server && sleep 3")
+		g := h.graph(`
+mount "data" {
+  path    = "/mnt/tend-moved"
+  source  = "/srv/tend-local"
+  fstype  = "none"
+  options = ["bind"]
+}`)
+		if err := mountApplySystemdUp(h, g, "/mnt/tend-moved"); err != nil {
+			t.Fatal(err)
+		}
+		if got := mountedAt(h, "/mnt/tend-moved"); len(got) != 1 || h.sh("cat /mnt/tend-moved/f") != "local\n" {
+			t.Fatalf("mounted: %q", got)
+		}
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan: %+v", p)
+		}
+		h.sh("systemctl start nfs-server")
+		h.apply(h.graph(""))
+	})
+}
+
+// TestMountNFSSymlinkInExport: an NFSv4 client follows a symlink inside the
+// export, and the kernel lists where it leads. tend cannot tell that share
+// from another, so the apply fails, says what to write, and leaves nothing;
+// with that source it settles.
+func TestMountNFSSymlinkInExport(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-links", "tend-links")
+		h.fixture("mkdir -p /srv/tend-links/real && echo real > /srv/tend-links/real/f && ln -s real /srv/tend-links/rel && ln -s /srv/tend-links/real /srv/tend-links/abs", "true")
+		for _, p := range []string{"/mnt/tend-link", "/mnt/tend-autolink"} {
+			h.fixture("true", `systemctl stop "$(systemd-escape --path --suffix=automount `+p+`)" 2>/dev/null; umount -l `+p+` 2>/dev/null; rmdir `+p+` 2>/dev/null; true`)
+		}
+		before := mountFstabSum(h)
+		cfg := func(dir string) *graph.Graph {
+			return h.graph(`
+mount "media" {
+  path    = "/mnt/tend-link"
+  source  = "127.0.0.1:/srv/tend-links/` + dir + `"
+  fstype  = "nfs"
+  options = ["_netdev"]
+}`)
+		}
+		const want = `write source = "127.0.0.1:/srv/tend-links/real"`
+		for _, link := range []string{"rel", "abs"} {
+			if err := mountApplyErr(h, cfg(link)); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s: apply: %v, want %q", link, err, want)
+			}
+			if got := mountedAt(h, "/mnt/tend-link"); len(got) != 0 || h.exists("/mnt/tend-link") || mountFstabSum(h) != before {
+				t.Fatalf("%s left: %q, %s", link, got, h.sh("cat /etc/fstab"))
+			}
+		}
+		h.apply(cfg("real"))
+		// Changed to the link, the share stays as it was.
+		withLine := mountFstabSum(h)
+		if err := mountApplyErr(h, cfg("rel")); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("changed: apply: %v, want %q", err, want)
+		}
+		if h.sh("cat /mnt/tend-link/f") != "real\n" || mountFstabSum(h) != withLine {
+			t.Fatalf("changed: %q, %s", mountedAt(h, "/mnt/tend-link"), h.sh("cat /etc/fstab"))
+		}
+		if p := h.plan(cfg("real")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan after the failed change: %+v", p)
+		}
+		h.apply(h.graph(""))
+
+		// An automount mounts the share only when it is used: the apply
+		// after that says so, and does not unmount it.
+		auto := h.graph(`
+mount "auto" {
+  path    = "/mnt/tend-autolink"
+  source  = "127.0.0.1:/srv/tend-links/rel"
+  fstype  = "nfs"
+  options = ["_netdev", "x-systemd.automount"]
+}`)
+		h.apply(auto)
+		h.sh("cat /mnt/tend-autolink/f")
+		if err := mountApplyErr(h, auto); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("automount: apply: %v, want %q", err, want)
+		}
+		if got := mountedAt(h, "/mnt/tend-autolink"); len(got) != 2 {
+			t.Fatalf("automount: %q", got)
+		}
+		h.apply(h.graph(""))
+		for _, p := range []string{"/mnt/tend-link", "/mnt/tend-autolink"} {
+			if got := mountedAt(h, p); len(got) != 0 || h.exists(p) {
+				t.Fatalf("left at %s: %q", p, got)
+			}
+		}
+	})
+}
+
+// TestMountNFSOverAutomount: another share over the automount of the entry,
+// which an earlier entry left there or a person mounted, is unmounted, and is
+// not taken for the entry's own under another name.
+func TestMountNFSOverAutomount(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-over-a", "tend-over-a")
+		mountNFSExport(h, "/srv/tend-over-b", "tend-over-b")
+		h.sh("echo b > /srv/tend-over-b/f")
+		h.fixture("true", `systemctl stop "$(systemd-escape --path --suffix=automount /mnt/tend-over)" 2>/dev/null; umount -l /mnt/tend-over 2>/dev/null; rmdir /mnt/tend-over 2>/dev/null; true`)
+		cfg := func(dir string) *graph.Graph {
+			return h.graph(`
+mount "nfs" {
+  path    = "/mnt/tend-over"
+  source  = "127.0.0.1:/srv/tend-over-` + dir + `"
+  fstype  = "nfs"
+  options = ["_netdev", "x-systemd.automount"]
+}`)
+		}
+		settled := func(when string) {
+			t.Helper()
+			if got := mountedAt(h, "/mnt/tend-over"); len(got) != 1 || !strings.HasPrefix(got[0], "autofs|") {
+				t.Fatalf("%s: mounted %q, want the automount alone", when, got)
+			}
+			if f := h.sh("cat /mnt/tend-over/f"); f != "b\n" {
+				t.Fatalf("%s: the automount mounts %q", when, f)
+			}
+			if out := h.sh("ls -d /tmp/tend-mount-* 2>/dev/null; true"); out != "" {
+				t.Fatalf("%s: left %s", when, out)
+			}
+		}
+		// The entry is moved to b by hand while a is still mounted.
+		h.apply(cfg("a"))
+		h.sh("cat /mnt/tend-over/f && sed -i s,/srv/tend-over-a,/srv/tend-over-b, /etc/fstab && systemctl daemon-reload")
+		h.apply(cfg("b"))
+		settled("entry moved by hand")
+		// a is mounted by hand over the automount of b.
+		h.sh("umount /mnt/tend-over && mount -t nfs 127.0.0.1:/srv/tend-over-a /mnt/tend-over")
+		if got := mountedAt(h, "/mnt/tend-over"); len(got) != 2 || !strings.HasSuffix(got[1], "/srv/tend-over-a") {
+			t.Fatalf("by hand: mounted %q", got)
+		}
+		h.apply(cfg("b"))
+		settled("mounted by hand")
+		h.apply(h.graph(""))
 	})
 }
 
@@ -1328,6 +1617,88 @@ mount "tmp" {
 		for _, p := range paths {
 			if got := mountedAt(h, p); len(got) != 0 || h.exists(p) {
 				t.Fatalf("%s left: %q", p, got)
+			}
+		}
+	})
+}
+
+// TestMountAutomountSwitchedOn: x-systemd.automount added to the options of
+// what is mounted already starts the automount, for which the filesystem is
+// unmounted first: systemd starts none over a mount. One in use, or a tmpfs,
+// which would lose its files, stays mounted, with its other options applied,
+// and the apply says so.
+func TestMountAutomountSwitchedOn(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		mountSaveFstab(h)
+		mountNFSExport(h, "/srv/tend-on", "tend-on")
+		names := []string{"bind", "nfs", "busy", "tmp"}
+		for _, n := range names {
+			p := "/mnt/tend-on-" + n
+			h.fixture("true", `systemctl stop "$(systemd-escape --path --suffix=automount `+p+`)" 2>/dev/null; umount -l `+p+` 2>/dev/null; umount -l `+p+` 2>/dev/null; rmdir `+p+` 2>/dev/null; true`)
+		}
+		h.fixture("mkdir -p /var/tmp/tend-on-src && echo src > /var/tmp/tend-on-src/f", "rm -rf /var/tmp/tend-on-src")
+		unit := func(n string) string {
+			return strings.TrimSpace(h.sh(`systemctl is-active "$(systemd-escape --path --suffix=automount /mnt/tend-on-` + n + `)" || true`))
+		}
+		mount := func(n, source, fstype, opts string) string {
+			return `
+mount "` + n + `" {
+  path    = "/mnt/tend-on-` + n + `"
+  source  = "` + source + `"
+  fstype  = "` + fstype + `"
+  options = [` + opts + `]
+}`
+		}
+		cfg := func(opts string) *graph.Graph {
+			return h.graph(mount("bind", "/var/tmp/tend-on-src", "none", `"bind"`+opts) +
+				mount("nfs", "127.0.0.1:/srv/tend-on", "nfs", `"_netdev"`+opts) +
+				mount("busy", "/var/tmp/tend-on-src", "none", `"bind"`+opts) +
+				mount("tmp", "tmpfs", "tmpfs", `"size=8m"`+opts))
+		}
+		h.apply(cfg(""))
+		h.sh("echo kept > /mnt/tend-on-tmp/marker")
+		h.fixture("systemd-run --quiet --unit=tend-on-hold --property=WorkingDirectory=/mnt/tend-on-busy /usr/bin/sleep 600",
+			"systemctl stop tend-on-hold 2>/dev/null; true")
+
+		on := cfg(`, "noexec", "x-systemd.automount", "x-systemd.idle-timeout=600"`)
+		logs, err := mountApplyLogs(h, on)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p := h.plan(on); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan: %+v", p)
+		}
+		for _, n := range names[:2] {
+			if got := mountedAt(h, "/mnt/tend-on-"+n); len(got) != 1 || !strings.HasPrefix(got[0], "autofs|") || unit(n) != "active" {
+				t.Fatalf("%s: %q, automount %s", n, got, unit(n))
+			}
+			h.sh("cat /mnt/tend-on-" + n + "/f")
+			if got := mountedAt(h, "/mnt/tend-on-"+n); len(got) != 2 {
+				t.Fatalf("%s after access: %q", n, got)
+			}
+			if strings.Contains(logs, "/mnt/tend-on-"+n+" ") {
+				t.Fatalf("%s: logged %q", n, logs)
+			}
+		}
+		for _, n := range names[2:] {
+			if got := mountedAt(h, "/mnt/tend-on-"+n); len(got) != 1 || strings.HasPrefix(got[0], "autofs|") || unit(n) == "active" {
+				t.Fatalf("%s: %q, automount %s", n, got, unit(n))
+			}
+			if want := "the automount of /mnt/tend-on-" + n + " starts at the next boot"; !strings.Contains(logs, want) {
+				t.Fatalf("logged %q, want %q", logs, want)
+			}
+			if got := h.sh("findmnt -n -o OPTIONS --mountpoint /mnt/tend-on-" + n); !strings.Contains(got, "noexec") {
+				t.Fatalf("%s: not remounted: %s", n, got)
+			}
+		}
+		if got := h.sh("cat /mnt/tend-on-tmp/marker"); got != "kept\n" {
+			t.Fatalf("marker: %q", got)
+		}
+		h.sh("systemctl stop tend-on-hold")
+		h.apply(h.graph(""))
+		for _, n := range names {
+			if got := mountedAt(h, "/mnt/tend-on-"+n); len(got) != 0 || h.exists("/mnt/tend-on-"+n) {
+				t.Fatalf("%s left: %q", n, got)
 			}
 		}
 	})

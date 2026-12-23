@@ -99,6 +99,10 @@ func (swapFileImpl) Setting(c *resource.Ctx, s *SwapFileSpec) bool { return s.Ab
 
 func (swapFileImpl) ID(s *SwapFileSpec) string { return s.Path }
 
+func (swapFileImpl) OwnedFiles(_ *resource.Ctx, s *SwapFileSpec) ([]string, error) {
+	return []string{s.Path}, nil
+}
+
 func (swapFileImpl) Read(c *resource.Ctx, s *SwapFileSpec) (swapObserved, bool, error) {
 	o, err := readSwap(s.Path)
 	if err != nil {
@@ -111,6 +115,15 @@ func (swapFileImpl) Read(c *resource.Ctx, s *SwapFileSpec) (swapObserved, bool, 
 	o.Fstab = fstabEntries(content, fstabSwapKey, s.Path)
 	// No file is a value too, the one absent wants.
 	return o, s.Absent || o.Size != "", nil
+}
+
+// Conceal shows the entries as digests when a resource hides /etc/fstab, but
+// for the one the config itself says in clear.
+func (swapFileImpl) Conceal(c *resource.Ctx, _, to *SwapFileSpec, o swapObserved) swapObserved {
+	if hidden(c, fstabPath) {
+		o.Fstab = concealLines(o.Fstab, to.line())
+	}
+	return o
 }
 
 func (swapFileImpl) Desired(c *resource.Ctx, s *SwapFileSpec) (swapObserved, error) {

@@ -75,10 +75,15 @@ func (timezoneImpl) Setting(*resource.Ctx, *TimezoneSpec) bool { return true }
 // unique. A changed zone is then an update.
 func (timezoneImpl) ID(*TimezoneSpec) string { return "timezone" }
 
-// ManagedPaths keeps both files from a purging directory, /etc/timezone
-// also where it does not exist.
+func (timezoneImpl) OwnedFiles(*resource.Ctx, *TimezoneSpec) ([]string, error) {
+	return []string{etcLocaltime}, nil
+}
+
+// ManagedPaths keeps /etc/timezone from a purging directory, also where it
+// does not exist. It is not an owned file: tend never makes it, so where the
+// distribution has none, a file resource can.
 func (timezoneImpl) ManagedPaths(*resource.Ctx, *TimezoneSpec) ([]string, error) {
-	return []string{etcLocaltime, etcTimezone}, nil
+	return []string{etcTimezone}, nil
 }
 
 // zoneOf is the zone of the file at path, symlinks followed: the file's

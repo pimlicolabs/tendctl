@@ -104,6 +104,54 @@ func TestSysctlValue(t *testing.T) {
 	}
 }
 
+// A secret key's value is kept in the form the kernel prints it, which the
+// plan and the check after a write compare digests of.
+func TestSysctlSecretForm(t *testing.T) {
+	const stable, tfo = "net.ipv6.conf.default.stable_secret", "net.ipv4.tcp_fastopen_key"
+	for _, tc := range []struct{ key, value, want string }{
+		{stable, "2001:db8:1234::5678", "2001:0db8:1234:0000:0000:0000:0000:5678"},
+		{stable, "2001:db8:1:2:3:4:5:6", "2001:0db8:0001:0002:0003:0004:0005:0006"},
+		{stable, " 2001:0DB8:1234:0000:0000:0000:0000:5678\n", "2001:0db8:1234:0000:0000:0000:0000:5678"},
+		{stable, "::ffff:1.2.3.4", "0000:0000:0000:0000:0000:ffff:0102:0304"},
+		{tfo, "0badc0de-11111111-22222222-33333333", "0badc0de-11111111-22222222-33333333"},
+		{tfo, "BADC0DE-1-22-33333333", "0badc0de-00000001-00000022-33333333"},
+		{tfo, "1-2-3-4,A-b-c-d", "00000001-00000002-00000003-00000004,0000000a-0000000b-0000000c-0000000d"},
+	} {
+		s := SysctlSpec{Key: tc.key, Value: tc.value}
+		if err := s.Normalize(); err != nil || s.Value != tc.want {
+			t.Errorf("%s = %q: %v, value %q, want %q", tc.key, tc.value, err, s.Value, tc.want)
+		}
+	}
+	const notAddress = "value must be an IPv6 address without a zone"
+	const notKey = `value must be a key as /proc/sys prints it, four groups of eight hexadecimal digits joined by "-", or two such keys joined by ","`
+	for _, tc := range []struct{ key, value, want string }{
+		{stable, "s3cret", notAddress},
+		{stable, "10.0.0.1", notAddress},
+		{stable, "fe80::1%eth0", notAddress},
+		{stable, "2001:db8::1 2001:db8::2", notAddress},
+		{tfo, "s3cret", notKey},
+		{tfo, "1-2-3", notKey},
+		{tfo, "1-2-3-4-5", notKey},
+		{tfo, "1-2-3-123456789", notKey},
+		{tfo, "1-2-3-4,", notKey},
+	} {
+		s := SysctlSpec{Key: tc.key, Value: tc.value}
+		if err := s.Normalize(); err == nil || err.Error() != tc.want {
+			t.Errorf("%s = %q: error %v, want %q", tc.key, tc.value, err, tc.want)
+		}
+	}
+
+	// A file applied after the drop-in agrees in any form.
+	root := t.TempDir()
+	sysctlFiles(t, root, map[string]string{"/etc/sysctl.d/zz-x.conf": stable + " = 2001:db8::1\n"})
+	if err := sysctlGuard(root, sysctlSpec(t, stable, "2001:db8::1")); err != nil {
+		t.Error(err)
+	}
+	if err := sysctlGuard(root, sysctlSpec(t, stable, "2001:db8::2")); err == nil {
+		t.Error("another address passed")
+	}
+}
+
 func TestSysctlManagedPaths(t *testing.T) {
 	s := SysctlSpec{Key: "net/ipv4/conf/tend.1/forwarding", Value: "1"}
 	if err := s.Normalize(); err != nil {
@@ -475,7 +523,11 @@ func TestSysctlSecret(t *testing.T) {
 		"net.ipv6.conf.default.stable_secret_x": false,
 		"vm.swappiness":                         false,
 	} {
-		if got := sysctlSecret(sysctlSpec(t, key, "1").Key); got != secret {
+		canonical, err := sysctlKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sysctlSecret(canonical); got != secret {
 			t.Errorf("%s: secret %v", key, got)
 		}
 	}
@@ -544,12 +596,13 @@ func TestSysctlReadLive(t *testing.T) {
 		"net/ipv4/conf/eth0.100/forwarding": "1\n",
 		"net/ipv4/conf/":                    "",
 		"kernel/random/boot_id":             "x\n",
-		"vm/drop_caches":                    "",
+		"net/ipv4/route/flush":              "",
+		"vm/drop_caches":                    "3\n", // as EL8's kernel has it
 	})
 	if err := os.Chmod(filepath.Join(proc, "kernel/random/boot_id"), 0o444); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(filepath.Join(proc, "vm/drop_caches"), 0o200); err != nil {
+	if err := os.Chmod(filepath.Join(proc, "net/ipv4/route/flush"), 0o200); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -565,9 +618,10 @@ func TestSysctlReadLive(t *testing.T) {
 		{"vm.swappiness.x", "", false, ""}, // ENOTDIR
 		{"net.ipv4.conf", "", false, "net.ipv4.conf is a directory of keys"},
 		{"kernel.random.boot_id", "", false, "kernel.random.boot_id is read-only"},
+		{"net.ipv4.route.flush", "", false, "net.ipv4.route.flush is write-only: writing it triggers an action rather than setting a value; use an exec resource"},
 		{"vm.drop_caches", "", false, "vm.drop_caches is write-only: writing it triggers an action rather than setting a value; use an exec resource"},
 	} {
-		if tc.key == "vm.drop_caches" && os.Geteuid() == 0 {
+		if tc.key == "net.ipv4.route.flush" && os.Geteuid() == 0 {
 			continue // root reads any file outside /proc
 		}
 		s := &SysctlSpec{Key: tc.key, Value: "1"}
@@ -586,14 +640,77 @@ func TestSysctlReadLive(t *testing.T) {
 func TestSysctlSetLive(t *testing.T) {
 	_, proc := sysctlAt(t)
 	sysctlFiles(t, proc, map[string]string{"vm/swappiness": "60\n"})
-	if err := setLive(sysctlSpec(t, "vm.swappiness", "17")); err != nil {
+	if err := setLive(&resource.Ctx{}, sysctlSpec(t, "vm.swappiness", "17")); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(proc, "vm/swappiness")); string(b) != "17\n" {
 		t.Fatalf("%q", b)
 	}
-	if err := setLive(sysctlSpec(t, "vm.dirty_ratio", "17")); err == nil || !strings.HasPrefix(err.Error(), "no key vm.dirty_ratio ("+proc+"/vm/dirty_ratio does not exist): check its name, or load the module that provides it first, with a kernel_module in depends_on") {
+	if err := setLive(&resource.Ctx{}, sysctlSpec(t, "vm.dirty_ratio", "17")); err == nil || !strings.HasPrefix(err.Error(), "no key vm.dirty_ratio ("+proc+"/vm/dirty_ratio does not exist): check its name, or load the module that provides it first, with a kernel_module in depends_on") {
 		t.Fatalf("error %v", err)
+	}
+}
+
+// One variable under two keys, for which a hard link stands in: the write
+// of one is not undone for the other, whatever the config gives that one.
+func TestSysctlSetLiveSameVariable(t *testing.T) {
+	for _, other := range []string{"1", "0"} {
+		_, proc := sysctlAt(t)
+		sysctlFiles(t, proc, map[string]string{"net/ipv4/ip_forward": "0\n", "net/ipv4/conf/all/": "", "vm/swappiness": "60\n"})
+		if err := os.Link(filepath.Join(proc, "net/ipv4/ip_forward"), filepath.Join(proc, "net/ipv4/conf/all/forwarding")); err != nil {
+			t.Fatal(err)
+		}
+		s := sysctlSpec(t, "net.ipv4.ip_forward", "1")
+		c := &resource.Ctx{Declared: map[string]any{
+			"sysctl net.ipv4.ip_forward":          s,
+			"sysctl net.ipv4.conf.all.forwarding": sysctlSpec(t, "net.ipv4.conf.all.forwarding", other),
+			"sysctl vm.swappiness":                sysctlSpec(t, "vm.swappiness", "17"),
+			"sysctl vm.missing":                   sysctlSpec(t, "vm.missing", "17"),
+			"kernel_module dummy":                 &KernelModuleSpec{Name: "dummy"},
+		}}
+		if err := setLive(c, s); err != nil {
+			t.Fatal(err)
+		}
+		if v, _, _ := readLive(s); v != "1" {
+			t.Errorf("the other key at %s: ip_forward %s", other, v)
+		}
+		if b, _ := os.ReadFile(filepath.Join(proc, "vm/swappiness")); string(b) != "60\n" {
+			t.Errorf("vm.swappiness %q", b)
+		}
+	}
+}
+
+// A value in another base than the kernel prints is not written.
+func TestSysctlSetLiveOtherBase(t *testing.T) {
+	_, proc := sysctlAt(t)
+	for _, tc := range []struct {
+		before, value string
+		refused       bool
+	}{
+		{"0", "0x10000000", true},
+		{"60", "010", true},
+		{"60", "00", true},
+		{"-1", "-01", true},
+		{"32768 60999", "2000 0X9c40", true},
+		{"60", "0", false},
+		{"60", "10", false},
+		{"60", "-1", false},
+		// Keys whose own values can start with 0.
+		{"00000000,00000003", "00000000,00000001", false},
+		{"ff", "0f", false},
+		{"", "0-3", false},
+	} {
+		s := sysctlSpec(t, "vm.x", tc.value)
+		sysctlFiles(t, proc, map[string]string{"vm/x": tc.before + "\n"})
+		err := setLive(&resource.Ctx{}, s)
+		want, live := "", tc.value
+		if tc.refused {
+			want, live = `the kernel reads "`+tc.value+`" for vm.x as octal or hexadecimal: give the value as /proc/sys prints it, in decimal`, tc.before
+		}
+		b, _ := os.ReadFile(filepath.Join(proc, "vm/x"))
+		if got, _, _ := strings.Cut(string(b), "\n"); errString(err) != want || got != live {
+			t.Errorf("%q over %q: error %v, live %q; want %q, %q", tc.value, tc.before, err, got, want, live)
+		}
 	}
 }
 
@@ -607,9 +724,10 @@ func TestSysctlSetLiveMisread(t *testing.T) {
 		{"vm.swappiness", "1000", "17", "1000"},
 		{"net.ipv4.tcp_fastopen_key", tfoNoKey, "1-2-3-4", "1-2-3-4"},
 	} {
-		s := sysctlSpec(t, tc.key, tc.value)
+		// Not normalized: that writes the key in the kernel's form.
+		s := &SysctlSpec{Key: tc.key, Value: tc.value}
 		sysctlFiles(t, "/", map[string]string{s.procPath(): tc.before + "\n"})
-		err := setLive(s)
+		err := setLive(&resource.Ctx{}, s)
 		if err == nil || !strings.HasPrefix(err.Error(), "the kernel set "+tc.key+" to ") {
 			t.Fatalf("%s: error %v", tc.key, err)
 		}

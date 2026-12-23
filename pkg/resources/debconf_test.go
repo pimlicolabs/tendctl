@@ -390,7 +390,7 @@ func TestDebconfConceal(t *testing.T) {
 		{"password", "string", debconfObserved{"string", digest}, debconfObserved{"string", digest}},
 		{"string", "select", debconfObserved{"string", "high"}, debconfObserved{"string", "high"}},
 	} {
-		if got := (debconfImpl{}).Conceal(spec(tc.from), spec(tc.to), tc.o); got != tc.want {
+		if got := (debconfImpl{}).Conceal(nil, spec(tc.from), spec(tc.to), tc.o); got != tc.want {
 			t.Errorf("%s to %s, %+v: %+v, want %+v", tc.from, tc.to, tc.o, got, tc.want)
 		}
 	}

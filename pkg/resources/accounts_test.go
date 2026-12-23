@@ -1,9 +1,14 @@
 package resources
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 func TestCheckAccountName(t *testing.T) {
@@ -163,5 +168,156 @@ func TestGroupShadowCommands(t *testing.T) {
 		if strings.Join(got, "; ") != tc.want {
 			t.Errorf("%q %q: %q, want %q", tc.password, tc.admins, got, tc.want)
 		}
+	}
+}
+
+// fakeShadowTools puts getent, userdel, groupadd and chgpasswd first on PATH,
+// which work on the files passwd, group and gshadow of the directory it
+// returns as the real ones do on /etc. userdel deletes the group of the
+// user's name too, and each command fails once per line of <command>.fail.
+func fakeShadowTools(t *testing.T) (*resource.Ctx, string) {
+	t.Helper()
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fail := func(cmd string) string {
+		return "cd " + dir + "\nif [ -s " + cmd + ".fail ]; then sed -i 1d " + cmd + ".fail; echo busy; exit 10; fi\n"
+	}
+	fakeTool(t, bin, "getent", "grep \"^$2:\" "+dir+"/$1 || exit 2\n")
+	fakeTool(t, bin, "userdel", fail("userdel")+`grep -q "^$1:" passwd || exit 6
+sed -i "/^$1:/d" passwd group gshadow
+`)
+	fakeTool(t, bin, "groupadd", fail("groupadd")+`echo "$3:x:$2:" >> group
+echo "$3:!::" >> gshadow
+`)
+	fakeTool(t, bin, "chgpasswd", fail("chgpasswd")+`IFS=: read -r name pw
+sed -i "s/^$name:[^:]*:/$name:$pw:/" gshadow
+`)
+	onPath(t, bin)
+	return &resource.Ctx{Context: context.Background(), DataDir: filepath.Join(dir, "data")}, dir
+}
+
+// TestUserdelPutsGroupBackLater: a removal that stops after userdel deleted
+// the group is finished by the next one, or by a Create of the user.
+func TestUserdelPutsGroupBackLater(t *testing.T) {
+	const group, gshadow = "app:x:1500:\n", "app:secret::\n"
+	for _, tc := range []struct {
+		name string
+		// fails is the command that fails once; between runs a shell command
+		// before the second removal.
+		fails, between string
+		noKeep         bool
+		// err is the first removal's error, group and gshadow what the second
+		// one leaves.
+		err, group, gshadow string
+	}{
+		{name: "groupadd fails", fails: "groupadd",
+			err: "userdel deleted the group app (gid 1500) with the user, and putting it back failed: groupadd: exit status 10", group: group, gshadow: gshadow},
+		{name: "chgpasswd fails", fails: "chgpasswd", err: "chgpasswd: exit status 10", group: group, gshadow: gshadow},
+		{name: "put back by hand", fails: "groupadd", between: "echo app:x:1700: >> group; echo 'app:!::' >> gshadow",
+			err: "putting it back failed", group: "app:x:1700:\n", gshadow: "app:!::\n"},
+		// A removal before userdel did anything: the next one keeps the
+		// group as it is by then.
+		{name: "userdel fails", fails: "userdel", between: "sed -i s/1500/1600/ group",
+			err: "userdel: exit status 10", group: "app:x:1600:\n", gshadow: gshadow},
+		{name: "not kept", fails: "userdel", noKeep: true, err: "userdel: exit status 10"},
+		{name: "nothing fails", group: group, gshadow: gshadow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, dir := fakeShadowTools(t)
+			for name, content := range map[string]string{
+				"passwd": "app:x:1500:1500::/home/app:/bin/sh\n", "group": group, "gshadow": gshadow,
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.fails != "" {
+				if err := os.WriteFile(filepath.Join(dir, tc.fails+".fail"), []byte("1\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := userdel(c, "app", !tc.noKeep)
+			if tc.err == "" && err != nil || tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {
+				t.Fatalf("first removal: %v, want %q", err, tc.err)
+			}
+			if tc.between != "" {
+				if _, err := c.Run(resource.Command{Name: "sh", Args: []string{"-c", tc.between}, Dir: dir}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := userdel(c, "app", !tc.noKeep); err != nil {
+				t.Fatalf("second removal: %v", err)
+			}
+			for name, want := range map[string]string{"passwd": "", "group": tc.group, "gshadow": tc.gshadow} {
+				if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != want {
+					t.Errorf("%s: %q, %v, want %q", name, got, err, want)
+				}
+			}
+			if left, _ := os.ReadDir(c.DataDir); len(left) > 0 {
+				t.Errorf("records left: %v", left)
+			}
+		})
+	}
+}
+
+// TestGroupCreatePutsGroupBack: a group resource that makes a group userdel
+// deleted, and that nothing put back, makes it as it was, but with the gid
+// the config sets.
+func TestGroupCreatePutsGroupBack(t *testing.T) {
+	const kept = `{"gid":1500,"shadow":["app","secret","",""]}`
+	for _, tc := range []struct {
+		name, group string
+		gid         *int
+		// fails is the command that fails once, in a first Create.
+		fails   string
+		want    string
+		gshadow string
+	}{
+		{name: "no gid set", want: "app:x:1500:\n", gshadow: "app:secret::\n"},
+		{name: "gid set", gid: groupTestGID(1600), want: "app:x:1600:\n", gshadow: "app:secret::\n"},
+		{name: "groupadd fails", fails: "groupadd", want: "app:x:1500:\n", gshadow: "app:secret::\n"},
+		{name: "chgpasswd fails", fails: "chgpasswd", want: "app:x:1500:\n", gshadow: "app:secret::\n"},
+		{name: "chgpasswd fails, gid set", gid: groupTestGID(1600), fails: "chgpasswd", want: "app:x:1600:\n", gshadow: "app:secret::\n"},
+		{name: "made by hand since", group: "app:x:1700:\n", want: "app:x:1700:\n", gshadow: "app:!::\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, dir := fakeShadowTools(t)
+			gshadow := ""
+			if tc.group != "" {
+				gshadow = "app:!::\n"
+			}
+			files := map[string]string{"passwd": "", "group": tc.group, "gshadow": gshadow, "data/user-app-group.json": kept}
+			if tc.fails != "" {
+				files[tc.fails+".fail"] = "1\n"
+			}
+			if err := os.Mkdir(c.DataDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			spec := &GroupSpec{Name: "app", GID: tc.gid}
+			if tc.fails != "" {
+				if _, _, err := Group.Create(c, spec); err == nil {
+					t.Fatal("the first Create succeeded")
+				}
+			}
+			if _, _, err := Group.Create(c, spec); err != nil {
+				t.Fatal(err)
+			}
+			for name, want := range map[string]string{"group": tc.want, "gshadow": tc.gshadow} {
+				if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != want {
+					t.Errorf("%s: %q, %v, want %q", name, got, err, want)
+				}
+			}
+			if left, _ := os.ReadDir(c.DataDir); len(left) > 0 {
+				t.Errorf("records left: %v", left)
+			}
+		})
 	}
 }

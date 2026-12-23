@@ -171,17 +171,19 @@ func leadingGroup(re *regexp.Regexp, name string) string {
 	return ""
 }
 
-func (s *FileReplaceSpec) id() string {
+// id shows the replacement as its digest when conceal is set.
+func (s *FileReplaceSpec) id(conceal bool) string {
 	repl := strconv.Quote(s.Replacement)
-	if s.Sensitive {
-		repl = "sha256:" + sha256Hex([]byte(s.Replacement))
+	if conceal {
+		repl = textDigest(s.Replacement)
 	}
 	return s.Path + ": /" + s.Regexp + "/ -> " + repl
 }
 
-// replace is replaceAll on the spec, its error naming the file.
-func (s *FileReplaceSpec) replace(content []byte) ([]byte, int, error) {
-	out, pending, err := replaceAll(s.re, s.Replacement, content, s.Sensitive)
+// replace is replaceAll on the spec, its error naming the file, and quoting
+// none of its text when that is hidden.
+func (s *FileReplaceSpec) replace(c *resource.Ctx, content []byte) ([]byte, int, error) {
+	out, pending, err := replaceAll(s.re, s.Replacement, content, s.Sensitive || hidden(c, s.Path))
 	if err != nil {
 		return nil, 0, fmt.Errorf("%s: %w", s.Path, err)
 	}
@@ -240,14 +242,19 @@ var FileReplace = resource.Define[FileReplaceSpec, fileReplaceObserved, struct{}
 	"Every match of a regular expression in a text file, replaced; the rest of the file is left alone, so packages and people can edit it too. A changed regexp or replacement works on the file as it is: text replaced before stays, unless the new regexp matches it. Removing it leaves the text as it is.",
 	false, fileReplaceImpl{})
 
-func (fileReplaceImpl) ID(s *FileReplaceSpec) string { return s.id() }
+func (fileReplaceImpl) ID(s *FileReplaceSpec) string { return s.id(s.Sensitive) }
+
+// ConcealID: the replacement is in the ID.
+func (fileReplaceImpl) ConcealID(c *resource.Ctx, s *FileReplaceSpec) string {
+	return s.id(s.Sensitive || hidden(c, s.Path))
+}
 
 func (fileReplaceImpl) Read(c *resource.Ctx, s *FileReplaceSpec) (fileReplaceObserved, bool, error) {
 	content, exists, err := readText(s.Path)
 	if err != nil || !exists {
 		return fileReplaceObserved{}, false, err
 	}
-	_, pending, err := s.replace(content)
+	_, pending, err := s.replace(c, content)
 	if err != nil {
 		return fileReplaceObserved{}, false, err
 	}
@@ -263,7 +270,7 @@ func (fileReplaceImpl) Preview(c *resource.Ctx, s *FileReplaceSpec) (resource.Pr
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	out, _, err := s.replace(current)
+	out, _, err := s.replace(c, current)
 	if err != nil {
 		return resource.Preview{}, err
 	}
@@ -288,20 +295,20 @@ func (fileReplaceImpl) Create(c *resource.Ctx, s *FileReplaceSpec, existing *fil
 	if existing == nil {
 		return none, fmt.Errorf("%s does not exist: make the resource that provides it run first (depends_on)", s.Path)
 	}
-	return none, s.apply()
+	return none, s.apply(c)
 }
 
 func (fileReplaceImpl) Update(c *resource.Ctx, s *FileReplaceSpec, _ fileReplaceObserved, _ struct{}) error {
-	return s.apply()
+	return s.apply(c)
 }
 
 // apply replaces the matches in the file as it is.
-func (s *FileReplaceSpec) apply() error {
+func (s *FileReplaceSpec) apply(c *resource.Ctx) error {
 	_, err := editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) {
-		out, _, err := s.replace(old)
+		out, _, err := s.replace(c, old)
 		return out, err
 	})
-	return err
+	return concealOutput(c, s.Path, err)
 }
 
 // Delete leaves the replaced text.

@@ -38,15 +38,27 @@ file_block "ssh_hardening" {
 }
 ```
 
-Manage each path one way. A `file` and a `file_line` on the same path undo each
-other at every apply. The same goes for a `file` on a path another type writes:
+Manage each path one way. The plan fails when two resources write the same whole
+file, such as a `file`, a `symlink` or a `download` on a path that one of these
+types writes:
 
 | Type | Writes |
 | --- | --- |
-| [`timezone`](/docs/reference/resources/timezone/) | `/etc/localtime`, `/etc/timezone` |
+| [`systemd_service`](/docs/reference/resources/systemd_service/) with `unit_file` | the unit's file |
+| [`supervisor_program`](/docs/reference/resources/supervisor_program/) | the program's file |
+| [`apt_repository`](/docs/reference/resources/apt_repository/), [`dnf_repository`](/docs/reference/resources/dnf_repository/) | the repository's file and its key |
+| [`go_package`](/docs/reference/resources/go_package/) | the program |
+| [`hostname`](/docs/reference/resources/hostname/) | `/etc/hostname` |
+| [`timezone`](/docs/reference/resources/timezone/) | `/etc/localtime` |
 | [`sysctl`](/docs/reference/resources/sysctl/) | `/etc/sysctl.d/tend-<key>.conf` |
 | [`kernel_module`](/docs/reference/resources/kernel_module/) | `/etc/modules-load.d/tend-<name>.conf`, `/etc/modprobe.d/tend-<name>.conf` |
-| [`mount`](/docs/reference/resources/mount/), [`swap_file`](/docs/reference/resources/swap_file/) | `/etc/fstab` |
+
+Several resources can edit one file. A `file` on the path of such an edit, as of
+a `file_line`, or of `/etc/fstab`, which [`mount`](/docs/reference/resources/mount/)
+and [`swap_file`](/docs/reference/resources/swap_file/) edit, is accepted, but
+the two undo each other at every apply unless the content already has the edit.
+The same goes for a `file` at `/etc/timezone`, which `timezone` writes only where
+it is already there: both must name the same zone.
 
 :::caution[Files in users' homes]
 tend runs as root, and the types in the first table follow symbolic links. A user

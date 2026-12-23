@@ -324,6 +324,24 @@ func TestArchiveFormats(t *testing.T) {
 			{name: "DIR/", dir: true}, {name: "DIR/FOO-UNAR.TXT", body: "fat"},
 		}, false))
 		cfg.WriteString(archiveBlock("fat", "/opt/tend-e2e-fat", fat, fatSum, 0))
+		// A directory that only its trailing slash marks, as Java's jar and
+		// Go's zip.Writer.Create write them.
+		var slash bytes.Buffer
+		zw := zip.NewWriter(&slash)
+		for _, name := range []string{"static/", "static/app.css"} {
+			w, err := zw.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "static/app.css" {
+				w.Write([]byte("css"))
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		slashed, slashedSum := putArchive(h, "fmt.slash.zip", slash.Bytes())
+		cfg.WriteString(archiveBlock("slash", "/opt/tend-e2e-slash", slashed, slashedSum, 0, `owner = "nobody"`))
 		misc, miscSum := putArchive(h, "fmt.misc.txz", xzOf(t, tarOf(t, []archiveEntry{
 			{name: "くらとみ/ファイル.txt", mode: 0o644, body: "non-ASCII"},
 			{name: "a b/'q\"$x", mode: 0o644, body: "quotable"},
@@ -353,6 +371,9 @@ share/link l 777 root root -> doc.txt
 		}
 		if got := h.sh("cd /opt/tend-e2e-fat && find . -mindepth 1 -printf '%P %m\\n' | LC_ALL=C sort"); got != "DIR 755\nDIR/FOO-UNAR.TXT 644\n" {
 			t.Errorf("fat:\n%s", got)
+		}
+		if got := h.sh("stat -c %a /opt/tend-e2e-slash/static && chroot --userspec=nobody / cat /opt/tend-e2e-slash/static/app.css"); got != "755\ncss" {
+			t.Errorf("slash:\n%s", got)
 		}
 		if got := h.sh("cd /opt/tend-e2e-misc && find . -mindepth 1 -printf '%P %y %m\\n' | LC_ALL=C sort && cat 'a b/'\\''q\"$x' くらとみ/ファイル.txt"); got != `a b d 755
 a b/'q"$x f 644

@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A third-party apt repository: a deb822 source pinned to its signing key.
 
-Changing it refreshes the package lists; `apt_package` resources that refer to it install from it.
+Changing it refreshes the package lists, and fails, changing nothing, when apt cannot download the repository's; `apt_package` resources that refer to it install from it.
 
 Removing it deletes the source and the key, and leaves the packages installed from it.
 

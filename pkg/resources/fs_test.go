@@ -563,7 +563,7 @@ func TestManagedPathsOfExistingTypes(t *testing.T) {
 	if err != nil || paths != nil {
 		t.Fatalf("systemd_service without unit_file: %v, %v", paths, err)
 	}
-	if paths, err := File.ManagedPaths(nil, decode(File, `{"path":"/x","content":""}`)); err != nil || paths != nil {
+	if paths, err := File.ManagedPaths(nil, decode(File, `{"path":"/x","content":""}`)); err != nil || strings.Join(paths, " ") != "/x" {
 		t.Fatalf("file: %v, %v", paths, err)
 	}
 }

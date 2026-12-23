@@ -61,6 +61,12 @@ func rpmReason(h *host, pkg string) string {
 	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(out)), " ", "-")
 }
 
+// markDependency gives an installed package dnf's reason for a dependency.
+func (h *host) markDependency(pkg string) {
+	h.t.Helper()
+	h.sh(`verb=remove; [ "$(basename "$(readlink -f "$(command -v dnf)")")" != dnf5 ] || verb=dependency; dnf -y -q mark $verb ` + pkg)
+}
+
 // tendTestPackages lists the tend-test packages installed, sorted by name.
 func tendTestPackages(h *host) string {
 	return strings.TrimSpace(h.sh("rpm -qa --qf '%{NAME}\n' 'tend-test*' | sort"))
@@ -311,7 +317,7 @@ dnf_package "test" {
 }`))
 		h.fixture("dnf -y -q install tend-test-needy", "") // rpmRepo's undo removes it
 		logs := dnfApplyLogs(h, h.graph(""))
-		if !strings.Contains(strings.Join(logs, "\n"), "keeping tend-test: tend-test-needy-1.0-1.noarch needs it") {
+		if !strings.Contains(strings.Join(logs, "\n"), "keeping tend-test: tend-test-needy needs it") {
 			t.Fatalf("logs: %q", logs)
 		}
 		if got := tendTestPackages(h); got != "tend-test\ntend-test-needy" {
@@ -379,7 +385,7 @@ dnf_package "lib" {
   name   = "tend-test-lib"
   absent = true
 }`))
-		if err == nil || !strings.Contains(err.Error(), "tend-test-lib is needed by tend-test-app-1.0-1.noarch: remove those too, or drop absent") {
+		if err == nil || !strings.Contains(err.Error(), "tend-test-lib is needed by tend-test-app: remove those too, or drop absent") {
 			t.Fatalf("err = %v", err)
 		}
 		if got := tendTestPackages(h); got != "tend-test-app\ntend-test-lib" {
@@ -582,15 +588,13 @@ dnf_package "lib" {
 }
 
 // TestDnfPackageAbsentPair: absent on a package and on the package that
-// needs it. Declared in that order, absent cannot remove the first while
-// the second is installed: the error says to order them with depends_on,
-// and with it one apply removes both.
+// needs it removes both, whichever comes first.
 func TestDnfPackageAbsentPair(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		h.rpmRepo()
-		h.fixture("dnf -y -q install tend-test-app", "") // rpmRepo's undo removes them
-		cfg := func(dependsOn string) *graph.Graph {
-			return h.graph(`
+		for _, dependsOn := range []string{"", "depends_on = [dnf_package.app]"} {
+			h.sh("dnf -y -q install tend-test-app") // rpmRepo's undo removes them
+			g := h.graph(`
 dnf_package "lib" {
   name   = "tend-test-lib"
   absent = true
@@ -600,17 +604,53 @@ dnf_package "app" {
   name   = "tend-test-app"
   absent = true
 }`)
+			h.apply(g)
+			if got := tendTestPackages(h); got != "" {
+				t.Fatalf("%q: installed: %q", dependsOn, got)
+			}
 		}
-		err := dnfApplyErr(h, cfg(""))
-		if err == nil || !strings.Contains(err.Error(), `dnf_package.lib: tend-test-lib is needed by tend-test-app-1.0-1.noarch, which dnf_package "tend-test-app" removes: list it in depends_on, so that it goes first`) {
-			t.Fatalf("err = %v", err)
+	})
+}
+
+// TestDnfPackageAbsentCycle keeps cronie absent, which needs cronie-anacron
+// and which cronie-anacron needs: alone, when dnf brought that one in, and
+// both of them, in either order, when a person installed both.
+func TestDnfPackageAbsentCycle(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		undo := ""
+		if rpmEVR(h, "cronie") != "" {
+			undo = "dnf -y -q install cronie"
 		}
-		if got := tendTestPackages(h); got != "tend-test-app\ntend-test-lib" {
-			t.Fatalf("installed: %q", got)
+		h.fixture("dnf -y -q install cronie", undo)
+		const cron = `
+dnf_package "cron" {
+  name   = "cronie"
+  absent = true
+}`
+		const anacron = `
+dnf_package "anacron" {
+  name   = "cronie-anacron"
+  absent = true
+}`
+		gone := func(how string) {
+			t.Helper()
+			for _, pkg := range []string{"cronie", "cronie-anacron"} {
+				if got := rpmEVR(h, pkg); got != "" {
+					t.Fatalf("%s: %s %s is installed", how, pkg, got)
+				}
+			}
 		}
-		h.apply(cfg("depends_on = [dnf_package.app]"))
-		if got := tendTestPackages(h); got != "" {
-			t.Fatalf("installed: %q", got)
+		// crontabs, which cronie-anacron needs, needs cronie on RHEL 10.
+		// AlmaLinux's image does not record why either is installed.
+		h.markDependency("cronie-anacron crontabs")
+		if logs := dnfApplyLogs(h, h.graph(cron)); !strings.Contains(strings.Join(logs, "\n"), "dnf remove cronie cronie-anacron") {
+			t.Fatalf("logs: %q", logs)
+		}
+		gone("cronie alone")
+		for _, src := range []string{cron + anacron, anacron + cron} {
+			h.sh("dnf -y -q install cronie cronie-anacron")
+			h.apply(h.graph(src))
+			gone(src)
 		}
 	})
 }

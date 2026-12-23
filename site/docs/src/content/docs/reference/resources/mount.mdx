@@ -14,7 +14,7 @@ A filesystem listed in `/etc/fstab` and mounted at its mount point: a block devi
 
 A missing mount point is created. A changed entry is remounted with its new options; a different source is mounted in place of what was there, unless `/etc/fstab` did not list that: then the apply fails until you unmount it.
 
-Removing it unmounts it and deletes its line, and the mount point if tend made it and it is empty; a filesystem in use fails the removal. With `fstab_only`, only the line goes.
+Removing it unmounts it and deletes its line, and the mount point if tend made it and it is empty; a filesystem in use fails the removal. The unmount of a network share waits 30 seconds at most for a server that does not answer. With `fstab_only`, only the line goes.
 
 ## Example
 
@@ -52,7 +52,7 @@ Absolute path of the mount point. A missing one is created, mode 0755, when tend
 
 ### `source`
 
-What to mount, as fstab writes it: `"/dev/vdb1"`, `"UUID=..."`, `"LABEL=..."`, `"host:/export"` for NFS, `"//host/share"` for CIFS, a directory for a bind mount, an image file, or `"tmpfs"`.
+What to mount, as fstab writes it: `"/dev/vdb1"`, `"UUID=..."`, `"LABEL=..."`, `"host:/export"` for NFS, `"//host/share"` for CIFS, a directory for a bind mount, an image file, or `"tmpfs"`. A network share is written as the kernel lists it (findmnt -no SOURCE), without the symlinks an NFS server follows inside its export.
 
 </Attribute>
 
@@ -68,7 +68,7 @@ Filesystem type: `"ext4"`, `"xfs"`, `"nfs"`, `"cifs"`, `"tmpfs"`, or `"none"` fo
 
 ### `options`
 
-Mount options, one per element, as in fstab: `["noatime", "nofail"]`. A change remounts the filesystem; when the kernel refuses the remount, or an option of the filesystem is dropped, which a remount keeps, tend unmounts and mounts it. A change never unmounts tmpfs, which would delete its files: a remount the kernel refuses fails, and a dropped option stays until the next mount, as on a busy filesystem. Dropping x-systemd.automount stops the automount, which unmounts what it mounted, unless that is tmpfs: then it fails. Default `["defaults"]`.
+Mount options, one per element, as in fstab: `["noatime", "nofail"]`. A change remounts the filesystem; when the kernel refuses the remount, or an option of the filesystem is dropped, which a remount keeps, tend unmounts and mounts it. A change never unmounts tmpfs, which would delete its files: a remount the kernel refuses fails, and a dropped option stays until the next mount, as on a busy filesystem. Adding x-systemd.automount unmounts the filesystem and starts its automount; for tmpfs and a busy filesystem, that waits for the next boot. Dropping x-systemd.automount stops the automount, which unmounts what it mounted, unless that is tmpfs: then it fails. Default `["defaults"]`.
 
 </Attribute>
 

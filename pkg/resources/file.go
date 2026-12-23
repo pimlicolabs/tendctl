@@ -85,6 +85,10 @@ var File = resource.Define[FileSpec, fileObserved, struct{}]("file",
 
 func (fileImpl) ID(s *FileSpec) string { return s.Path }
 
+func (fileImpl) OwnedFiles(_ *resource.Ctx, s *FileSpec) ([]string, error) {
+	return []string{s.Path}, nil
+}
+
 func (fileImpl) Read(c *resource.Ctx, s *FileSpec) (fileObserved, bool, error) {
 	fi, err := lstat(s.Path)
 	if err != nil || fi == nil {
@@ -148,17 +152,20 @@ func (fileImpl) Create(c *resource.Ctx, s *FileSpec, _ *fileObserved) (struct{},
 	if err := refuseLockedDir(filepath.Dir(s.Path)); err != nil {
 		return none, err
 	}
-	return none, writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate)
+	return none, concealOutput(c, s.Path, writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate))
 }
 
 func (fileImpl) Update(c *resource.Ctx, s *FileSpec, current fileObserved, _ struct{}) error {
 	if current.SHA256 != sha256Hex(s.bytes()) {
-		return writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate)
+		return concealOutput(c, s.Path, writeFile(s.Path, s.bytes(), s.meta(), s.Attributes, s.Validate))
 	}
 	return withAttributes(s.Path, s.Attributes, func() error { return applyMeta(s.Path, s.meta()) })
 }
 
 func (fileImpl) Delete(c *resource.Ctx, s *FileSpec, _ struct{}) error {
+	if leftToAnother(c, s.Path) {
+		return nil
+	}
 	there, err := isStill(c, s.Path, "regular file", os.FileMode.IsRegular)
 	if err != nil || !there {
 		return err

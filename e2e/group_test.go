@@ -212,6 +212,9 @@ func TestGroupOfTheLoginUsersSudoStays(t *testing.T) {
 		if got, members, _ := groupEntry(h, name); got != gid || members != before {
 			t.Fatalf("%s: gid %s, members %q", name, got, members)
 		}
+		// As the error says. The delete is on record by now, so without this
+		// every later apply on the host would try it again.
+		h.apply(h.graph(removed("group.admin", "forget")))
 	})
 }
 

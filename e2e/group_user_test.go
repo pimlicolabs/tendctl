@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -89,6 +90,107 @@ user "app" {
 	})
 }
 
+// TestUserRemovalFinishesItsGroup: when groupadd fails to put back the group
+// userdel deleted with the user, the next apply does, with its gid and its
+// gshadow entry, whether it removes the user, makes it again, or first makes
+// the group for a group resource.
+func TestUserRemovalFinishesItsGroup(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture(`cat > /usr/local/sbin/groupadd <<'EOF'
+#!/bin/sh
+if rm /run/tend-groupadd-fail 2>/dev/null; then
+	echo "groupadd: cannot lock /etc/group; try again later." >&2
+	exit 10
+fi
+exec /usr/sbin/groupadd "$@"
+EOF
+chmod 755 /usr/local/sbin/groupadd
+/usr/sbin/groupadd -g 4781 tend-back
+echo `+quote("tend-back:"+uaH0)+` | chgpasswd -e`,
+			"rm -f /usr/local/sbin/groupadd /run/tend-groupadd-fail; groupdel tend-back")
+		entries := func() string { return h.sh("grep -h '^tend-back:' /etc/group /etc/gshadow || true") }
+		before := entries()
+		user := h.graph(`user "u" { name = "tend-back" }`)
+		// half removes the user and leaves the group deleted.
+		half := func(g *graph.Graph) {
+			t.Helper()
+			h.sh("touch /run/tend-groupadd-fail")
+			if err := groupApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "userdel deleted the group tend-back (gid 4781) with the user, and putting it back failed") {
+				t.Fatalf("removal: %v", err)
+			}
+			uaGone(h, "passwd", "tend-back")
+			groupAbsent(h, "tend-back")
+		}
+
+		h.apply(user)
+		half(h.graph(""))
+		if got := summary(h.apply(h.graph(""))); got != "user.u:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := entries(); got != before {
+			t.Fatalf("the group before %q, after %q", before, got)
+		}
+
+		// The user comes back instead.
+		h.apply(user)
+		half(h.graph(""))
+		if got := summary(h.apply(user)); got != "user.u:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := uaPasswd(h, "tend-back", "4"); got != "4781" {
+			t.Fatalf("primary gid %s", got)
+		}
+		if got := entries(); got != before {
+			t.Fatalf("the group before %q, after %q", before, got)
+		}
+		h.apply(h.graph(""))
+		if got := entries(); got != before {
+			t.Fatalf("the group before %q, after %q", before, got)
+		}
+
+		// A group resource keeps it, and takes it over with the same gid. Its
+		// removal together with the user's leaves neither.
+		grp := `group "g" { name = "tend-back" }
+`
+		both := h.graph(grp + `user "u" { name = group.g.name }`)
+		h.apply(both)
+		half(h.graph(grp))
+		h.apply(h.graph(grp))
+		if got := entries(); got != before {
+			t.Fatalf("the group before %q, after %q", before, got)
+		}
+
+		// The group resource makes it again before the user's removal, or its
+		// Create, gets to: when the user got another name, and when it comes
+		// back.
+		h.apply(both)
+		renamed := h.graph(grp + `user "u" { name = "tend-back-new" }`)
+		half(renamed)
+		if got := summary(h.apply(renamed)); got != "group.g:create user.u:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := entries(); got != before {
+			t.Fatalf("the group before %q, after %q", before, got)
+		}
+		h.apply(both)
+		half(h.graph(grp))
+		if got := summary(h.apply(both)); got != "group.g:create user.u:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := entries(); got != before {
+			t.Fatalf("the group before %q, after %q", before, got)
+		}
+
+		half(h.graph(grp))
+		h.apply(h.graph(removed("group.g", "delete")))
+		groupAbsent(h, "tend-back")
+		if left := strings.TrimSpace(h.sh("ls /var/lib/tend/data 2>/dev/null | grep tend-back || true")); left != "" {
+			t.Fatalf("records left: %s", left)
+		}
+		h.sh("/usr/sbin/groupadd -g 4781 tend-back") // for the fixture's undo
+	})
+}
+
 // TestGroupForgottenWithItsUser: the group useradd made with a user, which a
 // group resource took over, is forgotten in the apply that deletes the user.
 // userdel would delete it: it stays, as forgetting it says.
@@ -162,6 +264,49 @@ user "same" {
 			if h.root("getent passwd "+u).Run() == nil {
 				t.Fatalf("user %s exists", u)
 			}
+		}
+	})
+}
+
+// TestUserCreatedButNotReadBack: an account useradd made is tend's own even
+// when the look at it right after that fails, and the apply with it: the
+// next plan is empty, and removing the user deletes the account.
+func TestUserCreatedButNotReadBack(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		// /usr/local/sbin comes first in the agent's PATH: of the looks at
+		// the account after useradd, the one that is part of creating it
+		// works, and the next fails, as when sssd or nscd restarts.
+		h.fixture(`cat > /usr/local/sbin/useradd <<'EOF'
+#!/bin/sh
+/usr/sbin/useradd "$@" && touch /run/tend-getent-1
+EOF
+cat > /usr/local/sbin/getent <<'EOF'
+#!/bin/sh
+if [ "$1" = passwd ]; then
+  rm /run/tend-getent-2 2>/dev/null && exit 1
+  mv /run/tend-getent-1 /run/tend-getent-2 2>/dev/null
+fi
+exec /usr/bin/getent "$@"
+EOF
+chmod 755 /usr/local/sbin/useradd /usr/local/sbin/getent`,
+			"rm -f /usr/local/sbin/useradd /usr/local/sbin/getent /run/tend-getent-*")
+		g := h.graph(`
+user "u" {
+  name = "tend-unread"
+}`)
+		_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+		if err == nil || !strings.Contains(err.Error(), "user.u: read after apply: ") {
+			t.Fatalf("err = %v", err)
+		}
+		h.sh("/usr/bin/getent passwd tend-unread")
+		if p := h.apply(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("got %s, drift %+v", summary(p), p.Drift)
+		}
+		if got := summary(h.apply(h.graph(""))); got != "user.u:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if h.root("/usr/bin/getent passwd tend-unread").Run() == nil {
+			t.Fatal("the account is left")
 		}
 	})
 }

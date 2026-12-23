@@ -1,13 +1,17 @@
 package resources
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 func TestPnpmPackageSpecNormalize(t *testing.T) {
@@ -363,5 +367,29 @@ func TestFindPnpm(t *testing.T) {
 	}
 	if _, _, err := findPnpm(scope{User: "dev", Owner: account{Name: "dev", Home: filepath.Join(realHome, "gone")}}); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a home removed meanwhile: %v", err)
+	}
+}
+
+// The files of directories.bin that pnpm links as commands.
+func TestPnpmBinFiles(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"b c", "a", "more/d", ".hidden", ".git/e"} {
+		npmWriteFile(t, filepath.Join(dir, "cmds", f), "")
+	}
+	if err := os.Symlink("a", dir+"/cmds/link"); err != nil {
+		t.Fatal(err)
+	}
+	npmWriteFile(t, dir+"/package.json", `{"name":"x","directories":{"bin":"./cmds"}}`)
+	p := pnpm{sc: scope{Owner: account{Name: goCurrentUser(t)}}}
+	c := &resource.Ctx{Context: context.Background()}
+	pj, ok, err := p.manifest(c, dir)
+	if want := []string{"cmds/a", "cmds/b c", "cmds/more/d"}; err != nil || !ok || !slices.Equal(pj.BinFiles, want) {
+		t.Errorf("files %q, %v, %v, want %q", pj.BinFiles, ok, err, want)
+	}
+	if err := os.RemoveAll(dir + "/cmds"); err != nil {
+		t.Fatal(err)
+	}
+	if pj, ok, err := p.manifest(c, dir); err != nil || !ok || pj.BinFiles != nil {
+		t.Errorf("no directory: %q, %v, %v", pj.BinFiles, ok, err)
 	}
 }

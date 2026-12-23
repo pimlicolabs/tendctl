@@ -259,7 +259,12 @@ func (f *fwd) setTarget(target string) error {
 	if _, err := f.call(p, fwdConfigZone, "setTarget", "s", target); err != nil {
 		return err
 	}
-	_, err = f.call(fwdPath, fwdName, "reload")
+	return f.reload()
+}
+
+// reload loads the saved configuration into a running firewalld.
+func (f *fwd) reload() error {
+	_, err := f.call(fwdPath, fwdName, "reload")
 	return err
 }
 
@@ -272,15 +277,32 @@ func (firewalldTool) state(c *resource.Ctx) (fwState, error) {
 	if err != nil {
 		return fwState{}, err
 	}
+	if f.running && incomingOf(target) == "deny" {
+		live, err := f.liveTarget()
+		if err != nil {
+			return fwState{}, err
+		}
+		if incomingOf(live) == "allow" {
+			target = live
+		}
+	}
 	return fwState{Enabled: unitEnabled(c, "firewalld"), Running: f.running, Incoming: target}, nil
 }
 
 // denyIncoming gives the default zone the target "default", which rejects
-// what no rule allows.
-func (firewalldTool) denyIncoming(c *resource.Ctx) error {
+// what no rule allows. A saved target that refuses it too, such as DROP, is
+// kept: it only has to be loaded.
+func (t firewalldTool) denyIncoming(c *resource.Ctx) error {
 	f, err := openFirewalld(c)
 	if err != nil {
 		return err
+	}
+	target, err := f.target()
+	if err != nil {
+		return err
+	}
+	if incomingOf(target) == "deny" {
+		return t.reload(c)
 	}
 	return f.setTarget("default")
 }
@@ -299,8 +321,7 @@ func (firewalldTool) reload(c *resource.Ctx) error {
 		return err
 	}
 	c.Logf("firewalld: reload")
-	_, err = f.call(fwdPath, fwdName, "reload")
-	return err
+	return f.reload()
 }
 
 // richRule is the rule as firewalld prints it: a rich rule never merges
@@ -455,18 +476,27 @@ func (f *fwd) savedRules() (fwdZoneRules, error) {
 
 // liveRules reads what a running firewalld's default zone has in force.
 func (f *fwd) liveRules() (fwdZoneRules, error) {
-	var z fwdZoneRules
-	// (version, name, description, unused, target, ...)
-	v, err := f.call(fwdPath, fwdName, "getZoneSettings", "s", f.zone)
+	target, err := f.liveTarget()
+	z := fwdZoneRules{Target: target}
 	if err != nil {
 		return z, err
 	}
-	if len(v) < 6 || !strings.HasPrefix(v[0], "(sssbs") {
-		return z, fmt.Errorf("busctl getZoneSettings: unexpected reply %q", v)
-	}
-	z.Target = v[5]
 	err = f.lists(&z, fwdPath, fwdZone, "s", f.zone)
 	return z, err
+}
+
+// liveTarget is the default zone's target in force in a running firewalld:
+// a saved one is not until the next reload.
+func (f *fwd) liveTarget() (string, error) {
+	// (version, name, description, unused, target, ...)
+	v, err := f.call(fwdPath, fwdName, "getZoneSettings", "s", f.zone)
+	if err != nil {
+		return "", err
+	}
+	if len(v) < 6 || !strings.HasPrefix(v[0], "(sssbs") {
+		return "", fmt.Errorf("busctl getZoneSettings: unexpected reply %q", v)
+	}
+	return v[5], nil
 }
 
 // lists reads a zone's ports, services and rich rules, from its saved

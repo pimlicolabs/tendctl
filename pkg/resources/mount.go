@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -22,9 +24,9 @@ import (
 // point.
 type MountSpec struct {
 	Path      string   `hcl:"path" json:"path" doc:"Absolute path of the mount point. A missing one is created, mode 0755, when tend mounts it, and deleted, if empty, when the resource is removed."`
-	Source    string   `hcl:"source" json:"source" doc:"What to mount, as fstab writes it: \"/dev/vdb1\", \"UUID=...\", \"LABEL=...\", \"host:/export\" for NFS, \"//host/share\" for CIFS, a directory for a bind mount, an image file, or \"tmpfs\"."`
+	Source    string   `hcl:"source" json:"source" doc:"What to mount, as fstab writes it: \"/dev/vdb1\", \"UUID=...\", \"LABEL=...\", \"host:/export\" for NFS, \"//host/share\" for CIFS, a directory for a bind mount, an image file, or \"tmpfs\". A network share is written as the kernel lists it (findmnt -no SOURCE), without the symlinks an NFS server follows inside its export."`
 	FSType    string   `hcl:"fstype" json:"fstype" doc:"Filesystem type: \"ext4\", \"xfs\", \"nfs\", \"cifs\", \"tmpfs\", or \"none\" for a bind mount."`
-	Options   []string `hcl:"options,optional" json:"options,omitempty" doc:"Mount options, one per element, as in fstab: [\"noatime\", \"nofail\"]. A change remounts the filesystem; when the kernel refuses the remount, or an option of the filesystem is dropped, which a remount keeps, tend unmounts and mounts it. A change never unmounts tmpfs, which would delete its files: a remount the kernel refuses fails, and a dropped option stays until the next mount, as on a busy filesystem. Dropping x-systemd.automount stops the automount, which unmounts what it mounted, unless that is tmpfs: then it fails. Default [\"defaults\"]."`
+	Options   []string `hcl:"options,optional" json:"options,omitempty" doc:"Mount options, one per element, as in fstab: [\"noatime\", \"nofail\"]. A change remounts the filesystem; when the kernel refuses the remount, or an option of the filesystem is dropped, which a remount keeps, tend unmounts and mounts it. A change never unmounts tmpfs, which would delete its files: a remount the kernel refuses fails, and a dropped option stays until the next mount, as on a busy filesystem. Adding x-systemd.automount unmounts the filesystem and starts its automount; for tmpfs and a busy filesystem, that waits for the next boot. Dropping x-systemd.automount stops the automount, which unmounts what it mounted, unless that is tmpfs: then it fails. Default [\"defaults\"]."`
 	Passno    int      `hcl:"passno,optional" json:"passno,omitempty" doc:"fsck order at boot: 0 (never, the default), 1 for the root filesystem, 2 for the others."`
 	FstabOnly bool     `hcl:"fstab_only,optional" json:"fstab_only,omitempty" doc:"Only write the fstab line: tend neither mounts nor unmounts the filesystem, as for removable media."`
 }
@@ -141,7 +143,7 @@ type mountImpl struct{}
 
 // Mount manages a filesystem in /etc/fstab and its mount.
 var Mount = resource.Define[MountSpec, mountObserved, mountData]("mount",
-	"A filesystem listed in /etc/fstab and mounted at its mount point: a block device, an image file, a bind mount, tmpfs, NFS or CIFS. A missing mount point is created. A changed entry is remounted with its new options; a different source is mounted in place of what was there, unless /etc/fstab did not list that: then the apply fails until you unmount it. Removing it unmounts it and deletes its line, and the mount point if tend made it and it is empty; a filesystem in use fails the removal. With fstab_only, only the line goes.",
+	"A filesystem listed in /etc/fstab and mounted at its mount point: a block device, an image file, a bind mount, tmpfs, NFS or CIFS. A missing mount point is created. A changed entry is remounted with its new options; a different source is mounted in place of what was there, unless /etc/fstab did not list that: then the apply fails until you unmount it. Removing it unmounts it and deletes its line, and the mount point if tend made it and it is empty; a filesystem in use fails the removal. The unmount of a network share waits 30 seconds at most for a server that does not answer. With fstab_only, only the line goes.",
 	false, mountImpl{})
 
 func (mountImpl) ID(s *MountSpec) string { return s.Path }
@@ -185,6 +187,20 @@ func (s *MountSpec) mounted(c *resource.Ctx) (string, error) {
 		return top.Source, nil
 	}
 	return "", nil
+}
+
+// Conceal shows the entries, and the source of another filesystem that is
+// mounted, which can be one of theirs, as digests when a resource hides
+// /etc/fstab, but for what the config itself says in clear.
+func (mountImpl) Conceal(c *resource.Ctx, _, to *MountSpec, o mountObserved) mountObserved {
+	if !hidden(c, fstabPath) {
+		return o
+	}
+	o.Fstab = concealLines(o.Fstab, to.line())
+	if o.Mounted != nil {
+		o.Mounted = &concealLines([]string{*o.Mounted}, to.Source, "")[0]
+	}
+	return o
 }
 
 func (mountImpl) Desired(c *resource.Ctx, s *MountSpec) (mountObserved, error) {
@@ -287,10 +303,24 @@ func (s *MountSpec) switchOffAutomount(c *resource.Ctx) error {
 }
 
 // stopAutomount stops the automount unit for path, which unmounts its
-// autofs and what it mounted. A unit that is not loaded (exit 5) is gone
-// with its entry already.
+// autofs and whatever is mounted over that. A unit that is not loaded (exit
+// 5) is gone with its entry already.
 func stopAutomount(c *resource.Ctx, path string) error {
-	err := systemctlUnit(c, "stop", path, "automount")
+	top, on, err := automounted(path)
+	if err != nil {
+		return err
+	}
+	if on && slices.Contains(networkFilesystems, top.FSType) {
+		// systemd would unmount it in its own process, and every unit of the
+		// host would wait with it for a server that does not answer. What
+		// umount refuses, as a busy share, it only detaches, without waiting.
+		if _, err := unmount(c, path, top); err != nil {
+			if _, refused := errors.AsType[*exec.ExitError](err); !refused {
+				return err
+			}
+		}
+	}
+	err = systemctlUnit(c, "stop", path, "automount")
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 5 {
 		return nil
 	}
@@ -301,7 +331,7 @@ func stopAutomount(c *resource.Ctx, path string) error {
 // fstab line already written: something else on top is unmounted, then
 // the line is mounted (an automount is started); a mount of the source
 // whose entry changed from one with the options old (nil: none) takes the
-// new one (remount). It returns the topmost directory it made, and whether
+// new one (switchOnAutomount, remount). It returns the topmost directory it made, and whether
 // it unmounted anything.
 func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (created string, unmounted bool, err error) {
 	top, matched, err := s.top(c)
@@ -309,7 +339,25 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 		return "", false, err
 	}
 	if top != nil && !matched {
-		if _, err := c.Exec("umount", s.Path); err != nil {
+		if !changed && top.FSType == "nfs4" && strings.HasPrefix(s.FSType, "nfs") {
+			// The automount of this same entry may have mounted it, which no
+			// apply saw. It may also be another share: one mounted by hand, or
+			// by an earlier entry.
+			_, on, err := automounted(s.Path)
+			if err != nil {
+				return "", false, err
+			}
+			if on {
+				source, err := s.listed(c)
+				if err != nil {
+					return "", false, err
+				}
+				if source == top.Source {
+					return "", false, s.misnamed(top)
+				}
+			}
+		}
+		if _, err := unmount(c, s.Path, top); err != nil {
 			return "", false, err
 		}
 		unmounted = true
@@ -325,12 +373,144 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 		if created, err = makeMountPoint(s.Path); err != nil {
 			return "", unmounted, err
 		}
-		return created, unmounted, mountEntry(c, s.Path, s.Options)
+		if err := mountEntry(c, s.Path, s.Options); err != nil {
+			return created, unmounted, err
+		}
+		return created, unmounted, s.checkListed(c)
 	case changed && top.FSType != "autofs":
+		if s.automount() && systemdBooted() {
+			again, err := switchOnAutomount(c, s, top)
+			if again || err != nil {
+				return "", unmounted || again, err
+			}
+		}
 		again, err := remount(c, s.Path, top, old, s.Options)
 		return "", unmounted || again, err
 	}
 	return "", unmounted, nil
+}
+
+// switchOnAutomount starts the automount of the spec's entry, already
+// written, while its source, top, is mounted without one. systemd starts
+// none over a mount, so the source is unmounted first, and mounted when it
+// is used. One that is busy or memory-backed stays mounted, and the
+// automount starts at the next boot, as logged (conventions 3.14). It
+// reports whether it unmounted.
+func switchOnAutomount(c *resource.Ctx, s *MountSpec, top *mountInfo) (bool, error) {
+	if _, on, err := automounted(s.Path); err != nil || on {
+		return false, err // it runs: top is what it mounted
+	}
+	why := ""
+	if slices.Contains(memoryFilesystems, top.FSType) {
+		why = "unmounting " + top.FSType + " would delete its files"
+	} else if out, err := unmount(c, s.Path, top); err != nil {
+		why = "it cannot be unmounted now: " + execMessage(out, err)
+	} else {
+		return true, mountEntry(c, s.Path, s.Options)
+	}
+	c.Logf("the automount of %s starts at the next boot: %s", s.Path, why)
+	return false, nil
+}
+
+// automounted reports whether an automount's autofs is mounted at path,
+// alone or under what it mounted, and gives the top mount there, nil when
+// nothing is mounted.
+func automounted(path string) (top *mountInfo, on bool, err error) {
+	content, err := os.ReadFile(mountinfoPath)
+	if err != nil {
+		return nil, false, err
+	}
+	mounts, point := parseMountinfo(content), kernelPath(path)
+	return topMount(mounts, point), slices.ContainsFunc(mounts, func(m mountInfo) bool {
+		return m.Point == point && m.FSType == "autofs"
+	}), nil
+}
+
+// checkListed fails when the kernel lists the network share that the spec's
+// entry just mounted under another source, and unmounts it: an NFSv4 client
+// follows a symlink in the export, and lists where it leads. Read could not
+// tell such a share from another one, so every apply would mount it again,
+// and its removal would leave it mounted.
+func (s *MountSpec) checkListed(c *resource.Ctx) error {
+	content, err := os.ReadFile(mountinfoPath)
+	if err != nil {
+		return err
+	}
+	top := topMount(parseMountinfo(content), kernelPath(s.Path))
+	if top == nil || !slices.Contains(networkFilesystems, top.FSType) {
+		return nil
+	}
+	if matched, err := s.mounts(*top, hostProbe(c)); err != nil || matched {
+		return err
+	}
+	_, err = unmount(c, s.Path, top)
+	return errors.Join(s.misnamed(top), err)
+}
+
+// listed is the source the kernel lists for the spec's NFS share. To see it,
+// the share is mounted once more, in a mount namespace that ends with the
+// command, so nothing else on the host sees that mount. It is "" when the
+// share cannot be mounted now.
+func (s *MountSpec) listed(c *resource.Ctx) (string, error) {
+	dir, err := os.MkdirTemp("", "tend-mount-")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(dir)
+	ctx, cancel := context.WithTimeout(c, serverTimeout)
+	defer cancel()
+	out, err := (&resource.Ctx{Context: ctx}).Output(resource.Command{Name: "unshare", Args: []string{
+		"--mount", "sh", "-c", `mount -t "$1" -o "$2" --source "$3" --target "$4" && cat /proc/self/mountinfo`, "sh",
+		// One try, in the foreground, whatever the options say. The share may
+		// be mounted already, and SELinux can refuse to mount it again with
+		// what that mount caches.
+		s.FSType, strings.Join(s.Options, ",") + ",fg,retry=0,nosharecache", s.Source, dir}})
+	if err != nil {
+		return "", c.Err()
+	}
+	if top := topMount(parseMountinfo([]byte(out)), kernelPath(dir)); top != nil {
+		return top.Source, nil
+	}
+	return "", nil
+}
+
+// misnamed is the error for a share the spec's entry mounted as top, whose
+// source is not the spec's.
+func (s *MountSpec) misnamed(top *mountInfo) error {
+	return fmt.Errorf("the kernel lists %s, mounted at %s, as %s: write source = %q", s.Source, s.Path, top.Source, top.Source)
+}
+
+// networkFilesystems have a server, as the kernel names their types.
+var networkFilesystems = []string{"nfs", "nfs4", "cifs", "smb3"}
+
+// serverTimeout is how long tend waits for the server of a network share.
+// Unit tests shorten it.
+var serverTimeout = 30 * time.Second
+
+// unmount unmounts top, the filesystem mounted at path, and returns what
+// umount printed. umount takes a network share out of the mounts first, and
+// then tells its server, for minutes when that does not answer. It is killed
+// after serverTimeout: once the share is no longer mounted, the kernel ends
+// the rest by itself, and that is no failure.
+func unmount(c *resource.Ctx, path string, top *mountInfo) (string, error) {
+	if !slices.Contains(networkFilesystems, top.FSType) {
+		return c.Exec("umount", path)
+	}
+	ctx, cancel := context.WithTimeout(c, serverTimeout)
+	defer cancel()
+	out, err := (&resource.Ctx{Context: ctx}).Exec("umount", path)
+	if err == nil || c.Err() != nil || ctx.Err() == nil {
+		return out, err
+	}
+	content, err := os.ReadFile(mountinfoPath)
+	if err != nil {
+		return "", err
+	}
+	if slices.ContainsFunc(parseMountinfo(content), func(m mountInfo) bool { return m.ID == top.ID }) {
+		return "", fmt.Errorf("umount %s did not finish in %s: the server of %s does not answer; bring it back, or detach the share with umount -l %s, and apply again", path, serverTimeout, top.Source, path)
+	}
+	c.Logf("%s is unmounted, but the server of %s did not answer in %s: the kernel goes on releasing the share", path, top.Source, serverTimeout)
+	return "", nil
 }
 
 // mountEntry mounts the entry for path in /etc/fstab, whose options are
@@ -361,7 +541,7 @@ func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string
 	if len(dropped) > 0 && !hasOption(options, "bind", "rbind") {
 		if memory {
 			why = "unmounting " + top.FSType + " would delete its files"
-		} else if out, err := c.Exec("umount", path); err != nil {
+		} else if out, err := unmount(c, path, top); err != nil {
 			why = "it cannot be unmounted now: " + execMessage(out, err)
 		} else {
 			_, err := c.Exec("mount", "--target", path)
@@ -372,14 +552,18 @@ func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string
 		if memory {
 			return false, fmt.Errorf("the kernel refuses to remount %s at %s with %s: %s; tend does not unmount it, which would delete its files: unmount it yourself, and the next apply mounts it with these options", top.FSType, path, fstabRedact(strings.Join(options, ",")), execMessage(out, err))
 		}
-		if _, err := c.Exec("umount", path); err != nil {
+		if _, err := unmount(c, path, top); err != nil {
 			return false, err
 		}
 		_, err = c.Exec("mount", "--target", path)
 		return true, err
 	}
 	if why != "" {
-		c.Logf("dropping %s from %s applies at its next mount: a remount keeps it, and %s", fstabRedact(strings.Join(dropped, ",")), path, why)
+		shown := fstabRedact(strings.Join(dropped, ","))
+		if hidden(c, fstabPath) {
+			shown = textDigest(shown)
+		}
+		c.Logf("dropping %s from %s applies at its next mount: a remount keeps it, and %s", shown, path, why)
 	}
 	return false, nil
 }
@@ -580,7 +764,7 @@ func (mountImpl) Delete(c *resource.Ctx, s *MountSpec, d mountData) error {
 		// What an automount mounted goes first: stopping the automount would
 		// detach it even while it is in use.
 		if top != nil && top.FSType != "autofs" && (matched || s.mountsGone(*top, hostProbe(c))) {
-			if _, err := c.Exec("umount", s.Path); err != nil {
+			if _, err := unmount(c, s.Path, top); err != nil {
 				return err
 			}
 		}

@@ -129,7 +129,7 @@ func (f namedFirewall) configDir() string { return f.dir }
 func TestToolNeededToRemove(t *testing.T) {
 	dir := t.TempDir()
 	err := toolNeededToRemove(namedFirewall{dir: dir}, "443/tcp")
-	if err == nil || err.Error() != `ufw is needed to remove firewall_port "443/tcp": remove it before ufw (depends_on), or forget it (on_remove = "forget")` {
+	if err == nil || err.Error() != `ufw is needed to remove firewall_port "443/tcp": remove it before ufw (depends_on), or forget it with a removed block (on_remove = "forget")` {
 		t.Fatalf("got %v", err)
 	}
 	if err := toolNeededToRemove(namedFirewall{dir: filepath.Join(dir, "purged")}, "443/tcp"); err != nil {
@@ -159,6 +159,91 @@ IPV6='no'
 	}
 	if !ufwStatusActive("Status: active\n\nTo Action From\n") || ufwStatusActive("Status: inactive\n") {
 		t.Error("ufwStatusActive")
+	}
+}
+
+func TestInputPolicy(t *testing.T) {
+	for out, want := range map[string]string{
+		"-P INPUT ACCEPT\n-A INPUT -j ufw-before-input\n":                                      "ACCEPT",
+		"# Warning: iptables-legacy tables present\n-P INPUT DROP\n-A INPUT -i lo -j ACCEPT\n": "DROP",
+		"": "",
+	} {
+		if got := inputPolicy(out); got != want {
+			t.Errorf("%q: got %q, want %q", out, got, want)
+		}
+	}
+}
+
+// fakeRunningFirewalld puts a systemctl and a busctl on PATH that answer as
+// a running firewalld does; replies maps a method, with its arguments, to
+// busctl's output. Any other call fails.
+func fakeRunningFirewalld(t *testing.T, replies map[string]string) {
+	t.Helper()
+	dir := t.TempDir()
+	busctl := "#!/bin/sh\nshift 6\ncase \"$*\" in\n"
+	for call, reply := range replies {
+		busctl += "'" + call + "') echo '" + reply + "';;\n"
+	}
+	busctl += "*) echo \"unexpected call: $*\" >&2; exit 1;;\nesac\n"
+	for name, script := range map[string]string{"systemctl": "#!/bin/sh\necho enabled\n", "busctl": busctl} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	old := systemdRunDir
+	systemdRunDir = dir
+	t.Cleanup(func() { systemdRunDir = old })
+}
+
+// The firewall denies incoming connections only when the target of
+// firewalld's default zone does both in force and as saved.
+func TestFirewalldIncoming(t *testing.T) {
+	for _, tc := range []struct{ saved, live, want string }{
+		{"default", "default", "deny"},
+		{"DROP", "default", "deny"},
+		{"default", "ACCEPT", "allow"}, // set with --permanent, not reloaded
+		{"ACCEPT", "default", "allow"},
+		{"ACCEPT", "ACCEPT", "allow"},
+	} {
+		fakeRunningFirewalld(t, map[string]string{
+			"getDefaultZone":         `s "public"`,
+			"getZoneByName s public": `o "/zone"`,
+			"getTarget":              `s "` + tc.saved + `"`,
+			"getZoneSettings s public": `(sssbsasa(ss)asba(ssss)asasasasa(ss)b) "" "Public" "For use in public areas." false "` + tc.live +
+				`" 1 "ssh" 0 0 false 0 0 0 0 0 0 false`,
+		})
+		st, err := firewalldTool{}.state(&resource.Ctx{Context: t.Context()})
+		if want := (firewallObserved{Enabled: true, Running: true, Incoming: tc.want}); err != nil || st.observed() != want {
+			t.Errorf("saved %s, live %s: %+v, %v; want %+v", tc.saved, tc.live, st.observed(), err, want)
+		}
+	}
+}
+
+// A saved target that refuses connections is loaded, not replaced: any call
+// not listed fails.
+func TestFirewalldDenyIncoming(t *testing.T) {
+	for _, tc := range []struct {
+		saved string
+		calls []string
+	}{
+		{"DROP", []string{"reload"}},
+		{"%%REJECT%%", []string{"reload"}},
+		{"default", []string{"reload"}},
+		{"ACCEPT", []string{"setTarget s default", "reload"}},
+	} {
+		replies := map[string]string{
+			"getDefaultZone":         `s "public"`,
+			"getZoneByName s public": `o "/zone"`,
+			"getTarget":              `s "` + tc.saved + `"`,
+		}
+		for _, call := range tc.calls {
+			replies[call] = ""
+		}
+		fakeRunningFirewalld(t, replies)
+		if err := (firewalldTool{}).denyIncoming(&resource.Ctx{Context: t.Context()}); err != nil {
+			t.Errorf("saved %s: %v", tc.saved, err)
+		}
 	}
 }
 
@@ -278,7 +363,7 @@ func TestUfwTuples(t *testing.T) {
 	}{
 		{"", "yes", true, "4 kept needed, 6 kept needed"},
 		{"", "no", true, "4 kept needed, 6 dormant"},
-		{"", "yes", false, "4 kept needed"},
+		{"", "yes", false, "4 kept needed, 6 dormant"},
 		{"", "", true, "4 kept needed, 6 dormant"},
 		{"10.0.0.0/8", "yes", true, "4 kept needed"},
 		{"2001:db8::/32", "yes", true, "6 kept needed"},
@@ -315,15 +400,11 @@ func ufwHalfOf(t *testing.T, line string, v6, kept bool) ufwHalf {
 	return h
 }
 
-// joinUfwCommands shows commands as text, a dormant half's marked.
-func joinUfwCommands(cmds []ufwCommand) string {
+// joinUfwCommands shows commands as text.
+func joinUfwCommands(cmds [][]string) string {
 	var out []string
 	for _, c := range cmds {
-		s := strings.Join(c.args, " ")
-		if c.dormant {
-			s += " [dormant]"
-		}
-		out = append(out, s)
+		out = append(out, strings.Join(c, " "))
 	}
 	return strings.Join(out, "; ")
 }
@@ -346,18 +427,17 @@ func TestUfwCommands(t *testing.T) {
 	}{
 		{"nothing there", r23, []ufwHalf{h("", false, true), h("", true, true)},
 			"allow proto tcp from any to any port 23", ""},
-		{"no IPv6 in the kernel", r23, []ufwHalf{h("", false, true)},
-			"allow proto tcp from any to any port 23", ""},
 		{"IPv6 dormant", r23, []ufwHalf{h("", false, true), h("", true, false)},
 			"allow proto tcp from any to any port 23", ""},
 		{"both halves allow", r23, []ufwHalf{h(allow4, false, true), h(allow6, true, true)},
 			"", "delete allow proto tcp from any to any port 23"},
 		{"the IPv4 half only", r23, []ufwHalf{h(allow4, false, true), h("", true, true)},
 			"allow proto tcp from ::/0 to any port 23", "delete allow proto tcp from 0.0.0.0/0 to any port 23"},
-		{"an IPv4 allow, no IPv6 in the kernel", r23, []ufwHalf{h(allow4, false, true)},
+		{"an IPv4 allow, IPv6 dormant", r23, []ufwHalf{h(allow4, false, true), h("", true, false)},
 			"", "delete allow proto tcp from any to any port 23"},
+		// ufw leaves the dormant half, which ufwWithout6 deletes.
 		{"both allow, IPv6 turned off since", r23, []ufwHalf{h(allow4, false, true), h(allow6, true, false)},
-			"", "delete allow proto tcp from 0.0.0.0/0 to any port 23; delete allow proto tcp from ::/0 to any port 23 [dormant]"},
+			"", "delete allow proto tcp from any to any port 23"},
 		{"logged", r23, []ufwHalf{h("allow_log tcp 23 0.0.0.0/0 any 0.0.0.0/0 in", false, true), h("allow_log tcp 23 ::/0 any ::/0 in", true, true)},
 			"", "delete allow log proto tcp from any to any port 23"},
 		{"one half logged", r23, []ufwHalf{h("allow_log-all tcp 23 0.0.0.0/0 any 0.0.0.0/0 in comment=78", false, true), h(allow6, true, true)},
@@ -377,9 +457,9 @@ func TestUfwCommands(t *testing.T) {
 		{"a source that is allowed", ufwRule(t, "514", "udp", "1.2.3.4/32"), []ufwHalf{h("allow udp 514 0.0.0.0/0 any 1.2.3.4 in", false, true)},
 			"", "delete allow proto udp from 1.2.3.4 to any port 514"},
 		{"an IPv6 source, IPv6 off", ufwRule(t, "25", "tcp", "2001:db8::/32"), []ufwHalf{h("", true, false)},
-			"allow proto tcp from 2001:db8::/32 to any port 25 [dormant]", ""},
+			"allow proto tcp from 2001:db8::/32 to any port 25", ""},
 		{"an IPv6 source that is allowed, IPv6 off", ufwRule(t, "25", "tcp", "2001:db8::/32"), []ufwHalf{h("allow tcp 25 ::/0 any 2001:db8::/32 in", true, false)},
-			"", "delete allow proto tcp from 2001:db8::/32 to any port 25 [dormant]"},
+			"", ""},
 		{"a range", ufwRule(t, "60000-61000", "udp", ""), []ufwHalf{h("", false, true), h("", true, true)},
 			"allow proto udp from any to any port 60000:61000", ""},
 	} {
@@ -388,6 +468,39 @@ func TestUfwCommands(t *testing.T) {
 		}
 		if got := joinUfwCommands(ufwCommands(tc.r, tc.halves, ufwDeleteVerbs(tc.halves))); got != tc.del {
 			t.Errorf("%s: delete %q, want %q", tc.name, got, tc.del)
+		}
+	}
+}
+
+// A dormant half is deleted from user6.rules as ufw writes it: the tuple, its
+// iptables rules, one or more, and the blank line after them.
+func TestUfwWithout6(t *testing.T) {
+	const head = "*filter\n:ufw6-user-input - [0:0]\n### RULES ###\n"
+	const tail = "\n### END RULES ###\n\n### LOGGING ###\n-A ufw6-after-logging-input -j LOG\n### END LOGGING ###\nCOMMIT\n"
+	const (
+		web    = "\n### tuple ### allow tcp 8080 ::/0 any ::/0 in\n-A ufw6-user-input -p tcp --dport 8080 -j ACCEPT\n"
+		logged = "\n### tuple ### allow_log tcp 8080 ::/0 any ::/0 in comment=6869\n-A ufw6-user-logging-input -p tcp --dport 8080 -j RETURN\n-A ufw6-user-input -p tcp --dport 8080 -j ACCEPT\n"
+		deny   = "\n### tuple ### deny tcp 8080 ::/0 any ::/0 in\n-A ufw6-user-input -p tcp --dport 8080 -j DROP\n"
+		lan    = "\n### tuple ### allow tcp 8080 ::/0 any 2001:db8::/32 in\n-A ufw6-user-input -p tcp --dport 8080 -s 2001:db8::/32 -j ACCEPT\n"
+		ssh    = "\n### tuple ### allow tcp 22 ::/0 any ::/0 in\n-A ufw6-user-input -p tcp --dport 22 -j ACCEPT\n"
+	)
+	r, rLAN := ufwRule(t, "8080", "tcp", ""), ufwRule(t, "8080", "tcp", "2001:db8::/32")
+	for _, tc := range []struct {
+		name       string
+		r          portRule
+		rules, new string
+	}{
+		{"the only rule", r, web, ""},
+		{"first", r, web + ssh, ssh},
+		{"between", r, ssh + web + lan, ssh + lan},
+		{"last", r, ssh + web, ssh},
+		{"logged, with a comment", r, ssh + logged + lan, ssh + lan},
+		{"from a network", rLAN, web + lan + ssh, web + ssh},
+		{"a deny made by hand since", r, ssh + deny, ssh + deny},
+		{"none", r, ssh, ssh},
+	} {
+		if got := ufwWithout6(head+tc.rules+tail, tc.r); got != head+tc.new+tail {
+			t.Errorf("%s: got\n%s\nwant\n%s", tc.name, got, head+tc.new+tail)
 		}
 	}
 }

@@ -878,41 +878,46 @@ selinux_file_context "tree" {
 }
 
 // TestSELinuxFileContextEqualAndInnerTogether: an equivalence and a mapping
-// under its path, both new in one config. The mapping would never apply
-// under the equivalence, which semanage does not check: the equivalence
-// fails before it changes anything, naming the mapping.
+// under its path in one config. The mapping would never apply under the
+// equivalence: the plan fails, in either order, and nothing is changed. A
+// mapping of the equivalence's own substitute is what the error asks for.
 func TestSELinuxFileContextEqualAndInnerTogether(t *testing.T) {
 	onHosts(t, fcHosts, func(t *testing.T, h *host) {
 		fcHost(h)
-		const dir, inner = "/srv/tend-fc-web", "/srv/tend-fc-web/html(/.*)?"
-		fcTree(h, dir, "html/index.html")
-		g := h.graph(fmt.Sprintf(`
-selinux_file_context "a_inner" {
-  path = %q
-  type = "etc_t"
-}
-selinux_file_context "b_web" {
+		const dir, under = "/srv/tend-fc-web", "/tend-uploads(/.*)?"
+		fcTree(h, dir, "index.html", "tend-uploads/u")
+		web := fmt.Sprintf(`
+selinux_file_context "web" {
   path  = %q
   equal = "/var/www"
-}`, inner, dir))
-		p := h.plan(g)
-		if got := summary(p); got != "selinux_file_context.a_inner:create selinux_file_context.b_web:create" {
-			t.Fatalf("got %s", got)
+}`, dir)
+		uploads := func(path string) string {
+			return fmt.Sprintf(`
+selinux_file_context "uploads" {
+  path = %q
+  type = "httpd_sys_rw_content_t"
+}`, path)
 		}
-		_, err := h.target.Apply(context.Background(), g, p, nil)
-		want := dir + " would contain the local mapping " + inner + ", which never applies under an equivalence: remove that mapping first, in an apply before this one"
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("apply: %v", err)
+		inner := dir + under
+		want := inner + " is under " + dir + ", which another selinux_file_context labels as /var/www, so a mapping there never applies: write \"/var/www" + under + "\", or drop one of them"
+		for _, src := range []string{web + uploads(inner), uploads(inner) + web} {
+			if _, err := h.target.Plan(context.Background(), h.graph(src)); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("plan: %v", err)
+			}
 		}
-		if got := fcMapping(h, dir, false); got != "" {
-			t.Fatalf("the equivalence after a failed apply: %q", got)
+
+		// Forgotten, the equivalence stays on the host, and in the way.
+		h.fixture("true", "semanage fcontext -d "+dir+" 2>/dev/null; true")
+		h.apply(h.graph(web))
+		if _, err := h.target.Plan(context.Background(), h.graph(uploads(inner)+removed("selinux_file_context.web", "forget"))); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("plan that forgets the equivalence: %v", err)
 		}
-		// The next plan still has the equivalence to make, and fails again.
-		if got := summary(h.plan(g)); got != "selinux_file_context.b_web:create" {
-			t.Fatalf("next plan: %s", got)
-		}
+
+		h.apply(h.graph(web + uploads("/var/www"+under)))
+		fcLabels(h, "httpd_sys_content_t", dir, dir+"/index.html")
+		fcLabels(h, "httpd_sys_rw_content_t", dir+"/tend-uploads", dir+"/tend-uploads/u")
 		h.apply(h.graph(""))
-		fcLabels(h, "var_t", dir, dir+"/html", dir+"/html/index.html")
+		fcLabels(h, "var_t", dir, dir+"/index.html", dir+"/tend-uploads", dir+"/tend-uploads/u")
 	})
 }
 
@@ -1064,5 +1069,58 @@ selinux_file_context "fc" {
 			t.Fatalf("mapping, SELinux on again: %q", got)
 		}
 		fcLabels(h, "var_t", "/srv/tend-fc", "/srv/tend-fc/a")
+	})
+}
+
+// TestSELinuxFileContextEquallySpecific: two mappings of different types,
+// neither more specific than the other, that both match a path would take
+// turns winning, one apply after the other: the plan fails, also before the
+// path is there. Ones that share no path, or give one type, are fine, and a
+// forgotten one is no rival: nothing adds its mapping again.
+func TestSELinuxFileContextEquallySpecific(t *testing.T) {
+	onHosts(t, fcHosts, func(t *testing.T, h *host) {
+		fcHost(h)
+		const base = "/srv/tend-fc"
+		const sites, apps = base + "/(www|web)(/.*)?", base + "/(web|api)(/.*)?"
+		mapping := func(name, path, typ string) string {
+			return fmt.Sprintf(`
+selinux_file_context %q {
+  path = %q
+  type = %q
+}`, name, path, typ)
+		}
+		web := `
+directory "web" {
+  path = "` + base + `/web"
+}`
+		both := mapping("sites", sites, "httpd_sys_content_t") + mapping("apps", apps, "httpd_sys_rw_content_t")
+		fails := func(what, src string) {
+			t.Helper()
+			_, err := h.target.Plan(context.Background(), h.graph(src))
+			if err == nil || !strings.Contains(err.Error(), "both match "+base+"/web, and neither is more specific") {
+				t.Fatalf("%s: %v", what, err)
+			}
+		}
+		fcTree(h, base, "www/a", "api/c")
+		h.apply(h.graph(both))
+		fails("a path the apply makes", both+web)
+		h.sh("mkdir " + base + "/web && touch " + base + "/web/b && restorecon -R " + base)
+		fails("an existing path", both)
+
+		// The one that leaves is out of the way, forgotten or deleted.
+		h.fixture("true", "semanage fcontext -d "+quote(apps)+" 2>/dev/null; true")
+		g := h.graph(mapping("sites", sites, "httpd_sys_content_t") + removed("selinux_file_context.apps", "forget"))
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err != nil {
+			t.Fatal(err)
+		}
+		h.apply(g)
+		fcLabels(h, "httpd_sys_content_t", base+"/www/a", base+"/web/b")
+		h.sh("semanage fcontext -d " + quote(apps))
+
+		// One is more specific, or both give one type.
+		h.apply(h.graph(mapping("sites", sites, "httpd_sys_content_t") + mapping("apps", base+"/web(/.*)?", "httpd_sys_rw_content_t")))
+		h.apply(h.graph(mapping("sites", sites, "httpd_sys_content_t") + mapping("apps", apps, "httpd_sys_content_t")))
+		fcLabels(h, "httpd_sys_content_t", base+"/www/a", base+"/web/b", base+"/api")
+		h.apply(h.graph(""))
 	})
 }

@@ -482,7 +482,7 @@ func TestLocaleLocalesRemoved(t *testing.T) {
 			t.Skip("removes the locales package: containers only")
 		}
 		h.install("locales")
-		h.sh("DEBIAN_FRONTEND=noninteractive apt-get remove -y -q locales >/dev/null")
+		h.sh(aptWait + "w apt-get remove -y -q locales >/dev/null")
 		if !h.exists("/etc/locale.gen") || h.exists("/usr/sbin/locale-gen") || h.exists("/usr/share/i18n/SUPPORTED") {
 			t.Fatalf("want /etc/locale.gen left, locale-gen and SUPPORTED gone: %s",
 				h.sh("ls -l /etc/locale.gen /usr/sbin/locale-gen /usr/share/i18n/SUPPORTED 2>&1 || true"))

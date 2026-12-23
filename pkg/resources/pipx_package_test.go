@@ -749,6 +749,90 @@ func TestPipxHold(t *testing.T) {
 	}
 }
 
+// A link pipx made is told from one a person made to the same environment.
+func TestPipxLinked(t *testing.T) {
+	sc := pipxTestScope("dev", "/home/dev")
+	venv := pipxVenv(sc, "black")
+	link := func(name, target string) pipxLink {
+		return pipxLink{Dir: sc.Bin, Name: name, Target: filepath.Join(venv, "bin", target)}
+	}
+	man := pipxLink{Dir: filepath.Join(pipxManDir(sc), "man1"), Name: "black.1", Target: filepath.Join(venv, "share/man/man1/black.1")}
+	meta := func(deps, injectedApps bool) *pipxMetadata {
+		return &pipxMetadata{
+			MainPackage: pipxPackage{Apps: []string{"black"}, AppsOfDependencies: []string{"dep"}, IncludeDependencies: deps},
+			InjectedPackages: map[string]pipxPackage{
+				"plugin": {Apps: []string{"plug"}, AppsOfDependencies: []string{"plugdep"}, IncludeApps: injectedApps},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		what string
+		m    *pipxMetadata
+		l    pipxLink
+		want bool
+	}{
+		{"its command", meta(false, false), link("black", "black"), true},
+		{"its command under another name", meta(false, false), link("fmt", "black"), false},
+		{"a dependency's", meta(false, false), link("dep", "dep"), false},
+		{"a dependency's, included", meta(true, false), link("dep", "dep"), true},
+		{"an injected package's", meta(true, false), link("plug", "plug"), false},
+		{"an injected package's, included", meta(false, true), link("plug", "plug"), true},
+		{"an injected package's dependency's", meta(true, true), link("plugdep", "plugdep"), false},
+		{"a manual page", meta(false, false), man, true},
+		{"no record", nil, link("dep", "dep"), true},
+		{"no record, another name", nil, link("fmt", "black"), false},
+	} {
+		if got := tc.m.linked(sc, tc.l); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.what, got, tc.want)
+		}
+	}
+}
+
+// An error of a reinstall names what it kept because the spec leaves it to
+// pipx, and nothing the spec sets.
+func TestPipxKeptError(t *testing.T) {
+	failed := errors.New("pipx failed")
+	now := func(source, version string) *pipxMetadata {
+		return &pipxMetadata{
+			MainPackage:      pipxPackage{Package: "black", PackageOrURL: source, PackageVersion: version},
+			InjectedPackages: map[string]pipxPackage{"six": {PackageOrURL: "six", PackageVersion: "1.16.0"}, "toml": {PackageOrURL: "/srv/toml.whl", PackageVersion: "0.10"}},
+		}
+	}
+	const version = "\na reinstall keeps the version installed, 24.4.2: set version to install another"
+	for _, tc := range []struct {
+		spec PipxPackageSpec
+		now  *pipxMetadata
+		want string
+	}{
+		{PipxPackageSpec{}, nil, ""},
+		{PipxPackageSpec{Version: "24.4.2"}, nil, ""},
+		{PipxPackageSpec{Source: "/srv/b.whl"}, nil, ""},
+		{PipxPackageSpec{}, now("black", "24.4.2"), version},
+		{PipxPackageSpec{}, now("black[d]==24.4.2", "24.4.2"), version},
+		{PipxPackageSpec{Version: "24.4.2"}, now("black", "24.4.2"), ""},
+		{PipxPackageSpec{Version: "25.1.0"}, now("black", "24.4.2"), ""},
+		{PipxPackageSpec{}, now("https://tok:s3cret@h/black.whl", "24.4.2"), "\na reinstall keeps the source pipx recorded, https://tok:****@h/black.whl: set source to install from another"},
+		{PipxPackageSpec{Version: "24.4.2"}, now("/srv/b.whl", "24.4.2"), "\na reinstall keeps the source pipx recorded, /srv/b.whl: set source to install from another"},
+		{PipxPackageSpec{Version: "25.1.0"}, now("/srv/b.whl", "24.4.2"), ""},
+		{PipxPackageSpec{Source: "/srv/c.whl"}, now("/srv/b.whl", "24.4.2"), ""},
+	} {
+		tc.spec.Name = "black"
+		if err := pipxKeptError(failed, &tc.spec, pipxInstallRecord(&tc.spec, tc.now).MainPackage); err.Error() != "pipx failed"+tc.want || !errors.Is(err, failed) {
+			t.Errorf("%+v over %+v: %q, want %q", tc.spec, tc.now, err, tc.want)
+		}
+	}
+	rec := pipxInstallRecord(&PipxPackageSpec{Name: "black", Inject: []string{"pip", "six", "toml"}}, now("black", "24.4.2"))
+	for name, want := range map[string]string{
+		"pip":  "",
+		"six":  "\na reinstall keeps the version of six installed, 1.16.0: to inject another, leave six out of inject for one apply",
+		"toml": "\na reinstall keeps the source pipx recorded for toml, /srv/toml.whl: to inject another, leave toml out of inject for one apply",
+	} {
+		if err := pipxKeptInjectError(failed, name, rec.InjectedPackages[name]); err.Error() != "pipx failed"+want {
+			t.Errorf("%s: %q, want %q", name, err, want)
+		}
+	}
+}
+
 func TestPipxPipArgs(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
@@ -1204,7 +1288,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 		t.Fatalf("no pipx: %v", err)
 	}
 	if err := (pipxImpl{}).Delete(c, spec(PipxPackageSpec{Name: "tool"}), struct{}{}); err == nil ||
-		err.Error() != `pipx is needed to remove pipx_package "tool (user `+me+`)": remove it before pipx (depends_on), or forget it (on_remove = "forget")` {
+		err.Error() != `pipx is needed to remove pipx_package "tool (user `+me+`)": remove it before pipx (depends_on), or forget it with a removed block (on_remove = "forget")` {
 		t.Fatalf("removal without pipx: %v", err)
 	}
 	remove(spec(PipxPackageSpec{Name: "other"}))

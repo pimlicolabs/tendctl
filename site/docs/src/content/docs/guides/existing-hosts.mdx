@@ -88,6 +88,12 @@ import {
 `id` is the command of the existing entry, or its whole line. It is needed only
 when the command in the config is a different one, or when two entries match.
 
+tend writes a line `# tend: <name>` above the entry and finds it by that line
+from then on, so keep it. If someone deletes the line but not the entry, the
+plan fails, even if the config has changed since: an `import` takes the entry
+back. If the schedule was changed by hand too, tend finds the entry only when the
+job has `ignore_changes`; otherwise it writes a new one.
+
 ## Unmanaged files
 
 tend ignores what the config does not mention. To make a directory hold exactly

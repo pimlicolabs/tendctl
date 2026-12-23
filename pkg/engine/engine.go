@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -119,7 +120,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		e.emit(Event{Kind: "done", Address: rec.Address, Action: a})
 		return nil
 	}
-	if touched := rehome(st, pl.items); len(touched) > 0 {
+	if touched := append(rehome(st, pl.items), takeLifecycles(st, g, pl.items)...); len(touched) > 0 {
 		if err := e.Store.Commit(st, touched...); err != nil {
 			return pl.plan, err
 		}
@@ -157,6 +158,12 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		it.there = true
 		e.emit(Event{Kind: "done", Address: addr, Action: it.change.Action})
 	}
+	dropLeft := func() {
+		for _, rec := range pl.left {
+			drop(st, rec)
+		}
+	}
+	dropLeft()
 	// Every change is in the journal: the whole state is written once, and
 	// the journal emptied. The items took over what `tend import` named.
 	st.Imports = nil
@@ -174,32 +181,40 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		late = true
 	}
 	if late {
+		dropLeft()
 		return pl.plan, e.Store.Save(st)
 	}
 	return pl.plan, nil
 }
 
-// deleteRecord deletes (or forgets) a resource and removes its record.
+// deleteRecord deletes (or forgets) a resource and removes its record, or
+// leaves that to the end of the apply (resource.Ctx.Left).
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
 	t := e.Registry[rec.Type]
 	if pl.actions[recKey(rec)] == Delete {
-		// A resource still to be made at its path, as when the config changes
-		// the type there, keeps nothing of it.
-		wanted := t.ClaimsPath && !c.Leaving[rec.ID] && !pl.holds(rec.ID)
-		if wanted {
-			c.Leaving[rec.ID] = true
-		}
+		wanted := pl.release(c, t, rec)
+		c.Left = false
 		if err := t.Delete(c, rec); err != nil {
-			return fmt.Errorf("delete %s: %w", rec.ID, err)
+			return fmt.Errorf("delete %s: %w", t.ConcealID(c, rec), err)
 		}
-		if wanted {
-			delete(c.Leaving, rec.ID)
+		for _, p := range wanted {
+			delete(c.Leaving, p)
+		}
+		if c.Left {
+			pl.left = append(pl.left, rec)
+			pl.deleted[rec] = true
+			if st.Resources[rec.Address] != nil {
+				return nil
+			}
+			// Replaced: back at its address until its replacement is
+			// recorded there, so the next plan replaces it again if that
+			// fails.
+			drop(st, rec)
+			st.Resources[rec.Address] = rec
+			return e.Store.Commit(st, rec.Address)
 		}
 	}
-	if st.Resources[rec.Address] == rec {
-		delete(st.Resources, rec.Address)
-	}
-	st.Deposed = slices.DeleteFunc(st.Deposed, func(r *state.Record) bool { return r == rec })
+	drop(st, rec)
 	pl.deleted[rec] = true
 	// Its path is no longer one that a removal still to come deletes: what
 	// an archive puts there next is the archive's.
@@ -210,14 +225,22 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	return e.Store.Commit(st, rec.Address)
 }
 
+// drop takes rec out of the state.
+func drop(st *state.State, rec *state.Record) {
+	if st.Resources[rec.Address] == rec {
+		delete(st.Resources, rec.Address)
+	}
+	st.Deposed = slices.DeleteFunc(st.Deposed, func(r *state.Record) bool { return r == rec })
+}
+
 // applyItem executes one desired resource's change and records the result.
 func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed map[string]bool) error {
 	addr := it.res.Address()
 	t, ch := it.typ, it.change
 	old := st.Resources[addr]
 
-	if it.claim {
-		if err := t.Claim(c, it.spec, it.imp); err != nil {
+	if it.claim != nil {
+		if err := t.Claim(c, it.claim, it.imp); err != nil {
 			return err
 		}
 	}
@@ -282,13 +305,23 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, it *item, changed m
 // previous observation), attributes whose manual changes are ignored keep
 // their previous value, or its absence, unless the config changed them, so
 // they stay ignored.
+//
+// One that was created but cannot be observed is recorded all the same, as
+// it was meant to be, and the error returned: without the record, the next
+// plan would take tend's own work for what was there before, and the data
+// its removal needs would be lost.
 func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ownership, data []byte, prev map[string]any, serial int) error {
 	live, ok, err := it.typ.Read(c, it.spec)
 	if err != nil {
-		return fmt.Errorf("read after apply: %w", err)
+		err = fmt.Errorf("read after apply: %w", err)
+	} else if !ok {
+		err = fmt.Errorf("%s does not exist after apply", it.id)
 	}
-	if !ok {
-		return fmt.Errorf("%s does not exist after apply", it.id)
+	if err != nil {
+		if prev != nil {
+			return err
+		}
+		live = it.desired
 	}
 	if prev != nil {
 		keepIgnored(it.res.Lifecycle, live, prev, it.desired)
@@ -306,13 +339,12 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		Lifecycle: it.res.Lifecycle,
 		Serial:    serial,
 	}
-	return e.Store.Commit(st, it.res.Address())
+	return errors.Join(err, e.Store.Commit(st, it.res.Address()))
 }
 
 // refreshRecord takes a resource's new spec, dependencies and lifecycle
 // into its record. A record this changes is committed, as a changed
-// resource's is: a lifecycle such as prevent_destroy or on_remove holds even
-// when a later resource fails.
+// resource's is: it holds even when a later resource fails.
 func (e *Engine) refreshRecord(st *state.State, it *item) error {
 	rec, changed, err := refreshed(it)
 	if err != nil || !changed {
@@ -384,6 +416,40 @@ func rehome(st *state.State, items []*item) []string {
 		rec.Address = addr
 		st.Resources[addr] = rec
 		touched = append(touched, addr)
+	}
+	return touched
+}
+
+// takeLifecycles puts what the config says about each record's lifecycle in
+// the record before anything runs, and returns the addresses it changed: what
+// a person set there, such as on_remove = "forget", decides about the
+// resource even when the apply fails before it gets to it. A record that is
+// replaced takes the on_remove alone, since prevent_destroy is for what
+// replaces it, and the plan that deletes it was approved; one that leaves the
+// config takes the on_remove of a removed block.
+func takeLifecycles(st *state.State, g *graph.Graph, items []*item) []string {
+	config := map[string]graph.Lifecycle{}
+	for _, it := range items {
+		config[it.res.Address()] = it.res.Lifecycle
+	}
+	var touched []string
+	for _, rec := range allRecords(st) {
+		lc, ok := config[rec.Address]
+		switch {
+		case !ok:
+			lc = rec.Lifecycle
+			if on := g.OnRemove(rec.Address); on != "" {
+				lc.OnRemove = on
+			}
+		case st.Resources[rec.Address] != rec:
+			on := lc.OnRemove
+			lc = rec.Lifecycle
+			lc.OnRemove = on
+		}
+		if !reflect.DeepEqual(rec.Lifecycle, lc) {
+			rec.Lifecycle = lc
+			touched = append(touched, rec.Address)
+		}
 	}
 	return touched
 }
