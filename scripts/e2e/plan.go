@@ -109,14 +109,13 @@ func estimate(jobs []*job, limit int, timings map[string]float64) string {
 		have[image]++
 		total++
 	}
-	var longest time.Duration
+	var longest, sum time.Duration
 	cost := 0.0
 	for image, jobs := range perImage {
 		boot := 100 * time.Second
 		if s, ok := timings["boot "+image]; ok {
 			boot = seconds(s)
 		}
-		// With fewer droplets than images, one image waits for another.
 		busy := make([]time.Duration, max(1, have[image]))
 		for i := range busy {
 			busy[i] = boot
@@ -128,8 +127,11 @@ func estimate(jobs []*job, limit int, timings map[string]float64) string {
 		longest = max(longest, slices.Max(busy))
 		for _, b := range busy {
 			cost += price(b)
+			sum += b
 		}
 	}
+	// With fewer droplets than images, one image waits for another.
+	longest = max(longest, sum/time.Duration(max(1, total)))
 	return fmt.Sprintf("%d jobs, %d droplets, about %d min, about $%.2f", len(jobs), total, int(math.Ceil(longest.Minutes())), cost)
 }
 
