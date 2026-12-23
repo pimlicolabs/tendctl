@@ -1068,3 +1068,33 @@ file "conf" {
 		}
 	})
 }
+
+// TestExecTriggerPathChangesType: a file that gives way to a directory at its
+// path triggers the exec that listed it until now, once the directory is there.
+func TestExecTriggerPathChangesType(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f /var/log/tend-typed")
+		cfg := func(triggers, conf string) *graph.Graph {
+			return h.graph(conf + `
+exec "reload" {
+  command      = "stat -c %F /etc/tend-typed >> /var/log/tend-typed"
+  unless       = "test -f /var/log/tend-typed"
+  irreversible = true
+` + triggers + `}`)
+		}
+		h.apply(cfg("  triggers = [file.conf]\n", `
+file "conf" {
+  path    = "/etc/tend-typed"
+  content = "v"
+}`))
+		if got := summary(h.apply(cfg("", `
+directory "conf" {
+  path = "/etc/tend-typed"
+}`))); got != "file.conf:delete directory.conf:create exec.reload:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat /var/log/tend-typed"); got != "regular file\ndirectory\n" {
+			t.Fatalf("log: %q", got)
+		}
+	})
+}

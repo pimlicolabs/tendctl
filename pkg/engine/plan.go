@@ -730,7 +730,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	for i, it := range items {
 		for _, rec := range steps[i] {
-			if removals[rec].Action == Delete && !taken[rec] {
+			if removals[rec].Action == Delete {
 				change(rec.Address)
 			}
 		}

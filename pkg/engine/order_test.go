@@ -247,6 +247,33 @@ func TestTriggerTheConfigDrops(t *testing.T) {
 	}
 }
 
+// TestPathChangingTypeTriggers: a resource that leaves its path to one of
+// another type is removed like any other, and triggers what listed it until
+// now, once the path has its new resource, when the config has that before it.
+func TestPathChangingTypeTriggers(t *testing.T) {
+	listed, svc := typed(t, "edit.svc", "svc"), typed(t, "edit.svc", "svc")
+	listed.Triggers = []string{"file.conf"}
+	conf := typed(t, "dir.conf", "/etc/conf")
+	for _, tc := range []struct {
+		name           string
+		after          []graph.Resource
+		plan, triggers string
+	}{
+		{"before it in the config", []graph.Resource{conf, svc}, "file.conf:delete dir.conf:create edit.svc:trigger", "svc"},
+		{"after it in the config", []graph.Resource{svc, conf}, "file.conf:delete dir.conf:create", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := pathFixture(t)
+			f.t = t
+			f.apply(typed(t, "file.conf", "/etc/conf"), listed)
+			f.checkRun(tc.after, tc.plan, "delete /etc/conf, create /etc/conf")
+			if got := strings.Join(f.triggers, " "); got != tc.triggers {
+				t.Errorf("triggers %q, want %q", got, tc.triggers)
+			}
+		})
+	}
+}
+
 // kvTooled is the kv type whose removal needs its tool, the host's key
 // "tool" as it was made, as uv_python needs uv.
 type kvTooled struct{ kvImpl }
