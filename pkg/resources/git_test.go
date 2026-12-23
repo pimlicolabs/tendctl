@@ -179,6 +179,36 @@ func TestRedactGitURLs(t *testing.T) {
 	}
 }
 
+// TestGitRepoDesiredOtherRef: a ref whose name ends in the branch's is not the
+// branch.
+func TestGitRepoDesiredOtherRef(t *testing.T) {
+	gitHome(t, "[user]\n\tname = tend\n\temail = tend@tend.test\n")
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %q: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q", "-b", "main")
+	git("commit", "-q", "--allow-empty", "-m", "one")
+	git("update-ref", "refs/backup/refs/heads/main", "HEAD")
+	git("update-ref", "refs/backup/refs/heads/gone", "HEAD")
+	git("commit", "-q", "--allow-empty", "-m", "two")
+
+	s := &GitRepoSpec{URL: dir, Path: t.TempDir(), Branch: "main"}
+	o, err := gitRepoImpl{}.Desired(&resource.Ctx{Context: context.Background()}, s)
+	if want := git("rev-parse", "HEAD"); err != nil || o.Commit != want {
+		t.Errorf("commit %q, %v; want %s", o.Commit, err, want)
+	}
+	s.Branch = "gone"
+	if o, err := (gitRepoImpl{}).Desired(&resource.Ctx{Context: context.Background()}, s); err == nil || !strings.Contains(err.Error(), "no branch gone") {
+		t.Errorf("a branch that only a backup has: commit %q, %v", o.Commit, err)
+	}
+}
+
 // TestGitRepoDesiredRedirected: git's warning that the remote redirects it is
 // not taken for the commit.
 func TestGitRepoDesiredRedirected(t *testing.T) {

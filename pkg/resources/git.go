@@ -306,19 +306,22 @@ func (gitRepoImpl) Desired(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, er
 	}
 	// The branch's latest commit is the desired state: without it there is
 	// nothing to plan against, so the plan fails rather than plan a change.
-	out, err := gitAs(c, s.User, "ls-remote", s.URL, "refs/heads/"+s.Branch)
+	ref := "refs/heads/" + s.Branch
+	out, err := gitAs(c, s.User, "ls-remote", s.URL, ref)
 	if cannotAsk(err, s.User) != "" {
 		return o, nil
 	}
-	f := strings.Fields(out)
-	if err == nil && len(f) == 0 {
+	if err == nil {
+		// git also lists the refs whose names end in "/" and this one.
+		for line := range strings.Lines(out) {
+			if commit, name, _ := strings.Cut(strings.TrimSpace(line), "\t"); name == ref {
+				o.Commit = commit
+				return o, nil
+			}
+		}
 		err = errors.New("no branch " + s.Branch)
 	}
-	if err != nil {
-		return o, fmt.Errorf("find the latest commit of %s on %s: %w", s.Branch, redactGitURLs(s.URL), err)
-	}
-	o.Commit = f[0]
-	return o, nil
+	return o, fmt.Errorf("find the latest commit of %s on %s: %w", s.Branch, redactGitURLs(s.URL), err)
 }
 
 func (gitRepoImpl) Create(c *resource.Ctx, s *GitRepoSpec, existing *gitRepoObserved) (placed, error) {
