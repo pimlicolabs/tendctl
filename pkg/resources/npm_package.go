@@ -414,7 +414,7 @@ func npmRun(c *resource.Ctx, sc scope, npm, sub string, args ...string) error {
 	return err
 }
 
-// findNpm finds npm on the agent's PATH (E8).
+// findNpm finds npm on the agent's PATH.
 func findNpm(sc scope) (string, error) {
 	npm, ok := sc.lookTool("npm")
 	if !ok {

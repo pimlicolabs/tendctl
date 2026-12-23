@@ -156,7 +156,7 @@ func (swapFileImpl) Update(c *resource.Ctx, s *SwapFileSpec, cur swapObserved, _
 
 // convergeSwapFile makes the file and /etc/fstab what the spec asks, where
 // cur differs from it. A failure puts back /etc/fstab, and the file as it
-// was (conventions 3.11).
+// was: nothing half-made stays for the next plan to adopt.
 func convergeSwapFile(c *resource.Ctx, s *SwapFileSpec, cur swapObserved) error {
 	if !s.Absent {
 		if err := refuseMovableSwap(s.Path); err != nil {

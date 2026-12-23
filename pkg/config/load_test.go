@@ -327,7 +327,7 @@ user "a" {
 
 // TestDependsOnDisabledBlocks: depends_on and triggers naming a disabled
 // block, or a disabled instance of a for_each block, add nothing and are
-// no error, so a config can list the tool of each family (E6).
+// no error, so a config can list the tool of each family.
 func TestDependsOnDisabledBlocks(t *testing.T) {
 	dir := write(t, map[string]string{"main.hcl": `
 apt_package "a" {

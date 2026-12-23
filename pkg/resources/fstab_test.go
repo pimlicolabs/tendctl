@@ -132,7 +132,7 @@ func TestFstabRedact(t *testing.T) {
 
 // TestFstabPasswordHidden: an entry written by hand with a password, which
 // tend replaces or shows beside its own, shows the password as its
-// SHA-256 in what plans and state hold (conventions 3.8).
+// SHA-256 in what plans and state hold.
 func TestFstabPasswordHidden(t *testing.T) {
 	fstab := filepath.Join(t.TempDir(), "fstab")
 	fstabAt(t, fstab)

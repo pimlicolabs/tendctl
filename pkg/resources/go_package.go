@@ -359,9 +359,9 @@ func goInstall(c *resource.Ctx, s *GoPackageSpec, sc scope, b goBuild) error {
 	if err := goMakeBin(c, sc); err != nil {
 		return err
 	}
-	// In /tmp, which every builder reaches and their go uses too (E9 passes
-	// no TMPDIR), not under the agent's TMPDIR, which may be root's alone
-	// (pam_tmpdir's /tmp/user/0).
+	// In /tmp, which every builder reaches and their go uses too (a command
+	// run as a user gets no TMPDIR), not under the agent's TMPDIR, which may
+	// be root's alone (pam_tmpdir's /tmp/user/0).
 	tmp, err := os.MkdirTemp("/tmp", "tend-go-")
 	if err != nil {
 		return err

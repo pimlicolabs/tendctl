@@ -249,7 +249,7 @@ func parseCrates(path string, content []byte, name string) ([]cargoRecord, error
 // hold, those hasCredentials finds: the user of an http or https URL,
 // another's password. A person may install from such a URL by hand
 // (https://<token>@host/repo), and cargo records it as given; tend's plans,
-// state and logs never show it (conventions 3.8), and tend builds from the
+// state and logs never show a secret, and tend builds from the
 // URL without it, as it builds from a spec's.
 func cargoSourceID(id string) string {
 	kind, raw, ref, ok := splitSourceID(id)
@@ -824,7 +824,7 @@ func cargoConverge(s *CargoPackageSpec, current cargoObserved, cur *cargoRecord)
 }
 
 // findCargo finds the cargo sc's owner runs: rustup's in their
-// ~/.cargo/bin first, then the agent's PATH (E8).
+// ~/.cargo/bin first, then the agent's PATH.
 func findCargo(sc scope) (string, error) {
 	cargo, ok := sc.lookTool("cargo", filepath.Join(sc.Owner.Home, ".cargo", "bin", "cargo"))
 	if !ok {

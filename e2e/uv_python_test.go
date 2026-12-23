@@ -525,7 +525,7 @@ uv_python "py" {
 
 // TestUvPythonToolNeedsIt: uv tools for every user that run on a release
 // tend installed keep it, and run, when the Python is removed or its pin
-// moves (conventions 3.10): a tool asked for a release needs that one; a
+// moves: a tool asked for a release needs that one; a
 // tool on uv's minor link needs one release of the minor version.
 func TestUvPythonToolNeedsIt(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {

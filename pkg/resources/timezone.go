@@ -71,8 +71,8 @@ var (
 // Setting: every host has a zone, UTC without /etc/localtime.
 func (timezoneImpl) Setting(*resource.Ctx, *TimezoneSpec) bool { return true }
 
-// ID is the type's name: a host has one zone, and E2 keeps the resource
-// unique. A changed zone is then an update.
+// ID is the type's name: a host has one zone, and the plan refuses a second
+// resource with the same ID. A changed zone is then an update.
 func (timezoneImpl) ID(*TimezoneSpec) string { return "timezone" }
 
 func (timezoneImpl) OwnedFiles(*resource.Ctx, *TimezoneSpec) ([]string, error) {

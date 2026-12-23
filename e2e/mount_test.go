@@ -993,7 +993,7 @@ func TestMountInputs(t *testing.T) {
 				t.Errorf("%s: %v, want %q", attrs, err, want)
 			}
 		}
-		// One path, one resource (E2).
+		// One path, one resource.
 		for typ, attrs := range map[string]string{
 			"mount":     `path = "/mnt/tend-dup"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"\nfstab_only = true",
 			"swap_file": `path = "/tend-dup-swap"` + "\nsize = \"1024M\"",
@@ -1917,7 +1917,7 @@ mount "` + n + `" {
 
 // TestMountAdoptedPasswordHidden: a CIFS entry written by hand with a
 // password, which a mount moves to credentials=, as Normalize says to:
-// plans and state show the password as its SHA-256 (conventions 3.8).
+// plans and state show the password as its SHA-256.
 func TestMountAdoptedPasswordHidden(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
