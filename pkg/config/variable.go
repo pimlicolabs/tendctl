@@ -30,6 +30,8 @@ type variable struct {
 	defaultErrs hcl.Diagnostics
 	// given is its value in the config that is run.
 	given cty.Value
+	// readsEach is set when the call sets it from each.
+	readsEach bool
 }
 
 // input is the attribute of the call that sets v, or nil.
@@ -185,6 +187,9 @@ func (v *variable) eval(l *loader, f *frame) hcl.Diagnostics {
 	case a != nil:
 		// What the call says is evaluated where the call is.
 		val, diags := l.value(f.parent, &v.decl, a.Expr, f.each)
+		if v.readsEach {
+			val.from = slices.Concat(val.from, f.eachFrom)
+		}
 		if !diags.HasErrors() {
 			val.Value, diags = v.convert(val.Value, a.Expr.Range())
 		}

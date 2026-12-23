@@ -129,7 +129,7 @@ func realPath(path string) (string, error) {
 
 func envFunc(partial bool) function.Function {
 	return function.New(&function.Spec{
-		Description: "Returns the value of an environment variable on the machine running tend. Fails if it is unset.",
+		Description: "Returns the value of an environment variable on the machine running tend. Fails if it is unset. A module cannot call it: the call passes the value in.",
 		Params:      []function.Parameter{{Name: "name", Type: cty.String}},
 		Type:        function.StaticReturnType(cty.String),
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
@@ -148,7 +148,7 @@ func envFunc(partial bool) function.Function {
 
 func fileFunc(dir files) function.Function {
 	return function.New(&function.Spec{
-		Description: "Returns the content of a file, relative to the config file's directory. Fails if it is not valid UTF-8: use filebase64 for binary files.",
+		Description: "Returns the content of a file, relative to the config file's directory. Fails if it is not valid UTF-8: use filebase64 for binary files. In a module this function, and every other that takes a path, reads only the module's own directory.",
 		Params:      []function.Parameter{{Name: "path", Type: cty.String}},
 		Type:        function.StaticReturnType(cty.String),
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {

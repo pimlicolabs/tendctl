@@ -81,13 +81,15 @@ func (l *loader) addResources(g *graph.Graph, f *frame, s *scope) {
 				if in.unknown {
 					to = &graph.Graph{} // it is only checked
 				}
-				l.inherited(in, n.body) // is checked also without a resource
+				l.inherited(in, n.body) // checks the call also without a resource
 				l.addResources(to, in, n.body)
 			}
 		}
 	}
-	for _, o := range s.outputs { // are checked also when nothing uses them
-		l.dependencies(f, &o.decl, o.lists.dependsOn)
+	for _, n := range s.nodes {
+		if o, ok := n.(*output); ok { // is checked also when nothing uses it
+			l.dependencies(f, &o.decl, o.lists.dependsOn)
+		}
 	}
 }
 

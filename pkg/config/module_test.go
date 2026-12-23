@@ -320,7 +320,7 @@ output "x" { value = file.x }
 		"provider":            {"module \"m\" {\n source = \"./m\"\n a = 1\n provider = 2\n}", main + `4,2-10: module.m has no variable "provider"`},
 		"missing variable":    {"module \"m\" {\n source = \"./m\"\n}", main + `1,1-11: module.m must set the variable "a", which has no default`},
 		"wrong type":          {"module \"m\" {\n source = \"./m\"\n a = 1\n b = \"x\"\n}", main + `4,6-9: variable "b" must be list(string): list of string required`},
-		"triggered_by":        {"module \"m\" {\n source = \"./m\"\n a = 1\n triggered_by = []\n}", main + `4,2-19: module.m cannot take triggered_by: a module has no trigger action. Trigger an output of it that is a resource`},
+		"triggered_by":        {"module \"m\" {\n source = \"./m\"\n a = 1\n triggered_by = []\n}", main + `4,2-19: module.m cannot take triggered_by: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [module.m.service]`},
 		"lifecycle":           {"module \"m\" {\n source = \"./m\"\n a = 1\n lifecycle {}\n}", main + `4,2-11: module.m cannot take lifecycle: set it in the resources of the module`},
 		"other block":         {"module \"m\" {\n source = \"./m\"\n a = 1\n other {}\n}", main + `4,2-7: Unexpected "other" block`},
 		"twice":               {"module \"m\" {\n source = \"./m\"\n a = 1\n}\nmodule \"m\" {\n source = \"./m\"\n a = 1\n}", main + `5,1-11: module "m" is already declared at config/main.hcl:1,1-11`},
@@ -581,6 +581,35 @@ func TestProvidersInModules(t *testing.T) {
 	files["config/main.hcl"] += "\n" + thing
 	if got := failed(t, files, Options{Providers: testProviders(t)}); !strings.Contains(got, `config/main.hcl:2,1-11: Unsupported block type`) {
 		t.Error(got)
+	}
+}
+
+// Keys can hold any text, in the addresses of copies too.
+func TestHostileKeysOfCopies(t *testing.T) {
+	keys := []string{"", ".", "a.b", `x"].file.y["z`, "[", "]", `\`, "ü 世界", "line\nbreak", "module.site", "${x}"}
+	var list []string
+	for _, k := range keys {
+		list = append(list, strings.ReplaceAll(fmt.Sprintf("%q", k), "${", "$${"))
+	}
+	g := loaded(t, map[string]string{
+		"config/main.hcl": fmt.Sprintf(`
+module "site" {
+  source   = "./m"
+  for_each = [%[1]s]
+  in       = each.key
+}
+file "all" {
+  for_each   = [%[1]s]
+  path       = "/all"
+  content    = module.site[each.key].in
+  depends_on = [module.site[%[2]s], module.site.x]
+}
+import { to = module.site[%[2]s].file.x }
+`, strings.Join(list, ", "), list[3]),
+		"config/m/main.hcl": "variable \"in\" {}\nfile \"x\" { path = \"/x\" }\noutput \"x\" { value = file.x }\noutput \"in\" { value = var.in }",
+	}, Options{})
+	if len(g.Resources) != 2*len(keys) {
+		t.Errorf("resources: %v", addresses(g))
 	}
 }
 

@@ -304,6 +304,86 @@ output "out" { value = "${local.in} ${file.inner.path}" }
 	})
 }
 
+// The depends_on of an output goes where its value goes, and where the output is
+// listed.
+func TestDependsOnOfOutputs(t *testing.T) {
+	g := loaded(t, map[string]string{
+		"config/main.hcl": `
+module "db" { source = "./db" }
+module "app" {
+  source = "./app"
+  url    = module.db.url
+}
+file "listed" {
+  path       = "/listed"
+  depends_on = [module.db.conf]
+}
+file "passed" {
+  path    = "/passed"
+  content = module.app.url
+}
+exec "triggered" {
+  command      = "true"
+  creates      = "/x"
+  irreversible = true
+  triggered_by = [module.db.conf]
+}
+`,
+		"config/db/main.hcl": `
+file "conf" { path = "/conf" }
+file "ready" { path = "/ready" }
+output "url" {
+  value      = "db:5432"
+  depends_on = [file.ready]
+}
+output "conf" {
+  value      = file.conf
+  depends_on = [file.ready]
+}
+`,
+		"config/app/main.hcl": `
+variable "url" {}
+file "uses" {
+  path    = "/uses"
+  content = var.url
+}
+file "other" { path = "/other" }
+output "url" { value = "${var.url}/x" }
+`,
+	}, Options{})
+	same(t, "edges", edges(g), []string{
+		"module.app.file.uses: module.db.file.ready |",
+		"file.listed: module.db.file.conf module.db.file.ready |",
+		"file.passed: module.db.file.ready |",
+		"exec.triggered: | module.db.file.conf",
+	})
+}
+
+// each comes from what for_each does, also where only an output passes it on.
+func TestOrderFollowsEach(t *testing.T) {
+	g := loaded(t, map[string]string{
+		"config/main.hcl": `
+file "one" { path = "/one" }
+module "m" {
+  source   = "./m"
+  for_each = { a = file.one.path }
+  in       = each.value
+  fixed    = "x"
+}
+file "in" {
+  path    = "/in"
+  content = module.m["a"].in
+}
+file "fixed" {
+  path    = "/fixed"
+  content = module.m["a"].fixed
+}
+`,
+		"config/m/main.hcl": "variable \"in\" {}\nvariable \"fixed\" {}\noutput \"in\" { value = var.in }\noutput \"fixed\" { value = var.fixed }",
+	}, Options{})
+	same(t, "edges", edges(g), []string{"file.in: file.one |"})
+}
+
 func TestCallMetaArguments(t *testing.T) {
 	const module = `
 variable "n" { default = "" }

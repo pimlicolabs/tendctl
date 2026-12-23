@@ -17,11 +17,12 @@ import (
 type frame struct {
 	// module is the address of the copy, or empty for the config that is run.
 	// parent is the frame that the call is in, each what the call's each
-	// means for this copy, and after what its when and for_each come from.
-	module string
-	parent *frame
-	each   cty.Value
-	after  []origin
+	// means for this copy, eachFrom what its for_each comes from, and after
+	// what its when and for_each come from.
+	module          string
+	parent          *frame
+	each            cty.Value
+	eachFrom, after []origin
 	// unknown is set when it stands for copies that are not known, because
 	// the config is only checked.
 	unknown bool
@@ -173,6 +174,10 @@ func (c *moduleCall) eval(l *loader, f *frame) hcl.Diagnostics {
 	f.calls[c] = &made
 	items, unknown, diags := l.items(f, &c.decl, c.step(), c.forEach())
 	made.unknown = unknown
+	var eachFrom []origin
+	if a := c.forEach(); a != nil {
+		eachFrom = f.trace(l, &c.decl, a.Expr, cty.NilVal).from
+	}
 	for _, it := range items {
 		on, sure, d := l.when(f, &c.decl, c.meta["when"], it.each)
 		diags = append(diags, d...)
@@ -182,6 +187,7 @@ func (c *moduleCall) eval(l *loader, f *frame) hcl.Diagnostics {
 		}
 		in := newFrame()
 		in.module, in.parent, in.each = join(f.module, it.step.String()), f, it.each
+		in.eachFrom = eachFrom
 		in.unknown, in.unsure = unknown, unknown || !sure
 		in.after = f.trace(l, &c.decl, nil, it.each).from
 		made.add(it.step.Key, in)

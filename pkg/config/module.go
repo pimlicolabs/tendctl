@@ -78,7 +78,7 @@ func (l *loader) declareCall(c *moduleCall, def *hcl.Block) {
 	l.fail(diags...)
 	c.meta = content.Attributes
 	if a, ok := c.meta["triggered_by"]; ok {
-		l.fail(errDiag(fmt.Sprintf("%s cannot take triggered_by: a module has no trigger action. Trigger an output of it that is a resource: list that in triggers or triggered_by elsewhere", name), a.Range.Ptr()))
+		l.fail(errDiag(fmt.Sprintf("%s cannot take triggered_by: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [%s.service]", name, c.name), a.Range.Ptr()))
 	}
 	for _, b := range content.Blocks {
 		l.fail(errDiag(fmt.Sprintf("%s cannot take lifecycle: set it in the resources of the module", name), &b.DefRange))

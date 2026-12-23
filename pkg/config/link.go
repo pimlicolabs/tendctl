@@ -42,6 +42,7 @@ func (l *loader) linkNode(s *scope, n node) {
 		if a := n.input(); a != nil {
 			n.source = s.call.source
 			l.uses(s.call.scope, n, a.Expr)
+			n.readsEach = slices.ContainsFunc(references(a.Expr), func(r *reference) bool { return r.RootName() == "each" })
 		}
 	case *local:
 		l.uses(s, n, n.expr)
