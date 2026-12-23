@@ -99,16 +99,22 @@ func (c *cloud) create(ctx context.Context, name, image string) (host, error) {
 // watch looks at the run's droplets until ctx ends, with one request for all:
 // it finds their addresses, and those that somebody else deleted.
 func (c *cloud) watch(ctx context.Context) {
-	for {
+	soon, late := 5*time.Second, 15*time.Second
+	for wait := soon; ; {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(5 * time.Second):
+		case <-time.After(wait):
 		}
+		// The account may ask 5000 times an hour, for everybody.
+		wait = late
 		c.mu.Lock()
 		before := make(map[int]*machine, len(c.machines))
 		for id, m := range c.machines {
 			before[id] = m
+			if m.address == "" {
+				wait = soon
+			}
 		}
 		c.mu.Unlock()
 		ds, err := droplets(c.id)
@@ -130,6 +136,7 @@ func (c *cloud) watch(ctx context.Context) {
 		}
 		for _, m := range before {
 			// The list can be behind for a moment.
+			wait = soon
 			if m.missed++; m.missed >= 3 {
 				m.lose(errGone)
 			}
