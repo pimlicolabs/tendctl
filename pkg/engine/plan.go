@@ -1012,6 +1012,18 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 		}
 	}
 	release()
+	// An apply that stopped before it reached a replacement left the old
+	// record deposed: it still goes before the item is created.
+	for _, it := range items {
+		if it.rec != nil || !it.typ.DeletesBeforeReplace() {
+			continue
+		}
+		for _, rec := range st.Deposed {
+			if !taken[rec] && rec.Address == it.res.Address() {
+				it.rec = rec
+			}
+		}
+	}
 	return taken
 }
 
