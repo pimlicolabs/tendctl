@@ -121,9 +121,40 @@ func (s *SysctlSpec) procPath() string {
 }
 
 // dropInPath is the drop-in's path: % stands for a slash, which keys hold
-// no other way.
+// no other way. The drop-ins are applied in the order of their names, at
+// boot and by udev for a new interface: a key that sets others sorts before
+// every other key, so that a sysctl for one of those has the last word.
 func (s *SysctlSpec) dropInPath() string {
-	return filepath.Join(sysctlRoot, "etc/sysctl.d", "tend-"+strings.ReplaceAll(s.Key, "/", "%")+".conf")
+	name := "tend-"
+	if setsOthers(s.Key) {
+		name += "00-"
+	}
+	return filepath.Join(sysctlRoot, "etc/sysctl.d", name+strings.ReplaceAll(s.Key, "/", "%")+".conf")
+}
+
+// setsOthers reports whether the kernel, when the key is written, changes
+// other keys that can have a value of their own. Two names of one variable
+// do not count, nor two of which only one can be set (vm.dirty_bytes and
+// vm.dirty_ratio), nor net.ipv4.conf.default.*, which leaves an interface
+// whose own key was written.
+func setsOthers(key string) bool {
+	switch key {
+	case "net.ipv4.ip_forward", "net.ipv4.conf.all.forwarding":
+		// The forwarding of default and of every interface, and
+		// net.ipv4.conf.all.accept_redirects.
+		return true
+	case "net.ipv4.tcp_congestion_control":
+		// It joins net.ipv4.tcp_allowed_congestion_control.
+		return true
+	case "net.ipv6.conf.all.addr_gen_mode",
+		"net.ipv6.conf.all.disable_ipv6",
+		"net.ipv6.conf.all.force_forwarding",
+		"net.ipv6.conf.all.forwarding",
+		"net.ipv6.conf.all.ignore_routes_with_linkdown":
+		// The same key of every interface.
+		return true
+	}
+	return isStableSecret(key) // addr_gen_mode of the interface, or of all
 }
 
 func (s *SysctlSpec) dropIn() string { return s.Key + " = " + s.Value + "\n" }
@@ -196,7 +227,7 @@ type sysctlImpl struct{}
 
 // Sysctl manages a kernel parameter.
 var Sysctl = resource.Define[SysctlSpec, sysctlObserved, struct{}]("sysctl",
-	"A kernel parameter: its live value in /proc/sys, and a drop-in, /etc/sysctl.d/tend-<key>.conf, that sets it at boot, over the files that sort before it. An apply fails when a file applied after the drop-in sets the key to another value: one sorting after it, ufw's sysctl file while ufw is enabled, or, where tuned is installed, /etc/sysctl.conf, which tuned applies last at each start. A key that a module provides, such as net.bridge.bridge-nf-call-iptables, needs the module loaded first: a kernel_module in depends_on. When setting the value makes the kernel change the key of another sysctl in the config, as net.ipv4.ip_forward does net.ipv4.conf.all.accept_redirects, that one is put back in the same apply. Removing it deletes the drop-in; the live value stays until something sets it, such as the next boot.",
+	"A kernel parameter: its live value in /proc/sys, and a drop-in, /etc/sysctl.d/tend-<key>.conf, that sets it at boot, over the files that sort before it. For a key that makes the kernel change others, such as net.ipv4.ip_forward or net.ipv6.conf.all.disable_ipv6, it is tend-00-<key>.conf, so that a sysctl for one of those others wins at boot too. An apply fails when a file applied after the drop-in sets the key to another value: one sorting after it, ufw's sysctl file while ufw is enabled, or, where tuned is installed, /etc/sysctl.conf, which tuned applies last at each start. A key that a module provides, such as net.bridge.bridge-nf-call-iptables, needs the module loaded first: a kernel_module in depends_on. When setting the value makes the kernel change the key of another sysctl in the config, as net.ipv4.ip_forward does net.ipv4.conf.all.accept_redirects, that one is put back in the same apply. Removing it deletes the drop-in; the live value stays until something sets it, such as the next boot.",
 	false, sysctlImpl{})
 
 func (sysctlImpl) ID(s *SysctlSpec) string { return s.Key }

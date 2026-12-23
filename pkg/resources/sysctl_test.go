@@ -17,7 +17,7 @@ func TestSysctlKey(t *testing.T) {
 	for _, tc := range []struct{ key, canonical, proc, dropIn string }{
 		{"vm.swappiness", "vm.swappiness", "/proc/sys/vm/swappiness", "/etc/sysctl.d/tend-vm.swappiness.conf"},
 		{"vm/swappiness", "vm.swappiness", "/proc/sys/vm/swappiness", "/etc/sysctl.d/tend-vm.swappiness.conf"},
-		{"net/ipv4/ip_forward", "net.ipv4.ip_forward", "/proc/sys/net/ipv4/ip_forward", "/etc/sysctl.d/tend-net.ipv4.ip_forward.conf"},
+		{"net/ipv4/ip_forward", "net.ipv4.ip_forward", "/proc/sys/net/ipv4/ip_forward", "/etc/sysctl.d/tend-00-net.ipv4.ip_forward.conf"},
 		{"net/ipv4/conf/eth0.100/forwarding", "net.ipv4.conf.eth0/100.forwarding", "/proc/sys/net/ipv4/conf/eth0.100/forwarding", "/etc/sysctl.d/tend-net.ipv4.conf.eth0%100.forwarding.conf"},
 		{"net.ipv4.conf.eth0/100.forwarding", "net.ipv4.conf.eth0/100.forwarding", "/proc/sys/net/ipv4/conf/eth0.100/forwarding", "/etc/sysctl.d/tend-net.ipv4.conf.eth0%100.forwarding.conf"},
 		{"net.ipv4.conf.flannel/1.rp_filter", "net.ipv4.conf.flannel/1.rp_filter", "/proc/sys/net/ipv4/conf/flannel.1/rp_filter", "/etc/sysctl.d/tend-net.ipv4.conf.flannel%1.rp_filter.conf"},
@@ -160,6 +160,37 @@ func TestSysctlManagedPaths(t *testing.T) {
 	paths, err := Sysctl.ManagedPaths(&resource.Ctx{}, &s)
 	if want := []string{"/etc/sysctl.d/tend-net.ipv4.conf.tend%1.forwarding.conf"}; err != nil || !reflect.DeepEqual(paths, want) {
 		t.Fatalf("%q, %v; want %q", paths, err, want)
+	}
+}
+
+// TestSysctlOrder: the drop-in of a key that sets another sorts before that
+// one's, by which systemd-sysctl applies them.
+func TestSysctlOrder(t *testing.T) {
+	dropIn := func(key string) string { return filepath.Base((&SysctlSpec{Key: key}).dropInPath()) }
+	for _, tc := range []struct {
+		key  string
+		sets []string
+	}{
+		{"net.ipv4.ip_forward", []string{"net.ipv4.conf.all.accept_redirects", "net.ipv4.conf.default.forwarding", "net.ipv4.conf.eth0.forwarding"}},
+		{"net.ipv4.conf.all.forwarding", []string{"net.ipv4.conf.all.accept_redirects", "net.ipv4.conf.default.forwarding", "net.ipv4.conf.a0.forwarding"}},
+		{"net.ipv4.tcp_congestion_control", []string{"net.ipv4.tcp_allowed_congestion_control"}},
+		{"net.ipv6.conf.all.forwarding", []string{"net.ipv6.conf.default.forwarding", "net.ipv6.conf.a0.forwarding"}},
+		{"net.ipv6.conf.all.force_forwarding", []string{"net.ipv6.conf.a0.force_forwarding"}},
+		{"net.ipv6.conf.all.disable_ipv6", []string{"net.ipv6.conf.lo.disable_ipv6", "net.ipv6.conf.a0.disable_ipv6"}},
+		{"net.ipv6.conf.all.ignore_routes_with_linkdown", []string{"net.ipv6.conf.a0.ignore_routes_with_linkdown"}},
+		{"net.ipv6.conf.all.addr_gen_mode", []string{"net.ipv6.conf.default.addr_gen_mode", "net.ipv6.conf.a0.addr_gen_mode"}},
+		{"net.ipv6.conf.default.stable_secret", []string{"net.ipv6.conf.a0.addr_gen_mode"}},
+		{"net.ipv6.conf.eth0.stable_secret", []string{"net.ipv6.conf.eth0.addr_gen_mode"}},
+	} {
+		for _, other := range tc.sets {
+			if first, last := dropIn(tc.key), dropIn(other); first >= last {
+				t.Errorf("%s, which sets %s, is applied after %s", first, other, last)
+			}
+		}
+	}
+	// Over the files of a distribution or a person all the same.
+	if name := dropIn("net.ipv4.ip_forward"); name <= "99-sysctl.conf" {
+		t.Errorf("%s is applied before 99-sysctl.conf", name)
 	}
 }
 
