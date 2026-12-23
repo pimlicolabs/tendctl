@@ -30,6 +30,36 @@ var everyUser = scope{
 	Bin:    "/usr/local/bin",
 }
 
+// open opens dir, a directory where a tool keeps what it installs in the
+// scope, as an os.Root; nil when it is missing. A user's is opened inside
+// their home, with the links that lead there resolved first, as the tool,
+// run as them, follows them: one that leads out of the home is refused, for
+// tend works in it as root. Every user's is reached as walkToFile reaches it.
+func (sc scope) open(dir string) (*os.Root, error) {
+	if sc.User == "" {
+		r, err := openRoot(dir)
+		if isGone(err) {
+			return nil, nil
+		}
+		return r, err
+	}
+	home, err := filepath.EvalSymlinks(sc.Owner.Home)
+	if err != nil {
+		return nil, err
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if isGone(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if rel, err := filepath.Rel(home, real); err != nil || !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("%s leads outside %s: tend follows only links that stay inside the home", dir, sc.Owner.Home)
+	}
+	return openWithin(home, real)
+}
+
 // toolScope gives user's scope. ok is false when the user does not exist
 // or their home is not a directory (missing, a file, or not an absolute
 // path): Read then reports absent. Errors are lookupAccount's and those
@@ -116,17 +146,7 @@ func (sc scope) resolve(within, p string) (string, error) {
 
 // openBin opens sc's directory of commands: a user's inside their home,
 // which no link on the way may lead out of. A missing one gives nil.
-func (sc scope) openBin() (*os.Root, error) {
-	within, err := sc.within()
-	if err != nil {
-		return nil, err
-	}
-	bin, err := sc.resolve(within, sc.Bin)
-	if err != nil {
-		return nil, err
-	}
-	return openWithin(within, bin)
-}
+func (sc scope) openBin() (*os.Root, error) { return sc.open(sc.Bin) }
 
 // command runs name as sc.Owner.Name, root for every user, with E9's
 // clean environment, then env, from the owner's home.

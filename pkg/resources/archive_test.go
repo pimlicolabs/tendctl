@@ -986,6 +986,52 @@ func TestArchiveInADirectoryThatWasThere(t *testing.T) {
 	}
 }
 
+// An archive is removed by its own manifest from where it was extracted: a
+// link on the way leads to another archive by then, or took the place of a
+// directory whose archive moved behind it.
+func TestArchiveRemovalAfterALinkMoved(t *testing.T) {
+	c := archiveCtx(t)
+	c.Log = func(string) {}
+	dir := t.TempDir()
+	mkTree(t, dir, "r1/app/", "r2/app/", "current>r1")
+	one := archiveSpec(t, filepath.Join(dir, "current"), buildTar(t, []tarEntry{{name: "one", mode: 0o644, body: "1"}}), 0)
+	two := archiveSpec(t, filepath.Join(dir, "r2"), buildTar(t, []tarEntry{{name: "two", mode: 0o644, body: "2"}}), 0)
+	extract := func(s *ArchiveSpec) archiveData {
+		t.Helper()
+		d, err := createArchive(c, s)
+		if err != nil || d.Made {
+			t.Fatalf("%+v, %v", d, err)
+		}
+		return d
+	}
+	remove := func(s *ArchiveSpec, d archiveData, want string) {
+		t.Helper()
+		if err := (archiveImpl{}).Delete(c, s, d); err != nil {
+			t.Fatal(err)
+		}
+		if got := listTree(t, dir); got != want {
+			t.Fatalf("left %s", got)
+		}
+	}
+	d1, d2 := extract(one), extract(two)
+	write(t, filepath.Join(dir, "r1/app/two"), "not tend's", 0o644)
+	os.Remove(filepath.Join(dir, "current"))
+	mkTree(t, dir, "current>r2")
+	remove(one, d1, "current r1/ r1/app/ r1/app/two r2/ r2/app/ r2/app/two")
+	archiveConverged(t, c, two)
+
+	// r2 moves and leaves a link: its archive is another resource's now.
+	if err := os.Rename(filepath.Join(dir, "r2"), filepath.Join(dir, "r3")); err != nil {
+		t.Fatal(err)
+	}
+	mkTree(t, dir, "r2>r3")
+	three := *two
+	three.Path = filepath.Join(dir, "r3/app")
+	extract(&three)
+	remove(two, d2, "current r1/ r1/app/ r1/app/two r2 r3/ r3/app/ r3/app/two")
+	archiveConverged(t, c, &three)
+}
+
 // TestArchiveKeepsADirectoryInTheWay refuses to extract a file or a link
 // where a directory is that tend did not extract, or that holds something it
 // did not, and changes nothing; an empty one of the last archive is replaced.
@@ -1518,4 +1564,34 @@ func unnamedIDs(t *testing.T) (uid, gid int) {
 	}
 	t.Skip("no unnamed uid and gid")
 	return 0, 0
+}
+
+// What is extracted is what was hashed, whatever is written to the source
+// afterwards.
+func TestArchiveExtractsWhatItHashed(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	write(t, src, "good", 0o644)
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	f, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got, sum, err := copyHashed(r, f)
+	if err != nil || sum != sha256Hex([]byte("good")) {
+		t.Fatalf("%s, %v", sum, err)
+	}
+	defer got.Close()
+	write(t, src, "EVIL", 0o644)
+	if b, err := io.ReadAll(got); err != nil || string(b) != "good" {
+		t.Errorf("holds %q, %v", b, err)
+	}
+	if left := listTree(t, dir); left != "src" {
+		t.Errorf("left %s", left)
+	}
 }

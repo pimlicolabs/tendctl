@@ -585,7 +585,7 @@ func TestKnownHostCreatedMarks(t *testing.T) {
 	if err := os.Symlink("known_hosts", link); err != nil {
 		t.Fatal(err)
 	}
-	if err := setXattr(file, "user.tend.probe", "1"); err != nil {
+	if err := setXattrAt(file, "user.tend.probe", "1"); err != nil {
 		t.Skipf("no user extended attributes here: %v", err)
 	}
 	made := func(path string, known bool) bool {

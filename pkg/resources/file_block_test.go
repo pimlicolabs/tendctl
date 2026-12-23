@@ -369,7 +369,7 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 		t.Fatalf("again: %v", err)
 	}
 	// Nothing at path: nothing to do.
-	if err := impl.Delete(c, blockOf(t, missing, "x", "", ""), struct{}{}); err != nil {
+	if err := impl.Delete(c, blockOf(t, missing, "x", "", ""), placed{}); err != nil {
 		t.Fatalf("missing: %v", err)
 	}
 	// A created file with others' lines stays.
@@ -407,7 +407,8 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 	if fi, err := os.Stat(missing); err != nil || fi.Size() != 0 || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("managed created file: %v, %v", fi, err)
 	}
-	// A created file replaced by a link since: the link stays.
+	// A created file replaced by a link since: the link stays, and the file
+	// it leads to, which may be anyone's.
 	write(t, missing, blockBegin+"x\n"+blockEnd, 0o644)
 	moved := missing + ".moved"
 	if err := os.Rename(missing, moved); err != nil {
@@ -419,7 +420,7 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 	if err := impl.Delete(c, sc, d); err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Lstat(missing); err != nil || fi.Mode()&os.ModeSymlink == 0 || read(t, moved) != "" {
+	if fi, err := os.Lstat(missing); err != nil || fi.Mode()&os.ModeSymlink == 0 || read(t, moved) != blockBegin+"x\n"+blockEnd {
 		t.Fatalf("link: %v, %v, %q", fi, err, read(t, moved))
 	}
 	os.Remove(missing)
@@ -518,7 +519,7 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 	if _, err := impl.Create(c, s, nil); err == nil || !strings.Contains(err.Error(), "fix the file") {
 		t.Fatalf("create malformed: %v", err)
 	}
-	if err := impl.Delete(c, s, struct{}{}); err == nil || !strings.Contains(err.Error(), "fix the file") {
+	if err := impl.Delete(c, s, placed{}); err == nil || !strings.Contains(err.Error(), "fix the file") {
 		t.Fatalf("delete malformed: %v", err)
 	}
 	if got := read(t, path); got != blockBegin+"x\n" {
@@ -698,4 +699,24 @@ func TestFileBlockPreview(t *testing.T) {
 	if pv, err := impl.Preview(c, blockOf(t, missing, "x", "", "")); err != nil || !strings.Contains(pv.TextDiff, "+x\n") {
 		t.Fatalf("missing: %+v, %v", pv, err)
 	}
+}
+
+// A block is removed from the file it was put in, not from the one the path
+// leads to since.
+func TestFileBlockDeleteAfterRetarget(t *testing.T) {
+	impl := fileBlockImpl{}
+	c := &resource.Ctx{Log: func(string) {}}
+	block := blockBegin + "x\n" + blockEnd
+	retarget(t, "", func(path string) func() {
+		s := blockSpec(t, `{"path":"`+path+`","content":"x","create":true}`)
+		d, err := impl.Create(c, s, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return func() {
+			if err := impl.Delete(c, s, d); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}, "log=info\n"+block, "log=info\n"+block)
 }

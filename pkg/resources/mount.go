@@ -23,7 +23,7 @@ import (
 // MountSpec is a filesystem listed in /etc/fstab and mounted at its mount
 // point.
 type MountSpec struct {
-	Path      string   `hcl:"path" json:"path" doc:"Absolute path of the mount point. A missing one is created, mode 0755, when tend mounts it, and deleted, if empty, when the resource is removed."`
+	Path      string   `hcl:"path" json:"path" doc:"Absolute path of the mount point. A missing one is created, mode 0755, when tend mounts it, and deleted, if empty, when the resource is removed. Only root may be able to change the path, not a user, as in their home: mount elsewhere and lead there with a symlink resource."`
 	Source    string   `hcl:"source" json:"source" doc:"What to mount, as fstab writes it: \"/dev/vdb1\", \"UUID=...\", \"LABEL=...\", \"host:/export\" for NFS, \"//host/share\" for CIFS, a directory for a bind mount, an image file, or \"tmpfs\". A network share is written as the kernel lists it (findmnt -no SOURCE), without the symlinks an NFS server follows inside its export."`
 	FSType    string   `hcl:"fstype" json:"fstype" doc:"Filesystem type: \"ext4\", \"xfs\", \"nfs\", \"cifs\", \"tmpfs\", or \"none\" for a bind mount."`
 	Options   []string `hcl:"options,optional" json:"options,omitempty" doc:"Mount options, one per element, as in fstab: [\"noatime\", \"nofail\"]. A change remounts the filesystem; when the kernel refuses the remount, or an option of the filesystem is dropped, which a remount keeps, tend unmounts and mounts it. A change never unmounts tmpfs, which would delete its files: a remount the kernel refuses fails, and a dropped option stays until the next mount, as on a busy filesystem. Adding x-systemd.automount unmounts the filesystem and starts its automount; for tmpfs and a busy filesystem, that waits for the next boot. Dropping x-systemd.automount stops the automount, which unmounts what it mounted, unless that is tmpfs: then it fails. Default [\"defaults\"]."`
@@ -243,12 +243,20 @@ func convergeMount(c *resource.Ctx, s *MountSpec, cur *mountObserved) (string, e
 	if err := s.keepUnlisted(cur); err != nil {
 		return "", err
 	}
+	changed := cur == nil || !slices.Equal(cur.Fstab, []string{s.line()})
+	// One that is mounted as it should be is left alone, wherever it is.
+	if !s.FstabOnly && (changed || *cur.Mounted != s.Source) {
+		if who, err := swappable(s.Path); err != nil {
+			return "", err
+		} else if who != "" {
+			return "", fmt.Errorf("%s could be swapped for a link (%s), which mount, run as root, would follow: mount at a path only root can change, such as one under /srv, and lead to it with a symlink resource", s.Path, who)
+		}
+	}
 	old, existed, err := readText(fstabPath)
 	if err != nil {
 		return "", err
 	}
 	oldOptions := fstabOptions(old, s.Path)
-	changed := cur == nil || !slices.Equal(cur.Fstab, []string{s.line()})
 	// undo puts /etc/fstab back and, when unmounted, mounts what the entry
 	// that was there mounted (an automount is started again).
 	undo := func(err error, unmounted bool) error {
@@ -699,10 +707,12 @@ func makeMountPoint(path string) (string, error) {
 // makeDir makes the directory p, mode 0755 whatever the agent's umask,
 // marked as tend's.
 func makeDir(p string) error {
-	if err := os.Mkdir(p, 0o755); err != nil {
+	e, err := walkTo(p)
+	if err != nil {
 		return err
 	}
-	d, err := os.Open(p)
+	defer e.Close()
+	d, err := e.mkdir(0o755)
 	if err != nil {
 		return err
 	}
@@ -740,7 +750,7 @@ func removeMountPoint(c *resource.Ctx, path, created string, marked bool) error 
 		if !made {
 			return nil
 		}
-		err = os.Remove(p)
+		err = removeEmpty(p)
 		switch {
 		case errors.Is(err, syscall.ENOTEMPTY), errors.Is(err, syscall.EEXIST), errors.Is(err, syscall.EBUSY):
 			return nil
@@ -753,22 +763,36 @@ func removeMountPoint(c *resource.Ctx, path, created string, marked bool) error 
 
 // Delete unmounts the spec's source, also one deleted or detached since,
 // deletes the entries for the mount point and removes the directories tend
-// made for it. Another filesystem mounted there since stays. A busy
-// filesystem fails it before /etc/fstab changes.
+// made for it. Another filesystem mounted there since stays, also one that a
+// link put in the way leads to. A busy filesystem, or one at a path someone
+// could swap for a link, which umount follows, fails it before /etc/fstab
+// changes.
 func (mountImpl) Delete(c *resource.Ctx, s *MountSpec, d mountData) error {
 	if !s.FstabOnly {
 		top, matched, err := s.top(c)
+		if link, ok := errors.AsType[*linkError](err); ok {
+			c.Logf("keeping what is mounted at %s: %v", s.Path, link)
+			return editFstab(c, fstabRule(fstabMountKey, s.Path, nil))
+		}
 		if err != nil {
 			return err
 		}
+		who, err := swappable(s.Path)
+		if err != nil {
+			return err
+		}
+		ours := top != nil && (matched || s.mountsGone(*top, hostProbe(c)))
+		if ours && who != "" {
+			return fmt.Errorf("%s could be swapped for a link (%s), which umount, run as root, would follow: unmount it yourself, then apply again", s.Path, who)
+		}
 		// What an automount mounted goes first: stopping the automount would
 		// detach it even while it is in use.
-		if top != nil && top.FSType != "autofs" && (matched || s.mountsGone(*top, hostProbe(c))) {
+		if ours && top.FSType != "autofs" {
 			if _, err := unmount(c, s.Path, top); err != nil {
 				return err
 			}
 		}
-		if s.automount() && systemdBooted() {
+		if s.automount() && who == "" && systemdBooted() {
 			if err := stopAutomount(c, s.Path); err != nil {
 				return err
 			}
@@ -855,7 +879,8 @@ func kernelPath(path string) string {
 	return path
 }
 
-// top reads the top mount at the spec's path, nil when there is none, and
+// top reads the top mount at the spec's path, reached as walkTo reaches it, a
+// path of the kernel's (kernelPath), nil when there is none, and
 // whether it mounts the spec's source. The path itself is looked at only
 // when nothing is mounted there, for a symlink: a mount point is no
 // symlink, and a stat of a hard NFS mount whose server does not answer
@@ -865,9 +890,17 @@ func (s *MountSpec) top(c *resource.Ctx) (*mountInfo, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	top := topMount(parseMountinfo(content), kernelPath(s.Path))
+	e, err := walkTo(s.Path)
+	if isGone(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer e.Close()
+	top := topMount(parseMountinfo(content), e.path)
 	if top == nil {
-		fi, err := lstat(s.Path)
+		fi, err := e.lstat()
 		if err != nil {
 			return nil, false, err
 		}

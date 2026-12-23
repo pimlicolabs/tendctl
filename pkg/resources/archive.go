@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -64,6 +66,7 @@ type archiveObserved struct {
 }
 
 type archiveData struct {
+	placed
 	// Made says that tend made the directory, so removal deletes it with
 	// everything in it, and not only the extracted entries.
 	Made bool `json:"made,omitempty"`
@@ -142,10 +145,14 @@ func (archiveImpl) Create(c *resource.Ctx, s *ArchiveSpec, existing *archiveObse
 	if err := checkParent(s.Path); err != nil {
 		return archiveData{}, err
 	}
-	if existing == nil {
-		return archiveData{Made: true}, extractNew(c, s)
+	d := archiveData{Made: existing == nil}
+	var err error
+	if d.Made {
+		d.placed, err = extractNew(c, s)
+	} else {
+		d.placed, err = install(c, s, nil)
 	}
-	return archiveData{}, install(c, s, nil)
+	return d, err
 }
 
 func (archiveImpl) Update(c *resource.Ctx, s *ArchiveSpec, _ archiveObserved, _ archiveData) error {
@@ -153,36 +160,42 @@ func (archiveImpl) Update(c *resource.Ctx, s *ArchiveSpec, _ archiveObserved, _ 
 	if err != nil {
 		return err
 	}
-	return install(c, s, m)
+	_, err = install(c, s, m)
+	return err
 }
 
 func (archiveImpl) Delete(c *resource.Ctx, s *ArchiveSpec, d archiveData) error {
-	there, err := isStill(c, s.Path, "directory", fs.FileMode.IsDir)
+	e, err := d.reach(c, s.Path, "directory", fs.FileMode.IsDir)
 	if err != nil {
 		return err
 	}
-	if there {
-		remove := removeExtracted
-		if d.Made && !staying(c, s.Path) {
-			remove = removeMade
+	if e != nil {
+		defer e.Close()
+		name := d.name(s.Path)
+		if d.Made && !staying(c, name) {
+			err = removeMade(c, e, name)
+		} else {
+			err = removeExtracted(c, e, name)
 		}
-		if err := remove(c, s.Path); err != nil {
+		if err != nil {
 			return err
 		}
 	}
-	return removeManifest(c, s.Path)
+	return removeManifest(c, d.path(s.Path))
 }
 
 // manifestPath is where the manifest of the archive extracted into dir is
-// kept.
+// kept. dir has no link on the way, so that an archive has one manifest
+// whichever path leads to it. It is not resolved here: a link that took the
+// place of what a record names may lead to another archive.
 func manifestPath(c *resource.Ctx, dir string) string {
 	return filepath.Join(c.DataDir, "archive-"+sha256Hex([]byte(dir))[:16]+".json")
 }
 
-// readManifest reads the manifest of dir: nil when there is none or it does
-// not parse, so the directory reads as not extracted.
-func readManifest(c *resource.Ctx, dir string) (*archiveManifest, error) {
-	raw, err := os.ReadFile(manifestPath(c, dir))
+// readManifest reads the manifest of the directory path leads to: nil when
+// there is none or it does not parse, so it reads as not extracted.
+func readManifest(c *resource.Ctx, path string) (*archiveManifest, error) {
+	raw, err := os.ReadFile(manifestPath(c, resource.RealEntry(path)))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -240,7 +253,7 @@ func changes(c *resource.Ctx, dir string, entries []extracted) ([]string, error)
 		}
 		var kinds []string
 		err := t.at(e.Path, func(p string) error {
-			fi, err := lstat(p)
+			fi, err := lstatPlain(p)
 			if err != nil || fi == nil {
 				return err
 			}
@@ -265,11 +278,12 @@ func changes(c *resource.Ctx, dir string, entries []extracted) ([]string, error)
 }
 
 // differences names what differs between an extracted entry and fi, what is
-// at its path now: "type", or any of "mode", "owner", "group", "content"
-// and "target", and is empty, not nil, when nothing does. A file of another
-// size has other content. With quick, a file whose size and mtime are e's
-// has e's content, and only a moved mtime makes it hashed, so a touch alone
-// is no change: that holds for a file tend wrote with those values.
+// at path, through a descriptor, now: "type", or any of "mode", "owner",
+// "group", "content" and "target", and is empty, not nil, when nothing does.
+// A file of another size has other content. With quick, a file whose size
+// and mtime are e's has e's content, and only a moved mtime makes it hashed,
+// so a touch alone is no change: that holds for a file tend wrote with those
+// values.
 func differences(e extracted, path string, fi fs.FileInfo, quick bool) ([]string, error) {
 	if entryType(fi) != e.Type {
 		return []string{"type"}, nil
@@ -289,7 +303,12 @@ func differences(e extracted, path string, fi fs.FileInfo, quick bool) ([]string
 	case "file":
 		differs := fi.Size() != e.Size
 		if !differs && (!quick || fi.ModTime().UnixNano() != e.MTime) {
-			sum, err := sha256File(path)
+			f, err := openAt(unix.AT_FDCWD, path, 0, path)
+			if err != nil {
+				return nil, err
+			}
+			defer f.Close()
+			sum, err := sha256Of(f)
 			if err != nil {
 				return nil, err
 			}

@@ -6,25 +6,24 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
-// setXattr sets an extended attribute.
-func setXattr(path, name, value string) error {
-	return syscall.Setxattr(path, name, []byte(value), 0)
+// setXattr sets an extended attribute of f.
+func setXattr(f *os.File, name, value string) error {
+	return unix.Fsetxattr(int(f.Fd()), name, []byte(value), 0)
 }
 
-// getXattr reads an extended attribute; a missing one is empty.
-func getXattr(path, name string) (string, error) {
+// getXattr reads an extended attribute of f; a missing one is empty.
+func getXattr(f *os.File, name string) (string, error) {
 	buf := make([]byte, 4096)
-	n, err := syscall.Getxattr(path, name, buf)
-	if errors.Is(err, syscall.ENODATA) {
+	n, err := unix.Fgetxattr(int(f.Fd()), name, buf)
+	if errors.Is(err, unix.ENODATA) {
 		return "", nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("read %s of %s: %w", name, path, err)
+		return "", fmt.Errorf("read %s of %s: %w", name, f.Name(), err)
 	}
 	return string(buf[:n]), nil
 }
@@ -47,7 +46,12 @@ func markCreated(f *os.File) error {
 // createdByTend reports whether the file at path, not followed if it is a
 // symlink, carries markCreated's mark.
 func createdByTend(path string) (bool, error) {
-	_, err := unix.Lgetxattr(path, createdXattr, nil)
+	e, err := walkTo(path)
+	if err != nil {
+		return false, err
+	}
+	defer e.Close()
+	_, err = unix.Lgetxattr(e.at(), createdXattr, nil)
 	switch {
 	case err == nil:
 		return true, nil
@@ -154,12 +158,15 @@ func listXattrs(list func(buf []byte) (int, error)) ([]string, error) {
 // SELinux label, user.* and file capabilities. Another attribute only dst
 // has stays, but dst's ACLs end as src's: one dst inherited from its
 // directory's default ACL is removed when src has none. An attribute dst's
-// filesystem does not support is skipped, as cp -a does. name names src in
-// errors.
-func copyFdXattrs(dst, src *os.File, name string) error {
+// filesystem does not support is skipped, as cp -a does. Without acls, src's
+// ACLs stay behind, and dst keeps those it has. name names src in errors.
+func copyFdXattrs(dst, src *os.File, name string, acls bool) error {
 	names, err := listXattrs(func(b []byte) (int, error) { return unix.Flistxattr(int(src.Fd()), b) })
 	if err != nil {
 		return fmt.Errorf("list the extended attributes of %s: %w", name, err)
+	}
+	if !acls {
+		names = slices.DeleteFunc(names, func(n string) bool { return slices.Contains(aclNames, n) })
 	}
 	for _, attr := range names {
 		v, err := xattrBuf(func(b []byte) (int, error) { return unix.Fgetxattr(int(src.Fd()), attr, b) })
@@ -173,6 +180,9 @@ func copyFdXattrs(dst, src *os.File, name string) error {
 			return fmt.Errorf("keep %s of %s: %w", attr, name, err)
 		}
 	}
+	if !acls {
+		return nil
+	}
 	have, err := listXattrs(func(b []byte) (int, error) { return unix.Flistxattr(int(dst.Fd()), b) })
 	if err != nil {
 		return fmt.Errorf("list the extended attributes of the new %s: %w", name, err)
@@ -185,25 +195,38 @@ func copyFdXattrs(dst, src *os.File, name string) error {
 	return nil
 }
 
+// dropACLs leaves f, a file or directory, without ACLs. It keeps the mode's
+// bits: the group's become its own, not a mask's.
+func dropACLs(f *os.File) error {
+	for _, acl := range aclNames {
+		if err := unix.Fremovexattr(int(f.Fd()), acl); err != nil && !errors.Is(err, unix.ENODATA) && !unsupported(err) {
+			return fmt.Errorf("remove %s from %s: %w", acl, f.Name(), err)
+		}
+	}
+	return nil
+}
+
 // labelXattr is the extended attribute that holds the SELinux label. Unit
 // tests, which cannot set it, use a user attribute in its place.
 var labelXattr = "security.selinux"
 
-// copyLinkLabel gives the link dst the SELinux label of src, not
-// following either: the label of src's own inode, a link's or a file's.
-// Nothing is copied when src is missing, has no label, or the filesystem
-// has none.
+// copyLinkLabel gives the link tend made at dst the SELinux label of what
+// is at src, both paths through a descriptor, src's own inode, a link's or a
+// file's. Nothing is copied when src is missing, has no label, or the
+// filesystem has none.
 func copyLinkLabel(src, dst string) error {
-	label, err := xattrBuf(func(b []byte) (int, error) { return unix.Lgetxattr(src, labelXattr, b) })
-	switch {
-	case errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENODATA) || unsupported(err):
-		return nil
-	case err != nil:
-		return fmt.Errorf("read the SELinux label of %s: %w", src, err)
-	case len(label) == 0:
-		return nil
+	label, err := linkLabel(src)
+	if err != nil || label == "" {
+		return err
 	}
-	if err := unix.Lsetxattr(dst, labelXattr, label, 0); err != nil {
+	f, err := openLink(dst)
+	if err != nil {
+		return fmt.Errorf("set the SELinux label of %s: %w", dst, err)
+	}
+	defer f.Close()
+	// A descriptor of the link itself takes no fsetxattr; its path in /proc
+	// leads to the link, and not on.
+	if err := unix.Setxattr(fdDir(f), labelXattr, []byte(label), 0); err != nil {
 		return fmt.Errorf("set the SELinux label of %s: %w", dst, err)
 	}
 	return nil

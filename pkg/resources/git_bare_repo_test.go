@@ -149,7 +149,7 @@ func TestRemoveRepo(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := removeRepo(tc.c, path); err != nil {
+		if err := removeRepo(tc.c, path, placed{}); err != nil {
 			t.Fatal(err)
 		}
 		var left []string
@@ -168,14 +168,14 @@ func TestRemoveRepo(t *testing.T) {
 			}
 		}
 	}
-	// A checkout reached through a link: the link goes, not what it names.
+	// A link in the checkout's place: it stays, and what it names.
 	if err := os.Symlink(outside, path); err != nil {
 		t.Fatal(err)
 	}
-	if err := removeRepo(&resource.Ctx{}, path); err != nil {
+	if err := removeRepo(&resource.Ctx{Log: func(string) {}}, path, placed{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+	if _, err := os.Lstat(path); err != nil {
 		t.Errorf("%s: %v", path, err)
 	}
 	if _, err := os.Lstat(kept); err != nil {
@@ -190,7 +190,7 @@ func TestRemoveRepoKeepsADirectoryResource(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(path, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := removeRepo(&resource.Ctx{Managed: map[string]bool{path: true}, Log: func(string) {}}, path); err != nil {
+	if err := removeRepo(&resource.Ctx{Managed: map[string]bool{path: true}, Log: func(string) {}}, path, placed{}); err != nil {
 		t.Fatal(err)
 	}
 	if entries, err := os.ReadDir(path); err != nil || len(entries) != 0 {

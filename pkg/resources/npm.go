@@ -283,7 +283,7 @@ func openWithin(within, path string) (*os.Root, error) {
 	if err != nil || !filepath.IsLocal(rel) && rel != "." {
 		return nil, fmt.Errorf("%s is not in %s", path, within)
 	}
-	r, err := os.OpenRoot(within)
+	r, err := openRoot(within)
 	if err == nil {
 		defer r.Close()
 		// os.Root's error for a file is no ENOTDIR.
@@ -295,7 +295,7 @@ func openWithin(within, path string) (*os.Root, error) {
 			return p, nil
 		}
 	}
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+	if isGone(err) {
 		return nil, nil
 	}
 	return nil, err

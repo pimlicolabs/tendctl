@@ -230,7 +230,7 @@ func uvToolProblems(bin, env, name string, exes []string) []string {
 	var problems []string
 	for _, exe := range exes {
 		link := filepath.Join(bin, exe)
-		fi, err := lstat(link)
+		fi, err := lstatPlain(link)
 		if err == nil && fi == nil {
 			problems = append(problems, link+" is missing")
 			continue
@@ -249,7 +249,7 @@ func uvToolProblems(bin, env, name string, exes []string) []string {
 // is a link to nothing: its Python is gone.
 func uvEnvBroken(env string) bool {
 	python := filepath.Join(env, "bin", "python")
-	fi, err := lstat(python)
+	fi, err := lstatPlain(python)
 	if err != nil || fi == nil || fi.Mode()&os.ModeSymlink == 0 {
 		return false
 	}
@@ -371,7 +371,7 @@ func (uvToolImpl) Read(c *resource.Ctx, s *UvToolSpec) (uvToolObserved, bool, er
 	if resource.CommandMissing(err) {
 		// The same apply may install uv. A tool that is there already, by
 		// its receipt, is still not tend's.
-		fi, err := lstat(filepath.Join(uvToolEnv(sc, s.Name), uvReceipt))
+		fi, err := lstatPlain(filepath.Join(uvToolEnv(sc, s.Name), uvReceipt))
 		if err != nil || fi == nil {
 			return uvToolObserved{}, false, err
 		}
@@ -631,7 +631,7 @@ func uvToolUninstall(c *resource.Ctx, sc scope, name string) error {
 	return err
 }
 
-// uvKeepForeign keeps, through uv tool uninstall of the tool name whose
+// uvKeepForeign keeps, through uv tool uninstall of sc's tool name whose
 // environment is env, what sits in bin under its commands' names without
 // being the environment's command: uv removes every path its record of the
 // tool lists, whatever is there now. The names are exes, the commands uv
@@ -640,7 +640,7 @@ func uvToolUninstall(c *resource.Ctx, sc scope, name string) error {
 // it, so the uninstall removes only a name; putBack, run after the
 // uninstall, puts back those uv removed and drops the second links. A
 // directory is left alone: uv cannot remove it either.
-func uvKeepForeign(c *resource.Ctx, bin, env, name string, exes []string) (putBack func() error, err error) {
+func uvKeepForeign(c *resource.Ctx, sc scope, bin, env, name string, exes []string) (putBack func() error, err error) {
 	if len(exes) == 0 {
 		entries, err := os.ReadDir(filepath.Join(env, "bin"))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -650,12 +650,12 @@ func uvKeepForeign(c *resource.Ctx, bin, env, name string, exes []string) (putBa
 			exes = append(exes, e.Name())
 		}
 	}
-	r, err := os.OpenRoot(bin)
-	if errors.Is(err, fs.ErrNotExist) {
-		return func() error { return nil }, nil
-	}
+	r, err := sc.open(bin)
 	if err != nil {
 		return nil, err
+	}
+	if r == nil {
+		return func() error { return nil }, nil
 	}
 	type kept struct{ exe, second string }
 	var keep []kept
@@ -720,7 +720,7 @@ func (impl uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, _ struct{}) error 
 		return err
 	}
 	env := uvToolEnv(sc, s.Name)
-	fi, err := lstat(env)
+	fi, err := lstatPlain(env)
 	if err != nil || fi == nil {
 		return err
 	}
@@ -735,7 +735,7 @@ func (impl uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, _ struct{}) error 
 		return err // not a tool uv knows
 	}
 	_, _, bin := uvDirs(sc.User, sc.Owner.Home)
-	putBack, err := uvKeepForeign(c, bin, env, s.Name, t.Executables)
+	putBack, err := uvKeepForeign(c, sc, bin, env, s.Name, t.Executables)
 	if err != nil {
 		return err
 	}

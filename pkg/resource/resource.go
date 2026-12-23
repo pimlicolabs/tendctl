@@ -22,9 +22,11 @@ type Ctx struct {
 	DataDir string
 	// Managed holds every path a resource in the graph manages: the IDs of
 	// path-claiming types (file, directory, symlink, ...), the paths of
-	// PathKeeper types, and the paths of records leaving the config whose
-	// removal deletes them. A directory that purges unmanaged entries keeps
-	// these.
+	// FileOwner and PathKeeper types, and the paths of records leaving the
+	// config whose removal deletes them. A directory that purges unmanaged
+	// entries keeps these. A path that leads through a symlink is in it as
+	// written, as resolved (RealEntry), and under each directory that a
+	// resource manages by another path; so are those in Leaving.
 	Managed map[string]bool
 	// Secret holds the paths of files whose content a resource in the
 	// config, or the spec a record was last applied with, hides from plans
@@ -44,9 +46,10 @@ type Ctx struct {
 	// type). A removal that would take along what one of them keeps leaves
 	// it in place, as a user's removal keeps the group of its name that a
 	// group resource manages; the spec tells a resource that keeps its
-	// object from one that wants it gone (absent). While the old record of a
+	// object from one that wants it gone (absent). A path-claiming resource
+	// is in it by every name its path has in Managed. While the old record of a
 	// replaced resource is deleted first (DeleteBeforeReplace), the resource
-	// itself is not in it, but in Replacement.
+	// itself is not in it by its ID, but in Replacement.
 	Declared map[string]any
 	// Forgotten holds the keys of Declared that a forgotten record alone
 	// has: what it describes stays on the host, and no apply changes it.
@@ -257,6 +260,24 @@ type FileOwner[S any] interface {
 	OwnedFiles(c *Ctx, s *S) ([]string, error)
 }
 
+// FileEditor is implemented by types that edit part of the file at a path in
+// their spec, following a symlink there, and whose ID starts with that path.
+// Several resources can edit one file, a FileOwner's too, as long as they
+// write its path the same way: the plan compares their IDs, and could not
+// tell that two edits are one.
+type FileEditor[S any] interface {
+	EditedFile(s *S) string
+}
+
+// Placed is implemented by the data (D) of types that record where on the
+// host they made the resource, and delete it there even when a symlink on the
+// way to its path was moved since, such as file.
+//
+// MadeAt returns that path, with no symlink on the way, or "" when the data
+// does not say. The engine takes it for the path of the record, in place of
+// what the path in its spec leads to now.
+type Placed interface{ MadeAt() string }
+
 // PathKeeper is implemented by types whose ID is not a path but which edit
 // or keep what is at host paths: edited files, mount points.
 //
@@ -364,6 +385,8 @@ type Type struct {
 	// types.
 	managedPaths        func(c *Ctx, spec any) ([]string, error)
 	ownedFiles          func(c *Ctx, spec any) ([]string, error)
+	editedFile          func(spec any) string
+	madeAt              func(data json.RawMessage) string
 	secretPaths         func(c *Ctx, spec any) []string
 	needs               func(spec any) []Need
 	deleteBeforeReplace bool
@@ -492,6 +515,18 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	if fo, ok := impl.(FileOwner[S]); ok {
 		t.ownedFiles = func(c *Ctx, spec any) ([]string, error) { return fo.OwnedFiles(c, spec.(*S)) }
+	}
+	if fe, ok := impl.(FileEditor[S]); ok {
+		t.editedFile = func(spec any) string { return fe.EditedFile(spec.(*S)) }
+	}
+	if _, ok := any(*new(D)).(Placed); ok {
+		t.madeAt = func(data json.RawMessage) string {
+			var d D
+			if json.Unmarshal(data, &d) != nil {
+				return ""
+			}
+			return any(d).(Placed).MadeAt()
+		}
 	}
 	if sk, ok := impl.(SecretKeeper[S]); ok {
 		t.secretPaths = func(c *Ctx, spec any) []string { return sk.SecretPaths(c, spec.(*S)) }
@@ -631,6 +666,24 @@ func (t *Type) OwnedFiles(c *Ctx, spec any) ([]string, error) {
 		return nil, nil
 	}
 	return t.ownedFiles(c, spec)
+}
+
+// EditedFile returns the path of the file a FileEditor type's spec edits, and
+// "" for other types.
+func (t *Type) EditedFile(spec any) string {
+	if t.editedFile == nil {
+		return ""
+	}
+	return t.editedFile(spec)
+}
+
+// MadeAt returns the path at which the data of a record says the resource was
+// made (Placed), and "" for other types and a record that does not say.
+func (t *Type) MadeAt(data json.RawMessage) string {
+	if t.madeAt == nil {
+		return ""
+	}
+	return t.madeAt(data)
 }
 
 // SecretPaths returns the paths of the files whose content a SecretKeeper

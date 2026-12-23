@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"runtime/debug"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -452,7 +451,7 @@ func goBin(sc scope, exe string) (r *os.Root, name string, err error) {
 		}
 		return r, ".local/bin/" + exe, nil
 	}
-	r, err = os.OpenRoot(sc.Bin)
+	r, err = openRoot(sc.Bin)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil, "", nil
 	}
@@ -529,7 +528,7 @@ func placeIn(r *os.Root, name string, src *os.File, uid, gid int, mode fs.FileMo
 		}
 		return false, err
 	}
-	like := "" // the regular file replaced, by its descriptor
+	var like *os.File // the regular file replaced
 	old, err := openNoFollowIn(r, name)
 	switch {
 	case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO):
@@ -554,7 +553,7 @@ func placeIn(r *os.Root, name string, src *os.File, uid, gid int, mode fs.FileMo
 					return false, err
 				}
 			}
-			like = "/proc/self/fd/" + strconv.Itoa(int(old.Fd()))
+			like = old
 		}
 	}
 
@@ -584,8 +583,8 @@ func placeIn(r *os.Root, name string, src *os.File, uid, gid int, mode fs.FileMo
 	if err := tmp.Chmod(mode); err != nil {
 		return false, err
 	}
-	if like != "" {
-		if err := keepInode(tmp, like, 0); err != nil {
+	if like != nil {
+		if err := keepInode(tmp, like, 0, true); err != nil {
 			return false, err
 		}
 	}
@@ -595,5 +594,5 @@ func placeIn(r *os.Root, name string, src *os.File, uid, gid int, mode fs.FileMo
 	if err := tmp.Close(); err != nil {
 		return false, err
 	}
-	return like == "", r.Rename(tmpName, name)
+	return like == nil, r.Rename(tmpName, name)
 }

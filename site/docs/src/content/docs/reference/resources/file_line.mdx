@@ -14,7 +14,7 @@ A line in a text file, such as a setting in a config file a package installs: af
 
 The first matching line is replaced and the others are deleted; when none matches, the line is added. With `absent = true`, every matching line is deleted instead. The file keeps its owner, permissions, ACLs and SELinux label.
 
-Removing it deletes a line it added, unless that line was changed since or another `file_line` keeps or changes it, and leaves every other line as it is.
+Removing it deletes a line it added, unless that line was changed since or another `file_line` keeps or changes it, and leaves every other line as it is. It looks for the line in the file it was added to: when a symlink on the path was moved to another file since, the line that file has stays.
 
 ## Example
 
@@ -41,7 +41,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `path`
 
-Absolute path of the file. A symlink is followed. The file must exist when the line is applied, unless create is set.
+Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the line is applied, unless create is set.
 
 </Attribute>
 
@@ -105,7 +105,7 @@ Hide the lines in plans: plans show only each line's SHA-256, and a change to th
 
 ### `validate`
 
-Shell command that must accept the new content before it replaces the file; `%s` in it is the path of the new content, as in `"visudo -cf %s"`.
+Shell command that must accept the new content before it replaces the file; `%s` in it is the path of the new content, as in `"visudo -cf %s"`. Where not only root can write the directory, `%s` is a copy that has no files beside it: the guide on files, Files in users' homes, has the rules.
 
 </Attribute>
 

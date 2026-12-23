@@ -1208,16 +1208,16 @@ func TestSwapFileFailedCreateLeavesNothing(t *testing.T) {
 		mountSaveFstab(h)
 		before, swaps := mountFstabSum(h), h.sh("cat /proc/swaps")
 		g := h.graph(`
-swap_file "shm" {
-  path = "/dev/shm/tend-swapfile"
+swap_file "run" {
+  path = "/run/tend-swapfile"
   size = "16M"
 }`)
 		err := mountApplyErr(h, g)
 		if err == nil || h.shared && !strings.Contains(err.Error(), "swapon") {
 			t.Fatalf("apply: %v", err)
 		}
-		if mountFstabSum(h) != before || h.sh("cat /proc/swaps") != swaps || h.sh("ls -A /dev/shm | grep tend || true") != "" {
-			t.Fatalf("left: %s %s %s", h.sh("cat /etc/fstab 2>&1 || true"), h.sh("cat /proc/swaps"), h.sh("ls -A /dev/shm"))
+		if mountFstabSum(h) != before || h.sh("cat /proc/swaps") != swaps || h.sh("ls -A /run | grep tend-swapfile || true") != "" {
+			t.Fatalf("left: %s %s %s", h.sh("cat /etc/fstab 2>&1 || true"), h.sh("cat /proc/swaps"), h.sh("ls -A /run"))
 		}
 	})
 }

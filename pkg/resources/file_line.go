@@ -3,21 +3,17 @@ package resources
 import (
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 // FileLineSpec is one line in a text file.
 type FileLineSpec struct {
-	Path         string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed. The file must exist when the line is applied, unless create is set."`
+	Path         string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the line is applied, unless create is set."`
 	Line         string `hcl:"line,optional" json:"line,omitempty" doc:"The whole line, without a line break. Required unless absent is set."`
 	Regexp       string `hcl:"regexp,optional" json:"regexp,omitempty" doc:"Regular expression (Go RE2 syntax) that finds the line, matched against each line without its line break; it must match line. Omit it to find the line by exact match."`
 	InsertAfter  string `hcl:"insert_after,optional" json:"insert_after,omitempty" doc:"Where an added line goes: after the last line that matches this regular expression, or at the end of the file if none does. Not used once the line exists."`
@@ -28,7 +24,7 @@ type FileLineSpec struct {
 	Absent    bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Delete every line that matches regexp, instead of keeping line. Removing the resource leaves the file as it is."`
 	Create    bool   `hcl:"create,optional" json:"create,omitempty" doc:"Create the file when it is missing, with mode 0644 and its directory's owner and group; the directory must exist. Removing the resource deletes a file tend created, by this or another resource, when nothing is left in it and no other resource in the config manages it."`
 	Sensitive bool   `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the lines in plans: plans show only each line's SHA-256, and a change to the file, by this or another resource, shows as sensitive, without a diff; other lines that another file_line finds in the file show as their SHA-256 too. Set it on lines that hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
-	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\"."`
+	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\". Where not only root can write the directory, %s is a copy that has no files beside it: the guide on files, Files in users' homes, has the rules."`
 
 	// re, after and before are Regexp, InsertAfter and InsertBefore,
 	// compiled by Normalize.
@@ -123,6 +119,8 @@ type fileLineObserved struct {
 }
 
 type fileLineData struct {
+	// The file Create found path to lead to, which Added is about.
+	placed
 	// Added is set when no line matched and Create added one, rather than
 	// changed one that was there, or when Create took over one that another
 	// file_line had added and left to it (keptLines). Update never adds the
@@ -135,7 +133,7 @@ type fileLineImpl struct{}
 
 // FileLine manages one line in a text file.
 var FileLine = resource.Define[FileLineSpec, fileLineObserved, fileLineData]("file_line",
-	"A line in a text file, such as a setting in a config file a package installs: after an apply it is the only line that matches regexp, or that equals line when regexp is unset. The first matching line is replaced and the others are deleted; when none matches, the line is added. With absent = true, every matching line is deleted instead. The file keeps its owner, permissions, ACLs and SELinux label. Removing it deletes a line it added, unless that line was changed since or another file_line keeps or changes it, and leaves every other line as it is.",
+	"A line in a text file, such as a setting in a config file a package installs: after an apply it is the only line that matches regexp, or that equals line when regexp is unset. The first matching line is replaced and the others are deleted; when none matches, the line is added. With absent = true, every matching line is deleted instead. The file keeps its owner, permissions, ACLs and SELinux label. Removing it deletes a line it added, unless that line was changed since or another file_line keeps or changes it, and leaves every other line as it is. It looks for the line in the file it was added to: when a symlink on the path was moved to another file since, the line that file has stays.",
 	false, fileLineImpl{})
 
 func (fileLineImpl) ID(s *FileLineSpec) string {
@@ -152,6 +150,8 @@ func (i fileLineImpl) ConcealID(c *resource.Ctx, s *FileLineSpec) string {
 	}
 	return i.ID(s)
 }
+
+func (fileLineImpl) EditedFile(s *FileLineSpec) string { return s.Path }
 
 func (fileLineImpl) Read(c *resource.Ctx, s *FileLineSpec) (fileLineObserved, bool, error) {
 	content, _, err := readText(s.Path)
@@ -239,14 +239,12 @@ func (fileLineImpl) Create(c *resource.Ctx, s *FileLineSpec, existing *fileLineO
 		}
 		newMeta = &m
 	}
-	if _, err := editFile(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) {
+	d.placed, _, err = editFileAt(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) {
 		out, matched := convergeLines(old, s.rule())
 		d.Added = !s.Absent && (!matched || slices.Contains(*keptLines(c), s.place()))
 		return out, nil
-	}); err != nil {
-		return fileLineData{}, concealOutput(c, s.Path, err)
-	}
-	return d, nil
+	})
+	return d, concealOutput(c, s.Path, err)
 }
 
 // Setting: a regexp finds lines by a pattern, so a line that matches is not
@@ -261,22 +259,13 @@ func (fileLineImpl) Update(c *resource.Ctx, s *FileLineSpec, _ fileLineObserved,
 	return concealOutput(c, s.Path, err)
 }
 
-// leadsToFile is false when there is no file at path, or at the end of the
-// links there: a removal has nothing to do.
-func leadsToFile(path string) bool {
-	_, err := os.Stat(path)
-	return !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)
-}
-
 // filePlace is a line in a file, whichever name of the file led there.
 type filePlace struct{ file, line string }
 
 func (s *FileLineSpec) place() filePlace {
-	file, err := filepath.EvalSymlinks(s.Path)
-	if err != nil {
-		file = s.Path // no file there yet
-	}
-	return filePlace{file, s.Line}
+	// Where the path leads nowhere, it stands for itself.
+	at, _ := placeOfFile(s.Path)
+	return filePlace{at.path(s.Path), s.Line}
 }
 
 // keptLines holds the lines of the file_lines for which Delete left, in this
@@ -287,12 +276,12 @@ func keptLines(c *resource.Ctx) *[]filePlace {
 }
 
 // successors are the lines of the file_lines in the config, the replacement
-// included, that make s's line in content their own: it is the first line
-// they match, which they change where it is, as the plan's diff shows. Once
-// changed by hand, s's line is the first that s itself matches, as for Update.
-func (s *FileLineSpec) successors(c *resource.Ctx, content []byte) []filePlace {
+// included, that make s's line in file their own: it is the first line in the
+// file's content they match, which they change where it is, as the plan's diff
+// shows. Once changed by hand, s's line is the first that s itself matches, as
+// for Update.
+func (s *FileLineSpec) successors(c *resource.Ctx, file string, content []byte) []filePlace {
 	var out []filePlace
-	at := s.place()
 	lines := splitLines(content)
 	first := func(match func(text string) bool) int {
 		return slices.IndexFunc(lines, func(l string) bool { return match(lineText(l)) })
@@ -306,7 +295,7 @@ func (s *FileLineSpec) successors(c *resource.Ctx, content []byte) []filePlace {
 	}
 	add := func(spec any) {
 		o, ok := spec.(*FileLineSpec)
-		if !ok || o.Absent || o.place().file != at.file {
+		if !ok || o.Absent || o.place().file != file {
 			return
 		}
 		if first(o.rule().Match) == own {
@@ -322,47 +311,25 @@ func (s *FileLineSpec) successors(c *resource.Ctx, content []byte) []filePlace {
 
 // Delete deletes the line if Create added it, and the file if tend created
 // it and nothing is left in it. It looks for the line as tend wrote it, not
-// for regexp: another line that matches by now is someone else's. A line that
+// for regexp: another line that matches by now is someone else's. So is one
+// in a file that a link on the way to path leads to since. A line that
 // another file_line goes on with (successors) stays where it is: added again,
 // it could land where it means something else, such as in a section below.
 func (fileLineImpl) Delete(c *resource.Ctx, s *FileLineSpec, d fileLineData) error {
-	if !leadsToFile(s.Path) {
-		return nil
-	}
 	added := d.Added && !s.Absent
-	if added {
-		content, _, err := readText(s.Path)
-		if err != nil {
-			return err
+	return removeText(c, s.Path, d.placed, s.Validate, func(old []byte) ([]byte, error) {
+		if !added {
+			return old, nil
 		}
-		if next := s.successors(c, content); len(next) > 0 {
+		if next := s.successors(c, d.path(s.Path), old); len(next) > 0 {
 			kept := keptLines(c)
 			*kept = append(*kept, next...)
 			c.Left = true
-			return nil
-		}
-	}
-	drop, err := dropEmptied(c, s.Path)
-	if err != nil {
-		return err
-	}
-	if !added && !drop {
-		return nil
-	}
-	emptied := false
-	_, err = editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) {
-		out, _ := convergeLines(old, lineRule{Match: func(text string) bool { return added && text == s.Line }})
-		// Deleted rather than written: no content is left to validate.
-		if drop && len(out) == 0 {
-			emptied = true
 			return old, nil
 		}
+		out, _ := convergeLines(old, lineRule{Match: func(text string) bool { return text == s.Line }})
 		return out, nil
 	})
-	if err != nil || !emptied {
-		return removalRejected(s.Path, concealOutput(c, s.Path, err))
-	}
-	return removeFile(s.Path)
 }
 
 // ManagedPaths keeps the file from a directory that purges, under every

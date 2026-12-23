@@ -10,11 +10,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -54,32 +51,17 @@ func passwdAccount(f []string) (account, error) {
 // openHome opens a's home directory as an os.Root, through which every
 // path in it is resolved without leaving it; the caller closes it. A home
 // that is not an absolute path, is missing or is not a directory gives
-// exists false and no error.
+// exists false and no error. A link on the way to it is followed as walk
+// follows it.
 func openHome(a account) (r *os.Root, exists bool, err error) {
 	if !filepath.IsAbs(a.Home) {
 		return nil, false, nil
 	}
-	home := filepath.Clean(a.Home)
-	// Stat first: opening a FIFO would block, and OpenRoot's error for a
-	// file is no ENOTDIR.
-	fi, err := os.Stat(home)
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+	r, err = openRoot(filepath.Clean(a.Home))
+	if isGone(err) {
 		return nil, false, nil
 	}
-	if err != nil {
-		return nil, false, err
-	}
-	if !fi.IsDir() {
-		return nil, false, nil
-	}
-	r, err = os.OpenRoot(home)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, false, nil // removed meanwhile
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	return r, true, nil
+	return r, err == nil, err
 }
 
 // maxHomeFile is the largest file readFileIn and editFileIn take: a file
@@ -125,11 +107,28 @@ func openFileIn(r *os.Root, name, path string) (*os.File, error) {
 		f.Close()
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
+	if err := refuseHardLinksIn(r, fi, path); err != nil {
+		f.Close()
+		return nil, err
+	}
 	if fi.Size() > maxHomeFile {
 		f.Close()
 		return nil, fmt.Errorf("%s is larger than 16 MiB", path)
 	}
 	return f, nil
+}
+
+// refuseHardLinksIn is refuseHardLinks for the file fi at path in r, unless
+// r is root's own, such as /root.
+func refuseHardLinksIn(r *os.Root, fi fs.FileInfo, path string) error {
+	d, err := r.Stat(".")
+	if err != nil {
+		return err
+	}
+	if st := statOf(d); st.Uid != 0 {
+		return refuseHardLinks(fi, path, userName(st.Uid)+" owns "+r.Name())
+	}
+	return nil
 }
 
 // readAllIn reads f, opened by openFileIn, refusing it if it grew past
@@ -184,15 +183,7 @@ func openNoFollowIn(r *os.Root, name string) (*os.File, error) {
 		return nil, err
 	}
 	defer d.Close()
-	flag := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
-	fd, err := unix.Openat(int(d.Fd()), baseIn(name), flag, 0)
-	for err == unix.EINTR {
-		fd, err = unix.Openat(int(d.Fd()), baseIn(name), flag, 0)
-	}
-	if err != nil {
-		return nil, &fs.PathError{Op: "openat", Path: path, Err: err}
-	}
-	return os.NewFile(uintptr(fd), path), nil
+	return openAt(int(d.Fd()), baseIn(name), 0, path)
 }
 
 // maxLinks is how many links resolveIn follows, as os.Root and POSIX's
@@ -283,6 +274,9 @@ func replaceFileIn(r *os.Root, target, path string, f *os.File, create *idMeta, 
 		if fi, err = f.Stat(); err != nil {
 			return false, err
 		}
+		if err := refuseHardLinksIn(r, fi, path); err != nil {
+			return false, err
+		}
 		if old, err = readAllIn(f, path); err != nil {
 			return false, err
 		}
@@ -296,14 +290,8 @@ func replaceFileIn(r *os.Root, target, path string, f *os.File, create *idMeta, 
 	}
 	// As editFile: a lock refuses writes, not edits that change nothing.
 	if f != nil {
-		flags, ok, err := fdFlags(f)
-		if err != nil {
+		if err := refuseLockedFile(f); err != nil {
 			return false, err
-		}
-		if ok {
-			if err := lockedError(f.Name(), flags); err != nil {
-				return false, err
-			}
 		}
 	}
 	dir := dirIn(target)
@@ -333,7 +321,7 @@ func replaceFileIn(r *os.Root, target, path string, f *os.File, create *idMeta, 
 			return false, err
 		}
 		// The very file r opened, never a path the user could swap.
-		if err := keepInode(tmp, "/proc/self/fd/"+strconv.Itoa(int(f.Fd())), 0); err != nil {
+		if err := keepInode(tmp, f, 0, true); err != nil {
 			return false, err
 		}
 	} else {
@@ -379,11 +367,7 @@ func refuseLockedIn(r *os.Root, dir string) error {
 		return err
 	}
 	defer d.Close()
-	flags, ok, err := fdFlags(d)
-	if err != nil || !ok {
-		return err
-	}
-	return lockedError(d.Name(), flags)
+	return refuseLockedFile(d)
 }
 
 // writeInPlaceIn is writeInPlace for name inside r.
@@ -455,6 +439,9 @@ func ownDir(r *os.Root, name string, uid, gid int, mode fs.FileMode) error {
 		return err
 	}
 	defer d.Close()
+	if err := justMade(d, d.Name(), os.Geteuid()); err != nil {
+		return err
+	}
 	if err := d.Chown(uid, gid); err != nil {
 		return err
 	}

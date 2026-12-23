@@ -102,6 +102,8 @@ type Plan struct {
 	// Unrecorded lists the resources that need no change on the host, but
 	// whose record an apply updates, such as with a new on_remove.
 	Unrecorded []string `json:"unrecorded,omitempty"`
+	// names is for the apply that made the plan: links can change during it.
+	names pathNames
 }
 
 // Err returns ErrUndecided with every problem, or nil without any.
@@ -206,9 +208,15 @@ type planned struct {
 	left    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
 }
 
-// holds reports whether a resource in the config has path on the host by now.
+// holds reports whether a resource in the config has path on the host by
+// now, by any path that leads there now.
 func (pl *planned) holds(path string) bool {
-	return slices.ContainsFunc(pl.items, func(it *item) bool { return it.there && slices.Contains(it.paths, path) })
+	real := resource.RealEntry(path)
+	return slices.ContainsFunc(pl.items, func(it *item) bool {
+		return it.there && slices.ContainsFunc(it.paths, func(p string) bool {
+			return filepath.Base(p) == filepath.Base(real) && resource.RealEntry(p) == real
+		})
+	})
 }
 
 func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planned, error) {
@@ -250,15 +258,13 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		if t.ClaimsPath {
 			it.paths = append(it.paths, it.id)
 		}
-		for _, p := range it.paths {
-			c.Managed[p] = true
-		}
 		for _, p := range t.SecretPaths(c, spec) {
 			c.Secret[p] = true
 		}
 		items = append(items, it)
 	}
-	if err := checkFiles(c, items); err != nil {
+	links := &planLinks{c: c, reg: e.Registry, items: items, st: st}
+	if err := checkFiles(c, items, links); err != nil {
 		return nil, err
 	}
 	if err := checkNeeds(items, ids); err != nil {
@@ -272,14 +278,30 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	if err := setImports(g, st, items); err != nil {
 		return nil, err
 	}
+	sameByAnotherPath(e.Registry, items, st, links)
 	taken := takeOver(e.Registry, items, st)
+	// Of two records of one identity, a resource goes on with one: the other
+	// has nothing of its own to delete.
+	double := map[*state.Record]bool{}
+	for _, rec := range allRecords(st) {
+		double[rec] = !taken[rec] && ids[rec.Type+" "+rec.ID] != ""
+	}
+	names := e.pathNames(c, items, st)
 	for _, it := range items {
 		it.there = it.continues()
+		if it.typ.ClaimsPath {
+			for _, p := range names.of(it.id) {
+				c.Declared[it.res.Type+" "+p] = it.spec
+			}
+		}
 	}
 	// onRemove is the on_remove that decides about a record whose resource
 	// is removed or replaced: the config's, in the resource itself or a
 	// removed block, before the one it had at the last apply.
 	onRemove := func(rec *state.Record) string {
+		if double[rec] {
+			return graph.OnRemoveForget
+		}
 		if it := byAddr[rec.Address]; it != nil {
 			return it.res.Lifecycle.OnRemove
 		}
@@ -297,12 +319,17 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// it, so it keeps no directory above it in place. Records an item goes on
 	// with have its path, so they add nothing.
 	c.Leaving = map[string]bool{}
+	for _, it := range items {
+		for _, p := range it.paths {
+			names.mark(c.Managed, p)
+		}
+	}
 	for _, rec := range allRecords(st) {
 		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath && !forgets(rec) {
 			if !c.Managed[rec.ID] {
-				c.Leaving[rec.ID] = true
+				names.mark(c.Leaving, rec.ID)
 			}
-			c.Managed[rec.ID] = true
+			names.mark(c.Managed, rec.ID)
 		}
 	}
 	// What is forgotten stays on the host as well: no removal takes
@@ -348,7 +375,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 		for _, p := range paths {
 			if left || !c.Managed[p] {
-				kept[p] = true
+				names.mark(kept, p)
 			}
 		}
 	}
@@ -357,11 +384,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// path once that is clear.
 	refilled := func(path string) bool {
 		return slices.ContainsFunc(items, func(it *item) bool {
-			return it.typ.Refills() && strings.HasPrefix(path, it.id+"/")
+			return it.typ.Refills() && slices.ContainsFunc(names.of(path), func(p string) bool { return strings.HasPrefix(p, it.id+"/") })
 		})
 	}
 
-	p := &Plan{Drift: []Drift{}, Changes: []Change{}}
+	p := &Plan{Drift: []Drift{}, Changes: []Change{}, names: names}
 	for _, it := range items {
 		addr := it.res.Address()
 		// A path held until now by a record of another type, which leaves
@@ -859,7 +886,7 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 		}
 	}
 	// Records whose identity leaves its address, by type and ID and, for
-	// path types, by path.
+	// path types, by path, as resolved.
 	leaving := map[string]*state.Record{}
 	paths := map[string]*state.Record{}
 	for _, rec := range allRecords(st) {
@@ -869,8 +896,10 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 		if key := rec.Type + " " + rec.ID; leaving[key] == nil {
 			leaving[key] = rec
 		}
-		if t, ok := reg[rec.Type]; ok && t.ClaimsPath && paths[rec.ID] == nil {
-			paths[rec.ID] = rec
+		if t, ok := reg[rec.Type]; ok && t.ClaimsPath {
+			if real := recordRealID(t, rec); paths[real] == nil {
+				paths[real] = rec
+			}
 		}
 	}
 	release := func() {
@@ -897,7 +926,9 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 		if !it.typ.ClaimsPath || it.continues() || (it.rec != nil && it.typ.DeletesBeforeReplace()) {
 			continue
 		}
-		if rec := paths[it.id]; rec != nil && !taken[rec] {
+		// One of the item's own type is there only by a link the apply
+		// changes (sameByAnotherPath): it is no prior of what will be there.
+		if rec := paths[resource.RealEntry(it.id)]; rec != nil && !taken[rec] && rec.Type != it.res.Type {
 			taken[rec] = true
 			it.prior = rec
 		}

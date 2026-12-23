@@ -2,6 +2,7 @@ package resources
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -604,6 +605,49 @@ func TestFileLineHiddenFileShowsNoDiff(t *testing.T) {
 	}
 }
 
+// What validate prints when it rejects a removal is not in the error while a
+// resource hides the file, also once its path leads to another file.
+func TestFileEditsRemovalHidesTheFile(t *testing.T) {
+	for typ, text := range map[*resource.Type]string{
+		FileLine:  `"line":"pass=s3cret","regexp":"^pass="`,
+		FileBlock: `"content":"pass=s3cret"`,
+	} {
+		for _, moved := range []bool{false, true} {
+			dir := t.TempDir()
+			mkTree(t, dir, "a/conf", "b/conf", "current>a")
+			current := filepath.Join(dir, "current")
+			// validate rejects the file without what is removed.
+			raw := json.RawMessage(`{"path":"` + current + `/conf",` + text + `,"sensitive":true,"validate":"cat %s; grep -q s3cret %s"}`)
+			spec, err := typ.Decode(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, _, err := typ.Create(&resource.Ctx{}, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if moved {
+				os.Remove(current)
+				mkTree(t, dir, "current>b")
+			}
+			for by, paths := range map[string][]string{
+				"itself":               typ.SecretPaths(&resource.Ctx{}, spec),
+				"another, by its name": {filepath.Join(dir, "a/conf")},
+			} {
+				c := &resource.Ctx{Secret: map[string]bool{}}
+				for _, p := range paths {
+					c.Secret[p] = true
+				}
+				// a/conf holds its own name.
+				err = typ.Delete(c, &state.Record{Spec: raw, Data: data})
+				if err == nil || strings.Contains(err.Error(), "\na/conf") || !strings.Contains(err.Error(), "not shown") || !strings.Contains(err.Error(), "nothing was written") {
+					t.Errorf("%s hidden by %s, link moved %v: %v", typ.Name, by, moved, err)
+				}
+			}
+		}
+	}
+}
+
 // A line is in the file a link leads to: the link, and that file under its
 // own name, are kept from a purging directory.
 func TestFileLineManagedPathsFollowLinks(t *testing.T) {
@@ -661,8 +705,129 @@ func TestFileLineAndBlockDeleteWithoutTheirDirectory(t *testing.T) {
 		if err := (fileLineImpl{}).Delete(c, s, fileLineData{Added: true}); err != nil {
 			t.Errorf("file_line %s: %v", path, err)
 		}
-		if err := (fileBlockImpl{}).Delete(c, blockOf(t, path, "x", "", ""), struct{}{}); err != nil {
+		if err := (fileBlockImpl{}).Delete(c, blockOf(t, path, "x", "", ""), placed{}); err != nil {
 			t.Errorf("file_block %s: %v", path, err)
+		}
+	}
+}
+
+// retarget makes a resource in a file reached through a link, in release a,
+// moves the link to release b, whose file holds inB, and removes the
+// resource: a's file is then as it was, inA, and b's holds wantB. With inA
+// "", a has no file at first where only a directory on the way is a link, and
+// none in the end.
+func retarget(t *testing.T, inA string, create func(path string) (remove func()), inB, wantB string) {
+	t.Helper()
+	for name, link := range map[string]struct{ at, a, b, path string }{
+		"a directory on the way": {"current", "a", "b", "current/app.ini"},
+		"the file itself":        {"app.ini", "a/app.ini", "b/app.ini", "app.ini"},
+	} {
+		dir := t.TempDir()
+		for _, r := range []string{"a", "b"} {
+			if err := os.Mkdir(filepath.Join(dir, r), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a, b := filepath.Join(dir, "a/app.ini"), filepath.Join(dir, "b/app.ini")
+		write(t, b, inB, 0o644)
+		// A missing file is made only where no link leads to it.
+		made := inA == "" && name == "a directory on the way"
+		if !made {
+			write(t, a, inA, 0o644)
+		}
+		at := filepath.Join(dir, link.at)
+		if err := os.Symlink(link.a, at); err != nil {
+			t.Fatal(err)
+		}
+		remove := create(filepath.Join(dir, link.path))
+		if read(t, a) == inA {
+			t.Fatalf("%s: a unchanged", name)
+		}
+		if err := os.Remove(at); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(link.b, at); err != nil {
+			t.Fatal(err)
+		}
+		remove()
+		if made {
+			if _, err := os.Lstat(a); err == nil {
+				t.Errorf("%s: left the file it made in a: %q", name, read(t, a))
+			}
+		} else if got := read(t, a); got != inA {
+			t.Errorf("%s: a holds %q, want %q", name, got, inA)
+		}
+		if got := read(t, b); got != wantB {
+			t.Errorf("%s: b holds %q, want %q", name, got, wantB)
+		}
+	}
+}
+
+// A line is deleted from the file it was added to, not from the one the path
+// leads to since, whose own line it can be.
+func TestFileLineDeleteAfterRetarget(t *testing.T) {
+	impl := fileLineImpl{}
+	c := &resource.Ctx{Log: func(string) {}}
+	for _, inA := range []string{"other=1\n", ""} {
+		retarget(t, inA, func(path string) func() {
+			s := &FileLineSpec{Path: path, Line: "log=warn", Regexp: "^log=", Create: true}
+			if err := s.Normalize(); err != nil {
+				t.Fatal(err)
+			}
+			d, err := impl.Create(c, s, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return func() {
+				if err := impl.Update(c, s, fileLineObserved{}, d); err != nil {
+					t.Fatal(err)
+				}
+				if err := impl.Delete(c, s, d); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}, "log=info\n", "log=warn\n")
+	}
+}
+
+// The file that Create edited is recorded, also when the link that led there
+// is moved while validate runs.
+func TestFileEditsRecordTheFileTheyEdited(t *testing.T) {
+	dir := t.TempDir()
+	c := &resource.Ctx{Log: func(string) {}}
+	path, current := filepath.Join(dir, "current", "f"), filepath.Join(dir, "current")
+	validate := "test -e %s && ln -sfn b " + current
+	line := &FileLineSpec{Path: path, Line: "x=1", Validate: validate}
+	block := &FileBlockSpec{Path: path, Content: "x=1", Validate: validate}
+	for name, k := range map[string]struct {
+		create func() (placed, error)
+		remove func(placed) error
+	}{
+		"file_line": {
+			func() (placed, error) { d, err := fileLineImpl{}.Create(c, line, nil); return d.placed, err },
+			func(d placed) error { return fileLineImpl{}.Delete(c, line, fileLineData{placed: d, Added: true}) },
+		},
+		"file_block": {
+			func() (placed, error) { return fileBlockImpl{}.Create(c, block, nil) },
+			func(d placed) error { return fileBlockImpl{}.Delete(c, block, d) },
+		},
+	} {
+		if err := errors.Join(line.Normalize(), block.Normalize()); err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(current)
+		mkTree(t, dir, "a/", "b/", "current>a")
+		write(t, filepath.Join(dir, "a", "f"), "a=1\n", 0o644)
+		write(t, filepath.Join(dir, "b", "f"), "x=1\n", 0o644)
+		d, err := k.create()
+		if err != nil || d.At != filepath.Join(dir, "a", "f") {
+			t.Errorf("%s: recorded %+v, %v", name, d, err)
+		}
+		if err := k.remove(d); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if a, b := read(t, filepath.Join(dir, "a", "f")), read(t, filepath.Join(dir, "b", "f")); a != "a=1\n" || b != "x=1\n" {
+			t.Errorf("%s: a holds %q, b %q", name, a, b)
 		}
 	}
 }

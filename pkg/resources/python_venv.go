@@ -20,7 +20,7 @@ import (
 
 // PythonVenvSpec is a Python virtual environment.
 type PythonVenvSpec struct {
-	Path               string `hcl:"path" json:"path" doc:"Absolute path of the environment, such as \"/opt/app/venv\". Its parent directory must exist."`
+	Path               string `hcl:"path" json:"path" doc:"Absolute path of the environment, such as \"/opt/app/venv\". Its parent directory must exist, and with user \"root\" be one that no other user can change."`
 	Python             string `hcl:"python,optional" json:"python" doc:"Interpreter to build it with, run as user: a command in PATH, such as \"python3.12\", or an absolute path, such as \"/usr/local/bin/python3.12\" from a uv_python. On the Debian family its venv module is the python3-venv package (python3.X-venv for another version). Default \"python3\"."`
 	SystemSitePackages bool   `hcl:"system_site_packages,optional" json:"system_site_packages,omitempty" doc:"Let the environment import the packages installed for the interpreter itself, such as the distribution's python3-* packages, besides its own (include-system-site-packages in pyvenv.cfg)."`
 	User               string `hcl:"user,optional" json:"user" doc:"Owns the environment and everything in it: venv builds it, and pip_package runs pip in it, as this user. For root, its parent directory must be one that no other user can change, and tend leaves only root able to write in the environment's directory before building it. Default \"root\"."`
@@ -70,7 +70,7 @@ type venvObserved struct {
 type venvImpl struct{}
 
 // PythonVenv manages a Python virtual environment.
-var PythonVenv = resource.Define[PythonVenvSpec, venvObserved, struct{}]("python_venv",
+var PythonVenv = resource.Define[PythonVenvSpec, venvObserved, placed]("python_venv",
 	"A Python virtual environment, built by the venv module of an interpreter as the one user who owns it. tend manages the Python it is built on, whether it sees the interpreter's own packages, and that the user owns everything in it; its packages are pip_package resources. When that Python changes version, place or build (such as free-threaded or PyPy), by a change of python or an upgrade of the host's Python, tend rebuilds it empty, keeping files other resources manage in it: list it in the triggers of its pip_package resources so they install again. Removing it deletes the environment with everything in it, but what other resources manage; anything else that has taken its place since, such as a directory without a pyvenv.cfg, stays.",
 	true, venvImpl{})
 
@@ -113,37 +113,22 @@ func (venvImpl) Read(c *resource.Ctx, s *PythonVenvSpec) (venvObserved, bool, er
 // since the user may own the parent directory too: r is the directory
 // that was at path when it was opened. r is nil when nothing is at path.
 func openVenv(path string) (*os.Root, error) {
-	fi, err := lstat(path)
+	e, err := walkTo(path)
+	if isGone(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer e.Close()
+	fi, err := e.lstat()
 	if err != nil || fi == nil {
 		return nil, err
 	}
 	if !fi.IsDir() {
 		return nil, fmt.Errorf("%s exists but is not a directory", path)
 	}
-	parent, err := os.OpenRoot(filepath.Dir(path))
-	if err != nil {
-		return nil, err
-	}
-	defer parent.Close()
-	// OpenRoot follows a link inside parent: what it opened must be what
-	// is at path now.
-	base := filepath.Base(path)
-	r, err := parent.OpenRoot(base)
-	if err != nil {
-		return nil, err
-	}
-	now, err := parent.Lstat(base)
-	if err == nil {
-		var opened os.FileInfo
-		if opened, err = r.Stat("."); err == nil && !os.SameFile(now, opened) {
-			err = fmt.Errorf("%s was replaced while tend opened it", path)
-		}
-	}
-	if err != nil {
-		r.Close()
-		return nil, err
-	}
-	return r, nil
+	return e.openRoot(path)
 }
 
 // openVenvCfg opens the pyvenv.cfg of the environment r, not following a
@@ -291,15 +276,17 @@ func venvOwner(c *resource.Ctx, user string) (account, error) {
 	return a, err
 }
 
-func (venvImpl) Create(c *resource.Ctx, s *PythonVenvSpec, existing *venvObserved) (struct{}, error) {
+func (venvImpl) Create(c *resource.Ctx, s *PythonVenvSpec, existing *venvObserved) (placed, error) {
 	a, err := venvOwner(c, s.User)
 	if err != nil {
-		return struct{}{}, err
+		return placed{}, err
 	}
-	if existing != nil {
-		return struct{}{}, convergeVenv(c, s, a, *existing)
-	}
-	return struct{}{}, buildVenv(c, s, a)
+	return madeAt(s.Path, func() error {
+		if existing != nil {
+			return convergeVenv(c, s, a, *existing)
+		}
+		return buildVenv(c, s, a)
+	})
 }
 
 // buildVenv builds the environment where Read found nothing, or an empty
@@ -311,7 +298,7 @@ func buildVenv(c *resource.Ctx, s *PythonVenvSpec, a account) error {
 	if err := checkParent(s.Path); err != nil {
 		return err
 	}
-	if err := mayBuild(s.Path, a); err != nil {
+	if err := refuseRootBuild(s.Path, a.UID); err != nil {
 		return err
 	}
 	fi, err := lstat(s.Path)
@@ -321,9 +308,16 @@ func buildVenv(c *resource.Ctx, s *PythonVenvSpec, a account) error {
 	made := fi == nil
 	if made {
 		// venv's own mode: 0777, less the umask.
-		if err := os.Mkdir(s.Path, 0o777); err != nil {
+		e, err := walkTo(s.Path)
+		if err != nil {
 			return err
 		}
+		defer e.Close()
+		d, err := e.mkdir(0o777)
+		if err != nil {
+			return err
+		}
+		d.Close()
 	}
 	r, err := openVenv(s.Path)
 	if err == nil && r == nil {
@@ -344,15 +338,26 @@ func buildVenv(c *resource.Ctx, s *PythonVenvSpec, a account) error {
 }
 
 // handOver gives the directory r, where the environment is to be built, to
-// a, who builds it. For root it is sealed (sealDir). Once it is a's, it
-// must still be empty: whatever anyone who could write in it put there
-// since Read, such as a link, would lead the build.
+// a, who builds it. For root it is sealed (sealDir). It must be empty, or
+// what it holds, put there since Read, would be a's; and still once it is
+// a's: whatever anyone who could write in it put there, such as a link,
+// would lead the build.
 func handOver(r *os.Root, a account) error {
 	d, err := r.Open(".")
 	if err != nil {
 		return err
 	}
 	defer d.Close()
+	needEmpty := func() error {
+		empty, err := isEmpty(d)
+		if err == nil && !empty {
+			err = fmt.Errorf("%s is not empty any more: tend builds an environment only in an empty directory", r.Name())
+		}
+		return err
+	}
+	if err := needEmpty(); err != nil {
+		return err
+	}
 	if err := d.Chown(a.UID, a.GID); err != nil {
 		return err
 	}
@@ -361,13 +366,7 @@ func handOver(r *os.Root, a account) error {
 			return err
 		}
 	}
-	if _, err = d.Readdirnames(1); err == io.EOF {
-		return nil
-	}
-	if err == nil {
-		err = fmt.Errorf("%s is not empty any more: tend builds an environment only in an empty directory", r.Name())
-	}
-	return err
+	return needEmpty()
 }
 
 // sealDir leaves only root able to write in the directory d, at path, which
@@ -429,38 +428,7 @@ func sealIn(c *resource.Ctx, r *os.Root, dir string) error {
 	return nil
 }
 
-// mayBuild refuses a build as root where another user could rename what is
-// at path: venv works on the path, so they could swap the environment for
-// a link to a directory of theirs, holding links to any file, while root
-// writes into it. The user an environment is for builds it themselves,
-// with only their own rights, wherever it is.
-func mayBuild(path string, a account) error {
-	if a.UID != 0 {
-		return nil
-	}
-	dir := filepath.Dir(path)
-	fi, err := os.Stat(dir)
-	if err != nil {
-		return err
-	}
-	switch st := fi.Sys().(*syscall.Stat_t); {
-	case st.Uid != 0:
-		owner := userName(st.Uid)
-		return fmt.Errorf("parent directory %s is %s's, who could swap %s for a link while root builds it: set user = %q, or choose a directory only root can change", dir, owner, path, owner)
-	case othersRename(fi.Mode()):
-		return fmt.Errorf("parent directory %s is writable by other users, who could swap %s for a link while root builds it: choose a directory only root can change, or set user to the user it is for", dir, path)
-	}
-	return nil
-}
-
-// othersRename reports whether users besides its owner can rename the
-// entries of a directory with mode m: its group or every user can write
-// it, and no sticky bit leaves each entry to its own owner.
-func othersRename(m fs.FileMode) bool {
-	return m&0o022 != 0 && m&fs.ModeSticky == 0
-}
-
-func (venvImpl) Update(c *resource.Ctx, s *PythonVenvSpec, current venvObserved, _ struct{}) error {
+func (venvImpl) Update(c *resource.Ctx, s *PythonVenvSpec, current venvObserved, _ placed) error {
 	a, err := venvOwner(c, s.User)
 	if err != nil {
 		return err
@@ -481,8 +449,9 @@ func convergeVenv(c *resource.Ctx, s *PythonVenvSpec, a account, current venvObs
 		return err
 	}
 	rebuild := current.Python != want
-	if rebuild {
-		if err := mayBuild(s.Path, a); err != nil {
+	give := !slices.Equal(current.Owners, []string{userName(uint32(a.UID))})
+	if rebuild || give {
+		if err := refuseRootBuild(s.Path, a.UID); err != nil {
 			return err
 		}
 	}
@@ -495,7 +464,7 @@ func convergeVenv(c *resource.Ctx, s *PythonVenvSpec, a account, current venvObs
 	}
 	defer r.Close()
 	// First: a rebuilds it in a tree that is theirs alone.
-	if !slices.Equal(current.Owners, []string{userName(uint32(a.UID))}) {
+	if give {
 		if err := ownTree(c, s.Path, a.UID, a.GID); err != nil {
 			return err
 		}
@@ -519,8 +488,8 @@ func convergeVenv(c *resource.Ctx, s *PythonVenvSpec, a account, current venvObs
 // makeVenv builds the environment at s.Path with the venv module of
 // s.Python, as s.User, the directory being theirs: what they or anyone
 // they let write in it put there, a link included, leads the build only
-// where s.User can write anyway. As root, mayBuild has checked that nobody
-// else can lead it. ensurepip installs pip offline, from wheels the
+// where s.User can write anyway. As root, refuseRootBuild has checked that
+// nobody else can lead it. ensurepip installs pip offline, from wheels the
 // interpreter carries. It starts in /: before 3.11, -m puts the working
 // directory first in sys.path, and a venv.py in the home would be run.
 func makeVenv(c *resource.Ctx, s *PythonVenvSpec) error {
@@ -583,27 +552,25 @@ func withSystemSite(cfg []byte, v bool) []byte {
 // Delete deletes the environment, and nothing else that took its place: Read
 // refuses that, and asks for another path in the config, which removes the
 // record of this one.
-func (venvImpl) Delete(c *resource.Ctx, s *PythonVenvSpec, _ struct{}) error {
-	fi, err := lstat(s.Path)
-	if err != nil || fi == nil {
+func (venvImpl) Delete(c *resource.Ctx, s *PythonVenvSpec, d placed) error {
+	e, err := d.reach(c, s.Path, "directory", fs.FileMode.IsDir)
+	if err != nil || e == nil {
 		return err
 	}
-	if !fi.IsDir() {
-		c.Logf("keeping %s: it is no longer a directory", s.Path)
-		return nil
-	}
-	r, err := openVenv(s.Path)
-	if err != nil || r == nil {
+	defer e.Close()
+	name := d.name(s.Path)
+	r, err := e.openRoot(name)
+	if err != nil {
 		return err
 	}
 	defer r.Close()
 	if _, err := r.Lstat("pyvenv.cfg"); errors.Is(err, fs.ErrNotExist) {
-		c.Logf("keeping %s: it is no longer a Python virtual environment (no pyvenv.cfg)", s.Path)
+		c.Logf("keeping %s: it is no longer a Python virtual environment (no pyvenv.cfg)", name)
 		return nil
 	} else if err != nil {
 		return err
 	}
-	if err := removeOwnDir(c, s.Path); err != nil {
+	if err := removeOwnDir(c, e, name); err != nil {
 		// What is left, such as a locked file, is still the environment's
 		// for the next removal.
 		if _, cerr := r.Lstat("pyvenv.cfg"); errors.Is(cerr, fs.ErrNotExist) {
@@ -614,18 +581,17 @@ func (venvImpl) Delete(c *resource.Ctx, s *PythonVenvSpec, _ struct{}) error {
 	return nil
 }
 
-// removeOwnDir removes the directory at path with everything in it, except
-// what resources staying in the config manage and the directories that hold
-// it. When one of them, such as a directory, has path too, only what is in
-// it goes.
-func removeOwnDir(c *resource.Ctx, path string) error {
+// removeOwnDir removes the directory e, which the config names path, with
+// everything in it, except what resources staying in the config manage and
+// the directories that hold it. When one of them, such as a directory, has
+// path too, only what is in it goes.
+func removeOwnDir(c *resource.Ctx, e *entry, path string) error {
 	if !staying(c, path) && !stayingUnder(c, path) {
-		// os.RemoveAll follows no link, at path or under it.
-		return removeTree(path)
+		return e.removeAll()
 	}
 	// Its user may put links in it meanwhile: every step goes through r.
-	r, err := openVenv(path)
-	if err != nil || r == nil {
+	r, err := e.openRoot(path)
+	if err != nil {
 		return err
 	}
 	defer r.Close()

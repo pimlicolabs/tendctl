@@ -60,12 +60,55 @@ the two undo each other at every apply unless the content already has the edit.
 The same goes for a `file` at `/etc/timezone`, which `timezone` writes only where
 it is already there: both must name the same zone.
 
-:::caution[Files in users' homes]
-tend runs as root, and the types in the first table follow symbolic links. A user
-could point a path in their home at a system file, and tend would change that
-file. Don't use these types inside the home of a user you wouldn't trust with
-root.
-:::
+Write a file's path the same way in every resource. When `/bin` is a link to
+`/usr/bin`, a resource for `/bin/deploy` and one for `/usr/bin/deploy` manage one
+file, and the plan fails until both use one path. tend reads the links as they
+are before the apply. Changing a resource from one such path to the other
+changes nothing on the host, unless the same apply changes a link on the way: the
+new path is then another file, and the old one is deleted.
+
+## Files in users' homes
+
+tend runs as root, and a user can put a symbolic link in their home that leads
+to a system file. So tend follows a link only if root alone can change it: root
+owns the link and every directory above it, and no one else can write them.
+`/etc/resolv.conf` and `/var/run` are such links. Any other link in a path is an
+error, even one to the user's own file:
+
+```
+/home/alice/.config is a symbolic link that not only root can change (alice owns /home/alice), so tend, which runs as root, does not follow it: if the link is meant to be there, manage its target, "/home/alice/dotfiles/config", by its own path; otherwise remove the link
+```
+
+Where the user keeps their files behind links, such as with a dotfiles
+repository, give tend the path the link leads to.
+
+Other rules for a place where someone besides root can write:
+
+- A file with more than one hard link is an error, as it could be a system file
+  under another name.
+- [`git_repo`](/docs/reference/resources/git_repo/),
+  [`git_bare_repo`](/docs/reference/resources/git_bare_repo/) and
+  [`python_venv`](/docs/reference/resources/python_venv/) need `user` set to the
+  user they are for. A
+  [`pip_package`](/docs/reference/resources/pip_package/) runs as the owner of its
+  environment, so give an environment that root made to its user, with the `user`
+  of a `python_venv` or with `chown -R`.
+- [`swap_file`](/docs/reference/resources/swap_file/) and
+  [`mount`](/docs/reference/resources/mount/) refuse to work there. Mount at a
+  path only root can change, such as `/srv/share`, and put a
+  [`symlink`](/docs/reference/resources/symlink/) to it in the home.
+- In `validate`, `%s` is a copy of the new content, `/proc/self/fd/3`, that has
+  the file's owner and mode. No other file is beside it, so a command that needs
+  one must name it by its full path. To run the check as another user, use `su`
+  or `runuser`: `sudo` closes the copy.
+- ACLs that a user set do not stay on a file or directory that tend gives to
+  someone else.
+- A directory that its new owner may not read, and that is not empty, is not
+  given to them, as they could have moved it there: remove it, or change its owner
+  yourself.
+
+When a resource leaves the config, tend deletes what it made where it made it.
+If a link now stands in the way, tend leaves everything in place and says so.
 
 ## Mirror a directory
 

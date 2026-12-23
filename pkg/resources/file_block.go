@@ -16,7 +16,7 @@ const fileBlockMarker = "# {mark} TEND MANAGED BLOCK"
 
 // FileBlockSpec is a block of lines between two marker lines in a text file.
 type FileBlockSpec struct {
-	Path         string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed. The file must exist when the block is added, unless create is set."`
+	Path         string `hcl:"path" json:"path" doc:"Absolute path of the file. A symlink is followed if only root can change it, and is an error otherwise. The file must exist when the block is added, unless create is set."`
 	Content      string `hcl:"content" json:"content" doc:"The lines between the markers. A final newline is added when missing; an empty content leaves only the markers."`
 	Marker       string `hcl:"marker,optional" json:"marker,omitempty" doc:"The marker line: {mark} becomes BEGIN on the first and END on the last. Each block in a file needs its own marker. Default \"# {mark} TEND MANAGED BLOCK\"."`
 	InsertAfter  string `hcl:"insert_after,optional" json:"insert_after,omitempty" doc:"Regular expression (Go RE2 syntax), matched against each line without its line break: a block that is not in the file yet goes after the last line that matches, or at the end of the file if none does. A match inside another block, from a line with BEGIN through the next line that reads the same with END in its place, puts it after that block: blocks never nest. A block already in the file stays where it is."`
@@ -24,7 +24,7 @@ type FileBlockSpec struct {
 	// Create, Validate and Sensitive are not observed: they guard writes
 	// and hide plans, and change nothing on the host.
 	Create    bool   `hcl:"create,optional" json:"create,omitempty" doc:"Create the file when it is missing, with mode 0644 and its directory's owner and group; the directory must exist. tend marks a file it creates with the extended attribute user.tend.created, and removing a block deletes such a file when nothing else is left in it and no other resource in the config manages it (a filesystem without user extended attributes keeps it, empty)."`
-	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file, also on removal; %s in it is the path of the new content, as in \"sshd -t -f %s\"."`
+	Validate  string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept the new content before it replaces the file, also on removal; %s in it is the path of the new content, as in \"sshd -t -f %s\". Where not only root can write the directory, %s is a copy that has no files beside it: the guide on files, Files in users' homes, has the rules."`
 	Sensitive bool   `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the file's content in plans: a change to the file, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off; plans show only the block's SHA-256. Set it on blocks that hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
 
 	// after and before are InsertAfter and InsertBefore, compiled.
@@ -85,11 +85,13 @@ type fileBlockObserved struct {
 type fileBlockImpl struct{}
 
 // FileBlock manages a block of lines in a text file.
-var FileBlock = resource.Define[FileBlockSpec, fileBlockObserved, struct{}]("file_block",
-	"A block of lines in a text file, between a begin and an end marker line; the rest of the file is left alone, so packages and people can edit it too. Removing it deletes the block and its markers.",
+var FileBlock = resource.Define[FileBlockSpec, fileBlockObserved, placed]("file_block",
+	"A block of lines in a text file, between a begin and an end marker line; the rest of the file is left alone, so packages and people can edit it too. Removing it deletes the block and its markers from the file they were put in. When a symlink on the path is moved to another file, the next apply puts the block there too, and tend no longer cleans up the file the link led to before.",
 	false, fileBlockImpl{})
 
 func (fileBlockImpl) ID(s *FileBlockSpec) string { return s.Path + ": " + s.Marker }
+
+func (fileBlockImpl) EditedFile(s *FileBlockSpec) string { return s.Path }
 
 // DeleteBeforeReplace: a new path or marker can still name the old block,
 // through a symlink to the same file, or after a failed apply took the
@@ -144,57 +146,38 @@ func (fileBlockImpl) Preview(c *resource.Ctx, s *FileBlockSpec) (resource.Previe
 	return editPreview(s.Path, current, rendered, s.Sensitive || hidden(c, s.Path)), nil
 }
 
-func (fileBlockImpl) Create(c *resource.Ctx, s *FileBlockSpec, _ *fileBlockObserved) (struct{}, error) {
-	var none struct{}
+func (fileBlockImpl) Create(c *resource.Ctx, s *FileBlockSpec, _ *fileBlockObserved) (placed, error) {
 	_, exists, err := readText(s.Path)
 	if err != nil {
-		return none, err
+		return placed{}, err
 	}
 	var newMeta *idMeta
 	if !exists {
 		if !s.Create {
-			return none, fmt.Errorf("%s does not exist: set create = true, or make the resource that provides it run first", s.Path)
+			return placed{}, fmt.Errorf("%s does not exist: set create = true, or make the resource that provides it run first", s.Path)
 		}
 		if err := checkParent(s.Path); err != nil {
-			return none, err
+			return placed{}, err
 		}
 		m, err := dirMeta(s.Path)
 		if err != nil {
-			return none, err
+			return placed{}, err
 		}
 		newMeta = &m
 	}
-	_, err = editFile(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) { return renderBlock(old, s) })
-	return none, concealOutput(c, s.Path, err)
+	at, _, err := editFileAt(s.Path, newMeta, s.Validate, func(old []byte) ([]byte, error) { return renderBlock(old, s) })
+	return at, concealOutput(c, s.Path, err)
 }
 
-func (fileBlockImpl) Update(c *resource.Ctx, s *FileBlockSpec, _ fileBlockObserved, _ struct{}) error {
+func (fileBlockImpl) Update(c *resource.Ctx, s *FileBlockSpec, _ fileBlockObserved, _ placed) error {
 	_, err := editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) { return renderBlock(old, s) })
 	return concealOutput(c, s.Path, err)
 }
 
-func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, _ struct{}) error {
-	if !leadsToFile(s.Path) {
-		return nil
-	}
-	drop, err := dropEmptied(c, s.Path)
-	if err != nil {
-		return err
-	}
-	emptied := false
-	_, err = editFile(s.Path, nil, s.Validate, func(old []byte) ([]byte, error) {
-		out, err := removeBlock(old, s)
-		// Deleted rather than written: no content is left to validate.
-		if err == nil && drop && len(out) == 0 {
-			emptied = true
-			return old, nil
-		}
-		return out, err
-	})
-	if err != nil || !emptied {
-		return removalRejected(s.Path, concealOutput(c, s.Path, err))
-	}
-	return removeFile(s.Path)
+// Delete deletes the block from the file Create put it in, and the file if
+// tend created it and nothing is left in it.
+func (fileBlockImpl) Delete(c *resource.Ctx, s *FileBlockSpec, d placed) error {
+	return removeText(c, s.Path, d, s.Validate, func(old []byte) ([]byte, error) { return removeBlock(old, s) })
 }
 
 // findBlock locates s's block in content: start is the offset of the begin

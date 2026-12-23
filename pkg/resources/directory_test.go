@@ -2,6 +2,8 @@ package resources
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -75,7 +77,7 @@ func TestUnmanaged(t *testing.T) {
 		Managed: paths(dir, "forgotten/created", "holds/kept", "kept", "leaving"),
 		Leaving: paths(dir, "forgotten/created", "leaving"),
 	}
-	got, err := unmanaged(c, dir, nil)
+	got, err := unmanaged(c, opened(t, dir), dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +86,7 @@ func TestUnmanaged(t *testing.T) {
 	}
 	// Names that purge_exclude matches are kept.
 	mkTree(t, dir, "__pycache__/x.pyc", "app.log", ".hidden.log", "log")
-	got, err = unmanaged(c, dir, []string{"__pycache__", "*.log", "stray{,dir}"})
+	got, err = unmanaged(c, opened(t, dir), dir, []string{"__pycache__", "*.log", "stray{,dir}"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +130,7 @@ func TestRemoveTreeKeeping(t *testing.T) {
 		Managed: paths(old, "v2", "v2/a.conf", "v2/sub", "deep/v3/c.conf", "ln/x", "leaving"),
 		Leaving: paths(old, "leaving"),
 	}
-	if err := removeTreeKeeping(c, old); err != nil {
+	if err := removeTreeKeeping(c, entryAt(t, old), old); err != nil {
 		t.Fatal(err)
 	}
 	// What is kept stays as it is, stray included: it is v2's to purge.
@@ -141,7 +143,7 @@ func TestRemoveTreeKeeping(t *testing.T) {
 	}
 	// Nothing kept: all of it goes; again, nothing to do.
 	for range 2 {
-		if err := removeTreeKeeping(&resource.Ctx{}, old); err != nil {
+		if err := removeTreeKeeping(&resource.Ctx{}, entryAt(t, old), old); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Lstat(old); !os.IsNotExist(err) {
@@ -151,7 +153,7 @@ func TestRemoveTreeKeeping(t *testing.T) {
 }
 
 func TestDirectoryNeverDeletesRoot(t *testing.T) {
-	if err := (dirImpl{}).Delete(&resource.Ctx{}, &DirectorySpec{Path: "/"}, struct{}{}); err == nil {
+	if err := (dirImpl{}).Delete(&resource.Ctx{}, &DirectorySpec{Path: "/"}, placed{}); err == nil {
 		t.Fatal("no error")
 	}
 }
@@ -164,10 +166,10 @@ func TestDeleteKeepsWhatTookItsPlace(t *testing.T) {
 	c := archiveCtx(t)
 	p := func(rel string) string { return filepath.Join(dir, rel) }
 	for name, del := range map[string]func(path string) error{
-		"file":      func(path string) error { return fileImpl{}.Delete(c, &FileSpec{Path: path}, struct{}{}) },
-		"download":  func(path string) error { return downloadImpl{}.Delete(c, &DownloadSpec{Path: path}, struct{}{}) },
-		"symlink":   func(path string) error { return linkImpl{}.Delete(c, &SymlinkSpec{Path: path}, struct{}{}) },
-		"directory": func(path string) error { return dirImpl{}.Delete(c, &DirectorySpec{Path: path}, struct{}{}) },
+		"file":      func(path string) error { return fileImpl{}.Delete(c, &FileSpec{Path: path}, placed{}) },
+		"download":  func(path string) error { return downloadImpl{}.Delete(c, &DownloadSpec{Path: path}, placed{}) },
+		"symlink":   func(path string) error { return linkImpl{}.Delete(c, &SymlinkSpec{Path: path}, placed{}) },
+		"directory": func(path string) error { return dirImpl{}.Delete(c, &DirectorySpec{Path: path}, placed{}) },
 		"archive": func(path string) error {
 			return archiveImpl{}.Delete(c, &ArchiveSpec{Path: path}, archiveData{Made: true})
 		},
@@ -199,9 +201,9 @@ func TestDeleteLeavesAnothersFile(t *testing.T) {
 		link  bool
 		del   func(c *resource.Ctx) error
 	}{
-		"file":     {paths: []string{path}, del: func(c *resource.Ctx) error { return fileImpl{}.Delete(c, &FileSpec{Path: path}, struct{}{}) }},
-		"download": {paths: []string{path}, del: func(c *resource.Ctx) error { return downloadImpl{}.Delete(c, &DownloadSpec{Path: path}, struct{}{}) }},
-		"symlink":  {paths: []string{path}, link: true, del: func(c *resource.Ctx) error { return linkImpl{}.Delete(c, &SymlinkSpec{Path: path}, struct{}{}) }},
+		"file":     {paths: []string{path}, del: func(c *resource.Ctx) error { return fileImpl{}.Delete(c, &FileSpec{Path: path}, placed{}) }},
+		"download": {paths: []string{path}, del: func(c *resource.Ctx) error { return downloadImpl{}.Delete(c, &DownloadSpec{Path: path}, placed{}) }},
+		"symlink":  {paths: []string{path}, link: true, del: func(c *resource.Ctx) error { return linkImpl{}.Delete(c, &SymlinkSpec{Path: path}, placed{}) }},
 		"kernel_module": {paths: modulePaths(module.Name), del: func(c *resource.Ctx) error {
 			return kernelModuleImpl{}.Delete(c, module, struct{}{})
 		}},
@@ -255,7 +257,11 @@ func TestDirectoryDeletesNoMount(t *testing.T) {
 	mountinfoAt(t, "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n30 2 0:40 / "+disk+" rw - ext4 /dev/vdb1 rw\n")
 	want := " while /dev/vdb1 is mounted at " + disk + ": unmount it first"
 	for _, path := range []string{"d", "d/disk", "ln/disk"} {
-		err := dirImpl{}.Delete(&resource.Ctx{}, &DirectorySpec{Path: filepath.Join(root, path)}, struct{}{})
+		made, err := placeOf(filepath.Join(root, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = dirImpl{}.Delete(&resource.Ctx{}, &DirectorySpec{Path: filepath.Join(root, path)}, made)
 		if err == nil || !strings.HasSuffix(err.Error(), want) {
 			t.Fatalf("%s: err = %v, want %q", path, err, want)
 		}
@@ -264,7 +270,7 @@ func TestDirectoryDeletesNoMount(t *testing.T) {
 		t.Fatalf("left %s", got)
 	}
 	for path, c := range map[string]*resource.Ctx{"d": {Managed: map[string]bool{disk: true}}, "d2": {}} {
-		if err := (dirImpl{}).Delete(c, &DirectorySpec{Path: filepath.Join(root, path)}, struct{}{}); err != nil {
+		if err := (dirImpl{}).Delete(c, &DirectorySpec{Path: filepath.Join(root, path)}, placed{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -284,7 +290,7 @@ func TestDirectorySharedWithAnArchive(t *testing.T) {
 	}
 	write(t, filepath.Join(s.Path, "mine"), "mine", 0o644)
 	c.Managed[s.Path] = true
-	if err := (dirImpl{}).Delete(c, &DirectorySpec{Path: s.Path}, struct{}{}); err != nil {
+	if err := (dirImpl{}).Delete(c, &DirectorySpec{Path: s.Path}, placed{}); err != nil {
 		t.Fatal(err)
 	}
 	archiveConverged(t, c, s)
@@ -293,5 +299,39 @@ func TestDirectorySharedWithAnArchive(t *testing.T) {
 	}
 	if got := listTree(t, s.Path); got != "mine" {
 		t.Fatalf("left %s", got)
+	}
+}
+
+// A link to a missing directory is refused, whatever the target's name.
+func TestMkdirParentsDanglingLink(t *testing.T) {
+	dir := t.TempDir()
+	mkTree(t, dir, "data/", "opt/app>../data/app", "opt/other>../data/app")
+	for _, link := range []string{"opt/app", "opt/other"} {
+		err := mkdirParents(filepath.Join(dir, link, "conf"), myMeta(t, "0755"))
+		if want := filepath.Join(dir, link) + " is a symlink to a missing directory"; err == nil || err.Error() != want {
+			t.Errorf("err = %v, want %s", err, want)
+		}
+	}
+	if got := listTree(t, filepath.Join(dir, "data")); got != "" {
+		t.Errorf("made %s", got)
+	}
+}
+
+// A directory tend may not list, as root may not on NFS with root_squash, is
+// read as long as nothing in it matters.
+func TestDirectoryReadWithoutListing(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may list any directory")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	if o, ok, err := (dirImpl{}).Read(nil, &DirectorySpec{Path: dir}); err != nil || !ok || o.Mode != "0300" {
+		t.Errorf("%+v, %v, %v", o, ok, err)
+	}
+	if _, _, err := (dirImpl{}).Read(&resource.Ctx{}, &DirectorySpec{Path: dir, PurgeUnmanaged: true}); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("purging: %v", err)
 	}
 }

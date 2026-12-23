@@ -247,7 +247,7 @@ func TestEditFileIn(t *testing.T) {
 			t.Errorf("owner %d:%d", st.Uid, st.Gid)
 		}
 		if marked, _ := createdByTend(path); !marked {
-			if err := setXattr(path, "user.tend.probe", "1"); err == nil {
+			if err := setXattrAt(path, "user.tend.probe", "1"); err == nil {
 				t.Error("not marked as created by tend")
 			}
 		}
@@ -271,7 +271,7 @@ func TestEditFileIn(t *testing.T) {
 			t.Fatal(err)
 		}
 		before, _ := os.Stat(path)
-		xattr := setXattr(path, "user.tend.test", "kept") == nil
+		xattr := setXattrAt(path, "user.tend.test", "kept") == nil
 		created, err := editFileIn(r, "known_hosts", own(a, 0o600), appendLine)
 		if err != nil || created {
 			t.Fatalf("%v, %v", created, err)
@@ -289,7 +289,7 @@ func TestEditFileIn(t *testing.T) {
 		if was, is := before.Sys().(*syscall.Stat_t), fi.Sys().(*syscall.Stat_t); was.Uid != is.Uid || was.Gid != is.Gid {
 			t.Errorf("owner %d:%d, was %d:%d", is.Uid, is.Gid, was.Uid, was.Gid)
 		}
-		if v, _ := getXattr(path, "user.tend.test"); xattr && v != "kept" {
+		if v, _ := getXattrAt(path, "user.tend.test"); xattr && v != "kept" {
 			t.Errorf("xattr %q", v)
 		}
 		if marked, _ := createdByTend(path); marked {

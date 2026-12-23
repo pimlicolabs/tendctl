@@ -196,7 +196,7 @@ func pipxRunHeld(c *resource.Ctx, sc scope, pipx, hold string, args ...string) (
 	cmd := pipxCommand(sc, pipx, args...)
 	shown := pipxRedact(strings.Join(args, " "))
 	if hold != "" {
-		file, err := pipxConstraints(sc, hold)
+		file, err := pipxConstraints(hold)
 		if err != nil {
 			return "", err
 		}
@@ -214,11 +214,12 @@ func pipxRunHeld(c *resource.Ctx, sc scope, pipx, hold string, args ...string) (
 	return out, err
 }
 
-// pipxConstraints writes hold to a constraints file in sc's pipx home,
-// which sc's owner reads, and returns its path. A constraint holds no
-// secret: everyone may read it.
-func pipxConstraints(sc scope, hold string) (string, error) {
-	f, err := os.CreateTemp(pipxHome(sc), ".tend-constraints-*.txt")
+// pipxConstraints writes hold to a constraints file, which everyone may
+// read, as a constraint holds no secret, and returns its path. It is in
+// /tmp, which every user reaches, not in their home, where root would write
+// in a directory of theirs.
+func pipxConstraints(hold string) (string, error) {
+	f, err := os.CreateTemp("/tmp", "tend-constraints-*.txt")
 	if err != nil {
 		return "", err
 	}
@@ -270,10 +271,11 @@ func parsePipxMetadata(b []byte) (pipxMetadata, error) {
 	return m, nil
 }
 
-// readPipxMetadata reads venv's pipx_metadata.json. ok is false when it is
-// missing or unreadable, as an interrupted install leaves it.
-func readPipxMetadata(venv string) (m pipxMetadata, ok bool) {
-	b, exists, err := readText(filepath.Join(venv, "pipx_metadata.json"))
+// readPipxMetadata reads the pipx_metadata.json of the environment r. ok is
+// false when it is missing or unreadable, as an interrupted install leaves
+// it.
+func readPipxMetadata(r *os.Root) (m pipxMetadata, ok bool) {
+	b, exists, err := readFileIn(r, "pipx_metadata.json")
 	if err != nil || !exists {
 		return pipxMetadata{}, false
 	}
@@ -338,14 +340,30 @@ type pipxEnv struct {
 // running. bin/python runs as sc's owner, never as root in a user's tree.
 func inspectPipx(c *resource.Ctx, sc scope, name, venv string) (pipxEnv, error) {
 	var e pipxEnv
-	if e.Meta, e.HasMeta = readPipxMetadata(venv); e.HasMeta {
+	r, err := sc.open(venv)
+	if err == nil && r == nil {
+		err = fmt.Errorf("%s does not exist", venv)
+	}
+	if err != nil {
+		return pipxEnv{}, err
+	}
+	defer r.Close()
+	if e.Meta, e.HasMeta = readPipxMetadata(r); e.HasMeta {
 		if err := e.Meta.check(venv, name); err != nil {
 			return pipxEnv{}, err
 		}
 	} else {
 		e.Problems = append(e.Problems, venv+" has no readable pipx_metadata.json")
 	}
-	cfg, cfgErr := parsePyvenvCfg(filepath.Join(venv, "pyvenv.cfg"))
+	var cfg pyvenv
+	content, exists, cfgErr := readFileIn(r, "pyvenv.cfg")
+	switch {
+	case cfgErr != nil:
+	case !exists:
+		cfgErr = fs.ErrNotExist
+	default:
+		cfg, cfgErr = parsePyvenv(filepath.Join(venv, "pyvenv.cfg"), content)
+	}
 	if cfgErr == nil {
 		e.Python = cfg.Version
 	}
@@ -371,7 +389,7 @@ func inspectPipx(c *resource.Ctx, sc scope, name, venv string) (pipxEnv, error) 
 // be read).
 func pipxPythonProblem(c *resource.Ctx, sc scope, venv, built string, cfgErr error) (string, error) {
 	python := filepath.Join(venv, "bin", "python")
-	fi, err := lstat(python)
+	fi, err := lstatPlain(python)
 	switch {
 	case err != nil:
 		return "", err
@@ -444,7 +462,7 @@ func pipxAppProblems(bin, venv, name string, mp pipxPackage) []string {
 			continue
 		}
 		link := filepath.Join(bin, app)
-		switch fi, err := lstat(link); {
+		switch fi, err := lstatPlain(link); {
 		case err == nil && fi == nil:
 			problems = append(problems, link+" is missing")
 		case err != nil || !pipxLinks(link, filepath.Join(venv, "bin", app), fi):
@@ -473,7 +491,7 @@ func pipxLinks(link, want string, fi os.FileInfo) bool {
 // none. Anything else than a directory at its path is an error.
 func findPipxEnv(c *resource.Ctx, sc scope, name string) (e pipxEnv, ok bool, err error) {
 	venv := pipxVenv(sc, name)
-	fi, err := lstat(venv)
+	fi, err := lstatPlain(venv)
 	switch {
 	case err != nil || fi == nil:
 		return pipxEnv{}, false, err
@@ -649,7 +667,7 @@ func pipxPut(c *resource.Ctx, sc scope, pipx, name, hold string, args []string) 
 	if err != nil {
 		return err
 	}
-	if fi, err := lstat(pipxVenv(sc, name)); err != nil {
+	if fi, err := lstatPlain(pipxVenv(sc, name)); err != nil {
 		return err
 	} else if fi == nil {
 		return pipxOtherPackage(c, sc, pipx, name, args[len(args)-1], out)
@@ -804,7 +822,7 @@ func pipxCheck(c *resource.Ctx, sc scope, s *PipxPackageSpec, target string) err
 // pipxRemove uninstalls name when its environment is there, after a
 // failed create; its own failure is only logged.
 func pipxRemove(c *resource.Ctx, sc scope, pipx, name string) {
-	if fi, err := lstat(pipxVenv(sc, name)); err != nil || fi == nil {
+	if fi, err := lstatPlain(pipxVenv(sc, name)); err != nil || fi == nil {
 		return
 	}
 	if _, err := pipxRun(c, sc, pipx, "uninstall", name); err != nil {
@@ -925,7 +943,7 @@ func pipxReplace(c *resource.Ctx, sc scope, name string, now *pipxMetadata, inst
 		err = pipxMove(c, sc, venv, aside)
 	}
 	if err != nil {
-		if lerr := pipxRelink(links); lerr != nil {
+		if lerr := pipxRelink(sc, links); lerr != nil {
 			c.Logf("cannot link %s's commands again: %v", name, lerr)
 		}
 		return err
@@ -938,7 +956,7 @@ func pipxReplace(c *resource.Ctx, sc scope, name string, now *pipxMetadata, inst
 		// The links the failed install made lead into venv too.
 		_, lerr := pipxUnlink(sc, venv)
 		if lerr == nil {
-			lerr = pipxRelink(links)
+			lerr = pipxRelink(sc, links)
 		}
 		if lerr != nil {
 			c.Logf("cannot link %s's commands again: %v", name, lerr)
@@ -956,7 +974,7 @@ func pipxReplace(c *resource.Ctx, sc scope, name string, now *pipxMetadata, inst
 		}
 		own = append(own, l)
 	}
-	if err := pipxRelink(own); err != nil {
+	if err := pipxRelink(sc, own); err != nil {
 		c.Logf("cannot link %s's commands again: %v", name, err)
 	}
 	if _, err := c.Run(sc.command("rm", []string{"-rf", "--", aside})); err != nil {
@@ -1018,9 +1036,9 @@ func (m *pipxMetadata) linked(sc scope, l pipxLink) bool {
 
 // pipxUnlink removes the links in sc's bin directory and manual page
 // sections that lead into venv, as pipx uninstall removes them, and
-// returns those it removed. Each directory is opened as an os.Root, so a
-// directory swapped for a link meanwhile does not take the removal
-// elsewhere.
+// returns those it removed. Each directory is opened by scope.open, so a
+// directory swapped for a link meanwhile does not take the removal out of
+// the user's home.
 func pipxUnlink(sc scope, venv string) ([]pipxLink, error) {
 	prefixes := []string{venv + "/"}
 	if real, err := filepath.EvalSymlinks(venv); err == nil && real != venv {
@@ -1032,12 +1050,12 @@ func pipxUnlink(sc scope, venv string) ([]pipxLink, error) {
 	}
 	var links []pipxLink
 	for _, dir := range dirs {
-		r, err := os.OpenRoot(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+		r, err := sc.open(dir)
 		if err != nil {
 			return links, err
+		}
+		if r == nil {
+			continue
 		}
 		removed, err := pipxUnlinkIn(r, dir, prefixes)
 		r.Close()
@@ -1079,10 +1097,13 @@ func pipxUnlinkIn(r *os.Root, dir string, prefixes []string) ([]pipxLink, error)
 }
 
 // pipxRelink makes links again, where nothing else is now.
-func pipxRelink(links []pipxLink) error {
+func pipxRelink(sc scope, links []pipxLink) error {
 	var errs []error
 	for _, l := range links {
-		r, err := os.OpenRoot(l.Dir)
+		r, err := sc.open(l.Dir)
+		if err == nil && r == nil {
+			err = fmt.Errorf("%s does not exist", l.Dir)
+		}
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -1207,7 +1228,7 @@ func (impl pipxImpl) Delete(c *resource.Ctx, s *PipxPackageSpec, _ struct{}) err
 	if err != nil || !ok {
 		return err
 	}
-	if fi, err := lstat(pipxVenv(sc, s.Name)); err != nil || fi == nil || !fi.IsDir() {
+	if fi, err := lstatPlain(pipxVenv(sc, s.Name)); err != nil || fi == nil || !fi.IsDir() {
 		return err
 	}
 	pipx, ok := sc.lookTool("pipx")

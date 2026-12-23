@@ -59,7 +59,7 @@ func read(t *testing.T, path string) string {
 // sets user.tend-test on path otherwise.
 func needXattr(t *testing.T, path, value string) {
 	t.Helper()
-	if err := setXattr(path, "user.tend-test", value); err != nil {
+	if err := setXattrAt(path, "user.tend-test", value); err != nil {
 		t.Skipf("no user xattrs here: %v", err)
 	}
 }
@@ -192,6 +192,7 @@ func TestFollowLinks(t *testing.T) {
 		"etc/sub/hop":  "../../real/file",
 		"etc/dirlink":  "../real",
 		"etc/dangling": "nowhere",
+		"etc/up":       "dirlink/../etc/file",
 		"etc/loop1":    "loop2",
 		"etc/loop2":    "loop1",
 	} {
@@ -209,6 +210,8 @@ func TestFollowLinks(t *testing.T) {
 		{"etc/chain", []string{"etc/chain", "etc/sub/hop", "real/file"}},
 		{"etc/dirlink/file", []string{"etc/dirlink/file", "real/file"}},
 		{"etc/dangling", []string{"etc/dangling", "etc/nowhere"}},
+		{"etc/up", []string{"etc/up", "etc/file"}},
+		{"etc/dirlink/missing/file", []string{"etc/dirlink/missing/file", "real/missing/file"}},
 		{"etc/loop1", []string{"etc/loop1", "etc/loop2"}},
 		{"etc/missing/file", []string{"etc/missing/file"}},
 		{"etc/missing", []string{"etc/missing"}},
@@ -250,7 +253,7 @@ func TestEditFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		fi, _ := os.Stat(path)
-		v, _ := getXattr(path, "user.tend-test")
+		v, _ := getXattrAt(path, "user.tend-test")
 		if read(t, path) != "a\nx" || fi.Mode().Perm() != 0o640 || v != "kept" {
 			t.Fatalf("content %q, mode %v, xattr %q", read(t, path), fi.Mode(), v)
 		}
@@ -491,7 +494,7 @@ func TestWriteFile(t *testing.T) {
 	if err := writeFile(path, []byte("two"), myMeta(t, "0604"), nil, ""); err != nil {
 		t.Fatal(err)
 	}
-	v, _ := getXattr(path, "user.tend-test")
+	v, _ := getXattrAt(path, "user.tend-test")
 	if fi, _ := os.Stat(path); read(t, path) != "two" || fi.Mode().Perm() != 0o604 || v != "kept" {
 		t.Fatalf("content %q, mode %v, xattr %q", read(t, path), fi.Mode(), v)
 	}

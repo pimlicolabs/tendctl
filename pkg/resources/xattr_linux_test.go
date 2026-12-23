@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -41,11 +42,11 @@ func TestEditFileKeepsACLsUnderADefaultACL(t *testing.T) {
 	write(t, plain, "k=1\n", 0o640)
 	write(t, withACL, "k=1\n", 0o640)
 	own := acl([3]int{aclUserObj, 6, -1}, [3]int{aclUser, 4, 1}, [3]int{aclGroupObj, 4, -1}, [3]int{aclMask, 4, -1}, [3]int{aclOther, 0, -1})
-	if err := setXattr(withACL, "system.posix_acl_access", own); err != nil {
+	if err := setXattrAt(withACL, "system.posix_acl_access", own); err != nil {
 		t.Skipf("no POSIX ACLs here: %v", err)
 	}
 	inherited := acl([3]int{aclUserObj, 7, -1}, [3]int{aclUser, 7, 1}, [3]int{aclGroupObj, 5, -1}, [3]int{aclMask, 7, -1}, [3]int{aclOther, 0, -1})
-	if err := setXattr(dir, "system.posix_acl_default", inherited); err != nil {
+	if err := setXattrAt(dir, "system.posix_acl_default", inherited); err != nil {
 		t.Skipf("no default ACLs here: %v", err)
 	}
 
@@ -56,7 +57,7 @@ func TestEditFileKeepsACLsUnderADefaultACL(t *testing.T) {
 		if got := read(t, path); got != "k=2\n" {
 			t.Fatalf("%s: content %q", path, got)
 		}
-		if got, err := getXattr(path, "system.posix_acl_access"); err != nil || got != want {
+		if got, err := getXattrAt(path, "system.posix_acl_access"); err != nil || got != want {
 			t.Fatalf("%s: ACL %q, want %q (%v)", path, got, want, err)
 		}
 		var st syscall.Stat_t
@@ -158,7 +159,7 @@ func TestCopyLinkLabel(t *testing.T) {
 
 	t.Run("a failed set is an error", func(t *testing.T) {
 		err := copyLinkLabel(labelled(t), filepath.Join(dir, "missing"))
-		if err == nil || err.Error() != "set the SELinux label of "+filepath.Join(dir, "missing")+": no such file or directory" {
+		if !errors.Is(err, unix.ENOENT) || !strings.HasPrefix(err.Error(), "set the SELinux label of "+filepath.Join(dir, "missing")+": ") {
 			t.Fatalf("err = %v", err)
 		}
 	})

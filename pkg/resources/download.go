@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -63,7 +62,7 @@ const urlXattr = "user.tend.url"
 type downloadImpl struct{}
 
 // Download manages a file downloaded from a URL.
-var Download = resource.Define[DownloadSpec, downloadObserved, struct{}]("download",
+var Download = resource.Define[DownloadSpec, downloadObserved, placed]("download",
 	"A file downloaded from a URL, such as a release binary. Removing it deletes the file.",
 	true, downloadImpl{})
 
@@ -74,19 +73,17 @@ func (downloadImpl) OwnedFiles(_ *resource.Ctx, s *DownloadSpec) ([]string, erro
 }
 
 func (downloadImpl) Read(c *resource.Ctx, s *DownloadSpec) (downloadObserved, bool, error) {
-	fi, err := lstat(s.Path)
-	if err != nil || fi == nil {
+	f, fi, err := openRegular(s.Path)
+	if err != nil || f == nil {
 		return downloadObserved{}, false, err
 	}
-	if !fi.Mode().IsRegular() {
-		return downloadObserved{}, false, fmt.Errorf("%s exists but is not a regular file", s.Path)
-	}
+	defer f.Close()
 	o := downloadObserved{meta: statMeta(fi)}
 	if s.SHA256 != "" {
-		o.SHA256, err = sha256File(s.Path)
+		o.SHA256, err = sha256Of(f)
 		return o, true, err
 	}
-	o.URL, err = getXattr(s.Path, urlXattr)
+	o.URL, err = getXattr(f, urlXattr)
 	return o, true, err
 }
 
@@ -97,96 +94,115 @@ func (downloadImpl) Desired(c *resource.Ctx, s *DownloadSpec) (downloadObserved,
 	return downloadObserved{URL: s.URL, meta: s.meta()}, nil
 }
 
-func (downloadImpl) Create(c *resource.Ctx, s *DownloadSpec, existing *downloadObserved) (struct{}, error) {
-	var none struct{}
+func (downloadImpl) Create(c *resource.Ctx, s *DownloadSpec, existing *downloadObserved) (placed, error) {
 	if err := checkParent(s.Path); err != nil {
-		return none, err
+		return placed{}, err
 	}
-	if existing != nil {
-		return none, downloadImpl{}.Update(c, s, *existing, none)
+	if existing != nil && s.content(existing) {
+		// Nothing but these moments lies between the two walks.
+		at, err := placeOf(s.Path)
+		if err != nil {
+			return placed{}, err
+		}
+		if done, err := setMeta(s.Path, s.meta(), nil); done || err != nil {
+			return at, err
+		}
 	}
-	return none, fetch(c, s)
+	return fetch(c, s)
 }
 
-func (downloadImpl) Update(c *resource.Ctx, s *DownloadSpec, cur downloadObserved, _ struct{}) error {
-	if cur.SHA256 != s.SHA256 || (s.SHA256 == "" && cur.URL != s.URL) {
-		return fetch(c, s)
-	}
-	return applyMeta(s.Path, s.meta())
+// content reports whether what cur describes has the content s wants.
+func (s *DownloadSpec) content(cur *downloadObserved) bool {
+	return cur.SHA256 == s.SHA256 && (s.SHA256 != "" || cur.URL == s.URL)
 }
 
-func (downloadImpl) Delete(c *resource.Ctx, s *DownloadSpec, _ struct{}) error {
-	if leftToAnother(c, s.Path) {
+func (downloadImpl) Update(c *resource.Ctx, s *DownloadSpec, cur downloadObserved, _ placed) error {
+	if s.content(&cur) {
+		if done, err := setMeta(s.Path, s.meta(), nil); done || err != nil {
+			return err
+		}
+	}
+	_, err := fetch(c, s)
+	return err
+}
+
+func (downloadImpl) Delete(c *resource.Ctx, s *DownloadSpec, d placed) error {
+	if leftToAnother(c, d.name(s.Path)) {
 		return nil
 	}
-	there, err := isStill(c, s.Path, "regular file", os.FileMode.IsRegular)
-	if err != nil || !there {
+	e, err := d.reach(c, s.Path, "regular file", os.FileMode.IsRegular)
+	if err != nil || e == nil {
 		return err
 	}
-	return removeFile(s.Path)
+	defer e.Close()
+	return e.remove()
 }
 
 // fetch downloads the URL next to the path, checks it, and moves it into
-// place, retrying failures that may be temporary.
-func fetch(c *resource.Ctx, s *DownloadSpec) error {
-	var err error
+// place, retrying failures that may be temporary. It returns where that was.
+func fetch(c *resource.Ctx, s *DownloadSpec) (at placed, err error) {
 	for attempt := 1; attempt <= 3; attempt++ {
 		if attempt > 1 {
 			c.Logf("retrying: %v", err)
 			select {
 			case <-c.Done():
-				return c.Err()
+				return placed{}, c.Err()
 			case <-time.After(time.Duration(attempt*attempt) * time.Second):
 			}
 		}
 		var retry bool
-		retry, err = fetchOnce(c, s)
+		at, retry, err = fetchOnce(c, s)
 		if err == nil || !retry {
-			return err
+			return at, err
 		}
 	}
-	return err
+	return at, err
 }
 
-func fetchOnce(c *resource.Ctx, s *DownloadSpec) (retry bool, err error) {
+func fetchOnce(c *resource.Ctx, s *DownloadSpec) (at placed, retry bool, err error) {
 	c.Logf("download %s", s.URL)
 	req, err := http.NewRequestWithContext(c, http.MethodGet, s.URL, nil)
 	if err != nil {
-		return false, err
+		return at, false, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return true, err
+		return at, true, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests,
+		return at, resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests,
 			fmt.Errorf("GET %s: %s", s.URL, resp.Status)
 	}
-	if err := refuseLockedEntry(s.Path); err != nil {
-		return false, err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.Path), "."+filepath.Base(s.Path)+".tend-*")
+	e, err := walkTo(s.Path)
 	if err != nil {
-		return false, err
+		return at, false, err
+	}
+	defer e.Close()
+	if err := e.refuseLocked(); err != nil {
+		return at, false, err
+	}
+	tmp, err := e.temp()
+	if err != nil {
+		return at, false, err
 	}
 	defer os.Remove(tmp.Name())
+	defer tmp.Close()
 	h := sha256.New()
 	if _, err := io.Copy(io.MultiWriter(tmp, h), resp.Body); err != nil {
-		tmp.Close()
-		return true, fmt.Errorf("GET %s: %w", s.URL, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return false, err
+		return at, true, fmt.Errorf("GET %s: %w", s.URL, named(err, s.Path))
 	}
 	if sum := hex.EncodeToString(h.Sum(nil)); s.SHA256 != "" && sum != s.SHA256 {
-		return false, fmt.Errorf("%s has SHA-256 %s, not the expected %s", s.URL, sum, s.SHA256)
+		return at, false, fmt.Errorf("%s has SHA-256 %s, not the expected %s", s.URL, sum, s.SHA256)
 	}
-	if err := applyMeta(tmp.Name(), s.meta()); err != nil {
-		return false, err
+	if err := applyMeta(tmp, s.meta()); err != nil {
+		return at, false, named(err, s.Path)
 	}
-	if err := setXattr(tmp.Name(), urlXattr, s.URL); err != nil {
-		return false, fmt.Errorf("record the source of %s: %w", s.Path, err)
+	if err := setXattr(tmp, urlXattr, s.URL); err != nil {
+		return at, false, fmt.Errorf("record the source of %s: %w", s.Path, err)
 	}
-	return false, os.Rename(tmp.Name(), s.Path)
+	if err := tmp.Close(); err != nil {
+		return at, false, named(err, s.Path)
+	}
+	return e.placed(), false, e.rename(tmp.Name())
 }
