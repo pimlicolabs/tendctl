@@ -73,7 +73,7 @@ func (h *host) routes() map[string]route {
 	h.sh(`useradd --create-home --shell /bin/bash --groups ` + admin + ` op && echo 'op:let-me-in' | chpasswd
 mkdir -m 700 ~op/.ssh && echo ` + quote(strings.TrimSpace(string(pub))) + ` > ~op/.ssh/authorized_keys && chown -R op: ~op/.ssh
 ssh-keygen -A >/dev/null && mkdir -p /run/sshd && rm -f /run/nologin && /usr/sbin/sshd`)
-	container := h.target.(*target.Remote).Transport.(*target.Docker).Container
+	container := h.container()
 	ip, err := exec.Command("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", container).Output()
 	if err != nil {
 		h.t.Fatal(err)
@@ -495,22 +495,35 @@ func (h *host) cli(r route, command string) (cmd *exec.Cmd, out *syncBuffer) {
 	if err := os.WriteFile(filepath.Join(dir, "main.hcl"), []byte(cancelConfig(command)), 0o644); err != nil {
 		h.t.Fatal(err)
 	}
-	cmd = exec.Command(agentBinary, append([]string{"apply", "-y", "-c", dir}, r.flags...)...)
-	cmd.Env = append(os.Environ(), r.env...)
+	cmd, out = start(h.t, r.env, append([]string{"apply", "-y", "-c", dir}, r.flags...)...)
+	waitFor(h.t, out, "exec.wait: create...")
+	time.Sleep(time.Second)
+	return cmd, out
+}
+
+// start starts tend in a process group of its own, as a shell does.
+func start(t *testing.T, env []string, args ...string) (cmd *exec.Cmd, out *syncBuffer) {
+	t.Helper()
+	cmd = exec.Command(agentBinary, args...)
+	cmd.Env = append(os.Environ(), env...)
 	out = &syncBuffer{}
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
-		h.t.Fatal(err)
+		t.Fatal(err)
 	}
-	h.t.Cleanup(func() { cmd.Process.Kill() })
-	for deadline := time.Now().Add(time.Minute); !strings.Contains(out.String(), "exec.wait: create..."); time.Sleep(50 * time.Millisecond) {
+	t.Cleanup(func() { cmd.Process.Kill() })
+	return cmd, out
+}
+
+// waitFor waits until text is in out.
+func waitFor(t *testing.T, out *syncBuffer, text string) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); !strings.Contains(out.String(), text); time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			h.t.Fatalf("exec.wait did not start: %s", out)
+			t.Fatalf("no %q in: %s", text, out)
 		}
 	}
-	time.Sleep(time.Second)
-	return cmd, out
 }
 
 // ctrlC does what a terminal does.

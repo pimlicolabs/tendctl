@@ -196,6 +196,11 @@ func newHost(t *testing.T, image string, args ...string) *host {
 	return h
 }
 
+// container is the name of the container that h is.
+func (h *host) container() string {
+	return h.target.(*target.Remote).Transport.(*target.Docker).Container
+}
+
 // newSSHHost reaches the host in TEND_E2E_SSH (an ssh destination) as a user
 // whose sudo needs the password in TEND_E2E_SUDO_PASSWORD. Extra ssh
 // arguments come from TEND_E2E_SSH_OPTIONS, separated by spaces. The host is
