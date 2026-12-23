@@ -174,8 +174,8 @@ func (m *machine) test(ctx context.Context, name, log string) (outcome, string) 
 	}
 	defer out.Close()
 	b := m.cloud.build
-	cmd := exec.CommandContext(ctx, filepath.Join(b.bin, "e2e.test"), "-test.v", "-test.count=1", "-test.timeout="+testLimit.String(), "-test.run=^"+name+"$")
-	cmd.Dir = filepath.Join(b.src, "e2e")
+	cmd := exec.CommandContext(ctx, filepath.Join(b.bin(), "e2e.test"), "-test.v", "-test.count=1", "-test.timeout="+testLimit.String(), "-test.run=^"+name+"$")
+	cmd.Dir = filepath.Join(b.src(), "e2e")
 	cmd.Env = append(b.env(), "TEND_E2E_SSH=dev@"+m.address,
 		"TEND_E2E_SSH_OPTIONS="+strings.Join(m.cloud.login.options(m.knownHosts), " "),
 		"TEND_E2E_SUDO_PASSWORD="+m.cloud.login.password)

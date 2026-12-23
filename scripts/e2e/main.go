@@ -127,11 +127,13 @@ func runTests(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	b, err := newBuild(ctx, top, dir)
-	if err != nil {
+	// Without results there is nothing to keep.
+	defer os.Remove(dir)
+	b := &build{dir: dir}
+	defer b.remove()
+	if err := b.make(ctx, top); err != nil {
 		return err
 	}
-	defer b.remove()
 
 	var tests []test
 	for _, t := range b.tests {
@@ -146,8 +148,7 @@ func runTests(ctx context.Context, args []string) error {
 	}
 	fmt.Printf("%d tests on %d images: %s\n", len(tests), len(chosen), estimate(jobs, *most, timings))
 	if *dry {
-		b.remove()
-		return os.Remove(dir)
+		return nil
 	}
 
 	c, err := newCloud(id, dir, b)

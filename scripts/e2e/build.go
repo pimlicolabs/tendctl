@@ -21,12 +21,15 @@ type test struct {
 // build is what every test process of a run uses: a copy, so the checkout can
 // change while the run goes on.
 type build struct {
-	// bin holds e2e.test and what the tests' TestMain builds, tend among it.
-	bin string
-	// src holds the files the tests read, as they lie in the repository.
-	src   string
+	dir   string
 	tests []test
 }
+
+// bin holds e2e.test and what the tests' TestMain builds, tend among it.
+func (b *build) bin() string { return filepath.Join(b.dir, "bin") }
+
+// src holds the files the tests read, as they lie in the repository.
+func (b *build) src() string { return filepath.Join(b.dir, "src") }
 
 // testdata are the directories the tests read, from e2e/.
 var testdata = []string{"e2e/testdata", "pkg/resources/testdata"}
@@ -40,49 +43,48 @@ func checkout() (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// newBuild builds the tests and tend of the checkout top into dir, and asks
-// the tests where they can run.
-func newBuild(ctx context.Context, top, dir string) (*build, error) {
-	b := &build{bin: filepath.Join(dir, "bin"), src: filepath.Join(dir, "src")}
-	if err := os.Mkdir(b.bin, 0o755); err != nil {
-		return nil, err
+// make builds the tests and tend of the checkout top, and asks the tests where
+// they can run.
+func (b *build) make(ctx context.Context, top string) error {
+	if err := os.Mkdir(b.bin(), 0o755); err != nil {
+		return err
 	}
 	for _, d := range testdata {
-		if err := os.CopyFS(filepath.Join(b.src, d), os.DirFS(filepath.Join(top, d))); err != nil {
-			return nil, err
+		if err := os.CopyFS(filepath.Join(b.src(), d), os.DirFS(filepath.Join(top, d))); err != nil {
+			return err
 		}
 	}
-	compile := exec.CommandContext(ctx, "go", "test", "-c", "-o", filepath.Join(b.bin, "e2e.test"), "./e2e")
+	compile := exec.CommandContext(ctx, "go", "test", "-c", "-o", filepath.Join(b.bin(), "e2e.test"), "./e2e")
 	compile.Dir = top
 	if out, err := compile.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("build the tests: %w\n%s", err, out)
+		return fmt.Errorf("build the tests: %w\n%s", err, out)
 	}
 	// The first process also builds tend, which needs the checkout.
-	ask := exec.CommandContext(ctx, filepath.Join(b.bin, "e2e.test"))
+	ask := exec.CommandContext(ctx, filepath.Join(b.bin(), "e2e.test"))
 	ask.Dir = filepath.Join(top, "e2e")
 	ask.Env = append(b.env(), "TEND_E2E_LIST=1")
 	out, err := ask.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("list the tests: %w\n%s", err, out)
+		return fmt.Errorf("list the tests: %w\n%s", err, out)
 	}
-	names := exec.CommandContext(ctx, filepath.Join(b.bin, "e2e.test"), "-test.list", ".")
+	names := exec.CommandContext(ctx, filepath.Join(b.bin(), "e2e.test"), "-test.list", ".")
 	names.Dir, names.Env = ask.Dir, b.env()
 	all, err := names.Output()
 	if err != nil {
-		return nil, fmt.Errorf("list the tests: %w", err)
+		return fmt.Errorf("list the tests: %w", err)
 	}
 	b.tests, err = parseList(string(out), strings.Fields(string(all)))
-	return b, err
+	return err
 }
 
 func (b *build) env() []string {
-	return append(os.Environ(), "TEND_E2E=1", "TEND_E2E_IMAGES=none", "TEND_E2E_BUILD="+b.bin)
+	return append(os.Environ(), "TEND_E2E=1", "TEND_E2E_IMAGES=none", "TEND_E2E_BUILD="+b.bin())
 }
 
 // remove removes the build and leaves the run's results.
 func (b *build) remove() {
-	os.RemoveAll(b.bin)
-	os.RemoveAll(b.src)
+	os.RemoveAll(b.bin())
+	os.RemoveAll(b.src())
 }
 
 // parseList reads what the tests answered with TEND_E2E_LIST=1. Each of names

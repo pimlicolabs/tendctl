@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -71,7 +74,9 @@ func (d droplet) ofRun() bool {
 // doctl runs a doctl compute command. doctl repeats a request that the API
 // refuses because there were too many.
 func doctl(args ...string) ([]byte, error) {
-	cmd := exec.Command("doctl", append([]string{"compute", "--http-retry-max", "8"}, args...)...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "doctl", append([]string{"compute", "--http-retry-max", "8"}, args...)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -170,7 +175,8 @@ func sweep(id string) error {
 	return fmt.Errorf("delete the droplets of run %s: %w; e2e reap deletes them once they are %s old", id, err, staleAfter)
 }
 
-// reap deletes the droplets of runs that ended without doing so.
+// reap deletes the droplets of runs that ended without doing so, and what
+// those runs built.
 func reap(now time.Time) error {
 	all, err := droplets("")
 	if err != nil {
@@ -179,6 +185,19 @@ func reap(now time.Time) error {
 	stale := slices.DeleteFunc(all, func(d droplet) bool { return !d.ofRun() || now.Sub(d.Created) < staleAfter })
 	for _, d := range stale {
 		fmt.Printf("deleting %s, made %s ago\n", d.Name, now.Sub(d.Created).Round(time.Minute))
+	}
+	runs, err := cacheDir("runs")
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(runs)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) >= staleAfter {
+			(&build{dir: filepath.Join(runs, e.Name())}).remove()
+		}
 	}
 	return destroy(stale...)
 }
