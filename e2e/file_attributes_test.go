@@ -526,9 +526,11 @@ func TestDirectoryRemovalStopsAtALockedEntry(t *testing.T) {
 directory "d" {
   path = "` + path + `"
 }`))
-		h.sh("touch " + path + "/a " + path + "/locked && chattr +i " + path + "/locked")
+		// Enough others that some come after it, in whatever order the file
+		// system lists them.
+		h.sh("cd " + path + " && touch locked $(seq 20) && chattr +i locked")
 
-		// tend lifts no lock it did not set: the removal stops there.
+		// tend lifts no lock it did not set: that entry stays, alone.
 		if err := attrApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(), path+"/locked is immutable (chattr +i)") {
 			t.Fatalf("err = %v", err)
 		}

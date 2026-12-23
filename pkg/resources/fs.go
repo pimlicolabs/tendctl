@@ -1383,7 +1383,8 @@ func (e *entry) removeAll() error {
 // removeOn removes the entry with everything in it, all on the mount with the
 // ID mount. It looks at each directory it opened, not at paths: a user who
 // renames a directory above a mount point after refuseMounted carries the
-// mount along.
+// mount along. What cannot be removed stays, with the directories that hold
+// it, and the rest goes: the error is that of the first.
 func (e *entry) removeOn(mount string) error {
 	err := unix.Unlinkat(int(e.dir.Fd()), e.name, 0)
 	if err == nil || err == unix.ENOENT {
@@ -1406,10 +1407,14 @@ func (e *entry) removeOn(mount string) error {
 	if err != nil {
 		return named(err, e.path)
 	}
+	var failed error
 	for _, n := range names {
-		if err := e.in(d, n).removeOn(mount); err != nil {
-			return err
+		if err := e.in(d, n).removeOn(mount); err != nil && failed == nil {
+			failed = err
 		}
+	}
+	if failed != nil {
+		return failed
 	}
 	if err := e.removeEmpty(); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
