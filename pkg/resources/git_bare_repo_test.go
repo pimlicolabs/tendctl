@@ -14,10 +14,10 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
-func TestCheckBranchName(t *testing.T) {
+func TestCheckRefName(t *testing.T) {
 	// git check-ref-format --branch (2.43) accepts these.
 	for _, name := range []string{"main", "master", "trunk", "feature/x", "a/b/c", "ä", "@", "a@b", "@foo", "a/@", "x.lock.y", "a{b", "a}", "a-b", "a/-b", "heads/x", "refs", "a.b", "v1.0"} {
-		if err := checkBranchName("default_branch", name); err != nil {
+		if err := checkRefName("default_branch", name, branchName); err != nil {
 			t.Errorf("%q: %v", name, err)
 		}
 	}
@@ -26,7 +26,7 @@ func TestCheckBranchName(t *testing.T) {
 	for _, name := range []string{"HEAD", "refs/heads/x", "refs/heads/main",
 		"", "-x", "a..b", "a b", ".a", "a/.b", "a.lock", "a/b.lock/c", "a/", "/a", "a//b", "a.",
 		"a@{b", "@{", "a~1", "a^", "a:b", "a?", "a*", "a[", `a\b`, "a\tb", "a\nb", "a\x7fb", "..", "."} {
-		err := checkBranchName("default_branch", name)
+		err := checkRefName("default_branch", name, branchName)
 		if err == nil {
 			t.Errorf("%q accepted", name)
 			continue
@@ -40,13 +40,13 @@ func TestCheckBranchName(t *testing.T) {
 	// longer one HEAD names, git cannot read.
 	part := strings.Repeat("a", 250)
 	for _, name := range []string{part, part + "/" + part, strings.Repeat("ä", 125)} {
-		if err := checkBranchName("default_branch", name); err != nil {
+		if err := checkRefName("default_branch", name, branchName); err != nil {
 			t.Errorf("%d bytes: %v", len(name), err)
 		}
 	}
 	for _, name := range []string{part + "a", "x/" + part + "a", strings.Repeat("ä", 126), strings.Repeat("a", 300)} {
-		want := fmt.Sprintf(`default_branch %q must be a branch name of at most 250 bytes between slashes: git keeps each part of it as a file name`, name)
-		if err := checkBranchName("default_branch", name); err == nil || err.Error() != want {
+		want := fmt.Sprintf(`default_branch %q must be a branch name, such as "main", of at most 250 bytes between slashes: git keeps each part of it as a file name`, name)
+		if err := checkRefName("default_branch", name, branchName); err == nil || err.Error() != want {
 			t.Errorf("%d bytes: %v", len(name), err)
 		}
 	}
@@ -94,7 +94,7 @@ func TestGitBareRepoNormalize(t *testing.T) {
 		{`{"path":"/srv/app.git","default_branch":"HEAD"}`, `default_branch "HEAD" must be a branch name, such as "main"`},
 		{`{"path":"/srv/app.git","default_branch":"refs/heads/main"}`, `default_branch "refs/heads/main" must be a branch name, such as "main"`},
 		{`{"path":"/srv/app.git","default_branch":"a b"}`, `default_branch "a b" must be a branch name`},
-		{`{"path":"/srv/app.git","default_branch":"` + strings.Repeat("a", 300) + `"}`, `must be a branch name of at most 250 bytes between slashes`},
+		{`{"path":"/srv/app.git","default_branch":"` + strings.Repeat("a", 300) + `"}`, `must be a branch name, such as "main", of at most 250 bytes between slashes`},
 		{`{"path":"/srv/app.git","bare":true}`, `unknown field "bare"`},
 	} {
 		_, err := decodeGitBareRepo(tc.raw)

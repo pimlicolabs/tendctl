@@ -66,7 +66,7 @@ in; `tend schema` prints them, with their attributes, as JSON.
 | Type | What it manages |
 | --- | --- |
 | [`git_config`](/docs/reference/resources/git_config/) | A key of a user's global git config, with one value or a list. |
-| [`git_repo`](/docs/reference/resources/git_repo/) | A git checkout that tracks a branch: plan compares it with the branch's latest commit, and apply fetches and checks it out, refusing to overwrite local changes. |
+| [`git_repo`](/docs/reference/resources/git_repo/) | A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes. |
 | [`git_bare_repo`](/docs/reference/resources/git_bare_repo/) | A bare git repository to push to, such as `/srv/git/app.git`: created empty with git init `--bare` and owned by one user, as whom people push to it, over SSH (user@host:`/srv/git/app.git`) or by path. |
 
 ## Services and commands

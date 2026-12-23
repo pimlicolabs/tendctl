@@ -396,6 +396,25 @@ func removeTreeKeeping(c *resource.Ctx, e *entry, path string) error {
 	if !fi.IsDir() || !stayingUnder(c, path) {
 		return e.removeAll()
 	}
+	return clearKeeping(c, e, path)
+}
+
+// clearKeeping is removeTreeKeeping for everything in the directory e, but not
+// e itself.
+func clearKeeping(c *resource.Ctx, e *entry, path string) error {
+	return e.clear(func(e *entry, name string) error {
+		p := filepath.Join(path, name)
+		if staying(c, p) {
+			c.Logf("keeping %s: %s needs it", path, p)
+			return nil
+		}
+		return removeTreeKeeping(c, e, p)
+	})
+}
+
+// clear calls remove with every entry of the directory e and its name, in
+// order.
+func (e *entry) clear(remove func(e *entry, name string) error) error {
 	d, err := e.openAsDir()
 	if err != nil {
 		return err
@@ -407,12 +426,7 @@ func removeTreeKeeping(c *resource.Ctx, e *entry, path string) error {
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		p := filepath.Join(path, n)
-		if staying(c, p) {
-			c.Logf("keeping %s: %s needs it", path, p)
-			continue
-		}
-		if err := removeTreeKeeping(c, e.in(d, n), p); err != nil {
+		if err := remove(e.in(d, n), n); err != nil {
 			return err
 		}
 	}
