@@ -1,6 +1,7 @@
 package target
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/agent"
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/provider"
 )
 
 // shell is a transport whose host is this machine, with a home of its own,
@@ -248,6 +250,31 @@ func TestAgentBroken(t *testing.T) {
 	r.prepared = false
 	if f, err := r.Facts(context.Background()); err != nil || f.Hostname != "h" {
 		t.Fatalf("facts %+v, err = %v", f, err)
+	}
+}
+
+// TestAgentChanged: a binary that was replaced after tend hashed it does not
+// go to the host under the name of the old hash, where it would stay.
+func TestAgentChanged(t *testing.T) {
+	r, s := fakeRemote(t, factsAgent)
+	bin, _ := r.Binary("linux", "amd64")
+	info, err := os.Stat(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.SumFile(bin); err != nil {
+		t.Fatal(err)
+	}
+	// Another file of the same size and time: the hash tend holds is the old one.
+	other := bytes.Repeat([]byte("#"), int(info.Size()))
+	if err := errors.Join(os.WriteFile(bin, other, 0o755), os.Chtimes(bin, info.ModTime(), info.ModTime())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Facts(context.Background()); err == nil || !strings.Contains(err.Error(), "changed while tend ran") {
+		t.Fatalf("err = %v", err)
+	}
+	if got := s.cached(t); len(got) != 0 {
+		t.Fatalf("left on the host: %q", got)
 	}
 }
 

@@ -69,14 +69,13 @@ const remoteDir = "${HOME}/.cache/tend"
 // for the architecture.
 var machines = map[string]string{"x86_64": "amd64", "aarch64": "arm64"}
 
-// agentPath is where the agent binary at local goes on a host: its name is
-// made of its hash, so each version of tend has its own.
-func agentPath(local string) (string, error) {
-	sum, err := provider.SumFile(local)
-	if err != nil {
-		return "", fmt.Errorf("read agent binary: %w", err)
+// agentPath is where the agent binary at local, with the hash sum, goes on a
+// host: its name is made of the hash, so each version of tend has its own.
+func agentPath(local string) (path, sum string, err error) {
+	if sum, err = provider.SumFile(local); err != nil {
+		return "", "", fmt.Errorf("read agent binary: %w", err)
 	}
-	return remoteDir + "/tend-" + sum[:16], nil
+	return remoteDir + "/tend-" + sum[:16], sum, nil
 }
 
 // hello is the first command of a run. It prints the host's kernel and
@@ -90,7 +89,7 @@ func (r *Remote) hello() (string, error) {
 		if err != nil {
 			continue // prepare says so for a host that needs it
 		}
-		path, err := agentPath(local)
+		path, _, err := agentPath(local)
 		if err != nil {
 			return "", err
 		}
@@ -134,14 +133,16 @@ func (r *Remote) prepare(ctx context.Context) (*agent.Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	if r.bin, err = agentPath(local); err != nil {
+	bin, sum, err := agentPath(local)
+	if err != nil {
 		return nil, err
 	}
+	r.bin = bin
 	// No answer: the agent is not there, or did not run. A new copy of it
 	// says why it does not.
 	facts := lastMessage(strings.NewReader(answer), nil)
 	if facts == nil {
-		if err := r.upload(ctx, r.bin, local); err != nil {
+		if err := r.upload(ctx, r.bin, local, sum); err != nil {
 			return nil, fmt.Errorf("upload agent to %s: %w", r.Transport, err)
 		}
 	}
@@ -150,11 +151,15 @@ func (r *Remote) prepare(ctx context.Context) (*agent.Message, error) {
 }
 
 // upload copies the binary at local to path on the host, whose name is made
-// of its hash.
-func (r *Remote) upload(ctx context.Context, path, local string) error {
+// of its hash, sum. The name stays on the host, so a binary that was replaced
+// since it was hashed does not get it.
+func (r *Remote) upload(ctx context.Context, path, local, sum string) error {
 	bin, err := os.ReadFile(local)
 	if err != nil {
 		return err
+	}
+	if provider.Sum(bin) != sum {
+		return fmt.Errorf("%s changed while tend ran: run tend again", local)
 	}
 	// cat ends well when the upload is cut short, by a cancel or a broken
 	// connection: only a whole binary gets its name.
@@ -188,7 +193,7 @@ func (r *Remote) provide(ctx context.Context, bins []provider.Binary) error {
 	for _, b := range bins {
 		file := agent.ProviderFile(b.SHA256)
 		if slices.Contains(missing, file) {
-			if err := r.upload(ctx, remoteDir+"/"+file, b.Path); err != nil {
+			if err := r.upload(ctx, remoteDir+"/"+file, b.Path, b.SHA256); err != nil {
 				return fmt.Errorf("upload provider %s to %s: %w", b.Name, r.Transport, err)
 			}
 		}
