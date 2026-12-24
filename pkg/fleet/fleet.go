@@ -98,6 +98,9 @@ type Value struct {
 	// Env is set when some part of it was read, or is missing, from the
 	// environment.
 	Env bool
+	// EnvName is set when the name of the variable was read there too, or can
+	// have been.
+	EnvName bool
 
 	// unset names the environment variables it needs that are not set.
 	unset []string

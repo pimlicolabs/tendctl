@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -50,6 +51,13 @@ var details = map[string]string{
 	"Invalid escape sequence":               `In a text, write \\ for the character \.`,
 	"Invalid legacy index syntax":           "Text must be in quotes, and an index in brackets, such as local.x[0][1].",
 	"Invalid template control keyword":      "For the characters %{ in a text, write %%{.",
+}
+
+// quoteNothing gives d its text of details, if it has one there.
+func quoteNothing(d *hcl.Diagnostic) {
+	if detail, ok := details[d.Summary]; ok {
+		d.Detail = detail
+	}
 }
 
 // reader reads one fleet file.
@@ -259,9 +267,9 @@ func (r *reader) groups(b block) []string {
 		case name == all:
 			r.errorf(rng, "every host is in the group all: leave it out of groups")
 		case !declared:
-			r.errorf(rng, "there is no group %q: declare it in a block, which can be empty", name)
+			r.errorf(rng, "there is no group %s: declare it in a block, which can be empty", v.quoted(name))
 		case slices.Contains(out, name):
-			r.errorf(rng, "groups names %q twice", name)
+			r.errorf(rng, "groups names %s twice", v.quoted(name))
 		default:
 			out = append(out, name)
 		}
@@ -358,6 +366,12 @@ func (r *reader) dirs(b block) []Dir {
 		dir := filepath.Join(r.dir, path)
 		info, err := r.openDir(dir)
 		if err != nil {
+			if v.Env {
+				path = fromEnvironment
+				if in, ok := errors.AsType[*os.PathError](err); ok {
+					err = in.Err // without the path
+				}
+			}
 			r.errorf(rng, "config directory %s: %v", path, err)
 			continue
 		}
@@ -411,7 +425,7 @@ func (r *reader) values(b block) map[string]Value {
 		return out
 	}
 	expr := b.attrs["vars"].Expr
-	v, marks := v.Unmark() // a mark on the whole counts for each value
+	v, marks := v.Unmark() // a mark on the whole counts for each value, and is that of a name
 	if !v.IsKnown() {
 		r.errorf(expr.Range(), "vars %s", newValue(v.WithMarks(marks), expr.Range()).needs())
 		return out
@@ -427,11 +441,11 @@ func (r *reader) values(b block) map[string]Value {
 			rng = expr.Range()
 		}
 		value := newValue(v.WithMarks(marks), rng)
+		value.From, value.EnvName = b.name, len(marks) > 0
 		if !finite(value.Value) {
-			r.errorf(rng, "vars.%s has a number that is not finite", name)
+			r.errorf(rng, "%s has a number that is not finite", value.at(name))
 			continue
 		}
-		value.From = b.name
 		out[name] = value
 	}
 	return out
@@ -470,13 +484,12 @@ func (r *reader) valueRanges(expr hcl.Expression) map[string]hcl.Range {
 
 // hide keeps what the fleet file says out of diags. A printed diagnostic shows
 // the lines that its Subject is in, which can hold a password, and the values
-// of the variables in its Expression.
+// of the variables in its Expression. What a function was given is hidden by
+// the functions themselves (discreet).
 func (f *Fleet) hide(diags hcl.Diagnostics) hcl.Diagnostics {
 	for _, d := range diags {
 		if d.Subject != nil && f.is(d.Subject.Filename) {
-			if detail, ok := details[d.Summary]; ok {
-				d.Detail = detail
-			}
+			quoteNothing(d)
 			d.Summary = line(*d.Subject) + ": " + d.Summary
 			d.Subject, d.Context = nil, nil
 		}

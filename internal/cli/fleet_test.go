@@ -496,11 +496,12 @@ db-1  db-1
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
 	}
 
-	// A variable without a value, and a default that JSON cannot write.
+	// A variable without a value, a default that JSON cannot write, and a name
+	// that no config has and the environment gives.
 	if err := os.WriteFile("plain/main.hcl", []byte("variable \"x\" { default = [1/0] }"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile("fleet.hcl", []byte("host \"a\" { config = [\"./infra/base\"] }\nhost \"b\" { config = [\"./plain\"] }"), 0o644); err != nil {
+	if err := os.WriteFile("fleet.hcl", []byte("host \"a\" { config = [\"./infra/base\"] }\nhost \"b\" { config = [\"./plain\"] }\nhost \"c\" {\n config = [\"./plain\"]\n vars = { (env(\"DB_PASSWORD\")) = 1 }\n}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if f, diags = fleet.Load("fleet.hcl"); diags.HasErrors() {
@@ -526,6 +527,16 @@ b  b
 
   vars    x = (not finite)
             default, plain/main.hcl:1
+
+c  c
+  groups  all
+
+  config  plain/   c
+
+  vars    (from the environment) = (from the environment)
+            c, fleet.hcl:5
+
+  Error: fleet.hcl:5: c: a value was given for a variable that no config declares. Its name is not shown, since it can be from the environment
 `; out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
 	}

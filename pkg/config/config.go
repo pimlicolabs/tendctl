@@ -74,6 +74,9 @@ type Fleet struct {
 type Input struct {
 	cty.Value
 	Range hcl.Range
+	// Env is set when some of the value was read from the environment, and
+	// EnvName when the name of the variable can have been: no error shows them.
+	Env, EnvName bool
 }
 
 // Result is a loaded config.

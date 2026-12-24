@@ -3,10 +3,12 @@ package fleet
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -26,24 +28,81 @@ type fromEnv struct{ name string }
 const fromEnvironment = "(from the environment)"
 
 // functions returns the functions of a fleet file in dir: those of configs,
-// with an env that marks what it returns. That of an unset variable is unknown,
-// so that it is an error only for a host that needs it.
+// with an env that marks what it returns and without errors that show such a
+// value. That of an unset variable is unknown, so that it is an error only for
+// a host that needs it.
 func functions(dir string) map[string]function.Function {
 	fns := config.Functions(dir, true)
-	// In this map, since templates call env through it.
+	// In this map, since templates call functions through it.
+	for name, f := range fns {
+		fns[name] = discreet(f)
+	}
 	fns["env"] = function.New(&function.Spec{
-		Params: []function.Parameter{{Name: "name", Type: cty.String}},
+		Params: []function.Parameter{{Name: "name", Type: cty.String, AllowMarked: true, AllowUnknown: true}},
 		Type:   function.StaticReturnType(cty.String),
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
-			name := args[0].AsString()
+			// A name that is itself from the environment keeps the marks it
+			// has: its own would show it.
+			name, marks := args[0].Unmark()
 			out := cty.UnknownVal(cty.String)
-			if v, ok := os.LookupEnv(name); ok {
-				out = cty.StringVal(v)
+			if name.IsKnown() {
+				if v, ok := os.LookupEnv(name.AsString()); ok {
+					out = cty.StringVal(v)
+				}
+				if len(marks) == 0 {
+					marks = cty.NewValueMarks(fromEnv{name.AsString()})
+				}
 			}
-			return out.Mark(fromEnv{name}), nil
+			return out.WithMarks(marks), nil
 		},
 	})
 	return fns
+}
+
+// discreet returns f with errors that show nothing read from the environment.
+// An error can quote any argument, as that of a missing file does its path.
+func discreet(f function.Function) function.Function {
+	// f itself deals with every kind of argument.
+	open := func(p function.Parameter) function.Parameter {
+		p.AllowMarked, p.AllowUnknown, p.AllowNull, p.AllowDynamicType = true, true, true, true
+		return p
+	}
+	spec := &function.Spec{
+		Type: func(args []cty.Value) (cty.Type, error) {
+			typ, err := f.ReturnTypeForValues(args)
+			return typ, hideArguments(err, args)
+		},
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			v, err := f.Call(args)
+			return v, hideArguments(err, args)
+		},
+	}
+	for _, p := range f.Params() {
+		spec.Params = append(spec.Params, open(p))
+	}
+	if p := f.VarParam(); p != nil {
+		rest := open(*p)
+		spec.VarParam = &rest
+	}
+	return function.New(spec)
+}
+
+// hideArguments returns the error of a call with args without what is from the
+// environment in it. That of a template has the errors in the template, which
+// can read the environment itself.
+func hideArguments(err error, args []cty.Value) error {
+	if err == nil {
+		return nil
+	}
+	if slices.ContainsFunc(args, cty.Value.ContainsMarked) {
+		return errors.New("an argument was read from the environment, and is not shown")
+	}
+	if diags, ok := errors.AsType[hcl.Diagnostics](err); ok {
+		for _, d := range diags {
+			quoteNothing(d)
+		}
+	}
+	return err
 }
 
 // newValue takes the marks off v, which is written at rng.
@@ -77,6 +136,22 @@ func (v Value) needs() string {
 		return "needs the environment variable " + v.unset[0] + ", which is not set"
 	}
 	return "needs the environment variables " + strings.Join(v.unset, ", ") + ", which are not set"
+}
+
+// at returns what errors call the value of the variable name.
+func (v Value) at(name string) string {
+	if v.EnvName {
+		return "vars"
+	}
+	return "vars." + name
+}
+
+// quoted returns a text that is v or a part of it, as errors show it.
+func (v Value) quoted(text string) string {
+	if v.Env {
+		return fromEnvironment
+	}
+	return strconv.Quote(text)
 }
 
 // take gives h what its groups and its own block give.
@@ -145,6 +220,9 @@ func conflict(host, variable string, given []Value) string {
 	count := "two"
 	if len(given) > 2 {
 		count = fmt.Sprint(len(given))
+	}
+	if slices.ContainsFunc(given, func(v Value) bool { return v.EnvName }) {
+		variable = "a variable named by the environment"
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "%s gets %s from %s groups:\n", host, variable, count)

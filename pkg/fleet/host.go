@@ -59,9 +59,9 @@ func (h *Host) Config(fs *facts.Facts, providers target.Providers) (*config.Resu
 	for _, name := range slices.Sorted(maps.Keys(h.Values)) {
 		v := h.Values[name]
 		if fs != nil && !v.IsWhollyKnown() {
-			diags = append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: fmt.Sprintf("%s: vars.%s %s", h.Name, name, v.needs()), Subject: &v.Range})
+			diags = append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: fmt.Sprintf("%s: %s %s", h.Name, v.at(name), v.needs()), Subject: &v.Range})
 		}
-		values[name] = config.Input{Value: v.Value, Range: v.Range}
+		values[name] = config.Input{Value: v.Value, Range: v.Range, Env: v.Env, EnvName: v.EnvName}
 	}
 	if diags.HasErrors() {
 		return &config.Result{}, h.fleet.hide(diags)

@@ -360,6 +360,7 @@ func TestEnvironment(t *testing.T) {
 		`templatefile("set.tmpl", {})`:             {true, ""},
 		`templatefile("var.tmpl", { v = "x" })`:    {false, ""},
 		`false ? env("UNSET") : "dev"`:             {true, ""},
+		`env(env("UNSET"))`:                        {true, "UNSET"},
 		`env("UNSET")`:                             {true, "UNSET"},
 		`{ a = ["x", env("UNSET")] }`:              {true, "UNSET"},
 		`"${env("SET")}-${env("UNSET")}"`:          {true, "UNSET"},
@@ -433,6 +434,107 @@ func TestPasswordIsNotShown(t *testing.T) {
 	} {
 		if _, got := load(t, src); !strings.Contains(got, "Error: fleet.hcl:") || strings.Contains(got, "12345") {
 			t.Errorf("%q: %s", src, got)
+		}
+	}
+}
+
+// An error of a function can quote what it was given, and others name what a
+// list or an object holds. None shows what was read from the environment, and
+// all say as much as they can otherwise.
+func TestErrorsShowNothingRead(t *testing.T) {
+	const secret = "s3cret"
+	t.Setenv("TOK", secret)
+	t.Setenv("LIST", "s3cret,s3cret")
+	t.Setenv("HERE", "base/..")
+	write(t, map[string]string{
+		"base/main.hcl": "",
+		"file.tmpl":     `x ${file(env("TOK"))}`,
+		"key.tmpl":      `x ${jsonencode({ for t in split(",", env("LIST")) : t => 1 })}`,
+		"plain.tmpl":    `x ${file("none")}`,
+		"var.tmpl":      `x ${file(v)}`,
+	})
+	const (
+		read   = "Error: fleet.hcl:%d: Error in function call\n\nCall to function %q failed: an argument was read from the environment, and is not shown.\n\n"
+		config = "host \"a\" {\n config = [\"./base\"]\n "
+	)
+	in := func(line int, function string) string { return fmt.Sprintf(read, line, function) }
+	for src, want := range map[string]string{
+		config + "ssh = file(env(\"TOK\"))\n}":                                        in(3, "file"),
+		config + "ssh = file(\"${env(\"TOK\")}.txt\")\n}":                             in(3, "file"),
+		config + "ssh = upper(\n  filebase64(env(\"TOK\"))\n )\n}":                    in(4, "filebase64"),
+		config + "vars = { x = [tomap(env(\"TOK\"))] }\n}":                            in(3, "tomap"),
+		config + "vars = { x = format(\"%d\", env(\"TOK\")) }\n}":                     in(3, "format"),
+		config + "vars = { x = templatefile(\"var.tmpl\", { v = env(\"TOK\") }) }\n}": in(3, "templatefile"),
+		config + "vars = { x = fileset(\"base\", \"[${env(\"TOK\")}\") }\n}":          in(3, "fileset"),
+		config + "vars = { x = file(split(\",\", env(\"LIST\"))...) }\n}":             "Error: fleet.hcl:3: Too many function arguments",
+		"locals {\n a = env(\"TOK\")\n b = file(local.a)\n}":                          in(3, "file"),
+		"locals {\n a = file(\"none\")\n}":                                            "Error: fleet.hcl:2: Error in function call\n\nCall to function \"file\" failed: open none: no such file or directory.\n\n",
+		config + "ssh = file(\"none\")\n}":                                            "Error: fleet.hcl:3: Error in function call\n\nCall to function \"file\" failed: open none: no such file or directory.\n\n",
+		config + "vars = { x = tomap(\"b\") }\n}":                                     "Error: fleet.hcl:3: Invalid function argument\n\nInvalid value for \"v\" parameter: cannot convert string to map of any single type.\n\n",
+		config + "vars = { x = templatefile(\"plain.tmpl\", {}) }\n}":                 "Error: fleet.hcl:3: Error in function call\n\nCall to function \"templatefile\" failed: plain.tmpl:1,5-10: Error in function call; Call to function \"file\" failed: open none: no such file or directory..\n\n",
+		config + "vars = { x = templatefile(\"file.tmpl\", {}) }\n}":                  "Error: fleet.hcl:3: Error in function call\n\nCall to function \"templatefile\" failed: file.tmpl:1,5-10: Error in function call; Call to function \"file\" failed: an argument was read from the environment, and is not shown..\n\n",
+		config + "vars = { x = templatefile(\"key.tmpl\", {}) }\n}":                   "Error: fleet.hcl:3: Error in function call\n\nCall to function \"templatefile\" failed: key.tmpl:1,",
+		"host \"a\" {\n config = [\n  \"./base\",\n  \"./${env(\"TOK\")}\"\n ]\n}":    "Error: fleet.hcl:4: config directory (from the environment): no such file or directory\n\n",
+		"host \"a\" { config = [\"./${env(\"HERE\")}\"] }":                            "Error: fleet.hcl:1: config directory (from the environment): the fleet file fleet.hcl is in it",
+		config + "groups = [env(\"TOK\")]\n}":                                         "Error: fleet.hcl:3: there is no group (from the environment): declare it in a block, which can be empty\n\n",
+		"group \"s3cret\" {}\n" + config + "groups = split(\",\", env(\"LIST\"))\n}":  "Error: fleet.hcl:4: groups names (from the environment) twice\n\n",
+		config + "vars = { (env(\"TOK\")) = 1/0 }\n}":                                 "Error: fleet.hcl:3: vars has a number that is not finite\n\n",
+		config + "vars = { a = env(\"TOK\"), b = 1/0 }\n}":                            "Error: fleet.hcl:3: vars.b has a number that is not finite\n\n",
+	} {
+		_, got := load(t, src)
+		if !strings.HasPrefix(got, want) || strings.HasSuffix(want, "\n") && got != want || strings.Contains(got, secret) {
+			t.Errorf("%s\n%s\nwant\n%s", src, got, want)
+		}
+	}
+	// Those of a host: the name of a variable can be read there too.
+	f := loaded(t, `group "one" { vars = { (env("TOK")) = 1 } }
+group "second" { vars = { (env("TOK")) = 2 } }
+host "a" {
+  config = ["./base"]
+  groups = ["one", "second"]
+}
+host "b" {
+  config = ["./base"]
+  vars   = { for t in split(",", env("TOK")) : t => env("NONE") }
+}
+host "c" {
+  config = ["./base"]
+  groups = ["one"]
+}
+host "d" {
+  config = ["./base"]
+  vars   = { a = env(env("TOK")) }
+}`)
+	for i, want := range []string{
+		"Error: a gets a variable named by the environment from two groups:\n  (from the environment)  one     fleet.hcl:1\n  (from the environment)  second  fleet.hcl:2\nset it on the host, or in one group\n\n",
+		"Error: fleet.hcl:9: b: vars needs the environment variable NONE, which is not set\n\n",
+		"Error: fleet.hcl:1: c: a value was given for a variable that no config declares. Its name is not shown, since it can be from the environment\n\n",
+		"Error: fleet.hcl:17: d: vars.a needs an environment variable that is not set\n\n",
+	} {
+		res, diags := f.Hosts[i].Config(testFacts, nil)
+		if got := printed(t, res, diags); got != want {
+			t.Errorf("%s\nwant\n%s", got, want)
+		}
+	}
+}
+
+// Every function gives what it makes of an environment value its mark.
+func TestFunctionsKeepMarks(t *testing.T) {
+	t.Setenv("TOK", "s3cret")
+	write(t, map[string]string{"s3cret": "s3cret", "dir/s3cret": "", "x.tmpl": "${v}"})
+	for _, expr := range []string{
+		`coalesce(null, env("TOK"))`, `concat(["a"], [env("TOK")])`, `distinct([env("TOK"), "a"])`, `flatten([["a"], [env("TOK")]])`,
+		`format("%s", env("TOK"))`, `indent(2, env("TOK"))`, `join(",", [env("TOK")])`, `jsonencode({ a = env("TOK") })`, `keys({ (env("TOK")) = 1 })`,
+		`length(env("TOK") == "x" ? ["a"] : ["b", "c"])`, `lookup({ a = env("TOK") }, "a", "")`, `lookup({ a = 1 }, "b", env("TOK"))`, `lower(env("TOK"))`,
+		`merge({ a = 1 }, { (env("TOK")) = 1 })`, `replace("a", "a", env("TOK"))`, `sort([env("TOK")])`, `split("", env("TOK"))`,
+		`tolist([env("TOK")])`, `tomap({ a = env("TOK") })`, `toset([env("TOK")])`, `trimprefix(env("TOK"), "x")`, `trimspace(env("TOK"))`,
+		`trimsuffix(env("TOK"), "x")`, `upper(env("TOK"))`, `values({ a = env("TOK") })`, `file(env("TOK"))`, `filebase64(env("TOK"))`,
+		`fileexecutable(env("TOK"))`, `fileset("dir", env("TOK"))`, `setsubtract([env("TOK")], ["a"])`, `contains(["a"], env("TOK"))`,
+		`templatefile("x.tmpl", { v = env("TOK") })`, `{ for k in split(",", env("TOK")) : k => 1 }`, `[env("TOK")][*]`, `"${env("TOK")}"`,
+	} {
+		f, got := load(t, "group \"x\" {\n vars = { x = "+expr+" }\n}")
+		if v := f.groups["x"].values["x"]; got != "" || !v.Env || !v.IsWhollyKnown() {
+			t.Errorf("%s: %s%#v", expr, got, v)
 		}
 	}
 }

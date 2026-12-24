@@ -242,7 +242,8 @@ func renderDetail(w io.Writer, label, lines string) {
 // variables lists the variables of the config of h, with where the value of
 // each comes from. Without them it lists the values of the fleet file.
 func variables(h *fleet.Host, vars []config.Variable) string {
-	if vars == nil {
+	named := vars != nil
+	if !named {
 		for _, name := range slices.Sorted(maps.Keys(h.Values)) {
 			vars = append(vars, config.Variable{Name: name, Value: h.Values[name].Value, Range: h.Values[name].Range})
 		}
@@ -254,7 +255,11 @@ func variables(h *fleet.Host, vars []config.Variable) string {
 			value.From = "default"
 		}
 		value.Value = v.Value // which has the type of the variable
-		fmt.Fprintf(&out, "%s = %s\n  %s, %s:%d\n", v.Name, value, value.From, v.Range.Filename, v.Range.Start.Line)
+		name := v.Name
+		if !named && value.EnvName {
+			name = value.String() // which hides it, as no config has the name
+		}
+		fmt.Fprintf(&out, "%s = %s\n  %s, %s:%d\n", name, value, value.From, v.Range.Filename, v.Range.Start.Line)
 	}
 	return out.String()
 }

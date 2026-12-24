@@ -133,6 +133,44 @@ func TestFleetValuesAndModules(t *testing.T) {
 	}
 }
 
+// What was read from the environment shows in no error about a value, nor does
+// a name that was.
+func TestFleetValuesFromTheEnvironment(t *testing.T) {
+	const secret = "s3cret"
+	dir := write(t, map[string]string{"main.hcl": "variable \"x\" {\n type = map(object({ port = number }))\n}\nvariable \"set\" {\n type = set(object({ port = number, token = string }))\n default = []\n}"})
+	site := func(key string, port cty.Value) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{key: cty.ObjectVal(map[string]cty.Value{"port": port})})
+	}
+	set := func(token cty.Value) cty.Value {
+		return cty.SetVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{"port": cty.StringVal("many"), "token": token})})
+	}
+	right := site("a", cty.NumberIntVal(1))
+	const hidden = "its value was read from the environment, and is not shown; "
+	for what, c := range map[string]struct {
+		name string
+		in   Input
+		want string
+	}{
+		"written":    {"x", Input{Value: site("blog", cty.StringVal("many"))}, `variable "x" must be map(object({port=number})): ["blog"].port: a number is required; `},
+		"a key":      {"x", Input{Value: site(secret, cty.StringVal("many")), Env: true}, `variable "x" must be map(object({port=number})): ` + hidden},
+		"its type":   {"x", Input{Value: site(secret, cty.EmptyTupleVal), Env: true}, `variable "x" must be map(object({port=number})): ` + hidden},
+		"in a set":   {"set", Input{Value: set(cty.StringVal(secret)), Env: true}, `variable "set" must be set(object({port=number,token=string})): ` + hidden},
+		"unset":      {"set", Input{Value: set(cty.UnknownVal(cty.String)), Env: true}, `variable "set" must be set(object({port=number,token=string})): ` + hidden},
+		"undeclared": {secret, Input{Value: right, Env: true, EnvName: true}, "a value was given for a variable that no config declares. Its name is not shown, since it can be from the environment; "},
+		"named":      {"y", Input{Value: right, Env: true}, `a value was given for variable "y", which no config declares; `},
+	} {
+		c.in.Range = at(7)
+		values := map[string]Input{"x": {Value: right}, c.name: c.in}
+		got := diags(t, dir, Options{Fleet: &Fleet{Host: "web-1", Values: values}})
+		if c.want != "" {
+			c.want = "fleet.hcl:7,5-9: web-1: " + c.want
+		}
+		if got != c.want {
+			t.Errorf("%s: %q, want %q", what, got, c.want)
+		}
+	}
+}
+
 // The result says what every variable got and where that is written, also when a
 // later phase fails, and nothing when one got no value.
 func TestVariables(t *testing.T) {
