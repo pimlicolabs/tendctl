@@ -546,13 +546,20 @@ func aptTargets(pkgs []string) []string {
 	return targets
 }
 
+// aptSolver makes apt-get decide a removal with the solver that every apt has.
+// The one that apt 3.1 and later, such as Ubuntu 26.04's, take by default fails
+// when a held package depends on what goes, whatever --ignore-hold says, and
+// installs another package that serves a dependent instead of naming that one.
+// Both calls of apt-get remove have it: what the simulation names is what goes.
+const aptSolver = "APT::Solver=internal"
+
 // aptDependents returns the packages, as apt-get -s prints them, that
 // removing pkgs would take along, other than any architecture of these.
 // apt's simulation takes no lock and lists every package the removal would
 // take, dependents first. Without --ignore-hold it fails when one of those
 // is on hold.
 func aptDependents(c *resource.Ctx, pkgs []string) ([]string, error) {
-	sim, err := aptGet(c, append([]string{"-s", "--ignore-hold", "remove"}, pkgs...)...)
+	sim, err := aptGet(c, append([]string{"-s", "--ignore-hold", "-o", aptSolver, "remove"}, pkgs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -569,7 +576,7 @@ func aptRemove(c *resource.Ctx, pkgs, held []string) error {
 		}
 	}
 	c.Logf("apt-get remove %s", strings.Join(pkgs, " "))
-	if _, err := aptGet(c, append([]string{"remove", "-y", "-q"}, pkgs...)...); err != nil {
+	if _, err := aptGet(c, append([]string{"remove", "-y", "-q", "-o", aptSolver}, pkgs...)...); err != nil {
 		// What is still there must not be left open to upgrades. What is
 		// gone gets no hold: it would keep a later install out.
 		for _, pkg := range held {
