@@ -124,8 +124,9 @@ func command(args []string) error {
 	return usage
 }
 
-// imagesNamed reads -on: images, and the words for all of a kind.
-func imagesNamed(on string) []string {
+// imagesNamed reads -on: images, and the words for all of a kind. The word all
+// is not for a list: a release has rules of its own for what runs where.
+func imagesNamed(on string) ([]string, error) {
 	var chosen []string
 	for name := range strings.SplitSeq(on, ",") {
 		named := []string{strings.TrimSuffix(strings.TrimSpace(name), "-x64")}
@@ -135,7 +136,7 @@ func imagesNamed(on string) []string {
 		case "containers":
 			named = supported(true)
 		case "all":
-			named = releaseImages
+			return nil, errors.New("-on all is the run for a release, and takes no other images beside it")
 		}
 		for _, image := range named {
 			if image != "" && !slices.Contains(chosen, image) {
@@ -143,14 +144,14 @@ func imagesNamed(on string) []string {
 			}
 		}
 	}
-	return chosen
+	return chosen, nil
 }
 
 // runTests is the command without a name: it runs tests and reports them.
 func runTests(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("e2e", flag.ContinueOnError)
 	pattern := flags.String("run", "", "run the tests whose name matches this `regexp` (default all)")
-	on := flags.String("on", "", "run each test on every one of these `images` that can run it, separated by commas: debian-13 is a droplet, debian:13 a container, droplets and containers are all of a kind, and all is what a release needs (default each test where it belongs)")
+	on := flags.String("on", "", "run each test on every one of these `images` that can run it, separated by commas: debian-13 is a droplet, debian:13 a container, droplets and containers are all of a kind, and all alone is what a release needs (default each test where it belongs)")
 	most := flags.Int("max", 88, "the most droplets and builders at a time; the account holds 100, for everybody")
 	dry := flags.Bool("n", false, "only print what the run takes")
 	label := flags.String("name", "", "what the names of the droplets start with (default the name of the checkout's directory)")
@@ -173,7 +174,10 @@ func runTests(ctx context.Context, args []string) error {
 	case release:
 		chosen, where = releaseImages, test.beforeRelease
 	case *on != "":
-		chosen, where = imagesNamed(*on), test.runsOn
+		if chosen, err = imagesNamed(*on); err != nil {
+			return err
+		}
+		where = test.runsOn
 	}
 	// A run of every test also vouches that each ran somewhere.
 	full := *pattern == "" && (*on == "" || release)

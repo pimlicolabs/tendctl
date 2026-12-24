@@ -14,9 +14,9 @@ import (
 	"time"
 )
 
-// testLimit is the time one test gets, half more than the longest ever took:
-// TestKernelModuleInitramfs, 17 minutes on a slow droplet. No other took more
-// than 13, on a droplet or in a container.
+// testLimit is the time one test gets, half more than the longest needs:
+// TestKernelModuleInitramfs, 17 minutes on a slow droplet. A container test that
+// got a slow mirror took 23 once, and a minute or two in every other run.
 const testLimit = 25 * time.Minute
 
 // bootLimit is the time a droplet gets until tests can run on it.

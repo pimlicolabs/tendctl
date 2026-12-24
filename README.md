@@ -204,7 +204,7 @@ agent. To manage a host of another architecture, build for it and pass
 go test ./...                          # unit tests
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
 go run ./scripts/e2e -run '^TestFile'  # some e2e tests, each where it belongs
-go run ./scripts/e2e                   # all of them: about 15 minutes and $2.50
+go run ./scripts/e2e                   # all of them: about 20 minutes and $2.50
 ```
 
 `scripts/e2e` runs the e2e tests on machines that it makes at DigitalOcean, as
