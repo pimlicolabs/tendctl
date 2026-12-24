@@ -388,6 +388,8 @@ func TestEnvironment(t *testing.T) {
 
 func TestPasswordIsNotShown(t *testing.T) {
 	const secret = "hunter2"
+	t.Setenv("TOKENS", "hunter2,b,hunter2")
+	t.Setenv("TOKEN", "hunter2")
 	write(t, map[string]string{"base/main.hcl": ""})
 	for name, src := range map[string]string{
 		"unclosed quote":   "host \"a\" {\n sudo_password = \"hunter2\n}",
@@ -403,6 +405,9 @@ func TestPasswordIsNotShown(t *testing.T) {
 		"in a namespace":   "host \"a\" {\n config = [\"./base\"]\n sudo_password = hunter2::x(3)\n}",
 		"in a template":    "host \"a\" {\n config = [\"./base\"]\n sudo_password = \"x${hunter2(3)}\"\n}",
 		"function, local":  "locals {\n password = hunter2(3)\n}",
+		"key, local":       "locals { t = [\"hunter2\", \"hunter2\"] }\ngroup \"a\" {\n vars = { x = { for t in local.t : t => 1 } }\n}",
+		"key, environment": "locals {\n t = { for t in split(\",\", env(\"TOKENS\")) : t => 1 }\n}",
+		"key, one result":  "locals {\n t = true ? { for t in split(\",\", env(\"TOKEN\")) : t => 1 } : { a = [] }\n}",
 		"one line, no =":   "host \"a\" { hunter2 \"x\" }",
 		"wrong next to it": "host \"a\" {\n config = [\"./base\"]\n vars = { sudo_password = \"hunter2\", mode = 0644 }\n}",
 	} {

@@ -40,13 +40,16 @@ var groupSchema = &hcl.BodySchema{Attributes: []hcl.AttributeSchema{
 
 // details replaces those details of HCL's errors that quote what is written in
 // the place of a value, by their summary: a password that lacks its quotes, or
-// has a special character in them, can be there.
+// has a special character in them, can be there. Others quote the keys of an
+// object, which can be read from the environment.
 var details = map[string]string{
-	"Argument definition required":     "A block on one line can hold only one argument, written as name = value.",
-	"Call to unknown function":         "There is no function of that name. Text must be in quotes, and the characters ${ in it are written $${.",
-	"Invalid escape sequence":          `In a text, write \\ for the character \.`,
-	"Invalid legacy index syntax":      "Text must be in quotes, and an index in brackets, such as local.x[0][1].",
-	"Invalid template control keyword": "For the characters %{ in a text, write %%{.",
+	"Argument definition required":          "A block on one line can hold only one argument, written as name = value.",
+	"Call to unknown function":              "There is no function of that name. Text must be in quotes, and the characters ${ in it are written $${.",
+	"Duplicate object key":                  "Two items of this for expression have the same key. To group the values of a key, write ... after the value.",
+	"Inconsistent conditional result types": "The two results of a conditional must have types that go together, such as two texts, or objects with the same attributes.",
+	"Invalid escape sequence":               `In a text, write \\ for the character \.`,
+	"Invalid legacy index syntax":           "Text must be in quotes, and an index in brackets, such as local.x[0][1].",
+	"Invalid template control keyword":      "For the characters %{ in a text, write %%{.",
 }
 
 // reader reads one fleet file.
