@@ -31,6 +31,19 @@ var hostType = cty.Object(map[string]cty.Type{
 	"selinux": cty.String,
 })
 
+// fleetType is the type of the `fleet` object when there is no fleet file to
+// say what is in it. Hosts can have different variables, so the hosts by name
+// are an object, whose type is not known.
+var fleetType = cty.Object(map[string]cty.Type{
+	"hosts":  cty.DynamicPseudoType,
+	"groups": cty.DynamicPseudoType,
+	"host": cty.Object(map[string]cty.Type{
+		"name":   cty.String,
+		"groups": cty.List(cty.String),
+		"vars":   cty.DynamicPseudoType,
+	}),
+})
+
 // hostValue converts facts to the `host` object.
 func hostValue(f facts.Facts) (cty.Value, error) {
 	if f.Interfaces == nil {

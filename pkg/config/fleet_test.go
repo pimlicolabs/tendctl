@@ -213,6 +213,166 @@ func TestVariables(t *testing.T) {
 	}
 }
 
+// fleetOf is what a fleet file with two hosts gives the config of web-1. There
+// is something wrong with db-1.
+func fleetOf(t *testing.T) *Fleet {
+	t.Helper()
+	host := func(name, ip string, groups ...string) cty.Value {
+		all := []cty.Value{cty.StringVal("all")}
+		for _, g := range groups {
+			all = append(all, cty.StringVal(g))
+		}
+		vars := map[string]cty.Value{"ip": cty.StringVal(ip)}
+		if name == "db-1" { // so that the hosts have different types
+			vars["port"] = cty.NumberIntVal(5432)
+		}
+		return cty.ObjectVal(map[string]cty.Value{"name": cty.StringVal(name), "groups": cty.ListVal(all), "vars": cty.ObjectVal(vars)})
+	}
+	web, db := host("web-1", "10.0.0.1", "web"), host("db-1", "10.0.0.2", "db")
+	hosts := cty.ObjectVal(map[string]cty.Value{"web-1": web, "db-1": db})
+	return &Fleet{Host: "web-1", Object: cty.ObjectVal(map[string]cty.Value{
+		"hosts": hosts,
+		"groups": cty.ObjectVal(map[string]cty.Value{
+			"all": hosts, "web": cty.ObjectVal(map[string]cty.Value{"web-1": web}), "db": cty.ObjectVal(map[string]cty.Value{"db-1": db}), "empty": cty.EmptyObjectVal,
+		}),
+		"host": web,
+	})}
+}
+
+// What a config makes of the hosts of a fleet, and that nothing in it depends on
+// anything else because of that.
+func TestReadingTheFleet(t *testing.T) {
+	const peer = "module \"peer\" {\n source = \"./peer\"\n peers = fleet.hosts\n}\n"
+	files := map[string]string{
+		"config/main.hcl": `
+locals { ips = [for h in fleet.hosts : h.vars.ip] }
+file "host" {
+  for_each = fleet.hosts
+  path     = "/${each.key}"
+  content  = "${each.value.name} ${join(",", each.value.groups)} ${each.value.vars.ip}"
+}
+file "web" {
+  for_each = fleet.groups.web
+  path     = "/web/${each.key}"
+  content  = each.value.vars.ip
+}
+file "none" {
+  for_each = fleet.groups.empty
+  path     = "/none/${each.key}"
+  content  = ""
+}
+file "all" {
+  path    = "/all"
+  content = "${join(",", local.ips)} ${join(",", [for name, h in fleet.groups["db"] : "${name}:${h.vars.port}"])} ${length(keys(fleet.groups.all))}"
+}
+file "this" {
+  when    = contains(fleet.host.groups, "web")
+  path    = "/this"
+  content = "${fleet.host.name} ${fleet["host"].vars.ip} ${fleet.hosts["db-1"].name}"
+}
+file "not" {
+  when    = contains(fleet.host.groups, "db")
+  path    = "/not"
+  content = ""
+}
+` + peer,
+		"config/peer/main.hcl": "variable \"peers\" {}\nfile \"peers\" {\n path = \"/peers\"\n content = join(\",\", keys(var.peers))\n}",
+	}
+	dir := write(t, files)
+	g, err := load(t, Options{Dirs: []string{filepath.Join(dir, "config")}, Facts: testFacts, Fleet: fleetOf(t)})
+	if err != "" {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		`file.host["web-1"]`: "web-1 all,web 10.0.0.1", `file.host["db-1"]`: "db-1 all,db 10.0.0.2", `file.web["web-1"]`: "10.0.0.1",
+		"file.all": "10.0.0.2,10.0.0.1 db-1:5432 2", "file.this": "web-1 10.0.0.1 db-1", "module.peer.file.peers": "db-1,web-1",
+	}
+	for addr, content := range want {
+		if got := spec(t, g, addr)["content"]; got != content {
+			t.Errorf("%s: %v, want %s", addr, got, content)
+		}
+	}
+	if len(g.Resources) != len(want) {
+		t.Errorf("%v", addresses(g))
+	}
+	same(t, "dependencies", edges(g), nil)
+}
+
+// Where fleet cannot be read, and what is known of it where it is only checked.
+func TestReferencesToTheFleet(t *testing.T) {
+	const (
+		noFleet  = "fleet is known only in a run with a fleet file, given with -f"
+		inModule = "fleet cannot be used in a module: pass what it needs in from the call, such as peers = fleet.hosts"
+		call     = "module \"m\" {\n source = \"./m\"\n"
+	)
+	file := func(content string) string { return "file \"a\" {\n path = \"/a\"\n content = " + content + "\n}\n" }
+	never := "file \"a\" {\n when = false\n path = \"/a\"\n content = fleet.host.name\n}\n"
+	for what, c := range map[string]struct {
+		config, module string
+		// What is wrong in a run and when checking, both without a fleet file,
+		// and in a run with one.
+		run, checked, fleet string
+	}{
+		"read":              {file("fleet.host.name"), "", "config/main.hcl:3,12-27: " + noFleet, "", ""},
+		"for_each":          {"file \"a\" {\n for_each = fleet.hosts\n path = \"/${each.key}\"\n content = each.value.vars.ip\n}", "", "config/main.hcl:2,13-24: " + noFleet, "", ""},
+		"in a disabled one": {never, "", "config/main.hcl:4,12-27: " + noFleet, "", ""},
+		"in a local":        {"locals { x = fleet.groups.web }", "", "config/main.hcl:1,14-30: " + noFleet, "", ""},
+		"in an output":      {"output \"x\" { value = fleet }", "", "config/main.hcl:1,22-27: " + noFleet, "", ""},
+		"misspelt":          {file("jsonencode(fleet.hsots)"), "", noFleet, "config/main.hcl:3,28-34: Unsupported attribute", "config/main.hcl:3,28-34: Unsupported attribute"},
+		"misspelt host":     {file("fleet.host.nmae"), "", noFleet, "config/main.hcl:3,22-27: Unsupported attribute", "config/main.hcl:3,22-27: Unsupported attribute"},
+		"no such group":     {file("jsonencode(fleet.groups.wbe)"), "", noFleet, "", "config/main.hcl:3,35-39: Unsupported attribute"},
+		"another fleet":     {file(`join(",", [for fleet in ["x"] : fleet])`), "", "", "", ""},
+		"in a module":       {call + "}", file("fleet.host.name"), "config/m/main.hcl:3,12-27: " + inModule, "config/m/main.hcl:3,12-27: " + inModule, "config/m/main.hcl:3,12-27: " + inModule},
+		"disabled there":    {call + "}", never, "config/m/main.hcl:4,12-27: " + inModule, "config/m/main.hcl:4,12-27: " + inModule, "config/m/main.hcl:4,12-27: " + inModule},
+		"in its disabled call": {call + " when = false\n}", file("fleet.host.name"),
+			"config/m/main.hcl:3,12-27: " + inModule, "config/m/main.hcl:3,12-27: " + inModule, "config/m/main.hcl:3,12-27: " + inModule},
+		"passed to a module": {call + " peers = fleet.hosts\n}", "variable \"peers\" {}\n" + file("jsonencode(var.peers)"), "config/main.hcl:3,10-21: " + noFleet, "", ""},
+	} {
+		files := map[string]string{"config/main.hcl": c.config, "config/m/main.hcl": c.module}
+		for _, run := range []struct {
+			opts Options
+			want string
+		}{{Options{Facts: testFacts}, c.run}, {Options{}, c.checked}, {Options{Facts: testFacts, Fleet: fleetOf(t)}, c.fleet}, {Options{Fleet: fleetOf(t)}, c.fleet}} {
+			got := failed(t, files, run.opts)
+			if !strings.Contains(got, run.want) || run.want == "" && got != "" || strings.Contains(got, "\n") {
+				t.Errorf("%s, run %v, fleet %v: %q, want only %q", what, run.opts.Facts != nil, run.opts.Fleet != nil, got, run.want)
+			}
+		}
+	}
+}
+
+// What is wrong with a host is an error of a config that can read its values.
+func TestErrorsOfTheFleet(t *testing.T) {
+	for expr, reads := range map[string]bool{
+		`fleet.host.vars.ip`:                                   false,
+		`fleet["host"].vars["ip"]`:                             false,
+		`join(",", keys(fleet.groups.web))`:                    false,
+		`join(",", keys(fleet.groups["web"]))`:                 false,
+		`join(",", keys(fleet.groups.empty))`:                  false,
+		`join(",", keys(fleet.groups.db))`:                     true,
+		`join(",", keys(fleet.groups.all))`:                    true,
+		`join(",", [for g in ["web"] : fleet.groups[g].name])`: true, // it can be any
+		`join(",", keys(fleet.groups))`:                        true,
+		`fleet.hosts["web-1"].name`:                            true,
+		`join(",", keys(fleet))`:                               true,
+	} {
+		dir := write(t, map[string]string{"main.hcl": "file \"a\" {\n path = \"/a\"\n content = " + expr + "\n}\noutput \"again\" { value = " + expr + "}"})
+		fleet := fleetOf(t)
+		wrong := hcl.Diagnostics{errDiag("db-1 is wrong", nil)}
+		fleet.Errors = map[string]hcl.Diagnostics{"all": wrong, "db": wrong}
+		for _, facts := range []Options{{Facts: testFacts}, {}} {
+			facts.Fleet = fleet
+			want := ""
+			if reads {
+				want = "<nil>: db-1 is wrong; "
+			}
+			if got := diags(t, dir, facts); got != want {
+				t.Errorf("%s: %q, want %q", expr, got, want)
+			}
+		}
+	}
+}
+
 func TestLocals(t *testing.T) {
 	fns := Functions(t.TempDir(), true)
 	read := func(src string) (map[string]cty.Value, string) {

@@ -130,6 +130,8 @@ func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 			for _, u := range uses {
 				add(u)
 			}
+		case root == "fleet":
+			l.usesFleet(s, ref)
 		case s.module.types[root] == nil:
 			// host, each, or an error that evaluation reports.
 		case isLocal:
@@ -150,6 +152,33 @@ func (l *loader) uses(s *scope, n node, expr hcl.Expression) {
 			}
 		}
 	}
+}
+
+// usesFleet reports a reference to fleet where there is none, and what is wrong
+// with the hosts whose values it reads. What it reads comes from no node, so it
+// adds no use.
+func (l *loader) usesFleet(s *scope, ref *reference) {
+	switch {
+	case s.call != nil:
+		l.failIn(s.path, errDiag("fleet cannot be used in a module: pass what it needs in from the call, such as peers = fleet.hosts", &ref.rng))
+	case l.Fleet != nil:
+		l.fail(l.Fleet.errorsOf(ref.steps)...)
+	case !l.partial:
+		l.fail(errDiag("fleet is known only in a run with a fleet file, given with -f", &ref.rng))
+	}
+}
+
+// errorsOf returns what is wrong with the hosts that fleet and steps after it
+// can read. Nothing is wrong with fleet.host, or there would be no config to
+// load with its values.
+func (f *Fleet) errorsOf(steps []step) hcl.Diagnostics {
+	switch {
+	case len(steps) > 0 && steps[0].name == "host":
+		return nil
+	case len(steps) > 1 && steps[0].name == "groups" && steps[1].name != "":
+		return f.Errors[steps[1].name]
+	}
+	return f.Errors["all"]
 }
 
 // moduleUses returns what a reference to module reads: one output, found also

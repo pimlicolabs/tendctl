@@ -10,6 +10,11 @@
 // for_each, each.key and each.value. An instance of a for_each block is
 // <type>.<name>["<key>"].
 //
+// The config of a host of a fleet file also sees what that file says of all of
+// them: fleet.hosts by name, fleet.groups.<group> the same for the hosts of a
+// group, and fleet.host for the one that it is applied to. Each has its name,
+// groups and vars. No resource depends on another because of that.
+//
 // A module is a config directory that another config calls: its variables are
 // set by the call, and the caller sees nothing of it but its outputs. In the
 // graph its resources have the address of the call in front, such as
@@ -68,6 +73,13 @@ type Fleet struct {
 	Host string
 	// Values sets variables; each must be declared by the config.
 	Values map[string]Input
+	// Object is what expressions see as fleet, without marks. It has the
+	// attributes of fleetType.
+	Object cty.Value
+	// Errors are what is wrong with the values of the hosts of each group, all
+	// included. The parts of Object that they are about are not to be used: a
+	// config that reads them has these errors.
+	Errors map[string]hcl.Diagnostics
 }
 
 // Input is a variable's value, without marks, and where it is written.
@@ -117,8 +129,10 @@ type loader struct {
 	order []node
 	// variables are Result.Variables.
 	variables []Variable
-	host      cty.Value
-	diags     hcl.Diagnostics
+	// host and fleet are what expressions see under these names. Without a
+	// fleet file fleet is the zero value, or unknown when only checking.
+	host, fleet cty.Value
+	diags       hcl.Diagnostics
 	// seen has the text of each of diags, as failIn compares them.
 	seen map[string]bool
 }

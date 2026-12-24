@@ -181,6 +181,12 @@ func (l *loader) evaluate() {
 			return
 		}
 	}
+	switch {
+	case l.Fleet != nil:
+		l.fleet = l.Fleet.Object
+	case l.partial:
+		l.fleet = cty.UnknownVal(fleetType)
+	}
 	l.root.frames = []*frame{newFrame()}
 	for _, s := range l.scopes {
 		for _, n := range s.declared {
@@ -426,6 +432,9 @@ func (f *frame) newContext(l *loader, d *decl, expr hcl.Expression, fill bool) *
 		made(graph.ModuleType, c.label, f.lacksCall(c), func() cty.Value { return f.moduleValue(l, c, uses, fill) })
 	}
 	ctx := &hcl.EvalContext{Variables: map[string]cty.Value{"host": l.host}, Functions: d.source.functions}
+	if l.fleet != cty.NilVal {
+		ctx.Variables["fleet"] = l.fleet
+	}
 	for root, vals := range names {
 		ctx.Variables[root] = cty.ObjectVal(vals)
 	}
