@@ -804,8 +804,10 @@ func TestKernelModuleInitramfs(t *testing.T) {
 			// hostonly one again, in which tend writes for later tests.
 			kmSkipLoaded(t, h, "raid0")
 			const conf, saved = "/etc/dracut.conf.d/zz-tend-e2e.conf", "/var/tmp/tend-initramfs"
-			h.fixture(kmImage+`cp -a "$img" `+saved+` && printf '%s\n' 'hostonly="yes"' 'force_drivers+=" raid0 "' > `+conf+` && dracut --force`,
-				kmImage+"rm -f "+conf+" && mv -f "+saved+` "$img"`)
+			// It names the image now: the droplet may come up in another kernel.
+			img := strings.TrimSpace(h.sh(kmImage + `echo "$img"`))
+			h.fixture("cp -a "+img+" "+saved+` && printf '%s\n' 'hostonly="yes"' 'force_drivers+=" raid0 "' > `+conf+` && dracut --force`,
+				"rm -f "+conf+" && mv -f "+saved+" "+img)
 			h.reboot()
 		}
 		listing, ok := kmInitramfs(h)
