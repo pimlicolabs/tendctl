@@ -241,6 +241,23 @@ group "dup" {
 		groupAbsent(h, "tend-dup-grp")
 		groupHas(h, "tend-taken", "4731")
 
+		// It fails an adoption too: the group stays as it was, with no
+		// record, so that the next plan adopts it again.
+		h.fixture("groupadd -g 4732 tend-found", "groupdel tend-found")
+		found := h.graph(`
+group "found" {
+  name = "tend-found"
+  gid  = 4731
+}`)
+		err = groupApplyErr(h, found)
+		if err == nil || !strings.Contains(err.Error(), "GID '4731' already exists") {
+			t.Fatalf("apply: %v", err)
+		}
+		groupHas(h, "tend-found", "4732")
+		if got := summary(h.plan(found)); got != "group.found:create(adopt)" {
+			t.Fatalf("got %s", got)
+		}
+
 		// A user's primary group is not deleted, and its record stays until
 		// the user is gone.
 		h.apply(h.graph(`group "p" { name = "tend-prim-grp" }`))
@@ -300,8 +317,29 @@ group "g" {
 		groupAbsent(h, "tend-ren-b")
 		h.apply(cfg("tend-ren-c", "gid = 4751"))
 		groupHas(h, "tend-ren-c", "4751")
-		h.apply(h.graph(""))
+
+		// The old group cannot go while it is a user's primary group: the
+		// new one is made all the same, and the next apply after the user
+		// is gone deletes the old one.
+		h.fixture("useradd -M -N -g tend-ren-c tend-ren-user", "userdel tend-ren-user || true; groupdel tend-ren-c || true")
+		err = groupApplyErr(h, cfg("tend-ren-d", ""))
+		if err == nil || !strings.Contains(err.Error(), "cannot remove the primary group of user 'tend-ren-user'") {
+			t.Fatalf("apply: %v", err)
+		}
+		groupHas(h, "tend-ren-c", "4751")
+		if _, _, ok := groupEntry(h, "tend-ren-d"); !ok {
+			t.Fatal("tend-ren-d not created")
+		}
+		h.sh("userdel tend-ren-user")
+		if got := summary(h.apply(cfg("tend-ren-d", ""))); got != "group.g:delete" {
+			t.Fatalf("got %s", got)
+		}
 		groupAbsent(h, "tend-ren-c")
+		if _, _, ok := groupEntry(h, "tend-ren-d"); !ok {
+			t.Fatal("tend-ren-d deleted")
+		}
+		h.apply(h.graph(""))
+		groupAbsent(h, "tend-ren-d")
 	})
 }
 
@@ -386,10 +424,11 @@ user "u" { name = group.g.name }`
 	})
 }
 
-// TestGroupNamesThatLookLikeNumbers: names Ubuntu's groupadd and useradd
+// TestGroupNamesAndIDsAtTheLimits: names Ubuntu's groupadd and useradd
 // take for hex or octal numbers fail the plan on every host (Debian, Fedora
-// and EL accept them), and the names just past that rule apply everywhere.
-func TestGroupNamesThatLookLikeNumbers(t *testing.T) {
+// and EL accept them). The names just past that rule, the other unusual ones
+// the plan accepts, and the highest gids it accepts apply everywhere.
+func TestGroupNamesAndIDsAtTheLimits(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		for _, name := range []string{"0x47", "0xFF", "0x", "0o7", "0o"} {
 			for _, typ := range []string{"group", "user"} {
@@ -406,13 +445,20 @@ func TestGroupNamesThatLookLikeNumbers(t *testing.T) {
 			}
 			groupAbsent(h, name)
 		}
-		names := []string{"0X47", "0xg", "0o8"}
+		names := []string{"0X47", "0xg", "0o8", ".tend-dot", "_tend-us", "tend-m$", "Tend-Up", "tend-" + strings.Repeat("n", 27)}
 		var src strings.Builder
 		for i, n := range names {
 			fmt.Fprintf(&src, "group \"n%d\" { name = %q }\n", i, n)
 		}
-		if p := h.apply(h.graph(src.String())); p.Count("create") != len(names) {
+		gids := map[string]string{"tend-id-16": "65536", "tend-id-31": "2147483648", "tend-id-32": "4294967294"}
+		for n, gid := range gids {
+			fmt.Fprintf(&src, "group %q {\n  name = %q\n  gid  = %s\n}\n", n, n, gid)
+		}
+		if p := h.apply(h.graph(src.String())); p.Count("create") != len(names)+len(gids) {
 			t.Fatalf("got %s", summary(p))
+		}
+		for n, gid := range gids {
+			groupHas(h, n, gid)
 		}
 		for _, n := range names {
 			if _, _, ok := groupEntry(h, n); !ok {
@@ -421,6 +467,9 @@ func TestGroupNamesThatLookLikeNumbers(t *testing.T) {
 		}
 		h.apply(h.graph(""))
 		for _, n := range names {
+			groupAbsent(h, n)
+		}
+		for n := range gids {
 			groupAbsent(h, n)
 		}
 	})
