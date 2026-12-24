@@ -25,6 +25,8 @@ var removedSchema = &hcl.BodySchema{
 	},
 }
 
+const notAddress = `expected the address of a resource, such as file.caddyfile or module.site["blog"].file.vhost, not that of an output`
+
 // addressOf reads an expression that is an address: the modules that something
 // is in, and itself.
 func addressOf(e hcl.Expression) (graph.Address, bool) {
@@ -68,7 +70,7 @@ func (l *loader) imports() []graph.Import {
 		to := body.Attributes["to"]
 		addr, ok := addressOf(to.Expr)
 		if !ok {
-			l.fail(errDiag(notReference, to.Expr.Range().Ptr()))
+			l.fail(errDiag(notAddress, to.Expr.Range().Ptr()))
 			continue
 		}
 		s, undeclared := l.root.inside(addr)
@@ -208,7 +210,7 @@ func (l *loader) removed() []graph.Removed {
 		from := body.Attributes["from"]
 		addr, ok := addressOf(from.Expr)
 		if !ok {
-			l.fail(errDiag(notReference, from.Expr.Range().Ptr()))
+			l.fail(errDiag(notAddress, from.Expr.Range().Ptr()))
 			continue
 		}
 		if typ := addr[len(addr)-1].Type; !addr.IsModule() && !l.known(typ) {
