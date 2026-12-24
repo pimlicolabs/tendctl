@@ -81,6 +81,18 @@ type Result struct {
 	Graph *graph.Graph
 	// Files holds the parsed sources, for printing diagnostics with context.
 	Files map[string]*hcl.File
+	// Variables are those of the config that is run, by name. It is nil when
+	// not every one got a value, and set when only a later phase failed.
+	Variables []Variable
+}
+
+// Variable is a variable and the value it got.
+type Variable struct {
+	Name  string
+	Value cty.Value
+	// Range is where the value is written: that of an Input, or of the default.
+	// It is empty for one that no file gives.
+	Range hcl.Range
 }
 
 // loader loads one config.
@@ -100,8 +112,10 @@ type loader struct {
 	scopes []*scope
 	// order holds every node after those it needs.
 	order []node
-	host  cty.Value
-	diags hcl.Diagnostics
+	// variables are Result.Variables.
+	variables []Variable
+	host      cty.Value
+	diags     hcl.Diagnostics
 	// seen has the text of each of diags, as failIn compares them.
 	seen map[string]bool
 }
@@ -118,13 +132,13 @@ func newLoader(opts Options) *loader {
 func Load(opts Options) (*Result, hcl.Diagnostics) {
 	l := newLoader(opts)
 	g := l.load()
-	return &Result{Graph: g, Files: l.parser.Files()}, l.diags
+	return &Result{Graph: g, Files: l.parser.Files(), Variables: l.variables}, l.diags
 }
 
 // load runs the phases and returns the graph, or nil after an error in any
 // but the last.
 func (l *loader) load() *graph.Graph {
-	for _, phase := range []func(){l.declare, l.giveVariables, l.link, l.evaluate} {
+	for _, phase := range []func(){l.declare, l.giveVariables, l.listVariables, l.link, l.evaluate} {
 		phase()
 		if l.diags.HasErrors() {
 			return nil

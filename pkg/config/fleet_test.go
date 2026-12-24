@@ -1,6 +1,8 @@
 package config
 
 import (
+	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -8,6 +10,8 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
+
+	"github.com/pimlicolabs/tendctl/pkg/resources"
 )
 
 // at is a place on a line of the fleet file.
@@ -92,6 +96,48 @@ func TestFleetValueErrors(t *testing.T) {
 		if got := diags(t, dir, opts); !strings.HasPrefix(got, "main.hcl:2,") || got != want {
 			t.Errorf("default: %q, want %q", got, want)
 		}
+	}
+}
+
+// The result says what every variable got and where that is written, also when a
+// later phase fails, and nothing when one got no value.
+func TestVariables(t *testing.T) {
+	const vars = "variable \"port\" {\n type = number\n default = 80\n}\nvariable \"name\" {}\n"
+	list := func(src string, opts Options) string {
+		t.Helper()
+		opts.Dirs, opts.Registry = []string{write(t, map[string]string{"main.hcl": src})}, resources.Registry()
+		res, _ := Load(opts)
+		if res.Variables == nil {
+			return "none"
+		}
+		out := ""
+		for _, v := range res.Variables {
+			out += fmt.Sprintf("%s %#v %s:%d\n", v.Name, v.Value, filepath.Base(v.Range.Filename), v.Range.Start.Line)
+		}
+		return out
+	}
+	name, port := Input{cty.StringVal("x"), at(2)}, Input{cty.StringVal("81"), at(3)}
+	const byDefault = "name cty.StringVal(\"x\") fleet.hcl:2\nport cty.NumberIntVal(80) main.hcl:3\n"
+	for what, c := range map[string]struct {
+		src    string
+		values map[string]Input
+		want   string
+	}{
+		"a default":     {vars, map[string]Input{"name": name}, byDefault},
+		"converted":     {vars, map[string]Input{"name": name, "port": port}, "name cty.StringVal(\"x\") fleet.hcl:2\nport cty.NumberIntVal(81) fleet.hcl:3\n"},
+		"a later error": {vars + "file \"a\" {\n path = local.none\n}", map[string]Input{"name": name}, byDefault},
+		"no variables":  {"", nil, ""},
+		"missing":       {vars, nil, "none"},
+		"wrong type":    {vars, map[string]Input{"name": name, "port": name}, "none"},
+		"undeclared":    {vars, map[string]Input{"name": name, "x": name}, "none"},
+		"not read":      {vars + "x", map[string]Input{"name": name}, "none"},
+	} {
+		if got := list(c.src, Options{Fleet: &Fleet{Host: "web-1", Values: c.values}}); got != c.want {
+			t.Errorf("%s: %s, want %s", what, got, c.want)
+		}
+	}
+	if got, want := list(vars, Options{Vars: map[string]string{"name": "x"}}), "name cty.StringVal(\"x\") .:0\nport cty.NumberIntVal(80) main.hcl:3\n"; got != want {
+		t.Errorf("without a fleet: %s, want %s", got, want)
 	}
 }
 

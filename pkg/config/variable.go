@@ -24,12 +24,15 @@ type variable struct {
 	label string
 	// typ is its type, or the zero type without one, which takes any value.
 	typ cty.Type
-	// byDefault is its default, or nil without one, and defaultErrs what is
-	// wrong with it.
-	byDefault   *cty.Value
-	defaultErrs hcl.Diagnostics
-	// given is its value in the config that is run.
-	given cty.Value
+	// byDefault is its default, or nil without one, defaultRange where that is
+	// written and defaultErrs what is wrong with it.
+	byDefault    *cty.Value
+	defaultRange hcl.Range
+	defaultErrs  hcl.Diagnostics
+	// given is its value in the config that is run, and givenRange where that
+	// is written, if it is in a file.
+	given      cty.Value
+	givenRange hcl.Range
 	// readsEach is set when the call sets it from each.
 	readsEach bool
 }
@@ -68,7 +71,7 @@ func (l *loader) declareVariable(name string, d decl, def *hcl.Block) *variable 
 		if !diags.HasErrors() {
 			val, diags = v.convert(val, a.Expr.Range())
 		}
-		v.byDefault, v.defaultErrs = &val, diags
+		v.byDefault, v.defaultRange, v.defaultErrs = &val, a.Expr.Range(), diags
 		if v.typed() {
 			l.fail(diags...) // also when the default is not used
 		}
@@ -180,8 +183,7 @@ func (l *loader) giveVariables() {
 				l.fail(errDiag(err.Error(), &v.rng))
 			}
 		case v.byDefault != nil:
-			l.fail(v.defaultErrs...)
-			v.given = *v.byDefault
+			l.giveDefault(v)
 		case l.partial:
 			v.given = v.unknown()
 		default:
@@ -206,15 +208,29 @@ func (l *loader) giveFleetValues() (diags hcl.Diagnostics) {
 		case ok:
 			var errs hcl.Diagnostics
 			v.given, errs = v.convert(in.Value, in.Range)
+			v.givenRange = in.Range
 			diags = append(diags, errs...)
 		case v.byDefault != nil:
-			l.fail(v.defaultErrs...)
-			v.given = *v.byDefault
+			l.giveDefault(v)
 		default:
 			diags = append(diags, errDiag(fmt.Sprintf("variable %q has no default, and the fleet file gives it no value: set it in vars of the host", name), &v.rng))
 		}
 	}
 	return diags
+}
+
+func (l *loader) giveDefault(v *variable) {
+	l.fail(v.defaultErrs...)
+	v.given, v.givenRange = *v.byDefault, v.defaultRange
+}
+
+// listVariables fills l.variables, once each has its value.
+func (l *loader) listVariables() {
+	l.variables = make([]Variable, 0, len(l.root.vars))
+	for _, name := range slices.Sorted(maps.Keys(l.root.vars)) {
+		v := l.root.vars[name]
+		l.variables = append(l.variables, Variable{Name: name, Value: v.given, Range: v.givenRange})
+	}
 }
 
 func (v *variable) eval(l *loader, f *frame) hcl.Diagnostics {
