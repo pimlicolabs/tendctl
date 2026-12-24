@@ -768,20 +768,22 @@ kernel_module "vlan" {
 	})
 }
 
+// kmImage sets img to the running kernel's initramfs: Fedora's and EL's name,
+// or the Debian family's.
+const kmImage = `r=$(uname -r); img=/boot/initramfs-$r.img; [ -e "$img" ] || img=/boot/initrd.img-$r
+`
+
 // kmInitramfs lists the files in the running kernel's initramfs, when it
 // holds a copy of /etc/modprobe.d, as tend tells: initramfs-tools' always
 // does, dracut's in hostonly mode. ok is false otherwise.
 func kmInitramfs(h *host) (listing string, ok bool) {
 	h.t.Helper()
-	out, err := h.root(`r=$(uname -r)
-if command -v dracut >/dev/null; then
-  img=/boot/initramfs-$r.img
-  [ -e "$img" ] || img=/boot/initrd.img-$r
+	out, err := h.root(kmImage + `if command -v dracut >/dev/null; then
   l=$(lsinitrd "$img") || exit 1
   echo "$l" | grep -q 'lib/dracut/hostonly-files' || exit 1
   echo "$l"
 else
-  lsinitramfs /boot/initrd.img-$r
+  lsinitramfs "$img"
 fi`).Output()
 	return string(out), err == nil
 }
@@ -795,13 +797,15 @@ func TestKernelModuleInitramfs(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		dracut := h.root("command -v dracut").Run() == nil
 		if dracut {
-			// The droplets' dracut builds generic images, which hold no
-			// copy of /etc/modprobe.d: build a hostonly one that loads
-			// raid0 early, as for a root on an md RAID 0, and boot it.
+			// The droplets' images are generic, and hold no copy of
+			// /etc/modprobe.d: build a hostonly one that loads raid0
+			// early, as for a root on an md RAID 0, and boot it. The
+			// undo puts the image back: Ubuntu's dracut would build a
+			// hostonly one again, in which tend writes for later tests.
 			kmSkipLoaded(t, h, "raid0")
-			conf := "/etc/dracut.conf.d/zz-tend-e2e.conf"
-			h.fixture(`printf '%s\n' 'hostonly="yes"' 'force_drivers+=" raid0 "' > `+conf+` && dracut --force`,
-				"rm -f "+conf+" && dracut --force")
+			const conf, saved = "/etc/dracut.conf.d/zz-tend-e2e.conf", "/var/tmp/tend-initramfs"
+			h.fixture(kmImage+`cp -a "$img" `+saved+` && printf '%s\n' 'hostonly="yes"' 'force_drivers+=" raid0 "' > `+conf+` && dracut --force`,
+				kmImage+"rm -f "+conf+" && mv -f "+saved+` "$img"`)
 			h.reboot()
 		}
 		listing, ok := kmInitramfs(h)
