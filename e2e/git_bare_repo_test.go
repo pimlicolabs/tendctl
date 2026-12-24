@@ -306,22 +306,10 @@ file "hook" {
 func TestGitBareRepoPushOverSSH(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.installGit()
-		port := "22"
-		if h.family == "debian" {
-			h.install("openssh-server", "openssh-client")
-		} else {
-			h.install("openssh-server", "openssh-clients")
-		}
-		if !h.shared {
-			// Containers run no init: sshd by hand, without PAM, whose
-			// sessions fail in the RHEL images.
-			port = "2222"
-			h.sh("ssh-keygen -A >/dev/null && mkdir -p /run/sshd && /usr/sbin/sshd -p 2222 -o UsePAM=no")
-		}
+		khClient(h)
+		port := khSSHD(h)
 		h.user("tend-git")
-		// A login on a droplet starts the user's systemd instance, which
-		// outlives the session for a while: end it before the user goes.
-		h.fixture("true", "loginctl terminate-user tend-git 2>/dev/null; for i in $(seq 50); do pgrep -u tend-git >/dev/null || exit 0; sleep 0.2; done; pkill -KILL -u tend-git; sleep 1")
+		h.fixture("true", fpEndSessions("tend-git"))
 		// No password, but not locked, which sshd without PAM refuses.
 		h.sh("usermod -s /usr/bin/git-shell -p '*' tend-git")
 		const key = "/root/tend-git-key"
