@@ -337,15 +337,26 @@ selinux_port "p" {
 	})
 }
 
-// TestSELinuxPortAlias: semanage stores an alias as the type it names.
+// TestSELinuxPortAlias: semanage stores an alias as the type it names, which
+// tend asks the kernel, on a permissive host as on an enforcing one.
 func TestSELinuxPortAlias(t *testing.T) {
 	onHosts(t, spHosts, func(t *testing.T, h *host) {
 		spHost(h)
-		p := h.apply(spConfig(h, "18460", "tcp", "quantum_port_t"))
-		if summary(p) != "selinux_port.p:create" || spDiff(p.Changes[0].Diff) != "type <nil> -> neutron_port_t" {
-			t.Fatalf("plan: %+v", p.Changes)
+		if got := h.sh("getenforce"); got != "Enforcing\n" {
+			t.Fatalf("SELinux is %s", got)
 		}
-		spCheck(h, "tcp", "18460", "neutron_port_t", "neutron_port_t")
+		for _, permissive := range []bool{false, true} {
+			if permissive {
+				h.fixture("setenforce 0", "setenforce 1")
+			}
+			p := h.apply(spConfig(h, "18460", "tcp", "quantum_port_t"))
+			if summary(p) != "selinux_port.p:create" || spDiff(p.Changes[0].Diff) != "type <nil> -> neutron_port_t" {
+				t.Fatalf("permissive %v: plan: %+v", permissive, p.Changes)
+			}
+			spCheck(h, "tcp", "18460", "neutron_port_t", "neutron_port_t")
+			h.apply(h.graph(""))
+			spCheck(h, "tcp", "18460", "")
+		}
 	})
 }
 
