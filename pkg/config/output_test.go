@@ -456,6 +456,42 @@ file "fixed" {
 		"config/m/main.hcl": "variable \"in\" {}\nvariable \"fixed\" {}\noutput \"in\" { value = var.in }\noutput \"fixed\" { value = var.fixed }",
 	}, Options{})
 	same(t, "edges", edges(g), []string{"file.in: file.one |"})
+
+	// Which copies there are comes from for_each and when, though no output does.
+	const call = `
+directory "one" { path = "/one" }
+file "two" { path = "/two" }
+module "m" {
+  source   = "./m"
+  for_each = toset([directory.one.path])
+  when     = file.two.path != each.key
+  in       = "x"
+  fixed    = "x"
+}
+module "single" {
+  source = "./m"
+  when   = file.two.path != ""
+  in     = "x"
+  fixed  = "x"
+}
+`
+	for user, want := range map[string]string{
+		`path = "${keys(module.m)[0]}/r"`:                             "directory.one file.two",
+		`path = "/${length(module.m[*].in)}"`:                         "directory.one file.two",
+		`path = join("", [for k, m in module.m : k])`:                 "directory.one file.two",
+		"for_each = module.m\n path = \"${each.key}/r\"":              "directory.one file.two",
+		`path = "/${module.m["/one"].in}"`:                            "",
+		`path = "/${module.single.in}"`:                               "",
+		`path = "/${join("", [for k in ["/one"] : module.m[k].in])}"`: "",
+	} {
+		g := loaded(t, map[string]string{
+			"config/main.hcl":   call + "file \"user\" {\n " + user + "\n}",
+			"config/m/main.hcl": "variable \"in\" {}\nvariable \"fixed\" {}\noutput \"in\" { value = var.in }\noutput \"fixed\" { value = var.fixed }",
+		}, Options{})
+		if got := strings.Join(g.Resources[len(g.Resources)-1].DependsOn, " "); got != want {
+			t.Errorf("%s: %s, want %s", user, got, want)
+		}
+	}
 }
 
 func TestCallMetaArguments(t *testing.T) {

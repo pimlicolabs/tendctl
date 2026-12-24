@@ -533,6 +533,10 @@ func (f *frame) trace(l *loader, d *decl, expr hcl.Expression, each cty.Value) *
 			}
 		case *moduleCall:
 			t.add(value{lacks: f.lacksCall(n)})
+			if n.forEach() != nil && u.key == nil {
+				// Which copies there are comes from its for_each and when.
+				t.add(value{from: f.trace(l, &n.decl, nil, cty.NilVal).from})
+			}
 		case *output:
 			made := f.calls[u.call]
 			read := made.all
