@@ -572,7 +572,8 @@ func (t *trace) add(v value) {
 }
 
 // keyIn evaluates the key of u, which is in d. It reports false without one, or
-// when it is not known here, such as one that a for expression goes through.
+// when it is not known here, such as one that a for expression goes through
+// (step.index).
 func (u use) keyIn(f *frame, l *loader, d *decl, each cty.Value) (string, bool) {
 	if u.key == nil {
 		return "", false

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"slices"
+
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/zclconf/go-cty/cty"
@@ -22,7 +24,8 @@ type reference struct {
 type step struct {
 	// name is the name that it reads, or "" when only evaluation can tell.
 	name string
-	// index is what is between the brackets, or nil.
+	// index is what is between the brackets, or nil. It is unknown when it uses
+	// a variable of a for expression that it is in.
 	index hcl.Expression
 	splat bool
 }
@@ -62,10 +65,8 @@ func (w *referenceWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
 	case hclsyntax.ChildScope:
 		w.names = w.names[:len(w.names)-1]
 	case *hclsyntax.ScopeTraversalExpr:
-		for _, names := range w.names {
-			if _, ok := names[n.Traversal.RootName()]; ok {
-				return nil
-			}
+		if w.isLocal(n.Traversal) {
+			return nil
 		}
 		ref := &reference{Traversal: n.Traversal, steps: literalSteps(n.Traversal[1:]), rng: n.SrcRange}
 		w.found = append(w.found, ref)
@@ -77,7 +78,12 @@ func (w *referenceWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
 	case *hclsyntax.RelativeTraversalExpr:
 		w.extend(n, n.Source, literalSteps(n.Traversal)...)
 	case *hclsyntax.IndexExpr:
-		w.extend(n, n.Collection, step{index: n.Key})
+		key := hcl.Expression(n.Key)
+		if slices.ContainsFunc(key.Variables(), w.isLocal) {
+			// Outside the for expression the name can mean something else.
+			key = hcl.StaticExpr(cty.DynamicVal, key.Range())
+		}
+		w.extend(n, n.Collection, step{index: key})
 	case *hclsyntax.SplatExpr:
 		source := n.Source
 		if all, ok := source.(allCopies); ok {
@@ -89,6 +95,15 @@ func (w *referenceWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
 		w.extend(n, source, append([]step{{splat: true}}, w.at[n.Item].steps...)...)
 	}
 	return nil
+}
+
+// isLocal reports whether a variable is one of a for expression that the walk is
+// in.
+func (w *referenceWalker) isLocal(tr hcl.Traversal) bool {
+	return slices.ContainsFunc(w.names, func(names map[string]struct{}) bool {
+		_, ok := names[tr.RootName()]
+		return ok
+	})
 }
 
 // extend makes n the reference that source is, if it is one, and more steps.

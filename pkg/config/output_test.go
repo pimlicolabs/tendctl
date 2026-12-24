@@ -224,6 +224,23 @@ output "y" { value = file.y }
 			t.Errorf("%s: %s, want %s", name, got, c.deps)
 		}
 	}
+	// A variable of a for expression in the key hides what has its name outside,
+	// which would be another copy.
+	for expr, want := range map[string]string{
+		`join(" ", [for host in [{ hostname = "a" }] : module.site[host.hostname].x])`:                 "/a/x",
+		`join(" ", [for each in [{ key = "a" }] : module.site[each.key].x])`:                           "/a/x",
+		`join(" ", [for var in [{ k = "a" }] : module.site[var.k].x], [var.k])`:                        "/a/x b",
+		`"%{ for host in [{ hostname = "a" }] }${module.site[host.hostname].x}%{ endfor }"`:            "/a/x",
+		`join(" ", [for each in ["a"] : module.site[[for each in [each] : each][0]].x], [each.value])`: "/a/x b",
+	} {
+		g := loaded(t, map[string]string{"config/main.hcl": call + "variable \"k\" { default = \"b\" }\nfile \"t\" {\n for_each = [\"b\"]\n path = \"/t\"\n content = " + expr + "\n}", "config/site/main.hcl": site}, Options{})
+		if got := spec(t, g, `file.t["b"]`)["content"]; got != want {
+			t.Errorf("%s: %v, want %s", expr, got, want)
+		}
+		if got := strings.Join(g.Resources[len(g.Resources)-1].DependsOn, " "); got != `module.site["a"].file.x module.site["b"].file.x` {
+			t.Errorf("%s: %s", expr, got)
+		}
+	}
 	// each.key is another copy for each instance, of a resource and of a call.
 	g := loaded(t, map[string]string{"config/main.hcl": call + `
 file "t" {
