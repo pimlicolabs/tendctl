@@ -151,11 +151,17 @@ func (r *reader) errorf(rng hcl.Range, format string, args ...any) {
 func line(rng hcl.Range) string { return fmt.Sprintf("%s:%d", rng.Filename, rng.Start.Line) }
 
 // checkReferences reports a reference to anything but a local. It does not say
-// to what: a password without quotes is one.
+// to what: a password without quotes is one. Once the locals are evaluated it
+// reports an undeclared one too, as config.Locals does within them.
 func (r *reader) checkReferences(expr hcl.Expression) bool {
 	for _, ref := range expr.Variables() {
 		if ref.RootName() != "local" || len(ref) < 2 {
 			r.errorf(ref.SourceRange(), "a fleet file can refer only to local.<name>")
+			return false
+		}
+		name, ok := ref[1].(hcl.TraverseAttr)
+		if ok && r.ctx != nil && !r.ctx.Variables["local"].Type().HasAttribute(name.Name) {
+			r.errorf(ref.SourceRange(), "reference to undeclared local %q", name.Name)
 			return false
 		}
 	}
