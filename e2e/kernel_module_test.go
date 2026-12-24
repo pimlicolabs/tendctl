@@ -47,9 +47,17 @@ func kmSkipLoaded(t *testing.T, h *host, mods ...string) {
 // kernel stays, and the next test that reboots comes up in it.
 func kmModulesExtra(h *host) {
 	h.t.Helper()
-	if h.shared && h.family == "rhel" && h.root("modprobe -n br_netfilter").Run() != nil {
-		h.install("kernel-modules-$(uname -r)", "kernel-modules-extra-$(uname -r)")
+	if !h.shared || h.family != "rhel" || h.root("modprobe -n br_netfilter").Run() == nil {
+		return
 	}
+	pkgs := []string{"kernel-modules-$(uname -r)", "kernel-modules-extra-$(uname -r)"}
+	if h.os.ID == "rocky" {
+		// Rocky's mirrors have the kernels of the newest minor release only,
+		// and the image may be of the one before.
+		pkgs = append([]string{"--repofrompath=tend-vault,https://dl.rockylinux.org/vault/rocky/" + h.os.VersionID + "/BaseOS/x86_64/os/",
+			"--setopt=tend-vault.skip_if_unavailable=True", "--setopt=tend-vault.gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-10"}, pkgs...)
+	}
+	h.install(pkgs...)
 }
 
 // kmModules is mods and the modules they need, recursively, each before the
