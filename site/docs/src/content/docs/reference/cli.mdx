@@ -77,7 +77,7 @@ tend import <address> [id] [flags]
 | `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for a host platform: `--agent-binary linux/arm64=./tend-arm64` |
 | `-f, --fleet` | string | Take the host, its config and its values from a fleet file |
-| `--on` | string, repeatable | With a fleet file: the host; needed unless the file has only one |
+| `--on` | string, repeatable | With a fleet file: the host, which must be named |
 
 ## `tend validate`
 
@@ -93,7 +93,6 @@ tend validate [flags]
 | `--var` | string, repeatable | Set a variable: `--var name=value`, with a list, map or object as JSON (or set `TEND_VAR_name` in the environment) |
 | `--provider` | string, repeatable | Directory with the release of a provider that the config declares: `--provider name=./dir` |
 | `-f, --fleet` | string | Check a fleet file and the configs of its hosts, instead of one config |
-| `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
 
 ## `tend fmt`
 
@@ -164,7 +163,7 @@ tend test [flags]
 | `--var` | string, repeatable | Set a variable: `--var name=value`, with a list, map or object as JSON (or set `TEND_VAR_name` in the environment) |
 | `--provider` | string, repeatable | Directory with the release of a provider that the config declares: `--provider name=./dir` |
 | `-f, --fleet` | string | Take the host, its config and its values from a fleet file |
-| `--on` | string, repeatable | With a fleet file: the host; needed unless the file has only one |
+| `--on` | string, repeatable | With a fleet file: the host, which must be named |
 | `--image` | string | Container image to test in. Default `ubuntu:24.04` |
 | `--keep` | bool | Keep the container afterwards |
 
@@ -180,7 +179,7 @@ tend test [flags]
 | Code | Meaning |
 | --- | --- |
 | 0 | Success. |
-| 1 | Error. With a fleet file: hosts failed, and not all of them for the reason of 3, or all for that of 4. |
+| 1 | Error. With a fleet file, also when hosts failed for different reasons, or for one that is not that of 3 or 4. |
 | 2 | An apply has something to do (`tend plan --detailed-exitcode`). With a fleet file: on at least one host, and none failed. |
 | 3 | The host could not be reached, or the connection to it broke; retrying may help. With a fleet file: every host that failed did so for this reason. |
 | 4 | The host now plans differently from the saved plan, so nothing was changed (`tend apply --plan`). With a fleet file: every host that failed did so for this reason, and nothing was changed on those. |

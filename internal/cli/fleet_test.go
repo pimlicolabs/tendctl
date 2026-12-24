@@ -333,17 +333,16 @@ func TestCheckFleet(t *testing.T) {
 		"plan -f F --state-dir /x":          state,
 		"validate -f F -c .":                config,
 		"validate -f F --var a=b":           vars,
-		"validate --on a":                   "--on needs a fleet file, given with -f",
-		"validate -f F --on=":               "--on names no host or group",
 		"validate --fleet=":                 "-f names no fleet file",
 		"validate -f M":                     "the fleet file has errors",
 		"validate -f F":                     none + " has no hosts",
-		"validate -f O --on b":              one + " has no host or group \"b\"",
 		"test -f F -c .":                    config,
 		"test -f F --var a=b":               vars,
 		"test --on a":                       "--on needs a fleet file, given with -f",
 		"test --fleet=":                     "-f names no fleet file",
-		"test -f M":                         "the fleet file has errors",
+		"test -f M --on a":                  "the fleet file has errors",
+		"test -f O":                         "name one host with --on",
+		"test -f O --on=":                   "--on names no host or group",
 		"test -f O --on b":                  one + " has no host or group \"b\"",
 		"import -f F -c . file.x":           config,
 		"import -f F --var a=b file.x":      vars,
@@ -352,6 +351,7 @@ func TestCheckFleet(t *testing.T) {
 		"import -f F --state-dir /x file.x": state,
 		"import --on a file.x":              "--on needs a fleet file, given with -f",
 		"import --fleet= file.x":            "-f names no fleet file",
+		"import -f O file.x":                "name one host with --on",
 		"import -f O --on b file.x":         one + " has no host or group \"b\"",
 		"fmt --fleet=":                      "-f names no fleet file",
 		"apply -f F -y --plan=":             "--plan names no file",
@@ -639,16 +639,22 @@ func runTend(t *testing.T, args ...string) (stdout, stderr string, err error) {
 	return texts[0], texts[1], err
 }
 
-// A list as tend prints it can be given to --on.
-func TestOnTrimsNames(t *testing.T) {
+// A list as tend prints it can be given to --on, and so can a file with a name
+// on each line. No name is dropped.
+func TestOnSplitsNames(t *testing.T) {
 	path := inFleet(t, "group \"web\" {}\nhost \"web-1\" {\n config = [\"./base\"]\n groups = [\"web\"]\n}\nhost \"db-1\" { config = [\"./base\"] }\nhost \"db-2\" { config = [\"./base\"] }\n")
 	for on, want := range map[string]string{
-		"web-1, db-1":   "web-1 db-1",
-		" db-2 ,\tweb ": "web-1 db-2",
-		"web-1, ":       path + ` has no host or group ""`,
-		" ":             path + ` has no host or group ""`,
+		"web-1, db-1":    "web-1 db-1",
+		" db-2 ,\tweb ":  "web-1 db-2",
+		"web-1\ndb-1\n":  "web-1 db-1",
+		"db-2,\r\nweb-1": "web-1 db-2",
+		"web-1 db-1":     "web-1 db-1",
+		"web-1\nnone":    path + ` has no host or group "none"`,
+		"web-1, ":        path + ` has no host or group ""`,
+		"web-1,,db-1":    path + ` has no host or group ""`,
+		"\"web-1\",db-1": path + ` has no host or group "\"web-1\""`,
 	} {
-		hosts, err := (&flags{fleet: path, on: strings.Split(on, ",")}).hosts(nil)
+		hosts, err := (&flags{fleet: path, on: []string{on}}).hosts(nil)
 		var got []string
 		for _, h := range hosts {
 			got = append(got, h.Name)
@@ -657,7 +663,10 @@ func TestOnTrimsNames(t *testing.T) {
 			t.Errorf("%q: %s, %v, want %s", on, text, err, want)
 		}
 	}
-	out, _, err := runTend(t, "hosts", "-f", path, "--on", "web-1, db-1")
+	if _, _, err := runTend(t, "hosts", "-f", path, "--on", "web-1", "--on", ""); err == nil || err.Error() != path+` has no host or group ""` {
+		t.Errorf("an empty name: %v", err)
+	}
+	out, _, err := runTend(t, "hosts", "-f", path, "--on", "web-1\ndb-1")
 	if err != nil || !strings.Contains(out, "web-1  web-1\n") || !strings.Contains(out, "\ndb-1  db-1\n") || strings.Contains(out, "db-2") {
 		t.Errorf("%v:\n%s", err, out)
 	}
@@ -792,16 +801,7 @@ host "broken-2" { config = ["./broken"] }`)
 		t.Fatal(err)
 	}
 
-	out, stderr, err := runTend(t, "validate", "-f", path, "--on", "web-1, ci-1")
-	if err != nil || out != "The fleet is valid: 2 hosts.\n" || stderr != "" {
-		t.Errorf("%v: %s%s", err, out, stderr)
-	}
-	out, _, err = runTend(t, "validate", "-f", path, "--on", "web-1")
-	if err != nil || out != "The fleet is valid: 1 host.\n" {
-		t.Errorf("%v: %s", err, out)
-	}
-
-	out, stderr, err = runTend(t, "validate", "-f", path)
+	out, stderr, err := runTend(t, "validate", "-f", path)
 	ee, ok := errors.AsType[*exitError](err)
 	if !ok || ee.code != 1 || ee.msg != "4 of 6 hosts failed: torn-1, typo-1, broken-1, broken-2" || out != "" {
 		t.Errorf("%v: %s", err, out)
@@ -820,6 +820,11 @@ host "broken-2" { config = ["./broken"] }`)
 		t.Errorf("hosts without errors in\n%s", stderr)
 	}
 
+	out, stderr, err = runTend(t, "validate", "-f", inFleet(t, "host \"a\" { config = [\"./base\"] }"))
+	if err != nil || out != "The fleet is valid: 1 host.\n" || stderr != "" {
+		t.Errorf("%v: %s%s", err, out, stderr)
+	}
+
 	ctx, cancel := context.WithCancelCause(t.Context())
 	cancel(cancelled{syscall.SIGINT})
 	cmd := Root("")
@@ -833,14 +838,14 @@ host "broken-2" { config = ["./broken"] }`)
 func TestFleetOneHost(t *testing.T) {
 	dir := t.TempDir()
 	ran := filepath.Join(dir, "ran")
-	script := "#!/bin/sh\necho \"$(basename \"$0\") $1\" >> " + ran + "\nexit 255\n"
+	script := "#!/bin/sh\necho \"$(basename \"$0\") $*\" >> " + ran + "\nexit 255\n"
 	for _, name := range []string{"docker", "ssh"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	const one = "host \"a\" { config = [\"./base\"] }\n"
+	const one = "host \"a\" {\n config = [\"./base\"]\n ssh_options = [\"-p\", \"2222\"]\n}\n"
 	single, several := inFleet(t, one), inFleet(t, "group \"web\" {}\ngroup \"db\" {}\n"+one+`
 host "b" {
   config = ["./base"]
@@ -856,25 +861,29 @@ host "c" {
 		on   []string
 		err  string // before anything is reached
 	}{
-		{several, nil, "name one host with --on, not 3 hosts"},
+		{several, nil, "name one host with --on"},
 		{several, []string{"--on", "a,b"}, "name one host with --on, not 2 hosts"},
 		{several, []string{"--on", "web"}, "name one host with --on, not 2 hosts"},
 		{several, []string{"--on", "a"}, ""},
 		{several, []string{"--on", "db"}, ""},
-		{single, nil, ""},
+		{single, nil, "name one host with --on"},
+		{single, []string{"--on", "a"}, ""},
 	} {
-		for _, command := range [][]string{{"test"}, {"import", "file.x"}} {
+		for _, command := range [][]string{{"test"}, {"import", "file.x", "--ssh-option=-v"}} {
 			os.Remove(ran)
 			_, _, err := runTend(t, append(append(command, "-f", c.file), c.on...)...)
 			log, _ := os.ReadFile(ran)
-			want, wantErr := "docker run\n", c.err // test leaves the host itself alone
+			want, wantErr := "docker run ", c.err // test leaves the host itself alone
 			switch {
 			case c.err != "":
 				want = ""
 			case command[0] == "import" && slices.Contains(c.on, "db"):
-				want, wantErr = "", "c: "+c.file+":10: ssh needs the environment variable TEND_TEST_UNSET, which is not set"
+				want, wantErr = "", "c: "+c.file+":13: ssh needs the environment variable TEND_TEST_UNSET, which is not set"
 			case command[0] == "import":
-				want = "ssh"
+				// The host's own options come first, and ssh takes those.
+				if want = "ssh "; !strings.Contains(string(log), " -p 2222 -v ") {
+					t.Errorf("%s %s: ran %q", command[0], c.on, log)
+				}
 			}
 			if err == nil || wantErr != "" && err.Error() != wantErr || want == "" && len(log) > 0 || !strings.HasPrefix(string(log), want) {
 				t.Errorf("%s %s: err = %v, ran %q", command[0], c.on, err, log)

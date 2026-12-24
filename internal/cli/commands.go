@@ -48,7 +48,6 @@ func validateCmd() *cobra.Command {
 	}
 	f.addConfig(cmd)
 	cmd.Flags().StringVarP(&f.fleet, "fleet", "f", "", "check a fleet file and the configs of its hosts, instead of one config")
-	f.addOn(cmd)
 	return cmd
 }
 

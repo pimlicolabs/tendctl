@@ -22,18 +22,14 @@ import (
 // addFleet adds the flags of a command that can run on a whole fleet.
 func (f *flags) addFleet(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&f.fleet, "fleet", "f", "", "manage the hosts of a fleet file, instead of one host")
-	f.addOn(cmd)
+	cmd.Flags().StringArrayVar(&f.on, "on", nil, "with a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas")
 	cmd.Flags().IntVar(&f.parallel, "parallel", 10, "with a fleet file: how many hosts to work on at a time")
-}
-
-func (f *flags) addOn(cmd *cobra.Command) {
-	cmd.Flags().StringSliceVar(&f.on, "on", nil, "with a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas")
 }
 
 // addOne adds the flags of a command that can work on one host of a fleet.
 func (f *flags) addOne(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&f.fleet, "fleet", "f", "", "take the host, its config and its values from a fleet file")
-	cmd.Flags().StringSliceVar(&f.on, "on", nil, "with a fleet file: the host; needed unless the file has only one")
+	cmd.Flags().StringArrayVar(&f.on, "on", nil, "with a fleet file: the host, which must be named")
 }
 
 // errNoFleetFile is that of -f "$FLEET" without FLEET, which must not pass for
@@ -69,7 +65,7 @@ func (f *flags) checkFleet(cmd *cobra.Command) (bool, error) {
 		return false, errNoFleetFile
 	case given("plan") && cmd.Flag("plan").Value.String() == "":
 		return false, errors.New("--plan names no file")
-	case given("on") && len(f.on) == 0:
+	case given("on") && strings.TrimSpace(strings.Join(f.on, "")) == "":
 		return false, errors.New("--on names no host or group")
 	case given("parallel") && f.parallel < 1:
 		return false, errors.New("--parallel must be at least 1")
@@ -88,11 +84,25 @@ func (f *flags) hosts(saved *fleet.SavedPlan) ([]*fleet.Host, error) {
 	if saved != nil && len(f.on) == 0 {
 		return file.SelectSaved(saved)
 	}
-	var on []string // which may be pasted from a list that tend printed
-	for _, name := range f.on {
-		on = append(on, strings.TrimSpace(name))
+	return file.Select(splitNames(f.on))
+}
+
+// splitNames returns the names in the values of --on. White space separates
+// them as commas do, so that a list that tend printed, or a file with a name on
+// each line, can be given as it is. Nothing between two commas stays a name,
+// which no host has: it can come from a variable that is not set.
+func splitNames(values []string) []string {
+	var names []string
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			if in := strings.Fields(part); len(in) > 0 {
+				names = append(names, in...)
+			} else {
+				names = append(names, "")
+			}
+		}
 	}
-	return file.Select(on)
+	return names
 }
 
 // openFleet returns a run over what hosts returns. It connects to none of them
@@ -130,6 +140,10 @@ func (f *flags) pickOne(cmd *cobra.Command) error {
 	onFleet, err := f.checkFleet(cmd)
 	if err != nil || !onFleet {
 		return err
+	}
+	// Also when the file has only one: it can get another one later.
+	if len(f.on) == 0 {
+		return errors.New("name one host with --on")
 	}
 	hosts, err := f.hosts(nil)
 	if err != nil {
@@ -242,8 +256,8 @@ func (f *flags) factsFleet(ctx context.Context) error {
 	return endedNaming(results, false)
 }
 
-// validateFleet checks the config of each selected host without connecting to
-// it, and prints on standard error what is wrong with them.
+// validateFleet checks the config of every host without connecting to it, and
+// prints on standard error what is wrong with them.
 func (f *flags) validateFleet(ctx context.Context) error {
 	hosts, err := f.hosts(nil)
 	if err != nil {
@@ -309,7 +323,7 @@ func hostsCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&f.fleet, "fleet", "f", "", "the fleet file")
 	cmd.MarkFlagRequired("fleet")
-	cmd.Flags().StringSliceVar(&f.on, "on", nil, "show what this host gets, or each host of this group; repeat it, or separate names with commas")
+	cmd.Flags().StringArrayVar(&f.on, "on", nil, "show what this host gets, or each host of this group; repeat it, or separate names with commas")
 	f.addProvider(cmd)
 	return cmd
 }

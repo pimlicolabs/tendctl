@@ -35,7 +35,7 @@ progress bars.
 | Code | Meaning |
 | --- | --- |
 | 0 | Success. |
-| 1 | Error. With a fleet file: hosts failed, and not all of them for the reason of 3, or all for that of 4. |
+| 1 | Error. With a fleet file, also when hosts failed for different reasons, or for one that is not that of 3 or 4. |
 | 2 | An apply has something to do (`tend plan --detailed-exitcode`). With a fleet file: on at least one host, and none failed. |
 | 3 | The host could not be reached, or the connection to it broke; retrying may help. With a fleet file: every host that failed did so for this reason. |
 | 4 | The host now plans differently from the saved plan, so nothing was changed (`tend apply --plan`). With a fleet file: every host that failed did so for this reason, and nothing was changed on those. |
