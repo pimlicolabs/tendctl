@@ -202,6 +202,7 @@ agent. To manage a host of another architecture, build for it and pass
 
 ```sh
 go test ./...                          # unit tests
+go run ./scripts/e2e affected          # the e2e tests that your change needs
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
 go run ./scripts/e2e -run '^TestFile'  # some e2e tests, on every image
 go run ./scripts/e2e                   # all of them: about 30 minutes and $3
@@ -215,27 +216,39 @@ take 3 to 5 minutes. `-on containers` and `-on droplets` run only a part,
 `-on debian:13,fedora-45` the containers of one image and the droplets of
 another.
 
-A test that fails runs again on a fresh host: it is reported as failed when it
-fails there too, and as flaky when it passes. A full run is also red for a test
-that no host ran, and lists the tests that skipped themselves and did not in the
-last full run. The output of each test is in `~/.cache/tend-e2e/runs`.
+A test that fails runs again on a fresh host. Each failure then has a name:
+
+| Name | Means |
+|---|---|
+| `NEW` | It failed twice, and not in the last full run of `origin/main`: look at your change first |
+| `KNOWN` | It failed twice, and in that run too. Its reason then is printed as well: yours may be another |
+| `FLAKY` | It passed the second time |
+| `FAILED` | It failed twice, and that run did not try it there, or there was none |
+
+Any of them makes the run red, except that a full run only lists flaky tests. A
+full run is also red for a test that no host ran, and lists the tests that
+skipped themselves and did not in the last one. The output of each test is in
+`~/.cache/tend-e2e/runs`.
+
+The results of every full run are kept in `~/.cache/tend-e2e/full`. One counts
+for `origin/main` once a commit there has the same files, so the full run of a
+branch does when the branch is squashed into main as it was. `-base tend/x`
+compares with another branch, for a change that is stacked on it.
 
 A run leaves two builders for the next one, at $0.50 an hour each. `go run
 ./scripts/e2e reap` deletes the builders that no run has used for half an hour,
 and what killed runs left. Install `scripts/e2e/tend-e2e-reap.timer`, which runs
 it every 15 minutes: without it the builders stay.
 
-`go run ./e2e/pick` prints the tests that a change needs, everything since the
-tree left `origin/main`: those of the resource types that the changed functions
-serve, or, for the engine and for what more than eight types share, a core set
-with a lifecycle test of every type.
-
-```sh
-tests=$(go run ./e2e/pick) && go run ./scripts/e2e -run "^($(echo "$tests" | paste -sd '|' -))\$"
-```
+`affected` asks `go run ./e2e/pick` for the tests that a change needs, everything
+since the tree left `-base`: those of the resource types that the changed
+functions serve, or, for the engine and for what more than eight types share, a
+core set with a lifecycle test of every type.
 
 It finds the tests that go with a change, not every surprise: the whole suite
-still runs once for a batch of changes, and before a release.
+still runs once for a batch of changes, and before a release. Each full run
+prints which new failures the picker would have missed, in the last five. More
+than one there means that its rule has to change.
 
 A test says with `onHosts` where it can run: on one family only, on a real host,
 since containers do not run systemd, load kernel modules or mount filesystems,

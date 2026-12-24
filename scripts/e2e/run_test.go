@@ -580,8 +580,7 @@ func TestReportATestThatRanNowhere(t *testing.T) {
 		// A test that skips itself now and did not before is listed.
 		var again bytes.Buffer
 		r.out = &again
-		last := r.outcomes()
-		last["Test2 debian-13"] = passed
+		last := &fullRun{Results: map[string]result{"Test1 debian-13": {Outcome: skipped}, "Test1 fedora-45": {Outcome: skipped}, "Test2 debian-13": {Outcome: passed}}}
 		r.report(tests, true, last, 0)
 		if out := again.String(); !strings.Contains(out, "SKIPPED  Test2 debian-13 (passed in the last full run): because") ||
 			strings.Contains(out, "SKIPPED  Test1") || !strings.Contains(out, "3 skipped (1 that ran in the last full run)") {

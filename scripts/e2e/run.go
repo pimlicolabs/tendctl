@@ -448,24 +448,30 @@ func (r *run) outcomes() map[string]outcome {
 // report prints how the run ended, and reports whether it is green. tests are
 // those that were chosen; full is set when they are all there are, on all the
 // images: then each must have run somewhere, and a flaky one is only listed.
-// last is how the jobs of the last full run ended: a test that skips itself by
-// mistake is green, so only the comparison shows it.
-func (r *run) report(tests []test, full bool, last map[string]outcome, took time.Duration) bool {
+// last is the last full run before the change, or nil: it gives the failures
+// their names. A test that skips itself by mistake is green, so only the
+// comparison shows it.
+func (r *run) report(tests []test, full bool, last *fullRun, took time.Duration) bool {
 	count := map[outcome]int{}
 	images := map[string][]string{} // of each failed test
 	var failedTests []string
 	ran, why := map[string]bool{}, map[string]string{}
 	line := func(label string, j *job) {
 		before := ""
-		if was := last[j.String()]; was != "" {
-			before = fmt.Sprintf(" (%s in the last full run)", was)
+		was := last.was(j)
+		if last != nil {
+			before = fmt.Sprintf(" (%s in the last full run)", cmp.Or(was.Outcome, "not"))
 		}
-		fmt.Fprintf(r.out, "%-8s %s%s: %s\n         %s\n         on %s\n", label, j, before, short(j.reason), j.log, j.host)
+		fmt.Fprintf(r.out, "%-8s %s%s: %s\n", label, j, before, short(j.reason))
+		if was.Outcome == failed {
+			fmt.Fprintf(r.out, "         it failed then with: %s\n", was.Reason)
+		}
+		fmt.Fprintf(r.out, "         %s\n         on %s\n", j.log, j.host)
 	}
 	fmt.Fprintln(r.out)
-	newSkips := 0
+	newSkips, names := 0, map[string]int{}
 	for _, j := range r.jobs {
-		if was := last[j.String()]; j.result == skipped && was != "" && was != skipped {
+		if was := last.was(j).Outcome; j.result == skipped && was != "" && was != skipped {
 			newSkips++
 			line("SKIPPED", j)
 		}
@@ -476,9 +482,15 @@ func (r *run) report(tests []test, full bool, last map[string]outcome, took time
 			if j.result == "" && j.reason != "" && how == failed {
 				j.result = failed
 			}
-			if j.result == how {
-				line(strings.ToUpper(string(how)), j)
+			if j.result != how {
+				continue
 			}
+			label := strings.ToUpper(string(how))
+			if how == failed {
+				label = last.name(j)
+				names[label]++
+			}
+			line(label, j)
 		}
 	}
 	for _, j := range r.jobs {
@@ -508,8 +520,12 @@ func (r *run) report(tests []test, full bool, last map[string]outcome, took time
 			fmt.Fprintf(r.out, "NOWHERE  %s: %s\n", t.name, cmp.Or(why[t.name], "none of the images can run it"))
 		}
 	}
-	fmt.Fprintf(r.out, "%d jobs: %d passed, %d failed, %d flaky, %d skipped (%d that ran in the last full run), %d not run\n",
-		len(r.jobs), count[passed], count[failed], count[flaky], count[skipped], newSkips, count[""])
+	ofFailed := ""
+	if last != nil && count[failed] > 0 {
+		ofFailed = fmt.Sprintf(" (%d new, %d known)", names[isNew], names[isKnown])
+	}
+	fmt.Fprintf(r.out, "%d jobs: %d passed, %d failed%s, %d flaky, %d skipped (%d that ran in the last full run), %d not run\n",
+		len(r.jobs), count[passed], count[failed], ofFailed, count[flaky], count[skipped], newSkips, count[""])
 	fmt.Fprintf(r.out, "%d tests: %d ran nowhere\n", len(tests), nowhere)
 	droplets, dropletTime := 0, time.Duration(0)
 	for pool, n := range r.made {
