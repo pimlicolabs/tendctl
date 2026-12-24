@@ -318,6 +318,7 @@ func TestCheckFleet(t *testing.T) {
 	}
 	none := filepath.Join(dir, "none.hcl")
 	missing := filepath.Join(dir, "missing.hcl")
+	one := inFleet(t, "host \"a\" { config = [\"./base\"] }")
 	const with = " cannot be used with -f: "
 	const picks = with + "pick hosts of the fleet file with --on"
 	const config = "--config" + with + "set config in the fleet file, on a host or a group"
@@ -329,6 +330,14 @@ func TestCheckFleet(t *testing.T) {
 		"apply -f F --host h":      "--host" + picks,
 		"facts -f F --container c": "--container" + picks,
 		"plan -f F --state-dir /x": state,
+		"validate -f F -c .":       config,
+		"validate -f F --var a=b":  vars,
+		"validate --on a":          "--on needs a fleet file, given with -f",
+		"validate -f F --on=":      "--on names no host or group",
+		"validate --fleet=":        "-f names no fleet file",
+		"validate -f M":            "the fleet file has errors",
+		"validate -f F":            none + " has no hosts",
+		"validate -f O --on b":     one + " has no host or group \"b\"",
 		"apply -f F -y --plan=":    "--plan names no file",
 		"apply -f F --plan F":      none + " is not a plan saved by plan --json: EOF",
 		"plan --on a":              "--on needs a fleet file, given with -f",
@@ -349,7 +358,7 @@ func TestCheckFleet(t *testing.T) {
 		cmd := Root("")
 		argv := strings.Fields(args)
 		for i, a := range argv {
-			if path := map[string]string{"F": none, "M": missing}[a]; path != "" {
+			if path := map[string]string{"F": none, "M": missing, "O": one}[a]; path != "" {
 				argv[i] = path
 			}
 		}
@@ -729,5 +738,74 @@ func TestApplySavedHosts(t *testing.T) {
 	out, _, err = runTend(t, "apply", "-f", path, "--plan", save(`{"hosts": [{"name": "a", `+same+`}, {"name": "db", `+same+`}]}`))
 	if want := path + ` has no host "db", which the saved plan has`; err == nil || err.Error() != want || out != "" {
 		t.Errorf("%v: %s", err, out)
+	}
+}
+
+// validate checks the config of every host with its values, and shows what is
+// wrong as plan does. What only a run needs, or a connection, is no error.
+func TestFleetValidate(t *testing.T) {
+	path := inFleet(t, `group "a" { vars = { text = "1" } }
+group "b" { vars = { text = "2" } }
+host "web-1" { config = ["./base"] }
+host "ci-1" {
+  ssh           = env("TEND_TEST_UNSET")
+  ssh_options   = ["-p", env("TEND_TEST_UNSET")]
+  sudo_password = env("TEND_TEST_UNSET")
+  config        = ["./base"]
+  vars          = { text = "v${env("TEND_TEST_UNSET")}" }
+}
+host "torn-1" {
+  groups = ["a", "b"]
+  config = ["./base"]
+}
+host "typo-1" {
+  config = ["./base"]
+  vars   = { txet = "x" }
+}
+host "broken-1" { config = ["./broken"] }
+host "broken-2" { config = ["./broken"] }`)
+	dir := filepath.Dir(path)
+	if err := os.Mkdir(filepath.Join(dir, "broken"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	broken := filepath.Join(dir, "broken/main.hcl")
+	if err := os.WriteFile(broken, []byte("file \"x\" { paht = host.hostname }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, stderr, err := runTend(t, "validate", "-f", path, "--on", "web-1, ci-1")
+	if err != nil || out != "The fleet is valid: 2 hosts.\n" || stderr != "" {
+		t.Errorf("%v: %s%s", err, out, stderr)
+	}
+	out, _, err = runTend(t, "validate", "-f", path, "--on", "web-1")
+	if err != nil || out != "The fleet is valid: 1 host.\n" {
+		t.Errorf("%v: %s", err, out)
+	}
+
+	out, stderr, err = runTend(t, "validate", "-f", path)
+	ee, ok := errors.AsType[*exitError](err)
+	if !ok || ee.code != 1 || ee.msg != "4 of 6 hosts failed: torn-1, typo-1, broken-1, broken-2" || out != "" {
+		t.Errorf("%v: %s", err, out)
+	}
+	for _, want := range []string{
+		"torn-1:\n  Error: torn-1 gets text from two groups:\n    \"1\"  a  " + path + ":1\n",
+		"\n\ntypo-1:\n  Error: " + path + ":17: typo-1: a value was given for variable \"txet\", which no config declares\n",
+		"\n\nbroken-1, broken-2:\n  Error: ",
+		"    on " + broken + " line 1, in file \"x\":\n",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("no %q in\n%s", want, stderr)
+		}
+	}
+	if strings.Contains(stderr, "web-1") || strings.Contains(stderr, "ci-1") {
+		t.Errorf("hosts without errors in\n%s", stderr)
+	}
+
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cancelled{syscall.SIGINT})
+	cmd := Root("")
+	cmd.SetArgs([]string{"validate", "-f", path})
+	if c, ok := errors.AsType[cancelled](cmd.ExecuteContext(ctx)); !ok || c.signal != syscall.SIGINT {
+		t.Error("Ctrl-C did not end it")
 	}
 }

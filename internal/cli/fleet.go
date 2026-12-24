@@ -22,8 +22,12 @@ import (
 // addFleet adds the flags of a command that can run on a whole fleet.
 func (f *flags) addFleet(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&f.fleet, "fleet", "f", "", "manage the hosts of a fleet file, instead of one host")
-	cmd.Flags().StringSliceVar(&f.on, "on", nil, "with a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas")
+	f.addOn(cmd)
 	cmd.Flags().IntVar(&f.parallel, "parallel", 10, "with a fleet file: how many hosts to work on at a time")
+}
+
+func (f *flags) addOn(cmd *cobra.Command) {
+	cmd.Flags().StringSliceVar(&f.on, "on", nil, "with a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas")
 }
 
 // checkFleet reports whether cmd runs on a fleet, and refuses flags that do
@@ -205,6 +209,37 @@ func (f *flags) factsFleet(ctx context.Context) error {
 	}
 	renderTrouble(os.Stderr, results, terminalWidth(os.Stderr))
 	return endedNaming(results, false)
+}
+
+// validateFleet checks the config of each selected host without connecting to
+// it, and prints on standard error what is wrong with them.
+func (f *flags) validateFleet(ctx context.Context) error {
+	hosts, err := f.hosts(nil)
+	if err != nil {
+		return err
+	}
+	providers, err := f.releases()
+	if err != nil {
+		return err
+	}
+	var results []*fleet.Result
+	for _, h := range hosts {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		c, diags := h.Config(nil, providers)
+		res := &fleet.Result{Host: h, Diags: diags, Files: c.Files}
+		if diags.HasErrors() {
+			res.Err = fleet.ErrConfig
+		}
+		results = append(results, res)
+	}
+	renderTrouble(os.Stderr, results, terminalWidth(os.Stderr))
+	if err := endedNaming(results, false); err != nil {
+		return err
+	}
+	fmt.Printf("The fleet is valid: %s.\n", hostCount(len(hosts)))
+	return nil
 }
 
 func hostsCmd() *cobra.Command {

@@ -28,9 +28,16 @@ func validateCmd() *cobra.Command {
 		Use:   "validate",
 		Short: "Check the config without a host: syntax, attributes, types and references",
 		Long: "Check the config without a host. Host facts, variables without a value and unset\n" +
-			"environment variables are treated as unknown, so everything else can be checked.",
+			"environment variables are treated as unknown, so everything else can be checked.\n" +
+			"With a fleet file, check that file and the config of each host in it, with the values\n" +
+			"that the host gets: there a variable without a value is an error. It connects to no host.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if onFleet, err := f.checkFleet(cmd); err != nil {
+				return err
+			} else if onFleet {
+				return f.validateFleet(cmd.Context())
+			}
 			if _, err := f.load(nil); err != nil {
 				return err
 			}
@@ -39,6 +46,8 @@ func validateCmd() *cobra.Command {
 		},
 	}
 	f.addConfig(cmd)
+	cmd.Flags().StringVarP(&f.fleet, "fleet", "f", "", "check a fleet file and the configs of its hosts, instead of one config")
+	f.addOn(cmd)
 	return cmd
 }
 

@@ -78,7 +78,7 @@ tend import <address> [id] [flags]
 
 ## `tend validate`
 
-Check the config without a host. Host facts, variables without a value and unset environment variables are treated as unknown, so everything else can be checked.
+Check the config without a host. Host facts, variables without a value and unset environment variables are treated as unknown, so everything else can be checked. With a fleet file, check that file and the config of each host in it, with the values that the host gets: there a variable without a value is an error. It connects to no host.
 
 ```sh frame="none"
 tend validate [flags]
@@ -89,6 +89,8 @@ tend validate [flags]
 | `-c, --config` | string, repeatable | Config directory; repeat to layer directories into one graph. Default `.` |
 | `--var` | string, repeatable | Set a variable: `--var name=value`, with a list, map or object as JSON (or set `TEND_VAR_name` in the environment) |
 | `--provider` | string, repeatable | Directory with the release of a provider that the config declares: `--provider name=./dir` |
+| `-f, --fleet` | string | Check a fleet file and the configs of its hosts, instead of one config |
+| `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
 
 ## `tend fmt`
 

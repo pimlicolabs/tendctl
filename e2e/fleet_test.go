@@ -713,6 +713,61 @@ func TestFleetSavedPlan(t *testing.T) {
 	})
 }
 
+// validate finds what is wrong with the config of a host without connecting to
+// any.
+func TestFleetValidate(t *testing.T) {
+	t.Parallel()
+	bin := t.TempDir()
+	ran := filepath.Join(bin, "ran")
+	for _, name := range []string{"ssh", "docker"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\necho \"$0 $*\" >> "+ran+"\nexit 255\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")}
+	const hosts = `
+group "all" { config = ["./base"] }
+host "web-1" {
+  ssh           = env("TEND_E2E_UNSET")
+  sudo_password = env("TEND_E2E_UNSET")
+  vars          = { text = env("TEND_E2E_UNSET") }
+}
+host "try-1" { container = "none" }
+`
+	fleet := filepath.Join(writeTree(t, map[string]string{
+		"base/main.hcl": fileConfig + "file \"facts\" {\n  path = \"/srv/${host.hostname}\"\n  content = join(\",\", keys(fleet.hosts))\n}\n",
+		"fleet.hcl":     hosts,
+	}), "fleet.hcl")
+	out, stderr, code := tend(t, env, "validate", "-f", fleet)
+	if code != 0 || out != "The fleet is valid: 2 hosts.\n" || stderr != "" {
+		t.Fatalf("exit %d: %s%s", code, out, stderr)
+	}
+
+	if err := os.WriteFile(fleet, []byte(hosts+"host \"db-1\" { vars = { txet = \"x\" } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, code = tend(t, env, "validate", "-f", fleet)
+	if want := "db-1:\n  Error: " + fleet + ":9: db-1: a value was given for variable \"txet\", which no config declares\n\nError: 1 of 3 hosts failed: db-1\n"; code != 1 || out != "" || stderr != want {
+		t.Fatalf("exit %d: %s%s\nwant %s", code, out, stderr, want)
+	}
+	if out, stderr, code := tend(t, env, "validate", "-f", fleet, "--on", "try-1"); code != 0 || out != "The fleet is valid: 1 host.\n" {
+		t.Fatalf("exit %d: %s%s", code, out, stderr)
+	}
+
+	// The configs are not read when the fleet file has errors.
+	if err := os.WriteFile(fleet, []byte(hosts+"hots \"db-1\" {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, code = tend(t, env, "validate", "-f", fleet)
+	has(t, stderr, "Error: "+fleet+":9: Unsupported block type\n", "\nError: the fleet file has errors\n")
+	if code != 1 || out != "" {
+		t.Fatalf("exit %d: %s%s", code, out, stderr)
+	}
+	if log, err := os.ReadFile(ran); err == nil {
+		t.Fatalf("it ran %s", log)
+	}
+}
+
 // The config of a host knows the providers given with --provider, and the host
 // gets their binaries: it is the provider there that finds no server.
 func TestFleetProvider(t *testing.T) {
