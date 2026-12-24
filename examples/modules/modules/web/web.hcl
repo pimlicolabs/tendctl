@@ -11,7 +11,7 @@ directory "sites" {
 }
 
 exec "config" {
-  command = "cat ${directory.sites.path}/* > ${directory.web.path}/web.conf"
+  command = "find ${directory.sites.path} -type f -exec cat {} + > ${directory.web.path}/web.conf"
   creates = "${directory.web.path}/web.conf"
   undo    = "rm -f ${directory.web.path}/web.conf"
 }
