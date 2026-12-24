@@ -3,10 +3,10 @@
 package graph
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strings"
 )
 
 // OnRemove says what happens to a resource that leaves the config.
@@ -42,44 +42,79 @@ type Import struct {
 	ID string `json:"id,omitempty"`
 }
 
-// Removed is the on_remove of a resource that is not in the graph. From is
-// its address, or that of a for_each block for all its instances.
+// Removed is the on_remove of resources that are not in the graph.
 type Removed struct {
+	// From is the address of a resource, or that of a for_each block or a
+	// module for all that is in it. A key it leaves out stands for every one.
 	From     string `json:"from"`
 	OnRemove string `json:"on_remove"`
+	// Declared is set for what the lifecycle of a block in a module says, which
+	// is in the config without this or any instance: a removed block for the
+	// module goes before it. OnRemove is empty when the lifecycle has none.
+	Declared bool `json:"declared,omitempty"`
 }
 
-// OnRemove returns the on_remove the graph has for a resource that left it,
-// or "": an entry for the address itself goes before one for its block.
-func (g *Graph) OnRemove(addr string) string {
-	for _, from := range Names(addr) {
-		for _, r := range g.Removed {
-			if r.From == from {
-				return r.OnRemove
-			}
+// RemovalRules are the Removed of a graph, in the order in which they decide.
+type RemovalRules []removalRule
+
+type removalRule struct {
+	Removed
+	from Address
+}
+
+// RemovalRules returns the rules in g.Removed.
+func (g *Graph) RemovalRules() RemovalRules {
+	var rs RemovalRules
+	for _, r := range g.Removed {
+		// Validate reports one that is not an address.
+		if from, err := ParseAddress(r.From); err == nil {
+			rs = append(rs, removalRule{r, from})
 		}
 	}
-	return ""
+	slices.SortStableFunc(rs, func(a, b removalRule) int { return a.from.compare(b.from) })
+	return rs
 }
 
-// Names returns the addresses that stand for the resource at addr in
-// DependsOn, TriggeredBy and Removed: its own and, for an instance of a
-// for_each block, such as file.app["x"], the block's, file.app.
-func Names(addr string) []string {
-	if block, _, instance := strings.Cut(addr, "["); instance {
-		return []string{addr, block}
+// OnRemove returns the on_remove of the resource at addr, which left the
+// graph and had last at the last apply, or "". The first of these decides:
+//
+//  1. an entry for the resource or its for_each block, the one with more keys
+//     first;
+//  2. an entry for a module it is in, the innermost first. What the resource's
+//     own lifecycle says to forget is forgotten even so: deleting a module
+//     must not take data that its author marked to stay;
+//  3. its own lifecycle: the config's while its block is declared, or last.
+func (rs RemovalRules) OnRemove(addr, last string) string {
+	at, err := ParseAddress(addr)
+	if err != nil {
+		return last
 	}
-	return []string{addr}
+	own := last
+	for _, r := range rs {
+		switch {
+		case !r.from.Covers(at):
+		case r.Declared:
+			own = r.OnRemove
+		case r.from.IsModule() && own == OnRemoveForget:
+			return own
+		default:
+			return r.OnRemove
+		}
+	}
+	return cmp.Or(own, last)
 }
 
-// Resource is one managed thing. Its address is "<type>.<name>".
+// Resource is one managed thing.
 type Resource struct {
-	Type string          `json:"type"`
-	Name string          `json:"name"`
-	Spec json.RawMessage `json:"spec"`
+	// Module is the address of the module the resource is in, such as
+	// module.site["blog"], or empty for one of the config that is run.
+	Module string          `json:"module,omitempty"`
+	Type   string          `json:"type"`
+	Name   string          `json:"name"`
+	Spec   json.RawMessage `json:"spec"`
 	// DependsOn lists addresses that must be applied before this resource,
-	// including those referenced in its spec. That of a for_each block
-	// stands for all its instances, here and in TriggeredBy.
+	// including those referenced in its spec. That of a for_each block or a
+	// module stands for all that is in it (Names), here and in TriggeredBy.
 	DependsOn []string `json:"depends_on,omitempty"`
 	// TriggeredBy lists addresses whose change during an apply fires this
 	// resource's trigger action (for example, restarting a service). A
@@ -100,8 +135,14 @@ type Lifecycle struct {
 	IgnoreChanges []string `json:"ignore_changes,omitempty"`
 }
 
-// Address returns the resource's address, "<type>.<name>".
-func (r Resource) Address() string { return r.Type + "." + r.Name }
+// Address returns the resource's address: "<type>.<name>", after that of its
+// module if it is in one.
+func (r Resource) Address() string {
+	if r.Module != "" {
+		return r.Module + "." + r.Type + "." + r.Name
+	}
+	return r.Type + "." + r.Name
+}
 
 // Ignores reports whether manual changes to attr are ignored.
 func (l Lifecycle) Ignores(attr string) bool {
@@ -141,6 +182,9 @@ func (g *Graph) Validate() error {
 		if r.Type == "" || r.Name == "" {
 			return fmt.Errorf("resource %q: type and name are required", r.Address())
 		}
+		if a, err := ParseAddress(r.Address()); err != nil || a.IsModule() {
+			return fmt.Errorf("resource %q: its type, name or module is not valid", r.Address())
+		}
 		if seen[r.Address()] {
 			return fmt.Errorf("duplicate resource %s", r.Address())
 		}
@@ -158,7 +202,10 @@ func (g *Graph) Validate() error {
 		}
 	}
 	for _, r := range g.Removed {
-		if !ValidOnRemove(r.OnRemove) {
+		if _, err := ParseAddress(r.From); err != nil {
+			return fmt.Errorf("removed: %w", err)
+		}
+		if !ValidOnRemove(r.OnRemove) && !(r.Declared && r.OnRemove == "") {
 			return fmt.Errorf("removed %s: %s", r.From, OnRemoveHelp)
 		}
 	}
@@ -177,12 +224,12 @@ func (g *Graph) Validate() error {
 // after everything it depends on or is triggered by.
 func (g *Graph) Order() ([]Resource, error) {
 	byAddr := make(map[string]Resource, len(g.Resources))
-	instances := map[string][]string{} // by their block's address
+	instances := map[string][]string{} // by the address of their block and modules
 	for _, r := range g.Resources {
 		addr := r.Address()
 		byAddr[addr] = r
-		for _, block := range Names(addr)[1:] {
-			instances[block] = append(instances[block], addr)
+		for _, n := range Names(addr)[1:] {
+			instances[n] = append(instances[n], addr)
 		}
 	}
 	const (
@@ -198,11 +245,11 @@ func (g *Graph) Order() ([]Resource, error) {
 		case done:
 			return nil
 		case visiting:
-			return fmt.Errorf("dependency cycle: %v", append(path, addr))
+			return fmt.Errorf("dependency cycle: %v", append(path[slices.Index(path, addr):], addr))
 		}
 		mark[addr] = visiting
-		// A block comes after its instances. An address that is neither a
-		// resource nor a block is reported by Validate.
+		// A block comes after its instances, and a module after what is in it.
+		// An address that is none of those is reported by Validate.
 		r, ok := byAddr[addr]
 		before := instances[addr]
 		if ok {

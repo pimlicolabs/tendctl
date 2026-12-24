@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -100,7 +101,7 @@ func TestExamples(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			g := load(t, src)
+			g := load(t, "main.hcl", src, nil)
 			if !slices.ContainsFunc(g.Resources, func(r graph.Resource) bool { return r.Type == typ.Name }) {
 				t.Errorf("the example has no %s resource", typ.Name)
 			}
@@ -108,16 +109,53 @@ func TestExamples(t *testing.T) {
 	}
 }
 
-// hclBlock matches a fenced HCL block, which may be indented in a list.
-var hclBlock = regexp.MustCompile("(?ms)^( *)```hcl[^\n]*\n(.*?)^ *```$")
+// fence matches a fenced block, which may be indented in a list: its language,
+// the file that its title names and its text.
+var fence = regexp.MustCompile("(?ms)^( *)```(\\w+)(?: title=\"([^\"]*)\")?[^\n]*\n(.*?)^ *```$")
 
-// TestConfigsInPages loads every config in the handwritten pages.
+// block is a fenced block in a page.
+type block struct{ page, lang, file, text string }
+
+// TestConfigsInPages loads every config in the handwritten pages, next to the
+// modules that they show.
 func TestConfigsInPages(t *testing.T) {
+	blocks := pageBlocks(t)
+	modules := map[string]string{}
+	for _, b := range blocks {
+		if !strings.HasPrefix(b.file, "modules/") {
+			continue
+		}
+		if _, ok := modules[b.file]; ok {
+			t.Errorf("%s shows %s again", b.page, b.file)
+		}
+		modules[b.file] = b.text
+	}
+	loaded := 0
+	for _, b := range blocks {
+		if b.lang != "hcl" {
+			continue
+		}
+		loaded++
+		file := "main.hcl"
+		if modules[b.file] != "" {
+			file = b.file // a module is a config of its own too
+		}
+		t.Run(b.page, func(t *testing.T) { load(t, file, b.text, modules) })
+	}
+	if loaded == 0 {
+		t.Fatal("found no configs")
+	}
+}
+
+// pageBlocks returns the fenced blocks of the handwritten pages. Their files are
+// relative to the directory of the config.
+func pageBlocks(t *testing.T) []block {
+	t.Helper()
 	generated, err := generate()
 	if err != nil {
 		t.Fatal(err)
 	}
-	loaded := 0
+	var out []block
 	err = filepath.WalkDir(content, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -133,27 +171,25 @@ func TestConfigsInPages(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		for _, m := range hclBlock.FindAllSubmatch(page, -1) {
-			lines := strings.Split(string(m[2]), "\n")
+		for _, m := range fence.FindAllSubmatch(page, -1) {
+			lines := strings.Split(string(m[4]), "\n")
 			for i := range lines {
 				lines[i] = strings.TrimPrefix(lines[i], string(m[1]))
 			}
-			loaded++
-			t.Run(rel, func(t *testing.T) { load(t, strings.Join(lines, "\n")) })
+			out = append(out, block{rel, string(m[2]), strings.TrimPrefix(string(m[3]), "config/"), strings.Join(lines, "\n")})
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded == 0 {
-		t.Fatal("found no configs")
-	}
+	return out
 }
 
 // load loads a config as a reader would copy it, on its own, next to the
-// files the documentation's configs read.
-func load(t *testing.T, src string) *graph.Graph {
+// files the documentation's configs read and the modules they call. It is in
+// file, and the directory of that is loaded.
+func load(t *testing.T, file, src string, modules map[string]string) *graph.Graph {
 	t.Helper()
 	src = strings.TrimSpace(src) + "\n"
 	if formatted := string(hclwrite.Format([]byte(src))); src != formatted {
@@ -164,8 +200,7 @@ func load(t *testing.T, src string) *graph.Graph {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	for name, content := range map[string]string{
-		"main.hcl":          src,
+	files := map[string]string{
 		"Caddyfile":         "example.com {\n}\n",
 		"Caddyfile.tmpl":    "${domain} {\n}\n",
 		"ada.pub":           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ada\n",
@@ -177,7 +212,14 @@ func load(t *testing.T, src string) *graph.Graph {
 		"setup.sh":          "#!/bin/bash\n",
 		"files/app/run.sh":  "#!/bin/sh\n",
 		"files/app/a/b.txt": "b\n",
-	} {
+
+		"modules/caddy/caddy.asc":      string(key),
+		"modules/docker/main.hcl":      "apt_package \"docker\" {\n  name = \"docker.io\"\n}\n",
+		"modules/ci_runner/runner.hcl": "variable \"token\" {}\n",
+	}
+	maps.Copy(files, modules)
+	files[file] = src
+	for name, content := range files {
 		path := filepath.Join(dir, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
@@ -189,13 +231,14 @@ func load(t *testing.T, src string) *graph.Graph {
 	t.Setenv("DATABASE_URL", "postgres://localhost/app")
 	t.Setenv("APP_DB_PASSWORD", "secret")
 	t.Setenv("GHCR_TOKEN", "secret")
+	t.Setenv("RUNNER_TOKEN", "secret")
 	byProvider, err := providers()
 	if err != nil {
 		t.Fatal(err)
 	}
 	res, diags := config.Load(config.Options{
-		Dirs:     []string{dir},
-		EnvVars:  map[string]string{"domain": "example.com"},
+		Dirs:     []string{filepath.Dir(filepath.Join(dir, file))},
+		EnvVars:  map[string]string{"domain": "example.com", "email": "ops@example.com", "upstream": "localhost:3000", "sites_dir": "/etc/caddy/sites"},
 		Registry: resources.Registry(),
 		Facts:    &facts.Facts{OS: facts.OS{ID: "ubuntu", VersionID: "24.04", Codename: "noble", Family: "debian"}, Arch: "amd64", User: "dev", Home: "/home/dev", SELinux: "enforcing"},
 		Providers: func(name string) (resource.Registry, error) {
@@ -207,6 +250,9 @@ func load(t *testing.T, src string) *graph.Graph {
 	})
 	if diags.HasErrors() {
 		t.Fatal(diags)
+	}
+	if err := res.Graph.Validate(); err != nil {
+		t.Fatal(err)
 	}
 	return res.Graph
 }

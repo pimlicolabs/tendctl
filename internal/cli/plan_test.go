@@ -54,3 +54,24 @@ Plan: 4 to create, 4 to replace, 2 to delete, 1 to forget, 1 undecided, 1 to imp
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
 	}
 }
+
+// What an apply forgot before it failed is said whether the plan has changes or
+// not: it decides what a removal leaves, and the next apply has it to drop.
+func TestRenderForgotten(t *testing.T) {
+	const note = "An apply that failed forgot directory.a, file.b. Until one finishes, tend keeps a note of that, so that no removal takes it along.\n"
+	forgotten := []string{"directory.a", "file.b"}
+	for _, tc := range []struct {
+		plan engine.Plan
+		want string
+	}{
+		{engine.Plan{Forgotten: forgotten}, "No changes: the host matches the config.\n" + note},
+		{engine.Plan{Forgotten: forgotten, Changes: []engine.Change{{Address: "directory.c", ID: "/c", Action: engine.Delete, Ownership: state.Owned}}},
+			"Changes:\n  - directory.c (/c), owned: deleted\n\nPlan: 1 to delete.\n" + note},
+	} {
+		var out strings.Builder
+		renderPlan(&out, &tc.plan)
+		if out.String() != tc.want {
+			t.Errorf("got\n%s\nwant\n%s", out.String(), tc.want)
+		}
+	}
+}

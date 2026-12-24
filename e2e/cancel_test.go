@@ -50,12 +50,21 @@ func sshRoute(dest, password string, opts []string) route {
 		func() target.Transport { return &target.SSH{Destination: dest, Options: opts} }}
 }
 
+// route is the way h.target reaches h.
+func (h *host) route() route {
+	if h.shared {
+		return sshRoute(os.Getenv("TEND_E2E_SSH"), os.Getenv("TEND_E2E_SUDO_PASSWORD"), strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS")))
+	}
+	container := h.target.(*target.Remote).Transport.(*target.Docker).Container
+	return route{[]string{"--container", container}, "/root/.cache/tend", nil, "", func() target.Transport { return &target.Docker{Container: container} }}
+}
+
 // routes are the ways to reach h: over SSH, as a user whose sudo asks for a
 // password, and a container over docker exec as well.
 func (h *host) routes() map[string]route {
 	h.t.Helper()
 	if h.shared {
-		return map[string]route{"ssh": sshRoute(os.Getenv("TEND_E2E_SSH"), os.Getenv("TEND_E2E_SUDO_PASSWORD"), strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS")))}
+		return map[string]route{"ssh": h.route()}
 	}
 	admin := "sudo"
 	if h.family == "rhel" {
@@ -79,7 +88,7 @@ ssh-keygen -A >/dev/null && mkdir -p /run/sshd && rm -f /run/nologin && /usr/sbi
 		h.t.Fatal(err)
 	}
 	return map[string]route{
-		"docker": {[]string{"--container", container}, "/root/.cache/tend", nil, "", func() target.Transport { return &target.Docker{Container: container} }},
+		"docker": h.route(),
 		"ssh": sshRoute("op@"+strings.TrimSpace(string(ip)), "let-me-in",
 			[]string{"-i", key, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"}),
 	}

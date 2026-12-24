@@ -53,12 +53,12 @@ directory "data" {
 ```
 
 - Expressions can use `var.<name>`, `local.<name>`, `host.<fact>` (`tend facts`
-  lists them, including network interfaces) and `<type>.<name>.<attribute>`; a
-  reference also orders the two resources. `host.os.family` is `"debian"` or
-  `"rhel"` (Fedora, RHEL and its rebuilds), for `when` on resources that only
-  one family has. `host.selinux` is `"enforcing"`, `"permissive"` or
-  `"disabled"`, for `when = host.selinux != "disabled"` on resources that need
-  SELinux.
+  lists them, including network interfaces), `<type>.<name>.<attribute>` and
+  `module.<name>.<output>`; a reference also orders the two resources.
+  `host.os.family` is `"debian"` or `"rhel"` (Fedora, RHEL and its rebuilds),
+  for `when` on resources that only one family has. `host.selinux` is
+  `"enforcing"`, `"permissive"` or `"disabled"`, for
+  `when = host.selinux != "disabled"` on resources that need SELinux.
 - A number written for a string attribute is its text (`content = 42` is
   `"42"`). A number written otherwise than it reads, such as `3.10` (the
   number 3.1), `0644` or `1.0`, is an error wherever it is, in a local, a
@@ -66,8 +66,15 @@ directory "data" {
   kept: quote it for text, as in `version = "3.10"`, or write the number
   as it reads.
 - `variable` blocks take values from `--var name=value` or the environment
-  (`TEND_VAR_<name>`); one without a default is required. `locals` blocks name
-  shared values.
+  (`TEND_VAR_<name>`); one without a default is required. With a `type`, such
+  as `list(string)`, a value that does not fit is an error, and lists and maps
+  are given as JSON. `locals` blocks name shared values.
+- A `module "caddy" { source = "./modules/caddy" }` block calls another config
+  directory, a module. Its other attributes set the module's variables, and the
+  caller sees only the module's `output` blocks: values, or resources to list in
+  `depends_on`, `triggered_by` and `triggers`. `for_each`, `when`, `depends_on`
+  and `triggers` work on a call as on a resource. A module cannot use `env`, and
+  reads files only from its own directory. `examples/modules` is one to try.
 - Meta-arguments on every resource: `when` (include it only if true),
   `for_each` (a map or a set of strings; `each.key`, `each.value`; instances
   are `type.name["key"]`), `depends_on`, `triggered_by` (react to a change
@@ -81,7 +88,8 @@ directory "data" {
   an attribute to a disabled resource is an error.
 - An `import` block (`to`, and `id` for a `cron_job`) takes over something
   already on the host as if tend had created it. A `removed` block (`from`,
-  `on_remove`) says what happens to an adopted resource that left the config.
+  `on_remove`) says what happens to an adopted resource, or to a whole module,
+  that left the config.
 - Functions read files next to the config (`file`, `templatefile`, `fileset`)
   and work on strings and collections. Configs cannot define functions.
 - Resource types cover files, packages, language packages, users and access,

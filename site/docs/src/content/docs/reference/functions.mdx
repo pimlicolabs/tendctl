@@ -9,6 +9,10 @@ Configs and the templates they render can call these functions. The set is
 fixed: a config cannot define its own. A parameter written `name...` takes any
 number of arguments.
 
+What a [module](/docs/guides/modules/#what-a-module-can-see) can call is less: it
+has no `env`, and the functions that take a path read only the module's own
+directory.
+
 ### `coalesce`
 
 `coalesce(vals...)`
@@ -67,7 +71,7 @@ distinct(["git", "jq", "git"])
 
 `env(name)`
 
-Returns the value of an environment variable on the machine running tend. Fails if it is unset.
+Returns the value of an environment variable on the machine running tend. Fails if it is unset. A module cannot call it: the call passes the value in.
 
 ```hcl
 env("DATABASE_URL")
@@ -77,7 +81,7 @@ env("DATABASE_URL")
 
 `file(path)`
 
-Returns the content of a file, relative to the config file's directory. Fails if it is not valid UTF-8: use filebase64 for binary files.
+Returns the content of a file, relative to the config file's directory. Fails if it is not valid UTF-8: use filebase64 for binary files. In a module this function, and every other that takes a path, reads only the module's own directory.
 
 ```hcl
 file("keys/docker.asc")

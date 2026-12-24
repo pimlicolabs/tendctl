@@ -62,7 +62,8 @@ type Record struct {
 	// Serial is the state's Serial when tend created or adopted the
 	// resource. Removal goes in reverse of it, so changes that overlap on
 	// the host, such as lines in one file, are deleted in the reverse order
-	// of being made.
+	// of being made. In State.Forgotten it is the Serial at which the record
+	// was forgotten.
 	Serial int `json:"serial"`
 }
 
@@ -74,6 +75,11 @@ type State struct {
 	Resources map[string]*Record `json:"resources"`
 	// Deposed holds records that were replaced and still need deleting.
 	Deposed []*Record `json:"deposed,omitempty"`
+	// Forgotten holds the records that an apply forgot, until one is done. tend
+	// manages none of them any more, but an apply that stops before leaves the
+	// next one to know what no removal may take along. What a later record is of
+	// is managed again, though it stays on this list as well.
+	Forgotten []*Record `json:"forgotten,omitempty"`
 	// Imports maps the addresses that `tend import` named, and the next
 	// apply takes over, to the import's ID.
 	Imports map[string]string `json:"imports,omitempty"`
@@ -91,11 +97,12 @@ func (s Store) path() string { return filepath.Join(s.Dir, "state.json") }
 func (s Store) journal() string { return filepath.Join(s.Dir, "state.journal") }
 
 // change is one line of the journal: the records it sets, nil for one it
-// removes, and the deposed records after it.
+// removes, the deposed records after it, and the record it forgets.
 type change struct {
 	Serial    int                `json:"serial"`
 	Resources map[string]*Record `json:"resources"`
 	Deposed   []*Record          `json:"deposed"`
+	Forgotten *Record            `json:"forgotten,omitempty"`
 }
 
 // DataDir is where resource types keep records of their own that reading
@@ -161,6 +168,9 @@ func (s Store) replay(st *State) error {
 				st.Resources[addr] = rec
 			}
 		}
+		if ch.Forgotten != nil {
+			st.Forgotten = append(st.Forgotten, ch.Forgotten)
+		}
 		st.Serial, st.Deposed = ch.Serial, ch.Deposed
 	}
 }
@@ -168,9 +178,20 @@ func (s Store) replay(st *State) error {
 // Commit saves the records at addrs as st holds them, removed when st has
 // none, and st's deposed records, by appending them to the journal: saving
 // after each resource costs what changed, not the whole state.
-func (s Store) Commit(st *State, addrs ...string) error {
+func (s Store) Commit(st *State, addrs ...string) error { return s.commit(st, nil, addrs...) }
+
+// Forget adds rec, which st no longer manages, to its forgotten records, and
+// commits that.
+func (s Store) Forget(st *State, rec *Record) error {
+	forgotten := *rec
+	forgotten.Serial = st.Serial
+	st.Forgotten = append(st.Forgotten, &forgotten)
+	return s.commit(st, &forgotten, rec.Address)
+}
+
+func (s Store) commit(st *State, forgotten *Record, addrs ...string) error {
 	st.Serial++
-	ch := change{Serial: st.Serial, Resources: map[string]*Record{}, Deposed: st.Deposed}
+	ch := change{Serial: st.Serial, Resources: map[string]*Record{}, Deposed: st.Deposed, Forgotten: forgotten}
 	for _, a := range addrs {
 		ch.Resources[a] = st.Resources[a]
 	}

@@ -255,13 +255,16 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		}
 	}
 	dropLeft()
+	late := pl.steps[len(pl.items)]
+	if len(late) == 0 {
+		st.Forgotten = nil
+	}
 	// Every change is in the journal: the whole state is written once, and
 	// the journal emptied. The items took over what `tend import` named.
 	st.Imports = nil
 	if err := e.Store.Save(st); err != nil {
 		return pl.plan, err
 	}
-	late := pl.steps[len(pl.items)]
 	if len(late) == 0 {
 		return pl.plan, e.pruneProviders(st)
 	}
@@ -271,46 +274,50 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		}
 	}
 	dropLeft()
+	st.Forgotten = nil
 	if err := e.Store.Save(st); err != nil {
 		return pl.plan, err
 	}
 	return pl.plan, e.pruneProviders(st)
 }
 
-// deleteRecord deletes (or forgets) a resource and removes its record, or
-// leaves that to the end of the apply (resource.Ctx.Left).
+// deleteRecord deletes a resource and removes its record, or leaves that to
+// the end of the apply (resource.Ctx.Left). One to forget only moves to the
+// state's forgotten records.
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
+	if pl.actions[recKey(rec)] == Forget {
+		drop(st, rec)
+		return e.Store.Forget(st, rec)
+	}
 	t := e.Registry[rec.Type]
-	if pl.actions[recKey(rec)] == Delete {
-		wanted := pl.release(c, t, rec)
-		c.Left = false
-		if why := pl.notIts(t, rec); why != "" {
-			c.Logf("not deleting what is at %s: %s", t.ConcealID(c, rec), why)
-		} else if err := t.Delete(c, rec); err != nil {
-			return fmt.Errorf("delete %s: %w", t.ConcealID(c, rec), err)
+	wanted := pl.release(c, t, rec)
+	unkeep := pl.keepForgotten(c)
+	c.Left = false
+	if why := pl.notIts(t, rec); why != "" {
+		c.Logf("not deleting what is at %s: %s", t.ConcealID(c, rec), why)
+	} else if err := t.Delete(c, rec); err != nil {
+		return fmt.Errorf("delete %s: %w", t.ConcealID(c, rec), err)
+	}
+	unkeep()
+	for _, p := range wanted {
+		delete(c.Leaving, p)
+	}
+	if c.Left {
+		pl.left = append(pl.left, rec)
+		if st.Resources[rec.Address] != nil {
+			return nil
 		}
-		for _, p := range wanted {
-			delete(c.Leaving, p)
-		}
-		if c.Left {
-			pl.left = append(pl.left, rec)
-			pl.deleted[rec] = true
-			if st.Resources[rec.Address] != nil {
-				return nil
-			}
-			// Replaced: back at its address until its replacement is
-			// recorded there, so the next plan replaces it again if that
-			// fails.
-			drop(st, rec)
-			st.Resources[rec.Address] = rec
-			return e.Store.Commit(st, rec.Address)
-		}
+		// Replaced: back at its address until its replacement is
+		// recorded there, so the next plan replaces it again if that
+		// fails.
+		drop(st, rec)
+		st.Resources[rec.Address] = rec
+		return e.Store.Commit(st, rec.Address)
 	}
 	drop(st, rec)
-	pl.deleted[rec] = true
 	// Its path is no longer one that a removal still to come deletes: what
 	// an archive puts there next is the archive's.
-	if t != nil && t.ClaimsPath && c.Leaving[rec.ID] {
+	if t.ClaimsPath && c.Leaving[rec.ID] {
 		for _, p := range pl.plan.names.of(rec.ID) {
 			delete(c.Leaving, p)
 			delete(c.Managed, p)
@@ -691,15 +698,14 @@ func takeLifecycles(st *state.State, g *graph.Graph, items []*item) []string {
 	for _, it := range items {
 		config[it.res.Address()] = it.res.Lifecycle
 	}
+	rules := g.RemovalRules()
 	var touched []string
 	for _, rec := range allRecords(st) {
 		lc, ok := config[rec.Address]
 		switch {
 		case !ok:
 			lc = rec.Lifecycle
-			if on := g.OnRemove(rec.Address); on != "" {
-				lc.OnRemove = on
-			}
+			lc.OnRemove = rules.OnRemove(rec.Address, lc.OnRemove)
 		case st.Resources[rec.Address] != rec:
 			on := lc.OnRemove
 			lc = rec.Lifecycle

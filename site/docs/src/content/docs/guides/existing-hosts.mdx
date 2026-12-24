@@ -35,7 +35,9 @@ removed {
 
 `"forget"` leaves the resource on the host and drops it from tend's state.
 `"delete"` deletes it. The block does nothing on a host without the resource, so
-it can stay in a config that several hosts share.
+it can stay in a config that several hosts share. For a
+[module](/docs/guides/modules/#take-over-or-remove-a-module) that left, one block
+with `from = module.<name>` covers everything in it.
 
 To decide ahead, while the resource is still in the config, set
 [`on_remove`](/docs/reference/meta-arguments/#on_remove) in its `lifecycle`

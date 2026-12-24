@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -19,14 +18,18 @@ type Imported struct {
 	Pending bool `json:"pending,omitempty"`
 }
 
-// Import makes the resource of g at imp.To, or every instance of that
-// for_each block, tend's own on this host, as an import in the graph does on
-// every host. It changes only the state: one tend adopted becomes owned at
-// once, and one tend does not manage yet, or no longer finds because it lost
-// the ID tend gave it (resource.Matcher), waits for the next apply, whose
-// plan shows it.
+// Import makes the resource of g at imp.To tend's own on this host, as an
+// import in the graph does on every host. A key that the address leaves out
+// stands for every instance of the for_each block, or copy of the module. It
+// changes only the state: one tend adopted becomes owned at once, and one tend
+// does not manage yet, or no longer finds because it lost the ID tend gave it
+// (resource.Matcher), waits for the next apply, whose plan shows it.
 func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) ([]Imported, error) {
 	if err := g.Validate(); err != nil {
+		return nil, err
+	}
+	to, err := graph.ParseAddress(imp.To)
+	if err != nil {
 		return nil, err
 	}
 	unlock, err := e.Store.Lock()
@@ -48,11 +51,18 @@ func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 	var out []Imported
 	for _, r := range g.Resources {
 		addr := r.Address()
-		if addr != imp.To && !strings.HasPrefix(addr, imp.To+"[") {
+		at, err := graph.ParseAddress(addr)
+		if err != nil {
+			return nil, err
+		}
+		if !to.Covers(at) {
 			continue
 		}
-		if imp.ID != "" && addr != imp.To {
-			return nil, fmt.Errorf("%s has for_each: name one instance, such as %s, to import by id", imp.To, addr)
+		if to.IsModule() {
+			return nil, fmt.Errorf("%s is a module: import its resources one by one, such as %s", to, addr)
+		}
+		if imp.ID != "" && addr != to.String() {
+			return nil, fmt.Errorf("%s has for_each: name one instance, such as %s, to import by id", to, addr)
 		}
 		t, ok := e.Registry[r.Type]
 		if !ok {
@@ -91,7 +101,7 @@ func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 		out = append(out, Imported{Address: addr, Pending: pending})
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("%s is not in the config, or not on this host (when)", imp.To)
+		return nil, fmt.Errorf("%s is not in the config, or not on this host (when)", to)
 	}
 	return out, e.Store.Save(st)
 }

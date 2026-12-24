@@ -62,7 +62,7 @@ func (e *Engine) withProviders(st *state.State) (_ *Engine, end func(), err erro
 	}
 	recs := allRecords(st)
 	slices.SortStableFunc(recs, func(a, b *state.Record) int { return cmp.Compare(b.Serial, a.Serial) })
-	for _, rec := range recs {
+	for _, rec := range append(recs, st.Forgotten...) {
 		if rec.Provider == "" || with.Registry[rec.Type] != nil {
 			continue
 		}

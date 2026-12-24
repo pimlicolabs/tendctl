@@ -53,6 +53,7 @@ export default defineConfig({
 					label: 'Guides',
 					items: [
 						'guides/writing-configs',
+						'guides/modules',
 						'guides/files',
 						'guides/packages',
 						'guides/users-and-access',

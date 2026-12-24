@@ -1,0 +1,365 @@
+---
+title: Modules
+description: Describe a part of a host once, then use it in any config, as often as you need.
+---
+
+A module is a config directory that another config calls, with inputs and
+outputs. Describe Caddy, a site or a database once, then use it on every host.
+It does the job of a Terraform module or an Ansible role.
+
+## Write a module
+
+Any directory with `*.hcl` files can be a module; nothing marks it as one. This
+one installs Caddy from its own repository, and keeps the key and the template
+next to it:
+
+```text
+config/
+├── main.hcl
+└── modules/
+    └── caddy/
+        ├── caddy.hcl
+        ├── caddy.asc         # the repository's signing key
+        └── Caddyfile.tmpl
+```
+
+```hcl title="config/modules/caddy/caddy.hcl"
+variable "email" {
+  description = "Account for Let's Encrypt."
+}
+
+apt_repository "caddy" {
+  name  = "caddy"
+  url   = "https://dl.cloudsmith.io/public/caddy/stable/deb/debian"
+  suite = "any-version"
+  key   = file("caddy.asc")
+}
+
+apt_package "caddy" {
+  name       = "caddy"
+  depends_on = [apt_repository.caddy]
+}
+
+directory "sites" {
+  path       = "/etc/caddy/sites"
+  depends_on = [apt_package.caddy]
+}
+
+file "caddyfile" {
+  path = "/etc/caddy/Caddyfile"
+  content = templatefile("Caddyfile.tmpl", {
+    email = var.email
+    sites = directory.sites.path
+  })
+  validate = "caddy validate --adapter caddyfile --config %s"
+}
+
+systemd_service "caddy" {
+  name           = "caddy"
+  trigger_action = "reload"
+  triggered_by   = [file.caddyfile]
+  depends_on     = [apt_package.caddy]
+}
+
+output "sites_dir" {
+  description = "Put one file here for each site."
+  value       = directory.sites.path
+}
+
+output "service" {
+  description = "Reloads Caddy when it is triggered."
+  value       = systemd_service.caddy
+}
+```
+
+```text title="config/modules/caddy/Caddyfile.tmpl"
+{
+  email ${email}
+}
+
+import ${sites}/*
+```
+
+Its variables are its inputs. Its `output` blocks are all that a caller sees of
+it, so you can rename everything else later without breaking anyone.
+
+## Call it
+
+```hcl title="config/main.hcl"
+module "caddy" {
+  source = "./modules/caddy"
+  email  = "ops@example.com"
+}
+```
+
+`source` is the module's directory, relative to this file. Every other attribute
+sets the variable of that name. In the plan, the module's resources have the
+call in front of their names:
+
+```text
+Changes:
+  + module.caddy.apt_repository.caddy (caddy)
+  + module.caddy.apt_package.caddy (caddy)
+  + module.caddy.directory.sites (/etc/caddy/sites)
+  + module.caddy.file.caddyfile (/etc/caddy/Caddyfile)
+  + module.caddy.systemd_service.caddy (caddy.service)
+      enabled: (none) → true
+      running: (none) → true
+
+Plan: 5 to create.
+```
+
+To use a module from another repository, copy it or add it as a git submodule.
+A plan then never has to fetch anything, and a change to the module shows up in
+review.
+
+## Use its outputs
+
+```hcl title="config/main.hcl"
+module "caddy" {
+  source = "./modules/caddy"
+  email  = "ops@example.com"
+}
+
+file "status" {
+  path     = "${module.caddy.sites_dir}/status"
+  content  = "status.example.com {\n  respond OK\n}\n"
+  triggers = [module.caddy.service]
+}
+```
+
+`sites_dir` is a value, for any expression. `service` is a resource: list it in
+`triggers`, `triggered_by` or `depends_on`, or read its attributes, as in
+`module.caddy.service.name`.
+
+The file is written after Caddy's directory exists, and Caddy reloads after it.
+That works because an output brings along only the resources its value comes
+from: the file waits for the directory, not for the whole module. To wait for
+all of it, say `depends_on = [module.caddy]`.
+
+## Make copies
+
+A site is a file in Caddy's directory. This module writes one:
+
+```hcl title="config/modules/site/site.hcl"
+variable "domain" {}
+
+variable "upstream" {
+  description = "Where the app listens."
+}
+
+variable "aliases" {
+  type    = list(string)
+  default = []
+}
+
+variable "sites_dir" {}
+
+file "vhost" {
+  path = "${var.sites_dir}/${var.domain}"
+  content = templatefile("site.tmpl", {
+    names    = concat([var.domain], var.aliases)
+    upstream = var.upstream
+  })
+}
+```
+
+```text title="config/modules/site/site.tmpl"
+${join(", ", names)} {
+  reverse_proxy ${upstream}
+}
+```
+
+A call that passes something else than a list of strings as `aliases` fails at
+that line. A variable without a
+[`type`](/docs/reference/config-language/#variable) takes any value.
+
+With `for_each`, a call makes one copy per key:
+
+```hcl title="config/main.hcl"
+module "caddy" {
+  source = "./modules/caddy"
+  email  = "ops@example.com"
+}
+
+module "site" {
+  source = "./modules/site"
+  for_each = {
+    blog = "localhost:3000"
+    shop = "localhost:3100"
+  }
+
+  domain    = "${each.key}.example.com"
+  upstream  = each.value
+  sites_dir = module.caddy.sites_dir
+  triggers  = [module.caddy.service]
+}
+```
+
+Take `shop` out of the map, and that copy leaves the host:
+
+```text
+Changes:
+  - module.site["shop"].file.vhost (/etc/caddy/sites/shop.example.com), owned: deleted
+  ! module.caddy.systemd_service.caddy (caddy.service), triggered by module.site["shop"].file.vhost
+
+Plan: 1 to delete, 1 to trigger.
+```
+
+All copies are on one host. Build every path and name in such a module from its
+variables, as `vhost` does, or two copies claim the same thing.
+
+To use something of every copy, make it an output of the module. If `site` had an
+output `url`, `join("\n", module.site[*].url)` would be the list of them, in the
+order of the keys. For the keys as well, use a `for`, which reads all outputs of
+every copy: `[for name, site in module.site : "${name}: ${site.url}"]`.
+
+## Trigger across the edge
+
+- **Something in a module,** from outside: list an output that is a resource, as
+  `file.status` does above. `triggers = [module.caddy]` is an error, because tend
+  can't tell which of its resources should react.
+- **Something outside,** from a module: set `triggers` on the call, as
+  `module "site"` does. A change to anything in the module triggers what it lists.
+
+When callers need to reload a service for one change and restart it for another,
+give the module two outputs: the service, which reloads, and an `exec` that
+restarts it. With `unless = "true"`, an `exec` runs only when it is triggered.
+
+## Share what two modules need
+
+One thing on the host has one resource in the whole config. When two modules
+both install `curl`, the plan fails:
+
+```text
+Error: module.docker.apt_package.curl and module.runner.apt_package.curl both manage apt_package "curl": keep one
+```
+
+Take it out of the modules, and declare it once in the config that calls them:
+
+```hcl
+apt_package "curl" {
+  name = "curl"
+}
+
+module "docker" {
+  source     = "./modules/docker"
+  depends_on = [apt_package.curl]
+}
+
+module "runner" {
+  source     = "./modules/ci_runner"
+  when       = host.hostname == "build-1"
+  token      = env("RUNNER_TOKEN")
+  depends_on = [apt_package.curl, module.docker]
+}
+```
+
+`depends_on` puts everything in a module after what it lists, and `when` leaves
+the whole module out where it is false.
+
+A module can also leave the choice to its caller, with a variable that the
+package's `when` uses.
+
+## Take over or remove a module
+
+What tend created for a module is deleted when the call leaves the config, when
+its `when` turns false, or when a key leaves its `for_each`. What tend
+[adopted](/docs/how-it-works/#ownership) needs a decision, and one `removed`
+block can make it for the whole module:
+
+```hcl
+module "caddy" {
+  source = "./modules/caddy"
+  email  = "ops@example.com"
+}
+
+# Caddy was installed by hand here: make it tend's own.
+import {
+  to = module.caddy.apt_package.caddy
+}
+
+# The call for the old site is gone. Leave its files.
+removed {
+  from      = module.legacy_site
+  on_remove = "forget"
+}
+```
+
+`import` takes one resource of a module, or one `for_each` block. Both blocks
+belong in the config that is run, not in a module: they are about what is on a
+host, which the module's author can't know.
+
+## Move a config into a module
+
+Move the files into a directory, and call it. tend recognizes the same packages
+and files under their new names, so nothing on the host is touched:
+
+```text
+Changes:
+  > module.caddy.apt_repository.caddy (caddy), moved from apt_repository.caddy
+  > module.caddy.apt_package.caddy (caddy), moved from apt_package.caddy
+  > module.caddy.directory.sites (/etc/caddy/sites), moved from directory.sites
+  > module.caddy.file.caddyfile (/etc/caddy/Caddyfile), moved from file.caddyfile
+  > module.caddy.systemd_service.caddy (caddy.service), moved from systemd_service.caddy
+
+Plan: 5 to move.
+```
+
+The same happens when you rename a call, or move a resource from one module to
+another.
+
+## What a module can see
+
+A module sees its own variables, locals and resources, the outputs of modules it
+calls, and `host`. It does not see the names of its caller, and `--var` and
+`TEND_VAR_<name>` do not set its variables.
+
+Nor does it see the machine that runs tend. `env` is an error in a module, and
+`file`, `templatefile` and the other functions that take a path read only the
+module's own directory. The call passes the rest in, as it does with
+`token = env("RUNNER_TOKEN")` above. So a call shows everything that goes in, and
+a module that someone else wrote can't pick up the secrets of your CI. What it
+does on the host, it still does as root: read it before you use it.
+
+A caller can't change what is in a module either: what should vary has to be a
+variable. `lifecycle` can't vary, since its values are literals, so the module's
+author decides it.
+
+Modules can call modules, with a `source` relative to their own file. A module
+that uses the types of a [provider](/docs/guides/providers/) declares that
+provider itself.
+
+## Try a module by itself
+
+A module is a config, so every command takes it with `-c`. Flags set its
+variables, with lists and maps as JSON:
+
+```sh
+tend validate -c config/modules/caddy
+
+tend test -c config/modules/site \
+  --var domain=example.test --var 'aliases=["www.example.test"]' \
+  --var upstream=localhost:3000 --var sites_dir=/etc
+```
+
+Use a container or a spare host for this. What `-c` names is all that tend should
+manage there, so on a host with another config, the plan removes the rest.
+
+`tend validate -c config/` also checks the modules that the config calls. `tend
+fmt` formats only the directories that `-c` names, so name each module:
+
+```sh
+tend fmt -c config/ -c config/modules/caddy -c config/modules/site
+```
+
+## Modules or layers
+
+[Layers](/docs/guides/writing-configs/#layer-directories) split the config of one
+host: the directories share all names, and each is there once. A module has names
+of its own, takes inputs, and can be called many times. Use layers for a base and
+what each person adds to it, and a module for what several configs need, or one
+config needs more than once.
+
+[`examples/modules`](https://github.com/pimlicolabs/tendctl/tree/main/examples/modules)
+is a small config that calls two modules, to try with `tend test`.

@@ -42,6 +42,27 @@ tend plan -c config/ --var domain=example.com
 TEND_VAR_domain=example.com tend plan -c config/
 ```
 
+Give a variable a [`type`](/docs/reference/config-language/#variable) to take
+more than text:
+
+```hcl
+variable "tools" {
+  type    = list(string)
+  default = ["curl", "git"]
+}
+
+apt_package "tools" {
+  for_each = var.tools
+  name     = each.key
+}
+```
+
+On the command line and in the environment, a list or a map is JSON:
+
+```sh
+tend plan -c config/ --var 'tools=["curl", "jq"]'
+```
+
 ## Fill in templates
 
 `templatefile` renders a file next to the config, with the variables you pass:
@@ -134,6 +155,12 @@ file "ada_site" {
   triggers = [systemd_service.caddy]
 }
 ```
+
+## Reuse a part of a config
+
+To use the same files for several sites, or in several configs, with different
+inputs, make them a [module](/docs/guides/modules/). A config calls it by its
+directory, once or many times.
 
 ## Check your work
 

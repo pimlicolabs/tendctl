@@ -27,7 +27,9 @@ type Ctx struct {
 	// config whose removal deletes them. A directory that purges unmanaged
 	// entries keeps these. A path that leads through a symlink is in it as
 	// written, as resolved (RealEntry), and under each directory that a
-	// resource manages by another path; so are those in Leaving.
+	// resource manages by another path; so are those in Leaving. While a
+	// record is deleted, the paths of what the plan forgets are in it as well:
+	// that removal leaves them.
 	Managed map[string]bool
 	// Secret holds the paths of files whose content a resource in the
 	// config, or the spec a record was last applied with, hides from plans

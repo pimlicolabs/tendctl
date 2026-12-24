@@ -29,13 +29,15 @@ type absentHost struct {
 }
 
 // pkgImpl is a type that brings files along: applying a package makes
-// entries (mkTree) in dir. It counts the times a trigger fired.
+// entries (mkTree) in dir. It counts the times a trigger fired. While stuck, it
+// cannot be removed.
 type pkgImpl struct {
 	t         *testing.T
 	dir       string
 	brings    []string
 	installed map[string]string
 	fired     int
+	stuck     bool
 }
 
 type pkgSpec struct {
@@ -72,6 +74,9 @@ func (p *pkgImpl) Update(c *resource.Ctx, s *pkgSpec, _ pkgObserved, _ struct{})
 }
 
 func (p *pkgImpl) Delete(_ *resource.Ctx, s *pkgSpec, _ struct{}) error {
+	if p.stuck {
+		return errors.New("stuck")
+	}
 	delete(p.installed, s.Name)
 	return nil
 }

@@ -12,7 +12,7 @@ func rec(addr string) *Record {
 	return &Record{Address: addr, Type: "kv", ID: addr, Ownership: Owned, Spec: []byte(`{"key":"` + addr + `"}`)}
 }
 
-// addrs lists the state's resources and deposed records.
+// addrs lists the state's resources, then its deposed and forgotten records.
 func addrs(t *testing.T, s Store) string {
 	t.Helper()
 	st, err := s.Load()
@@ -26,6 +26,9 @@ func addrs(t *testing.T, s Store) string {
 	slices.Sort(out)
 	for _, r := range st.Deposed {
 		out = append(out, "deposed "+r.Address)
+	}
+	for _, r := range st.Forgotten {
+		out = append(out, "forgotten "+r.Address)
 	}
 	return strings.Join(out, " ")
 }
@@ -56,7 +59,8 @@ func TestCommitAndSave(t *testing.T) {
 	}
 
 	// A commit writes the records it names, not the whole state: a move,
-	// a replace that deposes, a delete.
+	// a replace that deposes, a forget, which is on the list from then on but
+	// written once, and a create.
 	st.Resources["c"] = st.Resources["b"]
 	delete(st.Resources, "b")
 	if err := s.Commit(st, "b", "c"); err != nil {
@@ -67,11 +71,13 @@ func TestCommitAndSave(t *testing.T) {
 	if err := s.Commit(st, "a"); err != nil {
 		t.Fatal(err)
 	}
+	was, serial := st.Deposed[0], st.Serial
 	st.Deposed = nil
-	if err := s.Commit(st, "a"); err != nil {
+	if err := s.Forget(st, was); err != nil {
 		t.Fatal(err)
 	}
 	st.Resources["a"] = rec("a")
+	st.Resources["a"].Serial = st.Serial
 	if err := s.Commit(st, "a"); err != nil {
 		t.Fatal(err)
 	}
@@ -85,11 +91,18 @@ func TestCommitAndSave(t *testing.T) {
 	if n := strings.Count(string(journal), "\n"); n != 4 {
 		t.Fatalf("%d journal lines", n)
 	}
-	if got := addrs(t, s); got != "a c" {
+	if got := addrs(t, s); got != "a c forgotten a" {
 		t.Fatalf("got %s", got)
 	}
-	if loaded, _ := s.Load(); loaded.Serial != st.Serial {
+	if n := strings.Count(string(journal), `"forgotten":`); n != 1 {
+		t.Fatalf("the forgotten record is in %d journal lines", n)
+	}
+	loaded, _ := s.Load()
+	if loaded.Serial != st.Serial {
 		t.Fatalf("serial %d, want %d", loaded.Serial, st.Serial)
+	}
+	if got := loaded.Forgotten[0].Serial; got != serial || got >= loaded.Resources["a"].Serial {
+		t.Fatalf("forgotten at %d, want %d, before %d", got, serial, loaded.Resources["a"].Serial)
 	}
 }
 

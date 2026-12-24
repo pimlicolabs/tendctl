@@ -8,6 +8,10 @@ description: The functions configs and templates can call.
 Configs and the templates they render can call these functions. The set is
 fixed: a config cannot define its own. A parameter written `name...` takes any
 number of arguments.
+
+What a [module](/docs/guides/modules/#what-a-module-can-see) can call is less: it
+has no `env`, and the functions that take a path read only the module's own
+directory.
 {{range .}}
 ### `{{.Name}}`
 

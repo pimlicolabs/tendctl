@@ -258,9 +258,12 @@ func (e *Engine) pathNames(c *resource.Ctx, items []*item, st *state.State) path
 	for _, it := range items {
 		add(it.typ.ClaimsPath, it.id, it.paths)
 	}
-	for _, rec := range allRecords(st) {
+	for _, rec := range append(allRecords(st), st.Forgotten...) {
 		if t, ok := e.Registry[rec.Type]; ok {
 			add(t.ClaimsPath, rec.ID, recordPaths(c, t, rec))
+			if at := t.MadeAt(rec.Data); at != "" && n.real[at] == "" {
+				add(false, "", []string{at})
+			}
 			n.records[rec] = recordRealID(t, rec)
 		}
 	}
@@ -436,4 +439,29 @@ func (pl *planned) release(c *resource.Ctx, t *resource.Type, rec *state.Record)
 		}
 	}
 	return released
+}
+
+// keepForgotten puts what the plan forgets among the paths that stay, for one
+// delete, and returns what takes it out again: only a removal leaves it alone,
+// not a directory that purges what nothing in the config manages.
+func (pl *planned) keepForgotten(c *resource.Ctx) (undo func()) {
+	var managed, leaving []string
+	for _, p := range pl.forgotten {
+		if !c.Managed[p] {
+			c.Managed[p] = true
+			managed = append(managed, p)
+		}
+		if c.Leaving[p] {
+			delete(c.Leaving, p)
+			leaving = append(leaving, p)
+		}
+	}
+	return func() {
+		for _, p := range managed {
+			delete(c.Managed, p)
+		}
+		for _, p := range leaving {
+			c.Leaving[p] = true
+		}
+	}
 }

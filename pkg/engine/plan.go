@@ -4,8 +4,11 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -112,6 +115,9 @@ type Plan struct {
 	// Unrecorded lists the resources that need no change on the host, but
 	// whose record an apply updates, such as with a new on_remove.
 	Unrecorded []string `json:"unrecorded,omitempty"`
+	// Forgotten lists what an apply forgot before it failed. No removal takes
+	// it along, and an apply that finishes drops the note of it.
+	Forgotten []string `json:"forgotten,omitempty"`
 	// names is for the apply that made the plan: links can change during it.
 	names pathNames
 }
@@ -131,8 +137,8 @@ func (p *Plan) Err() error {
 // Empty reports whether the plan changes nothing on the host.
 func (p *Plan) Empty() bool { return len(p.Changes) == 0 }
 
-// Done reports whether an apply would do nothing, not even update a record.
-func (p *Plan) Done() bool { return p.Empty() && len(p.Unrecorded) == 0 }
+// Done reports whether an apply would do nothing, not even update the state.
+func (p *Plan) Done() bool { return p.Empty() && len(p.Unrecorded)+len(p.Forgotten) == 0 }
 
 // HasDrift reports whether anything was changed outside tend.
 func (p *Plan) HasDrift() bool { return len(p.Drift) > 0 }
@@ -226,8 +232,11 @@ type planned struct {
 	// decided reports whether the config says what happens to a record that
 	// is removed.
 	decided func(*state.Record) bool
-	deleted map[*state.Record]bool
 	left    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
+	// forgotten holds the paths of what the plan forgets, or an apply that
+	// failed later did (state.State.Forgotten), by all their names: no removal
+	// takes them along.
+	forgotten []string
 }
 
 // holds reports whether a resource in the config has path on the host by
@@ -332,7 +341,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	// onRemove is the on_remove that decides about a record whose resource
 	// is removed or replaced: the config's, in the resource itself or a
-	// removed block, before the one it had at the last apply.
+	// removed block, before the one it had at the last apply
+	// (graph.RemovalRules).
+	rules := g.RemovalRules()
 	onRemove := func(rec *state.Record) string {
 		if double[rec] {
 			return graph.OnRemoveForget
@@ -340,32 +351,54 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		if it := byAddr[rec.Address]; it != nil {
 			return it.res.Lifecycle.OnRemove
 		}
-		if on := g.OnRemove(rec.Address); on != "" {
-			return on
-		}
-		return rec.Lifecycle.OnRemove
+		return rules.OnRemove(rec.Address, rec.Lifecycle.OnRemove)
 	}
 	forgets := func(rec *state.Record) bool { return onRemove(rec) == graph.OnRemoveForget }
-	// What is forgotten is to stay on the host, which a resource that is to be
-	// absent above it would not let it.
-	for _, rec := range allRecords(st) {
-		if t, ok := e.Registry[rec.Type]; !ok || !t.ClaimsPath || !forgets(rec) || ids[rec.Type+" "+rec.ID] != "" || e.wasAbsent(rec) {
+	// earlier holds what an apply that failed forgot, and nothing manages again.
+	earlier := e.stillForgotten(items, st, names)
+	// What is forgotten stays on the host: no removal takes it along. A setting
+	// keeps no object, but the files it wrote stay. The removal of a path in
+	// holds, as resolved, keeps that path for what is forgotten there or in it.
+	// What is forgotten stays where it was made: a link on the way to its path
+	// can lead elsewhere since, as when a failed apply moved it.
+	forgotten, holds := map[string]bool{}, map[string]bool{}
+	leave := slices.DeleteFunc(allRecords(st), func(rec *state.Record) bool { return !forgets(rec) || ids[rec.Type+" "+rec.ID] != "" })
+	for _, rec := range append(leave, earlier...) {
+		t, ok := e.Registry[rec.Type]
+		if !ok || e.wasAbsent(rec) {
 			continue
 		}
-		for _, it := range items {
-			if it.absent && names.within(rec.ID, it.id) {
-				return nil, fmt.Errorf("%s keeps %s absent, but %s leaves %s on the host (on_remove = \"forget\"): delete that too, or drop %s", it.res.Address(), it.id, rec.Address, rec.ID, it.res.Address())
+		for _, p := range madePaths(c, t, rec) {
+			if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) {
+				continue
 			}
+			// A resource that is to be absent above it would not let it stay.
+			if t.ClaimsPath && forgets(rec) {
+				for _, it := range items {
+					if it.absent && names.within(p, it.id) {
+						return nil, fmt.Errorf("%s keeps %s absent, but %s leaves %s on the host (on_remove = \"forget\"): delete that too, or drop %s", it.res.Address(), it.id, rec.Address, p, it.res.Address())
+					}
+				}
+			}
+			names.mark(forgotten, p)
+			for dir := names.real[p]; dir != "/" && !holds[dir]; dir = filepath.Dir(dir) {
+				holds[dir] = true
+			}
+		}
+		key := rec.Type + " " + rec.ID
+		if spec, err := t.Decode(rec.Spec); err == nil && c.Declared[key] == nil && !t.IsSetting(c, spec) {
+			c.Declared[key], c.Forgotten[key] = spec, true
 		}
 	}
 	// A path whose record leaves the config, and whose removal deletes it, is
 	// left to that record: a purging directory must not delete it too. A
 	// path that is forgotten is not managed: the record runs first, then the
-	// purge deletes what it left, in the same apply. A path only records
-	// leaving the config hold is also in c.Leaving: their removal deletes
-	// it, so it keeps no directory above it in place. Records an item goes on
-	// with have its path, so they add nothing, and neither does one that kept
-	// its path clear: its removal deletes nothing.
+	// purge deletes what it left, in the same apply. Nor is one whose removal
+	// keeps it (holds). A path only records leaving the config hold is also in
+	// c.Leaving: their removal deletes it, so it keeps no directory above it in
+	// place. Records an item goes on with have its path, so they add nothing,
+	// and neither does one that kept its path clear: its removal deletes
+	// nothing.
 	c.Leaving, c.Absent = map[string]bool{}, map[string]bool{}
 	for _, it := range items {
 		for _, p := range it.paths {
@@ -376,22 +409,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 	for _, rec := range allRecords(st) {
-		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath && !forgets(rec) && !e.wasAbsent(rec) {
-			if !c.Managed[rec.ID] {
-				names.mark(c.Leaving, rec.ID)
-			}
-			names.mark(c.Managed, rec.ID)
+		t, ok := e.Registry[rec.Type]
+		if !ok || !t.ClaimsPath || forgets(rec) || e.wasAbsent(rec) || c.Managed[rec.ID] || holds[names.records[rec]] {
+			continue
 		}
-	}
-	// What is forgotten stays on the host as well: no removal takes
-	// it along. A setting keeps no object.
-	for _, rec := range allRecords(st) {
-		key := rec.Type + " " + rec.ID
-		if t, ok := e.Registry[rec.Type]; ok && forgets(rec) && c.Declared[key] == nil {
-			if spec, err := t.Decode(rec.Spec); err == nil && !t.IsSetting(c, spec) {
-				c.Declared[key], c.Forgotten[key] = spec, true
-			}
-		}
+		names.mark(c.Leaving, rec.ID)
+		names.mark(c.Managed, rec.ID)
 	}
 	// What a spec hid when it was last applied is on the host until the
 	// next apply, which the plan's diffs show: it stays hidden while its
@@ -403,7 +426,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// last apply managed them, so drift is read as if it still did (readSince);
 	// declared is what c.Declared lacks of it.
 	kept, declared := map[string]bool{}, map[string]any{}
-	for _, rec := range allRecords(st) {
+	for _, rec := range append(allRecords(st), st.Forgotten...) {
 		t, ok := e.Registry[rec.Type]
 		if !ok {
 			continue
@@ -456,11 +479,16 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		// A path held until now by a record of another type, which leaves
 		// the config: that record goes first. When its removal deletes the
 		// path, what is there now, of the other type, is not read: it will
-		// be gone.
+		// be gone, unless something forgotten keeps it.
 		prior := it.prior
-		if prior != nil && !forgets(prior) && !e.wasAbsent(prior) {
+		deletes := prior != nil && !forgets(prior) && !e.wasAbsent(prior)
+		keeps := deletes && holds[names.records[prior]]
+		if deletes && !keeps {
 			it.live, it.exists = nil, false
 		} else if it.live, it.exists, err = it.typ.Read(c, it.spec); err != nil {
+			if keeps {
+				err = fmt.Errorf("%w: %s leaves the config, but what is forgotten in %s keeps it", err, prior.Address, prior.ID)
+			}
 			return nil, fmt.Errorf("%s: read: %w", addr, err)
 		}
 		if !it.exists {
@@ -811,8 +839,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 	announce(steps[last])
+	for _, rec := range earlier {
+		p.Forgotten = append(p.Forgotten, rec.Address)
+	}
 
-	pl := &planned{plan: p, items: items, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, deleted: map[*state.Record]bool{}}
+	pl := &planned{plan: p, items: items, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, forgotten: slices.Sorted(maps.Keys(forgotten))}
 	if err := e.checkRemovals(c, pl); err != nil {
 		return nil, err
 	}
@@ -1119,6 +1150,32 @@ func allRecords(st *state.State) []*state.Record {
 		out = append(out, st.Resources[addr])
 	}
 	return append(out, st.Deposed...)
+}
+
+// stillForgotten returns the state's forgotten records but for those that are
+// managed again: a resource in the config or a current record is of the same
+// thing, or a record made since has the path.
+func (e *Engine) stillForgotten(items []*item, st *state.State, names pathNames) []*state.Record {
+	if len(st.Forgotten) == 0 {
+		return nil
+	}
+	managed := map[string]bool{} // by type and realID
+	serials := map[string]int{}  // of the last record at each claimed path, as resolved
+	for _, it := range items {
+		managed[it.res.Type+" "+realID(it.typ, it.spec, it.id)] = true
+	}
+	for _, rec := range allRecords(st) {
+		real := names.records[rec]
+		managed[rec.Type+" "+real] = true
+		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath {
+			serials[real] = max(serials[real], rec.Serial)
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(st.Forgotten), func(rec *state.Record) bool {
+		t, ok := e.Registry[rec.Type]
+		real := names.records[rec]
+		return !ok || managed[rec.Type+" "+real] || t.ClaimsPath && serials[real] > rec.Serial
+	})
 }
 
 // takeOver gives each item the record it goes on with or the prior it
@@ -1486,6 +1543,16 @@ func recordPaths(c *resource.Ctx, t *resource.Type, r *state.Record) []string {
 		paths = append(paths, kept...)
 	}
 	return paths
+}
+
+// madePaths is recordPaths, but with the place the record says the resource was
+// made at (resource.Placed) instead of its ID, which can lead elsewhere now.
+func madePaths(c *resource.Ctx, t *resource.Type, r *state.Record) []string {
+	paths, at := recordPaths(c, t, r), t.MadeAt(r.Data)
+	if at == "" {
+		return paths
+	}
+	return append(slices.DeleteFunc(paths, func(p string) bool { return p == r.ID }), at)
 }
 
 // ignoredUnchanged reports whether attr keeps what was done to it by hand:

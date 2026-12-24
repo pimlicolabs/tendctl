@@ -88,7 +88,7 @@ cron_job "backup" {
 		`file.each["x"]`:  graph.OnRemoveForget,
 		"apt_package.foo": "",
 	} {
-		if got := g.OnRemove(addr); got != want {
+		if got := g.RemovalRules().OnRemove(addr, ""); got != want {
 			t.Errorf("%s: %q, want %q", addr, got, want)
 		}
 	}
@@ -116,7 +116,7 @@ cron_job "job" {
 	for src, want := range map[string]string{
 		`import { to = file.nope }`:                                       "import of undeclared resource file.nope",
 		`import { to = file.site["z"] }`:                                  `import of file.site["z"], which does not exist`,
-		`import { to = "file.one" }`:                                      "expected a resource reference",
+		`import { to = "file.one" }`:                                      "expected the address of a resource",
 		`import { id = "x" }`:                                             "Missing required argument",
 		"import {\n to = file.one\n id = \"/srv/one\"\n}":                 "its import takes no id",
 		"import {\n to = cron_job.job\n id = \"x\"\n}":                    "import each instance by its own address",
