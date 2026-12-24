@@ -470,7 +470,7 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 	defer pipe.Close()
 	fmt.Fprint(end, "secret")
 	end.Close()
-	for link, to := range map[string]string{"link": "real", "real/out": "../secret", "real/outdir": "../secrets", "real/in": "sub/b.txt", "real/indir": "sub", "real/dangling": "nowhere", "real/pipe": fmt.Sprintf("/dev/fd/%d", pipe.Fd()), "real/gone": "../nowhere/x"} {
+	for link, to := range map[string]string{"link": "real", "real/out": "../secret", "real/outdir": "../secrets", "real/in": "sub/b.txt", "real/indir": "sub", "real/dangling": "nowhere", "real/pipe": fmt.Sprintf("/dev/fd/%d", pipe.Fd()), "real/gone": "../nowhere/x", "real/sub/up": "../../secrets"} {
 		if err := os.Symlink(to, filepath.Join(dir, "config", link)); err != nil {
 			t.Fatal(err)
 		}
@@ -521,8 +521,25 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 	if got, errs := run(`fileset("sub", var.path)`, "../**"); !strings.Contains(errs, "must not have . or .. segments") {
 		t.Errorf("a pattern that leads out: %s%s", got, errs)
 	}
-	if got, errs := run(`fileset(".", var.path)`, "outdir/*"); !strings.Contains(errs, "is a symbolic link") {
-		t.Errorf("a pattern through a link: %s%s", got, errs)
+	for _, fn := range []string{"fileset", "dirset", "symlinkset"} {
+		// Whether it matches something there or not.
+		for _, pattern := range []string{"outdir/*", "outdir/nope", "outdir/**", "outdir/*/x", "{nope,outdir}/c.txt", "indir/../outdir/c.txt", "sub/up/*"} {
+			want := "is outside the directory of the module, config/real, and a module reads only its own files: pass the content in from the call"
+			if strings.Contains(pattern, "..") {
+				want = "must not have . or .. segments"
+			}
+			if got, errs := run(fn+`(".", var.path)`, pattern); !strings.Contains(errs, want) {
+				t.Errorf("%s through a link, %s: %s%s", fn, pattern, got, errs)
+			}
+		}
+		if got, errs := run(fn+`(".", var.path)`, "indir/*"); !strings.Contains(errs, "config/real/indir is a symbolic link: point path at its target instead") {
+			t.Errorf("%s through a link in the module: %s%s", fn, got, errs)
+		}
+	}
+	for _, pattern := range []string{"*", "o*", "{out,outdir,dangling,gone}", "**"} {
+		if got, errs := run(`symlinkset(".", var.path)`, pattern); errs != "" || !strings.Contains(got, `"out":"../secret","outdir":"../secrets"`) {
+			t.Errorf("links that lead out, %s: %s%s", pattern, got, errs)
+		}
 	}
 }
 
