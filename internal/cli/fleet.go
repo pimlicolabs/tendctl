@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -110,7 +111,7 @@ func (f *flags) planFleet(ctx context.Context, detailed bool) error {
 	}
 	defer run.Close()
 	results := run.Plan(ctx)
-	if err := cutShort(ctx, results); err != nil {
+	if err := cutShort(ctx, os.Stderr, results); err != nil {
 		return err
 	}
 	renderPlans(os.Stdout, results, terminalWidth(os.Stdout))
@@ -125,7 +126,7 @@ func (f *flags) applyFleet(ctx context.Context, yes bool) error {
 	}
 	defer run.Close()
 	results := run.Plan(ctx)
-	if err := cutShort(ctx, results); err != nil {
+	if err := cutShort(ctx, os.Stderr, results); err != nil {
 		return err
 	}
 	renderPlans(os.Stdout, results, terminalWidth(os.Stdout))
@@ -164,7 +165,7 @@ func (f *flags) factsFleet(ctx context.Context) error {
 	}
 	defer run.Close()
 	results := run.Facts(ctx)
-	if err := cutShort(ctx, results); err != nil {
+	if err := cutShort(ctx, os.Stderr, results); err != nil {
 		return err
 	}
 	out := map[string]facts.Facts{}
@@ -244,14 +245,18 @@ func variablesOf(hosts []*fleet.Host, providers target.Providers) ([]*fleet.Resu
 }
 
 // cutShort returns the error of a run that a signal ended before it was through
-// with every host, and before it changed any.
-func cutShort(ctx context.Context, results []*fleet.Result) error {
-	for _, res := range results {
-		if _, ok := errors.AsType[cancelled](res.Err); ok {
-			return fmt.Errorf("%w: nothing was changed", context.Cause(ctx))
-		}
+// with every host, and before it changed any. It prints on w which hosts those
+// are: one of them may never answer.
+func cutShort(ctx context.Context, w io.Writer, results []*fleet.Result) error {
+	left := where(results, func(res *fleet.Result) bool {
+		_, ok := errors.AsType[cancelled](res.Err)
+		return ok
+	})
+	if len(left) == 0 {
+		return nil
 	}
-	return nil
+	fmt.Fprintf(w, "Not finished: %s\n", names(left))
+	return fmt.Errorf("%w: nothing was changed", context.Cause(ctx))
 }
 
 // ended ends a command whose output has said everything.

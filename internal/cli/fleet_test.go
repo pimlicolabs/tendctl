@@ -223,21 +223,23 @@ func TestExitCode(t *testing.T) {
 	}
 }
 
-// A run that was cut short before it changed anything says only that.
+// A run that was cut short before it changed anything says only that, and which
+// hosts it was not through with.
 func TestCutShort(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(t.Context())
 	cancel(cancelled{syscall.SIGINT})
 	done, bad := result("a", plan("/x"), nil), result("b", nil, errUnreachable)
 	for _, c := range []struct {
-		results []*fleet.Result
-		want    string
+		results    []*fleet.Result
+		left, want string
 	}{
-		{[]*fleet.Result{done, bad, result("c", nil, fleet.ErrNotStarted)}, "<nil>"}, // it was through when the signal came
-		{[]*fleet.Result{done, result("c", nil, errCancelled)}, "cancelled: nothing was changed"},
-		{[]*fleet.Result{done, bad, result("c", nil, errWaiting)}, "cancelled: nothing was changed"},
+		{[]*fleet.Result{done, bad, result("c", nil, fleet.ErrNotStarted)}, "", "<nil>"}, // it was through when the signal came
+		{[]*fleet.Result{done, result("c", nil, errCancelled)}, "Not finished: c\n", "cancelled: nothing was changed"},
+		{[]*fleet.Result{result("d", nil, errCancelled), bad, result("c", nil, errWaiting)}, "Not finished: d, c\n", "cancelled: nothing was changed"},
 	} {
-		if err := cutShort(ctx, c.results); fmt.Sprint(err) != c.want {
-			t.Errorf("%s: %v, want %s", names(c.results), err, c.want)
+		var out strings.Builder
+		if err := cutShort(ctx, &out, c.results); fmt.Sprint(err) != c.want || out.String() != c.left {
+			t.Errorf("%s: %q, %v, want %q, %s", names(c.results), out.String(), err, c.left, c.want)
 		}
 	}
 }

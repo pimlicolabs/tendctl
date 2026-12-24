@@ -311,7 +311,7 @@ exec "guard" {
   irreversible = true
 }`, "fleet.hcl": hosts}), "fleet.hcl")
 		const stopping = "\nStopping. Press Ctrl-C again to quit without waiting for that.\n"
-		interrupt := func(busy func() bool, args ...string) {
+		interrupt := func(busy func() bool, left string, args ...string) {
 			t.Helper()
 			cmd, out := start(t, nil, args...)
 			for deadline := time.Now().Add(time.Minute); !busy(); time.Sleep(100 * time.Millisecond) {
@@ -323,7 +323,7 @@ exec "guard" {
 			ctrlC(t, cmd)
 			cmd.Wait()
 			stopsSoon(t, told)
-			if code := cmd.ProcessState.ExitCode(); code != 130 || strings.TrimPrefix(out.String(), stopping) != "Error: cancelled: nothing was changed\n" {
+			if code := cmd.ProcessState.ExitCode(); code != 130 || strings.TrimPrefix(out.String(), stopping) != "Not finished: "+left+"\nError: cancelled: nothing was changed\n" {
 				t.Fatalf("%q: exit %d: %s", args, code, out)
 			}
 			for _, h := range h {
@@ -333,16 +333,16 @@ exec "guard" {
 		planning := func() bool {
 			return !slices.ContainsFunc(h, func(h *host) bool { return !strings.Contains(h.agents(), "sleep 47") })
 		}
-		interrupt(planning, "apply", "-f", fleet, "-y")
-		interrupt(planning, "plan", "-f", fleet)
+		interrupt(planning, "a, b, c", "apply", "-f", fleet, "-y")
+		interrupt(planning, "a, b, c", "plan", "-f", fleet)
 
-		// While one host answers and another does not.
+		// While one host does not answer, after the others did.
 		connecting := filepath.Join(filepath.Dir(fleet), "connecting")
 		slow := fmt.Sprintf("host \"slow\" {\n  config = [\"./base\"]\n  ssh_options = [\"-o\", %q]\n}\n", "ProxyCommand=sh -c 'touch "+connecting+"; exec sleep 47'")
 		if err := os.WriteFile(fleet, []byte(hosts+slow), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		interrupt(func() bool { _, err := os.Stat(connecting); return err == nil }, "facts", "-f", fleet)
+		interrupt(func() bool { _, err := os.Stat(connecting); return err == nil }, "slow", "facts", "-f", fleet, "--parallel", "1")
 	})
 }
 
