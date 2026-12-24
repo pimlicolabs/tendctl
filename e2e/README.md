@@ -64,7 +64,7 @@ It needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in.
 |---|---|---|
 | `-run '^TestFileOfOneLine$'` | you work on a test | 1 to 5 min, cents |
 | `affected` | a change is ready: the tests that it needs | 1 to 12 min, $0.02 to $1 |
-| nothing more | once for a batch of changes, on its last commit | 15 min, $2.50 |
+| nothing more | once for a batch of changes, on its last commit | 20 min, $2.50 |
 | `-on all` | before a release: all 14 distributions | 40 min, $5 |
 
 - **On a branch that is stacked on another, add `-base tend/x` to each of these.** The

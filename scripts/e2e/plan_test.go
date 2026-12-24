@@ -99,6 +99,16 @@ func TestImages(t *testing.T) {
 	}
 }
 
+func TestImagesNamed(t *testing.T) {
+	got, err := imagesNamed("debian-13, fedora-45-x64,containers,debian:13")
+	if want := append([]string{"debian-13", "fedora-45"}, supported(true)...); err != nil || !slices.Equal(got, want) {
+		t.Errorf("%q, %v, want %q", got, err, want)
+	}
+	if got, err := imagesNamed("all,fedora-46"); err == nil {
+		t.Errorf("all in a list names %q", got)
+	}
+}
+
 func TestNeediest(t *testing.T) {
 	work := map[string]time.Duration{"a": 9 * time.Minute, "b": 4 * time.Minute, "c": 0}
 	have := map[string]int{}
