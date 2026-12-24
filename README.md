@@ -203,7 +203,7 @@ agent. To manage a host of another architecture, build for it and pass
 ```sh
 go test ./...                          # unit tests
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
-go run ./scripts/e2e affected          # the e2e tests that your change needs: 4 to 10 minutes
+go run ./scripts/e2e affected          # the e2e tests that your change needs: up to 12 minutes
 go run ./scripts/e2e                   # all of them: about 13 minutes and $2.20
 ```
 
