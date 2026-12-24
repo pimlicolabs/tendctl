@@ -283,14 +283,11 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 
 // deleteRecord deletes a resource and removes its record, or leaves that to
 // the end of the apply (resource.Ctx.Left). One to forget only moves to the
-// state's forgotten records, or just goes when another is of the same thing.
+// state's forgotten records.
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
 	if pl.actions[recKey(rec)] == Forget {
 		drop(st, rec)
-		if !slices.ContainsFunc(allRecords(st), func(r *state.Record) bool { return r.Type == rec.Type && r.ID == rec.ID }) {
-			st.Forgotten = append(st.Forgotten, rec)
-		}
-		return e.Store.Commit(st, rec.Address)
+		return e.Store.Forget(st, rec)
 	}
 	t := e.Registry[rec.Type]
 	wanted := pl.release(c, t, rec)
@@ -594,8 +591,6 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 	if prev != nil {
 		keepIgnored(it.res.Lifecycle, live, prev, it.desired)
 	}
-	// What an earlier apply forgot is managed again.
-	st.Forgotten = slices.DeleteFunc(st.Forgotten, func(r *state.Record) bool { return r.Type == it.res.Type && r.ID == it.id })
 	st.Resources[it.res.Address()] = &state.Record{
 		Address:     it.res.Address(),
 		Type:        it.res.Type,

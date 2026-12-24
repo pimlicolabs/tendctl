@@ -298,7 +298,33 @@ func (l *loader) try(f *frame, d *decl, expr hcl.Expression, each cty.Value) (ct
 		return cty.DynamicVal, lacks, diags
 	}
 	v, lacks := lacking(v)
+	if lacks == nil && !l.partial && !v.IsWhollyKnown() {
+		// Only a stand-in is unknown on a host, but what is made of it does not
+		// always have its mark: lookup drops the marks in its object.
+		lacks = f.lacksWhole(l, d, expr, each)
+	}
 	return v, lacks, diags
+}
+
+// lacksWhole returns what has a stand-in in the modules and copies that expr,
+// which is in d, reads as a whole.
+func (f *frame) lacksWhole(l *loader, d *decl, expr hcl.Expression, each cty.Value) []lack {
+	found := cty.ValueMarks{}
+	for _, u := range d.uses {
+		if u.in != expr || !u.whole {
+			continue
+		}
+		key, keyed := u.keyIn(f, l, d, each)
+		for k, in := range f.calls[u.call].byKey {
+			if in == nil || keyed && k != key {
+				continue
+			}
+			for _, k := range in.values[u.to].lacks {
+				found[k] = struct{}{}
+			}
+		}
+	}
+	return sorted(found)
 }
 
 // refersTo is the error of d, which uses what has no value.

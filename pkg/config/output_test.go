@@ -781,9 +781,13 @@ output "cert" { value = file.cert.path }
 		`jsonencode([module.site["b"], module.site[*].page])`:           {disabled: cert},
 		`jsonencode([module.site["a"], module.site["b"].cert])`:         {disabled: cert},
 		`jsonencode([module.site["b"]])`:                                {disabled: cert},
-		`join(" ", module.site[*].cert)`:                                {disabled: both},
-		`join(" ", [for k in ["b", "z"] : module.site[k].cert])`:        {other: "Invalid index; The given key does not identify an element in this collection value."},
-		`jsonencode(module.site)`:                                       {disabled: both},
+		// A function can return something unknown without the mark of what is.
+		`lookup(module.site["b"], "cert", "none")`:                         {disabled: cert},
+		`lookup(module.site["a"], "cert", "none")`:                         {content: "/cert/a"},
+		`join(" ", [for k in ["b"] : lookup(module.site[k], "cert", "")])`: {disabled: both},
+		`join(" ", module.site[*].cert)`:                                   {disabled: both},
+		`join(" ", [for k in ["b", "z"] : module.site[k].cert])`:           {other: "Invalid index; The given key does not identify an element in this collection value."},
+		`jsonencode(module.site)`:                                          {disabled: both},
 	} {
 		files := map[string]string{"config/main.hcl": fmt.Sprintf(main, content), "config/site/main.hcl": site}
 		if want.disabled != "" {
@@ -823,6 +827,27 @@ func TestForEachOfCopies(t *testing.T) {
 		for _, r := range loaded(t, files, Options{}).Resources {
 			if strings.Contains(r.Address(), name) && !strings.Contains(string(r.Spec), `{\"cert\":\"/cert\",\"page\":\"p\"}`) {
 				t.Errorf("%s: %s", r.Address(), r.Spec)
+			}
+		}
+	}
+}
+
+// What depends on a disabled output is not decided, whatever a function makes of
+// it: nothing is enabled, or made for a key, because of that.
+func TestDisabledInConditions(t *testing.T) {
+	const when, forEach = `when = lookup(module.site["b"], "cert", "") != ""`, `for_each = toset([for s in module.site : s.cert])`
+	for _, attr := range []string{when, forEach} {
+		for user, name := range map[string]string{
+			"file \"x\" {\n path = \"/x\"\n %s\n}":      "file.x",
+			"module \"m\" {\n source = \"./m\"\n %s\n}": "module.m",
+		} {
+			files := map[string]string{
+				"config/site/main.hcl": "variable \"tls\" {}\nfile \"cert\" {\n when = var.tls\n path = \"/cert\"\n}\noutput \"cert\" { value = file.cert.path }",
+				"config/m/main.hcl":    "file \"y\" { path = \"/y\" }",
+				"config/main.hcl":      "module \"site\" {\n source = \"./site\"\n for_each = { a = true, b = false }\n tls = each.value\n}\n" + fmt.Sprintf(user, attr),
+			}
+			if got := failed(t, files, Options{Facts: testFacts}); !strings.HasSuffix(got, ": "+name+` refers to module.site["b"].file.cert, which is disabled; `) {
+				t.Errorf("%s, %s: %q", name, attr, got)
 			}
 		}
 	}

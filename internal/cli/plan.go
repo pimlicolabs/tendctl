@@ -257,6 +257,9 @@ var symbols = map[engine.Action]string{
 }
 
 func renderPlan(w io.Writer, p *engine.Plan) {
+	if len(p.Forgotten) > 0 {
+		defer fmt.Fprintf(w, "An apply that failed forgot %s. Until one finishes, tend keeps a note of that, so that no removal takes it along.\n", strings.Join(p.Forgotten, ", "))
+	}
 	if p.HasDrift() {
 		fmt.Fprintln(w, "Changed outside tend since the last apply:")
 		for _, d := range p.Drift {

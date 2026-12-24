@@ -129,8 +129,9 @@ output "service" {
   inner module's output that is one, the output stands for that resource: the
   caller can list it in `depends_on`, `triggered_by` and `triggers`, and read its
   attributes.
-- `depends_on` lists resources that whatever uses the output comes after, next
-  to those that the value refers to.
+- `depends_on` lists resources that come before whatever reads the output, or
+  lists it in `depends_on` or `triggered_by`, next to those that the value refers
+  to.
 
 In the config that is run, outputs are checked, and nothing reads them.
 
