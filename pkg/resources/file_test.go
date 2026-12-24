@@ -20,6 +20,7 @@ func TestFileSpecContent(t *testing.T) {
 	}{
 		{"text", `{"path":"/a","content":"hi\n"}`, "", []byte("hi\n")},
 		{"base64", `{"path":"/a","content_base64":"` + b64(binary) + `"}`, "", binary},
+		{"base64 in lines, as base64 prints it", `{"path":"/a","content_base64":"AAEC\n//4=\n"}`, "", binary},
 		{"neither: empty", `{"path":"/a"}`, "", nil},
 		{"both", `{"path":"/a","content":"x","content_base64":"eA=="}`, "set content or content_base64, not both", nil},
 		{"invalid base64", `{"path":"/a","content_base64":"not base64!"}`, "content_base64 is not valid base64: illegal base64 data", nil},
