@@ -481,11 +481,15 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		// A path held until now by a record of another type, which leaves
 		// the config: that record goes first. When its removal deletes the
 		// path, what is there now, of the other type, is not read: it will
-		// be gone.
+		// be gone, unless something forgotten in it keeps it.
 		prior := it.prior
-		if prior != nil && !forgets(prior) && !e.wasAbsent(prior) {
+		keeps := prior != nil && keepsForgotten(prior.ID)
+		if prior != nil && !forgets(prior) && !e.wasAbsent(prior) && !keeps {
 			it.live, it.exists = nil, false
 		} else if it.live, it.exists, err = it.typ.Read(c, it.spec); err != nil {
+			if keeps {
+				err = fmt.Errorf("%w: %s leaves the config, but what is forgotten in %s keeps it", err, prior.Address, prior.ID)
+			}
 			return nil, fmt.Errorf("%s: read: %w", addr, err)
 		}
 		if !it.exists {

@@ -93,8 +93,35 @@ func TestForgottenStaysInWhatGoes(t *testing.T) {
 		h.converged(purging(tc.extra))
 	}
 
-	// It is gone already: nothing keeps the directory.
+	// The directory cannot make way for a link or a file: the plan says so,
+	// before anything is deleted.
+	for _, typ := range []string{"symlink", "file"} {
+		h := newAbsentHost(t)
+		h.apply("directory.app:create directory.data:create file.conf:create", h.directory("app", "app", ""),
+			h.directory("data", "app/data", "", after("directory.app")), h.file("conf", "app/conf", after("directory.app")))
+		instead := h.file("app", "app")
+		if typ == "symlink" {
+			instead = h.res("symlink", "app", `{"path":"$/app","target":"elsewhere"}`)
+		}
+		_, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{instead}, Removed: block}, nil)
+		if err == nil || !strings.HasPrefix(err.Error(), typ+".app: read: ") || !strings.HasSuffix(err.Error(), ": directory.app leaves the config, but what is forgotten in "+h.dir+"/app keeps it") {
+			t.Fatalf("%s: err = %v", typ, err)
+		}
+		h.has("app/ app/conf app/data/")
+	}
+	// The other way around, what is forgotten was never in the link.
 	h := newAbsentHost(t)
+	mkTree(t, h.dir, "real/")
+	link := h.res("symlink", "app", `{"path":"$/app","target":"real"}`)
+	h.apply("symlink.app:create directory.data:create", link, h.directory("data", "app/data", "", after("symlink.app")))
+	if _, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{h.directory("app", "app", "")}, Removed: block}, nil); err != nil {
+		t.Fatal(err)
+	}
+	h.has("app/ real/ real/data/")
+	h.converged(h.directory("app", "app", ""))
+
+	// It is gone already: nothing keeps the directory.
+	h = newAbsentHost(t)
 	h.apply("directory.app:create directory.data:create", h.directory("app", "app", ""), h.directory("data", "app/data", "", forget, after("directory.app")))
 	must(t, os.Remove(filepath.Join(h.dir, "app/data")))
 	h.apply("directory.data:forget directory.app:delete")
