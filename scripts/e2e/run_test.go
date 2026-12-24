@@ -342,7 +342,7 @@ func TestRunFailsATestThatLosesItsDroplets(t *testing.T) {
 			return passed
 		}}
 		r, err, green, out := play(t, t.Context(), f, testsNamed(3), []string{"debian-13"}, 88)
-		if err != nil || green || r.jobs[1].result != failed || r.jobs[1].tries != 2 {
+		if err != nil || green || r.jobs[1].result != lost || r.jobs[1].tries != 2 {
 			t.Fatalf("err %v, green %t, %+v\n%s", err, green, r.jobs[1], out)
 		}
 	})

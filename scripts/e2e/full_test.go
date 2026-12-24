@@ -41,7 +41,7 @@ func TestReportNamesFailures(t *testing.T) {
 			t.Error("a run is green with a failure that was there before")
 		}
 		for _, want := range []string{
-			"KNOWN    Test1 debian-13 (failed in the last full run): because\n         it failed then with: the old reason\n",
+			"KNOWN    Test1 debian-13 (failed in the last full run): because\n         the reason then: the old reason\n",
 			"NEW      Test2 debian-13 (passed in the last full run): because\n",
 			"FAILED   Test3 debian-13 (not in the last full run): because\n", // it had the test, but not there
 			"FLAKY    Test4 debian-13 (flaky in the last full run): because\n",
@@ -151,6 +151,87 @@ func TestLastFull(t *testing.T) {
 	want("on a branch that main has left behind", merged)
 	git("merge", "-q", "main")
 	want("once the branch has it too", ahead)
+}
+
+// A test that has no two results of its own is red, but no failure to blame on
+// the change, nor one to excuse a later failure with.
+func TestReportNamesNoFailureWithoutTwoResults(t *testing.T) {
+	last := &fullRun{Results: map[string]result{"Test0 debian-13": {Outcome: passed}, "Test1 debian-13": {Outcome: passed}, "Test2 debian-13": {Outcome: passed}}}
+	named := func(r *run, last *fullRun) string {
+		t.Helper()
+		var out bytes.Buffer
+		r.out = &out
+		if r.report(testsNamed(3), true, last, 0) {
+			t.Errorf("the run is green:\n%s", out.String())
+		}
+		return out.String()
+	}
+	t.Run("its machines went away", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t.Setenv("XDG_CACHE_HOME", t.TempDir())
+			tries := map[string]int{}
+			f := &farm{run: func(_ context.Context, _ *fakeHost, name string) outcome {
+				tries[name]++
+				switch {
+				case name == "Test0", name == "Test1" && tries[name] > 1:
+					return lost
+				case name == "Test1":
+					return failed
+				}
+				return passed
+			}}
+			r, err, _, _ := play(t, t.Context(), f, testsNamed(3), []string{"debian-13"}, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := named(r, last)
+			for _, want := range []string{
+				"FAILED   Test0 debian-13 (passed in the last full run): lost 2 times, the last time because because\n",
+				"FAILED   Test1 debian-13 (passed in the last full run): because\n         it failed once, and has no second result\n",
+				"1 passed, 2 failed (0 new, 0 known), 0 flaky",
+				"0 ran nowhere",
+				"-run '^(Test0|Test1)$' -on debian-13",
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("no %q in\n%s", want, out)
+				}
+			}
+			kept := &fullRun{Since: "0123456789", Ended: time.Now()}
+			if err := kept.keep("a", r, last, nil); err != nil {
+				t.Fatal(err)
+			}
+			if kept.New != nil || kept.Missed != nil {
+				t.Errorf("new %q, missed %q", kept.New, kept.Missed)
+			}
+			// Both fail for good in the next run.
+			for _, j := range r.jobs[:2] {
+				j.result = failed
+			}
+			if out := named(r, kept); !strings.Contains(out, "FAILED   Test0 debian-13 (lost in the last full run)") || !strings.Contains(out, "2 failed (0 new, 0 known)") {
+				t.Errorf("after a run that lost them:\n%s", out)
+			}
+		})
+	})
+	t.Run("the run stopped", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			tries := 0
+			f := &farm{run: func(context.Context, *fakeHost, string) outcome {
+				if tries++; tries > 1 {
+					cancel()
+				}
+				return failed
+			}}
+			r, err, _, _ := play(t, ctx, f, testsNamed(1), []string{"debian-13"}, 1)
+			if err == nil {
+				t.Fatal("the run did not stop")
+			}
+			out := named(r, last)
+			if !strings.Contains(out, "FAILED   Test0 debian-13 (passed in the last full run): because\n         it failed once, and has no second result\n") {
+				t.Errorf("after an interrupt in the second try:\n%s", out)
+			}
+		})
+	})
 }
 
 // A full run counts the new failures of tests that the picker would not have

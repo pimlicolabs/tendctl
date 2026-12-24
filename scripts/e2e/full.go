@@ -49,12 +49,13 @@ func (f *fullRun) was(j *job) result {
 }
 
 // The names of a failure: the change may have caused it, or it was there before.
-// Without one it is only "FAILED".
+// Without one it is only "FAILED": this run or the last did not find out.
 const isNew, isKnown = "NEW", "KNOWN"
 
 // name says whose a failure is, for a run on the change since f.
 func (f *fullRun) name(j *job) string {
 	switch was := f.was(j).Outcome; {
+	case j.result == lost || was == lost:
 	case was == failed:
 		return isKnown
 	case was != "":
@@ -185,7 +186,7 @@ func (f *fullRun) keep(id string, r *run, last *fullRun, picked []string) error 
 	f.Results = map[string]result{}
 	for _, j := range r.jobs {
 		ended := result{Outcome: j.result}
-		if j.result == failed {
+		if j.result == failed || j.result == lost {
 			ended.Reason = short(j.reason)
 		}
 		f.Results[j.String()] = ended

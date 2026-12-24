@@ -223,7 +223,7 @@ A test that fails runs again on a fresh host. Each failure then has a name:
 | `NEW` | It failed twice, and not in the last full run before your change: look at your change first |
 | `KNOWN` | It failed twice, and in that run too. Its reason then is printed as well: yours may be another |
 | `FLAKY` | It passed the second time |
-| `FAILED` | It failed twice, and that run did not try it there, or there was none |
+| `FAILED` | Nobody knows whose it is: that run has no result of it there, or there was no such run, or this one has no second result, because it stopped or the machines went away |
 
 Any of them makes the run red, except that a full run only lists flaky tests. A
 full run is also red for a test that no host ran, and lists the tests that

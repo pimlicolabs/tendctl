@@ -25,6 +25,9 @@ const (
 	// flaky is a job that failed, and then passed on a fresh host.
 	flaky outcome = "flaky"
 	// lost is a try that says nothing: its machine went away, or the way to it.
+	// A job is lost when that leaves it without a result, or with one failure and
+	// no second try to confirm it. It counts as failed, but nobody knows whose
+	// failure it is.
 	lost outcome = "lost"
 )
 
@@ -387,7 +390,7 @@ func (r *run) try(ctx context.Context, h host, j *job) bool {
 			j.reason = fmt.Sprintf("lost %d times, the last time because %s", j.lost, v.why)
 			r.failing[j.test]++
 		}
-		r.end(j, failed)
+		r.end(j, lost)
 	case failed:
 		if retry {
 			r.say("FAIL   %s: again on a fresh host", j)
@@ -473,26 +476,29 @@ func (r *run) report(tests []test, full bool, last *fullRun, took time.Duration)
 			before = fmt.Sprintf(" (%s in the last full run)", cmp.Or(was.Outcome, "not"))
 		}
 		fmt.Fprintf(r.out, "%-8s %s%s: %s\n", label, j, before, short(j.reason))
-		if was.Outcome == failed {
-			fmt.Fprintf(r.out, "         it failed then with: %s\n", was.Reason)
+		if was.Reason != "" {
+			fmt.Fprintf(r.out, "         the reason then: %s\n", was.Reason)
+		}
+		if j.result == lost && j.tries > j.lost {
+			fmt.Fprintln(r.out, "         it failed once, and has no second result")
 		}
 		fmt.Fprintf(r.out, "         %s\n         on %s\n", j.log, j.host)
 	}
 	fmt.Fprintln(r.out)
 	newSkips, names := 0, map[string]int{}
 	for _, j := range r.jobs {
-		if was := last.was(j).Outcome; j.result == skipped && was != "" && was != skipped {
+		// A failure stands also when the run stopped before the second try.
+		if j.result == "" && j.reason != "" {
+			j.result = lost
+		}
+		if was := last.was(j).Outcome; j.result == skipped && was != "" && was != skipped && was != lost {
 			newSkips++
 			line("SKIPPED", j)
 		}
 	}
 	for _, how := range []outcome{flaky, failed} {
 		for _, j := range r.jobs {
-			// A failure stands also when the run stopped before the second try.
-			if j.result == "" && j.reason != "" && how == failed {
-				j.result = failed
-			}
-			if j.result != how {
+			if j.result != how && (how != failed || j.result != lost) {
 				continue
 			}
 			label := strings.ToUpper(string(how))
@@ -506,12 +512,12 @@ func (r *run) report(tests []test, full bool, last *fullRun, took time.Duration)
 	for _, j := range r.jobs {
 		count[j.result]++
 		switch j.result {
-		case passed, failed, flaky:
+		case passed, failed, lost, flaky:
 			ran[j.test] = true
 		case skipped:
 			why[j.test] = short(j.reason)
 		}
-		if j.result == failed {
+		if j.result == failed || j.result == lost {
 			if images[j.test] == nil {
 				failedTests = append(failedTests, j.test)
 			}
@@ -530,12 +536,12 @@ func (r *run) report(tests []test, full bool, last *fullRun, took time.Duration)
 			fmt.Fprintf(r.out, "NOWHERE  %s: %s\n", t.name, cmp.Or(why[t.name], "none of the images can run it"))
 		}
 	}
-	ofFailed := ""
-	if last != nil && count[failed] > 0 {
+	red, ofFailed := count[failed]+count[lost], ""
+	if last != nil && red > 0 {
 		ofFailed = fmt.Sprintf(" (%d new, %d known)", names[isNew], names[isKnown])
 	}
 	fmt.Fprintf(r.out, "%d jobs: %d passed, %d failed%s, %d flaky, %d skipped (%d that ran in the last full run), %d not run\n",
-		len(r.jobs), count[passed], count[failed], ofFailed, count[flaky], count[skipped], newSkips, count[""])
+		len(r.jobs), count[passed], red, ofFailed, count[flaky], count[skipped], newSkips, count[""])
 	fmt.Fprintf(r.out, "%d tests: %d ran nowhere\n", len(tests), nowhere)
 	droplets, dropletTime := 0, time.Duration(0)
 	for pool, n := range r.made {
@@ -557,5 +563,5 @@ func (r *run) report(tests []test, full bool, last *fullRun, took time.Duration)
 		}
 		fmt.Fprintf(r.out, "the failed ones again: go run ./scripts/e2e -run '^(%s)$' -on %s\n", strings.Join(failedTests, "|"), strings.Join(on, ","))
 	}
-	return count[failed] == 0 && count[""] == 0 && (full && nowhere == 0 || !full && count[flaky] == 0)
+	return red == 0 && count[""] == 0 && (full && nowhere == 0 || !full && count[flaky] == 0)
 }
