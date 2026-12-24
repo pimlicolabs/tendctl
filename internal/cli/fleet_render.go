@@ -289,6 +289,16 @@ func prefixes(results []*fleet.Result) map[*fleet.Host]string {
 	return out
 }
 
+// renderDone prints how the apply of a host ended, with prefix before each line.
+// The reason of a failure does not wait for the hosts that still run.
+func renderDone(w io.Writer, prefix string, res *fleet.Result) {
+	text := "Apply complete."
+	if res.Err != nil {
+		text = "Apply failed: " + res.Err.Error()
+	}
+	renderLines(w, prefix, text+"\n")
+}
+
 // renderLines prints text with prefix before each line: a log message can have
 // several.
 func renderLines(w io.Writer, prefix, text string) {

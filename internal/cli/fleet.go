@@ -139,11 +139,7 @@ func (f *flags) applyFleet(ctx context.Context, yes bool) error {
 		renderEvent(&text, ev)
 		renderLines(os.Stdout, prefix[h], text.String())
 	}, func(res *fleet.Result) {
-		text := "Apply complete.\n"
-		if res.Err != nil {
-			text = "Apply failed.\n"
-		}
-		renderLines(os.Stdout, prefix[res.Host], text)
+		renderDone(os.Stdout, prefix[res.Host], res)
 	})
 	renderApplied(os.Stdout, results)
 	return ended(results, false)

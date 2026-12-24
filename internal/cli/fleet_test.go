@@ -259,8 +259,16 @@ func TestFleetEvents(t *testing.T) {
 		renderEvent(&text, ev)
 		renderLines(&out, prefix[b.Host], text.String())
 	}
-	renderLines(&out, prefix[a.Host], "Apply complete.\n")
-	if want := "db     exec.x: create...\ndb     exec.x: one\ndb     two\nweb-1  Apply complete.\n"; out.String() != want {
+	renderDone(&out, prefix[a.Host], a)
+	b.Applied, b.Err = false, errChanged
+	renderDone(&out, prefix[b.Host], b)
+	if want := `db     exec.x: create...
+db     exec.x: one
+db     two
+web-1  Apply complete.
+db     Apply failed: the host changed since the plan was made; run plan again:
+db       file.x differs
+`; out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
 	}
 }

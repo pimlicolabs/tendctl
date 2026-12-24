@@ -249,14 +249,14 @@ exec "x" {
 		}), "fleet.hcl")
 
 		out, stderr, code := tend(t, nil, "apply", "-f", fleet, "-y", "--parallel", "1")
-		has(t, out, "\na  exec.x: create...\n", "\na  Apply complete.\nb  exec.x: create...\n", "\nb  Apply failed.\n\nApplied: a\nFailed:\n  b: exec.x: ", "broken",
+		has(t, out, "\na  exec.x: create...\n", "\na  Apply complete.\nb  exec.x: create...\n", "\nb  Apply failed: exec.x: ", "\n\nApplied: a\nFailed:\n  b: exec.x: ", "broken",
 			"\nNot started: c\n\nFleet: 1 host applied, 1 failed, 1 not started.\n")
 		if code != 1 || !h[0].exists(fleetFile) || h[2].exists(fleetFile) {
 			t.Fatalf("exit %d: %s%s", code, out, stderr)
 		}
 
 		out, stderr, code = tend(t, nil, "apply", "-f", fleet, "-y", "--parallel", "1", "--keep-going")
-		has(t, out, "\nb  Apply failed.\nc  exec.x: create...\n", "\nApplied: c\nFailed:\n  b: exec.x: ", "\nFleet: 1 host applied, 1 failed.\n")
+		has(t, out, "\nb  Apply failed: exec.x: ", "\nc  exec.x: create...\n", "\nApplied: c\nFailed:\n  b: exec.x: ", "\nFleet: 1 host applied, 1 failed.\n")
 		if code != 1 || !h[2].exists(fleetFile) {
 			t.Fatalf("exit %d: %s%s", code, out, stderr)
 		}
