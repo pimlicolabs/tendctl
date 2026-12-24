@@ -448,8 +448,8 @@ func (r *run) outcomes() map[string]outcome {
 // report prints how the run ended, and reports whether it is green. tests are
 // those that were chosen; full is set when they are all there are, on all the
 // images: then each must have run somewhere, and a flaky one is only listed.
-// last is how the jobs of the last full run ended: a test that skips itself by
-// mistake is green, so only the comparison shows it.
+// last is how each job ended in the last full run that had it: a test that skips
+// itself by mistake is green, so only the comparison shows it.
 func (r *run) report(tests []test, full bool, last map[string]outcome, took time.Duration) bool {
 	count := map[outcome]int{}
 	images := map[string][]string{} // of each failed test

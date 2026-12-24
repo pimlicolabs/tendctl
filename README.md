@@ -224,7 +224,8 @@ kind, `-on all` everything everywhere, as before a release.
 A test that fails runs again on a fresh host: it is reported as failed when it
 fails there too, and as flaky when it passes. A full run is also red for a test
 that no host ran, and lists the tests that skipped themselves and did not in the
-last full run. The output of each test is in `~/.cache/tend-e2e/runs`.
+last full run that had them. The output of each test is in
+`~/.cache/tend-e2e/runs`.
 
 A run leaves two builders for the next one, at $0.50 an hour each. `go run
 ./scripts/e2e reap` deletes the builders that no run has used for half an hour,

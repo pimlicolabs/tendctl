@@ -221,9 +221,7 @@ func runTests(ctx context.Context, args []string) error {
 	stopWatching()
 	c.leaveBuilders()
 	swept := sweep(id)
-	timings = load[float64](timingsFile) // other runs may have ended
-	maps.Copy(timings, r.timings())
-	save(timingsFile, timings)
+	save(timingsFile, r.timings())
 	ok := r.report(tests, full, load[outcome](lastFullFile), time.Since(start))
 	if full && stopped == nil {
 		save(lastFullFile, r.outcomes())

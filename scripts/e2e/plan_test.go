@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -72,5 +73,17 @@ func TestNeediest(t *testing.T) {
 	}
 	if got != "abaab" {
 		t.Errorf("droplets go to %s", got)
+	}
+}
+
+// A normal full run has fewer jobs than one with -on all. What the second said
+// about the others stays, or the next one could not tell that they skip
+// themselves now.
+func TestSaveKeepsWhatARunDidNotHave(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	save(lastFullFile, map[string]outcome{"TestA debian:13": passed, "TestA fedora-45": passed})
+	save(lastFullFile, map[string]outcome{"TestA debian:13": skipped})
+	if got, want := load[outcome](lastFullFile), map[string]outcome{"TestA debian:13": skipped, "TestA fedora-45": passed}; !maps.Equal(got, want) {
+		t.Errorf("kept %v, want %v", got, want)
 	}
 }

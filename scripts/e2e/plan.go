@@ -210,7 +210,8 @@ const (
 	// timingsFile has the seconds that each job took when it last ended without
 	// a failure, and "boot <pool>" the seconds until a machine was ready.
 	timingsFile = "timings.json"
-	// lastFullFile has how each job of the last full run ended.
+	// lastFullFile has how each job ended in the last full run that had it: one
+	// with -on all has more of them than the others.
 	lastFullFile = "last-full.json"
 )
 
@@ -224,9 +225,12 @@ func load[V any](name string) map[string]V {
 	return kept
 }
 
-// save writes a file of the cache. Without it a run is only slower or says
-// less, so a failure is no more than a warning.
-func save[V any](name string, kept map[string]V) {
+// save adds what a run learned to a file of the cache, and keeps what the file
+// has of other jobs. Without it a run is only slower or says less, so a failure
+// is no more than a warning.
+func save[V any](name string, learned map[string]V) {
+	kept := load[V](name)
+	maps.Copy(kept, learned)
 	data, err := json.MarshalIndent(kept, "", " ")
 	if err == nil {
 		var dir string
