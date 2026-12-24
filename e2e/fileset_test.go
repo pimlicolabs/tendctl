@@ -103,7 +103,7 @@ func mirrorIgnored(rel string) bool {
 
 // wantMirror lists what the mirror of src at dest holds, as hostMirror
 // prints it, and the SHA-256 of each file.
-func wantMirror(t *testing.T, src, dest string) (string, map[string]string) {
+func wantMirror(t *testing.T, src, dest string) ([]string, map[string]string) {
 	t.Helper()
 	var lines []string
 	sums := map[string]string{}
@@ -156,22 +156,22 @@ func wantMirror(t *testing.T, src, dest string) (string, map[string]string) {
 		t.Fatal(err)
 	}
 	slices.Sort(lines)
-	return strings.Join(lines, "\n"), sums
+	return lines, sums
 }
 
-// hostMirror lists dest on the host, one "<type> <mode> <path> <target>"
-// line per entry, and the SHA-256 of each file.
-func hostMirror(h *host, dest string) (string, map[string]string) {
+// hostMirror lists dest on the host, "<type> <mode> <path> <target>" for each
+// entry, and the SHA-256 of each file. A name can hold a line break.
+func hostMirror(h *host, dest string) ([]string, map[string]string) {
 	h.t.Helper()
 	h.findutils()
-	lines := strings.Split(strings.TrimSuffix(h.sh("find "+dest+" -printf '%y %m %p %l\\n'"), "\n"), "\n")
+	lines := strings.Split(strings.TrimSuffix(h.sh("find "+dest+" -printf '%y %m %p %l\\0'"), "\x00"), "\x00")
 	slices.Sort(lines)
 	sums := map[string]string{}
-	for _, l := range strings.Split(strings.TrimSpace(h.sh("cd "+dest+" && find . -type f -exec sha256sum {} +")), "\n") {
+	for _, l := range strings.Split(strings.TrimSuffix(h.sh("cd "+dest+" && find . -type f -exec sha256sum -z {} +"), "\x00"), "\x00") {
 		sum, name, _ := strings.Cut(l, "  ")
 		sums[strings.TrimPrefix(name, "./")] = sum
 	}
-	return strings.Join(lines, "\n"), sums
+	return lines, sums
 }
 
 // checkMirror requires the host's dest to be exactly the mirror of src.
@@ -179,8 +179,8 @@ func checkMirror(t *testing.T, h *host, src, dest string) {
 	t.Helper()
 	want, wantSums := wantMirror(t, src, dest)
 	got, gotSums := hostMirror(h, dest)
-	if got != want {
-		t.Fatalf("mirror:\n got:\n%s\nwant:\n%s", got, want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("mirror:\n got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 	if len(gotSums) != len(wantSums) {
 		t.Fatalf("checksums: got %v, want %v", gotSums, wantSums)
@@ -203,6 +203,9 @@ func mirrorActions(p *engine.Plan) map[string]string {
 func TestDirectoryMirror(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const dest = "/opt/tend-mirror"
+		// Every character that something on the way could take for its own:
+		// HCL, a pattern, a shell, an address in the state.
+		const odd = "-q\"s'\\[x]*?{a,b}\t\n${x}%{y} é日"
 		h.fixture("true", "rm -rf "+dest)
 		src := t.TempDir()
 		mirrorSource(t, src,
@@ -211,6 +214,7 @@ func TestDirectoryMirror(t *testing.T) {
 			"f:.hidden", "f:__pycache__/x.pyc", "f:sub/__pycache__/y.pyc", "f:.DS_Store", "f:sub/.DS_Store",
 			"l:rel:text.txt", "l:abs:/etc/hostname", "l:dangling:no-such-file", "l:self:self",
 			"l:dirlink:d1", "l:share:/usr/share", "l:loop:.", "l:sub/up:..", "p:fifo",
+			"f:"+odd+"/"+odd, "l:"+odd+"/l:"+odd,
 		)
 		// The umask of a checkout (0664 under umask 002) does not reach
 		// the host: only the owner's exec bit does.
@@ -233,8 +237,8 @@ func TestDirectoryMirror(t *testing.T) {
 				t.Errorf("%s: %s", addr, action)
 			}
 		}
-		if want, _ := wantMirror(t, src, dest); len(p.Changes) != strings.Count(want, "\n")+1 {
-			t.Errorf("%d changes for\n%s", len(p.Changes), want)
+		if want, _ := wantMirror(t, src, dest); len(p.Changes) != len(want) {
+			t.Errorf("%d changes for\n%s", len(p.Changes), strings.Join(want, "\n"))
 		}
 		checkMirror(t, h, src, dest)
 
@@ -430,14 +434,14 @@ func checkMirrorWithout(t *testing.T, h *host, src, dest string, extra ...string
 	want, _ := wantMirror(t, src, dest)
 	got, _ := hostMirror(h, dest)
 	var kept []string
-	for _, l := range strings.Split(got, "\n") {
+	for _, l := range got {
 		if !slices.ContainsFunc(extra, func(e string) bool { return strings.Contains(l, " "+dest+"/"+e+" ") }) {
 			kept = append(kept, l)
 		}
 	}
 	// The adopted file's mode and owner are the mirror's now.
-	if got := strings.Join(kept, "\n"); got != want {
-		t.Fatalf("mirror:\n got:\n%s\nwant:\n%s", got, want)
+	if !slices.Equal(kept, want) {
+		t.Fatalf("mirror:\n got:\n%s\nwant:\n%s", strings.Join(kept, "\n"), strings.Join(want, "\n"))
 	}
 }
 
