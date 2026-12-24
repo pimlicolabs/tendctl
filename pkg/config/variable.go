@@ -172,8 +172,14 @@ func fromJSON(raw []byte) (cty.Value, error) {
 }
 
 // giveVariables gives the config's variables their values: from the command
-// line, the environment or their defaults, in this order.
+// line, the environment or their defaults, in this order. Those of a module get
+// theirs from its call.
 func (l *loader) giveVariables() {
+	for _, s := range l.scopes {
+		if s.call != nil {
+			l.checkInputs(s.call)
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(l.Vars)) {
 		// The root is the first scope.
 		i := slices.IndexFunc(l.scopes, func(s *scope) bool { return s.vars[name] != nil })

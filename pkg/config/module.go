@@ -98,14 +98,22 @@ func (l *loader) declareCall(c *moduleCall, def *hcl.Block) {
 		return
 	}
 	c.body = l.declareScope(m, c)
+}
+
+// checkInputs checks that c sets the variables of its module. What they are is
+// known once the module is read without errors.
+func (l *loader) checkInputs(c *moduleCall) {
+	fail := func(rng hcl.Range, format string, args ...any) {
+		l.failIn(c.scope.path, errDiag(fmt.Sprintf(format, args...), &rng))
+	}
 	for _, a := range inOrder(c.inputs) {
 		if c.body.vars[a.Name] == nil {
-			fail(a.NameRange, "%s has no variable %q: %s", name, a.Name, listed("its variables are", "it has none", c.body.vars))
+			fail(a.NameRange, "%s has no variable %q: %s", c.path(), a.Name, listed("its variables are", "it has none", c.body.vars))
 		}
 	}
 	for _, v := range slices.Sorted(maps.Keys(c.body.vars)) {
 		if c.inputs[v] == nil && c.body.vars[v].byDefault == nil {
-			fail(c.rng, "%s must set the variable %q, which has no default", name, v)
+			fail(c.rng, "%s must set the variable %q, which has no default", c.path(), v)
 		}
 	}
 }

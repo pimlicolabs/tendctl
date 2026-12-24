@@ -335,6 +335,23 @@ output "x" { value = file.x }
 	}
 }
 
+// TestMistakeInAModuleFile: a file of a module that cannot be read says nothing
+// about the variables of the module, so nor does the call.
+func TestMistakeInAModuleFile(t *testing.T) {
+	const call = "module \"m\" {\n source = \"./m\"\n a = 1\n}"
+	for src, want := range map[string]string{
+		"file \"x\" {\n path = \"/x\"\nvariable \"a\" {}\n":         "config/m/main.hcl:1,10-11: Unclosed configuration block",
+		"variable \"a\" {}\nvariable \"source\" {}":                 `config/m/main.hcl:2,1-18: a module cannot have the variable "source"`,
+		"variable \"a\" {}\nvariable \"b\" {\n defualt = 1\n}":      "config/m/main.hcl:3,2-9: Unsupported argument",
+		"variable \"a\" {}\nvariable \"b\" {}\nlocals { v = 3.10 }": "config/m/main.hcl:3,14-18: 3.10 is a number",
+	} {
+		got := failed(t, map[string]string{"config/main.hcl": call, "config/m/main.hcl": src}, Options{Facts: testFacts})
+		if !strings.HasPrefix(got, want) || strings.Contains(got, "\n") {
+			t.Errorf("%q, want only %q", got, want)
+		}
+	}
+}
+
 // TestMistakeInEveryCopy: one mistake in a module is reported once, however many
 // copies and calls have it, and for the first of them. Two are two.
 func TestMistakeInEveryCopy(t *testing.T) {
