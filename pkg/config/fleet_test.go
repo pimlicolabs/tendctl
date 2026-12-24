@@ -352,6 +352,7 @@ func TestErrorsOfTheFleet(t *testing.T) {
 		`join(",", keys(fleet.groups.all))`:                    true,
 		`join(",", [for g in ["web"] : fleet.groups[g].name])`: true, // it can be any
 		`join(",", keys(fleet.groups))`:                        true,
+		`join(",", [for p in ["hosts"] : keys(fleet[p])[0]])`:  true,
 		`fleet.hosts["web-1"].name`:                            true,
 		`join(",", keys(fleet))`:                               true,
 	} {

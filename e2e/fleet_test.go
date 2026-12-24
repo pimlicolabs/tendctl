@@ -176,6 +176,11 @@ func TestFleetApply(t *testing.T) {
 			t.Fatalf("exit %d: %s%s", code, out, stderr)
 		}
 
+		// With nothing to do there is nothing to ask, and nothing to add.
+		if out, stderr, code := tend(t, nil, "apply", "-f", fleet); code != 0 || out != match || stderr != "" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
 		// What only updates tend's records is applied without a question.
 		forget := strings.Replace(fileConfig, "content = var.text", "content = var.text\n  lifecycle { on_remove = \"forget\" }", 1)
 		if err := os.WriteFile(filepath.Join(filepath.Dir(fleet), "base/main.hcl"), []byte(forget), 0o644); err != nil {
@@ -223,6 +228,12 @@ func TestFleetUnreachable(t *testing.T) {
 		out, stderr, code := tend(t, nil, "plan", "-f", fleet, "--detailed-exitcode")
 		has(t, out, "a, b:\n", "\ngone:\n  Error: connect to 127.0.0.1: host unreachable: ", "\nFleet: 2 hosts to change, 1 failed.\n")
 		if code != 3 {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		// Without a host to apply to, an apply ends where the plan does.
+		out, stderr, code = tend(t, nil, "apply", "-f", fleet, "--on", "gone")
+		if code != 3 || stderr != "" || !strings.HasPrefix(out, "gone:\n  Error: ") || !strings.HasSuffix(out, "\n\nFleet: 1 host failed.\n") ||
+			strings.Count(out, "Fleet:") != 1 || strings.Contains(out, "Left out") {
 			t.Fatalf("exit %d: %s%s", code, out, stderr)
 		}
 		out, code = answer(t, "yes", "apply", "-f", fleet)
@@ -336,7 +347,8 @@ exec "guard" {
 }
 
 // A host that ssh reaches, with its own options and a sudo password from the
-// environment, which wins over TEND_SUDO_PASSWORD and is never printed.
+// environment, which wins over TEND_SUDO_PASSWORD and is never printed. No
+// command leaves its connection open.
 func TestFleetSSH(t *testing.T) {
 	onFleet(t, 1, func(t *testing.T, h []*host) {
 		r := h[0].routes()["ssh"]
@@ -362,6 +374,17 @@ host "web-1" {
 			out, stderr, code := tend(t, env, args...)
 			if all += out + stderr; code != want {
 				t.Fatalf("%q: exit %d: %s%s", args, code, out, stderr)
+			}
+			// The processes of a session have the user in their title. ssh
+			// itself would keep the connection for two minutes.
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+				left := h[0].sh(`for p in /proc/[0-9]*; do tr '\0' ' ' < $p/cmdline 2>/dev/null; echo; done | grep -E '^sshd[^ ]*: op' || true`)
+				if left == "" {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%q leaves its connection open:\n%s", args, left)
+				}
 			}
 			return out
 		}

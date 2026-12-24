@@ -353,6 +353,36 @@ func TestCheckFleet(t *testing.T) {
 	}
 }
 
+// What is wrong with a fleet file is printed with its line, before the error
+// that ends the command.
+func TestFleetFileErrors(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fleet.hcl")
+	if err := os.WriteFile(path, []byte("\nhots \"a\" {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	printed, err := os.Create(filepath.Join(dir, "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer printed.Close()
+	stderr := os.Stderr
+	os.Stderr = printed
+	defer func() { os.Stderr = stderr }()
+	cmd := Root("")
+	cmd.SetArgs([]string{"plan", "-f", path})
+	if err := cmd.ExecuteContext(t.Context()); err == nil || err.Error() != "the fleet file has errors" {
+		t.Errorf("err = %v", err)
+	}
+	got, err := os.ReadFile(printed.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "Error: " + path + ":2: Unsupported block type\n"; !strings.HasPrefix(string(got), want) || strings.Count(string(got), "Error: ") != 1 {
+		t.Errorf("%s\nwant\n%s", got, want)
+	}
+}
+
 func TestHosts(t *testing.T) {
 	t.Setenv("DB_PASSWORD", "s3cret")
 	t.Setenv("VERSION", "")

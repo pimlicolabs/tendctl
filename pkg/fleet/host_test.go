@@ -3,6 +3,7 @@ package fleet
 import (
 	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -250,6 +251,13 @@ host "beta-1" {
   vars   = { version = env("VERSION") }
   config = ["./host"]
   groups = ["beta"]
+}
+host "db-2" { # cannot be reached, which does not concern who reads it
+  ssh           = env("VERSION")
+  ssh_options   = [env("VERSION")]
+  sudo_password = env("VERSION")
+  config        = ["./host"]
+  groups        = ["db"]
 }`)
 		for _, run := range []struct {
 			fs   *facts.Facts
@@ -270,7 +278,8 @@ host "beta-1" {
 		}
 	}
 
-	// A value from the environment is passed on, and shows in no error.
+	// A value from the environment is passed on. An error about an expression
+	// that uses it does not list it.
 	f := loaded(t, `
 group "web" { vars = { token = env("TOKEN") } }
 host "web-1" {
@@ -288,24 +297,44 @@ host "wrong" { config = ["./wrong"] }`)
 	}
 }
 
-// An error in a config shows the values of the variables in its expression,
-// unless they come from a fleet file.
+// An error in a config lists the variables in its expression with their values,
+// unless they come from a fleet file, of which it shows no line either.
 func TestValuesAreNotShown(t *testing.T) {
 	const secret = "s3cret"
 	t.Setenv("TOKEN", secret)
 	const variable = "variable \"token\" {}\n"
-	// A module that is the directory of the fleet file reads that as a config.
 	write(t, map[string]string{
 		"expr/main.hcl":   variable + "file \"a\" {\n path = \"/a\"\n content = \"x${tolist(var.token)}\"\n}",
 		"type/main.hcl":   "variable \"token\" {\n type = number\n}",
 		"module/main.hcl": variable + "module \"m\" {\n source = \"../\"\n}",
 	})
-	for _, dir := range []string{"expr", "type", "module"} {
+	for _, dir := range []string{"expr", "type"} {
 		f := loaded(t, "host \"web-1\" {\n config = [\"./"+dir+"\"]\n vars = { token = env(\"TOKEN\") }\n sudo_password = \"s3cret\"\n}")
 		for _, fs := range []*facts.Facts{testFacts, nil} {
 			res, diags := f.Hosts[0].Config(fs, nil)
 			if got := printed(t, res, diags); !strings.Contains(got, "Error: ") || strings.Contains(got, secret) {
 				t.Errorf("%s: %s", dir, got)
+			}
+		}
+	}
+	// A module that is the directory of the fleet file reads that as a config,
+	// under a name of its own.
+	src := "host \"web-1\" { sudo_password = \"s3cret\" }\ngroup \"all\" {\n config = [\"./module\"]\n vars = { token = env(\"TOKEN\") }\n}"
+	loaded(t, src)
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"fleet.hcl", "./fleet.hcl", filepath.Join(dir, "fleet.hcl")} {
+		f, diags := Load(path)
+		if diags.HasErrors() {
+			t.Fatal(diags)
+		}
+		for _, fs := range []*facts.Facts{testFacts, nil} {
+			res, diags := f.Hosts[0].Config(fs, nil)
+			got := printed(t, res, diags)
+			if !strings.Contains(got, "fleet.hcl:1: ") || strings.Contains(got, secret) || strings.Contains(got, "sudo_password") {
+				t.Errorf("%s: %s", path, got)
 			}
 		}
 	}

@@ -291,6 +291,21 @@ func TestLoadErrors(t *testing.T) {
 	}
 }
 
+// Only a fleet file that ends in .hcl would be read as a config next to it.
+func TestFleetFileNextToConfig(t *testing.T) {
+	write(t, map[string]string{"main.hcl": "variable \"x\" {}\n", "fleet": "host \"a\" {\n config = [\"./\"]\n vars = { x = 1 }\n}"})
+	f, diags := Load("fleet")
+	if diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	if got, want := inherited(f.Hosts[0]), "all; . of a; x = 1 of a:3"; got != want {
+		t.Errorf("%s, want %s", got, want)
+	}
+	if _, diags := f.Hosts[0].Config(testFacts, nil); diags.HasErrors() {
+		t.Error(diags)
+	}
+}
+
 func TestSelect(t *testing.T) {
 	write(t, map[string]string{"base/main.hcl": ""})
 	f := loaded(t, `group "web" {}
