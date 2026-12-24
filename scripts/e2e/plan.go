@@ -164,7 +164,11 @@ func estimate(jobs []*job, limit int, timings map[string]float64) string {
 	}
 	// With fewer machines than pools, one pool waits for another.
 	longest = max(longest, sum/time.Duration(max(1, total)))
-	return fmt.Sprintf("%d jobs, %s, about %d min, about $%.2f", len(jobs), machineCount(total-have[containers], have[containers]), int(math.Ceil(longest.Minutes())), cost)
+	text := fmt.Sprintf("%d jobs, %s, about %d min, about $%.2f", len(jobs), machineCount(total-have[containers], have[containers]), int(math.Ceil(longest.Minutes())), cost)
+	if n := min(warm, have[containers]); n > 0 {
+		text += fmt.Sprintf(", and up to $%.2f for %d builders that wait for the next run", float64(n)*price(containers, idleAfter+reapEvery), n)
+	}
+	return text
 }
 
 func price(pool string, lived time.Duration) float64 {

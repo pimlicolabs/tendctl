@@ -220,9 +220,10 @@ fails there too, and as flaky when it passes. A full run is also red for a test
 that no host ran, and lists the tests that skipped themselves and did not in the
 last full run. The output of each test is in `~/.cache/tend-e2e/runs`.
 
-A run leaves two builders for the next one. `go run ./scripts/e2e reap` deletes
-the builders that no run has used for half an hour, and what killed runs left:
-`scripts/e2e/tend-e2e-reap.timer` runs it for you.
+A run leaves two builders for the next one, at $0.50 an hour each. `go run
+./scripts/e2e reap` deletes the builders that no run has used for half an hour,
+and what killed runs left. Install `scripts/e2e/tend-e2e-reap.timer`, which runs
+it every 15 minutes: without it the builders stay.
 
 `go run ./e2e/pick` prints the tests that a change needs, everything since the
 tree left `origin/main`: those of the resource types that the changed functions

@@ -51,6 +51,8 @@ const (
 	warm = 2
 	// idleAfter is how long a builder may wait for the next run.
 	idleAfter = 30 * time.Minute
+	// reapEvery is how often tend-e2e-reap.timer looks for idle builders.
+	reapEvery = 15 * time.Minute
 )
 
 // builderSizes are the droplet sizes to try for a builder.

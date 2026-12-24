@@ -24,7 +24,7 @@ func TestEstimate(t *testing.T) {
 	// 400 tests of 48 seconds are 20 minutes of a builder.
 	timings = map[string]float64{"boot containers": 120, "Test0 debian:13": 48}
 	jobs := jobsFor(testsNamed(400), []string{"debian:13"}, timings)
-	if got, want := estimate(jobs, 88, timings), "400 jobs, 2 builders, about 13 min, about $0.20"; got != want {
+	if got, want := estimate(jobs, 88, timings), "400 jobs, 2 builders, about 13 min, about $0.20, and up to $0.75 for 2 builders that wait for the next run"; got != want {
 		t.Errorf("containers: %s, want %s", got, want)
 	}
 }
