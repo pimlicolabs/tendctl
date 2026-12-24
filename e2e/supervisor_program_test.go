@@ -276,6 +276,21 @@ supervisor_program "sleep" {
 		}
 		h.runningPids("tend-sleep")
 
+		// Its file deleted by hand, while supervisord still runs it, and once
+		// it unloaded it too: the apply makes it again.
+		for _, unloaded := range []bool{false, true} {
+			h.sh("rm " + path)
+			if unloaded {
+				h.supervisorctl("update tend-sleep")
+			}
+			p = h.plan(cfg("tend-sleep", "hello", ""))
+			if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "supervisor_program.sleep:create" {
+				t.Fatalf("file deleted, unloaded %v: %+v", unloaded, p)
+			}
+			h.apply(cfg("tend-sleep", "hello", ""))
+			h.runningPids("tend-sleep")
+		}
+
 		// running = false stops it, also at supervisord's next start.
 		h.apply(cfg("tend-sleep", "hello", "running = false"))
 		if got := h.programStates("tend-sleep"); !slices.Equal(got, []string{"STOPPED"}) {
