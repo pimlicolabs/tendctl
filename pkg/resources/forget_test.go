@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -128,6 +129,60 @@ func TestForgottenStaysInWhatGoes(t *testing.T) {
 	h.has("")
 }
 
+// archive is an archive with a file bin, extracted at path.
+func (h *absentHost) archive(name, path string, with ...func(*graph.Resource)) graph.Resource {
+	h.t.Helper()
+	h.engine.Registry["archive"] = Archive
+	tarball := buildTar(h.t, []tarEntry{{name: "bin", mode: 0o755, body: "x"}})
+	source := filepath.Join(filepath.Dir(h.dir), "bin.tar")
+	must(h.t, os.WriteFile(source, tarball, 0o644))
+	m := myMeta(h.t, "0755")
+	return h.res("archive", name, fmt.Sprintf(`{"path":"$/%s","source":%q,"sha256":%q,"owner":%q,"group":%q}`, path, source, sha256Hex(tarball), m.Owner, m.Group), with...)
+}
+
+// TestForgottenAtAPathThatGoes: what is forgotten at the very path of something
+// that leaves the config keeps that path too, and the plan knows it.
+func TestForgottenAtAPathThatGoes(t *testing.T) {
+	for _, typ := range []string{"archive", "file_line"} {
+		for _, extra := range []string{"", `,"mode":"0700"`} {
+			h := newAbsentHost(t)
+			top := h.directory("top", "top", `,"purge_unmanaged":true`)
+			goes, forgotten := h.directory("app", "top/app", "", after("directory.top")), h.archive("app", "top/app", after("directory.app"))
+			if typ == "file_line" {
+				goes, forgotten = h.file("app", "top/app", after("directory.top")), h.res(typ, "app", `{"path":"$/top/app","line":"x"}`, after("file.app"))
+			}
+			block := []graph.Removed{{From: typ + ".app", OnRemove: graph.OnRemoveForget}}
+			if _, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{top, goes, forgotten}}, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			// A link cannot take the path, which the plan says before anything is
+			// deleted.
+			link := h.res("symlink", "app", `{"path":"$/top/app","target":"elsewhere"}`, after("directory.top"))
+			_, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{top, link}, Removed: block}, nil)
+			if err == nil || !strings.HasPrefix(err.Error(), "symlink.app: read: ") {
+				t.Fatalf("%s: err = %v", typ, err)
+			}
+
+			top = h.directory("top", "top", `,"purge_unmanaged":true`+extra)
+			p, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{top}, Removed: block}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := planned(p), typ+".app:forget "+goes.Address()+":delete directory.top:update"; got != want {
+				t.Fatalf("plan %q, want %q", got, want)
+			}
+			if !slices.ContainsFunc(p.Changes[2].Diff, func(d engine.FieldDiff) bool {
+				return d.Attr == "unmanaged" && reflect.DeepEqual(d.Old, []any{"app"})
+			}) {
+				t.Errorf("%s: diff %+v", typ, p.Changes[2].Diff)
+			}
+			h.has("top/")
+			h.converged(top)
+		}
+	}
+}
+
 // TestForgottenStaysAfterAFailure: an apply that stops between the forgetting
 // and the removal around it leaves the next one to know what stays.
 func TestForgottenStaysAfterAFailure(t *testing.T) {
@@ -228,6 +283,14 @@ func TestForgottenByAFailedApply(t *testing.T) {
 			h.file("data", "data"), h.file("typo", "nowhere/x", after("file.data"))}})
 		h.apply("file.data:delete")
 		h.has("")
+	})
+	t.Run("at the path of an older record, then that goes", func(t *testing.T) {
+		h := newAbsentHost(t)
+		h.apply("directory.app:create archive.app:create", h.directory("app", "app", ""), h.archive("app", "app", after("directory.app")))
+		h.stops("archive.app:forget file.typo:create", &graph.Graph{Removed: []graph.Removed{{From: "archive.app", OnRemove: graph.OnRemoveForget}},
+			Resources: []graph.Resource{h.directory("app", "app", ""), h.file("typo", "nowhere/x")}})
+		h.apply("directory.app:delete")
+		h.has("app/ app/bin")
 	})
 	t.Run("a second record of it", func(t *testing.T) {
 		h := newAbsentHost(t)

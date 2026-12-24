@@ -367,8 +367,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// earlier holds what an apply that failed forgot, and nothing manages again.
 	earlier := e.stillForgotten(items, st, names)
 	// What is forgotten stays on the host: no removal takes it along. A setting
-	// keeps no object, but the files it wrote stay.
-	forgotten := map[string]bool{}
+	// keeps no object, but the files it wrote stay. The removal of a path in
+	// holds, as resolved, keeps that path for what is forgotten there or in it.
+	forgotten, holds := map[string]bool{}, map[string]bool{}
 	for _, rec := range append(slices.DeleteFunc(allRecords(st), func(rec *state.Record) bool { return !forgets(rec) }), earlier...) {
 		key := rec.Type + " " + rec.ID
 		t, ok := e.Registry[rec.Type]
@@ -376,33 +377,27 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			continue
 		}
 		for _, p := range recordPaths(c, t, rec) {
-			if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
-				names.mark(forgotten, p)
+			if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			names.mark(forgotten, p)
+			for dir := names.real[p]; dir != "/" && !holds[dir]; dir = filepath.Dir(dir) {
+				holds[dir] = true
 			}
 		}
 		if spec, err := t.Decode(rec.Spec); err == nil && !t.IsSetting(c, spec) {
 			c.Declared[key], c.Forgotten[key] = spec, true
 		}
 	}
-	// keepsForgotten reports whether something forgotten is in dir, whose removal
-	// then keeps dir too.
-	keepsForgotten := func(dir string) bool {
-		for p := range forgotten {
-			if names.real[p] == p && strings.HasPrefix(p, names.real[dir]+"/") {
-				return true
-			}
-		}
-		return false
-	}
 	// A path whose record leaves the config, and whose removal deletes it, is
 	// left to that record: a purging directory must not delete it too. A
 	// path that is forgotten is not managed: the record runs first, then the
 	// purge deletes what it left, in the same apply. Nor is one whose removal
-	// keeps it for what is forgotten in it. A path only records
-	// leaving the config hold is also in c.Leaving: their removal deletes
-	// it, so it keeps no directory above it in place. Records an item goes on
-	// with have its path, so they add nothing, and neither does one that kept
-	// its path clear: its removal deletes nothing.
+	// keeps it (holds). A path only records leaving the config hold is also in
+	// c.Leaving: their removal deletes it, so it keeps no directory above it in
+	// place. Records an item goes on with have its path, so they add nothing,
+	// and neither does one that kept its path clear: its removal deletes
+	// nothing.
 	c.Leaving, c.Absent = map[string]bool{}, map[string]bool{}
 	for _, it := range items {
 		for _, p := range it.paths {
@@ -414,7 +409,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	for _, rec := range allRecords(st) {
 		t, ok := e.Registry[rec.Type]
-		if !ok || !t.ClaimsPath || forgets(rec) || e.wasAbsent(rec) || c.Managed[rec.ID] || keepsForgotten(rec.ID) {
+		if !ok || !t.ClaimsPath || forgets(rec) || e.wasAbsent(rec) || c.Managed[rec.ID] || holds[names.real[rec.ID]] {
 			continue
 		}
 		names.mark(c.Leaving, rec.ID)
@@ -483,10 +478,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		// A path held until now by a record of another type, which leaves
 		// the config: that record goes first. When its removal deletes the
 		// path, what is there now, of the other type, is not read: it will
-		// be gone, unless something forgotten in it keeps it.
+		// be gone, unless something forgotten keeps it.
 		prior := it.prior
-		keeps := prior != nil && keepsForgotten(prior.ID)
-		if prior != nil && !forgets(prior) && !e.wasAbsent(prior) && !keeps {
+		deletes := prior != nil && !forgets(prior) && !e.wasAbsent(prior)
+		keeps := deletes && holds[names.real[prior.ID]]
+		if deletes && !keeps {
 			it.live, it.exists = nil, false
 		} else if it.live, it.exists, err = it.typ.Read(c, it.spec); err != nil {
 			if keeps {
