@@ -46,6 +46,11 @@ run a list of steps:
 There is nothing to install on the host. tend is one static binary that copies
 itself over SSH and runs there as root.
 
+It grows with what you manage. A [module](/docs/guides/modules/) describes a part
+of a host once, for any config to call. A [fleet file](/docs/guides/fleets/) lists
+your hosts, and one command plans or applies them all. A
+[provider](/docs/guides/providers/) adds the types for Docker or PostgreSQL.
+
 :::caution[tend is alpha software]
 The config language, state format and CLI can change in any release, with no
 migration path. Try it on hosts you can rebuild before you rely on it.
@@ -56,6 +61,8 @@ migration path. Try it on hosts you can rebuild before you rely on it.
 <CardGrid>
 	<LinkCard title="Quickstart" description="Install tend, then plan and apply a first config." href="/docs/quickstart/" />
 	<LinkCard title="How it works" description="State, ownership and drift: what tend remembers and why." href="/docs/how-it-works/" />
+	<LinkCard title="Modules" description="Describe a part of a host once, then use it in any config." href="/docs/guides/modules/" />
+	<LinkCard title="Fleets" description="List your hosts in one file, and plan or apply them together." href="/docs/guides/fleets/" />
 	<LinkCard title="Resource types" description="Every type and attribute, with an example of each." href="/docs/reference/resources/" />
 	<LinkCard title="Command line" description="Commands, flags, environment variables and exit codes." href="/docs/reference/cli/" />
 </CardGrid>

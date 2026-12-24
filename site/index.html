@@ -73,14 +73,16 @@ Changed outside tend since the last apply:
       mode: <span class="s">"0644"</span> → <span class="s">"0666"</span>
 
 Changes:
+  <span class="m">-</span> apt_package.nginx (nginx), owned: deleted
   <span class="t">~</span> file.caddyfile (/etc/caddy/Caddyfile)
+      mode: <span class="s">"0666"</span> → <span class="s">"0644"</span>
+      sha256: <span class="s">"6b56e39c…"</span> → <span class="s">"3d21319e…"</span>
         @@ -1,3 +1,3 @@
          tend.dev {
 <span class="m">        -  reverse_proxy :8080</span>
 <span class="k">        +  reverse_proxy :8099</span>
          }
-  <span class="a">!</span> systemd_service.caddy (caddy), triggered by file.caddyfile
-  <span class="m">-</span> apt_package.nginx (nginx)
+  <span class="a">!</span> systemd_service.caddy (caddy.service), triggered by file.caddyfile
 
 Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 </div>
@@ -156,22 +158,24 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <button role="tab" aria-selected="true" data-tab="service" class="tab" style="border: 0; cursor: pointer; font: 600 14px Inter, sans-serif; padding: 12px 18px; border-radius: 7px; min-height: 44px">Web service</button>
 <button role="tab" aria-selected="false" data-tab="dev" class="tab" style="border: 0; cursor: pointer; font: 600 14px Inter, sans-serif; padding: 12px 18px; border-radius: 7px; min-height: 44px">Dev box</button>
 <button role="tab" aria-selected="false" data-tab="data" class="tab" style="border: 0; cursor: pointer; font: 600 14px Inter, sans-serif; padding: 12px 18px; border-radius: 7px; min-height: 44px">Secrets &amp; data</button>
+<button role="tab" aria-selected="false" data-tab="fleet" class="tab" style="border: 0; cursor: pointer; font: 600 14px Inter, sans-serif; padding: 12px 18px; border-radius: 7px; min-height: 44px">Many hosts</button>
 </div>
 </div>
 
 <div style="display: flex; flex-wrap: wrap; gap: 24px; align-items: stretch">
 <div style="flex: 999 1 560px; min-width: 0; background: #15171A; border-radius: 14px; overflow: hidden">
-<div style="padding: 12px 20px; border-bottom: 1px solid #2A2E33; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8B9198">config/main.hcl</div>
+<div style="padding: 12px 20px; border-bottom: 1px solid #2A2E33; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8B9198"><span data-panel="service dev data">config/main.hcl</span><span data-panel="fleet" hidden>fleet.hcl</span></div>
 <div data-panel="service">
 <pre style="padding: 22px 24px; color: #E6E4DE"><span class="k">variable</span> <span class="s">"domain"</span> {}
 
-<span class="k">file</span> <span class="s">"caddyfile"</span> {
-  <span class="a">path</span>    = <span class="s">"/etc/caddy/Caddyfile"</span>
-  <span class="a">content</span> = templatefile(<span class="s">"Caddyfile.tmpl"</span>, { domain = var.domain })
-}
-
 <span class="k">apt_package</span> <span class="s">"caddy"</span> {
   <span class="a">name</span> = <span class="s">"caddy"</span>
+}
+
+<span class="k">file</span> <span class="s">"caddyfile"</span> {
+  <span class="a">path</span>       = <span class="s">"/etc/caddy/Caddyfile"</span>
+  <span class="a">content</span>    = templatefile(<span class="s">"Caddyfile.tmpl"</span>, { domain = var.domain })
+  <span class="a">depends_on</span> = [apt_package.caddy]
 }
 
 <span class="k">systemd_service</span> <span class="s">"caddy"</span> {
@@ -224,12 +228,34 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
   <span class="a">name</span> = <span class="s">"deploy"</span>
 }</pre>
 </div>
+<div data-panel="fleet" hidden>
+<pre style="padding: 22px 24px; color: #E6E4DE"><span class="c"># tend apply -f fleet.hcl</span>
+
+<span class="k">group</span> <span class="s">"all"</span> {
+  <span class="a">config</span> = [<span class="s">"./base"</span>]
+}
+
+<span class="k">group</span> <span class="s">"web"</span> {
+  <span class="a">config</span> = [<span class="s">"./web"</span>]
+  <span class="a">vars</span>   = { domain = <span class="s">"example.com"</span> }
+}
+
+<span class="k">host</span> <span class="s">"web-1"</span> {
+  <span class="a">ssh</span>    = <span class="s">"deploy@203.0.113.11"</span>
+  <span class="a">groups</span> = [<span class="s">"web"</span>]
+}
+
+<span class="k">host</span> <span class="s">"web-2"</span> {
+  <span class="a">ssh</span>    = <span class="s">"deploy@203.0.113.12"</span>
+  <span class="a">groups</span> = [<span class="s">"web"</span>]
+}</pre>
+</div>
 </div>
 <div style="flex: 1 1 300px; min-width: 0; display: flex; flex-direction: column; gap: 22px; padding: 8px 4px">
 <div data-panel="service">
 <div style="display: flex; flex-direction: column; gap: 16px">
 <h3 style="margin: 0; font-size: 21px; font-weight: 600">A service and its config, wired together</h3>
-<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">A reference orders resources; <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">triggered_by</code> restarts Caddy only when its file actually changed. Templates use the same HCL syntax as the config.</p>
+<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">A reference or <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">depends_on</code> orders resources; <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">triggered_by</code> restarts Caddy only when its file actually changed. Templates use the same HCL syntax as the config.</p>
 <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">Delete the three blocks and apply: the package, the file and the unit are gone.</p>
 </div>
 </div>
@@ -243,8 +269,15 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <div data-panel="data" hidden>
 <div style="display: flex; flex-direction: column; gap: 16px">
 <h3 style="margin: 0; font-size: 21px; font-weight: 600">Safe around what matters</h3>
-<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">Sensitive files never print their content, and <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">plan --json</code> holds no variable values, so plans can be stored and shared.</p>
+<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">Plans never show what is in a sensitive file, also when saved with <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">plan --json</code>. They do show the changes to every other file, so mark each one that holds a secret.</p>
 <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54"><code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">on_remove = "forget"</code> drops a resource from state and leaves it on disk. <code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">when</code> includes a block only where it applies.</p>
+</div>
+</div>
+<div data-panel="fleet" hidden>
+<div style="display: flex; flex-direction: column; gap: 16px">
+<h3 style="margin: 0; font-size: 21px; font-weight: 600">One file, every host</h3>
+<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54">A <a href="/docs/guides/fleets/">fleet file</a> says which config directories and which values each host gets. tend plans the hosts side by side, shows the plans together and asks once.</p>
+<p style="margin: 0; font-size: 16px; line-height: 1.6; color: #4A4E54"><code style="font-family: 'JetBrains Mono', monospace; font-size: 14px">--on web</code> picks a group. After a host fails, no other is started. Each host keeps its own state, so there is none to share.</p>
 </div>
 </div>
 </div>
@@ -351,6 +384,12 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 <td>Stays on the host; write an operation with <code style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px">present=False</code></td>
 </tr>
 <tr>
+<th scope="row" style="font-weight: 600">Many hosts</th>
+<td style="background: #F3F8F4">A fleet file: hosts, groups and their values</td>
+<td>An inventory: hosts, groups and their variables</td>
+<td>An inventory, in Python</td>
+</tr>
+<tr>
 <th scope="row" style="font-weight: 600">State</th>
 <td style="background: #F3F8F4">Kept on each host: what tend created, and what it adopted</td>
 <td>None</td>
@@ -382,7 +421,7 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 </tr>
 <tr>
 <th scope="row" style="font-weight: 600">Ecosystem</th>
-<td style="background: #F3F8F4">Over 50 built-in types; Linux with apt or dnf</td>
+<td style="background: #F3F8F4">Over 50 built-in types, and providers for Docker and PostgreSQL; Linux with apt or dnf</td>
 <td>Thousands of modules and collections</td>
 <td>Broad set of operations and facts</td>
 </tr>
@@ -445,7 +484,7 @@ document.querySelectorAll('.tab').forEach(function (tab) {
   tab.addEventListener('click', function () {
     var key = tab.dataset.tab;
     document.querySelectorAll('.tab').forEach(function (t) { t.setAttribute('aria-selected', String(t === tab)); });
-    document.querySelectorAll('[data-panel]').forEach(function (p) { p.hidden = p.dataset.panel !== key; });
+    document.querySelectorAll('[data-panel]').forEach(function (p) { p.hidden = !p.dataset.panel.split(' ').includes(key); });
   });
 });
 </script>

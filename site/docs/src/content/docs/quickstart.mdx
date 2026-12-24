@@ -122,7 +122,7 @@ Delete the `file "config"` block and plan once more:
 
 ```text
 Changes:
-  - file.config (/opt/app/config.txt)
+  - file.config (/opt/app/config.txt), owned: deleted
 
 Plan: 1 to delete.
 ```
@@ -130,3 +130,12 @@ Plan: 1 to delete.
 tend created that file, so it deletes it. Had the file been there before tend,
 the plan would fail until you say whether to delete it or keep it. [How it
 works](/docs/how-it-works/#ownership) explains the difference.
+
+## Next steps
+
+- [Writing configs](/docs/guides/writing-configs/) covers inputs, templates, and
+  repeating or skipping resources.
+- [Existing hosts](/docs/guides/existing-hosts/) brings a server that is already
+  set up under tend.
+- [Modules](/docs/guides/modules/) let several configs share a part.
+- [Fleets](/docs/guides/fleets/) plan and apply many hosts with one command.

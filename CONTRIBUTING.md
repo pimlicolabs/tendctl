@@ -12,6 +12,22 @@ A new type is a file in `pkg/resources`, a line in its `resources.go`, a place i
 `internal/docs/groups.go`, an example in `internal/docs/examples`, and the page that `go
 generate ./internal/docs` writes from them.
 
+## Types of a provider
+
+Software with an API or server of its own, such as Docker, gets a provider: a program in
+`providers/<name>`. The comment of [pkg/provider/provider.go](pkg/provider/provider.go) is
+its contract. The rules of this file hold for its types too, with these differences:
+
+- A new type is a file in `providers/<name>`, and an argument of `provider.Main` in its
+  `main.go`. Its place in `groups.go`, its example and its page are as above.
+- A provider imports only `pkg/provider` and `pkg/resource` of tend. Its types cannot have
+  the interfaces that `Type.CoreOnly` names, and have only a part of `Ctx`.
+- A secret is a `provider.Secret`: plans and state hold a digest made with the host's key,
+  `"hmac:"`, not the SHA-256. An attribute that names a file on the host is a
+  `provider.HostFile`.
+- A change to the messages or the schema raises `provider.Protocol`, since tend and a
+  provider work together only when theirs are the same.
+
 ## Ownership and removal
 
 tend never saves what was on the host before and never puts it back. The data a record
