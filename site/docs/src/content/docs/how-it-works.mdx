@@ -17,6 +17,11 @@ description: State, ownership and drift, and what happens when tend runs.
    and applies, saving state after every resource. A run that fails partway
    leaves an accurate record, and the next one continues from there.
 
+With a [fleet file](/docs/guides/fleets/), this happens for many hosts side by side.
+Each has its own connection, facts, plan and lock, and none waits for another. They
+come together once: `tend apply` asks when every host is planned, and shows all the
+plans.
+
 ### Stopping a run
 
 Ctrl-C stops the run on the host too. The command that runs there is
@@ -25,7 +30,8 @@ is killed. No other resource is started, and the host is unlocked. `apt` finishe
 the packages it installs together, and `dnf` its transaction, since stopping them
 halfway would break the host's package database. tend then says how far it came and
 exits 130.
-What was done is recorded, and the next apply goes on from there.
+What was done is recorded, and the next apply goes on from there. In a run over a
+fleet, every host stops this way at the same time, and no other host is started.
 
 A resource that was interrupted can be half done, and the next plan shows what is
 left of it. An `exec` counts as done once its `creates` path exists or its
@@ -52,7 +58,8 @@ same `PATH` (`/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/usr/bin`,
 State is the record of what tend manages on a host: each resource, its
 settings, and how it looked after the last apply. It lives on the host itself,
 in `/var/lib/tend`, readable only by root. There is no state to store or share
-elsewhere, and anyone who can apply to the host sees the same record.
+elsewhere, and anyone who can apply to the host sees the same record. A fleet has no
+state of its own.
 
 ## Ownership
 

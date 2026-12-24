@@ -17,6 +17,7 @@ Hosts: Ubuntu 22.04 and later, Debian 13, Fedora 44 and later, CentOS Stream
 ```sh
 tend plan  -c config/ --host dev@my-server     # what would change, and what was changed by hand
 tend apply -c config/ --host dev@my-server     # plan, ask, apply
+tend apply -f fleet.hcl                        # the same for every host of a file, asking once
 ```
 
 ## Configs
@@ -103,6 +104,41 @@ The [documentation](site/docs/src/content/docs), served at `/docs/` on the
 site, has guides and a reference of every resource type, meta-argument, host
 fact, function and command. `tend schema` prints the resource types as JSON.
 
+## Fleets
+
+A fleet file lists hosts and groups, with the config directories and the values
+that each of them gets:
+
+```hcl
+group "all" {                      # every host is in it
+  config = ["./base"]
+}
+
+group "web" {
+  config = ["./web"]
+  vars   = { domain = "example.com" }
+}
+
+host "web-1" {
+  ssh    = "deploy@203.0.113.11"
+  groups = ["web"]
+}
+```
+
+`tend plan -f fleet.hcl` plans the hosts side by side and shows the plans
+together; `tend apply` asks once, then applies them. `--on web,db-1` picks groups
+and hosts, `--parallel` says how many at a time (10), and after a host has failed
+no other is started unless `--keep-going` is given. A host's values win over its
+groups', and these over those of `all`; two groups that disagree are an error.
+A host that leaves a group loses what the group's config created there.
+
+Configs that are run this way can read `fleet.hosts`, `fleet.groups.<group>` and
+`fleet.host`: names, groups and values, but no facts of other hosts. `tend hosts`
+shows what each host gets, and from which line. `facts`, `validate`, `test`,
+`import` and `fmt` take `-f` too, and `plan -f --json` saves the plans of all hosts
+for `apply -f --plan`. Hosts have no order, and nothing about a fleet is stored:
+the state of each host stays on it.
+
 ## How it works
 
 The controller (your machine, CI, or the portal) evaluates the config into a
@@ -161,7 +197,9 @@ differently, it changes nothing and exits 4.
 
 Exit codes: 0 success, 1 error, 2 changes (`plan --detailed-exitcode`), 3 the
 host could not be reached, or the connection broke (retrying may help), 4 the
-plan changed (`apply --plan`), 130 cancelled with Ctrl-C. Output is plain lines, with no colour or progress bars.
+plan changed (`apply --plan`), 130 cancelled with Ctrl-C. With a fleet file, 3 and
+4 mean that every host that failed did so for that reason, and other failures are
+1. Output is plain lines, with no colour or progress bars.
 
 When tend takes over a host another tool set up, everything it finds is
 adopted. An `import` block, or `tend import <address> [id]`, takes over what
@@ -177,6 +215,7 @@ pkg/resource   the contract resource types implement
 pkg/resources  built-in resource types
 pkg/engine     plan and apply on the host it runs on
 pkg/config     HCL loader: directories of *.hcl -> graph
+pkg/fleet      fleet files, and plans and applies over their hosts
 pkg/facts      host facts
 pkg/target     local, SSH and Docker targets; the remote side of a run
 pkg/agent      the host side of a remote run (`tend agent`)
