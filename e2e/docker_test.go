@@ -17,7 +17,8 @@ import (
 )
 
 // dockerInstall are the commands that install Docker, by image. Each of the
-// distributions has another version.
+// distributions has another version. findutils has the xargs that dockerd needs,
+// which EL8's image lacks.
 func dockerInstall(image string) string {
 	switch name, _, _ := strings.Cut(imageName(image), "-"); name {
 	case "ubuntu":
@@ -28,7 +29,7 @@ func dockerInstall(image string) string {
 		return "dnf install -y -q moby-engine docker-cli docker-compose docker-buildx"
 	}
 	return "curl -fsSo /etc/yum.repos.d/docker-ce.repo https://download.docker.com/linux/centos/docker-ce.repo && " +
-		"dnf install -y -q docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin iptables-nft"
+		"dnf install -y -q docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin iptables findutils"
 }
 
 // dockerImage builds an image of image with Docker in it, and what the tests
