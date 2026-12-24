@@ -241,11 +241,7 @@ func (v *variable) eval(l *loader, f *frame) hcl.Diagnostics {
 // attribute, through a local, a variable's default, for_each or a template
 // alike.
 func numberTexts(f *hcl.File) hcl.Diagnostics {
-	body, ok := f.Body.(*hclsyntax.Body)
-	if !ok {
-		return nil
-	}
-	return hclsyntax.VisitAll(body, func(n hclsyntax.Node) hcl.Diagnostics {
+	return hclsyntax.VisitAll(f.Body.(*hclsyntax.Body), func(n hclsyntax.Node) hcl.Diagnostics {
 		lit, ok := n.(*hclsyntax.LiteralValueExpr)
 		if !ok || !lit.Val.Type().Equals(cty.Number) || lit.Val.IsNull() {
 			return nil

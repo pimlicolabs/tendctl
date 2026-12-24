@@ -32,9 +32,7 @@ type step struct {
 // references returns the variables that expr reads, in the order written.
 func references(expr hcl.Expression) []*reference {
 	w := &referenceWalker{at: map[hclsyntax.Node]*reference{}}
-	if n, ok := expr.(hclsyntax.Node); ok {
-		hclsyntax.Walk(n, w) // it returns what w does: nothing
-	}
+	hclsyntax.Walk(expr.(hclsyntax.Node), w) // it returns what w does: nothing
 	return w.found
 }
 
