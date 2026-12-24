@@ -134,9 +134,7 @@ module "server" {
 		}
 		pkg := map[string]string{"debian": "apt_package", "rhel": "dnf_package"}[h.family]
 		hasTree := func() bool { return h.root("command -v tree").Run() == nil }
-		if hasTree() {
-			t.Fatal("the host has tree already")
-		}
+		h.absent("tree")
 
 		got := strings.Fields(summary(h.apply(cfg("one", "a"))))
 		want := []string{"module.server." + pkg + ".tree:create", "module.server.directory.sites:create", "file.status:create", "module.server.file.conf:create", "module.server.exec.reload:create"}
@@ -628,6 +626,7 @@ file "page" {
 func TestModulesShareAResource(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		moduleHost(h, "")
+		h.absent("tree")
 		const pkg = `
 apt_package "tree" {
   when = host.os.family == "debian"
