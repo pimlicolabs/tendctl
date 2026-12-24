@@ -8,7 +8,9 @@
 // values of their variables. Every host is in the group all.
 //
 // Hosts share nothing and have no order: each has its own connection, facts,
-// graph and plan, and what goes wrong with one leaves the others going.
+// graph and plan, and what goes wrong with one leaves the others going. What a
+// config sees of the other hosts is what the file declares: their names, groups
+// and values. It has an error when it reads the values of a host that are wrong.
 //
 // The file can hold passwords, and values can come from the environment. So no
 // diagnostic of this package shows a line of the file, or the values that an

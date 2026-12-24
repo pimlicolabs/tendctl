@@ -162,6 +162,132 @@ host "incomplete" { config = ["./incomplete"] }`)
 	}
 }
 
+// A config sees of every host what the file declares, without marks, and nothing
+// of how one is reached.
+func TestObject(t *testing.T) {
+	t.Setenv("TOKEN", "t0ken")
+	const secret = "s3cret"
+	t.Setenv("PASSWORD", secret)
+	write(t, map[string]string{"base/main.hcl": ""})
+	f := loaded(t, `
+group "all" {
+  config = ["./base"]
+  vars   = { domain = "example.com", tags = ["a", 1] }
+}
+group "web" { vars = { domain = "web.example.com" } }
+group "empty" {}
+host "web-1" {
+  ssh           = "s3cret@203.0.113.11"
+  ssh_options   = ["-J", "s3cret"]
+  sudo_password = env("PASSWORD")
+  groups        = ["web"]
+  vars          = { token = env("TOKEN"), nested = { token = ["x-${env("TOKEN")}"] } }
+}
+host "db-1" { container = "s3cret" }`)
+	const (
+		web = `{"groups":["all","web"],"name":"web-1","vars":{"domain":"web.example.com","nested":{"token":["x-t0ken"]},"tags":["a",1],"token":"t0ken"}}`
+		db  = `{"groups":["all"],"name":"db-1","vars":{"domain":"example.com","tags":["a",1]}}`
+		all = `{"db-1":` + db + `,"web-1":` + web + `}`
+	)
+	for i, own := range []string{web, db} {
+		object := f.object(f.Hosts[i])
+		if object.ContainsMarked() {
+			t.Fatalf("%s: marks: %#v", f.Hosts[i].Name, object)
+		}
+		want := `{"groups":{"all":` + all + `,"empty":{},"web":{"web-1":` + web + `}},"host":` + own + `,"hosts":` + all + `}`
+		if got := (Value{Value: object}).json(); got != want || strings.Contains(got, secret) {
+			t.Errorf("%s: %s, want %s", f.Hosts[i].Name, got, want)
+		}
+	}
+}
+
+// What is wrong with the values of a host is an error of its own config, and of
+// those of others that read them.
+func TestReadingOtherHosts(t *testing.T) {
+	t.Setenv("VERSION", "")
+	os.Unsetenv("VERSION")
+	t.Setenv("TOKEN", "t0ken")
+	read := func(expr string) string {
+		return "file \"a\" {\n path = \"/a\"\n content = jsonencode(" + expr + ")\n}"
+	}
+	write(t, map[string]string{
+		"host/main.hcl":   read("fleet.host.name"),
+		"web/main.hcl":    read("[for h in fleet.groups.web : h.vars.token]"),
+		"stage/main.hcl":  read("keys(fleet.groups.staging)"),
+		"beta/main.hcl":   read("keys(fleet.groups.beta)"),
+		"db/main.hcl":     read("keys(fleet.groups.db)"),
+		"hosts/main.hcl":  read("keys(fleet.hosts)"),
+		"wrong/main.hcl":  read(`tolist(fleet.hosts["web-1"].vars.token)`),
+		"module/main.hcl": "module \"m\" {\n source = \"./m\"\n peers = fleet.hosts\n}", "module/m/main.hcl": "variable \"peers\" {}\n" + read("keys(var.peers)"),
+	})
+	const (
+		conflict = "Error: stage-1 gets token from two groups:\n  (from the environment)  web      fleet.hcl:2\n  \"b\"                     staging  fleet.hcl:3\nset it on the host, or in one group\n\nThis config reads the values of stage-1 through fleet.\n\n"
+		unset    = "Error: fleet.hcl:15: beta-1: vars.version needs the environment variable VERSION, which is not set\n\nThis config reads the values of beta-1 through fleet.\n\n"
+	)
+	for dir, c := range map[string]struct{ checked, run string }{
+		"host":   {"", ""},
+		"db":     {"", ""},
+		"beta":   {"", unset},
+		"stage":  {conflict, conflict},
+		"web":    {conflict, conflict},
+		"hosts":  {conflict, conflict + unset},
+		"module": {conflict, conflict + unset},
+	} {
+		f := loaded(t, `
+group "web" { vars = { token = env("TOKEN") } }
+group "staging" { vars = { token = "b" } }
+group "beta" {}
+group "db" {}
+host "db-1" {
+  config = ["./`+dir+`"]
+  groups = ["db"]
+}
+host "stage-1" {
+  config = ["./host"]
+  groups = ["web", "staging"]
+}
+host "beta-1" {
+  vars   = { version = env("VERSION") }
+  config = ["./host"]
+  groups = ["beta"]
+}`)
+		for _, run := range []struct {
+			fs   *facts.Facts
+			want string
+		}{{nil, c.checked}, {testFacts, c.run}} {
+			res, diags := f.Hosts[0].Config(run.fs, nil)
+			if got := printed(t, res, diags); got != run.want {
+				t.Errorf("%s, run %v: %s, want %s", dir, run.fs != nil, got, run.want)
+			}
+			if !diags.HasErrors() && res.Graph == nil {
+				t.Errorf("%s: no graph", dir)
+			}
+			// Its own errors do not say that its config reads them.
+			_, diags = f.Hosts[1].Config(run.fs, nil)
+			if got, want := printed(t, nil, diags), strings.Split(conflict, "This config")[0]; got != want {
+				t.Errorf("%s: %q, want %q", f.Hosts[1].Name, got, want)
+			}
+		}
+	}
+
+	// A value from the environment is passed on, and shows in no error.
+	f := loaded(t, `
+group "web" { vars = { token = env("TOKEN") } }
+host "web-1" {
+  config = ["./host"]
+  groups = ["web"]
+}
+host "right" { config = ["./web"] }
+host "wrong" { config = ["./wrong"] }`)
+	if res, diags := f.Hosts[1].Config(testFacts, nil); diags.HasErrors() || !strings.Contains(string(res.Graph.Resources[0].Spec), "t0ken") {
+		t.Errorf("%v %+v", diags, res.Graph)
+	}
+	res, diags := f.Hosts[2].Config(testFacts, nil)
+	if got := printed(t, res, diags); !strings.Contains(got, "Error: Invalid function argument") || strings.Contains(got, "t0ken") {
+		t.Error(got)
+	}
+}
+
 // An error in a config shows the values of the variables in its expression,
 // unless they come from a fleet file.
 func TestValuesAreNotShown(t *testing.T) {

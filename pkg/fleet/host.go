@@ -51,20 +51,12 @@ func (h *Host) Target(o Options) (target.Target, error) {
 // is only checked: a value that needs an environment variable that is not set
 // is then unknown, and otherwise an error. The result is never nil.
 func (h *Host) Config(fs *facts.Facts, providers target.Providers) (*config.Result, hcl.Diagnostics) {
-	var diags hcl.Diagnostics
-	for _, text := range h.conflicts {
-		diags = append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: text})
+	if diags := h.errors(fs != nil); diags.HasErrors() {
+		return &config.Result{}, h.fleet.hide(diags)
 	}
 	values := map[string]config.Input{}
-	for _, name := range slices.Sorted(maps.Keys(h.Values)) {
-		v := h.Values[name]
-		if fs != nil && !v.IsWhollyKnown() {
-			diags = append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: fmt.Sprintf("%s: %s %s", h.Name, v.at(name), v.needs()), Subject: &v.Range})
-		}
+	for name, v := range h.Values {
 		values[name] = config.Input{Value: v.Value, Range: v.Range, Env: v.Env, EnvName: v.EnvName}
-	}
-	if diags.HasErrors() {
-		return &config.Result{}, h.fleet.hide(diags)
 	}
 	if fs != nil {
 		own := *fs // the loader writes into the interfaces
@@ -77,7 +69,22 @@ func (h *Host) Config(fs *facts.Facts, providers target.Providers) (*config.Resu
 	}
 	res, diags := config.Load(config.Options{
 		Dirs: dirs, Facts: fs, Registry: resources.Registry(), Providers: providers.Types,
-		Fleet: &config.Fleet{Host: h.Name, Values: values},
+		Fleet: &config.Fleet{Host: h.Name, Values: values, Object: h.fleet.object(h), Errors: h.fleet.errors(fs != nil)},
 	})
 	return res, h.fleet.hide(diags)
+}
+
+// errors returns what is wrong with the host's values. Only for a run is it an
+// error that one needs an environment variable that is not set.
+func (h *Host) errors(run bool) hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	for _, text := range h.conflicts {
+		diags = append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: text})
+	}
+	for _, name := range slices.Sorted(maps.Keys(h.Values)) {
+		if v := h.Values[name]; run && !v.IsWhollyKnown() {
+			diags = append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: fmt.Sprintf("%s: %s %s", h.Name, v.at(name), v.needs()), Subject: &v.Range})
+		}
+	}
+	return diags
 }

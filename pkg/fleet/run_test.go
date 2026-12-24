@@ -322,7 +322,7 @@ module "m" {
 }
 file "all" {
   path    = "/all"
-  content = join(" ", module.m[*].name)
+  content = join(" ", concat(module.m[*].name, keys(fleet.hosts)))
 }`,
 		"m/main.hcl": `provider "acme" {}
 variable "name" {}
@@ -345,7 +345,7 @@ output "name" { value = acme_thing.x.name }`,
 			t.Fatalf("%s: %v %v", res.Host.Name, res.Err, res.Diags)
 		}
 		last := res.graph.Resources[len(res.graph.Resources)-1]
-		if want := fmt.Sprintf(`"x-%s y-%s"`, res.Host.Name, res.Host.Name); len(res.graph.Resources) != 3 || !strings.Contains(string(last.Spec), want) {
+		if want := fmt.Sprintf(`"x-%s y-%s a b c d e f g h"`, res.Host.Name, res.Host.Name); len(res.graph.Resources) != 3 || !strings.Contains(string(last.Spec), want) {
 			t.Errorf("%s: %s, want %s", res.Host.Name, last.Spec, want)
 		}
 	}

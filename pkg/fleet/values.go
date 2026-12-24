@@ -266,3 +266,53 @@ func (v Value) json() string {
 	}
 	return strings.TrimSuffix(out.String(), "\n")
 }
+
+// object returns what the config of h sees as fleet: what the file declares
+// about every host, but not how one is reached. A variable that the groups of a
+// host disagree on is missing, and a value that needs an unset environment
+// variable is not known. The errors of f say so to a config that reads them.
+func (f *Fleet) object(h *Host) cty.Value {
+	members := map[string]map[string]cty.Value{}
+	for name := range f.groups {
+		members[name] = map[string]cty.Value{} // also without a host
+	}
+	for _, member := range f.Hosts {
+		object := member.object()
+		for _, name := range member.Groups {
+			members[name][member.Name] = object
+		}
+	}
+	groups := map[string]cty.Value{}
+	for name, hosts := range members {
+		groups[name] = cty.ObjectVal(hosts)
+	}
+	return cty.ObjectVal(map[string]cty.Value{"hosts": groups[all], "groups": cty.ObjectVal(groups), "host": h.object()})
+}
+
+func (h *Host) object() cty.Value {
+	vars := map[string]cty.Value{}
+	for name, v := range h.Values {
+		vars[name] = v.Value
+	}
+	var groups []cty.Value
+	for _, name := range h.Groups {
+		groups = append(groups, cty.StringVal(name))
+	}
+	return cty.ObjectVal(map[string]cty.Value{"name": cty.StringVal(h.Name), "groups": cty.ListVal(groups), "vars": cty.ObjectVal(vars)})
+}
+
+// errors returns what is wrong with the values of the hosts of each group, for
+// a config that reads them.
+func (f *Fleet) errors(run bool) map[string]hcl.Diagnostics {
+	out := map[string]hcl.Diagnostics{}
+	for _, h := range f.Hosts {
+		diags := h.errors(run)
+		for _, d := range diags {
+			d.Detail = fmt.Sprintf("This config reads the values of %s through fleet.", h.Name)
+		}
+		for _, name := range h.Groups {
+			out[name] = append(out[name], diags...)
+		}
+	}
+	return out
+}

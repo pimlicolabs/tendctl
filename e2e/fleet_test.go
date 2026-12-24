@@ -503,6 +503,97 @@ group "staging" { vars = { text = "staging.example.com" } }
 	})
 }
 
+// Every host knows the names of all others, whatever --on says. A host that is
+// added or removed changes the others, and one that is removed is left alone.
+func TestFleetReads(t *testing.T) {
+	onFleet(t, 3, func(t *testing.T, h []*host) {
+		web1 := inContainer("web-1", h[0], "groups = [\"web\"]\n  vars = { ip = \"10.0.0.1\" }")
+		db1 := inContainer("db-1", h[1], `vars = { ip = env("DB_IP") }`)
+		web2 := inContainer("web-2", h[2], "groups = [\"web\"]\n  vars = { ip = \"10.0.0.3\" }")
+		const groups = "group \"all\" { config = [\"./base\"] }\ngroup \"web\" {}\n"
+		fleet := filepath.Join(writeTree(t, map[string]string{
+			"base/main.hcl": `
+variable "ip" {}
+hosts_entry "peer" {
+  for_each = fleet.hosts
+  address  = each.value.vars.ip
+  names    = ["${each.key}.tend.test"]
+}
+file "web" {
+  path    = "` + fleetFile + `"
+  content = "${fleet.host.name} ${var.ip}: ${join(" ", [for name, h in fleet.groups.web : "${name}=${h.vars.ip}"])}"
+}
+`,
+			"fleet.hcl": groups + web1 + db1,
+		}), "fleet.hcl")
+		env := []string{"DB_IP=10.0.0.2"}
+		apply := func(want int, args ...string) string {
+			t.Helper()
+			out, stderr, code := tend(t, env, append([]string{"apply", "-f", fleet, "-y"}, args...)...)
+			if code != want {
+				t.Fatalf("exit %d: %s%s", code, out, stderr)
+			}
+			return out
+		}
+		// on checks what a host has: the lines of all hosts, and the file.
+		on := func(h *host, file string, lines ...string) {
+			t.Helper()
+			if got := heLines(h, heHosts); !slices.Equal(got, lines) {
+				t.Fatalf("entries %q, want %q", got, lines)
+			}
+			if got := h.sh("cat " + fleetFile); got != file {
+				t.Fatalf("file %q, want %q", got, file)
+			}
+		}
+		const web1Line, db1Line, web2Line = "10.0.0.1 web-1.tend.test", "10.0.0.2 db-1.tend.test", "10.0.0.3 web-2.tend.test"
+
+		// A value that another host lacks is an error of a config that reads it.
+		out, stderr, code := tend(t, nil, "plan", "-f", fleet, "--on", "web-1")
+		has(t, out, "web-1:\n  Error: "+fleet+":", ": db-1: vars.ip needs the environment variable DB_IP, which is not set\n", "This config reads the values of db-1 through fleet.\n")
+		if code != 1 {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
+		has(t, apply(0, "--on", "web-1"), "\nFleet: 1 host applied.\n")
+		on(h[0], "web-1 10.0.0.1: web-1=10.0.0.1", web1Line, db1Line)
+		if h[1].exists(fleetFile) || heLines(h[1], heHosts) != nil {
+			t.Fatal("db-1 was touched")
+		}
+		has(t, apply(0), "\nFleet: 1 host to change, 1 matches its config.\n")
+		on(h[1], "db-1 10.0.0.2: web-1=10.0.0.1", web1Line, db1Line)
+
+		// A new host.
+		if err := os.WriteFile(fleet, []byte(groups+web1+db1+web2), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, stderr, code = tend(t, env, "plan", "-f", fleet, "--on", "web-1,db-1")
+		has(t, out, "    + hosts_entry.peer[\"web-2\"] (", "    ~ file.web ("+fleetFile+")\n", "\n  Plan: 1 to create, 1 to update.\n", "\nFleet: 2 hosts to change.\n")
+		if code != 0 {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		apply(0)
+		const webs = ": web-1=10.0.0.1 web-2=10.0.0.3"
+		on(h[0], "web-1 10.0.0.1"+webs, web1Line, db1Line, web2Line)
+		on(h[1], "db-1 10.0.0.2"+webs, web1Line, db1Line, web2Line)
+		on(h[2], "web-2 10.0.0.3"+webs, web1Line, db1Line, web2Line)
+
+		// It leaves the file again, but nothing of it goes on its host.
+		records := func() string { return h[2].sh("cd /var/lib/tend && find . -type f | sort | xargs sha256sum") }
+		before := records()
+		if err := os.WriteFile(fleet, []byte(groups+web1+db1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out = apply(0)
+		has(t, out, "    - hosts_entry.peer[\"web-2\"] (", "\nFleet: 2 hosts applied.\n")
+		on(h[0], "web-1 10.0.0.1: web-1=10.0.0.1", web1Line, db1Line)
+		on(h[1], "db-1 10.0.0.2: web-1=10.0.0.1", web1Line, db1Line)
+		on(h[2], "web-2 10.0.0.3"+webs, web1Line, db1Line, web2Line)
+		if after := records(); after != before || !strings.Contains(before, "state.json") {
+			t.Fatalf("the records of the removed host were %s and are %s", before, after)
+		}
+	})
+}
+
 // The config of a host knows the providers given with --provider, and the host
 // gets their binaries: it is the provider there that finds no server.
 func TestFleetProvider(t *testing.T) {
