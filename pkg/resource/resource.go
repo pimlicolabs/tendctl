@@ -102,6 +102,9 @@ type Ctx struct {
 	once   map[string]error
 	kept   map[string]string
 	values map[string]any
+	// plan holds the PlanValues of the plan the run is making, and is nil
+	// while it makes none.
+	plan map[string]any
 }
 
 // Once runs fn the first time key is seen in this run and returns its
@@ -151,6 +154,32 @@ func RunValue[T any](c *Ctx, key string) *T {
 	v := new(T)
 	c.values[key] = v
 	return v
+}
+
+// Planning marks the part of a run that only plans, up to the call of done:
+// nothing in it changes the host, so what a type read there for all its
+// resources at once still holds for the next of them (PlanValue).
+func (c *Ctx) Planning() (done func()) {
+	c.plan = map[string]any{}
+	return func() { c.plan = nil }
+}
+
+// PlanValue returns the value of type T that the plan the run is making keeps
+// under key, the zero value until the type sets it. It is for what a type
+// reads from the host for all its resources at once, such as the table of
+// installed packages, instead of once for each of them. ok is false when the
+// run is not planning: an apply changes the host between two reads, so each
+// must look again.
+func PlanValue[T any](c *Ctx, key string) (v *T, ok bool) {
+	if c.plan == nil {
+		return nil, false
+	}
+	if v, ok := c.plan[key].(*T); ok {
+		return v, true
+	}
+	v = new(T)
+	c.plan[key] = v
+	return v, true
 }
 
 // Logf reports progress.

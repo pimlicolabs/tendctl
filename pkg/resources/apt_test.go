@@ -436,6 +436,54 @@ func fakeApt(t *testing.T) (dir, log string) {
 	return dir, log
 }
 
+// TestDpkgQueryPlanning: a plan asks dpkg once for all its packages, and each
+// gets the lines of its name. After it, every question is asked again.
+func TestDpkgQueryPlanning(t *testing.T) {
+	dir, log := fakeApt(t)
+	table := "hello\tamd64\tii \t2.10\n" +
+		"libtend:amd64\tamd64\tii \t1.0\n" + "libtend:i386\ti386\tii \t1.0\n" +
+		"held\tamd64\thn \t\n" + "virtual\tamd64\tun \t\n"
+	if err := os.WriteFile(filepath.Join(dir, "dpkg-query.out"), []byte(table), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := &resource.Ctx{Context: context.Background()}
+	done := c.Planning()
+	for name, want := range map[string]string{
+		"hello":        "hello/ii ",
+		"libtend":      "libtend:amd64/ii  libtend:i386/ii ",
+		"libtend:i386": "libtend:i386/ii ",
+		"held":         "held/hn ",
+		"virtual":      "virtual/un ",
+		"none":         "",
+		"hel":          "",
+	} {
+		// Twice: the second finds the table as the first left it.
+		for range 2 {
+			lines, err := dpkgQuery(c, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, l := range lines {
+				got = append(got, l.Package+"/"+l.Status)
+			}
+			if strings.Join(got, " ") != want {
+				t.Errorf("%s: %q, want %q", name, got, want)
+			}
+		}
+	}
+	if got := readLines(t, log); len(got) != 1 || !strings.HasSuffix(got[0], " *") {
+		t.Errorf("while planning: %q", got)
+	}
+	done()
+	if _, err := dpkgQuery(c, "hello:amd64"); err != nil {
+		t.Fatal(err)
+	}
+	if got := readLines(t, log); len(got) != 2 || !strings.HasSuffix(got[1], " hello") {
+		t.Errorf("after the plan: %q", got)
+	}
+}
+
 // TestAptPackageCommands runs Create, Update and Delete against fakeApt and
 // checks the commands they run, in order.
 func TestAptPackageCommands(t *testing.T) {

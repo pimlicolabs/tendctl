@@ -821,8 +821,35 @@ const dpkgFormat = `${binary:Package}\t${Architecture}\t${db:Status-Abbrev}\t${V
 // architecture of the name without its qualifier: it reads one its own way,
 // and matches an Architecture: all package only as "<name>:all", while apt
 // takes the host's for it.
+//
+// A plan asks about every package of the config, and each dpkg-query reads
+// dpkg's whole database: there, one that lists every package answers for all
+// of them (resource.PlanValue).
 func dpkgQuery(c *resource.Ctx, name string) ([]dpkgLine, error) {
-	out, err := c.Exec("dpkg-query", "-W", "-f="+dpkgFormat, debBase(name))
+	all, planning := resource.PlanValue[map[string][]dpkgLine](c, "dpkg packages")
+	if !planning {
+		lines, err := dpkgShow(c, debBase(name))
+		return dpkgOf(lines, name, runtime.GOARCH), err
+	}
+	if *all == nil {
+		// The pattern makes dpkg-query list the packages that are not
+		// installed too, as it does for a name: one of them can be on hold.
+		lines, err := dpkgShow(c, "*")
+		if err != nil {
+			return nil, err
+		}
+		*all = map[string][]dpkgLine{}
+		for _, l := range lines {
+			(*all)[debBase(l.Package)] = append((*all)[debBase(l.Package)], l)
+		}
+	}
+	return dpkgOf(slices.Clone((*all)[debBase(name)]), name, runtime.GOARCH), nil
+}
+
+// dpkgShow returns dpkg's lines for the packages whose names match pattern,
+// none when there is no such package (exit 1).
+func dpkgShow(c *resource.Ctx, pattern string) ([]dpkgLine, error) {
+	out, err := c.Exec("dpkg-query", "-W", "-f="+dpkgFormat, pattern)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return nil, nil
@@ -830,7 +857,7 @@ func dpkgQuery(c *resource.Ctx, name string) ([]dpkgLine, error) {
 	if err != nil {
 		return nil, err
 	}
-	return dpkgOf(dpkgLines(out), name, runtime.GOARCH), nil
+	return dpkgLines(out), nil
 }
 
 // dpkgOf keeps the lines of the package name names: every architecture's
