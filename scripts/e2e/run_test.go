@@ -23,6 +23,8 @@ type farm struct {
 	limit int
 	// refuse, when set, is asked before a host is made.
 	refuse func(made int) error
+	// found is set when the hosts were there before the run.
+	found bool
 	// run is what a test does on a host; nil passes in a minute.
 	run func(ctx context.Context, h *fakeHost, test string) outcome
 
@@ -40,6 +42,7 @@ type fakeHost struct {
 	ran     []string
 	busy    int
 	most    int
+	found   bool
 	dead    atomic.Bool
 	deleted bool
 }
@@ -56,7 +59,7 @@ func (f *farm) create(ctx context.Context, name, pool string) (host, error) {
 	if f.limit > 0 && f.up >= f.limit {
 		return nil, errFull
 	}
-	h := &fakeHost{farm: f, id: name, pool: pool, made: time.Now()}
+	h := &fakeHost{farm: f, id: name, pool: pool, made: time.Now(), found: f.found}
 	f.hosts = append(f.hosts, h)
 	f.up++
 	f.most = max(f.most, f.up)
@@ -64,6 +67,8 @@ func (f *farm) create(ctx context.Context, name, pool string) (host, error) {
 }
 
 func (h *fakeHost) name() string { return h.id }
+
+func (h *fakeHost) ours() bool { return !h.found }
 
 func (h *fakeHost) boot(ctx context.Context) error {
 	select {
@@ -275,6 +280,28 @@ func TestRunRetriesOnAFreshDroplet(t *testing.T) {
 	}
 }
 
+// The rest of the queue does not wait until a test has failed twice.
+func TestRunGoesOnWhileATestRunsAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &farm{run: func(_ context.Context, _ *fakeHost, name string) outcome {
+			time.Sleep(20 * time.Second)
+			if name == "Test0" || name == "Test1" || name == "Test2" {
+				return failed
+			}
+			return passed
+		}}
+		r, err, green, out := play(t, t.Context(), f, testsNamed(6), []string{"debian-13"}, 88)
+		if err != nil || green || !strings.Contains(out, "3 passed, 3 failed, 0 flaky") {
+			t.Fatalf("err %v, green %t\n%s", err, green, out)
+		}
+		// Each failure takes a droplet from the queue, 92 seconds to replace,
+		// and the last second try takes one more.
+		if took, most := time.Since(r.start), 5*92*time.Second+6*20*time.Second; took > most {
+			t.Errorf("it took %s, more than %s\n%s", took, most, out)
+		}
+	})
+}
+
 func TestRunMovesTheTestsOfALostDroplet(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var once sync.Once
@@ -320,7 +347,7 @@ func TestRunFailsATestThatLosesItsDroplets(t *testing.T) {
 			return passed
 		}}
 		r, err, green, out := play(t, t.Context(), f, testsNamed(3), []string{"debian-13"}, 88)
-		if err != nil || green || r.jobs[1].result != failed || r.jobs[1].tries != 2 {
+		if err != nil || green || r.jobs[1].result != lost || r.jobs[1].tries != 2 {
 			t.Fatalf("err %v, green %t, %+v\n%s", err, green, r.jobs[1], out)
 		}
 	})
@@ -531,6 +558,18 @@ func TestRunGivesUpABuilderThatLosesTests(t *testing.T) {
 	})
 }
 
+// The next run may have to make its builder, which takes longer than finding one.
+func TestRunLearnsHowLongAMachineTakes(t *testing.T) {
+	for _, found := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			r, _, _, _ := play(t, t.Context(), &farm{found: found}, testsNamed(1), []string{"debian:13"}, 1)
+			if took, learned := r.timings()["boot containers"]; learned == found || learned && took != 92 {
+				t.Errorf("found %t: learned %t, %.0f s", found, learned, took)
+			}
+		})
+	}
+}
+
 // Each test goes where it can run, and a full run is red for one that cannot.
 func TestRunGivesEachTestItsKindOfHost(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -580,8 +619,7 @@ func TestReportATestThatRanNowhere(t *testing.T) {
 		// A test that skips itself now and did not before is listed.
 		var again bytes.Buffer
 		r.out = &again
-		last := r.outcomes()
-		last["Test2 debian-13"] = passed
+		last := &fullRun{Results: map[string]result{"Test1 debian-13": {Outcome: skipped}, "Test1 fedora-45": {Outcome: skipped}, "Test2 debian-13": {Outcome: passed}}}
 		r.report(tests, true, last, 0)
 		if out := again.String(); !strings.Contains(out, "SKIPPED  Test2 debian-13 (passed in the last full run): because") ||
 			strings.Contains(out, "SKIPPED  Test1") || !strings.Contains(out, "3 skipped (1 that ran in the last full run)") {

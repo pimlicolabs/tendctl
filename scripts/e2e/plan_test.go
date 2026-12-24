@@ -76,14 +76,12 @@ func TestNeediest(t *testing.T) {
 	}
 }
 
-// A normal full run has fewer jobs than one with -on all. What the second said
-// about the others stays, or the next one could not tell that they skip
-// themselves now.
+// Most runs have some of the jobs: the times of the others stay.
 func TestSaveKeepsWhatARunDidNotHave(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	save(lastFullFile, map[string]outcome{"TestA debian:13": passed, "TestA fedora-45": passed})
-	save(lastFullFile, map[string]outcome{"TestA debian:13": skipped})
-	if got, want := load[outcome](lastFullFile), map[string]outcome{"TestA debian:13": skipped, "TestA fedora-45": passed}; !maps.Equal(got, want) {
+	save(timingsFile, map[string]float64{"TestA debian:13": 1, "TestA fedora-45": 2})
+	save(timingsFile, map[string]float64{"TestA debian:13": 3})
+	if got, want := load[float64](timingsFile), map[string]float64{"TestA debian:13": 3, "TestA fedora-45": 2}; !maps.Equal(got, want) {
 		t.Errorf("kept %v, want %v", got, want)
 	}
 }

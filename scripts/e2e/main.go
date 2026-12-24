@@ -7,6 +7,7 @@
 //	go run ./scripts/e2e -on containers           only in containers, or droplets
 //	go run ./scripts/e2e -on fedora-45,debian:13  a droplet and a container image
 //	go run ./scripts/e2e -n -run '^TestSysctl'    only print what that takes
+//	go run ./scripts/e2e affected                 the tests that your change needs
 //
 //	go run ./scripts/e2e up <name> [image]        a droplet to work on by hand
 //	go run ./scripts/e2e ip|down <name>           its address; delete it
@@ -27,6 +28,11 @@
 // on a fresh host: it "failed" when it fails there too, and is "flaky" when it
 // passes. A test whose machine went away runs on another.
 //
+// The results of full runs are kept. A failure is "known" when the last full run
+// before the change had it too, and "new" when it did not. The change is what the
+// checkout has since it left -base, origin/main by default, and a run is before it
+// when it had the files of a commit from there on back.
+//
 // It needs doctl, signed in to the account that holds the droplets.
 package main
 
@@ -36,6 +42,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/signal"
@@ -84,14 +91,16 @@ func command(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), ends...)
 	defer stop()
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return runTests(ctx, args)
+		return runTests(ctx, args, false)
 	}
-	usage := errors.New("usage: e2e [-run regexp] [-on images] [-max n] [-n] | up <name> [image] | ip <name> | down <name> | list | reap")
+	usage := errors.New("usage: e2e [affected] [-base commit] [-run regexp] [-on images] [-max n] [-n] | up <name> [image] | ip <name> | down <name> | list | reap")
 	name := ""
 	if len(args) > 1 {
 		name = args[1]
 	}
 	switch cmd := args[0]; {
+	case cmd == "affected":
+		return runTests(ctx, args[1:], true)
 	case cmd == "up" && (len(args) == 2 || len(args) == 3):
 		image := "ubuntu-24-04"
 		if len(args) == 3 {
@@ -132,14 +141,16 @@ func imagesNamed(on string) []string {
 	return chosen
 }
 
-// runTests is the command without a name: it runs tests and reports them.
-func runTests(ctx context.Context, args []string) error {
+// runTests is the command without a name: it runs tests and reports them. With
+// affected set they are those that the change since -base needs.
+func runTests(ctx context.Context, args []string, affected bool) error {
 	flags := flag.NewFlagSet("e2e", flag.ContinueOnError)
 	pattern := flags.String("run", "", "run the tests whose name matches this `regexp` (default all)")
 	on := flags.String("on", "", "run each test on every one of these `images` that can run it, separated by commas: debian-13 is a droplet, debian:13 a container, droplets and containers are all of a kind, and all is both (default each test where it belongs)")
 	most := flags.Int("max", 88, "the most droplets and builders at a time; the account holds 100, for everybody")
 	dry := flags.Bool("n", false, "only print what the run takes")
 	label := flags.String("name", "", "what the names of the droplets start with (default the name of the checkout's directory)")
+	base := flags.String("base", "origin/main", "the `commit` or branch that the change started from: a failure is known when the last full run before the change had it too")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -156,12 +167,26 @@ func runTests(ctx context.Context, args []string) error {
 	everywhere := *on != ""
 	chosen := imagesNamed(cmp.Or(*on, "all"))
 	// A run of everything also vouches that every test ran somewhere.
-	full := *pattern == "" && !slices.ContainsFunc(slices.Concat(images, containerImages), func(i string) bool { return !slices.Contains(chosen, i) })
+	full := !affected && *pattern == "" && !slices.ContainsFunc(slices.Concat(images, containerImages), func(i string) bool { return !slices.Contains(chosen, i) })
 	if platform := runtime.GOOS + "/" + runtime.GOARCH; platform != "linux/amd64" && slices.ContainsFunc(chosen, contained) {
 		return fmt.Errorf("the builders run linux/amd64, and the tests built here are for %s: use -on droplets", platform)
 	}
 
 	top, err := checkout()
+	if err != nil {
+		return err
+	}
+	var picked []string
+	if affected {
+		if picked, err = pick(ctx, top, *base, os.Stderr); err != nil {
+			return err
+		}
+		if len(picked) == 0 {
+			fmt.Println("the change needs no e2e test")
+			return nil
+		}
+	}
+	last, err := lastFull(top, *base)
 	if err != nil {
 		return err
 	}
@@ -180,6 +205,19 @@ func runTests(ctx context.Context, args []string) error {
 		return err
 	}
 	defer claimed.Close()
+	kept := &fullRun{}
+	if full {
+		// Now, as the checkout may change during the run.
+		if kept.Commit, kept.Tree, err = filesOf(top, dir); err != nil {
+			return err
+		}
+		if last != nil && last.Tree != kept.Tree {
+			kept.Since = last.Commit
+			if picked, err = pick(ctx, top, kept.Since, io.Discard); err != nil {
+				return err
+			}
+		}
+	}
 	b := &build{dir: dir}
 	defer b.remove()
 	if err := b.make(ctx, top); err != nil {
@@ -188,7 +226,7 @@ func runTests(ctx context.Context, args []string) error {
 
 	var tests []test
 	for _, t := range b.tests {
-		if match.MatchString(t.name) {
+		if match.MatchString(t.name) && (!affected || slices.Contains(picked, t.name)) {
 			tests = append(tests, t)
 		}
 	}
@@ -198,6 +236,11 @@ func runTests(ctx context.Context, args []string) error {
 		return errors.New("no test matches that can run on these images")
 	}
 	fmt.Printf("%d tests on %d images: %s\n", len(tests), len(chosen), estimate(jobs, *most, timings))
+	if last != nil {
+		fmt.Printf("last full run before the change: %.7s, on %s\n", last.Commit, last.Ended.Format("2 January 15:04"))
+	} else {
+		fmt.Printf("no full run of %s from before the change is kept: a failure may be older than it\n", *base)
+	}
 	if *dry {
 		return nil
 	}
@@ -222,9 +265,12 @@ func runTests(ctx context.Context, args []string) error {
 	c.leaveBuilders()
 	swept := sweep(id)
 	save(timingsFile, r.timings())
-	ok := r.report(tests, full, load[outcome](lastFullFile), time.Since(start))
+	ok := r.report(tests, full, last, time.Since(start))
 	if full && stopped == nil {
-		save(lastFullFile, r.outcomes())
+		kept.Ended = time.Now()
+		if err := kept.keep(id, r, last, picked); err != nil {
+			fmt.Fprintln(os.Stderr, "e2e: keep the results:", err)
+		}
 	}
 	switch {
 	case swept != nil:

@@ -204,16 +204,10 @@ func byLength(jobs []*job) []*job {
 
 func seconds(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
 
-// Two files in the cache hold what a run leaves for the next, by job, which is
-// the test and the image.
-const (
-	// timingsFile has the seconds that each job took when it last ended without
-	// a failure, and "boot <pool>" the seconds until a machine was ready.
-	timingsFile = "timings.json"
-	// lastFullFile has how each job ended in the last full run that had it: one
-	// with -on all has more of them than the others.
-	lastFullFile = "last-full.json"
-)
+// timingsFile, in the cache, has the seconds that each job took when it last
+// ended without a failure, and "boot <pool>" the seconds until a machine that a
+// run made was ready.
+const timingsFile = "timings.json"
 
 func load[V any](name string) map[string]V {
 	kept := map[string]V{}
