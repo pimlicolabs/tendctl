@@ -39,7 +39,7 @@ second argument of `onHosts` says where the test runs:
 | | For | Runs in or on |
 |---|---|---|
 | `anyHost`, `debianHosts`, `rhelHosts` | most tests; those of one family | a container of each distribution |
-| `dropletToo`, `rhelDropletToo` | a test with a part that containers leave out: SELinux's labels, a service under systemd | the same, and a droplet of Debian 13 and of AlmaLinux 10 |
+| `dropletToo`, `rhelDropletToo` | a test with a part that containers leave out: SELinux's labels, a service under systemd | the same, and a droplet of Debian 13 and of AlmaLinux 10 (`rhelDropletToo`: only of the second) |
 | `droplets`, `hosts{family: "rhel", droplet: true}` | what no container does: systemd, the kernel, mounts, `h.reboot` | a droplet of each distribution |
 | `dockerHosts` | the Docker provider | a container with Docker in it |
 
@@ -66,13 +66,19 @@ It needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in.
 | nothing more | once for a batch of changes, on its last commit | 13 min, $2.20 |
 | `-on all` | before a release: every test on every image that can run it | 26 min, $2.60 |
 
-- `-n` only prints the tests, machines, time and cost. `-max 8` keeps to 8 machines.
+- **On a branch that is stacked on another, add `-base tend/x` to each of these.** The
+  change is what the tree has since it left the base, `origin/main` by default, and a
+  failure is compared with the last full run from before that.
+- `-n` only prints how many tests and machines, the time and the cost. `-max 8` keeps to 8
+  machines.
 - `-on debian:13,fedora-45` picks a container (`:`) and a droplet (`-`); `-on containers`
-  and `-on droplets` all of a kind.
-- `affected` takes everything since the tree left `origin/main`. On a branch that is
-  stacked on another, add `-base tend/x`. It runs the tests of the types that the changed
-  functions serve; for the engine, and what more than eight types share, a core set.
-  It does not find every surprise, which is why the full run stays.
+  and `-on droplets` all of a kind. The droplets are `ubuntu-22-04`, `ubuntu-24-04`,
+  `debian-13`, `fedora-45`, `rockylinux-8`, `rockylinux-9` and `almalinux-10`; the
+  containers `ubuntu:22.04` and so on, but `rockylinux/rockylinux:8` and `:9`. A name that
+  is not one of them is tried as it is.
+- `affected` runs the tests of the types that the changed functions serve; for the engine,
+  and what more than eight types share, a core set. It does not find every surprise, which
+  is why the full run stays.
 
 To go step by step, use containers of your own Docker, or a droplet that you keep:
 
@@ -93,7 +99,7 @@ before your change:
 | `NEW` | failed twice, and not in that run | look at your change first |
 | `KNOWN` | failed twice, and in that run too | compare the two reasons: yours may be another |
 | `FLAKY` | passed the second time | read the log; only a normal full run is green with it |
-| `FAILED` | nobody knows whose it is: no such run or result, or no second try | read the log |
+| `FAILED` | nobody knows whose it is: no such run (is `-base` missing?) or result, or no second try | read the log |
 | `NOWHERE` | no host ran the test; a full run is red | its `onHosts`, or a skip |
 | `SKIPPED` | skipped itself, and did not in that run | see that it is meant to |
 
@@ -104,5 +110,6 @@ into main as it was. A full run also prints the new failures that `affected` wou
 missed in the last five: more than one means that the rule in `e2e/pick` has to change.
 
 A run leaves two builders, which run the containers, for the next one, at $0.50 an hour each.
-Install `scripts/e2e/tend-e2e-reap.timer`: it deletes them after half an hour without a run,
-and what killed runs left. Without it, do so with `go run ./scripts/e2e reap`.
+Install the timer that deletes them after half an hour without a run, and what killed runs
+left: the four commands are at the top of `scripts/e2e/tend-e2e-reap.service`. Without it, do
+so with `go run ./scripts/e2e reap`.
