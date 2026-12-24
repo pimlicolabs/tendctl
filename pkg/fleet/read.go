@@ -185,7 +185,7 @@ func (r *reader) checkReferences(expr hcl.Expression) bool {
 
 func (r *reader) group(b block) {
 	if !hclsyntax.ValidIdentifier(b.name) {
-		r.errorf(b.LabelRanges[0], "%q is not a valid group name: use letters, digits, _ and -", b.name)
+		r.errorf(b.LabelRanges[0], "%q is not a valid group name: use letters, digits, _ and -, and start with a letter or _", b.name)
 	}
 	r.fleet.groups[b.name] = r.gives(b)
 }
