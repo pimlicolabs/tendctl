@@ -999,16 +999,27 @@ func TestPnpmPackageOwnPrograms(t *testing.T) {
 				h.as("tester", "rm -f "+b+" && sh -c "+quote(own)+" sh "+quote(strings.TrimSpace(pkg))+" "+b)
 				return look()
 			}
-			was := put()
-			pnpmAs(h, "tester", "remove --global tend-pnpm-dir")
-			left := look()
-			h.sh("rm -f " + b)
-			put()
-			h.apply(h.graph(""))
-			if got := look(); got != left {
-				t.Errorf("%q: removed by pnpm: %q, by tend: %q", was, left, got)
+			// pnpm 10 lists the commands in the package's directory while it
+			// deletes that. Most times it finds none, and once in a few hundred
+			// removals it does and deletes what has their names, whoever's it is.
+			for try := 1; ; try++ {
+				was := put()
+				pnpmAs(h, "tester", "remove --global tend-pnpm-dir")
+				left := look()
+				h.sh("rm -f " + b)
+				put()
+				h.apply(h.graph(""))
+				got := look()
+				h.sh("rm -f " + b)
+				if got == left {
+					break
+				}
+				if try == 3 {
+					t.Errorf("%q: removed by pnpm: %q, by tend: %q", was, left, got)
+					break
+				}
+				t.Logf("%q: removed by pnpm: %q, by tend: %q: again", was, left, got)
 			}
-			h.sh("rm -f " + b)
 		}
 	})
 }
