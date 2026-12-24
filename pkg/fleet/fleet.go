@@ -77,7 +77,8 @@ type Host struct {
 
 // Dir is a config directory of a host.
 type Dir struct {
-	// Path is relative to where the fleet file's path is, such as "infra/base".
+	// Path is joined with the fleet file's directory, such as "infra/base".
+	// Links in the path of that are followed.
 	Path string
 	// From is the name of the group or the host that gives it.
 	From string

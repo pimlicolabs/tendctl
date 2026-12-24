@@ -173,6 +173,43 @@ func TestLinkedWorkingDirectory(t *testing.T) {
 	}
 }
 
+// The same .. goes up from where a link before it leads, in the path of the
+// fleet file and in the paths of what is next to it.
+func TestLinkInPath(t *testing.T) {
+	const file = "host \"a\" {\n config = [\"./base\", \"../shared\"]\n ssh = file(\"../motd\")\n}"
+	write(t, map[string]string{
+		"srv/infra/fleet.hcl": file, "srv/infra/base/main.hcl": "", "srv/infra/sub/fleet.hcl": strings.ReplaceAll(file, "./base", "../base"), "srv/shared/main.hcl": "",
+		"srv/infra/shared/main.hcl": "", "srv/motd": "right", "srv/infra/motd": "right",
+		"base/main.hcl": "", "shared/main.hcl": "", "motd": "wrong", "x/y": "",
+	})
+	for link, to := range map[string]string{"cur": "srv/infra/sub", "x/cur": "../srv/infra/sub"} {
+		if err := os.Symlink(to, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, want := range map[string]string{
+		"cur/../fleet.hcl":           "srv/infra/base srv/shared",
+		"x/../x/cur/../fleet.hcl":    "srv/infra/base srv/shared",
+		"cur/fleet.hcl":              "srv/infra/base srv/infra/shared",
+		"./srv//infra/fleet.hcl":     "srv/infra/base srv/shared",
+		"srv/infra/sub/fleet.hcl":    "srv/infra/base srv/infra/shared",
+		"srv/../srv/infra/fleet.hcl": "srv/infra/base srv/shared",
+	} {
+		f, diags := Load(path)
+		if diags.HasErrors() {
+			t.Errorf("%s: %s", path, printed(t, nil, diags))
+			continue
+		}
+		var dirs []string
+		for _, d := range f.Hosts[0].Dirs {
+			dirs = append(dirs, d.Path)
+		}
+		if got := strings.Join(dirs, " "); got != want || f.Hosts[0].SSH != "right" {
+			t.Errorf("%s: %s, reached as %s, want %s", path, got, f.Hosts[0].SSH, want)
+		}
+	}
+}
+
 func TestLoadErrors(t *testing.T) {
 	t.Setenv("DIR", "")
 	os.Unsetenv("DIR")

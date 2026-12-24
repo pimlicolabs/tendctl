@@ -52,6 +52,8 @@ var details = map[string]string{
 // reader reads one fleet file.
 type reader struct {
 	fleet *Fleet
+	// dir is where the paths in the file start.
+	dir string
 	// ctx is what expressions see.
 	ctx   *hcl.EvalContext
 	diags hcl.Diagnostics
@@ -74,6 +76,12 @@ func Load(path string) (*Fleet, hcl.Diagnostics) {
 
 func (r *reader) read() {
 	src, err := os.ReadFile(r.fleet.Path)
+	if err == nil {
+		// Links are followed first: a .. after one, in the path of the file or
+		// in it, goes up from where the link leads. filepath.Dir takes both out.
+		dir, _ := filepath.Split(r.fleet.Path)
+		r.dir, err = filepath.EvalSymlinks(dir)
+	}
 	if err != nil {
 		r.fail(&hcl.Diagnostic{Severity: hcl.DiagError, Summary: fmt.Sprintf("the fleet file: %v", err)})
 		return
@@ -109,7 +117,7 @@ func (r *reader) read() {
 		return
 	}
 
-	fns := functions(filepath.Dir(r.fleet.Path))
+	fns := functions(r.dir)
 	values, diags := config.Locals(file, locals, fns)
 	if r.fail(diags...); diags.HasErrors() {
 		return
@@ -337,7 +345,7 @@ func (r *reader) dirs(b block) []Dir {
 			r.errorf(rng, `a config directory must be a path that starts with ./ or ../, such as "./base"`)
 			continue
 		}
-		dir := filepath.Join(filepath.Dir(r.fleet.Path), path)
+		dir := filepath.Join(r.dir, path)
 		info, err := r.openDir(dir)
 		if err != nil {
 			r.errorf(rng, "config directory %s: %v", path, err)
