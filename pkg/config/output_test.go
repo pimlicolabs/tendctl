@@ -688,11 +688,21 @@ output "cert" { value = file.cert.path }
 		`join(" ", [for k, tls in local.sites : module.site[k]["cert"] if tls])`:      {content: "/cert/a /cert/h"},
 		`jsonencode([for k, tls in local.sites : module.site[k] if tls && k != "h"])`: {content: `[{"cert":"/cert/a","page":"/page/a"}]`},
 		`join(" ", [for o in ["cert", "page"] : module.site[host.hostname][o]])`:      {content: "/cert/h /page/h"},
+		// One read of a whole copy decides nothing about the others.
+		`jsonencode([module.site["a"], module.site[*].page])`:                            {content: `[{"cert":"/cert/a","page":"/page/a"},["/page/a","/page/b","/page/c","/page/h"]]`},
+		`jsonencode([module.site["a"].cert, module.site["b"].page, module.site["h"]])`:   {content: `["/cert/a","/page/b",{"cert":"/cert/h","page":"/page/h"}]`},
+		`jsonencode([[for k in ["a"] : module.site[k]], length(module.site[*].page)])`:   {content: `[[{"cert":"/cert/a","page":"/page/a"}],4]`},
+		`jsonencode([module.site["a"], local.sites["b"] ? module.site["b"].cert : "-"])`: {content: `[{"cert":"/cert/a","page":"/page/a"},"-"]`},
+		`jsonencode([module.site["a"], local.sites["b"] ? module.site["b"] : null])`:     {content: `[{"cert":"/cert/a","page":"/page/a"},null]`},
+		// What is read of a copy as a whole is not always all of it.
+		`jsonencode(keys(module.site["b"]))`:                            {content: `["cert","page"]`},
 		`module.site["b"].cert`:                                         {disabled: cert},
 		`join(" ", [for k in ["a", "b"] : module.site[k].cert])`:        {disabled: cert},
 		`join(" ", [for k in keys(local.sites) : module.site[k].cert])`: {disabled: both},
 		`jsonencode([for k in ["a", "b"] : module.site[k]])`:            {disabled: cert},
-		`jsonencode(keys(module.site["b"]))`:                            {disabled: cert},
+		`jsonencode([module.site["b"], module.site[*].page])`:           {disabled: cert},
+		`jsonencode([module.site["a"], module.site["b"].cert])`:         {disabled: cert},
+		`jsonencode([module.site["b"]])`:                                {disabled: cert},
 		`join(" ", module.site[*].cert)`:                                {disabled: both},
 		`join(" ", [for k in ["b", "z"] : module.site[k].cert])`:        {other: "Invalid index; The given key does not identify an element in this collection value."},
 		`jsonencode(module.site)`:                                       {disabled: both},
@@ -712,6 +722,30 @@ output "cert" { value = file.cert.path }
 		}
 		if got := spec(t, loaded(t, files, Options{Facts: &h}), "file.t")["content"]; got != want.content {
 			t.Errorf("%s: %q, want %q", content, got, want.content)
+		}
+	}
+}
+
+// The for_each of a resource and that of a call say alike what the copies lack.
+func TestForEachOfCopies(t *testing.T) {
+	files := map[string]string{
+		"config/site/main.hcl": "variable \"tls\" {}\nfile \"cert\" {\n when = var.tls\n path = \"/cert\"\n}\noutput \"page\" { value = \"p\" }\noutput \"cert\" { value = file.cert.path }",
+		"config/m/main.hcl":    "variable \"in\" {}\nfile \"x\" {\n path = \"/x\"\n content = jsonencode(var.in)\n}",
+	}
+	const calls = "module \"site\" {\n source = \"./site\"\n for_each = { a = true, b = %s }\n tls = each.value\n}\n"
+	for user, name := range map[string]string{
+		"file \"x\" {\n for_each = module.site\n path = \"/x\"\n content = jsonencode(each.value)\n}": "file.x",
+		"module \"m\" {\n source = \"./m\"\n for_each = module.site\n in = each.value\n}":             "module.m",
+	} {
+		files["config/main.hcl"] = fmt.Sprintf(calls, "false") + user
+		if got := failed(t, files, Options{Facts: testFacts}); !strings.HasSuffix(got, ": "+name+` refers to module.site["b"].file.cert, which is disabled; `) {
+			t.Errorf("%s: %q", name, got)
+		}
+		files["config/main.hcl"] = fmt.Sprintf(calls, "true") + user
+		for _, r := range loaded(t, files, Options{}).Resources {
+			if strings.Contains(r.Address(), name) && !strings.Contains(string(r.Spec), `{\"cert\":\"/cert\",\"page\":\"p\"}`) {
+				t.Errorf("%s: %s", r.Address(), r.Spec)
+			}
 		}
 	}
 }

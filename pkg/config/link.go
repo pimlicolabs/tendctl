@@ -18,8 +18,7 @@ type use struct {
 	// key says which instance of a for_each block, or which copy of a call, is
 	// read. Nil is every one.
 	key hcl.Expression
-	// whole is set for an output that is read with all others of the copy that
-	// key names.
+	// whole is set for an output that is read with all others.
 	whole bool
 }
 
@@ -193,7 +192,7 @@ func (s *scope) moduleUses(ref *reference) ([]use, *hcl.Diagnostic) {
 	}
 	for _, n := range c.body.nodes {
 		if o, ok := n.(*output); ok {
-			uses = append(uses, use{to: o, call: c, key: all.key, whole: all.key != nil})
+			uses = append(uses, use{to: o, call: c, key: all.key, whole: true})
 		}
 	}
 	return uses, nil
