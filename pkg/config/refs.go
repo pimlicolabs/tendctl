@@ -55,6 +55,8 @@ func (w *referenceWalker) Enter(n hclsyntax.Node) hcl.Diagnostics {
 }
 
 func (w *referenceWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
+	// The calls of a module share its syntax tree, and an earlier one has put
+	// allCopies there.
 	if all, ok := n.(allCopies); ok {
 		n = all.Expression
 	}

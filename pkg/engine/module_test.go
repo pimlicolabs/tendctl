@@ -86,8 +86,7 @@ func TestRemovedCopyTriggers(t *testing.T) {
 }
 
 // TestRemovedModule: one entry for a module decides about all that left with
-// it, but for what its lifecycle says to forget; both hold after an apply
-// that fails before it gets there.
+// it, but for what its lifecycle says to forget.
 func TestRemovedModule(t *testing.T) {
 	const module = `module.site["a.b"]`
 	setup := func(t *testing.T) *fixture {

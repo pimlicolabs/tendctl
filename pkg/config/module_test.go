@@ -801,20 +801,50 @@ import { to = module.site[%[2]s].file.x }
 	}
 }
 
-// Each directory is read once, however often it is called.
+// TestModuleIsReadOnce: a directory is read once, however often it is called and
+// whatever the path that leads to it, so a mistake in it shows once.
 func TestModuleIsReadOnce(t *testing.T) {
-	files := map[string]string{"config/m/main.hcl": "file \"x\" { path = \"/x\" }"}
-	var main strings.Builder
-	for i := range 5 {
-		fmt.Fprintf(&main, "module \"m%d\" { source = \"./m\" }\n", i)
-	}
-	files["config/main.hcl"] = main.String()
-	dir := write(t, files)
-	res, errs := Load(Options{Dirs: []string{filepath.Join(dir, "config")}, Facts: testFacts})
-	if errs == nil && res.Graph == nil {
-		t.Fatal("no graph")
-	}
-	if len(res.Files) != 2 {
+	dir := write(t, map[string]string{
+		"config/main.hcl":   "module \"a\" { source = \"./m\" }\nmodule \"b\" { source = \"./m\" }",
+		"config/n/main.hcl": "module \"c\" { source = \"../m\" }",
+		"config/m/main.hcl": "locals { v = 3.10 }",
+	})
+	t.Chdir(dir)
+	res, errs := Load(Options{Dirs: []string{"config", filepath.Join(dir, "config/n")}, Facts: testFacts})
+	if len(res.Files) != 3 {
 		t.Errorf("read %d files", len(res.Files))
+	}
+	if errs == nil || strings.Count(errs.Error(), "3.10 is a number") != 1 {
+		t.Errorf("want one error: %v", errs)
+	}
+}
+
+// TestSplatInAModuleCalledTwice: the calls of a module share what is read from
+// its files, and each has copies of its own to go over.
+func TestSplatInAModuleCalledTwice(t *testing.T) {
+	g := loaded(t, map[string]string{
+		"config/main.hcl": "module \"one\" {\n source = \"./outer\"\n in = \"one\"\n}\nmodule \"two\" {\n source = \"./outer\"\n in = \"two\"\n}",
+		"config/outer/main.hcl": `
+variable "in" {}
+module "inner" {
+  source   = "../inner"
+  for_each = ["x", "y"]
+  path     = "/${var.in}-${each.key}"
+}
+file "all" {
+  path    = "/${var.in}"
+  content = join(" ", module.inner[*].path)
+}
+`,
+		"config/inner/main.hcl": "variable \"path\" {}\nfile \"f\" { path = var.path }\noutput \"path\" { value = file.f.path }",
+	}, Options{})
+	same(t, "edges", edges(g), []string{
+		`module.one.file.all: module.one.module.inner["x"].file.f module.one.module.inner["y"].file.f |`,
+		`module.two.file.all: module.two.module.inner["x"].file.f module.two.module.inner["y"].file.f |`,
+	})
+	for _, name := range []string{"one", "two"} {
+		if got, want := spec(t, g, "module."+name+".file.all")["content"], fmt.Sprintf("/%[1]s-x /%[1]s-y", name); got != want {
+			t.Errorf("%s: %v, want %s", name, got, want)
+		}
 	}
 }
