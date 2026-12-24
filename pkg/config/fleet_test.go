@@ -73,7 +73,7 @@ func TestFleetValueErrors(t *testing.T) {
 		"wrong type": {map[string]Input{"name": name, "port": given(cty.StringVal("many"), 7)},
 			`fleet.hcl:7,5-9: web-1: variable "port" must be number: a number is required`},
 		"undeclared": {map[string]Input{"name": name, "port": given(cty.NumberIntVal(1), 7), "prot": given(cty.NumberIntVal(1), 8)},
-			`fleet.hcl:8,5-9: web-1: a value was given for variable "prot", which no config declares`},
+			`fleet.hcl:8,5-9: web-1: a value was given for variable "prot", which the host's config does not declare`},
 		"missing": {map[string]Input{"port": given(cty.NumberIntVal(1), 7)},
 			`main.hcl:4,1-16: web-1: variable "name" has no default, and the fleet file gives it no value: set it in vars of the host or of one of its groups`},
 	} {
@@ -156,7 +156,7 @@ func TestFleetValuesFromTheEnvironment(t *testing.T) {
 		"its type":   {"x", Input{Value: site(secret, cty.EmptyTupleVal), Env: true}, `variable "x" must be map(object({port=number})): ` + hidden},
 		"in a set":   {"set", Input{Value: set(cty.StringVal(secret)), Env: true}, `variable "set" must be set(object({port=number,token=string})): ` + hidden},
 		"unset":      {"set", Input{Value: set(cty.UnknownVal(cty.String)), Env: true}, `variable "set" must be set(object({port=number,token=string})): ` + hidden},
-		"undeclared": {"y", Input{Value: right, Env: true}, `a value was given for variable "y", which no config declares; `},
+		"undeclared": {"y", Input{Value: right, Env: true}, `a value was given for variable "y", which the host's config does not declare; `},
 	} {
 		c.in.Range = at(7)
 		values := map[string]Input{"x": {Value: right}, c.name: c.in}

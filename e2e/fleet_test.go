@@ -811,7 +811,7 @@ host "try-1" { container = "none" }
 		t.Fatal(err)
 	}
 	out, stderr, code = tend(t, env, "validate", "-f", fleet)
-	if want := "db-1:\n  Error: " + fleet + ":9: db-1: a value was given for variable \"txet\", which no config declares\n\nError: 1 of 3 hosts failed: db-1\n"; code != 1 || out != "" || stderr != want {
+	if want := "db-1:\n  Error: " + fleet + ":9: db-1: a value was given for variable \"txet\", which the host's config does not declare\n\nError: 1 of 3 hosts failed: db-1\n"; code != 1 || out != "" || stderr != want {
 		t.Fatalf("exit %d: %s%s\nwant %s", code, out, stderr, want)
 	}
 
@@ -942,7 +942,7 @@ host "unset-1" { vars = { text = env("TEND_E2E_UNSET") } }
 
 		// What is wrong with a config is said, and of which host it is.
 		for host, reason := range map[string]string{
-			"typo-1":  ":2: typo-1: a value was given for variable \"txet\", which no config declares",
+			"typo-1":  ":2: typo-1: a value was given for variable \"txet\", which the host's config does not declare",
 			"unset-1": ":3: unset-1: vars.text needs the environment variable TEND_E2E_UNSET, which is not set",
 		} {
 			container, out, code := inTest(wrong, "--on", host)

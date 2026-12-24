@@ -192,7 +192,7 @@ func (l *loader) giveVariables() {
 		return
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.Vars)) {
-		if text, rng := l.undeclared(name, "--var is"); text != "" {
+		if text, rng := l.undeclared(name, "no config declares", "--var is"); text != "" {
 			l.fail(errDiag(text, rng))
 		}
 	}
@@ -219,14 +219,15 @@ func (l *loader) giveVariables() {
 }
 
 // undeclared says what is wrong with a value for name, if the config that is run
-// does not declare it, and which call sets it, if a module does. by is what
-// gives the value.
-func (l *loader) undeclared(name, by string) (string, *hcl.Range) {
+// does not declare it, and which call sets it, if a module does. nowhere says
+// that nothing declares it: other hosts of a fleet have other configs, which
+// can. by is what gives the value.
+func (l *loader) undeclared(name, nowhere, by string) (string, *hcl.Range) {
 	// The root is the first scope.
 	i := slices.IndexFunc(l.scopes, func(s *scope) bool { return s.vars[name] != nil })
 	switch {
 	case i < 0:
-		return fmt.Sprintf("a value was given for variable %q, which no config declares", name), nil
+		return fmt.Sprintf("a value was given for variable %q, which %s", name, nowhere), nil
 	case i > 0:
 		c := l.scopes[i].call
 		return fmt.Sprintf("a value was given for variable %q of %s: set it in the call, since %s for the variables of the config that is run", name, c.path(), by), &c.rng
@@ -239,7 +240,7 @@ func (l *loader) undeclared(name, by string) (string, *hcl.Range) {
 // an error also when the config is only checked.
 func (l *loader) giveFleetValues() (diags hcl.Diagnostics) {
 	for _, name := range slices.Sorted(maps.Keys(l.Fleet.Values)) {
-		if text, _ := l.undeclared(name, "vars are"); text != "" {
+		if text, _ := l.undeclared(name, "the host's config does not declare", "vars are"); text != "" {
 			rng := l.Fleet.Values[name].Range
 			diags = append(diags, errDiag(text, &rng))
 		}

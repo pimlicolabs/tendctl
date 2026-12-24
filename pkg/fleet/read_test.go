@@ -524,7 +524,7 @@ host "d" {
 	for i, want := range []string{
 		"Error: a gets nmae from two groups:\n  (from the environment)  one     fleet.hcl:1\n  2                       second  fleet.hcl:2\nset it on the host, or in one group\n\n",
 		"Error: fleet.hcl:9: b: vars.name needs the environment variable NONE, which is not set\n\n",
-		"Error: fleet.hcl:1: c: a value was given for variable \"nmae\", which no config declares\n\n",
+		"Error: fleet.hcl:1: c: a value was given for variable \"nmae\", which the host's config does not declare\n\n",
 		"Error: fleet.hcl:17: d: vars.a needs an environment variable that is not set\n\n",
 	} {
 		res, diags := f.Hosts[i].Config(testFacts, nil)

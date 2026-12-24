@@ -595,7 +595,7 @@ c  c
           x = (from the environment)
             c, fleet.hcl:5
 
-  Error: fleet.hcl:5: c: a value was given for variable "nmae", which no config declares
+  Error: fleet.hcl:5: c: a value was given for variable "nmae", which the host's config does not declare
 `; out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
 	}
@@ -816,7 +816,7 @@ host "broken-2" { config = ["./broken"] }`)
 	}
 	for _, want := range []string{
 		"torn-1:\n  Error: torn-1 gets text from two groups:\n    \"1\"  a  " + path + ":1\n",
-		"\n\ntypo-1:\n  Error: " + path + ":17: typo-1: a value was given for variable \"txet\", which no config declares\n",
+		"\n\ntypo-1:\n  Error: " + path + ":17: typo-1: a value was given for variable \"txet\", which the host's config does not declare\n",
 		"\n\nbroken-1, broken-2:\n  Error: ",
 		"    on " + broken + " line 1, in file \"x\":\n",
 	} {
