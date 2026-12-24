@@ -92,12 +92,14 @@ type run struct {
 	// alive counts a pool's machines, those being made too; fresh the ones
 	// that have not run a test yet.
 	alive, fresh map[string]int
-	total        int
-	asked        int            // machines so far
-	made         map[string]int // machines that there were, by pool
-	making       int            // machines asked for and not yet there
-	left         int            // jobs without a result
-	failing      map[string]int
+	// retrying counts those that run a job again. Most are of no use after it.
+	retrying map[string]int
+	total    int
+	asked    int            // machines so far
+	made     map[string]int // machines that there were, by pool
+	making   int            // machines asked for and not yet there
+	left     int            // jobs without a result
+	failing  map[string]int
 	// losing has the machines that lost a test. They get no other: their other
 	// slots may not know yet that something is wrong.
 	losing map[host]bool
@@ -116,7 +118,7 @@ type run struct {
 func newRun(m machines, jobs []*job, limit int, dir string, out, results io.Writer) *run {
 	r := &run{
 		machines: m, limit: limit, dir: dir, out: out, results: results, jobs: jobs, left: len(jobs), start: time.Now(), wake: make(chan struct{}, 1),
-		queue: map[string][]*job{}, retries: map[string][]*job{}, alive: map[string]int{}, fresh: map[string]int{},
+		queue: map[string][]*job{}, retries: map[string][]*job{}, alive: map[string]int{}, fresh: map[string]int{}, retrying: map[string]int{},
 		failing: map[string]int{}, losing: map[host]bool{}, made: map[string]int{}, boots: map[string]time.Duration{}, lived: map[string]time.Duration{},
 	}
 	for _, j := range byLength(jobs) {
@@ -196,7 +198,7 @@ func (r *run) fill(ctx context.Context) {
 
 // wants is the pool to make a machine for.
 func (r *run) wants() (string, bool) {
-	work := map[string]time.Duration{}
+	work, have := map[string]time.Duration{}, map[string]int{}
 	for pool, jobs := range r.queue {
 		// First what failed: its droplet has just made room.
 		if r.fresh[pool] < len(r.retries[pool]) {
@@ -205,8 +207,10 @@ func (r *run) wants() (string, bool) {
 		for _, j := range jobs {
 			work[pool] += j.share()
 		}
+		// The queue does not wait for the second tries.
+		have[pool] = r.alive[pool] - r.retrying[pool] - len(r.retries[pool])
 	}
-	return neediest(work, r.alive)
+	return neediest(work, have)
 }
 
 // serve makes a machine, runs jobs on it while it can, and gives it up.
@@ -295,6 +299,9 @@ func (r *run) next(h host, pool string, fresh, fit bool) *job {
 	}
 	j := from[pool][0]
 	from[pool] = from[pool][1:]
+	if pool != containers && j.reason != "" {
+		r.retrying[pool]++
+	}
 	return j
 }
 
@@ -339,6 +346,9 @@ func (r *run) try(ctx context.Context, h host, j *job) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	defer r.changed()
+	if j.reason != "" && j.pool != containers {
+		r.retrying[j.pool]--
+	}
 	json.NewEncoder(r.results).Encode(struct {
 		Test    string  `json:"test"`
 		Image   string  `json:"image"`

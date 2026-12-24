@@ -275,6 +275,28 @@ func TestRunRetriesOnAFreshDroplet(t *testing.T) {
 	}
 }
 
+// The rest of the queue does not wait until a test has failed twice.
+func TestRunGoesOnWhileATestRunsAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &farm{run: func(_ context.Context, _ *fakeHost, name string) outcome {
+			time.Sleep(20 * time.Second)
+			if name == "Test0" || name == "Test1" || name == "Test2" {
+				return failed
+			}
+			return passed
+		}}
+		r, err, green, out := play(t, t.Context(), f, testsNamed(6), []string{"debian-13"}, 88)
+		if err != nil || green || !strings.Contains(out, "3 passed, 3 failed, 0 flaky") {
+			t.Fatalf("err %v, green %t\n%s", err, green, out)
+		}
+		// Each failure takes a droplet from the queue, 92 seconds to replace,
+		// and the last second try takes one more.
+		if took, most := time.Since(r.start), 5*92*time.Second+6*20*time.Second; took > most {
+			t.Errorf("it took %s, more than %s\n%s", took, most, out)
+		}
+	})
+}
+
 func TestRunMovesTheTestsOfALostDroplet(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var once sync.Once
