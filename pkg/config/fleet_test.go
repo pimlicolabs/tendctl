@@ -167,6 +167,30 @@ func TestLocals(t *testing.T) {
 	if got, err := read(""); err != "" || got == nil || len(got) != 0 {
 		t.Errorf("no locals: %v %s", got, err)
 	}
+	// The marks of what the functions return stay, known or not.
+	const mark = "from the environment"
+	fns["marked"] = function.New(&function.Spec{
+		VarParam: &function.Parameter{Name: "x", Type: cty.String},
+		Type:     function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			if len(args) == 0 {
+				return cty.UnknownVal(cty.String).Mark(mark), nil
+			}
+			return args[0].Mark(mark), nil
+		},
+	})
+	got, err = read("locals {\n a = [\"x\", marked(\"y\")]\n b = local.a\n c = marked()\n d = { x = local.c }\n e = [\"z\"]\n}")
+	if err != "" {
+		t.Fatal(err)
+	}
+	for name, marked := range map[string]cty.Value{"a": got["a"].Index(cty.NumberIntVal(1)), "b": got["b"].Index(cty.NumberIntVal(1)), "c": got["c"], "d": got["d"].GetAttr("x")} {
+		if !marked.HasMark(mark) || marked.IsKnown() != (name < "c") {
+			t.Errorf("%s: %#v", name, got[name])
+		}
+	}
+	if got["e"].ContainsMarked() || got["a"].Index(cty.NumberIntVal(0)).IsMarked() {
+		t.Errorf("%#v", got)
+	}
 	for src, want := range map[string]string{
 		"locals {\n a = local.b\n b = local.a\n}":       "fleet.hcl:2,2-13: local reference cycle: [local.a local.b local.a]",
 		"locals {\n a = local.x\n}":                     `fleet.hcl:2,6-13: reference to undeclared local "x"`,

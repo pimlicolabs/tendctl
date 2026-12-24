@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
+	"github.com/zclconf/go-cty/cty/ctymarks"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
@@ -78,9 +79,10 @@ func standIn(lacks ...lack) cty.Value {
 	return cty.DynamicVal.WithMarks(marks)
 }
 
-// lacking returns v without marks, and what it lacks: what stands in for that
-// is unknown, and so is what is made of it. A mark on something known is not
-// about it: a conditional gives its value the marks of the branch not taken too.
+// lacking returns v without the marks of stand-ins, and what it lacks: what
+// stands in for that is unknown, and so is what is made of it. A mark on
+// something known is not about it: a conditional gives its value the marks of
+// the branch not taken too. Other marks stay: they are of who calls Locals.
 func lacking(v cty.Value) (cty.Value, []lack) {
 	found := cty.ValueMarks{}
 	for _, part := range cty.DeepValues(v) {
@@ -88,15 +90,22 @@ func lacking(v cty.Value) (cty.Value, []lack) {
 			maps.Copy(found, part.Marks())
 		}
 	}
-	v, _ = v.UnmarkDeep()
+	v, _ = v.WrangleMarksDeep(func(mark any, _ cty.Path) (ctymarks.WrangleAction, error) {
+		if _, ok := mark.(lack); ok {
+			return ctymarks.WrangleDrop, nil
+		}
+		return nil, nil
+	})
 	return v, sorted(found)
 }
 
-// sorted returns the marks of stand-ins by name, or nil without any.
+// sorted returns the marks that are of stand-ins by name, or nil without any.
 func sorted(marks cty.ValueMarks) []lack {
 	var lacks []lack
 	for m := range marks {
-		lacks = append(lacks, m.(lack))
+		if k, ok := m.(lack); ok {
+			lacks = append(lacks, k)
+		}
 	}
 	slices.SortFunc(lacks, func(a, b lack) int { return strings.Compare(a.name, b.name) })
 	return lacks
@@ -312,10 +321,10 @@ func (l *loader) blame(f *frame, d *decl, expr hcl.Expression, each cty.Value, d
 		return nil, others
 	}
 	_, found := v.UnmarkDeep()
-	if len(found) == 0 {
-		return nil, diags
+	if lacks := sorted(found); lacks != nil {
+		return lacks, nil
 	}
-	return sorted(found), nil
+	return nil, diags
 }
 
 // context returns what expr, which is in d, sees: what it uses, since nothing
