@@ -60,17 +60,39 @@ type job struct {
 
 func (j *job) String() string { return j.test + " " + j.image }
 
-// jobsFor pairs tests with the images they can run on.
-func jobsFor(tests []test, images []string, timings map[string]float64) []*job {
+// runsOn reports whether a test can run on an image.
+func (t test) runsOn(image string) bool {
+	if contained(image) && t.droplet || !contained(image) && t.docker {
+		return false
+	}
+	return t.family == "" || t.family == family(image)
+}
+
+// belongs reports whether a full run has a test on an image: in containers what
+// they can hold, and on droplets the rest, and what a container holds only in
+// part, once for each family.
+func (t test) belongs(image string) bool {
+	return t.runsOn(image) && (contained(image) || t.droplet || t.dropletToo && slices.Contains(bothImages, image))
+}
+
+// beforeRelease reports whether the full run before a release has a test on an
+// image: all that can run there, except that a droplet of hostImages or
+// moreImages leaves out what a container holds as well.
+func (t test) beforeRelease(image string) bool {
+	return t.runsOn(image) && (contained(image) || t.droplet || t.dropletToo || slices.Contains(images, image))
+}
+
+// jobsFor pairs tests with those of the images where they are to run.
+func jobsFor(tests []test, images []string, where func(test, string) bool, timings map[string]float64) []*job {
 	var jobs []*job
 	for _, t := range tests {
 		for _, image := range images {
+			if !where(t, image) {
+				continue
+			}
 			pool := image
 			if contained(image) {
 				pool = containers
-			}
-			if t.droplet && pool == containers || t.docker && pool != containers || t.family != "" && t.family != family(image) {
-				continue
 			}
 			jobs = append(jobs, &job{test: t.name, image: image, pool: pool})
 		}
@@ -211,9 +233,12 @@ func load[V any](name string) map[string]V {
 	return kept
 }
 
-// save writes a file of the cache. Without it a run is only slower or says
-// less, so a failure is no more than a warning.
-func save[V any](name string, kept map[string]V) {
+// save adds what a run learned to a file of the cache, and keeps what the file
+// has of other jobs. Without it a run is only slower or says less, so a failure
+// is no more than a warning.
+func save[V any](name string, learned map[string]V) {
+	kept := load[V](name)
+	maps.Copy(kept, learned)
 	data, err := json.MarshalIndent(kept, "", " ")
 	if err == nil {
 		var dir string

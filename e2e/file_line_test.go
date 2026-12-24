@@ -96,7 +96,7 @@ file_line "b" {
 // Lines that were there are changed, not adopted: removal needs no decision
 // and leaves them. One tend had to add again is its own.
 func TestFileLineChangedLineStays(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		const path = "/etc/tend-sshd.conf"
 		fileLineFixture(h, path, "#PermitRootLogin prohibit-password\n#PasswordAuthentication yes\nPasswordAuthentication yes\nUsePAM yes\n")
 		h.sh("chmod 0600 " + path)
@@ -309,7 +309,7 @@ func TestFileLineInputs(t *testing.T) {
 }
 
 func TestFileLineCreateAndValidate(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.user("tester")
 		const profile = "/home/tester/.tend-profile"
 		g := h.graph(`

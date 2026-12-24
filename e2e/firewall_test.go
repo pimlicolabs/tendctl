@@ -202,7 +202,7 @@ func fwAbsent(h *host) {
 // TestFirewallInstallsToolFirst: the tool and a firewall_port in one
 // apply, through a depends_on that names each family's tool.
 func TestFirewallInstallsToolFirst(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		fwAbsent(h)
 		kmModulesExtra(h)
 		// dnf_package's removal takes along the dependencies nothing needs,
@@ -256,7 +256,7 @@ firewall_port "telnet" {
 // TestFirewallPortLifecycle: ports saved with the firewall off, as on
 // containers, or through a running firewalld on a droplet.
 func TestFirewallPortLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		fwInstall(h)
 		// A rule made by hand, with a comment on ufw.
 		pre := rich("8081", "tcp", "")
@@ -1437,7 +1437,7 @@ file "note" {
 // applies. A replaced rule goes in one, after the new one is there, also
 // when sshd moves to its port in the same apply.
 func TestFirewallPortRemovalsKeepSSHOpen(t *testing.T) {
-	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+	onHosts(t, rhelDropletToo, func(t *testing.T, h *host) {
 		fwInstall(h)
 		if h.shared {
 			fwOff(h)
@@ -1611,7 +1611,7 @@ firewall "fw" {
 // route is in a zone other than the default one, that zone's rules decide
 // whether firewalld is turned on, or reloaded.
 func TestFirewalldOtherZoneKeepsSSHOpen(t *testing.T) {
-	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+	onHosts(t, rhelDropletToo, func(t *testing.T, h *host) {
 		fwInstall(h)
 		if h.shared {
 			fwOff(h)

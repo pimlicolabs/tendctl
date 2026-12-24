@@ -47,9 +47,17 @@ func kmSkipLoaded(t *testing.T, h *host, mods ...string) {
 // kernel stays, and the next test that reboots comes up in it.
 func kmModulesExtra(h *host) {
 	h.t.Helper()
-	if h.shared && h.family == "rhel" && h.root("modprobe -n br_netfilter").Run() != nil {
-		h.install("kernel-modules-$(uname -r)", "kernel-modules-extra-$(uname -r)")
+	if !h.shared || h.family != "rhel" || h.root("modprobe -n br_netfilter").Run() == nil {
+		return
 	}
+	pkgs := []string{"kernel-modules-$(uname -r)", "kernel-modules-extra-$(uname -r)"}
+	if h.os.ID == "rocky" {
+		// Rocky's mirrors have the kernels of the newest minor release only,
+		// and the image may be of the one before.
+		pkgs = append([]string{"--repofrompath=tend-vault,https://dl.rockylinux.org/vault/rocky/" + h.os.VersionID + "/BaseOS/x86_64/os/",
+			"--setopt=tend-vault.skip_if_unavailable=True", "--setopt=tend-vault.gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-10"}, pkgs...)
+	}
+	h.install(pkgs...)
 }
 
 // kmModules is mods and the modules they need, recursively, each before the
@@ -760,20 +768,22 @@ kernel_module "vlan" {
 	})
 }
 
+// kmImage sets img to the running kernel's initramfs: Fedora's and EL's name,
+// or the Debian family's.
+const kmImage = `r=$(uname -r); img=/boot/initramfs-$r.img; [ -e "$img" ] || img=/boot/initrd.img-$r
+`
+
 // kmInitramfs lists the files in the running kernel's initramfs, when it
 // holds a copy of /etc/modprobe.d, as tend tells: initramfs-tools' always
 // does, dracut's in hostonly mode. ok is false otherwise.
 func kmInitramfs(h *host) (listing string, ok bool) {
 	h.t.Helper()
-	out, err := h.root(`r=$(uname -r)
-if command -v dracut >/dev/null; then
-  img=/boot/initramfs-$r.img
-  [ -e "$img" ] || img=/boot/initrd.img-$r
+	out, err := h.root(kmImage + `if command -v dracut >/dev/null; then
   l=$(lsinitrd "$img") || exit 1
   echo "$l" | grep -q 'lib/dracut/hostonly-files' || exit 1
   echo "$l"
 else
-  lsinitramfs /boot/initrd.img-$r
+  lsinitramfs "$img"
 fi`).Output()
 	return string(out), err == nil
 }
@@ -787,13 +797,17 @@ func TestKernelModuleInitramfs(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		dracut := h.root("command -v dracut").Run() == nil
 		if dracut {
-			// The droplets' dracut builds generic images, which hold no
-			// copy of /etc/modprobe.d: build a hostonly one that loads
-			// raid0 early, as for a root on an md RAID 0, and boot it.
+			// The droplets' images are generic, and hold no copy of
+			// /etc/modprobe.d: build a hostonly one that loads raid0
+			// early, as for a root on an md RAID 0, and boot it. The
+			// undo puts the image back: Ubuntu's dracut would build a
+			// hostonly one again, in which tend writes for later tests.
 			kmSkipLoaded(t, h, "raid0")
-			conf := "/etc/dracut.conf.d/zz-tend-e2e.conf"
-			h.fixture(`printf '%s\n' 'hostonly="yes"' 'force_drivers+=" raid0 "' > `+conf+` && dracut --force`,
-				"rm -f "+conf+" && dracut --force")
+			const conf, saved = "/etc/dracut.conf.d/zz-tend-e2e.conf", "/var/tmp/tend-initramfs"
+			// It names the image now: the droplet may come up in another kernel.
+			img := strings.TrimSpace(h.sh(kmImage + `echo "$img"`))
+			h.fixture("cp -a "+img+" "+saved+` && printf '%s\n' 'hostonly="yes"' 'force_drivers+=" raid0 "' > `+conf+` && dracut --force`,
+				"rm -f "+conf+" && mv -f "+saved+" "+img)
 			h.reboot()
 		}
 		listing, ok := kmInitramfs(h)

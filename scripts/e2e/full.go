@@ -31,6 +31,9 @@ type fullRun struct {
 	Since  string   `json:"since,omitempty"`
 	New    []string `json:"new,omitempty"`
 	Missed []string `json:"missed,omitempty"`
+	// earlier is how the jobs that the run did not have ended in the newest one
+	// before it that had them: a run with -on all has more than the others.
+	earlier map[string]result
 }
 
 // result is how a job ended, and why it failed.
@@ -39,11 +42,14 @@ type result struct {
 	Reason  string  `json:"reason,omitempty"`
 }
 
-// was is how a job ended in the run, or empty when the run did not have it or
-// there was no run.
+// was is how a job ended in the run, or in the last before it that had the job.
+// It is empty when none had it or there was no run.
 func (f *fullRun) was(j *job) result {
 	if f == nil {
 		return result{}
+	}
+	if ended, ok := f.earlier[j.String()]; ok {
+		return ended
 	}
 	return f.Results[j.String()]
 }
@@ -112,15 +118,16 @@ func fullRuns() ([]*fullRun, error) {
 // newest for a commit from the merge base with base on back, where e2e/pick sees
 // the change begin too. What base got since is not in the files of the change,
 // and says nothing about its failures. A run is for a commit when it had the same
-// files; Commit is then that commit. It is nil when there is none.
+// files; Commit is then that commit. It is nil when there is none. The runs before
+// it answer for the jobs that it did not have.
 func lastFull(top, base string) (*fullRun, error) {
 	runs, err := fullRuns()
 	if err != nil || len(runs) == 0 {
 		return nil, err
 	}
-	byTree := map[string]*fullRun{}
-	for _, f := range runs {
-		byTree[f.Tree] = f
+	byTree := map[string][]*fullRun{}
+	for _, f := range slices.Backward(runs) {
+		byTree[f.Tree] = append(byTree[f.Tree], f)
 	}
 	from, err := git(top, nil, "merge-base", base, "HEAD")
 	if err != nil {
@@ -130,14 +137,25 @@ func lastFull(top, base string) (*fullRun, error) {
 	if err != nil {
 		return nil, err
 	}
+	var last *fullRun
 	for line := range strings.Lines(commits) {
 		commit, tree, _ := strings.Cut(strings.TrimSpace(line), " ")
-		if f := byTree[tree]; f != nil {
-			f.Commit = commit
-			return f, nil
+		for _, f := range byTree[tree] {
+			if last == nil {
+				last = f
+				last.Commit, last.earlier = commit, map[string]result{}
+				continue
+			}
+			for job, ended := range f.Results {
+				_, own := last.Results[job]
+				if _, newer := last.earlier[job]; !own && !newer {
+					last.earlier[job] = ended
+				}
+			}
 		}
+		delete(byTree, tree) // a revert brings the same files back
 	}
-	return nil, nil
+	return last, nil
 }
 
 // filesOf names the commit that is checked out and the tree of the files as
@@ -192,6 +210,9 @@ func (f *fullRun) keep(id string, r *run, last *fullRun, picked []string) error 
 		f.Results[j.String()] = ended
 		if f.Since == "" || j.result != failed || last.name(j) != isNew || slices.Contains(f.New, j.test) {
 			continue
+		}
+		if _, older := last.earlier[j.String()]; older {
+			continue // it may have begun before Since, and the picker chose for what came after
 		}
 		f.New = append(f.New, j.test)
 		if !slices.Contains(picked, j.test) {

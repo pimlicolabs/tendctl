@@ -114,7 +114,7 @@ npm_package "semver" {
 }
 
 func TestNpmPackageLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		npmTool(h)
 		const dir = "/usr/local/lib/node_modules/semver"
 
@@ -202,7 +202,7 @@ func TestNpmPackageLifecycle(t *testing.T) {
 }
 
 func TestNpmPackageForAUser(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		npmTool(h)
 		h.user("tester")
 		h.as("tester", "true") // su, for the login shell below
@@ -223,7 +223,9 @@ npm_package "parser" {
 		if got := h.sh("su -l tester -c 'command -v parser'"); got != local+"/bin/parser\n" {
 			t.Fatalf("command -v parser in tester's login shell: %q", got)
 		}
-		if npmPresent(h, "/usr/local/lib/node_modules/@babel") || npmPresent(h, "/usr/local/bin/parser") {
+		// npm leaves an empty /usr/local/lib/node_modules/@babel when it
+		// uninstalls a package of that scope, as TestNpmPackageAdopted does.
+		if npmPresent(h, "/usr/local/lib/node_modules/@babel/parser") || npmPresent(h, "/usr/local/bin/parser") {
 			t.Fatal("installed for every user")
 		}
 		// ~/.local/bin takes the label of ~/.local, as any new directory
@@ -541,6 +543,10 @@ func TestNpmPackageInOneApply(t *testing.T) {
 		// Fedora's nodejs conflicts with nodejs22-bin, which dnf install npm
 		// brings.
 		h.absent("npm", "nodejs*")
+		nodejs := "nodejs"
+		if h.os.ID == "fedora" && h.os.VersionID == "44" {
+			nodejs = "nodejs22" // provides nodejs, which no package there is named
+		}
 		// The tool of each family in depends_on: the other family's adds
 		// nothing. The RHEL family's nodejs brings npm.
 		g := h.graph(`
@@ -550,7 +556,7 @@ apt_package "npm" {
 }
 dnf_package "nodejs" {
   when = host.os.family == "rhel"
-  name = "nodejs"
+  name = "` + nodejs + `"
 }
 user "dev" {
   name = "tend-dev"
@@ -629,7 +635,7 @@ func npmChg(h *host) {
 // takes the link of a command only the failed version has, which npm 6 to 10
 // leave.
 func TestNpmPackageFailedChange(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		npmTool(h)
 		npmChg(h)
 		const nm = "/usr/local/lib/node_modules"

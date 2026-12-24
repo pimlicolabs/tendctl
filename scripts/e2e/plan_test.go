@@ -1,6 +1,9 @@
 package main
 
 import (
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,16 +19,93 @@ func TestEstimate(t *testing.T) {
 		{88, "8 jobs, 14 droplets, about 6 min, about $0.14"},
 		{1, "8 jobs, 1 droplets, about 42 min, about $0.03"},
 	} {
-		jobs := jobsFor(testsNamed(4), []string{"debian-13", "fedora-45"}, timings)
+		jobs := jobsFor(testsNamed(4), []string{"debian-13", "fedora-45"}, test.runsOn, timings)
 		if got := estimate(jobs, tc.limit, timings); got != tc.want {
 			t.Errorf("limit %d: %s, want %s", tc.limit, got, tc.want)
 		}
 	}
 	// 400 tests of 48 seconds are 20 minutes of a builder.
 	timings = map[string]float64{"boot containers": 120, "Test0 debian:13": 48}
-	jobs := jobsFor(testsNamed(400), []string{"debian:13"}, timings)
+	jobs := jobsFor(testsNamed(400), []string{"debian:13"}, test.runsOn, timings)
 	if got, want := estimate(jobs, 88, timings), "400 jobs, 2 builders, about 13 min, about $0.20, and up to $0.75 for 2 builders that wait for the next run"; got != want {
 		t.Errorf("containers: %s, want %s", got, want)
+	}
+}
+
+func TestJobsWhereTestsBelong(t *testing.T) {
+	tests := []test{{name: "TestAny"}, {name: "TestReal", droplet: true}, {name: "TestBoth", dropletToo: true}, {name: "TestDnf", family: "rhel", dropletToo: true}, {name: "TestDocker", docker: true}}
+	// Two images of every full run, one of every full run's real-host tests, and
+	// one of a release.
+	on := []string{"debian-13", "almalinux-10", "ubuntu-26-04", "fedora-44", "debian:13", "fedora:44"}
+	for _, tc := range []struct {
+		name  string
+		where func(test, string) bool
+		want  []string
+	}{
+		{"belongs", test.belongs, []string{
+			"TestAny: debian:13 fedora:44",
+			"TestReal: debian-13 almalinux-10 ubuntu-26-04 fedora-44",
+			"TestBoth: debian-13 almalinux-10 debian:13 fedora:44",
+			"TestDnf: almalinux-10 fedora:44",
+			"TestDocker: debian:13 fedora:44",
+		}},
+		{"beforeRelease", test.beforeRelease, []string{
+			"TestAny: debian-13 almalinux-10 debian:13 fedora:44",
+			"TestReal: debian-13 almalinux-10 ubuntu-26-04 fedora-44",
+			"TestBoth: debian-13 almalinux-10 ubuntu-26-04 fedora-44 debian:13 fedora:44",
+			"TestDnf: almalinux-10 fedora-44 fedora:44",
+			"TestDocker: debian:13 fedora:44",
+		}},
+		{"runsOn", test.runsOn, []string{
+			"TestAny: debian-13 almalinux-10 ubuntu-26-04 fedora-44 debian:13 fedora:44",
+			"TestReal: debian-13 almalinux-10 ubuntu-26-04 fedora-44",
+			"TestBoth: debian-13 almalinux-10 ubuntu-26-04 fedora-44 debian:13 fedora:44",
+			"TestDnf: almalinux-10 fedora-44 fedora:44",
+			"TestDocker: debian:13 fedora:44",
+		}},
+	} {
+		var got []string
+		for _, one := range tests {
+			var chosen []string
+			for _, j := range jobsFor([]test{one}, on, tc.where, nil) {
+				chosen = append(chosen, j.image)
+			}
+			got = append(got, one.name+": "+strings.Join(chosen, " "))
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s:\n%s\nwant\n%s", tc.name, strings.Join(got, "\n"), strings.Join(tc.want, "\n"))
+		}
+	}
+}
+
+// Each distribution is there once as a droplet and once as a container.
+func TestImages(t *testing.T) {
+	var droplets, inContainers []string
+	for _, image := range supported(false) {
+		droplets = append(droplets, sameName(image)+" "+family(image))
+	}
+	for _, image := range supported(true) {
+		inContainers = append(inContainers, sameName(image)+" "+family(image))
+	}
+	slices.Sort(droplets)
+	slices.Sort(inContainers)
+	if len(droplets) != 14 || !slices.Equal(droplets, inContainers) {
+		t.Errorf("droplets %q, containers %q", droplets, inContainers)
+	}
+	for _, image := range bothImages {
+		if !slices.Contains(images, image) {
+			t.Errorf("a full run has no %s", image)
+		}
+	}
+}
+
+func TestImagesNamed(t *testing.T) {
+	got, err := imagesNamed("debian-13, fedora-45-x64,containers,debian:13")
+	if want := append([]string{"debian-13", "fedora-45"}, supported(true)...); err != nil || !slices.Equal(got, want) {
+		t.Errorf("%q, %v, want %q", got, err, want)
+	}
+	if got, err := imagesNamed("all,fedora-46"); err == nil {
+		t.Errorf("all in a list names %q", got)
 	}
 }
 
@@ -40,4 +120,20 @@ func TestNeediest(t *testing.T) {
 	if got != "abaab" {
 		t.Errorf("droplets go to %s", got)
 	}
+}
+
+// Most runs have some of the jobs: the times of the others stay.
+func TestSaveKeepsWhatARunDidNotHave(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	save(timingsFile, map[string]float64{"TestA debian:13": 1, "TestA fedora-45": 2})
+	save(timingsFile, map[string]float64{"TestA debian:13": 3})
+	if got, want := load[float64](timingsFile), map[string]float64{"TestA debian:13": 3, "TestA fedora-45": 2}; !maps.Equal(got, want) {
+		t.Errorf("kept %v, want %v", got, want)
+	}
+}
+
+// sameName is what the names of a distribution's two images have in common.
+func sameName(image string) string {
+	name := image[strings.LastIndex(image, "/")+1:]
+	return strings.NewReplacer("-", "", ":", "", ".", "").Replace(name)
 }

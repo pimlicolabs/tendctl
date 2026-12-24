@@ -8,6 +8,18 @@ import (
 	"testing"
 )
 
+// containersDo are the tests that call host.selinux or host.daemon and have no
+// part for a droplet: they are about a host without SELinux, or start
+// supervisord in a way that systemd would not.
+var containersDo = []string{
+	"TestSELinuxBooleanNeedsSELinux",
+	"TestSELinuxFileContextNeedsSELinux",
+	"TestSELinuxPortNeedsSELinux",
+	"TestSupervisorProgramIgnoredNoProcesses",
+	"TestSupervisorProgramNeedsSupervisord",
+	"TestSupervisorProgramNoProcesses",
+}
+
 // TestSuite holds the e2e tests to what pick relies on.
 func TestSuite(t *testing.T) {
 	s, err := load("../..")
@@ -26,6 +38,13 @@ func TestSuite(t *testing.T) {
 		}
 		if len(test.types) == 0 && !core[name] {
 			t.Errorf("%s (%s) has no resource type pick can find in its strings, and is not in the core set: a change to what it tests would not run it", name, test.file)
+		}
+	}
+	// A full run takes a test to a droplet only when its onHosts says so.
+	for name, test := range s.tests {
+		partly := test.decls["e2e.host.selinux"] || test.decls["e2e.host.daemon"]
+		if partly && (test.decls["e2e.anyHost"] || test.decls["e2e.debianHosts"] || test.decls["e2e.rhelHosts"]) && !slices.Contains(containersDo, name) {
+			t.Errorf("%s (%s) has a part for SELinux or systemd, which only a real host runs: give onHosts dropletToo, or droplets when a container runs none of it", name, test.file)
 		}
 	}
 	for _, f := range engineFiles {

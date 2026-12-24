@@ -227,7 +227,7 @@ internal/cli   the CLI: flags and rendering only
 internal/docs  generates the documentation's reference pages from the code
 site/          the website: a landing page, and the documentation in site/docs
 e2e/           end-to-end tests on containers and droplets of every distribution
-scripts/       sandbox droplets for testing, and building providers
+scripts/       the runner of the e2e tests, and building providers
 ```
 
 The SDK is the product: everything the CLI does is a call into `pkg/`.
@@ -250,66 +250,14 @@ agent. To manage a host of another architecture, build for it and pass
 
 ```sh
 go test ./...                          # unit tests
-go run ./scripts/e2e affected          # the e2e tests that your change needs
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
-go run ./scripts/e2e -run '^TestFile'  # some e2e tests, on every image
-go run ./scripts/e2e                   # all of them: about 30 minutes and $3
+go run ./scripts/e2e affected          # the e2e tests that your change needs: up to 12 minutes
+go run ./scripts/e2e                   # all of them: about 20 minutes and $2.50
 ```
 
-`scripts/e2e` runs the e2e tests on machines that it makes at DigitalOcean, as
-many as the work needs, and removes: droplets, and containers on builders. It
-needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in, and
-prints the time and the cost before it starts; `-n` stops there. A few tests
-take 3 to 5 minutes. `-on containers` and `-on droplets` run only a part,
-`-on debian:13,fedora-45` the containers of one image and the droplets of
-another.
-
-A test that fails runs again on a fresh host. Each failure then has a name:
-
-| Name | Means |
-|---|---|
-| `NEW` | It failed twice, and not in the last full run before your change: look at your change first |
-| `KNOWN` | It failed twice, and in that run too. Its reason then is printed as well: yours may be another |
-| `FLAKY` | It passed the second time |
-| `FAILED` | Nobody knows whose it is: that run has no result of it there, or there was no such run, or this one has no second result, because it stopped or the machines went away |
-
-Any of them makes the run red, except that a full run only lists flaky tests. A
-full run is also red for a test that no host ran, and lists the tests that
-skipped themselves and did not in the last one. The output of each test is in
-`~/.cache/tend-e2e/runs`.
-
-The results of every full run are kept in `~/.cache/tend-e2e/full`. The last one
-before your change is the newest that had the files of a commit of `origin/main`,
-from the one where your branch left it on back: what main got since is not in your
-files. So the full run of a branch counts once the branch is squashed into main as
-it was. For a change that is stacked on another branch, give that: `-base tend/x`.
-
-A run leaves two builders for the next one, at $0.50 an hour each. `go run
-./scripts/e2e reap` deletes the builders that no run has used for half an hour,
-and what killed runs left. Install `scripts/e2e/tend-e2e-reap.timer`, which runs
-it every 15 minutes: without it the builders stay.
-
-`affected` asks `go run ./e2e/pick` for the tests that a change needs, everything
-since the tree left `-base`: those of the resource types that the changed
-functions serve, or, for the engine and for what more than eight types share, a
-core set with a lifecycle test of every type.
-
-It finds the tests that go with a change, not every surprise: the whole suite
-still runs once for a batch of changes, and before a release. Each full run
-prints which new failures the picker would have missed, in the last five. More
-than one there means that its rule has to change.
-
-A test says with `onHosts` where it can run: on one family only, on a real host,
-since containers do not run systemd, load kernel modules or mount filesystems,
-or in a container with Docker, as the Docker provider's do. To work on a test,
-run it in containers on your own machine, as many at once as it has CPUs, or on a
-droplet that you keep:
-
-```sh
-TEND_E2E=1 TEND_E2E_IMAGES=debian:13 go test -count=1 -run '^TestFileLifecycle$' ./e2e/
-go run ./scripts/e2e up tend-dev-1 rockylinux-9  # prints how to run tests on it
-go run ./scripts/e2e down tend-dev-1
-```
+The e2e tests run on machines that `scripts/e2e` makes at DigitalOcean, and removes.
+[e2e/README.md](e2e/README.md) says how to write one, which command to use when, and how
+to read the result.
 
 Lint: `gofmt -l . && go vet ./...`.
 
@@ -325,10 +273,11 @@ description or example, or a config in the documentation does not load.
 
 ## Releases
 
-Run the e2e tests on the commit first, with `go run ./scripts/e2e`: nothing runs
-them for you. Then push a tag such as `v0.1.0`. GitHub runs the lint, the unit
-tests and the website's build, and publishes static binaries, `tend-linux-amd64`
-and `tend-linux-arm64`, with `SHA256SUMS`, as a GitHub release.
+Run the e2e tests on the commit first, with `go run ./scripts/e2e -on all`, which
+is red for a flaky test too: nothing runs them for you. Then push a tag such as
+`v0.1.0`. GitHub runs the lint, the unit tests and the website's build, and
+publishes static binaries, `tend-linux-amd64` and `tend-linux-arm64`, with
+`SHA256SUMS`, as a GitHub release.
 
 ## License
 

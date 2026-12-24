@@ -255,7 +255,7 @@ uv_tool "cowsay" {
 }
 
 func TestUvToolEveryUser(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		uvToolHost(h)
 		const env = "/opt/uv/tools/pycowsay"
 		// Python 3.11 is on none of the hosts: uv downloads it into

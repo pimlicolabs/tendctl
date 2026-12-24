@@ -136,7 +136,7 @@ func gemDrift(h *host, p *engine.Plan, id string, want ...string) {
 }
 
 func TestGemPackageLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		gemRuby(h)
 		dir := gemDir(h)
 
@@ -436,7 +436,7 @@ gem_package "gist" {
 }
 
 func TestGemPackageNativeExtensions(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		gemBuild(h)
 		h.user("tester")
 		cfg := h.graph(`

@@ -248,7 +248,7 @@ func TestHostsEntry(t *testing.T) {
 }
 
 func TestHostsEntryAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		heAppend(h, "10.0.0.10\tDB.tend.test # legacy\n10.0.0.11 db.tend.test\n10.0.0.12 x.tend.test db.tend.test\nfd00::10 db.tend.test\n")
 		label := ""
 		if h.selinux() {

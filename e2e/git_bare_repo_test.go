@@ -304,7 +304,7 @@ file "hook" {
 // repository over SSH and clones it. On SELinux hosts sshd confines what it
 // may read, and what tend made and git added has the labels of the policy.
 func TestGitBareRepoPushOverSSH(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.installGit()
 		khClient(h)
 		port := khSSHD(h)

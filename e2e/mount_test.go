@@ -945,7 +945,7 @@ mount "nfs" {
 // not even the fstab line that could stop the next boot (Ansible #59183).
 // Containers cannot mount, so it runs there too.
 func TestMountFailureRollsBack(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
 		before := mountFstabSum(h)
 		g := h.graph(`
@@ -1282,7 +1282,7 @@ func TestSwapFileAbsentTurnedOff(t *testing.T) {
 // TestSwapFileFailedCreateLeavesNothing: swapon refuses a file on tmpfs,
 // and the Create puts everything back. Containers refuse swapon too.
 func TestSwapFileFailedCreateLeavesNothing(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
 		before, swaps := mountFstabSum(h), h.sh("cat /proc/swaps")
 		g := h.graph(`

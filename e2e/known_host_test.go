@@ -207,7 +207,7 @@ known_host "git" {
 }
 
 func TestKnownHostAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		khClient(h)
 		khNoSystemFile(h)
 		orig := khAnsibleExisting +
@@ -306,7 +306,7 @@ known_host "x" {
 }
 
 func TestKnownHostUserFile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		khClient(h)
 		h.user("tend-kh")
 		const ssh = "/home/tend-kh/.ssh"

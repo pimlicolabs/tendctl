@@ -322,3 +322,67 @@ func main() {
 		}
 	}
 }
+
+// A normal full run has no container tests on most droplets. For those the last
+// run with -on all still says how they were, but not what the picker missed: it
+// chose for the change since the newer run.
+func TestLastFullKnowsWhatOnlyAnOlderRunHad(t *testing.T) {
+	dir, git, write := repo(t)
+	keep := func(id string, ended time.Time, jobs map[string]outcome, last *fullRun) (*fullRun, string) {
+		t.Helper()
+		var out bytes.Buffer
+		r := &run{out: &out}
+		for _, image := range []string{"debian:13", "fedora-45"} {
+			if how := jobs[image]; how != "" {
+				r.jobs = append(r.jobs, &job{test: "TestA", image: image, result: how})
+			}
+		}
+		f := &fullRun{Ended: ended}
+		var err error
+		if f.Commit, f.Tree, err = filesOf(dir, t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+		if last != nil {
+			f.Since = last.Commit
+		}
+		if err := f.keep(id, r, last, nil); err != nil {
+			t.Fatal(err)
+		}
+		return f, out.String()
+	}
+	now := time.Now()
+	keep("all", now, map[string]outcome{"debian:13": failed, "fedora-45": passed}, nil)
+	check := func(when string) *fullRun {
+		t.Helper()
+		last, err := lastFull(dir, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if last.Commit != git("rev-parse", "HEAD") {
+			t.Errorf("%s: the run is of %s", when, last.Commit)
+		}
+		for image, want := range map[string]outcome{"debian:13": passed, "fedora-45": passed} {
+			if got := last.was(&job{test: "TestA", image: image}).Outcome; got != want {
+				t.Errorf("%s: TestA %s was %q, want %q", when, image, got, want)
+			}
+		}
+		return last
+	}
+	// On the same commit, and on a later one.
+	keep("normal", now.Add(time.Hour), map[string]outcome{"debian:13": passed}, nil)
+	check("after a normal run")
+	write("2")
+	git("commit", "-qam", "2")
+	keep("later", now.Add(2*time.Hour), map[string]outcome{"debian:13": passed}, nil)
+	last := check("after a normal run of a later commit")
+
+	write("3")
+	f, out := keep("all-again", now.Add(3*time.Hour), map[string]outcome{"debian:13": failed, "fedora-45": failed}, last)
+	if !slices.Equal(f.New, []string{"TestA"}) {
+		t.Errorf("new %q\n%s", f.New, out)
+	}
+	f, out = keep("all-again", now.Add(3*time.Hour), map[string]outcome{"debian:13": passed, "fedora-45": failed}, last)
+	if len(f.New) != 0 || len(f.Missed) != 0 {
+		t.Errorf("new %q, missed %q: the failure can be older than the change since %s\n%s", f.New, f.Missed, last.Commit, out)
+	}
+}
