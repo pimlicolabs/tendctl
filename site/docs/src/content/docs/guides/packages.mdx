@@ -76,6 +76,7 @@ Each package keeps its own line in the plan and its own record. When the install
 fails, tend goes on with one package at a time, so the error names the package at
 fault. Any other change between two packages, such as a file to write, keeps them
 in separate installs, and so does `depends_on` from one to the other. A package
+between them that is already installed does not: tend only records it. A package
 from a local file, with `deb`, is always installed by itself.
 
 `dnf_package` resources are installed one by one, since one can bring the
