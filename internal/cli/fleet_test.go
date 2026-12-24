@@ -457,6 +457,7 @@ variable "workers" {
   default = { b = 2, a = "1" }
 }
 file "x" { path = var.none }
+output "peers" { value = keys(fleet.hosts) } # stage-1 is torn
 `,
 		"plain/main.hcl": "",
 	}
@@ -598,6 +599,15 @@ c  c
   Error: fleet.hcl:5: c: a value was given for variable "nmae", which the host's config does not declare
 `; out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+
+	// The error of the command is apart from the last host.
+	const last = "            default, plain/main.hcl:1\n"
+	if stdout, _, err := runTend(t, "hosts", "-f", "fleet.hcl", "--on", "a,b"); err == nil || err.Error() != "1 of 2 hosts failed: a" || !strings.HasSuffix(stdout, last+"\n") {
+		t.Errorf("%v: %s", err, stdout)
+	}
+	if stdout, _, err := runTend(t, "hosts", "-f", "fleet.hcl", "--on", "b"); err != nil || !strings.HasSuffix(stdout, last) {
+		t.Errorf("%v: %s", err, stdout)
 	}
 }
 

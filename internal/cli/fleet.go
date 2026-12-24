@@ -294,8 +294,9 @@ func hostsCmd() *cobra.Command {
 		Short: "List the hosts of a fleet file, or what some of them get",
 		Long: "List the hosts of a fleet file: how each is reached, and its groups. With --on, show what\n" +
 			"each of these hosts gets: its config directories and the group that each comes from, and\n" +
-			"the variables of its config, with their values and where each is written. A value that the\n" +
-			"fleet file reads from the environment is not shown. It connects to no host.",
+			"the variables of its config, with their values and where each is written. The value of a\n" +
+			"variable that the fleet file reads from the environment is not shown. It connects to no\n" +
+			"host.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if _, err := f.checkFleet(cmd); err != nil {
@@ -316,6 +317,7 @@ func hostsCmd() *cobra.Command {
 			results, vars := variablesOf(hosts, providers)
 			renderDetails(os.Stdout, results, vars, terminalWidth(os.Stdout))
 			if bad := failed(results); len(bad) > 0 {
+				fmt.Println() // the error is not about the last host
 				return &exitError{code: 1, msg: someFailed(bad, len(hosts))}
 			}
 			return nil
