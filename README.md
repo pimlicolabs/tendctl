@@ -241,6 +241,8 @@ before your change is the newest that had the files of a commit of `origin/main`
 from the one where your branch left it on back: what main got since is not in your
 files. So the full run of a branch counts once the branch is squashed into main as
 it was. For a change that is stacked on another branch, give that: `-base tend/x`.
+A normal full run has no container tests on most droplets: for those the newest
+run before it that had them counts, the last one with `-on all`.
 
 A run leaves two builders for the next one, at $0.50 an hour each. `go run
 ./scripts/e2e reap` deletes the builders that no run has used for half an hour,
