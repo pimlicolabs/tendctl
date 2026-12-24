@@ -15,6 +15,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/fleet"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
@@ -39,13 +40,15 @@ func (f *flags) checkFleet(cmd *cobra.Command) (bool, error) {
 		}
 		return false, nil
 	}
-	for _, name := range []string{"config", "var", "host", "container", "state-dir"} {
-		if given(name) {
-			more := ""
-			if name == "host" || name == "container" {
-				more = "; --on picks hosts of the fleet file"
-			}
-			return false, fmt.Errorf("--%s cannot be used with -f: the fleet file says how each host is reached and what it gets%s", name, more)
+	for _, c := range [][2]string{
+		{"config", "set config in the fleet file, on a host or a group"},
+		{"var", "set vars in the fleet file, on a host or a group"},
+		{"host", "pick hosts of the fleet file with --on"},
+		{"container", "pick hosts of the fleet file with --on"},
+		{"state-dir", "each host of a fleet has its state in " + state.DefaultDir},
+	} {
+		if given(c[0]) {
+			return false, fmt.Errorf("--%s cannot be used with -f: %s", c[0], c[1])
 		}
 	}
 	switch {

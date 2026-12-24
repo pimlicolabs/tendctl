@@ -318,14 +318,17 @@ func TestCheckFleet(t *testing.T) {
 	}
 	none := filepath.Join(dir, "none.hcl")
 	missing := filepath.Join(dir, "missing.hcl")
-	const picks = "; --on picks hosts of the fleet file"
-	const perHost = " cannot be used with -f: the fleet file says how each host is reached and what it gets"
+	const with = " cannot be used with -f: "
+	const picks = with + "pick hosts of the fleet file with --on"
+	const config = "--config" + with + "set config in the fleet file, on a host or a group"
+	const vars = "--var" + with + "set vars in the fleet file, on a host or a group"
+	const state = "--state-dir" + with + "each host of a fleet has its state in /var/lib/tend"
 	for args, want := range map[string]string{
-		"plan -f F -c .":           "--config" + perHost,
-		"plan -f F --var a=b":      "--var" + perHost,
-		"apply -f F --host h":      "--host" + perHost + picks,
-		"facts -f F --container c": "--container" + perHost + picks,
-		"plan -f F --state-dir /x": "--state-dir" + perHost,
+		"plan -f F -c .":           config,
+		"plan -f F --var a=b":      vars,
+		"apply -f F --host h":      "--host" + picks,
+		"facts -f F --container c": "--container" + picks,
+		"plan -f F --state-dir /x": state,
 		"apply -f F -y --plan=":    "--plan names no file",
 		"apply -f F --plan F":      none + " is not a plan saved by plan --json: EOF",
 		"plan --on a":              "--on needs a fleet file, given with -f",
