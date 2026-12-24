@@ -1,0 +1,480 @@
+---
+title: Fleets
+description: List your hosts in one file, and plan or apply all of them with one command.
+---
+
+A fleet file lists your hosts, and says which config directories and which values
+each of them gets. One command then plans or applies all of them side by side. It
+does the job of an Ansible inventory, and of the part of a playbook that says what
+runs where.
+
+## From one host to a file
+
+Say this is how you apply a web server, from two
+[layers](/docs/guides/writing-configs/#layer-directories):
+
+```sh
+tend apply -c base/ -c web/ --host deploy@203.0.113.11 \
+  --var admin_email=ops@example.com \
+  --var private_ip=10.0.0.11 --var port=3000
+```
+
+The second web server takes the same command with other addresses, and the proxy in
+front of them takes another directory. A fleet file is those commands written down
+once. Put it next to the directories:
+
+```text
+infra/
+├── fleet.hcl
+├── base/       # what every host gets
+├── web/        # the app
+└── proxy/      # what sends requests to the web hosts
+```
+
+```hcl title="fleet.hcl"
+group "all" {
+  config = ["./base"]
+  vars   = { admin_email = "ops@example.com" }
+}
+
+group "web" {
+  config = ["./web"]
+  vars   = { port = 3000 }
+}
+
+host "web-1" {
+  ssh    = "deploy@203.0.113.11"
+  groups = ["web"]
+  vars   = { private_ip = "10.0.0.11" }
+}
+
+host "web-2" {
+  ssh    = "deploy@203.0.113.12"
+  groups = ["web"]
+  vars   = { private_ip = "10.0.0.12" }
+}
+
+host "proxy" {
+  ssh    = "deploy@203.0.113.10"
+  config = ["./proxy"]
+  vars   = { private_ip = "10.0.0.10", domain = "example.com" }
+}
+```
+
+- `ssh` is what `--host` takes. Leave it out for a host that ssh knows by the name
+  of the block, such as an alias in `~/.ssh/config`.
+- `config` names directories, as `-c` does, and `vars` sets variables, as `--var`
+  does.
+- A `group` holds what several hosts share. Every host is in the group `all`.
+
+The directories stay what they were. These two write only files, to keep the
+example short:
+
+```hcl title="base/main.hcl"
+variable "admin_email" {}
+
+variable "private_ip" {}
+
+file "motd" {
+  path    = "/etc/motd"
+  content = "${var.private_ip} is managed by tend. Ask ${var.admin_email} first.\n"
+}
+```
+
+```hcl title="web/app.hcl"
+variable "port" {
+  type = number
+}
+
+variable "workers" {
+  type    = number
+  default = 4
+}
+
+directory "app" {
+  path = "/srv/app"
+}
+
+file "env" {
+  path    = "${directory.app.path}/app.env"
+  content = "LISTEN=${var.private_ip}:${var.port}\nWORKERS=${var.workers}\n"
+}
+```
+
+The two files of `proxy/` are [further down](#read-the-fleet-from-a-config). To
+follow along, copy them now: a directory that the fleet file names must exist.
+
+## See what each host gets
+
+`tend hosts` lists the hosts, how each is reached and its groups. It connects to
+none of them:
+
+```sh
+tend hosts -f fleet.hcl
+```
+
+```text
+web-1  deploy@203.0.113.11  all, web
+web-2  deploy@203.0.113.12  all, web
+proxy  deploy@203.0.113.10  all
+```
+
+With `--on`, it shows everything that a host gets, and the line that each value
+comes from:
+
+```sh
+tend hosts -f fleet.hcl --on web-1
+```
+
+```text
+web-1  deploy@203.0.113.11
+  groups  all, web
+
+  config  base/   all
+          web/    web
+
+  vars    admin_email = "ops@example.com"
+            all, fleet.hcl:3
+          port = 3000
+            web, fleet.hcl:8
+          private_ip = "10.0.0.11"
+            web-1, fleet.hcl:14
+          workers = 4
+            default, web/app.hcl:7
+```
+
+A host's own value wins over that of a group, and a group's over that of `all`.
+When two groups of a host disagree, that host fails until you set the value on the
+host, or in only one group. A misspelt name is an error too, because nothing
+declares it.
+
+For a value that changes with every run, or a secret, read the environment:
+`vars = { version = env("VERSION") }`. The [reference](/docs/reference/fleet-file/)
+has all the rules.
+
+## Plan and apply
+
+```sh
+tend plan -f fleet.hcl
+```
+
+```text
+web-1, web-2:
+  Changes:
+    + file.motd (/etc/motd)
+    + directory.app (/srv/app)
+    + file.env (/srv/app/app.env)
+
+  Plan: 3 to create.
+
+proxy:
+  Changes:
+    + file.motd (/etc/motd)
+    + directory.caddy (/etc/caddy)
+    + file.caddyfile (/etc/caddy/Caddyfile)
+
+  Plan: 3 to create.
+
+Fleet: 3 hosts to change.
+```
+
+Each host is planned by itself, with its own facts, as `tend plan --host` does it.
+Hosts whose plans read the same share a heading, so thirty hosts that need one
+change take no more room than one. As soon as a line differs, such as an address
+in a diff, each has its own.
+
+`tend apply -f fleet.hcl` shows the same and asks once, for all of them. Then every
+line has its host in front:
+
+```text
+Apply these changes on 3 hosts? Only 'yes' is accepted: yes
+
+web-1  file.motd: create...
+proxy  file.motd: create...
+web-2  file.motd: create...
+web-1  directory.app: create...
+proxy  directory.caddy: create...
+web-2  directory.app: create...
+web-1  file.env: create...
+proxy  file.caddyfile: create...
+web-2  file.env: create...
+web-1  Apply complete.
+proxy  Apply complete.
+web-2  Apply complete.
+
+Fleet: 3 hosts applied.
+```
+
+Each host applies the plan that it showed, or nothing if it would plan differently
+by then.
+
+To work on some of the hosts, name them or their groups:
+
+```sh
+tend apply -f fleet.hcl --on web          # one group
+tend apply -f fleet.hcl --on web-1,proxy  # two hosts
+```
+
+tend works on 10 hosts at a time. `--parallel` sets another number.
+
+## When a host fails
+
+A host that can't be reached, or whose config has errors, is shown with its error.
+The others are planned, and the question is about them alone. Say you try
+`workers = 8` in the group `web` while `web-2` is down:
+
+```text
+web-1:
+  Changes:
+    ~ file.env (/srv/app/app.env)
+        sha256: "6e2cccc4…" → "8438c218…"
+          @@ -1,2 +1,2 @@
+           LISTEN=10.0.0.11:3000
+          -WORKERS=4
+          +WORKERS=8
+
+  Plan: 1 to update.
+
+web-2:
+  Error: connect to deploy@203.0.113.12: host unreachable: ssh deploy@203.0.113.12: exit status 255: ssh: connect to host 203.0.113.12 port 22: Connection timed out
+
+proxy:
+  No changes: the host matches the config.
+
+Fleet: 1 host to change, 1 matches its config, 1 failed.
+Left out, because they failed: web-2.
+
+Apply these changes on 1 host? Only 'yes' is accepted:
+```
+
+The next apply brings `web-2` up to date, once it is back.
+
+When a host fails while it is applied, its apply ends there. Hosts that are already
+running finish, and no other is started, so a broken change stops at the first
+hosts. This is the end of an apply with `--parallel 1`, with a full disk on
+`web-1`:
+
+```text
+web-1  file.env: update...
+web-1  Apply failed: file.env: write /srv/app/app.env: no space left on device
+
+Failed:
+  web-1: file.env: write /srv/app/app.env: no space left on device
+Not started: web-2
+
+Fleet: 1 host failed, 1 not started.
+```
+
+With `--keep-going`, tend starts the remaining hosts all the same.
+
+### Connections
+
+- **Use keys or an agent.** ssh can't ask for a host's password, and when several
+  jump hosts ask for theirs at once, the questions run into each other. For a jump
+  host that has to ask, use `--parallel 1`.
+- **A host that hangs** holds up the question until ssh gives up on it, which can
+  take minutes. `--ssh-option=-oConnectTimeout=10` makes that 10 seconds. If you
+  press Ctrl-C instead, tend names the hosts it was still waiting for.
+- **A jump host** can refuse some of many connections that arrive at once. Lower
+  `--parallel` then.
+
+## Read the fleet from a config
+
+Some of what is on a host is about the others: the backends of a proxy, or names
+to resolve. A config that is run with a fleet file sees what the file says, as
+`fleet`. This is the proxy's:
+
+```hcl title="proxy/proxy.hcl"
+variable "domain" {}
+
+directory "caddy" {
+  path = "/etc/caddy"
+}
+
+file "caddyfile" {
+  path = "${directory.caddy.path}/Caddyfile"
+  content = templatefile("Caddyfile.tmpl", {
+    domain   = var.domain
+    backends = [for web in fleet.groups.web : "${web.vars.private_ip}:${web.vars.port}"]
+  })
+}
+```
+
+```text title="proxy/Caddyfile.tmpl"
+${domain} {
+  reverse_proxy ${join(" ", backends)}
+}
+```
+
+If you changed the group `web` to `port = 8080`, the proxy would follow, in the same
+plan as the web hosts:
+
+```text
+proxy:
+  Changes:
+    ~ file.caddyfile (/etc/caddy/Caddyfile)
+        sha256: "1366e168…" → "cb4fef76…"
+          @@ -1,3 +1,3 @@
+           example.com {
+          -  reverse_proxy 10.0.0.11:3000 10.0.0.12:3000
+          +  reverse_proxy 10.0.0.11:8080 10.0.0.12:8080
+           }
+
+  Plan: 1 to update.
+```
+
+`fleet.hosts` has every host. With one more file in the base, each can reach the
+others by name:
+
+```hcl title="base/peers.hcl"
+hosts_entry "peer" {
+  for_each = fleet.hosts
+  address  = each.value.vars.private_ip
+  names    = [each.key]
+}
+```
+
+```text
+web-1, web-2, proxy:
+  Changes:
+    + hosts_entry.peer["proxy"] (proxy (IPv4))
+    + hosts_entry.peer["web-1"] (web-1 (IPv4))
+    + hosts_entry.peer["web-2"] (web-2 (IPv4))
+
+  Plan: 3 to create.
+
+Fleet: 3 hosts to change.
+```
+
+Add a host to the file, and the next apply adds its name everywhere.
+
+`fleet` has what the file says, not the facts of other hosts. So a host that is
+down changes no one else's plan, and `--on web-1` plans `web-1` as a run over all
+hosts does. `vars` has only values that the file sets: with the file above,
+`web.vars.workers` is an error, since 4 is the default of a config. Set a value that
+others read in the fleet file.
+
+A config that reads `fleet` runs only with `-f`. A
+[module](/docs/guides/modules/) does not see it, so its call passes in what it
+needs, such as `backends = [for web in fleet.groups.web : web.vars.private_ip]`.
+
+## Take a host out of a group
+
+```diff
+ host "web-2" {
+   ssh    = "deploy@203.0.113.12"
+-  groups = ["web"]
++  groups = []
+   vars   = { private_ip = "10.0.0.12" }
+ }
+```
+
+The config of `web-2` no longer has the directory `web/`. So the plan removes what
+that created there, and the proxy drops the backend:
+
+```text
+web-1:
+  No changes: the host matches the config.
+
+web-2:
+  Changes:
+    - file.env (/srv/app/app.env), owned: deleted
+    - directory.app (/srv/app), owned: deleted
+
+  Plan: 2 to delete.
+
+proxy:
+  Changes:
+    ~ file.caddyfile (/etc/caddy/Caddyfile)
+        sha256: "1366e168…" → "55536acc…"
+          @@ -1,3 +1,3 @@
+           example.com {
+          -  reverse_proxy 10.0.0.11:3000 10.0.0.12:3000
+          +  reverse_proxy 10.0.0.11:3000
+           }
+
+  Plan: 1 to update.
+
+Fleet: 2 hosts to change, 1 matches its config.
+```
+
+What `all` and the host's own `config` gave it stays. Deleting the `host` block
+removes nothing on that host: tend no longer goes there. To remove everything that
+tend created there, delete the block, then apply an empty directory to the host once:
+
+```sh
+mkdir empty
+tend apply -c empty/ --host deploy@203.0.113.12
+```
+
+tend keeps the state of a host on the host, under no name, so a new name or another
+way to reach it loses nothing. For the same reason two `host` blocks must not lead to
+one machine: each would delete what the other's config made.
+
+Configs that read `fleet` do follow the names in the file. When a host gets a new name
+or its block is deleted, the entries of `base/peers.hcl` change on every host.
+
+## In CI
+
+Check every change without a host, and one host's config in a container:
+
+```sh
+tend fmt --check -f fleet.hcl -c base/ -c web/ -c proxy/
+tend validate -f fleet.hcl
+tend test -f fleet.hcl --on web-1
+```
+
+`tend validate` can do without the environment variables that values are read from.
+`tend test` needs those of the values that the config of its host gets.
+
+Save the plans of all hosts, review them, then apply those and nothing else:
+
+```sh
+tend plan  -f fleet.hcl --json > plan.json
+tend apply -f fleet.hcl --plan plan.json
+```
+
+The plans show what files will hold, so [treat them as you treat the
+values](/docs/reference/fleet-file/#saved-plans) that the hosts get.
+
+A host that changed in between gets nothing. Here that is `web-2`. `web-1` was being
+applied at the same time, and finished:
+
+```text
+Applied: web-1
+Failed:
+  web-2: the host changed since the plan was made; run plan again:
+      drift file.env: new
+      change file.env: mode was unchanged, now "0600" → "0644"
+
+Fleet: 1 host applied, 1 failed.
+```
+
+As after any failure, no other host is started then. Add `--keep-going` to apply the
+rest all the same.
+
+The exit code is one for the whole fleet:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | No host failed. |
+| 1 | Anything else went wrong: a host failed for another reason than those below, hosts failed for different ones, or no host was started, as with an error in the fleet file. |
+| 2 | Some host has something to do, and none failed (`tend plan --detailed-exitcode`). |
+| 3 | Every host that failed could not be reached: retrying may help. |
+| 4 | Every host that failed now plans differently from its saved plan (`--plan`). |
+| 130 | You pressed Ctrl-C. |
+
+[Running in CI](/docs/guides/ci/) has more on each of these steps.
+
+## What a fleet is not
+
+- **There is no order between hosts.** The proxy can get its new backends before
+  the web hosts listen there, or while one of them is down. What one host makes,
+  such as a key, can't be used on another in the same run.
+- **It is not a rollout.** tend does not check that a service is well before it goes
+  on to the next host, and takes nothing back. You can apply in steps, though:
+  `--on web-1`, then `--on web`, then everything. `--parallel 1` goes through the
+  hosts one by one, in the file's order, and stops at the first failure.
+- **There is nothing to share or to lose.** Each host keeps its own
+  [state](/docs/how-it-works/#state) and its own lock. The machine that runs tend
+  keeps none, so a colleague or CI can run the same file.

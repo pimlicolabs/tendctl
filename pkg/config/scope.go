@@ -7,6 +7,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
@@ -93,14 +94,15 @@ func (l *loader) declare() {
 		}
 		dirs = append(dirs, dir)
 	}
-	m := l.readModule(dirs, func(dir *directory) map[string]function.Function { return functions(dir.path, l.partial) })
+	m := l.readModule(dirs, func(dir *directory) map[string]function.Function { return Functions(dir.path, l.partial) })
 	if m != nil {
 		l.root = l.declareScope(m, nil)
 	}
 }
 
-// declareScope declares what is in m, for a call or for the config that is run.
-func (l *loader) declareScope(m *module, c *moduleCall) *scope {
+// newScope is the one place that makes a scope: that of m, for a call or for
+// the config that is run. Nothing is declared in it yet.
+func (l *loader) newScope(m *module, c *moduleCall) *scope {
 	s := &scope{
 		module: m, call: c,
 		vars: map[string]*variable{}, locals: map[string]*local{}, blocks: map[string]*block{},
@@ -110,6 +112,12 @@ func (l *loader) declareScope(m *module, c *moduleCall) *scope {
 		s.path = c.path()
 	}
 	l.scopes = append(l.scopes, s)
+	return s
+}
+
+// declareScope declares what is in m, for a call or for the config that is run.
+func (l *loader) declareScope(m *module, c *moduleCall) *scope {
+	s := l.newScope(m, c)
 	for _, f := range m.files {
 		schema := m.schema
 		if c != nil {
@@ -121,6 +129,12 @@ func (l *loader) declareScope(m *module, c *moduleCall) *scope {
 			l.declareBlock(s, f, def)
 		}
 	}
+	s.collectNodes()
+	return s
+}
+
+// collectNodes fills s.nodes, once everything is declared.
+func (s *scope) collectNodes() {
 	for _, name := range slices.Sorted(maps.Keys(s.vars)) {
 		s.nodes = append(s.nodes, s.vars[name])
 	}
@@ -131,7 +145,6 @@ func (l *loader) declareScope(m *module, c *moduleCall) *scope {
 	for _, name := range slices.Sorted(maps.Keys(s.outputs)) {
 		s.nodes = append(s.nodes, s.outputs[name])
 	}
-	return s
 }
 
 // declareBlock declares one top-level block of a file.
@@ -203,6 +216,28 @@ func (l *loader) declareLocals(s *scope, f *source, def *hcl.Block) {
 		}
 		s.locals[a.Name] = &local{decl{scope: s, name: "local." + a.Name, rng: a.Range, source: f}, a.Name, a.Expr}
 	}
+}
+
+// Locals evaluates the locals blocks of a file that is not a config, which can
+// call fns and refer only to each other. It returns them by name, or nil after
+// an error.
+func Locals(f *hcl.File, blocks hcl.Blocks, fns map[string]function.Function) (map[string]cty.Value, hcl.Diagnostics) {
+	l := newLoader(Options{})
+	l.root = l.newScope(&module{}, nil)
+	for _, def := range blocks {
+		l.declareLocals(l.root, &source{File: f, functions: fns}, def)
+	}
+	l.root.collectNodes()
+	for _, phase := range []func(){l.link, l.evaluate} {
+		if phase(); l.diags.HasErrors() {
+			return nil, l.diags
+		}
+	}
+	values := map[string]cty.Value{}
+	for name, o := range l.root.locals {
+		values[name] = l.root.frames[0].values[o].Value
+	}
+	return values, l.diags
 }
 
 // inOrder returns the attributes of a body as they are written.

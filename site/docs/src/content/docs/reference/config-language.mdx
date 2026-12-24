@@ -26,7 +26,9 @@ directory "site" {
 ### `variable`
 
 Declares an input. Its value comes from `--var name=value`, then from the
-environment (`TEND_VAR_<name>`), then from `default`.
+environment (`TEND_VAR_<name>`), then from `default`. In a run with a [fleet
+file](/docs/reference/fleet-file/#the-values-of-a-host), it comes from that file,
+then from `default`.
 
 - Without a `default`, a value is required.
 - `default` must be a literal: it cannot use other values or functions.
@@ -97,8 +99,8 @@ The files of a module are like those of any config, with these differences:
 - A variable can't have a name that means something else in a call: `source`,
   `provider` or a meta-argument.
 - `import` and `removed` blocks are errors. They go in the config that is run.
-- `env` is an error, and functions that take a path read only the module's own
-  directory. The call passes other values in.
+- `env` and `fleet` are errors, and functions that take a path read only the
+  module's own directory. The call passes other values in.
 
 ### `output`
 
@@ -221,6 +223,9 @@ In a shell, quote an address that has a key:
 | `var.<name>` | A variable. |
 | `local.<name>` | A local. |
 | `host.<fact>` | A [fact](/docs/reference/facts/) about the host. |
+| `fleet.hosts` | Every host of the [fleet file](/docs/reference/fleet-file/#fleet-in-configs), by name, in a run with `-f`. |
+| `fleet.groups.<group>` | The hosts of one of its groups, by name. |
+| `fleet.host` | The host of the fleet file that the config is applied to: `name`, `groups` and `vars`. |
 | `<type>.<name>.<attribute>` | An attribute of another resource, defaults included. |
 | `<type>.<name>["<key>"].<attribute>` | An attribute of one instance of a resource with `for_each`. |
 | `module.<name>.<output>` | An [output](#output) of a module. |

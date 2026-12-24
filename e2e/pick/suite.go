@@ -41,6 +41,7 @@ var engineFiles = []string{
 	"cancel_test.go",
 	"e2e_test.go",
 	"fileset_test.go",
+	"fleet_test.go",
 	"hidden_file_test.go",
 	"ignore_changes_test.go",
 	"nss_test.go",

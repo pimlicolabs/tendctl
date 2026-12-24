@@ -25,12 +25,15 @@ type variable struct {
 	label string
 	// typ is its type, or the zero type without one, which takes any value.
 	typ cty.Type
-	// byDefault is its default, or nil without one, and defaultErrs what is
-	// wrong with it.
-	byDefault   *cty.Value
-	defaultErrs hcl.Diagnostics
-	// given is its value in the config that is run.
-	given cty.Value
+	// byDefault is its default, or nil without one, defaultRange where that is
+	// written and defaultErrs what is wrong with it.
+	byDefault    *cty.Value
+	defaultRange hcl.Range
+	defaultErrs  hcl.Diagnostics
+	// given is its value in the config that is run, and givenRange where that
+	// is written, if it is in a file.
+	given      cty.Value
+	givenRange hcl.Range
 	// readsEach is set when the call sets it from each.
 	readsEach bool
 }
@@ -69,7 +72,7 @@ func (l *loader) declareVariable(name string, d decl, def *hcl.Block) *variable 
 		if !diags.HasErrors() {
 			val, diags = v.convert(val, a.Expr.Range())
 		}
-		v.byDefault, v.defaultErrs = &val, diags
+		v.byDefault, v.defaultRange, v.defaultErrs = &val, a.Expr.Range(), diags
 		if v.typed() {
 			l.fail(diags...) // also when the default is not used
 		}
@@ -172,23 +175,25 @@ func fromJSON(raw []byte) (cty.Value, error) {
 }
 
 // giveVariables gives the config's variables their values: from the command
-// line, the environment or their defaults, in this order. Those of a module get
-// theirs from its call.
+// line, the environment or their defaults, in this order. With a fleet file
+// they come from that or their defaults. Those of a module get theirs from its
+// call.
 func (l *loader) giveVariables() {
 	for _, s := range l.scopes {
 		if s.call != nil {
 			l.checkInputs(s.call)
 		}
 	}
+	if l.Fleet != nil {
+		for _, d := range l.giveFleetValues() {
+			d.Summary = l.Fleet.Host + ": " + d.Summary
+			l.fail(d)
+		}
+		return
+	}
 	for _, name := range slices.Sorted(maps.Keys(l.Vars)) {
-		// The root is the first scope.
-		i := slices.IndexFunc(l.scopes, func(s *scope) bool { return s.vars[name] != nil })
-		switch {
-		case i < 0:
-			l.fail(errDiag(fmt.Sprintf("a value was given for variable %q, which no config declares", name), nil))
-		case i > 0:
-			c := l.scopes[i].call
-			l.fail(errDiag(fmt.Sprintf("a value was given for variable %q of %s: set it in the call, since --var is for the variables of the config that is run", name, c.path()), &c.rng))
+		if text, rng := l.undeclared(name, "no config declares", "--var is"); text != "" {
+			l.fail(errDiag(text, rng))
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.root.vars)) {
@@ -204,13 +209,74 @@ func (l *loader) giveVariables() {
 				l.fail(errDiag(err.Error(), &v.rng))
 			}
 		case v.byDefault != nil:
-			l.fail(v.defaultErrs...)
-			v.given = *v.byDefault
+			l.giveDefault(v)
 		case l.partial:
 			v.given = v.unknown()
 		default:
 			l.fail(errDiag(fmt.Sprintf("variable %q has no default and no value was given (--var %s=... or TEND_VAR_%s)", name, name, name), &v.rng))
 		}
+	}
+}
+
+// undeclared says what is wrong with a value for name, if the config that is run
+// does not declare it, and which call sets it, if a module does. nowhere says
+// that nothing declares it: other hosts of a fleet have other configs, which
+// can. by is what gives the value.
+func (l *loader) undeclared(name, nowhere, by string) (string, *hcl.Range) {
+	// The root is the first scope.
+	i := slices.IndexFunc(l.scopes, func(s *scope) bool { return s.vars[name] != nil })
+	switch {
+	case i < 0:
+		return fmt.Sprintf("a value was given for variable %q, which %s", name, nowhere), nil
+	case i > 0:
+		c := l.scopes[i].call
+		return fmt.Sprintf("a value was given for variable %q of %s: set it in the call, since %s for the variables of the config that is run", name, c.path(), by), &c.rng
+	}
+	return "", nil
+}
+
+// giveFleetValues gives the variables what the fleet file says, and returns
+// what is wrong with that. The file says every value, so that one is missing is
+// an error also when the config is only checked.
+func (l *loader) giveFleetValues() (diags hcl.Diagnostics) {
+	for _, name := range slices.Sorted(maps.Keys(l.Fleet.Values)) {
+		if text, _ := l.undeclared(name, "the host's config does not declare", "vars are"); text != "" {
+			rng := l.Fleet.Values[name].Range
+			diags = append(diags, errDiag(text, &rng))
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(l.root.vars)) {
+		v := l.root.vars[name]
+		in, ok := l.Fleet.Values[name]
+		switch {
+		case ok:
+			var errs hcl.Diagnostics
+			v.given, errs = v.convert(in.Value, in.Range)
+			v.givenRange = in.Range
+			if errs.HasErrors() && in.Env { // which can name a key of the value
+				errs = hcl.Diagnostics{errDiag(v.mismatch(errors.New("its value was read from the environment, and is not shown")), &in.Range)}
+			}
+			diags = append(diags, errs...)
+		case v.byDefault != nil:
+			l.giveDefault(v)
+		default:
+			diags = append(diags, errDiag(fmt.Sprintf("variable %q has no default, and the fleet file gives it no value: set it in vars of the host or of one of its groups", name), &v.rng))
+		}
+	}
+	return diags
+}
+
+func (l *loader) giveDefault(v *variable) {
+	l.fail(v.defaultErrs...)
+	v.given, v.givenRange = *v.byDefault, v.defaultRange
+}
+
+// listVariables fills l.variables, once each has its value.
+func (l *loader) listVariables() {
+	l.variables = make([]Variable, 0, len(l.root.vars))
+	for _, name := range slices.Sorted(maps.Keys(l.root.vars)) {
+		v := l.root.vars[name]
+		l.variables = append(l.variables, Variable{Name: name, Value: v.given, Range: v.givenRange})
 	}
 }
 
@@ -235,12 +301,12 @@ func (v *variable) eval(l *loader, f *frame) hcl.Diagnostics {
 	return nil
 }
 
-// numberTexts refuses the number literals in f written otherwise than the
+// NumberTexts refuses the number literals in f written otherwise than the
 // number reads, such as 3.10, 0644 or 1.0. HCL keeps only the number, so
 // wherever it becomes text, a version or a mode is another one: as a string
 // attribute, through a local, a variable's default, for_each or a template
-// alike.
-func numberTexts(f *hcl.File) hcl.Diagnostics {
+// alike. f is in HCL's native syntax.
+func NumberTexts(f *hcl.File) hcl.Diagnostics {
 	return hclsyntax.VisitAll(f.Body.(*hclsyntax.Body), func(n hclsyntax.Node) hcl.Diagnostics {
 		lit, ok := n.(*hclsyntax.LiteralValueExpr)
 		if !ok || !lit.Val.Type().Equals(cty.Number) || lit.Val.IsNull() {

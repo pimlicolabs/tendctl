@@ -15,6 +15,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/fleet"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
@@ -46,6 +47,11 @@ func planCmd() *cobra.Command {
 		Short: "Show what apply would change, and what was changed by hand",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if onFleet, err := f.checkFleet(cmd); err != nil {
+				return err
+			} else if onFleet {
+				return f.planFleet(cmd.Context(), asJSON, detailed)
+			}
 			t, g, err := prepare(cmd, &f)
 			if err != nil {
 				return err
@@ -56,9 +62,7 @@ func planCmd() *cobra.Command {
 				return err
 			}
 			if asJSON {
-				enc := json.NewEncoder(os.Stdout)
-				enc.SetIndent("", "  ")
-				if err := enc.Encode(p); err != nil {
+				if err := printJSON(p); err != nil {
 					return err
 				}
 			} else {
@@ -75,7 +79,8 @@ func planCmd() *cobra.Command {
 	}
 	f.addConfig(cmd)
 	f.addTarget(cmd)
-	cmd.Flags().BoolVar(&asJSON, "json", false, "print the plan as JSON")
+	f.addFleet(cmd)
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print the plan as JSON, which apply --plan takes; with a fleet file, those of all hosts")
 	cmd.Flags().BoolVar(&detailed, "detailed-exitcode", false, "exit 2 when an apply has something to do")
 	return cmd
 }
@@ -89,6 +94,11 @@ func applyCmd() *cobra.Command {
 		Short: "Plan, ask for approval, then change the host to match the config",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if onFleet, err := f.checkFleet(cmd); err != nil {
+				return err
+			} else if onFleet {
+				return f.applyFleet(cmd.Context(), yes, planFile)
+			}
 			t, g, err := prepare(cmd, &f)
 			if err != nil {
 				return err
@@ -113,16 +123,8 @@ func applyCmd() *cobra.Command {
 			}
 			// What only updates tend's records needs no approval.
 			if !yes && planFile == "" && !p.Empty() {
-				if !term.IsTerminal(int(os.Stdin.Fd())) {
-					return errors.New("not applying without approval: pass --yes, or run in a terminal")
-				}
-				fmt.Print("\nApply these changes? Only 'yes' is accepted: ")
-				answer, err := readLine(cmd.Context(), os.Stdin)
-				if err != nil {
+				if err := approve(cmd.Context(), os.Stdin, os.Stdout, term.IsTerminal(int(os.Stdin.Fd())), "Apply these changes?"); err != nil {
 					return err
-				}
-				if answer != "yes" {
-					return &exitError{code: 1, msg: "apply cancelled"}
 				}
 			}
 			fmt.Println()
@@ -136,9 +138,28 @@ func applyCmd() *cobra.Command {
 	}
 	f.addConfig(cmd)
 	f.addTarget(cmd)
+	f.addFleet(cmd)
+	cmd.Flags().BoolVar(&f.keepGoing, "keep-going", false, "with a fleet file: start the remaining hosts also after one has failed")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "apply without asking")
-	cmd.Flags().StringVar(&planFile, "plan", "", "apply exactly this plan, saved by plan --json, without asking; exit 4 if the host now plans differently")
+	cmd.Flags().StringVar(&planFile, "plan", "", "apply exactly this plan, saved by plan --json, without asking; exit 4 if the host now plans differently; with a fleet file, this holds for each host in it")
 	return cmd
+}
+
+// approve asks question on out and fails unless the answer from in, which must
+// be a terminal, is yes.
+func approve(ctx context.Context, in io.Reader, out io.Writer, terminal bool, question string) error {
+	if !terminal {
+		return errors.New("not applying without approval: pass --yes, or run in a terminal")
+	}
+	fmt.Fprintf(out, "\n%s Only 'yes' is accepted: ", question)
+	answer, err := readLine(ctx, in)
+	if err != nil {
+		return err
+	}
+	if answer != "yes" {
+		return &exitError{code: 1, msg: "apply cancelled"}
+	}
+	return nil
 }
 
 // readLine reads a line from in, trimmed, or fails when ctx ends first.
@@ -156,22 +177,71 @@ func readLine(ctx context.Context, in io.Reader) (string, error) {
 	}
 }
 
-// readPlan reads a plan saved by plan --json.
+// readPlan reads the plan of one host, saved by plan --json.
 func readPlan(path string) (*engine.Plan, error) {
+	p, fp, err := readSaved(path)
+	if err == nil && fp != nil {
+		return nil, fmt.Errorf("%s has the plans of a fleet: apply it with -f and the fleet file", path)
+	}
+	return p, err
+}
+
+// readFleetPlan reads the plans of a fleet, saved by plan -f --json.
+func readFleetPlan(path string) (*fleet.SavedPlan, error) {
+	p, fp, err := readSaved(path)
+	if err == nil && p != nil {
+		return nil, fmt.Errorf("%s has the plan of one host, not of a fleet: apply it without -f", path)
+	}
+	return fp, err
+}
+
+// readSaved reads what plan --json saved: the plan of one host, or those of a
+// fleet.
+func readSaved(path string) (*engine.Plan, *fleet.SavedPlan, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	var p engine.Plan
-	if err := dec.Decode(&p); err != nil {
-		return nil, fmt.Errorf("%s is not a plan saved by plan --json: %w", path, err)
+	type plan struct {
+		engine.Plan
+		fleet.SavedPlan
 	}
-	if p.Changes == nil || p.Drift == nil {
-		return nil, fmt.Errorf("%s is not a plan saved by plan --json", path)
+	var saved plan
+	if err := dec.Decode(&saved); err != nil {
+		return nil, nil, fmt.Errorf("%s is not a plan saved by plan --json: %w", path, err)
 	}
-	return &p, nil
+	one, all := &saved.Plan, &saved.SavedPlan
+	switch {
+	case isPlan(one) && all.Hosts == nil:
+		return one, nil, nil
+	case one.Changes == nil && one.Drift == nil && isFleetPlan(all):
+		return nil, all, nil
+	}
+	return nil, nil, fmt.Errorf("%s is not a plan saved by plan --json", path)
+}
+
+func isPlan(p *engine.Plan) bool { return p.Changes != nil && p.Drift != nil }
+
+// isFleetPlan reports whether each host has a name of its own, and either a plan
+// or an error.
+func isFleetPlan(s *fleet.SavedPlan) bool {
+	seen := map[string]bool{"": true}
+	for _, h := range s.Hosts {
+		if seen[h.Name] || (h.Plan == nil) == (h.Error == "") || h.Plan != nil && !isPlan(h.Plan) {
+			return false
+		}
+		seen[h.Name] = true
+	}
+	return len(s.Hosts) > 0
+}
+
+// printJSON prints v on standard output.
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
 }
 
 var symbols = map[engine.Action]string{

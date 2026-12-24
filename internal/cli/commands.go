@@ -5,12 +5,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -29,9 +29,16 @@ func validateCmd() *cobra.Command {
 		Use:   "validate",
 		Short: "Check the config without a host: syntax, attributes, types and references",
 		Long: "Check the config without a host. Host facts, variables without a value and unset\n" +
-			"environment variables are treated as unknown, so everything else can be checked.",
+			"environment variables are treated as unknown, so everything else can be checked.\n" +
+			"With a fleet file, check that file and the config of each host in it, with the values\n" +
+			"that the host gets: there a variable without a value is an error. It connects to no host.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if onFleet, err := f.checkFleet(cmd); err != nil {
+				return err
+			} else if onFleet {
+				return f.validateFleet(cmd.Context())
+			}
 			if _, err := f.load(nil); err != nil {
 				return err
 			}
@@ -40,42 +47,65 @@ func validateCmd() *cobra.Command {
 		},
 	}
 	f.addConfig(cmd)
+	cmd.Flags().StringVarP(&f.fleet, "fleet", "f", "", "check a fleet file and the configs of its hosts, instead of one config")
 	return cmd
 }
 
 func fmtCmd() *cobra.Command {
 	var dirs []string
+	var fleetFile string
 	var check bool
 	cmd := &cobra.Command{
 		Use:   "fmt",
 		Short: "Rewrite config files in the canonical format",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var unformatted []string
+			var paths []string
 			for _, dir := range dirs {
-				paths, err := filepath.Glob(filepath.Join(dir, "*.hcl"))
+				in, err := filepath.Glob(filepath.Join(dir, "*.hcl"))
 				if err != nil {
 					return err
 				}
-				for _, p := range paths {
-					src, err := os.ReadFile(p)
-					if err != nil {
-						return err
-					}
-					out := hclwrite.Format(src)
-					if bytes.Equal(src, out) {
-						continue
-					}
-					unformatted = append(unformatted, p)
-					if !check {
-						if err := os.WriteFile(p, out, 0o644); err != nil {
-							return err
-						}
-					}
+				paths = append(paths, in...)
+			}
+			if cmd.Flags().Changed("fleet") {
+				if fleetFile == "" {
+					return errNoFleetFile
+				}
+				paths = append(paths, fleetFile)
+			}
+			// Every file is read before one is written, so that a misspelt -f
+			// changes nothing.
+			type file struct {
+				path      string
+				formatted []byte
+			}
+			var unformatted []file
+			var seen []os.FileInfo // the fleet file can be in one of dirs too
+			for _, p := range paths {
+				info, err := os.Stat(p)
+				if err != nil {
+					return err
+				}
+				if slices.ContainsFunc(seen, func(other os.FileInfo) bool { return os.SameFile(info, other) }) {
+					continue
+				}
+				seen = append(seen, info)
+				src, err := os.ReadFile(p)
+				if err != nil {
+					return err
+				}
+				if out := hclwrite.Format(src); !bytes.Equal(src, out) {
+					unformatted = append(unformatted, file{p, out})
 				}
 			}
-			for _, p := range unformatted {
-				fmt.Println(p)
+			for _, f := range unformatted {
+				if !check {
+					if err := os.WriteFile(f.path, f.formatted, 0o644); err != nil {
+						return err
+					}
+				}
+				fmt.Println(f.path)
 			}
 			if check && len(unformatted) > 0 {
 				return &exitError{code: 1, msg: "these files are not formatted; run tend fmt"}
@@ -84,6 +114,7 @@ func fmtCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringArrayVarP(&dirs, "config", "c", []string{"."}, "config directory; repeatable")
+	cmd.Flags().StringVarP(&fleetFile, "fleet", "f", "", "format this fleet file too")
 	cmd.Flags().BoolVar(&check, "check", false, "only list unformatted files, and fail if there are any")
 	return cmd
 }
@@ -103,9 +134,7 @@ func schemaCmd() *cobra.Command {
 				}
 				out = t.Schema()
 			}
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			return enc.Encode(out)
+			return printJSON(out)
 		},
 	}
 }
@@ -117,6 +146,11 @@ func factsCmd() *cobra.Command {
 		Short: "Print the facts configs see as `host`",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if onFleet, err := f.checkFleet(cmd); err != nil {
+				return err
+			} else if onFleet {
+				return f.factsFleet(cmd.Context())
+			}
 			t, err := f.target()
 			if err != nil {
 				return err
@@ -126,12 +160,11 @@ func factsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			return enc.Encode(fs)
+			return printJSON(fs)
 		},
 	}
 	f.addTarget(cmd)
+	f.addFleet(cmd)
 	return cmd
 }
 
@@ -144,10 +177,15 @@ func testCmd() *cobra.Command {
 		Short: "Apply the config in a throwaway container, then check a second plan is empty",
 		Long: "Start a container from --image, apply the config there, and plan again. The test\n" +
 			"fails if the apply fails or the second plan is not empty: the config is not idempotent.\n" +
-			"Containers do not run systemd, so configs that manage services need a real host.",
+			"Containers do not run systemd, so configs that manage services need a real host.\n" +
+			"With a fleet file, apply the config of one of its hosts, with the values that it gets.\n" +
+			"The host itself is not reached.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			if err := f.pickOne(cmd); err != nil {
+				return err
+			}
 			var nonce [4]byte
 			rand.Read(nonce[:])
 			name := "tend-test-" + hex.EncodeToString(nonce[:])
@@ -198,6 +236,7 @@ func testCmd() *cobra.Command {
 		},
 	}
 	f.addConfig(cmd)
+	f.addOne(cmd)
 	cmd.Flags().StringVar(&image, "image", "ubuntu:24.04", "container image to test in")
 	cmd.Flags().BoolVar(&keep, "keep", false, "keep the container afterwards")
 	return cmd
@@ -251,6 +290,9 @@ func importCmd() *cobra.Command {
 			if len(args) == 2 {
 				imp.ID = args[1]
 			}
+			if err := f.pickOne(cmd); err != nil {
+				return err
+			}
 			t, g, err := prepare(cmd, &f)
 			if err != nil {
 				return err
@@ -272,5 +314,6 @@ func importCmd() *cobra.Command {
 	}
 	f.addConfig(cmd)
 	f.addTarget(cmd)
+	f.addOne(cmd)
 	return cmd
 }

@@ -10,6 +10,11 @@
 // for_each, each.key and each.value. An instance of a for_each block is
 // <type>.<name>["<key>"].
 //
+// The config of a host of a fleet file also sees what that file says of all of
+// them: fleet.hosts by name, fleet.groups.<group> the same for the hosts of a
+// group, and fleet.host for the one that it is applied to. Each has its name,
+// groups and vars. No resource depends on another because of that.
+//
 // A module is a config directory that another config calls: its variables are
 // set by the call, and the caller sees nothing of it but its outputs. In the
 // graph its resources have the address of the call in front, such as
@@ -48,7 +53,10 @@ type Options struct {
 	// EnvVars sets variables from the environment (the CLI reads
 	// TEND_VAR_<name>). Vars take precedence, and values for variables the
 	// config does not declare are ignored.
-	EnvVars  map[string]string
+	EnvVars map[string]string
+	// Fleet is what a fleet file gives the config. Vars and EnvVars are not
+	// used with it.
+	Fleet    *Fleet
 	Registry resource.Registry
 	// Providers gives the types of a provider that the config declares. Nil
 	// means there are none to declare.
@@ -59,11 +67,48 @@ type Options struct {
 	Facts *facts.Facts
 }
 
+// Fleet is what a fleet file gives the config of one of its hosts.
+type Fleet struct {
+	// Host is the host's name, for errors about Values.
+	Host string
+	// Values sets variables; each must be declared by the config.
+	Values map[string]Input
+	// Object is what expressions see as fleet, without marks. It has the
+	// attributes of fleetType.
+	Object cty.Value
+	// Errors are what is wrong with the values of the hosts of each group, all
+	// included. The parts of Object that they are about are not to be used: a
+	// config that reads them has these errors.
+	Errors map[string]hcl.Diagnostics
+}
+
+// Input is a variable's value, without marks, and where it is written.
+type Input struct {
+	cty.Value
+	Range hcl.Range
+	// Env is set when some of the value was read from the environment: that it
+	// is of the wrong type is then said without any of it. The config can use
+	// it as every other value, and errors about that can quote it.
+	Env bool
+}
+
 // Result is a loaded config.
 type Result struct {
 	Graph *graph.Graph
 	// Files holds the parsed sources, for printing diagnostics with context.
 	Files map[string]*hcl.File
+	// Variables are those of the config that is run, by name. It is nil when
+	// not every one got a value, and set when only a later phase failed.
+	Variables []Variable
+}
+
+// Variable is a variable and the value it got.
+type Variable struct {
+	Name  string
+	Value cty.Value
+	// Range is where the value is written: that of an Input, or of the default.
+	// It is empty for one that no file gives.
+	Range hcl.Range
 }
 
 // loader loads one config.
@@ -83,26 +128,35 @@ type loader struct {
 	scopes []*scope
 	// order holds every node after those it needs.
 	order []node
-	host  cty.Value
-	diags hcl.Diagnostics
+	// variables are Result.Variables.
+	variables []Variable
+	// host and fleet are what expressions see under these names. Without a
+	// fleet file fleet is the zero value, or unknown when only checking.
+	host, fleet cty.Value
+	diags       hcl.Diagnostics
 	// seen has the text of each of diags, as failIn compares them.
 	seen map[string]bool
 }
 
-// Load parses and evaluates the config.
-func Load(opts Options) (*Result, hcl.Diagnostics) {
-	l := &loader{
+// newLoader is the one place that makes a loader.
+func newLoader(opts Options) *loader {
+	return &loader{
 		Options: opts, partial: opts.Facts == nil, parser: hclparse.NewParser(),
 		modules: map[string]*module{}, providerOf: map[string]string{}, seen: map[string]bool{},
 	}
+}
+
+// Load parses and evaluates the config.
+func Load(opts Options) (*Result, hcl.Diagnostics) {
+	l := newLoader(opts)
 	g := l.load()
-	return &Result{Graph: g, Files: l.parser.Files()}, l.diags
+	return &Result{Graph: g, Files: l.parser.Files(), Variables: l.variables}, l.diags
 }
 
 // load runs the phases and returns the graph, or nil after an error in any
 // but the last.
 func (l *loader) load() *graph.Graph {
-	for _, phase := range []func(){l.declare, l.giveVariables, l.link, l.evaluate} {
+	for _, phase := range []func(){l.declare, l.giveVariables, l.listVariables, l.link, l.evaluate} {
 		phase()
 		if l.diags.HasErrors() {
 			return nil

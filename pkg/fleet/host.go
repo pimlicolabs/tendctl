@@ -1,0 +1,90 @@
+package fleet
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/hashicorp/hcl/v2"
+
+	"github.com/pimlicolabs/tendctl/pkg/config"
+	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/resources"
+	"github.com/pimlicolabs/tendctl/pkg/target"
+)
+
+// Reached says how the host is reached: "deploy@web-1", "container web-1", or
+// "(from the environment)" for what the fleet file read there.
+func (h *Host) Reached() string {
+	switch {
+	case h.hidden:
+		return fromEnvironment
+	case h.Container != "":
+		return "container " + h.Container
+	}
+	return h.SSH
+}
+
+// Target returns the target that reaches the host. It connects to nothing yet.
+// Its error does not name the host.
+func (h *Host) Target(o Options) (target.Target, error) {
+	if len(h.lacks) > 0 {
+		return nil, errors.New(strings.Join(h.lacks, "; "))
+	}
+	r := &target.Remote{Binary: o.Binary, Providers: o.Providers}
+	if h.Container != "" {
+		r.Transport = &target.Docker{Container: h.Container}
+		return r, nil
+	}
+	// ssh takes the first value that it is given for an option.
+	r.Transport = &target.SSH{Destination: h.SSH, Options: slices.Concat(h.sshOptions, o.SSHOptions)}
+	r.SudoPassword = o.SudoPassword
+	if h.sudoPassword != nil {
+		r.SudoPassword = *h.sudoPassword
+	}
+	return r, nil
+}
+
+// Config evaluates the host's config with its values. Without facts the config
+// is only checked: a value that needs an environment variable that is not set
+// is then unknown, and otherwise an error. The result is never nil.
+func (h *Host) Config(fs *facts.Facts, providers target.Providers) (*config.Result, hcl.Diagnostics) {
+	if diags := h.errors(fs != nil); diags.HasErrors() {
+		return &config.Result{}, h.fleet.hide(diags)
+	}
+	values := map[string]config.Input{}
+	for name, v := range h.Values {
+		values[name] = config.Input{Value: v.Value, Range: v.Range, Env: v.Env}
+	}
+	if fs != nil {
+		own := *fs // the loader writes into the interfaces
+		own.Interfaces = maps.Clone(fs.Interfaces)
+		fs = &own
+	}
+	var dirs []string
+	for _, d := range h.Dirs {
+		dirs = append(dirs, d.Path)
+	}
+	res, diags := config.Load(config.Options{
+		Dirs: dirs, Facts: fs, Registry: resources.Registry(), Providers: providers.Types,
+		Fleet: &config.Fleet{Host: h.Name, Values: values, Object: h.fleet.object(h), Errors: h.fleet.errors(fs != nil)},
+	})
+	return res, h.fleet.hide(diags)
+}
+
+// errors returns what is wrong with the host's values. Only for a run is it an
+// error that one needs an environment variable that is not set.
+func (h *Host) errors(run bool) hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	for _, text := range h.conflicts {
+		diags = append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: text})
+	}
+	for _, name := range slices.Sorted(maps.Keys(h.Values)) {
+		if v := h.Values[name]; run && !v.IsWhollyKnown() {
+			diags = append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: fmt.Sprintf("%s: vars.%s %s", h.Name, name, v.needs()), Subject: &v.Range})
+		}
+	}
+	return diags
+}

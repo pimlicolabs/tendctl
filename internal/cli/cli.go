@@ -18,6 +18,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/fleet"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
@@ -99,11 +100,23 @@ type flags struct {
 	stateDir  string
 	agentBins []string
 	providers []string
+
+	fleet     string
+	on        []string
+	parallel  int
+	keepGoing bool
+	// one is the host of the fleet file that a command for one host works on.
+	// Its config is applied to container instead when that is set, for test.
+	one *fleet.Host
 }
 
 func (f *flags) addConfig(cmd *cobra.Command) {
 	cmd.Flags().StringArrayVarP(&f.dirs, "config", "c", []string{"."}, "config directory; repeat to layer directories into one graph")
 	cmd.Flags().StringArrayVar(&f.vars, "var", nil, "set a variable: --var name=value, with a list, map or object as JSON (or set TEND_VAR_name in the environment)")
+	f.addProvider(cmd)
+}
+
+func (f *flags) addProvider(cmd *cobra.Command) {
 	cmd.Flags().StringArrayVar(&f.providers, "provider", nil, "directory with the release of a provider that the config declares: --provider name=./dir")
 }
 
@@ -144,10 +157,8 @@ func (f *flags) releases() (target.Providers, error) {
 	return out, nil
 }
 
-// target builds the target the flags name. Over SSH, a login user that is
-// not root uses sudo with the password in TEND_SUDO_PASSWORD, or without a
-// password when it is unset.
-func (f *flags) target() (target.Target, error) {
+// agentBinary finds the tend binary for a host.
+func (f *flags) agentBinary() (target.AgentBinary, error) {
 	bins := map[string]string{}
 	for _, b := range f.agentBins {
 		k, v, ok := strings.Cut(b, "=")
@@ -155,6 +166,17 @@ func (f *flags) target() (target.Target, error) {
 			return nil, fmt.Errorf("--agent-binary %q: expected os/arch=path", b)
 		}
 		bins[k] = v
+	}
+	return target.SelfBinary(bins), nil
+}
+
+// target builds the target the flags name. Over SSH, a login user that is
+// not root uses sudo with the password in TEND_SUDO_PASSWORD, or without a
+// password when it is unset.
+func (f *flags) target() (target.Target, error) {
+	binary, err := f.agentBinary()
+	if err != nil {
+		return nil, err
 	}
 	providers, err := f.releases()
 	if err != nil {
@@ -166,12 +188,18 @@ func (f *flags) target() (target.Target, error) {
 	case f.host != "":
 		return &target.Remote{
 			Transport:    &target.SSH{Destination: f.host, Options: f.sshOpts},
-			Binary:       target.SelfBinary(bins),
+			Binary:       binary,
 			SudoPassword: os.Getenv("TEND_SUDO_PASSWORD"),
 			Providers:    providers,
 		}, nil
 	case f.container != "":
-		return &target.Remote{Transport: &target.Docker{Container: f.container}, Binary: target.SelfBinary(bins), Providers: providers}, nil
+		return &target.Remote{Transport: &target.Docker{Container: f.container}, Binary: binary, Providers: providers}, nil
+	case f.one != nil:
+		t, err := f.one.Target(f.fleetOptions(binary, providers))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", f.one.Name, err)
+		}
+		return t, nil
 	}
 	return &target.Local{StateDir: f.stateDir, Providers: providers}, nil
 }
@@ -186,6 +214,14 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 	if err != nil {
 		return nil, err
 	}
+	if f.one != nil {
+		res, diags := f.one.Config(fs, providers)
+		printDiags(res.Files, diags)
+		if diags.HasErrors() {
+			return nil, &exitError{code: 1, msg: f.one.Name + ": " + fleet.ErrConfig.Error()}
+		}
+		return res.Graph, nil
+	}
 	env := map[string]string{}
 	for _, kv := range os.Environ() {
 		if name, val, ok := strings.Cut(kv, "="); ok && strings.HasPrefix(name, "TEND_VAR_") {
@@ -193,22 +229,30 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 		}
 	}
 	res, diags := config.Load(config.Options{Dirs: f.dirs, Vars: vars, EnvVars: env, Facts: fs, Registry: resources.Registry(), Providers: providers.Types})
-	if len(diags) > 0 {
-		files := map[string]*hcl.File{}
-		if res != nil {
-			files = res.Files
-		}
-		width, _, err := term.GetSize(int(os.Stderr.Fd()))
-		if err != nil || width <= 0 {
-			width = 100
-		}
-		w := hcl.NewDiagnosticTextWriter(os.Stderr, files, uint(width), term.IsTerminal(int(os.Stderr.Fd())))
-		w.WriteDiagnostics(diags)
+	var files map[string]*hcl.File
+	if res != nil {
+		files = res.Files
 	}
+	printDiags(files, diags)
 	if diags.HasErrors() {
 		return nil, &exitError{code: 1, msg: "the config has errors"}
 	}
 	return res.Graph, nil
+}
+
+// printDiags prints diagnostics on standard error, with the lines of files that
+// they are about.
+func printDiags(files map[string]*hcl.File, diags hcl.Diagnostics) {
+	w := hcl.NewDiagnosticTextWriter(os.Stderr, files, uint(terminalWidth(os.Stderr)), term.IsTerminal(int(os.Stderr.Fd())))
+	w.WriteDiagnostics(diags)
+}
+
+// terminalWidth is how wide to print on out: as its terminal, or 100.
+func terminalWidth(out *os.File) int {
+	if width, _, err := term.GetSize(int(out.Fd())); err == nil && width > 0 {
+		return width
+	}
+	return 100
 }
 
 // Root returns the tend command.
@@ -220,6 +264,6 @@ func Root(version string) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.AddCommand(planCmd(), applyCmd(), importCmd(), validateCmd(), fmtCmd(), schemaCmd(), factsCmd(), testCmd(), agentCmd())
+	root.AddCommand(planCmd(), applyCmd(), importCmd(), validateCmd(), fmtCmd(), schemaCmd(), factsCmd(), hostsCmd(), testCmd(), agentCmd())
 	return root
 }

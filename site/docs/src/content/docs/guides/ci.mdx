@@ -20,6 +20,21 @@ checks only the directories that `-c` names, so repeat it for each module.
 When the config declares a [provider](/docs/guides/providers/), every command but
 `tend fmt` needs its `--provider` flag.
 
+With a [fleet file](/docs/guides/fleets/), `-f` checks that file and the config of
+each host in it, with the values that the host gets:
+
+```sh
+tend fmt --check -f fleet.hcl -c base/ -c web/
+tend validate -f fleet.hcl
+tend test -f fleet.hcl --on web-1
+```
+
+`tend validate` takes a value that the file reads from an unset environment variable
+as unknown, so it needs no secrets here either. `tend test` applies the config of
+one host, in a container and not on the host itself. It needs every environment
+variable that the host's `vars` read, and those of other hosts that its config reads
+through `fleet`. A made-up value will do where the config accepts it.
+
 ## Watch for drift
 
 On a schedule, plan with `--detailed-exitcode`. It exits 2 when the host no
@@ -27,11 +42,15 @@ longer matches the config:
 
 ```sh
 tend plan -c config/ --host deploy@web-1 --detailed-exitcode
+tend plan -f fleet.hcl --detailed-exitcode   # every host of a fleet
 ```
 
 Exit code 3 means the host could not be reached, or the connection to it broke,
 so a script can retry that and report the rest. When the CI system cancels a job,
 tend [stops the run on the host](/docs/how-it-works/#stopping-a-run) as well.
+
+For a fleet, 2 means that some host no longer matches and none failed. When hosts
+failed, it is 3 if none of them could be reached, and 1 otherwise.
 
 ## Apply what was reviewed
 
@@ -42,6 +61,10 @@ tend plan  -c config/ --host deploy@web-1 --json > plan.json
 tend apply -c config/ --host deploy@web-1 --plan plan.json
 ```
 
+The document has the diffs of the files that change, so it can hold values that the
+config got, unless the file is [`sensitive`](/docs/guides/secrets-and-data/). Keep it
+where you would keep those.
+
 Run both with the same config, variables and environment. If the host would now
 be changed differently, tend changes nothing, says what is different and exits 4:
 
@@ -51,6 +74,20 @@ Error: the host changed since the plan was made; run plan again:
   change file.env: mode was unchanged, now "0644" → "0600"
 ```
 
+For a fleet, one file holds the plans of all hosts:
+
+```sh
+tend plan  -f fleet.hcl --json > plan.json
+tend apply -f fleet.hcl --plan plan.json
+```
+
+Each host applies its own plan, or nothing when it changed in between. The exit code
+is 4 when such hosts are the only ones that failed. After a failure tend starts no
+other host; add `--keep-going` to have the rest applied all the same.
+
+When a host can't be planned, `tend plan` exits with an error, and still saves the
+plans of the others. Applying the file then fails for that host, and applies those.
+
 To apply without a review, pass `--yes`. Outside a terminal, `tend apply` needs
 either `--yes` or `--plan`.
 
@@ -58,7 +95,8 @@ either `--yes` or `--plan`.
 
 tend uses the system's `ssh`, so its keys, agent and `~/.ssh/config` work as
 usual. Give the login user passwordless `sudo`, or set `TEND_SUDO_PASSWORD` from
-the CI system's secrets.
+the CI system's secrets. In a fleet file, `sudo_password = env("WEB_1_SUDO")` gives a
+host one of its own.
 
 tend gives up on a host that does not answer for about 2 minutes and 20 seconds,
 such as when the network goes away. `--ssh-option=-oServerAliveInterval=60` makes

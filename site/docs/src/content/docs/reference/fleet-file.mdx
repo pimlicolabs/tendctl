@@ -1,0 +1,296 @@
+---
+title: Fleet file
+description: The hosts that tend manages, and the config directories and values that each of them gets.
+---
+
+A fleet file is one HCL file that lists hosts. Every command that takes one takes
+it with `-f`, and tend never looks for one by itself. The guide on
+[fleets](/docs/guides/fleets/) shows how to work with it.
+
+## Blocks
+
+```hcl title="fleet.hcl"
+locals {
+  domain = "example.com"
+}
+
+group "all" {
+  config = ["./base"]
+}
+
+group "web" {
+  config = ["./web"]
+  vars   = { domain = local.domain, version = env("VERSION") }
+}
+
+group "db" {
+  config = ["./db"]
+}
+
+# Only a name for some hosts, to use with --on.
+group "prod" {}
+
+host "web-1" {
+  ssh    = "deploy@203.0.113.11"
+  groups = ["web", "prod"]
+  vars   = { private_ip = "10.0.0.11" }
+}
+
+host "db-1" {
+  ssh           = "admin@db-1.internal"
+  ssh_options   = ["-p", "2222", "-J", "bastion"]
+  sudo_password = env("DB_SUDO_PASSWORD")
+  groups        = ["db", "prod"]
+  vars          = { private_ip = "10.0.0.21" }
+}
+
+# A container on this machine, to try the web config.
+host "try-1" {
+  container = "tend-try-1"
+  groups    = ["web"]
+  vars      = { private_ip = "172.17.0.2", domain = "try.${local.domain}" }
+}
+```
+
+Any other block or attribute is an error, and so are two hosts or two groups of one
+name. An attribute that is null counts as left out.
+
+### `host`
+
+Declares a host. The name is yours to choose: it stands for the host in output,
+in `--on` and in `fleet`. It can't be empty, start with `-`, have a comma or white
+space in it, or be `all` or the name of a group.
+
+| Attribute | Type | Description |
+| --- | --- | --- |
+| `ssh` | string | What `--host` takes: a host, `user@host` or an alias of `~/.ssh/config`. Without it and `container`, the name of the block. |
+| `container` | string | A running Docker container, as for `--container`. Not together with `ssh`. |
+| `groups` | list of string | The groups that the host is in, besides `all`. |
+| `config` | list of string | Config directories for this host alone. |
+| `vars` | object | Values for the variables of this host's config, by name. |
+| `ssh_options` | list of string | Extra ssh arguments, as for `--ssh-option`. |
+| `sudo_password` | string | What `sudo` asks for on this host. Without it, tend uses `TEND_SUDO_PASSWORD`. With `""`, `sudo` gets no password, also when that is set. It is not used for a container. |
+
+Two `host` blocks must not lead to one machine. tend does not notice, and each
+would delete there what the other's config made.
+
+### `group`
+
+Declares a group. Its name uses letters, digits, `_` and `-`, and does not start
+with a digit or `-`.
+
+| Attribute | Type | Description |
+| --- | --- | --- |
+| `config` | list of string | Config directories for every host in the group. |
+| `vars` | object | Values for the variables of the configs of these hosts. |
+
+Every host is in the group `all`. It needs a block only to give something. Any
+other group needs one, which can be empty: a name in `groups` or `--on` that
+nothing declares is an error. A group can't be in another group.
+
+### `locals`
+
+Names values to use in this file. A local can use other locals.
+
+## Expressions
+
+An expression can use `local.<name>` and the
+[functions](/docs/reference/functions/) that configs have. Paths, such as that of
+`file`, are relative to the fleet file. It can't use anything else: a fleet file
+has no `var` or `host`, and one block can't read another. Numbers follow [the rule
+for configs](/docs/reference/config-language/#numbers).
+
+`env("NAME")` reads the environment of the machine that runs tend, for a secret or
+for a value that changes with every run. When a value needs a variable that is
+not set, the host that gets it fails, and so does one whose config [reads it through
+`fleet`](#fleet-in-configs). The others go on:
+
+```text
+try-1:
+  Error: fleet.hcl:11: try-1: vars.version needs the environment variable VERSION, which is not set
+```
+
+`tend validate` and `tend hosts` need none of these variables: they take such a
+value as unknown. Only in `groups` and `config`, and for `vars` as a whole, is a
+missing one an error of the file, for every command.
+
+## The config of a host
+
+A host's config is the directories of `all`, then those of its groups, in the
+order in which `groups` names them, then its own. Each is there once. They are
+loaded as one config, as [layers](/docs/guides/writing-configs/#layer-directories)
+are with a repeated `-c`.
+
+A directory is a path that starts with `./` or `../`, relative to the fleet file.
+The fleet file itself can't be in one, since it would be read as a config. A host
+that gets no directory at all is an error.
+
+## The values of a host
+
+A value sets the [variable](/docs/reference/config-language/#variable) of that
+name in the host's config. It is written as in a config: a string, number, bool,
+list or object. The variable's `type` checks it.
+
+- The host's own value wins over one of its groups, and that wins over one of
+  `all`.
+- Two groups of a host that give one variable different values are an error for
+  that host. The same value from both is fine. `4` and `"4"` are different.
+- A value for a variable that the host's config does not declare is an error, and
+  so is a variable that has neither a value nor a default. The variables of a
+  [module](/docs/reference/config-language/#module) are set by its call, not here.
+- `null` is a value too: it sets the variable to null, over the value of a group and
+  over the variable's default. To get the default, leave the name out.
+
+```text
+stage-1:
+  Error: stage-1 gets port from two groups:
+    3000  web      fleet.hcl:8
+    8080  staging  fleet.hcl:12
+  set it on the host, or in one group
+```
+
+`--var` can't be used with a fleet file, and `TEND_VAR_<name>` is not read.
+
+## `fleet` in configs
+
+A config that is run with `-f` can read what the file says of its hosts:
+
+| Expression | Value |
+| --- | --- |
+| `fleet.hosts` | Every host of the file, by name, whatever `--on` says. |
+| `fleet.groups.<group>` | The hosts of one group, in the same form. `all` is one too. |
+| `fleet.host` | The host that this config is applied to. |
+
+A host is an object with three attributes. This is `fleet.hosts["db-1"]` of the
+file above:
+
+```text
+{
+  name   = "db-1"
+  groups = ["all", "db", "prod"]
+  vars   = { private_ip = "10.0.0.21" }
+}
+```
+
+`groups` starts with `all`. How a host is reached and its `sudo_password` are not
+there, and neither are the [facts](/docs/reference/facts/) of other hosts.
+
+Hosts work in `for_each`, with the name as `each.key` and the host as
+`each.value`, and in `for` expressions, which go through them in the order of their
+names, not in that of the file:
+
+```hcl title="base/identity.hcl"
+variable "private_ip" {}
+
+hostname "this" {
+  name = fleet.host.name
+}
+
+hosts_entry "db" {
+  for_each = fleet.groups.db
+  address  = each.value.vars.private_ip
+  names    = [each.key]
+}
+```
+
+```hcl title="db/access.hcl"
+# Only the web hosts reach PostgreSQL.
+firewall_port "postgres" {
+  for_each = fleet.groups.web
+  port     = 5432
+  source   = each.value.vars.private_ip
+}
+```
+
+- `vars` has the values that the file sets for the host, and not the defaults of
+  configs. Reading one that some host lacks is an error at that line of the
+  config. Read it with `lookup(each.value.vars, "port", 3000)`. Or, if the config of
+  every host declares the variable, set it in the group `all`.
+- Every config can read the `vars` of every host, secrets among them.
+- A config that reads a group, or all hosts, fails while a value of one of those
+  hosts has an error: two groups disagree, or an environment variable is not set.
+  One that reads only `fleet.host` does not.
+- `length(keys(fleet.groups.web))` counts the hosts of a group. `length` alone
+  does not take an object.
+- A [module](/docs/guides/modules/#what-a-module-can-see) can't read `fleet`. Its
+  call passes in what it needs.
+- Without `-f`, a config that reads `fleet` is an error. `tend validate -c` takes
+  it as unknown.
+
+## What tend does not print
+
+- `sudo_password` is not in any output.
+- `tend hosts` prints `(from the environment)` for the value of a variable, or an
+  `ssh` or `container`, that was read with `env()`. It shows the names of groups and
+  config directories, wherever they are from.
+- Errors about the fleet file leave out what was read with `env()`. They do name the
+  environment variable.
+- No error shows a line of the fleet file. It says which line to look at, as in
+  `fleet.hcl:11`.
+
+Beyond that, a value is like any other. When a host can't be reached, the error
+names its ssh destination, also one from the environment. A config's own error can
+quote a value that the config got. And a plan shows what a file will hold, unless
+the file is [`sensitive`](/docs/guides/secrets-and-data/).
+
+## Commands
+
+| Command | With `-f` | Other flags for a fleet |
+| --- | --- | --- |
+| `tend plan` | Plans the hosts, and prints the plans together. | `--on`, `--parallel` |
+| `tend apply` | Plans the hosts, asks once, and applies the plans. | `--on`, `--parallel`, `--keep-going` |
+| `tend facts` | Prints one JSON object with the facts of each host that answers, by name. | `--on`, `--parallel` |
+| `tend hosts` | Lists the hosts, or with `--on` what each one gets. Connects to none. | `--on` |
+| `tend validate` | Checks the file, and the config of every host with its values. Connects to none. | |
+| `tend test` | Applies the config of one host in a throwaway container. | `--on` |
+| `tend import` | Imports a resource on one host. | `--on` |
+| `tend fmt` | Formats the fleet file as well as the directories that `-c` names, or the current one without `-c`. It does not go to the directories that the fleet file names: repeat `-c` for those. | |
+
+| Flag | Meaning |
+| --- | --- |
+| `-f`, `--fleet` | The fleet file. |
+| `--on` | Only these hosts, and the hosts of these groups: `--on web,db-1`, or repeat it. White space separates names too, so a file with a name on each line will do: `--on "$(cat hosts.txt)"`. A name that the file does not have is an error, and so is a selection without any host, such as a group that no host is in. `tend test` and `tend import` need it, and it must name one host. |
+| `--parallel` | How many hosts at a time, 10 unless said. They start in the file's order. |
+| `--keep-going` | Start the remaining hosts also after one has failed to apply. |
+
+`--ssh-option` holds for every host that ssh reaches. It comes after the host's own
+`ssh_options`, and ssh takes the first value that it is given, so the host's own
+win. `--agent-binary` and `--provider` hold for the whole run.
+
+`--var`, `--host`, `--container` and `--state-dir` are errors with `-f`, and so is
+`-c`, except for `tend fmt`.
+
+The [exit code](/docs/reference/cli/#exit-codes) covers all hosts. When some failed,
+it is 3 or 4 if all of those failed for that reason, and 1 otherwise.
+
+## Saved plans
+
+`tend plan -f fleet.hcl --json` prints one document. Each host in it has a plan, in
+the form that `tend plan --json` has for one host, or the error that kept it from
+having one:
+
+```json
+{
+  "hosts": [
+    { "name": "web-1", "plan": { "drift": [], "changes": [] } },
+    { "name": "db-1", "error": "the config has errors" }
+  ]
+}
+```
+
+What is wrong with a host goes to standard error too, and the errors of a config
+only there. A plan, or another error, can hold values that the config got, also from
+the environment: treat the document as you treat those.
+
+`tend apply -f fleet.hcl --plan plan.json` applies it without asking:
+
+- It goes to the hosts in the document, or to those that `--on` names. It connects
+  only to those that have something to do.
+- Each host applies its plan if it would still plan the same. Otherwise it gets
+  nothing and has failed, so no further host is started without `--keep-going`.
+- A host that is selected but has no plan in the document fails. One that the
+  fleet file no longer has is an error before anything starts, unless `--on`
+  leaves it out.
+
+The plan of one host and the plans of a fleet do not stand in for each other: the
+first is applied without `-f`, and the second with it.

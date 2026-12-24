@@ -123,14 +123,14 @@ func example(typ string) (string, error) {
 
 // codeLike matches what docs in the code, which are plain text, write as
 // code: spans in backticks, lifecycle blocks, addresses with a key, literals,
-// flags, URLs, paths, function calls, verbs, facts, assignments and names with
+// flags, URLs, paths, function calls, verbs, facts, what fleet has, assignments and names with
 // an underscore.
 var codeLike = regexp.MustCompile("`[^`]+`" +
 	`|lifecycle \{[^}]*\}|\b[\w.]+\["[^"]*"\](?:\.\w+)*|\["[^\]]*\]|"(?:[^"\\]|\\.)+"` +
 	`|--[a-z][\w-]*(?:=\S+| [\w/]+=\S*\w)?` +
 	`|\b\w+://[^\s,)]*[\w/>]` +
 	`|~/(?:[\w./<>-]*[\w>])?|/(?:etc|var|usr|opt|srv|proc|sys|dev|bin|snap)/[\w./<>-]*[\w>]` +
-	`|\b\w+\(\)|%s|\bhost(?:\.\w+)+|\b\w+ = (?:true|false)\b|\b\w+_\w+\b`)
+	`|\b\w+\(\)|%s|\b(?:host|fleet)(?:\.\w+)+|\b\w+ = (?:true|false)\b|\b\w+_\w+\b`)
 
 // text formats plain text as MDX.
 func text(s string) string {
