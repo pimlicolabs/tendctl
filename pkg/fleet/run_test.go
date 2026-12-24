@@ -26,6 +26,7 @@ type host struct {
 	target.Target // nil: nothing else is called
 	name          string
 	factsErr      error
+	planErr       error
 	problem       bool
 	done          bool // the plan has nothing to do
 	logs          int  // how many messages Apply sends
@@ -43,6 +44,9 @@ func (h *host) Facts(ctx context.Context) (facts.Facts, error) {
 }
 
 func (h *host) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error) {
+	if h.planErr != nil {
+		return nil, h.planErr
+	}
 	p := &engine.Plan{}
 	if h.problem {
 		p.Problems = []engine.Problem{{Address: "file.x", Message: "decide"}}

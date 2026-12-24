@@ -15,6 +15,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/fleet"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
@@ -49,7 +50,7 @@ func planCmd() *cobra.Command {
 			if onFleet, err := f.checkFleet(cmd); err != nil {
 				return err
 			} else if onFleet {
-				return f.planFleet(cmd.Context(), detailed)
+				return f.planFleet(cmd.Context(), asJSON, detailed)
 			}
 			t, g, err := prepare(cmd, &f)
 			if err != nil {
@@ -61,9 +62,7 @@ func planCmd() *cobra.Command {
 				return err
 			}
 			if asJSON {
-				enc := json.NewEncoder(os.Stdout)
-				enc.SetIndent("", "  ")
-				if err := enc.Encode(p); err != nil {
+				if err := printJSON(p); err != nil {
 					return err
 				}
 			} else {
@@ -81,7 +80,7 @@ func planCmd() *cobra.Command {
 	f.addConfig(cmd)
 	f.addTarget(cmd)
 	f.addFleet(cmd)
-	cmd.Flags().BoolVar(&asJSON, "json", false, "print the plan as JSON")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print the plan as JSON, which apply --plan takes; with a fleet file, those of all hosts")
 	cmd.Flags().BoolVar(&detailed, "detailed-exitcode", false, "exit 2 when an apply has something to do")
 	return cmd
 }
@@ -98,7 +97,7 @@ func applyCmd() *cobra.Command {
 			if onFleet, err := f.checkFleet(cmd); err != nil {
 				return err
 			} else if onFleet {
-				return f.applyFleet(cmd.Context(), yes)
+				return f.applyFleet(cmd.Context(), yes, planFile)
 			}
 			t, g, err := prepare(cmd, &f)
 			if err != nil {
@@ -142,7 +141,7 @@ func applyCmd() *cobra.Command {
 	f.addFleet(cmd)
 	cmd.Flags().BoolVar(&f.keepGoing, "keep-going", false, "with a fleet file: start the remaining hosts also after one has failed")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "apply without asking")
-	cmd.Flags().StringVar(&planFile, "plan", "", "apply exactly this plan, saved by plan --json, without asking; exit 4 if the host now plans differently")
+	cmd.Flags().StringVar(&planFile, "plan", "", "apply exactly this plan, saved by plan --json, without asking; exit 4 if the host now plans differently; with a fleet file, this holds for each host in it")
 	return cmd
 }
 
@@ -178,22 +177,71 @@ func readLine(ctx context.Context, in io.Reader) (string, error) {
 	}
 }
 
-// readPlan reads a plan saved by plan --json.
+// readPlan reads the plan of one host, saved by plan --json.
 func readPlan(path string) (*engine.Plan, error) {
+	p, fp, err := readSaved(path)
+	if err == nil && fp != nil {
+		return nil, fmt.Errorf("%s has the plans of a fleet: apply it with -f and the fleet file", path)
+	}
+	return p, err
+}
+
+// readFleetPlan reads the plans of a fleet, saved by plan -f --json.
+func readFleetPlan(path string) (*fleet.SavedPlan, error) {
+	p, fp, err := readSaved(path)
+	if err == nil && p != nil {
+		return nil, fmt.Errorf("%s has the plan of one host, not of a fleet: apply it without -f", path)
+	}
+	return fp, err
+}
+
+// readSaved reads what plan --json saved: the plan of one host, or those of a
+// fleet.
+func readSaved(path string) (*engine.Plan, *fleet.SavedPlan, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	var p engine.Plan
-	if err := dec.Decode(&p); err != nil {
-		return nil, fmt.Errorf("%s is not a plan saved by plan --json: %w", path, err)
+	type plan struct {
+		engine.Plan
+		fleet.SavedPlan
 	}
-	if p.Changes == nil || p.Drift == nil {
-		return nil, fmt.Errorf("%s is not a plan saved by plan --json", path)
+	var saved plan
+	if err := dec.Decode(&saved); err != nil {
+		return nil, nil, fmt.Errorf("%s is not a plan saved by plan --json: %w", path, err)
 	}
-	return &p, nil
+	one, all := &saved.Plan, &saved.SavedPlan
+	switch {
+	case isPlan(one) && all.Hosts == nil:
+		return one, nil, nil
+	case one.Changes == nil && one.Drift == nil && isFleetPlan(all):
+		return nil, all, nil
+	}
+	return nil, nil, fmt.Errorf("%s is not a plan saved by plan --json", path)
+}
+
+func isPlan(p *engine.Plan) bool { return p.Changes != nil && p.Drift != nil }
+
+// isFleetPlan reports whether each host has a name of its own, and either a plan
+// or an error.
+func isFleetPlan(s *fleet.SavedPlan) bool {
+	seen := map[string]bool{"": true}
+	for _, h := range s.Hosts {
+		if seen[h.Name] || (h.Plan == nil) == (h.Error == "") || h.Plan != nil && !isPlan(h.Plan) {
+			return false
+		}
+		seen[h.Name] = true
+	}
+	return len(s.Hosts) > 0
+}
+
+// printJSON prints v on standard output.
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
 }
 
 var symbols = map[engine.Action]string{

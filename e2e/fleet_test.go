@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
@@ -613,6 +614,101 @@ file "web" {
 		on(h[2], "web-2 10.0.0.3"+webs, web1Line, db1Line, web2Line)
 		if after := records(); after != before || !strings.Contains(before, "state.json") {
 			t.Fatalf("the records of the removed host were %s and are %s", before, after)
+		}
+	})
+}
+
+// A plan that was saved as JSON is applied without asking, on each host that
+// still produces it.
+func TestFleetSavedPlan(t *testing.T) {
+	onFleet(t, 3, func(t *testing.T, h []*host) {
+		dir := writeTree(t, map[string]string{
+			"base/main.hcl": fileConfig,
+			"fleet.hcl": "group \"all\" { config = [\"./base\"] }\ngroup \"x\" { vars = { text = \"s3cret-x\" } }\ngroup \"y\" { vars = { text = \"s3cret-y\" } }\n" +
+				inContainer("a", h[0], "") + inContainer("b", h[1], "") + inContainer("c", h[2], "") +
+				inContainer("torn", h[0], `groups = ["x", "y"]`) + unreachable,
+			"one/main.hcl": fileConfig,
+		})
+		fleet, file := filepath.Join(dir, "fleet.hcl"), filepath.Join(dir, "plan.json")
+		save := func(want int, args ...string) (stdout, stderr string) {
+			t.Helper()
+			stdout, stderr, code := tend(t, nil, append([]string{"plan", "-f", fleet, "--json"}, args...)...)
+			if code != want {
+				t.Fatalf("%q: exit %d: %s%s", args, code, stdout, stderr)
+			}
+			if err := os.WriteFile(file, []byte(stdout), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return stdout, stderr
+		}
+		text := func(h *host) string { return h.sh("cat " + fleetFile + " 2>/dev/null || true") }
+
+		// Hosts without a plan are in the document, without the values that are
+		// in the errors, and fail its apply.
+		out, stderr := save(1)
+		var doc struct {
+			Hosts []struct {
+				Name  string
+				Plan  *engine.Plan
+				Error string
+			}
+		}
+		if err := json.Unmarshal([]byte(out), &doc); err != nil || len(doc.Hosts) != 5 {
+			t.Fatalf("%v: %s", err, out)
+		}
+		for i, name := range []string{"a", "b", "c"} {
+			if got := doc.Hosts[i]; got.Name != name || got.Error != "" || got.Plan == nil || len(got.Plan.Changes) != 1 || got.Plan.Changes[0].Address != "file.x" {
+				t.Fatalf("%s: %+v", name, got)
+			}
+		}
+		if torn, gone := doc.Hosts[3], doc.Hosts[4]; torn.Name != "torn" || torn.Error != "the config has errors" || gone.Name != "gone" || !strings.HasPrefix(gone.Error, "connect to 127.0.0.1: host unreachable: ") {
+			t.Fatalf("%s", out)
+		}
+		if strings.Contains(out, "s3cret") {
+			t.Fatalf("the document has values of the error: %s", out)
+		}
+		has(t, stderr, "torn:\n  Error: torn gets text from two groups:\n", "s3cret-x", "\ngone:\n  Error: connect to 127.0.0.1: ", "\nError: 2 of 5 hosts failed: torn, gone\n")
+		out, stderr, code := tend(t, nil, "apply", "-f", fleet, "--plan", file, "--on", "a, torn")
+		has(t, out, "torn:\n  Error: it has no saved plan, because planning it failed: the config has errors\n", "\nLeft out, because they failed: torn.\n", "\nFleet: 1 host applied, 1 failed.\n")
+		if code != 1 || text(h[0]) != "x" || h[1].exists(fleetFile) {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
+		// The plan of one host is no plan of a fleet, nor the other way round.
+		if out, stderr, code := tend(t, nil, "apply", "-c", filepath.Join(dir, "one"), "--container", h[1].container(), "--plan", file); code != 1 || !strings.Contains(stderr, "has the plans of a fleet: apply it with -f") {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		single, stderr, code := tend(t, nil, "plan", "-c", filepath.Join(dir, "one"), "--container", h[1].container(), "--json")
+		if code != 0 {
+			t.Fatalf("exit %d: %s%s", code, single, stderr)
+		}
+		if err := os.WriteFile(file, []byte(single), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, stderr, code := tend(t, nil, "apply", "-f", fleet, "--plan", file); code != 1 || !strings.Contains(stderr, "has the plan of one host") || h[1].exists(fleetFile) {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
+		// The one that changed since gets nothing. a matches already, and has
+		// nothing to do.
+		_, stderr = save(2, "--on", "a,b,c", "--detailed-exitcode")
+		if stderr != "" {
+			t.Fatal(stderr)
+		}
+		h[1].sh("echo by hand > " + fleetFile)
+		out, stderr, code = tend(t, nil, "apply", "-f", fleet, "--plan", file, "--parallel", "1", "--keep-going")
+		has(t, out, "a:\n  No changes: the host matches the config.\n", "\nb, c:\n  Changes:\n    + file.x ("+fleetFile+")\n", "\nFleet: 2 hosts to change, 1 matches its config.\n",
+			"\nb  Apply failed: the host changed since the plan was made; run plan again:\n", "\nc  Apply complete.\n", "\nApplied: c\nFailed:\n  b: the host changed", "\nFleet: 1 host applied, 1 failed.\n")
+		if code != 4 || stderr != "" || strings.Contains(out, "Only 'yes'") || strings.TrimSpace(text(h[1])) != "by hand" || text(h[2]) != "x" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
+		// A new plan is one that it produces.
+		save(0, "--on", "b")
+		out, stderr, code = tend(t, nil, "apply", "-f", fleet, "--plan", file)
+		has(t, out, "\nFleet: 1 host applied.\n")
+		if code != 0 || text(h[1]) != "x" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
 		}
 	})
 }

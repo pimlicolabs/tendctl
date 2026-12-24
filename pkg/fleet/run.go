@@ -147,7 +147,8 @@ func (r *Run) facts(ctx context.Context, res *Result) (err error) {
 	return err
 }
 
-func (r *Run) plan(ctx context.Context, res *Result) error {
+// config connects to the host of res and evaluates its config.
+func (r *Run) config(ctx context.Context, res *Result) error {
 	if err := r.facts(ctx, res); err != nil {
 		return err
 	}
@@ -156,7 +157,14 @@ func (r *Run) plan(ctx context.Context, res *Result) error {
 	if diags.HasErrors() {
 		return ErrConfig
 	}
-	var err error
+	return nil
+}
+
+func (r *Run) plan(ctx context.Context, res *Result) error {
+	err := r.config(ctx, res)
+	if err != nil {
+		return err
+	}
 	if res.Plan, err = res.target.Plan(ctx, res.graph); err != nil {
 		return err
 	}

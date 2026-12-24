@@ -72,7 +72,10 @@ type Host struct {
 
 	fleet *Fleet
 	// hidden is set when how it is reached was read from the environment.
-	hidden       bool
+	hidden bool
+	// secretRoute is set when that or an ssh option was: an error of the
+	// connection can show it.
+	secretRoute  bool
 	sshOptions   []string
 	sudoPassword *string // nil without one
 	// lacks says what keeps Target from reaching it, such as that ssh needs an

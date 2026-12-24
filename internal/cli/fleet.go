@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,7 +27,8 @@ func (f *flags) addFleet(cmd *cobra.Command) {
 
 // checkFleet reports whether cmd runs on a fleet, and refuses flags that do
 // not go together. An empty value is not a missing flag: --on "$HOSTS" without
-// HOSTS must not mean every host, nor -f "$FLEET" this machine.
+// HOSTS must not mean every host, nor -f "$FLEET" this machine, nor --plan
+// "$PLAN" that nothing was reviewed.
 func (f *flags) checkFleet(cmd *cobra.Command) (bool, error) {
 	given := cmd.Flags().Changed
 	if !given("fleet") {
@@ -48,14 +48,11 @@ func (f *flags) checkFleet(cmd *cobra.Command) (bool, error) {
 			return false, fmt.Errorf("--%s cannot be used with -f: the fleet file says how each host is reached and what it gets%s", name, more)
 		}
 	}
-	for _, name := range []string{"json", "plan"} {
-		if given(name) {
-			return false, fmt.Errorf("--%s cannot be used with -f", name)
-		}
-	}
 	switch {
 	case f.fleet == "":
 		return false, errors.New("-f names no fleet file")
+	case given("plan") && cmd.Flag("plan").Value.String() == "":
+		return false, errors.New("--plan names no file")
 	case given("on") && len(f.on) == 0:
 		return false, errors.New("--on names no host or group")
 	case given("parallel") && f.parallel < 1:
@@ -64,12 +61,16 @@ func (f *flags) checkFleet(cmd *cobra.Command) (bool, error) {
 	return true, nil
 }
 
-// hosts reads the fleet file and returns the hosts that the flags select.
-func (f *flags) hosts() ([]*fleet.Host, error) {
+// hosts reads the fleet file and returns the hosts that the flags select. For
+// the apply of a saved plan these are its hosts, unless --on is given.
+func (f *flags) hosts(saved *fleet.SavedPlan) ([]*fleet.Host, error) {
 	file, diags := fleet.Load(f.fleet)
 	printDiags(nil, diags)
 	if diags.HasErrors() {
 		return nil, &exitError{code: 1, msg: "the fleet file has errors"}
+	}
+	if saved != nil && len(f.on) == 0 {
+		return file.SelectSaved(saved)
 	}
 	var on []string // which may be pasted from a list that tend printed
 	for _, name := range f.on {
@@ -78,10 +79,10 @@ func (f *flags) hosts() ([]*fleet.Host, error) {
 	return file.Select(on)
 }
 
-// openFleet returns a run over the hosts that the flags select. It connects to
-// none of them yet.
-func (f *flags) openFleet() (*fleet.Run, error) {
-	hosts, err := f.hosts()
+// openFleet returns a run over what hosts returns. It connects to none of them
+// yet.
+func (f *flags) openFleet(saved *fleet.SavedPlan) (*fleet.Run, error) {
+	hosts, err := f.hosts(saved)
 	if err != nil {
 		return nil, err
 	}
@@ -103,9 +104,10 @@ func (f *flags) openFleet() (*fleet.Run, error) {
 	}), nil
 }
 
-// planFleet plans every selected host and shows the plans.
-func (f *flags) planFleet(ctx context.Context, detailed bool) error {
-	run, err := f.openFleet()
+// planFleet plans every selected host and shows the plans. As JSON they are a
+// saved plan, and what is wrong with the hosts goes to standard error.
+func (f *flags) planFleet(ctx context.Context, asJSON, detailed bool) error {
+	run, err := f.openFleet(nil)
 	if err != nil {
 		return err
 	}
@@ -114,18 +116,39 @@ func (f *flags) planFleet(ctx context.Context, detailed bool) error {
 	if err := cutShort(ctx, os.Stderr, results); err != nil {
 		return err
 	}
+	if asJSON {
+		if err := printJSON(fleet.Save(results)); err != nil {
+			return err
+		}
+		renderTrouble(os.Stderr, results, terminalWidth(os.Stderr))
+		return endedNaming(results, detailed)
+	}
 	renderPlans(os.Stdout, results, terminalWidth(os.Stdout))
 	return ended(results, detailed)
 }
 
-// applyFleet plans every selected host, asks once, and applies the plans.
-func (f *flags) applyFleet(ctx context.Context, yes bool) error {
-	run, err := f.openFleet()
+// applyFleet plans every selected host, asks once, and applies the plans. Those
+// saved in planFile, unless it is empty, are approved: they take the place of
+// planning and asking.
+func (f *flags) applyFleet(ctx context.Context, yes bool, planFile string) error {
+	var saved *fleet.SavedPlan
+	if planFile != "" {
+		var err error
+		if saved, err = readFleetPlan(planFile); err != nil {
+			return err
+		}
+	}
+	run, err := f.openFleet(saved)
 	if err != nil {
 		return err
 	}
 	defer run.Close()
-	results := run.Plan(ctx)
+	var results []*fleet.Result
+	if saved != nil {
+		results = run.Approve(ctx, saved)
+	} else {
+		results = run.Plan(ctx)
+	}
 	if err := cutShort(ctx, os.Stderr, results); err != nil {
 		return err
 	}
@@ -138,7 +161,7 @@ func (f *flags) applyFleet(ctx context.Context, yes bool) error {
 		fmt.Printf("Left out, because they failed: %s.\n", names(out))
 	}
 	// What only updates tend's records needs no approval.
-	if n := changing(todo); n > 0 && !yes {
+	if n := changing(todo); n > 0 && !yes && saved == nil {
 		if err := approve(ctx, os.Stdin, os.Stdout, term.IsTerminal(int(os.Stdin.Fd())), question(n)); err != nil {
 			return err
 		}
@@ -159,7 +182,7 @@ func (f *flags) applyFleet(ctx context.Context, yes bool) error {
 // factsFleet prints the facts of the selected hosts that answer, by name, and
 // on standard error why the others do not.
 func (f *flags) factsFleet(ctx context.Context) error {
-	run, err := f.openFleet()
+	run, err := f.openFleet(nil)
 	if err != nil {
 		return err
 	}
@@ -174,16 +197,11 @@ func (f *flags) factsFleet(ctx context.Context) error {
 			out[res.Host.Name] = res.Facts
 		}
 	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(out); err != nil {
+	if err := printJSON(out); err != nil {
 		return err
 	}
-	if out := failed(results); len(out) > 0 {
-		renderSections(os.Stderr, out, terminalWidth(os.Stderr))
-		return &exitError{code: exitCode(results, false), msg: someFailed(out, len(results))}
-	}
-	return nil
+	renderTrouble(os.Stderr, results, terminalWidth(os.Stderr))
+	return endedNaming(results, false)
 }
 
 func hostsCmd() *cobra.Command {
@@ -200,7 +218,7 @@ func hostsCmd() *cobra.Command {
 			if _, err := f.checkFleet(cmd); err != nil {
 				return err
 			}
-			hosts, err := f.hosts()
+			hosts, err := f.hosts(nil)
 			if err != nil {
 				return err
 			}
@@ -265,4 +283,12 @@ func ended(results []*fleet.Result, detailed bool) error {
 		return &exitError{code: code}
 	}
 	return nil
+}
+
+// endedNaming is ended for output that does not say which hosts failed.
+func endedNaming(results []*fleet.Result, detailed bool) error {
+	if bad := failed(results); len(bad) > 0 {
+		return &exitError{code: exitCode(results, detailed), msg: someFailed(bad, len(results))}
+	}
+	return ended(results, detailed)
 }

@@ -29,7 +29,7 @@ tend plan [flags]
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
 | `--parallel` | int | With a fleet file: how many hosts to work on at a time. Default `10` |
-| `--json` | bool | Print the plan as JSON |
+| `--json` | bool | Print the plan as JSON, which apply `--plan` takes; with a fleet file, those of all hosts |
 | `--detailed-exitcode` | bool | Exit 2 when an apply has something to do |
 
 ## `tend apply`
@@ -55,7 +55,7 @@ tend apply [flags]
 | `--parallel` | int | With a fleet file: how many hosts to work on at a time. Default `10` |
 | `--keep-going` | bool | With a fleet file: start the remaining hosts also after one has failed |
 | `-y, --yes` | bool | Apply without asking |
-| `--plan` | string | Apply exactly this plan, saved by plan `--json`, without asking; exit 4 if the host now plans differently |
+| `--plan` | string | Apply exactly this plan, saved by plan `--json`, without asking; exit 4 if the host now plans differently; with a fleet file, this holds for each host in it |
 
 ## `tend import`
 

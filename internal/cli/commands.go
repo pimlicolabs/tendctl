@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -103,9 +102,7 @@ func schemaCmd() *cobra.Command {
 				}
 				out = t.Schema()
 			}
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			return enc.Encode(out)
+			return printJSON(out)
 		},
 	}
 }
@@ -131,9 +128,7 @@ func factsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			return enc.Encode(fs)
+			return printJSON(fs)
 		},
 	}
 	f.addTarget(cmd)

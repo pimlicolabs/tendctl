@@ -221,6 +221,7 @@ func (r *reader) host(b block) *Host {
 		h.SSH = h.Name
 	}
 	if v, ok := r.attribute(b, "ssh_options"); ok {
+		h.secretRoute = h.secretRoute || v.Env
 		if !v.IsWhollyKnown() {
 			h.lack(v, "ssh_options "+v.needs())
 		} else if h.sshOptions, ok = stringList(v.Value); !ok {
@@ -304,7 +305,7 @@ func (h *Host) lack(v Value, text string) { h.lacks = append(h.lacks, line(v.Ran
 // destination returns what the attribute called name says of how h is reached,
 // or "" when only Host.Target can say that it is an error.
 func (r *reader) destination(h *Host, name string, v Value) string {
-	h.hidden = v.Env
+	h.hidden, h.secretRoute = v.Env, h.secretRoute || v.Env
 	if !v.IsKnown() {
 		h.lack(v, name+" "+v.needs())
 		return ""

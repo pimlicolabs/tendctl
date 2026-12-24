@@ -177,6 +177,18 @@ func renderSections(w io.Writer, results []*fleet.Result, width int) {
 	}
 }
 
+// renderTrouble prints a section for each host with errors or warnings, without
+// plans.
+func renderTrouble(w io.Writer, results []*fleet.Result, width int) {
+	var out []*fleet.Result
+	for _, res := range results {
+		if len(res.Diags) > 0 || res.Err != nil {
+			out = append(out, &fleet.Result{Host: res.Host, Diags: res.Diags, Files: res.Files, Err: res.Err})
+		}
+	}
+	renderSections(w, out, width)
+}
+
 // body is what a run came to for one host: what is wrong with its config, its
 // plan and its error.
 func body(res *fleet.Result, width int) string {

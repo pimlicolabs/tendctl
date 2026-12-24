@@ -2,11 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -324,8 +326,8 @@ func TestCheckFleet(t *testing.T) {
 		"apply -f F --host h":      "--host" + perHost + picks,
 		"facts -f F --container c": "--container" + perHost + picks,
 		"plan -f F --state-dir /x": "--state-dir" + perHost,
-		"plan -f F --json":         "--json cannot be used with -f",
-		"apply -f F --plan p.json": "--plan cannot be used with -f",
+		"apply -f F -y --plan=":    "--plan names no file",
+		"apply -f F --plan F":      none + " is not a plan saved by plan --json: EOF",
 		"plan --on a":              "--on needs a fleet file, given with -f",
 		"facts --parallel 2":       "--parallel needs a fleet file, given with -f",
 		"apply --keep-going":       "--keep-going needs a fleet file, given with -f",
@@ -618,7 +620,7 @@ func TestOnTrimsNames(t *testing.T) {
 		"web-1, ":       path + ` has no host or group ""`,
 		" ":             path + ` has no host or group ""`,
 	} {
-		hosts, err := (&flags{fleet: path, on: strings.Split(on, ",")}).hosts()
+		hosts, err := (&flags{fleet: path, on: strings.Split(on, ",")}).hosts(nil)
 		var got []string
 		for _, h := range hosts {
 			got = append(got, h.Name)
@@ -630,5 +632,99 @@ func TestOnTrimsNames(t *testing.T) {
 	out, _, err := runTend(t, "hosts", "-f", path, "--on", "web-1, db-1")
 	if err != nil || !strings.Contains(out, "web-1  web-1\n") || !strings.Contains(out, "\ndb-1  db-1\n") || strings.Contains(out, "db-2") {
 		t.Errorf("%v:\n%s", err, out)
+	}
+}
+
+// The JSON of a fleet's plan has only that a config has errors. Their text can
+// show values, and goes to standard error.
+func TestFleetPlanJSON(t *testing.T) {
+	t.Setenv("PORT", "1")
+	path := inFleet(t, `group "a" { vars = { text = "s3cret-a" } }
+group "b" { vars = { text = "s3cret-b" } }
+host "web-1" {
+  ssh         = "127.0.0.1"
+  ssh_options = ["-o", "ProxyCommand=false", "-p", env("PORT")]
+  config      = ["./base"]
+}
+host "stage-1" {
+  container = "none"
+  groups    = ["a", "b"]
+  config    = ["./base"]
+}
+host "db-1" {
+  config        = ["./base"]
+  sudo_password = env("TEND_TEST_UNSET")
+}`)
+	// stage-1 comes to its config only once it is reached.
+	f, diags := fleet.Load(path)
+	if diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	stage := result("stage-1", nil, fleet.ErrConfig)
+	_, stage.Diags = f.Hosts[1].Config(nil, nil)
+	raw, err := json.Marshal(fleet.Save([]*fleet.Result{stage}))
+	if want := `{"hosts":[{"name":"stage-1","error":"the config has errors"}]}`; err != nil || string(raw) != want {
+		t.Errorf("%s, %v, want %s", raw, err, want)
+	}
+	var trouble strings.Builder
+	renderTrouble(&trouble, []*fleet.Result{result("a", plan("/x"), nil), stage}, 100)
+	if got := trouble.String(); !strings.HasPrefix(got, "stage-1:\n  Error: stage-1 gets text from two groups:\n") || !strings.Contains(got, "s3cret-a") {
+		t.Error(got)
+	}
+
+	out, stderr, err := runTend(t, "plan", "-f", path, "--json", "--on", "web-1,db-1")
+	if err == nil || err.Error() != "2 of 2 hosts failed: web-1, db-1" {
+		t.Errorf("err = %v", err)
+	}
+	const hidden = "the error is not saved, because it can show what was read from the environment; plan printed it"
+	unset := path + ":15: sudo_password needs the environment variable TEND_TEST_UNSET, which is not set"
+	var saved fleet.SavedPlan
+	if err := json.Unmarshal([]byte(out), &saved); err != nil || !reflect.DeepEqual(saved.Hosts, []fleet.SavedHost{{Name: "web-1", Error: hidden}, {Name: "db-1", Error: unset}}) {
+		t.Errorf("%v: %s", err, out)
+	}
+	if !strings.HasPrefix(stderr, "web-1:\n  Error: connect to 127.0.0.1: ") || !strings.Contains(stderr, "\ndb-1:\n  Error: "+unset+"\n") {
+		t.Error(stderr)
+	}
+}
+
+// Warnings and problems of a host are shown without its plan.
+func TestRenderTrouble(t *testing.T) {
+	warned := result("a", plan("/x"), nil)
+	warned.Diags = hcl.Diagnostics{{Severity: hcl.DiagWarning, Summary: "careful"}}
+	undecided := plan("/x")
+	undecided.Problems = []engine.Problem{{Address: "file.old", Message: "tend adopted it"}}
+	var out strings.Builder
+	renderTrouble(&out, []*fleet.Result{warned, result("b", plan("/x"), nil), result("c", undecided, undecided.Err())}, 100)
+	if want := "a:\n  Warning: careful\n\nc:\n  Error: " + strings.ReplaceAll(undecided.Err().Error(), "\n\n", "\n\n  ") + "\n\n"; out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}
+
+// An apply of a saved plan visits the hosts in it, in the order of the fleet
+// file, or those that --on picks.
+func TestApplySavedHosts(t *testing.T) {
+	path := inFleet(t, "group \"db\" {}\nhost \"a\" { config = [\"./base\"] }\nhost \"b\" { config = [\"./base\"] }\nhost \"c\" { config = [\"./base\"] }\n")
+	save := func(text string) string {
+		file := filepath.Join(t.TempDir(), "plan.json")
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	const same = `"plan": {"drift": [], "changes": []}`
+	both := save(`{"hosts": [{"name": "c", ` + same + `}, {"name": "a", ` + same + `}]}`)
+	out, _, err := runTend(t, "apply", "-f", path, "--plan", both)
+	if want := "a, c:\n  No changes: the host matches the config.\n\nFleet: 2 hosts match their config.\n"; err != nil || out != want {
+		t.Errorf("%v: %s", err, out)
+	}
+	out, _, err = runTend(t, "apply", "-f", path, "--plan", both, "--on", "a, b")
+	ee, ok := errors.AsType[*exitError](err)
+	if want := "a:\n  No changes: the host matches the config.\n\nb:\n  Error: it is not in the saved plan\n\nFleet: 1 host matches its config, 1 failed.\n"; !ok || ee.code != 1 || out != want {
+		t.Errorf("%v: %s", err, out)
+	}
+	// A group is not the host that had its name.
+	out, _, err = runTend(t, "apply", "-f", path, "--plan", save(`{"hosts": [{"name": "a", `+same+`}, {"name": "db", `+same+`}]}`))
+	if want := path + ` has no host "db", which the saved plan has`; err == nil || err.Error() != want || out != "" {
+		t.Errorf("%v: %s", err, out)
 	}
 }
