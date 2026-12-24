@@ -113,9 +113,11 @@ type Plan struct {
 	Changes  []Change  `json:"changes"`
 	Problems []Problem `json:"problems,omitempty"`
 	// Unrecorded lists the resources that need no change on the host, but
-	// whose record an apply updates, such as with a new on_remove, or drops:
-	// that of one forgotten by an apply that failed later.
+	// whose record an apply updates, such as with a new on_remove.
 	Unrecorded []string `json:"unrecorded,omitempty"`
+	// Forgotten lists what an apply forgot before it failed. No removal takes
+	// it along, and an apply that finishes drops the note of it.
+	Forgotten []string `json:"forgotten,omitempty"`
 	// names is for the apply that made the plan: links can change during it.
 	names pathNames
 }
@@ -135,8 +137,8 @@ func (p *Plan) Err() error {
 // Empty reports whether the plan changes nothing on the host.
 func (p *Plan) Empty() bool { return len(p.Changes) == 0 }
 
-// Done reports whether an apply would do nothing, not even update a record.
-func (p *Plan) Done() bool { return p.Empty() && len(p.Unrecorded) == 0 }
+// Done reports whether an apply would do nothing, not even update the state.
+func (p *Plan) Done() bool { return p.Empty() && len(p.Unrecorded)+len(p.Forgotten) == 0 }
 
 // HasDrift reports whether anything was changed outside tend.
 func (p *Plan) HasDrift() bool { return len(p.Drift) > 0 }
@@ -837,9 +839,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	announce(steps[last])
 	for _, rec := range earlier {
-		if !slices.Contains(p.Unrecorded, rec.Address) {
-			p.Unrecorded = append(p.Unrecorded, rec.Address)
-		}
+		p.Forgotten = append(p.Forgotten, rec.Address)
 	}
 
 	pl := &planned{plan: p, items: items, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, forgotten: slices.Sorted(maps.Keys(forgotten))}

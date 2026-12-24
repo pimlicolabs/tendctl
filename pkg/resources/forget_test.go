@@ -251,7 +251,7 @@ func TestForgottenByAFailedApply(t *testing.T) {
 	})
 	t.Run("removed, then nothing", func(t *testing.T) {
 		h := removed(t)
-		if p, err := h.plan(); err != nil || !p.Empty() || p.Done() || !slices.Equal(p.Unrecorded, []string{"directory.data"}) {
+		if p, err := h.plan(); err != nil || !p.Empty() || p.Done() || !slices.Equal(p.Forgotten, []string{"directory.data"}) || p.Unrecorded != nil {
 			t.Fatalf("plan %+v, %v", p, err)
 		}
 		h.apply("")
