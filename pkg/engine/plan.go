@@ -362,7 +362,8 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// What is forgotten stays where it was made: a link on the way to its path
 	// can lead elsewhere since, as when a failed apply moved it.
 	forgotten, holds := map[string]bool{}, map[string]bool{}
-	for _, rec := range append(slices.DeleteFunc(allRecords(st), func(rec *state.Record) bool { return !forgets(rec) || ids[rec.Type+" "+rec.ID] != "" }), earlier...) {
+	leave := slices.DeleteFunc(allRecords(st), func(rec *state.Record) bool { return !forgets(rec) || ids[rec.Type+" "+rec.ID] != "" })
+	for _, rec := range append(leave, earlier...) {
 		t, ok := e.Registry[rec.Type]
 		if !ok || e.wasAbsent(rec) {
 			continue
@@ -1155,6 +1156,9 @@ func allRecords(st *state.State) []*state.Record {
 // managed again: a resource in the config or a current record is of the same
 // thing, or a record made since has the path.
 func (e *Engine) stillForgotten(items []*item, st *state.State, names pathNames) []*state.Record {
+	if len(st.Forgotten) == 0 {
+		return nil
+	}
 	managed := map[string]bool{} // by type and realID
 	serials := map[string]int{}  // of the last record at each claimed path, as resolved
 	for _, it := range items {
