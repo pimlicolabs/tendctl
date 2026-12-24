@@ -38,10 +38,10 @@ second argument of `onHosts` says where the test runs:
 
 | | For | Runs in or on |
 |---|---|---|
-| `anyHost`, `debianHosts`, `rhelHosts` | most tests; those of one family | a container of each distribution |
+| `anyHost`, `debianHosts`, `rhelHosts` | most tests; those of one family | containers of seven distributions |
 | `dropletToo`, `rhelDropletToo` | a test with a part that containers leave out: SELinux's labels, a service under systemd | the same, and a droplet of Debian 13 and of AlmaLinux 10 (`rhelDropletToo`: only of the second) |
-| `droplets`, `hosts{family: "rhel", droplet: true}` | what no container does: systemd, the kernel, mounts, `h.reboot` | a droplet of each distribution |
-| `dockerHosts` | the Docker provider | a container with Docker in it |
+| `droplets`, `hosts{family: "rhel", droplet: true}` | what no container does: systemd, the kernel, mounts, `h.reboot` | droplets of those, Ubuntu 26.04 and CentOS Stream 10 |
+| `dockerHosts` | the Docker provider | the seven containers, with Docker in them |
 
 A container is new for each test. A droplet is not: tests run on it one after the other,
 in any order, and before a release those of the first two rows do too. So in every test:
@@ -64,8 +64,8 @@ It needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in.
 |---|---|---|
 | `-run '^TestFileOfOneLine$'` | you work on a test | 1 to 5 min, cents |
 | `affected` | a change is ready: the tests that it needs | 1 to 12 min, $0.02 to $1 |
-| nothing more | once for a batch of changes, on its last commit | 13 min, $2.20 |
-| `-on all` | before a release: every test on every image that can run it | 26 min, $2.60 |
+| nothing more | once for a batch of changes, on its last commit | 20 min, $2.50 |
+| `-on all` | before a release: all 14 distributions | 40 min, $5 |
 
 - **On a branch that is stacked on another, add `-base tend/x` to each of these.** The
   change is what the tree has since it left the base, `origin/main` by default, and a
@@ -73,10 +73,11 @@ It needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in.
 - `-n` only prints how many tests and machines, the time and the cost. `-max 8` keeps to 8
   machines.
 - `-on debian:13,fedora-45` picks a container (`:`) and a droplet (`-`); `-on containers`
-  and `-on droplets` all of a kind. The droplets are `ubuntu-22-04`, `ubuntu-24-04`,
-  `debian-13`, `fedora-45`, `rockylinux-8`, `rockylinux-9` and `almalinux-10`; the
-  containers `ubuntu:22.04` and so on, but `rockylinux/rockylinux:8` and `:9`. A name that
-  is not one of them is tried as it is.
+  and `-on droplets` all of a kind. Every distribution has both, as listed at the top of
+  `scripts/e2e/main.go`: `centos-stream-10` and `quay.io/centos/centos:stream10`. A name
+  that is not there is tried as it is.
+- `-on all` runs the container tests in containers of all 14, everything on droplets of the
+  seven, and on droplets of the others what a container cannot run, or only in part.
 - `affected` runs the tests of the types that the changed functions serve; for the engine,
   and what more than eight types share, a core set. It does not find every surprise, which
   is why the full run stays.

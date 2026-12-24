@@ -543,6 +543,10 @@ func TestNpmPackageInOneApply(t *testing.T) {
 		// Fedora's nodejs conflicts with nodejs22-bin, which dnf install npm
 		// brings.
 		h.absent("npm", "nodejs*")
+		nodejs := "nodejs"
+		if h.os.ID == "fedora" && h.os.VersionID == "44" {
+			nodejs = "nodejs22" // provides nodejs, which no package there is named
+		}
 		// The tool of each family in depends_on: the other family's adds
 		// nothing. The RHEL family's nodejs brings npm.
 		g := h.graph(`
@@ -552,7 +556,7 @@ apt_package "npm" {
 }
 dnf_package "nodejs" {
   when = host.os.family == "rhel"
-  name = "nodejs"
+  name = "` + nodejs + `"
 }
 user "dev" {
   name = "tend-dev"

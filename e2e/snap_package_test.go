@@ -14,6 +14,7 @@ import (
 func (h *host) snapd() {
 	h.t.Helper()
 	if !h.exists("/usr/bin/snap") {
+		snapUpdates(h)
 		if h.family == "rhel" && h.os.ID != "fedora" {
 			h.install("epel-release")
 		}
@@ -26,6 +27,18 @@ func (h *host) snapd() {
 		h.fixture("ln -s /var/lib/snapd/snap /snap", "rm -f /snap")
 	}
 	h.sh("snap wait system seed.loaded")
+}
+
+// snapUpdates brings an EL host up to what EPEL's snapd needs, which is built for
+// the newest minor release, while the droplet's image may be of the one before:
+// its policy, in which snapd's own module loads, and the running kernel's
+// squashfs, which is not in every image.
+func snapUpdates(h *host) {
+	h.t.Helper()
+	if h.family == "rhel" && h.os.ID != "fedora" {
+		kmModulesExtra(h)
+		h.install("selinux-policy-targeted")
+	}
 }
 
 // snapRetry runs snap commands made by hand again where tend would: while
@@ -104,6 +117,7 @@ func TestSnapPackageInTheSameApply(t *testing.T) {
 			t.Skip("Ubuntu's droplet image has snapd")
 		}
 		h.absent("snapd", "epel-release")
+		snapUpdates(h)
 		snapForget(h, "hello-world")
 		g := h.graph(`
 apt_package "snapd" {
