@@ -284,6 +284,24 @@ func TestForgottenByAFailedApply(t *testing.T) {
 		h.apply("file.data:delete")
 		h.has("")
 	})
+	t.Run("removed, then absent above it", func(t *testing.T) {
+		h := newAbsentHost(t)
+		app := h.directory("app", "app", "")
+		h.apply("directory.app:create directory.data:create", app, h.directory("data", "app/data", "", after("directory.app")))
+		block := graph.Removed{From: "directory.data", OnRemove: graph.OnRemoveForget}
+		h.stops("directory.data:forget file.typo:create", &graph.Graph{Removed: []graph.Removed{block}, Resources: []graph.Resource{app, h.file("typo", "nowhere/x")}})
+		g := &graph.Graph{Removed: []graph.Removed{block}, Resources: []graph.Resource{h.absent("directory", "app", "app")}}
+		want := fmt.Sprintf("directory.app keeps %s/app absent, but directory.data leaves %[1]s/app/data on the host", h.dir)
+		if _, err := h.engine.Plan(context.Background(), g); err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Fatalf("err = %v, want %q", err, want)
+		}
+		// What the error says to do.
+		g.Removed[0].OnRemove = graph.OnRemoveDelete
+		if _, err := h.engine.Apply(context.Background(), g, nil); err != nil {
+			t.Fatal(err)
+		}
+		h.has("")
+	})
 	// The switch to a release: the old one goes last, when the link leads to the
 	// new one.
 	t.Run("through a link that leads elsewhere since", func(t *testing.T) {

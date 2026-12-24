@@ -352,18 +352,6 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		return rules.OnRemove(rec.Address, rec.Lifecycle.OnRemove)
 	}
 	forgets := func(rec *state.Record) bool { return onRemove(rec) == graph.OnRemoveForget }
-	// What is forgotten is to stay on the host, which a resource that is to be
-	// absent above it would not let it.
-	for _, rec := range allRecords(st) {
-		if t, ok := e.Registry[rec.Type]; !ok || !t.ClaimsPath || !forgets(rec) || ids[rec.Type+" "+rec.ID] != "" || e.wasAbsent(rec) {
-			continue
-		}
-		for _, it := range items {
-			if it.absent && names.within(rec.ID, it.id) {
-				return nil, fmt.Errorf("%s keeps %s absent, but %s leaves %s on the host (on_remove = \"forget\"): delete that too, or drop %s", it.res.Address(), it.id, rec.Address, rec.ID, it.res.Address())
-			}
-		}
-	}
 	// earlier holds what an apply that failed forgot, and nothing manages again.
 	earlier := e.stillForgotten(items, st, names)
 	// What is forgotten stays on the host: no removal takes it along. A setting
@@ -380,6 +368,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		for _, p := range madePaths(c, t, rec) {
 			if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) {
 				continue
+			}
+			// A resource that is to be absent above it would not let it stay.
+			if t.ClaimsPath && forgets(rec) {
+				for _, it := range items {
+					if it.absent && names.within(p, it.id) {
+						return nil, fmt.Errorf("%s keeps %s absent, but %s leaves %s on the host (on_remove = \"forget\"): delete that too, or drop %s", it.res.Address(), it.id, rec.Address, p, it.res.Address())
+					}
+				}
 			}
 			names.mark(forgotten, p)
 			for dir := names.real[p]; dir != "/" && !holds[dir]; dir = filepath.Dir(dir) {
