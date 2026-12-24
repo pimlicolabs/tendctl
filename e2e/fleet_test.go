@@ -371,6 +371,113 @@ host "web-1" {
 	})
 }
 
+// Every host gets the config and the values of its groups, and --on picks hosts
+// by group.
+func TestFleetGroups(t *testing.T) {
+	onFleet(t, 3, func(t *testing.T, h []*host) {
+		fleet := filepath.Join(writeTree(t, map[string]string{
+			"base/main.hcl": fileConfig,
+			"web/main.hcl":  "file \"web\" {\n  path = \"" + fleetFile + "-web\"\n  content = var.text\n}\n",
+			"db/main.hcl":   "file \"db\" {\n  path = \"" + fleetFile + "-db\"\n  content = var.text\n}\n",
+			"fleet.hcl": `
+group "all" {
+  config = ["./base"]
+  vars   = { text = "all" }
+}
+group "web" {
+  config = ["./web"]
+  vars   = { text = "web" }
+}
+group "db" { config = ["./db"] }
+` + inContainer("web-1", h[0], `groups = ["web"]`) +
+				inContainer("web-2", h[1], "groups = [\"web\", \"db\"]\n  vars = { text = \"own\" }") +
+				inContainer("db-1", h[2], `groups = ["db"]`),
+		}), "fleet.hcl")
+
+		out, stderr, code := tend(t, nil, "hosts", "-f", fleet)
+		if lines := strings.Split(out, "\n"); code != 0 || len(lines) != 4 || !strings.HasPrefix(lines[1], "web-2  container "+h[1].container()) || !strings.HasSuffix(lines[1], "  all, web, db") {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
+		// A union, in the order of the file.
+		out, stderr, code = tend(t, nil, "plan", "-f", fleet, "--on", "db-1,web")
+		has(t, out, "\nFleet: 3 hosts to change.\n")
+		if code != 0 || !strings.HasPrefix(out, "web-1:\n") {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		out, stderr, code = tend(t, nil, "apply", "-f", fleet, "--on", "web", "-y")
+		has(t, out, "\nFleet: 2 hosts applied.\n")
+		if code != 0 || h[2].exists(fleetFile) {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		out, stderr, code = tend(t, nil, "apply", "-f", fleet, "-y")
+		has(t, out, "\nFleet: 1 host to change, 2 match their config.\n", "\nFleet: 1 host applied.\n")
+		if code != 0 {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		for i, want := range []string{"web web", "own own own", "all all"} {
+			files := []string{fleetFile + " " + fleetFile + "-web", fleetFile + " " + fleetFile + "-web " + fleetFile + "-db", fleetFile + " " + fleetFile + "-db"}[i]
+			if got := strings.TrimSpace(h[i].sh("for f in " + files + "; do cat $f; echo -n ' '; done")); got != want {
+				t.Errorf("on host %d: %q, want %q", i, got, want)
+			}
+		}
+		if h[0].exists(fleetFile+"-db") || h[2].exists(fleetFile+"-web") {
+			t.Error("a host got the config of a group that it is not in")
+		}
+	})
+}
+
+// A host that leaves a group loses what that group's config made there.
+func TestFleetLeavesGroup(t *testing.T) {
+	onFleet(t, 2, func(t *testing.T, h []*host) {
+		const groups = "group \"all\" { config = [\"./base\"] }\ngroup \"web\" { config = [\"./web\"] }\n"
+		fleet := filepath.Join(writeTree(t, map[string]string{
+			"base/main.hcl": fileConfig,
+			"web/main.hcl":  "file \"web\" {\n  path = \"" + fleetFile + "-web\"\n  content = \"x\"\n}\n",
+			"fleet.hcl":     groups + inContainer("web-1", h[0], `groups = ["web"]`) + inContainer("web-2", h[1], `groups = ["web"]`),
+		}), "fleet.hcl")
+		if out, stderr, code := tend(t, nil, "apply", "-f", fleet, "-y"); code != 0 || !h[1].exists(fleetFile+"-web") {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
+		left := groups + inContainer("web-1", h[0], `groups = ["web"]`) + inContainer("web-2", h[1], `groups = []`)
+		if err := os.WriteFile(fleet, []byte(left), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, stderr, code := tend(t, nil, "apply", "-f", fleet, "-y")
+		has(t, out, "\nweb-2:\n  Changes:\n    - file.web ("+fleetFile+"-web), owned: deleted\n\n  Plan: 1 to delete.\n",
+			"\nFleet: 1 host to change, 1 matches its config.\n", "\nFleet: 1 host applied.\n")
+		if code != 0 || h[1].exists(fleetFile+"-web") || !h[1].exists(fleetFile) || !h[0].exists(fleetFile+"-web") {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+	})
+}
+
+// A host whose groups disagree fails, and the others are applied.
+func TestFleetConflict(t *testing.T) {
+	onFleet(t, 3, func(t *testing.T, h []*host) {
+		fleet := filepath.Join(writeTree(t, map[string]string{
+			"base/main.hcl": fileConfig,
+			"fleet.hcl": `group "all" { config = ["./base"] }
+group "web" { vars = { text = "example.com" } }
+group "staging" { vars = { text = "staging.example.com" } }
+` + inContainer("web-1", h[0], `groups = ["web"]`) + inContainer("stage-1", h[1], `groups = ["web", "staging"]`) + inContainer("stage-2", h[2], `groups = ["staging"]`),
+		}), "fleet.hcl")
+		out, stderr, code := tend(t, nil, "apply", "-f", fleet, "-y")
+		has(t, out, "\nstage-1:\n  Error: stage-1 gets text from two groups:\n"+
+			"    \"example.com\"          web      "+fleet+":2\n"+
+			"    \"staging.example.com\"  staging  "+fleet+":3\n"+
+			"  set it on the host, or in one group\n",
+			"\nLeft out, because they failed: stage-1.\n", "\nFailed:\n  stage-1: the config has errors\n", "\nFleet: 2 hosts applied, 1 failed.\n")
+		if code != 1 || h[1].exists(fleetFile) {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		if a, b := h[0].sh("cat "+fleetFile), h[2].sh("cat "+fleetFile); a != "example.com" || b != "staging.example.com" {
+			t.Fatalf("%q and %q", a, b)
+		}
+	})
+}
+
 // The config of a host knows the providers given with --provider, and the host
 // gets their binaries: it is the provider there that finds no server.
 func TestFleetProvider(t *testing.T) {
