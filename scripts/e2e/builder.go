@@ -81,7 +81,7 @@ packages: [docker.io, docker-buildx]
 runcmd:
   - systemctl restart ssh
   - usermod -aG docker dev
-  - "for i in ` + strings.Join(containerImages, " ") + `; do docker pull -q $i & done; wait"
+  - "for i in ` + strings.Join(supported(true), " ") + `; do docker pull -q $i & done; wait"
   - |
     for i in $(docker image ls --format '{{.Repository}}:{{.Tag}}' ubuntu); do
       docker build -q -t $i - <<EOF
