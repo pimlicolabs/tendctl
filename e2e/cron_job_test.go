@@ -1274,6 +1274,41 @@ file_line "allow" {
 	})
 }
 
+// TestCronJobBesideALineCrontabRefuses: crontab installs a crontab whole, so
+// a wrong line that someone wrote into the spool file fails the apply with
+// crontab's message, and the crontab stays as it is.
+func TestCronJobBesideALineCrontabRefuses(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		byHand(h, setCrontab("tend-cron", "0 0 31 2 * true\n"))
+		// Without O_CREAT, which protected_regular refuses root in Debian's
+		// sticky spool directory.
+		h.sh("echo '61 0 31 2 * bad' | dd of=" + cronSpoolOf(h, "tend-cron") + " oflag=append conv=notrunc,nocreat status=none")
+		before := crontabOf(h, "tend-cron")
+		if !strings.HasSuffix(before, "\n61 0 31 2 * bad\n") {
+			t.Fatalf("fixture: %q", before)
+		}
+		g := h.graph(`
+cron_job "j" {
+  name     = "j"
+  user     = "tend-cron"
+  schedule = "0 0 30 2 *"
+  command  = "true"
+}`)
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), "bad minute") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := crontabOf(h, "tend-cron"); got != before {
+			t.Fatalf("crontab: %q, was %q", got, before)
+		}
+		editCrontab(h, "tend-cron", "/bad$/d")
+		if got := summary(h.apply(g)); got != "cron_job.j:create" {
+			t.Fatalf("without the line: %s", got)
+		}
+	})
+}
+
 // TestCronJobOfAUserCreatedInTheSameApply: the user's crontab reads as
 // absent until the user exists, so one apply creates the user, then the
 // job and the variable.
