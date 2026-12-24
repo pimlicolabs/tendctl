@@ -192,14 +192,8 @@ func (l *loader) giveVariables() {
 		return
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.Vars)) {
-		// The root is the first scope.
-		i := slices.IndexFunc(l.scopes, func(s *scope) bool { return s.vars[name] != nil })
-		switch {
-		case i < 0:
-			l.fail(errDiag(fmt.Sprintf("a value was given for variable %q, which no config declares", name), nil))
-		case i > 0:
-			c := l.scopes[i].call
-			l.fail(errDiag(fmt.Sprintf("a value was given for variable %q of %s: set it in the call, since --var is for the variables of the config that is run", name, c.path()), &c.rng))
+		if text, rng := l.undeclared(name, "--var is"); text != "" {
+			l.fail(errDiag(text, rng))
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.root.vars)) {
@@ -224,13 +218,31 @@ func (l *loader) giveVariables() {
 	}
 }
 
+// undeclared says what is wrong with a value for name, if the config that is run
+// does not declare it, and which call sets it, if a module does. by is what
+// gives the value.
+func (l *loader) undeclared(name, by string) (string, *hcl.Range) {
+	// The root is the first scope.
+	i := slices.IndexFunc(l.scopes, func(s *scope) bool { return s.vars[name] != nil })
+	switch {
+	case i < 0:
+		return fmt.Sprintf("a value was given for variable %q, which no config declares", name), nil
+	case i > 0:
+		c := l.scopes[i].call
+		return fmt.Sprintf("a value was given for variable %q of %s: set it in the call, since %s for the variables of the config that is run", name, c.path(), by), &c.rng
+	}
+	return "", nil
+}
+
 // giveFleetValues gives the variables what the fleet file says, and returns
 // what is wrong with that. The file says every value, so that one is missing is
 // an error also when the config is only checked.
 func (l *loader) giveFleetValues() (diags hcl.Diagnostics) {
 	for _, name := range slices.Sorted(maps.Keys(l.Fleet.Values)) {
-		if _, ok := l.root.vars[name]; !ok {
-			diags = append(diags, errDiag(fmt.Sprintf("a value was given for variable %q, which no config declares", name), l.Fleet.Values[name].Range.Ptr()))
+		in := l.Fleet.Values[name]
+		text, _ := l.undeclared(name, "vars are")
+		if text != "" {
+			diags = append(diags, errDiag(text, &in.Range))
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.root.vars)) {

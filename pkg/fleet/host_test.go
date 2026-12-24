@@ -123,6 +123,45 @@ host "web-4" {
 	}
 }
 
+// The inputs of a module are checked for a host as they are without a fleet,
+// and can come from its values.
+func TestConfigWithModules(t *testing.T) {
+	write(t, map[string]string{
+		"base/main.hcl":        "variable \"port\" {}\nmodule \"site\" {\n source = \"./site\"\n port = var.port\n}",
+		"base/site/main.hcl":   "variable \"port\" { type = number }\nfile \"vhost\" {\n path = \"/vhost\"\n content = \"listen ${var.port}\"\n}",
+		"misspelt/main.hcl":    "module \"site\" {\n source = \"../base/site\"\n port = 80\n prot = 80\n}",
+		"incomplete/main.hcl":  "module \"site\" {\n source = \"../base/site\"\n}",
+		"incomplete/other.hcl": "variable \"port\" { default = 1 }",
+	})
+	f := loaded(t, `host "right" {
+  config = ["./base"]
+  vars   = { port = "8080" }
+}
+host "wrong" {
+  config = ["./base"]
+  vars   = { port = "many" }
+}
+host "misspelt" { config = ["./misspelt"] }
+host "incomplete" { config = ["./incomplete"] }`)
+	for i, want := range []string{
+		"",
+		`Error: variable "port" must be number: a number is required`,
+		`Error: module.site has no variable "prot": its variables are port`,
+		`Error: module.site must set the variable "port", which has no default`,
+	} {
+		for _, fs := range []*facts.Facts{testFacts, nil} {
+			res, diags := f.Hosts[i].Config(fs, nil)
+			got := printed(t, res, diags)
+			if !strings.HasPrefix(got, want) || strings.Count(got, "Error: ") != min(i, 1) || want != "" && !strings.Contains(got, "main.hcl line ") {
+				t.Errorf("%s: %q, want %q", f.Hosts[i].Name, got, want)
+			}
+			if i == 0 && (len(res.Graph.Resources) != 1 || !strings.Contains(string(res.Graph.Resources[0].Spec), `"listen 8080"`)) {
+				t.Errorf("%s: %+v", f.Hosts[i].Name, res.Graph.Resources)
+			}
+		}
+	}
+}
+
 // An error in a config shows the values of the variables in its expression,
 // unless they come from a fleet file.
 func TestValuesAreNotShown(t *testing.T) {

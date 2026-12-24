@@ -19,6 +19,9 @@ func at(line int) hcl.Range {
 	return hcl.Range{Filename: "fleet.hcl", Start: hcl.Pos{Line: line, Column: 5}, End: hcl.Pos{Line: line, Column: 9}}
 }
 
+// given is a value on a line of the fleet file.
+func given(v cty.Value, line int) Input { return Input{Value: v, Range: at(line)} }
+
 func TestFleetValues(t *testing.T) {
 	list := cty.TupleVal([]cty.Value{cty.StringVal("a"), cty.NumberIntVal(5)})
 	object := cty.ObjectVal(map[string]cty.Value{"name": cty.StringVal("x"), "port": cty.StringVal("80")})
@@ -43,7 +46,7 @@ func TestFleetValues(t *testing.T) {
 		"none, but a default": {"type = number\n default = 1", cty.NilVal, `1`},
 	} {
 		dir := write(t, map[string]string{"main.hcl": "variable \"x\" {\n " + c.variable + "\n}\nfile \"out\" {\n path = \"/out\"\n content = jsonencode(var.x)\n}"})
-		values := map[string]Input{"x": {c.value, at(3)}}
+		values := map[string]Input{"x": given(c.value, 3)}
 		if c.value == cty.NilVal {
 			values = nil
 		}
@@ -62,16 +65,16 @@ func TestFleetValues(t *testing.T) {
 
 func TestFleetValueErrors(t *testing.T) {
 	dir := write(t, map[string]string{"main.hcl": "variable \"port\" {\n type = number\n}\nvariable \"name\" {}\n"})
-	name := Input{cty.StringVal("x"), at(2)}
+	name := given(cty.StringVal("x"), 2)
 	for what, c := range map[string]struct {
 		values map[string]Input
 		want   string
 	}{
-		"wrong type": {map[string]Input{"name": name, "port": {cty.StringVal("many"), at(7)}},
+		"wrong type": {map[string]Input{"name": name, "port": given(cty.StringVal("many"), 7)},
 			`fleet.hcl:7,5-9: web-1: variable "port" must be number: a number is required`},
-		"undeclared": {map[string]Input{"name": name, "port": {cty.NumberIntVal(1), at(7)}, "prot": {cty.NumberIntVal(1), at(8)}},
+		"undeclared": {map[string]Input{"name": name, "port": given(cty.NumberIntVal(1), 7), "prot": given(cty.NumberIntVal(1), 8)},
 			`fleet.hcl:8,5-9: web-1: a value was given for variable "prot", which no config declares`},
-		"missing": {map[string]Input{"port": {cty.NumberIntVal(1), at(7)}},
+		"missing": {map[string]Input{"port": given(cty.NumberIntVal(1), 7)},
 			`main.hcl:4,1-16: web-1: variable "name" has no default, and the fleet file gives it no value: set it in vars of the host or of one of its groups`},
 	} {
 		others := map[string]string{"name": "x", "port": "1"}
@@ -83,7 +86,7 @@ func TestFleetValueErrors(t *testing.T) {
 		}
 	}
 	// A value that is not known yet is no error when only checking.
-	unknown := map[string]Input{"name": name, "port": {cty.UnknownVal(cty.String), at(7)}}
+	unknown := map[string]Input{"name": name, "port": given(cty.UnknownVal(cty.String), 7)}
 	if got := diags(t, dir, Options{Fleet: &Fleet{Host: "web-1", Values: unknown}}); got != "" {
 		t.Error(got)
 	}
@@ -96,6 +99,37 @@ func TestFleetValueErrors(t *testing.T) {
 		if got := diags(t, dir, opts); !strings.HasPrefix(got, "main.hcl:2,") || got != want {
 			t.Errorf("default: %q, want %q", got, want)
 		}
+	}
+}
+
+// A module gets its values from its call, which a fleet file does not change.
+func TestFleetValuesAndModules(t *testing.T) {
+	const call = "variable \"n\" {}\nmodule \"m\" {\n source = \"./m\"\n"
+	const declared = "variable \"port\" { type = number }\nvariable \"url\" { default = \"\" }"
+	n := given(cty.StringVal("80"), 2)
+	for src, want := range map[string]string{
+		call + " port = var.n\n}":            "",
+		call + "}":                           `config/main.hcl:2,1-11: module.m must set the variable "port", which has no default`,
+		call + " port = 1\n prot = 2\n}":     `config/main.hcl:5,2-6: module.m has no variable "prot": its variables are port, url`,
+		call + " port = \"${var.n}x\"\n}":    `config/main.hcl:4,9-20: variable "port" must be number: a number is required`,
+		call + " port = 1\n url = var.no\n}": `config/main.hcl:5,11-14: Unsupported attribute`,
+	} {
+		files := map[string]string{"config/main.hcl": src, "config/m/main.hcl": declared}
+		for _, facts := range []Options{{Facts: testFacts}, {}} {
+			byFleet, byFlag := facts, facts
+			byFleet.Fleet = &Fleet{Host: "web-1", Values: map[string]Input{"n": n}}
+			byFlag.Vars = map[string]string{"n": "80"}
+			got := failed(t, files, byFleet)
+			if !strings.HasPrefix(got, want) || want == "" && got != "" || strings.Contains(got, "\n") || got != failed(t, files, byFlag) {
+				t.Errorf("%q: %q, want only %q", src, got, want)
+			}
+		}
+	}
+	// Like --var, the file sets no variable of a module.
+	files := map[string]string{"config/main.hcl": call + " port = 1\n}", "config/m/main.hcl": declared}
+	got := failed(t, files, Options{Fleet: &Fleet{Host: "web-1", Values: map[string]Input{"n": n, "url": given(cty.StringVal("/"), 7)}}})
+	if want := `fleet.hcl:7,5-9: web-1: a value was given for variable "url" of module.m: set it in the call, since vars are for the variables of the config that is run; `; got != want {
+		t.Errorf("%q, want %q", got, want)
 	}
 }
 
@@ -116,7 +150,7 @@ func TestVariables(t *testing.T) {
 		}
 		return out
 	}
-	name, port := Input{cty.StringVal("x"), at(2)}, Input{cty.StringVal("81"), at(3)}
+	name, port := given(cty.StringVal("x"), 2), given(cty.StringVal("81"), 3)
 	const byDefault = "name cty.StringVal(\"x\") fleet.hcl:2\nport cty.NumberIntVal(80) main.hcl:3\n"
 	for what, c := range map[string]struct {
 		src    string
