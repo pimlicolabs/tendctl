@@ -492,6 +492,42 @@ func TestFlatpakRemoteOfAUser(t *testing.T) {
 	})
 }
 
+// A keyring tend writes in place of one that is gone, the system's or a
+// user's, has the SELinux type of the one flatpak made. In a home that need
+// not be the policy's: flatpak's own files on AlmaLinux 10 differ from it.
+func TestFlatpakKeyringLabels(t *testing.T) {
+	onHosts(t, selinuxHosts, func(t *testing.T, h *host) {
+		if !h.selinux() {
+			t.Skip("SELinux is disabled on this host")
+		}
+		fpSetup(h)
+		h.user("tend-fp-erin")
+		h.fixture("true", fpEndSessions("tend-fp-erin"))
+		keyrings := fpKeyring + " /home/tend-fp-erin/.local/share/flatpak/repo/tend-test.trustedkeys.gpg"
+		g := h.graph(fpRemote(fpURL)+`
+flatpak_remote "erin" {
+  name = "tend-test"
+  url  = "`+fpURL+`"
+  key  = file("key.asc")
+  user = "tend-fp-erin"
+}`, "key.asc", fpFile(t, "key.asc"))
+		types := func() string {
+			t.Helper()
+			return h.sh("stat -c %C " + keyrings + " | cut -d: -f3")
+		}
+		h.apply(g)
+		flatpaks := types()
+		h.sh("rm " + keyrings)
+		if got := summary(h.apply(g)); got != "flatpak_remote.tend:update flatpak_remote.erin:update" {
+			t.Fatalf("plan: %s", got)
+		}
+		if got := types(); got != flatpaks {
+			t.Fatalf("types %q, flatpak's were %q", got, flatpaks)
+		}
+		h.apply(h.graph(""))
+	})
+}
+
 // A remote whose summary redirects (xa.redirect-url, as Flathub's
 // https://dl.flathub.org/repo does to .../repo/) keeps the config's URL:
 // remote-add follows the redirect, and so would later updates.
@@ -1207,8 +1243,12 @@ func TestFlatpakPackageErrors(t *testing.T) {
 			t.Fatal("home created")
 		}
 
+		h.user("tend-fp-dave")
+		h.fixture("true", fpEndSessions("tend-fp-dave"))
 		h.apply(h.graph(fpRemote(fpURL), "key.asc", key))
 		for _, tc := range []struct{ src, want string }{
+			// A user's package needs a remote of their own.
+			{fpPackage("hello", "org.tend.Hello", `user = "tend-fp-dave"`), `remote "tend-test" is not in tend-fp-dave's flatpak installation: add it with flatpak_remote`},
 			{`
 flatpak_package "hello" {
   name   = "org.tend.Hello"
@@ -1222,7 +1262,7 @@ flatpak_package "hello" {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 			// A failed create leaves nothing.
-			if got := fpRefs(h, ""); got != "" {
+			if got := fpRefs(h, "") + fpRefs(h, "tend-fp-dave"); got != "" {
 				t.Fatalf("refs: %q", got)
 			}
 		}

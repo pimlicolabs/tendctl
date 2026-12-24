@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -938,11 +939,28 @@ func fwWantOff(h *host) {
 
 // fwLive reports whether a running firewall holds the rule for a TCP port
 // from anywhere: in ufw's IPv4 chain, or among firewalld's runtime rules.
-func fwLive(h *host, port string) bool {
-	if h.family == "debian" {
-		return h.root("iptables -C ufw-user-input -p tcp --dport "+port+" -j ACCEPT").Run() == nil
+func fwLive(h *host, port string) bool { return fwLiveFrom(h, port, "tcp", "") }
+
+// fwLiveFrom is fwLive for a port or a range of any protocol, from source
+// unless that is empty.
+func fwLiveFrom(h *host, port, proto, source string) bool {
+	if h.family != "debian" {
+		return h.root("firewall-cmd --query-rich-rule='"+rich(port, proto, source)+"'").Run() == nil
 	}
-	return h.root("firewall-cmd --query-rich-rule='"+rich(port, "tcp", "")+"'").Run() == nil
+	rule := "iptables -C ufw-user-input"
+	if strings.Contains(source, ":") {
+		rule = "ip6tables -C ufw6-user-input"
+	}
+	if source != "" {
+		rule += " -s " + source
+	}
+	rule += " -p " + proto
+	if from, to, ok := strings.Cut(port, "-"); ok {
+		rule += " -m multiport --dports " + from + ":" + to
+	} else {
+		rule += " --dport " + port
+	}
+	return h.root(rule+" -j ACCEPT").Run() == nil
 }
 
 // fwSSH is the firewall_port for ssh, which the firewall depends on: a
@@ -1072,6 +1090,70 @@ firewall_port "https" {
 		fwWantOn(h)
 		if fwLive(h, "443") || !fwLive(h, "22") {
 			t.Fatal("443 is still live, or 22 is not")
+		}
+	})
+}
+
+// TestFirewallPortReplacedWhileOn: each attribute of a port changed while the
+// firewall runs: the new rule is saved and live, the old one neither. The ssh
+// port widened to a range and back never leaves ssh without a rule, so it is
+// let through.
+func TestFirewallPortReplacedWhileOn(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		fwInstall(h)
+		fwOff(h)
+		ssh, _ := fwSSH(fwRules(h))
+		on := ssh + `
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}
+`
+		h.apply(h.graph(on))
+		before := fwRules(h)
+		cfg := func(port, proto, source string) string {
+			return fmt.Sprintf("firewall_port \"p\" {\n  port     = %q\n  protocol = %q\n  source   = %q\n}\n", port, proto, source)
+		}
+		type rule struct{ port, proto, source string }
+		rules := []rule{
+			{"8443", "tcp", "10.0.0.0/8"},
+			{"8444", "tcp", "10.0.0.0/8"},
+			{"8444", "udp", "10.0.0.0/8"},
+			{"8444-8450", "udp", "10.0.0.0/8"},
+			{"8444-8450", "udp", "192.0.2.0/24"},
+		}
+		if h.family != "debian" || ufwIPv6(h) {
+			rules = append(rules, rule{"8444-8450", "udp", "2001:db8::/32"})
+		}
+		for i, r := range rules {
+			want := "firewall_port.p:replace"
+			if i == 0 {
+				want = "firewall_port.p:create"
+			}
+			if got := summary(h.apply(h.graph(on + cfg(r.port, r.proto, r.source)))); got != want {
+				t.Fatalf("%v: got %s", r, got)
+			}
+			saved := rich(r.port, r.proto, r.source)
+			if h.family == "debian" {
+				saved = tuple(r.proto, strings.ReplaceAll(r.port, "-", ":"), r.source)
+			}
+			wantRules(h, before, []string{saved})
+			if !fwLiveFrom(h, r.port, r.proto, r.source) {
+				t.Fatalf("%v is not live", r)
+			}
+			if i > 0 && fwLiveFrom(h, rules[i-1].port, rules[i-1].proto, rules[i-1].source) {
+				t.Fatalf("%v is still live after %v", rules[i-1], r)
+			}
+		}
+		h.apply(h.graph(on))
+
+		for _, c := range []struct{ port, old string }{{"21-23", "22"}, {"22", "21-23"}} {
+			if got := summary(h.apply(h.graph(strings.Replace(on, "port = 22", `port = "`+c.port+`"`, 1)))); got != "firewall_port.ssh:replace" {
+				t.Fatalf("ssh on %s: got %s", c.port, got)
+			}
+			fwWantOn(h)
+			if !fwLive(h, c.port) || fwLive(h, c.old) {
+				t.Fatalf("ssh on %s: live %v, %s live %v", c.port, fwLive(h, c.port), c.old, fwLive(h, c.old))
+			}
 		}
 	})
 }

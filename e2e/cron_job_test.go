@@ -277,6 +277,25 @@ cron_job "backup" {
 		if got := h.sh("ls /root/.cache/crontab /home/*/.cache/crontab 2>/dev/null | grep tend-cron; true"); got != "" {
 			t.Fatalf("crontab's backups: %s", got)
 		}
+
+		// Another user: the job moves to their crontab, and the rest of the
+		// old one stays.
+		h.user("tend-cron2")
+		const other = "0 0 31 2 * true\n"
+		byHand(h, setCrontab("tend-cron", other))
+		h.apply(cfg("0 0 31 2 *"))
+		moved := h.graph(strings.Replace(src("0 0 31 2 *"), `"tend-cron"`, `"tend-cron2"`, 1))
+		if got := summary(h.apply(moved)); got != "cron_job.backup:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != other {
+			t.Fatalf("tend-cron's crontab: %q", got)
+		}
+		if got := crontabOf(h, "tend-cron2"); got != "# tend: backup\n0 0 31 2 * "+job {
+			t.Fatalf("tend-cron2's crontab: %q", got)
+		}
+		h.apply(h.graph(""))
+		noCrontab(t, h, "tend-cron2")
 	})
 }
 
@@ -1270,6 +1289,41 @@ file_line "allow" {
 		}
 		if got := h.sh("cat /etc/cron.allow"); got != "root\n" {
 			t.Fatalf("cron.allow: %q", got)
+		}
+	})
+}
+
+// TestCronJobBesideALineCrontabRefuses: crontab installs a crontab whole, so
+// a wrong line that someone wrote into the spool file fails the apply with
+// crontab's message, and the crontab stays as it is.
+func TestCronJobBesideALineCrontabRefuses(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		byHand(h, setCrontab("tend-cron", "0 0 31 2 * true\n"))
+		// Without O_CREAT, which protected_regular refuses root in Debian's
+		// sticky spool directory.
+		h.sh("echo '61 0 31 2 * bad' | dd of=" + cronSpoolOf(h, "tend-cron") + " oflag=append conv=notrunc,nocreat status=none")
+		before := crontabOf(h, "tend-cron")
+		if !strings.HasSuffix(before, "\n61 0 31 2 * bad\n") {
+			t.Fatalf("fixture: %q", before)
+		}
+		g := h.graph(`
+cron_job "j" {
+  name     = "j"
+  user     = "tend-cron"
+  schedule = "0 0 30 2 *"
+  command  = "true"
+}`)
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), "bad minute") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := crontabOf(h, "tend-cron"); got != before {
+			t.Fatalf("crontab: %q, was %q", got, before)
+		}
+		editCrontab(h, "tend-cron", "/bad$/d")
+		if got := summary(h.apply(g)); got != "cron_job.j:create" {
+			t.Fatalf("without the line: %s", got)
 		}
 	})
 }

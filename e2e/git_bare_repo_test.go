@@ -130,6 +130,29 @@ git_bare_repo "app" {
 		if h.exists("/srv/tend-found.git") {
 			t.Fatal("repository not deleted")
 		}
+
+		// Someone's directory that is no repository, which the plan cannot
+		// tell without git and says it adopts: the apply, with git by then,
+		// refuses it and leaves it as it is.
+		h.absent(gitCore(h))
+		h.fixture("mkdir /srv/tend-data && echo data > /srv/tend-data/data", "rm -rf /srv/tend-data")
+		tree := func() string { return h.sh("stat -c '%n %U:%G %a' /srv/tend-data $(ls -A -d /srv/tend-data/*)") }
+		before := tree()
+		g = h.graph(gitPackages + `
+git_bare_repo "app" {
+  path       = "/srv/tend-data"
+  user       = "tend-git"
+  depends_on = ` + gitDeps + `
+}`)
+		if got := summary(h.plan(g)); !strings.HasSuffix(got, "git_bare_repo.app:create(adopt)") {
+			t.Fatalf("got %s", got)
+		}
+		if err := akApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "/srv/tend-data exists but is not a git repository") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := tree(); got != before {
+			t.Fatalf("changed:\n%s\nwas:\n%s", got, before)
+		}
 	})
 }
 
@@ -222,7 +245,11 @@ git -C clone symbolic-ref HEAD`)
 		h.apply(g)
 		owned()
 
-		// Another default branch is an update.
+		// Another default branch is an update, also where git opens no bare
+		// repository it is not told of (git 2.38 and later), as what
+		// follows, until the setting goes.
+		const safeBare = "git config --system --unset safe.bareRepository"
+		h.fixture("git config --system safe.bareRepository explicit", safeBare+" || true")
 		g = cfg(`default_branch = "trunk"`, "")
 		p = h.apply(g)
 		if summary(p) != "git_bare_repo.app:update" || akDiff(p.Changes[0].Diff) != "default_branch: main -> trunk" {
@@ -232,6 +259,19 @@ git -C clone symbolic-ref HEAD`)
 			t.Fatalf("HEAD %s", got)
 		}
 		owned()
+
+		// Deleted by hand: gone, made again.
+		h.sh("rm -rf " + repo)
+		p = h.plan(g)
+		if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "git_bare_repo.app:create" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(g)
+		if got := gitHead(h, repo); got != "refs/heads/trunk" {
+			t.Fatalf("HEAD %s", got)
+		}
+		owned()
+		h.sh(safeBare)
 
 		// A hook is a file resource, owned by root as file's default: the
 		// repository leaves it to that resource, and a push runs it.
@@ -256,6 +296,67 @@ file "hook" {
 		if h.exists("/srv/tend-git") {
 			t.Fatal("repository not deleted")
 		}
+	})
+}
+
+// TestGitBareRepoPushOverSSH: what the type's doc promises: its user, who has
+// only git's own shell and a key from authorized_key, pushes to the
+// repository over SSH and clones it. On SELinux hosts sshd confines what it
+// may read, and what tend made and git added has the labels of the policy.
+func TestGitBareRepoPushOverSSH(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.installGit()
+		khClient(h)
+		port := khSSHD(h)
+		h.user("tend-git")
+		h.fixture("true", fpEndSessions("tend-git"))
+		// No password, but not locked, which sshd without PAM refuses.
+		h.sh("usermod -s /usr/bin/git-shell -p '*' tend-git")
+		const key = "/root/tend-git-key"
+		h.fixture("ssh-keygen -q -t ed25519 -N '' -C tend-git -f "+key, "rm -f "+key+" "+key+".pub")
+		g := h.graph(`
+directory "git" {
+  path = "/srv/tend-git-ssh"
+}
+git_bare_repo "app" {
+  path = "${directory.git.path}/app.git"
+  user = "tend-git"
+}
+authorized_key "git" {
+  user = "tend-git"
+  key  = "` + strings.TrimSpace(h.sh("cat "+key+".pub")) + `"
+}`)
+		h.apply(g)
+
+		h.fixture("rm -rf /root/tend-git-work && mkdir /root/tend-git-work", "rm -rf /root/tend-git-work")
+		out := h.sh(`set -e
+export GIT_SSH_COMMAND='ssh -i ` + key + ` -p ` + port + ` -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectionAttempts=20'
+url=tend-git@127.0.0.1:/srv/tend-git-ssh/app.git
+cd /root/tend-git-work
+git init -q work
+cd work
+echo one > f
+git add f
+git -c user.name=tend -c user.email=tend@tend.test commit -q -m one
+git push -q $url HEAD:main
+cd ..
+git clone -q $url clone
+cat clone/f`)
+		if out != "one\n" {
+			t.Fatalf("clone: %q", out)
+		}
+		if got := notOwnedBy(h, "/srv/tend-git-ssh/app.git", "tend-git"); got != "" {
+			t.Fatalf("not tend-git's: %s", got)
+		}
+		if h.selinux() {
+			if got := h.sh("restorecon -R -n -v /srv/tend-git-ssh"); got != "" {
+				t.Fatalf("labels: %s", got)
+			}
+		}
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan after the push: %s, drift %+v", summary(p), p.Drift)
+		}
+		h.apply(h.graph(""))
 	})
 }
 

@@ -205,11 +205,52 @@ func TestSELinuxFileContextLifecycle(t *testing.T) {
 		}
 		fcLabels(h, "httpd_sys_content_t", all...)
 
+		// The mapping deleted by hand.
+		h.sh("semanage fcontext -d '" + spec + "'")
+		p = h.plan(fcConfig(h, spec, "httpd_sys_content_t"))
+		if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "selinux_file_context.fc:create" {
+			t.Fatalf("deleted by hand: %s, drift %+v", summary(p), p.Drift)
+		}
+		h.apply(fcConfig(h, spec, "httpd_sys_content_t"))
+		if got := fcMapping(h, spec, false); got != "httpd_sys_content_t" {
+			t.Fatalf("mapping: %q", got)
+		}
+
 		// Another type.
 		p = h.apply(fcConfig(h, spec, "public_content_t"))
 		if summary(p) != "selinux_file_context.fc:update" || fcDiff(p.Changes[0].Diff) != "type httpd_sys_content_t -> public_content_t" {
 			t.Fatalf("plan: %+v", p.Changes)
 		}
+		fcLabels(h, "public_content_t", all...)
+
+		// A narrower path: what only the old one covered gets the policy's
+		// labels. Back to the wider one: it covers all again.
+		const inner = "/srv/tend-fc/sub(/.*)?"
+		if got := summary(h.apply(fcConfig(h, inner, "httpd_sys_content_t"))); got != "selinux_file_context.fc:replace" {
+			t.Fatalf("a narrower path: %s", got)
+		}
+		if fcMapping(h, spec, false) != "" || fcMapping(h, inner, false) != "httpd_sys_content_t" {
+			t.Fatalf("mappings: %q, %q", fcMapping(h, spec, false), fcMapping(h, inner, false))
+		}
+		fcLabels(h, "httpd_sys_content_t", "/srv/tend-fc/sub", "/srv/tend-fc/sub/b")
+		fcLabels(h, "var_t", "/srv/tend-fc", "/srv/tend-fc/a", "/srv/tend-fc/moved")
+		if got := summary(h.apply(fcConfig(h, spec, "public_content_t"))); got != "selinux_file_context.fc:replace" {
+			t.Fatalf("a wider path: %s", got)
+		}
+		fcLabels(h, "public_content_t", all...)
+
+		// Without semanage, the plan still reads the mapping, and the
+		// removal fails, saying what it needs.
+		h.fixture("mv /usr/sbin/semanage /usr/sbin/semanage.tend", "[ ! -e /usr/sbin/semanage.tend ] || mv /usr/sbin/semanage.tend /usr/sbin/semanage")
+		if p := h.plan(fcConfig(h, spec, "public_content_t")); !p.Empty() || p.HasDrift() {
+			t.Fatalf("without semanage: %s, drift %+v", summary(p), p.Drift)
+		}
+		empty := h.graph("")
+		want := `semanage is needed to remove selinux_file_context "` + spec + `": remove it before policycoreutils-python-utils (depends_on), or forget it with a removed block (on_remove = "forget")`
+		if _, err := h.target.Apply(context.Background(), empty, h.plan(empty), nil); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("removal without semanage: %v", err)
+		}
+		h.sh("mv /usr/sbin/semanage.tend /usr/sbin/semanage")
 		fcLabels(h, "public_content_t", all...)
 
 		// Removing it deletes the mapping and relabels.
@@ -716,6 +757,21 @@ func TestSELinuxFileContextSlashStar(t *testing.T) {
 	})
 }
 
+// TestSELinuxFileContextOfALink: a mapping of a symlink labels the link, not
+// what it leads to.
+func TestSELinuxFileContextOfALink(t *testing.T) {
+	onHosts(t, fcHosts, func(t *testing.T, h *host) {
+		fcHost(h)
+		fcTree(h, "/srv/tend-fc", "file")
+		h.sh("ln -s file /srv/tend-fc/link && restorecon -R /srv/tend-fc")
+		h.apply(fcConfig(h, "/srv/tend-fc/link", "etc_t"))
+		fcLabels(h, "etc_t", "/srv/tend-fc/link")
+		fcLabels(h, "var_t", "/srv/tend-fc/file")
+		h.apply(h.graph(""))
+		fcLabels(h, "var_t", "/srv/tend-fc/link", "/srv/tend-fc/file")
+	})
+}
+
 // TestSELinuxFileContextEqualThenInner: an equivalence leaving the config
 // makes way, in the same apply, for a mapping under its path: records
 // leaving the config are removed first. The same resource turned from one
@@ -961,9 +1017,11 @@ selinux_file_context "inner" {
 	})
 }
 
-// TestSELinuxFileContextFailedCreate: a create whose relabel fails (an
-// immutable file) leaves no mapping, and the labels as they were.
-func TestSELinuxFileContextFailedCreate(t *testing.T) {
+// TestSELinuxFileContextFailedRelabel: a create whose relabel fails (an
+// immutable file) leaves no mapping, and the labels as they were. An update
+// that fails, then or on a type semanage rejects, leaves the mapping and the
+// labels it found.
+func TestSELinuxFileContextFailedRelabel(t *testing.T) {
 	onHosts(t, fcHosts, func(t *testing.T, h *host) {
 		fcHost(h)
 		const spec = "/srv/tend-fc(/.*)?"
@@ -983,6 +1041,22 @@ func TestSELinuxFileContextFailedCreate(t *testing.T) {
 			t.Fatalf("retry: %s", got)
 		}
 		fcLabels(h, "httpd_sys_content_t", paths...)
+
+		h.sh("chattr +i /srv/tend-fc/b")
+		for typ, want := range map[string]string{"public_content_t": "restorecon", "tend_never_t": "tend_never_t is invalid"} {
+			bad := fcConfig(h, spec, typ)
+			if _, err := h.target.Apply(context.Background(), bad, h.plan(bad), nil); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("update to %s: %v", typ, err)
+			}
+			if got := fcMapping(h, spec, false); got != "httpd_sys_content_t" {
+				t.Fatalf("mapping after the failed update to %s: %q", typ, got)
+			}
+			fcLabels(h, "httpd_sys_content_t", paths...)
+			if p := h.plan(g); !p.Empty() || p.HasDrift() {
+				t.Fatalf("after the failed update to %s: %s, drift %+v", typ, summary(p), p.Drift)
+			}
+		}
+		h.sh("chattr -i /srv/tend-fc/b")
 	})
 }
 

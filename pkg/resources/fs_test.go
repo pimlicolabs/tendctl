@@ -249,13 +249,18 @@ func TestEditFile(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "f")
 		write(t, path, "a\n", 0o640)
+		// Giving the new file its owner clears setgid.
+		const mode = 0o640 | os.ModeSetgid
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
 		needXattr(t, path, "kept")
 		if _, err := editFile(path, nil, "", appendX); err != nil {
 			t.Fatal(err)
 		}
 		fi, _ := os.Stat(path)
 		v, _ := getXattrAt(path, "user.tend-test")
-		if read(t, path) != "a\nx" || fi.Mode().Perm() != 0o640 || v != "kept" {
+		if read(t, path) != "a\nx" || fi.Mode() != mode || v != "kept" {
 			t.Fatalf("content %q, mode %v, xattr %q", read(t, path), fi.Mode(), v)
 		}
 		if left := tempFiles(t, dir); len(left) > 0 {
@@ -377,6 +382,14 @@ func TestEditFile(t *testing.T) {
 		}
 		if _, err := editFile(path, nil, "grep -q x %s", appendX); err != nil || read(t, path) != "a\nx" {
 			t.Fatalf("validated write: %v, %q", err, read(t, path))
+		}
+	})
+
+	t.Run("validate gets the path as one word", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), `it's "a"; $(false) conf`)
+		write(t, path, "a\n", 0o644)
+		if _, err := editFile(path, nil, "test -f %s && grep -q x %s", appendX); err != nil || read(t, path) != "a\nx" {
+			t.Fatalf("err %v, content %q", err, read(t, path))
 		}
 	})
 

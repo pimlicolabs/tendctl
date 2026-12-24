@@ -46,6 +46,10 @@ func TestHostnameNormalize(t *testing.T) {
 		{"my host; whoami", notHostname},
 		{"héllo", notHostname},
 		{"a\nb", notHostname},
+		{"web1\n", notHostname}, // as file() reads it
+		{"a.-b", notHostname},
+		{"a-.b", notHostname},
+		{"web١", notHostname},         // a digit, but not an ASCII one
 		{label63 + "a", notHostname},  // a 64-character label
 		{label63 + ".a", notHostname}, // 65 in all
 		{"1234", `name "1234" reads as an address`},

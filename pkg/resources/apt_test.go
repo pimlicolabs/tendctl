@@ -548,6 +548,10 @@ func TestAptPackageCommands(t *testing.T) {
 			step{files: map[string]string{"dpkg-query.out": line("hello", "hi ", "1.0")},
 				f:    update(&AptPackageSpec{Name: "hello", Version: "2.0", Hold: true}, aptObserved{Version: "1.0", Hold: true}),
 				want: []string{"apt-get update -q", "apt-mark unhold " + q("hello"), install + q("hello") + "=2.0", "apt-mark hold " + q("hello")}},
+			// A version that cannot be installed leaves the hold.
+			step{files: map[string]string{"dpkg-query.out": line("hello", "hi ", "1.0"), "fail": ""},
+				f:    update(&AptPackageSpec{Name: "hello", Version: "9.9", Hold: true}, aptObserved{Version: "1.0", Hold: true}),
+				want: []string{"apt-get update -q", "apt-mark unhold " + q("hello"), install + q("hello") + "=9.9", "apt-mark hold " + q("hello")}, err: "E: failed"},
 		)
 	})
 

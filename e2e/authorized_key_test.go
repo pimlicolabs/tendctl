@@ -907,6 +907,23 @@ authorized_key "k" {
 		if h.exists("/home/tend-ak/.ssh") {
 			t.Fatal("first user's ~/.ssh left")
 		}
+		// The user's home moves: the key is not in the new one, and is added
+		// there. Its removal deletes what tend made there.
+		const moved = "/home/tend-ak-moved"
+		h.fixture("install -d -m 0700 -o tend-ak-2 -g tend-ak-2 "+moved+" && usermod -d "+moved+" tend-ak-2",
+			"usermod -d /home/tend-ak-2 tend-ak-2; rm -rf "+moved)
+		p := h.plan(cfg("tend-ak-2", akECDSA))
+		if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "authorized_key.k:create" {
+			t.Fatalf("home moved: drift %+v, changes %s", p.Drift, summary(p))
+		}
+		h.apply(cfg("tend-ak-2", akECDSA))
+		if got := h.sh("cat " + moved + "/.ssh/authorized_keys"); got != akECDSA+" deploy\n" {
+			t.Fatalf("home moved: authorized_keys %q", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists(moved + "/.ssh") {
+			t.Fatal("the new home's ~/.ssh left")
+		}
 	})
 }
 

@@ -476,6 +476,34 @@ file "stamp" {
 			t.Fatalf("owner, and the checkout's changes: %q", got)
 		}
 
+		// The directory goes on to 2.0.1. Without a version that is no
+		// change; the version it holds is installed, and with one it does
+		// not hold, or no directory, the build there stays.
+		h.sh("sed -i 's/^version = \"2.0.0\"/version = \"2.0.1\"/' " + cargoRepoDir + "/Cargo.toml " + cargoRepoDir + "/Cargo.lock")
+		if p := h.plan(h.graph(crate)); !p.Empty() || p.HasDrift() {
+			t.Fatalf("a newer directory: %s %+v", summary(p), p.Drift)
+		}
+		pinned := func(path, version string) *graph.Graph {
+			return h.graph(`
+cargo_package "t" {
+  name    = "tend-cargo-test"
+  user    = "tester"
+  path    = "` + path + `"
+  version = "` + version + `"
+}`)
+		}
+		if got := summary(h.apply(pinned(cargoRepoDir, "2.0.1"))); got != "cargo_package.t:update" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "2.0.1 base none")
+		for _, g := range []*graph.Graph{pinned(cargoRepoDir, "2.0.2"), pinned(cargoRepoDir+"-missing", "2.0.1")} {
+			if err := cargoApplyErr(h, g); err == nil {
+				t.Fatal("a version the directory lacks, or no directory: no error")
+			}
+			cargoSays(h, bin, "2.0.1 base none")
+		}
+		h.sh("git -C " + cargoRepoDir + " checkout -q .")
+
 		// A source changed under the same version is rebuilt when what
 		// changes it does.
 		if got := summary(h.apply(h.graph(stamp("one")))); got != "file.stamp:create(adopt) cargo_package.t:trigger" {
@@ -554,6 +582,11 @@ cargo_package "itoa" {
 		if got := cargoInstalled(h, "/usr/local", "itoa"); got != "" {
 			t.Fatalf("itoa recorded: %s", got)
 		}
+		fails(h.graph(`
+cargo_package "nodir" {
+  name = "tend-cargo-test"
+  path = "/var/tmp/tend-cargo-nosuch"
+}`), "/var/tmp/tend-cargo-nosuch")
 
 		// An executable another file holds: cargo refuses, and the file
 		// stays.
