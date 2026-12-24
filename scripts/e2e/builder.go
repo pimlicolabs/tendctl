@@ -456,6 +456,8 @@ func (l login) retire(d droplet, idle time.Duration) (bool, error) {
 		}
 		unused = time.Duration(n) * time.Second
 	default:
+		input.Close()
+		cmd.Wait() // only then has it said why
 		return false, fmt.Errorf("builder %s: %w: %s", d.Name, errSilent, strings.TrimSpace(problems.String()))
 	}
 	if unused < idle {

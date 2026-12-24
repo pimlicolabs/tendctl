@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -39,7 +40,7 @@ type fakeHost struct {
 	ran     []string
 	busy    int
 	most    int
-	dead    bool
+	dead    atomic.Bool
 	deleted bool
 }
 
@@ -102,7 +103,7 @@ func (h *fakeHost) test(ctx context.Context, j *job, log string) verdict {
 	return v
 }
 
-func (h *fakeHost) answers(context.Context) bool { return !h.dead }
+func (h *fakeHost) answers(context.Context) bool { return !h.dead.Load() }
 
 func (h *fakeHost) destroy() {
 	h.farm.mu.Lock()
@@ -280,9 +281,9 @@ func TestRunMovesTheTestsOfALostDroplet(t *testing.T) {
 		f := &farm{run: func(_ context.Context, h *fakeHost, name string) outcome {
 			time.Sleep(20 * time.Second)
 			if name == "Test7" {
-				once.Do(func() { h.dead = true })
+				once.Do(func() { h.dead.Store(true) })
 			}
-			if h.dead {
+			if h.dead.Load() {
 				return failed
 			}
 			return passed
@@ -301,7 +302,7 @@ func TestRunMovesTheTestsOfALostDroplet(t *testing.T) {
 			t.Fatalf("Test7 ran on %d droplets", len(hosts))
 		}
 		for _, h := range hosts {
-			if last := h.ran[len(h.ran)-1]; h.dead && last != "Test7" {
+			if last := h.ran[len(h.ran)-1]; h.dead.Load() && last != "Test7" {
 				t.Errorf("the lost droplet was given %s", last)
 			}
 		}
@@ -313,7 +314,7 @@ func TestRunFailsATestThatLosesItsDroplets(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := &farm{run: func(_ context.Context, h *fakeHost, name string) outcome {
 			if name == "Test1" {
-				h.dead = true
+				h.dead.Store(true)
 				return failed
 			}
 			return passed
@@ -464,9 +465,9 @@ func TestRunMovesTheTestsOfALostBuilder(t *testing.T) {
 		f := &farm{run: func(_ context.Context, h *fakeHost, name string) outcome {
 			time.Sleep(20 * time.Second)
 			if name == "Test30" && h.id == "containers-1" {
-				h.dead = true
+				h.dead.Store(true)
 			}
-			if h.dead {
+			if h.dead.Load() {
 				return failed
 			}
 			return passed
@@ -488,7 +489,10 @@ func TestRunGivesUpABuilderThatLosesTests(t *testing.T) {
 		start := time.Now()
 		f := &farm{run: func(_ context.Context, h *fakeHost, name string) outcome {
 			// The slots do not all find out at once.
-			time.Sleep(time.Duration(20+len(h.ran)) * time.Second)
+			h.farm.mu.Lock()
+			ran := len(h.ran)
+			h.farm.mu.Unlock()
+			time.Sleep(time.Duration(20+ran) * time.Second)
 			if h.id == "containers-1" && time.Since(start) > 3*time.Minute {
 				return lost
 			}
