@@ -554,6 +554,34 @@ pipx_package "t" {
 			t.Fatal("tend-pipx-test is left")
 		}
 
+		// A project directory, whose path has a space and whose package a
+		// name pipx writes otherwise; then a newer version in it.
+		const project = pipxWheelDir + "/a project"
+		for _, v := range []struct{ version, action string }{{"1.0", "create"}, {"2.0", "update"}} {
+			h.sh("rm -rf " + quote(project) + " && mkdir " + quote(project) + " && cd " + quote(project) +
+				" && printf '%s' " + quote(`[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "Tend_Pipx.Proj"
+version = "`+v.version+`"
+
+[project.scripts]
+tend-pipx-proj = "tend_pipx_proj:main"
+`) + " > pyproject.toml && printf '%s' " + quote("def main():\n    print(\"tend-pipx-proj "+v.version+"\")\n") + " > tend_pipx_proj.py")
+			if got := summary(h.apply(test("Tend_Pipx.Proj", project, v.version))); got != "pipx_package.t:"+v.action {
+				t.Fatalf("got %s", got)
+			}
+			if got := h.sh("/usr/local/bin/tend-pipx-proj"); got != "tend-pipx-proj "+v.version+"\n" {
+				t.Fatalf("%s: %q", v.version, got)
+			}
+		}
+		h.apply(h.graph(""))
+		if pipxPresent(h, venvs+"tend-pipx-proj") || pipxPresent(h, "/usr/local/bin/tend-pipx-proj") {
+			t.Fatal("tend-pipx-proj is left")
+		}
+
 		// The commands of its dependencies, with include_deps; without, it
 		// has none, and pipx refuses it: what was there stays.
 		meta := func(deps bool) *graph.Graph {
@@ -620,6 +648,16 @@ func TestPipxPackageRepairs(t *testing.T) {
 		h.apply(cfg("0.0.0.2"))
 		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
 		built := pipxBuilt(h, venv)
+		// Under SELinux, a rebuild and what a failed one puts back have the
+		// labels of the first install.
+		labels := func() string {
+			t.Helper()
+			if !h.selinux() {
+				return ""
+			}
+			return h.sh("stat -c '%n %C' /home/tester/.local/bin /home/tester/.local/bin/pycowsay " + venv + " " + venv + "/bin/pycowsay")
+		}
+		installed := labels()
 		works := func() {
 			t.Helper()
 			if got := pipxRecorded(h, venv); got != "pycowsay==0.0.0.2 0.0.0.2 six" {
@@ -630,6 +668,9 @@ func TestPipxPackageRepairs(t *testing.T) {
 			}
 			if pipxBuilt(h, venv) != built {
 				t.Fatalf("built for %s", pipxBuilt(h, venv))
+			}
+			if got := labels(); got != installed {
+				t.Fatalf("labels:\n%s\nwere:\n%s", got, installed)
 			}
 		}
 

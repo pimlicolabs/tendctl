@@ -509,6 +509,13 @@ func TestUvToolOnAFakeUv(t *testing.T) {
 	if got := ran(); !slices.Equal(got, want) {
 		t.Errorf("update ran %q, want %q", got, want)
 	}
+	// So does a trigger.
+	if err := (uvToolImpl{}).Trigger(c, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := ran(); !slices.Equal(got, want) {
+		t.Errorf("trigger ran %q, want %q", got, want)
+	}
 
 	// The version it keeps can no longer be installed: the error says how
 	// to install another.

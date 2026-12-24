@@ -295,6 +295,11 @@ uv_tool "cowsay" {
 			if got := h.sh("find /opt/uv -printf '%Z\\n' | cut -d: -f3 | sort -u | grep -e home -e tmp; stat -c %C /usr/local/bin/pycowsay | cut -d: -f3"); got != "bin_t\n" {
 				t.Fatalf("labels: %q", got)
 			}
+			// With them a service runs it too, in systemd's domain, not a
+			// login's.
+			if got := h.sh("systemd-run --wait --pipe --quiet -p User=tester /usr/local/bin/pycowsay hi"); !strings.Contains(got, "< hi >") {
+				t.Fatalf("a service runs pycowsay: %q", got)
+			}
 		}
 
 		// A command removed by hand is a problem; the apply links it again.
@@ -733,6 +738,21 @@ uv_tool "t" {
   depends_on = [symlink.uv]
 }`)
 		}
+		// A plan makes nothing: no tools directory, no cache.
+		made := func() string {
+			t.Helper()
+			return h.sh("for p in /home/tester/.local /home/tester/.cache /opt/uv /root/.cache/uv /root/.local/share/uv; do if [ -e $p ]; then echo $p; fi; done")
+		}
+		before := made()
+		for _, g := range []*graph.Graph{tool("tester", "pycowsay"), h.graph(uvToolUv + cowsay)} {
+			if got := summary(h.plan(g)); !strings.HasPrefix(got, "uv_tool.") || !strings.HasSuffix(got, ":create") {
+				t.Fatalf("got %s", got)
+			}
+		}
+		if after := made(); after != before {
+			t.Fatalf("the plan made some of\n%s, before it there was %q", after, before)
+		}
+
 		// A package without executables: uv's error, and no environment.
 		if err := uvToolApplyErr(h, tool("tester", "six")); err == nil || !strings.Contains(err.Error(), "No executables are provided by package `six`") {
 			t.Fatalf("err = %v", err)

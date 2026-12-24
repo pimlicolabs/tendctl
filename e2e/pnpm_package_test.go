@@ -185,6 +185,7 @@ func TestPnpmPackageLifecycle(t *testing.T) {
 		if got := h.as("tester", bin+"/semver 1.2.3"); got != "1.2.3\n" {
 			t.Fatalf("semver 1.2.3: %q", got)
 		}
+		npmLabels(h, "/home/tester")
 
 		// Another version is an update.
 		p = h.apply(pnpmSemver(h, "tester", "7.6.2"))
@@ -635,6 +636,7 @@ func TestPnpmPackageRoot(t *testing.T) {
 		if got := h.as("root", bin+"/semver 1.2.3"); got != "1.2.3\n" {
 			t.Fatalf("semver 1.2.3: %q", got)
 		}
+		npmLabels(h, "/root/.local/share/pnpm")
 		h.apply(h.graph(""))
 		if v := pnpmVersion(h, "root", "semver"); v != "" {
 			t.Fatalf("semver %q still installed", v)
@@ -1014,7 +1016,8 @@ func TestPnpmPackageOwnPrograms(t *testing.T) {
 }
 
 // TestPnpmPackageIgnoreChanges: a command deleted by hand, which the
-// lifecycle ignores, stays away when the version changes.
+// lifecycle ignores, stays away when the version changes; a version set by
+// hand, which it ignores, stays when a command is linked again.
 func TestPnpmPackageIgnoreChanges(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		pnpmSetup(h)
@@ -1023,6 +1026,7 @@ func TestPnpmPackageIgnoreChanges(t *testing.T) {
 		cfg := func(version string) *graph.Graph {
 			return pnpmDir(h, version, "lifecycle {\n    ignore_changes = [\"problems\"]\n  }")
 		}
+		version := pnpmDir(h, "1.0.0", "lifecycle {\n    ignore_changes = [\"version\"]\n  }")
 		h.apply(cfg("1.0.0"))
 		bin := pnpmBinDir(h, "tester")
 		a, b := bin+"/tend-pnpm-dir-a", bin+"/tend-pnpm-dir-b"
@@ -1034,6 +1038,16 @@ func TestPnpmPackageIgnoreChanges(t *testing.T) {
 			t.Fatalf("got %s", got)
 		}
 		if got := h.as("tester", a); got != "2.0.0\n" || h.exists(b) {
+			t.Fatalf("%q, %s", got, h.sh("ls -lA "+bin))
+		}
+
+		h.apply(version)
+		pnpmAs(h, "tester", "add --global tend-pnpm-dir@2.0.0")
+		h.sh("rm " + b)
+		if got := summary(h.apply(version)); got != "pnpm_package.dir:update" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.as("tester", a+"; "+b); got != "2.0.0\n2.0.0\n" {
 			t.Fatalf("%q, %s", got, h.sh("ls -lA "+bin))
 		}
 		h.apply(h.graph(""))

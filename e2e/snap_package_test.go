@@ -253,8 +253,9 @@ snap_package "certbot" {
 			t.Fatalf("got %s", got)
 		}
 
-		// snapd drops the null members of an object value: the plan after the
-		// apply is empty all the same.
+		// Values in every form snap set reads, which snapd keeps otherwise
+		// than written, and an object value, whose null members it drops: the
+		// plan after the apply is empty all the same.
 		g = h.graph(`
 snap_package "certbot" {
   name    = "certbot"
@@ -262,6 +263,18 @@ snap_package "certbot" {
   options = {
     "trust-plugin-with-root" = "ok"
     "tend-obj"               = "{\"a\": null, \"b\": 1}"
+    "tend-arr"               = "[1, \"x\", null]"
+    "tend-rate"              = "1.50"
+    "tend-exp"               = "1e2"
+    "tend-zero"              = "007"
+    "tend-str"               = "\"8080\""
+    "tend-lead"              = " 8080"
+    "tend-space"             = " spaced value "
+    "tend-empty"             = ""
+    "tend-eq"                = "a=b"
+    "tend-html"              = "<a&b>"
+    "tend-uni"               = "héllo"
+    "tend-nested.deep.key"   = "v"
   }
 }`)
 		if got := summary(h.apply(g)); got != "snap_package.certbot:create" {
@@ -282,6 +295,20 @@ snap_package "certbot" {
 		h.sh(snapRetry("snap unset certbot trust-plugin-with-root"))
 		snapDrift(t, h, g, "options")
 		h.apply(g)
+		if v, _ := snapGet(h, "certbot", "trust-plugin-with-root"); v != "ok" {
+			t.Fatalf("trust-plugin-with-root: %q", v)
+		}
+
+		// An option inside one that holds a text: snapd's error, and the text
+		// stays.
+		if err := snapApplyErr(h, h.graph(`
+snap_package "certbot" {
+  name    = "certbot"
+  classic = true
+  options = { "trust-plugin-with-root.x" = "1" }
+}`)); err == nil || !strings.Contains(err.Error(), "is not a map") {
+			t.Fatalf("err = %v", err)
+		}
 		if v, _ := snapGet(h, "certbot", "trust-plugin-with-root"); v != "ok" {
 			t.Fatalf("trust-plugin-with-root: %q", v)
 		}
