@@ -498,6 +498,9 @@ group "all" {
 		if got := inherited(f.Hosts[i]); got != want {
 			t.Errorf("%s gets\n%s\nwant\n%s", f.Hosts[i].Name, got, want)
 		}
+		if c := f.Hosts[i].conflicts; len(c) > 0 { // its own value settles them
+			t.Errorf("%s: %q", f.Hosts[i].Name, c)
+		}
 	}
 }
 
@@ -556,6 +559,14 @@ host "web-1" { groups = ["second"] }
 	_, diags := f.Hosts[1].Config(nil, nil)
 	if got, want := printed(t, nil, diags), "Error: stage-2 gets x from 3 groups:\n  \"c\"  third   fleet.hcl:7\n  \"b\"  second  fleet.hcl:6\n  \"a\"  one     fleet.hcl:5\n"+end; got != want {
 		t.Errorf("%s\nwant\n%s", got, want)
+	}
+	// What is known around an unset one must still agree.
+	f = loaded(t, fmt.Sprintf(src, `"a"`, `env("UNSET")`))
+	for _, fs := range []*facts.Facts{nil, testFacts} {
+		_, diags := f.Hosts[1].Config(fs, nil)
+		if got, want := printed(t, nil, diags), "Error: stage-2 gets x from 3 groups:\n  \"c\"                     third   fleet.hcl:7\n  (from the environment)  second  fleet.hcl:6\n  \"a\"                     one     fleet.hcl:5\n"+end; got != want {
+			t.Errorf("%s\nwant\n%s", got, want)
+		}
 	}
 	// All variables that they disagree on are reported at once, with what else
 	// is wrong.

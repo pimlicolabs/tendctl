@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -291,33 +292,46 @@ func TestFleetCancel(t *testing.T) {
 			t.Fatal("c was started")
 		}
 
-		// While it plans.
+		// While it plans, and nothing of what it had by then is printed.
 		fleet = filepath.Join(writeTree(t, map[string]string{"base/main.hcl": `
 exec "guard" {
   command      = "true"
   unless       = "sleep 47"
   irreversible = true
 }`, "fleet.hcl": hosts}), "fleet.hcl")
-		cmd, out = start(t, nil, "apply", "-f", fleet, "-y")
-		for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
-			if strings.Contains(h[0].agents(), "sleep 47") && strings.Contains(h[1].agents(), "sleep 47") && strings.Contains(h[2].agents(), "sleep 47") {
-				break
+		const stopping = "\nStopping. Press Ctrl-C again to quit without waiting for that.\n"
+		interrupt := func(busy func() bool, args ...string) {
+			t.Helper()
+			cmd, out := start(t, nil, args...)
+			for deadline := time.Now().Add(time.Minute); !busy(); time.Sleep(100 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("%q does not come to the hosts: %s", args, out)
+				}
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("the hosts do not plan: %s", out)
+			told := time.Now()
+			ctrlC(t, cmd)
+			cmd.Wait()
+			stopsSoon(t, told)
+			if code := cmd.ProcessState.ExitCode(); code != 130 || strings.TrimPrefix(out.String(), stopping) != "Error: cancelled: nothing was changed\n" {
+				t.Fatalf("%q: exit %d: %s", args, code, out)
+			}
+			for _, h := range h {
+				h.idle(2 * time.Second)
 			}
 		}
-		told = time.Now()
-		ctrlC(t, cmd)
-		cmd.Wait()
-		stopsSoon(t, told)
-		has(t, out.String(), "Error: cancelled: nothing was changed\n")
-		if code := cmd.ProcessState.ExitCode(); code != 130 || strings.Contains(out.String(), "Fleet:") || strings.Contains(out.String(), "Changes:") {
-			t.Fatalf("exit %d: %s", code, out)
+		planning := func() bool {
+			return !slices.ContainsFunc(h, func(h *host) bool { return !strings.Contains(h.agents(), "sleep 47") })
 		}
-		for _, h := range h {
-			h.idle(2 * time.Second)
+		interrupt(planning, "apply", "-f", fleet, "-y")
+		interrupt(planning, "plan", "-f", fleet)
+
+		// While one host answers and another does not.
+		connecting := filepath.Join(filepath.Dir(fleet), "connecting")
+		slow := fmt.Sprintf("host \"slow\" {\n  config = [\"./base\"]\n  ssh_options = [\"-o\", %q]\n}\n", "ProxyCommand=sh -c 'touch "+connecting+"; exec sleep 47'")
+		if err := os.WriteFile(fleet, []byte(hosts+slow), 0o644); err != nil {
+			t.Fatal(err)
 		}
+		interrupt(func() bool { _, err := os.Stat(connecting); return err == nil }, "facts", "-f", fleet)
 	})
 }
 
@@ -399,6 +413,12 @@ group "db" { config = ["./db"] }
 			t.Fatalf("exit %d: %s%s", code, out, stderr)
 		}
 
+		out, stderr, code = tend(t, nil, "hosts", "-f", fleet, "--on", "web-2")
+		has(t, out, "\n  groups  all, web, db\n", "/web/    web\n", "\n  vars    text = \"own\"\n            web-2, "+fleet+":")
+		if code != 0 || stderr != "" || strings.Contains(out, "web-1") {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
 		// A union, in the order of the file.
 		out, stderr, code = tend(t, nil, "plan", "-f", fleet, "--on", "db-1,web")
 		has(t, out, "\nFleet: 3 hosts to change.\n")
@@ -463,7 +483,12 @@ group "web" { vars = { text = "example.com" } }
 group "staging" { vars = { text = "staging.example.com" } }
 ` + inContainer("web-1", h[0], `groups = ["web"]`) + inContainer("stage-1", h[1], `groups = ["web", "staging"]`) + inContainer("stage-2", h[2], `groups = ["staging"]`),
 		}), "fleet.hcl")
-		out, stderr, code := tend(t, nil, "apply", "-f", fleet, "-y")
+		out, stderr, code := tend(t, nil, "hosts", "-f", fleet, "--on", "web")
+		has(t, out, "web-1  container ", "  Error: stage-1 gets text from two groups:\n")
+		if code != 1 || stderr != "Error: 1 of 2 hosts failed: stage-1\n" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		out, stderr, code = tend(t, nil, "apply", "-f", fleet, "-y")
 		has(t, out, "\nstage-1:\n  Error: stage-1 gets text from two groups:\n"+
 			"    \"example.com\"          web      "+fleet+":2\n"+
 			"    \"staging.example.com\"  staging  "+fleet+":3\n"+
@@ -486,7 +511,11 @@ func TestFleetProvider(t *testing.T) {
 			"base/main.hcl": "provider \"postgres\" {}\npostgres_role \"app\" { name = \"app\" }\n",
 			"fleet.hcl":     inContainer("a", h[0], `config = ["./base"]`),
 		}), "fleet.hcl")
-		out, stderr, code := tend(t, nil, "apply", "-f", fleet, "-y", "--provider", "postgres="+providers["postgres"].Dir)
+		provider := "postgres=" + providers["postgres"].Dir
+		if out, stderr, code := tend(t, nil, "hosts", "-f", fleet, "--on", "a", "--provider", provider); code != 0 {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		out, stderr, code := tend(t, nil, "apply", "-f", fleet, "-y", "--provider", provider)
 		has(t, out, "no PostgreSQL server answers")
 		if code != 1 {
 			t.Fatalf("exit %d: %s%s", code, out, stderr)

@@ -223,6 +223,40 @@ func TestExitCode(t *testing.T) {
 	}
 }
 
+// A run that was cut short before it changed anything says only that.
+func TestCutShort(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cancelled{syscall.SIGINT})
+	done, bad := result("a", plan("/x"), nil), result("b", nil, errUnreachable)
+	for _, c := range []struct {
+		results []*fleet.Result
+		want    string
+	}{
+		{[]*fleet.Result{done, bad, result("c", nil, fleet.ErrNotStarted)}, "<nil>"}, // it was through when the signal came
+		{[]*fleet.Result{done, result("c", nil, errCancelled)}, "cancelled: nothing was changed"},
+		{[]*fleet.Result{done, bad, result("c", nil, errWaiting)}, "cancelled: nothing was changed"},
+	} {
+		if err := cutShort(ctx, c.results); fmt.Sprint(err) != c.want {
+			t.Errorf("%s: %v, want %s", names(c.results), err, c.want)
+		}
+	}
+}
+
+func TestAgentBinary(t *testing.T) {
+	binary, err := (&flags{agentBins: []string{"linux/arm64=./tend-arm64", "linux/riscv64=/x=y"}}).agentBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for arch, want := range map[string]string{"arm64": "./tend-arm64", "riscv64": "/x=y"} {
+		if got, err := binary("linux", arch); err != nil || got != want {
+			t.Errorf("%s: %q, %v", arch, got, err)
+		}
+	}
+	if _, err := (&flags{agentBins: []string{"./tend-arm64"}}).agentBinary(); err == nil || err.Error() != `--agent-binary "./tend-arm64": expected os/arch=path` {
+		t.Errorf("without a platform: %v", err)
+	}
+}
+
 func TestApprove(t *testing.T) {
 	never, _ := io.Pipe()
 	defer never.Close()

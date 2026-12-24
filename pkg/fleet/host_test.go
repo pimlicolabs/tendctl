@@ -40,7 +40,8 @@ func TestTarget(t *testing.T) {
 		"ssh = env(\"UNSET\")\n sudo_password = env(\"UNSET\")": {"(from the environment)", "fleet.hcl:3: ssh needs the environment variable UNSET, which is not set; fleet.hcl:4: sudo_password needs the environment variable UNSET, which is not set"},
 	} {
 		f := loaded(t, "host \"web-1\" {\n config = [\"./base\"]\n "+attrs+"\n}\nhost \"web-2\" {\n config = [\"./base\"]\n}")
-		o := Options{Providers: target.Providers{"acme": nil}, SSHOptions: []string{"-v"}, SudoPassword: "fallback"}
+		binary := func(goos, goarch string) (string, error) { return goos + "-" + goarch, nil }
+		o := Options{Binary: binary, Providers: target.Providers{"acme": nil}, SSHOptions: []string{"-v"}, SudoPassword: "fallback"}
 		got := ""
 		if at, err := f.Hosts[0].Target(o); err != nil {
 			got = err.Error()
@@ -48,6 +49,11 @@ func TestTarget(t *testing.T) {
 			r := at.(*target.Remote)
 			if !maps.Equal(r.Providers, o.Providers) {
 				t.Errorf("%s: providers %v", attrs, r.Providers)
+			}
+			if r.Binary == nil {
+				t.Errorf("%s: no binary", attrs)
+			} else if path, _ := r.Binary("linux", "arm64"); path != "linux-arm64" {
+				t.Errorf("%s: binary %s", attrs, path)
 			}
 			switch tr := r.Transport.(type) {
 			case *target.SSH:
