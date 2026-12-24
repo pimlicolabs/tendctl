@@ -380,6 +380,14 @@ func TestEditFile(t *testing.T) {
 		}
 	})
 
+	t.Run("validate gets the path as one word", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), `it's "a"; $(false) conf`)
+		write(t, path, "a\n", 0o644)
+		if _, err := editFile(path, nil, "test -f %s && grep -q x %s", appendX); err != nil || read(t, path) != "a\nx" {
+			t.Fatalf("err %v, content %q", err, read(t, path))
+		}
+	})
+
 	t.Run("edit's error writes nothing", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "f")
