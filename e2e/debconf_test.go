@@ -127,11 +127,11 @@ debconf "multi" {
   value    = "b, a"
 }`
 		}
-		p := h.apply(h.graph(cfg("  two  spaces")))
+		p := h.apply(h.graph(cfg("  two  spaces  ")))
 		if got := summary(p); got != "debconf.string:create debconf.odd:create debconf.boolean:create debconf.multi:create" {
 			t.Fatalf("got %s", got)
 		}
-		want := "* tend-e2e-debconf/boolean: true\n* tend-e2e-debconf/multi: b, a\n* tend-e2e-debconf/odd: tab\there, ünïcode \\\n* tend-e2e-debconf/string:   two  spaces\n"
+		want := "* tend-e2e-debconf/boolean: true\n* tend-e2e-debconf/multi: b, a\n* tend-e2e-debconf/odd: tab\there, ünïcode \\\n* tend-e2e-debconf/string:   two  spaces  \n"
 		if got := dcShow(h, "tend-e2e-debconf"); got != want {
 			t.Fatalf("debconf-show:\n%q\nwant\n%q", got, want)
 		}
@@ -147,7 +147,7 @@ debconf "multi" {
 tend-e2e-debconf tend-e2e-debconf/boolean boolean false
 tend-e2e-debconf tend-e2e-debconf/multi multiselect a, b
 ' | debconf-set-selections`)
-		g := h.graph(cfg("  two  spaces"))
+		g := h.graph(cfg("  two  spaces  "))
 		p = h.plan(g)
 		if got := summary(p); got != "debconf.string:update debconf.boolean:update" {
 			t.Fatalf("got %s", got)
@@ -156,7 +156,7 @@ tend-e2e-debconf tend-e2e-debconf/multi multiselect a, b
 			t.Fatalf("drift: %+v", p.Drift)
 		}
 		h.apply(g)
-		want = "* tend-e2e-debconf/boolean: true\n* tend-e2e-debconf/multi: a, b\n* tend-e2e-debconf/odd: tab\there, ünïcode \\\n* tend-e2e-debconf/string:   two  spaces\n"
+		want = "* tend-e2e-debconf/boolean: true\n* tend-e2e-debconf/multi: a, b\n* tend-e2e-debconf/odd: tab\there, ünïcode \\\n* tend-e2e-debconf/string:   two  spaces  \n"
 		if got := dcShow(h, "tend-e2e-debconf"); got != want {
 			t.Fatalf("debconf-show after the fix:\n%q\nwant\n%q", got, want)
 		}
@@ -827,6 +827,34 @@ debconf "locked" {
 		}
 		if got := dcLine(h, "tend-e2e-debconf", "tend-e2e-debconf/locked"); got != "* tend-e2e-debconf/locked: waited" {
 			t.Fatalf("debconf-show: %q", got)
+		}
+	})
+}
+
+// TestDebconfTypeOfAPackageInTheSameApply: an answer that comes after the
+// package that asks for it, in the apply that installs it, is not written
+// when its type is not the template's, which it would change.
+func TestDebconfTypeOfAPackageInTheSameApply(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.fixture(dcDeb, "DEBIAN_FRONTEND=noninteractive dpkg --purge tend-e2e-debconf-pkg >/dev/null 2>&1; rm -f /tmp/tend-e2e-debconf.deb; "+dcForget("tend-e2e-debconf-pkg/answer", "tend-e2e-debconf-pkg/secret"))
+		g := h.graph(`
+apt_package "pkg" {
+  name = "tend-e2e-debconf-pkg"
+  deb  = "/tmp/tend-e2e-debconf.deb"
+}
+debconf "answer" {
+  package    = "tend-e2e-debconf-pkg"
+  question   = "tend-e2e-debconf-pkg/answer"
+  type       = "boolean"
+  value      = true
+  depends_on = [apt_package.pkg]
+}`)
+		_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
+		if err == nil || !strings.Contains(err.Error(), "question tend-e2e-debconf-pkg/answer is a string in its package's template, not a boolean") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := dcTemplateType(h, "tend-e2e-debconf-pkg/answer"); got != "string" {
+			t.Fatalf("template type %q", got)
 		}
 	})
 }
