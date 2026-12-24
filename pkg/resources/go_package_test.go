@@ -648,6 +648,31 @@ func TestGoPackageInstallAndRemove(t *testing.T) {
 		t.Error("the program was replaced")
 	}
 
+	// ~/.local/bin a link to another directory of the home: followed.
+	os.Remove(prog)
+	bin, linked := filepath.Dir(prog), filepath.Join(home, "bin", goExe(pkg))
+	if err := os.Rename(bin, filepath.Join(home, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../bin", bin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Create(c, s, nil); err != nil || !isProgram() {
+		t.Fatalf("create through a link: %v", err)
+	}
+	if fi, err := os.Lstat(linked); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("%s: %v", linked, err)
+	}
+	if err := g.Delete(c, s, d); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(linked); !os.IsNotExist(err) {
+		t.Errorf("left through a link: %v", err)
+	}
+	if fi, err := os.Lstat(bin); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the link: %v", err)
+	}
+
 	// A failed build leaves what was there: the script, or nothing.
 	mustWrite(t, filepath.Join(dir, "fail"), "", 0o644)
 	mustWrite(t, prog, "#!/bin/sh\necho mine\n", 0o700)
@@ -680,6 +705,30 @@ func TestGoPackageInstallAndRemove(t *testing.T) {
 	}
 	if _, err := os.Lstat(prog); !os.IsNotExist(err) {
 		t.Errorf("failed label left %v", err)
+	}
+
+	// go is gone: the program is read as before, an update fails and leaves
+	// it, and removal deletes it.
+	goCopyFile(t, exe, prog)
+	before, _ = os.Stat(prog)
+	offPath(t, "go")
+	current, ok, err := g.Read(c, s)
+	if err != nil || !ok || current.Package != pkg {
+		t.Errorf("read without go: %+v, %v, %v", current, ok, err)
+	}
+	s.Version = "v1.0.0"
+	if err := g.Update(c, s, current, d); err == nil || !strings.HasPrefix(err.Error(), "go is not installed: install it first") {
+		t.Errorf("update without go: %v", err)
+	}
+	s.Version = ""
+	if after, _ := os.Stat(prog); !os.SameFile(before, after) {
+		t.Error("the update without go replaced the program")
+	}
+	if err := g.Delete(c, s, d); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(prog); !os.IsNotExist(err) {
+		t.Errorf("left without go: %v", err)
 	}
 
 	// The home is gone, and the program with it.

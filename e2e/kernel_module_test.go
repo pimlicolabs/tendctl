@@ -37,6 +37,21 @@ func kmSkipLoaded(t *testing.T, h *host, mods ...string) {
 	kmUnloadAfter(h, all)
 }
 
+// kmModulesExtra installs the running kernel's kernel-modules-extra on a
+// droplet of EL10, which it knows by br_netfilter: EL10 has it there, Fedora 45
+// and EL9 in kernel-modules-core, EL8 in kernel-core. It stays installed.
+//
+// Call it before anything that installs EL10's ipset or iptables-nft, as
+// firewalld does: they recommend kernel-modules-extra where a kernel is
+// installed, and dnf takes the newest, with the kernel it belongs to. That
+// kernel stays, and the next test that reboots comes up in it.
+func kmModulesExtra(h *host) {
+	h.t.Helper()
+	if h.shared && h.family == "rhel" && h.root("modprobe -n br_netfilter").Run() != nil {
+		h.install("kernel-modules-$(uname -r)", "kernel-modules-extra-$(uname -r)")
+	}
+}
+
 // kmModules is mods and the modules they need, recursively, each before the
 // modules it needs: the order rmmod unloads them in.
 func kmModules(h *host, mods ...string) []string {
@@ -304,7 +319,10 @@ func TestKernelModuleRefused(t *testing.T) {
 				[]string{"Module tend_e2e_missing not found", ": install its package (linux-modules-extra-", ", kernel-modules-extra, DKMS), or reboot into the kernel it was built for"}},
 			{"options dummy numdummies=4", "dummy", "params = { numdummies = 2 }", "dummy",
 				[]string{`parameter numdummies of dummy: a file sorting after tend-dummy.conf, or the kernel command line, sets it to "4" (modprobe --showconfig | grep "^options dummy ")`}},
+			{"", "dummy", `params = { numdummies = "abc" }`, "dummy",
+				[]string{"could not insert 'dummy': Invalid argument"}},
 		} {
+			t.Logf("%s {%s}, modprobe.d has %q", tc.name, tc.attrs, tc.fixture)
 			h.sh("printf '%s\\n' " + quote(tc.fixture) + " > " + conf)
 			err := kmApplyErr(h, h.graph(`
 kernel_module "m" {
@@ -312,17 +330,17 @@ kernel_module "m" {
   `+tc.attrs+`
 }`))
 			if err == nil {
-				t.Fatalf("%s: the apply succeeded", tc.fixture)
+				t.Fatal("the apply succeeded")
 			}
 			for _, w := range tc.want {
 				if !strings.Contains(err.Error(), w) {
-					t.Fatalf("%s: %v, want %q in it", tc.fixture, err, w)
+					t.Fatalf("%v, want %q in it", err, w)
 				}
 			}
 			kmIs(h, kmLoadPath(tc.name), "")
 			kmIs(h, kmProbePath(tc.name), "")
 			if kmLive(h, tc.module) {
-				t.Fatalf("%s: %s was loaded", tc.fixture, tc.module)
+				t.Fatalf("%s was loaded", tc.module)
 			}
 		}
 	})
@@ -347,7 +365,7 @@ kernel_module "dummy" {
 		}
 		kmIs(h, options, block)
 		kmIs(h, kmLoadPath("dummy"), "")
-		if out, err := h.root("modprobe dummy").CombinedOutput(); err == nil {
+		if out, err := h.try("modprobe dummy"); err == nil {
 			t.Fatalf("modprobe dummy succeeded: %s", out)
 		}
 		if h.exists("/sys/module/dummy") {
@@ -429,10 +447,7 @@ kernel_module "llc" {
 // its bridges: the kernel does not count interfaces as users.
 func TestKernelModuleAbsentKeepsBridges(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		// The AlmaLinux 10 droplet's kernel packages lack it.
-		if h.root("modinfo -n br_netfilter").Run() != nil {
-			t.Skip("br_netfilter is not installed here")
-		}
+		kmModulesExtra(h)
 		kmSkipLoaded(t, h, "br_netfilter")
 		h.sh("modprobe br_netfilter")
 		h.fixture("ip link add tendbr0 type bridge", "! ip link show tendbr0 >/dev/null 2>&1 || ip link del tendbr0")
@@ -766,10 +781,12 @@ fi`).Output()
 // TestKernelModuleInitramfs: a module the initramfs loads at boot, before
 // the root filesystem (raid0 on Ubuntu, from mdadm's hook), gets its
 // parameters, then its block, from the start of the boot: the image's
-// copy of /etc/modprobe.d is older than tend's file, and tend rebuilds it.
+// copy of /etc/modprobe.d is older than tend's file, and tend rebuilds it,
+// also when the parameters are dropped.
 func TestKernelModuleInitramfs(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		if h.root("command -v dracut").Run() == nil {
+		dracut := h.root("command -v dracut").Run() == nil
+		if dracut {
 			// The droplets' dracut builds generic images, which hold no
 			// copy of /etc/modprobe.d: build a hostonly one that loads
 			// raid0 early, as for a root on an md RAID 0, and boot it.
@@ -781,9 +798,12 @@ func TestKernelModuleInitramfs(t *testing.T) {
 		}
 		listing, ok := kmInitramfs(h)
 		if !ok || !kmLive(h, "raid0") || !strings.Contains(listing, "/raid0.ko") {
+			if dracut {
+				t.Fatalf("kernel %s did not load raid0 from the initramfs built for it", strings.TrimSpace(h.sh("uname -r")))
+			}
 			t.Skip("raid0 is not loaded from an initramfs that copies /etc/modprobe.d here")
 		}
-		if h.root("command -v dracut").Run() != nil {
+		if !dracut {
 			h.fixture("true", "modprobe raid0")
 		}
 		tendFile := "etc/modprobe.d/tend-raid0.conf"
@@ -809,6 +829,13 @@ kernel_module "raid0" {
 		}
 		if got := strings.TrimSpace(h.sh("cat " + layout)); got != "2" {
 			t.Errorf("raid0 booted with default_layout %s, want 2", got)
+		}
+
+		if got := summary(h.apply(cfg(""))); got != "kernel_module.raid0:update" {
+			t.Fatalf("without parameters: %s", got)
+		}
+		if l, ok := kmInitramfs(h); !ok || strings.Contains(l, tendFile) {
+			t.Fatalf("the initramfs still holds %s, or cannot be read", tendFile)
 		}
 
 		g = cfg(`absent = true`)

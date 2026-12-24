@@ -66,7 +66,7 @@ func uaGroups(h *host, name string) string {
 // uaGone fails the test unless the NSS database has no entry for key.
 func uaGone(h *host, db, key string) {
 	h.t.Helper()
-	if out, err := h.root("getent " + db + " " + key).CombinedOutput(); err == nil {
+	if out, err := h.try("getent " + db + " " + key); err == nil {
 		h.t.Fatalf("%s %s still exists: %s", db, key, out)
 	}
 }
@@ -118,7 +118,7 @@ func uaEL8(h *host) bool {
 	return h.family == "rhel" && h.os.ID != "fedora" && (h.os.VersionID == "8" || strings.HasPrefix(h.os.VersionID, "8."))
 }
 
-func TestUserAttributes(t *testing.T) {
+func TestUserLifecycle(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		cfg := func(attrs string) *graph.Graph {
 			return h.graph(`
@@ -211,6 +211,15 @@ user "app" {
 		h.apply(updated)
 		check()
 
+		// Deleted by hand: it is made again, with all of them.
+		h.sh("userdel tend-u-app")
+		p = h.plan(updated)
+		if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "user.app:create" {
+			t.Fatalf("deleted by hand: %+v", p)
+		}
+		h.apply(updated)
+		check()
+
 		// Dropping an attribute from the spec changes nothing and is no
 		// drift; it is then left alone.
 		noComment := cfg(`
@@ -242,6 +251,14 @@ user "app" {
   shell         = "/bin/false"`))
 		if summary(p) != "user.app:update" || uaDiff(p.Changes[0].Diff) != "comment Hand -> " || p.HasDrift() {
 			t.Fatalf("managing comment again: %+v", p)
+		}
+		// A comment that looks like an option, and one outside ASCII.
+		for _, comment := range []string{"--help", "Jöhn Dœ,Room 1"} {
+			h.apply(cfg(`
+  comment = "` + comment + `"`))
+			if got := uaPasswd(h, "tend-u-app", "5"); got != comment {
+				t.Fatalf("comment %q: %q", comment, got)
+			}
 		}
 
 		// [] leaves every group.
@@ -289,7 +306,7 @@ user "old" {
 		}
 		converged()
 		// The password it had is kept nowhere.
-		if out, err := h.root("grep -r tendsalt0 /var/lib/tend").CombinedOutput(); err == nil {
+		if out, err := h.try("grep -r tendsalt0 /var/lib/tend"); err == nil {
 			t.Fatalf("the old password hash is kept: %s", out)
 		}
 
@@ -382,6 +399,15 @@ user "same" {
 		h.apply(h.graph(""))
 		if got := entries(); got != "tend-u-same:x:4821:\ntend-u-same:"+uaH0+":root:" {
 			t.Fatalf("group: %q", got)
+		}
+
+		// userdel leaves a group that has other members: they stay in it.
+		h.apply(g)
+		h.fixture("useradd -M -G tend-u-same tend-u-mate", "userdel tend-u-mate")
+		h.apply(h.graph(""))
+		uaGone(h, "passwd", "tend-u-same")
+		if got := entries(); got != "tend-u-same:x:4821:tend-u-mate\ntend-u-same:"+uaH0+":root:tend-u-mate" {
+			t.Fatalf("group with a member: %q", got)
 		}
 	})
 }
@@ -654,11 +680,12 @@ user "login" {
   password_hash = "` + strings.ReplaceAll(hash, `"`, `\"`) + `"
 }`
 		}
-		// openssl passwd -6 or -5 -salt <salt> pw.
+		// openssl passwd -6 or -5 -salt <salt> pw, and a bcrypt hash of pw.
 		for _, hash := range []string{
 			"$6$\"#%&'()+,-./<=>?$r9PRRQvggMR0iT5lrLCnUacn54aM1QSJE./f3anNRdgew1gQypc/OFQs5L6oQSO/c5F7Nz.IxpOTlE7PZSOnp1",
 			"$6$@[]^_`{|}~AZaz09$C0IwCgOINHf7qe7zcTQH80p5Q1QvETVZ80FRCVUcxm/5wQz.n02ThxJrIIiVh3yxQ7DozeI71a/lwkzqvKuHN/",
 			"$5$\"#%&'()+,-./<=>?$H0UxROPO7dTz6BgZdSy16Yp4xZT9PTEIFkl9yAFQmoA",
+			"$2b$05$abcdefghijklmnopqrstuuHIrMEWpUCQe2YqFR3sXwQ75u4od..9q",
 		} {
 			h.apply(h.graph(src(hash)))
 			if got := uaShadow(h, "tend-u-login"); got != hash {

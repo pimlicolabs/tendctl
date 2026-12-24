@@ -476,6 +476,34 @@ file "stamp" {
 			t.Fatalf("owner, and the checkout's changes: %q", got)
 		}
 
+		// The directory goes on to 2.0.1. Without a version that is no
+		// change; the version it holds is installed, and with one it does
+		// not hold, or no directory, the build there stays.
+		h.sh("sed -i 's/^version = \"2.0.0\"/version = \"2.0.1\"/' " + cargoRepoDir + "/Cargo.toml " + cargoRepoDir + "/Cargo.lock")
+		if p := h.plan(h.graph(crate)); !p.Empty() || p.HasDrift() {
+			t.Fatalf("a newer directory: %s %+v", summary(p), p.Drift)
+		}
+		pinned := func(path, version string) *graph.Graph {
+			return h.graph(`
+cargo_package "t" {
+  name    = "tend-cargo-test"
+  user    = "tester"
+  path    = "` + path + `"
+  version = "` + version + `"
+}`)
+		}
+		if got := summary(h.apply(pinned(cargoRepoDir, "2.0.1"))); got != "cargo_package.t:update" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "2.0.1 base none")
+		for _, g := range []*graph.Graph{pinned(cargoRepoDir, "2.0.2"), pinned(cargoRepoDir+"-missing", "2.0.1")} {
+			if err := cargoApplyErr(h, g); err == nil {
+				t.Fatal("a version the directory lacks, or no directory: no error")
+			}
+			cargoSays(h, bin, "2.0.1 base none")
+		}
+		h.sh("git -C " + cargoRepoDir + " checkout -q .")
+
 		// A source changed under the same version is rebuilt when what
 		// changes it does.
 		if got := summary(h.apply(h.graph(stamp("one")))); got != "file.stamp:create(adopt) cargo_package.t:trigger" {
@@ -554,6 +582,11 @@ cargo_package "itoa" {
 		if got := cargoInstalled(h, "/usr/local", "itoa"); got != "" {
 			t.Fatalf("itoa recorded: %s", got)
 		}
+		fails(h.graph(`
+cargo_package "nodir" {
+  name = "tend-cargo-test"
+  path = "/var/tmp/tend-cargo-nosuch"
+}`), "/var/tmp/tend-cargo-nosuch")
 
 		// An executable another file holds: cargo refuses, and the file
 		// stays.
@@ -679,22 +712,17 @@ symlink "rustc" {
 
 func TestCargoPackageInOneApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.absent("cargo")
 		// The tool of each family in depends_on: the other family's adds
 		// nothing.
 		g := h.graph(`
 apt_package "cargo" {
   when = host.os.family == "debian"
   name = "cargo"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 dnf_package "cargo" {
   when = host.os.family == "rhel"
   name = "cargo"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 user "dev" {
   name = "tend-dev"
@@ -899,7 +927,7 @@ cargo_package "t" {
 
 // A crate a person installed from a URL with a token in it, as for a
 // private repository: cargo records the URL as given. tend's plans, state
-// and logs never show the token (conventions 3.8): it reads the source
+// and logs never show the token: it reads the source
 // without it and builds from there, with git's own credentials.
 func TestCargoPackageAdoptedCredentials(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
@@ -918,7 +946,7 @@ func TestCargoPackageAdoptedCredentials(t *testing.T) {
 			" && { (cd "+srv+" && exec python3 -m http.server 18999 --bind 127.0.0.1) </dev/null >/dev/null 2>&1 & }"+
 			" && for i in $(seq 20); do git ls-remote -q http://"+remote+" >/dev/null 2>&1 && break; sleep 0.5; done && git ls-remote -q http://"+remote+" >/dev/null",
 			"pkill -f 'http[.]server 18999'; rm -rf "+srv)
-		// git's own fetch, as the card says for private repositories (and
+		// git's own fetch, as a private repository needs (and
 		// cargo's own does not speak dumb HTTP).
 		h.fixture("test ! -e /root/.cargo/config.toml && mkdir -p /root/.cargo && printf '[net]\\ngit-fetch-with-cli = true\\n' > /root/.cargo/config.toml",
 			"rm -f /root/.cargo/config.toml")
@@ -979,7 +1007,7 @@ func TestCargoPackageSELinuxRebuilds(t *testing.T) {
 			if got := h.sh("stat -c %C " + path); !strings.Contains(got, ":bin_t:") {
 				t.Errorf("%s: label %q", what, got)
 			}
-			if out, err := h.root("systemd-run --wait --quiet -p Type=oneshot " + path).CombinedOutput(); err != nil {
+			if out, err := h.try("systemd-run --wait --quiet -p Type=oneshot " + path); err != nil {
 				t.Errorf("%s: a service running %s: %v: %s", what, path, err, out)
 			}
 		}

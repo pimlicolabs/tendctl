@@ -461,6 +461,13 @@ locale "eo" {
 		if !localeOn(h, "eo") || !localeEnabled(h, "eo UTF-8") {
 			t.Fatalf("eo not compiled: %s", h.sh("locale -a"))
 		}
+
+		// The package writes /etc/locale.gen again when it is configured, as
+		// an upgrade does, and keeps the locale.
+		h.sh("DEBIAN_FRONTEND=noninteractive dpkg-reconfigure locales >/dev/null 2>&1")
+		if p := h.plan(cfg); !p.Empty() || p.HasDrift() {
+			t.Fatalf("after dpkg-reconfigure: %s, drift %+v", summary(p), p.Drift)
+		}
 		if got := summary(h.apply(h.graph(""))); got != "locale.eo:delete apt_package.locales:delete" {
 			t.Fatalf("got %s", got)
 		}
@@ -569,6 +576,7 @@ system_locale "b" { lang = "C.UTF-8" }`))
 		// Another variable in the file, which tend leaves alone.
 		h.fixture("printf 'LC_TIME=C.UTF-8\\n' >> "+f, "sed -i --follow-symlinks '/^LC_TIME=C.UTF-8$/d' "+f)
 		link := h.root("test -L "+f).Run() == nil
+		h.user("tend-locale")
 
 		cfg := func(lang string) *graph.Graph {
 			return h.graph(`
@@ -585,6 +593,9 @@ system_locale "l" {
 			t.Helper()
 			if got := localeLang(h, f); got != want {
 				t.Fatalf("LANG %q, want %q: %s", got, want, h.sh("cat "+f))
+			}
+			if got := h.as("tend-locale", `printf %s "$LANG"`); got != want {
+				t.Fatalf("a login gets LANG %q, want %q: %s", got, want, h.sh("cat "+f))
 			}
 			if h.root("grep -qx LC_TIME=C.UTF-8 "+f).Run() != nil {
 				t.Fatalf("LC_TIME lost: %s", h.sh("cat "+f))

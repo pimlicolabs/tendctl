@@ -462,7 +462,7 @@ func (p pnpm) list(c *resource.Ctx, name string) (g pnpmGlobal, ok bool, err err
 }
 
 // listAll lists the user's global packages by name. A plan must create
-// nothing (conventions 3.2), and would fail where the user cannot, such as
+// nothing, and would fail where the user cannot, such as
 // in a home the same apply gives them; but to list global packages pnpm
 // makes its global bin directory: 10 PNPM_HOME, 11 PNPM_HOME/bin (12
 // nothing). So there are none, without running pnpm, while PNPM_HOME is not a

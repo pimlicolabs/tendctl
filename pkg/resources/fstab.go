@@ -108,9 +108,8 @@ func fstabKey(f []string, key int) string {
 var fstabSecret = regexp.MustCompile(`(?i)(?:^|[\s,])(?:(?:pass|password2?)=|user(?:name)?=[^\s,%"]*%)((?:"[^"]*"|,,|[^\s,"])+)`)
 
 // fstabRedact is text, a line of /etc/fstab or its options, with each
-// password an option holds shown as its SHA-256 (conventions 3.8): an
-// entry written by hand that tend adopts or shows beside its own appears
-// in plans and in state.
+// password an option holds shown as its SHA-256: an entry written by hand
+// that tend adopts or shows beside its own appears in plans and in state.
 func fstabRedact(text string) string {
 	m := fstabSecret.FindAllStringSubmatchIndex(text, -1)
 	if m == nil {

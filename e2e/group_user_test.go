@@ -310,3 +310,47 @@ user "u" {
 		}
 	})
 }
+
+// TestAccountFilesKeepTheirLabels: the files of users and groups have the
+// labels the policy gives them after every kind of change, a group that a
+// user's removal puts back included. sshd and login read them confined.
+func TestAccountFilesKeepTheirLabels(t *testing.T) {
+	onHosts(t, selinuxHosts, func(t *testing.T, h *host) {
+		if !h.selinux() {
+			t.Skip("SELinux is disabled on this host")
+		}
+		check := func(when string) {
+			t.Helper()
+			if got := h.sh("restorecon -n -v /etc/passwd /etc/shadow /etc/group /etc/gshadow"); got != "" {
+				t.Fatalf("%s: labels differ from the policy:\n%s", when, got)
+			}
+		}
+		check("before")
+		group := func(gid string) string {
+			return `
+group "g" {
+  name = "tend-lbl"
+  gid  = ` + gid + `
+}`
+		}
+		user := func(comment, hash string) string {
+			return `
+user "u" {
+  name          = group.g.name
+  comment       = "` + comment + `"
+  groups        = ["bin"]
+  password_hash = "` + hash + `"
+}`
+		}
+		h.apply(h.graph(group("4771") + user("A", uaH1)))
+		check("created")
+		h.apply(h.graph(group("4772") + user("B", uaH2)))
+		check("updated")
+		h.apply(h.graph(group("4772")))
+		groupHas(h, "tend-lbl", "4772")
+		check("the user removed")
+		h.apply(h.graph(""))
+		groupAbsent(h, "tend-lbl")
+		check("the group removed")
+	})
+}

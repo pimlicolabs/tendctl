@@ -452,7 +452,7 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 // written, while its source, top, is mounted without one. systemd starts
 // none over a mount, so the source is unmounted first, and mounted when it
 // is used. One that is busy or memory-backed stays mounted, and the
-// automount starts at the next boot, as logged (conventions 3.14). So does a
+// automount starts at the next boot, as logged: that is no drift. So does a
 // new idle timeout wait, when the automount runs already: top is what it
 // mounted, and restarting it would take that away from who uses it. It
 // reports whether it unmounted.
@@ -674,7 +674,7 @@ func mountEntry(c *resource.Ctx, path string, options []string) error {
 // an option of the filesystem that options leaves out, the filesystem is
 // unmounted and mounted, unless it is busy or memory-backed (tmpfs, whose
 // files unmounting deletes); then the remount is all, and the dropped
-// option stays until the next mount, as logged (conventions 3.14). When
+// option stays until the next mount, as logged: that is no drift. When
 // the kernel refuses the remount, as ext4 does a new data=, the filesystem
 // is unmounted and mounted; for a memory-backed one, the refusal fails the
 // remount. It reports whether it unmounted.

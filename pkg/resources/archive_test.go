@@ -166,11 +166,26 @@ func zipped(t *testing.T, entries []tarEntry, unix bool) []byte {
 	return buf.Bytes()
 }
 
-// bzipped reads testdata/archive-tree.tar.bz2, which holds treeV1: Go
-// writes no bzip2.
-func bzipped(t *testing.T) []byte {
+// inHalves compresses each half of b on its own, one after the other, as
+// parallel compressors such as pigz, pbzip2 and pzstd write their parts.
+func inHalves(t *testing.T, b []byte, compress func(*testing.T, []byte) []byte) []byte {
 	t.Helper()
-	b, err := os.ReadFile("testdata/archive-tree.tar.bz2")
+	return append(compress(t, b[:len(b)/2]), compress(t, b[len(b)/2:])...)
+}
+
+// zstdWindow stores b, at most 128 KiB, in a zstd frame that asks for a
+// window of 128 MiB, as zstd --ultra -22 does for a large file.
+func zstdWindow(b []byte) []byte {
+	const last, windowLog = 1, 27
+	head := uint32(len(b))<<3 | last
+	return append([]byte{0x28, 0xb5, 0x2f, 0xfd, 0, (windowLog - 10) << 3, byte(head), byte(head >> 8), byte(head >> 16)}, b...)
+}
+
+// bzipped reads a file of testdata that holds treeV1, in one stream or, as
+// inHalves writes it, in two: Go writes no bzip2.
+func bzipped(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile("testdata/" + name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +196,7 @@ func bzipped(t *testing.T) []byte {
 	if want := buildTar(t, treeV1); !bytes.Equal(plain, want) {
 		out := filepath.Join(t.TempDir(), "tree.tar")
 		os.WriteFile(out, want, 0o644)
-		t.Fatalf("testdata/archive-tree.tar.bz2 does not hold treeV1: run\n  python3 -c 'import bz2,sys; sys.stdout.buffer.write(bz2.compress(sys.stdin.buffer.read()))' < %s > testdata/archive-tree.tar.bz2", out)
+		t.Fatalf("testdata/%s does not hold treeV1: run\n  python3 -c 'import bz2; b=open(\"%s\",\"rb\").read(); n=len(b)//2; z=bz2.compress; w=lambda f,d: open(\"testdata/\"+f,\"wb\").write(d); w(\"archive-tree.tar.bz2\", z(b)); w(\"archive-tree-streams.tar.bz2\", z(b[:n])+z(b[n:]))'", name, out)
 	}
 	return b
 }
@@ -563,10 +578,15 @@ func TestArchiveFormats(t *testing.T) {
 	}{
 		{"tar", tarball},
 		{"gzip", gzipped(t, tarball)},
-		{"bzip2", bzipped(t)},
+		{"bzip2", bzipped(t, "archive-tree.tar.bz2")},
 		{"xz", xzed(t, tarball)},
 		{"zstd", zstded(t, tarball)},
 		{"zip", zipped(t, treeV1, true)},
+		{"gzip in two streams", inHalves(t, tarball, gzipped)},
+		{"bzip2 in two streams", bzipped(t, "archive-tree-streams.tar.bz2")},
+		{"xz in two streams", inHalves(t, tarball, xzed)},
+		{"zstd in two frames", inHalves(t, tarball, zstded)},
+		{"zstd with a large window", zstdWindow(tarball)},
 	}
 	var want []extracted
 	for _, f := range formats {
@@ -624,7 +644,15 @@ share/link symlink doc.txt`) {
 
 func TestArchiveExtract(t *testing.T) {
 	c := archiveCtx(t)
-	s := archiveSpec(t, t.TempDir(), gzipped(t, buildTar(t, []tarEntry{
+	// A directory made in one with setgid gets that too: the archive's modes
+	// say otherwise.
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0o755|fs.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	// Longer than a tar header's fields for the name and the link.
+	longDir, longFile, longLink := strings.Repeat("d", 120), strings.Repeat("f", 200), strings.Repeat("t", 300)
+	s := archiveSpec(t, parent, gzipped(t, buildTar(t, []tarEntry{
 		{name: "./", mode: 0o700, dir: true},
 		{name: "./a/f", mode: 0o644, body: "first"},
 		{name: "./a/f", mode: 0o640, body: "second"},
@@ -637,6 +665,14 @@ func TestArchiveExtract(t *testing.T) {
 		{name: "./ro/f", mode: 0o444, body: "read only"},
 		{name: "./ro/", mode: 0o555, dir: true},
 		{name: "./bin/su", mode: 0o4755, body: "setuid"},
+		{name: "./bin/sg", mode: 0o2755, body: "setgid"},
+		{name: "./tmp/", mode: 0o1777, dir: true},
+		{name: "./shared/", mode: 0o2775, dir: true},
+		{name: "./late/in/f", mode: 0o644, body: "before its directories"},
+		{name: "./late/in/", mode: 0o700, dir: true},
+		{name: "./late/", mode: 0o750, dir: true},
+		{name: "./" + longDir + "/" + longFile, mode: 0o644, body: "long"},
+		{name: "./longlink", link: longLink},
 		{name: "/abs/f", mode: 0o644, body: "absolute"},
 		{name: "./くらとみ/ファイル.txt", mode: 0o644, body: "non-ASCII"},
 		{name: "./a b/'q\"$x", mode: 0o644, body: "quotable"},
@@ -662,6 +698,15 @@ func TestArchiveExtract(t *testing.T) {
 		fmt.Sprintf("abs/f -rw-r--r-- %s 8 %s \"absolute\"", uid, mtime),
 		"bin drwxr-xr-x " + uid,
 		fmt.Sprintf("bin/su urwxr-xr-x %s 6 %s \"setuid\"", uid, mtime),
+		fmt.Sprintf("bin/sg grwxr-xr-x %s 6 %s \"setgid\"", uid, mtime),
+		"tmp dtrwxrwxrwx " + uid,
+		"shared dgrwxrwxr-x " + uid,
+		"late drwxr-x--- " + uid,
+		"late/in drwx------ " + uid,
+		fmt.Sprintf("late/in/f -rw-r--r-- %s 22 %s \"before its directories\"", uid, mtime),
+		longDir + " drwxr-xr-x " + uid,
+		fmt.Sprintf("%s/%s -rw-r--r-- %s 4 %s \"long\"", longDir, longFile, uid, mtime),
+		"longlink Lrwxrwxrwx " + uid + " -> " + longLink,
 		"ro dr-xr-xr-x " + uid,
 		fmt.Sprintf("ro/f -r--r--r-- %s 9 %s \"read only\"", uid, mtime),
 		"くらとみ drwxr-xr-x " + uid,
@@ -710,9 +755,17 @@ func TestArchiveManifest(t *testing.T) {
 	// A manifest that does not parse reads as none: the directory is there,
 	// with nothing known extracted.
 	os.WriteFile(p, []byte("{"), 0o600)
-	if o, exists, err := (archiveImpl{}).Read(c, s); err != nil || !exists || !reflect.DeepEqual(o, archiveObserved{}) {
+	o, exists, err := archiveImpl{}.Read(c, s)
+	if err != nil || !exists || !reflect.DeepEqual(o, archiveObserved{}) {
 		t.Fatalf("read %+v, %v, %v", o, exists, err)
 	}
+	// The update extracts again, onto what is there, and writes a new one.
+	before := treeListing(t, s.Path)
+	if err := (archiveImpl{}).Update(c, s, o, archiveData{Made: true}); err != nil {
+		t.Fatal(err)
+	}
+	archiveConverged(t, c, s)
+	sameListing(t, treeListing(t, s.Path), before)
 }
 
 func TestArchiveReadsAFileAsAnError(t *testing.T) {
@@ -767,6 +820,7 @@ func TestArchiveExtractErrors(t *testing.T) {
 		{"file over a directory", buildTar(t, []tarEntry{{name: "a/", mode: 0o755, dir: true}, {name: "a", mode: 0o644, body: "x"}}), 0, nil,
 			`entry "a" would replace a directory`},
 		{"a name tend keeps", buildTar(t, []tarEntry{{name: ".tend-old/x", mode: 0o644, body: "x"}}), 0, nil, "a name tend keeps for itself"},
+		{"missing owner", buildTar(t, treeV1), 1, func(s *ArchiveSpec) { s.Owner = "tend-nobody" }, "tend-nobody"},
 		{"missing parent", buildTar(t, treeV1), 1, func(s *ArchiveSpec) { s.Path = filepath.Join(filepath.Dir(s.Path), "missing", "app") },
 			"does not exist: create it first, with a directory resource in depends_on"},
 	}
@@ -883,17 +937,18 @@ func TestArchiveChanges(t *testing.T) {
 func TestArchiveUpdate(t *testing.T) {
 	c := archiveCtx(t)
 	dir := t.TempDir()
-	s := archiveSpec(t, dir, buildTar(t, treeV1), 1)
+	s := archiveSpec(t, dir, buildTar(t, append(slices.Clone(treeV1), tarEntry{name: "app-1.0/var/README", mode: 0o644, body: "r"})), 1)
 	d, err := createArchive(c, s)
 	if err != nil {
 		t.Fatal(err)
 	}
 	p := func(rel string) string { return filepath.Join(s.Path, rel) }
-	// What the software writes stays: a new file, and one in lib, which v2
-	// keeps.
+	// What the software writes stays: a new file, one in lib, which v2
+	// keeps, and one in var, which v2 drops.
 	os.Mkdir(p("logs"), 0o755)
 	write(t, p("logs/a"), "log", 0o644)
 	write(t, p("lib/extra"), "extra", 0o644)
+	write(t, p("var/app.log"), "log", 0o644)
 	v2 := archiveSpec(t, dir, buildTar(t, treeV2), 1)
 	o, _, _ := archiveImpl{}.Read(c, v2)
 	if err := (archiveImpl{}).Update(c, v2, o, d); err != nil {
@@ -901,10 +956,10 @@ func TestArchiveUpdate(t *testing.T) {
 	}
 	archiveConverged(t, c, v2)
 	if read(t, p("bin/tool")) != "#!/bin/sh\necho tool 2.0\n" || read(t, p("etc/new.txt")) != "new\n" ||
-		read(t, p("logs/a")) != "log" || read(t, p("lib/extra")) != "extra" {
+		read(t, p("logs/a")) != "log" || read(t, p("lib/extra")) != "extra" || read(t, p("var/app.log")) != "log" {
 		t.Fatal("not updated")
 	}
-	for _, gone := range []string{"share", "lib/data"} {
+	for _, gone := range []string{"share", "lib/data", "var/README"} {
 		if _, err := os.Lstat(p(gone)); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("%s left: %v", gone, err)
 		}
@@ -919,6 +974,51 @@ func TestArchiveUpdate(t *testing.T) {
 	if entries, _ := os.ReadDir(dir); len(entries) > 0 {
 		t.Fatalf("left %v", entries)
 	}
+}
+
+// TestArchiveAttributeChanges changes strip_components, which moves every
+// entry, and source, which is no change by itself: a later repair reads the
+// new one.
+func TestArchiveAttributeChanges(t *testing.T) {
+	c := archiveCtx(t)
+	dir := t.TempDir()
+	tarball := buildTar(t, treeV1)
+	s := archiveSpec(t, dir, tarball, 1)
+	d, err := createArchive(c, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripped := listTree(t, s.Path)
+	for _, step := range []struct {
+		strip int
+		want  string
+	}{
+		{0, "app-1.0/ app-1.0/bin/ app-1.0/bin/tool app-1.0/lib/ app-1.0/lib/data app-1.0/share/ app-1.0/share/doc.txt app-1.0/share/link"},
+		{1, stripped},
+	} {
+		s = archiveSpec(t, dir, tarball, step.strip)
+		o, _, err := archiveImpl{}.Read(c, s)
+		if want, _ := (archiveImpl{}).Desired(c, s); err != nil || reflect.DeepEqual(o, want) {
+			t.Fatalf("strip %d is no change: %+v, %v", step.strip, o, err)
+		}
+		if err := (archiveImpl{}).Update(c, s, o, d); err != nil {
+			t.Fatal(err)
+		}
+		archiveConverged(t, c, s)
+		if got := listTree(t, s.Path); got != step.want {
+			t.Fatalf("strip %d: %s", step.strip, got)
+		}
+	}
+
+	moved := archiveSpec(t, dir, tarball, 1)
+	os.Remove(s.Source)
+	archiveConverged(t, c, moved)
+	os.Remove(filepath.Join(s.Path, "bin/tool"))
+	o, _, _ := archiveImpl{}.Read(c, moved)
+	if err := (archiveImpl{}).Update(c, moved, o, d); err != nil {
+		t.Fatal(err)
+	}
+	archiveConverged(t, c, moved)
 }
 
 // adoptFixture makes dir/app as it is before tend adopts it: an older
