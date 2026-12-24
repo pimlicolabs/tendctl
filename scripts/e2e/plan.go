@@ -197,8 +197,8 @@ func byLength(jobs []*job) []*job {
 func seconds(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
 
 // timingsFile, in the cache, has the seconds that each job took when it last
-// ended without a failure, and "boot <pool>" the seconds until a machine was
-// ready.
+// ended without a failure, and "boot <pool>" the seconds until a machine that a
+// run made was ready.
 const timingsFile = "timings.json"
 
 func load[V any](name string) map[string]V {

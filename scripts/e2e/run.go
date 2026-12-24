@@ -66,6 +66,8 @@ type machines interface {
 // has a container of its own.
 type host interface {
 	name() string
+	// ours says that the run made it, and did not find it.
+	ours() bool
 	boot(ctx context.Context) error
 	slots() int
 	test(ctx context.Context, j *job, log string) verdict
@@ -241,7 +243,10 @@ func (r *run) serve(ctx context.Context, name, pool string) {
 		err = h.boot(ctx)
 		r.mu.Lock()
 		if err == nil {
-			r.boots[pool], r.errors = max(r.boots[pool], time.Since(start)), 0
+			r.errors = 0
+			if h.ours() {
+				r.boots[pool] = max(r.boots[pool], time.Since(start))
+			}
 		} else if ctx.Err() == nil {
 			r.trouble(err)
 		}

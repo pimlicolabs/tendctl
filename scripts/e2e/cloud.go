@@ -162,6 +162,8 @@ func (c *cloud) watch(ctx context.Context) {
 
 func (m *machine) name() string { return m.droplet.Name }
 
+func (m *machine) ours() bool { return true }
+
 // within is ctx, but it also ends when the droplet is gone.
 func (m *machine) within(ctx context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(ctx)

@@ -23,6 +23,8 @@ type farm struct {
 	limit int
 	// refuse, when set, is asked before a host is made.
 	refuse func(made int) error
+	// found is set when the hosts were there before the run.
+	found bool
 	// run is what a test does on a host; nil passes in a minute.
 	run func(ctx context.Context, h *fakeHost, test string) outcome
 
@@ -40,6 +42,7 @@ type fakeHost struct {
 	ran     []string
 	busy    int
 	most    int
+	found   bool
 	dead    atomic.Bool
 	deleted bool
 }
@@ -56,7 +59,7 @@ func (f *farm) create(ctx context.Context, name, pool string) (host, error) {
 	if f.limit > 0 && f.up >= f.limit {
 		return nil, errFull
 	}
-	h := &fakeHost{farm: f, id: name, pool: pool, made: time.Now()}
+	h := &fakeHost{farm: f, id: name, pool: pool, made: time.Now(), found: f.found}
 	f.hosts = append(f.hosts, h)
 	f.up++
 	f.most = max(f.most, f.up)
@@ -64,6 +67,8 @@ func (f *farm) create(ctx context.Context, name, pool string) (host, error) {
 }
 
 func (h *fakeHost) name() string { return h.id }
+
+func (h *fakeHost) ours() bool { return !h.found }
 
 func (h *fakeHost) boot(ctx context.Context) error {
 	select {
@@ -551,6 +556,18 @@ func TestRunGivesUpABuilderThatLosesTests(t *testing.T) {
 			}
 		}
 	})
+}
+
+// The next run may have to make its builder, which takes longer than finding one.
+func TestRunLearnsHowLongAMachineTakes(t *testing.T) {
+	for _, found := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			r, _, _, _ := play(t, t.Context(), &farm{found: found}, testsNamed(1), []string{"debian:13"}, 1)
+			if took, learned := r.timings()["boot containers"]; learned == found || learned && took != 92 {
+				t.Errorf("found %t: learned %t, %.0f s", found, learned, took)
+			}
+		})
+	}
 }
 
 // Each test goes where it can run, and a full run is red for one that cannot.

@@ -207,6 +207,8 @@ func (c *cloud) free(ctx context.Context) ([]droplet, error) {
 
 func (b *builder) slots() int { return b.cpus }
 
+func (b *builder) ours() bool { return b.made }
+
 // use is the session of a run on a builder. It lasts until its input ends,
 // which it does with the run, however that ends. Then it removes what the run
 // has there. First the program goes, so that no test starts any more. reap holds
