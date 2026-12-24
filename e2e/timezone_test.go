@@ -107,6 +107,11 @@ func TestTimezoneLifecycle(t *testing.T) {
 		tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime")
 		etcTimezone := tzEtcTimezone(h)
 		selinux, booted := h.selinux(), tzBooted(h)
+		if booted {
+			// It may run with the zone from before: snapd asks it for the
+			// clock's state whenever snapd starts, as in an earlier test.
+			h.sh("systemctl stop systemd-timedated.service")
+		}
 		// apply applies g and fails the test unless the plan is want and
 		// /etc/localtime kept its label.
 		apply := func(g *graph.Graph, want string) {
