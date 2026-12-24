@@ -896,7 +896,7 @@ directory "d" {
 // TestSymlinkKeepsTheLinkLabel: a link tend puts in place of another keeps
 // the replaced link's SELinux label, which restorecon would otherwise flag.
 func TestSymlinkKeepsTheLinkLabel(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, hosts{family: "rhel", droplet: true}, func(t *testing.T, h *host) {
 		if !h.selinux() {
 			t.Skip("needs SELinux")
 		}
