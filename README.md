@@ -224,6 +224,7 @@ containers` or `-on droplets` all of a kind.
 `-on all` is for a release. It covers all 14 distributions that tend supports:
 with the container tests in containers of each, everything on droplets of the
 seven, and on those of the others what a container cannot run, or only in part.
+It takes about 40 minutes and $5.
 
 A test that fails runs again on a fresh host: it is reported as failed when it
 fails there too, and as flaky when it passes. A full run is also red for a test
