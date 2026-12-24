@@ -22,29 +22,19 @@ type SavedHost struct {
 	Error string       `json:"error,omitempty"`
 }
 
-// Save returns the plans that Run.Plan made. What is wrong with a config is
-// left in Result.Diags, whose text can show values.
+// Save returns the plans that Run.Plan made, and the errors of the hosts that
+// have none. Of a config with errors it says only that: what is wrong is in
+// Result.Diags.
 func Save(results []*Result) *SavedPlan {
 	s := &SavedPlan{}
 	for _, res := range results {
 		h := SavedHost{Name: res.Host.Name, Plan: res.Plan}
 		if h.Plan == nil {
-			h.Error = res.savedError()
+			h.Error = res.Err.Error()
 		}
 		s.Hosts = append(s.Hosts, h)
 	}
 	return s
-}
-
-// savedError is the text of Err, or a fixed one in the place of an error that
-// can quote what was read from the environment: ssh and docker quote how the
-// host is reached, and planning on the host anything of its config.
-func (r *Result) savedError() string {
-	reached := r.target != nil && !errors.Is(r.Err, ErrConfig)
-	if reached && (r.Host.secretRoute || r.graph != nil) {
-		return "the error is not saved, because it can show what was read from the environment; plan printed it"
-	}
-	return r.Err.Error()
 }
 
 // SelectSaved returns the hosts that s has, in the file's order. One that the

@@ -3,21 +3,17 @@ package fleet
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"reflect"
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
-	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
 // A saved plan goes through JSON and is applied to the hosts that need it, and
 // to no other. A host that has no plan in it, or one with problems, fails.
 func TestSaveAndApprove(t *testing.T) {
 	r, hosts := run(t, 6, Options{Parallel: 1, KeepGoing: true})
-	hosts[1].factsErr = fmt.Errorf("connect to b: %w", target.ErrUnreachable)
+	hosts[1].planErr = errors.New("exec.x: no answer")
 	hosts[2].problem = true
 	hosts[3].done = true
 	r.results[4].Host.Values["nam"] = Value{}
@@ -28,7 +24,7 @@ func TestSaveAndApprove(t *testing.T) {
 	}
 	const change = `{"address":"file.x","type":"","id":"","action":"create"}`
 	if want := `{"hosts":[{"name":"a","plan":{"drift":null,"changes":[` + change + `]}},` +
-		`{"name":"b","error":"connect to b: host unreachable"},` +
+		`{"name":"b","error":"exec.x: no answer"},` +
 		`{"name":"c","plan":{"drift":null,"changes":[` + change + `],"problems":[{"address":"file.x","message":"decide"}]}},` +
 		`{"name":"d","plan":{"drift":null,"changes":null}},` +
 		`{"name":"e","error":"the config has errors"},` +
@@ -44,7 +40,7 @@ func TestSaveAndApprove(t *testing.T) {
 	// of f is, and which has a host more.
 	r, hosts = run(t, 7, Options{Parallel: 1, KeepGoing: true})
 	r.results[5].Host.Values["nam"] = Value{}
-	const failed = "b: it has no saved plan, because planning it failed: connect to b: host unreachable, " +
+	const failed = "b: it has no saved plan, because planning it failed: exec.x: no answer, " +
 		"c: the plan needs decisions:\n\nfile.x: decide, d: planned, " +
 		"e: it has no saved plan, because planning it failed: the config has errors, " +
 		"f: the config has errors, g: it is not in the saved plan"
@@ -65,47 +61,6 @@ func TestSaveAndApprove(t *testing.T) {
 		if got := h.applies.Load(); (got == 1) != (i == 0) {
 			t.Errorf("%s: applied %d times", h.name, got)
 		}
-	}
-}
-
-// An error that can quote what was read from the environment is not saved: one of
-// the connection, when that says how the host is reached, and one of planning.
-func TestSaveHidesErrors(t *testing.T) {
-	t.Setenv("SECRET", "s3cret")
-	write(t, map[string]string{"base/main.hcl": ""})
-	const config = "\n config = [\"./base\"]\n}\n"
-	f := loaded(t, `host "a" {
- ssh = "deploy@${env("SECRET")}"`+config+`host "b" {
- container = env("SECRET")`+config+`host "c" {
- ssh_options = ["-p", env("SECRET")]`+config+`host "d" {
- ssh = env("SECRET")
- ssh_options = ["-v"]
- sudo_password = env("TEND_TEST_UNSET")`+config+`host "e" {
- sudo_password = env("SECRET")`+config+`host "f" {`+config)
-	r := Open(f.Hosts, Options{Parallel: 1})
-	open := r.open
-	r.open = func(h *Host) (target.Target, error) {
-		if _, err := open(h); err != nil {
-			return nil, err
-		}
-		if h.Name == "f" {
-			return &host{name: h.Name, planErr: errors.New("exec.x: curl: no host s3cret")}, nil
-		}
-		return &host{name: h.Name, factsErr: fmt.Errorf("connect to s3cret: %w", target.ErrUnreachable)}, nil
-	}
-	var got []string
-	for _, h := range Save(r.Plan(t.Context())).Hosts {
-		got = append(got, h.Error)
-	}
-	const hidden = "the error is not saved, because it can show what was read from the environment; plan printed it"
-	want := []string{hidden, hidden, hidden, "fleet.hcl:16: sudo_password needs the environment variable TEND_TEST_UNSET, which is not set", "connect to s3cret: host unreachable", hidden}
-	if !slices.Equal(got, want) {
-		t.Errorf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
-	// That a config has errors shows nothing.
-	r.results[0].Err = ErrConfig
-	if got := Save(r.results[:1]).Hosts[0].Error; got != ErrConfig.Error() {
-		t.Error(got)
 	}
 }
 

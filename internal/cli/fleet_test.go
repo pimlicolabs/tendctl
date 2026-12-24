@@ -663,8 +663,8 @@ func TestOnTrimsNames(t *testing.T) {
 	}
 }
 
-// The JSON of a fleet's plan has only that a config has errors. Their text can
-// show values, and goes to standard error.
+// The JSON of a fleet's plan has the error of a host without a plan. Of a config
+// with errors it says only that: their text goes to standard error.
 func TestFleetPlanJSON(t *testing.T) {
 	t.Setenv("PORT", "1")
 	path := inFleet(t, `group "a" { vars = { text = "s3cret-a" } }
@@ -704,13 +704,16 @@ host "db-1" {
 	if err == nil || err.Error() != "2 of 2 hosts failed: web-1, db-1" {
 		t.Errorf("err = %v", err)
 	}
-	const hidden = "the error is not saved, because it can show what was read from the environment; plan printed it"
 	unset := path + ":15: sudo_password needs the environment variable TEND_TEST_UNSET, which is not set"
 	var saved fleet.SavedPlan
-	if err := json.Unmarshal([]byte(out), &saved); err != nil || !reflect.DeepEqual(saved.Hosts, []fleet.SavedHost{{Name: "web-1", Error: hidden}, {Name: "db-1", Error: unset}}) {
-		t.Errorf("%v: %s", err, out)
+	if err := json.Unmarshal([]byte(out), &saved); err != nil || len(saved.Hosts) != 2 {
+		t.Fatalf("%v: %s", err, out)
 	}
-	if !strings.HasPrefix(stderr, "web-1:\n  Error: connect to 127.0.0.1: ") || !strings.Contains(stderr, "\ndb-1:\n  Error: "+unset+"\n") {
+	unreachable := saved.Hosts[0].Error
+	if !strings.HasPrefix(unreachable, "connect to 127.0.0.1: host unreachable: ") || !reflect.DeepEqual(saved.Hosts, []fleet.SavedHost{{Name: "web-1", Error: unreachable}, {Name: "db-1", Error: unset}}) {
+		t.Error(out)
+	}
+	if !strings.HasPrefix(stderr, "web-1:\n  Error: "+strings.Split(unreachable, "\n")[0]) || !strings.Contains(stderr, "\ndb-1:\n  Error: "+unset+"\n") {
 		t.Error(stderr)
 	}
 }
