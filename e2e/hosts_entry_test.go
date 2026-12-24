@@ -859,6 +859,33 @@ func TestHostsEntrySurvivesReboot(t *testing.T) {
 	})
 }
 
+// Without /etc/hosts, an entry makes it; other names, which replace the
+// entry, keep it, and the last entry's removal deletes it.
+func TestHostsEntryMissingFile(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.fixture("mv /etc/hosts /etc/hosts.tend-saved", "mv -f /etc/hosts.tend-saved /etc/hosts")
+		for _, step := range []struct {
+			names []string
+			plan  string
+		}{
+			{[]string{"mf1.tend.test"}, "hosts_entry.mf:create"},
+			{[]string{"mf1.tend.test", "mf2.tend.test"}, "hosts_entry.mf:replace"},
+		} {
+			if got := summary(h.apply(h.graph(heEntry("mf", "10.0.0.170", step.names...)))); got != step.plan {
+				t.Fatalf("got %s, want %s", got, step.plan)
+			}
+			want := "644 root root\n10.0.0.170 " + strings.Join(step.names, " ") + "\n"
+			if got := h.sh("stat -c '%a %U %G' /etc/hosts; cat /etc/hosts"); got != want {
+				t.Fatalf("/etc/hosts: %q, want %q", got, want)
+			}
+		}
+		h.apply(h.graph(""))
+		if h.exists(heHosts) {
+			t.Fatalf("/etc/hosts left: %q", h.sh("cat /etc/hosts"))
+		}
+	})
+}
+
 // A create that fails, the template or /etc/hosts locked, is a create again
 // at the next plan: it adopts nothing of its own.
 func TestHostsEntryFailedCreate(t *testing.T) {
