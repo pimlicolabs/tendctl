@@ -54,6 +54,7 @@ export default defineConfig({
 					items: [
 						'guides/writing-configs',
 						'guides/modules',
+						'guides/fleets',
 						'guides/files',
 						'guides/packages',
 						'guides/users-and-access',
@@ -69,6 +70,7 @@ export default defineConfig({
 					label: 'Reference',
 					items: [
 						'reference/config-language',
+						'reference/fleet-file',
 						'reference/meta-arguments',
 						{ label: 'Resource types', items: ['reference/resources', ...resourceTypes] },
 						'reference/facts',

@@ -18,6 +18,7 @@ import (
 	"github.com/pimlicolabs/tendctl/internal/cli"
 	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/fleet"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
@@ -87,6 +88,19 @@ func TestEverythingIsDescribed(t *testing.T) {
 			t.Errorf("reference/meta-arguments.mdx does not say what triggering %s does", typ.Name)
 		}
 	}
+	page, err = os.ReadFile(filepath.Join(content, "reference/fleet-file.mdx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for blockType, attributes := range map[string][]string{"host": fleet.HostAttributes, "group": fleet.GroupAttributes} {
+		_, section, _ := strings.Cut(string(page), "\n### `"+blockType+"`\n")
+		section, _, _ = strings.Cut(section, "\n##")
+		for _, name := range attributes {
+			if !strings.Contains(section, "\n| `"+name+"` |") {
+				t.Errorf("reference/fleet-file.mdx does not describe %s of a %s block", name, blockType)
+			}
+		}
+	}
 }
 
 // TestExamples loads each resource type's example.
@@ -116,12 +130,18 @@ var fence = regexp.MustCompile("(?ms)^( *)```(\\w+)(?: title=\"([^\"]*)\")?[^\n]
 // block is a fenced block in a page.
 type block struct{ page, lang, file, text string }
 
+// fleetFile is the title of a fleet file in a page.
+const fleetFile = "fleet.hcl"
+
 // TestConfigsInPages loads every config in the handwritten pages, next to the
-// modules that they show.
+// modules that they show. On a page with a fleet file, those with a title are
+// the configs of its hosts.
 func TestConfigsInPages(t *testing.T) {
 	blocks := pageBlocks(t)
 	modules := map[string]string{}
+	fleets := map[string]bool{} // the pages with a fleet file
 	for _, b := range blocks {
+		fleets[b.page] = fleets[b.page] || b.file == fleetFile
 		if !strings.HasPrefix(b.file, "modules/") {
 			continue
 		}
@@ -136,6 +156,12 @@ func TestConfigsInPages(t *testing.T) {
 			continue
 		}
 		loaded++
+		if fleets[b.page] && b.file != "" {
+			if b.file == fleetFile {
+				t.Run(b.page, func(t *testing.T) { loadFleet(t, b.page, blocks) })
+			}
+			continue
+		}
 		file := "main.hcl"
 		if modules[b.file] != "" {
 			file = b.file // a module is a config of its own too
@@ -192,9 +218,7 @@ func pageBlocks(t *testing.T) []block {
 func load(t *testing.T, file, src string, modules map[string]string) *graph.Graph {
 	t.Helper()
 	src = strings.TrimSpace(src) + "\n"
-	if formatted := string(hclwrite.Format([]byte(src))); src != formatted {
-		t.Errorf("not formatted as tend fmt does:\n%s", formatted)
-	}
+	checkFormat(t, src)
 	key, err := os.ReadFile("../../e2e/testdata/github-cli.asc")
 	if err != nil {
 		t.Fatal(err)
@@ -219,15 +243,7 @@ func load(t *testing.T, file, src string, modules map[string]string) *graph.Grap
 	}
 	maps.Copy(files, modules)
 	files[file] = src
-	for name, content := range files {
-		path := filepath.Join(dir, name)
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFiles(t, dir, files)
 	t.Setenv("DATABASE_URL", "postgres://localhost/app")
 	t.Setenv("APP_DB_PASSWORD", "secret")
 	t.Setenv("GHCR_TOKEN", "secret")
@@ -255,4 +271,79 @@ func load(t *testing.T, file, src string, modules map[string]string) *graph.Grap
 		t.Fatal(err)
 	}
 	return res.Graph
+}
+
+// loadFleet loads the fleet file of a page and the config of each host in it, as
+// a reader would copy them: next to the page's other files. The directories of
+// configs that a page does not show are here.
+func loadFleet(t *testing.T, page string, blocks []block) {
+	t.Helper()
+	files := map[string]string{}
+	for _, b := range blocks {
+		if b.page != page || b.file == "" {
+			continue
+		}
+		if _, ok := files[b.file]; ok {
+			t.Errorf("the page shows %s again", b.file)
+		}
+		files[b.file] = b.text
+		if b.lang == "hcl" {
+			checkFormat(t, b.text)
+		}
+	}
+	shown := slices.Collect(maps.Keys(files))
+	for name, src := range map[string]string{
+		"web/main.hcl": "variable \"domain\" {}\n\nvariable \"version\" {}\n",
+	} {
+		if !slices.ContainsFunc(shown, func(file string) bool { return filepath.Dir(file) == filepath.Dir(name) }) {
+			files[name] = src
+		}
+	}
+	dir := t.TempDir()
+	writeFiles(t, dir, files)
+	f, diags := fleet.Load(filepath.Join(dir, fleetFile))
+	if diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	given := map[string]bool{fleetFile: true}
+	for _, h := range f.Hosts {
+		if _, diags := h.Config(nil, nil); diags.HasErrors() {
+			t.Errorf("%s: %v", h.Name, diags)
+		}
+		for _, d := range h.Dirs {
+			rel, err := filepath.Rel(dir, d.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range shown {
+				given[file] = given[file] || filepath.Dir(file) == rel
+			}
+		}
+	}
+	for _, file := range shown {
+		if !given[file] {
+			t.Errorf("no host gets %s", file)
+		}
+	}
+}
+
+func checkFormat(t *testing.T, src string) {
+	t.Helper()
+	if formatted := string(hclwrite.Format([]byte(src))); src != formatted {
+		t.Errorf("not formatted as tend fmt does:\n%s", formatted)
+	}
+}
+
+// writeFiles writes files, by their path in dir.
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
