@@ -280,12 +280,13 @@ func TestCheckFleet(t *testing.T) {
 	}
 	none := filepath.Join(dir, "none.hcl")
 	missing := filepath.Join(dir, "missing.hcl")
+	const picks = "; --on picks hosts of the fleet file"
 	const perHost = " cannot be used with -f: the fleet file says how each host is reached and what it gets"
 	for args, want := range map[string]string{
 		"plan -f F -c .":           "--config" + perHost,
 		"plan -f F --var a=b":      "--var" + perHost,
-		"apply -f F --host h":      "--host" + perHost,
-		"facts -f F --container c": "--container" + perHost,
+		"apply -f F --host h":      "--host" + perHost + picks,
+		"facts -f F --container c": "--container" + perHost + picks,
 		"plan -f F --state-dir /x": "--state-dir" + perHost,
 		"plan -f F --json":         "--json cannot be used with -f",
 		"apply -f F --plan p.json": "--plan cannot be used with -f",

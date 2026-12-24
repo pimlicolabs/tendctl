@@ -38,7 +38,11 @@ func (f *flags) checkFleet(cmd *cobra.Command) (bool, error) {
 	}
 	for _, name := range []string{"config", "var", "host", "container", "state-dir"} {
 		if given(name) {
-			return false, fmt.Errorf("--%s cannot be used with -f: the fleet file says how each host is reached and what it gets", name)
+			more := ""
+			if name == "host" || name == "container" {
+				more = "; --on picks hosts of the fleet file"
+			}
+			return false, fmt.Errorf("--%s cannot be used with -f: the fleet file says how each host is reached and what it gets%s", name, more)
 		}
 	}
 	for _, name := range []string{"json", "plan"} {
