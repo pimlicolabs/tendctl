@@ -130,6 +130,29 @@ git_bare_repo "app" {
 		if h.exists("/srv/tend-found.git") {
 			t.Fatal("repository not deleted")
 		}
+
+		// Someone's directory that is no repository, which the plan cannot
+		// tell without git and says it adopts: the apply, with git by then,
+		// refuses it and leaves it as it is.
+		h.absent(gitCore(h))
+		h.fixture("mkdir /srv/tend-data && echo data > /srv/tend-data/data", "rm -rf /srv/tend-data")
+		tree := func() string { return h.sh("stat -c '%n %U:%G %a' /srv/tend-data $(ls -A -d /srv/tend-data/*)") }
+		before := tree()
+		g = h.graph(gitPackages + `
+git_bare_repo "app" {
+  path       = "/srv/tend-data"
+  user       = "tend-git"
+  depends_on = ` + gitDeps + `
+}`)
+		if got := summary(h.plan(g)); !strings.HasSuffix(got, "git_bare_repo.app:create(adopt)") {
+			t.Fatalf("got %s", got)
+		}
+		if err := akApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "/srv/tend-data exists but is not a git repository") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := tree(); got != before {
+			t.Fatalf("changed:\n%s\nwas:\n%s", got, before)
+		}
 	})
 }
 
