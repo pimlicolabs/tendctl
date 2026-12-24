@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -53,32 +54,50 @@ func validateCmd() *cobra.Command {
 
 func fmtCmd() *cobra.Command {
 	var dirs []string
+	var fleetFile string
 	var check bool
 	cmd := &cobra.Command{
 		Use:   "fmt",
 		Short: "Rewrite config files in the canonical format",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var unformatted []string
+			var paths []string
 			for _, dir := range dirs {
-				paths, err := filepath.Glob(filepath.Join(dir, "*.hcl"))
+				in, err := filepath.Glob(filepath.Join(dir, "*.hcl"))
 				if err != nil {
 					return err
 				}
-				for _, p := range paths {
-					src, err := os.ReadFile(p)
-					if err != nil {
+				paths = append(paths, in...)
+			}
+			if cmd.Flags().Changed("fleet") {
+				if fleetFile == "" {
+					return errNoFleetFile
+				}
+				paths = append(paths, fleetFile)
+			}
+			var unformatted []string
+			var seen []os.FileInfo // the fleet file can be in one of dirs too
+			for _, p := range paths {
+				info, err := os.Stat(p)
+				if err != nil {
+					return err
+				}
+				if slices.ContainsFunc(seen, func(other os.FileInfo) bool { return os.SameFile(info, other) }) {
+					continue
+				}
+				seen = append(seen, info)
+				src, err := os.ReadFile(p)
+				if err != nil {
+					return err
+				}
+				out := hclwrite.Format(src)
+				if bytes.Equal(src, out) {
+					continue
+				}
+				unformatted = append(unformatted, p)
+				if !check {
+					if err := os.WriteFile(p, out, 0o644); err != nil {
 						return err
-					}
-					out := hclwrite.Format(src)
-					if bytes.Equal(src, out) {
-						continue
-					}
-					unformatted = append(unformatted, p)
-					if !check {
-						if err := os.WriteFile(p, out, 0o644); err != nil {
-							return err
-						}
 					}
 				}
 			}
@@ -92,6 +111,7 @@ func fmtCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringArrayVarP(&dirs, "config", "c", []string{"."}, "config directory; repeatable")
+	cmd.Flags().StringVarP(&fleetFile, "fleet", "f", "", "format this fleet file too")
 	cmd.Flags().BoolVar(&check, "check", false, "only list unformatted files, and fail if there are any")
 	return cmd
 }

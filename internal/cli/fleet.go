@@ -36,10 +36,13 @@ func (f *flags) addOne(cmd *cobra.Command) {
 	cmd.Flags().StringSliceVar(&f.on, "on", nil, "with a fleet file: the host; needed unless the file has only one")
 }
 
+// errNoFleetFile is that of -f "$FLEET" without FLEET, which must not pass for
+// a command without -f.
+var errNoFleetFile = errors.New("-f names no fleet file")
+
 // checkFleet reports whether cmd runs on a fleet, and refuses flags that do
-// not go together. An empty value is not a missing flag: --on "$HOSTS" without
-// HOSTS must not mean every host, nor -f "$FLEET" this machine, nor --plan
-// "$PLAN" that nothing was reviewed.
+// not go together. As with -f, --on "$HOSTS" without HOSTS must not mean every
+// host, nor --plan "$PLAN" that nothing was reviewed.
 func (f *flags) checkFleet(cmd *cobra.Command) (bool, error) {
 	given := cmd.Flags().Changed
 	if !given("fleet") {
@@ -63,7 +66,7 @@ func (f *flags) checkFleet(cmd *cobra.Command) (bool, error) {
 	}
 	switch {
 	case f.fleet == "":
-		return false, errors.New("-f names no fleet file")
+		return false, errNoFleetFile
 	case given("plan") && cmd.Flag("plan").Value.String() == "":
 		return false, errors.New("--plan names no file")
 	case given("on") && len(f.on) == 0:

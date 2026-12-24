@@ -353,6 +353,7 @@ func TestCheckFleet(t *testing.T) {
 		"import --on a file.x":              "--on needs a fleet file, given with -f",
 		"import --fleet= file.x":            "-f names no fleet file",
 		"import -f O --on b file.x":         one + " has no host or group \"b\"",
+		"fmt --fleet=":                      "-f names no fleet file",
 		"apply -f F -y --plan=":             "--plan names no file",
 		"apply -f F --plan F":               none + " is not a plan saved by plan --json: EOF",
 		"plan --on a":                       "--on needs a fleet file, given with -f",
@@ -876,5 +877,48 @@ host "c" {
 				t.Errorf("%s %s: err = %v, ran %q", command[0], c.on, err, log)
 			}
 		}
+	}
+}
+
+// fmt formats the fleet file along with the configs, once when it is in one of
+// their directories.
+func TestFmtFleet(t *testing.T) {
+	const ugly, pretty = "host \"a\" {\nssh=\"b\"\n}\n", "host \"a\" {\n  ssh = \"b\"\n}\n"
+	dir := t.TempDir()
+	t.Chdir(dir)
+	write := func() {
+		t.Helper()
+		if err := os.MkdirAll("infra", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"fleet.hcl", "infra/fleet.hcl"} {
+			if err := os.WriteFile(name, []byte(ugly), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, c := range []struct {
+		fleet, want string
+	}{
+		{filepath.Join(dir, "fleet.hcl"), "fleet.hcl\n"},
+		{"infra/fleet.hcl", "fleet.hcl\ninfra/fleet.hcl\n"},
+	} {
+		write()
+		out, _, err := runTend(t, "fmt", "--check", "-f", c.fleet)
+		if err == nil || err.Error() != "these files are not formatted; run tend fmt" || out != c.want {
+			t.Errorf("--check %s: %v: %s", c.fleet, err, out)
+		}
+		if out, _, err := runTend(t, "fmt", "-f", c.fleet); err != nil || out != c.want {
+			t.Errorf("%s: %v: %s", c.fleet, err, out)
+		}
+		if got, _ := os.ReadFile(c.fleet); string(got) != pretty {
+			t.Errorf("%s is %s", c.fleet, got)
+		}
+		if info, err := os.Stat(c.fleet); err != nil || info.Mode().Perm() != 0o600 { // it can have passwords
+			t.Errorf("%s: %v, %v", c.fleet, info.Mode(), err)
+		}
+	}
+	if _, _, err := runTend(t, "fmt", "-f", "missing.hcl"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a missing file: %v", err)
 	}
 }
