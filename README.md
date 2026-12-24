@@ -203,7 +203,7 @@ agent. To manage a host of another architecture, build for it and pass
 ```sh
 go test ./...                          # unit tests
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
-go run ./scripts/e2e -run '^TestFile'  # some e2e tests, on every distribution
+go run ./scripts/e2e -run '^TestFile'  # some e2e tests, each where it belongs
 go run ./scripts/e2e                   # all of them: about 15 minutes and $2.50
 ```
 
@@ -213,13 +213,17 @@ needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in, and
 prints the time and the cost before it starts; `-n` stops there. A few tests
 take 3 to 5 minutes.
 
-Each test runs where it belongs: in a container of every distribution, or, when
-it needs a real host, on a droplet of every one. A test that a container can run
-only in part, without the labels of SELinux for example, also runs on a droplet
-of Debian 13 and of AlmaLinux 10. `-on` names the images instead, and each test
-runs on all of them that can run it: `-on debian:13,fedora-45` the containers of
-one and the droplets of another, `-on containers` or `-on droplets` all of a
-kind, `-on all` everything everywhere, as before a release.
+Each test runs where it belongs: in containers of seven distributions, or, when
+it needs a real host, on droplets of those and of Ubuntu 26.04 and CentOS Stream
+10. A test that a container can run only in part, without the labels of SELinux
+for example, also runs on a droplet of Debian 13 and of AlmaLinux 10. `-on` names
+the images instead, and each test runs on all of them that can run it: `-on
+debian:13,fedora-45` the containers of one and the droplets of another, `-on
+containers` or `-on droplets` all of a kind.
+
+`-on all` is for a release. It covers all 14 distributions that tend supports:
+with the container tests in containers of each, everything on droplets of the
+seven, and on those of the others what a container cannot run, or only in part.
 
 A test that fails runs again on a fresh host: it is reported as failed when it
 fails there too, and as flaky when it passes. A full run is also red for a test

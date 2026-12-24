@@ -60,25 +60,39 @@ type job struct {
 
 func (j *job) String() string { return j.test + " " + j.image }
 
-// belongs reports whether a test that can run on an image runs there when no
-// image is asked for: in containers what they can hold, and on droplets the
-// rest, and what a container holds only in part, once for each family.
-func (t test) belongs(image string) bool {
-	return t.droplet || contained(image) || t.dropletToo && slices.Contains(bothImages, image)
+// runsOn reports whether a test can run on an image.
+func (t test) runsOn(image string) bool {
+	if contained(image) && t.droplet || !contained(image) && t.docker {
+		return false
+	}
+	return t.family == "" || t.family == family(image)
 }
 
-// jobsFor pairs tests with the images they can run on, or only with those
-// where they belong.
-func jobsFor(tests []test, images []string, everywhere bool, timings map[string]float64) []*job {
+// belongs reports whether a full run has a test on an image: in containers what
+// they can hold, and on droplets the rest, and what a container holds only in
+// part, once for each family.
+func (t test) belongs(image string) bool {
+	return t.runsOn(image) && (contained(image) || t.droplet || t.dropletToo && slices.Contains(bothImages, image))
+}
+
+// beforeRelease reports whether the full run before a release has a test on an
+// image: all that can run there, except that a droplet of hostImages or
+// moreImages leaves out what a container holds as well.
+func (t test) beforeRelease(image string) bool {
+	return t.runsOn(image) && (contained(image) || t.droplet || t.dropletToo || slices.Contains(images, image))
+}
+
+// jobsFor pairs tests with those of the images where they are to run.
+func jobsFor(tests []test, images []string, where func(test, string) bool, timings map[string]float64) []*job {
 	var jobs []*job
 	for _, t := range tests {
 		for _, image := range images {
+			if !where(t, image) {
+				continue
+			}
 			pool := image
 			if contained(image) {
 				pool = containers
-			}
-			if t.droplet && pool == containers || t.docker && pool != containers || t.family != "" && t.family != family(image) || !everywhere && !t.belongs(image) {
-				continue
 			}
 			jobs = append(jobs, &job{test: t.name, image: image, pool: pool})
 		}
