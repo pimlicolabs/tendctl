@@ -74,7 +74,13 @@ func fmtCmd() *cobra.Command {
 				}
 				paths = append(paths, fleetFile)
 			}
-			var unformatted []string
+			// Every file is read before one is written, so that a misspelt -f
+			// changes nothing.
+			type file struct {
+				path      string
+				formatted []byte
+			}
+			var unformatted []file
 			var seen []os.FileInfo // the fleet file can be in one of dirs too
 			for _, p := range paths {
 				info, err := os.Stat(p)
@@ -89,19 +95,17 @@ func fmtCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				out := hclwrite.Format(src)
-				if bytes.Equal(src, out) {
-					continue
+				if out := hclwrite.Format(src); !bytes.Equal(src, out) {
+					unformatted = append(unformatted, file{p, out})
 				}
-				unformatted = append(unformatted, p)
+			}
+			for _, f := range unformatted {
 				if !check {
-					if err := os.WriteFile(p, out, 0o644); err != nil {
+					if err := os.WriteFile(f.path, f.formatted, 0o644); err != nil {
 						return err
 					}
 				}
-			}
-			for _, p := range unformatted {
-				fmt.Println(p)
+				fmt.Println(f.path)
 			}
 			if check && len(unformatted) > 0 {
 				return &exitError{code: 1, msg: "these files are not formatted; run tend fmt"}

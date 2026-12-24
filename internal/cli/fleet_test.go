@@ -938,7 +938,12 @@ func TestFmtFleet(t *testing.T) {
 			t.Errorf("%s: %v, %v", c.fleet, info.Mode(), err)
 		}
 	}
-	if _, _, err := runTend(t, "fmt", "-f", "missing.hcl"); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("a missing file: %v", err)
+	// Nothing is formatted when the fleet file is not there.
+	write()
+	if out, _, err := runTend(t, "fmt", "-f", "missing.hcl"); !errors.Is(err, os.ErrNotExist) || out != "" {
+		t.Errorf("a missing file: %v: %s", err, out)
+	}
+	if got, _ := os.ReadFile("fleet.hcl"); string(got) != ugly {
+		t.Errorf("a missing file: fleet.hcl is %s", got)
 	}
 }
