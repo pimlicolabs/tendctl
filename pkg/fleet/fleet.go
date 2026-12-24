@@ -13,8 +13,13 @@
 // and values. It has an error when it reads the values of a host that are wrong.
 //
 // The file can hold passwords, and values can come from the environment. So no
-// diagnostic of this package shows a line of the file, or the values that an
-// expression refers to: it has the file and the line in its text instead.
+// diagnostic of this package shows a line of the file, but has the file and the
+// line in its text instead, and none lists the variables of an expression with
+// their values. What is wrong with the file, or with giving a variable its
+// value, is said without a value that was read from the environment; the name of
+// the variable is said. A config works with the values that it got: an error of
+// its own can quote one, such as the path of a file that is missing, as it can
+// without a fleet file.
 package fleet
 
 import (
@@ -98,11 +103,8 @@ type Value struct {
 	// From is the name of the group or the host that sets it.
 	From string
 	// Env is set when some part of it was read, or is missing, from the
-	// environment.
+	// environment. The name of its variable is not a part of it.
 	Env bool
-	// EnvName is set when the name of the variable was read there too, or can
-	// have been.
-	EnvName bool
 
 	// unset names the environment variables it needs that are not set.
 	unset []string

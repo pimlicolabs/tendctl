@@ -239,13 +239,9 @@ func (l *loader) undeclared(name, by string) (string, *hcl.Range) {
 // an error also when the config is only checked.
 func (l *loader) giveFleetValues() (diags hcl.Diagnostics) {
 	for _, name := range slices.Sorted(maps.Keys(l.Fleet.Values)) {
-		in := l.Fleet.Values[name]
-		text, _ := l.undeclared(name, "vars are")
-		if text != "" && in.EnvName {
-			text = "a value was given for a variable that no config declares. Its name is not shown, since it can be from the environment"
-		}
-		if text != "" {
-			diags = append(diags, errDiag(text, &in.Range))
+		if text, _ := l.undeclared(name, "vars are"); text != "" {
+			rng := l.Fleet.Values[name].Range
+			diags = append(diags, errDiag(text, &rng))
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.root.vars)) {

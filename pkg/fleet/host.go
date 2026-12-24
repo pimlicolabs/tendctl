@@ -56,7 +56,7 @@ func (h *Host) Config(fs *facts.Facts, providers target.Providers) (*config.Resu
 	}
 	values := map[string]config.Input{}
 	for name, v := range h.Values {
-		values[name] = config.Input{Value: v.Value, Range: v.Range, Env: v.Env, EnvName: v.EnvName}
+		values[name] = config.Input{Value: v.Value, Range: v.Range, Env: v.Env}
 	}
 	if fs != nil {
 		own := *fs // the loader writes into the interfaces
@@ -83,7 +83,7 @@ func (h *Host) errors(run bool) hcl.Diagnostics {
 	}
 	for _, name := range slices.Sorted(maps.Keys(h.Values)) {
 		if v := h.Values[name]; run && !v.IsWhollyKnown() {
-			diags = append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: fmt.Sprintf("%s: %s %s", h.Name, v.at(name), v.needs()), Subject: &v.Range})
+			diags = append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: fmt.Sprintf("%s: vars.%s %s", h.Name, name, v.needs()), Subject: &v.Range})
 		}
 	}
 	return diags

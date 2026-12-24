@@ -496,12 +496,12 @@ db-1  db-1
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
 	}
 
-	// A variable without a value, a default that JSON cannot write, and a name
-	// that no config has and the environment gives.
+	// A variable without a value, a default that JSON cannot write, and values
+	// that the environment chooses, one for a name that no config has.
 	if err := os.WriteFile("plain/main.hcl", []byte("variable \"x\" { default = [1/0] }"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile("fleet.hcl", []byte("host \"a\" { config = [\"./infra/base\"] }\nhost \"b\" { config = [\"./plain\"] }\nhost \"c\" {\n config = [\"./plain\"]\n vars = { (env(\"DB_PASSWORD\")) = 1 }\n}"), 0o644); err != nil {
+	if err := os.WriteFile("fleet.hcl", []byte("host \"a\" { config = [\"./infra/base\"] }\nhost \"b\" { config = [\"./plain\"] }\nhost \"c\" {\n config = [\"./plain\"]\n vars = env(\"DB_PASSWORD\") == \"\" ? { x = 1, nmae = \"a\" } : { x = 2, nmae = \"b\" }\n}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if f, diags = fleet.Load("fleet.hcl"); diags.HasErrors() {
@@ -533,10 +533,12 @@ c  c
 
   config  plain/   c
 
-  vars    (from the environment) = (from the environment)
+  vars    nmae = (from the environment)
+            c, fleet.hcl:5
+          x = (from the environment)
             c, fleet.hcl:5
 
-  Error: fleet.hcl:5: c: a value was given for a variable that no config declares. Its name is not shown, since it can be from the environment
+  Error: fleet.hcl:5: c: a value was given for variable "nmae", which no config declares
 `; out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
 	}

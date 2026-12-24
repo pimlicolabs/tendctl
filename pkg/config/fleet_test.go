@@ -133,8 +133,8 @@ func TestFleetValuesAndModules(t *testing.T) {
 	}
 }
 
-// What was read from the environment shows in no error about a value, nor does
-// a name that was.
+// What was read from the environment shows in no error about giving a variable
+// its value.
 func TestFleetValuesFromTheEnvironment(t *testing.T) {
 	const secret = "s3cret"
 	dir := write(t, map[string]string{"main.hcl": "variable \"x\" {\n type = map(object({ port = number }))\n}\nvariable \"set\" {\n type = set(object({ port = number, token = string }))\n default = []\n}"})
@@ -156,8 +156,7 @@ func TestFleetValuesFromTheEnvironment(t *testing.T) {
 		"its type":   {"x", Input{Value: site(secret, cty.EmptyTupleVal), Env: true}, `variable "x" must be map(object({port=number})): ` + hidden},
 		"in a set":   {"set", Input{Value: set(cty.StringVal(secret)), Env: true}, `variable "set" must be set(object({port=number,token=string})): ` + hidden},
 		"unset":      {"set", Input{Value: set(cty.UnknownVal(cty.String)), Env: true}, `variable "set" must be set(object({port=number,token=string})): ` + hidden},
-		"undeclared": {secret, Input{Value: right, Env: true, EnvName: true}, "a value was given for a variable that no config declares. Its name is not shown, since it can be from the environment; "},
-		"named":      {"y", Input{Value: right, Env: true}, `a value was given for variable "y", which no config declares; `},
+		"undeclared": {"y", Input{Value: right, Env: true}, `a value was given for variable "y", which no config declares; `},
 	} {
 		c.in.Range = at(7)
 		values := map[string]Input{"x": {Value: right}, c.name: c.in}

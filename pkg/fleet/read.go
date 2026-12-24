@@ -425,7 +425,7 @@ func (r *reader) values(b block) map[string]Value {
 		return out
 	}
 	expr := b.attrs["vars"].Expr
-	v, marks := v.Unmark() // a mark on the whole counts for each value, and is that of a name
+	v, marks := v.Unmark() // a mark on the whole counts for each value
 	if !v.IsKnown() {
 		r.errorf(expr.Range(), "vars %s", newValue(v.WithMarks(marks), expr.Range()).needs())
 		return out
@@ -441,9 +441,9 @@ func (r *reader) values(b block) map[string]Value {
 			rng = expr.Range()
 		}
 		value := newValue(v.WithMarks(marks), rng)
-		value.From, value.EnvName = b.name, len(marks) > 0
+		value.From = b.name
 		if !finite(value.Value) {
-			r.errorf(rng, "%s has a number that is not finite", value.at(name))
+			r.errorf(rng, "vars.%s has a number that is not finite", name)
 			continue
 		}
 		out[name] = value
@@ -482,10 +482,12 @@ func (r *reader) valueRanges(expr hcl.Expression) map[string]hcl.Range {
 	return out
 }
 
-// hide keeps what the fleet file says out of diags. A printed diagnostic shows
-// the lines that its Subject is in, which can hold a password, and the values
-// of the variables in its Expression. What a function was given is hidden by
-// the functions themselves (discreet).
+// hide keeps the lines of the fleet file out of diags, and the values of
+// variables that are printed below a text. A printed diagnostic shows the lines
+// that its Subject is in, which can hold a password, and the values of the
+// variables in its Expression. The text of an error of a config stays as it is.
+// What a function of the fleet file was given is hidden by the functions
+// themselves (discreet).
 func (f *Fleet) hide(diags hcl.Diagnostics) hcl.Diagnostics {
 	for _, d := range diags {
 		if d.Subject != nil && f.is(d.Subject.Filename) {

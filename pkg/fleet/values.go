@@ -138,14 +138,6 @@ func (v Value) needs() string {
 	return "needs the environment variables " + strings.Join(v.unset, ", ") + ", which are not set"
 }
 
-// at returns what errors call the value of the variable name.
-func (v Value) at(name string) string {
-	if v.EnvName {
-		return "vars"
-	}
-	return "vars." + name
-}
-
 // quoted returns a text that is v or a part of it, as errors show it.
 func (v Value) quoted(text string) string {
 	if v.Env {
@@ -220,9 +212,6 @@ func conflict(host, variable string, given []Value) string {
 	count := "two"
 	if len(given) > 2 {
 		count = fmt.Sprint(len(given))
-	}
-	if slices.ContainsFunc(given, func(v Value) bool { return v.EnvName }) {
-		variable = "a variable named by the environment"
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "%s gets %s from %s groups:\n", host, variable, count)

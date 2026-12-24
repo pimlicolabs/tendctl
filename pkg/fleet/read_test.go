@@ -478,7 +478,6 @@ func TestErrorsShowNothingRead(t *testing.T) {
 		"host \"a\" { config = [\"./${env(\"HERE\")}\"] }":                            "Error: fleet.hcl:1: config directory (from the environment): the fleet file fleet.hcl is in it",
 		config + "groups = [env(\"TOK\")]\n}":                                         "Error: fleet.hcl:3: there is no group (from the environment): declare it in a block, which can be empty\n\n",
 		"group \"s3cret\" {}\n" + config + "groups = split(\",\", env(\"LIST\"))\n}":  "Error: fleet.hcl:4: groups names (from the environment) twice\n\n",
-		config + "vars = { (env(\"TOK\")) = 1/0 }\n}":                                 "Error: fleet.hcl:3: vars has a number that is not finite\n\n",
 		config + "vars = { a = env(\"TOK\"), b = 1/0 }\n}":                            "Error: fleet.hcl:3: vars.b has a number that is not finite\n\n",
 	} {
 		_, got := load(t, src)
@@ -486,16 +485,17 @@ func TestErrorsShowNothingRead(t *testing.T) {
 			t.Errorf("%s\n%s\nwant\n%s", src, got, want)
 		}
 	}
-	// Those of a host: the name of a variable can be read there too.
-	f := loaded(t, `group "one" { vars = { (env("TOK")) = 1 } }
-group "second" { vars = { (env("TOK")) = 2 } }
+	// Those of a host. The environment chooses between whole objects, and what
+	// is in them is not shown, but the names are: a misspelt one has to be.
+	f := loaded(t, `group "one" { vars = env("TOK") == "x" ? { nmae = "s3cret" } : { nmae = "s3cret-1" } }
+group "second" { vars = { nmae = 2 } }
 host "a" {
   config = ["./base"]
   groups = ["one", "second"]
 }
 host "b" {
   config = ["./base"]
-  vars   = { for t in split(",", env("TOK")) : t => env("NONE") }
+  vars   = env("TOK") == "x" ? { name = "" } : { name = env("NONE") }
 }
 host "c" {
   config = ["./base"]
@@ -506,9 +506,9 @@ host "d" {
   vars   = { a = env(env("TOK")) }
 }`)
 	for i, want := range []string{
-		"Error: a gets a variable named by the environment from two groups:\n  (from the environment)  one     fleet.hcl:1\n  (from the environment)  second  fleet.hcl:2\nset it on the host, or in one group\n\n",
-		"Error: fleet.hcl:9: b: vars needs the environment variable NONE, which is not set\n\n",
-		"Error: fleet.hcl:1: c: a value was given for a variable that no config declares. Its name is not shown, since it can be from the environment\n\n",
+		"Error: a gets nmae from two groups:\n  (from the environment)  one     fleet.hcl:1\n  2                       second  fleet.hcl:2\nset it on the host, or in one group\n\n",
+		"Error: fleet.hcl:9: b: vars.name needs the environment variable NONE, which is not set\n\n",
+		"Error: fleet.hcl:1: c: a value was given for variable \"nmae\", which no config declares\n\n",
 		"Error: fleet.hcl:17: d: vars.a needs an environment variable that is not set\n\n",
 	} {
 		res, diags := f.Hosts[i].Config(testFacts, nil)
