@@ -114,6 +114,19 @@ known_host "git" {
 			if h.exists(khFile) {
 				t.Fatal("a failed create left the file")
 			}
+
+			// keys = [] needs no client: there is nothing to remove.
+			if got := summary(h.apply(h.graph(`
+known_host "git" {
+  hosts = ["git.tend.test"]
+  keys  = []
+}`))); got != "known_host.git:create" {
+				t.Fatalf("got %s", got)
+			}
+			h.apply(h.graph(""))
+			if h.exists("/etc/ssh") {
+				t.Fatal("keys = [] made /etc/ssh")
+			}
 		}
 
 		// The package of each family in depends_on: the other family's adds
@@ -366,6 +379,26 @@ known_host "git" {
 		}
 		if got := h.sh("cat " + ssh + "/known_hosts"); got != "[git.tend.test]:2223,[2001:db8::1]:2223 "+khEd+"\n" {
 			t.Fatalf("file: %q", got)
+		}
+
+		// Another user is another file: the old one goes, with the ~/.ssh
+		// tend created for it.
+		h.user("tend-kh2")
+		for _, to := range []struct{ user, from string }{{"tend-kh2", "tend-kh"}, {"tend-kh", "tend-kh2"}} {
+			if got := summary(h.apply(h.graph(`
+known_host "git" {
+  user  = "` + to.user + `"
+  hosts = ["git.tend.test"]
+  keys  = ["` + khEd + `"]
+}`))); got != "known_host.git:replace" {
+				t.Fatalf("got %s", got)
+			}
+			if got := h.sh("cat /home/" + to.user + "/.ssh/known_hosts"); got != "git.tend.test "+khEd+"\n" {
+				t.Fatalf("file of %s: %q", to.user, got)
+			}
+			if old := "/home/" + to.from + "/.ssh"; h.exists(old) {
+				t.Fatalf("%s left: %s", old, h.sh("ls -la "+old))
+			}
 		}
 
 		// Removing it deletes the file and ~/.ssh, which tend created.
