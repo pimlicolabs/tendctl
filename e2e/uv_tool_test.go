@@ -296,7 +296,8 @@ uv_tool "cowsay" {
 				t.Fatalf("labels: %q", got)
 			}
 			// With them a service runs it too, in systemd's domain, not a
-			// login's.
+			// login's: a wrong label that the check above does not name,
+			// such as var_lib_t, stops it.
 			if got := h.sh("systemd-run --wait --pipe --quiet -p User=tester /usr/local/bin/pycowsay hi"); !strings.Contains(got, "< hi >") {
 				t.Fatalf("a service runs pycowsay: %q", got)
 			}
