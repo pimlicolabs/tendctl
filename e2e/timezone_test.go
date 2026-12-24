@@ -102,7 +102,7 @@ func tzDrift(p *engine.Plan) []string {
 // label of the link or file it replaces; where systemd runs, timedatectl
 // agrees with the files after every apply.
 func TestTimezoneLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		tzKeep(h)
 		tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime")
 		etcTimezone := tzEtcTimezone(h)
@@ -522,7 +522,7 @@ func TestTimezoneAliases(t *testing.T) {
 // TestTimezoneReplacesACopiedFile: a link takes the place of a copied zone
 // file, and keeps its label.
 func TestTimezoneReplacesACopiedFile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		tzKeep(h)
 		h.sh("cp --remove-destination /usr/share/zoneinfo/America/Sao_Paulo /etc/localtime")
 		selinux := h.selinux()
@@ -540,6 +540,26 @@ func TestTimezoneReplacesACopiedFile(t *testing.T) {
 			if got := tzLabel(h); got != label {
 				t.Fatalf("link's label %s, the file's %s", got, label)
 			}
+		}
+	})
+}
+
+// TestTimezoneLockedLocaltime: an /etc/localtime that chattr +i locks fails
+// the apply, which says so and changes neither it nor /etc/timezone.
+func TestTimezoneLockedLocaltime(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		tzKeep(h)
+		h.fixture("cp --remove-destination /usr/share/zoneinfo/America/Sao_Paulo /etc/localtime && chattr +i /etc/localtime", "chattr -i /etc/localtime")
+		state := func() string {
+			return h.sh("stat -c '%F %i' /etc/localtime; sha256sum < /etc/localtime; lsattr /etc/localtime") + tzEtcTimezone(h)
+		}
+		before := state()
+		g := tzConfig(h, "Europe/Belgrade")
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), "/etc/localtime is immutable (chattr +i)") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := state(); got != before {
+			t.Fatalf("changed:\n%s\nwas:\n%s", got, before)
 		}
 	})
 }

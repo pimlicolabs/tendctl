@@ -42,17 +42,13 @@ func gitHead(h *host, repo string) string {
 // notOwnedBy lists what in repo user does not own.
 func notOwnedBy(h *host, repo, user string) string {
 	h.t.Helper()
+	h.findutils()
 	return h.sh("find " + quote(repo) + " ! -user " + user)
 }
 
-// TestGitBareRepoGitInTheSameApply comes first: on a droplet without git
-// (Fedora 45, Rocky 8) it runs before the other tests install git by hand.
-// A host with git skips it.
 func TestGitBareRepoGitInTheSameApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		if h.root("command -v git").Run() == nil {
-			t.Skip("git is installed: this test needs a host without it")
-		}
+		h.absent(gitCore(h))
 		h.user("tend-git")
 
 		// The repository alone: the plan creates it, as Read cannot look
@@ -101,18 +97,11 @@ git_bare_repo "app" {
 			t.Fatal("git, which tend installed, is left")
 		}
 
-		if h.shared {
-			return // the rest removes git by hand
-		}
 		// A repository there while git is missing: the plan cannot see its
 		// branch, but adopts it, so its removal needs a decision.
 		h.install(gitCore(h))
-		h.sh("git init -q --bare -b master /srv/tend-found.git")
-		if h.family == "rhel" {
-			h.sh("dnf remove -y -q git-core >/dev/null")
-		} else {
-			h.sh(aptWait + "w apt-get remove -y -q git >/dev/null")
-		}
+		h.fixture("git init -q --bare -b master /srv/tend-found.git", "rm -rf /srv/tend-found.git")
+		h.absent(gitCore(h))
 		repo := `
 git_bare_repo "app" {
   path = "/srv/tend-found.git"
@@ -140,6 +129,29 @@ git_bare_repo "app" {
 		h.apply(h.graph(removed("git_bare_repo.app", "delete")))
 		if h.exists("/srv/tend-found.git") {
 			t.Fatal("repository not deleted")
+		}
+
+		// Someone's directory that is no repository, which the plan cannot
+		// tell without git and says it adopts: the apply, with git by then,
+		// refuses it and leaves it as it is.
+		h.absent(gitCore(h))
+		h.fixture("mkdir /srv/tend-data && echo data > /srv/tend-data/data", "rm -rf /srv/tend-data")
+		tree := func() string { return h.sh("stat -c '%n %U:%G %a' /srv/tend-data $(ls -A -d /srv/tend-data/*)") }
+		before := tree()
+		g = h.graph(gitPackages + `
+git_bare_repo "app" {
+  path       = "/srv/tend-data"
+  user       = "tend-git"
+  depends_on = ` + gitDeps + `
+}`)
+		if got := summary(h.plan(g)); !strings.HasSuffix(got, "git_bare_repo.app:create(adopt)") {
+			t.Fatalf("got %s", got)
+		}
+		if err := akApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "/srv/tend-data exists but is not a git repository") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := tree(); got != before {
+			t.Fatalf("changed:\n%s\nwas:\n%s", got, before)
 		}
 	})
 }
@@ -233,7 +245,11 @@ git -C clone symbolic-ref HEAD`)
 		h.apply(g)
 		owned()
 
-		// Another default branch is an update.
+		// Another default branch is an update, also where git opens no bare
+		// repository it is not told of (git 2.38 and later), as what
+		// follows, until the setting goes.
+		const safeBare = "git config --system --unset safe.bareRepository"
+		h.fixture("git config --system safe.bareRepository explicit", safeBare+" || true")
 		g = cfg(`default_branch = "trunk"`, "")
 		p = h.apply(g)
 		if summary(p) != "git_bare_repo.app:update" || akDiff(p.Changes[0].Diff) != "default_branch: main -> trunk" {
@@ -243,6 +259,19 @@ git -C clone symbolic-ref HEAD`)
 			t.Fatalf("HEAD %s", got)
 		}
 		owned()
+
+		// Deleted by hand: gone, made again.
+		h.sh("rm -rf " + repo)
+		p = h.plan(g)
+		if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "git_bare_repo.app:create" {
+			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
+		}
+		h.apply(g)
+		if got := gitHead(h, repo); got != "refs/heads/trunk" {
+			t.Fatalf("HEAD %s", got)
+		}
+		owned()
+		h.sh(safeBare)
 
 		// A hook is a file resource, owned by root as file's default: the
 		// repository leaves it to that resource, and a push runs it.
@@ -267,6 +296,67 @@ file "hook" {
 		if h.exists("/srv/tend-git") {
 			t.Fatal("repository not deleted")
 		}
+	})
+}
+
+// TestGitBareRepoPushOverSSH: what the type's doc promises: its user, who has
+// only git's own shell and a key from authorized_key, pushes to the
+// repository over SSH and clones it. On SELinux hosts sshd confines what it
+// may read, and what tend made and git added has the labels of the policy.
+func TestGitBareRepoPushOverSSH(t *testing.T) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+		h.installGit()
+		khClient(h)
+		port := khSSHD(h)
+		h.user("tend-git")
+		h.fixture("true", fpEndSessions("tend-git"))
+		// No password, but not locked, which sshd without PAM refuses.
+		h.sh("usermod -s /usr/bin/git-shell -p '*' tend-git")
+		const key = "/root/tend-git-key"
+		h.fixture("ssh-keygen -q -t ed25519 -N '' -C tend-git -f "+key, "rm -f "+key+" "+key+".pub")
+		g := h.graph(`
+directory "git" {
+  path = "/srv/tend-git-ssh"
+}
+git_bare_repo "app" {
+  path = "${directory.git.path}/app.git"
+  user = "tend-git"
+}
+authorized_key "git" {
+  user = "tend-git"
+  key  = "` + strings.TrimSpace(h.sh("cat "+key+".pub")) + `"
+}`)
+		h.apply(g)
+
+		h.fixture("rm -rf /root/tend-git-work && mkdir /root/tend-git-work", "rm -rf /root/tend-git-work")
+		out := h.sh(`set -e
+export GIT_SSH_COMMAND='ssh -i ` + key + ` -p ` + port + ` -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectionAttempts=20'
+url=tend-git@127.0.0.1:/srv/tend-git-ssh/app.git
+cd /root/tend-git-work
+git init -q work
+cd work
+echo one > f
+git add f
+git -c user.name=tend -c user.email=tend@tend.test commit -q -m one
+git push -q $url HEAD:main
+cd ..
+git clone -q $url clone
+cat clone/f`)
+		if out != "one\n" {
+			t.Fatalf("clone: %q", out)
+		}
+		if got := notOwnedBy(h, "/srv/tend-git-ssh/app.git", "tend-git"); got != "" {
+			t.Fatalf("not tend-git's: %s", got)
+		}
+		if h.selinux() {
+			if got := h.sh("restorecon -R -n -v /srv/tend-git-ssh"); got != "" {
+				t.Fatalf("labels: %s", got)
+			}
+		}
+		if p := h.plan(g); !p.Empty() || p.HasDrift() {
+			t.Fatalf("plan after the push: %s, drift %+v", summary(p), p.Drift)
+		}
+		h.apply(h.graph(""))
 	})
 }
 
@@ -312,15 +402,9 @@ git_bare_repo "old" {
 		if got := summary(h.apply(g)); got != "git_bare_repo.old:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		if !h.shared {
-			// Removal needs no git.
-			if h.family == "rhel" {
-				h.sh("dnf remove -y -q git-core >/dev/null")
-			} else {
-				h.sh(aptWait + "w apt-get remove -y -q git >/dev/null")
-			}
-		}
 
+		// Removal needs no git.
+		h.absent(gitCore(h))
 		h.apply(h.graph(removed("git_bare_repo.old", "delete")))
 		if h.exists(repo) {
 			t.Fatal("repository not deleted")
@@ -332,6 +416,7 @@ git_bare_repo "old" {
 // fails the plan, and a create that fails leaves nothing.
 func TestGitBareRepoRefuses(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		h.user("tend-git")
 		for _, tc := range []struct{ path, fixture, err string }{
@@ -443,21 +528,21 @@ git_bare_repo "odd" {
 func pushAs(h *host, user, repo, msg string) (string, error) {
 	h.t.Helper()
 	h.as(user, "true") // installs su where missing
-	out, err := h.root("su -l -s /bin/sh " + user + " -c " + quote(`set -e
+	return h.try("su -l -s /bin/sh " + user + " -c " + quote(`set -e
 rm -rf w; git init -q w; cd w
 if git fetch -q `+repo+` main 2>/dev/null; then git reset -q FETCH_HEAD; fi
 git -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m `+msg+`
-git push -q `+repo+` HEAD:main 2>&1`)).CombinedOutput()
-	return string(out), err
+git push -q `+repo+` HEAD:main`))
 }
 
 // TestGitBareRepoShared: a shared repository (git init --shared=group,
-// whose members push to it), adopted with ignore_changes = ["owners"], as
-// the card's edge case says. The adoption gives the user what others own
+// whose members push to it), adopted with ignore_changes = ["owners"].
+// The adoption gives the user what others own
 // and keeps every group, so members keep pushing; an update of
 // default_branch leaves the entries members pushed since theirs.
 func TestGitBareRepoShared(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		h.fixture("groupadd tend-devs", "groupdel tend-devs")
 		h.user("tend-git")
@@ -532,6 +617,7 @@ git_bare_repo "shared" {
 // owner's group goes with the owner.
 func TestGitBareRepoAdoptDetached(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		h.user("tend-git")
 		h.user("tend-old")
@@ -572,6 +658,7 @@ git_bare_repo "old" {
 // owners nor an apply's chown follows the link.
 func TestGitBareRepoStaysInTheRepository(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		h.user("tend-alice")
 		h.as("tend-alice", "true") // installs su where missing
@@ -731,7 +818,7 @@ git_bare_repo "app" {
 		if got := h.sh("stat -c '%U:%G %a' " + repo + "/objects/tend-secret " + repo + "/objects/stray"); got != "root:root 600\ntend-git:tend-git 444\n" {
 			t.Fatalf("owners: %q", got)
 		}
-		if out, err := h.root("su -l -s /bin/sh tend-git -c 'cat " + repo + "/objects/tend-secret'").CombinedOutput(); err == nil {
+		if out, err := h.try("su -l -s /bin/sh tend-git -c 'cat " + repo + "/objects/tend-secret'"); err == nil {
 			t.Fatalf("tend-git reads root's file: %s", out)
 		}
 		// Removed by hand, the repository converges.
@@ -748,6 +835,7 @@ git_bare_repo "app" {
 // goes to tend-git.
 func TestGitBareRepoHookLeaves(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.install("git")
 		h.user("tend-git")
 		const repo = "/srv/tend-hookleaves/app.git"

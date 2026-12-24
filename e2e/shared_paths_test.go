@@ -21,7 +21,7 @@ func (h *host) refused(g *graph.Graph, want string) {
 // would rewrite each other on every apply. A record of one of them whose
 // path the other takes over leaves the other's file in place.
 func TestTwoTypesWriteOneFile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		_, path := supervisorFiles(h, "tend-web")
 		file := func(path, seconds string) string {

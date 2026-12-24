@@ -82,8 +82,8 @@ var (
 // Setting: every host has a name.
 func (hostnameImpl) Setting(*resource.Ctx, *HostnameSpec) bool { return true }
 
-// ID is the type's name: a host has one name, and E2 keeps the resource
-// unique. A changed name is then an update, never a replace.
+// ID is the type's name: a host has one name, and the plan refuses a second
+// resource with the same ID. A changed name is then an update, never a replace.
 func (hostnameImpl) ID(*HostnameSpec) string { return "hostname" }
 
 // OwnedFiles keeps /etc/hostname from a purging directory.

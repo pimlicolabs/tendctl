@@ -14,6 +14,7 @@ import (
 func (h *host) snapd() {
 	h.t.Helper()
 	if !h.exists("/usr/bin/snap") {
+		snapUpdates(h)
 		if h.family == "rhel" && h.os.ID != "fedora" {
 			h.install("epel-release")
 		}
@@ -26,6 +27,18 @@ func (h *host) snapd() {
 		h.fixture("ln -s /var/lib/snapd/snap /snap", "rm -f /snap")
 	}
 	h.sh("snap wait system seed.loaded")
+}
+
+// snapUpdates brings an EL host up to what EPEL's snapd needs, which is built for
+// the newest minor release, while the droplet's image may be of the one before:
+// its policy, in which snapd's own module loads, and the running kernel's
+// squashfs, which is not in every image.
+func snapUpdates(h *host) {
+	h.t.Helper()
+	if h.family == "rhel" && h.os.ID != "fedora" {
+		kmModulesExtra(h)
+		h.install("selinux-policy-targeted")
+	}
 }
 
 // snapRetry runs snap commands made by hand again where tend would: while
@@ -57,15 +70,15 @@ type snapState struct {
 // installed.
 func snapList(h *host, name string) (s snapState, ok bool) {
 	h.t.Helper()
-	out, err := h.root("snap list " + name).CombinedOutput()
+	out, err := h.try("snap list " + name)
 	if err != nil {
-		if !strings.Contains(string(out), "no matching snaps installed") {
+		if !strings.Contains(out, "no matching snaps installed") {
 			h.t.Fatalf("snap list %s: %v: %s", name, err, out)
 		}
 		return s, false
 	}
 	// Name  Version  Rev  Tracking  Publisher  Notes
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	lines := strings.Split(strings.TrimSpace(out), "\n")
 	f := strings.Fields(lines[len(lines)-1])
 	if len(lines) != 2 || len(f) != 6 || f[0] != name {
 		h.t.Fatalf("snap list %s: %s", name, out)
@@ -74,8 +87,8 @@ func snapList(h *host, name string) (s snapState, ok bool) {
 }
 
 func snapGet(h *host, name, key string) (string, bool) {
-	out, err := h.root("snap get " + name + " " + key).CombinedOutput()
-	return strings.TrimSpace(string(out)), err == nil
+	out, err := h.try("snap get " + name + " " + key)
+	return strings.TrimSpace(out), err == nil
 }
 
 // snapApplyErr applies g and returns its error.
@@ -96,14 +109,15 @@ func snapDrift(t *testing.T, h *host, g *graph.Graph, attr string) {
 	}
 }
 
-// TestSnapPackageInTheSameApply installs snapd and a snap in one apply,
-// where snapd is not installed yet (Debian, Fedora, EL; EL takes it from
-// EPEL).
+// TestSnapPackageInTheSameApply installs snapd and a snap in one apply (EL
+// takes snapd from EPEL).
 func TestSnapPackageInTheSameApply(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		if h.exists("/usr/bin/snap") {
-			t.Skip("snapd is installed already")
+		if h.os.ID == "ubuntu" {
+			t.Skip("Ubuntu's droplet image has snapd")
 		}
+		h.absent("snapd", "epel-release")
+		snapUpdates(h)
 		snapForget(h, "hello-world")
 		g := h.graph(`
 apt_package "snapd" {
@@ -113,9 +127,6 @@ apt_package "snapd" {
 dnf_package "epel" {
   when = host.os.family == "rhel" && host.os.id != "fedora"
   name = "epel-release"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 dnf_package "snapd" {
   when       = host.os.family == "rhel"
@@ -256,8 +267,9 @@ snap_package "certbot" {
 			t.Fatalf("got %s", got)
 		}
 
-		// snapd drops the null members of an object value: the plan after the
-		// apply is empty all the same.
+		// Values in every form snap set reads, which snapd keeps otherwise
+		// than written, and an object value, whose null members it drops: the
+		// plan after the apply is empty all the same.
 		g = h.graph(`
 snap_package "certbot" {
   name    = "certbot"
@@ -265,6 +277,18 @@ snap_package "certbot" {
   options = {
     "trust-plugin-with-root" = "ok"
     "tend-obj"               = "{\"a\": null, \"b\": 1}"
+    "tend-arr"               = "[1, \"x\", null]"
+    "tend-rate"              = "1.50"
+    "tend-exp"               = "1e2"
+    "tend-zero"              = "007"
+    "tend-str"               = "\"8080\""
+    "tend-lead"              = " 8080"
+    "tend-space"             = " spaced value "
+    "tend-empty"             = ""
+    "tend-eq"                = "a=b"
+    "tend-html"              = "<a&b>"
+    "tend-uni"               = "héllo"
+    "tend-nested.deep.key"   = "v"
   }
 }`)
 		if got := summary(h.apply(g)); got != "snap_package.certbot:create" {
@@ -285,6 +309,20 @@ snap_package "certbot" {
 		h.sh(snapRetry("snap unset certbot trust-plugin-with-root"))
 		snapDrift(t, h, g, "options")
 		h.apply(g)
+		if v, _ := snapGet(h, "certbot", "trust-plugin-with-root"); v != "ok" {
+			t.Fatalf("trust-plugin-with-root: %q", v)
+		}
+
+		// An option inside one that holds a text: snapd's error, and the text
+		// stays.
+		if err := snapApplyErr(h, h.graph(`
+snap_package "certbot" {
+  name    = "certbot"
+  classic = true
+  options = { "trust-plugin-with-root.x" = "1" }
+}`)); err == nil || !strings.Contains(err.Error(), "is not a map") {
+			t.Fatalf("err = %v", err)
+		}
 		if v, _ := snapGet(h, "certbot", "trust-plugin-with-root"); v != "ok" {
 			t.Fatalf("trust-plugin-with-root: %q", v)
 		}

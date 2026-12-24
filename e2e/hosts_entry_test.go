@@ -248,7 +248,7 @@ func TestHostsEntry(t *testing.T) {
 }
 
 func TestHostsEntryAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		heAppend(h, "10.0.0.10\tDB.tend.test # legacy\n10.0.0.11 db.tend.test\n10.0.0.12 x.tend.test db.tend.test\nfd00::10 db.tend.test\n")
 		label := ""
 		if h.selinux() {
@@ -855,6 +855,33 @@ func TestHostsEntrySurvivesReboot(t *testing.T) {
 			if got := h.sh("stat -c %C " + heHosts); !strings.Contains(got, ":net_conf_t:") {
 				t.Fatalf("/etc/hosts label %q", got)
 			}
+		}
+	})
+}
+
+// Without /etc/hosts, an entry makes it; more names, which replace the
+// entry, keep it, and the last entry's removal deletes it.
+func TestHostsEntryMissingFile(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.fixture("mv /etc/hosts /etc/hosts.tend-saved", "mv -f /etc/hosts.tend-saved /etc/hosts")
+		for _, step := range []struct {
+			names []string
+			plan  string
+		}{
+			{[]string{"mf1.tend.test"}, "hosts_entry.mf:create"},
+			{[]string{"mf1.tend.test", "mf2.tend.test"}, "hosts_entry.mf:replace(adopt)"},
+		} {
+			if got := summary(h.apply(h.graph(heEntry("mf", "10.0.0.170", step.names...)))); got != step.plan {
+				t.Fatalf("got %s, want %s", got, step.plan)
+			}
+			want := "644 root root\n10.0.0.170 " + strings.Join(step.names, " ") + "\n"
+			if got := h.sh("stat -c '%a %U %G' /etc/hosts; cat /etc/hosts"); got != want {
+				t.Fatalf("/etc/hosts: %q, want %q", got, want)
+			}
+		}
+		h.apply(h.graph(""))
+		if h.exists(heHosts) {
+			t.Fatalf("/etc/hosts left: %q", h.sh("cat /etc/hosts"))
 		}
 	})
 }

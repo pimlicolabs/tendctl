@@ -173,7 +173,7 @@ mount "x" {
 	})
 }
 
-func TestMountTmpfs(t *testing.T) {
+func TestMountLifecycle(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
 		before := mountFstabSum(h)
@@ -221,6 +221,18 @@ mount "t" {
 		h.apply(g)
 		if got := mountedAt(h, path); len(got) != 1 || got[0] != "tmpfs|tmpfs" {
 			t.Fatalf("mounted: %q", got)
+		}
+
+		// Another filesystem mounted over it by hand: unmounted, and what was
+		// under it is there again, with its files.
+		h.sh("echo kept > " + quote(path+"/f") + " && mount -t ramfs ramfs " + quote(path))
+		mountDrift(t, h, g, "mount.t", "mounted")
+		h.apply(g)
+		if got := mountedAt(h, path); len(got) != 1 || got[0] != "tmpfs|tmpfs" {
+			t.Fatalf("mounted: %q", got)
+		}
+		if got := h.sh("cat " + quote(path+"/f")); got != "kept\n" {
+			t.Fatalf("file: %q", got)
 		}
 
 		// Removing it unmounts it, deletes the line and the mount point.
@@ -339,19 +351,19 @@ func TestMountSourceChange(t *testing.T) {
 		mountSaveFstab(h)
 		a, devA := mountImage(h, "/var/tmp/tend-src-a.img", true)
 		b, devB := mountImage(h, "/var/tmp/tend-src-b.img", true)
-		cfg := func(uuid string) *graph.Graph {
+		cfg := func(source string) *graph.Graph {
 			return h.graph(`
 mount "s" {
   path   = "/mnt/tend-src"
-  source = "UUID=` + uuid + `"
+  source = "` + source + `"
   fstype = "ext4"
 }`)
 		}
-		h.apply(cfg(a))
+		h.apply(cfg("UUID=" + a))
 		if got := mountedAt(h, "/mnt/tend-src"); len(got) != 1 || got[0] != "ext4|"+devA {
 			t.Fatalf("mounted: %q", got)
 		}
-		p := h.apply(cfg(b))
+		p := h.apply(cfg("UUID=" + b))
 		if got := summary(p); got != "mount.s:update" {
 			t.Fatalf("got %s", got)
 		}
@@ -361,8 +373,16 @@ mount "s" {
 		if got := mountedAt(h, "/mnt/tend-src"); len(got) != 1 || got[0] != "ext4|"+devB {
 			t.Fatalf("mounted: %q", got)
 		}
-		if p := h.plan(cfg(b)); !p.Empty() || p.HasDrift() {
+		if p := h.plan(cfg("UUID=" + b)); !p.Empty() || p.HasDrift() {
 			t.Fatalf("plan: %+v", p)
+		}
+
+		// The same device by its label, with a space, which /etc/fstab
+		// escapes: tend finds it mounted already.
+		h.sh("e2label " + devB + " 'tend b' && udevadm settle")
+		h.apply(cfg("LABEL=tend b"))
+		if got := mountedAt(h, "/mnt/tend-src"); len(got) != 1 || got[0] != "ext4|"+devB || !mountHasLine(h, `LABEL=tend\040b /mnt/tend-src ext4 defaults 0 0`) {
+			t.Fatalf("mounted by label: %q, %s", got, h.sh("cat /etc/fstab"))
 		}
 		h.apply(h.graph(""))
 		if got := mountedAt(h, "/mnt/tend-src"); len(got) != 0 || h.exists("/mnt/tend-src") {
@@ -617,8 +637,8 @@ mount "nfs" {
 		// plan stuck on the host, which holds tend's lock.
 		h.fixture("systemd-run --unit=tend-nfs-back --on-active=120 systemctl start nfs-server",
 			"systemctl stop tend-nfs-back.timer 2>/dev/null; true")
-		if out, _ := h.root("timeout -k 5 10 stat /mnt/tend-down >/dev/null 2>&1; echo $?").CombinedOutput(); strings.TrimSpace(string(out)) != "124" {
-			t.Fatalf("a stat of the mount point does not wait for the server (exit %s): the test shows nothing", strings.TrimSpace(string(out)))
+		if out, _ := h.try("timeout -k 5 10 stat /mnt/tend-down >/dev/null 2>&1; echo $?"); strings.TrimSpace(out) != "124" {
+			t.Fatalf("a stat of the mount point does not wait for the server (exit %s): the test shows nothing", strings.TrimSpace(out))
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		start := time.Now()
@@ -925,7 +945,7 @@ mount "nfs" {
 // not even the fstab line that could stop the next boot (Ansible #59183).
 // Containers cannot mount, so it runs there too.
 func TestMountFailureRollsBack(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
 		before := mountFstabSum(h)
 		g := h.graph(`
@@ -993,7 +1013,7 @@ func TestMountInputs(t *testing.T) {
 				t.Errorf("%s: %v, want %q", attrs, err, want)
 			}
 		}
-		// One path, one resource (E2).
+		// One path, one resource.
 		for typ, attrs := range map[string]string{
 			"mount":     `path = "/mnt/tend-dup"` + "\nsource = \"tmpfs\"\nfstype = \"tmpfs\"\nfstab_only = true",
 			"swap_file": `path = "/tend-dup-swap"` + "\nsize = \"1024M\"",
@@ -1262,7 +1282,7 @@ func TestSwapFileAbsentTurnedOff(t *testing.T) {
 // TestSwapFileFailedCreateLeavesNothing: swapon refuses a file on tmpfs,
 // and the Create puts everything back. Containers refuse swapon too.
 func TestSwapFileFailedCreateLeavesNothing(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		mountSaveFstab(h)
 		before, swaps := mountFstabSum(h), h.sh("cat /proc/swaps")
 		g := h.graph(`
@@ -1917,7 +1937,7 @@ mount "` + n + `" {
 
 // TestMountAdoptedPasswordHidden: a CIFS entry written by hand with a
 // password, which a mount moves to credentials=, as Normalize says to:
-// plans and state show the password as its SHA-256 (conventions 3.8).
+// plans and state show the password as its SHA-256.
 func TestMountAdoptedPasswordHidden(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		mountSaveFstab(h)

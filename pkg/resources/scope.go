@@ -70,7 +70,7 @@ func toolScope(c *resource.Ctx, user string) (sc scope, ok bool, err error) {
 }
 
 // needScope is toolScope for Create and Update: a missing user or home is
-// an error with the conventions' messages.
+// an error, with the message every type has for it.
 func needScope(c *resource.Ctx, user string) (scope, error) {
 	sc, exists, ok, err := lookupScope(c, user)
 	switch {
@@ -148,8 +148,8 @@ func (sc scope) resolve(within, p string) (string, error) {
 // which no link on the way may lead out of. A missing one gives nil.
 func (sc scope) openBin() (*os.Root, error) { return sc.open(sc.Bin) }
 
-// command runs name as sc.Owner.Name, root for every user, with E9's
-// clean environment, then env, from the owner's home.
+// command runs name as sc.Owner.Name, root for every user, with the clean
+// environment of resource.Command.User, then env, from the owner's home.
 func (sc scope) command(name string, args []string, env ...string) resource.Command {
 	return resource.Command{Name: name, Args: args, Env: env, User: sc.Owner.Name}
 }
@@ -187,7 +187,7 @@ exec head -c 16777217 -- "$1"`
 
 // lookTool finds a tool: each candidate in first that is an absolute path
 // to a regular file with an execute bit, in order, then name on the
-// agent's PATH (E8), as an absolute path. ok is false when neither has it.
+// agent's PATH, as an absolute path. ok is false when neither has it.
 // Callers run the path it returns.
 func (sc scope) lookTool(name string, first ...string) (path string, ok bool) {
 	for _, p := range first {

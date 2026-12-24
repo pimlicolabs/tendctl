@@ -38,7 +38,7 @@ func fileReplaceContent(t *testing.T, h *host, path, want string) {
 const fileReplaceSSHD = "Port 22\n#PermitRootLogin prohibit-password\nPasswordAuthentication yes\nUsePAM yes\n"
 
 func TestFileReplaceLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		const path = "/etc/tend-replace.conf"
 		fileReplaceFixture(h, path, fileReplaceSSHD)
 		h.sh("chmod 0640 " + path + " && chown daemon:daemon " + path)
@@ -385,7 +385,7 @@ file_replace "missing" {
 }
 
 func TestFileReplaceValidate(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		const path = "/etc/tend-replace-validate.conf"
 		const orig = "PermitRootLogin yes\n"
 		fileReplaceFixture(h, path, orig)
@@ -411,6 +411,33 @@ file_replace "root" {
 			t.Fatalf("got %s", got)
 		}
 		fileReplaceContent(t, h, path, "PermitRootLogin no\n")
+
+		if !h.shared {
+			return // no sudo in the container images
+		}
+		// A real checker of a file only root can read; visudo may look at the
+		// mode too.
+		const sudoers = "/etc/sudoers.d/tend-replace"
+		h.fixture("printf 'Defaults:root !requiretty\\n' > "+sudoers+" && chmod 0440 "+sudoers, "rm -f "+sudoers)
+		tty := func(replacement string) *graph.Graph {
+			return h.graph(`
+file_replace "tty" {
+  path        = "/etc/sudoers.d/tend-replace"
+  regexp      = "^Defaults:root !requiretty$"
+  replacement = "` + replacement + `"
+  validate    = "visudo -cf %s"
+}`)
+		}
+		if err := fileReplaceApplyErr(h, tty("Defaults:root =")); err == nil || !strings.Contains(err.Error(), "validate "+sudoers) {
+			t.Fatalf("visudo: err = %v", err)
+		}
+		fileReplaceContent(t, h, sudoers, "Defaults:root !requiretty\n")
+		h.apply(tty("Defaults:root passwd_tries=2"))
+		fileReplaceContent(t, h, sudoers, "Defaults:root passwd_tries=2\n")
+		if got := h.sh("stat -c '%a %U %G' " + sudoers); got != "440 root root\n" {
+			t.Fatalf("metadata: %q", got)
+		}
+		h.sh("visudo -c")
 	})
 }
 
@@ -451,7 +478,7 @@ file_replace "late" {
 }
 
 func TestFileReplaceLoginDefs(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.fixture("cp -p /etc/login.defs /etc/tend-replace-login.defs",
 			"cat /etc/tend-replace-login.defs > /etc/login.defs && rm -f /etc/tend-replace-login.defs")
 		var label string

@@ -418,7 +418,7 @@ func TestPipxPackageVersionPadded(t *testing.T) {
 }
 
 func TestPipxPackageForEveryUser(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		pipxTool(h)
 		h.user("tester")
 		pipxOptHome(h)
@@ -554,6 +554,34 @@ pipx_package "t" {
 			t.Fatal("tend-pipx-test is left")
 		}
 
+		// A project directory, whose path has a space and whose package a
+		// name pipx writes otherwise; then a newer version in it.
+		const project = pipxWheelDir + "/a project"
+		for _, v := range []struct{ version, action string }{{"1.0", "create"}, {"2.0", "update"}} {
+			h.sh("rm -rf " + quote(project) + " && mkdir " + quote(project) + " && cd " + quote(project) +
+				" && printf '%s' " + quote(`[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "Tend_Pipx.Proj"
+version = "`+v.version+`"
+
+[project.scripts]
+tend-pipx-proj = "tend_pipx_proj:main"
+`) + " > pyproject.toml && printf '%s' " + quote("def main():\n    print(\"tend-pipx-proj "+v.version+"\")\n") + " > tend_pipx_proj.py")
+			if got := summary(h.apply(test("Tend_Pipx.Proj", project, v.version))); got != "pipx_package.t:"+v.action {
+				t.Fatalf("got %s", got)
+			}
+			if got := h.sh("/usr/local/bin/tend-pipx-proj"); got != "tend-pipx-proj "+v.version+"\n" {
+				t.Fatalf("%s: %q", v.version, got)
+			}
+		}
+		h.apply(h.graph(""))
+		if pipxPresent(h, venvs+"tend-pipx-proj") || pipxPresent(h, "/usr/local/bin/tend-pipx-proj") {
+			t.Fatal("tend-pipx-proj is left")
+		}
+
 		// The commands of its dependencies, with include_deps; without, it
 		// has none, and pipx refuses it: what was there stays.
 		meta := func(deps bool) *graph.Graph {
@@ -611,7 +639,7 @@ pipx_package "m" {
 }
 
 func TestPipxPackageRepairs(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		pipxTool(h)
 		h.user("tester")
 		cfg := func(version string) *graph.Graph {
@@ -620,6 +648,16 @@ func TestPipxPackageRepairs(t *testing.T) {
 		h.apply(cfg("0.0.0.2"))
 		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
 		built := pipxBuilt(h, venv)
+		// Under SELinux, a rebuild and what a failed one puts back have the
+		// labels of the first install.
+		labels := func() string {
+			t.Helper()
+			if !h.selinux() {
+				return ""
+			}
+			return h.sh("stat -c '%n %C' /home/tester/.local/bin /home/tester/.local/bin/pycowsay " + venv + " " + venv + "/bin/pycowsay")
+		}
+		installed := labels()
 		works := func() {
 			t.Helper()
 			if got := pipxRecorded(h, venv); got != "pycowsay==0.0.0.2 0.0.0.2 six" {
@@ -630,6 +668,9 @@ func TestPipxPackageRepairs(t *testing.T) {
 			}
 			if pipxBuilt(h, venv) != built {
 				t.Fatalf("built for %s", pipxBuilt(h, venv))
+			}
+			if got := labels(); got != installed {
+				t.Fatalf("labels:\n%s\nwere:\n%s", got, installed)
 			}
 		}
 
@@ -665,9 +706,14 @@ func TestPipxPackageRepairs(t *testing.T) {
 			t.Fatalf("next plan: %s", got)
 		}
 
-		h.apply(h.graph(""))
-		if pipxPresent(h, venv) {
-			t.Fatal("pycowsay is left")
+		// Broken, it is removed all the same, its command too.
+		for _, broken := range []string{"rm " + venv + "/pipx_metadata.json", "ln -sfn /nonexistent " + venv + "/bin/python"} {
+			h.apply(cfg("0.0.0.2"))
+			h.sh(broken)
+			h.apply(h.graph(""))
+			if pipxPresent(h, venv) || pipxPresent(h, "/home/tester/.local/bin/pycowsay") {
+				t.Fatalf("%s: pycowsay is left", broken)
+			}
 		}
 	})
 }
@@ -744,6 +790,7 @@ func TestPipxPackageInTheSameApply(t *testing.T) {
 		if pipxEL(h, "8", "9") {
 			t.Skip("EL8 and EL9 have no pipx package")
 		}
+		h.absent("pipx", "epel-release")
 		// The tool of each family in depends_on: the other family's adds
 		// nothing. EL10's pipx is EPEL's.
 		g := h.graph(`
@@ -781,8 +828,7 @@ pipx_package "cow" {
 		if got := h.sh("stat -c %U /home/tend-dev/.local/bin; /home/tend-dev/.local/bin/pycowsay moo"); !strings.HasPrefix(got, "tend-dev\n") || !strings.Contains(got, "moo") {
 			t.Fatalf("got %q", got)
 		}
-		// The host may have had the packages before: they stay.
-		if got := summary(h.apply(h.graph(removed("apt_package.pipx", "forget") + removed("dnf_package.pipx", "forget") + removed("dnf_package.epel", "forget")))); !strings.Contains(got, "pipx_package.cow:delete") {
+		if got := summary(h.apply(h.graph(""))); !strings.Contains(got, "pipx_package.cow:delete") {
 			t.Fatalf("got %s", got)
 		}
 		if h.exists("/home/tend-dev") {
@@ -861,8 +907,7 @@ pipx_package "d" {
 }
 
 // A rebuild that fails, here as the index is out of reach, puts the
-// environment back as it was: nothing is installed again (conventions
-// 3.11).
+// environment back as it was: nothing is installed again.
 func TestPipxPackageRebuildIndexDown(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		pipxTool(h)
@@ -1269,7 +1314,7 @@ pipx_package "t" {
 // A person's own links to commands in the environment, which pipx did not
 // make, survive a reinstall, as long as what they lead to does.
 func TestPipxPackageKeepsOwnLinks(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		pipxTool(h)
 		pipxWheels(h)
 		pipxOptHome(h)

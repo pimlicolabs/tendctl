@@ -2,10 +2,14 @@ package e2e
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
-	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -13,7 +17,8 @@ import (
 )
 
 // dockerInstall are the commands that install Docker, by image. Each of the
-// distributions has another version.
+// distributions has another version. findutils has the xargs that dockerd needs,
+// which EL8's image lacks.
 func dockerInstall(image string) string {
 	switch name, _, _ := strings.Cut(imageName(image), "-"); name {
 	case "ubuntu":
@@ -24,40 +29,36 @@ func dockerInstall(image string) string {
 		return "dnf install -y -q moby-engine docker-cli docker-compose docker-buildx"
 	}
 	return "curl -fsSo /etc/yum.repos.d/docker-ce.repo https://download.docker.com/linux/centos/docker-ce.repo && " +
-		"dnf install -y -q docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin iptables-nft"
-}
-
-var dockerImages struct {
-	sync.Mutex
-	built map[string]error
+		"dnf install -y -q docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin iptables findutils"
 }
 
 // dockerImage builds an image of image with Docker in it, and what the tests
 // need to pull nothing from Docker Hub, which limits that: a registry and
-// busybox. Docker's build cache keeps it for the next run.
+// busybox. It is named after what it is made from, and stays for the next test.
 func dockerImage(t *testing.T, image string) string {
 	t.Helper()
-	tag := "tend-e2e-docker:" + imageName(image)
-	dockerImages.Lock()
-	err, built := dockerImages.built[tag]
-	if !built {
-		cmd := exec.Command("docker", "build", "-q", "-t", tag, "-")
-		cmd.Stdin = strings.NewReader("FROM " + image + "\nRUN " + dockerInstall(image) + `
+	file := "FROM " + image + "\nRUN " + dockerInstall(image) + `
 COPY --from=registry:2 /bin/registry /usr/local/bin/registry
 COPY --from=busybox:1.37-musl /bin /opt/busybox/bin
-`)
-		var out []byte
-		if out, err = cmd.CombinedOutput(); err != nil {
-			t.Logf("%s", out)
-		}
-		if dockerImages.built == nil {
-			dockerImages.built = map[string]error{}
-		}
-		dockerImages.built[tag] = err
-	}
-	dockerImages.Unlock()
+`
+	tag := fmt.Sprintf("tend-e2e-docker:%s-%.8x", imageName(image), sha256.Sum256([]byte(file)))
+	// One at a time: Docker fails one of two builds that end with the same
+	// image. The tests that want it can be processes of their own.
+	lock, err := os.Create(filepath.Join(os.TempDir(), strings.ReplaceAll(tag, ":", "-")+".lock"))
 	if err != nil {
-		t.Fatalf("build %s: %v", tag, err)
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if exec.Command("docker", "image", "inspect", tag).Run() == nil {
+		return tag
+	}
+	cmd := exec.Command("docker", "build", "-q", "-t", tag, "-")
+	cmd.Stdin = strings.NewReader(file)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build %s: %v: %s", tag, err, out)
 	}
 	return tag
 }

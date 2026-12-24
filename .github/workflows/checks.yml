@@ -1,9 +1,8 @@
-name: ci
+name: checks
 
+# What takes minutes, run for a release. The e2e tests need many hosts and run
+# outside GitHub.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_call:
 
 jobs:
@@ -22,9 +21,7 @@ jobs:
         # Programs that drive tend from a laptop, like perch, embed these packages.
         run: GOOS=darwin go build ./...
       - name: Unit tests
-        run: go test ./pkg/... ./internal/...
-      - name: End-to-end tests (containers of every distribution)
-        run: TEND_E2E=1 go test -timeout 60m -parallel 5 ./e2e/
+        run: go test ./...
 
   site:
     runs-on: ubuntu-24.04

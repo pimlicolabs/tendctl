@@ -93,9 +93,7 @@ func TestSELinuxBooleanInstallsSemanageFirst(t *testing.T) {
 		if !h.selinux() {
 			t.Skip("SELinux is disabled on this host")
 		}
-		if h.root("command -v semanage").Run() == nil {
-			t.Skip("semanage is installed")
-		}
+		h.absent("policycoreutils-python-utils")
 		sbTestBoolean(h)
 		g := h.graph(`
 dnf_package "semanage" {
@@ -166,6 +164,19 @@ func TestSELinuxBooleanLifecycle(t *testing.T) {
 		}
 		if summary(p) != "selinux_boolean.b:update" || sbDiff(p.Changes[0].Diff) != "persistent false -> true" {
 			t.Fatalf("plan: %+v", p.Changes)
+		}
+		h.apply(sbConfig(h, "tend_test", true))
+		if got := sbValues(h, "tend_test"); got != "on/on" {
+			t.Fatalf("semanage: %q", got)
+		}
+
+		// semanage boolean -D by hand drops every stored value and, but for
+		// EL8's, gives the live ones their defaults.
+		h.fixture("semanage export -f /var/tmp/tend-booleans && semanage boolean -D",
+			"semanage import -f /var/tmp/tend-booleans; rm -f /var/tmp/tend-booleans")
+		p = h.plan(sbConfig(h, "tend_test", true))
+		if len(p.Drift) != 1 || !strings.HasPrefix(sbDiff(p.Drift[0].Diff), "persistent true -> false") || summary(p) != "selinux_boolean.b:update" {
+			t.Fatalf("after semanage boolean -D: %s, drift %+v", summary(p), p.Drift)
 		}
 		h.apply(sbConfig(h, "tend_test", true))
 		if got := sbValues(h, "tend_test"); got != "on/on" {

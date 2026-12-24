@@ -145,7 +145,7 @@ authorized_key "alice" {
 }
 
 func TestAuthorizedKeyAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.user("tend-ak")
 		keys := akKeys("tend-ak")
 		// Ansible's existing_authorized_keys, another key, the key with
@@ -701,7 +701,7 @@ authorized_key "k" {
 		for _, bits := range []int{768, 1023} {
 			key := akRSAKey(t, bits)
 			h.sh("echo '" + key + "' > /root/tend-ak-rsa.pub")
-			if out, err := h.root("ssh-keygen -lf /root/tend-ak-rsa.pub").CombinedOutput(); err == nil {
+			if out, err := h.try("ssh-keygen -lf /root/tend-ak-rsa.pub"); err == nil {
 				t.Errorf("%d bits: ssh-keygen -l read it: %s", bits, out)
 			}
 			err := fileBlockLoadErr(h, cfg(key))
@@ -720,7 +720,7 @@ authorized_key "k" {
 }
 
 func TestAuthorizedKeyLogsIn(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		port := "22"
 		if h.family == "debian" {
 			h.install("openssh-server", "openssh-client")
@@ -756,10 +756,10 @@ authorized_key "login" {
 		login := func(id string) string {
 			t.Helper()
 			cmd := "ssh -i " + id + " -p " + port + " -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR tend-ak-login@127.0.0.1 echo in"
-			var out []byte
+			var out string
 			var err error
 			for range 20 { // sshd starting
-				if out, err = h.root(cmd).CombinedOutput(); err == nil || strings.Contains(string(out), "Permission denied") {
+				if out, err = h.try(cmd); err == nil || strings.Contains(out, "Permission denied") {
 					break
 				}
 				time.Sleep(500 * time.Millisecond)
@@ -767,7 +767,7 @@ authorized_key "login" {
 			if err != nil {
 				t.Errorf("login with %s: %v: %s", id, err, out)
 			}
-			return string(out)
+			return out
 		}
 		if out := login("/root/tend-ak-id"); out != "via-tend\n" {
 			t.Fatalf("login: %q", out)
@@ -906,6 +906,23 @@ authorized_key "k" {
 		}
 		if h.exists("/home/tend-ak/.ssh") {
 			t.Fatal("first user's ~/.ssh left")
+		}
+		// The user's home moves: the key is not in the new one, and is added
+		// there. Its removal deletes what tend made there.
+		const moved = "/home/tend-ak-moved"
+		h.fixture("install -d -m 0700 -o tend-ak-2 -g tend-ak-2 "+moved+" && usermod -d "+moved+" tend-ak-2",
+			"usermod -d /home/tend-ak-2 tend-ak-2; rm -rf "+moved)
+		p := h.plan(cfg("tend-ak-2", akECDSA))
+		if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "authorized_key.k:create" {
+			t.Fatalf("home moved: drift %+v, changes %s", p.Drift, summary(p))
+		}
+		h.apply(cfg("tend-ak-2", akECDSA))
+		if got := h.sh("cat " + moved + "/.ssh/authorized_keys"); got != akECDSA+" deploy\n" {
+			t.Fatalf("home moved: authorized_keys %q", got)
+		}
+		h.apply(h.graph(""))
+		if h.exists(moved + "/.ssh") {
+			t.Fatal("the new home's ~/.ssh left")
 		}
 	})
 }

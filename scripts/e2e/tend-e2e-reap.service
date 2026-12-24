@@ -1,0 +1,18 @@
+# Deletes the droplets that killed runs of scripts/e2e left, and the builders
+# that no run has used for half an hour. To install, from a checkout:
+#
+#   go build -o ~/.local/bin/tend-e2e ./scripts/e2e
+#   cp scripts/e2e/tend-e2e-reap.* ~/.config/systemd/user/
+#   systemctl --user enable --now tend-e2e-reap.timer
+#   loginctl enable-linger        # so that it also runs while you are signed out
+#
+# What it did: journalctl --user -u tend-e2e-reap
+# To stop it: systemctl --user disable --now tend-e2e-reap.timer
+[Unit]
+Description=Delete what killed e2e runs left, and idle builders
+
+[Service]
+Type=oneshot
+# doctl can be a snap, which a user service does not have on its PATH.
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/snap/bin
+ExecStart=%h/.local/bin/tend-e2e reap

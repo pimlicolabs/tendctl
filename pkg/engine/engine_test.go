@@ -2308,6 +2308,18 @@ func TestDriftUnderTheStoredSpec(t *testing.T) {
 	}
 	f.apply(attrRes(t, "v2", []string{"y"}))
 
+	// One the new spec stops managing is drift, told once: nothing puts it
+	// back, and the apply settles it.
+	f.attrs["k1"] = []string{"z"}
+	p = f.apply(attrRes(t, "v2", nil))
+	if len(p.Drift) != 1 || diffs(p.Drift[0].Diff) != "attributes [y] -> [z]" || !p.Empty() {
+		t.Fatalf("stop managing after a change by hand: %+v", p)
+	}
+	if p := f.plan(attrRes(t, "v2", nil)); !p.Empty() || p.HasDrift() || !reflect.DeepEqual(f.attrs["k1"], []string{"z"}) {
+		t.Fatalf("not settled: %+v, attrs %v", p, f.attrs)
+	}
+	f.apply(attrRes(t, "v2", []string{"y"}))
+
 	// A stored spec that no longer decodes, or cannot be read: the drift is
 	// read under the new spec, as before.
 	setStoredSpec := func(spec string) {
@@ -2530,6 +2542,7 @@ func TestNeedsComeFirst(t *testing.T) {
 	// The needed resource first, directly or through another, or as a
 	// trigger; or not in the config at all.
 	other := res(t, "o", "o", "v")
+	inst := res(t, `g["x"]`, "g-x", "v")
 	triggered := user
 	triggered.TriggeredBy = []string{"kv.g"}
 	for _, rs := range [][]graph.Resource{
@@ -2537,10 +2550,17 @@ func TestNeedsComeFirst(t *testing.T) {
 		{group, after(user, "kv.o"), after(other, "kv.g")},
 		{triggered, group},
 		{user, res(t, "g2", "g-y", "v")},
+		// An instance of a for_each block, by its address or the block's.
+		{after(user, `kv.g["x"]`), inst},
+		{after(user, "kv.g"), inst},
 	} {
 		if err := plan(rs...); err != nil {
 			t.Fatalf("%v: %v", rs, err)
 		}
+	}
+	// Another instance of the block is not enough.
+	if err := plan(after(user, `kv.g["y"]`), inst, res(t, `g["y"]`, "g-y", "v")); err == nil || err.Error() != `kv.u must come after kv.g["x"], its group: refer to it or list it in depends_on` {
+		t.Fatalf("err = %v", err)
 	}
 	// Removal then goes in reverse: the needing resource first.
 	f.apply(after(user, "kv.g"), group)

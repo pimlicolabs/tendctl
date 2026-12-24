@@ -197,7 +197,7 @@ func TestHostnameSurvivesReboot(t *testing.T) {
 // A failed create leaves the names as they were: in a container, which
 // systemd does not run, and on a droplet whose hostnamed is masked.
 func TestHostnameFailedCreateLeavesNothing(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		want := regexp.MustCompile(`systemd does not run this host: hostname sets the names through systemd-hostnamed`)
 		if h.shared {
 			// systemctl mask --runtime, which systemd 239 cannot undo:

@@ -179,7 +179,7 @@ internal/cli   the CLI: flags and rendering only
 internal/docs  generates the documentation's reference pages from the code
 site/          the website: a landing page, and the documentation in site/docs
 e2e/           end-to-end tests on containers and droplets of every distribution
-scripts/       sandbox droplets for testing, and building providers
+scripts/       the runner of the e2e tests, and building providers
 ```
 
 The SDK is the product: everything the CLI does is a call into `pkg/`.
@@ -201,37 +201,15 @@ agent. To manage a host of another architecture, build for it and pass
 ## Testing
 
 ```sh
-go test ./pkg/... ./internal/... ./providers/... # unit tests
-TEND_E2E=1 go test -timeout 60m ./e2e/ # containers of five distributions (needs Docker)
+go test ./...                          # unit tests
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
+go run ./scripts/e2e affected          # the e2e tests that your change needs: up to 12 minutes
+go run ./scripts/e2e                   # all of them: about 20 minutes and $2.50
 ```
 
-The e2e tests run on containers of `ubuntu:24.04`, `debian:13`, `fedora:45`,
-`rockylinux/rockylinux:9` and `almalinux:10`, in parallel; `TEND_E2E_IMAGES`
-picks some, comma-separated. A test that only one family has, or that needs
-a real host, says so with `onHosts`. The Docker provider's tests run a Docker
-of their own in privileged containers, made from an image that the first run
-builds for each distribution.
-
-Containers do not run systemd, load kernel modules or mount filesystems.
-Every test, including those but not the Docker provider's, runs on a sandbox
-droplet of any image:
-
-```sh
-SANDBOX_IMAGE=rockylinux-9-x64 scripts/sandbox test tend-dev-1 -run TestSystemd
-```
-
-`scripts/sandbox test` creates the droplet, runs the tests on it alone, and
-destroys it. To keep one for a while, `scripts/sandbox up tend-dev-1` prints
-its address (a "dev" user with password sudo), and the tests run on it with:
-
-```sh
-TEND_E2E=1 TEND_E2E_IMAGES=none TEND_E2E_SSH=dev@<address> \
-  TEND_E2E_SSH_OPTIONS="-i $HOME/.ssh/tend-sandbox -o UserKnownHostsFile=$HOME/.config/tend-sandbox/known_hosts" \
-  TEND_E2E_SUDO_PASSWORD=$(cat ~/.config/tend-sandbox/password) \
-  go test ./e2e/
-scripts/sandbox down tend-dev-1
-```
+The e2e tests run on machines that `scripts/e2e` makes at DigitalOcean, and removes.
+[e2e/README.md](e2e/README.md) says how to write one, which command to use when, and how
+to read the result.
 
 Lint: `gofmt -l . && go vet ./...`.
 
@@ -247,9 +225,11 @@ description or example, or a config in the documentation does not load.
 
 ## Releases
 
-Push a tag such as `v0.1.0`. CI tests it and publishes static binaries,
-`tend-linux-amd64` and `tend-linux-arm64`, with `SHA256SUMS`, as a GitHub
-release.
+Run the e2e tests on the commit first, with `go run ./scripts/e2e -on all`, which
+is red for a flaky test too: nothing runs them for you. Then push a tag such as
+`v0.1.0`. GitHub runs the lint, the unit tests and the website's build, and
+publishes static binaries, `tend-linux-amd64` and `tend-linux-arm64`, with
+`SHA256SUMS`, as a GitHub release.
 
 ## License
 

@@ -67,7 +67,7 @@ git_config "helper" {
 }
 
 func TestDownload(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		const url = "https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.x86_64"
 		const sum = "8a217c968aba172e0dbf3f34447218dc015bc4d5e59bf51db2f2cd12b7be4f55"
 		// Some images have no CA certificates; real hosts do.
@@ -139,7 +139,7 @@ download "ttyd" {
 	})
 }
 
-func TestAptRepositoryAndPackages(t *testing.T) {
+func TestAptRepositoryLifecycle(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
 		key, err := os.ReadFile("testdata/github-cli.asc")
 		if err != nil {

@@ -14,27 +14,30 @@ import (
 )
 
 // cronUser makes tend-cron, the user whose crontab the tests change. On a
-// shared host its crontab goes before the user does, should a failed test
-// leave one, and so do its processes: on the RHEL family, crond's PAM
-// session starts the user's systemd manager when a job runs, and userdel
-// refuses a user who has processes.
+// shared host its crontab goes before the user does, should a test leave
+// one, also where crontab is gone, and so do its processes: on the RHEL
+// family, crond's PAM session starts the user's systemd manager when a job
+// runs, and userdel refuses a user who has processes.
 func cronUser(h *host) {
 	h.t.Helper()
 	h.user("tend-cron")
-	h.fixture("true", `d=$(mktemp -d); XDG_CACHE_HOME=$d crontab -r -u tend-cron 2>/dev/null; rm -rf $d
+	h.fixture("true", "rm -f "+cronSpoolOf(h, "tend-cron")+`
 loginctl terminate-user tend-cron 2>/dev/null
 for i in $(seq 60); do pgrep -u tend-cron >/dev/null || break; sleep 0.5; done; true`)
 }
 
-// installCron installs crontab outside tend: cron on the Debian family,
-// cronie on the RHEL family.
+// cronPackage is the package that holds crontab on the host's family.
+func cronPackage(h *host) string {
+	if h.family == "rhel" {
+		return "cronie"
+	}
+	return "cron"
+}
+
+// installCron installs crontab outside tend.
 func installCron(h *host) {
 	h.t.Helper()
-	if h.family == "debian" {
-		h.install("cron")
-	} else {
-		h.install("cronie")
-	}
+	h.install(cronPackage(h))
 }
 
 // crontabOf is a user's crontab as crontab -l prints it.
@@ -46,8 +49,8 @@ func crontabOf(h *host, user string) string {
 // noCrontab fails the test unless user has no crontab.
 func noCrontab(t *testing.T, h *host, user string) {
 	t.Helper()
-	out, err := h.root("crontab -l -u " + user).CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "no crontab for "+user) {
+	out, err := h.try("crontab -l -u " + user)
+	if err == nil || !strings.Contains(out, "no crontab for "+user) {
 		t.Fatalf("crontab of %s: %v: %s", user, err, out)
 	}
 }
@@ -116,11 +119,10 @@ func forgetAdopted(p *engine.Plan) string {
 // TestCronJobRuns: cron runs the job a cron_job writes, with the variable
 // a cron_env sets, as the user; and root's job in an /etc/cron.d file. On
 // a droplet one apply installs cron, writes the jobs and starts the
-// service; containers run no init, so the daemon starts by hand. It comes
-// first, so that on a droplet without cron (Fedora's) the apply installs
-// it, before the other tests install it by hand.
+// service; containers run no init, so the daemon starts by hand.
 func TestCronJobRuns(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+		h.absent(cronPackage(h))
 		cronUser(h)
 		h.fixture("true", "rm -f /root/tend-cron-root")
 		src := cronPackages + `
@@ -153,8 +155,7 @@ systemd_service "cron" {
 }
 `
 		}
-		p := h.apply(h.graph(src))
-		t.Logf("apply: %s", summary(p))
+		h.apply(h.graph(src))
 		if !h.shared {
 			if h.family == "rhel" {
 				// crond's PAM account check fails in a container.
@@ -181,7 +182,7 @@ systemd_service "cron" {
 			}
 		}
 
-		h.apply(h.graph(forgetAdopted(p)))
+		h.apply(h.graph(""))
 		for _, path := range []string{cronSpoolOf(h, "tend-cron"), "/etc/cron.d/tend-canary"} {
 			if h.exists(path) {
 				t.Errorf("%s is left", path)
@@ -191,7 +192,7 @@ systemd_service "cron" {
 }
 
 func TestCronJobLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		installCron(h)
 		cronUser(h)
 		src := func(schedule string) string {
@@ -276,6 +277,25 @@ cron_job "backup" {
 		if got := h.sh("ls /root/.cache/crontab /home/*/.cache/crontab 2>/dev/null | grep tend-cron; true"); got != "" {
 			t.Fatalf("crontab's backups: %s", got)
 		}
+
+		// Another user: the job moves to their crontab, and the rest of the
+		// old one stays.
+		h.user("tend-cron2")
+		const other = "0 0 31 2 * true\n"
+		byHand(h, setCrontab("tend-cron", other))
+		h.apply(cfg("0 0 31 2 *"))
+		moved := h.graph(strings.Replace(src("0 0 31 2 *"), `"tend-cron"`, `"tend-cron2"`, 1))
+		if got := summary(h.apply(moved)); got != "cron_job.backup:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != other {
+			t.Fatalf("tend-cron's crontab: %q", got)
+		}
+		if got := crontabOf(h, "tend-cron2"); got != "# tend: backup\n0 0 31 2 * "+job {
+			t.Fatalf("tend-cron2's crontab: %q", got)
+		}
+		h.apply(h.graph(""))
+		noCrontab(t, h, "tend-cron2")
 	})
 }
 
@@ -547,6 +567,8 @@ func TestCronJobInALoadedCrontab(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		installCron(h)
 		cronUser(h)
+		// cronie 1.6 and later keep a backup of what the exec replaces.
+		h.fixture("true", "rm -f /root/.cache/crontab/crontab.tend-cron.bak")
 		cfg := func(table, hour string) *graph.Graph {
 			return h.graph(`
 file "cron" {
@@ -1038,16 +1060,10 @@ cron_env "m" {
 
 // TestCronJobNeedsCron: without crontab, the plan creates the job and the
 // apply fails, leaving nothing; with the package in depends_on, one apply
-// installs it and writes the job. Containers only: a droplet may have
-// crontab already.
+// installs it and writes the job.
 func TestCronJobNeedsCron(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		if h.shared {
-			t.Skip("needs a host without crontab: a container")
-		}
-		if h.root("command -v crontab").Run() == nil {
-			t.Fatal("the image has crontab")
-		}
+		h.absent(cronPackage(h))
 		cronUser(h)
 		const job = `
 cron_job "backup" {
@@ -1086,13 +1102,13 @@ cron_job "backup" {
 		// needs crontab back. Debian 13's apt puts cronie in cron's place,
 		// so this runs on the RHEL family.
 		if h.family == "rhel" {
-			h.sh("dnf remove -y -q cronie >/dev/null")
+			h.absent(cronPackage(h))
 			g := h.graph("")
 			_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
 			if want := `crontab is needed to remove cron_job "tend-cron: backup": remove it before the cron or cronie package (depends_on), or forget it with a removed block (on_remove = "forget")`; err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("err = %v", err)
 			}
-			h.install("cronie")
+			installCron(h)
 		}
 		h.apply(h.graph(""))
 		if h.exists(cronSpoolOf(h, "tend-cron")) {
@@ -1111,9 +1127,9 @@ cron_job "backup" {
 func TestCronJobRemovedOnceCronIsBack(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		cronUser(h)
-		pkg, remove := "apt_package.cron", "DEBIAN_FRONTEND=noninteractive apt-get remove -y -q cron >/dev/null"
+		pkg := "apt_package.cron"
 		if h.family == "rhel" {
-			pkg, remove = "dnf_package.cronie", "dnf remove -y -q cronie >/dev/null"
+			pkg = "dnf_package.cronie"
 		}
 		first := h.apply(h.graph(cronPackages + `
 cron_job "backup" {
@@ -1123,7 +1139,7 @@ cron_job "backup" {
   command    = "true"
   depends_on = [apt_package.cron, dnf_package.cronie]
 }`))
-		h.sh(remove)
+		h.absent(cronPackage(h))
 		if !h.exists(cronSpoolOf(h, "tend-cron")) {
 			t.Fatal("the crontab went with the package")
 		}
@@ -1155,7 +1171,7 @@ cron_job "backup" {
   command    = "true"
   depends_on = [apt_package.cron, dnf_package.cronie, directory.d]
 }`))
-		h.sh(remove)
+		h.absent(cronPackage(h))
 		if got := summary(h.apply(h.graph(log("") + removed("directory.d", "forget")))); got != pkg+":create cron_job.backup:delete directory.d:forget exec.log:trigger" {
 			t.Fatalf("got %s", got)
 		}
@@ -1189,7 +1205,7 @@ cron_job "backup" {
 }`)
 		}
 		h.apply(job("delete"))
-		h.sh("dnf remove -y -q cronie >/dev/null")
+		h.absent("cronie")
 		failedApply(t, h, h.graph(""))
 		if got := summary(h.plan(h.graph(removed("cron_job.backup", "forget")))); got != "cron_job.backup:forget" {
 			t.Fatalf("got %s", got)
@@ -1218,7 +1234,7 @@ cron_job "other" {
   command    = "false"
   depends_on = [cron_job.backup]
 }`))
-		h.sh("dnf remove -y -q cronie >/dev/null")
+		h.absent("cronie")
 		failedApply(t, h, h.graph(removed("cron_job.backup", "forget")))
 		if got := summary(h.plan(h.graph(""))); got != "cron_job.other:delete cron_job.backup:forget" {
 			t.Fatalf("got %s", got)
@@ -1273,6 +1289,41 @@ file_line "allow" {
 		}
 		if got := h.sh("cat /etc/cron.allow"); got != "root\n" {
 			t.Fatalf("cron.allow: %q", got)
+		}
+	})
+}
+
+// TestCronJobBesideALineCrontabRefuses: crontab installs a crontab whole, so
+// a wrong line that someone wrote into the spool file fails the apply with
+// crontab's message, and the crontab stays as it is.
+func TestCronJobBesideALineCrontabRefuses(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		installCron(h)
+		cronUser(h)
+		byHand(h, setCrontab("tend-cron", "0 0 31 2 * true\n"))
+		// Without O_CREAT, which protected_regular refuses root in Debian's
+		// sticky spool directory.
+		h.sh("echo '61 0 31 2 * bad' | dd of=" + cronSpoolOf(h, "tend-cron") + " oflag=append conv=notrunc,nocreat status=none")
+		before := crontabOf(h, "tend-cron")
+		if !strings.HasSuffix(before, "\n61 0 31 2 * bad\n") {
+			t.Fatalf("fixture: %q", before)
+		}
+		g := h.graph(`
+cron_job "j" {
+  name     = "j"
+  user     = "tend-cron"
+  schedule = "0 0 30 2 *"
+  command  = "true"
+}`)
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), "bad minute") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := crontabOf(h, "tend-cron"); got != before {
+			t.Fatalf("crontab: %q, was %q", got, before)
+		}
+		editCrontab(h, "tend-cron", "/bad$/d")
+		if got := summary(h.apply(g)); got != "cron_job.j:create" {
+			t.Fatalf("without the line: %s", got)
 		}
 	})
 }

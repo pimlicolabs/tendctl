@@ -208,7 +208,7 @@ func dnfRepoAbsent(h *host, name string) {
 // apply; removing it deletes its files and takes its key out of the
 // keyring.
 func TestDnfRepository(t *testing.T) {
-	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+	onHosts(t, rhelDropletToo, func(t *testing.T, h *host) {
 		before := dnfRepoKeyring(h)
 		cfg := dnfRepoGraph(t, h, `
 dnf_repository "gh_cli" {
@@ -749,11 +749,11 @@ dnf_repository "exp" {
 }`, "old.asc", old, "new.asc", renewed)
 		}
 		h.apply(cfg("old.asc"))
-		if out, err := h.root("dnf -y install tend-exp-test 2>&1").CombinedOutput(); err == nil {
+		if out, err := h.try("dnf -y install tend-exp-test"); err == nil {
 			t.Fatalf("installed with the expired copy:\n%s", out)
 		}
 		h.apply(cfg("new.asc"))
-		out, err := h.root("dnf -y install tend-exp-test 2>&1").CombinedOutput()
+		out, err := h.try("dnf -y install tend-exp-test")
 		h.root("rpm -e tend-exp-test").Run()
 		h.apply(h.graph(""))
 		if err != nil {
@@ -938,8 +938,8 @@ dnf_repository "rev" {
   key  = file("`+key+`")
 }`, "live.asc", live, "revoked.asc", revoked)
 		}
-		install := func() ([]byte, error) {
-			out, err := h.root("dnf -y install tend-rev-test 2>&1").CombinedOutput()
+		install := func() (string, error) {
+			out, err := h.try("dnf -y install tend-rev-test")
 			h.root("rpm -e tend-rev-test").Run()
 			return out, err
 		}

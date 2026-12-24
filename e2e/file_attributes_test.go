@@ -399,6 +399,70 @@ file "f" {
 	})
 }
 
+// TestFileAttributesAppendOnly: what a person appends is drift, and tend
+// passes from each lock to the other, to both and to none, with the content
+// and mode changed under them.
+func TestFileAttributesAppendOnly(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const path = "/srv/tend-append-file"
+		attrFlags(h, "/")
+		h.fixture("true", "chattr -ia "+path+" 2>/dev/null; rm -f "+path)
+		cfg := func(content, mode, attrs string) *graph.Graph {
+			return h.graph(`
+file "f" {
+  path    = "` + path + `"
+  content = "` + content + `"
+  mode    = "` + mode + `"` + attrLine(attrs) + `
+}`)
+		}
+		file := func(want string) {
+			t.Helper()
+			if got := h.sh("stat -c %a " + path + "; cat " + path); got != want {
+				t.Fatalf("file: %q, want %q", got, want)
+			}
+		}
+		log := cfg("one", "0644", `["append_only"]`)
+		if got := summary(h.apply(log)); got != "file.f:create" {
+			t.Fatalf("got %s", got)
+		}
+		attrCheck(h, path, "a", "i")
+		h.sh("printf more >> " + path)
+		if p := h.plan(log); len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "sha256" || summary(p) != "file.f:update" {
+			t.Fatalf("drift %+v, changes %s", p.Drift, summary(p))
+		}
+		h.apply(log)
+		attrCheck(h, path, "a", "i")
+		file("644\none")
+
+		if got := attrDiff(h.apply(cfg("one", "0644", `["immutable"]`)).Changes[0].Diff); got != "attributes [append_only] -> [immutable]" {
+			t.Fatalf("got %s", got)
+		}
+		attrCheck(h, path, "i", "a")
+		both := cfg("two", "0600", `["append_only", "immutable"]`)
+		h.apply(both)
+		attrCheck(h, path, "ia", "")
+		file("600\ntwo")
+
+		// One of the two lifted by hand.
+		h.sh("chattr -ia " + path + " && chattr +i " + path)
+		if p := h.plan(both); len(p.Drift) != 1 || attrDiff(p.Drift[0].Diff) != "attributes [immutable append_only] -> [immutable]" {
+			t.Fatalf("drift %+v", p.Drift)
+		}
+		h.apply(both)
+		attrCheck(h, path, "ia", "")
+
+		h.apply(cfg("three", "0644", `["nodump"]`))
+		attrCheck(h, path, "d", "ia")
+		file("644\nthree")
+
+		h.apply(log)
+		h.apply(h.graph(""))
+		if h.exists(path) {
+			t.Fatal("file not deleted")
+		}
+	})
+}
+
 func TestFileAttributesImmutableAdopted(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		const path = "/etc/tend-immutable"

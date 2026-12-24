@@ -489,7 +489,7 @@ func TestSupervisorProgramGuard(t *testing.T) {
 		}
 	}
 
-	// The program's directory missing: the conventions' missing parent.
+	// The program's directory missing: the message for a missing parent.
 	l := setup(t, relative, nil)
 	if err := os.Remove(l.Dir); err != nil {
 		t.Fatal(err)

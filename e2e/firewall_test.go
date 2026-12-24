@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,22 +35,21 @@ func fwInstalled(h *host) bool {
 }
 
 // fwInstall installs the host's firewall tool, as a fixture: removed,
-// with its configuration, after the test when the test installed it. It
-// reports whether it did.
-func fwInstall(h *host) bool {
+// with its configuration, after the test when the test installed it.
+func fwInstall(h *host) {
 	h.t.Helper()
 	if fwInstalled(h) {
-		return false
+		return
 	}
 	switch h.family {
 	case "debian":
 		h.fixture(aptWait+"w apt-get update -q >/dev/null && w apt-get install -y -q ufw >/dev/null",
 			aptWait+"w apt-get purge -y -q ufw >/dev/null; rm -rf /etc/ufw")
 	default:
+		kmModulesExtra(h)
 		h.fixture("dnf install -y -q firewalld >/dev/null",
 			"systemctl disable --now firewalld >/dev/null 2>&1; dnf remove -y -q firewalld >/dev/null; rm -rf /etc/firewalld")
 	}
-	return true
 }
 
 // fwdRunning reports whether firewalld runs.
@@ -189,13 +189,22 @@ func fwLoadErr(h *host, src string) string {
 	return ""
 }
 
+// fwAbsent removes the host's firewall tool for a test that installs it.
+// Ubuntu's droplet image has ufw, which other tests need: it skips there.
+func fwAbsent(h *host) {
+	h.t.Helper()
+	if h.shared && h.os.ID == "ubuntu" {
+		h.t.Skip("Ubuntu's droplet image has ufw")
+	}
+	h.absent("ufw", "firewalld")
+}
+
 // TestFirewallInstallsToolFirst: the tool and a firewall_port in one
-// apply, through E6's cross-family depends_on.
+// apply, through a depends_on that names each family's tool.
 func TestFirewallInstallsToolFirst(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		if fwInstalled(h) {
-			t.Skip("the firewall's tool is installed")
-		}
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+		fwAbsent(h)
+		kmModulesExtra(h)
 		// dnf_package's removal takes along the dependencies nothing needs,
 		// ipset among them, whose %preun refuses while the kernel has xt_set
 		// loaded and rmmod fails: always in a container on a host that
@@ -244,10 +253,10 @@ firewall_port "telnet" {
 	})
 }
 
-// TestFirewallPortSaved: ports saved with the firewall off, as on
+// TestFirewallPortLifecycle: ports saved with the firewall off, as on
 // containers, or through a running firewalld on a droplet.
-func TestFirewallPortSaved(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+func TestFirewallPortLifecycle(t *testing.T) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		fwInstall(h)
 		// A rule made by hand, with a comment on ufw.
 		pre := rich("8081", "tcp", "")
@@ -451,9 +460,8 @@ firewall_port "smtp6" {
 // are purged.
 func TestFirewallPortToolRemovedByHand(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		if !fwInstall(h) {
-			t.Skip("the firewall's tool was installed before: the test would remove it")
-		}
+		fwAbsent(h)
+		fwInstall(h)
 		h.apply(h.graph(`
 firewall_port "telnet" {
   port = 23
@@ -877,7 +885,7 @@ func fwOff(h *host) {
 	}
 	h.fixture(off, strings.Join(append(undo, "true"), " && "))
 	h.t.Cleanup(func() {
-		if out, err := h.root(off).CombinedOutput(); err != nil {
+		if out, err := h.try(off); err != nil {
 			h.t.Errorf("turn the firewall off: %v: %s", err, out)
 		}
 	})
@@ -931,11 +939,28 @@ func fwWantOff(h *host) {
 
 // fwLive reports whether a running firewall holds the rule for a TCP port
 // from anywhere: in ufw's IPv4 chain, or among firewalld's runtime rules.
-func fwLive(h *host, port string) bool {
-	if h.family == "debian" {
-		return h.root("iptables -C ufw-user-input -p tcp --dport "+port+" -j ACCEPT").Run() == nil
+func fwLive(h *host, port string) bool { return fwLiveFrom(h, port, "tcp", "") }
+
+// fwLiveFrom is fwLive for a port or a range of any protocol, from source
+// unless that is empty.
+func fwLiveFrom(h *host, port, proto, source string) bool {
+	if h.family != "debian" {
+		return h.root("firewall-cmd --query-rich-rule='"+rich(port, proto, source)+"'").Run() == nil
 	}
-	return h.root("firewall-cmd --query-rich-rule='"+rich(port, "tcp", "")+"'").Run() == nil
+	rule := "iptables -C ufw-user-input"
+	if strings.Contains(source, ":") {
+		rule = "ip6tables -C ufw6-user-input"
+	}
+	if source != "" {
+		rule += " -s " + source
+	}
+	rule += " -p " + proto
+	if from, to, ok := strings.Cut(port, "-"); ok {
+		rule += " -m multiport --dports " + from + ":" + to
+	} else {
+		rule += " --dport " + port
+	}
+	return h.root(rule+" -j ACCEPT").Run() == nil
 }
 
 // fwSSH is the firewall_port for ssh, which the firewall depends on: a
@@ -1065,6 +1090,70 @@ firewall_port "https" {
 		fwWantOn(h)
 		if fwLive(h, "443") || !fwLive(h, "22") {
 			t.Fatal("443 is still live, or 22 is not")
+		}
+	})
+}
+
+// TestFirewallPortReplacedWhileOn: each attribute of a port changed while the
+// firewall runs: the new rule is saved and live, the old one neither. The ssh
+// port widened to a range and back never leaves ssh without a rule, so it is
+// let through.
+func TestFirewallPortReplacedWhileOn(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		fwInstall(h)
+		fwOff(h)
+		ssh, _ := fwSSH(fwRules(h))
+		on := ssh + `
+firewall "fw" {
+  depends_on = [firewall_port.ssh]
+}
+`
+		h.apply(h.graph(on))
+		before := fwRules(h)
+		cfg := func(port, proto, source string) string {
+			return fmt.Sprintf("firewall_port \"p\" {\n  port     = %q\n  protocol = %q\n  source   = %q\n}\n", port, proto, source)
+		}
+		type rule struct{ port, proto, source string }
+		rules := []rule{
+			{"8443", "tcp", "10.0.0.0/8"},
+			{"8444", "tcp", "10.0.0.0/8"},
+			{"8444", "udp", "10.0.0.0/8"},
+			{"8444-8450", "udp", "10.0.0.0/8"},
+			{"8444-8450", "udp", "192.0.2.0/24"},
+		}
+		if h.family != "debian" || ufwIPv6(h) {
+			rules = append(rules, rule{"8444-8450", "udp", "2001:db8::/32"})
+		}
+		for i, r := range rules {
+			want := "firewall_port.p:replace"
+			if i == 0 {
+				want = "firewall_port.p:create"
+			}
+			if got := summary(h.apply(h.graph(on + cfg(r.port, r.proto, r.source)))); got != want {
+				t.Fatalf("%v: got %s", r, got)
+			}
+			saved := rich(r.port, r.proto, r.source)
+			if h.family == "debian" {
+				saved = tuple(r.proto, strings.ReplaceAll(r.port, "-", ":"), r.source)
+			}
+			wantRules(h, before, []string{saved})
+			if !fwLiveFrom(h, r.port, r.proto, r.source) {
+				t.Fatalf("%v is not live", r)
+			}
+			if i > 0 && fwLiveFrom(h, rules[i-1].port, rules[i-1].proto, rules[i-1].source) {
+				t.Fatalf("%v is still live after %v", rules[i-1], r)
+			}
+		}
+		h.apply(h.graph(on))
+
+		for _, c := range []struct{ port, old string }{{"21-23", "22"}, {"22", "21-23"}} {
+			if got := summary(h.apply(h.graph(strings.Replace(on, "port = 22", `port = "`+c.port+`"`, 1)))); got != "firewall_port.ssh:replace" {
+				t.Fatalf("ssh on %s: got %s", c.port, got)
+			}
+			fwWantOn(h)
+			if !fwLive(h, c.port) || fwLive(h, c.old) {
+				t.Fatalf("ssh on %s: live %v, %s live %v", c.port, fwLive(h, c.port), c.old, fwLive(h, c.old))
+			}
 		}
 	})
 }
@@ -1348,7 +1437,7 @@ file "note" {
 // applies. A replaced rule goes in one, after the new one is there, also
 // when sshd moves to its port in the same apply.
 func TestFirewallPortRemovalsKeepSSHOpen(t *testing.T) {
-	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+	onHosts(t, rhelDropletToo, func(t *testing.T, h *host) {
 		fwInstall(h)
 		if h.shared {
 			fwOff(h)
@@ -1522,7 +1611,7 @@ firewall "fw" {
 // route is in a zone other than the default one, that zone's rules decide
 // whether firewalld is turned on, or reloaded.
 func TestFirewalldOtherZoneKeepsSSHOpen(t *testing.T) {
-	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+	onHosts(t, rhelDropletToo, func(t *testing.T, h *host) {
 		fwInstall(h)
 		if h.shared {
 			fwOff(h)

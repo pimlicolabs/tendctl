@@ -172,6 +172,7 @@ archive %q {
 // each file's SHA-256 and path, in byte order.
 func archiveListing(h *host, dir string) string {
 	h.t.Helper()
+	h.findutils()
 	return h.sh("cd " + dir + " && stat -c '%a %U %G' . && find . -mindepth 1 -printf '%P %y %m %u %g -> %l\\n' | sed 's/ -> $//' | LC_ALL=C sort && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2")
 }
 
@@ -202,6 +203,7 @@ func changedDrift(p *engine.Plan, addr string) []string {
 
 func TestArchiveLifecycle(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		const dir = "/opt/tend-e2e-app"
 		v1, v1sum := putArchive(h, "app-1.tgz", gzipOf(tarOf(t, []archiveEntry{
 			{name: "app-1.0/bin/tool", mode: 0o755, body: "#!/bin/sh\necho 1.0\n"},
@@ -243,18 +245,25 @@ share/other.txt f 644 daemon daemon
 			t.Fatalf("manifest mode %s", got)
 		}
 
-		// Changes by hand are drift, each named; the apply puts them back.
-		h.sh("cd " + dir + " && echo more >> share/doc.txt && rm bin/tool && chmod 0700 share && chown root:root share/other.txt")
+		// Changes by hand are drift, each named; the apply puts them back,
+		// and writes nothing through a link in a file's place.
+		hostname := h.sh("cat /etc/hostname")
+		h.sh("cd " + dir + " && echo more >> share/doc.txt && rm bin/tool && chmod 0700 share && chown root:root share/other.txt" +
+			" && chmod 0700 . && chown root . && chgrp -h root share/link && ln -sf /etc/hostname lib/tool")
 		p := h.plan(g)
 		if got := summary(p); got != "archive.app:update" {
 			t.Fatalf("got %s", got)
 		}
-		if got, want := changedDrift(p, "archive.app"), []string{"bin/tool: missing", "share: mode", "share/doc.txt: content", "share/other.txt: owner, group"}; !slices.Equal(got, want) {
+		if got, want := changedDrift(p, "archive.app"), []string{".: mode, owner", "bin/tool: missing", "lib/tool: type", "share: mode",
+			"share/doc.txt: content", "share/link: group", "share/other.txt: owner, group"}; !slices.Equal(got, want) {
 			t.Fatalf("drift %q\nwant %q", got, want)
 		}
 		h.apply(g)
 		if got := archiveListing(h, dir); got != listing {
 			t.Fatalf("not put back:\n%s\nwant:\n%s", got, listing)
+		}
+		if got := h.sh("cat /etc/hostname"); got != hostname {
+			t.Fatalf("/etc/hostname: %q, was %q", got, hostname)
 		}
 
 		// What the software writes, and a touch, are no change.
@@ -291,6 +300,7 @@ share/other.txt f 644 daemon daemon
 
 func TestArchiveFormats(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		bz2, err := os.ReadFile("../pkg/resources/testdata/archive-tree.tar.bz2")
 		if err != nil {
 			t.Fatal(err)
@@ -448,6 +458,7 @@ func TestArchiveRejects(t *testing.T) {
 // and what the archive does not have. Only the extracted entries go.
 func TestArchiveAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		const dir = "/opt/tend-e2e-app"
 		h.fixture("mkdir -p "+dir+"/bin "+dir+"/share "+dir+"/conf && cd "+dir+
 			" && printf old > bin/tool && chmod 0700 bin/tool && printf local > conf/local.cfg && chown daemon:daemon .",
@@ -678,6 +689,7 @@ func TestArchiveLinkInPlaceOfDirectory(t *testing.T) {
 // one: the old archive's removal keeps the new one.
 func TestArchiveMovesIntoItself(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		const dir = "/opt/tend-e2e-nest"
 		h.fixture("true", "rm -rf "+dir)
 		src, sum := putArchive(h, "nest.tar", tarOf(t, []archiveEntry{{name: "a", mode: 0o644, body: "a"}}))
@@ -758,18 +770,20 @@ func TestArchiveOddTars(t *testing.T) {
 	})
 }
 
-// TestArchiveKeepsDirectoryLabels (RHEL droplets) gives directories of an
-// archive their own SELinux types, as restorecon gives bin/ bin_t under
-// /opt and chcon a web directory httpd_sys_content_t: a repair leaves the
-// files it does not touch as they are, and what an upgrade puts in a
-// directory gets its type, as tar extracting there gives it.
+// TestArchiveKeepsDirectoryLabels (RHEL droplets): a new archive gets the
+// SELinux type of the directory it is made in. Directories of it then get
+// their own, as restorecon gives bin/ bin_t under /opt and chcon a web
+// directory httpd_sys_content_t: a repair leaves the files it does not touch
+// as they are, and what an upgrade puts in a directory gets its type, as tar
+// extracting there gives it.
 func TestArchiveKeepsDirectoryLabels(t *testing.T) {
 	onHosts(t, hosts{family: "rhel", droplet: true}, func(t *testing.T, h *host) {
 		if !h.selinux() {
 			t.Skip("SELinux is not enabled")
 		}
-		const dir = "/opt/tend-e2e-sel"
-		h.fixture("true", "rm -rf "+dir)
+		const parent = "/opt/tend-e2e-sel"
+		const dir = parent + "/app"
+		h.fixture("mkdir "+parent+" && chcon -t httpd_sys_content_t "+parent, "rm -rf "+parent)
 		v1, s1 := putArchive(h, "sel1.tgz", gzipOf(tarOf(t, []archiveEntry{
 			{name: "app/bin/tool", mode: 0o755, body: "1"},
 			{name: "app/bin/other", mode: 0o755, body: "1"},
@@ -785,6 +799,9 @@ func TestArchiveKeepsDirectoryLabels(t *testing.T) {
 		})))
 		g := h.graph(archiveBlock("s", dir, v1, s1, 1))
 		h.apply(g)
+		if got := h.sh("find " + dir + " -exec stat -c %C {} + | cut -d: -f3 | sort -u"); got != "httpd_sys_content_t\n" {
+			t.Fatalf("a new archive has the types\n%s", got)
+		}
 		h.sh("restorecon -R " + dir)
 		if got := h.sh("stat -c %C " + dir + "/bin/tool"); !strings.Contains(got, ":bin_t:") {
 			t.Fatalf("restorecon gave bin/tool %s", got)
@@ -1011,21 +1028,29 @@ symlink "logs" {
 }
 
 // TestArchiveInADirectoryResource has an archive and a directory at one
-// path: the directory leaves the config, and what the archive put there
-// stays.
+// path, both of a user the same apply makes: the directory leaves the config,
+// and what the archive put there stays.
 func TestArchiveInADirectoryResource(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		const dir = "/opt/tend-e2e-both"
-		h.fixture("true", "rm -rf "+dir)
+		h.fixture("true", "rm -rf "+dir+"; userdel tend-e2e-app 2>/dev/null || true")
 		src, sum := putArchive(h, "both.tar", tarOf(t, []archiveEntry{{name: "a", mode: 0o644, body: "a"}}))
-		h.apply(h.graph(`
+		const user, owner = `
+user "app" {
+  name = "tend-e2e-app"
+}`, `owner = user.app.name
+  group = user.app.name`
+		if got := summary(h.apply(h.graph(user + `
 directory "d" {
   path = "` + dir + `"
-}` + archiveBlock("app", "${directory.d.path}", src, sum, 0)))
-		if got := summary(h.apply(h.graph(archiveBlock("app", dir, src, sum, 0)))); got != "directory.d:delete" {
+  ` + owner + `
+}` + archiveBlock("app", "${directory.d.path}", src, sum, 0, owner)))); got != "user.app:create directory.d:create archive.app:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cat " + dir + "/a"); got != "a" {
+		if got := summary(h.apply(h.graph(user + archiveBlock("app", dir, src, sum, 0, owner)))); got != "directory.d:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cat " + dir + "/a && stat -c ' %U:%G' " + dir + "/a"); got != "a tend-e2e-app:tend-e2e-app\n" {
 			t.Fatalf("got %q", got)
 		}
 	})

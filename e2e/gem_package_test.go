@@ -136,7 +136,7 @@ func gemDrift(h *host, p *engine.Plan, id string, want ...string) {
 }
 
 func TestGemPackageLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		gemRuby(h)
 		dir := gemDir(h)
 
@@ -436,7 +436,7 @@ gem_package "gist" {
 }
 
 func TestGemPackageNativeExtensions(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		gemBuild(h)
 		h.user("tester")
 		cfg := h.graph(`
@@ -534,7 +534,7 @@ gem_package "tester" {
 				t.Fatalf("%s: %v; logs: %q", step.addr, err, logs)
 			}
 		}
-		if out, err := h.root(works).CombinedOutput(); err != nil || string(out) != "60" {
+		if out, err := h.try(works); err != nil || out != "60" {
 			t.Fatalf("every user's bcrypt after the failed reinstall: %s", out)
 		}
 		if got := h.as("tester", works); got != "60" {
@@ -661,7 +661,7 @@ gem_package "tzinfo" {
 		if got := h.sh("/usr/local/bin/gist --version"); got != "gist v5.1.0\n" || !gemHas(h, dir, "gist", "5.1.0") || h.root("test -L /usr/local/bin/gist").Run() == nil {
 			t.Fatalf("gist --version: %q, %s", got, h.sh("ls -l /usr/local/bin"))
 		}
-		if out, err := h.root(`ruby -e 'gem "tzinfo", "2.0.6"; require "tzinfo"; print TZInfo::VERSION'`).CombinedOutput(); err != nil || string(out) != "2.0.6" {
+		if out, err := h.try(`ruby -e 'gem "tzinfo", "2.0.6"; require "tzinfo"; print TZInfo::VERSION'`); err != nil || out != "2.0.6" {
 			t.Fatalf("tzinfo: %v: %s", err, out)
 		}
 		// A gem installed by hand needs rack; the undo also removes rack,
@@ -1128,28 +1128,17 @@ func TestGemPackageInOneApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		// Ruby of each family in depends_on: the other family's adds
 		// nothing. The RHEL family's ruby brings rubygems, which it
-		// recommends. What gemRuby and gemBuild installed on a shared host goes
-		// first: the removal of ruby would ask about a rubygems or a ruby-dev
-		// installed by hand.
-		if h.shared && h.family == "rhel" {
-			h.sh("! rpm -q rubygems >/dev/null || dnf -q -y remove ruby rubygems >/dev/null")
-		} else if h.shared {
-			h.sh(aptWait + "! dpkg -s ruby-dev >/dev/null 2>&1 || w apt-get remove -y -q ruby-dev >/dev/null")
-		}
+		// recommends. rubygems and ruby-dev go too: the removal of ruby would
+		// ask about one installed by hand.
+		h.absent("ruby", "rubygems", "ruby-dev")
 		g := h.graph(`
 apt_package "ruby" {
   when = host.os.family == "debian"
   name = "ruby"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 dnf_package "ruby" {
   when = host.os.family == "rhel"
   name = "ruby"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 user "dev" {
   name = "tend-dev"
