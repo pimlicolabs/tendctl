@@ -399,11 +399,15 @@ host "web-1" {
 			t.Fatal("not applied")
 		}
 		// A host without options and a password gets those of the command.
-		plain := []string{"plan", "-f", filepath.Join(filepath.Dir(fleet), "plain.hcl")}
+		plain := []string{"-f", filepath.Join(filepath.Dir(fleet), "plain.hcl")}
 		for _, o := range s.Options {
 			plain = append(plain, "--ssh-option="+o)
 		}
-		has(t, run([]string{"TEND_SUDO_PASSWORD=" + r.password}, 0, plain...), "\nFleet: 1 host matches its config.\n")
+		sudo := []string{"TEND_SUDO_PASSWORD=" + r.password}
+		has(t, run(sudo, 0, append([]string{"plan"}, plain...)...), "\nFleet: 1 host matches its config.\n")
+		if out := run(sudo, 0, append([]string{"import", "--on", "web-1", "file.x"}, plain...)...); out != "file.x: tend's own now\n" {
+			t.Fatal(out)
+		}
 		if strings.Contains(all, r.password) {
 			t.Fatalf("the password was printed: %s", all)
 		}
@@ -811,55 +815,89 @@ func TestFleetTest(t *testing.T) {
 	onFleet(t, 1, func(t *testing.T, h []*host) {
 		dir := writeTree(t, map[string]string{
 			"base/main.hcl": fileConfig,
-			"web/main.hcl":  "file \"web\" {\n  path = \"" + fleetFile + "-web\"\n  content = \"${fleet.host.name} of ${join(\",\", keys(fleet.hosts))}\"\n}",
+			"web/main.hcl":  "file \"web\" {\n  path = \"" + fleetFile + "-web\"\n  content = \"${host.os.id} for ${fleet.host.name} of ${join(\",\", keys(fleet.hosts))}\"\n}",
 			"bad/main.hcl":  "exec \"bad\" {\n  command = \"exit 7\"\n  creates = \"/none\"\n  irreversible = true\n}",
 			"fleet.hcl": "group \"all\" { config = [\"./base\"] }\n" +
 				inContainer("web-1", h[0], "config = [\"./web\"]\n  vars = { text = \"for web-1\" }") +
 				"host \"bad-1\" { config = [\"./bad\"] }\n",
+			"wrong.hcl": `group "all" { config = ["./base"] }
+host "typo-1" { vars = { txet = "x" } }
+host "unset-1" { vars = { text = env("TEND_E2E_UNSET") } }
+`,
 		})
-		fleet := filepath.Join(dir, "fleet.hcl")
+		fleet, wrong := filepath.Join(dir, "fleet.hcl"), filepath.Join(dir, "wrong.hcl")
+		// This docker notes what it is told to do, which names the container.
+		docker, err := exec.LookPath("docker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bin := t.TempDir()
+		ran := filepath.Join(bin, "ran")
+		if err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\necho \"$*\" >> "+ran+"\nexec "+docker+" \"$@\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		env := []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")}
 		// inTest runs tend test, and returns the name of its container.
 		started := regexp.MustCompile(`tend-test-[0-9a-f]+`)
-		inTest := func(args ...string) (container, out string, code int) {
+		inTest := func(fleet string, args ...string) (container, out string, code int) {
 			t.Helper()
-			out, stderr, code := tend(t, nil, append([]string{"test", "-f", fleet, "--image", testImages()[0]}, args...)...)
-			out += stderr
-			if container = started.FindString(out); container != "" {
+			os.Remove(ran)
+			out, stderr, code := tend(t, env, append([]string{"test", "-f", fleet, "--image", testImages()[0]}, args...)...)
+			log, _ := os.ReadFile(ran)
+			if container = started.FindString(string(log)); container != "" {
 				t.Cleanup(func() { exec.Command("docker", "rm", "-f", "-v", container).Run() })
 			}
-			return container, out, code
+			return container, out + stderr, code
+		}
+		// failed checks a test that failed after it started its container.
+		failed := func(container, out string, code int) {
+			t.Helper()
+			if code != 1 || container == "" {
+				t.Fatalf("exit %d: %s", code, out)
+			}
+			if err := exec.Command("docker", "inspect", container).Run(); err == nil {
+				t.Fatalf("it left %s", container)
+			}
 		}
 
-		if container, out, code := inTest(); code != 1 || container != "" || out != "Error: name one host with --on, not 2 hosts\n" {
+		if container, out, code := inTest(fleet); code != 1 || container != "" || out != "Error: name one host with --on\n" {
 			t.Fatalf("exit %d: %s", code, out)
 		}
 
-		container, out, code := inTest("--on", "web-1", "--keep")
+		container, out, code := inTest(fleet, "--on", "web-1", "--keep")
 		has(t, out, "\nPass: applied, and a second plan is empty.\n", "\nKept container "+container+".\n")
 		if code != 0 {
 			t.Fatalf("exit %d: %s", code, out)
 		}
 		got, err := exec.Command("docker", "exec", container, "cat", fleetFile, fleetFile+"-web").CombinedOutput()
-		if err != nil || string(got) != "for web-1web-1 of bad-1,web-1" {
+		if err != nil || string(got) != "for web-1"+h[0].os.ID+" for web-1 of bad-1,web-1" {
 			t.Fatalf("%v: %s", err, got)
 		}
 		if h[0].exists(fleetFile) || h[0].exists("/var/lib/tend") {
 			t.Fatal("web-1 itself was touched")
 		}
 
-		container, out, code = inTest("--on", "bad-1")
+		container, out, code = inTest(fleet, "--on", "bad-1")
 		has(t, out, "\nError: apply failed: ")
-		if code != 1 || container == "" {
-			t.Fatalf("exit %d: %s", code, out)
-		}
-		if err := exec.Command("docker", "inspect", container).Run(); err == nil {
-			t.Fatalf("it left %s", container)
+		failed(container, out, code)
+
+		// What is wrong with a config is said, and of which host it is.
+		for host, reason := range map[string]string{
+			"typo-1":  ":2: typo-1: a value was given for variable \"txet\", which no config declares",
+			"unset-1": ":3: unset-1: vars.text needs the environment variable TEND_E2E_UNSET, which is not set",
+		} {
+			container, out, code := inTest(wrong, "--on", host)
+			if want := "Error: " + wrong + reason + "\n\nError: " + host + ": the config has errors\n"; out != want {
+				t.Fatalf("got\n%s\nwant\n%s", out, want)
+			}
+			failed(container, out, code)
 		}
 	})
 }
 
-// The config of a host knows the providers given with --provider, and the host
-// gets their binaries: it is the provider there that finds no server.
+// The config of a host knows the providers given with --provider, in every
+// command that reads it, and the host gets their binaries: it is the provider
+// there that finds no server.
 func TestFleetProvider(t *testing.T) {
 	onFleet(t, 1, func(t *testing.T, h []*host) {
 		fleet := filepath.Join(writeTree(t, map[string]string{
@@ -870,9 +908,15 @@ func TestFleetProvider(t *testing.T) {
 		if out, stderr, code := tend(t, nil, "hosts", "-f", fleet, "--on", "a", "--provider", provider); code != 0 {
 			t.Fatalf("exit %d: %s%s", code, out, stderr)
 		}
+		if out, stderr, code := tend(t, nil, "validate", "-f", fleet, "--provider", provider); code != 0 || out != "The fleet is valid: 1 host.\n" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
 		out, stderr, code := tend(t, nil, "apply", "-f", fleet, "-y", "--provider", provider)
 		has(t, out, "no PostgreSQL server answers")
 		if code != 1 {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		if out, stderr, code := tend(t, nil, "import", "-f", fleet, "--on", "a", "postgres_role.app", "--provider", provider); code != 0 || out != "postgres_role.app: the next apply takes it over\n" {
 			t.Fatalf("exit %d: %s%s", code, out, stderr)
 		}
 	})
