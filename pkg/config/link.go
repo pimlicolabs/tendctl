@@ -186,7 +186,11 @@ func (s *scope) moduleUses(ref *reference) ([]use, *hcl.Diagnostic) {
 	if len(steps) > 0 && steps[0].name != "" {
 		o := c.body.outputs[steps[0].name]
 		if o == nil {
-			return nil, errDiag(c.noOutput(steps[0].name), &ref.rng)
+			msg := c.noOutput(steps[0].name)
+			if c.forEach() == nil && steps[0].index != nil {
+				msg += ". It has no for_each, so no key names a copy of it"
+			}
+			return nil, errDiag(msg, &ref.rng)
 		}
 		return append(uses, use{to: o, call: c, key: all.key}), nil
 	}

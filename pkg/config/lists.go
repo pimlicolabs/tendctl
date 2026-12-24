@@ -113,7 +113,7 @@ func (s *scope) target(e hcl.Expression) (target, string) {
 	case t.output == nil:
 		return target{}, t.call.noOutput(name.Name)
 	case t.output.target() == nil:
-		return target{}, fmt.Sprintf("%s is a value, not a resource: name an output that is a resource%s, or %s for all that is in the module", t, t.call.resourceOutputs(), step)
+		return target{}, fmt.Sprintf("%s is a value, not a resource: name an output that is a resource%s. depends_on and triggered_by also take %s, for all that is in the module", t, t.call.resourceOutputs(), step)
 	case len(rest) > 1:
 		return target{}, fmt.Sprintf("%s is the resource: remove what follows it", t)
 	}
