@@ -66,7 +66,9 @@ func (d droplet) builder() bool { return d.own() && slices.Contains(d.Tags, buil
 
 // builderData is what cloud-init does at a builder's first boot. Sixteen tests
 // log in at once, which sshd takes for an attack by default, and an answer from
-// a caller that went away must not be waited for.
+// a caller that went away must not be waited for. Ubuntu's containers install
+// from DigitalOcean's mirror, as its droplets do: one address in twelve of
+// Ubuntu's own gives so little that a test took 25 minutes.
 func (l login) builderData() (string, error) {
 	base, err := l.userData("ubuntu-24-04")
 	return base + `  - path: /etc/ssh/sshd_config.d/10-e2e.conf
@@ -80,6 +82,13 @@ runcmd:
   - systemctl restart ssh
   - usermod -aG docker dev
   - "for i in ` + strings.Join(containerImages, " ") + `; do docker pull -q $i & done; wait"
+  - |
+    for i in $(docker image ls --format '{{.Repository}}:{{.Tag}}' ubuntu); do
+      docker build -q -t $i - <<EOF
+    FROM $i
+    RUN sed -Ei 's/(archive|security)[.]ubuntu[.]com/mirrors.digitalocean.com/' \$(grep -rlE '(archive|security)[.]ubuntu[.]com' /etc/apt)
+    EOF
+    done
 `, err
 }
 
