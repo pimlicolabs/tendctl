@@ -277,6 +277,25 @@ cron_job "backup" {
 		if got := h.sh("ls /root/.cache/crontab /home/*/.cache/crontab 2>/dev/null | grep tend-cron; true"); got != "" {
 			t.Fatalf("crontab's backups: %s", got)
 		}
+
+		// Another user: the job moves to their crontab, and the rest of the
+		// old one stays.
+		h.user("tend-cron2")
+		const other = "0 0 31 2 * true\n"
+		byHand(h, setCrontab("tend-cron", other))
+		h.apply(cfg("0 0 31 2 *"))
+		moved := h.graph(strings.Replace(src("0 0 31 2 *"), `"tend-cron"`, `"tend-cron2"`, 1))
+		if got := summary(h.apply(moved)); got != "cron_job.backup:replace" {
+			t.Fatalf("got %s", got)
+		}
+		if got := crontabOf(h, "tend-cron"); got != other {
+			t.Fatalf("tend-cron's crontab: %q", got)
+		}
+		if got := crontabOf(h, "tend-cron2"); got != "# tend: backup\n0 0 31 2 * "+job {
+			t.Fatalf("tend-cron2's crontab: %q", got)
+		}
+		h.apply(h.graph(""))
+		noCrontab(t, h, "tend-cron2")
 	})
 }
 
