@@ -573,6 +573,18 @@ dnf_package "x" {
 		if got := tendTestPackages(h); got != "tend-test" {
 			t.Fatalf("installed: %q", got)
 		}
+
+		// A package that conflicts with an installed one, which stays: dnf
+		// may not erase it.
+		if err := dnfApplyErr(h, h.graph(`
+dnf_package "x" {
+  name = "tend-test-rival"
+}`)); err == nil || !strings.Contains(err.Error(), "conflicts with") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := tendTestPackages(h); got != "tend-test" {
+			t.Fatalf("installed: %q", got)
+		}
 	})
 }
 
@@ -597,6 +609,75 @@ dnf_package "x" {
 		}
 		if got := summary(h.apply(g)); got != "dnf_package.x:create" {
 			t.Fatalf("got %s", got)
+		}
+		h.apply(h.graph(""))
+		if got := tendTestPackages(h); got != "" {
+			t.Fatalf("left installed: %q", got)
+		}
+	})
+}
+
+// TestDnfPackageFailedUpdate: a pin moved to a version whose %pre or %post
+// fails leaves the version that was there, without the dependency the new
+// one pulled in. dnf 4 only warns about a %post.
+func TestDnfPackageFailedUpdate(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		h.rpmRepo()
+		cfg := func(version string) *graph.Graph {
+			return h.graph(`
+dnf_package "x" {
+  name    = "tend-test-badup"
+  version = "` + version + `"
+}`)
+		}
+		h.apply(cfg("1.0-1"))
+		fails := map[string]string{"1.0-2": "%pre"}
+		if h.sh("readlink -f /usr/bin/dnf") == "/usr/bin/dnf5\n" {
+			fails["1.0-3"] = "%post"
+		}
+		for v, scriptlet := range fails {
+			g := cfg(v)
+			err := dnfApplyErr(h, g)
+			if err == nil || !strings.Contains(err.Error(), scriptlet) || !strings.Contains(err.Error(), "scriptlet failed") {
+				t.Fatalf("%s: err = %v", v, err)
+			}
+			if got := rpmEVR(h, "tend-test-badup"); got != "1.0-1" {
+				t.Fatalf("%s: tend-test-badup %q, want 1.0-1", v, got)
+			}
+			if got := tendTestPackages(h); got != "tend-test-badup" {
+				t.Fatalf("%s: installed: %q", v, got)
+			}
+			if got := summary(h.plan(g)); got != "dnf_package.x:update" {
+				t.Fatalf("%s: next plan %s", v, got)
+			}
+		}
+	})
+}
+
+// TestDnfPackageInstallonly: dnf installs a kernel's versions side by side,
+// so a new pin is one version more, and a pin on one of those there is met.
+// Removing the package removes them all.
+func TestDnfPackageInstallonly(t *testing.T) {
+	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+		h.rpmRepo()
+		for _, step := range []struct{ version, plan, installed string }{
+			{"1.0-1", "dnf_package.k:create", "1.0-1"},
+			{"1.0-2", "dnf_package.k:update", "1.0-1 1.0-2"},
+			{"1.0-1", "", "1.0-1 1.0-2"},
+		} {
+			p := h.apply(h.graph(`
+dnf_package "k" {
+  name    = "tend-test-kernel"
+  version = "` + step.version + `"
+}`))
+			if got := summary(p); got != step.plan || p.HasDrift() {
+				t.Fatalf("%s: got %s, drift %+v", step.version, got, p.Drift)
+			}
+			evrs := strings.Fields(rpmEVR(h, "tend-test-kernel"))
+			slices.Sort(evrs)
+			if got := strings.Join(evrs, " "); got != step.installed {
+				t.Fatalf("%s: tend-test-kernel %q, want %q", step.version, got, step.installed)
+			}
 		}
 		h.apply(h.graph(""))
 		if got := tendTestPackages(h); got != "" {
