@@ -522,6 +522,7 @@ module "legacy" {
 // when it is in a directory that goes with the call.
 func TestModuleRemovedKeepsDataInside(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		moduleHost(h, "")
 		h.apply(h.graph(`module "app" { source = "./modules/app" }`, "modules/app/main.hcl", `
 directory "app" {
@@ -553,6 +554,7 @@ directory "data" {
 // the host tend's own, in one copy or in every one.
 func TestModuleImport(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		moduleHost(h, ` && for s in blog my.shop new; do mkdir $s && echo mine > $s/x && echo mine > $s/y; done`)
 		cfg := func(sites string) []string {
 			return []string{`
