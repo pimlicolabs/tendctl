@@ -544,6 +544,26 @@ func TestTimezoneReplacesACopiedFile(t *testing.T) {
 	})
 }
 
+// TestTimezoneLockedLocaltime: an /etc/localtime that chattr +i locks fails
+// the apply, which says so and changes neither it nor /etc/timezone.
+func TestTimezoneLockedLocaltime(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		tzKeep(h)
+		h.fixture("cp --remove-destination /usr/share/zoneinfo/America/Sao_Paulo /etc/localtime && chattr +i /etc/localtime", "chattr -i /etc/localtime")
+		state := func() string {
+			return h.sh("stat -c '%F %i' /etc/localtime; sha256sum < /etc/localtime; lsattr /etc/localtime") + tzEtcTimezone(h)
+		}
+		before := state()
+		g := tzConfig(h, "Europe/Belgrade")
+		if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), "/etc/localtime is immutable (chattr +i)") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := state(); got != before {
+			t.Fatalf("changed:\n%s\nwas:\n%s", got, before)
+		}
+	})
+}
+
 // TestTimezoneWithoutLocaltime: without /etc/localtime, which means UTC, the
 // link is made, and stays after the removal.
 func TestTimezoneWithoutLocaltime(t *testing.T) {
