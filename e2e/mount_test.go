@@ -223,6 +223,18 @@ mount "t" {
 			t.Fatalf("mounted: %q", got)
 		}
 
+		// Another filesystem mounted over it by hand: unmounted, and what was
+		// under it is there again, with its files.
+		h.sh("echo kept > " + quote(path+"/f") + " && mount -t ramfs ramfs " + quote(path))
+		mountDrift(t, h, g, "mount.t", "mounted")
+		h.apply(g)
+		if got := mountedAt(h, path); len(got) != 1 || got[0] != "tmpfs|tmpfs" {
+			t.Fatalf("mounted: %q", got)
+		}
+		if got := h.sh("cat " + quote(path+"/f")); got != "kept\n" {
+			t.Fatalf("file: %q", got)
+		}
+
 		// Removing it unmounts it, deletes the line and the mount point.
 		if got := summary(h.apply(h.graph(""))); got != "mount.t:delete" {
 			t.Fatalf("got %s", got)
@@ -339,19 +351,19 @@ func TestMountSourceChange(t *testing.T) {
 		mountSaveFstab(h)
 		a, devA := mountImage(h, "/var/tmp/tend-src-a.img", true)
 		b, devB := mountImage(h, "/var/tmp/tend-src-b.img", true)
-		cfg := func(uuid string) *graph.Graph {
+		cfg := func(source string) *graph.Graph {
 			return h.graph(`
 mount "s" {
   path   = "/mnt/tend-src"
-  source = "UUID=` + uuid + `"
+  source = "` + source + `"
   fstype = "ext4"
 }`)
 		}
-		h.apply(cfg(a))
+		h.apply(cfg("UUID=" + a))
 		if got := mountedAt(h, "/mnt/tend-src"); len(got) != 1 || got[0] != "ext4|"+devA {
 			t.Fatalf("mounted: %q", got)
 		}
-		p := h.apply(cfg(b))
+		p := h.apply(cfg("UUID=" + b))
 		if got := summary(p); got != "mount.s:update" {
 			t.Fatalf("got %s", got)
 		}
@@ -361,8 +373,16 @@ mount "s" {
 		if got := mountedAt(h, "/mnt/tend-src"); len(got) != 1 || got[0] != "ext4|"+devB {
 			t.Fatalf("mounted: %q", got)
 		}
-		if p := h.plan(cfg(b)); !p.Empty() || p.HasDrift() {
+		if p := h.plan(cfg("UUID=" + b)); !p.Empty() || p.HasDrift() {
 			t.Fatalf("plan: %+v", p)
+		}
+
+		// The same device by its label, with a space, which /etc/fstab
+		// escapes: tend finds it mounted already.
+		h.sh("e2label " + devB + " 'tend b' && udevadm settle")
+		h.apply(cfg("LABEL=tend b"))
+		if got := mountedAt(h, "/mnt/tend-src"); len(got) != 1 || got[0] != "ext4|"+devB || !mountHasLine(h, `LABEL=tend\040b /mnt/tend-src ext4 defaults 0 0`) {
+			t.Fatalf("mounted by label: %q, %s", got, h.sh("cat /etc/fstab"))
 		}
 		h.apply(h.graph(""))
 		if got := mountedAt(h, "/mnt/tend-src"); len(got) != 0 || h.exists("/mnt/tend-src") {
