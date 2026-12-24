@@ -355,6 +355,22 @@ exec "triggered" {
   irreversible = true
   triggered_by = [module.db.conf]
 }
+exec "triggered_through" {
+  command      = "true"
+  creates      = "/x"
+  irreversible = true
+  triggered_by = [module.outer.conf, module.outer.ready]
+}
+module "outer" { source = "./outer" }
+`,
+		"config/outer/main.hcl": `
+module "db" { source = "../db" }
+file "outer" { path = "/outer" }
+output "conf" {
+  value      = module.db.conf
+  depends_on = [file.outer]
+}
+output "ready" { value = module.db.ready }
 `,
 		"config/db/main.hcl": `
 file "conf" { path = "/conf" }
@@ -367,6 +383,7 @@ output "conf" {
   value      = file.conf
   depends_on = [file.ready]
 }
+output "ready" { value = file.ready }
 `,
 		"config/app/main.hcl": `
 variable "url" {}
@@ -382,7 +399,8 @@ output "url" { value = "${var.url}/x" }
 		"module.app.file.uses: module.db.file.ready |",
 		"file.listed: module.db.file.conf module.db.file.ready |",
 		"file.passed: module.db.file.ready |",
-		"exec.triggered: | module.db.file.conf",
+		"exec.triggered: module.db.file.ready | module.db.file.conf",
+		"exec.triggered_through: module.outer.file.outer | module.outer.module.db.file.conf module.outer.module.db.file.ready",
 	})
 }
 
