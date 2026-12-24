@@ -56,7 +56,7 @@ func uvCertificates(h *host) {
 func uvPythonPrepare(h *host) {
 	h.t.Helper()
 	uvCertificates(h)
-	h.fixture("true", "rm -rf /opt/uv "+uvPythonCmd)
+	h.fixture("true", "rm -rf /opt/uv /root/.cache/uv "+uvPythonCmd)
 }
 
 // uvPythonRun is the version a Python command prints, run as user in a
