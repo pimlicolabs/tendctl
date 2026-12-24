@@ -220,7 +220,7 @@ A test that fails runs again on a fresh host. Each failure then has a name:
 
 | Name | Means |
 |---|---|
-| `NEW` | It failed twice, and not in the last full run of `origin/main`: look at your change first |
+| `NEW` | It failed twice, and not in the last full run before your change: look at your change first |
 | `KNOWN` | It failed twice, and in that run too. Its reason then is printed as well: yours may be another |
 | `FLAKY` | It passed the second time |
 | `FAILED` | It failed twice, and that run did not try it there, or there was none |
@@ -230,10 +230,11 @@ full run is also red for a test that no host ran, and lists the tests that
 skipped themselves and did not in the last one. The output of each test is in
 `~/.cache/tend-e2e/runs`.
 
-The results of every full run are kept in `~/.cache/tend-e2e/full`. One counts
-for `origin/main` once a commit there has the same files, so the full run of a
-branch does when the branch is squashed into main as it was. `-base tend/x`
-compares with another branch, for a change that is stacked on it.
+The results of every full run are kept in `~/.cache/tend-e2e/full`. The last one
+before your change is the newest that had the files of a commit of `origin/main`,
+from the one where your branch left it on back: what main got since is not in your
+files. So the full run of a branch counts once the branch is squashed into main as
+it was. For a change that is stacked on another branch, give that: `-base tend/x`.
 
 A run leaves two builders for the next one, at $0.50 an hour each. `go run
 ./scripts/e2e reap` deletes the builders that no run has used for half an hour,

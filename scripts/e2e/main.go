@@ -23,8 +23,9 @@
 // passes. A test whose machine went away runs on another.
 //
 // The results of full runs are kept. A failure is "known" when the last full run
-// of -base, origin/main by default, had it too, and "new" when it did not. A run
-// is of main when main has a commit with the same files.
+// before the change had it too, and "new" when it did not. The change is what the
+// checkout has since it left -base, origin/main by default, and a run is before it
+// when it had the files of a commit from there on back.
 //
 // It needs doctl, signed in to the account that holds the droplets.
 package main
@@ -137,7 +138,7 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 	most := flags.Int("max", 88, "the most droplets and builders at a time; the account holds 100, for everybody")
 	dry := flags.Bool("n", false, "only print what the run takes")
 	label := flags.String("name", "", "what the names of the droplets start with (default the name of the checkout's directory)")
-	base := flags.String("base", "origin/main", "the `commit` that the change started from: a failure that the last full run of it or of one before had too is known")
+	base := flags.String("base", "origin/main", "the `commit` or branch that the change started from: a failure is known when the last full run before the change had it too")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -172,7 +173,7 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 			return nil
 		}
 	}
-	last, err := lastFullOf(top, *base)
+	last, err := lastFull(top, *base)
 	if err != nil {
 		return err
 	}
@@ -223,9 +224,9 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 	}
 	fmt.Printf("%d tests on %d images: %s\n", len(tests), len(chosen), estimate(jobs, *most, timings))
 	if last != nil {
-		fmt.Printf("last full run of %s: %.7s, on %s\n", *base, last.Commit, last.Ended.Format("2 January 15:04"))
+		fmt.Printf("last full run before the change: %.7s, on %s\n", last.Commit, last.Ended.Format("2 January 15:04"))
 	} else {
-		fmt.Printf("no full run of %s is kept: a failure may be older than your change\n", *base)
+		fmt.Printf("no full run of %s from before the change is kept: a failure may be older than it\n", *base)
 	}
 	if *dry {
 		return nil

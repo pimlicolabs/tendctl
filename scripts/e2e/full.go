@@ -107,10 +107,12 @@ func fullRuns() ([]*fullRun, error) {
 	return runs, nil
 }
 
-// lastFullOf is the last full run whose files were those of a commit of base:
-// the newest such commit, and its newest run. It is nil when there is none.
-// Commit is then the commit of base.
-func lastFullOf(top, base string) (*fullRun, error) {
+// lastFull is the last full run before the change that is checked out: the
+// newest for a commit from the merge base with base on back, where e2e/pick sees
+// the change begin too. What base got since is not in the files of the change,
+// and says nothing about its failures. A run is for a commit when it had the same
+// files; Commit is then that commit. It is nil when there is none.
+func lastFull(top, base string) (*fullRun, error) {
 	runs, err := fullRuns()
 	if err != nil || len(runs) == 0 {
 		return nil, err
@@ -119,7 +121,11 @@ func lastFullOf(top, base string) (*fullRun, error) {
 	for _, f := range runs {
 		byTree[f.Tree] = f
 	}
-	commits, err := git(top, nil, "log", "--format=%H %T", base)
+	from, err := git(top, nil, "merge-base", base, "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	commits, err := git(top, nil, "log", "--format=%H %T", from)
 	if err != nil {
 		return nil, err
 	}

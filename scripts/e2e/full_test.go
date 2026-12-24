@@ -84,7 +84,7 @@ func repo(t *testing.T) (dir string, run func(args ...string) string, write func
 
 // The full run of a branch becomes one of main when main gets the same files,
 // whatever the commit is called there.
-func TestLastFullOf(t *testing.T) {
+func TestLastFull(t *testing.T) {
 	dir, git, write := repo(t)
 	keep := func(id string, ended time.Time) {
 		t.Helper()
@@ -99,7 +99,7 @@ func TestLastFullOf(t *testing.T) {
 	}
 	want := func(when, commit string) {
 		t.Helper()
-		f, err := lastFullOf(dir, "main")
+		f, err := lastFull(dir, "main")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -109,7 +109,7 @@ func TestLastFullOf(t *testing.T) {
 			}
 			return f.Commit
 		}(); got != commit {
-			t.Errorf("%s: the last full run of main is of %q, want %q", when, got, commit)
+			t.Errorf("%s: the last full run is of %q, want %q", when, got, commit)
 		}
 	}
 	now := time.Now()
@@ -137,6 +137,20 @@ func TestLastFullOf(t *testing.T) {
 	write("3")
 	git("commit", "-qam", "3")
 	want("after a commit without a run", merged)
+
+	// A change is compared with what it is built on, and not with what main got
+	// since: a test broken there would hide that the change breaks it too.
+	git("checkout", "-qb", "change")
+	git("checkout", "-q", "main")
+	write("4")
+	git("commit", "-qam", "4")
+	keep("d", now.Add(3*time.Hour))
+	ahead := git("rev-parse", "HEAD")
+	want("on main, after a run there", ahead)
+	git("checkout", "-q", "change")
+	want("on a branch that main has left behind", merged)
+	git("merge", "-q", "main")
+	want("once the branch has it too", ahead)
 }
 
 // A full run counts the new failures of tests that the picker would not have
