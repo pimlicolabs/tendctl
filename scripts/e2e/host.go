@@ -123,6 +123,22 @@ func (l login) userData(image string) (string, error) {
       APT::Periodic::Enable "0";
 `
 	}
+	run := ""
+	if strings.HasPrefix(image, "fedora-") {
+		// Fedora's resolver sends its queries for DigitalOcean's name server out
+		// of the public interface, where no answer comes. It turns to TCP after
+		// 10 to 20 seconds, and back every few minutes, and lookups fail meanwhile.
+		// These servers answer there. The resolver starts before this is written.
+		more = `  - path: /etc/systemd/resolved.conf.d/90-tend-e2e.conf
+    content: |
+      [Resolve]
+      DNS=67.207.67.2 67.207.67.3
+      Domains=~.
+`
+		run = `runcmd:
+  - [systemctl, restart, systemd-resolved]
+`
+	}
 	return `#cloud-config
 users:
   - name: dev
@@ -137,7 +153,7 @@ write_files:
     permissions: '0440'
     content: |
       Defaults lecture=never
-` + more, nil
+` + more + run, nil
 }
 
 // options are the ssh options that reach a droplet whose host key is kept in
