@@ -481,6 +481,52 @@ func TestRunMovesTheTestsOfALostBuilder(t *testing.T) {
 	})
 }
 
+// The way to a builder can break while the builder goes on. It loses each of the
+// tests under way once, and takes no other: whether it still answers says little.
+func TestRunGivesUpABuilderThatLosesTests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		f := &farm{run: func(_ context.Context, h *fakeHost, name string) outcome {
+			// The slots do not all find out at once.
+			time.Sleep(time.Duration(20+len(h.ran)) * time.Second)
+			if h.id == "containers-1" && time.Since(start) > 3*time.Minute {
+				return lost
+			}
+			return passed
+		}}
+		r, err, green, out := play(t, t.Context(), f, testsNamed(200), []string{"debian:13"}, 88)
+		if err != nil || !green {
+			t.Fatalf("err %v, green %t\n%s", err, green, out)
+		}
+		gone := 0
+		for _, j := range r.jobs {
+			gone += j.lost
+			if j.lost > 1 {
+				t.Errorf("%s was lost %d times", j, j.lost)
+			}
+		}
+		if gone == 0 || gone > builderCPUs || len(f.hosts) != 2 {
+			t.Errorf("%d tests were lost, on %d builders", gone, len(f.hosts))
+		}
+	})
+	// A run ends also when every builder answers and loses every test.
+	synctest.Test(t, func(t *testing.T) {
+		f := &farm{run: func(context.Context, *fakeHost, string) outcome {
+			time.Sleep(time.Second)
+			return lost
+		}}
+		r, err, green, out := play(t, t.Context(), f, testsNamed(100), []string{"debian:13"}, 88)
+		if err == nil || green {
+			t.Fatalf("err %v, green %t\n%s", err, green, out)
+		}
+		for _, j := range r.jobs {
+			if j.tries > loseLimit {
+				t.Errorf("%s: %d tries", j, j.tries)
+			}
+		}
+	})
+}
+
 // Each test goes where it can run, and a full run is red for one that cannot.
 func TestRunGivesEachTestItsKindOfHost(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

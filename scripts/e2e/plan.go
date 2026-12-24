@@ -48,10 +48,7 @@ type job struct {
 	takes time.Duration
 
 	tries int
-	// lost counts the machines that went away while they ran it, lostOn is the
-	// last of them. The slots of a builder do not all find out at once.
-	lost   int
-	lostOn string
+	lost  int // how many of the tries say nothing
 	// result is how the job ended; empty until then.
 	result outcome
 	// These are of the try that says most: the first failure, or else the

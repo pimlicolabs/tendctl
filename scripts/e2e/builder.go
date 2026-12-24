@@ -32,10 +32,13 @@ import (
 //	used       changed when a run comes or goes
 //	slots/<n>  each held by the test that runs in that slot
 //	slots/door held by the one test that looks for a free slot
-//	runs/<id>  what a run copied there
+//	runs/<id>  what a run copied there, for one session of it
 //
 // A lock ends with the ssh session that holds it, so a run that was killed
-// leaves nothing locked, and its session cleans up after it.
+// leaves nothing locked, and its session cleans up after it. The builder can
+// notice minutes after the run that a session has ended, and the run may have
+// taken the builder again by then, so each session has an id of its own and
+// removes only what carries it.
 
 const (
 	// builderTag is on every builder, beside ownTag.
@@ -77,6 +80,8 @@ runcmd:
 // builder is a builder that this run uses.
 type builder struct {
 	*machine
+	// id names this use of the builder there.
+	id string
 	// session holds use.lock until its input is closed.
 	session *exec.Cmd
 	input   io.Closer
@@ -144,7 +149,7 @@ func (c *cloud) builder(ctx context.Context, name string) (host, error) {
 			return nil, err
 		}
 	}
-	b := &builder{machine: c.add(d, name)}
+	b := &builder{machine: c.add(d, name), id: c.id + "-" + name}
 	c.mu.Lock()
 	c.builders[d.ID] = b
 	c.mu.Unlock()
@@ -210,7 +215,7 @@ func (b *builder) boot(ctx context.Context) error {
 		return err
 	}
 	c := b.cloud
-	session := c.login.ssh(context.Background(), b.address, b.knownHosts, "run="+c.id+"\n"+use)
+	session := c.login.ssh(context.Background(), b.address, b.knownHosts, "run="+b.id+"\n"+use)
 	session.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // a Ctrl-C ends the run, and the run ends this
 	input, err := session.StdinPipe()
 	if err != nil {
@@ -246,7 +251,7 @@ func (b *builder) boot(ctx context.Context) error {
 	defer cancel()
 	ctx, done := b.within(ctx)
 	defer done()
-	send := c.login.ssh(ctx, b.address, b.knownHosts, "tar -xzC e2e/runs/"+c.id)
+	send := c.login.ssh(ctx, b.address, b.knownHosts, "tar -xzC e2e/runs/"+b.id)
 	send.Stdin = in
 	if out, err := send.CombinedOutput(); err != nil {
 		return fmt.Errorf("copy the build to %s: %w: %s", b.name(), err, out)
@@ -275,7 +280,7 @@ func (b *build) packed() (string, error) {
 // run may have. One test at a time looks for a slot, and the others wait at the
 // door. The slot is the shell's, not the test's: what the test leaves running
 // does not keep it.
-const inSlot = `cd e2e/runs/$run/src/e2e || exit 255
+const inSlot = `cd e2e/runs/$run/src/e2e || exit 254
 from=${EPOCHREALTIME/./} slot=
 exec 8>$HOME/e2e/slots/door; flock 8
 until [ -n "$slot" ]; do
@@ -299,7 +304,7 @@ func (b *builder) test(ctx context.Context, j *job, log string) verdict {
 	}
 	defer out.Close()
 	cmd := b.cloud.login.ssh(ctx, b.address, b.knownHosts, fmt.Sprintf("run=%s image=%s test=%s limit=%s\n%s",
-		b.cloud.id, quote(j.image), quote(j.test), testLimit, inSlot))
+		b.id, quote(j.image), quote(j.test), testLimit, inSlot))
 	cmd.Stdout, cmd.Stderr = out, out
 	start := time.Now()
 	err = cmd.Run()
@@ -314,10 +319,16 @@ func (b *builder) test(ctx context.Context, j *job, log string) verdict {
 		v.waited = time.Duration(us) * time.Microsecond
 		v.took -= v.waited
 	}
-	// No test ends with 255: it is ssh's own.
-	if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee.ExitCode() == 255 {
-		v.how, v.why = lost, "the connection to its builder ended"
-		return v
+	// No test ends with one of these.
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+		switch ee.ExitCode() {
+		case 255: // ssh's own
+			v.how, v.why = lost, "the connection to its builder ended"
+			return v
+		case 254: // inSlot's
+			v.how, v.why = lost, "what the run copied to its builder is gone"
+			return v
+		}
 	}
 	v.how, v.why = judge(j.test, string(printed), err)
 	return v

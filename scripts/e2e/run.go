@@ -24,7 +24,7 @@ const (
 	skipped outcome = "skipped"
 	// flaky is a job that failed, and then passed on a fresh host.
 	flaky outcome = "flaky"
-	// lost is a try that says nothing: its machine stopped answering.
+	// lost is a try that says nothing: its machine went away, or the way to it.
 	lost outcome = "lost"
 )
 
@@ -98,6 +98,9 @@ type run struct {
 	making       int            // machines asked for and not yet there
 	left         int            // jobs without a result
 	failing      map[string]int
+	// losing has the machines that lost a test. They get no other: their other
+	// slots may not know yet that something is wrong.
+	losing map[host]bool
 	// refused is set while the last machine asked for could not be made, until
 	// when to wait.
 	refused  bool
@@ -114,7 +117,7 @@ func newRun(m machines, jobs []*job, limit int, dir string, out, results io.Writ
 	r := &run{
 		machines: m, limit: limit, dir: dir, out: out, results: results, jobs: jobs, left: len(jobs), start: time.Now(), wake: make(chan struct{}, 1),
 		queue: map[string][]*job{}, retries: map[string][]*job{}, alive: map[string]int{}, fresh: map[string]int{},
-		failing: map[string]int{}, made: map[string]int{}, boots: map[string]time.Duration{}, lived: map[string]time.Duration{},
+		failing: map[string]int{}, losing: map[host]bool{}, made: map[string]int{}, boots: map[string]time.Duration{}, lived: map[string]time.Duration{},
 	}
 	for _, j := range byLength(jobs) {
 		r.queue[j.pool] = append(r.queue[j.pool], j)
@@ -238,9 +241,9 @@ func (r *run) serve(ctx context.Context, name, pool string) {
 		r.mu.Unlock()
 	}
 	work := func(fresh bool) {
-		for j := r.next(pool, fresh, err == nil); j != nil; {
+		for j := r.next(h, pool, fresh, err == nil); j != nil; {
 			fit := r.try(ctx, h, j)
-			j = r.next(pool, false, fit && (pool == containers || time.Since(start) < useFor))
+			j = r.next(h, pool, false, fit && (pool == containers || time.Since(start) < useFor))
 		}
 	}
 	var slots sync.WaitGroup
@@ -277,7 +280,7 @@ func (r *run) trouble(err error) {
 
 // next takes a job for a machine of a pool, if the machine is fit for one.
 // fresh is set the first time a machine asks.
-func (r *run) next(pool string, fresh, fit bool) *job {
+func (r *run) next(h host, pool string, fresh, fit bool) *job {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	from := r.queue
@@ -287,7 +290,7 @@ func (r *run) next(pool string, fresh, fit bool) *job {
 			from = r.retries
 		}
 	}
-	if !fit || len(from[pool]) == 0 || r.err != nil {
+	if !fit || r.losing[h] || len(from[pool]) == 0 || r.err != nil {
 		return nil
 	}
 	j := from[pool][0]
@@ -320,17 +323,18 @@ func (r *run) try(ctx context.Context, h host, j *job) bool {
 	if ctx.Err() != nil {
 		return false // the run ended, not the test
 	}
-	fit := true
-	if v.how == failed || v.how == lost {
-		if fit = h.answers(ctx); ctx.Err() != nil {
+	if v.how == failed {
+		answers := h.answers(ctx)
+		if ctx.Err() != nil {
 			return false
 		}
-		if v.how == failed && !fit {
+		if !answers {
 			v.how, v.why = lost, "its machine stopped answering"
 		}
-		// What failed can have left anything on a droplet.
-		fit = fit && j.pool == containers
 	}
+	// What failed can have left anything on a droplet, and a container goes with
+	// its test. A machine that lost a test takes no other: see losing.
+	fit := v.how != failed || j.pool == containers
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -362,16 +366,15 @@ func (r *run) try(ctx context.Context, h host, j *job) bool {
 		r.recovered(j)
 		r.end(j, flaky)
 	case lost:
-		if j.lostOn != h.name() {
-			j.lost, j.lostOn = j.lost+1, h.name()
-		}
-		r.say("lost   %s: %s stopped answering", j, h.name())
+		r.losing[h] = true
+		j.lost++
+		r.say("lost   %s on %s: %s", j, h.name(), v.why)
 		if j.lost < loseLimit {
 			r.again(j)
 			break
 		}
 		if !retry {
-			j.reason = fmt.Sprintf("%d machines stopped answering while it ran", j.lost)
+			j.reason = fmt.Sprintf("lost %d times, the last time because %s", j.lost, v.why)
 			r.failing[j.test]++
 		}
 		r.end(j, failed)

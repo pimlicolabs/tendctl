@@ -191,33 +191,90 @@ func TestBuilderAfterAnInterruptedRun(t *testing.T) {
 	go func() {
 		done <- h.test(ctx, &job{test: "TestHang", image: "debian:13"}, filepath.Join(t.TempDir(), "log"))
 	}()
-	now := filepath.Join(home("10.0.0.10"), "now")
-	for range 100 {
-		if running, _ := os.ReadDir(now); len(running) > 0 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	running, err := os.ReadDir(now)
-	if err != nil || len(running) != 1 {
-		t.Fatalf("running: %v, %v", running, err)
-	}
+	running := hanging(t, home("10.0.0.10"))
 	cancel()
 	<-done
 	c.leaveBuilders()
-	if _, err := os.Stat(filepath.Join("/proc", running[0].Name(), "exe")); err == nil {
+	if runs(running) {
 		t.Error("the test still runs")
 	}
 	if left, _ := os.ReadDir(filepath.Join(home("10.0.0.10"), "e2e", "runs")); len(left) > 0 {
 		t.Errorf("the run left %v", left)
 	}
 	log, _ := os.ReadFile(filepath.Join(home("10.0.0.10"), "docker.log"))
-	if !strings.Contains(string(log), "ps -aq --filter label=tend-e2e-run=interrupted\n") || !strings.Contains(string(log), "rm -fv left\n") {
+	if !strings.Contains(string(log), "ps -aq --filter label=tend-e2e-run=interrupted-containers-1\n") || !strings.Contains(string(log), "rm -fv left\n") {
 		t.Errorf("docker was told:\n%s", log)
 	}
 	if !slices.Contains(names(), "builder-10") {
 		t.Error("the only builder was deleted")
 	}
+}
+
+// hanging waits for the TestHang on the builder whose directory is home, and
+// returns its process.
+func hanging(t *testing.T, home string) string {
+	t.Helper()
+	for range 100 {
+		if running, _ := os.ReadDir(filepath.Join(home, "now")); len(running) == 1 {
+			return running[0].Name()
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("no test runs")
+	return ""
+}
+
+func runs(process string) bool {
+	_, err := os.Stat(filepath.Join("/proc", process, "exe"))
+	return err == nil
+}
+
+// After a break in the network a run can take the builder that it has just
+// given up, whose session of before ends only then.
+func TestBuilderTakenAgain(t *testing.T) {
+	_, home := builders(t, builderAt(10, "10.0.0.10", time.Hour))
+	c := runOn(t, "run")
+	take := func(name string) *builder {
+		t.Helper()
+		h, err := c.create(t.Context(), name, containers)
+		if err == nil {
+			err = h.boot(t.Context())
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.(*builder)
+	}
+	first := take("containers-1")
+	delete(c.machines, first.droplet.ID)
+	delete(c.builders, first.droplet.ID)
+	second := take("containers-2")
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan verdict)
+	go func() {
+		done <- second.test(ctx, &job{test: "TestHang", image: "debian:13"}, filepath.Join(t.TempDir(), "log"))
+	}()
+	running := hanging(t, home("10.0.0.10"))
+	first.leave()
+	if !runs(running) {
+		t.Error("the end of the first session killed a test of the second")
+	}
+	if v := second.test(t.Context(), &job{test: "TestX", image: "debian:13"}, filepath.Join(t.TempDir(), "log")); v.how != passed {
+		t.Errorf("a test after the end of the first session: %+v", v)
+	}
+	if log, _ := os.ReadFile(filepath.Join(home("10.0.0.10"), "docker.log")); strings.Contains(string(log), "containers-2") {
+		t.Errorf("the first session removed containers of the second:\n%s", log)
+	}
+	cancel()
+	<-done
+	// Without its files a test says nothing.
+	if err := os.RemoveAll(filepath.Join(home("10.0.0.10"), "e2e", "runs", second.id)); err != nil {
+		t.Fatal(err)
+	}
+	if v := second.test(t.Context(), &job{test: "TestX", image: "debian:13"}, filepath.Join(t.TempDir(), "log")); v.how != lost {
+		t.Errorf("a test without the run's files: %+v", v)
+	}
+	c.leaveBuilders()
 }
 
 // Every builder over the two that wait for the next run goes with the last run
