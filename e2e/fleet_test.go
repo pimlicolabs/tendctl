@@ -19,23 +19,31 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
-// onFleet runs fn with n containers of the first test image, in parallel with
-// other tests: what a fleet does over single hosts depends on no distribution.
+// onFleet runs fn with n containers of each test image: the one of onHosts, and
+// more like it. It skips on a droplet, which is one host only, so fn needs no
+// undo for what it makes on them.
 func onFleet(t *testing.T, n int, fn func(t *testing.T, h []*host)) {
 	t.Helper()
-	t.Parallel()
-	images := testImages()
-	if len(images) == 0 {
-		t.Skip("a fleet of containers needs an image in TEND_E2E_IMAGES")
-	}
-	t.Run(imageName(images[0]), func(t *testing.T) {
-		t.Parallel()
-		var h []*host
-		for range n {
-			h = append(h, newHost(t, images[0]))
+	onHosts(t, anyHost, func(t *testing.T, first *host) {
+		if first.shared {
+			t.Skip("needs containers for the hosts of its fleet; a droplet is one host")
+		}
+		h := []*host{first}
+		for len(h) < n {
+			h = append(h, newHost(t, first.image()))
 		}
 		fn(t, h)
 	})
+}
+
+// image is the image of the container that h is.
+func (h *host) image() string {
+	h.t.Helper()
+	out, err := exec.Command("docker", "inspect", "-f", "{{.Config.Image}}", h.container()).Output()
+	if err != nil {
+		h.t.Fatalf("read the image of %s: %v", h.container(), err)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // writeTree writes files, by their path in a new directory, and returns that.
@@ -607,6 +615,7 @@ file "web" {
 		on(h[2], "web-2 10.0.0.3"+webs, web1Line, db1Line, web2Line)
 
 		// It leaves the file again, but nothing of it goes on its host.
+		h[2].findutils()
 		records := func() string { return h[2].sh("cd /var/lib/tend && find . -type f | sort | xargs sha256sum") }
 		before := records()
 		if err := os.WriteFile(fleet, []byte(groups+web1+db1), 0o644); err != nil {
@@ -778,18 +787,18 @@ func TestFleetForgotten(t *testing.T) {
 }
 
 // validate finds what is wrong with the config of a host without connecting to
-// any.
+// any, so this test uses none of the host it gets.
 func TestFleetValidate(t *testing.T) {
-	t.Parallel()
-	bin := t.TempDir()
-	ran := filepath.Join(bin, "ran")
-	for _, name := range []string{"ssh", "docker"} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\necho \"$0 $*\" >> "+ran+"\nexit 255\n"), 0o755); err != nil {
-			t.Fatal(err)
+	onHosts(t, anyHost, func(t *testing.T, _ *host) {
+		bin := t.TempDir()
+		ran := filepath.Join(bin, "ran")
+		for _, name := range []string{"ssh", "docker"} {
+			if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\necho \"$0 $*\" >> "+ran+"\nexit 255\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	env := []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")}
-	const hosts = `
+		env := []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")}
+		const hosts = `
 group "all" { config = ["./base"] }
 host "web-1" {
   ssh           = env("TEND_E2E_UNSET")
@@ -798,35 +807,36 @@ host "web-1" {
 }
 host "try-1" { container = "none" }
 `
-	fleet := filepath.Join(writeTree(t, map[string]string{
-		"base/main.hcl": fileConfig + "file \"facts\" {\n  path = \"/srv/${host.hostname}\"\n  content = join(\",\", keys(fleet.hosts))\n}\n",
-		"fleet.hcl":     hosts,
-	}), "fleet.hcl")
-	out, stderr, code := tend(t, env, "validate", "-f", fleet)
-	if code != 0 || out != "The fleet is valid: 2 hosts.\n" || stderr != "" {
-		t.Fatalf("exit %d: %s%s", code, out, stderr)
-	}
+		fleet := filepath.Join(writeTree(t, map[string]string{
+			"base/main.hcl": fileConfig + "file \"facts\" {\n  path = \"/srv/${host.hostname}\"\n  content = join(\",\", keys(fleet.hosts))\n}\n",
+			"fleet.hcl":     hosts,
+		}), "fleet.hcl")
+		out, stderr, code := tend(t, env, "validate", "-f", fleet)
+		if code != 0 || out != "The fleet is valid: 2 hosts.\n" || stderr != "" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
 
-	if err := os.WriteFile(fleet, []byte(hosts+"host \"db-1\" { vars = { txet = \"x\" } }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	out, stderr, code = tend(t, env, "validate", "-f", fleet)
-	if want := "db-1:\n  Error: " + fleet + ":9: db-1: a value was given for variable \"txet\", which the host's config does not declare\n\nError: 1 of 3 hosts failed: db-1\n"; code != 1 || out != "" || stderr != want {
-		t.Fatalf("exit %d: %s%s\nwant %s", code, out, stderr, want)
-	}
+		if err := os.WriteFile(fleet, []byte(hosts+"host \"db-1\" { vars = { txet = \"x\" } }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, stderr, code = tend(t, env, "validate", "-f", fleet)
+		if want := "db-1:\n  Error: " + fleet + ":9: db-1: a value was given for variable \"txet\", which the host's config does not declare\n\nError: 1 of 3 hosts failed: db-1\n"; code != 1 || out != "" || stderr != want {
+			t.Fatalf("exit %d: %s%s\nwant %s", code, out, stderr, want)
+		}
 
-	// The configs are not read when the fleet file has errors.
-	if err := os.WriteFile(fleet, []byte(hosts+"hots \"db-1\" {}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	out, stderr, code = tend(t, env, "validate", "-f", fleet)
-	has(t, stderr, "Error: "+fleet+":9: Unsupported block type\n", "\nError: the fleet file has errors\n")
-	if code != 1 || out != "" {
-		t.Fatalf("exit %d: %s%s", code, out, stderr)
-	}
-	if log, err := os.ReadFile(ran); err == nil {
-		t.Fatalf("it ran %s", log)
-	}
+		// The configs are not read when the fleet file has errors.
+		if err := os.WriteFile(fleet, []byte(hosts+"hots \"db-1\" {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, stderr, code = tend(t, env, "validate", "-f", fleet)
+		has(t, stderr, "Error: "+fleet+":9: Unsupported block type\n", "\nError: the fleet file has errors\n")
+		if code != 1 || out != "" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		if log, err := os.ReadFile(ran); err == nil {
+			t.Fatalf("it ran %s", log)
+		}
+	})
 }
 
 // import takes over what is on one host, and leaves the others as they are.
@@ -901,7 +911,7 @@ host "unset-1" { vars = { text = env("TEND_E2E_UNSET") } }
 		inTest := func(fleet string, args ...string) (container, out string, code int) {
 			t.Helper()
 			os.Remove(ran)
-			out, stderr, code := tend(t, env, append([]string{"test", "-f", fleet, "--image", testImages()[0]}, args...)...)
+			out, stderr, code := tend(t, env, append([]string{"test", "-f", fleet, "--image", h[0].image()}, args...)...)
 			log, _ := os.ReadFile(ran)
 			if container = started.FindString(string(log)); container != "" {
 				t.Cleanup(func() { exec.Command("docker", "rm", "-f", "-v", container).Run() })
@@ -981,35 +991,37 @@ func TestFleetProvider(t *testing.T) {
 	})
 }
 
-// Each host's config is evaluated with its own facts.
+// Each host's config is evaluated with its own facts: the second one is of
+// another distribution, or of another version.
 func TestFleetFacts(t *testing.T) {
-	t.Parallel()
-	images := testImages()
-	if len(images) < 2 {
-		t.Skip("needs two images in TEND_E2E_IMAGES")
-	}
-	a, b := newHost(t, images[0]), newHost(t, images[1])
-	fleet := filepath.Join(writeTree(t, map[string]string{
-		"base/main.hcl": "file \"os\" {\n  path = \"" + fleetFile + "\"\n  content = \"${host.os.id} ${host.os.version_id}\"\n}",
-		"fleet.hcl":     inContainer("a", a, `config = ["./base"]`) + inContainer("b", b, `config = ["./base"]`) + unreachable,
-	}), "fleet.hcl")
-
-	out, stderr, code := tend(t, nil, "facts", "-f", fleet)
-	var got map[string]facts.Facts
-	if err := json.Unmarshal([]byte(out), &got); err != nil {
-		t.Fatalf("%v: %s", err, out)
-	}
-	if code != 3 || len(got) != 2 || got["a"].OS != a.os || got["b"].OS != b.os || a.os == b.os {
-		t.Fatalf("exit %d: %s%s", code, out, stderr)
-	}
-	has(t, stderr, "gone:\n  Error: connect to 127.0.0.1: ", "\nError: 1 of 3 hosts failed: gone\n")
-
-	if out, stderr, code := tend(t, nil, "apply", "-f", fleet, "--on", "a,b", "-y"); code != 0 {
-		t.Fatalf("exit %d: %s%s", code, out, stderr)
-	}
-	for _, h := range []*host{a, b} {
-		if got, want := h.sh("cat "+fleetFile), h.os.ID+" "+h.os.VersionID; got != want {
-			t.Errorf("%q, want %q", got, want)
+	onFleet(t, 1, func(t *testing.T, h []*host) {
+		a, other := h[0], images[0]
+		if other == a.image() {
+			other = images[1]
 		}
-	}
+		b := newHost(t, other)
+		fleet := filepath.Join(writeTree(t, map[string]string{
+			"base/main.hcl": "file \"os\" {\n  path = \"" + fleetFile + "\"\n  content = \"${host.os.id} ${host.os.version_id}\"\n}",
+			"fleet.hcl":     inContainer("a", a, `config = ["./base"]`) + inContainer("b", b, `config = ["./base"]`) + unreachable,
+		}), "fleet.hcl")
+
+		out, stderr, code := tend(t, nil, "facts", "-f", fleet)
+		var got map[string]facts.Facts
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		if code != 3 || len(got) != 2 || got["a"].OS != a.os || got["b"].OS != b.os || a.os == b.os {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		has(t, stderr, "gone:\n  Error: connect to 127.0.0.1: ", "\nError: 1 of 3 hosts failed: gone\n")
+
+		if out, stderr, code := tend(t, nil, "apply", "-f", fleet, "--on", "a,b", "-y"); code != 0 {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		for _, h := range []*host{a, b} {
+			if got, want := h.sh("cat "+fleetFile), h.os.ID+" "+h.os.VersionID; got != want {
+				t.Errorf("%q, want %q", got, want)
+			}
+		}
+	})
 }
