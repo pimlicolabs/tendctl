@@ -101,7 +101,8 @@ file "env" {
 }
 ```
 
-What is in `proxy/` comes [further down](#read-the-fleet-from-a-config).
+The two files of `proxy/` are [further down](#read-the-fleet-from-a-config). To
+follow along, copy them now: a directory that the fleet file names must exist.
 
 ## See what each host gets
 
@@ -398,7 +399,7 @@ Fleet: 2 hosts to change, 1 matches its config.
 ```
 
 What `all` and the host's own `config` gave it stays. Deleting the `host` block
-removes nothing at all: tend no longer goes to that host. To remove everything that
+removes nothing on that host: tend no longer goes there. To remove everything that
 tend created there, delete the block, then apply an empty directory to the host once:
 
 ```sh
@@ -406,9 +407,12 @@ mkdir empty
 tend apply -c empty/ --host deploy@203.0.113.12
 ```
 
-A new name for a host, or another way to reach it, changes nothing on the host
-itself: its state is there, under no name. For the same reason two `host` blocks
-must not lead to one machine: each would delete what the other's config made.
+tend keeps the state of a host on the host, under no name, so a new name or another
+way to reach it loses nothing. For the same reason two `host` blocks must not lead to
+one machine: each would delete what the other's config made.
+
+Configs that read `fleet` do follow the names in the file. When a host gets a new name
+or its block is deleted, the entries of `base/peers.hcl` change on every host.
 
 ## In CI
 
@@ -420,12 +424,18 @@ tend validate -f fleet.hcl
 tend test -f fleet.hcl --on web-1
 ```
 
+`tend validate` can do without the environment variables that values are read from.
+`tend test` needs those of the values that the config of its host gets.
+
 Save the plans of all hosts, review them, then apply those and nothing else:
 
 ```sh
 tend plan  -f fleet.hcl --json > plan.json
 tend apply -f fleet.hcl --plan plan.json
 ```
+
+The plans show what files will hold, so [treat them as you treat the
+values](/docs/reference/fleet-file/#saved-plans) that the hosts get.
 
 A host that changed in between gets nothing. Here that is `web-2`. `web-1` was being
 applied at the same time, and finished:

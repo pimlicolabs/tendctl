@@ -102,7 +102,8 @@ for configs](/docs/reference/config-language/#numbers).
 
 `env("NAME")` reads the environment of the machine that runs tend, for a secret or
 for a value that changes with every run. When a value needs a variable that is
-not set, only the host that gets it fails:
+not set, the host that gets it fails, and so does one whose config [reads it through
+`fleet`](#fleet-in-configs). The others go on:
 
 ```text
 try-1:
@@ -137,6 +138,8 @@ list or object. The variable's `type` checks it.
 - A value for a variable that the host's config does not declare is an error, and
   so is a variable that has neither a value nor a default. The variables of a
   [module](/docs/reference/config-language/#module) are set by its call, not here.
+- `null` is a value too: it sets the variable to null, over the value of a group and
+  over the variable's default. To get the default, leave the name out.
 
 ```text
 stage-1:
@@ -173,7 +176,8 @@ file above:
 there, and neither are the [facts](/docs/reference/facts/) of other hosts.
 
 Hosts work in `for_each`, with the name as `each.key` and the host as
-`each.value`, and in `for` expressions:
+`each.value`, and in `for` expressions, which go through them in the order of their
+names, not in that of the file:
 
 ```hcl title="base/identity.hcl"
 variable "private_ip" {}
@@ -200,8 +204,8 @@ firewall_port "postgres" {
 
 - `vars` has the values that the file sets for the host, and not the defaults of
   configs. Reading one that some host lacks is an error at that line of the
-  config. Set it in the group `all`, or read it with
-  `lookup(each.value.vars, "port", 3000)`.
+  config. Read it with `lookup(each.value.vars, "port", 3000)`. Or, if the config of
+  every host declares the variable, set it in the group `all`.
 - Every config can read the `vars` of every host, secrets among them.
 - A config that reads a group, or all hosts, fails while a value of one of those
   hosts has an error: two groups disagree, or an environment variable is not set.
@@ -216,9 +220,11 @@ firewall_port "postgres" {
 ## What tend does not print
 
 - `sudo_password` is not in any output.
-- A value that was read with `env()` is `(from the environment)` in `tend hosts`,
-  and errors about the fleet file leave it out. The name of the environment
-  variable is said.
+- `tend hosts` prints `(from the environment)` for the value of a variable, or an
+  `ssh` or `container`, that was read with `env()`. It shows the names of groups and
+  config directories, wherever they are from.
+- Errors about the fleet file leave out what was read with `env()`. They do name the
+  environment variable.
 - No error shows a line of the fleet file. It says which line to look at, as in
   `fleet.hcl:11`.
 
@@ -238,12 +244,12 @@ the file is [`sensitive`](/docs/guides/secrets-and-data/).
 | `tend validate` | Checks the file, and the config of every host with its values. Connects to none. | |
 | `tend test` | Applies the config of one host in a throwaway container. | `--on` |
 | `tend import` | Imports a resource on one host. | `--on` |
-| `tend fmt` | Formats the fleet file, next to the directories that `-c` names. | |
+| `tend fmt` | Formats the fleet file as well as the directories that `-c` names, or the current one without `-c`. It does not go to the directories that the fleet file names: repeat `-c` for those. | |
 
 | Flag | Meaning |
 | --- | --- |
 | `-f`, `--fleet` | The fleet file. |
-| `--on` | Only these hosts, and the hosts of these groups: `--on web,db-1`, or repeat it. `tend test` and `tend import` need it, and it must name one host. |
+| `--on` | Only these hosts, and the hosts of these groups: `--on web,db-1`, or repeat it. White space separates names too, so a file with a name on each line will do: `--on "$(cat hosts.txt)"`. A name that the file does not have is an error, and so is a selection without any host, such as a group that no host is in. `tend test` and `tend import` need it, and it must name one host. |
 | `--parallel` | How many hosts at a time, 10 unless said. They start in the file's order. |
 | `--keep-going` | Start the remaining hosts also after one has failed to apply. |
 

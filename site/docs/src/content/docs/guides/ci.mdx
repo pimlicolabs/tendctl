@@ -31,7 +31,9 @@ tend test -f fleet.hcl --on web-1
 
 `tend validate` takes a value that the file reads from an unset environment variable
 as unknown, so it needs no secrets here either. `tend test` applies the config of
-one host, in a container and not on the host itself.
+one host, in a container and not on the host itself. It needs every environment
+variable that the host's `vars` read, and those of other hosts that its config reads
+through `fleet`. A made-up value will do where the config accepts it.
 
 ## Watch for drift
 
@@ -58,6 +60,10 @@ Save the plan, review it, then apply that plan and nothing else:
 tend plan  -c config/ --host deploy@web-1 --json > plan.json
 tend apply -c config/ --host deploy@web-1 --plan plan.json
 ```
+
+The document has the diffs of the files that change, so it can hold values that the
+config got, unless the file is [`sensitive`](/docs/guides/secrets-and-data/). Keep it
+where you would keep those.
 
 Run both with the same config, variables and environment. If the host would now
 be changed differently, tend changes nothing, says what is different and exits 4:
