@@ -209,16 +209,14 @@ func renderHosts(w io.Writer, hosts []*fleet.Host) {
 	table.Flush()
 }
 
-// renderDetails prints what each host gets. It returns those for which not every
-// variable got a value, and prints below them why. Other errors of a config
-// change nothing in what the host gets.
-func renderDetails(w io.Writer, hosts []*fleet.Host, providers target.Providers, width int) []*fleet.Result {
-	var bad []*fleet.Result
-	for i, h := range hosts {
+// renderDetails prints what each host gets, and below it why its variables did
+// not all get a value. vars has those of each result, or nil for a failed one.
+func renderDetails(w io.Writer, results []*fleet.Result, vars map[*fleet.Host][]config.Variable, width int) {
+	for i, res := range results {
 		if i > 0 {
 			fmt.Fprintln(w)
 		}
-		res, diags := h.Config(nil, providers)
+		h := res.Host
 		fmt.Fprintf(w, "%s  %s\n  groups  %s\n", h.Name, h.Reached(), strings.Join(h.Groups, ", "))
 		var dirs strings.Builder
 		table := tabwriter.NewWriter(&dirs, 0, 0, 3, ' ', 0)
@@ -227,14 +225,11 @@ func renderDetails(w io.Writer, hosts []*fleet.Host, providers target.Providers,
 		}
 		table.Flush()
 		renderDetail(w, "config", dirs.String())
-		renderDetail(w, "vars", variables(h, res.Variables))
-		if res.Variables == nil {
-			failure := &fleet.Result{Host: h, Diags: diags, Files: res.Files, Err: fleet.ErrConfig}
-			bad = append(bad, failure)
-			fmt.Fprintf(w, "\n%s\n", indent(body(failure, width-2), "  "))
+		renderDetail(w, "vars", variables(h, vars[h]))
+		if res.Err != nil {
+			fmt.Fprintf(w, "\n%s\n", indent(body(res, width-2), "  "))
 		}
 	}
-	return bad
 }
 
 // renderDetail prints lines about a host, with a label before the first.

@@ -11,9 +11,11 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/fleet"
+	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
 // addFleet adds the flags of a command that can run on a whole fleet.
@@ -205,7 +207,9 @@ func hostsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if bad := renderDetails(os.Stdout, hosts, providers, terminalWidth(os.Stdout)); len(bad) > 0 {
+			results, vars := variablesOf(hosts, providers)
+			renderDetails(os.Stdout, results, vars, terminalWidth(os.Stdout))
+			if bad := failed(results); len(bad) > 0 {
 				return &exitError{code: 1, msg: someFailed(bad, len(hosts))}
 			}
 			return nil
@@ -216,6 +220,23 @@ func hostsCmd() *cobra.Command {
 	cmd.Flags().StringSliceVar(&f.on, "on", nil, "show what this host gets, or each host of this group; repeat it, or separate names with commas")
 	f.addProvider(cmd)
 	return cmd
+}
+
+// variablesOf evaluates the variables of each host's config without connecting
+// to it. A host has failed when not every one got a value. Other errors of its
+// config change nothing in what it gets.
+func variablesOf(hosts []*fleet.Host, providers target.Providers) ([]*fleet.Result, map[*fleet.Host][]config.Variable) {
+	var results []*fleet.Result
+	vars := map[*fleet.Host][]config.Variable{}
+	for _, h := range hosts {
+		c, diags := h.Config(nil, providers)
+		res := &fleet.Result{Host: h, Diags: diags, Files: c.Files}
+		if vars[h] = c.Variables; c.Variables == nil {
+			res.Err = fleet.ErrConfig
+		}
+		results = append(results, res)
+	}
+	return results, vars
 }
 
 // cutShort returns the error of a run that a signal ended before it was through

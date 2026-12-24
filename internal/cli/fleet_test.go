@@ -395,8 +395,10 @@ db-1     db-1                  all, web
 	}
 
 	out.Reset()
-	if bad := renderDetails(&out, f.Hosts, nil, 100); someFailed(bad, len(f.Hosts)) != "2 of 4 hosts failed: stage-1, db-1" {
-		t.Error(someFailed(bad, len(f.Hosts)))
+	results, vars := variablesOf(f.Hosts, nil)
+	renderDetails(&out, results, vars, 100)
+	if got := someFailed(failed(results), len(results)); got != "2 of 4 hosts failed: stage-1, db-1" {
+		t.Error(got)
 	}
 	if want := `web-1  deploy@203.0.113.11
   groups  all, web
@@ -460,15 +462,19 @@ db-1  db-1
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
 	}
 
-	// A variable without a value.
-	if err := os.WriteFile("fleet.hcl", []byte("host \"a\" { config = [\"./infra/base\"] }"), 0o644); err != nil {
+	// A variable without a value, and a default that JSON cannot write.
+	if err := os.WriteFile("plain/main.hcl", []byte("variable \"x\" { default = [1/0] }"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("fleet.hcl", []byte("host \"a\" { config = [\"./infra/base\"] }\nhost \"b\" { config = [\"./plain\"] }"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if f, diags = fleet.Load("fleet.hcl"); diags.HasErrors() {
 		t.Fatal(diags)
 	}
 	out.Reset()
-	renderDetails(&out, f.Hosts, nil, 100)
+	results, vars = variablesOf(f.Hosts, nil)
+	renderDetails(&out, results, vars, 100)
 	if want := `a  a
   groups  all
 
@@ -478,6 +484,14 @@ db-1  db-1
 
     on infra/base/main.hcl line 1, in variable "admin_email":
      1: variable "admin_email" {}
+
+b  b
+  groups  all
+
+  config  plain/   b
+
+  vars    x = (not finite)
+            default, plain/main.hcl:1
 `; out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
 	}
