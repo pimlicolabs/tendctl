@@ -361,24 +361,11 @@ func TestFleetFileErrors(t *testing.T) {
 	if err := os.WriteFile(path, []byte("\nhots \"a\" {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	printed, err := os.Create(filepath.Join(dir, "stderr"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer printed.Close()
-	stderr := os.Stderr
-	os.Stderr = printed
-	defer func() { os.Stderr = stderr }()
-	cmd := Root("")
-	cmd.SetArgs([]string{"plan", "-f", path})
-	if err := cmd.ExecuteContext(t.Context()); err == nil || err.Error() != "the fleet file has errors" {
+	_, got, err := runTend(t, "plan", "-f", path)
+	if err == nil || err.Error() != "the fleet file has errors" {
 		t.Errorf("err = %v", err)
 	}
-	got, err := os.ReadFile(printed.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := "Error: " + path + ":2: Unsupported block type\n"; !strings.HasPrefix(string(got), want) || strings.Count(string(got), "Error: ") != 1 {
+	if want := "Error: " + path + ":2: Unsupported block type\n"; !strings.HasPrefix(got, want) || strings.Count(got, "Error: ") != 1 {
 		t.Errorf("%s\nwant\n%s", got, want)
 	}
 }
@@ -571,5 +558,75 @@ c  c
   Error: fleet.hcl:5: c: a value was given for variable "nmae", which no config declares
 `; out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}
+
+// inFleet writes a fleet file with a base directory next to it, and returns its
+// path.
+func inFleet(t *testing.T, hosts string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "base"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "fleet.hcl")
+	for name, text := range map[string]string{path: hosts, filepath.Join(dir, "base/main.hcl"): "variable \"text\" { default = \"x\" }\n"} {
+		if err := os.WriteFile(name, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path
+}
+
+// runTend runs the command line args and returns what it prints.
+func runTend(t *testing.T, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	dir := t.TempDir()
+	var files [2]*os.File
+	for i, name := range []string{"stdout", "stderr"} {
+		var err error
+		if files[i], err = os.Create(filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+		defer files[i].Close()
+	}
+	was := [2]*os.File{os.Stdout, os.Stderr}
+	defer func() { os.Stdout, os.Stderr = was[0], was[1] }()
+	os.Stdout, os.Stderr = files[0], files[1]
+	cmd := Root("")
+	cmd.SetArgs(args)
+	err = cmd.ExecuteContext(t.Context())
+	var texts [2]string
+	for i, f := range files {
+		raw, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		texts[i] = string(raw)
+	}
+	return texts[0], texts[1], err
+}
+
+// A list as tend prints it can be given to --on.
+func TestOnTrimsNames(t *testing.T) {
+	path := inFleet(t, "group \"web\" {}\nhost \"web-1\" {\n config = [\"./base\"]\n groups = [\"web\"]\n}\nhost \"db-1\" { config = [\"./base\"] }\nhost \"db-2\" { config = [\"./base\"] }\n")
+	for on, want := range map[string]string{
+		"web-1, db-1":   "web-1 db-1",
+		" db-2 ,\tweb ": "web-1 db-2",
+		"web-1, ":       path + ` has no host or group ""`,
+		" ":             path + ` has no host or group ""`,
+	} {
+		hosts, err := (&flags{fleet: path, on: strings.Split(on, ",")}).hosts()
+		var got []string
+		for _, h := range hosts {
+			got = append(got, h.Name)
+		}
+		if text := strings.Join(got, " "); err == nil && text != want || err != nil && err.Error() != want {
+			t.Errorf("%q: %s, %v, want %s", on, text, err, want)
+		}
+	}
+	out, _, err := runTend(t, "hosts", "-f", path, "--on", "web-1, db-1")
+	if err != nil || !strings.Contains(out, "web-1  web-1\n") || !strings.Contains(out, "\ndb-1  db-1\n") || strings.Contains(out, "db-2") {
+		t.Errorf("%v:\n%s", err, out)
 	}
 }

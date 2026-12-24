@@ -70,7 +70,11 @@ func (f *flags) hosts() ([]*fleet.Host, error) {
 	if diags.HasErrors() {
 		return nil, &exitError{code: 1, msg: "the fleet file has errors"}
 	}
-	return file.Select(f.on)
+	var on []string // which may be pasted from a list that tend printed
+	for _, name := range f.on {
+		on = append(on, strings.TrimSpace(name))
+	}
+	return file.Select(on)
 }
 
 // openFleet returns a run over the hosts that the flags select. It connects to
