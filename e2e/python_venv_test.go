@@ -190,8 +190,18 @@ python_venv "app" {
 		if !pvHasMarker(h, venv) || pvNotOwnedBy(h, venv, "tester") != "" || pvSystemSite(h, venv) != "False" {
 			t.Fatal("forgetting it changed it")
 		}
+		// As the config wants it already: adopting it writes nothing.
+		h.findutils()
+		files := func() string {
+			t.Helper()
+			return h.sh("find " + venv + " -printf '%p %i %U:%G %m %s %T@\\n' | sort")
+		}
+		before := files()
 		if got := summary(h.apply(g)); got != "python_venv.app:create(adopt)" {
 			t.Fatalf("got %s", got)
+		}
+		if after := files(); after != before {
+			t.Fatalf("adopting it changed it:\n%s\nwas:\n%s", after, before)
 		}
 		h.apply(h.graph(removed("python_venv.app", "delete")))
 		if h.exists(venv) {
@@ -401,18 +411,32 @@ dnf_package "python" {
 python_venv "app" {
   path       = "/opt/tend-same-apply"
   depends_on = [apt_package.venv, dnf_package.python]
+}
+user "dev" {
+  name = "tend-dev"
+}
+python_venv "theirs" {
+  path       = "/opt/tend-same-apply-theirs"
+  user       = user.dev.name
+  depends_on = [apt_package.venv, dnf_package.python]
 }`)
 		p := h.plan(g)
 		if got := pvCreated(p, "python_venv.app", "python"); missing && got != "python3 (not installed yet)" {
 			t.Fatalf("python: %v", got)
 		}
+		if got := fmt.Sprint(pvCreated(p, "python_venv.theirs", "owners")); got != "[tend-dev]" {
+			t.Fatalf("owners: %s", got)
+		}
 		h.apply(g)
 		if out := h.sh("/opt/tend-same-apply/bin/python -m pip --version"); !strings.HasPrefix(out, "pip ") {
 			t.Fatalf("pip: %q", out)
 		}
+		if got := pvNotOwnedBy(h, "/opt/tend-same-apply-theirs", "tend-dev"); got != "" {
+			t.Fatalf("not tend-dev's: %s", got)
+		}
 		// The host may have had python3 before: it stays.
 		h.apply(h.graph(removed("apt_package.venv", "forget") + removed("dnf_package.python", "forget")))
-		if h.exists("/opt/tend-same-apply") {
+		if h.exists("/opt/tend-same-apply") || h.exists("/opt/tend-same-apply-theirs") {
 			t.Fatal("environment left")
 		}
 	})
@@ -472,9 +496,23 @@ python_venv "app" {
 			t.Fatalf("err = %v", err)
 		}
 
-		// An empty directory is built in, as created: removal deletes it.
+		// A create that fails in an empty directory leaves it there, empty:
+		// an interpreter whose venv fails once it has written its files.
 		pvPython(h)
+		const failsLate = `#!/bin/sh
+case " $* " in *" venv "*) python3 "$@"; echo "tend-late fails" >&2; exit 1;; esac
+exec python3 "$@"
+`
+		h.fixture("mkdir /opt/tend-late && printf '%s' "+quote(failsLate)+" > /opt/tend-late/python3 && chmod 755 /opt/tend-late/python3", "rm -rf /opt/tend-late")
 		h.fixture("mkdir /opt/tend-empty", "rm -rf /opt/tend-empty")
+		if err := pvApplyErr(h, venv("/opt/tend-empty", "/opt/tend-late/python3")); err == nil || !strings.Contains(err.Error(), "tend-late fails") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := h.sh("ls -A /opt/tend-empty"); got != "" {
+			t.Fatalf("a failed create left %q", got)
+		}
+
+		// An empty directory is built in, as created: removal deletes it.
 		g = venv("/opt/tend-empty", "python3")
 		if got := summary(h.apply(g)); got != "python_venv.app:create" {
 			t.Fatalf("got %s", got)
