@@ -665,9 +665,14 @@ func TestPipxPackageRepairs(t *testing.T) {
 			t.Fatalf("next plan: %s", got)
 		}
 
-		h.apply(h.graph(""))
-		if pipxPresent(h, venv) {
-			t.Fatal("pycowsay is left")
+		// Broken, it is removed all the same, its command too.
+		for _, broken := range []string{"rm " + venv + "/pipx_metadata.json", "ln -sfn /nonexistent " + venv + "/bin/python"} {
+			h.apply(cfg("0.0.0.2"))
+			h.sh(broken)
+			h.apply(h.graph(""))
+			if pipxPresent(h, venv) || pipxPresent(h, "/home/tester/.local/bin/pycowsay") {
+				t.Fatalf("%s: pycowsay is left", broken)
+			}
 		}
 	})
 }
