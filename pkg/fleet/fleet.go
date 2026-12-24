@@ -51,7 +51,7 @@ type gives struct {
 type Host struct {
 	Name string
 	// SSH is what ssh takes to reach it, and Container a running Docker
-	// container. One is set, unless its environment variable is not.
+	// container. One is set, unless its environment variable is unset or empty.
 	SSH, Container string
 	// Groups are the groups it is in, all first, then as the file names them.
 	Groups []string
@@ -69,7 +69,7 @@ type Host struct {
 	sshOptions   []string
 	sudoPassword *string // nil without one
 	// lacks says what keeps Target from reaching it, such as that ssh needs an
-	// environment variable that is not set.
+	// environment variable that is not set, with its line of the fleet file.
 	lacks []string
 	// conflicts says which variables its groups disagree on, and how.
 	conflicts []string

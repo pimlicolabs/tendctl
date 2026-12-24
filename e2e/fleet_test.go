@@ -355,7 +355,7 @@ host "web-1" {
 		run(given, 0, "facts", "-f", fleet)
 		// The host's own options come first, and ssh takes those.
 		has(t, run(given, 0, "apply", "-f", fleet, "-y", "--ssh-option=-oStrictHostKeyChecking=yes"), "web-1  file.x: create...\n", "\nFleet: 1 host applied.\n")
-		has(t, run([]string{"TEND_SUDO_PASSWORD=" + r.password}, 1, "plan", "-f", fleet), "web-1:\n  Error: sudo_password needs the environment variable WEB_PASSWORD, which is not set\n")
+		has(t, run([]string{"TEND_SUDO_PASSWORD=" + r.password}, 1, "plan", "-f", fleet), "web-1:\n  Error: "+fleet+":5: sudo_password needs the environment variable WEB_PASSWORD, which is not set\n")
 		if !h[0].exists(fleetFile) {
 			t.Fatal("not applied")
 		}

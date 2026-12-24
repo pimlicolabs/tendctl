@@ -15,6 +15,8 @@ func TestTarget(t *testing.T) {
 	t.Setenv("EMPTY", "")
 	t.Setenv("UNSET", "")
 	os.Unsetenv("UNSET")
+	t.Setenv("NONE", "")
+	os.Unsetenv("NONE")
 	write(t, map[string]string{"base/main.hcl": ""})
 	// How a host is reached, its ssh options and its password, or the error.
 	for attrs, c := range map[string]struct{ reached, want string }{
@@ -26,13 +28,16 @@ func TestTarget(t *testing.T) {
 		`sudo_password = ""`:              {"web-1", "ssh web-1 [-v] "},
 		`sudo_password = null`:            {"web-1", "ssh web-1 [-v] fallback"},
 		`ssh = "deploy@${env("SET")}"`:    {"(from the environment)", "ssh deploy@s3cret [-v] fallback"},
-		`ssh = env("UNSET")`:              {"(from the environment)", "ssh needs the environment variable UNSET, which is not set"},
-		`container = env("UNSET")`:        {"(from the environment)", "container needs the environment variable UNSET, which is not set"},
-		`ssh = { a = "b" }[env("UNSET")]`: {"(from the environment)", "ssh needs an environment variable that is not set"},
-		`ssh_options = [env("UNSET")]`:    {"web-1", "ssh_options needs the environment variable UNSET, which is not set"},
-		`sudo_password = env("UNSET")`:    {"web-1", "sudo_password needs the environment variable UNSET, which is not set"},
-		`ssh = env("EMPTY")`:              {"(from the environment)", "ssh is empty"},
-		`container = ""`:                  {"", "container is empty"},
+		`ssh = env("UNSET")`:              {"(from the environment)", "fleet.hcl:3: ssh needs the environment variable UNSET, which is not set"},
+		`container = env("UNSET")`:        {"(from the environment)", "fleet.hcl:3: container needs the environment variable UNSET, which is not set"},
+		`ssh = { a = "b" }[env("UNSET")]`: {"(from the environment)", "fleet.hcl:3: ssh needs an environment variable that is not set"},
+		`ssh_options = [env("UNSET")]`:    {"web-1", "fleet.hcl:3: ssh_options needs the environment variable UNSET, which is not set"},
+		`sudo_password = env("UNSET")`:    {"web-1", "fleet.hcl:3: sudo_password needs the environment variable UNSET, which is not set"},
+		`ssh = env("EMPTY")`:              {"(from the environment)", "fleet.hcl:3: ssh is empty"},
+		`container = env("EMPTY")`:        {"(from the environment)", "fleet.hcl:3: container is empty"},
+
+		`ssh = "${env("UNSET")}${env("SET")}${env("NONE")}"`:    {"(from the environment)", "fleet.hcl:3: ssh needs the environment variables NONE, UNSET, which are not set"},
+		"ssh = env(\"UNSET\")\n sudo_password = env(\"UNSET\")": {"(from the environment)", "fleet.hcl:3: ssh needs the environment variable UNSET, which is not set; fleet.hcl:4: sudo_password needs the environment variable UNSET, which is not set"},
 	} {
 		f := loaded(t, "host \"web-1\" {\n config = [\"./base\"]\n "+attrs+"\n}\nhost \"web-2\" {\n config = [\"./base\"]\n}")
 		o := Options{Providers: target.Providers{"acme": nil}, SSHOptions: []string{"-v"}, SudoPassword: "fallback"}

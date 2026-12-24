@@ -226,6 +226,8 @@ func TestLoadErrors(t *testing.T) {
 		"number":             {"host \"a\" {" + config + " vars = { mode = 0644 }\n}", "fleet.hcl:3: a number is written otherwise than it reads"},
 		"ssh":                {"host \"a\" {" + config + " ssh = [\"b\"]\n}", "fleet.hcl:3: ssh must be a string"},
 		"container":          {"host \"a\" {" + config + " container = {}\n}", "fleet.hcl:3: container must be a string"},
+		"empty ssh":          {"host \"a\" {" + config + " ssh = \"\"\n}", "fleet.hcl:3: ssh is empty"},
+		"empty container":    {"host \"a\" {" + config + " container = \"\"\n}", "fleet.hcl:3: container is empty"},
 		"not finite":         {"host \"a\" {" + config + " vars = {\n  a = 1\n  x = 1/0\n }\n}", "fleet.hcl:5: vars.x has a number that is not finite"},
 		"not finite, nested": {"group \"a\" {\n vars = { x = { y = [null, -1/0] } }\n}", "fleet.hcl:2: vars.x has a number that is not finite"},
 		"config":             {"host \"a\" {\n config = \"./base\"\n}", `fleet.hcl:2: config must be a list of directories, such as ["./base"]`},

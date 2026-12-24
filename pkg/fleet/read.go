@@ -214,7 +214,7 @@ func (r *reader) host(b block) *Host {
 	}
 	if v, ok := r.attribute(b, "ssh_options"); ok {
 		if !v.IsWhollyKnown() {
-			h.lacks = append(h.lacks, "ssh_options "+v.needs())
+			h.lack(v, "ssh_options "+v.needs())
 		} else if h.sshOptions, ok = stringList(v.Value); !ok {
 			r.errorf(v.Range, `ssh_options must be a list of strings, such as ["-p", "2222"]`)
 		}
@@ -222,7 +222,7 @@ func (r *reader) host(b block) *Host {
 	if v, ok := r.attribute(b, "sudo_password"); ok {
 		switch {
 		case !v.IsKnown():
-			h.lacks = append(h.lacks, "sudo_password "+v.needs())
+			h.lack(v, "sudo_password "+v.needs())
 		case v.Type() != cty.String:
 			r.errorf(v.Range, "sudo_password must be a string in quotes")
 		default:
@@ -290,12 +290,15 @@ func (r *reader) evaluate(b block, name string) (cty.Value, bool) {
 	return v, !diags.HasErrors() && !v.IsNull()
 }
 
+// lack adds what is wrong with v to what keeps Target from reaching h.
+func (h *Host) lack(v Value, text string) { h.lacks = append(h.lacks, line(v.Range)+": "+text) }
+
 // destination returns what the attribute called name says of how h is reached,
 // or "" when only Host.Target can say that it is an error.
 func (r *reader) destination(h *Host, name string, v Value) string {
 	h.hidden = v.Env
 	if !v.IsKnown() {
-		h.lacks = append(h.lacks, name+" "+v.needs())
+		h.lack(v, name+" "+v.needs())
 		return ""
 	}
 	text, err := convert.Convert(v.Value, cty.String)
@@ -303,8 +306,12 @@ func (r *reader) destination(h *Host, name string, v Value) string {
 		r.errorf(v.Range, "%s must be a string", name)
 		return ""
 	}
-	if text.AsString() == "" {
-		h.lacks = append(h.lacks, name+" is empty")
+	switch {
+	case text.AsString() != "":
+	case v.Env:
+		h.lack(v, name+" is empty")
+	default:
+		r.errorf(v.Range, "%s is empty", name)
 	}
 	return text.AsString()
 }
