@@ -385,7 +385,7 @@ file_replace "missing" {
 }
 
 func TestFileReplaceValidate(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		const path = "/etc/tend-replace-validate.conf"
 		const orig = "PermitRootLogin yes\n"
 		fileReplaceFixture(h, path, orig)

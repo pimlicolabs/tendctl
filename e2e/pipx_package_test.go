@@ -639,7 +639,7 @@ pipx_package "m" {
 }
 
 func TestPipxPackageRepairs(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		pipxTool(h)
 		h.user("tester")
 		cfg := func(version string) *graph.Graph {

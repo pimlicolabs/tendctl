@@ -167,7 +167,7 @@ pnpm_package "semver" {
 // TestPnpmPackageLifecycle: install, upgrade, a version and a command
 // changed by hand, and removal.
 func TestPnpmPackageLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		pnpmSetup(h)
 		h.user("tester")
 
@@ -619,7 +619,7 @@ func TestPnpmPackageErrors(t *testing.T) {
 // tend runs under sudo, which sets SUDO_USER: pnpm 12 refuses to add
 // global packages with it, and tend's commands do not pass it.
 func TestPnpmPackageRoot(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		pnpmSetup(h)
 		pnpmLeftovers(h, "/root")
 		p := h.apply(pnpmSemver(h, "root", "7.6.0"))
