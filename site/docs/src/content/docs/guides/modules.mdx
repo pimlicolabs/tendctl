@@ -313,9 +313,11 @@ another.
 
 A module sees its own variables, locals and resources, the outputs of modules it
 calls, and `host`. It does not see the names of its caller, and `--var` and
-`TEND_VAR_<name>` do not set its variables.
+`TEND_VAR_<name>` do not set its variables. Nor does it see
+[`fleet`](/docs/reference/fleet-file/#fleet-in-configs): the call passes in what it
+needs, such as a list of addresses.
 
-Nor does it see the machine that runs tend. `env` is an error in a module, and
+It does not see the machine that runs tend either. `env` is an error in a module, and
 `file`, `templatefile` and the other functions that take a path read only the
 module's own directory. The call passes the rest in, as it does with
 `token = env("RUNNER_TOKEN")` above. So a call shows everything that goes in, and

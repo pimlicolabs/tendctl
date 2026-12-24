@@ -219,8 +219,8 @@ tend works on 10 hosts at a time. `--parallel` sets another number.
 ## When a host fails
 
 A host that can't be reached, or whose config has errors, is shown with its error.
-The others are planned, and the question is about them alone. Here `workers = 8` is
-new in the group `web`, and `web-2` is down:
+The others are planned, and the question is about them alone. Say you try
+`workers = 8` in the group `web` while `web-2` is down:
 
 ```text
 web-1:
@@ -305,8 +305,8 @@ ${domain} {
 }
 ```
 
-Set `port = 8080` in the group `web`, and the proxy follows, in the same plan as
-the web hosts:
+If you changed the group `web` to `port = 8080`, the proxy would follow, in the same
+plan as the web hosts:
 
 ```text
 proxy:
@@ -349,9 +349,9 @@ Add a host to the file, and the next apply adds its name everywhere.
 
 `fleet` has what the file says, not the facts of other hosts. So a host that is
 down changes no one else's plan, and `--on web-1` plans `web-1` as a run over all
-hosts does. `vars` has only values that the file sets: `web.vars.workers` would be
-an error here, since 4 is the default of a config. Set a value that others read in
-the fleet file.
+hosts does. `vars` has only values that the file sets: with the file above,
+`web.vars.workers` is an error, since 4 is the default of a config. Set a value that
+others read in the fleet file.
 
 A config that reads `fleet` runs only with `-f`. A
 [module](/docs/guides/modules/) does not see it, so its call passes in what it
@@ -397,9 +397,14 @@ proxy:
 Fleet: 2 hosts to change, 1 matches its config.
 ```
 
-Deleting a `host` block does not do this. tend no longer goes to that host, and
-what is there stays. To clean up a host first, take it out of its groups, apply,
-then delete its block.
+What `all` and the host's own `config` gave it stays. Deleting the `host` block
+removes nothing at all: tend no longer goes to that host. To remove everything that
+tend created there, delete the block, then apply an empty directory to the host once:
+
+```sh
+mkdir empty
+tend apply -c empty/ --host deploy@203.0.113.12
+```
 
 A new name for a host, or another way to reach it, changes nothing on the host
 itself: its state is there, under no name. For the same reason two `host` blocks
@@ -422,7 +427,8 @@ tend plan  -f fleet.hcl --json > plan.json
 tend apply -f fleet.hcl --plan plan.json
 ```
 
-A host that changed in between gets nothing. Here `web-1` was applied next to it:
+A host that changed in between gets nothing. Here that is `web-2`. `web-1` was being
+applied at the same time, and finished:
 
 ```text
 Applied: web-1
@@ -442,10 +448,11 @@ The exit code is one for the whole fleet:
 | Code | Meaning |
 | --- | --- |
 | 0 | No host failed. |
-| 1 | A host failed for another reason than those below, or hosts failed for different ones. |
+| 1 | Anything else went wrong: a host failed for another reason than those below, hosts failed for different ones, or no host was started, as with an error in the fleet file. |
 | 2 | Some host has something to do, and none failed (`tend plan --detailed-exitcode`). |
 | 3 | Every host that failed could not be reached: retrying may help. |
 | 4 | Every host that failed now plans differently from its saved plan (`--plan`). |
+| 130 | You pressed Ctrl-C. |
 
 [Running in CI](/docs/guides/ci/) has more on each of these steps.
 

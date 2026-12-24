@@ -69,7 +69,7 @@ space in it, or be `all` or the name of a group.
 | `config` | list of string | Config directories for this host alone. |
 | `vars` | object | Values for the variables of this host's config, by name. |
 | `ssh_options` | list of string | Extra ssh arguments, as for `--ssh-option`. |
-| `sudo_password` | string | What `sudo` asks for on this host. Without it, tend uses `TEND_SUDO_PASSWORD`; with `""`, neither. It is not used for a container. |
+| `sudo_password` | string | What `sudo` asks for on this host. Without it, tend uses `TEND_SUDO_PASSWORD`. With `""`, `sudo` gets no password, also when that is set. It is not used for a container. |
 
 Two `host` blocks must not lead to one machine. tend does not notice, and each
 would delete there what the other's config made.
@@ -109,8 +109,9 @@ try-1:
   Error: fleet.hcl:11: try-1: vars.version needs the environment variable VERSION, which is not set
 ```
 
-In `groups` and `config`, and for `vars` as a whole, it is an error of the file.
-`tend validate` and `tend hosts` take what is missing as unknown.
+`tend validate` and `tend hosts` need none of these variables: they take such a
+value as unknown. Only in `groups` and `config`, and for `vars` as a whole, is a
+missing one an error of the file, for every command.
 
 ## The config of a host
 
@@ -234,7 +235,7 @@ the file is [`sensitive`](/docs/guides/secrets-and-data/).
 | `tend apply` | Plans the hosts, asks once, and applies the plans. | `--on`, `--parallel`, `--keep-going` |
 | `tend facts` | Prints one JSON object with the facts of each host that answers, by name. | `--on`, `--parallel` |
 | `tend hosts` | Lists the hosts, or with `--on` what each one gets. Connects to none. | `--on` |
-| `tend validate` | Checks the file, and the config of each host with its values. Connects to none. | `--on` |
+| `tend validate` | Checks the file, and the config of every host with its values. Connects to none. | |
 | `tend test` | Applies the config of one host in a throwaway container. | `--on` |
 | `tend import` | Imports a resource on one host. | `--on` |
 | `tend fmt` | Formats the fleet file, next to the directories that `-c` names. | |
@@ -242,7 +243,7 @@ the file is [`sensitive`](/docs/guides/secrets-and-data/).
 | Flag | Meaning |
 | --- | --- |
 | `-f`, `--fleet` | The fleet file. |
-| `--on` | Only these hosts, and the hosts of these groups: `--on web,db-1`, or repeat it. `tend test` and `tend import` need it to name one host, unless the file has only one. |
+| `--on` | Only these hosts, and the hosts of these groups: `--on web,db-1`, or repeat it. `tend test` and `tend import` need it, and it must name one host. |
 | `--parallel` | How many hosts at a time, 10 unless said. They start in the file's order. |
 | `--keep-going` | Start the remaining hosts also after one has failed to apply. |
 
@@ -253,8 +254,8 @@ win. `--agent-binary` and `--provider` hold for the whole run.
 `--var`, `--host`, `--container` and `--state-dir` are errors with `-f`, and so is
 `-c`, except for `tend fmt`.
 
-The [exit code](/docs/reference/cli/#exit-codes) covers all hosts: 3 or 4 when
-every host that failed did so for that reason, and 1 for anything else.
+The [exit code](/docs/reference/cli/#exit-codes) covers all hosts. When some failed,
+it is 3 or 4 if all of those failed for that reason, and 1 otherwise.
 
 ## Saved plans
 
@@ -271,9 +272,9 @@ having one:
 }
 ```
 
-What is wrong with a host goes to standard error, with all details. The document
-says less: a config's errors are not in it, nor an error that can show what was
-read from the environment.
+What is wrong with a host goes to standard error too, and the errors of a config
+only there. A plan, or another error, can hold values that the config got, also from
+the environment: treat the document as you treat those.
 
 `tend apply -f fleet.hcl --plan plan.json` applies it without asking:
 

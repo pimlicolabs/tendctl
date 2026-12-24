@@ -17,10 +17,10 @@ description: State, ownership and drift, and what happens when tend runs.
    and applies, saving state after every resource. A run that fails partway
    leaves an accurate record, and the next one continues from there.
 
-With a [fleet file](/docs/guides/fleets/), this happens for many hosts side by side.
-Each has its own connection, facts, plan and lock, and none waits for another. They
-come together once: `tend apply` asks when every host is planned, and shows all the
-plans.
+With a [fleet file](/docs/guides/fleets/), this happens for many hosts side by side,
+10 at a time unless `--parallel` says otherwise. Each has its own connection, facts,
+plan and lock, and there is no order between them. They come together once:
+`tend apply` asks when every host is planned, and shows all the plans.
 
 ### Stopping a run
 
