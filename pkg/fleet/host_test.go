@@ -306,14 +306,20 @@ func TestValuesAreNotShown(t *testing.T) {
 	write(t, map[string]string{
 		"expr/main.hcl":   variable + "file \"a\" {\n path = \"/a\"\n content = \"x${tolist(var.token)}\"\n}",
 		"type/main.hcl":   "variable \"token\" {\n type = number\n}",
+		"key/main.hcl":    "variable \"token\" {\n type = map(object({ port = number }))\n}",
 		"module/main.hcl": variable + "module \"m\" {\n source = \"../\"\n}",
 	})
-	for _, dir := range []string{"expr", "type"} {
-		f := loaded(t, "host \"web-1\" {\n config = [\"./"+dir+"\"]\n vars = { token = env(\"TOKEN\") }\n sudo_password = \"s3cret\"\n}")
+	for _, c := range []struct{ dir, token, want string }{
+		{"expr", `env("TOKEN")`, "Invalid function argument"},
+		{"type", `env("TOKEN")`, "its value was read from the environment, and is not shown"},
+		// This error would name the key.
+		{"key", `{ (env("TOKEN")) = { port = "many" } }`, "its value was read from the environment, and is not shown"},
+	} {
+		f := loaded(t, "host \"web-1\" {\n config = [\"./"+c.dir+"\"]\n vars = { token = "+c.token+" }\n sudo_password = \"s3cret\"\n}")
 		for _, fs := range []*facts.Facts{testFacts, nil} {
 			res, diags := f.Hosts[0].Config(fs, nil)
-			if got := printed(t, res, diags); !strings.Contains(got, "Error: ") || strings.Contains(got, secret) {
-				t.Errorf("%s: %s", dir, got)
+			if got := printed(t, res, diags); !strings.Contains(got, c.want) || strings.Contains(got, secret) {
+				t.Errorf("%s: %s", c.dir, got)
 			}
 		}
 	}

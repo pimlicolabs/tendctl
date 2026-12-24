@@ -197,6 +197,7 @@ func TestVariables(t *testing.T) {
 		"a default":     {vars, map[string]Input{"name": name}, byDefault},
 		"converted":     {vars, map[string]Input{"name": name, "port": port}, "name cty.StringVal(\"x\") fleet.hcl:2\nport cty.NumberIntVal(81) fleet.hcl:3\n"},
 		"a later error": {vars + "file \"a\" {\n path = local.none\n}", map[string]Input{"name": name}, byDefault},
+		"a cycle":       {vars + "locals {\n a = local.b\n b = local.a\n}", map[string]Input{"name": name}, byDefault},
 		"no variables":  {"", nil, ""},
 		"missing":       {vars, nil, "none"},
 		"wrong type":    {vars, map[string]Input{"name": name, "port": name}, "none"},
@@ -345,6 +346,7 @@ func TestErrorsOfTheFleet(t *testing.T) {
 	for expr, reads := range map[string]bool{
 		`fleet.host.vars.ip`:                                   false,
 		`fleet["host"].vars["ip"]`:                             false,
+		`jsonencode(fleet.host)`:                               false,
 		`join(",", keys(fleet.groups.web))`:                    false,
 		`join(",", keys(fleet.groups["web"]))`:                 false,
 		`join(",", keys(fleet.groups.empty))`:                  false,

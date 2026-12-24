@@ -383,6 +383,8 @@ func TestEnvironment(t *testing.T) {
 		`local.unset`:                              {true, "UNSET"},
 		`templatefile("unset.tmpl", {})`:           {true, "UNSET"},
 		`templatefile("var.tmpl", local.template)`: {true, "UNSET"},
+		`upper(env("UNSET"))`:                      {true, "UNSET"},
+		`join(",", [env("UNSET")])`:                {true, "UNSET"},
 	} {
 		f := loaded(t, "locals {\n set = [env(\"SET\")]\n unset = \"${env(\"UNSET\")}\"\n template = { v = local.unset }\n}\n"+
 			"host \"web-1\" {\n config = [\"./base\"]\n vars = {\n  a = 1\n  x = "+expr+"\n }\n}")
@@ -398,6 +400,11 @@ func TestEnvironment(t *testing.T) {
 	f := loaded(t, "host \"a\" {\n config = [\"./base\"]\n vars = { x = { a = 1 }[env(\"UNSET\")] }\n}")
 	if x := f.Hosts[0].Values["x"]; !x.Env || x.IsKnown() || x.String() != "(from the environment)" {
 		t.Errorf("x: %#v", x)
+	}
+	// The environment can choose the name of a variable too.
+	f = loaded(t, "host \"a\" {\n config = [\"./base\"]\n vars = {\n  a = 1\n  (env(\"SET\")) = 1\n }\n}")
+	if v := f.Hosts[0].Values["s3cret"]; !v.Env || v.ContainsMarked() || !v.RawEquals(cty.NumberIntVal(1)) || v.Range.Start.Line != 5 {
+		t.Errorf("a name: %#v", f.Hosts[0].Values)
 	}
 	// A mark on the whole object is one on every value.
 	for _, h := range loaded(t, "host \"a\" {\n config = [\"./base\"]\n vars = env(\"SET\") == \"x\" ? { a = 1 } : { a = 2 }\n}").Hosts {
@@ -649,6 +656,7 @@ host "web-1" { groups = ["second"] }
 		{`{ a = [1, null] }`, `{ a = [1, null] }`, "", ""},
 		{`"example.com"`, `"b"`, "Error: stage-1 gets x from two groups:\n  \"example.com\"  one     fleet.hcl:5\n  \"b\"            second  fleet.hcl:6\n" + end, "same"},
 		{`4`, `"4"`, "Error: stage-1 gets x from two groups:\n  4    one     fleet.hcl:5\n  \"4\"  second  fleet.hcl:6\n" + end, "same"},
+		{`9007199254740992`, `9007199254740993`, "Error: stage-1 gets x from two groups:\n  9007199254740992  one     fleet.hcl:5\n  9007199254740993  second  fleet.hcl:6\n" + end, "same"},
 		{`"<a&b>"`, `null`, "Error: stage-1 gets x from two groups:\n  \"<a&b>\"  one     fleet.hcl:5\n  null     second  fleet.hcl:6\n" + end, "same"},
 		{`env("SET")`, `"b"`, "Error: stage-1 gets x from two groups:\n  (from the environment)  one     fleet.hcl:5\n  \"b\"                     second  fleet.hcl:6\n" + end, "same"},
 		// What an unset variable would be is not known.
@@ -687,16 +695,26 @@ host "web-1" { groups = ["second"] }
 		}
 	}
 	// All variables that they disagree on are reported at once, with what else
-	// is wrong.
-	f = loaded(t, `group "one" { vars = { x = 1, y = 1 } }
-group "second" { vars = { x = 2, y = 2 } }
+	// is wrong, and by name: hosts with the same errors share a heading. Maps
+	// have another order each time, so once could be luck.
+	want := ""
+	for _, name := range []string{"a", "b", "c", "d"} {
+		want += "Error: a gets " + name + " from two groups:\n  1  one     fleet.hcl:1\n  2  second  fleet.hcl:2\n" + end
+	}
+	for _, name := range []string{"e", "f", "g", "h"} {
+		want += "Error: fleet.hcl:6: a: vars." + name + " needs the environment variable UNSET, which is not set\n\n"
+	}
+	for range 10 {
+		f = loaded(t, `group "one" { vars = { d = 1, c = 1, b = 1, a = 1 } }
+group "second" { vars = { d = 2, c = 2, b = 2, a = 2 } }
 host "a" {
   config = ["./base"]
   groups = ["one", "second"]
-  vars   = { z = env("UNSET") }
+  vars   = { h = env("UNSET"), g = env("UNSET"), f = env("UNSET"), e = env("UNSET") }
 }`)
-	res, diags := f.Hosts[0].Config(testFacts, nil)
-	if got := printed(t, res, diags); !strings.Contains(got, "a gets x from") || !strings.Contains(got, "a gets y from") || !strings.Contains(got, "vars.z needs") {
-		t.Error(got)
+		res, diags := f.Hosts[0].Config(testFacts, nil)
+		if got := printed(t, res, diags); got != want {
+			t.Fatalf("%s\nwant\n%s", got, want)
+		}
 	}
 }
