@@ -262,6 +262,37 @@ func TestSELinuxPortOfThePolicy(t *testing.T) {
 			spCheck(h, proto, port, "", "tend_test_port_t")
 		}
 
+		// A port inside a range the policy defines is a record of its own.
+		// Over the range, a local record would overlap it.
+		h.apply(spConfig(h, "18205", "udp", "tend_other_port_t"))
+		inside := func() {
+			t.Helper()
+			spCheck(h, "udp", "18205", "tend_other_port_t", "tend_other_port_t")
+			spCheck(h, "udp", "18200-18210", "", "tend_test_port_t")
+		}
+		inside()
+		g := h.graph(`
+selinux_port "p" {
+  port     = 18205
+  protocol = "udp"
+  type     = "tend_other_port_t"
+}
+selinux_port "range" {
+  port     = "18200-18210"
+  protocol = "udp"
+  type     = "tend_other_port_t"
+}`)
+		p := h.plan(g)
+		if got := summary(p); got != "selinux_port.range:create" {
+			t.Fatalf("the range around it: got %s", got)
+		}
+		if _, err := h.target.Apply(context.Background(), g, p, nil); err == nil || !strings.HasSuffix(err.Error(), "\nlocal port records cannot overlap: remove the other one first") {
+			t.Fatalf("the range around it: %v", err)
+		}
+		inside()
+		h.apply(h.graph(""))
+		spCheck(h, "udp", "18205", "")
+
 		// The distribution's policy: 8080/tcp is http_cache_port_t's.
 		spKeep(h, "tcp", "8080")
 		spCheck(h, "tcp", "8080", "", "http_cache_port_t")
