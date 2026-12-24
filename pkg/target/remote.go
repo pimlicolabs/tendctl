@@ -282,13 +282,15 @@ func (r *Remote) agent(ctx context.Context, command, password string, onEvent fu
 		io.WriteString(input, password+"\n") // a pipe holds it unread
 	}
 
-	// The client goes on after ctx, for the answer, until abandon.
+	// The client goes on after ctx, for the answer, until abandon. The timeout
+	// is read here: the function below can outlive this call.
+	timeout := stopTimeout
 	clientCtx, abandon := context.WithCancel(context.WithoutCancel(ctx))
 	defer abandon()
 	defer context.AfterFunc(clientCtx, func() { output.Close() })()
 	defer context.AfterFunc(ctx, func() {
 		input.Close()
-		time.AfterFunc(stopTimeout, abandon)
+		time.AfterFunc(timeout, abandon)
 	})()
 
 	var stderr bytes.Buffer
@@ -330,7 +332,7 @@ func (r *Remote) agent(ctx context.Context, command, password string, onEvent fu
 	}
 
 	if clientCtx.Err() != nil {
-		return nil, fmt.Errorf("%w: %s did not answer within %s that it stopped: what it was doing may still be running there, and tend's lock is held until that ends", context.Cause(ctx), r.Transport, stopTimeout)
+		return nil, fmt.Errorf("%w: %s did not answer within %s that it stopped: what it was doing may still be running there, and tend's lock is held until that ends", context.Cause(ctx), r.Transport, timeout)
 	}
 	msg := strings.TrimSpace(stderr.String())
 	switch {
