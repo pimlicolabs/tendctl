@@ -369,14 +369,15 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// What is forgotten stays on the host: no removal takes it along. A setting
 	// keeps no object, but the files it wrote stay. The removal of a path in
 	// holds, as resolved, keeps that path for what is forgotten there or in it.
+	// What is forgotten stays where it was made: a link on the way to its path
+	// can lead elsewhere since, as when a failed apply moved it.
 	forgotten, holds := map[string]bool{}, map[string]bool{}
-	for _, rec := range append(slices.DeleteFunc(allRecords(st), func(rec *state.Record) bool { return !forgets(rec) }), earlier...) {
-		key := rec.Type + " " + rec.ID
+	for _, rec := range append(slices.DeleteFunc(allRecords(st), func(rec *state.Record) bool { return !forgets(rec) || ids[rec.Type+" "+rec.ID] != "" }), earlier...) {
 		t, ok := e.Registry[rec.Type]
-		if !ok || c.Declared[key] != nil || e.wasAbsent(rec) {
+		if !ok || e.wasAbsent(rec) {
 			continue
 		}
-		for _, p := range recordPaths(c, t, rec) {
+		for _, p := range madePaths(c, t, rec) {
 			if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
@@ -385,7 +386,8 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				holds[dir] = true
 			}
 		}
-		if spec, err := t.Decode(rec.Spec); err == nil && !t.IsSetting(c, spec) {
+		key := rec.Type + " " + rec.ID
+		if spec, err := t.Decode(rec.Spec); err == nil && c.Declared[key] == nil && !t.IsSetting(c, spec) {
 			c.Declared[key], c.Forgotten[key] = spec, true
 		}
 	}
@@ -409,7 +411,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	for _, rec := range allRecords(st) {
 		t, ok := e.Registry[rec.Type]
-		if !ok || !t.ClaimsPath || forgets(rec) || e.wasAbsent(rec) || c.Managed[rec.ID] || holds[names.real[rec.ID]] {
+		if !ok || !t.ClaimsPath || forgets(rec) || e.wasAbsent(rec) || c.Managed[rec.ID] || holds[names.records[rec]] {
 			continue
 		}
 		names.mark(c.Leaving, rec.ID)
@@ -481,7 +483,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		// be gone, unless something forgotten keeps it.
 		prior := it.prior
 		deletes := prior != nil && !forgets(prior) && !e.wasAbsent(prior)
-		keeps := deletes && holds[names.real[prior.ID]]
+		keeps := deletes && holds[names.records[prior]]
 		if deletes && !keeps {
 			it.live, it.exists = nil, false
 		} else if it.live, it.exists, err = it.typ.Read(c, it.spec); err != nil {
@@ -1541,6 +1543,16 @@ func recordPaths(c *resource.Ctx, t *resource.Type, r *state.Record) []string {
 		paths = append(paths, kept...)
 	}
 	return paths
+}
+
+// madePaths is recordPaths, but with the place the record says the resource was
+// made at (resource.Placed) instead of its ID, which can lead elsewhere now.
+func madePaths(c *resource.Ctx, t *resource.Type, r *state.Record) []string {
+	paths, at := recordPaths(c, t, r), t.MadeAt(r.Data)
+	if at == "" {
+		return paths
+	}
+	return append(slices.DeleteFunc(paths, func(p string) bool { return p == r.ID }), at)
 }
 
 // ignoredUnchanged reports whether attr keeps what was done to it by hand:

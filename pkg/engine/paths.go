@@ -261,6 +261,9 @@ func (e *Engine) pathNames(c *resource.Ctx, items []*item, st *state.State) path
 	for _, rec := range append(allRecords(st), st.Forgotten...) {
 		if t, ok := e.Registry[rec.Type]; ok {
 			add(t.ClaimsPath, rec.ID, recordPaths(c, t, rec))
+			if at := t.MadeAt(rec.Data); at != "" {
+				add(false, "", []string{at})
+			}
 			n.records[rec] = recordRealID(t, rec)
 		}
 	}

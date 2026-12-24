@@ -284,6 +284,39 @@ func TestForgottenByAFailedApply(t *testing.T) {
 		h.apply("file.data:delete")
 		h.has("")
 	})
+	// The switch to a release: the old one goes last, when the link leads to the
+	// new one.
+	t.Run("through a link that leads elsewhere since", func(t *testing.T) {
+		for _, again := range []bool{false, true} { // whether the next config has it again
+			h := newAbsentHost(t)
+			release := func(n string) []graph.Resource {
+				return []graph.Resource{h.directory("release", "releases/"+n, ""),
+					h.res("symlink", "current", `{"path":"$/current","target":"releases/`+n+`"}`, after("directory.release"))}
+			}
+			data := h.directory("data", "current/data", "", after("symlink.current"))
+			line := h.res("file_line", "conf", `{"path":"$/current/conf","line":"x"}`, after("symlink.current"))
+			mkTree(t, h.dir, "releases/")
+			if _, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: append(release("1"), data)}, nil); err != nil {
+				t.Fatal(err)
+			}
+			mkTree(t, h.dir, "releases/1/data/precious", "releases/1/conf")
+			h.apply("file_line.conf:create", append(release("1"), data, line)...)
+
+			forget := []graph.Removed{{From: "directory.data", OnRemove: graph.OnRemoveForget}, {From: "file_line.conf", OnRemove: graph.OnRemoveForget}}
+			h.stops("file_line.conf:forget directory.data:forget directory.release:replace symlink.current:update file.typo:create",
+				&graph.Graph{Removed: forget, Resources: append(release("2"), h.file("typo", "nowhere/x", after("symlink.current")))})
+			want := "current releases/ releases/1/ releases/1/conf releases/1/data/ releases/1/data/precious releases/2/"
+			g := &graph.Graph{Removed: forget, Resources: release("2")}
+			if again {
+				g, want = &graph.Graph{Resources: append(g.Resources, data)}, want+" releases/2/data/"
+			}
+			if _, err := h.engine.Apply(context.Background(), g, nil); err != nil {
+				t.Fatal(err)
+			}
+			h.has(want)
+			h.converged(g.Resources...)
+		}
+	})
 	t.Run("at the path of an older record, then that goes", func(t *testing.T) {
 		h := newAbsentHost(t)
 		h.apply("directory.app:create archive.app:create", h.directory("app", "app", ""), h.archive("app", "app", after("directory.app")))
