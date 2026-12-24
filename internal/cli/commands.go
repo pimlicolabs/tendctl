@@ -154,10 +154,15 @@ func testCmd() *cobra.Command {
 		Short: "Apply the config in a throwaway container, then check a second plan is empty",
 		Long: "Start a container from --image, apply the config there, and plan again. The test\n" +
 			"fails if the apply fails or the second plan is not empty: the config is not idempotent.\n" +
-			"Containers do not run systemd, so configs that manage services need a real host.",
+			"Containers do not run systemd, so configs that manage services need a real host.\n" +
+			"With a fleet file, apply the config of one of its hosts, with the values that it gets.\n" +
+			"The host itself is not reached.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			if err := f.pickOne(cmd); err != nil {
+				return err
+			}
 			var nonce [4]byte
 			rand.Read(nonce[:])
 			name := "tend-test-" + hex.EncodeToString(nonce[:])
@@ -208,6 +213,7 @@ func testCmd() *cobra.Command {
 		},
 	}
 	f.addConfig(cmd)
+	f.addOne(cmd)
 	cmd.Flags().StringVar(&image, "image", "ubuntu:24.04", "container image to test in")
 	cmd.Flags().BoolVar(&keep, "keep", false, "keep the container afterwards")
 	return cmd
@@ -261,6 +267,9 @@ func importCmd() *cobra.Command {
 			if len(args) == 2 {
 				imp.ID = args[1]
 			}
+			if err := f.pickOne(cmd); err != nil {
+				return err
+			}
 			t, g, err := prepare(cmd, &f)
 			if err != nil {
 				return err
@@ -282,5 +291,6 @@ func importCmd() *cobra.Command {
 	}
 	f.addConfig(cmd)
 	f.addTarget(cmd)
+	f.addOne(cmd)
 	return cmd
 }

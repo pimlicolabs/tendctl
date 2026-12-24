@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -325,34 +326,48 @@ func TestCheckFleet(t *testing.T) {
 	const vars = "--var" + with + "set vars in the fleet file, on a host or a group"
 	const state = "--state-dir" + with + "each host of a fleet has its state in /var/lib/tend"
 	for args, want := range map[string]string{
-		"plan -f F -c .":           config,
-		"plan -f F --var a=b":      vars,
-		"apply -f F --host h":      "--host" + picks,
-		"facts -f F --container c": "--container" + picks,
-		"plan -f F --state-dir /x": state,
-		"validate -f F -c .":       config,
-		"validate -f F --var a=b":  vars,
-		"validate --on a":          "--on needs a fleet file, given with -f",
-		"validate -f F --on=":      "--on names no host or group",
-		"validate --fleet=":        "-f names no fleet file",
-		"validate -f M":            "the fleet file has errors",
-		"validate -f F":            none + " has no hosts",
-		"validate -f O --on b":     one + " has no host or group \"b\"",
-		"apply -f F -y --plan=":    "--plan names no file",
-		"apply -f F --plan F":      none + " is not a plan saved by plan --json: EOF",
-		"plan --on a":              "--on needs a fleet file, given with -f",
-		"facts --parallel 2":       "--parallel needs a fleet file, given with -f",
-		"apply --keep-going":       "--keep-going needs a fleet file, given with -f",
-		"plan -f F --parallel 0":   "--parallel must be at least 1",
-		"plan -f F --on=":          "--on names no host or group",
-		"facts --fleet=":           "-f names no fleet file",
-		"plan -f M":                "the fleet file has errors",
-		"hosts":                    "required flag(s) \"fleet\" not set",
-		"hosts --fleet=":           "-f names no fleet file",
-		"hosts -f F --on=":         "--on names no host or group",
-		"hosts -f M":               "the fleet file has errors",
-		"hosts -f F":               none + " has no hosts",
-		"plan -f F":                none + " has no hosts",
+		"plan -f F -c .":                    config,
+		"plan -f F --var a=b":               vars,
+		"apply -f F --host h":               "--host" + picks,
+		"facts -f F --container c":          "--container" + picks,
+		"plan -f F --state-dir /x":          state,
+		"validate -f F -c .":                config,
+		"validate -f F --var a=b":           vars,
+		"validate --on a":                   "--on needs a fleet file, given with -f",
+		"validate -f F --on=":               "--on names no host or group",
+		"validate --fleet=":                 "-f names no fleet file",
+		"validate -f M":                     "the fleet file has errors",
+		"validate -f F":                     none + " has no hosts",
+		"validate -f O --on b":              one + " has no host or group \"b\"",
+		"test -f F -c .":                    config,
+		"test -f F --var a=b":               vars,
+		"test --on a":                       "--on needs a fleet file, given with -f",
+		"test --fleet=":                     "-f names no fleet file",
+		"test -f M":                         "the fleet file has errors",
+		"test -f O --on b":                  one + " has no host or group \"b\"",
+		"import -f F -c . file.x":           config,
+		"import -f F --var a=b file.x":      vars,
+		"import -f F --host h file.x":       "--host" + picks,
+		"import -f F --container c file.x":  "--container" + picks,
+		"import -f F --state-dir /x file.x": state,
+		"import --on a file.x":              "--on needs a fleet file, given with -f",
+		"import --fleet= file.x":            "-f names no fleet file",
+		"import -f O --on b file.x":         one + " has no host or group \"b\"",
+		"apply -f F -y --plan=":             "--plan names no file",
+		"apply -f F --plan F":               none + " is not a plan saved by plan --json: EOF",
+		"plan --on a":                       "--on needs a fleet file, given with -f",
+		"facts --parallel 2":                "--parallel needs a fleet file, given with -f",
+		"apply --keep-going":                "--keep-going needs a fleet file, given with -f",
+		"plan -f F --parallel 0":            "--parallel must be at least 1",
+		"plan -f F --on=":                   "--on names no host or group",
+		"facts --fleet=":                    "-f names no fleet file",
+		"plan -f M":                         "the fleet file has errors",
+		"hosts":                             "required flag(s) \"fleet\" not set",
+		"hosts --fleet=":                    "-f names no fleet file",
+		"hosts -f F --on=":                  "--on names no host or group",
+		"hosts -f M":                        "the fleet file has errors",
+		"hosts -f F":                        none + " has no hosts",
+		"plan -f F":                         none + " has no hosts",
 		"apply -f F --on a,b --parallel 1 --keep-going --ssh-option=-v --agent-binary linux/arm64=x -y": none + " has no hosts",
 	} {
 		cmd := Root("")
@@ -807,5 +822,59 @@ host "broken-2" { config = ["./broken"] }`)
 	cmd.SetArgs([]string{"validate", "-f", path})
 	if c, ok := errors.AsType[cancelled](cmd.ExecuteContext(ctx)); !ok || c.signal != syscall.SIGINT {
 		t.Error("Ctrl-C did not end it")
+	}
+}
+
+// test and import work on one host, and reach nothing before they know which.
+func TestFleetOneHost(t *testing.T) {
+	dir := t.TempDir()
+	ran := filepath.Join(dir, "ran")
+	script := "#!/bin/sh\necho \"$(basename \"$0\") $1\" >> " + ran + "\nexit 255\n"
+	for _, name := range []string{"docker", "ssh"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const one = "host \"a\" { config = [\"./base\"] }\n"
+	single, several := inFleet(t, one), inFleet(t, "group \"web\" {}\ngroup \"db\" {}\n"+one+`
+host "b" {
+  config = ["./base"]
+  groups = ["web"]
+}
+host "c" {
+  ssh    = env("TEND_TEST_UNSET")
+  config = ["./base"]
+  groups = ["web", "db"]
+}`)
+	for _, c := range []struct {
+		file string
+		on   []string
+		err  string // before anything is reached
+	}{
+		{several, nil, "name one host with --on, not 3 hosts"},
+		{several, []string{"--on", "a,b"}, "name one host with --on, not 2 hosts"},
+		{several, []string{"--on", "web"}, "name one host with --on, not 2 hosts"},
+		{several, []string{"--on", "a"}, ""},
+		{several, []string{"--on", "db"}, ""},
+		{single, nil, ""},
+	} {
+		for _, command := range [][]string{{"test"}, {"import", "file.x"}} {
+			os.Remove(ran)
+			_, _, err := runTend(t, append(append(command, "-f", c.file), c.on...)...)
+			log, _ := os.ReadFile(ran)
+			want, wantErr := "docker run\n", c.err // test leaves the host itself alone
+			switch {
+			case c.err != "":
+				want = ""
+			case command[0] == "import" && slices.Contains(c.on, "db"):
+				want, wantErr = "", "c: "+c.file+":10: ssh needs the environment variable TEND_TEST_UNSET, which is not set"
+			case command[0] == "import":
+				want = "ssh"
+			}
+			if err == nil || wantErr != "" && err.Error() != wantErr || want == "" && len(log) > 0 || !strings.HasPrefix(string(log), want) {
+				t.Errorf("%s %s: err = %v, ran %q", command[0], c.on, err, log)
+			}
+		}
 	}
 }

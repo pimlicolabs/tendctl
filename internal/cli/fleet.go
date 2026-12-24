@@ -30,6 +30,12 @@ func (f *flags) addOn(cmd *cobra.Command) {
 	cmd.Flags().StringSliceVar(&f.on, "on", nil, "with a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas")
 }
 
+// addOne adds the flags of a command that can work on one host of a fleet.
+func (f *flags) addOne(cmd *cobra.Command) {
+	cmd.Flags().StringVarP(&f.fleet, "fleet", "f", "", "take the host, its config and its values from a fleet file")
+	cmd.Flags().StringSliceVar(&f.on, "on", nil, "with a fleet file: the host; needed unless the file has only one")
+}
+
 // checkFleet reports whether cmd runs on a fleet, and refuses flags that do
 // not go together. An empty value is not a missing flag: --on "$HOSTS" without
 // HOSTS must not mean every host, nor -f "$FLEET" this machine, nor --plan
@@ -101,14 +107,36 @@ func (f *flags) openFleet(saved *fleet.SavedPlan) (*fleet.Run, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fleet.Open(hosts, fleet.Options{
+	return fleet.Open(hosts, f.fleetOptions(binary, providers)), nil
+}
+
+func (f *flags) fleetOptions(binary target.AgentBinary, providers target.Providers) fleet.Options {
+	return fleet.Options{
 		Binary:       binary,
 		Providers:    providers,
 		SSHOptions:   f.sshOpts,
 		SudoPassword: os.Getenv("TEND_SUDO_PASSWORD"),
 		Parallel:     f.parallel,
 		KeepGoing:    f.keepGoing,
-	}), nil
+	}
+}
+
+// pickOne sets the host that a command for one host works on, when cmd is given
+// a fleet file. It reaches nothing.
+func (f *flags) pickOne(cmd *cobra.Command) error {
+	onFleet, err := f.checkFleet(cmd)
+	if err != nil || !onFleet {
+		return err
+	}
+	hosts, err := f.hosts(nil)
+	if err != nil {
+		return err
+	}
+	if len(hosts) != 1 {
+		return fmt.Errorf("name one host with --on, not %s", hostCount(len(hosts)))
+	}
+	f.one = hosts[0]
+	return nil
 }
 
 // planFleet plans every selected host and shows the plans. As JSON they are a

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -766,6 +767,98 @@ host "try-1" { container = "none" }
 	if log, err := os.ReadFile(ran); err == nil {
 		t.Fatalf("it ran %s", log)
 	}
+}
+
+// import takes over what is on one host, and leaves the others as they are.
+func TestFleetImport(t *testing.T) {
+	onFleet(t, 2, func(t *testing.T, h []*host) {
+		dir := writeTree(t, map[string]string{
+			"base/main.hcl": fileConfig,
+			"fleet.hcl":     "group \"all\" { config = [\"./base\"] }\n" + inContainer("a", h[0], `vars = { text = "a" }`) + inContainer("b", h[1], `vars = { text = "b" }`),
+		})
+		fleet := filepath.Join(dir, "fleet.hcl")
+		for _, h := range h {
+			h.sh("echo mine > " + fleetFile)
+		}
+		out, stderr, code := tend(t, nil, "apply", "-f", fleet, "-y")
+		has(t, out, ", adopting what is there\n", "\nFleet: 2 hosts applied.\n")
+		if code != 0 {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
+		for _, on := range [][]string{nil, {"--on", "a,b"}, {"--on", "all"}} {
+			out, stderr, code := tend(t, nil, append([]string{"import", "-f", fleet, "file.x"}, on...)...)
+			if code != 1 || out != "" || stderr != "Error: name one host with --on, not 2 hosts\n" {
+				t.Fatalf("%s: exit %d: %s%s", on, code, out, stderr)
+			}
+		}
+		if out, stderr, code := tend(t, nil, "import", "-f", fleet, "--on", "a", "file.x"); code != 0 || out != "file.x: tend's own now\n" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
+		// What is a's own goes with its block, and b still needs a decision.
+		if err := os.WriteFile(filepath.Join(dir, "base/main.hcl"), []byte("variable \"text\" {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, stderr, code = tend(t, nil, "apply", "-f", fleet, "-y")
+		has(t, out, "a:\n  Changes:\n    - file.x ("+fleetFile+")", "b:\n  Changes:\n    ? file.x ("+fleetFile+")", "\nFleet: 1 host applied, 1 failed.\n")
+		if code != 1 || h[0].exists(fleetFile) || h[1].sh("cat "+fleetFile) != "b" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+	})
+}
+
+// test applies the config of one host, with its values, in a container of its
+// own.
+func TestFleetTest(t *testing.T) {
+	onFleet(t, 1, func(t *testing.T, h []*host) {
+		dir := writeTree(t, map[string]string{
+			"base/main.hcl": fileConfig,
+			"web/main.hcl":  "file \"web\" {\n  path = \"" + fleetFile + "-web\"\n  content = \"${fleet.host.name} of ${join(\",\", keys(fleet.hosts))}\"\n}",
+			"bad/main.hcl":  "exec \"bad\" {\n  command = \"exit 7\"\n  creates = \"/none\"\n  irreversible = true\n}",
+			"fleet.hcl": "group \"all\" { config = [\"./base\"] }\n" +
+				inContainer("web-1", h[0], "config = [\"./web\"]\n  vars = { text = \"for web-1\" }") +
+				"host \"bad-1\" { config = [\"./bad\"] }\n",
+		})
+		fleet := filepath.Join(dir, "fleet.hcl")
+		// inTest runs tend test, and returns the name of its container.
+		started := regexp.MustCompile(`tend-test-[0-9a-f]+`)
+		inTest := func(args ...string) (container, out string, code int) {
+			t.Helper()
+			out, stderr, code := tend(t, nil, append([]string{"test", "-f", fleet, "--image", testImages()[0]}, args...)...)
+			out += stderr
+			if container = started.FindString(out); container != "" {
+				t.Cleanup(func() { exec.Command("docker", "rm", "-f", "-v", container).Run() })
+			}
+			return container, out, code
+		}
+
+		if container, out, code := inTest(); code != 1 || container != "" || out != "Error: name one host with --on, not 2 hosts\n" {
+			t.Fatalf("exit %d: %s", code, out)
+		}
+
+		container, out, code := inTest("--on", "web-1", "--keep")
+		has(t, out, "\nPass: applied, and a second plan is empty.\n", "\nKept container "+container+".\n")
+		if code != 0 {
+			t.Fatalf("exit %d: %s", code, out)
+		}
+		got, err := exec.Command("docker", "exec", container, "cat", fleetFile, fleetFile+"-web").CombinedOutput()
+		if err != nil || string(got) != "for web-1web-1 of bad-1,web-1" {
+			t.Fatalf("%v: %s", err, got)
+		}
+		if h[0].exists(fleetFile) || h[0].exists("/var/lib/tend") {
+			t.Fatal("web-1 itself was touched")
+		}
+
+		container, out, code = inTest("--on", "bad-1")
+		has(t, out, "\nError: apply failed: ")
+		if code != 1 || container == "" {
+			t.Fatalf("exit %d: %s", code, out)
+		}
+		if err := exec.Command("docker", "inspect", container).Run(); err == nil {
+			t.Fatalf("it left %s", container)
+		}
+	})
 }
 
 // The config of a host knows the providers given with --provider, and the host

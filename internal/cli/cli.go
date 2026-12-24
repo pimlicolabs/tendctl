@@ -18,6 +18,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/fleet"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
@@ -104,6 +105,9 @@ type flags struct {
 	on        []string
 	parallel  int
 	keepGoing bool
+	// one is the host of the fleet file that a command for one host works on.
+	// Its config is applied to container instead when that is set, for test.
+	one *fleet.Host
 }
 
 func (f *flags) addConfig(cmd *cobra.Command) {
@@ -190,6 +194,12 @@ func (f *flags) target() (target.Target, error) {
 		}, nil
 	case f.container != "":
 		return &target.Remote{Transport: &target.Docker{Container: f.container}, Binary: binary, Providers: providers}, nil
+	case f.one != nil:
+		t, err := f.one.Target(f.fleetOptions(binary, providers))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", f.one.Name, err)
+		}
+		return t, nil
 	}
 	return &target.Local{StateDir: f.stateDir, Providers: providers}, nil
 }
@@ -203,6 +213,14 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 	providers, err := f.releases()
 	if err != nil {
 		return nil, err
+	}
+	if f.one != nil {
+		res, diags := f.one.Config(fs, providers)
+		printDiags(res.Files, diags)
+		if diags.HasErrors() {
+			return nil, &exitError{code: 1, msg: f.one.Name + ": " + fleet.ErrConfig.Error()}
+		}
+		return res.Graph, nil
 	}
 	env := map[string]string{}
 	for _, kv := range os.Environ() {

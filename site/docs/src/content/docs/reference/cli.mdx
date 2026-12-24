@@ -75,6 +75,8 @@ tend import <address> [id] [flags]
 | `--container` | string | Manage a running Docker container |
 | `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for a host platform: `--agent-binary linux/arm64=./tend-arm64` |
+| `-f, --fleet` | string | Take the host, its config and its values from a fleet file |
+| `--on` | string, repeatable | With a fleet file: the host; needed unless the file has only one |
 
 ## `tend validate`
 
@@ -148,7 +150,7 @@ tend hosts [flags]
 
 ## `tend test`
 
-Start a container from `--image`, apply the config there, and plan again. The test fails if the apply fails or the second plan is not empty: the config is not idempotent. Containers do not run systemd, so configs that manage services need a real host.
+Start a container from `--image`, apply the config there, and plan again. The test fails if the apply fails or the second plan is not empty: the config is not idempotent. Containers do not run systemd, so configs that manage services need a real host. With a fleet file, apply the config of one of its hosts, with the values that it gets. The host itself is not reached.
 
 ```sh frame="none"
 tend test [flags]
@@ -159,6 +161,8 @@ tend test [flags]
 | `-c, --config` | string, repeatable | Config directory; repeat to layer directories into one graph. Default `.` |
 | `--var` | string, repeatable | Set a variable: `--var name=value`, with a list, map or object as JSON (or set `TEND_VAR_name` in the environment) |
 | `--provider` | string, repeatable | Directory with the release of a provider that the config declares: `--provider name=./dir` |
+| `-f, --fleet` | string | Take the host, its config and its values from a fleet file |
+| `--on` | string, repeatable | With a fleet file: the host; needed unless the file has only one |
 | `--image` | string | Container image to test in. Default `ubuntu:24.04` |
 | `--keep` | bool | Keep the container afterwards |
 
