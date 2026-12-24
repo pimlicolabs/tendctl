@@ -12,7 +12,8 @@ description: State, ownership and drift, and what happens when tend runs.
    on your machine, so variables, templates and environment variables are read
    there.
 3. **Copy itself over.** The same binary runs on the host as an agent, as root.
-   It exits when the run ends: there is no daemon.
+   It exits when the run ends: there is no daemon. On the local machine there is
+   nothing to copy, and you run tend as root yourself.
 4. **Lock, plan, apply.** The agent locks the host, reads every resource, plans
    and applies, saving state after every resource. A run that fails partway
    leaves an accurate record, and the next one continues from there.
