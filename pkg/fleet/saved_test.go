@@ -12,10 +12,11 @@ import (
 // A saved plan goes through JSON and is applied to the hosts that need it, and
 // to no other. A host that has no plan in it, or one with problems, fails.
 func TestSaveAndApprove(t *testing.T) {
-	r, hosts := run(t, 6, Options{Parallel: 1, KeepGoing: true})
+	r, hosts := run(t, 7, Options{Parallel: 1, KeepGoing: true})
 	hosts[1].planErr = errors.New("exec.x: no answer")
 	hosts[2].problem = true
 	hosts[3].done = true
+	hosts[6].forgot = true
 	r.results[4].Host.Values["nam"] = Value{}
 	saved := Save(r.Plan(t.Context()))
 	raw, err := json.Marshal(saved)
@@ -28,7 +29,8 @@ func TestSaveAndApprove(t *testing.T) {
 		`{"name":"c","plan":{"drift":null,"changes":[` + change + `],"problems":[{"address":"file.x","message":"decide"}]}},` +
 		`{"name":"d","plan":{"drift":null,"changes":null}},` +
 		`{"name":"e","error":"the config has errors"},` +
-		`{"name":"f","plan":{"drift":null,"changes":[` + change + `]}}]}`; string(raw) != want {
+		`{"name":"f","plan":{"drift":null,"changes":[` + change + `]}},` +
+		`{"name":"g","plan":{"drift":null,"changes":null,"forgotten":["file.old"]}}]}`; string(raw) != want {
 		t.Errorf("got\n%s\nwant\n%s", raw, want)
 	}
 	var read SavedPlan
@@ -38,27 +40,29 @@ func TestSaveAndApprove(t *testing.T) {
 
 	// The next run, in which nothing is wrong with b any more, but the config
 	// of f is, and which has a host more.
-	r, hosts = run(t, 7, Options{Parallel: 1, KeepGoing: true})
+	r, hosts = run(t, 8, Options{Parallel: 1, KeepGoing: true})
 	r.results[5].Host.Values["nam"] = Value{}
+	hosts[6].forgot = true
 	const failed = "b: it has no saved plan, because planning it failed: exec.x: no answer, " +
 		"c: the plan needs decisions:\n\nfile.x: decide, d: planned, " +
 		"e: it has no saved plan, because planning it failed: the config has errors, " +
-		"f: the config has errors, g: it is not in the saved plan"
+		"f: the config has errors, "
+	const missing = "h: it is not in the saved plan"
 	results := r.Approve(t.Context(), &read)
-	if got := states(results); got != "a: planned, "+failed {
+	if got := states(results); got != "a: planned, "+failed+"g: planned, "+missing {
 		t.Error(got)
 	}
 	if results[0].Plan != read.Hosts[0].Plan || results[2].Plan != read.Hosts[2].Plan || results[5].Plan != nil || !results[5].Diags.HasErrors() {
 		t.Error("a and c must have their saved plans, and f its diagnostics")
 	}
-	if got := states(r.Apply(t.Context(), ignoreEvent, ignoreDone)); got != "a: applied, "+failed {
+	if got := states(r.Apply(t.Context(), ignoreEvent, ignoreDone)); got != "a: applied, "+failed+"g: applied, "+missing {
 		t.Error(got)
 	}
 	for i, h := range hosts {
-		if got := h.facts.Load(); (got == 1) != (i == 0 || i == 5) {
+		if got := h.facts.Load(); (got == 1) != (i == 0 || i == 5 || i == 6) {
 			t.Errorf("%s: connected to %d times", h.name, got)
 		}
-		if got := h.applies.Load(); (got == 1) != (i == 0) {
+		if got := h.applies.Load(); (got == 1) != (i == 0 || i == 6) {
 			t.Errorf("%s: applied %d times", h.name, got)
 		}
 	}

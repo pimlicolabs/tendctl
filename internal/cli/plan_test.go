@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -59,7 +60,7 @@ Plan: 4 to create, 4 to replace, 2 to delete, 1 to forget, 1 undecided, 1 to imp
 
 // A saved plan is read back as it was, by the kind of apply that it is for.
 func TestReadSaved(t *testing.T) {
-	const one = `{"drift": [], "changes": [{"address": "file.x", "type": "file", "id": "/x", "action": "create"}]}`
+	const one = `{"drift": [], "changes": [{"address": "file.x", "type": "file", "id": "/x", "action": "create"}], "forgotten": ["file.old"]}`
 	const all = `{"hosts": [{"name": "a", "plan": ` + one + `}, {"name": "b", "error": "host unreachable"}]}`
 	path := filepath.Join(t.TempDir(), "plan.json")
 	const not = " is not a plan saved by plan --json"
@@ -97,12 +98,12 @@ func TestReadSaved(t *testing.T) {
 		}
 		p, err := readPlan(path)
 		check("a host", err, c.one)
-		if err == nil && (len(p.Changes) != 1 || p.Changes[0].ID != "/x") {
+		if err == nil && (len(p.Changes) != 1 || p.Changes[0].ID != "/x" || !slices.Equal(p.Forgotten, []string{"file.old"})) {
 			t.Errorf("%+v", p)
 		}
 		fp, err := readFleetPlan(path)
 		check("a fleet", err, c.all)
-		if err == nil && (len(fp.Hosts) != 2 || fp.Hosts[0].Plan.Changes[0].ID != "/x" || fp.Hosts[1].Error != "host unreachable") {
+		if err == nil && (len(fp.Hosts) != 2 || fp.Hosts[0].Plan.Changes[0].ID != "/x" || !slices.Equal(fp.Hosts[0].Plan.Forgotten, []string{"file.old"}) || fp.Hosts[1].Error != "host unreachable") {
 			t.Errorf("%+v", fp)
 		}
 	}

@@ -73,6 +73,7 @@ func TestRenderPlans(t *testing.T) {
 		misconfigured,
 		result("mon-1", undecided, undecided.Err()),
 		result("rec-1", &engine.Plan{Unrecorded: []string{"file.x"}}, nil),
+		result("rec-2", &engine.Plan{Forgotten: []string{"file.x"}}, nil),
 	}, 100)
 	want := `web-1, web-2:
   Changes:
@@ -116,7 +117,11 @@ rec-1:
   No changes: the host matches the config.
   An apply records what the config now says about file.x.
 
-Fleet: 3 hosts to change, 2 match their config, 3 failed.
+rec-2:
+  No changes: the host matches the config.
+  An apply that failed forgot file.x. Until one finishes, tend keeps a note of that, so that no removal takes it along.
+
+Fleet: 3 hosts to change, 3 match their config, 3 failed.
 `
 	if out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
@@ -145,6 +150,7 @@ func TestFleetSummaries(t *testing.T) {
 
 	records := result("d", &engine.Plan{Unrecorded: []string{"file.x"}}, nil)
 	undecided := result("e", plan("/x"), errors.New("undecided"))
+	forgot := result("f", &engine.Plan{Forgotten: []string{"file.x"}}, nil)
 	for _, c := range []struct {
 		results []*fleet.Result
 		apply   string
@@ -152,6 +158,7 @@ func TestFleetSummaries(t *testing.T) {
 	}{
 		{[]*fleet.Result{match, bad, undecided}, "", 0},
 		{[]*fleet.Result{records, match}, "d", 0},
+		{[]*fleet.Result{match, forgot}, "f", 0},
 		{[]*fleet.Result{records, change, bad, undecided}, "d, a", 1},
 		{[]*fleet.Result{change, change}, "a, a", 2},
 	} {
@@ -211,6 +218,7 @@ func TestExitCode(t *testing.T) {
 		{"match", []*fleet.Result{match, match}, 0, 0},
 		{"to change", []*fleet.Result{match, change}, 0, 2},
 		{"records", []*fleet.Result{records}, 0, 2},
+		{"forgotten", []*fleet.Result{result("h", &engine.Plan{Forgotten: []string{"file.x"}}, nil)}, 0, 2},
 		{"unreachable", []*fleet.Result{change, unreachable, unreachable}, 3, 3},
 		{"changed", []*fleet.Result{applied("a"), moved, waiting}, 4, 4},
 		{"failed", []*fleet.Result{other}, 1, 1},

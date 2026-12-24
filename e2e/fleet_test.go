@@ -718,6 +718,65 @@ func TestFleetSavedPlan(t *testing.T) {
 	})
 }
 
+// What an apply forgot before it failed is all that the next one has to do on a
+// host: it drops the note of that, without a question, also from a saved plan.
+func TestFleetForgotten(t *testing.T) {
+	onFleet(t, 2, func(t *testing.T, h []*host) {
+		dir := writeTree(t, map[string]string{
+			"base/main.hcl": fileConfig,
+			"fleet.hcl":     inContainer("a", h[0], `config = ["./base"]`) + inContainer("b", h[1], `config = ["./base"]`),
+		})
+		fleet, file := filepath.Join(dir, "fleet.hcl"), filepath.Join(dir, "plan.json")
+		config := func(text string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(dir, "base/main.hcl"), []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if out, stderr, code := tend(t, nil, "apply", "-f", fleet, "-y"); code != 0 {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		config("exec \"x\" {\n  command = \"exit 3\"\n  creates = \"/nowhere\"\n  undo = \"true\"\n}\n" + removed("file.x", "forget"))
+		out, stderr, code := tend(t, nil, "apply", "-f", fleet, "-y")
+		has(t, out, "    - file.x ("+fleetFile+"), owned: forgotten, left on the host\n", "\nFleet: 2 hosts failed.\n")
+		if code != 1 {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
+		config("")
+		const same = "  No changes: the host matches the config.\n"
+		const note = same + "  An apply that failed forgot file.x. Until one finishes, tend keeps a note of that, so that no removal takes it along.\n"
+		const planned = "a, b:\n" + note + "\nFleet: 2 hosts match their config.\n"
+		if out, stderr, code := tend(t, nil, "plan", "-f", fleet, "--detailed-exitcode"); code != 2 || out != planned || stderr != "" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		saved, stderr, code := tend(t, nil, "plan", "-f", fleet, "--json")
+		if code != 0 || strings.Count(saved, `"forgotten": [`) != 2 {
+			t.Fatalf("exit %d: %s%s", code, saved, stderr)
+		}
+		if err := os.WriteFile(file, []byte(saved), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		out, stderr, code = tend(t, nil, "apply", "-f", fleet, "--on", "a")
+		if code != 0 || out != "a:\n"+note+"\nFleet: 1 host matches its config.\n\na  Apply complete.\n\nFleet: 1 host applied.\n" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		// The saved plan is that of b still, but no longer that of a.
+		out, stderr, code = tend(t, nil, "apply", "-f", fleet, "--plan", file, "--keep-going")
+		has(t, out, planned, "\na  Apply failed: the host changed since the plan was made", "\nb  Apply complete.\n", "\nFleet: 1 host applied, 1 failed.\n")
+		if code != 4 {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		if out, stderr, code := tend(t, nil, "plan", "-f", fleet, "--detailed-exitcode"); code != 0 || out != "a, b:\n"+same+"\nFleet: 2 hosts match their config.\n" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		if !h[0].exists(fleetFile) || !h[1].exists(fleetFile) {
+			t.Fatal("what was forgotten is gone")
+		}
+	})
+}
+
 // validate finds what is wrong with the config of a host without connecting to
 // any.
 func TestFleetValidate(t *testing.T) {

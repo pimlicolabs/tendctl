@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ type host struct {
 	planErr       error
 	problem       bool
 	done          bool // the plan has nothing to do
+	forgot        bool // the plan has only what an apply that failed forgot
 	logs          int  // how many messages Apply sends
 	// apply runs in Apply, if it is set.
 	apply func(ctx context.Context) error
@@ -51,7 +53,9 @@ func (h *host) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error) {
 	if h.problem {
 		p.Problems = []engine.Problem{{Address: "file.x", Message: "decide"}}
 	}
-	if !h.done {
+	if h.forgot {
+		p.Forgotten = []string{"file.old"}
+	} else if !h.done {
 		for _, r := range g.Resources {
 			p.Changes = append(p.Changes, engine.Change{Action: engine.Create, Address: r.Address()})
 		}
@@ -61,10 +65,12 @@ func (h *host) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error) {
 
 func (h *host) Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan, onEvent func(engine.Event)) (*engine.Plan, error) {
 	h.applies.Add(1)
-	if approved == nil || len(approved.Changes) != len(g.Resources) {
+	if now, err := h.Plan(ctx, g); err != nil || !reflect.DeepEqual(now, approved) {
 		return nil, errors.New("not the plan of this host")
 	}
-	onEvent(engine.Event{Kind: "start", Address: approved.Changes[0].Address})
+	for _, c := range approved.Changes {
+		onEvent(engine.Event{Kind: "start", Address: c.Address})
+	}
 	for i := range h.logs {
 		onEvent(engine.Event{Kind: "log", Message: strconv.Itoa(i)})
 	}
