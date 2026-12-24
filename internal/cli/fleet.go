@@ -19,7 +19,7 @@ import (
 // addFleet adds the flags of a command that can run on a whole fleet.
 func (f *flags) addFleet(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&f.fleet, "fleet", "f", "", "manage the hosts of a fleet file, instead of one host")
-	cmd.Flags().StringSliceVar(&f.on, "on", nil, "with a fleet file: only this host; repeat it, or separate names with commas")
+	cmd.Flags().StringSliceVar(&f.on, "on", nil, "with a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas")
 	cmd.Flags().IntVar(&f.parallel, "parallel", 10, "with a fleet file: how many hosts to work on at a time")
 }
 

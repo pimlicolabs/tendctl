@@ -19,16 +19,23 @@ import (
 
 var fileSchema = &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
 	{Type: "host", LabelNames: []string{"name"}},
+	{Type: "group", LabelNames: []string{"name"}},
 	{Type: "locals"},
 }}
 
 var hostSchema = &hcl.BodySchema{Attributes: []hcl.AttributeSchema{
 	{Name: "ssh"},
 	{Name: "container"},
+	{Name: "groups"},
 	{Name: "config"},
 	{Name: "vars"},
 	{Name: "ssh_options"},
 	{Name: "sudo_password"},
+}}
+
+var groupSchema = &hcl.BodySchema{Attributes: []hcl.AttributeSchema{
+	{Name: "config"},
+	{Name: "vars"},
 }}
 
 // details replaces those details of HCL's errors that quote what is written in
@@ -50,16 +57,17 @@ type reader struct {
 	diags hcl.Diagnostics
 }
 
-// hostBlock is a host block and its attributes.
-type hostBlock struct {
+// block is a host or a group block and its attributes.
+type block struct {
 	*hcl.Block
+	name  string
 	attrs hcl.Attributes
 }
 
 // Load reads the fleet file at path. It connects to nothing. It always returns
 // a Fleet; after an error it is of no use.
 func Load(path string) (*Fleet, hcl.Diagnostics) {
-	r := &reader{fleet: &Fleet{Path: path}}
+	r := &reader{fleet: &Fleet{Path: path, groups: map[string]gives{all: {}}}}
 	r.read()
 	return r.fleet, r.fleet.hide(r.diags)
 }
@@ -76,12 +84,15 @@ func (r *reader) read() {
 	}
 	content, diags := file.Body.Content(fileSchema)
 	r.fail(diags...)
-	var hosts []hostBlock
-	for _, b := range content.Blocks.OfType("host") {
-		body, diags := b.Body.Content(hostSchema)
-		r.fail(diags...)
-		hosts = append(hosts, hostBlock{b, body.Attributes})
+	blocks := func(typ string, schema *hcl.BodySchema) (out []block) {
+		for _, b := range content.Blocks.OfType(typ) {
+			body, diags := b.Body.Content(schema)
+			r.fail(diags...)
+			out = append(out, block{b, b.Labels[0], body.Attributes})
+		}
+		return out
 	}
+	hosts, groups := blocks("host", hostSchema), blocks("group", groupSchema)
 	for _, d := range config.NumberTexts(file) {
 		// Its own text quotes the number, which can be a password.
 		d.Summary = "a number is written otherwise than it reads, as 0644 reads as 644: write it in quotes for text, or as it reads for the number"
@@ -104,15 +115,30 @@ func (r *reader) read() {
 		return
 	}
 	r.ctx = &hcl.EvalContext{Variables: map[string]cty.Value{"local": cty.ObjectVal(values)}, Functions: fns}
-	declared := map[string]hcl.Range{}
-	for _, b := range hosts {
-		name := b.Labels[0]
-		if prev, ok := declared[name]; ok {
-			r.errorf(b.DefRange, "host %q is already declared at %s", name, line(prev))
+	declared := map[string]block{}
+	for _, b := range slices.Concat(groups, hosts) {
+		if prev, ok := declared[b.name]; ok {
+			if prev.Type == b.Type {
+				r.errorf(b.DefRange, "%s %q is already declared at %s", b.Type, b.name, line(prev.DefRange))
+			} else {
+				r.errorf(b.DefRange, "host %q has the name of the group declared at %s: --on could mean either", b.name, line(prev.DefRange))
+			}
 			continue
 		}
-		declared[name] = b.DefRange
-		r.fleet.Hosts = append(r.fleet.Hosts, r.host(b))
+		declared[b.name] = b
+		if b.Type == "group" {
+			r.group(b)
+		} else {
+			r.fleet.Hosts = append(r.fleet.Hosts, r.host(b))
+		}
+	}
+	if r.diags.HasErrors() {
+		return // the directories of a group with an error are not known
+	}
+	for _, h := range r.fleet.Hosts {
+		if len(h.Dirs) == 0 {
+			r.errorf(declared[h.Name].DefRange, "host %q gets no config directory from a group or itself", h.Name)
+		}
 	}
 }
 
@@ -136,11 +162,23 @@ func (r *reader) checkReferences(expr hcl.Expression) bool {
 	return true
 }
 
+func (r *reader) group(b block) {
+	if !hclsyntax.ValidIdentifier(b.name) {
+		r.errorf(b.LabelRanges[0], "%q is not a valid group name: use letters, digits, _ and -", b.name)
+	}
+	r.fleet.groups[b.name] = r.gives(b)
+}
+
+func (r *reader) gives(b block) gives { return gives{r.dirs(b), r.values(b)} }
+
 // host reads a host block. What only reaching the host needs, such as an unset
 // variable in its password, is left to Host.Target, and what only its config
 // needs to Host.Config: neither concerns the other hosts.
-func (r *reader) host(b hostBlock) *Host {
-	h := &Host{Name: b.Labels[0], fleet: r.fleet}
+func (r *reader) host(b block) *Host {
+	h := &Host{Name: b.name, fleet: r.fleet}
+	if h.Name == all {
+		r.errorf(b.LabelRanges[0], "a host cannot be named all: that is the group every host is in")
+	}
 	if h.Name == "" || strings.HasPrefix(h.Name, "-") || strings.ContainsFunc(h.Name, func(c rune) bool { return c == ',' || unicode.IsSpace(c) }) {
 		r.errorf(b.LabelRanges[0], "%q is not a valid host name: it cannot be empty, start with - or have a comma or white space in it", h.Name)
 	}
@@ -176,18 +214,47 @@ func (r *reader) host(b hostBlock) *Host {
 		}
 	}
 
-	before := len(r.diags)
-	h.Dirs = r.dirs(b)
-	if len(h.Dirs) == 0 && len(r.diags) == before {
-		r.errorf(b.DefRange, "host %q gets no config directory", h.Name)
-	}
-	h.Values = r.values(b)
+	h.Groups = r.groups(b)
+	h.take(r.gives(b))
 	return h
+}
+
+// groups returns the groups that a host is in, all first.
+func (r *reader) groups(b block) []string {
+	out := []string{all}
+	v, ok := r.attribute(b, "groups")
+	if !ok {
+		return out
+	}
+	if !v.IsWhollyKnown() {
+		r.errorf(v.Range, "groups %s", v.needs())
+		return out
+	}
+	names, ok := stringList(v.Value)
+	if !ok {
+		r.errorf(v.Range, `groups must be a list of names of groups, such as ["web"]`)
+		return out
+	}
+	for i, name := range names {
+		rng := elementRange(b.attrs["groups"].Expr, i)
+		_, declared := r.fleet.groups[name]
+		switch {
+		case name == all:
+			r.errorf(rng, "every host is in the group all: leave it out of groups")
+		case !declared:
+			r.errorf(rng, "there is no group %q: declare it in a block, which can be empty", name)
+		case slices.Contains(out, name):
+			r.errorf(rng, "groups names %q twice", name)
+		default:
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // attribute evaluates an attribute. It reports false for one that is absent,
 // null or an error.
-func (r *reader) attribute(b hostBlock, name string) (Value, bool) {
+func (r *reader) attribute(b block, name string) (Value, bool) {
 	v, ok := r.evaluate(b, name)
 	if !ok {
 		return Value{}, false
@@ -196,7 +263,7 @@ func (r *reader) attribute(b hostBlock, name string) (Value, bool) {
 }
 
 // evaluate is attribute, with the marks of the value.
-func (r *reader) evaluate(b hostBlock, name string) (cty.Value, bool) {
+func (r *reader) evaluate(b block, name string) (cty.Value, bool) {
 	a := b.attrs[name]
 	if a == nil || !r.checkReferences(a.Expr) {
 		return cty.NilVal, false
@@ -209,7 +276,7 @@ func (r *reader) evaluate(b hostBlock, name string) (cty.Value, bool) {
 // destination returns what the attribute called name says of how h is reached,
 // or "" when only Host.Target can say that it is an error.
 func (r *reader) destination(h *Host, name string, v Value) string {
-	h.hidden = v.Env || !v.IsKnown()
+	h.hidden = v.Env
 	if !v.IsKnown() {
 		h.lacks = append(h.lacks, name+" "+v.needs())
 		return ""
@@ -242,8 +309,8 @@ func stringList(v cty.Value) ([]string, bool) {
 	return out, true
 }
 
-// dirs returns the config directories that b names, each once.
-func (r *reader) dirs(b hostBlock) []Dir {
+// dirs returns the config directories that b names.
+func (r *reader) dirs(b block) []Dir {
 	v, ok := r.attribute(b, "config")
 	if !ok {
 		return nil
@@ -258,7 +325,6 @@ func (r *reader) dirs(b hostBlock) []Dir {
 		return nil
 	}
 	var out []Dir
-	var seen []os.FileInfo
 	for i, path := range paths {
 		rng := elementRange(b.attrs["config"].Expr, i)
 		if !strings.HasPrefix(path, "./") && !strings.HasPrefix(path, "../") {
@@ -271,10 +337,7 @@ func (r *reader) dirs(b hostBlock) []Dir {
 			r.errorf(rng, "config directory %s: %v", path, err)
 			continue
 		}
-		if !slices.ContainsFunc(seen, func(other os.FileInfo) bool { return os.SameFile(info, other) }) {
-			seen = append(seen, info)
-			out = append(out, Dir{Path: dir, From: b.Labels[0]})
-		}
+		out = append(out, Dir{Path: dir, From: b.name, info: info})
 	}
 	return out
 }
@@ -317,7 +380,7 @@ func (f *Fleet) is(path string) bool {
 }
 
 // values returns the values that b gives variables, by name.
-func (r *reader) values(b hostBlock) map[string]Value {
+func (r *reader) values(b block) map[string]Value {
 	out := map[string]Value{}
 	v, ok := r.evaluate(b, "vars")
 	if !ok {
@@ -340,7 +403,7 @@ func (r *reader) values(b hostBlock) map[string]Value {
 			rng = expr.Range()
 		}
 		value := newValue(v.WithMarks(marks), rng)
-		value.From = b.Labels[0]
+		value.From = b.name
 		out[name] = value
 	}
 	return out

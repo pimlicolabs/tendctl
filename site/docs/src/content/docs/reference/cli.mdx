@@ -27,7 +27,7 @@ tend plan [flags]
 | `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for a host platform: `--agent-binary linux/arm64=./tend-arm64` |
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
-| `--on` | string, repeatable | With a fleet file: only this host; repeat it, or separate names with commas |
+| `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
 | `--parallel` | int | With a fleet file: how many hosts to work on at a time. Default `10` |
 | `--json` | bool | Print the plan as JSON |
 | `--detailed-exitcode` | bool | Exit 2 when an apply has something to do |
@@ -51,7 +51,7 @@ tend apply [flags]
 | `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for a host platform: `--agent-binary linux/arm64=./tend-arm64` |
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
-| `--on` | string, repeatable | With a fleet file: only this host; repeat it, or separate names with commas |
+| `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
 | `--parallel` | int | With a fleet file: how many hosts to work on at a time. Default `10` |
 | `--keep-going` | bool | With a fleet file: start the remaining hosts also after one has failed |
 | `-y, --yes` | bool | Apply without asking |
@@ -127,7 +127,7 @@ tend facts [flags]
 | `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for a host platform: `--agent-binary linux/arm64=./tend-arm64` |
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
-| `--on` | string, repeatable | With a fleet file: only this host; repeat it, or separate names with commas |
+| `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
 | `--parallel` | int | With a fleet file: how many hosts to work on at a time. Default `10` |
 
 ## `tend test`

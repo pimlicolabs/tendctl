@@ -72,7 +72,7 @@ func TestFleetValueErrors(t *testing.T) {
 		"undeclared": {map[string]Input{"name": name, "port": {cty.NumberIntVal(1), at(7)}, "prot": {cty.NumberIntVal(1), at(8)}},
 			`fleet.hcl:8,5-9: web-1: a value was given for variable "prot", which no config declares`},
 		"missing": {map[string]Input{"port": {cty.NumberIntVal(1), at(7)}},
-			`main.hcl:4,1-16: web-1: variable "name" has no default, and the fleet file gives it no value: set it in vars of the host`},
+			`main.hcl:4,1-16: web-1: variable "name" has no default, and the fleet file gives it no value: set it in vars of the host or of one of its groups`},
 	} {
 		others := map[string]string{"name": "x", "port": "1"}
 		for _, opts := range []Options{{Facts: testFacts}, {}} { // only checking finds the same

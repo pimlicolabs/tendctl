@@ -2,8 +2,11 @@ package fleet
 
 import (
 	"bytes"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -180,7 +183,7 @@ func TestLoadErrors(t *testing.T) {
 	const config = "\n config = [\"./base\"]\n"
 	for name, c := range map[string]struct{ src, want string }{
 		"syntax":             {"host \"a\" {\n ssh = \n}", "fleet.hcl:2: Invalid expression"},
-		"unknown block":      {"\ngroup \"a\" {}", "fleet.hcl:2: Unsupported block type"},
+		"unknown block":      {"\nhots \"a\" {}", "fleet.hcl:2: Unsupported block type"},
 		"unknown attribute":  {"host \"a\" {" + config + " group = \"x\"\n}", "fleet.hcl:3: Unsupported argument"},
 		"block in a host":    {"host \"a\" {" + config + " vars {}\n}", "fleet.hcl:3: Unsupported block type"},
 		"number":             {"host \"a\" {" + config + " vars = { mode = 0644 }\n}", "fleet.hcl:3: a number is written otherwise than it reads"},
@@ -212,8 +215,25 @@ func TestLoadErrors(t *testing.T) {
 		"not a directory":    {"host \"a\" {\n config = [\"./file\"]\n}", "fleet.hcl:2: config directory ./file: "},
 		"of the fleet file":  {"host \"a\" {\n config = [\"./\"]\n}", "fleet.hcl:2: config directory ./: the fleet file fleet.hcl is in it"},
 		"of it, by a link":   {"host \"a\" {\n config = [\"./base/up\"]\n}", "fleet.hcl:2: config directory ./base/up: the fleet file fleet.hcl is in it"},
-		"no directory":       {"\nhost \"web-1\" {}", `fleet.hcl:2: host "web-1" gets no config directory`},
+		"no directory":       {"\nhost \"web-1\" {}", `fleet.hcl:2: host "web-1" gets no config directory from a group or itself`},
 		"empty config":       {"\nhost \"web-1\" {\n config = []\n}", `fleet.hcl:2: host "web-1" gets no config directory`},
+		"none from a group":  {"group \"all\" {}\ngroup \"web\" {\n vars = { a = 1 }\n}\nhost \"web-1\" {\n groups = [\"web\"]\n}", `fleet.hcl:5: host "web-1" gets no config directory`},
+		"group's directory":  {"group \"web\" {\n config = [\"web\"]\n}\nhost \"web-1\" {\n groups = [\"web\"]\n}", "fleet.hcl:2: a config directory must be a path"},
+		"group's vars":       {"group \"web\" {\n vars = 1\n}", "fleet.hcl:2: vars must be an object"},
+		"group's attribute":  {"group \"web\" {\n ssh = \"a\"\n}", "fleet.hcl:2: Unsupported argument"},
+		"two groups":         {"group \"web\" {}\n\ngroup \"web\" {}", `fleet.hcl:3: group "web" is already declared at fleet.hcl:1`},
+		"all twice":          {"group \"all\" {}\ngroup \"all\" {}", `fleet.hcl:2: group "all" is already declared at fleet.hcl:1`},
+		"group name":         {"group \"web.eu\" {}", `fleet.hcl:1: "web.eu" is not a valid group name: use letters, digits, _ and -`},
+		"group without name": {"group \"\" {}", `fleet.hcl:1: "" is not a valid group name`},
+		"no such group":      {"group \"db\" {}\nhost \"a\" {" + config + " groups = [\n  \"db\",\n  \"web\"\n ]\n}", `fleet.hcl:6: there is no group "web": declare it in a block, which can be empty`},
+		"host as a group":    {"host \"a\" {" + config + "}\nhost \"b\" {" + config + " groups = [\"a\"]\n}", `fleet.hcl:6: there is no group "a"`},
+		"groups with all":    {"group \"all\" {}\nhost \"a\" {" + config + " groups = [\"all\"]\n}", "fleet.hcl:4: every host is in the group all: leave it out of groups"},
+		"groups with twice":  {"group \"db\" {}\nhost \"a\" {" + config + " groups = [\"db\", \"db\"]\n}", `fleet.hcl:4: groups names "db" twice`},
+		"groups":             {"host \"a\" {" + config + " groups = \"db\"\n}", `fleet.hcl:3: groups must be a list of names of groups, such as ["web"]`},
+		"unknown groups":     {"host \"a\" {" + config + " groups = [env(\"DIR\")]\n}", "fleet.hcl:3: groups needs the environment variable DIR, which is not set"},
+		"host and group":     {"host \"web\" {" + config + "}\ngroup \"web\" {}", `fleet.hcl:1: host "web" has the name of the group declared at fleet.hcl:4`},
+		"host named all":     {"host \"all\" {" + config + "}", "fleet.hcl:1: a host cannot be named all"},
+		"host and group all": {"group \"all\" {}\nhost \"all\" {" + config + "}", `fleet.hcl:2: host "all" has the name of the group declared at fleet.hcl:1`},
 		"unknown config":     {"host \"a\" {\n config = [\"./${env(\"DIR\")}\"]\n}", "fleet.hcl:2: config needs the environment variable DIR, which is not set"},
 		"unknown vars":       {"host \"a\" {" + config + " vars = env(\"DIR\") == \"a\" ? { a = 1 } : { a = 2 }\n}", "fleet.hcl:3: vars needs the environment variable DIR, which is not set"},
 		"unknown, unmarked":  {"host \"a\" {" + config + " vars = { (env(\"DIR\")) = 1 }\n}", "fleet.hcl:3: vars needs an environment variable that is not set"},
@@ -230,13 +250,29 @@ func TestLoadErrors(t *testing.T) {
 
 func TestSelect(t *testing.T) {
 	write(t, map[string]string{"base/main.hcl": ""})
-	f := loaded(t, "host \"b\" {\n config = [\"./base\"]\n}\nhost \"a\" {\n config = [\"./base\"]\n}\nhost \"c\" {\n config = [\"./base\"]\n}")
+	f := loaded(t, `group "web" {}
+group "db" {}
+group "empty" {}
+host "b" {
+  config = ["./base"]
+  groups = ["web"]
+}
+host "a" { config = ["./base"] }
+host "c" {
+  config = ["./base"]
+  groups = ["db", "web"]
+}`)
 	for _, c := range []struct {
 		on   []string
 		want string
 	}{
 		{nil, "b a c"},
 		{[]string{"c", "b", "c"}, "b c"},
+		{[]string{"all"}, "b a c"}, // which has no block
+		{[]string{"web"}, "b c"},
+		{[]string{"db", "a"}, "a c"},
+		{[]string{"web", "c", "db"}, "b c"},
+		{[]string{"empty", "a"}, "a"},
 	} {
 		hosts, err := f.Select(c.on)
 		var names []string
@@ -247,8 +283,11 @@ func TestSelect(t *testing.T) {
 			t.Errorf("%q: %s %v, want %s", c.on, got, err, c.want)
 		}
 	}
-	if _, err := f.Select([]string{"a", "x", "x", "y"}); err == nil || err.Error() != "fleet.hcl has no host \"x\"\nfleet.hcl has no host \"y\"" {
+	if _, err := f.Select([]string{"a", "x", "x", "y"}); err == nil || err.Error() != "fleet.hcl has no host or group \"x\"\nfleet.hcl has no host or group \"y\"" {
 		t.Errorf("unknown: %v", err)
+	}
+	if _, err := f.Select([]string{"empty"}); err == nil || err.Error() != "no host is in empty" {
+		t.Errorf("a group without hosts: %v", err)
 	}
 	if _, err := f.Select([]string{""}); err == nil {
 		t.Error("an empty name selects a host")
@@ -294,6 +333,11 @@ func TestEnvironment(t *testing.T) {
 		if a := f.Hosts[0].Values["a"]; a.Env || !a.IsWhollyKnown() {
 			t.Errorf("%s: next to it: %#v", expr, a)
 		}
+	}
+	// HCL drops the mark of an unknown key.
+	f := loaded(t, "host \"a\" {\n config = [\"./base\"]\n vars = { x = { a = 1 }[env(\"UNSET\")] }\n}")
+	if x := f.Hosts[0].Values["x"]; !x.Env || x.IsKnown() || x.String() != "(from the environment)" {
+		t.Errorf("x: %#v", x)
 	}
 	// A mark on the whole object is one on every value.
 	for _, h := range loaded(t, "host \"a\" {\n config = [\"./base\"]\n vars = env(\"SET\") == \"x\" ? { a = 1 } : { a = 2 }\n}").Hosts {
@@ -342,5 +386,140 @@ func TestPasswordIsNotShown(t *testing.T) {
 		if _, got := load(t, src); !strings.Contains(got, "Error: fleet.hcl:") || strings.Contains(got, "12345") {
 			t.Errorf("%q: %s", src, got)
 		}
+	}
+}
+
+// inherited says what a host gets, and from where.
+func inherited(h *Host) string {
+	out := strings.Join(h.Groups, " ") + ";"
+	for _, d := range h.Dirs {
+		out += " " + d.Path + " of " + d.From
+	}
+	out += ";"
+	for _, name := range slices.Sorted(maps.Keys(h.Values)) {
+		v := h.Values[name]
+		out += fmt.Sprintf(" %s = %s of %s:%d", name, v, v.From, v.Range.Start.Line)
+	}
+	return out
+}
+
+func TestGroups(t *testing.T) {
+	write(t, map[string]string{"base/main.hcl": "", "web/main.hcl": "", "db/main.hcl": "", "own/main.hcl": ""})
+	if err := os.Symlink("web", "also"); err != nil {
+		t.Fatal(err)
+	}
+	f := loaded(t, `host "a" {
+  config = ["./own", "./base"]
+  groups = ["web", "db"]
+  vars   = { own = 1, settled = "a" }
+}
+host "b" {
+  groups = ["db", "web"]
+  vars   = { settled = null }
+}
+host "c" { config = ["./own"] }
+group "web" {
+  config = ["./web", "./web/../web"]
+  vars = {
+    level   = "web"
+    same    = ["x"]
+    settled = "web"
+  }
+}
+group "db" {
+  config = ["./db", "./also", "./base"]
+  vars = {
+    own     = "db"
+    same    = split(",", "x")
+    settled = "db"
+  }
+}
+group "all" {
+  config = ["./base"]
+  vars = {
+    level = "all"
+    own   = "all"
+    every = "all"
+  }
+}`)
+	for i, want := range []string{
+		`all web db; base of all web of web db of db own of a; every = "all" of all:32 level = "web" of web:14 own = 1 of a:4 same = ["x"] of web:15 settled = "a" of a:4`,
+		`all db web; base of all db of db also of db; every = "all" of all:32 level = "web" of web:14 own = "db" of db:22 same = ["x"] of db:23 settled = null of b:8`,
+		`all; base of all own of c; every = "all" of all:32 level = "all" of all:30 own = "all" of all:31`,
+	} {
+		if got := inherited(f.Hosts[i]); got != want {
+			t.Errorf("%s gets\n%s\nwant\n%s", f.Hosts[i].Name, got, want)
+		}
+	}
+}
+
+// Groups that disagree are an error of the hosts that are in both.
+func TestConflicts(t *testing.T) {
+	const secret = "s3cret"
+	t.Setenv("SET", secret)
+	t.Setenv("UNSET", "")
+	os.Unsetenv("UNSET")
+	write(t, map[string]string{"base/main.hcl": "variable \"x\" { default = 1 }\nvariable \"y\" { default = 1 }\n"})
+	const src = `group "all" {
+  config = ["./base"]
+  vars   = { x = "all" }
+}
+group "one" { vars = { x = %s } }
+group "second" { vars = { x = %s } }
+group "third" { vars = { x = "c" } }
+host "stage-1" { groups = ["one", "second"] }
+host "stage-2" { groups = ["third", "second", "one"] }
+host "web-1" { groups = ["second"] }
+`
+	const (
+		end   = "set it on the host, or in one group\n\n"
+		unset = "Error: fleet.hcl:%d: stage-1: vars.x needs the environment variable UNSET, which is not set\n\n"
+	)
+	for _, c := range []struct{ one, second, checked, run string }{
+		{`"a"`, `"a"`, "", ""},
+		{`{ a = [1, null] }`, `{ a = [1, null] }`, "", ""},
+		{`"example.com"`, `"b"`, "Error: stage-1 gets x from two groups:\n  \"example.com\"  one     fleet.hcl:5\n  \"b\"            second  fleet.hcl:6\n" + end, "same"},
+		{`4`, `"4"`, "Error: stage-1 gets x from two groups:\n  4    one     fleet.hcl:5\n  \"4\"  second  fleet.hcl:6\n" + end, "same"},
+		{`"<a&b>"`, `null`, "Error: stage-1 gets x from two groups:\n  \"<a&b>\"  one     fleet.hcl:5\n  null     second  fleet.hcl:6\n" + end, "same"},
+		{`env("SET")`, `"b"`, "Error: stage-1 gets x from two groups:\n  (from the environment)  one     fleet.hcl:5\n  \"b\"                     second  fleet.hcl:6\n" + end, "same"},
+		// What an unset variable would be is not known.
+		{`env("UNSET")`, `"b"`, "", fmt.Sprintf(unset, 5)},
+		{`"b"`, `env("UNSET")`, "", fmt.Sprintf(unset, 6)},
+	} {
+		f := loaded(t, fmt.Sprintf(src, c.one, c.second))
+		if c.run == "same" {
+			c.run = c.checked
+		}
+		for want, fs := range map[*string]*facts.Facts{&c.checked: nil, &c.run: testFacts} {
+			res, diags := f.Hosts[0].Config(fs, nil)
+			if got := printed(t, res, diags); got != *want || strings.Contains(got, secret) {
+				t.Errorf("%s and %s, a run %v:\n%s\nwant\n%s", c.one, c.second, fs != nil, got, *want)
+			}
+		}
+		if _, ok := f.Hosts[0].Values["x"]; ok != !strings.Contains(c.checked, "gets x") {
+			t.Errorf("%s and %s: %v", c.one, c.second, f.Hosts[0].Values)
+		}
+		if _, diags := f.Hosts[2].Config(nil, nil); diags.HasErrors() {
+			t.Errorf("a host in one of them: %v", diags)
+		}
+	}
+	// Every group that sets it is listed, in the order of the host.
+	f := loaded(t, fmt.Sprintf(src, `"a"`, `"b"`))
+	_, diags := f.Hosts[1].Config(nil, nil)
+	if got, want := printed(t, nil, diags), "Error: stage-2 gets x from 3 groups:\n  \"c\"  third   fleet.hcl:7\n  \"b\"  second  fleet.hcl:6\n  \"a\"  one     fleet.hcl:5\n"+end; got != want {
+		t.Errorf("%s\nwant\n%s", got, want)
+	}
+	// All variables that they disagree on are reported at once, with what else
+	// is wrong.
+	f = loaded(t, `group "one" { vars = { x = 1, y = 1 } }
+group "second" { vars = { x = 2, y = 2 } }
+host "a" {
+  config = ["./base"]
+  groups = ["one", "second"]
+  vars   = { z = env("UNSET") }
+}`)
+	res, diags := f.Hosts[0].Config(testFacts, nil)
+	if got := printed(t, res, diags); !strings.Contains(got, "a gets x from") || !strings.Contains(got, "a gets y from") || !strings.Contains(got, "vars.z needs") {
+		t.Error(got)
 	}
 }

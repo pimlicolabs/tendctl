@@ -20,7 +20,7 @@ import (
 func (h *Host) Reached() string {
 	switch {
 	case h.hidden:
-		return "(from the environment)"
+		return fromEnvironment
 	case h.Container != "":
 		return "container " + h.Container
 	}
@@ -52,6 +52,9 @@ func (h *Host) Target(o Options) (target.Target, error) {
 // is then unknown, and otherwise an error. The result is never nil.
 func (h *Host) Config(fs *facts.Facts, providers target.Providers) (*config.Result, hcl.Diagnostics) {
 	var diags hcl.Diagnostics
+	for _, text := range h.conflicts {
+		diags = append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: text})
+	}
 	values := map[string]config.Input{}
 	for _, name := range slices.Sorted(maps.Keys(h.Values)) {
 		v := h.Values[name]

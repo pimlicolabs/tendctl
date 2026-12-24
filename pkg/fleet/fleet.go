@@ -1,10 +1,11 @@
-// Package fleet reads a fleet file, an inventory of hosts, and plans and
-// applies the config of each of them side by side.
+// Package fleet reads a fleet file, an inventory of hosts and groups, and plans
+// and applies the config of each host side by side.
 //
-// The top-level blocks of a fleet file are `host "name" {}` and `locals {}`.
-// Its expressions may refer to local.<name> and call the functions that
-// configs have. A host says how it is reached, which config directories it
-// gets, and the values of their variables.
+// The top-level blocks of a fleet file are `host "name" {}`, `group "name" {}`
+// and `locals {}`. Its expressions may refer to local.<name> and call the
+// functions that configs have. A host says how it is reached and which groups
+// it is in. A host and a group say which config directories they give, and the
+// values of their variables. Every host is in the group all.
 //
 // Hosts share nothing and have no order: each has its own connection, facts,
 // graph and plan, and what goes wrong with one leaves the others going.
@@ -17,6 +18,9 @@ package fleet
 import (
 	"errors"
 	"fmt"
+	"os"
+	"slices"
+	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/zclconf/go-cty/cty"
@@ -28,6 +32,19 @@ type Fleet struct {
 	Path string
 	// Hosts are in the file's order.
 	Hosts []*Host
+
+	// groups are what each group gives its hosts, by name, all included.
+	groups map[string]gives
+}
+
+// all is the group that every host is in.
+const all = "all"
+
+// gives is what a group or a host block gives: config directories, and values
+// for variables by name.
+type gives struct {
+	dirs   []Dir
+	values map[string]Value
 }
 
 // Host is a host of a fleet file.
@@ -36,9 +53,14 @@ type Host struct {
 	// SSH is what ssh takes to reach it, and Container a running Docker
 	// container. One is set, unless its environment variable is not.
 	SSH, Container string
-	// Dirs are its config directories, which are loaded as one config.
+	// Groups are the groups it is in, all first, then as the file names them.
+	Groups []string
+	// Dirs are its config directories, which are loaded as one config: those
+	// of its groups in their order, then its own, each once.
 	Dirs []Dir
-	// Values sets variables of its config, by name.
+	// Values sets variables of its config, by name. Its own win over those of
+	// its groups, and these over those of all. A variable that its groups
+	// disagree on is not in it.
 	Values map[string]Value
 
 	fleet *Fleet
@@ -49,14 +71,18 @@ type Host struct {
 	// lacks says what keeps Target from reaching it, such as that ssh needs an
 	// environment variable that is not set.
 	lacks []string
+	// conflicts says which variables its groups disagree on, and how.
+	conflicts []string
 }
 
 // Dir is a config directory of a host.
 type Dir struct {
 	// Path is relative to where the fleet file's path is, such as "infra/base".
 	Path string
-	// From is the name of the host that names it.
+	// From is the name of the group or the host that gives it.
 	From string
+
+	info os.FileInfo // which directory it is, whatever path leads there
 }
 
 // Value is a value that the fleet file gives a variable.
@@ -66,17 +92,19 @@ type Value struct {
 	cty.Value
 	// Range is where it is written.
 	Range hcl.Range
-	// From is the name of the host that sets it.
+	// From is the name of the group or the host that sets it.
 	From string
-	// Env is set when some part of it was read from the environment.
+	// Env is set when some part of it was read, or is missing, from the
+	// environment.
 	Env bool
 
 	// unset names the environment variables it needs that are not set.
 	unset []string
 }
 
-// Select returns the hosts that on names, or all without any, always in the
-// file's order. Selecting no host is an error.
+// Select returns the hosts that on names, by their own name or that of a group,
+// or all without any, always in the file's order. Selecting no host is an
+// error.
 func (f *Fleet) Select(on []string) ([]*Host, error) {
 	if len(f.Hosts) == 0 {
 		return nil, fmt.Errorf("%s has no hosts", f.Path)
@@ -84,26 +112,29 @@ func (f *Fleet) Select(on []string) ([]*Host, error) {
 	if len(on) == 0 {
 		return f.Hosts, nil
 	}
-	named := map[string]bool{}
-	for _, name := range on {
-		named[name] = true
+	known := map[string]bool{}
+	for name := range f.groups {
+		known[name] = true
 	}
 	var hosts []*Host
 	for _, h := range f.Hosts {
-		if named[h.Name] {
+		known[h.Name] = true
+		if slices.ContainsFunc(on, func(name string) bool { return name == h.Name || slices.Contains(h.Groups, name) }) {
 			hosts = append(hosts, h)
-			delete(named, h.Name)
 		}
 	}
 	var errs []error
 	for _, name := range on {
-		if named[name] {
-			errs = append(errs, fmt.Errorf("%s has no host %q", f.Path, name))
-			delete(named, name)
+		if !known[name] {
+			errs = append(errs, fmt.Errorf("%s has no host or group %q", f.Path, name))
+			known[name] = true // reported
 		}
 	}
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
+	}
+	if len(hosts) == 0 {
+		return nil, fmt.Errorf("no host is in %s", strings.Join(on, ", "))
 	}
 	return hosts, nil
 }

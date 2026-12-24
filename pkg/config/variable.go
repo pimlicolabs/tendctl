@@ -213,7 +213,7 @@ func (l *loader) giveFleetValues() (diags hcl.Diagnostics) {
 		case v.byDefault != nil:
 			l.giveDefault(v)
 		default:
-			diags = append(diags, errDiag(fmt.Sprintf("variable %q has no default, and the fleet file gives it no value: set it in vars of the host", name), &v.rng))
+			diags = append(diags, errDiag(fmt.Sprintf("variable %q has no default, and the fleet file gives it no value: set it in vars of the host or of one of its groups", name), &v.rng))
 		}
 	}
 	return diags

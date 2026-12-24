@@ -94,7 +94,7 @@ host "web-4" {
 	const (
 		unset   = "Error: fleet.hcl:9: web-2: vars.version needs the environment variable VERSION, which is not set\n\n"
 		wrong   = "Error: fleet.hcl:16: web-3: a value was given for variable \"prot\", which no config declares\n\nError: fleet.hcl:15: web-3: variable \"port\" must be number: a number is required\n\n"
-		missing = "Error: web-4: variable \"port\" has no default, and the fleet file gives it no value: set it in vars of the host\n\n  on base/main.hcl line 1, in variable \"port\":\n   1: variable \"port\" {\n\n"
+		missing = "Error: web-4: variable \"port\" has no default, and the fleet file gives it no value: set it in vars of the host or of one of its groups\n\n  on base/main.hcl line 1, in variable \"port\":\n   1: variable \"port\" {\n\n"
 	)
 	for i, c := range []struct{ checked, run string }{{"", ""}, {"", unset}, {wrong, wrong}, {missing, missing}} {
 		check := func(want string, fs *facts.Facts) {
