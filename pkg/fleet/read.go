@@ -175,7 +175,7 @@ func line(rng hcl.Range) string { return fmt.Sprintf("%s:%d", rng.Filename, rng.
 func (r *reader) checkReferences(expr hcl.Expression) bool {
 	for _, ref := range expr.Variables() {
 		if ref.RootName() != "local" || len(ref) < 2 {
-			r.errorf(ref.SourceRange(), "a fleet file can refer only to local.<name>")
+			r.errorf(ref.SourceRange(), "a fleet file can refer only to local.<name>, and text must be written in quotes")
 			return false
 		}
 		name, ok := ref[1].(hcl.TraverseAttr)
