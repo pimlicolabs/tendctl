@@ -420,6 +420,7 @@ func TestModuleErrors(t *testing.T) {
 		"variable triggers":    {"variable \"triggers\" {}", `a module cannot have the variable "triggers"`},
 		"variable lifecycle":   {"variable \"lifecycle\" {}", `a module cannot have the variable "lifecycle"`},
 		"caller's variable":    {"file \"x\" {\n path = \"/${var.outer}\"\n}", at + `2,16-22: Unsupported attribute`},
+		"a variable in a list": {"variable \"service\" { default = 1 }\nfile \"x\" {\n path = \"/x\"\n triggers = [var.service]\n}", at + `4,14-25: var.service is a value, not a resource: to name something outside the module, set depends_on or triggers on its call`},
 		"caller's local":       {"locals { x = local.outer }", at + `1,14-25: reference to undeclared local "outer"`},
 		"caller's resource":    {"file \"x\" {\n path = file.outer.path\n}", at + `2,9-24: reference to undeclared resource file.outer`},
 		"caller's module":      {"file \"x\" {\n path = module.m.x\n}", at + `2,9-19: reference to undeclared module "m"`},
@@ -574,6 +575,9 @@ output "path" { value = directory.d[var.name].path }
 `,
 	}
 	// Only the variables of the config that is run are set from outside.
+	if got := failed(t, files, Options{Vars: map[string]string{"top": "/nope"}}); got != `config/main.hcl:4,1-13: a value was given for variable "top" of module.app: set it in the call, since --var is for the variables of the config that is run; ` {
+		t.Error(got)
+	}
 	g := loaded(t, files, Options{Vars: map[string]string{"name": "x"}, EnvVars: map[string]string{"top": "/nope"}})
 	same(t, "edges", edges(g), []string{
 		`module.app.module.part["x"].file.top: file.top |`,

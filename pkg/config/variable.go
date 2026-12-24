@@ -12,6 +12,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/ext/typeexpr"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
@@ -91,7 +92,26 @@ func (v *variable) convert(val cty.Value, rng hcl.Range) (cty.Value, hcl.Diagnos
 }
 
 func (v *variable) mismatch(err error) string {
-	return fmt.Sprintf("variable %q must be %s: %s", v.label, typeexpr.TypeString(v.typ), err)
+	return fmt.Sprintf("variable %q must be %s: %s%s", v.label, typeexpr.TypeString(v.typ), where(err), err)
+}
+
+// where says which part of a value err is about, such as "[1].port: ", or
+// nothing when it is about all of it.
+func where(err error) string {
+	var in cty.PathError
+	if !errors.As(err, &in) || len(in.Path) == 0 {
+		return ""
+	}
+	var tr hcl.Traversal
+	for _, step := range in.Path {
+		switch step := step.(type) {
+		case cty.GetAttrStep:
+			tr = append(tr, hcl.TraverseAttr{Name: step.Name})
+		case cty.IndexStep:
+			tr = append(tr, hcl.TraverseIndex{Key: step.Key})
+		}
+	}
+	return string(hclwrite.TokensForTraversal(tr).Bytes()) + ": "
 }
 
 // unknown is the value of a variable that has none, because the config is
@@ -155,8 +175,14 @@ func fromJSON(raw []byte) (cty.Value, error) {
 // line, the environment or their defaults, in this order.
 func (l *loader) giveVariables() {
 	for _, name := range slices.Sorted(maps.Keys(l.Vars)) {
-		if _, ok := l.root.vars[name]; !ok {
+		// The root is the first scope.
+		i := slices.IndexFunc(l.scopes, func(s *scope) bool { return s.vars[name] != nil })
+		switch {
+		case i < 0:
 			l.fail(errDiag(fmt.Sprintf("a value was given for variable %q, which no config declares", name), nil))
+		case i > 0:
+			c := l.scopes[i].call
+			l.fail(errDiag(fmt.Sprintf("a value was given for variable %q of %s: set it in the call, since --var is for the variables of the config that is run", name, c.path()), &c.rng))
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.root.vars)) {

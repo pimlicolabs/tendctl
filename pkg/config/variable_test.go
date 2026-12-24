@@ -77,7 +77,10 @@ func TestVariableTypeErrors(t *testing.T) {
 	}{
 		"default":               {"variable \"x\" {\n type = list(string)\n default = \"a\"\n}", "-", `main.hcl:3,12-15: variable "x" must be list(string): list of string required`},
 		"default with a value":  {"variable \"x\" {\n type = number\n default = \"a\"\n}", "5", `main.hcl:3,12-15: variable "x" must be number: a number is required`},
-		"element of a default":  {"variable \"x\" {\n type = map(bool)\n default = { a = \"no\" }\n}", "-", `variable "x" must be map(bool): a bool is required`},
+		"element of a default":  {"variable \"x\" {\n type = map(bool)\n default = { a = \"no\" }\n}", "-", `variable "x" must be map(bool): ["a"]: a bool is required`},
+		"deep in a default":     {"variable \"x\" {\n type = map(object({ ports = set(number) }))\n default = { \"y z\" = { ports = [1, \"no\"] } }\n}", "-", `variable "x" must be map(object({ports=set(number)})): ["y z"].ports[1]: a number is required`},
+		"element of JSON":       {"variable \"x\" {\n type = list(object({ port = number }))\n}", `[{"port": 1}, {"port": "http"}]`, `variable "x" must be list(object({port=number})): [1].port: a number is required`},
+		"attribute":             {"variable \"x\" {\n type = object({ port = number })\n}", `{"port": "http"}`, `variable "x" must be object({port=number}): .port: a number is required`},
 		"unknown type":          {"variable \"x\" {\n type = text\n}", "a", `main.hcl:2,9-13: Invalid type specification`},
 		"type in quotes":        {"variable \"x\" {\n type = \"string\"\n}", "a", `Invalid type specification`},
 		"number":                {"variable \"x\" {\n type = number\n}", "many", `main.hcl:1,1-13: variable "x" must be number: a number is required`},

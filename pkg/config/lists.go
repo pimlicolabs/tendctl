@@ -86,6 +86,9 @@ func (s *scope) target(e hcl.Expression) (target, string) {
 	if !ok {
 		return target{}, notReference
 	}
+	if step.Type == "var" && s.call != nil {
+		return target{}, step.String() + " is a value, not a resource: to name something outside the module, set depends_on or triggers on its call"
+	}
 	t := target{step: step, rng: e.Range()}
 	if step.Type != graph.ModuleType {
 		name := graph.Step{Type: step.Type, Name: step.Name}.String()
