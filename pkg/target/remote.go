@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -57,24 +59,71 @@ type Remote struct {
 	bin          string // agent path on the host
 	root         bool   // the login user is root
 	sudo         bool   // sudo took SudoPassword
+	// there holds the paths of the providers' binaries known to be on the host.
+	there map[string]bool
 }
 
 const remoteDir = "${HOME}/.cache/tend"
 
-// prepare makes sure the agent binary is on the host.
-func (r *Remote) prepare(ctx context.Context) error {
+// machines maps what uname -m prints on the hosts tend runs on to Go's name
+// for the architecture.
+var machines = map[string]string{"x86_64": "amd64", "aarch64": "arm64"}
+
+// agentPath is where the agent binary at local, with the hash sum, goes on a
+// host: its name is made of the hash, so each version of tend has its own.
+func agentPath(local string) (path, sum string, err error) {
+	if sum, err = provider.SumFile(local); err != nil {
+		return "", "", fmt.Errorf("read agent binary: %w", err)
+	}
+	return remoteDir + "/tend-" + sum[:16], sum, nil
+}
+
+// hello is the first command of a run. It prints the host's kernel and
+// machine and the login user's ID on a line, and, when the agent for that
+// machine is on the host, has it print the host's facts: most runs begin with
+// those, and so need no second command for them.
+func (r *Remote) hello() (string, error) {
+	var agents strings.Builder
+	for _, machine := range slices.Sorted(maps.Keys(machines)) {
+		local, err := r.Binary("linux", machines[machine])
+		if err != nil {
+			continue // prepare says so for a host that needs it
+		}
+		path, _, err := agentPath(local)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&agents, "'Linux %s') agent=%s ;;\n", machine, path)
+	}
+	return `host=$(uname -sm) && echo "$host $(id -u)" || exit
+case $host in
+` + agents.String() + `*) exit ;;
+esac
+if test -x "$agent"; then "$agent" agent facts; fi
+exit 0`, nil
+}
+
+// prepare makes sure the agent binary is on the host. It returns the agent's
+// answer with the host's facts, when this call is the one that connected and
+// the agent was there.
+func (r *Remote) prepare(ctx context.Context) (*agent.Message, error) {
 	if r.prepared {
-		return nil
+		return nil, nil
 	}
-	out, err := r.output(ctx, "uname -sm; id -u", nil)
+	hello, err := r.hello()
 	if err != nil {
-		return fmt.Errorf("connect to %s: %w", r.Transport, err)
+		return nil, err
 	}
-	fields := strings.Fields(out)
+	out, err := r.output(ctx, hello, nil)
+	if err != nil {
+		return nil, fmt.Errorf("connect to %s: %w", r.Transport, err)
+	}
+	host, answer, _ := strings.Cut(out, "\n")
+	fields := strings.Fields(host)
 	if len(fields) != 3 {
-		return fmt.Errorf("%s: unexpected answer from uname: %q", r.Transport, out)
+		return nil, fmt.Errorf("%s: unexpected answer from uname: %q", r.Transport, host)
 	}
-	goos, goarch := strings.ToLower(fields[0]), map[string]string{"x86_64": "amd64", "aarch64": "arm64"}[fields[1]]
+	goos, goarch := strings.ToLower(fields[0]), machines[fields[1]]
 	if goarch == "" {
 		goarch = fields[1]
 	}
@@ -82,32 +131,75 @@ func (r *Remote) prepare(ctx context.Context) error {
 
 	local, err := r.Binary(goos, goarch)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	bin, err := os.ReadFile(local)
+	bin, sum, err := agentPath(local)
 	if err != nil {
-		return fmt.Errorf("read agent binary: %w", err)
+		return nil, err
 	}
-	r.bin = remoteDir + "/tend-" + provider.Sum(bin)[:16]
-	if err := r.upload(ctx, r.bin, bin); err != nil {
-		return fmt.Errorf("upload agent to %s: %w", r.Transport, err)
+	r.bin = bin
+	// No answer: the agent is not there, or did not run. A new copy of it
+	// says why it does not.
+	facts := lastMessage(strings.NewReader(answer), nil)
+	if facts == nil {
+		if err := r.upload(ctx, r.bin, local, sum); err != nil {
+			return nil, fmt.Errorf("upload agent to %s: %w", r.Transport, err)
+		}
 	}
 	r.goos, r.goarch, r.prepared = goos, goarch, true
-	return nil
+	return facts, nil
 }
 
-// upload makes sure the binary bin is on the host at path, whose name is made
-// of its hash.
-func (r *Remote) upload(ctx context.Context, path string, bin []byte) error {
-	if _, err := r.output(ctx, "test -x "+path, nil); err == nil {
-		return nil
+// upload copies the binary at local to path on the host, whose name is made
+// of its hash, sum. The name stays on the host, so a binary that was replaced
+// since it was hashed does not get it.
+func (r *Remote) upload(ctx context.Context, path, local, sum string) error {
+	bin, err := os.ReadFile(local)
+	if err != nil {
+		return err
+	}
+	if provider.Sum(bin) != sum {
+		return fmt.Errorf("%s changed while tend ran: run tend again", local)
 	}
 	// cat ends well when the upload is cut short, by a cancel or a broken
 	// connection: only a whole binary gets its name.
 	tmp := path + "." + nonce()
-	_, err := r.output(ctx, fmt.Sprintf("umask 077 && mkdir -p %s && cat > %s && test $(wc -c < %s) -eq %d && chmod 700 %s && mv %s %s || { rm -f %s; exit 1; }",
+	_, err = r.output(ctx, fmt.Sprintf("umask 077 && mkdir -p %s && cat > %s && test $(wc -c < %s) -eq %d && chmod 700 %s && mv %s %s || { rm -f %s; exit 1; }",
 		remoteDir, tmp, tmp, len(bin), tmp, tmp, path, tmp), bytes.NewReader(bin))
 	return err
+}
+
+// provide makes sure the providers' binaries are on the host, each under the
+// name of its hash. One command asks about all that this target has not seen
+// there yet.
+func (r *Remote) provide(ctx context.Context, bins []provider.Binary) error {
+	var ask []string
+	for _, b := range bins {
+		if !r.there[b.SHA256] {
+			ask = append(ask, agent.ProviderFile(b.SHA256))
+		}
+	}
+	if len(ask) == 0 {
+		return nil
+	}
+	out, err := r.output(ctx, fmt.Sprintf(`for f in %s; do test -x %s/$f || echo $f; done`, strings.Join(ask, " "), remoteDir), nil)
+	if err != nil {
+		return fmt.Errorf("look for providers on %s: %w", r.Transport, err)
+	}
+	missing := strings.Fields(out)
+	if r.there == nil {
+		r.there = map[string]bool{}
+	}
+	for _, b := range bins {
+		file := agent.ProviderFile(b.SHA256)
+		if slices.Contains(missing, file) {
+			if err := r.upload(ctx, remoteDir+"/"+file, b.Path, b.SHA256); err != nil {
+				return fmt.Errorf("upload provider %s to %s: %w", b.Name, r.Transport, err)
+			}
+		}
+		r.there[b.SHA256] = true
+	}
+	return nil
 }
 
 // nonce names a file on the host that no other run uses.
@@ -143,16 +235,18 @@ func (r *Remote) output(ctx context.Context, command string, stdin io.Reader) (s
 }
 
 func (r *Remote) Facts(ctx context.Context) (facts.Facts, error) {
-	if err := r.prepare(ctx); err != nil {
-		return facts.Facts{}, err
-	}
 	// Facts are gathered as the login user, not root: host.user is the
 	// person's account.
-	m, err := r.agent(ctx, r.bin+" agent facts", "", nil)
-	if err != nil {
-		return facts.Facts{}, err
+	m, err := r.prepare(ctx)
+	if err == nil && m == nil {
+		m, err = r.agent(ctx, r.bin+" agent facts", "", nil, nil)
 	}
-	if m.Facts == nil {
+	switch {
+	case err != nil:
+		return facts.Facts{}, err
+	case m.Error != "":
+		return facts.Facts{}, errors.New(m.Error)
+	case m.Facts == nil:
 		return facts.Facts{}, errors.New("agent sent no facts")
 	}
 	return *m.Facts, nil
@@ -184,21 +278,15 @@ func (r *Remote) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 
 // run executes an agent command as root and returns its final message.
 func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEvent func(engine.Event)) (*agent.Message, error) {
-	if err := r.prepare(ctx); err != nil {
+	if _, err := r.prepare(ctx); err != nil {
 		return nil, err
 	}
 	var err error
 	if in.Providers, err = r.Providers.binaries(in.Graph, r.goos, r.goarch); err != nil {
 		return nil, err
 	}
-	for _, b := range in.Providers {
-		bin, err := os.ReadFile(b.Path)
-		if err == nil {
-			err = r.upload(ctx, remoteDir+"/"+agent.ProviderFile(b.SHA256), bin)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("upload provider %s to %s: %w", b.Name, r.Transport, err)
-		}
+	if err := r.provide(ctx, in.Providers); err != nil {
+		return nil, err
 	}
 	raw, err := json.Marshal(in)
 	if err != nil {
@@ -209,27 +297,18 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 		password = r.SudoPassword
 	}
 	// A wrong password shows here, where the input ends after it. The agent's
-	// stays open, and sudo would wait there for a second try.
+	// goes on with the agent's input, and sudo would take that for a second
+	// try.
 	if password != "" && !r.sudo {
 		if _, err := r.output(ctx, sudoPassword+"true", strings.NewReader(password+"\n")); err != nil {
 			return nil, fmt.Errorf("sudo on %s: %w", r.Transport, err)
 		}
 		r.sudo = true
 	}
-	// The input can hold secrets: it goes into a file only the login user
-	// can read, and the agent deletes it once read. When there is no agent to
-	// do that, tend does, also after ctx has ended.
-	input := remoteDir + "/input-" + nonce() + ".json"
-	remove := func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		r.output(ctx, "rm -f "+input, nil)
-	}
-	if _, err := r.output(ctx, fmt.Sprintf("umask 077 && mkdir -p %s && cat > %s", remoteDir, input), bytes.NewReader(raw)); err != nil {
-		remove()
-		return nil, fmt.Errorf("upload input to %s: %w", r.Transport, err)
-	}
-	cmd := fmt.Sprintf("%s agent %s --input %s", r.bin, command, input)
+	// The input can hold secrets: the agent reads it from its standard input,
+	// so it is in no file on the host, and no command line shows it.
+	mark := nonce()
+	cmd := fmt.Sprintf("%s agent %s %s", r.bin, command, mark)
 	switch {
 	case r.root:
 	case password != "":
@@ -237,9 +316,8 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 	default:
 		cmd = "sudo -n " + cmd
 	}
-	m, err := r.agent(ctx, cmd, password, onEvent)
+	m, err := r.agent(ctx, cmd, password, agent.InputLine(mark, raw), onEvent)
 	if err != nil {
-		remove()
 		if command == "apply" && errors.Is(err, ErrUnreachable) {
 			return nil, fmt.Errorf("%w\nThe apply stops on the host as well, once the host notices: what it does until then is recorded, and the next apply goes on from there", err)
 		}
@@ -258,12 +336,13 @@ const sudoPassword = "sudo -k -S -p '' "
 var stopTimeout = 30 * time.Second
 
 // agent runs an agent command, forwards its events and returns its final
-// message. password, unless empty, is for the sudo that command starts with.
+// message. password, unless empty, is for the sudo that command starts with,
+// and line, unless nil, is the agent's input (agent.InputLine).
 //
 // When ctx ends, the agent is told to stop by the end of its input, and its
 // answer says how far it came. The answer also counts when it is that the
 // command was done.
-func (r *Remote) agent(ctx context.Context, command, password string, onEvent func(engine.Event)) (*agent.Message, error) {
+func (r *Remote) agent(ctx context.Context, command, password string, line []byte, onEvent func(engine.Event)) (*agent.Message, error) {
 	// Pipes of the operating system, which the client gets as they are: with
 	// a reader or a writer in between, the client would be waited for until
 	// that ends too, and the end of tend itself would not close them.
@@ -278,9 +357,13 @@ func (r *Remote) agent(ctx context.Context, command, password string, onEvent fu
 		return nil, err
 	}
 	defer output.Close()
+	// More than a pipe holds unread: it is written while the client runs, until
+	// the pipe is closed.
+	first := line
 	if password != "" {
-		io.WriteString(input, password+"\n") // a pipe holds it unread
+		first = slices.Concat([]byte(password+"\n"), line)
 	}
+	go input.Write(first)
 
 	// The client goes on after ctx, for the answer, until abandon.
 	clientCtx, abandon := context.WithCancel(context.WithoutCancel(ctx))
@@ -299,22 +382,7 @@ func (r *Remote) agent(ctx context.Context, command, password string, onEvent fu
 		stdout.Close()
 		done <- err
 	}()
-	var last *agent.Message
-	sc := bufio.NewScanner(output)
-	sc.Buffer(make([]byte, 1<<20), 64<<20)
-	for sc.Scan() {
-		var m agent.Message
-		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
-			continue // not protocol output
-		}
-		if m.Event != nil {
-			if onEvent != nil {
-				onEvent(*m.Event)
-			}
-			continue
-		}
-		last = &m
-	}
+	last := lastMessage(output, onEvent)
 	runErr := <-done
 	switch {
 	case last == nil:
@@ -349,6 +417,28 @@ func (r *Remote) agent(ctx context.Context, command, password string, onEvent fu
 		return nil, fmt.Errorf("%w: lost the connection to %s: %s", ErrUnreachable, r.Transport, msg)
 	}
 	return nil, fmt.Errorf("agent on %s: %s", r.Transport, msg)
+}
+
+// lastMessage reads what an agent printed: it passes the events on and
+// returns the last message that is none, or nil when there is no such.
+func lastMessage(out io.Reader, onEvent func(engine.Event)) *agent.Message {
+	var last *agent.Message
+	sc := bufio.NewScanner(out)
+	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	for sc.Scan() {
+		var m agent.Message
+		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			continue // not protocol output
+		}
+		if m.Event != nil {
+			if onEvent != nil {
+				onEvent(*m.Event)
+			}
+			continue
+		}
+		last = &m
+	}
+	return last
 }
 
 func (r *Remote) Close() error { return r.Transport.Close() }

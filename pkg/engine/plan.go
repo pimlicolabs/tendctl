@@ -251,6 +251,7 @@ func (pl *planned) holds(path string) bool {
 }
 
 func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planned, error) {
+	defer c.Planning()()
 	if err := g.Validate(); err != nil {
 		return nil, err
 	}

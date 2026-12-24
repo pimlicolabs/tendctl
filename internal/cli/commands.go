@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -254,19 +253,18 @@ func agentCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error { return agent.Facts(os.Stdout) },
 	})
 	for _, name := range []string{"plan", "apply", "import"} {
-		var input string
-		c := &cobra.Command{
-			Use:  name,
-			Args: cobra.NoArgs,
-			RunE: func(cmd *cobra.Command, _ []string) error {
-				if input == "" {
-					return errors.New("--input is required")
+		cmd.AddCommand(&cobra.Command{
+			Use:  name + " <mark>",
+			Args: cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				// The controller puts the providers next to the agent.
+				self, err := os.Executable()
+				if err != nil {
+					return err
 				}
-				return agent.Run(cmd.Context(), name, input, os.Stdin, os.Stdout)
+				return agent.Run(cmd.Context(), name, filepath.Dir(self), args[0], os.Stdin, os.Stdout)
 			},
-		}
-		c.Flags().StringVar(&input, "input", "", "input file, deleted once read")
-		cmd.AddCommand(c)
+		})
 	}
 	return cmd
 }

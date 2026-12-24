@@ -92,6 +92,44 @@ apt_package "z" {
 	})
 }
 
+// TestAptPackageBatchPassesInstalled: a package that is installed already,
+// between two that are not, is adopted, and their install stays one: most of
+// the packages a config lists are on a new host.
+func TestAptPackageBatchPassesInstalled(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.debRepo() // its undo purges the package installed here
+		h.fixture(aptWait+"w apt-get install -y -q tend-test-mta-a >/dev/null", "")
+		g := h.graph(aptPackages("tend-test", "tend-test-mta-a", "tend-test-mta-b"))
+		p, logs, err := h.applyLogged(context.Background(), g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := summary(p); got != `apt_package.t["tend-test"]:create apt_package.t["tend-test-mta-a"]:create(adopt) apt_package.t["tend-test-mta-b"]:create` {
+			t.Fatalf("plan: %s", got)
+		}
+		var installs []string
+		for _, l := range logs {
+			if _, pkgs, ok := strings.Cut(l, ": apt-get install "); ok {
+				installs = append(installs, strings.ReplaceAll(pkgs, ":"+dpkgArch(h), ""))
+			}
+		}
+		if want := []string{"tend-test tend-test-mta-b"}; !slices.Equal(installs, want) {
+			t.Fatalf("installs %q, want %q", installs, want)
+		}
+		if l := `apt_package.t["tend-test-mta-b"]: installed together with tend-test`; !slices.Contains(logs, l) {
+			t.Errorf("no %q in %q", l, logs)
+		}
+		if again := h.plan(g); !again.Done() {
+			t.Fatalf("not converged: %+v", again)
+		}
+		for _, pkg := range []string{"tend-test", "tend-test-mta-a", "tend-test-mta-b"} {
+			if !dpkgInstalled(h, pkg) {
+				t.Errorf("%s is not installed", pkg)
+			}
+		}
+	})
+}
+
 // TestAptPackageBatchFails: of packages installed together, the one at fault
 // fails: no repository has it, or its script fails, or that of one it depends
 // on or recommends. The others are as if each was installed by itself, and the

@@ -102,6 +102,9 @@ type Ctx struct {
 	once   map[string]error
 	kept   map[string]string
 	values map[string]any
+	// plan holds the PlanValues of the plan the run is making, and is nil
+	// while it makes none.
+	plan map[string]any
 }
 
 // Once runs fn the first time key is seen in this run and returns its
@@ -151,6 +154,32 @@ func RunValue[T any](c *Ctx, key string) *T {
 	v := new(T)
 	c.values[key] = v
 	return v
+}
+
+// Planning marks the part of a run that only plans, up to the call of done:
+// nothing in it changes the host, so what a type read there for all its
+// resources at once still holds for the next of them (PlanValue).
+func (c *Ctx) Planning() (done func()) {
+	c.plan = map[string]any{}
+	return func() { c.plan = nil }
+}
+
+// PlanValue returns the value of type T that the plan the run is making keeps
+// under key, the zero value until the type sets it. It is for what a type
+// reads from the host for all its resources at once, such as the table of
+// installed packages, instead of once for each of them. ok is false when the
+// run is not planning: an apply changes the host between two reads, so each
+// must look again.
+func PlanValue[T any](c *Ctx, key string) (v *T, ok bool) {
+	if c.plan == nil {
+		return nil, false
+	}
+	if v, ok := c.plan[key].(*T); ok {
+		return v, true
+	}
+	v = new(T)
+	c.plan[key] = v
+	return v, true
 }
 
 // Logf reports progress.
@@ -263,6 +292,11 @@ type Import struct {
 // when the plan was made, and none depends on another. CreateBatch makes the first n of them, or fewer than
 // two (n is 0) when specs[0] cannot share the work. The Create of each still
 // runs in its turn: it finds the resource there, says so, and does the rest.
+//
+// Between them may be resources of the type that were there when the plan was
+// made, just as the config wants them. Their turn comes after CreateBatch,
+// and their Create must change nothing on the host: Read and Desired said
+// that there is nothing to change.
 //
 // With an error, some of the n may be there and some not, and the Create of
 // each makes what is missing by itself, so that the resource at fault is the
