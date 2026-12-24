@@ -392,6 +392,13 @@ func TestCovered(t *testing.T) {
 		}
 	}
 
+	// A directory in the root: the walk starts from /, and goes no deeper
+	// than its other directories.
+	top := SELinuxFileContextSpec{Path: "/usr(/.*)?", Type: "var_t"}
+	if got, err := top.covered(); err != nil || !slices.Equal(got, []string{"/usr"}) {
+		t.Errorf("in the root: %q, %v", got, err)
+	}
+
 	eq := SELinuxFileContextSpec{Path: filepath.Join(root, "srv/www"), Equal: "/var/www"}
 	if got, err := eq.covered(); err != nil || !slices.Equal(got, []string{eq.Path}) {
 		t.Errorf("equal: %q, %v", got, err)
