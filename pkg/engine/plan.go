@@ -364,10 +364,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 		}
 	}
+	// earlier holds what an apply that failed forgot, and nothing manages again.
+	earlier := e.stillForgotten(items, st, names)
 	// What is forgotten stays on the host: no removal takes it along. A setting
 	// keeps no object, but the files it wrote stay.
 	forgotten := map[string]bool{}
-	for _, rec := range append(slices.DeleteFunc(allRecords(st), func(rec *state.Record) bool { return !forgets(rec) }), st.Forgotten...) {
+	for _, rec := range append(slices.DeleteFunc(allRecords(st), func(rec *state.Record) bool { return !forgets(rec) }), earlier...) {
 		key := rec.Type + " " + rec.ID
 		t, ok := e.Registry[rec.Type]
 		if !ok || c.Declared[key] != nil || e.wasAbsent(rec) {
@@ -840,7 +842,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 	announce(steps[last])
-	for _, rec := range st.Forgotten {
+	for _, rec := range earlier {
 		if !slices.Contains(p.Unrecorded, rec.Address) {
 			p.Unrecorded = append(p.Unrecorded, rec.Address)
 		}
@@ -1153,6 +1155,29 @@ func allRecords(st *state.State) []*state.Record {
 		out = append(out, st.Resources[addr])
 	}
 	return append(out, st.Deposed...)
+}
+
+// stillForgotten returns the state's forgotten records but for those that are
+// managed again: a resource in the config or a current record is of the same
+// thing, or a record made since has the path.
+func (e *Engine) stillForgotten(items []*item, st *state.State, names pathNames) []*state.Record {
+	managed := map[string]bool{} // by type and realID
+	serials := map[string]int{}  // of the last record at each claimed path, as resolved
+	for _, it := range items {
+		managed[it.res.Type+" "+realID(it.typ, it.spec, it.id)] = true
+	}
+	for _, rec := range allRecords(st) {
+		real := names.records[rec]
+		managed[rec.Type+" "+real] = true
+		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath {
+			serials[real] = max(serials[real], rec.Serial)
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(st.Forgotten), func(rec *state.Record) bool {
+		t, ok := e.Registry[rec.Type]
+		real := names.records[rec]
+		return !ok || managed[rec.Type+" "+real] || t.ClaimsPath && serials[real] > rec.Serial
+	})
 }
 
 // takeOver gives each item the record it goes on with or the prior it

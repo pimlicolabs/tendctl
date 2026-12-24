@@ -210,6 +210,25 @@ func TestForgottenByAFailedApply(t *testing.T) {
 		h.apply("directory.other:delete")
 		h.has("")
 	})
+	t.Run("managed again by another path, then deleted", func(t *testing.T) {
+		h := newAbsentHost(t)
+		mkTree(t, h.dir, "real/", "link>real")
+		h.apply("directory.data:create", h.directory("data", "link/data", ""))
+		h.stops("directory.data:forget file.typo:create", &graph.Graph{Removed: []graph.Removed{{From: "directory.data", OnRemove: graph.OnRemoveForget}},
+			Resources: []graph.Resource{h.file("typo", "nowhere/x")}})
+		h.stops("directory.other:create file.typo:create", &graph.Graph{Resources: []graph.Resource{
+			h.directory("other", "real/data", "", remove), h.file("typo", "nowhere/x", after("directory.other"))}})
+		h.apply("directory.other:delete")
+		h.has("link real/")
+	})
+	t.Run("managed again as another type, then deleted", func(t *testing.T) {
+		h := removed(t)
+		must(t, os.RemoveAll(filepath.Join(h.dir, "data")))
+		h.stops("file.data:create file.typo:create", &graph.Graph{Resources: []graph.Resource{
+			h.file("data", "data"), h.file("typo", "nowhere/x", after("file.data"))}})
+		h.apply("file.data:delete")
+		h.has("")
+	})
 	t.Run("a second record of it", func(t *testing.T) {
 		h := newAbsentHost(t)
 		h.apply("directory.data:create", h.directory("data", "data", ""))
