@@ -402,39 +402,58 @@ sysctl "f" {
 	})
 }
 
-// A value the kernel refuses, or reads otherwise, fails the apply with
-// nothing written and the live value as it was.
+// A value the kernel refuses, or reads otherwise, fails the apply, a create
+// or an update, with the drop-in and the live value as they were.
 func TestSysctlRejectedValues(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		for _, tc := range []struct{ key, path, value, want string }{
-			{"vm.mmap_rnd_bits", "vm/mmap_rnd_bits", "1024", `the kernel rejected "1024" for vm.mmap_rnd_bits`},
-			{"vm.swappiness", "vm/swappiness", "010", `the kernel reads "010" for vm.swappiness as octal or hexadecimal: give the value as /proc/sys prints it, in decimal`},
-			{"net.ipv4.ip_local_port_range", "net/ipv4/ip_local_port_range", "2000", `the kernel set net.ipv4.ip_local_port_range to "2000 `},
-			{"test.invalid", "test/invalid", "1", "no key test.invalid (/proc/sys/test/invalid does not exist): check its name, or load the module that provides it first, with a kernel_module in depends_on"},
+		for _, tc := range []struct {
+			key, path string
+			from      string // the value an earlier apply set, "" for a create
+			value     string
+			want      string
+		}{
+			{"vm.mmap_rnd_bits", "vm/mmap_rnd_bits", "", "1024", `the kernel rejected "1024" for vm.mmap_rnd_bits`},
+			{"vm.swappiness", "vm/swappiness", "", "010", `the kernel reads "010" for vm.swappiness as octal or hexadecimal: give the value as /proc/sys prints it, in decimal`},
+			{"net.ipv4.ip_local_port_range", "net/ipv4/ip_local_port_range", "", "2000", `the kernel set net.ipv4.ip_local_port_range to "2000 `},
+			{"net.ipv4.tcp_congestion_control", "net/ipv4/tcp_congestion_control", "", "tend_none", `the kernel rejected "tend_none" for net.ipv4.tcp_congestion_control`},
+			{"test.invalid", "test/invalid", "", "1", "no key test.invalid (/proc/sys/test/invalid does not exist): check its name, or load the module that provides it first, with a kernel_module in depends_on"},
+			{"vm.swappiness", "vm/swappiness", "17", "010", `the kernel reads "010" for vm.swappiness as octal or hexadecimal: give the value as /proc/sys prints it, in decimal`},
+			{"net.ipv4.ip_local_port_range", "net/ipv4/ip_local_port_range", "20000 50000", "2000", `the kernel set net.ipv4.ip_local_port_range to "2000 50000", not "2000"`},
 		} {
+			cfg := func(value string) *graph.Graph {
+				return h.graph(`
+sysctl "x" {
+  key   = "` + tc.key + `"
+  value = "` + value + `"
+}`)
+			}
+			dropIn, action := "", "create"
+			if tc.from != "" {
+				keepLive(h, tc.path)
+				h.apply(cfg(tc.from))
+				dropIn, action = tc.key+" = "+tc.from+"\n", "update"
+			}
 			before := ""
 			if tc.key != "test.invalid" {
 				before = live(h, tc.path)
 			}
-			dropIn := "/etc/sysctl.d/tend-" + tc.key + ".conf"
-			g := h.graph(`
-sysctl "x" {
-  key   = "` + tc.key + `"
-  value = "` + tc.value + `"
-}`)
+			g := cfg(tc.value)
 			if err := sysctlApplyErr(h, g); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("%s = %s: error %v, want %q", tc.key, tc.value, err, tc.want)
+				t.Fatalf("%s of %s = %s: error %v, want %q", action, tc.key, tc.value, err, tc.want)
 			}
-			if h.exists(dropIn) {
-				t.Fatalf("%s: a drop-in was written", tc.key)
+			path := "/etc/sysctl.d/tend-" + tc.key + ".conf"
+			if got := sysctlOut(h, "if test -e "+path+"; then cat "+path+"; fi"); got != dropIn {
+				t.Fatalf("%s of %s: the drop-in holds %q, want %q", action, tc.key, got, dropIn)
 			}
 			if before != "" {
 				wantLive(h, tc.path, before)
 			}
-			// Nothing recorded: the next plan creates it again.
-			if got := summary(h.plan(g)); got != "sysctl.x:create" {
-				t.Fatalf("%s: then %s", tc.key, got)
+			// Nothing recorded, and nothing changed on the host: the next
+			// plan makes the same change again.
+			if p := h.plan(g); summary(p) != "sysctl.x:"+action || p.HasDrift() {
+				t.Fatalf("%s of %s: then %s, drift on %v", action, tc.key, summary(p), sysctlDrift(p))
 			}
+			h.apply(h.graph(""))
 		}
 	})
 }
@@ -779,11 +798,7 @@ sysctl "b" {
 // systemd-modules-load has loaded it.
 func TestSysctlSurvivesReboot(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		// Fedora 45 and EL9 have it in kernel-modules-core, EL8 in
-		// kernel-core; AlmaLinux 10 in kernel-modules-extra.
-		if h.family == "rhel" && h.root("modprobe -n br_netfilter").Run() != nil {
-			h.install("kernel-modules-$(uname -r)", "kernel-modules-extra-$(uname -r)")
-		}
+		kmModulesExtra(h)
 		if h.root("test -d /sys/module/br_netfilter").Run() == nil {
 			t.Skip("br_netfilter is loaded already")
 		}

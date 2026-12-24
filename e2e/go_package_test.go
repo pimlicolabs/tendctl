@@ -100,7 +100,7 @@ func goTool(h *host) {
 		return
 	}
 	if h.family == "debian" {
-		h.sh("export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null && apt-get install -y -q -o DPkg::Lock::Timeout=300 --no-install-recommends golang-go ca-certificates >/dev/null")
+		h.sh(aptWait + "w apt-get update -q >/dev/null && w apt-get install -y -q --no-install-recommends golang-go ca-certificates >/dev/null")
 		return
 	}
 	h.install("golang")
@@ -190,13 +190,9 @@ func goSum(h *host, path string) string {
 	return strings.Fields(h.sh("sha256sum " + path))[0]
 }
 
-// TestGoPackageNeedsGo comes first: on a droplet, the tests after it
-// install go.
 func TestGoPackageNeedsGo(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		if h.root("command -v go").Run() == nil {
-			t.Skip("go is installed")
-		}
+		h.absent("golang-go", "golang")
 		g := goHello(h, "example.com/hello", "v1.0.0", "")
 		if got := summary(h.plan(g)); got != "go_package.hello:create" {
 			t.Fatalf("got %s", got)
@@ -215,15 +211,13 @@ func TestGoPackageNeedsGo(t *testing.T) {
 // /usr/local/bin/go, with no other go on PATH, linked in the same apply.
 func TestGoPackageLinkedGo(t *testing.T) {
 	onHosts(t, debianHosts, func(t *testing.T, h *host) {
-		if h.root("test -e /usr/bin/go").Run() == nil {
-			t.Skip("golang-go is installed")
-		}
-		h.sh("export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null")
+		h.absent("golang-go")
+		h.sh(aptWait + "w apt-get update -q >/dev/null")
 		minor := strings.TrimSpace(h.sh(`apt-cache depends golang-go | sed -n 's/.*Depends: golang-\(1\.[0-9]*\)-go$/\1/p' | head -n 1`))
 		if minor == "" {
 			t.Fatal("no golang-1.NN-go in golang-go's dependencies")
 		}
-		h.sh("export DEBIAN_FRONTEND=noninteractive; apt-get install -y -q -o DPkg::Lock::Timeout=300 --no-install-recommends golang-" + minor + "-go ca-certificates >/dev/null")
+		h.sh(aptWait + "w apt-get install -y -q --no-install-recommends golang-" + minor + "-go ca-certificates >/dev/null")
 		if h.root("command -v go").Run() == nil {
 			t.Fatal("go is on PATH")
 		}
@@ -733,21 +727,16 @@ go_package "stringer" {
 // configuration, and builds their program, in one apply.
 func TestGoPackageInOneApply(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.absent("golang-go", "golang")
 		goProxy(h)
 		g := h.graph(`
 apt_package "go" {
   when = host.os.family == "debian"
   name = "golang-go"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 dnf_package "go" {
   when = host.os.family == "rhel"
   name = "golang"
-  lifecycle {
-    on_remove = "delete" # a shared host may have it already
-  }
 }
 user "dev" {
   name = "tend-dev"

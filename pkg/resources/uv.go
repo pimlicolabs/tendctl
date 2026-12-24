@@ -19,7 +19,7 @@ const (
 // uvDirs gives where uv keeps Pythons and tools, and where it links their
 // commands. Every user (user ""): /opt/uv/python, /opt/uv/tools,
 // /usr/local/bin. A user: uv's defaults under home, which apply because
-// E9 passes uv no XDG_* or UV_* variable.
+// a command run as a user gets no XDG_* or UV_* variable of the agent's.
 func uvDirs(user string, home string) (python, tools, bin string) {
 	if user == "" {
 		return uvPythonDir, uvToolDir, uvBinDir
@@ -31,7 +31,7 @@ func uvDirs(user string, home string) (python, tools, bin string) {
 // uvCmd runs uv with args in sc: as sc.Owner, with --no-progress --color
 // never before args, and for every user the directories of uvDirs in its
 // environment. Without UV_PYTHON_BIN_DIR, uv would link every user's
-// python3.X into /root/.local/bin. uv is found on the agent's PATH (E8)
+// python3.X into /root/.local/bin. uv is found on the agent's PATH
 // when the command starts; a missing uv gives an error that
 // resource.CommandMissing recognises.
 func uvCmd(c *resource.Ctx, sc scope, args ...string) resource.Command {

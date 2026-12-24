@@ -41,29 +41,41 @@ func TestMain(m *testing.M) {
 	if os.Getenv("TEND_E2E") != "1" {
 		os.Exit(0)
 	}
-	dir, err := os.MkdirTemp("", "tend-e2e-")
-	if err != nil {
-		panic(err)
+	// scripts/e2e starts a process per test: they share what the first builds.
+	dir, shared := os.LookupEnv("TEND_E2E_BUILD")
+	if !shared {
+		var err error
+		if dir, err = os.MkdirTemp("", "tend-e2e-"); err != nil {
+			panic(err)
+		}
 	}
 	agentBinary = filepath.Join(dir, "tend")
-	build := exec.Command("go", "build", "-o", agentBinary, "../cmd/tend")
-	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
-	if out, err := build.CombinedOutput(); err != nil {
-		panic(string(out))
+	_, err := os.Stat(agentBinary)
+	built := err == nil
+	if !built {
+		build := exec.Command("go", "build", "-o", agentBinary, "../cmd/tend")
+		build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+		if out, err := build.CombinedOutput(); err != nil {
+			panic(string(out))
+		}
 	}
 	for _, name := range []string{"docker", "postgres"} {
 		release := filepath.Join(dir, name)
-		build := exec.Command("../scripts/build-provider", name, release)
-		build.Env = append(os.Environ(), "ARCHS="+runtime.GOARCH)
-		if out, err := build.CombinedOutput(); err != nil {
-			panic(string(out))
+		if !built {
+			build := exec.Command("../scripts/build-provider", name, release)
+			build.Env = append(os.Environ(), "ARCHS="+runtime.GOARCH)
+			if out, err := build.CombinedOutput(); err != nil {
+				panic(string(out))
+			}
 		}
 		if providers[name], err = provider.OpenRelease(name, release); err != nil {
 			panic(err)
 		}
 	}
 	code := m.Run()
-	os.RemoveAll(dir)
+	if !shared {
+		os.RemoveAll(dir)
+	}
 	os.Exit(code)
 }
 
@@ -107,13 +119,21 @@ var (
 
 // onHosts runs fn on every host the test can run on: a container of each
 // test image, in parallel, and the droplet in TEND_E2E_SSH when it is set.
-// Each runs as a subtest named after the image, or "droplet".
+// Each runs as a subtest named after the image, or "droplet". Without a
+// droplet the tests run beside each other too, as every container is a host of
+// its own: go test's -parallel is the number of containers at once. A docker
+// test shares no droplet, so it always runs beside the others.
 func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 	t.Helper()
-	if where.docker {
-		t.Parallel() // it has a container to itself, and shares no droplet
+	if where.docker || os.Getenv("TEND_E2E_SSH") == "" {
+		t.Parallel()
 	}
 	ran := false
+	if os.Getenv("TEND_E2E_LIST") == "1" {
+		// scripts/e2e asks where the test can run, and does not run it.
+		fmt.Printf("onHosts: %s family=%q droplet=%t docker=%t\n", t.Name(), where.family, where.droplet, where.docker)
+		t.SkipNow()
+	}
 	if !where.droplet {
 		for _, image := range testImages() {
 			ran = true
@@ -177,7 +197,9 @@ func newHost(t *testing.T, image string, args ...string) *host {
 	var nonce [4]byte
 	rand.Read(nonce[:])
 	name := "tend-e2e-" + hex.EncodeToString(nonce[:])
-	if out, err := exec.Command("docker", slices.Concat([]string{"run", "-d", "--name", name}, args, []string{image, "sleep", "infinity"})...).CombinedOutput(); err != nil {
+	// scripts/e2e removes by the label what a killed test leaves.
+	run := []string{"run", "-d", "--name", name, "--label", "tend-e2e-run=" + os.Getenv("TEND_E2E_RUN")}
+	if out, err := exec.Command("docker", slices.Concat(run, args, []string{image, "sleep", "infinity"})...).CombinedOutput(); err != nil {
 		t.Fatalf("start container: %v: %s", err, out)
 	}
 	t.Cleanup(func() { exec.Command("docker", "rm", "-f", "-v", name).Run() })
@@ -246,7 +268,7 @@ func newSSHHost(t *testing.T) *host {
 			t.Errorf("remove what the test applied: %v", err)
 		}
 		for _, cmd := range slices.Backward(h.undo) {
-			if out, err := h.root(cmd).CombinedOutput(); err != nil {
+			if out, err := h.try(cmd); err != nil {
 				t.Errorf("remove fixture: %s: %v: %s", cmd, err, out)
 			}
 		}
@@ -281,11 +303,24 @@ func (h *host) readOS() {
 // sh runs a shell command as root on the host and returns its output.
 func (h *host) sh(cmd string) string {
 	h.t.Helper()
-	out, err := h.root(cmd).CombinedOutput()
+	out, err := h.try(cmd)
 	if err != nil {
 		h.t.Fatalf("%s: %v: %s", cmd, err, out)
 	}
-	return string(out)
+	return out
+}
+
+// try runs a shell command as root on the host and returns its output,
+// standard output and standard error in one. The host joins them, so that
+// what sudo or ssh itself writes to standard error stays out of the output
+// and goes into the error: sudo-rs writes a line break there after it has
+// read the password.
+func (h *host) try(cmd string) (string, error) {
+	out, err := h.root("exec 2>&1; " + cmd).Output()
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok && len(ee.Stderr) > 0 {
+		err = fmt.Errorf("%w: %s", err, bytes.TrimSpace(ee.Stderr))
+	}
+	return string(out), err
 }
 
 // fixture runs a shell command that prepares the host, and on a shared host
@@ -328,11 +363,52 @@ func (h *host) install(pkgs ...string) {
 	list := strings.Join(pkgs, " ")
 	switch h.family {
 	case "debian":
-		h.sh(aptWait + "w apt-get update -q >/dev/null && w apt-get install -y -q " + list + " >/dev/null")
+		h.sh(aptWait + "w apt-get update -q && w apt-get install -y -q " + list)
 	case "rhel":
-		h.sh("dnf install -y -q " + list + " >/dev/null")
+		h.sh("dnf install -y -q " + list)
 	default:
 		h.t.Fatalf("no package manager for %s", h.os.ID)
+	}
+}
+
+// findutils installs find for a test that runs it: EL8's container image has
+// none, every droplet's has it.
+func (h *host) findutils() {
+	h.t.Helper()
+	if !h.shared && h.root("command -v find").Run() != nil {
+		h.install("findutils")
+	}
+}
+
+// absent removes packages with the host's package manager, outside tend, and
+// fails the test when one stays: for a test that needs a host without them,
+// which another test may have installed on a shared host. Names are patterns
+// for dpkg-query and rpm, and need not be packages of the host's family. What
+// depends on a package goes with it, so a test installs all it needs itself.
+func (h *host) absent(pkgs ...string) {
+	h.t.Helper()
+	var names []string
+	for _, p := range pkgs {
+		names = append(names, quote(p))
+	}
+	list, remove := "", ""
+	switch h.family {
+	case "debian":
+		list = "dpkg-query -W -f='${db:Status-Status} ${Package}\n' " + strings.Join(names, " ") + " 2>/dev/null | sed -n 's/^installed //p'"
+		remove = aptWait + "w apt-get remove -y -q "
+	case "rhel":
+		list = "rpm -qa --qf '%{NAME}\n' " + strings.Join(names, " ")
+		remove = "dnf remove -y -q "
+	default:
+		h.t.Fatalf("no package manager for %s", h.os.ID)
+	}
+	installed := strings.Fields(h.sh(list))
+	if len(installed) == 0 {
+		return
+	}
+	h.sh(remove + strings.Join(installed, " "))
+	if left := strings.Fields(h.sh(list)); len(left) > 0 {
+		h.t.Fatalf("still installed after their removal: %q", left)
 	}
 }
 
@@ -367,7 +443,7 @@ func (h *host) reboot() {
 		}
 	}
 	if h.root("command -v cloud-init").Run() == nil {
-		out, err := h.root("cloud-init status --wait").CombinedOutput()
+		out, err := h.try("cloud-init status --wait")
 		if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee.ExitCode() == 2 {
 			// cloud-init 23.4 and later: done, with recoverable errors, such
 			// as deprecated keys.
@@ -668,7 +744,7 @@ directory "d" {
 	})
 }
 
-func TestDirectoryPurgeAndDelete(t *testing.T) {
+func TestDirectoryLifecycle(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		g := h.graph(`
 directory "app" {
@@ -724,7 +800,7 @@ directory "data" {
 	})
 }
 
-func TestAdoptedSymlink(t *testing.T) {
+func TestSymlinkLifecycle(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.fixture("ln -s /etc/hosts /etc/linked", "rm -rf /etc/linked")
 		g := h.graph(`
@@ -952,7 +1028,7 @@ apt_package "coreutils" {
 	})
 }
 
-func TestExecAsUserWithUndo(t *testing.T) {
+func TestExecLifecycle(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.user("tester")
 		g := h.graph(`

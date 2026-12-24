@@ -1,0 +1,273 @@
+// Command e2e runs tend's end-to-end tests on machines of its own, as many as
+// the work needs: droplets, and containers on builders.
+//
+//	go run ./scripts/e2e                          every test on every image
+//	go run ./scripts/e2e -run '^TestSysctl'       some tests
+//	go run ./scripts/e2e -on containers           only in containers, or droplets
+//	go run ./scripts/e2e -on fedora-45,debian:13  a droplet and a container image
+//	go run ./scripts/e2e -n -run '^TestSysctl'    only print what that takes
+//	go run ./scripts/e2e affected                 the tests that your change needs
+//
+//	go run ./scripts/e2e up <name> [image]        a droplet to work on by hand
+//	go run ./scripts/e2e ip|down <name>           its address; delete it
+//	go run ./scripts/e2e list                     the droplets this program made
+//	go run ./scripts/e2e reap                     delete what killed runs left, and idle builders
+//
+// Each test runs in a process of its own on each image: one at a time on a
+// droplet, which the run deletes at the end, and one for each CPU of a builder,
+// which it shares with the other runs. A run leaves two builders for the next,
+// and reap deletes them when none came for half an hour.
+//
+// A droplet on which a test failed is not used again. The test runs once more
+// on a fresh host: it "failed" when it fails there too, and is "flaky" when it
+// passes. A test whose machine went away runs on another.
+//
+// The results of full runs are kept. A failure is "known" when the last full run
+// before the change had it too, and "new" when it did not. The change is what the
+// checkout has since it left -base, origin/main by default, and a run is before it
+// when it had the files of a commit from there on back.
+//
+// It needs doctl, signed in to the account that holds the droplets.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// images and containerImages are what a full run covers: droplet images, by the
+// slug of DigitalOcean's image without its -x64, and container images.
+var (
+	images          = []string{"ubuntu-22-04", "ubuntu-24-04", "debian-13", "fedora-45", "rockylinux-8", "rockylinux-9", "almalinux-10"}
+	containerImages = []string{"ubuntu:24.04", "debian:13", "fedora:45", "rockylinux/rockylinux:9", "almalinux:10"}
+)
+
+// family is the family of an image's distribution, as the tests name it.
+func family(image string) string {
+	if strings.HasPrefix(image, "ubuntu") || strings.HasPrefix(image, "debian") {
+		return "debian"
+	}
+	return "rhel"
+}
+
+func main() {
+	if err := command(os.Args[1:]); err != nil {
+		if !errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(os.Stderr, "e2e:", err)
+		}
+		os.Exit(1)
+	}
+}
+
+func command(args []string) error {
+	// Each of these ends a run in order: it gives up its machines.
+	ends := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) { // as nohup has it
+		ends = append(ends, syscall.SIGHUP)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), ends...)
+	defer stop()
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return runTests(ctx, args, false)
+	}
+	usage := errors.New("usage: e2e [affected] [-base commit] [-run regexp] [-on images] [-max n] [-n] | up <name> [image] | ip <name> | down <name> | list | reap")
+	name := ""
+	if len(args) > 1 {
+		name = args[1]
+	}
+	switch cmd := args[0]; {
+	case cmd == "affected":
+		return runTests(ctx, args[1:], true)
+	case cmd == "up" && (len(args) == 2 || len(args) == 3):
+		image := "ubuntu-24-04"
+		if len(args) == 3 {
+			image = strings.TrimSuffix(args[2], "-x64")
+		}
+		return up(ctx, name, image)
+	case cmd == "ip" && len(args) == 2:
+		return ip(name)
+	case cmd == "down" && len(args) == 2:
+		return down(name)
+	case cmd == "list" && len(args) == 1:
+		return list()
+	case cmd == "reap" && len(args) == 1:
+		return reap(time.Now())
+	}
+	return usage
+}
+
+// imagesNamed reads -on: images, and the words for all of a kind.
+func imagesNamed(on string) []string {
+	var chosen []string
+	for name := range strings.SplitSeq(on, ",") {
+		named := []string{strings.TrimSuffix(strings.TrimSpace(name), "-x64")}
+		switch named[0] {
+		case "droplets":
+			named = images
+		case "containers":
+			named = containerImages
+		}
+		for _, image := range named {
+			if image != "" && !slices.Contains(chosen, image) {
+				chosen = append(chosen, image)
+			}
+		}
+	}
+	return chosen
+}
+
+// runTests is the command without a name: it runs tests and reports them. With
+// affected set they are those that the change since -base needs.
+func runTests(ctx context.Context, args []string, affected bool) error {
+	flags := flag.NewFlagSet("e2e", flag.ContinueOnError)
+	pattern := flags.String("run", "", "run the tests whose name matches this `regexp` (default all)")
+	on := flags.String("on", "droplets,containers", "the `images` to run on, separated by commas: debian-13 is a droplet, debian:13 a container, and droplets and containers are all of a kind")
+	most := flags.Int("max", 88, "the most droplets and builders at a time; the account holds 100, for everybody")
+	dry := flags.Bool("n", false, "only print what the run takes")
+	label := flags.String("name", "", "what the names of the droplets start with (default the name of the checkout's directory)")
+	base := flags.String("base", "origin/main", "the `commit` or branch that the change started from: a failure is known when the last full run before the change had it too")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+	if *most < 1 {
+		return errors.New("-max must be at least 1")
+	}
+	match, err := regexp.Compile(*pattern)
+	if err != nil {
+		return fmt.Errorf("-run: %w", err)
+	}
+	chosen := imagesNamed(*on)
+	// A run of everything also vouches that every test ran somewhere.
+	full := !affected && *pattern == "" && !slices.ContainsFunc(slices.Concat(images, containerImages), func(i string) bool { return !slices.Contains(chosen, i) })
+	if platform := runtime.GOOS + "/" + runtime.GOARCH; platform != "linux/amd64" && slices.ContainsFunc(chosen, contained) {
+		return fmt.Errorf("the builders run linux/amd64, and the tests built here are for %s: use -on droplets", platform)
+	}
+
+	top, err := checkout()
+	if err != nil {
+		return err
+	}
+	var picked []string
+	if affected {
+		if picked, err = pick(ctx, top, *base, os.Stderr); err != nil {
+			return err
+		}
+		if len(picked) == 0 {
+			fmt.Println("the change needs no e2e test")
+			return nil
+		}
+	}
+	last, err := lastFull(top, *base)
+	if err != nil {
+		return err
+	}
+	if *label == "" {
+		*label = filepath.Base(top)
+	}
+	id := runID(*label, time.Now())
+	dir, err := cacheDir("runs", id)
+	if err != nil {
+		return err
+	}
+	// Without results there is nothing to keep.
+	defer os.Remove(dir)
+	claimed, err := claim(dir, true) // reap may be looking at it
+	if err != nil {
+		return err
+	}
+	defer claimed.Close()
+	kept := &fullRun{}
+	if full {
+		// Now, as the checkout may change during the run.
+		if kept.Commit, kept.Tree, err = filesOf(top, dir); err != nil {
+			return err
+		}
+		if last != nil && last.Tree != kept.Tree {
+			kept.Since = last.Commit
+			if picked, err = pick(ctx, top, kept.Since, io.Discard); err != nil {
+				return err
+			}
+		}
+	}
+	b := &build{dir: dir}
+	defer b.remove()
+	if err := b.make(ctx, top); err != nil {
+		return err
+	}
+
+	var tests []test
+	for _, t := range b.tests {
+		if match.MatchString(t.name) && (!affected || slices.Contains(picked, t.name)) {
+			tests = append(tests, t)
+		}
+	}
+	timings := load[float64](timingsFile)
+	jobs := jobsFor(tests, chosen, timings)
+	if len(jobs) == 0 {
+		return errors.New("no test matches that can run on these images")
+	}
+	fmt.Printf("%d tests on %d images: %s\n", len(tests), len(chosen), estimate(jobs, *most, timings))
+	if last != nil {
+		fmt.Printf("last full run before the change: %.7s, on %s\n", last.Commit, last.Ended.Format("2 January 15:04"))
+	} else {
+		fmt.Printf("no full run of %s from before the change is kept: a failure may be older than it\n", *base)
+	}
+	if *dry {
+		return nil
+	}
+
+	c, err := newCloud(id, dir, b)
+	if err != nil {
+		return err
+	}
+	fmt.Println("results:", filepath.Join(dir, "results.jsonl"))
+	results, err := os.Create(filepath.Join(dir, "results.jsonl"))
+	if err != nil {
+		return err
+	}
+	defer results.Close()
+
+	watching, stopWatching := context.WithCancel(context.Background())
+	go c.watch(watching)
+	r := newRun(c, jobs, *most, dir, os.Stdout, results)
+	start := time.Now()
+	stopped := r.run(ctx)
+	stopWatching()
+	c.leaveBuilders()
+	swept := sweep(id)
+	timings = load[float64](timingsFile) // other runs may have ended
+	maps.Copy(timings, r.timings())
+	save(timingsFile, timings)
+	ok := r.report(tests, full, last, time.Since(start))
+	if full && stopped == nil {
+		kept.Ended = time.Now()
+		if err := kept.keep(id, r, last, picked); err != nil {
+			fmt.Fprintln(os.Stderr, "e2e: keep the results:", err)
+		}
+	}
+	switch {
+	case swept != nil:
+		return swept
+	case stopped != nil:
+		return stopped
+	case !ok:
+		return errors.New("the run is not green")
+	}
+	return nil
+}

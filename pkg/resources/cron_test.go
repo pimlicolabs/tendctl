@@ -3,7 +3,9 @@ package resources
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -61,6 +63,39 @@ func TestClassifyLine(t *testing.T) {
 	} {
 		if got := classifyLine(tc.text); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%q: %+v, want %+v", tc.text, got, tc.want)
+		}
+	}
+}
+
+// TestCronLinesReadBack: the line of every job and variable that Normalize
+// accepts reads back as that job or variable, else tend would not find it
+// again. The texts are put together from what crontab's syntax is made of.
+func TestCronLinesReadBack(t *testing.T) {
+	parts := []string{"a", " ", "\t", "=", "\"", "'", "#", "@", "%", "\\", "$", "*", "5", "-", "/", ",", "ü"}
+	r := rand.New(rand.NewPCG(1, 2))
+	text := func() string {
+		var b strings.Builder
+		for range r.IntN(8) + 1 {
+			b.WriteString(parts[r.IntN(len(parts))])
+		}
+		return b.String()
+	}
+	for range 20000 {
+		for _, schedule := range []string{"0 0 31 2 *", "@daily"} {
+			s := &CronJobSpec{Name: "n", User: "u", Schedule: schedule, Command: text()}
+			if s.Normalize() != nil {
+				continue
+			}
+			if got, want := classifyLine(s.Schedule+" "+s.Command), (cronLine{kind: cronJob, schedule: s.Schedule, command: s.Command}); got != want {
+				t.Errorf("%q %q reads back as %+v", s.Schedule, s.Command, got)
+			}
+		}
+		s := &CronEnvSpec{User: "u", Name: "N", Value: text()}
+		if s.Normalize() != nil {
+			continue
+		}
+		if got, want := classifyLine(varLine(s.Name, s.Value)), (cronLine{kind: cronVariable, name: s.Name, value: s.Value}); got != want {
+			t.Errorf("%q reads back as %+v", s.Value, got)
 		}
 	}
 }

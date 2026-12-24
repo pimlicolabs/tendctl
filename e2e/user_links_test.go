@@ -29,6 +29,7 @@ func tryApply(h *host, g *graph.Graph) (*engine.Plan, error) {
 // returns a check that nothing in it changed.
 func (h *host) victim() func(when string) {
 	h.t.Helper()
+	h.findutils()
 	const dir = "/etc/tend-victim"
 	h.fixture(`rm -rf `+dir+` && mkdir -p `+dir+`/tree/bin `+dir+`/purged && cd `+dir+` &&
 for f in file download line block replaced tree/bin/tool purged/theirs; do printf 'SECRET\nKEY=old\n' > $f; chmod 0600 $f; done &&
@@ -377,6 +378,7 @@ func (h *host) installVenv() {
 // set and packages installed by the same apply, as the user.
 func TestRootsWorkGivenToItsUser(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		h.installGit()
 		h.installVenv()
 		h.user("alice")

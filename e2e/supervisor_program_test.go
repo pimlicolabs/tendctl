@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -67,8 +68,8 @@ func (h *host) supervisorShutdown() {
 func (h *host) supervisorctl(args string) string {
 	h.t.Helper()
 	conf, _ := supervisorFiles(h, "")
-	out, _ := h.root("supervisorctl -c " + conf + " " + args).CombinedOutput()
-	return string(out)
+	out, _ := h.try("supervisorctl -c " + conf + " " + args)
+	return out
 }
 
 // processOf reports whether a name in supervisorctl status is a process
@@ -142,24 +143,12 @@ func supervisorInstalled(h *host) string {
 	return h.sh("if " + pkg + "; then echo installed; systemctl is-enabled " + unit + " 2>&1; else echo absent; fi; systemctl is-active " + unit + " 2>&1; true")
 }
 
-// TestSupervisorProgramInstalledInTheSameApply comes first in this file:
-// on a new droplet it then runs before the other tests install supervisor,
-// so the apply installs it. After them, it adopts their supervisor, and
-// forgets it.
 func TestSupervisorProgramInstalledInTheSameApply(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
 		// The configuration of supervisor_program's documentation, on both
 		// families.
-		if strings.HasPrefix(supervisorInstalled(h), "installed") {
-			// The service is a setting: its removal leaves it running.
-			unit := "supervisord"
-			if h.family == "debian" {
-				unit = "supervisor"
-			}
-			h.daemon(unit, "")
-		}
+		h.absent("supervisor", "epel-release")
 		before := supervisorInstalled(h)
-		t.Logf("supervisor before the apply: %q", before)
 		g := h.graph(`
 dnf_package "epel" {
   when = host.os.family == "rhel" && host.os.id != "fedora"
@@ -192,18 +181,13 @@ supervisor_program "worker" {
   settings   = { user = user.app.name }
   depends_on = [systemd_service.supervisord]
 }`)
-		var forget string
-		for _, c := range h.apply(g).Changes {
-			if c.Adopt {
-				forget += removed(c.Address, "forget")
-			}
-		}
+		h.apply(g)
 		pid := h.runningPids("tend-worker")[0]
 		if got := h.sh("stat -c %U /proc/" + pid); got != "tend-app\n" {
 			t.Fatalf("runs as %q", got)
 		}
 
-		h.apply(h.graph(forget))
+		h.apply(h.graph(""))
 		if _, path := supervisorFiles(h, "tend-worker"); h.exists(path) {
 			t.Fatal("file left behind")
 		}
@@ -255,6 +239,39 @@ supervisor_program "sleep" {
 		pid := h.runningPids("tend-sleep")[0]
 		greeting(pid, `50% "hi" there`)
 
+		// What supervisor's parsers could change reaches the program as it is.
+		const printed = "/var/tmp/tend-printed"
+		h.fixture("true", "rm -f "+printed)
+		h.apply(h.graph(`
+supervisor_program "sleep" {
+  name    = "tend-sleep"
+  command = "sh -c 'echo \"50%% %(program_name)s a;b pa#ss\" > ` + printed + `; exec sleep infinity'"
+  environment = {
+    COMMA = "a,b=c"
+    APOS  = "it's"
+    UTF8  = "héllo wörld"
+    MARKS = "a;b#c"
+    PCT   = "100% %(ENV_HOME)s %%"
+    EMPTY = ""
+    SPACE = " lead and trail "
+    BACK  = "back\\slash"
+    TAB   = "a\tb"
+    lower = "x"
+  }
+}`))
+		env := strings.Split(h.sh("cat /proc/"+h.runningPids("tend-sleep")[0]+"/environ"), "\x00")
+		for _, want := range []string{
+			"COMMA=a,b=c", "APOS=it's", "UTF8=héllo wörld", "MARKS=a;b#c", "PCT=100% %(ENV_HOME)s %%", "EMPTY=",
+			"SPACE= lead and trail ", `BACK=back\slash`, "TAB=a\tb", "lower=x",
+		} {
+			if !slices.Contains(env, want) {
+				t.Errorf("no %q in the environment %q", want, env)
+			}
+		}
+		if got := h.sh("cat " + printed); got != "50% tend-sleep a;b pa#ss\n" {
+			t.Errorf("the command printed %q", got)
+		}
+
 		// A new environment restarts it.
 		if got := summary(h.apply(cfg("tend-sleep", "hello", ""))); got != "supervisor_program.sleep:update" {
 			t.Fatalf("got %s", got)
@@ -285,6 +302,26 @@ supervisor_program "sleep" {
 			t.Fatalf("file: %q", got)
 		}
 
+		// sensitive and trigger_signal change nothing on the host. The file is
+		// then in no plan, also not in the one that turns sensitive off.
+		pid = h.runningPids("tend-sleep")[0]
+		secret := cfg("tend-sleep", "hello", "sensitive = true\n  trigger_signal = \"HUP\"")
+		if got := summary(h.apply(secret)); got != "" || h.runningPids("tend-sleep")[0] != pid {
+			t.Fatalf("sensitive and trigger_signal: %s", got)
+		}
+		h.sh("echo 'startsecs=1' >> " + path)
+		for what, g := range map[string]*graph.Graph{"edited by hand": secret, "sensitive turned off": cfg("tend-sleep", "public", "")} {
+			p := h.plan(g)
+			raw, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if summary(p) != "supervisor_program.sleep:update" || !p.HasDrift() || !p.Changes[0].Sensitive || strings.Contains(string(raw), "hello") {
+				t.Fatalf("%s: %s", what, raw)
+			}
+		}
+		h.apply(cfg("tend-sleep", "hello", ""))
+
 		// Removed from supervisord by hand: the apply adds it again.
 		h.supervisorctl("stop tend-sleep")
 		h.supervisorctl("remove tend-sleep")
@@ -292,6 +329,21 @@ supervisor_program "sleep" {
 			t.Fatalf("got %s", got)
 		}
 		h.runningPids("tend-sleep")
+
+		// Its file deleted by hand, while supervisord still runs it, and once
+		// it unloaded it too: the apply makes it again.
+		for _, unloaded := range []bool{false, true} {
+			h.sh("rm " + path)
+			if unloaded {
+				h.supervisorctl("update tend-sleep")
+			}
+			p = h.plan(cfg("tend-sleep", "hello", ""))
+			if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "supervisor_program.sleep:create" {
+				t.Fatalf("file deleted, unloaded %v: %+v", unloaded, p)
+			}
+			h.apply(cfg("tend-sleep", "hello", ""))
+			h.runningPids("tend-sleep")
+		}
 
 		// running = false stops it, also at supervisord's next start.
 		h.apply(cfg("tend-sleep", "hello", "running = false"))
@@ -897,6 +949,22 @@ supervisor_program "dup" {
 			t.Fatalf("%s written", path)
 		}
 		h.sh("rm -f " + dup)
+
+		// A program that another file's [group:x] lists: supervisord loads it
+		// in that group alone, so tend takes its file back.
+		_, group := supervisorFiles(h, "tend-grouped")
+		h.fixture("printf '[group:tend-grouped]\\nprograms=tend-member\\n' > "+group, "rm -f "+group+"; "+ctl+"update tend-grouped || true")
+		err = supervisorApplyErr(h, h.graph(other+`
+supervisor_program "member" {
+  name    = "tend-member"
+  command = "sleep infinity"
+}`))
+		if want := "supervisord has no group tend-member: a [group:x] section in another file lists it in its programs; remove it there"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got %v, want %q", err, want)
+		}
+		absent("tend-member")
+		unchanged()
+		h.sh("rm -f " + group)
 
 		// Another file supervisord rejects fails every update: the new
 		// program is rolled back, and the host is as it was.

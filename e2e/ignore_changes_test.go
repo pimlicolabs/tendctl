@@ -305,6 +305,7 @@ func TestDownloadKeepsIgnoredAttributes(t *testing.T) {
 // when that is ignored, but for the owner and group.
 func TestArchiveKeepsIgnoredChanges(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.findutils()
 		const dir = "/opt/tend-ignored-app"
 		tree := func(version string) []byte {
 			return tarOf(t, []archiveEntry{

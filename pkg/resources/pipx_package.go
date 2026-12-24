@@ -170,7 +170,7 @@ func pipxVenv(sc scope, name string) string {
 	return filepath.Join(pipxHome(sc), "venvs", name)
 }
 
-// pipxCommand runs pipx as sc's owner, with E9's clean environment: a user's
+// pipxCommand runs pipx as sc's owner, with a clean environment: a user's
 // pipx uses its default home; every user's, as root, gets --global's
 // layout. Emoji stay out of its output.
 func pipxCommand(sc scope, pipx string, args ...string) resource.Command {
@@ -638,7 +638,7 @@ func parseInstalledPackage(out string) string {
 	return ""
 }
 
-// findPipx finds pipx on the agent's PATH (E8) and, when s sets python,
+// findPipx finds pipx on the agent's PATH and, when s sets python,
 // checks that it is installed.
 func findPipx(c *resource.Ctx, sc scope, s *PipxPackageSpec) (string, error) {
 	pipx, ok := sc.lookTool("pipx")
@@ -858,7 +858,7 @@ func (impl pipxImpl) Create(c *resource.Ctx, s *PipxPackageSpec, existing *pipxO
 		return struct{}{}, err
 	}
 	if err := pipxInstall(c, sc, pipx, s, pipxInstallRecord(s, nil), s.Python, nil); err != nil {
-		// A failed create leaves nothing (conventions 3.11).
+		// A failed create leaves nothing for the next plan to adopt.
 		pipxRemove(c, sc, pipx, s.Name)
 		return struct{}{}, err
 	}
@@ -870,7 +870,7 @@ func (impl pipxImpl) Create(c *resource.Ctx, s *PipxPackageSpec, existing *pipxO
 // no uninject and pipx reinstall keeps the old target. The reinstall
 // changes only what s manages: the rest stays as pipx recorded it
 // (pipxInstallRecord), on the Python it runs on unless s sets one. A
-// reinstall that fails puts the old environment back (conventions 3.11).
+// reinstall that fails puts the old environment back.
 // An inject that fails leaves what pipx injected before the failing
 // package (pipx 1.4 to 1.7), each one the spec lists.
 func (impl pipxImpl) Update(c *resource.Ctx, s *PipxPackageSpec, current pipxObserved, _ struct{}) error {

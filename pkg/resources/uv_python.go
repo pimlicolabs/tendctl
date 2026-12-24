@@ -347,8 +347,8 @@ func uvPythonLinks(s *UvPythonSpec, releases []cpythonRelease) (r cpythonRelease
 }
 
 // uvPythonUninstall uninstalls drop, release directories of minor among
-// releases, in sc, but those a uv tool of sc still runs on, which stay
-// with a log (conventions 3.10): uv takes their names as requests, moves
+// releases, in sc, but those a uv tool of sc still runs on: a removal keeps
+// what something else needs, and logs it. uv takes their names as requests, moves
 // its minor link to a release that stays, and removes a command that ran
 // one it uninstalled. Nothing to uninstall runs nothing.
 func uvPythonUninstall(c *resource.Ctx, sc scope, minor string, releases []cpythonRelease, drop []string) error {
