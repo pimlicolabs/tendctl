@@ -4,10 +4,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
@@ -58,6 +60,37 @@ func TestForgottenStaysInWhatGoes(t *testing.T) {
 			h.has(tc.want)
 			h.converged(g.Resources...)
 		})
+	}
+
+	// A directory around it that purges takes it along in the same apply, whose
+	// plan says so, whatever else changes.
+	for _, tc := range []struct{ extra, data string }{
+		{"", "app/data"}, {`,"mode":"0700"`, "app/data"}, {"", "link/data"},
+	} {
+		h := newAbsentHost(t)
+		mkTree(t, h.dir, "link>top/app")
+		purging := func(extra string) graph.Resource {
+			return h.directory("top", "top", `,"purge_unmanaged":true`+extra)
+		}
+		if _, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{purging(""), h.directory("app", "top/app", "", after("directory.top")),
+			h.directory("data", strings.Replace(tc.data, "app/", "top/app/", 1), "", after("directory.app"))}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		mkTree(t, h.dir, "top/app/data/precious")
+		p, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{purging(tc.extra)}, Removed: block}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := planned(p), "directory.data:forget directory.app:delete directory.top:update"; got != want {
+			t.Fatalf("%+v: plan %q, want %q", tc, got, want)
+		}
+		if !slices.ContainsFunc(p.Changes[2].Diff, func(d engine.FieldDiff) bool {
+			return d.Attr == "unmanaged" && reflect.DeepEqual(d.Old, []any{"app"})
+		}) || p.HasDrift() {
+			t.Errorf("%+v: diff %+v, drift %+v", tc, p.Changes[2].Diff, p.Drift)
+		}
+		h.has("link top/")
+		h.converged(purging(tc.extra))
 	}
 
 	// It is gone already: nothing keeps the directory.

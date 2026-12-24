@@ -364,33 +364,8 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 		}
 	}
-	// A path whose record leaves the config, and whose removal deletes it, is
-	// left to that record: a purging directory must not delete it too. A
-	// path that is forgotten is not managed: the record runs first, then the
-	// purge deletes what it left, in the same apply. A path only records
-	// leaving the config hold is also in c.Leaving: their removal deletes
-	// it, so it keeps no directory above it in place. Records an item goes on
-	// with have its path, so they add nothing, and neither does one that kept
-	// its path clear: its removal deletes nothing.
-	c.Leaving, c.Absent = map[string]bool{}, map[string]bool{}
-	for _, it := range items {
-		for _, p := range it.paths {
-			names.mark(c.Managed, p)
-			if it.absent {
-				names.mark(c.Absent, p)
-			}
-		}
-	}
-	for _, rec := range allRecords(st) {
-		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath && !forgets(rec) && !e.wasAbsent(rec) {
-			if !c.Managed[rec.ID] {
-				names.mark(c.Leaving, rec.ID)
-			}
-			names.mark(c.Managed, rec.ID)
-		}
-	}
-	// What is forgotten stays on the host as well: no removal takes
-	// it along. A setting keeps no object, but the files it wrote stay.
+	// What is forgotten stays on the host: no removal takes it along. A setting
+	// keeps no object, but the files it wrote stay.
 	forgotten := map[string]bool{}
 	for _, rec := range append(slices.DeleteFunc(allRecords(st), func(rec *state.Record) bool { return !forgets(rec) }), st.Forgotten...) {
 		key := rec.Type + " " + rec.ID
@@ -406,6 +381,42 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		if spec, err := t.Decode(rec.Spec); err == nil && !t.IsSetting(c, spec) {
 			c.Declared[key], c.Forgotten[key] = spec, true
 		}
+	}
+	// keepsForgotten reports whether something forgotten is in dir, whose removal
+	// then keeps dir too.
+	keepsForgotten := func(dir string) bool {
+		for p := range forgotten {
+			if names.real[p] == p && strings.HasPrefix(p, names.real[dir]+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	// A path whose record leaves the config, and whose removal deletes it, is
+	// left to that record: a purging directory must not delete it too. A
+	// path that is forgotten is not managed: the record runs first, then the
+	// purge deletes what it left, in the same apply. Nor is one whose removal
+	// keeps it for what is forgotten in it. A path only records
+	// leaving the config hold is also in c.Leaving: their removal deletes
+	// it, so it keeps no directory above it in place. Records an item goes on
+	// with have its path, so they add nothing, and neither does one that kept
+	// its path clear: its removal deletes nothing.
+	c.Leaving, c.Absent = map[string]bool{}, map[string]bool{}
+	for _, it := range items {
+		for _, p := range it.paths {
+			names.mark(c.Managed, p)
+			if it.absent {
+				names.mark(c.Absent, p)
+			}
+		}
+	}
+	for _, rec := range allRecords(st) {
+		t, ok := e.Registry[rec.Type]
+		if !ok || !t.ClaimsPath || forgets(rec) || e.wasAbsent(rec) || c.Managed[rec.ID] || keepsForgotten(rec.ID) {
+			continue
+		}
+		names.mark(c.Leaving, rec.ID)
+		names.mark(c.Managed, rec.ID)
 	}
 	// What a spec hid when it was last applied is on the host until the
 	// next apply, which the plan's diffs show: it stays hidden while its
