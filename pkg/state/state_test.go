@@ -12,7 +12,7 @@ func rec(addr string) *Record {
 	return &Record{Address: addr, Type: "kv", ID: addr, Ownership: Owned, Spec: []byte(`{"key":"` + addr + `"}`)}
 }
 
-// addrs lists the state's resources and deposed records.
+// addrs lists the state's resources, then its deposed and forgotten records.
 func addrs(t *testing.T, s Store) string {
 	t.Helper()
 	st, err := s.Load()
@@ -26,6 +26,9 @@ func addrs(t *testing.T, s Store) string {
 	slices.Sort(out)
 	for _, r := range st.Deposed {
 		out = append(out, "deposed "+r.Address)
+	}
+	for _, r := range st.Forgotten {
+		out = append(out, "forgotten "+r.Address)
 	}
 	return strings.Join(out, " ")
 }
@@ -67,11 +70,14 @@ func TestCommitAndSave(t *testing.T) {
 	if err := s.Commit(st, "a"); err != nil {
 		t.Fatal(err)
 	}
-	st.Deposed = nil
+	st.Deposed, st.Forgotten = nil, st.Deposed
 	if err := s.Commit(st, "a"); err != nil {
 		t.Fatal(err)
 	}
-	st.Resources["a"] = rec("a")
+	if got := addrs(t, s); got != "c forgotten a" {
+		t.Fatalf("got %s", got)
+	}
+	st.Resources["a"], st.Forgotten = rec("a"), nil
 	if err := s.Commit(st, "a"); err != nil {
 		t.Fatal(err)
 	}

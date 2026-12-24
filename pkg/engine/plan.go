@@ -113,7 +113,8 @@ type Plan struct {
 	Changes  []Change  `json:"changes"`
 	Problems []Problem `json:"problems,omitempty"`
 	// Unrecorded lists the resources that need no change on the host, but
-	// whose record an apply updates, such as with a new on_remove.
+	// whose record an apply updates, such as with a new on_remove, or drops:
+	// that of one forgotten by an apply that failed later.
 	Unrecorded []string `json:"unrecorded,omitempty"`
 	// names is for the apply that made the plan: links can change during it.
 	names pathNames
@@ -230,12 +231,10 @@ type planned struct {
 	// is removed.
 	decided func(*state.Record) bool
 	left    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
-	// forgotten holds the paths of what the plan forgets, by all their names:
-	// no removal takes them along. forgot holds the records already forgotten
-	// in this run, which are kept until every removal is done: an apply that
-	// stops before leaves the next one to know what must stay.
+	// forgotten holds the paths of what the plan forgets, or an apply that
+	// failed later did (state.State.Forgotten), by all their names: no removal
+	// takes them along.
 	forgotten []string
-	forgot    []*state.Record
 }
 
 // holds reports whether a resource in the config has path on the host by
@@ -393,10 +392,10 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// What is forgotten stays on the host as well: no removal takes
 	// it along. A setting keeps no object, but the files it wrote stay.
 	forgotten := map[string]bool{}
-	for _, rec := range allRecords(st) {
+	for _, rec := range append(slices.DeleteFunc(allRecords(st), func(rec *state.Record) bool { return !forgets(rec) }), st.Forgotten...) {
 		key := rec.Type + " " + rec.ID
 		t, ok := e.Registry[rec.Type]
-		if !ok || !forgets(rec) || c.Declared[key] != nil || e.wasAbsent(rec) {
+		if !ok || c.Declared[key] != nil || e.wasAbsent(rec) {
 			continue
 		}
 		for _, p := range recordPaths(c, t, rec) {
@@ -418,7 +417,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// last apply managed them, so drift is read as if it still did (readSince);
 	// declared is what c.Declared lacks of it.
 	kept, declared := map[string]bool{}, map[string]any{}
-	for _, rec := range allRecords(st) {
+	for _, rec := range append(allRecords(st), st.Forgotten...) {
 		t, ok := e.Registry[rec.Type]
 		if !ok {
 			continue
@@ -826,6 +825,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 	announce(steps[last])
+	for _, rec := range st.Forgotten {
+		if !slices.Contains(p.Unrecorded, rec.Address) {
+			p.Unrecorded = append(p.Unrecorded, rec.Address)
+		}
+	}
 
 	pl := &planned{plan: p, items: items, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, forgotten: slices.Sorted(maps.Keys(forgotten))}
 	if err := e.checkRemovals(c, pl); err != nil {

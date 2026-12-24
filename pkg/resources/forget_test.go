@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -82,8 +83,94 @@ func TestForgottenStaysAfterAFailure(t *testing.T) {
 		t.Fatalf("plan %q, err = %v", planned(p), err)
 	}
 	h.pkg.stuck = false
-	// Also without the removed block, whose word the record has.
-	h.apply(want)
+	// Also without the removed block: it is forgotten.
+	h.apply("package.stuck:delete directory.app:delete")
 	h.has("app/ app/data/ app/data/precious")
 	h.converged()
+}
+
+// TestForgottenByAFailedApply: what an apply forgot before it failed is no
+// longer tend's, whatever the config says next.
+func TestForgottenByAFailedApply(t *testing.T) {
+	forget := func(r *graph.Resource) { r.Lifecycle.OnRemove = graph.OnRemoveForget }
+	remove := func(r *graph.Resource) { r.Lifecycle.OnRemove = graph.OnRemoveDelete }
+	// failed applies directory.data, then rs, of which file.typo fails.
+	failed := func(t *testing.T, want string, removed []graph.Removed, rs func(h *absentHost) []graph.Resource) *absentHost {
+		h := newAbsentHost(t)
+		h.apply("directory.data:create", h.directory("data", "data", ""))
+		mkTree(t, h.dir, "data/precious")
+		h.stops(want, &graph.Graph{Removed: removed, Resources: rs(h)})
+		return h
+	}
+	replaced := func(t *testing.T) *absentHost {
+		return failed(t, "directory.data:replace file.typo:create", nil, func(h *absentHost) []graph.Resource {
+			return []graph.Resource{h.directory("data", "new", "", forget), h.file("typo", "nowhere/x", after("directory.data"))}
+		})
+	}
+	removed := func(t *testing.T) *absentHost {
+		return failed(t, "directory.data:forget file.typo:create", []graph.Removed{{From: "directory.data", OnRemove: graph.OnRemoveForget}},
+			func(h *absentHost) []graph.Resource { return []graph.Resource{h.file("typo", "nowhere/x")} })
+	}
+
+	t.Run("replaced, then without on_remove", func(t *testing.T) {
+		h := replaced(t)
+		h.apply("", h.directory("data", "new", ""))
+		h.has("data/ data/precious new/")
+		h.converged(h.directory("data", "new", ""))
+	})
+	t.Run("removed, then elsewhere", func(t *testing.T) {
+		h := removed(t)
+		h.apply("directory.data:create", h.directory("data", "new", ""))
+		h.has("data/ data/precious new/")
+		h.converged(h.directory("data", "new", ""))
+	})
+	t.Run("removed, then by another address", func(t *testing.T) {
+		h := removed(t)
+		p := h.apply("directory.other:create", h.directory("other", "data", ""))
+		if !p.Changes[0].Adopt {
+			t.Fatalf("not adopted: %+v", p.Changes[0])
+		}
+		if p, err := h.plan(); err != nil || planned(p) != "directory.other:undecided" {
+			t.Fatalf("plan %q, %v", planned(p), err)
+		}
+	})
+	t.Run("removed, then nothing", func(t *testing.T) {
+		h := removed(t)
+		if p, err := h.plan(); err != nil || !p.Empty() || p.Done() || !slices.Equal(p.Unrecorded, []string{"directory.data"}) {
+			t.Fatalf("plan %+v, %v", p, err)
+		}
+		h.apply("")
+		h.converged()
+		h.has("data/ data/precious")
+	})
+	t.Run("managed again, then deleted", func(t *testing.T) {
+		h := removed(t)
+		h.stops("directory.other:create file.typo:create", &graph.Graph{Resources: []graph.Resource{
+			h.directory("other", "data", "", remove), h.file("typo", "nowhere/x", after("directory.other"))}})
+		h.apply("directory.other:delete")
+		h.has("")
+	})
+	t.Run("a second record of it", func(t *testing.T) {
+		h := newAbsentHost(t)
+		h.apply("directory.data:create", h.directory("data", "data", ""))
+		st, err := h.engine.Store.Load()
+		must(t, err)
+		old := *st.Resources["directory.data"]
+		old.Address = "directory.old"
+		st.Deposed = append(st.Deposed, &old)
+		must(t, h.engine.Store.Save(st))
+		h.stops("directory.old:forget file.typo:create", &graph.Graph{Resources: []graph.Resource{h.directory("data", "data", ""), h.file("typo", "nowhere/x")}})
+		h.apply("directory.data:delete")
+		h.has("")
+	})
+}
+
+// stops applies g, whose plan must be want, and fails the test unless
+// file.typo stops the apply.
+func (h *absentHost) stops(want string, g *graph.Graph) {
+	h.t.Helper()
+	p, err := h.engine.Apply(context.Background(), g, nil)
+	if err == nil || !strings.HasPrefix(err.Error(), "file.typo: ") || planned(p) != want {
+		h.t.Fatalf("plan %q, want %q; err = %v", planned(p), want, err)
+	}
 }

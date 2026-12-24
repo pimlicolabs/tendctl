@@ -249,15 +249,15 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		it.there = true
 		e.emit(Event{Kind: "done", Address: addr, Action: it.change.Action})
 	}
-	dropAll := func(recs []*state.Record) {
-		for _, rec := range recs {
+	dropLeft := func() {
+		for _, rec := range pl.left {
 			drop(st, rec)
 		}
 	}
-	dropAll(pl.left)
+	dropLeft()
 	late := pl.steps[len(pl.items)]
 	if len(late) == 0 {
-		dropAll(pl.forgot)
+		st.Forgotten = nil
 	}
 	// Every change is in the journal: the whole state is written once, and
 	// the journal emptied. The items took over what `tend import` named.
@@ -273,7 +273,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			return pl.plan, err
 		}
 	}
-	dropAll(slices.Concat(pl.left, pl.forgot))
+	dropLeft()
+	st.Forgotten = nil
 	if err := e.Store.Save(st); err != nil {
 		return pl.plan, err
 	}
@@ -281,11 +282,15 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 }
 
 // deleteRecord deletes a resource and removes its record, or leaves that to
-// the end of the apply (resource.Ctx.Left), as it does for one to forget.
+// the end of the apply (resource.Ctx.Left). One to forget only moves to the
+// state's forgotten records, or just goes when another is of the same thing.
 func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
 	if pl.actions[recKey(rec)] == Forget {
-		pl.forgot = append(pl.forgot, rec)
-		return nil
+		drop(st, rec)
+		if !slices.ContainsFunc(allRecords(st), func(r *state.Record) bool { return r.Type == rec.Type && r.ID == rec.ID }) {
+			st.Forgotten = append(st.Forgotten, rec)
+		}
+		return e.Store.Commit(st, rec.Address)
 	}
 	t := e.Registry[rec.Type]
 	wanted := pl.release(c, t, rec)
@@ -589,6 +594,8 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 	if prev != nil {
 		keepIgnored(it.res.Lifecycle, live, prev, it.desired)
 	}
+	// What an earlier apply forgot is managed again.
+	st.Forgotten = slices.DeleteFunc(st.Forgotten, func(r *state.Record) bool { return r.Type == it.res.Type && r.ID == it.id })
 	st.Resources[it.res.Address()] = &state.Record{
 		Address:     it.res.Address(),
 		Type:        it.res.Type,
