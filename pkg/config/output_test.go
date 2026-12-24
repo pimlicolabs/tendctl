@@ -128,6 +128,7 @@ func TestOutputErrors(t *testing.T) {
 		"copy, unknown output":    {"content = module.many[\"a\"].nope", at + `6,12-33: module.many has no output "nope"`},
 		"any copy, no output":     {"content = module.many[host.arch].nope", at + `6,12-39: module.many has no output "nope"`},
 		"splat, unknown output":   {"content = jsonencode(module.many[*].nope)", at + `6,23-42: module.many has no output "nope"`},
+		"splat, then a number":    {"content = module.many[*][0].path", at + `6,26-29: Invalid index`},
 		"list: unknown output":    {"depends_on = [module.app.nope]", at + `6,16-31: module.app has no output "nope"`},
 		"list: a resource inside": {"depends_on = [module.app.file.a]", at + `6,16-33: module.app has no output "file": ` + outputs + ". A caller sees only the outputs"},
 		"list: a value":           {"depends_on = [module.app.path]", at + `6,16-31: module.app.path is a value, not a resource: name an output that is a resource (a, every, off, service, x), or module.app for all that is in the module`},
@@ -205,6 +206,11 @@ output "y" { value = file.y }
 		"every, by index": {`content = (module.site[*].x)[0]`, "/a/x", `module.site["a"].file.x module.site["b"].file.x`},
 		"old splat":       {`content = join(" ", module.site.*.x)`, "/a/x /b/x", `module.site["a"].file.x module.site["b"].file.x`},
 		"by its name":     {`content = (module.site[*]["x"])[0]`, "/a/x", `module.site["a"].file.x module.site["b"].file.x`},
+		"the first copy": {`content = (module.site[*])[0].x`, "/a/x",
+			`module.site["a"].file.x module.site["a"].file.y module.site["b"].file.x module.site["b"].file.y`}, // read as a whole
+		"the last, old splat": {`content = module.site.*[1].y.path`, "/b/y",
+			`module.site["a"].file.x module.site["a"].file.y module.site["b"].file.x module.site["b"].file.y`},
+		"the only one": {`content = (module.one[*])[0].x`, "/one/x", `module.one.file.x module.one.file.y`},
 		"in a loop": {`content = join(" ", [for k in ["a"] : module.site[k].x])`, "/a/x",
 			`module.site["a"].file.x module.site["b"].file.x`}, // the key is not known before
 		"as a whole": {`content = join(" ", [for k, s in module.site : "${k}=${s.x}"])`, "a=/a/x b=/b/x",

@@ -6,7 +6,6 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/zclconf/go-cty/cty"
-	"github.com/zclconf/go-cty/cty/convert"
 )
 
 // reference is a variable that an expression reads, and what follows it.
@@ -132,8 +131,8 @@ func stepName(step hcl.Traverser) string {
 	case hcl.TraverseAttr:
 		return s.Name
 	case hcl.TraverseIndex:
-		if key, err := convert.Convert(s.Key, cty.String); err == nil && !key.IsNull() {
-			return key.AsString()
+		if s.Key.Type() == cty.String && !s.Key.IsNull() {
+			return s.Key.AsString()
 		}
 	}
 	return ""
