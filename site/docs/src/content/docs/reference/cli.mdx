@@ -130,6 +130,20 @@ tend facts [flags]
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
 | `--parallel` | int | With a fleet file: how many hosts to work on at a time. Default `10` |
 
+## `tend hosts`
+
+List the hosts of a fleet file: how each is reached, and its groups. With `--on`, show what each of these hosts gets: its config directories and the group that each comes from, and the variables of its config, with their values and where each is written. A value that the fleet file reads from the environment is not shown. It connects to no host.
+
+```sh frame="none"
+tend hosts [flags]
+```
+
+| Flag | Type | Description |
+| --- | --- | --- |
+| `-f, --fleet` | string | The fleet file |
+| `--on` | string, repeatable | Show what this host gets, or each host of this group; repeat it, or separate names with commas |
+| `--provider` | string, repeatable | Directory with the release of a provider that the config declares: `--provider name=./dir` |
+
 ## `tend test`
 
 Start a container from `--image`, apply the config there, and plan again. The test fails if the apply fails or the second plan is not empty: the config is not idempotent. Containers do not run systemd, so configs that manage services need a real host.

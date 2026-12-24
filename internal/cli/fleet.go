@@ -50,22 +50,27 @@ func (f *flags) checkFleet(cmd *cobra.Command) (bool, error) {
 	case f.fleet == "":
 		return false, errors.New("-f names no fleet file")
 	case given("on") && len(f.on) == 0:
-		return false, errors.New("--on names no host")
-	case f.parallel < 1:
+		return false, errors.New("--on names no host or group")
+	case given("parallel") && f.parallel < 1:
 		return false, errors.New("--parallel must be at least 1")
 	}
 	return true, nil
 }
 
-// openFleet reads the fleet file and returns a run over the hosts that the
-// flags select. It connects to none of them yet.
-func (f *flags) openFleet() (*fleet.Run, error) {
+// hosts reads the fleet file and returns the hosts that the flags select.
+func (f *flags) hosts() ([]*fleet.Host, error) {
 	file, diags := fleet.Load(f.fleet)
 	printDiags(nil, diags)
 	if diags.HasErrors() {
 		return nil, &exitError{code: 1, msg: "the fleet file has errors"}
 	}
-	hosts, err := file.Select(f.on)
+	return file.Select(f.on)
+}
+
+// openFleet returns a run over the hosts that the flags select. It connects to
+// none of them yet.
+func (f *flags) openFleet() (*fleet.Run, error) {
+	hosts, err := f.hosts()
 	if err != nil {
 		return nil, err
 	}
@@ -169,9 +174,48 @@ func (f *flags) factsFleet(ctx context.Context) error {
 	}
 	if out := failed(results); len(out) > 0 {
 		renderSections(os.Stderr, out, terminalWidth(os.Stderr))
-		return &exitError{code: exitCode(results, false), msg: fmt.Sprintf("%d of %s failed: %s", len(out), hostCount(len(results)), names(out))}
+		return &exitError{code: exitCode(results, false), msg: someFailed(out, len(results))}
 	}
 	return nil
+}
+
+func hostsCmd() *cobra.Command {
+	var f flags
+	cmd := &cobra.Command{
+		Use:   "hosts",
+		Short: "List the hosts of a fleet file, or what some of them get",
+		Long: "List the hosts of a fleet file: how each is reached, and its groups. With --on, show what\n" +
+			"each of these hosts gets: its config directories and the group that each comes from, and\n" +
+			"the variables of its config, with their values and where each is written. A value that the\n" +
+			"fleet file reads from the environment is not shown. It connects to no host.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if _, err := f.checkFleet(cmd); err != nil {
+				return err
+			}
+			hosts, err := f.hosts()
+			if err != nil {
+				return err
+			}
+			if len(f.on) == 0 {
+				renderHosts(os.Stdout, hosts)
+				return nil
+			}
+			providers, err := f.releases()
+			if err != nil {
+				return err
+			}
+			if bad := renderDetails(os.Stdout, hosts, providers, terminalWidth(os.Stdout)); len(bad) > 0 {
+				return &exitError{code: 1, msg: someFailed(bad, len(hosts))}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVarP(&f.fleet, "fleet", "f", "", "the fleet file")
+	cmd.MarkFlagRequired("fleet")
+	cmd.Flags().StringSliceVar(&f.on, "on", nil, "show what this host gets, or each host of this group; repeat it, or separate names with commas")
+	f.addProvider(cmd)
+	return cmd
 }
 
 // cutShort returns the error of a run that a signal ended before it was through

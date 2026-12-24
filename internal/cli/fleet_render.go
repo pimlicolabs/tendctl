@@ -4,11 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
+	"text/tabwriter"
 	"unicode/utf8"
 
 	"github.com/hashicorp/hcl/v2"
 
+	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/fleet"
 	"github.com/pimlicolabs/tendctl/pkg/target"
@@ -54,6 +58,12 @@ func hostCount(n int) string {
 		return "1 host"
 	}
 	return fmt.Sprintf("%d hosts", n)
+}
+
+// someFailed is the error of a command whose output does not end with a line
+// about all hosts.
+func someFailed(bad []*fleet.Result, all int) string {
+	return fmt.Sprintf("%d of %s failed: %s", len(bad), hostCount(all), names(bad))
 }
 
 // question asks for the approval of plans that change n hosts.
@@ -188,6 +198,70 @@ func body(res *fleet.Result, width int) string {
 		add(func(w io.Writer) { fmt.Fprintln(w, "Error:", res.Err) })
 	}
 	return strings.Join(parts, "\n\n")
+}
+
+// renderHosts prints a line for each host.
+func renderHosts(w io.Writer, hosts []*fleet.Host) {
+	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	for _, h := range hosts {
+		fmt.Fprintf(table, "%s\t%s\t%s\n", h.Name, h.Reached(), strings.Join(h.Groups, ", "))
+	}
+	table.Flush()
+}
+
+// renderDetails prints what each host gets. It returns those for which not every
+// variable got a value, and prints below them why. Other errors of a config
+// change nothing in what the host gets.
+func renderDetails(w io.Writer, hosts []*fleet.Host, providers target.Providers, width int) []*fleet.Result {
+	var bad []*fleet.Result
+	for i, h := range hosts {
+		if i > 0 {
+			fmt.Fprintln(w)
+		}
+		res, diags := h.Config(nil, providers)
+		fmt.Fprintf(w, "%s  %s\n  groups  %s\n", h.Name, h.Reached(), strings.Join(h.Groups, ", "))
+		var dirs strings.Builder
+		table := tabwriter.NewWriter(&dirs, 0, 0, 3, ' ', 0)
+		for _, d := range h.Dirs {
+			fmt.Fprintf(table, "%s/\t%s\n", d.Path, d.From)
+		}
+		table.Flush()
+		renderDetail(w, "config", dirs.String())
+		renderDetail(w, "vars", variables(h, res.Variables))
+		if res.Variables == nil {
+			failure := &fleet.Result{Host: h, Diags: diags, Files: res.Files, Err: fleet.ErrConfig}
+			bad = append(bad, failure)
+			fmt.Fprintf(w, "\n%s\n", indent(body(failure, width-2), "  "))
+		}
+	}
+	return bad
+}
+
+// renderDetail prints lines about a host, with a label before the first.
+func renderDetail(w io.Writer, label, lines string) {
+	if lines != "" {
+		fmt.Fprintf(w, "\n  %-8s%s", label, strings.TrimPrefix(indent(lines, "          "), "          "))
+	}
+}
+
+// variables lists the variables of the config of h, with where the value of
+// each comes from. Without them it lists the values of the fleet file.
+func variables(h *fleet.Host, vars []config.Variable) string {
+	if vars == nil {
+		for _, name := range slices.Sorted(maps.Keys(h.Values)) {
+			vars = append(vars, config.Variable{Name: name, Value: h.Values[name].Value, Range: h.Values[name].Range})
+		}
+	}
+	var out strings.Builder
+	for _, v := range vars {
+		value, ok := h.Values[v.Name]
+		if !ok {
+			value.From = "default"
+		}
+		value.Value = v.Value // which has the type of the variable
+		fmt.Fprintf(&out, "%s = %s\n  %s, %s:%d\n", v.Name, value, value.From, v.Range.Filename, v.Range.Start.Line)
+	}
+	return out.String()
 }
 
 // indent puts prefix before every line of s that is not empty.

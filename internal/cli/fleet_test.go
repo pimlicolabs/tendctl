@@ -285,9 +285,14 @@ func TestCheckFleet(t *testing.T) {
 		"facts --parallel 2":       "--parallel needs a fleet file, given with -f",
 		"apply --keep-going":       "--keep-going needs a fleet file, given with -f",
 		"plan -f F --parallel 0":   "--parallel must be at least 1",
-		"plan -f F --on=":          "--on names no host",
+		"plan -f F --on=":          "--on names no host or group",
 		"facts --fleet=":           "-f names no fleet file",
 		"plan -f M":                "the fleet file has errors",
+		"hosts":                    "required flag(s) \"fleet\" not set",
+		"hosts --fleet=":           "-f names no fleet file",
+		"hosts -f F --on=":         "--on names no host or group",
+		"hosts -f M":               "the fleet file has errors",
+		"hosts -f F":               none + " has no hosts",
 		"plan -f F":                none + " has no hosts",
 		"apply -f F --on a,b --parallel 1 --keep-going --ssh-option=-v --agent-binary linux/arm64=x -y": none + " has no hosts",
 	} {
@@ -302,5 +307,169 @@ func TestCheckFleet(t *testing.T) {
 		if err := cmd.ExecuteContext(t.Context()); err == nil || err.Error() != want {
 			t.Errorf("%s: %v, want %s", args, err, want)
 		}
+	}
+}
+
+func TestHosts(t *testing.T) {
+	t.Setenv("DB_PASSWORD", "s3cret")
+	t.Setenv("VERSION", "")
+	os.Unsetenv("VERSION")
+	files := map[string]string{
+		"infra/fleet.hcl": `group "all" {
+  config = ["./base"]
+  vars   = { admin_email = "ops@example.com" }
+}
+group "web" {
+  config = ["./web"]
+  vars   = { domain = "example.com" }
+}
+group "staging" { vars = { domain = "staging.example.com" } }
+host "web-1" {
+  ssh           = "deploy@203.0.113.11"
+  sudo_password = "hunter2"
+  groups        = ["web"]
+  vars = {
+    port     = "8080"
+    url      = "/?a=<b>&c"
+    password = env("DB_PASSWORD")
+    version  = "v${env("VERSION")}"
+  }
+}
+host "try-1" {
+  container = "tend-try-1"
+  config    = ["../plain"]
+  vars      = { admin_email = null }
+}
+host "stage-1" { groups = ["web", "staging"] }
+host "db-1" {
+  groups = ["web"]
+  vars   = { port = "many" }
+}`,
+		"infra/base/main.hcl": "variable \"admin_email\" {}\n",
+		// What is wrong after the variables does not matter here.
+		"infra/web/app.hcl": `variable "domain" {}
+variable "port" { type = number }
+variable "url" { default = "/" }
+variable "password" { default = "" }
+variable "version" { default = "1" }
+variable "workers" {
+  type    = map(number)
+  default = { b = 2, a = "1" }
+}
+file "x" { path = var.none }
+`,
+		"plain/main.hcl": "",
+	}
+	dir := t.TempDir()
+	for name, text := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(dir)
+	f, diags := fleet.Load("infra/fleet.hcl")
+	if diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	var out strings.Builder
+	renderHosts(&out, f.Hosts)
+	if want := `web-1    deploy@203.0.113.11   all, web
+try-1    container tend-try-1  all
+stage-1  stage-1               all, web, staging
+db-1     db-1                  all, web
+`; out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+
+	out.Reset()
+	if bad := renderDetails(&out, f.Hosts, nil, 100); someFailed(bad, len(f.Hosts)) != "2 of 4 hosts failed: stage-1, db-1" {
+		t.Error(someFailed(bad, len(f.Hosts)))
+	}
+	if want := `web-1  deploy@203.0.113.11
+  groups  all, web
+
+  config  infra/base/   all
+          infra/web/    web
+
+  vars    admin_email = "ops@example.com"
+            all, infra/fleet.hcl:3
+          domain = "example.com"
+            web, infra/fleet.hcl:7
+          password = (from the environment)
+            web-1, infra/fleet.hcl:17
+          port = 8080
+            web-1, infra/fleet.hcl:15
+          url = "/?a=<b>&c"
+            web-1, infra/fleet.hcl:16
+          version = (from the environment)
+            web-1, infra/fleet.hcl:18
+          workers = {"a":1,"b":2}
+            default, infra/web/app.hcl:8
+
+try-1  container tend-try-1
+  groups  all
+
+  config  infra/base/   all
+          plain/        try-1
+
+  vars    admin_email = null
+            try-1, infra/fleet.hcl:24
+
+stage-1  stage-1
+  groups  all, web, staging
+
+  config  infra/base/   all
+          infra/web/    web
+
+  vars    admin_email = "ops@example.com"
+            all, infra/fleet.hcl:3
+
+  Error: stage-1 gets domain from two groups:
+    "example.com"          web      infra/fleet.hcl:7
+    "staging.example.com"  staging  infra/fleet.hcl:9
+  set it on the host, or in one group
+
+db-1  db-1
+  groups  all, web
+
+  config  infra/base/   all
+          infra/web/    web
+
+  vars    admin_email = "ops@example.com"
+            all, infra/fleet.hcl:3
+          domain = "example.com"
+            web, infra/fleet.hcl:7
+          port = "many"
+            db-1, infra/fleet.hcl:29
+
+  Error: infra/fleet.hcl:29: db-1: variable "port" must be number: a number is required
+`; out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+
+	// A variable without a value.
+	if err := os.WriteFile("fleet.hcl", []byte("host \"a\" { config = [\"./infra/base\"] }"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if f, diags = fleet.Load("fleet.hcl"); diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	out.Reset()
+	renderDetails(&out, f.Hosts, nil, 100)
+	if want := `a  a
+  groups  all
+
+  config  infra/base/   a
+
+  Error: a: variable "admin_email" has no default, and the fleet file gives it no value: set it in vars of the host or of one of its groups
+
+    on infra/base/main.hcl line 1, in variable "admin_email":
+     1: variable "admin_email" {}
+`; out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
 	}
 }
