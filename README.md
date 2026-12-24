@@ -18,6 +18,7 @@ Hosts: Ubuntu 22.04 and later, Debian 13, Fedora 44 and later, CentOS Stream
 tend plan  -c config/ --host dev@my-server     # what would change, and what was changed by hand
 tend apply -c config/ --host dev@my-server     # plan, ask, apply
 tend apply -f fleet.hcl                        # the same for every host of a file, asking once
+sudo tend apply -c config/                     # the machine you are on
 ```
 
 ## Configs

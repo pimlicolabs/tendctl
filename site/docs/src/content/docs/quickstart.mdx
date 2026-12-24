@@ -84,7 +84,7 @@ pass the Linux binary to run on the host with
    ```
 
    If `sudo` asks for a password on the host, put it in `TEND_SUDO_PASSWORD`.
-   Without `--host`, tend manages the machine it runs on.
+   Without `--host`, tend manages [the machine it runs on](#manage-the-machine-you-are-on).
 
 4. Apply it. tend shows the plan again and asks before it changes anything:
 
@@ -130,6 +130,31 @@ Plan: 1 to delete.
 tend created that file, so it deletes it. Had the file been there before tend,
 the plan would fail until you say whether to delete it or keep it. [How it
 works](/docs/how-it-works/#ownership) explains the difference.
+
+## Manage the machine you are on
+
+Leave out `--host`, and tend manages the machine it runs on, with no SSH. Run it
+with `sudo`, for a plan too:
+
+```sh
+sudo tend plan -c config/
+sudo tend apply -c config/
+```
+
+`host.user` and `host.home` are still yours, not root's. Two things depend on how
+`sudo` is set up:
+
+- It usually drops your environment variables, so a `TEND_VAR_<name>`, or one that
+  the config reads with `env`, does not reach tend. Pass a variable with `--var`,
+  or keep it with `sudo --preserve-env=TEND_VAR_greeting tend plan -c config/`.
+- On AlmaLinux and others of its family, it may not look in `/usr/local/bin`, and
+  says `tend: command not found`. Run `sudo "$(command -v tend)" plan -c config/`.
+
+The state is in `/var/lib/tend`, as when tend comes over SSH, so you can apply on
+the machine itself one day and with `--host` from another the next.
+
+A [fleet file](/docs/reference/fleet-file/#host) has no entry for the machine tend
+runs on: each of its hosts is reached over SSH or is a container.
 
 ## Next steps
 
