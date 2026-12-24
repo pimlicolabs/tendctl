@@ -24,20 +24,12 @@ var fileSchema = &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
 	{Type: "locals"},
 }}
 
-var hostSchema = &hcl.BodySchema{Attributes: []hcl.AttributeSchema{
-	{Name: "ssh"},
-	{Name: "container"},
-	{Name: "groups"},
-	{Name: "config"},
-	{Name: "vars"},
-	{Name: "ssh_options"},
-	{Name: "sudo_password"},
-}}
-
-var groupSchema = &hcl.BodySchema{Attributes: []hcl.AttributeSchema{
-	{Name: "config"},
-	{Name: "vars"},
-}}
+// HostAttributes are the attributes of a host block, and GroupAttributes those of
+// a group block.
+var (
+	HostAttributes  = []string{"ssh", "container", "groups", "config", "vars", "ssh_options", "sudo_password"}
+	GroupAttributes = []string{"config", "vars"}
+)
 
 // details replaces those details of HCL's errors that quote what is written in
 // the place of a value, by their summary: a password that lacks its quotes, or
@@ -103,7 +95,11 @@ func (r *reader) read() {
 	}
 	content, diags := file.Body.Content(fileSchema)
 	r.fail(diags...)
-	blocks := func(typ string, schema *hcl.BodySchema) (out []block) {
+	blocks := func(typ string, attributes []string) (out []block) {
+		schema := &hcl.BodySchema{}
+		for _, name := range attributes {
+			schema.Attributes = append(schema.Attributes, hcl.AttributeSchema{Name: name})
+		}
 		for _, b := range content.Blocks.OfType(typ) {
 			body, diags := b.Body.Content(schema)
 			r.fail(diags...)
@@ -111,7 +107,7 @@ func (r *reader) read() {
 		}
 		return out
 	}
-	hosts, groups := blocks("host", hostSchema), blocks("group", groupSchema)
+	hosts, groups := blocks("host", HostAttributes), blocks("group", GroupAttributes)
 	for _, d := range config.NumberTexts(file) {
 		// Its own text quotes the number, which can be a password.
 		d.Summary = "a number is written otherwise than it reads, as 0644 reads as 644: write it in quotes for text, or as it reads for the number"
