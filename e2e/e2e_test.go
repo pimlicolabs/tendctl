@@ -81,7 +81,7 @@ func TestMain(m *testing.M) {
 
 // images are the container images tests run on: one or two of each
 // supported distribution, both families.
-var images = []string{"ubuntu:24.04", "debian:13", "fedora:45", "rockylinux/rockylinux:9", "almalinux:10"}
+var images = []string{"ubuntu:22.04", "ubuntu:24.04", "debian:13", "fedora:45", "rockylinux/rockylinux:8", "rockylinux/rockylinux:9", "almalinux:10"}
 
 // testImages are the images this run uses: TEND_E2E_IMAGES, a
 // comma-separated list, or "none" to run on the droplet only; all of them by
@@ -104,17 +104,25 @@ type hosts struct {
 	// droplet is set when the test needs a real host, such as for systemd,
 	// the kernel or mounts, which containers do not have.
 	droplet bool
+	// dropletToo is set when a container leaves out a part of the test: the
+	// labels of SELinux, a service that systemd runs, what the kernel lets
+	// nobody do in a container. A full run of scripts/e2e takes such a test to
+	// a droplet of each family too, and the other tests that can run in
+	// containers only there.
+	dropletToo bool
 	// docker gives the test a container in which Docker is installed, and
 	// runs. Such a test does not run on the droplet.
 	docker bool
 }
 
 var (
-	anyHost     = hosts{}
-	debianHosts = hosts{family: "debian"}
-	rhelHosts   = hosts{family: "rhel"}
-	droplets    = hosts{droplet: true}
-	dockerHosts = hosts{docker: true}
+	anyHost        = hosts{}
+	debianHosts    = hosts{family: "debian"}
+	rhelHosts      = hosts{family: "rhel"}
+	droplets       = hosts{droplet: true}
+	dropletToo     = hosts{dropletToo: true}
+	rhelDropletToo = hosts{family: "rhel", dropletToo: true}
+	dockerHosts    = hosts{docker: true}
 )
 
 // onHosts runs fn on every host the test can run on: a container of each
@@ -131,7 +139,7 @@ func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 	ran := false
 	if os.Getenv("TEND_E2E_LIST") == "1" {
 		// scripts/e2e asks where the test can run, and does not run it.
-		fmt.Printf("onHosts: %s family=%q droplet=%t docker=%t\n", t.Name(), where.family, where.droplet, where.docker)
+		fmt.Printf("onHosts: %s family=%q droplet=%t dropletToo=%t docker=%t\n", t.Name(), where.family, where.droplet, where.dropletToo, where.docker)
 		t.SkipNow()
 	}
 	if !where.droplet {
@@ -650,7 +658,7 @@ file "f" {
 }
 
 func TestAdoptedFile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.fixture("printf original > /etc/adopted && chmod 0604 /etc/adopted", "rm -f /etc/adopted")
 		if h.selinux() {
 			h.sh("chcon -t net_conf_t /etc/adopted")
@@ -888,7 +896,7 @@ directory "d" {
 // TestSymlinkKeepsTheLinkLabel: a link tend puts in place of another keeps
 // the replaced link's SELinux label, which restorecon would otherwise flag.
 func TestSymlinkKeepsTheLinkLabel(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		if !h.selinux() {
 			t.Skip("needs SELinux")
 		}

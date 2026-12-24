@@ -114,7 +114,7 @@ npm_package "semver" {
 }
 
 func TestNpmPackageLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		npmTool(h)
 		const dir = "/usr/local/lib/node_modules/semver"
 
@@ -202,7 +202,7 @@ func TestNpmPackageLifecycle(t *testing.T) {
 }
 
 func TestNpmPackageForAUser(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		npmTool(h)
 		h.user("tester")
 		h.as("tester", "true") // su, for the login shell below
@@ -629,7 +629,7 @@ func npmChg(h *host) {
 // takes the link of a command only the failed version has, which npm 6 to 10
 // leave.
 func TestNpmPackageFailedChange(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		npmTool(h)
 		npmChg(h)
 		const nm = "/usr/local/lib/node_modules"

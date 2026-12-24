@@ -121,7 +121,7 @@ func forgetAdopted(p *engine.Plan) string {
 // a droplet one apply installs cron, writes the jobs and starts the
 // service; containers run no init, so the daemon starts by hand.
 func TestCronJobRuns(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.absent(cronPackage(h))
 		cronUser(h)
 		h.fixture("true", "rm -f /root/tend-cron-root")
@@ -192,7 +192,7 @@ systemd_service "cron" {
 }
 
 func TestCronJobLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		installCron(h)
 		cronUser(h)
 		src := func(schedule string) string {

@@ -60,8 +60,16 @@ type job struct {
 
 func (j *job) String() string { return j.test + " " + j.image }
 
-// jobsFor pairs tests with the images they can run on.
-func jobsFor(tests []test, images []string, timings map[string]float64) []*job {
+// belongs reports whether a test that can run on an image runs there when no
+// image is asked for: in containers what they can hold, and on droplets the
+// rest, and what a container holds only in part, once for each family.
+func (t test) belongs(image string) bool {
+	return t.droplet || contained(image) || t.dropletToo && slices.Contains(bothImages, image)
+}
+
+// jobsFor pairs tests with the images they can run on, or only with those
+// where they belong.
+func jobsFor(tests []test, images []string, everywhere bool, timings map[string]float64) []*job {
 	var jobs []*job
 	for _, t := range tests {
 		for _, image := range images {
@@ -69,7 +77,7 @@ func jobsFor(tests []test, images []string, timings map[string]float64) []*job {
 			if contained(image) {
 				pool = containers
 			}
-			if t.droplet && pool == containers || t.docker && pool != containers || t.family != "" && t.family != family(image) {
+			if t.droplet && pool == containers || t.docker && pool != containers || t.family != "" && t.family != family(image) || !everywhere && !t.belongs(image) {
 				continue
 			}
 			jobs = append(jobs, &job{test: t.name, image: image, pool: pool})

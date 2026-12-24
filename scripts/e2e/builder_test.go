@@ -145,7 +145,7 @@ func TestRunsShareABuilder(t *testing.T) {
 		c := runOn(t, fmt.Sprintf("run-%d", i))
 		wg.Go(func() {
 			var out strings.Builder
-			r := newRun(c, jobsFor(testsNamed(10), []string{"debian:13"}, nil), 88, t.TempDir(), &out, &out)
+			r := newRun(c, jobsFor(testsNamed(10), []string{"debian:13"}, true, nil), 88, t.TempDir(), &out, &out)
 			watching, stop := context.WithCancel(t.Context())
 			go c.watch(watching)
 			err := r.run(t.Context())

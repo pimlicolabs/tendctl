@@ -140,7 +140,7 @@ func play(t *testing.T, ctx context.Context, f *farm, tests []test, on []string,
 	t.Helper()
 	f.t = t
 	var printed, results bytes.Buffer
-	r = newRun(f, jobsFor(tests, on, map[string]float64{}), limit, t.TempDir(), &printed, &results)
+	r = newRun(f, jobsFor(tests, on, true, map[string]float64{}), limit, t.TempDir(), &printed, &results)
 	stopped = r.run(ctx)
 	green = r.report(tests, true, nil, time.Since(r.start))
 	tries := 0

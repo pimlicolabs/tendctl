@@ -102,7 +102,7 @@ func tzDrift(p *engine.Plan) []string {
 // label of the link or file it replaces; where systemd runs, timedatectl
 // agrees with the files after every apply.
 func TestTimezoneLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		tzKeep(h)
 		tzHand(h, "ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime")
 		etcTimezone := tzEtcTimezone(h)
@@ -522,7 +522,7 @@ func TestTimezoneAliases(t *testing.T) {
 // TestTimezoneReplacesACopiedFile: a link takes the place of a copied zone
 // file, and keeps its label.
 func TestTimezoneReplacesACopiedFile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		tzKeep(h)
 		h.sh("cp --remove-destination /usr/share/zoneinfo/America/Sao_Paulo /etc/localtime")
 		selinux := h.selinux()

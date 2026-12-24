@@ -208,7 +208,7 @@ func dnfRepoAbsent(h *host, name string) {
 // apply; removing it deletes its files and takes its key out of the
 // keyring.
 func TestDnfRepository(t *testing.T) {
-	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+	onHosts(t, rhelDropletToo, func(t *testing.T, h *host) {
 		before := dnfRepoKeyring(h)
 		cfg := dnfRepoGraph(t, h, `
 dnf_repository "gh_cli" {

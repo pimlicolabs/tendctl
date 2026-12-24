@@ -203,7 +203,7 @@ agent. To manage a host of another architecture, build for it and pass
 ```sh
 go test ./...                          # unit tests
 tend test -c examples/basic            # a config: apply in a container, then require an empty plan
-go run ./scripts/e2e -run '^TestFile'  # some e2e tests, on every image
+go run ./scripts/e2e -run '^TestFile'  # some e2e tests, on every distribution
 go run ./scripts/e2e                   # all of them: about 30 minutes and $3
 ```
 
@@ -211,9 +211,15 @@ go run ./scripts/e2e                   # all of them: about 30 minutes and $3
 many as the work needs, and removes: droplets, and containers on builders. It
 needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in, and
 prints the time and the cost before it starts; `-n` stops there. A few tests
-take 3 to 5 minutes. `-on containers` and `-on droplets` run only a part,
-`-on debian:13,fedora-45` the containers of one image and the droplets of
-another.
+take 3 to 5 minutes.
+
+Each test runs where it belongs: in a container of every distribution, or, when
+it needs a real host, on a droplet of every one. A test that a container can run
+only in part, without the labels of SELinux for example, also runs on a droplet
+of Debian 13 and of AlmaLinux 10. `-on` names the images instead, and each test
+runs on all of them that can run it: `-on debian:13,fedora-45` the containers of
+one and the droplets of another, `-on containers` or `-on droplets` all of a
+kind, `-on all` everything everywhere, as before a release.
 
 A test that fails runs again on a fresh host: it is reported as failed when it
 fails there too, and as flaky when it passes. A full run is also red for a test
@@ -239,9 +245,10 @@ still runs once for a batch of changes, and before a release.
 
 A test says with `onHosts` where it can run: on one family only, on a real host,
 since containers do not run systemd, load kernel modules or mount filesystems,
-or in a container with Docker, as the Docker provider's do. To work on a test,
-run it in containers on your own machine, as many at once as it has CPUs, or on a
-droplet that you keep:
+in containers and with a part for a real host (`dropletToo`), or in a container
+with Docker, as the Docker provider's do. To work on a test, run it in containers
+on your own machine, as many at once as it has CPUs, or on a droplet that you
+keep:
 
 ```sh
 TEND_E2E=1 TEND_E2E_IMAGES=debian:13 go test -count=1 -run '^TestFileLifecycle$' ./e2e/
@@ -263,10 +270,11 @@ description or example, or a config in the documentation does not load.
 
 ## Releases
 
-Run the e2e tests on the commit first, with `go run ./scripts/e2e`: nothing runs
-them for you. Then push a tag such as `v0.1.0`. GitHub runs the lint, the unit
-tests and the website's build, and publishes static binaries, `tend-linux-amd64`
-and `tend-linux-arm64`, with `SHA256SUMS`, as a GitHub release.
+Run the e2e tests on the commit first, with `go run ./scripts/e2e -on all`, which
+is red for a flaky test too: nothing runs them for you. Then push a tag such as
+`v0.1.0`. GitHub runs the lint, the unit tests and the website's build, and
+publishes static binaries, `tend-linux-amd64` and `tend-linux-arm64`, with
+`SHA256SUMS`, as a GitHub release.
 
 ## License
 

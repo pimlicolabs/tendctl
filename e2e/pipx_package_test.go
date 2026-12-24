@@ -418,7 +418,7 @@ func TestPipxPackageVersionPadded(t *testing.T) {
 }
 
 func TestPipxPackageForEveryUser(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		pipxTool(h)
 		h.user("tester")
 		pipxOptHome(h)
@@ -1268,7 +1268,7 @@ pipx_package "t" {
 // A person's own links to commands in the environment, which pipx did not
 // make, survive a reinstall, as long as what they lead to does.
 func TestPipxPackageKeepsOwnLinks(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		pipxTool(h)
 		pipxWheels(h)
 		pipxOptHome(h)

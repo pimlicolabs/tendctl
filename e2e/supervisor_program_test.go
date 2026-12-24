@@ -197,7 +197,7 @@ supervisor_program "worker" {
 }
 
 func TestSupervisorProgramLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		_, path := supervisorFiles(h, "tend-sleep")
 		cfg := func(name, greeting, extra string) *graph.Graph {
@@ -310,7 +310,7 @@ supervisor_program "sleep" {
 }
 
 func TestSupervisorProgramAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		conf, path := supervisorFiles(h, "tend-adopt")
 		ctl := "supervisorctl -c " + conf + " "
@@ -366,7 +366,7 @@ supervisor_program "adopt" {
 // removing them needs no decision. A file that was on the host before is
 // adopted, whichever resource had it.
 func TestSupervisorProgramFileHandedOver(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		conf, path := supervisorFiles(h, "tend-handed")
 		_, renamed := supervisorFiles(h, "tend-renamed")
@@ -421,7 +421,7 @@ supervisor_program "p" {
 }
 
 func TestSupervisorProgramNumprocs(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		cfg := func(running string) *graph.Graph {
 			return h.graph(`
@@ -524,7 +524,7 @@ supervisor_program "none" {
 }
 
 func TestSupervisorProgramTriggers(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		h.fixture("true", "rm -f /tmp/tend-hup")
 		cfg := func(content, extra string) *graph.Graph {
@@ -581,7 +581,7 @@ supervisor_program "x" {
 // A program's file that was changed by hand and is ignored is in no text diff,
 // and stays while the program is started again.
 func TestSupervisorProgramIgnoredFile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		cfg := func(sleep string) *graph.Graph {
 			return h.graph(`
@@ -615,7 +615,7 @@ supervisor_program "x" {
 // With running ignored, the processes someone stopped or started stay so
 // whatever else changes; those that run are restarted for a change.
 func TestSupervisorProgramIgnoredRunning(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		cfg := func(conf, sleep, extra string) *graph.Graph {
 			return h.graph(`
@@ -700,7 +700,7 @@ supervisor_program "x" {
 // An earlier resource of the same apply stops the program, such as for a
 // migration, and triggers it: it runs again after, restarted or signalled.
 func TestSupervisorProgramStoppedInTheSameApply(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		conf, _ := supervisorFiles(h, "")
 		cfg := func(version, stop, extra string) *graph.Graph {
@@ -745,7 +745,7 @@ supervisor_program "x" {
 // With running ignored, a program that a bad file or command brought down was
 // not stopped by anyone: it runs again once that is corrected.
 func TestSupervisorProgramIgnoredCrash(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		cfg := func(conf, command string) *graph.Graph {
 			return h.graph(`
@@ -823,7 +823,7 @@ supervisor_program "x" {
 }
 
 func TestSupervisorProgramRejectsConfig(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		conf, _ := supervisorFiles(h, "")
 		ctl := "supervisorctl -c " + conf + " "
@@ -1070,7 +1070,7 @@ supervisor_program "sleep" {
 // An adopted file that defines no program, commented out or a link to a
 // file not deployed yet, is taken over and deleted as any other.
 func TestSupervisorProgramAdoptedWithoutProgram(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		_, empty := supervisorFiles(h, "tend-empty")
 		_, dangling := supervisorFiles(h, "tend-dangle")
@@ -1108,7 +1108,7 @@ supervisor_program "dangle" {
 // still starts a program stopped by hand, and removes programs, created or
 // adopted, since none of that needs a reread.
 func TestSupervisorProgramOtherFileBroken(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		conf, path := supervisorFiles(h, "tend-brk")
 		_, adopted := supervisorFiles(h, "tend-brkadopt")
@@ -1160,7 +1160,7 @@ supervisor_program "a" {
 // signal the new process may not handle yet; a process that was running
 // still gets it.
 func TestSupervisorProgramTriggerAfterUpdate(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		const starts, hups = "/var/tmp/tend-trup-starts", "/var/tmp/tend-trup-hup"
 		h.fixture("true", "rm -f /etc/tend-trup.conf "+starts+" "+hups)
@@ -1246,7 +1246,7 @@ supervisor_program "x" {
 // program to supervisor: adopted in the program's own file, refused in
 // another.
 func TestSupervisorProgramNames(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		conf, path := supervisorFiles(h, "tend-spaced")
 		ctl := "supervisorctl -c " + conf + " "
@@ -1310,7 +1310,7 @@ supervisor_program "p" {
 // tend's to delete: the removal fails and says so, and goes through once it
 // moved to a file of its own.
 func TestSupervisorProgramFileHoldsAnother(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		conf, path := supervisorFiles(h, "tend-main")
 		_, helper := supervisorFiles(h, "tend-helper")
@@ -1352,7 +1352,7 @@ supervisor_program "main" {
 // deleted, it goes. One deleted by hand and made again is tend's, and needs
 // none.
 func TestSupervisorProgramAdoptedReplaced(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		conf, a := supervisorFiles(h, "tend-ren-a")
 		_, b := supervisorFiles(h, "tend-ren-b")
@@ -1412,7 +1412,7 @@ supervisor_program "x" {
 // would keep it running in the group, and reject its configuration at its
 // next start.
 func TestSupervisorProgramInAGroup(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		conf, path := supervisorFiles(h, "tend-main")
 		_, group := supervisorFiles(h, "tend-grouped")

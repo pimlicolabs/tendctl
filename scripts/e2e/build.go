@@ -18,6 +18,8 @@ type test struct {
 	family string
 	// droplet is set when the test cannot run in a container.
 	droplet bool
+	// dropletToo is set when a container leaves out a part of the test.
+	dropletToo bool
 	// docker is set when the test runs only in a container, one with Docker.
 	docker bool
 }
@@ -142,7 +144,7 @@ func parseList(out string, names []string) ([]test, error) {
 	said := map[string]test{}
 	for line := range strings.Lines(out) {
 		var t test
-		if n, _ := fmt.Sscanf(line, "onHosts: %s family=%q droplet=%t docker=%t", &t.name, &t.family, &t.droplet, &t.docker); n == 4 {
+		if n, _ := fmt.Sscanf(line, "onHosts: %s family=%q droplet=%t dropletToo=%t docker=%t", &t.name, &t.family, &t.droplet, &t.dropletToo, &t.docker); n == 5 {
 			said[t.name] = t
 		}
 	}

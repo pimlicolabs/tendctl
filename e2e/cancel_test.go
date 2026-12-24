@@ -134,7 +134,7 @@ const slowCommand = "sleep 47 && touch " + cancelDir + "/done"
 // the agent stops within seconds, what it had done is recorded, and the lock
 // is free, which every plan after it shows.
 func TestCancel(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		for name, r := range h.routes() {
 			for _, stage := range []struct {
 				name string

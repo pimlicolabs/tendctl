@@ -696,7 +696,7 @@ sysctl "m" {
 // the drop-in's path fails the plan, naming it; one among the drop-ins holds
 // nothing systemd-sysctl applies.
 func TestSysctlFifo(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		within := func(what string, f func() error) error {
 			t.Helper()
 			done := make(chan error, 1)

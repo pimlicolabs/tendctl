@@ -1,7 +1,8 @@
 // Command e2e runs tend's end-to-end tests on machines of its own, as many as
 // the work needs: droplets, and containers on builders.
 //
-//	go run ./scripts/e2e                          every test on every image
+//	go run ./scripts/e2e                          every test where it belongs
+//	go run ./scripts/e2e -on all                  every test on every image, for a release
 //	go run ./scripts/e2e -run '^TestSysctl'       some tests
 //	go run ./scripts/e2e -on containers           only in containers, or droplets
 //	go run ./scripts/e2e -on fedora-45,debian:13  a droplet and a container image
@@ -11,6 +12,11 @@
 //	go run ./scripts/e2e ip|down <name>           its address; delete it
 //	go run ./scripts/e2e list                     the droplets this program made
 //	go run ./scripts/e2e reap                     delete what killed runs left, and idle builders
+//
+// A test belongs in a container of each distribution, or on a droplet of each
+// when it needs a real host. One that a container can run only in part belongs
+// on a droplet of each family too. With -on a test runs on every image named
+// there that can run it.
 //
 // Each test runs in a process of its own on each image: one at a time on a
 // droplet, which the run deletes at the end, and one for each CPU of a builder,
@@ -25,6 +31,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -43,9 +50,12 @@ import (
 
 // images and containerImages are what a full run covers: droplet images, by the
 // slug of DigitalOcean's image without its -x64, and container images.
+// bothImages are the droplets, one of each family, of the tests that containers
+// run only in part: almalinux-10 has SELinux, debian-13 has not.
 var (
 	images          = []string{"ubuntu-22-04", "ubuntu-24-04", "debian-13", "fedora-45", "rockylinux-8", "rockylinux-9", "almalinux-10"}
-	containerImages = []string{"ubuntu:24.04", "debian:13", "fedora:45", "rockylinux/rockylinux:9", "almalinux:10"}
+	containerImages = []string{"ubuntu:22.04", "ubuntu:24.04", "debian:13", "fedora:45", "rockylinux/rockylinux:8", "rockylinux/rockylinux:9", "almalinux:10"}
+	bothImages      = []string{"debian-13", "almalinux-10"}
 )
 
 // family is the family of an image's distribution, as the tests name it.
@@ -110,6 +120,8 @@ func imagesNamed(on string) []string {
 			named = images
 		case "containers":
 			named = containerImages
+		case "all":
+			named = slices.Concat(images, containerImages)
 		}
 		for _, image := range named {
 			if image != "" && !slices.Contains(chosen, image) {
@@ -124,7 +136,7 @@ func imagesNamed(on string) []string {
 func runTests(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("e2e", flag.ContinueOnError)
 	pattern := flags.String("run", "", "run the tests whose name matches this `regexp` (default all)")
-	on := flags.String("on", "droplets,containers", "the `images` to run on, separated by commas: debian-13 is a droplet, debian:13 a container, and droplets and containers are all of a kind")
+	on := flags.String("on", "", "run each test on every one of these `images` that can run it, separated by commas: debian-13 is a droplet, debian:13 a container, droplets and containers are all of a kind, and all is both (default each test where it belongs)")
 	most := flags.Int("max", 88, "the most droplets and builders at a time; the account holds 100, for everybody")
 	dry := flags.Bool("n", false, "only print what the run takes")
 	label := flags.String("name", "", "what the names of the droplets start with (default the name of the checkout's directory)")
@@ -141,7 +153,8 @@ func runTests(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("-run: %w", err)
 	}
-	chosen := imagesNamed(*on)
+	everywhere := *on != ""
+	chosen := imagesNamed(cmp.Or(*on, "all"))
 	// A run of everything also vouches that every test ran somewhere.
 	full := *pattern == "" && !slices.ContainsFunc(slices.Concat(images, containerImages), func(i string) bool { return !slices.Contains(chosen, i) })
 	if platform := runtime.GOOS + "/" + runtime.GOARCH; platform != "linux/amd64" && slices.ContainsFunc(chosen, contained) {
@@ -180,7 +193,7 @@ func runTests(ctx context.Context, args []string) error {
 		}
 	}
 	timings := load[float64](timingsFile)
-	jobs := jobsFor(tests, chosen, timings)
+	jobs := jobsFor(tests, chosen, everywhere, timings)
 	if len(jobs) == 0 {
 		return errors.New("no test matches that can run on these images")
 	}
@@ -222,6 +235,8 @@ func runTests(ctx context.Context, args []string) error {
 		return stopped
 	case !ok:
 		return errors.New("the run is not green")
+	case full && everywhere && slices.Contains(slices.Collect(maps.Values(r.outcomes())), flaky):
+		return errors.New("the run is not green: a release has no flaky tests")
 	}
 	return nil
 }

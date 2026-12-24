@@ -552,7 +552,7 @@ func localeKeepLang(h *host) {
 }
 
 func TestSystemLocale(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		// One per host.
 		err := localePlanErr(h, h.graph(`
 system_locale "a" { lang = "C.UTF-8" }

@@ -145,7 +145,7 @@ authorized_key "alice" {
 }
 
 func TestAuthorizedKeyAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.user("tend-ak")
 		keys := akKeys("tend-ak")
 		// Ansible's existing_authorized_keys, another key, the key with
@@ -720,7 +720,7 @@ authorized_key "k" {
 }
 
 func TestAuthorizedKeyLogsIn(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		port := "22"
 		if h.family == "debian" {
 			h.install("openssh-server", "openssh-client")
