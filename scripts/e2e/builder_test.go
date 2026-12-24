@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -277,6 +278,92 @@ func TestBuilderTakenAgain(t *testing.T) {
 	c.leaveBuilders()
 }
 
+// A builder that a run made and that did not come up serves nobody.
+func TestRunDeletesABuilderThatDoesNotBoot(t *testing.T) {
+	defer func(d time.Duration) { bootLimit = d }(bootLimit)
+	bootLimit = time.Second
+	names, _ := builders(t)
+	t.Setenv("FAKE_BROKEN", "1")
+	c := runOn(t, "run")
+	h, err := c.create(t.Context(), "containers-1", containers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.boot(t.Context()); err == nil {
+		t.Fatal("it booted")
+	}
+	h.destroy()
+	if got := names(); !slices.Equal(got, others) {
+		t.Errorf("there are %q, want %q", got, others)
+	}
+	// One that was only interrupted may come up for the next run.
+	if h, err = c.create(t.Context(), "containers-2", containers); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := h.boot(ctx); err == nil {
+		t.Fatal("it booted")
+	}
+	h.destroy()
+	if got := names(); len(got) != len(others)+1 {
+		t.Errorf("there are %q, want one builder", got)
+	}
+}
+
+// A run waits for the moment in which reap looks at a builder.
+func TestRunTakesABuilderThatReapLooksAt(t *testing.T) {
+	builders(t, builderAt(10, "10.0.0.10", time.Hour))
+	c := runOn(t, "run")
+	look := c.login.ssh(t.Context(), "10.0.0.10", os.DevNull, alone)
+	input, err := look.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := look.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := look.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if said, err := bufio.NewReader(output).ReadString('\n'); said != "new\n" {
+		t.Fatalf("%q, %v", said, err)
+	}
+	time.AfterFunc(500*time.Millisecond, func() { input.Close() })
+	h, err := c.create(t.Context(), "containers-1", containers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.boot(t.Context()); err != nil {
+		t.Error(err)
+	}
+	c.leaveBuilders()
+	look.Wait()
+}
+
+// No run gets a builder while it is deleted, however long that takes.
+func TestRetireKeepsTheLock(t *testing.T) {
+	defer func(d time.Duration) { answerIn = d }(answerIn)
+	answerIn = time.Second
+	d := builderAt(10, "10.0.0.10", time.Hour)
+	names, home := builders(t, d)
+	t.Setenv("FAKE_DELETE_TAKES", "2s")
+	l := runOn(t, "run").login
+	done := make(chan error)
+	go func() {
+		_, err := l.retire(d, 0)
+		done <- err
+	}()
+	time.Sleep(1500 * time.Millisecond)
+	if err := exec.Command("flock", "-ns", filepath.Join(home("10.0.0.10"), "e2e", "use.lock"), "true").Run(); err == nil {
+		t.Error("a run could take the builder")
+	}
+	if err := <-done; err != nil || slices.Contains(names(), "builder-10") {
+		t.Errorf("err %v, there are %q", err, names())
+	}
+}
+
 // Every builder over the two that wait for the next run goes with the last run
 // that uses it.
 func TestRunLeavesTwoBuilders(t *testing.T) {
@@ -318,22 +405,30 @@ func TestReapBuilders(t *testing.T) {
 		builderAt(13, "10.0.0.13", time.Minute), // being made
 		builderAt(14, "10.0.0.14", 3*time.Hour), // silent
 		builderAt(15, "10.0.0.15", 3*time.Hour), // of another machine
+		builderAt(16, "10.0.0.16", foreignFor),  // the same, too old for a run to use it
+		builderAt(17, "10.0.0.17", 7*time.Hour), // used a short time ago, too old for another run
 	)
-	for address, age := range map[string]time.Duration{"10.0.0.10": 31 * time.Minute, "10.0.0.11": 29 * time.Minute} {
+	for address, age := range map[string]time.Duration{"10.0.0.10": 31 * time.Minute, "10.0.0.11": 29 * time.Minute, "10.0.0.17": 29 * time.Minute} {
 		file := filepath.Join(home(address), "e2e", "used")
 		when := time.Now().Add(-age)
 		if err := errors.Join(os.MkdirAll(filepath.Dir(file), 0o755), os.WriteFile(file, nil, 0o644), os.Chtimes(file, when, when)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := errors.Join(os.Remove(home("10.0.0.14")), os.WriteFile(filepath.Join(home("10.0.0.15"), "denied"), nil, 0o644)); err != nil {
+	if err := errors.Join(os.Remove(home("10.0.0.14")), os.WriteFile(filepath.Join(home("10.0.0.15"), "denied"), nil, 0o644),
+		os.WriteFile(filepath.Join(home("10.0.0.16"), "denied"), nil, 0o644)); err != nil {
 		t.Fatal(err)
 	}
 	if err := reap(time.Now()); err == nil || !strings.Contains(err.Error(), "builder-15") {
 		t.Errorf("a builder that does not know the key: %v", err)
 	}
-	if got, want := names(), append(slices.Clone(others), "builder-11", "builder-13", "builder-15"); !slices.Equal(got, want) {
+	if got, want := names(), append(slices.Clone(others), "builder-11", "builder-13", "builder-15", "builder-17"); !slices.Equal(got, want) {
 		t.Errorf("after reap: %q, want %q", got, want)
+	}
+	// Runs take neither what they cannot log in to nor what is old.
+	c := runOn(t, "run")
+	if found, err := c.free(t.Context()); err != nil || len(found) != 2 {
+		t.Errorf("free: %d builders, %v", len(found), err)
 	}
 	if err := down("builder-11"); err == nil {
 		t.Error("down deletes a builder that runs may use")

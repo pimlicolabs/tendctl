@@ -53,6 +53,10 @@ const (
 	idleAfter = 30 * time.Minute
 	// reapEvery is how often tend-e2e-reap.timer looks for idle builders.
 	reapEvery = 15 * time.Minute
+	// takeFor is how old a builder may be when a run takes it. A run takes far
+	// less than the time from then to foreignFor, so what is older than that is
+	// in no use, whatever machine made it.
+	takeFor, foreignFor = 6 * time.Hour, 12 * time.Hour
 )
 
 // builderSizes are the droplet sizes to try for a builder.
@@ -84,6 +88,9 @@ type builder struct {
 	*machine
 	// id names this use of the builder there.
 	id string
+	// made is set when this run made the builder, broken when it then did not
+	// come up.
+	made, broken bool
 	// session holds use.lock until its input is closed.
 	session *exec.Cmd
 	input   io.Closer
@@ -151,7 +158,7 @@ func (c *cloud) builder(ctx context.Context, name string) (host, error) {
 			return nil, err
 		}
 	}
-	b := &builder{machine: c.add(d, name), id: c.id + "-" + name}
+	b := &builder{machine: c.add(d, name), id: c.id + "-" + name, made: !found}
 	c.mu.Lock()
 	c.builders[d.ID] = b
 	c.mu.Unlock()
@@ -166,7 +173,7 @@ func (c *cloud) free(ctx context.Context) ([]droplet, error) {
 		return nil, err
 	}
 	c.mu.Lock()
-	all = slices.DeleteFunc(all, func(d droplet) bool { return c.machines[d.ID] != nil })
+	all = slices.DeleteFunc(all, func(d droplet) bool { return c.machines[d.ID] != nil || time.Since(d.Created) > takeFor })
 	c.mu.Unlock()
 	busy := map[int]float64{}
 	var mu sync.Mutex
@@ -202,8 +209,9 @@ func (b *builder) slots() int { return b.cpus }
 
 // use is the session of a run on a builder. It lasts until its input ends,
 // which it does with the run, however that ends. Then it removes what the run
-// has there. First the program goes, so that no test starts any more.
-const use = `mkdir -p e2e/slots e2e/runs && cd e2e && exec 8>use.lock && flock -ns 8 || { echo it is being deleted; exit 1; }
+// has there. First the program goes, so that no test starts any more. reap holds
+// the lock for a moment to see whether the builder is idle.
+const use = `mkdir -p e2e/slots e2e/runs && cd e2e && exec 8>use.lock && flock -s -w 5 8 || { echo it is being deleted; exit 1; }
 mkdir -p runs/$run; touch used; nproc
 cat >/dev/null
 rm -rf runs/$run/bin; pkill -KILL -f "^$HOME/e2e/runs/$run/bin/"
@@ -214,6 +222,7 @@ rm -rf runs/$run; touch used`
 // build there.
 func (b *builder) boot(ctx context.Context) error {
 	if err := b.machine.boot(ctx); err != nil {
+		b.broken = b.made && ctx.Err() == nil
 		return err
 	}
 	c := b.cloud
@@ -337,7 +346,7 @@ func (b *builder) test(ctx context.Context, j *job, log string) verdict {
 }
 
 // destroy leaves the builder to other runs, and deletes it when there are
-// enough of them.
+// enough of them or it is of no use to any.
 func (b *builder) destroy() {
 	c := b.cloud
 	b.leave()
@@ -370,11 +379,17 @@ func (b *builder) spare() error {
 	}
 	defer lock.Close()
 	all, err := droplets(builderTag)
-	if err != nil || len(all) <= warm {
+	if err != nil {
 		return err
 	}
 	// As listed, it has its address.
-	if i := slices.IndexFunc(all, func(d droplet) bool { return d.ID == b.droplet.ID }); i >= 0 {
+	i := slices.IndexFunc(all, func(d droplet) bool { return d.ID == b.droplet.ID })
+	switch {
+	case i < 0: // it is gone
+	case b.broken:
+		// There may be no way in, to ask whether it is in use.
+		err = destroy(all[i])
+	case len(all) > warm:
 		_, err = b.cloud.login.retire(all[i], 0)
 	}
 	return err
@@ -402,7 +417,7 @@ cat >/dev/null`
 // retire deletes a builder that no run uses and none has used for idle, and
 // reports whether it did. No run can begin to use it meanwhile.
 func (l login) retire(d droplet, idle time.Duration) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cmd := l.ssh(ctx, d.address(), os.DevNull, alone)
 	var problems strings.Builder
@@ -420,7 +435,12 @@ func (l login) retire(d droplet, idle time.Duration) (bool, error) {
 	}
 	defer cmd.Wait()
 	defer input.Close()
+	// Only the answer has a limit: the lock must last until the builder is gone.
+	limit := time.AfterFunc(answerIn, cancel)
 	said, _ := bufio.NewReader(output).ReadString('\n')
+	if !limit.Stop() {
+		said = ""
+	}
 	var unused time.Duration
 	switch state, seconds, _ := strings.Cut(strings.TrimSpace(said), " "); state {
 	case "used":
@@ -441,10 +461,15 @@ func (l login) retire(d droplet, idle time.Duration) (bool, error) {
 	if unused < idle {
 		return false, nil
 	}
-	return true, destroy(d)
+	err = destroy(d)
+	cancel() // a droplet that is gone does not end the session
+	return true, err
 }
 
 var errSilent = errors.New("it does not answer")
+
+// answerIn is how long a builder may take to say whether it is in use.
+var answerIn = 30 * time.Second
 
 // askAgain is how long reap waits for a builder that does not answer, three
 // times.
@@ -462,17 +487,18 @@ func reapBuilders(all []droplet, now time.Time) error {
 	}
 	var problems []error
 	for _, d := range all {
+		// One that knows another key is likely another machine's, whose runs may
+		// use it until it is old.
+		foreign := func(err error) bool { return strings.Contains(err.Error(), "Permission denied") }
 		gone, err := l.retire(d, idleAfter)
-		// One that is silent for so long is broken: a run gives it up after 30
-		// seconds. One that knows another key is another machine's, which reaps
-		// it.
-		for try := 0; errors.Is(err, errSilent) && !strings.Contains(err.Error(), "Permission denied"); try++ {
-			if try == 3 {
-				gone, err = true, destroy(d)
-				break
-			}
+		for try := 0; try < 3 && errors.Is(err, errSilent) && !foreign(err); try++ {
 			time.Sleep(askAgain)
 			gone, err = l.retire(d, idleAfter)
+		}
+		// One that is silent for so long is broken: a run gives it up after 30
+		// seconds.
+		if errors.Is(err, errSilent) && (!foreign(err) || now.Sub(d.Created) >= foreignFor) {
+			gone, err = true, destroy(d)
 		}
 		switch {
 		case err != nil:

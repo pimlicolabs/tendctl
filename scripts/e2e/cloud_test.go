@@ -83,11 +83,16 @@ func fakeDoctl(args []string) {
 			if err := os.MkdirAll(filepath.Join(os.Getenv("FAKE_BUILDERS"), address), 0o755); err != nil {
 				panic(err)
 			}
+			if os.Getenv("FAKE_BROKEN") != "" { // cloud-init did not make the user
+				os.WriteFile(filepath.Join(os.Getenv("FAKE_BUILDERS"), address, "denied"), nil, 0o644)
+			}
 			d = at(address, d)
 		}
 		account = append(account, d)
 		json.NewEncoder(os.Stdout).Encode([]droplet{d})
 	case "droplet delete":
+		wait, _ := time.ParseDuration(os.Getenv("FAKE_DELETE_TAKES"))
+		time.Sleep(wait)
 		if len(words) == 3 && flags["tag-name"] == "" {
 			fail("nothing to delete")
 		}
