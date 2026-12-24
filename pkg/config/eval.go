@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -33,7 +34,7 @@ type frame struct {
 	values map[node]value // of variables, locals and outputs
 	blocks map[*block]*instances
 	calls  map[*moduleCall]*copies[*frame]
-	// contexts are what expressions see. filled has what filled returned.
+	// contexts are what expressions see. filled has what fill returned.
 	contexts map[hcl.Expression]*hcl.EvalContext
 	filled   map[node]cty.Value
 	// used is set when there is a resource in it.
@@ -70,15 +71,35 @@ type lack struct {
 // standIn returns an unknown value that shows, in what is made of it, what is
 // lacking.
 func standIn(lacks ...lack) cty.Value {
-	return cty.DynamicVal.WithMarks(marks(lacks))
+	marks := cty.ValueMarks{}
+	for _, k := range lacks {
+		marks[k] = struct{}{}
+	}
+	return cty.DynamicVal.WithMarks(marks)
 }
 
-func marks(lacks []lack) cty.ValueMarks {
-	m := cty.ValueMarks{}
-	for _, k := range lacks {
-		m[k] = struct{}{}
+// lacking returns v without marks, and what it lacks: what stands in for that
+// is unknown, and so is what is made of it. A mark on something known is not
+// about it: a conditional gives its value the marks of the branch not taken too.
+func lacking(v cty.Value) (cty.Value, []lack) {
+	found := cty.ValueMarks{}
+	for _, part := range cty.DeepValues(v) {
+		if part.IsMarked() && !part.IsKnown() {
+			maps.Copy(found, part.Marks())
+		}
 	}
-	return m
+	v, _ = v.UnmarkDeep()
+	return v, sorted(found)
+}
+
+// sorted returns the marks of stand-ins by name, or nil without any.
+func sorted(marks cty.ValueMarks) []lack {
+	var lacks []lack
+	for m := range marks {
+		lacks = append(lacks, m.(lack))
+	}
+	slices.SortFunc(lacks, func(a, b lack) int { return strings.Compare(a.name, b.name) })
+	return lacks
 }
 
 // origin is something that a resource comes after because it uses a value: a
@@ -236,9 +257,8 @@ func (l *loader) value(f *frame, d *decl, expr hcl.Expression, each cty.Value) (
 	if len(t.lacks) > 0 {
 		return value{Value: cty.DynamicVal, lacks: t.lacks}, nil
 	}
-	v, diags := expr.Value(f.context(l, d, expr, each))
-	if diags.HasErrors() {
-		lacks, diags := l.blame(f, d, expr, each, diags)
+	v, lacks, diags := l.try(f, d, expr, each)
+	if lacks != nil || diags.HasErrors() {
 		return value{Value: cty.DynamicVal, lacks: lacks}, diags
 	}
 	return value{Value: v, from: t.from}, diags
@@ -247,15 +267,23 @@ func (l *loader) value(f *frame, d *decl, expr hcl.Expression, each cty.Value) (
 // read evaluates expr, which is in d, for d itself: that it cannot be, because
 // of something it lacks, is an error.
 func (l *loader) read(f *frame, d *decl, expr hcl.Expression, each cty.Value) (cty.Value, hcl.Diagnostics) {
-	v, diags := expr.Value(f.context(l, d, expr, each))
-	if diags.HasErrors() {
-		lacks, others := l.blame(f, d, expr, each, diags)
-		if lacks != nil {
-			others = hcl.Diagnostics{f.refersTo(d, lacks, expr.Range())}
-		}
-		return cty.DynamicVal, others
+	v, lacks, diags := l.try(f, d, expr, each)
+	if lacks != nil {
+		return cty.DynamicVal, hcl.Diagnostics{f.refersTo(d, lacks, expr.Range())}
 	}
 	return v, diags
+}
+
+// try evaluates expr, which is in d. It returns what expr lacks when that is all
+// that is wrong with it.
+func (l *loader) try(f *frame, d *decl, expr hcl.Expression, each cty.Value) (cty.Value, []lack, hcl.Diagnostics) {
+	v, diags := expr.Value(f.context(l, d, expr, each))
+	if diags.HasErrors() {
+		lacks, diags := l.blame(f, d, expr, each, diags)
+		return cty.DynamicVal, lacks, diags
+	}
+	v, lacks := lacking(v)
+	return v, lacks, diags
 }
 
 // refersTo is the error of d, which uses what has no value.
@@ -287,12 +315,7 @@ func (l *loader) blame(f *frame, d *decl, expr hcl.Expression, each cty.Value, d
 	if len(found) == 0 {
 		return nil, diags
 	}
-	var lacks []lack
-	for m := range found {
-		lacks = append(lacks, m.(lack))
-	}
-	slices.SortFunc(lacks, func(a, b lack) int { return strings.Compare(a.name, b.name) })
-	return lacks, nil
+	return sorted(found), nil
 }
 
 // context returns what expr, which is in d, sees: what it uses, since nothing
@@ -445,9 +468,10 @@ func (f *frame) lacksCall(c *moduleCall) []lack {
 
 // moduleValue returns what an expression sees of a call, of which uses are what
 // it reads: an object with those outputs, or for a call with for_each an object
-// of the copies by key. An output without a value is missing in it, and so is a
-// copy that is read as a whole and has such an output. With fill they have
-// stand-ins.
+// of the copies by key. A copy that is disabled is missing in it, and so is an
+// output without a value. With fill they have stand-ins, and such an output
+// always has one when it is read with all others: nothing asks for it by name
+// then, so that it is missing would not show.
 func (f *frame) moduleValue(l *loader, c *moduleCall, uses []use, fill bool) cty.Value {
 	made := f.calls[c]
 	if made.unknown {
@@ -462,25 +486,18 @@ func (f *frame) moduleValue(l *loader, c *moduleCall, uses []use, fill bool) cty
 			continue
 		}
 		vals := map[string]cty.Value{}
-		var lacks []lack // of the copy
 		for _, u := range uses {
 			o, ok := u.to.(*output)
 			if !ok {
 				continue
 			}
-			v := in.values[o]
-			if u.whole {
-				lacks = append(lacks, v.lacks...)
-			}
-			if fill {
+			if v := in.values[o]; fill || u.whole && v.lacks != nil {
 				vals[o.label] = in.fill(l, o)
 			} else if v.lacks == nil {
 				vals[o.label] = v.Value
 			}
 		}
-		if len(lacks) == 0 || fill {
-			copies[key] = cty.ObjectVal(vals).WithMarks(marks(lacks))
-		}
+		copies[key] = cty.ObjectVal(vals)
 	}
 	if made.forEach {
 		return cty.ObjectVal(copies)
@@ -516,6 +533,10 @@ func (f *frame) trace(l *loader, d *decl, expr hcl.Expression, each cty.Value) *
 			}
 		case *moduleCall:
 			t.add(value{lacks: f.lacksCall(n)})
+			if n.forEach() != nil && u.key == nil {
+				// Which copies there are comes from its for_each and when.
+				t.add(value{from: f.trace(l, &n.decl, nil, cty.NilVal).from})
+			}
 		case *output:
 			made := f.calls[u.call]
 			read := made.all
@@ -555,7 +576,8 @@ func (t *trace) add(v value) {
 }
 
 // keyIn evaluates the key of u, which is in d. It reports false without one, or
-// when it is not known here, such as one that a for expression goes through.
+// when it is not known here, such as one that a for expression goes through
+// (step.index).
 func (u use) keyIn(f *frame, l *loader, d *decl, each cty.Value) (string, bool) {
 	if u.key == nil {
 		return "", false
@@ -564,6 +586,7 @@ func (u use) keyIn(f *frame, l *loader, d *decl, each cty.Value) (string, bool) 
 	if diags.HasErrors() {
 		return "", false
 	}
+	v, _ = v.Unmark()
 	v, err := convert.Convert(v, cty.String)
 	if err != nil || v.IsNull() || !v.IsKnown() {
 		return "", false

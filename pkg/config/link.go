@@ -18,8 +18,7 @@ type use struct {
 	// key says which instance of a for_each block, or which copy of a call, is
 	// read. Nil is every one.
 	key hcl.Expression
-	// whole is set for an output that is read with all others of the copy that
-	// key names.
+	// whole is set for an output that is read with all others.
 	whole bool
 }
 
@@ -187,13 +186,17 @@ func (s *scope) moduleUses(ref *reference) ([]use, *hcl.Diagnostic) {
 	if len(steps) > 0 && steps[0].name != "" {
 		o := c.body.outputs[steps[0].name]
 		if o == nil {
-			return nil, errDiag(c.noOutput(steps[0].name), &ref.rng)
+			msg := c.noOutput(steps[0].name)
+			if c.forEach() == nil && steps[0].index != nil {
+				msg += ". It has no for_each, so no key names a copy of it"
+			}
+			return nil, errDiag(msg, &ref.rng)
 		}
 		return append(uses, use{to: o, call: c, key: all.key}), nil
 	}
 	for _, n := range c.body.nodes {
 		if o, ok := n.(*output); ok {
-			uses = append(uses, use{to: o, call: c, key: all.key, whole: all.key != nil})
+			uses = append(uses, use{to: o, call: c, key: all.key, whole: true})
 		}
 	}
 	return uses, nil

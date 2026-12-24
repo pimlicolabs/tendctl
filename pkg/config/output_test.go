@@ -128,9 +128,11 @@ func TestOutputErrors(t *testing.T) {
 		"copy, unknown output":    {"content = module.many[\"a\"].nope", at + `6,12-33: module.many has no output "nope"`},
 		"any copy, no output":     {"content = module.many[host.arch].nope", at + `6,12-39: module.many has no output "nope"`},
 		"splat, unknown output":   {"content = jsonencode(module.many[*].nope)", at + `6,23-42: module.many has no output "nope"`},
+		"splat, then a number":    {"content = module.many[*][0].path", at + `6,26-29: Invalid index`},
+		"a key without for_each":  {"content = module.app[\"k\"].path", at + `6,12-32: module.app has no output "k": ` + outputs + `. It has no for_each, so no key names a copy of it`},
 		"list: unknown output":    {"depends_on = [module.app.nope]", at + `6,16-31: module.app has no output "nope"`},
 		"list: a resource inside": {"depends_on = [module.app.file.a]", at + `6,16-33: module.app has no output "file": ` + outputs + ". A caller sees only the outputs"},
-		"list: a value":           {"depends_on = [module.app.path]", at + `6,16-31: module.app.path is a value, not a resource: name an output that is a resource (a, every, off, service, x), or module.app for all that is in the module`},
+		"list: a value":           {"depends_on = [module.app.path]", at + `6,16-31: module.app.path is a value, not a resource: name an output that is a resource (a, every, off, service, x). depends_on and triggered_by also take module.app, for all that is in the module`},
 		"list: an attribute":      {"depends_on = [module.app.service.name]", at + `6,16-39: module.app.service is the resource: remove what follows it`},
 		"list: undeclared":        {"depends_on = [module.nope]", at + `6,16-27: reference to undeclared module "nope"`},
 		"list: unknown copy":      {"depends_on = [module.many[\"z\"]]", at + `4,1-9: file.t refers to module.many["z"], which does not exist`},
@@ -205,6 +207,11 @@ output "y" { value = file.y }
 		"every, by index": {`content = (module.site[*].x)[0]`, "/a/x", `module.site["a"].file.x module.site["b"].file.x`},
 		"old splat":       {`content = join(" ", module.site.*.x)`, "/a/x /b/x", `module.site["a"].file.x module.site["b"].file.x`},
 		"by its name":     {`content = (module.site[*]["x"])[0]`, "/a/x", `module.site["a"].file.x module.site["b"].file.x`},
+		"the first copy": {`content = (module.site[*])[0].x`, "/a/x",
+			`module.site["a"].file.x module.site["a"].file.y module.site["b"].file.x module.site["b"].file.y`}, // read as a whole
+		"the last, old splat": {`content = module.site.*[1].y.path`, "/b/y",
+			`module.site["a"].file.x module.site["a"].file.y module.site["b"].file.x module.site["b"].file.y`},
+		"the only one": {`content = (module.one[*])[0].x`, "/one/x", `module.one.file.x module.one.file.y`},
 		"in a loop": {`content = join(" ", [for k in ["a"] : module.site[k].x])`, "/a/x",
 			`module.site["a"].file.x module.site["b"].file.x`}, // the key is not known before
 		"as a whole": {`content = join(" ", [for k, s in module.site : "${k}=${s.x}"])`, "a=/a/x b=/b/x",
@@ -222,6 +229,23 @@ output "y" { value = file.y }
 		}
 		if got := strings.Join(g.Resources[len(g.Resources)-1].DependsOn, " "); got != c.deps {
 			t.Errorf("%s: %s, want %s", name, got, c.deps)
+		}
+	}
+	// A variable of a for expression in the key hides what has its name outside,
+	// which would be another copy.
+	for expr, want := range map[string]string{
+		`join(" ", [for host in [{ hostname = "a" }] : module.site[host.hostname].x])`:                 "/a/x",
+		`join(" ", [for each in [{ key = "a" }] : module.site[each.key].x])`:                           "/a/x",
+		`join(" ", [for var in [{ k = "a" }] : module.site[var.k].x], [var.k])`:                        "/a/x b",
+		`"%{ for host in [{ hostname = "a" }] }${module.site[host.hostname].x}%{ endfor }"`:            "/a/x",
+		`join(" ", [for each in ["a"] : module.site[[for each in [each] : each][0]].x], [each.value])`: "/a/x b",
+	} {
+		g := loaded(t, map[string]string{"config/main.hcl": call + "variable \"k\" { default = \"b\" }\nfile \"t\" {\n for_each = [\"b\"]\n path = \"/t\"\n content = " + expr + "\n}", "config/site/main.hcl": site}, Options{})
+		if got := spec(t, g, `file.t["b"]`)["content"]; got != want {
+			t.Errorf("%s: %v, want %s", expr, got, want)
+		}
+		if got := strings.Join(g.Resources[len(g.Resources)-1].DependsOn, " "); got != `module.site["a"].file.x module.site["b"].file.x` {
+			t.Errorf("%s: %s", expr, got)
 		}
 	}
 	// each.key is another copy for each instance, of a resource and of a call.
@@ -331,6 +355,22 @@ exec "triggered" {
   irreversible = true
   triggered_by = [module.db.conf]
 }
+exec "triggered_through" {
+  command      = "true"
+  creates      = "/x"
+  irreversible = true
+  triggered_by = [module.outer.conf, module.outer.ready]
+}
+module "outer" { source = "./outer" }
+`,
+		"config/outer/main.hcl": `
+module "db" { source = "../db" }
+file "outer" { path = "/outer" }
+output "conf" {
+  value      = module.db.conf
+  depends_on = [file.outer]
+}
+output "ready" { value = module.db.ready }
 `,
 		"config/db/main.hcl": `
 file "conf" { path = "/conf" }
@@ -343,6 +383,7 @@ output "conf" {
   value      = file.conf
   depends_on = [file.ready]
 }
+output "ready" { value = file.ready }
 `,
 		"config/app/main.hcl": `
 variable "url" {}
@@ -358,7 +399,8 @@ output "url" { value = "${var.url}/x" }
 		"module.app.file.uses: module.db.file.ready |",
 		"file.listed: module.db.file.conf module.db.file.ready |",
 		"file.passed: module.db.file.ready |",
-		"exec.triggered: | module.db.file.conf",
+		"exec.triggered: module.db.file.ready | module.db.file.conf",
+		"exec.triggered_through: module.outer.file.outer | module.outer.module.db.file.conf module.outer.module.db.file.ready",
 	})
 }
 
@@ -439,6 +481,42 @@ file "fixed" {
 		"config/m/main.hcl": "variable \"in\" {}\nvariable \"fixed\" {}\noutput \"in\" { value = var.in }\noutput \"fixed\" { value = var.fixed }",
 	}, Options{})
 	same(t, "edges", edges(g), []string{"file.in: file.one |"})
+
+	// Which copies there are comes from for_each and when, though no output does.
+	const call = `
+directory "one" { path = "/one" }
+file "two" { path = "/two" }
+module "m" {
+  source   = "./m"
+  for_each = toset([directory.one.path])
+  when     = file.two.path != each.key
+  in       = "x"
+  fixed    = "x"
+}
+module "single" {
+  source = "./m"
+  when   = file.two.path != ""
+  in     = "x"
+  fixed  = "x"
+}
+`
+	for user, want := range map[string]string{
+		`path = "${keys(module.m)[0]}/r"`:                             "directory.one file.two",
+		`path = "/${length(module.m[*].in)}"`:                         "directory.one file.two",
+		`path = join("", [for k, m in module.m : k])`:                 "directory.one file.two",
+		"for_each = module.m\n path = \"${each.key}/r\"":              "directory.one file.two",
+		`path = "/${module.m["/one"].in}"`:                            "",
+		`path = "/${module.single.in}"`:                               "",
+		`path = "/${join("", [for k in ["/one"] : module.m[k].in])}"`: "",
+	} {
+		g := loaded(t, map[string]string{
+			"config/main.hcl":   call + "file \"user\" {\n " + user + "\n}",
+			"config/m/main.hcl": "variable \"in\" {}\nvariable \"fixed\" {}\noutput \"in\" { value = var.in }\noutput \"fixed\" { value = var.fixed }",
+		}, Options{})
+		if got := strings.Join(g.Resources[len(g.Resources)-1].DependsOn, " "); got != want {
+			t.Errorf("%s: %s, want %s", user, got, want)
+		}
+	}
 }
 
 func TestCallMetaArguments(t *testing.T) {
@@ -688,11 +766,21 @@ output "cert" { value = file.cert.path }
 		`join(" ", [for k, tls in local.sites : module.site[k]["cert"] if tls])`:      {content: "/cert/a /cert/h"},
 		`jsonencode([for k, tls in local.sites : module.site[k] if tls && k != "h"])`: {content: `[{"cert":"/cert/a","page":"/page/a"}]`},
 		`join(" ", [for o in ["cert", "page"] : module.site[host.hostname][o]])`:      {content: "/cert/h /page/h"},
+		// One read of a whole copy decides nothing about the others.
+		`jsonencode([module.site["a"], module.site[*].page])`:                            {content: `[{"cert":"/cert/a","page":"/page/a"},["/page/a","/page/b","/page/c","/page/h"]]`},
+		`jsonencode([module.site["a"].cert, module.site["b"].page, module.site["h"]])`:   {content: `["/cert/a","/page/b",{"cert":"/cert/h","page":"/page/h"}]`},
+		`jsonencode([[for k in ["a"] : module.site[k]], length(module.site[*].page)])`:   {content: `[[{"cert":"/cert/a","page":"/page/a"}],4]`},
+		`jsonencode([module.site["a"], local.sites["b"] ? module.site["b"].cert : "-"])`: {content: `[{"cert":"/cert/a","page":"/page/a"},"-"]`},
+		`jsonencode([module.site["a"], local.sites["b"] ? module.site["b"] : null])`:     {content: `[{"cert":"/cert/a","page":"/page/a"},null]`},
+		// What is read of a copy as a whole is not always all of it.
+		`jsonencode(keys(module.site["b"]))`:                            {content: `["cert","page"]`},
 		`module.site["b"].cert`:                                         {disabled: cert},
 		`join(" ", [for k in ["a", "b"] : module.site[k].cert])`:        {disabled: cert},
 		`join(" ", [for k in keys(local.sites) : module.site[k].cert])`: {disabled: both},
 		`jsonencode([for k in ["a", "b"] : module.site[k]])`:            {disabled: cert},
-		`jsonencode(keys(module.site["b"]))`:                            {disabled: cert},
+		`jsonencode([module.site["b"], module.site[*].page])`:           {disabled: cert},
+		`jsonencode([module.site["a"], module.site["b"].cert])`:         {disabled: cert},
+		`jsonencode([module.site["b"]])`:                                {disabled: cert},
 		`join(" ", module.site[*].cert)`:                                {disabled: both},
 		`join(" ", [for k in ["b", "z"] : module.site[k].cert])`:        {other: "Invalid index; The given key does not identify an element in this collection value."},
 		`jsonencode(module.site)`:                                       {disabled: both},
@@ -712,6 +800,30 @@ output "cert" { value = file.cert.path }
 		}
 		if got := spec(t, loaded(t, files, Options{Facts: &h}), "file.t")["content"]; got != want.content {
 			t.Errorf("%s: %q, want %q", content, got, want.content)
+		}
+	}
+}
+
+// The for_each of a resource and that of a call say alike what the copies lack.
+func TestForEachOfCopies(t *testing.T) {
+	files := map[string]string{
+		"config/site/main.hcl": "variable \"tls\" {}\nfile \"cert\" {\n when = var.tls\n path = \"/cert\"\n}\noutput \"page\" { value = \"p\" }\noutput \"cert\" { value = file.cert.path }",
+		"config/m/main.hcl":    "variable \"in\" {}\nfile \"x\" {\n path = \"/x\"\n content = jsonencode(var.in)\n}",
+	}
+	const calls = "module \"site\" {\n source = \"./site\"\n for_each = { a = true, b = %s }\n tls = each.value\n}\n"
+	for user, name := range map[string]string{
+		"file \"x\" {\n for_each = module.site\n path = \"/x\"\n content = jsonencode(each.value)\n}": "file.x",
+		"module \"m\" {\n source = \"./m\"\n for_each = module.site\n in = each.value\n}":             "module.m",
+	} {
+		files["config/main.hcl"] = fmt.Sprintf(calls, "false") + user
+		if got := failed(t, files, Options{Facts: testFacts}); !strings.HasSuffix(got, ": "+name+` refers to module.site["b"].file.cert, which is disabled; `) {
+			t.Errorf("%s: %q", name, got)
+		}
+		files["config/main.hcl"] = fmt.Sprintf(calls, "true") + user
+		for _, r := range loaded(t, files, Options{}).Resources {
+			if strings.Contains(r.Address(), name) && !strings.Contains(string(r.Spec), `{\"cert\":\"/cert\",\"page\":\"p\"}`) {
+				t.Errorf("%s: %s", r.Address(), r.Spec)
+			}
 		}
 	}
 }

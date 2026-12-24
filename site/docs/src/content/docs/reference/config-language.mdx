@@ -42,9 +42,9 @@ environment (`TEND_VAR_<name>`), then from `default`.
 | --- | --- |
 | `string`, `number`, `bool` | One value. |
 | `list(string)`, `set(string)`, `map(string)` | Any number of values of one type, which can be any type in this table. |
-| `object({ name = string, port = number })` | A value of its own type for each name. |
+| `object({ name = string, port = number })` | A value of its own type for each name. `optional(number)` marks one that can be left out and is null then. Names that are not in the type are dropped. |
 | `tuple([string, number])` | A value of its own type for each position. |
-| `any` | Any value, and in `list(any)` and the like, any one type. |
+| `any` | Any value, and in `list(any)` and the like, any one type. Text from a flag or the environment stays text. |
 
 ### `locals`
 
@@ -127,7 +127,7 @@ output "service" {
   inner module's output that is one, the output stands for that resource: the
   caller can list it in `depends_on`, `triggered_by` and `triggers`, and read its
   attributes.
-- `depends_on` lists resources that whatever reads the output comes after, next
+- `depends_on` lists resources that whatever uses the output comes after, next
   to those that the value refers to.
 
 In the config that is run, outputs are checked, and nothing reads them.
@@ -185,7 +185,8 @@ that the one for the innermost module.
 
 It is an error while the resource or the module is still in the config, and does
 nothing on a host that has no record of it. A module whose `when` is false counts
-as gone.
+as gone. With `for_each`, that holds for a copy named by its key, such as
+`module.site["shop"]`.
 
 ### Resources
 
@@ -224,6 +225,7 @@ In a shell, quote an address that has a key:
 | `module.<name>.<output>` | An [output](#output) of a module. |
 | `module.<name>.<output>.<attribute>` | An attribute of the resource that the output stands for. |
 | `module.<name>["<key>"].<output>` | An output of one copy of a module with `for_each`. |
+| `module.<name>[*].<output>` | A list of that output of every copy, in the order of the keys. |
 | `each.key`, `each.value` | The current element, in a resource or module with `for_each`. |
 
 A resource is applied after every resource it refers to, also through variables,

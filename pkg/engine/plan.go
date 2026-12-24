@@ -113,7 +113,8 @@ type Plan struct {
 	Changes  []Change  `json:"changes"`
 	Problems []Problem `json:"problems,omitempty"`
 	// Unrecorded lists the resources that need no change on the host, but
-	// whose record an apply updates, such as with a new on_remove.
+	// whose record an apply updates, such as with a new on_remove, or drops:
+	// that of one forgotten by an apply that failed later.
 	Unrecorded []string `json:"unrecorded,omitempty"`
 	// names is for the apply that made the plan: links can change during it.
 	names pathNames
@@ -230,12 +231,10 @@ type planned struct {
 	// is removed.
 	decided func(*state.Record) bool
 	left    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
-	// forgotten holds the paths of what the plan forgets, by all their names:
-	// no removal takes them along. forgot holds the records already forgotten
-	// in this run, which are kept until every removal is done: an apply that
-	// stops before leaves the next one to know what must stay.
+	// forgotten holds the paths of what the plan forgets, or an apply that
+	// failed later did (state.State.Forgotten), by all their names: no removal
+	// takes them along.
 	forgotten []string
-	forgot    []*state.Record
 }
 
 // holds reports whether a resource in the config has path on the host by
@@ -365,10 +364,39 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 		}
 	}
+	// What is forgotten stays on the host: no removal takes it along. A setting
+	// keeps no object, but the files it wrote stay.
+	forgotten := map[string]bool{}
+	for _, rec := range append(slices.DeleteFunc(allRecords(st), func(rec *state.Record) bool { return !forgets(rec) }), st.Forgotten...) {
+		key := rec.Type + " " + rec.ID
+		t, ok := e.Registry[rec.Type]
+		if !ok || c.Declared[key] != nil || e.wasAbsent(rec) {
+			continue
+		}
+		for _, p := range recordPaths(c, t, rec) {
+			if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+				names.mark(forgotten, p)
+			}
+		}
+		if spec, err := t.Decode(rec.Spec); err == nil && !t.IsSetting(c, spec) {
+			c.Declared[key], c.Forgotten[key] = spec, true
+		}
+	}
+	// keepsForgotten reports whether something forgotten is in dir, whose removal
+	// then keeps dir too.
+	keepsForgotten := func(dir string) bool {
+		for p := range forgotten {
+			if names.real[p] == p && strings.HasPrefix(p, names.real[dir]+"/") {
+				return true
+			}
+		}
+		return false
+	}
 	// A path whose record leaves the config, and whose removal deletes it, is
 	// left to that record: a purging directory must not delete it too. A
 	// path that is forgotten is not managed: the record runs first, then the
-	// purge deletes what it left, in the same apply. A path only records
+	// purge deletes what it left, in the same apply. Nor is one whose removal
+	// keeps it for what is forgotten in it. A path only records
 	// leaving the config hold is also in c.Leaving: their removal deletes
 	// it, so it keeps no directory above it in place. Records an item goes on
 	// with have its path, so they add nothing, and neither does one that kept
@@ -383,30 +411,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 	for _, rec := range allRecords(st) {
-		if t, ok := e.Registry[rec.Type]; ok && t.ClaimsPath && !forgets(rec) && !e.wasAbsent(rec) {
-			if !c.Managed[rec.ID] {
-				names.mark(c.Leaving, rec.ID)
-			}
-			names.mark(c.Managed, rec.ID)
-		}
-	}
-	// What is forgotten stays on the host as well: no removal takes
-	// it along. A setting keeps no object, but the files it wrote stay.
-	forgotten := map[string]bool{}
-	for _, rec := range allRecords(st) {
-		key := rec.Type + " " + rec.ID
 		t, ok := e.Registry[rec.Type]
-		if !ok || !forgets(rec) || c.Declared[key] != nil || e.wasAbsent(rec) {
+		if !ok || !t.ClaimsPath || forgets(rec) || e.wasAbsent(rec) || c.Managed[rec.ID] || keepsForgotten(rec.ID) {
 			continue
 		}
-		for _, p := range recordPaths(c, t, rec) {
-			if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
-				names.mark(forgotten, p)
-			}
-		}
-		if spec, err := t.Decode(rec.Spec); err == nil && !t.IsSetting(c, spec) {
-			c.Declared[key], c.Forgotten[key] = spec, true
-		}
+		names.mark(c.Leaving, rec.ID)
+		names.mark(c.Managed, rec.ID)
 	}
 	// What a spec hid when it was last applied is on the host until the
 	// next apply, which the plan's diffs show: it stays hidden while its
@@ -418,7 +428,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// last apply managed them, so drift is read as if it still did (readSince);
 	// declared is what c.Declared lacks of it.
 	kept, declared := map[string]bool{}, map[string]any{}
-	for _, rec := range allRecords(st) {
+	for _, rec := range append(allRecords(st), st.Forgotten...) {
 		t, ok := e.Registry[rec.Type]
 		if !ok {
 			continue
@@ -471,11 +481,15 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		// A path held until now by a record of another type, which leaves
 		// the config: that record goes first. When its removal deletes the
 		// path, what is there now, of the other type, is not read: it will
-		// be gone.
+		// be gone, unless something forgotten in it keeps it.
 		prior := it.prior
-		if prior != nil && !forgets(prior) && !e.wasAbsent(prior) {
+		keeps := prior != nil && keepsForgotten(prior.ID)
+		if prior != nil && !forgets(prior) && !e.wasAbsent(prior) && !keeps {
 			it.live, it.exists = nil, false
 		} else if it.live, it.exists, err = it.typ.Read(c, it.spec); err != nil {
+			if keeps {
+				err = fmt.Errorf("%w: %s leaves the config, but what is forgotten in %s keeps it", err, prior.Address, prior.ID)
+			}
 			return nil, fmt.Errorf("%s: read: %w", addr, err)
 		}
 		if !it.exists {
@@ -826,6 +840,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 	announce(steps[last])
+	for _, rec := range st.Forgotten {
+		if !slices.Contains(p.Unrecorded, rec.Address) {
+			p.Unrecorded = append(p.Unrecorded, rec.Address)
+		}
+	}
 
 	pl := &planned{plan: p, items: items, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, forgotten: slices.Sorted(maps.Keys(forgotten))}
 	if err := e.checkRemovals(c, pl); err != nil {

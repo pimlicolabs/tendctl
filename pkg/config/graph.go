@@ -62,11 +62,14 @@ func (l *loader) addResources(g *graph.Graph, f *frame, s *scope) {
 			if len(all) == 0 {
 				continue
 			}
-			dependsOn := slices.Concat(l.dependencies(f, &n.decl, n.lists.dependsOn), l.inherited(f, s))
 			var triggeredBy []string
 			for _, t := range n.lists.triggeredBy {
 				triggeredBy = append(triggeredBy, l.resolve(f, &n.decl, t).names...)
 			}
+			// What triggers it comes before it, and with an output so does what
+			// that brings along, which does not trigger it.
+			brought := slices.DeleteFunc(l.dependencies(f, &n.decl, n.lists.triggeredBy), func(name string) bool { return slices.Contains(triggeredBy, name) })
+			dependsOn := slices.Concat(l.dependencies(f, &n.decl, n.lists.dependsOn), brought, l.inherited(f, s))
 			for _, r := range all {
 				r.DependsOn = unique(slices.Concat(l.origins(r.from), dependsOn))
 				r.TriggeredBy = unique(slices.Concat(r.TriggeredBy, triggeredBy))
@@ -183,9 +186,9 @@ func (l *loader) missing(f *frame, d *decl, t target) {
 	l.failIn(f.module, errDiag(fmt.Sprintf("%s refers to %s, which does not exist", join(f.module, d.name), join(f.module, t.step.String())), &d.rng))
 }
 
-// dependencies returns the addresses that a depends_on of d stands for. An
-// output brings its own depends_on along, but not when its resource is
-// disabled.
+// dependencies returns the addresses that d comes after because of list, one of
+// its lists. An output brings its own depends_on along, but not when its
+// resource is disabled.
 func (l *loader) dependencies(f *frame, d *decl, list []target) []string {
 	var out []string
 	for _, t := range list {

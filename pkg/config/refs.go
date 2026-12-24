@@ -1,10 +1,11 @@
 package config
 
 import (
+	"slices"
+
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/zclconf/go-cty/cty"
-	"github.com/zclconf/go-cty/cty/convert"
 )
 
 // reference is a variable that an expression reads, and what follows it.
@@ -22,7 +23,8 @@ type reference struct {
 type step struct {
 	// name is the name that it reads, or "" when only evaluation can tell.
 	name string
-	// index is what is between the brackets, or nil.
+	// index is what is between the brackets, or nil. It is unknown when it uses
+	// a variable of a for expression that it is in.
 	index hcl.Expression
 	splat bool
 }
@@ -30,9 +32,7 @@ type step struct {
 // references returns the variables that expr reads, in the order written.
 func references(expr hcl.Expression) []*reference {
 	w := &referenceWalker{at: map[hclsyntax.Node]*reference{}}
-	if n, ok := expr.(hclsyntax.Node); ok {
-		hclsyntax.Walk(n, w) // it returns what w does: nothing
-	}
+	hclsyntax.Walk(expr.(hclsyntax.Node), w) // it returns what w does: nothing
 	return w.found
 }
 
@@ -55,6 +55,8 @@ func (w *referenceWalker) Enter(n hclsyntax.Node) hcl.Diagnostics {
 }
 
 func (w *referenceWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
+	// The calls of a module share its syntax tree, and an earlier one has put
+	// allCopies there.
 	if all, ok := n.(allCopies); ok {
 		n = all.Expression
 	}
@@ -62,10 +64,8 @@ func (w *referenceWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
 	case hclsyntax.ChildScope:
 		w.names = w.names[:len(w.names)-1]
 	case *hclsyntax.ScopeTraversalExpr:
-		for _, names := range w.names {
-			if _, ok := names[n.Traversal.RootName()]; ok {
-				return nil
-			}
+		if w.isLocal(n.Traversal) {
+			return nil
 		}
 		ref := &reference{Traversal: n.Traversal, steps: literalSteps(n.Traversal[1:]), rng: n.SrcRange}
 		w.found = append(w.found, ref)
@@ -77,7 +77,12 @@ func (w *referenceWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
 	case *hclsyntax.RelativeTraversalExpr:
 		w.extend(n, n.Source, literalSteps(n.Traversal)...)
 	case *hclsyntax.IndexExpr:
-		w.extend(n, n.Collection, step{index: n.Key})
+		key := hcl.Expression(n.Key)
+		if slices.ContainsFunc(key.Variables(), w.isLocal) {
+			// Outside the for expression the name can mean something else.
+			key = hcl.StaticExpr(cty.DynamicVal, key.Range())
+		}
+		w.extend(n, n.Collection, step{index: key})
 	case *hclsyntax.SplatExpr:
 		source := n.Source
 		if all, ok := source.(allCopies); ok {
@@ -89,6 +94,15 @@ func (w *referenceWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
 		w.extend(n, source, append([]step{{splat: true}}, w.at[n.Item].steps...)...)
 	}
 	return nil
+}
+
+// isLocal reports whether a variable is one of a for expression that the walk is
+// in.
+func (w *referenceWalker) isLocal(tr hcl.Traversal) bool {
+	return slices.ContainsFunc(w.names, func(names map[string]struct{}) bool {
+		_, ok := names[tr.RootName()]
+		return ok
+	})
 }
 
 // extend makes n the reference that source is, if it is one, and more steps.
@@ -117,8 +131,8 @@ func stepName(step hcl.Traverser) string {
 	case hcl.TraverseAttr:
 		return s.Name
 	case hcl.TraverseIndex:
-		if key, err := convert.Convert(s.Key, cty.String); err == nil && !key.IsNull() {
-			return key.AsString()
+		if s.Key.Type() == cty.String && !s.Key.IsNull() {
+			return s.Key.AsString()
 		}
 	}
 	return ""

@@ -97,7 +97,8 @@ func TestImportIntoModules(t *testing.T) {
 		`import { to = module.site["z"].file.plain }`:                                           line + `42: import of module.site["z"].file.plain, which does not exist`,
 		`import { to = module.site.file.each["z"] }`:                                            `import of module.site.file.each["z"], which does not exist`,
 		`import { to = module.one["z"].file.plain }`:                                            `import of module.one["z"].file.plain, which does not exist`,
-		"import { to = module.one.file.plain.path }":                                            "expected a resource reference",
+		"import { to = module.one.file.plain.path }":                                            "expected the address of a resource",
+		"import { to = module.one.service }":                                                    `expected the address of a resource, such as file.caddyfile or module.site["blog"].file.vhost, not that of an output`,
 		"import {\n to = module.site.cron_job.job\n id = \"y\"\n}":                              "config/main.hcl:19,7-10: module.site has for_each, and an id names one thing: import each instance by its own address",
 		"import {\n to = module.outer.module.in.cron_job.job\n id = \"y\"\n}":                   "module.outer.module.in has for_each, and an id names one thing",
 		"import { to = module.site.file.plain }\nimport { to = module.site[\"a\"].file.plain }": `config/main.hcl:18,1-7: module.site["a"].file.plain is imported twice`,
@@ -142,7 +143,8 @@ func TestRemovedInModules(t *testing.T) {
 		`module.one.file.each["x"]`:    `module.one.file.each["x"] is still in the config`,
 		`module.site.file.each["x"]`:   `module.site.file.each["x"] is still in the config`,
 		"module.one.nope.x":            `config/main.hcl:18,9-26: unknown resource type "nope"`,
-		"module.legacy_site.file.x.id": "expected a resource reference",
+		"module.legacy_site.file.x.id": "expected the address of a resource",
+		"module.one.service":           `expected the address of a resource, such as file.caddyfile or module.site["blog"].file.vhost, not that of an output`,
 	} {
 		src := "removed {\n from = " + from + how
 		if want == "" {

@@ -59,7 +59,7 @@ func listFunc(dir files, doc string, l lister) function.Function {
 			if err != nil {
 				return cty.NilVal, err
 			}
-			entries, err := walk(root, args[1].AsString())
+			entries, err := walk(dir, root, args[1].AsString())
 			if err != nil {
 				return cty.NilVal, err
 			}
@@ -186,8 +186,9 @@ func classEnd(pattern string, i int) int {
 
 // walk lists the regular files, directories and symbolic links under root
 // whose paths relative to it match pattern. It follows no link but root
-// itself, and skips root, FIFOs, sockets and devices.
-func walk(root, pattern string) ([]entry, error) {
+// itself, and skips root, FIFOs, sockets and devices. It reads no directory that
+// dir refuses.
+func walk(dir files, root, pattern string) ([]entry, error) {
 	if err := checkPattern(pattern); err != nil {
 		return nil, err
 	}
@@ -200,7 +201,7 @@ func walk(root, pattern string) ([]entry, error) {
 	}
 	var out []entry
 	real := map[string]bool{".": true} // directories known not to be links
-	err = doublestar.GlobWalk(linkFS{os.DirFS(root), root}, pattern, func(rel string, _ fs.DirEntry) error {
+	err = doublestar.GlobWalk(linkFS{os.DirFS(root), dir, root}, pattern, func(rel string, _ fs.DirEntry) error {
 		if rel == "." {
 			return nil
 		}
@@ -256,16 +257,33 @@ func checkReal(root, dir string, real map[string]bool) error {
 
 // linkFS is os.DirFS(root) whose Stat reports a link it cannot follow
 // (dangling, or a loop) as the link itself, so a pattern naming the link
-// finds it, as a wildcard does.
+// finds it, as a wildcard does. It fails for what is in a directory that files
+// refuses: a pattern can name a link that leads out of a module.
 type linkFS struct {
 	fs.FS
-	root string
+	files files
+	root  string
 }
 
+func (f linkFS) Open(name string) (fs.File, error) {
+	if _, err := f.files.resolve(f.path(name)); err != nil {
+		return nil, err
+	}
+	return f.FS.Open(name)
+}
+
+func (f linkFS) path(name string) string { return filepath.Join(f.root, filepath.FromSlash(name)) }
+
 func (f linkFS) Stat(name string) (fs.FileInfo, error) {
+	if name != "." {
+		// A link itself can be listed wherever it leads.
+		if _, err := f.files.resolve(filepath.Dir(f.path(name))); err != nil {
+			return nil, err
+		}
+	}
 	fi, err := fs.Stat(f.FS, name)
 	if err != nil && fs.ValidPath(name) {
-		if li, lerr := os.Lstat(filepath.Join(f.root, filepath.FromSlash(name))); lerr == nil && li.Mode()&fs.ModeSymlink != 0 {
+		if li, lerr := os.Lstat(f.path(name)); lerr == nil && li.Mode()&fs.ModeSymlink != 0 {
 			return li, nil
 		}
 	}

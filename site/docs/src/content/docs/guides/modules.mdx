@@ -209,6 +209,11 @@ Plan: 1 to delete, 1 to trigger.
 All copies are on one host. Build every path and name in such a module from its
 variables, as `vhost` does, or two copies claim the same thing.
 
+To use something of every copy, make it an output of the module. If `site` had an
+output `url`, `join("\n", module.site[*].url)` would be the list of them, in the
+order of the keys. For the keys as well, use a `for`, which reads all outputs of
+every copy: `[for name, site in module.site : "${name}: ${site.url}"]`.
+
 ## Trigger across the edge
 
 - **Something in a module,** from outside: list an output that is a resource, as

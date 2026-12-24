@@ -106,16 +106,23 @@ func (f files) resolve(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if rel, err := filepath.Rel(f.within, real); err != nil || !filepath.IsLocal(rel) {
+	if !isIn(f.within, real) {
 		return "", fmt.Errorf("%s is outside the directory of the module, %s, and a module reads only its own files: pass the content in from the call", path, f.dir)
 	}
 	return real, nil
 }
 
+// isIn reports whether path is dir or in it, both without links.
+func isIn(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
 // realPath returns the absolute path without links that path leads to. As when
 // it is opened, a .. goes up from where the links before it lead, the working
 // directory's included, so path is not cleaned before. Where path stops to
-// exist, the rest is taken as it is.
+// exist, the rest is taken as it is. A link is not: opening it can lead to what
+// has no path, such as a pipe behind /dev/stdin.
 func realPath(path string) (string, error) {
 	if !filepath.IsAbs(path) {
 		wd, err := os.Getwd()
@@ -128,7 +135,11 @@ func realPath(path string) (string, error) {
 	if err == nil || path == "/" {
 		return real, err
 	}
-	parent, name := filepath.Split(strings.TrimRight(path, "/"))
+	path = strings.TrimRight(path, "/")
+	if to, lerr := os.Readlink(path); lerr == nil {
+		return "", fmt.Errorf("%s is a link to %s: %w", path, to, err)
+	}
+	parent, name := filepath.Split(path)
 	real, err = realPath(parent)
 	return filepath.Join(real, name), err
 }

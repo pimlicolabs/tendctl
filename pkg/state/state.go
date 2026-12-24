@@ -74,6 +74,10 @@ type State struct {
 	Resources map[string]*Record `json:"resources"`
 	// Deposed holds records that were replaced and still need deleting.
 	Deposed []*Record `json:"deposed,omitempty"`
+	// Forgotten holds the records that an apply forgot, until it is done. tend
+	// manages none of them any more, but an apply that stops before leaves the
+	// next one to know what no removal may take along.
+	Forgotten []*Record `json:"forgotten,omitempty"`
 	// Imports maps the addresses that `tend import` named, and the next
 	// apply takes over, to the import's ID.
 	Imports map[string]string `json:"imports,omitempty"`
@@ -91,11 +95,12 @@ func (s Store) path() string { return filepath.Join(s.Dir, "state.json") }
 func (s Store) journal() string { return filepath.Join(s.Dir, "state.journal") }
 
 // change is one line of the journal: the records it sets, nil for one it
-// removes, and the deposed records after it.
+// removes, and the deposed and the forgotten records after it.
 type change struct {
 	Serial    int                `json:"serial"`
 	Resources map[string]*Record `json:"resources"`
 	Deposed   []*Record          `json:"deposed"`
+	Forgotten []*Record          `json:"forgotten,omitempty"`
 }
 
 // DataDir is where resource types keep records of their own that reading
@@ -161,16 +166,16 @@ func (s Store) replay(st *State) error {
 				st.Resources[addr] = rec
 			}
 		}
-		st.Serial, st.Deposed = ch.Serial, ch.Deposed
+		st.Serial, st.Deposed, st.Forgotten = ch.Serial, ch.Deposed, ch.Forgotten
 	}
 }
 
 // Commit saves the records at addrs as st holds them, removed when st has
-// none, and st's deposed records, by appending them to the journal: saving
-// after each resource costs what changed, not the whole state.
+// none, and st's deposed and forgotten records, by appending them to the
+// journal: saving after each resource costs what changed, not the whole state.
 func (s Store) Commit(st *State, addrs ...string) error {
 	st.Serial++
-	ch := change{Serial: st.Serial, Resources: map[string]*Record{}, Deposed: st.Deposed}
+	ch := change{Serial: st.Serial, Resources: map[string]*Record{}, Deposed: st.Deposed, Forgotten: st.Forgotten}
 	for _, a := range addrs {
 		ch.Resources[a] = st.Resources[a]
 	}

@@ -9,7 +9,6 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
-	"github.com/zclconf/go-cty/cty"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -58,10 +57,10 @@ func (l *loader) declareOutput(name string, d decl, def *hcl.Block) *output {
 	if d.scope.call == nil {
 		d.name = "output." + name
 	}
-	o := &output{decl: d, label: name, value: hcl.StaticExpr(cty.DynamicVal, def.DefRange)}
+	o := &output{decl: d, label: name}
 	body, diags := def.Body.Content(outputSchema)
 	l.fail(diags...)
-	if a, ok := body.Attributes["value"]; ok {
+	if a, ok := body.Attributes["value"]; ok { // the error above ends the load
 		o.value = a.Expr
 	}
 	o.dependsOn = body.Attributes["depends_on"]
@@ -83,13 +82,11 @@ func (l *loader) declareCall(c *moduleCall, def *hcl.Block) {
 	if a, ok := c.meta["triggered_by"]; ok {
 		fail(a.Range, "%s cannot take triggered_by: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [%s.service]", name, c.name)
 	}
-	if body, ok := def.Body.(*hclsyntax.Body); ok {
-		for _, b := range body.Blocks {
-			if b.Type == "lifecycle" {
-				fail(b.DefRange(), "%s cannot take lifecycle: set it in the resources of the module", name)
-			} else {
-				fail(b.TypeRange, "Unexpected %q block: the call of a module takes none", b.Type)
-			}
+	for _, b := range def.Body.(*hclsyntax.Body).Blocks {
+		if b.Type == "lifecycle" {
+			fail(b.DefRange(), "%s cannot take lifecycle: set it in the resources of the module", name)
+		} else {
+			fail(b.TypeRange, "Unexpected %q block: the call of a module takes none", b.Type)
 		}
 	}
 
@@ -98,14 +95,22 @@ func (l *loader) declareCall(c *moduleCall, def *hcl.Block) {
 		return
 	}
 	c.body = l.declareScope(m, c)
+}
+
+// checkInputs checks that c sets the variables of its module. What they are is
+// known once the module is read without errors.
+func (l *loader) checkInputs(c *moduleCall) {
+	fail := func(rng hcl.Range, format string, args ...any) {
+		l.failIn(c.scope.path, errDiag(fmt.Sprintf(format, args...), &rng))
+	}
 	for _, a := range inOrder(c.inputs) {
 		if c.body.vars[a.Name] == nil {
-			fail(a.NameRange, "%s has no variable %q: %s", name, a.Name, listed("its variables are", "it has none", c.body.vars))
+			fail(a.NameRange, "%s has no variable %q: %s", c.path(), a.Name, listed("its variables are", "it has none", c.body.vars))
 		}
 	}
 	for _, v := range slices.Sorted(maps.Keys(c.body.vars)) {
 		if c.inputs[v] == nil && c.body.vars[v].byDefault == nil {
-			fail(c.rng, "%s must set the variable %q, which has no default", name, v)
+			fail(c.rng, "%s must set the variable %q, which has no default", c.path(), v)
 		}
 	}
 }
@@ -152,7 +157,11 @@ func (l *loader) openModule(c *moduleCall) *module {
 	}
 	m, ok := l.modules[dir.real]
 	if !ok {
-		m = l.readModule([]*directory{dir}, moduleFunctions)
+		if err := dir.closed(); err != nil {
+			fail("the source of %s: %v", c.path(), err)
+		} else {
+			m = l.readModule([]*directory{dir}, moduleFunctions)
+		}
 		l.modules[dir.real] = m
 	}
 	return m
@@ -185,10 +194,7 @@ func (c *moduleCall) wayBack(dir *directory) []string {
 // checkModule reports what a file of a module cannot have though a config can,
 // and returns the schema to read the rest with.
 func (l *loader) checkModule(m *module, f *source) *hcl.BodySchema {
-	body, ok := f.Body.(*hclsyntax.Body)
-	if !ok {
-		return m.schema
-	}
+	body := f.Body.(*hclsyntax.Body)
 	l.fail(envCalls(body)...)
 	schema := *m.schema
 	for _, b := range body.Blocks {

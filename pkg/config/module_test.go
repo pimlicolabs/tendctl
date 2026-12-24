@@ -335,6 +335,23 @@ output "x" { value = file.x }
 	}
 }
 
+// TestMistakeInAModuleFile: a file of a module that cannot be read says nothing
+// about the variables of the module, so nor does the call.
+func TestMistakeInAModuleFile(t *testing.T) {
+	const call = "module \"m\" {\n source = \"./m\"\n a = 1\n}"
+	for src, want := range map[string]string{
+		"file \"x\" {\n path = \"/x\"\nvariable \"a\" {}\n":         "config/m/main.hcl:1,10-11: Unclosed configuration block",
+		"variable \"a\" {}\nvariable \"source\" {}":                 `config/m/main.hcl:2,1-18: a module cannot have the variable "source"`,
+		"variable \"a\" {}\nvariable \"b\" {\n defualt = 1\n}":      "config/m/main.hcl:3,2-9: Unsupported argument",
+		"variable \"a\" {}\nvariable \"b\" {}\nlocals { v = 3.10 }": "config/m/main.hcl:3,14-18: 3.10 is a number",
+	} {
+		got := failed(t, map[string]string{"config/main.hcl": call, "config/m/main.hcl": src}, Options{Facts: testFacts})
+		if !strings.HasPrefix(got, want) || strings.Contains(got, "\n") {
+			t.Errorf("%q, want only %q", got, want)
+		}
+	}
+}
+
 // TestMistakeInEveryCopy: one mistake in a module is reported once, however many
 // copies and calls have it, and for the first of them. Two are two.
 func TestMistakeInEveryCopy(t *testing.T) {
@@ -420,6 +437,7 @@ func TestModuleErrors(t *testing.T) {
 		"variable triggers":    {"variable \"triggers\" {}", `a module cannot have the variable "triggers"`},
 		"variable lifecycle":   {"variable \"lifecycle\" {}", `a module cannot have the variable "lifecycle"`},
 		"caller's variable":    {"file \"x\" {\n path = \"/${var.outer}\"\n}", at + `2,16-22: Unsupported attribute`},
+		"a variable in a list": {"variable \"service\" { default = 1 }\nfile \"x\" {\n path = \"/x\"\n triggers = [var.service]\n}", at + `4,14-25: var.service is a value, not a resource: to name something outside the module, set depends_on or triggers on its call`},
 		"caller's local":       {"locals { x = local.outer }", at + `1,14-25: reference to undeclared local "outer"`},
 		"caller's resource":    {"file \"x\" {\n path = file.outer.path\n}", at + `2,9-24: reference to undeclared resource file.outer`},
 		"caller's module":      {"file \"x\" {\n path = module.m.x\n}", at + `2,9-19: reference to undeclared module "m"`},
@@ -461,7 +479,15 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 		"config/secret":         "secret",
 		"config/secrets/c.txt":  "c",
 	})
-	for link, to := range map[string]string{"link": "real", "real/out": "../secret", "real/outdir": "../secrets", "real/in": "sub/b.txt", "real/indir": "sub", "real/dangling": "nowhere", "real/gone": "../nowhere/x"} {
+	// A pipe that tend has open has no path.
+	pipe, end, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pipe.Close()
+	fmt.Fprint(end, "secret")
+	end.Close()
+	for link, to := range map[string]string{"link": "real", "real/out": "../secret", "real/outdir": "../secrets", "real/in": "sub/b.txt", "real/indir": "sub", "real/dangling": "nowhere", "real/pipe": fmt.Sprintf("/dev/fd/%d", pipe.Fd()), "real/gone": "../nowhere/x", "real/sub/up": "../../secrets"} {
 		if err := os.Symlink(to, filepath.Join(dir, "config", link)); err != nil {
 			t.Fatal(err)
 		}
@@ -503,12 +529,95 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 			t.Errorf("%s: %s", expr, errs)
 		}
 	}
+	for expr := range all {
+		want := fmt.Sprintf("config/real/pipe is a link to /dev/fd/%d: ", pipe.Fd())
+		if got, errs := run(expr, "pipe"); !strings.Contains(errs, want) {
+			t.Errorf("%s of a pipe: %s%s, want %s", expr, got, errs, want)
+		}
+	}
 	if got, errs := run(`fileset("sub", var.path)`, "../**"); !strings.Contains(errs, "must not have . or .. segments") {
 		t.Errorf("a pattern that leads out: %s%s", got, errs)
 	}
-	if got, errs := run(`fileset(".", var.path)`, "outdir/*"); !strings.Contains(errs, "is a symbolic link") {
-		t.Errorf("a pattern through a link: %s%s", got, errs)
+	for _, fn := range []string{"fileset", "dirset", "symlinkset"} {
+		// Whether it matches something there or not.
+		for _, pattern := range []string{"outdir/*", "outdir/nope", "outdir/**", "outdir/*/x", "{nope,outdir}/c.txt", "indir/../outdir/c.txt", "sub/up/*"} {
+			want := "is outside the directory of the module, config/real, and a module reads only its own files: pass the content in from the call"
+			if strings.Contains(pattern, "..") {
+				want = "must not have . or .. segments"
+			}
+			if got, errs := run(fn+`(".", var.path)`, pattern); !strings.Contains(errs, want) {
+				t.Errorf("%s through a link, %s: %s%s", fn, pattern, got, errs)
+			}
+		}
+		if got, errs := run(fn+`(".", var.path)`, "indir/*"); !strings.Contains(errs, "config/real/indir is a symbolic link: point path at its target instead") {
+			t.Errorf("%s through a link in the module: %s%s", fn, got, errs)
+		}
 	}
+	for _, pattern := range []string{"*", "o*", "{out,outdir,dangling,gone}", "**"} {
+		if got, errs := run(`symlinkset(".", var.path)`, pattern); errs != "" || !strings.Contains(got, `"out":"../secret","outdir":"../secrets"`) {
+			t.Errorf("links that lead out, %s: %s%s", pattern, got, errs)
+		}
+	}
+}
+
+// TestLinksToConfigFiles: a config file of a module can be a link to another file
+// of it, and not to one elsewhere, whose text errors would show. The config that
+// is run reads what it links to.
+func TestLinksToConfigFiles(t *testing.T) {
+	pipe, end, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pipe.Close()
+	fmt.Fprint(end, "s3cret")
+	end.Close()
+	const calls = "module \"m\" { source = \"./m\" }\nmodule \"again\" { source = \"./m\" }\n"
+	for to, want := range map[string]string{
+		"sub/in.hcl":                         "",
+		"../secret.env":                      "leads out",
+		"../secret.hcl":                      "leads out",
+		"/proc/self/environ":                 "leads out",
+		fmt.Sprintf("/dev/fd/%d", pipe.Fd()): fmt.Sprintf("m/x.hcl is a link to /dev/fd/%d: ", pipe.Fd()),
+		"nowhere":                            "m/x.hcl is a link to nowhere: ",
+	} {
+		dir := write(t, map[string]string{
+			"config/main.hcl":     calls,
+			"config/m/main.hcl":   "file \"x\" { path = \"/x\" }",
+			"config/m/sub/in.hcl": "locals { token = \"in\" }",
+			"config/secret.env":   "TOKEN=s3cret",
+			"config/secret.hcl":   "locals { token = \"s3cret\" }",
+		})
+		if err := os.Symlink(to, filepath.Join(dir, "config/m/x.hcl")); err != nil {
+			t.Fatal(err)
+		}
+		if want == "leads out" {
+			want = "main.hcl:1,23-28: the source of module.m: m/x.hcl is a link that leads out of the module's directory, and a module reads only its own files; "
+		}
+		if got := diags(t, filepath.Join(dir, "config"), Options{Facts: testFacts}); !strings.Contains(got, want) || want == "" && got != "" || strings.Contains(got, "s3cret") || strings.Contains(got, "\n") {
+			t.Errorf("%s: %q, want only %q", to, got, want)
+		}
+	}
+	dir := write(t, map[string]string{"config/a.hcl": "file \"x\" { path = \"/x\" }", "shared.hcl": "file \"y\" { path = \"/y\" }"})
+	if err := os.Symlink("../shared.hcl", filepath.Join(dir, "config/b.hcl")); err != nil {
+		t.Fatal(err)
+	}
+	if got := diags(t, filepath.Join(dir, "config"), Options{Facts: testFacts}); got != "" {
+		t.Error(got)
+	}
+}
+
+// TestDirectoryAfterALink: the names in a config directory are those of the
+// files that are read, also when its path goes through a link and up again.
+func TestDirectoryAfterALink(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": "file \"here\" { path = \"/here\" }", "real/other.hcl": "file \"there\" { path = \"/there\" }", "real/sub/x": ""})
+	if err := os.Symlink("real/sub", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	g, errs := load(t, Options{Dirs: []string{dir + "/link/.."}, Facts: testFacts})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	same(t, "addresses", addresses(g), []string{"file.here"})
 }
 
 // TestLinkedWorkingDirectory: a .. in the path of a config goes up from where
@@ -574,6 +683,9 @@ output "path" { value = directory.d[var.name].path }
 `,
 	}
 	// Only the variables of the config that is run are set from outside.
+	if got := failed(t, files, Options{Vars: map[string]string{"top": "/nope"}}); got != `config/main.hcl:4,1-13: a value was given for variable "top" of module.app: set it in the call, since --var is for the variables of the config that is run; ` {
+		t.Error(got)
+	}
 	g := loaded(t, files, Options{Vars: map[string]string{"name": "x"}, EnvVars: map[string]string{"top": "/nope"}})
 	same(t, "edges", edges(g), []string{
 		`module.app.module.part["x"].file.top: file.top |`,
@@ -689,20 +801,50 @@ import { to = module.site[%[2]s].file.x }
 	}
 }
 
-// Each directory is read once, however often it is called.
+// TestModuleIsReadOnce: a directory is read once, however often it is called and
+// whatever the path that leads to it, so a mistake in it shows once.
 func TestModuleIsReadOnce(t *testing.T) {
-	files := map[string]string{"config/m/main.hcl": "file \"x\" { path = \"/x\" }"}
-	var main strings.Builder
-	for i := range 5 {
-		fmt.Fprintf(&main, "module \"m%d\" { source = \"./m\" }\n", i)
-	}
-	files["config/main.hcl"] = main.String()
-	dir := write(t, files)
-	res, errs := Load(Options{Dirs: []string{filepath.Join(dir, "config")}, Facts: testFacts})
-	if errs == nil && res.Graph == nil {
-		t.Fatal("no graph")
-	}
-	if len(res.Files) != 2 {
+	dir := write(t, map[string]string{
+		"config/main.hcl":   "module \"a\" { source = \"./m\" }\nmodule \"b\" { source = \"./m\" }",
+		"config/n/main.hcl": "module \"c\" { source = \"../m\" }",
+		"config/m/main.hcl": "locals { v = 3.10 }",
+	})
+	t.Chdir(dir)
+	res, errs := Load(Options{Dirs: []string{"config", filepath.Join(dir, "config/n")}, Facts: testFacts})
+	if len(res.Files) != 3 {
 		t.Errorf("read %d files", len(res.Files))
+	}
+	if errs == nil || strings.Count(errs.Error(), "3.10 is a number") != 1 {
+		t.Errorf("want one error: %v", errs)
+	}
+}
+
+// TestSplatInAModuleCalledTwice: the calls of a module share what is read from
+// its files, and each has copies of its own to go over.
+func TestSplatInAModuleCalledTwice(t *testing.T) {
+	g := loaded(t, map[string]string{
+		"config/main.hcl": "module \"one\" {\n source = \"./outer\"\n in = \"one\"\n}\nmodule \"two\" {\n source = \"./outer\"\n in = \"two\"\n}",
+		"config/outer/main.hcl": `
+variable "in" {}
+module "inner" {
+  source   = "../inner"
+  for_each = ["x", "y"]
+  path     = "/${var.in}-${each.key}"
+}
+file "all" {
+  path    = "/${var.in}"
+  content = join(" ", module.inner[*].path)
+}
+`,
+		"config/inner/main.hcl": "variable \"path\" {}\nfile \"f\" { path = var.path }\noutput \"path\" { value = file.f.path }",
+	}, Options{})
+	same(t, "edges", edges(g), []string{
+		`module.one.file.all: module.one.module.inner["x"].file.f module.one.module.inner["y"].file.f |`,
+		`module.two.file.all: module.two.module.inner["x"].file.f module.two.module.inner["y"].file.f |`,
+	})
+	for _, name := range []string{"one", "two"} {
+		if got, want := spec(t, g, "module."+name+".file.all")["content"], fmt.Sprintf("/%[1]s-x /%[1]s-y", name); got != want {
+			t.Errorf("%s: %v, want %s", name, got, want)
+		}
 	}
 }
