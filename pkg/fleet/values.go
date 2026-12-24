@@ -167,11 +167,12 @@ func (v Value) String() string {
 }
 
 // json returns a value that is wholly known as JSON, with the characters &, <
-// and > as they are, which cty escapes.
+// and > as they are, which cty escapes. JSON has no infinite numbers: a fleet
+// file cannot give one, but the default of a config's variable can.
 func (v Value) json() string {
 	raw, err := ctyjson.Marshal(v.Value, v.Type())
 	if err != nil {
-		panic(err) // no expression makes a value without a JSON form
+		return "(not finite)"
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber() // keeps every digit

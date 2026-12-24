@@ -420,10 +420,27 @@ func (r *reader) values(b block) map[string]Value {
 			rng = expr.Range()
 		}
 		value := newValue(v.WithMarks(marks), rng)
+		if !finite(value.Value) {
+			r.errorf(rng, "vars.%s has a number that is not finite", name)
+			continue
+		}
 		value.From = b.name
 		out[name] = value
 	}
 	return out
+}
+
+// finite reports whether v, which has no marks, holds no infinite number, such
+// as 1/0. Nothing can write one as JSON.
+func finite(v cty.Value) bool {
+	ok := true
+	cty.Walk(v, func(_ cty.Path, v cty.Value) (bool, error) {
+		if v.IsKnown() && !v.IsNull() && v.Type() == cty.Number && v.AsBigFloat().IsInf() {
+			ok = false
+		}
+		return ok, nil
+	})
+	return ok
 }
 
 // valueRanges returns where the values of an object are written, by name, or
