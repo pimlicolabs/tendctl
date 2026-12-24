@@ -264,6 +264,11 @@ type Import struct {
 // two (n is 0) when specs[0] cannot share the work. The Create of each still
 // runs in its turn: it finds the resource there, says so, and does the rest.
 //
+// Between them may be resources of the type that were there when the plan was
+// made, just as the config wants them. Their turn comes after CreateBatch,
+// and their Create must change nothing on the host: Read and Desired said
+// that there is nothing to change.
+//
 // With an error, some of the n may be there and some not, and the Create of
 // each makes what is missing by itself, so that the resource at fault is the
 // one that fails. The error ends the apply only when the run was stopped, so

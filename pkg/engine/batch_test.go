@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -186,17 +187,70 @@ func TestBatchEndsAtDependentOnBlock(t *testing.T) {
 	}
 }
 
-// TestBatchEndsAtAdopted: what was there before the apply stays out of a
-// batch, and is adopted.
-func TestBatchEndsAtAdopted(t *testing.T) {
-	f := batchFixture(t, nil)
-	f.host["c"] = "v"
-	f.apply(kvs(t, "a=v b=v c=v d=v e=v")...)
-	if got := strings.Join(f.calls, ", "); got != "batch a+b, finish a, finish b, finish c, batch d+e, finish d, finish e" {
-		t.Errorf("calls %s", got)
+// TestBatchPassesAdopted: what was there before the apply stays out of a
+// batch, and is adopted. As the config wants it, it does not end the batch,
+// which is of those around it: most packages of a config are on a new host,
+// between those that are not. One to change ends it, and so does one that
+// would be the first.
+func TestBatchPassesAdopted(t *testing.T) {
+	for _, tc := range []struct{ name, host, config, calls string }{
+		{"as wanted", "c=v", "a=v b=v c=v d=v e=v", "batch a+b+d+e, finish a, finish b, finish c, finish d, finish e"},
+		{"several", "b=v d=v", "a=v b=v c=v d=v e=v", "batch a+c+e, finish a, finish b, finish c, finish d, finish e"},
+		{"to change", "c=old", "a=v b=v c=v d=v e=v", "batch a+b, finish a, finish b, finish c, batch d+e, finish d, finish e"},
+		{"first", "a=v", "a=v b=v c=v", "finish a, batch b+c, finish b, finish c"},
+		{"between two", "b=v", "a=v b=v c=v", "batch a+c, finish a, finish b, finish c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := batchFixture(t, nil)
+			adopted := kvs(t, tc.host)
+			for _, r := range adopted {
+				var s kvSpec
+				if err := json.Unmarshal(r.Spec, &s); err != nil {
+					t.Fatal(err)
+				}
+				f.host[s.Key] = s.Value
+			}
+			var started []string
+			f.engine.OnEvent = func(ev Event) {
+				if ev.Kind == "start" {
+					started = append(started, ev.Address)
+				}
+			}
+			p := f.apply(kvs(t, tc.config)...)
+			if got := strings.Join(f.calls, ", "); got != tc.calls {
+				t.Errorf("calls\n got %s\nwant %s", got, tc.calls)
+			}
+			var planned []string
+			for _, ch := range p.Changes {
+				planned = append(planned, ch.Address)
+			}
+			if !slices.Equal(started, planned) {
+				t.Errorf("started %q, planned %q", started, planned)
+			}
+			for _, r := range kvs(t, tc.config) {
+				want := state.Owned
+				if slices.ContainsFunc(adopted, func(a graph.Resource) bool { return a.Address() == r.Address() }) {
+					want = state.Adopted
+				}
+				if own := f.ownership(r.Address()); own != want {
+					t.Errorf("%s is %s, want %s", r.Address(), own, want)
+				}
+			}
+		})
 	}
-	if own := f.ownership("kv.c"); own != state.Adopted {
-		t.Errorf("kv.c is %s", own)
+}
+
+// TestBatchEndsAtDependentOnAdopted: a resource waits for what it depends on
+// through one that is only adopted, too.
+func TestBatchEndsAtDependentOnAdopted(t *testing.T) {
+	f := batchFixture(t, nil)
+	f.host["b"] = "v"
+	rs := kvs(t, "a=v b=v c=v d=v")
+	rs[1].DependsOn = []string{"kv.a"}
+	rs[2].DependsOn = []string{"kv.b"}
+	f.apply(rs...)
+	if got := strings.Join(f.calls, ", "); got != "create a, finish b, batch c+d, finish c, finish d" {
+		t.Errorf("calls %s", got)
 	}
 }
 

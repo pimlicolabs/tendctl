@@ -183,9 +183,9 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			return pl.plan, err
 		}
 	}
-	// batch holds the items that were made in one go with the one Apply is
-	// at, and have no record yet: that one, then those whose turn is still to
-	// come. made says that all of them were.
+	// batch holds the items that were made in one go and have no record yet,
+	// in the order of their turns: the one Apply is at, or one whose turn is
+	// still to come. made says that all of them were.
 	var batch []*item
 	made := false
 	// unplanned holds the resources that recheck gave a change.
@@ -217,7 +217,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			}
 			continue
 		}
-		batched := len(batch) > 0
+		batched := len(batch) > 0 && batch[0] == it
 		// What a batch made is there: its own Create only finishes it.
 		if !batched || !made {
 			if err := before(addr); err != nil {
@@ -225,7 +225,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			}
 		}
 		e.emit(Event{Kind: "start", Address: addr, Action: it.change.Action})
-		if next := pl.batch(i); !batched && len(next) > 1 {
+		if next := pl.batch(i); len(batch) == 0 && len(next) > 1 {
 			specs := make([]any, len(next))
 			for j, n := range next {
 				specs[j] = n.spec
@@ -243,7 +243,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		if err := e.applyItem(c, st, pl, it, changed); err != nil {
 			return pl.plan, stop(failed(addr, err))
 		}
-		if len(batch) > 0 {
+		if batched || len(batch) > 0 && batch[0] == it {
 			batch = batch[1:]
 		}
 		it.there = true
@@ -337,9 +337,12 @@ func drop(st *state.State, rec *state.Record) {
 // batch returns the items from pl.items[i] on that a resource.Batcher type may
 // make in one go: resources of its type to create, none of them there. Nothing
 // the apply does to the host comes between them: they end at a removal, at
-// another type's resource and at any other change. None depends on another,
-// also not through an unchanged one: what a resource depends on is done
-// before it, such as a package that brings the repository of the next.
+// another type's resource and at any other change. One of the type that is
+// there as the config wants it is no such change: the apply only records it,
+// as most of the packages a config lists are on a new host. None depends on
+// another, also not through one that stays as it is: what a resource depends
+// on is done before it, such as a package that brings the repository of the
+// next.
 func (pl *planned) batch(i int) []*item {
 	first := pl.items[i]
 	if !first.typ.Batches() {
@@ -357,7 +360,7 @@ func (pl *planned) batch(i int) []*item {
 			break
 		}
 		after := slices.ContainsFunc(deps(it.res), func(addr string) bool { return waits[addr] })
-		if it.change == nil {
+		if it.change == nil || j > 0 && it.recordsOnly() {
 			if after {
 				wait(it)
 			}
@@ -373,6 +376,13 @@ func (pl *planned) batch(i int) []*item {
 		wait(it)
 	}
 	return items
+}
+
+// recordsOnly reports whether the item's change is to record what is on the
+// host as the config wants it: nothing of it reaches the host.
+func (it *item) recordsOnly() bool {
+	return it.exists && it.rec == nil && it.claim == nil && it.deleteFirst == nil &&
+		it.change.Action == Create && len(diff(it.live, it.desired, nil)) == 0
 }
 
 // keep records the items of a batch that are on the host by now, when the
