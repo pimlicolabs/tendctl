@@ -859,7 +859,7 @@ func TestHostsEntrySurvivesReboot(t *testing.T) {
 	})
 }
 
-// Without /etc/hosts, an entry makes it; other names, which replace the
+// Without /etc/hosts, an entry makes it; more names, which replace the
 // entry, keep it, and the last entry's removal deletes it.
 func TestHostsEntryMissingFile(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
@@ -869,7 +869,7 @@ func TestHostsEntryMissingFile(t *testing.T) {
 			plan  string
 		}{
 			{[]string{"mf1.tend.test"}, "hosts_entry.mf:create"},
-			{[]string{"mf1.tend.test", "mf2.tend.test"}, "hosts_entry.mf:replace"},
+			{[]string{"mf1.tend.test", "mf2.tend.test"}, "hosts_entry.mf:replace(adopt)"},
 		} {
 			if got := summary(h.apply(h.graph(heEntry("mf", "10.0.0.170", step.names...)))); got != step.plan {
 				t.Fatalf("got %s, want %s", got, step.plan)
