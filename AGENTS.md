@@ -11,3 +11,5 @@
 - Propose best practices, even when they require refactoring.
 
 Before you add or change a resource type, read [CONTRIBUTING.md](CONTRIBUTING.md): the rules the types share.
+
+Before you add or run an end-to-end test, read [e2e/README.md](e2e/README.md): where a test runs, which command to use, and how to read its result.

@@ -150,7 +150,8 @@ One cause reads the same in every type:
 Unit tests touch no host: what `Normalize` accepts and rejects, every parser and command
 builder. End-to-end tests are named `Test<Type>...`, which `-run` picks by; types of one
 tool can share a file (`git_test.go`, `systemd_test.go`). They check the plan and the
-host, through its own tools. Every type needs, on each family it supports:
+host, through its own tools. [e2e/README.md](e2e/README.md) says how to write and run
+them. Every type needs, on each family it supports:
 
 - create, then an empty plan; an update; a change by hand that shows as drift;
 - removal: a created one is deleted; an adopted one fails the plan, goes with `"delete"`
