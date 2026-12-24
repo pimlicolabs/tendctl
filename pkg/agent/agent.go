@@ -4,6 +4,8 @@
 package agent
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
@@ -30,8 +33,8 @@ type Input struct {
 	Approved *engine.Plan `json:"approved,omitempty"`
 	// Import is what the import command makes tend's own.
 	Import graph.Import `json:"import"`
-	// Providers are the binaries of the graph's providers. Each is next to
-	// the input file, under the name ProviderFile gives.
+	// Providers are the binaries of the graph's providers. Each is in the
+	// directory Run is given, under the name ProviderFile gives.
 	Providers []provider.Binary `json:"providers,omitempty"`
 }
 
@@ -96,39 +99,61 @@ var ErrInputEnded = errors.New("the agent's input ended")
 func whileOpen(ctx context.Context, in io.Reader) context.Context {
 	ctx, cancel := context.WithCancelCause(ctx)
 	go func() {
-		// All it can hold is the sudo password, when sudo asked for none.
+		// Nothing more is sent on it.
 		io.Copy(io.Discard, in)
 		cancel(ErrInputEnded)
 	}()
 	return ctx
 }
 
-// Run executes "plan", "apply" or "import" with the input file at inputPath,
-// which it deletes once read.
+// InputLine is the line that carries an agent's input to it: raw, the Input
+// as JSON, after mark, which the agent is started with.
+func InputLine(mark string, raw []byte) []byte {
+	return slices.Concat([]byte(mark), []byte(" "), raw, []byte("\n"))
+}
+
+// readInput returns the input of the InputLine with mark. A line before it is
+// the sudo password, when sudo asked for none: no password is the mark of
+// this run.
+func readInput(in *bufio.Reader, mark string) ([]byte, error) {
+	for {
+		line, err := in.ReadBytes('\n')
+		if err != nil {
+			return nil, fmt.Errorf("%w: nothing was changed", ErrInputEnded)
+		}
+		if raw, ok := bytes.CutPrefix(line, []byte(mark+" ")); ok {
+			return raw, nil
+		}
+	}
+}
+
+// Run executes "plan", "apply" or "import" with the input that in brings in
+// the InputLine with mark: it can hold secrets, and so is in no file and no
+// argument on the host. The providers' binaries are in dir.
 //
-// The controller keeps in open for as long as the run is to go on. It closes
-// it to stop the run, and in ends as well when the controller dies or the
-// connection breaks: a run nobody waits for does not go on, holding the
-// host's lock. This needs no process ID, which could name another process by
-// the time a signal arrives, and no second command on the host.
-func Run(ctx context.Context, command, inputPath string, in io.Reader, w io.Writer) error {
+// The controller keeps in open after that line for as long as the run is to
+// go on. It closes it to stop the run, and in ends as well when the controller
+// dies or the connection breaks: a run nobody waits for does not go on,
+// holding the host's lock. This needs no process ID, which could name another
+// process by the time a signal arrives, and no second command on the host.
+func Run(ctx context.Context, command, dir, mark string, in io.Reader, w io.Writer) error {
 	hostEnv()
-	ctx = whileOpen(ctx, in)
 	// Once the connection is broken, writing to it must fail, not kill the
 	// agent while it stops. Ignoring the signal instead would make every
 	// command the agent runs ignore it.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
-	raw, err := os.ReadFile(inputPath)
-	os.Remove(inputPath)
+	rest := bufio.NewReader(in)
+	raw, err := readInput(rest, mark)
 	if err != nil {
-		return send(w, Message{Error: fmt.Sprintf("read input: %v", err)})
+		return send(w, Message{Error: err.Error(), Stopped: true})
 	}
+	ctx = whileOpen(ctx, rest)
 	var input Input
 	if err := json.Unmarshal(raw, &input); err != nil {
 		return send(w, Message{Error: fmt.Sprintf("parse input: %v", err)})
 	}
 	for i, b := range input.Providers {
-		input.Providers[i].Path = filepath.Join(filepath.Dir(inputPath), ProviderFile(b.SHA256))
+		input.Providers[i].Path = filepath.Join(dir, ProviderFile(b.SHA256))
 	}
 	e := &engine.Engine{
 		Registry:  resources.Registry(),

@@ -1,9 +1,12 @@
 package agent
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"io"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -29,11 +32,29 @@ func TestHostEnv(t *testing.T) {
 	}
 }
 
+// TestReadInput: the input is the line with the run's mark, also after a
+// password that sudo left, and a run stopped before that line changes nothing.
+func TestReadInput(t *testing.T) {
+	line := string(InputLine("m4rk", []byte(`{"graph":{}}`)))
+	for _, tc := range []struct{ name, in, want string }{
+		{"alone", line, `{"graph":{}}` + "\n"},
+		{"after a password", "password\n" + line + "more\n", `{"graph":{}}` + "\n"},
+		{"after a password that looks like it", `m4rk{"graph":1}` + "\n" + line, `{"graph":{}}` + "\n"},
+		{"cut short", line[:len(line)-1], ""},
+		{"none", "password\n", ""},
+	} {
+		got, err := readInput(bufio.NewReader(strings.NewReader(tc.in)), "m4rk")
+		if string(got) != tc.want || (err == nil) != (tc.want != "") || err != nil && !errors.Is(err, ErrInputEnded) {
+			t.Errorf("%s: %q, %v", tc.name, got, err)
+		}
+	}
+}
+
 func TestWhileOpen(t *testing.T) {
 	in, controller := io.Pipe()
 	ctx := whileOpen(context.Background(), in)
-	// The password sudo left does not count.
-	if _, err := io.WriteString(controller, "password\n"); err != nil {
+	// Nothing that still comes counts.
+	if _, err := io.WriteString(controller, "more\n"); err != nil {
 		t.Fatal(err)
 	}
 	if ctx.Err() != nil {

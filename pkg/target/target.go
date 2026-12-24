@@ -5,7 +5,6 @@ package target
 import (
 	"context"
 	"fmt"
-	"os"
 	"runtime"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
@@ -70,11 +69,11 @@ func (p Providers) binaries(g *graph.Graph, goos, goarch string) ([]provider.Bin
 		if err != nil {
 			return nil, err
 		}
-		bin, err := os.ReadFile(path)
+		sum, err := provider.SumFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("provider %s: %w", name, err)
 		}
-		out = append(out, provider.Binary{Name: name, SHA256: provider.Sum(bin), Path: path})
+		out = append(out, provider.Binary{Name: name, SHA256: sum, Path: path})
 	}
 	return out, nil
 }

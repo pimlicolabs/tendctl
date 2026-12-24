@@ -2,6 +2,7 @@ package target
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/pkg/agent"
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
@@ -139,7 +141,7 @@ func TestAgentAnswerCounts(t *testing.T) {
 // TestStoppedBeforeTheAgent ends the context at each command that comes
 // before the agent: nothing of the run stays on the host.
 func TestStoppedBeforeTheAgent(t *testing.T) {
-	for _, at := range []string{"uname", "test -x", "cat > ${HOME}/.cache/tend/tend-", "cat > ${HOME}/.cache/tend/input-"} {
+	for _, at := range []string{"uname", "cat > ${HOME}/.cache/tend/tend-"} {
 		t.Run(at, func(t *testing.T) {
 			r, s := fakeRemote(t, `echo '{"error":"the agent ran"}'`)
 			ctx, cancel := context.WithCancelCause(context.Background())
@@ -158,6 +160,94 @@ func TestStoppedBeforeTheAgent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// factsAgent is an agent that knows its facts, and plans nothing. It keeps
+// the line with its input in the host's home.
+const factsAgent = `case $2 in
+facts) echo '{"facts":{"hostname":"h"}}' ;;
+*) grep -m 1 "^$3 " > "$HOME/input"; echo '{"plan":{"drift":[],"changes":[]}}' ;;
+esac`
+
+// TestCommands: a run takes as few commands as it needs. Each is a round trip
+// to the host, and on a slow link most of what a run takes.
+func TestCommands(t *testing.T) {
+	r, s := fakeRemote(t, factsAgent)
+	var commands []string
+	s.before = func(command string) { commands = append(commands, command) }
+	run := func(want int) {
+		t.Helper()
+		commands = nil
+		r.prepared = false // a new run
+		f, err := r.Facts(context.Background())
+		if err != nil || f.Hostname != "h" {
+			t.Fatalf("facts %+v, err = %v", f, err)
+		}
+		if _, err := r.Plan(context.Background(), &graph.Graph{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.apply(context.Background(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(commands) != want {
+			t.Errorf("%d commands, want %d:\n%s", len(commands), want, strings.Join(commands, "\n---\n"))
+		}
+	}
+	// The first run on a host: the platform, the agent, its facts, a plan and
+	// an apply.
+	run(5)
+	// Later ones: the platform and the facts in one, a plan and an apply.
+	run(3)
+	if got := s.cached(t); len(got) != 1 {
+		t.Errorf("on the host: %q", got)
+	}
+}
+
+// TestInput: the agent reads its input after the password, however long it
+// is, and nothing of it is left on the host.
+func TestInput(t *testing.T) {
+	r, s := fakeRemote(t, factsAgent)
+	s.command(t, "id", "echo 1000")
+	// One that asks for no password, and so leaves it to the agent.
+	s.command(t, "sudo", `shift 4; exec "$@"`)
+	r.SudoPassword = "secret"
+	big, err := graph.New("file", "f", map[string]string{"content": strings.Repeat("x", 1<<20)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &graph.Graph{Resources: []graph.Resource{big}}
+	if _, err := r.Plan(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(s.home, "input"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, raw, _ := strings.Cut(strings.TrimSuffix(string(got), "\n"), " ")
+	var in agent.Input
+	if err := json.Unmarshal([]byte(raw), &in); err != nil || len(in.Graph.Resources) != 1 || len(in.Graph.Resources[0].Spec) < 1<<20 {
+		t.Fatalf("the agent read %d bytes: %v", len(got), err)
+	}
+	if got := s.cached(t); len(got) != 1 {
+		t.Errorf("on the host: %q", got)
+	}
+}
+
+// TestAgentBroken: an agent on the host that does not answer is replaced, and
+// the new copy says what is wrong.
+func TestAgentBroken(t *testing.T) {
+	r, s := fakeRemote(t, factsAgent)
+	if _, err := r.Facts(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.home, ".cache/tend", s.cached(t)[0])
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r.prepared = false
+	if f, err := r.Facts(context.Background()); err != nil || f.Hostname != "h" {
+		t.Fatalf("facts %+v, err = %v", f, err)
 	}
 }
 
