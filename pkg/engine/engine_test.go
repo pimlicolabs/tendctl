@@ -775,6 +775,16 @@ func TestApprovedPlanMustMatch(t *testing.T) {
 	}
 }
 
+// TestPlanDifferencesInTheState: plans can differ only in what an apply would
+// update in the state, as after one that failed in between.
+func TestPlanDifferencesInTheState(t *testing.T) {
+	got := planDifferences(&Plan{Unrecorded: []string{"kv.a", "kv.b"}}, &Plan{Unrecorded: []string{"kv.b"}, Forgotten: []string{"kv.c"}})
+	want := []string{"record kv.a: in the approved plan, not any more", "forgotten kv.c: new"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q", got)
+	}
+}
+
 func TestPreventDestroy(t *testing.T) {
 	f := newFixture(t)
 	a := res(t, "a", "k1", "v1")

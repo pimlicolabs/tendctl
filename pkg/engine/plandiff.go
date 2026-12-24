@@ -12,12 +12,14 @@ import (
 const maxDifferences = 20
 
 // planDifferences describes how plan now differs from the approved one, one
-// line per drift or change entry that differs. Plans hold no secret values,
-// so the lines are safe to log.
+// line per entry that differs. Plans hold no secret values, so the lines are
+// safe to log.
 func planDifferences(approved, now *Plan) []string {
 	var out []string
 	out = append(out, entryDifferences("drift", indexDrift(approved.Drift), indexDrift(now.Drift))...)
 	out = append(out, entryDifferences("change", indexChanges(approved.Changes), indexChanges(now.Changes))...)
+	out = append(out, entryDifferences("record", indexAddresses(approved.Unrecorded), indexAddresses(now.Unrecorded))...)
+	out = append(out, entryDifferences("forgotten", indexAddresses(approved.Forgotten), indexAddresses(now.Forgotten))...)
 	if len(out) == 0 {
 		// Same entries, different order.
 		out = append(out, "the same changes, in a different order")
@@ -45,6 +47,14 @@ func indexChanges(cs []Change) entry {
 	e := entry{values: map[string]map[string]any{}}
 	for _, c := range cs {
 		e.add(c.Address, c)
+	}
+	return e
+}
+
+func indexAddresses(addrs []string) entry {
+	e := entry{values: map[string]map[string]any{}}
+	for _, a := range addrs {
+		e.add(a, struct{}{})
 	}
 	return e
 }
