@@ -462,7 +462,15 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 		"config/secret":         "secret",
 		"config/secrets/c.txt":  "c",
 	})
-	for link, to := range map[string]string{"link": "real", "real/out": "../secret", "real/outdir": "../secrets", "real/in": "sub/b.txt", "real/indir": "sub", "real/dangling": "nowhere", "real/gone": "../nowhere/x"} {
+	// A pipe that tend has open has no path.
+	pipe, end, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pipe.Close()
+	fmt.Fprint(end, "secret")
+	end.Close()
+	for link, to := range map[string]string{"link": "real", "real/out": "../secret", "real/outdir": "../secrets", "real/in": "sub/b.txt", "real/indir": "sub", "real/dangling": "nowhere", "real/pipe": fmt.Sprintf("/dev/fd/%d", pipe.Fd()), "real/gone": "../nowhere/x"} {
 		if err := os.Symlink(to, filepath.Join(dir, "config", link)); err != nil {
 			t.Fatal(err)
 		}
@@ -504,12 +512,78 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 			t.Errorf("%s: %s", expr, errs)
 		}
 	}
+	for expr := range all {
+		want := fmt.Sprintf("config/real/pipe is a link to /dev/fd/%d: ", pipe.Fd())
+		if got, errs := run(expr, "pipe"); !strings.Contains(errs, want) {
+			t.Errorf("%s of a pipe: %s%s, want %s", expr, got, errs, want)
+		}
+	}
 	if got, errs := run(`fileset("sub", var.path)`, "../**"); !strings.Contains(errs, "must not have . or .. segments") {
 		t.Errorf("a pattern that leads out: %s%s", got, errs)
 	}
 	if got, errs := run(`fileset(".", var.path)`, "outdir/*"); !strings.Contains(errs, "is a symbolic link") {
 		t.Errorf("a pattern through a link: %s%s", got, errs)
 	}
+}
+
+// TestLinksToConfigFiles: a config file of a module can be a link to another file
+// of it, and not to one elsewhere, whose text errors would show. The config that
+// is run reads what it links to.
+func TestLinksToConfigFiles(t *testing.T) {
+	pipe, end, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pipe.Close()
+	fmt.Fprint(end, "s3cret")
+	end.Close()
+	const calls = "module \"m\" { source = \"./m\" }\nmodule \"again\" { source = \"./m\" }\n"
+	for to, want := range map[string]string{
+		"sub/in.hcl":                         "",
+		"../secret.env":                      "leads out",
+		"../secret.hcl":                      "leads out",
+		"/proc/self/environ":                 "leads out",
+		fmt.Sprintf("/dev/fd/%d", pipe.Fd()): fmt.Sprintf("m/x.hcl is a link to /dev/fd/%d: ", pipe.Fd()),
+		"nowhere":                            "m/x.hcl is a link to nowhere: ",
+	} {
+		dir := write(t, map[string]string{
+			"config/main.hcl":     calls,
+			"config/m/main.hcl":   "file \"x\" { path = \"/x\" }",
+			"config/m/sub/in.hcl": "locals { token = \"in\" }",
+			"config/secret.env":   "TOKEN=s3cret",
+			"config/secret.hcl":   "locals { token = \"s3cret\" }",
+		})
+		if err := os.Symlink(to, filepath.Join(dir, "config/m/x.hcl")); err != nil {
+			t.Fatal(err)
+		}
+		if want == "leads out" {
+			want = "main.hcl:1,23-28: the source of module.m: m/x.hcl is a link that leads out of the module's directory, and a module reads only its own files; "
+		}
+		if got := diags(t, filepath.Join(dir, "config"), Options{Facts: testFacts}); !strings.Contains(got, want) || want == "" && got != "" || strings.Contains(got, "s3cret") || strings.Contains(got, "\n") {
+			t.Errorf("%s: %q, want only %q", to, got, want)
+		}
+	}
+	dir := write(t, map[string]string{"config/a.hcl": "file \"x\" { path = \"/x\" }", "shared.hcl": "file \"y\" { path = \"/y\" }"})
+	if err := os.Symlink("../shared.hcl", filepath.Join(dir, "config/b.hcl")); err != nil {
+		t.Fatal(err)
+	}
+	if got := diags(t, filepath.Join(dir, "config"), Options{Facts: testFacts}); got != "" {
+		t.Error(got)
+	}
+}
+
+// TestDirectoryAfterALink: the names in a config directory are those of the
+// files that are read, also when its path goes through a link and up again.
+func TestDirectoryAfterALink(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": "file \"here\" { path = \"/here\" }", "real/other.hcl": "file \"there\" { path = \"/there\" }", "real/sub/x": ""})
+	if err := os.Symlink("real/sub", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	g, errs := load(t, Options{Dirs: []string{dir + "/link/.."}, Facts: testFacts})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	same(t, "addresses", addresses(g), []string{"file.here"})
 }
 
 // TestLinkedWorkingDirectory: a .. in the path of a config goes up from where

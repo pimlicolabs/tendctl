@@ -41,6 +41,9 @@ type directory struct {
 }
 
 func openDirectory(path string) (*directory, error) {
+	// The paths in it are made from its name and resolved by itself, so a ..
+	// after a link must mean the same in both.
+	path = filepath.Clean(path)
 	real, err := realPath(path)
 	if err != nil {
 		return nil, err
@@ -56,6 +59,22 @@ func openDirectory(path string) (*directory, error) {
 		}
 	}
 	return dir, nil
+}
+
+// closed fails when a config file of d is a link to one that is not in d. In a
+// module that reads what is on the machine that runs tend, as its functions
+// cannot (files.resolve), and an error in it would show the text.
+func (d *directory) closed() error {
+	for _, f := range d.files {
+		real, err := realPath(f)
+		if err != nil {
+			return err
+		}
+		if !isIn(d.real, real) {
+			return fmt.Errorf("%s is a link that leads out of the module's directory, and a module reads only its own files", f)
+		}
+	}
+	return nil
 }
 
 // readModule parses the config files in dirs, which can call what newFunctions

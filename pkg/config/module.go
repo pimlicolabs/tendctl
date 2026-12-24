@@ -152,7 +152,11 @@ func (l *loader) openModule(c *moduleCall) *module {
 	}
 	m, ok := l.modules[dir.real]
 	if !ok {
-		m = l.readModule([]*directory{dir}, moduleFunctions)
+		if err := dir.closed(); err != nil {
+			fail("the source of %s: %v", c.path(), err)
+		} else {
+			m = l.readModule([]*directory{dir}, moduleFunctions)
+		}
 		l.modules[dir.real] = m
 	}
 	return m
