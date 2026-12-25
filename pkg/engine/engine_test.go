@@ -916,6 +916,21 @@ func TestDeleteLast(t *testing.T) {
 	if got := strings.Join(order, " "); got != want || len(f.triggers) != 1 {
 		t.Fatalf("order: %s, triggers %v", got, f.triggers)
 	}
+
+	// Nothing says that a newer one is needed, and nothing is left to apply.
+	f = newFixture(t)
+	f.engine.Registry = resource.NewRegistry(
+		resource.Define[kvSpec, kvObserved, kvData]("kv", "", false, kvLast{f.kv()}),
+		resource.Define[kvSpec, kvObserved, kvData]("file", "", false, f.kv()))
+	user, err := graph.New("file", "user", kvSpec{Key: "user", Value: "v"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.apply(user)
+	f.apply(user, res(t, "newer", "newer", "v"))
+	if got := actions(f.apply()); got != "file.user:delete kv.newer:delete" {
+		t.Fatalf("plan: %s", got)
+	}
 }
 
 // TestDeleteLastHoldsWhatItDependsOn: what a DeleteLast record depends on,

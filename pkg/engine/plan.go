@@ -1397,9 +1397,10 @@ type removal struct {
 // hold its paths: dependents, and what is inside a directory, are removed
 // first. A directory's removal deletes everything in it, and nothing in it
 // is left to remove then; creating it needed no depends_on when it existed
-// already. Otherwise records go in reverse of the order tend created or
-// adopted them, which undoes what no depends_on can order, such as
-// instances of one for_each.
+// already. Otherwise those of a resource.DeleteLast type go after the others,
+// which can have been made through them, and records go in reverse of the
+// order tend created or adopted them, which undoes what no depends_on can
+// order, such as instances of one for_each.
 //
 // The order holds across the steps, and moves records from the step they
 // ask for:
@@ -1418,7 +1419,17 @@ type removal struct {
 // A record that must go by a step, such as one a trigger lists, takes the
 // records it waits for with it, whatever those wait for.
 func deleteOrder(c *resource.Ctx, leave map[*state.Record]removal, last int, types resource.Registry) [][]*state.Record {
+	lasts := func(r *state.Record) bool {
+		t := types[r.Type]
+		return t != nil && t.DeletesLast()
+	}
 	recs := slices.SortedFunc(maps.Keys(leave), func(a, b *state.Record) int {
+		if last := lasts(a); last != lasts(b) {
+			if last {
+				return 1
+			}
+			return -1
+		}
 		if a.Serial != b.Serial {
 			return b.Serial - a.Serial
 		}

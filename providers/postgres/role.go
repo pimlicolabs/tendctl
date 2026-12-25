@@ -75,6 +75,9 @@ var Role = resource.Define[roleSpec, roleObserved, struct{}](
 	role{},
 )
 
+// DeleteLast: a role is not dropped while it owns a database.
+func (role) DeleteLast() {}
+
 func (role) ID(s *roleSpec) string { return serverID(s.Name, *s.Port) }
 
 func (role) Read(c *resource.Ctx, s *roleSpec) (o roleObserved, exists bool, err error) {

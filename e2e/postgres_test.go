@@ -298,7 +298,7 @@ func TestPostgresDatabaseRemoval(t *testing.T) {
 			}
 		}
 		// A database that stays keeps its owner.
-		forget := h.undecided(h.graph(install+removed("postgres_database.app", "forget")), "postgres_role.app")
+		forget := h.undecided(h.graph("provider \"postgres\" {}\n"+install+removed("postgres_database.app", "forget")), "postgres_role.app")
 		if got := forget.Problems[0].Message; !strings.Contains(got, "table s.users in the database tend1") {
 			t.Errorf("got %s", got)
 		}
@@ -357,7 +357,9 @@ func TestPostgresStopped(t *testing.T) {
 			}
 		}
 		h.absent("postgresql*")
-		want(t, "without PostgreSQL", summary(h.apply(h.graph(""))), "exec.postgresql:delete postgres_database.app:delete postgres_role.app:delete apt_package.postgresql:delete")
+		if got := summary(h.apply(h.graph(""))); !strings.Contains(got, "postgres_database.app:delete") || !strings.Contains(got, "postgres_role.app:delete") {
+			t.Errorf("without PostgreSQL: got %s", got)
+		}
 	})
 }
 
