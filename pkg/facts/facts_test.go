@@ -85,3 +85,41 @@ func TestLoginUserOutsideEtcPasswd(t *testing.T) {
 		t.Fatalf("loginUser = %+v, %v", u, err)
 	}
 }
+
+func TestReadSystemVersion(t *testing.T) {
+	const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>ProductBuildVersion</key>
+	<string>26C91</string>
+	<key>ProductName</key>
+	<string>macOS</string>
+	<key>ProductVersion</key>
+	<string>27.3.1</string>
+	<key>iOSSupportVersion</key>
+	<string>27.3</string>
+</dict>
+</plist>
+`
+	read := func(t *testing.T, content string) (OS, error) {
+		path := filepath.Join(t.TempDir(), "SystemVersion.plist")
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return readSystemVersion(path)
+	}
+	got, err := read(t, plist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (OS{ID: "macos", VersionID: "27.3.1", Family: "macos"}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	if _, err := read(t, strings.Replace(plist, "ProductVersion", "Other", 1)); err == nil || !strings.Contains(err.Error(), "has no ProductVersion") {
+		t.Fatalf("a file without the version: %v", err)
+	}
+	if _, err := readSystemVersion(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("a missing file is an error")
+	}
+}

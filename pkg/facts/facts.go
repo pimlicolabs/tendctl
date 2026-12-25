@@ -3,8 +3,10 @@ package facts
 
 import (
 	"bufio"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -15,12 +17,13 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/nss"
 )
 
-// OS identifies the distribution, from /etc/os-release.
+// OS identifies the system: a Linux distribution, from /etc/os-release, or
+// macOS, from its SystemVersion.plist.
 type OS struct {
-	ID        string `json:"id" doc:"Distribution, such as \"ubuntu\" or \"fedora\"."`
-	VersionID string `json:"version_id" doc:"Release, such as \"24.04\"."`
-	Codename  string `json:"codename" doc:"Release codename, such as \"noble\". Empty on the RHEL family."`
-	Family    string `json:"family" doc:"\"debian\" for Debian and its derivatives, such as Ubuntu; \"rhel\" for Fedora, RHEL and its rebuilds; empty for others."`
+	ID        string `json:"id" doc:"Distribution, such as \"ubuntu\" or \"fedora\"; \"macos\" on a Mac."`
+	VersionID string `json:"version_id" doc:"Release, such as \"24.04\"; on a Mac the version of macOS, such as \"27.3.1\"."`
+	Codename  string `json:"codename" doc:"Release codename, such as \"noble\". Empty on the RHEL family and on macOS."`
+	Family    string `json:"family" doc:"\"debian\" for Debian and its derivatives, such as Ubuntu; \"rhel\" for Fedora, RHEL and its rebuilds; \"macos\" for macOS; empty for others."`
 }
 
 // Facts describes a host. In configs it is the read-only `host` object. The
@@ -125,8 +128,54 @@ func loginUser() (*user.User, error) {
 	return user.Current()
 }
 
-// ReadOS identifies the distribution of the host it runs on.
-func ReadOS() (OS, error) { return readOSRelease("/etc/os-release") }
+// ReadOS identifies the system of the host it runs on.
+func ReadOS() (OS, error) {
+	if runtime.GOOS == "darwin" {
+		return readSystemVersion("/System/Library/CoreServices/SystemVersion.plist")
+	}
+	return readOSRelease("/etc/os-release")
+}
+
+// macOS is the ID and the family of macOS.
+const macOS = "macos"
+
+// readSystemVersion reads the version of macOS from its SystemVersion.plist,
+// a property list whose top is a dictionary: a <key>, then its value.
+func readSystemVersion(path string) (OS, error) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return OS{}, fmt.Errorf("read the version of macOS: %w", err)
+	}
+	defer fh.Close()
+	o := OS{ID: macOS, Family: macOS}
+	dec, key, in := xml.NewDecoder(fh), "", ""
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return OS{}, fmt.Errorf("read the version of macOS: %s: %w", path, err)
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			in = t.Name.Local
+		case xml.EndElement:
+			in = ""
+		case xml.CharData:
+			switch {
+			case in == "key":
+				key = string(t)
+			case in == "string" && key == "ProductVersion":
+				o.VersionID = string(t)
+			}
+		}
+	}
+	if o.VersionID == "" {
+		return OS{}, fmt.Errorf("read the version of macOS: %s has no ProductVersion", path)
+	}
+	return o, nil
+}
 
 func readOSRelease(path string) (OS, error) {
 	fh, err := os.Open(path)
