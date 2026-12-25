@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/state"
@@ -137,6 +138,9 @@ func TestRenderTriggers(t *testing.T) {
 		{Address: "systemd_service.b", ID: "b.service", Action: engine.Trigger, TriggeredBy: []string{"file.x", "file.y"}, TriggerAction: "reload"},
 		{Address: "exec.c", ID: "c", Action: engine.Move, MovedFrom: "exec.d", TriggeredBy: []string{"file.x"}},
 		{Address: "systemd_service.e", ID: "e.service", Action: engine.Update, TriggeredBy: []string{"file.x"}, TriggerAction: "restart"},
+		{Address: "systemd_service.f", ID: "f.service", Action: engine.Trigger, TriggeredBy: []string{"file.x", "file.y"}, TriggerAction: "restart",
+			Due: map[string]time.Time{"file.y": time.Date(2026, 12, 25, 14, 20, 5, 0, time.UTC)}},
+		{Address: "systemd_service.g", ID: "g.service", Action: engine.Create, Adopt: true, TriggeredBy: []string{"file.x"}, TriggerAction: "reload"},
 	}}
 	var out strings.Builder
 	renderPlan(&out, p)
@@ -145,8 +149,10 @@ func TestRenderTriggers(t *testing.T) {
   ! systemd_service.b (b.service), reload, triggered by file.x, file.y
   > exec.c (c), moved from exec.d, also triggered by file.x
   ~ systemd_service.e (e.service), also restart, triggered by file.x
+  ! systemd_service.f (f.service), restart, triggered by file.x, file.y (due since the apply of 2026-12-25 14:20 UTC)
+  + systemd_service.g (g.service), adopting what is there, also reload, triggered by file.x
 
-Plan: 1 to update, 2 to trigger, 1 to move.
+Plan: 1 to create, 1 to update, 3 to trigger, 1 to move.
 `
 	if out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)

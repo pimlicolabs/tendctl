@@ -48,6 +48,7 @@ var engineFiles = []string{
 	"package_replace_test.go",
 	"resources_test.go",
 	"shared_paths_test.go",
+	"trigger_test.go",
 	"user_links_test.go",
 }
 
@@ -76,6 +77,8 @@ var engineTests = []string{
 	"TestCronJobInALoadedCrontab",
 	"TestGitBareRepoHookLeaves",
 	"TestPipPackageChangedWithItsVenv",
+	// What is due to something that was there before tend.
+	"TestCargoPackageSomeExecutables",
 	// Records, and the lifecycle in them.
 	"TestCronJobForgottenWithoutCrontab",
 	"TestFileLineRegexpChangeKeepsThePlace",

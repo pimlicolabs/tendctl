@@ -72,8 +72,8 @@ reference already orders the two resources.
 
 ## `triggered_by`
 
-When one of the resources it lists is created, updated, replaced, triggered or
-deleted, this resource's trigger action runs, once, after all of them:
+When the apply changes one of the resources it lists on the host, or triggers it,
+this resource's trigger action runs, once, after all of them:
 
 - [`exec`](/docs/reference/resources/exec/) runs its command again.
 - [`firewall`](/docs/reference/resources/firewall/) reloads its saved rules.
@@ -102,6 +102,11 @@ Two types have several trigger actions. They take an argument for each in place 
 
 When both fire in one apply, only the restart runs, since it covers the other. A
 resource that leaves the config fires what it did before.
+
+The action does not run when a listed resource is only adopted, as the config says
+it already, or when tend itself starts this resource after the change. If the apply
+fails before the action ran, the action stays
+[due](/docs/how-it-works/#triggers), and the next one runs it.
 
 Other types have no trigger action, and `triggered_by` is an error on them. So it
 is on a module: in what should trigger it, set [`triggers`](#triggers) to an

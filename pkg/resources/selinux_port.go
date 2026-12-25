@@ -68,6 +68,7 @@ func (selinuxPortImpl) Read(c *resource.Ctx, s *SELinuxPortSpec) (selinuxPortObs
 	}
 	t, ok, err := listedPort(c, true, s.Protocol, s.Port)
 	if errors.Is(err, errSemanageMissing) {
+		c.Unseen = true
 		return selinuxPortObserved{}, false, nil
 	}
 	return selinuxPortObserved{Type: t}, ok, err

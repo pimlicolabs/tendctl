@@ -77,6 +77,7 @@ func (pnpmPackageImpl) Read(c *resource.Ctx, s *PnpmPackageSpec) (pnpmObserved, 
 	}
 	p, ok, err := findPnpm(sc)
 	if err != nil || !ok {
+		c.Unseen = !ok // the same apply may install pnpm
 		return pnpmObserved{}, false, err
 	}
 	g, ok, err := p.read(c, s.Name)

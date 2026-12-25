@@ -442,6 +442,56 @@ func TestPostgresStopped(t *testing.T) {
 	})
 }
 
+// TestPostgresFoundOnceItRuns: the server is down during the plan, and the same
+// apply starts it. A role that was there is adopted, so it stays until the
+// config decides about it, also when that happens again; one that was not there
+// is tend's, and goes.
+func TestPostgresFoundOnceItRuns(t *testing.T) {
+	onHosts(t, debianHosts, func(t *testing.T, h *host) {
+		h.absent("postgresql*")
+		install := postgresInstall(h)
+		h.apply(h.graph(install))
+		h.sql("postgres", "create role theirs login")
+		roles := func() string {
+			return h.sql("postgres", "select string_agg(rolname, ' ' order by rolname) from pg_roles where rolname in ('ours', 'theirs')")
+		}
+		g := h.graph("provider \"postgres\" {}\n" + install + `
+postgres_role "theirs" {
+  name       = "theirs"
+  depends_on = [exec.postgresql]
+}
+postgres_role "ours" {
+  name       = "ours"
+  depends_on = [exec.postgresql]
+}
+`)
+		for i, adopted := range []string{"postgres_role.theirs: theirs was there already, which the plan could not see: adopted", ""} {
+			h.sh("pg_ctlcluster $(pg_lsclusters -h | awk '{print $1, $2}') stop")
+			p, logs, err := h.tryApply(g)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := summary(p); !strings.Contains(got, "postgres_role.theirs:create") || strings.Contains(got, "(adopt)") {
+				t.Fatalf("%d: got %s", i, got)
+			}
+			var got string
+			for _, l := range logs {
+				if strings.Contains(l, "was there already") {
+					got += l
+				}
+			}
+			want(t, "the log", got, adopted)
+			if p := h.plan(g); !p.Done() || p.HasDrift() {
+				t.Fatalf("%d: not converged: %+v", i, p)
+			}
+			h.undecided(h.graph(install), "postgres_role.theirs")
+			want(t, "the roles", roles(), "ours theirs")
+		}
+		h.apply(h.graph("provider \"postgres\" {}\n" + install + removed("postgres_role.theirs", "forget")))
+		want(t, "the roles after the removal", roles(), "theirs")
+	})
+}
+
 func hclString(s string) string {
 	raw, _ := json.Marshal(s)
 	return string(raw)

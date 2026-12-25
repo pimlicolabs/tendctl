@@ -111,6 +111,7 @@ func (flatpakPackageImpl) Read(c *resource.Ctx, s *FlatpakPackageSpec) (flatpakP
 	defer in.Close()
 	r, ok, err := in.installed(c, s)
 	if resource.CommandMissing(err) {
+		c.Unseen = true
 		return flatpakPackageObserved{}, false, nil
 	}
 	return flatpakPackageObserved{Origin: r.Origin}, ok, err

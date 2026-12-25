@@ -66,7 +66,8 @@ const (
 func (t compose) Read(c *resource.Ctx, s *composeSpec) (o composeObserved, exists bool, err error) {
 	containers, err := t.containers(c, s)
 	if errors.Is(err, errNoDocker) {
-		return o, false, nil // the same apply can install or start it
+		c.Unseen = true // the same apply can install or start it
+		return o, false, nil
 	}
 	if err != nil || len(containers) == 0 {
 		return o, false, err

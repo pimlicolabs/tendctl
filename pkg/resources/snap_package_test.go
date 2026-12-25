@@ -450,9 +450,9 @@ func TestSnapPackageCreate(t *testing.T) {
 	log := fakeSnapCLI(t, `case "$1" in install) [ "$n" = 2 ] && { echo 'error: snap "xy" has "auto-refresh" change in progress' >&2; exit 10; } ;; esac; exit 0`)
 	var logs []string
 	s := snapSpec(t, `{"name":"xy","channel":"latest/edge","classic":true,"revision":28,"hold":true,"options":{"b":"8080","a":"ok"}}`)
-	d, own, err := SnapPackage.Create(snapCtx(&logs), s)
-	if err != nil || own || string(d) != "{}" {
-		t.Fatalf("create: %v %v %v", d, own, err)
+	d, before, err := SnapPackage.Create(snapCtx(&logs), s)
+	if err != nil || before != nil || string(d) != "{}" {
+		t.Fatalf("create: %v %v %v", d, before, err)
 	}
 	want := []string{
 		"wait system seed.loaded",
@@ -488,9 +488,9 @@ func TestSnapPackageCreate(t *testing.T) {
 	f.set("/v2/snaps/xy", strings.ReplaceAll(helloWorldBody, `"hello-world"`, `"xy"`))
 	f.set("/v2/snaps/xy/conf", `{"type":"sync","status-code":200,"result":{"a":"y"}}`)
 	log = fakeSnapCLI(t, "exit 0")
-	d, own, err = SnapPackage.Create(snapCtx(&logs), snapSpec(t, `{"name":"xy","channel":"latest/edge","options":{"a":"x"}}`))
-	if err != nil || !own || string(d) != "{}" {
-		t.Fatalf("adopt: %s %v %v", d, own, err)
+	d, before, err = SnapPackage.Create(snapCtx(&logs), snapSpec(t, `{"name":"xy","channel":"latest/edge","options":{"a":"x"}}`))
+	if err != nil || before == nil || string(d) != "{}" {
+		t.Fatalf("adopt: %s %v %v", d, before, err)
 	}
 	want = []string{"wait system seed.loaded", "refresh --channel=latest/edge xy", "refresh --unhold xy", "set xy a=x"}
 	if got := readArgs(t, log); !reflect.DeepEqual(got, want) {

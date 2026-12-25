@@ -426,7 +426,7 @@ func (s *SupervisorProgramSpec) toBeUp(procs []supervisorProc, keep bool) func(p
 }
 
 func (supervisorProgramImpl) TriggerActions() []resource.TriggerAction {
-	const but = " With \"running\" in ignore_changes, stopped processes stay stopped. Processes that the same apply started or restarted are left alone."
+	const but = " With \"running\" in ignore_changes, stopped processes stay stopped. Processes that tend itself started or restarted after the change are left alone."
 	return []resource.TriggerAction{
 		{Name: triggerSignal, Argument: "signaled_by", Doc: "Sends the program's processes the signal in signal, if it is to run." + but},
 		{Name: triggerRestart, Argument: "restarted_by", Doc: "Restarts the program's processes, if it is to run." + but},
@@ -844,12 +844,13 @@ func (l supervisorLayout) converge(c *resource.Ctx, s *SupervisorProgramSpec, re
 		return fmt.Errorf("supervisord loaded %s with no processes: settings numprocs = %q comes to less than 1 there", s.Name, s.Settings["numprocs"])
 	}
 	var start, stop []string
-	wanted := 0
+	wanted, begun := 0, 0
 	for _, p := range st.Procs {
 		switch want, is := up(p.Name), isUp(p.State); {
 		case want:
 			wanted++
 			if reloaded || !is {
+				begun++
 				markStarted(c, s.Name, p.Name)
 			}
 			if !is {
@@ -859,6 +860,8 @@ func (l supervisorLayout) converge(c *resource.Ctx, s *SupervisorProgramSpec, re
 			stop = append(stop, p.Name)
 		}
 	}
+	// With some of them already up, Trigger does the rest.
+	c.Started = wanted > 0 && begun == wanted
 	// start on the whole group leaves its processes that are up alone, as
 	// stop leaves those that are not.
 	if err := l.act(c, s.Name, stop, wanted == 0, "stop"); err != nil {

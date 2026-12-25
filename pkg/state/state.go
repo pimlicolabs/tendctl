@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
@@ -70,6 +72,23 @@ type Record struct {
 	Serial int `json:"serial"`
 }
 
+// Due is the trigger action that is owed to a resource that tend manages, or is
+// to adopt: a source that triggers it changed, and the action has not run since.
+type Due struct {
+	// Address is where the resource was in the config.
+	Address string `json:"address"`
+	// By has the sources, by their addresses.
+	By map[string]Owed `json:"by"`
+}
+
+// Owed is what the change of one source asks for.
+type Owed struct {
+	// Action is the trigger action that it fires, "" for a type with one.
+	Action string `json:"action,omitempty"`
+	// Since is when the source first changed without the action after it.
+	Since time.Time `json:"since"`
+}
+
 // State is the full state of one host.
 type State struct {
 	Version int `json:"version"`
@@ -86,6 +105,60 @@ type State struct {
 	// Imports maps the addresses that `tend import` named, and the next
 	// apply takes over, to the import's ID.
 	Imports map[string]string `json:"imports,omitempty"`
+	// Due holds the trigger actions that are owed, by "<type> <id>" of the
+	// resource whose action it is: it can have no record yet, and while one is
+	// replaced, its address stands for two. Owe and Settle change it.
+	Due map[string]*Due `json:"due,omitempty"`
+	// dues are the changes to Due that are not saved yet.
+	dues []dueChange
+}
+
+// dueChange adds to what is owed to a resource, or, without Due, says that
+// nothing is.
+type dueChange struct {
+	To  string `json:"to"` // "<type> <id>"
+	Due *Due   `json:"due"`
+}
+
+func (st *State) changeDue(ch dueChange) {
+	if ch.Due == nil {
+		delete(st.Due, ch.To)
+		return
+	}
+	if st.Due == nil {
+		st.Due = map[string]*Due{}
+	}
+	due := &Due{Address: ch.Due.Address, By: map[string]Owed{}}
+	if was := st.Due[ch.To]; was != nil {
+		maps.Copy(due.By, was.By)
+	}
+	maps.Copy(due.By, ch.Due.By)
+	st.Due[ch.To] = due
+}
+
+// Owe notes that a resource, "<type> <id>" at addr, is owed what the change of
+// source asks for. What the source asked for earlier is owed since then. The
+// next Commit or Save writes it.
+func (st *State) Owe(to, addr, source string, owed Owed) {
+	if due := st.Due[to]; due != nil {
+		if was, ok := due.By[source]; ok && was.Since.Before(owed.Since) {
+			owed.Since = was.Since
+		}
+	}
+	ch := dueChange{to, &Due{addr, map[string]Owed{source: owed}}}
+	st.changeDue(ch)
+	st.dues = append(st.dues, ch)
+}
+
+// Settle notes that nothing is owed to a resource, "<type> <id>", any more. The
+// next Commit or Save writes it.
+func (st *State) Settle(to string) {
+	if st.Due[to] == nil {
+		return
+	}
+	ch := dueChange{To: to}
+	st.changeDue(ch)
+	st.dues = append(st.dues, ch)
 }
 
 // Store reads and writes the state in one directory: state.json, the whole
@@ -100,12 +173,14 @@ func (s Store) path() string { return filepath.Join(s.Dir, "state.json") }
 func (s Store) journal() string { return filepath.Join(s.Dir, "state.journal") }
 
 // change is one line of the journal: the records it sets, nil for one it
-// removes, the deposed records after it, and the record it forgets.
+// removes, the deposed records after it, the record it forgets, and what it
+// changes about State.Due, in order.
 type change struct {
 	Serial    int                `json:"serial"`
 	Resources map[string]*Record `json:"resources"`
 	Deposed   []*Record          `json:"deposed"`
 	Forgotten *Record            `json:"forgotten,omitempty"`
+	Due       []dueChange        `json:"due,omitempty"`
 }
 
 // DataDir is where resource types keep records of their own that reading
@@ -174,13 +249,17 @@ func (s Store) replay(st *State) error {
 		if ch.Forgotten != nil {
 			st.Forgotten = append(st.Forgotten, ch.Forgotten)
 		}
+		for _, due := range ch.Due {
+			st.changeDue(due)
+		}
 		st.Serial, st.Deposed = ch.Serial, ch.Deposed
 	}
 }
 
 // Commit saves the records at addrs as st holds them, removed when st has
-// none, and st's deposed records, by appending them to the journal: saving
-// after each resource costs what changed, not the whole state.
+// none, st's deposed records and what changed in its Due, by appending them to
+// the journal: saving after each resource costs what changed, not the whole
+// state.
 func (s Store) Commit(st *State, addrs ...string) error { return s.commit(st, nil, addrs...) }
 
 // Forget adds rec, which st no longer manages, to its forgotten records, and
@@ -194,7 +273,7 @@ func (s Store) Forget(st *State, rec *Record) error {
 
 func (s Store) commit(st *State, forgotten *Record, addrs ...string) error {
 	st.Serial++
-	ch := change{Serial: st.Serial, Resources: map[string]*Record{}, Deposed: st.Deposed, Forgotten: forgotten}
+	ch := change{Serial: st.Serial, Resources: map[string]*Record{}, Deposed: st.Deposed, Forgotten: forgotten, Due: st.dues}
 	for _, a := range addrs {
 		ch.Resources[a] = st.Resources[a]
 	}
@@ -224,6 +303,7 @@ func (s Store) commit(st *State, forgotten *Record, addrs ...string) error {
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("write state: %w", err)
 	}
+	st.dues = nil
 	return nil
 }
 
@@ -276,6 +356,7 @@ func (s Store) Save(st *State) error {
 	if err := os.Rename(tmp.Name(), s.path()); err != nil {
 		return fmt.Errorf("write state: %w", err)
 	}
+	st.dues = nil
 	// state.json now holds every change in the journal, and a higher
 	// serial: should this removal not happen, Load skips them.
 	if err := os.Remove(s.journal()); err != nil && !errors.Is(err, os.ErrNotExist) {

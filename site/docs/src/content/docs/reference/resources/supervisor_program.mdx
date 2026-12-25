@@ -117,7 +117,7 @@ those before it do.
 
 ### `signaled_by`
 
-Sends the program's processes the signal in signal, if it is to run. With `"running"` in `ignore_changes`, stopped processes stay stopped. Processes that the same apply started or restarted are left alone. In `triggers`: `supervisor_program.<name>.signal`.
+Sends the program's processes the signal in signal, if it is to run. With `"running"` in `ignore_changes`, stopped processes stay stopped. Processes that tend itself started or restarted after the change are left alone. In `triggers`: `supervisor_program.<name>.signal`.
 
 </Attribute>
 
@@ -125,7 +125,7 @@ Sends the program's processes the signal in signal, if it is to run. With `"runn
 
 ### `restarted_by`
 
-Restarts the program's processes, if it is to run. With `"running"` in `ignore_changes`, stopped processes stay stopped. Processes that the same apply started or restarted are left alone. In `triggers`: `supervisor_program.<name>.restart`.
+Restarts the program's processes, if it is to run. With `"running"` in `ignore_changes`, stopped processes stay stopped. Processes that tend itself started or restarted after the change are left alone. In `triggers`: `supervisor_program.<name>.restart`.
 
 </Attribute>
 

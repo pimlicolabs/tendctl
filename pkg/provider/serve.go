@@ -135,12 +135,15 @@ func answer(c *resource.Ctx, t *resource.Type, r request) (ans reply, err error)
 		ans.Resource, ans.Setting = t.ID(spec), t.IsSetting(c, spec)
 	case callRead:
 		ans.Observed, ans.Exists, err = t.Read(c, spec)
+		ans.Unseen = c.Unseen
 	case callDesired:
 		ans.Observed, err = t.Desired(c, spec)
 	case callCreate:
-		ans.Data, ans.Exists, err = t.Create(c, spec)
+		ans.Data, ans.Observed, err = t.Create(c, spec)
+		ans.Exists, ans.Started = ans.Observed != nil, c.Started
 	case callUpdate:
 		err = t.Update(c, spec, r.Data, r.Settled)
+		ans.Started = c.Started
 	case callTrigger:
 		c.Ignored = r.Settled
 		defer func() { c.Ignored = nil }()

@@ -458,7 +458,8 @@ func (gemImpl) Read(c *resource.Ctx, s *GemPackageSpec) (gemObserved, bool, erro
 	}
 	st, err := gemProbe(c, sc, s, "")
 	if gemMissing(err) {
-		return gemObserved{}, false, nil // the same apply may install Ruby
+		c.Unseen = true // the same apply may install Ruby
+		return gemObserved{}, false, nil
 	}
 	if err != nil || !st.has(s.Version) {
 		return gemObserved{}, false, err
@@ -854,6 +855,7 @@ func (gemImpl) Update(c *resource.Ctx, s *GemPackageSpec, _ gemObserved, _ struc
 	if err != nil {
 		return err
 	}
+	c.Started = true
 	return gemInstall(c, sc, s)
 }
 

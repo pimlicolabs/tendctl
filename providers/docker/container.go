@@ -376,9 +376,6 @@ func (t container) Update(c *resource.Ctx, s *containerSpec, current containerOb
 }
 
 func (t container) Trigger(c *resource.Ctx, s *containerSpec) error {
-	if *resource.RunValue[bool](c, "made container "+s.Name) {
-		return nil // by the update before it
-	}
 	if _, err := t.takeBack(c, s.Name); err != nil {
 		return err
 	}
@@ -464,7 +461,7 @@ func (t container) recreate(c *resource.Ctx, s *containerSpec) error {
 		err = t.start(c, s.Name)
 	}
 	if err == nil {
-		*resource.RunValue[bool](c, "made container "+s.Name) = true
+		c.Started = true
 		_, err = docker(c, "container", "rm", "--force", old)
 		return err
 	}

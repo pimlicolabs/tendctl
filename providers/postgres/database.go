@@ -84,7 +84,8 @@ select json_build_object(
   'locale', coalesce(to_jsonb(d)->>'datlocale', to_jsonb(d)->>'daticulocale'))
 from pg_database d where datname = %s;`, literal(encoding), literal(s.Name)), &live)
 	if errors.Is(err, errNoServer) {
-		return o, false, nil // the same apply can start it
+		c.Unseen = true // the same apply can start it
+		return o, false, nil
 	}
 	if err != nil || !exists {
 		return o, false, err

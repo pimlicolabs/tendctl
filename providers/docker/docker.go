@@ -73,6 +73,7 @@ func inspect(c *resource.Ctx, kind, name string, out any) (bool, error) {
 func find(c *resource.Ctx, kind, name string, out any) (bool, error) {
 	there, err := inspect(c, kind, name, out)
 	if errors.Is(err, errNoDocker) {
+		c.Unseen = true
 		return false, nil
 	}
 	return there, err

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -79,9 +80,15 @@ type Change struct {
 	// the config.
 	MovedFrom string      `json:"moved_from,omitempty"`
 	Diff      []FieldDiff `json:"diff,omitempty"`
-	// TriggeredBy lists the changing resources that fire this resource's
-	// trigger action.
+	// TriggeredBy lists what fires this resource's trigger action: the
+	// resources that change, and those in Due. It is empty for a resource that
+	// is not on the host yet: one that tend starts itself needs no action, and
+	// whether something else has started it by then, as a package does its
+	// service, shows only in the apply.
 	TriggeredBy []string `json:"triggered_by,omitempty"`
+	// Due holds those of TriggeredBy that changed in an earlier apply, after
+	// which the action has not run, and when they did.
+	Due map[string]time.Time `json:"due,omitempty"`
 	// TriggerAction is the action that they fire together, for a type with
 	// several: the strongest of theirs.
 	TriggerAction string `json:"trigger_action,omitempty"`
@@ -116,7 +123,8 @@ type Plan struct {
 	Changes  []Change  `json:"changes"`
 	Problems []Problem `json:"problems,omitempty"`
 	// Unrecorded lists the resources that need no change on the host, but
-	// whose record an apply updates, such as with a new on_remove.
+	// whose record an apply updates, such as with a new on_remove, or drops the
+	// note of a trigger action that was owed to one that left the config.
 	Unrecorded []string `json:"unrecorded,omitempty"`
 	// Forgotten lists what an apply forgot before it failed. No removal takes
 	// it along, and an apply that finishes drops the note of it.
@@ -191,9 +199,16 @@ type item struct {
 	imp      *resource.Import
 	claim    any
 	unmarked bool
-	// ownership is what the record gets. For one created after deleteFirst
-	// was deleted, apply decides: what is left there then is adopted.
+	// ownership is what the record gets, by what the plan saw. For one created
+	// after deleteFirst was deleted, apply decides: what is left there then is
+	// adopted.
 	ownership state.Ownership
+	// found is what the record gets instead when the plan saw nothing there
+	// and Create does. What an earlier resource in the run brought into being,
+	// such as a unit that a package installs, is tend's own. What the plan
+	// could not look for (resource.Ctx.Unseen) is adopted, and a resource that
+	// is made again stays what it was.
+	found state.Ownership
 	// movedFrom is the address of a record this resource takes over: same
 	// type and identity, at an address that left the config or now has
 	// another identity.
@@ -216,14 +231,27 @@ type item struct {
 	// are while it converges the others, its preview does not show them, and
 	// a trigger's action leaves them too.
 	settled map[string]any
-	// fires holds the action that each of change.TriggeredBy fires, "" for a
-	// type with one.
-	fires map[string]string
+	// at is the item's place in planned.items.
+	at int
+	// leaves: it stands for rec, which leaves (planned.leaving).
+	leaves bool
+	// batched: a resource.Batcher made it, or tried to.
+	batched bool
+	// oldGoes: its replacement deletes the old one from the host.
+	oldGoes bool
+	// reaches: the change is one of the host, which fires triggers, and not only
+	// of what tend's records say, as when it adopts what is as it should be.
+	reaches bool
+	// due is what was owed to the resource when the plan was made, or nil.
+	due *state.Due
 }
 
 // continues reports whether the item goes on with a record of its own
 // identity.
 func (it *item) continues() bool { return it.rec != nil && it.rec.ID == it.id }
+
+// key is the item's in state.State.Due.
+func (it *item) key() string { return it.typ.Name + " " + it.id }
 
 // planned is a plan plus what apply needs to execute it.
 type planned struct {
@@ -238,7 +266,13 @@ type planned struct {
 	// decided reports whether the config says what happens to a record that
 	// is removed.
 	decided func(*state.Record) bool
-	left    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
+	left    func(addr string) bool // whether the config has no resource at addr
+	// dueToNone holds the keys of state.State.Due for what no item has.
+	dueToNone []string
+	// leaving stands for the records that no item goes on with, of types with a
+	// trigger action.
+	leaving []*item
+	kept    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
 	// forgotten holds the paths of what the plan forgets, or an apply that
 	// failed later did (state.State.Forgotten), by all their names: no removal
 	// takes them along.
@@ -333,6 +367,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	for _, rec := range allRecords(st) {
 		double[rec] = !taken[rec] && ids[rec.Type+" "+rec.ID] != ""
 	}
+	dueToNone := setDue(items, st)
 	names := e.pathNames(c, items, st)
 	if err := checkAbsent(items, names); err != nil {
 		return nil, err
@@ -493,13 +528,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		deletes := prior != nil && !forgets(prior) && !e.wasAbsent(prior)
 		keeps := deletes && holds[names.records[prior]]
 		if deletes && !keeps {
-			it.live, it.exists = nil, false
+			it.live, it.exists, c.Unseen = nil, false, false
 		} else if it.live, it.exists, err = it.typ.Read(c, it.spec); err != nil {
 			if keeps {
 				err = fmt.Errorf("%w: %s leaves the config, but what is forgotten in %s keeps it", err, prior.Address, prior.ID)
 			}
 			return nil, fmt.Errorf("%s: read: %w", addr, err)
 		}
+		unseen := !it.exists && c.Unseen
 		if !it.exists {
 			if err := match(c, it, p); err != nil {
 				return nil, fmt.Errorf("%s: %w", addr, err)
@@ -519,9 +555,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		imports := it.exists && !it.setting && it.imp != nil
 		wasSetting := it.continues() && e.isSetting(c, it.rec)
 		takesOver := adopts && (!it.continues() || wasSetting) && madeFilesOf(c, it, links, made)
-		it.ownership = state.Owned
+		it.ownership, it.found = state.Owned, state.Owned
 		if adopts && !imports && !takesOver {
 			it.ownership = state.Adopted
+		}
+		if unseen && !it.setting && !it.typ.NeedsImport() && it.imp == nil {
+			it.found = state.Adopted
 		}
 
 		switch {
@@ -549,8 +588,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			// until now, whose ownership begins here.
 			adopting := it.ownership == state.Adopted && wasSetting
 			importing := it.claim != nil || (imports && it.rec.Ownership == state.Adopted)
-			if it.exists && !it.setting && !wasSetting && !importing {
-				it.ownership = it.rec.Ownership
+			if !it.setting && !wasSetting && !importing {
+				it.found = it.rec.Ownership
+				if it.exists {
+					it.ownership = it.rec.Ownership
+				}
 			}
 			was, now, existed := readSince(c, it, kept, declared)
 			if !it.exists && !existed {
@@ -815,24 +857,48 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 
-	// Triggers fire when a resource they list, now or at the last apply, was
-	// created, updated, replaced, triggered or deleted before their turn in
-	// this apply: one that they no longer list can change after it, too late.
-	// A resource that is itself being created or replaced starts fresh and
-	// needs no trigger.
+	// Triggers fire when a resource they list, now or at the last apply, is
+	// created, updated, replaced, triggered or deleted on the host before their
+	// turn in this apply: one that they no longer list can change after it, too
+	// late. They also fire for what is due since an earlier apply.
 	changed := changes{}
-	left := map[string]bool{} // of changed, those that are not in the config
+	left := func(addr string) bool { return byAddr[addr] == nil }
+	var leaving []*item
+	for _, rec := range allRecords(st) {
+		if t := e.Registry[rec.Type]; t != nil && t.Triggerable() && ids[rec.Type+" "+rec.ID] == "" {
+			leaving = append(leaving, &item{typ: t, id: rec.ID, rec: rec, leaves: true})
+		}
+	}
+	// deletes reports whether the removal of rec deletes something: what is
+	// gone already changes nothing. It matters only for what triggers.
+	deletes := func(rec *state.Record) bool {
+		names := graph.Names(rec.Address)
+		if removals[rec].Action != Delete || !slices.ContainsFunc(items, func(it *item) bool { return it.lists(names) }) {
+			return false
+		}
+		t, ok := e.Registry[rec.Type]
+		if !ok {
+			return true
+		}
+		now := see(c, t, rec.Spec)
+		return !e.wasAbsent(rec) && (now.exists || !now.known)
+	}
 	for i, it := range items {
+		it.at = i
 		for _, rec := range steps[i] {
-			if removals[rec].Action == Delete {
+			if deletes(rec) {
 				changed.add(rec.Address)
-				left[rec.Address] = !slices.ContainsFunc(items, func(it *item) bool { return it.res.Address() == rec.Address })
 			}
 		}
-		if it.change != nil && it.change.Action != Move && it.change.Action != Import {
+		if ch := it.change; ch != nil && ch.Action == Replace && !ch.OldSetting {
+			it.oldGoes = deletes(it.rec)
+		}
+		if it.reaches = it.changesHost(); it.reaches {
 			changed.add(it.res.Address())
 		}
-		it.fire(changed, left)
+		if it.fire(changed, left) && !it.reaches {
+			changed.add(it.res.Address())
+		}
 	}
 
 	for i, it := range items {
@@ -850,11 +916,17 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 	announce(steps[last])
+	for _, to := range dueToNone {
+		addr := st.Due[to].Address
+		if !slices.ContainsFunc(p.Changes, func(c Change) bool { return c.Address == addr }) {
+			p.Unrecorded = append(p.Unrecorded, addr)
+		}
+	}
 	for _, rec := range earlier {
 		p.Forgotten = append(p.Forgotten, rec.Address)
 	}
 
-	pl := &planned{plan: p, items: items, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, forgotten: slices.Sorted(maps.Keys(forgotten))}
+	pl := &planned{plan: p, items: items, left: left, leaving: leaving, dueToNone: dueToNone, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, forgotten: slices.Sorted(maps.Keys(forgotten))}
 	if err := e.checkRemovals(c, pl); err != nil {
 		return nil, err
 	}
@@ -871,62 +943,145 @@ func (c changes) add(addr string) {
 	}
 }
 
-// fire makes the item's change run its trigger action when changed holds a
-// resource that it lists in triggered_by, now or at the last apply. When that is
-// all it does, the item is added to changed. Of several actions that fire, the
-// strongest is the one that runs. left holds those of changed that left the
-// config.
-func (it *item) fire(changed changes, left map[string]bool) {
+// changesHost reports whether the change that is planned for the item is one of
+// the host. One that adopts what is as it should be is not, and a replacement
+// that finds the new resource so is only when it deletes the old one.
+func (it *item) changesHost() bool {
+	if it.change == nil {
+		return false
+	}
+	switch it.change.Action {
+	case Create, Replace:
+		return !it.exists || len(diff(it.live, it.desired, nil)) > 0 || it.oldGoes
+	case Update:
+		return true
+	}
+	return false
+}
+
+// setDue gives each item what the state says is owed to it, by its type and ID.
+// What is owed to a resource that no item is goes to the item at its address,
+// if that is new there or replaces it: the config can have named the wrong one
+// before. It returns the keys of what stays as it is: no item has it, or it is
+// still on the host.
+func setDue(items []*item, st *state.State) (none []string) {
+	recorded := map[string]bool{}
+	for _, rec := range allRecords(st) {
+		recorded[rec.Type+" "+rec.ID] = true
+	}
+	for _, to := range slices.Sorted(maps.Keys(st.Due)) {
+		due := st.Due[to]
+		i := slices.IndexFunc(items, func(it *item) bool { return it.key() == to })
+		if i < 0 {
+			i = slices.IndexFunc(items, func(it *item) bool {
+				return it.res.Address() == due.Address && !it.continues() && strings.HasPrefix(to, it.res.Type+" ")
+			})
+			if i < 0 || recorded[to] {
+				none = append(none, to)
+			}
+			if i < 0 {
+				continue
+			}
+		}
+		it := items[i]
+		if it.due == nil {
+			it.due = &state.Due{Address: it.res.Address(), By: map[string]state.Owed{}}
+		}
+		for src, owed := range due.By {
+			if was, ok := it.due.By[src]; ok {
+				if owed.Action = it.typ.StrongestAction(was.Action, owed.Action); was.Since.Before(owed.Since) {
+					owed.Since = was.Since
+				}
+			}
+			it.due.By[src] = owed
+		}
+	}
+	return none
+}
+
+// lists reports whether a change of the resource with these graph.Names
+// triggers the item: it is in triggered_by, now or at the last apply.
+func (it *item) lists(names []string) bool {
+	in := func(sources []string) bool {
+		return slices.ContainsFunc(names, func(n string) bool { return slices.Contains(sources, n) })
+	}
+	return it.typ.Triggerable() && (in(it.res.TriggeredBy) || it.rec != nil && in(it.rec.TriggeredBy))
+}
+
+// fire makes the item's change run its trigger action, and reports whether it
+// does: when changed holds a resource that it lists in triggered_by, now or at
+// the last apply, or when the action is due since an earlier one. A resource
+// that is not on the host yet starts with what these hold now, unless something
+// else starts it before its turn: then only the apply says so. Of several
+// actions that fire, the strongest is the one that runs.
+func (it *item) fire(changed changes, left func(addr string) bool) bool {
 	if !it.typ.Triggerable() {
-		return
+		return false
 	}
 	sources := it.res.TriggeredBy
 	if it.rec != nil {
 		sources = slices.Concat(sources, it.rec.TriggeredBy)
 	}
-	var by []string
-	for _, name := range sources {
-		for _, src := range slices.Sorted(slices.Values(changed[name])) {
-			if _, ok := it.fires[src]; ok {
-				continue
-			}
-			if it.fires == nil {
-				it.fires = map[string]string{}
-			}
-			by, it.fires[src] = append(by, src), it.firedBy(src, left[src])
+	var by, actions []string
+	add := func(src string) {
+		if !slices.Contains(by, src) {
+			by, actions = append(by, src), append(actions, it.firedBy(src, left(src), it.due))
 		}
 	}
-	if len(by) == 0 {
-		return
+	for _, name := range sources {
+		for _, src := range slices.Sorted(slices.Values(changed[name])) {
+			add(src)
+		}
 	}
-	switch {
-	case it.change == nil:
-		it.change = &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Trigger, TriggeredBy: by}
-		changed.add(it.res.Address())
-	case it.change.Action == Trigger || (it.change.Action == Update && !it.recreate) || it.change.Action == Move || it.change.Action == Import:
-		it.change.TriggeredBy = slices.Concat(it.change.TriggeredBy, by)
-	default:
-		return
+	var due map[string]time.Time
+	if it.due != nil {
+		due = map[string]time.Time{}
+		for _, src := range slices.Sorted(maps.Keys(it.due.By)) {
+			add(src)
+			due[src] = it.due.By[src].Since
+		}
 	}
-	it.change.TriggerAction = it.typ.StrongestAction(slices.Collect(maps.Values(it.fires))...)
+	if len(by) == 0 || it.change != nil && !it.exists {
+		return false
+	}
+	if it.change == nil {
+		it.change = it.trigger()
+	}
+	it.change.TriggeredBy, it.change.TriggerAction, it.change.Due = by, it.typ.StrongestAction(actions...), due
+	return true
+}
+
+// trigger is the change of an item that only runs its trigger action.
+func (it *item) trigger() *Change {
+	return &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Trigger}
 }
 
 // firedBy returns the action that a change to the resource at src fires, one of
 // those that triggers the item: what the config says of src, by any of its
-// graph.Names, or what it said at the last apply. The config goes first, but for
-// a src that left it, which fires what it did before. When neither names an
-// action, as in a record from before the type had several, any could be meant.
-func (it *item) firedBy(src string, left bool) string {
+// graph.Names, or what it said when the action became due, or at the last apply.
+// The config goes first, but for a src that left it, which fires what it did
+// before. When none names an action, as in a record from before the type had
+// several, any could be meant.
+func (it *item) firedBy(src string, left bool, due *state.Due) string {
+	names := graph.Names(src)
 	said := []map[string]string{it.res.TriggerActions}
+	before := []map[string]string{}
+	if due != nil {
+		if owed, ok := due.By[src]; ok {
+			before = append(before, map[string]string{src: owed.Action})
+		}
+	}
 	if it.rec != nil {
-		said = append(said, it.rec.TriggerActions)
+		before = append(before, it.rec.TriggerActions)
 	}
 	if left {
-		slices.Reverse(said)
+		said = append(before, said...)
+	} else {
+		said = append(said, before...)
 	}
 	for _, actions := range said {
 		var fired []string
-		for _, n := range graph.Names(src) {
+		for _, n := range names {
 			if a, ok := actions[n]; ok {
 				fired = append(fired, a)
 			}

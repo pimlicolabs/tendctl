@@ -314,6 +314,7 @@ func (r *remote) Needs(s any) []resource.Need {
 
 func (r *remote) Read(c *resource.Ctx, s any) (map[string]any, bool, error) {
 	ans, err := r.callFor(c, s, request{Call: callRead})
+	c.Unseen = ans.Unseen
 	return ans.Observed, ans.Exists, err
 }
 
@@ -322,13 +323,18 @@ func (r *remote) Desired(c *resource.Ctx, s any) (map[string]any, error) {
 	return ans.Observed, err
 }
 
-func (r *remote) Create(c *resource.Ctx, s any) (json.RawMessage, bool, error) {
+func (r *remote) Create(c *resource.Ctx, s any) (json.RawMessage, map[string]any, error) {
 	ans, err := r.callFor(c, s, request{Call: callCreate})
-	return ans.Data, ans.Exists, err
+	c.Started = ans.Started
+	if ans.Exists && ans.Observed == nil {
+		ans.Observed = map[string]any{} // a type that observes nothing
+	}
+	return ans.Data, ans.Observed, err
 }
 
 func (r *remote) Update(c *resource.Ctx, s any, data json.RawMessage, settled map[string]any) error {
-	_, err := r.callFor(c, s, request{Call: callUpdate, Data: data, Settled: settled})
+	ans, err := r.callFor(c, s, request{Call: callUpdate, Data: data, Settled: settled})
+	c.Started = ans.Started
 	return err
 }
 
