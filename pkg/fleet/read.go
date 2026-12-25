@@ -358,6 +358,7 @@ func (r *reader) host(b block, name hcl.Range) *Host {
 	}
 	if v, ok := r.attribute(b, "sudo_password"); ok {
 		switch {
+		case !v.IsKnown() && byContainer: // which is reached without it
 		case !v.IsKnown():
 			h.lacks = append(h.lacks, v.lack("sudo_password"))
 		case v.Type() != cty.String:

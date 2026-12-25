@@ -37,6 +37,8 @@ func TestTarget(t *testing.T) {
 		`ssh = env("EMPTY")`:              {"(from the environment)", "fleet.hcl:3: ssh is empty"},
 		`container = env("EMPTY")`:        {"(from the environment)", "fleet.hcl:3: container is empty"},
 
+		"container = \"c\"\n sudo_password = env(\"UNSET\")":    {"container c", "container c"},
+		"container = \"c\"\n sudo_password = env(\"SET\")":      {"container c", "container c"},
 		`ssh = "${env("UNSET")}${env("SET")}${env("NONE")}"`:    {"(from the environment)", "fleet.hcl:3: ssh needs the environment variables NONE, UNSET, which are not set"},
 		"ssh = env(\"UNSET\")\n sudo_password = env(\"UNSET\")": {"(from the environment)", "fleet.hcl:3: ssh needs the environment variable UNSET, which is not set; fleet.hcl:4: sudo_password needs the environment variable UNSET, which is not set"},
 	} {
