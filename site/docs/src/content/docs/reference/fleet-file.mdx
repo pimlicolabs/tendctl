@@ -310,7 +310,9 @@ what is not.
 
 Only the value itself is hidden, be it a text, a list or an object. The rest of
 [`fleet`](#fleet-in-configs) is not sensitive because of it: `fleet.groups.web`, or a
-`for` expression over it, still works in `for_each`.
+`for` expression over it, still works in `for_each`. Only a condition or an index in
+`[ ]` that reads the value makes the whole expression sensitive, the names too: what
+comes out of it tells something of the value.
 
 `ssh`, `container`, `ssh_options` and `sudo_password` can be sensitive. The name of a
 host, `groups`, `config` and the names of variables can't: tend prints them.

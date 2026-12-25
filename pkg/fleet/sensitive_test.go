@@ -345,3 +345,42 @@ func TestSensitiveValueOfAnyShape(t *testing.T) {
 		}
 	}
 }
+
+// The same for what hosts get from a for_each with sensitive values, in a module
+// that is given all hosts.
+func TestSensitiveEachValueInModule(t *testing.T) {
+	write(t, map[string]string{
+		"c/main.hcl": "variable \"key\" {}\nmodule \"m\" {\n source = \"../m\"\n hosts = fleet.hosts\n}\n",
+		"m/main.hcl": `variable "hosts" {}
+file "x" {
+  for_each = { for n, h in var.hosts : n => var.hosts[n].vars.key }
+  path     = "/tmp/${each.key}"
+  content  = "%{ for k, v in each.value }${k} ${v}%{ endfor }"
+}
+`})
+	f := loaded(t, `hosts {
+  for_each = { a = sensitive({ secretName99 = "`+hunter+`" }), b = { plain = sensitive("`+hunter+`") } }
+  config   = ["./c"]
+  vars     = { key = each.value }
+}`)
+	for _, h := range f.Hosts {
+		if v := h.Values["key"]; v.String() != secret.Shown {
+			t.Errorf("tend hosts shows %s", v)
+		}
+		res, diags := h.Config(testFacts, nil)
+		if diags.HasErrors() {
+			t.Fatal(printed(t, res, diags))
+		}
+		got := map[string]string{}
+		for _, r := range res.Graph.Resources {
+			got[r.Address()] = secret.New(r.Secrets...).Hide(string(r.Spec))
+			if !slices.Equal(r.Sensitive, []string{"content"}) {
+				t.Errorf("%s: %v", r.Address(), r.Sensitive)
+			}
+		}
+		a, b := got[`module.m.file.x["a"]`], got[`module.m.file.x["b"]`]
+		if len(got) != 2 || !strings.Contains(a, `"/tmp/a"`) || !strings.Contains(a, `"(sensitive) (sensitive)"`) || !strings.Contains(b, `"plain (sensitive)"`) {
+			t.Errorf("%s: %q", h.Name, got)
+		}
+	}
+}

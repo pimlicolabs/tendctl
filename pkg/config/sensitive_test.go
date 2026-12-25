@@ -303,6 +303,7 @@ variable "sets" {
 locals {
   apps = { web = sensitive({ alphaKey77 = "betaVal88" }) }
   by   = { alphaKey77 = "alphaKey77 opens it" }
+  is   = { alphaKey77 = true }
 }
 exec "x" {
   command      = %s
@@ -336,6 +337,7 @@ exec "x" {
 		"apps in a template":        {`templatefile("t", { apps = local.apps })`, `a%{ for a, m in apps } ${a} ${jsonencode(m)}%{ endfor }`, `a web {"(sensitive)":"(sensitive)"}`},
 		"keys made of a secret":     {`"a ${keys({ "${var.s}-more" = 1 })[0]}"`, "", "a (sensitive)"},
 		"by a key":                  {`"a ${[for k, v in var.m : local.by[k]][0]}"`, "", secret.Shown},
+		"a yes by a key":            {`join(" ", [for k, v in var.m : "${k} ${local.is[k] ? "yes" : "no"}"])`, "", secret.Shown},
 		"by a key in a set of sets": {`"a ${[for s in toset([toset(keys(var.m))]) : [for k in s : local.by[k]]][0][0]}"`, "", secret.Shown},
 		"keys function":             {`"a ${join(",", keys(var.m))} ${values(var.m)[0]}"`, "", "a (sensitive) (sensitive)"},
 	} {
