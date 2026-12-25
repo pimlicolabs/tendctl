@@ -175,7 +175,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <span class="k">file</span> <span class="s">"caddyfile"</span> {
   <span class="a">path</span>       = <span class="s">"/etc/caddy/Caddyfile"</span>
   <span class="a">content</span>    = templatefile(<span class="s">"Caddyfile.tmpl"</span>, { domain = var.domain })
-  <span class="a">depends_on</span> = [apt_package.caddy]
+  <span class="a">depends_on</span> = apt_package.caddy
 }
 
 <span class="k">systemd_service</span> <span class="s">"caddy"</span> {

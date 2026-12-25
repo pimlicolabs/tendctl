@@ -37,12 +37,12 @@ apt_repository "caddy" {
 
 apt_package "caddy" {
   name       = "caddy"
-  depends_on = [apt_repository.caddy]
+  depends_on = apt_repository.caddy
 }
 
 directory "sites" {
   path       = "/etc/caddy/sites"
-  depends_on = [apt_package.caddy]
+  depends_on = apt_package.caddy
 }
 
 file "caddyfile" {

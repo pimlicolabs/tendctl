@@ -77,19 +77,19 @@ directory "data" {
   `depends_on`, `triggers` and the like. `for_each`, `when`, `depends_on`
   and `triggers` work on a call as on a resource. A module cannot use `env`, and
   reads files only from its own directory. `examples/modules` is one to try.
-- Meta-arguments on every resource: `when` (include it only if true),
-  `for_each` (a map or a set of strings; `each.key`, `each.value`; instances
-  are `type.name["key"]`), `depends_on`, `triggered_by` (react to a change
-  of these resources, such as by running a command again; a `systemd_service`
-  has `reloaded_by` and `restarted_by` instead), `triggers` (the same from the
-  other side: have these resources react, as in
+- Meta-arguments on every resource: `when` (include it only if true), `for_each`
+  (a map or a set of strings; `each.key`, `each.value`; instances are
+  `type.name["key"]`), `depends_on`, `triggered_by` (react to a change of these
+  resources, such as by running a command again; a `systemd_service` has
+  `reloaded_by` and `restarted_by` instead), `triggers` (the same from the other
+  side: have these resources react, as in
   `triggers = systemd_service.caddy.reload`), and a `lifecycle` block with
   `prevent_destroy`, `on_remove` (`"delete"` or `"forget"`) and
-  `ignore_changes`. The lists take one resource without brackets, and may name
-  a resource, or an instance, whose `when` is false: it adds nothing, so a resource can depend on the
-  package of each family, as in
-  `depends_on = [apt_package.ufw, dnf_package.firewalld]`. A reference from
-  an attribute to a disabled resource is an error.
+  `ignore_changes`. The lists take one resource without brackets, and may name a
+  resource, or an instance, whose `when` is false: it adds nothing, so a
+  resource can depend on the package of each family, as in `depends_on =
+  [apt_package.ufw, dnf_package.firewalld]`. A reference from an attribute to a
+  disabled resource is an error.
 - An `import` block (`to`, and `id` for a `cron_job`) takes over something
   already on the host as if tend had created it. A `removed` block (`from`,
   `on_remove`) says what happens to an adopted resource, or to a whole module,
