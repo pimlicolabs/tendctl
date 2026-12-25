@@ -212,24 +212,25 @@ func body(res *fleet.Result, width int) string {
 	return strings.Join(parts, "\n\n")
 }
 
-// renderHosts prints a line for each host.
-func renderHosts(w io.Writer, hosts []*fleet.Host) {
+// renderHosts prints a line for each host, with show also what is sensitive.
+func renderHosts(w io.Writer, hosts []*fleet.Host, show bool) {
 	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	for _, h := range hosts {
-		fmt.Fprintf(table, "%s\t%s\t%s\n", h.Name, h.Reached(), strings.Join(h.Groups, ", "))
+		fmt.Fprintf(table, "%s\t%s\t%s\n", h.Name, h.Reached(show), strings.Join(h.Groups, ", "))
 	}
 	table.Flush()
 }
 
 // renderDetails prints what each host gets, and below it why its variables did
 // not all get a value. vars has those of each result, or nil for a failed one.
-func renderDetails(w io.Writer, results []*fleet.Result, vars map[*fleet.Host][]config.Variable, width int) {
+// With show it prints what is sensitive.
+func renderDetails(w io.Writer, results []*fleet.Result, vars map[*fleet.Host][]config.Variable, show bool, width int) {
 	for i, res := range results {
 		if i > 0 {
 			fmt.Fprintln(w)
 		}
 		h := res.Host
-		fmt.Fprintf(w, "%s  %s\n  groups  %s\n", h.Name, h.Reached(), strings.Join(h.Groups, ", "))
+		fmt.Fprintf(w, "%s  %s\n  groups  %s\n", h.Name, h.Reached(show), strings.Join(h.Groups, ", "))
 		var dirs strings.Builder
 		table := tabwriter.NewWriter(&dirs, 0, 0, 3, ' ', 0)
 		for _, d := range h.Dirs {
@@ -237,7 +238,7 @@ func renderDetails(w io.Writer, results []*fleet.Result, vars map[*fleet.Host][]
 		}
 		table.Flush()
 		renderDetail(w, "config", dirs.String())
-		renderDetail(w, "vars", variables(h, vars[h]))
+		renderDetail(w, "vars", variables(h, vars[h], show))
 		if res.Err != nil {
 			fmt.Fprintf(w, "\n%s\n", indent(body(res, width-2), "  "))
 		}
@@ -252,8 +253,9 @@ func renderDetail(w io.Writer, label, lines string) {
 }
 
 // variables lists the variables of the config of h, with where the value of
-// each comes from. Without them it lists the values of the fleet file.
-func variables(h *fleet.Host, vars []config.Variable) string {
+// each comes from. Without them it lists the values of the fleet file. With show
+// it shows what is sensitive.
+func variables(h *fleet.Host, vars []config.Variable, show bool) string {
 	if vars == nil {
 		for _, name := range slices.Sorted(maps.Keys(h.Values)) {
 			vars = append(vars, config.Variable{Name: name, Value: h.Values[name].Value, Range: h.Values[name].Range})
@@ -265,8 +267,12 @@ func variables(h *fleet.Host, vars []config.Variable) string {
 		if !ok {
 			value.From = "default"
 		}
-		value.Value = v.Value // which has the type of the variable
-		fmt.Fprintf(&out, "%s = %s\n  %s, %s:%d\n", v.Name, value, value.From, v.Range.Filename, v.Range.Start.Line)
+		value = value.With(v.Value) // which has the type of the variable
+		text := value.String()
+		if show {
+			text = value.Clear()
+		}
+		fmt.Fprintf(&out, "%s = %s\n  %s, %s:%d\n", v.Name, text, value.From, v.Range.Filename, v.Range.Start.Line)
 	}
 	return out.String()
 }

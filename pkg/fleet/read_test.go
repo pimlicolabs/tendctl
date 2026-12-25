@@ -104,7 +104,7 @@ host "2001:db8::1" {
 	}
 	var got []string
 	for _, h := range f.Hosts {
-		line := h.Name + " " + h.Reached()
+		line := h.Name + " " + h.Reached(false)
 		for _, d := range h.Dirs {
 			line += " " + d.Path
 			if d.From != h.Name {
@@ -371,7 +371,7 @@ b: root@10.0.0.2; all web; base of all b of b; b = true of b:9 ip = "10.0.0.2" o
 	} {
 		var got []string
 		for _, h := range loaded(t, groups+c.src).Hosts {
-			got = append(got, h.Name+": "+h.Reached()+"; "+inherited(h))
+			got = append(got, h.Name+": "+h.Reached(false)+"; "+inherited(h))
 		}
 		if got := strings.Join(got, "\n"); got != c.want {
 			t.Errorf("%s:\n%s\nwant\n%s", name, got, c.want)
@@ -411,7 +411,7 @@ func TestHostsFromEnvironment(t *testing.T) {
 		f := loaded(t, all+src)
 		var got []string
 		for _, h := range f.Hosts {
-			got = append(got, h.Name+": "+h.Reached()+"; "+inherited(h))
+			got = append(got, h.Name+": "+h.Reached(false)+"; "+inherited(h))
 			for name, v := range h.Values {
 				if v.ContainsMarked() {
 					t.Errorf("%s: %s has marks", h.Name, name)

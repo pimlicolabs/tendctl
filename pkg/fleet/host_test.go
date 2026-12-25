@@ -66,7 +66,7 @@ func TestTarget(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s: %s, want %s", attrs, got, c.want)
 		}
-		if got := f.Hosts[0].Reached(); got != c.reached {
+		if got := f.Hosts[0].Reached(false); got != c.reached {
 			t.Errorf("%s: reached %s, want %s", attrs, got, c.reached)
 		}
 		if _, err := f.Hosts[1].Target(o); err != nil {
@@ -124,7 +124,7 @@ group "all" {
 			} else if ssh, ok := at.(*target.Remote).Transport.(*target.SSH); ok {
 				got = strings.Join(ssh.Options, " ")
 			} else {
-				got = f.Hosts[0].Reached()
+				got = f.Hosts[0].Reached(false)
 			}
 			if got != want {
 				t.Errorf("%s%s: %s, want %s", block, attrs, got, want)

@@ -31,6 +31,10 @@
 // All declarations of all scopes are nodes of one graph. A value knows which
 // resources it comes from, however far it was passed, so that a resource
 // depends on those and on nothing else.
+//
+// A value that is sensitive has a mark (sensitive.go), which follows it wherever
+// it goes. A resource that is given one says so in the graph, and no error of
+// this package shows it.
 package config
 
 import (
@@ -73,8 +77,8 @@ type Fleet struct {
 	Host string
 	// Values sets variables; each must be declared by the config.
 	Values map[string]Input
-	// Object is what expressions see as fleet, without marks. It has the
-	// attributes of fleetType.
+	// Object is what expressions see as fleet, with no marks but that of what is
+	// sensitive. It has the attributes of fleetType.
 	Object cty.Value
 	// Errors are what is wrong with the values of the hosts of each group, all
 	// included. The parts of Object that they are about are not to be used: a
@@ -82,7 +86,8 @@ type Fleet struct {
 	Errors map[string]hcl.Diagnostics
 }
 
-// Input is a variable's value, without marks, and where it is written.
+// Input is a variable's value, with no marks but that of what is sensitive, and
+// where it is written.
 type Input struct {
 	cty.Value
 	Range hcl.Range
@@ -96,6 +101,7 @@ type Input struct {
 type Result struct {
 	Graph *graph.Graph
 	// Files holds the parsed sources, for printing diagnostics with context.
+	// What is sensitive in their text is masked.
 	Files map[string]*hcl.File
 	// Variables are those of the config that is run, by name. It is nil when
 	// not every one got a value, and set when only a later phase failed.
@@ -104,7 +110,8 @@ type Result struct {
 
 // Variable is a variable and the value it got.
 type Variable struct {
-	Name  string
+	Name string
+	// Value has the mark of what is sensitive (IsSensitive).
 	Value cty.Value
 	// Range is where the value is written: that of an Input, or of the default.
 	// It is empty for one that no file gives.
@@ -150,7 +157,9 @@ func newLoader(opts Options) *loader {
 func Load(opts Options) (*Result, hcl.Diagnostics) {
 	l := newLoader(opts)
 	g := l.load()
-	return &Result{Graph: g, Files: l.parser.Files(), Variables: l.variables}, l.diags
+	files := l.shownFiles()
+	hideSource(l.diags, l.parser.Files(), files)
+	return &Result{Graph: g, Files: files, Variables: l.variables}, l.diags
 }
 
 // load runs the phases and returns the graph, or nil after an error in any

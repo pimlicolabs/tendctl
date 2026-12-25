@@ -45,6 +45,8 @@ type Local struct {
 	StateDir string
 	// Providers finds the providers that graphs name.
 	Providers Providers
+	// Reveal makes Plan give engine.Plan.Clear as well.
+	Reveal bool
 }
 
 // Providers are the releases of providers, by name.
@@ -85,7 +87,7 @@ func (l *Local) engine(g *graph.Graph, onEvent func(engine.Event)) (*engine.Engi
 		dir = state.DefaultDir
 	}
 	bins, err := l.Providers.binaries(g, runtime.GOOS, runtime.GOARCH)
-	return &engine.Engine{Registry: resources.Registry(), Store: state.Store{Dir: dir}, OnEvent: onEvent, Providers: bins}, err
+	return &engine.Engine{Registry: resources.Registry(), Store: state.Store{Dir: dir}, OnEvent: onEvent, Providers: bins, Reveal: l.Reveal}, err
 }
 
 func (l *Local) Facts(ctx context.Context) (facts.Facts, error) { return facts.Gather() }

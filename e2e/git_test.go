@@ -36,6 +36,22 @@ git_config "helper" {
 			t.Fatalf("config: %q", got)
 		}
 
+		// A value with what git and sed read otherwise, into a file that a link
+		// leads to and that only its user reads.
+		h.sh("cd /home/tend-git && mv .gitconfig real && chmod 600 real && ln -s real .gitconfig")
+		h.apply(h.graph(`git_config "email" {
+  user  = "tend-git"
+  key   = "user.email"
+  value = "a \"b\" \\ & / # c"
+}`))
+		if got := set(); got != "user.name=Orig\nuser.email=a \"b\" \\ & / # c\n" {
+			t.Fatalf("config: %q", got)
+		}
+		if got := h.sh("cd /home/tend-git && readlink .gitconfig && stat -c '%a %U' real"); got != "real\n600 tend-git\n" {
+			t.Fatalf("the file: %q", got)
+		}
+		h.apply(g)
+
 		h.undecided(h.graph(""), "git_config.email")
 		h.apply(h.graph(removed("git_config.email", "forget")))
 		if got := set(); got != "user.name=Orig\nuser.email=tend@tend.test\n" {

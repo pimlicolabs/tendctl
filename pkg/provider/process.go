@@ -165,24 +165,33 @@ type disappeared string
 func (e disappeared) Error() string { return string(e) }
 func (e disappeared) Unwrap() error { return resource.ErrDisappeared }
 
-// tail keeps the end of what is written to it.
+// tail keeps the last lines of what is written to it. It cuts none in two: what
+// is left of a secret at the start would not be found, and hidden.
 type tail struct {
 	mu  sync.Mutex
 	buf []byte
+	cut bool // the first line in buf is not whole
 }
 
 func (t *tail) Write(b []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.buf = append(t.buf, b...)
-	t.buf = t.buf[max(0, len(t.buf)-8<<10):]
+	if over := len(t.buf) - 8<<10; over > 0 {
+		t.cut = t.buf[over-1] != '\n'
+		t.buf = t.buf[over:]
+	}
 	return len(b), nil
 }
 
 func (t *tail) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return strings.TrimSpace(string(t.buf))
+	text := string(t.buf)
+	if t.cut {
+		_, text, _ = strings.Cut(text, "\n")
+	}
+	return strings.TrimSpace(text)
 }
 
 // remote runs the operations of one type in a provider.

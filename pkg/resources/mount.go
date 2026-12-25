@@ -581,7 +581,7 @@ func (s *MountSpec) listed(c *resource.Ctx) (string, error) {
 		return "", err
 	}
 	defer os.Remove(dir)
-	ctx, cancel := context.WithTimeout(c, serverTimeout)
+	ctx, cancel := context.WithTimeout(c.Context, serverTimeout)
 	defer cancel()
 	out, err := (&resource.Ctx{Context: ctx}).Output(resource.Command{Name: "unshare", Args: []string{
 		"--mount", "sh", "-c", `mount -t "$1" -o "$2" --source "$3" --target "$4" && cat /proc/self/mountinfo`, "sh",
@@ -620,7 +620,7 @@ func unmount(c *resource.Ctx, path string, top *mountInfo) (string, error) {
 	if !slices.Contains(networkFilesystems, top.FSType) {
 		return c.Exec("umount", path)
 	}
-	ctx, cancel := context.WithTimeout(c, serverTimeout)
+	ctx, cancel := context.WithTimeout(c.Context, serverTimeout)
 	defer cancel()
 	out, err := (&resource.Ctx{Context: ctx}).Exec("umount", path)
 	if err == nil || c.Err() != nil || ctx.Err() == nil {

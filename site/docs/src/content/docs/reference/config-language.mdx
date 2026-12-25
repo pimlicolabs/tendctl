@@ -39,6 +39,8 @@ then from `default`.
   strings, and an attribute of another type converts them, so `"true"` works for
   a bool. With one, a list, set, map, object or tuple is written as JSON:
   `--var 'aliases=["www.example.com"]'`.
+- `sensitive = true` keeps the value, and everything made of it, out of what tend
+  prints. See [Secrets](/docs/guides/secrets-and-data/#secrets).
 
 | Type | Takes |
 | --- | --- |

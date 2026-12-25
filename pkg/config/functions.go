@@ -22,7 +22,7 @@ import (
 // in the map that it returns.
 func Functions(dir string, partial bool) map[string]function.Function {
 	fns := functionsOver(files{dir: dir})
-	fns["env"] = envFunc(partial)
+	fns["env"] = discreet("env", envFunc(partial))
 	return fns
 }
 
@@ -75,6 +75,11 @@ func functionsOver(dir files) map[string]function.Function {
 	fns["fileexecutable"] = fileExecutableFunc(dir)
 	fns["setsubtract"] = stdlib.SetSubtractFunc
 	fns["templatefile"] = templateFileFunc(dir, fns)
+	// In this map, since templates call functions through it.
+	for name, f := range fns {
+		fns[name] = discreet(name, f)
+	}
+	fns["sensitive"] = sensitiveFunc
 	return fns
 }
 
@@ -273,7 +278,8 @@ func templateFileFunc(dir files, fns map[string]function.Function) function.Func
 		Description: "Renders a file, relative to the config file's directory, as an HCL template with the given variables.",
 		Params: []function.Parameter{
 			{Name: "path", Type: cty.String},
-			{Name: "vars", Type: cty.DynamicPseudoType},
+			// With its marks, for the functions that the template calls.
+			{Name: "vars", Type: cty.DynamicPseudoType, AllowMarked: true},
 		},
 		Type: function.StaticReturnType(cty.String),
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
@@ -285,7 +291,7 @@ func templateFileFunc(dir files, fns map[string]function.Function) function.Func
 			if err != nil {
 				return cty.NilVal, err
 			}
-			vars := args[1]
+			vars, marks := args[1].Unmark()
 			if !vars.Type().IsObjectType() && !vars.Type().IsMapType() {
 				return cty.NilVal, fmt.Errorf("vars must be an object, such as { domain = var.domain }")
 			}
@@ -296,12 +302,17 @@ func templateFileFunc(dir files, fns map[string]function.Function) function.Func
 				}
 			}
 			if !vars.IsWhollyKnown() {
-				return cty.UnknownVal(cty.String), nil
+				_, marks := args[1].UnmarkDeep()
+				return cty.UnknownVal(cty.String).WithMarks(marks), nil
 			}
 			if diags.HasErrors() {
 				return cty.NilVal, diags
 			}
-			out, diags := expr.Value(&hcl.EvalContext{Variables: vars.AsValueMap(), Functions: fns})
+			named := vars.AsValueMap()
+			for name, v := range named {
+				named[name] = v.WithMarks(marks)
+			}
+			out, diags := Evaluate(expr, &hcl.EvalContext{Variables: named, Functions: fns})
 			if diags.HasErrors() {
 				return cty.NilVal, diags
 			}

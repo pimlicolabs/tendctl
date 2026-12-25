@@ -34,6 +34,8 @@ type variable struct {
 	// is written, if it is in a file.
 	given      cty.Value
 	givenRange hcl.Range
+	// sensitive is set when tend must not print its value.
+	sensitive bool
 	// readsEach is set when the call sets it from each.
 	readsEach bool
 }
@@ -50,6 +52,7 @@ var variableSchema = &hcl.BodySchema{
 	Attributes: []hcl.AttributeSchema{
 		{Name: "default"},
 		{Name: "description"},
+		{Name: "sensitive"},
 		{Name: "type"},
 	},
 }
@@ -59,6 +62,11 @@ func (l *loader) declareVariable(name string, d decl, def *hcl.Block) *variable 
 	v := &variable{decl: d, label: name}
 	body, diags := def.Body.Content(variableSchema)
 	l.fail(diags...)
+	if a, ok := body.Attributes["sensitive"]; ok {
+		diags := decodeLiteral(a, cty.Bool, &v.sensitive)
+		l.fail(diags...)
+		v.sensitive = v.sensitive || diags.HasErrors()
+	}
 	if a, ok := body.Attributes["type"]; ok {
 		typ, diags := typeexpr.TypeConstraint(a.Expr)
 		l.fail(diags...)
@@ -85,16 +93,32 @@ func (v *variable) typed() bool { return v.typ != cty.NilType }
 // convert converts a value written at rng to the variable's type.
 func (v *variable) convert(val cty.Value, rng hcl.Range) (cty.Value, hcl.Diagnostics) {
 	if !v.typed() {
-		return val, nil
+		return v.mark(val), nil
 	}
 	out, err := convert.Convert(val, v.typ)
 	if err != nil {
+		if IsSensitive(val) {
+			err = errors.New(notShown)
+		}
 		return cty.DynamicVal, hcl.Diagnostics{errDiag(v.mismatch(err), &rng)}
 	}
-	return out, nil
+	return v.mark(out), nil
 }
 
+// mark returns val, a value of v, with the mark of what is sensitive if v is.
+func (v *variable) mark(val cty.Value) cty.Value {
+	if v.sensitive {
+		return Sensitive(val)
+	}
+	return val
+}
+
+// mismatch says why a value does not fit the type of v. err can quote a part of
+// the value.
 func (v *variable) mismatch(err error) string {
+	if v.sensitive {
+		err = errors.New(notShown)
+	}
 	return fmt.Sprintf("variable %q must be %s: %s%s", v.label, typeexpr.TypeString(v.typ), where(err), err)
 }
 
@@ -121,9 +145,9 @@ func where(err error) string {
 // only checked.
 func (v *variable) unknown() cty.Value {
 	if !v.typed() {
-		return cty.UnknownVal(cty.String)
+		return v.mark(cty.UnknownVal(cty.String))
 	}
-	return cty.UnknownVal(v.typ)
+	return v.mark(cty.UnknownVal(v.typ))
 }
 
 // fromText returns the value that text stands for, from the command line or
@@ -133,7 +157,7 @@ func (v *variable) fromText(text string) (cty.Value, error) {
 	val := cty.StringVal(text)
 	switch {
 	case !v.typed() || v.typ == cty.DynamicPseudoType:
-		return val, nil
+		return v.mark(val), nil
 	case v.typ == cty.Number:
 		if as, ok := readsAs(text); !ok {
 			return cty.NilVal, errors.New(v.mismatch(fmt.Errorf("%s reads as %s: write that, or give the variable the type string", text, as)))
@@ -148,7 +172,7 @@ func (v *variable) fromText(text string) (cty.Value, error) {
 	if err != nil {
 		return cty.NilVal, errors.New(v.mismatch(err))
 	}
-	return out, nil
+	return v.mark(out), nil
 }
 
 func fromJSON(raw []byte) (cty.Value, error) {
@@ -285,6 +309,9 @@ func (v *variable) eval(l *loader, f *frame) hcl.Diagnostics {
 	case a != nil:
 		// What the call says is evaluated where the call is.
 		val, diags := l.value(f.parent, &v.decl, a.Expr, f.each)
+		if v.sensitive {
+			diags = hideDetails(diags, false) // no part of it has to be marked
+		}
 		if v.readsEach {
 			val.from = slices.Concat(val.from, f.eachFrom)
 		}
@@ -314,7 +341,9 @@ func NumberTexts(f *hcl.File) hcl.Diagnostics {
 		}
 		text := string(lit.SrcRange.SliceBytes(f.Bytes))
 		if as, ok := readsAs(text); !ok {
-			return hcl.Diagnostics{errDiag(numberText(text, as), lit.SrcRange.Ptr())}
+			d := errDiag(numberText(text, as), lit.SrcRange.Ptr())
+			d.Extra = numberLiteral{}
+			return hcl.Diagnostics{d}
 		}
 		return nil
 	})

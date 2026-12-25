@@ -285,7 +285,8 @@ firewall_port "postgres" {
   configs. Reading one that some host lacks is an error at that line of the
   config. Read it with `lookup(each.value.vars, "port", 3000)`. Or, if the config of
   every host declares the variable, set it in the group `all`.
-- Every config can read the `vars` of every host, secrets among them.
+- Every config can read the `vars` of every host, secrets among them. A
+  [sensitive](#sensitive-values) one is sensitive there too.
 - A config that reads a group, or all hosts, fails while a value of one of those
   hosts has an error: two groups disagree, or an environment variable is not set.
   One that reads only `fleet.host` does not.
@@ -296,8 +297,24 @@ firewall_port "postgres" {
 - Without `-f`, a config that reads `fleet` is an error. `tend validate -c` takes
   it as unknown.
 
+## Sensitive values
+
+`sensitive(value)` marks a value, as in
+`vars = { db_password = sensitive(env("DB_PASSWORD")) }`, and tend prints it nowhere,
+in no host's plan or error either.
+
+The mark goes with the value into the config, whether the variable there has
+`sensitive = true` or not. A value for a variable that has it is hidden without the
+function too. [Secrets](/docs/guides/secrets-and-data/#secrets) says what is hidden and
+what is not.
+
+`ssh`, `container`, `ssh_options` and `sudo_password` can be sensitive. The name of a
+host, `groups`, `config` and the names of variables can't: tend prints them.
+
 ## What tend does not print
 
+- `tend hosts` prints `(sensitive)` for a [sensitive value](#sensitive-values). With
+  `--show-sensitive`, on a terminal, it prints the value.
 - `sudo_password` is not in any output.
 - `tend hosts` prints `(from the environment)` for the value of a variable, or an
   `ssh` or `container`, that was read with `env()`. It shows the names of groups and
@@ -309,11 +326,10 @@ firewall_port "postgres" {
 - No error shows a line of the fleet file. It says which line to look at, as in
   `fleet.hcl:12`.
 
-Beyond that, a value is like any other. When a host can't be reached, the error
-names its ssh destination, also one from the environment, and quotes what ssh says,
-which can hold a part of `ssh_options`. A config's own error can
-quote a value that the config got. And a plan shows what a file will hold, unless
-the file is [`sensitive`](/docs/guides/secrets-and-data/).
+Beyond that, a value from `env()` is like any other. When a host can't be reached, the
+error quotes what ssh says, which can hold a part of `ssh_options`. A config's own
+error can quote a value that the config got, and a plan shows what a file will hold.
+Mark a secret with [`sensitive`](#sensitive-values) to keep it out of all of these.
 
 ## Commands
 
@@ -362,7 +378,8 @@ having one:
 
 What is wrong with a host goes to standard error too, and the errors of a config
 only there. A plan, or another error, can hold values that the config got, also from
-the environment: treat the document as you treat those.
+the environment, unless they are [sensitive](#sensitive-values): treat the document as
+you treat those.
 
 `tend apply -f fleet.hcl --plan plan.json` applies it without asking:
 

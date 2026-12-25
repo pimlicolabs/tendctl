@@ -110,7 +110,8 @@ Changed outside tend since the last apply:
 ```
 
 Only the attributes meant for secrets work this way, such as `password`, or
-`secret_env` of a `docker_container`. Plans show the others.
+`secret_env` of a `docker_container`. Plans show the others, unless they hold a
+[sensitive value](/docs/guides/secrets-and-data/#secrets), and state has that in clear.
 
 ## Stop using a provider
 

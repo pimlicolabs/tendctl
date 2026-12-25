@@ -3,14 +3,17 @@ package resources
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -33,6 +36,9 @@ func (s *DownloadSpec) Normalize() error {
 	if !strings.HasPrefix(s.URL, "https://") && !strings.HasPrefix(s.URL, "http://") {
 		return fmt.Errorf("url %q must be an http or https URL", s.URL)
 	}
+	if _, err := url.Parse(s.URL); err != nil {
+		return fmt.Errorf("url %q: %w", s.URL, withoutURL(err))
+	}
 	s.SHA256 = strings.ToLower(s.SHA256)
 	if s.SHA256 != "" && !hexSHA256.MatchString(s.SHA256) {
 		return fmt.Errorf("sha256 %q must be 64 hex digits", s.SHA256)
@@ -43,6 +49,15 @@ func (s *DownloadSpec) Normalize() error {
 	}
 	s.Mode, s.Owner, s.Group = m.Mode, m.Owner, m.Group
 	return nil
+}
+
+// withoutURL returns err without the URL that net/http puts before it, in a form
+// of its own: the caller names the one of the config.
+func withoutURL(err error) error {
+	if e, ok := errors.AsType[*url.Error](err); ok {
+		return e.Err
+	}
+	return err
 }
 
 func (s *DownloadSpec) meta() meta { return meta{Mode: s.Mode, Owner: s.Owner, Group: s.Group} }
@@ -56,7 +71,8 @@ type downloadObserved struct {
 	meta
 }
 
-// urlXattr records where a download came from.
+// urlXattr records where a download came from. Who can read the file can read it,
+// so that of a URL with a sensitive value in it is a digest.
 const urlXattr = "user.tend.url"
 
 type downloadImpl struct{}
@@ -78,17 +94,23 @@ func (downloadImpl) Read(c *resource.Ctx, s *DownloadSpec) (downloadObserved, bo
 		return downloadObserved{}, false, err
 	}
 	defer f.Close()
-	o, err := s.observe(f, fi)
+	o, err := s.observe(c, f, fi)
 	return o, true, err
 }
 
 // observe describes the file f.
-func (s *DownloadSpec) observe(f *os.File, fi os.FileInfo) (o downloadObserved, err error) {
+func (s *DownloadSpec) observe(c *resource.Ctx, f *os.File, fi os.FileInfo) (o downloadObserved, err error) {
 	o.meta = statMeta(fi)
 	if s.SHA256 != "" {
 		o.SHA256, err = sha256Of(f)
 	} else {
 		o.URL, err = getXattr(f, urlXattr)
+		if provider.Secret(o.URL).Kept() {
+			var digest string
+			if digest, err = provider.Digest(c, s.URL); digest == o.URL {
+				o.URL = s.URL
+			}
+		}
 	}
 	return o, err
 }
@@ -146,7 +168,7 @@ func (downloadImpl) Update(c *resource.Ctx, s *DownloadSpec, cur downloadObserve
 			return err
 		}
 		if ignored(c, s.contentAttr()) {
-			o, err := s.observe(live.f, live.fi)
+			o, err := s.observe(c, live.f, live.fi)
 			if err != nil {
 				return err
 			}
@@ -196,13 +218,14 @@ func fetch(c *resource.Ctx, s *DownloadSpec) (at placed, err error) {
 
 func fetchOnce(c *resource.Ctx, s *DownloadSpec) (at placed, retry bool, err error) {
 	c.Logf("download %s", s.URL)
-	req, err := http.NewRequestWithContext(c, http.MethodGet, s.URL, nil)
+	// Not c: its Context changes, and a connection reads this one after the call.
+	req, err := http.NewRequestWithContext(c.Context, http.MethodGet, s.URL, nil)
 	if err != nil {
 		return at, false, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return at, true, err
+		return at, true, fmt.Errorf("GET %s: %w", s.URL, withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -233,7 +256,13 @@ func fetchOnce(c *resource.Ctx, s *DownloadSpec) (at placed, retry bool, err err
 	if err := applyMeta(tmp, s.meta()); err != nil {
 		return at, false, named(err, s.Path)
 	}
-	if err := setXattr(tmp, urlXattr, s.URL); err != nil {
+	source := s.URL
+	if c.Secret[s.Path] {
+		if source, err = provider.Digest(c, s.URL); err != nil {
+			return at, false, err
+		}
+	}
+	if err := setXattr(tmp, urlXattr, source); err != nil {
 		return at, false, fmt.Errorf("record the source of %s: %w", s.Path, err)
 	}
 	if err := tmp.Close(); err != nil {

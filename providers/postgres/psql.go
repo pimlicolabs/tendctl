@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -40,6 +41,7 @@ func psql(c *resource.Ctx, port int, database, script string) (string, error) {
 	if err == nil {
 		return out, nil
 	}
+	err = psqlError{err}
 	if notInstalled(err) {
 		return "", fmt.Errorf("%w (port %d): PostgreSQL is not installed: %w", errNoServer, port, err)
 	}
@@ -50,6 +52,19 @@ func psql(c *resource.Ctx, port int, database, script string) (string, error) {
 	}
 	return "", err
 }
+
+// psqlError is a failed psql's error without the part of the statement that psql
+// shows, and the line that points into it. The statement is tend's and not the
+// user's, and psql cuts it anywhere: also in a sensitive value, whose start tend
+// then does not know for one.
+type psqlError struct{ err error }
+
+var statementPart = regexp.MustCompile(`(?m)^LINE \d+: .*\n(?: *\^\n?)?`)
+
+func (e psqlError) Error() string {
+	return strings.TrimRight(statementPart.ReplaceAllString(e.err.Error()+"\n", ""), "\n")
+}
+func (e psqlError) Unwrap() error { return e.err }
 
 // notInstalled reports whether err says that the host has no PostgreSQL.
 func notInstalled(err error) bool {

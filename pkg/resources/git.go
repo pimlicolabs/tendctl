@@ -2,6 +2,7 @@ package resources
 
 import (
 	"cmp"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -36,6 +37,11 @@ func (s *GitConfigSpec) Normalize() error {
 	}
 	if s.Value != "" {
 		s.Values, s.Value = []string{s.Value}, ""
+	}
+	for _, v := range s.Values {
+		if strings.ContainsRune(v, 0) {
+			return errors.New("a value cannot hold a NUL character: git ends it there")
+		}
 	}
 	return nil
 }
@@ -197,13 +203,38 @@ func setGitConfig(c *resource.Ctx, user, key string, values []string) error {
 	if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 5) { // 5: not set
 		return err
 	}
+	if len(values) == 0 {
+		return nil
+	}
+	// git takes a value only as an argument, which every user of the host can
+	// read while it runs. So it gets a word for each, and then sed, as its
+	// editor, the values: through its standard input.
+	var script strings.Builder
 	for _, v := range values {
-		if _, err := gitAs(c, user, "config", "--global", "--add", key, v); err != nil {
+		word := "tend-" + rand.Text()
+		if _, err := gitAs(c, user, "config", "--global", "--add", key, word); err != nil {
 			return err
 		}
+		fmt.Fprintf(&script, "s/%s/%s/\n", word, sedText.Replace(gitQuote(v)))
+	}
+	_, err = c.Output(resource.Command{
+		Name: "git", Args: []string{"config", "--global", "--edit"}, User: user,
+		Env:   []string{"GIT_EDITOR=sed -i --follow-symlinks -f -"},
+		Stdin: script.String(),
+	})
+	if err != nil {
+		return gitError{err}
 	}
 	return nil
 }
+
+// gitQuote returns v as git's config files have a value.
+func gitQuote(v string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\t", `\t`).Replace(v) + `"`
+}
+
+// sedText escapes what sed puts in the place of something.
+var sedText = strings.NewReplacer(`\`, `\\`, `/`, `\/`, `&`, `\&`)
 
 func (gitConfigImpl) Delete(c *resource.Ctx, s *GitConfigSpec, _ struct{}) error {
 	err := setGitConfig(c, s.User, s.Key, nil)

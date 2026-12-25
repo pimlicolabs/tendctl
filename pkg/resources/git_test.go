@@ -32,6 +32,49 @@ func gitHome(t *testing.T, config string) {
 	t.Setenv("LC_ALL", "C")
 }
 
+// Every user of the host can read the arguments of a process: no value is in
+// them, and git reads each back as it was given.
+func TestSetGitConfigArguments(t *testing.T) {
+	gitHome(t, "[user]\n\tname = Orig\n[http]\n\textraHeader = old\n")
+	bin, ran := t.TempDir(), filepath.Join(t.TempDir(), "ran")
+	for _, name := range []string{"git", "sed"} {
+		real, err := exec.LookPath(name)
+		if err != nil {
+			t.Skip(err)
+		}
+		script := "#!/bin/sh\nprintf '%s\\n' \"" + name + " $*\" >> " + ran + "\nexec " + real + " \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	c := &resource.Ctx{Context: context.Background()}
+	values := []string{"", "Authorization: hunter2", ` hunter2 "q" \ \n & / # ; $HOME 'x' `, "hunter2\n\tline", "hunter2\u00e9 tend-"}
+	if err := setGitConfig(c, "", "http.extraHeader", values); err != nil {
+		t.Fatal(err)
+	}
+	args, err := os.ReadFile(ran)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := string(args); strings.Contains(text, "hunter2") || !strings.Contains(text, "git config") || !strings.Contains(text, "sed ") {
+		t.Errorf("ran:\n%s", text)
+	}
+	got, err := gitAs(c, "", "config", "--global", "--null", "--get-all", "http.extraHeader")
+	if want := strings.Join(values, "\x00") + "\x00"; err != nil || got != want {
+		t.Errorf("got %q, want %q: %v", got, want, err)
+	}
+	if got, err := gitAs(c, "", "config", "--global", "user.name"); err != nil || got != "Orig\n" {
+		t.Errorf("user.name: %q, %v", got, err)
+	}
+	if err := setGitConfig(c, "", "http.extraHeader", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := gitAs(c, "", "config", "--global", "--list"); err != nil || got != "user.name=Orig\n" {
+		t.Errorf("unset: %q, %v", got, err)
+	}
+}
+
 // checkoutPath is a directory that passes for a checkout, so Desired asks the
 // remote.
 func checkoutPath(t *testing.T) string {

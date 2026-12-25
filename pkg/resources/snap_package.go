@@ -181,7 +181,7 @@ func snapdUp() (bool, error) {
 // snapdGet sends a GET request to snapd's API and returns the response's
 // body; an error that snapdDown recognizes when snapd is not there.
 func snapdGet(c *resource.Ctx, path string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(c, snapdTimeout)
+	ctx, cancel := context.WithTimeout(c.Context, snapdTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+path, nil)
 	if err != nil {

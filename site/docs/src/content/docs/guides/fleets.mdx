@@ -148,9 +148,13 @@ When two groups of a host disagree, that host fails until you set the value on t
 host, or in only one group. A misspelt name is an error too, because nothing
 declares it.
 
-For a value that changes with every run, or a secret, read the environment:
-`vars = { version = env("VERSION") }`. The [reference](/docs/reference/fleet-file/)
-has all the rules.
+For a value that changes with every run, read the environment:
+`vars = { version = env("VERSION") }`. Mark a secret as
+[sensitive](/docs/reference/fleet-file/#sensitive-values), and neither `tend hosts` nor
+a plan or an error of any host prints it:
+`vars = { db_password = sensitive(env("DB_PASSWORD")) }`. To see such a value on your
+terminal, add `--show-sensitive`. The [reference](/docs/reference/fleet-file/) has all
+the rules.
 
 ## Plan and apply
 

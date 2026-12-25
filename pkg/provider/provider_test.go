@@ -487,3 +487,25 @@ func TestUnseen(t *testing.T) {
 		t.Errorf("exists %v, unseen %v, %v", exists, c.Unseen, err)
 	}
 }
+
+// The start of what a provider printed is cut between lines, and not in a secret.
+func TestTail(t *testing.T) {
+	line := strings.Repeat("x", 99) + "\n"
+	var long tail
+	for range 100 {
+		long.Write([]byte(line))
+	}
+	if got := long.String(); len(got) < 8000 || strings.Trim(got, "x\n") != "" || strings.Index(got, "\n") != 99 {
+		t.Errorf("starts %q", got[:120])
+	}
+	var one tail
+	one.Write([]byte(strings.Repeat("x", 9000)))
+	if got := one.String(); got != "" {
+		t.Errorf("a line that is not whole: %.20q", got)
+	}
+	var short tail
+	short.Write([]byte("a\nb\n"))
+	if got := short.String(); got != "a\nb" {
+		t.Errorf("%q", got)
+	}
+}

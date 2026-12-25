@@ -47,6 +47,9 @@ func planCmd() *cobra.Command {
 		Short: "Show what apply would change, and what was changed by hand",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := f.checkReveal(asJSON, false); err != nil {
+				return err
+			}
 			if onFleet, err := f.checkFleet(cmd); err != nil {
 				return err
 			} else if onFleet {
@@ -81,6 +84,7 @@ func planCmd() *cobra.Command {
 	f.addTarget(cmd)
 	f.addFleet(cmd)
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the plan as JSON, which apply --plan takes; with a fleet file, those of all hosts")
+	f.addReveal(cmd, "in clear, and the diffs of files that hold one")
 	cmd.Flags().BoolVar(&detailed, "detailed-exitcode", false, "exit 2 when an apply has something to do")
 	return cmd
 }
@@ -94,6 +98,9 @@ func applyCmd() *cobra.Command {
 		Short: "Plan, ask for approval, then change the host to match the config",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := f.checkReveal(false, cmd.Flags().Changed("plan")); err != nil {
+				return err
+			}
 			if onFleet, err := f.checkFleet(cmd); err != nil {
 				return err
 			} else if onFleet {
@@ -140,6 +147,7 @@ func applyCmd() *cobra.Command {
 	f.addTarget(cmd)
 	f.addFleet(cmd)
 	cmd.Flags().BoolVar(&f.keepGoing, "keep-going", false, "with a fleet file: start the remaining hosts also after one has failed")
+	f.addReveal(cmd, "in clear in the plan, and the diffs of files that hold one")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "apply without asking")
 	cmd.Flags().StringVar(&planFile, "plan", "", "apply exactly this plan, saved by plan --json, without asking; exit 4 if the host now plans differently; with a fleet file, this holds for each host in it")
 	return cmd
@@ -256,7 +264,15 @@ var symbols = map[engine.Action]string{
 	engine.Import:    ">",
 }
 
+// renderPlan prints p, or what it hides too when it has that (Plan.Clear).
 func renderPlan(w io.Writer, p *engine.Plan) {
+	revealed := map[string]bool{} // content that is hidden without Clear
+	if p.Clear != nil {
+		for _, c := range p.Changes {
+			revealed[c.Address] = revealed[c.Address] || c.Sensitive
+		}
+		p = p.Clear
+	}
 	if len(p.Forgotten) > 0 {
 		defer fmt.Fprintf(w, "An apply that failed forgot %s. Until one finishes, tend keeps a note of that, so that no removal takes it along.\n", strings.Join(p.Forgotten, ", "))
 	}
@@ -318,7 +334,7 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 		if showsDiff(c) {
 			renderDiff(w, c.Diff)
 		}
-		renderContent(w, c)
+		renderContent(w, c, showsDiff(c) || revealed[c.Address])
 	}
 	var counts []string
 	for _, a := range []engine.Action{engine.Create, engine.Update, engine.Replace, engine.Delete, engine.Forget, engine.Undecided, engine.Trigger, engine.Move, engine.Import} {
@@ -377,13 +393,13 @@ func renderDiff(w io.Writer, diffs []engine.FieldDiff) {
 }
 
 // renderContent shows what a change writes: a text diff, indented, or that
-// sensitive content changes. A new file's diff is left out: its whole
-// content is in the config.
-func renderContent(w io.Writer, c engine.Change) {
+// sensitive content changes. A new file's diff is left out (diff is not set): its
+// whole content is in the config.
+func renderContent(w io.Writer, c engine.Change, diff bool) {
 	switch {
 	case c.Sensitive:
 		fmt.Fprintln(w, "      content: (sensitive)")
-	case c.TextDiff != "" && showsDiff(c):
+	case c.TextDiff != "" && diff:
 		for _, line := range strings.Split(strings.TrimSuffix(c.TextDiff, "\n"), "\n") {
 			if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
 				continue

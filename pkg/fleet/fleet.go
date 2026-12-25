@@ -66,6 +66,8 @@ type gives struct {
 type sshOptions struct {
 	args []string
 	lack string
+	// secrets are those of Host.secrets.
+	secrets []string
 }
 
 // Host is a host of a fleet file.
@@ -85,8 +87,12 @@ type Host struct {
 	Values map[string]Value
 
 	fleet *Fleet
-	// hidden is set when how it is reached was read from the environment.
-	hidden bool
+	// reached is what ssh or container says.
+	reached Value
+	// secrets are the texts about how it is reached that are not printed: what
+	// is sensitive or was read from the environment. ssh quotes what it is
+	// given.
+	secrets []string
 	// sshOptions are its own, then those of its groups. A container has none.
 	sshOptions   []string
 	sudoPassword *string // nil without one
@@ -120,7 +126,11 @@ type Value struct {
 	// Env is set when some part of it was read, or is missing, from the
 	// environment. The name of its variable is not a part of it.
 	Env bool
+	// Sensitive is set when some part of it must not be printed.
+	Sensitive bool
 
+	// marked is Value with the marks of what is sensitive, for configs.
+	marked cty.Value
 	// unset names the environment variables it needs that are not set.
 	unset []string
 }
