@@ -240,3 +240,27 @@ func TestDueForABatch(t *testing.T) {
 		h.runs("restart d", rs...)
 	}
 }
+
+// The removal of a source that the plan could not see may delete it: the plan
+// says that it triggers, and the apply runs the action when it did.
+func TestDueForARemovalThePlanDidNotSee(t *testing.T) {
+	for _, tc := range []struct{ there, ran string }{{"1", "restart d"}, {"", ""}} {
+		h := newDueHost(t)
+		src := h.odd()
+		c := conf(t, "1")
+		c.DependsOn = []string{"kv.server"}
+		server := res(t, "server", "server", "up")
+		h.apply(server, c, daemon(t, "d", "d", "kv.conf restart"))
+		if tc.there == "" {
+			delete(h.host, "conf")
+		}
+		delete(h.host, "server")
+		src.unseen["conf"] = true
+		h.on["create server"] = func() { delete(src.unseen, "conf") }
+		rs := []graph.Resource{server, daemon(t, "d", "d")}
+		if p := h.plan(rs...); p.Count(Trigger) != 1 {
+			t.Errorf("planned %s", actions(p))
+		}
+		h.runs(tc.ran, rs...)
+	}
+}

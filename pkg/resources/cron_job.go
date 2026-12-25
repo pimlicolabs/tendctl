@@ -314,6 +314,7 @@ func markJob(lines []string, s *CronJobSpec, job int) []string {
 func (cronJobImpl) Read(c *resource.Ctx, s *CronJobSpec) (cronJobObserved, bool, error) {
 	lines, err := readCrontab(c, s.User)
 	if errors.Is(err, errNoUser) || errors.Is(err, errNoCrontab) || errors.Is(err, errDenied) {
+		c.Unseen = true
 		return cronJobObserved{}, false, nil
 	}
 	if err != nil {

@@ -528,7 +528,15 @@ gem_package "tester" {
 		// bcrypt works as before.
 		make := strings.TrimSpace(h.sh("command -v make"))
 		h.fixture("mv "+make+" "+make+".tend-off", "if test -e "+make+".tend-off; then mv "+make+".tend-off "+make+"; fi")
-		for _, step := range []struct{ build, tbuild, addr string }{{"2", "1", "gem_package.bcrypt"}, {"2", "2", "gem_package.tester"}} {
+		for i, step := range []struct{ build, tbuild, addr string }{{"2", "1", "gem_package.bcrypt"}, {"2", "2", "gem_package.tester"}} {
+			if i > 0 {
+				// The first reinstall is still due: it runs once make is back.
+				h.sh("mv " + make + ".tend-off " + make)
+				if got := summary(h.apply(cfg("2", "1"))); got != "gem_package.bcrypt:trigger" {
+					t.Fatalf("with make back: %s", got)
+				}
+				h.sh("mv " + make + " " + make + ".tend-off")
+			}
 			logs, err := gemApply(h, cfg(step.build, step.tbuild))
 			if err == nil || !strings.HasPrefix(err.Error(), step.addr+": ") || !slices.Contains(logs, "putting bcrypt 3.1.20 back as it was") {
 				t.Fatalf("%s: %v; logs: %q", step.addr, err, logs)

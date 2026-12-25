@@ -112,7 +112,8 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   (`resource.CommandMissing`), `Read` goes by the thing's files, and reports absent when
   they show nothing. What only the tool or its daemon can tell, such as a role of a
   PostgreSQL that is down, it reports absent with `Ctx.Unseen`: tend then adopts what
-  `Create` finds. Without that, tend would take it for its own and delete it unasked.
+  `Create` finds. Without that, tend would take it for its own and delete it unasked,
+  and a plan that removes it would take it for gone and leave out what that triggers.
   `Desired` gives `"<what> (not installed yet)"` for a value it cannot know. `Create`
   fails.
 - `Read` and `Desired` change nothing, also not through a tool that makes directories.

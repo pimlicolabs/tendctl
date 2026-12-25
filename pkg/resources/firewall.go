@@ -48,6 +48,7 @@ func (firewallImpl) Read(c *resource.Ctx, _ *FirewallSpec) (firewallObserved, bo
 		return firewallObserved{}, false, err
 	}
 	if ok, err := toolInstalled(tool); !ok || err != nil {
+		c.Unseen = !ok
 		return firewallObserved{}, false, err
 	}
 	st, err := tool.state(c)

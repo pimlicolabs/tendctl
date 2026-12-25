@@ -66,7 +66,8 @@ func (selinuxBooleanImpl) Read(c *resource.Ctx, s *SELinuxBooleanSpec) (selinuxB
 		return selinuxBooleanObserved{}, false, err
 	}
 	out, err := semanage(c, "boolean", "--list", "--noheading")
-	if err != nil && !errors.Is(err, errSemanageMissing) {
+	missing := errors.Is(err, errSemanageMissing)
+	if err != nil && !missing {
 		return selinuxBooleanObserved{}, false, err
 	}
 	if o, ok := parseSemanageBooleans(out)[s.Name]; ok {
@@ -81,6 +82,7 @@ func (selinuxBooleanImpl) Read(c *resource.Ctx, s *SELinuxBooleanSpec) (selinuxB
 	if newName, ok := renamedBoolean(string(b), s.Name); ok {
 		return selinuxBooleanObserved{}, false, fmt.Errorf("%s is the old name of %s: use %q", s.Name, newName, newName)
 	}
+	c.Unseen = missing
 	return selinuxBooleanObserved{}, false, nil
 }
 
