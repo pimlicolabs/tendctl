@@ -162,7 +162,9 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   at all: a part of a secret is not found.
 - What a program printed is hidden when its resource holds a sensitive value. The error of
   `Ctx.Run`, `Exec` and `Output` does that by itself; what you quote of the output goes
-  through `Ctx.Shown`, or `Ctx.Misread` for an error that quotes it. To look for a text in
+  through `Ctx.Shown`, or `Ctx.Misread` for an error that quotes it. The same goes for what
+  a server or the kernel says (`Ctx.Conceal`), and for a setting that is shown in part, such
+  as a URL without its password (`withoutLogin`). To look for a text in
   the output of a command that failed, use `resource.Printed(err)`, not `err.Error()`. An
   observation goes into the state: leave the output out by `Ctx.HideOutput` alone.
 - A URL or option that is shown as written takes no credentials: `Normalize` rejects them

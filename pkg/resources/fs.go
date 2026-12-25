@@ -79,11 +79,12 @@ func checkPath(p string) error {
 // checkParent requires path's parent to be a directory, so a type can
 // tell a missing parent apart from its own errors. tend never creates it.
 // A parent that is a symlink to a directory, such as /var/run, is followed
-// as walk follows it.
+// as walk follows it. The error has the whole path: a part of a sensitive one
+// would not be found.
 func checkParent(path string) error {
 	e, err := walkTo(path)
 	if isGone(err) {
-		return fmt.Errorf("parent directory %s does not exist: create it first, with a directory resource in depends_on", filepath.Dir(path))
+		return fmt.Errorf("the parent directory of %s does not exist: create it first, with a directory resource in depends_on", path)
 	}
 	if err != nil {
 		return err

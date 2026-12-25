@@ -78,7 +78,9 @@ func (r *Remote) prepare(ctx context.Context) error {
 		return fmt.Errorf("connect to %s: %w", r.Transport, err)
 	}
 	fields := strings.Fields(out)
-	if len(fields) != 3 {
+	if len(fields) != 3 && r.HideClient { // a LocalCommand of ssh's writes there too
+		return fmt.Errorf("%s: unexpected answer from uname: %s", r.Transport, clientHidden)
+	} else if len(fields) != 3 {
 		return fmt.Errorf("%s: unexpected answer from uname: %q", r.Transport, out)
 	}
 	goos, goarch := strings.ToLower(fields[0]), map[string]string{"x86_64": "amd64", "aarch64": "arm64"}[fields[1]]

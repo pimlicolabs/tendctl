@@ -855,7 +855,7 @@ func TestPipxKeptError(t *testing.T) {
 		{PipxPackageSpec{Source: "/srv/c.whl"}, now("/srv/b.whl", "24.4.2"), ""},
 	} {
 		tc.spec.Name = "black"
-		if err := pipxKeptError(failed, &tc.spec, pipxInstallRecord(&tc.spec, tc.now).MainPackage); err.Error() != "pipx failed"+tc.want || !errors.Is(err, failed) {
+		if err := pipxKeptError(&resource.Ctx{}, failed, &tc.spec, pipxInstallRecord(&tc.spec, tc.now).MainPackage); err.Error() != "pipx failed"+tc.want || !errors.Is(err, failed) {
 			t.Errorf("%+v over %+v: %q, want %q", tc.spec, tc.now, err, tc.want)
 		}
 	}
@@ -865,7 +865,7 @@ func TestPipxKeptError(t *testing.T) {
 		"six":  "\na reinstall keeps the version of six installed, 1.16.0: to inject another, leave six out of inject for one apply",
 		"toml": "\na reinstall keeps the source pipx recorded for toml, /srv/toml.whl: to inject another, leave toml out of inject for one apply",
 	} {
-		if err := pipxKeptInjectError(failed, name, rec.InjectedPackages[name]); err.Error() != "pipx failed"+want {
+		if err := pipxKeptInjectError(&resource.Ctx{}, failed, name, rec.InjectedPackages[name]); err.Error() != "pipx failed"+want {
 			t.Errorf("%s: %q, want %q", name, err, want)
 		}
 	}

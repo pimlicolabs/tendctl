@@ -95,12 +95,17 @@ func (e *Engine) setHolds(c *resource.Ctx, g *graph.Graph, st *state.State) {
 }
 
 // holdFiles adds to c.Holds the resource with the spec when it reads a file that
-// is hidden (c.Secret), as a docker_compose does: programs quote what they read.
+// is hidden (c.Secret), as a docker_compose does, or writes one that another
+// resource hides, as a dnf_repository can: programs quote what they read.
 func holdFiles(c *resource.Ctx, t *resource.Type, spec any, id string) {
+	files, _ := t.OwnedFiles(c, spec) // an error fails the plan by itself
 	for _, n := range t.Needs(spec) {
-		if n.Type == "file" && (c.Secret[n.ID] || c.Secret[resource.RealFile(n.ID)]) {
-			c.Holds[t.Name+" "+id] = true
+		if n.Type == "file" {
+			files = append(files, n.ID)
 		}
+	}
+	if slices.ContainsFunc(files, func(p string) bool { return c.Secret[p] || c.Secret[resource.RealFile(p)] }) {
+		c.Holds[t.Name+" "+id] = true
 	}
 }
 

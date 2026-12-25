@@ -969,7 +969,7 @@ func cargoInstalled(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec
 	key := in.key(s.Name)
 	got := in.observe(s)
 	if err := cargoMismatch(key, got, expect); err != nil {
-		return err
+		return c.Conceal("cargo installed "+key+", but not as the settings say", err)
 	}
 	for _, other := range others {
 		if err := cargoUninstall(c, sc, cargo, crateTarget(s.Name, other.Version), other.Bins); err != nil {
@@ -980,7 +980,7 @@ func cargoInstalled(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec
 		return err
 	}
 	if err := cargoMismatch(key, got, expect); err != nil {
-		return err
+		return c.Conceal("cargo installed "+key+", but not as the settings say", err)
 	}
 	paths := make([]string, len(in.Bins))
 	for i, b := range in.Bins {

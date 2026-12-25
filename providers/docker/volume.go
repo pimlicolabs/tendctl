@@ -61,9 +61,14 @@ func (t volume) Desired(c *resource.Ctx, s *volumeSpec) (volumeObserved, error) 
 	want := volumeObserved{s.Driver, s.Options, s.Labels}
 	live, exists, err := t.Read(c, s)
 	if err == nil && exists && !(live.Driver == want.Driver && maps.Equal(live.Options, want.Options) && maps.Equal(live.Labels, want.Labels)) {
-		err = fmt.Errorf("the volume %s has the driver %s, options %v and labels %v, and Docker cannot change a volume: set driver, options and labels to those, or use another name", s.Name, live.Driver, pairs(live.Options), pairs(live.Labels))
+		err = unchangeable(c, s.Name, live)
 	}
 	return want, err
+}
+
+// unchangeable is the error for a volume that is there with other settings.
+func unchangeable(c *resource.Ctx, name string, live volumeObserved) error {
+	return fmt.Errorf("the volume %s has the driver %s, options %v and labels %v, and Docker cannot change a volume: set driver, options and labels to those, or use another name", name, live.Driver, c.Shown(fmt.Sprint(pairs(live.Options))), c.Shown(fmt.Sprint(pairs(live.Labels))))
 }
 
 func (t volume) Create(c *resource.Ctx, s *volumeSpec, existing *volumeObserved) (struct{}, error) {

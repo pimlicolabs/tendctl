@@ -184,6 +184,22 @@ func (readerImpl) Create(c *resource.Ctx, s *readerSpec, _ *struct{}) (d struct{
 func (readerImpl) Update(*resource.Ctx, *readerSpec, struct{}, struct{}) error { return nil }
 func (readerImpl) Delete(*resource.Ctx, *readerSpec, struct{}) error           { return nil }
 
+// A provider writes what a resource gave it when it works on another one, too:
+// here on the file of one, which another resource hides.
+func TestProviderOutputHiddenLater(t *testing.T) {
+	bin, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := watch(t)
+	g := w.graph("file \"f\" {\n path = \"DIR/f\"\n content = var.s\n OWN}\nfake_note \"a\" {\n name = \"DIR/a\"\n from = \"DIR/f\"\n run = \"spill\"\n depends_on = [file.f]\n}\nfake_note \"b\" {\n name = \"DIR/b\"\n text = \"plain\"\n run = \"die\"\n depends_on = [fake_note.a]\n}")
+	delete(w.e.Registry, "fake_note")
+	w.e.Providers = []provider.Binary{{Name: "fake", SHA256: provider.Sum(bin), Path: os.Args[0]}}
+	if _, err := w.e.Apply(context.Background(), g, nil); err == nil || err.Error() != "fake_note.b: the provider ended without an answer"+hiddenOutput {
+		t.Errorf("err = %v", err)
+	}
+}
+
 // A provider that does not start is an error of its own.
 func TestProviderDoesNotStart(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "p")

@@ -35,7 +35,7 @@ type Process struct {
 	id     int
 	dead   error // why it answers no more
 	// HideOutput keeps what the provider itself prints out of the error that
-	// it died, as Ctx.HideOutput does for the calls that have that.
+	// it died. A call for a resource that holds a sensitive value sets it.
 	HideOutput bool
 	types      resource.Registry
 	// checked keeps the answers to check, by type and spec: the engine
@@ -120,6 +120,8 @@ func (p *Process) call(ctx context.Context, log func(string), r request) (reply,
 	}
 	p.id++
 	r.ID = p.id
+	// It can print what it was given long after the call, and die in another.
+	p.HideOutput = p.HideOutput || r.HideOutput && !r.ShowOutput
 	// When it is gone, reading its reply says so, with what it printed.
 	p.send(r)
 	done := make(chan struct{})
@@ -143,7 +145,7 @@ func (p *Process) call(ctx context.Context, log func(string), r request) (reply,
 			}
 			switch printed := p.stderr.String(); {
 			case printed == "":
-			case p.HideOutput || r.HideOutput && !r.ShowOutput:
+			case p.HideOutput:
 				p.dead = fmt.Errorf("%w %s", p.dead, resource.OutputHidden)
 			default:
 				p.dead = fmt.Errorf("%w\n%s", p.dead, printed)

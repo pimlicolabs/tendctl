@@ -241,3 +241,14 @@ func TestMissing(t *testing.T) {
 		t.Error("what docker did not print says that an object is missing")
 	}
 }
+
+// The options that a volume has can hold a password that it had before.
+func TestVolumeOptionsHidden(t *testing.T) {
+	live := volumeObserved{Driver: "local", Options: map[string]string{"o": "password=0ld-secret"}}
+	for _, hide := range []bool{true, false} {
+		err := unchangeable(&resource.Ctx{HideOutput: hide}, "v", live)
+		if !strings.Contains(err.Error(), "Docker cannot change a volume") || strings.Contains(err.Error(), "0ld-secret") == hide {
+			t.Errorf("hidden %v: %v", hide, err)
+		}
+	}
+}

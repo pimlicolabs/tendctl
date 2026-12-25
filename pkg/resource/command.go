@@ -441,19 +441,26 @@ func (c *Ctx) Shown(text string) string {
 // called name printed and quotes that, or an error without the quote. It wraps
 // err.
 func (c *Ctx) Misread(name string, err error) error {
+	return c.Conceal("tend cannot read what "+name+" printed", err)
+}
+
+// Conceal returns err, which quotes what came from outside, such as a server or
+// the kernel, or an error that says only text when the resource holds a sensitive
+// value. It wraps err.
+func (c *Ctx) Conceal(text string, err error) error {
 	if err == nil || !c.HidesOutput() {
 		return err
 	}
-	return misreadError{fmt.Sprintf("tend cannot read what %s printed %s", name, OutputHidden), err}
+	return concealedError{text + " " + OutputHidden, err}
 }
 
-type misreadError struct {
+type concealedError struct {
 	text string
 	err  error
 }
 
-func (e misreadError) Error() string { return e.text }
-func (e misreadError) Unwrap() error { return e.err }
+func (e concealedError) Error() string { return e.text }
+func (e concealedError) Unwrap() error { return e.err }
 
 // UserMissing reports whether err says that a user does not exist. What
 // belongs to a user does not exist before the user does, so a Read that meets

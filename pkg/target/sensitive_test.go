@@ -45,6 +45,17 @@ func TestHideClient(t *testing.T) {
 	}
 }
 
+// A LocalCommand among the options writes where the host's answer comes.
+func TestHideClientStdout(t *testing.T) {
+	r, s := fakeRemote(t, "")
+	s.command(t, "id", "echo HUNTER2 is here")
+	r.HideClient = true
+	_, err := r.Plan(context.Background(), &graph.Graph{})
+	if err == nil || !strings.HasSuffix(err.Error(), "unexpected answer from uname: "+clientHidden) || strings.Contains(err.Error(), "HUNTER2") {
+		t.Errorf("err = %v", err)
+	}
+}
+
 // The clear plan comes beside the plan, and is not in the JSON of that.
 func TestReveal(t *testing.T) {
 	r, _ := fakeRemote(t, `echo '{"plan":{"drift":[],"changes":[]},"clear":{"drift":[],"changes":[{"id":"hunter2"}]}}'`)

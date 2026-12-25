@@ -344,13 +344,13 @@ func TestSupervisorProgramHeld(t *testing.T) {
 
 func TestSupervisorProgramUpdateError(t *testing.T) {
 	out := `error: <class 'xmlrpc.client.Fault'>, <Fault 92: "CANT_REREAD: Invalid user name tend-nosuch in section 'program:bad' (file: '/etc/supervisor/conf.d/bad.conf')">: file: /usr/lib/python3.13/xmlrpc/client.py line: 642`
-	if got := updateError("bad", out, os.ErrInvalid).Error(); got != "supervisord rejects its configuration: Invalid user name tend-nosuch in section 'program:bad' (file: '/etc/supervisor/conf.d/bad.conf')" {
+	if got := updateError(&resource.Ctx{}, "bad", out, os.ErrInvalid).Error(); got != "supervisord rejects its configuration: Invalid user name tend-nosuch in section 'program:bad' (file: '/etc/supervisor/conf.d/bad.conf')" {
 		t.Errorf("CANT_REREAD: %s", got)
 	}
-	if got := updateError("bad", "ERROR: no such group: bad", os.ErrInvalid).Error(); got != "supervisord has no group bad: a [group:x] section in another file lists it in its programs; remove it there" {
+	if got := updateError(&resource.Ctx{}, "bad", "ERROR: no such group: bad", os.ErrInvalid).Error(); got != "supervisord has no group bad: a [group:x] section in another file lists it in its programs; remove it there" {
 		t.Errorf("no such group: %s", got)
 	}
-	if got := updateError("bad", "something else", os.ErrInvalid); got != os.ErrInvalid {
+	if got := updateError(&resource.Ctx{}, "bad", "something else", os.ErrInvalid); got != os.ErrInvalid {
 		t.Errorf("other: %v", got)
 	}
 }
@@ -497,7 +497,7 @@ func TestSupervisorProgramGuard(t *testing.T) {
 	if err := os.Remove(l.Dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.guard("web"); err == nil || err.Error() != "parent directory "+l.Dir+" does not exist: create it first, with a directory resource in depends_on" {
+	if err := l.guard("web"); err == nil || err.Error() != "the parent directory of "+filepath.Join(l.Dir, "web"+l.Ext)+" does not exist: create it first, with a directory resource in depends_on" {
 		t.Errorf("missing directory: %v", err)
 	}
 

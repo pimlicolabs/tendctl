@@ -375,7 +375,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 	t.Run("missing parent with create", func(t *testing.T) {
 		path := filepath.Join(dir, "nodir", "f")
 		_, err := impl.Create(c, spec(path, `"line":"a=1","create":true`), nil)
-		if err == nil || !strings.Contains(err.Error(), "parent directory "+filepath.Join(dir, "nodir")+" does not exist") {
+		if err == nil || !strings.Contains(err.Error(), "the parent directory of "+path+" does not exist") {
 			t.Fatalf("err %v", err)
 		}
 	})

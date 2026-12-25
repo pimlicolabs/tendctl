@@ -15,6 +15,7 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/nss"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/secret"
 )
 
 // GitConfigSpec is one key of a user's global git config.
@@ -123,6 +124,16 @@ var (
 	// A password with a "/" in it ends the host there for ssh, git and curl.
 	gitHost = regexp.MustCompile(`(Unsupported proxy syntax in |Could not resolve hostname |unable to look up )(?:'.*'|\S+ \(port \S*\)|[^\s:]+:\S+)`)
 )
+
+// withoutLogin is text, a setting such as a URL, as redact shows it. What that
+// leaves of a sensitive one is not found any more: then nothing of it is shown.
+func withoutLogin(c *resource.Ctx, text string, redact func(string) string) string {
+	shown := redact(text)
+	if shown != text && c.HidesOutput() {
+		return secret.Shown
+	}
+	return shown
+}
 
 // redactGitURLs is text with the user information and the query of its URLs
 // replaced by "****", but for the user of an ssh URL without a password. A
@@ -436,7 +447,7 @@ func (gitRepoImpl) Desired(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, er
 		}
 		err = fmt.Errorf("no %s %s", kind, name)
 	}
-	return o, fmt.Errorf("find the %s on %s: %w", what, redactGitURLs(s.URL), err)
+	return o, fmt.Errorf("find the %s on %s: %w", what, withoutLogin(c, s.URL, redactGitURLs), err)
 }
 
 func (gitRepoImpl) Create(c *resource.Ctx, s *GitRepoSpec, existing *gitRepoObserved) (gitRepoData, error) {
@@ -617,9 +628,9 @@ func fetchCommit(c *resource.Ctx, s *GitRepoSpec, from string) error {
 	switch {
 	case err != nil || ok:
 	case byID == nil:
-		err = fmt.Errorf("%s is the ID of something else than a commit on %s", s.Commit, redactGitURLs(s.URL))
+		err = fmt.Errorf("%s is the ID of something else than a commit on %s", s.Commit, withoutLogin(c, s.URL, redactGitURLs))
 	default:
-		err = fmt.Errorf("commit %s is on no branch or tag of %s, and asking for it by its ID failed: %w", s.Commit, redactGitURLs(s.URL), byID)
+		err = fmt.Errorf("commit %s is on no branch or tag of %s, and asking for it by its ID failed: %w", s.Commit, withoutLogin(c, s.URL, redactGitURLs), byID)
 	}
 	return err
 }

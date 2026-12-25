@@ -372,7 +372,7 @@ file_block "x" {
   create  = true
   content = "x"
 }`))
-		if err == nil || !strings.Contains(err.Error(), "parent directory /home/tester/.tend-missing does not exist: create it first, with a directory resource in depends_on") {
+		if err == nil || !strings.Contains(err.Error(), "the parent directory of /home/tester/.tend-missing/config does not exist: create it first, with a directory resource in depends_on") {
 			t.Fatalf("err = %v", err)
 		}
 		if h.exists("/home/tester/.tend-missing") {

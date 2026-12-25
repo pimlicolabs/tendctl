@@ -381,7 +381,7 @@ file_line "nodir" {
   line   = "a=1"
   create = true
 }`))
-		if err == nil || !strings.Contains(err.Error(), "parent directory /etc/tend-nodir does not exist: create it first") {
+		if err == nil || !strings.Contains(err.Error(), "the parent directory of /etc/tend-nodir/x.conf does not exist: create it first") {
 			t.Fatalf("err = %v", err)
 		}
 		if h.exists("/etc/tend-nodir") {

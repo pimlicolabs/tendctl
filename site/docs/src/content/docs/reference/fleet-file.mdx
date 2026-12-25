@@ -313,7 +313,9 @@ host, `groups`, `config` and the names of variables can't: tend prints them.
 
 When one of the `ssh_options` is sensitive, or read with `env()`, and the connection
 fails, the error has ssh's exit status and none of what ssh printed. On a terminal,
-`tend plan` and `tend apply` show it with `--show-sensitive`.
+`tend plan` and `tend apply` show it with `--show-sensitive`. Of a sensitive `ssh`, only
+the destination is taken out: ssh still prints an address and a user that your own
+`~/.ssh/config` gives for it.
 
 ## What tend does not print
 

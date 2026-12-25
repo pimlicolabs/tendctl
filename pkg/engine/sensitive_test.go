@@ -40,9 +40,10 @@ type noteSpec struct {
 	Env    map[string]string `hcl:"env,optional" json:"env,omitempty" doc:"More texts."`
 	Port   int               `hcl:"port,optional" json:"port,omitempty" doc:"A number."`
 	Key    provider.Secret   `hcl:"key,optional" json:"key,omitempty" doc:"A secret."`
+	From   provider.HostFile `hcl:"from,optional" json:"from,omitempty" doc:"A file."`
 	Refuse string            `hcl:"refuse,optional" json:"refuse,omitempty" doc:"Is quoted in part by an error."`
 	Fail   bool              `hcl:"fail,optional" json:"fail,omitempty" doc:"Makes Create fail."`
-	Run    string            `hcl:"run,optional" json:"run,omitempty" doc:"A shell command that Create runs, with the texts in its environment; die ends the process."`
+	Run    string            `hcl:"run,optional" json:"run,omitempty" doc:"A shell command that Create runs, with the texts in its environment; die ends the process, and spill writes the file From to its stderr."`
 }
 
 func (s *noteSpec) Normalize() error {
@@ -84,7 +85,10 @@ func (i noteImpl) Create(c *resource.Ctx, s *noteSpec, _ *noteObserved) (d struc
 		fmt.Fprintln(os.Stderr, "panic at", strings.ToUpper(s.Text), strings.ToUpper(string(s.Key)))
 		os.Exit(3)
 	}
-	if s.Run != "" {
+	if s.Run == "spill" {
+		raw, _ := os.ReadFile(string(s.From))
+		fmt.Fprintln(os.Stderr, "read", strings.ToUpper(string(raw)))
+	} else if s.Run != "" {
 		if _, err := c.Run(resource.Command{Name: "sh", Args: []string{"-c", s.Run}, Env: []string{"TEXT=" + s.Text, "KEY=" + string(s.Key)}}); err != nil {
 			return d, err
 		}
@@ -345,7 +349,7 @@ func TestSensitiveInOtherForms(t *testing.T) {
 		"quoted for a shell": {"hun'ter2", fails(`"echo login ` + quoted + `; exit 1"`), []string{"hun'ter2"}, "exit status 1 (output hidden)"},
 		"changed and back":   {"hunter2-Secret", fails(`"echo ${replace(var.s, "-", "_")} | tr _ -; exit 1"`), []string{"hunter2"}, "exit status 1 (output hidden)"},
 		"a file and a part":  {"A=1\nDB_PASSWORD=hunter2\nAPI_KEY=sk-live-1234\n", fails(`"printf %s '${var.s}' | grep -n .; echo '${split("=", split("\n", var.s)[1])[1]}' >&2; exit 1"`), []string{"hunter2", "sk-live"}, "exit status 1 (output hidden)"},
-		"a parent":           {"hunter2/sub/deep", "file \"x\" {\n path = \"DIR/${var.s}/f\"\n content = \"\"\n OWN}", []string{"hunter2"}, "parent directory (sensitive) does not exist"},
+		"a parent":           {"hunter2/sub/deep", "file \"x\" {\n path = \"DIR/${var.s}/f\"\n content = \"\"\n OWN}", []string{"hunter2"}, "the parent directory of (sensitive) does not exist"},
 		"a name in a form of the type": {"Hunter2.Example", "hosts_entry \"a\" {\n address = \"10.0.0.1\"\n names = [var.s]\n}\nhosts_entry \"b\" {\n address = \"10.0.0.2\"\n names = [var.s]\n}",
 			[]string{"hunter2", "Hunter2"}, "both manage"},
 	} {
