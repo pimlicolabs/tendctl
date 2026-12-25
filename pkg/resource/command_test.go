@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -372,6 +373,9 @@ func TestSwitchTo(t *testing.T) {
 		t.Errorf("switchTo(%s) = uid %d gid %d, want %s %s", other, cred.Uid, cred.Gid, o.Uid, o.Gid)
 	}
 	gids, _ := o.GroupIds()
+	if runtime.GOOS == "darwin" { // root is in more than a process can have
+		gids = gids[:min(len(gids), 16)]
+	}
 	if len(cred.Groups) != len(gids) {
 		t.Errorf("switchTo(%s) groups %v, want %v", other, cred.Groups, gids)
 	}

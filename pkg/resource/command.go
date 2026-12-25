@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -323,6 +324,9 @@ func (c *Ctx) runGroup(p *exec.Cmd, cmd Command, stdout, stderr *bytes.Buffer) e
 // primary gid and supplementary groups. It returns nil when u's uid is
 // tend's own: switching to oneself needs nothing, and as another user than
 // root it would need a privilege tend lacks.
+//
+// macOS takes 16 groups for a process, and refuses more. A user who is in more
+// acts with the first 16, as under sudo -u there.
 func switchTo(u *user.User) (*syscall.SysProcAttr, error) {
 	uid, err := strconv.ParseUint(u.Uid, 10, 32)
 	if err != nil {
@@ -346,6 +350,9 @@ func switchTo(u *user.User) (*syscall.SysProcAttr, error) {
 			return nil, fmt.Errorf("groups of %s: %w", u.Username, err)
 		}
 		groups = append(groups, uint32(v))
+	}
+	if runtime.GOOS == "darwin" {
+		groups = groups[:min(len(groups), 16)]
 	}
 	return &syscall.SysProcAttr{Credential: &syscall.Credential{
 		Uid: uint32(uid), Gid: uint32(gid), Groups: groups,
