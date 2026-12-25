@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -93,7 +94,7 @@ func TestDaemonReload(t *testing.T) {
 func TestSystemdServiceDelete(t *testing.T) {
 	needXattr(t, t.TempDir(), "x")
 	const gone = "stop x.service, disable x.service, daemon-reload, reset-failed x.service"
-	const props = "show x.service -p LoadState,UnitFileState,ActiveState,Type,FragmentPath,NeedDaemonReload"
+	const props = "show x.service -p LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload"
 	for _, k := range []struct {
 		name           string
 		s              SystemdServiceSpec
@@ -110,7 +111,7 @@ func TestSystemdServiceDelete(t *testing.T) {
 		{name: "a setting", left: true},
 		{name: "unit_file dropped", marked: true, cmds: gone + ", " + props},
 		{name: "unit_file dropped, a package's unit under it", marked: true, hidden: true,
-			cmds: gone + ", " + props + ", " + props + ", enable x.service, start x.service"},
+			cmds: gone + ", " + props + ", " + props + ", show -p UnitPath, enable x.service, start x.service"},
 		{name: "a file from before tend", d: unitData{HadFile: true}, marked: true, left: true},
 		{name: "another resource's file", marked: true, others: true, left: true},
 		{name: "a forgotten file", marked: true, forgotten: true, left: true},
@@ -203,6 +204,87 @@ func TestConvergeUnitStarted(t *testing.T) {
 		}
 		if got := strings.Join(cmds, " "); got != k.cmd || c.Started != k.started {
 			t.Errorf("%s: ran %q, started %v, want %q", k.name, got, c.Started, k.cmd)
+		}
+	}
+}
+
+// TestShowReloaded: systemd reads its unit files again before a unit is changed
+// when it did not read them all, also when it says that it did.
+func TestShowReloaded(t *testing.T) {
+	const unit = "web-app@1.service"
+	for _, k := range []struct {
+		name   string
+		files  []string // drop-ins on disk
+		read   []string // those that systemd read
+		need   string   // its NeedDaemonReload
+		names  string
+		reload bool
+	}{
+		{name: "no drop-in"},
+		{name: "systemd says so", need: "yes", reload: true},
+		{name: "read", files: []string{"etc/" + unit + ".d/a.conf"}, read: []string{"etc/" + unit + ".d/a.conf"}},
+		{name: "not read", files: []string{"etc/" + unit + ".d/a.conf"}, reload: true},
+		{name: "one of two not read", files: []string{"etc/" + unit + ".d/a.conf", "run/" + unit + ".d/b.conf"}, read: []string{"etc/" + unit + ".d/a.conf"}, reload: true},
+		{name: "the template's", files: []string{"etc/web-app@.service.d/a.conf"}, reload: true},
+		{name: "a prefix's", files: []string{"etc/web-.service.d/a.conf"}, reload: true},
+		{name: "all services'", files: []string{"etc/service.d/a.conf"}, reload: true},
+		{name: "an alias's", files: []string{"etc/a\\x2db.service.d/a.conf"}, names: unit + ` "a\\x2db.service"`, reload: true},
+		{name: "another unit's", files: []string{"etc/web-app@2.service.d/a.conf", "etc/web.service.d/a.conf", "etc/socket.d/a.conf"}},
+		{name: "hidden by one that was read", files: []string{"etc/" + unit + ".d/a.conf", "run/" + unit + ".d/a.conf"}, read: []string{"etc/" + unit + ".d/a.conf"}},
+		{name: "hides one that was read", files: []string{"etc/" + unit + ".d/a.conf", "run/" + unit + ".d/a.conf"}, read: []string{"run/" + unit + ".d/a.conf"}, reload: true},
+		{name: "not a drop-in", files: []string{"etc/" + unit + ".d/a.conf.bak", "etc/" + unit + ".d/.a.conf"}},
+	} {
+		t.Run(k.name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			onPath(t, dir)
+			for _, file := range k.files {
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, file)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, file), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(filepath.Join(dir, "etc"), filepath.Join(dir, "link")); err != nil {
+				t.Fatal(err)
+			}
+			var read []string
+			for _, file := range k.read {
+				read = append(read, filepath.Join(dir, file))
+			}
+			props := filepath.Join(dir, "props")
+			if err := os.WriteFile(props, []byte("Names="+k.names+"\nDropInPaths="+strings.Join(read, " ")+"\nNeedDaemonReload="+k.need+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			args := fakeTool(t, dir, "systemctl", `case "$*" in
+"show -p UnitPath") echo "UnitPath=`+dir+`/link `+dir+`/etc `+dir+`/run `+dir+`/missing" ;;
+show*) cat `+props+` ;;
+esac
+`)
+			c := &resource.Ctx{Context: context.Background()}
+			if _, err := showReloaded(c, &SystemdServiceSpec{Name: unit}); err != nil {
+				t.Fatal(err)
+			}
+			if got := slices.Contains(readLines(t, args), "daemon-reload"); got != k.reload {
+				t.Errorf("reloaded: %v, want %v", got, k.reload)
+			}
+		})
+	}
+}
+
+func TestDropInNames(t *testing.T) {
+	for unit, want := range map[string]string{
+		"web.service":       "web.service",
+		"a-b-c.timer":       "a-b-c.timer a-b-.timer a-.timer",
+		"a-b@c-1.2.service": "a-b@c-1.2.service a-b@.service a-.service a-@c-1.2.service a-@.service",
+		"a--.service":       "a--.service a-.service",
+		"-.mount":           "-.mount",
+	} {
+		if got := strings.Join(dropInNames(unit), " "); got != want {
+			t.Errorf("%s: %s, want %s", unit, got, want)
 		}
 	}
 }

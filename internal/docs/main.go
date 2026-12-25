@@ -1,8 +1,8 @@
 // Command docs writes the generated pages of the documentation site's
 // reference (site/docs) from the code: resource types, those of tend's
 // providers included, and facts from their doc tags, functions from their descriptions, and commands from the CLI.
-// Examples of resource types are in examples/ and of functions in
-// functions.go. Run it with go generate ./internal/docs.
+// Examples of resource types are in examples/, what else a type's page says is
+// in notes/, and examples of functions are in functions.go. Run it with go generate ./internal/docs.
 package main
 
 import (
@@ -33,7 +33,7 @@ const sidebar = "../../resource-types.json"
 // typesDir holds only generated pages, one per resource type and an index.
 const typesDir = "reference/resources"
 
-//go:embed templates/*.tmpl examples/*.hcl
+//go:embed templates/*.tmpl examples/*.hcl notes/*.mdx
 var sources embed.FS
 
 func main() {
@@ -60,6 +60,7 @@ func main() {
 func generate() (map[string][]byte, error) {
 	tmpl, err := template.New("").Funcs(template.FuncMap{
 		"example": example,
+		"note":    note,
 		"text":    text,
 		"summary": summary,
 		"split":   split,
@@ -119,6 +120,12 @@ func example(typ string) (string, error) {
 		return "", fmt.Errorf("resource type %s has no example: %w", typ, err)
 	}
 	return strings.TrimSpace(string(src)), nil
+}
+
+// note returns the sections that a resource type's page has of its own, if any.
+func note(typ string) string {
+	src, _ := sources.ReadFile("notes/" + typ + ".mdx") // fails when there is none
+	return string(src)
 }
 
 // codeLike matches what docs in the code, which are plain text, write as
