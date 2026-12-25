@@ -396,6 +396,8 @@ type RemovalChecker[S any] interface {
 	// CheckRemovals checks the removal of every resource of the type that the
 	// plan deletes, together: specs are theirs as of the last apply. It
 	// returns one RemovalCheck per spec, in their order, and changes nothing.
+	// The types are asked in the order of their names, so one can leave
+	// another what it needs to know (RunValue).
 	CheckRemovals(c *Ctx, specs []*S) ([]RemovalCheck, error)
 }
 

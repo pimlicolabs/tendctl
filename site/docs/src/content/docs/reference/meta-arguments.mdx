@@ -144,8 +144,9 @@ What happens when the resource leaves the config, or is replaced: `"delete"`
 deletes it, and `"forget"` drops it from state and leaves the host as it is.
 
 By default, tend deletes what it created and fails the plan for what it
-[adopted](/docs/how-it-works/#ownership). Apply an `on_remove` before you remove
-the resource, or decide afterwards in a
+[adopted](/docs/how-it-works/#ownership), or for a Docker volume or PostgreSQL
+database that holds data. Apply an `on_remove` before you remove the resource, or
+decide afterwards in a
 [`removed`](/docs/reference/config-language/#removed) block. Removing a setting
 always leaves its value, and removing one with `absent` changes nothing.
 

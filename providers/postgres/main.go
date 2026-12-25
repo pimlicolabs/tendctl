@@ -7,4 +7,4 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 )
 
-func main() { provider.Main("postgres", Role) }
+func main() { provider.Main("postgres", Role, Database) }

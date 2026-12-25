@@ -130,7 +130,7 @@ var codeLike = regexp.MustCompile("`[^`]+`" +
 	`|--[a-z][\w-]*(?:=\S+| [\w/]+=\S*\w)?` +
 	`|\b\w+://[^\s,)]*[\w/>]` +
 	`|~/(?:[\w./<>-]*[\w>])?|/(?:etc|var|usr|opt|srv|proc|sys|dev|bin|snap)/[\w./<>-]*[\w>]` +
-	`|\b\w+\(\)|%s|\b(?:host|fleet)(?:\.\w+)+|\b\w+ = (?:true|false)\b|\b\w+_\w+\b`)
+	`|\b\w+\(\)|%s|\b(?:host|fleet)(?:\.\w+)+|\b\w+ = (?:true|false)\b|\b\w+_\w+(?:\.\w+)*\b`)
 
 // text formats plain text as MDX.
 func text(s string) string {
