@@ -854,6 +854,7 @@ func (gemImpl) Update(c *resource.Ctx, s *GemPackageSpec, _ gemObserved, _ struc
 	if err != nil {
 		return err
 	}
+	c.Started = true
 	return gemInstall(c, sc, s)
 }
 

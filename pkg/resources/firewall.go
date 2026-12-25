@@ -104,6 +104,7 @@ func convergeFirewall(c *resource.Ctx, tool firewallTool, current firewallObserv
 			return err
 		}
 	}
+	c.Started = !current.Running // it loads the saved rules
 	return tool.turnOn(c, !current.Enabled, !current.Running)
 }
 

@@ -132,7 +132,10 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   has a name, for `triggers`, and an argument, `<participle>_by`. List them weakest first,
   where each does all that those before it do: of those that fire in one apply, only the
   last runs.
-- A trigger leaves alone what the same apply started: note it with `Ctx.Once`.
+- A trigger is owed until its action has run, or until the type itself did what the action
+  does. `Create` and `Update` say the latter with `Ctx.Started`: set it when what the
+  sources hold has been read, as after a start, and not when it already ran. A `Create`
+  that found nothing before it has started what it made, unless it says otherwise.
 - An attribute that a type loses goes in `Retired`, with what to write instead. The config
   says it, and a state that has the attribute can still be read.
 

@@ -628,7 +628,7 @@ func npmReady(c *resource.Ctx, s *NpmPackageSpec) (npmPlace, string, error) {
 // npmReinstall installs the package the spec names over what is there: the
 // installed version when the spec sets none, or when current, Read's
 // observation with what the lifecycle ignores shown as desired, shows the
-// spec's version and another is there.
+// spec's version and another is there. It is what a trigger does too.
 func npmReinstall(c *resource.Ctx, s *NpmPackageSpec, current npmObserved) (err error) {
 	pl, npm, err := npmReady(c, s)
 	if err != nil {
@@ -638,6 +638,7 @@ func npmReinstall(c *resource.Ctx, s *NpmPackageSpec, current npmObserved) (err 
 	if err != nil {
 		return err
 	}
+	c.Started = true
 	if !ok || p.Name != s.Name {
 		return npmInstall(c, pl, npm, s, npmTarget(s, ""), s.Version)
 	}

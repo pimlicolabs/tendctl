@@ -315,6 +315,7 @@ func (s *SELinuxFileContextSpec) converge(c *resource.Ctx, cur fcontextLocal) er
 	if err := relabel(c, roots, kept); err != nil {
 		return s.putBack(c, cur, want, err, true)
 	}
+	c.Started = true // it did all that Trigger does
 	return nil
 }
 

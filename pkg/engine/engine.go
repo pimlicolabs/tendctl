@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
@@ -141,8 +142,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		return pl.plan, fmt.Errorf("%w:\n  %s", ErrPlanChanged, strings.Join(planDifferences(approved, pl.plan), "\n  "))
 	}
 
-	// changed holds the resources whose change reached the host in this
-	// run; they fire the triggers that list them.
+	// changed holds the resources that this run changed, or adopted: what
+	// depends on them may not be as the plan found it (disturbed).
 	changed := map[string]bool{}
 	before := func(addr string) error {
 		return stopped(ctx, "stopped before %s; what came before it is done and recorded", addr)
@@ -155,7 +156,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		}
 		return fmt.Errorf("%s: %w", addr, err)
 	}
-	remove := func(rec *state.Record) error {
+	// remove deletes or forgets a record, at a step of pl.steps.
+	remove := func(rec *state.Record, step int) error {
 		current = rec.Address
 		if err := before(rec.Address); err != nil {
 			return err
@@ -170,7 +172,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		}
 		a := pl.actions[recKey(rec)]
 		e.emit(Event{Kind: "start", Address: rec.Address, Action: a})
-		if err := e.deleteRecord(c, st, pl, rec); err != nil {
+		if err := e.deleteRecord(c, st, pl, rec, step); err != nil {
 			return failed(rec.Address, err)
 		}
 		// A replaced record can be forgotten after its replacement was made.
@@ -178,7 +180,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		e.emit(Event{Kind: "done", Address: rec.Address, Action: a})
 		return nil
 	}
-	if touched := append(rehome(st, pl.items), takeLifecycles(st, g, pl.items)...); len(touched) > 0 {
+	touched := append(rehome(st, pl.items), takeLifecycles(st, g, pl.items)...)
+	if rehomeDue(st, pl) || len(touched) > 0 {
 		if err := e.Store.Commit(st, touched...); err != nil {
 			return pl.plan, err
 		}
@@ -188,29 +191,27 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	// come. made says that all of them were.
 	var batch []*item
 	made := false
-	// unplanned holds the resources that recheck gave a change.
-	unplanned := changes{}
 	// stop is err, once what is there of the batch is recorded.
 	stop := func(err error) error {
-		if _, kerr := e.keep(c, st, batch); kerr != nil {
+		if _, kerr := e.keep(c, st, pl, batch); kerr != nil {
 			return errors.Join(err, kerr)
 		}
 		return err
 	}
 	for i, it := range pl.items {
 		for _, rec := range pl.steps[i] {
-			if err := remove(rec); err != nil {
+			if err := remove(rec, i); err != nil {
 				return pl.plan, err
 			}
 		}
 		addr := it.res.Address()
 		current = addr
-		if back, err := e.recheck(c, pl, it, changed); err != nil {
+		if err := e.recheck(c, pl, it, changed); err != nil {
 			return pl.plan, stop(failed(addr, err))
-		} else if back {
-			unplanned.add(addr)
 		}
-		it.fire(unplanned, nil)
+		if it.change == nil && st.Due[addr] != nil {
+			it.change = it.trigger() // by what no plan could see, as recheck finds
+		}
 		if it.change == nil {
 			if err := e.refreshRecord(st, it); err != nil {
 				return pl.plan, stop(err)
@@ -233,7 +234,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			n, err := it.typ.CreateBatch(c, specs)
 			batch, made = next[:n], err == nil
 			if err != nil && ctx.Err() != nil {
-				missing, kerr := e.keep(c, st, batch)
+				missing, kerr := e.keep(c, st, pl, batch)
 				if missing != nil {
 					addr = missing.res.Address()
 				}
@@ -241,7 +242,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 			}
 		}
 		if err := e.applyItem(c, st, pl, it, changed); err != nil {
-			return pl.plan, stop(failed(addr, err))
+			return pl.plan, stop(errors.Join(failed(addr, err), e.oweForPart(c, st, pl, it)))
 		}
 		if len(batch) > 0 {
 			batch = batch[1:]
@@ -250,7 +251,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		e.emit(Event{Kind: "done", Address: addr, Action: it.change.Action})
 	}
 	dropLeft := func() {
-		for _, rec := range pl.left {
+		for _, rec := range pl.kept {
 			drop(st, rec)
 		}
 	}
@@ -262,6 +263,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 	// Every change is in the journal: the whole state is written once, and
 	// the journal emptied. The items took over what `tend import` named.
 	st.Imports = nil
+	settleLeft(st, pl)
 	if err := e.Store.Save(st); err != nil {
 		return pl.plan, err
 	}
@@ -269,12 +271,13 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		return pl.plan, e.pruneProviders(st)
 	}
 	for _, rec := range late {
-		if err := remove(rec); err != nil {
+		if err := remove(rec, len(pl.items)); err != nil {
 			return pl.plan, err
 		}
 	}
 	dropLeft()
 	st.Forgotten = nil
+	settleLeft(st, pl)
 	if err := e.Store.Save(st); err != nil {
 		return pl.plan, err
 	}
@@ -283,8 +286,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 
 // deleteRecord deletes a resource and removes its record, or leaves that to
 // the end of the apply (resource.Ctx.Left). One to forget only moves to the
-// state's forgotten records.
-func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record) error {
+// state's forgotten records. What it triggers from step on is owed its action.
+func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec *state.Record, step int) error {
 	if pl.actions[recKey(rec)] == Forget {
 		drop(st, rec)
 		return e.Store.Forget(st, rec)
@@ -297,15 +300,17 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 		c.Logf("not deleting what is at %s: %s", t.ConcealID(c, rec), why)
 	} else if err := t.Delete(c, rec); err != nil {
 		return fmt.Errorf("delete %s: %w", t.ConcealID(c, rec), err)
+	} else if !e.wasAbsent(rec) {
+		owe(st, pl, rec.Address, step)
 	}
 	unkeep()
 	for _, p := range wanted {
 		delete(c.Leaving, p)
 	}
 	if c.Left {
-		pl.left = append(pl.left, rec)
+		pl.kept = append(pl.kept, rec)
 		if st.Resources[rec.Address] != nil {
-			return nil
+			return e.Store.Commit(st)
 		}
 		// Replaced: back at its address until its replacement is
 		// recorded there, so the next plan replaces it again if that
@@ -378,7 +383,7 @@ func (pl *planned) batch(i int) []*item {
 // keep records the items of a batch that are on the host by now, when the
 // apply ends before their turn: tend made them. It returns the first that is
 // not, or nil.
-func (e *Engine) keep(c *resource.Ctx, st *state.State, batch []*item) (missing *item, err error) {
+func (e *Engine) keep(c *resource.Ctx, st *state.State, pl *planned, batch []*item) (missing *item, err error) {
 	// The run may have been stopped.
 	defer func(ctx context.Context) { c.Context = ctx }(c.Context)
 	c.Context = context.WithoutCancel(c.Context)
@@ -390,6 +395,7 @@ func (e *Engine) keep(c *resource.Ctx, st *state.State, batch []*item) (missing 
 			}
 			continue
 		}
+		owe(st, pl, it.res.Address(), it.at+1)
 		if rerr := e.record(c, st, it, it.ownership, nil, nil, serial(st, it)); rerr != nil {
 			err = errors.Join(err, fmt.Errorf("%s: %w", it.res.Address(), rerr))
 			continue
@@ -406,6 +412,71 @@ func serial(st *state.State, it *item) int {
 		return st.Resources[it.res.Address()].Serial
 	}
 	return st.Serial
+}
+
+// owe notes that a change of the resource at src, which reached the host, asks
+// for the trigger action of each item from pl.items[from] on that it triggers.
+// The commit of the change writes the notes, so that no apply that ends before
+// one of them has its turn loses its action.
+func owe(st *state.State, pl *planned, src string, from int) {
+	names, left := graph.Names(src), pl.left(src)
+	for _, it := range pl.items[from:] {
+		if it.lists(names) {
+			st.Owe(it.res.Address(), it.res.Type, it.id, src, state.Owed{Action: it.firedBy(src, left, it.due), Since: time.Now().UTC().Truncate(time.Second)})
+		}
+	}
+}
+
+// oweForPart is owe for an item whose change failed, when the host is not as it
+// was: a next plan can find that nothing is left to do for it.
+func (e *Engine) oweForPart(c *resource.Ctx, st *state.State, pl *planned, it *item) error {
+	addr := it.res.Address()
+	names := graph.Names(addr)
+	if !slices.ContainsFunc(pl.items[it.at+1:], func(it *item) bool { return it.lists(names) }) {
+		return nil
+	}
+	// The run may have been stopped.
+	defer func(ctx context.Context) { c.Context = ctx }(c.Context)
+	c.Context = context.WithoutCancel(c.Context)
+	live, exists, err := it.typ.Read(c, it.spec)
+	if err == nil && exists == it.exists && len(diff(it.live, live, nil)) == 0 {
+		return nil
+	}
+	owe(st, pl, addr, it.at+1)
+	return e.Store.Commit(st)
+}
+
+// pay runs the trigger action that is due for an item, if any: of several, the
+// strongest. Only when that worked is it no longer due. Running it is a change
+// that fires triggers in turn.
+func (e *Engine) pay(c *resource.Ctx, st *state.State, pl *planned, it *item, changed map[string]bool) error {
+	addr := it.res.Address()
+	due := st.Due[addr]
+	if due == nil {
+		return nil
+	}
+	by := slices.Sorted(maps.Keys(due.By))
+	var actions []string
+	for _, src := range by {
+		actions = append(actions, it.firedBy(src, pl.left(src), due))
+	}
+	action := it.typ.StrongestAction(actions...)
+	if len(it.change.TriggeredBy) == 0 { // the plan could not say it
+		msg := "triggered by " + strings.Join(by, ", ")
+		if action != "" {
+			msg = action + ", " + msg
+		}
+		c.Logf("%s", msg)
+	}
+	changed[addr] = true
+	c.Ignored = it.settled
+	defer func() { c.Ignored = nil }()
+	if err := it.typ.Trigger(c, it.spec, action); err != nil {
+		return err
+	}
+	st.Settle(addr)
+	owe(st, pl, addr, it.at+1)
+	return e.Store.Commit(st)
 }
 
 // applyItem executes one desired resource's change and records the result.
@@ -440,35 +511,24 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 		if err != nil {
 			return err
 		}
+		changed[addr] = true
+		owe(st, pl, addr, it.at+1)
+		if c.Started {
+			st.Settle(addr)
+		}
 		if err := e.record(c, st, it, it.ownership, old.Data, old.Observed, old.Serial); err != nil {
 			return err
 		}
-		changed[addr] = true
 	case ch.Action == Move || ch.Action == Trigger || ch.Action == Import:
 		if err := e.refreshRecord(st, it); err != nil {
 			return err
 		}
 	}
-
-	// Update, Move, Import and Trigger: fire the trigger action if a trigger
-	// changed, the strongest of those that fired. Running it is a change that
-	// fires triggers in turn.
-	var fired []string
-	for _, src := range ch.TriggeredBy {
-		if changed[src] {
-			fired = append(fired, it.fires[src])
-		}
-	}
-	if len(fired) == 0 {
-		return nil
-	}
-	changed[addr] = true
-	c.Ignored = it.settled
-	defer func() { c.Ignored = nil }()
-	return t.Trigger(c, it.spec, t.StrongestAction(fired...))
+	return e.pay(c, st, pl, it, changed)
 }
 
-// create makes the resource of an item exist, or adopts it, and records it.
+// create makes the resource of an item exist, or adopts it, and records it. One
+// that tend did not start itself runs the trigger action that is due.
 func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item, changed map[string]bool) error {
 	t, addr := it.typ, it.res.Address()
 	if came, err := treeCame(c, it); err != nil {
@@ -477,10 +537,11 @@ func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item,
 		c.Logf(leftForPlan, it.id)
 		return e.record(c, st, it, it.ownership, nil, nil, serial(st, it))
 	}
-	data, existed, err := t.Create(c, it.spec)
+	data, before, err := t.Create(c, it.spec)
 	if err != nil {
 		return err
 	}
+	existed := before != nil
 	// Ownership follows the plan: what existed when the plan was made
 	// is adopted, and what an earlier resource in this run brought
 	// into being, such as a unit a package installs, is owned. When a
@@ -499,11 +560,18 @@ func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item,
 	if existed && it.change.Action == Replace && it.deleteFirst == nil && realID(t, it.spec, it.id) == pl.plan.names.records[it.rec] && !linkedOver(t, it.rec) {
 		own, data = it.rec.Ownership, it.rec.Data
 	}
+	changed[addr] = true
+	// What it found can differ from what the plan did.
+	if it.reaches || !existed || len(diff(before, it.desired, nil)) > 0 {
+		owe(st, pl, addr, it.at+1)
+	}
+	if c.Started {
+		st.Settle(addr)
+	}
 	if err := e.record(c, st, it, own, data, nil, serial(st, it)); err != nil {
 		return err
 	}
-	changed[addr] = true
-	return nil
+	return e.pay(c, st, pl, it, changed)
 }
 
 // leftForPlan says that a resource.TreeDeleter type left what is at a path.
@@ -523,24 +591,24 @@ func treeCame(c *resource.Ctx, it *item) (bool, error) {
 // an update when a resource it depends on brought it back in this run, as a
 // package does the default site that the config wants gone. The plan could not
 // see it, and a next one would only undo what this apply did.
-func (e *Engine) recheck(c *resource.Ctx, pl *planned, it *item, changed map[string]bool) (back bool, err error) {
+func (e *Engine) recheck(c *resource.Ctx, pl *planned, it *item, changed map[string]bool) error {
 	if !it.absent || it.change != nil && it.change.Action != Move || !pl.disturbed(it, changed) {
-		return false, nil
+		return nil
 	}
 	live, _, err := it.typ.Read(c, it.spec)
 	if err != nil {
-		return false, fmt.Errorf("read: %w", err)
+		return fmt.Errorf("read: %w", err)
 	}
 	ignored := func(attr string) bool { _, ok := it.settled[attr]; return ok }
 	if len(diff(live, it.desired, ignored)) == 0 {
-		return false, nil
+		return nil
 	}
 	if it.typ.DeletesTree() {
 		c.Logf(leftForPlan, it.id)
-		return false, nil
+		return nil
 	}
 	it.change = &Change{Address: it.res.Address(), Type: it.res.Type, ID: it.id, Action: Update, Setting: it.setting, Absent: true}
-	return true, nil
+	return nil
 }
 
 // disturbed reports whether a resource that the item depends on, or did at the
@@ -589,7 +657,7 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 	}
 	if err != nil {
 		if prev != nil {
-			return err
+			return errors.Join(err, e.Store.Commit(st)) // what the change owes
 		}
 		live = it.desired
 	}
@@ -691,6 +759,52 @@ func rehome(st *state.State, items []*item) []string {
 		touched = append(touched, addr)
 	}
 	return touched
+}
+
+// rehomeDue moves what is owed in the state to the addresses of the items that
+// it is owed to (setDue), and reports whether that changed anything. What is
+// owed to none stays until the apply has removed their resources (settleLeft).
+func rehomeDue(st *state.State, pl *planned) bool {
+	due := map[string]*state.Due{}
+	for _, addr := range pl.dueToNone {
+		due[addr] = st.Due[addr]
+	}
+	for _, it := range pl.items {
+		if it.due != nil {
+			due[it.res.Address()] = it.due
+		}
+	}
+	if len(due) == len(st.Due) && maps.EqualFunc(due, st.Due, func(a, b *state.Due) bool { return reflect.DeepEqual(a, b) }) {
+		return false
+	}
+	for _, addr := range slices.Collect(maps.Keys(st.Due)) {
+		if !slices.Contains(pl.dueToNone, addr) {
+			st.Settle(addr)
+		}
+	}
+	for _, it := range pl.items {
+		if it.due == nil {
+			continue
+		}
+		for src, owed := range it.due.By {
+			st.Owe(it.res.Address(), it.due.Type, it.due.ID, src, owed)
+		}
+	}
+	return true
+}
+
+// settleLeft drops what is owed to resources that left the config, once their
+// records did too.
+func settleLeft(st *state.State, pl *planned) {
+	recorded := map[string]bool{}
+	for _, rec := range allRecords(st) {
+		recorded[rec.Address] = true
+	}
+	for _, addr := range pl.dueToNone {
+		if !recorded[addr] {
+			st.Settle(addr)
+		}
+	}
 }
 
 // takeLifecycles puts what the config says about each record's lifecycle in

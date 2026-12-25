@@ -480,9 +480,9 @@ func TestUvPythonOnAFakeUv(t *testing.T) {
 		}
 	}
 	byHand("3.12.4")
-	data, existed, err := UvPython.Create(c, &UvPythonSpec{Version: "3.12", User: me})
-	if want := `{"found":["` + rel("3.12.4") + `"]}`; err != nil || !existed || string(data) != want || ran() != nil {
-		t.Fatalf("adopt as it is: %s, %v, %v; want %s", data, existed, err, want)
+	data, before, err := UvPython.Create(c, &UvPythonSpec{Version: "3.12", User: me})
+	if want := `{"found":["` + rel("3.12.4") + `"]}`; err != nil || before == nil || string(data) != want || ran() != nil {
+		t.Fatalf("adopt as it is: %s, %v, %v; want %s", data, before, err, want)
 	}
 	if err := UvPython.Update(c, &UvPythonSpec{Version: "3.12.5", User: me}, data, map[string]any{}); err != nil {
 		t.Fatal(err)

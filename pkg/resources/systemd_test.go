@@ -168,6 +168,45 @@ func TestSystemdServiceDelete(t *testing.T) {
 	}
 }
 
+// TestConvergeUnitStarted: a unit that tend starts or restarts has read what its
+// triggers hold. One that something else has started may not have.
+func TestConvergeUnitStarted(t *testing.T) {
+	yes, no := true, false
+	for _, k := range []struct {
+		name, active string
+		running      *bool
+		change       *unitChange
+		cmd          string
+		started      bool
+	}{
+		{"it runs", "active", &yes, nil, "", false},
+		{"it runs, with a new file", "active", &yes, &unitChange{}, "restart", true},
+		{"it is stopped", "inactive", &yes, nil, "start", true},
+		{"it has failed", "failed", &yes, nil, "start", true},
+		{"something else is starting it", "activating", &yes, nil, "start", false},
+		{"it is to stop", "active", &no, nil, "stop", false},
+		{"running is ignored", "inactive", nil, nil, "", false},
+		{"running is ignored, with a new file", "active", nil, &unitChange{}, "restart", true},
+	} {
+		dir := t.TempDir()
+		onPath(t, dir)
+		args := fakeTool(t, dir, "systemctl", `[ "$1" != show ] || printf 'LoadState=loaded\nUnitFileState=enabled\nActiveState=`+k.active+`\nType=simple\n'`+"\n")
+		c := &resource.Ctx{Context: context.Background()}
+		if err := convergeUnit(c, &SystemdServiceSpec{Name: "x.service", Enabled: &yes, Running: k.running}, k.change); err != nil {
+			t.Fatal(err)
+		}
+		var cmds []string
+		for _, line := range readLines(t, args) {
+			if cmd, _, _ := strings.Cut(line, " "); cmd != "show" {
+				cmds = append(cmds, cmd)
+			}
+		}
+		if got := strings.Join(cmds, " "); got != k.cmd || c.Started != k.started {
+			t.Errorf("%s: ran %q, started %v, want %q", k.name, got, c.Started, k.cmd)
+		}
+	}
+}
+
 // TestCompareInstall: a unit is enabled again only for a section that enables
 // something else, and that names a target or an alias at all.
 func TestCompareInstall(t *testing.T) {

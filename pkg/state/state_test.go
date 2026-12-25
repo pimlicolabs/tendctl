@@ -1,11 +1,15 @@
 package state
 
 import (
+	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func rec(addr string) *Record {
@@ -155,4 +159,65 @@ func TestReplayAfterACrash(t *testing.T) {
 	if _, err := s.Load(); err == nil || !strings.Contains(err.Error(), filepath.Join(s.Dir, "state.journal")) {
 		t.Fatalf("err = %v", err)
 	}
+}
+
+// TestDue: what is owed is written by the commit after it, in order, and read
+// back from the journal as from the saved state. A state without any has none.
+func TestDue(t *testing.T) {
+	s := Store{Dir: t.TempDir()}
+	st, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Due != nil {
+		t.Errorf("a new state has %v", st.Due)
+	}
+	at := func(min int) time.Time { return time.Date(2026, 12, 25, 14, min, 0, 0, time.UTC) }
+	check := func(want map[string]*Due) {
+		t.Helper()
+		loaded, err := s.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !maps.EqualFunc(loaded.Due, want, func(a, b *Due) bool { return reflect.DeepEqual(a, b) }) || !reflect.DeepEqual(loaded.Due, st.Due) && len(want) > 0 {
+			got, _ := json.Marshal(loaded.Due)
+			t.Errorf("loaded %s", got)
+		}
+	}
+	commit := func(addrs ...string) {
+		t.Helper()
+		if err := s.Commit(st, addrs...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st.Owe("svc.a", "svc", "a", "file.x", Owed{"reload", at(1)})
+	check(nil) // not written yet
+	st.Resources["file.x"] = &Record{Address: "file.x"}
+	commit("file.x")
+	st.Owe("svc.a", "svc", "a", "file.y", Owed{"restart", at(2)})
+	st.Owe("svc.b", "svc", "b", "file.y", Owed{"", at(2)})
+	// It changes again: due since the first time, with what it asks for now.
+	st.Owe("svc.a", "svc", "a", "file.x", Owed{"restart", at(3)})
+	commit()
+	want := map[string]*Due{
+		"svc.a": {"svc", "a", map[string]Owed{"file.x": {"restart", at(1)}, "file.y": {"restart", at(2)}}},
+		"svc.b": {"svc", "b", map[string]Owed{"file.y": {"", at(2)}}},
+	}
+	check(want)
+	if err := s.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	check(want)
+
+	// Settled and owed anew in one commit: only the last holds.
+	st.Settle("svc.a")
+	st.Settle("svc.none")
+	st.Owe("svc.a", "svc", "a", "file.z", Owed{"reload", at(4)})
+	st.Settle("svc.b")
+	commit()
+	check(map[string]*Due{"svc.a": {"svc", "a", map[string]Owed{"file.z": {"reload", at(4)}}}})
+	st.Settle("svc.a")
+	commit()
+	check(nil)
 }
