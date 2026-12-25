@@ -67,6 +67,7 @@
     "collapsed": true,
     "items": [
       "reference/resources/systemd_service",
+      "reference/resources/launchd_service",
       "reference/resources/supervisor_program",
       "reference/resources/cron_job",
       "reference/resources/cron_env",

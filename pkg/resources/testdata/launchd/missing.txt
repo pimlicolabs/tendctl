@@ -1,0 +1,78 @@
+system/dev.tend.e2e.launchd.noprog = {
+	active count = 0
+	path = /Library/LaunchDaemons/dev.tend.e2e.launchd.noprog.plist
+	type = LaunchDaemon
+	state = spawn scheduled
+
+	program = /opt/tend-e2e/launchd/none
+	arguments = {
+		/opt/tend-e2e/launchd/none
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		XPC_SERVICE_NAME => dev.tend.e2e.launchd.noprog
+	}
+
+	domain = system
+	minimum runtime = 10
+	exit timeout = 5
+	runs = 1
+	last exit code = 78: EX_CONFIG
+
+	event triggers = {
+		dev.tend.e2e.launchd.noprog => {
+			keepalive = 0
+			service = dev.tend.e2e.launchd.noprog
+			stream = com.apple.launchd.helper
+			monitor = com.apple.UserEventAgent-System
+			descriptor = {
+				"Executable" => "/opt/tend-e2e/launchd/none"
+				"SkipImmediatePoll" => false
+			}
+		}
+	}
+
+	event channels = {
+		"com.apple.launchd.helper" = {
+			port = 0x0
+			active = 0
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+	}
+
+	resource coalition = {
+		ID = 27218
+		type = resource
+		state = active
+		active count = 1
+		name = dev.tend.e2e.launchd.noprog
+	}
+
+	jetsam coalition = {
+		ID = 27219
+		type = jetsam
+		state = active
+		active count = 1
+		name = dev.tend.e2e.launchd.noprog
+	}
+
+	spawn type = daemon (3)
+	jetsam priority = 40
+	jetsam memory limit (active) = (unlimited)
+	jetsam memory limit (inactive) = (unlimited)
+	jetsamproperties category = daemon
+	jetsam thread limit = 32
+	cpumon = default
+	job state = spawn failed
+	sanitizer flags = 0x0
+
+	properties = runatload | penalty box | inferred program
+}

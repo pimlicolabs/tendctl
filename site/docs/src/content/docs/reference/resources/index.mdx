@@ -76,6 +76,7 @@ declares.
 | Type | What it manages |
 | --- | --- |
 | [`systemd_service`](/docs/reference/resources/systemd_service/) | A systemd unit: its unit file, whether it starts at boot and whether it runs. |
+| [`launchd_service`](/docs/reference/resources/launchd_service/) | A launchd job on macOS: its plist, whether launchd loads it at boot or login, and whether it is loaded now. |
 | [`supervisor_program`](/docs/reference/resources/supervisor_program/) | A program run by Supervisor: its [program:&lt;name>] file, `/etc/supervisor/conf.d/<name>.conf` on the Debian family or `/etc/supervisord.d/<name>.ini` on the RHEL family, loaded with supervisorctl update, and whether it runs. |
 | [`cron_job`](/docs/reference/resources/cron_job/) | An entry in a user's crontab: a schedule and a command, under the comment line `"# tend: <name>"`. |
 | [`cron_env`](/docs/reference/resources/cron_env/) | A variable in a user's crontab, such as MAILTO or PATH: the line above every entry that sets it, or a NAME=`"value"` line added at the top. |
