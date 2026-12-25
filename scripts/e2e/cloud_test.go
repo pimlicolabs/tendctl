@@ -115,6 +115,14 @@ func fakeDoctl(args []string) {
 	}
 }
 
+// cacheIn puts the home, and with it the cache, in dir. The cache has a variable
+// of its own on Linux alone.
+func cacheIn(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CACHE_HOME", dir)
+}
+
 // account puts the fake doctl on PATH, with an account that holds others'
 // droplets beside ds. The function it returns lists the names there are.
 func account(t *testing.T, ds ...droplet) func() []string {
@@ -131,8 +139,7 @@ func account(t *testing.T, ds ...droplet) func() []string {
 	file := filepath.Join(dir, "account.json")
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	t.Setenv("FAKE_ACCOUNT", file)
-	t.Setenv("HOME", dir)
-	t.Setenv("XDG_CACHE_HOME", dir)
+	cacheIn(t, dir)
 	old := time.Now().Add(-72 * time.Hour)
 	ds = append([]droplet{
 		{ID: 1, Name: "rg-e2e-demo", Tags: []string{"rg-e2e"}, Created: old},
@@ -268,7 +275,7 @@ func TestReapDeletesDropletsWithoutACache(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("XDG_CACHE_HOME", file)
+	cacheIn(t, file)
 	if err := reap(time.Now()); err == nil {
 		t.Error("no error for a cache that is a file")
 	}
