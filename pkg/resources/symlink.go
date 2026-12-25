@@ -39,6 +39,8 @@ var Symlink = resource.Define[SymlinkSpec, linkObserved, placed]("symlink",
 	"A symbolic link. Removing it deletes the link.",
 	true, linkImpl{})
 
+func (linkImpl) Systems() []string { return linuxAndMacOS }
+
 func (linkImpl) ID(s *SymlinkSpec) string { return s.Path }
 
 func (linkImpl) Absent(s *SymlinkSpec) bool { return s.Absent }

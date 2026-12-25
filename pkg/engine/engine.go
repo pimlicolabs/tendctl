@@ -24,8 +24,8 @@ import (
 var ErrPlanChanged = errors.New("the host changed since the plan was made; run plan again")
 
 // ErrUndecided means the plan has problems only the config can settle, such
-// as what happens to an adopted resource it no longer has, or a removal that
-// cannot go ahead.
+// as what happens to an adopted resource it no longer has, a removal that
+// cannot go ahead, or a type that does not work on this system.
 var ErrUndecided = errors.New("the plan needs decisions")
 
 // Event reports apply progress.
@@ -49,6 +49,9 @@ type Engine struct {
 	// Reveal makes Plan give Plan.Clear as well.
 	Reveal bool
 
+	// elsewhere are the types that do not work on this system. A run has them
+	// here, not in Registry, so nothing is asked of them.
+	elsewhere resource.Registry
 	// texts are the sensitive ones of a run, which nothing it says has.
 	texts *secret.Texts
 }

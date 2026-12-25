@@ -6,10 +6,14 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 )
 
-// requireFamily fails unless the host is of the given family, read with
-// facts.ReadOS(). Family-specific types call it first in Read, so a plan
-// on another family fails with a hint instead of a missing command. It
-// reads /etc/os-release on each call: one small file, no cache.
+// linuxAndMacOS is what the types that work on both return as their Systems.
+var linuxAndMacOS = []string{"linux", "darwin"}
+
+// requireFamily fails unless the host is of the given family of Linux, read
+// with facts.ReadOS(). Family-specific types call it first in Read, so a plan
+// on another family fails with a hint instead of a missing command. On macOS
+// the engine refuses them before that (resource.Portable). It reads
+// /etc/os-release on each call: one small file, no cache.
 func requireFamily(typeName, family string) error {
 	o, err := facts.ReadOS()
 	if err != nil {

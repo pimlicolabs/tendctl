@@ -242,6 +242,8 @@ var FileReplace = resource.Define[FileReplaceSpec, fileReplaceObserved, struct{}
 	"Every match of a regular expression in a text file, replaced; the rest of the file is left alone, so packages and people can edit it too. A changed regexp or replacement works on the file as it is: text replaced before stays, unless the new regexp matches it. Removing it leaves the text as it is.",
 	false, fileReplaceImpl{})
 
+func (fileReplaceImpl) Systems() []string { return linuxAndMacOS }
+
 func (fileReplaceImpl) ID(s *FileReplaceSpec) string { return s.id(s.Sensitive) }
 
 // ConcealID: the replacement is in the ID.

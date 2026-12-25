@@ -113,7 +113,8 @@ type Drift struct {
 }
 
 // Problem is what the config must settle before the plan can be applied: a
-// decision it needs, or a removal that cannot go ahead.
+// decision it needs, a removal that cannot go ahead, or a type that does not
+// work on this system.
 type Problem struct {
 	Address string `json:"address"`
 	Message string `json:"message"`
@@ -304,6 +305,10 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	ordered, err := g.Order()
 	if err != nil {
 		return nil, err
+	}
+	// With one, the rest is not planned: it may depend on what cannot be here.
+	if problems := e.misplaced(g, st); len(problems) > 0 {
+		return &planned{plan: &Plan{Drift: []Drift{}, Changes: []Change{}, Problems: problems}}, nil
 	}
 
 	// Decode everything first: directories that purge need every managed

@@ -28,6 +28,22 @@ its contract. The rules of this file hold for its types too, with these differen
 - A change to the messages or the schema raises `provider.Protocol`, since tend and a
   provider work together only when theirs are the same.
 
+## Systems
+
+A type works on Linux alone unless it says otherwise, with one method that returns every
+system it works on, by Go's names:
+
+```go
+func (execImpl) Systems() []string { return linuxAndMacOS }
+```
+
+A type of macOS alone returns `[]string{"darwin"}`. On another system the engine refuses a
+resource of the type before it calls any of the type's methods, and the error says which
+`when` to write; a record of it can only be forgotten there. So a type looks at
+`runtime.GOOS` only for what differs between the systems it names. `tend schema` and the
+reference show them. Say that a type works on a system once its tests are green there.
+The types of a provider work on Linux alone.
+
 ## Ownership and removal
 
 tend never saves what was on the host before and never puts it back. The data a record
@@ -123,7 +139,7 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   stays down. Go through the daemon where others listen to it (`hostname`), or where it
   would overwrite the files (a running firewalld).
 - What takes effect later, such as at the next boot, is logged and is not drift.
-- `Read` of a type of one family starts with `requireFamily`, of an SELinux type with
+- `Read` of a type of one family of Linux starts with `requireFamily`, of an SELinux type with
   `selinuxEnabled`: the error says which `when` to write.
 - A package of a language tool observes `problems`, sentences on what keeps it from
   working (`<bin>/<cmd> is missing`); desired is none, so any means a reinstall.
