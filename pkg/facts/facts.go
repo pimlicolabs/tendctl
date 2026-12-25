@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/user"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/nss"
@@ -33,6 +34,7 @@ type Facts struct {
 	Arch     string `json:"arch" doc:"CPU architecture, by Go's name: \"amd64\" or \"arm64\"."`
 	Hostname string `json:"hostname" doc:"The host's name."`
 	User     string `json:"user" doc:"The login user: the user tend connects as, or the user who ran sudo for a local run."`
+	Group    string `json:"group" doc:"The login user's primary group: \"staff\" on a Mac, on most Linux hosts a group of the user's own name."`
 	Home     string `json:"home" doc:"The login user's home directory."`
 	// Interfaces holds each network interface that has an address, by name:
 	// host.interfaces["tailscale0"].ipv4[0].
@@ -62,6 +64,9 @@ func Gather() (Facts, error) {
 		return f, err
 	}
 	f.User, f.Home = u.Username, u.HomeDir
+	if f.Group, err = groupName(u.Gid); err != nil {
+		return f, err
+	}
 	if f.Interfaces, err = interfaces(); err != nil {
 		return f, err
 	}
@@ -126,6 +131,23 @@ func loginUser() (*user.User, error) {
 		return nss.Lookup(name)
 	}
 	return user.Current()
+}
+
+// groupName is the name of the group gid, or gid itself when it has none, as
+// in a container that runs as a number.
+func groupName(gid string) (string, error) {
+	id, err := strconv.Atoi(gid)
+	if err != nil {
+		return "", fmt.Errorf("the login user's group: %w", err)
+	}
+	g, err := nss.LookupGroupID(id)
+	if errors.As(err, new(user.UnknownGroupIdError)) {
+		return gid, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("the login user's group: %w", err)
+	}
+	return g.Name, nil
 }
 
 // ReadOS identifies the system of the host it runs on.
