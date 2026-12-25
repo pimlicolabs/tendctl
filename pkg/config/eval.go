@@ -665,12 +665,18 @@ func (l *loader) items(f *frame, d *decl, step graph.Step, forEach *hcl.Attribut
 		}
 		return []item{{step, each(cty.UnknownVal(cty.String), cty.DynamicVal)}}, true, diags
 	}
-	keys, vals, err := forEachItems(v)
+	keys, vals, err := ForEachItems(v)
 	if err != nil {
 		return nil, false, append(diags, errDiag("for_each: "+err.Error(), forEach.Expr.Range().Ptr()))
 	}
-	for i, k := range keys {
-		items = append(items, item{step.At(k), each(cty.StringVal(k), vals[i])})
+	seen := map[string]bool{}
+	for i, key := range keys {
+		k := key.AsString()
+		if seen[k] {
+			return nil, false, append(diags, errDiag(fmt.Sprintf("for_each: %q appears twice", k), forEach.Expr.Range().Ptr()))
+		}
+		seen[k] = true
+		items = append(items, item{step.At(k), each(key, vals[i])})
 	}
 	return items, false, diags
 }
@@ -693,35 +699,31 @@ func (l *loader) when(f *frame, d *decl, when *hcl.Attribute, each cty.Value) (o
 	return !v.IsKnown() || v.True(), v.IsKnown(), diags
 }
 
-// forEachItems lists the keys and values of a for_each value: a map or
-// object, or a set or list of strings, whose elements are both key and value.
-func forEachItems(v cty.Value) ([]string, []cty.Value, error) {
+// ForEachItems lists the keys, which are strings, and the values of a for_each
+// value that is known: a map or object, or a set or list of strings, whose
+// elements are both key and value. A list can have one twice. A mark on the
+// whole is one on each key and value.
+func ForEachItems(v cty.Value) (keys, vals []cty.Value, err error) {
+	v, marks := v.Unmark()
 	if v.IsNull() {
 		return nil, nil, fmt.Errorf("must not be null")
 	}
 	ty := v.Type()
-	var keys []string
-	var vals []cty.Value
 	switch {
 	case ty.IsMapType() || ty.IsObjectType():
 		for it := v.ElementIterator(); it.Next(); {
 			k, val := it.Element()
-			keys, vals = append(keys, k.AsString()), append(vals, val)
+			keys, vals = append(keys, k.WithMarks(marks)), append(vals, val.WithMarks(marks))
 		}
 	case ty.IsSetType() || ty.IsListType() || ty.IsTupleType():
-		seen := map[string]bool{}
 		for it := v.ElementIterator(); it.Next(); {
 			_, val := it.Element()
 			sv, err := convert.Convert(val, cty.String)
 			if err != nil || sv.IsNull() {
 				return nil, nil, fmt.Errorf("a list or set must hold strings; use a map for other values")
 			}
-			k := sv.AsString()
-			if seen[k] {
-				return nil, nil, fmt.Errorf("%q appears twice", k)
-			}
-			seen[k] = true
-			keys, vals = append(keys, k), append(vals, sv)
+			sv = sv.WithMarks(marks)
+			keys, vals = append(keys, sv), append(vals, sv)
 		}
 	default:
 		return nil, nil, fmt.Errorf("must be a map, or a set or list of strings, not %s", ty.FriendlyName())

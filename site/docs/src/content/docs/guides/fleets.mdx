@@ -358,6 +358,87 @@ A config that reads `fleet` runs only with `-f`. A
 [module](/docs/guides/modules/) does not see it, so its call passes in what it
 needs, such as `backends = [for web in fleet.groups.web : web.vars.private_ip]`.
 
+## Hosts from another tool
+
+When Terraform makes your machines, it already knows their names and addresses. Let
+it write them to a JSON file, and read that in the fleet file. What runs where stays
+in the fleet file, which you write by hand, review and format like any other.
+
+Say this is where the web servers come from. One more resource writes the file:
+
+```tf
+resource "local_file" "hosts" {
+  filename = "${path.module}/hosts.json"
+  content = jsonencode({
+    for name, server in digitalocean_droplet.web : name => {
+      ip         = server.ipv4_address
+      private_ip = server.ipv4_address_private
+    }
+  })
+}
+```
+
+```json title="hosts.json"
+{
+  "web-1": { "ip": "203.0.113.11", "private_ip": "10.0.0.11" },
+  "web-2": { "ip": "203.0.113.12", "private_ip": "10.0.0.12" }
+}
+```
+
+A `hosts` block then takes the place of the two `host` blocks:
+
+```hcl title="fleet.hcl"
+group "all" {
+  config = ["./base"]
+  vars   = { admin_email = "ops@example.com" }
+}
+
+group "web" {
+  config = ["./web"]
+  vars   = { port = 3000 }
+}
+
+hosts {
+  for_each = jsondecode(file("hosts.json"))
+  ssh      = "deploy@${each.value.ip}"
+  groups   = ["web"]
+  vars     = { private_ip = each.value.private_ip }
+}
+
+host "proxy" {
+  ssh    = "deploy@203.0.113.10"
+  config = ["./proxy"]
+  vars   = { private_ip = "10.0.0.10", domain = "example.com" }
+}
+```
+
+It makes a host for each element of `for_each`. The key, `each.key`, is the host's
+name, and `each.value` is what the file says of it. `tend hosts -f fleet.hcl` prints
+what it printed before, and every other command works as it did.
+
+From then on, a new server takes two commands. The second also adds it to the
+backends of the proxy:
+
+```sh
+terraform apply
+tend apply -f fleet.hcl
+```
+
+If Terraform runs elsewhere, make the same object an output instead, here called
+`web`, and keep what it prints:
+
+```sh
+terraform output -json web > hosts.json
+```
+
+The JSON can come from any command, such as the CLI of your cloud. tend only reads
+the file, and never runs the command: when that fails and leaves the file empty, tend
+stops with an error. If the output is a list, [say which attribute is the
+name](/docs/reference/fleet-file/#hosts).
+
+A server that is gone from the file is treated as one whose block you deleted: tend no
+longer goes there, and the proxy drops it.
+
 ## Take a host out of a group
 
 ```diff
@@ -408,8 +489,8 @@ tend apply -c empty/ --host deploy@203.0.113.12
 ```
 
 tend keeps the state of a host on the host, under no name, so a new name or another
-way to reach it loses nothing. For the same reason two `host` blocks must not lead to
-one machine: each would delete what the other's config made.
+way to reach it loses nothing. For the same reason two hosts of the file must not lead
+to one machine: each would delete what the other's config made.
 
 Configs that read `fleet` do follow the names in the file. When a host gets a new name
 or its block is deleted, the entries of `base/peers.hcl` change on every host.

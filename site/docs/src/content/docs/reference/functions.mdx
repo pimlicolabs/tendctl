@@ -162,6 +162,20 @@ join(", ", ["curl", "git"])
 # "curl, git"
 ```
 
+### `jsondecode`
+
+`jsondecode(str)`
+
+Parses a string as JSON. An object of it becomes an object, and an array a list whose elements can have different types.
+
+```hcl
+jsondecode("{\"port\": 8080, \"tags\": [\"web\", 1]}")
+# {
+#   port = 8080
+#   tags = ["web", 1]
+# }
+```
+
 ### `jsonencode`
 
 `jsonencode(val)`

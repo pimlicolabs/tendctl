@@ -632,6 +632,91 @@ file "web" {
 	})
 }
 
+// The hosts come from a file that another tool writes, and a host that it adds
+// or drops there is one that the fleet has or no longer has.
+func TestFleetFromData(t *testing.T) {
+	onFleet(t, 3, func(t *testing.T, h []*host) {
+		type node struct {
+			Container string            `json:"container"`
+			Groups    []string          `json:"groups"`
+			Vars      map[string]string `json:"vars"`
+		}
+		web1 := node{h[0].container(), []string{"web"}, map[string]string{"text": `a "quote" and ${local.x}`}}
+		web2 := node{h[1].container(), []string{"web"}, map[string]string{"text": "two"}}
+		data := func(nodes map[string]node) string {
+			t.Helper()
+			raw, err := json.Marshal(map[string]any{"nodes": nodes, "domain": "tend.test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(raw)
+		}
+		dir := writeTree(t, map[string]string{
+			"base/main.hcl": fileConfig,
+			"web/main.hcl":  "variable \"domain\" {}\nfile \"web\" {\n  path = \"" + fleetFile + "-web\"\n  content = \"${fleet.host.name}.${var.domain}: ${join(\" \", keys(fleet.groups.web))}\"\n}\n",
+			"hosts.json":    data(map[string]node{"web-1": web1, "web-2": web2}),
+			"fleet.hcl": `
+locals { data = jsondecode(file("hosts.json")) }
+group "all" { config = ["./base"] }
+group "web" {
+  config = ["./web"]
+  vars   = { domain = local.data.domain }
+}
+hosts {
+  for_each  = local.data.nodes
+  container = each.value.container
+  groups    = each.value.groups
+  vars      = each.value.vars
+}
+` + inContainer("db-1", h[2], ""),
+		})
+		fleet := filepath.Join(dir, "fleet.hcl")
+
+		out, stderr, code := tend(t, nil, "hosts", "-f", fleet)
+		if lines := strings.Split(out, "\n"); code != 0 || len(lines) != 4 || !strings.HasPrefix(lines[1], "web-2  container "+h[1].container()) || !strings.HasSuffix(lines[1], "  all, web") {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		apply := func(want string, args ...string) {
+			t.Helper()
+			out, stderr, code := tend(t, nil, append([]string{"apply", "-f", fleet, "-y"}, args...)...)
+			if has(t, out+stderr, want); code != 0 {
+				t.Fatalf("exit %d: %s%s", code, out, stderr)
+			}
+		}
+		on := func(h *host, text, web string) {
+			t.Helper()
+			if got := h.sh("cat " + fleetFile); got != text {
+				t.Fatalf("text %q, want %q", got, text)
+			}
+			if got := h.sh("cat " + fleetFile + "-web"); got != web {
+				t.Fatalf("web %q, want %q", got, web)
+			}
+		}
+		apply("\nFleet: 1 host applied.\n", "--on", "web-2")
+		on(h[1], "two", "web-2.tend.test: web-1 web-2")
+		if h[0].exists(fleetFile) || h[2].exists(fleetFile) {
+			t.Fatal("another host was touched")
+		}
+		apply("\nFleet: 2 hosts applied.\n")
+		on(h[0], `a "quote" and ${local.x}`, "web-1.tend.test: web-1 web-2")
+		if got := h[2].sh("cat " + fleetFile); got != "x" || h[2].exists(fleetFile+"-web") {
+			t.Fatalf("on db-1: %q", got)
+		}
+		out, stderr, code = tend(t, nil, "plan", "-f", fleet, "--detailed-exitcode")
+		if code != 0 || out != "web-1, web-2, db-1:\n  No changes: the host matches the config.\n\nFleet: 3 hosts match their config.\n" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
+		// The data drops a host.
+		if err := os.WriteFile(filepath.Join(dir, "hosts.json"), []byte(data(map[string]node{"web-1": web1})), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		apply("\nFleet: 1 host to change, 1 matches its config.\n")
+		on(h[0], `a "quote" and ${local.x}`, "web-1.tend.test: web-1")
+		on(h[1], "two", "web-2.tend.test: web-1 web-2")
+	})
+}
+
 // A plan that was saved as JSON is applied without asking, on each host that
 // still produces it.
 func TestFleetSavedPlan(t *testing.T) {

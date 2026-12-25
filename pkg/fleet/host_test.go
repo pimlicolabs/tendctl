@@ -202,6 +202,50 @@ host "db-1" { container = "s3cret" }`)
 	}
 }
 
+// A config sees no difference between hosts that are written and those that a
+// hosts block makes.
+func TestObjectOfMadeHosts(t *testing.T) {
+	write(t, map[string]string{
+		"base/main.hcl": "variable \"ip\" {}\nfile \"peers\" {\n for_each = fleet.groups.web\n path = \"/${each.key}\"\n content = \"${fleet.host.name} ${var.ip} ${each.value.vars.ip} ${join(\" \", keys(fleet.hosts))}\"\n}",
+		"hosts.json":    `{"web-1": {"ip": "10.0.0.1", "groups": ["web"]}, "web-2": {"ip": "10.0.0.2", "groups": ["web"]}}`,
+	})
+	const groups = "group \"all\" { config = [\"./base\"] }\ngroup \"web\" {}\nhost \"db-1\" { vars = { ip = \"10.0.0.3\" } }\n"
+	written := loaded(t, groups+`host "web-1" {
+  groups = ["web"]
+  vars   = { ip = "10.0.0.1" }
+}
+host "web-2" {
+  groups = ["web"]
+  vars   = { ip = "10.0.0.2" }
+}`)
+	made := loaded(t, groups+`hosts {
+  for_each = jsondecode(file("hosts.json"))
+  groups   = each.value.groups
+  vars     = { ip = each.value.ip }
+}`)
+	for i, h := range made.Hosts {
+		if got, want := (Value{Value: made.object(h)}).json(), (Value{Value: written.object(written.Hosts[i])}).json(); got != want {
+			t.Errorf("%s: %s, want %s", h.Name, got, want)
+		}
+		for _, fs := range []*facts.Facts{testFacts, nil} {
+			res, diags := h.Config(fs, nil)
+			if diags.HasErrors() {
+				t.Fatalf("%s: %s", h.Name, printed(t, res, diags))
+			}
+			var paths []string
+			for _, r := range res.Graph.Resources {
+				paths = append(paths, r.Address())
+			}
+			if got := strings.Join(paths, " "); got != `file.peers["web-1"] file.peers["web-2"]` {
+				t.Errorf("%s: %s", h.Name, got)
+			}
+		}
+	}
+	if hosts, err := made.Select([]string{"web"}); err != nil || len(hosts) != 2 || hosts[0].Name != "web-1" {
+		t.Errorf("--on web: %v %v", hosts, err)
+	}
+}
+
 // What is wrong with the values of a host is an error of its own config, and of
 // those of others that read them.
 func TestReadingOtherHosts(t *testing.T) {

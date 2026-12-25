@@ -46,6 +46,7 @@ func functionsOver(dir files) map[string]function.Function {
 		"format":     describe(stdlib.FormatFunc, "Formats the arguments with a printf-style format string, such as \"%s:%d\"."),
 		"indent":     stdlib.IndentFunc,
 		"join":       stdlib.JoinFunc,
+		"jsondecode": describe(stdlib.JSONDecodeFunc, "Parses a string as JSON. An object of it becomes an object, and an array a list whose elements can have different types."),
 		"jsonencode": stdlib.JSONEncodeFunc,
 		"keys":       stdlib.KeysFunc,
 		"length":     stdlib.LengthFunc,
