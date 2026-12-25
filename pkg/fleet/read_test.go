@@ -15,6 +15,7 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
 var testFacts = &facts.Facts{OS: facts.OS{ID: "ubuntu", VersionID: "24.04"}, Arch: "amd64", User: "dev", Home: "/home/dev", Interfaces: map[string]facts.Interface{"eth0": {}}}
@@ -187,13 +188,13 @@ func TestLinkInPath(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for path, want := range map[string]string{
-		"cur/../fleet.hcl":           "srv/infra/base srv/shared",
-		"x/../x/cur/../fleet.hcl":    "srv/infra/base srv/shared",
-		"cur/fleet.hcl":              "srv/infra/base srv/infra/shared",
-		"./srv//infra/fleet.hcl":     "srv/infra/base srv/shared",
-		"srv/infra/sub/fleet.hcl":    "srv/infra/base srv/infra/shared",
-		"srv/../srv/infra/fleet.hcl": "srv/infra/base srv/shared",
+	for path, c := range map[string]struct{ dir, want string }{
+		"cur/../fleet.hcl":           {"srv/infra", "srv/infra/base srv/shared"},
+		"x/../x/cur/../fleet.hcl":    {"srv/infra", "srv/infra/base srv/shared"},
+		"cur/fleet.hcl":              {"srv/infra/sub", "srv/infra/base srv/infra/shared"},
+		"./srv//infra/fleet.hcl":     {"srv/infra", "srv/infra/base srv/shared"},
+		"srv/infra/sub/fleet.hcl":    {"srv/infra/sub", "srv/infra/base srv/infra/shared"},
+		"srv/../srv/infra/fleet.hcl": {"srv/infra", "srv/infra/base srv/shared"},
 	} {
 		f, diags := Load(path)
 		if diags.HasErrors() {
@@ -204,8 +205,15 @@ func TestLinkInPath(t *testing.T) {
 		for _, d := range f.Hosts[0].Dirs {
 			dirs = append(dirs, d.Path)
 		}
-		if got := strings.Join(dirs, " "); got != want || f.Hosts[0].SSH != "right" {
-			t.Errorf("%s: %s, reached as %s, want %s", path, got, f.Hosts[0].SSH, want)
+		if got := strings.Join(dirs, " "); got != c.want || f.Hosts[0].SSH != "right" {
+			t.Errorf("%s: %s, reached as %s, want %s", path, got, f.Hosts[0].SSH, c.want)
+		}
+		at, err := f.Hosts[0].Target(Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := at.(*target.Remote).Transport.(*target.SSH).Dir; filepath.Clean(got) != c.dir {
+			t.Errorf("%s: ssh runs in %q, want %s", path, got, c.dir)
 		}
 	}
 }
@@ -250,8 +258,8 @@ func TestLoadErrors(t *testing.T) {
 		"comma":              {"host \"a,b\" {" + config + "}", `fleet.hcl:1: "a,b" is not a valid host name`},
 		"space":              {"host \"a b\" {" + config + "}", `fleet.hcl:1: "a b" is not a valid host name`},
 		"option":             {"host \"-oProxyCommand=x\" {" + config + "}", `fleet.hcl:1: "-oProxyCommand=x" is not a valid host name`},
-		"both ways":          {"host \"web-1\" {" + config + " ssh = \"a\"\n container = \"b\"\n}", `fleet.hcl:1: host "web-1" has both ssh and container: it is reached one way`},
-		"both, one unset":    {"host \"web-1\" {" + config + " ssh = env(\"DIR\")\n container = \"b\"\n}", `fleet.hcl:1: host "web-1" has both ssh and container`},
+		"both ways":          {"host \"web-1\" {" + config + " ssh = \"a\"\n container = \"b\"\n}", "fleet.hcl:1: both ssh and container are set: a host is reached one way"},
+		"both, one unset":    {"host \"web-1\" {" + config + " ssh = env(\"DIR\")\n container = \"b\"\n}", "fleet.hcl:1: both ssh and container are set"},
 		"absolute":           {"host \"a\" {\n config = [\n  \"./base\",\n  \"/base\"\n ]\n}", `fleet.hcl:4: a config directory must be a path that starts with ./ or ../, such as "./base"`},
 		"bare name":          {"host \"a\" {\n config = [\"base\"]\n}", "fleet.hcl:2: a config directory must be a path"},
 		"missing":            {"host \"a\" {\n config = [\"./none\"]\n}", "fleet.hcl:2: config directory ./none: open none: no such file or directory"},
@@ -264,6 +272,8 @@ func TestLoadErrors(t *testing.T) {
 		"group's directory":  {"group \"web\" {\n config = [\"web\"]\n}\nhost \"web-1\" {\n groups = [\"web\"]\n}", "fleet.hcl:2: a config directory must be a path"},
 		"group's vars":       {"group \"web\" {\n vars = 1\n}", "fleet.hcl:2: vars must be an object"},
 		"group's attribute":  {"group \"web\" {\n ssh = \"a\"\n}", "fleet.hcl:2: Unsupported argument"},
+		"group's options":    {"group \"web\" {\n ssh_options = \"-p 1\"\n}", `fleet.hcl:2: ssh_options must be a list of strings, such as ["-p", "2222"]`},
+		"null, in a group":   {"group \"all\" {\n ssh_options = [\"-p\", null]\n}\nhosts {" + config + " for_each = [\"a\", \"b\"]\n}", "fleet.hcl:2: ssh_options must be a list of strings"},
 		"two groups":         {"group \"web\" {}\n\ngroup \"web\" {}", `fleet.hcl:3: group "web" is already declared at fleet.hcl:1`},
 		"all twice":          {"group \"all\" {}\ngroup \"all\" {}", `fleet.hcl:2: group "all" is already declared at fleet.hcl:1`},
 		"group name":         {"group \"web.eu\" {}", `fleet.hcl:1: "web.eu" is not a valid group name: use letters, digits, _ and -, and start with a letter or _`},
@@ -280,6 +290,45 @@ func TestLoadErrors(t *testing.T) {
 		"host and group all": {"group \"all\" {}\nhost \"all\" {" + config + "}", `fleet.hcl:2: host "all" has the name of the group declared at fleet.hcl:1`},
 		"unknown config":     {"host \"a\" {\n config = [\"./${env(\"DIR\")}\"]\n}", "fleet.hcl:2: config needs the environment variable DIR, which is not set"},
 		"unknown vars":       {"host \"a\" {" + config + " vars = env(\"DIR\") == \"a\" ? { a = 1 } : { a = 2 }\n}", "fleet.hcl:3: vars needs the environment variable DIR, which is not set"},
+		"each":               {"host \"a\" {" + config + " ssh = each.key\n}", "fleet.hcl:3: each.key and each.value are known only in a hosts block, and not in its for_each"},
+		"each in a group":    {"group \"a\" {\n vars = { x = each.value }\n}", "fleet.hcl:2: each.key and each.value are known only in a hosts block"},
+		"each in a local":    {"locals {\n a = each.value\n}", "fleet.hcl:2: each.key and each.value are known only in a hosts block"},
+		"each in for_each":   {"hosts {" + config + " for_each = [each.key]\n}", "fleet.hcl:3: each.key and each.value are known only in a hosts block, and not in its for_each"},
+		"for_each of a host": {"host \"a\" {" + config + " for_each = [\"b\"]\n}", "fleet.hcl:3: Unsupported argument"},
+		"hosts with a label": {"hosts \"a\" {" + config + " for_each = [\"b\"]\n}", "fleet.hcl:1: Extraneous label for hosts"},
+		"hosts, attribute":   {"hosts {" + config + " for_each = [\"b\"]\n group = \"x\"\n}", "fleet.hcl:4: Unsupported argument"},
+		"no for_each":        {"\nhosts {" + config + "}", "fleet.hcl:2: a hosts block needs for_each: a map with a key for the name of each host, or a list of names"},
+		"for_each of null":   {"hosts {" + config + " for_each = null\n}", "fleet.hcl:3: for_each: must not be null"},
+		"for_each, a text":   {"hosts {" + config + " for_each = \"a\"\n}", "fleet.hcl:3: for_each: must be a map, or a set or list of strings, not string"},
+		"for_each, objects":  {"hosts {" + config + " for_each = [{ name = \"a\" }]\n}", "fleet.hcl:3: for_each: a list or set must hold strings; use a map for other values"},
+		"for_each, unset":    {"hosts {" + config + " for_each = jsondecode(env(\"DIR\"))\n}", "fleet.hcl:3: for_each needs the environment variable DIR, which is not set"},
+		"for_each, in part":  {"hosts {" + config + " for_each = { a = { ip = env(\"DIR\") } }\n}", "fleet.hcl:3: for_each needs the environment variable DIR, which is not set"},
+		"for_each, unmarked": {"hosts {" + config + " for_each = { (env(\"DIR\")) = 1 }\n}", "fleet.hcl:3: for_each needs an environment variable that is not set"},
+		// What is wrong for every host is reported once, and without any host too.
+		"hosts, reference":   {"hosts {" + config + " for_each = [\"a\", \"b\"]\n ssh = host.b.ssh\n}", "fleet.hcl:4: a fleet file can refer only to local.<name>, and text must be written in quotes"},
+		"hosts, undeclared":  {"hosts {" + config + " for_each = []\n ssh = local.x\n}", `fleet.hcl:4: reference to undeclared local "x"`},
+		"each, bare":         {"hosts {" + config + " for_each = []\n vars = each\n}", "fleet.hcl:4: each has only each.key, the name of the host, and each.value"},
+		"each, misspelt":     {"hosts {" + config + " for_each = []\n ssh = each.name\n}", "fleet.hcl:4: each has only each.key, the name of the host, and each.value"},
+		"made, name":         {"hosts {" + config + " for_each = [\"a\", \"a b\"]\n}", `fleet.hcl:3: "a b" is not a valid host name: it cannot be empty, start with - or have a comma or white space in it`},
+		"made, no name":      {"hosts {" + config + " for_each = { \"\" = 1 }\n}", `fleet.hcl:3: "" is not a valid host name`},
+		"made, all":          {"hosts {" + config + " for_each = [\"all\"]\n}", "fleet.hcl:3: all: a host cannot be named all"},
+		"made, group":        {"hosts {" + config + " for_each = [\"web\"]\n}\ngroup \"web\" {}", `fleet.hcl:1: host "web" has the name of the group declared at fleet.hcl:5`},
+		"made twice":         {"hosts {" + config + " for_each = [\"a\", \"b\", \"a\"]\n}", `fleet.hcl:3: for_each has the host "a" twice`},
+		"made twice, object": {"hosts {" + config + " for_each = {\n  a = 1\n  (\"a\") = 2\n }\n}", `fleet.hcl:5: host "a" is already declared at fleet.hcl:4`},
+		"made twice, JSON":   {"hosts {" + config + " for_each = jsondecode(\"{\\\"a\\\": 1, \\\"a\\\": 2}\")\n}", "fleet.hcl:3: Error in function call\n\nCall to function \"jsondecode\" failed: the text is not valid JSON: "},
+		"made and written":   {"hosts {" + config + " for_each = [\"a\"]\n}\nhost \"a\" {}", `fleet.hcl:5: host "a" is already declared at fleet.hcl:1`},
+		"written and made":   {"host \"a\" {" + config + "}\nhosts {\n for_each = [\"a\"]\n}", `fleet.hcl:4: host "a" is already declared at fleet.hcl:1`},
+		"made by two":        {"hosts {" + config + " for_each = [\"a\"]\n}\nhosts {\n for_each = { a = 1 }\n}", `fleet.hcl:5: host "a" is already declared at fleet.hcl:1`},
+		"made, no directory": {"\nhosts {\n for_each = [\"a\"]\n}", `fleet.hcl:2: host "a" gets no config directory from a group or itself`},
+		// An error of one of them names it.
+		"made, both ways":    {"hosts {" + config + " for_each = [\"a\"]\n ssh = \"b\"\n container = \"c\"\n}", "fleet.hcl:1: a: both ssh and container are set: a host is reached one way"},
+		"made, no attribute": {"hosts {" + config + " for_each = { a = { ip = \"x\" }, b = {} }\n ssh = each.value.ip\n}", "fleet.hcl:4: b: Unsupported attribute"},
+		"made, null":         {"hosts {" + config + " for_each = { a = { ip = \"x\" }, b = null }\n ssh = each.value.ip\n}", "fleet.hcl:4: b: Attempt to get attribute from null value"},
+		"made, wrong ssh":    {"hosts {" + config + " for_each = { a = \"x\", b = [\"hunter2\"] }\n ssh = each.value\n}", "fleet.hcl:4: b: ssh must be a string\n\n"},
+		"made, wrong vars":   {"hosts {" + config + " for_each = { a = {}, b = \"hunter2\" }\n vars = each.value\n}", "fleet.hcl:4: b: vars must be an object"},
+		"made, no group":     {"group \"db\" {}\nhosts {" + config + " for_each = { a = [\"db\"], b = [\"web\"] }\n groups = each.value\n}", `fleet.hcl:5: b: there is no group "web": declare it in a block, which can be empty`},
+		"made, function":     {"hosts {" + config + " for_each = [\"base\", \"b\"]\n vars = { x = file(\"${each.key}/main.hcl\") }\n}", "fleet.hcl:4: b: Error in function call\n\nCall to function \"file\" failed: open b/main.hcl: "},
+		"JSON":               {"locals {\n a = jsondecode(\"{\")\n}", "fleet.hcl:2: Error in function call\n\nCall to function \"jsondecode\" failed: "},
 		"unknown, unmarked":  {"host \"a\" {" + config + " vars = { (env(\"DIR\")) = 1 }\n}", "fleet.hcl:3: vars needs an environment variable that is not set"},
 	} {
 		_, got := load(t, c.src)
@@ -289,6 +338,102 @@ func TestLoadErrors(t *testing.T) {
 	}
 	if _, diags := Load("none.hcl"); !strings.Contains(printed(t, nil, diags), "the fleet file: open none.hcl: no such file or directory") {
 		t.Errorf("no file: %v", diags)
+	}
+}
+
+// A hosts block makes the hosts that blocks with their names would, in the place
+// of the block. A map has them in the order of its keys, and a list in its own.
+func TestHostsBlock(t *testing.T) {
+	write(t, map[string]string{
+		"base/main.hcl": "", "a/main.hcl": "", "b/main.hcl": "",
+		"hosts.json": `{"b": {"ip": "10.0.0.2", "groups": ["web"], "vars": {"n": 1.50, "l": [1, "x", null]}}, "a": {"ip": "10.0.0.1", "container": "c", "vars": {}}}`,
+	})
+	const groups = "group \"all\" { config = [\"./base\"] }\ngroup \"web\" { vars = { n = 2 } }\n"
+	for name, c := range map[string]struct{ src, want string }{
+		"JSON": {`hosts {
+  for_each  = jsondecode(file("hosts.json"))
+  ssh       = lookup(each.value, "container", "") == "" ? "root@${each.value.ip}" : null
+  container = lookup(each.value, "container", "") == "" ? null : each.value.container
+  groups    = lookup(each.value, "groups", [])
+  config    = ["./${each.key}"]
+  vars      = merge(each.value.vars, { ip = each.value.ip, (each.key) = true })
+}`, `a: container c; all; base of all a of a; a = true of a:9 ip = "10.0.0.1" of a:9
+b: root@10.0.0.2; all web; base of all b of b; b = true of b:9 ip = "10.0.0.2" of b:9 l = [1,"x",null] of b:9 n = 1.5 of b:9`},
+		"map": {"hosts {\n for_each = tomap({ b = 1, a = 2 })\n vars = {\n  x = each.value\n  (each.key) = each[\"key\"]\n }\n}",
+			"a: a; all; base of all; a = \"a\" of a:7 x = 2 of a:6\nb: b; all; base of all; b = \"b\" of b:7 x = 1 of b:6"},
+		"object": {"hosts {\n for_each = { b = { x = 1 }, a = {} }\n vars = each.value\n}", "a: a; all; base of all;\nb: b; all; base of all; x = 1 of b:5"},
+		"set":    {"hosts {\n for_each = toset([\"b\", \"a\", \"b\"])\n vars = { x = each.value }\n}", "a: a; all; base of all; x = \"a\" of a:5\nb: b; all; base of all; x = \"b\" of b:5"},
+		"list":   {"hosts {\n for_each = tolist([\"b\", \"a\"])\n vars = { x = each.value }\n}", "b: b; all; base of all; x = \"b\" of b:5\na: a; all; base of all; x = \"a\" of a:5"},
+		"tuple":  {"hosts {\n for_each = [\"b\", 1]\n vars = { x = each.value, y = [for each in [1] : each] }\n}", "b: b; all; base of all; x = \"b\" of b:5 y = [1] of b:5\n1: 1; all; base of all; x = \"1\" of 1:5 y = [1] of 1:5"},
+		"none":   {"hosts {\n for_each = []\n vars = { x = each.value.x }\n}\nhosts { for_each = {} }\nhost \"a\" {}\nhosts { for_each = jsondecode(\"{}\") }", "a: a; all; base of all;"},
+		"several": {"hosts { for_each = [\"z\"] }\nhost \"y\" {}\nhosts { for_each = [\"x\", \"w\"] }\nhost \"v\" {}",
+			"z: z; all; base of all;\ny: y; all; base of all;\nx: x; all; base of all;\nw: w; all; base of all;\nv: v; all; base of all;"},
+	} {
+		var got []string
+		for _, h := range loaded(t, groups+c.src).Hosts {
+			got = append(got, h.Name+": "+h.Reached()+"; "+inherited(h))
+		}
+		if got := strings.Join(got, "\n"); got != c.want {
+			t.Errorf("%s:\n%s\nwant\n%s", name, got, c.want)
+		}
+	}
+	if _, err := loaded(t, "hosts { for_each = [] }").Select(nil); err == nil || err.Error() != "fleet.hcl has no hosts" {
+		t.Errorf("no hosts: %v", err)
+	}
+}
+
+// What for_each has from the environment is known to be in each, and the rest of
+// it is shown. The name of a host always is.
+func TestHostsFromEnvironment(t *testing.T) {
+	const secret = "s3cret"
+	t.Setenv("TOKEN", secret)
+	t.Setenv("HOSTS", `{"a": {"ip": "s3cret", "token": "s3cret"}}`)
+	t.Setenv("NAMES", "a,b")
+	write(t, map[string]string{"base/main.hcl": ""})
+	const all = "group \"all\" { config = [\"./base\"] }\n"
+	for src, want := range map[string]string{
+		`hosts {
+  for_each = jsondecode(env("HOSTS"))
+  ssh      = each.value.ip
+  vars     = { name = each.key, token = each.value.token, all = jsonencode(each.value), x = 1 }
+}`: "a: (from the environment); all; base of all; all = (from the environment) of a:5 name = (from the environment) of a:5 token = (from the environment) of a:5 x = 1 of a:5",
+		`hosts {
+  for_each = { a = { ip = "10.0.0.1", token = env("TOKEN") }, b = { ip = "10.0.0.2", token = "x" } }
+  ssh      = each.value.ip
+  vars     = { name = each.key, token = each.value.token }
+}`: "a: 10.0.0.1; all; base of all; name = \"a\" of a:5 token = (from the environment) of a:5\n" +
+			"b: 10.0.0.2; all; base of all; name = \"b\" of b:5 token = \"x\" of b:5",
+		`hosts {
+  for_each = concat(split(",", env("NAMES")), ["c"])
+  vars     = { x = each.value }
+}`: "a: a; all; base of all; x = (from the environment) of a:4\nb: b; all; base of all; x = (from the environment) of b:4\nc: c; all; base of all; x = (from the environment) of c:4",
+	} {
+		f := loaded(t, all+src)
+		var got []string
+		for _, h := range f.Hosts {
+			got = append(got, h.Name+": "+h.Reached()+"; "+inherited(h))
+			for name, v := range h.Values {
+				if v.ContainsMarked() {
+					t.Errorf("%s: %s has marks", h.Name, name)
+				}
+			}
+		}
+		if got := strings.Join(got, "\n"); got != want || strings.Contains(got, secret) {
+			t.Errorf("%s\n%s\nwant\n%s", src, got, want)
+		}
+	}
+	// A variable that is not set and is not in for_each is an error of the hosts
+	// that need it alone.
+	f := loaded(t, all+"hosts {\n for_each = { a = \"TOKEN\", b = \"TEND_TEST_UNSET\" }\n ssh = env(each.value)\n vars = { x = env(each.value) }\n}")
+	if h := f.Hosts[0]; h.SSH != secret || len(h.lacks) > 0 {
+		t.Errorf("a: %+v", h)
+	}
+	if got, want := strings.Join(f.Hosts[1].lacks, ""), "fleet.hcl:4: ssh needs the environment variable TEND_TEST_UNSET, which is not set"; got != want {
+		t.Errorf("b lacks %q, want %q", got, want)
+	}
+	_, diags := f.Hosts[1].Config(testFacts, nil)
+	if got, want := printed(t, nil, diags), "Error: fleet.hcl:5: b: vars.x needs the environment variable TEND_TEST_UNSET, which is not set\n\n"; got != want {
+		t.Errorf("b: %s", got)
 	}
 }
 
@@ -385,6 +530,8 @@ func TestEnvironment(t *testing.T) {
 		`templatefile("var.tmpl", local.template)`: {true, "UNSET"},
 		`upper(env("UNSET"))`:                      {true, "UNSET"},
 		`join(",", [env("UNSET")])`:                {true, "UNSET"},
+		`jsondecode(env("UNSET"))`:                 {true, "UNSET"},
+		`jsondecode("[\"${env("SET")}\"]")[0]`:     {true, ""},
 	} {
 		f := loaded(t, "locals {\n set = [env(\"SET\")]\n unset = \"${env(\"UNSET\")}\"\n template = { v = local.unset }\n}\n"+
 			"host \"web-1\" {\n config = [\"./base\"]\n vars = {\n  a = 1\n  x = "+expr+"\n }\n}")
@@ -437,6 +584,12 @@ func TestPasswordIsNotShown(t *testing.T) {
 		"key, environment": "locals {\n t = { for t in split(\",\", env(\"TOKENS\")) : t => 1 }\n}",
 		"key, one result":  "locals {\n t = true ? { for t in split(\",\", env(\"TOKEN\")) : t => 1 } : { a = [] }\n}",
 		"one line, no =":   "host \"a\" { hunter2 \"x\" }",
+		"made, no quotes":  "hosts {\n config = [\"./base\"]\n for_each = [\"a\"]\n sudo_password = hunter2\n}",
+		"made, each":       "hosts {\n config = [\"./base\"]\n for_each = [\"a\"]\n sudo_password = each.hunter2\n}",
+		"made, list":       "hosts {\n config = [\"./base\"]\n for_each = { a = [\"hunter2\"] }\n sudo_password = each.value\n}",
+		"made, key":        "hosts {\n config = [\"./base\"]\n for_each = { a = [\"hunter2\", \"hunter2\"] }\n vars = { for t in each.value : t => 1 }\n}",
+		"made, one result": "hosts {\n config = [\"./base\"]\n for_each = { a = { hunter2 = 1 } }\n vars = true ? each.value : { a = [] }\n}",
+		"made, function":   "hosts {\n config = [\"./base\"]\n for_each = [\"a\"]\n sudo_password = hunter2(3)\n}",
 		"wrong next to it": "host \"a\" {\n config = [\"./base\"]\n vars = { sudo_password = \"hunter2\", mode = 0644 }\n}",
 	} {
 		if _, got := load(t, src); !strings.Contains(got, "Error: fleet.hcl:") || strings.Contains(got, secret) {
@@ -469,6 +622,10 @@ func TestErrorsShowNothingRead(t *testing.T) {
 	t.Setenv("TOK", secret)
 	t.Setenv("LIST", "s3cret,s3cret")
 	t.Setenv("HERE", "base/..")
+	t.Setenv("HOSTS", `{"a": {"ip": ["s3cret"], "s3cret": 1, "groups": ["s3cret"], "file": "s3cret", "list": ["s3cret", "s3cret"]}}`)
+	t.Setenv("BROKEN", "s3cret")
+	t.Setenv("TWICE", `{"s3cret": 1, "s3cret": 2}`)
+	t.Setenv("SPACES", "s3cret s3cret")
 	write(t, map[string]string{
 		"base/main.hcl": "",
 		"file.tmpl":     `x ${file(env("TOK"))}`,
@@ -479,6 +636,7 @@ func TestErrorsShowNothingRead(t *testing.T) {
 	const (
 		read   = "Error: fleet.hcl:%d: Error in function call\n\nCall to function %q failed: an argument was read from the environment, and is not shown.\n\n"
 		config = "host \"a\" {\n config = [\"./base\"]\n "
+		made   = "hosts {\n for_each = jsondecode(env(\"HOSTS\"))\n config = [\"./base\"]\n "
 	)
 	in := func(line int, function string) string { return fmt.Sprintf(read, line, function) }
 	for src, want := range map[string]string{
@@ -502,6 +660,23 @@ func TestErrorsShowNothingRead(t *testing.T) {
 		config + "groups = [env(\"TOK\")]\n}":                                         "Error: fleet.hcl:3: there is no group (from the environment): declare it in a block, which can be empty\n\n",
 		"group \"s3cret\" {}\n" + config + "groups = split(\",\", env(\"LIST\"))\n}":  "Error: fleet.hcl:4: groups names (from the environment) twice\n\n",
 		config + "vars = { a = env(\"TOK\"), b = 1/0 }\n}":                            "Error: fleet.hcl:3: vars.b has a number that is not finite\n\n",
+
+		"group \"a\" {\n ssh_options = env(\"TOK\")\n}":         "Error: fleet.hcl:2: ssh_options must be a list of strings, such as [\"-p\", \"2222\"]\n\n",
+		"group \"a\" {\n ssh_options = [file(env(\"TOK\"))]\n}": in(2, "file"),
+
+		"hosts { for_each = jsondecode(env(\"BROKEN\")) }":                                         in(1, "jsondecode"),
+		"hosts { for_each = jsondecode(env(\"TWICE\")) }":                                          in(1, "jsondecode"),
+		"hosts { for_each = { (env(\"SPACES\")) = 1, (env(\"SPACES\")) = 2 } }":                    "Error: fleet.hcl:1: (from the environment) is not a valid host name: it cannot be empty, start with - or have a comma or white space in it\n\n",
+		"hosts { for_each = env(\"BROKEN\") }":                                                     "Error: fleet.hcl:1: for_each: must be a map, or a set or list of strings, not string\n\n",
+		"hosts { for_each = [env(\"SPACES\")] }":                                                   "Error: fleet.hcl:1: (from the environment) is not a valid host name: it cannot be empty, start with - or have a comma or white space in it\n\n",
+		"hosts { for_each = { (env(\"SPACES\")) = 1 } }":                                           "Error: fleet.hcl:1: (from the environment) is not a valid host name: it cannot be empty, start with - or have a comma or white space in it\n\n",
+		made + "ssh = each.value.ip\n}":                                                            "Error: fleet.hcl:4: a: ssh must be a string\n\n",
+		made + "ssh = each.value.none\n}":                                                          "Error: fleet.hcl:4: a: Unsupported attribute\n\nThis object does not have an attribute named \"none\".\n\n",
+		made + "ssh = file(each.value.file)\n}":                                                    "Error: fleet.hcl:4: a: " + strings.TrimPrefix(in(4, "file"), "Error: fleet.hcl:4: "),
+		made + "groups = each.value.groups\n}":                                                     "Error: fleet.hcl:4: a: there is no group (from the environment): declare it in a block, which can be empty\n\n",
+		made + "vars = { for t in each.value.list : t => 1 }\n}":                                   "Error: fleet.hcl:4: a: Duplicate object key\n\nTwo items of this for expression have the same key.",
+		made + "vars = true ? each.value : { a = [] }\n}":                                          "Error: fleet.hcl:4: a: Inconsistent conditional result types\n\nThe two results of a conditional must have",
+		"hosts {\n for_each = jsondecode(env(\"HOSTS\"))\n config = [\"./${each.value.file}\"]\n}": "Error: fleet.hcl:3: a: config directory (from the environment): no such file or directory\n\n",
 	} {
 		_, got := load(t, src)
 		if !strings.HasPrefix(got, want) || strings.HasSuffix(want, "\n") && got != want || strings.Contains(got, secret) {
@@ -547,7 +722,7 @@ func TestFunctionsKeepMarks(t *testing.T) {
 	write(t, map[string]string{"s3cret": "s3cret", "dir/s3cret": "", "x.tmpl": "${v}"})
 	for _, expr := range []string{
 		`coalesce(null, env("TOK"))`, `concat(["a"], [env("TOK")])`, `distinct([env("TOK"), "a"])`, `flatten([["a"], [env("TOK")]])`,
-		`format("%s", env("TOK"))`, `indent(2, env("TOK"))`, `join(",", [env("TOK")])`, `jsonencode({ a = env("TOK") })`, `keys({ (env("TOK")) = 1 })`,
+		`format("%s", env("TOK"))`, `indent(2, env("TOK"))`, `join(",", [env("TOK")])`, `jsondecode("\"${env("TOK")}\"")`, `jsonencode({ a = env("TOK") })`, `keys({ (env("TOK")) = 1 })`,
 		`length(env("TOK") == "x" ? ["a"] : ["b", "c"])`, `lookup({ a = env("TOK") }, "a", "")`, `lookup({ a = 1 }, "b", env("TOK"))`, `lower(env("TOK"))`,
 		`merge({ a = 1 }, { (env("TOK")) = 1 })`, `replace("a", "a", env("TOK"))`, `sort([env("TOK")])`, `split("", env("TOK"))`,
 		`tolist([env("TOK")])`, `tomap({ a = env("TOK") })`, `toset([env("TOK")])`, `trimprefix(env("TOK"), "x")`, `trimspace(env("TOK"))`,

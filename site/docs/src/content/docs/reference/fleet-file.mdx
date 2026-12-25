@@ -15,7 +15,8 @@ locals {
 }
 
 group "all" {
-  config = ["./base"]
+  config      = ["./base"]
+  ssh_options = ["-F", "ssh_config"] # next to this file
 }
 
 group "web" {
@@ -50,10 +51,19 @@ host "try-1" {
   groups    = ["web"]
   vars      = { private_ip = "172.17.0.2", domain = "try.${local.domain}" }
 }
+
+# A host for each element of a file that another tool writes.
+hosts {
+  for_each = jsondecode(file("workers.json"))
+  ssh      = "root@${each.value.ip}"
+  groups   = ["prod"]
+  vars     = { private_ip = each.value.private_ip }
+}
 ```
 
 Any other block or attribute is an error, and so are two hosts or two groups of one
-name. An attribute that is null counts as left out.
+name. An attribute that is null counts as left out, but for `for_each`, which can't
+be null.
 
 ### `host`
 
@@ -68,11 +78,48 @@ space in it, or be `all` or the name of a group.
 | `groups` | list of string | The groups that the host is in, besides `all`. |
 | `config` | list of string | Config directories for this host alone. |
 | `vars` | object | Values for the variables of this host's config, by name. |
-| `ssh_options` | list of string | Extra ssh arguments, as for `--ssh-option`. |
+| `ssh_options` | list of string | Extra [arguments for ssh](#ssh-options), as for `--ssh-option`. They are not used for a container. |
 | `sudo_password` | string | What `sudo` asks for on this host. Without it, tend uses `TEND_SUDO_PASSWORD`. With `""`, `sudo` gets no password, also when that is set. It is not used for a container. |
 
-Two `host` blocks must not lead to one machine. tend does not notice, and each
-would delete there what the other's config made.
+Two hosts must not lead to one machine. tend does not notice, and each would delete
+there what the other's config made.
+
+### `hosts`
+
+Makes a host for each element of its `for_each`, as a `host` block with the same
+attributes would. It has no name of its own. With this file next to it, the block
+above makes `worker-1` and `worker-2`:
+
+```json title="workers.json"
+{
+  "worker-1": { "ip": "203.0.113.31", "private_ip": "10.0.0.31" },
+  "worker-2": { "ip": "203.0.113.32", "private_ip": "10.0.0.32" }
+}
+```
+
+| Attribute | Type | Description |
+| --- | --- | --- |
+| `for_each` | map, object, or set or list of string | The hosts to make. The key of an element, or the string in a set or list, is the host's name. Required. |
+
+It takes the attributes of [`host`](#host) too, with the same rules and defaults, such
+as the name for `ssh`. They can use `each.key`, the name of the host, and
+`each.value`, the element with that key. In a set or list, that is the name as well.
+
+- When an element lacks an attribute that the block reads, that is an error of the
+  file, for every command, and it names the host. Read one that can be missing with
+  `lookup(each.value, "groups", [])`.
+- A list of objects has no names for the hosts. Say which attribute is the name:
+  `for_each = { for s in jsondecode(file("servers.json")) : s.name => s }`.
+- In the file's order, the hosts stand where the block does: those of a map, object or
+  set by name, those of a list as it has them.
+- A `for_each` without elements makes no host, and is no error.
+- A file can have several `hosts` blocks, and `host` blocks beside them. A name that
+  two of them give is an error, and so is one that is twice in the list or the JSON of
+  a `for_each`.
+
+Everything else treats these hosts as it treats those of a `host` block: `--on`,
+saved plans and `fleet` in configs. The guide shows [how to get them from
+Terraform](/docs/guides/fleets/#hosts-from-another-tool).
 
 ### `group`
 
@@ -83,6 +130,7 @@ with a digit or `-`.
 | --- | --- | --- |
 | `config` | list of string | Config directories for every host in the group. |
 | `vars` | object | Values for the variables of the configs of these hosts. |
+| `ssh_options` | list of string | Extra [arguments for ssh](#ssh-options), for the hosts in the group that ssh reaches. |
 
 Every host is in the group `all`. It needs a block only to give something. Any
 other group needs one, which can be empty: a name in `groups` or `--on` that
@@ -96,8 +144,9 @@ Names values to use in this file. A local can use other locals.
 
 An expression can use `local.<name>` and the
 [functions](/docs/reference/functions/) that configs have. Paths, such as that of
-`file`, are relative to the fleet file. It can't use anything else: a fleet file
-has no `var` or `host`, and one block can't read another. Numbers follow [the rule
+`file`, are relative to the fleet file. In a [`hosts`](#hosts) block, but not in its
+`for_each`, it can use `each.key` and `each.value` too. It can't use anything else: a
+fleet file has no `var` or `host`, and one block can't read another. Numbers follow [the rule
 for configs](/docs/reference/config-language/#numbers).
 
 `env("NAME")` reads the environment of the machine that runs tend, for a secret or
@@ -107,12 +156,12 @@ not set, the host that gets it fails, and so does one whose config [reads it thr
 
 ```text
 try-1:
-  Error: fleet.hcl:11: try-1: vars.version needs the environment variable VERSION, which is not set
+  Error: fleet.hcl:12: try-1: vars.version needs the environment variable VERSION, which is not set
 ```
 
 `tend validate` and `tend hosts` need none of these variables: they take such a
-value as unknown. Only in `groups` and `config`, and for `vars` as a whole, is a
-missing one an error of the file, for every command.
+value as unknown. Only in `groups`, `config` and `for_each`, and for `vars` as a
+whole, is a missing one an error of the file, for every command.
 
 ## The config of a host
 
@@ -150,6 +199,36 @@ stage-1:
 ```
 
 `--var` can't be used with a fleet file, and `TEND_VAR_<name>` is not read.
+
+## ssh options
+
+A host's ssh gets the host's own `ssh_options`, then those of its groups, in the order
+in which `groups` names them, then those of `all`, and last those of `--ssh-option`.
+That of `db-1` in the file above gets:
+
+```text
+-p 2222 -J bastion -F ssh_config
+```
+
+Of several values for one `-o` option, `-p` or `-l`, ssh takes the first. So the host's
+own win over those of its groups, and all of them over what the file of `-F` says. The
+other flags have rules of their own:
+
+- A switch, such as `-A`, wins over what comes before it: a host can't undo the `-A` of
+  a group. In a group, write `-o` and `ForwardAgent=yes`, which a host can.
+- After a `-J`, or an `-o ProxyJump`, a second `-J` is an error. In a group, write `-o`
+  and `ProxyJump=bastion`, and a host can name another jump host.
+- Of several `-F`, ssh reads only the last. Give it in one place.
+- Every `-i` counts: ssh tries all the keys.
+
+With `-F`, ssh does not read `~/.ssh/config`. Put `Include ~/.ssh/config` in the file to
+have both. A `ServerAliveInterval` in either does not count, since tend gives ssh one of
+its own: set it in `ssh_options`.
+
+ssh runs in the directory of the fleet file. Relative paths in these options start
+there, wherever you run tend, and so do those in a config file that they name, such as
+that of `UserKnownHostsFile`. Only a relative `Include` starts at `~/.ssh`, as always.
+Relative paths in `--ssh-option` start at the fleet file too.
 
 ## `fleet` in configs
 
@@ -225,11 +304,14 @@ firewall_port "postgres" {
   config directories, wherever they are from.
 - Errors about the fleet file leave out what was read with `env()`. They do name the
   environment variable.
+- What a `for_each` reads with `env()` counts as read there in `each` too, also after
+  `jsondecode()`. The name of a host is always shown.
 - No error shows a line of the fleet file. It says which line to look at, as in
-  `fleet.hcl:11`.
+  `fleet.hcl:12`.
 
 Beyond that, a value is like any other. When a host can't be reached, the error
-names its ssh destination, also one from the environment. A config's own error can
+names its ssh destination, also one from the environment, and quotes what ssh says,
+which can hold a part of `ssh_options`. A config's own error can
 quote a value that the config got. And a plan shows what a file will hold, unless
 the file is [`sensitive`](/docs/guides/secrets-and-data/).
 
@@ -253,9 +335,9 @@ the file is [`sensitive`](/docs/guides/secrets-and-data/).
 | `--parallel` | How many hosts at a time, 10 unless said. They start in the file's order. |
 | `--keep-going` | Start the remaining hosts also after one has failed to apply. |
 
-`--ssh-option` holds for every host that ssh reaches. It comes after the host's own
-`ssh_options`, and ssh takes the first value that it is given, so the host's own
-win. `--agent-binary` and `--provider` hold for the whole run.
+`--ssh-option` holds for every host that ssh reaches. It comes after the
+[`ssh_options`](#ssh-options) of the file, and relative paths in it start at the fleet
+file. `--agent-binary` and `--provider` hold for the whole run.
 
 `--var`, `--host`, `--container` and `--state-dir` are errors with `-f`, and so is
 `-c`, except for `tend fmt`.

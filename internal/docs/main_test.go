@@ -92,7 +92,7 @@ func TestEverythingIsDescribed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for blockType, attributes := range map[string][]string{"host": fleet.HostAttributes, "group": fleet.GroupAttributes} {
+	for blockType, attributes := range map[string][]string{"host": fleet.HostAttributes, "hosts": {"for_each"}, "group": fleet.GroupAttributes} {
 		_, section, _ := strings.Cut(string(page), "\n### `"+blockType+"`\n")
 		section, _, _ = strings.Cut(section, "\n##")
 		for _, name := range attributes {
@@ -135,7 +135,7 @@ const fleetFile = "fleet.hcl"
 
 // TestConfigsInPages loads every config in the handwritten pages, next to the
 // modules that they show. On a page with a fleet file, those with a title are
-// the configs of its hosts.
+// the configs of its hosts. It can show several versions of the fleet file.
 func TestConfigsInPages(t *testing.T) {
 	blocks := pageBlocks(t)
 	modules := map[string]string{}
@@ -151,6 +151,7 @@ func TestConfigsInPages(t *testing.T) {
 		modules[b.file] = b.text
 	}
 	loaded := 0
+	used := map[string]bool{} // the files that a fleet file of their page needs
 	for _, b := range blocks {
 		if b.lang != "hcl" {
 			continue
@@ -158,7 +159,7 @@ func TestConfigsInPages(t *testing.T) {
 		loaded++
 		if fleets[b.page] && b.file != "" {
 			if b.file == fleetFile {
-				t.Run(b.page, func(t *testing.T) { loadFleet(t, b.page, blocks) })
+				t.Run(b.page, func(t *testing.T) { loadFleet(t, b, blocks, used) })
 			}
 			continue
 		}
@@ -170,6 +171,11 @@ func TestConfigsInPages(t *testing.T) {
 	}
 	if loaded == 0 {
 		t.Fatal("found no configs")
+	}
+	for _, b := range blocks {
+		if fleets[b.page] && b.file != "" && b.file != fleetFile && !used[filepath.Join(b.page, b.file)] {
+			t.Errorf("%s: no host gets %s", b.page, b.file)
+		}
 	}
 }
 
@@ -273,14 +279,16 @@ func load(t *testing.T, file, src string, modules map[string]string) *graph.Grap
 	return res.Graph
 }
 
-// loadFleet loads the fleet file of a page and the config of each host in it, as
+// loadFleet loads a fleet file of a page and the config of each host in it, as
 // a reader would copy them: next to the page's other files. The directories of
-// configs that a page does not show are here.
-func loadFleet(t *testing.T, page string, blocks []block) {
+// configs that a page does not show are here. It adds to used which of the
+// files these need.
+func loadFleet(t *testing.T, shownFleet block, blocks []block, used map[string]bool) {
 	t.Helper()
-	files := map[string]string{}
+	checkFormat(t, shownFleet.text)
+	files := map[string]string{fleetFile: shownFleet.text}
 	for _, b := range blocks {
-		if b.page != page || b.file == "" {
+		if b.page != shownFleet.page || b.file == "" || b.file == fleetFile {
 			continue
 		}
 		if _, ok := files[b.file]; ok {
@@ -305,7 +313,12 @@ func loadFleet(t *testing.T, page string, blocks []block) {
 	if diags.HasErrors() {
 		t.Fatal(diags)
 	}
-	given := map[string]bool{fleetFile: true}
+	use := func(file string) { used[filepath.Join(shownFleet.page, file)] = true }
+	for _, file := range shown {
+		if strings.Contains(shownFleet.text, `file("`+file+`")`) {
+			use(file)
+		}
+	}
 	for _, h := range f.Hosts {
 		if _, diags := h.Config(nil, nil); diags.HasErrors() {
 			t.Errorf("%s: %v", h.Name, diags)
@@ -316,13 +329,10 @@ func loadFleet(t *testing.T, page string, blocks []block) {
 				t.Fatal(err)
 			}
 			for _, file := range shown {
-				given[file] = given[file] || filepath.Dir(file) == rel
+				if filepath.Dir(file) == rel {
+					use(file)
+				}
 			}
-		}
-	}
-	for _, file := range shown {
-		if !given[file] {
-			t.Errorf("no host gets %s", file)
 		}
 	}
 }

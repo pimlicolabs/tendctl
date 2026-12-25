@@ -422,6 +422,67 @@ host "web-1" {
 	})
 }
 
+// A group gives an ssh config next to the fleet file, by a relative path, and so
+// are the paths in that. The host adds an option of its own. tend runs in
+// another directory.
+func TestFleetSSHConfig(t *testing.T) {
+	onFleet(t, 1, func(t *testing.T, h []*host) {
+		r := h[0].routes()["ssh"]
+		s := r.transport().(*target.SSH)
+		_, address, _ := strings.Cut(s.Destination, "@")
+		i := slices.Index(s.Options, "-i")
+		key, err := os.ReadFile(s.Options[i+1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := writeTree(t, map[string]string{
+			"infra/base/main.hcl": fileConfig,
+			"infra/fleet.hcl": `
+group "all" {
+  config      = ["./base"]
+  ssh_options = ["-F", "ssh_config"]
+}
+host "web-1" { ssh_options = ["-l", "op"] }
+`,
+			// The host's own option comes before this User.
+			"infra/ssh_config": fmt.Sprintf(`Host web-1
+  HostName %s
+  User nobody
+  IdentityFile keys/op
+  IdentitiesOnly yes
+  UserKnownHostsFile known_hosts
+  StrictHostKeyChecking accept-new
+`, address),
+			"infra/keys/op": string(key),
+			"work/here":     "",
+		})
+		if err := os.Chmod(filepath.Join(dir, "infra/keys/op"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../infra", filepath.Join(dir, "work/link")); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct{ fleet, want string }{
+			{"../infra/fleet.hcl", "\nFleet: 1 host applied.\n"},
+			{"link/fleet.hcl", "\nFleet: 1 host matches its config.\n"},
+		} {
+			cmd := exec.Command(agentBinary, "apply", "-f", c.fleet, "-y")
+			cmd.Dir = filepath.Join(dir, "work")
+			out, stderr, code := output(t, []string{"TEND_SUDO_PASSWORD=" + r.password}, cmd)
+			if code != 0 || !strings.HasSuffix("\n"+out, c.want) {
+				t.Fatalf("%s: exit %d: %s%s", c.fleet, code, out, stderr)
+			}
+		}
+		if got := h[0].sh("cat " + fleetFile); got != "x" {
+			t.Fatalf("on the host: %q", got)
+		}
+		// A path in the ssh config starts there too.
+		if known, err := os.ReadFile(filepath.Join(dir, "infra/known_hosts")); err != nil || len(known) == 0 {
+			t.Fatalf("known_hosts: %v %q", err, known)
+		}
+	})
+}
+
 // Every host gets the config and the values of its groups, and --on picks hosts
 // by group.
 func TestFleetGroups(t *testing.T) {
@@ -629,6 +690,91 @@ file "web" {
 		if after := records(); after != before || !strings.Contains(before, "state.json") {
 			t.Fatalf("the records of the removed host were %s and are %s", before, after)
 		}
+	})
+}
+
+// The hosts come from a file that another tool writes, and a host that it adds
+// or drops there is one that the fleet has or no longer has.
+func TestFleetFromData(t *testing.T) {
+	onFleet(t, 3, func(t *testing.T, h []*host) {
+		type node struct {
+			Container string            `json:"container"`
+			Groups    []string          `json:"groups"`
+			Vars      map[string]string `json:"vars"`
+		}
+		web1 := node{h[0].container(), []string{"web"}, map[string]string{"text": `a "quote" and ${local.x}`}}
+		web2 := node{h[1].container(), []string{"web"}, map[string]string{"text": "two"}}
+		data := func(nodes map[string]node) string {
+			t.Helper()
+			raw, err := json.Marshal(map[string]any{"nodes": nodes, "domain": "tend.test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(raw)
+		}
+		dir := writeTree(t, map[string]string{
+			"base/main.hcl": fileConfig,
+			"web/main.hcl":  "variable \"domain\" {}\nfile \"web\" {\n  path = \"" + fleetFile + "-web\"\n  content = \"${fleet.host.name}.${var.domain}: ${join(\" \", keys(fleet.groups.web))}\"\n}\n",
+			"hosts.json":    data(map[string]node{"web-1": web1, "web-2": web2}),
+			"fleet.hcl": `
+locals { data = jsondecode(file("hosts.json")) }
+group "all" { config = ["./base"] }
+group "web" {
+  config = ["./web"]
+  vars   = { domain = local.data.domain }
+}
+hosts {
+  for_each  = local.data.nodes
+  container = each.value.container
+  groups    = each.value.groups
+  vars      = each.value.vars
+}
+` + inContainer("db-1", h[2], ""),
+		})
+		fleet := filepath.Join(dir, "fleet.hcl")
+
+		out, stderr, code := tend(t, nil, "hosts", "-f", fleet)
+		if lines := strings.Split(out, "\n"); code != 0 || len(lines) != 4 || !strings.HasPrefix(lines[1], "web-2  container "+h[1].container()) || !strings.HasSuffix(lines[1], "  all, web") {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+		apply := func(want string, args ...string) {
+			t.Helper()
+			out, stderr, code := tend(t, nil, append([]string{"apply", "-f", fleet, "-y"}, args...)...)
+			if has(t, out+stderr, want); code != 0 {
+				t.Fatalf("exit %d: %s%s", code, out, stderr)
+			}
+		}
+		on := func(h *host, text, web string) {
+			t.Helper()
+			if got := h.sh("cat " + fleetFile); got != text {
+				t.Fatalf("text %q, want %q", got, text)
+			}
+			if got := h.sh("cat " + fleetFile + "-web"); got != web {
+				t.Fatalf("web %q, want %q", got, web)
+			}
+		}
+		apply("\nFleet: 1 host applied.\n", "--on", "web-2")
+		on(h[1], "two", "web-2.tend.test: web-1 web-2")
+		if h[0].exists(fleetFile) || h[2].exists(fleetFile) {
+			t.Fatal("another host was touched")
+		}
+		apply("\nFleet: 2 hosts applied.\n")
+		on(h[0], `a "quote" and ${local.x}`, "web-1.tend.test: web-1 web-2")
+		if got := h[2].sh("cat " + fleetFile); got != "x" || h[2].exists(fleetFile+"-web") {
+			t.Fatalf("on db-1: %q", got)
+		}
+		out, stderr, code = tend(t, nil, "plan", "-f", fleet, "--detailed-exitcode")
+		if code != 0 || out != "web-1, web-2, db-1:\n  No changes: the host matches the config.\n\nFleet: 3 hosts match their config.\n" {
+			t.Fatalf("exit %d: %s%s", code, out, stderr)
+		}
+
+		// The data drops a host.
+		if err := os.WriteFile(filepath.Join(dir, "hosts.json"), []byte(data(map[string]node{"web-1": web1})), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		apply("\nFleet: 1 host to change, 1 matches its config.\n")
+		on(h[0], `a "quote" and ${local.x}`, "web-1.tend.test: web-1")
+		on(h[1], "two", "web-2.tend.test: web-1 web-2")
 	})
 }
 

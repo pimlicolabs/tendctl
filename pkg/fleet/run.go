@@ -18,8 +18,8 @@ import (
 type Options struct {
 	Binary    target.AgentBinary
 	Providers target.Providers
-	// SSHOptions are extra ssh options for every host that ssh reaches. The
-	// host's own win over them.
+	// SSHOptions are extra ssh options for every host that ssh reaches. They
+	// come after those of the fleet file, and paths in them start there too.
 	SSHOptions []string
 	// SudoPassword is for a host that ssh reaches and that has none of its own.
 	SudoPassword string

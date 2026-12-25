@@ -75,6 +75,90 @@ func TestTarget(t *testing.T) {
 	}
 }
 
+// ssh gets the options of the host, then those of its groups in the order in
+// which it names them, then those of all, then those of the command.
+func TestSSHOptionsOfGroups(t *testing.T) {
+	const secret = "s3cret"
+	t.Setenv("SET", secret)
+	t.Setenv("UNSET", "")
+	os.Unsetenv("UNSET")
+	write(t, map[string]string{"base/main.hcl": ""})
+	const groups = `group "one" { ssh_options = ["-o", "One=1"] }
+group "two" { ssh_options = ["-p", 2] }
+group "none" {}
+group "null" { ssh_options = null }
+group "set" { ssh_options = ["-J", env("SET")] }
+group "unset" { ssh_options = ["-J", env("UNSET")] }
+group "all" {
+  config      = ["./base"]
+  ssh_options = ["-F", "ssh_config"]
+}
+`
+	const lacks = "fleet.hcl:6: ssh_options needs the environment variable UNSET, which is not set"
+	for attrs, want := range map[string]string{
+		``:                          "-F ssh_config -v",
+		`ssh_options = ["-p", "1"]`: "-p 1 -F ssh_config -v",
+		`ssh_options = []`:          "-F ssh_config -v",
+		`groups = ["none", "null"]`: "-F ssh_config -v",
+		`groups = ["one"]`:          "-o One=1 -F ssh_config -v",
+		`groups = ["one", "two"]`:   "-o One=1 -p 2 -F ssh_config -v",
+		`groups = ["two", "one"]`:   "-p 2 -o One=1 -F ssh_config -v",
+		"groups = [\"two\", \"one\"]\n ssh_options = [\"-p\", \"1\"]": "-p 1 -p 2 -o One=1 -F ssh_config -v",
+		`groups = ["set"]`: "-J s3cret -F ssh_config -v",
+		// Only the hosts of the group need it, and of those not a container.
+		`groups = ["one", "unset"]`:                             lacks,
+		"groups = [\"unset\"]\n ssh_options = [env(\"UNSET\")]": "fleet.hcl:13: ssh_options needs the environment variable UNSET, which is not set; " + lacks,
+		"groups = [\"unset\"]\n container = \"c\"":              "container c",
+		"container = \"c\"\n ssh_options = [env(\"UNSET\")]":    "container c",
+	} {
+		// A hosts block takes them as a host block does.
+		for _, block := range []string{"host \"a\" {\n", "hosts {\n for_each = [\"a\"]\n"} {
+			want := want
+			if strings.HasPrefix(block, "hosts") {
+				want = strings.Replace(want, "fleet.hcl:13", "fleet.hcl:14", 1) // for_each is a line
+			}
+			f := loaded(t, groups+block+" "+attrs+"\n}")
+			got := ""
+			if at, err := f.Hosts[0].Target(Options{SSHOptions: []string{"-v"}}); err != nil {
+				got = err.Error()
+			} else if ssh, ok := at.(*target.Remote).Transport.(*target.SSH); ok {
+				got = strings.Join(ssh.Options, " ")
+			} else {
+				got = f.Hosts[0].Reached()
+			}
+			if got != want {
+				t.Errorf("%s%s: %s, want %s", block, attrs, got, want)
+			}
+		}
+	}
+}
+
+// Each host of a hosts block is reached in its own way.
+func TestTargetOfMadeHosts(t *testing.T) {
+	write(t, map[string]string{"base/main.hcl": "", "hosts.json": `{
+		"a": {"ip": "10.0.0.1", "port": 22, "password": "pass-a"},
+		"b": {"ip": "10.0.0.2", "port": 2222, "password": null}
+	}`})
+	f := loaded(t, `hosts {
+  for_each      = jsondecode(file("hosts.json"))
+  config        = ["./base"]
+  ssh           = "root@${each.value.ip}"
+  ssh_options   = ["-p", each.value.port]
+  sudo_password = each.value.password
+}`)
+	for i, want := range []string{"root@10.0.0.1 -p 22 pass-a", "root@10.0.0.2 -p 2222 fallback"} {
+		at, err := f.Hosts[i].Target(Options{SudoPassword: "fallback"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := at.(*target.Remote)
+		ssh := r.Transport.(*target.SSH)
+		if got := ssh.Destination + " " + strings.Join(ssh.Options, " ") + " " + r.SudoPassword; got != want {
+			t.Errorf("%s: %s, want %s", f.Hosts[i].Name, got, want)
+		}
+	}
+}
+
 func TestConfig(t *testing.T) {
 	t.Setenv("VERSION", "")
 	os.Unsetenv("VERSION")
@@ -172,8 +256,9 @@ func TestObject(t *testing.T) {
 	write(t, map[string]string{"base/main.hcl": ""})
 	f := loaded(t, `
 group "all" {
-  config = ["./base"]
-  vars   = { domain = "example.com", tags = ["a", 1] }
+  config      = ["./base"]
+  vars        = { domain = "example.com", tags = ["a", 1] }
+  ssh_options = ["-J", "s3cret"]
 }
 group "web" { vars = { domain = "web.example.com" } }
 group "empty" {}
@@ -199,6 +284,50 @@ host "db-1" { container = "s3cret" }`)
 		if got := (Value{Value: object}).json(); got != want || strings.Contains(got, secret) {
 			t.Errorf("%s: %s, want %s", f.Hosts[i].Name, got, want)
 		}
+	}
+}
+
+// A config sees no difference between hosts that are written and those that a
+// hosts block makes.
+func TestObjectOfMadeHosts(t *testing.T) {
+	write(t, map[string]string{
+		"base/main.hcl": "variable \"ip\" {}\nfile \"peers\" {\n for_each = fleet.groups.web\n path = \"/${each.key}\"\n content = \"${fleet.host.name} ${var.ip} ${each.value.vars.ip} ${join(\" \", keys(fleet.hosts))}\"\n}",
+		"hosts.json":    `{"web-1": {"ip": "10.0.0.1", "groups": ["web"]}, "web-2": {"ip": "10.0.0.2", "groups": ["web"]}}`,
+	})
+	const groups = "group \"all\" { config = [\"./base\"] }\ngroup \"web\" {}\nhost \"db-1\" { vars = { ip = \"10.0.0.3\" } }\n"
+	written := loaded(t, groups+`host "web-1" {
+  groups = ["web"]
+  vars   = { ip = "10.0.0.1" }
+}
+host "web-2" {
+  groups = ["web"]
+  vars   = { ip = "10.0.0.2" }
+}`)
+	made := loaded(t, groups+`hosts {
+  for_each = jsondecode(file("hosts.json"))
+  groups   = each.value.groups
+  vars     = { ip = each.value.ip }
+}`)
+	for i, h := range made.Hosts {
+		if got, want := (Value{Value: made.object(h)}).json(), (Value{Value: written.object(written.Hosts[i])}).json(); got != want {
+			t.Errorf("%s: %s, want %s", h.Name, got, want)
+		}
+		for _, fs := range []*facts.Facts{testFacts, nil} {
+			res, diags := h.Config(fs, nil)
+			if diags.HasErrors() {
+				t.Fatalf("%s: %s", h.Name, printed(t, res, diags))
+			}
+			var paths []string
+			for _, r := range res.Graph.Resources {
+				paths = append(paths, r.Address())
+			}
+			if got := strings.Join(paths, " "); got != `file.peers["web-1"] file.peers["web-2"]` {
+				t.Errorf("%s: %s", h.Name, got)
+			}
+		}
+	}
+	if hosts, err := made.Select([]string{"web"}); err != nil || len(hosts) != 2 || hosts[0].Name != "web-1" {
+		t.Errorf("--on web: %v %v", hosts, err)
 	}
 }
 

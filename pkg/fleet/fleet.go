@@ -1,11 +1,14 @@
 // Package fleet reads a fleet file, an inventory of hosts and groups, and plans
 // and applies the config of each host side by side.
 //
-// The top-level blocks of a fleet file are `host "name" {}`, `group "name" {}`
-// and `locals {}`. Its expressions may refer to local.<name> and call the
-// functions that configs have. A host says how it is reached and which groups
-// it is in. A host and a group say which config directories they give, and the
-// values of their variables. Every host is in the group all.
+// The top-level blocks of a fleet file are `host "name" {}`, `hosts {}`,
+// `group "name" {}` and `locals {}`. Its expressions may refer to local.<name>
+// and call the functions that configs have. A hosts block makes a host for each
+// element of its for_each, as a host block with the same arguments would, and
+// its other expressions may refer to each.key and each.value too. A host says
+// how it is reached and which groups it is in. A host and a group say which
+// config directories they give, the values of their variables, and options for
+// ssh. Every host is in the group all.
 //
 // Hosts share nothing and have no order: each has its own connection, facts,
 // graph and plan, and what goes wrong with one leaves the others going. What a
@@ -40,6 +43,9 @@ type Fleet struct {
 	// Hosts are in the file's order.
 	Hosts []*Host
 
+	// dir is where the paths in the file start, and those in the options of
+	// ssh. Links in it are followed. It is empty for the working directory.
+	dir string
 	// groups are what each group gives its hosts, by name, all included.
 	groups map[string]gives
 }
@@ -47,11 +53,19 @@ type Fleet struct {
 // all is the group that every host is in.
 const all = "all"
 
-// gives is what a group or a host block gives: config directories, and values
-// for variables by name.
+// gives is what a group or a host block gives: config directories, values for
+// variables by name, and ssh options.
 type gives struct {
-	dirs   []Dir
-	values map[string]Value
+	dirs       []Dir
+	values     map[string]Value
+	sshOptions sshOptions
+}
+
+// sshOptions are the arguments for ssh that one block gives, or the line for
+// Host.lacks when they need an environment variable that is not set.
+type sshOptions struct {
+	args []string
+	lack string
 }
 
 // Host is a host of a fleet file.
@@ -72,7 +86,8 @@ type Host struct {
 
 	fleet *Fleet
 	// hidden is set when how it is reached was read from the environment.
-	hidden       bool
+	hidden bool
+	// sshOptions are its own, then those of its groups. A container has none.
 	sshOptions   []string
 	sudoPassword *string // nil without one
 	// lacks says what keeps Target from reaching it, such as that ssh needs an

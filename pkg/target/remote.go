@@ -286,9 +286,10 @@ func (r *Remote) agent(ctx context.Context, command, password string, onEvent fu
 	clientCtx, abandon := context.WithCancel(context.WithoutCancel(ctx))
 	defer abandon()
 	defer context.AfterFunc(clientCtx, func() { output.Close() })()
+	timeout := stopTimeout // read here: the function can outlive this one
 	defer context.AfterFunc(ctx, func() {
 		input.Close()
-		time.AfterFunc(stopTimeout, abandon)
+		time.AfterFunc(timeout, abandon)
 	})()
 
 	var stderr bytes.Buffer
