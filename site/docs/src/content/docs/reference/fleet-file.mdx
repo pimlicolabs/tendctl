@@ -77,7 +77,7 @@ space in it, or be `all` or the name of a group.
 | `groups` | list of string | The groups that the host is in, besides `all`. |
 | `config` | list of string | Config directories for this host alone. |
 | `vars` | object | Values for the variables of this host's config, by name. |
-| `ssh_options` | list of string | Extra ssh arguments, as for `--ssh-option`. |
+| `ssh_options` | list of string | Extra [arguments for ssh](#ssh-options), as for `--ssh-option`. They are not used for a container. |
 | `sudo_password` | string | What `sudo` asks for on this host. Without it, tend uses `TEND_SUDO_PASSWORD`. With `""`, `sudo` gets no password, also when that is set. It is not used for a container. |
 
 Two hosts must not lead to one machine. tend does not notice, and each would delete
@@ -129,6 +129,7 @@ with a digit or `-`.
 | --- | --- | --- |
 | `config` | list of string | Config directories for every host in the group. |
 | `vars` | object | Values for the variables of the configs of these hosts. |
+| `ssh_options` | list of string | Extra [arguments for ssh](#ssh-options), for the hosts in the group that ssh reaches. |
 
 Every host is in the group `all`. It needs a block only to give something. Any
 other group needs one, which can be empty: a name in `groups` or `--on` that
@@ -197,6 +198,34 @@ stage-1:
 ```
 
 `--var` can't be used with a fleet file, and `TEND_VAR_<name>` is not read.
+
+## ssh options
+
+A host's ssh gets the host's own `ssh_options`, then those of its groups, in the order
+in which `groups` names them, then those of `all`, and last those of `--ssh-option`:
+
+```hcl
+group "all" {
+  config      = ["./base"]
+  ssh_options = ["-F", "ssh_config"]
+}
+
+host "db-2" {
+  ssh_options = ["-p", "2222"] # ssh gets: -p 2222 -F ssh_config
+}
+```
+
+ssh takes the first value that it is given, so the host's own win, also over what the
+file of `-F` says. Two options are different:
+
+- Of several `-F`, ssh reads only the last. Give it in one place.
+- A second `-J` is an error of ssh. Write `-o` and `ProxyJump=bastion` instead, of which
+  the first counts.
+
+ssh runs in the directory of the fleet file. A relative path in these options starts
+there, wherever you run tend, and so does one in a config file that they name, such as
+that of `UserKnownHostsFile`. Only a relative `Include` starts at `~/.ssh`, as always. A
+relative path in `--ssh-option` starts at the fleet file too.
 
 ## `fleet` in configs
 
@@ -302,9 +331,9 @@ the file is [`sensitive`](/docs/guides/secrets-and-data/).
 | `--parallel` | How many hosts at a time, 10 unless said. They start in the file's order. |
 | `--keep-going` | Start the remaining hosts also after one has failed to apply. |
 
-`--ssh-option` holds for every host that ssh reaches. It comes after the host's own
-`ssh_options`, and ssh takes the first value that it is given, so the host's own
-win. `--agent-binary` and `--provider` hold for the whole run.
+`--ssh-option` holds for every host that ssh reaches. It comes after the
+[`ssh_options`](#ssh-options) of the file, so those win, and a relative path in it
+starts at the fleet file. `--agent-binary` and `--provider` hold for the whole run.
 
 `--var`, `--host`, `--container` and `--state-dir` are errors with `-f`, and so is
 `-c`, except for `tend fmt`.

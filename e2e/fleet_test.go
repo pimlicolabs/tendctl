@@ -422,6 +422,70 @@ host "web-1" {
 	})
 }
 
+// A group gives an ssh config next to the fleet file, by a relative path, and so
+// are the paths in that. The host adds an option of its own. tend runs in
+// another directory.
+func TestFleetSSHConfig(t *testing.T) {
+	onFleet(t, 1, func(t *testing.T, h []*host) {
+		r := h[0].routes()["ssh"]
+		s := r.transport().(*target.SSH)
+		_, address, _ := strings.Cut(s.Destination, "@")
+		i := slices.Index(s.Options, "-i")
+		key, err := os.ReadFile(s.Options[i+1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := writeTree(t, map[string]string{
+			"infra/base/main.hcl": fileConfig,
+			"infra/fleet.hcl": `
+group "all" {
+  config      = ["./base"]
+  ssh_options = ["-F", "ssh_config"]
+}
+host "web-1" { ssh_options = ["-l", "op"] }
+`,
+			// The host's own option comes before this User.
+			"infra/ssh_config": fmt.Sprintf(`Host web-1
+  HostName %s
+  User nobody
+  IdentityFile keys/op
+  IdentitiesOnly yes
+  UserKnownHostsFile known_hosts
+  StrictHostKeyChecking accept-new
+`, address),
+			"infra/keys/op": string(key),
+			"work/here":     "",
+		})
+		if err := os.Chmod(filepath.Join(dir, "infra/keys/op"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../infra", filepath.Join(dir, "work/link")); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct{ fleet, want string }{
+			{"../infra/fleet.hcl", "\nFleet: 1 host applied.\n"},
+			{"link/fleet.hcl", "\nFleet: 1 host matches its config.\n"},
+		} {
+			cmd := exec.Command(agentBinary, "apply", "-f", c.fleet, "-y")
+			cmd.Dir = filepath.Join(dir, "work")
+			out, stderr, code := output(t, []string{"TEND_SUDO_PASSWORD=" + r.password}, cmd)
+			if code != 0 || !strings.HasSuffix("\n"+out, c.want) {
+				t.Fatalf("%s: exit %d: %s%s", c.fleet, code, out, stderr)
+			}
+		}
+		if got := h[0].sh("cat " + fleetFile); got != "x" {
+			t.Fatalf("on the host: %q", got)
+		}
+		// ssh wrote the host's key next to its config, and not where tend ran.
+		if known, err := os.ReadFile(filepath.Join(dir, "infra/known_hosts")); err != nil || len(known) == 0 {
+			t.Fatalf("known_hosts: %v %q", err, known)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "work/known_hosts")); err == nil {
+			t.Fatal("ssh ran where tend did")
+		}
+	})
+}
+
 // Every host gets the config and the values of its groups, and --on picks hosts
 // by group.
 func TestFleetGroups(t *testing.T) {

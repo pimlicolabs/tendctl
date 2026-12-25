@@ -983,6 +983,86 @@ host "c" {
 	}
 }
 
+// With a fleet file ssh runs in its directory, however that is reached, for
+// every command. Without one it runs where tend does.
+func TestSSHDirectory(t *testing.T) {
+	path := inFleet(t, "group \"all\" {\n config = [\"./base\"]\n ssh_options = [\"-F\", \"ssh_config\"]\n}\nhost \"a\" { ssh_options = [\"-p\", \"2222\"] }\n")
+	infra, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(work)
+	if err := os.Symlink(infra, "link"); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	ran := filepath.Join(bin, "ran")
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte("#!/bin/sh\necho \"$(pwd -P) $*\" >> "+ran+"\nexit 255\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, c := range []struct{ args, dir, options string }{
+		{"plan -f " + path, infra, " -p 2222 -F ssh_config -v "},
+		{"plan -f link/fleet.hcl", infra, " -p 2222 -F ssh_config -v "},
+		{"apply -y -f link/fleet.hcl", infra, " -p 2222 -F ssh_config -v "},
+		{"facts -f link/fleet.hcl", infra, " -p 2222 -F ssh_config -v "},
+		{"import file.x -f link/fleet.hcl --on a", infra, " -p 2222 -F ssh_config -v "},
+		{"facts --host a", work, " -v "},
+		{"plan --host a -c link/base", work, " -v "},
+	} {
+		os.Remove(ran)
+		if _, _, err := runTend(t, append(strings.Fields(c.args), "--ssh-option=-v")...); err == nil {
+			t.Errorf("%s: no error", c.args)
+		}
+		log, err := os.ReadFile(ran)
+		if err != nil {
+			t.Errorf("%s: %v", c.args, err)
+		}
+		// The last is the one that closes the connection.
+		lines := strings.Split(strings.TrimSpace(string(log)), "\n")
+		if len(lines) < 2 || !strings.HasSuffix(lines[len(lines)-1], " -O exit a") {
+			t.Errorf("%s: ran %q", c.args, lines)
+		}
+		for _, line := range lines {
+			if !strings.HasPrefix(line, c.dir+" ") || !strings.Contains(line, c.options) {
+				t.Errorf("%s: ran %q, want it in %s with %q", c.args, line, c.dir, c.options)
+			}
+		}
+	}
+}
+
+// tend hosts shows of the ssh options nothing, of a host or of a group, and
+// needs none of what they read from the environment.
+func TestHostsWithSSHOptions(t *testing.T) {
+	t.Setenv("JUMP", "s3cret")
+	path := inFleet(t, `group "all" {
+  config      = ["./base"]
+  ssh_options = ["-J", env("JUMP")]
+}
+group "web" { ssh_options = ["-p", env("TEND_TEST_UNSET")] }
+host "web-1" {
+  groups      = ["web"]
+  ssh_options = ["-l", "hunter2"]
+}`)
+	t.Chdir(filepath.Dir(path))
+	out, stderr, err := runTend(t, "hosts", "-f", "fleet.hcl", "--on", "web-1")
+	const want = `web-1  web-1
+  groups  all, web
+
+  config  base/   all
+
+  vars    text = "x"
+            default, base/main.hcl:1
+`
+	if err != nil || out != want || stderr != "" {
+		t.Errorf("%v\n%s%s\nwant\n%s", err, out, stderr, want)
+	}
+}
+
 // fmt formats the fleet file along with the configs, once when it is in one of
 // their directories.
 func TestFmtFleet(t *testing.T) {

@@ -75,6 +75,64 @@ func TestTarget(t *testing.T) {
 	}
 }
 
+// ssh gets the options of the host, then those of its groups in the order in
+// which it names them, then those of all, then those of the command.
+func TestSSHOptionsOfGroups(t *testing.T) {
+	const secret = "s3cret"
+	t.Setenv("SET", secret)
+	t.Setenv("UNSET", "")
+	os.Unsetenv("UNSET")
+	write(t, map[string]string{"base/main.hcl": ""})
+	const groups = `group "one" { ssh_options = ["-o", "One=1"] }
+group "two" { ssh_options = ["-p", 2] }
+group "none" {}
+group "null" { ssh_options = null }
+group "set" { ssh_options = ["-J", env("SET")] }
+group "unset" { ssh_options = ["-J", env("UNSET")] }
+group "all" {
+  config      = ["./base"]
+  ssh_options = ["-F", "ssh_config"]
+}
+`
+	const lacks = "fleet.hcl:6: ssh_options needs the environment variable UNSET, which is not set"
+	for attrs, want := range map[string]string{
+		``:                          "-F ssh_config -v",
+		`ssh_options = ["-p", "1"]`: "-p 1 -F ssh_config -v",
+		`ssh_options = []`:          "-F ssh_config -v",
+		`groups = ["none", "null"]`: "-F ssh_config -v",
+		`groups = ["one"]`:          "-o One=1 -F ssh_config -v",
+		`groups = ["one", "two"]`:   "-o One=1 -p 2 -F ssh_config -v",
+		`groups = ["two", "one"]`:   "-p 2 -o One=1 -F ssh_config -v",
+		"groups = [\"two\", \"one\"]\n ssh_options = [\"-p\", \"1\"]": "-p 1 -p 2 -o One=1 -F ssh_config -v",
+		`groups = ["set"]`: "-J s3cret -F ssh_config -v",
+		// Only the hosts of the group need it, and of those not a container.
+		`groups = ["one", "unset"]`:                             lacks,
+		"groups = [\"unset\"]\n ssh_options = [env(\"UNSET\")]": "fleet.hcl:13: ssh_options needs the environment variable UNSET, which is not set; " + lacks,
+		"groups = [\"unset\"]\n container = \"c\"":              "container c",
+		"container = \"c\"\n ssh_options = [env(\"UNSET\")]":    "container c",
+	} {
+		// A hosts block takes them as a host block does.
+		for _, block := range []string{"host \"a\" {\n", "hosts {\n for_each = [\"a\"]\n"} {
+			want := want
+			if strings.HasPrefix(block, "hosts") {
+				want = strings.Replace(want, "fleet.hcl:13", "fleet.hcl:14", 1) // for_each is a line
+			}
+			f := loaded(t, groups+block+" "+attrs+"\n}")
+			got := ""
+			if at, err := f.Hosts[0].Target(Options{SSHOptions: []string{"-v"}}); err != nil {
+				got = err.Error()
+			} else if ssh, ok := at.(*target.Remote).Transport.(*target.SSH); ok {
+				got = strings.Join(ssh.Options, " ")
+			} else {
+				got = f.Hosts[0].Reached()
+			}
+			if got != want {
+				t.Errorf("%s%s: %s, want %s", block, attrs, got, want)
+			}
+		}
+	}
+}
+
 // Each host of a hosts block is reached in its own way.
 func TestTargetOfMadeHosts(t *testing.T) {
 	write(t, map[string]string{"base/main.hcl": "", "hosts.json": `{
@@ -198,8 +256,9 @@ func TestObject(t *testing.T) {
 	write(t, map[string]string{"base/main.hcl": ""})
 	f := loaded(t, `
 group "all" {
-  config = ["./base"]
-  vars   = { domain = "example.com", tags = ["a", 1] }
+  config      = ["./base"]
+  vars        = { domain = "example.com", tags = ["a", 1] }
+  ssh_options = ["-J", "s3cret"]
 }
 group "web" { vars = { domain = "web.example.com" } }
 group "empty" {}

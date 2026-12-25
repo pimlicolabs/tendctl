@@ -73,6 +73,42 @@ func TestSSHConnectingCancelled(t *testing.T) {
 	}
 }
 
+// TestSSHDir: every client runs in Dir, where the relative paths in its options
+// start: the one that opens the shared connection, those that use it, and the
+// one that closes it. Without Dir that is the working directory.
+func TestSSHDir(t *testing.T) {
+	work := t.TempDir()
+	infra := filepath.Join(work, "infra")
+	if err := os.Mkdir(infra, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for dir, name := range map[string]string{work: "work", infra: "infra"} {
+		if err := os.WriteFile(filepath.Join(dir, "name"), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(work)
+	for dir, name := range map[string]string{"": "work", "infra": "infra", infra: "infra"} {
+		s := &SSH{Destination: "host", Dir: dir, controlDir: t.TempDir()}
+		log := filepath.Join(t.TempDir(), "log")
+		fakeClient(t, "ssh", `for last; do :; done
+echo "$(cat name) $last" >> `+log+`
+touch `+s.socket()+"\n")
+		for _, command := range []string{"connect", "share"} {
+			if err := s.Run(context.Background(), command, nil, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.Close(); err != nil { // ssh -O exit host
+			t.Fatal(err)
+		}
+		out, err := os.ReadFile(log)
+		if want := name + " connect\n" + name + " share\n" + name + " host\n"; err != nil || string(out) != want {
+			t.Errorf("in %q: %v, got %q, want %q", dir, err, out, want)
+		}
+	}
+}
+
 // TestSSHKeepAlive: every client, the one that opens the shared connection
 // included, gives up on a host that no longer answers. The person's own
 // options come first.

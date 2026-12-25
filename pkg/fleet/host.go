@@ -38,8 +38,8 @@ func (h *Host) Target(o Options) (target.Target, error) {
 		r.Transport = &target.Docker{Container: h.Container}
 		return r, nil
 	}
-	// ssh takes the first value that it is given for an option.
-	r.Transport = &target.SSH{Destination: h.SSH, Options: slices.Concat(h.sshOptions, o.SSHOptions)}
+	// ssh takes the first value that it is given for most options.
+	r.Transport = &target.SSH{Destination: h.SSH, Options: slices.Concat(h.sshOptions, o.SSHOptions), Dir: h.fleet.dir}
 	r.SudoPassword = o.SudoPassword
 	if h.sudoPassword != nil {
 		r.SudoPassword = *h.sudoPassword

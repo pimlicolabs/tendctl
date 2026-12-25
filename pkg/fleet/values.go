@@ -138,6 +138,10 @@ func (v Value) needs() string {
 	return "needs the environment variables " + strings.Join(v.unset, ", ") + ", which are not set"
 }
 
+// lack is what Host.lacks says when the attribute called name is v, which is not
+// wholly known.
+func (v Value) lack(name string) string { return line(v.Range) + ": " + name + " " + v.needs() }
+
 // quoted returns a text that is v or a part of it, as errors show it.
 func (v Value) quoted(text string) string {
 	if v.Env {
@@ -175,6 +179,21 @@ func (h *Host) take(own gives) {
 		}
 	}
 	maps.Copy(h.Values, own.values)
+}
+
+// takeSSHOptions gives h the ssh options of its own block, then those of its
+// groups in their order, and those of all last.
+func (h *Host) takeSSHOptions(own gives) {
+	given := []sshOptions{own.sshOptions}
+	for _, name := range h.Groups[1:] {
+		given = append(given, h.fleet.groups[name].sshOptions)
+	}
+	for _, o := range append(given, h.fleet.groups[all].sshOptions) {
+		h.sshOptions = append(h.sshOptions, o.args...)
+		if o.lack != "" {
+			h.lacks = append(h.lacks, o.lack)
+		}
+	}
 }
 
 // addDirs adds the directories that h does not have, by whatever path.

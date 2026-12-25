@@ -30,7 +30,7 @@ var fileSchema = &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
 // a group block. A hosts block has for_each besides those of a host block.
 var (
 	HostAttributes  = []string{"ssh", "container", "groups", "config", "vars", "ssh_options", "sudo_password"}
-	GroupAttributes = []string{"config", "vars"}
+	GroupAttributes = []string{"config", "vars", "ssh_options"}
 )
 
 // details replaces those details of HCL's errors that quote what is written in
@@ -57,8 +57,6 @@ func quoteNothing(d *hcl.Diagnostic) {
 // reader reads one fleet file.
 type reader struct {
 	fleet *Fleet
-	// dir is where the paths in the file start.
-	dir string
 	// ctx is what expressions see.
 	ctx *hcl.EvalContext
 	// about is the host that a hosts block is read for, or empty: its errors
@@ -104,7 +102,7 @@ func (r *reader) read() {
 		// Links are followed first: a .. after one, in the path of the file or
 		// in it, goes up from where the link leads. filepath.Dir takes both out.
 		dir, _ := filepath.Split(r.fleet.Path)
-		r.dir, err = filepath.EvalSymlinks(dir)
+		r.fleet.dir, err = filepath.EvalSymlinks(dir)
 	}
 	if err != nil {
 		r.fail(&hcl.Diagnostic{Severity: hcl.DiagError, Summary: fmt.Sprintf("the fleet file: %v", err)})
@@ -158,7 +156,7 @@ func (r *reader) read() {
 		return
 	}
 
-	fns := functions(r.dir)
+	fns := functions(r.fleet.dir)
 	values, diags := config.Locals(file, locals, fns)
 	if r.fail(diags...); diags.HasErrors() {
 		return
@@ -258,7 +256,7 @@ func (r *reader) group(b block) {
 	r.fleet.groups[b.name] = r.gives(b)
 }
 
-func (r *reader) gives(b block) gives { return gives{r.dirs(b), r.values(b)} }
+func (r *reader) gives(b block) gives { return gives{r.dirs(b), r.values(b), r.sshOptions(b)} }
 
 // forEach is the argument of a hosts block that says which hosts there are.
 const forEach = "for_each"
@@ -357,17 +355,10 @@ func (r *reader) host(b block, name hcl.Range) *Host {
 	default:
 		h.SSH = h.Name
 	}
-	if v, ok := r.attribute(b, "ssh_options"); ok {
-		if !v.IsWhollyKnown() {
-			h.lack(v, "ssh_options "+v.needs())
-		} else if h.sshOptions, ok = stringList(v.Value); !ok {
-			r.errorf(v.Range, `ssh_options must be a list of strings, such as ["-p", "2222"]`)
-		}
-	}
 	if v, ok := r.attribute(b, "sudo_password"); ok {
 		switch {
 		case !v.IsKnown():
-			h.lack(v, "sudo_password "+v.needs())
+			h.lacks = append(h.lacks, v.lack("sudo_password"))
 		case v.Type() != cty.String:
 			r.errorf(v.Range, "sudo_password must be a string in quotes")
 		default:
@@ -377,7 +368,11 @@ func (r *reader) host(b block, name hcl.Range) *Host {
 	}
 
 	h.Groups = r.groups(b)
-	h.take(r.gives(b))
+	own := r.gives(b)
+	h.take(own)
+	if !byContainer {
+		h.takeSSHOptions(own)
+	}
 	return h
 }
 
@@ -435,15 +430,12 @@ func (r *reader) evaluate(b block, name string) (cty.Value, bool) {
 	return v, !diags.HasErrors() && !v.IsNull()
 }
 
-// lack adds what is wrong with v to what keeps Target from reaching h.
-func (h *Host) lack(v Value, text string) { h.lacks = append(h.lacks, line(v.Range)+": "+text) }
-
 // destination returns what the attribute called name says of how h is reached,
 // or "" when only Host.Target can say that it is an error.
 func (r *reader) destination(h *Host, name string, v Value) string {
 	h.hidden = v.Env
 	if !v.IsKnown() {
-		h.lack(v, name+" "+v.needs())
+		h.lacks = append(h.lacks, v.lack(name))
 		return ""
 	}
 	text, err := convert.Convert(v.Value, cty.String)
@@ -454,7 +446,7 @@ func (r *reader) destination(h *Host, name string, v Value) string {
 	switch {
 	case text.AsString() != "":
 	case v.Env:
-		h.lack(v, name+" is empty")
+		h.lacks = append(h.lacks, line(v.Range)+": "+name+" is empty")
 	default:
 		r.errorf(v.Range, "%s is empty", name)
 	}
@@ -476,6 +468,23 @@ func stringList(v cty.Value) ([]string, bool) {
 		out = append(out, e.AsString())
 	}
 	return out, true
+}
+
+// sshOptions returns the ssh options that b gives.
+func (r *reader) sshOptions(b block) sshOptions {
+	const name = "ssh_options"
+	v, ok := r.attribute(b, name)
+	if !ok {
+		return sshOptions{}
+	}
+	if !v.IsWhollyKnown() {
+		return sshOptions{lack: v.lack(name)}
+	}
+	args, ok := stringList(v.Value)
+	if !ok {
+		r.errorf(v.Range, `ssh_options must be a list of strings, such as ["-p", "2222"]`)
+	}
+	return sshOptions{args: args}
 }
 
 // dirs returns the config directories that b names.
@@ -500,7 +509,7 @@ func (r *reader) dirs(b block) []Dir {
 			r.errorf(rng, `a config directory must be a path that starts with ./ or ../, such as "./base"`)
 			continue
 		}
-		dir := filepath.Join(r.dir, path)
+		dir := filepath.Join(r.fleet.dir, path)
 		info, err := r.openDir(dir)
 		if err != nil {
 			if v.Env {
