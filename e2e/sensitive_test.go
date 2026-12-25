@@ -88,6 +88,10 @@ file "checked" {
 		has(t, quiet(t, 1, on("apply", "ok", secondSecret, "--yes", "-c", filepath.Join(dir, "bad"))...), "out (sensitive)", "err (sensitive)", `"(sensitive)"`)
 		has(t, quiet(t, 1, on("apply", "ok", secondSecret, "--yes", "-c", filepath.Join(dir, "check"))...), "file.checked", "validate")
 
+		// tend test makes a container of its own.
+		out = quiet(t, 0, "test", "-c", filepath.Join(dir, "ok"), "--image", h[0].image(), "--var", "s="+firstSecret)
+		has(t, out, "content: (sensitive)", "Pass: applied")
+
 		// On a terminal, and only when asked.
 		plan := on("plan", "ok", firstSecret)
 		if shown, code := answer(t, "", plan...); code != 0 || strings.Contains(shown, "hunter2") {

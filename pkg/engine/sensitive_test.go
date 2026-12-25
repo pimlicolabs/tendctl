@@ -331,6 +331,40 @@ func TestSensitiveInProblems(t *testing.T) {
 	}
 }
 
+// An exec shows its secret neither in its label nor in what its command prints,
+// on either stream, and neither does the validate of a file.
+func TestSensitiveCommands(t *testing.T) {
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const fails = `"echo out ${var.s}; echo err $T >&2; printf %s '${var.s}' >&2; exit 3"`
+	for name, c := range map[string]struct{ src, id, want string }{
+		"unless":   {`command = ` + fails + "\nunless = \"test -e '/none/${var.s}'\"\nenv = { T = \"plain\" }", "unless (sensitive)", "err plain"},
+		"creates":  {`command = ` + fails + "\ncreates = \"/none/${var.s}\"\nenv = { T = \"plain\" }", "creates (sensitive)", "err plain"},
+		"command":  {`command = ` + fails + "\ncreates = \"/none/x\"\nenv = { T = \"plain\" }", "creates /none/x", "out (sensitive)"},
+		"env":      {"command = \"echo out $T; echo err $T >&2; exit 3\"\ncreates = \"/none/x\"\nenv = { T = var.s }", "creates /none/x", "err (sensitive)"},
+		"a script": {"command = \"#!/bin/sh\\necho out ${var.s}\\necho err $T >&2\\nexit 3\\n\"\ncreates = \"/none/x\"\nenv = { T = var.s }", "creates /none/x", "err (sensitive)"},
+	} {
+		w := watch(t)
+		src := "exec \"x\" {\n" + c.src + "\nuser = \"" + u.Username + "\"\nirreversible = true\n}"
+		if p := w.plan(name, src); p.Changes[0].ID != c.id {
+			t.Errorf("%s: its ID is %q, want %q", name, p.Changes[0].ID, c.id)
+		}
+		_, err := w.e.Apply(context.Background(), w.graph(src), nil)
+		w.said(nil, err)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	w := watch(t)
+	w.what = "validate"
+	_, err = w.e.Apply(context.Background(), w.graph("file \"x\" {\npath = \"DIR/f\"\ncontent = \"T=${var.s}\"\nvalidate = \"cat %s; echo ${var.s} >&2; false\"\nOWN}"), nil)
+	if w.said(nil, err); err == nil || !strings.Contains(err.Error(), "validate") {
+		t.Errorf("validate: %v", err)
+	}
+}
+
 // An approved plan is one for its secret: with another one, the host does not
 // produce it.
 func TestSensitiveApproval(t *testing.T) {

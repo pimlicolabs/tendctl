@@ -1,8 +1,10 @@
 package secret
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -62,5 +64,55 @@ func TestError(t *testing.T) {
 	}
 	if x.Error(nil) != nil {
 		t.Error("nil became an error")
+	}
+}
+
+func TestInDiff(t *testing.T) {
+	x := New("line one\nline two", "hunter2")
+	for d, want := range map[string]bool{
+		"@@ -1 +1 @@\n-a\n+b\n":                 false,
+		"@@ -1 +1 @@\n-a\n+T=hunter2\n":         true,
+		"@@ -1 +1 @@\n-T=hunter2\n+a\n":         true,
+		"@@ -1,2 +1,2 @@\n T=hunter2\n-a\n+b\n": true,
+	} {
+		if got := x.InDiff(d); got != want {
+			t.Errorf("%q: %v", d, got)
+		}
+	}
+	// Lines too short to be hidden alone, with one of the other side between.
+	x = New("ab\ncd")
+	if !x.InDiff("@@ -1,2 +1,2 @@\n ab\n-x\n+cd\n") || x.InDiff("@@ -1,2 +1,2 @@\n ab\n-x\n+y\n") {
+		t.Error("a text of several lines")
+	}
+	if (*Texts)(nil).InDiff("+a") {
+		t.Error("nil finds something")
+	}
+}
+
+func TestSpec(t *testing.T) {
+	spec := json.RawMessage(`{"a": "curl hunter2", "b": {"k": "x\n"}, "n": 8080, "l": ["one", true, null], "e": "", "plain": "p"}`)
+	masked, others := Mask(spec, []string{"a", "b", "n", "l", "e", "missing"})
+	if want := `{"a":"(sensitive)","b":{"k":"(sensitive)"},"e":"","l":["(sensitive)",false,null],"n":0,"plain":"p"}`; string(masked) != want || !others {
+		t.Errorf("Mask: %s, %v", masked, others)
+	}
+	if _, others := Mask(spec, []string{"a", "b"}); others {
+		t.Error("Mask: only texts, but it says that there are others")
+	}
+	if got := Of(spec, []string{"a", "b", "n"}, []string{"hunter2"}); !slices.Equal(got, []string{"hunter2", "curl hunter2", "8080"}) {
+		t.Errorf("Of: %q", got)
+	}
+	// Not what Of finds by itself, nor what is not there, nor twice.
+	if got := Within([]string{"hunter2", "curl hunter2", "x", "x", "8080", "gone", " ", "k"}, spec, []string{"a", "b", "n"}); !slices.Equal(got, []string{"hunter2", "x", "k"}) {
+		t.Errorf("Within: %q", got)
+	}
+	x := New("hunter2", "8080")
+	for v, want := range map[string]bool{`"a hunter2"`: true, `["a", {"b": "hunter2"}]`: true, `{"hunter2": 1}`: true, `8080`: true, `["a", 80]`: false, `null`: false} {
+		var value any
+		if err := json.Unmarshal([]byte(v), &value); err != nil {
+			t.Fatal(err)
+		}
+		if got := x.InValue(value); got != want {
+			t.Errorf("InValue(%s) = %v", v, got)
+		}
 	}
 }
