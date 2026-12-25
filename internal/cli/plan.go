@@ -334,13 +334,21 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 }
 
 // triggered says what triggers c, and which action that runs, when the type has
-// several: "reload, triggered by file.site".
+// several: "reload, triggered by file.site". What changed in an earlier apply,
+// after which the action has not run, says so.
 func triggered(c engine.Change) string {
-	by := "triggered by " + strings.Join(c.TriggeredBy, ", ")
-	if c.TriggerAction != "" {
-		return c.TriggerAction + ", " + by
+	var by []string
+	for _, src := range c.TriggeredBy {
+		if since, ok := c.Due[src]; ok {
+			src += " (due since the apply of " + since.UTC().Format("2006-01-02 15:04 UTC") + ")"
+		}
+		by = append(by, src)
 	}
-	return by
+	line := "triggered by " + strings.Join(by, ", ")
+	if c.TriggerAction != "" {
+		return c.TriggerAction + ", " + line
+	}
+	return line
 }
 
 // removal says what happens to a resource that leaves the config.

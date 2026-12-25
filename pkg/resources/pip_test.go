@@ -471,8 +471,8 @@ func TestPipPackageWithFakePip(t *testing.T) {
 
 	// Create: install, then check.
 	installs(six16)
-	if _, own, err := PipPackage.Create(c, s); err != nil || own {
-		t.Fatalf("create: %v %v", own, err)
+	if _, before, err := PipPackage.Create(c, s); err != nil || before != nil {
+		t.Fatalf("create: %v %v", before, err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q six==1.16.0"}) {
 		t.Fatalf("create ran %q", got)
@@ -489,16 +489,16 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	if o, ok, err := PipPackage.Read(c, spec(PipPackageSpec{Name: "six", Version: "1.17"})); !ok || err != nil || o["version"] != "1.16.0" {
 		t.Fatalf("read 1.17: %v %v %v", o, ok, err)
 	}
-	if _, own, err := PipPackage.Create(c, padded); err != nil || !own {
-		t.Fatalf("adopt 1.16: %v %v", own, err)
+	if _, before, err := PipPackage.Create(c, padded); err != nil || before == nil {
+		t.Fatalf("adopt 1.16: %v %v", before, err)
 	}
 	if got := pipRan(t, args); got != nil {
 		t.Fatalf("adopt 1.16 ran %q", got)
 	}
 	list(none)
 	installs(six16)
-	if _, own, err := PipPackage.Create(c, padded); err != nil || own {
-		t.Fatalf("create 1.16: %v %v", own, err)
+	if _, before, err := PipPackage.Create(c, padded); err != nil || before != nil {
+		t.Fatalf("create 1.16: %v %v", before, err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q six==1.16"}) {
 		t.Fatalf("create 1.16 ran %q", got)
@@ -590,8 +590,8 @@ func TestPipPackageWithFakePip(t *testing.T) {
 	list(six16)
 	s17 := spec(PipPackageSpec{Name: "six", Version: "1.17.0"})
 	installs(six17)
-	if raw, own, err := PipPackage.Create(c, s17); err != nil || !own || string(raw) != "{}" {
-		t.Fatalf("adopt: %s %v %v", raw, own, err)
+	if raw, before, err := PipPackage.Create(c, s17); err != nil || before == nil || string(raw) != "{}" {
+		t.Fatalf("adopt: %s %v %v", raw, before, err)
 	}
 	if got := pipRan(t, args); !slices.Equal(got, []string{"install -q six==1.17.0"}) {
 		t.Fatalf("adopt ran %q", got)

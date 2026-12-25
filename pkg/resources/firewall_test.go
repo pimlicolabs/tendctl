@@ -1106,13 +1106,18 @@ func TestConvergeFirewall(t *testing.T) {
 		{"off, allowing and ignored, no rule for ssh", firewallObserved{Incoming: "deny"}, true, false, "enable and start"},
 	} {
 		var did []string
-		err := convergeFirewall(&resource.Ctx{Context: t.Context()}, recordingFirewall{accept: tc.accept, ssh: tc.ssh, did: &did}, tc.current)
+		c := &resource.Ctx{Context: t.Context()}
+		err := convergeFirewall(c, recordingFirewall{accept: tc.accept, ssh: tc.ssh, did: &did}, tc.current)
 		got := strings.Join(did, ", ")
 		if err != nil {
 			got = "refused"
 		}
 		if got != tc.want || err != nil && len(did) > 0 {
 			t.Errorf("%s: %q, did %q, %v; want %q", tc.name, got, did, err, tc.want)
+		}
+		// Only a start loads all that is saved.
+		if c.Started != strings.Contains(got, "start") {
+			t.Errorf("%s: started %v", tc.name, c.Started)
 		}
 	}
 }

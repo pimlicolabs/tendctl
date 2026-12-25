@@ -82,6 +82,10 @@ systemd_service "postgresql" {
 When both change in one apply, PostgreSQL restarts, once: a restart covers a
 reload. Both arguments also take a list, such as `[file.listen, file.memory]`.
 
+A restart that an apply did not come to, because something failed before it, is
+[due](/docs/how-it-works/#triggers): the next plan shows it, and the next apply
+restarts the service.
+
 A resource can also say itself what it triggers, with
 [`triggers`](/docs/reference/meta-arguments/#triggers), as in
 `triggers = systemd_service.postgresql.reload`. Use that when the service
@@ -146,3 +150,7 @@ systemd_service "caddy" {
 
 `validate` runs before the file is replaced: a Caddyfile with a mistake never
 reaches the service.
+
+On Debian and Ubuntu, the package starts the service as soon as it is installed,
+before tend writes the Caddyfile. tend then reloads it in the same apply. It does
+not restart a service that it started itself, which has read the file already.

@@ -84,6 +84,19 @@ type Ctx struct {
 	// apply has made every resource: a failure before that does not forget
 	// that it is tend's, and the next apply runs the Delete again.
 	Left bool
+	// Unseen is set by a Read that reports the resource absent because it
+	// cannot look, as when the server that has it does not run: an earlier
+	// resource of the same apply can start that. What Create then finds was
+	// there before tend, which adopts it.
+	Unseen bool
+	// Started is set by an Update, or by a Create that finds the resource
+	// there, that began the resource anew after all it depends on: it started
+	// the service, or installed the package again. The resource then has what
+	// its triggers hold now, and is owed no trigger action. Without it, the
+	// action of a trigger that fired runs next, so one that began only a part
+	// leaves it unset, and has the action skip that part. A Create that finds
+	// nothing there has begun it in any case.
+	Started bool
 	// Ignored holds, while a resource is updated, the update is previewed or
 	// its trigger runs, its attributes that the lifecycle ignores
 	// (ignore_changes) and the config did not change, with the values Desired
@@ -526,7 +539,7 @@ type Type struct {
 	id      func(spec any) string
 	read    func(c *Ctx, spec any) (map[string]any, bool, error)
 	desired func(c *Ctx, spec any) (map[string]any, error)
-	create  func(c *Ctx, spec any) (data json.RawMessage, existed bool, err error)
+	create  func(c *Ctx, spec any) (data json.RawMessage, before map[string]any, err error)
 	update  func(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error
 	delete  func(c *Ctx, rec *state.Record) error
 	// createBatch is set for Batcher types.
@@ -613,22 +626,26 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		}
 		return toMap(o)
 	}
-	t.create = func(c *Ctx, spec any) (json.RawMessage, bool, error) {
+	t.create = func(c *Ctx, spec any) (json.RawMessage, map[string]any, error) {
 		s := spec.(*S)
 		o, exists, err := impl.Read(c, s)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		var existing *O
+		var before map[string]any
 		if exists {
 			existing = &o
+			if before, err = toMap(o); err != nil {
+				return nil, nil, err
+			}
 		}
 		d, err := impl.Create(c, s, existing)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		raw, err := json.Marshal(d)
-		return raw, exists, err
+		return raw, before, err
 	}
 	t.update = func(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error {
 		s := spec.(*S)
@@ -804,15 +821,22 @@ func (t *Type) Decode(raw json.RawMessage) (any, error) { return t.decode(raw) }
 func (t *Type) ID(spec any) string { return t.id(spec) }
 
 // Read observes the live resource.
-func (t *Type) Read(c *Ctx, spec any) (map[string]any, bool, error) { return t.read(c, spec) }
+func (t *Type) Read(c *Ctx, spec any) (map[string]any, bool, error) {
+	c.Unseen = false
+	return t.read(c, spec)
+}
 
 // Desired returns the observation a converged resource has.
 func (t *Type) Desired(c *Ctx, spec any) (map[string]any, error) { return t.desired(c, spec) }
 
-// Create makes the resource exist; it returns the data to keep in state,
-// and whether the resource was there already.
-func (t *Type) Create(c *Ctx, spec any) (data json.RawMessage, existed bool, err error) {
-	return t.create(c, spec)
+// Create makes the resource exist; it returns the data to keep in state, and
+// what Read found there before, or nil. It sets c.Started when it began the
+// resource anew.
+func (t *Type) Create(c *Ctx, spec any) (data json.RawMessage, before map[string]any, err error) {
+	c.Started = false
+	data, before, err = t.create(c, spec)
+	c.Started = c.Started || before == nil
+	return data, before, err
 }
 
 // Batches reports whether the type makes several resources in one go
@@ -864,8 +888,10 @@ var ErrDisappeared = errors.New("disappeared during apply")
 // Update converges an existing resource. settled holds the attributes it
 // must leave as they are, those the lifecycle ignores and the config did
 // not change, with their desired values: Update sees them as converged. A
-// nil value is an attribute Desired leaves out.
+// nil value is an attribute Desired leaves out. It sets c.Started when it began
+// the resource anew.
 func (t *Type) Update(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error {
+	c.Started = false
 	return t.update(c, spec, data, settled)
 }
 

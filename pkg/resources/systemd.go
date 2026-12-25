@@ -518,14 +518,12 @@ func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange) er
 	}
 	switch {
 	case restart && unitUp(props) && (s.Running == nil || *s.Running):
-		markUnitStarted(c, s)
+		c.Started = true
 		_, err = s.systemctl(c, "restart", s.Name)
 	case s.Running == nil:
 	case *s.Running && !unitActive(props):
 		// For one that is starting already, a start only waits for it.
-		if props["ActiveState"] != "activating" {
-			markUnitStarted(c, s)
-		}
+		c.Started = props["ActiveState"] != "activating"
 		_, err = s.systemctl(c, "start", s.Name)
 	case !*s.Running && unitActive(props):
 		_, err = s.systemctl(c, "stop", s.Name)
@@ -559,7 +557,7 @@ const (
 )
 
 func (unitImpl) TriggerActions() []resource.TriggerAction {
-	const but = " With \"running\" in ignore_changes, a stopped unit stays stopped. A unit that the same apply started or restarted is left alone."
+	const but = " With \"running\" in ignore_changes, a stopped unit stays stopped. A unit that tend itself started or restarted after the change is left alone."
 	return []resource.TriggerAction{
 		{Name: triggerReload, Argument: "reloaded_by", Doc: "Reloads the unit if it is to run, so that its main process stays. It needs an ExecReload." + but},
 		{Name: triggerRestart, Argument: "restarted_by", Doc: "Restarts the unit if it is to run." + but},
@@ -568,11 +566,10 @@ func (unitImpl) TriggerActions() []resource.TriggerAction {
 
 // Trigger restarts or reloads a unit that is to run, or with running ignored
 // one that is up. A unit to run that is down was stopped by an earlier
-// resource of the same run, such as for a migration: it starts again. One that
-// an Update started or restarted just before this has read everything by then.
+// resource of the same run, such as for a migration: it starts again.
 func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) error {
 	_, ignored := c.Ignored["running"]
-	if !ignored && !*s.Running || unitStarted(c, s) {
+	if !ignored && !*s.Running {
 		return nil
 	}
 	props, err := showReloaded(c, s)
@@ -586,24 +583,6 @@ func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) e
 	}
 	_, err = s.systemctl(c, action, s.Name)
 	return err
-}
-
-// errUnitStarted marks, in the run's c.Once, a unit that tend started or
-// restarted in this run.
-var errUnitStarted = errors.New("started in this run")
-
-func (s *SystemdServiceSpec) startedKey() string {
-	return "systemd_service started " + unitImpl{}.ID(s)
-}
-
-// markUnitStarted notes that tend started or restarted the unit in this run.
-func markUnitStarted(c *resource.Ctx, s *SystemdServiceSpec) {
-	_ = c.Once(s.startedKey(), func() error { return errUnitStarted })
-}
-
-// unitStarted reports whether tend started or restarted the unit in this run.
-func unitStarted(c *resource.Ctx, s *SystemdServiceSpec) bool {
-	return errors.Is(c.Once(s.startedKey(), func() error { return nil }), errUnitStarted)
 }
 
 // Delete stops, disables and deletes the unit. Without unit_file it leaves

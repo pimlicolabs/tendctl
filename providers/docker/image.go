@@ -127,9 +127,6 @@ func (t image) Update(c *resource.Ctx, s *imageSpec, _ imageObserved, _ struct{}
 }
 
 func (t image) Trigger(c *resource.Ctx, s *imageSpec) error {
-	if *resource.RunValue[bool](c, "made "+s.Name) {
-		return nil
-	}
 	return t.make(c, s)
 }
 
@@ -156,7 +153,7 @@ func (t image) make(c *resource.Ctx, s *imageSpec) error {
 			return err
 		}
 	}
-	*resource.RunValue[bool](c, "made "+s.Name) = true
+	c.Started = true
 	return nil
 }
 

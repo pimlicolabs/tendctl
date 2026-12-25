@@ -20,7 +20,9 @@ type Operations interface {
 	Needs(spec any) []Need
 	Read(c *Ctx, spec any) (observed map[string]any, exists bool, err error)
 	Desired(c *Ctx, spec any) (map[string]any, error)
-	Create(c *Ctx, spec any) (data json.RawMessage, existed bool, err error)
+	// Create returns what Read found before, or nil. It and Update set
+	// Ctx.Started.
+	Create(c *Ctx, spec any) (data json.RawMessage, before map[string]any, err error)
 	// Update returns an error that wraps ErrDisappeared when the resource is
 	// not there.
 	Update(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error

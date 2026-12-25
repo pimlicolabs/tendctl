@@ -184,6 +184,7 @@ func (goPackageImpl) Update(c *resource.Ctx, s *GoPackageSpec, current goObserve
 	if err != nil {
 		return err
 	}
+	c.Started = true
 	return goInstall(c, s, sc, goTarget(s, installed, current.Version == s.Version, slices.Equal(current.Tags, s.Tags)))
 }
 

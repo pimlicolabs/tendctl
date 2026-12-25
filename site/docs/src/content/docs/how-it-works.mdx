@@ -37,8 +37,7 @@ fleet, every host stops this way at the same time, and no other host is started.
 A resource that was interrupted can be half done, and the next plan shows what is
 left of it. An `exec` counts as done once its `creates` path exists or its
 `unless` succeeds, so let the command see to that last. A trigger that was still
-to run for a change already made does not run in the next apply: restart such a
-service yourself.
+to run for a change already made [is due](#triggers): the next apply runs it.
 
 Press Ctrl-C again to quit without waiting for the host, which still stops by
 itself. The same happens when the connection breaks or tend is killed: the host
@@ -80,6 +79,10 @@ tend adopts only what it can recognize for certain: the file at a path, the
 package or the user of a name. It keeps no copy of what it changes, so the diff
 in the plan is the place to see what would be lost.
 
+When a plan can't look, because the server that a thing lives in is down, tend decides
+once the apply has started it: a PostgreSQL role that is there by then is adopted, and
+the apply says so.
+
 A file that tend made, and no one changed since, stays tend's when another
 resource takes it over: the text of a `file` that moves into the `unit_file` of
 a service, for example.
@@ -113,6 +116,28 @@ listed first, under "Changed outside tend since the last apply", and the next
 apply overwrites them. To leave an attribute to someone else, list it in
 [`ignore_changes`](/docs/reference/meta-arguments/#ignore_changes).
 
+## Triggers
+
+A service has to reload or restart when a file that it reads changes, and an
+`exec` may have to run again. [`triggered_by`](/docs/reference/meta-arguments/#triggered_by)
+and its like say so.
+
+When tend changes the file, it notes in the state that the action is due. The
+note goes once the action has run, or once tend itself has started the service
+after the change, since the service has then read the new file. So an action
+runs once for what changed, and is not lost:
+
+- **An apply that fails or is stopped** before the action ran leaves it due. The
+  next plan shows it, and the next apply runs it.
+- **A service that already runs** when tend first comes to it, such as one that its
+  package started, gets the action if tend changed a file for it in the same
+  apply. The plan can only show this for a service that is on the host by then.
+- **What tend only adopts,** and finds as the config says, is no change. Taking
+  over a host where everything is right restarts nothing.
+
+tend knows only the changes it makes. After you edit a file by hand, the service
+is reloaded when the next apply puts the file back.
+
 ## Reading a plan
 
 | Symbol | Meaning |
@@ -124,6 +149,15 @@ apply overwrites them. To leave an attribute to someone else, list it in
 | `?` | It left the config and needs a decision. |
 | `!` | Run its trigger action, such as reloading or restarting a service. |
 | `>` | Record its new name, or that it is now tend's own. The host is not touched. |
+
+An action that is due from an earlier apply says since when:
+
+```text
+Changes:
+  ! systemd_service.caddy (caddy.service), reload, triggered by file.site (due since the apply of 2026-12-25 14:20 UTC)
+
+Plan: 1 to trigger.
+```
 
 Renaming a resource in the config, or moving it into a
 [module](/docs/guides/modules/#move-a-config-into-a-module), moves its record,

@@ -126,9 +126,9 @@ func TestLifecycle(t *testing.T) {
 	if err := typ.Update(c, s, nil, nil); !errors.Is(err, resource.ErrDisappeared) {
 		t.Errorf("update of what is not there: %v", err)
 	}
-	data, existed, err := typ.Create(c, s)
-	if existed || err != nil {
-		t.Fatalf("create: %v, %v", existed, err)
+	data, before, err := typ.Create(c, s)
+	if before != nil || err != nil || !c.Started {
+		t.Fatalf("create: %v, %v, started %v", before, err, c.Started)
 	}
 	want, err := typ.Desired(c, s)
 	if err != nil {
@@ -251,6 +251,7 @@ type readerObserved struct {
 func (readerImpl) DeleteLast()             {}
 func (readerImpl) ID(s *readerSpec) string { return "reader" }
 func (readerImpl) Read(c *resource.Ctx, s *readerSpec) (readerObserved, bool, error) {
+	c.Unseen = true
 	return readerObserved{}, false, nil
 }
 func (readerImpl) Desired(c *resource.Ctx, s *readerSpec) (readerObserved, error) {
@@ -264,7 +265,8 @@ func (readerImpl) Update(*resource.Ctx, *readerSpec, readerObserved, struct{}) e
 func (readerImpl) Delete(*resource.Ctx, *readerSpec, struct{}) error                 { return nil }
 
 type daemonSpec struct {
-	Log string `hcl:"log" json:"log" doc:"The file that each action adds a line to."`
+	Log   string `hcl:"log" json:"log" doc:"The file that each action adds a line to."`
+	Start bool   `hcl:"start,optional" json:"start,omitempty" doc:"Create and Update start it."`
 }
 
 func (*daemonSpec) Retired() map[string]string {
@@ -298,11 +300,15 @@ func (daemonImpl) Read(*resource.Ctx, *daemonSpec) (o struct{}, exists bool, err
 	return o, true, nil
 }
 func (daemonImpl) Desired(*resource.Ctx, *daemonSpec) (o struct{}, err error) { return o, nil }
-func (daemonImpl) Create(*resource.Ctx, *daemonSpec, *struct{}) (d struct{}, err error) {
+func (daemonImpl) Create(c *resource.Ctx, s *daemonSpec, _ *struct{}) (d struct{}, err error) {
+	c.Started = s.Start
 	return d, nil
 }
-func (daemonImpl) Update(*resource.Ctx, *daemonSpec, struct{}, struct{}) error { return nil }
-func (daemonImpl) Delete(*resource.Ctx, *daemonSpec, struct{}) error           { return nil }
+func (daemonImpl) Update(c *resource.Ctx, s *daemonSpec, _ struct{}, _ struct{}) error {
+	c.Started = s.Start
+	return nil
+}
+func (daemonImpl) Delete(*resource.Ctx, *daemonSpec, struct{}) error { return nil }
 
 // TestTriggerActions: a provider's type declares its trigger actions in the
 // schema, and is told which one to run.
@@ -331,6 +337,17 @@ func TestTriggerActions(t *testing.T) {
 	}
 	if got, err := os.ReadFile(log); err != nil || string(got) != "reload, ignored map[a:reload]\nrestart, ignored map[a:restart]\n" {
 		t.Errorf("logged %q, %v", got, err)
+	}
+
+	// What it found, though it observes nothing, and whether it started it.
+	for _, start := range []bool{true, false} {
+		s := decode(t, typ, map[string]any{"log": log, "start": start})
+		if _, before, err := typ.Create(c, s); before == nil || len(before) > 0 || err != nil || c.Started != start {
+			t.Errorf("create found %v, %v, started %v, want %v", before, err, c.Started, start)
+		}
+		if err := typ.Update(c, s, nil, nil); err != nil || c.Started != start {
+			t.Errorf("update: %v, started %v, want %v", err, c.Started, start)
+		}
 	}
 
 	schema, err := describe("fake", []*resource.Type{daemon})
@@ -449,5 +466,24 @@ func TestOpenRelease(t *testing.T) {
 		if _, err := OpenRelease("fake", write(schema)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("protocol %d: got %v, want %q", protocol, err, want)
 		}
+	}
+}
+
+// TestUnseen: a Read that could not look says so over the protocol, and the next
+// one that could does not.
+func TestUnseen(t *testing.T) {
+	typ, c := startThing(t)
+	p, err := start(os.Args[0], "abc", c.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	file := filepath.Join(t.TempDir(), "file")
+	reader := p.Types()["fake_reader"]
+	if _, exists, err := reader.Read(c, decode(t, reader, map[string]any{"file": file})); exists || err != nil || !c.Unseen {
+		t.Errorf("exists %v, unseen %v, %v", exists, c.Unseen, err)
+	}
+	if _, exists, err := typ.Read(c, decode(t, typ, map[string]any{"path": file})); exists || err != nil || c.Unseen {
+		t.Errorf("exists %v, unseen %v, %v", exists, c.Unseen, err)
 	}
 }

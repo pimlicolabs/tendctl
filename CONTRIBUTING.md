@@ -110,7 +110,10 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   the home (rustup's cargo, pnpm); no attribute says where one is.
 - One apply installs the tool and what needs it. So while the tool is missing
   (`resource.CommandMissing`), `Read` goes by the thing's files, and reports absent when
-  they show nothing: what it misses, tend would take for its own and delete unasked.
+  they show nothing. What only the tool or its daemon can tell, such as a role of a
+  PostgreSQL that is down, it reports absent with `Ctx.Unseen`: tend then adopts what
+  `Create` finds. Without that, tend would take it for its own and delete it unasked,
+  and a plan that removes it would take it for gone and leave out what that triggers.
   `Desired` gives `"<what> (not installed yet)"` for a value it cannot know. `Create`
   fails.
 - `Read` and `Desired` change nothing, also not through a tool that makes directories.
@@ -132,7 +135,10 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   has a name, for `triggers`, and an argument, `<participle>_by`. List them weakest first,
   where each does all that those before it do: of those that fire in one apply, only the
   last runs.
-- A trigger leaves alone what the same apply started: note it with `Ctx.Once`.
+- A trigger is owed until its action has run, or until the type itself did what the action
+  does. `Create` and `Update` say the latter with `Ctx.Started`: set it when what the
+  sources hold has been read, as after a start, and not when it already ran. A `Create`
+  that found nothing before it has started what it made, unless it says otherwise.
 - An attribute that a type loses goes in `Retired`, with what to write instead. The config
   says it, and a state that has the attribute can still be read.
 

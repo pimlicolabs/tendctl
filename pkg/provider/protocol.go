@@ -55,8 +55,10 @@ type reply struct {
 	// Resource is the ID of a checked spec, and Setting whether it is one.
 	Resource string                  `json:"resource,omitempty"`
 	Setting  bool                    `json:"setting,omitempty"`
-	Observed map[string]any          `json:"observed,omitempty"` // read, desired
+	Observed map[string]any          `json:"observed,omitempty"` // read, desired, and create: what was there before
 	Exists   bool                    `json:"exists,omitempty"`   // read, and create: it did before
 	Data     json.RawMessage         `json:"data,omitempty"`     // create
+	Unseen   bool                    `json:"unseen,omitempty"`   // read: resource.Ctx.Unseen
+	Started  bool                    `json:"started,omitempty"`  // create, update: resource.Ctx.Started
 	Checks   []resource.RemovalCheck `json:"checks,omitempty"`
 }

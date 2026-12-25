@@ -48,6 +48,7 @@ func (firewallImpl) Read(c *resource.Ctx, _ *FirewallSpec) (firewallObserved, bo
 		return firewallObserved{}, false, err
 	}
 	if ok, err := toolInstalled(tool); !ok || err != nil {
+		c.Unseen = !ok
 		return firewallObserved{}, false, err
 	}
 	st, err := tool.state(c)
@@ -104,6 +105,7 @@ func convergeFirewall(c *resource.Ctx, tool firewallTool, current firewallObserv
 			return err
 		}
 	}
+	c.Started = !current.Running // it loads the saved rules
 	return tool.turnOn(c, !current.Enabled, !current.Running)
 }
 
@@ -278,6 +280,7 @@ func (firewallPortImpl) Read(c *resource.Ctx, s *FirewallPortSpec) (portObserved
 		return portObserved{}, false, err
 	}
 	if ok, err := toolInstalled(tool); !ok || err != nil {
+		c.Unseen = !ok // a package that was removed leaves its rules
 		return portObserved{}, false, err
 	}
 	saved, live, err := tool.readPort(c, s.rule())
