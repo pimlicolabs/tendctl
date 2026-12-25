@@ -174,7 +174,7 @@ func TestDiff(t *testing.T) {
 // What the config has in clear hides nothing, unless it is a whole text.
 func TestExcept(t *testing.T) {
 	x := New("[global]\nkey=abcdefgh\n", "whole-secret")
-	spec := json.RawMessage(`{"content": "a\n[global]\nwhole-secret\n", "n": {"k": 1}, "hidden": "key=abcdefgh"}`)
+	spec := json.RawMessage(`{"content": "a\n[global]\n", "twice": "key=abcdefgh whole-secret", "n": {"k": 1}, "hidden": "key=abcdefgh"}`)
 	const text = "[global] key=abcdefgh whole-secret"
 	if got := x.Except(spec, []string{"hidden"}).Hide(text); got != "[global] (sensitive) (sensitive)" {
 		t.Errorf("got %q", got)

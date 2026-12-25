@@ -697,6 +697,20 @@ file "env" {
 	}
 }
 
+// A config that has the whole of a sensitive text in clear too, read a second time
+// without the mark, does not make its lines ordinary: a diff can have three of them.
+func TestSensitiveTextInClearToo(t *testing.T) {
+	const key = "-----BEGIN KEY-----\n" + hunter + "\n" + hunter + "+2\n" + hunter + "+3\n" + hunter + "+4\n"
+	const src = "file \"key\" {\n path = \"DIR/key\"\n content = var.s\n OWN\n}\nfile \"f\" {\n path = \"DIR/f\"\n content = \"%s\\n${file(\"DIR/clear\")}\"\n OWN\n}"
+	w := watch(t)
+	w.vars["s"] = key
+	if err := os.WriteFile(filepath.Join(w.dir, "clear"), []byte(key), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.apply("first", fmt.Sprintf(src, "# one"))
+	w.plan("another first line", fmt.Sprintf(src, "# two"))
+}
+
 // The line of a key that was in the config in clear is not shown by the plan that
 // moves the key to a sensitive value of another resource.
 func TestSensitiveLineOutOfTheConfig(t *testing.T) {

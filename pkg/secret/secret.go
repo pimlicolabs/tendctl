@@ -74,8 +74,8 @@ func (t *Texts) addLine(text string) {
 }
 
 // Except returns t without the lines that spec, a JSON object, has in clear: in
-// a text or a key that is in none of the sensitive attributes. It still finds the
-// whole texts.
+// a text or a key that is in none of the sensitive attributes. A text with a whole
+// sensitive one in it does not count: that is still a secret, and so are its lines.
 func (t *Texts) Except(spec json.RawMessage, sensitive []string) *Texts {
 	if t == nil || len(t.lines) == 0 {
 		return t
@@ -87,6 +87,9 @@ func (t *Texts) Except(spec json.RawMessage, sensitive []string) *Texts {
 	out := *t
 	out.lines, out.clear = maps.Clone(t.lines), map[string]bool{}
 	each(m, func(clear string) {
+		if t.Whole(clear) {
+			return
+		}
 		for line := range strings.Lines(clear) {
 			out.clear[strings.TrimSpace(line)] = true
 		}
