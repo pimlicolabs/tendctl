@@ -48,6 +48,9 @@ type entry struct {
 	// writable says who besides root can make entries in the entry's own
 	// directory, also in a sticky one; "" when nobody can.
 	writable string
+	// inTree is shared of the tree that the entry is in (tree.entry), which
+	// matters only for the ACL that what is made here inherits.
+	inTree string
 }
 
 // links says which links a walk follows, of those root alone can change.
@@ -210,25 +213,19 @@ func openWalkDir(d *walkDir, name string) (*walkDir, error) {
 	if err != nil {
 		return nil, err
 	}
-	var st unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
-		f.Close()
-		return nil, &fs.PathError{Op: "fstat", Path: path, Err: err}
-	}
 	next.f = f
-	acl, err := aclLetsChange(f)
-	if err != nil {
+	var sticky bool
+	if next.writable, sticky, err = changedBy(f, path); err != nil {
 		f.Close()
 		return nil, err
 	}
-	if rootsAlone(&st) && !acl {
+	if next.writable == "" {
 		return next, nil
 	}
-	next.writable = whoChanges(&st, path)
 	if next.shared == "" {
 		next.shared = next.writable
 	}
-	if next.movable == "" && (st.Uid != 0 || st.Mode&unix.S_ISVTX == 0 || acl) {
+	if next.movable == "" && !sticky {
 		next.movable = next.writable
 	}
 	return next, nil
@@ -548,15 +545,23 @@ func writableBy(path string) (string, error) {
 		return "", err
 	}
 	defer d.Close()
+	who, _, err := changedBy(d, path)
+	return who, err
+}
+
+// changedBy says who besides root can change the entries of the directory d,
+// open at path; "" when nobody can. sticky reports that they cannot put
+// something else in place of what root has there.
+func changedBy(d *os.File, path string) (who string, sticky bool, err error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(int(d.Fd()), &st); err != nil {
-		return "", &fs.PathError{Op: "fstat", Path: path, Err: err}
+		return "", false, &fs.PathError{Op: "fstat", Path: path, Err: err}
 	}
 	acl, err := aclLetsChange(d)
 	if err != nil || rootsAlone(&st) && !acl {
-		return "", err
+		return "", false, err
 	}
-	return whoChanges(&st, path), nil
+	return whoChanges(&st, path), st.Uid == 0 && st.Mode&unix.S_ISVTX != 0 && !acl, nil
 }
 
 // openRoot opens the directory at path, reached as walkToFile reaches it, as

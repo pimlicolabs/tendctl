@@ -166,10 +166,8 @@ func aclDeniesRead(dirfd int, name string) (bool, error) {
 // takesACL reports whether what is made in the entry's directory inherits an ACL
 // from it that not only root decided on.
 func (e *entry) takesACL() (bool, error) {
-	if e.shared == "" {
-		if fi, err := e.dir.Stat(); err != nil || statOf(fi).Uid == 0 {
-			return false, err
-		}
+	if e.shared == "" && e.inTree == "" {
+		return false, nil
 	}
 	return defaultACL(e.dir)
 }

@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"cmp"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -32,6 +33,8 @@ type tree struct {
 	// real is where dir leads, with no link on the way.
 	real string
 	top  *os.File
+	// shared says who besides root can change what is in the tree, as in entry.
+	shared string
 }
 
 // openTree opens dir, a directory and not a link to one, as walkTo reaches
@@ -52,7 +55,12 @@ func (e *entry) tree(dir string) (*tree, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &tree{dir: dir, real: e.path, top: f}, nil
+	who, _, err := changedBy(f, e.path)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &tree{dir: dir, real: e.path, top: f, shared: cmp.Or(e.shared, who)}, nil
 }
 
 func (t *tree) Close() error { return t.top.Close() }
@@ -66,7 +74,7 @@ func (t *tree) entry(rel string) (*entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &entry{dir: d, name: name, path: filepath.Join(t.real, rel)}, nil
+	return &entry{dir: d, name: name, path: filepath.Join(t.real, rel), inTree: t.shared}, nil
 }
 
 // openDir opens the directory rel, "." being the tree's own.

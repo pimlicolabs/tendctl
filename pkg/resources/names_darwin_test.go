@@ -41,10 +41,16 @@ func TestSpellingChanges(t *testing.T) {
 	must(t, os.Remove(filepath.Join(h.dir, "Conf")))
 	h.apply("file.f:replace", h.file("f", "CONF"))
 	h.has("CONF")
+	// Under another address: the old record's removal leaves the new one's file.
+	must(t, os.Remove(filepath.Join(h.dir, "CONF")))
+	h.apply("file.f:delete file.g:create", h.file("g", "Conf"))
+	h.has("Conf")
+	h.apply("file.f:move", h.file("f", "CONF"))
+	h.has("Conf")
 	h.apply("symlink.l:create", h.file("f", "CONF"), h.res("symlink", "l", `{"path":"$/Link","target":"conf"}`))
 	h.apply("", h.file("f", "CONF"), h.res("symlink", "l", `{"path":"$/link","target":"conf"}`))
 	h.apply("symlink.l:delete", h.file("f", "CONF"))
-	h.has("CONF")
+	h.has("Conf")
 }
 
 // In an archive too, two spellings are one name: a later entry replaces the

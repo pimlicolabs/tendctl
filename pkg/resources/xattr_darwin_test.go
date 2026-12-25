@@ -142,6 +142,18 @@ func TestPlantedACLs(t *testing.T) {
 			t.Errorf("%s: read %q, ACL %q", name, got, acls(t, s.Path))
 		}
 	}
+	// An archive's files, too, also below a directory of the archive's.
+	app := userDir(t, filepath.Join(home, "app"))
+	allow(t, app, all)
+	as := archiveSpec(t, dir, buildTar(t, []tarEntry{{name: "d/key", body: "secret", mode: 0o600}, {name: "key", body: "secret", mode: 0o600}}), 0)
+	as.Path, as.Owner, as.Group = app, "root", "wheel"
+	_, err := archiveImpl{}.Create(archiveCtx(t), as, &archiveObserved{})
+	must(t, err)
+	for _, p := range []string{"key", "d/key"} {
+		if got := asUser(t, "cat "+filepath.Join(app, p)); strings.Contains(got, "secret") || acls(t, filepath.Join(app, p)) != "" {
+			t.Errorf("app/%s: read %q, ACL %q", p, got, acls(t, filepath.Join(app, p)))
+		}
+	}
 	// Root's own ACL, in root's directory.
 	must(t, writeFile(filepath.Join(dir, "roots/roots"), []byte("shared"), root, nil, ""))
 	if got := asUser(t, "cat "+filepath.Join(dir, "roots/roots")); got != "shared" {
