@@ -1300,6 +1300,7 @@ systemd_service "mine" {
 // migration, and triggers it: it runs again after, with either action.
 func TestSystemdServiceStoppedInTheSameApply(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f /run/tend-migrated-*") // undo removes the last one
 		cfg := func(version, argument, extra string) *graph.Graph {
 			return h.graph(`
 exec "migrate" {
@@ -1328,7 +1329,7 @@ systemd_service "s" {
 			{"4", "restarted_by", "lifecycle {\nignore_changes = [\"enabled\"]\n}", "enabled active 10001"},
 			{"5", "restarted_by", "lifecycle {\nignore_changes = [\"running\"]\n}", "enabled inactive"},
 		} {
-			if got := summary(h.apply(cfg(k.version, k.argument, k.extra))); got != "exec.migrate:replace systemd_service.s:trigger" {
+			if got := summary(h.apply(cfg(k.version, k.argument, k.extra))); got != "exec.migrate:update systemd_service.s:trigger" {
 				t.Fatalf("%s: got %q", k.version, got)
 			}
 			if got := strings.TrimSpace(serviceState(h, "tend-migrated")); got != k.want {

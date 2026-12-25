@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -281,16 +282,16 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 		for _, d := range p.Drift {
 			switch {
 			case d.Reason != "":
-				fmt.Fprintf(w, "  ~ %s (%s): %s\n", d.Address, d.ID, d.Reason)
+				fmt.Fprintf(w, "  ~ %s: %s\n", named(d.Address, d.ID), d.Reason)
 				if d.Printed != "" {
 					fmt.Fprintf(w, "      it printed:\n%s\n", indent(d.Printed, "        "))
 				}
 				continue
 			case d.Gone:
-				fmt.Fprintf(w, "  - %s (%s) was deleted\n", d.Address, d.ID)
+				fmt.Fprintf(w, "  - %s was deleted\n", named(d.Address, d.ID))
 				continue
 			}
-			fmt.Fprintf(w, "  ~ %s (%s)\n", d.Address, d.ID)
+			fmt.Fprintf(w, "  ~ %s\n", named(d.Address, d.ID))
 			renderDiff(w, d.Diff)
 		}
 		fmt.Fprintln(w)
@@ -304,7 +305,7 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 	}
 	fmt.Fprintln(w, "Changes:")
 	for _, c := range p.Changes {
-		line := fmt.Sprintf("  %s %s (%s)", symbols[c.Action], c.Address, c.ID)
+		line := fmt.Sprintf("  %s %s", symbols[c.Action], named(c.Address, c.ID))
 		if c.Action == engine.Replace {
 			line = fmt.Sprintf("  %s %s (%s, replacing %s: %s)", symbols[c.Action], c.Address, c.ID, c.OldID, removal(c.OldAction, c.OldSetting))
 		}
@@ -320,6 +321,8 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 			line += ": " + removal(c.Action, c.Setting)
 		case c.Action == engine.Trigger:
 			line += ", " + triggered(c)
+		case c.Recorded && len(c.TriggeredBy) == 0:
+			line += ", nothing to do on the host"
 		}
 		if c.Absent && c.Action != engine.Move {
 			if len(c.Diff)+len(c.Takes) > 0 {
@@ -356,6 +359,15 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 	fmt.Fprintf(w, "\nPlan: %s.\n", strings.Join(counts, ", "))
 }
 
+// named is a resource with what it is on the host, unless only its address says that
+// (resource.KnownByAddress).
+func named(addr, id string) string {
+	if id == addr {
+		return addr
+	}
+	return fmt.Sprintf("%s (%s)", addr, id)
+}
+
 // triggered says what triggers c, and which action that runs, when the type has
 // several: "reload, triggered by file.site". What changed in an earlier apply,
 // after which the action has not run, says so.
@@ -390,12 +402,16 @@ func removal(a engine.Action, setting bool) string {
 // showsDiff reports whether a change's diff is against what is on the host,
 // not the whole of something new.
 func showsDiff(c engine.Change) bool {
+	if c.ID == c.Address { // its diff is against the config of the last apply
+		return c.Action == engine.Update || slices.ContainsFunc(c.Diff, func(d engine.FieldDiff) bool { return d.Old != nil })
+	}
 	return c.Action == engine.Update || c.Adopt || c.Import || c.Setting && c.Action == engine.Create
 }
 
 func renderDiff(w io.Writer, diffs []engine.FieldDiff) {
 	for _, d := range diffs {
-		fmt.Fprintf(w, "      %s: %s → %s\n", d.Attr, value(d.Old), value(d.New))
+		old, new := values(d.Old, d.New)
+		fmt.Fprintf(w, "      %s: %s → %s\n", d.Attr, old, new)
 	}
 }
 
@@ -416,16 +432,37 @@ func renderContent(w io.Writer, c engine.Change, diff bool) {
 	}
 }
 
-func value(v any) string {
+// values returns both sides of a change, each cut to a line. Long ones that differ
+// only behind the cut, as two versions of a script do, start shortly before that.
+func values(old, new any) (string, string) {
+	a, b := encoded(old), encoded(new)
+	const most, before = 70, 20
+	cut := func(s string) string {
+		if len(s) > most {
+			s = strings.ToValidUTF8(s[:most-3], "") + "..."
+		}
+		return s
+	}
+	same := 0
+	for same < min(len(a), len(b)) && a[same] == b[same] {
+		same++
+	}
+	if same >= most-3 && a != b {
+		// Both are the JSON of a text, a list or a map: its first character stays.
+		a, b = a[:1]+"..."+strings.ToValidUTF8(a[same-before:], ""), b[:1]+"..."+strings.ToValidUTF8(b[same-before:], "")
+	}
+	return cut(a), cut(b)
+}
+
+func encoded(v any) string {
 	if v == nil {
 		return "(none)"
 	}
-	raw, _ := json.Marshal(v)
-	s := string(raw)
-	if len(s) > 70 {
-		s = s[:67] + "..."
-	}
-	return s
+	var out strings.Builder
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false) // && and > are in most checks
+	enc.Encode(v)
+	return strings.TrimSuffix(out.String(), "\n")
 }
 
 func renderEvent(w io.Writer, ev engine.Event) {

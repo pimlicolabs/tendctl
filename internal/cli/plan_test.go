@@ -64,18 +64,51 @@ func TestRenderGone(t *testing.T) {
 	var out strings.Builder
 	renderPlan(&out, &engine.Plan{Drift: []engine.Drift{
 		{Address: "file.a", ID: "/a", Gone: true},
-		{Address: "exec.b", ID: "creates /b", Gone: true, Reason: "its creates path does not exist"},
-		{Address: "exec.c", ID: "unless check", Gone: true, Reason: "its unless fails", Printed: "quota is off\nmail too"},
+		{Address: "exec.b", ID: "exec.b", Gone: true, Reason: "its creates path /b does not exist"},
+		{Address: "exec.c", ID: "exec.c", Gone: true, Reason: "its unless fails", Printed: "quota is off\nmail too"},
 	}})
 	want := `Changed outside tend since the last apply:
   - file.a (/a) was deleted
-  ~ exec.b (creates /b): its creates path does not exist
-  ~ exec.c (unless check): its unless fails
+  ~ exec.b: its creates path /b does not exist
+  ~ exec.c: its unless fails
       it printed:
         quota is off
         mail too
 
 No changes: the host matches the config.
+`
+	if out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}
+
+// One that is known by its address shows that alone, and which of its attributes the
+// config changed, but not all those of a new one.
+func TestRenderByAddress(t *testing.T) {
+	script := "#!/bin/bash\nset -euo pipefail\nfor user in ann bob carol; do create $user; done\n"
+	var out strings.Builder
+	renderPlan(&out, &engine.Plan{Changes: []engine.Change{
+		{Address: "exec.new", ID: "exec.new", Action: engine.Create, Setting: true, Diff: []engine.FieldDiff{{Attr: "command", New: "x"}}},
+		{Address: "exec.a", ID: "exec.a", Action: engine.Update, Recorded: true, Diff: []engine.FieldDiff{{Attr: "unless", Old: "test -e /a", New: "test -e /a && true"}, {Attr: "undo", New: "rm /a"}}},
+		{Address: "exec.b", ID: "exec.b", Action: engine.Update, Diff: []engine.FieldDiff{{Attr: "command", Old: script + "echo one", New: script + "echo two"}}},
+		{Address: "exec.c", ID: "exec.c", Action: engine.Update, Recorded: true, TriggeredBy: []string{"file.f"}, Diff: []engine.FieldDiff{{Attr: "undo", Old: "a", New: "b"}}},
+		{Address: "exec.d", ID: "exec.d", Action: engine.Create, Diff: []engine.FieldDiff{{Attr: "unless", Old: "a", New: "b"}}},
+		{Address: "exec.e", ID: "exec.e", Action: engine.Delete, Ownership: state.Owned},
+	}})
+	want := `Changes:
+  + exec.new
+  ~ exec.a, nothing to do on the host
+      unless: "test -e /a" → "test -e /a && true"
+      undo: (none) → "rm /a"
+  ~ exec.b
+      command: "...e $user; done\necho one" → "...e $user; done\necho two"
+  ~ exec.c, also triggered by file.f
+      undo: "a" → "b"
+  + exec.d
+      unless: "a" → "b"
+  - exec.e, owned: deleted
+
+Plan: 2 to create, 3 to update, 1 to delete.
 `
 	if out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)

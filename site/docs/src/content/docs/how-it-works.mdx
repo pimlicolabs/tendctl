@@ -125,7 +125,7 @@ plan shows the last lines that the `unless` printed, so let it print what it mis
 
 ```text
 Changed outside tend since the last apply:
-  ~ exec.apps (unless nextcloud-apps --check): its unless fails
+  ~ exec.apps: its unless fails
       it printed:
         calendar is off
 ```
@@ -187,3 +187,20 @@ Changes:
 
 Plan: 1 to move.
 ```
+
+An [`exec`](/docs/reference/resources/exec/) is no thing on the host, so tend knows it
+by its name in the config. Whatever you change in it, it stays the same one: `undo`
+does not run, and the command runs only when the `unless` or `creates` that it has now
+says so. The plan shows what you changed, and when nothing is left to run:
+
+```text
+Changes:
+  ~ exec.apps, nothing to do on the host
+      unless: "nextcloud-apps" → "nextcloud-apps --check"
+
+Plan: 1 to update.
+```
+
+A renamed `exec` is recognized by its check: the same `unless` or `creates`, `user` and
+`env`. Change these in another apply than the name, or tend takes it for a new one and
+runs the `undo` of the old.

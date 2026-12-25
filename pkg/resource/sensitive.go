@@ -72,8 +72,12 @@ func (t *Type) HiddenFiles(c *Ctx, spec any) []string {
 // back. Every operation of a type goes through it, so none of its callers has to
 // know.
 func (t *Type) hiding(c *Ctx, specs ...any) func() {
-	return c.hideIf(c != nil && slices.ContainsFunc(specs, func(spec any) bool { return c.Holds[t.Name+" "+t.id(spec)] }))
+	return c.hideIf(c != nil && slices.ContainsFunc(specs, func(spec any) bool { return t.HoldsSensitive(c, spec) }))
 }
+
+// HoldsSensitive reports whether the resource with the spec was given a sensitive
+// value (Ctx.Holds).
+func (t *Type) HoldsSensitive(c *Ctx, spec any) bool { return c.Holds[t.Name+" "+t.id(spec)] }
 
 func (t *Type) hidingRecords(c *Ctx, recs ...*state.Record) func() {
 	return c.hideIf(slices.ContainsFunc(recs, func(rec *state.Record) bool { return c.Holds[t.Name+" "+rec.ID] }))

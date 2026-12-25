@@ -805,6 +805,7 @@ supervisor_program "x" {
 func TestSupervisorProgramStoppedInTheSameApply(t *testing.T) {
 	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
+		h.fixture("true", "rm -f /run/tend-migrated-*") // undo removes the last one
 		conf, _ := supervisorFiles(h, "")
 		cfg := func(version, stop, argument, extra string) *graph.Graph {
 			return h.graph(`
@@ -831,7 +832,7 @@ supervisor_program "x" {
 			{"5", one, "signaled_by", `signal = "CONT"`},
 			{"6", "stop tend-migrated:*; supervisorctl -c " + conf + " remove tend-migrated", "restarted_by", ""},
 		} {
-			if got := summary(h.apply(cfg(k.version, k.stop, k.argument, k.extra))); got != "exec.migrate:replace supervisor_program.x:trigger" {
+			if got := summary(h.apply(cfg(k.version, k.stop, k.argument, k.extra))); got != "exec.migrate:update supervisor_program.x:trigger" {
 				t.Fatalf("%s: got %q", k.version, got)
 			}
 			if got := h.runningPids("tend-migrated"); len(got) != 2 {

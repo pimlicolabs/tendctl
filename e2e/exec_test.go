@@ -3,6 +3,8 @@ package e2e
 import (
 	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
 // TestExecAdopted: a command whose guard says it has run already is adopted:
@@ -142,12 +144,44 @@ exec "done" {
 		run(0, "apply", "-y")
 		h[0].sh("echo 9 > /srv/tend-quota; rm /srv/tend-done")
 		out := run(2, "plan", "--detailed-exitcode")
-		has(t, out, "not 5; grep -qx 5 /srv/tend-quota): its unless fails\n      it printed:\n        quota is 9, not 5\n", "~ exec.done (creates /srv/tend-done): its creates path does not exist\n")
+		has(t, out, "~ exec.quota: its unless fails\n      it printed:\n        quota is 9, not 5\n", "~ exec.done: its creates path /srv/tend-done does not exist\n")
 		if strings.Contains(out, "was deleted") {
 			t.Fatal(out)
 		}
 		has(t, run(1, "apply", "-y", "--var", "command=true"), "exec.quota: the command succeeded, but its unless still fails:\nquota is 9, not 5\n")
 		run(0, "apply", "-y")
 		has(t, run(0, "plan", "--detailed-exitcode"), "No changes")
+	})
+}
+
+// TestExecEdited: an exec whose guard is written in other words is the same one:
+// neither undo nor the command runs. The command runs when the new guard fails, and
+// undo, the one of the last apply, when the exec leaves the config.
+func TestExecEdited(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		const dir = "/srv/tend-edited"
+		h.fixture("mkdir "+dir, "rm -rf "+dir)
+		cfg := func(name, user, unless string) *graph.Graph {
+			return h.graph(`
+exec "` + name + `" {
+  command = "echo enable $U >> ` + dir + `/log; touch ` + dir + `/$U"
+  unless  = "` + unless + `"
+  undo    = "echo disable $U >> ` + dir + `/log; rm -f ` + dir + `/$U"
+  env     = { U = "` + user + `" }
+}`)
+		}
+		for _, s := range []struct{ name, user, unless, plan, log string }{
+			{"user", "ann", "test -e " + dir + "/$U", "exec.user:create", "enable ann\n"},
+			{"user", "ann", "test -f " + dir + "/$U # enabled", "exec.user:update", "enable ann\n"},
+			{"user", "bob", "test -f " + dir + "/$U # enabled", "exec.user:update", "enable ann\nenable bob\n"},
+			{"account", "bob", "test -f " + dir + "/$U # enabled", "exec.account:move", "enable ann\nenable bob\n"},
+		} {
+			if got := summary(h.apply(cfg(s.name, s.user, s.unless))); got != s.plan {
+				t.Fatalf("%+v: plan %s", s, got)
+			}
+			want(t, "what ran", h.sh("cat "+dir+"/log"), s.log)
+		}
+		h.apply(h.graph(""))
+		want(t, "what ran", h.sh("cat "+dir+"/log"), "enable ann\nenable bob\ndisable bob\n")
 	})
 }

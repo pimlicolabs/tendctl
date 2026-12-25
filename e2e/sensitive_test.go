@@ -65,7 +65,7 @@ file "checked" {
 		}
 
 		out := quiet(t, 0, on("plan", "ok", firstSecret)...)
-		has(t, out, "+ file.env ("+path+")", "content: (sensitive)", "+ exec.login (unless (sensitive))")
+		has(t, out, "+ file.env ("+path+")", "content: (sensitive)", "+ exec.login\n")
 		saved := filepath.Join(dir, "plan.json")
 		doc := quiet(t, 0, on("plan", "ok", firstSecret, "--json")...)
 		if err := os.WriteFile(saved, []byte(doc), 0o600); err != nil {

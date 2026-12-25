@@ -583,6 +583,21 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 	switch {
 	case it.recreate, ch.Action == Replace, ch.Action == Create:
 		return e.create(c, st, pl, it, changed)
+	case ch.Recorded:
+		// It is asked again, as for one that is new: what this run did before
+		// can have changed the answer.
+		_, ok, err := t.Read(c, it.spec)
+		if err != nil {
+			return fmt.Errorf("read: %w", err)
+		}
+		if !ok {
+			c.Logf("%s since the plan was made, so it runs", c.Unmet.Now)
+			it.recreate = true
+			return e.create(c, st, pl, it, changed)
+		}
+		if err := e.refreshRecord(st, it); err != nil {
+			return err
+		}
 	case ch.Action == Update:
 		c.Applied, _ = t.Decode(old.Spec)
 		err := t.Update(c, it.spec, old.Data, it.settled)

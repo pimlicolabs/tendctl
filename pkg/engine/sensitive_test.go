@@ -413,7 +413,7 @@ func TestSensitiveInProblems(t *testing.T) {
 	}
 }
 
-// An exec shows its secret not in its label, and nothing of what its command
+// An exec shows its secret in none of its attributes, and nothing of what its command
 // prints, on either stream. Neither does the validate of a file.
 func TestSensitiveCommands(t *testing.T) {
 	u, err := user.Current()
@@ -421,17 +421,17 @@ func TestSensitiveCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	const fails = `"echo out ${var.s}; echo err $T >&2; printf %s '${var.s}' >&2; exit 3"`
-	for name, c := range map[string]struct{ src, id string }{
-		"unless":   {`command = ` + fails + "\nunless = \"test -e '/none/${var.s}'\"\nenv = { T = \"plain\" }", "unless (sensitive)"},
-		"creates":  {`command = ` + fails + "\ncreates = \"/none/${var.s}\"\nenv = { T = \"plain\" }", "creates (sensitive)"},
-		"command":  {`command = ` + fails + "\ncreates = \"/none/x\"\nenv = { T = \"plain\" }", "creates /none/x"},
-		"env":      {"command = \"echo out $T; echo err $T >&2; exit 3\"\ncreates = \"/none/x\"\nenv = { T = var.s }", "creates /none/x"},
-		"a script": {"command = \"#!/bin/sh\\necho out ${var.s}\\necho err $T >&2\\nexit 3\\n\"\ncreates = \"/none/x\"\nenv = { T = var.s }", "creates /none/x"},
+	for name, c := range map[string]string{
+		"unless":   `command = ` + fails + "\nunless = \"test -e '/none/${var.s}'\"\nenv = { T = \"plain\" }",
+		"creates":  `command = ` + fails + "\ncreates = \"/none/${var.s}\"\nenv = { T = \"plain\" }",
+		"command":  `command = ` + fails + "\ncreates = \"/none/x\"\nenv = { T = \"plain\" }",
+		"env":      "command = \"echo out $T; echo err $T >&2; exit 3\"\ncreates = \"/none/x\"\nenv = { T = var.s }",
+		"a script": "command = \"#!/bin/sh\\necho out ${var.s}\\necho err $T >&2\\nexit 3\\n\"\ncreates = \"/none/x\"\nenv = { T = var.s }",
 	} {
 		w := watch(t)
-		src := "exec \"x\" {\n" + c.src + "\nuser = \"" + u.Username + "\"\nirreversible = true\n}"
-		if p := w.plan(name, src); p.Changes[0].ID != c.id {
-			t.Errorf("%s: its ID is %q, want %q", name, p.Changes[0].ID, c.id)
+		src := "exec \"x\" {\n" + c + "\nuser = \"" + u.Username + "\"\nirreversible = true\n}"
+		if p := w.plan(name, src); p.Changes[0].ID != "exec.x" || len(p.Changes[0].Diff) < 5 {
+			t.Errorf("%s: %+v", name, p.Changes[0])
 		}
 		_, err := w.e.Apply(context.Background(), w.graph(src), nil)
 		w.said(nil, err)

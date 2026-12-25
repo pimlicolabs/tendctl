@@ -72,7 +72,7 @@ func TestOutputHiddenByRecord(t *testing.T) {
 	}
 	src := "exec \"x\" {\n command = \"touch DIR/made\"\n creates = \"DIR/made\"\n undo = \"echo gone $S | rev; exit 3\"\n user = \"" + u.Username + "\"\n env = { S = var.s }\n}"
 	w.apply("made", src)
-	for what, src := range map[string]string{"removed": "", "not marked any more, and replaced": strings.NewReplacer("DIR/made", "DIR/other", "var.s", `"plain"`).Replace(src)} {
+	for what, src := range map[string]string{"removed": "", "not marked any more, and run again": strings.NewReplacer("touch DIR/made", "echo gone $S | rev; exit 3", "DIR/made", "DIR/other", "var.s", `"plain"`).Replace(src)} {
 		w.what = what
 		_, err := w.e.Apply(context.Background(), w.graph(src), nil)
 		if err == nil || !strings.HasSuffix(err.Error(), "sh: exit status 3"+hiddenOutput) || strings.Contains(err.Error(), "enog") {
