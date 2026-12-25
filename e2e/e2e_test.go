@@ -1129,7 +1129,7 @@ exec "broken" {
   irreversible = true
 }`)
 		p := h.plan(g)
-		if _, err := h.target.Apply(context.Background(), g, p, nil); err == nil || !strings.Contains(err.Error(), "does not exist after apply") {
+		if _, err := h.target.Apply(context.Background(), g, p, nil); err == nil || !strings.Contains(err.Error(), "exec.broken: the command succeeded, but it did not create /never-created") {
 			t.Fatalf("err = %v", err)
 		}
 	})

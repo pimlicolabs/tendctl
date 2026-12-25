@@ -747,7 +747,7 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 	if err != nil {
 		err = fmt.Errorf("read after apply: %w", err)
 	} else if !ok {
-		err = fmt.Errorf("%s does not exist after apply", it.id)
+		err = e.absentAfter(c, it)
 	}
 	if err != nil {
 		if prev != nil {
@@ -776,6 +776,26 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		Serial:         serial,
 	}
 	return errors.Join(err, e.Store.Commit(st, it.res.Address()))
+}
+
+// absentAfter is the error of a resource that Read, right before this, reported
+// absent although it was applied.
+func (e *Engine) absentAfter(c *resource.Ctx, it *item) error {
+	text := c.Unmet.Still
+	if !c.Started {
+		text = c.Unmet.Now // it was there, so nothing made it
+	}
+	if text == "" {
+		return fmt.Errorf("%s does not exist after apply", it.id)
+	}
+	switch printed := e.printed(c, it, c.Unmet.Printed, e.Reveal); printed {
+	case "":
+	case resource.OutputHidden:
+		text += " " + printed
+	default:
+		text += ":\n" + printed
+	}
+	return errors.New(text)
 }
 
 // refreshRecord takes a resource's new spec, dependencies and lifecycle

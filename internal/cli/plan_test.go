@@ -59,6 +59,29 @@ Plan: 4 to create, 4 to replace, 2 to delete, 1 to forget, 1 undecided, 1 to imp
 	}
 }
 
+// What tend calls absent is not always a thing that was deleted.
+func TestRenderGone(t *testing.T) {
+	var out strings.Builder
+	renderPlan(&out, &engine.Plan{Drift: []engine.Drift{
+		{Address: "file.a", ID: "/a", Gone: true},
+		{Address: "exec.b", ID: "creates /b", Gone: true, Reason: "its creates path is gone"},
+		{Address: "exec.c", ID: "unless check", Gone: true, Reason: "its unless no longer passes", Printed: "quota is off\nmail too"},
+	}})
+	want := `Changed outside tend since the last apply:
+  - file.a (/a) was deleted
+  ~ exec.b (creates /b): its creates path is gone
+  ~ exec.c (unless check): its unless no longer passes
+      it printed:
+        quota is off
+        mail too
+
+No changes: the host matches the config.
+`
+	if out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}
+
 // A saved plan is read back as it was, by the kind of apply that it is for.
 func TestReadSaved(t *testing.T) {
 	const one = `{"drift": [], "changes": [{"address": "file.x", "type": "file", "id": "/x", "action": "create"}], "forgotten": ["file.old"]}`

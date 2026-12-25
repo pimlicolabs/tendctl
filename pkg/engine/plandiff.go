@@ -38,6 +38,7 @@ type entry struct {
 func indexDrift(ds []Drift) entry {
 	e := entry{values: map[string]map[string]any{}}
 	for _, d := range ds {
+		d.Printed = "" // samePlan
 		e.add(d.Address, d)
 	}
 	return e

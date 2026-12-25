@@ -111,3 +111,43 @@ exec "setup" {
 		}
 	})
 }
+
+// TestExecCheckFails: the plan of an exec whose check fails after its command has
+// run says that, and not that it was deleted, with what the check printed. So does
+// the apply when the check still fails after the command.
+func TestExecCheckFails(t *testing.T) {
+	onFleet(t, 1, func(t *testing.T, h []*host) {
+		dir := writeTree(t, map[string]string{"main.hcl": `
+variable "command" { default = "echo 5 > /srv/tend-quota; touch /srv/tend-done" }
+exec "quota" {
+  command      = var.command
+  unless       = "echo quota is $(cat /srv/tend-quota), not 5; grep -qx 5 /srv/tend-quota"
+  irreversible = true
+}
+exec "done" {
+  command      = "touch /srv/tend-done"
+  creates      = "/srv/tend-done"
+  irreversible = true
+  depends_on   = [exec.quota]
+}`})
+		h[0].sh("mkdir -p /srv")
+		run := func(code int, args ...string) string {
+			t.Helper()
+			out, stderr, got := tend(t, nil, append(args, "-c", dir, "--container", h[0].container())...)
+			if got != code {
+				t.Fatalf("tend %v: exit %d: %s%s", args, got, out, stderr)
+			}
+			return out + stderr
+		}
+		run(0, "apply", "-y")
+		h[0].sh("echo 9 > /srv/tend-quota; rm /srv/tend-done")
+		out := run(2, "plan", "--detailed-exitcode")
+		has(t, out, "not 5; grep -qx 5 /srv/tend-quota): its unless no longer passes\n      it printed:\n        quota is 9, not 5\n", "~ exec.done (creates /srv/tend-done): its creates path is gone\n")
+		if strings.Contains(out, "was deleted") {
+			t.Fatal(out)
+		}
+		has(t, run(1, "apply", "-y", "--var", "command=true"), "exec.quota: the command succeeded, but its unless still fails:\nquota is 9, not 5\n")
+		run(0, "apply", "-y")
+		has(t, run(0, "plan", "--detailed-exitcode"), "No changes")
+	})
+}

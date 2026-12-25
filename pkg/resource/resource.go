@@ -103,6 +103,11 @@ type Ctx struct {
 	// resource of the same apply can start that. What Create then finds was
 	// there before tend, which adopts it.
 	Unseen bool
+	// Unmet is set by a Read that reports the resource absent when no thing is
+	// missing, as when the check of an exec fails: what tend then says of it. The
+	// engine adds the end of what the check printed, or hides that, so it does
+	// not go through Shown.
+	Unmet Unmet
 	// Started is set by an Update, or by a Create that finds the resource
 	// there, that began the resource anew after all it depends on: it started
 	// the service, or installed the package again. The resource then has what
@@ -129,6 +134,18 @@ type Ctx struct {
 	once   map[string]error
 	kept   map[string]string
 	values map[string]any
+}
+
+// Unmet says in what way a resource is absent, for messages: "exec.x: <text>".
+type Unmet struct {
+	// Now is said of one that was there at the last apply, in place of "was
+	// deleted".
+	Now string
+	// Still is said when Create has just made it, in place of "does not exist
+	// after apply".
+	Still string
+	// Printed is what the check printed.
+	Printed string
 }
 
 // Once runs fn the first time key is seen in this run and returns its
@@ -846,7 +863,7 @@ func (t *Type) ID(spec any) string { return t.id(spec) }
 // Read observes the live resource.
 func (t *Type) Read(c *Ctx, spec any) (map[string]any, bool, error) {
 	defer t.hiding(c, spec)()
-	c.Unseen = false
+	c.Unseen, c.Unmet = false, Unmet{}
 	return t.read(c, spec)
 }
 
