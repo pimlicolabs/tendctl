@@ -13,6 +13,7 @@ var groups = []struct {
 }{
 	{"Files", []string{"file", "file_line", "file_block", "file_replace", "directory", "symlink", "download", "archive"}},
 	{"Packages", []string{"apt_package", "apt_repository", "debconf", "dnf_package", "dnf_repository", "snap_package", "flatpak_package", "flatpak_remote"}},
+	{"Homebrew", []string{"brew_package", "brew_cask", "brew_tap"}},
 	{"Language packages", []string{"python_venv", "pip_package", "pipx_package", "uv_tool", "uv_python", "npm_package", "pnpm_package", "gem_package", "cargo_package", "go_package"}},
 	{"Users and access", []string{"user", "group", "authorized_key", "known_host"}},
 	{"Git", []string{"git_config", "git_repo", "git_bare_repo"}},

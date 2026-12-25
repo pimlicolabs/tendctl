@@ -28,6 +28,15 @@
     ]
   },
   {
+    "label": "Homebrew",
+    "collapsed": true,
+    "items": [
+      "reference/resources/brew_package",
+      "reference/resources/brew_cask",
+      "reference/resources/brew_tap"
+    ]
+  },
+  {
     "label": "Language packages",
     "collapsed": true,
     "items": [
