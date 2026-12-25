@@ -749,7 +749,7 @@ func TestArchiveManifest(t *testing.T) {
 	if _, err := createArchive(c, s); err != nil {
 		t.Fatal(err)
 	}
-	p := filepath.Join(c.DataDir, "archive-"+sha256Hex([]byte(s.Path))[:16]+".json")
+	p := filepath.Join(c.DataDir, "archive-"+sha256Hex([]byte(resource.PathKey(s.Path)))[:16]+".json")
 	fi, err := os.Stat(p)
 	if err != nil || fi.Mode() != 0o600 {
 		t.Fatalf("manifest %v, %v", fi, err)

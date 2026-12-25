@@ -175,20 +175,22 @@ func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest, keep bool) (
 // apply deletes old entries the new manifest m lacks and puts m's entries
 // in place. A file of m gets the modification time it has in the tree.
 func (in *installer) apply(old, m *archiveManifest) error {
+	// The new archive can spell the name of an old one's entry another way.
+	key := func(e extracted) string { return resource.PathKey(in.t.path(e.Path)) }
 	fresh := map[string]bool{}
 	for _, e := range m.Entries {
-		fresh[e.Path] = true
+		fresh[key(e)] = true
 	}
 	was := map[string]*extracted{}
 	if old != nil {
 		for i, e := range old.Entries {
-			was[e.Path] = &old.Entries[i]
+			was[key(e)] = &old.Entries[i]
 		}
 		// Old entries the new archive lacks, children first. One under
 		// something that is no longer a directory is not reached: it is
 		// no longer there to delete.
 		for _, e := range slices.Backward(old.Entries) {
-			if e.Path == "." || fresh[e.Path] || in.others(e.Path) {
+			if e.Path == "." || fresh[key(e)] || in.others(e.Path) {
 				continue
 			}
 			fi, err := in.t.lstat(e.Path)
@@ -227,16 +229,17 @@ func (in *installer) apply(old, m *archiveManifest) error {
 		if err != nil {
 			return err
 		}
-		prev := was[e.Path]
+		prev := was[key(*e)]
 		// found: a directory that no extraction made.
 		found := e.Path != "." && fi != nil && fi.IsDir() && (prev == nil || prev.Found)
 		entry.Found = found && e.Type == "dir"
 		// A symlink resource would refuse an entry at its path, and an absent
 		// one would delete it.
-		if isLink(in.c, in.t.path(e.Path)) || in.c.Absent[in.t.path(e.Path)] || underOthers(in.c, in.t.dir, e.Path, in.t.lstat) {
+		full := in.t.path(resource.OnDiskIn(in.t.dir, e.Path))
+		if isLink(in.c, full) || in.c.Absent[full] || underOthers(in.c, in.t.dir, e.Path, in.t.lstat) {
 			continue
 		}
-		managed := e.Path != "." && in.c.Managed[in.t.path(e.Path)]
+		managed := e.Path != "." && in.c.Managed[full]
 		if in.keep && prev != nil && !managed && !back[e.Path] {
 			if fi == nil {
 				continue

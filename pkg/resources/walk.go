@@ -139,6 +139,7 @@ func walk(path string, follow links) (*entry, error) {
 			todo = todo[1:]
 			continue
 		}
+		name = resource.OnDisk(int(d.f.Fd()), name)
 		if last && follow != linksAll {
 			return at(name), nil
 		}
@@ -241,6 +242,8 @@ func whoChanges(st *unix.Stat_t, path string) string {
 		return userName(st.Uid) + " owns " + path
 	case st.Mode&0o002 != 0:
 		return "every user can write " + path
+	case st.Mode&0o020 == 0:
+		return "an ACL lets others change " + path // on macOS, where it does not show in the mode
 	}
 	return "group " + groupName(st.Gid) + ", or an ACL's users, can write " + path
 }
@@ -642,7 +645,7 @@ func madeAt(path string, make func() error) (placed, error) {
 	if err := errors.Join(berr, err); err != nil {
 		return placed{}, err
 	}
-	if after != before {
+	if !resource.SamePath(after.At, before.At) {
 		return placed{}, fmt.Errorf("a link on the way to %s was moved while tend worked there, from %s to %s: apply again, and delete what tend left in the wrong one", path, before.path(path), after.path(path))
 	}
 	return after, nil
@@ -669,7 +672,7 @@ func (d placed) name(path string) string {
 	if d.At == "" {
 		return path
 	}
-	if now, err := placeOf(path); err == nil && now == d {
+	if now, err := placeOf(path); err == nil && resource.SamePath(now.At, d.At) {
 		return path
 	}
 	return d.At
