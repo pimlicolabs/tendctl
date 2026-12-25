@@ -218,7 +218,8 @@ func fetch(c *resource.Ctx, s *DownloadSpec) (at placed, err error) {
 
 func fetchOnce(c *resource.Ctx, s *DownloadSpec) (at placed, retry bool, err error) {
 	c.Logf("download %s", s.URL)
-	req, err := http.NewRequestWithContext(c, http.MethodGet, s.URL, nil)
+	// Not c: its Context changes, and a connection reads this one after the call.
+	req, err := http.NewRequestWithContext(c.Context, http.MethodGet, s.URL, nil)
 	if err != nil {
 		return at, false, err
 	}
