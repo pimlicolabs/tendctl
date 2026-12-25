@@ -33,7 +33,7 @@ It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resour
 
 ### `url`
 
-HTTP(S) URL of the content.
+HTTP(S) URL of the content. A new one is downloaded, also when sha256 stays the same. tend notes the URL in an extended attribute of the file (user.tend.url). With sha256, a file without that note is taken to come from url, and gets the note when tend adopts it. A filesystem without extended attributes keeps no note: there sha256 is required, and a new url alone changes nothing.
 
 </Attribute>
 
@@ -49,7 +49,7 @@ Absolute path of the file. Its parent directory must exist.
 
 ### `sha256`
 
-Expected SHA-256 of the content, in hex. Set it whenever the source publishes stable content: the download is verified, and a changed file is drift. Without it, the file is downloaded again only when url changes.
+Expected SHA-256 of the content, in hex. Set it whenever the source publishes stable content: the download is verified, and a changed file is drift. Change it together with url: a new url whose content has another checksum fails, and the file stays as it is. Without it, the file is downloaded again only when url changes.
 
 </Attribute>
 

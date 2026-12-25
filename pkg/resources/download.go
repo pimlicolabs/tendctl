@@ -20,9 +20,9 @@ import (
 
 // DownloadSpec is a file fetched from a URL.
 type DownloadSpec struct {
-	URL    string `hcl:"url" json:"url" doc:"HTTP(S) URL of the content."`
+	URL    string `hcl:"url" json:"url" doc:"HTTP(S) URL of the content. A new one is downloaded, also when sha256 stays the same. tend notes the URL in an extended attribute of the file (user.tend.url). With sha256, a file without that note is taken to come from url, and gets the note when tend adopts it. A filesystem without extended attributes keeps no note: there sha256 is required, and a new url alone changes nothing."`
 	Path   string `hcl:"path" json:"path" doc:"Absolute path of the file. Its parent directory must exist."`
-	SHA256 string `hcl:"sha256,optional" json:"sha256,omitempty" doc:"Expected SHA-256 of the content, in hex. Set it whenever the source publishes stable content: the download is verified, and a changed file is drift. Without it, the file is downloaded again only when url changes."`
+	SHA256 string `hcl:"sha256,optional" json:"sha256,omitempty" doc:"Expected SHA-256 of the content, in hex. Set it whenever the source publishes stable content: the download is verified, and a changed file is drift. Change it together with url: a new url whose content has another checksum fails, and the file stays as it is. Without it, the file is downloaded again only when url changes."`
 	Mode   string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0644\"."`
 	Owner  string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
 	Group  string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
@@ -63,9 +63,11 @@ func withoutURL(err error) error {
 
 func (s *DownloadSpec) meta() meta { return meta{Mode: s.Mode, Owner: s.Owner, Group: s.Group} }
 
-// downloadObserved identifies the content by its hash when the spec pins
-// one, and otherwise by the URL it came from, which tend keeps in an
-// extended attribute of the file.
+// downloadObserved identifies the content by the URL it came from, which tend
+// keeps in an extended attribute of the file, and by its hash when the spec pins
+// one. A pinned file that does not say where it came from, such as one that
+// was there before tend, is taken to be from the URL of the spec: it has the
+// content that is wanted, or its hash is a change already.
 type downloadObserved struct {
 	SHA256 string `json:"sha256,omitempty"`
 	URL    string `json:"url,omitempty"`
@@ -102,25 +104,60 @@ func (downloadImpl) Read(c *resource.Ctx, s *DownloadSpec) (downloadObserved, bo
 // observe describes the file f.
 func (s *DownloadSpec) observe(c *resource.Ctx, f *os.File, fi os.FileInfo) (o downloadObserved, err error) {
 	o.meta = statMeta(fi)
-	if s.SHA256 != "" {
-		o.SHA256, err = sha256Of(f)
-	} else {
-		o.URL, err = getXattr(f, urlXattr)
-		if provider.Secret(o.URL).Kept() {
-			var digest string
-			if digest, err = provider.Digest(c, s.URL); digest == o.URL {
-				o.URL = s.URL
-			}
+	o.URL, err = getXattr(f, urlXattr)
+	if err != nil && !s.unnoted(err) {
+		return o, err
+	}
+	if provider.Secret(o.URL).Kept() {
+		digest, err := provider.Digest(c, s.URL)
+		if err != nil {
+			return o, err
+		}
+		if digest == o.URL {
+			o.URL = s.URL
 		}
 	}
+	if s.SHA256 == "" {
+		return o, nil
+	}
+	if o.URL == "" {
+		o.URL = s.URL
+	}
+	o.SHA256, err = sha256Of(f)
 	return o, err
 }
 
-func (downloadImpl) Desired(c *resource.Ctx, s *DownloadSpec) (downloadObserved, error) {
-	if s.SHA256 != "" {
-		return downloadObserved{SHA256: s.SHA256, meta: s.meta()}, nil
+// unnoted reports whether err says that the filesystem keeps no extended
+// attributes, which a download with a pinned hash does without.
+func (s *DownloadSpec) unnoted(err error) bool {
+	return s.SHA256 != "" && errors.Is(err, errors.ErrUnsupported)
+}
+
+// note records in f that its content is that of the URL.
+func (s *DownloadSpec) note(c *resource.Ctx, f *os.File) (err error) {
+	source := s.URL
+	if c.Secret[s.Path] {
+		if source, err = provider.Digest(c, s.URL); err != nil {
+			return err
+		}
 	}
-	return downloadObserved{URL: s.URL, meta: s.meta()}, nil
+	if err := setXattr(f, urlXattr, source); err != nil && !s.unnoted(err) {
+		return fmt.Errorf("record the source of %s: %w", s.Path, err)
+	}
+	return nil
+}
+
+// Conceal hides nothing. A record of a pinned download from before tend observed
+// its URL has none: it was that of its spec, and nobody changed it since.
+func (downloadImpl) Conceal(_ *resource.Ctx, from, _ *DownloadSpec, o downloadObserved) downloadObserved {
+	if o.SHA256 != "" && o.URL == "" {
+		o.URL = from.URL
+	}
+	return o
+}
+
+func (downloadImpl) Desired(c *resource.Ctx, s *DownloadSpec) (downloadObserved, error) {
+	return downloadObserved{SHA256: s.SHA256, URL: s.URL, meta: s.meta()}, nil
 }
 
 func (downloadImpl) Create(c *resource.Ctx, s *DownloadSpec, existing *downloadObserved) (placed, error) {
@@ -133,15 +170,22 @@ func (downloadImpl) Create(c *resource.Ctx, s *DownloadSpec, existing *downloadO
 		if err != nil {
 			return placed{}, err
 		}
-		if done, err := setMeta(s.Path, s.meta(), nil); done || err != nil {
+		if done, err := setMeta(s.Path, s.meta(), nil); err != nil {
 			return at, err
+		} else if done {
+			f, _, err := openRegular(s.Path)
+			if err != nil || f == nil {
+				return at, err
+			}
+			defer f.Close()
+			return at, s.note(c, f) // so that another URL is a change
 		}
 	}
 	return fetch(c, s)
 }
 
-// contentAttr is the observed attribute that identifies the content. The
-// other one says nothing about it, also when the lifecycle ignores it.
+// contentAttr is the observed attribute that says whether the content was
+// changed by hand, which stays when the lifecycle ignores it.
 func (s *DownloadSpec) contentAttr() string {
 	if s.SHA256 != "" {
 		return "sha256"
@@ -151,7 +195,7 @@ func (s *DownloadSpec) contentAttr() string {
 
 // content reports whether what cur describes has the content s wants.
 func (s *DownloadSpec) content(cur *downloadObserved) bool {
-	return cur.SHA256 == s.SHA256 && (s.SHA256 != "" || cur.URL == s.URL)
+	return cur.SHA256 == s.SHA256 && cur.URL == s.URL
 }
 
 func (downloadImpl) Update(c *resource.Ctx, s *DownloadSpec, cur downloadObserved, _ placed) error {
@@ -164,18 +208,27 @@ func (downloadImpl) Update(c *resource.Ctx, s *DownloadSpec, cur downloadObserve
 	if err != nil {
 		return err
 	}
-	if s.content(&cur) {
+	same := s.content(&cur)
+	if same {
 		if done, err := setMeta(s.Path, m, nil); done || err != nil {
 			return err
 		}
-		if ignored(c, s.contentAttr()) {
-			o, err := s.observe(c, live.f, live.fi)
-			if err != nil {
-				return err
+	}
+	if ignored(c, s.contentAttr()) {
+		o, err := s.observe(c, live.f, live.fi)
+		if err != nil {
+			return err
+		}
+		if byHand := o.SHA256 != s.SHA256 || same && o.URL != s.URL; byHand {
+			if !same { // the URL is another one: only the note of it changes
+				if err := s.note(c, live.f); err != nil {
+					return err
+				}
+				if done, err := setMeta(s.Path, m, nil); done || err != nil {
+					return err
+				}
 			}
-			if !s.content(&o) {
-				return live.rewrite(s.Path, m, nil)
-			}
+			return live.rewrite(s.Path, m, nil)
 		}
 	}
 	w := *s
@@ -261,14 +314,8 @@ func fetchOnce(c *resource.Ctx, s *DownloadSpec) (at placed, retry bool, err err
 	if err := applyMeta(tmp, s.meta()); err != nil {
 		return at, false, named(err, s.Path)
 	}
-	source := s.URL
-	if c.Secret[s.Path] {
-		if source, err = provider.Digest(c, s.URL); err != nil {
-			return at, false, err
-		}
-	}
-	if err := setXattr(tmp, urlXattr, source); err != nil {
-		return at, false, fmt.Errorf("record the source of %s: %w", s.Path, err)
+	if err := s.note(c, tmp); err != nil {
+		return at, false, err
 	}
 	if err := tmp.Close(); err != nil {
 		return at, false, named(err, s.Path)

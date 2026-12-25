@@ -12,10 +12,15 @@ import (
 
 // Everybody can read the note of where a download came from.
 func TestSensitiveDownload(t *testing.T) {
+	t.Run("by its url", func(t *testing.T) { sensitiveDownload(t, "") })
+	t.Run("pinned", func(t *testing.T) { sensitiveDownload(t, "sha256 = \""+digest("content")+"\"") })
+}
+
+func sensitiveDownload(t *testing.T, sum string) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "content") }))
 	defer srv.Close()
 	w := watch(t)
-	src := "download \"x\" {\n path = \"DIR/f\"\n url = \"" + srv.URL + "/f?sig=${replace(var.s, \" \", \"-\")}\"\n OWN}"
+	src := "download \"x\" {\n path = \"DIR/f\"\n url = \"" + srv.URL + "/f?sig=${replace(var.s, \" \", \"-\")}\"\n " + sum + "\n OWN}"
 	note := func() string {
 		buf := make([]byte, 1000)
 		n, err := syscall.Getxattr(filepath.Join(w.dir, "f"), "user.tend.url", buf)

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
 func TestUserAndGitConfig(t *testing.T) {
@@ -66,6 +67,42 @@ git_config "helper" {
 	})
 }
 
+// A filesystem without extended attributes cannot say where a file came from:
+// there only the checksum counts.
+func TestDownloadWithoutExtendedAttributes(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const dir = "/mnt/tend-ramfs"
+		h.fixture("mkdir "+dir+" && mount -t ramfs ramfs "+dir, "umount "+dir+"; rmdir "+dir)
+		cfg := func(version, sum string) *graph.Graph {
+			return h.graph(`
+download "f" {
+  url    = "https://raw.githubusercontent.com/junegunn/fzf/v` + version + `/CHANGELOG.md"
+  path   = "` + dir + `/f"
+  sha256 = "` + sum + `"
+}`)
+		}
+		const sum1, sum2 = "776c61c0d4299b9d446712311701295af037adbde7a5d0629ab4cf088cd83b95", "126e36a3402a6e66e8c5d0abfb8e54fad781f50acc7ad17c8c028e2510f8fa32"
+		if got := summary(h.apply(cfg("0.56.3", sum1))); got != "download.f:create" {
+			t.Fatalf("create: %s", got)
+		}
+		if out, err := h.try("setfattr -n user.tend.url -v x " + dir + "/f || python3 -c 'import os; os.setxattr(\"" + dir + "/f\", \"user.tend.url\", b\"x\")'"); err == nil {
+			t.Fatalf("this filesystem has extended attributes: %s", out)
+		}
+		if p := h.plan(cfg("0.57.0", sum1)); !p.Empty() || p.HasDrift() {
+			t.Fatalf("another url alone: %+v", p)
+		}
+		if got := summary(h.apply(cfg("0.57.0", sum2))); got != "download.f:update" {
+			t.Fatalf("update: %s", got)
+		}
+		// What is there already is adopted, without a note.
+		h.apply(h.graph(removed("download.f", "forget")))
+		if got := summary(h.apply(cfg("0.57.0", sum2))); got != "download.f:create(adopt)" {
+			t.Fatalf("adopt: %s", got)
+		}
+		h.apply(h.graph(removed("download.f", "delete")))
+	})
+}
+
 func TestDownload(t *testing.T) {
 	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		const url = "https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.x86_64"
@@ -115,6 +152,23 @@ download "ttyd" {
 		p := h.plan(wrong)
 		if _, err := h.target.Apply(context.Background(), wrong, p, nil); err == nil || !strings.Contains(err.Error(), "not the expected") {
 			t.Fatalf("wrong checksum: %v", err)
+		}
+
+		// Pinned, a new URL is a change too: one with the same content is
+		// recorded, one with other content fails.
+		if got := summary(h.apply(pinned)); got != "download.ttyd:update" {
+			t.Fatalf("back to the first url: %s", got)
+		}
+		other := h.graph(strings.Replace(cfg(`sha256 = "`+sum+`"`), "ttyd.x86_64", "SHA256SUMS", 1))
+		p = h.plan(other)
+		if summary(p) != "download.ttyd:update" || len(p.Changes[0].Diff) != 1 || p.Changes[0].Diff[0].Attr != "url" || p.HasDrift() {
+			t.Fatalf("another url with the old checksum: %+v", p)
+		}
+		if _, err := h.target.Apply(context.Background(), other, p, nil); err == nil || !strings.Contains(err.Error(), "not the expected "+sum) {
+			t.Fatalf("another url with the old checksum: %v", err)
+		}
+		if p := h.plan(pinned); !p.Empty() {
+			t.Fatalf("not as it was after the failure: %s", summary(p))
 		}
 
 		// Removing it needs a decision: forget leaves it, delete deletes it.
