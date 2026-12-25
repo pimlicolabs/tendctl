@@ -312,10 +312,10 @@ func TestPostgresDatabaseRemoval(t *testing.T) {
 		want(t, "another name", summary(h.apply(cfg("tend2", "lifecycle {\n    on_remove = \"forget\"\n  }"))), "postgres_database.app:replace")
 		want(t, "both", there(), "tend1 tend2")
 		fill("tend2")
-		h.apply(cfg("tend2", "lifecycle {\n    on_remove = \"delete\"\n  }"))
-		h.apply(cfg("tend3", ""))
+		h.apply(cfg("tend3", "lifecycle {\n    on_remove = \"delete\"\n  }"))
 		want(t, "the old one dropped", there(), "tend1 tend3")
 		h.sql("postgres", "drop database tend1")
+		fill("tend3") // which that on_remove decides about too, once it leaves
 
 		// A connection stays open, and the removal says whose it is.
 		h.sh("cd / && (PGAPPNAME=puma setpriv --reuid postgres --regid postgres --init-groups psql -X -d tend3 -c 'select pg_sleep(600)') </dev/null >/dev/null 2>&1 &")
