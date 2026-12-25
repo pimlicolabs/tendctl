@@ -889,3 +889,56 @@ removed {
 		}
 	}
 }
+
+// TestDefaultGroup: no Mac has a group root, and a reference sees the default.
+func TestDefaultGroup(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": `
+file "a" {
+  path    = "/etc/a"
+  content = "x"
+}
+file "b" {
+  path    = "/etc/b"
+  content = file.a.group
+}
+directory "c" { path = "/etc/c" }
+download "d" {
+  path = "/etc/d"
+  url  = "https://example.com/d"
+}
+archive "e" {
+  path   = "/etc/e"
+  source = "/etc/d"
+  sha256 = "` + strings.Repeat("0", 64) + `"
+}
+directory "f" {
+  path  = "/etc/f"
+  group = "staff"
+}
+file "g" {
+  path   = "/etc/g"
+  absent = true
+}
+directory "h" {
+  path   = "/etc/h"
+  absent = true
+}
+`})
+	for family, want := range map[string]string{"macos": "wheel", "debian": "root", "rhel": "root"} {
+		g, msg := load(t, Options{Dirs: []string{dir}, Facts: &facts.Facts{OS: facts.OS{Family: family}}})
+		if msg != "" {
+			t.Fatal(msg)
+		}
+		for _, addr := range []string{"file.a", "directory.c", "download.d", "archive.e"} {
+			if got := spec(t, g, addr)["group"]; got != want {
+				t.Errorf("%s: group of %s = %v, want %s", family, addr, got, want)
+			}
+		}
+		if got := spec(t, g, "file.b")["content"]; got != want {
+			t.Errorf("%s: a reference gives %v, want %s", family, got, want)
+		}
+		if got := spec(t, g, "directory.f")["group"]; got != "staff" {
+			t.Errorf("%s: a group that is set = %v", family, got)
+		}
+	}
+}

@@ -513,6 +513,17 @@ type Normalizer interface {
 	Normalize() error
 }
 
+// HostDefaulter is implemented by specs with a default that not every host has
+// in common. Normalize cannot set it: it does not know the host, and a config
+// is read on the machine that tend is started on.
+//
+// HostDefaults sets it where the config sets nothing, before Normalize, for a
+// host of the family that host.os.family says. It is not called while a config
+// is only checked, without a host.
+type HostDefaulter interface {
+	HostDefaults(family string)
+}
+
 // Retirer is implemented by specs that lost attributes an earlier tend had.
 //
 // Retired returns what a config says instead of each. A config that sets one
