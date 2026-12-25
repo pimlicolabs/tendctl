@@ -14,6 +14,8 @@ import (
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 	"github.com/zclconf/go-cty/cty/function/stdlib"
+
+	"github.com/pimlicolabs/tendctl/pkg/plist"
 )
 
 // Functions returns the functions available to a config file in dir, by name.
@@ -73,6 +75,7 @@ func functionsOver(dir files) map[string]function.Function {
 	fns["symlinkset"] = listFunc(dir, symlinksetDoc, listLinks)
 	fns["filebase64"] = fileBase64Func(dir)
 	fns["fileexecutable"] = fileExecutableFunc(dir)
+	fns["plistencode"] = plistEncodeFunc
 	fns["setsubtract"] = stdlib.SetSubtractFunc
 	fns["templatefile"] = templateFileFunc(dir, fns)
 	// In this map, since templates call functions through it.
@@ -99,6 +102,23 @@ var jsonDecodeFunc = function.New(&function.Spec{
 		return stdlib.JSONDecodeFunc.ReturnTypeForValues(args)
 	},
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) { return stdlib.JSONDecodeFunc.Call(args) },
+})
+
+var plistEncodeFunc = function.New(&function.Spec{
+	Description: "Returns a value as an XML property list, the format of macOS's settings and of launchd's jobs. A map or object becomes a dict with sorted keys, a list an array, a whole number an integer and any other number a real. Fails on null, which a property list cannot have.",
+	Params:      []function.Parameter{{Name: "val", Type: cty.DynamicPseudoType}},
+	Type:        function.StaticReturnType(cty.String),
+	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+		if !args[0].IsWhollyKnown() {
+			return cty.UnknownVal(cty.String), nil
+		}
+		v, err := toJSON(args[0])
+		if err != nil {
+			return cty.NilVal, err
+		}
+		out, err := plist.XML(v)
+		return cty.StringVal(string(out)), err
+	},
 })
 
 // describe replaces a library function's description, where the original is

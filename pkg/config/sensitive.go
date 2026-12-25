@@ -199,7 +199,7 @@ var sensitiveFunc = function.New(&function.Spec{
 var errSensitiveArgument = errors.New("an argument is sensitive, and is not shown")
 
 // printsKeys are the functions that return the keys of a map, or a text with them.
-var printsKeys = map[string]bool{"format": true, "jsonencode": true, "keys": true}
+var printsKeys = map[string]bool{"format": true, "jsonencode": true, "keys": true, "plistencode": true}
 
 // discreet returns f, which configs call by name, with errors that show nothing
 // sensitive, and with the text of what it returns in the marks. An error can quote

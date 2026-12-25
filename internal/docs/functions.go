@@ -41,6 +41,7 @@ var functionExamples = map[string]string{
 	"lookup":         `lookup({ web = 8080 }, "api", 80)`,
 	"lower":          `lower("Web-1")`,
 	"merge":          `merge({ web = 8080, api = 9090 }, { api = 9091 })`,
+	"plistencode":    `plistencode({ Label = "com.example.backup", RunAtLoad = true })`,
 	"replace":        `replace("web.example.com", ".", "-")`,
 	"sort":           `sort(["jq", "curl", "git"])`,
 	"split":          `split(",", "curl,git,jq")`,
@@ -76,7 +77,7 @@ func functionEntries() ([]entry, error) {
 			if err != nil {
 				return nil, fmt.Errorf("example of function %s: %w", name, err)
 			}
-			example += "\n# " + strings.ReplaceAll(result, "\n", "\n# ")
+			example += "\n# " + strings.ReplaceAll(strings.TrimSuffix(result, "\n"), "\n", "\n# ")
 		}
 		out = append(out, entry{Name: name, Type: signature(name, f), Doc: f.Description(), Example: example})
 	}
