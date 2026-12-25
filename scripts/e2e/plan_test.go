@@ -124,7 +124,7 @@ func TestNeediest(t *testing.T) {
 
 // Most runs have some of the jobs: the times of the others stay.
 func TestSaveKeepsWhatARunDidNotHave(t *testing.T) {
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	cacheIn(t, t.TempDir())
 	save(timingsFile, map[string]float64{"TestA debian:13": 1, "TestA fedora-45": 2})
 	save(timingsFile, map[string]float64{"TestA debian:13": 3})
 	if got, want := load[float64](timingsFile), map[string]float64{"TestA debian:13": 3, "TestA fedora-45": 2}; !maps.Equal(got, want) {

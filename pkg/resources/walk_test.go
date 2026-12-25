@@ -22,13 +22,6 @@ var strictRootsAlone = rootsAlone
 
 func init() { rootsAlone = func(*unix.Stat_t) bool { return true } }
 
-func must(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 // entryAt is walkTo's entry, closed when the test ends.
 func entryAt(t *testing.T, path string) *entry {
 	t.Helper()

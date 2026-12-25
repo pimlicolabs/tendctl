@@ -592,10 +592,14 @@ func TestLookupIDs(t *testing.T) {
 	if u, g, err := lookupIDs(strconv.Itoa(uid), strconv.Itoa(gid)); err != nil || u != uid || g != gid {
 		t.Fatalf("unnamed: %d, %d, %v", u, g, err)
 	}
-	if u, g, err := lookupIDs("root", "root"); err != nil || u != 0 || g != 0 {
+	wheel, err := user.LookupGroupId("0") // root's group: root, or wheel on a Mac
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, g, err := lookupIDs("root", wheel.Name); err != nil || u != 0 || g != 0 {
 		t.Fatalf("root: %d, %d, %v", u, g, err)
 	}
-	for _, c := range [][2]string{{"tend-no-such-user", "root"}, {"root", "tend-no-such-group"}, {"0" + strconv.Itoa(uid), "root"}, {"-1", "root"}, {"root", "99999999999"}} {
+	for _, c := range [][2]string{{"tend-no-such-user", wheel.Name}, {"root", "tend-no-such-group"}, {"0" + strconv.Itoa(uid), wheel.Name}, {"-1", wheel.Name}, {"root", "99999999999"}} {
 		if _, _, err := lookupIDs(c[0], c[1]); err == nil {
 			t.Errorf("%q:%q: no error", c[0], c[1])
 		}

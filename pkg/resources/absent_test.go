@@ -436,7 +436,7 @@ func TestAbsentKeepsTheState(t *testing.T) {
 
 	c := &resource.Ctx{DataDir: "/var/lib/tend/data"}
 	for path, refused := range map[string]bool{"/": true, "/var": true, "/var/lib/tend": true, "/var/lib/tend/data/x": true, "/var/lib/tend/backups": false, "/var/lib/ten": false, "/opt": false} {
-		if err := refuseTree(c, path); (err != nil) != refused {
+		if err := refuseTree(c, resource.RealFile(path)); (err != nil) != refused {
 			t.Errorf("%s: %v", path, err)
 		}
 	}
