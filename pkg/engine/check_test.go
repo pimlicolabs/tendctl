@@ -56,10 +56,10 @@ func TestCheckFailsAfterApply(t *testing.T) {
 // the exec deleted.
 func TestCheckDrift(t *testing.T) {
 	for name, c := range map[string]struct{ check, more, reason, printed string }{
-		"creates":   {`creates = "DIR/made"`, "", "its creates path is gone", ""},
-		"unless":    {`unless = "echo no DIR/made; test -e DIR/made"`, "", "its unless no longer passes", "no DIR/made"},
-		"quiet":     {`unless = "test -e DIR/made"`, "", "its unless no longer passes", ""},
-		"sensitive": {`unless = "echo $S | rev; test -e DIR/made"`, "env = { S = var.s }", "its unless no longer passes", "(output hidden)"},
+		"creates":   {`creates = "DIR/made"`, "", "its creates path does not exist", ""},
+		"unless":    {`unless = "echo no DIR/made; test -e DIR/made"`, "", "its unless fails", "no DIR/made"},
+		"quiet":     {`unless = "test -e DIR/made"`, "", "its unless fails", ""},
+		"sensitive": {`unless = "echo $S | rev; test -e DIR/made"`, "env = { S = var.s }", "its unless fails", "(output hidden)"},
 	} {
 		w := watch(t)
 		src := checked(t, "touch DIR/made", c.check, c.more)
@@ -98,6 +98,21 @@ func TestCheckDrift(t *testing.T) {
 	os.Remove(filepath.Join(w.dir, "made"))
 	if p := w.plan("changed", strings.Replace(src, "before", "now", 1)); p.Drift[0].Printed != "before" {
 		t.Errorf("%+v", p.Drift)
+	}
+}
+
+// A check that never passed did not stop to: the plan after the apply that failed
+// says no more than that it fails.
+func TestCheckNeverPassed(t *testing.T) {
+	for check, want := range map[string]string{`unless = "false"`: "its unless fails", `creates = "/none/x"`: "its creates path does not exist"} {
+		w := watch(t)
+		src := checked(t, "true", check, "")
+		if _, err := w.e.Apply(context.Background(), w.graph(src), nil); err == nil {
+			t.Fatal("no error")
+		}
+		if p := w.plan(check, src); len(p.Drift) != 1 || p.Drift[0].Reason != want {
+			t.Errorf("%s: %+v", check, p.Drift)
+		}
 	}
 }
 

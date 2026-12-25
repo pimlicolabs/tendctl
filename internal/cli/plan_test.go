@@ -64,13 +64,13 @@ func TestRenderGone(t *testing.T) {
 	var out strings.Builder
 	renderPlan(&out, &engine.Plan{Drift: []engine.Drift{
 		{Address: "file.a", ID: "/a", Gone: true},
-		{Address: "exec.b", ID: "creates /b", Gone: true, Reason: "its creates path is gone"},
-		{Address: "exec.c", ID: "unless check", Gone: true, Reason: "its unless no longer passes", Printed: "quota is off\nmail too"},
+		{Address: "exec.b", ID: "creates /b", Gone: true, Reason: "its creates path does not exist"},
+		{Address: "exec.c", ID: "unless check", Gone: true, Reason: "its unless fails", Printed: "quota is off\nmail too"},
 	}})
 	want := `Changed outside tend since the last apply:
   - file.a (/a) was deleted
-  ~ exec.b (creates /b): its creates path is gone
-  ~ exec.c (unless check): its unless no longer passes
+  ~ exec.b (creates /b): its creates path does not exist
+  ~ exec.c (unless check): its unless fails
       it printed:
         quota is off
         mail too

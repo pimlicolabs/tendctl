@@ -84,7 +84,7 @@ func (execImpl) Read(c *resource.Ctx, s *ExecSpec) (execObserved, bool, error) {
 		}
 		_, err = os.Stat(path)
 		if errors.Is(err, os.ErrNotExist) {
-			return absent("its creates path is gone", "it did not create "+s.Creates, "")
+			return absent("its creates path does not exist", "it did not create "+s.Creates, "")
 		}
 		return execObserved{}, err == nil, err
 	}
@@ -92,7 +92,7 @@ func (execImpl) Read(c *resource.Ctx, s *ExecSpec) (execObserved, bool, error) {
 	var exit *exec.ExitError
 	switch {
 	case errors.As(err, &exit):
-		return absent("its unless no longer passes", "its unless still fails", resource.Printed(err))
+		return absent("its unless fails", "its unless still fails", resource.Printed(err))
 	case resource.UserMissing(err):
 		return absent(noUser, noUser, "")
 	case resource.CommandMissing(err):

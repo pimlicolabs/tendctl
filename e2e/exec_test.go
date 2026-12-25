@@ -142,7 +142,7 @@ exec "done" {
 		run(0, "apply", "-y")
 		h[0].sh("echo 9 > /srv/tend-quota; rm /srv/tend-done")
 		out := run(2, "plan", "--detailed-exitcode")
-		has(t, out, "not 5; grep -qx 5 /srv/tend-quota): its unless no longer passes\n      it printed:\n        quota is 9, not 5\n", "~ exec.done (creates /srv/tend-done): its creates path is gone\n")
+		has(t, out, "not 5; grep -qx 5 /srv/tend-quota): its unless fails\n      it printed:\n        quota is 9, not 5\n", "~ exec.done (creates /srv/tend-done): its creates path does not exist\n")
 		if strings.Contains(out, "was deleted") {
 			t.Fatal(out)
 		}

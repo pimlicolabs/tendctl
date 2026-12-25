@@ -109,10 +109,10 @@ type Drift struct {
 	ID      string `json:"id"`
 	// Gone is set when the resource no longer exists.
 	Gone bool `json:"gone,omitempty"`
-	// Reason says how that is when nothing was deleted, such as "its unless no
-	// longer passes" of an exec, and Printed is the end of what its check
-	// printed. That can be another text each time, so two plans that differ in it
-	// alone are the same.
+	// Reason says how that is when nothing was deleted, such as "its unless
+	// fails" of an exec, and Printed is the end of what its check printed. That
+	// can be another text each time, so two plans that differ in it alone are the
+	// same.
 	Reason  string      `json:"reason,omitempty"`
 	Printed string      `json:"printed,omitempty"`
 	Diff    []FieldDiff `json:"diff,omitempty"`

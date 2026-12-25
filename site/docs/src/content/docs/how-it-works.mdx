@@ -119,13 +119,13 @@ listed first, under "Changed outside tend since the last apply", and the next
 apply overwrites them. To leave an attribute to someone else, list it in
 [`ignore_changes`](/docs/reference/meta-arguments/#ignore_changes).
 
-An [`exec`](/docs/reference/resources/exec/) is listed when its `unless` no longer
-passes or its `creates` path is gone, and the next apply runs its command again. The
+An [`exec`](/docs/reference/resources/exec/) is listed when its `unless` fails
+or its `creates` path does not exist, and the next apply runs its command again. The
 plan shows the last lines that the `unless` printed, so let it print what it misses:
 
 ```text
 Changed outside tend since the last apply:
-  ~ exec.apps (unless nextcloud-apps --check): its unless no longer passes
+  ~ exec.apps (unless nextcloud-apps --check): its unless fails
       it printed:
         calendar is off
 ```
