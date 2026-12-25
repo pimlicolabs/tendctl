@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -285,12 +283,12 @@ func changes(c *resource.Ctx, dir string, entries []extracted) (out, back []stri
 			continue
 		}
 		var kinds []string
-		err := t.at(e.Path, func(p string) error {
-			fi, err := lstatPlain(p)
+		err := t.at(e.Path, func(at *entry) error {
+			fi, err := at.lstat()
 			if err != nil || fi == nil {
 				return err
 			}
-			kinds, err = differences(e, p, fi, true)
+			kinds, err = differences(e, at, fi, true)
 			return err
 		})
 		switch {
@@ -308,13 +306,13 @@ func changes(c *resource.Ctx, dir string, entries []extracted) (out, back []stri
 }
 
 // differences names what differs between an extracted entry and fi, what is
-// at path, through a descriptor, now: "type", or any of "mode", "owner",
+// at the entry now: "type", or any of "mode", "owner",
 // "group", "content" and "target", and is empty, not nil, when nothing does.
 // A file of another size has other content. With quick, a file whose size
 // and mtime are e's has e's content, and only a moved mtime makes it hashed,
 // so a touch alone is no change: that holds for a file tend wrote with those
 // values.
-func differences(e extracted, path string, fi fs.FileInfo, quick bool) ([]string, error) {
+func differences(e extracted, at *entry, fi fs.FileInfo, quick bool) ([]string, error) {
 	if entryType(fi) != e.Type {
 		return []string{"type"}, nil
 	}
@@ -333,7 +331,7 @@ func differences(e extracted, path string, fi fs.FileInfo, quick bool) ([]string
 	case "file":
 		differs := fi.Size() != e.Size
 		if !differs && (!quick || fi.ModTime().UnixNano() != e.MTime) {
-			f, err := openAt(unix.AT_FDCWD, path, 0, path)
+			f, err := openAt(int(at.dir.Fd()), at.name, 0, at.path)
 			if err != nil {
 				return nil, err
 			}
@@ -348,7 +346,7 @@ func differences(e extracted, path string, fi fs.FileInfo, quick bool) ([]string
 			kinds = append(kinds, "content")
 		}
 	case "symlink":
-		target, err := os.Readlink(path)
+		target, err := at.readlink()
 		if err != nil {
 			return nil, err
 		}

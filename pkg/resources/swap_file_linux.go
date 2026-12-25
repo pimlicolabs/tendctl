@@ -12,9 +12,9 @@ const btrfsMagic = 0x9123683e
 
 // isBtrfs reports whether dir is on Btrfs, where a swap file must be
 // no-copy-on-write.
-func isBtrfs(dir string) (bool, error) {
+func isBtrfs(dir *os.File) (bool, error) {
 	var st unix.Statfs_t
-	if err := unix.Statfs(dir, &st); err != nil {
+	if err := unix.Fstatfs(int(dir.Fd()), &st); err != nil {
 		return false, err
 	}
 	return uint32(st.Type) == btrfsMagic, nil

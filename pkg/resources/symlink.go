@@ -56,7 +56,7 @@ func (linkImpl) Read(c *resource.Ctx, s *SymlinkSpec) (linkObserved, bool, error
 			return linkObserved{}, err == nil, err
 		}
 		defer e.Close()
-		target, err := os.Readlink(e.at())
+		target, err := e.readlink()
 		return linkObserved{Target: target}, true, named(err, s.Path)
 	}
 	e, err := walkTo(s.Path)
@@ -74,7 +74,7 @@ func (linkImpl) Read(c *resource.Ctx, s *SymlinkSpec) (linkObserved, bool, error
 	if fi.Mode()&os.ModeSymlink == 0 {
 		return linkObserved{}, false, fmt.Errorf("%s exists but is not a symbolic link", s.Path)
 	}
-	target, err := os.Readlink(e.at())
+	target, err := e.readlink()
 	return linkObserved{Target: target}, true, named(err, s.Path)
 }
 
@@ -121,17 +121,17 @@ func (e *entry) link(path, target string) error {
 	if err := e.refuseLocked(); err != nil {
 		return err
 	}
-	tmp := e.beside("." + e.name + ".tend-link").at()
-	os.Remove(tmp)
-	if err := os.Symlink(target, tmp); err != nil {
+	tmp := e.beside("." + e.name + ".tend-link")
+	tmp.unlink()
+	if err := tmp.symlink(target); err != nil {
 		return named(err, path)
 	}
-	if err := copyLinkLabel(e.at(), tmp); err != nil {
-		os.Remove(tmp)
+	if err := copyLinkLabel(e, tmp); err != nil {
+		tmp.unlink()
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	if err := e.rename(tmp); err != nil {
-		os.Remove(tmp)
+		tmp.unlink()
 		return err
 	}
 	return nil

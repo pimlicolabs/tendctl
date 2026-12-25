@@ -342,7 +342,7 @@ func TestEditFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := writeInPlace(path, []byte("y")); err != nil {
+		if err := entryAt(t, path).writeInPlace(opened(t, path), []byte("y")); err != nil {
 			t.Fatal(err)
 		}
 		if mine, err := createdByTend(path); err != nil || !mine {
@@ -841,7 +841,7 @@ func TestRefuseGive(t *testing.T) {
 		{"in a directory its group may write", st(0, 0, reg|0o600, 1), st(0, shared, dir|0o2775, 2), user, noRead},
 		{"to root", st(user, group, reg|0o600, 2), st(1001, 1001, dir|0o755, 2), 0, ""},
 	} {
-		e := treeEntry{path: "/r/x", stat: c.entry, parent: c.parent}
+		e := treeEntry{path: "/r/x", stat: c.entry, parent: treeDir{Stat_t: c.parent}}
 		if got := refuseGive(e, c.uid, []int{group, shared}); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}

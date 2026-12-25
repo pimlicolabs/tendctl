@@ -92,6 +92,11 @@ func (dirImpl) Absent(s *DirectorySpec) bool { return s.Absent }
 func (dirImpl) DeletesTree() {}
 
 func (dirImpl) Read(c *resource.Ctx, s *DirectorySpec) (dirObserved, bool, error) {
+	if s.Attributes != nil {
+		if err := attributesWork(); err != nil {
+			return dirObserved{}, false, err
+		}
+	}
 	if s.Absent {
 		e, fi, err := unwanted(s.Path, aDirectory)
 		if err != nil || e == nil {
@@ -295,10 +300,6 @@ func removeEmpty(path string) error {
 	return e.removeEmpty()
 }
 
-func (e *entry) removeEmpty() error {
-	return named(unix.Unlinkat(int(e.dir.Fd()), e.name, unix.AT_REMOVEDIR), e.path)
-}
-
 // mkdirParents creates path and its missing parents; the parents get mode
 // 0755 and m's owner and group, so a directory in a home directory does not
 // leave root-owned parents behind. convergeDir sets path's own metadata.
@@ -374,7 +375,11 @@ func (e *entry) refuseGiveDir(d *os.File, uid, gid int) error {
 	if err := unix.Fstat(int(d.Fd()), &st); err != nil {
 		return &fs.PathError{Op: "fstat", Path: e.path, Err: err}
 	}
-	if int(st.Uid) == uid || mayRead(st, uid, accountGroups(uid, gid)) {
+	denied, err := aclDeniesRead(int(d.Fd()), ".")
+	if err != nil {
+		return err
+	}
+	if int(st.Uid) == uid || !denied && mayRead(st, uid, accountGroups(uid, gid)) {
 		return nil
 	}
 	empty, err := isEmpty(d)

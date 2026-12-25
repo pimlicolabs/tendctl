@@ -45,13 +45,6 @@ func strict(t *testing.T) string {
 	return dir
 }
 
-func must(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 // userDir makes a directory of walkUID's.
 func userDir(t *testing.T, path string) string {
 	t.Helper()
@@ -96,10 +89,10 @@ func TestWalkFollowsRootsLinks(t *testing.T) {
 				t.Errorf("%s: %s, shared %q, movable %q; want %s", path, e.path, e.shared, e.movable, w.want)
 			}
 			// What the entry reaches is what its path names.
-			a, errA := os.Lstat(e.at())
+			a, errA := e.lstat()
 			b, errB := os.Lstat(e.path)
-			if (errA == nil) != (errB == nil) || errA == nil && !os.SameFile(a, b) {
-				t.Errorf("%s: %s is not %s: %v, %v", path, e.at(), e.path, errA, errB)
+			if errA != nil || (a != nil) != (errB == nil) || a != nil && statOf(a) != statOf(b) {
+				t.Errorf("%s: the entry is not %s: %+v, %v, %v", path, e.path, a, errA, errB)
 			}
 			e.Close()
 		}
@@ -675,18 +668,18 @@ func TestEntryStaysWhereItWasReached(t *testing.T) {
 			return e.beside("t").removeAll()
 		},
 		"rename": func(e *entry) error {
-			tmp, err := e.temp()
+			f, tmp, err := e.temp()
 			if err != nil {
 				return err
 			}
-			defer tmp.Close()
-			if _, err := tmp.WriteString("written"); err != nil {
+			defer f.Close()
+			if _, err := f.WriteString("written"); err != nil {
 				return err
 			}
-			if err := applyMeta(tmp, m); err != nil {
+			if err := applyMeta(f, m); err != nil {
 				return err
 			}
-			return e.rename(tmp.Name())
+			return e.rename(tmp)
 		},
 		"mkdir": func(e *entry) error {
 			d, err := e.beside("made").mkdir(0o700)
@@ -738,11 +731,11 @@ func TestJustMade(t *testing.T) {
 	must(t, os.Symlink("empty", filepath.Join(dir, "link")))
 	must(t, os.Link(filepath.Join(dir, "f"), filepath.Join(dir, "hard")))
 	for _, name := range []string{"f", "hard", "empty"} {
-		if err := chownLink(filepath.Join(dir, name), walkUID, walkUID); err == nil {
+		if err := entryAt(t, filepath.Join(dir, name)).chownLink(walkUID, walkUID); err == nil {
 			t.Errorf("chownLink(%s): no error", name)
 		}
 	}
-	must(t, chownLink(filepath.Join(dir, "link"), walkUID, walkUID))
+	must(t, entryAt(t, filepath.Join(dir, "link")).chownLink(walkUID, walkUID))
 	for name, uid := range map[string]int{"link": walkUID, "empty": 0, "f": 0} {
 		if fi, err := os.Lstat(filepath.Join(dir, name)); err != nil || int(statOf(fi).Uid) != uid {
 			t.Errorf("%s: %+v, %v", name, fi.Sys(), err)

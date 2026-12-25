@@ -8,7 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -21,11 +21,10 @@ var errNotReached = errors.New("a directory above it is not a directory")
 
 // tree reaches what is under a directory without following a symlink. Each
 // directory on the way to an entry is opened inside the one before it with
-// O_NOFOLLOW, and the entry is acted on through its directory, as
-// /proc/self/fd/<n>/<name>. An entry under a link that someone put in place
-// of one of the directories is not reached (errNotReached), whether the
-// link points inside the tree or out of it, and a link swapped in while
-// tend works is not followed either.
+// O_NOFOLLOW, and the entry is acted on through its directory. An entry under a
+// link that someone put in place of one of the directories is not reached
+// (errNotReached), whether the link points inside the tree or out of it, and a
+// link swapped in while tend works is not followed either.
 type tree struct {
 	// dir is the directory as the config names it, for messages and for
 	// what the config manages in it.
@@ -73,12 +72,12 @@ func (t *tree) entry(rel string) (*entry, error) {
 // openDir opens the directory rel, "." being the tree's own.
 func (t *tree) openDir(rel string) (*os.File, error) {
 	if rel == "." || rel == "" {
-		return os.Open(fdDir(t.top))
+		return openAt(int(t.top.Fd()), ".", unix.O_DIRECTORY, t.real)
 	}
 	d := t.top
 	parts := strings.Split(rel, "/")
 	for i, name := range parts {
-		next, err := os.OpenFile(fdPath(d, name), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		next, err := openAt(int(d.Fd()), name, unix.O_DIRECTORY, filepath.Join(t.real, path.Join(parts[:i+1]...)))
 		if d != t.top {
 			d.Close()
 		}
@@ -100,22 +99,22 @@ func (t *tree) parent(rel string) (*os.File, string, error) {
 	return d, name, err
 }
 
-// at runs f on rel's path through its directory, opened in the tree.
-func (t *tree) at(rel string, f func(p string) error) error {
-	d, name, err := t.parent(rel)
+// at runs f on the entry rel.
+func (t *tree) at(rel string, f func(e *entry) error) error {
+	e, err := t.entry(rel)
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	return f(fdPath(d, name))
+	defer e.Close()
+	return f(e)
 }
 
 // lstat describes what is at rel, and is nil when nothing is or rel is not
 // reached.
 func (t *tree) lstat(rel string) (fs.FileInfo, error) {
 	var fi fs.FileInfo
-	err := t.at(rel, func(p string) (err error) {
-		fi, err = lstatPlain(p)
+	err := t.at(rel, func(e *entry) (err error) {
+		fi, err = e.lstat()
 		return err
 	})
 	if errors.Is(err, errNotReached) {
@@ -126,7 +125,7 @@ func (t *tree) lstat(rel string) (fs.FileInfo, error) {
 
 // remove removes the file, link or empty directory at rel.
 func (t *tree) remove(rel string) error {
-	return t.fail(t.at(rel, os.Remove), rel)
+	return t.fail(t.at(rel, (*entry).unlink), rel)
 }
 
 // removeAll removes what is at rel with everything in it; nothing there, or
@@ -156,8 +155,8 @@ func (t *tree) mkdir(rel string) (*os.File, error) {
 
 // rename moves from to to, both in the tree.
 func (t *tree) rename(from, to string) error {
-	err := t.at(from, func(src string) error {
-		return t.at(to, func(dst string) error { return os.Rename(src, dst) })
+	err := t.at(from, func(src *entry) error {
+		return t.at(to, func(dst *entry) error { return dst.rename(src) })
 	})
 	return t.fail(err, from, path.Dir(to))
 }
@@ -196,9 +195,9 @@ func chownDir(d *os.File, uid, gid int, mode fs.FileMode) error {
 	return d.Chmod(mode)
 }
 
-// fail names rel by its path on the host in an error of an operation done
-// through /proc/self/fd, and gives lockedError instead when rel, its
-// directory or one of also is immutable or append-only.
+// fail names rel by its path on the host in an error of an operation in the
+// tree, and gives lockedError instead when rel, its directory or one of also is
+// immutable or append-only.
 func (t *tree) fail(err error, rel string, also ...string) error {
 	if err == nil {
 		return nil
@@ -222,32 +221,30 @@ func (t *tree) fail(err error, rel string, also ...string) error {
 	return named(err, t.path(rel))
 }
 
-// lockedUnder returns lockedError for the first entry under the one at p, a
-// path through a descriptor, itself included, that is immutable or
-// append-only, or nil. path is p's own path, for the error.
-func lockedUnder(p, path string) error {
-	var locked error
-	filepath.WalkDir(p, func(at string, d fs.DirEntry, err error) error {
-		if err != nil || !d.IsDir() && !d.Type().IsRegular() {
-			return nil
-		}
-		shown := path + strings.TrimPrefix(at, p)
-		f, err := openAt(unix.AT_FDCWD, at, 0, shown)
-		if err != nil {
-			return nil
-		}
-		defer f.Close()
-		if locked = refuseLockedFile(f); locked != nil {
-			return filepath.SkipAll
-		}
+// lockedUnder returns lockedError for the first entry under this one, itself
+// included, that is immutable or append-only, or nil.
+func (e *entry) lockedUnder() error {
+	f, err := e.peek()
+	if err != nil || f == nil {
 		return nil
-	})
-	return locked
+	}
+	defer f.Close()
+	if err := refuseLockedFile(f); err != nil {
+		return err
+	}
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return nil // no directory
+	}
+	slices.Sort(names)
+	for _, n := range names {
+		if err := e.in(f, n).lockedUnder(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // tempName is a name for an entry made beside the one it replaces, unlikely
 // to be taken.
 func tempName() string { return ".tend-new-" + rand.Text() }
-
-// fdDir names the open directory d, /proc/self/fd/<n>.
-func fdDir(d *os.File) string { return "/proc/self/fd/" + strconv.Itoa(int(d.Fd())) }

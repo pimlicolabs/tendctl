@@ -108,6 +108,11 @@ func (fileImpl) OwnedFiles(_ *resource.Ctx, s *FileSpec) ([]string, error) {
 }
 
 func (fileImpl) Read(c *resource.Ctx, s *FileSpec) (fileObserved, bool, error) {
+	if s.Attributes != nil {
+		if err := attributesWork(); err != nil {
+			return fileObserved{}, false, err
+		}
+	}
 	if s.Absent {
 		e, fi, err := unwanted(s.Path, aFile)
 		if err != nil || e == nil {
@@ -239,7 +244,7 @@ func openLive(path string) (*liveFile, error) {
 		return nil, err
 	}
 	l := &liveFile{e: e}
-	if l.f, err = e.openInode(); err == nil && l.f != nil {
+	if l.f, err = e.open(); err == nil && l.f != nil {
 		l.fi, err = l.f.Stat()
 	}
 	if err == nil && (l.fi == nil || !l.fi.Mode().IsRegular()) {
@@ -296,7 +301,7 @@ func (l *liveFile) rewrite(path string, m meta, attrs []string) error {
 	if _, err := l.f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	return l.e.replace(path, l.f, m, attrs, func(*os.File) error { return nil })
+	return l.e.replace(path, l.f, m, attrs, func(*entry) error { return nil })
 }
 
 // refuseOthers is an error when the file is another user's than root and its
