@@ -2,14 +2,13 @@ package resource
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
 	"slices"
 )
 
-// TriggerAction is one of the trigger actions of a type with several.
+// TriggerAction is one of the trigger actions of a type that names them.
 type TriggerAction struct {
 	// Name is what a config writes after a resource in triggers, and what a
 	// plan says, such as "reload".
@@ -26,9 +25,6 @@ var identifier = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 // CheckTriggerActions reports what is wrong with the actions that a type with
 // this spec declares.
 func CheckTriggerActions(spec reflect.Type, actions []TriggerAction) error {
-	if len(actions) == 1 {
-		return errors.New("a type with one trigger action does not name it")
-	}
 	taken := slices.Clone(MetaArguments)
 	for _, f := range Fields(spec) {
 		taken = append(taken, f.Name)
@@ -51,8 +47,8 @@ func CheckTriggerActions(spec reflect.Type, actions []TriggerAction) error {
 // Triggerable reports whether the type reacts to triggers.
 func (t *Type) Triggerable() bool { return t.triggered }
 
-// TriggerActions returns the trigger actions of a type with several, the
-// weakest first, and nil for one with a single action or none.
+// TriggerActions returns the trigger actions of a type that names them, the
+// weakest first, and nil for one whose action has no name or that has none.
 func (t *Type) TriggerActions() []TriggerAction { return t.triggerActions }
 
 // HasTriggerAction reports whether name is one of TriggerActions.
