@@ -72,13 +72,11 @@ type Record struct {
 	Serial int `json:"serial"`
 }
 
-// Due is the trigger action that is owed to a resource in the config: a source
-// that triggers it changed, and the action has not run since.
+// Due is the trigger action that is owed to a resource that tend manages, or is
+// to adopt: a source that triggers it changed, and the action has not run since.
 type Due struct {
-	// Type and ID are of the resource, which can have no record yet, and can
-	// get another address before the action has run.
-	Type string `json:"type"`
-	ID   string `json:"id"`
+	// Address is where the resource was in the config.
+	Address string `json:"address"`
 	// By has the sources, by their addresses.
 	By map[string]Owed `json:"by"`
 }
@@ -107,58 +105,58 @@ type State struct {
 	// Imports maps the addresses that `tend import` named, and the next
 	// apply takes over, to the import's ID.
 	Imports map[string]string `json:"imports,omitempty"`
-	// Due holds the trigger actions that are owed, by the address of the
-	// resource whose action it is. Owe and Settle change it.
+	// Due holds the trigger actions that are owed, by "<type> <id>" of the
+	// resource whose action it is: it can have no record yet, and while one is
+	// replaced, its address stands for two. Owe and Settle change it.
 	Due map[string]*Due `json:"due,omitempty"`
 	// dues are the changes to Due that are not saved yet.
 	dues []dueChange
 }
 
-// dueChange adds to what is owed to the resource at an address, or, without
-// Due, says that nothing is.
+// dueChange adds to what is owed to a resource, or, without Due, says that
+// nothing is.
 type dueChange struct {
-	Address string `json:"address"`
-	Due     *Due   `json:"due"`
+	To  string `json:"to"` // "<type> <id>"
+	Due *Due   `json:"due"`
 }
 
 func (st *State) changeDue(ch dueChange) {
 	if ch.Due == nil {
-		delete(st.Due, ch.Address)
+		delete(st.Due, ch.To)
 		return
 	}
 	if st.Due == nil {
 		st.Due = map[string]*Due{}
 	}
-	was := st.Due[ch.Address]
-	due := &Due{Type: ch.Due.Type, ID: ch.Due.ID, By: map[string]Owed{}}
-	if was != nil {
+	due := &Due{Address: ch.Due.Address, By: map[string]Owed{}}
+	if was := st.Due[ch.To]; was != nil {
 		maps.Copy(due.By, was.By)
 	}
 	maps.Copy(due.By, ch.Due.By)
-	st.Due[ch.Address] = due
+	st.Due[ch.To] = due
 }
 
-// Owe notes that the resource at addr, of a type and with an ID, is owed what
-// the change of source asks for. What the source asked for earlier is owed
-// since then. The next Commit or Save writes it.
-func (st *State) Owe(addr, typ, id, source string, owed Owed) {
-	if due := st.Due[addr]; due != nil {
+// Owe notes that a resource, "<type> <id>" at addr, is owed what the change of
+// source asks for. What the source asked for earlier is owed since then. The
+// next Commit or Save writes it.
+func (st *State) Owe(to, addr, source string, owed Owed) {
+	if due := st.Due[to]; due != nil {
 		if was, ok := due.By[source]; ok && was.Since.Before(owed.Since) {
 			owed.Since = was.Since
 		}
 	}
-	ch := dueChange{addr, &Due{typ, id, map[string]Owed{source: owed}}}
+	ch := dueChange{to, &Due{addr, map[string]Owed{source: owed}}}
 	st.changeDue(ch)
 	st.dues = append(st.dues, ch)
 }
 
-// Settle notes that nothing is owed to the resource at addr any more. The next
-// Commit or Save writes it.
-func (st *State) Settle(addr string) {
-	if st.Due[addr] == nil {
+// Settle notes that nothing is owed to a resource, "<type> <id>", any more. The
+// next Commit or Save writes it.
+func (st *State) Settle(to string) {
+	if st.Due[to] == nil {
 		return
 	}
-	ch := dueChange{Address: addr}
+	ch := dueChange{To: to}
 	st.changeDue(ch)
 	st.dues = append(st.dues, ch)
 }

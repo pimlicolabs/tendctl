@@ -535,7 +535,7 @@ func TestDueInASavedPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	since, _ := json.Marshal(h.state().Due["svc.d"].By["kv.conf"].Since)
+	since, _ := json.Marshal(h.state().Due["svc d"].By["kv.conf"].Since)
 	if want := `"action":"trigger","triggered_by":["kv.conf"],"due":{"kv.conf":` + string(since) + `},"trigger_action":"reload"`; !strings.Contains(string(raw), want) {
 		t.Errorf("as JSON: %s, want %s", raw, want)
 	}
@@ -600,8 +600,8 @@ func TestDueAtRandom(t *testing.T) {
 				for _, rec := range allRecords(st) {
 					known[rec.ID] = true
 				}
-				for _, due := range st.Due {
-					known[due.ID] = true
+				for to := range st.Due {
+					known[strings.TrimPrefix(to, "svc ")] = true
 				}
 				p, err := h.tryApply(rs...)
 				ran := h.ran()

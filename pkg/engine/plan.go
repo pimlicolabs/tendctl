@@ -233,6 +233,12 @@ type item struct {
 	settled map[string]any
 	// at is the item's place in planned.items.
 	at int
+	// leaves: it stands for rec, which leaves (planned.leaving).
+	leaves bool
+	// batched: a resource.Batcher made it, or tried to.
+	batched bool
+	// oldGoes: its replacement deletes the old one from the host.
+	oldGoes bool
 	// reaches: the change is one of the host, which fires triggers, and not only
 	// of what tend's records say, as when it adopts what is as it should be.
 	reaches bool
@@ -243,6 +249,9 @@ type item struct {
 // continues reports whether the item goes on with a record of its own
 // identity.
 func (it *item) continues() bool { return it.rec != nil && it.rec.ID == it.id }
+
+// key is the item's in state.State.Due.
+func (it *item) key() string { return it.typ.Name + " " + it.id }
 
 // planned is a plan plus what apply needs to execute it.
 type planned struct {
@@ -258,10 +267,12 @@ type planned struct {
 	// is removed.
 	decided func(*state.Record) bool
 	left    func(addr string) bool // whether the config has no resource at addr
-	// dueToNone holds the addresses at which the state has something due to a
-	// resource that left the config.
+	// dueToNone holds the keys of state.State.Due for what no item has.
 	dueToNone []string
-	kept      []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
+	// leaving stands for the records that no item goes on with, of types with a
+	// trigger action.
+	leaving []*item
+	kept    []*state.Record // deleted, but kept until the apply ends (resource.Ctx.Left)
 	// forgotten holds the paths of what the plan forgets, or an apply that
 	// failed later did (state.State.Forgotten), by all their names: no removal
 	// takes them along.
@@ -852,12 +863,35 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// late. They also fire for what is due since an earlier apply.
 	changed := changes{}
 	left := func(addr string) bool { return byAddr[addr] == nil }
+	var leaving []*item
+	for _, rec := range allRecords(st) {
+		if t := e.Registry[rec.Type]; t != nil && t.Triggerable() && ids[rec.Type+" "+rec.ID] == "" {
+			leaving = append(leaving, &item{typ: t, id: rec.ID, rec: rec, leaves: true})
+		}
+	}
+	// deletes reports whether the removal of rec deletes something: what is
+	// gone already changes nothing. It matters only for what triggers.
+	deletes := func(rec *state.Record) bool {
+		names := graph.Names(rec.Address)
+		if removals[rec].Action != Delete || !slices.ContainsFunc(items, func(it *item) bool { return it.lists(names) }) {
+			return false
+		}
+		t, ok := e.Registry[rec.Type]
+		if !ok {
+			return true
+		}
+		now := see(c, t, rec.Spec)
+		return !e.wasAbsent(rec) && (now.exists || !now.known)
+	}
 	for i, it := range items {
 		it.at = i
 		for _, rec := range steps[i] {
-			if removals[rec].Action == Delete && !e.wasAbsent(rec) {
+			if deletes(rec) {
 				changed.add(rec.Address)
 			}
+		}
+		if ch := it.change; ch != nil && ch.Action == Replace && !ch.OldSetting {
+			it.oldGoes = deletes(it.rec)
 		}
 		if it.reaches = it.changesHost(); it.reaches {
 			changed.add(it.res.Address())
@@ -882,7 +916,8 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 	}
 	announce(steps[last])
-	for _, addr := range dueToNone {
+	for _, to := range dueToNone {
+		addr := st.Due[to].Address
 		if !slices.ContainsFunc(p.Changes, func(c Change) bool { return c.Address == addr }) {
 			p.Unrecorded = append(p.Unrecorded, addr)
 		}
@@ -891,7 +926,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		p.Forgotten = append(p.Forgotten, rec.Address)
 	}
 
-	pl := &planned{plan: p, items: items, left: left, dueToNone: dueToNone, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, forgotten: slices.Sorted(maps.Keys(forgotten))}
+	pl := &planned{plan: p, items: items, left: left, leaving: leaving, dueToNone: dueToNone, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, forgotten: slices.Sorted(maps.Keys(forgotten))}
 	if err := e.checkRemovals(c, pl); err != nil {
 		return nil, err
 	}
@@ -915,33 +950,42 @@ func (it *item) changesHost() bool {
 	if it.change == nil {
 		return false
 	}
-	switch ch := it.change; ch.Action {
+	switch it.change.Action {
 	case Create, Replace:
-		return !it.exists || len(diff(it.live, it.desired, nil)) > 0 || ch.OldAction == Delete && !ch.OldSetting
+		return !it.exists || len(diff(it.live, it.desired, nil)) > 0 || it.oldGoes
 	case Update:
 		return true
 	}
 	return false
 }
 
-// setDue gives each item what the state says is owed to it: to its type and ID,
-// at whatever address, or, when the config has no resource with those, to its
-// address, where the item then replaces the one it was owed to. It returns the
-// addresses of what is owed to no item: their resources left the config.
+// setDue gives each item what the state says is owed to it, by its type and ID.
+// What is owed to a resource that no item is goes to the item at its address,
+// if that is new there or replaces it: the config can have named the wrong one
+// before. It returns the keys of what stays as it is: no item has it, or it is
+// still on the host.
 func setDue(items []*item, st *state.State) (none []string) {
-	for _, addr := range slices.Sorted(maps.Keys(st.Due)) {
-		due := st.Due[addr]
-		i := slices.IndexFunc(items, func(it *item) bool { return it.res.Type == due.Type && it.id == due.ID })
+	recorded := map[string]bool{}
+	for _, rec := range allRecords(st) {
+		recorded[rec.Type+" "+rec.ID] = true
+	}
+	for _, to := range slices.Sorted(maps.Keys(st.Due)) {
+		due := st.Due[to]
+		i := slices.IndexFunc(items, func(it *item) bool { return it.key() == to })
 		if i < 0 {
-			i = slices.IndexFunc(items, func(it *item) bool { return it.res.Address() == addr })
-		}
-		if i < 0 {
-			none = append(none, addr)
-			continue
+			i = slices.IndexFunc(items, func(it *item) bool {
+				return it.res.Address() == due.Address && !it.continues() && strings.HasPrefix(to, it.res.Type+" ")
+			})
+			if i < 0 || recorded[to] {
+				none = append(none, to)
+			}
+			if i < 0 {
+				continue
+			}
 		}
 		it := items[i]
 		if it.due == nil {
-			it.due = &state.Due{Type: it.res.Type, ID: it.id, By: map[string]state.Owed{}}
+			it.due = &state.Due{Address: it.res.Address(), By: map[string]state.Owed{}}
 		}
 		for src, owed := range due.By {
 			if was, ok := it.due.By[src]; ok {
