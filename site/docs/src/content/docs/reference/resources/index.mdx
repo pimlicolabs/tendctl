@@ -105,6 +105,12 @@ declares.
 | [`selinux_file_context`](/docs/reference/resources/selinux_file_context/) | An SELinux file context (semanage fcontext): the type of the paths a regular expression matches, or a directory whose labels a path and everything in it share; the paths that exist are relabeled to it (restorecon). |
 | [`selinux_port`](/docs/reference/resources/selinux_port/) | The SELinux type of a port or port range, such as `http_port_t` for 8080/tcp, so a confined service may use it (semanage port). |
 
+## macOS
+
+| Type | What it manages |
+| --- | --- |
+| [`macos_default`](/docs/reference/resources/macos_default/) | A setting of macOS or of an app: one key of a domain, as the defaults command reads and writes it. |
+
 ## Docker
 
 In the `docker` [provider](/docs/guides/providers/).

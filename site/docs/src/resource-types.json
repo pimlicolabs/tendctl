@@ -100,6 +100,13 @@
     ]
   },
   {
+    "label": "macOS",
+    "collapsed": true,
+    "items": [
+      "reference/resources/macos_default"
+    ]
+  },
+  {
     "label": "Docker",
     "collapsed": true,
     "items": [

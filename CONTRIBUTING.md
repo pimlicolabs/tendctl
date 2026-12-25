@@ -86,7 +86,7 @@ A complete list has `[]` for this (`groups = []`).
 | the name or path | most types, also where `user` only runs or owns it, and entries of a fixed file (`hosts_entry`) |
 | `<x>`, and `<x> (user <u>)` with a user | things of every user or of one |
 | `<user>: <x>` | things only a user has: a crontab entry, an SSH key |
-| `<path>: <what>` | part of a file the config names; `<venv>: <name>`, a package in an environment |
+| `<path>: <what>` | part of a file the config names; `<venv>: <name>`, a package in an environment; `<domain>: <key>`, a setting of macOS |
 | `8080/tcp`, `rake 13.2.1` | what several attributes identify, as its tool writes them |
 | the type's name | what a host has one of: `hostname`, `firewall` |
 
