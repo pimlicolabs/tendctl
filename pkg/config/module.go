@@ -80,7 +80,7 @@ func (l *loader) declareCall(c *moduleCall, def *hcl.Block) {
 	c.meta = content.Attributes
 	c.inputs, _ = body.JustAttributes() // its error is about blocks
 	if a, ok := c.meta["triggered_by"]; ok {
-		fail(a.Range, "%s cannot take triggered_by: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [%s.service]", name, c.name)
+		fail(a.Range, "%s cannot take triggered_by: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [%s.service]. For a type with several trigger actions, the one to run comes after it: %s.service.reload", name, c.name, c.name)
 	}
 	for _, b := range def.Body.(*hclsyntax.Body).Blocks {
 		if b.Type == "lifecycle" {

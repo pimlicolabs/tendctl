@@ -311,3 +311,20 @@ func TestStopRunning(t *testing.T) {
 		}
 	})
 }
+
+// What tend 0.3.0 wrote in a host's state can still be read, and deleted.
+func TestSpecsOfTend030(t *testing.T) {
+	for raw, typ := range map[string]*resource.Type{
+		`{"name":"nginx.service","enabled":true,"running":true,"trigger_action":"restart"}`:                          SystemdService,
+		`{"name":"nginx.service","unit_file":"[Service]\n","enabled":true,"running":true,"trigger_action":"reload"}`: SystemdService,
+		`{"name":"worker","command":"sleep 1","running":true,"trigger_signal":"HUP"}`:                                SupervisorProgram,
+	} {
+		spec, err := typ.Decode([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := typ == SystemdService && !strings.Contains(raw, "unit_file"); typ.IsSetting(&resource.Ctx{}, spec) != want {
+			t.Errorf("%s: a setting: %v", raw, !want)
+		}
+	}
+}

@@ -16,12 +16,11 @@ import (
 
 // SystemdServiceSpec is a systemd unit, optionally with its unit file.
 type SystemdServiceSpec struct {
-	Name          string `hcl:"name" json:"name" doc:"Unit name. Without a suffix, \".service\" is added."`
-	UnitFile      string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. When its [Install] section changes and the unit is to start at boot, it is enabled for the new targets, and no longer for those that only the old section named; every other link to it stays, and so do all of them when the new section names none. Taken out of the config, it leaves the file in place until the resource is removed."`
-	Enabled       *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true."`
-	Running       *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true."`
-	TriggerAction string `hcl:"trigger_action,optional" json:"trigger_action,omitempty" doc:"What a change to a resource in triggered_by does while it runs: \"restart\" (default) or \"reload\". With \"running\" in ignore_changes, a stopped unit stays stopped."`
-	User          string `hcl:"user,optional" json:"user,omitempty" doc:"Manage the unit in this user's service manager (systemctl --user) instead of the system's. The user needs lingering enabled. Cannot be combined with unit_file."`
+	Name     string `hcl:"name" json:"name" doc:"Unit name. Without a suffix, \".service\" is added."`
+	UnitFile string `hcl:"unit_file,optional" json:"unit_file,omitempty" doc:"Content of /etc/systemd/system/<unit>. Omit it to manage only the state of a unit that something else provides, such as a package. When its [Install] section changes and the unit is to start at boot, it is enabled for the new targets, and no longer for those that only the old section named; every other link to it stays, and so do all of them when the new section names none. Taken out of the config, it leaves the file in place until the resource is removed."`
+	Enabled  *bool  `hcl:"enabled,optional" json:"enabled,omitempty" doc:"Start at boot. Default true."`
+	Running  *bool  `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running. Default true."`
+	User     string `hcl:"user,optional" json:"user,omitempty" doc:"Manage the unit in this user's service manager (systemctl --user) instead of the system's. The user needs lingering enabled. Cannot be combined with unit_file."`
 }
 
 func (s *SystemdServiceSpec) Normalize() error {
@@ -46,14 +45,11 @@ func (s *SystemdServiceSpec) Normalize() error {
 	if s.User != "" && s.UnitFile != "" {
 		return errors.New("unit_file cannot be combined with user: install user units with the tool that ships them, or a file resource")
 	}
-	switch s.TriggerAction {
-	case "":
-		s.TriggerAction = "restart"
-	case "restart", "reload":
-	default:
-		return fmt.Errorf("trigger_action must be \"restart\" or \"reload\"")
-	}
 	return nil
+}
+
+func (*SystemdServiceSpec) Retired() map[string]string {
+	return map[string]string{"trigger_action": "list what reloads the unit in reloaded_by, and what restarts it in restarted_by"}
 }
 
 // unitDir holds the unit files tend writes. Unit tests point it elsewhere.
@@ -522,9 +518,14 @@ func convergeUnit(c *resource.Ctx, s *SystemdServiceSpec, change *unitChange) er
 	}
 	switch {
 	case restart && unitUp(props) && (s.Running == nil || *s.Running):
+		markUnitStarted(c, s)
 		_, err = s.systemctl(c, "restart", s.Name)
 	case s.Running == nil:
 	case *s.Running && !unitActive(props):
+		// For one that is starting already, a start only waits for it.
+		if props["ActiveState"] != "activating" {
+			markUnitStarted(c, s)
+		}
 		_, err = s.systemctl(c, "start", s.Name)
 	case !*s.Running && unitActive(props):
 		_, err = s.systemctl(c, "stop", s.Name)
@@ -552,26 +553,56 @@ func (unitImpl) Update(c *resource.Ctx, s *SystemdServiceSpec, cur unitObserved,
 	return applyUnit(c, &want, live, *s.Enabled && !ignored)
 }
 
+const (
+	triggerReload  = "reload"
+	triggerRestart = "restart"
+)
+
+func (unitImpl) TriggerActions() []resource.TriggerAction {
+	return []resource.TriggerAction{
+		{Name: triggerReload, Argument: "reloaded_by", Doc: "Reloads the unit, with its ExecReload, if it is to run: the main process stays. With \"running\" in ignore_changes, a stopped unit stays stopped."},
+		{Name: triggerRestart, Argument: "restarted_by", Doc: "Restarts the unit if it is to run. With \"running\" in ignore_changes, a stopped unit stays stopped."},
+	}
+}
+
 // Trigger restarts or reloads a unit that is to run, or with running ignored
 // one that is up. A unit to run that is down was stopped by an earlier
-// resource of the same run, such as for a migration: it starts again.
-func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec) error {
+// resource of the same run, such as for a migration: it starts again. One that
+// an Update started or restarted just before this has read everything by then.
+func (unitImpl) Trigger(c *resource.Ctx, s *SystemdServiceSpec, action string) error {
 	_, ignored := c.Ignored["running"]
-	if !ignored && !*s.Running {
+	if !ignored && !*s.Running || unitStarted(c, s) {
 		return nil
 	}
 	props, err := showReloaded(c, s)
 	if err != nil || ignored && !unitUp(props) {
 		return err
 	}
-	verb := s.TriggerAction
 	if !unitActive(props) {
 		// systemd reloads only an active unit: for one that is starting, a
 		// reload just waits for the start.
-		verb = "restart"
+		action = triggerRestart
 	}
-	_, err = s.systemctl(c, verb, s.Name)
+	_, err = s.systemctl(c, action, s.Name)
 	return err
+}
+
+// errUnitStarted marks, in the run's c.Once, a unit that tend started or
+// restarted in this run.
+var errUnitStarted = errors.New("started in this run")
+
+func (s *SystemdServiceSpec) startedKey() string {
+	return "systemd_service started " + unitImpl{}.ID(s)
+}
+
+// markUnitStarted notes that tend started or restarted the unit in this run.
+func markUnitStarted(c *resource.Ctx, s *SystemdServiceSpec) {
+	_ = c.Once(s.startedKey(), func() error { return errUnitStarted })
+}
+
+// unitStarted reports whether tend started or restarted the unit in this run.
+func unitStarted(c *resource.Ctx, s *SystemdServiceSpec) bool {
+	return errors.Is(c.Once(s.startedKey(), func() error { return nil }), errUnitStarted)
 }
 
 // Delete stops, disables and deletes the unit. Without unit_file it leaves

@@ -144,7 +144,7 @@ func answer(c *resource.Ctx, t *resource.Type, r request) (ans reply, err error)
 	case callTrigger:
 		c.Ignored = r.Settled
 		defer func() { c.Ignored = nil }()
-		err = t.Trigger(c, spec)
+		err = t.Trigger(c, spec, r.Action)
 	default:
 		err = fmt.Errorf("unknown call %q", r.Call)
 	}

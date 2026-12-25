@@ -273,10 +273,23 @@ type Batcher[S any] interface {
 	CreateBatch(c *Ctx, specs []*S) (n int, err error)
 }
 
-// Triggered is implemented by resource types that react when a resource
-// listed in their triggered_by changes, such as restarting a service.
+// Triggered is implemented by resource types with one trigger action: what
+// they do when a resource listed in their triggered_by changes, such as running
+// a command again.
 type Triggered[S any] interface {
 	Trigger(c *Ctx, s *S) error
+}
+
+// MultiTriggered is implemented instead by types with several trigger actions,
+// such as reloading a service and restarting it.
+//
+// TriggerActions declares them, the weakest first: each does everything that
+// those before it do. Of those that fire in one apply, only the last in this
+// order runs. Two of which neither covers the other cannot both be actions of
+// one type. Trigger runs the one with the name.
+type MultiTriggered[S any] interface {
+	TriggerActions() []TriggerAction
+	Trigger(c *Ctx, s *S, action string) error
 }
 
 // DeleteBeforeReplace marks a type whose old and new identities can overlap
@@ -482,6 +495,15 @@ type Normalizer interface {
 	Normalize() error
 }
 
+// Retirer is implemented by specs that lost attributes an earlier tend had.
+//
+// Retired returns what a config says instead of each. A config that sets one
+// fails with that. The state of a host can have it until the next apply: Decode
+// leaves it out, so that a record from before can still be read and deleted.
+type Retirer interface {
+	Retired() map[string]string
+}
+
 // Type is a resource type in the form the engine uses.
 type Type struct {
 	Name string
@@ -507,9 +529,13 @@ type Type struct {
 	delete  func(c *Ctx, rec *state.Record) error
 	// createBatch is set for Batcher types.
 	createBatch func(c *Ctx, specs []any) (int, error)
-	trigger     func(c *Ctx, spec any) error
+	trigger     func(c *Ctx, spec any, action string) error
 	triggered   bool
-	preview     func(c *Ctx, spec any) (Preview, error)
+	// triggerActions is set for MultiTriggered types, retired for Retirer
+	// specs.
+	triggerActions []TriggerAction
+	retired        map[string]string
+	preview        func(c *Ctx, spec any) (Preview, error)
 	// setting is set for Setting types, match and claim for Matcher types.
 	setting func(c *Ctx, spec any) bool
 	// absent is set for Absenter types.
@@ -551,8 +577,12 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 
 		ObservedType: reflect.TypeFor[O](),
 	}
+	if r, ok := any(new(S)).(Retirer); ok {
+		t.retired = r.Retired()
+	}
 	t.decode = func(raw json.RawMessage) (any, error) {
 		s := new(S)
+		raw = without(raw, t.retired)
 		dec := json.NewDecoder(strings.NewReader(string(raw)))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(s); err != nil {
@@ -665,7 +695,14 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	if tr, ok := impl.(Triggered[S]); ok {
 		t.triggered = true
-		t.trigger = func(c *Ctx, spec any) error { return tr.Trigger(c, spec.(*S)) }
+		t.trigger = func(c *Ctx, spec any, _ string) error { return tr.Trigger(c, spec.(*S)) }
+	}
+	if tr, ok := impl.(MultiTriggered[S]); ok {
+		t.triggered, t.triggerActions = true, tr.TriggerActions()
+		t.trigger = func(c *Ctx, spec any, action string) error { return tr.Trigger(c, spec.(*S), action) }
+		if err := CheckTriggerActions(t.SpecType, t.triggerActions); err != nil {
+			panic(fmt.Sprintf("type %s: %v", name, err))
+		}
 	}
 	if pk, ok := impl.(PathKeeper[S]); ok {
 		t.managedPaths = func(c *Ctx, spec any) ([]string, error) { return pk.ManagedPaths(c, spec.(*S)) }
@@ -842,11 +879,9 @@ func (t *Type) CheckRemovals(c *Ctx, recs []*state.Record) ([]RemovalCheck, erro
 	return t.checkRemovals(c, recs)
 }
 
-// Triggerable reports whether the type reacts to triggers.
-func (t *Type) Triggerable() bool { return t.triggered }
-
-// Trigger runs the type's trigger action.
-func (t *Type) Trigger(c *Ctx, spec any) error { return t.trigger(c, spec) }
+// Trigger runs the type's trigger action: the one with the name, for a type
+// with several.
+func (t *Type) Trigger(c *Ctx, spec any, action string) error { return t.trigger(c, spec, action) }
 
 // DeletesBeforeReplace reports whether a replace removes the old record
 // before the new resource is created (DeleteBeforeReplace).

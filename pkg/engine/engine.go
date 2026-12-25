@@ -451,16 +451,21 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 	}
 
 	// Update, Move, Import and Trigger: fire the trigger action if a trigger
-	// changed. Running it is a change that fires triggers in turn.
+	// changed, the strongest of those that fired. Running it is a change that
+	// fires triggers in turn.
+	var fired []string
 	for _, src := range ch.TriggeredBy {
 		if changed[src] {
-			changed[addr] = true
-			c.Ignored = it.settled
-			defer func() { c.Ignored = nil }()
-			return t.Trigger(c, it.spec)
+			fired = append(fired, it.fires[src])
 		}
 	}
-	return nil
+	if len(fired) == 0 {
+		return nil
+	}
+	changed[addr] = true
+	c.Ignored = it.settled
+	defer func() { c.Ignored = nil }()
+	return t.Trigger(c, it.spec, t.StrongestAction(fired...))
 }
 
 // create makes the resource of an item exist, or adopts it, and records it.
@@ -592,18 +597,19 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		keepIgnored(it.res.Lifecycle, live, prev, it.desired)
 	}
 	st.Resources[it.res.Address()] = &state.Record{
-		Address:     it.res.Address(),
-		Type:        it.res.Type,
-		ID:          it.id,
-		Ownership:   own,
-		Provider:    it.typ.Provider,
-		Spec:        it.stored,
-		Observed:    live,
-		Data:        data,
-		DependsOn:   deps(it.res),
-		TriggeredBy: it.res.TriggeredBy,
-		Lifecycle:   it.res.Lifecycle,
-		Serial:      serial,
+		Address:        it.res.Address(),
+		Type:           it.res.Type,
+		ID:             it.id,
+		Ownership:      own,
+		Provider:       it.typ.Provider,
+		Spec:           it.stored,
+		Observed:       live,
+		Data:           data,
+		DependsOn:      deps(it.res),
+		TriggeredBy:    it.res.TriggeredBy,
+		TriggerActions: it.res.TriggerActions,
+		Lifecycle:      it.res.Lifecycle,
+		Serial:         serial,
 	}
 	return errors.Join(err, e.Store.Commit(st, it.res.Address()))
 }
@@ -630,7 +636,8 @@ func (e *Engine) refreshRecord(st *state.State, it *item) error {
 func refreshed(it *item) (state.Record, bool, error) {
 	rec := *it.rec
 	rec.Ownership = it.ownership
-	rec.Provider, rec.Spec, rec.DependsOn, rec.TriggeredBy, rec.Lifecycle = it.typ.Provider, it.stored, deps(it.res), it.res.TriggeredBy, it.res.Lifecycle
+	rec.Provider, rec.Spec, rec.DependsOn, rec.Lifecycle = it.typ.Provider, it.stored, deps(it.res), it.res.Lifecycle
+	rec.TriggeredBy, rec.TriggerActions = it.res.TriggeredBy, it.res.TriggerActions
 	rec.Observed = map[string]any{}
 	maps.Copy(rec.Observed, it.live)
 	keepIgnored(it.res.Lifecycle, rec.Observed, it.rec.Observed, it.desired)
