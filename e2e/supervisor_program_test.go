@@ -665,11 +665,11 @@ supervisor_program "x" {
 			t.Fatal("not restarted")
 		}
 		// Both in one apply: one restart, and no signal.
-		step(cfg("3", "3", "4", "3", ""), "file.restarted:update file.restarts:update file.signaled:update file.signals:update"+x, "start\n")
+		step(cfg("3", "3", "4", "3", ""), "file.signaled:update file.restarted:update file.signals:update file.restarts:update"+x, "start\n")
 
 		// Not running: a trigger does nothing.
 		h.apply(cfg("3", "3", "4", "3", "running = false"))
-		step(cfg("4", "4", "4", "3", "running = false"), "file.restarted:update file.signaled:update"+x, "")
+		step(cfg("4", "4", "4", "3", "running = false"), "file.signaled:update file.restarted:update"+x, "")
 		if got := h.programStates("tend-trigger"); !slices.Equal(got, []string{"STOPPED"}) {
 			t.Fatalf("states: %q", got)
 		}
