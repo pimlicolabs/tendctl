@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -249,8 +250,12 @@ func TestEditFile(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "f")
 		write(t, path, "a\n", 0o640)
-		// Giving the new file its owner clears setgid.
-		const mode = 0o640 | os.ModeSetgid
+		// Giving the new file its owner clears setgid, and on macOS so does
+		// writing to it as another user than root.
+		mode := 0o640 | os.ModeSetgid
+		if runtime.GOOS == "darwin" && os.Getuid() != 0 {
+			mode = 0o640
+		}
 		if err := os.Chmod(path, mode); err != nil {
 			t.Fatal(err)
 		}
@@ -716,15 +721,16 @@ func TestWalkTreeSkipsVanishedEntries(t *testing.T) {
 		t.Errorf("visited %q,\nwant %q", got, want)
 	}
 
-	// Other errors, and root vanishing, are errors.
+	// Other errors are errors.
 	boom := errors.New("boom")
 	if err := walkTree(c, root, func(treeEntry) error { return boom }); err != boom {
 		t.Errorf("visit's error: %v", err)
 	}
+	// So is root vanishing, but macOS lists a directory that is gone as empty.
 	err = walkTree(c, root, func(treeEntry) error {
 		return os.RemoveAll(root)
 	})
-	if !errors.Is(err, fs.ErrNotExist) {
+	if runtime.GOOS != "darwin" && !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("root gone: %v", err)
 	}
 }

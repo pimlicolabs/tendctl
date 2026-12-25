@@ -47,6 +47,10 @@ func opened(t *testing.T, path string) *os.File {
 	return f
 }
 
+func attrCtx() *resource.Ctx {
+	return &resource.Ctx{Context: context.Background()}
+}
+
 func with(path string, do func(f *os.File) error) error {
 	f, err := os.Open(path)
 	if err != nil {
