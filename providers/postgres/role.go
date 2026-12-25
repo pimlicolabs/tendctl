@@ -35,11 +35,8 @@ func (s *roleSpec) Normalize() error {
 	if s.Login == nil {
 		s.Login = new(true)
 	}
-	if s.Port == nil {
-		s.Port = new(defaultPort)
-	}
-	if *s.Port < 1 || *s.Port > 65535 {
-		return fmt.Errorf("port %d: use 1 to 65535", *s.Port)
+	if err := checkPort(&s.Port); err != nil {
+		return err
 	}
 	for _, r := range s.MemberOf {
 		if err := checkName("member_of", r); err != nil {
@@ -73,17 +70,16 @@ type role struct{}
 // Role is the postgres_role type.
 var Role = resource.Define[roleSpec, roleObserved, struct{}](
 	"postgres_role",
-	"A role, that is a user or a group, of a PostgreSQL server on the host. tend reaches the server as the user postgres through its local socket. While none runs there, the role counts as absent, so one apply can install the server and create the role: list its service in depends_on. A role that still owns something, or has privileges on it, is not removed: the plan fails and names what that is.",
+	"A role, that is a user or a group, of a PostgreSQL server on the host. tend reaches the server as the user postgres through its local socket. While none runs there, the role counts as absent, so one apply can install the server and create the role: list its service in depends_on. A role that still owns something, or has privileges on it, is not removed: the plan fails and names what that is. What it has in a postgres_database that leaves with it goes along.",
 	false,
 	role{},
 )
 
-func (role) ID(s *roleSpec) string {
-	if *s.Port != defaultPort {
-		return fmt.Sprintf("%s on port %d", s.Name, *s.Port)
-	}
-	return s.Name
-}
+// DeleteLast: a role is not dropped while it owns a database, which can leave
+// in the same apply or get another owner in it.
+func (role) DeleteLast() {}
+
+func (role) ID(s *roleSpec) string { return serverID(s.Name, *s.Port) }
 
 func (role) Read(c *resource.Ctx, s *roleSpec) (o roleObserved, exists bool, err error) {
 	var live struct {
@@ -235,12 +231,27 @@ where u.rolname = %s and g.rolname in (%s);`, literal(s.Name), strings.Join(list
 }
 
 func (role) Delete(c *resource.Ctx, s *roleSpec, _ struct{}) error {
-	_, err := psql(c, *s.Port, "postgres", "drop role if exists "+ident(s.Name)+";")
-	if err != nil && (resource.CommandMissing(err) || resource.UserMissing(err)) {
-		c.Logf("PostgreSQL is not installed any more: there is no role to drop")
-		return nil
+	// Nothing orders a role that has something in a database without being its
+	// owner in the config. The plan deletes that too: it goes first.
+	for _, db := range *leaving(c) {
+		if *db.Port != *s.Port {
+			continue
+		}
+		var has bool
+		if _, err := query(c, *s.Port, "postgres", fmt.Sprintf(`
+select to_json(true) from pg_shdepend d
+  join pg_database b on b.oid = d.dbid or d.classid = 'pg_database'::regclass and b.oid = d.objid
+where d.refclassid = 'pg_authid'::regclass and b.datname = %s
+  and d.refobjid = (select oid from pg_authid where rolname = %s) limit 1;`, literal(db.Name), literal(s.Name)), &has); err != nil && !errors.Is(err, errNoServer) {
+			return err
+		}
+		if has {
+			if err := (database{}).Delete(c, db, struct{}{}); err != nil {
+				return err
+			}
+		}
 	}
-	return err
+	return drop(c, *s.Port, "role", s.Name)
 }
 
 // held is what keeps PostgreSQL from dropping a role, in one database or, with
@@ -257,17 +268,13 @@ func (t role) CheckRemovals(c *resource.Ctx, specs []*roleSpec) ([]resource.Remo
 	out := make([]resource.RemovalCheck, len(specs))
 	for i, s := range specs {
 		names, err := t.holds(c, s)
-		switch {
-		case errors.Is(err, errNoServer) && !resource.CommandMissing(err) && !resource.UserMissing(err):
-			out[i] = resource.RemovalCheck{OrForget: true, Problem: fmt.Sprintf(
-				"PostgreSQL has to run to drop the role %s, and none answers on port %d: start it.", s.Name, *s.Port)}
-		case errors.Is(err, errNoServer): // Delete has nothing to do
-		case err != nil:
-			return nil, err
-		case len(names) > 0:
+		if len(names) > 0 {
 			out[i] = resource.RemovalCheck{OrForget: true, Problem: fmt.Sprintf(
 				"PostgreSQL does not drop the role %s while there is\n  %s\nIn each of these databases, give what it owns to another role with\n  REASSIGN OWNED BY %s TO <role>;\nand then take its privileges away with\n  DROP OWNED BY %[3]s;",
 				s.Name, strings.Join(names, "\n  "), ident(s.Name))}
+		}
+		if out[i], err = checkServer(out[i], err, "role "+s.Name, *s.Port); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
@@ -275,9 +282,34 @@ func (t role) CheckRemovals(c *resource.Ctx, specs []*roleSpec) ([]resource.Remo
 
 // holds lists what keeps the role from being dropped.
 func (role) holds(c *resource.Ctx, s *roleSpec) ([]string, error) {
-	// Rows of the role's own memberships go with it.
+	// Rows of the role's own memberships go with it, and so does what it has
+	// in, or on, a database that the same plan deletes. One that the plan
+	// gives to another role is not the role's by then.
+	var gone []string
+	for _, db := range *leaving(c) {
+		if *db.Port == *s.Port {
+			gone = append(gone, literal(db.Name))
+		}
+	}
+	var owned []string
+	if _, err := query(c, *s.Port, "postgres", fmt.Sprintf(`
+select coalesce(json_agg(datname::text), '[]') from pg_database
+where datdba = (select oid from pg_authid where rolname = %s);`, literal(s.Name)), &owned); err != nil {
+		return nil, err
+	}
+	var given []string
+	for _, name := range owned {
+		if owner := *resource.RunValue[string](c, ownerKey(&databaseSpec{Name: name, Port: s.Port})); owner != "" && owner != s.Name {
+			given = append(given, literal(name))
+		}
+	}
 	where := fmt.Sprintf(`d.refclassid = 'pg_authid'::regclass
-  and d.refobjid = (select oid from pg_authid where rolname = %s)`, literal(s.Name))
+  and d.refobjid = (select oid from pg_authid where rolname = %s)
+  and not exists (select from pg_database gone where gone.datname::text = any(array[%s]::text[])
+    and (d.dbid = gone.oid or d.classid = 'pg_database'::regclass and d.objid = gone.oid))
+  and not exists (select from pg_database given where given.datname::text = any(array[%s]::text[])
+    and d.deptype = 'o' and d.classid = 'pg_database'::regclass and d.objid = given.oid)`,
+		literal(s.Name), strings.Join(gone, ", "), strings.Join(given, ", "))
 	var held []held
 	if _, err := query(c, *s.Port, "postgres", `
 select coalesce(json_agg(h order by h.database), '[]') from (

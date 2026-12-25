@@ -20,7 +20,7 @@ var groups = []struct {
 	{"System", []string{"hostname", "hosts_entry", "timezone", "locale", "system_locale", "sysctl", "kernel_module", "mount", "swap_file"}},
 	{"Firewall and SELinux", []string{"firewall", "firewall_port", "selinux_boolean", "selinux_file_context", "selinux_port"}},
 	{"Docker", []string{"docker_compose", "docker_container", "docker_image", "docker_network", "docker_volume", "docker_login", "docker_plugin"}},
-	{"PostgreSQL", []string{"postgres_role"}},
+	{"PostgreSQL", []string{"postgres_role", "postgres_database"}},
 }
 
 // typeGroup is a group with its types' documentation.
