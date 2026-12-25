@@ -1118,7 +1118,7 @@ supervisor_program "sleep" {
 		dir := filepath.Dir(path)
 		h.sh("mv " + dir + " " + dir + ".tend-moved")
 		err = supervisorApplyErr(h, g)
-		if want := "parent directory " + dir + " does not exist: create it first, with a directory resource in depends_on"; err == nil || !strings.Contains(err.Error(), want) {
+		if want := "the parent directory of " + path + " does not exist: create it first, with a directory resource in depends_on"; err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("got %v, want %q", err, want)
 		}
 		if h.exists(dir) {

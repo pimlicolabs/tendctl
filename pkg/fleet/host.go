@@ -31,8 +31,9 @@ func (h *Host) Reached(show bool) string {
 	return h.SSH
 }
 
-// hide returns err without what is not printed of how the host is reached.
-func (h *Host) hide(err error) error { return secret.New(h.secrets...).Error(err) }
+// Hide returns err, of a run on the host, without what is not printed of how the
+// host is reached.
+func (h *Host) Hide(err error) error { return secret.New(h.secrets...).Error(err) }
 
 // Target returns the target that reaches the host. It connects to nothing yet.
 // Its error does not name the host.
@@ -47,6 +48,7 @@ func (h *Host) Target(o Options) (target.Target, error) {
 	}
 	// ssh takes the first value that it is given for most options.
 	r.Transport = &target.SSH{Destination: h.SSH, Options: slices.Concat(h.sshOptions, o.SSHOptions), Dir: h.fleet.dir}
+	r.HideClient = h.optionsHidden && !o.Reveal
 	r.SudoPassword = o.SudoPassword
 	if h.sudoPassword != nil {
 		r.SudoPassword = *h.sudoPassword

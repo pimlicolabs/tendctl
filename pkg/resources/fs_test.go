@@ -101,9 +101,9 @@ func TestCheckParent(t *testing.T) {
 	}{
 		{filepath.Join(dir, "x"), ""},
 		{filepath.Join(dir, "link", "x"), ""},
-		{filepath.Join(dir, "missing", "x"), fmt.Sprintf("parent directory %s/missing does not exist: create it first, with a directory resource in depends_on", dir)},
-		{filepath.Join(dir, "missing", "deeper", "x"), fmt.Sprintf("parent directory %s/missing/deeper does not exist: create it first, with a directory resource in depends_on", dir)},
-		{filepath.Join(dir, "file", "x"), fmt.Sprintf("parent directory %s/file does not exist: create it first, with a directory resource in depends_on", dir)},
+		{filepath.Join(dir, "missing", "x"), fmt.Sprintf("the parent directory of %s/missing/x does not exist: create it first, with a directory resource in depends_on", dir)},
+		{filepath.Join(dir, "missing", "deeper", "x"), fmt.Sprintf("the parent directory of %s/missing/deeper/x does not exist: create it first, with a directory resource in depends_on", dir)},
+		{filepath.Join(dir, "file", "x"), fmt.Sprintf("the parent directory of %s/file/x does not exist: create it first, with a directory resource in depends_on", dir)},
 	} {
 		err := checkParent(tc.path)
 		if (err == nil) != (tc.err == "") || (err != nil && err.Error() != tc.err) {

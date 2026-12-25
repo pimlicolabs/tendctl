@@ -323,14 +323,14 @@ debconf: DbDriver "passwords" warning: rename failed: Not a directory
 `
 
 func TestSaveError(t *testing.T) {
-	if err := saveError("debconf-set-selections", ""); err != nil {
+	if err := saveError(&resource.Ctx{}, "debconf-set-selections", ""); err != nil {
 		t.Error(err)
 	}
 	// A frontend's fallback notes are no database warnings.
-	if err := saveError("perl", "debconf: unable to initialize frontend: Dialog\ndebconf: falling back to frontend: Readline\n0\n"); err != nil {
+	if err := saveError(&resource.Ctx{}, "perl", "debconf: unable to initialize frontend: Dialog\ndebconf: falling back to frontend: Readline\n0\n"); err != nil {
 		t.Error(err)
 	}
-	err := saveError("debconf-set-selections", dcSaveWarnings)
+	err := saveError(&resource.Ctx{}, "debconf-set-selections", dcSaveWarnings)
 	want := `debconf-set-selections: debconf: DbDriver "passwords" warning: could not write /var/cache/debconf/passwords.dat-new: Is a directory
 debconf: DbDriver "passwords" warning: rename failed: Not a directory`
 	if err == nil || err.Error() != want {

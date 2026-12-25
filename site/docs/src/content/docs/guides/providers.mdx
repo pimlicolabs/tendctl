@@ -113,6 +113,10 @@ Only the attributes meant for secrets work this way, such as `password`, or
 `secret_env` of a `docker_container`. Plans show the others, unless they hold a
 [sensitive value](/docs/guides/secrets-and-data/#secrets), and state has that in clear.
 
+When psql or docker fails for a resource with a secret, the error leaves out what it
+printed. On a terminal, `tend apply --show-sensitive` [shows
+it](/docs/guides/secrets-and-data/#when-a-command-fails).
+
 ## Stop using a provider
 
 Delete the `provider` block together with its resources, and the next apply

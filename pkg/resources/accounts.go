@@ -64,7 +64,7 @@ func getentEntry(c *resource.Ctx, db, key string, fields int) (f []string, exist
 	}
 	f, err = parseEntry(db, key, out, fields)
 	if err != nil {
-		return nil, false, err
+		return nil, false, c.Misread("getent", err)
 	}
 	return f, true, nil
 }

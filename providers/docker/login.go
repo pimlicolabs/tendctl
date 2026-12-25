@@ -118,7 +118,7 @@ func credentials(c *resource.Ctx, s *loginSpec, raw []byte) (username, password 
 	if helper != "" {
 		out, err := c.Output(resource.Command{Name: "docker-credential-" + helper, Args: []string{"get"}, Stdin: s.key(), User: s.User})
 		if err != nil {
-			if strings.Contains(err.Error(), "credentials not found") {
+			if strings.Contains(resource.Printed(err), "credentials not found") {
 				err = nil
 			}
 			return "", "", false, err

@@ -57,9 +57,9 @@ func crontabListError(err error) error {
 		return errNoCrontab
 	case !errors.As(err, &exit) || exit.ExitCode() != 1:
 		return err
-	case strings.Contains(err.Error(), "no crontab for "):
+	case strings.Contains(resource.Printed(err), "no crontab for "):
 		return nil
-	case strings.Contains(err.Error(), "cannot use this program"):
+	case strings.Contains(resource.Printed(err), "cannot use this program"):
 		// Debian's cron: /etc/cron.allow or /etc/cron.deny binds root's -u.
 		return errDenied
 	}

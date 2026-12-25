@@ -202,7 +202,7 @@ func (h *Host) takeSSHOptions(own gives) {
 	}
 	for _, o := range append(given, h.fleet.groups[all].sshOptions) {
 		h.sshOptions = append(h.sshOptions, o.args...)
-		h.secrets = append(h.secrets, o.secrets...)
+		h.optionsHidden = h.optionsHidden || o.hidden
 		if o.lack != "" {
 			h.lacks = append(h.lacks, o.lack)
 		}

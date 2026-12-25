@@ -84,7 +84,7 @@ func planCmd() *cobra.Command {
 	f.addTarget(cmd)
 	f.addFleet(cmd)
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the plan as JSON, which apply --plan takes; with a fleet file, those of all hosts")
-	f.addReveal(cmd, "in clear, and the diffs of files that hold one")
+	f.addReveal(cmd, "in clear, the diffs of files that hold one, and what a program printed for a resource with one")
 	cmd.Flags().BoolVar(&detailed, "detailed-exitcode", false, "exit 2 when an apply has something to do")
 	return cmd
 }
@@ -147,7 +147,7 @@ func applyCmd() *cobra.Command {
 	f.addTarget(cmd)
 	f.addFleet(cmd)
 	cmd.Flags().BoolVar(&f.keepGoing, "keep-going", false, "with a fleet file: start the remaining hosts also after one has failed")
-	f.addReveal(cmd, "in clear in the plan, and the diffs of files that hold one")
+	f.addReveal(cmd, "in clear, the diffs of files that hold one, and what a program printed for a resource with one")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "apply without asking")
 	cmd.Flags().StringVar(&planFile, "plan", "", "apply exactly this plan, saved by plan --json, without asking; exit 4 if the host now plans differently; with a fleet file, this holds for each host in it")
 	return cmd

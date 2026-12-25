@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -225,12 +226,13 @@ func fetchOnce(c *resource.Ctx, s *DownloadSpec) (at placed, retry bool, err err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return at, true, fmt.Errorf("GET %s: %w", s.URL, withoutURL(err))
+		return at, true, fmt.Errorf("GET %s: %w", s.URL, c.Conceal("no answer", withoutURL(err)))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return at, resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests,
-			fmt.Errorf("GET %s: %s", s.URL, resp.Status)
+			// Not resp.Status: its text is the server's, which can quote the URL.
+			fmt.Errorf("GET %s: %d %s", s.URL, resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 	e, err := walkTo(s.Path)
 	if err != nil {
@@ -248,6 +250,9 @@ func fetchOnce(c *resource.Ctx, s *DownloadSpec) (at placed, retry bool, err err
 	defer tmp.Close()
 	h := sha256.New()
 	if _, err := io.Copy(io.MultiWriter(tmp, h), resp.Body); err != nil {
+		if _, ours := errors.AsType[*fs.PathError](err); !ours {
+			err = c.Conceal("the answer broke off", err) // it can name the server
+		}
 		return at, true, fmt.Errorf("GET %s: %w", s.URL, named(err, s.Path))
 	}
 	if sum := hex.EncodeToString(h.Sum(nil)); s.SHA256 != "" && sum != s.SHA256 {

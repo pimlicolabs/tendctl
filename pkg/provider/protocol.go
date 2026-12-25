@@ -32,6 +32,9 @@ type request struct {
 	// Spec is as in the config, or, for delete, as in the state.
 	Spec json.RawMessage `json:"spec,omitempty"`
 	Data json.RawMessage `json:"data,omitempty"`
+	// HideOutput and ShowOutput are resource.Ctx's.
+	HideOutput bool `json:"hide_output,omitempty"`
+	ShowOutput bool `json:"show_output,omitempty"`
 	// Files has the content of the files that the spec's HostFile attributes
 	// name, by path, where the config gives it: resource.Ctx.Files.
 	Files map[string][]byte `json:"files,omitempty"`

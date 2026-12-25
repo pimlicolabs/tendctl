@@ -416,7 +416,7 @@ func (p pnpm) commands(c *resource.Ctx, g pnpmGlobal) (pnpmGlobal, error) {
 	}
 	dir := strings.TrimSpace(out)
 	if !filepath.IsAbs(dir) || strings.Contains(dir, "\n") {
-		return g, fmt.Errorf("pnpm bin --global printed %q, not a directory", out)
+		return g, fmt.Errorf("pnpm bin --global printed %q, not a directory", c.Shown(out))
 	}
 	g.BinDir, g.Bins = dir, bins
 	for _, cmd := range slices.Sorted(maps.Keys(bins)) {
@@ -483,7 +483,8 @@ func (p pnpm) listAll(c *resource.Ctx) (map[string]pnpmGlobal, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parsePnpmList(out)
+	pkgs, err := parsePnpmList(out)
+	return pkgs, c.Misread("pnpm", err)
 }
 
 // manifest reads the package.json of the package in dir, as pnpm printed

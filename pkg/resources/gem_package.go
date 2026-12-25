@@ -331,7 +331,8 @@ func gemProbe(c *resource.Ctx, sc scope, s *GemPackageSpec, source string) (gemS
 	if err != nil {
 		return gemState{}, err
 	}
-	return parseGemProbe(out)
+	st, err := parseGemProbe(out)
+	return st, c.Misread("ruby", err)
 }
 
 // gemMissing reports whether err says that Ruby or RubyGems is missing.
@@ -766,7 +767,8 @@ func gemEntries(c *resource.Ctx, sc scope, st gemState) ([]gemEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseGemEntries(out)
+	entries, err := parseGemEntries(out)
+	return entries, c.Misread("ruby", err)
 }
 
 // parseGemEntries reads gemEntriesScript's output, skipping lines that are
@@ -977,7 +979,7 @@ func (gemImpl) Delete(c *resource.Ctx, s *GemPackageSpec, _ struct{}) error {
 	if err == nil {
 		c.Logf("gem uninstall %s %s", s.Name, s.Version)
 		_, err = c.Run(gemUninstallCommand(sc, st, s.Name, s.Version, false))
-		if err != nil && strings.Contains(err.Error(), "Gem::DependencyRemovalException") {
+		if err != nil && strings.Contains(resource.Printed(err), "Gem::DependencyRemovalException") {
 			c.Logf("%s", gemKeepLog(s.Name, s.Version, st.Dependents))
 			err = nil
 		} else if err == nil {

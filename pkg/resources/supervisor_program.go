@@ -732,7 +732,7 @@ func (l supervisorLayout) load(c *resource.Ctx, name string, st groupStatus) (re
 	}
 	out, err := l.ctl(c, "update", name)
 	if err != nil {
-		return false, updateError(name, out, err)
+		return false, updateError(c, name, out, err)
 	}
 	return loadedAnew(name, out), nil
 }
@@ -875,9 +875,9 @@ func (l supervisorLayout) converge(c *resource.Ctx, s *SupervisorProgramSpec, re
 var cantReread = regexp.MustCompile(`CANT_REREAD: (.*)["']>: file: `)
 
 // updateError explains a failed supervisorctl update <name>.
-func updateError(name, out string, err error) error {
+func updateError(c *resource.Ctx, name, out string, err error) error {
 	if m := cantReread.FindStringSubmatch(out); m != nil {
-		return fmt.Errorf("supervisord rejects its configuration: %s", m[1])
+		return fmt.Errorf("supervisord rejects its configuration: %s", c.Shown(m[1]))
 	}
 	if noSuchGroup(out, name) {
 		return fmt.Errorf("supervisord has no group %s: a [group:x] section in another file lists it in its programs; remove it there", name)

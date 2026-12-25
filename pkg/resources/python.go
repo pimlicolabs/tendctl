@@ -244,7 +244,7 @@ func probePython(c *resource.Ctx, python, user string) (version string, err erro
 		return "", err
 	}
 	version, _, err = parseProbe(python, out)
-	return version, err
+	return version, c.Misread(python, err)
 }
 
 // probeInterpreter is probePython that also returns what a venv built on
@@ -257,7 +257,7 @@ func probeInterpreter(c *resource.Ctx, python, user string) (version, home, exec
 	}
 	lines, err := probeLines(python, out, 3)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", c.Misread(python, err)
 	}
 	version, home, executable = lines[0], lines[1], lines[2]
 	if real, err := filepath.EvalSymlinks(home); err == nil {

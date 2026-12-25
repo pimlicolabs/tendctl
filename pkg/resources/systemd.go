@@ -115,7 +115,7 @@ func (s *SystemdServiceSpec) systemctl(c *resource.Ctx, args ...string) (string,
 func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
 	args := []string{"show", s.Name, "-p", "LoadState,UnitFileState,ActiveState,Type,FragmentPath,NeedDaemonReload"}
 	out, err := s.systemctl(c, args...)
-	if err != nil && s.User == "" && strings.Contains(err.Error(), "Access denied") {
+	if err != nil && s.User == "" && strings.Contains(resource.Printed(err), "Access denied") {
 		if err := daemonReload(c); err != nil {
 			return nil, err
 		}

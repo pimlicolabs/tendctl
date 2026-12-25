@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/secret"
+	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
 const hunter = "hunter2-Secret"
@@ -159,13 +160,12 @@ func TestSensitiveInErrorsOfConfigs(t *testing.T) {
 func TestSensitiveDestination(t *testing.T) {
 	t.Setenv("DEST", "me@"+hunter)
 	for src, want := range map[string]struct{ shown, clear, err string }{
-		"ssh = sensitive(\"me@" + hunter + "\")":                {"(sensitive)", "me@" + hunter, "ssh (sensitive): no (sensitive)"},
-		"ssh = sensitive(\"ssh://me@" + hunter + ":2\")":        {"(sensitive)", "ssh://me@" + hunter + ":2", "ssh me@(sensitive): no (sensitive)"},
-		"ssh = env(\"DEST\")":                                   {"(from the environment)", "(from the environment)", "ssh (sensitive): no (sensitive)"},
-		"container = sensitive(\"" + hunter + "\")":             {"(sensitive)", "container " + hunter, "ssh me@(sensitive): no (sensitive)"},
-		"ssh_options = [\"-o\", sensitive(\"" + hunter + "\")]": {"web-1", "web-1", "ssh me@(sensitive): no (sensitive)"},
-		"sudo_password = sensitive(\"" + hunter + "\")":         {"web-1", "web-1", "ssh me@(sensitive): no (sensitive)"},
-		"sudo_password = sensitive(\"\")":                       {"web-1", "web-1", "ssh me@" + hunter + ": no " + hunter},
+		"ssh = sensitive(\"me@" + hunter + "\")":         {"(sensitive)", "me@" + hunter, "ssh (sensitive): no (sensitive)"},
+		"ssh = sensitive(\"ssh://me@" + hunter + ":2\")": {"(sensitive)", "ssh://me@" + hunter + ":2", "ssh (sensitive): no (sensitive)"},
+		"ssh = env(\"DEST\")":                            {"(from the environment)", "(from the environment)", "ssh (sensitive): no (sensitive)"},
+		"container = sensitive(\"" + hunter + "\")":      {"(sensitive)", "container " + hunter, "ssh me@(sensitive): no (sensitive)"},
+		"sudo_password = sensitive(\"" + hunter + "\")":  {"web-1", "web-1", "ssh me@(sensitive): no (sensitive)"},
+		"sudo_password = sensitive(\"\")":                {"web-1", "web-1", "ssh me@" + hunter + ": no " + hunter},
 	} {
 		write(t, map[string]string{"web/main.hcl": ""})
 		h := loaded(t, "host \"web-1\" {\n config = [\"./web\"]\n "+src+"\n}").Hosts[0]
@@ -175,14 +175,34 @@ func TestSensitiveDestination(t *testing.T) {
 		if got := h.Reached(true); got != want.clear {
 			t.Errorf("%s: reached %s", src, got)
 		}
-		if got := h.hide(errors.New("ssh me@" + hunter + ": no " + hunter)); got.Error() != want.err {
+		if got := h.Hide(errors.New("ssh me@" + hunter + ": no " + hunter)); got.Error() != want.err {
 			t.Errorf("%s: %s", src, got)
 		}
 	}
-	// ssh writes a host in lower case, and quotes a part of an option.
-	h := loaded(t, "host \"web-1\" {\n config = [\"./web\"]\n ssh = sensitive(\"me@Hunter2.Example\")\n ssh_options = [sensitive(\"-oKexAlgorithms=hunter3,hunter4\")]\n}").Hosts[0]
-	if got := h.hide(errors.New("ssh hunter2.example: bad \"hunter3\", 'hunter3,hunter4'")).Error(); strings.Contains(got, "hunter") {
+	// ssh writes a host in lower case.
+	h := loaded(t, "host \"web-1\" {\n config = [\"./web\"]\n ssh = sensitive(\"me@Hunter2.Example\")\n}").Hosts[0]
+	if got := h.Hide(errors.New("ssh hunter2.example: no")).Error(); got != "ssh (sensitive): no" {
 		t.Error(got)
+	}
+	// What ssh writes is hidden when an option is, and shown when asked for.
+	t.Setenv("KEY", "/k")
+	for src, hidden := range map[string]bool{
+		`ssh_options = ["-p", "2"]`:                   false,
+		`ssh_options = ["-i", sensitive("~/.ssh/k")]`: true,
+		`ssh_options = ["-i", env("KEY")]`:            true,
+		`ssh_options = ["-oHostName=${env("KEY")}"]`:  true,
+		`ssh_options = sensitive(["-i", "~/.ssh/k"])`: true,
+	} {
+		h := loaded(t, "host \"web-1\" {\n config = [\"./web\"]\n ssh = \"me@h\"\n "+src+"\n}").Hosts[0]
+		for _, reveal := range []bool{false, true} {
+			r, err := h.Target(Options{Reveal: reveal})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := r.(*target.Remote).HideClient; got != (hidden && !reveal) {
+				t.Errorf("%s, reveal %v: hides %v", src, reveal, got)
+			}
+		}
 	}
 	// Each phase hides them.
 	r, hosts := run(t, 1, Options{})

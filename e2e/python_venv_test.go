@@ -482,7 +482,7 @@ python_venv "app" {
 
 		// A missing parent is not created.
 		err = pvApplyErr(h, venv("/opt/tend-noparent/venv", "python3"))
-		if err == nil || !strings.Contains(err.Error(), "parent directory /opt/tend-noparent does not exist: create it first, with a directory resource in depends_on") {
+		if err == nil || !strings.Contains(err.Error(), "the parent directory of /opt/tend-noparent/venv does not exist: create it first, with a directory resource in depends_on") {
 			t.Fatalf("err = %v", err)
 		}
 		if h.exists("/opt/tend-noparent") {

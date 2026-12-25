@@ -33,7 +33,7 @@ func retryBusy(c *resource.Ctx, wait time.Duration, run func(left time.Duration)
 		}
 		if !seen[reason] {
 			seen[reason] = true
-			c.Logf("waiting: %s", reason)
+			c.Logf("waiting: %s", c.Shown(reason))
 		}
 		select {
 		case <-c.Done():
