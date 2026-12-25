@@ -296,7 +296,7 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 			}
 			line += ": " + removal(c.Action, c.Setting)
 		case c.Action == engine.Trigger:
-			line += ", triggered by " + strings.Join(c.TriggeredBy, ", ")
+			line += ", " + triggered(c)
 		}
 		if c.Absent && c.Action != engine.Move {
 			if len(c.Diff)+len(c.Takes) > 0 {
@@ -309,7 +309,7 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 			line += ", moved from " + c.MovedFrom
 		}
 		if c.Action != engine.Trigger && len(c.TriggeredBy) > 0 {
-			line += ", also triggered by " + strings.Join(c.TriggeredBy, ", ")
+			line += ", also " + triggered(c)
 		}
 		fmt.Fprintln(w, line)
 		if len(c.Takes) > 0 {
@@ -331,6 +331,16 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 		}
 	}
 	fmt.Fprintf(w, "\nPlan: %s.\n", strings.Join(counts, ", "))
+}
+
+// triggered says what triggers c, and which action that runs, when the type has
+// several: "reload, triggered by file.site".
+func triggered(c engine.Change) string {
+	by := "triggered by " + strings.Join(c.TriggeredBy, ", ")
+	if c.TriggerAction != "" {
+		return c.TriggerAction + ", " + by
+	}
+	return by
 }
 
 // removal says what happens to a resource that leaves the config.

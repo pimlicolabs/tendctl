@@ -24,7 +24,9 @@ config has to declare.
 ## Attributes
 
 {{if .Attributes}}It also takes{{else}}It has none of its own, only {{end}} the [meta-arguments](/docs/reference/meta-arguments/) every resource takes
-{{- if .Triggerable}}, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by){{else}}, except
+{{- if .TriggerActions}}, except
+[`triggered_by`](/docs/reference/meta-arguments/#triggered_by): each of its [trigger actions](#trigger-actions) has
+an argument of its own{{else if .Triggerable}}, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by){{else}}, except
 [`triggered_by`](/docs/reference/meta-arguments/#triggered_by): it has no trigger action{{end}}.
 {{range .Attributes}}
 <Attribute type="{{.Type}}"{{if .Required}} required{{end}}>
@@ -34,7 +36,23 @@ config has to declare.
 {{text .Doc}}
 
 </Attribute>
-{{end}}
+{{end}}{{if .TriggerActions}}
+## Trigger actions
+
+What a change to another resource does to this one: list that resource in the
+argument of the action, or name the action in its
+[`triggers`](/docs/reference/meta-arguments/#triggers). When several fire in one
+apply, only the last of them in this order runs, once: it does everything that
+those before it do.
+{{$type := .Name}}{{range .TriggerActions}}
+<Attribute type="list of resources">
+
+### `{{.Argument}}`
+
+{{text .Doc}} In `triggers`: `{{$type}}.<name>.{{.Name}}`.
+
+</Attribute>
+{{end}}{{end}}
 ## Observed attributes
 {{if .Observed}}
 What plans compare with the host, and the names

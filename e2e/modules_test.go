@@ -872,16 +872,15 @@ module "site" {
   name      = each.key
   text      = each.value
   sites_dir = module.`+call+`.sites_dir
-  triggers  = [module.`+call+`.service]
+  triggers  = module.`+call+`.service.reload
 }`, "modules/site/main.hcl", siteModule, "modules/web/main.hcl", `
 directory "sites" {
   path = "/srv/tend-modules/sites"
 }
 
 systemd_service "web" {
-  name           = "tend-modules-web"
-  unit_file      = file("web.service")
-  trigger_action = "reload"
+  name      = "tend-modules-web"
+  unit_file = file("web.service")
 }
 
 output "sites_dir" { value = directory.sites.path }

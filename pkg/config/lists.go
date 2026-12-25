@@ -10,10 +10,11 @@ import (
 	"github.com/zclconf/go-cty/cty"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
-// target is what an entry of depends_on, triggered_by or triggers names, in
-// the scope of the list.
+// target is what an entry of depends_on, triggers or a list of what triggers a
+// resource names, in the scope of the list.
 type target struct {
 	// step names a resource block or a call: all its instances or copies, or
 	// with a key the one.
@@ -23,50 +24,146 @@ type target struct {
 	// output is one of the call's whose value is a resource, or nil for
 	// everything in the module.
 	output *output
+	// action is the trigger action that the entry is about, of a type with
+	// several: what follows the resource in triggers, or that of the list.
+	action string
 	rng    hcl.Range
 }
 
-// lists are the meta-arguments that list resources.
+// lists are the meta-arguments that list resources. triggeredBy holds those of
+// triggered_by, or of the arguments of the type's trigger actions.
 type lists struct {
 	dependsOn, triggeredBy, triggers []target
 }
 
-const notReference = `expected a resource reference, such as file.caddyfile or file.site["code"]`
+const (
+	notReference = `expected a resource reference, such as file.caddyfile or file.site["code"]`
+	notList      = notReference + `, or a list of them, such as [file.caddyfile, file.site["code"]]`
+)
 
-// lists reads the lists among the meta-arguments of what is called name. That
-// an instance exists is only known once everything is evaluated.
-func (s *scope) lists(name string, meta hcl.Attributes) (lists, hcl.Diagnostics) {
+// lists reads the lists among the meta-arguments of what is called name: a
+// resource of the type, or a call when that is nil. That an instance exists is
+// only known once everything is evaluated.
+func (s *scope) lists(name string, typ *resource.Type, meta hcl.Attributes) (lists, hcl.Diagnostics) {
 	var ls lists
 	var all hcl.Diagnostics
-	for _, list := range []struct {
-		name string
-		to   *[]target
-	}{{"depends_on", &ls.dependsOn}, {"triggered_by", &ls.triggeredBy}, {"triggers", &ls.triggers}} {
-		if a, ok := meta[list.name]; ok {
-			var diags hcl.Diagnostics
-			*list.to, diags = s.targets(a.Expr)
-			all = append(all, diags...)
+	read := func(argument string) []target {
+		a, ok := meta[argument]
+		if !ok {
+			return nil
+		}
+		ts, diags := s.targets(a.Expr, argument == "triggers")
+		all = append(all, diags...)
+		return ts
+	}
+	ls.dependsOn, ls.triggeredBy, ls.triggers = read("depends_on"), read("triggered_by"), read("triggers")
+	if typ != nil {
+		for _, a := range typ.TriggerActions() {
+			for _, t := range read(a.Argument) {
+				t.action = a.Name
+				ls.triggeredBy = append(ls.triggeredBy, t)
+			}
 		}
 	}
 	for _, t := range ls.triggers {
-		b := t.resource()
-		switch {
-		case b == nil:
-			all = append(all, errDiag(fmt.Sprintf("a module has no trigger action, so %s cannot trigger %s: name an output of it that is a resource%s", name, t, t.call.resourceOutputs()), &t.rng))
-		case !b.typ.Triggerable():
-			all = append(all, errDiag(fmt.Sprintf("%s resources have no trigger action, so %s cannot trigger %s; to react to its changes, list it in triggered_by", b.typ.Name, name, t), meta["triggers"].Expr.Range().Ptr()))
+		if err := t.notTriggered(name, typ); err != "" {
+			all = append(all, errDiag(err, &t.rng))
 		}
 	}
 	return ls, all
 }
 
+// notTriggered says why what is called name, a resource of the type or a call,
+// cannot have t in its triggers, or is "".
+func (t target) notTriggered(name string, typ *resource.Type) string {
+	b := t.resource()
+	if b == nil {
+		return fmt.Sprintf("a module has no trigger action, so %s cannot trigger %s: name an output of it that is a resource%s", name, t, t.call.resourceOutputs())
+	}
+	actions := b.typ.TriggerActions()
+	addr := t.String()
+	if t.block != nil && t.step.Keyed && t.block.forEach() == nil {
+		addr = t.block.name // as in x["reload"], with the action for a key
+	}
+	var each []string
+	for _, a := range actions {
+		each = append(each, addr+"."+a.Name)
+	}
+	switch {
+	case !b.typ.Triggerable():
+		msg := fmt.Sprintf("%s resources have no trigger action, so %s cannot trigger %s", b.typ.Name, name, t)
+		if typ != nil && typ.Triggerable() {
+			msg += "; to react to its changes, list it in " + strings.Join(triggerArguments(typ), " or ")
+		}
+		return msg
+	case t.action == "" && len(actions) > 0:
+		return fmt.Sprintf("%s resources have several trigger actions: say which one %s fires, with %s", b.typ.Name, name, strings.Join(each, " or "))
+	case t.action != "" && len(actions) == 0:
+		return fmt.Sprintf("%s resources have one trigger action, which has no name: write %s, without .%s", b.typ.Name, t, t.action)
+	case t.action != "" && !b.typ.HasTriggerAction(t.action):
+		return fmt.Sprintf("%s resources have no trigger action %q: write %s", b.typ.Name, t.action, strings.Join(each, " or "))
+	}
+	return ""
+}
+
+// triggerArguments names the arguments that list what triggers a resource of
+// the type.
+func triggerArguments(typ *resource.Type) []string {
+	if len(typ.TriggerActions()) == 0 {
+		return []string{"triggered_by"}
+	}
+	var out []string
+	for _, a := range typ.TriggerActions() {
+		out = append(out, a.Argument)
+	}
+	return out
+}
+
+// wrongArguments reports a triggered_by that the block's type does not take, and
+// the attributes that it no longer does.
+func (b *block) wrongArguments() hcl.Diagnostics {
+	var out hcl.Diagnostics
+	for _, a := range inOrder(b.meta.Attributes) {
+		instead, retired := b.typ.Retired()[a.Name]
+		switch {
+		case retired:
+			out = append(out, errDiag(fmt.Sprintf("%s no longer takes %s: %s", b.typ.Name, a.Name, instead), &a.NameRange))
+		case a.Name != "triggered_by":
+		case !b.typ.Triggerable():
+			out = append(out, errDiag(fmt.Sprintf("%s resources have no trigger action, so triggered_by does nothing", b.typ.Name), a.Expr.Range().Ptr()))
+		case len(b.typ.TriggerActions()) > 0:
+			var each []string
+			for _, act := range b.typ.TriggerActions() {
+				each = append(each, fmt.Sprintf("in %s to %s", act.Argument, act.Name))
+			}
+			out = append(out, errDiag(fmt.Sprintf("%s resources have several trigger actions, and triggered_by does not say which one to run: list each resource %s", b.typ.Name, strings.Join(each, ", or ")), &a.NameRange))
+		}
+	}
+	return out
+}
+
 // targets reads a list of references to resources, modules and outputs, such
-// as [file.caddyfile, file.site["code"], module.caddy, module.caddy.service].
-func (s *scope) targets(list hcl.Expression) ([]target, hcl.Diagnostics) {
-	exprs, diags := hcl.ExprList(list)
+// as [file.caddyfile, file.site["code"], module.caddy, module.caddy.service],
+// or one of them without brackets. Those of triggers can end in an action.
+func (s *scope) targets(list hcl.Expression, triggers bool) ([]target, hcl.Diagnostics) {
+	exprs, notOne := hcl.ExprList(list)
+	bare := notOne.HasErrors()
+	if bare {
+		exprs = []hcl.Expression{list}
+	}
+	var diags hcl.Diagnostics
 	var out []target
 	for _, e := range exprs {
 		t, err := s.target(e)
+		if err == notReference && bare {
+			err = notList
+		}
+		if err == "" && t.action != "" && !triggers {
+			err = fmt.Sprintf("%s is the resource: remove what follows it", t)
+			if b := t.resource(); b != nil && b.typ.HasTriggerAction(t.action) {
+				err = fmt.Sprintf("%s is the resource: remove .%s, which only an entry of triggers takes", t, t.action)
+			}
+		}
 		if err != "" {
 			diags = append(diags, errDiag(err, e.Range().Ptr()))
 			continue
@@ -92,13 +189,10 @@ func (s *scope) target(e hcl.Expression) (target, string) {
 	t := target{step: step, rng: e.Range()}
 	if step.Type != graph.ModuleType {
 		name := graph.Step{Type: step.Type, Name: step.Name}.String()
-		switch t.block = s.blocks[name]; {
-		case len(rest) > 0:
-			return target{}, notReference
-		case t.block == nil:
+		if t.block = s.blocks[name]; t.block == nil {
 			return target{}, "reference to undeclared resource " + name
 		}
-		return t, ""
+		return t.then(rest)
 	}
 	t.call = s.calls[step.Name]
 	if t.call == nil {
@@ -116,10 +210,22 @@ func (s *scope) target(e hcl.Expression) (target, string) {
 	case t.output == nil:
 		return target{}, t.call.noOutput(name.Name)
 	case t.output.target() == nil:
-		return target{}, fmt.Sprintf("%s is a value, not a resource: name an output that is a resource%s. depends_on and triggered_by also take %s, for all that is in the module", t, t.call.resourceOutputs(), step)
-	case len(rest) > 1:
+		return target{}, fmt.Sprintf("%s is a value, not a resource: name an output that is a resource%s. Every list but triggers also takes %s, for all that is in the module", t, t.call.resourceOutputs(), step)
+	}
+	return t.then(rest[1:])
+}
+
+// then returns t with what follows the resource that it names: nothing, or a
+// name, which in triggers is that of an action.
+func (t target) then(rest hcl.Traversal) (target, string) {
+	if len(rest) == 0 {
+		return t, ""
+	}
+	name, ok := rest[0].(hcl.TraverseAttr)
+	if !ok || len(rest) > 1 {
 		return target{}, fmt.Sprintf("%s is the resource: remove what follows it", t)
 	}
+	t.action = name.Name
 	return t, ""
 }
 
@@ -159,7 +265,7 @@ func readStep(tr hcl.Traversal) (graph.Step, hcl.Traversal, bool) {
 func (o *output) target() *target {
 	t, err := o.scope.target(o.value)
 	switch {
-	case err != "":
+	case err != "", t.action != "": // what follows a resource is an attribute
 		return nil
 	case t.block != nil && t.step.Keyed && t.block.forEach() == nil:
 		return nil // an attribute of the resource

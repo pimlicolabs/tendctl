@@ -28,7 +28,7 @@ file "off" {
 }
 systemd_service "app" {
   name         = "app"
-  triggered_by = [file.a]
+  restarted_by = [file.a]
 }
 output "path" { value = file.a.path }
 output "fixed" { value = "fixed" }
@@ -89,12 +89,12 @@ func TestTriggerOutputs(t *testing.T) {
 		"config/main.hcl": `
 file "one" {
   path     = "/one"
-  triggers = [module.app.service]
+  triggers = [module.app.service.restart]
 }
 module "outer" { source = "./outer" }
 file "two" {
   path     = "/two"
-  triggers = [module.outer.inner_service]
+  triggers = [module.outer.inner_service.reload]
 }
 module "app" {
   source  = "./app"
@@ -132,7 +132,7 @@ func TestOutputErrors(t *testing.T) {
 		"a key without for_each":  {"content = module.app[\"k\"].path", at + `6,12-32: module.app has no output "k": ` + outputs + `. It has no for_each, so no key names a copy of it`},
 		"list: unknown output":    {"depends_on = [module.app.nope]", at + `6,16-31: module.app has no output "nope"`},
 		"list: a resource inside": {"depends_on = [module.app.file.a]", at + `6,16-33: module.app has no output "file": ` + outputs + ". A caller sees only the outputs"},
-		"list: a value":           {"depends_on = [module.app.path]", at + `6,16-31: module.app.path is a value, not a resource: name an output that is a resource (a, every, off, service, x). depends_on and triggered_by also take module.app, for all that is in the module`},
+		"list: a value":           {"depends_on = [module.app.path]", at + `6,16-31: module.app.path is a value, not a resource: name an output that is a resource (a, every, off, service, x). Every list but triggers also takes module.app, for all that is in the module`},
 		"list: an attribute":      {"depends_on = [module.app.service.name]", at + `6,16-39: module.app.service is the resource: remove what follows it`},
 		"list: undeclared":        {"depends_on = [module.nope]", at + `6,16-27: reference to undeclared module "nope"`},
 		"list: unknown copy":      {"depends_on = [module.many[\"z\"]]", at + `4,1-9: file.t refers to module.many["z"], which does not exist`},
@@ -141,7 +141,7 @@ func TestOutputErrors(t *testing.T) {
 		"list: a parenthesis":     {"depends_on = [\"module.app\"]", at + `6,16-28: expected a resource reference`},
 		"triggers a module":       {"triggers = [module.app]", at + `6,14-24: a module has no trigger action, so file.t cannot trigger module.app: name an output of it that is a resource (a, every, off, service, x)`},
 		"triggers a copy":         {"triggers = [module.many[\"a\"]]", `a module has no trigger action, so file.t cannot trigger module.many["a"]`},
-		"triggers a file":         {"triggers = [module.app.a]", at + `6,13-27: file resources have no trigger action, so file.t cannot trigger module.app.a; to react to its changes, list it in triggered_by`},
+		"triggers a file":         {"triggers = [module.app.a]", at + `6,14-26: file resources have no trigger action, so file.t cannot trigger module.app.a`},
 		"triggers a value":        {"triggers = [module.app.path]", `module.app.path is a value, not a resource`},
 	} {
 		files := map[string]string{
@@ -577,9 +577,9 @@ module "first" { source = "./first" }
 		"when":                {"when = \"maybe\"", `main.hcl:3,9-16: when must be true or false`},
 		"when of a host":      {"when = host.nope", `main.hcl:3,13-18: Unsupported attribute`},
 		"depends_on":          {"depends_on = [file.nope]", `main.hcl:3,16-25: reference to undeclared resource file.nope`},
-		"no list":             {"depends_on = file.nope", `main.hcl:3,`},
+		"no list":             {"depends_on = \"file.f\"", `main.hcl:3,15-23: expected a resource reference, such as file.caddyfile or file.site["code"], or a list of them, such as [`},
 		"triggers":            {"triggers = [module.m]", `main.hcl:3,14-22: a module has no trigger action, so module.m cannot trigger module.m`},
-		"triggers a file":     {"triggers = [file.f]", `main.hcl:3,13-21: file resources have no trigger action, so module.m cannot trigger file.f`},
+		"triggers a file":     {"triggers = [file.f]", `main.hcl:3,14-20: file resources have no trigger action, so module.m cannot trigger file.f`},
 	} {
 		got := failed(t, map[string]string{"config/main.hcl": "module \"m\" {\n source = \"./m\"\n " + c.args + "\n}\nfile \"f\" { path = \"/f\" }", "config/m/main.hcl": `file "x" { path = "/x" }`}, Options{Facts: testFacts})
 		if !strings.Contains(got, c.want) {
@@ -638,7 +638,7 @@ module "bare" { source = "./bare" }
 		}
 	}
 	// And triggers nothing.
-	files["config/main.hcl"] = calls + "file \"one\" {\n path = \"/one\"\n triggers = [module.off.service, module.some.service, module.none.service]\n}\nexec \"x\" {\n command = \"true\"\n creates = \"/x\"\n irreversible = true\n}\nmodule \"last\" {\n source = \"./bare\"\n triggers = [exec.x]\n}"
+	files["config/main.hcl"] = calls + "file \"one\" {\n path = \"/one\"\n triggers = [module.off.service.reload, module.some.service.reload, module.none.service.reload]\n}\nexec \"x\" {\n command = \"true\"\n creates = \"/x\"\n irreversible = true\n}\nmodule \"last\" {\n source = \"./bare\"\n triggers = [exec.x]\n}"
 	g := loaded(t, files, Options{})
 	same(t, "edges", edges(g), []string{
 		"module.app.systemd_service.app: | module.app.file.a",

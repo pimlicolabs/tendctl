@@ -16,5 +16,5 @@ systemd_service "hello" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggered_by = [file.page] # restart when the page changes
+  restarted_by = file.page # restart when the page changes
 }

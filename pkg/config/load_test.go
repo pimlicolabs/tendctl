@@ -218,12 +218,12 @@ file "a" {
 }
 systemd_service "s" {
   name         = "ssh"
-  triggered_by = [apt_package.tools["nope"]]
+  restarted_by = [apt_package.tools["nope"]]
 }`, nil, `refers to apt_package.tools["nope"], which does not exist`},
 		"triggers a missing instance": {`file "a" {
   path     = "/a"
   content  = ""
-  triggers = [systemd_service.s["nope"]]
+  triggers = [systemd_service.s["nope"].restart]
 }
 systemd_service "s" {
   for_each = toset(["ssh"])
@@ -346,7 +346,7 @@ user "a" {
 	}
 }
 
-// TestDependsOnDisabledBlocks: depends_on and triggered_by naming a disabled
+// TestDependsOnDisabledBlocks: depends_on and restarted_by naming a disabled
 // block, or a disabled instance of a for_each block, add nothing and are
 // no error, so a config can list the tool of each family.
 func TestDependsOnDisabledBlocks(t *testing.T) {
@@ -372,7 +372,7 @@ file "c" {
 }
 systemd_service "s" {
   name         = "ssh"
-  triggered_by = [apt_package.a, file.b, apt_package.tools["htop"]]
+  restarted_by = [apt_package.a, file.b, apt_package.tools["htop"]]
 }
 `})
 	edges := func(g *graph.Graph, addr string) (deps, triggeredBy string) {
@@ -419,7 +419,7 @@ func TestTriggers(t *testing.T) {
 	const services = `
 systemd_service "s" {
   name         = "ssh"
-  triggered_by = [file.listed]
+  restarted_by = [file.listed]
 }
 systemd_service "each" {
   for_each = toset(["a", "b"])
@@ -439,14 +439,14 @@ file "listed" {
 		// want is what triggers systemd_service.s, each["a"] and each["b"].
 		want [3]string
 	}{
-		"a resource":           {`triggers = [systemd_service.s]`, [3]string{"file.f file.listed", "", ""}},
-		"listed twice":         {`triggers = [systemd_service.s, systemd_service.s]`, [3]string{"file.f file.listed", "", ""}},
-		"every instance":       {`triggers = [systemd_service.each]`, [3]string{"file.listed", "file.f", "file.f"}},
-		"one instance":         {`triggers = [systemd_service.each["b"]]`, [3]string{"file.listed", "", "file.f"}},
-		"a disabled resource":  {`triggers = [systemd_service.off]`, [3]string{"file.listed", "", ""}},
-		"by a for_each block":  {"for_each = toset([\"x\", \"y\"])\n  triggers = [systemd_service.s]", [3]string{"file.f file.listed", "", ""}},
-		"by disabled resource": {"when = false\n  triggers = [systemd_service.s]", [3]string{"file.listed", "", ""}},
-		"by an empty for_each": {"for_each = toset([])\n  triggers = [systemd_service.s]", [3]string{"file.listed", "", ""}},
+		"a resource":           {`triggers = [systemd_service.s.restart]`, [3]string{"file.f file.listed", "", ""}},
+		"listed twice":         {`triggers = [systemd_service.s.restart, systemd_service.s.restart]`, [3]string{"file.f file.listed", "", ""}},
+		"every instance":       {`triggers = [systemd_service.each.reload]`, [3]string{"file.listed", "file.f", "file.f"}},
+		"one instance":         {`triggers = [systemd_service.each["b"].reload]`, [3]string{"file.listed", "", "file.f"}},
+		"a disabled resource":  {`triggers = [systemd_service.off.reload]`, [3]string{"file.listed", "", ""}},
+		"by a for_each block":  {"for_each = toset([\"x\", \"y\"])\n  triggers = [systemd_service.s.reload]", [3]string{"file.f file.listed", "", ""}},
+		"by disabled resource": {"when = false\n  triggers = [systemd_service.s.reload]", [3]string{"file.listed", "", ""}},
+		"by an empty for_each": {"for_each = toset([])\n  triggers = [systemd_service.s.reload]", [3]string{"file.listed", "", ""}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := `"/f"`
@@ -661,7 +661,7 @@ apt_package "tools" {
 
 systemd_service "caddy" {
   name         = "caddy"
-  triggered_by = [file.site]
+  restarted_by = [file.site]
 }
 
 file "code_only" {

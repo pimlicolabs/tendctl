@@ -19,12 +19,12 @@ apt_package "caddy" {
 file "caddyfile" {
   path       = "/etc/caddy/Caddyfile"
   content    = templatefile("Caddyfile.tmpl", { domain = var.domain })
-  depends_on = [apt_package.caddy]
+  depends_on = apt_package.caddy
 }
 
 systemd_service "caddy" {
   name         = "caddy"
-  triggered_by = [file.caddyfile] # restart when the Caddyfile changes
+  restarted_by = file.caddyfile # restart when the Caddyfile changes
 }
 ```
 

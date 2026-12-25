@@ -25,7 +25,12 @@ apt_package "supervisor" {
 
 systemd_service "supervisor" {
   name       = "supervisor"
-  depends_on = [apt_package.supervisor]
+  depends_on = apt_package.supervisor
+}
+
+file "worker_conf" {
+  path    = "/etc/worker.conf"
+  content = "concurrency = 4\n"
 }
 
 supervisor_program "worker" {
@@ -33,13 +38,16 @@ supervisor_program "worker" {
   command     = "/opt/app/bin/worker"
   environment = { QUEUE = "default" }
   settings    = { user = "www-data", stopwaitsecs = 30 }
-  depends_on  = [systemd_service.supervisor]
+  signaled_by = file.worker_conf # send it SIGHUP when the file changes
+  depends_on  = systemd_service.supervisor
 }
 ```
 
 ## Attributes
 
-It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by).
+It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, except
+[`triggered_by`](/docs/reference/meta-arguments/#triggered_by): each of its [trigger actions](#trigger-actions) has
+an argument of its own.
 
 <Attribute type="string" required>
 
@@ -77,15 +85,15 @@ Other [program:x] settings, in supervisor's syntax, such as &#123; user = `"app"
 
 ### `running`
 
-Keep it running, and start it when supervisord starts (autostart). Default true. With `"running"` in `ignore_changes`, one that someone stopped stays stopped, but a change to its file starts it for a moment, and one that exited or crashed is started again by a change to it or in `triggered_by`.
+Keep it running, and start it when supervisord starts (autostart). Default true. With `"running"` in `ignore_changes`, one that someone stopped stays stopped, but a change to its file starts it for a moment, and one that exited or crashed is started again by a change to it or to what triggers it.
 
 </Attribute>
 
 <Attribute type="string">
 
-### `trigger_signal`
+### `signal`
 
-What a change to a resource in `triggered_by` does while it runs: send this signal, such as `"HUP"`, instead of restarting it. With `"running"` in `ignore_changes`, stopped processes stay stopped. Processes the same apply started or restarted get neither.
+The signal that a change to a resource in `signaled_by` sends. Default `"HUP"`.
 
 </Attribute>
 
@@ -94,6 +102,30 @@ What a change to a resource in `triggered_by` does while it runs: send this sign
 ### `sensitive`
 
 Hide the program's file in plans: a change to it, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off; plans show only the file's SHA-256. Set it when environment or settings hold secrets, and pass strong secrets through a variable or `env()`: a weak one can be guessed from its SHA-256.
+
+</Attribute>
+
+## Trigger actions
+
+What a change to another resource does to this one: list that resource in the
+argument of the action, or name the action in its
+[`triggers`](/docs/reference/meta-arguments/#triggers). When several fire in one
+apply, only the last of them in this order runs, once: it does everything that
+those before it do.
+
+<Attribute type="list of resources">
+
+### `signaled_by`
+
+Sends the program's processes the signal in signal, if it is to run. With `"running"` in `ignore_changes`, stopped processes stay stopped. Processes that the same apply started or restarted are left alone. In `triggers`: `supervisor_program.<name>.signal`.
+
+</Attribute>
+
+<Attribute type="list of resources">
+
+### `restarted_by`
+
+Restarts the program's processes, if it is to run. With `"running"` in `ignore_changes`, stopped processes stay stopped. Processes that the same apply started or restarted are left alone. In `triggers`: `supervisor_program.<name>.restart`.
 
 </Attribute>
 

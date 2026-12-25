@@ -4,7 +4,7 @@ description: The arguments every resource takes besides its own attributes.
 ---
 
 Every resource takes these besides its own attributes, except that only some
-types take [`triggered_by`](#triggered_by). The call of a
+types take [`triggered_by`](#triggered_by) or arguments in its place. The call of a
 [module](/docs/reference/config-language/#module) takes `when`, `for_each`,
 `depends_on` and `triggers`, for everything in the module.
 
@@ -31,8 +31,8 @@ apt_package "caddy" {
 Include the resource only if this is true. A resource whose `when` becomes false
 is removed from the host, as if it had left the config.
 
-Other resources can still list a skipped resource in `depends_on`,
-`triggered_by` and `triggers`, where it adds nothing. Using its attributes is an
+Other resources can still name a skipped resource in their [lists of
+resources](#lists-of-resources), where it adds nothing. Using its attributes is an
 error, unless they are skipped too. The same holds for a skipped module and its
 outputs.
 
@@ -45,11 +45,13 @@ list, both are the string.
 An instance's address has its key, as in `file.site["blog"]`. A module gets one
 copy per element, such as `module.site["blog"]`.
 
-## `depends_on`
+## Lists of resources
 
-A list of resources to apply first, such as
-`[apt_package.caddy, file.site["blog"]]`. A resource with `for_each` stands for
-all its instances.
+`depends_on`, `triggered_by`, the arguments that some types have in its place, and
+`triggers` each take a list of resources, such as
+`[apt_package.caddy, file.site["blog"]]`. One alone needs no brackets:
+`depends_on = apt_package.caddy`. A resource with `for_each` stands for all its
+instances.
 
 An entry can also be a module or something in it:
 
@@ -61,20 +63,19 @@ An entry can also be a module or something in it:
 | `module.site` | Everything in every copy. |
 | `module.site.vhost` | The resource that this output is, in every copy. |
 
-Use it only when no attribute refers to them: a reference already orders the two
-resources.
+In `triggers`, an entry has to be a resource, not a whole module.
+
+## `depends_on`
+
+The resources to apply first. Use it only when no attribute refers to them: a
+reference already orders the two resources.
 
 ## `triggered_by`
 
-A list of resources, written as in `depends_on`. When one of them is created,
-updated, replaced, triggered or deleted, this resource's trigger action runs,
-once, after all of them:
+When one of the resources it lists is created, updated, replaced, triggered or
+deleted, this resource's trigger action runs, once, after all of them:
 
 - [`exec`](/docs/reference/resources/exec/) runs its command again.
-- [`systemd_service`](/docs/reference/resources/systemd_service/) restarts or
-  reloads the unit, and
-  [`supervisor_program`](/docs/reference/resources/supervisor_program/) restarts
-  or signals the program, if it is to run.
 - [`firewall`](/docs/reference/resources/firewall/) reloads its saved rules.
 - [`selinux_file_context`](/docs/reference/resources/selinux_file_context/)
   relabels the paths it covers.
@@ -91,22 +92,33 @@ once, after all of them:
 - [`docker_image`](/docs/reference/resources/docker_image/) pulls or builds the
   image again.
 
+Two types have several trigger actions. They take an argument for each in place of
+`triggered_by`:
+
+- [`systemd_service`](/docs/reference/resources/systemd_service/#trigger-actions)
+  reloads the unit for `reloaded_by` and restarts it for `restarted_by`.
+- [`supervisor_program`](/docs/reference/resources/supervisor_program/#trigger-actions)
+  sends the program a signal for `signaled_by` and restarts it for `restarted_by`.
+
+When both fire in one apply, only the restart runs, since it covers the other. A
+resource that leaves the config fires what it did before.
+
 Other types have no trigger action, and `triggered_by` is an error on them. So it
 is on a module: in what should trigger it, set [`triggers`](#triggers) to an
 output of the module.
 
 ## `triggers`
 
-The same from the other side: a list of resources that a change to this one
-triggers. Every type takes it, but what it lists must have a trigger action. A
-module has none, so name an output of it that is a resource, such as
-`module.caddy.service`.
+The same from the other side: the resources that a change to this one triggers.
+Every type takes it, but what it lists must have a trigger action. For a type with
+several, the action follows the resource. A module has none, so name an output of
+it that is a resource, such as `module.caddy.service.reload`.
 
 ```hcl
 file "site" {
   path     = "/etc/caddy/sites/blog"
   content  = "blog.example.com {\n}\n"
-  triggers = [systemd_service.caddy]
+  triggers = systemd_service.caddy.reload
 }
 
 systemd_service "caddy" {
@@ -114,8 +126,8 @@ systemd_service "caddy" {
 }
 ```
 
-This does what `triggered_by = [file.site]` on `systemd_service.caddy` does, and
-the plan shows it there. Prefer `triggered_by`, which keeps all that restarts a
+This does what `reloaded_by = file.site` on `systemd_service.caddy` does, and the
+plan shows it there. Prefer that side, which keeps all that reloads or restarts a
 service in one place, unless the service's block cannot name this resource, such
 as when only some [layers](/docs/guides/writing-configs/#layer-directories) have
 it, or when the service is [in a

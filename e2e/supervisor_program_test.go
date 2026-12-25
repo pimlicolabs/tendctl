@@ -302,12 +302,12 @@ supervisor_program "sleep" {
 			t.Fatalf("file: %q", got)
 		}
 
-		// sensitive and trigger_signal change nothing on the host. The file is
+		// sensitive and signal change nothing on the host. The file is
 		// then in no plan, also not in the one that turns sensitive off.
 		pid = h.runningPids("tend-sleep")[0]
-		secret := cfg("tend-sleep", "hello", "sensitive = true\n  trigger_signal = \"HUP\"")
+		secret := cfg("tend-sleep", "hello", "sensitive = true\n  signal = \"USR1\"")
 		if got := summary(h.apply(secret)); got != "" || h.runningPids("tend-sleep")[0] != pid {
-			t.Fatalf("sensitive and trigger_signal: %s", got)
+			t.Fatalf("sensitive and signal: %s", got)
 		}
 		h.sh("echo 'startsecs=1' >> " + path)
 		for what, g := range map[string]*graph.Graph{"edited by hand": secret, "sensitive turned off": cfg("tend-sleep", "public", "")} {
@@ -595,52 +595,81 @@ supervisor_program "none" {
 func TestSupervisorProgramTriggers(t *testing.T) {
 	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
-		h.fixture("true", "rm -f /tmp/tend-hup")
-		cfg := func(content, extra string) *graph.Graph {
+		const log = "/tmp/tend-trigger-log"
+		h.fixture("true", "rm -f "+log)
+		// Each action has a source on either side of the edge.
+		cfg := func(signaled, restarted, signals, restarts, extra string) *graph.Graph {
 			return h.graph(`
-file "conf" {
-  path    = "/etc/tend-trigger.conf"
-  content = "` + content + `"
+file "signaled" {
+  path    = "/etc/tend-trigger-signaled.conf"
+  content = "` + signaled + `"
+}
+
+file "restarted" {
+  path    = "/etc/tend-trigger-restarted.conf"
+  content = "` + restarted + `"
+}
+
+file "signals" {
+  path     = "/etc/tend-trigger-signals.conf"
+  content  = "` + signals + `"
+  triggers = supervisor_program.x.signal
+}
+
+file "restarts" {
+  path     = "/etc/tend-trigger-restarts.conf"
+  content  = "` + restarts + `"
+  triggers = supervisor_program.x.restart
 }
 
 supervisor_program "x" {
   name         = "tend-trigger"
-  command      = "sh -c 'trap \"echo hup >> /tmp/tend-hup\" HUP; while :; do sleep 0.2; done'"
-  triggered_by = [file.conf]
+  command      = "sh -c 'trap \"echo usr1 >> ` + log + `\" USR1; trap \"echo hup >> ` + log + `\" HUP; echo start >> ` + log + `; while :; do sleep 0.2; done'"
+  signaled_by  = file.signaled
+  restarted_by = file.restarted
   ` + extra + `
 }`)
 		}
-		h.apply(cfg("one", ""))
-		pid := h.runningPids("tend-trigger")[0]
-
-		// A change in triggered_by restarts it.
-		if got := summary(h.apply(cfg("two", ""))); got != "file.conf:update supervisor_program.x:trigger" {
-			t.Fatalf("got %s", got)
-		}
-		again := h.runningPids("tend-trigger")[0]
-		if again == pid {
-			t.Fatal("not restarted")
-		}
-
-		// With trigger_signal, it gets the signal instead.
-		h.apply(cfg("two", `trigger_signal = "HUP"`))
-		pid = h.runningPids("tend-trigger")[0]
-		if got := summary(h.apply(cfg("three", `trigger_signal = "HUP"`))); got != "file.conf:update supervisor_program.x:trigger" {
-			t.Fatalf("got %s", got)
-		}
-		for i := 0; !h.exists("/tmp/tend-hup"); i++ {
-			if i == 50 {
-				t.Fatal("the program did not get SIGHUP")
+		// step applies g and returns what the program logged for it.
+		step := func(g *graph.Graph, changes, logged string) {
+			t.Helper()
+			h.sh("rm -f " + log)
+			if got := summary(h.apply(g)); got != changes {
+				t.Fatalf("got %s, want %s", got, changes)
 			}
-			time.Sleep(100 * time.Millisecond)
+			for i := 0; !h.exists(log) && logged != ""; i++ {
+				if i == 50 {
+					t.Fatalf("after %s the program logged nothing, want %q", changes, logged)
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			time.Sleep(time.Second) // for one that comes too much
+			if got := h.sh("cat " + log + " 2>/dev/null || true"); got != logged {
+				t.Fatalf("after %s the program logged %q, want %q", changes, got, logged)
+			}
 		}
+		h.apply(cfg("1", "1", "1", "1", ""))
+		pid := h.runningPids("tend-trigger")[0]
+		time.Sleep(time.Second) // its handlers are in place
+
+		const x = " supervisor_program.x:trigger"
+		step(cfg("2", "1", "1", "1", ""), "file.signaled:update"+x, "hup\n")
+		step(cfg("2", "1", "2", "1", ""), "file.signals:update"+x, "hup\n")
+		step(cfg("2", "1", "3", "1", `signal = "USR1"`), "file.signals:update"+x, "usr1\n")
 		if got := h.runningPids("tend-trigger")[0]; got != pid {
 			t.Fatalf("restarted: pid %s, was %s", got, pid)
 		}
+		step(cfg("2", "2", "3", "1", ""), "file.restarted:update"+x, "start\n")
+		step(cfg("2", "2", "3", "2", ""), "file.restarts:update"+x, "start\n")
+		if got := h.runningPids("tend-trigger")[0]; got == pid {
+			t.Fatal("not restarted")
+		}
+		// Both in one apply: one restart, and no signal.
+		step(cfg("3", "3", "4", "3", ""), "file.signaled:update file.restarted:update file.signals:update file.restarts:update"+x, "start\n")
 
 		// Not running: a trigger does nothing.
-		h.apply(cfg("three", "running = false"))
-		h.apply(cfg("four", "running = false"))
+		h.apply(cfg("3", "3", "4", "3", "running = false"))
+		step(cfg("4", "4", "4", "3", "running = false"), "file.signaled:update file.restarted:update"+x, "")
 		if got := h.programStates("tend-trigger"); !slices.Equal(got, []string{"STOPPED"}) {
 			t.Fatalf("states: %q", got)
 		}
@@ -686,7 +715,13 @@ supervisor_program "x" {
 func TestSupervisorProgramIgnoredRunning(t *testing.T) {
 	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
+		// The file restarts the program, or signals it with hup as extra.
+		const hup = "signal"
 		cfg := func(conf, sleep, extra string) *graph.Graph {
+			argument := "restarted_by"
+			if extra == hup {
+				argument, extra = "signaled_by", ""
+			}
 			return h.graph(`
 file "conf" {
   path    = "/etc/tend-ignored.conf"
@@ -696,7 +731,7 @@ file "conf" {
 supervisor_program "x" {
   name         = "tend-ignored"
   command      = "sleep ` + sleep + `"
-  triggered_by = [file.conf]
+  ` + argument + ` = file.conf
   ` + extra + `
   lifecycle {
     ignore_changes = ["running"]
@@ -730,7 +765,6 @@ supervisor_program "x" {
 		step(cfg("2", "1001", ""), trigger, "STOPPED")
 		step(cfg("2", "1002", ""), update, "STOPPED")
 		step(cfg("3", "1003", ""), "file.conf:update "+update, "STOPPED")
-		hup := `trigger_signal = "HUP"`
 		step(cfg("4", "1003", hup), trigger, "STOPPED")
 
 		// Started again: it runs the new command, and changes restart it.
@@ -772,7 +806,7 @@ func TestSupervisorProgramStoppedInTheSameApply(t *testing.T) {
 	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		h.supervisor()
 		conf, _ := supervisorFiles(h, "")
-		cfg := func(version, stop, extra string) *graph.Graph {
+		cfg := func(version, stop, argument, extra string) *graph.Graph {
 			return h.graph(`
 exec "migrate" {
   command = "supervisorctl -c ` + conf + ` ` + stop + `; touch /run/tend-migrated-` + version + `"
@@ -784,27 +818,27 @@ supervisor_program "x" {
   name         = "tend-migrated"
   command      = "sleep 1001"
   settings     = { numprocs = 2, process_name = "%(program_name)s_%(process_num)d" }
-  triggered_by = [exec.migrate]
+  ` + argument + ` = exec.migrate
   ` + extra + `
 }`)
 		}
 		all, one := "stop tend-migrated:*", "stop tend-migrated:tend-migrated_0"
-		h.apply(cfg("1", all, ""))
-		for _, k := range []struct{ version, stop, extra string }{
-			{"2", all, ""},
-			{"3", one, ""},
-			{"4", all, `trigger_signal = "CONT"`},
-			{"5", one, `trigger_signal = "CONT"`},
-			{"6", "stop tend-migrated:*; supervisorctl -c " + conf + " remove tend-migrated", ""},
+		h.apply(cfg("1", all, "restarted_by", ""))
+		for _, k := range []struct{ version, stop, argument, extra string }{
+			{"2", all, "restarted_by", ""},
+			{"3", one, "restarted_by", ""},
+			{"4", all, "signaled_by", `signal = "CONT"`},
+			{"5", one, "signaled_by", `signal = "CONT"`},
+			{"6", "stop tend-migrated:*; supervisorctl -c " + conf + " remove tend-migrated", "restarted_by", ""},
 		} {
-			if got := summary(h.apply(cfg(k.version, k.stop, k.extra))); got != "exec.migrate:replace supervisor_program.x:trigger" {
+			if got := summary(h.apply(cfg(k.version, k.stop, k.argument, k.extra))); got != "exec.migrate:replace supervisor_program.x:trigger" {
 				t.Fatalf("%s: got %q", k.version, got)
 			}
 			if got := h.runningPids("tend-migrated"); len(got) != 2 {
 				t.Fatalf("%s: pids %q", k.version, got)
 			}
 		}
-		h.apply(cfg("7", all, "lifecycle {\nignore_changes = [\"running\"]\n}"))
+		h.apply(cfg("7", all, "restarted_by", "lifecycle {\nignore_changes = [\"running\"]\n}"))
 		if got := h.programStates("tend-migrated"); !slices.Equal(got, []string{"STOPPED", "STOPPED"}) {
 			t.Fatalf("states with running ignored: %q", got)
 		}
@@ -827,7 +861,7 @@ supervisor_program "x" {
   name         = "tend-crash"
   command      = "` + command + `"
   settings     = { startretries = 0 }
-  triggered_by = [file.conf]
+  restarted_by = file.conf
   lifecycle {
     ignore_changes = ["running"]
   }
@@ -1257,15 +1291,15 @@ file "conf" {
 }
 
 supervisor_program "x" {
-  name         = "tend-trup"
-  triggered_by = [file.conf]
+  name = "tend-trup"
 ` + program + `
 }`)
 		}
 
 		// A restart trigger: the command runs once for the update.
 		restart := func(v string) string {
-			return `  command     = "sh -c 'echo start >> ` + starts + `; exec sleep infinity'"
+			return `  restarted_by = file.conf
+  command     = "sh -c 'echo start >> ` + starts + `; exec sleep infinity'"
   environment = { V = "` + v + `" }`
 		}
 		h.apply(cfg("one", restart("1")))
@@ -1281,10 +1315,10 @@ supervisor_program "x" {
 		// A signal trigger, to a command that handles HUP only after 2 s:
 		// the restarted process gets no HUP, which would end it.
 		signal := func(v string) string {
-			return `  command        = "sh -c 'sleep 2; trap \"\" HUP; while :; do sleep 0.2; done'"
+			return `  signaled_by    = file.conf
+  command        = "sh -c 'sleep 2; trap \"\" HUP; while :; do sleep 0.2; done'"
   environment    = { V = "` + v + `" }
-  settings       = { startsecs = 0, autorestart = false }
-  trigger_signal = "HUP"`
+  settings       = { startsecs = 0, autorestart = false }`
 		}
 		h.apply(cfg("two", signal("1")))
 		h.runningPids("tend-trup")
@@ -1299,9 +1333,9 @@ supervisor_program "x" {
 
 		// Two processes, one stopped by hand: the apply starts it, and only
 		// the other gets the signal.
-		pool := `  command        = "sh -c 'trap \"echo %(process_num)d >> ` + hups + `\" HUP; while :; do sleep 0.2; done'"
-  settings       = { numprocs = 2, process_name = "%(program_name)s_%(process_num)d" }
-  trigger_signal = "HUP"`
+		pool := `  signaled_by    = file.conf
+  command        = "sh -c 'trap \"echo %(process_num)d >> ` + hups + `\" HUP; while :; do sleep 0.2; done'"
+  settings       = { numprocs = 2, process_name = "%(program_name)s_%(process_num)d" }`
 		h.apply(cfg("three", pool))
 		h.runningPids("tend-trup")
 		h.supervisorctl("stop tend-trup:tend-trup_0")

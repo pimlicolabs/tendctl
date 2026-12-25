@@ -35,10 +35,10 @@ func TestSupervisorProgramNormalize(t *testing.T) {
 			SupervisorProgramSpec{Name: "_a.b-C9", Command: "sleep 1"}},
 		{`{"name":"x","command":"date +%%s; echo %(program_name)s a;b pa#ss\tx"}`,
 			SupervisorProgramSpec{Name: "x", Command: "date +%%s; echo %(program_name)s a;b pa#ss\tx"}},
-		{`{"name":"x","command":"sleep 1","trigger_signal":"sighup"}`,
-			SupervisorProgramSpec{Name: "x", Command: "sleep 1", TriggerSignal: "HUP"}},
-		{`{"name":"x","command":"sleep 1","trigger_signal":"USR2"}`,
-			SupervisorProgramSpec{Name: "x", Command: "sleep 1", TriggerSignal: "USR2"}},
+		{`{"name":"x","command":"sleep 1","signal":"sighup"}`,
+			SupervisorProgramSpec{Name: "x", Command: "sleep 1", Signal: "HUP"}},
+		{`{"name":"x","command":"sleep 1","signal":"USR2"}`,
+			SupervisorProgramSpec{Name: "x", Command: "sleep 1", Signal: "USR2"}},
 		{`{"name":"x","command":"sleep 1","environment":{"A":"1,2","B_2":"say \"hi\" now","_c":"","D":"50% a;b"}}`,
 			SupervisorProgramSpec{Name: "x", Command: "sleep 1", Environment: map[string]string{"A": "1,2", "B_2": `say "hi" now`, "_c": "", "D": "50% a;b"}}},
 		{`{"name":"x","command":"sleep 1","settings":{"user":" app ","numprocs":"2","process_name":"%(program_name)s_%(process_num)02d","stderr_syslog":"true"}}`,
@@ -53,6 +53,9 @@ func TestSupervisorProgramNormalize(t *testing.T) {
 		s := programSpec(t, c.in)
 		running := s.Running
 		s.Running = nil
+		if c.want.Signal == "" {
+			c.want.Signal = "HUP" // the default
+		}
 		if !reflect.DeepEqual(*s, c.want) {
 			t.Errorf("%s: got %+v", c.in, *s)
 		}
@@ -106,8 +109,8 @@ func TestSupervisorProgramNormalize(t *testing.T) {
 		{`{"name":"x","command":"sleep 1","settings":{"numprocs":"0"}}`, "settings numprocs must be 1 or more"},
 		{`{"name":"x","command":"sleep 1","settings":{"numprocs":" -1 "}}`, "settings numprocs must be 1 or more"},
 		{`{"name":"x","command":"sleep 1","settings":{"numprocs":"00"}}`, "settings numprocs must be 1 or more"},
-		{`{"name":"x","command":"sleep 1","trigger_signal":"SIGFOO"}`, `trigger_signal "SIGFOO" must be a signal name, such as "HUP"`},
-		{`{"name":"x","command":"sleep 1","trigger_signal":"1"}`, `trigger_signal "1" must be a signal name`},
+		{`{"name":"x","command":"sleep 1","signal":"SIGFOO"}`, `signal "SIGFOO" must be a signal name, such as "HUP"`},
+		{`{"name":"x","command":"sleep 1","signal":"1"}`, `signal "1" must be a signal name`},
 	}
 	for _, c := range bad {
 		_, err := SupervisorProgram.Decode([]byte(c.in))

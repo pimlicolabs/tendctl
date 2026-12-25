@@ -104,10 +104,9 @@ file "caddyfile" {
   validate = "caddy validate --adapter caddyfile --config %s"
 }
 systemd_service "caddy" {
-  name           = "caddy"
-  trigger_action = "reload"
-  triggered_by   = [file.caddyfile]
-  depends_on     = [apt_package.caddy]
+  name        = "caddy"
+  reloaded_by = [file.caddyfile]
+  depends_on  = [apt_package.caddy]
 }
 output "sites_dir" {
   description = "Put one file here for each site."
@@ -171,7 +170,7 @@ func TestCaddyAndSites(t *testing.T) {
 file "status" {
   path     = "${module.caddy.sites_dir}/status"
   content  = file("status.caddy")
-  triggers = [module.caddy.service]
+  triggers = [module.caddy.service.reload]
 }
 `,
 		"config/status.caddy": "status.example.com\n",
@@ -185,7 +184,7 @@ module "site" {
   domain    = "${each.key}.example.com"
   upstream  = each.value
   sites_dir = module.caddy.sites_dir
-  triggers  = [module.caddy.service]
+  triggers  = [module.caddy.service.reload]
 }
 `,
 		"config/modules/site/site.hcl":  site,
@@ -320,7 +319,7 @@ output "x" { value = file.x }
 		"provider":            {"module \"m\" {\n source = \"./m\"\n a = 1\n provider = 2\n}", main + `4,2-10: module.m has no variable "provider"`},
 		"missing variable":    {"module \"m\" {\n source = \"./m\"\n}", main + `1,1-11: module.m must set the variable "a", which has no default`},
 		"wrong type":          {"module \"m\" {\n source = \"./m\"\n a = 1\n b = \"x\"\n}", main + `4,6-9: variable "b" must be list(string): list of string required`},
-		"triggered_by":        {"module \"m\" {\n source = \"./m\"\n a = 1\n triggered_by = []\n}", main + `4,2-19: module.m cannot take triggered_by: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [module.m.service]`},
+		"triggered_by":        {"module \"m\" {\n source = \"./m\"\n a = 1\n triggered_by = []\n}", main + `4,2-19: module.m cannot take triggered_by: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [module.m.service]. For a type with several trigger actions, the one to run comes after it: module.m.service.reload`},
 		"lifecycle":           {"module \"m\" {\n source = \"./m\"\n a = 1\n lifecycle {}\n}", main + `4,2-11: module.m cannot take lifecycle: set it in the resources of the module`},
 		"other block":         {"module \"m\" {\n source = \"./m\"\n a = 1\n other {}\n}", main + `4,2-7: Unexpected "other" block`},
 		"twice":               {"module \"m\" {\n source = \"./m\"\n a = 1\n}\nmodule \"m\" {\n source = \"./m\"\n a = 1\n}", main + `5,1-11: module "m" is already declared at config/main.hcl:1,1-11`},

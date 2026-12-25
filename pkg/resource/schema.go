@@ -72,12 +72,14 @@ type TypeSchema struct {
 	// compare and what ignore_changes takes.
 	Observed    []string `json:"observed"`
 	Triggerable bool     `json:"triggerable"`
+	// TriggerActions is empty for a type with one, which has no name.
+	TriggerActions []TriggerAction `json:"trigger_actions,omitempty"`
 }
 
 // Schema describes the type.
 func (t *Type) Schema() TypeSchema {
 	// A type without attributes, such as firewall, lists none: [], not null.
-	s := TypeSchema{Name: t.Name, Doc: t.Doc, Attributes: []Attribute{}, Observed: []string{}, Triggerable: t.triggered}
+	s := TypeSchema{Name: t.Name, Doc: t.Doc, Attributes: []Attribute{}, Observed: []string{}, Triggerable: t.triggered, TriggerActions: t.triggerActions}
 	for _, f := range Fields(t.SpecType) {
 		s.Attributes = append(s.Attributes, Attribute{
 			Name:     f.Name,

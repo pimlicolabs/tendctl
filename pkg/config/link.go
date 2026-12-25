@@ -52,7 +52,7 @@ func (l *loader) linkNode(s *scope, n node) {
 		l.uses(s, n, n.value)
 		if n.dependsOn != nil {
 			var diags hcl.Diagnostics
-			n.lists.dependsOn, diags = s.targets(n.dependsOn.Expr)
+			n.lists.dependsOn, diags = s.targets(n.dependsOn.Expr, false)
 			l.failIn(s.path, diags...)
 		}
 	case *moduleCall:
@@ -62,16 +62,14 @@ func (l *loader) linkNode(s *scope, n node) {
 			}
 		}
 		var diags hcl.Diagnostics
-		n.lists, diags = s.lists(n.path(), n.meta)
+		n.lists, diags = s.lists(n.path(), nil, n.meta)
 		l.failIn(s.path, diags...)
 	case *block:
 		for _, expr := range n.expressions() {
 			l.uses(s, n, expr)
 		}
-		n.lists, n.listErrs = s.lists(n.path(), n.meta.Attributes)
-		if a, ok := n.meta.Attributes["triggered_by"]; ok && !n.typ.Triggerable() {
-			n.listErrs = append(n.listErrs, errDiag(fmt.Sprintf("%s resources have no trigger action, so triggered_by does nothing", n.typ.Name), a.Expr.Range().Ptr()))
-		}
+		n.lists, n.listErrs = s.lists(n.path(), n.typ, n.meta.Attributes)
+		n.listErrs = append(n.listErrs, n.wrongArguments()...)
 	}
 }
 

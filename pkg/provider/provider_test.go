@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +19,7 @@ import (
 // The test binary is a provider too, whose type keeps a thing in a file.
 func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == "serve" {
-		Main("fake", thing, reader)
+		Main("fake", thing, reader, daemon)
 		return
 	}
 	os.Exit(m.Run())
@@ -261,6 +262,94 @@ func (readerImpl) Create(*resource.Ctx, *readerSpec, *readerObserved) (struct{},
 }
 func (readerImpl) Update(*resource.Ctx, *readerSpec, readerObserved, struct{}) error { return nil }
 func (readerImpl) Delete(*resource.Ctx, *readerSpec, struct{}) error                 { return nil }
+
+type daemonSpec struct {
+	Log string `hcl:"log" json:"log" doc:"The file that each action adds a line to."`
+}
+
+func (*daemonSpec) Retired() map[string]string {
+	return map[string]string{"on_change": "use reloaded_by"}
+}
+
+type daemonImpl struct{}
+
+// daemon has two trigger actions, and lost an attribute.
+var daemon = resource.Define[daemonSpec, struct{}, struct{}]("fake_daemon", "A daemon.", false, daemonImpl{})
+
+func (daemonImpl) TriggerActions() []resource.TriggerAction {
+	return []resource.TriggerAction{
+		{Name: "reload", Argument: "reloaded_by", Doc: "Reloads it."},
+		{Name: "restart", Argument: "restarted_by", Doc: "Restarts it."},
+	}
+}
+
+func (daemonImpl) Trigger(c *resource.Ctx, s *daemonSpec, action string) error {
+	f, err := os.OpenFile(s.Log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = fmt.Fprintf(f, "%s, ignored %v\n", action, c.Ignored)
+	return err
+}
+
+func (daemonImpl) ID(s *daemonSpec) string { return s.Log }
+func (daemonImpl) Read(*resource.Ctx, *daemonSpec) (o struct{}, exists bool, err error) {
+	return o, true, nil
+}
+func (daemonImpl) Desired(*resource.Ctx, *daemonSpec) (o struct{}, err error) { return o, nil }
+func (daemonImpl) Create(*resource.Ctx, *daemonSpec, *struct{}) (d struct{}, err error) {
+	return d, nil
+}
+func (daemonImpl) Update(*resource.Ctx, *daemonSpec, struct{}, struct{}) error { return nil }
+func (daemonImpl) Delete(*resource.Ctx, *daemonSpec, struct{}) error           { return nil }
+
+// TestTriggerActions: a provider's type declares its trigger actions in the
+// schema, and is told which one to run.
+func TestTriggerActions(t *testing.T) {
+	_, c := startThing(t)
+	p, err := start(os.Args[0], "abc", c.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	typ := p.Types()["fake_daemon"]
+	if got, want := typ.Traits(), daemon.Traits(); !reflect.DeepEqual(got, want) || len(got.TriggerActions) != 2 || len(got.Retired) != 1 {
+		t.Fatalf("the type has the traits %+v, want %+v", got, want)
+	}
+	if got := typ.StrongestAction("restart", "reload"); got != "restart" {
+		t.Errorf("the strongest is %q", got)
+	}
+	log := filepath.Join(t.TempDir(), "log")
+	// As a state has it that was written before the attribute went.
+	s := decode(t, typ, map[string]any{"log": log, "on_change": "reload"})
+	for _, action := range []string{"reload", "restart"} {
+		c.Ignored = map[string]any{"a": action}
+		if err := typ.Trigger(c, s, action); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := os.ReadFile(log); err != nil || string(got) != "reload, ignored map[a:reload]\nrestart, ignored map[a:restart]\n" {
+		t.Errorf("logged %q, %v", got, err)
+	}
+
+	schema, err := describe("fake", []*resource.Type{daemon})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, actions := range map[string][]resource.TriggerAction{
+		"does not name it": {{Name: "reload", Argument: "reloaded_by"}},
+		"two trigger":      {{Name: "reload", Argument: "reloaded_by"}, {Name: "reload", Argument: "restarted_by"}},
+		"the name log":     {{Name: "reload", Argument: "reloaded_by"}, {Name: "restart", Argument: "log"}},
+		"triggered_by":     {{Name: "reload", Argument: "reloaded_by"}, {Name: "restart", Argument: "triggered_by"}},
+		"must be names":    {{Name: "reload", Argument: "reloaded_by"}, {Name: "re start", Argument: "restarted_by"}},
+	} {
+		schema.Types[0].TriggerActions = actions
+		if err := schema.check(); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%v: %v, want %q", actions, err, name)
+		}
+	}
+}
 
 // TestHostFile gives a type the content of a file before it is written.
 func TestHostFile(t *testing.T) {

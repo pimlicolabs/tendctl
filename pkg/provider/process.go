@@ -332,8 +332,8 @@ func (r *remote) Update(c *resource.Ctx, s any, data json.RawMessage, settled ma
 	return err
 }
 
-func (r *remote) Trigger(c *resource.Ctx, s any) error {
-	_, err := r.callFor(c, s, request{Call: callTrigger, Settled: c.Ignored})
+func (r *remote) Trigger(c *resource.Ctx, s any, action string) error {
+	_, err := r.callFor(c, s, request{Call: callTrigger, Settled: c.Ignored, Action: action})
 	return err
 }
 
