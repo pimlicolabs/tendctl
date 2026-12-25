@@ -15,7 +15,8 @@ locals {
 }
 
 group "all" {
-  config = ["./base"]
+  config      = ["./base"]
+  ssh_options = ["-F", "ssh_config"] # next to this file
 }
 
 group "web" {
@@ -155,7 +156,7 @@ not set, the host that gets it fails, and so does one whose config [reads it thr
 
 ```text
 try-1:
-  Error: fleet.hcl:11: try-1: vars.version needs the environment variable VERSION, which is not set
+  Error: fleet.hcl:12: try-1: vars.version needs the environment variable VERSION, which is not set
 ```
 
 `tend validate` and `tend hosts` need none of these variables: they take such a
@@ -202,17 +203,11 @@ stage-1:
 ## ssh options
 
 A host's ssh gets the host's own `ssh_options`, then those of its groups, in the order
-in which `groups` names them, then those of `all`, and last those of `--ssh-option`:
+in which `groups` names them, then those of `all`, and last those of `--ssh-option`.
+That of `db-1` in the file above gets:
 
-```hcl
-group "all" {
-  config      = ["./base"]
-  ssh_options = ["-F", "ssh_config"]
-}
-
-host "db-2" {
-  ssh_options = ["-p", "2222"] # ssh gets: -p 2222 -F ssh_config
-}
+```text
+-p 2222 -J bastion -F ssh_config
 ```
 
 ssh takes the first value that it is given, so the host's own win, also over what the
@@ -304,7 +299,7 @@ firewall_port "postgres" {
 - What a `for_each` reads with `env()` counts as read there in `each` too, also after
   `jsondecode()`. The name of a host is always shown.
 - No error shows a line of the fleet file. It says which line to look at, as in
-  `fleet.hcl:11`.
+  `fleet.hcl:12`.
 
 Beyond that, a value is like any other. When a host can't be reached, the error
 names its ssh destination, also one from the environment. A config's own error can
