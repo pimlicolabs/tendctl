@@ -184,8 +184,8 @@ exec "reads" {
 }
 
 // A sensitive text of several lines hides the file that it is written to, and not
-// another one that has a line of it. In a file that a command wrote with it, its
-// lines are hidden.
+// another one that has a line of it. Of a file that a command wrote with it, only
+// what the config has in clear shows.
 func TestSensitiveLines(t *testing.T) {
 	onFleet(t, 1, func(t *testing.T, h []*host) {
 		const secret = "[global]\nprocess-max=4\npin=12\nrepo-key=" + firstSecret + "\n"
@@ -221,7 +221,7 @@ file_line "port" {
 		out := quiet(t, 0, on("2", "plan")...)
 		has(t, out, "~ file.key (/etc/tend-lines-key.conf)", "content: (sensitive)",
 			"         [global]\n        -bucket=1\n        +bucket=2\n",
-			"         (sensitive)\n         (sensitive)\n         (sensitive)\n        -port=1\n        +port=2\n")
+			"         (sensitive)\n         (sensitive)\n         (sensitive)\n        -(sensitive)\n        +port=2\n")
 		saved := filepath.Join(dir, "plan.json")
 		if err := os.WriteFile(saved, []byte(quiet(t, 0, on("2", "plan", "--json")...)), 0o600); err != nil {
 			t.Fatal(err)

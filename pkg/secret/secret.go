@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"strconv"
@@ -32,19 +33,14 @@ type Texts struct {
 	find []string
 	has  map[string]bool
 	// lines are parts of texts: a line of one with several, and what is right of
-	// a =. One of them can be a plain word, so it hides itself and not what it is
-	// in, and Except leaves out those that the config has in clear.
-	lines []line
-	// short has the lines that are too short for lines.
-	short map[string]bool
+	// a =. One of them can be a plain word, which says nothing where the config
+	// has it in clear: Except leaves those out. Each has its forms.
+	lines map[string][]string
+	// clear has the lines of what Except was given.
+	clear map[string]bool
 	// names maps whole texts, such as the ID of a resource, to what is printed
 	// in their place.
 	names [][2]string
-}
-
-type line struct {
-	text  string
-	forms []string
 }
 
 // New returns the Texts of the given ones. Of a text with several lines each
@@ -68,14 +64,13 @@ func New(texts ...string) *Texts {
 }
 
 func (t *Texts) addLine(text string) {
-	if len(text) < minLine {
-		if t.short == nil {
-			t.short = map[string]bool{}
-		}
-		t.short[text] = true
-	} else if !slices.ContainsFunc(t.lines, func(l line) bool { return l.text == text }) {
-		t.lines = append(t.lines, line{text, slices.Compact(slices.Sorted(slices.Values(forms(text))))})
+	if len(text) < minLine || t.lines[text] != nil {
+		return
 	}
+	if t.lines == nil {
+		t.lines = map[string][]string{}
+	}
+	t.lines[text] = slices.Compact(slices.Sorted(slices.Values(forms(text))))
 }
 
 // Except returns t without the lines that spec, a JSON object, has in clear: in
@@ -90,9 +85,12 @@ func (t *Texts) Except(spec json.RawMessage, sensitive []string) *Texts {
 		delete(m, name)
 	}
 	out := *t
-	out.lines = slices.Clone(t.lines)
+	out.lines, out.clear = maps.Clone(t.lines), map[string]bool{}
 	each(m, func(clear string) {
-		out.lines = slices.DeleteFunc(out.lines, func(l line) bool { return strings.Contains(clear, l.text) })
+		for line := range strings.Lines(clear) {
+			out.clear[strings.TrimSpace(line)] = true
+		}
+		maps.DeleteFunc(out.lines, func(line string, _ []string) bool { return strings.Contains(clear, line) })
 	})
 	return &out
 }
@@ -216,9 +214,17 @@ func (t *Texts) Name(name, shown string) {
 
 // In reports whether there is a sensitive text in s, or a line of one.
 func (t *Texts) In(s string) bool {
-	return t.Whole(s) || t != nil && slices.ContainsFunc(t.lines, func(l line) bool {
-		return slices.ContainsFunc(l.forms, func(form string) bool { return strings.Contains(s, form) })
-	})
+	if t.Whole(s) {
+		return true
+	}
+	if t != nil {
+		for _, forms := range t.lines {
+			if slices.ContainsFunc(forms, func(form string) bool { return strings.Contains(s, form) }) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Whole is In for whole texts: one line of a text says nothing.
@@ -227,9 +233,10 @@ func (t *Texts) Whole(s string) bool {
 }
 
 // Diff returns d, a unified diff, which has a character before each line of a
-// text, as it can be shown: not at all when there is a sensitive text in it, and
-// else with Shown in the place of the lines of one. Where there is such a line,
-// the short ones are hidden too.
+// text, as it can be shown: not at all when there is a sensitive text in it. When
+// there is a line of one, the rest of that text can be next to it, changed or
+// written in another way: then only the lines that Except found in clear show,
+// and Shown is in the place of each other one.
 func (t *Texts) Diff(d string) (shown string, ok bool) {
 	if t == nil {
 		return d, true
@@ -247,19 +254,18 @@ func (t *Texts) Diff(d string) (shown string, ok bool) {
 	if t.Whole(d) || t.Whole(old.String()) || t.Whole(new.String()) {
 		return "", false
 	}
-	lines := &Texts{lines: t.lines}
-	var out strings.Builder
-	for line := range strings.Lines(d) {
-		out.WriteString(line[:1] + lines.Hide(line[1:]))
-	}
-	if out.String() == d {
+	if !t.In(d) {
 		return d, true
 	}
-	shown = out.String()
-	out.Reset()
-	for line := range strings.Lines(shown) {
-		if text := strings.TrimSpace(line[1:]); text != "" && t.short[text] {
-			line = line[:1] + strings.Replace(line[1:], text, Shown, 1)
+	var out strings.Builder
+	lines := slices.Collect(strings.Lines(d))
+	for i, line := range lines {
+		// The path of the file is in two lines before the first "@@".
+		file := func(i int) bool {
+			return i >= 0 && i+2 < len(lines) && strings.HasPrefix(lines[i], "--- ") && lines[i+1] == "+++ "+lines[i][4:] && strings.HasPrefix(lines[i+2], "@@ ")
+		}
+		if text := strings.TrimSpace(line[1:]); strings.Contains(" +-", line[:1]) && text != "" && !t.clear[text] && !file(i) && !file(i-1) {
+			line = line[:1] + Shown + "\n"
 		}
 		out.WriteString(line)
 	}
@@ -294,8 +300,8 @@ func (t *Texts) Hide(s string) string {
 	for _, text := range t.find {
 		find(text, Shown)
 	}
-	for _, l := range t.lines {
-		for _, form := range l.forms {
+	for _, forms := range t.lines {
+		for _, form := range forms {
 			find(form, Shown)
 		}
 	}

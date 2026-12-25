@@ -622,7 +622,7 @@ func change(t *testing.T, p *Plan, addr string) Change {
 
 // A file that something else wrote with a sensitive text of several lines, such as
 // an exec that got it in env, has no mark. A diff has only some of its lines, and
-// after an edit the file does too: they are hidden, and not what is around them.
+// after an edit the file does too: then only what the config has in clear shows.
 func TestSensitiveLinesOnTheHost(t *testing.T) {
 	const (
 		held = "fake_note \"x\" {\n name = \"DIR/note\"\n env = { K = var.s }\n}\n"
@@ -636,7 +636,7 @@ func TestSensitiveLinesOnTheHost(t *testing.T) {
 		w.write(content + "port=1\n")
 		p = w.plan(what, port)
 		ch = change(t, p, "file_line.port")
-		if want := " (sensitive)\n (sensitive)\n (sensitive)\n-port=1\n+port=2\n"; ch.Sensitive || !strings.HasSuffix(ch.TextDiff, want) || ch.Hidden == "" {
+		if want := " (sensitive)\n (sensitive)\n (sensitive)\n-(sensitive)\n+port=2\n"; ch.Sensitive || !strings.HasSuffix(ch.TextDiff, want) || ch.Hidden == "" {
 			t.Errorf("%s: %+v", what, ch)
 		}
 	}
@@ -668,8 +668,32 @@ func TestSensitiveLinesOnTheHost(t *testing.T) {
 		t.Errorf("the line replaced: %+v", ch)
 	}
 	p = w.plan("the line copied", held+"file_replace \"key\" {\n path = \"DIR/f\"\n regexp = \"(?m)^(key=.*)$\"\n replacement = \"# $1\"\n}")
-	if ch = change(t, p, "file_replace.key"); !strings.HasSuffix(ch.TextDiff, "-(sensitive)\n+# (sensitive)\n") {
+	if ch = change(t, p, "file_replace.key"); !strings.HasSuffix(ch.TextDiff, "-(sensitive)\n+(sensitive)\n") {
 		t.Errorf("the line copied: %+v", ch)
+	}
+}
+
+// A file on the host can have a line of a sensitive text as it is, and the secret
+// beside it in another way, such as in quotes or since changed by hand. The plan
+// that takes the file over shows only what the config has in clear.
+func TestSensitiveLineBesideAnother(t *testing.T) {
+	const src = `
+file "key" {
+  path    = "DIR/key"
+  content = var.s
+  OWN
+}
+file "env" {
+  path    = "DIR/f"
+  content = "[global]\nuser=app\nport=2\n"
+  OWN
+}`
+	w := watch(t)
+	w.vars["s"] = "[global]\nuser=somebody\npw=" + hunter + "\n"
+	w.write("[global]\nuser=somebody\npw: 'Secret-by-hand'\nport=1\n")
+	ch := change(t, w.plan("taken over", src), "file.env")
+	if want := " [global]\n-(sensitive)\n-(sensitive)\n-(sensitive)\n+user=app\n+port=2\n"; ch.Sensitive || !strings.HasSuffix(ch.TextDiff, want) {
+		t.Errorf("%+v", ch)
 	}
 }
 

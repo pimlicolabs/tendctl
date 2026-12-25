@@ -614,3 +614,22 @@ mount "x" {
 		t.Errorf("%v: %s", r.Sensitive, r.Spec)
 	}
 }
+
+// What the type makes of a value that is one line of a sensitive text is.
+func TestSensitiveLineMovedByTheType(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": `
+variable "s" { sensitive = true }
+git_config "x" {
+  user  = "root"
+  key   = "http.extraheader"
+  value = split("\n", var.s)[1]
+}
+`})
+	g, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts, Vars: map[string]string{"s": "one\n" + hunter + "\n"}})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	if r := resourceOf(t, g, "git_config.x"); !slices.Contains(r.Sensitive, "values") {
+		t.Errorf("%v: %s", r.Sensitive, r.Spec)
+	}
+}

@@ -130,27 +130,34 @@ func TestError(t *testing.T) {
 	}
 }
 
-// A diff is hidden as a whole when a whole text is in it. A line of one is hidden
-// by itself, with the short ones that can be next to it.
+// A diff is hidden as a whole when a whole text is in it. When a line of one is,
+// only what the config has in clear shows.
 func TestDiff(t *testing.T) {
-	x := New("[global]\npin=12\nTOKEN=abcdefgh12345678\n", "hunter2")
+	all := New("[global]\npin=12\n\"key\": \"abcdefgh\",\nTOKEN=abcdefgh12345678\n", "hunter2")
+	x := all.Except(json.RawMessage(`{"content": "[global]\n  port=2\n"}`), nil)
 	for d, want := range map[string]string{
-		"@@ -1 +1 @@\n-a\n+b\n":                                       "@@ -1 +1 @@\n-a\n+b\n",
-		"@@ -1 +1 @@\n-a\n+T=hunter2\n":                               "",
-		"@@ -1 +1 @@\n-T=hunter2\n+a\n":                               "",
-		"@@ -1,2 +1,2 @@\n T=hunter2\n-a\n+b\n":                       "",
-		"@@ -1,2 +1,2 @@\n [global]\n-a\n+b\n":                        "@@ -1,2 +1,2 @@\n (sensitive)\n-a\n+b\n",
-		"@@ -1 +1 @@\n-pin=12\n+b\n":                                  "@@ -1 +1 @@\n-pin=12\n+b\n",
-		"@@ -1,2 +1,2 @@\n-  pin=12\n+b\n #TOKEN=abcdefgh12345678;\n": "@@ -1,2 +1,2 @@\n-  (sensitive)\n+b\n #(sensitive);\n",
-		"@@ -1 +1 @@\n-X abcdefgh12345678\n+b\n":                      "@@ -1 +1 @@\n-X (sensitive)\n+b\n",
+		"@@ -1 +1 @@\n-a\n+b\n":                 "@@ -1 +1 @@\n-a\n+b\n",
+		"@@ -1 +1 @@\n-a\n+T=hunter2\n":         "",
+		"@@ -1 +1 @@\n-T=hunter2\n+a\n":         "",
+		"@@ -1,2 +1,2 @@\n T=hunter2\n-a\n+b\n": "",
+		"@@ -1 +1 @@\n-pin=12\n+b\n":            "@@ -1 +1 @@\n-pin=12\n+b\n",
+		// The line that the config has says nothing.
+		"@@ -1,2 +1,2 @@\n [global]\n-a\n+port=2\n": "@@ -1,2 +1,2 @@\n [global]\n-a\n+port=2\n",
+		// Beside a line of the text, another one is written in another way.
+		"--- /f\n+++ /f\n@@ -1,4 +1,4 @@\n [global]\n #TOKEN=abcdefgh12345678;\n\n-key: abcdefgh\n+port=2\n\\ No newline at end of file\n": "--- /f\n+++ /f\n@@ -1,4 +1,4 @@\n [global]\n (sensitive)\n\n-(sensitive)\n+port=2\n\\ No newline at end of file\n",
+		"@@ -1,2 +1 @@\n--- a comment\n-X abcdefgh12345678\n+ port=2\n":                                                                    "@@ -1,2 +1 @@\n-(sensitive)\n-(sensitive)\n+ port=2\n",
 		// The whole text on one side, with a line of the other between.
-		"@@ -1,3 +1,4 @@\n [global]\n+x\n pin=12\n TOKEN=abcdefgh12345678\n": "",
+		"@@ -1,4 +1,5 @@\n [global]\n+x\n pin=12\n \"key\": \"abcdefgh\",\n TOKEN=abcdefgh12345678\n": "",
 	} {
 		if got, ok := x.Diff(d); got != want || ok != (want != "") {
 			t.Errorf("%q: %q, %v", d, got, ok)
 		}
 	}
-	// Lines too short to be hidden alone, with one of the other side between.
+	const other = "@@ -1,2 +1,2 @@\n [global]\n-a\n+port=2\n"
+	if got, ok := all.Diff(other); got != "@@ -1,2 +1,2 @@\n (sensitive)\n-(sensitive)\n+(sensitive)\n" || !ok {
+		t.Errorf("without a spec: %q", got)
+	}
+	// Lines too short to be found alone, with one of the other side between.
 	x = New("ab\ncd")
 	if _, ok := x.Diff("@@ -1,2 +1,2 @@\n ab\n-x\n+cd\n"); ok {
 		t.Error("a text of short lines")
