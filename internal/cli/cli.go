@@ -126,7 +126,7 @@ func (f *flags) addTarget(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&f.host, "host", "", "manage a host over SSH (an ssh destination: host, user@host or a config alias)")
 	cmd.Flags().StringArrayVar(&f.sshOpts, "ssh-option", nil, "extra ssh argument, such as --ssh-option=-p --ssh-option=2222 (with a fleet file, relative paths start in the directory of that file)")
 	cmd.Flags().StringVar(&f.container, "container", "", "manage a running Docker container")
-	cmd.Flags().StringVar(&f.stateDir, "state-dir", "", "state directory for a local run (default /var/lib/tend)")
+	cmd.Flags().StringVar(&f.stateDir, "state-dir", "", "state directory for a local run, not one with --host, --container or a fleet file (default /var/lib/tend)")
 	cmd.Flags().StringArrayVar(&f.agentBins, "agent-binary", nil, "tend binary for a host platform: --agent-binary linux/arm64=./tend-arm64")
 }
 
@@ -234,6 +234,15 @@ func (f *flags) target() (target.Target, error) {
 
 // load evaluates the config; nil facts only checks it.
 func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
+	res, err := f.result(fs)
+	if err != nil {
+		return nil, err
+	}
+	return res.Graph, nil
+}
+
+// result is load, with what else is known about the config.
+func (f *flags) result(fs *facts.Facts) (*config.Result, error) {
 	vars, err := f.varMap()
 	if err != nil {
 		return nil, err
@@ -248,7 +257,7 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 		if diags.HasErrors() {
 			return nil, &exitError{code: 1, msg: f.one.Name + ": " + fleet.ErrConfig.Error()}
 		}
-		return res.Graph, nil
+		return res, nil
 	}
 	env := map[string]string{}
 	for _, kv := range os.Environ() {
@@ -265,7 +274,7 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 	if diags.HasErrors() {
 		return nil, &exitError{code: 1, msg: "the config has errors"}
 	}
-	return res.Graph, nil
+	return res, nil
 }
 
 // printDiags prints diagnostics on standard error, with the lines of files that

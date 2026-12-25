@@ -47,6 +47,11 @@ func (f *flags) checkFleet(cmd *cobra.Command) (bool, error) {
 				return false, fmt.Errorf("--%s needs a fleet file, given with -f", name)
 			}
 		}
+		for _, c := range [][2]string{{"host", "on that host"}, {"container", "in that container"}} {
+			if given("state-dir") && given(c[0]) {
+				return false, fmt.Errorf("--state-dir cannot be used with --%s: the state of such a run is %s, in %s", c[0], c[1], state.DefaultDir)
+			}
+		}
 		return false, nil
 	}
 	for _, c := range [][2]string{

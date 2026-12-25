@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -1041,28 +1040,10 @@ host "unset-1" { vars = { text = env("TEND_E2E_UNSET") } }
 `,
 		})
 		fleet, wrong := filepath.Join(dir, "fleet.hcl"), filepath.Join(dir, "wrong.hcl")
-		// This docker notes what it is told to do, which names the container.
-		docker, err := exec.LookPath("docker")
-		if err != nil {
-			t.Fatal(err)
-		}
-		bin := t.TempDir()
-		ran := filepath.Join(bin, "ran")
-		if err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\necho \"$*\" >> "+ran+"\nexec "+docker+" \"$@\"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		env := []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")}
-		// inTest runs tend test, and returns the name of its container.
-		started := regexp.MustCompile(`tend-test-[0-9a-f]+`)
+		run := tendTest(t, h[0])
 		inTest := func(fleet string, args ...string) (container, out string, code int) {
 			t.Helper()
-			os.Remove(ran)
-			out, stderr, code := tend(t, env, append([]string{"test", "-f", fleet, "--image", h[0].image()}, args...)...)
-			log, _ := os.ReadFile(ran)
-			if container = started.FindString(string(log)); container != "" {
-				t.Cleanup(func() { exec.Command("docker", "rm", "-f", "-v", container).Run() })
-			}
-			return container, out + stderr, code
+			return run(append([]string{"-f", fleet}, args...)...)
 		}
 		// failed checks a test that failed after it started its container.
 		failed := func(container, out string, code int) {
@@ -1096,7 +1077,8 @@ host "unset-1" { vars = { text = env("TEND_E2E_UNSET") } }
 		has(t, out, "\nError: apply failed: ")
 		failed(container, out, code)
 
-		// What is wrong with a config is said, and of which host it is.
+		// What is wrong with a config is said, and of which host it is. That a
+		// value is missing is so only in a run.
 		for host, reason := range map[string]string{
 			"typo-1":  ":2: typo-1: a value was given for variable \"txet\", which the host's config does not declare",
 			"unset-1": ":3: unset-1: vars.text needs the environment variable TEND_E2E_UNSET, which is not set",
@@ -1105,7 +1087,11 @@ host "unset-1" { vars = { text = env("TEND_E2E_UNSET") } }
 			if want := "Error: " + wrong + reason + "\n\nError: " + host + ": the config has errors\n"; out != want {
 				t.Fatalf("got\n%s\nwant\n%s", out, want)
 			}
-			failed(container, out, code)
+			if host == "unset-1" {
+				failed(container, out, code)
+			} else if code != 1 || container != "" {
+				t.Fatalf("%s: exit %d, container %q", host, code, container)
+			}
 		}
 	})
 }

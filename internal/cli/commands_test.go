@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -21,8 +22,11 @@ func TestTestCancelled(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	ctx, cancel := context.WithCancelCause(context.Background())
 	time.AfterFunc(300*time.Millisecond, func() { cancel(cancelled{syscall.SIGINT}) })
+	if err := os.WriteFile(filepath.Join(dir, "main.hcl"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	cmd := testCmd()
-	cmd.SetArgs([]string{})
+	cmd.SetArgs([]string{"-c", dir})
 	cmd.SilenceUsage, cmd.SilenceErrors = true, true
 	err := cmd.ExecuteContext(ctx)
 	if c, ok := errors.AsType[cancelled](err); !ok || c.signal != syscall.SIGINT {
@@ -30,5 +34,46 @@ func TestTestCancelled(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(dir, "ran")); string(b) != "rm\n" {
 		t.Errorf("docker then ran %q", b)
+	}
+}
+
+// TestTestNeedsSystemd: tend test starts no container for a config with resources
+// that need systemd there.
+func TestTestNeedsSystemd(t *testing.T) {
+	const says = ": a container of tend test does not run systemd\n" +
+		"Check this config on a real host: tend apply, then tend plan --detailed-exitcode"
+	service := func(name, more string) string {
+		return "systemd_service \"" + name + "\" {\n  name = \"" + name + "\"\n" + more + "}\n"
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte("#!/bin/sh\necho \"$1\" >> "+dir+"/ran\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct{ config, needs string }{
+		"one":             {service("a", ""), "systemd_service.a"},
+		"four":            {service("a", "") + "hostname \"b\" { name = \"b\" }\nfirewall \"c\" {}\nsnap_package \"d\" { name = \"jq\" }\n", "systemd_service.a, hostname.b, firewall.c and 1 more"},
+		"a value to come": {service("a", "  user = host.user\n"), "systemd_service.a"},
+		"disabled":        {service("a", "  when = false\n"), ""},
+		"by the facts":    {service("a", "  when = host.os.family == \"rhel\"\n"), ""},
+		"none":            {"timezone \"utc\" { zone = \"Etc/UTC\" }\n", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ran := filepath.Join(dir, "ran")
+			os.Remove(ran)
+			config := t.TempDir()
+			if err := os.WriteFile(filepath.Join(config, "main.hcl"), []byte(c.config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := runTend(t, "test", "-c", config)
+			started, _ := os.ReadFile(ran)
+			if c.needs != "" {
+				if want := "tend test cannot apply " + c.needs + says; err == nil || err.Error() != want || len(started) > 0 {
+					t.Fatalf("err = %v, docker ran %q; want %s", err, started, want)
+				}
+			} else if err == nil || !strings.HasPrefix(err.Error(), "start container: ") || string(started) != "run\n" {
+				t.Fatalf("err = %v, docker ran %q", err, started)
+			}
+		})
 	}
 }

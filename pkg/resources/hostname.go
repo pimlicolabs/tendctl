@@ -71,6 +71,9 @@ var Hostname = resource.Define[HostnameSpec, hostnameObserved, struct{}]("hostna
 	"The host's name, set through systemd-hostnamed: the static name in /etc/hostname, which the host boots with, and the running name. When ignore_changes keeps one of the two, tend writes the other directly, without systemd-hostnamed. One per host. /etc/hosts is left alone: where nothing else resolves the name (Debian without systemd-resolved), map it to 127.0.1.1 with a hosts_entry. Removing it leaves the name as it is.",
 	false, hostnameImpl{})
 
+// NeedsSystemd: systemd-hostnamed sets the names.
+func (hostnameImpl) NeedsSystemd() {}
+
 // The files the names are read from. Unit tests point them elsewhere.
 var (
 	etcHostname    = "/etc/hostname"

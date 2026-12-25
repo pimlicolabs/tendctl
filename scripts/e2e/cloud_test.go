@@ -302,6 +302,34 @@ func TestCreate(t *testing.T) {
 	}
 }
 
+// flakyCancel is what a run printed, without most of the subtests that passed. The
+// one that failed is not the last that said something.
+const flakyCancel = `waited 1767363 us for slot 2
+=== RUN   TestCancel
+=== PAUSE TestCancel
+=== CONT  TestCancel
+=== RUN   TestCancel/fedora-45
+=== PAUSE TestCancel/fedora-45
+=== CONT  TestCancel/fedora-45
+=== RUN   TestCancel/fedora-45/docker/connection_lost
+    cancel_test.go:400: docker exec has no connection of its own to lose
+=== RUN   TestCancel/fedora-45/ssh/connection_lost
+    cancel_test.go:422: it stopped after 10.197633588s
+=== RUN   TestCancel/fedora-45/ssh/ctrl-c
+=== RUN   TestCancel/fedora-45/ssh/wrong_password
+    cancel_test.go:619: sudo on op@172.17.0.4: exit status 1: Sorry, try again.
+        
+        sudo: no password was provided
+        sudo: 1 incorrect password attempt
+--- FAIL: TestCancel (0.00s)
+    --- FAIL: TestCancel/fedora-45 (267.65s)
+        --- SKIP: TestCancel/fedora-45/docker/connection_lost (0.53s)
+        --- FAIL: TestCancel/fedora-45/ssh/connection_lost (33.89s)
+        --- PASS: TestCancel/fedora-45/ssh/ctrl-c (24.48s)
+        --- PASS: TestCancel/fedora-45/ssh/wrong_password (5.37s)
+FAIL
+`
+
 func TestJudge(t *testing.T) {
 	exit := errors.New("exit status 1")
 	for _, tc := range []struct {
@@ -316,6 +344,11 @@ func TestJudge(t *testing.T) {
 		{"skips a part", "--- PASS: TestX (1.00s)\n    --- PASS: TestX/droplet (1.00s)\n        --- SKIP: TestX/droplet/a (0.00s)\nPASS\n", nil, passed, ""},
 		{"fails", "    x_test.go:3: a log\n    x_test.go:9: wrong\n    e2e_test.go:220: remove fixture: rm: exit 1\n--- FAIL: TestX (1.00s)\n", exit, failed, "wrong; remove fixture: rm: exit 1"},
 		{"fails with more lines", "    x_test.go:9: apply: snap: exit status 1\n        error: cannot refresh: Post\n               no such host\n--- FAIL: TestX (1.00s)\n    --- FAIL: TestX/droplet (1.00s)\n", exit, failed, "apply: snap: exit status 1 error: cannot refresh: Post no such host"},
+		{"fails in a part", flakyCancel, exit, failed, "it stopped after 10.197633588s"},
+		{"fails in a part, and its host says more", "=== RUN   TestX/droplet\n=== RUN   TestX/droplet/a\n    x_test.go:9: wrong\n=== NAME  TestX/droplet\n    x_test.go:3: a log\n    e2e_test.go:220: remove fixture: rm: exit 1\n--- FAIL: TestX (1.00s)\n    --- FAIL: TestX/droplet (1.00s)\n        --- FAIL: TestX/droplet/a (1.00s)\n", exit, failed, "wrong; remove fixture: rm: exit 1"},
+		{"fails after its parts", "=== RUN   TestX/droplet\n=== RUN   TestX/droplet/a\n    x_test.go:3: a log\n=== NAME  TestX/droplet\n    x_test.go:9: wrong\n=== RUN   TestX/droplet/b\n    x_test.go:3: a log\n--- FAIL: TestX (1.00s)\n    --- FAIL: TestX/droplet (1.00s)\n        --- PASS: TestX/droplet/a (1.00s)\n        --- PASS: TestX/droplet/b (1.00s)\n", exit, failed, "wrong"},
+		{"cannot clean up after its parts", "=== RUN   TestX/droplet\n=== RUN   TestX/droplet/a\n    x_test.go:3: a log\n=== NAME  TestX/droplet\n    e2e_test.go:220: remove fixture: rm: exit 1\n--- FAIL: TestX (1.00s)\n    --- FAIL: TestX/droplet (1.00s)\n        --- PASS: TestX/droplet/a (1.00s)\n", exit, failed, "remove fixture: rm: exit 1"},
+		{"fails in a part that says nothing", "=== RUN   TestX/a\n    x_test.go:3: a log\n=== RUN   TestX/b\n--- FAIL: TestX (1.00s)\n    --- PASS: TestX/a (1.00s)\n    --- FAIL: TestX/b (1.00s)\n", exit, failed, exit.Error()},
 		{"leaves something", "    e2e_test.go:213: remove what the test applied: no\n--- FAIL: TestX (1.00s)\n", exit, failed, "remove what the test applied: no"},
 		{"hangs", "    x_test.go:3: a log\npanic: test timed out after 15m0s\n\trunning tests:\n", exit, failed, "test timed out after 15m0s"},
 		{"says nothing", "", exit, failed, "exit status 1"},

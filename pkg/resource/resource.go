@@ -324,6 +324,11 @@ type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 // its removal, and so is one that a record which must go by then waits for.
 type DeleteLast interface{ DeleteLast() }
 
+// NeedsSystemd marks a type none of whose resources can be applied where
+// systemd does not run, as in most containers. One that only tells systemd what
+// it changed, where it runs, is not such a type.
+type NeedsSystemd interface{ NeedsSystemd() }
+
 // Refiller marks a type that claims its path and has content of its own under
 // it that another resource can take, such as an archive one of whose entries
 // a file resource writes: when that resource's path leaves, Read misses the
@@ -573,6 +578,7 @@ type Type struct {
 	needs               func(spec any) []Need
 	deleteBeforeReplace bool
 	deleteLast          bool
+	needsSystemd        bool
 	refills             bool
 	redirects           bool
 	// stored is set for External types.
@@ -758,6 +764,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	_, t.deleteLast = impl.(DeleteLast)
+	_, t.needsSystemd = impl.(NeedsSystemd)
 	_, t.deletesTree = impl.(TreeDeleter)
 	_, t.refills = impl.(Refiller)
 	_, t.redirects = impl.(Redirector)
@@ -925,6 +932,10 @@ func (t *Type) DeletesTree() bool { return t.deletesTree }
 // DeletesLast reports whether a record leaving the config is removed after
 // the resources in the config are applied (DeleteLast).
 func (t *Type) DeletesLast() bool { return t.deleteLast }
+
+// NeedsSystemd reports whether no resource of the type can be applied where
+// systemd does not run (NeedsSystemd).
+func (t *Type) NeedsSystemd() bool { return t.needsSystemd }
 
 // Refills reports whether the type puts back content of its own under its
 // path once another resource's leaves it (Refiller).

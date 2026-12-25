@@ -78,6 +78,8 @@ var SystemdService = resource.Define[SystemdServiceSpec, unitObserved, unitData]
 	"A systemd unit: its unit file, whether it starts at boot and whether it runs. A new unit file whose unit does not start is taken back. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is.",
 	false, unitImpl{})
 
+func (unitImpl) NeedsSystemd() {}
+
 // Setting: without a unit file only the unit's state is managed. Whoever
 // provides the unit, such as a package, decides whether it is there.
 func (unitImpl) Setting(c *resource.Ctx, s *SystemdServiceSpec) bool { return s.UnitFile == "" }

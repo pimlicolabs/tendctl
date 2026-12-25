@@ -90,8 +90,8 @@ func External(name, doc string, spec, observed reflect.Type, traits Traits, ops 
 }
 
 // CoreOnly names what the type implements that a provider's type cannot: the
-// interfaces through which a type tells the engine about paths and files, or
-// what only those need. Operations has none of them.
+// interfaces through which a type tells the engine about paths and files, what
+// only those need, and NeedsSystemd. Neither Operations nor Traits has them.
 func (t *Type) CoreOnly() []string {
 	var out []string
 	for _, h := range []struct {
@@ -114,6 +114,7 @@ func (t *Type) CoreOnly() []string {
 		{"IDConcealer", t.concealID != nil},
 		{"Refiller", t.refills},
 		{"Redirector", t.redirects},
+		{"NeedsSystemd", t.needsSystemd},
 	} {
 		if h.has {
 			out = append(out, h.name)
