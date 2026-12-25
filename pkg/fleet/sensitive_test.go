@@ -52,7 +52,7 @@ func TestSensitive(t *testing.T) {
 				if slices.Contains(r.Sensitive, "content") != want {
 					t.Errorf("%s: %s: %v, want %t", name, r.Address(), r.Sensitive, want)
 				}
-				if want && secret.New(secret.Of(r.Spec, r.Sensitive, r.Secrets)...).Hide(hunter) != secret.Shown {
+				if want && secret.New(append(secret.Of(r.Spec, r.Sensitive), r.Secrets...)...).Hide(hunter) != secret.Shown {
 					t.Errorf("%s: %s: its secret is not known", name, r.Address())
 				}
 			}
@@ -63,14 +63,15 @@ func TestSensitive(t *testing.T) {
 func TestSensitiveWhereTendPrints(t *testing.T) {
 	write(t, map[string]string{hunter + "/main.hcl": "", "web/main.hcl": ""})
 	for src, want := range map[string]string{
-		"hosts {\n for_each = [local.s]\n}":                                "a key is sensitive",
-		"hosts {\n for_each = { (local.s) = 1 }\n}":                        "a key is sensitive",
-		"host \"a\" {\n groups = [local.s]\n}":                             "groups is sensitive",
-		"host \"a\" {\n config = [\"./${local.s}\"]\n}":                    "config is sensitive",
-		"host \"a\" {\n vars = { (local.s) = 1 }\n}":                       "the name of a variable is sensitive",
-		"host \"a\" {\n vars = { a = file(local.s) }\n}":                   "an argument is sensitive",
-		"host \"a\" {\n vars = { a = local.s + 1 }\n}":                     "details are not shown",
-		"host \"a\" {\n vars = { a = jsondecode(sensitive(\"{h2x\")) }\n}": "an argument is sensitive",
+		"hosts {\n for_each = [local.s]\n}":                                      "a key is sensitive",
+		"hosts {\n for_each = { (local.s) = 1 }\n}":                              "a key is sensitive",
+		"host \"a\" {\n groups = [local.s]\n}":                                   "groups is sensitive",
+		"host \"a\" {\n config = [\"./${local.s}\"]\n}":                          "config is sensitive",
+		"host \"a\" {\n vars = { (local.s) = 1 }\n}":                             "the name of a variable is sensitive",
+		"host \"a\" {\n vars = { a = file(local.s) }\n}":                         "an argument is sensitive",
+		"host \"a\" {\n vars = { a = [for x in toset([local.s]) : file(x)] }\n}": "details are not shown",
+		"host \"a\" {\n vars = { a = local.s + 1 }\n}":                           "details are not shown",
+		"host \"a\" {\n vars = { a = jsondecode(sensitive(\"{h2x\")) }\n}":       "an argument is sensitive",
 	} {
 		_, got := load(t, "locals {\n s = sensitive(\""+hunter+"\")\n}\n"+src)
 		if !strings.Contains(got, want) || strings.Contains(got, hunter) || strings.Contains(got, "h2x") {
@@ -91,6 +92,44 @@ func TestSensitiveWhereTendPrints(t *testing.T) {
 	}
 	if v := loaded(t, fmt.Sprintf(groups, hunter, hunter)).Hosts[0].Values["a"]; !v.Sensitive {
 		t.Errorf("%#v", v)
+	}
+}
+
+// A value for a variable that only the config marks is as one that the fleet file
+// marks: also when the config has an error, and in what another host reads.
+func TestSensitiveByConfig(t *testing.T) {
+	write(t, map[string]string{
+		"db/main.hcl":     "variable \"pw\" {\n sensitive = true\n}\nvariable \"plain\" { default = 1 }\nfile \"x\" {\n path = \"/x\"\n content = fleet.host.vars.pw\n}",
+		"web/main.hcl":    "file \"x\" {\n path = \"/x\"\n content = fleet.hosts[\"db-1\"].vars.pw\n}\nfile \"y\" {\n path = \"/y\"\n content = \"${fleet.groups.g[\"db-1\"].vars.plain}\"\n}",
+		"lacks/main.hcl":  "variable \"pw\" { sensitive = true }\nvariable \"other\" {}",
+		"broken/main.hcl": "variable \"pw\" {\n sensitive = true\n}\nfile \"x\" {{",
+	})
+	const db = "group \"g\" { vars = { pw = \"" + hunter + "\", plain = 2 } }\nhost \"db-1\" {\n config = [\"./db\"]\n groups = [\"g\"]\n}\nhost \"web-1\" { config = [\"./web\"] }\n"
+	for i, h := range loaded(t, db).Hosts {
+		res, diags := h.Config(testFacts, nil)
+		if diags.HasErrors() {
+			t.Fatal(printed(t, res, diags))
+		}
+		for _, r := range res.Graph.Resources {
+			if got, want := slices.Contains(r.Sensitive, "content"), r.Name == "x"; got != want {
+				t.Errorf("host %d: %s: %v", i, r.Address(), r.Sensitive)
+			}
+		}
+		if v := h.Values["pw"]; i == 0 && (v.String() != "(sensitive)" || h.Values["plain"].String() != "2") {
+			t.Errorf("%v", h.Values)
+		}
+	}
+	for _, dir := range []string{"lacks", "broken"} {
+		h := loaded(t, "host \"a\" {\n config = [\"./"+dir+"\"]\n vars = { pw = \""+hunter+"\" }\n}").Hosts[0]
+		res, diags := h.Config(testFacts, nil)
+		if got := printed(t, res, diags); !diags.HasErrors() || strings.Contains(got, hunter) || h.Values["pw"].String() != "(sensitive)" {
+			t.Errorf("%s: %s, %s", dir, h.Values["pw"], got)
+		}
+	}
+	h := loaded(t, "group \"x\" { vars = { pw = \""+hunter+"\" } }\ngroup \"y\" { vars = { pw = \"hunter3\" } }\nhost \"a\" {\n groups = [\"y\", \"x\"]\n config = [\"./db\"]\n}").Hosts[0]
+	res, diags := h.Config(testFacts, nil)
+	if got := printed(t, res, diags); !strings.Contains(got, "from two groups") || strings.Contains(got, "hunter") {
+		t.Error(got)
 	}
 }
 
@@ -139,6 +178,11 @@ func TestSensitiveDestination(t *testing.T) {
 		if got := h.hide(errors.New("ssh me@" + hunter + ": no " + hunter)); got.Error() != want.err {
 			t.Errorf("%s: %s", src, got)
 		}
+	}
+	// ssh writes a host in lower case, and quotes a part of an option.
+	h := loaded(t, "host \"web-1\" {\n config = [\"./web\"]\n ssh = sensitive(\"me@Hunter2.Example\")\n ssh_options = [sensitive(\"-oKexAlgorithms=hunter3,hunter4\")]\n}").Hosts[0]
+	if got := h.hide(errors.New("ssh hunter2.example: bad \"hunter3\", 'hunter3,hunter4'")).Error(); strings.Contains(got, "hunter") {
+		t.Error(got)
 	}
 	// Each phase hides them.
 	r, hosts := run(t, 1, Options{})

@@ -158,7 +158,7 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 	l := newLoader(opts)
 	g := l.load()
 	files := l.shownFiles()
-	hideNumbers(l.diags, files)
+	hideSource(l.diags, l.parser.Files(), files)
 	return &Result{Graph: g, Files: files, Variables: l.variables}, l.diags
 }
 

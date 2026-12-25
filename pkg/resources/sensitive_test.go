@@ -3,7 +3,9 @@ package resources
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -41,5 +43,20 @@ func TestHiddenFiles(t *testing.T) {
 		if got := tc.typ.HiddenFiles(c, spec); !slices.Contains(got, tc.want) {
 			t.Errorf("%s hides %q, want %s", tc.typ.Name, got, tc.want)
 		}
+	}
+}
+
+// An error of a download has its URL as the config does, once: the engine finds
+// a secret in that, but not in what net/http makes of it.
+func TestDownloadErrorNamesTheURL(t *testing.T) {
+	const url = "http://bot:pw@127.0.0.1:1/a b\"c?sig=x"
+	c := &resource.Ctx{Context: context.Background()}
+	_, _, err := fetchOnce(c, &DownloadSpec{URL: url, Path: filepath.Join(t.TempDir(), "f")})
+	if err == nil || !strings.HasPrefix(err.Error(), "GET "+url+": dial tcp ") {
+		t.Errorf("err = %v", err)
+	}
+	s := &DownloadSpec{URL: "http://u:p/w@h/", Path: "/x"}
+	if err := s.Normalize(); err == nil || !strings.HasPrefix(err.Error(), `url "http://u:p/w@h/": invalid port`) {
+		t.Errorf("err = %v", err)
 	}
 }

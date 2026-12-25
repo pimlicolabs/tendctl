@@ -195,7 +195,7 @@ output "path" { value = file.f.content }
 		if r := resourceOf(t, g, "file.plain"); r.Sensitive != nil || r.Secrets != nil {
 			t.Errorf("%s: file.plain is sensitive: %v %q", name, r.Sensitive, r.Secrets)
 		}
-		if r := resourceOf(t, g, "module.m.file.f"); !slices.Equal(r.Sensitive, []string{"content"}) || !slices.Contains(secret.Of(r.Spec, r.Sensitive, r.Secrets), hunter) {
+		if r := resourceOf(t, g, "module.m.file.f"); !slices.Equal(r.Sensitive, []string{"content"}) || !slices.Contains(append(secret.Of(r.Spec, r.Sensitive), r.Secrets...), hunter) {
 			t.Errorf("%s: in the module: %v %q", name, r.Sensitive, r.Secrets)
 		}
 	}
@@ -247,10 +247,10 @@ exec "x" {
 	if errs != "" {
 		t.Fatal(errs)
 	}
-	if r := resourceOf(t, g, "file.x"); !slices.Equal(secret.Of(r.Spec, r.Sensitive, r.Secrets), []string{hunter}) {
+	if r := resourceOf(t, g, "file.x"); !slices.Equal(r.Secrets, []string{hunter}) {
 		t.Errorf("file.x: %v %q", r.Sensitive, r.Secrets)
 	}
-	if r := resourceOf(t, g, "file.y"); !slices.Equal(secret.Of(r.Spec, r.Sensitive, r.Secrets), []string{"other-secret"}) {
+	if r := resourceOf(t, g, "file.y"); !slices.Equal(r.Secrets, []string{"other-secret"}) {
 		t.Errorf("file.y: %v %q", r.Sensitive, r.Secrets)
 	}
 }
@@ -271,7 +271,7 @@ exec "x" {
 	if errs != "" {
 		t.Fatal(errs)
 	}
-	if r := resourceOf(t, g, "exec.x"); !slices.Equal(r.Secrets, []string{"SOMEBODY", hunter}) {
+	if r := resourceOf(t, g, "exec.x"); !slices.Contains(r.Secrets, "SOMEBODY") || !slices.Contains(r.Secrets, hunter) {
 		t.Errorf("%q", r.Secrets)
 	}
 }
@@ -379,20 +379,128 @@ func TestSensitiveNumbers(t *testing.T) {
 }
 
 func TestMaskSource(t *testing.T) {
+	block := func(line string) string {
+		return "variable \"v\" {\n  " + line + "\n  sensitive = true\n}\nx = \"y\"\n"
+	}
 	for in, want := range map[string]string{
 		`a = sensitive("abc")`:                                        `a = sensitive("***")`,
 		`a = sensitive(trimspace(file("abc")))`:                       `a = sensitive(trimspace(file("abc")))`,
 		`a = sensitive(jsonencode({ k = "abc", n = 12 }))`:            `a = sensitive(jsonencode({ k = "***", n = ** }))`,
-		`a = [sensitive("a${x}b"), "abc"]`:                            `a = [sensitive("*${x}*"), "abc"]`,
+		`a = [sensitive("a${x}b"), "abc"]`:                            `a = [sensitive("*${*}*"), "***"]`,
 		"a = sensitive(<<EOT\nabc\nde\nEOT\n)":                        "a = sensitive(<<EOT\n***\n**\nEOT\n)",
 		"variable \"v\" {\n default = \"abc\"\n}":                     "variable \"v\" {\n default = \"abc\"\n}",
 		"variable \"v\" {\n default = \"abc\"\n sensitive = true\n}":  "variable \"v\" {\n default = \"***\"\n sensitive = true\n}",
 		"variable \"v\" {\n sensitive = false\n default = \"abc\"\n}": "variable \"v\" {\n sensitive = false\n default = \"abc\"\n}",
-		"variable \"v\" {\n sensitive = true\n description = \"d\"\n default = { a = [\"abc\",\n 1] }\n}\nx = \"y\"": "variable \"v\" {\n sensitive = true\n description = \"d\"\n default = { a = [\"***\",\n *] }\n}\nx = \"y\"",
+		"variable \"v\" {\n sensitive = true\n description = \"d\"\n default = { a = [\"abc\",\n 1] }\n}\nx = \"y\"": "variable \"v\" {\n sensitive = true\n description = \"*\"\n default = { * = [\"***\",\n *] }\n}\nx = \"y\"",
 		"variable \"v\" {\n sensitive = true\n default = \"abc":                                                      "variable \"v\" {\n sensitive = true\n default = \"***",
+		`a = sensitive(abc)`:                        `a = sensitive(***)`,
+		`a = sensitive('abc')`:                      `a = sensitive('***')`,
+		`a = sensitive("x"abc")`:                    `a = sensitive("*"***"*`,
+		`a = sensitive(ab)cd)`:                      `a = sensitive(**)**)`,
+		`a = "x${sensitive(var.a)}"`:                `a = "x${sensitive(var.a)}"`,
+		"a = sensitive(\"abc\")\nb = c.d":           "a = sensitive(\"***\")\nb = c.d",
+		block("default = 'abc'"):                    block("default = *****"),
+		block("default = abc"):                      block("default = ***"),
+		block("default = 9abc"):                     block("default = ****"),
+		block("default = \"ab\"cde\""):              strings.Replace(block("default = \"**\"***\""), `"y"`, `"*"`, 1),
+		block("default = \"ab${cde\""):              strings.Replace(block("default = \"***{***\""), `"y"`, `"*"`, 1),
+		block("default = ab}cd"):                    block("default = **}**"),
+		block("defualt = \"abc\""):                  block("defualt = \"***\""),
+		block("default: \"abc\""):                   block("******** \"***\""),
+		block("default \"abc\""):                    block("default \"***\""),
+		block("default = <<EOT\n{\n}\nabc=\nEOT\n"): block("default = *****\n{\n}\n***=\n***\n"),
 	} {
 		if got := string(maskSource([]byte(in), "x.hcl", nil)); got != want {
 			t.Errorf("%s\ngot  %s\nwant %s", in, got, want)
+		}
+	}
+}
+
+// A secret that is written wrong is in no error.
+func TestSensitiveTypo(t *testing.T) {
+	for _, line := range []string{
+		"default = 'hunter2'", "default = hunter2", `default = "ab"hunter2"`, `default = "ab${hunter2"`, "default = 9hunter2",
+		`defualt = "hunter2"`, `default: "hunter2"`, `default "hunter2"`, `default = "a\hunter2"`,
+	} {
+		for _, src := range []string{"variable \"s\" {\n  " + line + "\n  sensitive = true\n}\n", "variable \"s\" {\n  sensitive = true\n  " + line + "\n}\n"} {
+			dir := write(t, map[string]string{"main.hcl": src})
+			if text := printed(t, Options{Dirs: []string{dir}, Facts: testFacts}); text == "" || strings.Contains(text, "hunter2") {
+				t.Errorf("%s:\n%s", src, text)
+			}
+		}
+	}
+	for _, arg := range []string{"hunter2", "'hunter2'", `"a"hunter2"`, `"a${hunter2}"`, "hunter2)x", "9hunter2"} {
+		dir := write(t, map[string]string{"main.hcl": "locals {\n  s = sensitive(" + arg + ")\n}\noutput \"o\" { value = local.s }\n"})
+		if text := printed(t, Options{Dirs: []string{dir}, Facts: testFacts}); text == "" || strings.Contains(text, "hunter2") {
+			t.Errorf("%s:\n%s", arg, text)
+		}
+	}
+}
+
+// HCL takes the marks off a collection that a for goes through, and its errors
+// list the values of the variables around them.
+func TestSensitiveLoops(t *testing.T) {
+	const head = `variable "set" {
+  type      = set(string)
+  sensitive = true
+  default   = ["hunter2"]
+}
+variable "m" {
+  sensitive = true
+  default   = { hunter2 = "a" }
+}
+variable "s" {
+  sensitive = true
+  default   = "hunter2"
+}
+locals { t = { hunter2 = "one" } }
+file "x" {
+  path    = "/x"
+  content = %s
+}
+`
+	for _, expr := range []string{
+		`join(",", [for x in var.set : file(x)])`,
+		`join(",", [for k, v in var.m : file(k)])`,
+		`join(",", [for x in toset([var.s]) : file(x)])`,
+		`join(",", [for x in var.set : x + 1])`,
+		`join(",", [for y in [1] : join(",", [for x in var.set : file(x)])])`,
+		`"%{ for x in var.set }${file(x)}%{ endfor }"`,
+		`join(",", [for x in var.set : {}[x]])`,
+		`join(",", [for x in var.set : env(x)])`,
+		`join(",", [for x in var.set : templatefile(x, {})])`,
+	} {
+		dir := write(t, map[string]string{"main.hcl": fmt.Sprintf(head, expr)})
+		if text := printed(t, Options{Dirs: []string{dir}, Facts: testFacts}); text == "" || strings.Contains(text, "hunter2") {
+			t.Errorf("%s:\n%s", expr, text)
+		}
+	}
+	for _, expr := range []string{
+		`join(",", [for k in [var.s] : local.t[k]])`,
+		`join(",", [for k in var.set : local.t[k]])`,
+		`join(",", [for k, v in var.m : local.t[k]])`,
+		`join(",", values({ for k in var.set : "a" => local.t[k] }))`,
+		`"%{ for k in var.set }${local.t[k]}%{ endfor }"`,
+		`join(",", [for a in [var.set] : join(",", [for k in a : local.t[k]])])`,
+	} {
+		g, errs := load(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": fmt.Sprintf(head, expr)})}, Facts: testFacts})
+		if errs != "" {
+			t.Errorf("%s: %s", expr, errs)
+		} else if r := resourceOf(t, g, "file.x"); !slices.Contains(r.Sensitive, "content") {
+			t.Errorf("%s is not sensitive", expr)
+		}
+	}
+}
+
+// What a call gives a sensitive variable is not marked where it is written.
+func TestSensitiveInput(t *testing.T) {
+	for _, expr := range []string{`local.pw + 1`, `file(local.pw)`, `{ a = local.pw }.b[local.pw]`} {
+		dir := write(t, map[string]string{
+			"main.hcl":   "locals {\n  pw = \"" + hunter + "\"\n}\nmodule \"m\" {\n  source = \"./m\"\n  x      = " + expr + "\n}\n",
+			"m/main.hcl": "variable \"x\" { sensitive = true }\n",
+		})
+		if text := printed(t, Options{Dirs: []string{dir}, Facts: testFacts}); text == "" || strings.Contains(text, hunter) {
+			t.Errorf("%s:\n%s", expr, text)
 		}
 	}
 }

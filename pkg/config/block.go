@@ -222,7 +222,7 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 		}
 		attrs[field.Name] = v
 		if IsSensitive(v) {
-			v, hidden[field.Name] = v.UnmarkDeep()
+			v, hidden[field.Name] = follow(v).UnmarkDeep()
 		}
 		if !v.IsWhollyKnown() {
 			known = false
@@ -281,7 +281,7 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 		attrs[f.Name] = v
 	}
 	slices.Sort(res.Sensitive)
-	res.Secrets = secret.Within(texts, raw, res.Sensitive)
+	res.Secrets = texts
 	return res, cty.ObjectVal(attrs), diags
 }
 

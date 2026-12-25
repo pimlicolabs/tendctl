@@ -2,7 +2,9 @@
 package secret
 
 import (
+	"cmp"
 	"encoding/json"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,48 +21,71 @@ const minLine = 8
 // Texts finds sensitive texts in others. The zero value finds none, and so does
 // nil.
 type Texts struct {
-	// find has each text in the forms that it is printed in.
+	// find has each text in the forms that it is printed in, and so has has.
 	find []string
+	has  map[string]bool
 	// names maps whole texts, such as the ID of a resource, to what is printed
 	// in their place.
 	names [][2]string
 }
 
 // New returns the Texts of the given ones. Of a text with several lines each
-// line is found too, unless the text has another one in it: then that is what
-// is secret, and the lines around it are, say, those of a script.
+// line is found too, and of a URL the parts that errors print alone.
 func New(texts ...string) *Texts {
 	t := &Texts{}
-	seen := map[string]bool{}
-	add := func(text string) {
-		for _, form := range forms(text) {
-			if form != "" && !seen[form] {
-				seen[form] = true
-				t.find = append(t.find, form)
-			}
-		}
-	}
-	texts = slices.Compact(slices.Sorted(slices.Values(texts)))
+	t.Add(texts...)
 	for _, text := range texts {
-		add(text)
-		add(strings.TrimSpace(text))
-		if !strings.Contains(strings.TrimSpace(text), "\n") ||
-			slices.ContainsFunc(texts, func(other string) bool {
-				return strings.TrimSpace(other) != "" && strings.TrimSpace(other) != strings.TrimSpace(text) && strings.Contains(text, other)
-			}) {
+		t.Add(urlParts(strings.TrimSpace(text))...)
+		if !strings.Contains(strings.TrimSpace(text), "\n") {
 			continue
 		}
 		for line := range strings.Lines(text) {
 			if line = strings.TrimSpace(line); len(line) >= minLine {
-				add(line)
+				t.Add(line)
 			}
 		}
 	}
 	return t
 }
 
-// forms returns text as it is, and as errors and logs quote it: like Go, JSON
-// and a shell.
+// Add makes t find texts too, but not their lines: such as a script in which
+// only a password is secret, of which New was told.
+func (t *Texts) Add(texts ...string) {
+	for _, text := range texts {
+		for _, form := range slices.Concat(forms(text), forms(strings.TrimSpace(text))) {
+			if form != "" && !t.has[form] {
+				if t.has == nil {
+					t.has = map[string]bool{}
+				}
+				t.has[form] = true
+				t.find = append(t.find, form)
+			}
+		}
+	}
+}
+
+// urlParts returns what is secret in text if that is a URL. Errors of git and of
+// Go leave the password out, and what is around it is then no longer the text.
+func urlParts(text string) []string {
+	u, err := url.Parse(text)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil
+	}
+	var out []string
+	if password, ok := u.User.Password(); ok {
+		out = append(out, password)
+	}
+	if u.RawQuery != "" {
+		out = append(out, u.RawQuery)
+	}
+	if path := u.EscapedPath(); len(path) > 1 {
+		out = append(out, u.Host+path)
+	}
+	return out
+}
+
+// forms returns text as it is, and as errors and logs quote it: like Go, JSON,
+// a shell and a URL.
 func forms(text string) []string {
 	quoted := strconv.Quote(text)
 	out := []string{text, quoted[1 : len(quoted)-1], strings.ReplaceAll(text, "'", `'\''`)}
@@ -73,7 +98,19 @@ func forms(text string) []string {
 	if enc.Encode(text) == nil {
 		out = append(out, strings.TrimSuffix(plain.String(), "\"\n")[1:])
 	}
-	return out
+	return append(out, url.PathEscape(text), url.QueryEscape(text), (&url.URL{Path: text}).EscapedPath())
+}
+
+// isIn reports whether text is in s, in any of its forms and without the white
+// space around it, which a type or a function can take off.
+func isIn(text, s string) bool {
+	return slices.ContainsFunc(forms(strings.TrimSpace(text)), func(form string) bool { return form != "" && strings.Contains(s, form) })
+}
+
+// Composed reports whether text was made around all of parts: then these are
+// what is secret in it, and the rest is not.
+func Composed(text string, parts []string) bool {
+	return len(parts) > 0 && !slices.ContainsFunc(parts, func(part string) bool { return !isIn(part, text) })
 }
 
 // Name makes Hide print shown in the place of name.
@@ -84,8 +121,6 @@ func (t *Texts) Name(name, shown string) {
 	for i, form := range forms(name) {
 		t.names = append(t.names, [2]string{form, forms(shown)[i]})
 	}
-	// The longest goes first: another one can start with it.
-	slices.SortStableFunc(t.names, func(a, b [2]string) int { return len(b[0]) - len(a[0]) })
 }
 
 // In reports whether there is a sensitive text in s.
@@ -112,41 +147,51 @@ func (t *Texts) InDiff(d string) bool {
 	return t.In(d) || t.In(old.String()) || t.In(new.String())
 }
 
-// Hide returns s with Shown in the place of each sensitive text. Texts that
-// overlap are hidden as one: nothing is left of either.
+// Hide returns s with Shown in the place of each sensitive text, and with what is
+// printed for each name in the place of that. Those that overlap are hidden as
+// one: nothing is left of either.
 func (t *Texts) Hide(s string) string {
 	if t == nil {
 		return s
 	}
-	for _, n := range t.names {
-		s = strings.ReplaceAll(s, n[0], n[1])
+	type span struct {
+		from, to int
+		shown    string
 	}
-	type span struct{ from, to int }
 	var spans []span
-	for _, text := range t.find {
+	find := func(text, shown string) {
 		for at := 0; ; {
 			i := strings.Index(s[at:], text)
 			if i < 0 {
-				break
+				return
 			}
-			spans = append(spans, span{at + i, at + i + len(text)})
+			spans = append(spans, span{at + i, at + i + len(text), shown})
 			at += i + 1
 		}
+	}
+	for _, n := range t.names {
+		find(n[0], n[1])
+	}
+	for _, text := range t.find {
+		find(text, Shown)
 	}
 	if len(spans) == 0 {
 		return s
 	}
-	slices.SortFunc(spans, func(a, b span) int { return a.from - b.from })
+	// The longest first of those that start together, and a name before a text.
+	slices.SortStableFunc(spans, func(a, b span) int { return cmp.Or(a.from-b.from, b.to-a.to) })
 	var out strings.Builder
 	done := 0
 	for i := 0; i < len(spans); {
-		from, to := spans[i].from, spans[i].to
-		for i++; i < len(spans) && spans[i].from < to; i++ {
-			to = max(to, spans[i].to)
+		all := spans[i]
+		for i++; i < len(spans) && spans[i].from < all.to; i++ {
+			if spans[i].to > all.to {
+				all.to, all.shown = spans[i].to, Shown
+			}
 		}
-		out.WriteString(s[done:from])
-		out.WriteString(Shown)
-		done = to
+		out.WriteString(s[done:all.from])
+		out.WriteString(all.shown)
+		done = all.to
 	}
 	out.WriteString(s[done:])
 	return out.String()

@@ -148,14 +148,27 @@ func (v Value) quoted(text string) string {
 	return strconv.Quote(text)
 }
 
-// take gives h what its groups and its own block give.
+// take gives h what its groups and its own block give. What its config marks as
+// sensitive is so from here on: wherever a value is printed, and in the config of
+// another host that reads it.
 func (h *Host) take(own gives) {
+	for _, name := range h.Groups {
+		h.addDirs(h.fleet.groups[name].dirs)
+	}
+	h.addDirs(own.dirs)
+	declared, err := config.SensitiveVariables(h.paths())
+	mark := func(variable string, v Value) Value {
+		if err != nil || declared[variable] { // what cannot be read is an error of the config
+			v.Sensitive, v.marked = true, config.Sensitive(v.marked)
+		}
+		return v
+	}
+
 	h.Values = map[string]Value{}
 	byGroups := map[string][]Value{}
 	for _, name := range h.Groups {
-		group := h.fleet.groups[name]
-		h.addDirs(group.dirs)
-		for variable, v := range group.values {
+		for variable, v := range h.fleet.groups[name].values {
+			v = mark(variable, v)
 			if name == all {
 				h.Values[variable] = v
 			} else {
@@ -163,7 +176,6 @@ func (h *Host) take(own gives) {
 			}
 		}
 	}
-	h.addDirs(own.dirs)
 	for _, variable := range slices.Sorted(maps.Keys(byGroups)) {
 		if _, ok := own.values[variable]; ok {
 			continue // which settles it
@@ -176,7 +188,9 @@ func (h *Host) take(own gives) {
 			h.conflicts = append(h.conflicts, conflict(h.Name, variable, given))
 		}
 	}
-	maps.Copy(h.Values, own.values)
+	for variable, v := range own.values {
+		h.Values[variable] = mark(variable, v)
+	}
 }
 
 // takeSSHOptions gives h the ssh options of its own block, then those of its
@@ -193,6 +207,15 @@ func (h *Host) takeSSHOptions(own gives) {
 			h.lacks = append(h.lacks, o.lack)
 		}
 	}
+}
+
+// paths returns where the config directories of h are.
+func (h *Host) paths() []string {
+	var out []string
+	for _, d := range h.Dirs {
+		out = append(out, d.Path)
+	}
+	return out
 }
 
 // addDirs adds the directories that h does not have, by whatever path.

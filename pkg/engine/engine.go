@@ -313,9 +313,9 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	unkeep := pl.keepForgotten(c)
 	c.Left = false
 	if why := pl.notIts(t, rec); why != "" {
-		c.Logf("not deleting what is at %s: %s", shownRecord(c, t, rec), why)
+		c.Logf("not deleting what is at %s: %s", e.shownRecord(c, t, rec), why)
 	} else if err := t.Delete(c, rec); err != nil {
-		return fmt.Errorf("delete %s: %w", shownRecord(c, t, rec), err)
+		return fmt.Errorf("delete %s: %w", e.shownRecord(c, t, rec), err)
 	}
 	unkeep()
 	for _, p := range wanted {

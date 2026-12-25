@@ -1,8 +1,12 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"maps"
+	"os"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -11,6 +15,8 @@ import (
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 	"github.com/zclconf/go-cty/cty/function"
+
+	"github.com/pimlicolabs/tendctl/pkg/secret"
 )
 
 // sensitive marks a value that must not be printed. The mark is the text of it,
@@ -19,14 +25,14 @@ import (
 // texts to look for in what the command prints.
 //
 // HCL and the functions keep the marks of what they are given. What a function
-// returns is a text of its own, which follow adds.
+// returns can be a text of its own, which follow adds.
 type sensitive string
 
 // notShown is said in the place of what an error would quote.
 const notShown = "its value is sensitive, and is not shown"
 
 // Sensitive returns v with the mark of what must not be printed.
-func Sensitive(v cty.Value) cty.Value { return follow(v.Mark(sensitive(""))) }
+func Sensitive(v cty.Value) cty.Value { return markTexts(v.Mark(sensitive("")), true, nil) }
 
 // IsSensitive reports whether v or something in it must not be printed.
 func IsSensitive(v cty.Value) bool {
@@ -69,6 +75,10 @@ func OnlySensitive(v cty.Value) cty.Value {
 // made of, and its own.
 func SensitiveTexts(v cty.Value) []string {
 	_, marks := follow(v).UnmarkDeep()
+	return textsOf(marks)
+}
+
+func textsOf(marks cty.ValueMarks) []string {
 	var out []string
 	for m := range marks {
 		if text, ok := m.(sensitive); ok && text != "" {
@@ -79,18 +89,25 @@ func SensitiveTexts(v cty.Value) []string {
 	return out
 }
 
-// follow marks each sensitive text in v, also in a list or an object that is
-// sensitive as a whole, with itself.
+// follow marks each sensitive text in v, which was made of others, with itself:
+// also in a list or an object that is sensitive as a whole. But not one that has
+// all of the others in it, such as a script with a password: then these are what
+// is secret, and its other lines are not.
 func follow(v cty.Value) cty.Value {
 	if !IsSensitive(v) {
 		return v
 	}
-	return followIn(v, false)
+	return markTexts(v, false, nil)
 }
 
-func followIn(v cty.Value, within bool) cty.Value {
+// markTexts is follow, or marks every text when v was given as it is. in has the
+// marks of what v is in.
+func markTexts(v cty.Value, given bool, in cty.ValueMarks) cty.Value {
 	bare, marks := v.Unmark()
-	within = within || hasSensitive(marks)
+	all := cty.ValueMarks{}
+	maps.Copy(all, in)
+	maps.Copy(all, marks)
+	within := hasSensitive(all)
 	if bare.IsNull() || !bare.IsKnown() {
 		return v
 	}
@@ -98,7 +115,7 @@ func followIn(v cty.Value, within bool) cty.Value {
 	if ty.IsPrimitiveType() {
 		if within && ty != cty.Bool {
 			text, err := convert.Convert(bare, cty.String)
-			if err == nil {
+			if err == nil && (given || !secret.Composed(text.AsString(), textsOf(all))) {
 				v = v.Mark(sensitive(text.AsString()))
 			}
 		}
@@ -112,7 +129,7 @@ func followIn(v cty.Value, within bool) cty.Value {
 		if within {
 			for it := bare.ElementIterator(); it.Next(); {
 				_, e := it.Element()
-				_, own := followIn(e, true).UnmarkDeep()
+				_, own := markTexts(e, given, all).UnmarkDeep()
 				v = v.WithMarks(own)
 			}
 		}
@@ -122,7 +139,7 @@ func followIn(v cty.Value, within bool) cty.Value {
 	var listed []cty.Value
 	for it := bare.ElementIterator(); it.Next(); {
 		k, e := it.Element()
-		if e = followIn(e, within); ty.IsMapType() || ty.IsObjectType() {
+		if e = markTexts(e, given, all); ty.IsMapType() || ty.IsObjectType() {
 			named[k.AsString()] = e
 		} else {
 			listed = append(listed, e)
@@ -146,13 +163,15 @@ var sensitiveFunc = function.New(&function.Spec{
 	Impl:        func(args []cty.Value, _ cty.Type) (cty.Value, error) { return Sensitive(args[0]), nil },
 })
 
+var errSensitiveArgument = errors.New("an argument is sensitive, and is not shown")
+
 // discreet returns f with errors that show nothing sensitive, and with the text
 // of what it returns in the marks. An error can quote any argument, as that of
 // a missing file does its path.
 func discreet(f function.Function) function.Function {
 	return Wrap(f, func(args []cty.Value, err error) error {
 		if slices.ContainsFunc(args, IsSensitive) {
-			return errors.New("an argument is sensitive, and is not shown")
+			return errSensitiveArgument
 		}
 		return err
 	}, follow)
@@ -201,7 +220,6 @@ var quotesNoValue = map[string]bool{
 	"Call to unknown function":                 true,
 	"Not enough function arguments":            true,
 	"Too many function arguments":              true,
-	"Unknown variable":                         true,
 	"Unsupported attribute":                    true,
 }
 
@@ -226,15 +244,35 @@ func picksBySensitive(expr hcl.Expression, ctx *hcl.EvalContext) bool {
 	if !ok {
 		return false
 	}
+	names := loopNames(node, ctx)
 	picks := false
 	hclsyntax.VisitAll(node, func(n hclsyntax.Node) hcl.Diagnostics {
-		if index, ok := n.(*hclsyntax.IndexExpr); ok && !picks {
-			key, diags := index.Key.Value(ctx)
-			picks = !diags.HasErrors() && IsSensitive(key)
+		if index, ok := n.(*hclsyntax.IndexExpr); ok {
+			picks = picks || readsSensitive(index.Key, ctx) || reads(index.Key, names)
 		}
 		return nil
 	})
 	return picks
+}
+
+// loopNames returns the names that for expressions in node give to what they take
+// from something sensitive. HCL takes the mark off a set or a map that it goes
+// through, and an element of a set and a key have none of their own.
+func loopNames(node hclsyntax.Node, ctx *hcl.EvalContext) map[string]bool {
+	names := map[string]bool{}
+	hclsyntax.VisitAll(node, func(n hclsyntax.Node) hcl.Diagnostics { // the outer one first
+		if loop, ok := n.(*hclsyntax.ForExpr); ok && (readsSensitive(loop.CollExpr, ctx) || reads(loop.CollExpr, names)) {
+			names[loop.KeyVar], names[loop.ValVar] = true, true
+		}
+		return nil
+	})
+	delete(names, "") // a loop without a name for the key
+	return names
+}
+
+// reads reports whether expr has one of names in it.
+func reads(expr hcl.Expression, names map[string]bool) bool {
+	return slices.ContainsFunc(expr.Variables(), func(tr hcl.Traversal) bool { return names[tr.RootName()] })
 }
 
 // hideValues returns diags, of evaluating expr in ctx, without the details that
@@ -243,15 +281,25 @@ func hideValues(diags hcl.Diagnostics, expr hcl.Expression, ctx *hcl.EvalContext
 	if len(diags) == 0 || !readsSensitive(expr, ctx) {
 		return diags
 	}
+	node, ok := expr.(hclsyntax.Node)
+	return hideDetails(diags, ok && len(loopNames(node, ctx)) == 0)
+}
+
+// hideDetails returns diags without the details that can quote a value. With
+// marked, what is sensitive in the expression has its mark: then discreet sees to
+// the errors of functions.
+func hideDetails(diags hcl.Diagnostics, marked bool) hcl.Diagnostics {
 	var out hcl.Diagnostics
 	for _, d := range diags {
+		hidden := *d
+		// With these HCL lists the values of the variables in the expression.
+		hidden.Expression, hidden.EvalContext = nil, nil
 		call, ok := d.Extra.(hclsyntax.FunctionCallDiagExtra)
-		if !quotesNoValue[d.Summary] && !(ok && call.FunctionCallError() != nil) { // which discreet sees to
-			hidden := *d
-			hidden.Detail = "The details are not shown: there is a sensitive value in the expression."
-			d = &hidden
+		discreet := ok && call.FunctionCallError() != nil && (marked || errors.Is(call.FunctionCallError(), errSensitiveArgument))
+		if d.Detail != "" && !quotesNoValue[d.Summary] && !discreet {
+			hidden.Detail = "The details are not shown: the expression is about a sensitive value."
 		}
-		out = append(out, d)
+		out = append(out, &hidden)
 	}
 	return out
 }
@@ -301,108 +349,181 @@ func sensitiveKeys(v cty.Value) bool {
 // readers are the functions whose argument says where a secret is, and is none.
 var readers = map[string]bool{"env": true, "file": true, "filebase64": true, "templatefile": true}
 
-// maskSource returns src, of a config file, with * in the place of each literal
-// that is written as something sensitive: as an argument of sensitive(), as the
-// default of a sensitive variable, or in one of the given ranges. An error that
-// shows the lines it is about shows these. It goes by tokens, since a file with
-// an error in its syntax has no expressions.
+// scopes are what a reference starts with.
+var scopes = map[string]bool{"var": true, "local": true, "module": true, "each": true, "host": true, "fleet": true}
+
+// maskSource returns src, of a config file, with * in the place of what is
+// written as something sensitive: as an argument of sensitive(), in the block of
+// a sensitive variable, or as a literal in one of the given ranges. An error that
+// shows the lines it is about shows these. A secret can be written wrong, without
+// its quotes or with one in it, and the file has no expressions then: so this goes
+// by tokens, and hides rather too much.
 func maskSource(src []byte, filename string, ranges []hcl.Range) []byte {
 	tokens, _ := hclsyntax.LexConfig(src, filename, hcl.InitialPos)
-	is := func(i int, name string) bool {
-		return i >= 0 && i < len(tokens) && tokens[i].Type == hclsyntax.TokenIdent && string(tokens[i].Bytes) == name
-	}
-	for i := range tokens {
-		if is(i, "variable") && (i == 0 || tokens[i-1].Type == hclsyntax.TokenNewline || tokens[i-1].Type == hclsyntax.TokenComment) {
-			ranges = append(ranges, sensitiveDefault(tokens[i:])...)
+	out := slices.Clone(src)
+	mask := func(from, to int) {
+		for at := from; at < to; at++ {
+			if out[at] != '\n' && out[at] != '\r' {
+				out[at] = '*'
+			}
 		}
 	}
-	out := slices.Clone(src)
-	within := []bool{false} // of each open bracket
+	is := func(i int, typ hclsyntax.TokenType) bool { return i >= 0 && i < len(tokens) && tokens[i].Type == typ }
+	// What each open bracket is in: a call of sensitive(), and of a reader.
+	type place struct{ inner, reader bool }
+	within := []place{{}}
+	line := 0 // of the last sensitive()
 	for i, tok := range tokens {
-		inner := within[len(within)-1]
+		in := within[len(within)-1]
 		switch tok.Type {
 		case hclsyntax.TokenOParen:
-			if i > 0 && tokens[i-1].Type == hclsyntax.TokenIdent {
+			if is(i-1, hclsyntax.TokenIdent) {
 				name := string(tokens[i-1].Bytes)
 				if name == "sensitive" {
-					inner = true
+					in, line = place{inner: true}, tok.Range.Start.Line
 				} else if readers[name] {
-					inner = false
+					in = place{reader: true}
 				}
 			}
-			within = append(within, inner)
+			within = append(within, in)
+			continue
 		case hclsyntax.TokenOBrace, hclsyntax.TokenOBrack, hclsyntax.TokenTemplateInterp, hclsyntax.TokenTemplateControl:
-			within = append(within, inner)
+			within = append(within, in)
+			continue
 		case hclsyntax.TokenCParen, hclsyntax.TokenCBrace, hclsyntax.TokenCBrack, hclsyntax.TokenTemplateSeqEnd:
 			if len(within) > 1 {
 				within = within[:len(within)-1]
 			}
-		case hclsyntax.TokenQuotedLit, hclsyntax.TokenStringLit, hclsyntax.TokenNumberLit:
-			in := func(rng hcl.Range) bool {
-				return rng.Filename == filename && rng.Start.Byte <= tok.Range.Start.Byte && tok.Range.End.Byte <= rng.End.Byte
-			}
-			if !inner && !slices.ContainsFunc(ranges, in) {
-				continue
-			}
-			for at := tok.Range.Start.Byte; at < tok.Range.End.Byte; at++ {
-				if out[at] != '\n' && out[at] != '\r' {
-					out[at] = '*'
-				}
+			continue
+		}
+		literal := tok.Type == hclsyntax.TokenQuotedLit || tok.Type == hclsyntax.TokenStringLit || tok.Type == hclsyntax.TokenNumberLit
+		word := tok.Type == hclsyntax.TokenIdent && !is(i+1, hclsyntax.TokenOParen) && !is(i+1, hclsyntax.TokenEqual) &&
+			!is(i-1, hclsyntax.TokenDot) && !scopes[string(tok.Bytes)]
+		given := func(rng hcl.Range) bool {
+			return rng.Filename == filename && rng.Start.Byte <= tok.Range.Start.Byte && tok.Range.End.Byte <= rng.End.Byte
+		}
+		// A quote or a bracket too many ends the argument early: the rest of
+		// the line is no better known.
+		rest := !in.reader && tok.Range.Start.Line == line
+		if (in.inner || rest) && (literal || word || tok.Type == hclsyntax.TokenInvalid) || literal && slices.ContainsFunc(ranges, given) {
+			mask(tok.Range.Start.Byte, tok.Range.End.Byte)
+		}
+	}
+	for _, v := range sensitiveBlocks(src, tokens) {
+		from, to := v.from, v.to
+		names := argumentName.FindAllSubmatchIndex(src[from:to], -1)
+		for _, w := range words.FindAllIndex(src[from:to], -1) {
+			if !variableWords[string(src[from+w[0]:from+w[1]])] && !slices.ContainsFunc(names, func(n []int) bool { return n[2] == w[0] }) {
+				mask(from+w[0], from+w[1])
 			}
 		}
 	}
 	return out
 }
 
-// sensitiveDefault returns where the default of the variable is written whose
-// block starts tokens, if it is sensitive.
-func sensitiveDefault(tokens hclsyntax.Tokens) []hcl.Range {
-	depth, is := 0, false
-	var out []hcl.Range
+// variableBlock is the block of a variable in a file: its label and where its body
+// is.
+type variableBlock struct {
+	label    string
+	from, to int
+}
+
+// sensitiveBlocks returns the blocks in src, whose tokens are given, of the
+// variables that are sensitive.
+func sensitiveBlocks(src []byte, tokens hclsyntax.Tokens) []variableBlock {
+	var out []variableBlock
 	for i, tok := range tokens {
-		switch tok.Type {
-		case hclsyntax.TokenOBrace, hclsyntax.TokenOBrack, hclsyntax.TokenOParen, hclsyntax.TokenTemplateInterp, hclsyntax.TokenTemplateControl:
-			depth++
-		case hclsyntax.TokenCBrace, hclsyntax.TokenCBrack, hclsyntax.TokenCParen, hclsyntax.TokenTemplateSeqEnd:
-			depth--
-			if depth == 0 {
-				if is {
-					return out
-				}
-				return nil
+		if tok.Type != hclsyntax.TokenIdent || string(tok.Bytes) != "variable" ||
+			i > 0 && tokens[i-1].Type != hclsyntax.TokenNewline && tokens[i-1].Type != hclsyntax.TokenComment {
+			continue
+		}
+		v := variableBlock{}
+		v.from, v.to = variableBody(src, tokens[i:])
+		if !saysSensitive.Match(src[v.from:v.to]) {
+			continue
+		}
+		for _, label := range tokens[i+1:] {
+			if label.Type == hclsyntax.TokenQuotedLit || label.Type == hclsyntax.TokenIdent {
+				v.label = string(label.Bytes)
 			}
-		case hclsyntax.TokenNewline:
-			if depth == 0 {
-				return nil
+			if v.label != "" || label.Type == hclsyntax.TokenOBrace {
+				break
 			}
-		case hclsyntax.TokenIdent:
-			if depth != 1 || i+2 >= len(tokens) || tokens[i+1].Type != hclsyntax.TokenEqual {
-				continue
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// SensitiveVariables returns the names of the variables that the config in dirs
+// marks as sensitive, also when it has errors and cannot be loaded.
+func SensitiveVariables(dirs []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, path := range dirs {
+		dir, err := openDirectory(path)
+		if err != nil {
+			return nil, err
+		}
+		for _, file := range dir.files {
+			src, err := os.ReadFile(file)
+			if err != nil {
+				return nil, err
 			}
-			switch string(tok.Bytes) {
-			case "sensitive":
-				is = string(tokens[i+2].Bytes) != "false"
-			case "default":
-				inner, end := 0, i+2
-				for ; end < len(tokens); end++ {
-					switch tokens[end].Type {
-					case hclsyntax.TokenOBrace, hclsyntax.TokenOBrack, hclsyntax.TokenOParen, hclsyntax.TokenTemplateInterp, hclsyntax.TokenTemplateControl:
-						inner++
-					case hclsyntax.TokenCBrace, hclsyntax.TokenCBrack, hclsyntax.TokenCParen, hclsyntax.TokenTemplateSeqEnd:
-						inner--
-					}
-					if inner < 0 || inner == 0 && tokens[end].Type == hclsyntax.TokenNewline {
-						break
-					}
-				}
-				out = append(out, hcl.RangeBetween(tokens[i+2].Range, tokens[end-1].Range))
+			tokens, _ := hclsyntax.LexConfig(src, file, hcl.InitialPos)
+			for _, v := range sensitiveBlocks(src, tokens) {
+				out[v.label] = true
 			}
 		}
 	}
-	if is { // the block does not end
-		return out
+	return out, nil
+}
+
+var (
+	words         = regexp.MustCompile(`[^\s=(){}\[\],"]+`)
+	saysSensitive = regexp.MustCompile(`(^|[\s{])sensitive\s*([^\s=]|=\s*([^\sf]|f($|[^a]|a[^l]|al[^s]|als[^e])))`)
+	argumentName  = regexp.MustCompile(`(?m)^[ \t]*([a-zA-Z_]\w*)[ \t]+=[ \t]`)
+	blockEnd      = regexp.MustCompile(`(?m)^[ \t]*\}`)
+)
+
+// variableWords are those of a variable block that are never masked: its
+// arguments and its types.
+var variableWords = map[string]bool{
+	"default": true, "description": true, "sensitive": true, "type": true, "true": true, "false": true, "null": true,
+	"string": true, "number": true, "bool": true, "any": true, "list": true, "set": true, "map": true, "object": true, "tuple": true, "optional": true,
+}
+
+// variableBody returns where the body of the variable is whose block starts
+// tokens. When the brackets in it are wrong, that is too far rather than not far
+// enough.
+func variableBody(src []byte, tokens hclsyntax.Tokens) (from, to int) {
+	from, to = -1, len(src)
+	depth := 0
+	for _, tok := range tokens {
+		switch tok.Type {
+		case hclsyntax.TokenNewline:
+			if from < 0 {
+				return tok.Range.Start.Byte, tok.Range.Start.Byte // it has none
+			}
+		case hclsyntax.TokenOBrace, hclsyntax.TokenOBrack, hclsyntax.TokenOParen, hclsyntax.TokenTemplateInterp, hclsyntax.TokenTemplateControl:
+			if depth++; from < 0 {
+				from = tok.Range.End.Byte
+			}
+		case hclsyntax.TokenCBrace, hclsyntax.TokenCBrack, hclsyntax.TokenCParen, hclsyntax.TokenTemplateSeqEnd:
+			if depth--; depth > 0 || from < 0 {
+				continue
+			}
+			to = tok.Range.Start.Byte
+			// A } in a secret without its quotes ends it before the } on a line
+			// of its own does.
+			if end := bytes.IndexByte(src[to:], '\n'); end >= 0 && bytes.Contains(src[from:to], []byte("\n")) && len(bytes.TrimSpace(src[bytes.LastIndexByte(src[:to], '\n')+1:to])) > 0 {
+				if at := blockEnd.FindIndex(src[to+end:]); at != nil {
+					to += end + at[0]
+				}
+			}
+			return from, to
+		}
 	}
-	return nil
+	return max(from, 0), to
 }
 
 // shownFiles returns the parsed files as errors show them.
@@ -427,21 +548,45 @@ func (l *loader) shownFiles() map[string]*hcl.File {
 	return out
 }
 
-// numberLiteral is the Extra of an error that quotes a number as it is written.
-type numberLiteral struct{}
-
-// hideNumbers takes the numbers out of errors about how they are written that
-// files, as errors show them, do not show.
-func hideNumbers(diags hcl.Diagnostics, files map[string]*hcl.File) {
+// hideSource takes out of diags what files, as errors show them, do not show: a
+// text without its quotes is a name for HCL, and its error quotes it.
+func hideSource(diags hcl.Diagnostics, sources, files map[string]*hcl.File) {
 	for _, d := range diags {
-		if _, ok := d.Extra.(numberLiteral); !ok || files[d.Subject.Filename] == nil {
+		if d.Subject == nil || files[d.Subject.Filename] == nil {
 			continue
 		}
-		if text := string(d.Subject.SliceBytes(files[d.Subject.Filename].Bytes)); strings.Contains(text, "*") {
-			d.Summary = "a sensitive number is written otherwise than it reads, as 0644 reads as 644: write it in quotes for text, or as it reads for the number"
+		clear, shown := sources[d.Subject.Filename].Bytes, files[d.Subject.Filename].Bytes
+		from := bytes.LastIndexByte(clear[:min(d.Subject.Start.Byte, len(clear))], '\n') + 1
+		to := min(max(d.Subject.End.Byte, from), len(clear))
+		if end := bytes.IndexByte(clear[to:], '\n'); end >= 0 {
+			to += end
+		} else {
+			to = len(clear)
+		}
+		for at := from; at < to; at++ {
+			start := at
+			for at < to && shown[at] == '*' && clear[at] != '\n' {
+				at++
+			}
+			masked := string(clear[start:at])
+			if strings.Trim(masked, "*") == "" {
+				continue // nothing, or it is written so
+			}
+			if _, ok := d.Extra.(numberLiteral); ok && strings.Contains(d.Summary, masked) {
+				d.Summary = "a sensitive number is written otherwise than it reads, as 0644 reads as 644: write it in quotes for text, or as it reads for the number"
+			}
+			if strings.Contains(d.Summary, masked) {
+				d.Summary = "What is written for a sensitive value is wrong"
+			}
+			if strings.Contains(d.Detail, masked) {
+				d.Detail = "The details are not shown: they quote it. Text must be in quotes, and a quote in it is written \\\"."
+			}
 		}
 	}
 }
+
+// numberLiteral is the Extra of an error that quotes a number as it is written.
+type numberLiteral struct{}
 
 // typeError says that v does not fit an attribute or a variable of a type, for
 // the reason err, which can quote a key of it.

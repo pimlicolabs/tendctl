@@ -317,6 +317,74 @@ func TestSensitiveInErrorsAndEvents(t *testing.T) {
 	}
 }
 
+// What tend or a tool makes of a secret before it says it is hidden as well.
+func TestSensitiveInOtherForms(t *testing.T) {
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const quoted = "'${replace(var.s, \"'\", \"'\\\\''\")}'"
+	fails := func(command string) string {
+		return "exec \"x\" {\n command = " + command + "\n creates = \"/none/x\"\n user = \"" + u.Username + "\"\n env = { J = jsonencode({ p = var.s }) }\n irreversible = true\n}"
+	}
+	for name, c := range map[string]struct {
+		s, src string
+		not    []string // in anything that is said
+		want   string   // in the error
+	}{
+		"quoted for a shell": {"hun'ter2", fails(`"echo login ` + quoted + `; exit 1"`), []string{"hun'ter2"}, "login (sensitive)"},
+		"changed and back":   {"hunter2-Secret", fails(`"echo ${replace(var.s, "-", "_")} | tr _ -; exit 1"`), []string{"hunter2"}, "(sensitive)"},
+		"a file and a part":  {"A=1\nDB_PASSWORD=hunter2\nAPI_KEY=sk-live-1234\n", fails(`"printf %s '${var.s}' | grep -n .; echo '${split("=", split("\n", var.s)[1])[1]}' >&2; exit 1"`), []string{"hunter2", "sk-live"}, "3:(sensitive)"},
+		"a parent":           {"hunter2/sub/deep", "file \"x\" {\n path = \"DIR/${var.s}/f\"\n content = \"\"\n OWN}", []string{"hunter2"}, "parent directory (sensitive) does not exist"},
+		"a name in a form of the type": {"Hunter2.Example", "hosts_entry \"a\" {\n address = \"10.0.0.1\"\n names = [var.s]\n}\nhosts_entry \"b\" {\n address = \"10.0.0.2\"\n names = [var.s]\n}",
+			[]string{"hunter2", "Hunter2"}, "both manage"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := watch(t)
+			w.vars["s"], w.what = c.s, name
+			_, err := w.e.Apply(context.Background(), w.graph(c.src), nil)
+			w.said(nil, err)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+			said := err.Error() + strings.Join(w.event, "\n")
+			for _, not := range c.not {
+				if strings.Contains(said, not) {
+					t.Errorf("shows %q: %s", not, said)
+				}
+			}
+		})
+	}
+	// It is refused before anything runs, without the part that is wrong.
+	w := watch(t)
+	g := w.graph("")
+	g.Resources = []graph.Resource{{Type: "download", Name: "x", Spec: json.RawMessage(`{"path":"/x","url":"http://u:hunter2/x#y@h/"}`), Sensitive: []string{"url"}}}
+	if _, err := w.e.Plan(context.Background(), g); err == nil || strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("a URL that is wrong: %v", err)
+	}
+}
+
+// Who marks a secret and changes it in one go does not see the old one.
+func TestSensitiveFromNowOn(t *testing.T) {
+	for name, src := range map[string]string{
+		"the name": "fake_note \"x\" {\n name = \"DIR/${var.s}\"\n text = \"\"\n}",
+		"a text":   "fake_note \"x\" {\n name = \"DIR/f\"\n text = \"t ${var.s}\"\n}",
+		"a file":   every["file"].src,
+	} {
+		w := watch(t)
+		w.vars["p"] = hunter
+		if _, err := w.e.Apply(context.Background(), w.graph(strings.ReplaceAll(src, "var.s", "var.p")), nil); err != nil {
+			t.Fatal(err)
+		}
+		w.event, w.vars = nil, map[string]string{"s": "hunter3-Secret"}
+		if p := w.plan(name, src); len(p.Changes) != 1 {
+			t.Errorf("%s: %+v", name, p)
+		}
+		w.apply(name, src)
+	}
+}
+
 // What to decide about an adopted resource is asked without its secret name.
 func TestSensitiveInProblems(t *testing.T) {
 	w := watch(t)

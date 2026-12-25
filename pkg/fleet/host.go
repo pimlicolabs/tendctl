@@ -70,12 +70,8 @@ func (h *Host) Config(fs *facts.Facts, providers target.Providers) (*config.Resu
 		own.Interfaces = maps.Clone(fs.Interfaces)
 		fs = &own
 	}
-	var dirs []string
-	for _, d := range h.Dirs {
-		dirs = append(dirs, d.Path)
-	}
 	res, diags := config.Load(config.Options{
-		Dirs: dirs, Facts: fs, Registry: resources.Registry(), Providers: providers.Types,
+		Dirs: h.paths(), Facts: fs, Registry: resources.Registry(), Providers: providers.Types,
 		Fleet: &config.Fleet{Host: h.Name, Values: values, Object: h.fleet.object(h), Errors: h.fleet.errors(fs != nil)},
 	})
 	return res, h.fleet.hide(diags)

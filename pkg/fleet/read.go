@@ -471,6 +471,9 @@ func destinationTexts(v Value) []string {
 		if host != "" && host != text {
 			out = append(out, host)
 		}
+		if host != "" && strings.ToLower(host) != host {
+			out = append(out, strings.ToLower(host)) // as ssh names it
+		}
 	}
 	return out
 }
@@ -515,7 +518,21 @@ func (r *reader) sshOptions(b block) sshOptions {
 	if !ok {
 		r.errorf(v.Range, `ssh_options must be a list of strings, such as ["-p", "2222"]`)
 	}
-	return sshOptions{args: args, secrets: v.secrets()}
+	return sshOptions{args: args, secrets: optionTexts(v)}
+}
+
+// optionTexts returns the texts of ssh options that errors must not show: ssh
+// quotes the value of an option without its name, and an element of a list alone.
+func optionTexts(v Value) []string {
+	out := v.secrets()
+	for _, text := range out {
+		value := text
+		if i := strings.IndexAny(text, "= "); i >= 0 {
+			value = strings.TrimSpace(text[i+1:])
+		}
+		out = append(append(out, value), strings.Split(value, ",")...)
+	}
+	return out
 }
 
 // dirs returns the config directories that b names.

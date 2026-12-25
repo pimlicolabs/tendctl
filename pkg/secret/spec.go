@@ -3,31 +3,29 @@ package secret
 import (
 	"bytes"
 	"encoding/json"
+	"path"
 	"slices"
 	"strings"
 )
 
 // Within returns those of texts that are in a text or a key of spec, a JSON
-// object, but not the ones that Of finds in the attributes itself. White space
-// around a text does not count, as a type can take it off.
-func Within(texts []string, spec json.RawMessage, attributes []string) []string {
+// object, in any form that they are printed in.
+func Within(texts []string, spec json.RawMessage) []string {
 	var in []string
 	each(decode(spec), func(text string) { in = append(in, text) })
-	whole := Of(spec, attributes, nil)
 	var out []string
 	for _, text := range texts {
-		bare := strings.TrimSpace(text)
-		if bare != "" && !slices.Contains(out, text) && !slices.Contains(whole, text) && slices.ContainsFunc(in, func(s string) bool { return strings.Contains(s, bare) }) {
+		if strings.TrimSpace(text) != "" && !slices.Contains(out, text) && slices.ContainsFunc(in, func(s string) bool { return isIn(text, s) }) {
 			out = append(out, text)
 		}
 	}
 	return out
 }
 
-// Of returns the sensitive texts of spec, a JSON object: each of the attributes
-// that is a text, and the texts that are known to be in it.
-func Of(spec json.RawMessage, attributes, texts []string) []string {
-	out := slices.Clone(texts)
+// Of returns each of the attributes of spec, a JSON object, that is itself a text
+// or a number.
+func Of(spec json.RawMessage, attributes []string) []string {
+	var out []string
 	m, _ := decode(spec).(map[string]any)
 	for _, name := range attributes {
 		switch v := m[name].(type) {
@@ -35,6 +33,28 @@ func Of(spec json.RawMessage, attributes, texts []string) []string {
 			out = append(out, v)
 		case json.Number:
 			out = append(out, v.String())
+		}
+	}
+	return out
+}
+
+// Above returns the directories of paths that are in part one of secrets: an error
+// can name the parent of a path. Those of a secret that is a whole path are not
+// there: they are like /etc, and in texts that say nothing.
+func Above(paths, secrets []string) []string {
+	var out []string
+	for _, p := range paths {
+		if !path.IsAbs(p) {
+			continue
+		}
+		for _, s := range secrets {
+			at := strings.Index(p, strings.TrimSpace(s))
+			if s = strings.TrimSpace(s); s == "" || at < 1 || path.IsAbs(s) {
+				continue
+			}
+			for dir := path.Dir(p); len(dir) > at; dir = path.Dir(dir) {
+				out = append(out, dir)
+			}
 		}
 	}
 	return out

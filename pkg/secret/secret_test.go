@@ -32,11 +32,19 @@ func TestHide(t *testing.T) {
 		{"a line of a key", []string{key}, "bad line: abcdefghijkl", "bad line: (sensitive)"},
 		{"a short line of a key", []string{key}, "bad line: xyz", "bad line: xyz"},
 		{"a line of a key given twice", []string{key, strings.TrimSpace(key)}, "bad line: abcdefghijkl", "bad line: (sensitive)"},
-		{"a script that has a secret", []string{script, "hunter2"}, "apt-get update failed: hunter2", "apt-get update failed: (sensitive)"},
+		{"a file with two secrets", []string{"A=hunter2\nKEY=abcdefgh\n", "hunter2"}, "2:KEY=abcdefgh", "2:(sensitive)"},
+		{"a URL without its login", []string{"https://u:pass@h.example/a/b?sig=x1"}, "git: https://****@h.example/a/b: pass, ?sig=x1", "git: https://****@(sensitive): (sensitive), ?(sensitive)"},
+		{"the host of a URL", []string{"https://u:pass@localhost/"}, "is localhost up", "is localhost up"},
+		{"in a URL", []string{"a b|\"c/d"}, "GET /x/a%20b%7C%22c%2Fd and /a%20b%7C%22c/d and ?q=a+b%7C%22c%2Fd", "GET /x/(sensitive) and /(sensitive) and ?q=(sensitive)"},
 	} {
 		if got := New(c.texts...).Hide(c.in); got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
 		}
+	}
+	x := New("hunter2")
+	x.Add(script)
+	if got := x.Hide("apt-get update failed: hunter2, " + script); got != "apt-get update failed: (sensitive), (sensitive)" {
+		t.Errorf("a script that has a secret: %q", got)
 	}
 	if got := (*Texts)(nil).Hide("x"); got != "x" || (*Texts)(nil).In("x") {
 		t.Errorf("nil: got %q", got)
@@ -49,6 +57,43 @@ func TestName(t *testing.T) {
 	x.Name(`unless X "y"`, "unless Y")
 	if got, want := x.Hide(`unless X, unless X "y", "unless X \"y\"", hunter2`), `unless (sensitive), unless Y, "unless Y", (sensitive)`; got != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// A name and a secret that overlap: the longer one is what is hidden.
+func TestNameInSecret(t *testing.T) {
+	x := New("app-9f8e")
+	x.Name("app", "(sensitive)")
+	x.Name("user app-9f8e of x", "user (sensitive) of x")
+	if got, want := x.Hide("app with app-9f8e, user app-9f8e of x"), "(sensitive) with (sensitive), user (sensitive) of x"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestQuotedIsWithin(t *testing.T) {
+	spec := json.RawMessage(`{"command": "login 'hun'\\''ter' '{\"p\":\"a\\\"b\"}'"}`)
+	if got := Within([]string{"hun'ter", `a"b`, "other"}, spec); !slices.Equal(got, []string{"hun'ter", `a"b`}) {
+		t.Errorf("got %q", got)
+	}
+	if !Composed("x hun'ter\ny", []string{"hun'ter\n"}) || Composed("KEY 9", []string{"9", "key"}) || Composed("a", nil) {
+		t.Error("Composed")
+	}
+}
+
+func TestAbove(t *testing.T) {
+	for _, c := range []struct {
+		path, secret string
+		want         []string
+	}{
+		{"/etc/hunter2/sub/deep", "hunter2/sub/deep", []string{"/etc/hunter2/sub", "/etc/hunter2"}},
+		{"/etc/hunter2/deep", "hunter2", []string{"/etc/hunter2"}},
+		{"/etc/app/hunter2", "hunter2", nil},
+		{"/etc/app/x", "/etc/app/x", nil},
+		{"etc/hunter2/deep", "hunter2", nil},
+	} {
+		if got := Above([]string{c.path}, []string{c.secret}); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %q", c.path, got)
+		}
 	}
 }
 
@@ -98,11 +143,11 @@ func TestSpec(t *testing.T) {
 	if _, others := Mask(spec, []string{"a", "b"}); others {
 		t.Error("Mask: only texts, but it says that there are others")
 	}
-	if got := Of(spec, []string{"a", "b", "n"}, []string{"hunter2"}); !slices.Equal(got, []string{"hunter2", "curl hunter2", "8080"}) {
+	if got := Of(spec, []string{"a", "b", "n"}); !slices.Equal(got, []string{"curl hunter2", "8080"}) {
 		t.Errorf("Of: %q", got)
 	}
-	// Not what Of finds by itself, nor what is not there, nor twice.
-	if got := Within([]string{"hunter2", "curl hunter2", "x", "x", "8080", "gone", " ", "k"}, spec, []string{"a", "b", "n"}); !slices.Equal(got, []string{"hunter2", "x", "k"}) {
+	// Not what is not there, nor twice.
+	if got := Within([]string{"hunter2", "x", "x", "8080", "gone", " ", "k"}, spec); !slices.Equal(got, []string{"hunter2", "x", "8080", "k"}) {
 		t.Errorf("Within: %q", got)
 	}
 	x := New("hunter2", "8080")

@@ -22,16 +22,36 @@ func SecretTexts(g *graph.Graph) *secret.Texts { return secretTexts(g, &state.St
 // secretTexts returns the sensitive texts of the config and of what was last
 // applied, which is on the host until the next apply.
 func secretTexts(g *graph.Graph, st *state.State) *secret.Texts {
-	var texts []string
+	var given, whole []string
+	add := func(spec json.RawMessage, sensitive, secrets []string) {
+		given, whole = append(given, secrets...), append(whole, secret.Of(spec, sensitive)...)
+	}
 	if g != nil {
 		for _, r := range g.Resources {
-			texts = append(texts, secret.Of(r.Spec, r.Sensitive, r.Secrets)...)
+			add(r.Spec, r.Sensitive, r.Secrets)
 		}
 	}
+	now := sensitiveNow(g)
 	for _, rec := range append(allRecords(st), st.Forgotten...) {
-		texts = append(texts, secret.Of(rec.Spec, rec.Sensitive, rec.Secrets)...)
+		add(rec.Spec, slices.Concat(rec.Sensitive, now[rec.Address]), rec.Secrets)
 	}
-	return secret.New(texts...)
+	texts := secret.New(given...)
+	texts.Add(whole...)
+	texts.Add(secret.Above(whole, given)...)
+	return texts
+}
+
+// sensitiveNow returns the sensitive attributes of each resource in the config, by
+// address. Those of its record are too, whatever the config said then: who marks a
+// secret and changes it in one go does not mean the old one to be shown.
+func sensitiveNow(g *graph.Graph) map[string][]string {
+	out := map[string][]string{}
+	if g != nil {
+		for _, r := range g.Resources {
+			out[r.Address()] = r.Sensitive
+		}
+	}
+	return out
 }
 
 // hideFiles adds to c.Secret the files of a resource that was given a sensitive
@@ -44,24 +64,27 @@ func hideFiles(c *resource.Ctx, t *resource.Type, spec any, sensitive []string) 
 	}
 }
 
-// nameHidden makes e's texts show each ID that is made of a sensitive value
-// without it.
-func (e *Engine) nameHidden(items []*item, st *state.State) {
-	for _, it := range items {
-		e.texts.Name(it.id, it.typ.ShownID(it.res.Spec, it.res.Sensitive, it.id, e.texts.Hide))
-	}
+// nameHidden makes e's texts show id, that of a resource of type t, without what
+// is sensitive in its spec.
+func (e *Engine) nameHidden(t *resource.Type, spec json.RawMessage, sensitive []string, id string) {
+	e.texts.Name(id, t.ShownID(spec, sensitive, id, e.texts.Hide))
+}
+
+// nameRecords is nameHidden for what the state has.
+func (e *Engine) nameRecords(g *graph.Graph, st *state.State) {
+	now := sensitiveNow(g)
 	for _, rec := range append(allRecords(st), st.Forgotten...) {
 		if t, ok := e.Registry[rec.Type]; ok {
-			e.texts.Name(rec.ID, t.ShownID(rec.Spec, rec.Sensitive, rec.ID, e.texts.Hide))
+			e.nameHidden(t, rec.Spec, slices.Concat(rec.Sensitive, now[rec.Address]), rec.ID)
 		}
 	}
 }
 
 // shownRecord returns the ID of rec, whose resource is replaced or leaves the
-// config, without the text of a file that is hidden. One that is made of a
-// sensitive value is as it is, for hide.
-func shownRecord(c *resource.Ctx, t *resource.Type, rec *state.Record) string {
-	if len(rec.Sensitive) > 0 {
+// config, without the text of a file that is hidden. One that nameRecords knows
+// another text for is as it is: hide puts that there.
+func (e *Engine) shownRecord(c *resource.Ctx, t *resource.Type, rec *state.Record) string {
+	if e.texts.Hide(rec.ID) != rec.ID {
 		return rec.ID
 	}
 	return t.ConcealID(c, rec)
@@ -185,5 +208,5 @@ func decode(t *resource.Type, r graph.Resource) (any, error) {
 // that are in the spec as the state has it. That of a provider's secret has a
 // digest in its place.
 func secretsOf(r graph.Resource, stored json.RawMessage) []string {
-	return secret.Within(slices.Concat(r.Secrets, secret.Of(r.Spec, r.Sensitive, nil)), stored, r.Sensitive)
+	return secret.Within(r.Secrets, stored)
 }

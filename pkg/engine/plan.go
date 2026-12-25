@@ -280,6 +280,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// ids maps "<type> <id>" to the address that manages it: two resources
 	// with one identity would rewrite each other on every apply.
 	ids := map[string]string{}
+	e.nameRecords(g, st)
 	for _, r := range ordered {
 		t, ok := e.Registry[r.Type]
 		if !ok {
@@ -293,6 +294,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
 		}
 		it := &item{res: r, typ: t, spec: spec, id: t.ID(spec), rec: st.Resources[r.Address()]}
+		e.nameHidden(t, r.Spec, r.Sensitive, it.id)
 		if it.stored, err = t.Stored(c, r.Spec); err != nil {
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
 		}
@@ -318,7 +320,6 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		hideFiles(c, t, spec, r.Sensitive)
 		items = append(items, it)
 	}
-	e.nameHidden(items, st)
 	links := &planLinks{c: c, reg: e.Registry, items: items, st: st}
 	if err := checkFiles(c, items, links); err != nil {
 		return nil, err
@@ -444,6 +445,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// last apply managed them, so drift is read as if it still did (readSince);
 	// declared is what c.Declared lacks of it.
 	kept, declared := map[string]bool{}, map[string]any{}
+	now := sensitiveNow(g)
 	for _, rec := range append(allRecords(st), st.Forgotten...) {
 		t, ok := e.Registry[rec.Type]
 		if !ok {
@@ -462,7 +464,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			for _, p := range t.SecretPaths(c, spec) {
 				c.Secret[p] = true
 			}
-			hideFiles(c, t, spec, rec.Sensitive)
+			hideFiles(c, t, spec, slices.Concat(rec.Sensitive, now[rec.Address]))
 			kp, _ := t.ManagedPaths(c, spec)
 			paths = append(paths, kp...)
 		}
@@ -545,7 +547,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			it.change = &ch
 		case it.rec.ID != it.id:
 			ch := base
-			ch.Action, ch.OldID = Replace, shownRecord(c, it.typ, it.rec)
+			ch.Action, ch.OldID = Replace, e.shownRecord(c, it.typ, it.rec)
 			ch.Adopt, ch.Import = it.ownership == state.Adopted, imports
 			ch.Diff = diff(shown(it.live), shown(it.desired), nil)
 			it.change = &ch
@@ -644,7 +646,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		ch := Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: Delete,
 			Ownership: rec.Ownership, Setting: e.isSetting(c, rec)}
 		if t, ok := e.Registry[rec.Type]; ok {
-			ch.ID = shownRecord(c, t, rec)
+			ch.ID = e.shownRecord(c, t, rec)
 		}
 		on := onRemove(rec)
 		switch {

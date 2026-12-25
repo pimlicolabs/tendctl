@@ -309,6 +309,9 @@ func (v *variable) eval(l *loader, f *frame) hcl.Diagnostics {
 	case a != nil:
 		// What the call says is evaluated where the call is.
 		val, diags := l.value(f.parent, &v.decl, a.Expr, f.each)
+		if v.sensitive {
+			diags = hideDetails(diags, false) // no part of it has to be marked
+		}
 		if v.readsEach {
 			val.from = slices.Concat(val.from, f.eachFrom)
 		}
