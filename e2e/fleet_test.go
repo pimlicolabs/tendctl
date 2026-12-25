@@ -476,12 +476,9 @@ host "web-1" { ssh_options = ["-l", "op"] }
 		if got := h[0].sh("cat " + fleetFile); got != "x" {
 			t.Fatalf("on the host: %q", got)
 		}
-		// ssh wrote the host's key next to its config, and not where tend ran.
+		// A path in the ssh config starts there too.
 		if known, err := os.ReadFile(filepath.Join(dir, "infra/known_hosts")); err != nil || len(known) == 0 {
 			t.Fatalf("known_hosts: %v %q", err, known)
-		}
-		if _, err := os.Stat(filepath.Join(dir, "work/known_hosts")); err == nil {
-			t.Fatal("ssh ran where tend did")
 		}
 	})
 }

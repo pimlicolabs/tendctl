@@ -210,17 +210,25 @@ That of `db-1` in the file above gets:
 -p 2222 -J bastion -F ssh_config
 ```
 
-ssh takes the first value that it is given, so the host's own win, also over what the
-file of `-F` says. Two options are different:
+Of several values for one `-o` option, `-p` or `-l`, ssh takes the first. So the host's
+own win over those of its groups, and all of them over what the file of `-F` says. The
+other flags have rules of their own:
 
+- A switch, such as `-A`, wins over what comes before it: a host can't undo the `-A` of
+  a group. In a group, write `-o` and `ForwardAgent=yes`, which a host can.
+- After a `-J`, or an `-o ProxyJump`, a second `-J` is an error. In a group, write `-o`
+  and `ProxyJump=bastion`, and a host can name another jump host.
 - Of several `-F`, ssh reads only the last. Give it in one place.
-- A second `-J` is an error of ssh. Write `-o` and `ProxyJump=bastion` instead, of which
-  the first counts.
+- Every `-i` counts: ssh tries all the keys.
 
-ssh runs in the directory of the fleet file. A relative path in these options starts
-there, wherever you run tend, and so does one in a config file that they name, such as
-that of `UserKnownHostsFile`. Only a relative `Include` starts at `~/.ssh`, as always. A
-relative path in `--ssh-option` starts at the fleet file too.
+With `-F`, ssh does not read `~/.ssh/config`. Put `Include ~/.ssh/config` in the file to
+have both. A `ServerAliveInterval` in either does not count, since tend gives ssh one of
+its own: set it in `ssh_options`.
+
+ssh runs in the directory of the fleet file. Relative paths in these options start
+there, wherever you run tend, and so do those in a config file that they name, such as
+that of `UserKnownHostsFile`. Only a relative `Include` starts at `~/.ssh`, as always.
+Relative paths in `--ssh-option` start at the fleet file too.
 
 ## `fleet` in configs
 
@@ -302,7 +310,8 @@ firewall_port "postgres" {
   `fleet.hcl:12`.
 
 Beyond that, a value is like any other. When a host can't be reached, the error
-names its ssh destination, also one from the environment. A config's own error can
+names its ssh destination, also one from the environment, and quotes what ssh says,
+which can hold a part of `ssh_options`. A config's own error can
 quote a value that the config got. And a plan shows what a file will hold, unless
 the file is [`sensitive`](/docs/guides/secrets-and-data/).
 
@@ -327,8 +336,8 @@ the file is [`sensitive`](/docs/guides/secrets-and-data/).
 | `--keep-going` | Start the remaining hosts also after one has failed to apply. |
 
 `--ssh-option` holds for every host that ssh reaches. It comes after the
-[`ssh_options`](#ssh-options) of the file, so those win, and a relative path in it
-starts at the fleet file. `--agent-binary` and `--provider` hold for the whole run.
+[`ssh_options`](#ssh-options) of the file, and relative paths in it start at the fleet
+file. `--agent-binary` and `--provider` hold for the whole run.
 
 `--var`, `--host`, `--container` and `--state-dir` are errors with `-f`, and so is
 `-c`, except for `tend fmt`.
