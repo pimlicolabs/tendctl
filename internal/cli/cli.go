@@ -126,7 +126,7 @@ func (f *flags) addTarget(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&f.host, "host", "", "manage a host over SSH (an ssh destination: host, user@host or a config alias)")
 	cmd.Flags().StringArrayVar(&f.sshOpts, "ssh-option", nil, "extra ssh argument, such as --ssh-option=-p --ssh-option=2222 (with a fleet file, relative paths start in the directory of that file)")
 	cmd.Flags().StringVar(&f.container, "container", "", "manage a running Docker container")
-	cmd.Flags().StringVar(&f.stateDir, "state-dir", "", "state directory for a local run (default /var/lib/tend)")
+	cmd.Flags().StringVar(&f.stateDir, "state-dir", "", "state directory for a local run, not one with --host, --container or a fleet file (default /var/lib/tend)")
 	cmd.Flags().StringArrayVar(&f.agentBins, "agent-binary", nil, "tend binary for a host platform: --agent-binary linux/arm64=./tend-arm64")
 }
 

@@ -25,7 +25,7 @@ tend plan [flags]
 | `--host` | string | Manage a host over SSH (an ssh destination: host, user@host or a config alias) |
 | `--ssh-option` | string, repeatable | Extra ssh argument, such as `--ssh-option=-p` `--ssh-option=2222` (with a fleet file, relative paths start in the directory of that file) |
 | `--container` | string | Manage a running Docker container |
-| `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
+| `--state-dir` | string | State directory for a local run, not one with `--host`, `--container` or a fleet file (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for a host platform: `--agent-binary linux/arm64=./tend-arm64` |
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
@@ -50,7 +50,7 @@ tend apply [flags]
 | `--host` | string | Manage a host over SSH (an ssh destination: host, user@host or a config alias) |
 | `--ssh-option` | string, repeatable | Extra ssh argument, such as `--ssh-option=-p` `--ssh-option=2222` (with a fleet file, relative paths start in the directory of that file) |
 | `--container` | string | Manage a running Docker container |
-| `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
+| `--state-dir` | string | State directory for a local run, not one with `--host`, `--container` or a fleet file (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for a host platform: `--agent-binary linux/arm64=./tend-arm64` |
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
@@ -76,7 +76,7 @@ tend import <address> [id] [flags]
 | `--host` | string | Manage a host over SSH (an ssh destination: host, user@host or a config alias) |
 | `--ssh-option` | string, repeatable | Extra ssh argument, such as `--ssh-option=-p` `--ssh-option=2222` (with a fleet file, relative paths start in the directory of that file) |
 | `--container` | string | Manage a running Docker container |
-| `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
+| `--state-dir` | string | State directory for a local run, not one with `--host`, `--container` or a fleet file (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for a host platform: `--agent-binary linux/arm64=./tend-arm64` |
 | `-f, --fleet` | string | Take the host, its config and its values from a fleet file |
 | `--on` | string, repeatable | With a fleet file: the host, which must be named |
@@ -131,7 +131,7 @@ tend facts [flags]
 | `--host` | string | Manage a host over SSH (an ssh destination: host, user@host or a config alias) |
 | `--ssh-option` | string, repeatable | Extra ssh argument, such as `--ssh-option=-p` `--ssh-option=2222` (with a fleet file, relative paths start in the directory of that file) |
 | `--container` | string | Manage a running Docker container |
-| `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
+| `--state-dir` | string | State directory for a local run, not one with `--host`, `--container` or a fleet file (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for a host platform: `--agent-binary linux/arm64=./tend-arm64` |
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
