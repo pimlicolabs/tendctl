@@ -22,20 +22,24 @@ func (e *Engine) providerHost() provider.Host {
 // that last applied it, which the host kept: so a provider can leave the
 // config together with its resources.
 //
+// It fails for a record whose type is nowhere, such as one of a newer tend, so
+// every record of a run has its type. Without it tend can neither delete the
+// resource nor forget it: a removal beside it could not know what to leave.
+//
 // The caller holds the lock.
 func (e *Engine) withProviders(st *state.State) (_ *Engine, end func(), err error) {
 	host := e.providerHost()
 	with := *e
 	with.Registry = maps.Clone(e.Registry)
 	var running []*provider.Process
-	end = func() {
+	stop := func() {
 		for _, p := range running {
 			p.Close()
 		}
 	}
 	defer func() {
 		if err != nil {
-			end()
+			stop()
 		}
 	}()
 	start := func(sum string) error {
@@ -63,8 +67,11 @@ func (e *Engine) withProviders(st *state.State) (_ *Engine, end func(), err erro
 	recs := allRecords(st)
 	slices.SortStableFunc(recs, func(a, b *state.Record) int { return cmp.Compare(b.Serial, a.Serial) })
 	for _, rec := range append(recs, st.Forgotten...) {
-		if rec.Provider == "" || with.Registry[rec.Type] != nil {
+		if with.Registry[rec.Type] != nil {
 			continue
+		}
+		if rec.Provider == "" {
+			return nil, nil, fmt.Errorf("%s: this tend has no resource type %s, so it can neither manage the resource nor delete or forget it\nUse the tend that last applied here, or a newer one. To go on with this one, remove the resource with that one first", rec.Address, rec.Type)
 		}
 		err := start(rec.Provider)
 		if err == nil && with.Registry[rec.Type] == nil {
@@ -74,7 +81,7 @@ func (e *Engine) withProviders(st *state.State) (_ *Engine, end func(), err erro
 			return nil, nil, fmt.Errorf("%s: the provider that last applied it: %w\nDeclare its provider in the config again: then that one is used", rec.Address, err)
 		}
 	}
-	return &with, end, nil
+	return &with, stop, nil
 }
 
 // pruneProviders deletes the provider binaries no record needs.
