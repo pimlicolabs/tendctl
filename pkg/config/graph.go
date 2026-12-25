@@ -79,6 +79,9 @@ func (l *loader) addResources(g *graph.Graph, f *frame, s *scope) {
 				r.DependsOn = unique(slices.Concat(l.origins(r.from), dependsOn))
 				r.TriggeredBy = unique(r.TriggeredBy)
 				g.Resources = append(g.Resources, r.Resource)
+				if r.unsure || f.optional() {
+					l.unsure[r.Address()] = true
+				}
 				if p := l.providerOf[r.Type]; p != "" && !slices.Contains(g.Providers, p) {
 					g.Providers = append(g.Providers, p)
 				}

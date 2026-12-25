@@ -266,6 +266,17 @@ func (f *frame) use() {
 	}
 }
 
+// optional reports whether it can be that there is no such copy as f, because
+// the when of its call, or of one around that, is not known.
+func (f *frame) optional() bool {
+	for ; f != nil; f = f.parent {
+		if f.unsure {
+			return true
+		}
+	}
+	return false
+}
+
 // value evaluates expr, which is in d, for a node that passes its value on.
 // each is the value of each there, or the zero value.
 func (l *loader) value(f *frame, d *decl, expr hcl.Expression, each cty.Value) (value, hcl.Diagnostics) {

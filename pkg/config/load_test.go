@@ -3,8 +3,10 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -594,6 +596,53 @@ file "a" {
 `})
 	if _, err := load(t, Options{Dirs: []string{bad}}); !strings.Contains(err, "content") {
 		t.Fatalf("type error not found: %q", err)
+	}
+}
+
+// TestUnsure: a check says which resources a host can turn out not to have.
+func TestUnsure(t *testing.T) {
+	dir := write(t, map[string]string{
+		"main.hcl": `
+variable "secret" {}
+file "always" {
+  path    = "/always"
+  content = var.secret
+}
+file "never" {
+  path = "/never"
+  when = false
+}
+file "maybe" {
+  path = "/maybe"
+  when = host.os.family == "debian"
+}
+file "some" {
+  for_each = host.interfaces
+  path     = "/${each.key}"
+}
+module "m" {
+  source = "./outer"
+  when   = var.secret == "x"
+}
+`,
+		"outer/main.hcl": "module \"inner\" { source = \"../inner\" }",
+		"inner/main.hcl": "file \"deep\" { path = \"/deep\" }",
+	})
+	for name, c := range map[string]struct {
+		opts   Options
+		unsure []string
+	}{
+		"check": {Options{}, []string{"file.maybe", "module.m.module.inner.file.deep"}},
+		"run":   {Options{Facts: testFacts, Vars: map[string]string{"secret": "x"}}, nil},
+	} {
+		c.opts.Dirs, c.opts.Registry = []string{dir}, resources.Registry()
+		res, diags := Load(c.opts)
+		if diags.HasErrors() {
+			t.Fatal(diags)
+		}
+		if got := slices.Sorted(maps.Keys(res.Unsure)); !slices.Equal(got, c.unsure) {
+			t.Errorf("%s: unsure = %q, want %q", name, got, c.unsure)
+		}
 	}
 }
 

@@ -135,6 +135,9 @@ var SnapPackage = resource.Define[SnapPackageSpec, snapObserved, struct{}]("snap
 	"A snap from the Snap Store, installed by snapd: the channel it tracks, a pinned revision, whether snapd's automatic refreshes are held, and its configuration options. Needs snapd running; on the RHEL family, classic snaps also need the /snap symlink. Removing it removes the snap, and keeps the snapshot of its data that snapd saves.",
 	false, snapImpl{})
 
+// NeedsSystemd: snapd mounts each snap with a unit.
+func (snapImpl) NeedsSystemd() {}
+
 func (snapImpl) ID(s *SnapPackageSpec) string { return s.Name }
 
 // snapdSocket is snapd's REST API; snapBlobDir holds the .snap file of each

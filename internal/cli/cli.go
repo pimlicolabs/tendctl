@@ -234,6 +234,15 @@ func (f *flags) target() (target.Target, error) {
 
 // load evaluates the config; nil facts only checks it.
 func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
+	res, err := f.result(fs)
+	if err != nil {
+		return nil, err
+	}
+	return res.Graph, nil
+}
+
+// result is load, with what else is known about the config.
+func (f *flags) result(fs *facts.Facts) (*config.Result, error) {
 	vars, err := f.varMap()
 	if err != nil {
 		return nil, err
@@ -248,7 +257,7 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 		if diags.HasErrors() {
 			return nil, &exitError{code: 1, msg: f.one.Name + ": " + fleet.ErrConfig.Error()}
 		}
-		return res.Graph, nil
+		return res, nil
 	}
 	env := map[string]string{}
 	for _, kv := range os.Environ() {
@@ -265,7 +274,7 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 	if diags.HasErrors() {
 		return nil, &exitError{code: 1, msg: "the config has errors"}
 	}
-	return res.Graph, nil
+	return res, nil
 }
 
 // printDiags prints diagnostics on standard error, with the lines of files that

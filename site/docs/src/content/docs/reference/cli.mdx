@@ -154,7 +154,7 @@ tend hosts [flags]
 
 ## `tend test`
 
-Start a container from `--image`, apply the config there, and plan again. The test fails if the apply fails or the second plan is not empty: the config is not idempotent. Containers do not run systemd, so configs that manage services need a real host. With a fleet file, apply the config of one of its hosts, with the values that it gets. The host itself is not reached.
+Start a container from `--image`, apply the config there, and plan again. The test fails if the apply fails or the second plan is not empty: the config is not idempotent. A container does not run systemd: a config with resources that need it, such as a `systemd_service`, is refused. Check that one on a real host: tend apply, then tend plan `--detailed-exitcode`. With a fleet file, apply the config of one of its hosts, with the values that it gets. The host itself is not reached.
 
 ```sh frame="none"
 tend test [flags]

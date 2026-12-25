@@ -100,6 +100,9 @@ type Input struct {
 // Result is a loaded config.
 type Result struct {
 	Graph *graph.Graph
+	// Unsure has the addresses of the resources in Graph that a host can turn
+	// out not to have: the config is only checked, and a when is not known.
+	Unsure map[string]bool
 	// Files holds the parsed sources, for printing diagnostics with context.
 	// What is sensitive in their text is masked.
 	Files map[string]*hcl.File
@@ -143,13 +146,15 @@ type loader struct {
 	diags       hcl.Diagnostics
 	// seen has the text of each of diags, as failIn compares them.
 	seen map[string]bool
+	// unsure becomes Result.Unsure.
+	unsure map[string]bool
 }
 
 // newLoader is the one place that makes a loader.
 func newLoader(opts Options) *loader {
 	return &loader{
 		Options: opts, partial: opts.Facts == nil, parser: hclparse.NewParser(),
-		modules: map[string]*module{}, providerOf: map[string]string{}, seen: map[string]bool{},
+		modules: map[string]*module{}, providerOf: map[string]string{}, seen: map[string]bool{}, unsure: map[string]bool{},
 	}
 }
 
@@ -159,7 +164,7 @@ func Load(opts Options) (*Result, hcl.Diagnostics) {
 	g := l.load()
 	files := l.shownFiles()
 	hideSource(l.diags, l.parser.Files(), files)
-	return &Result{Graph: g, Files: files, Variables: l.variables}, l.diags
+	return &Result{Graph: g, Unsure: l.unsure, Files: files, Variables: l.variables}, l.diags
 }
 
 // load runs the phases and returns the graph, or nil after an error in any
