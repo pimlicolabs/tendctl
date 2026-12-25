@@ -138,7 +138,9 @@ systemd_service "nginx" {
 
 Before tend starts, restarts or reloads a unit, it has systemd read the unit files
 again if a drop-in or the unit's own file changed. No `systemctl daemon-reload`
-is needed.
+is needed. When the drop-in leaves the config, the service restarts without it.
+
+The drop-ins of a unit with [`user`](#user) are in `/etc/systemd/user/<unit>.d`.
 
 ## Observed attributes
 

@@ -1,8 +1,9 @@
 // Command docs writes the generated pages of the documentation site's
 // reference (site/docs) from the code: resource types, those of tend's
 // providers included, and facts from their doc tags, functions from their descriptions, and commands from the CLI.
-// Examples of resource types are in examples/, what else a type's page says is
-// in notes/, and examples of functions are in functions.go. Run it with go generate ./internal/docs.
+// Examples of resource types are in examples/, sections of their own in notes/,
+// and examples of functions in functions.go. Run it with
+// go generate ./internal/docs.
 package main
 
 import (

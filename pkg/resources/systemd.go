@@ -155,9 +155,9 @@ func showReloaded(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, er
 
 // unreadDropIn reports whether the unit with these properties has a drop-in
 // that systemd did not read. systemd 257 and later look on disk for
-// NeedDaemonReload, as this does. Others, such as 249 to 255, look only in the
-// directories that were there when they last read the unit files, and miss a
-// drop-in whose directory is new too.
+// NeedDaemonReload, as this does, and so does 239. Those between look only in
+// the directories that were there when they last read the unit files, and miss
+// a drop-in whose directory is new too.
 func unreadDropIn(c *resource.Ctx, s *SystemdServiceSpec, props map[string]string) (bool, error) {
 	dirs, err := unitPath(c, s)
 	if err != nil {
