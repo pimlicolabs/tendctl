@@ -33,10 +33,13 @@ type Ctx struct {
 	Managed map[string]bool
 	// Secret holds the paths of files whose content a resource in the
 	// config, or the spec a record was last applied with, hides from plans
-	// (SecretKeeper). A change to such a file shows no text diff, whichever
+	// (SecretKeeper), and of those that hold a sensitive value. A change to such a file shows no text diff, whichever
 	// resource makes it: the diff's context lines, or the lines it removes,
 	// could be the hidden ones.
 	Secret map[string]bool
+	// Reveal is set while a plan is made for a person who asked to see what is
+	// hidden: Secret is then empty, and Preview hides nothing.
+	Reveal bool
 	// Files holds the content that the config gives files (ContentGiver), by
 	// their paths: what they have once their resources are applied, which a
 	// plan runs before.

@@ -1,0 +1,398 @@
+package config
+
+import (
+	"bytes"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/zclconf/go-cty/cty"
+
+	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resources"
+	"github.com/pimlicolabs/tendctl/pkg/secret"
+)
+
+// hunter is the secret of these tests: no output may have it.
+const hunter = "hunter2-Secret"
+
+func resourceOf(t *testing.T, g *graph.Graph, addr string) graph.Resource {
+	t.Helper()
+	for _, r := range g.Resources {
+		if r.Address() == addr {
+			return r
+		}
+	}
+	t.Fatalf("%s not in graph", addr)
+	return graph.Resource{}
+}
+
+// printed loads a config and returns everything that a person sees of its
+// errors, with the source lines.
+func printed(t *testing.T, opts Options) string {
+	t.Helper()
+	opts.Registry = resources.Registry()
+	res, diags := Load(opts)
+	var out bytes.Buffer
+	if err := hcl.NewDiagnosticTextWriter(&out, res.Files, 0, false).WriteDiagnostics(diags); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range diags {
+		out.WriteString(d.Error() + "\n")
+	}
+	return out.String()
+}
+
+// The mark follows the value through whatever an expression can do with it.
+func TestSensitiveFollows(t *testing.T) {
+	for name, expr := range map[string]string{
+		"itself":              `var.s`,
+		"template":            `"a ${var.s} b"`,
+		"template with if":    `"%{ if true }${var.s}%{ endif }"`,
+		"template with for":   `"%{ for x in [var.s] }${x}%{ endfor }"`,
+		"heredoc":             "<<-EOT\n  a ${var.s}\n  EOT\n",
+		"conditional":         `true ? var.s : "x"`,
+		"conditional on it":   `var.s == "x" ? "yes" : "no"`,
+		"for list":            `join(",", [for x in [var.s] : "${x}!"])`,
+		"for object":          `jsonencode({ for k, v in { a = var.s } : k => v })`,
+		"for with if":         `join(",", [for x in ["a"] : x if var.s != ""])`,
+		"splat":               `join(",", [{ a = var.s }][*].a)`,
+		"index":               `[var.s][0]`,
+		"attribute":           `{ a = var.s }.a`,
+		"by a sensitive key":  `{ "` + hunter + `" = "x" }[var.s]`,
+		"local":               `local.s`,
+		"local in an object":  `local.o.deep[0].s`,
+		"list variable":       `var.list[0]`,
+		"list, joined":        `join(",", var.list)`,
+		"object variable":     `var.obj.password`,
+		"set variable":        `join(",", var.set)`,
+		"map variable":        `var.map["a"]`,
+		"coalesce":            `coalesce(null, var.s)`,
+		"concat":              `concat(["a"], [var.s])[1]`,
+		"contains":            `contains(["a"], var.s) ? "yes" : "no"`,
+		"distinct":            `distinct([var.s, var.s])[0]`,
+		"flatten":             `flatten([["a"], [var.s]])[1]`,
+		"format":              `format("%s!", var.s)`,
+		"formatted with it":   `format(var.s)`,
+		"indent":              `indent(2, var.s)`,
+		"join":                `join(",", ["a", var.s])`,
+		"jsondecode":          `jsondecode(var.json).password`,
+		"jsonencode":          `jsonencode({ a = { b = [var.s] } })`,
+		"keys":                `keys({ (var.s) = 1 })[0]`,
+		"length":              `"${length(split("-", var.s))}"`,
+		"lookup":              `lookup({ a = var.s }, "a", "x")`,
+		"lookup, default":     `lookup({ a = "x" }, "b", var.s)`,
+		"lookup in sensitive": `lookup(var.map, "a", "x")`,
+		"lower":               `lower(var.s)`,
+		"merge":               `merge({ a = "x" }, { b = var.s }).b`,
+		"merge sensitive":     `merge(var.map, { b = "x" }).a`,
+		"replace":             `replace(var.s, "2", "3")`,
+		"setsubtract":         `tolist(setsubtract([var.s], ["x"]))[0]`,
+		"sort":                `sort(["a", var.s])[1]`,
+		"split":               `split("-", var.s)[0]`,
+		"templatefile":        `templatefile("x.tmpl", { s = var.s })`,
+		"tolist":              `tolist([var.s])[0]`,
+		"tomap":               `tomap({ a = var.s }).a`,
+		"toset":               `tolist(toset([var.s]))[0]`,
+		"trimprefix":          `trimprefix(var.s, "h")`,
+		"trimspace":           `trimspace(" ${var.s} ")`,
+		"trimsuffix":          `trimsuffix(var.s, "t")`,
+		"upper":               `upper(var.s)`,
+		"values":              `values({ a = var.s })[0]`,
+		"file":                `sensitive(file("x.key"))`,
+		"file by its path":    `file(var.path)`,
+		"filebase64":          `sensitive(filebase64("x.key"))`,
+		"file, trimmed":       `trimspace(sensitive(file("x.key")))`,
+		"function":            `sensitive("a")`,
+		"function, twice":     `sensitive(sensitive("a"))`,
+		"env":                 `sensitive(env("TEND_TEST_S"))`,
+		"module":              `module.m.out`,
+		"module, whole":       `jsonencode(module.m)`,
+		"module's own":        `module.m.own`,
+		"module's resource":   `module.m.path`,
+		"resource":            `file.other.content`,
+	} {
+		t.Setenv("TEND_TEST_S", hunter)
+		dir := write(t, map[string]string{
+			"config/x.tmpl": "a ${upper(s)} b", "config/x.key": hunter + "\n",
+			"config/main.hcl": `
+variable "s" { sensitive = true }
+variable "path" {
+  sensitive = true
+  default   = "x.key"
+}
+variable "json" {
+  sensitive = true
+  default   = "{\"password\": \"` + hunter + `\"}"
+}
+variable "list" {
+  sensitive = true
+  type      = list(string)
+  default   = ["` + hunter + `"]
+}
+variable "set" {
+  sensitive = true
+  type      = set(string)
+  default   = ["` + hunter + `"]
+}
+variable "map" {
+  sensitive = true
+  type      = map(string)
+  default   = { a = "` + hunter + `" }
+}
+variable "obj" {
+  sensitive = true
+  type      = object({ password = string })
+  default   = { password = "` + hunter + `" }
+}
+locals {
+  s = var.s
+  o = { deep = [{ s = var.s }] }
+}
+module "m" {
+  source = "../m"
+  s      = var.s
+}
+file "other" {
+  path    = "/other"
+  content = var.s
+}
+file "out" {
+  path    = "/out"
+  content = ` + expr + `
+}
+file "plain" {
+  path    = "/plain"
+  content = "x"
+}
+`,
+			"m/main.hcl": `
+variable "s" {}
+variable "own" {
+  sensitive = true
+  default   = "x"
+}
+file "f" {
+  path    = "/m"
+  content = var.s
+}
+output "out" { value = var.s }
+output "own" { value = var.own }
+output "path" { value = file.f.content }
+`,
+		})
+		g, errs := load(t, Options{Dirs: []string{dir + "/config"}, Facts: testFacts, Vars: map[string]string{"s": hunter}})
+		if errs != "" {
+			t.Errorf("%s: %s", name, errs)
+			continue
+		}
+		if r := resourceOf(t, g, "file.out"); !slices.Equal(r.Sensitive, []string{"content"}) {
+			t.Errorf("%s: sensitive is %v, spec %s", name, r.Sensitive, r.Spec)
+		}
+		if r := resourceOf(t, g, "file.plain"); r.Sensitive != nil || r.Secrets != nil {
+			t.Errorf("%s: file.plain is sensitive: %v %q", name, r.Sensitive, r.Secrets)
+		}
+		if r := resourceOf(t, g, "module.m.file.f"); !slices.Equal(r.Sensitive, []string{"content"}) || !slices.Contains(secret.Of(r.Spec, r.Sensitive, r.Secrets), hunter) {
+			t.Errorf("%s: in the module: %v %q", name, r.Sensitive, r.Secrets)
+		}
+	}
+}
+
+// However the value is given, the variable marks it.
+func TestSensitiveGiven(t *testing.T) {
+	const main = `
+variable "s" {
+  type      = string
+  sensitive = true
+%s
+}
+exec "x" {
+  command = "curl -H 'token: ${var.s}' x"
+  unless  = "test ${var.s}"
+  env     = { TOKEN = var.s, MODE = "fast" }
+  irreversible = true
+}
+`
+	given := map[string]string{"s": hunter}
+	for name, c := range map[string]struct {
+		def  string
+		opts Options
+	}{
+		"--var":     {"", Options{Vars: given}},
+		"TEND_VAR_": {"", Options{EnvVars: given}},
+		"default":   {`  default = "` + hunter + `"`, Options{}},
+		"fleet":     {"", Options{Fleet: &Fleet{Host: "a", Values: map[string]Input{"s": {Value: cty.StringVal(hunter)}}}}},
+	} {
+		c.opts.Dirs, c.opts.Facts = []string{write(t, map[string]string{"main.hcl": fmt.Sprintf(main, c.def)})}, testFacts
+		g, errs := load(t, c.opts)
+		if errs != "" {
+			t.Errorf("%s: %s", name, errs)
+			continue
+		}
+		r := resourceOf(t, g, "exec.x")
+		if !slices.Equal(r.Sensitive, []string{"command", "env", "unless"}) || !slices.Equal(r.Secrets, []string{hunter}) {
+			t.Errorf("%s: %v %q", name, r.Sensitive, r.Secrets)
+		}
+	}
+	// One that comes marked from the fleet file, in a variable that is not.
+	dir := write(t, map[string]string{"main.hcl": "variable \"s\" {}\nfile \"x\" {\n path = \"/x\"\n content = var.s\n}\nfile \"y\" {\n path = \"/y\"\n content = fleet.hosts.b.vars.s\n}\n"})
+	host := func(s cty.Value) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("x"), "groups": cty.ListValEmpty(cty.String), "vars": cty.ObjectVal(map[string]cty.Value{"s": s})})
+	}
+	object := cty.ObjectVal(map[string]cty.Value{"host": cty.StringVal("a"), "hosts": cty.ObjectVal(map[string]cty.Value{"b": host(Sensitive(cty.StringVal("other-secret")))}), "groups": cty.EmptyObjectVal})
+	g, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts, Fleet: &Fleet{Host: "a", Object: object, Values: map[string]Input{"s": {Value: Sensitive(cty.StringVal(hunter))}}}})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	if r := resourceOf(t, g, "file.x"); !slices.Equal(secret.Of(r.Spec, r.Sensitive, r.Secrets), []string{hunter}) {
+		t.Errorf("file.x: %v %q", r.Sensitive, r.Secrets)
+	}
+	if r := resourceOf(t, g, "file.y"); !slices.Equal(secret.Of(r.Spec, r.Sensitive, r.Secrets), []string{"other-secret"}) {
+		t.Errorf("file.y: %v %q", r.Sensitive, r.Secrets)
+	}
+}
+
+// What is made of a secret is one too, and is looked for in its own form.
+func TestSensitiveTextsOfWhatIsMade(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": `
+variable "json" {
+  sensitive = true
+}
+exec "x" {
+  command = "login ${jsondecode(var.json).password} ${upper(jsondecode(var.json).user)}"
+  creates = "/x"
+  irreversible = true
+}
+`})
+	g, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts, Vars: map[string]string{"json": `{"user": "somebody", "password": "` + hunter + `"}`}})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	if r := resourceOf(t, g, "exec.x"); !slices.Equal(r.Secrets, []string{"SOMEBODY", hunter}) {
+		t.Errorf("%q", r.Secrets)
+	}
+}
+
+func TestSensitiveKeys(t *testing.T) {
+	const head = `variable "s" { sensitive = true }
+variable "map" {
+  sensitive = true
+  type      = map(string)
+  default   = {}
+}
+`
+	const file = "file \"x\" {\n for_each = %s\n path = \"/${each.key}\"\n content = each.value\n}\n"
+	for expr, wrong := range map[string]bool{
+		`[var.s]`:                         true,
+		`toset([var.s])`:                  true,
+		`{ (var.s) = "x" }`:               true,
+		`var.map`:                         true,
+		`keys(var.map)`:                   true,
+		`{ a = var.s }`:                   false,
+		`keys({ a = var.s })`:             false,
+		`{ for k in ["a"] : k => var.s }`: false,
+	} {
+		opts := Options{Dirs: []string{write(t, map[string]string{"main.hcl": head + fmt.Sprintf(file, expr)})}, Vars: map[string]string{"s": hunter}}
+		for _, opts.Facts = range []*facts.Facts{testFacts, nil} {
+			if opts.Facts == nil {
+				if opts.Vars = nil; strings.HasPrefix(expr, "{ (") { // tend validate
+					continue // HCL says nothing of an object with an unknown key
+				}
+			}
+			got := printed(t, opts)
+			if strings.Contains(got, "a key is sensitive") != wrong || !wrong && got != "" || strings.Contains(got, hunter) {
+				t.Errorf("for_each = %s (validate: %t):\n%s", expr, opts.Facts == nil, got)
+			}
+		}
+	}
+	// Whether a resource is there shows, so when can depend on one.
+	g, errs := load(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": head + "file \"x\" {\n when = var.s != \"\"\n path = \"/x\"\n content = \"x\"\n}\n"})}, Facts: testFacts, Vars: map[string]string{"s": hunter}})
+	if errs != "" || len(g.Resources) != 1 {
+		t.Errorf("when: %s", errs)
+	}
+}
+
+// No error shows a sensitive value, also not one of HCL, a function or a type.
+func TestSensitiveErrors(t *testing.T) {
+	const s = "variable \"s\" { sensitive = true }\n"
+	out := func(expr string) string { return s + "file \"x\" {\n path = \"/x\"\n content = " + expr + "\n}\n" }
+	for name, c := range map[string]struct {
+		main string
+		want string // is in what is printed
+	}{
+		"duplicate key":       {out(`jsonencode({ for x in [var.s, var.s] : x => 1 })`), "details are not shown"},
+		"missing file":        {out(`file(var.s)`), "an argument is sensitive"},
+		"missing file in it":  {out(`file("/no/${var.s}")`), "an argument is sensitive"},
+		"json":                {out(`jsondecode(var.s)`), "an argument is sensitive"},
+		"format":              {out(`format("%d", var.s)`), "an argument is sensitive"},
+		"number":              {out(`var.s + 1`), "details are not shown"},
+		"template file":       {out(`templatefile("x.tmpl", { s = var.s })`), "an argument is sensitive"},
+		"missing env":         {out(`env(var.s)`), "an argument is sensitive"},
+		"literal":             {out(`file(sensitive("` + hunter + `"))`), "an argument is sensitive"},
+		"literal, later line": {out("join(sensitive(\"" + hunter + "\"),\n [nope])"), "nope"},
+		"undeclared":          {out(`"${var.s}${nope.x}"`), "nope"},
+		"path of a file":      {s + "file \"x\" {\n path = var.s\n content = \"\"\n}\n", "path"},
+		"mode of a file":      {s + "file \"x\" {\n path = \"/x\"\n content = \"\"\n mode = var.s\n}\n", "mode"},
+		"plain mistake":       {s + "file \"x\" {\n path = \"x\"\n content = var.s\n}\n", "absolute"},
+		"list for a string":   {s + "file \"x\" {\n path = \"/x\"\n content = { (var.s) = 1 }\n}\n", "content must be string"},
+		"type":                {"variable \"s\" {\n type = number\n sensitive = true\n}\n", "must be number"},
+		"type, a default":     {"variable \"s\" { default = \"\" }\nvariable \"t\" {\n type = number\n sensitive = true\n default = \"" + hunter + "\"\n}\n", "must be number"},
+		"type, in a list":     {"variable \"s\" { default = \"\" }\nvariable \"t\" {\n sensitive = true\n default = [\n \"" + hunter + "\",\n 1\n ]\n type = list(object({ a = string }))\n}\n", "must be"},
+		"unknown attribute":   {"variable \"s\" {\n sensitive = true\n default = \"" + hunter + "\"\n nope = 1\n}\n", "nope"},
+		"syntax":              {s + "locals {\n a = sensitive(\"" + hunter + "\") b\n}\n", ""},
+		"syntax in a default": {"variable \"s\" {\n sensitive = true\n default = \"" + hunter + "\" b\n}\n", ""},
+		"when":                {s + "file \"x\" {\n path = \"/x\"\n content = \"\"\n when = var.s\n}\n", "when must be true or false"},
+		"module input": {s + "module \"m\" {\n source = \"./m\"\n t = \"" + hunter + "\"\n}\n",
+			"must be number"},
+		"module input, unused": {s + "module \"m\" {\n source = \"./m\"\n t = [\"" + hunter + "\", nope.x]\n}\n", "nope"},
+	} {
+		dir := write(t, map[string]string{"main.hcl": c.main, "x.tmpl": "${file(s)}", "m/main.hcl": "variable \"t\" {\n type = number\n sensitive = true\n}\n"})
+		for _, given := range []map[string]string{{"s": hunter}, nil} {
+			got := printed(t, Options{Dirs: []string{dir}, Facts: testFacts, Vars: given})
+			if strings.Contains(got, hunter) || got == "" {
+				t.Errorf("%s:\n%s", name, got)
+			}
+			if given != nil && !strings.Contains(got, c.want) {
+				t.Errorf("%s: no %q in\n%s", name, c.want, got)
+			}
+		}
+	}
+	// Without a sensitive value the reason is there.
+	if got := printed(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": strings.ReplaceAll(out(`file(var.s)`), "sensitive = true", "")})}, Facts: testFacts, Vars: map[string]string{"s": "nope"}}); !strings.Contains(got, "nope") {
+		t.Errorf("not sensitive:\n%s", got)
+	}
+}
+
+// The error of a number that is written otherwise than it reads quotes it.
+func TestSensitiveNumbers(t *testing.T) {
+	for _, main := range []string{
+		"variable \"pin\" {\n sensitive = true\n default = 007391\n}\n",
+		"locals {\n pin = sensitive(007391)\n}\n",
+	} {
+		if got := printed(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": main})}, Facts: testFacts}); strings.Contains(got, "7391") || got == "" {
+			t.Errorf("%s:\n%s", main, got)
+		}
+	}
+}
+
+func TestMaskSource(t *testing.T) {
+	for in, want := range map[string]string{
+		`a = sensitive("abc")`:                                        `a = sensitive("***")`,
+		`a = sensitive(trimspace(file("abc")))`:                       `a = sensitive(trimspace(file("abc")))`,
+		`a = sensitive(jsonencode({ k = "abc", n = 12 }))`:            `a = sensitive(jsonencode({ k = "***", n = ** }))`,
+		`a = [sensitive("a${x}b"), "abc"]`:                            `a = [sensitive("*${x}*"), "abc"]`,
+		"a = sensitive(<<EOT\nabc\nde\nEOT\n)":                        "a = sensitive(<<EOT\n***\n**\nEOT\n)",
+		"variable \"v\" {\n default = \"abc\"\n}":                     "variable \"v\" {\n default = \"abc\"\n}",
+		"variable \"v\" {\n default = \"abc\"\n sensitive = true\n}":  "variable \"v\" {\n default = \"***\"\n sensitive = true\n}",
+		"variable \"v\" {\n sensitive = false\n default = \"abc\"\n}": "variable \"v\" {\n sensitive = false\n default = \"abc\"\n}",
+		"variable \"v\" {\n sensitive = true\n description = \"d\"\n default = { a = [\"abc\",\n 1] }\n}\nx = \"y\"": "variable \"v\" {\n sensitive = true\n description = \"d\"\n default = { a = [\"***\",\n *] }\n}\nx = \"y\"",
+		"variable \"v\" {\n sensitive = true\n default = \"abc":                                                      "variable \"v\" {\n sensitive = true\n default = \"***",
+	} {
+		if got := string(maskSource([]byte(in), "x.hcl", nil)); got != want {
+			t.Errorf("%s\ngot  %s\nwant %s", in, got, want)
+		}
+	}
+}

@@ -3,15 +3,19 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 	"github.com/zclconf/go-cty/cty/gocty"
+	ctyjson "github.com/zclconf/go-cty/cty/json"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/secret"
 )
 
 // block is a resource block.
@@ -198,6 +202,8 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 	spec := reflect.New(b.typ.SpecType)
 	attrs := map[string]cty.Value{}
 	known := true
+	// hidden has the marks of each attribute that holds a sensitive value.
+	hidden := map[string]cty.ValueMarks{}
 	for _, field := range fields {
 		a, ok := content.Attributes[field.Name]
 		if !ok {
@@ -209,11 +215,15 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 		if d.HasErrors() {
 			return nil, none, diags
 		}
+		given := v
 		v, err := convert.Convert(v, field.Type)
 		if err != nil {
-			return nil, none, append(diags, errDiag(fmt.Sprintf("%s: %s", field.Name, err), a.Expr.Range().Ptr()))
+			return nil, none, append(diags, errDiag(typeError(field.Name, field.Type.FriendlyName(), given, err), a.Expr.Range().Ptr()))
 		}
 		attrs[field.Name] = v
+		if IsSensitive(v) {
+			v, hidden[field.Name] = v.UnmarkDeep()
+		}
 		if !v.IsWhollyKnown() {
 			known = false
 			continue
@@ -222,7 +232,7 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 			continue
 		}
 		if err := gocty.FromCtyValue(v, spec.Elem().Field(field.Index).Addr().Interface()); err != nil {
-			return nil, none, append(diags, errDiag(fmt.Sprintf("%s: %s", field.Name, err), a.Expr.Range().Ptr()))
+			return nil, none, append(diags, errDiag(typeError(field.Name, field.Type.FriendlyName(), given, err), a.Expr.Range().Ptr()))
 		}
 	}
 
@@ -240,7 +250,7 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 		return nil, none, append(diags, errDiag(err.Error(), &b.rng))
 	}
 	// Decoding normalizes the spec: defaults and checks.
-	norm, err := b.typ.Decode(raw)
+	norm, err := b.typ.DecodeSensitive(raw, slices.Sorted(maps.Keys(hidden)))
 	if err != nil {
 		return nil, none, append(diags, errDiag(fmt.Sprintf("%s: %s", join(f.module, b.name), err), &b.rng))
 	}
@@ -248,15 +258,42 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 		return nil, none, append(diags, errDiag(err.Error(), &b.rng))
 	}
 	res.Spec = raw
+	all := cty.ValueMarks{}
+	for _, marks := range hidden {
+		maps.Copy(all, marks)
+	}
+	texts := SensitiveTexts(cty.EmptyObjectVal.WithMarks(all))
+	secrets := secret.New(texts...)
 	// References see the normalized spec, defaults included.
 	for _, f := range fields {
 		v, err := gocty.ToCtyValue(reflect.ValueOf(norm).Elem().Field(f.Index).Interface(), f.Type)
 		if err != nil {
 			return nil, none, append(diags, errDiag(err.Error(), &b.rng))
 		}
+		marks := hidden[f.Name]
+		if _, given := content.Attributes[f.Name]; !given && marks == nil && secrets.InValue(plain(v)) {
+			marks = all // the type made it of the others
+		}
+		if marks != nil {
+			v = v.WithMarks(marks)
+			res.Sensitive = append(res.Sensitive, f.Name)
+		}
 		attrs[f.Name] = v
 	}
+	slices.Sort(res.Sensitive)
+	res.Secrets = secret.Within(texts, raw, res.Sensitive)
 	return res, cty.ObjectVal(attrs), diags
+}
+
+// plain returns v, which has no marks, as JSON has it.
+func plain(v cty.Value) any {
+	raw, err := ctyjson.Marshal(v, v.Type())
+	if err != nil {
+		return nil
+	}
+	var out any
+	json.Unmarshal(raw, &out)
+	return out
 }
 
 // decodeLiteral decodes a meta-argument that must not depend on anything.

@@ -12,14 +12,18 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
+	"github.com/pimlicolabs/tendctl/pkg/secret"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
 // Reached says how the host is reached: "deploy@web-1", "container web-1", or
-// "(from the environment)" for what the fleet file read there.
-func (h *Host) Reached() string {
+// "(from the environment)" for what the fleet file read there. With show it says
+// so also when that is sensitive.
+func (h *Host) Reached(show bool) string {
 	switch {
-	case h.hidden:
+	case h.reached.Sensitive && !show:
+		return secret.Shown
+	case h.reached.Env && !h.reached.Sensitive || h.SSH == "" && h.Container == "":
 		return fromEnvironment
 	case h.Container != "":
 		return "container " + h.Container
@@ -27,13 +31,16 @@ func (h *Host) Reached() string {
 	return h.SSH
 }
 
+// hide returns err without what is not printed of how the host is reached.
+func (h *Host) hide(err error) error { return secret.New(h.secrets...).Error(err) }
+
 // Target returns the target that reaches the host. It connects to nothing yet.
 // Its error does not name the host.
 func (h *Host) Target(o Options) (target.Target, error) {
 	if len(h.lacks) > 0 {
 		return nil, errors.New(strings.Join(h.lacks, "; "))
 	}
-	r := &target.Remote{Binary: o.Binary, Providers: o.Providers}
+	r := &target.Remote{Binary: o.Binary, Providers: o.Providers, Reveal: o.Reveal}
 	if h.Container != "" {
 		r.Transport = &target.Docker{Container: h.Container}
 		return r, nil
@@ -56,7 +63,7 @@ func (h *Host) Config(fs *facts.Facts, providers target.Providers) (*config.Resu
 	}
 	values := map[string]config.Input{}
 	for name, v := range h.Values {
-		values[name] = config.Input{Value: v.Value, Range: v.Range, Env: v.Env}
+		values[name] = config.Input{Value: v.marked, Range: v.Range, Env: v.Env}
 	}
 	if fs != nil {
 		own := *fs // the loader writes into the interfaces

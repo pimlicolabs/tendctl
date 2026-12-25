@@ -352,7 +352,7 @@ func (supervisorProgramImpl) Preview(c *resource.Ctx, s *SupervisorProgramSpec) 
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	return textPreview(path, current, s.render(), s.Sensitive || hidden(c, path)), nil
+	return textPreview(path, current, s.render(), hides(c, s.Sensitive, path)), nil
 }
 
 func (supervisorProgramImpl) Create(c *resource.Ctx, s *SupervisorProgramSpec, existing *supervisorObserved) (struct{}, error) {

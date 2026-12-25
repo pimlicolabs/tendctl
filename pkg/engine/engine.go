@@ -14,6 +14,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/secret"
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
@@ -44,10 +45,16 @@ type Engine struct {
 	Providers []provider.Binary
 	// OnEvent receives progress; it may be nil.
 	OnEvent func(Event)
+	// Reveal makes Plan give Plan.Clear as well.
+	Reveal bool
+
+	// texts are the sensitive ones of a run, which nothing it says has.
+	texts *secret.Texts
 }
 
 func (e *Engine) emit(ev Event) {
 	if e.OnEvent != nil {
+		ev.Message = e.texts.Hide(ev.Message)
 		e.OnEvent(ev)
 	}
 }
@@ -73,7 +80,7 @@ func stopped(ctx context.Context, format string, args ...any) error {
 
 // Plan refreshes every resource and returns what an apply would do. It
 // changes nothing. A plan with Problems cannot be applied; see Plan.Err.
-func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (*Plan, error) {
+func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (_ *Plan, err error) {
 	unlock, err := e.Store.Lock()
 	if err != nil {
 		return nil, err
@@ -88,8 +95,18 @@ func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (*Plan, error) {
 		return nil, err
 	}
 	defer end()
+	e.texts = secretTexts(g, st)
+	defer func() { err = e.texts.Error(err) }()
 	var current string
 	pl, err := e.plan(e.newCtx(ctx, &current), g, st)
+	if err == nil && e.Reveal {
+		c := e.newCtx(ctx, &current)
+		c.Reveal = true
+		var clear *planned
+		if clear, err = e.plan(c, g, st); err == nil {
+			pl.plan.Clear = clear.plan
+		}
+	}
 	// Also without an error: a type can take a command that was stopped for
 	// one that found nothing.
 	if err := stopped(ctx, "nothing was changed"); err != nil {
@@ -110,7 +127,7 @@ func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (*Plan, error) {
 // When ctx ends, Apply interrupts the resource it is at, or stops before the
 // next one, and returns an error that wraps context.Cause(ctx). What it had
 // finished by then is in the state.
-func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Plan, error) {
+func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *Plan, err error) {
 	unlock, err := e.Store.Lock()
 	if err != nil {
 		return nil, err
@@ -125,6 +142,8 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		return nil, err
 	}
 	defer end()
+	e.texts = secretTexts(g, st)
+	defer func() { err = e.texts.Error(err) }()
 	var current string
 	c := e.newCtx(ctx, &current)
 	pl, err := e.plan(c, g, st)
@@ -294,9 +313,9 @@ func (e *Engine) deleteRecord(c *resource.Ctx, st *state.State, pl *planned, rec
 	unkeep := pl.keepForgotten(c)
 	c.Left = false
 	if why := pl.notIts(t, rec); why != "" {
-		c.Logf("not deleting what is at %s: %s", t.ConcealID(c, rec), why)
+		c.Logf("not deleting what is at %s: %s", shownRecord(c, t, rec), why)
 	} else if err := t.Delete(c, rec); err != nil {
-		return fmt.Errorf("delete %s: %w", t.ConcealID(c, rec), err)
+		return fmt.Errorf("delete %s: %w", shownRecord(c, t, rec), err)
 	}
 	unkeep()
 	for _, p := range wanted {
@@ -603,6 +622,8 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 		Ownership:      own,
 		Provider:       it.typ.Provider,
 		Spec:           it.stored,
+		Sensitive:      it.res.Sensitive,
+		Secrets:        secretsOf(it.res, it.stored),
 		Observed:       live,
 		Data:           data,
 		DependsOn:      deps(it.res),
@@ -638,6 +659,7 @@ func refreshed(it *item) (state.Record, bool, error) {
 	rec.Ownership = it.ownership
 	rec.Provider, rec.Spec, rec.DependsOn, rec.Lifecycle = it.typ.Provider, it.stored, deps(it.res), it.res.Lifecycle
 	rec.TriggeredBy, rec.TriggerActions = it.res.TriggeredBy, it.res.TriggerActions
+	rec.Sensitive, rec.Secrets = it.res.Sensitive, secretsOf(it.res, it.stored)
 	rec.Observed = map[string]any{}
 	maps.Copy(rec.Observed, it.live)
 	keepIgnored(it.res.Lifecycle, rec.Observed, it.rec.Observed, it.desired)

@@ -477,7 +477,7 @@ output "peers" { value = keys(fleet.hosts) } # stage-1 is torn
 		t.Fatal(diags)
 	}
 	var out strings.Builder
-	renderHosts(&out, f.Hosts)
+	renderHosts(&out, f.Hosts, false)
 	if want := `web-1    deploy@203.0.113.11   all, web
 try-1    container tend-try-1  all
 stage-1  stage-1               all, web, staging
@@ -488,7 +488,7 @@ db-1     db-1                  all, web
 
 	out.Reset()
 	results, vars := variablesOf(f.Hosts, nil)
-	renderDetails(&out, results, vars, 100)
+	renderDetails(&out, results, vars, false, 100)
 	if got := someFailed(failed(results), len(results)); got != "2 of 4 hosts failed: stage-1, db-1" {
 		t.Error(got)
 	}
@@ -567,7 +567,7 @@ db-1  db-1
 	}
 	out.Reset()
 	results, vars = variablesOf(f.Hosts, nil)
-	renderDetails(&out, results, vars, 100)
+	renderDetails(&out, results, vars, false, 100)
 	if want := `a  a
   groups  all
 

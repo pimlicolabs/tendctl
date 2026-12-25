@@ -69,7 +69,7 @@ func (s *SavedPlan) host(name string) *SavedHost {
 // then applies those of s. A host without one fails. It connects only to the
 // hosts that have something to apply.
 func (r *Run) Approve(ctx context.Context, s *SavedPlan) []*Result {
-	r.visit(ctx, r.results, func(res *Result, _ func()) { res.Err = r.approve(ctx, res, s.host(res.Host.Name)) })
+	r.visit(ctx, r.results, func(res *Result, _ func()) { res.Err = res.Host.hide(r.approve(ctx, res, s.host(res.Host.Name))) })
 	return r.results
 }
 

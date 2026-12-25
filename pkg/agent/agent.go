@@ -33,18 +33,22 @@ type Input struct {
 	// Providers are the binaries of the graph's providers. Each is next to
 	// the input file, under the name ProviderFile gives.
 	Providers []provider.Binary `json:"providers,omitempty"`
+	// Reveal asks a plan for Message.Clear.
+	Reveal bool `json:"reveal,omitempty"`
 }
 
 // ProviderFile is the name of the file in which the controller sends the
 // provider binary with that SHA-256.
 func ProviderFile(sum string) string { return "provider-" + sum }
 
-// Message is one line of agent output. Exactly one field is set; the last
-// line carries Plan, Facts or Error.
+// Message is one line of agent output. Exactly one field is set, but for those
+// that go with another; the last line carries Plan, Facts or Error.
 type Message struct {
 	Event *engine.Event `json:"event,omitempty"`
 	Plan  *engine.Plan  `json:"plan,omitempty"`
-	Facts *facts.Facts  `json:"facts,omitempty"`
+	// Clear is the Clear of Plan, which its own JSON leaves out.
+	Clear *engine.Plan `json:"clear,omitempty"`
+	Facts *facts.Facts `json:"facts,omitempty"`
 	// Imported answers the import command.
 	Imported []engine.Imported `json:"imported,omitempty"`
 	Error    string            `json:"error,omitempty"`
@@ -135,6 +139,7 @@ func Run(ctx context.Context, command, inputPath string, in io.Reader, w io.Writ
 		Store:     state.Store{Dir: state.DefaultDir},
 		OnEvent:   func(ev engine.Event) { send(w, Message{Event: &ev}) },
 		Providers: input.Providers,
+		Reveal:    input.Reveal,
 	}
 	if input.Graph == nil {
 		return send(w, Message{Error: "input has no graph"})
@@ -162,7 +167,7 @@ func Run(ctx context.Context, command, inputPath string, in io.Reader, w io.Writ
 			Stopped:     errors.Is(err, ErrInputEnded),
 		})
 	}
-	return send(w, Message{Plan: p})
+	return send(w, Message{Plan: p, Clear: p.Clear})
 }
 
 func send(w io.Writer, m Message) error {

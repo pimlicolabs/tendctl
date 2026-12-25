@@ -105,6 +105,8 @@ type flags struct {
 	on        []string
 	parallel  int
 	keepGoing bool
+	// reveal is set by --show-sensitive.
+	reveal bool
 	// one is the host of the fleet file that a command for one host works on.
 	// Its config is applied to container instead when that is set, for test.
 	one *fleet.Host
@@ -128,12 +130,37 @@ func (f *flags) addTarget(cmd *cobra.Command) {
 	cmd.Flags().StringArrayVar(&f.agentBins, "agent-binary", nil, "tend binary for a host platform: --agent-binary linux/arm64=./tend-arm64")
 }
 
+// addReveal adds --show-sensitive to a command that shows what.
+func (f *flags) addReveal(cmd *cobra.Command, what string) {
+	cmd.Flags().BoolVar(&f.reveal, "show-sensitive", false, "show sensitive values "+what+"; only on a terminal")
+}
+
+// isTerminal is replaced by unit tests.
+var isTerminal = func(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
+
+// checkReveal refuses --show-sensitive where what is printed stays: in a file, a
+// pipe or a log. json and saved say that the command has that flag.
+func (f *flags) checkReveal(json, saved bool) error {
+	switch {
+	case !f.reveal:
+		return nil
+	case json:
+		return errors.New("--show-sensitive cannot be used with --json: a saved plan holds no sensitive values")
+	case saved:
+		return errors.New("--show-sensitive cannot be used with --plan: a saved plan holds no sensitive values")
+	case !isTerminal(os.Stdout):
+		return errors.New("--show-sensitive shows sensitive values only on a terminal, and the output is not one")
+	}
+	return nil
+}
+
 func (f *flags) varMap() (map[string]string, error) {
 	m := map[string]string{}
 	for _, v := range f.vars {
 		k, val, ok := strings.Cut(v, "=")
 		if !ok {
-			return nil, fmt.Errorf("--var %q: expected name=value", v)
+			// Not what it is: that can be a value without its name.
+			return nil, errors.New("--var: expected name=value")
 		}
 		m[k] = val
 	}
@@ -191,9 +218,10 @@ func (f *flags) target() (target.Target, error) {
 			Binary:       binary,
 			SudoPassword: os.Getenv("TEND_SUDO_PASSWORD"),
 			Providers:    providers,
+			Reveal:       f.reveal,
 		}, nil
 	case f.container != "":
-		return &target.Remote{Transport: &target.Docker{Container: f.container}, Binary: binary, Providers: providers}, nil
+		return &target.Remote{Transport: &target.Docker{Container: f.container}, Binary: binary, Providers: providers, Reveal: f.reveal}, nil
 	case f.one != nil:
 		t, err := f.one.Target(f.fleetOptions(binary, providers))
 		if err != nil {
@@ -201,7 +229,7 @@ func (f *flags) target() (target.Target, error) {
 		}
 		return t, nil
 	}
-	return &target.Local{StateDir: f.stateDir, Providers: providers}, nil
+	return &target.Local{StateDir: f.stateDir, Providers: providers, Reveal: f.reveal}, nil
 }
 
 // load evaluates the config; nil facts only checks it.

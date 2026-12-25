@@ -90,6 +90,9 @@ type Change struct {
 	TextDiff string `json:"text_diff,omitempty"`
 	// Sensitive is set when the content changes but must not be shown.
 	Sensitive bool `json:"sensitive,omitempty"`
+	// Hidden is a digest of the IDs, the content and what is taken along,
+	// when a sensitive value was taken out of them.
+	Hidden string `json:"hidden,omitempty"`
 }
 
 // Drift is a managed resource that was changed outside tend since the last
@@ -121,6 +124,10 @@ type Plan struct {
 	// Forgotten lists what an apply forgot before it failed. No removal takes
 	// it along, and an apply that finishes drops the note of it.
 	Forgotten []string `json:"forgotten,omitempty"`
+	// Clear is the plan with everything that is hidden here, for a person who
+	// asked to see it (Engine.Reveal). It is in no JSON: neither a saved plan
+	// nor a comparison has it.
+	Clear *Plan `json:"-"`
 	// names is for the apply that made the plan: links can change during it.
 	names pathNames
 }
@@ -278,9 +285,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		if !ok {
 			return nil, fmt.Errorf("%s: unknown resource type %q", r.Address(), r.Type)
 		}
-		spec, err := t.Decode(r.Spec)
+		spec, err := decode(t, r)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", r.Address(), err)
+			return nil, err
 		}
 		if err := checkTriggerActions(t, r); err != nil {
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
@@ -308,8 +315,10 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		for _, p := range t.SecretPaths(c, spec) {
 			c.Secret[p] = true
 		}
+		hideFiles(c, t, spec, r.Sensitive)
 		items = append(items, it)
 	}
+	e.nameHidden(items, st)
 	links := &planLinks{c: c, reg: e.Registry, items: items, st: st}
 	if err := checkFiles(c, items, links); err != nil {
 		return nil, err
@@ -453,6 +462,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			for _, p := range t.SecretPaths(c, spec) {
 				c.Secret[p] = true
 			}
+			hideFiles(c, t, spec, rec.Sensitive)
 			kp, _ := t.ManagedPaths(c, spec)
 			paths = append(paths, kp...)
 		}
@@ -479,6 +489,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		return len(recs) > 0 && !slices.ContainsFunc(recs, func(rec *state.Record) bool { return forgets(rec) || !e.madeFile(c, rec) })
 	}
 
+	if c.Reveal {
+		c.Secret = map[string]bool{}
+	}
 	p := &Plan{Drift: []Drift{}, Changes: []Change{}, names: names}
 	for _, it := range items {
 		if err := c.Err(); err != nil {
@@ -532,7 +545,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			it.change = &ch
 		case it.rec.ID != it.id:
 			ch := base
-			ch.Action, ch.OldID = Replace, it.typ.ConcealID(c, it.rec)
+			ch.Action, ch.OldID = Replace, shownRecord(c, it.typ, it.rec)
 			ch.Adopt, ch.Import = it.ownership == state.Adopted, imports
 			ch.Diff = diff(shown(it.live), shown(it.desired), nil)
 			it.change = &ch
@@ -631,7 +644,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		ch := Change{Address: rec.Address, Type: rec.Type, ID: rec.ID, Action: Delete,
 			Ownership: rec.Ownership, Setting: e.isSetting(c, rec)}
 		if t, ok := e.Registry[rec.Type]; ok {
-			ch.ID = t.ConcealID(c, rec)
+			ch.ID = shownRecord(c, t, rec)
 		}
 		on := onRemove(rec)
 		switch {
@@ -857,6 +870,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	pl := &planned{plan: p, items: items, steps: steps, clears: clears, actions: actions, decided: func(rec *state.Record) bool { return onRemove(rec) != "" }, forgotten: slices.Sorted(maps.Keys(forgotten))}
 	if err := e.checkRemovals(c, pl); err != nil {
 		return nil, err
+	}
+	if !c.Reveal {
+		if err := e.hide(c, pl, st); err != nil {
+			return nil, err
+		}
 	}
 	return pl, nil
 }

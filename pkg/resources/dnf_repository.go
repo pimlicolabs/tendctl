@@ -321,7 +321,7 @@ func (dnfRepoImpl) Preview(c *resource.Ctx, s *DnfRepositorySpec) (resource.Prev
 	if err != nil {
 		return resource.Preview{}, err
 	}
-	hide := hidden(c, s.repoPath()) || repoCredentials(old)
+	hide := hides(c, repoCredentials(old), s.repoPath())
 	return textPreview(s.repoPath(), old, []byte(s.repoFile(s.keyPath())), hide), nil
 }
 

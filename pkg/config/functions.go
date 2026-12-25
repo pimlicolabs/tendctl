@@ -22,7 +22,7 @@ import (
 // in the map that it returns.
 func Functions(dir string, partial bool) map[string]function.Function {
 	fns := functionsOver(files{dir: dir})
-	fns["env"] = envFunc(partial)
+	fns["env"] = discreet(envFunc(partial))
 	return fns
 }
 
@@ -75,6 +75,11 @@ func functionsOver(dir files) map[string]function.Function {
 	fns["fileexecutable"] = fileExecutableFunc(dir)
 	fns["setsubtract"] = stdlib.SetSubtractFunc
 	fns["templatefile"] = templateFileFunc(dir, fns)
+	// In this map, since templates call functions through it.
+	for name, f := range fns {
+		fns[name] = discreet(f)
+	}
+	fns["sensitive"] = sensitiveFunc
 	return fns
 }
 
@@ -301,7 +306,7 @@ func templateFileFunc(dir files, fns map[string]function.Function) function.Func
 			if diags.HasErrors() {
 				return cty.NilVal, diags
 			}
-			out, diags := expr.Value(&hcl.EvalContext{Variables: vars.AsValueMap(), Functions: fns})
+			out, diags := Evaluate(expr, &hcl.EvalContext{Variables: vars.AsValueMap(), Functions: fns})
 			if diags.HasErrors() {
 				return cty.NilVal, diags
 			}

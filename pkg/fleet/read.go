@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -278,7 +279,7 @@ func (r *reader) elements(b block) []declaration {
 	if !ok {
 		return nil
 	}
-	v, diags := a.Expr.Value(r.ctx)
+	v, diags := config.Evaluate(a.Expr, r.ctx)
 	if r.fail(diags...); diags.HasErrors() {
 		return nil
 	}
@@ -364,6 +365,7 @@ func (r *reader) host(b block, name hcl.Range) *Host {
 		default:
 			password := v.AsString()
 			h.sudoPassword = &password
+			h.secrets = append(h.secrets, v.secrets()...)
 		}
 	}
 
@@ -385,6 +387,9 @@ func (r *reader) groups(b block) []string {
 	}
 	if !v.IsWhollyKnown() {
 		r.errorf(v.Range, "groups %s", v.needs())
+		return out
+	}
+	if r.printed("groups", v) {
 		return out
 	}
 	names, ok := stringList(v.Value)
@@ -425,7 +430,7 @@ func (r *reader) evaluate(b block, name string) (cty.Value, bool) {
 	if a == nil || !r.checkReferences(a.Expr, r.about != "") {
 		return cty.NilVal, false
 	}
-	v, diags := a.Expr.Value(r.ctx)
+	v, diags := config.Evaluate(a.Expr, r.ctx)
 	r.fail(diags...)
 	return v, !diags.HasErrors() && !v.IsNull()
 }
@@ -433,7 +438,8 @@ func (r *reader) evaluate(b block, name string) (cty.Value, bool) {
 // destination returns what the attribute called name says of how h is reached,
 // or "" when only Host.Target can say that it is an error.
 func (r *reader) destination(h *Host, name string, v Value) string {
-	h.hidden = v.Env
+	h.reached = v
+	h.secrets = append(h.secrets, destinationTexts(v)...)
 	if !v.IsKnown() {
 		h.lacks = append(h.lacks, v.lack(name))
 		return ""
@@ -445,12 +451,37 @@ func (r *reader) destination(h *Host, name string, v Value) string {
 	}
 	switch {
 	case text.AsString() != "":
-	case v.Env:
+	case v.Env || v.Sensitive:
 		h.lacks = append(h.lacks, line(v.Range)+": "+name+" is empty")
 	default:
 		r.errorf(v.Range, "%s is empty", name)
 	}
 	return text.AsString()
+}
+
+// destinationTexts returns the texts of a destination that errors must not show:
+// ssh names the host in it alone.
+func destinationTexts(v Value) []string {
+	out := v.secrets()
+	for _, text := range out {
+		host := text[strings.LastIndex(text, "@")+1:]
+		if u, err := url.Parse(text); err == nil && u.Scheme == "ssh" {
+			host = u.Hostname()
+		}
+		if host != "" && host != text {
+			out = append(out, host)
+		}
+	}
+	return out
+}
+
+// printed reports that tend has to print an attribute, whose value is v, when v
+// is sensitive.
+func (r *reader) printed(name string, v Value) bool {
+	if v.Sensitive {
+		r.errorf(v.Range, "%s is sensitive, and tend prints it: give it a value that is not", name)
+	}
+	return v.Sensitive
 }
 
 // stringList returns the strings of a list that is known.
@@ -484,7 +515,7 @@ func (r *reader) sshOptions(b block) sshOptions {
 	if !ok {
 		r.errorf(v.Range, `ssh_options must be a list of strings, such as ["-p", "2222"]`)
 	}
-	return sshOptions{args: args}
+	return sshOptions{args: args, secrets: v.secrets()}
 }
 
 // dirs returns the config directories that b names.
@@ -495,6 +526,9 @@ func (r *reader) dirs(b block) []Dir {
 	}
 	if !v.IsWhollyKnown() {
 		r.errorf(v.Range, "config %s", v.needs())
+		return nil
+	}
+	if r.printed("config", v) {
 		return nil
 	}
 	paths, ok := stringList(v.Value)
@@ -571,6 +605,12 @@ func (r *reader) values(b block) map[string]Value {
 		return out
 	}
 	expr := b.attrs["vars"].Expr
+	for _, p := range r.pairs(expr) {
+		if p.sensitive {
+			r.errorf(p.key, "the name of a variable is sensitive, and tend prints it: write it as it is")
+			return out
+		}
+	}
 	v, marks := v.Unmark() // a mark on the whole counts for each value
 	if !v.IsKnown() {
 		r.errorf(expr.Range(), "vars %s", newValue(v.WithMarks(marks), expr.Range()).needs())
@@ -623,6 +663,7 @@ func (r *reader) valueRanges(expr hcl.Expression) map[string]hcl.Range {
 // pair is an item of an object as it is written.
 type pair struct {
 	name       string
+	sensitive  bool // the name
 	key, value hcl.Range
 }
 
@@ -635,9 +676,10 @@ func (r *reader) pairs(expr hcl.Expression) (out []pair) {
 	}
 	for _, p := range written {
 		key, _ := p.Key.Value(r.ctx)
-		key, _ = key.Unmark()
+		key, marks := key.Unmark()
+		sensitive := config.IsSensitive(cty.EmptyObjectVal.WithMarks(marks))
 		if key, err := convert.Convert(key, cty.String); err == nil && key.IsKnown() && !key.IsNull() {
-			out = append(out, pair{key.AsString(), p.Key.Range(), p.Value.Range()})
+			out = append(out, pair{key.AsString(), sensitive, p.Key.Range(), p.Value.Range()})
 		}
 	}
 	return out

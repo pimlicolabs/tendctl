@@ -1117,6 +1117,12 @@ func hidden(c *resource.Ctx, path string) bool {
 	return slices.ContainsFunc(followLinks(path), func(p string) bool { return c.Secret[p] })
 }
 
+// hides reports whether a preview hides the file at path: its spec says so
+// (sensitive), or a resource does.
+func hides(c *resource.Ctx, sensitive bool, path string) bool {
+	return !c.Reveal && (sensitive || hidden(c, path))
+}
+
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
