@@ -74,8 +74,9 @@ PostgreSQL or Docker is not running, the plan shows everything in it as new.
 
 ## Remove a database
 
-An empty `postgres_database` that tend created is dropped when it leaves the config.
-With tables in it, the plan fails until you decide:
+A `postgres_database` that tend created and that has no tables is dropped when it
+leaves the config. With tables or large objects in it, the plan fails until you
+decide:
 
 ```text
 postgres_database.app: The database appdb holds 2 tables (public.orders, public.users), which deleting it loses for good. Say what happens to it with
@@ -88,13 +89,13 @@ postgres_database.app: The database appdb holds 2 tables (public.orders, public.
 A new `name` removes the old database too, so it needs the same decision, in the
 `lifecycle` of the resource.
 
-tend does not close anyone's connections. The plan does not look at them, since
-the same apply can stop what holds them, such as a container that uses the
-database. If some are still open when its turn comes, the apply fails there and
-says whose they are. Stop those programs, and apply again.
+tend does not close anyone's connections. A database is dropped at the end of the
+apply, so that an app which the same apply stops or moves to another database lets
+go of it first. If connections are open even then, the apply fails and says whose
+they are. Stop those programs, and apply again.
 
-A role that leaves together with its databases needs nothing more. One that owns
-something in another database stays, and the plan says what that is.
+A role can leave together with its databases. While it still owns something in
+another database, the plan fails and says what that is.
 
 ## Secrets
 

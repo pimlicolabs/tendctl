@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -135,7 +136,7 @@ func TestPostgresRole(t *testing.T) {
 		h.sql("postgres", "create database appdb owner app")
 		h.sql("appdb", "create table users (id int); alter table users owner to app; create table audit (id int); grant select on audit to app")
 		p = h.undecided(h.graph(install), "postgres_role.app")
-		for _, want := range []string{"database appdb", "table users in the database appdb", "privileges on table audit in the database appdb", "REASSIGN OWNED BY \"app\""} {
+		for _, want := range []string{"database appdb", "table public.users in the database appdb", "privileges on table public.audit in the database appdb", "REASSIGN OWNED BY \"app\""} {
 			if !strings.Contains(p.Problems[0].Message, want) {
 				t.Errorf("the problem does not say %q: %s", want, p.Problems[0].Message)
 			}
@@ -256,6 +257,9 @@ func TestPostgresDatabase(t *testing.T) {
 		h.sql("postgres", "alter database legacy owner to postgres")
 		h.apply(h.graph(databaseConfig(install, "") + removed("postgres_database.legacy", "forget")))
 		want(t, "a forgotten one", about("legacy"), "postgres|LATIN1|C|C")
+		h.apply(h.graph(legacy("")))
+		want(t, "one to delete", summary(h.apply(h.graph(databaseConfig(install, "")+removed("postgres_database.legacy", "delete")))), "postgres_database.legacy:delete")
+		h.sql("postgres", "create database legacy template template0 encoding 'LATIN1' lc_collate 'C' lc_ctype 'C'")
 
 		// An import makes it tend's own.
 		provider := "postgres=" + providers["postgres"].Dir
@@ -326,10 +330,85 @@ func TestPostgresDatabaseRemoval(t *testing.T) {
 		want(t, "without the connection", summary(h.apply(h.graph(roleOnly))), "postgres_database.app:delete")
 		want(t, "what is left", there(), "")
 
+		// One that an app moves away from goes after the app has moved.
+		create("a=b")
+		h.sh("cd / && (setpriv --reuid postgres --regid postgres --init-groups env PGDATABASE=a=b psql -X -c 'select pg_sleep(600)') </dev/null >/dev/null 2>&1 &")
+		h.sh("for i in $(seq 100); do cd / && setpriv --reuid postgres --regid postgres --init-groups psql -XAtc \"select 'up' from pg_stat_activity where datname = 'a=b'\" | grep -q up && exit; sleep 0.1; done; exit 1")
+		moved := h.graph(databaseConfig(install, databaseBlock("next", `name = "tend4"`)+`
+exec "move" {
+  command      = "psql -Xc \"select pg_terminate_backend(pid) from pg_stat_activity where datname = 'a=b'\""
+  unless       = "! psql -XAtc \"select 1 from pg_stat_activity where datname = 'a=b'\" | grep -q 1"
+  user         = "postgres"
+  irreversible = true
+  depends_on   = [postgres_database.next]
+}
+`))
+		want(t, "an app that moves", summary(h.apply(moved)), "postgres_database.next:create exec.move:create postgres_database.app:delete")
+		want(t, "its databases", h.sql("postgres", "select string_agg(datname, ' ') from pg_database where datname in ('a=b', 'tend4')"), "tend4")
+		h.apply(h.graph(roleOnly))
+
+		// Roles made after a database that has something of theirs leave with it,
+		// though nothing orders them, and functions with the names of
+		// PostgreSQL's own in a database are not run.
+		bare := databaseBlock("app", "name = \"tend1\"\n  lifecycle {\n    on_remove = \"delete\"\n  }")
+		reader := "postgres_role \"reader\" {\n  name = \"tendreader\"\n  depends_on = [exec.postgresql]\n}\n"
+		h.apply(h.graph(databaseConfig(install, bare)))
+		h.apply(h.graph(databaseConfig(install, bare+reader)))
+		fill("tend1")
+		h.sql("tend1", `grant usage on schema s to tendreader; alter database tend1 owner to tendreader;
+create function public.format(text, name, name) returns text language plpgsql as $$ begin raise 'not the one of PostgreSQL'; end $$;
+alter database tend1 set search_path = public, pg_catalog`)
+		p := h.plan(h.graph(install))
+		if len(p.Problems) != 0 || !strings.Contains(fmt.Sprint(p.Changes), "1 table (s.users)") {
+			t.Errorf("the plan does not say what goes: %+v", p)
+		}
+		h.apply(h.graph(install))
+		want(t, "what is left", there()+h.sql("postgres", "select count(*) from pg_roles where rolname in ('app', 'tendreader')"), "0")
+
+		// A role gets another name, and its database that role.
+		create("tend1")
+		renamed := h.graph(strings.Replace(databaseConfig(install, databaseBlock("app", "name = \"tend1\"\n  owner = postgres_role.app.name")), `"app"
+  depends_on`, `"app2"
+  depends_on`, 1))
+		want(t, "a role renamed", summary(h.apply(renamed)), "postgres_role.app:replace postgres_database.app:update")
+		want(t, "its database", h.sql("postgres", "select pg_get_userbyid(datdba) from pg_database where datname = 'tend1'"), "app2")
+		h.apply(h.graph(install))
+
 		// One that someone dropped is gone already.
 		create("tend1")
 		h.sql("postgres", "drop database tend1")
 		h.apply(h.graph(roleOnly))
+	})
+}
+
+// TestPostgresPort manages a second server, on another port.
+func TestPostgresPort(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		install := postgresInstall(h)
+		h.apply(h.graph(install))
+		const as = "cd / && PATH=$PATH:$(echo /usr/lib/postgresql/*/bin) && setpriv --reuid postgres --regid postgres --init-groups "
+		h.fixture("install -d -o postgres /var/lib/tendpg && "+as+"initdb -D /var/lib/tendpg/data >/dev/null && "+
+			as+"pg_ctl -D /var/lib/tendpg/data -l /var/lib/tendpg/log -o '-p 5433' -w start >/dev/null",
+			as+"pg_ctl -D /var/lib/tendpg/data -m immediate stop; rm -rf /var/lib/tendpg")
+		p := h.apply(h.graph("provider \"postgres\" {}\n" + install + `
+postgres_role "app" {
+  name = "app"
+  port = 5433
+}
+postgres_database "app" {
+  name  = "tendapp"
+  owner = postgres_role.app.name
+  port  = 5433
+}
+`))
+		want(t, "the plan", summary(p), "postgres_role.app:create postgres_database.app:create")
+		want(t, "the ID", p.Changes[1].ID, "tendapp on port 5433")
+		count := func(port string) string {
+			return strings.TrimSpace(h.sh(as + "psql -XAt -p " + port + " -c \"select count(*) from pg_database where datname = 'tendapp'\""))
+		}
+		want(t, "databases in the two servers", count("5432")+" "+count("5433"), "0 1")
+		h.apply(h.graph(install))
+		want(t, "databases after the removal", count("5433"), "0")
 	})
 }
 

@@ -75,7 +75,8 @@ var Role = resource.Define[roleSpec, roleObserved, struct{}](
 	role{},
 )
 
-// DeleteLast: a role is not dropped while it owns a database.
+// DeleteLast: a role is not dropped while it owns a database, which can leave
+// in the same apply or get another owner in it.
 func (role) DeleteLast() {}
 
 func (role) ID(s *roleSpec) string { return serverID(s.Name, *s.Port) }
@@ -230,6 +231,26 @@ where u.rolname = %s and g.rolname in (%s);`, literal(s.Name), strings.Join(list
 }
 
 func (role) Delete(c *resource.Ctx, s *roleSpec, _ struct{}) error {
+	// Nothing orders a role that has something in a database without being its
+	// owner in the config. The plan deletes that too: it goes first.
+	for _, db := range *leaving(c) {
+		if *db.Port != *s.Port {
+			continue
+		}
+		var has bool
+		if _, err := query(c, *s.Port, "postgres", fmt.Sprintf(`
+select to_json(true) from pg_shdepend d
+  join pg_database b on b.oid = d.dbid or d.classid = 'pg_database'::regclass and b.oid = d.objid
+where d.refclassid = 'pg_authid'::regclass and b.datname = %s
+  and d.refobjid = (select oid from pg_authid where rolname = %s) limit 1;`, literal(db.Name), literal(s.Name)), &has); err != nil && !errors.Is(err, errNoServer) {
+			return err
+		}
+		if has {
+			if err := (database{}).Delete(c, db, struct{}{}); err != nil {
+				return err
+			}
+		}
+	}
 	return drop(c, *s.Port, "role", s.Name)
 }
 
@@ -262,16 +283,33 @@ func (t role) CheckRemovals(c *resource.Ctx, specs []*roleSpec) ([]resource.Remo
 // holds lists what keeps the role from being dropped.
 func (role) holds(c *resource.Ctx, s *roleSpec) ([]string, error) {
 	// Rows of the role's own memberships go with it, and so does what it has
-	// in, or on, a database that the same plan deletes.
+	// in, or on, a database that the same plan deletes. One that the plan
+	// gives to another role is not the role's by then.
 	var gone []string
-	for _, name := range (*leaving(c))[*s.Port] {
-		gone = append(gone, literal(name))
+	for _, db := range *leaving(c) {
+		if *db.Port == *s.Port {
+			gone = append(gone, literal(db.Name))
+		}
+	}
+	var owned []string
+	if _, err := query(c, *s.Port, "postgres", fmt.Sprintf(`
+select coalesce(json_agg(datname::text), '[]') from pg_database
+where datdba = (select oid from pg_authid where rolname = %s);`, literal(s.Name)), &owned); err != nil {
+		return nil, err
+	}
+	var given []string
+	for _, name := range owned {
+		if owner := *resource.RunValue[string](c, ownerKey(&databaseSpec{Name: name, Port: s.Port})); owner != "" && owner != s.Name {
+			given = append(given, literal(name))
+		}
 	}
 	where := fmt.Sprintf(`d.refclassid = 'pg_authid'::regclass
   and d.refobjid = (select oid from pg_authid where rolname = %s)
   and not exists (select from pg_database gone where gone.datname::text = any(array[%s]::text[])
-    and (d.dbid = gone.oid or d.classid = 'pg_database'::regclass and d.objid = gone.oid))`,
-		literal(s.Name), strings.Join(gone, ", "))
+    and (d.dbid = gone.oid or d.classid = 'pg_database'::regclass and d.objid = gone.oid))
+  and not exists (select from pg_database given where given.datname::text = any(array[%s]::text[])
+    and d.deptype = 'o' and d.classid = 'pg_database'::regclass and d.objid = given.oid)`,
+		literal(s.Name), strings.Join(gone, ", "), strings.Join(given, ", "))
 	var held []held
 	if _, err := query(c, *s.Port, "postgres", `
 select coalesce(json_agg(h order by h.database), '[]') from (

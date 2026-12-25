@@ -289,8 +289,7 @@ type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 // record of it that leaves the config is removed after the resources in the
 // config are applied, as a replaced record is, instead of before them: a
 // resource that used it, such as a package that moves to another remote,
-// lets go of it first. So does one that leaves together with it, unless
-// depends_on says otherwise. What it depends on, leaving the config too, such as
+// lets go of it first. What it depends on, leaving the config too, such as
 // its user, waits with it. A record that a resource's triggered_by lists is
 // still removed before that resource is applied, so the trigger reacts to
 // its removal, and so is one that a record which must go by then waits for.

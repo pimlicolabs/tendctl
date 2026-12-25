@@ -12,8 +12,8 @@ import (
 type databaseSpec struct {
 	Name     string  `hcl:"name" json:"name" doc:"The database's name. Another name is another database: tend creates that one, empty, and removes this one."`
 	Owner    *string `hcl:"owner,optional" json:"owner,omitempty" doc:"The role that owns the database. It must exist: refer to its postgres_role, as postgres_role.app.name, so it is created first. A new owner gets only the database: the tables in it keep theirs. Omit it to leave the owner of an existing database alone; a new one is then owned by postgres."`
-	Encoding *string `hcl:"encoding,optional" json:"encoding,omitempty" doc:"The character encoding, such as \"UTF8\". It has to fit the locale. Omit it to take a database as it is; a new one then gets that of template1."`
-	Locale   *string `hcl:"locale,optional" json:"locale,omitempty" doc:"The operating system's locale by which text is sorted and letters are told apart (LC_COLLATE and LC_CTYPE), such as \"en_US.UTF-8\". The host needs it before the server starts: a locale resource makes it. Omit it to take a database as it is; a new one then gets that of template1."`
+	Encoding *string `hcl:"encoding,optional" json:"encoding,omitempty" doc:"The character encoding, such as \"UTF8\". It has to fit the locale. Omit it to take a database as it is; a new one then gets the server's default. With encoding or locale set, a new database is copied from template0: it lacks what someone added to template1."`
+	Locale   *string `hcl:"locale,optional" json:"locale,omitempty" doc:"The operating system's locale by which text is sorted and letters are told apart (LC_COLLATE and LC_CTYPE), such as \"en_US.UTF-8\". The host needs it before the server starts: a locale resource makes it. Omit it to take a database as it is; a new one then gets the server's default."`
 	Port     *int    `hcl:"port,optional" json:"port,omitempty" doc:"The port of the server, which is found through its local socket. 5432 by default."`
 }
 
@@ -56,6 +56,10 @@ var Database = resource.Define[databaseSpec, databaseObserved, struct{}](
 	false,
 	database{},
 )
+
+// DeleteLast: what used the database lets go of it first, such as a service that
+// the same apply moves to another one.
+func (database) DeleteLast() {}
 
 func (database) ID(s *databaseSpec) string { return serverID(s.Name, *s.Port) }
 
@@ -124,9 +128,12 @@ func (l liveLocale) name() string {
 }
 
 // sameLocale reports whether a and b name one locale, as the C library sees
-// it: en_US.UTF-8 is en_US.utf8.
+// it: en_US.UTF-8 is en_US.utf8, and POSIX is C.
 func sameLocale(a, b string) bool {
 	normal := func(s string) string {
+		if s == "POSIX" {
+			s = "C"
+		}
 		name, rest, _ := strings.Cut(s, ".")
 		codeset, modifier, _ := strings.Cut(rest, "@")
 		return name + "." + strings.Map(func(r rune) rune {
@@ -148,6 +155,9 @@ func (t database) Desired(c *resource.Ctx, s *databaseSpec) (o databaseObserved,
 			*a.to = *a.from
 		}
 	}
+	if s.Owner != nil {
+		*resource.RunValue[string](c, ownerKey(s)) = *s.Owner
+	}
 	if s.Encoding == nil && s.Locale == nil {
 		return o, nil
 	}
@@ -157,6 +167,9 @@ func (t database) Desired(c *resource.Ctx, s *databaseSpec) (o databaseObserved,
 	}
 	return o, err
 }
+
+// ownerKey is where a run keeps the owner that the config gives the database.
+func ownerKey(s *databaseSpec) string { return "postgres_database owner " + database{}.ID(s) }
 
 // unchangeable returns why the database cannot become as wanted, or nil.
 func unchangeable(s *databaseSpec, live, want databaseObserved) error {
@@ -241,27 +254,29 @@ select coalesce(json_agg(format('%%s: %%s', whose, count) order by whose), '[]')
 	return out, err
 }
 
-// leaving holds the names of the databases that the plan deletes, by the port
-// of their server: what a role has in one of them goes with it. The engine
-// checks the types in the order of their names, this one before postgres_role.
-func leaving(c *resource.Ctx) *map[int][]string {
-	return resource.RunValue[map[int][]string](c, "postgres_database leaving")
+// leaving holds the databases that the plan deletes: what a role has in one of
+// them goes with it. The engine checks the types in the order of their names,
+// this one before postgres_role.
+func leaving(c *resource.Ctx) *[]*databaseSpec {
+	return resource.RunValue[[]*databaseSpec](c, "postgres_database leaving")
 }
 
 func (database) CheckRemovals(c *resource.Ctx, specs []*databaseSpec) ([]resource.RemovalCheck, error) {
 	out := make([]resource.RemovalCheck, len(specs))
-	names := map[int][]string{}
 	for i, s := range specs {
-		names[*s.Port] = append(names[*s.Port], s.Name)
-		what, err := holdings(c, s)
-		if what != "" {
-			out[i].Loses = fmt.Sprintf("The database %s %s", s.Name, what)
+		held, open, err := holdings(c, s)
+		switch {
+		case !open:
+			out[i].Loses = fmt.Sprintf("The database %s can hold tables, but takes no connections to look for them", s.Name)
+		case len(held) > 0:
+			out[i].Loses = fmt.Sprintf("The database %s holds %s", s.Name, strings.Join(held, " and "))
+			out[i].Takes = held
 		}
 		if out[i], err = checkServer(out[i], err, "database "+s.Name, *s.Port); err != nil {
 			return nil, err
 		}
 	}
-	*leaving(c) = names
+	*leaving(c) = specs
 	return out, nil
 }
 
@@ -273,17 +288,16 @@ type contents struct {
 	LargeObjects int `json:"large_objects"`
 }
 
-// holdings says what the database holds that is lost with it, such as "holds
-// 1 table (public.users)", or returns "".
-func holdings(c *resource.Ctx, s *databaseSpec) (string, error) {
-	var open bool
+// holdings says what the database holds that is lost with it, such as "1 table
+// (public.users)". It cannot when the database is not open to connections.
+func holdings(c *resource.Ctx, s *databaseSpec) (held []string, open bool, err error) {
 	// The limit of -2 marks one whose removal was cut short.
 	exists, err := query(c, *s.Port, "postgres", "select to_json(datallowconn and datconnlimit <> -2) from pg_database where datname = "+literal(s.Name)+";", &open)
 	if err != nil || !exists {
-		return "", err
+		return nil, true, err
 	}
 	if !open {
-		return "can hold tables, but takes no connections to look for them", nil
+		return nil, false, nil
 	}
 	var in contents
 	_, err = query(c, *s.Port, s.Name, `
@@ -295,10 +309,10 @@ with t as (
 select json_build_object('tables', (select count(*) from t),
   'names', (select json_agg(name) from (select name from t order by name limit 5) first),
   'large_objects', (select count(*) from pg_largeobject_metadata));`, &in)
-	return in.String(), err
+	return in.list(), true, err
 }
 
-func (in contents) String() string {
+func (in contents) list() []string {
 	count := func(n int, what string) string {
 		if n == 1 {
 			return "1 " + what
@@ -316,8 +330,5 @@ func (in contents) String() string {
 	if in.LargeObjects > 0 {
 		parts = append(parts, count(in.LargeObjects, "large object"))
 	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return "holds " + strings.Join(parts, " and ")
+	return parts
 }

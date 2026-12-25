@@ -64,6 +64,7 @@ func TestLocale(t *testing.T) {
 		{"en_US.UTF-8", "en_US.utf8", true},
 		{"de_DE.ISO-8859-15@euro", "de_DE.iso885915@euro", true},
 		{"C", "C", true},
+		{"C", "POSIX", true},
 		{"C", "C.UTF-8", false},
 		{"en_US.UTF-8", "en_GB.UTF-8", false},
 		{"en_US.UTF-8", "en_us.UTF-8", false},
@@ -106,12 +107,12 @@ func TestUnchangeable(t *testing.T) {
 
 func TestContents(t *testing.T) {
 	for want, in := range map[string]contents{
-		"":                             {},
-		"holds 1 table (public.users)": {Tables: 1, Names: []string{"public.users"}},
-		"holds 7 tables (a.a, a.b and 5 more) and 1 large object": {Tables: 7, Names: []string{"a.a", "a.b"}, LargeObjects: 1},
-		"holds 2 large objects":                                   {LargeObjects: 2},
+		"":                       {},
+		"1 table (public.users)": {Tables: 1, Names: []string{"public.users"}},
+		"7 tables (a.a, a.b and 5 more) and 1 large object": {Tables: 7, Names: []string{"a.a", "a.b"}, LargeObjects: 1},
+		"2 large objects": {LargeObjects: 2},
 	} {
-		if got := in.String(); got != want {
+		if got := strings.Join(in.list(), " and "); got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
 	}

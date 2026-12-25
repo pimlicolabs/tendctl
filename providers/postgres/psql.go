@@ -27,10 +27,14 @@ func psql(c *resource.Ctx, port int, database, script string) (string, error) {
 	out, err := c.Output(resource.Command{
 		Name: "psql",
 		Args: []string{"--no-psqlrc", "--quiet", "--tuples-only", "--no-align", "--set=ON_ERROR_STOP=1",
-			"--port=" + strconv.Itoa(port), "--dbname=" + database},
+			"--port=" + strconv.Itoa(port)},
+		// As an argument, a name with "=" would be read as connection options.
+		Env: []string{"PGDATABASE=" + database},
 		// Not an argument: other users can read those, and a script can hold
-		// a password's verifier.
-		Stdin: script,
+		// a password's verifier. The search path keeps out functions that
+		// someone made in the database under the names of PostgreSQL's own:
+		// they would run as the superuser.
+		Stdin: "set search_path = pg_catalog, pg_temp;\n" + script,
 		User:  superuser,
 	})
 	if err == nil {

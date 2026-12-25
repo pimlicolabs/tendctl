@@ -66,7 +66,7 @@ The role that owns the database. It must exist: refer to its `postgres_role`, as
 
 ### `encoding`
 
-The character encoding, such as `"UTF8"`. It has to fit the locale. Omit it to take a database as it is; a new one then gets that of template1.
+The character encoding, such as `"UTF8"`. It has to fit the locale. Omit it to take a database as it is; a new one then gets the server's default. With encoding or locale set, a new database is copied from template0: it lacks what someone added to template1.
 
 </Attribute>
 
@@ -74,7 +74,7 @@ The character encoding, such as `"UTF8"`. It has to fit the locale. Omit it to t
 
 ### `locale`
 
-The operating system's locale by which text is sorted and letters are told apart (`LC_COLLATE` and `LC_CTYPE`), such as `"en_US.UTF-8"`. The host needs it before the server starts: a locale resource makes it. Omit it to take a database as it is; a new one then gets that of template1.
+The operating system's locale by which text is sorted and letters are told apart (`LC_COLLATE` and `LC_CTYPE`), such as `"en_US.UTF-8"`. The host needs it before the server starts: a locale resource makes it. Omit it to take a database as it is; a new one then gets the server's default.
 
 </Attribute>
 
