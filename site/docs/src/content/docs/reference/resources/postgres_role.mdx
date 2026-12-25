@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A role, that is a user or a group, of a PostgreSQL server on the host.
 
-tend reaches the server as the user postgres through its local socket. While none runs there, the role counts as absent, so one apply can install the server and create the role: list its service in `depends_on`. A role that still owns something, or has privileges on it, is not removed: the plan fails and names what that is.
+tend reaches the server as the user postgres through its local socket. While none runs there, the role counts as absent, so one apply can install the server and create the role: list its service in `depends_on`. A role that still owns something, or has privileges on it, is not removed: the plan fails and names what that is. What it has in a `postgres_database` that leaves with it goes along.
 
 The type is in the `postgres` [provider](/docs/guides/providers/), which the
 config has to declare.
