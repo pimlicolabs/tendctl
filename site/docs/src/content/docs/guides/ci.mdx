@@ -62,8 +62,8 @@ tend apply -c config/ --host deploy@web-1 --plan plan.json
 ```
 
 The document has the diffs of the files that change, so it can hold values that the
-config got, unless the file is [`sensitive`](/docs/guides/secrets-and-data/). Keep it
-where you would keep those.
+config got, unless they are [sensitive](/docs/guides/secrets-and-data/#secrets). Mark
+each secret, and keep the document where you would keep the other values.
 
 Run both with the same config, variables and environment. If the host would now
 be changed differently, tend changes nothing, says what is different and exits 4:

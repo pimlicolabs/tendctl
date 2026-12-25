@@ -190,10 +190,13 @@ Changes made by hand to managed resources are shown as "changed outside tend"
 and overwritten by the next apply, except attributes listed in
 `ignore_changes`.
 
-Plans show a unified diff for every file they change. Set `sensitive = true`
-on files, lines and blocks that hold secrets: every change to such a file,
-whichever resource makes it, shows as sensitive, with no content, also in the
-plan that turns `sensitive` off, and errors leave out what `validate` printed.
+Plans show a unified diff for every file they change. Mark a secret with
+`sensitive = true` on its variable, or with `sensitive(value)`: the mark
+follows it, and no plan, error or log shows the value. A file that holds one
+is hidden as a whole, as is one whose resource has `sensitive = true`: every
+change to it, whichever resource makes it, shows no content, also in the plan
+that takes the mark off, and errors leave out what `validate` printed.
+`--show-sensitive` shows all that on a terminal.
 A user's `password_hash` shows only as its SHA-256; the state, which root alone
 can read, keeps it. `tend plan --json` does not list the variables, but its diffs
 show what other files will hold, so store it as you store the values that the

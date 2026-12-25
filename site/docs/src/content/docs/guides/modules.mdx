@@ -321,7 +321,9 @@ It does not see the machine that runs tend either. `env` is an error in a module
 module's own directory. The call passes the rest in, as it does with
 `token = env("RUNNER_TOKEN")` above. So a call shows everything that goes in, and
 a module that someone else wrote can't pick up the secrets of your CI. What it
-does on the host, it still does as root: read it before you use it.
+does on the host, it still does as root: read it before you use it. A [sensitive
+value](/docs/guides/secrets-and-data/#secrets) stays sensitive in the module, and in
+the outputs that are made of it.
 
 A caller can't change what is in a module either: what should vary has to be a
 variable. `lifecycle` can't vary, since its values are literals, so the module's

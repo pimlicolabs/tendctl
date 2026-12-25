@@ -151,6 +151,9 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   digits of its digest. (An attribute named `sha256` or `*_sha256` is bare hex.) State
   keeps the spec, and only root can read it. A doc says "Plans show only its SHA-256", or
   "Plans show it and state keeps it: keep secrets out".
+- A type does nothing for a sensitive value: the engine hides it (`pkg/engine/sensitive.go`),
+  in the files that the type names too. An error or log line quotes a setting whole, or not
+  at all: a part of a secret is not found.
 - A URL or option that is shown as written takes no credentials: `Normalize` rejects them
   and says where they go, such as the tool's own file, made `sensitive`.
 
