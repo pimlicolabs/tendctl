@@ -28,14 +28,14 @@ func (e *Engine) withProviders(st *state.State) (_ *Engine, end func(), err erro
 	with := *e
 	with.Registry = maps.Clone(e.Registry)
 	var running []*provider.Process
-	end = func() {
+	stop := func() {
 		for _, p := range running {
 			p.Close()
 		}
 	}
 	defer func() {
 		if err != nil {
-			end()
+			stop()
 		}
 	}()
 	start := func(sum string) error {
@@ -74,7 +74,7 @@ func (e *Engine) withProviders(st *state.State) (_ *Engine, end func(), err erro
 			return nil, nil, fmt.Errorf("%s: the provider that last applied it: %w\nDeclare its provider in the config again: then that one is used", rec.Address, err)
 		}
 	}
-	return &with, end, nil
+	return &with, stop, nil
 }
 
 // pruneProviders deletes the provider binaries no record needs.
