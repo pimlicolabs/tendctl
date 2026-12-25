@@ -40,6 +40,16 @@ func sensitiveDownload(t *testing.T, sum string) {
 	if got := actions(w.plan("another", src)); got != "download.x:update" {
 		t.Errorf("another secret: %s", got)
 	}
+	// An older tend noted the URL in clear, and recorded none with a checksum.
+	if err := syscall.Setxattr(filepath.Join(w.dir, "f"), "user.tend.url", []byte(srv.URL+"/f?sig="+hunter), 0); err != nil {
+		t.Fatal(err)
+	}
+	if sum != "" {
+		w.forgetURL()
+	}
+	if p := w.plan("noted in clear", src); actions(p) != "download.x:update" || p.HasDrift() {
+		t.Errorf("another secret, the old one noted in clear: %+v", p)
+	}
 	// Without the mark it is the same URL.
 	w.vars = map[string]string{"s": "x", "p": hunter}
 	if p := w.plan("no mark", strings.ReplaceAll(src, "var.s", "var.p")); len(p.Changes) != 0 {

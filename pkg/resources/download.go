@@ -20,7 +20,7 @@ import (
 
 // DownloadSpec is a file fetched from a URL.
 type DownloadSpec struct {
-	URL    string `hcl:"url" json:"url" doc:"HTTP(S) URL of the content. A new one is downloaded, also when sha256 stays the same. tend notes the URL in an extended attribute of the file (user.tend.url). With sha256, a file without that note is taken to come from url, and gets the note when tend adopts it. A filesystem without extended attributes keeps no note: there sha256 is required, and a new url alone changes nothing."`
+	URL    string `hcl:"url" json:"url" doc:"HTTP(S) URL of the content. A new one is downloaded, also when sha256 stays the same, so one that differs on every run, such as a presigned link, is downloaded on every apply. tend notes the URL in an extended attribute of the file (user.tend.url). With sha256, a file without that note is taken to come from url, and gets the note when tend adopts it. A filesystem without extended attributes keeps no note: there sha256 is required, and a new url alone changes nothing."`
 	Path   string `hcl:"path" json:"path" doc:"Absolute path of the file. Its parent directory must exist."`
 	SHA256 string `hcl:"sha256,optional" json:"sha256,omitempty" doc:"Expected SHA-256 of the content, in hex. Set it whenever the source publishes stable content: the download is verified, and a changed file is drift. Change it together with url: a new url whose content has another checksum fails, and the file stays as it is. Without it, the file is downloaded again only when url changes."`
 	Mode   string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0644\"."`
@@ -148,10 +148,13 @@ func (s *DownloadSpec) note(c *resource.Ctx, f *os.File) (err error) {
 }
 
 // Conceal hides nothing. A record of a pinned download from before tend observed
-// its URL has none: it was that of its spec, and nobody changed it since.
-func (downloadImpl) Conceal(_ *resource.Ctx, from, _ *DownloadSpec, o downloadObserved) downloadObserved {
+// its URL has none, so it cannot say that somebody changed that since: it gets
+// the one that the file has now.
+func (i downloadImpl) Conceal(c *resource.Ctx, from, _ *DownloadSpec, o downloadObserved) downloadObserved {
 	if o.SHA256 != "" && o.URL == "" {
-		o.URL = from.URL
+		if now, _, err := i.Read(c, from); err == nil {
+			o.URL = now.URL
+		}
 	}
 	return o
 }

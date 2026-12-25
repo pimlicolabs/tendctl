@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -106,25 +107,38 @@ func TestDownloadAdoptsPinnedContent(t *testing.T) {
 	r.change(r.plan("a forgotten checksum", r.config("/2", "/1", "")), "url "+r.url+"/1 -> "+r.url+"/2")
 }
 
-// The record of a pinned download that an older tend made has no URL.
+// forgetURL makes the record that of an older tend, which did not observe the
+// URL of a pinned download.
+func (w *watched) forgetURL() {
+	w.t.Helper()
+	st, err := w.e.Store.Load()
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	delete(st.Resources["download.x"].Observed, "url")
+	if err := w.e.Store.Save(st); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
 func TestDownloadRecordedWithoutItsURL(t *testing.T) {
 	r := servesReleases(t)
 	src := r.config("/1", "/1", "")
 	r.apply("the first", src)
-	st, err := r.e.Store.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	delete(st.Resources["download.x"].Observed, "url")
-	if err := r.e.Store.Save(st); err != nil {
-		t.Fatal(err)
-	}
+	r.forgetURL()
 	r.change(r.plan("another url", r.config("/1b", "/1", "")), "url "+r.url+"/1 -> "+r.url+"/1b")
 	if p := r.apply("the same url", src); !p.Empty() || p.HasDrift() {
 		t.Errorf("the same url: %+v", p)
 	}
 	r.holds("/1", 1)
 	r.done(src)
+
+	// The older tend took another url for no change, and recorded it.
+	if err := syscall.Setxattr(r.file, "user.tend.url", []byte(r.url+"/0"), 0); err != nil {
+		t.Fatal(err)
+	}
+	r.forgetURL()
+	r.change(r.plan("a url that the older tend missed", src), "url "+r.url+"/0 -> "+r.url+"/1")
 }
 
 // Content changed by hand stays, when that is ignored, through another url,
