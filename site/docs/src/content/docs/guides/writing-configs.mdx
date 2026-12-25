@@ -107,8 +107,9 @@ git_repo "code" {
 Each instance has its own address, such as `git_repo.code["api"]`, so removing
 one from the map removes only that one from the host.
 
-In `depends_on`, `triggered_by` and `triggers`, `git_repo.code` stands for every
-instance.
+In [`depends_on` and the other lists of
+resources](/docs/reference/meta-arguments/#lists-of-resources), `git_repo.code`
+stands for every instance.
 
 ## Skip a resource
 
@@ -144,15 +145,14 @@ stays as it is:
 ```hcl
 # base/caddy.hcl
 systemd_service "caddy" {
-  name           = "caddy"
-  trigger_action = "reload"
+  name = "caddy"
 }
 
 # people/ada/site.hcl
 file "ada_site" {
   path     = "/etc/caddy/sites/ada"
   content  = "ada.example.com {\n}\n"
-  triggers = [systemd_service.caddy]
+  triggers = systemd_service.caddy.reload
 }
 ```
 

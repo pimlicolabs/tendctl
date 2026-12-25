@@ -8,7 +8,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
-// A small service, which restarts when a file in its triggered_by changes.
+// A small service, which restarts when a file in its restarted_by changes.
 func serviceConfig(h *host, page string) *graph.Graph {
 	return h.graph(`
 directory "www" {
@@ -32,7 +32,7 @@ systemd_service "web" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggered_by = [file.page]
+  restarted_by = file.page
 }`)
 }
 
@@ -627,7 +627,7 @@ file "conf" {
 systemd_service "mine" {
   name         = "tend-user"
   user         = "tend-linger"
-  triggered_by = [file.conf]
+  restarted_by = file.conf
 }`)
 		}
 		h.apply(triggered("1"))
@@ -643,9 +643,14 @@ systemd_service "mine" {
 }
 
 // ignoredService is a file at /etc/tend-ignored.conf and a systemd_service
-// tend-ignored it triggers, whose lifecycle ignores attrs, with a unit file
-// that sleeps for the given time. extra holds more attributes.
+// tend-ignored it restarts, whose lifecycle ignores attrs, with a unit file
+// that sleeps for the given time. extra holds more attributes; with reloads
+// first, the file reloads the service instead.
 func ignoredService(h *host, attrs, conf, sleep, extra string) *graph.Graph {
+	argument := "restarted_by"
+	if rest, ok := strings.CutPrefix(extra, reloads); ok {
+		argument, extra = "reloaded_by", rest
+	}
 	return h.graph(`
 file "conf" {
   path    = "/etc/tend-ignored.conf"
@@ -661,7 +666,7 @@ systemd_service "s" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggered_by = [file.conf]
+  ` + argument + ` = file.conf
   ` + extra + `
   lifecycle {
     ignore_changes = [` + attrs + `]
@@ -669,12 +674,93 @@ systemd_service "s" {
 }`)
 }
 
+// reloads is for ignoredService's extra.
+const reloads = "reloads"
+
 // serviceState is whether the service starts at boot, whether it runs, and
 // what its process sleeps for.
 func serviceState(h *host, name string) string {
 	h.t.Helper()
 	out := h.sh("systemctl is-enabled " + name + " || true; systemctl is-active " + name + " || true")
 	return strings.Join(append(strings.Fields(out), sleeping(h, name)), " ")
+}
+
+// TestSystemdServiceTriggers: a source reloads or restarts the service as the
+// config says, on whichever side it says so, and both in one apply restart it,
+// once.
+func TestSystemdServiceTriggers(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const log = "/run/tend-triggers-log"
+		h.fixture("true", "rm -f "+log)
+		cfg := func(reloaded, restarted, reloads, restarts, sleep string) *graph.Graph {
+			return h.graph(`
+file "reloaded" {
+  path    = "/etc/tend-triggers-reloaded.conf"
+  content = "` + reloaded + `"
+}
+
+file "restarted" {
+  path    = "/etc/tend-triggers-restarted.conf"
+  content = "` + restarted + `"
+}
+
+file "reloads" {
+  path     = "/etc/tend-triggers-reloads.conf"
+  content  = "` + reloads + `"
+  triggers = systemd_service.s.reload
+}
+
+file "restarts" {
+  path     = "/etc/tend-triggers-restarts.conf"
+  content  = "` + restarts + `"
+  triggers = systemd_service.s.restart
+}
+
+systemd_service "s" {
+  name      = "tend-triggers"
+  unit_file = <<-EOT
+    [Service]
+    ExecStartPre=/bin/sh -c 'echo start >> ` + log + `'
+    ExecStart=/usr/bin/sleep ` + sleep + `
+    ExecReload=/bin/sh -c 'echo reload >> ` + log + `'
+    [Install]
+    WantedBy=multi-user.target
+  EOT
+  reloaded_by  = file.reloaded
+  restarted_by = [file.restarted]
+}`)
+		}
+		pid := func() string { return h.sh("systemctl show -p MainPID --value tend-triggers") }
+		// step applies g and checks what the service logged for it, and that its
+		// main process is another one only after a start.
+		step := func(g *graph.Graph, changes, logged string) {
+			t.Helper()
+			h.sh("rm -f " + log)
+			before := pid()
+			if got := summary(h.apply(g)); got != changes {
+				t.Fatalf("got %s, want %s", got, changes)
+			}
+			if got := h.sh("cat " + log); got != logged {
+				t.Fatalf("after %s the service logged %q, want %q", changes, got, logged)
+			}
+			if stayed := pid() == before; stayed != (logged == "reload\n") {
+				t.Fatalf("after %s the main process stayed: %v", changes, stayed)
+			}
+		}
+		h.apply(cfg("1", "1", "1", "1", "10001"))
+
+		const s = " systemd_service.s:trigger"
+		step(cfg("2", "1", "1", "1", "10001"), "file.reloaded:update"+s, "reload\n")
+		step(cfg("2", "1", "2", "1", "10001"), "file.reloads:update"+s, "reload\n")
+		step(cfg("2", "2", "2", "1", "10001"), "file.restarted:update"+s, "start\n")
+		step(cfg("2", "2", "2", "2", "10001"), "file.restarts:update"+s, "start\n")
+		step(cfg("3", "3", "2", "2", "10001"), "file.reloaded:update file.restarted:update"+s, "start\n")
+		step(cfg("3", "3", "3", "3", "10001"), "file.reloads:update file.restarts:update"+s, "start\n")
+
+		// An update that restarts it is all that a trigger would do.
+		step(cfg("3", "4", "3", "3", "10002"), "file.restarted:update systemd_service.s:update", "start\n")
+		step(cfg("4", "4", "3", "3", "10003"), "file.reloaded:update systemd_service.s:update", "start\n")
+	})
 }
 
 // With running and enabled ignored, a service that someone stopped or started
@@ -704,8 +790,7 @@ func TestSystemdServiceIgnoredState(t *testing.T) {
 		step(ignoredService(h, both, "2", "10001", ""), trigger, "disabled inactive")
 		step(ignoredService(h, both, "2", "10002", ""), update, "disabled inactive")
 		step(ignoredService(h, both, "3", "10003", ""), "file.conf:update "+update, "disabled inactive")
-		reload := `trigger_action = "reload"`
-		step(ignoredService(h, both, "4", "10003", reload), trigger, "disabled inactive")
+		step(ignoredService(h, both, "4", "10003", reloads), trigger, "disabled inactive")
 		if h.exists("/run/tend-ignored-reloaded") {
 			t.Fatal("reloaded a stopped service")
 		}
@@ -714,7 +799,7 @@ func TestSystemdServiceIgnoredState(t *testing.T) {
 		// reload it. It stays disabled.
 		h.sh("systemctl start tend-ignored")
 		old := pid()
-		step(ignoredService(h, both, "5", "10003", reload), trigger, "disabled active 10003")
+		step(ignoredService(h, both, "5", "10003", reloads), trigger, "disabled active 10003")
 		if pid() != old || !h.exists("/run/tend-ignored-reloaded") {
 			t.Fatal("not reloaded")
 		}
@@ -1041,7 +1126,7 @@ file "limit" {
 
 systemd_service "s" {
   name         = "tend-other"
-  triggered_by = [file.unit, file.limit]
+  restarted_by = [file.unit, file.limit]
 }`)
 		}
 		state := func() string {
@@ -1102,7 +1187,7 @@ systemd_service "s" {
     [Service]
     ExecStart=/usr/bin/sleep ` + sleep + `
   EOT
-  triggered_by = [file.conf]
+  restarted_by = file.conf
   lifecycle {
     ignore_changes = ["running"]
   }
@@ -1165,7 +1250,7 @@ func TestUserServiceIgnoredState(t *testing.T) {
 			return h.as("tend-linger", "export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user "+cmd)
 		}
 		userctl("daemon-reload")
-		cfg := func(conf, extra string) *graph.Graph {
+		cfg := func(conf, argument, extra string) *graph.Graph {
 			return h.graph(`
 file "conf" {
   path    = "/etc/tend-user.conf"
@@ -1175,7 +1260,7 @@ file "conf" {
 systemd_service "mine" {
   name         = "tend-user"
   user         = "tend-linger"
-  triggered_by = [file.conf]
+  ` + argument + ` = file.conf
   ` + extra + `
   lifecycle {
     ignore_changes = ["running"]
@@ -1188,22 +1273,22 @@ systemd_service "mine" {
 				t.Fatalf("state: %q, want %q", got, want)
 			}
 		}
-		h.apply(cfg("1", ""))
+		h.apply(cfg("1", "restarted_by", ""))
 		state("enabled\nactive\n")
 
 		userctl("stop tend-user")
-		h.apply(cfg("2", ""))
+		h.apply(cfg("2", "restarted_by", ""))
 		state("enabled\ninactive\n")
-		h.apply(cfg("3", `trigger_action = "reload"`))
+		h.apply(cfg("3", "reloaded_by", ""))
 		state("enabled\ninactive\n")
-		h.apply(cfg("3", "enabled = false"))
+		h.apply(cfg("3", "restarted_by", "enabled = false"))
 		state("disabled\ninactive\n")
-		h.apply(cfg("3", ""))
+		h.apply(cfg("3", "restarted_by", ""))
 		state("enabled\ninactive\n")
 
 		userctl("start tend-user")
 		pid := userctl("show -p MainPID tend-user")
-		h.apply(cfg("4", ""))
+		h.apply(cfg("4", "restarted_by", ""))
 		state("enabled\nactive\n")
 		if userctl("show -p MainPID tend-user") == pid {
 			t.Fatal("not restarted")
@@ -1215,7 +1300,7 @@ systemd_service "mine" {
 // migration, and triggers it: it runs again after, with either action.
 func TestSystemdServiceStoppedInTheSameApply(t *testing.T) {
 	onHosts(t, droplets, func(t *testing.T, h *host) {
-		cfg := func(version, extra string) *graph.Graph {
+		cfg := func(version, argument, extra string) *graph.Graph {
 			return h.graph(`
 exec "migrate" {
   command = "systemctl stop tend-migrated; touch /run/tend-migrated-` + version + `"
@@ -1232,18 +1317,18 @@ systemd_service "s" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggered_by = [exec.migrate]
+  ` + argument + ` = exec.migrate
   ` + extra + `
 }`)
 		}
-		h.apply(cfg("1", ""))
-		for _, k := range []struct{ version, extra, want string }{
-			{"2", "", "enabled active 10001"},
-			{"3", `trigger_action = "reload"`, "enabled active 10001"},
-			{"4", "lifecycle {\nignore_changes = [\"enabled\"]\n}", "enabled active 10001"},
-			{"5", "lifecycle {\nignore_changes = [\"running\"]\n}", "enabled inactive"},
+		h.apply(cfg("1", "restarted_by", ""))
+		for _, k := range []struct{ version, argument, extra, want string }{
+			{"2", "restarted_by", "", "enabled active 10001"},
+			{"3", "reloaded_by", "", "enabled active 10001"},
+			{"4", "restarted_by", "lifecycle {\nignore_changes = [\"enabled\"]\n}", "enabled active 10001"},
+			{"5", "restarted_by", "lifecycle {\nignore_changes = [\"running\"]\n}", "enabled inactive"},
 		} {
-			if got := summary(h.apply(cfg(k.version, k.extra))); got != "exec.migrate:replace systemd_service.s:trigger" {
+			if got := summary(h.apply(cfg(k.version, k.argument, k.extra))); got != "exec.migrate:replace systemd_service.s:trigger" {
 				t.Fatalf("%s: got %q", k.version, got)
 			}
 			if got := strings.TrimSpace(serviceState(h, "tend-migrated")); got != k.want {
@@ -1283,7 +1368,7 @@ func TestSystemdServiceChangedWhileStarting(t *testing.T) {
 		const trigger = "file.conf:update systemd_service.s:trigger"
 		h.apply(ignoredService(h, `"running"`, "1", "10001"+starting, ""))
 		step(ignoredService(h, `"running"`, "2", "10001"+starting, ""), trigger, "10001")
-		step(ignoredService(h, `"running"`, "3", "10001"+starting, `trigger_action = "reload"`), trigger, "10001")
+		step(ignoredService(h, `"running"`, "3", "10001"+starting, reloads), trigger, "10001")
 		step(ignoredService(h, `"running"`, "3", "10002"+starting, ""), "systemd_service.s:update", "10002")
 		step(ignoredService(h, "", "3", "10003"+starting, ""), "systemd_service.s:update", "10003")
 	})

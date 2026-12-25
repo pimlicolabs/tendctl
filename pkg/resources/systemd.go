@@ -560,7 +560,7 @@ const (
 
 func (unitImpl) TriggerActions() []resource.TriggerAction {
 	return []resource.TriggerAction{
-		{Name: triggerReload, Argument: "reloaded_by", Doc: "Reloads the unit, with its ExecReload, if it is to run: the main process stays. With \"running\" in ignore_changes, a stopped unit stays stopped."},
+		{Name: triggerReload, Argument: "reloaded_by", Doc: "Reloads the unit if it is to run, so that its main process stays. It needs an ExecReload. With \"running\" in ignore_changes, a stopped unit stays stopped."},
 		{Name: triggerRestart, Argument: "restarted_by", Doc: "Restarts the unit if it is to run. With \"running\" in ignore_changes, a stopped unit stays stopped."},
 	}
 }

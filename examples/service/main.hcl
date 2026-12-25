@@ -27,5 +27,5 @@ systemd_service "hello" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggered_by = [file.page]
+  restarted_by = file.page
 }

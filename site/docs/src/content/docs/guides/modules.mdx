@@ -55,10 +55,9 @@ file "caddyfile" {
 }
 
 systemd_service "caddy" {
-  name           = "caddy"
-  trigger_action = "reload"
-  triggered_by   = [file.caddyfile]
-  depends_on     = [apt_package.caddy]
+  name        = "caddy"
+  reloaded_by = file.caddyfile
+  depends_on  = apt_package.caddy
 }
 
 output "sites_dir" {
@@ -67,7 +66,7 @@ output "sites_dir" {
 }
 
 output "service" {
-  description = "Reloads Caddy when it is triggered."
+  description = "Caddy. Reload it after a change to a site."
   value       = systemd_service.caddy
 }
 ```
@@ -124,13 +123,13 @@ module "caddy" {
 file "status" {
   path     = "${module.caddy.sites_dir}/status"
   content  = "status.example.com {\n  respond OK\n}\n"
-  triggers = [module.caddy.service]
+  triggers = module.caddy.service.reload
 }
 ```
 
 `sites_dir` is a value, for any expression. `service` is a resource: list it in
-`triggers`, `triggered_by` or `depends_on`, or read its attributes, as in
-`module.caddy.service.name`.
+`depends_on`, name it in `triggers` with what is to happen, or read its
+attributes, as in `module.caddy.service.name`.
 
 The file is written after Caddy's directory exists, and Caddy reloads after it.
 That works because an output brings along only the resources its value comes
@@ -192,7 +191,7 @@ module "site" {
   domain    = "${each.key}.example.com"
   upstream  = each.value
   sites_dir = module.caddy.sites_dir
-  triggers  = [module.caddy.service]
+  triggers  = module.caddy.service.reload
 }
 ```
 
@@ -201,7 +200,7 @@ Take `shop` out of the map, and that copy leaves the host:
 ```text
 Changes:
   - module.site["shop"].file.vhost (/etc/caddy/sites/shop.example.com), owned: deleted
-  ! module.caddy.systemd_service.caddy (caddy.service), triggered by module.site["shop"].file.vhost
+  ! module.caddy.systemd_service.caddy (caddy.service), reload, triggered by module.site["shop"].file.vhost
 
 Plan: 1 to delete, 1 to trigger.
 ```
@@ -216,15 +215,15 @@ every copy: `[for name, site in module.site : "${name}: ${site.url}"]`.
 
 ## Trigger across the edge
 
-- **Something in a module,** from outside: list an output that is a resource, as
-  `file.status` does above. `triggers = [module.caddy]` is an error, because tend
-  can't tell which of its resources should react.
+- **Something in a module,** from outside: name an output that is a resource, and
+  the action if its type has several, as `file.status` does above.
+  `triggers = [module.caddy]` is an error, because tend can't tell which of its
+  resources should react.
 - **Something outside,** from a module: set `triggers` on the call, as
   `module "site"` does. A change to anything in the module triggers what it lists.
 
-When callers need to reload a service for one change and restart it for another,
-give the module two outputs: the service, which reloads, and an `exec` that
-restarts it. With `unless = "true"`, an `exec` runs only when it is triggered.
+One output is enough for a service that some changes reload and others restart:
+the caller says which, as in `module.caddy.service.restart`.
 
 ## Share what two modules need
 

@@ -36,7 +36,7 @@ file "caddyfile" {
 
 systemd_service "caddy" {
   name         = "caddy"
-  triggered_by = [file.caddyfile]   # restart when the Caddyfile changes
+  restarted_by = file.caddyfile   # restart when the Caddyfile changes
 }
 
 exec "bun" {
@@ -73,18 +73,20 @@ directory "data" {
   are given as JSON. `locals` blocks name shared values.
 - A `module "caddy" { source = "./modules/caddy" }` block calls another config
   directory, a module. Its other attributes set the module's variables, and the
-  caller sees only the module's `output` blocks: values, or resources to list in
-  `depends_on`, `triggered_by` and `triggers`. `for_each`, `when`, `depends_on`
+  caller sees only the module's `output` blocks: values, or resources to name in
+  `depends_on`, `triggers` and the like. `for_each`, `when`, `depends_on`
   and `triggers` work on a call as on a resource. A module cannot use `env`, and
   reads files only from its own directory. `examples/modules` is one to try.
 - Meta-arguments on every resource: `when` (include it only if true),
   `for_each` (a map or a set of strings; `each.key`, `each.value`; instances
   are `type.name["key"]`), `depends_on`, `triggered_by` (react to a change
-  of these resources, such as by restarting), `triggers` (the same from the
-  other side: have these resources react), and a `lifecycle` block with
+  of these resources, such as by running a command again; a `systemd_service`
+  has `reloaded_by` and `restarted_by` instead), `triggers` (the same from the
+  other side: have these resources react, as in
+  `triggers = systemd_service.caddy.reload`), and a `lifecycle` block with
   `prevent_destroy`, `on_remove` (`"delete"` or `"forget"`) and
-  `ignore_changes`. The three lists may name a resource, or an instance,
-  whose `when` is false: it adds nothing, so a resource can depend on the
+  `ignore_changes`. The lists take one resource without brackets, and may name
+  a resource, or an instance, whose `when` is false: it adds nothing, so a resource can depend on the
   package of each family, as in
   `depends_on = [apt_package.ufw, dnf_package.firewalld]`. A reference from
   an attribute to a disabled resource is an error.

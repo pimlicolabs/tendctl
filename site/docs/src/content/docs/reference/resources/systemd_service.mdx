@@ -37,13 +37,15 @@ systemd_service "hello" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggered_by = [file.page] # restart when the page changes
+  restarted_by = file.page # restart when the page changes
 }
 ```
 
 ## Attributes
 
-It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, including [`triggered_by`](/docs/reference/meta-arguments/#triggered_by).
+It also takes the [meta-arguments](/docs/reference/meta-arguments/) every resource takes, except
+[`triggered_by`](/docs/reference/meta-arguments/#triggered_by): each of its [trigger actions](#trigger-actions) has
+an argument of its own.
 
 <Attribute type="string" required>
 
@@ -79,17 +81,33 @@ Keep it running. Default true.
 
 <Attribute type="string">
 
-### `trigger_action`
-
-What a change to a resource in `triggered_by` does while it runs: `"restart"` (default) or `"reload"`. With `"running"` in `ignore_changes`, a stopped unit stays stopped.
-
-</Attribute>
-
-<Attribute type="string">
-
 ### `user`
 
 Manage the unit in this user's service manager (systemctl `--user`) instead of the system's. The user needs lingering enabled. Cannot be combined with `unit_file`.
+
+</Attribute>
+
+## Trigger actions
+
+What a change to another resource does to this one: list that resource in the
+argument of the action, or name the action in its
+[`triggers`](/docs/reference/meta-arguments/#triggers). When several fire in one
+apply, only the last of them in this order runs, once: it does everything that
+those before it do.
+
+<Attribute type="list of resources">
+
+### `reloaded_by`
+
+Reloads the unit if it is to run, so that its main process stays. It needs an ExecReload. With `"running"` in `ignore_changes`, a stopped unit stays stopped. In `triggers`: `systemd_service.<name>.reload`.
+
+</Attribute>
+
+<Attribute type="list of resources">
+
+### `restarted_by`
+
+Restarts the unit if it is to run. With `"running"` in `ignore_changes`, a stopped unit stays stopped. In `triggers`: `systemd_service.<name>.restart`.
 
 </Attribute>
 
