@@ -460,13 +460,16 @@ func (r *reader) destination(h *Host, name string, v Value) string {
 }
 
 // destinationTexts returns the texts of a destination that errors must not show:
-// ssh names the host in it alone.
+// ssh names the host in it alone, and the user of a URL as user@host.
 func destinationTexts(v Value) []string {
 	out := v.secrets()
 	for _, text := range out {
 		host := text[strings.LastIndex(text, "@")+1:]
 		if u, err := url.Parse(text); err == nil && u.Scheme == "ssh" {
 			host = u.Hostname()
+			if user := u.User.Username(); user != "" && host != "" {
+				out = append(out, user+"@"+host, user+"@"+strings.ToLower(host))
+			}
 		}
 		if host != "" && host != text {
 			out = append(out, host)
@@ -518,21 +521,7 @@ func (r *reader) sshOptions(b block) sshOptions {
 	if !ok {
 		r.errorf(v.Range, `ssh_options must be a list of strings, such as ["-p", "2222"]`)
 	}
-	return sshOptions{args: args, secrets: optionTexts(v)}
-}
-
-// optionTexts returns the texts of ssh options that errors must not show: ssh
-// quotes the value of an option without its name, and an element of a list alone.
-func optionTexts(v Value) []string {
-	out := v.secrets()
-	for _, text := range out {
-		value := text
-		if i := strings.IndexAny(text, "= "); i >= 0 {
-			value = strings.TrimSpace(text[i+1:])
-		}
-		out = append(append(out, value), strings.Split(value, ",")...)
-	}
-	return out
+	return sshOptions{args: args, hidden: v.Sensitive || v.Env}
 }
 
 // dirs returns the config directories that b names.

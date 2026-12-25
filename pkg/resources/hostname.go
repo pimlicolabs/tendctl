@@ -220,7 +220,7 @@ func systemdVersion(c *resource.Ctx) (int, error) {
 	var v int
 	if _, err := fmt.Sscanf(out, "systemd %d", &v); err != nil {
 		first, _, _ := strings.Cut(out, "\n")
-		return 0, fmt.Errorf("systemctl --version printed no version: %q", first)
+		return 0, fmt.Errorf("systemctl --version printed no version: %q", c.Shown(first))
 	}
 	return v, nil
 }

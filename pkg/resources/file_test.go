@@ -62,7 +62,7 @@ func TestFileValidateHidesASensitiveFile(t *testing.T) {
 	}
 	rejected := func(when string, err error) {
 		t.Helper()
-		if err == nil || !strings.HasPrefix(err.Error(), "validate "+path) || strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "not shown") {
+		if err == nil || !strings.HasPrefix(err.Error(), "validate "+path) || strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "exit status 1 (output hidden)") {
 			t.Errorf("%s: %v", when, err)
 		}
 	}

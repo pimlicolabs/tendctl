@@ -471,7 +471,7 @@ func switchOnAutomount(c *resource.Ctx, s *MountSpec, top *mountInfo, old []stri
 	} else if out, err := unmount(c, s.Path, top); resource.Interrupted(err) {
 		return false, err
 	} else if err != nil {
-		why = "it cannot be unmounted now: " + execMessage(out, err)
+		why = "it cannot be unmounted now: " + execMessage(c, out, err)
 	} else {
 		return true, mountEntry(c, s.Path, s.Options)
 	}
@@ -583,7 +583,9 @@ func (s *MountSpec) listed(c *resource.Ctx) (string, error) {
 	defer os.Remove(dir)
 	ctx, cancel := context.WithTimeout(c.Context, serverTimeout)
 	defer cancel()
-	out, err := (&resource.Ctx{Context: ctx}).Output(resource.Command{Name: "unshare", Args: []string{
+	bounded := *c
+	bounded.Context = ctx
+	out, err := bounded.Output(resource.Command{Name: "unshare", Args: []string{
 		"--mount", "sh", "-c", `mount -t "$1" -o "$2" --source "$3" --target "$4" && cat /proc/self/mountinfo`, "sh",
 		// One try, in the foreground, whatever the options say. The share may
 		// be mounted already, and SELinux can refuse to mount it again with
@@ -622,7 +624,9 @@ func unmount(c *resource.Ctx, path string, top *mountInfo) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(c.Context, serverTimeout)
 	defer cancel()
-	out, err := (&resource.Ctx{Context: ctx}).Exec("umount", path)
+	bounded := *c
+	bounded.Context = ctx
+	out, err := bounded.Exec("umount", path)
 	if err == nil || c.Err() != nil || ctx.Err() == nil {
 		return out, err
 	}
@@ -688,7 +692,7 @@ func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string
 		} else if out, err := unmount(c, path, top); resource.Interrupted(err) {
 			return false, err
 		} else if err != nil {
-			why = "it cannot be unmounted now: " + execMessage(out, err)
+			why = "it cannot be unmounted now: " + execMessage(c, out, err)
 		} else {
 			_, err := c.Exec("mount", "--target", path)
 			return true, err
@@ -698,7 +702,7 @@ func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string
 		return false, err
 	} else if err != nil {
 		if memory {
-			return false, fmt.Errorf("the kernel refuses to remount %s at %s with %s: %s; tend does not unmount it, which would delete its files: unmount it yourself, and the next apply mounts it with these options", top.FSType, path, fstabRedact(strings.Join(options, ",")), execMessage(out, err))
+			return false, fmt.Errorf("the kernel refuses to remount %s at %s with %s: %s; tend does not unmount it, which would delete its files: unmount it yourself, and the next apply mounts it with these options", top.FSType, path, fstabRedact(strings.Join(options, ",")), execMessage(c, out, err))
 		}
 		if _, err := unmount(c, path, top); err != nil {
 			return false, err
@@ -717,9 +721,9 @@ func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string
 }
 
 // execMessage is what a failed command printed, or its error when it
-// printed nothing.
-func execMessage(out string, err error) string {
-	if out = strings.TrimSpace(out); out != "" {
+// printed nothing or its output is hidden.
+func execMessage(c *resource.Ctx, out string, err error) string {
+	if out = strings.TrimSpace(out); out != "" && !c.HidesOutput() {
 		return out
 	}
 	return err.Error()

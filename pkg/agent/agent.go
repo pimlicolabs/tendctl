@@ -33,7 +33,7 @@ type Input struct {
 	// Providers are the binaries of the graph's providers. Each is next to
 	// the input file, under the name ProviderFile gives.
 	Providers []provider.Binary `json:"providers,omitempty"`
-	// Reveal asks a plan for Message.Clear.
+	// Reveal is engine.Engine.Reveal: a plan then has Message.Clear.
 	Reveal bool `json:"reveal,omitempty"`
 }
 

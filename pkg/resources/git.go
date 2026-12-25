@@ -71,10 +71,7 @@ func needGit() error {
 // and the ssh it runs write warnings also when all is well.
 func gitAs(c *resource.Ctx, user string, args ...string) (string, error) {
 	out, err := c.Output(resource.Command{Name: "git", Args: args, User: user})
-	if err != nil {
-		err = gitError{err}
-	}
-	return out, err
+	return out, asGitError(c, err)
 }
 
 // gitError is a failed git's error with only those lines of what git printed
@@ -103,6 +100,15 @@ func (e gitError) Error() string {
 		lines = append(lines, "git printed more, which can hold secrets and is not shown: run git by hand on the host to see it")
 	}
 	return strings.Join(lines, "\n")
+}
+
+// asGitError makes the error of git, or nil, a gitError, unless the person running
+// tend asked to see what is hidden.
+func asGitError(c *resource.Ctx, err error) error {
+	if err == nil || c.ShowOutput {
+		return err
+	}
+	return gitError{err}
 }
 
 // gitReason matches the lines gitError shows. ssh names a login it refuses as
@@ -222,10 +228,7 @@ func setGitConfig(c *resource.Ctx, user, key string, values []string) error {
 		Env:   []string{"GIT_EDITOR=sed -i --follow-symlinks -f -"},
 		Stdin: script.String(),
 	})
-	if err != nil {
-		return gitError{err}
-	}
-	return nil
+	return asGitError(c, err)
 }
 
 // gitQuote returns v as git's config files have a value.
@@ -800,7 +803,7 @@ func (gitBareRepoImpl) Read(c *resource.Ctx, s *GitBareRepoSpec) (gitBareRepoObs
 	out, err := gitDir(c, s.Path, "rev-parse", "--is-bare-repository")
 	switch {
 	case resource.CommandMissing(err):
-	case gitExit(err) == 128 && strings.Contains(err.Error(), "fatal: not a git repository"):
+	case gitExit(err) == 128 && strings.Contains(resource.Printed(err), "fatal: not a git repository"):
 		return gitBareRepoObserved{}, false, fmt.Errorf("%s exists but is not a git repository: remove it, or choose another path", s.Path)
 	case err != nil:
 		// A repository git cannot open, as one whose config is broken or

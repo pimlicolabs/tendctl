@@ -35,6 +35,14 @@ func TestHide(t *testing.T) {
 		{"a file with two secrets", []string{"A=hunter2\nKEY=abcdefgh\n", "hunter2"}, "2:KEY=abcdefgh", "2:(sensitive)"},
 		{"a URL without its login", []string{"https://u:pass@h.example/a/b?sig=x1"}, "git: https://****@h.example/a/b: pass, ?sig=x1", "git: https://****@(sensitive): (sensitive), ?(sensitive)"},
 		{"the host of a URL", []string{"https://u:pass@localhost/"}, "is localhost up", "is localhost up"},
+		{"a token in a URL", []string{"https://ghp_16CharsOrMore@h.example/a"}, "user ghp_16CharsOrMore", "user (sensitive)"},
+		{"a user in a URL", []string{"https://deploy@h.example/a"}, "user deploy", "user deploy"},
+		{"the path of a URL", []string{"https://h.example/hooks/T0/B0/abcdef"}, "404 for /hooks/T0/B0/abcdef", "404 for (sensitive)"},
+		{"a short path", []string{"https://h.example/var/log"}, "in /var/log", "in /var/log"},
+		{"a path beside another secret", []string{"https://u:pass@h.example/usr/share/keyrings"}, "in /usr/share/keyrings", "in /usr/share/keyrings"},
+		{"a URL in apt's file", []string{"http://h.example:80/a_b/c/"}, "h.example:80_a%5fb_c_dists_x_InRelease", "(sensitive)_dists_x_InRelease"},
+		{"a value of .env", []string{"PORT=8080\nTOKEN=\"abcdefgh12345678\"\n"}, "PORT 8080, bad abcdefgh12345678", "PORT 8080, bad (sensitive)"},
+		{"words of .env", []string{"A=1\nHOME=/srv/application/data\nT=a value of 1234567890\n"}, "/srv/application/data, a value of 1234567890", "/srv/application/data, a value of 1234567890"},
 		{"in a URL", []string{"a b|\"c/d"}, "GET /x/a%20b%7C%22c%2Fd and /a%20b%7C%22c/d and ?q=a+b%7C%22c%2Fd", "GET /x/(sensitive) and /(sensitive) and ?q=(sensitive)"},
 	} {
 		if got := New(c.texts...).Hide(c.in); got != c.want {

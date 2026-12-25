@@ -34,7 +34,7 @@ func run(c *resource.Ctx, cmd resource.Command) (string, error) {
 		return "", fmt.Errorf("%w: docker is not installed: install it first, with an apt_package or dnf_package in depends_on: %w", errNoDocker, err)
 	// "Cannot connect to the Docker daemon", and since Docker 29 "failed to
 	// connect to the docker API".
-	case strings.Contains(strings.ToLower(err.Error()), "connect to the docker "):
+	case strings.Contains(strings.ToLower(resource.Printed(err)), "connect to the docker "):
 		return "", fmt.Errorf("%w: %w", errNoDocker, err)
 	}
 	return "", err
@@ -45,7 +45,7 @@ func missing(err error) bool {
 	if _, failed := errors.AsType[*exec.ExitError](err); !failed || errors.Is(err, errNoDocker) {
 		return false
 	}
-	text := strings.ToLower(err.Error())
+	text := strings.ToLower(resource.Printed(err))
 	return strings.Contains(text, "no such") || strings.Contains(text, "not found")
 }
 

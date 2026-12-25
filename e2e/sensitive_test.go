@@ -85,8 +85,8 @@ file "checked" {
 			t.Fatalf("on the host: %q", got)
 		}
 
-		has(t, quiet(t, 1, on("apply", "ok", secondSecret, "--yes", "-c", filepath.Join(dir, "bad"))...), "out (sensitive)", "err (sensitive)", `"(sensitive)"`)
-		has(t, quiet(t, 1, on("apply", "ok", secondSecret, "--yes", "-c", filepath.Join(dir, "check"))...), "file.checked", "validate")
+		has(t, quiet(t, 1, on("apply", "ok", secondSecret, "--yes", "-c", filepath.Join(dir, "bad"))...), "exec.fails: sh: exit status 3 (output hidden)", "--show-sensitive")
+		has(t, quiet(t, 1, on("apply", "ok", secondSecret, "--yes", "-c", filepath.Join(dir, "check"))...), "file.checked", "validate", "exit status 1 (output hidden)")
 
 		// tend test makes a container of its own.
 		out = quiet(t, 0, "test", "-c", filepath.Join(dir, "ok"), "--image", h[0].image(), "--var", "s="+firstSecret)
@@ -103,6 +103,83 @@ file "checked" {
 			t.Fatalf("exit %d: %s", code, shown)
 		}
 		has(t, quiet(t, 1, append(plan, "--show-sensitive")...), "only on a terminal")
+	})
+}
+
+// Programs spell a secret in ways of their own. What they print for a resource with
+// a sensitive value is hidden, and shown on a terminal when asked for.
+func TestSensitiveOutput(t *testing.T) {
+	onFleet(t, 1, func(t *testing.T, h []*host) {
+		h[0].install("git")
+		dir := writeTree(t, map[string]string{
+			"exec/main.hcl": `
+variable "s" { sensitive = true }
+exec "login" {
+  command      = "echo $T | tr a-z A-Z; exit 3"
+  creates      = "/srv/none"
+  env          = { T = var.s }
+  irreversible = true
+}`,
+			"unless/main.hcl": `
+variable "s" { sensitive = true }
+exec "probed" {
+  command      = "touch /srv/tend-probed"
+  unless       = "echo $T | tr a-z A-Z; test -e /srv/tend-probed"
+  env          = { T = var.s }
+  irreversible = true
+}
+exec "after" {
+  command      = "echo shown; exit 4"
+  creates      = "/srv/none"
+  irreversible = true
+  depends_on   = [exec.probed]
+}`,
+			"git/main.hcl": `
+variable "s" { sensitive = true }
+git_repo "app" {
+  path = "/srv/tend-sensitive-app"
+  url  = "https://127.0.0.1:1/${var.s}/app.git"
+}`,
+			// The exec is not given the value, which it reads in the file.
+			"file/main.hcl": `
+variable "s" { sensitive = true }
+file "env" {
+  path    = "/etc/tend-sensitive-token.env"
+  content = "PORT=1\nTOKEN=${var.s}\n"
+}
+exec "reads" {
+  command      = ". /etc/tend-sensitive-token.env; echo bad $TOKEN for $PORT; exit 5"
+  creates      = "/srv/none"
+  irreversible = true
+  depends_on   = [file.env]
+}`,
+		})
+		apply := func(config string, more ...string) []string {
+			return append([]string{"apply", "-c", filepath.Join(dir, config), "--container", h[0].container(), "--var", "s=" + firstSecret, "--yes"}, more...)
+		}
+		upper := strings.ToUpper(firstSecret)
+		for _, c := range []struct{ config, want, shown string }{
+			{"exec", "exec.login: sh: exit status 3 (output hidden)", upper},
+			{"git", "git_repo.app: git: exit status 128 (output hidden)", "https://127.0.0.1:1/" + firstSecret + "/app.git"},
+		} {
+			out := quiet(t, 1, apply(c.config)...)
+			has(t, out, c.want, "The output is hidden, because the resource holds a sensitive value")
+			if strings.Contains(out, upper) {
+				t.Fatalf("%s: %s", c.config, out)
+			}
+			out, code := answer(t, "", apply(c.config, "--show-sensitive")...)
+			has(t, out, c.shown)
+			if code != 1 || strings.Contains(out, "hidden") {
+				t.Fatalf("%s: exit %d: %s", c.config, code, out)
+			}
+		}
+		// A resource without one shows everything, beside one that has it.
+		out := quiet(t, 1, apply("unless")...)
+		has(t, out, "exec.after: sh: exit status 4\nshown")
+		if strings.Contains(out, upper) {
+			t.Fatal(out)
+		}
+		has(t, quiet(t, 1, apply("file")...), "exec.reads: sh: exit status 5\nbad (sensitive) for 1")
 	})
 }
 
@@ -129,6 +206,15 @@ func TestFleetSensitive(t *testing.T) {
 			h[i].sh("echo more >> " + fleetFile)
 		}
 		has(t, quiet(t, 0, "plan", "-f", fleet), "Changed outside tend")
+		// ssh writes a host in lower case, and the option can come from the environment.
+		options := filepath.Join(writeTree(t, map[string]string{
+			"base/main.hcl": fileConfig,
+			"fleet.hcl":     "host \"gone\" {\n  ssh = \"127.0.0.1\"\n  ssh_options = [sensitive(\"-oHostName=Hunter2-Host.invalid\")]\n  config = [\"./base\"]\n}\n",
+		}), "fleet.hcl")
+		has(t, quiet(t, 3, "plan", "-f", options), "exit status 255: what ssh printed is hidden", "--show-sensitive")
+		shown, _ := answer(t, "", "plan", "-f", options, "--show-sensitive")
+		has(t, shown, "hunter2-host.invalid")
+
 		out, code := answer(t, "no", "apply", "-f", fleet, "--show-sensitive")
 		has(t, out, " db "+firstSecret, " web "+firstSecret, "-more", "apply cancelled")
 		if code != 1 {

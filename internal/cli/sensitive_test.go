@@ -124,6 +124,80 @@ func TestNoCommandShowsSensitive(t *testing.T) {
 	run("must be number", "hosts", "-f", "fleet.hcl", "--on", "bad")
 }
 
+// What a program printed for a resource with a sensitive value is shown by an
+// apply with --show-sensitive, of a host as of a fleet's, and by nothing else.
+func TestShowSensitiveOutput(t *testing.T) {
+	project(t)
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir("fails", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config := "variable \"s\" { sensitive = true }\nexec \"x\" {\n command = \"echo $S | rev; exit 3\"\n creates = \"/none/x\"\n user = \"" + u.Username + "\"\n env = { S = var.s }\n irreversible = true\n}\n"
+	if err := os.WriteFile("fails/main.hcl", []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const reversed = "terceS-2retnuh"
+	apply := []string{"apply", "-c", "fails", "--state-dir", "state", "--yes"}
+	onTerminal(t, true)
+	out, err := tend(t, apply...)
+	if err == nil || strings.Contains(out, reversed) || !strings.Contains(out, "exit status 3 (output hidden)") || strings.Count(out, "--show-sensitive") != 1 {
+		t.Errorf("without the flag: %s", out)
+	}
+	if out, err := tend(t, append(apply, "--show-sensitive")...); err == nil || !strings.Contains(out, reversed) || strings.Contains(out, "hidden") {
+		t.Errorf("with it: %s", out)
+	}
+	// Errors go to stderr: that has to be a terminal as well.
+	isTerminal = func(f *os.File) bool { return f != os.Stderr }
+	stderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	os.Stderr = w
+	err = (&flags{reveal: true}).checkReveal(false, false)
+	os.Stderr = stderr
+	if err == nil || !strings.Contains(err.Error(), "only on a terminal") {
+		t.Errorf("errors to a file: %v", err)
+	}
+}
+
+// ssh writes a HostName of its options in lower case, and expands the ~ of a key.
+func TestSSHOptionsHidden(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte("#!/bin/sh\necho no such identity: /root/.ssh/deploy-secret >&2\necho connect to host secret-host.example port 22: refused >&2\nexit 255\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Chdir(t.TempDir())
+	t.Setenv("KEY", "~/.ssh/deploy-secret")
+	if err := os.Mkdir("config", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	onTerminal(t, true)
+	for _, options := range []string{`["-o", sensitive("HostName=Secret-Host.Example"), "-i", "~/.ssh/other"]`, `["-i", env("KEY")]`} {
+		if err := os.WriteFile("fleet.hcl", []byte("host \"web-1\" {\n ssh = \"me@h\"\n config = [\"./config\"]\n ssh_options = "+options+"\n}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, command := range []string{"plan", "apply"} {
+			out, err := tend(t, command, "-f", "fleet.hcl")
+			if err == nil || strings.Contains(out, "secret") || !strings.Contains(out, "exit status 255") || !strings.Contains(out, "--show-sensitive") {
+				t.Errorf("%s with %s: %s", command, options, out)
+			}
+			if out, _ := tend(t, command, "-f", "fleet.hcl", "--show-sensitive"); !strings.Contains(out, "secret-host.example") || !strings.Contains(out, "deploy-secret") {
+				t.Errorf("%s with %s, shown: %s", command, options, out)
+			}
+		}
+		if out, err := tend(t, "import", "-f", "fleet.hcl", "--on", "web-1", "file.x"); err == nil || strings.Contains(out, "secret") {
+			t.Errorf("import with %s: %s", options, out)
+		}
+	}
+}
+
 func TestShowSensitive(t *testing.T) {
 	project(t)
 	plan := []string{"plan", "-c", "config", "--state-dir", "state", "--show-sensitive"}

@@ -42,6 +42,7 @@ type noteSpec struct {
 	Key    provider.Secret   `hcl:"key,optional" json:"key,omitempty" doc:"A secret."`
 	Refuse string            `hcl:"refuse,optional" json:"refuse,omitempty" doc:"Is quoted in part by an error."`
 	Fail   bool              `hcl:"fail,optional" json:"fail,omitempty" doc:"Makes Create fail."`
+	Run    string            `hcl:"run,optional" json:"run,omitempty" doc:"A shell command that Create runs, with the texts in its environment; die ends the process."`
 }
 
 func (s *noteSpec) Normalize() error {
@@ -79,6 +80,15 @@ func (noteImpl) Desired(c *resource.Ctx, s *noteSpec) (noteObserved, error) {
 
 func (i noteImpl) Create(c *resource.Ctx, s *noteSpec, _ *noteObserved) (d struct{}, err error) {
 	c.Logf("writing %s, %q and %v", s.Text, s.Text, s.Env)
+	if s.Run == "die" {
+		fmt.Fprintln(os.Stderr, "panic at", strings.ToUpper(s.Text), strings.ToUpper(string(s.Key)))
+		os.Exit(3)
+	}
+	if s.Run != "" {
+		if _, err := c.Run(resource.Command{Name: "sh", Args: []string{"-c", s.Run}, Env: []string{"TEXT=" + s.Text, "KEY=" + string(s.Key)}}); err != nil {
+			return d, err
+		}
+	}
 	if s.Fail {
 		return d, fmt.Errorf("wrote %s, %q and %v", s.Text, s.Text, s.Env)
 	}
@@ -332,9 +342,9 @@ func TestSensitiveInOtherForms(t *testing.T) {
 		not    []string // in anything that is said
 		want   string   // in the error
 	}{
-		"quoted for a shell": {"hun'ter2", fails(`"echo login ` + quoted + `; exit 1"`), []string{"hun'ter2"}, "login (sensitive)"},
-		"changed and back":   {"hunter2-Secret", fails(`"echo ${replace(var.s, "-", "_")} | tr _ -; exit 1"`), []string{"hunter2"}, "(sensitive)"},
-		"a file and a part":  {"A=1\nDB_PASSWORD=hunter2\nAPI_KEY=sk-live-1234\n", fails(`"printf %s '${var.s}' | grep -n .; echo '${split("=", split("\n", var.s)[1])[1]}' >&2; exit 1"`), []string{"hunter2", "sk-live"}, "3:(sensitive)"},
+		"quoted for a shell": {"hun'ter2", fails(`"echo login ` + quoted + `; exit 1"`), []string{"hun'ter2"}, "exit status 1 (output hidden)"},
+		"changed and back":   {"hunter2-Secret", fails(`"echo ${replace(var.s, "-", "_")} | tr _ -; exit 1"`), []string{"hunter2"}, "exit status 1 (output hidden)"},
+		"a file and a part":  {"A=1\nDB_PASSWORD=hunter2\nAPI_KEY=sk-live-1234\n", fails(`"printf %s '${var.s}' | grep -n .; echo '${split("=", split("\n", var.s)[1])[1]}' >&2; exit 1"`), []string{"hunter2", "sk-live"}, "exit status 1 (output hidden)"},
 		"a parent":           {"hunter2/sub/deep", "file \"x\" {\n path = \"DIR/${var.s}/f\"\n content = \"\"\n OWN}", []string{"hunter2"}, "parent directory (sensitive) does not exist"},
 		"a name in a form of the type": {"Hunter2.Example", "hosts_entry \"a\" {\n address = \"10.0.0.1\"\n names = [var.s]\n}\nhosts_entry \"b\" {\n address = \"10.0.0.2\"\n names = [var.s]\n}",
 			[]string{"hunter2", "Hunter2"}, "both manage"},
@@ -399,20 +409,20 @@ func TestSensitiveInProblems(t *testing.T) {
 	}
 }
 
-// An exec shows its secret neither in its label nor in what its command prints,
-// on either stream, and neither does the validate of a file.
+// An exec shows its secret not in its label, and nothing of what its command
+// prints, on either stream. Neither does the validate of a file.
 func TestSensitiveCommands(t *testing.T) {
 	u, err := user.Current()
 	if err != nil {
 		t.Fatal(err)
 	}
 	const fails = `"echo out ${var.s}; echo err $T >&2; printf %s '${var.s}' >&2; exit 3"`
-	for name, c := range map[string]struct{ src, id, want string }{
-		"unless":   {`command = ` + fails + "\nunless = \"test -e '/none/${var.s}'\"\nenv = { T = \"plain\" }", "unless (sensitive)", "err plain"},
-		"creates":  {`command = ` + fails + "\ncreates = \"/none/${var.s}\"\nenv = { T = \"plain\" }", "creates (sensitive)", "err plain"},
-		"command":  {`command = ` + fails + "\ncreates = \"/none/x\"\nenv = { T = \"plain\" }", "creates /none/x", "out (sensitive)"},
-		"env":      {"command = \"echo out $T; echo err $T >&2; exit 3\"\ncreates = \"/none/x\"\nenv = { T = var.s }", "creates /none/x", "err (sensitive)"},
-		"a script": {"command = \"#!/bin/sh\\necho out ${var.s}\\necho err $T >&2\\nexit 3\\n\"\ncreates = \"/none/x\"\nenv = { T = var.s }", "creates /none/x", "err (sensitive)"},
+	for name, c := range map[string]struct{ src, id string }{
+		"unless":   {`command = ` + fails + "\nunless = \"test -e '/none/${var.s}'\"\nenv = { T = \"plain\" }", "unless (sensitive)"},
+		"creates":  {`command = ` + fails + "\ncreates = \"/none/${var.s}\"\nenv = { T = \"plain\" }", "creates (sensitive)"},
+		"command":  {`command = ` + fails + "\ncreates = \"/none/x\"\nenv = { T = \"plain\" }", "creates /none/x"},
+		"env":      {"command = \"echo out $T; echo err $T >&2; exit 3\"\ncreates = \"/none/x\"\nenv = { T = var.s }", "creates /none/x"},
+		"a script": {"command = \"#!/bin/sh\\necho out ${var.s}\\necho err $T >&2\\nexit 3\\n\"\ncreates = \"/none/x\"\nenv = { T = var.s }", "creates /none/x"},
 	} {
 		w := watch(t)
 		src := "exec \"x\" {\n" + c.src + "\nuser = \"" + u.Username + "\"\nirreversible = true\n}"
@@ -421,14 +431,14 @@ func TestSensitiveCommands(t *testing.T) {
 		}
 		_, err := w.e.Apply(context.Background(), w.graph(src), nil)
 		w.said(nil, err)
-		if err == nil || !strings.Contains(err.Error(), c.want) {
+		if err == nil || !strings.Contains(err.Error(), "exec.x: ") || !strings.Contains(err.Error(), ": exit status 3 (output hidden)\n") {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	w := watch(t)
 	w.what = "validate"
 	_, err = w.e.Apply(context.Background(), w.graph("file \"x\" {\npath = \"DIR/f\"\ncontent = \"T=${var.s}\"\nvalidate = \"cat %s; echo ${var.s} >&2; false\"\nOWN}"), nil)
-	if w.said(nil, err); err == nil || !strings.Contains(err.Error(), "validate") {
+	if w.said(nil, err); err == nil || !strings.Contains(err.Error(), "f: exit status 1 (output hidden)") {
 		t.Errorf("validate: %v", err)
 	}
 }

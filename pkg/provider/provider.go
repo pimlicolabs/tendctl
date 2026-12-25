@@ -8,8 +8,13 @@
 // A provider is for software with an API or server of its own. Its types find
 // what they manage by a stable ID, and know of the host's files only what a
 // HostFile attribute names: of resource.Ctx they have DataDir, Ignored, Logf,
-// Once, Keep, RunValue and the commands, and no interface that
+// Once, Keep, RunValue, Shown and the commands, and no interface that
 // resource.Type.CoreOnly names.
+//
+// For a resource that holds a sensitive value, tend shows nothing that a program
+// printed. The errors of the commands of resource.Ctx see to that themselves: a
+// type that makes a message of output passes it through Ctx.Shown, and one that
+// has to know why a command failed asks resource.Printed.
 package provider
 
 import (
@@ -25,7 +30,7 @@ import (
 
 // Protocol is the version of the protocol, the schema included. tend and a
 // provider work together only when theirs are the same.
-const Protocol = 4
+const Protocol = 5
 
 // Schema describes a provider: what schema.json holds.
 type Schema struct {

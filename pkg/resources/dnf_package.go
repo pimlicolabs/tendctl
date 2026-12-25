@@ -449,7 +449,7 @@ func checkRPMFile(c *resource.Ctx, s *DnfPackageSpec) error {
 	name, evr, ok := rpmFileEVR(out)
 	switch {
 	case !ok:
-		return fmt.Errorf("%s: rpm -qp names no package: %s", s.RPM, strings.TrimSpace(out))
+		return fmt.Errorf("%s: rpm -qp names no package: %s", s.RPM, c.Shown(strings.TrimSpace(out)))
 	case name != s.Name:
 		return fmt.Errorf("%s is package %s, not %s", s.RPM, name, s.Name)
 	case s.Version != "" && evr != s.Version:

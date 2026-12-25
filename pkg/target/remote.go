@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"time"
@@ -51,8 +52,12 @@ type Remote struct {
 	SudoPassword string
 	// Providers finds the providers that graphs name.
 	Providers Providers
-	// Reveal makes Plan give engine.Plan.Clear as well.
+	// Reveal is engine.Engine.Reveal.
 	Reveal bool
+	// HideClient keeps what the transport's client writes out of errors: ssh
+	// quotes the options that it was given, in spellings of its own. What the
+	// host writes comes through it too, and cannot be told from that.
+	HideClient bool
 
 	goos, goarch string // of the host, once prepared
 	prepared     bool
@@ -123,6 +128,18 @@ func nonce() string {
 // nothing: ssh gives up on a host that does not answer without a word.
 const connectionLost = "the connection was closed or the host stopped answering"
 
+// clientHidden stands for what the client wrote (Remote.HideClient).
+const clientHidden = "what ssh printed is hidden, because ssh_options has a sensitive value or one from the environment: on a terminal, tend plan and tend apply show it with --show-sensitive"
+
+// written is what the client wrote, as errors show it.
+func (r *Remote) written(stderr *bytes.Buffer) string {
+	msg := strings.TrimSpace(stderr.String())
+	if msg != "" && r.HideClient {
+		return clientHidden
+	}
+	return msg
+}
+
 // output runs a command and returns its stdout; a failure includes stderr.
 // No command it runs changes what tend manages: once ctx has ended, a
 // failure says so.
@@ -132,7 +149,7 @@ func (r *Remote) output(ctx context.Context, command string, stdin io.Reader) (s
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("%w: nothing was changed", context.Cause(ctx))
 		}
-		msg := strings.TrimSpace(stderr.String())
+		msg := r.written(&stderr)
 		if msg == "" && errors.Is(err, ErrUnreachable) {
 			msg = connectionLost
 		}
@@ -172,7 +189,7 @@ func (r *Remote) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error)
 }
 
 func (r *Remote) Apply(ctx context.Context, g *graph.Graph, approved *engine.Plan, onEvent func(engine.Event)) (*engine.Plan, error) {
-	m, err := r.run(ctx, "apply", agent.Input{Graph: g, Approved: approved}, onEvent)
+	m, err := r.run(ctx, "apply", agent.Input{Graph: g, Approved: approved, Reveal: r.Reveal}, onEvent)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +209,7 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 	// The engine hides what is sensitive in what it says, but the agent can
 	// fail in other ways.
 	defer func() {
-		if err != nil {
+		if err != nil && !r.Reveal {
 			err = engine.SecretTexts(in.Graph).Error(err)
 		}
 	}()
@@ -344,7 +361,10 @@ func (r *Remote) agent(ctx context.Context, command, password string, onEvent fu
 	if clientCtx.Err() != nil {
 		return nil, fmt.Errorf("%w: %s did not answer within %s that it stopped: what it was doing may still be running there, and tend's lock is held until that ends", context.Cause(ctx), r.Transport, stopTimeout)
 	}
-	msg := strings.TrimSpace(stderr.String())
+	msg := r.written(&stderr)
+	if ee, ok := errors.AsType[*exec.ExitError](runErr); ok && msg == clientHidden {
+		msg = ee.Error() + ": " + msg
+	}
 	switch {
 	case msg != "":
 	case errors.Is(runErr, ErrUnreachable):

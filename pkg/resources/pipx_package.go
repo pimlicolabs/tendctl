@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -207,7 +208,7 @@ func pipxRunHeld(c *resource.Ctx, sc scope, pipx, hold string, args ...string) (
 	c.Logf("pipx %s", shown)
 	out, err := c.Run(cmd)
 	if err != nil {
-		if msg := pipxRedact(err.Error()); msg != err.Error() {
+		if msg := pipxRedact(err.Error()); msg != err.Error() && !c.ShowOutput {
 			err = errors.New(msg)
 		}
 	}
@@ -402,7 +403,7 @@ func pipxPythonProblem(c *resource.Ctx, sc scope, venv, built string, cfgErr err
 	runs, err := probePython(c, python, sc.Owner.Name)
 	switch {
 	case err != nil:
-		return "bin/python fails: " + pipxFailure(python, err), nil
+		return "bin/python fails: " + pipxFailure(c, python, err), nil
 	case errors.Is(cfgErr, fs.ErrNotExist):
 		return "its pyvenv.cfg is missing", nil
 	case cfgErr != nil:
@@ -436,8 +437,14 @@ func pipxInterpreter(venv string) string {
 }
 
 // pipxFailure is a command's error on one line: how it failed, without
-// the command's name, and the last line it printed.
-func pipxFailure(name string, err error) string {
+// the command's name, and the last line it printed. The plan and the state have
+// it, so ShowOutput does not count.
+func pipxFailure(c *resource.Ctx, name string, err error) string {
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok && c.HideOutput {
+		return exit.Error() + " " + resource.OutputHidden
+	} else if c.HideOutput {
+		return resource.OutputHidden
+	}
 	lines := strings.Split(strings.TrimSpace(err.Error()), "\n")
 	msg := strings.TrimPrefix(lines[0], name+": ")
 	if len(lines) > 1 {
@@ -681,7 +688,7 @@ func pipxPut(c *resource.Ctx, sc scope, pipx, name, hold string, args []string) 
 func pipxOtherPackage(c *resource.Ctx, sc scope, pipx, name, target, out string) error {
 	pkg := parseInstalledPackage(out)
 	if pkg == "" || pep503(pkg) == name {
-		return fmt.Errorf("pipx install %s installed no %s:\n%s", pipxRedact(target), name, pipxRedact(strings.TrimSpace(out)))
+		return fmt.Errorf("pipx install %s installed no %s:\n%s", pipxRedact(target), name, c.Shown(pipxRedact(strings.TrimSpace(out))))
 	}
 	if _, err := pipxRun(c, sc, pipx, "uninstall", pep503(pkg)); err != nil {
 		c.Logf("cannot uninstall %s: %v", pkg, err)

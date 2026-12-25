@@ -425,7 +425,7 @@ func TestPipxFailure(t *testing.T) {
 		{"/v/bin/python: exit status 1\nTraceback\n  ...\nImportError: x\n", "exit status 1: ImportError: x"},
 		{`/v/bin/python printed "", not its version`, `/v/bin/python printed "", not its version`},
 	} {
-		if got := pipxFailure("/v/bin/python", errors.New(tc.err)); got != tc.want {
+		if got := pipxFailure(&resource.Ctx{}, "/v/bin/python", errors.New(tc.err)); got != tc.want {
 			t.Errorf("pipxFailure(%q) = %q, want %q", tc.err, got, tc.want)
 		}
 	}

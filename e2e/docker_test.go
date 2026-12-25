@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
 // dockerInstall are the commands that install Docker, by image. Each of the
@@ -473,7 +474,11 @@ docker logout localhost:5000`)
 			return "docker_image \"app\" {\n  name = \"localhost:5000/app:" + v + "\"\n  depends_on = [docker_login.r]\n" + attrs + "}\n"
 		}
 		const run = "docker_container \"app\" {\n  name = \"app\"\n  image = docker_image.app.name\n}\n"
+		// Its password is a secret, so what docker prints is only shown when asked for.
+		h.fails(h.graph(dockerProvider+login("wrong")), "docker_login.r: docker: exit status 1 (output hidden)\nThe output is hidden")
+		h.target.(*target.Remote).Reveal = true
 		h.fails(h.graph(dockerProvider+login("wrong")), "docker_login.r", "nauthorized")
+		h.target.(*target.Remote).Reveal = false
 		p := h.apply(h.graph(dockerProvider + login("right") + image("1", "") + run))
 		want(t, "all at once", summary(p), "docker_login.r:create docker_image.app:create docker_container.app:create")
 		if raw, _ := json.Marshal(p); strings.Contains(string(raw), "right") {

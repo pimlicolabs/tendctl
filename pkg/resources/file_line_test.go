@@ -640,7 +640,7 @@ func TestFileEditsRemovalHidesTheFile(t *testing.T) {
 				}
 				// a/conf holds its own name.
 				err = typ.Delete(c, &state.Record{Spec: raw, Data: data})
-				if err == nil || strings.Contains(err.Error(), "\na/conf") || !strings.Contains(err.Error(), "not shown") || !strings.Contains(err.Error(), "nothing was written") {
+				if err == nil || strings.Contains(err.Error(), "\na/conf") || !strings.Contains(err.Error(), "exit status 1 (output hidden)") || !strings.Contains(err.Error(), "nothing was written") {
 					t.Errorf("%s hidden by %s, link moved %v: %v", typ.Name, by, moved, err)
 				}
 			}

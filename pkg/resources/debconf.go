@@ -129,7 +129,7 @@ func readQuestion(c *resource.Ctx, name string) (debconfQuestion, bool, error) {
 		return debconfQuestion{}, false, fmt.Errorf("read debconf question %s: %w", name, err)
 	}
 	q, err := parseQuestion(out)
-	if err != nil {
+	if err = c.Misread("perl", err); err != nil {
 		return debconfQuestion{}, false, fmt.Errorf("read debconf question %s: %w", name, err)
 	}
 	return q, true, nil
@@ -355,13 +355,13 @@ func debconfSave(c *resource.Ctx, cmd resource.Command) error {
 	if err != nil {
 		return err
 	}
-	return saveError(cmd.Name, out)
+	return saveError(c, cmd.Name, out)
 }
 
 // saveError is an error holding debconf's database warnings in the output
 // of a command that exited 0, or nil. debconf only warns when it cannot
 // write a database, as on a full disk, and keeps the answers it had.
-func saveError(name, out string) error {
+func saveError(c *resource.Ctx, name, out string) error {
 	var warnings []string
 	for line := range strings.Lines(out) {
 		if strings.HasPrefix(line, "debconf: DbDriver ") && strings.Contains(line, " warning: ") {
@@ -371,7 +371,7 @@ func saveError(name, out string) error {
 	if warnings == nil {
 		return nil
 	}
-	return fmt.Errorf("%s: %s", name, strings.Join(warnings, "\n"))
+	return fmt.Errorf("%s: %s", name, c.Shown(strings.Join(warnings, "\n")))
 }
 
 // dropOrphanTemplate removes question q's dummy template when there is no

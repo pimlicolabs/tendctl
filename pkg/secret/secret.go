@@ -4,10 +4,12 @@ package secret
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Shown is printed in the place of what is sensitive.
@@ -17,6 +19,11 @@ const Shown = "(sensitive)"
 // A tool quotes the line of a key that it does not like, and a shorter one, such
 // as "}" or "EOF", is in texts that say nothing.
 const minLine = 8
+
+// minPart is the shortest part of a sensitive text that is hidden by itself
+// because it looks like a token: a shorter one can be a name, such as the user
+// in a URL or the value of PORT.
+const minPart = 16
 
 // Texts finds sensitive texts in others. The zero value finds none, and so does
 // nil.
@@ -36,6 +43,7 @@ func New(texts ...string) *Texts {
 	t.Add(texts...)
 	for _, text := range texts {
 		t.Add(urlParts(strings.TrimSpace(text))...)
+		t.Add(assigned(text)...)
 		if !strings.Contains(strings.TrimSpace(text), "\n") {
 			continue
 		}
@@ -74,12 +82,51 @@ func urlParts(text string) []string {
 	var out []string
 	if password, ok := u.User.Password(); ok {
 		out = append(out, password)
+	} else if user := u.User.Username(); len(user) >= minPart {
+		out = append(out, user) // a token, which git shows
 	}
 	if u.RawQuery != "" {
 		out = append(out, u.RawQuery)
 	}
 	if path := u.EscapedPath(); len(path) > 1 {
-		out = append(out, u.Host+path)
+		out = append(out, u.Host+path, aptName(u.Host+u.Path))
+		// When nothing else in it is secret, the path is: curl and pip show it
+		// without the host.
+		if u.User == nil && u.RawQuery == "" && len(path) >= minPart {
+			out = append(out, path)
+		}
+	}
+	return out
+}
+
+// aptName is a URL's host and path as apt has them in the names of the files that
+// it keeps of a repository.
+func aptName(s string) string {
+	var out strings.Builder
+	for _, b := range []byte(strings.TrimSuffix(s, "/")) {
+		switch {
+		case b == '/':
+			out.WriteByte('_')
+		case b <= ' ' || b >= 0x7f || strings.IndexByte("\\|{}[]<>\"^~_=!@#$%&*", b) >= 0:
+			fmt.Fprintf(&out, "%%%02x", b)
+		default:
+			out.WriteByte(b)
+		}
+	}
+	return out.String()
+}
+
+// assigned returns the values in text that look like tokens, if that is the
+// content of a file such as .env: what reads it prints them without their names.
+func assigned(text string) []string {
+	var out []string
+	for line := range strings.Lines(text) {
+		_, value, _ := strings.Cut(line, "=")
+		value = strings.Trim(strings.TrimSpace(value), `"'`)
+		if len(value) >= minPart && !strings.ContainsAny(value, " \t") && strings.ContainsAny(value, "0123456789") &&
+			strings.IndexFunc(value, unicode.IsLetter) >= 0 {
+			out = append(out, value)
+		}
 	}
 	return out
 }

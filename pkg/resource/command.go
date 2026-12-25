@@ -49,7 +49,9 @@ type Command struct {
 }
 
 // Run runs the command and returns its combined output. A failure's error
-// includes the output, so it can be shown as is.
+// includes the output, so it can be shown as is: when the resource holds a
+// sensitive value, it does not (Ctx.HideOutput). The output that is returned
+// has everything: what a type makes a message of goes through Shown.
 func (c *Ctx) Run(cmd Command) (string, error) {
 	p, err := c.command(cmd)
 	if err != nil {
@@ -59,13 +61,13 @@ func (c *Ctx) Run(cmd Command) (string, error) {
 	var out bytes.Buffer
 	if err := c.runGroup(p, cmd, &out, &out); err != nil {
 		text := strings.TrimSpace(out.String())
-		return text, commandError(cmd.Name, err, text)
+		return text, c.commandFailed(cmd.Name, err, text)
 	}
 	return out.String(), nil
 }
 
 // Output runs cmd and returns its standard output alone. On failure the
-// error holds stderr and stdout, as Run's does; on success stderr is dropped.
+// error holds stderr and stdout, or not, as Run's does; on success stderr is dropped.
 // Use it where the output is parsed and a notice the command writes on
 // stderr must not be read as data.
 //
@@ -86,7 +88,7 @@ func (c *Ctx) Output(cmd Command) (string, error) {
 				printed = append(printed, text)
 			}
 		}
-		return stdout.String(), commandError(cmd.Name, err, strings.Join(printed, "\n"))
+		return stdout.String(), c.commandFailed(cmd.Name, err, strings.Join(printed, "\n"))
 	}
 	return stdout.String(), nil
 }
@@ -381,13 +383,77 @@ func workDir(dir, home string, asUser bool) string {
 }
 
 // commandError is the error of a command that failed: its name, the error
-// of running it, wrapped, and what it printed, unless it printed nothing.
-func commandError(name string, err error, printed string) error {
-	if printed == "" {
-		return fmt.Errorf("%s: %w", name, err)
-	}
-	return fmt.Errorf("%s: %w\n%s", name, err, printed)
+// of running it, wrapped, and what it printed.
+type commandError struct {
+	name    string
+	err     error
+	printed string
+	hidden  bool // Ctx.HidesOutput when the command failed
 }
+
+func (e *commandError) Error() string {
+	switch {
+	case e.printed == "":
+		return fmt.Sprintf("%s: %v", e.name, e.err)
+	case e.hidden:
+		return fmt.Sprintf("%s: %v %s", e.name, e.err, OutputHidden)
+	}
+	return fmt.Sprintf("%s: %v\n%s", e.name, e.err, e.printed)
+}
+
+func (e *commandError) Unwrap() error { return e.err }
+
+// commandFailed is the error of a command that failed and printed that.
+func (c *Ctx) commandFailed(name string, err error, printed string) error {
+	return &commandError{name, err, printed, c.HidesOutput()}
+}
+
+// Printed returns what the command printed whose failure is in err, and "" for
+// another error. It is for a type that has to know why a command failed, and is
+// there also when err does not show it: never put it in a message, but through
+// Ctx.Shown.
+func Printed(err error) string {
+	if failed, ok := errors.AsType[*commandError](err); ok {
+		return failed.printed
+	}
+	return ""
+}
+
+// OutputHidden stands where a program's output would be, in an error, a log line
+// or an observation. The engine adds why (engine.explain).
+const OutputHidden = "(output hidden)"
+
+// HidesOutput reports whether nothing that a program prints is shown.
+func (c *Ctx) HidesOutput() bool { return c.HideOutput && !c.ShowOutput }
+
+// Shown returns text, which a program printed or which is a part of that, as a
+// message of the type may have it: OutputHidden when the resource holds a
+// sensitive value. A name or a number that the type has read out of the output
+// and knows for one needs no Shown.
+func (c *Ctx) Shown(text string) string {
+	if text != "" && c.HidesOutput() {
+		return OutputHidden
+	}
+	return text
+}
+
+// Misread returns err, of a type that could not make sense of what the program
+// called name printed and quotes that, or an error without the quote. It wraps
+// err.
+func (c *Ctx) Misread(name string, err error) error {
+	if err == nil || !c.HidesOutput() {
+		return err
+	}
+	return misreadError{fmt.Sprintf("tend cannot read what %s printed %s", name, OutputHidden), err}
+}
+
+type misreadError struct {
+	text string
+	err  error
+}
+
+func (e misreadError) Error() string { return e.text }
+func (e misreadError) Unwrap() error { return e.err }
 
 // UserMissing reports whether err says that a user does not exist. What
 // belongs to a user does not exist before the user does, so a Read that meets

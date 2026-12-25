@@ -307,7 +307,7 @@ func localeGenerate(c *resource.Ctx, s *LocaleSpec, id string) error {
 	if err != nil || ok {
 		return err
 	}
-	return fmt.Errorf("locale-gen did not compile %s:\n%s", s.Name, strings.TrimSpace(out))
+	return fmt.Errorf("locale-gen did not compile %s:\n%s", s.Name, c.Shown(strings.TrimSpace(out)))
 }
 
 // localeListedIn is the list that has locale-gen compile the locale id, or

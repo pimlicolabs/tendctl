@@ -27,7 +27,7 @@ type Options struct {
 	Parallel int
 	// KeepGoing makes Apply start the remaining hosts also after one failed.
 	KeepGoing bool
-	// Reveal makes Plan give engine.Plan.Clear as well.
+	// Reveal is target.Remote's.
 	Reveal bool
 }
 
@@ -78,13 +78,13 @@ func Open(hosts []*Host, o Options) *Run {
 
 // Facts gathers the facts of every host.
 func (r *Run) Facts(ctx context.Context) []*Result {
-	r.visit(ctx, r.results, func(res *Result, _ func()) { res.Err = res.Host.hide(r.facts(ctx, res)) })
+	r.visit(ctx, r.results, func(res *Result, _ func()) { res.Err = r.hide(res, r.facts(ctx, res)) })
 	return r.results
 }
 
 // Plan plans every host.
 func (r *Run) Plan(ctx context.Context) []*Result {
-	r.visit(ctx, r.results, func(res *Result, _ func()) { res.Err = res.Host.hide(r.plan(ctx, res)) })
+	r.visit(ctx, r.results, func(res *Result, _ func()) { res.Err = r.hide(res, r.plan(ctx, res)) })
 	return r.results
 }
 
@@ -105,7 +105,7 @@ func (r *Run) Apply(ctx context.Context, onEvent func(*Host, engine.Event), onDo
 			defer r.events.Unlock()
 			onEvent(res.Host, ev)
 		})
-		res.Err = res.Host.hide(res.Err)
+		res.Err = r.hide(res, res.Err)
 		res.Applied = res.Err == nil
 		if !res.Applied && !r.options.KeepGoing {
 			stop() // before onDone tells anyone
@@ -138,6 +138,14 @@ func (r *Run) visit(ctx context.Context, results []*Result, do func(res *Result,
 			res.Err = fmt.Errorf("%w: %w", ErrNotStarted, context.Cause(ctx))
 		}
 	}
+}
+
+// hide is Host.Hide, unless the person running tend asked to see everything.
+func (r *Run) hide(res *Result, err error) error {
+	if r.options.Reveal {
+		return err
+	}
+	return res.Host.Hide(err)
 }
 
 func (r *Run) facts(ctx context.Context, res *Result) (err error) {

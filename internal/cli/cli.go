@@ -130,7 +130,7 @@ func (f *flags) addTarget(cmd *cobra.Command) {
 	cmd.Flags().StringArrayVar(&f.agentBins, "agent-binary", nil, "tend binary for a host platform: --agent-binary linux/arm64=./tend-arm64")
 }
 
-// addReveal adds --show-sensitive to a command that shows what.
+// addReveal adds --show-sensitive to a command that shows what then.
 func (f *flags) addReveal(cmd *cobra.Command, what string) {
 	cmd.Flags().BoolVar(&f.reveal, "show-sensitive", false, "show sensitive values "+what+"; only on a terminal")
 }
@@ -148,8 +148,8 @@ func (f *flags) checkReveal(json, saved bool) error {
 		return errors.New("--show-sensitive cannot be used with --json: a saved plan holds no sensitive values")
 	case saved:
 		return errors.New("--show-sensitive cannot be used with --plan: a saved plan holds no sensitive values")
-	case !isTerminal(os.Stdout):
-		return errors.New("--show-sensitive shows sensitive values only on a terminal, and the output is not one")
+	case !isTerminal(os.Stdout) || !isTerminal(os.Stderr): // which has the errors
+		return errors.New("--show-sensitive shows sensitive values only on a terminal, and the output or the errors go elsewhere")
 	}
 	return nil
 }

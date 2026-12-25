@@ -558,7 +558,7 @@ func logs(c *resource.Ctx, args ...string) string {
 	if out = strings.TrimSpace(out); err != nil || out == "" {
 		return ""
 	}
-	return ":\n" + out
+	return ":\n" + c.Shown(out)
 }
 
 func (container) Delete(c *resource.Ctx, s *containerSpec, _ struct{}) error {

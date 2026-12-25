@@ -46,7 +46,10 @@ type Engine struct {
 	Providers []provider.Binary
 	// OnEvent receives progress; it may be nil.
 	OnEvent func(Event)
-	// Reveal makes Plan give Plan.Clear as well.
+	// Reveal is set for a person who asked to see what is hidden, on a
+	// terminal: Plan gives Plan.Clear as well, and errors and events hide
+	// nothing. The plan itself, which an apply compares, and the state are the
+	// same as without it.
 	Reveal bool
 
 	// texts are the sensitive ones of a run, which nothing it says has.
@@ -55,15 +58,16 @@ type Engine struct {
 
 func (e *Engine) emit(ev Event) {
 	if e.OnEvent != nil {
-		ev.Message = e.texts.Hide(ev.Message)
+		ev.Message = e.saidText(ev.Message)
 		e.OnEvent(ev)
 	}
 }
 
 func (e *Engine) newCtx(ctx context.Context, current *string) *resource.Ctx {
 	return &resource.Ctx{
-		Context: resource.WithInterrupt(ctx),
-		DataDir: e.Store.DataDir(),
+		Context:    resource.WithInterrupt(ctx),
+		DataDir:    e.Store.DataDir(),
+		ShowOutput: e.Reveal,
 		Log: func(msg string) {
 			e.emit(Event{Kind: "log", Address: *current, Message: msg})
 		},
@@ -91,13 +95,13 @@ func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (_ *Plan, err error) 
 	if err != nil {
 		return nil, err
 	}
-	e, end, err := e.withProviders(st)
+	e, end, err := e.withProviders(g, st)
 	if err != nil {
 		return nil, err
 	}
 	defer end()
 	e.texts = secretTexts(g, st)
-	defer func() { err = e.texts.Error(err) }()
+	defer func() { err = e.said(err) }()
 	var current string
 	pl, err := e.plan(e.newCtx(ctx, &current), g, st)
 	if err == nil && e.Reveal {
@@ -138,13 +142,13 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 	if err != nil {
 		return nil, err
 	}
-	e, end, err := e.withProviders(st)
+	e, end, err := e.withProviders(g, st)
 	if err != nil {
 		return nil, err
 	}
 	defer end()
 	e.texts = secretTexts(g, st)
-	defer func() { err = e.texts.Error(err) }()
+	defer func() { err = e.said(err) }()
 	var current string
 	c := e.newCtx(ctx, &current)
 	pl, err := e.plan(c, g, st)

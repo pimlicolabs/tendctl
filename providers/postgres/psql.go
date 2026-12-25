@@ -41,13 +41,15 @@ func psql(c *resource.Ctx, port int, database, script string) (string, error) {
 	if err == nil {
 		return out, nil
 	}
-	err = psqlError{err}
+	if !c.ShowOutput {
+		err = psqlError{err}
+	}
 	if notInstalled(err) {
 		return "", fmt.Errorf("%w (port %d): PostgreSQL is not installed: %w", errNoServer, port, err)
 	}
 	// 2: psql could not connect, or lost the connection.
 	if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee.ExitCode() == 2 &&
-		(strings.Contains(err.Error(), "No such file or directory") || strings.Contains(err.Error(), "Connection refused")) {
+		(strings.Contains(resource.Printed(err), "No such file or directory") || strings.Contains(resource.Printed(err), "Connection refused")) {
 		return "", fmt.Errorf("%w (port %d): %w", errNoServer, port, err)
 	}
 	return "", err

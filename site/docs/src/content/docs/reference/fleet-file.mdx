@@ -311,6 +311,10 @@ what is not.
 `ssh`, `container`, `ssh_options` and `sudo_password` can be sensitive. The name of a
 host, `groups`, `config` and the names of variables can't: tend prints them.
 
+When one of the `ssh_options` is sensitive, or read with `env()`, and the connection
+fails, the error has ssh's exit status and none of what ssh printed. On a terminal,
+`tend plan` and `tend apply` show it with `--show-sensitive`.
+
 ## What tend does not print
 
 - `tend hosts` prints `(sensitive)` for a [sensitive value](#sensitive-values). With

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
@@ -23,7 +24,7 @@ func (e *Engine) providerHost() provider.Host {
 // config together with its resources.
 //
 // The caller holds the lock.
-func (e *Engine) withProviders(st *state.State) (_ *Engine, end func(), err error) {
+func (e *Engine) withProviders(g *graph.Graph, st *state.State) (_ *Engine, end func(), err error) {
 	host := e.providerHost()
 	with := *e
 	with.Registry = maps.Clone(e.Registry)
@@ -44,6 +45,7 @@ func (e *Engine) withProviders(st *state.State) (_ *Engine, end func(), err erro
 			return err
 		}
 		running = append(running, p)
+		p.HideOutput = e.hidesOutputOf(p.Types(), g, st)
 		for name, t := range p.Types() {
 			if with.Registry[name] == nil {
 				with.Registry[name] = t

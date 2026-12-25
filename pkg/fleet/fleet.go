@@ -66,8 +66,8 @@ type gives struct {
 type sshOptions struct {
 	args []string
 	lack string
-	// secrets are those of Host.secrets.
-	secrets []string
+	// hidden is set when one is sensitive or from the environment.
+	hidden bool
 }
 
 // Host is a host of a fleet file.
@@ -94,8 +94,10 @@ type Host struct {
 	// given.
 	secrets []string
 	// sshOptions are its own, then those of its groups. A container has none.
-	sshOptions   []string
-	sudoPassword *string // nil without one
+	// optionsHidden is set when any is hidden.
+	sshOptions    []string
+	optionsHidden bool
+	sudoPassword  *string // nil without one
 	// lacks says what keeps Target from reaching it, such as that ssh needs an
 	// environment variable that is not set, with its line of the fleet file.
 	lacks []string

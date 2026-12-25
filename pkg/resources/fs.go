@@ -713,20 +713,23 @@ type validateError struct {
 }
 
 func (e *validateError) Error() string {
+	if e.output == resource.OutputHidden {
+		return fmt.Sprintf("validate %s: %v %s%s", e.path, e.err, e.output, e.hint)
+	}
 	return fmt.Sprintf("validate %s: %v\n%s%s", e.path, e.err, e.output, e.hint)
 }
 
 func (e *validateError) Unwrap() error { return e.err }
 
 // concealOutput is err, from a write of the file at path, without what a
-// validate command printed when a resource hides the file: checkers quote the
-// lines they reject.
+// validate command printed when a resource hides the file, or this one holds a
+// sensitive value: checkers quote the lines they reject.
 func concealOutput(c *resource.Ctx, path string, err error) error {
 	var rejected *validateError
-	if !errors.As(err, &rejected) || !hidden(c, path) {
+	if !errors.As(err, &rejected) || rejected.output == "" || c.ShowOutput || !c.HideOutput && !hidden(c, path) {
 		return err
 	}
-	return &validateError{path: rejected.path, output: "what the command printed is not shown: it can quote the file, which a resource marks sensitive", hint: rejected.hint, err: rejected.err}
+	return &validateError{path: rejected.path, output: resource.OutputHidden, hint: rejected.hint, err: rejected.err}
 }
 
 // unnamedCopy is content in a file without a name, reached through its

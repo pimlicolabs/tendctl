@@ -293,14 +293,21 @@ func importCmd() *cobra.Command {
 			if err := f.pickOne(cmd); err != nil {
 				return err
 			}
+			// How a host of a fleet file is reached can be sensitive.
+			hide := func(err error) error {
+				if f.one != nil {
+					return f.one.Hide(err)
+				}
+				return err
+			}
 			t, g, err := prepare(cmd, &f)
 			if err != nil {
-				return err
+				return hide(err)
 			}
 			defer t.Close()
 			imported, err := t.Import(cmd.Context(), g, imp)
 			if err != nil {
-				return err
+				return hide(err)
 			}
 			for _, i := range imported {
 				if i.Pending {
