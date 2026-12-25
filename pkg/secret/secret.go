@@ -85,7 +85,7 @@ func urlParts(text string) []string {
 }
 
 // forms returns text as it is, and as errors and logs quote it: like Go, JSON,
-// a shell and a URL.
+// a shell, a URL and SQL.
 func forms(text string) []string {
 	quoted := strconv.Quote(text)
 	out := []string{text, quoted[1 : len(quoted)-1], strings.ReplaceAll(text, "'", `'\''`)}
@@ -98,7 +98,10 @@ func forms(text string) []string {
 	if enc.Encode(text) == nil {
 		out = append(out, strings.TrimSuffix(plain.String(), "\"\n")[1:])
 	}
-	return append(out, url.PathEscape(text), url.QueryEscape(text), (&url.URL{Path: text}).EscapedPath())
+	out = append(out, url.PathEscape(text), url.QueryEscape(text), (&url.URL{Path: text}).EscapedPath())
+	// A name, a string, and one that starts with E.
+	return append(out, strings.ReplaceAll(text, `"`, `""`), strings.ReplaceAll(text, "'", "''"),
+		strings.NewReplacer(`\`, `\\`, "'", "''").Replace(text))
 }
 
 // isIn reports whether text is in s, in any of its forms and without the white

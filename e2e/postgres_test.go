@@ -143,6 +143,23 @@ func TestPostgresRole(t *testing.T) {
 		}
 		h.sql("postgres", "drop database appdb")
 
+		// The statements that it shows have a sensitive name in SQL's quotes.
+		h.apply(h.graph(provider + install + role(app) + `
+postgres_role "odd" {
+  name       = sensitive("odd \"hunter2\"")
+  depends_on = [exec.postgresql]
+}
+`))
+		h.sql("postgres", `create database odddb owner "odd ""hunter2"""`)
+		out, err := h.tend(h.config(provider+install+role(app)), "plan", "--provider", "postgres="+providers["postgres"].Dir)
+		if err == nil || !strings.Contains(out, `REASSIGN OWNED BY "(sensitive)"`) || strings.Contains(out, "hunter2") {
+			t.Errorf("a role with a sensitive name: %v: %s", err, out)
+		}
+		h.sql("postgres", "drop database odddb")
+		if got := summary(h.apply(cfg(app))); got != "postgres_role.odd:delete" {
+			t.Errorf("got %s", got)
+		}
+
 		// Another name is another role.
 		if got := summary(h.apply(cfg(strings.Replace(app, `"app"`, `"app2"`, 1)))); got != "postgres_role.app:replace" {
 			t.Errorf("got %s", got)
@@ -236,6 +253,11 @@ func TestPostgresDatabase(t *testing.T) {
 		}
 		h.fails(second(`owner = "nobody"`), `role "nobody" does not exist`)
 		h.fails(second(`encoding = "nothing"`), "nothing is not a valid encoding name")
+		// psql quotes the statement, and cuts it where it likes.
+		err := akApplyErr(h, second(`encoding = "no'thing"`))
+		if err == nil || !strings.Contains(err.Error(), "no'thing is not a valid encoding name") || strings.Contains(err.Error(), "LINE ") {
+			t.Errorf("a wrong encoding: %v", err)
+		}
 		want(t, "after failed creates", about("tend2"), "")
 		want(t, "a database without attributes", summary(h.apply(second(""))), "postgres_database.second:create")
 		want(t, "its owner", h.sql("postgres", "select pg_get_userbyid(datdba) from pg_database where datname = 'tend2'"), "postgres")

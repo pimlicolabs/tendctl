@@ -80,6 +80,16 @@ func TestQuotedIsWithin(t *testing.T) {
 	}
 }
 
+// tend's own types write SQL, and show some of it.
+func TestHideSQL(t *testing.T) {
+	const name = `own'er"Sec\ret`
+	for _, s := range []string{`TO "own'er""Sec\ret";`, `= 'own''er"Sec\ret';`, `= E'own''er"Sec\\ret';`} {
+		if got := New(name).Hide(s); strings.Contains(got, "own") || strings.Contains(got, "ret") {
+			t.Errorf("%s: %s", s, got)
+		}
+	}
+}
+
 func TestAbove(t *testing.T) {
 	for _, c := range []struct {
 		path, secret string
