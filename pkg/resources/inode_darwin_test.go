@@ -91,7 +91,7 @@ func TestRefusals(t *testing.T) {
 	m := meta{Mode: "0644", Owner: "root", Group: "wheel"}
 	for path, want := range map[string]string{
 		"/tend-x":       "system volume is sealed",
-		"/usr/tend-x":   "(System Integrity Protection)",
+		"/usr/tend-x":   "macOS protects /usr from everybody, root too (System Integrity Protection)",
 		"/usr/bin/true": "(System Integrity Protection)",
 	} {
 		if err := writeFile(path, []byte("x"), m, nil, ""); err == nil || !strings.Contains(err.Error(), want) {

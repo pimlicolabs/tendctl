@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -119,7 +120,7 @@ func explained(err error, path string) error {
 	if os.Geteuid() != 0 {
 		return err
 	}
-	for _, p := range []string{path, dir} {
+	for _, p := range []string{path, filepath.Clean(dir)} {
 		var st unix.Stat_t
 		if unix.Lstat(p, &st) == nil && st.Flags&sipFlag != 0 {
 			return &refusal{err, "macOS protects " + p + " from everybody, root too (System Integrity Protection)"}

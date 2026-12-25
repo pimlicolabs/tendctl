@@ -25,7 +25,7 @@ type FileSpec struct {
 	Validate string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\". Where not only root can write the directory, %s is a copy that has no files beside it: the guide on files, Files in users' homes, has the rules."`
 	// Attributes has no omitempty: null (not managed) and [] (none set)
 	// differ.
-	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags, as chattr sets them: any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The file has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the file, then sets them again, and to remove it."`
+	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags of Linux, as chattr sets them (macOS has none of them): any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The file has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the file, then sets them again, and to remove it."`
 	Absent     bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure no file is at path: one that is there is deleted, whoever made it, and again if it comes back. A directory or symbolic link there is an error. Removing the resource then changes nothing."`
 
 	// decoded holds content_base64's bytes, set by Normalize.
