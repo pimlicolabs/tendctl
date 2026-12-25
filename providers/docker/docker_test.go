@@ -3,7 +3,10 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -215,6 +218,33 @@ func TestRunning(t *testing.T) {
 		if i.running() != tc.running || i.restarting() != tc.comesAndGo {
 			t.Errorf("%s: running %v, restarting %v", tc.name, i.running(), i.restarting())
 		}
+	}
+}
+
+func TestVolumeContents(t *testing.T) {
+	dir := t.TempDir()
+	check := func(driver, at string, options map[string]string, want string, wantSeen bool) {
+		t.Helper()
+		got, seen := contents(driver, at, options)
+		if strings.Join(got, ", ") != want || seen != wantSeen {
+			t.Errorf("%s at %s with %v: got %v, seen %t, want %s", driver, at, options, got, seen, want)
+		}
+	}
+	check("local", dir, nil, "", true)
+	if err := errors.Join(os.Mkdir(filepath.Join(dir, "base"), 0o700), os.WriteFile(filepath.Join(dir, "PG_VERSION"), nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	check("local", dir, nil, "PG_VERSION, base/", true)
+	check("local", dir, map[string]string{"type": "nfs"}, "", false)
+	check("rclone", dir, nil, "", false)
+	check("local", filepath.Join(dir, "gone"), nil, "", false)
+	for i := range maxTaken {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("x%02d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, _ := contents("local", dir, nil); len(got) != maxTaken+1 || got[maxTaken] != "and 2 more" {
+		t.Errorf("got %v", got)
 	}
 }
 

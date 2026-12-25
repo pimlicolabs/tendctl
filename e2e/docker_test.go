@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
@@ -113,6 +114,16 @@ func want(t *testing.T, what, got, want string) {
 	if got != want {
 		t.Errorf("%s: got %q, want %q", what, got, want)
 	}
+}
+
+// takes is what the plan says that the change of the resource at addr takes along.
+func takes(p *engine.Plan, addr string) string {
+	for _, ch := range p.Changes {
+		if ch.Address == addr {
+			return strings.Join(ch.Takes, ", ")
+		}
+	}
+	return "no change of " + addr
 }
 
 const dockerProvider = "provider \"docker\" {}\n"
@@ -621,15 +632,22 @@ docker_container "web" {
 		if !strings.Contains(p.Problems[0].Message, "The volume data holds data") {
 			t.Errorf("got %s", p.Problems[0].Message)
 		}
-		h.apply(h.graph(dockerProvider + removed("docker_volume.data", "delete")))
+		p = h.apply(h.graph(dockerProvider + removed("docker_volume.data", "delete")))
+		want(t, "what goes with the volume", takes(p, "docker_volume.data"), "f")
 		want(t, "what is left", h.sh("docker ps -aq; docker volume ls -q; docker network ls -q --filter name=app"), "")
+
+		// tend cannot look into one that is mounted with options.
+		h.apply(h.graph(dockerProvider + "docker_volume \"ram\" {\n  name = \"ram\"\n  options = { type = \"tmpfs\", device = \"tmpfs\" }\n}\n"))
+		p = h.apply(h.graph(dockerProvider + removed("docker_volume.ram", "delete")))
+		want(t, "what goes with a mounted one", takes(p, "docker_volume.ram"), "what is in it, which tend cannot list")
 
 		// An empty one needs no decision, and one from before is adopted.
 		h.sh("docker network create --label own=1 app")
 		want(t, "a network that was there", summary(h.apply(cfg("", "", ""))), "docker_network.app:create(adopt) docker_volume.data:create")
 		h.apply(cfg("internal = true", "", ""))
 		want(t, "labels tend does not manage", h.inspect("app", "{{.Labels}} {{.Internal}}"), "map[own:1] true")
-		h.apply(h.graph(dockerProvider + removed("docker_network.app", "delete")))
+		p = h.apply(h.graph(dockerProvider + removed("docker_network.app", "delete")))
+		want(t, "what goes with an empty one", takes(p, "docker_volume.data"), "")
 		want(t, "what is left", h.sh("docker volume ls -q; docker network ls -q --filter name=app"), "")
 	})
 }

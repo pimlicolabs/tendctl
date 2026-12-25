@@ -14,7 +14,7 @@ A named volume of the host's Docker Engine.
 
 Docker cannot change a volume, so the plan fails when one that is there has another driver, other options or other labels.
 
-Removing a volume that holds data needs an `on_remove`, which says whether to delete it.
+Removing a volume that holds data needs an `on_remove`, which says whether to delete it. The plan lists what is at the top of a volume that it deletes.
 
 The type is in the `docker` [provider](/docs/guides/providers/), which the
 config has to declare.
