@@ -131,7 +131,9 @@ together; `tend apply` asks once, then applies them. `--on web,db-1` picks group
 and hosts, `--parallel` says how many at a time (10), and after a host has failed
 no other is started unless `--keep-going` is given. A host's values win over its
 groups', and these over those of `all`; two groups that disagree are an error.
-A host that leaves a group loses what the group's config created there.
+A host that leaves a group loses what the group's config created there. A `hosts`
+block makes hosts from data, such as a JSON file that Terraform writes:
+`for_each = jsondecode(file("hosts.json"))`.
 
 Configs that are run this way can read `fleet.hosts`, `fleet.groups.<group>` and
 `fleet.host`: names, groups and values, but no facts of other hosts. `tend hosts`

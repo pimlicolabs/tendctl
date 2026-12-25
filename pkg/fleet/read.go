@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -20,12 +21,13 @@ import (
 
 var fileSchema = &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
 	{Type: "host", LabelNames: []string{"name"}},
+	{Type: "hosts"},
 	{Type: "group", LabelNames: []string{"name"}},
 	{Type: "locals"},
 }}
 
 // HostAttributes are the attributes of a host block, and GroupAttributes those of
-// a group block.
+// a group block. A hosts block has for_each besides those of a host block.
 var (
 	HostAttributes  = []string{"ssh", "container", "groups", "config", "vars", "ssh_options", "sudo_password"}
 	GroupAttributes = []string{"config", "vars"}
@@ -58,15 +60,34 @@ type reader struct {
 	// dir is where the paths in the file start.
 	dir string
 	// ctx is what expressions see.
-	ctx   *hcl.EvalContext
+	ctx *hcl.EvalContext
+	// about is the host that a hosts block is read for, or empty: its errors
+	// name it, since all hosts of the block are written on the same lines.
+	about string
 	diags hcl.Diagnostics
 }
 
-// block is a host or a group block and its attributes.
+// block is a host, a hosts or a group block and its attributes.
 type block struct {
 	*hcl.Block
-	name  string
+	name  string // empty for a hosts block
 	attrs hcl.Attributes
+}
+
+// declaration is a host or a group: a block with its name, or a hosts block with
+// that of one of its hosts.
+type declaration struct {
+	block
+	// each is what each stands for, or the zero value outside a hosts block.
+	each cty.Value
+}
+
+// kind is what d declares: a host or a group.
+func (d declaration) kind() string {
+	if d.Type == "group" {
+		return "group"
+	}
+	return "host"
 }
 
 // Load reads the fleet file at path. It connects to nothing. It always returns
@@ -95,19 +116,32 @@ func (r *reader) read() {
 	}
 	content, diags := file.Body.Content(fileSchema)
 	r.fail(diags...)
-	blocks := func(typ string, attributes []string) (out []block) {
+	var hosts, groups []block // each in the file's order
+	for _, b := range content.Blocks {
+		var name string
+		var attributes []string
+		switch b.Type {
+		case "host":
+			name, attributes = b.Labels[0], HostAttributes
+		case "hosts":
+			attributes = append([]string{forEach}, HostAttributes...)
+		case "group":
+			name, attributes = b.Labels[0], GroupAttributes
+		default:
+			continue
+		}
 		schema := &hcl.BodySchema{}
 		for _, name := range attributes {
 			schema.Attributes = append(schema.Attributes, hcl.AttributeSchema{Name: name})
 		}
-		for _, b := range content.Blocks.OfType(typ) {
-			body, diags := b.Body.Content(schema)
-			r.fail(diags...)
-			out = append(out, block{b, b.Labels[0], body.Attributes})
+		body, diags := b.Body.Content(schema)
+		r.fail(diags...)
+		if b.Type == "group" {
+			groups = append(groups, block{b, name, body.Attributes})
+		} else {
+			hosts = append(hosts, block{b, name, body.Attributes})
 		}
-		return out
 	}
-	hosts, groups := blocks("host", HostAttributes), blocks("group", GroupAttributes)
 	for _, d := range config.NumberTexts(file) {
 		// Its own text quotes the number, which can be a password.
 		d.Summary = "a number is written otherwise than it reads, as 0644 reads as 644: write it in quotes for text, or as it reads for the number"
@@ -117,7 +151,7 @@ func (r *reader) read() {
 	for _, b := range locals {
 		attrs, _ := b.Body.JustAttributes() // config.Locals reports what is wrong
 		for _, name := range slices.Sorted(maps.Keys(attrs)) {
-			r.checkReferences(attrs[name].Expr)
+			r.checkReferences(attrs[name].Expr, false)
 		}
 	}
 	if r.diags.HasErrors() {
@@ -130,21 +164,32 @@ func (r *reader) read() {
 		return
 	}
 	r.ctx = &hcl.EvalContext{Variables: map[string]cty.Value{"local": cty.ObjectVal(values)}, Functions: fns}
-	declared := map[string]block{}
+	var declarations []declaration
 	for _, b := range slices.Concat(groups, hosts) {
-		if prev, ok := declared[b.name]; ok {
-			if prev.Type == b.Type {
-				r.errorf(b.DefRange, "%s %q is already declared at %s", b.Type, b.name, line(prev.DefRange))
-			} else {
-				r.errorf(b.DefRange, "host %q has the name of the group declared at %s: --on could mean either", b.name, line(prev.DefRange))
+		if b.Type == "hosts" {
+			declarations = append(declarations, r.elements(b)...)
+		} else {
+			declarations = append(declarations, declaration{block: b})
+		}
+	}
+	declared := map[string]declaration{}
+	for _, d := range declarations {
+		if prev, ok := declared[d.name]; ok {
+			switch {
+			case prev.Block == d.Block:
+				r.errorf(d.attrs[forEach].Expr.Range(), "for_each has the host %q twice", d.name)
+			case prev.kind() == d.kind():
+				r.errorf(d.DefRange, "%s %q is already declared at %s", d.kind(), d.name, line(prev.DefRange))
+			default:
+				r.errorf(d.DefRange, "host %q has the name of the group declared at %s: --on could mean either", d.name, line(prev.DefRange))
 			}
 			continue
 		}
-		declared[b.name] = b
-		if b.Type == "group" {
-			r.group(b)
+		declared[d.name] = d
+		if d.Type == "group" {
+			r.group(d.block)
 		} else {
-			r.fleet.Hosts = append(r.fleet.Hosts, r.host(b))
+			r.fleet.Hosts = append(r.fleet.Hosts, r.declared(d))
 		}
 	}
 	if r.diags.HasErrors() {
@@ -157,7 +202,15 @@ func (r *reader) read() {
 	}
 }
 
-func (r *reader) fail(diags ...*hcl.Diagnostic) { r.diags = append(r.diags, diags...) }
+func (r *reader) fail(diags ...*hcl.Diagnostic) {
+	for _, d := range diags {
+		if r.about != "" {
+			quoteNothing(d) // which goes by the summary
+			d.Summary = r.about + ": " + d.Summary
+		}
+		r.diags = append(r.diags, d)
+	}
+}
 
 func (r *reader) errorf(rng hcl.Range, format string, args ...any) {
 	r.fail(&hcl.Diagnostic{Severity: hcl.DiagError, Summary: fmt.Sprintf(format, args...), Subject: &rng})
@@ -165,11 +218,26 @@ func (r *reader) errorf(rng hcl.Range, format string, args ...any) {
 
 func line(rng hcl.Range) string { return fmt.Sprintf("%s:%d", rng.Filename, rng.Start.Line) }
 
-// checkReferences reports a reference to anything but a local. It does not say
-// to what: a password without quotes is one. Once the locals are evaluated it
-// reports an undeclared one too, as config.Locals does within them.
-func (r *reader) checkReferences(expr hcl.Expression) bool {
+// checkReferences reports a reference to anything but a local, or with each,
+// for an expression that is evaluated for each host of a hosts block, to
+// each.key and each.value. It does not say to what: a password without quotes
+// is one. Once the locals are evaluated it reports an undeclared one too, as
+// config.Locals does within them.
+func (r *reader) checkReferences(expr hcl.Expression, each bool) bool {
 	for _, ref := range expr.Variables() {
+		if ref.RootName() == "each" {
+			if !each {
+				r.errorf(ref.SourceRange(), "each.key and each.value are known only in a hosts block, and not in its for_each")
+				return false
+			}
+			if len(ref) > 1 {
+				if name, ok := ref[1].(hcl.TraverseAttr); !ok || name.Name == "key" || name.Name == "value" {
+					continue
+				}
+			}
+			r.errorf(ref.SourceRange(), "each has only each.key, the name of the host, and each.value")
+			return false
+		}
 		if ref.RootName() != "local" || len(ref) < 2 {
 			r.errorf(ref.SourceRange(), "a fleet file can refer only to local.<name>, and text must be written in quotes")
 			return false
@@ -192,23 +260,96 @@ func (r *reader) group(b block) {
 
 func (r *reader) gives(b block) gives { return gives{r.dirs(b), r.values(b)} }
 
-// host reads a host block. What only reaching the host needs, such as an unset
-// variable in its password, is left to Host.Target, and what only its config
-// needs to Host.Config: neither concerns the other hosts.
-func (r *reader) host(b block) *Host {
+// forEach is the argument of a hosts block that says which hosts there are.
+const forEach = "for_each"
+
+// elements returns the hosts that a hosts block makes. What is wrong whatever
+// for_each holds is reported once, and there are none then.
+func (r *reader) elements(b block) []declaration {
+	a := b.attrs[forEach]
+	if a == nil {
+		r.errorf(b.DefRange, "a hosts block needs for_each: a map with a key for the name of each host, or a list of names")
+		return nil
+	}
+	ok := r.checkReferences(a.Expr, false)
+	for _, name := range HostAttributes {
+		if a := b.attrs[name]; a != nil {
+			ok = r.checkReferences(a.Expr, true) && ok
+		}
+	}
+	if !ok {
+		return nil
+	}
+	v, diags := a.Expr.Value(r.ctx)
+	if r.fail(diags...); diags.HasErrors() {
+		return nil
+	}
+	if !v.IsWhollyKnown() {
+		r.errorf(a.Expr.Range(), "for_each %s", newValue(v, a.Expr.Range()).needs())
+		return nil
+	}
+	keys, vals, err := config.ForEachItems(v)
+	if err != nil {
+		r.errorf(a.Expr.Range(), "for_each: %v", err)
+		return nil
+	}
+	var out []declaration
+	for i, key := range keys {
+		name := newValue(key, a.Expr.Range())
+		b.name = name.AsString()
+		if !validHostName(b.name) { // which is no name yet, so it can be a secret
+			r.errorf(name.Range, invalidHostName, name.quoted(b.name))
+			continue
+		}
+		out = append(out, declaration{b, cty.ObjectVal(map[string]cty.Value{"key": key, "value": vals[i]})})
+	}
+	// An object that is written with a key twice has only the last.
+	written := map[string]hcl.Range{}
+	for _, p := range r.pairs(a.Expr) {
+		if prev, ok := written[p.name]; ok && validHostName(p.name) {
+			r.errorf(p.key, "host %q is already declared at %s", p.name, line(prev))
+		}
+		written[p.name] = p.key
+	}
+	return out
+}
+
+const invalidHostName = "%s is not a valid host name: it cannot be empty, start with - or have a comma or white space in it"
+
+func validHostName(name string) bool {
+	return name != "" && !strings.HasPrefix(name, "-") && !strings.ContainsFunc(name, func(c rune) bool { return c == ',' || unicode.IsSpace(c) })
+}
+
+// declared reads the host that d declares.
+func (r *reader) declared(d declaration) *Host {
+	if d.each == cty.NilVal {
+		return r.host(d.block, d.LabelRanges[0])
+	}
+	outside := r.ctx
+	r.ctx = &hcl.EvalContext{Variables: map[string]cty.Value{"local": outside.Variables["local"], "each": d.each}, Functions: outside.Functions}
+	r.about = d.name
+	defer func() { r.ctx, r.about = outside, "" }()
+	return r.host(d.block, d.attrs[forEach].Expr.Range())
+}
+
+// host reads what b says of the host that b.name names. That is written at
+// name. What only reaching the host needs, such as an unset variable in its
+// password, is left to Host.Target, and what only its config needs to
+// Host.Config: neither concerns the other hosts.
+func (r *reader) host(b block, name hcl.Range) *Host {
 	h := &Host{Name: b.name, fleet: r.fleet}
 	if h.Name == all {
-		r.errorf(b.LabelRanges[0], "a host cannot be named all: that is the group every host is in")
+		r.errorf(name, "a host cannot be named all: that is the group every host is in")
 	}
-	if h.Name == "" || strings.HasPrefix(h.Name, "-") || strings.ContainsFunc(h.Name, func(c rune) bool { return c == ',' || unicode.IsSpace(c) }) {
-		r.errorf(b.LabelRanges[0], "%q is not a valid host name: it cannot be empty, start with - or have a comma or white space in it", h.Name)
+	if !validHostName(h.Name) {
+		r.errorf(name, invalidHostName, strconv.Quote(h.Name))
 	}
 
 	ssh, bySSH := r.attribute(b, "ssh")
 	container, byContainer := r.attribute(b, "container")
 	switch {
 	case bySSH && byContainer:
-		r.errorf(b.DefRange, "host %q has both ssh and container: it is reached one way", h.Name)
+		r.errorf(b.DefRange, "both ssh and container are set: a host is reached one way")
 	case byContainer:
 		h.Container = r.destination(h, "container", container)
 	case bySSH:
@@ -286,7 +427,7 @@ func (r *reader) attribute(b block, name string) (Value, bool) {
 // evaluate is attribute, with the marks of the value.
 func (r *reader) evaluate(b block, name string) (cty.Value, bool) {
 	a := b.attrs[name]
-	if a == nil || !r.checkReferences(a.Expr) {
+	if a == nil || !r.checkReferences(a.Expr, r.about != "") {
 		return cty.NilVal, false
 	}
 	v, diags := a.Expr.Value(r.ctx)
@@ -464,15 +605,30 @@ func finite(v cty.Value) bool {
 // nothing when it is not written as one, such as local.common.
 func (r *reader) valueRanges(expr hcl.Expression) map[string]hcl.Range {
 	out := map[string]hcl.Range{}
-	pairs, diags := hcl.ExprMap(expr)
-	if diags.HasErrors() {
-		return out
+	for _, p := range r.pairs(expr) {
+		out[p.name] = p.value
 	}
-	for _, p := range pairs {
-		key, _ := p.Key.Value(r.ctx) // evaluated without an error before
+	return out
+}
+
+// pair is an item of an object as it is written.
+type pair struct {
+	name       string
+	key, value hcl.Range
+}
+
+// pairs returns the items of an object that is evaluated without an error, or
+// nothing when it is not written as one.
+func (r *reader) pairs(expr hcl.Expression) (out []pair) {
+	written, diags := hcl.ExprMap(expr)
+	if diags.HasErrors() {
+		return nil
+	}
+	for _, p := range written {
+		key, _ := p.Key.Value(r.ctx)
 		key, _ = key.Unmark()
 		if key, err := convert.Convert(key, cty.String); err == nil && key.IsKnown() && !key.IsNull() {
-			out[key.AsString()] = p.Value.Range()
+			out = append(out, pair{key.AsString(), p.Key.Range(), p.Value.Range()})
 		}
 	}
 	return out

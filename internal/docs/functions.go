@@ -33,6 +33,7 @@ var functionExamples = map[string]string{
 	"format":         `format("%s:%d", "127.0.0.1", 8080)`,
 	"indent":         `indent(2, "first\nsecond")`,
 	"join":           `join(", ", ["curl", "git"])`,
+	"jsondecode":     `jsondecode("{\"port\": 8080, \"tags\": [\"web\", 1]}")`,
 	"jsonencode":     `jsonencode({ port = 8080, tls = true })`,
 	"keys":           `keys({ web = 8080, api = 9090 })`,
 	"length":         `length(["curl", "git"])`,

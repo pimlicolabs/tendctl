@@ -1,11 +1,14 @@
 // Package fleet reads a fleet file, an inventory of hosts and groups, and plans
 // and applies the config of each host side by side.
 //
-// The top-level blocks of a fleet file are `host "name" {}`, `group "name" {}`
-// and `locals {}`. Its expressions may refer to local.<name> and call the
-// functions that configs have. A host says how it is reached and which groups
-// it is in. A host and a group say which config directories they give, and the
-// values of their variables. Every host is in the group all.
+// The top-level blocks of a fleet file are `host "name" {}`, `hosts {}`,
+// `group "name" {}` and `locals {}`. Its expressions may refer to local.<name>
+// and call the functions that configs have. A hosts block makes a host for each
+// element of its for_each, as a host block with the same arguments would, and
+// its other expressions may refer to each.key and each.value too. A host says
+// how it is reached and which groups it is in. A host and a group say which
+// config directories they give, and the values of their variables. Every host is
+// in the group all.
 //
 // Hosts share nothing and have no order: each has its own connection, facts,
 // graph and plan, and what goes wrong with one leaves the others going. What a

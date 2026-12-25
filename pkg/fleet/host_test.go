@@ -75,6 +75,32 @@ func TestTarget(t *testing.T) {
 	}
 }
 
+// Each host of a hosts block is reached in its own way.
+func TestTargetOfMadeHosts(t *testing.T) {
+	write(t, map[string]string{"base/main.hcl": "", "hosts.json": `{
+		"a": {"ip": "10.0.0.1", "port": 22, "password": "pass-a"},
+		"b": {"ip": "10.0.0.2", "port": 2222, "password": null}
+	}`})
+	f := loaded(t, `hosts {
+  for_each      = jsondecode(file("hosts.json"))
+  config        = ["./base"]
+  ssh           = "root@${each.value.ip}"
+  ssh_options   = ["-p", each.value.port]
+  sudo_password = each.value.password
+}`)
+	for i, want := range []string{"root@10.0.0.1 -p 22 pass-a", "root@10.0.0.2 -p 2222 fallback"} {
+		at, err := f.Hosts[i].Target(Options{SudoPassword: "fallback"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := at.(*target.Remote)
+		ssh := r.Transport.(*target.SSH)
+		if got := ssh.Destination + " " + strings.Join(ssh.Options, " ") + " " + r.SudoPassword; got != want {
+			t.Errorf("%s: %s, want %s", f.Hosts[i].Name, got, want)
+		}
+	}
+}
+
 func TestConfig(t *testing.T) {
 	t.Setenv("VERSION", "")
 	os.Unsetenv("VERSION")
@@ -199,6 +225,50 @@ host "db-1" { container = "s3cret" }`)
 		if got := (Value{Value: object}).json(); got != want || strings.Contains(got, secret) {
 			t.Errorf("%s: %s, want %s", f.Hosts[i].Name, got, want)
 		}
+	}
+}
+
+// A config sees no difference between hosts that are written and those that a
+// hosts block makes.
+func TestObjectOfMadeHosts(t *testing.T) {
+	write(t, map[string]string{
+		"base/main.hcl": "variable \"ip\" {}\nfile \"peers\" {\n for_each = fleet.groups.web\n path = \"/${each.key}\"\n content = \"${fleet.host.name} ${var.ip} ${each.value.vars.ip} ${join(\" \", keys(fleet.hosts))}\"\n}",
+		"hosts.json":    `{"web-1": {"ip": "10.0.0.1", "groups": ["web"]}, "web-2": {"ip": "10.0.0.2", "groups": ["web"]}}`,
+	})
+	const groups = "group \"all\" { config = [\"./base\"] }\ngroup \"web\" {}\nhost \"db-1\" { vars = { ip = \"10.0.0.3\" } }\n"
+	written := loaded(t, groups+`host "web-1" {
+  groups = ["web"]
+  vars   = { ip = "10.0.0.1" }
+}
+host "web-2" {
+  groups = ["web"]
+  vars   = { ip = "10.0.0.2" }
+}`)
+	made := loaded(t, groups+`hosts {
+  for_each = jsondecode(file("hosts.json"))
+  groups   = each.value.groups
+  vars     = { ip = each.value.ip }
+}`)
+	for i, h := range made.Hosts {
+		if got, want := (Value{Value: made.object(h)}).json(), (Value{Value: written.object(written.Hosts[i])}).json(); got != want {
+			t.Errorf("%s: %s, want %s", h.Name, got, want)
+		}
+		for _, fs := range []*facts.Facts{testFacts, nil} {
+			res, diags := h.Config(fs, nil)
+			if diags.HasErrors() {
+				t.Fatalf("%s: %s", h.Name, printed(t, res, diags))
+			}
+			var paths []string
+			for _, r := range res.Graph.Resources {
+				paths = append(paths, r.Address())
+			}
+			if got := strings.Join(paths, " "); got != `file.peers["web-1"] file.peers["web-2"]` {
+				t.Errorf("%s: %s", h.Name, got)
+			}
+		}
+	}
+	if hosts, err := made.Select([]string{"web"}); err != nil || len(hosts) != 2 || hosts[0].Name != "web-1" {
+		t.Errorf("--on web: %v %v", hosts, err)
 	}
 }
 

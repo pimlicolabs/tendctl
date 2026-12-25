@@ -611,6 +611,79 @@ c  c
 	}
 }
 
+// The commands take the hosts that a hosts block makes as they take others.
+func TestMadeHosts(t *testing.T) {
+	t.Setenv("TOKENS", `{"web-1": "s3cret-1", "web-2": "s3cret-2"}`)
+	const ugly = `group "web" {}
+hosts {
+  for_each = jsondecode(file("hosts.json"))
+  ssh = "root@${each.value.ip}"
+  sudo_password = each.value.password
+  groups = each.value.groups
+  config = ["./base"]
+  vars = { text = each.value.ip }
+}
+hosts {
+  for_each = jsondecode(env("TOKENS"))
+  ssh = each.value
+  config = ["./base"]
+  vars = { text = each.value }
+}`
+	path := inFleet(t, strings.ReplaceAll(ugly, `"TOKENS"`, `"TEND_TEST_UNSET"`))
+	t.Chdir(filepath.Dir(path))
+	write := func(name, text string) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("hosts.json", `{"db-2": {"ip": "10.0.0.2", "password": "hunter2", "groups": []}, "db-1": {"ip": "10.0.0.1", "password": "hunter2", "groups": ["web"]}}`)
+	run := func(want, wantErr string, args ...string) {
+		t.Helper()
+		out, stderr, err := runTend(t, args...)
+		if err != nil {
+			stderr += err.Error()
+		}
+		if out != want || stderr != wantErr {
+			t.Errorf("%s:\n%s%s\nwant\n%s%s", args, out, stderr, want, wantErr)
+		}
+	}
+	run("", "Error: fleet.hcl:11: for_each needs the environment variable TEND_TEST_UNSET, which is not set\n\nthe fleet file has errors", "hosts", "-f", "fleet.hcl")
+	write("fleet.hcl", ugly)
+	run("fleet.hcl\n", "", "fmt", "-f", "fleet.hcl")
+	if got, err := os.ReadFile("fleet.hcl"); err != nil || !strings.Contains(string(got), "\n  for_each      = jsondecode(file(\"hosts.json\"))\n  ssh           = \"root@${each.value.ip}\"\n") {
+		t.Errorf("formatted: %v\n%s", err, got)
+	}
+	run(`db-1   root@10.0.0.1           all, web
+db-2   root@10.0.0.2           all
+web-1  (from the environment)  all
+web-2  (from the environment)  all
+`, "", "hosts", "-f", "fleet.hcl")
+	run(`db-1  root@10.0.0.1
+  groups  all, web
+
+  config  base/   db-1
+
+  vars    text = "10.0.0.1"
+            db-1, fleet.hcl:8
+
+web-2  (from the environment)
+  groups  all
+
+  config  base/   web-2
+
+  vars    text = (from the environment)
+            web-2, fleet.hcl:14
+`, "", "hosts", "-f", "fleet.hcl", "--on", "web-2,web")
+	run("The fleet is valid: 4 hosts.\n", "", "validate", "-f", "fleet.hcl")
+	write("base/main.hcl", "variable \"text\" { type = number }\n")
+	const wrong = ": variable \"text\" must be number: a number is required\n\n"
+	const hidden = ": variable \"text\" must be number: its value was read from the environment, and is not shown\n\n"
+	run("", "db-1:\n  Error: fleet.hcl:8: db-1"+wrong+"db-2:\n  Error: fleet.hcl:8: db-2"+wrong+
+		"web-1:\n  Error: fleet.hcl:14: web-1"+hidden+"web-2:\n  Error: fleet.hcl:14: web-2"+hidden+
+		"4 of 4 hosts failed: db-1, db-2, web-1, web-2", "validate", "-f", "fleet.hcl")
+}
+
 // inFleet writes a fleet file with a base directory next to it, and returns its
 // path.
 func inFleet(t *testing.T, hosts string) string {

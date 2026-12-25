@@ -229,6 +229,28 @@ func TestListingErrors(t *testing.T) {
 	}
 }
 
+func TestJSONDecode(t *testing.T) {
+	const text = `{"name": "a", "ports": [80, "x", null], "on": true, "none": {}}`
+	got, err := call("", "jsondecode", cty.StringVal(text))
+	want := cty.ObjectVal(map[string]cty.Value{
+		"name": cty.StringVal("a"), "on": cty.True, "none": cty.EmptyObjectVal,
+		"ports": cty.TupleVal([]cty.Value{cty.NumberIntVal(80), cty.StringVal("x"), cty.NullVal(cty.DynamicPseudoType)}),
+	})
+	if err != nil || !got.RawEquals(want) {
+		t.Errorf("%#v %v", got, err)
+	}
+	// A key that is there twice would drop a host without a word.
+	for _, text := range []string{"", "{", "{} x", "{}}", `{"a": 1, "a": 2}`, `[{"a": {"b": 1, "b": 1}}]`} {
+		if v, err := call("", "jsondecode", cty.StringVal(text)); err == nil {
+			t.Errorf("%q: %#v", text, v)
+		}
+	}
+	// An unknown text, as that of an unset variable while a config is checked.
+	if v, err := call("", "jsondecode", cty.UnknownVal(cty.String)); err != nil || v.IsKnown() {
+		t.Errorf("unknown: %#v %v", v, err)
+	}
+}
+
 func TestFileFunctions(t *testing.T) {
 	dir := tree(t, "d:d", "f:text")
 	all := make([]byte, 256)
