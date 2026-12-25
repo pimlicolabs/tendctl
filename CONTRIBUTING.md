@@ -110,7 +110,9 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   the home (rustup's cargo, pnpm); no attribute says where one is.
 - One apply installs the tool and what needs it. So while the tool is missing
   (`resource.CommandMissing`), `Read` goes by the thing's files, and reports absent when
-  they show nothing: what it misses, tend would take for its own and delete unasked.
+  they show nothing. What only the tool or its daemon can tell, such as a role of a
+  PostgreSQL that is down, it reports absent with `Ctx.Unseen`: tend then adopts what
+  `Create` finds. Without that, tend would take it for its own and delete it unasked.
   `Desired` gives `"<what> (not installed yet)"` for a value it cannot know. `Create`
   fails.
 - `Read` and `Desired` change nothing, also not through a tool that makes directories.

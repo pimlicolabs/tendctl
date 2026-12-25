@@ -199,9 +199,16 @@ type item struct {
 	imp      *resource.Import
 	claim    any
 	unmarked bool
-	// ownership is what the record gets. For one created after deleteFirst
-	// was deleted, apply decides: what is left there then is adopted.
+	// ownership is what the record gets, by what the plan saw. For one created
+	// after deleteFirst was deleted, apply decides: what is left there then is
+	// adopted.
 	ownership state.Ownership
+	// found is what the record gets instead when the plan saw nothing there
+	// and Create does. What an earlier resource in the run brought into being,
+	// such as a unit that a package installs, is tend's own. What the plan
+	// could not look for (resource.Ctx.Unseen) is adopted, and a resource that
+	// is made again stays what it was.
+	found state.Ownership
 	// movedFrom is the address of a record this resource takes over: same
 	// type and identity, at an address that left the config or now has
 	// another identity.
@@ -510,13 +517,14 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		deletes := prior != nil && !forgets(prior) && !e.wasAbsent(prior)
 		keeps := deletes && holds[names.records[prior]]
 		if deletes && !keeps {
-			it.live, it.exists = nil, false
+			it.live, it.exists, c.Unseen = nil, false, false
 		} else if it.live, it.exists, err = it.typ.Read(c, it.spec); err != nil {
 			if keeps {
 				err = fmt.Errorf("%w: %s leaves the config, but what is forgotten in %s keeps it", err, prior.Address, prior.ID)
 			}
 			return nil, fmt.Errorf("%s: read: %w", addr, err)
 		}
+		unseen := !it.exists && c.Unseen
 		if !it.exists {
 			if err := match(c, it, p); err != nil {
 				return nil, fmt.Errorf("%s: %w", addr, err)
@@ -536,9 +544,12 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		imports := it.exists && !it.setting && it.imp != nil
 		wasSetting := it.continues() && e.isSetting(c, it.rec)
 		takesOver := adopts && (!it.continues() || wasSetting) && madeFilesOf(c, it, links, made)
-		it.ownership = state.Owned
+		it.ownership, it.found = state.Owned, state.Owned
 		if adopts && !imports && !takesOver {
 			it.ownership = state.Adopted
+		}
+		if unseen && !it.setting && !it.typ.NeedsImport() && it.imp == nil {
+			it.found = state.Adopted
 		}
 
 		switch {
@@ -566,8 +577,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			// until now, whose ownership begins here.
 			adopting := it.ownership == state.Adopted && wasSetting
 			importing := it.claim != nil || (imports && it.rec.Ownership == state.Adopted)
-			if it.exists && !it.setting && !wasSetting && !importing {
-				it.ownership = it.rec.Ownership
+			if !it.setting && !wasSetting && !importing {
+				it.found = it.rec.Ownership
+				if it.exists {
+					it.ownership = it.rec.Ownership
+				}
 			}
 			was, now, existed := readSince(c, it, kept, declared)
 			if !it.exists && !existed {

@@ -543,11 +543,13 @@ func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item,
 	}
 	existed := before != nil
 	// Ownership follows the plan: what existed when the plan was made
-	// is adopted, and what an earlier resource in this run brought
-	// into being, such as a unit a package installs, is owned. When a
-	// record was deleted first, what was there after that is not
-	// tend's, such as the directory an archive was extracted into.
+	// is adopted. When a record was deleted first, what was there after
+	// that is not tend's, such as the directory an archive was extracted
+	// into.
 	own := it.ownership
+	if existed && !it.exists {
+		own = it.found
+	}
 	if it.deleteFirst != nil && existed && !it.setting && !t.NeedsImport() && it.imp == nil {
 		own = state.Adopted
 	}
@@ -559,6 +561,9 @@ func (e *Engine) create(c *resource.Ctx, st *state.State, pl *planned, it *item,
 	// that leads to what is not the record's.
 	if existed && it.change.Action == Replace && it.deleteFirst == nil && realID(t, it.spec, it.id) == pl.plan.names.records[it.rec] && !linkedOver(t, it.rec) {
 		own, data = it.rec.Ownership, it.rec.Data
+	}
+	if own == state.Adopted && !it.change.Adopt && it.rec == nil {
+		c.Logf("%s was there already, which the plan could not see: adopted", it.id)
 	}
 	changed[addr] = true
 	// What it found can differ from what the plan did.

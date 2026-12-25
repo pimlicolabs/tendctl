@@ -118,7 +118,8 @@ func (network) live(c *resource.Ctx, name string) (o networkObserved, exists boo
 func (t network) Read(c *resource.Ctx, s *networkSpec) (networkObserved, bool, error) {
 	o, exists, err := t.live(c, s.Name)
 	if errors.Is(err, errNoDocker) {
-		return o, false, nil // the same apply can install or start it
+		c.Unseen = true // the same apply can install or start it
+		return o, false, nil
 	}
 	// What the spec leaves to Docker is not observed.
 	if s.Subnet == "" {

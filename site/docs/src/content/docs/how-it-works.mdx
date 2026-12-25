@@ -79,6 +79,10 @@ tend adopts only what it can recognize for certain: the file at a path, the
 package or the user of a name. It keeps no copy of what it changes, so the diff
 in the plan is the place to see what would be lost.
 
+When a plan can't look, because the server that a thing lives in is down, tend decides
+once the apply has started it: a PostgreSQL role that is there by then is adopted, and
+the apply says so.
+
 A file that tend made, and no one changed since, stays tend's when another
 resource takes it over: the text of a `file` that moves into the `unit_file` of
 a service, for example.

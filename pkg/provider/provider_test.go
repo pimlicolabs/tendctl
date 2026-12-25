@@ -251,6 +251,7 @@ type readerObserved struct {
 func (readerImpl) DeleteLast()             {}
 func (readerImpl) ID(s *readerSpec) string { return "reader" }
 func (readerImpl) Read(c *resource.Ctx, s *readerSpec) (readerObserved, bool, error) {
+	c.Unseen = true
 	return readerObserved{}, false, nil
 }
 func (readerImpl) Desired(c *resource.Ctx, s *readerSpec) (readerObserved, error) {
@@ -465,5 +466,24 @@ func TestOpenRelease(t *testing.T) {
 		if _, err := OpenRelease("fake", write(schema)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("protocol %d: got %v, want %q", protocol, err, want)
 		}
+	}
+}
+
+// TestUnseen: a Read that could not look says so over the protocol, and the next
+// one that could does not.
+func TestUnseen(t *testing.T) {
+	typ, c := startThing(t)
+	p, err := start(os.Args[0], "abc", c.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	file := filepath.Join(t.TempDir(), "file")
+	reader := p.Types()["fake_reader"]
+	if _, exists, err := reader.Read(c, decode(t, reader, map[string]any{"file": file})); exists || err != nil || !c.Unseen {
+		t.Errorf("exists %v, unseen %v, %v", exists, c.Unseen, err)
+	}
+	if _, exists, err := typ.Read(c, decode(t, typ, map[string]any{"path": file})); exists || err != nil || c.Unseen {
+		t.Errorf("exists %v, unseen %v, %v", exists, c.Unseen, err)
 	}
 }

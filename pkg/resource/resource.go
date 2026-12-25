@@ -84,6 +84,11 @@ type Ctx struct {
 	// apply has made every resource: a failure before that does not forget
 	// that it is tend's, and the next apply runs the Delete again.
 	Left bool
+	// Unseen is set by a Read that reports the resource absent because it
+	// cannot look, as when the server that has it does not run: an earlier
+	// resource of the same apply can start that. What Create then finds was
+	// there before tend, which adopts it.
+	Unseen bool
 	// Started is set by an Update, or by a Create that finds the resource
 	// there, that began the resource anew after all it depends on: it started
 	// the service, or installed the package again. The resource then has what
@@ -816,7 +821,10 @@ func (t *Type) Decode(raw json.RawMessage) (any, error) { return t.decode(raw) }
 func (t *Type) ID(spec any) string { return t.id(spec) }
 
 // Read observes the live resource.
-func (t *Type) Read(c *Ctx, spec any) (map[string]any, bool, error) { return t.read(c, spec) }
+func (t *Type) Read(c *Ctx, spec any) (map[string]any, bool, error) {
+	c.Unseen = false
+	return t.read(c, spec)
+}
 
 // Desired returns the observation a converged resource has.
 func (t *Type) Desired(c *Ctx, spec any) (map[string]any, error) { return t.desired(c, spec) }
