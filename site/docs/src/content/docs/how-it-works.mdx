@@ -191,7 +191,7 @@ Plan: 1 to move.
 An [`exec`](/docs/reference/resources/exec/) is no thing on the host, so tend knows it
 by its name in the config. Whatever you change in it, it stays the same one: `undo`
 does not run, and the command runs only when the `unless` or `creates` that it has now
-says so. The plan shows what you changed, and when nothing is left to run:
+says so. The plan shows what you changed, and whether the command runs:
 
 ```text
 Changes:
@@ -201,6 +201,13 @@ Changes:
 Plan: 1 to update.
 ```
 
+An edit that leaves nothing to do fires no triggers.
+
 A renamed `exec` is recognized by its check: the same `unless` or `creates`, `user` and
 `env`. Change these in another apply than the name, or tend takes it for a new one and
 runs the `undo` of the old.
+
+Only a name that is new in the config is looked up so. When an `exec` gets the name of
+another one, that other one was edited, and the `undo` of the name that is gone runs. So
+key a `for_each` by what each `exec` is for, such as the user, and not by its place in a
+list: when the first of three goes, the third key is the one that leaves.

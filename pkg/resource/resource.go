@@ -343,8 +343,9 @@ type MultiTriggered[S any] interface {
 // replaced, plans show which of them changed, and two can have the same ones. When
 // what it is now to be is not there (Read), Create makes it.
 //
-// Its ID only tells that a resource at a new address is one that was renamed: the
-// one with the same ID whose address left the config. Nothing shows it.
+// Its ID stands for what Read asks. It tells that a resource at a new address is one
+// that was renamed: the one with the same ID whose address left the config. Nothing
+// shows it.
 type KnownByAddress interface{ KnownByAddress() }
 
 // DeleteBeforeReplace marks a type whose old and new identities can overlap

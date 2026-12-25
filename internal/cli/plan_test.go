@@ -87,25 +87,28 @@ No changes: the host matches the config.
 func TestRenderByAddress(t *testing.T) {
 	script := "#!/bin/bash\nset -euo pipefail\nfor user in ann bob carol; do create $user; done\n"
 	var out strings.Builder
-	renderPlan(&out, &engine.Plan{Changes: []engine.Change{
+	renderPlan(&out, &engine.Plan{Drift: []engine.Drift{{Address: "exec.d", ID: "exec.d", Gone: true, Reason: "its unless fails"}}, Changes: []engine.Change{
 		{Address: "exec.new", ID: "exec.new", Action: engine.Create, Setting: true, Diff: []engine.FieldDiff{{Attr: "command", New: "x"}}},
 		{Address: "exec.a", ID: "exec.a", Action: engine.Update, Recorded: true, Diff: []engine.FieldDiff{{Attr: "unless", Old: "test -e /a", New: "test -e /a && true"}, {Attr: "undo", New: "rm /a"}}},
 		{Address: "exec.b", ID: "exec.b", Action: engine.Update, Diff: []engine.FieldDiff{{Attr: "command", Old: script + "echo one", New: script + "echo two"}}},
 		{Address: "exec.c", ID: "exec.c", Action: engine.Update, Recorded: true, TriggeredBy: []string{"file.f"}, Diff: []engine.FieldDiff{{Attr: "undo", Old: "a", New: "b"}}},
-		{Address: "exec.d", ID: "exec.d", Action: engine.Create, Diff: []engine.FieldDiff{{Attr: "unless", Old: "a", New: "b"}}},
+		{Address: "exec.d", ID: "exec.d", Action: engine.Create, Diff: []engine.FieldDiff{{Attr: "env", New: map[string]any{"A": "b"}}}},
 		{Address: "exec.e", ID: "exec.e", Action: engine.Delete, Ownership: state.Owned},
 	}})
-	want := `Changes:
+	want := `Changed outside tend since the last apply:
+  ~ exec.d: its unless fails
+
+Changes:
   + exec.new
   ~ exec.a, nothing to do on the host
       unless: "test -e /a" → "test -e /a && true"
       undo: (none) → "rm /a"
-  ~ exec.b
+  ~ exec.b, runs its command
       command: "...e $user; done\necho one" → "...e $user; done\necho two"
   ~ exec.c, also triggered by file.f
       undo: "a" → "b"
   + exec.d
-      unless: "a" → "b"
+      env: (none) → {"A":"b"}
   - exec.e, owned: deleted
 
 Plan: 2 to create, 3 to update, 1 to delete.

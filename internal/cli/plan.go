@@ -321,8 +321,12 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 			line += ": " + removal(c.Action, c.Setting)
 		case c.Action == engine.Trigger:
 			line += ", " + triggered(c)
-		case c.Recorded && len(c.TriggeredBy) == 0:
-			line += ", nothing to do on the host"
+		case c.Recorded:
+			if len(c.TriggeredBy) == 0 {
+				line += ", nothing to do on the host"
+			}
+		case c.Action == engine.Update && c.ID == c.Address: // an exec
+			line += ", runs its command"
 		}
 		if c.Absent && c.Action != engine.Move {
 			if len(c.Diff)+len(c.Takes) > 0 {
@@ -341,10 +345,11 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 		if len(c.Takes) > 0 {
 			fmt.Fprintf(w, "      takes along: %s\n", strings.Join(c.Takes, ", "))
 		}
-		if showsDiff(c) {
+		shows := showsDiff(c, p.Drift)
+		if shows {
 			renderDiff(w, c.Diff)
 		}
-		renderContent(w, c, showsDiff(c) || revealed[c.Address])
+		renderContent(w, c, shows || revealed[c.Address])
 	}
 	var counts []string
 	for _, a := range []engine.Action{engine.Create, engine.Update, engine.Replace, engine.Delete, engine.Forget, engine.Undecided, engine.Trigger, engine.Move, engine.Import} {
@@ -401,9 +406,9 @@ func removal(a engine.Action, setting bool) string {
 
 // showsDiff reports whether a change's diff is against what is on the host,
 // not the whole of something new.
-func showsDiff(c engine.Change) bool {
-	if c.ID == c.Address { // its diff is against the config of the last apply
-		return c.Action == engine.Update || slices.ContainsFunc(c.Diff, func(d engine.FieldDiff) bool { return d.Old != nil })
+func showsDiff(c engine.Change, drift []engine.Drift) bool {
+	if c.ID == c.Address { // its diff is against the config of the last apply, if any
+		return c.Action == engine.Update || slices.ContainsFunc(drift, func(d engine.Drift) bool { return d.Address == c.Address })
 	}
 	return c.Action == engine.Update || c.Adopt || c.Import || c.Setting && c.Action == engine.Create
 }

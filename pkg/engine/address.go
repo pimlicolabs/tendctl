@@ -90,6 +90,21 @@ func moveDue(st *state.State, to, typ, addr string) {
 	}
 }
 
+// undoneBefore reports whether a resource that leaves the config is, by its ID, what
+// the config changed the item to: it is undone first, so the item is to be made
+// again although it is there when the plan is made.
+func undoneBefore(it *item, removals map[*state.Record]Change) bool {
+	for rec, ch := range removals {
+		if rec.Type != it.res.Type || ch.Action != Delete || ch.Setting {
+			continue
+		}
+		if was, err := it.typ.Decode(rec.Spec); err == nil && it.typ.ID(was) == it.typ.ID(it.spec) {
+			return true
+		}
+	}
+	return false
+}
+
 // specChange returns the attributes that the config changed since the last apply,
 // or all that it sets when there was none, for a resource.KnownByAddress type: a
 // plan has nothing else that says what such a resource is.

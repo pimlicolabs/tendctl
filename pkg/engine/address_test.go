@@ -118,6 +118,17 @@ func TestExecEditedAsksAgain(t *testing.T) {
 	x.step("new", first, "exec.clean:create exec.x:create", "run one, run a")
 	second := strings.Replace(src("two", unless("a", " && true")), "touch DIR/two", "touch DIR/two; rm -f DIR/a", 1)
 	x.step("again", second, "exec.clean:update exec.x:update", "run two, run a")
+
+	// But not when only the command changed: that of an exec that did not change is
+	// not asked either.
+	third := strings.NewReplacer("touch DIR/two", "touch DIR/three; rm -f DIR/a", "/two", "/three", "undo a", "undo a twice").Replace(src("two", unless("a", " && true")))
+	p := x.apply("only its undo", third)
+	if got := actions(p); got != "exec.clean:update exec.x:update" || !p.Changes[1].Recorded {
+		t.Errorf("plan %s", got)
+	}
+	if got := x.ran(); got != "run two" {
+		t.Errorf("ran %q", got)
+	}
 }
 
 // Two execs can have the same check, as those that only run when triggered have.
@@ -149,6 +160,17 @@ func TestExecRenamed(t *testing.T) {
 	both := `unless = "true"` + "\nlifecycle { on_remove = \"delete\" }"
 	x.step("two", x.exec("a", "a", both)+x.exec("b", "b", both), "exec.a:create(adopt) exec.b:create(adopt)", "")
 	x.step("the second renamed", x.exec("c", "b", both), "exec.a:delete exec.c:move", "undo a")
+}
+
+// A name that the config had already goes on with its own exec, whatever that is
+// now: the undo of the name that is gone runs, which the plan says.
+func TestExecNameTaken(t *testing.T) {
+	x := newExecs(t)
+	x.step("new", x.exec("x", "a", unless("a", ""))+x.exec("y", "b", unless("b", "")), "exec.x:create exec.y:create", "run a, run b")
+	p := x.step("the first goes, the second gets its name", x.exec("x", "b", unless("b", "")), "exec.y:delete exec.x:update", "undo b, run b")
+	if p.Changes[1].Recorded {
+		t.Error("the plan says that nothing runs")
+	}
 }
 
 // What is owed to an exec follows it to its new name.

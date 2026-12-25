@@ -933,6 +933,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		now := see(c, t, rec.Spec)
 		return !e.wasAbsent(rec) && (now.exists || !now.known)
 	}
+	for _, it := range items {
+		if it.change != nil && it.change.Recorded && undoneBefore(it, removals) {
+			it.change.Recorded, it.recreate = false, true
+		}
+	}
 	for i, it := range items {
 		it.at = i
 		for _, rec := range steps[i] {
