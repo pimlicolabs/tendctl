@@ -18,6 +18,7 @@ import (
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 
 	"github.com/pimlicolabs/tendctl/pkg/config"
+	"github.com/pimlicolabs/tendctl/pkg/secret"
 )
 
 // fromEnv marks a value that was read from the environment variable name. The
@@ -35,7 +36,7 @@ func functions(dir string) map[string]function.Function {
 	fns := config.Functions(dir, true)
 	// In this map, since templates call functions through it.
 	for name, f := range fns {
-		fns[name] = discreet(f)
+		fns[name] = config.Wrap(f, hideArguments, func(v cty.Value) cty.Value { return v })
 	}
 	fns["env"] = function.New(&function.Spec{
 		Params: []function.Parameter{{Name: "name", Type: cty.String, AllowMarked: true, AllowUnknown: true}},
@@ -59,40 +60,13 @@ func functions(dir string) map[string]function.Function {
 	return fns
 }
 
-// discreet returns f with errors that show nothing read from the environment.
-// An error can quote any argument, as that of a missing file does its path.
-func discreet(f function.Function) function.Function {
-	// f itself deals with every kind of argument.
-	open := func(p function.Parameter) function.Parameter {
-		p.AllowMarked, p.AllowUnknown, p.AllowNull, p.AllowDynamicType = true, true, true, true
-		return p
-	}
-	spec := &function.Spec{
-		Type: func(args []cty.Value) (cty.Type, error) {
-			typ, err := f.ReturnTypeForValues(args)
-			return typ, hideArguments(err, args)
-		},
-		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
-			v, err := f.Call(args)
-			return v, hideArguments(err, args)
-		},
-	}
-	for _, p := range f.Params() {
-		spec.Params = append(spec.Params, open(p))
-	}
-	if p := f.VarParam(); p != nil {
-		rest := open(*p)
-		spec.VarParam = &rest
-	}
-	return function.New(spec)
-}
-
 // hideArguments returns the error of a call with args without what is from the
 // environment in it. That of a template has the errors in the template, which
-// can read the environment itself.
-func hideArguments(err error, args []cty.Value) error {
-	if err == nil {
-		return nil
+// can read the environment itself. The functions of configs hide what is
+// sensitive.
+func hideArguments(args []cty.Value, err error) error {
+	if slices.ContainsFunc(args, config.IsSensitive) {
+		return err
 	}
 	if slices.ContainsFunc(args, cty.Value.ContainsMarked) {
 		return errors.New("an argument was read from the environment, and is not shown")
@@ -107,10 +81,16 @@ func hideArguments(err error, args []cty.Value) error {
 
 // newValue takes the marks off v, which is written at rng.
 func newValue(v cty.Value, rng hcl.Range) Value {
+	marked := config.OnlySensitive(v)
 	v, marks := v.UnmarkDeep()
 	// Only the environment leaves something unknown, also where HCL drops the
 	// marks, as of an unknown key.
-	out := Value{Value: v, Range: rng, Env: len(marks) > 0 || !v.IsWhollyKnown()}
+	out := Value{Value: v, Range: rng, Env: !v.IsWhollyKnown(), Sensitive: config.IsSensitive(marked), marked: marked}
+	for m := range marks {
+		if _, ok := m.(fromEnv); ok {
+			out.Env = true
+		}
+	}
 	// Marks alone do not say that something is missing: a conditional has
 	// those of the branch that is not taken too.
 	if v.IsWhollyKnown() {
@@ -142,22 +122,53 @@ func (v Value) needs() string {
 // wholly known.
 func (v Value) lack(name string) string { return line(v.Range) + ": " + name + " " + v.needs() }
 
+// With returns v with what a config's variable made of it.
+func (v Value) With(made cty.Value) Value {
+	v.Value, _ = made.UnmarkDeep()
+	v.Sensitive = v.Sensitive || config.IsSensitive(made)
+	return v
+}
+
+// secrets returns the texts of v that errors must not show.
+func (v Value) secrets() []string {
+	if v.Env && v.IsKnown() && v.Type() == cty.String {
+		return []string{v.AsString()}
+	}
+	return config.SensitiveTexts(v.marked)
+}
+
 // quoted returns a text that is v or a part of it, as errors show it.
 func (v Value) quoted(text string) string {
+	if v.Sensitive {
+		return secret.Shown
+	}
 	if v.Env {
 		return fromEnvironment
 	}
 	return strconv.Quote(text)
 }
 
-// take gives h what its groups and its own block give.
+// take gives h what its groups and its own block give. What its config marks as
+// sensitive is so from here on: wherever a value is printed, and in the config of
+// another host that reads it.
 func (h *Host) take(own gives) {
+	for _, name := range h.Groups {
+		h.addDirs(h.fleet.groups[name].dirs)
+	}
+	h.addDirs(own.dirs)
+	declared, err := config.SensitiveVariables(h.paths())
+	mark := func(variable string, v Value) Value {
+		if err != nil || declared[variable] { // what cannot be read is an error of the config
+			v.Sensitive, v.marked = true, config.Sensitive(v.marked)
+		}
+		return v
+	}
+
 	h.Values = map[string]Value{}
 	byGroups := map[string][]Value{}
 	for _, name := range h.Groups {
-		group := h.fleet.groups[name]
-		h.addDirs(group.dirs)
-		for variable, v := range group.values {
+		for variable, v := range h.fleet.groups[name].values {
+			v = mark(variable, v)
 			if name == all {
 				h.Values[variable] = v
 			} else {
@@ -165,7 +176,6 @@ func (h *Host) take(own gives) {
 			}
 		}
 	}
-	h.addDirs(own.dirs)
 	for _, variable := range slices.Sorted(maps.Keys(byGroups)) {
 		if _, ok := own.values[variable]; ok {
 			continue // which settles it
@@ -178,7 +188,9 @@ func (h *Host) take(own gives) {
 			h.conflicts = append(h.conflicts, conflict(h.Name, variable, given))
 		}
 	}
-	maps.Copy(h.Values, own.values)
+	for variable, v := range own.values {
+		h.Values[variable] = mark(variable, v)
+	}
 }
 
 // takeSSHOptions gives h the ssh options of its own block, then those of its
@@ -190,10 +202,20 @@ func (h *Host) takeSSHOptions(own gives) {
 	}
 	for _, o := range append(given, h.fleet.groups[all].sshOptions) {
 		h.sshOptions = append(h.sshOptions, o.args...)
+		h.secrets = append(h.secrets, o.secrets...)
 		if o.lack != "" {
 			h.lacks = append(h.lacks, o.lack)
 		}
 	}
+}
+
+// paths returns where the config directories of h are.
+func (h *Host) paths() []string {
+	var out []string
+	for _, d := range h.Dirs {
+		out = append(out, d.Path)
+	}
+	return out
 }
 
 // addDirs adds the directories that h does not have, by whatever path.
@@ -216,6 +238,9 @@ func agreed(given []Value) (Value, bool) {
 		if !v.IsWhollyKnown() {
 			out = v
 			continue
+		}
+		if v.Sensitive && out.IsWhollyKnown() {
+			out = v // the same, and not to be printed
 		}
 		text := v.json()
 		if known != "" && text != known {
@@ -243,13 +268,24 @@ func conflict(host, variable string, given []Value) string {
 	return out.String()
 }
 
-// String returns the value as JSON on one line, or says that it is from the
-// environment: it can be a secret then.
+// String returns the value as JSON on one line, or says that it is sensitive, or
+// that it is from the environment: it can be a secret then.
 func (v Value) String() string {
-	if v.Env {
+	switch {
+	case v.Sensitive:
+		return secret.Shown
+	case v.Env:
 		return fromEnvironment
 	}
 	return v.json()
+}
+
+// Clear is String, but shows a sensitive value.
+func (v Value) Clear() string {
+	if v.Sensitive && v.IsWhollyKnown() {
+		return v.json()
+	}
+	return v.String()
 }
 
 // json returns a value that is wholly known as JSON, with the characters &, <
@@ -300,7 +336,7 @@ func (f *Fleet) object(h *Host) cty.Value {
 func (h *Host) object() cty.Value {
 	vars := map[string]cty.Value{}
 	for name, v := range h.Values {
-		vars[name] = v.Value
+		vars[name] = v.marked
 	}
 	var groups []cty.Value
 	for _, name := range h.Groups {

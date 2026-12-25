@@ -49,6 +49,10 @@ type Record struct {
 	// Spec is the spec as of the last apply, with a digest in place of each
 	// value that a provider marks sensitive.
 	Spec json.RawMessage `json:"spec"`
+	// Sensitive and Secrets say what in Spec is not printed, as those of
+	// graph.Resource do.
+	Sensitive []string `json:"sensitive,omitempty"`
+	Secrets   []string `json:"secrets,omitempty"`
 	// Observed is the resource's live state right after it was last applied.
 	// A difference from the live state now means someone changed it by hand.
 	Observed map[string]any `json:"observed"`

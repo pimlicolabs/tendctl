@@ -31,6 +31,7 @@ tend plan [flags]
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
 | `--parallel` | int | With a fleet file: how many hosts to work on at a time. Default `10` |
 | `--json` | bool | Print the plan as JSON, which apply `--plan` takes; with a fleet file, those of all hosts |
+| `--show-sensitive` | bool | Show sensitive values in clear, and the diffs of files that hold one; only on a terminal |
 | `--detailed-exitcode` | bool | Exit 2 when an apply has something to do |
 
 ## `tend apply`
@@ -55,6 +56,7 @@ tend apply [flags]
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
 | `--parallel` | int | With a fleet file: how many hosts to work on at a time. Default `10` |
 | `--keep-going` | bool | With a fleet file: start the remaining hosts also after one has failed |
+| `--show-sensitive` | bool | Show sensitive values in clear in the plan, and the diffs of files that hold one; only on a terminal |
 | `-y, --yes` | bool | Apply without asking |
 | `--plan` | string | Apply exactly this plan, saved by plan `--json`, without asking; exit 4 if the host now plans differently; with a fleet file, this holds for each host in it |
 
@@ -137,7 +139,7 @@ tend facts [flags]
 
 ## `tend hosts`
 
-List the hosts of a fleet file: how each is reached, and its groups. With `--on`, show what each of these hosts gets: its config directories and the group that each comes from, and the variables of its config, with their values and where each is written. The value of a variable that the fleet file reads from the environment is not shown. It connects to no host.
+List the hosts of a fleet file: how each is reached, and its groups. With `--on`, show what each of these hosts gets: its config directories and the group that each comes from, and the variables of its config, with their values and where each is written. The value of a variable that the fleet file reads from the environment is not shown, and neither is a sensitive one without `--show-sensitive`. It connects to no host.
 
 ```sh frame="none"
 tend hosts [flags]
@@ -148,6 +150,7 @@ tend hosts [flags]
 | `-f, --fleet` | string | The fleet file |
 | `--on` | string, repeatable | Show what this host gets, or each host of this group; repeat it, or separate names with commas |
 | `--provider` | string, repeatable | Directory with the release of a provider that the config declares: `--provider name=./dir` |
+| `--show-sensitive` | bool | Show sensitive values in clear; only on a terminal |
 
 ## `tend test`
 

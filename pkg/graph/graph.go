@@ -112,6 +112,11 @@ type Resource struct {
 	Type   string          `json:"type"`
 	Name   string          `json:"name"`
 	Spec   json.RawMessage `json:"spec"`
+	// Sensitive names the attributes of Spec that hold a sensitive value, and
+	// Secrets has the sensitive texts that are a part of one, such as a password
+	// in a command. Neither is ever printed.
+	Sensitive []string `json:"sensitive,omitempty"`
+	Secrets   []string `json:"secrets,omitempty"`
 	// DependsOn lists addresses that must be applied before this resource,
 	// including those referenced in its spec. That of a for_each block or a
 	// module stands for all that is in it (Names), here and in TriggeredBy.

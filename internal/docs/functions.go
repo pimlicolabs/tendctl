@@ -27,6 +27,7 @@ var functionExamples = map[string]string{
 	"filebase64":     `filebase64("files/logo.png")`,
 	"fileexecutable": `fileexecutable("files/deploy.sh") ? "0755" : "0644"`,
 	"fileset":        `fileset("files/app", "**/*.conf")`,
+	"sensitive":      `sensitive(trimspace(file("secrets/api.key")))`,
 	"setsubtract":    `setsubtract(["api", "web", "db"], ["db"])`,
 	"symlinkset":     `symlinkset("files/app", "**")`,
 	"flatten":        `flatten([["curl"], ["git", "jq"]])`,
@@ -59,6 +60,7 @@ var functionExamples = map[string]string{
 var readsInputs = map[string]bool{
 	"env": true, "file": true, "templatefile": true, "filebase64": true,
 	"fileexecutable": true, "fileset": true, "dirset": true, "symlinkset": true,
+	"sensitive": true, // which shows nowhere
 }
 
 func functionEntries() ([]entry, error) {

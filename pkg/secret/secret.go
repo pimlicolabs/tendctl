@@ -1,0 +1,219 @@
+// Package secret keeps the texts of sensitive values out of what tend prints.
+package secret
+
+import (
+	"cmp"
+	"encoding/json"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// Shown is printed in the place of what is sensitive.
+const Shown = "(sensitive)"
+
+// minLine is the shortest line of a sensitive text that is hidden by itself.
+// A tool quotes the line of a key that it does not like, and a shorter one, such
+// as "}" or "EOF", is in texts that say nothing.
+const minLine = 8
+
+// Texts finds sensitive texts in others. The zero value finds none, and so does
+// nil.
+type Texts struct {
+	// find has each text in the forms that it is printed in, and so has has.
+	find []string
+	has  map[string]bool
+	// names maps whole texts, such as the ID of a resource, to what is printed
+	// in their place.
+	names [][2]string
+}
+
+// New returns the Texts of the given ones. Of a text with several lines each
+// line is found too, and of a URL the parts that errors print alone.
+func New(texts ...string) *Texts {
+	t := &Texts{}
+	t.Add(texts...)
+	for _, text := range texts {
+		t.Add(urlParts(strings.TrimSpace(text))...)
+		if !strings.Contains(strings.TrimSpace(text), "\n") {
+			continue
+		}
+		for line := range strings.Lines(text) {
+			if line = strings.TrimSpace(line); len(line) >= minLine {
+				t.Add(line)
+			}
+		}
+	}
+	return t
+}
+
+// Add makes t find texts too, but not their lines: such as a script in which
+// only a password is secret, of which New was told.
+func (t *Texts) Add(texts ...string) {
+	for _, text := range texts {
+		for _, form := range slices.Concat(forms(text), forms(strings.TrimSpace(text))) {
+			if form != "" && !t.has[form] {
+				if t.has == nil {
+					t.has = map[string]bool{}
+				}
+				t.has[form] = true
+				t.find = append(t.find, form)
+			}
+		}
+	}
+}
+
+// urlParts returns what is secret in text if that is a URL. Errors of git and of
+// Go leave the password out, and what is around it is then no longer the text.
+func urlParts(text string) []string {
+	u, err := url.Parse(text)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil
+	}
+	var out []string
+	if password, ok := u.User.Password(); ok {
+		out = append(out, password)
+	}
+	if u.RawQuery != "" {
+		out = append(out, u.RawQuery)
+	}
+	if path := u.EscapedPath(); len(path) > 1 {
+		out = append(out, u.Host+path)
+	}
+	return out
+}
+
+// forms returns text as it is, and as errors and logs quote it: like Go, JSON,
+// a shell and a URL.
+func forms(text string) []string {
+	quoted := strconv.Quote(text)
+	out := []string{text, quoted[1 : len(quoted)-1], strings.ReplaceAll(text, "'", `'\''`)}
+	if raw, err := json.Marshal(text); err == nil {
+		out = append(out, string(raw[1:len(raw)-1]))
+	}
+	var plain strings.Builder
+	enc := json.NewEncoder(&plain)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(text) == nil {
+		out = append(out, strings.TrimSuffix(plain.String(), "\"\n")[1:])
+	}
+	return append(out, url.PathEscape(text), url.QueryEscape(text), (&url.URL{Path: text}).EscapedPath())
+}
+
+// isIn reports whether text is in s, in any of its forms and without the white
+// space around it, which a type or a function can take off.
+func isIn(text, s string) bool {
+	return slices.ContainsFunc(forms(strings.TrimSpace(text)), func(form string) bool { return form != "" && strings.Contains(s, form) })
+}
+
+// Composed reports whether text was made around all of parts: then these are
+// what is secret in it, and the rest is not.
+func Composed(text string, parts []string) bool {
+	return len(parts) > 0 && !slices.ContainsFunc(parts, func(part string) bool { return !isIn(part, text) })
+}
+
+// Name makes Hide print shown in the place of name.
+func (t *Texts) Name(name, shown string) {
+	if name == "" || name == shown {
+		return
+	}
+	for i, form := range forms(name) {
+		t.names = append(t.names, [2]string{form, forms(shown)[i]})
+	}
+}
+
+// In reports whether there is a sensitive text in s.
+func (t *Texts) In(s string) bool {
+	return t != nil && slices.ContainsFunc(t.find, func(text string) bool { return strings.Contains(s, text) })
+}
+
+// InDiff reports whether there is a sensitive text in d, a unified diff, which
+// has a character before each line of a text.
+func (t *Texts) InDiff(d string) bool {
+	if t == nil || len(t.find) == 0 {
+		return false
+	}
+	// The lines of each side, as they follow each other in the file.
+	var old, new strings.Builder
+	for line := range strings.Lines(d) {
+		if line[0] != '+' {
+			old.WriteString(line[1:])
+		}
+		if line[0] != '-' {
+			new.WriteString(line[1:])
+		}
+	}
+	return t.In(d) || t.In(old.String()) || t.In(new.String())
+}
+
+// Hide returns s with Shown in the place of each sensitive text, and with what is
+// printed for each name in the place of that. Those that overlap are hidden as
+// one: nothing is left of either.
+func (t *Texts) Hide(s string) string {
+	if t == nil {
+		return s
+	}
+	type span struct {
+		from, to int
+		shown    string
+	}
+	var spans []span
+	find := func(text, shown string) {
+		for at := 0; ; {
+			i := strings.Index(s[at:], text)
+			if i < 0 {
+				return
+			}
+			spans = append(spans, span{at + i, at + i + len(text), shown})
+			at += i + 1
+		}
+	}
+	for _, n := range t.names {
+		find(n[0], n[1])
+	}
+	for _, text := range t.find {
+		find(text, Shown)
+	}
+	if len(spans) == 0 {
+		return s
+	}
+	// The longest first of those that start together, and a name before a text.
+	slices.SortStableFunc(spans, func(a, b span) int { return cmp.Or(a.from-b.from, b.to-a.to) })
+	var out strings.Builder
+	done := 0
+	for i := 0; i < len(spans); {
+		all := spans[i]
+		for i++; i < len(spans) && spans[i].from < all.to; i++ {
+			if spans[i].to > all.to {
+				all.to, all.shown = spans[i].to, Shown
+			}
+		}
+		out.WriteString(s[done:all.from])
+		out.WriteString(all.shown)
+		done = all.to
+	}
+	out.WriteString(s[done:])
+	return out.String()
+}
+
+// Error returns err with a text that hides what is sensitive. errors.Is and
+// errors.As find what is in it.
+func (t *Texts) Error(err error) error {
+	if err == nil {
+		return nil
+	}
+	text := err.Error()
+	if hidden := t.Hide(text); hidden != text {
+		return hiddenError{hidden, err}
+	}
+	return err
+}
+
+type hiddenError struct {
+	text string
+	err  error
+}
+
+func (e hiddenError) Error() string { return e.text }
+func (e hiddenError) Unwrap() error { return e.err }

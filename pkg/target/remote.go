@@ -51,6 +51,8 @@ type Remote struct {
 	SudoPassword string
 	// Providers finds the providers that graphs name.
 	Providers Providers
+	// Reveal makes Plan give engine.Plan.Clear as well.
+	Reveal bool
 
 	goos, goarch string // of the host, once prepared
 	prepared     bool
@@ -159,9 +161,12 @@ func (r *Remote) Facts(ctx context.Context) (facts.Facts, error) {
 }
 
 func (r *Remote) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error) {
-	m, err := r.run(ctx, "plan", agent.Input{Graph: g}, nil)
+	m, err := r.run(ctx, "plan", agent.Input{Graph: g, Reveal: r.Reveal}, nil)
 	if err != nil {
 		return nil, err
+	}
+	if m.Plan != nil {
+		m.Plan.Clear = m.Clear
 	}
 	return m.Plan, nil
 }
@@ -183,11 +188,17 @@ func (r *Remote) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 }
 
 // run executes an agent command as root and returns its final message.
-func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEvent func(engine.Event)) (*agent.Message, error) {
+func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEvent func(engine.Event)) (_ *agent.Message, err error) {
+	// The engine hides what is sensitive in what it says, but the agent can
+	// fail in other ways.
+	defer func() {
+		if err != nil {
+			err = engine.SecretTexts(in.Graph).Error(err)
+		}
+	}()
 	if err := r.prepare(ctx); err != nil {
 		return nil, err
 	}
-	var err error
 	if in.Providers, err = r.Providers.binaries(in.Graph, r.goos, r.goarch); err != nil {
 		return nil, err
 	}

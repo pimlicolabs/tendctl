@@ -12,8 +12,8 @@ import (
 const maxDifferences = 20
 
 // planDifferences describes how plan now differs from the approved one, one
-// line per entry that differs. Plans hold no secret values, so the lines are
-// safe to log.
+// line per entry that differs. Plans hold no sensitive value but in Clear,
+// so the lines are safe to log.
 func planDifferences(approved, now *Plan) []string {
 	var out []string
 	out = append(out, entryDifferences("drift", indexDrift(approved.Drift), indexDrift(now.Drift))...)

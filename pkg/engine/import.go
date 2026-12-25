@@ -24,7 +24,7 @@ type Imported struct {
 // changes only the state: one tend adopted becomes owned at once, and one tend
 // does not manage yet, or no longer finds because it lost the ID tend gave it
 // (resource.Matcher), waits for the next apply, whose plan shows it.
-func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) ([]Imported, error) {
+func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (_ []Imported, err error) {
 	if err := g.Validate(); err != nil {
 		return nil, err
 	}
@@ -46,6 +46,8 @@ func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 		return nil, err
 	}
 	defer end()
+	e.texts = secretTexts(g, st)
+	defer func() { err = e.texts.Error(err) }()
 	var current string
 	c := e.newCtx(ctx, &current)
 	var out []Imported
@@ -71,10 +73,11 @@ func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 		if err := t.CheckImport(resource.Import{ID: imp.ID}); err != nil {
 			return nil, fmt.Errorf("%s: %w", addr, err)
 		}
-		spec, err := t.Decode(r.Spec)
+		spec, err := decode(t, r)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", addr, err)
+			return nil, err
 		}
+		e.nameHidden(t, r.Spec, r.Sensitive, t.ID(spec))
 		if t.IsSetting(c, spec) {
 			return nil, fmt.Errorf("%s is a setting: tend sets it whatever it was, and there is nothing to import", addr)
 		}

@@ -256,6 +256,16 @@ replace("web.example.com", ".", "-")
 # "web-example-com"
 ```
 
+### `sensitive`
+
+`sensitive(value)`
+
+Marks a value as sensitive: tend prints neither the value nor what is made of it, in a plan, an error or a log. Use it for a secret that is not a variable, such as the content of a file; a variable takes `sensitive = true`. Its result cannot be a key of `for_each`, which tend prints.
+
+```hcl
+sensitive(trimspace(file("secrets/api.key")))
+```
+
 ### `setsubtract`
 
 `setsubtract(a, b)`

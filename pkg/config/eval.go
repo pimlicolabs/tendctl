@@ -82,7 +82,8 @@ func standIn(lacks ...lack) cty.Value {
 // lacking returns v without the marks of stand-ins, and what it lacks: what
 // stands in for that is unknown, and so is what is made of it. A mark on
 // something known is not about it: a conditional gives its value the marks of
-// the branch not taken too. Other marks stay: they are of who calls Locals.
+// the branch not taken too. Other marks stay: that of what is sensitive, and
+// those of who calls Locals.
 func lacking(v cty.Value) (cty.Value, []lack) {
 	found := cty.ValueMarks{}
 	for _, part := range cty.DeepValues(v) {
@@ -292,7 +293,7 @@ func (l *loader) read(f *frame, d *decl, expr hcl.Expression, each cty.Value) (c
 // try evaluates expr, which is in d. It returns what expr lacks when that is all
 // that is wrong with it.
 func (l *loader) try(f *frame, d *decl, expr hcl.Expression, each cty.Value) (cty.Value, []lack, hcl.Diagnostics) {
-	v, diags := expr.Value(f.context(l, d, expr, each))
+	v, diags := Evaluate(expr, f.context(l, d, expr, each))
 	if diags.HasErrors() {
 		lacks, diags := l.blame(f, d, expr, each, diags)
 		return cty.DynamicVal, lacks, diags
@@ -348,7 +349,7 @@ func (f *frame) refersTo(d *decl, lacks []lack, rng hcl.Range) *hcl.Diagnostic {
 // blame returns what expr lacks, if that is all that is wrong with it, or else
 // the errors it has with stand-ins too. diags are those it has without.
 func (l *loader) blame(f *frame, d *decl, expr hcl.Expression, each cty.Value, diags hcl.Diagnostics) ([]lack, hcl.Diagnostics) {
-	v, others := expr.Value(withEach(f.newContext(l, d, expr, true), each))
+	v, others := Evaluate(expr, withEach(f.newContext(l, d, expr, true), each))
 	if others.HasErrors() {
 		return nil, others
 	}
@@ -398,7 +399,7 @@ func (f *frame) fill(l *loader, n node) cty.Value {
 	if v.lacks != nil {
 		out = standIn(v.lacks...)
 	} else if expr != nil {
-		full, diags := expr.Value(withEach(in.newContext(l, n.declaration(), expr, true), each))
+		full, diags := Evaluate(expr, withEach(in.newContext(l, n.declaration(), expr, true), each))
 		if n, ok := n.(*variable); ok && !diags.HasErrors() {
 			full, diags = n.convert(full, expr.Range())
 		}
@@ -659,6 +660,9 @@ func (l *loader) items(f *frame, d *decl, step graph.Step, forEach *hcl.Attribut
 	each := func(key, val cty.Value) cty.Value {
 		return cty.ObjectVal(map[string]cty.Value{"key": key, "value": val})
 	}
+	if sensitiveKeys(v) { // also of one that is not known
+		return nil, false, append(diags, errDiag("for_each: "+errSensitiveKey.Error(), forEach.Expr.Range().Ptr()))
+	}
 	if !v.IsWhollyKnown() {
 		if !l.partial {
 			return nil, false, append(diags, errDiag("for_each value is unknown", forEach.Expr.Range().Ptr()))
@@ -696,14 +700,18 @@ func (l *loader) when(f *frame, d *decl, when *hcl.Attribute, each cty.Value) (o
 	if err != nil || v.IsNull() {
 		return false, true, append(diags, errDiag("when must be true or false", when.Expr.Range().Ptr()))
 	}
+	v, _ = v.Unmark() // whether a resource is there shows
 	return !v.IsKnown() || v.True(), v.IsKnown(), diags
 }
 
 // ForEachItems lists the keys, which are strings, and the values of a for_each
 // value that is known: a map or object, or a set or list of strings, whose
 // elements are both key and value. A list can have one twice. A mark on the
-// whole is one on each key and value.
+// whole is one on each key and value. That a key is sensitive is an error.
 func ForEachItems(v cty.Value) (keys, vals []cty.Value, err error) {
+	if sensitiveKeys(v) {
+		return nil, nil, errSensitiveKey
+	}
 	v, marks := v.Unmark()
 	if v.IsNull() {
 		return nil, nil, fmt.Errorf("must not be null")

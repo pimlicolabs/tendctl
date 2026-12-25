@@ -155,7 +155,7 @@ func (fileImpl) Preview(c *resource.Ctx, s *FileSpec) (resource.Preview, error) 
 			return resource.Preview{}, err
 		}
 	}
-	return textPreview(s.Path, current, s.bytes(), s.Sensitive || hidden(c, s.Path)), nil
+	return textPreview(s.Path, current, s.bytes(), hides(c, s.Sensitive, s.Path)), nil
 }
 
 // SecretPaths: a sensitive file's content stays out of every plan, also of
