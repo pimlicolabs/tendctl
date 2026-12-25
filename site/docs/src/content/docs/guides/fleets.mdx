@@ -269,6 +269,11 @@ With `--keep-going`, tend starts the remaining hosts all the same.
 
 ### Connections
 
+- **An ssh config of its own** can sit next to the fleet file. Name it once, for every
+  host: `ssh_options = ["-F", "ssh_config"]` in the group `all`. ssh runs in the
+  directory of the fleet file, so relative paths start there, wherever you run tend.
+  It then reads this file instead of `~/.ssh/config`. The reference has [the rules, and
+  the order of the options](/docs/reference/fleet-file/#ssh-options).
 - **Use keys or an agent.** ssh can't ask for a host's password, and when several
   jump hosts ask for theirs at once, the questions run into each other. For a jump
   host that has to ask, use `--parallel 1`.

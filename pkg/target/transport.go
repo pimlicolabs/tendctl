@@ -38,6 +38,9 @@ type SSH struct {
 	// Options are extra ssh options, such as "-p", "2222". They win over
 	// keepAlive.
 	Options []string
+	// Dir is where ssh runs, and so where a relative path in Options starts, or
+	// in a config file that they name. It is the working directory if empty.
+	Dir string
 
 	controlDir string
 }
@@ -98,6 +101,7 @@ func (s *SSH) Run(ctx context.Context, command string, stdin io.Reader, stdout, 
 	} else {
 		cmd = connecting(ctx, args)
 	}
+	cmd.Dir = s.Dir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	cmd.WaitDelay = outputDelay
 	err = cmd.Run()
@@ -149,7 +153,9 @@ func (s *SSH) Close() error {
 		return nil
 	}
 	args, _ := s.args("-O", "exit", s.Destination)
-	exec.Command("ssh", args...).Run()
+	cmd := exec.Command("ssh", args...)
+	cmd.Dir = s.Dir
+	cmd.Run()
 	return os.RemoveAll(s.controlDir)
 }
 

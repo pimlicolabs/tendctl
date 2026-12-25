@@ -15,6 +15,7 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
 var testFacts = &facts.Facts{OS: facts.OS{ID: "ubuntu", VersionID: "24.04"}, Arch: "amd64", User: "dev", Home: "/home/dev", Interfaces: map[string]facts.Interface{"eth0": {}}}
@@ -187,13 +188,13 @@ func TestLinkInPath(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for path, want := range map[string]string{
-		"cur/../fleet.hcl":           "srv/infra/base srv/shared",
-		"x/../x/cur/../fleet.hcl":    "srv/infra/base srv/shared",
-		"cur/fleet.hcl":              "srv/infra/base srv/infra/shared",
-		"./srv//infra/fleet.hcl":     "srv/infra/base srv/shared",
-		"srv/infra/sub/fleet.hcl":    "srv/infra/base srv/infra/shared",
-		"srv/../srv/infra/fleet.hcl": "srv/infra/base srv/shared",
+	for path, c := range map[string]struct{ dir, want string }{
+		"cur/../fleet.hcl":           {"srv/infra", "srv/infra/base srv/shared"},
+		"x/../x/cur/../fleet.hcl":    {"srv/infra", "srv/infra/base srv/shared"},
+		"cur/fleet.hcl":              {"srv/infra/sub", "srv/infra/base srv/infra/shared"},
+		"./srv//infra/fleet.hcl":     {"srv/infra", "srv/infra/base srv/shared"},
+		"srv/infra/sub/fleet.hcl":    {"srv/infra/sub", "srv/infra/base srv/infra/shared"},
+		"srv/../srv/infra/fleet.hcl": {"srv/infra", "srv/infra/base srv/shared"},
 	} {
 		f, diags := Load(path)
 		if diags.HasErrors() {
@@ -204,8 +205,15 @@ func TestLinkInPath(t *testing.T) {
 		for _, d := range f.Hosts[0].Dirs {
 			dirs = append(dirs, d.Path)
 		}
-		if got := strings.Join(dirs, " "); got != want || f.Hosts[0].SSH != "right" {
-			t.Errorf("%s: %s, reached as %s, want %s", path, got, f.Hosts[0].SSH, want)
+		if got := strings.Join(dirs, " "); got != c.want || f.Hosts[0].SSH != "right" {
+			t.Errorf("%s: %s, reached as %s, want %s", path, got, f.Hosts[0].SSH, c.want)
+		}
+		at, err := f.Hosts[0].Target(Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := at.(*target.Remote).Transport.(*target.SSH).Dir; filepath.Clean(got) != c.dir {
+			t.Errorf("%s: ssh runs in %q, want %s", path, got, c.dir)
 		}
 	}
 }
@@ -264,6 +272,8 @@ func TestLoadErrors(t *testing.T) {
 		"group's directory":  {"group \"web\" {\n config = [\"web\"]\n}\nhost \"web-1\" {\n groups = [\"web\"]\n}", "fleet.hcl:2: a config directory must be a path"},
 		"group's vars":       {"group \"web\" {\n vars = 1\n}", "fleet.hcl:2: vars must be an object"},
 		"group's attribute":  {"group \"web\" {\n ssh = \"a\"\n}", "fleet.hcl:2: Unsupported argument"},
+		"group's options":    {"group \"web\" {\n ssh_options = \"-p 1\"\n}", `fleet.hcl:2: ssh_options must be a list of strings, such as ["-p", "2222"]`},
+		"null, in a group":   {"group \"all\" {\n ssh_options = [\"-p\", null]\n}\nhosts {" + config + " for_each = [\"a\", \"b\"]\n}", "fleet.hcl:2: ssh_options must be a list of strings"},
 		"two groups":         {"group \"web\" {}\n\ngroup \"web\" {}", `fleet.hcl:3: group "web" is already declared at fleet.hcl:1`},
 		"all twice":          {"group \"all\" {}\ngroup \"all\" {}", `fleet.hcl:2: group "all" is already declared at fleet.hcl:1`},
 		"group name":         {"group \"web.eu\" {}", `fleet.hcl:1: "web.eu" is not a valid group name: use letters, digits, _ and -, and start with a letter or _`},
@@ -650,6 +660,9 @@ func TestErrorsShowNothingRead(t *testing.T) {
 		config + "groups = [env(\"TOK\")]\n}":                                         "Error: fleet.hcl:3: there is no group (from the environment): declare it in a block, which can be empty\n\n",
 		"group \"s3cret\" {}\n" + config + "groups = split(\",\", env(\"LIST\"))\n}":  "Error: fleet.hcl:4: groups names (from the environment) twice\n\n",
 		config + "vars = { a = env(\"TOK\"), b = 1/0 }\n}":                            "Error: fleet.hcl:3: vars.b has a number that is not finite\n\n",
+
+		"group \"a\" {\n ssh_options = env(\"TOK\")\n}":         "Error: fleet.hcl:2: ssh_options must be a list of strings, such as [\"-p\", \"2222\"]\n\n",
+		"group \"a\" {\n ssh_options = [file(env(\"TOK\"))]\n}": in(2, "file"),
 
 		"hosts { for_each = jsondecode(env(\"BROKEN\")) }":                                         in(1, "jsondecode"),
 		"hosts { for_each = jsondecode(env(\"TWICE\")) }":                                          in(1, "jsondecode"),
