@@ -127,11 +127,12 @@ output "service" {
 
 - `value` is required. When it is nothing but a resource, as in `service`, or an
   inner module's output that is one, the output stands for that resource: the
-  caller can list it in `depends_on`, `triggered_by` and `triggers`, and read its
+  caller can name it in every [list of
+  resources](/docs/reference/meta-arguments/#lists-of-resources), and read its
   attributes.
 - `depends_on` lists resources that come before whatever reads the output, or
-  lists it in `depends_on` or `triggered_by`, next to those that the value refers
-  to.
+  lists it in `depends_on` or as what triggers it, next to those that the value
+  refers to.
 
 In the config that is run, outputs are checked, and nothing reads them.
 

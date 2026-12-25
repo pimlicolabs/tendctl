@@ -5,11 +5,12 @@ import (
 	"slices"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 // graph makes the graph of what was evaluated.
 //
-// depends_on, triggered_by and triggers are not evaluation dependencies, so
+// The lists of resources, such as depends_on, are not evaluation dependencies, so
 // they are resolved here, once everything is evaluated. A for_each block or a
 // module stays its own address, which stands for what is in it (graph.Names):
 // listing that in every resource that depends on it would make the graph and
@@ -31,7 +32,7 @@ func (l *loader) addTriggers(f *frame, s *scope) {
 	trigger := func(d *decl, targets []target) {
 		for _, t := range targets {
 			for _, r := range l.resolve(f, d, t).resources {
-				r.TriggeredBy = append(r.TriggeredBy, join(f.module, d.name))
+				r.triggeredBy(t.resource().typ, t.action, join(f.module, d.name))
 			}
 		}
 	}
@@ -64,7 +65,11 @@ func (l *loader) addResources(g *graph.Graph, f *frame, s *scope) {
 			}
 			var triggeredBy []string
 			for _, t := range n.lists.triggeredBy {
-				triggeredBy = append(triggeredBy, l.resolve(f, &n.decl, t).names...)
+				names := l.resolve(f, &n.decl, t).names
+				triggeredBy = append(triggeredBy, names...)
+				for _, r := range all {
+					r.triggeredBy(n.typ, t.action, names...)
+				}
 			}
 			// What triggers it comes before it, and with an output so does what
 			// that brings along, which does not trigger it.
@@ -72,7 +77,7 @@ func (l *loader) addResources(g *graph.Graph, f *frame, s *scope) {
 			dependsOn := slices.Concat(l.dependencies(f, &n.decl, n.lists.dependsOn), brought, l.inherited(f, s))
 			for _, r := range all {
 				r.DependsOn = unique(slices.Concat(l.origins(r.from), dependsOn))
-				r.TriggeredBy = unique(slices.Concat(r.TriggeredBy, triggeredBy))
+				r.TriggeredBy = unique(r.TriggeredBy)
 				g.Resources = append(g.Resources, r.Resource)
 				if p := l.providerOf[r.Type]; p != "" && !slices.Contains(g.Providers, p) {
 					g.Providers = append(g.Providers, p)
@@ -92,6 +97,25 @@ func (l *loader) addResources(g *graph.Graph, f *frame, s *scope) {
 	for _, n := range s.nodes {
 		if o, ok := n.(*output); ok { // is checked also when nothing uses it
 			l.dependencies(f, &o.decl, o.lists.dependsOn)
+		}
+	}
+}
+
+// triggeredBy adds what triggers r, a resource of the type, with the action it
+// fires. An address that is listed for several fires the strongest.
+func (r *instance) triggeredBy(typ *resource.Type, action string, by ...string) {
+	r.TriggeredBy = append(r.TriggeredBy, by...)
+	if action == "" {
+		return
+	}
+	if r.TriggerActions == nil {
+		r.TriggerActions = map[string]string{}
+	}
+	for _, name := range by {
+		if was, ok := r.TriggerActions[name]; ok {
+			r.TriggerActions[name] = typ.StrongestAction(was, action)
+		} else {
+			r.TriggerActions[name] = action
 		}
 	}
 }

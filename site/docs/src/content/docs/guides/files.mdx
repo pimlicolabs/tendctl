@@ -106,7 +106,7 @@ changes nothing on the host.
   tend adopted it. `on_remove` has no say in that, and with `prevent_destroy` the
   plan fails. Take `absent` away again, and tend makes the resource anew.
 
-It counts as a change for `triggered_by`, so a service can reload when the link goes.
+It counts as a change for what it triggers, so a service can reload when the link goes.
 
 ## Keep a change made by hand
 

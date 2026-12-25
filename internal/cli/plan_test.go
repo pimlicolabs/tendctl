@@ -129,3 +129,26 @@ func TestRenderForgotten(t *testing.T) {
 		}
 	}
 }
+
+// The plan names the action that a trigger runs, for a type with several.
+func TestRenderTriggers(t *testing.T) {
+	p := &engine.Plan{Changes: []engine.Change{
+		{Address: "exec.a", ID: "a", Action: engine.Trigger, TriggeredBy: []string{"file.x"}},
+		{Address: "systemd_service.b", ID: "b.service", Action: engine.Trigger, TriggeredBy: []string{"file.x", "file.y"}, TriggerAction: "reload"},
+		{Address: "exec.c", ID: "c", Action: engine.Move, MovedFrom: "exec.d", TriggeredBy: []string{"file.x"}},
+		{Address: "systemd_service.e", ID: "e.service", Action: engine.Update, TriggeredBy: []string{"file.x"}, TriggerAction: "restart"},
+	}}
+	var out strings.Builder
+	renderPlan(&out, p)
+	want := `Changes:
+  ! exec.a (a), triggered by file.x
+  ! systemd_service.b (b.service), reload, triggered by file.x, file.y
+  > exec.c (c), moved from exec.d, also triggered by file.x
+  ~ systemd_service.e (e.service), also restart, triggered by file.x
+
+Plan: 1 to update, 2 to trigger, 1 to move.
+`
+	if out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}

@@ -29,15 +29,31 @@ type block struct {
 	listErrs hcl.Diagnostics
 }
 
-var metaSchema = &hcl.BodySchema{
-	Attributes: []hcl.AttributeSchema{
-		{Name: "depends_on"},
-		{Name: "triggered_by"},
-		{Name: "triggers"},
-		{Name: "when"},
-		{Name: "for_each"},
-	},
-	Blocks: []hcl.BlockHeaderSchema{{Type: "lifecycle"}},
+// metaSchema is what a block of the type takes beside the type's attributes:
+// the meta-arguments, and the lists of its trigger actions. What the type no
+// longer takes is in it too, for an error that says what to write instead. The
+// type is nil for one that is not declared.
+func metaSchema(t *resource.Type) *hcl.BodySchema {
+	s := &hcl.BodySchema{
+		Attributes: []hcl.AttributeSchema{
+			{Name: "depends_on"},
+			{Name: "triggered_by"},
+			{Name: "triggers"},
+			{Name: "when"},
+			{Name: "for_each"},
+		},
+		Blocks: []hcl.BlockHeaderSchema{{Type: "lifecycle"}},
+	}
+	if t == nil {
+		return s
+	}
+	for _, a := range t.TriggerActions() {
+		s.Attributes = append(s.Attributes, hcl.AttributeSchema{Name: a.Argument})
+	}
+	for name := range t.Retired() {
+		s.Attributes = append(s.Attributes, hcl.AttributeSchema{Name: name})
+	}
+	return s
 }
 
 var lifecycleSchema = &hcl.BodySchema{

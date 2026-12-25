@@ -4,7 +4,12 @@ apt_package "supervisor" {
 
 systemd_service "supervisor" {
   name       = "supervisor"
-  depends_on = [apt_package.supervisor]
+  depends_on = apt_package.supervisor
+}
+
+file "worker_conf" {
+  path    = "/etc/worker.conf"
+  content = "concurrency = 4\n"
 }
 
 supervisor_program "worker" {
@@ -12,5 +17,6 @@ supervisor_program "worker" {
   command     = "/opt/app/bin/worker"
   environment = { QUEUE = "default" }
   settings    = { user = "www-data", stopwaitsecs = 30 }
-  depends_on  = [systemd_service.supervisor]
+  signaled_by = file.worker_conf # send it SIGHUP when the file changes
+  depends_on  = systemd_service.supervisor
 }

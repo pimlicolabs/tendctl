@@ -119,8 +119,11 @@ type Resource struct {
 	// TriggeredBy lists addresses whose change during an apply fires this
 	// resource's trigger action (for example, restarting a service). A
 	// config can also say it from the other side, with triggers.
-	TriggeredBy []string  `json:"triggered_by,omitempty"`
-	Lifecycle   Lifecycle `json:"lifecycle"`
+	TriggeredBy []string `json:"triggered_by,omitempty"`
+	// TriggerActions says which action each address in TriggeredBy fires, for
+	// a type with several.
+	TriggerActions map[string]string `json:"trigger_actions,omitempty"`
+	Lifecycle      Lifecycle         `json:"lifecycle"`
 }
 
 // Lifecycle holds per-resource policies.

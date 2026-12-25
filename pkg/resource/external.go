@@ -24,22 +24,28 @@ type Operations interface {
 	// Update returns an error that wraps ErrDisappeared when the resource is
 	// not there.
 	Update(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error
-	Trigger(c *Ctx, spec any) error
+	// Trigger runs the action with the name, which is "" for a type with one.
+	Trigger(c *Ctx, spec any, action string) error
 	// Delete and CheckRemovals take specs as the state has them.
 	Delete(c *Ctx, spec, data json.RawMessage) error
 	CheckRemovals(c *Ctx, specs []json.RawMessage) ([]RemovalCheck, error)
 }
 
 // Traits are what a type does without a call: it has a trigger action
-// (Triggered), and when its removal runs (DeleteBeforeReplace, DeleteLast).
+// (Triggered) or several (MultiTriggered), what it no longer takes (Retirer),
+// and when its removal runs (DeleteBeforeReplace, DeleteLast).
 type Traits struct {
-	Triggerable         bool `json:"triggerable"`
-	DeleteBeforeReplace bool `json:"delete_before_replace,omitempty"`
-	DeleteLast          bool `json:"delete_last,omitempty"`
+	Triggerable         bool              `json:"triggerable"`
+	TriggerActions      []TriggerAction   `json:"trigger_actions,omitempty"`
+	Retired             map[string]string `json:"retired,omitempty"`
+	DeleteBeforeReplace bool              `json:"delete_before_replace,omitempty"`
+	DeleteLast          bool              `json:"delete_last,omitempty"`
 }
 
 // Traits returns those of the type.
-func (t *Type) Traits() Traits { return Traits{t.triggered, t.deleteBeforeReplace, t.deleteLast} }
+func (t *Type) Traits() Traits {
+	return Traits{t.triggered, t.triggerActions, t.retired, t.deleteBeforeReplace, t.deleteLast}
+}
 
 // External makes a Type of ops. spec and observed are struct types with the
 // tags that Define's have.
@@ -51,6 +57,8 @@ func External(name, doc string, spec, observed reflect.Type, traits Traits, ops 
 		ObservedType: observed,
 
 		triggered:           traits.Triggerable,
+		triggerActions:      traits.TriggerActions,
+		retired:             traits.Retired,
 		deleteBeforeReplace: traits.DeleteBeforeReplace,
 		deleteLast:          traits.DeleteLast,
 

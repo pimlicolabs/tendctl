@@ -82,6 +82,9 @@ type Change struct {
 	// TriggeredBy lists the changing resources that fire this resource's
 	// trigger action.
 	TriggeredBy []string `json:"triggered_by,omitempty"`
+	// TriggerAction is the action that they fire together, for a type with
+	// several: the strongest of theirs.
+	TriggerAction string `json:"trigger_action,omitempty"`
 	// TextDiff is a unified diff of the content a create, update or
 	// replace writes, such as a file's text.
 	TextDiff string `json:"text_diff,omitempty"`
@@ -213,6 +216,9 @@ type item struct {
 	// are while it converges the others, its preview does not show them, and
 	// a trigger's action leaves them too.
 	settled map[string]any
+	// fires holds the action that each of change.TriggeredBy fires, "" for a
+	// type with one.
+	fires map[string]string
 }
 
 // continues reports whether the item goes on with a record of its own
@@ -274,6 +280,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		}
 		spec, err := t.Decode(r.Spec)
 		if err != nil {
+			return nil, fmt.Errorf("%s: %w", r.Address(), err)
+		}
+		if err := checkTriggerActions(t, r); err != nil {
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
 		}
 		it := &item{res: r, typ: t, spec: spec, id: t.ID(spec), rec: st.Resources[r.Address()]}
@@ -812,16 +821,18 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// A resource that is itself being created or replaced starts fresh and
 	// needs no trigger.
 	changed := changes{}
+	left := map[string]bool{} // of changed, those that are not in the config
 	for i, it := range items {
 		for _, rec := range steps[i] {
 			if removals[rec].Action == Delete {
 				changed.add(rec.Address)
+				left[rec.Address] = !slices.ContainsFunc(items, func(it *item) bool { return it.res.Address() == rec.Address })
 			}
 		}
 		if it.change != nil && it.change.Action != Move && it.change.Action != Import {
 			changed.add(it.res.Address())
 		}
-		it.fire(changed)
+		it.fire(changed, left)
 	}
 
 	for i, it := range items {
@@ -862,8 +873,10 @@ func (c changes) add(addr string) {
 
 // fire makes the item's change run its trigger action when changed holds a
 // resource that it lists in triggered_by, now or at the last apply. When that is
-// all it does, the item is added to changed.
-func (it *item) fire(changed changes) {
+// all it does, the item is added to changed. Of several actions that fire, the
+// strongest is the one that runs. left holds those of changed that left the
+// config.
+func (it *item) fire(changed changes, left map[string]bool) {
 	if !it.typ.Triggerable() {
 		return
 	}
@@ -872,13 +885,15 @@ func (it *item) fire(changed changes) {
 		sources = slices.Concat(sources, it.rec.TriggeredBy)
 	}
 	var by []string
-	listed := map[string]bool{}
 	for _, name := range sources {
 		for _, src := range slices.Sorted(slices.Values(changed[name])) {
-			if !listed[src] {
-				by = append(by, src)
+			if _, ok := it.fires[src]; ok {
+				continue
 			}
-			listed[src] = true
+			if it.fires == nil {
+				it.fires = map[string]string{}
+			}
+			by, it.fires[src] = append(by, src), it.firedBy(src, left[src])
 		}
 	}
 	if len(by) == 0 {
@@ -890,7 +905,55 @@ func (it *item) fire(changed changes) {
 		changed.add(it.res.Address())
 	case it.change.Action == Trigger || (it.change.Action == Update && !it.recreate) || it.change.Action == Move || it.change.Action == Import:
 		it.change.TriggeredBy = slices.Concat(it.change.TriggeredBy, by)
+	default:
+		return
 	}
+	it.change.TriggerAction = it.typ.StrongestAction(slices.Collect(maps.Values(it.fires))...)
+}
+
+// firedBy returns the action that a change to the resource at src fires, one of
+// those that triggers the item: what the config says of src, by any of its
+// graph.Names, or what it said at the last apply. The config goes first, but for
+// a src that left it, which fires what it did before. When neither names an
+// action, as in a record from before the type had several, any could be meant.
+func (it *item) firedBy(src string, left bool) string {
+	said := []map[string]string{it.res.TriggerActions}
+	if it.rec != nil {
+		said = append(said, it.rec.TriggerActions)
+	}
+	if left {
+		slices.Reverse(said)
+	}
+	for _, actions := range said {
+		var fired []string
+		for _, n := range graph.Names(src) {
+			if a, ok := actions[n]; ok {
+				fired = append(fired, a)
+			}
+		}
+		if len(fired) > 0 {
+			return it.typ.StrongestAction(fired...)
+		}
+	}
+	return it.typ.StrongestAction("")
+}
+
+// checkTriggerActions reports a resource of a graph that does not say, or says
+// wrongly, which of the type's trigger actions its triggers fire.
+func checkTriggerActions(t *resource.Type, r graph.Resource) error {
+	if len(t.TriggerActions()) > 0 {
+		for _, src := range r.TriggeredBy {
+			if a := r.TriggerActions[src]; !t.HasTriggerAction(a) {
+				return fmt.Errorf("triggered by %s with the action %q, which %s does not have", src, a, t.Name)
+			}
+		}
+	}
+	for src := range r.TriggerActions {
+		if len(t.TriggerActions()) == 0 || !slices.Contains(r.TriggeredBy, src) {
+			return fmt.Errorf("has a trigger action for %s, which does not fire one", src)
+		}
+	}
+	return nil
 }
 
 // checkRemovals has each type check the deletes pl plans of it

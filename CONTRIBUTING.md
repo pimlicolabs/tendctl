@@ -125,6 +125,17 @@ only a missing user; `scope.go` and `home.go` look at the home too.
 - A package of a language tool observes `problems`, sentences on what keeps it from
   working (`<bin>/<cmd> is missing`); desired is none, so any means a reinstall.
 
+## Trigger actions
+
+- A type that can react to a change implements `Triggered`, and takes `triggered_by`. One
+  that can react in more ways than one implements `MultiTriggered` instead: each action
+  has a name, for `triggers`, and an argument, `<participle>_by`. List them weakest first,
+  where each does all that those before it do: of those that fire in one apply, only the
+  last runs.
+- A trigger leaves alone what the same apply started: note it with `Ctx.Once`.
+- An attribute that a type loses goes in `Retired`, with what to write instead. The config
+  says it, and a state that has the attribute can still be read.
+
 ## Paths and secrets
 
 - tend is root in directories that users can write. Reach a path of the config through the

@@ -1,6 +1,6 @@
 ---
 title: Running a service
-description: Wire a service to the files it depends on, and restart it only when they change.
+description: Wire a service to the files it depends on, and restart or reload it only when they change.
 ---
 
 A service usually needs a package or binary, some files, and a unit. This config
@@ -35,16 +35,16 @@ systemd_service "hello" {
     [Install]
     WantedBy=multi-user.target
   EOT
-  triggered_by = [file.page]
+  restarted_by = file.page
 }
 ```
 
 By default a `systemd_service` starts at boot and is kept running.
 
-## Restart on changes
+## Restart or reload on changes
 
-`triggered_by` lists what the service reacts to. When one of those resources
-changes, the plan shows the restart next to it:
+`restarted_by` names what the service is restarted for. When that changes, the
+plan shows the restart next to it:
 
 ```text
 Changes:
@@ -53,15 +53,38 @@ Changes:
         @@ -1 +1 @@
         -Hello from tend.
         +Hello again.
-  ! systemd_service.hello (hello.service), triggered by file.page
+  ! systemd_service.hello (hello.service), restart, triggered by file.page
 
 Plan: 1 to update, 1 to trigger.
 ```
 
-Set `trigger_action = "reload"` for services that can reload without a restart.
+Many services read some of their files again on a reload, without going down, and
+others only when they start. List each file where it belongs:
+
+```hcl
+file "listen" {
+  path    = "/etc/postgresql/16/main/conf.d/listen.conf"
+  content = "listen_addresses = '*'\n"
+}
+
+file_block "clients" {
+  path    = "/etc/postgresql/16/main/pg_hba.conf"
+  content = "host all all 10.0.0.0/8 scram-sha-256"
+}
+
+systemd_service "postgresql" {
+  name         = "postgresql@16-main"
+  restarted_by = file.listen
+  reloaded_by  = file_block.clients
+}
+```
+
+When both change in one apply, PostgreSQL restarts, once: a restart covers a
+reload. Both arguments also take a list, such as `[file.listen, file.memory]`.
 
 A resource can also say itself what it triggers, with
-[`triggers`](/docs/reference/meta-arguments/#triggers). Use that when the service
+[`triggers`](/docs/reference/meta-arguments/#triggers), as in
+`triggers = systemd_service.postgresql.reload`. Use that when the service
 is declared [in another layer](/docs/guides/writing-configs/#layer-directories)
 or [in a module](/docs/guides/modules/#trigger-across-the-edge).
 
@@ -78,7 +101,7 @@ file "worker_conf" {
 
 systemd_service "worker" {
   name         = "worker"
-  triggered_by = [file.worker_conf]
+  restarted_by = file.worker_conf
 
   lifecycle {
     ignore_changes = ["running"]
@@ -86,7 +109,7 @@ systemd_service "worker" {
 }
 ```
 
-A change to the unit file or in `triggered_by` then restarts the service where it
+A change to the unit file or to `file.worker_conf` then restarts the service where it
 runs, and leaves it stopped where it does not. A service that crashed and that
 systemd no longer restarts counts as stopped too, because a stop can leave a
 service failed as well. Start it yourself once you have fixed it:
@@ -95,7 +118,7 @@ service failed as well. Start it yourself once you have fixed it:
 The same holds for a `supervisor_program`, with two differences. supervisor
 starts a stopped program for a moment when its own file changes. A program that
 exited or crashed does not count as stopped: supervisor tells the two apart, so
-the next change to it or in `triggered_by` starts it again.
+the next change to it or to what triggers it starts it again.
 
 ## Services from packages
 
@@ -111,14 +134,13 @@ file "caddyfile" {
   path       = "/etc/caddy/Caddyfile"
   content    = file("Caddyfile")
   validate   = "caddy validate --adapter caddyfile --config %s"
-  depends_on = [apt_package.caddy]
+  depends_on = apt_package.caddy
 }
 
 systemd_service "caddy" {
-  name           = "caddy"
-  trigger_action = "reload"
-  triggered_by   = [file.caddyfile]
-  depends_on     = [apt_package.caddy]
+  name        = "caddy"
+  reloaded_by = file.caddyfile
+  depends_on  = apt_package.caddy
 }
 ```
 

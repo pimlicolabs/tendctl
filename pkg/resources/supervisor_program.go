@@ -27,9 +27,9 @@ type SupervisorProgramSpec struct {
 	Command     string            `hcl:"command" json:"command" doc:"The command line, in supervisor's syntax: expansions such as %(program_name)s work and %% is a literal %. supervisor splits it like a shell but runs no shell: use sh -c for pipes and variables."`
 	Environment map[string]string `hcl:"environment,optional" json:"environment,omitempty" doc:"Environment variables of the program. Values are literal: tend quotes them and escapes %."`
 	Settings    map[string]string `hcl:"settings,optional" json:"settings,omitempty" doc:"Other [program:x] settings, in supervisor's syntax, such as { user = \"app\", directory = \"/srv/app\", numprocs = 2, process_name = \"%(program_name)s_%(process_num)02d\" }. A user, and a log file's directory, must exist before supervisord reads the file: reference their resources."`
-	Running     *bool             `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running, and start it when supervisord starts (autostart). Default true. With \"running\" in ignore_changes, one that someone stopped stays stopped, but a change to its file starts it for a moment, and one that exited or crashed is started again by a change to it or in triggered_by."`
-	// TriggerSignal is not observed: it says what a trigger does.
-	TriggerSignal string `hcl:"trigger_signal,optional" json:"trigger_signal,omitempty" doc:"What a change to a resource in triggered_by does while it runs: send this signal, such as \"HUP\", instead of restarting it. With \"running\" in ignore_changes, stopped processes stay stopped. Processes the same apply started or restarted get neither."`
+	Running     *bool             `hcl:"running,optional" json:"running,omitempty" doc:"Keep it running, and start it when supervisord starts (autostart). Default true. With \"running\" in ignore_changes, one that someone stopped stays stopped, but a change to its file starts it for a moment, and one that exited or crashed is started again by a change to it or to what triggers it."`
+	// Signal is not observed: it says what a trigger does.
+	Signal string `hcl:"signal,optional" json:"signal,omitempty" doc:"The signal that a change to a resource in signaled_by sends. Default \"HUP\"."`
 	// Sensitive is not observed: it only hides the file in plans.
 	Sensitive bool `hcl:"sensitive,optional" json:"sensitive,omitempty" doc:"Hide the program's file in plans: a change to it, by this or another resource, shows as sensitive, without a diff, also in the plan that turns sensitive off; plans show only the file's SHA-256. Set it when environment or settings hold secrets, and pass strong secrets through a variable or env(): a weak one can be guessed from its SHA-256."`
 }
@@ -117,14 +117,19 @@ func (s *SupervisorProgramSpec) Normalize() error {
 		t := true
 		s.Running = &t
 	}
-	if s.TriggerSignal != "" {
-		sig := strings.TrimPrefix(strings.ToUpper(s.TriggerSignal), "SIG")
-		if !slices.Contains(supervisorSignals, sig) {
-			return fmt.Errorf("trigger_signal %q must be a signal name, such as \"HUP\"", s.TriggerSignal)
-		}
-		s.TriggerSignal = sig
+	if s.Signal == "" {
+		s.Signal = "HUP"
 	}
+	sig := strings.TrimPrefix(strings.ToUpper(s.Signal), "SIG")
+	if !slices.Contains(supervisorSignals, sig) {
+		return fmt.Errorf("signal %q must be a signal name, such as \"HUP\"", s.Signal)
+	}
+	s.Signal = sig
 	return nil
+}
+
+func (*SupervisorProgramSpec) Retired() map[string]string {
+	return map[string]string{"trigger_signal": "name the signal in signal, and list what sends it in signaled_by"}
 }
 
 // checkSupervisorValue checks a value written as is: one line, which
@@ -420,15 +425,25 @@ func (s *SupervisorProgramSpec) toBeUp(procs []supervisorProc, keep bool) func(p
 	}
 }
 
-// Trigger restarts the program's processes that are up, or sends them
-// trigger_signal, except those tend started in this run (an Update that
+func (supervisorProgramImpl) TriggerActions() []resource.TriggerAction {
+	const but = " With \"running\" in ignore_changes, stopped processes stay stopped. Processes that the same apply started or restarted are left alone."
+	return []resource.TriggerAction{
+		{Name: triggerSignal, Argument: "signaled_by", Doc: "Sends the program's processes the signal in signal, if it is to run." + but},
+		{Name: triggerRestart, Argument: "restarted_by", Doc: "Restarts the program's processes, if it is to run." + but},
+	}
+}
+
+const triggerSignal = "signal"
+
+// Trigger restarts the program's processes that are up, or sends them its
+// signal, except those tend started in this run (an Update that
 // changes the file restarts them all): they started with what the triggers'
 // resources hold now, and a signal could reach one before it handles the
 // signal. It first starts those that are down and should be up: an earlier
 // resource of the same run stopped them, such as for a migration, or with
 // running ignored they ended by themselves. Those that someone stopped stay
 // down when running is ignored.
-func (supervisorProgramImpl) Trigger(c *resource.Ctx, s *SupervisorProgramSpec) error {
+func (supervisorProgramImpl) Trigger(c *resource.Ctx, s *SupervisorProgramSpec, action string) error {
 	_, ignored := c.Ignored["running"]
 	if !ignored && !*s.Running {
 		return nil
@@ -459,8 +474,8 @@ func (supervisorProgramImpl) Trigger(c *resource.Ctx, s *SupervisorProgramSpec) 
 		}
 	}
 	verb := []string{"restart"}
-	if s.TriggerSignal != "" {
-		verb = []string{"signal", s.TriggerSignal}
+	if action == triggerSignal {
+		verb = []string{"signal", s.Signal}
 	}
 	return l.act(c, s.Name, procs, len(procs) == len(st.Procs), verb...)
 }

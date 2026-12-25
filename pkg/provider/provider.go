@@ -25,7 +25,7 @@ import (
 
 // Protocol is the version of the protocol, the schema included. tend and a
 // provider work together only when theirs are the same.
-const Protocol = 2
+const Protocol = 3
 
 // Schema describes a provider: what schema.json holds.
 type Schema struct {
@@ -98,8 +98,12 @@ func (s Schema) check() error {
 			return fmt.Errorf("it has the type %s twice", t.Name)
 		}
 		seen[t.Name] = true
-		if _, err := t.spec(); err != nil {
+		spec, err := t.spec()
+		if err != nil {
 			return err
+		}
+		if err := resource.CheckTriggerActions(spec, t.TriggerActions); err != nil {
+			return fmt.Errorf("%s: %w", t.Name, err)
 		}
 	}
 	return nil
