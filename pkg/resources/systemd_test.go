@@ -312,7 +312,7 @@ func TestStopRunning(t *testing.T) {
 	})
 }
 
-// What tend 0.3.0 wrote in a host's state can still be read, and deleted.
+// What tend 0.3.0 wrote in a host's state can still be read, as its removal does.
 func TestSpecsOfTend030(t *testing.T) {
 	for raw, typ := range map[string]*resource.Type{
 		`{"name":"nginx.service","enabled":true,"running":true,"trigger_action":"restart"}`:                          SystemdService,

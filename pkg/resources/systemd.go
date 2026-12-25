@@ -559,9 +559,10 @@ const (
 )
 
 func (unitImpl) TriggerActions() []resource.TriggerAction {
+	const but = " With \"running\" in ignore_changes, a stopped unit stays stopped. A unit that the same apply started or restarted is left alone."
 	return []resource.TriggerAction{
-		{Name: triggerReload, Argument: "reloaded_by", Doc: "Reloads the unit if it is to run, so that its main process stays. It needs an ExecReload. With \"running\" in ignore_changes, a stopped unit stays stopped."},
-		{Name: triggerRestart, Argument: "restarted_by", Doc: "Restarts the unit if it is to run. With \"running\" in ignore_changes, a stopped unit stays stopped."},
+		{Name: triggerReload, Argument: "reloaded_by", Doc: "Reloads the unit if it is to run, so that its main process stays. It needs an ExecReload." + but},
+		{Name: triggerRestart, Argument: "restarted_by", Doc: "Restarts the unit if it is to run." + but},
 	}
 }
 

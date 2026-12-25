@@ -80,7 +80,7 @@ func (l *loader) declareCall(c *moduleCall, def *hcl.Block) {
 	c.meta = content.Attributes
 	c.inputs, _ = body.JustAttributes() // its error is about blocks
 	if a, ok := c.meta["triggered_by"]; ok {
-		fail(a.Range, "%s cannot take triggered_by: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [%s.service]. For a type with several trigger actions, the one to run comes after it: %s.service.reload", name, c.name, c.name)
+		fail(a.Range, "%s", c.notTriggered(a.Name))
 	}
 	for _, b := range def.Body.(*hclsyntax.Body).Blocks {
 		if b.Type == "lifecycle" {
@@ -104,7 +104,12 @@ func (l *loader) checkInputs(c *moduleCall) {
 		l.failIn(c.scope.path, errDiag(fmt.Sprintf(format, args...), &rng))
 	}
 	for _, a := range inOrder(c.inputs) {
-		if c.body.vars[a.Name] == nil {
+		if c.body.vars[a.Name] != nil {
+			continue
+		}
+		if c.scope.module.triggerArgument(a.Name) {
+			fail(a.NameRange, "%s", c.notTriggered(a.Name))
+		} else {
 			fail(a.NameRange, "%s has no variable %q: %s", c.path(), a.Name, listed("its variables are", "it has none", c.body.vars))
 		}
 	}
@@ -113,6 +118,23 @@ func (l *loader) checkInputs(c *moduleCall) {
 			fail(c.rng, "%s must set the variable %q, which has no default", c.path(), v)
 		}
 	}
+}
+
+// notTriggered says what to write instead of an argument that lists what
+// triggers c.
+func (c *moduleCall) notTriggered(argument string) string {
+	return fmt.Sprintf("%s cannot take %s: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [%s.service]. For a type with several trigger actions, the one to run comes after it: %s.service.reload", c.path(), argument, c.name, c.name)
+}
+
+// triggerArgument reports whether name is the argument of a trigger action of
+// one of the types.
+func (m *module) triggerArgument(name string) bool {
+	for _, t := range m.types {
+		if slices.ContainsFunc(t.TriggerActions(), func(a resource.TriggerAction) bool { return a.Argument == name }) {
+			return true
+		}
+	}
+	return false
 }
 
 // listed says which names there are.

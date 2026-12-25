@@ -81,9 +81,13 @@ func (t target) notTriggered(name string, typ *resource.Type) string {
 		return fmt.Sprintf("a module has no trigger action, so %s cannot trigger %s: name an output of it that is a resource%s", name, t, t.call.resourceOutputs())
 	}
 	actions := b.typ.TriggerActions()
+	addr := t.String()
+	if t.block != nil && t.step.Keyed && t.block.forEach() == nil {
+		addr = t.block.name // as in x["reload"], with the action for a key
+	}
 	var each []string
 	for _, a := range actions {
-		each = append(each, t.String()+"."+a.Name)
+		each = append(each, addr+"."+a.Name)
 	}
 	switch {
 	case !b.typ.Triggerable():

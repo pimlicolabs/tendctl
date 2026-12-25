@@ -821,16 +821,18 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// A resource that is itself being created or replaced starts fresh and
 	// needs no trigger.
 	changed := changes{}
+	left := map[string]bool{} // of changed, those that are not in the config
 	for i, it := range items {
 		for _, rec := range steps[i] {
 			if removals[rec].Action == Delete {
 				changed.add(rec.Address)
+				left[rec.Address] = !slices.ContainsFunc(items, func(it *item) bool { return it.res.Address() == rec.Address })
 			}
 		}
 		if it.change != nil && it.change.Action != Move && it.change.Action != Import {
 			changed.add(it.res.Address())
 		}
-		it.fire(changed)
+		it.fire(changed, left)
 	}
 
 	for i, it := range items {
@@ -872,8 +874,9 @@ func (c changes) add(addr string) {
 // fire makes the item's change run its trigger action when changed holds a
 // resource that it lists in triggered_by, now or at the last apply. When that is
 // all it does, the item is added to changed. Of several actions that fire, the
-// strongest is the one that runs.
-func (it *item) fire(changed changes) {
+// strongest is the one that runs. left holds those of changed that left the
+// config.
+func (it *item) fire(changed changes, left map[string]bool) {
 	if !it.typ.Triggerable() {
 		return
 	}
@@ -890,7 +893,7 @@ func (it *item) fire(changed changes) {
 			if it.fires == nil {
 				it.fires = map[string]string{}
 			}
-			by, it.fires[src] = append(by, src), it.firedBy(src)
+			by, it.fires[src] = append(by, src), it.firedBy(src, left[src])
 		}
 	}
 	if len(by) == 0 {
@@ -910,22 +913,29 @@ func (it *item) fire(changed changes) {
 
 // firedBy returns the action that a change to the resource at src fires, one of
 // those that triggers the item: what the config says of src, by any of its
-// graph.Names, or, when it no longer lists src, what it said at the last apply.
-func (it *item) firedBy(src string) string {
-	names := graph.Names(src)
-	listed := func(by []string, actions map[string]string) (fired []string) {
-		for _, n := range names {
-			if slices.Contains(by, n) {
-				fired = append(fired, actions[n])
+// graph.Names, or what it said at the last apply. The config goes first, but for
+// a src that left it, which fires what it did before. When neither names an
+// action, as in a record from before the type had several, any could be meant.
+func (it *item) firedBy(src string, left bool) string {
+	said := []map[string]string{it.res.TriggerActions}
+	if it.rec != nil {
+		said = append(said, it.rec.TriggerActions)
+	}
+	if left {
+		slices.Reverse(said)
+	}
+	for _, actions := range said {
+		var fired []string
+		for _, n := range graph.Names(src) {
+			if a, ok := actions[n]; ok {
+				fired = append(fired, a)
 			}
 		}
-		return fired
+		if len(fired) > 0 {
+			return it.typ.StrongestAction(fired...)
+		}
 	}
-	fired := listed(it.res.TriggeredBy, it.res.TriggerActions)
-	if len(fired) == 0 && it.rec != nil {
-		fired = listed(it.rec.TriggeredBy, it.rec.TriggerActions)
-	}
-	return it.typ.StrongestAction(fired...)
+	return it.typ.StrongestAction("")
 }
 
 // checkTriggerActions reports a resource of a graph that does not say, or says

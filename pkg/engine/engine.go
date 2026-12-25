@@ -210,7 +210,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (*Pl
 		} else if back {
 			unplanned.add(addr)
 		}
-		it.fire(unplanned)
+		it.fire(unplanned, nil)
 		if it.change == nil {
 			if err := e.refreshRecord(st, it); err != nil {
 				return pl.plan, stop(err)

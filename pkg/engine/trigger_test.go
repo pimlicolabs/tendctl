@@ -44,6 +44,11 @@ func service(t *testing.T, by ...string) graph.Resource {
 	return r
 }
 
+func inModule(name string, r graph.Resource) graph.Resource {
+	r.Module = "module." + name
+	return r
+}
+
 // fired is what the plan says of the trigger of svc.s.
 func fired(p *Plan) string {
 	for _, c := range p.Changes {
@@ -102,7 +107,13 @@ func TestTriggerActions(t *testing.T) {
 			[]graph.Resource{s()}, "reload by kv.a", "reload s"},
 		"an instance leaves, of a block that moved": {
 			[]graph.Resource{x("1"), y("1"), s("kv.x restart")},
-			[]graph.Resource{x("1"), s("kv.x reload")}, `reload by kv.x["2"]`, "reload s"},
+			[]graph.Resource{x("1"), s("kv.x reload")}, `restart by kv.x["2"]`, "restart s"},
+		"an instance leaves, with its own entry, of a block that stays": {
+			[]graph.Resource{x("1"), y("1"), s("kv.x reload", `kv.x["2"] restart`)},
+			[]graph.Resource{x("1"), s("kv.x reload")}, `restart by kv.x["2"]`, "restart s"},
+		"a resource leaves, with its own entry, of a module that stays": {
+			[]graph.Resource{res(t, "a", "a", "1"), inModule("m", res(t, "b", "b", "1")), inModule("m", res(t, "c", "c", "1")), s("module.m reload", "module.m.kv.b restart")},
+			[]graph.Resource{res(t, "a", "a", "1"), inModule("m", res(t, "c", "c", "1")), s("module.m reload")}, "restart by module.m.kv.b", "restart s"},
 		"no longer listed, and changed": {
 			[]graph.Resource{a("1"), s("kv.a reload")},
 			[]graph.Resource{a("2"), s()}, "reload by kv.a", "reload s"},
@@ -196,22 +207,26 @@ func TestTriggerActionInASavedPlan(t *testing.T) {
 // source that leaves the config fires the strongest, which covers what it fired
 // then, and one that is still listed what the config says.
 func TestTriggerActionOfAnOldRecord(t *testing.T) {
+	a := func(v string) graph.Resource { return res(t, "a", "a", v) }
+	x := func(key string) graph.Resource { return res(t, `x["`+key+`"]`, key, "1") }
 	for _, tc := range []struct {
+		before    []graph.Resource
 		after     []graph.Resource
 		plan, ran string
 	}{
-		{[]graph.Resource{service(t)}, "restart by kv.a", "restart s"},
-		{[]graph.Resource{res(t, "a", "a", "2"), service(t, "kv.a reload")}, "reload by kv.a", "reload s"},
-		{[]graph.Resource{res(t, "a", "a", "1"), service(t, "kv.a reload")}, "", ""},
+		{[]graph.Resource{a("1"), service(t, "kv.a reload")}, []graph.Resource{service(t)}, "restart by kv.a", "restart s"},
+		{[]graph.Resource{x("1"), x("2"), service(t, "kv.x reload")}, []graph.Resource{x("1"), service(t, "kv.x reload")}, `reload by kv.x["2"]`, "reload s"},
+		{[]graph.Resource{a("1"), service(t, "kv.a reload")}, []graph.Resource{a("2"), service(t, "kv.a reload")}, "reload by kv.a", "reload s"},
+		{[]graph.Resource{a("1"), service(t, "kv.a reload")}, []graph.Resource{a("1"), service(t, "kv.a reload")}, "", ""},
 	} {
 		f := serviceFixture(t)
-		f.apply(res(t, "a", "a", "1"), service(t, "kv.a reload"))
+		f.apply(tc.before...)
 		st, err := f.engine.Store.Load()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := st.Resources["svc.s"].TriggerActions["kv.a"]; got != "reload" {
-			t.Fatalf("recorded %q", got)
+		if got := st.Resources["svc.s"].TriggerActions; len(got) != 1 {
+			t.Fatalf("recorded %v", got)
 		}
 		st.Resources["svc.s"].TriggerActions = nil
 		if err := f.engine.Store.Save(st); err != nil {

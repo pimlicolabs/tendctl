@@ -99,7 +99,7 @@ those before it do.
 
 ### `reloaded_by`
 
-Reloads the unit if it is to run, so that its main process stays. It needs an ExecReload. With `"running"` in `ignore_changes`, a stopped unit stays stopped. In `triggers`: `systemd_service.<name>.reload`.
+Reloads the unit if it is to run, so that its main process stays. It needs an ExecReload. With `"running"` in `ignore_changes`, a stopped unit stays stopped. A unit that the same apply started or restarted is left alone. In `triggers`: `systemd_service.<name>.reload`.
 
 </Attribute>
 
@@ -107,7 +107,7 @@ Reloads the unit if it is to run, so that its main process stays. It needs an Ex
 
 ### `restarted_by`
 
-Restarts the unit if it is to run. With `"running"` in `ignore_changes`, a stopped unit stays stopped. In `triggers`: `systemd_service.<name>.restart`.
+Restarts the unit if it is to run. With `"running"` in `ignore_changes`, a stopped unit stays stopped. A unit that the same apply started or restarted is left alone. In `triggers`: `systemd_service.<name>.restart`.
 
 </Attribute>
 
