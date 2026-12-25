@@ -284,7 +284,7 @@ func TestPostgresDatabaseRemoval(t *testing.T) {
 		roleOnly := databaseConfig(install, "")
 		create := func(name string) { h.apply(cfg(name, "")) }
 		fill := func(name string) {
-			h.sql(name, "set role app; create schema s; create table s.users (id int)")
+			h.sql(name, "create schema s; create table s.users (id int); alter table s.users owner to app")
 		}
 
 		// An empty one is dropped, together with the role that owns it.
