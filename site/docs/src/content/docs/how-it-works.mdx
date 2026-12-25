@@ -132,6 +132,7 @@ runs once for what changed, and is not lost:
 - **A service that already runs** when tend first comes to it, such as one that its
   package started, gets the action if tend changed a file for it in the same
   apply. The plan can only show this for a service that is on the host by then.
+  A package that was installed already is built again in the same way.
 - **What tend only adopts,** and finds as the config says, is no change. Taking
   over a host where everything is right restarts nothing.
 

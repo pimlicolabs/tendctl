@@ -1299,16 +1299,35 @@ cargo_package "t" {
 		h.apply(h.graph(""))
 
 		const path = `path = "/home/tester/src-copy"`
-		some("--path src-copy")
-		h.apply(cfg(path, "1"))
-		if err := cargoApplyErr(h, cfg(path, "2")); err == nil || !strings.Contains(err.Error(), "binary `tct2` already exists in destination") {
-			t.Fatalf("a directory's trigger: err = %v", err)
+		refused := func(what, build string) {
+			t.Helper()
+			if err := cargoApplyErr(h, cfg(path, build)); err == nil || !strings.Contains(err.Error(), "binary `tct2` already exists in destination") {
+				t.Fatalf("%s: err = %v", what, err)
+			}
+			kept(what)
 		}
-		kept("a directory's trigger")
+		// The apply makes what the crate is built from, so the build that was
+		// there before is older: it is adopted and built again, and that is
+		// due until it works.
+		some("--path src-copy")
+		refused("adopted, with its source made", "1")
+		h.sh("rm " + bin + "/tct2")
+		if got := summary(h.apply(cfg(path, "1"))); got != "cargo_package.t:trigger" {
+			t.Fatalf("got %s", got)
+		}
+		cargoSays(h, bin, "2.0.0 base none")
+		h.apply(h.graph(""))
+
+		// With that there as it should be, adopting builds nothing.
+		some("--path src-copy")
+		h.sh("printf 1 > /var/tmp/tend-cargo-build && chmod 644 /var/tmp/tend-cargo-build")
+		h.apply(cfg(path, "1"))
+		kept("adopted, with its source")
+		refused("a directory's trigger", "2")
 		h.sh("rm " + bin + "/tct2")
 		h.apply(cfg(path, "3"))
 		cargoSays(h, bin, "2.0.0 base none")
-		h.apply(h.graph(""))
+		h.apply(h.graph(removed("file.build", "delete")))
 	})
 }
 

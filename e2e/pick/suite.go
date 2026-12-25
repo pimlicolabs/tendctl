@@ -77,6 +77,8 @@ var engineTests = []string{
 	"TestCronJobInALoadedCrontab",
 	"TestGitBareRepoHookLeaves",
 	"TestPipPackageChangedWithItsVenv",
+	// What is due to something that was there before tend.
+	"TestCargoPackageSomeExecutables",
 	// Records, and the lifecycle in them.
 	"TestCronJobForgottenWithoutCrontab",
 	"TestFileLineRegexpChangeKeepsThePlace",
