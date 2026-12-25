@@ -36,7 +36,7 @@ func functions(dir string) map[string]function.Function {
 	fns := config.Functions(dir, true)
 	// In this map, since templates call functions through it.
 	for name, f := range fns {
-		fns[name] = config.Wrap(f, hideArguments, func(v cty.Value) cty.Value { return v })
+		fns[name] = config.Wrap(f, hideArguments, func(_ []cty.Value, v cty.Value) cty.Value { return v })
 	}
 	fns["env"] = function.New(&function.Spec{
 		Params: []function.Parameter{{Name: "name", Type: cty.String, AllowMarked: true, AllowUnknown: true}},

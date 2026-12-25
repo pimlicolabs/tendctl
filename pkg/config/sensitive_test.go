@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -272,6 +273,96 @@ exec "x" {
 		t.Fatal(errs)
 	}
 	if r := resourceOf(t, g, "exec.x"); !slices.Contains(r.Secrets, "SOMEBODY") || !slices.Contains(r.Secrets, hunter) {
+		t.Errorf("%q", r.Secrets)
+	}
+}
+
+// What a command prints of its text has nothing left of a secret when the texts
+// of the resource are hidden: neither what a function in a template or format
+// makes of it, nor the keys of a map that is sensitive as a whole. All of the
+// command is hidden when something that it was made of is not in it as it was.
+func TestSensitiveLeavesNothing(t *testing.T) {
+	const head = `variable "s" {
+  sensitive = true
+  default   = "Kx9@Long/Secret44"
+}
+variable "m" {
+  sensitive = true
+  type      = map(string)
+  default   = { alphaKey77 = "betaVal88" }
+}
+variable "deep" {
+  sensitive = true
+  default   = { alphaKey77 = { gammaKey99 = "betaVal88" } }
+}
+variable "sets" {
+  sensitive = true
+  type      = set(map(string))
+  default   = [{ alphaKey77 = "betaVal88" }]
+}
+exec "x" {
+  command      = %s
+  creates      = "/x"
+  irreversible = true
+}
+`
+	for name, tc := range map[string]struct{ expr, tmpl, want string }{
+		"replaced in a template":   {`templatefile("t", { s = var.s })`, `a ${s} b ${replace(replace(s, "@", "%40"), "/", "%2f")} c`, secret.Shown},
+		"upper in a template":      {`templatefile("t", { s = var.s })`, `a ${s} b ${upper(s)} c`, "a (sensitive) b (sensitive) c"},
+		"split in a template":      {`templatefile("t", { s = var.s })`, `a ${s} b ${join("|", split("@", s))} c`, "a (sensitive) b (sensitive) c"},
+		"cut in a template":        {`templatefile("t", { s = var.s })`, `a ${s} b ${format("%.6s", s)} c`, "a (sensitive) b (sensitive) c"},
+		"in an object":             {`templatefile("t", { o = { s = var.s, port = 5432 } })`, `%{ for k, v in o }${k}=${v} ${upper(v)} %{ endfor }`, "port=5432 5432 s=(sensitive) (sensitive) "},
+		"variables of a template":  {`templatefile("t", var.m)`, `a ${alphaKey77} ${upper(alphaKey77)}`, "a (sensitive) (sensitive)"},
+		"a template in a template": {`templatefile("t", { s = var.s })`, `a ${s} ${templatefile("u", { v = s })}`, "a (sensitive) (sensitive)!"},
+		"cut next to the whole":    {`format("%s %.6s", var.s, var.s)`, "", "(sensitive)"},
+		"keys in a for":            {`join(" ", [for k, v in var.m : "--user ${k}:${v}"])`, "", "--user (sensitive):(sensitive)"},
+		"keys in a string":         {`"a%{ for k, v in var.m } ${k}=${v}%{ endfor }"`, "", "a (sensitive)=(sensitive)"},
+		"keys in a template":       {`templatefile("t", { m = var.m })`, `a%{ for k, v in m } ${k}=${v}%{ endfor }`, "a (sensitive)=(sensitive)"},
+		"keys, changed":            {`join(" ", [for k, v in var.m : "${upper(k)}:${v}"])`, "", secret.Shown},
+		"keys as JSON":             {`jsonencode(var.m)`, "", `{"(sensitive)":"(sensitive)"}`},
+		"keys in it as JSON":       {`jsonencode({ a = 1, m = var.m })`, "", `{"a":1,"m":{"(sensitive)":"(sensitive)"}}`},
+		"keys further in":          {`join(" ", flatten([for g, m in var.deep : [for k, v in m : "${g} ${k} ${v}"]]))`, "", "(sensitive) (sensitive) (sensitive)"},
+		"keys further in alone":    {`join(" ", flatten([for m in var.deep : [for k, v in m : "x ${k} ${v}"]]))`, "", "x (sensitive) (sensitive)"},
+		"keys in a set":            {`join(" ", flatten([for m in var.sets : [for k, v in m : "x ${k} ${v}"]]))`, "", "x (sensitive) (sensitive)"},
+		"keys of a decoded text":   {`join(" ", [for k, v in jsondecode(sensitive("{\"alphaKey77\":\"betaVal88\"}")) : "x ${k} ${v}"])`, "", secret.Shown},
+		"keys function":            {`"a ${join(",", keys(var.m))} ${values(var.m)[0]}"`, "", "a (sensitive) (sensitive)"},
+	} {
+		dir := write(t, map[string]string{"main.hcl": fmt.Sprintf(head, tc.expr), "t": tc.tmpl, "u": "${v}!"})
+		g, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts})
+		if errs != "" {
+			t.Errorf("%s: %s", name, errs)
+			continue
+		}
+		r := resourceOf(t, g, "exec.x")
+		var spec struct{ Command string }
+		if err := json.Unmarshal(r.Spec, &spec); err != nil {
+			t.Fatal(err)
+		}
+		if shown := secret.New(r.Secrets...).Hide(spec.Command); shown != tc.want {
+			t.Errorf("%s: shows %q, want %q", name, shown, tc.want)
+		}
+	}
+}
+
+// The names of the settings in a sensitive object are plain words, which one
+// setting taken from it does not hide.
+func TestSensitiveNamesAreNotHidden(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": `
+variable "db" {
+  sensitive = true
+  default   = { user = "somebody", password = "` + hunter + `" }
+}
+exec "x" {
+  command      = "login password ${var.db.password}"
+  creates      = "/x"
+  irreversible = true
+}
+`})
+	g, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	if r := resourceOf(t, g, "exec.x"); !slices.Equal(r.Secrets, []string{hunter}) {
 		t.Errorf("%q", r.Secrets)
 	}
 }

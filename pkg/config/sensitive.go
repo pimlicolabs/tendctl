@@ -74,7 +74,8 @@ func OnlySensitive(v cty.Value) cty.Value {
 // SensitiveTexts returns the texts that must not be printed: those that v was
 // made of, and its own.
 func SensitiveTexts(v cty.Value) []string {
-	_, marks := follow(v).UnmarkDeep()
+	v = follow(v)
+	_, marks := v.WithMarks(keyMarks(v)).UnmarkDeep()
 	return textsOf(marks)
 }
 
@@ -100,8 +101,32 @@ func follow(v cty.Value) cty.Value {
 	return markTexts(v, false, nil)
 }
 
+// keyMarks returns the marks of the keys of each map and object in v that is
+// sensitive. A key has none of its own, and what is taken out of a map does not
+// have those of all its keys, which are often plain names: they are added where
+// the keys themselves come out.
+func keyMarks(v cty.Value) cty.ValueMarks {
+	out := cty.ValueMarks{}
+	bare, marks := v.Unmark()
+	if bare.IsNull() || !bare.IsKnown() || !bare.CanIterateElements() {
+		return out
+	}
+	keyed := hasSensitive(marks) && (bare.Type().IsMapType() || bare.Type().IsObjectType())
+	for it := bare.ElementIterator(); it.Next(); {
+		k, e := it.Element()
+		if keyed {
+			out[sensitive(k.AsString())] = struct{}{}
+		}
+		if !bare.Type().IsSetType() { // markTexts has seen to those in a set
+			maps.Copy(out, keyMarks(e))
+		}
+	}
+	return out
+}
+
 // markTexts is follow, or marks every text when v was given as it is. in has the
-// marks of what v is in.
+// marks of what v is in. A list, a map or an object in what is sensitive gets a
+// mark too: a for expression takes off that of the outer one.
 func markTexts(v cty.Value, given bool, in cty.ValueMarks) cty.Value {
 	bare, marks := v.Unmark()
 	all := cty.ValueMarks{}
@@ -129,8 +154,9 @@ func markTexts(v cty.Value, given bool, in cty.ValueMarks) cty.Value {
 		if within {
 			for it := bare.ElementIterator(); it.Next(); {
 				_, e := it.Element()
-				_, own := markTexts(e, given, all).UnmarkDeep()
-				v = v.WithMarks(own)
+				e = markTexts(e, given, all)
+				_, own := e.UnmarkDeep()
+				v = v.WithMarks(own, keyMarks(e))
 			}
 		}
 		return v
@@ -144,6 +170,13 @@ func markTexts(v cty.Value, given bool, in cty.ValueMarks) cty.Value {
 		} else {
 			listed = append(listed, e)
 		}
+	}
+	if within {
+		marks = maps.Clone(marks)
+		if marks == nil {
+			marks = cty.ValueMarks{}
+		}
+		marks[sensitive("")] = struct{}{}
 	}
 	switch {
 	case ty.IsObjectType():
@@ -165,21 +198,36 @@ var sensitiveFunc = function.New(&function.Spec{
 
 var errSensitiveArgument = errors.New("an argument is sensitive, and is not shown")
 
-// discreet returns f with errors that show nothing sensitive, and with the text
-// of what it returns in the marks. An error can quote any argument, as that of
-// a missing file does its path.
-func discreet(f function.Function) function.Function {
+// printsKeys are the functions that return the keys of a map, or a text with them.
+var printsKeys = map[string]bool{"format": true, "jsonencode": true, "keys": true}
+
+// discreet returns f, which configs call by name, with errors that show nothing
+// sensitive, and with the text of what it returns in the marks. An error can quote
+// any argument, as that of a missing file does its path.
+func discreet(name string, f function.Function) function.Function {
 	return Wrap(f, func(args []cty.Value, err error) error {
 		if slices.ContainsFunc(args, IsSensitive) {
 			return errSensitiveArgument
 		}
 		return err
-	}, follow)
+	}, func(args []cty.Value, v cty.Value) cty.Value {
+		if printsKeys[name] {
+			for _, a := range args {
+				v = v.WithMarks(keyMarks(a))
+			}
+		}
+		if name == "format" && IsSensitive(v) {
+			// It can cut one argument, as %.8s does, next to one that it leaves
+			// whole: that it has the secret says nothing about the rest.
+			return markTexts(v, true, nil)
+		}
+		return follow(v)
+	})
 }
 
 // Wrap returns f with hide applied to the errors of its calls, and result to what
 // it returns.
-func Wrap(f function.Function, hide func(args []cty.Value, err error) error, result func(cty.Value) cty.Value) function.Function {
+func Wrap(f function.Function, hide func(args []cty.Value, err error) error, result func(args []cty.Value, v cty.Value) cty.Value) function.Function {
 	// f itself deals with every kind of argument.
 	open := func(p function.Parameter) function.Parameter {
 		p.AllowMarked, p.AllowUnknown, p.AllowNull, p.AllowDynamicType = true, true, true, true
@@ -199,7 +247,7 @@ func Wrap(f function.Function, hide func(args []cty.Value, err error) error, res
 			if err != nil {
 				return v, hide(args, err)
 			}
-			return result(v), nil
+			return result(args, v), nil
 		},
 	}
 	for _, p := range f.Params() {
@@ -226,12 +274,52 @@ var quotesNoValue = map[string]bool{
 // Evaluate returns the value of expr in ctx, with errors that show nothing
 // sensitive.
 func Evaluate(expr hcl.Expression, ctx *hcl.EvalContext) (cty.Value, hcl.Diagnostics) {
+	restore := markLoops(expr)
 	v, diags := expr.Value(ctx)
+	restore()
 	if diags.HasErrors() {
 		return v, hideValues(diags, expr, ctx)
 	}
 	if picksBySensitive(expr, ctx) {
 		v = Sensitive(v)
+	}
+	return v, diags
+}
+
+// markLoops makes each for expression in expr go through a collection that has
+// its marks further in, and the marks of its keys when what it makes has them:
+// HCL gives it no mark for these. The function that it returns undoes this, since
+// HCL finds no variables in an expression of another package.
+func markLoops(expr hcl.Expression) (restore func()) {
+	was := map[*hclsyntax.ForExpr]hclsyntax.Expression{}
+	if node, ok := expr.(hclsyntax.Node); ok {
+		hclsyntax.VisitAll(node, func(n hclsyntax.Node) hcl.Diagnostics {
+			if loop, ok := n.(*hclsyntax.ForExpr); ok {
+				was[loop] = loop.CollExpr
+			}
+			return nil
+		})
+	}
+	for loop, coll := range was {
+		loop.CollExpr = marked{coll, loop.KeyVar != "" && reads(loop.ValExpr, map[string]bool{loop.KeyVar: true})}
+	}
+	return func() {
+		for loop, coll := range was {
+			loop.CollExpr = coll
+		}
+	}
+}
+
+// marked is the collection of a for expression, for markLoops.
+type marked struct {
+	hclsyntax.Expression
+	keys bool
+}
+
+func (m marked) Value(ctx *hcl.EvalContext) (cty.Value, hcl.Diagnostics) {
+	v, diags := m.Expression.Value(ctx)
+	if v = follow(v); m.keys {
+		v = v.WithMarks(keyMarks(v))
 	}
 	return v, diags
 }
