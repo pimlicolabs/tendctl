@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 )
 
 func TestCommandMissing(t *testing.T) {
@@ -407,9 +409,20 @@ func TestRunAsAnotherUser(t *testing.T) {
 	if out != want {
 		t.Errorf("as nobody: %q, want %q", out, want)
 	}
-	// root as root: no switch, the clean environment, from /root.
+	// Each has the PATH of their own (hostenv.PathOf), and root tend's.
+	uid, _ := strconv.Atoi(u.Uid)
+	for name, want := range map[string]string{"nobody": hostenv.PathOf(uid), "root": os.Getenv("PATH")} {
+		if out, err := c.Output(Command{Name: "sh", Args: []string{"-c", "echo $PATH"}, User: name}); err != nil || out != want+"\n" {
+			t.Errorf("PATH as %s: %q, %v; want %s", name, out, err, want)
+		}
+	}
+	// root as root: no switch, the clean environment, from root's home.
+	root, err := user.Lookup("root")
+	if err != nil {
+		t.Fatal(err)
+	}
 	out, err = c.Output(Command{Name: "sh", Args: []string{"-c", `id -u; echo "$HOME $TEND_AGENT_ONLY"`}, User: "root"})
-	if err != nil || out != "0\n/root \n" {
+	if err != nil || out != "0\n"+root.HomeDir+" \n" {
 		t.Errorf("as root: %q, %v", out, err)
 	}
 }

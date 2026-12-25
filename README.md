@@ -154,17 +154,24 @@ host, reads the state in `/var/lib/tend`, refreshes every resource, plans, and
 applies, saving state after every resource. It stops when the controller is
 cancelled (Ctrl-C) or gone: it interrupts the command it is at, starts nothing
 more and releases the lock. Every command it runs, an
-`exec`'s included, gets systemd's default `PATH`
-(`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), the C
+`exec`'s included, gets the `HOME` of the user it runs as, systemd's default
+`PATH` (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), the C
 locale (`LC_ALL=C`, without `LANGUAGE`) and umask 022, whatever the ssh
-session and sudo pass on, so tools print the same English messages on every
+session and sudo pass on, and also when tend manages the machine it is on. So tools print the same English messages on every
 host, and what they install for every user, such as a language package's
 commands, is readable by every user under a hardened umask too. Commands
 run as a user, root included (an `exec`'s, a `git_repo`'s, the language
 packages' tools), get a clean environment: exactly `HOME`, `USER`,
-`LOGNAME`, that `PATH` and `LC_ALL=C`, plus the resource's own variables,
+`LOGNAME`, `PATH` and `LC_ALL=C`, plus the resource's own variables,
 and start in the user's home (`/` when it is missing). Nothing else of the
 ssh session or sudo reaches them, such as `SUDO_USER` or `XDG_*`.
+
+On macOS, root's `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin`, after
+`/usr/local/bin` and `/usr/local/sbin` where only root can write them: tend, as
+root, runs no program from a directory that a user can write, and Homebrew's
+belong to the user who installed it. A command that runs as a user has
+Homebrew's directories first: `/opt/homebrew/bin`, `/opt/homebrew/sbin`,
+`/usr/local/bin`, `/usr/local/sbin`.
 
 State records whether tend **created** each resource or **adopted** one that
 was already there, which it recognizes by a stable identity such as a path or

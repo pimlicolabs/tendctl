@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/nss"
 )
 
@@ -31,8 +32,9 @@ type Command struct {
 	Env   []string
 	Stdin string
 	// User runs the command as that user, with a clean environment: exactly
-	// HOME, USER, LOGNAME, PATH (the agent's) and LC_ALL=C, then Env. The
-	// agent's other variables (SUDO_*, XDG_*, GOFLAGS...) are not passed.
+	// HOME, USER, LOGNAME, PATH (hostenv.PathOf, in which Name is found too)
+	// and LC_ALL=C, then Env. The agent's other variables (SUDO_*, XDG_*,
+	// GOFLAGS...) are not passed.
 	// The switch is made only when the user's uid is not tend's own, so
 	// tend running as that user needs no privilege. Empty runs it as tend's
 	// own user, with the agent's environment, then Env.
@@ -109,7 +111,14 @@ func (c *Ctx) command(cmd Command) (*exec.Cmd, error) {
 			return nil, err
 		}
 		p.Dir = workDir(cmd.Dir, u.HomeDir, true)
-		p.Env = userEnv(u.HomeDir, u.Username, os.Getenv("PATH"), cmd.Env)
+		uid, err := strconv.Atoi(u.Uid)
+		if err != nil {
+			return nil, fmt.Errorf("uid of %s: %w", u.Username, err)
+		}
+		if filepath.Base(cmd.Name) == cmd.Name {
+			p.Path, p.Err = hostenv.LookPath(cmd.Name, uid)
+		}
+		p.Env = userEnv(u.HomeDir, u.Username, hostenv.PathOf(uid), cmd.Env)
 	}
 	if cmd.Stdin != "" {
 		p.Stdin = strings.NewReader(cmd.Stdin)

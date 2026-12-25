@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -186,8 +187,8 @@ const readFileScript = `[ -e "$1" ] || exit 3
 exec head -c 16777217 -- "$1"`
 
 // lookTool finds a tool: each candidate in first that is an absolute path
-// to a regular file with an execute bit, in order, then name on the
-// agent's PATH, as an absolute path. ok is false when neither has it.
+// to a regular file with an execute bit, in order, then name on the PATH of
+// sc's commands, as an absolute path. ok is false when neither has it.
 // Callers run the path it returns.
 func (sc scope) lookTool(name string, first ...string) (path string, ok bool) {
 	for _, p := range first {
@@ -198,7 +199,7 @@ func (sc scope) lookTool(name string, first ...string) (path string, ok bool) {
 			return p, true
 		}
 	}
-	p, err := exec.LookPath(name)
+	p, err := hostenv.LookPath(name, sc.Owner.UID)
 	if err != nil || !filepath.IsAbs(p) {
 		return "", false
 	}
