@@ -271,7 +271,7 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 			return nil, none, append(diags, errDiag(err.Error(), &b.rng))
 		}
 		marks := hidden[f.Name]
-		if _, given := content.Attributes[f.Name]; !given && marks == nil && secrets.InValue(plain(v)) {
+		if _, given := content.Attributes[f.Name]; !given && marks == nil && secrets.WholeInValue(plain(v)) {
 			marks = all // the type made it of the others
 		}
 		if marks != nil {

@@ -595,3 +595,22 @@ func TestSensitiveInput(t *testing.T) {
 		}
 	}
 }
+
+// A default of the type that is also a line of a sensitive text is not made of it.
+func TestSensitiveLineIsADefault(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": `
+variable "s" { sensitive = true }
+mount "x" {
+  path   = "/mnt/x"
+  source = split("\n", var.s)[0]
+  fstype = "ext4"
+}
+`})
+	g, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts, Vars: map[string]string{"s": "/dev/" + hunter + "\ndefaults\n"}})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	if r := resourceOf(t, g, "mount.x"); !slices.Equal(r.Sensitive, []string{"source"}) || !strings.Contains(string(r.Spec), `"defaults"`) {
+		t.Errorf("%v: %s", r.Sensitive, r.Spec)
+	}
+}

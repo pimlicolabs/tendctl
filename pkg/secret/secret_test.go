@@ -130,25 +130,59 @@ func TestError(t *testing.T) {
 	}
 }
 
-func TestInDiff(t *testing.T) {
-	x := New("line one\nline two", "hunter2")
-	for d, want := range map[string]bool{
-		"@@ -1 +1 @@\n-a\n+b\n":                 false,
-		"@@ -1 +1 @@\n-a\n+T=hunter2\n":         true,
-		"@@ -1 +1 @@\n-T=hunter2\n+a\n":         true,
-		"@@ -1,2 +1,2 @@\n T=hunter2\n-a\n+b\n": true,
+// A diff is hidden as a whole when a whole text is in it. A line of one is hidden
+// by itself, with the short ones that can be next to it.
+func TestDiff(t *testing.T) {
+	x := New("[global]\npin=12\nTOKEN=abcdefgh12345678\n", "hunter2")
+	for d, want := range map[string]string{
+		"@@ -1 +1 @@\n-a\n+b\n":                                       "@@ -1 +1 @@\n-a\n+b\n",
+		"@@ -1 +1 @@\n-a\n+T=hunter2\n":                               "",
+		"@@ -1 +1 @@\n-T=hunter2\n+a\n":                               "",
+		"@@ -1,2 +1,2 @@\n T=hunter2\n-a\n+b\n":                       "",
+		"@@ -1,2 +1,2 @@\n [global]\n-a\n+b\n":                        "@@ -1,2 +1,2 @@\n (sensitive)\n-a\n+b\n",
+		"@@ -1 +1 @@\n-pin=12\n+b\n":                                  "@@ -1 +1 @@\n-pin=12\n+b\n",
+		"@@ -1,2 +1,2 @@\n-  pin=12\n+b\n #TOKEN=abcdefgh12345678;\n": "@@ -1,2 +1,2 @@\n-  (sensitive)\n+b\n #(sensitive);\n",
+		"@@ -1 +1 @@\n-X abcdefgh12345678\n+b\n":                      "@@ -1 +1 @@\n-X (sensitive)\n+b\n",
+		// The whole text on one side, with a line of the other between.
+		"@@ -1,3 +1,4 @@\n [global]\n+x\n pin=12\n TOKEN=abcdefgh12345678\n": "",
 	} {
-		if got := x.InDiff(d); got != want {
-			t.Errorf("%q: %v", d, got)
+		if got, ok := x.Diff(d); got != want || ok != (want != "") {
+			t.Errorf("%q: %q, %v", d, got, ok)
 		}
 	}
 	// Lines too short to be hidden alone, with one of the other side between.
 	x = New("ab\ncd")
-	if !x.InDiff("@@ -1,2 +1,2 @@\n ab\n-x\n+cd\n") || x.InDiff("@@ -1,2 +1,2 @@\n ab\n-x\n+y\n") {
-		t.Error("a text of several lines")
+	if _, ok := x.Diff("@@ -1,2 +1,2 @@\n ab\n-x\n+cd\n"); ok {
+		t.Error("a text of short lines")
 	}
-	if (*Texts)(nil).InDiff("+a") {
+	const d = "@@ -1,2 +1,2 @@\n ab\n-x\n+y\n"
+	if got, ok := x.Diff(d); got != d || !ok {
+		t.Errorf("a short line: %q", got)
+	}
+	if got, ok := (*Texts)(nil).Diff("+a"); got != "+a" || !ok {
 		t.Error("nil finds something")
+	}
+}
+
+// What the config has in clear hides nothing, unless it is a whole text.
+func TestExcept(t *testing.T) {
+	x := New("[global]\nkey=abcdefgh\n", "whole-secret")
+	spec := json.RawMessage(`{"content": "a\n[global]\nwhole-secret\n", "n": {"k": 1}, "hidden": "key=abcdefgh"}`)
+	const text = "[global] key=abcdefgh whole-secret"
+	if got := x.Except(spec, []string{"hidden"}).Hide(text); got != "[global] (sensitive) (sensitive)" {
+		t.Errorf("got %q", got)
+	}
+	if got := x.Except(nil, nil).Hide(text); got != "(sensitive) (sensitive) (sensitive)" {
+		t.Errorf("without a spec: %q", got)
+	}
+	if got := x.Hide(text); got != "(sensitive) (sensitive) (sensitive)" {
+		t.Errorf("Except changed the texts it was made of: %q", got)
+	}
+	if !x.In("[global]") || x.Whole("[global]") || !x.Whole("a whole-secret") || !x.WholeInValue([]any{"whole-secret"}) || x.WholeInValue("[global]") {
+		t.Error("Whole")
+	}
+	if (*Texts)(nil).Except(spec, nil) != nil {
+		t.Error("nil")
 	}
 }
 

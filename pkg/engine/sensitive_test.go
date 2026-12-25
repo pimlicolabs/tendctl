@@ -560,3 +560,157 @@ func TestSensitiveInProvider(t *testing.T) {
 		t.Errorf("%+v, spec %s", rec, rec.Spec)
 	}
 }
+
+// keyFile is a sensitive text of several lines, some of which say nothing.
+const keyFile = "[global]\nprocess-max=4\npin=12\nkey=" + hunter + "\n"
+
+func (w *watched) write(content string) {
+	w.t.Helper()
+	if err := os.WriteFile(filepath.Join(w.dir, "f"), []byte(content), 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// A file that has an ordinary line of a sensitive text shows its diff, and so do
+// an attribute and an ID.
+func TestSensitiveLineHidesNoFile(t *testing.T) {
+	w := watch(t)
+	w.vars["s"] = keyFile
+	const src = `
+file "key" {
+  path    = "DIR/key"
+  content = var.s
+  OWN
+}
+file "conf" {
+  path    = "DIR/conf"
+  content = "[global]\nprocess-max=4\nbucket=%s\n"
+  OWN
+}
+fake_note "x" {
+  name = "DIR/note"
+  text = "[global] %s"
+}
+file_line "x" {
+  path = "DIR/f"
+  line = "[global] # %s"
+}
+`
+	w.write("")
+	w.apply("first", fmt.Sprintf(src, "one", "one", "one"))
+	p := w.plan("another bucket", fmt.Sprintf(src, "two", "two", "two"))
+	raw, _ := json.Marshal(p)
+	for _, want := range []string{` [global]\n process-max=4\n-bucket=one\n+bucket=two\n`, `"old":"[global] one","new":"[global] two"`, `/f: \"[global] # two\"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("the plan has no %s: %s", want, raw)
+		}
+	}
+	if strings.Contains(string(raw), "hmac:") {
+		t.Errorf("the plan hides something: %s", raw)
+	}
+}
+
+// change returns the change of the resource at addr.
+func change(t *testing.T, p *Plan, addr string) Change {
+	t.Helper()
+	i := slices.IndexFunc(p.Changes, func(c Change) bool { return c.Address == addr })
+	if i < 0 {
+		t.Fatalf("%s does not change: %+v", addr, p.Changes)
+	}
+	return p.Changes[i]
+}
+
+// A file that something else wrote with a sensitive text of several lines, such as
+// an exec that got it in env, has no mark. A diff has only some of its lines, and
+// after an edit the file does too: they are hidden, and not what is around them.
+func TestSensitiveLinesOnTheHost(t *testing.T) {
+	const (
+		held = "fake_note \"x\" {\n name = \"DIR/note\"\n env = { K = var.s }\n}\n"
+		port = held + "file_line \"port\" {\n path = \"DIR/f\"\n regexp = \"^port=\"\n line = \"port=2\"\n}"
+	)
+	w := watch(t)
+	w.vars["s"] = keyFile
+	var p *Plan
+	var ch Change
+	for what, content := range map[string]string{"the whole text": keyFile, "without a line": strings.TrimPrefix(keyFile, "[global]\n")} {
+		w.write(content + "port=1\n")
+		p = w.plan(what, port)
+		ch = change(t, p, "file_line.port")
+		if want := " (sensitive)\n (sensitive)\n (sensitive)\n-port=1\n+port=2\n"; ch.Sensitive || !strings.HasSuffix(ch.TextDiff, want) || ch.Hidden == "" {
+			t.Errorf("%s: %+v", what, ch)
+		}
+	}
+	// A saved plan is that of the same host.
+	w.write("process-max=4\npin=12\nkey=" + hunter + "\nport=1\n")
+	p = w.plan("to save", port)
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved Plan
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	w.write("process-max=5\npin=12\nkey=" + hunter + "\nport=1\n")
+	if _, err := w.e.Apply(context.Background(), w.graph(port), &saved); !errors.Is(err, ErrPlanChanged) {
+		t.Errorf("another line on the host: %v", err)
+	}
+	w.write("process-max=4\npin=12\nkey=" + hunter + "\nport=1\n")
+	if _, err := w.e.Apply(context.Background(), w.graph(port), &saved); err != nil {
+		t.Errorf("the saved plan: %v", err)
+	}
+
+	// The line itself, as a file_line observes it, copies it and has it in its ID.
+	w.write("process-max=4\nkey=" + hunter + "\n")
+	p = w.plan("the line replaced", held+"file_line \"key\" {\n path = \"DIR/f\"\n regexp = \"^key=\"\n line = \"key=none\"\n}")
+	ch = change(t, p, "file_line.key")
+	if old, _ := ch.Diff[0].Old.(string); !strings.HasPrefix(old, "hmac:") || !strings.HasSuffix(ch.TextDiff, "-(sensitive)\n+key=none\n") {
+		t.Errorf("the line replaced: %+v", ch)
+	}
+	p = w.plan("the line copied", held+"file_replace \"key\" {\n path = \"DIR/f\"\n regexp = \"(?m)^(key=.*)$\"\n replacement = \"# $1\"\n}")
+	if ch = change(t, p, "file_replace.key"); !strings.HasSuffix(ch.TextDiff, "-(sensitive)\n+# (sensitive)\n") {
+		t.Errorf("the line copied: %+v", ch)
+	}
+}
+
+// The line of a key that was in the config in clear is not shown by the plan that
+// moves the key to a sensitive value of another resource.
+func TestSensitiveLineOutOfTheConfig(t *testing.T) {
+	w := watch(t)
+	w.write("a\n")
+	if _, err := w.e.Apply(context.Background(), w.graph("file_line \"x\" {\n path = \"DIR/f\"\n line = \"key="+hunter+"\"\n}"), nil); err != nil {
+		t.Fatal(err)
+	}
+	w.event, w.vars["s"] = nil, keyFile
+	const src = "file \"key\" {\n path = \"DIR/key\"\n content = var.s\n OWN\n}\n"
+	if ch := change(t, w.plan("moved", src), "file_line.x"); !strings.HasSuffix(ch.ID, `/f: "(sensitive)"`) {
+		t.Errorf("its ID is %q", ch.ID)
+	}
+	w.apply("moved", src)
+}
+
+// A resource that writes one line of a key, or a text made around the key, is
+// hidden by the mark, also when somebody changed the file.
+func TestSensitiveLineOfAKey(t *testing.T) {
+	const line = `split("\n", var.s)[3]`
+	for name, src := range map[string]string{
+		"file_line":  "file_line \"x\" {\n path = \"DIR/f\"\n line = " + line + "\n}",
+		"file_block": "file_block \"x\" {\n path = \"DIR/f\"\n content = \"${" + line + "}\\n\"\n marker = \"# {mark} m\"\n}",
+		"file":       "file \"x\" {\n path = \"DIR/f\"\n content = \"a\\n${" + line + "}\\n\"\n OWN\n}",
+		"a template": "file \"x\" {\n path = \"DIR/f\"\n content = \"# made\\n%{ for l in split(\"\\n\", var.s) }${l}\\n%{ endfor }\"\n OWN\n}",
+		"indented":   "file \"x\" {\n path = \"DIR/f\"\n content = \"a:\\n  ${indent(2, var.s)}\"\n OWN\n}",
+	} {
+		w := watch(t)
+		w.vars["s"] = keyFile
+		w.write("[global]\nkey=old\n")
+		if ch := change(t, w.plan(name, src), strings.Fields(src)[0]+".x"); !ch.Sensitive || ch.TextDiff != "" {
+			t.Errorf("%s: %+v", name, ch)
+		}
+		w.apply(name, src)
+		w.write("process-max=4\nkey=" + hunter + "\nby hand\n")
+		w.plan(name+", by hand", src)
+		w.plan(name+", removed", "")
+		// Another resource takes the file, without a secret.
+		w.plan(name+", another", "file \"y\" {\n path = \"DIR/f\"\n content = \"[global]\\n\"\n OWN\n}\nremoved {\n from = "+strings.Fields(src)[0]+".x\n on_remove = \"forget\"\n}")
+	}
+}
