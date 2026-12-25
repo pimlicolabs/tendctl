@@ -49,6 +49,8 @@ one of three kinds, which can depend on the spec:
   thing's place since.
 - A file tend created, for whichever resource, is deleted when a removal leaves it empty,
   unless another resource keeps it. One that was there before stays, empty.
+- When deleting would lose data that the thing holds (`docker_volume`, `postgres_database`),
+  the plan needs an `on_remove` also for what tend created (`RemovalCheck.Loses`).
 - The plan says what a removal takes along or why it cannot go ahead (`RemovalChecker`).
   What stays because something needs it is logged.
 

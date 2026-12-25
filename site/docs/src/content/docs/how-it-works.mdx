@@ -72,6 +72,10 @@ removing it from the config does:
 | When | It did not exist, so tend made it. | It was already there. |
 | Removing it from the config | Deletes it. | The plan fails until you say `"delete"` or `"forget"`. |
 
+What holds data needs that decision even when tend created it: a
+[`docker_volume`](/docs/reference/resources/docker_volume/) with files in it, or a
+[`postgres_database`](/docs/reference/resources/postgres_database/) with tables.
+
 tend adopts only what it can recognize for certain: the file at a path, the
 package or the user of a name. It keeps no copy of what it changes, so the diff
 in the plan is the place to see what would be lost.

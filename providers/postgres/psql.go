@@ -27,16 +27,20 @@ func psql(c *resource.Ctx, port int, database, script string) (string, error) {
 	out, err := c.Output(resource.Command{
 		Name: "psql",
 		Args: []string{"--no-psqlrc", "--quiet", "--tuples-only", "--no-align", "--set=ON_ERROR_STOP=1",
-			"--port=" + strconv.Itoa(port), "--dbname=" + database},
+			"--port=" + strconv.Itoa(port)},
+		// As an argument, a name with "=" would be read as connection options.
+		Env: []string{"PGDATABASE=" + database},
 		// Not an argument: other users can read those, and a script can hold
-		// a password's verifier.
-		Stdin: script,
+		// a password's verifier. The search path keeps out functions that
+		// someone made in the database under the names of PostgreSQL's own:
+		// they would run as the superuser.
+		Stdin: "set search_path = pg_catalog, pg_temp;\n" + script,
 		User:  superuser,
 	})
 	if err == nil {
 		return out, nil
 	}
-	if resource.CommandMissing(err) || resource.UserMissing(err) {
+	if notInstalled(err) {
 		return "", fmt.Errorf("%w (port %d): PostgreSQL is not installed: %w", errNoServer, port, err)
 	}
 	// 2: psql could not connect, or lost the connection.
@@ -45,6 +49,35 @@ func psql(c *resource.Ctx, port int, database, script string) (string, error) {
 		return "", fmt.Errorf("%w (port %d): %w", errNoServer, port, err)
 	}
 	return "", err
+}
+
+// notInstalled reports whether err says that the host has no PostgreSQL.
+func notInstalled(err error) bool {
+	return resource.CommandMissing(err) || resource.UserMissing(err)
+}
+
+// drop drops a role or a database, if it is there.
+func drop(c *resource.Ctx, port int, kind, name string) error {
+	_, err := psql(c, port, "postgres", fmt.Sprintf("drop %s if exists %s;", kind, ident(name)))
+	if err != nil && notInstalled(err) {
+		c.Logf("PostgreSQL is not installed any more: there is no %s to drop", kind)
+		return nil
+	}
+	return err
+}
+
+// checkServer returns check, the answer about the removal of thing, unless err
+// says that no server gave it: one that is stopped has to run for the removal,
+// and without PostgreSQL drop has nothing to do.
+func checkServer(check resource.RemovalCheck, err error, thing string, port int) (resource.RemovalCheck, error) {
+	switch {
+	case !errors.Is(err, errNoServer):
+		return check, err
+	case notInstalled(err):
+		return resource.RemovalCheck{}, nil
+	}
+	return resource.RemovalCheck{OrForget: true, Problem: fmt.Sprintf(
+		"PostgreSQL has to run to drop the %s, and none answers on port %d: start it.", thing, port)}, nil
 }
 
 // query runs a query that gives one JSON value, or no row, and decodes it
@@ -82,4 +115,23 @@ func checkName(attr, name string) error {
 		return fmt.Errorf("%s %q: PostgreSQL's names have at most 63 bytes, and this has %d", attr, name, len(name))
 	}
 	return nil
+}
+
+// checkPort sets the default port and refuses what is none.
+func checkPort(port **int) error {
+	if *port == nil {
+		*port = new(defaultPort)
+	}
+	if p := **port; p < 1 || p > 65535 {
+		return fmt.Errorf("port %d: use 1 to 65535", p)
+	}
+	return nil
+}
+
+// serverID is the ID of something in the server on port.
+func serverID(name string, port int) string {
+	if port != defaultPort {
+		return fmt.Sprintf("%s on port %d", name, port)
+	}
+	return name
 }

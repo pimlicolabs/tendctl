@@ -10,7 +10,7 @@ programs that tend runs on the host. There are two:
 | Provider | Types |
 | --- | --- |
 | `docker` | [Containers, Compose projects, images and more](/docs/reference/resources/#docker) |
-| `postgres` | [PostgreSQL roles](/docs/reference/resources/#postgresql) |
+| `postgres` | [PostgreSQL roles and databases](/docs/reference/resources/#postgresql) |
 
 Installing the software is still up to tend's own types. The provider manages
 what is inside it.
@@ -50,6 +50,11 @@ postgres_role "app" {
   password   = env("APP_DB_PASSWORD")
   depends_on = [systemd_service.postgresql]
 }
+
+postgres_database "app" {
+  name  = "appdb"
+  owner = postgres_role.app.name
+}
 ```
 
 Tell each command where the provider is:
@@ -64,8 +69,33 @@ the host: tend copies the provider there, as it does itself.
 A [module](/docs/guides/modules/) that uses the provider's types has the
 `provider` block itself. The flag is the same.
 
-One apply can install the server and create the role. While PostgreSQL or Docker
-is not running, the plan shows everything in it as new.
+One apply can install the server and create the role and its database. While
+PostgreSQL or Docker is not running, the plan shows everything in it as new.
+
+## Remove a database
+
+A `postgres_database` that tend created and that has no tables is dropped when it
+leaves the config. With tables or large objects in it, the plan fails until you
+decide:
+
+```text
+postgres_database.app: The database appdb holds 2 tables (public.orders, public.users), which deleting it loses for good. Say what happens to it with
+  removed {
+    from      = postgres_database.app
+    on_remove = "delete"   # or "forget", which leaves it on the host
+  }
+```
+
+A new `name` removes the old database too, so it needs the same decision, in the
+`lifecycle` of the resource.
+
+tend does not close anyone's connections. A database is dropped at the end of the
+apply, so that an app which the same apply stops or moves to another database lets
+go of it first. If connections are open even then, the apply fails and says whose
+they are. Stop those programs, and apply again.
+
+A role can leave together with its databases. While it still owns something in
+another database, the plan fails and says what that is.
 
 ## Secrets
 
