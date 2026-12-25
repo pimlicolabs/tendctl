@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/base64"
+	"encoding/json/jsontext"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -46,7 +47,7 @@ func functionsOver(dir files) map[string]function.Function {
 		"format":     describe(stdlib.FormatFunc, "Formats the arguments with a printf-style format string, such as \"%s:%d\"."),
 		"indent":     stdlib.IndentFunc,
 		"join":       stdlib.JoinFunc,
-		"jsondecode": describe(stdlib.JSONDecodeFunc, "Parses a string as JSON. An object of it becomes an object, and an array a list whose elements can have different types."),
+		"jsondecode": jsonDecodeFunc,
 		"jsonencode": stdlib.JSONEncodeFunc,
 		"keys":       stdlib.KeysFunc,
 		"length":     stdlib.LengthFunc,
@@ -76,6 +77,24 @@ func functionsOver(dir files) map[string]function.Function {
 	fns["templatefile"] = templateFileFunc(dir, fns)
 	return fns
 }
+
+// jsonDecodeFunc is the library's function for a text that is one JSON value and
+// has no key twice in an object. The library takes the last of these, and what
+// the others say would be lost without a word.
+var jsonDecodeFunc = function.New(&function.Spec{
+	Description: "Parses a string as JSON. An object of it becomes an object, and an array a list whose elements can have different types. Fails if an object has a key twice.",
+	Params:      []function.Parameter{{Name: "str", Type: cty.String}},
+	Type: func(args []cty.Value) (cty.Type, error) {
+		if args[0].IsKnown() {
+			text := jsontext.Value(args[0].AsString())
+			if err := text.Compact(jsontext.AllowDuplicateNames(false)); err != nil {
+				return cty.NilType, fmt.Errorf("the text is not valid JSON: %w", err)
+			}
+		}
+		return stdlib.JSONDecodeFunc.ReturnTypeForValues(args)
+	},
+	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) { return stdlib.JSONDecodeFunc.Call(args) },
+})
 
 // describe replaces a library function's description, where the original is
 // wrong or unclear in tend's reference.

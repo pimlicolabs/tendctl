@@ -75,6 +75,32 @@ func TestTarget(t *testing.T) {
 	}
 }
 
+// Each host of a hosts block is reached in its own way.
+func TestTargetOfMadeHosts(t *testing.T) {
+	write(t, map[string]string{"base/main.hcl": "", "hosts.json": `{
+		"a": {"ip": "10.0.0.1", "port": 22, "password": "pass-a"},
+		"b": {"ip": "10.0.0.2", "port": 2222, "password": null}
+	}`})
+	f := loaded(t, `hosts {
+  for_each      = jsondecode(file("hosts.json"))
+  config        = ["./base"]
+  ssh           = "root@${each.value.ip}"
+  ssh_options   = ["-p", each.value.port]
+  sudo_password = each.value.password
+}`)
+	for i, want := range []string{"root@10.0.0.1 -p 22 pass-a", "root@10.0.0.2 -p 2222 fallback"} {
+		at, err := f.Hosts[i].Target(Options{SudoPassword: "fallback"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := at.(*target.Remote)
+		ssh := r.Transport.(*target.SSH)
+		if got := ssh.Destination + " " + strings.Join(ssh.Options, " ") + " " + r.SudoPassword; got != want {
+			t.Errorf("%s: %s, want %s", f.Hosts[i].Name, got, want)
+		}
+	}
+}
+
 func TestConfig(t *testing.T) {
 	t.Setenv("VERSION", "")
 	os.Unsetenv("VERSION")

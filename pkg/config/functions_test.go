@@ -239,7 +239,8 @@ func TestJSONDecode(t *testing.T) {
 	if err != nil || !got.RawEquals(want) {
 		t.Errorf("%#v %v", got, err)
 	}
-	for _, text := range []string{"", "{", "{} x"} {
+	// A key that is there twice would drop a host without a word.
+	for _, text := range []string{"", "{", "{} x", "{}}", `{"a": 1, "a": 2}`, `[{"a": {"b": 1, "b": 1}}]`} {
 		if v, err := call("", "jsondecode", cty.StringVal(text)); err == nil {
 			t.Errorf("%q: %#v", text, v)
 		}

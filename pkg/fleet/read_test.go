@@ -304,6 +304,8 @@ func TestLoadErrors(t *testing.T) {
 		"made, all":          {"hosts {" + config + " for_each = [\"all\"]\n}", "fleet.hcl:3: all: a host cannot be named all"},
 		"made, group":        {"hosts {" + config + " for_each = [\"web\"]\n}\ngroup \"web\" {}", `fleet.hcl:1: host "web" has the name of the group declared at fleet.hcl:5`},
 		"made twice":         {"hosts {" + config + " for_each = [\"a\", \"b\", \"a\"]\n}", `fleet.hcl:3: for_each has the host "a" twice`},
+		"made twice, object": {"hosts {" + config + " for_each = {\n  a = 1\n  (\"a\") = 2\n }\n}", `fleet.hcl:5: host "a" is already declared at fleet.hcl:4`},
+		"made twice, JSON":   {"hosts {" + config + " for_each = jsondecode(\"{\\\"a\\\": 1, \\\"a\\\": 2}\")\n}", "fleet.hcl:3: Error in function call\n\nCall to function \"jsondecode\" failed: the text is not valid JSON: "},
 		"made and written":   {"hosts {" + config + " for_each = [\"a\"]\n}\nhost \"a\" {}", `fleet.hcl:5: host "a" is already declared at fleet.hcl:1`},
 		"written and made":   {"host \"a\" {" + config + "}\nhosts {\n for_each = [\"a\"]\n}", `fleet.hcl:4: host "a" is already declared at fleet.hcl:1`},
 		"made by two":        {"hosts {" + config + " for_each = [\"a\"]\n}\nhosts {\n for_each = { a = 1 }\n}", `fleet.hcl:5: host "a" is already declared at fleet.hcl:1`},
@@ -612,6 +614,7 @@ func TestErrorsShowNothingRead(t *testing.T) {
 	t.Setenv("HERE", "base/..")
 	t.Setenv("HOSTS", `{"a": {"ip": ["s3cret"], "s3cret": 1, "groups": ["s3cret"], "file": "s3cret", "list": ["s3cret", "s3cret"]}}`)
 	t.Setenv("BROKEN", "s3cret")
+	t.Setenv("TWICE", `{"s3cret": 1, "s3cret": 2}`)
 	t.Setenv("SPACES", "s3cret s3cret")
 	write(t, map[string]string{
 		"base/main.hcl": "",
@@ -649,6 +652,8 @@ func TestErrorsShowNothingRead(t *testing.T) {
 		config + "vars = { a = env(\"TOK\"), b = 1/0 }\n}":                            "Error: fleet.hcl:3: vars.b has a number that is not finite\n\n",
 
 		"hosts { for_each = jsondecode(env(\"BROKEN\")) }":                                         in(1, "jsondecode"),
+		"hosts { for_each = jsondecode(env(\"TWICE\")) }":                                          in(1, "jsondecode"),
+		"hosts { for_each = { (env(\"SPACES\")) = 1, (env(\"SPACES\")) = 2 } }":                    "Error: fleet.hcl:1: (from the environment) is not a valid host name: it cannot be empty, start with - or have a comma or white space in it\n\n",
 		"hosts { for_each = env(\"BROKEN\") }":                                                     "Error: fleet.hcl:1: for_each: must be a map, or a set or list of strings, not string\n\n",
 		"hosts { for_each = [env(\"SPACES\")] }":                                                   "Error: fleet.hcl:1: (from the environment) is not a valid host name: it cannot be empty, start with - or have a comma or white space in it\n\n",
 		"hosts { for_each = { (env(\"SPACES\")) = 1 } }":                                           "Error: fleet.hcl:1: (from the environment) is not a valid host name: it cannot be empty, start with - or have a comma or white space in it\n\n",

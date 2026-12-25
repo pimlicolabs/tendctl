@@ -303,6 +303,14 @@ func (r *reader) elements(b block) []declaration {
 		}
 		out = append(out, declaration{b, cty.ObjectVal(map[string]cty.Value{"key": key, "value": vals[i]})})
 	}
+	// An object that is written with a key twice has only the last.
+	written := map[string]hcl.Range{}
+	for _, p := range r.pairs(a.Expr) {
+		if prev, ok := written[p.name]; ok && validHostName(p.name) {
+			r.errorf(p.key, "host %q is already declared at %s", p.name, line(prev))
+		}
+		written[p.name] = p.key
+	}
 	return out
 }
 
@@ -597,15 +605,30 @@ func finite(v cty.Value) bool {
 // nothing when it is not written as one, such as local.common.
 func (r *reader) valueRanges(expr hcl.Expression) map[string]hcl.Range {
 	out := map[string]hcl.Range{}
-	pairs, diags := hcl.ExprMap(expr)
-	if diags.HasErrors() {
-		return out
+	for _, p := range r.pairs(expr) {
+		out[p.name] = p.value
 	}
-	for _, p := range pairs {
-		key, _ := p.Key.Value(r.ctx) // evaluated without an error before
+	return out
+}
+
+// pair is an item of an object as it is written.
+type pair struct {
+	name       string
+	key, value hcl.Range
+}
+
+// pairs returns the items of an object that is evaluated without an error, or
+// nothing when it is not written as one.
+func (r *reader) pairs(expr hcl.Expression) (out []pair) {
+	written, diags := hcl.ExprMap(expr)
+	if diags.HasErrors() {
+		return nil
+	}
+	for _, p := range written {
+		key, _ := p.Key.Value(r.ctx)
 		key, _ = key.Unmark()
 		if key, err := convert.Convert(key, cty.String); err == nil && key.IsKnown() && !key.IsNull() {
-			out[key.AsString()] = p.Value.Range()
+			out = append(out, pair{key.AsString(), p.Key.Range(), p.Value.Range()})
 		}
 	}
 	return out

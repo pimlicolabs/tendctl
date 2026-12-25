@@ -166,7 +166,7 @@ join(", ", ["curl", "git"])
 
 `jsondecode(str)`
 
-Parses a string as JSON. An object of it becomes an object, and an array a list whose elements can have different types.
+Parses a string as JSON. An object of it becomes an object, and an array a list whose elements can have different types. Fails if an object has a key twice.
 
 ```hcl
 jsondecode("{\"port\": 8080, \"tags\": [\"web\", 1]}")
