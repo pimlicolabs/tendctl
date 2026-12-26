@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -231,7 +229,7 @@ func (archiveImpl) Delete(c *resource.Ctx, s *ArchiveSpec, d archiveData) error 
 // whichever path leads to it. It is not resolved here: a link that took the
 // place of what a record names may lead to another archive.
 func manifestPath(c *resource.Ctx, dir string) string {
-	return filepath.Join(c.DataDir, "archive-"+sha256Hex([]byte(dir))[:16]+".json")
+	return filepath.Join(c.DataDir, "archive-"+sha256Hex([]byte(resource.PathKey(dir)))[:16]+".json")
 }
 
 // readManifest reads the manifest of the directory path leads to: nil when
@@ -293,12 +291,12 @@ func changes(c *resource.Ctx, dir string, entries []extracted) (out, back []stri
 			continue
 		}
 		var kinds []string
-		err := t.at(e.Path, func(p string) error {
-			fi, err := lstatPlain(p)
+		err := t.at(e.Path, func(at *entry) error {
+			fi, err := at.lstat()
 			if err != nil || fi == nil {
 				return err
 			}
-			kinds, err = differences(e, p, fi, true)
+			kinds, err = differences(e, at, fi, true)
 			return err
 		})
 		switch {
@@ -316,13 +314,13 @@ func changes(c *resource.Ctx, dir string, entries []extracted) (out, back []stri
 }
 
 // differences names what differs between an extracted entry and fi, what is
-// at path, through a descriptor, now: "type", or any of "mode", "owner",
+// at the entry now: "type", or any of "mode", "owner",
 // "group", "content" and "target", and is empty, not nil, when nothing does.
 // A file of another size has other content. With quick, a file whose size
 // and mtime are e's has e's content, and only a moved mtime makes it hashed,
 // so a touch alone is no change: that holds for a file tend wrote with those
 // values.
-func differences(e extracted, path string, fi fs.FileInfo, quick bool) ([]string, error) {
+func differences(e extracted, at *entry, fi fs.FileInfo, quick bool) ([]string, error) {
 	if entryType(fi) != e.Type {
 		return []string{"type"}, nil
 	}
@@ -341,7 +339,7 @@ func differences(e extracted, path string, fi fs.FileInfo, quick bool) ([]string
 	case "file":
 		differs := fi.Size() != e.Size
 		if !differs && (!quick || fi.ModTime().UnixNano() != e.MTime) {
-			f, err := openAt(unix.AT_FDCWD, path, 0, path)
+			f, err := openAt(int(at.dir.Fd()), at.name, 0, at.path)
 			if err != nil {
 				return nil, err
 			}
@@ -356,7 +354,7 @@ func differences(e extracted, path string, fi fs.FileInfo, quick bool) ([]string
 			kinds = append(kinds, "content")
 		}
 	case "symlink":
-		target, err := os.Readlink(path)
+		target, err := at.readlink()
 		if err != nil {
 			return nil, err
 		}
@@ -383,7 +381,7 @@ func entryType(fi fs.FileInfo) string {
 // others reports whether the entry rel under dir is another resource's: it
 // is in c.Managed, or under what another resource has (underOthers).
 func others(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.FileInfo, error)) bool {
-	return c.Managed[filepath.Join(dir, rel)] || underOthers(c, dir, rel, lstat)
+	return c.Managed[filepath.Join(dir, resource.OnDiskIn(dir, rel))] || underOthers(c, dir, rel, lstat)
 }
 
 // underOthers reports whether the entry rel under dir is another resource's
@@ -394,7 +392,7 @@ func others(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.FileInf
 // (c.Absent), such as the archive's docs. lstat describes a path
 // relative to dir, nil when nothing is there.
 func underOthers(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.FileInfo, error)) bool {
-	for p := filepath.Dir(rel); p != "."; p = filepath.Dir(p) {
+	for p := filepath.Dir(resource.OnDiskIn(dir, rel)); p != "."; p = filepath.Dir(p) {
 		full := filepath.Join(dir, p)
 		if !c.Managed[full] {
 			continue
@@ -413,7 +411,7 @@ func underOthers(c *resource.Ctx, dir, rel string, lstat func(rel string) (fs.Fi
 // entry rel under dir with it: the nearest path at or above rel that a
 // resource manages is one only such a record holds.
 func going(c *resource.Ctx, dir, rel string) bool {
-	for p := rel; p != "."; p = filepath.Dir(p) {
+	for p := resource.OnDiskIn(dir, rel); p != "."; p = filepath.Dir(p) {
 		if full := filepath.Join(dir, p); c.Managed[full] {
 			return c.Leaving[full]
 		}

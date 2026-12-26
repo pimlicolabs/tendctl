@@ -293,7 +293,7 @@ func (pl *planned) holds(path string) bool {
 	real := resource.RealEntry(path)
 	return slices.ContainsFunc(pl.items, func(it *item) bool {
 		return it.there && !it.absent && slices.ContainsFunc(it.paths, func(p string) bool {
-			return filepath.Base(p) == filepath.Base(real) && resource.RealEntry(p) == real
+			return resource.SameName(filepath.Base(p), filepath.Base(real)) && resource.RealEntry(p) == real
 		})
 	})
 }
