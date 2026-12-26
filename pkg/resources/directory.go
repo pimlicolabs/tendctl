@@ -26,7 +26,7 @@ type DirectorySpec struct {
 	PurgeExclude   []string `hcl:"purge_exclude,optional" json:"purge_exclude,omitempty" doc:"Entries purge_unmanaged keeps although no resource manages them, such as the __pycache__ a Python program writes beside its modules: names, or patterns over names as fileset takes them (*, ?, [abc], {a,b}). They are not shown as unmanaged. Omit it to purge every unmanaged entry."`
 	// Attributes has no omitempty: null (not managed) and [] (none set)
 	// differ.
-	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags, as chattr sets them: any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The directory has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the directory, then sets them again, and to remove it. No path tend manages may be inside an immutable or append-only directory."`
+	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags of Linux, as chattr sets them (macOS has none of them): any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The directory has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the directory, then sets them again, and to remove it. No path tend manages may be inside an immutable or append-only directory."`
 	Absent     bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure no directory is at path: one that is there is deleted with everything in it, whoever made it, and again if it comes back, but never before a plan has listed what is in it: one that comes during an apply is deleted by the next. The plan fails for / and for a directory that holds tend's own state, and when another resource manages something in the directory. An apply fails while a file system is mounted in it. A file or symbolic link at path is an error. Removing the resource then changes nothing."`
 }
 
@@ -100,6 +100,11 @@ func (dirImpl) Absent(s *DirectorySpec) bool { return s.Absent }
 func (dirImpl) DeletesTree() {}
 
 func (dirImpl) Read(c *resource.Ctx, s *DirectorySpec) (dirObserved, bool, error) {
+	if s.Attributes != nil {
+		if err := attributesWork(); err != nil {
+			return dirObserved{}, false, err
+		}
+	}
 	if s.Absent {
 		e, fi, err := unwanted(s.Path, aDirectory)
 		if err != nil || e == nil {
@@ -303,10 +308,6 @@ func removeEmpty(path string) error {
 	return e.removeEmpty()
 }
 
-func (e *entry) removeEmpty() error {
-	return named(unix.Unlinkat(int(e.dir.Fd()), e.name, unix.AT_REMOVEDIR), e.path)
-}
-
 // mkdirParents creates path and its missing parents; the parents get mode
 // 0755 and m's owner and group, so a directory in a home directory does not
 // leave root-owned parents behind. convergeDir sets path's own metadata.
@@ -382,7 +383,11 @@ func (e *entry) refuseGiveDir(d *os.File, uid, gid int) error {
 	if err := unix.Fstat(int(d.Fd()), &st); err != nil {
 		return &fs.PathError{Op: "fstat", Path: e.path, Err: err}
 	}
-	if int(st.Uid) == uid || mayRead(st, uid, accountGroups(uid, gid)) {
+	denied, err := aclDeniesRead(int(d.Fd()), ".")
+	if err != nil {
+		return err
+	}
+	if int(st.Uid) == uid || !denied && mayRead(st, uid, accountGroups(uid, gid)) {
 		return nil
 	}
 	empty, err := isEmpty(d)

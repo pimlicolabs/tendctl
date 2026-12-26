@@ -22,7 +22,7 @@ func TestKeepOfAUsersFile(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("wanted")) }))
 	defer srv.Close()
 	c := &resource.Ctx{Context: context.Background(), Log: func(string) {}}
-	root := meta{Mode: "0600", Owner: "root", Group: "root"}
+	root := meta{Mode: "0600", Owner: "root", Group: groupName(0)}
 	sum := sha256Hex([]byte("wanted"))
 	user := userName(walkUID)
 	// update converges p for root, whose current state has mode and, with
@@ -142,7 +142,7 @@ func TestArchiveKeepsAUsersEdit(t *testing.T) {
 	edit("tool", 0o755|os.ModeSetuid)
 	must(t, os.Chmod(p("opened"), 0o777|os.ModeSetuid))
 	toRoot := *s
-	toRoot.Owner, toRoot.Group = "root", "root"
+	toRoot.Owner, toRoot.Group = "root", groupName(0)
 	c.Ignored = map[string]any{"changed": nil}
 	update := func() error {
 		return archiveImpl{}.Update(c, &toRoot, archiveObserved{SHA256: s.SHA256, Owner: "daemon", Group: "daemon"}, d)
@@ -155,13 +155,13 @@ func TestArchiveKeepsAUsersEdit(t *testing.T) {
 	must(t, os.Rename(p("conf"), filepath.Join(dir, "conf")))
 	must(t, os.Link(secret, p("conf")))
 	other := *s
-	other.Owner, other.Group = "bin", "bin"
+	other.Owner, other.Group = "nobody", groupName(0)
 	// Its owner is not the archive's: left as it is.
 	must(t, archiveImpl{}.Update(c, &other, archiveObserved{SHA256: s.SHA256, Owner: "daemon", Group: "daemon"}, d))
 	if fi, err := os.Stat(secret); err != nil || statOf(fi).Uid != walkUID || fi.Mode() != 0o600 {
 		t.Fatalf("secret: %+v, %v", fi, err)
 	}
-	must(t, archiveImpl{}.Update(c, s, archiveObserved{SHA256: s.SHA256, Owner: "bin", Group: "bin"}, d))
+	must(t, archiveImpl{}.Update(c, s, archiveObserved{SHA256: s.SHA256, Owner: "nobody", Group: groupName(0)}, d))
 	must(t, os.Rename(filepath.Join(dir, "conf"), p("conf")))
 	if fi, err := os.Stat(p("tool")); err != nil || int(statOf(fi).Uid) != uid || fi.Mode() != 0o755 {
 		t.Fatalf("tool: %+v, %v", fi, err)
@@ -203,7 +203,7 @@ func TestDownloadKeepsOnlyIgnoredContent(t *testing.T) {
 		write(t, p, "theirs", 0o600)
 		must(t, os.Chown(p, walkUID, walkUID))
 		c := &resource.Ctx{Context: context.Background(), Log: func(string) {}, Ignored: map[string]any{tc.ignored: nil}}
-		s := &DownloadSpec{Path: p, URL: srv.URL, SHA256: tc.sum, Mode: "0600", Owner: "root", Group: "root"}
+		s := &DownloadSpec{Path: p, URL: srv.URL, SHA256: tc.sum, Mode: "0600", Owner: "root", Group: groupName(0)}
 		cur, err := downloadImpl{}.Desired(c, s)
 		must(t, err)
 		must(t, downloadImpl{}.Update(c, s, cur, placed{}))
@@ -228,7 +228,7 @@ func TestUpdateKeepsNothingChangedSinceItRead(t *testing.T) {
 	d, err := createArchive(c, s)
 	must(t, err)
 	toRoot := *s
-	toRoot.Owner, toRoot.Group = "root", "root"
+	toRoot.Owner, toRoot.Group = "root", groupName(0)
 	cur, _, err := archiveImpl{}.Read(c, &toRoot)
 	must(t, err)
 	must(t, os.Remove(filepath.Join(s.Path, "deleted")))
@@ -240,7 +240,7 @@ func TestUpdateKeepsNothingChangedSinceItRead(t *testing.T) {
 	ds := &DirectorySpec{Path: filepath.Join(dir, "d"), Mode: "0755", Owner: "daemon", Group: "daemon"}
 	at, err := dirImpl{}.Create(c, ds, nil)
 	must(t, err)
-	ds.Owner, ds.Group = "root", "root"
+	ds.Owner, ds.Group = "root", groupName(0)
 	dcur, _, err := dirImpl{}.Read(c, ds)
 	must(t, err)
 	must(t, os.Chmod(ds.Path, 0o777))

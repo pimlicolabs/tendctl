@@ -8,6 +8,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const (
+	lockFlags = attrLocks                           // the lock bits
+	keptFlags = FS_FL_USER_MODIFIABLE | FS_NOCOW_FL // what a rewrite keeps
+)
+
+// attributesWork is an error where the attributes of a file or directory cannot
+// be managed.
+func attributesWork() error { return nil }
+
 // noFlags reports whether err says the filesystem has no inode flags, as
 // /proc, NFS, FUSE and tmpfs before Linux 6.0.
 func noFlags(err error) bool {
@@ -63,4 +72,14 @@ func flagsError(name string, changing uint32, err error) error {
 		return fmt.Errorf("%s: changing immutable or append_only needs the CAP_LINUX_IMMUTABLE capability, which containers do not have: %w", name, err)
 	}
 	return fmt.Errorf("%s: change inode flags %#x: %w", name, changing, err)
+}
+
+// lockedError is the one error for a path whose flags hold a lock bit, and
+// nil when they hold none.
+func lockedError(path string, flags uint32) error {
+	what, letters := lockWords(flags)
+	if what == "" {
+		return nil
+	}
+	return fmt.Errorf("%s is %s (chattr +%s): clear the flag, or manage it with attributes on its file or directory resource", path, what, letters)
 }

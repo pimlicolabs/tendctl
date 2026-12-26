@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -487,7 +488,7 @@ func TestPlaceIn(t *testing.T) {
 		t.Fatal(created, err)
 	}
 	goCheckFile(t, prog, "newer program", 0o755)
-	if b, _ := os.ReadFile("/proc/self/fd/" + strconv.Itoa(int(old.Fd()))); string(b) != "new program" {
+	if b, _ := io.ReadAll(old); string(b) != "new program" {
 		t.Errorf("old inode: %q", b)
 	}
 

@@ -248,11 +248,11 @@ func fetchOnce(c *resource.Ctx, s *DownloadSpec) (at placed, retry bool, err err
 	if err := e.refuseLocked(); err != nil {
 		return at, false, err
 	}
-	tmp, err := e.temp()
+	tmp, beside, err := e.temp()
 	if err != nil {
 		return at, false, err
 	}
-	defer os.Remove(tmp.Name())
+	defer beside.unlink()
 	defer tmp.Close()
 	h := sha256.New()
 	if _, err := io.Copy(io.MultiWriter(tmp, h), resp.Body); err != nil {
@@ -276,5 +276,5 @@ func fetchOnce(c *resource.Ctx, s *DownloadSpec) (at placed, retry bool, err err
 	if err := tmp.Close(); err != nil {
 		return at, false, named(err, s.Path)
 	}
-	return e.placed(), false, e.rename(tmp.Name())
+	return e.placed(), false, e.rename(beside)
 }
