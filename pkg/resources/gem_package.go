@@ -92,10 +92,10 @@ func (gemImpl) ID(s *GemPackageSpec) string {
 //   - tend-dirs <install> <uninstall dir> <extensions> <libruby soname>:
 //     where gem installs in the scope: the user's Gem.user_dir; for every
 //     user the RHEL family's local gem_dir (operating_system.rb's
-//     default_dirs), else Gem.default_dir; then the same as Gem.path names
-//     it (Gem::PathSupport's home). Extensions is where the RHEL family builds the extensions
-//     of what it installs there, outside it; empty where they go in it.
-//     The soname is empty for a Ruby without libruby.
+//     default_dirs), else Gem.default_dir; then the same as Gem.path names it
+//     (Gem::PathSupport's home). Extensions is where the RHEL family builds
+//     the extensions of what it installs there, outside it; empty where they
+//     go in it. The soname is empty for a Ruby without libruby.
 //   - tend-gem <version> <platform> <in install 0|1> <spec file> <gem dir>
 //     <gem dir state> <extensions missing 0|1> <extension dir> [<command>
 //     <state>]...: each spec of the gem in the scope, read from its file:
@@ -207,13 +207,13 @@ var (
 // gemState is what the probe read.
 type gemState struct {
 	// Install is where gem installs in the scope, as RubyGems names it.
-	// UninstallDir is the same as Gem.path names it: gem uninstall reads
-	// the specs from there, and takes those of the directory it is given.
+	// UninstallDir is the same as Gem.path names it: gem uninstall reads the
+	// specs from there, and takes those of the directory it is given.
 	// RubyGems 3.x resolves the links in Gem.path, and 3.0, Apple's, not
-	// those of the directory it is given; RubyGems 2.7 resolves nothing. Extensions is where
-	// gem builds their extensions when not in Install (the RHEL family's
-	// /usr/local/lib64/gems/ruby); Soname is libruby's soname, empty for a
-	// Ruby without libruby.
+	// those of the directory it is given; RubyGems 2.7 resolves nothing.
+	// Extensions is where gem builds their extensions when not in Install
+	// (the RHEL family's /usr/local/lib64/gems/ruby); Soname is libruby's
+	// soname, empty for a Ruby without libruby.
 	Install, UninstallDir, Extensions, Soname string
 	// Specs are the installed specs of the gem in the scope.
 	Specs []gemSpec
@@ -547,12 +547,12 @@ func gemInstallCommand(sc scope, st gemState, s *GemPackageSpec) resource.Comman
 
 // gemUninstallCommand uninstalls every platform of version, and no other
 // version, from st's install directory. It names the directory as Gem.path
-// does: in a home reached through a link, RubyGems 3.x finds
-// nothing to uninstall otherwise. With undo, for a version a failed install
-// added, it breaks the gems that depend on it, which go too, and leaves the
-// commands to gemUndo. Otherwise it takes the commands no other version has,
-// and fails rather than break a gem that depends on the version, also when
-// gemrc says --ignore-dependencies.
+// does: in a home reached through a link, RubyGems 3.x finds nothing to
+// uninstall otherwise. With undo, for a version a failed install added, it
+// breaks the gems that depend on it, which go too, and leaves the commands to
+// gemUndo. Otherwise it takes the commands no other version has, and fails
+// rather than break a gem that depends on the version, also when gemrc says
+// --ignore-dependencies.
 func gemUninstallCommand(sc scope, st gemState, name, version string, undo bool) resource.Command {
 	args := append([]string{"uninstall"}, gemFlags(sc, st.UninstallDir)...)
 	if undo {

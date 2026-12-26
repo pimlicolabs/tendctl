@@ -79,9 +79,9 @@ func (uvPythonImpl) ID(s *UvPythonSpec) string {
 
 // cpythonDir is the name of a release directory uv installs, such as
 // cpython-3.12.4-linux-x86_64-gnu or cpython-3.12.4-macos-aarch64-none. uv's
-// minor link (cpython-3.12-linux-…),
-// variants (+freethreaded, +debug), pre-releases, other implementations
-// and uv's own files (.lock, .temp) do not match.
+// minor link (cpython-3.12-linux-…), variants (+freethreaded, +debug),
+// pre-releases, other implementations and uv's own files (.lock, .temp) do
+// not match.
 var cpythonDir = regexp.MustCompile(`^cpython-(3\.[0-9]+\.[0-9]+)-(linux-[a-z0-9_]+-(gnu|musl)|macos-[a-z0-9_]+-none)$`)
 
 // cpythonMinorLink is the name of uv's link to the newest release of a

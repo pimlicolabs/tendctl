@@ -378,9 +378,9 @@ func cargoExecutables(sc scope, bins []string) (missing, foreign []string, err e
 	return missing, foreign, nil
 }
 
-// cargoExecutable reports whether anything is at name in b, and whether
-// cargo may have built it: a regular, compiled program. cargo records no checksum, so
-// another compiled program cannot be told apart. An empty file counts as
+// cargoExecutable reports whether anything is at name in b, and whether cargo
+// may have built it: a regular, compiled program. cargo records no checksum,
+// so another compiled program cannot be told apart. An empty file counts as
 // nothing: a killed cargoUninstall leaves its placeholders.
 func cargoExecutable(b *os.Root, name string) (there, own bool, err error) {
 	f, err := openNoFollowIn(b, name)
