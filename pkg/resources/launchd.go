@@ -127,6 +127,8 @@ var LaunchdService = resource.Define[LaunchdServiceSpec, launchdObserved, launch
 	"A launchd job on macOS: its plist, whether launchd loads it at boot or login, and whether it is loaded now. With a new plist, tend unloads the job and loads it again, which stops what it is doing. A new plist that launchd does not load, or whose program it cannot start, is taken back. A program that ends with an error and waits to be started again is a problem the plan shows, and an apply then loads the job again. Removing it unloads the job and deletes a plist that tend manages, and leaves a job without plist as it is.",
 	false, launchdImpl{})
 
+func (launchdImpl) Systems() []string { return []string{"darwin"} }
+
 // Setting: without a plist only the job's state is managed. Whoever provides
 // the job decides whether it is there.
 func (launchdImpl) Setting(_ *resource.Ctx, s *LaunchdServiceSpec) bool { return s.Plist == "" }
