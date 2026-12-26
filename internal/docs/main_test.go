@@ -308,7 +308,12 @@ func loadFleet(t *testing.T, shownFleet block, blocks []block, used map[string]b
 			files[name] = src
 		}
 	}
-	dir := t.TempDir()
+	// The fleet gives its configs' directories by where links lead: a Mac's
+	// temporary directory is reached through one.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	writeFiles(t, dir, files)
 	f, diags := fleet.Load(filepath.Join(dir, fleetFile))
 	if diags.HasErrors() {

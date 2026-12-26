@@ -127,7 +127,7 @@ func (f *flags) addTarget(cmd *cobra.Command) {
 	cmd.Flags().StringArrayVar(&f.sshOpts, "ssh-option", nil, "extra ssh argument, such as --ssh-option=-p --ssh-option=2222 (with a fleet file, relative paths start in the directory of that file)")
 	cmd.Flags().StringVar(&f.container, "container", "", "manage a running Docker container")
 	cmd.Flags().StringVar(&f.stateDir, "state-dir", "", "state directory for a local run (default /var/lib/tend)")
-	cmd.Flags().StringArrayVar(&f.agentBins, "agent-binary", nil, "tend binary for a host platform: --agent-binary linux/arm64=./tend-arm64")
+	cmd.Flags().StringArrayVar(&f.agentBins, "agent-binary", nil, "tend binary for the hosts of another platform than this machine's: --agent-binary darwin/arm64=./tend-darwin-arm64 for Macs; repeat for more platforms")
 }
 
 // addReveal adds --show-sensitive to a command that shows what.

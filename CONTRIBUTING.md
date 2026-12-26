@@ -28,6 +28,22 @@ its contract. The rules of this file hold for its types too, with these differen
 - A change to the messages or the schema raises `provider.Protocol`, since tend and a
   provider work together only when theirs are the same.
 
+## Systems
+
+A type works on Linux alone unless it says otherwise, with one method that returns every
+system it works on, by Go's names:
+
+```go
+func (execImpl) Systems() []string { return linuxAndMacOS }
+```
+
+A type of macOS alone returns `[]string{"darwin"}`. On another system the engine refuses a
+resource of the type before it calls any of the type's methods, and the error says which
+`when` to write; a record of it can only be forgotten there. So a type looks at
+`runtime.GOOS` only for what differs between the systems it names. `tend schema` and the
+reference show them. Say that a type works on a system once its tests are green there.
+The types of a provider work on Linux alone.
+
 ## Ownership and removal
 
 tend never saves what was on the host before and never puts it back. The data a record
@@ -106,8 +122,9 @@ only a missing user; `scope.go` and `home.go` look at the home too.
 ## Tools, daemons and guards
 
 - A type never installs the tool it uses: the config does, in `depends_on`. Tools are
-  found on the agent's `PATH`, after the user's own copy where a tool installs itself in
-  the home (rustup's cargo, pnpm); no attribute says where one is.
+  found on the `PATH` of the user they run as (`pkg/hostenv`), after the user's own copy
+  where a tool installs itself in the home (rustup's cargo, pnpm); no attribute says where
+  one is.
 - One apply installs the tool and what needs it. So while the tool is missing
   (`resource.CommandMissing`), `Read` goes by the thing's files, and reports absent when
   they show nothing. What only the tool or its daemon can tell, such as a role of a
@@ -123,7 +140,7 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   stays down. Go through the daemon where others listen to it (`hostname`), or where it
   would overwrite the files (a running firewalld).
 - What takes effect later, such as at the next boot, is logged and is not drift.
-- `Read` of a type of one family starts with `requireFamily`, of an SELinux type with
+- `Read` of a type of one family of Linux starts with `requireFamily`, of an SELinux type with
   `selinuxEnabled`: the error says which `when` to write.
 - A package of a language tool observes `problems`, sentences on what keeps it from
   working (`<bin>/<cmd> is missing`); desired is none, so any means a reinstall.
@@ -189,7 +206,7 @@ Unit tests touch no host: what `Normalize` accepts and rejects, every parser and
 builder. End-to-end tests are named `Test<Type>...`, which `-run` picks by; types of one
 tool can share a file (`git_test.go`, `systemd_test.go`). They check the plan and the
 host, through its own tools. [e2e/README.md](e2e/README.md) says how to write and run
-them. Every type needs, on each family it supports:
+them. Every type needs, on each family it supports, macOS included:
 
 - create, then an empty plan; an update; a change by hand that shows as drift;
 - removal: a created one is deleted; an adopted one fails the plan, goes with `"delete"`

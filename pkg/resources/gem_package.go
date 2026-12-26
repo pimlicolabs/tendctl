@@ -669,8 +669,8 @@ func gemAsidePath(path string) string {
 // earlier run left at $2; gemPutBackScript puts $2, when it is there,
 // back at $1, after removing what a failed install left at $1.
 const (
-	gemAsideScript   = `rm -rf -- "$2" && if [ -e "$1" ] || [ -L "$1" ]; then mv -T -- "$1" "$2"; fi`
-	gemPutBackScript = `rm -rf -- "$1" && if [ -e "$2" ] || [ -L "$2" ]; then mv -T -- "$2" "$1"; fi`
+	gemAsideScript   = `rm -rf -- "$2" && if [ -e "$1" ] || [ -L "$1" ]; then mv -- "$1" "$2"; fi`
+	gemPutBackScript = `rm -rf -- "$1" && if [ -e "$2" ] || [ -L "$2" ]; then mv -- "$2" "$1"; fi`
 )
 
 // gemAside moves paths aside, as sc's owner, while gem changes what is at

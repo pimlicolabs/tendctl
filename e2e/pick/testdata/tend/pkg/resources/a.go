@@ -31,7 +31,7 @@ var A1 = resource.Define[spec, int, struct{}]("a1", impl1{one() + two() + all()}
 
 var A2 = resource.Define[spec, int, struct{}](nameOfA2, two()+all())
 
-var A3 = resource.Define[spec, int, struct{}]("a3", all())
+var A3 = resource.Define[spec, int, struct{}]("a3", three()+all())
 
 var A4 = resource.Define[spec, int, struct{}]("a4", all())
 

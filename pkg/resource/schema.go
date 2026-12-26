@@ -65,8 +65,10 @@ type Attribute struct {
 
 // TypeSchema describes a resource type for agents and documentation.
 type TypeSchema struct {
-	Name       string      `json:"name"`
-	Doc        string      `json:"doc"`
+	Name string `json:"name"`
+	Doc  string `json:"doc"`
+	// Systems are those the type works on: "linux", "darwin" (macOS).
+	Systems    []string    `json:"systems"`
 	Attributes []Attribute `json:"attributes"`
 	// Observed names the attributes read from the live resource: what plans
 	// compare and what ignore_changes takes.
@@ -79,7 +81,7 @@ type TypeSchema struct {
 // Schema describes the type.
 func (t *Type) Schema() TypeSchema {
 	// A type without attributes, such as firewall, lists none: [], not null.
-	s := TypeSchema{Name: t.Name, Doc: t.Doc, Attributes: []Attribute{}, Observed: []string{}, Triggerable: t.triggered, TriggerActions: t.triggerActions}
+	s := TypeSchema{Name: t.Name, Doc: t.Doc, Systems: t.Systems, Attributes: []Attribute{}, Observed: []string{}, Triggerable: t.triggered, TriggerActions: t.triggerActions}
 	for _, f := range Fields(t.SpecType) {
 		s.Attributes = append(s.Attributes, Attribute{
 			Name:     f.Name,

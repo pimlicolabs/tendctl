@@ -9,12 +9,13 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // test is a top-level test and the hosts it can run on.
 type test struct {
 	name string
-	// family is "debian" or "rhel", or empty when any host will do.
+	// family is "debian", "rhel" or "macos", or empty when any host will do.
 	family string
 	// droplet is set when the test cannot run in a container.
 	droplet bool
@@ -22,6 +23,8 @@ type test struct {
 	dropletToo bool
 	// docker is set when the test runs only in a container, one with Docker.
 	docker bool
+	// mac is set when the test runs on the Mac.
+	mac bool
 }
 
 // build is what every test process of a run uses: a copy, so the checkout can
@@ -88,8 +91,36 @@ func (b *build) make(ctx context.Context, top string) error {
 	return err
 }
 
+// env is the environment of a test's process, which names no host yet.
 func (b *build) env() []string {
-	return append(os.Environ(), "TEND_E2E=1", "TEND_E2E_IMAGES=none", "TEND_E2E_BUILD="+b.bin())
+	return append(os.Environ(), "TEND_E2E=1", "TEND_E2E_IMAGES=none", "TEND_E2E_SSH=", "TEND_E2E_MAC=", "TEND_E2E_BUILD="+b.bin())
+}
+
+// process runs a test on the host that env names, and writes what it prints to
+// log. The test has the files too, from descriptor 3 on.
+func (b *build) process(ctx context.Context, name, log string, files []*os.File, env ...string) (outcome, string) {
+	// The process stops itself, and says where it was.
+	ctx, cancel := context.WithTimeout(ctx, testLimit+time.Minute)
+	defer cancel()
+	out, err := os.Create(log)
+	if err != nil {
+		return failed, err.Error()
+	}
+	defer out.Close()
+	cmd := exec.CommandContext(ctx, filepath.Join(b.bin(), "e2e.test"), "-test.v", "-test.count=1", "-test.timeout="+testLimit.String(), "-test.run=^"+name+"$")
+	cmd.Dir = filepath.Join(b.src(), "e2e")
+	cmd.Env = append(b.env(), env...)
+	cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = out, out, files
+	// Without a terminal, which ssh would ask on, and in a group of its own, so
+	// that a Ctrl-C ends the run's way and the ssh processes end with the test.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	err = cmd.Run()
+	printed, readErr := os.ReadFile(log)
+	if readErr != nil {
+		return failed, readErr.Error()
+	}
+	return judge(name, string(printed), err)
 }
 
 // remove removes the build and leaves the run's results.
@@ -144,7 +175,7 @@ func parseList(out string, names []string) ([]test, error) {
 	said := map[string]test{}
 	for line := range strings.Lines(out) {
 		var t test
-		if n, _ := fmt.Sscanf(line, "onHosts: %s family=%q droplet=%t dropletToo=%t docker=%t", &t.name, &t.family, &t.droplet, &t.dropletToo, &t.docker); n == 5 {
+		if n, _ := fmt.Sscanf(line, "onHosts: %s family=%q droplet=%t dropletToo=%t docker=%t mac=%t", &t.name, &t.family, &t.droplet, &t.dropletToo, &t.docker, &t.mac); n == 6 {
 			said[t.name] = t
 		}
 	}

@@ -16,6 +16,8 @@ The first matching line is replaced and the others are deleted; when none matche
 
 Removing it deletes a line it added, unless that line was changed since or another `file_line` keeps or changes it, and leaves every other line as it is. It looks for the line in the file it was added to: when a symlink on the path was moved to another file since, the line that file has stays.
 
+Works on Linux and macOS.
+
 ## Example
 
 ```hcl

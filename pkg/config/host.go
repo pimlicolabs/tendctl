@@ -23,6 +23,7 @@ var hostType = cty.Object(map[string]cty.Type{
 	"arch":     cty.String,
 	"hostname": cty.String,
 	"user":     cty.String,
+	"group":    cty.String,
 	"home":     cty.String,
 	"interfaces": cty.Map(cty.Object(map[string]cty.Type{
 		"ipv4": cty.List(cty.String),

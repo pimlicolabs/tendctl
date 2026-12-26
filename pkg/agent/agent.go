@@ -17,6 +17,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
 	"github.com/pimlicolabs/tendctl/pkg/state"
@@ -59,32 +60,11 @@ type Message struct {
 	Stopped bool `json:"stopped,omitempty"`
 }
 
-// hostPath is systemd's default PATH. sudo's secure_path on the RHEL
-// family lacks /usr/local/bin, where uv, Go archives and pip-installed
-// tools go.
-const hostPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-
-// hostUmask is the umask every command the agent runs gets, as systemd
-// gives services: what a tool installs for every user (in /usr/local,
-// /opt/uv, /opt/pipx) is readable by every user.
-const hostUmask = 0o022
-
-// hostEnv sets what every command the agent runs inherits: systemd's
-// default PATH, the C locale and umask 022, so the operator's ssh session
-// and sudo (such as LANG=de_DE.UTF-8, or a hardened host's umask 027)
-// change neither where tools are found, nor how they print, nor who can
-// read what they make. LANGUAGE goes too: Python's gettext, which dnf 4,
-// semanage, ufw and firewalld's tools use, reads it before LC_ALL.
-func hostEnv() {
-	os.Setenv("PATH", hostPath)
-	os.Setenv("LC_ALL", "C")
-	os.Unsetenv("LANGUAGE")
-	syscall.Umask(hostUmask)
-}
-
 // Facts writes the host's facts.
 func Facts(w io.Writer) error {
-	hostEnv()
+	if err := hostenv.Set(); err != nil {
+		return send(w, Message{Error: err.Error()})
+	}
 	f, err := facts.Gather()
 	if err != nil {
 		return send(w, Message{Error: err.Error()})
@@ -116,7 +96,6 @@ func whileOpen(ctx context.Context, in io.Reader) context.Context {
 // host's lock. This needs no process ID, which could name another process by
 // the time a signal arrives, and no second command on the host.
 func Run(ctx context.Context, command, inputPath string, in io.Reader, w io.Writer) error {
-	hostEnv()
 	ctx = whileOpen(ctx, in)
 	// Once the connection is broken, writing to it must fail, not kill the
 	// agent while it stops. Ignoring the signal instead would make every
@@ -126,6 +105,9 @@ func Run(ctx context.Context, command, inputPath string, in io.Reader, w io.Writ
 	os.Remove(inputPath)
 	if err != nil {
 		return send(w, Message{Error: fmt.Sprintf("read input: %v", err)})
+	}
+	if err := hostenv.Set(); err != nil {
+		return send(w, Message{Error: err.Error()})
 	}
 	var input Input
 	if err := json.Unmarshal(raw, &input); err != nil {

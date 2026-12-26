@@ -16,6 +16,8 @@ A change in `triggered_by` reinstalls it: list the `python_venv` there, so a reb
 
 Removing it uninstalls the package and leaves its dependencies. A package that other installed packages or their extras need stays, and so does the pip that other `pip_package` resources run.
 
+Works on Linux.
+
 ## Example
 
 ```hcl

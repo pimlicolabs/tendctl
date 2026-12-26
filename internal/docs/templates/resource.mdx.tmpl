@@ -12,7 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 {{range split .Doc}}{{text .}}
 
-{{end}}{{if .Provider}}The type is in the `{{.Provider}}` [provider](/docs/guides/providers/), which the
+{{end}}Works on {{systems .Systems}}.
+
+{{if .Provider}}The type is in the `{{.Provider}}` [provider](/docs/guides/providers/), which the
 config has to declare.
 
 {{end}}## Example

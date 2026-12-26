@@ -136,6 +136,8 @@ var FileLine = resource.Define[FileLineSpec, fileLineObserved, fileLineData]("fi
 	"A line in a text file, such as a setting in a config file a package installs: after an apply it is the only line that matches regexp, or that equals line when regexp is unset. The first matching line is replaced and the others are deleted; when none matches, the line is added. With absent = true, every matching line is deleted instead. The file keeps its owner, permissions, ACLs and SELinux label. Removing it deletes a line it added, unless that line was changed since or another file_line keeps or changes it, and leaves every other line as it is. It looks for the line in the file it was added to: when a symlink on the path was moved to another file since, the line that file has stays.",
 	false, fileLineImpl{})
 
+func (fileLineImpl) Systems() []string { return linuxAndMacOS }
+
 func (fileLineImpl) ID(s *FileLineSpec) string {
 	if s.Regexp != "" {
 		return s.Path + ": /" + s.Regexp + "/"

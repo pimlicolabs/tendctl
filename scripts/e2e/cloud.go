@@ -5,12 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -197,31 +195,9 @@ func (m *machine) test(ctx context.Context, j *job, log string) verdict {
 func (m *machine) process(ctx context.Context, name, log string) (outcome, string) {
 	ctx, done := m.within(ctx)
 	defer done()
-	// The process stops itself, and says where it was.
-	ctx, cancel := context.WithTimeout(ctx, testLimit+time.Minute)
-	defer cancel()
-	out, err := os.Create(log)
-	if err != nil {
-		return failed, err.Error()
-	}
-	defer out.Close()
-	b := m.cloud.build
-	cmd := exec.CommandContext(ctx, filepath.Join(b.bin(), "e2e.test"), "-test.v", "-test.count=1", "-test.timeout="+testLimit.String(), "-test.run=^"+name+"$")
-	cmd.Dir = filepath.Join(b.src(), "e2e")
-	cmd.Env = append(b.env(), "TEND_E2E_SSH=dev@"+m.address,
+	return m.cloud.build.process(ctx, name, log, nil, "TEND_E2E_SSH=dev@"+m.address,
 		"TEND_E2E_SSH_OPTIONS="+strings.Join(m.cloud.login.options(m.knownHosts), " "),
 		"TEND_E2E_SUDO_PASSWORD="+m.cloud.login.password)
-	cmd.Stdout, cmd.Stderr = out, out
-	// Without a terminal, which ssh would ask on, and in a group of its own, so
-	// that a Ctrl-C ends the run's way and the ssh processes end with the test.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	err = cmd.Run()
-	printed, readErr := os.ReadFile(log)
-	if readErr != nil {
-		return failed, readErr.Error()
-	}
-	return judge(name, string(printed), err)
 }
 
 // answers reports whether the droplet still takes commands. A test can leave
@@ -260,7 +236,7 @@ func (m *machine) destroy() {
 }
 
 var (
-	// The test's only host is "droplet" or an image, such as "debian-13".
+	// The test's only host is "droplet", "mac" or an image, such as "debian-13".
 	skipLine = regexp.MustCompile(`(?m)^ *--- SKIP: (Test\w+)(/[^/ ]+)? \(`)
 	passLine = regexp.MustCompile(`(?m)^--- PASS: (Test\w+) \(`)
 	// said is what a test logged, or failed with: a line, and those after it

@@ -16,6 +16,8 @@ On the Debian family it is enabled in `/etc/locale.gen`, so locale-gen keeps it 
 
 Removing it disables and deletes the locale, unless it is the host's default (LANG) or an Ubuntu language pack needs it. On the RHEL family removing it leaves the langpack, which every locale of its language shares: to remove that, manage it with a `dnf_package`.
 
+Works on Linux.
+
 ## Example
 
 ```hcl

@@ -45,13 +45,6 @@ func strict(t *testing.T) string {
 	return dir
 }
 
-func must(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 // userDir makes a directory of walkUID's.
 func userDir(t *testing.T, path string) string {
 	t.Helper()

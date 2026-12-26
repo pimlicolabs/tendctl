@@ -34,8 +34,8 @@ func TestPreviewLeavesOutIgnored(t *testing.T) {
 		{Mount, &MountSpec{Path: "/mnt/x", Source: "tmpfs", FSType: "tmpfs", Options: []string{"defaults"}}, "fstab", "mounted", false},
 		{SwapFile, &SwapFileSpec{Path: "/swapfile", Size: "1G"}, "fstab", "active", false},
 	}
-	// These write below /etc, by the host's family.
-	if o, err := facts.ReadOS(); err == nil && o.Family != "" {
+	// These write below /etc, by the host's family of Linux.
+	if o, err := facts.ReadOS(); err == nil && (o.Family == "debian" || o.Family == "rhel") {
 		previews = append(previews,
 			preview{SupervisorProgram, &SupervisorProgramSpec{Name: "tend-preview", Command: "sleep 1", Running: &yes}, "config_sha256", "running", false},
 			preview{DnfRepository, &DnfRepositorySpec{Name: "tend-preview", URL: "https://example.com", Enabled: &yes}, "repo_sha256", "trusted", false})
