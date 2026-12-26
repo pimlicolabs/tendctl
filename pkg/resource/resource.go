@@ -41,6 +41,17 @@ type Ctx struct {
 	// Reveal is set while a plan is made for a person who asked to see what is
 	// hidden: Secret is then empty, and Preview hides nothing.
 	Reveal bool
+	// Holds has "<type> <id>" of every resource that was given a sensitive
+	// value, by the config or when it was last applied. What a program prints
+	// for one is hidden: it can have the value in a spelling of its own.
+	Holds map[string]bool
+	// HideOutput is set while an operation of such a resource runs: errors of
+	// commands have none of what these printed, and Shown gives none.
+	HideOutput bool
+	// ShowOutput is set in a run for a person who asked to see what is hidden:
+	// errors and log lines have the output all the same. What a type observes
+	// goes by HideOutput alone, since the state and a saved plan keep it.
+	ShowOutput bool
 	// Files holds the content that the config gives files (ContentGiver), by
 	// their paths: what they have once their resources are applied, which a
 	// plan runs before.
@@ -348,6 +359,11 @@ type DeleteBeforeReplace interface{ DeleteBeforeReplace() }
 // its removal, and so is one that a record which must go by then waits for.
 type DeleteLast interface{ DeleteLast() }
 
+// NeedsSystemd marks a type none of whose resources can be applied where
+// systemd does not run, as in most containers. One that only tells systemd what
+// it changed, where it runs, is not such a type.
+type NeedsSystemd interface{ NeedsSystemd() }
+
 // Refiller marks a type that claims its path and has content of its own under
 // it that another resource can take, such as an archive one of whose entries
 // a file resource writes: when that resource's path leaves, Read misses the
@@ -624,10 +640,12 @@ type Type struct {
 	needs               func(spec any) []Need
 	deleteBeforeReplace bool
 	deleteLast          bool
+	needsSystemd        bool
 	refills             bool
 	redirects           bool
-	// stored is set for External types.
-	stored func(c *Ctx, raw json.RawMessage) (json.RawMessage, error)
+	// stored and hasSecret are set for External types.
+	stored    func(c *Ctx, raw json.RawMessage) (json.RawMessage, error)
+	hasSecret func(raw json.RawMessage) bool
 	// checkRemovals is set for RemovalChecker types.
 	checkRemovals func(c *Ctx, recs []*state.Record) ([]RemovalCheck, error)
 	// conceal is set for Concealer types, concealID for IDConcealer types.
@@ -824,6 +842,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	_, t.deleteLast = impl.(DeleteLast)
+	_, t.needsSystemd = impl.(NeedsSystemd)
 	_, t.deletesTree = impl.(TreeDeleter)
 	_, t.refills = impl.(Refiller)
 	_, t.redirects = impl.(Redirector)
@@ -872,6 +891,7 @@ func (t *Type) Preview(c *Ctx, spec any) (Preview, error) {
 	if t.preview == nil {
 		return Preview{}, nil
 	}
+	defer t.hiding(c, spec)()
 	return t.preview(c, spec)
 }
 
@@ -902,17 +922,22 @@ func (t *Type) ID(spec any) string { return t.id(spec) }
 
 // Read observes the live resource.
 func (t *Type) Read(c *Ctx, spec any) (map[string]any, bool, error) {
+	defer t.hiding(c, spec)()
 	c.Unseen = false
 	return t.read(c, spec)
 }
 
 // Desired returns the observation a converged resource has.
-func (t *Type) Desired(c *Ctx, spec any) (map[string]any, error) { return t.desired(c, spec) }
+func (t *Type) Desired(c *Ctx, spec any) (map[string]any, error) {
+	defer t.hiding(c, spec)()
+	return t.desired(c, spec)
+}
 
 // Create makes the resource exist; it returns the data to keep in state, and
 // what Read found there before, or nil. It sets c.Started when it began the
 // resource anew.
 func (t *Type) Create(c *Ctx, spec any) (data json.RawMessage, before map[string]any, err error) {
+	defer t.hiding(c, spec)()
 	c.Started = false
 	data, before, err = t.create(c, spec)
 	c.Started = c.Started || before == nil
@@ -925,7 +950,10 @@ func (t *Type) Batches() bool { return t.createBatch != nil }
 
 // CreateBatch makes the resources of the first n specs in one go, ahead of
 // the Create of each, for a Batcher type.
-func (t *Type) CreateBatch(c *Ctx, specs []any) (n int, err error) { return t.createBatch(c, specs) }
+func (t *Type) CreateBatch(c *Ctx, specs []any) (n int, err error) {
+	defer t.hiding(c, specs...)()
+	return t.createBatch(c, specs)
+}
 
 // WorksOn reports whether the type works on a system, by Go's name (Portable).
 func (t *Type) WorksOn(goos string) bool { return slices.Contains(t.Systems, goos) }
@@ -933,7 +961,11 @@ func (t *Type) WorksOn(goos string) bool { return slices.Contains(t.Systems, goo
 // IsSetting reports whether spec sets a value the host always has (Setting),
 // or keeps something off it (Absenter).
 func (t *Type) IsSetting(c *Ctx, spec any) bool {
-	return t.IsAbsent(spec) || t.setting != nil && t.setting(c, spec)
+	if t.IsAbsent(spec) || t.setting == nil {
+		return t.IsAbsent(spec)
+	}
+	defer t.hiding(c, spec)()
+	return t.setting(c, spec)
 }
 
 // IsAbsent reports whether spec keeps what is at its paths off the host
@@ -958,11 +990,15 @@ func (t *Type) Match(c *Ctx, spec any, imp *Import) (map[string]any, error) {
 	if t.match == nil {
 		return nil, nil
 	}
+	defer t.hiding(c, spec)()
 	return t.match(c, spec, imp)
 }
 
 // Claim gives what Match finds the ID of spec.
-func (t *Type) Claim(c *Ctx, spec any, imp *Import) error { return t.claim(c, spec, imp) }
+func (t *Type) Claim(c *Ctx, spec any, imp *Import) error {
+	defer t.hiding(c, spec)()
+	return t.claim(c, spec, imp)
+}
 
 // ErrDisappeared is what Type.Update's error wraps when the resource is no
 // longer there: nothing was changed.
@@ -974,12 +1010,16 @@ var ErrDisappeared = errors.New("disappeared during apply")
 // nil value is an attribute Desired leaves out. It sets c.Started when it began
 // the resource anew.
 func (t *Type) Update(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error {
+	defer t.hiding(c, spec)()
 	c.Started = false
 	return t.update(c, spec, data, settled)
 }
 
 // Delete deletes a resource from its state record.
-func (t *Type) Delete(c *Ctx, rec *state.Record) error { return t.delete(c, rec) }
+func (t *Type) Delete(c *Ctx, rec *state.Record) error {
+	defer t.hidingRecords(c, rec)()
+	return t.delete(c, rec)
+}
 
 // CheckRemovals checks the planned deletes of recs, all of the type, for a
 // RemovalChecker type: one RemovalCheck per record. Other types return nil.
@@ -987,12 +1027,16 @@ func (t *Type) CheckRemovals(c *Ctx, recs []*state.Record) ([]RemovalCheck, erro
 	if t.checkRemovals == nil {
 		return nil, nil
 	}
+	defer t.hidingRecords(c, recs...)()
 	return t.checkRemovals(c, recs)
 }
 
 // Trigger runs the type's trigger action: the one with the name, for a type
 // with several.
-func (t *Type) Trigger(c *Ctx, spec any, action string) error { return t.trigger(c, spec, action) }
+func (t *Type) Trigger(c *Ctx, spec any, action string) error {
+	defer t.hiding(c, spec)()
+	return t.trigger(c, spec, action)
+}
 
 // DeletesBeforeReplace reports whether a replace removes the old record
 // before the new resource is created (DeleteBeforeReplace).
@@ -1005,6 +1049,10 @@ func (t *Type) DeletesTree() bool { return t.deletesTree }
 // DeletesLast reports whether a record leaving the config is removed after
 // the resources in the config are applied (DeleteLast).
 func (t *Type) DeletesLast() bool { return t.deleteLast }
+
+// NeedsSystemd reports whether no resource of the type can be applied where
+// systemd does not run (NeedsSystemd).
+func (t *Type) NeedsSystemd() bool { return t.needsSystemd }
 
 // Refills reports whether the type puts back content of its own under its
 // path once another resource's leaves it (Refiller).
@@ -1036,6 +1084,7 @@ func (t *Type) GivesContent(spec any) ([]byte, string) {
 // ManagedPaths returns the host paths a PathKeeper or FileOwner type has for
 // spec, and nil for other types.
 func (t *Type) ManagedPaths(c *Ctx, spec any) ([]string, error) {
+	defer t.hiding(c, spec)()
 	paths, err := t.OwnedFiles(c, spec)
 	if err != nil || t.managedPaths == nil {
 		return paths, err
@@ -1050,6 +1099,7 @@ func (t *Type) OwnedFiles(c *Ctx, spec any) ([]string, error) {
 	if t.ownedFiles == nil {
 		return nil, nil
 	}
+	defer t.hiding(c, spec)()
 	return t.ownedFiles(c, spec)
 }
 
@@ -1059,6 +1109,7 @@ func (t *Type) HidesFile(c *Ctx, spec any) (bool, error) {
 	if t.hidesFile == nil {
 		return false, nil
 	}
+	defer t.hiding(c, spec)()
 	return t.hidesFile(c, spec)
 }
 

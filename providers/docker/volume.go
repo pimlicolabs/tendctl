@@ -33,7 +33,7 @@ type volume struct{}
 // Volume is the docker_volume type.
 var Volume = resource.Define[volumeSpec, volumeObserved, struct{}](
 	"docker_volume",
-	"A named volume of the host's Docker Engine. Docker cannot change a volume, so the plan fails when one that is there has another driver, other options or other labels. Removing a volume that holds data needs an on_remove, which says whether to delete it.",
+	"A named volume of the host's Docker Engine. Docker cannot change a volume, so the plan fails when one that is there has another driver, other options or other labels. Removing a volume that holds data needs an on_remove, which says whether to delete it. The plan lists what is at the top of a volume that it deletes.",
 	false,
 	volume{},
 )
@@ -61,9 +61,14 @@ func (t volume) Desired(c *resource.Ctx, s *volumeSpec) (volumeObserved, error) 
 	want := volumeObserved{s.Driver, s.Options, s.Labels}
 	live, exists, err := t.Read(c, s)
 	if err == nil && exists && !(live.Driver == want.Driver && maps.Equal(live.Options, want.Options) && maps.Equal(live.Labels, want.Labels)) {
-		err = fmt.Errorf("the volume %s has the driver %s, options %v and labels %v, and Docker cannot change a volume: set driver, options and labels to those, or use another name", s.Name, live.Driver, pairs(live.Options), pairs(live.Labels))
+		err = unchangeable(c, s.Name, live)
 	}
 	return want, err
+}
+
+// unchangeable is the error for a volume that is there with other settings.
+func unchangeable(c *resource.Ctx, name string, live volumeObserved) error {
+	return fmt.Errorf("the volume %s has the driver %s, options %v and labels %v, and Docker cannot change a volume: set driver, options and labels to those, or use another name", name, live.Driver, c.Shown(fmt.Sprint(pairs(live.Options))), c.Shown(fmt.Sprint(pairs(live.Labels))))
 }
 
 func (t volume) Create(c *resource.Ctx, s *volumeSpec, existing *volumeObserved) (struct{}, error) {
@@ -108,16 +113,40 @@ func (volume) CheckRemovals(c *resource.Ctx, specs []*volumeSpec) ([]resource.Re
 		if !there {
 			continue
 		}
-		// What another driver, or a mount with options, holds is not to be
-		// seen here.
-		if info.Driver == "local" && len(info.Options) == 0 {
-			if entries, err := os.ReadDir(info.Mountpoint); err == nil && len(entries) == 0 {
-				continue
-			}
-			out[i].Loses = fmt.Sprintf("The volume %s holds data", s.Name)
-		} else {
+		if entries, seen := contents(info.Driver, info.Mountpoint, info.Options); !seen {
 			out[i].Loses = fmt.Sprintf("The volume %s can hold data", s.Name)
+			out[i].Takes = []string{"what is in it, which tend cannot list"}
+		} else if len(entries) > 0 {
+			out[i].Loses = fmt.Sprintf("The volume %s holds data", s.Name)
+			out[i].Takes = entries
 		}
 	}
 	return out, nil
+}
+
+// maxTaken is the most entries of a volume that a plan lists as deleted with it.
+const maxTaken = 20
+
+// contents lists what is in a volume, the first maxTaken entries. It cannot see
+// what another driver, or a mount with options, holds.
+func contents(driver, mountpoint string, options map[string]string) (names []string, seen bool) {
+	if driver != "local" || len(options) > 0 {
+		return nil, false
+	}
+	entries, err := os.ReadDir(mountpoint)
+	if err != nil {
+		return nil, false
+	}
+	for i, entry := range entries {
+		if i == maxTaken {
+			names = append(names, fmt.Sprintf("and %d more", len(entries)-maxTaken))
+			break
+		}
+		name := entry.Name()
+		if entry.IsDir() {
+			name += "/"
+		}
+		names = append(names, name)
+	}
+	return names, true
 }

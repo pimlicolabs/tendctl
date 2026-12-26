@@ -135,6 +135,9 @@ var SnapPackage = resource.Define[SnapPackageSpec, snapObserved, struct{}]("snap
 	"A snap from the Snap Store, installed by snapd: the channel it tracks, a pinned revision, whether snapd's automatic refreshes are held, and its configuration options. Needs snapd running; on the RHEL family, classic snaps also need the /snap symlink. Removing it removes the snap, and keeps the snapshot of its data that snapd saves.",
 	false, snapImpl{})
 
+// NeedsSystemd: snapd mounts each snap with a unit.
+func (snapImpl) NeedsSystemd() {}
+
 func (snapImpl) ID(s *SnapPackageSpec) string { return s.Name }
 
 // snapdSocket is snapd's REST API; snapBlobDir holds the .snap file of each
@@ -258,7 +261,8 @@ func snapAbout(c *resource.Ctx, name string) (info snapInfo, exists bool, err er
 	if err != nil {
 		return snapInfo{}, false, err
 	}
-	return parseSnapInfo(body)
+	info, exists, err = parseSnapInfo(body)
+	return info, exists, c.Misread("snapd", err)
 }
 
 // snapConf returns a snap's whole configuration, GET /v2/snaps/<name>/conf
@@ -269,7 +273,7 @@ func snapConf(c *resource.Ctx, name string) (json.RawMessage, error) {
 		return nil, err
 	}
 	result, _, err := snapdResult(body)
-	return result, err
+	return result, c.Misread("snapd", err)
 }
 
 // snapHeld reports whether a hold is in force at now: a timed hold counts

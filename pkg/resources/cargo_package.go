@@ -764,7 +764,7 @@ func (b cargoBuild) run(c *resource.Ctx, sc scope, cargo, name string, locked bo
 // cargoNoTarget reports whether err is cargo's for a crate that has no
 // target of the kind ("bin", "example") called name.
 func cargoNoTarget(err error, kind, name string) bool {
-	return err != nil && strings.Contains(err.Error(), "no "+kind+" target named `"+name+"`")
+	return strings.Contains(resource.Printed(err), "no "+kind+" target named `"+name+"`")
 }
 
 // crateTarget is name, or name@version.
@@ -840,7 +840,7 @@ const lockfileV4 = "lock file version 4 requires"
 // cargoError is the error of a cargo install that failed, with the way out
 // when its cargo is too old for the crate's Cargo.lock.
 func cargoError(cargo string, err error) error {
-	if !strings.Contains(err.Error(), lockfileV4) {
+	if !strings.Contains(resource.Printed(err), lockfileV4) {
 		return err
 	}
 	return fmt.Errorf("%s is too old for this crate's Cargo.lock (it needs cargo 1.78 or later): link a newer cargo into /usr/local/bin with a symlink resource, such as Ubuntu's /usr/bin/cargo-1.91, with its rustc-1.91 as /usr/local/bin/rustc, or use rustup\n%w", cargo, err)
@@ -969,7 +969,7 @@ func cargoInstalled(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec
 	key := in.key(s.Name)
 	got := in.observe(s)
 	if err := cargoMismatch(key, got, expect); err != nil {
-		return err
+		return c.Conceal("cargo installed "+key+", but not as the settings say", err)
 	}
 	for _, other := range others {
 		if err := cargoUninstall(c, sc, cargo, crateTarget(s.Name, other.Version), other.Bins); err != nil {
@@ -980,7 +980,7 @@ func cargoInstalled(c *resource.Ctx, sc scope, cargo string, s *CargoPackageSpec
 		return err
 	}
 	if err := cargoMismatch(key, got, expect); err != nil {
-		return err
+		return c.Conceal("cargo installed "+key+", but not as the settings say", err)
 	}
 	paths := make([]string, len(in.Bins))
 	for i, b := range in.Bins {

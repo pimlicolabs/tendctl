@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
@@ -13,8 +14,111 @@ import (
 )
 
 // Everything that a run says passes through this file: the plan, once it is
-// made (hide), and errors and events as they leave the engine. The engine itself
-// works with the values as they are.
+// made (hide), and errors and events as they leave the engine (said). The engine
+// itself works with the values as they are.
+//
+// There are two lines. What a program prints for a resource that holds a
+// sensitive value is left out as a whole (resource.Ctx.Holds): no list of texts
+// has every spelling that a program can give a value. Then the sensitive texts
+// are taken out of all the rest (secret.Texts), such as what a program prints for
+// a resource that was not given the value.
+
+// whyHidden ends what has resource.OutputHidden in it. Not every command that
+// prints it has the flag.
+const whyHidden = "The output is hidden, because the resource holds a sensitive value: on a terminal, tend plan and tend apply show it with --show-sensitive"
+
+// explain ends text with whyHidden when it has a hidden output.
+func explain(text string) string {
+	if !strings.Contains(text, resource.OutputHidden) || strings.Contains(text, whyHidden) {
+		return text
+	}
+	return text + "\n" + whyHidden
+}
+
+// saidText returns text, an error or progress, as the run says it.
+func (e *Engine) saidText(text string) string {
+	if e.Reveal {
+		return text
+	}
+	return explain(e.texts.Hide(text))
+}
+
+// said is saidText for an error. errors.Is and errors.As find what is in it.
+func (e *Engine) said(err error) error {
+	if err == nil {
+		return nil
+	}
+	if text := e.saidText(err.Error()); text != err.Error() {
+		return saidError{text, err}
+	}
+	return err
+}
+
+type saidError struct {
+	text string
+	err  error
+}
+
+func (e saidError) Error() string { return e.text }
+func (e saidError) Unwrap() error { return e.err }
+
+// setHolds fills c.Holds from the config and the state. What either says of an
+// address counts for both, as in hide.
+func (e *Engine) setHolds(c *resource.Ctx, g *graph.Graph, st *state.State) {
+	c.Holds = map[string]bool{}
+	keys, holds := map[string][]string{}, map[string]bool{} // by address
+	add := func(addr, typ string, raw json.RawMessage, sensitive []string) {
+		t, ok := e.Registry[typ]
+		if !ok {
+			return
+		}
+		spec, err := t.Decode(raw)
+		if err != nil {
+			return // the plan fails, or the record cannot be read at all
+		}
+		keys[addr] = append(keys[addr], typ+" "+t.ID(spec))
+		holds[addr] = holds[addr] || t.GivenSensitive(c, raw, spec, sensitive)
+	}
+	for _, r := range g.Resources {
+		add(r.Address(), r.Type, r.Spec, r.Sensitive)
+	}
+	for _, rec := range append(allRecords(st), st.Forgotten...) {
+		add(rec.Address, rec.Type, rec.Spec, rec.Sensitive)
+		keys[rec.Address] = append(keys[rec.Address], rec.Type+" "+rec.ID)
+		holds[rec.Address] = holds[rec.Address] || len(rec.Sensitive) > 0
+	}
+	for addr, holds := range holds {
+		for _, key := range keys[addr] {
+			c.Holds[key] = c.Holds[key] || holds
+		}
+	}
+}
+
+// holdFiles adds to c.Holds the resource with the spec when it reads a file that
+// is hidden (c.Secret), as a docker_compose does, or writes one that another
+// resource hides, as a dnf_repository can: programs quote what they read.
+func holdFiles(c *resource.Ctx, t *resource.Type, spec any, id string) {
+	files, _ := t.OwnedFiles(c, spec) // an error fails the plan by itself
+	for _, n := range t.Needs(spec) {
+		if n.Type == "file" {
+			files = append(files, n.ID)
+		}
+	}
+	if slices.ContainsFunc(files, func(p string) bool { return c.Secret[p] || c.Secret[resource.RealFile(p)] }) {
+		c.Holds[t.Name+" "+id] = true
+	}
+}
+
+// hidesOutputOf reports whether a resource of one of these types, a provider's,
+// holds a sensitive value.
+func (e *Engine) hidesOutputOf(types resource.Registry, g *graph.Graph, st *state.State) bool {
+	holds := func(typ string, raw json.RawMessage, sensitive []string) bool {
+		t := types[typ]
+		return t != nil && t.GivenSensitive(nil, raw, nil, sensitive)
+	}
+	return !e.Reveal && (slices.ContainsFunc(g.Resources, func(r graph.Resource) bool { return holds(r.Type, r.Spec, r.Sensitive) }) ||
+		slices.ContainsFunc(append(allRecords(st), st.Forgotten...), func(rec *state.Record) bool { return holds(rec.Type, rec.Spec, rec.Sensitive) }))
+}
 
 // SecretTexts returns the sensitive texts of a config.
 func SecretTexts(g *graph.Graph) *secret.Texts { return secretTexts(g, &state.State{}) }
@@ -164,9 +268,9 @@ func (e *Engine) hide(c *resource.Ctx, pl *planned, st *state.State) error {
 			}
 		}
 	}
-	for i := range pl.plan.Problems {
+	for i := range pl.plan.Problems { // which end the run, as an error does
 		p := &pl.plan.Problems[i]
-		p.Message = e.texts.Hide(p.Message)
+		p.Message = e.saidText(p.Message)
 	}
 	for i := range pl.plan.Notes {
 		n := &pl.plan.Notes[i]

@@ -375,7 +375,7 @@ func TestFileLineCreateUpdateDelete(t *testing.T) {
 	t.Run("missing parent with create", func(t *testing.T) {
 		path := filepath.Join(dir, "nodir", "f")
 		_, err := impl.Create(c, spec(path, `"line":"a=1","create":true`), nil)
-		if err == nil || !strings.Contains(err.Error(), "parent directory "+filepath.Join(dir, "nodir")+" does not exist") {
+		if err == nil || !strings.Contains(err.Error(), "the parent directory of "+path+" does not exist") {
 			t.Fatalf("err %v", err)
 		}
 	})
@@ -640,7 +640,7 @@ func TestFileEditsRemovalHidesTheFile(t *testing.T) {
 				}
 				// a/conf holds its own name.
 				err = typ.Delete(c, &state.Record{Spec: raw, Data: data})
-				if err == nil || strings.Contains(err.Error(), "\na/conf") || !strings.Contains(err.Error(), "not shown") || !strings.Contains(err.Error(), "nothing was written") {
+				if err == nil || strings.Contains(err.Error(), "\na/conf") || !strings.Contains(err.Error(), "exit status 1 (output hidden)") || !strings.Contains(err.Error(), "nothing was written") {
 					t.Errorf("%s hidden by %s, link moved %v: %v", typ.Name, by, moved, err)
 				}
 			}

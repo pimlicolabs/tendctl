@@ -134,6 +134,19 @@ docker_volume.pgdata: The volume pgdata holds data, which deleting it loses for 
   }
 ```
 
+With `"delete"`, the plan lists the files and directories at the top of the volume:
+
+```text
+Changes:
+  - docker_volume.pgdata (pgdata), owned: deleted
+      takes along: PG_VERSION, base/, global/, pg_wal/, postgresql.conf
+```
+
+tend cannot look into a volume of another driver, or one with `options`, and says so
+there. The list is a part of the plan that you approve: when it is another one by the
+time of the apply, tend changes nothing and asks for a new plan. So stop what still
+writes to the volume before you save a plan.
+
 ## Commands and cleanup
 
 What is done once, rather than kept in a state, has no type of its own. Run a

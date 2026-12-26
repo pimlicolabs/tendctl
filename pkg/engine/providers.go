@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
@@ -24,20 +25,24 @@ func (e *Engine) providerHost() provider.Host {
 // config together with its resources. Types that do not work on this system are
 // set apart (elsewhere).
 //
+// It fails for a record whose type is nowhere, such as one of a newer tend, so
+// every record of a run has its type. Without it tend can neither delete the
+// resource nor forget it: a removal beside it could not know what to leave.
+//
 // The caller holds the lock.
-func (e *Engine) withProviders(st *state.State) (_ *Engine, end func(), err error) {
+func (e *Engine) withProviders(g *graph.Graph, st *state.State) (_ *Engine, end func(), err error) {
 	host := e.providerHost()
 	with := *e
 	with.Registry = maps.Clone(e.Registry)
 	var running []*provider.Process
-	end = func() {
+	stop := func() {
 		for _, p := range running {
 			p.Close()
 		}
 	}
 	defer func() {
 		if err != nil {
-			end()
+			stop()
 		}
 	}()
 	start := func(sum string) error {
@@ -46,6 +51,7 @@ func (e *Engine) withProviders(st *state.State) (_ *Engine, end func(), err erro
 			return err
 		}
 		running = append(running, p)
+		p.HideOutput = e.hidesOutputOf(p.Types(), g, st)
 		for name, t := range p.Types() {
 			if with.Registry[name] == nil {
 				with.Registry[name] = t
@@ -65,8 +71,11 @@ func (e *Engine) withProviders(st *state.State) (_ *Engine, end func(), err erro
 	recs := allRecords(st)
 	slices.SortStableFunc(recs, func(a, b *state.Record) int { return cmp.Compare(b.Serial, a.Serial) })
 	for _, rec := range append(recs, st.Forgotten...) {
-		if rec.Provider == "" || with.Registry[rec.Type] != nil {
+		if with.Registry[rec.Type] != nil {
 			continue
+		}
+		if rec.Provider == "" {
+			return nil, nil, fmt.Errorf("%s: this tend has no resource type %s, so it can neither manage the resource nor delete or forget it\nUse the tend that last applied here, or a newer one. To go on with this one, remove the resource with that one first", rec.Address, rec.Type)
 		}
 		err := start(rec.Provider)
 		if err == nil && with.Registry[rec.Type] == nil {
@@ -77,7 +86,7 @@ func (e *Engine) withProviders(st *state.State) (_ *Engine, end func(), err erro
 		}
 	}
 	with.setApart(runtime.GOOS)
-	return &with, end, nil
+	return &with, stop, nil
 }
 
 // pruneProviders deletes the provider binaries no record needs.

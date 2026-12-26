@@ -333,7 +333,19 @@ func TestCheckFleet(t *testing.T) {
 	const config = "--config" + with + "set config in the fleet file, on a host or a group"
 	const vars = "--var" + with + "set vars in the fleet file, on a host or a group"
 	const state = "--state-dir" + with + "each host of a fleet has its state in /var/lib/tend"
+	const onHost = "--state-dir cannot be used with --host: the state of such a run is on that host, in /var/lib/tend"
+	const inContainer = "--state-dir cannot be used with --container: the state of such a run is in that container, in /var/lib/tend"
 	for args, want := range map[string]string{
+		"plan --host h --state-dir /x":               onHost,
+		"plan --host h --state-dir=":                 onHost,
+		"plan --container c --state-dir /x":          inContainer,
+		"apply --host h --state-dir /x -y":           onHost,
+		"apply --container c --state-dir /x -y":      inContainer,
+		"facts --host h --state-dir /x":              onHost,
+		"facts --container c --state-dir /x":         inContainer,
+		"import --host h --state-dir /x file.x":      onHost,
+		"import --container c --state-dir /x file.x": inContainer,
+
 		"plan -f F -c .":                    config,
 		"plan -f F --var a=b":               vars,
 		"apply -f F --host h":               "--host" + picks,

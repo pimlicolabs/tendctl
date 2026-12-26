@@ -126,7 +126,7 @@ func (f *flags) addTarget(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&f.host, "host", "", "manage a host over SSH (an ssh destination: host, user@host or a config alias)")
 	cmd.Flags().StringArrayVar(&f.sshOpts, "ssh-option", nil, "extra ssh argument, such as --ssh-option=-p --ssh-option=2222 (with a fleet file, relative paths start in the directory of that file)")
 	cmd.Flags().StringVar(&f.container, "container", "", "manage a running Docker container")
-	cmd.Flags().StringVar(&f.stateDir, "state-dir", "", "state directory for a local run (default /var/lib/tend)")
+	cmd.Flags().StringVar(&f.stateDir, "state-dir", "", "state directory for a local run, not one with --host, --container or a fleet file (default /var/lib/tend)")
 	f.addAgentBinary(cmd)
 }
 
@@ -134,7 +134,7 @@ func (f *flags) addAgentBinary(cmd *cobra.Command) {
 	cmd.Flags().StringArrayVar(&f.agentBins, "agent-binary", nil, "tend binary for the hosts of another platform than this machine's: --agent-binary darwin/arm64=./tend-darwin-arm64 for Macs; repeat for more platforms")
 }
 
-// addReveal adds --show-sensitive to a command that shows what.
+// addReveal adds --show-sensitive to a command that shows what then.
 func (f *flags) addReveal(cmd *cobra.Command, what string) {
 	cmd.Flags().BoolVar(&f.reveal, "show-sensitive", false, "show sensitive values "+what+"; only on a terminal")
 }
@@ -152,8 +152,8 @@ func (f *flags) checkReveal(json, saved bool) error {
 		return errors.New("--show-sensitive cannot be used with --json: a saved plan holds no sensitive values")
 	case saved:
 		return errors.New("--show-sensitive cannot be used with --plan: a saved plan holds no sensitive values")
-	case !isTerminal(os.Stdout):
-		return errors.New("--show-sensitive shows sensitive values only on a terminal, and the output is not one")
+	case !isTerminal(os.Stdout) || !isTerminal(os.Stderr): // which has the errors
+		return errors.New("--show-sensitive shows sensitive values only on a terminal, and the output or the errors go elsewhere")
 	}
 	return nil
 }
@@ -238,6 +238,15 @@ func (f *flags) target() (target.Target, error) {
 
 // load evaluates the config; nil facts only checks it.
 func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
+	res, err := f.result(fs)
+	if err != nil {
+		return nil, err
+	}
+	return res.Graph, nil
+}
+
+// result is load, with what else is known about the config.
+func (f *flags) result(fs *facts.Facts) (*config.Result, error) {
 	vars, err := f.varMap()
 	if err != nil {
 		return nil, err
@@ -252,7 +261,7 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 		if diags.HasErrors() {
 			return nil, &exitError{code: 1, msg: f.one.Name + ": " + fleet.ErrConfig.Error()}
 		}
-		return res.Graph, nil
+		return res, nil
 	}
 	env := map[string]string{}
 	for _, kv := range os.Environ() {
@@ -269,7 +278,7 @@ func (f *flags) load(fs *facts.Facts) (*graph.Graph, error) {
 	if diags.HasErrors() {
 		return nil, &exitError{code: 1, msg: "the config has errors"}
 	}
-	return res.Graph, nil
+	return res, nil
 }
 
 // printDiags prints diagnostics on standard error, with the lines of files that

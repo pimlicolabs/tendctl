@@ -25,13 +25,13 @@ tend plan [flags]
 | `--host` | string | Manage a host over SSH (an ssh destination: host, user@host or a config alias) |
 | `--ssh-option` | string, repeatable | Extra ssh argument, such as `--ssh-option=-p` `--ssh-option=2222` (with a fleet file, relative paths start in the directory of that file) |
 | `--container` | string | Manage a running Docker container |
-| `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
+| `--state-dir` | string | State directory for a local run, not one with `--host`, `--container` or a fleet file (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for the hosts of another platform than this machine's: `--agent-binary darwin/arm64=./tend-darwin-arm64` for Macs; repeat for more platforms |
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
 | `--parallel` | int | With a fleet file: how many hosts to work on at a time. Default `10` |
 | `--json` | bool | Print the plan as JSON, which apply `--plan` takes; with a fleet file, those of all hosts |
-| `--show-sensitive` | bool | Show sensitive values in clear, and the diffs of files that hold one; only on a terminal |
+| `--show-sensitive` | bool | Show sensitive values in clear, the diffs of files that hold one, and what a program printed for a resource with one; only on a terminal |
 | `--detailed-exitcode` | bool | Exit 2 when an apply has something to do |
 
 ## `tend apply`
@@ -50,13 +50,13 @@ tend apply [flags]
 | `--host` | string | Manage a host over SSH (an ssh destination: host, user@host or a config alias) |
 | `--ssh-option` | string, repeatable | Extra ssh argument, such as `--ssh-option=-p` `--ssh-option=2222` (with a fleet file, relative paths start in the directory of that file) |
 | `--container` | string | Manage a running Docker container |
-| `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
+| `--state-dir` | string | State directory for a local run, not one with `--host`, `--container` or a fleet file (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for the hosts of another platform than this machine's: `--agent-binary darwin/arm64=./tend-darwin-arm64` for Macs; repeat for more platforms |
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
 | `--parallel` | int | With a fleet file: how many hosts to work on at a time. Default `10` |
 | `--keep-going` | bool | With a fleet file: start the remaining hosts also after one has failed |
-| `--show-sensitive` | bool | Show sensitive values in clear in the plan, and the diffs of files that hold one; only on a terminal |
+| `--show-sensitive` | bool | Show sensitive values in clear, the diffs of files that hold one, and what a program printed for a resource with one; only on a terminal |
 | `-y, --yes` | bool | Apply without asking |
 | `--plan` | string | Apply exactly this plan, saved by plan `--json`, without asking; exit 4 if the host now plans differently; with a fleet file, this holds for each host in it |
 
@@ -76,7 +76,7 @@ tend import <address> [id] [flags]
 | `--host` | string | Manage a host over SSH (an ssh destination: host, user@host or a config alias) |
 | `--ssh-option` | string, repeatable | Extra ssh argument, such as `--ssh-option=-p` `--ssh-option=2222` (with a fleet file, relative paths start in the directory of that file) |
 | `--container` | string | Manage a running Docker container |
-| `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
+| `--state-dir` | string | State directory for a local run, not one with `--host`, `--container` or a fleet file (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for the hosts of another platform than this machine's: `--agent-binary darwin/arm64=./tend-darwin-arm64` for Macs; repeat for more platforms |
 | `-f, --fleet` | string | Take the host, its config and its values from a fleet file |
 | `--on` | string, repeatable | With a fleet file: the host, which must be named |
@@ -131,7 +131,7 @@ tend facts [flags]
 | `--host` | string | Manage a host over SSH (an ssh destination: host, user@host or a config alias) |
 | `--ssh-option` | string, repeatable | Extra ssh argument, such as `--ssh-option=-p` `--ssh-option=2222` (with a fleet file, relative paths start in the directory of that file) |
 | `--container` | string | Manage a running Docker container |
-| `--state-dir` | string | State directory for a local run (default `/var/lib/tend`) |
+| `--state-dir` | string | State directory for a local run, not one with `--host`, `--container` or a fleet file (default `/var/lib/tend`) |
 | `--agent-binary` | string, repeatable | Tend binary for the hosts of another platform than this machine's: `--agent-binary darwin/arm64=./tend-darwin-arm64` for Macs; repeat for more platforms |
 | `-f, --fleet` | string | Manage the hosts of a fleet file, instead of one host |
 | `--on` | string, repeatable | With a fleet file: only this host, or the hosts of this group; repeat it, or separate names with commas |
@@ -154,7 +154,7 @@ tend hosts [flags]
 
 ## `tend test`
 
-Start a container from `--image`, apply the config there, and plan again. The test fails if the apply fails or the second plan is not empty: the config is not idempotent. Containers do not run systemd, so configs that manage services need a real host. With a fleet file, apply the config of one of its hosts, with the values that it gets. The host itself is not reached.
+Start a container from `--image`, apply the config there, and plan again. The test fails if the apply fails or the second plan is not empty: the config is not idempotent. A container does not run systemd: a config with resources that need it, such as a `systemd_service`, is refused. Check that one on a real host: tend apply, then tend plan `--detailed-exitcode`. With a fleet file, apply the config of one of its hosts, with the values that it gets. The host itself is not reached.
 
 ```sh frame="none"
 tend test [flags]

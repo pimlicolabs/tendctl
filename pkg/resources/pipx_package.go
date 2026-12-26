@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -194,7 +195,11 @@ func pipxRun(c *resource.Ctx, sc scope, pipx string, args ...string) (string, er
 // pipx's arguments, so pipx records the install as it would without it.
 func pipxRunHeld(c *resource.Ctx, sc scope, pipx, hold string, args ...string) (string, error) {
 	cmd := pipxCommand(sc, pipx, args...)
-	shown := pipxRedact(strings.Join(args, " "))
+	words := slices.Clone(args)
+	for i, arg := range words {
+		words[i] = withoutLogin(c, arg, pipxRedact)
+	}
+	shown := strings.Join(words, " ")
 	if hold != "" {
 		file, err := pipxConstraints(hold)
 		if err != nil {
@@ -207,7 +212,7 @@ func pipxRunHeld(c *resource.Ctx, sc scope, pipx, hold string, args ...string) (
 	c.Logf("pipx %s", shown)
 	out, err := c.Run(cmd)
 	if err != nil {
-		if msg := pipxRedact(err.Error()); msg != err.Error() {
+		if msg := pipxRedact(err.Error()); msg != err.Error() && !c.ShowOutput {
 			err = errors.New(msg)
 		}
 	}
@@ -402,7 +407,7 @@ func pipxPythonProblem(c *resource.Ctx, sc scope, venv, built string, cfgErr err
 	runs, err := probePython(c, python, sc.Owner.Name)
 	switch {
 	case err != nil:
-		return "bin/python fails: " + pipxFailure(python, err), nil
+		return "bin/python fails: " + pipxFailure(c, python, err), nil
 	case errors.Is(cfgErr, fs.ErrNotExist):
 		return "its pyvenv.cfg is missing", nil
 	case cfgErr != nil:
@@ -436,8 +441,14 @@ func pipxInterpreter(venv string) string {
 }
 
 // pipxFailure is a command's error on one line: how it failed, without
-// the command's name, and the last line it printed.
-func pipxFailure(name string, err error) string {
+// the command's name, and the last line it printed. The plan and the state have
+// it, so ShowOutput does not count.
+func pipxFailure(c *resource.Ctx, name string, err error) string {
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok && c.HideOutput {
+		return exit.Error() + " " + resource.OutputHidden
+	} else if c.HideOutput {
+		return resource.OutputHidden
+	}
 	lines := strings.Split(strings.TrimSpace(err.Error()), "\n")
 	msg := strings.TrimPrefix(lines[0], name+": ")
 	if len(lines) > 1 {
@@ -681,12 +692,12 @@ func pipxPut(c *resource.Ctx, sc scope, pipx, name, hold string, args []string) 
 func pipxOtherPackage(c *resource.Ctx, sc scope, pipx, name, target, out string) error {
 	pkg := parseInstalledPackage(out)
 	if pkg == "" || pep503(pkg) == name {
-		return fmt.Errorf("pipx install %s installed no %s:\n%s", pipxRedact(target), name, pipxRedact(strings.TrimSpace(out)))
+		return fmt.Errorf("pipx install %s installed no %s:\n%s", withoutLogin(c, target, pipxRedact), name, c.Shown(pipxRedact(strings.TrimSpace(out))))
 	}
 	if _, err := pipxRun(c, sc, pipx, "uninstall", pep503(pkg)); err != nil {
 		c.Logf("cannot uninstall %s: %v", pkg, err)
 	}
-	return fmt.Errorf("source %s holds package %s, not %s", pipxRedact(target), pkg, name)
+	return fmt.Errorf("source %s holds package %s, not %s", withoutLogin(c, target, pipxRedact), pkg, name)
 }
 
 // pipxInstall installs the application s names as rec records it, on
@@ -696,7 +707,7 @@ func pipxOtherPackage(c *resource.Ctx, sc scope, pipx, name, target, out string)
 func pipxInstall(c *resource.Ctx, sc scope, pipx string, s *PipxPackageSpec, rec pipxMetadata, python string, ignored []string) error {
 	steps := pipxSteps(s.Name, python, rec)
 	if err := pipxPut(c, sc, pipx, s.Name, steps[0].Hold, steps[0].Args); err != nil {
-		return pipxKeptError(err, s, rec.MainPackage)
+		return pipxKeptError(c, err, s, rec.MainPackage)
 	}
 	o, _, err := pipxImpl{}.Read(c, s)
 	if err != nil {
@@ -707,7 +718,7 @@ func pipxInstall(c *resource.Ctx, sc scope, pipx string, s *PipxPackageSpec, rec
 			continue
 		}
 		if _, err := pipxRunHeld(c, sc, pipx, inject.Hold, inject.Args...); err != nil {
-			return pipxKeptInjectError(err, inject.Package, rec.InjectedPackages[inject.Package])
+			return pipxKeptInjectError(c, err, inject.Package, rec.InjectedPackages[inject.Package])
 		}
 	}
 	return pipxCheck(c, sc, s, steps[0].Args[len(steps[0].Args)-1], ignored)
@@ -717,12 +728,12 @@ func pipxInstall(c *resource.Ctx, sc scope, pipx string, s *PipxPackageSpec, rec
 // records it, what the reinstall kept because s does not set it, and which
 // attribute changes it: a source that is gone, or a version the index no
 // longer has or the Python cannot run, fails every apply until it is set.
-func pipxKeptError(err error, s *PipxPackageSpec, mp pipxPackage) error {
+func pipxKeptError(c *resource.Ctx, err error, s *PipxPackageSpec, mp pipxPackage) error {
 	switch {
 	case s.Source != "":
 		return err
 	case !pipxFromIndex(mp.PackageOrURL):
-		return fmt.Errorf("%w\na reinstall keeps the source pipx recorded, %s: set source to install from another", err, pipxRedact(mp.PackageOrURL))
+		return fmt.Errorf("%w\na reinstall keeps the source pipx recorded, %s: set source to install from another", err, withoutLogin(c, mp.PackageOrURL, pipxRedact))
 	case s.Version == "" && mp.PackageVersion != "":
 		return keptVersionError(err, mp.PackageVersion)
 	}
@@ -737,11 +748,11 @@ func keptVersionError(err error, version string) error {
 
 // pipxKeptInjectError is pipxKeptError for the package name, injected as p
 // records it, which the spec only names.
-func pipxKeptInjectError(err error, name string, p pipxPackage) error {
+func pipxKeptInjectError(c *resource.Ctx, err error, name string, p pipxPackage) error {
 	kept := ""
 	switch {
 	case !pipxFromIndex(p.PackageOrURL):
-		kept = "source pipx recorded for " + name + ", " + pipxRedact(p.PackageOrURL)
+		kept = "source pipx recorded for " + name + ", " + withoutLogin(c, p.PackageOrURL, pipxRedact)
 	case p.PackageVersion != "":
 		kept = "version of " + name + " installed, " + p.PackageVersion
 	default:
@@ -809,9 +820,9 @@ func pipxCheck(c *resource.Ctx, sc scope, s *PipxPackageSpec, target string, ign
 	case err != nil:
 		return err
 	case !ok:
-		return fmt.Errorf("pipx install %s left no %s", pipxRedact(target), pipxVenv(sc, s.Name))
+		return fmt.Errorf("pipx install %s left no %s", withoutLogin(c, target, pipxRedact), pipxVenv(sc, s.Name))
 	case s.Version != "" && o.Version != s.Version:
-		return fmt.Errorf("%s installed version %s, not %s", pipxRedact(target), o.Version, s.Version)
+		return fmt.Errorf("%s installed version %s, not %s", withoutLogin(c, target, pipxRedact), o.Version, s.Version)
 	case len(o.Problems) > 0:
 		return pipxProblemsError(o.Problems)
 	}

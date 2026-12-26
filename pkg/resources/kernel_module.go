@@ -340,10 +340,10 @@ func enableModule(c *resource.Ctx, s *KernelModuleSpec, ch moduleChange) error {
 	// Nothing keeps a built-in module from loading.
 	blocked := !builtin && cfg.keepsFromBoot()
 	if ch.Blocked && blocked {
-		return blockedError(s.Name, cfg)
+		return blockedError(c, s.Name, cfg)
 	}
 	if ch.Params {
-		if err := checkModuleParams(s, cfg); err != nil {
+		if err := checkModuleParams(c, s, cfg); err != nil {
 			return err
 		}
 	}
@@ -444,7 +444,7 @@ func blockModule(c *resource.Ctx, name string, ch moduleChange) error {
 			return err
 		}
 		if !cfg.installLoadsNothing() {
-			return fmt.Errorf("module %s cannot be blocked: kmod runs only the first install command it reads for a module, and a file read before tend-%s.conf gives it %q (modprobe --showconfig | grep \"^install \"): remove that line, or make it load nothing, such as with /bin/false", name, name, cfg.Install)
+			return fmt.Errorf("module %s cannot be blocked: kmod runs only the first install command it reads for a module, and a file read before tend-%s.conf gives it %q (modprobe --showconfig | grep \"^install \"): remove that line, or make it load nothing, such as with /bin/false", name, name, c.Shown(cfg.Install))
 		}
 	}
 	if !ch.Loaded {
@@ -483,19 +483,19 @@ func loadModule(c *resource.Ctx, name string) error {
 // loading at boot. An install command that loads anything does not: it is the
 // admin's, tend cannot tell what it does, and loadModule checks that a module
 // it loads is loaded.
-func blockedError(name string, cfg modprobeConfig) error {
+func blockedError(c *resource.Ctx, name string, cfg modprobeConfig) error {
 	if cfg.Blacklisted {
 		return fmt.Errorf("module %s is blacklisted (modprobe --showconfig lists \"blacklist %s\"), so systemd-modules-load skips it at boot", name, name)
 	}
-	return fmt.Errorf("module %s has an install command that loads nothing (modprobe --showconfig lists %q), so systemd-modules-load cannot load it at boot", name, cfg.Install)
+	return fmt.Errorf("module %s has an install command that loads nothing (modprobe --showconfig lists %q), so systemd-modules-load cannot load it at boot", name, c.Shown(cfg.Install))
 }
 
 // checkModuleParams fails when kmod's configuration, with tend's files
 // written, gives a parameter another value than the spec's.
-func checkModuleParams(s *KernelModuleSpec, cfg modprobeConfig) error {
+func checkModuleParams(c *resource.Ctx, s *KernelModuleSpec, cfg modprobeConfig) error {
 	for _, k := range slices.Sorted(maps.Keys(s.Params)) {
 		if v := cfg.Params[k]; v != s.Params[k] {
-			return fmt.Errorf("parameter %s of %s: a file sorting after tend-%s.conf, or the kernel command line, sets it to %q (modprobe --showconfig | grep \"^options %s \")", k, s.Name, s.Name, v, s.Name)
+			return fmt.Errorf("parameter %s of %s: a file sorting after tend-%s.conf, or the kernel command line, sets it to %q (modprobe --showconfig | grep \"^options %s \")", k, s.Name, s.Name, c.Shown(v), s.Name)
 		}
 	}
 	return nil
@@ -510,6 +510,9 @@ func resolveModule(c *resource.Ctx, name string) (missing string, err error) {
 	if err != nil {
 		for line := range strings.Lines(out) {
 			if msg, ok := strings.CutPrefix(strings.TrimSpace(line), "modprobe: FATAL: "); ok && strings.Contains(msg, " not found") {
+				if c.HidesOutput() {
+					msg = fmt.Sprintf("Module %s not found", name)
+				}
 				return msg, nil
 			}
 		}
@@ -525,7 +528,7 @@ func resolveModule(c *resource.Ctx, name string) (missing string, err error) {
 	case len(names) == 0:
 		return fmt.Sprintf("Module %s not found", name), nil
 	case len(names) > 1 || names[0] != name:
-		return "", fmt.Errorf("%q is an alias of %s: name the module", name, strings.Join(names, ", "))
+		return "", fmt.Errorf("%q is an alias of %s: name the module", name, c.Shown(strings.Join(names, ", ")))
 	}
 	return "", nil
 }

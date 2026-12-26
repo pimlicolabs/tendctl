@@ -57,7 +57,8 @@ func uvVersion(c *resource.Ctx) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return parseUvVersion(out)
+		v, err := parseUvVersion(out)
+		return v, c.Misread("uv", err)
 	})
 }
 

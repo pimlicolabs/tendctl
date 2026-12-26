@@ -208,7 +208,7 @@ func TestHiddenFileErrors(t *testing.T) {
   sensitive = true` + validate,
 		} {
 			_, err := hiddenApply(h, name, h.graph(hiddenPass(path)+"\n"+block))
-			if err == nil || !strings.Contains(err.Error(), "validate "+path+": exit status 1") || !strings.Contains(err.Error(), "not shown") {
+			if err == nil || !strings.Contains(err.Error(), "validate "+path+": exit status 1 (output hidden)") {
 				t.Errorf("%s: %v", name, err)
 			}
 		}

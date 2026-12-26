@@ -435,8 +435,8 @@ func TestArchiveRejects(t *testing.T) {
 				want: `entry "f" is a FIFO, which tend does not extract`},
 			{name: "empty.tar", archive: tarOf(t, nil), want: "holds no entries"},
 			{name: "stripped", archive: tree, strip: 3, want: "holds no entries after removing 3 components"},
-			{name: "parent", archive: tree, path: opt + "/missing" + "/app",
-				want: "parent directory " + opt + "/missing" + " does not exist: create it first, with a directory resource in depends_on"},
+			{name: "parent", archive: tree, path: opt + "/missing/app",
+				want: "the parent directory of " + opt + "/missing/app does not exist: create it first, with a directory resource in depends_on"},
 		}
 		for _, c := range cases {
 			src, sum := h.home("root")+"/tend-e2e-bad."+c.name, strings.Repeat("a", 64)

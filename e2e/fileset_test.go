@@ -508,7 +508,7 @@ func applyWithoutParent(t *testing.T, h *host, src string) {
 	t.Helper()
 	g := h.graph(src)
 	_, err := h.target.Apply(context.Background(), g, h.plan(g), nil)
-	const want = "parent directory /etc/tend-no-such-dir does not exist: create it first, with a directory resource in depends_on"
+	const want = "the parent directory of /etc/tend-no-such-dir/x does not exist: create it first, with a directory resource in depends_on"
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("err = %v", err)
 	}

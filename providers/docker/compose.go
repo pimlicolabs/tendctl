@@ -162,7 +162,7 @@ func (t compose) Desired(c *resource.Ctx, s *composeSpec) (o composeObserved, er
 	text, err := config(string(content), "--format=json")
 	if err != nil {
 		// Such as an env_file that the same apply writes.
-		if strings.Contains(err.Error(), "no such file or directory") {
+		if strings.Contains(resource.Printed(err), "no such file or directory") {
 			return unknown("a file it names is not there yet"), nil
 		}
 		return o, err

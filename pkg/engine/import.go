@@ -41,15 +41,16 @@ func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 	if err != nil {
 		return nil, err
 	}
-	e, end, err := e.withProviders(st)
+	e, end, err := e.withProviders(g, st)
 	if err != nil {
 		return nil, err
 	}
 	defer end()
 	e.texts = secretTexts(g, st)
-	defer func() { err = e.texts.Error(err) }()
+	defer func() { err = e.said(err) }()
 	var current string
 	c := e.newCtx(ctx, &current)
+	e.setHolds(c, g, st)
 	var out []Imported
 	for _, r := range g.Resources {
 		addr := r.Address()

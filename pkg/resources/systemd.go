@@ -78,6 +78,8 @@ var SystemdService = resource.Define[SystemdServiceSpec, unitObserved, unitData]
 	"A systemd unit: its unit file, whether it starts at boot and whether it runs. A new unit file whose unit does not start is taken back. Removing it stops, disables and deletes a unit with unit_file, and leaves one without it as it is.",
 	false, unitImpl{})
 
+func (unitImpl) NeedsSystemd() {}
+
 // Setting: without a unit file only the unit's state is managed. Whoever
 // provides the unit, such as a package, decides whether it is there.
 func (unitImpl) Setting(c *resource.Ctx, s *SystemdServiceSpec) bool { return s.UnitFile == "" }
@@ -113,7 +115,7 @@ func (s *SystemdServiceSpec) systemctl(c *resource.Ctx, args ...string) (string,
 func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
 	args := []string{"show", s.Name, "-p", "LoadState,UnitFileState,ActiveState,Type,FragmentPath,NeedDaemonReload"}
 	out, err := s.systemctl(c, args...)
-	if err != nil && s.User == "" && strings.Contains(err.Error(), "Access denied") {
+	if err != nil && s.User == "" && strings.Contains(resource.Printed(err), "Access denied") {
 		if err := daemonReload(c); err != nil {
 			return nil, err
 		}

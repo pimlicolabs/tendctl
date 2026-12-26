@@ -50,7 +50,7 @@ type Local struct {
 	StateDir string
 	// Providers finds the providers that graphs name.
 	Providers Providers
-	// Reveal makes Plan give engine.Plan.Clear as well.
+	// Reveal is engine.Engine.Reveal.
 	Reveal bool
 }
 

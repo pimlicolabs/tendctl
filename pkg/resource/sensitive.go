@@ -3,9 +3,11 @@ package resource
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/secret"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // DecodeSensitive is Decode for a spec of which some attributes are sensitive:
@@ -63,4 +65,33 @@ func (t *Type) HiddenFiles(c *Ctx, spec any) []string {
 		out = append(append(out, p, RealFile(p)), Links(p)...)
 	}
 	return out
+}
+
+// hiding sets c.HideOutput for an operation on the resources with these specs
+// when one of them holds a sensitive value (Ctx.Holds), and returns what puts it
+// back. Every operation of a type goes through it, so none of its callers has to
+// know.
+func (t *Type) hiding(c *Ctx, specs ...any) func() {
+	return c.hideIf(c != nil && slices.ContainsFunc(specs, func(spec any) bool { return c.Holds[t.Name+" "+t.id(spec)] }))
+}
+
+func (t *Type) hidingRecords(c *Ctx, recs ...*state.Record) func() {
+	return c.hideIf(slices.ContainsFunc(recs, func(rec *state.Record) bool { return c.Holds[t.Name+" "+rec.ID] }))
+}
+
+// hideIf does without a Ctx, as unit tests do.
+func (c *Ctx) hideIf(holds bool) func() {
+	if c == nil {
+		return func() {}
+	}
+	was := c.HideOutput
+	c.HideOutput = was || holds
+	return func() { c.HideOutput = was }
+}
+
+// GivenSensitive reports whether a resource with the spec raw, of which these
+// attributes are sensitive, was given a sensitive value: one of them, a secret of
+// its provider's type, or content that its spec says is one (SecretKeeper).
+func (t *Type) GivenSensitive(c *Ctx, raw json.RawMessage, spec any, sensitive []string) bool {
+	return len(sensitive) > 0 || t.hasSecret != nil && t.hasSecret(raw) || len(t.SecretPaths(c, spec)) > 0
 }

@@ -405,7 +405,7 @@ func mountNow(c *resource.Ctx, s *MountSpec, changed bool, old []string) (create
 					return "", false, err
 				}
 				if source == top.Source {
-					return "", false, s.misnamed(top)
+					return "", false, s.misnamed(c, top)
 				}
 			}
 		}
@@ -471,7 +471,7 @@ func switchOnAutomount(c *resource.Ctx, s *MountSpec, top *mountInfo, old []stri
 	} else if out, err := unmount(c, s.Path, top); resource.Interrupted(err) {
 		return false, err
 	} else if err != nil {
-		why = "it cannot be unmounted now: " + execMessage(out, err)
+		why = "it cannot be unmounted now: " + execMessage(c, out, err)
 	} else {
 		return true, mountEntry(c, s.Path, s.Options)
 	}
@@ -568,7 +568,7 @@ func (s *MountSpec) checkListed(c *resource.Ctx) error {
 		return err
 	}
 	_, err = unmount(c, s.Path, top)
-	return errors.Join(s.misnamed(top), err)
+	return errors.Join(s.misnamed(c, top), err)
 }
 
 // listed is the source the kernel lists for the spec's NFS share. To see it,
@@ -583,7 +583,9 @@ func (s *MountSpec) listed(c *resource.Ctx) (string, error) {
 	defer os.Remove(dir)
 	ctx, cancel := context.WithTimeout(c.Context, serverTimeout)
 	defer cancel()
-	out, err := (&resource.Ctx{Context: ctx}).Output(resource.Command{Name: "unshare", Args: []string{
+	bounded := *c
+	bounded.Context = ctx
+	out, err := bounded.Output(resource.Command{Name: "unshare", Args: []string{
 		"--mount", "sh", "-c", `mount -t "$1" -o "$2" --source "$3" --target "$4" && cat /proc/self/mountinfo`, "sh",
 		// One try, in the foreground, whatever the options say. The share may
 		// be mounted already, and SELinux can refuse to mount it again with
@@ -600,8 +602,8 @@ func (s *MountSpec) listed(c *resource.Ctx) (string, error) {
 
 // misnamed is the error for a share the spec's entry mounted as top, whose
 // source is not the spec's.
-func (s *MountSpec) misnamed(top *mountInfo) error {
-	return fmt.Errorf("the kernel lists %s, mounted at %s, as %s: write source = %q", s.Source, s.Path, top.Source, top.Source)
+func (s *MountSpec) misnamed(c *resource.Ctx, top *mountInfo) error {
+	return fmt.Errorf("the kernel lists %s, mounted at %s, as %s: write source = %q", s.Source, s.Path, c.Shown(top.Source), c.Shown(top.Source))
 }
 
 // networkFilesystems have a server, as the kernel names their types.
@@ -622,7 +624,9 @@ func unmount(c *resource.Ctx, path string, top *mountInfo) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(c.Context, serverTimeout)
 	defer cancel()
-	out, err := (&resource.Ctx{Context: ctx}).Exec("umount", path)
+	bounded := *c
+	bounded.Context = ctx
+	out, err := bounded.Exec("umount", path)
 	if err == nil || c.Err() != nil || ctx.Err() == nil {
 		return out, err
 	}
@@ -631,9 +635,9 @@ func unmount(c *resource.Ctx, path string, top *mountInfo) (string, error) {
 		return "", err
 	}
 	if slices.ContainsFunc(parseMountinfo(content), func(m mountInfo) bool { return m.ID == top.ID }) {
-		return "", fmt.Errorf("umount %s did not finish in %s: the server of %s does not answer; bring it back, or detach the share with umount -l %s, and apply again", path, serverTimeout, top.Source, path)
+		return "", fmt.Errorf("umount %s did not finish in %s: the server of %s does not answer; bring it back, or detach the share with umount -l %s, and apply again", path, serverTimeout, c.Shown(top.Source), path)
 	}
-	c.Logf("%s is unmounted, but the server of %s did not answer in %s: the kernel goes on releasing the share", path, top.Source, serverTimeout)
+	c.Logf("%s is unmounted, but the server of %s did not answer in %s: the kernel goes on releasing the share", path, c.Shown(top.Source), serverTimeout)
 	return "", nil
 }
 
@@ -688,7 +692,7 @@ func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string
 		} else if out, err := unmount(c, path, top); resource.Interrupted(err) {
 			return false, err
 		} else if err != nil {
-			why = "it cannot be unmounted now: " + execMessage(out, err)
+			why = "it cannot be unmounted now: " + execMessage(c, out, err)
 		} else {
 			_, err := c.Exec("mount", "--target", path)
 			return true, err
@@ -698,7 +702,7 @@ func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string
 		return false, err
 	} else if err != nil {
 		if memory {
-			return false, fmt.Errorf("the kernel refuses to remount %s at %s with %s: %s; tend does not unmount it, which would delete its files: unmount it yourself, and the next apply mounts it with these options", top.FSType, path, fstabRedact(strings.Join(options, ",")), execMessage(out, err))
+			return false, fmt.Errorf("the kernel refuses to remount %s at %s with %s: %s; tend does not unmount it, which would delete its files: unmount it yourself, and the next apply mounts it with these options", top.FSType, path, withoutLogin(c, strings.Join(options, ","), fstabRedact), execMessage(c, out, err))
 		}
 		if _, err := unmount(c, path, top); err != nil {
 			return false, err
@@ -707,7 +711,7 @@ func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string
 		return true, err
 	}
 	if why != "" {
-		shown := fstabRedact(strings.Join(dropped, ","))
+		shown := withoutLogin(c, strings.Join(dropped, ","), fstabRedact)
 		if hidden(c, fstabPath) {
 			shown = textDigest(shown)
 		}
@@ -717,9 +721,9 @@ func remount(c *resource.Ctx, path string, top *mountInfo, old, options []string
 }
 
 // execMessage is what a failed command printed, or its error when it
-// printed nothing.
-func execMessage(out string, err error) string {
-	if out = strings.TrimSpace(out); out != "" {
+// printed nothing or its output is hidden.
+func execMessage(c *resource.Ctx, out string, err error) string {
+	if out = strings.TrimSpace(out); out != "" && !c.HidesOutput() {
 		return out
 	}
 	return err.Error()

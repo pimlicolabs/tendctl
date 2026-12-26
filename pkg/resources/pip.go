@@ -299,7 +299,7 @@ var errNoPip = errors.New("has no pip: set installer = \"uv\"")
 func (v pipVenv) list(c *resource.Ctx) ([]pipDist, error) {
 	out, err := c.Output(v.command(c, true, "list", "--format", "json"))
 	if err != nil {
-		if v.installer == "pip" && strings.Contains(err.Error(), "No module named pip") {
+		if v.installer == "pip" && strings.Contains(resource.Printed(err), "No module named pip") {
 			return nil, fmt.Errorf("%s %w", v.path, errNoPip)
 		}
 		return nil, err
@@ -423,7 +423,7 @@ func (v pipVenv) install(c *resource.Ctx, req string, args ...string) error {
 		return err
 	}
 	if i := strings.Index(out, "ERROR:"); i >= 0 {
-		c.Logf("%s", strings.TrimSpace(out[i:]))
+		c.Logf("%s", c.Shown(strings.TrimSpace(out[i:])))
 	}
 	return nil
 }

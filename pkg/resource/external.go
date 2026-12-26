@@ -15,6 +15,9 @@ type Operations interface {
 	Decode(raw json.RawMessage) (any, error)
 	// Stored returns a spec from the config as the state keeps it.
 	Stored(c *Ctx, raw json.RawMessage) (json.RawMessage, error)
+	// HasSecret reports whether a spec, from the config or the state, sets a
+	// secret of the type's.
+	HasSecret(raw json.RawMessage) bool
 	ID(spec any) string
 	Setting(spec any) bool
 	// Needs is as in Needer.
@@ -66,17 +69,18 @@ func External(name, doc string, spec, observed reflect.Type, traits Traits, ops 
 		deleteBeforeReplace: traits.DeleteBeforeReplace,
 		deleteLast:          traits.DeleteLast,
 
-		decode:  ops.Decode,
-		stored:  ops.Stored,
-		id:      ops.ID,
-		setting: func(_ *Ctx, spec any) bool { return ops.Setting(spec) },
-		needs:   ops.Needs,
-		read:    ops.Read,
-		desired: ops.Desired,
-		create:  ops.Create,
-		update:  ops.Update,
-		trigger: ops.Trigger,
-		delete:  func(c *Ctx, rec *state.Record) error { return ops.Delete(c, rec.Spec, rec.Data) },
+		decode:    ops.Decode,
+		stored:    ops.Stored,
+		hasSecret: ops.HasSecret,
+		id:        ops.ID,
+		setting:   func(_ *Ctx, spec any) bool { return ops.Setting(spec) },
+		needs:     ops.Needs,
+		read:      ops.Read,
+		desired:   ops.Desired,
+		create:    ops.Create,
+		update:    ops.Update,
+		trigger:   ops.Trigger,
+		delete:    func(c *Ctx, rec *state.Record) error { return ops.Delete(c, rec.Spec, rec.Data) },
 		checkRemovals: func(c *Ctx, recs []*state.Record) ([]RemovalCheck, error) {
 			specs := make([]json.RawMessage, len(recs))
 			for i, rec := range recs {
@@ -92,8 +96,8 @@ func External(name, doc string, spec, observed reflect.Type, traits Traits, ops 
 }
 
 // CoreOnly names what the type implements that a provider's type cannot: the
-// interfaces through which a type tells the engine about paths and files, or
-// what only those need. Operations has none of them.
+// interfaces through which a type tells the engine about paths and files, what
+// only those need, and NeedsSystemd. Neither Operations nor Traits has them.
 func (t *Type) CoreOnly() []string {
 	var out []string
 	for _, h := range []struct {
@@ -118,6 +122,7 @@ func (t *Type) CoreOnly() []string {
 		{"IDConcealer", t.concealID != nil},
 		{"Refiller", t.refills},
 		{"Redirector", t.redirects},
+		{"NeedsSystemd", t.needsSystemd},
 	} {
 		if h.has {
 			out = append(out, h.name)

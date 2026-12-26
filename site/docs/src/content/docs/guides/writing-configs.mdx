@@ -173,5 +173,13 @@ tend validate -c config/   # find mistakes without a host
 tend test -c config/       # apply in a container, then require an empty plan
 ```
 
-Containers do not run systemd, so `tend test` cannot apply a config that has
-`systemd_service` resources. Try those on a host you can rebuild.
+A container of `tend test` does not run systemd. A config with resources that need
+it, such as a `systemd_service`, a `hostname`, a `snap_package` or the `firewall`, is
+refused before a container is made, with the names of those resources. Check such a
+config on a real host, one that you can rebuild: apply it, then plan again, which
+exits 2 when there is still something to change.
+
+```sh
+tend apply -c config/ --host you@server
+tend plan -c config/ --host you@server --detailed-exitcode
+```

@@ -34,7 +34,10 @@ type Process struct {
 	stderr tail
 	id     int
 	dead   error // why it answers no more
-	types  resource.Registry
+	// HideOutput keeps what the provider itself prints out of the error that
+	// it died. A call for a resource that holds a sensitive value sets it.
+	HideOutput bool
+	types      resource.Registry
 	// checked keeps the answers to check, by type and spec: the engine
 	// decodes the same specs again and again.
 	checked map[string]*spec
@@ -117,6 +120,8 @@ func (p *Process) call(ctx context.Context, log func(string), r request) (reply,
 	}
 	p.id++
 	r.ID = p.id
+	// It can print what it was given long after the call, and die in another.
+	p.HideOutput = p.HideOutput || r.HideOutput && !r.ShowOutput
 	// When it is gone, reading its reply says so, with what it printed.
 	p.send(r)
 	done := make(chan struct{})
@@ -138,7 +143,11 @@ func (p *Process) call(ctx context.Context, log func(string), r request) (reply,
 			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 				p.dead = fmt.Errorf("the provider's answer cannot be read: %w", err)
 			}
-			if printed := p.stderr.String(); printed != "" {
+			switch printed := p.stderr.String(); {
+			case printed == "":
+			case p.HideOutput:
+				p.dead = fmt.Errorf("%w %s", p.dead, resource.OutputHidden)
+			default:
 				p.dead = fmt.Errorf("%w\n%s", p.dead, printed)
 			}
 			return reply{}, p.dead
@@ -209,7 +218,7 @@ type spec struct {
 }
 
 func (r *remote) call(c *resource.Ctx, req request) (reply, error) {
-	req.Type = r.t.Name
+	req.Type, req.HideOutput, req.ShowOutput = r.t.Name, c.HideOutput, c.ShowOutput
 	return r.p.call(c, c.Log, req)
 }
 
@@ -306,6 +315,16 @@ func (r *remote) Stored(c *resource.Ctx, raw json.RawMessage) (json.RawMessage, 
 		}
 	}
 	return json.Marshal(attrs)
+}
+
+func (r *remote) HasSecret(raw json.RawMessage) bool {
+	var attrs map[string]json.RawMessage
+	if json.Unmarshal(raw, &attrs) != nil {
+		return true // it fails when it is decoded
+	}
+	return slices.ContainsFunc(r.t.Attributes, func(a Attribute) bool {
+		return a.Sensitive && !slices.Contains([]string{"", "null", `""`, "{}"}, string(attrs[a.Name]))
+	})
 }
 
 func (r *remote) ID(s any) string { return s.(*spec).id }

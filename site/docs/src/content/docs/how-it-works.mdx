@@ -81,6 +81,9 @@ in `/var/lib/tend`, readable only by root. There is no state to store or share
 elsewhere, and anyone who can apply to the host sees the same record. A fleet has no
 state of its own.
 
+Everyone who applies to a host needs a tend that has all resource types in its state. An
+older one that lacks a type fails before it changes anything, and names the resource.
+
 ## Ownership
 
 State also records how each resource came to be managed, which decides what

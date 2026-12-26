@@ -345,6 +345,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// with one identity would rewrite each other on every apply.
 	ids := map[string]string{}
 	e.nameRecords(g, st)
+	e.setHolds(c, g, st)
 	for _, r := range ordered {
 		t, ok := e.Registry[r.Type]
 		if !ok {
@@ -541,6 +542,17 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		for _, p := range paths {
 			if left || !c.Managed[p] || c.Absent[p] && !e.wasAbsent(rec) {
 				names.mark(kept, p)
+			}
+		}
+	}
+
+	for _, it := range items {
+		holdFiles(c, it.typ, it.spec, it.id)
+	}
+	for _, rec := range allRecords(st) {
+		if t, ok := e.Registry[rec.Type]; ok {
+			if spec, err := t.Decode(rec.Spec); err == nil {
+				holdFiles(c, t, spec, rec.ID)
 			}
 		}
 	}

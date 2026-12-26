@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -243,16 +244,54 @@ var (
 	// that the testing package indents more.
 	said     = regexp.MustCompile(`(?m)^ +\w+_test\.go:\d+: (.*(?:\n {8,}[^ -].*)*)`)
 	panicked = regexp.MustCompile(`(?m)^panic: (.*)`)
+	// of says whose the lines after it are.
+	of       = regexp.MustCompile(`(?m)^=== \w+ +(\S+)$`)
+	failLine = regexp.MustCompile(`(?m)^ *--- FAIL: (\S+) \(`)
 )
+
+// weights returns a function that says how near a line of what a test printed, by
+// its place there, is to why the test failed: 2 for a line of a part that failed
+// by itself, 1 for one of a test that has such a part, and 0 for one of a part
+// that passed, which says nothing about it. Every line has 1 when what was
+// printed does not say whose it is, or what failed.
+func weights(printed string) func(at int) int {
+	var failures []string
+	for _, m := range failLine.FindAllStringSubmatch(printed, -1) {
+		failures = append(failures, m[1])
+	}
+	owners := of.FindAllStringSubmatchIndex(printed, -1)
+	if len(failures) == 0 || len(owners) == 0 {
+		return func(int) int { return 1 }
+	}
+	return func(at int) int {
+		owner := ""
+		for _, m := range owners {
+			if m[0] > at {
+				break
+			}
+			owner = printed[m[2]:m[3]]
+		}
+		switch {
+		case !slices.Contains(failures, owner):
+			return 0
+		case slices.ContainsFunc(failures, func(name string) bool { return strings.HasPrefix(name, owner+"/") }):
+			return 1
+		}
+		return 2
+	}
+}
 
 // judge reads what the process of a test printed, which ended with err.
 func judge(name, printed string, err error) (outcome, string) {
 	// What cannot be cleaned up often follows from the failure before it.
 	last, left := "", ""
-	for _, m := range said.FindAllStringSubmatch(printed, -1) {
-		text := strings.Join(strings.Fields(m[1]), " ")
+	near, weighs := 1, weights(printed)
+	for _, m := range said.FindAllStringSubmatchIndex(printed, -1) {
+		text := strings.Join(strings.Fields(printed[m[2]:m[3]]), " ")
 		if !strings.HasPrefix(text, "remove what the test applied: ") && !strings.HasPrefix(text, "remove fixture: ") {
-			last = text
+			if w := weighs(m[0]); w >= near {
+				last, near = text, w
+			}
 		} else if left == "" {
 			left = text
 		}

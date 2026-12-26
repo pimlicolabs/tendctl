@@ -345,7 +345,7 @@ func TestFileBlockCreateAndDelete(t *testing.T) {
 	// ... and its parent directory.
 	orphan := filepath.Join(t.TempDir(), "nodir", "new.conf")
 	sc := blockSpec(t, `{"path":"`+orphan+`","content":"x","create":true}`)
-	if _, err := impl.Create(c, sc, nil); err == nil || !strings.HasPrefix(err.Error(), "parent directory "+filepath.Dir(orphan)+" does not exist") {
+	if _, err := impl.Create(c, sc, nil); err == nil || !strings.HasPrefix(err.Error(), "the parent directory of "+orphan+" does not exist") {
 		t.Fatalf("missing parent: %v", err)
 	}
 

@@ -445,7 +445,7 @@ git_bare_repo "x" {
 
 		// The parent is not created, and a missing user makes nothing.
 		for _, tc := range []struct{ path, user, err string }{
-			{srv + "/nosuch" + "/app.git", "tend-git", "parent directory " + srv + "/nosuch" + " does not exist: create it first, with a directory resource in depends_on"},
+			{srv + "/nosuch/app.git", "tend-git", "the parent directory of " + srv + "/nosuch/app.git does not exist: create it first, with a directory resource in depends_on"},
 			{srv + "/nouser.git", "tend-nosuch", "user tend-nosuch does not exist"},
 		} {
 			g := h.graph(`

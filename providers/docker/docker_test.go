@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -11,6 +15,7 @@ import (
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/provider"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 func TestImageName(t *testing.T) {
@@ -218,19 +223,62 @@ func TestRunning(t *testing.T) {
 	}
 }
 
+func TestVolumeContents(t *testing.T) {
+	dir := t.TempDir()
+	check := func(driver, at string, options map[string]string, want string, wantSeen bool) {
+		t.Helper()
+		got, seen := contents(driver, at, options)
+		if strings.Join(got, ", ") != want || seen != wantSeen {
+			t.Errorf("%s at %s with %v: got %v, seen %t, want %s", driver, at, options, got, seen, want)
+		}
+	}
+	check("local", dir, nil, "", true)
+	if err := errors.Join(os.Mkdir(filepath.Join(dir, "base"), 0o700), os.WriteFile(filepath.Join(dir, "PG_VERSION"), nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	check("local", dir, nil, "PG_VERSION, base/", true)
+	check("local", dir, map[string]string{"type": "nfs"}, "", false)
+	check("rclone", dir, nil, "", false)
+	check("local", filepath.Join(dir, "gone"), nil, "", false)
+	for i := range maxTaken {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("x%02d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, _ := contents("local", dir, nil); len(got) != maxTaken+1 || got[maxTaken] != "and 2 more" {
+		t.Errorf("got %v", got)
+	}
+}
+
 func TestMissing(t *testing.T) {
-	failed := exec.Command("false").Run()
+	c := &resource.Ctx{Context: context.Background()}
 	for text, want := range map[string]bool{
 		"Error response from daemon: No such container: x":      true,
 		"Error response from daemon: get x: no such volume":     true,
 		"Error response from daemon: network x not found":       true,
 		"Error response from daemon: volume is in use - [0123]": false,
 	} {
-		if got := missing(errors.Join(errors.New(text), failed)); got != want {
-			t.Errorf("%s: got %v", text, got)
+		for _, c.HideOutput = range []bool{false, true} { // which it does not show then
+			if _, err := c.Exec("sh", "-c", "echo '"+text+"'; exit 1"); missing(err) != want {
+				t.Errorf("%s: %v, want %v", text, err, want)
+			}
 		}
 	}
-	if missing(errors.New("docker: not found")) {
+	if missing(&exec.Error{Name: "docker", Err: exec.ErrNotFound}) {
 		t.Error("a docker that is missing is an object that is")
+	}
+	if missing(errors.New("No such container: x")) {
+		t.Error("what docker did not print says that an object is missing")
+	}
+}
+
+// The options that a volume has can hold a password that it had before.
+func TestVolumeOptionsHidden(t *testing.T) {
+	live := volumeObserved{Driver: "local", Options: map[string]string{"o": "password=0ld-secret"}}
+	for _, hide := range []bool{true, false} {
+		err := unchangeable(&resource.Ctx{HideOutput: hide}, "v", live)
+		if !strings.Contains(err.Error(), "Docker cannot change a volume") || strings.Contains(err.Error(), "0ld-secret") == hide {
+			t.Errorf("hidden %v: %v", hide, err)
+		}
 	}
 }

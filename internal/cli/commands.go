@@ -177,13 +177,22 @@ func testCmd() *cobra.Command {
 		Short: "Apply the config in a throwaway container, then check a second plan is empty",
 		Long: "Start a container from --image, apply the config there, and plan again. The test\n" +
 			"fails if the apply fails or the second plan is not empty: the config is not idempotent.\n" +
-			"Containers do not run systemd, so configs that manage services need a real host.\n" +
+			"A container does not run systemd: a config with resources that need it, such as a\n" +
+			"systemd_service, is refused. Check that one on a real host: tend apply, then\n" +
+			"tend plan --detailed-exitcode.\n" +
 			"With a fleet file, apply the config of one of its hosts, with the values that it gets.\n" +
 			"The host itself is not reached.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			if err := f.pickOne(cmd); err != nil {
+				return err
+			}
+			checked, err := f.result(nil)
+			if err != nil {
+				return err
+			}
+			if err := withoutSystemd(checked.Graph, checked.Unsure); err != nil {
 				return err
 			}
 			var nonce [4]byte
@@ -211,6 +220,10 @@ func testCmd() *cobra.Command {
 				return err
 			}
 			defer t.Close()
+			// The container's facts can bring in resources that were not sure.
+			if err := withoutSystemd(g, nil); err != nil {
+				return err
+			}
 
 			fmt.Printf("Applying in %s (%s):\n\n", name, image)
 			p, err := t.Plan(ctx, g)
@@ -241,6 +254,29 @@ func testCmd() *cobra.Command {
 	cmd.Flags().StringVar(&image, "image", "ubuntu:24.04", "container image to test in")
 	cmd.Flags().BoolVar(&keep, "keep", false, "keep the container afterwards")
 	return cmd
+}
+
+// withoutSystemd fails when g has resources that need systemd, which a container
+// of tend test does not run. Those in unsure are not counted.
+func withoutSystemd(g *graph.Graph, unsure map[string]bool) error {
+	const named = 3
+	types := resources.Registry()
+	var need []string
+	for _, r := range g.Resources {
+		// The type of a provider is not in the registry, and cannot say so.
+		if t := types[r.Type]; t != nil && t.NeedsSystemd() && !unsure[r.Address()] {
+			need = append(need, r.Address())
+		}
+	}
+	if len(need) == 0 {
+		return nil
+	}
+	more := ""
+	if len(need) > named {
+		need, more = need[:named], fmt.Sprintf(" and %d more", len(need)-named)
+	}
+	return fmt.Errorf("tend test cannot apply %s%s: a container of tend test does not run systemd\n"+
+		"Check this config on a real host: tend apply, then tend plan --detailed-exitcode", strings.Join(need, ", "), more)
 }
 
 func agentCmd() *cobra.Command {
@@ -294,14 +330,21 @@ func importCmd() *cobra.Command {
 			if err := f.pickOne(cmd); err != nil {
 				return err
 			}
+			// How a host of a fleet file is reached can be sensitive.
+			hide := func(err error) error {
+				if f.one != nil {
+					return f.one.Hide(err)
+				}
+				return err
+			}
 			t, g, err := prepare(cmd, &f)
 			if err != nil {
-				return err
+				return hide(err)
 			}
 			defer t.Close()
 			imported, err := t.Import(cmd.Context(), g, imp)
 			if err != nil {
-				return err
+				return hide(err)
 			}
 			for _, i := range imported {
 				if i.Pending {

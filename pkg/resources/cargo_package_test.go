@@ -739,7 +739,8 @@ func TestCargoMismatch(t *testing.T) {
 }
 
 func TestCargoLockfileHint(t *testing.T) {
-	cause := errors.New("cargo: exit status 101\nerror: failed to parse lock file at: /root/.cargo/registry/src/x/Cargo.lock\n\nCaused by:\n  lock file version 4 requires `-Znext-lockfile-bump`")
+	c := &resource.Ctx{Context: context.Background()}
+	_, cause := c.Exec("sh", "-c", `printf 'error: failed to parse lock file at: /root/.cargo/registry/src/x/Cargo.lock\n\nCaused by:\n  lock file version 4 requires -Znext-lockfile-bump'; exit 101`)
 	err := cargoError("/usr/bin/cargo", cause)
 	const hint = "/usr/bin/cargo is too old for this crate's Cargo.lock (it needs cargo 1.78 or later): link a newer cargo into /usr/local/bin with a symlink resource, such as Ubuntu's /usr/bin/cargo-1.91, with its rustc-1.91 as /usr/local/bin/rustc, or use rustup\n"
 	if !errors.Is(err, cause) || err.Error() != hint+cause.Error() {

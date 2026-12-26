@@ -15,7 +15,9 @@ tend test -c config/
 ```
 
 `tend validate` needs no host, variables or secrets. `tend test` needs Docker.
-Both cover the [modules](/docs/guides/modules/) that the config calls. `tend fmt`
+It refuses a config with resources that need systemd, such as a `systemd_service`:
+[check that one on a real host](/docs/guides/writing-configs/#check-your-work).
+Both commands cover the [modules](/docs/guides/modules/) that the config calls. `tend fmt`
 checks only the directories that `-c` names, so repeat it for each module.
 When the config declares a [provider](/docs/guides/providers/), every command but
 `tend fmt` needs its `--provider` flag.

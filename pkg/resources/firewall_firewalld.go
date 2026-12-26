@@ -125,7 +125,8 @@ func (f *fwd) call(path, iface, method string, args ...string) ([]string, error)
 	if err != nil {
 		return nil, &fwdError{Code: fwdCode(out), err: err}
 	}
-	return parseBusctl(out)
+	v, err := parseBusctl(out)
+	return v, f.c.Misread("busctl", err)
 }
 
 // callString calls a method that returns a string or an object path.
@@ -135,7 +136,7 @@ func (f *fwd) callString(path, iface, method string, args ...string) (string, er
 		return "", err
 	}
 	if len(v) != 2 || (v[0] != "s" && v[0] != "o") {
-		return "", fmt.Errorf("busctl %s: unexpected reply %q", method, v)
+		return "", fmt.Errorf("busctl %s: unexpected reply %s", method, f.c.Shown(fmt.Sprintf("%q", v)))
 	}
 	return v[1], nil
 }
@@ -147,7 +148,7 @@ func (f *fwd) callBool(path, iface, method string, args ...string) (bool, error)
 		return false, err
 	}
 	if len(v) != 2 || v[0] != "b" {
-		return false, fmt.Errorf("busctl %s: unexpected reply %q", method, v)
+		return false, fmt.Errorf("busctl %s: unexpected reply %s", method, f.c.Shown(fmt.Sprintf("%q", v)))
 	}
 	return v[1] == "true", nil
 }
@@ -206,7 +207,7 @@ func (f *fwd) offlineLine(args ...string) (string, error) {
 	}
 	lines := offlineLines(out)
 	if len(lines) != 1 {
-		return "", fmt.Errorf("firewall-offline-cmd %s: unexpected output %q", strings.Join(args, " "), out)
+		return "", fmt.Errorf("firewall-offline-cmd %s: unexpected output %q", strings.Join(args, " "), f.c.Shown(out))
 	}
 	return lines[0], nil
 }
@@ -618,7 +619,7 @@ func (f *fwd) savedZone(iface string) (string, error) {
 		return "", err
 	}
 	if len(lines) != 1 {
-		return "", fmt.Errorf("firewall-offline-cmd --get-zone-of-interface: unexpected output %q", out)
+		return "", fmt.Errorf("firewall-offline-cmd --get-zone-of-interface: unexpected output %q", f.c.Shown(out))
 	}
 	return lines[0], nil
 }

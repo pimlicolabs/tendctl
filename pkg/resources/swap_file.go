@@ -314,7 +314,7 @@ func convergeSwap(c *resource.Ctx, path string, cur, want swapObserved, fstab fu
 // swapoff turns the swap file at path off.
 func swapoff(c *resource.Ctx, path string) error {
 	_, err := c.Exec("swapoff", path)
-	if err != nil && strings.Contains(err.Error(), "Cannot allocate memory") {
+	if err != nil && strings.Contains(resource.Printed(err), "Cannot allocate memory") {
 		return fmt.Errorf("swapoff %s: not enough free memory to take back what is swapped out", path)
 	}
 	return err

@@ -79,11 +79,12 @@ func checkPath(p string) error {
 // checkParent requires path's parent to be a directory, so a type can
 // tell a missing parent apart from its own errors. tend never creates it.
 // A parent that is a symlink to a directory, such as /var/run, is followed
-// as walk follows it.
+// as walk follows it. The error has the whole path: a part of a sensitive one
+// would not be found.
 func checkParent(path string) error {
 	e, err := walkTo(path)
 	if isGone(err) {
-		return fmt.Errorf("parent directory %s does not exist: create it first, with a directory resource in depends_on", filepath.Dir(path))
+		return fmt.Errorf("the parent directory of %s does not exist: create it first, with a directory resource in depends_on", path)
 	}
 	if err != nil {
 		return err
@@ -794,20 +795,23 @@ type validateError struct {
 }
 
 func (e *validateError) Error() string {
+	if e.output == resource.OutputHidden {
+		return fmt.Sprintf("validate %s: %v %s%s", e.path, e.err, e.output, e.hint)
+	}
 	return fmt.Sprintf("validate %s: %v\n%s%s", e.path, e.err, e.output, e.hint)
 }
 
 func (e *validateError) Unwrap() error { return e.err }
 
 // concealOutput is err, from a write of the file at path, without what a
-// validate command printed when a resource hides the file: checkers quote the
-// lines they reject.
+// validate command printed when a resource hides the file, or this one holds a
+// sensitive value: checkers quote the lines they reject.
 func concealOutput(c *resource.Ctx, path string, err error) error {
 	var rejected *validateError
-	if !errors.As(err, &rejected) || !hidden(c, path) {
+	if !errors.As(err, &rejected) || rejected.output == "" || c.ShowOutput || !c.HideOutput && !hidden(c, path) {
 		return err
 	}
-	return &validateError{path: rejected.path, output: "what the command printed is not shown: it can quote the file, which a resource marks sensitive", hint: rejected.hint, err: rejected.err}
+	return &validateError{path: rejected.path, output: resource.OutputHidden, hint: rejected.hint, err: rejected.err}
 }
 
 // validateCopy is the copy of new content that a validate command reads: one

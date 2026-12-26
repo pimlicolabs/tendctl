@@ -16,6 +16,7 @@ import (
 
 	"github.com/pimlicolabs/tendctl/pkg/nss"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/secret"
 )
 
 // GitConfigSpec is one key of a user's global git config.
@@ -74,10 +75,7 @@ func needGit() error {
 // and the ssh it runs write warnings also when all is well.
 func gitAs(c *resource.Ctx, user string, args ...string) (string, error) {
 	out, err := c.Output(resource.Command{Name: "git", Args: args, User: user})
-	if err != nil {
-		err = gitError{err}
-	}
-	return out, err
+	return out, asGitError(c, err)
 }
 
 // gitError is a failed git's error with only those lines of what git printed
@@ -108,6 +106,15 @@ func (e gitError) Error() string {
 	return strings.Join(lines, "\n")
 }
 
+// asGitError makes the error of git, or nil, a gitError, unless the person running
+// tend asked to see what is hidden.
+func asGitError(c *resource.Ctx, err error) error {
+	if err == nil || c.ShowOutput {
+		return err
+	}
+	return gitError{err}
+}
+
 // gitReason matches the lines gitError shows. ssh names a login it refuses as
 // git gave it, which can be user:password@host: that one is not shown.
 var gitReason = regexp.MustCompile(`^(?:(?:fatal|error|remote|ssh|kex_exchange_identification|xcrun): ` +
@@ -120,6 +127,16 @@ var (
 	// A password with a "/" in it ends the host there for ssh, git and curl.
 	gitHost = regexp.MustCompile(`(Unsupported proxy syntax in |Could not resolve hostname |unable to look up )(?:'.*'|\S+ \(port \S*\)|[^\s:]+:\S+)`)
 )
+
+// withoutLogin is text, a setting such as a URL, as redact shows it. What that
+// leaves of a sensitive one is not found any more: then nothing of it is shown.
+func withoutLogin(c *resource.Ctx, text string, redact func(string) string) string {
+	shown := redact(text)
+	if shown != text && c.HidesOutput() {
+		return secret.Shown
+	}
+	return shown
+}
 
 // redactGitURLs is text with the user information and the query of its URLs
 // replaced by "****", but for the user of an ssh URL without a password. A
@@ -231,10 +248,7 @@ func setGitConfig(c *resource.Ctx, user, key string, values []string) error {
 		Env:   []string{"GIT_EDITOR=" + editor},
 		Stdin: script.String(),
 	})
-	if err != nil {
-		return gitError{err}
-	}
-	return nil
+	return asGitError(c, err)
 }
 
 // gitQuote returns v as git's config files have a value.
@@ -444,7 +458,7 @@ func (gitRepoImpl) Desired(c *resource.Ctx, s *GitRepoSpec) (gitRepoObserved, er
 		}
 		err = fmt.Errorf("no %s %s", kind, name)
 	}
-	return o, fmt.Errorf("find the %s on %s: %w", what, redactGitURLs(s.URL), err)
+	return o, fmt.Errorf("find the %s on %s: %w", what, withoutLogin(c, s.URL, redactGitURLs), err)
 }
 
 func (gitRepoImpl) Create(c *resource.Ctx, s *GitRepoSpec, existing *gitRepoObserved) (gitRepoData, error) {
@@ -625,9 +639,9 @@ func fetchCommit(c *resource.Ctx, s *GitRepoSpec, from string) error {
 	switch {
 	case err != nil || ok:
 	case byID == nil:
-		err = fmt.Errorf("%s is the ID of something else than a commit on %s", s.Commit, redactGitURLs(s.URL))
+		err = fmt.Errorf("%s is the ID of something else than a commit on %s", s.Commit, withoutLogin(c, s.URL, redactGitURLs))
 	default:
-		err = fmt.Errorf("commit %s is on no branch or tag of %s, and asking for it by its ID failed: %w", s.Commit, redactGitURLs(s.URL), byID)
+		err = fmt.Errorf("commit %s is on no branch or tag of %s, and asking for it by its ID failed: %w", s.Commit, withoutLogin(c, s.URL, redactGitURLs), byID)
 	}
 	return err
 }
@@ -813,7 +827,7 @@ func (gitBareRepoImpl) Read(c *resource.Ctx, s *GitBareRepoSpec) (gitBareRepoObs
 	out, err := gitDir(c, s.Path, "rev-parse", "--is-bare-repository")
 	switch {
 	case resource.CommandMissing(err):
-	case gitExit(err) == 128 && strings.Contains(err.Error(), "fatal: not a git repository"):
+	case gitExit(err) == 128 && strings.Contains(resource.Printed(err), "fatal: not a git repository"):
 		return gitBareRepoObserved{}, false, fmt.Errorf("%s exists but is not a git repository: remove it, or choose another path", s.Path)
 	case err != nil:
 		// A repository git cannot open, as one whose config is broken or

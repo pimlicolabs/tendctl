@@ -1011,6 +1011,7 @@ func defaultTypes(c *resource.Ctx, paths []string) ([]string, error) {
 			return nil, err
 		}
 		contexts, err := parseMatchpathcon(out, args)
+		err = c.Misread("matchpathcon", err)
 		if err != nil {
 			return nil, err
 		}
@@ -1162,6 +1163,9 @@ func relabel(c *resource.Ctx, roots []string, kept []labeledPath) error {
 		return nil
 	}
 	c.Logf("relabeled %d paths", len(lines))
+	if c.HidesOutput() {
+		return nil
+	}
 	for _, l := range lines[:min(10, len(lines))] {
 		c.Logf("%s", l)
 	}
