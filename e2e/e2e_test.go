@@ -451,7 +451,8 @@ func (h *host) as(user, cmd string) string {
 func (h *host) su(user, cmd string) string {
 	h.t.Helper()
 	if h.mac {
-		return "su -l " + user + " -c " + quote("exec /bin/sh -c "+quote(cmd))
+		// The cd says to the check of commands whose directory it is.
+		return "su -l " + user + " -c " + quote("exec /bin/sh -c "+quote("cd "+h.home(user)+" && "+cmd))
 	}
 	if h.root("command -v su").Run() != nil {
 		h.install("util-linux") // the fedora image has only util-linux-core

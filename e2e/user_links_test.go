@@ -58,7 +58,7 @@ func TestUserLinksOnTheWay(t *testing.T) {
 		h.user("tend-alice")
 		unchanged := h.victim()
 		src, sum := putArchive(h, "links.tar", tarOf(t, []archiveEntry{{name: "bin/tool", mode: 0o755, body: "tool"}}))
-		app := `cd ` + home + ` && rm -rf app app.mine && mkdir -p app/purged && printf 'KEY=old\n' | tee app/line app/block app/replaced >/dev/null`
+		const app = `rm -rf app app.mine && mkdir -p app/purged && printf 'KEY=old\n' | tee app/line app/block app/replaced >/dev/null`
 		h.as("tend-alice", app+` &&
 git init -q src && cd src && git config user.name a && git config user.email a@tend.test && echo x > x && git add x && git commit -qm x && git branch -M main`)
 		owned := "\n  owner = \"tend-alice\"\n  group = \"" + h.group("tend-alice") + "\"\n}"
@@ -83,7 +83,7 @@ git init -q src && cd src && git config user.name a && git config user.email a@t
 		for name, cfg := range types {
 			g := h.graph(cfg)
 			h.apply(g)
-			h.as("tend-alice", "cd "+home+" && mv app app.mine && ln -s /etc/tend-victim app")
+			h.as("tend-alice", "mv app app.mine && ln -s /etc/tend-victim app")
 			p, err := tryApply(h, g)
 			want := home + `/app is a symbolic link that not only root can change (tend-alice owns ` + home + `), so tend, which runs as root, does not follow it: if the link is meant to be there, manage its target, "/etc/tend-victim", by its own path; otherwise remove the link`
 			if err == nil || !strings.Contains(err.Error(), want) {
@@ -174,7 +174,7 @@ file_replace "x" {
 					h.sh("rm " + hard)
 				}
 			}
-			h.as("tend-alice", "cd "+home+" && rm -f "+name+"; ln -sf /etc/tend-victim/"+name+" "+name)
+			h.as("tend-alice", "rm -f "+name+"; ln -sf /etc/tend-victim/"+name+" "+name)
 		}
 
 		// A file, a download and a directory do not take a link for theirs.
@@ -204,7 +204,7 @@ func TestUserLinksSwapped(t *testing.T) {
 		if h.mac {
 			away, back = `perl -e 'rename "app", "mine"'`, `perl -e 'rename "mine", "app"'`
 		}
-		h.as("tend-alice", `cd `+home+` && mkdir -p app/purged && printf 'KEY=old\n' | tee app/line app/block app/replaced >/dev/null
+		h.as("tend-alice", `mkdir -p app/purged && printf 'KEY=old\n' | tee app/line app/block app/replaced >/dev/null
 cat > swap <<'SH'
 while test -e `+home+`/swap; do
   `+away+`; ln -s /etc/tend-victim app; sleep 0.01; rm app; `+back+`; sleep 0.03

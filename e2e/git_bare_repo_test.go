@@ -520,7 +520,6 @@ git_bare_repo "odd" {
 func pushAs(h *host, user, repo, msg string) (string, error) {
 	h.t.Helper()
 	return h.try(h.su(user, `set -e
-cd `+h.home(user)+`
 rm -rf w; git init -q w; cd w
 if git fetch -q `+repo+` main 2>/dev/null; then git reset -q FETCH_HEAD; fi
 git -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m `+msg+`
