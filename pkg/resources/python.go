@@ -1,15 +1,19 @@
 package resources
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -233,12 +237,84 @@ const probeScript = `import os,sys; print("%d.%d" % sys.version_info[:2]); print
 // file, as venv writes it as executable in pyvenv.cfg from 3.11 on.
 const venvProbeScript = probeScript + `; print(os.path.realpath(sys.executable))`
 
+// applePython is macOS's python3. It has none itself: it starts the one of
+// Apple's Command Line Tools or of Xcode.
+const applePython = "/usr/bin/python3"
+
+// checkApplePython is an error that resource.CommandMissing recognises when
+// python, run as user, is applePython and those tools are not installed. It
+// would fail then, and macOS would ask on its screen, at every plan, to install
+// them. A user who does not exist is left to the probe.
+func checkApplePython(c *resource.Ctx, goos, python, user string) error {
+	if goos != "darwin" {
+		return nil
+	}
+	path := python
+	if !strings.Contains(python, "/") {
+		a, ok, err := lookupAccount(c, user)
+		if err != nil || !ok {
+			return err
+		}
+		path, _ = hostenv.LookPath(python, a.UID)
+	}
+	if path != applePython {
+		return nil
+	}
+	// It names a directory that is gone too, as after an upgrade of macOS.
+	tools, err := c.Output(resource.Command{Name: "xcode-select", Args: []string{"-p"}, User: user})
+	if _, none := errors.AsType[*exec.ExitError](err); none && !resource.Interrupted(err) {
+		return fmt.Errorf("%s: no Command Line Tools: %w", python, exec.ErrNotFound)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = os.Stat(filepath.Join(strings.TrimSpace(tools), "usr", "bin", "python3"))
+	return err
+}
+
+// pythonFormula finds the version in a Python's command, such as
+// /opt/homebrew/bin/python3.13.
+var pythonFormula = regexp.MustCompile(`^python(3\.[0-9]+)$`)
+
+// pythonMissing is the error for the interpreter python, a command in PATH or
+// an absolute path, that user, who would run it, does not have.
+func pythonMissing(python, user string) error { return pythonMissingOn(runtime.GOOS, python, user) }
+
+// pythonMissingOn is pythonMissing on the system goos. On a Mac, root runs a
+// path that the config names, also one of Homebrew's. Homebrew has a formula for
+// each version, and none for "python", an alias that brew_package refuses.
+func pythonMissingOn(goos, python, user string) error {
+	tool := languageTool{Name: python, Linux: anyLinuxPackage}
+	if goos != "darwin" {
+		return tool.missingOn(goos, user)
+	}
+	if m := pythonFormula.FindStringSubmatch(filepath.Base(python)); m != nil {
+		tool.Formula = "python@" + m[1]
+	}
+	switch {
+	case python == "python3" || python == applePython:
+		return fmt.Errorf("%s is not installed: install Apple's Command Line Tools first, which have it, with xcode-select --install", python)
+	case strings.HasPrefix(python, "/opt/homebrew/") && tool.Formula != "":
+		return fmt.Errorf("%s is not installed: install it first, with brew_package %q in depends_on", python, tool.Formula)
+	case strings.Contains(python, "/"):
+		return fmt.Errorf("%s is not installed: install it first, with what provides it, such as a uv_python, in depends_on", python)
+	case tool.Formula != "":
+		return tool.missingOn(goos, user)
+	case user == "root":
+		return tool.notForRoot(`Set python = "python3", which is Apple's, or the full path of another`)
+	}
+	return fmt.Errorf("%s is not installed: set python to a command that is, such as \"python3.13\" with brew_package \"python@3.13\" in depends_on, or to a full path", python)
+}
+
 // probePython runs python as user ("root" for root) and returns its
 // major.minor version. A missing interpreter gives an error that
 // resource.CommandMissing recognises; a missing user one that
 // resource.UserMissing recognises. The interpreter runs isolated (-I):
 // PYTHON* variables and the user's site-packages do not apply.
 func probePython(c *resource.Ctx, python, user string) (version string, err error) {
+	if err := checkApplePython(c, runtime.GOOS, python, user); err != nil {
+		return "", err
+	}
 	out, err := c.Output(resource.Command{Name: python, Args: []string{"-I", "-c", probeScript}, User: user})
 	if err != nil {
 		return "", err
@@ -251,6 +327,9 @@ func probePython(c *resource.Ctx, python, user string) (version string, err erro
 // the interpreter records of it: its home, with its symlinks resolved (as
 // written when that fails), and the real path of its file.
 func probeInterpreter(c *resource.Ctx, python, user string) (version, home, executable string, err error) {
+	if err := checkApplePython(c, runtime.GOOS, python, user); err != nil {
+		return "", "", "", err
+	}
 	out, err := c.Output(resource.Command{Name: python, Args: []string{"-I", "-c", venvProbeScript}, User: user})
 	if err != nil {
 		return "", "", "", err

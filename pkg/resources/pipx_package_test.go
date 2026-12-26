@@ -120,13 +120,16 @@ func TestPipxPackageID(t *testing.T) {
 }
 
 func TestPipxHome(t *testing.T) {
-	if got := pipxHome(everyUser); got != "/opt/pipx" {
+	if got := pipxHomeOn("darwin", everyUser); got != "/opt/pipx" {
 		t.Errorf("every user: %q", got)
 	}
 	home := t.TempDir()
 	sc := scope{User: "dev", Owner: account{Name: "dev", Home: home}, Prefix: filepath.Join(home, ".local"), Bin: filepath.Join(home, ".local", "bin")}
-	if got := pipxHome(sc); got != filepath.Join(home, ".local", "share", "pipx") {
+	if got := pipxHomeOn("linux", sc); got != filepath.Join(home, ".local", "share", "pipx") {
 		t.Errorf("new user: %q", got)
+	}
+	if got := pipxHomeOn("darwin", sc); got != filepath.Join(home, "Library", "Application Support", "pipx") {
+		t.Errorf("new user on a Mac: %q", got)
 	}
 	// pipx 1.0's home is a file, not a directory: pipx's later default.
 	if err := os.MkdirAll(filepath.Join(home, ".local"), 0o755); err != nil {
@@ -135,7 +138,7 @@ func TestPipxHome(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, ".local", "pipx"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := pipxHome(sc); got != filepath.Join(home, ".local", "share", "pipx") {
+	if got := pipxHomeOn("linux", sc); got != filepath.Join(home, ".local", "share", "pipx") {
 		t.Errorf("a file at ~/.local/pipx: %q", got)
 	}
 	// pipx 1.0's home, which later pipx keep using.
@@ -454,10 +457,10 @@ func TestPipxPackageRead(t *testing.T) {
 	}
 
 	// A file where the environment goes.
-	if err := os.MkdirAll(filepath.Join(home, ".local", "share", "pipx", "venvs"), 0o755); err != nil {
+	file := pipxVenv(sc, "black")
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	file := pipxVenv(sc, "black")
 	os.WriteFile(file, nil, 0o644)
 	if _, _, err := read(PipxPackageSpec{Name: "black", User: me}); err == nil || err.Error() != file+" is not a directory: remove it, so pipx can install black there" {
 		t.Errorf("a file: %v", err)
@@ -929,7 +932,7 @@ func fakePipx(t *testing.T, sc scope, python string) (dir, log string) {
 	dir = t.TempDir()
 	venvs := filepath.Join(pipxHome(sc), "venvs")
 	body := `ctl=` + dir + `
-venvs=` + venvs + `
+venvs='` + venvs + `'
 bin=` + sc.Bin + `
 meta() {
 	v=$1; inj=""
@@ -1020,8 +1023,8 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	ctl, log := fakePipx(t, sc, py)
 	// A reinstall runs on the Python the environment was made with.
 	onPy := "install --python " + py + " "
-	venvs := filepath.Join(home, ".local", "share", "pipx", "venvs")
-	aside := filepath.Join(home, ".local", "share", "pipx", ".tend-replaced-tool")
+	venvs := filepath.Join(pipxHome(sc), "venvs")
+	aside := filepath.Join(pipxHome(sc), ".tend-replaced-tool")
 	spec := func(s PipxPackageSpec) *PipxPackageSpec {
 		t.Helper()
 		s.User = me
@@ -1256,7 +1259,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	os.Remove(filepath.Join(ctl, "fail"))
 	// A Python that is not installed: nothing runs.
 	if err := create(spec(PipxPackageSpec{Name: "tool", Python: "python3.98"})); err == nil ||
-		err.Error() != "python3.98 is not installed: install it first, with an apt_package or dnf_package in depends_on" {
+		err.Error() != pythonMissing("python3.98", sc.Owner.Name).Error() {
 		t.Fatalf("missing python: %v", err)
 	}
 	runs()
@@ -1322,7 +1325,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	// what is gone does not.
 	byHand("install", "tool")
 	offPath(t, "pipx")
-	if err := create(spec(PipxPackageSpec{Name: "other"})); err == nil || err.Error() != "pipx is not installed: install it first, with an apt_package or dnf_package in depends_on" {
+	if err := create(spec(PipxPackageSpec{Name: "other"})); err == nil || err.Error() != pipxTool.missing(sc.Owner.Name).Error() {
 		t.Fatalf("no pipx: %v", err)
 	}
 	if err := (pipxImpl{}).Delete(c, spec(PipxPackageSpec{Name: "tool"}), struct{}{}); err == nil ||
@@ -1330,4 +1333,34 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 		t.Fatalf("removal without pipx: %v", err)
 	}
 	remove(spec(PipxPackageSpec{Name: "other"}))
+}
+
+// TestPipxForeignPython: a Python that neither root nor the application's user
+// owns is told, and what to do when pipx refuses to inject on it.
+func TestPipxForeignPython(t *testing.T) {
+	me := os.Getuid()
+	if me == 0 {
+		t.Skip("root's files are nobody else's")
+	}
+	home := t.TempDir()
+	of := func(uid int) scope {
+		return scope{User: "dev", Owner: account{Name: "dev", UID: uid, Home: home}, Prefix: filepath.Join(home, ".local")}
+	}
+	python := filepath.Join(pipxVenv(of(me), "tool"), "bin", "python")
+	must(t, os.MkdirAll(filepath.Dir(python), 0o755))
+	must(t, os.WriteFile(python, nil, 0o755))
+	refused := errors.New("refused")
+	if got := pipxForeignError(refused, of(me), "tool"); got != refused {
+		t.Errorf("their own: %v", got)
+	}
+	want := "refused\n" + userName(uint32(me)) + " owns the Python that tool runs on: set python to one that dev or root owns, such as a uv_python's"
+	if got := pipxForeignError(refused, of(me+1), "tool"); got.Error() != want || !errors.Is(got, refused) {
+		t.Errorf("another user's: %v, want %s", got, want)
+	}
+	if got := foreignOwner(of(me+1), "/bin/sh"); got != "" {
+		t.Errorf("root's: %q", got)
+	}
+	if got := foreignOwner(of(me+1), filepath.Join(home, "gone")); got != "" {
+		t.Errorf("none: %q", got)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -61,7 +62,7 @@ func TestToolScope(t *testing.T) {
 
 	// Every user: root in /usr/local, without a lookup.
 	sc, ok, err := toolScope(c, "")
-	want := scope{Owner: account{Name: "root", Home: "/root"}, Prefix: "/usr/local", Bin: "/usr/local/bin"}
+	want := scope{Owner: account{Name: "root", Home: rootHome(runtime.GOOS)}, Prefix: "/usr/local", Bin: "/usr/local/bin"}
 	if err != nil || !ok || sc != want {
 		t.Errorf("toolScope(\"\") = %+v, %v, %v", sc, ok, err)
 	}

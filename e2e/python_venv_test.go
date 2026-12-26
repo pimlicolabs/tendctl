@@ -12,27 +12,33 @@ import (
 )
 
 // pvPython installs the host's Python with its venv module, outside tend.
-// It stays installed on a shared host.
+// It stays installed on a shared host. The Mac has two already: Apple's, which
+// root runs as python3, as does a user who did not install Homebrew, and Homebrew's.
 func pvPython(h *host) {
 	h.t.Helper()
-	if h.family == "debian" {
+	switch {
+	case h.mac:
+		h.sh("/usr/bin/python3 -c ''") // Apple's
+		h.macTool("python3", "python")
+	case h.family == "debian":
 		h.install("python3-venv")
-	} else {
+	default:
 		h.install("python3")
 	}
 }
 
-// pvVersion is the major.minor version of the interpreter python names.
-func pvVersion(h *host, python string) string {
+// pvVersion is the major.minor version of the interpreter python names for
+// user.
+func pvVersion(h *host, python, user string) string {
 	h.t.Helper()
-	return strings.TrimSpace(h.sh(quote(python) + ` -c 'import sys; print("%d.%d" % sys.version_info[:2])'`))
+	return strings.TrimSpace(h.as(user, quote(python)+` -B -c 'import sys; print("%d.%d" % sys.version_info[:2])'`))
 }
 
 // pvMarker writes a module in the environment's site-packages, owned by
 // owner: it stands for the packages pip would install, without PyPI.
 func pvMarker(h *host, venv, owner string) {
 	h.t.Helper()
-	h.sh(`for d in ` + quote(venv) + `/lib/*/site-packages; do echo X=1 > "$d/tend_marker.py" && chown ` + owner + ` "$d/tend_marker.py"; done`)
+	h.sh("cd " + quote(venv) + "/lib/*/site-packages && echo X=1 > tend_marker.py && chown " + owner + " tend_marker.py")
 }
 
 // pvHasMarker reports whether the environment's Python imports the marker.
@@ -54,7 +60,7 @@ func pvNotOwnedBy(h *host, venv, user string) string {
 // without writing bytecode.
 func pvSystemSite(h *host, venv string) string {
 	h.t.Helper()
-	return strings.TrimSpace(h.sh(quote(venv+"/bin/python") + ` -B -c 'import site, sys; print(any(p in sys.path for p in site.getsitepackages([sys.base_prefix])))'`))
+	return strings.TrimSpace(h.sh(quote(venv+"/bin/python") + ` -B -c 'import sys; print(any(p.endswith("-packages") and not p.startswith(sys.prefix + "/") for p in sys.path))'`))
 }
 
 // pvDiff shows a resource's diffs as "attr: old -> new", one per line.
@@ -90,25 +96,25 @@ func pvCreated(p *engine.Plan, addr, attr string) any {
 }
 
 func TestPythonVenvLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
 		const venv = "/opt/tend venv"
 		cfg := func(systemSite bool) *graph.Graph {
 			return h.graph(fmt.Sprintf(`
 python_venv "app" {
   path                 = %q
-  user                 = "tester"
+  user                 = "tend-tester"
   system_site_packages = %v
 }`, venv, systemSite))
 		}
 		if got := summary(h.apply(cfg(false))); got != "python_venv.app:create" {
 			t.Fatalf("got %s", got)
 		}
-		if out := h.as("tester", quote(venv+"/bin/python")+" -m pip --version"); !strings.HasPrefix(out, "pip ") {
+		if out := h.as("tend-tester", quote(venv+"/bin/python")+" -m pip --version"); !strings.HasPrefix(out, "pip ") {
 			t.Fatalf("pip as tester: %q", out)
 		}
-		if got := pvNotOwnedBy(h, venv, "tester"); got != "" {
+		if got := pvNotOwnedBy(h, venv, "tend-tester"); got != "" {
 			t.Fatalf("not tester's: %s", got)
 		}
 		if got := pvSystemSite(h, venv); got != "False" {
@@ -116,7 +122,7 @@ python_venv "app" {
 		}
 
 		// system_site_packages is changed in place.
-		pvMarker(h, venv, "tester")
+		pvMarker(h, venv, "tend-tester")
 		if got := summary(h.apply(cfg(true))); got != "python_venv.app:update" {
 			t.Fatalf("got %s", got)
 		}
@@ -142,11 +148,11 @@ python_venv "app" {
 		// apply gives it to tester.
 		h.sh("touch " + quote(venv+"/lib/stray"))
 		p = h.plan(cfg(true))
-		if len(p.Drift) != 1 || pvDiff(p.Drift[0].Diff) != "owners: [tester] -> [root tester]" || summary(p) != "python_venv.app:update" {
+		if len(p.Drift) != 1 || pvDiff(p.Drift[0].Diff) != "owners: [tend-tester] -> [root tend-tester]" || summary(p) != "python_venv.app:update" {
 			t.Fatalf("drift: %+v, plan %s", p.Drift, summary(p))
 		}
 		h.apply(cfg(true))
-		if got := pvNotOwnedBy(h, venv, "tester"); got != "" {
+		if got := pvNotOwnedBy(h, venv, "tend-tester"); got != "" {
 			t.Fatalf("not tester's: %s", got)
 		}
 
@@ -159,16 +165,17 @@ python_venv "app" {
 }
 
 func TestPythonVenvAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
 		const venv = "/opt/tend-adopted"
-		h.fixture("python3 -m venv --system-site-packages "+venv, "rm -rf "+venv)
+		h.fixture("/usr/bin/python3 -m venv --system-site-packages "+venv, "rm -rf "+venv)
 		pvMarker(h, venv, "root")
 		g := h.graph(`
 python_venv "app" {
-  path = "` + venv + `"
-  user = "tester"
+  path   = "` + venv + `"
+  python = "/usr/bin/python3"
+  user   = "tend-tester"
 }`)
 		if got := summary(h.apply(g)); got != "python_venv.app:create(adopt)" {
 			t.Fatalf("got %s", got)
@@ -176,7 +183,7 @@ python_venv "app" {
 		if !pvHasMarker(h, venv) {
 			t.Fatal("adopting rebuilt it")
 		}
-		if got := pvNotOwnedBy(h, venv, "tester"); got != "" {
+		if got := pvNotOwnedBy(h, venv, "tend-tester"); got != "" {
 			t.Fatalf("not tester's: %s", got)
 		}
 		if got := pvSystemSite(h, venv); got != "False" {
@@ -187,14 +194,18 @@ python_venv "app" {
 		// tend made it, delete deletes it.
 		h.undecided(h.graph(""), "python_venv.app")
 		h.apply(h.graph(removed("python_venv.app", "forget")))
-		if !pvHasMarker(h, venv) || pvNotOwnedBy(h, venv, "tester") != "" || pvSystemSite(h, venv) != "False" {
+		if !pvHasMarker(h, venv) || pvNotOwnedBy(h, venv, "tend-tester") != "" || pvSystemSite(h, venv) != "False" {
 			t.Fatal("forgetting it changed it")
 		}
 		// As the config wants it already: adopting it writes nothing.
 		h.findutils()
 		files := func() string {
 			t.Helper()
-			return h.sh("find " + venv + " -printf '%p %i %U:%G %m %s %T@\\n' | sort")
+			show := " -printf '%p %i %U:%G %m %s %T@\\n' | sort"
+			if h.mac {
+				show = " -exec stat -f '%N %i %u:%g %p %z %Fm' {} + | sort"
+			}
+			return h.sh("find " + venv + show)
 		}
 		before := files()
 		if got := summary(h.apply(g)); got != "python_venv.app:create(adopt)" {
@@ -215,7 +226,7 @@ python_venv "app" {
 // what is at the old path stays. An environment that moves is replaced: an
 // adopted one needs a decision for the old path.
 func TestPythonVenvPathTaken(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pvPython(h)
 		const a, b = "/opt/tend-venv-a", "/opt/tend-venv-b"
 		h.fixture("true", "rm -rf "+a+" "+b)
@@ -258,8 +269,8 @@ func TestPythonVenvPathTaken(t *testing.T) {
 }
 
 func TestPythonVenvRebuilds(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
 		const venv = "/opt/tend-rebuilt"
 		cfg := func(python string) *graph.Graph {
@@ -267,7 +278,7 @@ func TestPythonVenvRebuilds(t *testing.T) {
 python_venv "app" {
   path   = "` + venv + `"
   python = "` + python + `"
-  user   = "tester"
+  user   = "tend-tester"
 }
 file "pip" {
   path       = "${python_venv.app.path}/pip.conf"
@@ -276,13 +287,13 @@ file "pip" {
 }`)
 		}
 		h.apply(cfg("python3"))
-		version := pvVersion(h, "python3")
+		version := pvVersion(h, "python3", "tend-tester")
 		kept := func() {
 			t.Helper()
 			if got := h.sh("stat -c %U " + venv + "/pip.conf; cat " + venv + "/pip.conf"); got != "root\n[global]\ntimeout = 60\n" {
 				t.Fatalf("pip.conf: %q", got)
 			}
-			if got := pvNotOwnedBy(h, venv, "tester"); got != venv+"/pip.conf\n" {
+			if got := pvNotOwnedBy(h, venv, "tend-tester"); got != venv+"/pip.conf\n" {
 				t.Fatalf("not tester's: %q", got)
 			}
 			if got := h.sh("ls -A " + venv); strings.Contains(got, ".tend-rebuild-") {
@@ -292,7 +303,7 @@ file "pip" {
 
 		// Another Python version in pyvenv.cfg, as after an upgrade of the
 		// host's Python: rebuilt, empty.
-		pvMarker(h, venv, "tester")
+		pvMarker(h, venv, "tend-tester")
 		h.sh("sed -i 's/^version = .*/version = 3.1.0/' " + venv + "/pyvenv.cfg")
 		p := h.plan(cfg("python3"))
 		if len(p.Drift) != 1 || len(p.Drift[0].Diff) != 1 || p.Drift[0].Diff[0].Attr != "python" ||
@@ -316,7 +327,7 @@ case " $* " in *" venv "*) echo "tend-py builds no venv" >&2; exit 1;; esac
 exec python3 "$@"
 `
 		h.fixture("mkdir -p /opt/tend-py && printf '%s' "+quote(tendPy)+" > /opt/tend-py/python3 && chmod 755 /opt/tend-py/python3", "rm -rf /opt/tend-py")
-		pvMarker(h, venv, "tester")
+		pvMarker(h, venv, "tend-tester")
 		h.sh("sed -i 's/^version = .*/version = 3.1.0/' " + venv + "/pyvenv.cfg")
 		err := pvApplyErr(h, cfg("/opt/tend-py/python3"))
 		if err == nil || !strings.Contains(err.Error(), "tend-py builds no venv") {
@@ -335,14 +346,14 @@ exec python3 "$@"
 		}
 
 		// Its interpreter gone, bin/python dangles: rebuilt.
-		h.sh("rm " + venv + "/bin/python3")
+		h.sh("rm " + venv + "/bin/python3*")
 		p = h.plan(cfg("python3"))
 		if len(p.Drift) != 1 || len(p.Drift[0].Diff) != 1 || !strings.HasSuffix(fmt.Sprint(p.Drift[0].Diff[0].New), "), bin/python missing") ||
 			summary(p) != "python_venv.app:update" {
 			t.Fatalf("drift: %+v, plan %s", p.Drift, summary(p))
 		}
 		h.apply(cfg("python3"))
-		if out := h.as("tester", venv+"/bin/python -m pip --version"); !strings.HasPrefix(out, "pip ") {
+		if out := h.as("tend-tester", venv+"/bin/python -m pip --version"); !strings.HasPrefix(out, "pip ") {
 			t.Fatalf("pip: %q", out)
 		}
 		kept()
@@ -352,15 +363,21 @@ exec python3 "$@"
 func TestPythonVenvSwitchesPython(t *testing.T) {
 	// The Debian family's archives carry one Python each: TestPythonVenvRebuilds
 	// covers it.
-	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
+	onHosts(t, rhelHosts.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
 		alt := "python3.12"
-		if pvVersion(h, "python3") == "3.12" {
+		switch {
+		case h.mac:
+			alt = "/opt/homebrew/bin/python3" // python3 is Apple's, for who has no Homebrew of their own
+		case pvVersion(h, "python3", "tend-tester") == "3.12":
 			alt = "python3.14"
 		}
-		h.install(alt)
-		altVersion := pvVersion(h, alt)
-		if altVersion == pvVersion(h, "python3") {
+		if !h.mac {
+			h.install(alt)
+		}
+		altVersion := pvVersion(h, alt, "tend-tester")
+		if altVersion == pvVersion(h, "python3", "tend-tester") {
 			t.Fatalf("%s is python3's version", alt)
 		}
 		const venv = "/opt/tend-switched"
@@ -369,21 +386,22 @@ func TestPythonVenvSwitchesPython(t *testing.T) {
 python_venv "app" {
   path   = "` + venv + `"
   python = "` + python + `"
+  user   = "tend-tester"
 }`)
 		}
 		h.apply(cfg("python3"))
-		pvMarker(h, venv, "root")
+		pvMarker(h, venv, "tend-tester")
 		p := h.apply(cfg(alt))
 		if summary(p) != "python_venv.app:update" || !strings.HasPrefix(fmt.Sprint(p.Changes[0].Diff[0].New), altVersion+" (") {
 			t.Fatalf("plan %s: %s", summary(p), pvDiff(p.Changes[0].Diff))
 		}
-		if got := pvVersion(h, venv+"/bin/python"); got != altVersion {
+		if got := pvVersion(h, venv+"/bin/python", "tend-tester"); got != altVersion {
 			t.Fatalf("bin/python runs %s, want %s", got, altVersion)
 		}
 		if pvHasMarker(h, venv) {
 			t.Fatal("not rebuilt")
 		}
-		if out := h.sh(venv + "/bin/python -m pip --version"); !strings.Contains(out, "(python "+altVersion+")") {
+		if out := h.as("tend-tester", venv+"/bin/python -m pip --version"); !strings.Contains(out, "(python "+altVersion+")") {
 			t.Fatalf("pip: %q", out)
 		}
 	})
@@ -443,7 +461,7 @@ python_venv "theirs" {
 }
 
 func TestPythonVenvErrors(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		venv := func(path, python string) *graph.Graph {
 			return h.graph(`
 python_venv "app" {
@@ -473,7 +491,11 @@ python_venv "app" {
 			t.Fatalf("python: %v", got)
 		}
 		err := pvApplyErr(h, g)
-		if err == nil || !strings.Contains(err.Error(), "python3.99 is not installed: install it first, with an apt_package or dnf_package in depends_on") {
+		want := "python3.99 is not installed: install it first, with an apt_package or dnf_package in depends_on"
+		if h.mac {
+			want = `root has no python3.99: tend runs nothing from Homebrew's directories as root`
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v", err)
 		}
 		if h.exists("/opt/tend-nopython") {
@@ -527,6 +549,62 @@ exec python3 "$@"
 	})
 }
 
+// TestPythonVenvMacACL: root does not build where an ACL, which no mode limits on
+// macOS, lets a user swap what root would run. It says how to remove it, and
+// leaves it.
+func TestPythonVenvMacACL(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		venv := h.scratch("venv-acl") + "/venv"
+		g := pvVenv(h, venv, "root", false)
+		for _, inherited := range []string{"", ",file_inherit,directory_inherit"} {
+			h.sh("mkdir " + venv + " && chmod 755 " + venv + " && chmod +a 'tend-tester allow list,add_file,search,add_subdirectory,delete_child" + inherited + "' " + venv)
+			err := pvApplyErr(h, g)
+			if err == nil || !strings.Contains(err.Error(), venv+" has an ACL that gives other users access to it, or to what root builds in it: remove it with chmod -N, ") {
+				t.Fatalf("%q: err = %v", inherited, err)
+			}
+			if got := h.sh("ls -A " + venv + " && ls -lde " + venv); !strings.Contains(got, "user:tend-tester") || strings.Contains(got, "pyvenv.cfg") {
+				t.Fatalf("%q: left %s", inherited, got)
+			}
+			h.sh("chmod -N " + venv)
+			if got := summary(h.apply(g)); got != "python_venv.app:create" {
+				t.Fatalf("%q: got %s", inherited, got)
+			}
+			h.apply(h.graph(""))
+		}
+	})
+}
+
+// TestPythonVenvMacPython: what an interpreter that is not there needs, by its
+// name and by its path, which root may run also from Homebrew's directories.
+func TestPythonVenvMacPython(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		dir := h.scratch("venv-python")
+		h.sh("chown tend-tester " + dir)
+		for _, c := range []struct{ user, python, want string }{
+			{"root", "/opt/homebrew/bin/python3.99", `/opt/homebrew/bin/python3.99 is not installed: install it first, with brew_package "python@3.99" in depends_on`},
+			{"root", "/usr/local/bin/python3.99", "/usr/local/bin/python3.99 is not installed: install it first, with what provides it, such as a uv_python, in depends_on"},
+			{"tend-tester", "python3.99", `python3.99 is not installed: install it first, with brew_package "python@3.99" in depends_on`},
+			{"tend-tester", "python", "python is not installed: set python to a command that is, such as "},
+		} {
+			path := dir + "/venv"
+			if c.user == "root" {
+				path = "/opt/tend-e2e/venv-python-root"
+			}
+			err := pvApplyErr(h, h.graph(fmt.Sprintf(`
+python_venv "app" {
+  path   = %q
+  user   = %q
+  python = %q
+}`, path, c.user, c.python)))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%s for %s: err = %v", c.python, c.user, err)
+			}
+		}
+	})
+}
+
 // pvVenv is a python_venv "app" at path for user, on python3.
 func pvVenv(h *host, path, user string, systemSite bool) *graph.Graph {
 	return h.graph(fmt.Sprintf(`
@@ -540,18 +618,18 @@ python_venv "app" {
 // The environment's user keeps a link to a root-only file at pyvenv.cfg
 // while tend rebuilds it: the build, theirs, cannot write through it.
 func TestPythonVenvRebuildIgnoresOwnersLink(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
 		const venv = "/opt/tend-race"
-		g := pvVenv(h, venv, "tester", false)
+		g := pvVenv(h, venv, "tend-tester", false)
 		h.apply(g)
 		h.fixture("echo original > /etc/tend-target && chmod 600 /etc/tend-target", "rm -f /etc/tend-target")
 		h.fixture("rm -f /tmp/tend-race-stop", "touch /tmp/tend-race-stop")
 		// tester's loop: a link at pyvenv.cfg whenever there is none.
-		h.as("tester", "nohup sh -c 'cd "+venv+" && while [ ! -e /tmp/tend-race-stop ]; do ln -s /etc/tend-target pyvenv.cfg 2>/dev/null; done' >/dev/null 2>&1 </dev/null &")
+		h.as("tend-tester", "nohup sh -c 'cd "+venv+" && while [ ! -e /tmp/tend-race-stop ]; do ln -s /etc/tend-target pyvenv.cfg 2>/dev/null; done' >/dev/null 2>&1 </dev/null &")
 		// Another version, as tester can write it: a rebuild.
-		h.as("tester", "sed -i 's/^version = .*/version = 3.1.0/' "+venv+"/pyvenv.cfg")
+		h.as("tend-tester", "sed -i 's/^version = .*/version = 3.1.0/' "+venv+"/pyvenv.cfg")
 		err := pvApplyErr(h, g)
 		h.sh("touch /tmp/tend-race-stop; sleep 1")
 		got := h.sh("cat /etc/tend-target; stat -c '%U %a' /etc/tend-target")
@@ -572,14 +650,15 @@ func TestPythonVenvRebuildIgnoresOwnersLink(t *testing.T) {
 // stays in the environment tend opened. Root never builds where a user
 // could do that.
 func TestPythonVenvRebuildStaysInTheEnvironment(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
-		const venv = "/home/tester/venv"
+		home := h.home("tend-tester")
+		venv := home + "/venv"
 		h.fixture("mkdir -m 700 /opt/tend-decoy && echo keep > /opt/tend-decoy/precious", "rm -rf /opt/tend-decoy")
-		const swapPy = `#!/bin/sh
+		swapPy := `#!/bin/sh
 case " $* " in *" venv "*)
-  cd /home/tester && mv venv venv.real && ln -s /opt/tend-decoy venv
+  cd ` + home + ` && mv venv venv.real && ln -s /opt/tend-decoy venv
   echo "tend-swap swapped the environment" >&2; exit 1;;
 esac
 exec python3 "$@"
@@ -590,12 +669,12 @@ exec python3 "$@"
 python_venv "app" {
   path   = "` + venv + `"
   python = "` + python + `"
-  user   = "tester"
+  user   = "tend-tester"
 }`)
 		}
 		h.apply(cfg("python3"))
-		pvMarker(h, venv, "tester")
-		h.as("tester", "sed -i 's/^version = .*/version = 3.1.0/' "+venv+"/pyvenv.cfg")
+		pvMarker(h, venv, "tend-tester")
+		h.as("tend-tester", "sed -i 's/^version = .*/version = 3.1.0/' "+venv+"/pyvenv.cfg")
 		err := pvApplyErr(h, cfg("/opt/tend-swap/python3"))
 		if err == nil || !strings.Contains(err.Error(), "tend-swap swapped the environment") {
 			t.Fatalf("err = %v", err)
@@ -615,7 +694,7 @@ python_venv "app" {
 		if pvHasMarker(h, venv) {
 			t.Fatal("not rebuilt")
 		}
-		if got := pvNotOwnedBy(h, venv, "tester"); got != "" {
+		if got := pvNotOwnedBy(h, venv, "tend-tester"); got != "" {
 			t.Fatalf("not tester's: %s", got)
 		}
 
@@ -623,15 +702,15 @@ python_venv "app" {
 		err = pvApplyErr(h, h.graph(`
 python_venv "app" {
   path = "`+venv+`"
-  user = "tester"
+  user = "tend-tester"
 }
 python_venv "root" {
-  path = "/home/tester/root-venv"
+  path = "`+home+`/root-venv"
 }`))
-		if err == nil || !strings.Contains(err.Error(), `/home/tester/root-venv could be swapped for a link while root works in it (tester owns /home/tester): set user to the user it is for, or choose a directory only root can change`) {
+		if err == nil || !strings.Contains(err.Error(), home+`/root-venv could be swapped for a link while root works in it (tend-tester owns `+home+`): set user to the user it is for, or choose a directory only root can change`) {
 			t.Fatalf("err = %v", err)
 		}
-		if h.exists("/home/tester/root-venv") {
+		if h.exists(home + "/root-venv") {
 			t.Fatal("root's environment made")
 		}
 	})
@@ -640,15 +719,15 @@ python_venv "root" {
 // tester points pyvenv.cfg at root's environment's: tend reads and writes
 // neither.
 func TestPythonVenvRefusesLinkedCfg(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
 		h.fixture("python3 -m venv --without-pip /opt/tend-victim", "rm -rf /opt/tend-victim")
 		before := h.sh("cat /opt/tend-victim/pyvenv.cfg")
 		const venv = "/opt/tend-linked"
-		h.apply(pvVenv(h, venv, "tester", false))
-		h.as("tester", "ln -sf /opt/tend-victim/pyvenv.cfg "+venv+"/pyvenv.cfg")
-		_, err := h.target.Plan(context.Background(), pvVenv(h, venv, "tester", true))
+		h.apply(pvVenv(h, venv, "tend-tester", false))
+		h.as("tend-tester", "ln -sf /opt/tend-victim/pyvenv.cfg "+venv+"/pyvenv.cfg")
+		_, err := h.target.Plan(context.Background(), pvVenv(h, venv, "tend-tester", true))
 		if err == nil || !strings.Contains(err.Error(), venv+"/pyvenv.cfg is a symlink, which tend does not follow in an environment: replace it with the file, or remove the environment") {
 			t.Fatalf("err = %v", err)
 		}
@@ -667,22 +746,23 @@ func TestPythonVenvRefusesLinkedCfg(t *testing.T) {
 	})
 }
 
-// Two names for tester's uid: the environment of the second converges.
+// Two names for tester's uid: the environment of the second converges. A Mac's
+// users are made by its own tools, which give each a uid of its own.
 func TestPythonVenvAliasUser(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.findutils()
-		h.user("tester")
+		h.user("tend-tester")
 		pvPython(h)
-		h.fixture("useradd -o -u $(id -u tester) -g $(id -g tester) -M -s /bin/sh tend-alias", "userdel tend-alias")
+		h.fixture("useradd -o -u $(id -u tend-tester) -g $(id -g tend-tester) -M -s /bin/sh tend-alias", "userdel tend-alias")
 		const venv = "/opt/tend-alias"
 		p := h.apply(pvVenv(h, venv, "tend-alias", false))
 		if got := summary(p); got != "python_venv.app:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := pvCreated(p, "python_venv.app", "owners"); fmt.Sprint(got) != "[tester]" {
+		if got := pvCreated(p, "python_venv.app", "owners"); fmt.Sprint(got) != "[tend-tester]" {
 			t.Fatalf("owners: %v", got)
 		}
-		if got := h.sh("find " + venv + " ! -uid $(id -u tester)"); got != "" {
+		if got := h.sh("find " + venv + " ! -uid $(id -u tend-tester)"); got != "" {
 			t.Fatalf("not tester's uid: %s", got)
 		}
 	})
@@ -692,28 +772,28 @@ func TestPythonVenvAliasUser(t *testing.T) {
 // home: tend runs it only as tester, never as root, at the plan as at the
 // build.
 func TestPythonVenvRunsPythonAsItsUser(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
 		h.fixture("mkdir -m 777 /opt/tend-uids && touch /opt/tend-uids/log && chmod 666 /opt/tend-uids/log", "rm -rf /opt/tend-uids")
 		const py = `#!/bin/sh
 id -u >> /opt/tend-uids/log
 exec python3 "$@"
 `
-		h.as("tester", "mkdir -p ~/bin && printf '%s' "+quote(py)+" > ~/bin/python3 && chmod 755 ~/bin/python3")
+		h.as("tend-tester", "mkdir -p ~/bin && printf '%s' "+quote(py)+" > ~/bin/python3 && chmod 755 "+h.home("tend-tester")+"/bin/python3")
 		g := h.graph(`
 python_venv "app" {
   path   = "/opt/tend-users-python"
-  python = "/home/tester/bin/python3"
-  user   = "tester"
+  python = "` + h.home("tend-tester") + `/bin/python3"
+  user   = "tend-tester"
 }`)
 		h.apply(g)
 		// Another version, as after an upgrade: rebuilt.
-		h.as("tester", "sed -i 's/^version = .*/version = 3.1.0/' /opt/tend-users-python/pyvenv.cfg")
+		h.as("tend-tester", "sed -i 's/^version = .*/version = 3.1.0/' /opt/tend-users-python/pyvenv.cfg")
 		if got := summary(h.apply(g)); got != "python_venv.app:update" {
 			t.Fatalf("rebuild: %s", got)
 		}
-		if got, want := h.sh("sort -u /opt/tend-uids/log"), h.sh("id -u tester"); got != want {
+		if got, want := h.sh("sort -u /opt/tend-uids/log"), h.sh("id -u tend-tester"); got != want {
 			t.Fatalf("tester's interpreter ran as %q, want only tester (%q)", got, want)
 		}
 	})
@@ -729,14 +809,14 @@ func pvSquat(h *host, dir, wait string) {
 	h.fixture("rm -f /opt/tend-pwned /opt/tend-squat-stop", "touch /opt/tend-squat-stop; sleep 1; rm -f /opt/tend-pwned /opt/tend-squat-stop /opt/tend-squat.sh")
 	loop := `cd ` + dir + ` || exit 1
 ` + wait + `
-sp=lib/python` + pvVersion(h, "python3") + `/site-packages
+sp=lib/python` + pvVersion(h, "python3", "root") + `/site-packages
 while [ ! -e /opt/tend-squat-stop ]; do
   mkdir -p $sp 2>/dev/null
   [ -e $sp/tend_squat.pth ] || echo 'import os; os.system("id -u > /opt/tend-pwned")' > $sp/tend_squat.pth 2>/dev/null
 done
 `
 	h.sh("printf '%s' " + quote(loop) + " > /opt/tend-squat.sh && chmod 755 /opt/tend-squat.sh")
-	h.as("tester", "nohup sh /opt/tend-squat.sh >/dev/null 2>&1 </dev/null &")
+	h.as("tend-tester", "nohup sh /opt/tend-squat.sh >/dev/null 2>&1 </dev/null &")
 }
 
 // pvSquatDone stops pvSquat's loop and fails the test if root ran tester's
@@ -753,8 +833,8 @@ func pvSquatDone(h *host, apply error) {
 // to root, leaves tester no way in, whether tend builds in it, adopts it
 // or rebuilds it.
 func TestPythonVenvRootBuildsAlone(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
 		sealed := func(dir string) {
 			t.Helper()
@@ -768,12 +848,12 @@ func TestPythonVenvRootBuildsAlone(t *testing.T) {
 		// starts writing once it is root's, which, before root seals it,
 		// fails the apply instead.
 		const venv = "/opt/tend-empty-venv"
-		h.fixture("mkdir -m 777 "+venv+" && chown tester: "+venv, "rm -rf "+venv)
+		h.fixture("mkdir -m 777 "+venv+" && chown tend-tester: "+venv, "rm -rf "+venv)
 		g := h.graph(`
 python_venv "app" {
   path = "` + venv + `"
 }`)
-		pvSquat(h, venv, `while [ "$(stat -c %u .)" != 0 ]; do [ -e /opt/tend-squat-stop ] && exit 0; done`)
+		pvSquat(h, venv, `while [ -z "$(find . -prune -user root)" ]; do [ -e /opt/tend-squat-stop ] && exit 0; done`)
 		if got := summary(h.plan(g)); got != "python_venv.app:create" {
 			t.Fatalf("plan %s", got)
 		}
@@ -789,8 +869,8 @@ python_venv "app" {
 		// tester's own environment, in /opt, which only root changes, left
 		// for anyone to write in: adopted as root's, rebuilt by root alone.
 		const users = "/opt/tend-users-venv"
-		h.fixture("mkdir "+users+" && chown tester: "+users, "rm -rf "+users)
-		h.as("tester", "python3 -m venv --without-pip "+users+" && chmod 777 "+users+" && sed -i 's/^version = .*/version = 3.1.0/' "+users+"/pyvenv.cfg")
+		h.fixture("mkdir "+users+" && chown tend-tester: "+users, "rm -rf "+users)
+		h.as("tend-tester", "python3 -m venv --without-pip "+users+" && chmod 777 "+users+" && sed -i 's/^version = .*/version = 3.1.0/' "+users+"/pyvenv.cfg")
 		pvSquat(h, users, "")
 		err = pvApplyErr(h, h.graph(`
 python_venv "app" {
@@ -808,21 +888,24 @@ python_venv "app" {
 // directory of theirs in it for a link to a root-only directory: it never
 // leaves the environment, so what the link leads to stays root's.
 func TestPythonVenvOwnTreeStaysInTheEnvironment(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
 		const venv = "/opt/tend-own"
 		h.fixture("mkdir -m 755 /opt/tend-own-victim && echo secret > /opt/tend-own-victim/secret && chmod 600 /opt/tend-own-victim/secret && rm -f /opt/tend-own-stop",
 			"touch /opt/tend-own-stop; sleep 1; rm -rf /opt/tend-own-victim /opt/tend-own-stop")
-		g := pvVenv(h, venv, "tester", false)
+		g := pvVenv(h, venv, "tend-tester", false)
 		h.apply(g)
-		const swap = `import ctypes, os
+		swap := `import ctypes, os
 libc = ctypes.CDLL(None, use_errno=True)
 os.chdir("/opt/tend-own")
 while not os.path.exists("/opt/tend-own-stop"):
     libc.renameat2(-100, b"d", -100, b"dlink", 2)
 `
-		h.as("tester", "mkdir "+venv+"/d && ln -s /opt/tend-own-victim "+venv+"/dlink && printf '%s' "+quote(swap)+" > ~/swap.py && (nohup python3 -B ~/swap.py >/dev/null 2>&1 </dev/null &)")
+		if h.mac {
+			swap = strings.Replace(swap, "renameat2(-100, b\"d\", -100,", "renameatx_np(-2, b\"d\", -2,", 1)
+		}
+		h.as("tend-tester", "mkdir "+venv+"/d && ln -s /opt/tend-own-victim "+venv+"/dlink && printf '%s' "+quote(swap)+" > ~/swap.py && (nohup python3 -B ~/swap.py >/dev/null 2>&1 </dev/null &)")
 		const applies = 30
 		for i := 1; i <= applies; i++ {
 			// Root leaves a file, as root running pip does: owners drift,
@@ -838,7 +921,7 @@ while not os.path.exists("/opt/tend-own-stop"):
 		}
 		h.sh("touch /opt/tend-own-stop; sleep 1")
 		h.apply(g)
-		if got := pvNotOwnedBy(h, venv, "tester"); got != "" {
+		if got := pvNotOwnedBy(h, venv, "tend-tester"); got != "" {
 			t.Fatalf("not tester's: %s", got)
 		}
 	})
@@ -849,7 +932,7 @@ while not os.path.exists("/opt/tend-own-stop"):
 // rebuilds the environment, and back again.
 func TestPythonVenvSwitchesBuild(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
-		h.user("tester")
+		h.user("tend-tester")
 		var pairs [][2]string
 		if h.root("dnf install -y -q python3.14 python3.14-freethreading >/dev/null 2>&1").Run() == nil {
 			pairs = append(pairs, [2]string{"python3.14", "python3.14t"})
@@ -868,12 +951,12 @@ func TestPythonVenvSwitchesBuild(t *testing.T) {
 python_venv "app" {
   path   = "` + venv + `"
   python = "` + python + `"
-  user   = "tester"
+  user   = "tend-tester"
 }`)
 			}
 			h.apply(cfg(pair[0]))
 			for _, python := range []string{pair[1], pair[0]} {
-				pvMarker(h, venv, "tester")
+				pvMarker(h, venv, "tend-tester")
 				p := h.apply(cfg(python))
 				if summary(p) != "python_venv.app:update" {
 					t.Fatalf("python %s: plan %s", python, summary(p))
@@ -893,15 +976,15 @@ python_venv "app" {
 // An attribute the lifecycle ignores keeps what was done to it by hand
 // when the environment is rebuilt or changed for another one.
 func TestPythonVenvIgnored(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
 		const venv = "/opt/tend-ignored"
 		cfg := func(ignore string, systemSite bool) *graph.Graph {
 			return h.graph(fmt.Sprintf(`
 python_venv "app" {
   path                 = "%s"
-  user                 = "tester"
+  user                 = "tend-tester"
   system_site_packages = %v
 
   lifecycle {
@@ -915,7 +998,7 @@ python_venv "app" {
 				t.Fatalf("not ignored: %s %+v", summary(p), p.Drift)
 			}
 		}
-		version := pvVersion(h, "python3")
+		version := pvVersion(h, "python3", "tend-tester")
 		// As after an upgrade of the host's Python.
 		otherPython := "sed -i 's/^version = .*/version = 3.1.0/' " + venv + "/pyvenv.cfg"
 		rebuilt := func(want bool) {
@@ -929,7 +1012,7 @@ python_venv "app" {
 		h.apply(cfg("system_site_packages", false))
 		h.sh("sed -i 's/^include-system-site-packages = false$/include-system-site-packages = true/' " + venv + "/pyvenv.cfg")
 		ignored(cfg("system_site_packages", false))
-		pvMarker(h, venv, "tester")
+		pvMarker(h, venv, "tend-tester")
 		h.sh(otherPython)
 		if got := summary(h.apply(cfg("system_site_packages", false))); got != "python_venv.app:update" {
 			t.Fatalf("got %s", got)
@@ -946,7 +1029,7 @@ python_venv "app" {
 		}
 
 		// Another Python by hand, then system_site_packages: no rebuild.
-		pvMarker(h, venv, "tester")
+		pvMarker(h, venv, "tend-tester")
 		h.sh(otherPython)
 		ignored(cfg("python", false))
 		h.apply(cfg("python", true))
@@ -962,13 +1045,13 @@ python_venv "app" {
 		h.sh("chown root " + venv + " " + venv + "/lib")
 		ignored(cfg("owners", true))
 		h.apply(cfg("owners", false))
-		if got := h.sh("stat -c %U " + venv + " " + venv + "/lib " + venv + "/bin"); got != "root\nroot\ntester\n" {
+		if got := h.sh("stat -c %U " + venv + " " + venv + "/lib " + venv + "/bin"); got != "root\nroot\ntend-tester\n" {
 			t.Fatalf("owners: %q", got)
 		}
 		h.sh(otherPython)
 		h.apply(cfg("owners", false))
 		rebuilt(true)
-		if got := pvNotOwnedBy(h, venv, "tester"); got != "" {
+		if got := pvNotOwnedBy(h, venv, "tend-tester"); got != "" {
 			t.Fatalf("not tester's: %s", got)
 		}
 	})
@@ -978,8 +1061,8 @@ python_venv "app" {
 // puts another Python at the ignored python, and the environment with its
 // packages stays.
 func TestPythonVenvIgnoredPythonUpgradedSince(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
 		const venv, python, upgraded = "/opt/tend-ignored-late", "/opt/tend-ignored-python", "/opt/tend-ignored-upgraded"
 		h.fixture("printf '#!/bin/sh\\nexec python3 \"$@\"\\n' > "+python+" && chmod 755 "+python, "rm -f "+python+" "+upgraded)
@@ -988,7 +1071,7 @@ func TestPythonVenvIgnoredPythonUpgradedSince(t *testing.T) {
 python_venv "app" {
   path                 = %q
   python               = %q
-  user                 = "tester"
+  user                 = "tend-tester"
   system_site_packages = %v
   depends_on           = [%s]
 
@@ -998,9 +1081,9 @@ python_venv "app" {
 }`, venv, python, systemSite, after))
 		}
 		h.apply(cfg("", "", false))
-		pvMarker(h, venv, "tester")
+		pvMarker(h, venv, "tend-tester")
 		// It says it is 3.1, as another version would, when tend asks.
-		upgrade := "sed -i 's/^exec.*/case \"$2\" in -c) python3 \"$@\" | sed 1s,.*,3.1,;; *) exec python3 \"$@\";; esac/' " + python + " && touch " + upgraded
+		upgrade := `printf '#!/bin/sh\ncase "$2" in -c) python3 "$@" | sed 1s,.*,3.1,;; *) exec python3 "$@";; esac\n' > ` + python + " && touch " + upgraded
 		applyLate(h, cfg(lateExec(upgrade, upgraded), "exec.late", true))
 		if got := strings.Fields(h.sh(python + " -I -c 'print(3)'")); !slices.Equal(got, []string{"3.1"}) {
 			t.Fatalf("the upgraded Python says %q", got)
@@ -1015,15 +1098,15 @@ python_venv "app" {
 // files its user may not have, takes over only the directories it builds in
 // or keeps, and leaves what another resource manages in one as it is.
 func TestPythonVenvIgnoredOwners(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		pvPython(h)
 		const venv = "/opt/tend-ignored-owners"
 		const secret = "/opt/tend-ignored-owners.secret"
 		app := `
 python_venv "app" {
   path = "` + venv + `"
-  user = "tester"
+  user = "tend-tester"
 
   lifecycle {
     ignore_changes = ["owners"]
@@ -1053,7 +1136,7 @@ file "conf" {
 		if h.exists(venv+"/root.conf") || h.exists(venv+"/linked") {
 			t.Fatal("not rebuilt")
 		}
-		if got := h.sh("stat -c '%U %n' " + venv + " " + venv + "/etc " + venv + "/bin " + venv + "/etc/app.conf " + secret); got != "tester "+venv+"\ntester "+venv+"/etc\ntester "+venv+"/bin\nroot "+venv+"/etc/app.conf\nroot "+secret+"\n" {
+		if got := h.sh("stat -c '%U %n' " + venv + " " + venv + "/etc " + venv + "/bin " + venv + "/etc/app.conf " + secret); got != "tend-tester "+venv+"\ntend-tester "+venv+"/etc\ntend-tester "+venv+"/bin\nroot "+venv+"/etc/app.conf\nroot "+secret+"\n" {
 			t.Fatalf("owners: %s", got)
 		}
 		if got := h.sh("cat " + venv + "/etc/app.conf"); got != "kept" {
@@ -1074,8 +1157,8 @@ func pvPlant(h *host, venv, user string) {
 // loads, is rebuilt rather than given to root, who would run what they left in
 // it. The plan says that its packages go.
 func TestPythonVenvTakenFromAUser(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		h.user("tend-heir")
 		pvPython(h)
 		h.fixture("rm -f /etc/tend-pwned", "rm -f /etc/tend-pwned")
@@ -1084,11 +1167,14 @@ func TestPythonVenvTakenFromAUser(t *testing.T) {
 		// Made by tester, in a directory that only root can change.
 		made := func(venv string) {
 			t.Helper()
-			h.sh("mkdir " + venv + " && chown tester: " + venv)
-			h.as("tester", "python3 -m venv --without-pip "+venv)
-			pvPlant(h, venv, "tester")
+			h.sh("mkdir " + venv + " && chown tend-tester: " + venv)
+			h.as("tend-tester", "/usr/bin/python3 -m venv --without-pip "+venv)
+			pvPlant(h, venv, "tend-tester")
 		}
 		cfg := func(venv, user, more string) *graph.Graph {
+			if !strings.Contains(more, "python =") {
+				more += "  python = \"/usr/bin/python3\"\n" // on the Mac python3 is another for root than for a user
+			}
 			return h.graph("python_venv \"app\" {\n  path = \"" + venv + "\"\n  user = \"" + user + "\"\n" + more + "}\n")
 		}
 		// taken applies g, which rebuilds venv for root, once the plan has said
@@ -1096,7 +1182,7 @@ func TestPythonVenvTakenFromAUser(t *testing.T) {
 		taken := func(g *graph.Graph, action, owned, venv string) {
 			t.Helper()
 			p := h.plan(g)
-			if got := pvDiff(p.Changes[0].Diff); summary(p) != "python_venv.app:"+action || !strings.Contains(got, "tester a rebuild removes its packages, since tester owns "+owned) || !strings.HasSuffix(got, "] -> [root]") {
+			if got := pvDiff(p.Changes[0].Diff); summary(p) != "python_venv.app:"+action || !strings.Contains(got, "tend-tester a rebuild removes its packages, since tend-tester owns "+owned) || !strings.HasSuffix(got, "] -> [root]") {
 				t.Fatalf("%s: plan %s: %s", venv, summary(p), got)
 			}
 			h.apply(g)
@@ -1114,10 +1200,11 @@ func TestPythonVenvTakenFromAUser(t *testing.T) {
 		// Adopted, left for anyone to write in. Another resource's file stays.
 		venv := dir + "/adopted"
 		made(venv)
-		h.as("tester", "mkdir "+venv+"/etc && echo -n kept > "+venv+"/etc/conf && chmod 777 "+venv+" "+venv+"/etc")
+		h.as("tend-tester", "mkdir "+venv+"/etc && echo -n kept > "+venv+"/etc/conf && chmod 777 "+venv+" "+venv+"/etc")
 		taken(h.graph(`
 python_venv "app" {
-  path = "`+venv+`"
+  path   = "`+venv+`"
+  python = "/usr/bin/python3"
 }
 file "conf" {
   path       = "`+venv+`/etc/conf"
@@ -1138,14 +1225,14 @@ file "conf" {
 
 		// tester's in the config too, until its user changes.
 		venv = dir + "/passed"
-		h.apply(cfg(venv, "tester", ""))
-		pvPlant(h, venv, "tester")
+		h.apply(cfg(venv, "tend-tester", ""))
+		pvPlant(h, venv, "tend-tester")
 		taken(cfg(venv, "root", ""), "update", venv, venv)
 
 		// What Python never loads is given to root, and the packages stay.
 		pvMarker(h, venv, "root")
-		h.sh("mkdir " + venv + "/var && touch " + venv + "/var/app.log && chown -R tester: " + venv + "/var")
-		if p := h.plan(cfg(venv, "root", "")); summary(p) != "python_venv.app:update" || pvDiff(p.Changes[0].Diff) != "owners: [root tester] -> [root]" {
+		h.sh("mkdir " + venv + "/var && touch " + venv + "/var/app.log && chown -R tend-tester: " + venv + "/var")
+		if p := h.plan(cfg(venv, "root", "")); summary(p) != "python_venv.app:update" || pvDiff(p.Changes[0].Diff) != "owners: [root tend-tester] -> [root]" {
 			t.Fatalf("plan %s: %+v", summary(p), p.Changes)
 		}
 		h.apply(cfg(venv, "root", ""))
@@ -1164,12 +1251,12 @@ file "conf" {
 		const owners = "  lifecycle {\n    ignore_changes = [\"owners\"]\n  }\n"
 		venv = dir + "/owners"
 		h.apply(cfg(venv, "root", owners))
-		h.sh("touch " + venv + "/lib/left && chown tester " + venv + "/lib/left")
+		h.sh("touch " + venv + "/lib/left && chown tend-tester " + venv + "/lib/left")
 		if p := h.plan(cfg(venv, "root", owners)); !p.Empty() || p.HasDrift() {
 			t.Fatalf("not ignored: %s %+v", summary(p), p.Drift)
 		}
 		h.apply(cfg(venv, "root", "  system_site_packages = true\n"+owners))
-		if got := h.sh("stat -c %U " + venv + "/lib/left"); got != "tester\n" {
+		if got := h.sh("stat -c %U " + venv + "/lib/left"); got != "tend-tester\n" {
 			t.Fatalf("left: %s", got)
 		}
 		h.apply(h.graph(""))
@@ -1178,15 +1265,16 @@ file "conf" {
 		// names it, and refused, with nothing changed, when it names another.
 		const python = "  lifecycle {\n    ignore_changes = [\"python\"]\n  }\n"
 		venv = dir + "/python"
-		h.apply(cfg(venv, "tester", python))
-		h.sh("sed -i 's,^home = .*,home = /home/tester,' " + venv + "/pyvenv.cfg")
+		h.apply(cfg(venv, "tend-tester", python))
+		home := strings.TrimSpace(h.sh("grep '^home = ' " + venv + "/pyvenv.cfg"))
+		h.sh("sed -i 's,^home = .*,home = /nowhere,' " + venv + "/pyvenv.cfg")
 		if err := pvApplyErr(h, cfg(venv, "root", python)); err == nil || !strings.Contains(err.Error(), "python is in ignore_changes: it runs on Python ") {
 			t.Fatalf("err = %v", err)
 		}
-		if got := h.sh("stat -c %U " + venv + " " + venv + "/pyvenv.cfg; grep ^home " + venv + "/pyvenv.cfg"); got != "tester\ntester\nhome = /home/tester\n" {
+		if got := h.sh("stat -c %U " + venv + " " + venv + "/pyvenv.cfg; grep ^home " + venv + "/pyvenv.cfg"); got != "tend-tester\ntend-tester\nhome = /nowhere\n" {
 			t.Fatalf("changed: %s", got)
 		}
-		h.sh("sed -i \"s,^home = .*,home = $(dirname \"$(command -v python3)\"),\" " + venv + "/pyvenv.cfg")
+		h.sh("sed -i 's,^home = .*," + home + ",' " + venv + "/pyvenv.cfg")
 		taken(cfg(venv, "root", python), "update", venv, venv)
 		h.apply(h.graph(""))
 
@@ -1201,7 +1289,7 @@ exec python3 "$@"
 		if err := pvApplyErr(h, cfg(venv, "root", "  python = \"/opt/tend-py/python3\"\n")); err == nil || !strings.Contains(err.Error(), "tend-py builds no venv") {
 			t.Fatalf("err = %v", err)
 		}
-		if got := h.sh("stat -c %U " + venv + "/lib/python*/site-packages/planted.pth; ls -A " + venv); !strings.HasPrefix(got, "tester\n") || strings.Contains(got, ".tend-rebuild-") {
+		if got := h.sh("stat -c %U " + venv + "/lib/python*/site-packages/planted.pth; ls -A " + venv); !strings.HasPrefix(got, "tend-tester\n") || strings.Contains(got, ".tend-rebuild-") {
 			t.Fatalf("after a failed rebuild: %s", got)
 		}
 		taken(cfg(venv, "root", ""), "create(adopt)", venv+"/", venv)

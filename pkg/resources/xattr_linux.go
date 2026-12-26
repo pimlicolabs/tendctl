@@ -30,6 +30,10 @@ func defaultACL(f *os.File) (bool, error) {
 	return false, fmt.Errorf("read the default ACL of %s: %w", f.Name(), err)
 }
 
+// refusedACL is what sealDir refuses, and what removes it. An ACL of the
+// directory's own lets nobody write there once its mode, the ACL's mask, does not.
+const refusedACL = "a default ACL, which would give other users write access to what root builds in it: remove it with setfacl -k"
+
 // isACL reports whether the extended attribute name is an ACL.
 func isACL(name string) bool { return slices.Contains(aclNames, name) }
 

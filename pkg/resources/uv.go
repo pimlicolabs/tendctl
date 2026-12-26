@@ -1,7 +1,6 @@
 package resources
 
 import (
-	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -31,7 +30,7 @@ func uvDirs(user string, home string) (python, tools, bin string) {
 // uvCmd runs uv with args in sc: as sc.Owner, with --no-progress --color
 // never before args, and for every user the directories of uvDirs in its
 // environment. Without UV_PYTHON_BIN_DIR, uv would link every user's
-// python3.X into /root/.local/bin. uv is found on the agent's PATH
+// python3.X into root's ~/.local/bin. uv is found on the owner's PATH
 // when the command starts; a missing uv gives an error that
 // resource.CommandMissing recognises.
 func uvCmd(c *resource.Ctx, sc scope, args ...string) resource.Command {
@@ -47,13 +46,17 @@ func uvCmd(c *resource.Ctx, sc scope, args ...string) resource.Command {
 	return sc.command("uv", append([]string{"--no-progress", "--color", "never"}, args...), env...)
 }
 
+// uvVersionKey is where the run keeps the version of the uv user runs.
+func uvVersionKey(user string) string { return "uv --version as " + user }
+
 // uvVersion is the version uv --version prints, such as "0.14.0", run as
-// root. A success is kept for the run; an error is not, so a uv that an
-// earlier resource of the apply installs is found. Its errors are
-// Output's: resource.CommandMissing when uv is not on the agent's PATH.
-func uvVersion(c *resource.Ctx) (string, error) {
-	return c.Keep("uv --version", func() (string, error) {
-		out, err := c.Output(resource.Command{Name: "uv", Args: []string{"--version"}, User: "root"})
+// sc's owner: the uv they run can be another than root's, which root does not
+// run. A success is kept for the run; an error is not, so a uv that an
+// earlier resource of the apply installs is found. Its errors are Output's:
+// resource.CommandMissing when uv is not on the owner's PATH.
+func uvVersion(c *resource.Ctx, sc scope) (string, error) {
+	return c.Keep(uvVersionKey(sc.Owner.Name), func() (string, error) {
+		out, err := c.Output(sc.command("uv", []string{"--version"}))
 		if err != nil {
 			return "", err
 		}
@@ -71,19 +74,17 @@ func parseUvVersion(out string) (string, error) {
 	return f[1], nil
 }
 
-// errUvMissing is checkUv's error when uv is not on the agent's PATH.
-var errUvMissing = errors.New("uv is not installed: install it first, with an apt_package or dnf_package in depends_on")
+var uvTool = languageTool{Name: "uv", Linux: anyLinuxPackage, Formula: "uv"}
 
-// checkUv finds uv on the agent's PATH and checks that it is min or later,
-// the oldest uv typeName works with, once per run: errUvMissing when it is
-// not there.
-func checkUv(c *resource.Ctx, min, typeName string) error {
-	v, err := uvVersion(c)
+// checkUv checks that the uv sc's owner runs is min or later, the oldest uv
+// typeName works with, and says what to do when there is none.
+func checkUv(c *resource.Ctx, sc scope, min, typeName string) error {
+	v, err := uvVersion(c, sc)
 	if resource.CommandMissing(err) {
-		return errUvMissing
+		return uvTool.missing(sc.Owner.Name)
 	}
 	if err != nil {
 		return err
 	}
-	return requireVersion(c, "uv", v, min, typeName)
+	return requireVersion("uv", v, min, typeName)
 }

@@ -22,6 +22,8 @@ func npmEL8(h *host) bool {
 func npmTool(h *host) {
 	h.t.Helper()
 	switch {
+	case h.mac:
+		h.macTool("npm", "node")
 	case h.root("command -v npm").Run() == nil:
 	case h.family == "debian":
 		h.install("npm")
@@ -33,10 +35,9 @@ func npmTool(h *host) {
 	}
 }
 
-// npmBy runs npm as root on the host, in /usr/local, as a person would.
-func npmBy(h *host, args string) {
-	h.t.Helper()
-	h.sh("cd / && npm " + args + " --global --prefix /usr/local --no-fund --no-audit --no-update-notifier >/dev/null 2>&1")
+// npmBy is the command with which a person runs npm in s.
+func npmBy(s langScope, args string) string {
+	return "npm " + args + " --global --prefix " + s.prefix + " --no-fund --no-audit --no-update-notifier >/dev/null 2>&1"
 }
 
 const npmFiles = "/var/tmp/tend-npm"
@@ -68,9 +69,9 @@ func npmTarballs(h *host) {
 }
 
 // npmVersion is the version in the package.json at dir.
-func npmVersion(h *host, dir string) string {
-	h.t.Helper()
-	return strings.TrimSpace(h.sh("node -p 'require(\"" + dir + "/package.json\").version'"))
+func npmVersion(s langScope, dir string) string {
+	s.h.t.Helper()
+	return strings.TrimSpace(s.run("node -p 'require(\"" + dir + "/package.json\").version'"))
 }
 
 // npmPresent reports whether anything is at path, a dangling link
@@ -98,96 +99,97 @@ func npmApplyErr(h *host, g *graph.Graph) error {
 	return err
 }
 
-// npmSemver is an npm_package for semver, pinned to version unless it is
-// empty.
-func npmSemver(h *host, version string) *graph.Graph {
-	h.t.Helper()
+// npmSemver is an npm_package for semver in s, pinned to version unless it
+// is empty.
+func npmSemver(s langScope, version string) *graph.Graph {
+	s.h.t.Helper()
 	pin := ""
 	if version != "" {
 		pin = `version = "` + version + `"`
 	}
-	return h.graph(`
+	return s.h.graph(`
 npm_package "semver" {
   name = "semver"
-  ` + pin + `
+  ` + pin + s.attr() + `
 }`)
 }
 
 func TestNpmPackageLifecycle(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
-		const dir = "/usr/local/lib/node_modules/semver"
+		s := mainScope(h)
+		dir := s.prefix + "/lib/node_modules/semver"
 
-		if got := summary(h.apply(npmSemver(h, "7.6.2"))); got != "npm_package.semver:create" {
+		if got := summary(h.apply(npmSemver(s, "7.6.2"))); got != "npm_package.semver:create" {
 			t.Fatalf("got %s", got)
 		}
 		// Commands run by their path: EL's sudo leaves /usr/local/bin out
 		// of PATH on a droplet.
-		if got := h.sh("/usr/local/bin/semver 1.2.3; readlink /usr/local/bin/semver"); got != "1.2.3\n../lib/node_modules/semver/bin/semver.js\n" {
+		if got := s.run(s.bin + "/semver 1.2.3; readlink " + s.bin + "/semver"); got != "1.2.3\n../lib/node_modules/semver/bin/semver.js\n" {
 			t.Fatalf("semver: %q", got)
 		}
-		if v := npmVersion(h, dir); v != "7.6.2" {
+		if v := npmVersion(s, dir); v != "7.6.2" {
 			t.Fatalf("version %q", v)
 		}
-		npmLabels(h, dir, "/usr/local/bin/semver")
+		npmLabels(h, dir, s.bin+"/semver")
 
 		// Another version: an update.
-		p := h.apply(npmSemver(h, "7.6.3"))
+		p := h.apply(npmSemver(s, "7.6.3"))
 		if got := summary(p); got != "npm_package.semver:update" || p.Changes[0].Diff[0].Attr != "version" {
 			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
 		}
-		if v := npmVersion(h, dir); v != "7.6.3" {
+		if v := npmVersion(s, dir); v != "7.6.3" {
 			t.Fatalf("version %q", v)
 		}
 
 		// A version installed by hand is drift, and the apply puts it back.
-		npmBy(h, "install semver@7.6.2")
-		p = h.plan(npmSemver(h, "7.6.3"))
+		s.run(npmBy(s, "install semver@7.6.2"))
+		p = h.plan(npmSemver(s, "7.6.3"))
 		if len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "version" || p.Drift[0].Diff[0].New != "7.6.2" || summary(p) != "npm_package.semver:update" {
 			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
 		}
-		h.apply(npmSemver(h, "7.6.3"))
-		if v := npmVersion(h, dir); v != "7.6.3" {
+		h.apply(npmSemver(s, "7.6.3"))
+		if v := npmVersion(s, dir); v != "7.6.3" {
 			t.Fatalf("version %q", v)
 		}
 
 		// A command removed by hand is a problem, and the apply links it again.
-		h.sh("rm /usr/local/bin/semver")
-		p = h.plan(npmSemver(h, "7.6.3"))
+		s.run("rm " + s.bin + "/semver")
+		p = h.plan(npmSemver(s, "7.6.3"))
 		if len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "problems" || summary(p) != "npm_package.semver:update" ||
-			!slices.Equal(npmProblemsIn(p.Drift[0].Diff[0].New), []string{"/usr/local/bin/semver is missing"}) {
+			!slices.Equal(npmProblemsIn(p.Drift[0].Diff[0].New), []string{s.bin + "/semver is missing"}) {
 			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
 		}
-		h.apply(npmSemver(h, "7.6.3"))
-		if got := h.sh("/usr/local/bin/semver 1.2.3"); got != "1.2.3\n" || npmVersion(h, dir) != "7.6.3" {
+		h.apply(npmSemver(s, "7.6.3"))
+		if got := s.run(s.bin + "/semver 1.2.3"); got != "1.2.3\n" || npmVersion(s, dir) != "7.6.3" {
 			t.Fatalf("semver: %q", got)
 		}
 
 		// A command pointing elsewhere is a problem too.
-		h.sh("ln -sf /bin/true /usr/local/bin/semver")
-		p = h.plan(npmSemver(h, "7.6.3"))
-		if len(p.Drift) != 1 || !slices.Equal(npmProblemsIn(p.Drift[0].Diff[0].New), []string{"/usr/local/bin/semver is not semver's command"}) {
+		s.run("ln -sf /bin/true " + s.bin + "/semver")
+		p = h.plan(npmSemver(s, "7.6.3"))
+		if len(p.Drift) != 1 || !slices.Equal(npmProblemsIn(p.Drift[0].Diff[0].New), []string{s.bin + "/semver is not semver's command"}) {
 			t.Fatalf("drift: %+v", p.Drift)
 		}
-		h.apply(npmSemver(h, "7.6.3"))
+		h.apply(npmSemver(s, "7.6.3"))
 
 		// The package deleted by hand is gone, and the apply installs it.
-		h.sh("rm -rf " + dir)
-		p = h.plan(npmSemver(h, "7.6.3"))
+		s.run("rm -rf " + dir)
+		p = h.plan(npmSemver(s, "7.6.3"))
 		if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "npm_package.semver:create" {
 			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
 		}
-		h.apply(npmSemver(h, "7.6.3"))
-		if got := h.sh("/usr/local/bin/semver 1.2.3"); got != "1.2.3\n" {
+		h.apply(npmSemver(s, "7.6.3"))
+		if got := s.run(s.bin + "/semver 1.2.3"); got != "1.2.3\n" {
 			t.Fatalf("semver: %q", got)
 		}
 
 		// Unpinned: no update, and another version is no drift.
-		if got := summary(h.apply(npmSemver(h, ""))); got != "" {
+		if got := summary(h.apply(npmSemver(s, ""))); got != "" {
 			t.Fatalf("unpinning: %s", got)
 		}
-		npmBy(h, "install semver@7.6.2")
-		if p := h.plan(npmSemver(h, "")); !p.Empty() || p.HasDrift() {
+		s.run(npmBy(s, "install semver@7.6.2"))
+		if p := h.plan(npmSemver(s, "")); !p.Empty() || p.HasDrift() {
 			t.Fatalf("unpinned: %+v", p)
 		}
 
@@ -195,33 +197,37 @@ func TestNpmPackageLifecycle(t *testing.T) {
 		if got := summary(h.apply(h.graph(""))); got != "npm_package.semver:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if npmPresent(h, dir) || npmPresent(h, "/usr/local/bin/semver") {
+		if npmPresent(h, dir) || npmPresent(h, s.bin+"/semver") {
 			t.Fatal("semver is left")
 		}
 	})
 }
 
 func TestNpmPackageForAUser(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
-		h.user("tester")
-		h.as("tester", "true") // su, for the login shell below
-		const local = "/home/tester/.local"
+		h.user("tend-tester")
+		local := userScope(h, "tend-tester").prefix
 		cfg := h.graph(`
 npm_package "parser" {
   name    = "@babel/parser"
-  user    = "tester"
+  user    = "tend-tester"
   version = "7.24.0"
 }`)
 		if got := summary(h.apply(cfg)); got != "npm_package.parser:create" {
 			t.Fatalf("got %s", got)
 		}
 		paths := local + " " + local + "/bin " + local + "/bin/parser " + local + "/lib/node_modules/@babel/parser " + local + "/lib/node_modules/@babel/parser/package.json"
-		if got := h.sh("stat -c %U " + paths + " | sort -u"); got != "tester\n" {
+		if got := h.sh("stat -c %U " + paths + " | sort -u"); got != "tend-tester\n" {
 			t.Fatalf("owners: %q", got)
 		}
-		if got := h.sh("su -l tester -c 'command -v parser'"); got != local+"/bin/parser\n" {
-			t.Fatalf("command -v parser in tester's login shell: %q", got)
+		// A login shell finds it on Linux. On a Mac no shell looks there by
+		// itself.
+		if !h.mac {
+			h.as("tend-tester", "true") // installs su where it is missing
+			if got := h.sh("su -l tend-tester -c 'command -v parser'"); got != local+"/bin/parser\n" {
+				t.Fatalf("command -v parser in the user's login shell: %q", got)
+			}
 		}
 		// npm leaves an empty /usr/local/lib/node_modules/@babel when it
 		// uninstalls a package of that scope, as TestNpmPackageAdopted does.
@@ -235,15 +241,15 @@ npm_package "parser" {
 		// A command removed by hand is a problem; the apply links it again.
 		h.sh("rm " + local + "/bin/parser")
 		p := h.plan(cfg)
-		if len(p.Drift) != 1 || p.Drift[0].ID != "@babel/parser (user tester)" || !slices.Equal(npmProblemsIn(p.Drift[0].Diff[0].New), []string{local + "/bin/parser is missing"}) {
+		if len(p.Drift) != 1 || p.Drift[0].ID != "@babel/parser (user tend-tester)" || !slices.Equal(npmProblemsIn(p.Drift[0].Diff[0].New), []string{local + "/bin/parser is missing"}) {
 			t.Fatalf("drift: %+v", p.Drift)
 		}
 		h.apply(cfg)
-		if got := h.sh("stat -c %U " + local + "/bin/parser"); got != "tester\n" {
+		if got := h.sh("stat -c %U " + local + "/bin/parser"); got != "tend-tester\n" {
 			t.Fatalf("owner: %q", got)
 		}
 
-		// Removing it uninstalls it, as tester; ~/.local/bin stays.
+		// Removing it uninstalls it, as the user; ~/.local/bin stays.
 		if got := summary(h.apply(h.graph(""))); got != "npm_package.parser:delete" {
 			t.Fatalf("got %s", got)
 		}
@@ -254,16 +260,17 @@ npm_package "parser" {
 }
 
 func TestNpmPackageAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
-		const dir = "/usr/local/lib/node_modules/semver"
-		h.fixture("cd / && npm install -g --prefix /usr/local semver@7.6.2 >/dev/null 2>&1",
-			"cd / && npm uninstall -g --prefix /usr/local semver >/dev/null 2>&1")
+		s := mainScope(h)
+		dir := s.prefix + "/lib/node_modules/semver"
+		s.fixture("npm install -g --prefix "+s.prefix+" semver@7.6.2 >/dev/null 2>&1",
+			"npm uninstall -g --prefix "+s.prefix+" semver >/dev/null 2>&1")
 
-		if got := summary(h.apply(npmSemver(h, "7.6.3"))); got != "npm_package.semver:create(adopt)" {
+		if got := summary(h.apply(npmSemver(s, "7.6.3"))); got != "npm_package.semver:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		if v := npmVersion(h, dir); v != "7.6.3" {
+		if v := npmVersion(s, dir); v != "7.6.3" {
 			t.Fatalf("version %q", v)
 		}
 		// Removing it needs a decision; delete uninstalls it.
@@ -271,47 +278,48 @@ func TestNpmPackageAdopted(t *testing.T) {
 		if got := summary(h.apply(h.graph(removed("npm_package.semver", "delete")))); got != "npm_package.semver:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if npmPresent(h, dir) || npmPresent(h, "/usr/local/bin/semver") {
+		if npmPresent(h, dir) || npmPresent(h, s.bin+"/semver") {
 			t.Fatal("semver is left")
 		}
 
 		// Unpinned, an adopted package is left as it is; forget leaves it at
 		// removal.
-		const parser = "/usr/local/lib/node_modules/@babel/parser"
-		h.fixture("cd / && npm install -g --prefix /usr/local @babel/parser@7.24.0 >/dev/null 2>&1",
-			"cd / && npm uninstall -g --prefix /usr/local @babel/parser >/dev/null 2>&1")
-		before := h.sh("stat -c '%i %Y' " + parser + " " + parser + "/package.json")
+		parser := s.prefix + "/lib/node_modules/@babel/parser"
+		s.fixture("npm install -g --prefix "+s.prefix+" @babel/parser@7.24.0 >/dev/null 2>&1",
+			"npm uninstall -g --prefix "+s.prefix+" @babel/parser >/dev/null 2>&1")
+		before := s.run("stat -c '%i %Y' " + parser + " " + parser + "/package.json")
 		cfg := h.graph(`
 npm_package "parser" {
-  name = "@babel/parser"
+  name = "@babel/parser"` + s.attr() + `
 }`)
 		if got := summary(h.apply(cfg)); got != "npm_package.parser:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
 		h.apply(h.graph(removed("npm_package.parser", "forget")))
-		if after := h.sh("stat -c '%i %Y' " + parser + " " + parser + "/package.json"); after != before || npmVersion(h, parser) != "7.24.0" || !npmPresent(h, "/usr/local/bin/parser") {
+		if after := s.run("stat -c '%i %Y' " + parser + " " + parser + "/package.json"); after != before || npmVersion(s, parser) != "7.24.0" || !npmPresent(h, s.bin+"/parser") {
 			t.Fatalf("changed: %q, was %q", after, before)
 		}
 	})
 }
 
 func TestNpmPackageSource(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
+		s := mainScope(h)
 		npmTarballs(h)
-		const dir = "/usr/local/lib/node_modules/tend-npm-test"
+		dir := s.prefix + "/lib/node_modules/tend-npm-test"
 		cfg := func(name, version, rest string) *graph.Graph {
 			return h.graph(`
 npm_package "tool" {
   name    = "` + name + `"
   source  = "` + npmFiles + `/tend-npm-test-` + version + `.tgz"
-  ` + rest + `
+  ` + rest + `` + s.attr() + `
 }`)
 		}
 		pinned := func(version string) *graph.Graph { return cfg("tend-npm-test", version, `version = "`+version+`"`) }
 		says := func(want string) {
 			t.Helper()
-			if got := h.sh("/usr/local/bin/tnt; /usr/local/bin/tend-npm-test"); got != want+"\n"+want+"\n" {
+			if got := s.run(s.bin + "/tnt; " + s.bin + "/tend-npm-test"); got != want+"\n"+want+"\n" {
 				t.Fatalf("tnt: %q, want %s", got, want)
 			}
 		}
@@ -337,7 +345,7 @@ npm_package "tool" {
   name         = "tend-npm-test"
   source       = "` + npmFiles + `/tend-npm-test-2.0.0.tgz"
   version      = "2.0.0"
-  triggered_by = [file.build]
+  triggered_by = [file.build]` + s.attr() + `
 }`)
 		}
 		h.apply(withBuild("1"))
@@ -350,7 +358,7 @@ npm_package "tool" {
 		if got := summary(h.apply(h.graph(""))); got != "file.build:delete npm_package.tool:delete" && got != "npm_package.tool:delete file.build:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if npmPresent(h, dir) || npmPresent(h, "/usr/local/bin/tnt") || npmPresent(h, "/usr/local/bin/tend-npm-test") {
+		if npmPresent(h, dir) || npmPresent(h, s.bin+"/tnt") || npmPresent(h, s.bin+"/tend-npm-test") {
 			t.Fatal("the package is left")
 		}
 
@@ -367,9 +375,9 @@ npm_package "tool" {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %s", err, tc.want)
 			}
-			for _, p := range []string{"/usr/local/lib/node_modules/other", dir, "/usr/local/bin/tnt", "/usr/local/bin/tend-npm-test"} {
+			for _, p := range []string{s.prefix + "/lib/node_modules/other", dir, s.bin + "/tnt", s.bin + "/tend-npm-test"} {
 				if npmPresent(h, p) {
-					t.Fatalf("%s is left: %s", p, h.sh("ls -l /usr/local/bin /usr/local/lib/node_modules"))
+					t.Fatalf("%s is left: %s", p, s.run("ls -l "+s.bin+" "+s.prefix+"/lib/node_modules"))
 				}
 			}
 			if got := summary(h.plan(tc.g)); got != "npm_package.tool:create" {
@@ -380,21 +388,22 @@ npm_package "tool" {
 }
 
 func TestNpmPackageFailedInstallLeavesNothing(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
+		s := mainScope(h)
 		npmTarballs(h)
 		g := h.graph(`
 npm_package "fail" {
   name   = "tend-npm-fail"
-  source = "` + npmFiles + `/tend-npm-fail-1.0.0.tgz"
+  source = "` + npmFiles + `/tend-npm-fail-1.0.0.tgz"` + s.attr() + `
 }`)
 		err := npmApplyErr(h, g)
 		if err == nil || !strings.Contains(err.Error(), "npm: exit status 3") || !strings.Contains(err.Error(), "exit 3\n") {
 			t.Fatalf("err = %v", err)
 		}
 		// npm leaves the command's link behind; tend removes it.
-		if npmPresent(h, "/usr/local/bin/tend-npm-fail") || npmPresent(h, "/usr/local/lib/node_modules/tend-npm-fail") {
-			t.Fatal(h.sh("ls -l /usr/local/bin /usr/local/lib/node_modules"))
+		if npmPresent(h, s.bin+"/tend-npm-fail") || npmPresent(h, s.prefix+"/lib/node_modules/tend-npm-fail") {
+			t.Fatal(s.run("ls -l " + s.bin + " " + s.prefix + "/lib/node_modules"))
 		}
 		if got := summary(h.plan(g)); got != "npm_package.fail:create" {
 			t.Fatalf("next plan: %s", got)
@@ -406,67 +415,69 @@ npm_package "fail" {
 // after a create npm fails, without the links npm leaves; a create that
 // succeeds replaces it.
 func TestNpmPackageCreateOverWhatWasThere(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
+		s := mainScope(h)
 		npmTarballs(h)
-		const nm = "/usr/local/lib/node_modules"
+		nm := s.prefix + "/lib/node_modules"
 		fail := h.graph(`
 npm_package "fail" {
   name   = "tend-npm-fail"
-  source = "` + npmFiles + `/tend-npm-fail-1.0.0.tgz"
+  source = "` + npmFiles + `/tend-npm-fail-1.0.0.tgz"` + s.attr() + `
 }`)
 		fails := func(what string) {
 			t.Helper()
 			if err := npmApplyErr(h, fail); err == nil || !strings.Contains(err.Error(), "npm: exit status 3") {
 				t.Fatalf("%s: err = %v", what, err)
 			}
-			if npmPresent(h, "/usr/local/bin/tend-npm-fail") {
-				t.Fatalf("%s: %s", what, h.sh("ls -l /usr/local/bin/tend-npm-fail"))
+			if npmPresent(h, s.bin+"/tend-npm-fail") {
+				t.Fatalf("%s: %s", what, s.run("ls -l "+s.bin+"/tend-npm-fail"))
 			}
 			if got := summary(h.plan(fail)); got != "npm_package.fail:create" {
 				t.Fatalf("%s: next plan: %s", what, got)
 			}
 		}
 
-		h.fixture("mkdir -p "+nm+"/tend-npm-fail", "rm -rf "+nm+"/tend-npm-fail /usr/local/bin/tend-npm-fail")
+		s.fixture("mkdir -p "+nm+"/tend-npm-fail", "rm -rf "+nm+"/tend-npm-fail "+s.bin+"/tend-npm-fail")
 		fails("over an empty directory")
-		if got := h.sh("ls -A " + nm + "/tend-npm-fail"); got != "" {
+		if got := s.run("ls -A " + nm + "/tend-npm-fail"); got != "" {
 			t.Fatalf("the empty directory holds %q", got)
 		}
-		h.sh("rmdir " + nm + "/tend-npm-fail")
+		s.run("rmdir " + nm + "/tend-npm-fail")
 
-		h.fixture("cd / && for n in tend-npm-fail tend-npm-test; do npm install -g --prefix /usr/local --no-fund --no-audit --no-update-notifier $n@npm:semver@7.6.2 >/dev/null 2>&1 || exit; rm /usr/local/bin/semver; done"+
-			" && ln -s ../lib/node_modules/tend-npm-fail/bin/semver.js /usr/local/bin/semver",
-			"rm -rf "+nm+"/tend-npm-fail "+nm+"/tend-npm-test /usr/local/bin/semver /usr/local/bin/tnt /usr/local/bin/tend-npm-test")
+		s.fixture("for n in tend-npm-fail tend-npm-test; do npm install -g --prefix "+s.prefix+" --no-fund --no-audit --no-update-notifier $n@npm:semver@7.6.2 >/dev/null 2>&1 || exit; rm "+s.bin+"/semver; done"+
+			" && ln -s ../lib/node_modules/tend-npm-fail/bin/semver.js "+s.bin+"/semver",
+			"rm -rf "+nm+"/tend-npm-fail "+nm+"/tend-npm-test "+s.bin+"/semver "+s.bin+"/tnt "+s.bin+"/tend-npm-test")
 		fails("over an alias")
-		if got := h.sh("/usr/local/bin/semver 1.2.3"); got != "1.2.3\n" {
+		if got := s.run(s.bin + "/semver 1.2.3"); got != "1.2.3\n" {
 			t.Fatalf("the alias's command: %q", got)
 		}
 
-		h.sh("ln -sfn ../lib/node_modules/tend-npm-test/bin/semver.js /usr/local/bin/semver")
+		s.run("ln -sfn ../lib/node_modules/tend-npm-test/bin/semver.js " + s.bin + "/semver")
 		if got := summary(h.apply(h.graph(`
 npm_package "tool" {
   name    = "tend-npm-test"
   version = "2.0.0"
-  source  = "` + npmFiles + `/tend-npm-test-2.0.0.tgz"
+  source  = "` + npmFiles + `/tend-npm-test-2.0.0.tgz"` + s.attr() + `
 }`))); got != "npm_package.tool:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("/usr/local/bin/tnt"); got != "2.0.0\n" || npmPresent(h, "/usr/local/bin/semver") {
-			t.Fatalf("tnt: %q; %s", got, h.sh("ls -l /usr/local/bin"))
+		if got := s.run(s.bin + "/tnt"); got != "2.0.0\n" || npmPresent(h, s.bin+"/semver") {
+			t.Fatalf("tnt: %q; %s", got, s.run("ls -l "+s.bin))
 		}
 		h.apply(h.graph(""))
-		if npmPresent(h, nm+"/tend-npm-test") || npmPresent(h, "/usr/local/bin/tnt") {
-			t.Fatal(h.sh("ls -l /usr/local/bin " + nm))
+		if npmPresent(h, nm+"/tend-npm-test") || npmPresent(h, s.bin+"/tnt") {
+			t.Fatal(s.run("ls -l " + s.bin + " " + nm))
 		}
 	})
 }
 
 func TestNpmPackageErrors(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
+		s := mainScope(h)
 		npmTarballs(h)
-		const dir = "/usr/local/lib/node_modules/semver"
+		dir := s.prefix + "/lib/node_modules/semver"
 		fails := func(g *graph.Graph, want string) {
 			t.Helper()
 			err := npmApplyErr(h, g)
@@ -479,31 +490,38 @@ func TestNpmPackageErrors(t *testing.T) {
 			}
 		}
 
+		if h.mac {
+			// Root does not run Homebrew's npm.
+			fails(npmSemver(everyScope(h), ""), `root has no npm: tend runs nothing from Homebrew's directories as root, because a user can change what is in them. Set user, such as user = host.user, and install npm for that user first, with brew_package "node" in depends_on`)
+		}
+
 		// npm's own errors: a package or a version the registry lacks.
 		fails(h.graph(`
 npm_package "missing" {
-  name = "tend-npm-no-such-package-4f1c"
+  name = "tend-npm-no-such-package-4f1c"`+s.attr()+`
 }`), "E404")
-		fails(npmSemver(h, "99.99.99"), "ETARGET")
+		fails(npmSemver(s, "99.99.99"), "ETARGET")
 		if npmPresent(h, dir) {
 			t.Fatal("semver is left")
 		}
 
 		// A command another file holds: npm refuses, and the file stays.
-		h.fixture("printf keep > /usr/local/bin/semver", "rm -f /usr/local/bin/semver")
-		fails(npmSemver(h, "7.6.3"), "EEXIST")
-		if got := h.sh("cat /usr/local/bin/semver"); got != "keep" || npmPresent(h, dir) {
-			t.Fatalf("/usr/local/bin/semver: %q", got)
+		s.fixture("mkdir -p "+s.bin+" && printf keep > "+s.bin+"/semver", "rm -f "+s.bin+"/semver")
+		fails(npmSemver(s, "7.6.3"), "EEXIST")
+		if got := s.run("cat " + s.bin + "/semver"); got != "keep" || npmPresent(h, dir) {
+			t.Fatalf("%s/semver: %q", s.bin, got)
 		}
-		h.sh("rm /usr/local/bin/semver")
+		s.run("rm " + s.bin + "/semver")
 
 		// A user without a home, or no user at all.
-		h.fixture("useradd -r -M -d /home/tend-svc tend-svc", "userdel tend-svc")
-		fails(h.graph(`
+		if !h.mac {
+			h.fixture("useradd -r -M -d /home/tend-svc tend-svc", "userdel tend-svc")
+			fails(h.graph(`
 npm_package "svc" {
   name = "semver"
   user = "tend-svc"
 }`), "home directory /home/tend-svc of tend-svc does not exist: create it first, with a directory resource in depends_on")
+		}
 		fails(h.graph(`
 npm_package "nobody" {
   name = "semver"
@@ -512,26 +530,26 @@ npm_package "nobody" {
 
 		// An alias under the name is not the package: it is created, not
 		// adopted, and replaces the alias.
-		h.fixture("cd / && npm install -g --prefix /usr/local semver@npm:is-number@7.0.0 >/dev/null 2>&1",
-			"cd / && npm uninstall -g --prefix /usr/local semver >/dev/null 2>&1")
-		if got := summary(h.apply(npmSemver(h, "7.6.3"))); got != "npm_package.semver:create" {
+		s.fixture("npm install -g --prefix "+s.prefix+" semver@npm:is-number@7.0.0 >/dev/null 2>&1",
+			"npm uninstall -g --prefix "+s.prefix+" semver >/dev/null 2>&1")
+		if got := summary(h.apply(npmSemver(s, "7.6.3"))); got != "npm_package.semver:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("/usr/local/bin/semver 1.2.3"); got != "1.2.3\n" || npmVersion(h, dir) != "7.6.3" {
+		if got := s.run(s.bin + "/semver 1.2.3"); got != "1.2.3\n" || npmVersion(s, dir) != "7.6.3" {
 			t.Fatalf("semver: %q", got)
 		}
 
 		// A package npm link made fails the plan.
-		h.fixture("ln -s "+npmFiles+"/src/tend-npm-test-1.0.0/package /usr/local/lib/node_modules/tend-npm-test",
-			"rm -f /usr/local/lib/node_modules/tend-npm-test")
+		s.fixture("ln -s "+npmFiles+"/src/tend-npm-test-1.0.0/package "+s.prefix+"/lib/node_modules/tend-npm-test",
+			"rm -f "+s.prefix+"/lib/node_modules/tend-npm-test")
 		linked := h.graph(`
 npm_package "linked" {
-  name = "tend-npm-test"
+  name = "tend-npm-test"` + s.attr() + `
 }`)
-		if _, err := h.target.Plan(context.Background(), linked); err == nil || !strings.Contains(err.Error(), "/usr/local/lib/node_modules/tend-npm-test is a link made by npm link: tend manages installed packages only") {
+		if _, err := h.target.Plan(context.Background(), linked); err == nil || !strings.Contains(err.Error(), s.prefix+"/lib/node_modules/tend-npm-test is a link made by npm link: tend manages installed packages only") {
 			t.Fatalf("plan: %v", err)
 		}
-		h.sh("rm /usr/local/lib/node_modules/tend-npm-test")
+		s.run("rm " + s.prefix + "/lib/node_modules/tend-npm-test")
 	})
 }
 
@@ -595,7 +613,7 @@ func TestNpmPackageNeedsNpm7(t *testing.T) {
 			t.Skip("needs an EL8 container (TEND_E2E_IMAGES=rockylinux/rockylinux:8): its default nodejs stream has npm 6")
 		}
 		h.install("nodejs", "npm")
-		err := npmApplyErr(h, npmSemver(h, "7.6.3"))
+		err := npmApplyErr(h, npmSemver(everyScope(h), "7.6.3"))
 		if err == nil || !strings.Contains(err.Error(), "npm 6.14.11 is too old: npm_package needs 7 or later") {
 			t.Fatalf("err = %v", err)
 		}
@@ -635,26 +653,27 @@ func npmChg(h *host) {
 // takes the link of a command only the failed version has, which npm 6 to 10
 // leave.
 func TestNpmPackageFailedChange(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
+		s := mainScope(h)
 		npmChg(h)
-		const nm = "/usr/local/lib/node_modules"
-		const dir = nm + "/tend-npm-chg"
+		nm := s.prefix + "/lib/node_modules"
+		dir := nm + "/tend-npm-chg"
 		cfg := func(version, tarball string) *graph.Graph {
 			return h.graph(`
 npm_package "chg" {
   name    = "tend-npm-chg"
   version = "` + version + `"
-  source  = "` + npmFiles + `/tend-npm-chg-` + tarball + `.tgz"
+  source  = "` + npmFiles + `/tend-npm-chg-` + tarball + `.tgz"` + s.attr() + `
 }`)
 		}
 		// asItWas fails the test unless the host has 1.0.0, as before.
 		asItWas := func(what string) {
 			t.Helper()
-			if got := h.sh("/usr/local/bin/tend-npm-chg; readlink /usr/local/bin/tend-npm-chg"); got != "1.0.0\n../lib/node_modules/tend-npm-chg/bin/cmd.js\n" || npmVersion(h, dir) != "1.0.0" {
-				t.Fatalf("%s: %q, version %s", what, got, npmVersion(h, dir))
+			if got := s.run(s.bin + "/tend-npm-chg; readlink " + s.bin + "/tend-npm-chg"); got != "1.0.0\n../lib/node_modules/tend-npm-chg/bin/cmd.js\n" || npmVersion(s, dir) != "1.0.0" {
+				t.Fatalf("%s: %q, version %s", what, got, npmVersion(s, dir))
 			}
-			npmLabels(h, dir, "/usr/local/bin/tend-npm-chg")
+			npmLabels(h, dir, s.bin+"/tend-npm-chg")
 		}
 		fails := func(g *graph.Graph, action, want string) {
 			t.Helper()
@@ -667,8 +686,8 @@ npm_package "chg" {
 		}
 
 		// Installed by hand from a tarball.
-		h.fixture("cd / && npm install -g --prefix /usr/local --no-fund --no-audit --no-update-notifier "+npmFiles+"/tend-npm-chg-1.0.0.tgz >/dev/null 2>&1",
-			"rm -rf "+dir+" /usr/local/bin/tend-npm-chg /usr/local/bin/tend-npm-chg-new")
+		s.fixture("npm install -g --prefix "+s.prefix+" --no-fund --no-audit --no-update-notifier "+npmFiles+"/tend-npm-chg-1.0.0.tgz >/dev/null 2>&1",
+			"rm -rf "+dir+" "+s.bin+"/tend-npm-chg "+s.bin+"/tend-npm-chg-new")
 		fails(cfg("3.0.0", "3.0.0"), "create(adopt)", "npm: exit status 3")
 		asItWas("a failed adoption")
 		if got := summary(h.apply(cfg("1.0.0", "1.0.0"))); got != "npm_package.chg:create(adopt)" {
@@ -696,7 +715,7 @@ npm_package "chg" {
   name         = "tend-npm-chg"
   version      = "1.0.0"
   source       = "` + npmFiles + `/tend-npm-chg-1.0.0.tgz"
-  triggered_by = [file.build]
+  triggered_by = [file.build]` + s.attr() + `
 }`)
 		}
 		h.apply(withBuild("1"))
@@ -707,8 +726,8 @@ npm_package "chg" {
 		asItWas("a failed trigger")
 
 		h.apply(h.graph(removed("npm_package.chg", "delete")))
-		if npmPresent(h, dir) || npmPresent(h, "/usr/local/bin/tend-npm-chg") || npmPresent(h, "/usr/local/bin/tend-npm-chg-new") {
-			t.Fatal(h.sh("ls -l /usr/local/bin " + nm))
+		if npmPresent(h, dir) || npmPresent(h, s.bin+"/tend-npm-chg") || npmPresent(h, s.bin+"/tend-npm-chg-new") {
+			t.Fatal(s.run("ls -l " + s.bin + " " + nm))
 		}
 	})
 }
@@ -717,24 +736,25 @@ npm_package "chg" {
 // name, where it reads as absent and no removal would find it, so a failed
 // update takes it away.
 func TestNpmPackageSourceOfAnotherPackage(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
+		s := mainScope(h)
 		npmChg(h)
-		const dir = "/usr/local/lib/node_modules/tend-npm-chg"
+		dir := s.prefix + "/lib/node_modules/tend-npm-chg"
 		cfg := func(tarball string) *graph.Graph {
 			return h.graph(`
 npm_package "chg" {
   name   = "tend-npm-chg"
-  source = "` + npmFiles + `/` + tarball + `.tgz"
+  source = "` + npmFiles + `/` + tarball + `.tgz"` + s.attr() + `
 }`)
 		}
 		h.apply(cfg("tend-npm-chg-1.0.0"))
-		h.sh("rm /usr/local/bin/tend-npm-chg") // so that there is something to do
+		s.run("rm " + s.bin + "/tend-npm-chg") // so that there is something to do
 		if err := npmApplyErr(h, cfg("tend-npm-test-1.0.0")); err == nil || !strings.Contains(err.Error(), "tend-npm-test-1.0.0.tgz holds package tend-npm-test, not tend-npm-chg") {
 			t.Fatalf("err = %v", err)
 		}
 		h.apply(h.graph(""))
-		for _, p := range []string{dir, "/usr/local/bin/tend-npm-chg", "/usr/local/bin/tend-npm-test", "/usr/local/bin/tnt"} {
+		for _, p := range []string{dir, s.bin + "/tend-npm-chg", s.bin + "/tend-npm-test", s.bin + "/tnt"} {
 			if npmPresent(h, p) {
 				t.Fatalf("%s is left", p)
 			}
@@ -745,19 +765,20 @@ npm_package "chg" {
 // npm uninstall deletes whatever is at the names of a package's commands. A
 // program a person put there, or another package's command, stays.
 func TestNpmPackageRemovalKeepsForeignCommands(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
 		npmTarballs(h)
-		h.user("tester")
-		for user, prefix := range map[string]string{"": "/usr/local", "tester": "/home/tester/.local"} {
+		scopes := bothScopes(h)
+		for _, s := range scopes {
+			prefix := s.prefix
 			bin := prefix + "/bin"
 			h.apply(h.graph(`
 npm_package "tool" {
   name   = "tend-npm-test"
-  user   = "` + user + `"
+  user   = "` + s.user + `"
   source = "` + npmFiles + `/tend-npm-test-1.0.0.tgz"
 }`))
-			h.fixture("rm "+bin+"/tend-npm-test "+bin+"/tnt && printf mine > "+bin+"/tend-npm-test && chmod 700 "+bin+"/tend-npm-test && ln -s /usr/bin/env "+bin+"/tnt",
+			s.fixture("rm "+bin+"/tend-npm-test "+bin+"/tnt && printf mine > "+bin+"/tend-npm-test && chmod 700 "+bin+"/tend-npm-test && ln -s /usr/bin/env "+bin+"/tnt",
 				"rm -f "+bin+"/tend-npm-test "+bin+"/tnt")
 			state := "stat -c '%i %a %U %C' " + bin + "/tend-npm-test " + bin + "/tnt 2>/dev/null || stat -c '%i %a %U' " + bin + "/tend-npm-test " + bin + "/tnt"
 			before := h.sh(state)
@@ -776,11 +797,12 @@ npm_package "tool" {
 // npm, run as them, follows it. One that leads out of the home fails the
 // plan: tend works there as root.
 func TestNpmPackageLinkedLocal(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
 		h.user("tend-vlink")
-		const home = "/home/tend-vlink"
-		const real = home + "/dot-local"
+		s := userScope(h, "tend-vlink")
+		home := h.home("tend-vlink")
+		real := home + "/dot-local"
 		h.sh("mkdir " + real + " && ln -s " + real + " " + home + "/.local && chown -h tend-vlink: " + real + " " + home + "/.local")
 		cfg := func(version string) *graph.Graph {
 			return h.graph(`
@@ -793,7 +815,7 @@ npm_package "semver" {
 		if got := summary(h.apply(cfg("7.6.2"))); got != "npm_package.semver:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh(home + "/.local/bin/semver 1.2.3; readlink " + home + "/.local; stat -c %U " + real + "/lib/node_modules/semver " + real + "/bin/semver | sort -u"); got != "1.2.3\n"+real+"\ntend-vlink\n" {
+		if got := s.run(home + "/.local/bin/semver 1.2.3; readlink " + home + "/.local; stat -c %U " + real + "/lib/node_modules/semver " + real + "/bin/semver | sort -u"); got != "1.2.3\n"+real+"\ntend-vlink\n" {
 			t.Fatalf("installed: %q", got)
 		}
 		// A removed command is drift; the apply links it again.
@@ -806,7 +828,7 @@ npm_package "semver" {
 		if got := summary(h.apply(cfg("7.6.3"))); got != "npm_package.semver:update" {
 			t.Fatalf("got %s", got)
 		}
-		if npmVersion(h, real+"/lib/node_modules/semver") != "7.6.3" {
+		if npmVersion(s, real+"/lib/node_modules/semver") != "7.6.3" {
 			t.Fatal("not updated")
 		}
 		if got := summary(h.apply(h.graph(""))); got != "npm_package.semver:delete" {
@@ -820,7 +842,7 @@ npm_package "semver" {
 		h.fixture("mkdir -p /var/tmp/tend-npm-out && chown tend-vlink: /var/tmp/tend-npm-out", "rm -rf /var/tmp/tend-npm-out")
 		h.sh("ln -sfn /var/tmp/tend-npm-out " + home + "/.local")
 		_, err := h.target.Plan(context.Background(), cfg("7.6.3"))
-		const want = home + "/.local/lib/node_modules leads outside " + home + ": tend follows only links that stay inside the home"
+		want := home + "/.local/lib/node_modules leads outside " + home + ": tend follows only links that stay inside the home"
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("plan: %v", err)
 		}
@@ -830,27 +852,28 @@ npm_package "semver" {
 // Read runs as root in a user's home: a package.json the user links to a
 // file out of it, which only root can read, fails the plan, unread.
 func TestNpmPackageUserLinkOutOfHome(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
-		h.user("tester")
-		const pkg = "/home/tester/.local/lib/node_modules/semver/package.json"
+		h.user("tend-tester")
+		pkg := h.home("tend-tester") + "/.local/lib/node_modules/semver/package.json"
 		cfg := h.graph(`
 npm_package "semver" {
   name    = "semver"
-  user    = "tester"
+  user    = "tend-tester"
   version = "7.6.3"
 }`)
 		h.apply(cfg)
-		h.fixture(`printf '{"name":"semver","version":"6.6.6-rootonly"}' > /root/tend-npm-secret.json && chmod 600 /root/tend-npm-secret.json`, "rm -f /root/tend-npm-secret.json")
-		h.as("tester", "cp "+pkg+" "+pkg+".keep && ln -sf /root/tend-npm-secret.json "+pkg)
+		secret := h.home("root") + "/tend-npm-secret.json"
+		h.fixture(`printf '{"name":"semver","version":"6.6.6-rootonly"}' > `+secret+" && chmod 600 "+secret, "rm -f "+secret)
+		h.as("tend-tester", "cp "+pkg+" "+pkg+".keep && ln -sf "+secret+" "+pkg)
 		_, err := h.target.Plan(context.Background(), cfg)
-		const want = pkg + " leads outside /home/tester: tend follows only relative links inside the home"
+		want := pkg + " leads outside " + h.home("tend-tester") + ": tend follows only relative links inside the home"
 		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "rootonly") {
 			t.Fatalf("plan: %v", err)
 		}
 		// coreutils 8's mv (EL8, EL9, Ubuntu 22.04) looks at its destination
-		// first, here a link to a file tester may not read.
-		h.as("tester", "rm "+pkg+" && mv "+pkg+".keep "+pkg)
+		// first, here a link to a file the user may not read.
+		h.as("tend-tester", "rm "+pkg+" && mv "+pkg+".keep "+pkg)
 		h.apply(h.graph(""))
 	})
 }
@@ -864,6 +887,7 @@ func npmKill(h *host) {
 	const bin = `{"tend-npm-kill":"bin/cmd.js"}`
 	kill := `test -e ` + npmFiles + `/armed || exit 0
 rm -f ` + npmFiles + `/armed
+if ! test -d /proc; then exec pkill -9 -a -f 'npm instal[l]'; fi
 for p in /proc/[0-9]*; do
   if tr '\000' ' ' < $p/cmdline 2>/dev/null | grep -q 'npm instal[l]'; then kill -9 ${p#/proc/}; fi
 done
@@ -882,18 +906,19 @@ done
 // and the removal go ahead, and leave nothing hidden. Also behind a linked
 // ~/.local, whose real path npm names the hidden copy after.
 func TestNpmPackageNpmKilled(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
 		npmKill(h)
-		h.user("tester")
-		h.as("tester", "mkdir dot-local && ln -s dot-local .local")
-		for user, prefix := range map[string]string{"": "/usr/local", "tester": "/home/tester/.local"} {
+		scopes := bothScopes(h)
+		h.as("tend-tester", "mkdir dot-local && ln -s dot-local .local")
+		for _, s := range scopes {
+			prefix := s.prefix
 			nm := prefix + "/lib/node_modules"
 			cfg := func(version string) *graph.Graph {
 				return h.graph(`
 npm_package "kill" {
   name    = "tend-npm-kill"
-  user    = "` + user + `"
+  user    = "` + s.user + `"
   version = "` + version + `"
   source  = "` + npmFiles + `/tend-npm-kill-` + version + `.tgz"
 }`)
@@ -917,7 +942,7 @@ npm_package "kill" {
 			h.apply(cfg("1.0.0"))
 			killed("2.0.0")
 			h.apply(cfg("2.0.0"))
-			if got := h.sh(prefix + "/bin/tend-npm-kill"); got != "2.0.0\n" || hidden() != "" {
+			if got := s.run(prefix + "/bin/tend-npm-kill"); got != "2.0.0\n" || hidden() != "" {
 				t.Fatalf("%s: tend-npm-kill: %q, hidden: %q", prefix, got, hidden())
 			}
 
@@ -952,25 +977,26 @@ npm_package "kill" {
 // (directories.bin): one deleted by hand is a problem, and a person's
 // program at the path of one stays at removal.
 func TestNpmPackageDirectoriesBin(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
-		h.user("tester")
+		scopes := bothScopes(h)
 		const src = npmFiles + "/src/tend-npm-dir"
 		h.fixture("mkdir -p "+src+"/package/cmds/more && cd "+src+"/package && echo '"+
 			`{"name":"tend-npm-dir","version":"1.0.0","directories":{"bin":"./cmds"}}`+"' > package.json"+
-			` && for f in tend-npm-dir-a more/tend-npm-dir-b .tend-npm-dir-c; do printf '#!/usr/bin/env node\nconsole.log("dir")\n' > cmds/$f && chmod 755 cmds/$f || exit; done`+
+			` && for f in tend-npm-dir-a more/tend-npm-dir-b .tend-npm-dir-c; do printf '#!/usr/bin/env node\nconsole.log("dir")\n' > cmds/$f || exit; done && chmod -R 755 `+src+`/package/cmds`+
 			" && tar -czf "+npmFiles+"/tend-npm-dir-1.0.0.tgz -C "+src+" package", "rm -rf "+npmFiles)
-		for user, prefix := range map[string]string{"": "/usr/local", "tester": "/home/tester/.local"} {
+		for _, s := range scopes {
+			prefix := s.prefix
 			bin := prefix + "/bin"
 			a, b := bin+"/tend-npm-dir-a", bin+"/tend-npm-dir-b"
 			cfg := h.graph(`
 npm_package "dir" {
   name   = "tend-npm-dir"
-  user   = "` + user + `"
+  user   = "` + s.user + `"
   source = "` + npmFiles + `/tend-npm-dir-1.0.0.tgz"
 }`)
 			h.apply(cfg)
-			if got := h.sh("ls -A " + bin + " | grep tend-npm-dir; " + a + "; " + b); got != "tend-npm-dir-a\ntend-npm-dir-b\ndir\ndir\n" {
+			if got := s.run("ls -A " + bin + " | grep tend-npm-dir; " + a + "; " + b); got != "tend-npm-dir-a\ntend-npm-dir-b\ndir\ndir\n" {
 				t.Fatalf("commands: %q", got)
 			}
 			mine := "rm " + b + " && printf mine > " + b
@@ -980,7 +1006,7 @@ npm_package "dir" {
 				t.Fatalf("drift: %+v", p.Drift)
 			}
 			h.apply(cfg)
-			if got := h.sh(a + "; " + b); got != "dir\ndir\n" {
+			if got := s.run(a + "; " + b); got != "dir\ndir\n" {
 				t.Fatalf("commands: %q", got)
 			}
 			h.fixture(mine, "rm -f "+b)
@@ -998,11 +1024,12 @@ npm_package "dir" {
 // linked again, and a command replaced or deleted by hand while the version
 // changes.
 func TestNpmPackageIgnoreChanges(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		npmTool(h)
+		s := mainScope(h)
 		npmTarballs(h)
-		const nm = "/usr/local/lib/node_modules"
-		const bin = "/usr/local/bin"
+		nm := s.prefix + "/lib/node_modules"
+		bin := s.bin
 		cfg := func(name, version, source, ignore, build string) *graph.Graph {
 			if source != "" {
 				source = `source = "` + npmFiles + "/" + source + `"`
@@ -1019,7 +1046,7 @@ npm_package "p" {
   ` + source + `
   lifecycle {
     ignore_changes = ["` + ignore + `"]
-  }
+  }` + s.attr() + `
 }`)
 		}
 		unchanged := func(g *graph.Graph) {
@@ -1039,20 +1066,20 @@ npm_package "p" {
 		// From the registry.
 		semver := func(version, build string) *graph.Graph { return cfg("semver", version, "", "version", build) }
 		h.apply(semver("7.6.3", "1"))
-		npmBy(h, "install semver@7.6.2")
+		s.run(npmBy(s, "install semver@7.6.2"))
 		unchanged(semver("7.6.3", "1"))
-		h.sh("rm " + bin + "/semver")
+		s.run("rm " + bin + "/semver")
 		applies(semver("7.6.3", "1"), update)
-		if got := h.sh(bin + "/semver 1.2.3"); got != "1.2.3\n" || npmVersion(h, nm+"/semver") != "7.6.2" {
-			t.Fatalf("a repair: %q, version %s", got, npmVersion(h, nm+"/semver"))
+		if got := s.run(bin + "/semver 1.2.3"); got != "1.2.3\n" || npmVersion(s, nm+"/semver") != "7.6.2" {
+			t.Fatalf("a repair: %q, version %s", got, npmVersion(s, nm+"/semver"))
 		}
 		applies(semver("7.6.3", "2"), trigger)
-		if v := npmVersion(h, nm+"/semver"); v != "7.6.2" {
+		if v := npmVersion(s, nm+"/semver"); v != "7.6.2" {
 			t.Fatalf("a trigger: version %s", v)
 		}
 		// Changed in the config, it is no longer ignored.
 		applies(semver("7.6.1", "2"), update)
-		if v := npmVersion(h, nm+"/semver"); v != "7.6.1" {
+		if v := npmVersion(s, nm+"/semver"); v != "7.6.1" {
 			t.Fatalf("another version: %s", v)
 		}
 		h.apply(h.graph(""))
@@ -1060,7 +1087,7 @@ npm_package "p" {
 		// From a source, which holds the config's version alone.
 		says := func(want string) {
 			t.Helper()
-			if got := h.sh(bin + "/tnt; " + bin + "/tend-npm-test"); got != want+"\n"+want+"\n" {
+			if got := s.run(bin + "/tnt; " + bin + "/tend-npm-test"); got != want+"\n"+want+"\n" {
 				t.Fatalf("tnt: %q, want %s", got, want)
 			}
 		}
@@ -1068,9 +1095,9 @@ npm_package "p" {
 			return cfg("tend-npm-test", "1.0.0", "tend-npm-test-1.0.0.tgz", "version", build)
 		}
 		h.apply(one("1"))
-		npmBy(h, "install "+npmFiles+"/tend-npm-test-2.0.0.tgz")
+		s.run(npmBy(s, "install "+npmFiles+"/tend-npm-test-2.0.0.tgz"))
 		unchanged(one("1"))
-		h.sh("rm " + bin + "/tnt")
+		s.run("rm " + bin + "/tnt")
 		applies(one("1"), update)
 		says("2.0.0")
 		applies(one("2"), trigger)
@@ -1082,12 +1109,12 @@ npm_package "p" {
 			return cfg("tend-npm-test", version, "tend-npm-test-"+version+".tgz", "problems", build)
 		}
 		h.apply(tool("1.0.0", "1"))
-		h.fixture("rm "+bin+"/tnt "+bin+"/tend-npm-test && printf mine > "+bin+"/tnt", "rm -f "+bin+"/tnt")
+		s.fixture("rm "+bin+"/tnt "+bin+"/tend-npm-test && printf mine > "+bin+"/tnt", "rm -f "+bin+"/tnt")
 		unchanged(tool("1.0.0", "1"))
 		kept := func(what, version string) {
 			t.Helper()
-			if got := h.sh("cat " + bin + "/tnt; ls -A " + bin + " | grep tend || true"); got != "mine" || npmVersion(h, nm+"/tend-npm-test") != version {
-				t.Fatalf("%s: %q, version %s", what, got, npmVersion(h, nm+"/tend-npm-test"))
+			if got := s.run("cat " + bin + "/tnt; ls -A " + bin + " | grep tend || true"); got != "mine" || npmVersion(s, nm+"/tend-npm-test") != version {
+				t.Fatalf("%s: %q, version %s", what, got, npmVersion(s, nm+"/tend-npm-test"))
 			}
 		}
 		applies(tool("2.0.0", "1"), update)
@@ -1095,8 +1122,8 @@ npm_package "p" {
 		applies(tool("2.0.0", "2"), trigger)
 		kept("a trigger", "2.0.0")
 		h.apply(h.graph(""))
-		if npmPresent(h, nm+"/tend-npm-test") || h.sh("cat "+bin+"/tnt") != "mine" {
-			t.Fatal(h.sh("ls -lA " + bin + " " + nm))
+		if npmPresent(h, nm+"/tend-npm-test") || s.run("cat "+bin+"/tnt") != "mine" {
+			t.Fatal(s.run("ls -lA " + bin + " " + nm))
 		}
 	})
 }
