@@ -252,6 +252,27 @@ func (h *host) macTool(program, formula string) {
 	}
 }
 
+// macBrewed lists, one per line, the formulae on the Mac that are there for the
+// tests alone.
+const macBrewed = macRoot + "/brew-installed-by-tests"
+
+// unbrew uninstalls a formula for the time of the test, which macBrewed must
+// name: any other is people's.
+func (h *host) unbrew(formula string) {
+	h.t.Helper()
+	if h.root("grep -qx "+formula+" "+macBrewed).Run() != nil {
+		h.t.Skipf("%s does not say that %s is there for the tests alone", macBrewed, formula)
+	}
+	b := &brewHost{host: h, prefix: "/opt/homebrew"}
+	b.owner = strings.TrimSpace(h.sh("stat -c %U " + b.prefix + "/bin/brew"))
+	dir := h.scratch("unbrew")
+	list := "(cd " + b.prefix + " && ls Cellar opt bin) > " + dir
+	h.fixture(list+"/before", list+"/after; diff "+dir+"/before "+dir+"/after")
+	brew := b.prefix + "/bin/brew "
+	h.fixture(b.asOwner("cd / && "+brew+"uninstall --formula "+formula),
+		b.asOwner("cd / && test -d "+b.prefix+"/Cellar/"+formula+" || "+brew+"install --quiet --formula "+formula+" >/dev/null"))
+}
+
 // TestMacExec takes a command through its life on a Mac: it runs, is changed,
 // and is undone.
 func TestMacExec(t *testing.T) {

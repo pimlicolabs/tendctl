@@ -865,6 +865,40 @@ uv_tool "cowsay" {
 	})
 }
 
+// TestUvToolBrewedUv: Homebrew's uv and the tool in one apply, as the guide for
+// Macs has it, and removed in one, the tool before uv.
+func TestUvToolBrewedUv(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		h.unbrew("uv")
+		h.user("tend-tester")
+		g := h.graph(`
+brew_package "uv" {
+  name = "uv"
+}
+
+uv_tool "ruff" {
+  name       = "ruff"
+  user       = "tend-tester"
+  depends_on = [brew_package.uv]
+}`)
+		if got := summary(h.apply(g)); got != "brew_package.uv:create uv_tool.ruff:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.as("tend-tester", "~/.local/bin/ruff --version"); !strings.HasPrefix(got, "ruff ") {
+			t.Fatalf("ruff: %q", got)
+		}
+		if got := uvToolLine(h, "ruff", false); got == "" {
+			t.Fatal("uv does not list ruff")
+		}
+		if got := summary(h.apply(h.graph(""))); got != "uv_tool.ruff:delete brew_package.uv:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if h.exists(uvProgram(h)) || uvToolPresent(h, h.home("tend-tester")+"/.local/bin/ruff") {
+			t.Fatal("left behind")
+		}
+	})
+}
+
 // TestUvToolPackagedUv: the distribution's uv, whose /etc/uv/uv.toml
 // prefers the system Python and downloads none, as uv_tool's doc says.
 func TestUvToolPackagedUv(t *testing.T) {

@@ -88,6 +88,7 @@ To make a test run on both, give it `anyHost.andMac()` and look for what a Mac d
 | `h.installGit()`, `h.install("ca-certificates")` | the same: the Mac has them |
 | `stat -c '%a %U'`, `sed -i`, `find dir -printf '%P %m'` | the same: `h.sh` understands them on the Mac, stat with `%a %U %G %u %g %s %h %n %i %Y %Z`, find with one directory, `-printf` last and `%p %P %y %m %u %g %U %G %l %s %C@`. The commands of an exec do not have them |
 | `h.install("npm")` | `h.macTool("npm", "node")`: fails the test until a person has installed the formula there. `h.as` finds Homebrew's programs after the system's, `h.sh`, as root, does not |
+| `h.absent("uv")` | `h.unbrew("uv")` uninstalls a formula, and installs it again after the test: only one that `/opt/tend-e2e/brew-installed-by-tests` names, a line each, which a person writes there. Without it the test is skipped |
 | a program for every user, in `/usr/local/bin` | not there: `mainScope(h)` of `language_test.go` is every user on Linux, and `tend-tester` on the Mac |
 | `getent`, `/proc`, `systemctl`, `chattr`, `setfattr` | no: ask `if h.mac` and check it another way, or leave the test on Linux |
 
@@ -103,7 +104,8 @@ caches among their files, which the user cannot remove.
 it, one in a variable or with a slash at its end, and a relative one unless `cd` and `&&` stand
 before it, or the line `cd <directory> || exit`, with which `h.as` starts in the user's home. They
 also refuse to change or delete a user that is not `tend-...`. That catches slips, not everything:
-nothing in a test may touch the login user, the network, `sudo` or what Homebrew has installed.
+nothing in a test may touch the login user, the network, `sudo` or, but for `h.unbrew`, what Homebrew has
+installed.
 A test of Homebrew starts with `brewSetup` ([brew_test.go](brew_test.go)): it makes a tap of
 small packages, `b.brew` runs brew on those alone, and the test fails when anything else of
 Homebrew's changed.
