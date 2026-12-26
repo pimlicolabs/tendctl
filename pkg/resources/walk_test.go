@@ -37,7 +37,7 @@ func entryAt(t *testing.T, path string) *entry {
 // none.
 func opened(t *testing.T, path string) *os.File {
 	t.Helper()
-	f, err := entryAt(t, path).openInode()
+	f, err := entryAt(t, path).open()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,6 +45,10 @@ func opened(t *testing.T, path string) *os.File {
 		t.Cleanup(func() { f.Close() })
 	}
 	return f
+}
+
+func attrCtx() *resource.Ctx {
+	return &resource.Ctx{Context: context.Background()}
 }
 
 func with(path string, do func(f *os.File) error) error {

@@ -107,7 +107,7 @@ func openFileIn(r *os.Root, name, path string) (*os.File, error) {
 		f.Close()
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
-	if err := refuseHardLinksIn(r, fi, path); err != nil {
+	if err := refuseHardLinksIn(r, f, name, path); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -118,15 +118,15 @@ func openFileIn(r *os.Root, name, path string) (*os.File, error) {
 	return f, nil
 }
 
-// refuseHardLinksIn is refuseHardLinks for the file fi at path in r, unless
-// r is root's own, such as /root.
-func refuseHardLinksIn(r *os.Root, fi fs.FileInfo, path string) error {
+// refuseHardLinksIn is refuseHardLinks for the file f, open at name in r, unless
+// r is root's own, such as /root. path names it in errors.
+func refuseHardLinksIn(r *os.Root, f *os.File, name, path string) error {
 	d, err := r.Stat(".")
 	if err != nil {
 		return err
 	}
 	if st := statOf(d); st.Uid != 0 {
-		return refuseHardLinks(fi, path, userName(st.Uid)+" owns "+r.Name())
+		return refuseHardLinks(f, path, userName(st.Uid)+" owns "+r.Name(), func() (fs.FileInfo, error) { return r.Stat(name) })
 	}
 	return nil
 }
@@ -254,7 +254,7 @@ func editFileIn(r *os.Root, name string, create *idMeta, edit func(old []byte) (
 	if err != nil {
 		return false, err
 	}
-	return replaceFileIn(r, target, path, f, create, edit)
+	return replaceFileIn(r, target, path, f, create, nil, edit)
 }
 
 // replaceFileIn is editFileIn's write: f holds open the regular file at
@@ -262,7 +262,11 @@ func editFileIn(r *os.Root, name string, create *idMeta, edit func(old []byte) (
 // edit returns for f's content, as editFileIn describes, through a new
 // file renamed onto it: whatever is at target by then, such as a link, is
 // replaced, never followed. path names the file in errors. f is closed.
-func replaceFileIn(r *os.Root, target, path string, f *os.File, create *idMeta, edit func(old []byte) ([]byte, error)) (created bool, err error) {
+//
+// own, when it is not nil, changes the new file before it is at target, such as
+// its owner: by name, the user whose directory it is in could have a file of
+// root's there by then. The file is then written also when edit changes nothing.
+func replaceFileIn(r *os.Root, target, path string, f *os.File, create *idMeta, own func(*os.File) error, edit func(old []byte) ([]byte, error)) (created bool, err error) {
 	var old []byte
 	var fi os.FileInfo
 	if f == nil {
@@ -274,7 +278,7 @@ func replaceFileIn(r *os.Root, target, path string, f *os.File, create *idMeta, 
 		if fi, err = f.Stat(); err != nil {
 			return false, err
 		}
-		if err := refuseHardLinksIn(r, fi, path); err != nil {
+		if err := refuseHardLinksIn(r, f, target, path); err != nil {
 			return false, err
 		}
 		if old, err = readAllIn(f, path); err != nil {
@@ -285,7 +289,7 @@ func replaceFileIn(r *os.Root, target, path string, f *os.File, create *idMeta, 
 	if err != nil {
 		return false, err
 	}
-	if f != nil && bytes.Equal(old, content) {
+	if f != nil && own == nil && bytes.Equal(old, content) {
 		return false, nil
 	}
 	// As editFile: a lock refuses writes, not edits that change nothing.
@@ -332,6 +336,11 @@ func replaceFileIn(r *os.Root, target, path string, f *os.File, create *idMeta, 
 			return false, err
 		}
 		if err := markCreated(tmp); err != nil {
+			return false, err
+		}
+	}
+	if own != nil {
+		if err := own(tmp); err != nil {
 			return false, err
 		}
 	}

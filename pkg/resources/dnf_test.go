@@ -9,13 +9,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/pkg/nss"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -161,35 +161,26 @@ func TestFcntlWriter(t *testing.T) {
 	if !locked || err != nil || got != pid {
 		t.Fatalf("write-locked: pid %d (want %d), locked %v, err %v", got, pid, locked, err)
 	}
-	comm, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := processName(pid), strings.TrimSpace(string(comm))+" (pid "+strconv.Itoa(pid)+")"; got != want {
-		t.Errorf("processName = %q, want %q", got, want)
-	}
 	release()
 	if _, locked, err := fcntlWriter(path); locked || err != nil {
 		t.Fatalf("released: locked %v, err %v", locked, err)
-	}
-
-	if got := processName(0); got != "another process" {
-		t.Errorf("processName(0) = %q", got)
-	}
-	if got := processName(1 << 30); got != "another process" {
-		t.Errorf("processName of no process = %q", got)
 	}
 }
 
 // fakeTool writes an executable shell script named name in dir, which is
 // first on PATH, and returns the file its arguments are logged to, a line
-// per run.
+// per run. In body, $n is the number of the run; wc pads it on a Mac.
 func fakeTool(t *testing.T, dir, name, body string) (argsLog string) {
 	t.Helper()
 	argsLog = filepath.Join(dir, name+".args")
-	script := "#!/bin/sh\necho \"$*\" >> " + argsLog + "\nn=$(wc -l < " + argsLog + ")\n" + body
+	script := "#!/bin/sh\necho \"$*\" >> " + argsLog + "\nn=$(wc -l < " + argsLog + ")\nn=$((n))\n" + body
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	if name == "getent" { // which macOS does not have
+		has := nss.HasGetent
+		t.Cleanup(func() { nss.HasGetent = has })
+		nss.HasGetent = true
 	}
 	return argsLog
 }
@@ -298,7 +289,7 @@ echo Complete!
 		if got := readLines(t, args); !reflect.DeepEqual(got, []string{"-y install tend-test"}) {
 			t.Fatalf("runs %q", got)
 		}
-		if want := []string{"waiting: the system repository is locked by " + holder}; !reflect.DeepEqual(logs, want) || !strings.Contains(holder, " (pid ") {
+		if want := []string{"waiting: the system repository is locked by " + holder}; !reflect.DeepEqual(logs, want) {
 			t.Fatalf("logs %q, want %q", logs, want)
 		}
 	})

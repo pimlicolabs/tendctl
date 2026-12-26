@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
@@ -37,7 +38,7 @@ type Operations interface {
 }
 
 // Traits are what a type does without a call: it has a trigger action
-// (Triggered) or several (MultiTriggered), what it no longer takes (Retirer),
+// (Triggered) or ones with names (NamedTriggers), what it no longer takes (Retirer),
 // and when its removal runs (DeleteBeforeReplace, DeleteLast).
 type Traits struct {
 	Triggerable         bool              `json:"triggerable"`
@@ -58,6 +59,7 @@ func External(name, doc string, spec, observed reflect.Type, traits Traits, ops 
 	return &Type{
 		Name:         name,
 		Doc:          doc,
+		Systems:      linuxAlone,
 		SpecType:     spec,
 		ObservedType: observed,
 
@@ -103,9 +105,11 @@ func (t *Type) CoreOnly() []string {
 		has  bool
 	}{
 		{"a claimed path", t.ClaimsPath},
+		{"Portable", !slices.Equal(t.Systems, linuxAlone)},
 		{"Batcher", t.createBatch != nil},
 		{"Matcher", t.match != nil},
 		{"Previewer", t.preview != nil},
+		{"Surveyor", t.survey != nil},
 		{"PathKeeper", t.managedPaths != nil},
 		{"FileOwner", t.ownedFiles != nil},
 		{"FileHider", t.hidesFile != nil},

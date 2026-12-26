@@ -16,7 +16,7 @@ type FileSpec struct {
 	Content string `hcl:"content,optional" json:"content,omitempty" doc:"The file's full content, as UTF-8 text. Use file() or templatefile() to read it from the config directory. With neither content nor content_base64, the file is empty."`
 	Mode    string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0644\"."`
 	Owner   string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
-	Group   string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
+	Group   string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\", on macOS \"wheel\"."`
 	// ContentBase64 is decoded by Normalize: bytes() is what is written.
 	ContentBase64 string `hcl:"content_base64,optional" json:"content_base64,omitempty" doc:"The file's full content, base64-encoded, for binary files: use filebase64() to read it from the config directory. Set content or content_base64, not both."`
 	// Sensitive is not observed: it only hides the content in plans.
@@ -25,7 +25,7 @@ type FileSpec struct {
 	Validate string `hcl:"validate,optional" json:"validate,omitempty" doc:"Shell command that must accept new content before it replaces the file; %s in it is the path of the new content, as in \"visudo -cf %s\". Where not only root can write the directory, %s is a copy that has no files beside it: the guide on files, Files in users' homes, has the rules."`
 	// Attributes has no omitempty: null (not managed) and [] (none set)
 	// differ.
-	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags, as chattr sets them: any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The file has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the file, then sets them again, and to remove it."`
+	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags of Linux, as chattr sets them (macOS has none of them): any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The file has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the file, then sets them again, and to remove it."`
 	Absent     bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure no file is at path: one that is there is deleted, whoever made it, and again if it comes back. A directory or symbolic link there is an error. Removing the resource then changes nothing."`
 
 	// decoded holds content_base64's bytes, set by Normalize.
@@ -38,6 +38,12 @@ func (s *FileSpec) bytes() []byte {
 		return s.decoded
 	}
 	return []byte(s.Content)
+}
+
+func (s *FileSpec) HostDefaults(family string) {
+	if s.Group == "" && !s.Absent {
+		s.Group = defaultGroup(family)
+	}
 }
 
 func (s *FileSpec) Normalize() error {
@@ -92,6 +98,8 @@ var File = resource.Define[FileSpec, fileObserved, placed]("file",
 	"A regular file with fixed content. Removing it deletes the file.",
 	true, fileImpl{})
 
+func (fileImpl) Systems() []string { return linuxAndMacOS }
+
 func (fileImpl) ID(s *FileSpec) string { return s.Path }
 
 func (fileImpl) Absent(s *FileSpec) bool { return s.Absent }
@@ -108,6 +116,11 @@ func (fileImpl) OwnedFiles(_ *resource.Ctx, s *FileSpec) ([]string, error) {
 }
 
 func (fileImpl) Read(c *resource.Ctx, s *FileSpec) (fileObserved, bool, error) {
+	if s.Attributes != nil {
+		if err := attributesWork(); err != nil {
+			return fileObserved{}, false, err
+		}
+	}
 	if s.Absent {
 		e, fi, err := unwanted(s.Path, aFile)
 		if err != nil || e == nil {
@@ -239,7 +252,7 @@ func openLive(path string) (*liveFile, error) {
 		return nil, err
 	}
 	l := &liveFile{e: e}
-	if l.f, err = e.openInode(); err == nil && l.f != nil {
+	if l.f, err = e.open(); err == nil && l.f != nil {
 		l.fi, err = l.f.Stat()
 	}
 	if err == nil && (l.fi == nil || !l.fi.Mode().IsRegular()) {
@@ -296,7 +309,7 @@ func (l *liveFile) rewrite(path string, m meta, attrs []string) error {
 	if _, err := l.f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	return l.e.replace(path, l.f, m, attrs, func(*os.File) error { return nil })
+	return l.e.replace(path, l.f, m, attrs, func(*entry) error { return nil })
 }
 
 // refuseOthers is an error when the file is another user's than root and its

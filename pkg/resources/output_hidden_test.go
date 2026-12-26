@@ -32,6 +32,7 @@ func TestOutsideTextHidden(t *testing.T) {
 			return errors.New(strings.ReplaceAll(err.Error(), url, "URL"))
 		}
 	}
+	job := jobState{Loaded: true, props: map[string]string{"state": "spawn scheduled", "program": "/opt/" + token, "last exit code": "78: EX_CONFIG"}}
 	for name, tc := range map[string]struct {
 		fail   func(c *resource.Ctx) error
 		hidden string // the error then
@@ -48,6 +49,18 @@ func TestOutsideTextHidden(t *testing.T) {
 		"the kernel's source": {func(c *resource.Ctx) error {
 			return (&MountSpec{Source: "nas:/x/", Path: "/mnt"}).misnamed(c, &mountInfo{Source: "nas:/" + token})
 		}, `the kernel lists nas:/x/, mounted at /mnt, as (output hidden): write source = "(output hidden)"`, true},
+		"brew's reason": {func(c *resource.Ctx) error { return fakeBrew(t, nil).checkCask(c, "x", true, "no "+token+"\n") },
+			"brew did not install x:\n(output hidden)", true},
+		"another name for a formula": {func(c *resource.Ctx) error {
+			return formulaNamed(c, `{"formulae":[{"full_name":"`+token+`"}]}`, "x")
+		}, `the formula x is called (output hidden) now: write name = "(output hidden)"`, true},
+		"no answer of brew's": {func(c *resource.Ctx) error { return formulaNamed(c, `{"formulae":"`+token+`"}`, "x") },
+			"tend cannot read what brew printed (output hidden)", false},
+		"a tap": {func(c *resource.Ctx) error {
+			return errors.New(brewHint(c, "Error: Refusing to load formula a/b/c from untrusted tap a/"+token+".", "ann"))
+		}, "To let Homebrew load everything in (output hidden), set trust = true on its brew_tap", true},
+		"a job's program": {func(c *resource.Ctx) error { return errors.New(job.failing(c)) },
+			`"(output hidden)" did not start, or ended with 78: EX_CONFIG: is it there, and executable?`, true},
 	} {
 		err := tc.fail(&resource.Ctx{Context: context.Background(), HideOutput: true})
 		if err == nil || err.Error() != tc.hidden {

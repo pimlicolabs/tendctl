@@ -16,6 +16,8 @@ tend reaches the server as the user postgres through its local socket. While non
 
 Removing it drops the database. When that holds tables or large objects, the plan fails until an `on_remove` says `"delete"` or `"forget"`, also when tend created it. tend closes no connections: while some are open, the removal fails and says whose they are, so stop what uses the database first.
 
+Works on Linux.
+
 The type is in the `postgres` [provider](/docs/guides/providers/), which the
 config has to declare.
 

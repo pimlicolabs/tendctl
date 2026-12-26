@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>tend — declarative configuration for Linux hosts</title>
-<meta name="description" content="Declarative, stateful configuration for Linux hosts in HCL. Remove a resource from the config and tend removes it from the host; hand edits show up as drift.">
+<title>tend — declarative configuration for Linux hosts and Macs</title>
+<meta name="description" content="Declarative, stateful configuration for Linux hosts and Macs in HCL. Remove a resource from the config and tend removes it from the host; hand edits show up as drift.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet">
@@ -110,7 +110,7 @@ Plan: 1 to update, 1 to delete, 1 to trigger.</pre>
 <section id="use-cases" style="max-width: 1200px; margin: 0 auto; padding: 104px 32px 40px; display: flex; flex-direction: column; gap: 44px">
 <div style="display: flex; flex-direction: column; gap: 14px; max-width: 680px">
 <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 13px; letter-spacing: 0.04em; color: #2E6B45; text-transform: uppercase">Use cases</p>
-<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 44px; line-height: 1.08; letter-spacing: -0.03em">Wherever a Linux host should match its config.</h2>
+<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-weight: 700; font-size: 44px; line-height: 1.08; letter-spacing: -0.03em">Wherever a host should match its config.</h2>
 <p style="margin: 0; font-size: 18px; line-height: 1.55; color: #4A4E54">Production servers, CI runners, developer machines. Any host where the config should be the whole truth, and every change should show up in a plan first.</p>
 </div>
 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px">
@@ -421,13 +421,13 @@ _, err = t.Apply(ctx, g, plan, <span class="k">func</span>(ev engine.Event) {
 </tr>
 <tr>
 <th scope="row" style="font-weight: 600">Ecosystem</th>
-<td style="background: #F3F8F4">Over 50 built-in types, and providers for Docker and PostgreSQL; Linux with apt or dnf</td>
+<td style="background: #F3F8F4">Over 50 built-in types, and providers for Docker and PostgreSQL; Linux with apt or dnf, and macOS</td>
 <td>Thousands of modules and collections</td>
 <td>Broad set of operations and facts</td>
 </tr>
 <tr>
 <th scope="row" style="font-weight: 600">Best for</th>
-<td style="background: #F3F8F4">Linux hosts kept exactly as written, every change planned first</td>
+<td style="background: #F3F8F4">Linux hosts and Macs kept exactly as written, every change planned first</td>
 <td>Many OSes, network devices, a huge module library</td>
 <td>Teams that want to write Python</td>
 </tr>

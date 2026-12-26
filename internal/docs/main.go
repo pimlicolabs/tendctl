@@ -19,6 +19,7 @@ import (
 
 	"github.com/pimlicolabs/tendctl/internal/cli"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 //go:generate go run .
@@ -63,6 +64,7 @@ func generate() (map[string][]byte, error) {
 		"text":    text,
 		"summary": summary,
 		"split":   split,
+		"systems": systems,
 	}).ParseFS(sources, "templates/*.tmpl")
 	if err != nil {
 		return nil, err
@@ -168,6 +170,15 @@ func split(doc string) []string {
 		out = append(out, rest)
 	}
 	return append([]string{first}, out...)
+}
+
+// systems names the systems a type works on: "Linux and macOS".
+func systems(goos []string) string {
+	var out []string
+	for _, s := range goos {
+		out = append(out, resource.SystemNames[s])
+	}
+	return strings.Join(out, " and ")
 }
 
 // entry documents one fact or function.

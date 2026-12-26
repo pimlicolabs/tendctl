@@ -22,7 +22,10 @@ func TestBoth(t *testing.T) { apply(t, block("a1")+block("a2")+"testdata/repo/*.
 
 func TestA2(t *testing.T) { apply(t, `a2 "x" {}`) }
 
-func TestA3(t *testing.T) { apply(t, `a3 "x" {}`) }
+func TestA3(t *testing.T) {
+	_ = anyHost.andMac()
+	apply(t, `a3 "x" {}`)
+}
 
 func TestA4(t *testing.T) { apply(t, `a4 "x" {}`) }
 

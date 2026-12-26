@@ -14,6 +14,8 @@ A regular file with fixed content.
 
 Removing it deletes the file.
 
+Works on Linux and macOS.
+
 ## Example
 
 ```hcl
@@ -74,7 +76,7 @@ Owning user. Default `"root"`.
 
 ### `group`
 
-Owning group. Default `"root"`.
+Owning group. Default `"root"`, on macOS `"wheel"`.
 
 </Attribute>
 
@@ -106,7 +108,7 @@ Shell command that must accept new content before it replaces the file; `%s` in 
 
 ### `attributes`
 
-Inode flags, as chattr sets them: any of `"immutable"`, `"append_only"`, `"nodump"` and `"noatime"`. The file has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and `append_only` to change the file, then sets them again, and to remove it.
+Inode flags of Linux, as chattr sets them (macOS has none of them): any of `"immutable"`, `"append_only"`, `"nodump"` and `"noatime"`. The file has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and `append_only` to change the file, then sets them again, and to remove it.
 
 </Attribute>
 

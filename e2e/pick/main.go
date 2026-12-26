@@ -1,4 +1,5 @@
-// Command pick prints the e2e tests that a change needs, one name per line:
+// Command pick prints the e2e tests that a change needs, one name per line, with
+// " mac" after it when only the Mac needs to run it:
 //
 //	go run ./e2e/pick                   # this tree against origin/main
 //	go run ./e2e/pick -base HEAD^       # against another commit
@@ -55,15 +56,34 @@ func run(dir, base string) (tests, reasons []string, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	s, err := load(root)
+	s, err := load(root, "linux")
 	if err != nil {
 		return nil, nil, err
 	}
-	changes, err := compare(files)
+	onLinux, err := compare(files, "linux")
 	if err != nil {
 		return nil, nil, err
 	}
-	tests, reasons = s.pick(changes)
+	tests, reasons = s.pick(onLinux)
+
+	// What changed for macOS alone needs the tests that the Mac runs.
+	onMac, err := compare(files, "darwin")
+	if err != nil || slices.Equal(onMac.decls, onLinux.decls) {
+		return tests, reasons, err
+	}
+	if s, err = load(root, "darwin"); err != nil {
+		return nil, nil, err
+	}
+	s.onlyMac()
+	more, why := s.pick(changes{decls: onMac.decls})
+	for _, t := range more {
+		if !slices.Contains(tests, t) {
+			tests = append(tests, t+" mac")
+		}
+	}
+	for _, r := range why {
+		reasons = append(reasons, "on the Mac: "+r)
+	}
 	return tests, reasons, nil
 }
 

@@ -1,7 +1,7 @@
 // Package e2e runs tend against real hosts through the SDK, the same path
-// the CLI takes: containers of every supported distribution, and a sandbox
-// droplet for what containers cannot do. Run with TEND_E2E=1; containers
-// need Docker.
+// the CLI takes: containers of every supported distribution, a sandbox
+// droplet for what containers cannot do, and a Mac. Run with TEND_E2E=1;
+// containers need Docker.
 package e2e
 
 import (
@@ -22,16 +22,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/e2e/mac"
 	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
-var agentBinary string
+// agentBinary is tend for the containers and droplets, and agentBinaries is
+// tend for each platform of the hosts, such as "darwin/arm64".
+var (
+	agentBinary   string
+	agentBinaries map[string]string
+)
 
 // providers are the providers a test's config can declare, built from this
 // repository.
@@ -72,6 +79,15 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 	}
+	if dest := os.Getenv("TEND_E2E_MAC"); dest != "" && !shared {
+		if err := mac.Build(context.Background(), "..", dest, dir); err != nil {
+			panic(err)
+		}
+	}
+	if agentBinaries, err = mac.Binaries(dir); err != nil {
+		panic(err)
+	}
+	agentBinaries["linux/"+runtime.GOARCH] = agentBinary
 	code := m.Run()
 	if !shared {
 		os.RemoveAll(dir)
@@ -99,7 +115,8 @@ func testImages() []string {
 
 // hosts says which hosts a test can run on.
 type hosts struct {
-	// family limits the test to hosts of one family, "debian" or "rhel".
+	// family limits the test to hosts of one family, "debian", "rhel" or
+	// "macos".
 	family string
 	// droplet is set when the test needs a real host, such as for systemd,
 	// the kernel or mounts, which containers do not have.
@@ -113,6 +130,14 @@ type hosts struct {
 	// docker gives the test a container in which Docker is installed, and
 	// runs. Such a test does not run on the droplet.
 	docker bool
+	// mac is set when the test runs on the Mac.
+	mac bool
+}
+
+// andMac are the same Linux hosts, and the Mac.
+func (w hosts) andMac() hosts {
+	w.mac = true
+	return w
 }
 
 var (
@@ -123,26 +148,29 @@ var (
 	dropletToo     = hosts{dropletToo: true}
 	rhelDropletToo = hosts{family: "rhel", dropletToo: true}
 	dockerHosts    = hosts{docker: true}
+	macHosts       = hosts{family: "macos", mac: true}
 )
 
 // onHosts runs fn on every host the test can run on: a container of each
-// test image, in parallel, and the droplet in TEND_E2E_SSH when it is set.
-// Each runs as a subtest named after the image, or "droplet". Without a
-// droplet the tests run beside each other too, as every container is a host of
-// its own: go test's -parallel is the number of containers at once. A docker
-// test shares no droplet, so it always runs beside the others.
+// test image, in parallel, the droplet in TEND_E2E_SSH and the Mac in
+// TEND_E2E_MAC, when they are set. Each runs as a subtest named after the image,
+// or "droplet" or "mac". A test that runs only in containers runs beside the
+// others too, as every container is a host of its own: go test's -parallel is
+// the number of containers at once.
 func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 	t.Helper()
-	if where.docker || os.Getenv("TEND_E2E_SSH") == "" {
+	onDroplet := os.Getenv("TEND_E2E_SSH") != "" && !where.docker && where.family != "macos"
+	onMac := os.Getenv("TEND_E2E_MAC") != "" && where.mac
+	if !onDroplet && !onMac {
 		t.Parallel()
 	}
 	ran := false
 	if os.Getenv("TEND_E2E_LIST") == "1" {
 		// scripts/e2e asks where the test can run, and does not run it.
-		fmt.Printf("onHosts: %s family=%q droplet=%t dropletToo=%t docker=%t\n", t.Name(), where.family, where.droplet, where.dropletToo, where.docker)
+		fmt.Printf("onHosts: %s family=%q droplet=%t dropletToo=%t docker=%t mac=%t\n", t.Name(), where.family, where.droplet, where.dropletToo, where.docker, where.mac)
 		t.SkipNow()
 	}
-	if !where.droplet {
+	if !where.droplet && where.family != "macos" {
 		for _, image := range testImages() {
 			ran = true
 			t.Run(imageName(image), func(t *testing.T) {
@@ -160,7 +188,7 @@ func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 			})
 		}
 	}
-	if os.Getenv("TEND_E2E_SSH") != "" && !where.docker {
+	if onDroplet {
 		ran = true
 		// Not parallel: tests on the droplet share its state.
 		t.Run("droplet", func(t *testing.T) {
@@ -171,8 +199,12 @@ func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 			fn(t, h)
 		})
 	}
+	if onMac {
+		ran = true
+		t.Run("mac", func(t *testing.T) { fn(t, newMacHost(t)) })
+	}
 	if !ran {
-		t.Skip("no host to run on: set TEND_E2E_SSH to a sandbox droplet, or TEND_E2E_IMAGES")
+		t.Skip("no host to run on: set TEND_E2E_SSH to a sandbox droplet, TEND_E2E_MAC to a Mac, or TEND_E2E_IMAGES")
 	}
 }
 
@@ -182,8 +214,8 @@ func imageName(image string) string {
 	return strings.ReplaceAll(path.Base(image), ":", "-")
 }
 
-// host is a host under test: a throwaway container, or a sandbox droplet
-// reached over SSH.
+// host is a host under test: a throwaway container, or a sandbox droplet or
+// the Mac, reached over SSH.
 type host struct {
 	t      *testing.T
 	target target.Target
@@ -192,9 +224,14 @@ type host struct {
 	family string
 	// root builds a command that runs a shell command as root on the host.
 	root func(command string) *exec.Cmd
-	// shared is set for a droplet, which outlives the test: everything the
-	// test applied, and the fixtures it made, are removed afterwards.
+	// login does so as the login user, on the Mac only.
+	login func(command string) *exec.Cmd
+	// shared is set for a droplet and the Mac, which outlive the test:
+	// everything the test applied, and the fixtures it made, are removed
+	// afterwards.
 	shared bool
+	// mac is set for the Mac.
+	mac bool
 	// undo holds the commands that remove fixtures, in the order made.
 	undo []string
 }
@@ -215,7 +252,7 @@ func newHost(t *testing.T, image string, args ...string) *host {
 		t: t,
 		target: &target.Remote{
 			Transport: &target.Docker{Container: name},
-			Binary:    target.SelfBinary(map[string]string{"linux/" + runtime.GOARCH: agentBinary}),
+			Binary:    target.SelfBinary(agentBinaries),
 			Providers: providers,
 		},
 		root: func(command string) *exec.Cmd {
@@ -260,21 +297,7 @@ func newSSHHost(t *testing.T) *host {
 	t.Cleanup(func() {
 		// h.target as it is now: reboot replaces the first one.
 		defer h.target.Close()
-		g := h.graph("")
-		p, err := h.target.Plan(context.Background(), g)
-		if err == nil && len(p.Problems) > 0 {
-			// What the test adopted is its fixtures': their undo removes it.
-			for _, pr := range p.Problems {
-				g.Removed = append(g.Removed, graph.Removed{From: pr.Address, OnRemove: graph.OnRemoveForget})
-			}
-			p, err = h.target.Plan(context.Background(), g)
-		}
-		if err == nil {
-			_, err = h.target.Apply(context.Background(), g, p, nil)
-		}
-		if err != nil {
-			t.Errorf("remove what the test applied: %v", err)
-		}
+		h.removeApplied()
 		for _, cmd := range slices.Backward(h.undo) {
 			if out, err := h.try(cmd); err != nil {
 				t.Errorf("remove fixture: %s: %v: %s", cmd, err, out)
@@ -285,6 +308,25 @@ func newSSHHost(t *testing.T) *host {
 	return h
 }
 
+// removeApplied removes everything that the test applied and left.
+func (h *host) removeApplied() {
+	g := h.graph("")
+	p, err := h.target.Plan(context.Background(), g)
+	if err == nil && len(p.Problems) > 0 {
+		// What the test adopted is its fixtures': their undo removes it.
+		for _, pr := range p.Problems {
+			g.Removed = append(g.Removed, graph.Removed{From: pr.Address, OnRemove: graph.OnRemoveForget})
+		}
+		p, err = h.target.Plan(context.Background(), g)
+	}
+	if err == nil {
+		_, err = h.target.Apply(context.Background(), g, p, nil)
+	}
+	if err != nil {
+		h.t.Errorf("remove what the test applied: %v", err)
+	}
+}
+
 // sshTarget reaches the droplet in TEND_E2E_SSH, with the ssh options in
 // TEND_E2E_SSH_OPTIONS and the sudo password in TEND_E2E_SUDO_PASSWORD.
 func sshTarget() *target.Remote {
@@ -293,7 +335,7 @@ func sshTarget() *target.Remote {
 			Destination: os.Getenv("TEND_E2E_SSH"),
 			Options:     strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS")),
 		},
-		Binary:       target.SelfBinary(map[string]string{"linux/" + runtime.GOARCH: agentBinary}),
+		Binary:       target.SelfBinary(agentBinaries),
 		SudoPassword: os.Getenv("TEND_E2E_SUDO_PASSWORD"),
 		Providers:    providers,
 	}
@@ -335,28 +377,132 @@ func (h *host) try(cmd string) (string, error) {
 // runs undo, if not empty, once the test's resources are removed.
 func (h *host) fixture(cmd, undo string) {
 	h.t.Helper()
-	if h.shared && undo != "" {
+	if h.mac && undo != "" {
+		h.keepUndo(undo)
+	} else if h.shared && undo != "" {
 		h.undo = append(h.undo, undo)
 	}
 	h.sh(cmd)
 }
 
+// scratch makes an empty directory for the test, as a fixture, and returns its
+// path. It and those above it are root's, and nobody else can write in them. A
+// Mac has no /srv, and none can be made there.
+func (h *host) scratch(name string) string {
+	h.t.Helper()
+	if !regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`).MatchString(name) {
+		h.t.Fatalf("scratch directory %q: use lowercase letters, digits and dashes", name)
+	}
+	dir := "/srv/tend-" + name
+	if h.mac {
+		dir = macRoot + "/" + name
+	}
+	if h.exists(dir) {
+		h.t.Fatalf("%s is there already, and is not this test's", dir)
+	}
+	h.fixture("mkdir -p "+path.Dir(dir)+" && mkdir "+dir, "rm -rf "+dir)
+	return dir
+}
+
+// home is the home directory of root, or of a user that h.user made.
+func (h *host) home(user string) string {
+	switch {
+	case user == "root" && h.mac:
+		return "/var/root"
+	case user == "root":
+		return "/root"
+	case h.mac:
+		return "/Users/" + user
+	}
+	return "/home/" + user
+}
+
+// stateDir is where tend keeps its state on the host.
+func (h *host) stateDir() string {
+	if h.mac {
+		return mac.StateDir
+	}
+	return state.DefaultDir
+}
+
 // user makes a login user with a home directory, as a fixture. A mailbox that
 // an earlier user of that name left on a shared host goes first: userdel
-// --remove fails on one that is not the user's.
+// --remove fails on one that is not the user's. For a test that runs on the Mac
+// the name starts with "tend-".
 func (h *host) user(name string) {
 	h.t.Helper()
+	if h.mac {
+		h.macUser(name)
+		return
+	}
 	h.fixture("rm -f /var/mail/"+name+" && useradd --create-home --shell /bin/bash "+name, "userdel --remove "+name)
 }
 
+// group is the primary group of root, of daemon, or of a user that h.user made.
+func (h *host) group(user string) string {
+	switch {
+	case !h.mac || user == "daemon":
+		return user
+	case user == "root":
+		return "wheel"
+	}
+	return "staff"
+}
+
 // as runs a shell command as a user, in a login shell from their home, and
-// returns its output.
+// returns its output. On the Mac it finds Homebrew's programs, after the system's,
+// as the commands do that tend runs as such a user.
 func (h *host) as(user, cmd string) string {
 	h.t.Helper()
+	return h.sh(h.su(user, cmd))
+}
+
+// su is the command by which root runs a shell command as as does.
+func (h *host) su(user, cmd string) string {
+	h.t.Helper()
+	if h.mac {
+		// The cd says to the check of commands whose directory it is. It is a
+		// command of its own: a cmd that ends in & is alone in the background.
+		in := "cd " + h.home(user) + " || exit\n"
+		if user != "root" {
+			in += "PATH=$PATH:/opt/homebrew/bin\n"
+		}
+		return "su -l " + user + " -c " + quote("exec /bin/sh -c "+quote(in+macTools+cmd))
+	}
 	if h.root("command -v su").Run() != nil {
 		h.install("util-linux") // the fedora image has only util-linux-core
 	}
-	return h.sh("su -l -s /bin/sh " + user + " -c " + quote(cmd))
+	return "su -l -s /bin/sh " + user + " -c " + quote(cmd)
+}
+
+// allow lets the user daemon do more with path through an ACL: read a file, or
+// write everything that is made in a directory from then on.
+func (h *host) allow(path string, inherit bool) {
+	h.t.Helper()
+	switch {
+	case h.mac && inherit:
+		h.sh("chmod +a 'daemon allow read,write,execute,file_inherit,directory_inherit,only_inherit' " + path)
+	case h.mac:
+		h.sh("chmod +a 'daemon allow read' " + path)
+	default:
+		if h.root("command -v setfacl").Run() != nil {
+			h.install("acl")
+		}
+		if inherit {
+			h.sh("setfacl -d -m u:daemon:rwx " + path)
+		} else {
+			h.sh("setfacl -m u:daemon:r " + path)
+		}
+	}
+}
+
+// acl is the ACL of path, with a line that names daemon when allow gave it one.
+func (h *host) acl(path string) string {
+	h.t.Helper()
+	if h.mac {
+		return h.sh("ls -lde " + path + " | tail -n +2")
+	}
+	return h.sh("getfacl -cp " + path)
 }
 
 // quote quotes s for sh.
@@ -364,10 +510,23 @@ func quote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// macHas are the packages whose programs or files macOS brings itself, or Apple's
+// command line tools.
+var macHas = []string{"ca-certificates", "git"}
+
 // install installs packages with the host's package manager, outside tend.
-// They stay installed on a shared host.
+// They stay installed on a shared host. On the Mac it installs nothing: there a
+// test can only ask for what macOS has.
 func (h *host) install(pkgs ...string) {
 	h.t.Helper()
+	if h.mac {
+		for _, p := range pkgs {
+			if !slices.Contains(macHas, p) {
+				h.t.Fatalf("no test installs %s on the Mac", p)
+			}
+		}
+		return
+	}
 	list := strings.Join(pkgs, " ")
 	switch h.family {
 	case "debian":
@@ -422,10 +581,13 @@ func (h *host) absent(pkgs ...string) {
 
 // reboot reboots the droplet and waits until it is back: ssh answers with
 // a new boot ID, cloud-init has finished, and the facts are read again.
-// Containers do not boot: on one, reboot skips the test. Fixtures made
-// before it are still undone after the test.
+// Containers do not boot: on one, reboot skips the test. The Mac is never
+// rebooted. Fixtures made before it are still undone after the test.
 func (h *host) reboot() {
 	h.t.Helper()
+	if h.mac {
+		h.t.Fatal("no test reboots the Mac")
+	}
 	if !h.shared {
 		h.t.Skip("rebooting needs a droplet")
 	}
@@ -506,6 +668,9 @@ func (h *host) policyModule(name, cil string) {
 // for what they use.
 func (h *host) daemon(unit, cmd string) {
 	h.t.Helper()
+	if h.mac {
+		h.t.Fatal("a Mac has no systemd: h.daemon is for Linux")
+	}
 	if h.root("test -d /run/systemd/system").Run() == nil {
 		var undo []string
 		if h.root("systemctl -q is-enabled "+unit).Run() != nil {
@@ -632,7 +797,7 @@ func summary(p *engine.Plan) string {
 }
 
 func TestFileLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cfg := func(content, mode string) *graph.Graph {
 			return h.graph(`
 file "f" {
@@ -673,14 +838,14 @@ file "f" {
 }
 
 func TestAdoptedFile(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
-		h.fixture("printf original > /etc/adopted && chmod 0604 /etc/adopted", "rm -f /etc/adopted")
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
+		h.fixture("printf original > /etc/tend-adopted && chmod 0604 /etc/tend-adopted", "rm -f /etc/tend-adopted")
 		if h.selinux() {
-			h.sh("chcon -t net_conf_t /etc/adopted")
+			h.sh("chcon -t net_conf_t /etc/tend-adopted")
 		}
 		g := h.graph(`
 file "f" {
-  path    = "/etc/adopted"
+  path    = "/etc/tend-adopted"
   content = "managed"
 }`)
 		if got := summary(h.apply(g)); got != "file.f:create(adopt)" {
@@ -688,12 +853,12 @@ file "f" {
 		}
 		managed := func() {
 			t.Helper()
-			if got := h.sh("stat -c %a /etc/adopted; cat /etc/adopted"); got != "644\nmanaged" {
+			if got := h.sh("stat -c %a /etc/tend-adopted; cat /etc/tend-adopted"); got != "644\nmanaged" {
 				t.Fatalf("file: %q", got)
 			}
 			// The file keeps its own SELinux label, not its directory's.
-			if h.selinux() && !strings.Contains(h.sh("stat -c %C /etc/adopted"), ":net_conf_t:") {
-				t.Fatalf("label lost: %s", h.sh("stat -c %C /etc/adopted"))
+			if h.selinux() && !strings.Contains(h.sh("stat -c %C /etc/tend-adopted"), ":net_conf_t:") {
+				t.Fatalf("label lost: %s", h.sh("stat -c %C /etc/tend-adopted"))
 			}
 		}
 		managed()
@@ -711,109 +876,111 @@ file "f" {
 		if got := summary(h.apply(h.graph(removed("file.f", "delete")))); got != "file.f:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if h.exists("/etc/adopted") {
+		if h.exists("/etc/tend-adopted") {
 			t.Fatal("not deleted")
 		}
 	})
 }
 
 func TestAdoptedDirectory(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("mkdir -p /srv/adopted/sub && chmod 0700 /srv/adopted && touch /srv/adopted/sub/f", "rm -rf /srv/adopted")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("adopted")
+		h.sh("mkdir " + dir + "/sub && chmod 0700 " + dir + " && touch " + dir + "/sub/f")
 		g := h.graph(`
 directory "d" {
-  path = "/srv/adopted"
+  path = "` + dir + `"
 }`)
 		if got := summary(h.apply(g)); got != "directory.d:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
 		h.undecided(h.graph(""), "directory.d")
 		h.apply(h.graph(removed("directory.d", "forget")))
-		if got := h.sh("stat -c %a /srv/adopted; ls /srv/adopted/sub"); got != "755\nf\n" {
+		if got := h.sh("stat -c %a " + dir + "; ls " + dir + "/sub"); got != "755\nf\n" {
 			t.Fatalf("forgotten: %q", got)
 		}
 		h.apply(g)
 		// What another resource manages in it stays.
 		kept := `
 file "kept" {
-  path    = "/srv/adopted/kept"
+  path    = "` + dir + `/kept"
   content = "x"
 }`
 		h.apply(h.graph(kept + `
 directory "d" {
-  path = "/srv/adopted"
+  path = "` + dir + `"
 }`))
 		if got := summary(h.apply(h.graph(kept + removed("directory.d", "delete")))); got != "directory.d:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("ls -A /srv/adopted"); got != "kept\n" {
+		if got := h.sh("ls -A " + dir); got != "kept\n" {
 			t.Fatalf("left: %q", got)
 		}
 	})
 }
 
 func TestDirectoryLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		app := h.scratch("directory") + "/app"
 		g := h.graph(`
 directory "app" {
-  path            = "/opt/app"
+  path            = "` + app + `"
   purge_unmanaged = true
 }
 directory "sub" {
-  path = "/opt/app/sub"
+  path = "` + app + `/sub"
 }
 file "conf" {
-  path    = "/opt/app/sub/conf"
+  path    = "` + app + `/sub/conf"
   content = "x"
 }`)
 		h.apply(g)
-		h.sh("touch /opt/app/stray && mkdir /opt/app/straydir && touch /opt/app/sub/kept")
+		h.sh("touch " + app + "/stray && mkdir " + app + "/straydir && touch " + app + "/sub/kept")
 		p := h.plan(g)
 		if got := summary(p); got != "directory.app:update" {
 			t.Fatalf("got %s", got)
 		}
 		h.apply(g)
-		if h.exists("/opt/app/stray") || h.exists("/opt/app/straydir") {
+		if h.exists(app+"/stray") || h.exists(app+"/straydir") {
 			t.Fatal("unmanaged entries not purged")
 		}
-		if !h.exists("/opt/app/sub/kept") || !h.exists("/opt/app/sub/conf") {
+		if !h.exists(app+"/sub/kept") || !h.exists(app+"/sub/conf") {
 			t.Fatal("purge reached into a managed directory")
 		}
 
 		// Removing everything deletes in dependency order, recursively.
 		h.apply(h.graph(""))
-		if h.exists("/opt/app") {
+		if h.exists(app) {
 			t.Fatal("directory not deleted")
 		}
 	})
 }
 
 func TestDataDirectoryIsForgotten(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("true", "rm -rf /srv/data")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		data := h.scratch("forgotten") + "/data"
 		h.apply(h.graph(`
 directory "data" {
-  path = "/srv/data"
+  path = "` + data + `"
   lifecycle {
     on_remove = "forget"
   }
 }`))
-		h.sh("touch /srv/data/precious")
+		h.sh("touch " + data + "/precious")
 		if got := summary(h.apply(h.graph(""))); got != "directory.data:forget" {
 			t.Fatalf("got %s", got)
 		}
-		if !h.exists("/srv/data/precious") {
+		if !h.exists(data + "/precious") {
 			t.Fatal("forgotten directory was deleted")
 		}
 	})
 }
 
 func TestSymlinkLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("ln -s /etc/hosts /etc/linked", "rm -rf /etc/linked")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.fixture("ln -s /etc/hosts /etc/tend-linked", "rm -rf /etc/tend-linked")
 		g := h.graph(`
 symlink "l" {
-  path   = "/etc/linked"
+  path   = "/etc/tend-linked"
   target = "/etc/hostname"
 }`)
 		if got := summary(h.apply(g)); got != "symlink.l:create(adopt)" {
@@ -821,35 +988,35 @@ symlink "l" {
 		}
 		h.undecided(h.graph(""), "symlink.l")
 		h.apply(h.graph(removed("symlink.l", "forget")))
-		if got := h.sh("readlink /etc/linked"); got != "/etc/hostname\n" {
+		if got := h.sh("readlink /etc/tend-linked"); got != "/etc/hostname\n" {
 			t.Fatalf("forgotten: %q", got)
 		}
 		h.apply(g)
 
 		// Retargeted by hand: drift, which the next apply fixes.
-		h.sh("ln -sfn /etc/hosts /etc/linked")
+		h.sh("ln -sfn /etc/hosts /etc/tend-linked")
 		if p := h.plan(g); !p.HasDrift() || summary(p) != "symlink.l:update" {
 			t.Fatalf("drift not noticed: %+v", p)
 		}
 		h.apply(g)
 		h.apply(h.graph(removed("symlink.l", "delete")))
-		if h.root("test -L /etc/linked").Run() == nil {
+		if h.root("test -L /etc/tend-linked").Run() == nil {
 			t.Fatal("not deleted")
 		}
 
 		// Anything but a link there is refused, and stays.
 		for make, check := range map[string]string{
-			"printf real > /etc/linked":                        "cat /etc/linked",
-			"mkdir /etc/linked && printf real > /etc/linked/f": "cat /etc/linked/f",
+			"printf real > /etc/tend-linked":                             "cat /etc/tend-linked",
+			"mkdir /etc/tend-linked && printf real > /etc/tend-linked/f": "cat /etc/tend-linked/f",
 		} {
 			h.sh(make)
-			if _, err := h.target.Plan(context.Background(), g); err == nil || !strings.Contains(err.Error(), "/etc/linked exists but is not a symbolic link") {
+			if _, err := h.target.Plan(context.Background(), g); err == nil || !strings.Contains(err.Error(), "/etc/tend-linked exists but is not a symbolic link") {
 				t.Fatalf("%s: err = %v", make, err)
 			}
 			if got := h.sh(check); got != "real" {
 				t.Fatalf("%s: %q", make, got)
 			}
-			h.sh("rm -rf /etc/linked")
+			h.sh("rm -rf /etc/tend-linked")
 		}
 	})
 }
@@ -857,9 +1024,8 @@ symlink "l" {
 // TestRemovalKeepsWhatTookItsPlace puts something else by hand where tend
 // made a link, a file and a directory: removing those leaves it.
 func TestRemovalKeepsWhatTookItsPlace(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const dir = "/srv/tend-place"
-		h.fixture("mkdir "+dir, "rm -rf "+dir)
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("place")
 		h.apply(h.graph(`
 symlink "l" {
   path   = "` + dir + `/l"
@@ -941,20 +1107,20 @@ symlink "l" {
 }
 
 func TestReplaceByTypeAtTheSamePath(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.apply(h.graph(`
 file "x" {
-  path    = "/etc/swap"
+  path    = "/etc/tend-swap"
   content = "file"
 }`))
 		if got := summary(h.apply(h.graph(`
 symlink "x" {
-  path   = "/etc/swap"
+  path   = "/etc/tend-swap"
   target = "/etc/hostname"
 }`))); got != "file.x:delete symlink.x:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("readlink /etc/swap"); got != "/etc/hostname\n" {
+		if got := h.sh("readlink /etc/tend-swap"); got != "/etc/hostname\n" {
 			t.Fatalf("link: %q", got)
 		}
 	})
@@ -1037,24 +1203,25 @@ apt_package "coreutils" {
 }
 
 func TestExecLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		marker := h.home("tend-tester") + "/marker"
 		g := h.graph(`
 exec "marker" {
   command = "echo $GREETING > ~/marker"
   creates = "~/marker"
   undo    = "rm ~/marker"
-  user    = "tester"
+  user    = "tend-tester"
   env     = { GREETING = "hi" }
 }`)
 		if got := summary(h.apply(g)); got != "exec.marker:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("stat -c %U /home/tester/marker; cat /home/tester/marker"); got != "tester\nhi\n" {
+		if got := h.sh("stat -c %U " + marker + "; cat " + marker); got != "tend-tester\nhi\n" {
 			t.Fatalf("marker: %q", got)
 		}
 		h.apply(h.graph(""))
-		if h.exists("/home/tester/marker") {
+		if h.exists(marker) {
 			t.Fatal("undo did not run")
 		}
 	})
@@ -1083,13 +1250,49 @@ exec "env" {
 	})
 }
 
+// TestLocalEnvironment: a run on the host itself gives its commands the
+// environment that the agent does, while the config sees what the person who
+// started it has set. It knows the login user's group.
+func TestLocalEnvironment(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("mkdir -p /tmp/tend-local/config", "rm -rf /tmp/tend-local")
+		h.sh(`cat > /tmp/tend-local/config/main.hcl <<'EOF'
+exec "env" {
+  command = "printf '%s|%s|%s|%s|${env("HOME")}|${host.user}:${host.group}' \"$LC_ALL\" \"$${LANGUAGE-unset}\" \"$PATH\" \"$(umask)\" > /tmp/tend-local/env"
+  creates = "/tmp/tend-local/env"
+  undo    = "rm -f /tmp/tend-local/env"
+}
+file "checked" {
+  path     = "/tmp/tend-local/config/checked"
+  content  = "x"
+  validate = "echo \"$HOME|$LC_ALL|$${LANGUAGE-unset}|$PATH|$(umask)\" > /tmp/tend-local/own; true %s"
+}
+EOF`)
+		// The binary that found the host's facts.
+		h.sh(`tend=$(ls -t /root/.cache/tend/tend-* /home/*/.cache/tend/tend-* 2>/dev/null | head -n 1)
+umask 027
+HOME=/nowhere LC_ALL=de_DE.UTF-8 LANGUAGE=de PATH=/usr/bin:/bin "$tend" apply -c /tmp/tend-local/config --state-dir /tmp/tend-local/state --yes`)
+		login := strings.TrimSpace(h.sh("echo ${SUDO_USER:-root}"))
+		want := "C|unset|/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin|0022|/nowhere|" + login + ":" + strings.TrimSpace(h.sh("id -gn "+login))
+		if got := h.sh("cat /tmp/tend-local/env"); got != want {
+			t.Fatalf("environment: %q, want %q", got, want)
+		}
+		// What tend runs as itself has the environment of tend, where that of an
+		// exec is made anew.
+		want = h.home("root") + "|C|unset|/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin|0022\n"
+		if got := h.sh("cat /tmp/tend-local/own"); got != want {
+			t.Fatalf("tend's own environment: %q, want %q", got, want)
+		}
+	})
+}
+
 // TestExecCleanEnvironment: a command run as a user, root included, gets
 // exactly HOME, USER, LOGNAME, PATH and LC_ALL=C, then its own variables,
 // and starts in the user's home: nothing of what sudo or the session set
 // (SUDO_USER on droplets) reaches it.
 func TestExecCleanEnvironment(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		h.fixture("true", "rm -f /tmp/tend-env-root /tmp/tend-env-tester")
 		g := h.graph(`
 exec "root" {
@@ -1103,14 +1306,29 @@ exec "tester" {
   command = "{ pwd; env | grep -v -e '^PWD=' -e '^OLDPWD=' -e '^SHLVL=' -e '^_=' | sort; } > /tmp/tend-env-tester"
   creates = "/tmp/tend-env-tester"
   undo    = "rm -f /tmp/tend-env-tester"
-  user    = "tester"
+  user    = "tend-tester"
 }`)
 		h.apply(g)
-		const path = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-		if got, want := h.sh("cat /tmp/tend-env-root"), "/root\nHOME=/root\nLC_ALL=C\nLOGNAME=root\n"+path+"TEND_X=1\nUSER=root\n"; got != want {
+		root, home := h.home("root"), h.home("tend-tester")
+		path := "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+		userPath := path
+		if h.mac {
+			// Homebrew's directories are another user's: root looks in none of
+			// them, and this user in them last.
+			path = "/usr/bin:/bin:/usr/sbin:/sbin"
+			userPath = "/usr/local/bin:/usr/local/sbin:" + path + ":/opt/homebrew/bin:/opt/homebrew/sbin"
+			// Where only root can put programs, and somebody made it.
+			for _, dir := range []string{"/usr/local/sbin", "/usr/local/bin"} {
+				if h.exists(dir) && h.sh("stat -c %U "+dir) == "root\n" {
+					path = dir + ":" + path
+				}
+			}
+		}
+		physical := strings.TrimSpace(h.sh("cd " + root + " && pwd -P"))
+		if got, want := h.sh("cat /tmp/tend-env-root"), physical+"\nHOME="+root+"\nLC_ALL=C\nLOGNAME=root\nPATH="+path+"\nTEND_X=1\nUSER=root\n"; got != want {
 			t.Fatalf("root's environment: %q, want %q", got, want)
 		}
-		if got, want := h.sh("cat /tmp/tend-env-tester"), "/home/tester\nHOME=/home/tester\nLC_ALL=C\nLOGNAME=tester\n"+path+"USER=tester\n"; got != want {
+		if got, want := h.sh("cat /tmp/tend-env-tester"), home+"\nHOME="+home+"\nLC_ALL=C\nLOGNAME=tend-tester\nPATH="+userPath+"\nUSER=tend-tester\n"; got != want {
 			t.Fatalf("tester's environment: %q, want %q", got, want)
 		}
 		h.apply(h.graph(""))
@@ -1121,7 +1339,7 @@ exec "tester" {
 }
 
 func TestExecGuardFailingAfterRunIsAnError(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		g := h.graph(`
 exec "broken" {
   command      = "true"
@@ -1136,17 +1354,17 @@ exec "broken" {
 }
 
 func TestExecTriggers(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("true", "rm -f /var/log/reloads")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.fixture("true", "rm -f /var/log/tend-reloads")
 		cfg := func(content string) *graph.Graph {
 			return h.graph(`
 file "conf" {
-  path    = "/etc/app.conf"
+  path    = "/etc/tend-app.conf"
   content = "` + content + `"
 }
 exec "reload" {
-  command      = "cat /etc/app.conf >> /var/log/reloads"
-  unless       = "test -f /var/log/reloads"
+  command      = "cat /etc/tend-app.conf >> /var/log/tend-reloads"
+  unless       = "test -f /var/log/tend-reloads"
   irreversible = true
   triggered_by = [file.conf]
 }`)
@@ -1156,7 +1374,7 @@ exec "reload" {
 			t.Fatalf("got %s", got)
 		}
 		h.apply(cfg("v2"))
-		if got := h.sh("cat /var/log/reloads"); got != "v1v2" {
+		if got := h.sh("cat /var/log/tend-reloads"); got != "v1v2" {
 			t.Fatalf("reload log: %q", got)
 		}
 	})
@@ -1165,7 +1383,7 @@ exec "reload" {
 // TestExecTriggeredFromFile: a file that lists an exec in triggers runs it
 // when it is created, changed and removed, though the exec does not name it.
 func TestExecTriggeredFromFile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.fixture("true", "rm -f /var/log/tend-pushed")
 		// The exec comes first: the trigger orders it after the file.
 		const reload = `
@@ -1205,7 +1423,7 @@ file "conf" {
 // stops listing it still triggers it when the config has the file first. When
 // it has the exec first, the plan does not announce a trigger that never runs.
 func TestExecTriggerDropped(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.fixture("true", "rm -f /var/log/tend-dropped")
 		exec := func(triggers string) string {
 			return `
@@ -1240,12 +1458,12 @@ file "conf" {
 // TestExecTriggerPathChangesType: a file that gives way to a directory at its
 // path triggers the exec that listed it until now, once the directory is there.
 func TestExecTriggerPathChangesType(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.fixture("true", "rm -f /var/log/tend-typed")
 		cfg := func(triggers, conf string) *graph.Graph {
 			return h.graph(conf + `
 exec "reload" {
-  command      = "stat -c %F /etc/tend-typed >> /var/log/tend-typed"
+  command      = "test -d /etc/tend-typed && echo directory >> /var/log/tend-typed || echo file >> /var/log/tend-typed"
   unless       = "test -f /var/log/tend-typed"
   irreversible = true
 ` + triggers + `}`)
@@ -1261,7 +1479,7 @@ directory "conf" {
 }`))); got != "file.conf:delete directory.conf:create exec.reload:trigger" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cat /var/log/tend-typed"); got != "regular file\ndirectory\n" {
+		if got := h.sh("cat /var/log/tend-typed"); got != "file\ndirectory\n" {
 			t.Fatalf("log: %q", got)
 		}
 	})

@@ -195,7 +195,14 @@ func pick(ctx context.Context, top, base string, why io.Writer) ([]string, error
 	if err != nil {
 		return nil, fmt.Errorf("choose the tests: %w\n%s", err, problems.String())
 	}
-	return strings.Fields(string(out)), nil
+	return strings.FieldsFunc(string(out), func(r rune) bool { return r == '\n' }), nil
+}
+
+// picks reports whether e2e/pick chose a test for an image: it names a test, or
+// one with " mac" after it that only the Mac needs. The other images are all the
+// same to it.
+func picks(picked []string, name, image string) bool {
+	return slices.Contains(picked, name) || image == macImage && slices.Contains(picked, name+" "+macImage)
 }
 
 // keep writes how the jobs of r ended to the cache, and prints how well the
@@ -215,7 +222,7 @@ func (f *fullRun) keep(id string, r *run, last *fullRun, picked []string) error 
 			continue // it may have begun before Since, and the picker chose for what came after
 		}
 		f.New = append(f.New, j.test)
-		if !slices.Contains(picked, j.test) {
+		if !picks(picked, j.test, j.image) {
 			f.Missed = append(f.Missed, j.test)
 		}
 	}

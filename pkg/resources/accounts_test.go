@@ -183,17 +183,17 @@ func fakeShadowTools(t *testing.T) (*resource.Ctx, string) {
 		t.Fatal(err)
 	}
 	fail := func(cmd string) string {
-		return "cd " + dir + "\nif [ -s " + cmd + ".fail ]; then sed -i 1d " + cmd + ".fail; echo busy; exit 10; fi\n"
+		return "cd " + dir + "\nif [ -s " + cmd + ".fail ]; then sed 1d " + cmd + ".fail > left; mv left " + cmd + ".fail; echo busy; exit 10; fi\n"
 	}
 	fakeTool(t, bin, "getent", "grep \"^$2:\" "+dir+"/$1 || exit 2\n")
 	fakeTool(t, bin, "userdel", fail("userdel")+`grep -q "^$1:" passwd || exit 6
-sed -i "/^$1:/d" passwd group gshadow
+for f in passwd group gshadow; do sed "/^$1:/d" $f > left; mv left $f; done
 `)
 	fakeTool(t, bin, "groupadd", fail("groupadd")+`echo "$3:x:$2:" >> group
 echo "$3:!::" >> gshadow
 `)
 	fakeTool(t, bin, "chgpasswd", fail("chgpasswd")+`IFS=: read -r name pw
-sed -i "s/^$name:[^:]*:/$name:$pw:/" gshadow
+sed "s/^$name:[^:]*:/$name:$pw:/" gshadow > left; mv left gshadow
 `)
 	onPath(t, bin)
 	return &resource.Ctx{Context: context.Background(), DataDir: filepath.Join(dir, "data")}, dir
@@ -220,7 +220,7 @@ func TestUserdelPutsGroupBackLater(t *testing.T) {
 			err: "putting it back failed", group: "app:x:1700:\n", gshadow: "app:!::\n"},
 		// A removal before userdel did anything: the next one keeps the
 		// group as it is by then.
-		{name: "userdel fails", fails: "userdel", between: "sed -i s/1500/1600/ group",
+		{name: "userdel fails", fails: "userdel", between: "sed s/1500/1600/ group > left; mv left group",
 			err: "userdel: exit status 10", group: "app:x:1600:\n", gshadow: gshadow},
 		{name: "not kept", fails: "userdel", noKeep: true, err: "userdel: exit status 10"},
 		{name: "nothing fails", group: group, gshadow: gshadow},

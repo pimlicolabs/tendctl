@@ -453,8 +453,8 @@ exit 0
 `)
 	onPath(t, dir)
 	c = &resource.Ctx{Context: context.Background()}
-	// uvVersion runs uv as root: the run already knows it.
-	c.Keep("uv --version", func() (string, error) { return "0.14.0", nil })
+	// The run knows uv's version already.
+	c.Keep(uvVersionKey(u.Username), func() (string, error) { return "0.14.0", nil })
 	return c, u.Username, home, argsLog, dir
 }
 

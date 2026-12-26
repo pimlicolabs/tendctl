@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -255,7 +256,10 @@ func TestParsePnpmList(t *testing.T) {
 
 func TestPnpmEnv(t *testing.T) {
 	const path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-	home := pnpmHome("/home/dev")
+	if got := pnpmHome("darwin", "/Users/dev"); got != "/Users/dev/Library/pnpm" {
+		t.Errorf("pnpmHome on a Mac: %q", got)
+	}
+	home := pnpmHome("linux", "/home/dev")
 	if home != "/home/dev/.local/share/pnpm" {
 		t.Fatalf("pnpmHome: %q", home)
 	}
@@ -265,7 +269,7 @@ func TestPnpmEnv(t *testing.T) {
 	}; !reflect.DeepEqual(got, want) {
 		t.Errorf("env %q, want %q", got, want)
 	}
-	if got, want := pnpmEnv(pnpmHome("/root"), path, true), []string{
+	if got, want := pnpmEnv(pnpmHome("linux", "/root"), path, true), []string{
 		"PNPM_HOME=/root/.local/share/pnpm",
 		"PATH=/root/.local/share/pnpm/bin:/root/.local/share/pnpm:" + path,
 		"npm_config_dangerously_allow_all_builds=true",
@@ -351,7 +355,7 @@ func TestFindPnpm(t *testing.T) {
 	if err := os.Symlink(realHome, link); err != nil {
 		t.Fatal(err)
 	}
-	pnpmBin := filepath.Join(realHome, ".local/share/pnpm/bin/pnpm")
+	pnpmBin := filepath.Join(pnpmHome(runtime.GOOS, realHome), "bin/pnpm")
 	if err := os.MkdirAll(filepath.Dir(pnpmBin), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +365,7 @@ func TestFindPnpm(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	for _, home := range []string{realHome, link} {
 		p, ok, err := findPnpm(scope{User: "dev", Owner: account{Name: "dev", Home: home}})
-		if err != nil || !ok || p.home != filepath.Join(realHome, ".local/share/pnpm") || p.path != pnpmBin {
+		if err != nil || !ok || p.home != pnpmHome(runtime.GOOS, realHome) || p.path != pnpmBin {
 			t.Errorf("home %s: %+v, %v, %v", home, p, ok, err)
 		}
 	}

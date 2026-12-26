@@ -167,7 +167,8 @@ Other rules for a place where someone besides root can write:
 - In `validate`, `%s` is a copy of the new content, `/proc/self/fd/3`, that has
   the file's owner and mode. No other file is beside it, so a command that needs
   one must name it by its full path. To run the check as another user, use `su`
-  or `runuser`: `sudo` closes the copy.
+  or `runuser`: `sudo` closes the copy. On macOS the copy is a file in
+  `/private/tmp`, which only root and the file's owner can read.
 - ACLs that a user set do not stay on a file or directory that tend gives to
   someone else.
 - Setuid and setgid bits that a user set do not stay on a file that gets another
@@ -183,6 +184,27 @@ Other rules for a place where someone besides root can write:
 
 When a resource leaves the config, tend deletes what it made where it made it.
 If a link now stands in the way, tend leaves everything in place and says so.
+
+## Files on a Mac
+
+The rules above hold on macOS too: `/etc`, `/var` and `/tmp` are root's links
+there, and tend follows them. [Macs](/docs/guides/macos/) is about the rest of a Mac. What
+differs for files:
+
+- A Mac's disk finds a file by its name in any case, and `é` by both ways to
+  write it in Unicode. So `/opt/app/Conf` and `/opt/app/conf` are one file, and
+  two resources for them are an error. A file keeps the spelling it was made
+  with: writing it another way in the config does not rename it.
+- An ACL on a Mac is not limited by the mode, and new files inherit it from
+  their directory. In a directory where not only root decides, what tend makes
+  gets no ACL. A directory whose ACL lets someone change it is not root's alone.
+- `attributes` are inode flags of Linux, and an error on a Mac. A file that is
+  locked there (`chflags uchg`, or Locked in the Finder) is an error until you
+  unlock it.
+- macOS keeps some places from root: `/usr` but for `/usr/local`, `/bin`,
+  `/sbin`, `/System` and the top directory, `/`. It may also keep Desktop,
+  Documents, Downloads and Library of a home from programs without Full Disk
+  Access. The error says which it is.
 
 ## Mirror a directory
 
