@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"howett.net/plist"
 
@@ -126,9 +127,9 @@ func TestParseDisabled(t *testing.T) {
 }
 
 // fakeLaunchd is a launchctl that keeps its state in files: loaded holds the
-// path a job was loaded from, and disabled what launchctl enable and disable
-// said. It refuses a job from a file that says so, and says of one what the
-// file say holds.
+// path a job was loaded from, runs what its plist said to run, and disabled what
+// launchctl enable and disable said. It refuses a job from a file that says so,
+// or that disables it, and says of one what the file say holds.
 type fakeLaunchd struct {
 	t               *testing.T
 	dir, jobs, args string
@@ -145,6 +146,7 @@ case "$1" in
 print)
 	[ -e loaded ] || { echo 'Could not find service' >&2; exit 113; }
 	printf 'x = {\n\tpath = %s\n' "$(cat loaded)"
+	cat runs
 	if [ -e say ]; then cat say; else printf '\tstate = running\n\truns = 1\n'; fi ;;
 print-disabled)
 	[ ! -e disabled ] || printf '\t\t"x" => %s\n' "$(cat disabled)" ;;
@@ -153,9 +155,14 @@ bootout)
 	[ ! -e stuck ] || exit 5
 	rm loaded ;;
 bootstrap)
-	if [ -e loaded ] || [ "$(cat disabled 2>/dev/null)" = disabled ] || grep -q refuse "$3"; then
+	if [ -e loaded ] || [ "$(cat disabled 2>/dev/null)" = disabled ] || grep -q refuse "$3" ||
+		{ [ ! -e disabled ] && grep -q '<key>Disabled</key><true/>' "$3"; }; then
 		echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5
 	fi
+	awk -F '</?string>' '/ProgramArguments/ {
+		printf "\tprogram = %s\n\targuments = {\n", $2
+		for (i = 2; i < NF; i += 2) printf "\t\t%s\n", $i
+		print "\t}" }' "$3" > runs
 	echo "$3" > loaded ;;
 enable) echo enabled > disabled ;;
 disable) echo disabled > disabled ;;
@@ -171,8 +178,12 @@ func (f *fakeLaunchd) set(name, content string) {
 	}
 }
 
-// load has the fake launchd have the job x, from its usual path.
-func (f *fakeLaunchd) load() { f.set("loaded", f.plist()) }
+// load has the fake launchd have the job x, which runs sleepArgs, from its usual
+// path.
+func (f *fakeLaunchd) load() {
+	f.set("loaded", f.plist())
+	f.set("runs", "\tprogram = /bin/sleep\n\targuments = {\n\t\t/bin/sleep\n\t\t60\n\t}\n")
+}
 
 func (f *fakeLaunchd) plist() string { return filepath.Join(f.jobs, "x.plist") }
 
@@ -241,6 +252,8 @@ func TestLaunchdServiceConverges(t *testing.T) {
 		{name: "disabled by hand", file: new, loaded: true, disabled: true, s: LaunchdServiceSpec{Plist: new}, cmds: "enable", state: "loaded enabled"},
 		{name: "disabled and unloaded", file: new, disabled: true, s: LaunchdServiceSpec{Plist: new}, cmds: "enable bootstrap", state: "loaded enabled", started: true},
 		{name: "its plist disables it", s: LaunchdServiceSpec{Plist: barring}, cmds: "enable bootstrap", state: "loaded enabled", started: true},
+		{name: "its new plist disables it", file: old, loaded: true, s: LaunchdServiceSpec{Plist: barring}, cmds: "enable bootout bootstrap", state: "loaded enabled", started: true},
+		{name: "its plist would disable it from the next boot on", file: barring, loaded: true, s: LaunchdServiceSpec{Plist: barring}, cmds: "enable", state: "loaded enabled"},
 		{name: "to run now only", s: LaunchdServiceSpec{Plist: new, Enabled: &no}, cmds: "bootstrap disable", state: "loaded disabled", started: true},
 		{name: "to run now only, with a new plist", file: old, loaded: true, disabled: true, s: LaunchdServiceSpec{Plist: new, Enabled: &no}, cmds: "enable bootout bootstrap disable", state: "loaded disabled", started: true},
 		{name: "from the next boot on", file: new, loaded: true, s: LaunchdServiceSpec{Plist: new, Running: &no}, cmds: "bootout", state: "unloaded"},
@@ -400,6 +413,127 @@ func TestLaunchdServiceTakenBack(t *testing.T) {
 				t.Errorf("the file has tend's mark: %v, %v", mine, err)
 			}
 		})
+	}
+}
+
+// TestLaunchdServiceCancelled: a run that is stopped while tend waits for the
+// job it loaded leaves what was there.
+func TestLaunchdServiceCancelled(t *testing.T) {
+	old, new := jobPlist("x", sleepArgs), jobPlist("x", strings.Replace(sleepArgs, "60", "61", 1))
+	for _, before := range []string{"", old} {
+		f := newFakeLaunchd(t)
+		f.set("say", "\tstate = xpcproxy\n\truns = 0\n\tproperties = keepalive\n")
+		want := "unloaded"
+		if before != "" {
+			f.write(before)
+			f.load()
+			want = "loaded"
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			for ctx.Err() == nil {
+				if runs, _ := os.ReadFile(filepath.Join(f.dir, "runs")); strings.Contains(string(runs), "\t\t61\n\t}") {
+					time.Sleep(20 * time.Millisecond)
+					cancel()
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}()
+		c := f.ctx()
+		c.Context = resource.WithInterrupt(ctx)
+		if _, err := (launchdImpl{}).Create(c, normalized(t, LaunchdServiceSpec{Name: "x", Plist: new}), nil); !errors.Is(err, context.Canceled) {
+			t.Errorf("error %v", err)
+		}
+		if got := f.state(); got != want {
+			t.Errorf("left %s, want %s", got, want)
+		}
+		if b, _ := os.ReadFile(f.plist()); string(b) != before {
+			t.Errorf("left the file %q, want %q", b, before)
+		}
+		if runs, _ := os.ReadFile(filepath.Join(f.dir, "runs")); before != "" && !strings.Contains(string(runs), "\t\t60\n") {
+			t.Errorf("launchd has %s", runs)
+		}
+	}
+}
+
+// TestLaunchdServiceOutdated: a job that launchd has from another plist than the
+// one on disk is loaded again.
+func TestLaunchdServiceOutdated(t *testing.T) {
+	needXattr(t, t.TempDir(), "x")
+	text := jobPlist("x", sleepArgs)
+	for _, k := range []struct{ name, plist, set, content, problem string }{
+		{"as it is", text, "", "", ""},
+		{"other arguments", text, "runs", "\tprogram = /bin/sleep\n\targuments = {\n\t\t/bin/sleep\n\t\t60\n\t\t1\n\t}\n", "an older or another plist"},
+		{"another program", text, "runs", "\tprogram = /bin/slee\n\targuments = {\n\t\t/bin/sleep\n\t\t60\n\t}\n", "an older or another plist"},
+		{"no arguments any more", jobPlist("x", "<key>Program</key><string>/bin/sleep</string>"), "", "", "an older or another plist"},
+		{"another file", text, "loaded", "/nonexistent/y.plist", "launchd has loaded it from /nonexistent/y.plist"},
+		{"tend killed before it was loaded", text, "", "marked", "tend was stopped while"},
+	} {
+		t.Run(k.name, func(t *testing.T) {
+			f := newFakeLaunchd(t)
+			c := f.ctx()
+			f.write(k.plist)
+			f.load()
+			if k.set != "" {
+				f.set(k.set, k.content)
+			} else if k.content != "" {
+				if err := with(f.plist(), func(f *os.File) error { return setXattr(f, unloadedXattr, "1") }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := normalized(t, LaunchdServiceSpec{Name: "x", Plist: k.plist})
+			o, _, err := launchdImpl{}.Read(c, s)
+			if err != nil || len(o.Problems) > 1 || !strings.Contains(strings.Join(o.Problems, ""), k.problem) || (len(o.Problems) == 0) != (k.problem == "") {
+				t.Fatalf("problems %q, %v, want %q", o.Problems, err, k.problem)
+			}
+			if k.problem == "" {
+				return
+			}
+			if err := (launchdImpl{}).Update(c, s, o, launchdData{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.changes(); got != "bootout bootstrap" {
+				t.Errorf("ran %q", got)
+			}
+			if k.name == "no arguments any more" {
+				return // the fake tells only arguments
+			}
+			if o, _, err = (launchdImpl{}).Read(c, s); err != nil || len(o.Problems) > 0 {
+				t.Errorf("then problems %q, %v", o.Problems, err)
+			}
+		})
+	}
+}
+
+// TestLaunchdServiceOther: another plist with the label is a problem that tend
+// leaves to someone, and says that it stays.
+func TestLaunchdServiceOther(t *testing.T) {
+	f := newFakeLaunchd(t)
+	var logs []string
+	c := f.ctx()
+	c.Log = func(msg string) { logs = append(logs, msg) }
+	other := filepath.Join(f.jobs, "other.plist")
+	if err := os.WriteFile(other, []byte(jobPlist("x", sleepArgs)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := normalized(t, LaunchdServiceSpec{Name: "x", Plist: jobPlist("x", sleepArgs)})
+	o, exists, err := launchdImpl{}.Read(c, s)
+	if err != nil || !exists || len(o.Problems) != 1 || !strings.Contains(o.Problems[0], other+" has its label too") {
+		t.Errorf("exists %v, problems %q, %v", exists, o.Problems, err)
+	}
+	if _, err := (launchdImpl{}).Create(c, s, &o); err == nil || !strings.Contains(err.Error(), other+" has the label x too") {
+		t.Errorf("error %v", err)
+	}
+	if _, err := os.Lstat(f.plist()); f.changes() != "" || !os.IsNotExist(err) {
+		t.Errorf("something changed: %v", err)
+	}
+	f.write(s.Plist)
+	if err := (launchdImpl{}).Delete(c, s, launchdData{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(other); err != nil || len(logs) != 1 || !strings.Contains(logs[0], other+" has the label x too, and stays") {
+		t.Errorf("logged %q, %v", logs, err)
 	}
 }
 
@@ -585,7 +719,7 @@ func TestFindPlist(t *testing.T) {
 		{"odd", false, "odd.plist", false},
 		{"none", false, "", false},
 	} {
-		path, barred, err := findPlist(d, dir, k.label, k.named)
+		path, barred, err := findPlist(d, dir, k.label, k.named, nil)
 		want := ""
 		if k.file != "" {
 			want = filepath.Join(dir, k.file)
@@ -634,7 +768,7 @@ func TestLaunchdAgentFile(t *testing.T) {
 		if err := j.makeDir(); err != nil {
 			t.Fatal(err)
 		}
-		if err := j.write([]byte("text"), j.meta()); err != nil {
+		if err := j.write([]byte("text"), j.meta(), false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -647,18 +781,51 @@ func TestLaunchdAgentFile(t *testing.T) {
 		t.Errorf("read %+v, %v", f, err)
 	}
 
-	// A link at the path is replaced, not followed.
+	// Another name of a file that the user cannot read is not read.
 	theirs := filepath.Join(out, "theirs")
-	if err := os.WriteFile(theirs, []byte("theirs"), 0o644); err != nil {
+	if err := errors.Join(os.WriteFile(theirs, []byte("theirs"), 0o600), os.Remove(path), os.Link(theirs, path)); err != nil {
 		t.Fatal(err)
 	}
+	if os.Getuid() != 0 {
+		if f, err := j.read(); err == nil || !strings.Contains(err.Error(), "has 2 hard links") || f.content != nil {
+			t.Errorf("read %+v, %v", f, err)
+		}
+	}
+
+	// Nor does it become the user's when they put it there while tend writes.
+	done, swapped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(swapped)
+		mine, link := filepath.Join(home, "mine"), filepath.Join(home, "link")
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			os.WriteFile(mine, []byte("mine"), 0o666)
+			os.Rename(mine, path)
+			os.Link(theirs, link)
+			os.Rename(link, path)
+		}
+	}()
+	for range 500 {
+		j.write([]byte("text"), j.meta(), false) // which fails when it finds the link
+	}
+	close(done)
+	<-swapped
+	if fi, err := os.Stat(theirs); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("a file from elsewhere: %v, %v", fi.Mode(), err)
+	}
+
+	// A link at the path is replaced, not followed.
 	if err := errors.Join(os.Remove(path), os.Symlink(theirs, path)); err != nil {
 		t.Fatal(err)
 	}
 	if f, err := j.read(); err != nil || f.link != theirs || f.content != nil {
 		t.Errorf("read %+v, %v", f, err)
 	}
-	if err := j.write([]byte("text"), j.meta()); err != nil {
+	if err := j.write([]byte("text"), j.meta(), false); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(theirs); string(b) != "theirs" {
@@ -672,10 +839,10 @@ func TestLaunchdAgentFile(t *testing.T) {
 	if _, err := j.read(); err == nil || !strings.Contains(err.Error(), "leads outside "+home) {
 		t.Errorf("read: %v", err)
 	}
-	if _, _, err := j.find(); err == nil || !strings.Contains(err.Error(), "leads outside "+home) {
+	if _, _, err := j.find(false, nil); err == nil || !strings.Contains(err.Error(), "leads outside "+home) {
 		t.Errorf("find: %v", err)
 	}
-	if err := j.write([]byte("text"), j.meta()); err == nil {
+	if err := j.write([]byte("text"), j.meta(), false); err == nil {
 		t.Error("wrote out of the home")
 	}
 }

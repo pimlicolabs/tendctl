@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"golang.org/x/sys/unix"
 	"howett.net/plist"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -124,7 +125,7 @@ type launchdImpl struct{}
 
 // LaunchdService manages a launchd job.
 var LaunchdService = resource.Define[LaunchdServiceSpec, launchdObserved, launchdData]("launchd_service",
-	"A launchd job on macOS: its plist, whether launchd loads it at boot or login, and whether it is loaded now. With a new plist, tend unloads the job and loads it again, which stops what it is doing. A new plist that launchd does not load, or whose program it cannot start, is taken back. A program that ends with an error and waits to be started again is a problem the plan shows, and an apply then loads the job again. Removing it unloads the job and deletes a plist that tend manages, and leaves a job without plist as it is.",
+	"A launchd job on macOS: its plist, whether launchd loads it at boot or login, and whether it is loaded now. With a new plist, tend unloads the job and loads it again, which stops what it is doing. A new plist that launchd does not load, or whose program it cannot start, is taken back. A program that ends with an error and waits to be started again is a problem the plan shows, and an apply then loads the job again. So is a job that launchd has from another plist than the one on disk. Another plist with the job's label in launchd's directories is a problem too, which an apply leaves to you: launchd loads only one of the two. Removing it unloads the job and deletes a plist that tend manages, and leaves a job without plist as it is.",
 	false, launchdImpl{})
 
 func (launchdImpl) Systems() []string { return []string{"darwin"} }
@@ -227,8 +228,10 @@ type jobState struct {
 	// job, and Barred also when the plist's Disabled key does, which counts
 	// until launchctl says something else.
 	Disabled, Barred bool
-	// props are the job's properties, as launchctl print has them.
+	// props are the job's properties, as launchctl print has them, and out is
+	// all that it printed.
 	props map[string]string
+	out   string
 }
 
 // look asks launchd for the job's state.
@@ -243,13 +246,19 @@ func (j *launchdJob) look(c *resource.Ctx) (jobState, error) {
 	}
 	enabled, said := parseDisabled(out)[j.Name]
 	st.Disabled = said && !enabled
-	if !st.Loaded { // else its plist did not keep it from being loaded
-		if st.Path, st.Barred, err = j.find(); err != nil {
-			return st, err
-		}
+	st.Barred = st.Disabled
+	if said && st.Loaded {
+		return st, nil
 	}
-	if said {
-		st.Barred = st.Disabled
+	path, barred, err := j.find(j.Plist == "", nil)
+	if err != nil {
+		return st, err
+	}
+	if !st.Loaded {
+		st.Path = path
+	}
+	if !said {
+		st.Barred = barred
 	}
 	return st, nil
 }
@@ -266,7 +275,7 @@ func (j *launchdJob) print(c *resource.Ctx) (jobState, error) {
 		return jobState{}, err
 	}
 	props := parseJob(out)
-	return jobState{Loaded: true, Path: props["path"], props: props}, nil
+	return jobState{Loaded: true, Path: props["path"], props: props, out: out}, nil
 }
 
 // parseJob reads what launchctl print says of a job: its own properties,
@@ -357,11 +366,9 @@ func (j *launchdJob) load(c *resource.Ctx, path string) error {
 	}
 	st, err := j.print(c)
 	for deadline := time.Now().Add(launchdStart); err == nil && !st.settled() && time.Now().Before(deadline); st, err = j.print(c) {
-		select {
-		case <-c.Done():
-			return c.Err()
-		case <-time.After(50 * time.Millisecond):
-		}
+		// Not until c is done: a command has to meet that, or the first one of
+		// the way back does, and does not run.
+		time.Sleep(50 * time.Millisecond)
 	}
 	if err != nil {
 		return err
@@ -451,7 +458,14 @@ type jobFile struct {
 	link string
 	// mine is set for a file that has tend's mark.
 	mine bool
+	// unloaded is set for a file that has unloadedXattr.
+	unloaded bool
 }
+
+// unloadedXattr marks a plist that tend wrote until launchd was told of it.
+// Nothing else shows that a tend that was killed in between left the job
+// running from the plist before: launchd does not say all it has of a job.
+const unloadedXattr = "user.tend.unloaded"
 
 // read reads what is at the plist's path.
 func (j *launchdJob) read() (jobFile, error) {
@@ -480,11 +494,27 @@ func (j *launchdJob) read() (jobFile, error) {
 	if !fi.Mode().IsRegular() {
 		return jobFile{}, fmt.Errorf("%s was replaced while tend read it", j.path())
 	}
+	// Counted while the name leads to it: a user can drop the name meanwhile, and
+	// a file of root's then has one link again.
+	now, err := j.dir.Lstat(j.file)
+	if err != nil || !os.SameFile(fi, now) {
+		return jobFile{}, fmt.Errorf("%s was replaced while tend read it", j.path())
+	}
+	if err := refuseHardLinksIn(j.dir, now, j.path()); err != nil {
+		return jobFile{}, err
+	}
 	file := jobFile{there: true, meta: idMeta{UID: int(statOf(fi).Uid), GID: int(statOf(fi).Gid), Mode: fi.Mode() & permBits}}
 	if file.content, err = readAllIn(f, j.path()); err != nil {
 		return jobFile{}, err
 	}
-	file.mine, err = fdCreatedByTend(f)
+	if file.mine, err = fdCreatedByTend(f); err != nil {
+		return jobFile{}, err
+	}
+	mark, err := getXattr(f, unloadedXattr)
+	if unsupported(err) {
+		err = nil
+	}
+	file.unloaded = mark != ""
 	return file, err
 }
 
@@ -505,9 +535,47 @@ func (j *launchdJob) refused(f jobFile) string {
 	return ""
 }
 
+// outdated says why the job that launchd has is not the one of the spec's plist,
+// which is in the file f, or is "". launchd reads a plist only when it loads the
+// job. It names the file and what the job runs, so other keys that someone
+// changed after that are not seen.
+func (j *launchdJob) outdated(f jobFile, st jobState) string {
+	if j.Plist == "" || !st.Loaded || string(f.content) != j.Plist {
+		return ""
+	}
+	if f.unloaded {
+		return "tend was stopped while it had launchd load its plist, so launchd can still have the one before"
+	}
+	from, err := os.Stat(st.Path)
+	if at, aerr := j.dir.Stat(j.file); err != nil || aerr != nil || !os.SameFile(from, at) {
+		return "launchd has loaded it from " + st.Path
+	}
+	var job struct {
+		Program          string
+		ProgramArguments []string
+	}
+	if _, err := plist.Unmarshal(f.content, &job); err != nil {
+		return "" // Normalize read it
+	}
+	// launchctl prints them as they are, line breaks too.
+	args := ""
+	if len(job.ProgramArguments) > 0 {
+		args = "\n\targuments = {\n\t\t" + strings.Join(job.ProgramArguments, "\n\t\t") + "\n\t}\n"
+		if job.Program == "" {
+			job.Program = job.ProgramArguments[0]
+		}
+	}
+	if !strings.Contains(st.out, "\n\tprogram = "+job.Program+"\n") || !strings.Contains(st.out, args) ||
+		args == "" && strings.Contains(st.out, "\n\targuments = {\n") {
+		return "launchd has loaded it from an older or another plist, and runs what that says"
+	}
+	return ""
+}
+
 // write puts content at the plist's path, with that owner and mode, through
 // dir. A new file gets tend's mark, and one that is there keeps what it has.
-func (j *launchdJob) write(content []byte, m idMeta) error {
+// With unloaded it gets unloadedXattr too, until loaded takes that away.
+func (j *launchdJob) write(content []byte, m idMeta, unloaded bool) error {
 	was, err := j.read()
 	if err != nil {
 		return err
@@ -518,23 +586,39 @@ func (j *launchdJob) write(content []byte, m idMeta) error {
 			return err
 		}
 	}
-	if _, err := replaceFileIn(j.dir, j.file, j.path(), f, &m, func([]byte) ([]byte, error) { return content, nil }); err != nil {
-		return err
-	}
-	if f == nil || was.meta == m {
+	own := func(tmp *os.File) error {
+		if err := m.apply(tmp); err != nil || !unloaded {
+			return err
+		}
+		if err := setXattr(tmp, unloadedXattr, "1"); err != nil && !unsupported(err) {
+			return fmt.Errorf("mark %s as not loaded: %w", j.path(), err)
+		}
 		return nil
 	}
-	if f, err = openNoFollowIn(j.dir, j.file); err != nil {
+	_, err = replaceFileIn(j.dir, j.file, j.path(), f, &m, own, func([]byte) ([]byte, error) { return content, nil })
+	return err
+}
+
+// loaded takes unloadedXattr off the plist: launchd has the job as it is to be.
+func (j *launchdJob) loaded() error {
+	f, err := openNoFollowIn(j.dir, j.file)
+	if isGone(err) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return m.apply(f)
+	if err := unix.Fremovexattr(int(f.Fd()), unloadedXattr); err != nil && !errors.Is(err, errNoXattr) && !unsupported(err) {
+		return fmt.Errorf("mark %s as loaded: %w", j.path(), err)
+	}
+	return nil
 }
 
 // putBack makes the plist's path what it was.
 func (j *launchdJob) putBack(was jobFile) error {
 	if was.there && was.link == "" {
-		return j.write(was.content, was.meta)
+		return j.write(was.content, was.meta, true)
 	}
 	err := j.removeFile()
 	if err == nil && was.link != "" {
@@ -566,14 +650,14 @@ func (j *launchdJob) makeDir() error {
 	return err
 }
 
-// find finds the job's plist, for one that is not loaded: with a spec that has
-// a plist the one at its path, else the one with its name or label in the
-// directories that launchd reads at boot or login. path is "" when there is
-// none. barred is what the plist's Disabled key says.
-func (j *launchdJob) find() (path string, barred bool, err error) {
+// find finds the job's plist: the one at its path, or with everywhere any that
+// has its name or label in the directories that launchd reads at boot or login,
+// but not the file skip. path is "" when there is none. barred is what the
+// plist's Disabled key says.
+func (j *launchdJob) find(everywhere bool, skip fs.FileInfo) (path string, barred bool, err error) {
 	dirs := []string{filepath.Dir(j.path())}
 	switch {
-	case j.Plist != "":
+	case !everywhere:
 	case j.User == "":
 		dirs = append(dirs, "/System/Library/LaunchDaemons")
 	default:
@@ -594,7 +678,7 @@ func (j *launchdJob) find() (path string, barred bool, err error) {
 		case err != nil:
 			return "", false, err
 		}
-		path, barred, err = findPlist(d, dir, j.Name, j.Plist != "")
+		path, barred, err = findPlist(d, dir, j.Name, !everywhere, skip)
 		d.Close()
 		if err != nil || path != "" {
 			return path, barred, err
@@ -603,11 +687,22 @@ func (j *launchdJob) find() (path string, barred bool, err error) {
 	return "", false, nil
 }
 
+// other is another plist that has the label, or "". launchd loads only one of
+// them at boot or login, and it is not said which.
+func (j *launchdJob) other() (string, error) {
+	own, err := j.dir.Lstat(j.file)
+	if err != nil && !isGone(err) {
+		return "", err
+	}
+	path, _, err := j.find(true, own)
+	return path, err
+}
+
 // findPlist finds the plist of the job label in the directory d, at path dir:
-// <label>.plist, or unless named is set any that has the label. A file that is
-// no plist, or that tend does not read, such as a link out of a home, is only
-// found by its name.
-func findPlist(d *os.Root, dir, label string, named bool) (path string, barred bool, err error) {
+// <label>.plist, or unless named is set any that has the label, but not the file
+// skip. A file that is no plist, or that tend does not read, such as a link out
+// of a home, is only found by its name.
+func findPlist(d *os.Root, dir, label string, named bool, skip fs.FileInfo) (path string, barred bool, err error) {
 	names := []string{label + ".plist"}
 	if !named {
 		all, err := readNames(d)
@@ -621,7 +716,7 @@ func findPlist(d *os.Root, dir, label string, named bool) (path string, barred b
 		if filepath.Ext(name) != ".plist" {
 			continue
 		}
-		if _, err := d.Lstat(name); err != nil {
+		if fi, err := d.Lstat(name); err != nil || os.SameFile(fi, skip) {
 			continue
 		}
 		content, _, err := readFileIn(d, name)
@@ -675,6 +770,17 @@ func (launchdImpl) Read(c *resource.Ctx, s *LaunchdServiceSpec) (launchdObserved
 			o.PlistSHA256 = sha256Hex(f.content)
 		}
 		if why := j.refused(f); why != "" {
+			o.Problems = append(o.Problems, why)
+		}
+		other, err := j.other()
+		if err != nil {
+			return o, false, err
+		}
+		if other != "" {
+			exists = true
+			o.Problems = append(o.Problems, other+" has its label too, and launchd loads only one of the two at boot or login")
+		}
+		if why := j.outdated(f, st); why != "" && *s.Running {
 			o.Problems = append(o.Problems, why)
 		}
 	}
@@ -743,7 +849,8 @@ func (launchdImpl) Update(c *resource.Ctx, s *LaunchdServiceSpec, cur launchdObs
 }
 
 // apply writes the plist when it differs from cur, and has launchd hold the job
-// as the spec says, loaded anew for a new plist or when it does not stay up.
+// as the spec says, loaded anew for a new plist, or when it does not stay up or
+// launchd has it from another one.
 // was is what is at the plist's path. When a new plist fails, what was there
 // goes back, and the job is as it was: a service stays up, and the next apply
 // does not adopt what a failed one left.
@@ -755,13 +862,22 @@ func (j *launchdJob) apply(c *resource.Ctx, was jobFile, cur launchdObserved) er
 	if ignored(c, "running") {
 		running = nil
 	}
+	if j.Plist != "" {
+		other, err := j.other()
+		if err != nil {
+			return err
+		}
+		if other != "" {
+			return fmt.Errorf("%s has the label %s too, and launchd loads only one of the two at boot or login: delete it first, such as with a file resource with absent = true in depends_on, or omit plist to manage only the state of the job", other, j.Name)
+		}
+	}
 	before, err := j.look(c)
 	if err != nil {
 		return err
 	}
 	if j.Plist == "" || cur.PlistSHA256 == sha256Hex([]byte(j.Plist)) {
 		if len(cur.Problems) > 0 && j.refused(was) != "" {
-			if err := j.write(was.content, j.meta()); err != nil {
+			if err := j.write(was.content, j.meta(), was.unloaded); err != nil {
 				return err
 			}
 		}
@@ -769,19 +885,28 @@ func (j *launchdJob) apply(c *resource.Ctx, was jobFile, cur launchdObserved) er
 		if err != nil {
 			return err
 		}
-		return j.converge(c, path, enabled, running, len(cur.Problems) > 0 && before.failing() != "")
+		again := len(cur.Problems) > 0 && (before.failing() != "" || j.outdated(was, before) != "")
+		if err := j.converge(c, path, enabled, running, again); err != nil || !was.unloaded {
+			return err
+		}
+		return j.loaded()
 	}
 	if err := j.makeDir(); err != nil {
 		return err
 	}
-	if err := j.write([]byte(j.Plist), j.meta()); err != nil {
+	if err := j.write([]byte(j.Plist), j.meta(), true); err != nil {
 		return err // nothing changed
 	}
 	if err = j.converge(c, j.path(), enabled, running, true); err == nil {
-		return nil
+		return j.loaded()
 	}
 	wasEnabled := !before.Barred
-	return errors.Join(err, j.putBack(was), j.converge(c, before.Path, &wasEnabled, &before.Loaded, true))
+	err = errors.Join(err, j.putBack(was))
+	back := j.converge(c, before.Path, &wasEnabled, &before.Loaded, true)
+	if back == nil && was.there && was.link == "" {
+		back = j.loaded()
+	}
+	return errors.Join(err, back)
 }
 
 // source is the file to load the job from: the spec's, or else the one that
@@ -855,6 +980,13 @@ func (launchdImpl) Delete(c *resource.Ctx, s *LaunchdServiceSpec, d launchdData)
 	}
 	if err := j.removeFile(); err != nil {
 		return err
+	}
+	other, err := j.other()
+	if err != nil {
+		return err
+	}
+	if other != "" {
+		c.Logf("%s has the label %s too, and stays: launchd loads the job from it at the next boot or login", other, j.Name)
 	}
 	st, err := j.look(c)
 	if err != nil || !st.Disabled {

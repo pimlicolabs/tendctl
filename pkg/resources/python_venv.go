@@ -624,7 +624,7 @@ func setSystemSite(r *os.Root, v bool) error {
 	if f == nil {
 		return fmt.Errorf("%s does not exist", path)
 	}
-	_, err = replaceFileIn(r, "pyvenv.cfg", path, f, nil, func(old []byte) ([]byte, error) {
+	_, err = replaceFileIn(r, "pyvenv.cfg", path, f, nil, nil, func(old []byte) ([]byte, error) {
 		return withSystemSite(old, v), nil
 	})
 	return err

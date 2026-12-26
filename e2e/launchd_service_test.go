@@ -60,6 +60,12 @@ func (h *host) process(target, user, sleep string) string {
 	return pid
 }
 
+// started waits until the job's process is the sleep that its shell becomes.
+func (h *host) started(target, sleep string) {
+	h.t.Helper()
+	h.sh("for i in 1 2 3 4 5 6 7 8 9 10; do pid=$(launchctl print " + target + " | awk '$1 == \"pid\" { print $3; exit }'); [ \"$(ps -o command= -p $pid)\" = '/bin/sleep " + sleep + "' ] && exit; sleep 0.2; done; exit 1")
+}
+
 // jobFixture is a job made by hand: a plist in the directory of the system's
 // jobs, which launchd has loaded.
 func (h *host) jobFixture(label, plist string) {
@@ -321,10 +327,27 @@ file "conf" {
 		if second == first {
 			t.Fatal("not loaded again")
 		}
-		// launchd counts a job's starts from when it was loaded.
-		h.apply(cfg("three", "86052", ""))
-		if h.process(target, "root", "86052") == second || !strings.Contains(h.sh("launchctl print "+target), "\n\truns = 1\n") {
-			t.Fatal("not loaded once with a new plist")
+		// Loaded once with a new plist, by the update and not by the trigger too:
+		// the job writes a line at each start. launchd's own count starts again
+		// with every load.
+		counted := func(conf string) *graph.Graph {
+			start := "echo >> " + dir + "/starts; exec /bin/sleep 86052"
+			return h.graph(`
+file "conf" {
+  path    = "` + dir + `/conf"
+  content = "` + conf + `"
+}
+` + job(label, strings.Replace(jobPlist(label, "-c</string><string>"+start, keepAlive), "/bin/sleep", "/bin/sh", 1), "  restarted_by = file.conf\n"))
+		}
+		h.apply(counted("three"))
+		h.started(target, "86052")
+		if n := strings.TrimSpace(h.sh("grep -c '' " + dir + "/starts")); n != "1" {
+			t.Fatalf("a new plist started the job %s times", n)
+		}
+		h.apply(counted("four"))
+		h.started(target, "86052")
+		if n := strings.TrimSpace(h.sh("grep -c '' " + dir + "/starts")); n != "2" {
+			t.Fatalf("the trigger had the job started %s times, want 2", n)
 		}
 		// One that is not to run stays unloaded.
 		h.apply(cfg("three", "86052", "  running = false"))
@@ -373,5 +396,112 @@ func TestLaunchdServiceNotLoggedIn(t *testing.T) {
 		if h.exists(file) || strings.Contains(h.sh("launchctl print-disabled user/"+uid), "=> disabled") {
 			t.Fatal("not removed")
 		}
+	})
+}
+
+// TestLaunchdServiceOutdated: a job that launchd has from another plist than the
+// one on disk is not as it is to be, and is loaded again.
+func TestLaunchdServiceOutdated(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		const label, target, file = "dev.tend.e2e.launchd.outdated", "system/dev.tend.e2e.launchd.outdated", daemons + "dev.tend.e2e.launchd.outdated.plist"
+		put := func(plist string) string { return "printf %s " + quote(plist) + " > " + file }
+		load := "launchctl bootout --wait " + target + "; launchctl bootstrap system "
+		repaired := func(g *graph.Graph, what, problem string) {
+			t.Helper()
+			if p := h.plan(g); !strings.Contains(fmt.Sprintf("%+v", p.Changes), problem) {
+				t.Fatalf("%s: %+v", what, p.Changes)
+			}
+			h.apply(g) // plans again, which must find nothing to do
+		}
+
+		// Its file has the config's content, and nobody had launchd load that.
+		want := jobPlist(label, "86071", keepAlive)
+		g := h.graph(job(label, want, ""))
+		h.jobFixture(label, jobPlist(label, "86072", keepAlive))
+		h.sh(put(want))
+		repaired(g, "adopted", "launchd has loaded it from an older or another plist")
+		pid := h.process(target, "root", "86071")
+
+		h.sh(put(jobPlist(label, "86072", keepAlive)) + "; " + load + file + "; " + put(want))
+		repaired(g, "loaded in between", "launchd has loaded it from an older or another plist")
+		h.process(target, "root", "86071")
+
+		// From a file that launchd does not read by itself.
+		elsewhere := h.scratch("launchd") + "/other.plist"
+		h.sh("sed s/86071/86073/ " + file + " > " + elsewhere + "; " + load + elsewhere)
+		h.process(target, "root", "86073")
+		repaired(g, "another file", "launchd has loaded it from "+elsewhere)
+		now := h.process(target, "root", "86071")
+
+		// What a tend that was killed before it had launchd load a plist leaves.
+		h.sh("xattr -w user.tend.unloaded 1 " + file)
+		repaired(g, "killed", "tend was stopped while it had launchd load its plist")
+		if last := h.process(target, "root", "86071"); last == now || now == pid {
+			t.Fatal("not loaded again")
+		}
+
+		// What launchctl prints of any text is what the plist says.
+		odd := "  lead&amp;</string><string></string><string>two\n\tlines\t </string><string>\u00e9 \"q\" \\ %s</string><string>}"
+		h.apply(h.graph(job(label, strings.Replace(jobPlist(label, "-c</string><string>exec /bin/sleep 86074</string><string>"+odd, keepAlive), "/bin/sleep", "/bin/sh", 1), "")))
+		h.started(target, "86074")
+	})
+}
+
+// TestLaunchdServiceSameLabel: a plist of another name with the job's label is
+// for someone to delete. tend changes nothing beside it, and says that it stays.
+func TestLaunchdServiceSameLabel(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		const label, target, file = "dev.tend.e2e.launchd.label", "system/dev.tend.e2e.launchd.label", daemons + "dev.tend.e2e.launchd.label.plist"
+		const other = daemons + "dev.tend.e2e.launchd.other-name.plist"
+		h.fixture("printf %s "+quote(jobPlist(label, "86081", keepAlive))+" > "+other, "rm -f "+other)
+		cfg := job(label, jobPlist(label, "86082", keepAlive), "")
+		if p := h.plan(h.graph(cfg)); !strings.Contains(fmt.Sprintf("%+v", p.Changes), other+" has its label too") {
+			t.Fatalf("plan: %+v", p.Changes)
+		}
+		h.fails(h.graph(cfg), other+" has the label "+label+" too")
+		if got := h.launchdJob(target); got != "unloaded" || h.exists(file) {
+			t.Fatalf("left %s, plist %v", got, h.exists(file))
+		}
+
+		// As the error says.
+		h.apply(h.graph("file \"other\" {\n  path   = \"" + other + "\"\n  absent = true\n}\n" +
+			job(label, jobPlist(label, "86082", keepAlive), "  depends_on = [file.other]")))
+		h.process(target, "root", "86082")
+
+		// One that comes later stays when the job goes.
+		h.sh("printf %s " + quote(jobPlist(label, "86081", keepAlive)) + " > " + other)
+		_, logs, err := h.tryApply(h.graph(removed("launchd_service.j", "delete")))
+		if err != nil || !slices.ContainsFunc(logs, func(l string) bool {
+			return strings.Contains(l, other+" has the label "+label+" too, and stays")
+		}) {
+			t.Fatalf("logged %q, %v", logs, err)
+		}
+		if got := h.launchdJob(target); got != "unloaded" || h.exists(file) || !h.exists(other) {
+			t.Fatalf("left %s, plist %v, other %v", got, h.exists(file), h.exists(other))
+		}
+	})
+}
+
+// TestLaunchdServiceHardLink: tend neither shows nor changes a file that a user
+// cannot read and has a hard link to where their plist is.
+func TestLaunchdServiceHardLink(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		f, err := h.target.Facts(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const label = "dev.tend.e2e.launchd.agent"
+		file, secret := f.Home+"/Library/LaunchAgents/"+label+".plist", h.scratch("launchd")+"/secret"
+		g := h.graph(job(label, jobPlist(label, "86101", keepAlive), "  user = host.user\n"))
+		h.apply(g)
+		h.sh("echo root-only > " + secret + "; chmod 600 " + secret + "; ln -f " + secret + " " + file)
+		if _, err := h.target.Plan(t.Context(), g); err == nil || !strings.Contains(err.Error(), file+" has 2 hard links") || strings.Contains(err.Error(), "root-only") {
+			t.Fatalf("planned: %v", err)
+		}
+		if got := h.sh("stat -c '%a %U' " + secret); got != "600 root\n" {
+			t.Fatalf("the file has %s", got)
+		}
+		h.sh("rm " + file)
+		h.apply(g)
 	})
 }
