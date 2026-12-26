@@ -118,6 +118,8 @@ var MacOSDefault = resource.Define[MacOSDefaultSpec, macosDefaultObserved, struc
 	"A setting of macOS or of an app: one key of a domain, as the defaults command reads and writes it. Most apps read their settings when they start, so a change shows once the app starts again: list this resource in the triggers of an exec that ends it, such as killall Dock. A value that a configuration profile (MDM) forces is not seen here, and wins in the app. Some domains are protected: macOS refuses them unless the program that runs tend has Full Disk Access. Removing it deletes the key, which brings back the default of macOS or the app.",
 	false, macosDefaultImpl{})
 
+func (macosDefaultImpl) Systems() []string { return []string{"darwin"} }
+
 func (macosDefaultImpl) ID(s *MacOSDefaultSpec) string {
 	id := s.Domain + ": " + s.Key
 	switch {
