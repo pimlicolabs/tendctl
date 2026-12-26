@@ -50,7 +50,11 @@ func Careful(line string) error {
 		case "rm", "rmdir", "unlink", "mv":
 		case "chmod", "chown", "chgrp", "chflags":
 			if len(paths) > 0 && !strings.ContainsAny(paths[0], "/~$") {
+				acl := paths[0] == "+a"
 				paths = paths[1:] // the mode or the owner
+				if acl && len(paths) > 0 {
+					paths = paths[1:] // the entry for its ACL
+				}
 			}
 		case "find":
 			if !slices.ContainsFunc(args, func(a string) bool { return a == "-delete" || strings.HasPrefix(a, "-exec") || a == "-ok" }) {

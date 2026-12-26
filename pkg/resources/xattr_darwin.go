@@ -48,6 +48,7 @@ const (
 	aclPermit  = 1                // the kinds, in the flags' lowest 4 bits
 	aclDeny    = 2                //
 	aclInherit = 1<<5 | 1<<6      // flags: files, directories made in it get it
+	aclOnly    = 1 << 8           // and it says nothing of the directory itself
 	aclRead    = 1 << 1           // rights: to read a file, to list a directory
 	aclLooks   = aclRead | 1<<3 | // rights that change nothing: this, to run
 		1<<7 | 1<<9 | 1<<11 | 1<<20 // it, to read its attributes and its ACL
@@ -159,14 +160,18 @@ func defaultACL(f *os.File) (bool, error) {
 // f or what is in it, which its mode does not show.
 func aclLetsChange(f *os.File) (bool, error) {
 	a, err := aclOf(f)
-	return a.has(func(kind, _, rights uint32) bool { return kind == aclPermit && rights&^aclLooks != 0 }), err
+	return a.has(func(kind, flags, rights uint32) bool {
+		return kind == aclPermit && flags&aclOnly == 0 && rights&^aclLooks != 0
+	}), err
 }
 
 // aclDeniesRead reports whether an ACL keeps somebody from reading what is open
 // as f, whatever its mode says.
 func aclDeniesRead(f *os.File) (bool, error) {
 	a, err := aclOf(f)
-	return a.has(func(kind, _, rights uint32) bool { return kind == aclDeny && rights&aclRead != 0 }), err
+	return a.has(func(kind, flags, rights uint32) bool {
+		return kind == aclDeny && flags&aclOnly == 0 && rights&aclRead != 0
+	}), err
 }
 
 // inheritsOthers reports whether not only root decides which ACL is inherited by

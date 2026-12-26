@@ -38,7 +38,7 @@ func fileReplaceContent(t *testing.T, h *host, path, want string) {
 const fileReplaceSSHD = "Port 22\n#PermitRootLogin prohibit-password\nPasswordAuthentication yes\nUsePAM yes\n"
 
 func TestFileReplaceLifecycle(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-replace.conf"
 		fileReplaceFixture(h, path, fileReplaceSSHD)
 		h.sh("chmod 0640 " + path + " && chown daemon:daemon " + path)
@@ -116,7 +116,7 @@ file_replace "root" {
 }
 
 func TestFileReplaceKeepsOtherEdits(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-replace-edits.conf"
 		fileReplaceFixture(h, path, fileReplaceSSHD)
 		root := `
@@ -152,7 +152,7 @@ file_replace "pass" {
 
 // A new replacement or regexp works on the file as the old one left it.
 func TestFileReplaceChange(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-replace.sources"
 		const deb822 = "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main\n\n" +
 			"Types: deb\nURIs: http://deb.debian.org/debian-security\nSuites: trixie-security\nComponents: main\n"
@@ -181,7 +181,7 @@ file_replace "mirror" {
 }
 
 func TestFileReplaceDeletesLines(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-replace-known_hosts"
 		fileReplaceFixture(h, path, "new.host.name ssh-ed25519 AAAA1\nold.host.name ssh-ed25519 AAAA2\nother.host ssh-rsa AAAA3\n")
 		g := h.graph(`
@@ -201,7 +201,8 @@ file_replace "old" {
 }
 
 // TestFileReplaceEtcHosts edits the host's own /etc/hosts, which containers
-// bind-mount: it cannot be renamed over, so it is written in place.
+// bind-mount: it cannot be renamed over, so it is written in place. A Mac has no
+// bind mounts, and its /etc/hosts is not the tests' to change.
 func TestFileReplaceEtcHosts(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.fixture("echo '10.0.0.1 old.host.name old' >> /etc/hosts",
@@ -222,7 +223,7 @@ file_replace "hosts" {
 }
 
 func TestFileReplaceInputs(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		inputs := []struct {
 			name, orig, attrs, want string
 		}{
@@ -246,7 +247,7 @@ func TestFileReplaceInputs(t *testing.T) {
 		fileReplaceFixture(h, "/etc/tend-replace-in-target", "a=0\n")
 		h.fixture("ln -s tend-replace-in-target /etc/tend-replace-in-link", "rm -f /etc/tend-replace-in-link")
 		cfg.WriteString("file_replace \"link\" {\npath = \"/etc/tend-replace-in-link\"\nregexp = \"^a=0$\"\nreplacement = \"a=1\"\n}\n")
-		nomatch := h.sh("stat -c '%i %y' /etc/tend-replace-in-nomatch")
+		nomatch := h.sh("stat -c '%i %Y' /etc/tend-replace-in-nomatch")
 
 		p := h.apply(h.graph(cfg.String()))
 		for _, c := range p.Changes {
@@ -266,14 +267,14 @@ func TestFileReplaceInputs(t *testing.T) {
 			t.Errorf("link: %q", got)
 		}
 		// Nothing to replace: nothing written.
-		if got := h.sh("stat -c '%i %y' /etc/tend-replace-in-nomatch"); got != nomatch {
+		if got := h.sh("stat -c '%i %Y' /etc/tend-replace-in-nomatch"); got != nomatch {
 			t.Errorf("nomatch written: %q, was %q", got, nomatch)
 		}
 	})
 }
 
 func TestFileReplaceSensitive(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-redis.conf"
 		fileReplaceFixture(h, path, "bind 127.0.0.1\nrequirepass old\n")
 		cfg := func(sensitive bool) *graph.Graph {
@@ -311,7 +312,7 @@ file_replace "pass" {
 }
 
 func TestFileReplaceRefusals(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-replace-refuse.conf"
 		const orig = "abc\nListenAddress 1.2.3.4\n"
 		fileReplaceFixture(h, path, orig)
@@ -385,7 +386,7 @@ file_replace "missing" {
 }
 
 func TestFileReplaceValidate(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-replace-validate.conf"
 		const orig = "PermitRootLogin yes\n"
 		fileReplaceFixture(h, path, orig)
@@ -416,13 +417,16 @@ file_replace "root" {
 			return // no sudo in the container images
 		}
 		// A real checker of a file only root can read; visudo may look at the
-		// mode too.
-		const sudoers = "/etc/sudoers.d/tend-replace"
+		// mode too. The Mac's own sudo does not read the file.
+		sudoers := "/etc/sudoers.d/tend-replace"
+		if h.mac {
+			sudoers = h.scratch("sudoers") + "/tend-replace"
+		}
 		h.fixture("printf 'Defaults:root !requiretty\\n' > "+sudoers+" && chmod 0440 "+sudoers, "rm -f "+sudoers)
 		tty := func(replacement string) *graph.Graph {
 			return h.graph(`
 file_replace "tty" {
-  path        = "/etc/sudoers.d/tend-replace"
+  path        = "` + sudoers + `"
   regexp      = "^Defaults:root !requiretty$"
   replacement = "` + replacement + `"
   validate    = "visudo -cf %s"
@@ -434,7 +438,7 @@ file_replace "tty" {
 		fileReplaceContent(t, h, sudoers, "Defaults:root !requiretty\n")
 		h.apply(tty("Defaults:root passwd_tries=2"))
 		fileReplaceContent(t, h, sudoers, "Defaults:root passwd_tries=2\n")
-		if got := h.sh("stat -c '%a %U %G' " + sudoers); got != "440 root root\n" {
+		if got := h.sh("stat -c '%a %U %G' " + sudoers); got != "440 root "+h.group("root")+"\n" {
 			t.Fatalf("metadata: %q", got)
 		}
 		h.sh("visudo -c")
@@ -444,7 +448,7 @@ file_replace "tty" {
 // TestFileReplaceOnAFileFromAnEarlierResource replaces text in a file that
 // an earlier resource of the same apply makes.
 func TestFileReplaceOnAFileFromAnEarlierResource(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-late.conf"
 		h.fixture("true", "rm -f "+path)
 		maker := `
@@ -508,7 +512,7 @@ file_replace "max_days" {
 // A directory that purges keeps the file a file_replace edits, also when
 // the file_replace reaches it through a symlink outside the directory.
 func TestFileReplacePurgeKeepsLinkedFile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.fixture("mkdir /etc/tend-replace-dir && printf 'a=1\\n' > /etc/tend-replace-dir/direct.conf && "+
 			"printf 'b=1\\n' > /etc/tend-replace-dir/linked.conf && printf 'c=1\\n' > /etc/tend-replace-dir/stray.conf && "+
 			"ln -s tend-replace-dir/linked.conf /etc/tend-replace-link.conf",

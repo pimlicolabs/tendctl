@@ -84,7 +84,7 @@ supervisor_program "web" {
 // so is a file at a drop-in another type writes; a resource that edits part
 // of the file is not.
 func TestOneFileOneWriter(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		file := func(path string) string {
 			return `
 file "f" {
@@ -92,7 +92,7 @@ file "f" {
   content = "a\n"
 }`
 		}
-		for path, other := range map[string]string{
+		others := map[string]string{
 			"/etc/tend-one": `
 symlink "x" {
   path   = "/etc/tend-one"
@@ -103,20 +103,23 @@ download "x" {
   path = "/etc/tend-two"
   url  = "https://example.com/"
 }`,
-			"/etc/sysctl.d/tend-vm.swappiness.conf": `
-sysctl "x" {
-  key   = "vm.swappiness"
-  value = "10"
-}`,
-			"/etc/hostname": `
-hostname "x" {
-  name = "tend"
-}`,
 			"/etc/tend-three": `
 directory "x" {
   path = "/etc/tend-three"
 }`,
-		} {
+		}
+		if !h.mac {
+			others["/etc/sysctl.d/tend-vm.swappiness.conf"] = `
+sysctl "x" {
+  key   = "vm.swappiness"
+  value = "10"
+}`
+			others["/etc/hostname"] = `
+hostname "x" {
+  name = "tend"
+}`
+		}
+		for path, other := range others {
 			h.refused(h.graph(file(path)+other), "both manage "+path+": keep one")
 		}
 		h.apply(h.graph(file("/etc/tend-one") + `
@@ -158,7 +161,7 @@ file "f" {
 // refused. A resource that changes from one of the paths to the other goes
 // on as it is.
 func TestOneFileByTwoPaths(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		file := func(name, path, content string) string {
 			return `
 file "` + name + `" {
@@ -168,6 +171,9 @@ file "` + name + `" {
 }`
 		}
 		tool, legacy := "/usr/bin/tend-deploy-tool", "/bin/tend-deploy-tool"
+		if h.mac {
+			tool, legacy = "/private/etc/tend-deploy-tool", "/etc/tend-deploy-tool"
+		}
 		h.refused(h.graph(file("tool", tool, "new")+file("legacy", legacy, "old")),
 			"file.tool and file.legacy both manage "+tool+", as "+tool+" and "+legacy+": use one path")
 		h.refused(h.graph(file("tool", tool, "new")+`
@@ -201,27 +207,28 @@ file_line "x" {
 // Debian's nginx links sites-enabled to sites-available, are refused, and
 // dropping either leaves the other's.
 func TestFileBlocksThroughASymlink(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture(`mkdir -p /etc/tend-nginx/sites-available /etc/tend-nginx/sites-enabled
-printf 'server {}\n' | tee /etc/tend-nginx/sites-available/default > /etc/tend-nginx/sites-enabled/default`, "rm -rf /etc/tend-nginx")
-		block := func(name, dir, content string) string {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("nginx")
+		h.sh(`mkdir -p ` + dir + `/sites-available ` + dir + `/sites-enabled
+printf 'server {}\n' | tee ` + dir + `/sites-available/default > ` + dir + `/sites-enabled/default`)
+		block := func(name, sites, content string) string {
 			return `
 file_block "` + name + `" {
-  path    = "/etc/tend-nginx/` + dir + `/default"
+  path    = "` + dir + `/` + sites + `/default"
   content = "` + content + `"
 }`
 		}
 		gzip, status := block("gzip", "sites-available", "gzip on;"), block("status", "sites-enabled", "status;")
 		// Two files so far; then one is a link to the other.
 		h.apply(h.graph(gzip + status))
-		h.sh("ln -sfn ../sites-available/default /etc/tend-nginx/sites-enabled/default")
-		h.refused(h.graph(gzip+status), "file_block.gzip and file_block.status both manage /etc/tend-nginx/sites-available/default, as "+
-			"/etc/tend-nginx/sites-available/default and /etc/tend-nginx/sites-enabled/default: use one path")
+		h.sh("ln -sfn ../sites-available/default " + dir + "/sites-enabled/default")
+		h.refused(h.graph(gzip+status), "file_block.gzip and file_block.status both manage "+dir+"/sites-available/default, as "+
+			dir+"/sites-available/default and "+dir+"/sites-enabled/default: use one path")
 		if got := summary(h.apply(h.graph(gzip))); got != "file_block.status:forget" {
 			t.Fatalf("got %s", got)
 		}
 		want := "server {}\n# BEGIN TEND MANAGED BLOCK\ngzip on;\n# END TEND MANAGED BLOCK\n"
-		if got := h.sh("cat /etc/tend-nginx/sites-available/default"); got != want {
+		if got := h.sh("cat " + dir + "/sites-available/default"); got != want {
 			t.Fatalf("the file: %q", got)
 		}
 		// Several blocks share the file by one path, and one can change to
@@ -232,7 +239,7 @@ file_block "` + name + `" {
 			t.Fatalf("another path of the same block: %s", summary(p))
 		}
 		h.apply(h.graph(""))
-		if got := h.sh("cat /etc/tend-nginx/sites-available/default"); got != "server {}\n" {
+		if got := h.sh("cat " + dir + "/sites-available/default"); got != "server {}\n" {
 			t.Fatalf("the file: %q", got)
 		}
 	})
@@ -241,31 +248,32 @@ file_block "` + name + `" {
 // A directory that purges keeps what another resource manages in it by a
 // path that leads there another way.
 func TestPurgeKeepsPathsThroughASymlink(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("mkdir -p /srv/tend-real/a /srv/tend-real/b && ln -s tend-real /srv/tend-link && touch /srv/tend-real/a/other /srv/tend-real/b/other", "rm -rf /srv/tend-real /srv/tend-link")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("purge")
+		h.sh("mkdir -p " + dir + "/tend-real/a " + dir + "/tend-real/b && ln -s tend-real " + dir + "/tend-link && touch " + dir + "/tend-real/a/other " + dir + "/tend-real/b/other")
 		config := func(files string) *graph.Graph {
 			return h.graph(`
 directory "a" {
-  path            = "/srv/tend-link/a"
+  path            = "` + dir + `/tend-link/a"
   purge_unmanaged = true
 }
 
 directory "b" {
-  path            = "/srv/tend-real/b"
+  path            = "` + dir + `/tend-real/b"
   purge_unmanaged = true
 }` + files)
 		}
 		h.apply(config(`
 file "a" {
-  path    = "/srv/tend-real/a/f"
+  path    = "` + dir + `/tend-real/a/f"
   content = "a"
 }
 
 file "b" {
-  path    = "/srv/tend-link/b/f"
+  path    = "` + dir + `/tend-link/b/f"
   content = "b"
 }`))
-		if got := h.sh("cd /srv/tend-real && ls a b"); got != "a:\nf\n\nb:\nf\n" {
+		if got := h.sh("cd " + dir + "/tend-real && ls a b"); got != "a:\nf\n\nb:\nf\n" {
 			t.Fatalf("left %q", got)
 		}
 		if got := summary(h.apply(config(""))); got != "file.b:delete file.a:delete" {
@@ -279,30 +287,31 @@ file "b" {
 // is removed from where it was made, however its path leads there or away by
 // then.
 func TestNewPathThroughARetargetedLink(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("mkdir -p /srv/tend-rel/r1 /srv/tend-rel/r2 && printf 'a\\n' | tee /srv/tend-rel/r1/list > /srv/tend-rel/r2/list", "rm -rf /srv/tend-rel")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		rel := h.scratch("releases")
+		h.sh("mkdir -p " + rel + "/r1 " + rel + "/r2 && printf 'a\\n' | tee " + rel + "/r1/list > " + rel + "/r2/list")
 		config := func(release, path string) *graph.Graph {
 			return h.graph(`
 symlink "current" {
-  path   = "/srv/tend-rel/current"
+  path   = "` + rel + `/current"
   target = "` + release + `"
 }
 
 file "conf" {
-  path       = "/srv/tend-rel/` + path + `/conf"
+  path       = "` + rel + `/` + path + `/conf"
   content    = "x\n"
   depends_on = [symlink.current]
 }
 
 file_line "l" {
-  path       = "/srv/tend-rel/` + path + `/list"
+  path       = "` + rel + `/` + path + `/list"
   line       = "b"
   depends_on = [symlink.current]
 }`)
 		}
 		tree := func(want string) {
 			t.Helper()
-			if got := h.sh("cd /srv/tend-rel && ls r1 r2 && cat r1/list && echo - && cat r2/list"); got != want {
+			if got := h.sh("cd " + rel + " && ls r1 r2 && cat r1/list && echo - && cat r2/list"); got != want {
 				t.Fatalf("on the host: %q, want %q", got, want)
 			}
 		}
@@ -332,16 +341,16 @@ file_line "l" {
 
 		// A deploy moves the link: an archive goes from the release it was
 		// extracted into, and the next one keeps its own.
-		h.sh("cd /srv/tend-rel && mkdir r1/app r2/app && ln -s r1 current")
+		h.sh("cd " + rel + " && mkdir r1/app r2/app && ln -s r1 current")
 		one, sum1 := putArchive(h, "one.tar", tarOf(t, []archiveEntry{{name: "one", mode: 0o644, body: "1"}}))
 		two, sum2 := putArchive(h, "two.tar", tarOf(t, []archiveEntry{{name: "two", mode: 0o644, body: "2"}}))
 		const deletes = `lifecycle { on_remove = "delete" }`
-		second := archiveBlock("two", "/srv/tend-rel/r2/app", two, sum2, 0, deletes)
-		h.apply(h.graph(second + archiveBlock("one", "/srv/tend-rel/current/app", one, sum1, 0, deletes)))
-		h.sh("cd /srv/tend-rel && echo other > r1/app/two && ln -sfn r2 current")
+		second := archiveBlock("two", rel+"/r2/app", two, sum2, 0, deletes)
+		h.apply(h.graph(second + archiveBlock("one", rel+"/current/app", one, sum1, 0, deletes)))
+		h.sh("cd " + rel + " && echo other > r1/app/two && ln -sfn r2 current")
 		apps := func(want string) {
 			t.Helper()
-			if got := h.sh("cd /srv/tend-rel && ls r1/app r2/app"); got != want {
+			if got := h.sh("cd " + rel + " && ls r1/app r2/app"); got != want {
 				t.Fatalf("on the host: %q, want %q", got, want)
 			}
 		}
@@ -361,8 +370,9 @@ file_line "l" {
 // removing what was at the old paths leaves what the apply made at the new
 // ones, which the link leads to by then.
 func TestDirectoryMovesBehindALink(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("true", "rm -rf /opt/tend-app /srv/tend-app")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		scratch := h.scratch("moves")
+		before, after := scratch+"/old", scratch+"/new"
 		archive, sum := putArchive(h, "moved.tar", tarOf(t, []archiveEntry{{name: "index.html", mode: 0o644, body: "page"}}))
 		config := func(dir, link string) *graph.Graph {
 			return h.graph(link + `
@@ -383,18 +393,18 @@ file_line "conf" {
 }
 ` + archiveBlock("web", "${directory.app.path}/web", archive, sum, 0))
 		}
-		h.apply(config("/opt/tend-app", ""))
-		h.apply(config("/srv/tend-app", `
+		h.apply(config(before, ""))
+		h.apply(config(after, `
 symlink "app" {
-  path   = "/opt/tend-app"
-  target = "/srv/tend-app"
+  path   = "`+before+`"
+  target = "`+after+`"
 }
 `))
-		if got := h.sh("cd /opt/tend-app && cat conf list web/index.html"); got != "x\nb\npage" {
+		if got := h.sh("cd " + before + " && cat conf list web/index.html"); got != "x\nb\npage" {
 			t.Fatalf("after the move: %q", got)
 		}
 		h.apply(h.graph(""))
-		if h.exists("/srv/tend-app") || h.exists("/opt/tend-app") {
+		if h.exists(after) || h.exists(before) {
 			t.Fatal("not deleted")
 		}
 	})
@@ -403,14 +413,15 @@ symlink "app" {
 // An archive extracted into another's directory, by a path that leads there
 // another way, keeps what is its own.
 func TestArchivesNestedThroughASymlink(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("mkdir /srv/tend-real && ln -s tend-real /srv/tend-link", "rm -rf /srv/tend-real /srv/tend-link")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("nested")
+		h.sh("mkdir " + dir + "/tend-real && ln -s tend-real " + dir + "/tend-link")
 		outer, sum := putArchive(h, "outer.tar", tarOf(t, []archiveEntry{{name: "webapps/ROOT/index.html", mode: 0o644, body: "the outer page"}}))
 		inner, is := putArchive(h, "inner.tar", tarOf(t, []archiveEntry{{name: "index.html", mode: 0o644, body: "inner"}}))
 		for _, dirs := range [][2]string{{"link", "real"}, {"real", "link"}} {
-			h.apply(h.graph(archiveBlock("outer", "/srv/tend-"+dirs[0]+"/app", outer, sum, 0) +
-				strings.Replace(archiveBlock("inner", "/srv/tend-"+dirs[1]+"/app/webapps/ROOT", inner, is, 0), "{", "{\n  depends_on = [archive.outer]", 1)))
-			if got := h.sh("cat /srv/tend-real/app/webapps/ROOT/index.html"); got != "inner" {
+			h.apply(h.graph(archiveBlock("outer", dir+"/tend-"+dirs[0]+"/app", outer, sum, 0) +
+				strings.Replace(archiveBlock("inner", dir+"/tend-"+dirs[1]+"/app/webapps/ROOT", inner, is, 0), "{", "{\n  depends_on = [archive.outer]", 1)))
+			if got := h.sh("cat " + dir + "/tend-real/app/webapps/ROOT/index.html"); got != "inner" {
 				t.Fatalf("outer by the %s: %q", dirs[0], got)
 			}
 			h.apply(h.graph(""))

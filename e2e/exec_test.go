@@ -80,8 +80,9 @@ exec "kept" {
 // interpreter its first line names, as the user, also for unless and undo, and
 // leaves no copy.
 func TestExecScript(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-tester")
+		h.user("tend-tester")
 		setup := `#!/bin/bash
 set -euo pipefail
 words=(from "$GREETING")
@@ -94,20 +95,20 @@ exec "setup" {
   command = file("setup.sh")
   unless  = "#!/bin/bash\n[[ -e ~/done ]]"
   undo    = file("undo.sh")
-  user    = "tester"
+  user    = "tend-tester"
   env     = { GREETING = "tend" }
 }`, "setup.sh", setup, "undo.sh", "#!/bin/bash\nfiles=(~/ran ~/done)\nrm -f \"${files[@]}\"\n")
 		if got := summary(h.apply(cfg)); got != "exec.setup:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cat /home/tester/ran"); got != "tester from tend /home/tester\n" {
+		if got := h.sh("cat " + home + "/ran"); got != "tend-tester from tend "+home+"\n" {
 			t.Fatalf("the script wrote %q", got)
 		}
 		if got := h.sh("ls /tmp"); strings.Contains(got, "tend-exec-") {
 			t.Fatalf("left in /tmp: %s", got)
 		}
 		h.apply(h.graph(""))
-		if h.exists("/home/tester/ran") || h.exists("/home/tester/done") {
+		if h.exists(home+"/ran") || h.exists(home+"/done") {
 			t.Fatal("undo did not run")
 		}
 	})

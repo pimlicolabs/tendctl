@@ -9,7 +9,7 @@ import (
 )
 
 func TestFileAbsent(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-absent"
 		h.fixture("echo x > "+path, "rm -rf "+path)
 		block := func(attrs string) string {
@@ -72,25 +72,26 @@ file "nowhere" {
 
 // A user's link never leads the deletion to a file of the system.
 func TestFileAbsentInAHome(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-absent")
 		h.user("tend-absent")
 		h.fixture("mkdir /etc/tend-absent-d && touch /etc/tend-absent-d/f", "rm -rf /etc/tend-absent-d")
 		h.as("tend-absent", "ln -s /etc/tend-absent-d conf && ln -s /etc/tend-absent-d/f link && echo x > own")
 		planFails(t, h, `
 file "f" {
-  path   = "/home/tend-absent/conf/f"
+  path   = "`+home+`/conf/f"
   absent = true
-}`, []string{"/home/tend-absent/conf is a symbolic link that not only root can change"})
+}`, []string{home + "/conf is a symbolic link that not only root can change"})
 		h.apply(h.graph(`
 file "own" {
-  path   = "/home/tend-absent/own"
+  path   = "` + home + `/own"
   absent = true
 }
 symlink "link" {
-  path   = "/home/tend-absent/link"
+  path   = "` + home + `/link"
   absent = true
 }`))
-		if got := h.sh("ls /home/tend-absent /etc/tend-absent-d"); got != "/etc/tend-absent-d:\nf\n\n/home/tend-absent:\nconf\n" {
+		if got := h.sh("ls /etc/tend-absent-d; cd " + home + " && ls -d conf link own 2>/dev/null || true"); got != "f\nconf\n" {
 			t.Fatalf("got %q", got)
 		}
 	})
@@ -127,10 +128,10 @@ file "f" {
 }
 
 func TestDirectoryAbsent(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const dir = "/srv/tend-absent"
-		h.fixture("mkdir -p "+dir+"/old/sub && touch "+dir+"/old/a "+dir+"/old/sub/b "+dir+"/kept && ln -s "+dir+"/kept "+dir+"/old/link", "rm -rf "+dir)
-		const old = `
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("absent")
+		h.sh("mkdir -p " + dir + "/old/sub && touch " + dir + "/old/a " + dir + "/old/sub/b " + dir + "/kept && ln -s " + dir + "/kept " + dir + "/old/link")
+		old := `
 directory "old" {
   path   = "` + dir + `/old"
   absent = true
@@ -153,12 +154,24 @@ file "in" {
 		}
 
 		// tend's state is on every host by now.
-		for _, path := range []string{"/var/lib/tend", "/var/lib", "/var"} {
+		// /var is a link on a Mac.
+		state := map[string]string{
+			"/var/lib/tend": "tend does not delete /var/lib/tend: its own state is in /var/lib/tend",
+			"/var/lib":      "tend does not delete /var/lib: its own state is in /var/lib/tend",
+			"/var":          "tend does not delete /var: its own state is in /var/lib/tend",
+		}
+		if h.mac {
+			state["/private/var"] = "tend does not delete /private/var: its own state is in /var/lib/tend"
+			state["/var/lib/tend"] = "tend does not delete /private/var/lib/tend: its own state is in /var/lib/tend"
+			state["/var/lib"] = "tend does not delete /private/var/lib: its own state is in /var/lib/tend"
+			state["/var"] = "/var is a symbolic link"
+		}
+		for path, want := range state {
 			planFails(t, h, `
 directory "d" {
   path   = "`+path+`"
   absent = true
-}`, []string{"tend does not delete " + path + ": its own state is in /var/lib/tend"})
+}`, []string{want})
 		}
 	})
 }
@@ -166,19 +179,21 @@ directory "d" {
 // In a directory that is purged, and in one an archive fills: neither puts
 // back or fights over what another resource keeps absent.
 func TestDirectoryAbsentInAnother(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		purged := h.scratch("purged")
+		extracted := h.scratch("absent") + "/app"
 		h.findutils()
-		h.fixture("mkdir -p /srv/tend-purged && touch /srv/tend-purged/gone /srv/tend-purged/stray", "rm -rf /srv/tend-purged")
+		h.sh("touch " + purged + "/gone " + purged + "/stray")
 		src, sum := putArchive(h, "tend-absent.tar", tarOf(t, []archiveEntry{
 			{name: "app/run", mode: 0o755, body: "run"},
 			{name: "app/README", mode: 0o644, body: "readme"},
 			{name: "app/docs/a", mode: 0o644, body: "a"},
 			{name: "app/docs/more/b", mode: 0o644, body: "b"},
 		}))
-		app := archiveBlock("app", "/opt/tend-absent", src, sum, 1)
+		app := archiveBlock("app", extracted, src, sum, 1)
 		g := h.graph(`
 directory "purged" {
-  path            = "/srv/tend-purged"
+  path            = "` + purged + `"
   purge_unmanaged = true
 }
 file "gone" {
@@ -194,7 +209,7 @@ file "readme" {
   absent = true
 }`)
 		h.apply(g)
-		if got := h.sh("ls -A /srv/tend-purged; cd /opt/tend-absent && find . | LC_ALL=C sort"); got != ".\n./run\n" {
+		if got := h.sh("ls -A " + purged + "; cd " + extracted + " && find . | LC_ALL=C sort"); got != ".\n./run\n" {
 			t.Fatalf("got %q", got)
 		}
 		if p := h.plan(g); !p.Done() {
@@ -202,7 +217,7 @@ file "readme" {
 		}
 		// Once nothing keeps them absent, the archive's entries are its own.
 		h.apply(h.graph(app + removed("directory.purged", "forget")))
-		if got := h.sh("cd /opt/tend-absent && find . | LC_ALL=C sort"); got != ".\n./README\n./docs\n./docs/a\n./docs/more\n./docs/more/b\n./run\n" {
+		if got := h.sh("cd " + extracted + " && find . | LC_ALL=C sort"); got != ".\n./README\n./docs\n./docs/a\n./docs/more\n./docs/more/b\n./run\n" {
 			t.Fatalf("got %q", got)
 		}
 		if p := h.plan(h.graph(app)); !p.Done() {
@@ -238,7 +253,7 @@ directory "d" {
 }
 
 func TestSymlinkAbsent(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.fixture("mkdir /etc/tend-links && touch /etc/tend-links/f && ln -s f /etc/tend-links/l && ln -s missing /etc/tend-links/broken", "rm -rf /etc/tend-links")
 		g := h.graph(`
 symlink "l" {
