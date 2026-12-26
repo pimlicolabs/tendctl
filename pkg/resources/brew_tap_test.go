@@ -1,6 +1,8 @@
 package resources
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -61,10 +63,52 @@ func TestBrewTapObserved(t *testing.T) {
 		{BrewTapSpec{}, brewTapObserved{}},
 		{BrewTapSpec{URL: "https://e.com/x"}, brewTapObserved{URL: url}},
 		{BrewTapSpec{Trust: &no}, brewTapObserved{Trust: &yes}},
+		{BrewTapSpec{URL: url}, brewTapObserved{URL: url}},
 	} {
 		if got := tc.spec.observed(url, true); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%+v: got %+v, want %+v", tc.spec, got, tc.want)
 		}
+	}
+}
+
+// A token in the URL of a tap on the host is in no plan, and not in what tells
+// that the tap could not move; the URL stays as it was.
+func TestBrewTapCredentials(t *testing.T) {
+	const remote, to = "https://bot:s3cret@e.com/x", "https://e.com/x"
+	s := &BrewTapSpec{Name: "a/b", URL: to}
+	if got := s.observed(remote, false).URL; got != "https://****@e.com/x" {
+		t.Errorf("observed %s", got)
+	}
+	if got := (&BrewTapSpec{URL: "https://e.com/x?ref=1"}).observed("https://e.com/x?ref=1", false).URL; got != "https://e.com/x?ref=1" {
+		t.Errorf("the config's own URL: %s", got)
+	}
+
+	config := "[remote \"origin\"]\n\turl = " + remote + "\n"
+	asked := brewOnHost(t, map[string]string{"Library/Taps/a/homebrew-b/.git/config": config})
+	prefix := brewPrefixes[0]
+	script := `#!/bin/sh
+cd "$(dirname "$0")/.." || exit 1
+case $1 in tap-info) printf '[{"installed":true,"trusted":false,"remote":"` + remote + `"}]'; exit ;; esac
+echo "$*" >>log
+echo moved >Library/Taps/a/homebrew-b/.git/config
+echo "==> a/b: changed remote from ` + remote + ` to $4" >&2
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(prefix, "bin/brew"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := declaring(t, s)
+	var logged []string
+	c.Log = func(msg string) { logged = append(logged, msg) }
+	err := brewTapImpl{}.Update(c, s, brewTapObserved{URL: "x"}, struct{}{})
+	if err == nil || strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "changed remote from https://****@e.com/x") {
+		t.Errorf("err = %v", err)
+	}
+	if all := asked() + strings.Join(logged, "\n"); strings.Contains(all, "s3cret") {
+		t.Errorf("shown: %s", all)
+	}
+	if got, err := os.ReadFile(filepath.Join(prefix, "Library/Taps/a/homebrew-b/.git/config")); err != nil || string(got) != config {
+		t.Errorf("git's config: %q, %v", got, err)
 	}
 }
 

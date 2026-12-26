@@ -194,11 +194,14 @@ func (b *homebrew) brewed() ([]*brewed, error) {
 	return all, nil
 }
 
+// tapDirs are where the taps can be: Homebrew's repository is the prefix on Apple
+// silicon, and in it on Intel.
+var tapDirs = []string{"Library/Taps", "Homebrew/Library/Taps"}
+
 // taps lists the taps on the host, but for Homebrew's own formulae and casks.
 func (b *homebrew) taps() ([]string, error) {
 	var taps []string
-	// Homebrew's repository is the prefix on Apple silicon, and in it on Intel.
-	for _, dir := range []string{"Library/Taps", "Homebrew/Library/Taps"} {
+	for _, dir := range tapDirs {
 		users, err := b.readDir(dir)
 		if err != nil {
 			return nil, err

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -121,11 +122,14 @@ func (brewTapImpl) Read(c *resource.Ctx, s *BrewTapSpec) (brewTapObserved, bool,
 	return s.observed(t.Remote, t.Trusted), true, nil
 }
 
-// observed is what a tap with the remote and the trust shows of what s sets.
+// observed is what a tap with the remote and the trust shows of what s sets. A
+// remote that someone gave the tap can hold credentials, which it leaves out.
 func (s *BrewTapSpec) observed(remote string, trusted bool) brewTapObserved {
 	var o brewTapObserved
 	if s.URL != "" {
-		o.URL = remote
+		if o.URL = remote; remote != s.URL {
+			o.URL = redactGitURLs(remote)
+		}
 	}
 	if s.Trust != nil {
 		o.Trust = &trusted
@@ -196,11 +200,25 @@ func (brewTapImpl) Update(c *resource.Ctx, s *BrewTapSpec, current brewTapObserv
 }
 
 // moveTap gives the tap another URL, and the old one back when brew cannot
-// fetch from the new one. Homebrew trusts a tap at its URL, so one that moved
+// fetch from the new one: git's config as it was, without a command. The old URL
+// can hold credentials, which the log and the list of processes would show, and
+// brew would fetch from it. Homebrew trusts a tap at its URL, so one that moved
 // starts without trust; the old URL loses its trust when that is the
 // resource's (trusts).
 func (b *homebrew) moveTap(c *resource.Ctx, name, to string, trusts bool) error {
 	t, err := b.tap(c, name)
+	if err != nil {
+		return err
+	}
+	config, err := b.tapDir(name)
+	if err != nil {
+		return err
+	}
+	config += "/.git/config"
+	before, ok, err := readFileIn(b.root, config)
+	if err == nil && !ok {
+		err = fmt.Errorf("%s does not exist: the tap is no git repository", filepath.Join(b.root.Name(), config))
+	}
 	if err != nil {
 		return err
 	}
@@ -213,14 +231,28 @@ func (b *homebrew) moveTap(c *resource.Ctx, name, to string, trusts bool) error 
 	if _, err = b.run(c, "tap", "--custom-remote", name, to); err == nil {
 		return nil
 	}
-	_, uerr := b.run(c, "tap", "--custom-remote", name, t.Remote)
+	_, uerr := editFileIn(b.root, config, nil, func([]byte) ([]byte, error) { return before, nil })
 	if uerr == nil && untrust {
 		uerr = b.trust(c, name, true)
 	}
 	if uerr != nil {
-		err = fmt.Errorf("%w; going back to %s failed: %w", err, t.Remote, uerr)
+		err = fmt.Errorf("%w; going back to %s failed: %w", err, redactGitURLs(t.Remote), uerr)
 	}
 	return err
+}
+
+// tapDir is the directory of the tap name, relative to the prefix.
+func (b *homebrew) tapDir(name string) (string, error) {
+	user, repo, _ := strings.Cut(name, "/")
+	for _, dir := range tapDirs {
+		dir += "/" + user + "/homebrew-" + repo
+		if _, err := b.root.Lstat(dir); err == nil {
+			return dir, nil
+		} else if !isGone(err) {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("the tap %s has no directory in %s", name, b.root.Name())
 }
 
 func (brewTapImpl) Delete(c *resource.Ctx, s *BrewTapSpec, _ struct{}) error {

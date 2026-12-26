@@ -798,6 +798,40 @@ func TestBrewTapLifecycle(t *testing.T) {
 	})
 }
 
+// TestBrewTapCredentials: a token in the URL that a tap has on the host is not
+// shown, also when the move to another URL fails.
+func TestBrewTapCredentials(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		b := brewSetup(h)
+		b.tapped()
+		const token = "tend-t0ken"
+		old := "https://tendbot:" + token + "@127.0.0.1:1/homebrew-e2e.git"
+		b.asSh("git -C " + b.prefix + "/Library/Taps/tend/homebrew-e2e remote set-url origin " + old)
+		tap := func(url string) *graph.Graph {
+			return b.graph(brewed("brew_tap", "tend/e2e", fmt.Sprintf("url = %q", url)))
+		}
+		bad, shown := tap(b.dir+"/nowhere"), ""
+		p := b.plan(bad)
+		_, err := b.target.Apply(t.Context(), bad, p, func(e engine.Event) { shown += e.Message + "\n" })
+		if err == nil || !strings.Contains(err.Error(), b.dir+"/nowhere") {
+			t.Fatalf("err = %v", err)
+		}
+		if got := b.tapState(); !strings.HasPrefix(got, old+" ") {
+			t.Fatalf("the tap has another URL now: %s", got)
+		}
+		for _, text := range []string{fmt.Sprintf("%+v", p), shown, err.Error()} {
+			if strings.Contains(text, token) {
+				t.Fatalf("shows the token: %s", text)
+			}
+		}
+		if got := fmt.Sprint(p.Changes[0].Diff[0].Old); got != "https://****@127.0.0.1:1/homebrew-e2e.git" {
+			t.Fatalf("shows %s", got)
+		}
+		b.apply(tap(b.tap))
+		b.wantTap(b.tap + " true")
+	})
+}
+
 func TestBrewTapAdopted(t *testing.T) {
 	onHosts(t, macHosts, func(t *testing.T, h *host) {
 		b := brewSetup(h)

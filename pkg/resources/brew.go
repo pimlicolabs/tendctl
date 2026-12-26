@@ -46,20 +46,45 @@ type homebrew struct {
 func openBrew() (b *homebrew, ok bool, err error) {
 	for _, prefix := range brewPrefixes {
 		bin := filepath.Join(prefix, "bin/brew")
-		fi, err := os.Stat(bin)
-		if isGone(err) {
+		if _, err := os.Stat(bin); isGone(err) {
 			continue
-		}
-		if err != nil {
+		} else if err != nil {
 			return nil, false, err
 		}
 		root, err := os.OpenRoot(prefix)
 		if err != nil {
 			return nil, false, err
 		}
-		return &homebrew{bin: bin, uid: int(statOf(fi).Uid), root: root}, true, nil
+		uid, err := brewOwner(root)
+		if err != nil {
+			root.Close()
+			return nil, false, err
+		}
+		return &homebrew{bin: bin, uid: uid, root: root}, true, nil
 	}
 	return nil, false, nil
+}
+
+// brewOwner is whose the Homebrew in root is: the owner of its prefix, or on
+// Intel, where that is root's /usr/local, of its repository in it. Whose
+// bin/brew is says nothing: Homebrew's owner can make it a link to a file of
+// another user, as whom tend would then run what they put there.
+func brewOwner(root *os.Root) (int, error) {
+	fi, err := root.Stat(".")
+	if err != nil {
+		return 0, err
+	}
+	if uid := int(statOf(fi).Uid); uid != 0 {
+		return uid, nil
+	}
+	fi, err = root.Lstat("Homebrew")
+	if isGone(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return int(statOf(fi).Uid), nil
 }
 
 // needBrew is openBrew for Create and Update.
@@ -92,11 +117,11 @@ var brewEnv = []string{
 // brew takes no name for a file in the owner's home.
 func (b *homebrew) command(args []string, env ...string) (resource.Command, error) {
 	if b.uid == 0 {
-		return resource.Command{}, fmt.Errorf("%s belongs to root, and Homebrew does not run as root: give %s to the user who is to run it", b.bin, b.root.Name())
+		return resource.Command{}, fmt.Errorf("the Homebrew in %s belongs to root, and Homebrew does not run as root: give it to the user who is to run it", b.root.Name())
 	}
 	u, err := nss.LookupID(b.uid)
 	if err != nil {
-		return resource.Command{}, fmt.Errorf("owner of %s: %w", b.bin, err)
+		return resource.Command{}, fmt.Errorf("owner of %s: %w", b.root.Name(), err)
 	}
 	return resource.Command{Name: b.bin, Args: args, User: u.Username, Dir: "/", Env: slices.Concat(brewEnv, env)}, nil
 }
@@ -108,7 +133,24 @@ func (b *homebrew) ask(c *resource.Ctx, env []string, args ...string) (string, e
 	if err != nil {
 		return "", err
 	}
-	return c.Output(cmd)
+	out, err := c.Output(cmd)
+	return out, brewFailed(err)
+}
+
+// brewError is the error of a brew that failed, without the credentials in the
+// URLs that brew printed, such as the one a tap had.
+type brewError struct{ err error }
+
+var brewUserinfo = regexp.MustCompile(`(://)[^\s/]*@`)
+
+func (e brewError) Error() string { return brewUserinfo.ReplaceAllString(e.err.Error(), "${1}****@") }
+func (e brewError) Unwrap() error { return e.err }
+
+func brewFailed(err error) error {
+	if err == nil {
+		return nil
+	}
+	return brewError{err}
 }
 
 // brewLockWait is how long a command waits for another brew to be done with
@@ -132,6 +174,7 @@ func (b *homebrew) run(c *resource.Ctx, args ...string) (string, error) {
 func (b *homebrew) runCommand(c *resource.Ctx, cmd resource.Command) (string, error) {
 	c.Logf("brew %s", strings.Join(cmd.Args, " "))
 	out, err := retryBusy(c, brewLockWait, func(time.Duration) (string, error) { return c.Run(cmd) }, brewLocked)
+	err = brewFailed(err)
 	if hint := brewHint(out, cmd.User); err != nil && hint != "" {
 		err = fmt.Errorf("%w\n%s", err, hint)
 	}

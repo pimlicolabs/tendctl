@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -167,6 +168,47 @@ func TestBrewCommand(t *testing.T) {
 	b.uid = 0
 	if _, err := b.command([]string{"list"}); err == nil || !strings.Contains(err.Error(), "belongs to root, and Homebrew does not run as root") {
 		t.Errorf("root's: %v", err)
+	}
+}
+
+// TestBrewOwner: brew runs as the owner of the prefix, wherever its owner has
+// bin/brew lead.
+func TestBrewOwner(t *testing.T) {
+	brewOnHost(t, map[string]string{})
+	bin := filepath.Join(brewPrefixes[0], "bin/brew")
+	if err := os.Remove(bin); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/bin/sh", bin); err != nil { // root's
+		t.Fatal(err)
+	}
+	b, ok, err := openBrew()
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	defer b.Close()
+	if b.uid != os.Getuid() {
+		t.Errorf("runs as %d, want %d", b.uid, os.Getuid())
+	}
+	// Root's prefix without a repository of someone else in it.
+	root, err := os.OpenRoot("/usr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if uid, err := brewOwner(root); err != nil || uid != 0 {
+		t.Errorf("root's: %d, %v", uid, err)
+	}
+}
+
+func TestBrewError(t *testing.T) {
+	_, exit := (&resource.Ctx{Context: t.Context()}).Run(resource.Command{Name: "false"})
+	err := brewFailed(fmt.Errorf("%w\na/b: changed remote from https://bot:s3cret@e.com/x to https://e.com/python@3", exit))
+	if got := err.Error(); strings.Contains(got, "s3cret") || !strings.Contains(got, "from https://****@e.com/x to https://e.com/python@3") {
+		t.Errorf("shown: %s", got)
+	}
+	if !refused(err) || brewFailed(nil) != nil {
+		t.Errorf("no failure of brew: %v", err)
 	}
 }
 
