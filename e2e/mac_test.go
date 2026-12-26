@@ -167,6 +167,8 @@ func (h *host) leaveMac() {
 	}
 }
 
+// undoMac runs the undos of the fixtures, the last one first. Apple's Python
+// keeps the bytecode of what root runs in root's caches.
 func (h *host) undoMac() {
 	h.t.Helper()
 	out, err := h.try(`cd ` + macTest + `
@@ -176,6 +178,7 @@ done
 rm -f began
 if test -e state; then rm -rf ` + macState + ` && mv state ` + macState + `; elif test -e none; then rm -rf ` + macState + `; fi
 cd / && rm -rf ` + macTest + `
+rm -rf /var/root/Library/Caches/com.apple.python/opt/tend-*
 rmdir ` + macRoot + ` 2>/dev/null || true`)
 	if err != nil {
 		h.t.Errorf("leave the Mac as it was: %v: %s", err, out)
