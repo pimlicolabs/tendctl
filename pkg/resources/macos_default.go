@@ -19,7 +19,7 @@ import (
 
 // MacOSDefaultSpec is one key of one domain of macOS's settings.
 type MacOSDefaultSpec struct {
-	Domain      string `hcl:"domain" json:"domain" doc:"The domain that has the key: that of an app, such as \"com.apple.dock\", or \"NSGlobalDomain\" for what holds in every app. One that is in a directory below /Library/Preferences is given by its path without .plist, such as \"/Library/Preferences/SystemConfiguration/com.apple.smb.server\"."`
+	Domain      string `hcl:"domain" json:"domain" doc:"The domain that has the key: that of an app, such as \"com.apple.dock\", or \"NSGlobalDomain\" for what holds in every app. One that is in a directory below /Library/Preferences is given by its path without .plist, such as \"/Library/Preferences/SystemConfiguration/com.apple.smb.server\". Case does not matter: com.apple.Dock is com.apple.dock."`
 	Key         string `hcl:"key" json:"key" doc:"The key, such as \"autohide\". Case matters."`
 	Value       any    `hcl:"value" json:"value" doc:"The whole value: a boolean, a number, text, a list or a map, and lists and maps in these. It keeps its type: true, 1 and \"1\" are three values. A whole number is written as an integer, which apps take for a real too, and another as a real. Whole numbers can have up to 53 bits. A list or map replaces the one that is there, with all that is in it. Plans show the value and state keeps it: mark a secret with sensitive()."`
 	User        string `hcl:"user,optional" json:"user,omitempty" doc:"Whose setting it is, also while they are not logged in. Omit it for the system's, in /Library/Preferences."`
@@ -74,7 +74,7 @@ func (s *MacOSDefaultSpec) normalizeDomain() error {
 	} else if s.Domain == "" || strings.HasPrefix(s.Domain, "-") || strings.ContainsAny(s.Domain, "/\x00\n") {
 		return fmt.Errorf("domain %q must be a name, such as \"com.apple.dock\" or %q, or a path in %s", s.Domain, globalDomain, systemPreferences)
 	}
-	if s.Domain == ".GlobalPreferences" || s.Domain == "Apple Global Domain" {
+	if strings.EqualFold(s.Domain, ".GlobalPreferences") || s.Domain == "Apple Global Domain" {
 		s.Domain = globalDomain
 	}
 	return nil
@@ -120,8 +120,15 @@ var MacOSDefault = resource.Define[MacOSDefaultSpec, macosDefaultObserved, struc
 
 func (macosDefaultImpl) Systems() []string { return []string{"darwin"} }
 
+// ID has the domain in lower case. macOS keeps each in a file of its name, and
+// its disks take com.apple.Dock and com.apple.dock for one: as two resources they
+// would undo each other. NSGlobalDomain is no file's name.
 func (macosDefaultImpl) ID(s *MacOSDefaultSpec) string {
-	id := s.Domain + ": " + s.Key
+	domain := s.Domain
+	if domain != globalDomain {
+		domain = strings.ToLower(domain)
+	}
+	id := domain + ": " + s.Key
 	switch {
 	case s.CurrentHost:
 		return id + " (user " + s.User + ", current host)"
@@ -233,8 +240,15 @@ func (macosDefaultImpl) Desired(_ *resource.Ctx, s *MacOSDefaultSpec) (macosDefa
 	return macosDefaultObserved{observeDefault(v)}, err
 }
 
-func (macosDefaultImpl) Create(c *resource.Ctx, s *MacOSDefaultSpec, _ *macosDefaultObserved) (struct{}, error) {
-	return struct{}{}, writeDefault(c, s)
+func (i macosDefaultImpl) Create(c *resource.Ctx, s *MacOSDefaultSpec, existing *macosDefaultObserved) (struct{}, error) {
+	err := writeDefault(c, s)
+	if err != nil && existing == nil {
+		// Such as after an interrupt: a key that stays would be adopted.
+		if undo := i.Delete(c, s, struct{}{}); undo != nil {
+			err = errors.Join(err, fmt.Errorf("undoing it: %w", undo))
+		}
+	}
+	return struct{}{}, err
 }
 
 func (macosDefaultImpl) Update(c *resource.Ctx, s *MacOSDefaultSpec, _ macosDefaultObserved, _ struct{}) error {

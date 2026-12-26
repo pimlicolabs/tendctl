@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"os/user"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -29,10 +31,13 @@ func TestMacOSDefaultNormalize(t *testing.T) {
 		`{"domain": "com.apple.screensaver", "key": "idleTime", "value": 1, "user": "nik", "current_host": true}`: {"com.apple.screensaver: idleTime (user nik, current host)", "-currentHost export com.apple.screensaver -"},
 		`{"domain": "com.apple.loginwindow", "key": "k", "value": ""}`:                                            {"com.apple.loginwindow: k", "export /Library/Preferences/com.apple.loginwindow -"},
 		`{"domain": "/Library/Preferences/com.apple.loginwindow", "key": "k", "value": ""}`:                       {"com.apple.loginwindow: k", "export /Library/Preferences/com.apple.loginwindow -"},
-		`{"domain": "/Library/Preferences/a/b", "key": "k", "value": ""}`:                                         {"/Library/Preferences/a/b: k", "export /Library/Preferences/a/b -"},
+		`{"domain": "/Library/Preferences/a/b", "key": "k", "value": ""}`:                                         {"/library/preferences/a/b: k", "export /Library/Preferences/a/b -"},
 		`{"domain": "NSGlobalDomain", "key": "k", "value": ""}`:                                                   {"NSGlobalDomain: k", "export /Library/Preferences/.GlobalPreferences -"},
 		`{"domain": "/Library/Preferences/.GlobalPreferences", "key": "k", "value": ""}`:                          {"NSGlobalDomain: k", "export /Library/Preferences/.GlobalPreferences -"},
 		`{"domain": "Apple Global Domain", "key": "k", "value": "", "user": "nik"}`:                               {"NSGlobalDomain: k (user nik)", "export NSGlobalDomain -"},
+		`{"domain": ".globalpreferences", "key": "k", "value": ""}`:                                               {"NSGlobalDomain: k", "export /Library/Preferences/.GlobalPreferences -"},
+		`{"domain": "com.apple.Terminal", "key": "Startup", "value": "", "user": "nik"}`:                          {"com.apple.terminal: Startup (user nik)", "export com.apple.Terminal -"},
+		`{"domain": "/Library/Preferences/A/b", "key": "k", "value": ""}`:                                         {"/library/preferences/a/b: k", "export /Library/Preferences/A/b -"},
 	} {
 		s, err := macosDefault(spec)
 		if err != nil {
@@ -168,4 +173,38 @@ func TestMacOSDefaultSchema(t *testing.T) {
 		}
 	}
 	t.Error("value is no required attribute")
+}
+
+// TestMacOSDefaultFailedCreate: a create that fails deletes the key, which the
+// next plan would adopt otherwise, unless the key was there before.
+func TestMacOSDefaultFailedCreate(t *testing.T) {
+	u, err := user.Current()
+	must(t, err)
+	me, dir := u.Username, t.TempDir()
+	fakeAccounts(t, map[string]string{me: dir})
+	onPath(t, dir)
+	domain := filepath.Join(dir, "domain")
+	// An app writes its own value over each that is imported.
+	const other = `<plist version="1.0"><dict><key>k</key><integer>2</integer></dict></plist>`
+	log := fakeTool(t, dir, "defaults", `case $1 in
+export) if [ -e `+domain+` ]; then cat `+domain+`; else echo '<plist version="1.0"><dict/></plist>'; fi ;;
+import) cat >/dev/null; echo '`+other+`' >`+domain+` ;;
+delete) rm `+domain+` ;;
+esac`)
+	fakeTool(t, dir, "plutil", "cat")
+	s, err := macosDefault(`{"domain": "x", "key": "k", "value": 1, "user": "` + me + `"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &resource.Ctx{Context: t.Context()}
+	for _, existing := range []*macosDefaultObserved{nil, {Value: 3}} {
+		_, err := macosDefaultImpl{}.Create(c, s, existing)
+		if err == nil || !strings.Contains(err.Error(), "does not have the value") || strings.Contains(err.Error(), "undoing") {
+			t.Fatalf("err = %v", err)
+		}
+		if _, err := os.Stat(domain); (err == nil) != (existing != nil) {
+			runs, _ := os.ReadFile(log)
+			t.Errorf("there before: %t, there now: %t, ran:\n%s", existing != nil, err == nil, runs)
+		}
+	}
 }
