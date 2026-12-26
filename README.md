@@ -83,8 +83,8 @@ directory "data" {
   (a map or a set of strings; `each.key`, `each.value`; instances are
   `type.name["key"]`), `depends_on`, `triggered_by` (react to a change of these
   resources, such as by running a command again; a `systemd_service` has
-  `reloaded_by` and `restarted_by` instead), `triggers` (the same from the other
-  side: have these resources react, as in
+  `reloaded_by` and `restarted_by` instead, a `launchd_service` `restarted_by`),
+  `triggers` (the same from the other side: have these resources react, as in
   `triggers = systemd_service.caddy.reload`), and a `lifecycle` block with
   `prevent_destroy`, `on_remove` (`"delete"` or `"forget"`) and
   `ignore_changes`. The lists take one resource without brackets, and may name a
@@ -98,8 +98,9 @@ directory "data" {
   that left the config.
 - Functions read files next to the config (`file`, `templatefile`, `fileset`)
   and work on strings and collections. Configs cannot define functions.
-- Resource types cover files, packages, language packages, users and access,
-  git, services, system settings, the firewall and SELinux.
+- Resource types cover files, packages, Homebrew, language packages, users and
+  access, git, services (systemd's and macOS's launchd), system settings, macOS
+  settings, the firewall and SELinux.
 - A `provider "docker" {}` block adds the types of a provider, a separate
   program. tend has two, for Docker and PostgreSQL. Releases do not include them
   yet: `scripts/build-provider docker ./tend-docker` builds one, and
