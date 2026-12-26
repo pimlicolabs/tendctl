@@ -230,3 +230,40 @@ func TestFleetSensitive(t *testing.T) {
 		}
 	})
 }
+
+// An object that is sensitive as a whole hides itself on every host, and not the
+// names of the hosts: a config still makes a resource for each.
+func TestFleetSensitiveObject(t *testing.T) {
+	onFleet(t, 2, func(t *testing.T, h []*host) {
+		dir := writeTree(t, map[string]string{
+			"c/main.hcl": `
+variable "key" {}
+file "peer" {
+  for_each = { for n, h in fleet.groups.all : n => fleet.hosts[n].vars.key if n != fleet.host.name }
+  path     = "` + fleetFile + `-${each.key}"
+  content  = "${each.value.id} of ${each.key}\n"
+}
+file "names" {
+  path    = "` + fleetFile + `"
+  content = "${join(" ", keys(fleet.hosts))}\n"
+}
+`,
+			"fleet.hcl": "group \"all\" {\n  config = [\"./c\"]\n  vars = { key = sensitive({ id = \"" + firstSecret + "\" }) }\n}\n" +
+				inContainer("db", h[0], "") + inContainer("web", h[1], ""),
+		})
+		fleet := filepath.Join(dir, "fleet.hcl")
+		quiet(t, 0, "validate", "-f", fleet)
+		has(t, quiet(t, 0, "hosts", "-f", fleet, "--on", "db"), "key = (sensitive)")
+		has(t, quiet(t, 0, "plan", "-f", fleet), `file.peer["db"]`, `file.peer["web"]`, "content: (sensitive)", "Fleet: 2 hosts to change.")
+		quiet(t, 0, "plan", "-f", fleet, "--json")
+		has(t, quiet(t, 0, "apply", "-f", fleet, "--yes"), "Fleet: 2 hosts applied.")
+		for i, peer := range []string{"web", "db"} {
+			if got, want := h[i].sh("cat "+fleetFile+"-"+peer+" "+fleetFile), firstSecret+" of "+peer+"\ndb web\n"; got != want {
+				t.Fatalf("host %d: %q, want %q", i, got, want)
+			}
+		}
+		has(t, quiet(t, 0, "plan", "-f", fleet, "--detailed-exitcode"), "No changes")
+		h[0].sh("echo by hand > " + fleetFile)
+		has(t, quiet(t, 0, "plan", "-f", fleet), "-by hand", "+db web")
+	})
+}

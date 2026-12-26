@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/secret"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
@@ -221,5 +222,165 @@ func TestSensitiveDestination(t *testing.T) {
 	hosts[0].apply = func(context.Context) error { return errors.New("no " + hunter) }
 	if err := r.Apply(context.Background(), ignoreEvent, ignoreDone)[0].Err; err == nil || err.Error() != "no (sensitive)" {
 		t.Errorf("apply: %v", err)
+	}
+}
+
+// shapes are sensitive values with hunter in them, marked as a whole and inside.
+var shapes = []string{
+	`sensitive("` + hunter + `")`,
+	`sensitive({ id = "` + hunter + `" })`,
+	`sensitive({ "` + hunter + `" = "a" })`,
+	`sensitive({ in = { id = "` + hunter + `" } })`,
+	`sensitive(["` + hunter + `"])`,
+	`sensitive([{ id = "` + hunter + `" }])`,
+	`sensitive(toset(["` + hunter + `"]))`,
+	`sensitive(tomap({ id = "` + hunter + `" }))`,
+	`{ id = sensitive("` + hunter + `"), in = sensitive({ id = "` + hunter + `" }) }`,
+	`[sensitive({ id = "` + hunter + `" })]`,
+	`toset([sensitive("` + hunter + `")])`,
+}
+
+// around returns a fleet with the hosts a and b, which a group gives value for
+// the variable key, and the host c. All have the config directory c.
+func around(value string) string {
+	return "group \"web\" {\n vars = { key = " + value + " }\n}\nhosts {\n for_each = [\"a\", \"b\"]\n groups = [\"web\"]\n config = [\"./c\"]\n}\nhost \"c\" {\n config = [\"./c\"]\n vars = { key = 1 }\n}"
+}
+
+// A sensitive value, whatever its shape, leaves the rest of the fleet object as it
+// is: tend prints the names of hosts, and a for_each takes them.
+func TestSensitiveValueLeavesNames(t *testing.T) {
+	for _, value := range shapes {
+		for _, expr := range []string{
+			`fleet.groups.web`,
+			`{ for n, h in fleet.groups.web : n => n }`,
+			`{ for n, h in fleet.groups.web : n => { name = n, key = h.vars.key } }`,
+			`{ for n, h in fleet.hosts : n => n if n != "c" && contains(h.groups, "web") }`,
+			`{ for h in fleet.groups.web : h.name => h.vars.key }`,
+			`toset([for n, h in fleet.groups.web : n])`,
+			`values(fleet.groups.web)[*].name`,
+			`keys(fleet.groups.web)`,
+			`setsubtract(keys(fleet.hosts), ["c"])`,
+			`split(" ", trimspace("%{ for n, h in fleet.groups.web }${n} %{ endfor }"))`,
+			`flatten([for g, hosts in fleet.groups : [for n, h in hosts : n] if g == "web"])`,
+			`flatten([for g, hosts in fleet.groups : keys(hosts) if g != "all"])`,
+			`length(keys(fleet.groups.web)) == 2 ? fleet.groups.web : {}`,
+			`lookup(fleet.groups, "web", {})`,
+			// A name takes a host out of the object.
+			`{ for n, h in fleet.groups.web : n => fleet.hosts[n].vars.key }`,
+			`[for h in fleet.groups.web : fleet.hosts[h.name].name]`,
+			`[for n in keys(fleet.groups.web) : fleet.hosts[n].name]`,
+		} {
+			write(t, map[string]string{"c/main.hcl": "variable \"key\" {}\nfile \"x\" {\n for_each = " + expr + "\n when = fleet.hosts[each.key].name == each.key\n path = \"/tmp/${each.key}\"\n content = fleet.hosts[each.key].name\n}\n"})
+			for _, known := range []*facts.Facts{testFacts, nil} { // nil as for tend validate
+				res, diags := loaded(t, around(value)).Hosts[0].Config(known, nil)
+				if diags.HasErrors() {
+					t.Errorf("%s, for_each = %s:\n%s", value, expr, printed(t, res, diags))
+					continue
+				}
+				var got []string
+				for _, r := range res.Graph.Resources {
+					if got = append(got, r.Address()); r.Sensitive != nil || r.Secrets != nil {
+						t.Errorf("%s, for_each = %s: %s: %v %q", value, expr, r.Address(), r.Sensitive, r.Secrets)
+					}
+				}
+				if slices.Sort(got); !slices.Equal(got, []string{`file.x["a"]`, `file.x["b"]`}) {
+					t.Errorf("%s, for_each = %s: %v", value, expr, got)
+				}
+			}
+		}
+	}
+}
+
+// And it is hidden wherever it comes out itself, on the host that is given it and
+// on another.
+func TestSensitiveValueOfAnyShape(t *testing.T) {
+	for _, value := range shapes {
+		for _, expr := range []string{
+			`jsonencode(fleet.hosts.a.vars.key)`,
+			`jsonencode(fleet.hosts)`,
+			`jsonencode(fleet.groups)`,
+			`jsonencode([for n, h in fleet.hosts : h])`,
+			`jsonencode({ for n, h in fleet.groups.web : n => { (n) = h.vars.key } })`,
+			`join(" ", [for n, h in fleet.hosts : "${n} ${jsonencode(h)}"])`,
+			`join(" ", [for n in keys(fleet.groups.web) : "${n} ${jsonencode(fleet.hosts[n].vars.key)}"])`,
+			`"%{ for n, h in fleet.hosts }${n} ${jsonencode(h.vars)} %{ endfor }"`,
+			`templatefile("t", { hosts = fleet.hosts })`,
+			`format("%v", fleet.hosts.b)`,
+		} {
+			write(t, map[string]string{"c/main.hcl": "variable \"key\" {}\nfile \"x\" {\n path = \"/x\"\n content = " + expr + "\n}\n",
+				"c/t": "%{ for n, h in hosts }${n} ${jsonencode(h.vars.key)} %{ endfor }"})
+			f := loaded(t, around(value))
+			if v := f.Hosts[0].Values["key"]; v.String() != secret.Shown || !strings.Contains(v.Clear(), hunter) {
+				t.Errorf("%s: tend hosts shows %s, and %s", value, v, v.Clear())
+			}
+			for _, h := range []*Host{f.Hosts[0], f.Hosts[2]} {
+				res, diags := h.Config(testFacts, nil)
+				if diags.HasErrors() {
+					t.Fatal(printed(t, res, diags))
+				}
+				r := res.Graph.Resources[0]
+				if texts := append(secret.Of(r.Spec, r.Sensitive), r.Secrets...); !slices.Equal(r.Sensitive, []string{"content"}) || !slices.Contains(r.Secrets, hunter) || strings.Contains(secret.New(texts...).Hide(string(r.Spec)), hunter) {
+					t.Errorf("%s in %s on %s: %v %q", value, expr, h.Name, r.Sensitive, r.Secrets)
+				}
+			}
+		}
+		for expr, want := range map[string]string{
+			`{ for n, h in fleet.groups.web : jsonencode(h.vars.key) => n... }`:                      "a key is sensitive",
+			`[for n, h in fleet.groups.web : "${n} ${jsonencode(h.vars.key)}"]`:                      "a key is sensitive",
+			`{ for n, h in fleet.groups.web : n => file(jsonencode(h.vars.key)) }`:                   "an argument is sensitive",
+			`{ for n, h in fleet.groups.web : n => jsonencode(h.vars.key) + 1 }`:                     "details are not shown",
+			`{ for n, h in fleet.groups.web : n => { a = 1 }[jsonencode(fleet.hosts[n].vars.key)] }`: "details are not shown",
+		} {
+			write(t, map[string]string{"c/main.hcl": "variable \"key\" {}\nfile \"x\" {\n for_each = " + expr + "\n path = \"/x\"\n content = \"\"\n}\n"})
+			res, diags := loaded(t, around(value)).Hosts[0].Config(testFacts, nil)
+			if got := printed(t, res, diags); !strings.Contains(got, want) || strings.Contains(got, hunter) {
+				t.Errorf("%s, for_each = %s:\n%s", value, expr, got)
+			}
+		}
+		// Groups that disagree.
+		write(t, map[string]string{"c/main.hcl": "variable \"key\" {}\n"})
+		res, diags := loaded(t, "group \"y\" { vars = { key = 2 } }\n"+strings.Replace(around(value), `["web"]`, `["web", "y"]`, 1)).Hosts[0].Config(testFacts, nil)
+		if got := printed(t, res, diags); !strings.Contains(got, secret.Shown) || strings.Contains(got, hunter) {
+			t.Errorf("%s: %s", value, got)
+		}
+	}
+}
+
+// The same for what hosts get from a for_each with sensitive values, in a module
+// that is given all hosts.
+func TestSensitiveEachValueInModule(t *testing.T) {
+	write(t, map[string]string{
+		"c/main.hcl": "variable \"key\" {}\nmodule \"m\" {\n source = \"../m\"\n hosts = fleet.hosts\n}\n",
+		"m/main.hcl": `variable "hosts" {}
+file "x" {
+  for_each = { for n, h in var.hosts : n => var.hosts[n].vars.key }
+  path     = "/tmp/${each.key}"
+  content  = "%{ for k, v in each.value }${k} ${v}%{ endfor }"
+}
+`})
+	f := loaded(t, `hosts {
+  for_each = { a = sensitive({ secretName99 = "`+hunter+`" }), b = { plain = sensitive("`+hunter+`") } }
+  config   = ["./c"]
+  vars     = { key = each.value }
+}`)
+	for _, h := range f.Hosts {
+		if v := h.Values["key"]; v.String() != secret.Shown {
+			t.Errorf("tend hosts shows %s", v)
+		}
+		res, diags := h.Config(testFacts, nil)
+		if diags.HasErrors() {
+			t.Fatal(printed(t, res, diags))
+		}
+		got := map[string]string{}
+		for _, r := range res.Graph.Resources {
+			got[r.Address()] = secret.New(r.Secrets...).Hide(string(r.Spec))
+			if !slices.Equal(r.Sensitive, []string{"content"}) {
+				t.Errorf("%s: %v", r.Address(), r.Sensitive)
+			}
+		}
+		a, b := got[`module.m.file.x["a"]`], got[`module.m.file.x["b"]`]
+		if len(got) != 2 || !strings.Contains(a, `"/tmp/a"`) || !strings.Contains(a, `"(sensitive) (sensitive)"`) || !strings.Contains(b, `"plain (sensitive)"`) {
+			t.Errorf("%s: %q", h.Name, got)
+		}
 	}
 }

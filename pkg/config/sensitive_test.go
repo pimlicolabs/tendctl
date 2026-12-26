@@ -301,6 +301,11 @@ variable "sets" {
   type      = set(map(string))
   default   = [{ alphaKey77 = "betaVal88" }]
 }
+locals {
+  apps = { web = sensitive({ alphaKey77 = "betaVal88" }) }
+  by   = { alphaKey77 = "alphaKey77 opens it" }
+  is   = { alphaKey77 = true }
+}
 exec "x" {
   command      = %s
   creates      = "/x"
@@ -308,26 +313,35 @@ exec "x" {
 }
 `
 	for name, tc := range map[string]struct{ expr, tmpl, want string }{
-		"replaced in a template":   {`templatefile("t", { s = var.s })`, `a ${s} b ${replace(replace(s, "@", "%40"), "/", "%2f")} c`, secret.Shown},
-		"upper in a template":      {`templatefile("t", { s = var.s })`, `a ${s} b ${upper(s)} c`, "a (sensitive) b (sensitive) c"},
-		"split in a template":      {`templatefile("t", { s = var.s })`, `a ${s} b ${join("|", split("@", s))} c`, "a (sensitive) b (sensitive) c"},
-		"cut in a template":        {`templatefile("t", { s = var.s })`, `a ${s} b ${format("%.6s", s)} c`, "a (sensitive) b (sensitive) c"},
-		"in an object":             {`templatefile("t", { o = { s = var.s, port = 5432 } })`, `%{ for k, v in o }${k}=${v} ${upper(v)} %{ endfor }`, "port=5432 5432 s=(sensitive) (sensitive) "},
-		"variables of a template":  {`templatefile("t", var.m)`, `a ${alphaKey77} ${upper(alphaKey77)}`, "a (sensitive) (sensitive)"},
-		"a template in a template": {`templatefile("t", { s = var.s })`, `a ${s} ${templatefile("u", { v = s })}`, "a (sensitive) (sensitive)!"},
-		"cut next to the whole":    {`format("%s %.6s", var.s, var.s)`, "", "(sensitive)"},
-		"keys in a for":            {`join(" ", [for k, v in var.m : "--user ${k}:${v}"])`, "", "--user (sensitive):(sensitive)"},
-		"keys in a string":         {`"a%{ for k, v in var.m } ${k}=${v}%{ endfor }"`, "", "a (sensitive)=(sensitive)"},
-		"keys in a template":       {`templatefile("t", { m = var.m })`, `a%{ for k, v in m } ${k}=${v}%{ endfor }`, "a (sensitive)=(sensitive)"},
-		"keys, changed":            {`join(" ", [for k, v in var.m : "${upper(k)}:${v}"])`, "", secret.Shown},
-		"keys as JSON":             {`jsonencode(var.m)`, "", `{"(sensitive)":"(sensitive)"}`},
-		"keys in it as JSON":       {`jsonencode({ a = 1, m = var.m })`, "", `{"a":1,"m":{"(sensitive)":"(sensitive)"}}`},
-		"keys as a property list":  {`plistencode(var.m)`, "", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n\t<dict>\n\t\t<key>(sensitive)</key>\n\t\t<string>(sensitive)</string>\n\t</dict>\n</plist>\n"},
-		"keys further in":          {`join(" ", flatten([for g, m in var.deep : [for k, v in m : "${g} ${k} ${v}"]]))`, "", "(sensitive) (sensitive) (sensitive)"},
-		"keys further in alone":    {`join(" ", flatten([for m in var.deep : [for k, v in m : "x ${k} ${v}"]]))`, "", "x (sensitive) (sensitive)"},
-		"keys in a set":            {`join(" ", flatten([for m in var.sets : [for k, v in m : "x ${k} ${v}"]]))`, "", "x (sensitive) (sensitive)"},
-		"keys of a decoded text":   {`join(" ", [for k, v in jsondecode(sensitive("{\"alphaKey77\":\"betaVal88\"}")) : "x ${k} ${v}"])`, "", secret.Shown},
-		"keys function":            {`"a ${join(",", keys(var.m))} ${values(var.m)[0]}"`, "", "a (sensitive) (sensitive)"},
+		"replaced in a template":    {`templatefile("t", { s = var.s })`, `a ${s} b ${replace(replace(s, "@", "%40"), "/", "%2f")} c`, secret.Shown},
+		"upper in a template":       {`templatefile("t", { s = var.s })`, `a ${s} b ${upper(s)} c`, "a (sensitive) b (sensitive) c"},
+		"split in a template":       {`templatefile("t", { s = var.s })`, `a ${s} b ${join("|", split("@", s))} c`, "a (sensitive) b (sensitive) c"},
+		"cut in a template":         {`templatefile("t", { s = var.s })`, `a ${s} b ${format("%.6s", s)} c`, "a (sensitive) b (sensitive) c"},
+		"in an object":              {`templatefile("t", { o = { s = var.s, port = 5432 } })`, `%{ for k, v in o }${k}=${v} ${upper(v)} %{ endfor }`, "port=5432 5432 s=(sensitive) (sensitive) "},
+		"variables of a template":   {`templatefile("t", var.m)`, `a ${alphaKey77} ${upper(alphaKey77)}`, "a (sensitive) (sensitive)"},
+		"a template in a template":  {`templatefile("t", { s = var.s })`, `a ${s} ${templatefile("u", { v = s })}`, "a (sensitive) (sensitive)!"},
+		"cut next to the whole":     {`format("%s %.6s", var.s, var.s)`, "", "(sensitive)"},
+		"keys in a for":             {`join(" ", [for k, v in var.m : "--user ${k}:${v}"])`, "", "--user (sensitive):(sensitive)"},
+		"keys in a string":          {`"a%{ for k, v in var.m } ${k}=${v}%{ endfor }"`, "", "a (sensitive)=(sensitive)"},
+		"keys in a template":        {`templatefile("t", { m = var.m })`, `a%{ for k, v in m } ${k}=${v}%{ endfor }`, "a (sensitive)=(sensitive)"},
+		"keys, changed":             {`join(" ", [for k, v in var.m : "${upper(k)}:${v}"])`, "", secret.Shown},
+		"keys as JSON":              {`jsonencode(var.m)`, "", `{"(sensitive)":"(sensitive)"}`},
+		"keys in it as JSON":        {`jsonencode({ a = 1, m = var.m })`, "", `{"a":1,"m":{"(sensitive)":"(sensitive)"}}`},
+		"keys as a property list":   {`plistencode(var.m)`, "", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n\t<dict>\n\t\t<key>(sensitive)</key>\n\t\t<string>(sensitive)</string>\n\t</dict>\n</plist>\n"},
+		"keys further in":           {`join(" ", flatten([for g, m in var.deep : [for k, v in m : "${g} ${k} ${v}"]]))`, "", "(sensitive) (sensitive) (sensitive)"},
+		"keys further in alone":     {`join(" ", flatten([for m in var.deep : [for k, v in m : "x ${k} ${v}"]]))`, "", "x (sensitive) (sensitive)"},
+		"keys in a set":             {`join(" ", flatten([for m in var.sets : [for k, v in m : "x ${k} ${v}"]]))`, "", "x (sensitive) (sensitive)"},
+		"keys of a decoded text":    {`join(" ", [for k, v in jsondecode(sensitive("{\"alphaKey77\":\"betaVal88\"}")) : "x ${k} ${v}"])`, "", secret.Shown},
+		"keys of an app":            {`join(" ", flatten([for a, m in local.apps : [for k, v in m : "${a} ${k} ${v}"]]))`, "", "web (sensitive) (sensitive)"},
+		"keys function of an app":   {`join(" ", [for a, m in local.apps : "${a} ${join(",", keys(m))}"])`, "", "web (sensitive)"},
+		"an app as JSON":            {`join(" ", [for a, m in local.apps : "${a} ${jsonencode(m)}"])`, "", `web {"(sensitive)":"(sensitive)"}`},
+		"apps as JSON":              {`"${keys(local.apps)[0]} ${jsonencode(local.apps)}"`, "", `web {"web":{"(sensitive)":"(sensitive)"}}`},
+		"apps in a template":        {`templatefile("t", { apps = local.apps })`, `a%{ for a, m in apps } ${a} ${jsonencode(m)}%{ endfor }`, `a web {"(sensitive)":"(sensitive)"}`},
+		"keys made of a secret":     {`"a ${keys({ "${var.s}-more" = 1 })[0]}"`, "", "a (sensitive)"},
+		"by a key":                  {`"a ${[for k, v in var.m : local.by[k]][0]}"`, "", secret.Shown},
+		"a yes by a key":            {`join(" ", [for k, v in var.m : "${k} ${local.is[k] ? "yes" : "no"}"])`, "", secret.Shown},
+		"by a key in a set of sets": {`"a ${[for s in toset([toset(keys(var.m))]) : [for k in s : local.by[k]]][0][0]}"`, "", secret.Shown},
+		"keys function":             {`"a ${join(",", keys(var.m))} ${values(var.m)[0]}"`, "", "a (sensitive) (sensitive)"},
 	} {
 		dir := write(t, map[string]string{"main.hcl": fmt.Sprintf(head, tc.expr), "t": tc.tmpl, "u": "${v}!"})
 		g, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts})
@@ -387,6 +401,11 @@ variable "map" {
 		`{ a = var.s }`:                   false,
 		`keys({ a = var.s })`:             false,
 		`{ for k in ["a"] : k => var.s }`: false,
+		// What is around a sensitive map is not sensitive, and its keys are.
+		`keys({ a = var.map })`:                               false,
+		`{ for k, m in { a = var.map } : k => k }`:            false,
+		`{ for k, m in { a = var.map } : k => { a = k }[k] }`: false,
+		`flatten([for k, m in { a = var.map } : keys(m)])`:    true,
 	} {
 		opts := Options{Dirs: []string{write(t, map[string]string{"main.hcl": head + fmt.Sprintf(file, expr)})}, Vars: map[string]string{"s": hunter}}
 		for _, opts.Facts = range []*facts.Facts{testFacts, nil} {
@@ -575,6 +594,11 @@ file "x" {
 		`join(",", values({ for k in var.set : "a" => local.t[k] }))`,
 		`"%{ for k in var.set }${local.t[k]}%{ endfor }"`,
 		`join(",", [for a in [var.set] : join(",", [for k in a : local.t[k]])])`,
+		`join(",", [for a in toset([var.set]) : join(",", [for k in a : local.t[k]])])`,
+		`join(",", [for n, a in { x = var.m } : local.t[keys(a)[0]]])`,
+		`join(",", flatten([for n, a in { x = var.m } : [for k, v in a : local.t[k]]]))`,
+		`join(",", [for n, a in { x = var.s } : local.t[a]])`,
+		`join(",", [for n, a in { hunter2 = var.s } : local.t["${a}"]])`,
 	} {
 		g, errs := load(t, Options{Dirs: []string{write(t, map[string]string{"main.hcl": fmt.Sprintf(head, expr)})}, Facts: testFacts})
 		if errs != "" {
