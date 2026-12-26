@@ -154,7 +154,8 @@ the tool installed with Homebrew first (`brew_package`, in `depends_on`).
 Without `user` tend works as root, and root runs nothing from Homebrew's
 directories, because a user can change what is in them. What works for root is what
 macOS brings itself: `python_venv` and `pip_package` with Apple's `python3`, and
-`gem_package` with Apple's Ruby. `~/.local/bin` is not on a Mac's `PATH`: add it in
+`gem_package` with Apple's Ruby, though not on an Intel Mac with Homebrew, where
+`/usr/local/bin` belongs to a user. `~/.local/bin` is not on a Mac's `PATH`: add it in
 the shell's configuration.
 
 A Python application's own dependencies belong in a virtual environment. See
