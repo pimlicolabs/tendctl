@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 What someone installed with Homebrew by hand on macOS: the formulae installed on request, the casks and the taps that no `brew_package`, `brew_cask` or `brew_tap` in the config declares.
 
-The plan notes them, or removes them with `purge_unmanaged`. An apply removes only what its plan listed. A formula or cask stays while anything that is not removed needs it, a pinned formula stays, and a tap stays while something is installed from it or the config names a package of it: the plan notes why. Dependencies are left to brew autoremove, and Homebrew itself is never removed. A cask goes with its app, but not with the user's settings and data.
+The plan notes them, or removes them with `purge_unmanaged`. An apply removes only what its plan listed. A formula or cask stays while anything that is not removed needs it, a pinned formula stays, and a tap stays while something is installed from it or the config names a package of it: the plan notes why. Dependencies are left to brew autoremove, and Homebrew itself is never removed. A cask goes with its app, but not with the user's settings and data. `ignore_changes` with `"formulae"`, `"casks"` or `"taps"` leaves all of those alone, once the resource was applied: apply it without `purge_unmanaged` first.
 
 Removing the resource changes nothing on the host.
 

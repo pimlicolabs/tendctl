@@ -15,7 +15,7 @@ import (
 type BrewPackageSpec struct {
 	Name   string `hcl:"name" json:"name" doc:"Formula name, as Homebrew writes it, such as \"ripgrep\" or \"node@24\"; for a formula from a tap with the tap in front, such as \"hashicorp/tap/terraform\". Not an alias or an old name. The tap must be there: add it with a brew_tap."`
 	Hold   bool   `hcl:"hold,optional" json:"hold,omitempty" doc:"Pin the formula (brew pin): brew upgrade leaves it at its version. Default false, which releases a pin made by hand."`
-	Absent bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the formula is not installed: uninstall it, and again if it comes back. Formulae that need it go with it when the config keeps them absent too; while anything else that is installed needs it, it fails, removing nothing. Removing the resource leaves it uninstalled. Excludes hold."`
+	Absent bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the formula is not installed: uninstall it, and again if it comes back. What needs it goes with it when the config keeps that absent too, or homebrew purges it; while anything else that is installed needs it, it fails, removing nothing. Removing the resource leaves it uninstalled. Excludes hold."`
 }
 
 func (s *BrewPackageSpec) Normalize() error {
@@ -33,13 +33,15 @@ func (s *BrewPackageSpec) Normalize() error {
 type brewObserved struct {
 	Hold   bool `json:"hold"`
 	Absent bool `json:"absent,omitempty"`
+	// Problems are sentences on what keeps it from working.
+	Problems []string `json:"problems,omitempty"`
 }
 
 type brewPackageImpl struct{}
 
 // BrewPackage manages a Homebrew formula.
 var BrewPackage = resource.Define[BrewPackageSpec, brewObserved, struct{}]("brew_package",
-	"A Homebrew formula on macOS, installed, pinned or not, or with absent kept off the host. tend runs brew as the user who owns Homebrew. Any version is accepted, so upgrades are not drift. Removing it uninstalls every version of the formula, pinned or not, and leaves configuration files and the dependencies it brought, which brew autoremove removes. The formulae that need it go too when they were installed only as dependencies, and the plan lists them; when one of them was installed on request, the plan fails until the config forgets this formula or keeps that one absent. The formula stays when a brew_package in the config, a pinned formula or a cask needs it; with absent, it stays uninstalled.",
+	"A Homebrew formula on macOS, installed, pinned or not, or with absent kept off the host. tend runs brew as the user who owns Homebrew. Any version is accepted, so upgrades are not drift. A formula that brew unlink took off the PATH is linked again. When an install fails, the dependencies that brew installed first stay, and the error names them. Removing it uninstalls every version of the formula, pinned or not, and leaves configuration files and the dependencies it brought, which brew autoremove removes. The formulae that need it go too when they were installed only as dependencies, and the plan lists them; when one of them was installed on request, the plan fails until the config forgets this formula or keeps that one absent. The formula stays when a brew_package in the config, a pinned formula or a cask needs it; with absent, it stays uninstalled.",
 	false, brewPackageImpl{})
 
 func (brewPackageImpl) Systems() []string { return []string{"darwin"} }
@@ -65,7 +67,11 @@ func (brewPackageImpl) Read(c *resource.Ctx, s *BrewPackageSpec) (brewObserved, 
 	case !ok:
 		return brewObserved{}, false, nil
 	}
-	return brewObserved{Hold: f.Pinned}, true, nil
+	o := brewObserved{Hold: f.Pinned}
+	if f.Unlinked {
+		o.Problems = []string{"brew has not linked it: its commands are not on the PATH"}
+	}
+	return o, true, nil
 }
 
 // readFormula reads the installed formula name; ok is false when it is not
@@ -109,7 +115,7 @@ func (brewPackageImpl) Create(c *resource.Ctx, s *BrewPackageSpec, existing *bre
 // can leave one that it could not link, or whose post-install step failed: it
 // is uninstalled, so that the next plan does not take it for a good one.
 func (b *homebrew) installFormula(c *resource.Ctx, s *BrewPackageSpec) error {
-	out, err := b.install(c, "--formula", s.Name)
+	out, err := b.install(c, s.Name, "--formula")
 	f, ok, rerr := b.formula(s.Name)
 	switch {
 	case rerr != nil:
@@ -168,7 +174,7 @@ func formulaNamed(out, name string) error {
 }
 
 func (brewPackageImpl) Update(c *resource.Ctx, s *BrewPackageSpec, current brewObserved, _ struct{}) error {
-	if current == (brewObserved{Hold: s.Hold, Absent: s.Absent}) {
+	if current.Hold == s.Hold && current.Absent == s.Absent && len(current.Problems) == 0 {
 		return nil
 	}
 	b, err := needBrew()
@@ -183,7 +189,29 @@ func (brewPackageImpl) Update(c *resource.Ctx, s *BrewPackageSpec, current brewO
 	if s.Absent {
 		return b.keepOff(c, f)
 	}
+	if len(current.Problems) > 0 && f.Unlinked {
+		if err := b.link(c, f); err != nil {
+			return err
+		}
+	}
+	if current.Hold == s.Hold {
+		return nil
+	}
 	return b.pin(c, f, s.Hold)
+}
+
+// link links the installed formula into the prefix. brew links nothing of it
+// when another formula has one of its files there.
+func (b *homebrew) link(c *resource.Ctx, f formula) error {
+	out, err := b.run(c, "link", "--formula", f.Name)
+	if err != nil {
+		return err
+	}
+	now, ok, err := b.formula(f.Name)
+	if err == nil && (!ok || now.Unlinked) {
+		err = fmt.Errorf("brew link had no effect on %s:\n%s", f.Name, strings.TrimSpace(out))
+	}
+	return err
 }
 
 // pin pins the installed formula, or releases it.
@@ -244,8 +272,25 @@ func (b *homebrew) uninstall(c *resource.Ctx, names []string) error {
 	return nil
 }
 
-// keepOff uninstalls the formula for absent, with those that need it and that
-// the config keeps absent too.
+// uninstallAll uninstalls formulae, and casks named after caskNeeds, that go
+// together: the casks first, as brew keeps what they need.
+func (b *homebrew) uninstallAll(c *resource.Ctx, names []string) error {
+	var formulae, casks []string
+	for _, name := range names {
+		if k, ok := strings.CutPrefix(name, caskNeeds); ok {
+			casks = append(casks, k)
+		} else {
+			formulae = append(formulae, name)
+		}
+	}
+	if err := b.uninstallCasks(c, casks); err != nil {
+		return err
+	}
+	return b.uninstall(c, formulae)
+}
+
+// keepOff uninstalls the formula for absent, with what needs it and goes in this
+// run too.
 func (b *homebrew) keepOff(c *resource.Ctx, f formula) error {
 	r, err := b.removals(c)
 	if err != nil {
@@ -255,10 +300,10 @@ func (b *homebrew) keepOff(c *resource.Ctx, f formula) error {
 	if err != nil {
 		return err
 	}
-	if staying := without(others, r.absent(others)); len(staying) > 0 {
+	if staying := without(others, r.going); len(staying) > 0 {
 		return fmt.Errorf("%s is needed by %s: remove those too, or drop absent", f.Name, strings.Join(staying, ", "))
 	}
-	return b.uninstall(c, append([]string{f.Name}, others...))
+	return b.uninstallAll(c, append([]string{f.Name}, others...))
 }
 
 func (brewPackageImpl) Delete(c *resource.Ctx, s *BrewPackageSpec, _ struct{}) error {
@@ -290,7 +335,7 @@ func (brewPackageImpl) Delete(c *resource.Ctx, s *BrewPackageSpec, _ struct{}) e
 	}
 	// The plan checked this, but for a removal that waits for the apply's
 	// installs; and the apply can have installed more since.
-	more := without(others, *resource.RunValue[[]string](c, brewPlanned))
+	more := without(others, r.going)
 	keep, byHand, err := r.judge(more)
 	switch {
 	case err != nil:
@@ -303,7 +348,7 @@ func (brewPackageImpl) Delete(c *resource.Ctx, s *BrewPackageSpec, _ struct{}) e
 	case len(more) > 0:
 		c.Logf("removing %s takes along %s", s.Name, strings.Join(more, ", "))
 	}
-	return b.uninstall(c, append([]string{f.Name}, others...))
+	return b.uninstallAll(c, append([]string{f.Name}, others...))
 }
 
 // leave leaves a formula that no resource manages any more to what needs it:
@@ -321,10 +366,6 @@ func (b *homebrew) leave(c *resource.Ctx, s *BrewPackageSpec, f formula) error {
 	_, err := b.run(c, "tab", "--formula", "--no-installed-on-request", f.Name)
 	return err
 }
-
-// brewPlanned is the key of the run's value that holds the names of the
-// formulae whose removal the plan checked together.
-const brewPlanned = "brew_package planned removals"
 
 // CheckRemovals finds what needs the formulae that the plan removes, together.
 func (brewPackageImpl) CheckRemovals(c *resource.Ctx, specs []*BrewPackageSpec) ([]resource.RemovalCheck, error) {
@@ -347,7 +388,6 @@ func (brewPackageImpl) CheckRemovals(c *resource.Ctx, specs []*BrewPackageSpec) 
 			names[i] = f.Name
 		}
 	}
-	*resource.RunValue[[]string](c, brewPlanned) = without(names, []string{""})
 	r, err := b.removals(c)
 	if err != nil {
 		return nil, err
@@ -362,13 +402,18 @@ func (brewPackageImpl) CheckRemovals(c *resource.Ctx, specs []*BrewPackageSpec) 
 	return checkPackageRemovals("brew_package", names, later, r)
 }
 
-// brewRemovals is what the removal of a formula depends on.
+// brewRemovals is what the removal of a formula or a cask depends on.
 type brewRemovals struct {
 	formulae []formula
 	casks    []cask
-	// declared are the names of the formulae that the config keeps installed,
-	// kept off those it keeps absent.
-	declared, keptOff []string
+	// declared are the names of the formulae that the config keeps installed.
+	declared []string
+	// going are the names of what this run removes for a resource of its own, a
+	// cask's after caskNeeds: what leaves the config, what the config keeps
+	// absent, and what the plan lists for homebrew's purge. It keeps nothing that
+	// it needs on the host. When what it needs is removed first, it goes then,
+	// and its own resource finds it gone.
+	going []string
 }
 
 func (b *homebrew) removals(c *resource.Ctx) (r brewRemovals, err error) {
@@ -378,23 +423,52 @@ func (b *homebrew) removals(c *resource.Ctx) (r brewRemovals, err error) {
 	if r.casks, err = b.casks(); err != nil {
 		return r, err
 	}
+	// The config can have a package by the name it had before.
+	name := func(spec any) (name string, absent bool, err error) {
+		switch s := spec.(type) {
+		case *BrewPackageSpec:
+			if f, ok, err := b.formula(s.Name); err != nil || ok {
+				return f.Name, s.Absent, err
+			}
+			return s.Name, s.Absent, nil
+		case *BrewCaskSpec:
+			if k, ok, err := b.cask(s.Name); err != nil || ok {
+				return caskNeeds + k.Name, s.Absent, err
+			}
+			return caskNeeds + s.Name, s.Absent, nil
+		}
+		return "", false, nil
+	}
+	var stay []string
 	for _, spec := range c.Declared {
-		s, ok := spec.(*BrewPackageSpec)
-		if !ok {
-			continue
-		}
-		// The config can have a formula by the name it had before.
-		name := s.Name
-		if f, ok, err := b.formula(name); err != nil {
+		n, absent, err := name(spec)
+		switch {
+		case err != nil:
 			return r, err
-		} else if ok {
-			name = f.Name
+		case n == "":
+		case absent:
+			r.going = append(r.going, n)
+		default:
+			stay = append(stay, n)
+			if !strings.HasPrefix(n, caskNeeds) {
+				r.declared = append(r.declared, n)
+			}
 		}
-		if s.Absent {
-			r.keptOff = append(r.keptOff, name)
-		} else {
-			r.declared = append(r.declared, name)
+	}
+	for _, spec := range c.Removing {
+		n, _, err := name(spec)
+		if err != nil {
+			return r, err
 		}
+		// One that the config has by its new name stays.
+		if n != "" && !slices.Contains(stay, n) {
+			r.going = append(r.going, n)
+		}
+	}
+	purged := *resource.RunValue[homebrewObserved](c, homebrewPlanned)
+	r.going = append(r.going, purged.Formulae...)
+	for _, k := range purged.Casks {
+		r.going = append(r.going, caskNeeds+k)
 	}
 	return r, nil
 }
@@ -408,7 +482,7 @@ const caskNeeds = "the cask "
 // have to go in the same command.
 func (r brewRemovals) takes(going, _ []string) ([]string, error) {
 	needs := func(deps []string) bool {
-		return slices.ContainsFunc(deps, func(d string) bool { return slices.Contains(going, d) })
+		return slices.ContainsFunc(going, func(g string) bool { return slices.Contains(deps, path.Base(g)) })
 	}
 	var others []string
 	for _, f := range r.formulae {
@@ -428,9 +502,9 @@ func (r brewRemovals) judge(others []string) (keep, byHand []string, err error) 
 	for _, name := range others {
 		i := slices.IndexFunc(r.formulae, func(f formula) bool { return f.Name == name })
 		switch {
+		case slices.Contains(r.going, name):
 		case i < 0, slices.Contains(r.declared, name):
 			keep = append(keep, name)
-		case slices.Contains(r.keptOff, name):
 		case r.formulae[i].Pinned:
 			keep = append(keep, name)
 		case r.formulae[i].OnRequest:
@@ -440,6 +514,21 @@ func (r brewRemovals) judge(others []string) (keep, byHand []string, err error) 
 	return keep, byHand, nil
 }
 
+// absent returns those of others that go for a resource of their own, which the
+// plan lists there.
 func (r brewRemovals) absent(others []string) []string {
-	return slices.DeleteFunc(slices.Clone(others), func(n string) bool { return !slices.Contains(r.keptOff, n) })
+	return slices.DeleteFunc(slices.Clone(others), func(n string) bool { return !slices.Contains(r.going, n) })
+}
+
+// needCask returns the names of the casks that need the cask name: those that go
+// in this run too, and those that stay.
+func (r brewRemovals) needCask(name string) (going, staying []string) {
+	for _, by := range needCask(r.casks, name) {
+		if slices.Contains(r.going, caskNeeds+by) {
+			going = append(going, by)
+		} else {
+			staying = append(staying, by)
+		}
+	}
+	return going, staying
 }

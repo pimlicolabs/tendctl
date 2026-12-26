@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"slices"
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -42,7 +41,7 @@ type homebrewImpl struct{}
 
 // Homebrew compares what Homebrew has installed with what the config declares.
 var Homebrew = resource.Define[HomebrewSpec, homebrewObserved, struct{}]("homebrew",
-	"What someone installed with Homebrew by hand on macOS: the formulae installed on request, the casks and the taps that no brew_package, brew_cask or brew_tap in the config declares. The plan notes them, or removes them with purge_unmanaged. An apply removes only what its plan listed. A formula or cask stays while anything that is not removed needs it, a pinned formula stays, and a tap stays while something is installed from it or the config names a package of it: the plan notes why. Dependencies are left to brew autoremove, and Homebrew itself is never removed. A cask goes with its app, but not with the user's settings and data. Removing the resource changes nothing on the host.",
+	"What someone installed with Homebrew by hand on macOS: the formulae installed on request, the casks and the taps that no brew_package, brew_cask or brew_tap in the config declares. The plan notes them, or removes them with purge_unmanaged. An apply removes only what its plan listed. A formula or cask stays while anything that is not removed needs it, a pinned formula stays, and a tap stays while something is installed from it or the config names a package of it: the plan notes why. Dependencies are left to brew autoremove, and Homebrew itself is never removed. A cask goes with its app, but not with the user's settings and data. ignore_changes with \"formulae\", \"casks\" or \"taps\" leaves all of those alone, once the resource was applied: apply it without purge_unmanaged first. Removing the resource changes nothing on the host.",
 	false, homebrewImpl{})
 
 func (homebrewImpl) Systems() []string { return []string{"darwin"} }
@@ -101,6 +100,13 @@ func (b *homebrew) byHand(c *resource.Ctx, exclude []string) (h byHand, err erro
 	for _, p := range installed {
 		at[p.at] = p
 		p.byHand = p.byHand && !declared[p.at] && !excluded(p.name, exclude)
+		kind := "formulae"
+		if p.cask {
+			kind = "casks"
+		}
+		if p.stays == "" && ignored(c, kind) {
+			p.stays = ignoresKind(kind)
+		}
 	}
 	for again := true; again; {
 		again = false
@@ -131,6 +137,9 @@ func (b *homebrew) byHand(c *resource.Ctx, exclude []string) (h byHand, err erro
 			continue
 		}
 		why := wanted[tap]
+		if ignored(c, "taps") {
+			why = ignoresKind("taps")
+		}
 		for _, p := range installed {
 			if !p.goes() && tapOf(p.name) == tap {
 				why = p.shown + " is from it"
@@ -145,19 +154,17 @@ func (b *homebrew) byHand(c *resource.Ctx, exclude []string) (h byHand, err erro
 	return h, nil
 }
 
+// ignoresKind is why a formula, a cask or a tap stays that the lifecycle ignores.
+func ignoresKind(kind string) string { return "ignore_changes has " + kind }
+
 // brewed lists the installed formulae, then the casks.
 func (b *homebrew) brewed() ([]*brewed, error) {
-	// What a receipt names can have been renamed since, or moved to another tap.
-	places := func(dir string, names []string) ([]string, error) {
+	in := func(dir string, names []string) []string {
 		var out []string
 		for _, name := range names {
-			now, err := b.renamed(dir, path.Base(name))
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, dir+"/"+now)
+			out = append(out, dir+"/"+name)
 		}
-		return out, nil
+		return out
 	}
 	formulae, err := b.formulae()
 	if err != nil {
@@ -169,27 +176,15 @@ func (b *homebrew) brewed() ([]*brewed, error) {
 	}
 	var all []*brewed
 	for _, f := range formulae {
-		needs, err := places("Cellar", f.Deps)
-		if err != nil {
-			return nil, err
-		}
-		p := &brewed{at: "Cellar/" + f.Rack, name: f.Name, shown: f.Name, needs: needs, byHand: f.OnRequest}
+		p := &brewed{at: "Cellar/" + f.Rack, name: f.Name, shown: f.Name, needs: in("Cellar", f.Deps), byHand: f.OnRequest}
 		if f.Pinned {
 			p.stays = "pinned"
 		}
 		all = append(all, p)
 	}
 	for _, k := range casks {
-		needs, err := places("Cellar", k.Formulae)
-		if err != nil {
-			return nil, err
-		}
-		others, err := places("Caskroom", k.Casks)
-		if err != nil {
-			return nil, err
-		}
 		all = append(all, &brewed{at: "Caskroom/" + path.Base(k.Name), name: k.Name, shown: caskNeeds + k.Name, cask: true,
-			needs: append(needs, others...), byHand: k.OnRequest})
+			needs: append(in("Cellar", k.Formulae), in("Caskroom", k.Casks)...), byHand: k.OnRequest})
 	}
 	return all, nil
 }
@@ -313,11 +308,12 @@ func (homebrewImpl) Survey(c *resource.Ctx, s *HomebrewSpec) ([]string, error) {
 }
 
 // homebrewPlanned is the key of the run's value that holds what the plan lists
-// for the purge.
+// for the purge. What is in it goes: brew_package and brew_cask remove it with
+// what it needs, when that goes first (brewRemovals).
 const homebrewPlanned = "homebrew planned purge"
 
 // Preview has nothing to show beyond the lists that are observed. It notes
-// them, for Update and for brew_tap's removals.
+// them, for Update and for the removals of the other types.
 func (i homebrewImpl) Preview(c *resource.Ctx, s *HomebrewSpec) (resource.Preview, error) {
 	o, _, err := i.Read(c, s)
 	*resource.RunValue[homebrewObserved](c, homebrewPlanned) = o
@@ -349,7 +345,7 @@ func (homebrewImpl) Update(c *resource.Ctx, _ *HomebrewSpec, current homebrewObs
 		return err
 	}
 	defer b.Close()
-	if err := b.purgeCasks(c, casks); err != nil {
+	if err := b.uninstallCasks(c, casks); err != nil {
 		return err
 	}
 	if len(formulae) > 0 {
@@ -362,26 +358,6 @@ func (homebrewImpl) Update(c *resource.Ctx, _ *HomebrewSpec, current homebrewObs
 		if err := (brewTapImpl{}).Delete(c, &BrewTapSpec{Name: tap}, struct{}{}); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-// purgeCasks uninstalls the casks, each before those that it needs.
-func (b *homebrew) purgeCasks(c *resource.Ctx, names []string) error {
-	for len(names) > 0 {
-		all, err := b.casks()
-		if err != nil {
-			return err
-		}
-		i := max(0, slices.IndexFunc(names, func(name string) bool { return len(needCask(all, name)) == 0 }))
-		if k, ok, err := b.cask(names[i]); err != nil {
-			return err
-		} else if ok {
-			if err := b.uninstallCask(c, k); err != nil {
-				return err
-			}
-		}
-		names = slices.Delete(names, i, i+1)
 	}
 	return nil
 }

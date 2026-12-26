@@ -74,6 +74,9 @@ end
 // brewWait is a command that a formula or a cask runs until the test stops it.
 const brewWait = `system "/bin/sleep", "471"`
 
+// brewCaskWait has a cask run it once its app is in place.
+const brewCaskWait = "postflight do\n    system_command \"/bin/sleep\", args: [\"471\"]\n  end"
+
 // brewFiles are the files of the tap.
 func brewFiles() map[string]string {
 	files := map[string]string{
@@ -91,7 +94,9 @@ func brewFiles() map[string]string {
 		"Casks/tend-auto.rb":  brewCaskFile("tend-auto", "auto_updates true\n  app \"tend-test.app\", target: \"tend-auto.app\""),
 		"Casks/tend-needs.rb": brewCaskFile("tend-needs", "depends_on formula: \"tend/e2e/tend-lib\"\n  app \"tend-test.app\", target: \"tend-needs.app\""),
 		"Casks/tend-pair.rb":  brewCaskFile("tend-pair", "depends_on cask: \"tend/e2e/tend-test\"\n  app \"tend-test.app\", target: \"tend-pair.app\""),
-		"Casks/tend-stop.rb":  brewCaskFile("tend-stop", "app \"tend-test.app\", target: \"tend-stop.app\"\n  postflight do\n    system_command \"/bin/sleep\", args: [\"471\"]\n  end"),
+		"Casks/tend-twin.rb":  brewCaskFile("tend-twin", `app "tend-test.app"`),
+		"Casks/tend-cmd.rb":   brewCaskFile("tend-cmd", `binary "tend-test.app/Contents/MacOS/tend-test", target: "tend-cmd"`),
+		"Casks/tend-stop.rb":  brewCaskFile("tend-stop", "app \"tend-test.app\", target: \"tend-stop.app\"\n  "+brewCaskWait),
 		"Casks/tend-bad.rb":   strings.Replace(brewCaskFile("tend-bad", `app "tend-test.app"`), ":no_check", `"`+strings.Repeat("0", 64)+`"`, 1),
 		"Casks/tend-was.rb":   brewCaskFile("tend-was", `app "tend-test.app", target: "tend-was.app"`),
 		"Casks/tend-pkg.rb": strings.Replace(brewCaskFile("tend-pkg", "pkg \"tend-pkg.pkg\"\n  uninstall pkgutil: \"dev.tend.e2e.brew\""),
@@ -138,7 +143,7 @@ func brewSetup(h *host) *brewHost {
 		run("test ! -d "+b.prefix+"/Library/Taps/tend/homebrew-e2e || { "+brew+"untrust --tap tend/e2e; "+brew+"untap --force tend/e2e; } >/dev/null 2>&1")+"\n"+
 		run(brew+"cleanup --prune=all hello >/dev/null 2>&1")+"\n"+
 		"rm -rf "+home+"/Library/Caches/Homebrew/tend-* "+home+"/Library/Caches/Homebrew/Cask/tend-* "+home+"/Library/Caches/Homebrew/downloads/*--tend-* "+
-		home+"/Library/Logs/Homebrew/tend-* "+b.prefix+"/var/homebrew/locks/tend-* "+b.prefix+"/opt/tend-*")
+		home+"/Library/Logs/Homebrew/tend-* "+b.prefix+"/var/homebrew/locks/tend-* "+b.prefix+"/opt/tend-* "+b.prefix+"/bin/tend-*")
 
 	var script strings.Builder
 	fmt.Fprintf(&script, "chown %s %s && mkdir -p %s/tend-test.app/Contents/MacOS %s/Formula %s/Casks %s/Aliases\n", b.owner, b.dir, b.dir, b.tap, b.tap, b.tap)
@@ -168,6 +173,15 @@ func (b *brewHost) asOwner(cmd string) string {
 func (b *brewHost) asSh(cmd string) string {
 	b.t.Helper()
 	return b.sh(b.asOwner("cd / && " + cmd))
+}
+
+// changes gives a file of the tap another content, also in the tap on the host,
+// as brew update does.
+func (b *brewHost) changes(file, content string) {
+	b.t.Helper()
+	b.asSh("printf %s " + quote(strings.ReplaceAll(content, "%DIR%", b.dir)) + " >" + b.tap + "/" + file)
+	b.commit()
+	b.asSh("cd " + b.prefix + "/Library/Taps/tend/homebrew-e2e && git pull -q")
 }
 
 // commit commits what is in the tap's repository.
@@ -455,8 +469,42 @@ func TestBrewPackageOfTwoTaps(t *testing.T) {
 	})
 }
 
+// TestBrewPackageUnlinked: a formula without its commands on the PATH is linked
+// again, also one that is adopted.
+func TestBrewPackageUnlinked(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		b := brewSetup(h)
+		b.tapped()
+		cfg := brewed("brew_package", "tend/e2e/tend-lib", "")
+		runs := func() {
+			t.Helper()
+			if out := b.asSh(b.prefix + "/bin/tend-lib"); out != "tend test\n" {
+				t.Fatalf("tend-lib says %q", out)
+			}
+		}
+		b.applies(cfg, "brew_package.tend-lib:create")
+		b.brew("unlink", "tend/e2e/tend-lib")
+		if p := b.applies(cfg, "brew_package.tend-lib:update"); !p.HasDrift() {
+			t.Fatalf("no drift: %+v", p)
+		}
+		runs()
+
+		b.brew("unlink", "tend/e2e/tend-lib")
+		b.apply(b.graph(removed("brew_package.tend-lib", "forget")))
+		b.applies(cfg, "brew_package.tend-lib:create(adopt)")
+		runs()
+
+		// Another formula has the place by now.
+		b.brew("unlink", "tend/e2e/tend-lib")
+		b.brew("install", "--formula", "tend/e2e/tend-clash")
+		b.fails(cfg, "Could not symlink bin/tend-lib")
+		b.wantCellar("tend-clash tend-lib")
+	})
+}
+
 // TestBrewPackageFailures: a create that fails says what helps, and leaves
-// nothing.
+// nothing of the formula. The dependencies that brew installed first stay, and
+// the error says so.
 func TestBrewPackageFailures(t *testing.T) {
 	onHosts(t, macHosts, func(t *testing.T, h *host) {
 		b := brewSetup(h)
@@ -469,6 +517,9 @@ func TestBrewPackageFailures(t *testing.T) {
 		b.fails(pkg("tend-none"), "No available formula")
 		b.fails(pkg("tend/e2e/tend-none"), "No available formula", "tend does not update a tap that is on the host")
 		b.wantCellar("")
+		b.fails(pkg("tend/e2e/tend-fail"), "exit status 1", "What brew installed before that for tend/e2e/tend-fail stays: tend/e2e/tend-lib. brew autoremove removes")
+		b.wantCellar("(tend-lib)")
+		b.brew("uninstall", "tend/e2e/tend-lib")
 
 		b.applies(pkg("tend/e2e/tend-lib"), "brew_package.tend-lib:create")
 		for name, want := range map[string]string{
@@ -567,6 +618,61 @@ func TestBrewPackageRenamed(t *testing.T) {
 	})
 }
 
+// TestBrewPackageRenamedDependency: a formula that Homebrew renamed is still what
+// the formula needs that was installed before.
+func TestBrewPackageRenamedDependency(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		b := brewSetup(h)
+		b.tapped()
+		lib, app := brewed("brew_package", "tend/e2e/tend-lib", ""), brewed("brew_package", "tend/e2e/tend-app", "")
+		b.applies(lib, "brew_package.tend-lib:create")
+		b.brew("install", "--formula", "tend/e2e/tend-app")
+		b.asSh("cd " + b.tap + " && git rm -q Aliases/tend-alias") // it leads to the old name
+		b.renames("Formula", "formula_renames.json", "tend-lib", "tend-moved")
+		b.brew("migrate", "tend/e2e/tend-lib")
+		b.applies(lib, "")
+
+		p := b.undecided(b.graph(""), "brew_package.tend-lib")
+		if want := "removing it also removes tend/e2e/tend-app, which is marked as installed by hand"; !strings.Contains(p.Problems[0].Message, want) {
+			t.Fatalf("problem: %s", p.Problems[0].Message)
+		}
+		b.applies(lib+app, "brew_package.tend-app:create(adopt)")
+		if log := b.logs(b.graph(app)); !strings.Contains(log, "keeping tend/e2e/tend-lib: tend/e2e/tend-app needs it") {
+			t.Fatalf("log: %s", log)
+		}
+		b.wantCellar("tend-app (tend-moved)")
+		b.apply(b.graph(brewed("brew_package", "tend/e2e/tend-moved", "absent = true") + brewed("brew_package", "tend/e2e/tend-app", "absent = true")))
+		b.wantCellar("")
+	})
+}
+
+// TestBrewGoTogether: packages that need each other and that leave the config, or
+// are kept absent, in one apply all go, also when the one that is needed comes
+// first.
+func TestBrewGoTogether(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		b := brewSetup(h)
+		b.tapped()
+		// The last one that was made is removed first.
+		b.apply(b.graph(brewed("brew_cask", "tend/e2e/tend-pair", "") + brewed("brew_cask", "tend/e2e/tend-test", "") +
+			brewed("brew_cask", "tend/e2e/tend-needs", "") + brewed("brew_package", "tend/e2e/tend-lib", "")))
+		b.wantCellar("tend-lib")
+		b.wantCaskroom("tend-needs tend-pair tend-test tend-needs.app tend-pair.app tend-test.app")
+		b.apply(b.graph(""))
+		b.wantCellar("")
+		b.wantCaskroom("")
+
+		b.brew("install", "--cask", "tend/e2e/tend-pair", "tend/e2e/tend-needs")
+		none := func(typ, name string) string { return brewed(typ, name, "absent = true") }
+		b.fails(none("brew_cask", "tend/e2e/tend-test"), "tend/e2e/tend-test is needed by the cask tend/e2e/tend-pair: remove those too, or drop absent")
+		b.wantCaskroom("tend-needs tend-pair tend-test tend-needs.app tend-pair.app tend-test.app")
+		b.apply(b.graph(none("brew_cask", "tend/e2e/tend-test") + none("brew_cask", "tend/e2e/tend-pair") +
+			none("brew_package", "tend/e2e/tend-lib") + none("brew_cask", "tend/e2e/tend-needs")))
+		b.wantCellar("")
+		b.wantCaskroom("")
+	})
+}
+
 // madeByHand puts the app of the tap's casks in /Applications as name, at a
 // version.
 func (b *brewHost) madeByHand(name, version string) {
@@ -632,6 +738,46 @@ func TestBrewCaskAdoptsAnApp(t *testing.T) {
 		b.undecided(b.graph(""), "brew_cask.tend-auto", "brew_cask.tend-test")
 		b.apply(b.graph(removed("brew_cask.tend-auto", "forget") + removed("brew_cask.tend-test", "delete")))
 		b.wantCaskroom("tend-auto tend-auto.app")
+	})
+}
+
+// TestBrewCaskOfAnothersApp: a cask does not take over the app of another one, but
+// has its place once that one goes.
+func TestBrewCaskOfAnothersApp(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		b := brewSetup(h)
+		b.tapped()
+		b.applies(brewed("brew_cask", "tend/e2e/tend-test", ""), "brew_cask.tend-test:create")
+		twin := brewed("brew_cask", "tend/e2e/tend-twin", "")
+		b.fails(brewed("brew_cask", "tend/e2e/tend-test", "")+twin, "/Applications/tend-test.app belongs to the cask tend/e2e/tend-test: remove that one first, or drop tend/e2e/tend-twin")
+		b.wantCaskroom("tend-test tend-test.app")
+		b.applies(twin, "brew_cask.tend-test:delete brew_cask.tend-twin:create")
+		b.wantCaskroom("tend-twin tend-test.app")
+		b.applies("", "brew_cask.tend-twin:delete") // it is tend's
+		b.wantCaskroom("")
+	})
+}
+
+// TestBrewCaskCommand: a cask whose command was deleted by hand is installed again.
+func TestBrewCaskCommand(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		b := brewSetup(h)
+		b.tapped()
+		cfg := brewed("brew_cask", "tend/e2e/tend-cmd", "")
+		// Not run: macOS would ask on the screen whether to open what was downloaded.
+		there := func() {
+			t.Helper()
+			b.sh("test -x " + b.prefix + "/bin/tend-cmd")
+		}
+		b.applies(cfg, "brew_cask.tend-cmd:create")
+		there()
+		b.sh("rm " + b.prefix + "/bin/tend-cmd")
+		if p := b.applies(cfg, "brew_cask.tend-cmd:update"); !p.HasDrift() {
+			t.Fatalf("no drift: %+v", p)
+		}
+		there()
+		b.applies("", "brew_cask.tend-cmd:delete")
+		b.wantCaskroom("")
 	})
 }
 
@@ -710,6 +856,29 @@ func TestBrewCaskStopped(t *testing.T) {
 		if got := summary(b.plan(b.graph(cfg))); got != "brew_cask.tend-stop:create" {
 			t.Fatalf("next plan: %s", got)
 		}
+	})
+}
+
+// TestBrewCaskRepairStopped: a run that is stopped while brew brings back an app
+// leaves no cask that looks installed.
+func TestBrewCaskRepairStopped(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		b := brewSetup(h)
+		b.tapped()
+		cfg := brewed("brew_cask", "tend/e2e/tend-test", "")
+		b.applies(cfg, "brew_cask.tend-test:create")
+		plain := brewFiles()["Casks/tend-test.rb"]
+		b.changes("Casks/tend-test.rb", brewCaskFile("tend-test", "app \"tend-test.app\"\n  "+brewCaskWait))
+		b.sh("rm -rf /Applications/tend-test.app")
+		b.stopped(cfg)
+		b.wantCaskroom("")
+		b.changes("Casks/tend-test.rb", plain)
+		b.applies(cfg, "brew_cask.tend-test:create")
+
+		// One without a receipt, as a killed brew and an old Homebrew leave.
+		b.sh("rm -rf /Applications/tend-test.app " + b.prefix + "/Caskroom/tend-test/.metadata/INSTALL_RECEIPT.json")
+		b.applies(cfg, "brew_cask.tend-test:update")
+		b.wantCaskroom("tend-test tend-test.app")
 	})
 }
 
@@ -1051,6 +1220,38 @@ func TestHomebrewLifecycle(t *testing.T) {
 		b.brew("install", "--formula", "hello")
 		b.wantNotes(b.careful(others, "", ""))
 		b.wantCellar("hello")
+	})
+}
+
+// TestHomebrewAndAbsent: a formula that the config keeps absent goes with what
+// needs it and the purge removes, also when it comes first.
+func TestHomebrewAndAbsent(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		b := brewSetup(h)
+		others := b.others() + brewed("brew_tap", "tend/e2e", "")
+		b.tapped()
+		b.brew("install", "--formula", "tend/e2e/tend-app")
+		b.careful(others+brewed("brew_package", "tend/e2e/tend-lib", "absent = true")+homebrewed("purge_unmanaged = true"),
+			"brew_tap.e2e:create brew_package.tend-lib:create", "formulae: tend/e2e/tend-app")
+		b.wantCellar("")
+	})
+}
+
+// TestHomebrewIgnores: casks that the lifecycle ignores stay, with what they need.
+func TestHomebrewIgnores(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		b := brewSetup(h)
+		others := b.others()
+		b.careful(others+homebrewed(""), "", "")
+		cfg := others + homebrewed("purge_unmanaged = true\n  lifecycle {\n    ignore_changes = [\"casks\"]\n  }")
+		b.tapped()
+		b.brew("install", "--cask", "tend/e2e/tend-needs")
+		b.brew("tab", "--formula", "--installed-on-request", "tend/e2e/tend-lib")
+		b.brew("install", "--formula", "hello")
+		b.wantNotes(b.careful(cfg, "", "formulae: hello"), "no resource declares these, but a purge leaves them: "+
+			"tend/e2e/tend-lib (the cask tend/e2e/tend-needs needs it), the cask tend/e2e/tend-needs (ignore_changes has casks), the tap tend/e2e (the cask tend/e2e/tend-needs is from it)")
+		b.wantCellar("tend-lib")
+		b.wantCaskroom("tend-needs tend-needs.app")
 	})
 }
 

@@ -23,6 +23,8 @@ const (
 	receiptTop    = `{"installed_on_request":true,"runtime_dependencies":[{"full_name":"tend/e2e/tend-app"},{"full_name":"tend/e2e/tend-lib","declared_directly":false}],"source":{"tap":"tend/e2e"}}`
 	receiptSqlite = `{"installed_on_request":false,"runtime_dependencies":[{"full_name":"readline","version":"8.3.6","revision":0,"bottle_rebuild":0,"pkg_version":"8.3.6","declared_directly":true,"compatibility_version":1}],
 "source":{"spec":"stable","versions":{"stable":"3.55.0","head":null,"version_scheme":0},"tap":"homebrew/core"}}`
+	// It needs one formula that was renamed since, by its old name and its new one.
+	receiptUser = `{"installed_on_request":true,"runtime_dependencies":[{"full_name":"a/b/old"},{"full_name":"new"}],"source":{"tap":"homebrew/core"}}`
 	receiptCask = `{"homebrew_version":"7.0.22","loaded_from_api":false,"installed_on_request":true,"runtime_dependencies":{},
 "source":{"tap":"tend/e2e","version":"1.0"},"uninstall_artifacts":[{"app":["TendTest.app"]}]}`
 )
@@ -72,8 +74,20 @@ func TestBrewFormula(t *testing.T) {
 		"Cellar/old":                          "-> new",
 		// What an interrupted install can leave.
 		"Cellar/half/1.0/bin/half": "",
+		// After brew unlink; one that brew does not link by itself; one of
+		// which brew links nothing yet, since it has only its receipt.
+		"Cellar/loose/1.0/INSTALL_RECEIPT.json":  receiptUser,
+		"Cellar/loose/1.0/.brew/loose.rb":        "class Loose < Formula\n  desc \"Not keg_only\"\nend\n",
+		"Cellar/keg/1.0/INSTALL_RECEIPT.json":    receiptUser,
+		"Cellar/keg/1.0/.brew/keg.rb":            "class Keg < Formula\n  keg_only :provided_by_macos\nend\n",
+		"Cellar/linked/1.0/INSTALL_RECEIPT.json": receiptUser,
+		"Cellar/linked/1.0/.brew/linked.rb":      "class Linked < Formula\nend\n",
+		"var/homebrew/linked/linked":             "-> ../../../Cellar/linked/1.0",
 	})
-	app := formula{Rack: "tend-app", Name: "tend/e2e/tend-app", OnRequest: true, Deps: []string{"tend/e2e/tend-lib"}, Pinned: true}
+	app := formula{Rack: "tend-app", Name: "tend/e2e/tend-app", OnRequest: true, Deps: []string{"tend-lib"}, Pinned: true}
+	user := func(name string, unlinked bool) *formula {
+		return &formula{Rack: name, Name: name, OnRequest: true, Deps: []string{"new", "new"}, Unlinked: unlinked}
+	}
 	sqlite := formula{Rack: "sqlite", Name: "sqlite", Deps: []string{"readline"}}
 	renamed := formula{Rack: "new", Name: "new", OnRequest: true, Deps: []string{}}
 	for name, want := range map[string]*formula{
@@ -86,6 +100,9 @@ func TestBrewFormula(t *testing.T) {
 		"new":               &renamed,
 		"old":               &renamed,
 		"half":              nil,
+		"loose":             user("loose", true),
+		"keg":               user("keg", false),
+		"linked":            user("linked", false),
 		"none":              nil,
 	} {
 		f, ok, err := b.formula(name)
@@ -101,7 +118,7 @@ func TestBrewFormula(t *testing.T) {
 	for _, f := range all {
 		names = append(names, f.Name)
 	}
-	if want := []string{"new", "sqlite", "tend/e2e/tend-app", "tend/e2e/two"}; !slices.Equal(names, want) {
+	if want := []string{"keg", "linked", "loose", "new", "sqlite", "tend/e2e/tend-app", "tend/e2e/two"}; !slices.Equal(names, want) {
 		t.Errorf("formulae: %q, want %q", names, want)
 	}
 
@@ -132,10 +149,18 @@ func TestBrewCask(t *testing.T) {
 		// Without a receipt: installed by an old Homebrew, and a failed install.
 		"Caskroom/bare/.metadata/1.0/20240101000000.000/Casks/bare.rb": "",
 		"Caskroom/failed/.metadata/config.json":                        "{}",
+		"Caskroom/bare/1.0/TendTest.app":                               "-> " + there,
+		"Caskroom/bare/1.0/Other.app":                                  "-> " + gone,
+		"Caskroom/bare/1.0/README":                                     "",
+		// Commands that brew links: one is gone, of one tend cannot tell the place.
+		"Caskroom/tool/.metadata/INSTALL_RECEIPT.json": `{"installed_on_request":true,"source":{"tap":"homebrew/cask","version":"1.0"},"runtime_dependencies":{"cask":[{"full_name":"tend-old"}]},
+"uninstall_artifacts":[{"binary":["$APPDIR/Tool.app/Contents/tool"]},{"binary":["x/other",{"target":"gone"}]},{"binary":["y",{"target":"~/bin/y"}]},{"binary":["z",{"target":"` + there + `"}]}]}`,
+		"bin/tool": "-> ../Caskroom/tool/1.0/nowhere",
 	})
-	test := cask{Name: "tend/e2e/tend-test", OnRequest: true, Formulae: []string{}, Casks: []string{}}
-	auto := cask{Name: "tend-auto", OnRequest: true, Formulae: []string{"sqlite"}, Casks: []string{"tend/e2e/tend-test"}, Missing: []string{gone}}
-	bare := cask{Name: "bare", OnRequest: true, Bare: true}
+	test := cask{Name: "tend/e2e/tend-test", OnRequest: true, Formulae: []string{}, Casks: []string{}, Apps: []string{there}}
+	auto := cask{Name: "tend-auto", OnRequest: true, Formulae: []string{"sqlite"}, Casks: []string{"tend-test"}, Apps: []string{gone}, Missing: []string{gone}}
+	bare := cask{Name: "bare", OnRequest: true, Bare: true, Apps: []string{gone, there}, Missing: []string{gone}}
+	tool := cask{Name: "tool", OnRequest: true, Formulae: []string{}, Casks: []string{"tend-auto"}, Missing: []string{filepath.Join(b.root.Name(), "bin/gone")}}
 	for name, want := range map[string]*cask{
 		"tend/e2e/tend-test": &test,
 		"tend-test":          nil,
@@ -143,6 +168,7 @@ func TestBrewCask(t *testing.T) {
 		"tend-old":           &auto,
 		"bare":               &bare,
 		"user/repo/bare":     &bare,
+		"tool":               &tool,
 		"failed":             nil,
 		"none":               nil,
 	} {
@@ -152,14 +178,20 @@ func TestBrewCask(t *testing.T) {
 		}
 	}
 	all, err := b.casks()
-	if err != nil || !reflect.DeepEqual(all, []cask{bare, auto, test}) {
+	if err != nil || !reflect.DeepEqual(all, []cask{bare, auto, test, tool}) {
 		t.Errorf("casks: %+v, %v", all, err)
 	}
 	if by := needCask(all, "tend/e2e/tend-test"); !slices.Equal(by, []string{"tend-auto"}) {
 		t.Errorf("needCask: %q", by)
 	}
-	if by := needCask(all, "tend-auto"); len(by) > 0 {
+	// Its receipt has the name that tend-auto had.
+	if by := needCask(all, "tend-auto"); !slices.Equal(by, []string{"tool"}) {
 		t.Errorf("needCask: %q", by)
+	}
+	for path, want := range map[string]string{there: "bare", gone: "bare", "/Applications/None.app": ""} {
+		if got := appOwner(all, path); got != want {
+			t.Errorf("owner of %s: %q, want %q", path, got, want)
+		}
 	}
 }
 

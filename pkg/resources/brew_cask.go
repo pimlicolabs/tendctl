@@ -3,7 +3,9 @@ package resources
 import (
 	"encoding/json"
 	"fmt"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
@@ -12,7 +14,7 @@ import (
 // BrewCaskSpec is a Homebrew cask, installed or kept absent.
 type BrewCaskSpec struct {
 	Name   string `hcl:"name" json:"name" doc:"Cask name, as Homebrew writes it, such as \"firefox\"; for a cask from a tap with the tap in front, such as \"user/repo/app\". Not an old name. The tap must be there: add it with a brew_tap."`
-	Absent bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the cask is not installed: uninstall it, and again if it comes back. An app that Homebrew did not install stays. Removing the resource leaves it uninstalled."`
+	Absent bool   `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure the cask is not installed: uninstall it, and again if it comes back. An app that Homebrew did not install stays. Casks that need it go with it when the config keeps them absent too, or homebrew purges them; while any other needs it, it fails, removing nothing. Removing the resource leaves it uninstalled."`
 }
 
 func (s *BrewCaskSpec) Normalize() error {
@@ -32,7 +34,7 @@ type brewCaskImpl struct{}
 
 // BrewCask manages a Homebrew cask.
 var BrewCask = resource.Define[BrewCaskSpec, brewCaskObserved, struct{}]("brew_cask",
-	"A Homebrew cask on macOS: an app, a font or another thing that its vendor builds, installed, or with absent kept off the host. tend runs brew as the user who owns Homebrew. Any version is accepted, so an app that updates itself is not drift; one that was deleted by hand is installed again. An app that is there without Homebrew is adopted when Homebrew takes it for the cask's (brew install --cask --adopt): it updates itself, or has the cask's version. A cask whose installer needs root runs sudo as Homebrew's owner, and fails when that asks for a password. Removing the resource uninstalls the cask with its app, and leaves the user's settings and data; the cask stays while another cask needs it.",
+	"A Homebrew cask on macOS: an app, a font or another thing that its vendor builds, installed, or with absent kept off the host. tend runs brew as the user who owns Homebrew. Any version is accepted, so an app that updates itself is not drift; one that was deleted by hand is installed again, as is a cask whose command was. An app that is there without Homebrew is adopted when Homebrew takes it for the cask's (brew install --cask --adopt): it updates itself, or has the cask's version; an app of another cask is not. A cask whose installer needs root runs sudo as Homebrew's owner, and fails when that asks for a password. Removing the resource uninstalls the cask with its app, and leaves the user's settings and data; the cask stays while another cask needs it.",
 	false, brewCaskImpl{})
 
 func (brewCaskImpl) Systems() []string { return []string{"darwin"} }
@@ -46,8 +48,8 @@ func (brewCaskImpl) Setting(_ *resource.Ctx, s *BrewCaskSpec) bool { return s.Ab
 // app and its beta version.
 func (brewCaskImpl) DeleteBeforeReplace() {}
 
-// Read reports a cask that is not installed as there when one of its apps is:
-// someone installed it without Homebrew.
+// Read reports a cask that is not installed as there when one of its apps is,
+// and is no other cask's: someone installed it without Homebrew.
 func (brewCaskImpl) Read(c *resource.Ctx, s *BrewCaskSpec) (brewCaskObserved, bool, error) {
 	b, there, err := openBrew()
 	if err != nil {
@@ -76,12 +78,26 @@ func (brewCaskImpl) Read(c *resource.Ctx, s *BrewCaskSpec) (brewCaskObserved, bo
 	if err != nil {
 		return brewCaskObserved{}, false, err
 	}
+	all, err := b.casks()
+	if err != nil {
+		return brewCaskObserved{}, false, err
+	}
 	for _, app := range apps {
-		if isThere(app) {
+		if isThere(app) && appOwner(all, app) == "" {
 			o.Problems = append(o.Problems, app+" is there, but Homebrew did not install it")
 		}
 	}
 	return o, len(o.Problems) > 0, nil
+}
+
+// appOwner is the name of the installed cask that has the app at path, or "".
+func appOwner(all []cask, path string) string {
+	for _, k := range all {
+		if slices.ContainsFunc(k.Apps, func(app string) bool { return resource.SameName(app, path) }) {
+			return k.Name
+		}
+	}
+	return ""
 }
 
 // appsOf returns the paths that the apps of the cask name go to, from brew's
@@ -144,25 +160,44 @@ func (brewCaskImpl) Create(c *resource.Ctx, s *BrewCaskSpec, existing *brewCaskO
 	return none, b.installCask(c, s.Name, false)
 }
 
-// installCask installs a cask that is not installed. brew takes back what it
-// did when that fails, but not when it is interrupted: then it leaves the app,
-// and the cask without a receipt. That is uninstalled, unless an app that was
-// there before is to be adopted: it is not tend's to delete.
+// installCask installs a cask that is not installed. brew would adopt the app of
+// another cask too, and removing either would then delete it for both.
 func (b *homebrew) installCask(c *resource.Ctx, name string, adopt bool) error {
 	if err := b.needTap(c, name); err != nil {
 		return err
 	}
-	args := []string{"--cask", name}
-	if adopt {
-		args = []string{"--cask", "--adopt", name}
-	}
-	out, err := b.install(c, args...)
-	if err == nil {
-		return b.checkCask(name, true, out)
-	}
-	if adopt {
+	apps, err := b.appsOf(c, name)
+	if err != nil {
 		return err
 	}
+	all, err := b.casks()
+	if err != nil {
+		return err
+	}
+	for _, app := range apps {
+		if owner := appOwner(all, app); owner != "" && isThere(app) {
+			return fmt.Errorf("%s belongs to the cask %s: remove that one first, or drop %s", app, owner, name)
+		}
+	}
+	options := []string{"--cask"}
+	if adopt {
+		options = append(options, "--adopt")
+	}
+	out, err := b.install(c, name, options...)
+	switch {
+	case err == nil:
+		return b.checkCask(name, true, out)
+	case adopt:
+		return err // an app that was there before is not tend's to delete
+	}
+	return b.dropHalf(c, name, err)
+}
+
+// dropHalf uninstalls the cask that an install, which failed with err, left
+// without a receipt: brew takes back what it did when an install fails, but not
+// when it is interrupted. Then it leaves the app, and the cask, which a next plan
+// would take for installed.
+func (b *homebrew) dropHalf(c *resource.Ctx, name string, err error) error {
 	k, ok, rerr := b.cask(name)
 	if rerr == nil && ok && k.Bare {
 		rerr = b.uninstallCask(c, k)
@@ -200,7 +235,7 @@ func (brewCaskImpl) Update(c *resource.Ctx, s *BrewCaskSpec, current brewCaskObs
 	case err != nil:
 		return err
 	case s.Absent && ok:
-		return b.uninstallCask(c, k)
+		return b.keepOffCask(c, k)
 	case s.Absent:
 		return nil
 	case !ok:
@@ -213,10 +248,33 @@ func (brewCaskImpl) Update(c *resource.Ctx, s *BrewCaskSpec, current brewCaskObs
 		return nil
 	}
 	out, err := b.run(c, "reinstall", "--cask", k.Name)
+	if err != nil && !k.Bare {
+		return b.dropHalf(c, s.Name, err)
+	}
 	if err != nil {
 		return err
 	}
-	return b.checkCask(s.Name, true, out)
+	if err := b.checkCask(s.Name, true, out); err != nil {
+		return err
+	}
+	if k, _, err = b.cask(s.Name); err == nil && len(k.Missing) > 0 {
+		err = fmt.Errorf("brew reinstall did not bring back %s:\n%s", strings.Join(k.Missing, ", "), strings.TrimSpace(out))
+	}
+	return err
+}
+
+// keepOffCask uninstalls the cask for absent, with the casks that need it and go
+// in this run too.
+func (b *homebrew) keepOffCask(c *resource.Ctx, k cask) error {
+	r, err := b.removals(c)
+	if err != nil {
+		return err
+	}
+	going, staying := r.needCask(k.Name)
+	if len(staying) > 0 {
+		return fmt.Errorf("%s is needed by the cask %s: remove those too, or drop absent", k.Name, strings.Join(staying, ", "))
+	}
+	return b.uninstallCasks(c, append(going, k.Name))
 }
 
 // uninstallCask uninstalls the cask. brew refuses while another cask needs it.
@@ -226,6 +284,27 @@ func (b *homebrew) uninstallCask(c *resource.Ctx, k cask) error {
 		return err
 	}
 	return b.checkCask(k.Name, false, out)
+}
+
+// uninstallCasks uninstalls the casks that are installed, each before those that
+// it needs.
+func (b *homebrew) uninstallCasks(c *resource.Ctx, names []string) error {
+	for len(names) > 0 {
+		all, err := b.casks()
+		if err != nil {
+			return err
+		}
+		i := max(0, slices.IndexFunc(names, func(name string) bool { return len(needCask(all, name)) == 0 }))
+		if k, ok, err := b.cask(names[i]); err != nil {
+			return err
+		} else if ok {
+			if err := b.uninstallCask(c, k); err != nil {
+				return err
+			}
+		}
+		names = slices.Delete(names, i, i+1)
+	}
+	return nil
 }
 
 func (brewCaskImpl) Delete(c *resource.Ctx, s *BrewCaskSpec, _ struct{}) error {
@@ -247,54 +326,25 @@ func (brewCaskImpl) Delete(c *resource.Ctx, s *BrewCaskSpec, _ struct{}) error {
 		c.Left = true
 		return nil
 	}
-	all, err := b.casks()
+	r, err := b.removals(c)
 	if err != nil {
 		return err
 	}
-	if by := needCask(all, k.Name); len(by) > 0 {
-		c.Logf("keeping %s: %s needs it", s.Name, strings.Join(by, ", "))
+	going, staying := r.needCask(k.Name)
+	if len(staying) > 0 {
+		c.Logf("keeping %s: %s needs it", s.Name, strings.Join(staying, ", "))
 		return nil
 	}
-	return b.uninstallCask(c, k)
+	return b.uninstallCasks(c, append(going, k.Name))
 }
 
 // needCask returns the names of the casks that need the cask name.
 func needCask(all []cask, name string) []string {
 	var by []string
 	for _, k := range all {
-		if k.Name != name && len(without([]string{name}, k.Casks)) == 0 {
+		if k.Name != name && slices.Contains(k.Casks, path.Base(name)) {
 			by = append(by, k.Name)
 		}
 	}
 	return by
-}
-
-// brewCasksPlanned is the key of the run's value that holds the names of the
-// casks that the plan removes.
-const brewCasksPlanned = "brew_cask planned removals"
-
-// CheckRemovals finds the casks that stay for another one, and notes the
-// others for brew_tap.
-func (brewCaskImpl) CheckRemovals(c *resource.Ctx, specs []*BrewCaskSpec) ([]resource.RemovalCheck, error) {
-	checks := make([]resource.RemovalCheck, len(specs))
-	b, ok, err := openBrew()
-	if err != nil || !ok {
-		return checks, err
-	}
-	defer b.Close()
-	planned := resource.RunValue[[]string](c, brewCasksPlanned)
-	*planned = nil
-	for _, s := range specs {
-		if s.Absent {
-			continue
-		}
-		k, ok, err := b.cask(s.Name)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			*planned = append(*planned, k.Name)
-		}
-	}
-	return checks, nil
 }

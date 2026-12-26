@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -181,20 +182,59 @@ func (b *homebrew) runCommand(c *resource.Ctx, cmd resource.Command) (string, er
 	return out, err
 }
 
-// install runs brew install. brew first downloads its index of formulae and
+// install runs brew install for the formula or the cask name. brew first downloads its index of formulae and
 // casks when its copy is older than some minutes, as apt-get update does
 // before an apt_package's install. The rest of brew update does not run: it
 // upgrades Homebrew itself, and moves every tap.
 //
 // A build and a post-install step run on a terminal that brew makes for them,
 // and brew waits for them also when it is interrupted: CtrlC reaches them.
-func (b *homebrew) install(c *resource.Ctx, args ...string) (string, error) {
-	cmd, err := b.command(append([]string{"install"}, args...), "HOMEBREW_FORCE_API_AUTO_UPDATE=1")
+//
+// The dependencies that brew installs first stay when it fails after them, and
+// the error names them: another brew can have come to need them since.
+func (b *homebrew) install(c *resource.Ctx, name string, options ...string) (string, error) {
+	cmd, err := b.command(slices.Concat([]string{"install"}, options, []string{name}), "HOMEBREW_FORCE_API_AUTO_UPDATE=1")
 	if err != nil {
 		return "", err
 	}
 	cmd.CtrlC = true
-	return b.runCommand(c, cmd)
+	before, err := b.names()
+	if err != nil {
+		return "", err
+	}
+	out, err := b.runCommand(c, cmd)
+	if err == nil {
+		return out, nil
+	}
+	after, rerr := b.names()
+	if rerr != nil {
+		return out, errors.Join(err, rerr)
+	}
+	brought := slices.DeleteFunc(without(after, before), func(n string) bool { return path.Base(n) == path.Base(name) })
+	if len(brought) > 0 {
+		err = fmt.Errorf("%w\nWhat brew installed before that for %s stays: %s. brew autoremove removes the formulae that nothing needs", err, name, strings.Join(brought, ", "))
+	}
+	return out, err
+}
+
+// names are the names of all that is installed, a cask's after caskNeeds.
+func (b *homebrew) names() ([]string, error) {
+	formulae, err := b.formulae()
+	if err != nil {
+		return nil, err
+	}
+	casks, err := b.casks()
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, f := range formulae {
+		names = append(names, f.Name)
+	}
+	for _, k := range casks {
+		names = append(names, caskNeeds+k.Name)
+	}
+	return names, nil
 }
 
 // brewLocked returns the line of out that says another brew is at work on the
@@ -325,10 +365,14 @@ type formula struct {
 	Name string
 	// OnRequest is false for one that was only installed as a dependency.
 	OnRequest bool
-	// Deps are the names of all it needs, directly or not.
+	// Deps are the racks of all it needs, directly or not.
 	Deps []string
 	// Pinned reports whether brew pin keeps its version.
 	Pinned bool
+	// Unlinked reports whether brew did not link its commands and other files
+	// into the prefix, although the formula is not one that it leaves out of
+	// there (keg-only).
+	Unlinked bool
 }
 
 // fullName is a package's name as Homebrew writes it. One without a tap was
@@ -393,17 +437,63 @@ func (b *homebrew) readRack(rack string) (formula, bool, error) {
 			continue
 		}
 		f := formula{Rack: rack, Name: fullName(r.Source.Tap, brewCore, rack), OnRequest: r.OnRequest}
-		if f.Deps, err = formulaDeps(r.Dependencies); err != nil {
+		deps, err := formulaDeps(r.Dependencies)
+		if err != nil {
 			return formula{}, false, fmt.Errorf("receipt of %s: %w", rack, err)
+		}
+		if f.Deps, err = b.places("Cellar", deps); err != nil {
+			return formula{}, false, err
 		}
 		_, err = b.root.Lstat("var/homebrew/pinned/" + rack)
 		if err != nil && !isGone(err) {
 			return formula{}, false, err
 		}
 		f.Pinned = err == nil
-		return f, true, nil
+		f.Unlinked, err = b.unlinked(rack, v)
+		return f, err == nil, err
 	}
 	return formula{}, false, nil
+}
+
+// kegOnly is how the source of a formula says that brew does not link it.
+var kegOnly = regexp.MustCompile(`(?m)^\s*keg_only\b`)
+
+// unlinked is formula.Unlinked for the version of rack. brew keeps the source of
+// what it installed beside it.
+func (b *homebrew) unlinked(rack, version string) (bool, error) {
+	if _, err := b.root.Lstat("var/homebrew/linked/" + rack); err == nil || !isGone(err) {
+		return false, err
+	}
+	dir := "Cellar/" + rack + "/" + version + "/.brew"
+	names, err := b.readDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, name := range names { // one, by the name it had when it was installed
+		source, ok, err := readFileIn(b.root, dir+"/"+name)
+		if err != nil {
+			return false, err
+		}
+		if ok && strings.HasSuffix(name, ".rb") {
+			return !kegOnly.Match(source), nil
+		}
+	}
+	return false, nil
+}
+
+// places are the directories in dir, Cellar or Caskroom, of the packages that a
+// receipt names. It keeps the names that they had when it was written: brew can
+// have renamed them since, or moved them to another tap.
+func (b *homebrew) places(dir string, names []string) ([]string, error) {
+	places := make([]string, len(names))
+	for i, name := range names {
+		now, err := b.renamed(dir, path.Base(name))
+		if err != nil {
+			return nil, err
+		}
+		places[i] = now
+	}
+	return places, nil
 }
 
 // formulaDeps reads the dependencies in a formula's receipt.
@@ -455,9 +545,13 @@ type cask struct {
 	Name string
 	// OnRequest is false for one that was only installed as a dependency.
 	OnRequest bool
-	// Formulae and Casks are the names of all it needs, directly or not.
+	// Formulae and Casks are all it needs, directly or not: their racks, and
+	// their directories in the Caskroom.
 	Formulae, Casks []string
-	// Missing are the paths of its apps that are not where brew put them.
+	// Apps are the paths that brew put its apps at.
+	Apps []string
+	// Missing are those of its apps and of the links to its commands that are
+	// not there.
 	Missing []string
 	// Bare says that brew wrote no receipt for it, so that only its token is
 	// known: brew is the last to write it, and did not before Homebrew 4.4.
@@ -489,23 +583,63 @@ func (b *homebrew) readCask(token string) (cask, bool, error) {
 	if !ok {
 		// A directory for its version is there all the same.
 		names, err := b.readDir(metadata)
-		return cask{Name: token, OnRequest: true, Bare: true}, len(without(names, []string{"config.json"})) > 0, err
+		if names = without(names, []string{"config.json"}); err != nil || len(names) == 0 {
+			return cask{}, false, err
+		}
+		k := cask{Name: token, OnRequest: true, Bare: true}
+		for _, version := range names {
+			files, err := b.readDir(path.Join("Caskroom", token, version))
+			if err != nil {
+				return cask{}, false, err
+			}
+			b.findApps(&k, token, version, slices.DeleteFunc(files, func(f string) bool { return path.Ext(f) != ".app" }))
+		}
+		return k, true, nil
 	}
 	k := cask{Name: fullName(r.Source.Tap, brewCask, token), OnRequest: r.OnRequest}
-	if k.Formulae, k.Casks, err = caskDeps(r.Dependencies); err != nil {
+	formulae, casks, err := caskDeps(r.Dependencies)
+	if err != nil {
 		return cask{}, false, fmt.Errorf("receipt of %s: %w", token, err)
 	}
-	for _, app := range caskApps(r.Artifacts) {
-		// brew moves the app out of here and leaves a link to it.
-		at, err := b.root.Readlink(path.Join("Caskroom", token, r.Source.Version, app))
-		if err != nil || !filepath.IsAbs(at) {
-			continue
+	if k.Formulae, err = b.places("Cellar", formulae); err != nil {
+		return cask{}, false, err
+	}
+	if k.Casks, err = b.places("Caskroom", casks); err != nil {
+		return cask{}, false, err
+	}
+	var apps []string
+	for _, a := range artifactsOf(r.Artifacts, "app") {
+		apps = append(apps, a.source)
+	}
+	b.findApps(&k, token, r.Source.Version, apps)
+	for _, a := range artifactsOf(r.Artifacts, "binary") {
+		at := cmp.Or(a.target, path.Base(a.source))
+		if strings.ContainsAny(at, "~$") {
+			continue // a path that only brew can tell
 		}
-		if _, err := os.Lstat(at); isGone(err) {
+		if !filepath.IsAbs(at) {
+			at = filepath.Join(b.root.Name(), "bin", at)
+		}
+		if !isThere(at) {
 			k.Missing = append(k.Missing, at)
 		}
 	}
 	return k, true, nil
+}
+
+// findApps gives k the paths of its apps, which are named as in what the cask
+// downloads: brew moves an app out of the Caskroom and leaves a link to it.
+func (b *homebrew) findApps(k *cask, token, version string, apps []string) {
+	for _, app := range apps {
+		at, err := b.root.Readlink(path.Join("Caskroom", token, version, app))
+		if err != nil || !filepath.IsAbs(at) {
+			continue
+		}
+		k.Apps = append(k.Apps, at)
+		if !isThere(at) {
+			k.Missing = append(k.Missing, at)
+		}
+	}
 }
 
 // caskDeps reads the dependencies in a cask's receipt.
@@ -522,19 +656,32 @@ func caskDeps(raw json.RawMessage) (formulae, casks []string, err error) {
 	return depNames(deps.Formula), depNames(deps.Cask), nil
 }
 
-// caskApps returns the apps among a cask's artifacts, as they are named in
-// what it downloads: {"app": ["X.app"]}, or with a second element when the
-// app gets another name.
-func caskApps(artifacts []map[string]json.RawMessage) []string {
-	var apps []string
+// artifact is a part of a cask that brew puts in its place: its path in what
+// the cask downloads, and the name or path it gets there, or "" for its own name.
+type artifact struct{ source, target string }
+
+// artifactsOf returns the artifacts of a kind among a cask's: {"app":
+// ["X.app"]}, or ["X.app", {"target": "Y.app"}].
+func artifactsOf(artifacts []map[string]json.RawMessage, kind string) []artifact {
+	var of []artifact
 	for _, a := range artifacts {
 		var args []json.RawMessage
-		var app string
-		if json.Unmarshal(a["app"], &args) == nil && len(args) > 0 && json.Unmarshal(args[0], &app) == nil {
-			apps = append(apps, app)
+		var found artifact
+		if json.Unmarshal(a[kind], &args) != nil || len(args) == 0 || json.Unmarshal(args[0], &found.source) != nil {
+			continue
 		}
+		if len(args) > 1 {
+			var options struct {
+				Target string `json:"target"`
+			}
+			if json.Unmarshal(args[1], &options) != nil {
+				continue
+			}
+			found.target = options.Target
+		}
+		of = append(of, found)
 	}
-	return apps
+	return of
 }
 
 // casks lists the installed casks.

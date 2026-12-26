@@ -290,8 +290,9 @@ func (brewTapImpl) Delete(c *resource.Ctx, s *BrewTapSpec, _ struct{}) error {
 }
 
 // fromTap returns the names of what is installed from the tap once the
-// packages going are gone: what stays, and the formulae that came as the
-// dependencies of others and that nothing needs any more, which go with the tap.
+// packages going are gone, casks among them named after caskNeeds: what stays, and
+// the formulae that came as the dependencies of others and that nothing needs any
+// more, which go with the tap.
 func (r brewRemovals) fromTap(tap string, going []string) (stay, unneeded []string) {
 	gone := slices.Clone(going)
 	for again := true; again; {
@@ -311,7 +312,7 @@ func (r brewRemovals) fromTap(tap string, going []string) (stay, unneeded []stri
 		}
 	}
 	for _, k := range r.casks {
-		if tapOf(k.Name) == tap && !slices.Contains(gone, k.Name) {
+		if tapOf(k.Name) == tap && !slices.Contains(gone, caskNeeds+k.Name) {
 			stay = append(stay, k.Name)
 		}
 	}
@@ -327,8 +328,7 @@ func tapInUse(from []string) string {
 	return fmt.Sprintf("the tap cannot be removed: %s %s installed from it", strings.Join(from, ", "), is)
 }
 
-// CheckRemovals finds what stays installed from the taps that the plan
-// removes. brew_cask and brew_package are asked before it.
+// CheckRemovals finds what stays installed from the taps that the plan removes.
 func (brewTapImpl) CheckRemovals(c *resource.Ctx, specs []*BrewTapSpec) ([]resource.RemovalCheck, error) {
 	checks := make([]resource.RemovalCheck, len(specs))
 	b, ok, err := openBrew()
@@ -340,33 +340,8 @@ func (brewTapImpl) CheckRemovals(c *resource.Ctx, specs []*BrewTapSpec) ([]resou
 	if err != nil {
 		return nil, err
 	}
-	// What the config keeps absent is gone by the time the tap goes.
-	going := slices.Concat(*resource.RunValue[[]string](c, brewPlanned), r.keptOff)
-	casks := slices.Clone(*resource.RunValue[[]string](c, brewCasksPlanned))
-	for _, spec := range c.Declared {
-		s, ok := spec.(*BrewCaskSpec)
-		if !ok || !s.Absent {
-			continue
-		}
-		k, ok, err := b.cask(s.Name)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			casks = append(casks, k.Name)
-		}
-	}
-	for _, k := range casks {
-		going = append(going, k, caskNeeds+k)
-	}
-	// So is what homebrew purges.
-	purged := *resource.RunValue[homebrewObserved](c, homebrewPlanned)
-	going = slices.Concat(going, purged.Formulae, purged.Casks)
-	for _, k := range purged.Casks {
-		going = append(going, caskNeeds+k)
-	}
 	for i, s := range specs {
-		stay, unneeded := r.fromTap(s.Name, going)
+		stay, unneeded := r.fromTap(s.Name, r.going) // gone by the time the tap goes
 		if len(stay) > 0 {
 			checks[i] = resource.RemovalCheck{Problem: tapInUse(stay), OrForget: true}
 			continue

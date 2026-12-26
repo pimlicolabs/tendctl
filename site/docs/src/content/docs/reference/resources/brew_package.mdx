@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A Homebrew formula on macOS, installed, pinned or not, or with absent kept off the host.
 
-tend runs brew as the user who owns Homebrew. Any version is accepted, so upgrades are not drift.
+tend runs brew as the user who owns Homebrew. Any version is accepted, so upgrades are not drift. A formula that brew unlink took off the PATH is linked again. When an install fails, the dependencies that brew installed first stay, and the error names them.
 
 Removing it uninstalls every version of the formula, pinned or not, and leaves configuration files and the dependencies it brought, which brew autoremove removes. The formulae that need it go too when they were installed only as dependencies, and the plan lists them; when one of them was installed on request, the plan fails until the config forgets this formula or keeps that one absent. The formula stays when a `brew_package` in the config, a pinned formula or a cask needs it; with absent, it stays uninstalled.
 
@@ -62,7 +62,7 @@ Pin the formula (brew pin): brew upgrade leaves it at its version. Default false
 
 ### `absent`
 
-Make sure the formula is not installed: uninstall it, and again if it comes back. Formulae that need it go with it when the config keeps them absent too; while anything else that is installed needs it, it fails, removing nothing. Removing the resource leaves it uninstalled. Excludes hold.
+Make sure the formula is not installed: uninstall it, and again if it comes back. What needs it goes with it when the config keeps that absent too, or homebrew purges it; while anything else that is installed needs it, it fails, removing nothing. Removing the resource leaves it uninstalled. Excludes hold.
 
 </Attribute>
 
@@ -70,4 +70,4 @@ Make sure the formula is not installed: uninstall it, and again if it comes back
 
 What plans compare with the host, and the names
 [`ignore_changes`](/docs/reference/meta-arguments/#ignore_changes) takes:
-`hold`, `absent`.
+`hold`, `absent`, `problems`.

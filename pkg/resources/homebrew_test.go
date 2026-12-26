@@ -247,6 +247,21 @@ func TestHomebrewByHand(t *testing.T) {
 			c:        func(c *resource.Ctx) { c.Forgotten = map[string]bool{"brew_package jq": true} },
 			purge:    homebrewObserved{Formulae: []string{"jq"}},
 		},
+		{
+			name: "casks are ignored, and keep what they need",
+			files: brewPrefix(map[string]pkg{"lib": {}, "jq": {}},
+				map[string]pkg{"viewer": {tap: "a/b", needs: []string{"lib"}, casks: []string{"base"}}, "base": {}}, "a/b", "c/d"),
+			c:     func(c *resource.Ctx) { c.Ignored = map[string]any{"casks": nil} },
+			purge: homebrewObserved{Formulae: []string{"jq"}, Taps: []string{"c/d"}},
+			stays: []string{"lib (the cask a/b/viewer needs it)", "the cask base (ignore_changes has casks)", "the cask a/b/viewer (ignore_changes has casks)", "the tap a/b (the cask a/b/viewer is from it)"},
+		},
+		{
+			name:  "formulae and taps are ignored",
+			files: brewPrefix(map[string]pkg{"jq": {}}, map[string]pkg{"firefox": {}}, "a/b"),
+			c:     func(c *resource.Ctx) { c.Ignored = map[string]any{"formulae": nil, "taps": nil} },
+			purge: homebrewObserved{Casks: []string{"firefox"}},
+			stays: []string{"jq (ignore_changes has formulae)", "the tap a/b (ignore_changes has taps)"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := declaring(t, tc.declared...)
