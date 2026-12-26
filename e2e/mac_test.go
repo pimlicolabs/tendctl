@@ -297,17 +297,22 @@ func TestMacLocal(t *testing.T) {
 				t.Fatalf("tend %s: %v: want %q in\n%s", args, err, want, out)
 			}
 		}
-		put(dir+"/cfg/main.hcl", []byte(`
+		cfg := `
 exec "made" {
-  command = "echo ${host.os.family} > `+dir+`/made"
-  creates = "`+dir+`/made"
-  undo    = "rm `+dir+`/made"
-}`), "0644")
+  command = "echo ${host.os.family} > ` + dir + `/made"
+  creates = "` + dir + `/made"
+  undo    = "rm ` + dir + `/made"
+}`
+		put(dir+"/cfg/main.hcl", []byte(cfg), "0644")
 		tend("apply -c cfg --yes", "exec.made")
 		if got := h.sh("cat " + dir + "/made"); got != "macos\n" {
 			t.Fatalf("made: %q", got)
 		}
 		tend("plan -c cfg", "No changes")
+		// Over SSH tend finds the same state.
+		if out, err := h.tend(h.config(cfg), "plan"); err != nil || !strings.Contains(out, "No changes") {
+			t.Fatalf("over SSH: %v: %s", err, out)
+		}
 		put(dir+"/cfg/main.hcl", nil, "0644")
 		tend("apply -c cfg --yes", "exec.made")
 		if h.exists(dir + "/made") {
