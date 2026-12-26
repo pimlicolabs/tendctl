@@ -267,6 +267,22 @@ type item struct {
 // identity.
 func (it *item) continues() bool { return it.rec != nil && it.rec.ID == it.id }
 
+// read reads the item's resource as it is now.
+func (it *item) read(c *resource.Ctx) (map[string]any, bool, error) {
+	defer it.surveying(c)()
+	return it.typ.Read(c, it.spec)
+}
+
+// surveying gives the operations of a resource.Surveyor on c what the lifecycle
+// ignores, until done is called.
+func (it *item) surveying(c *resource.Ctx) (done func()) {
+	if !it.typ.Surveys() {
+		return func() {}
+	}
+	c.Ignored = it.settled
+	return func() { c.Ignored = nil }
+}
+
 // key is the item's in state.State.Due.
 func (it *item) key() string { return it.typ.Name + " " + it.id }
 
@@ -559,11 +575,19 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		// path, what is there now, of the other type, is not read: it will
 		// be gone, unless something forgotten keeps it.
 		prior := it.prior
+		if it.typ.Surveys() && it.continues() { // its Read needs to know
+			if it.desired, err = it.typ.Desired(c, it.spec); err != nil {
+				return nil, fmt.Errorf("%s: %w", addr, err)
+			}
+			it.settled = settled(it.typ.ObservedAttributes(), it.desired, func(attr string) bool {
+				return ignoredUnchanged(it.res.Lifecycle, attr, it.desired, it.rec.Observed)
+			})
+		}
 		deletes := prior != nil && !forgets(prior) && !e.wasAbsent(prior)
 		keeps := deletes && holds[names.records[prior]]
 		if deletes && !keeps {
 			it.live, it.exists, c.Unseen = nil, false, false
-		} else if it.live, it.exists, err = it.typ.Read(c, it.spec); err != nil {
+		} else if it.live, it.exists, err = it.read(c); err != nil {
 			if keeps {
 				err = fmt.Errorf("%w: %s leaves the config, but what is forgotten in %s keeps it", err, prior.Address, prior.ID)
 			}
@@ -685,7 +709,9 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 			ch.TextDiff, ch.Sensitive, ch.Takes = pv.TextDiff, pv.Sensitive, pv.Takes
 		}
+		done := it.surveying(c)
 		notes, err := it.typ.Survey(c, it.spec)
+		done()
 		if err != nil {
 			return nil, fmt.Errorf("%s: read: %w", addr, err)
 		}
@@ -1557,7 +1583,9 @@ func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[str
 	if !specChanged && view == c {
 		return
 	}
+	done := it.surveying(view)
 	live, ok, err := it.typ.Read(view, spec)
+	done()
 	if err != nil {
 		return
 	}

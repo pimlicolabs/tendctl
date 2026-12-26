@@ -12,13 +12,15 @@ import (
 )
 
 // rest is a fake resource.Surveyor: the keys on the fake host that no kv
-// declares, which it notes or, with purge, deletes.
+// declares, which it notes or, with purge, deletes. A box, "box-x", stays when the
+// lifecycle ignores boxes, and keeps the key x.
 type restSpec struct {
 	Purge bool `hcl:"purge,optional" json:"purge,omitempty"`
 }
 
 type restObserved struct {
-	Keys []string `json:"keys,omitempty"`
+	Keys  []string `json:"keys,omitempty"`
+	Boxes []string `json:"boxes,omitempty"`
 }
 
 type restImpl struct{ host map[string]string }
@@ -43,12 +45,24 @@ func (r restImpl) Read(c *resource.Ctx, s *restSpec) (restObserved, bool, error)
 	if !s.Purge {
 		return restObserved{}, true, nil
 	}
-	return restObserved{r.keys(c)}, true, nil
+	var o restObserved
+	_, ignored := c.Ignored["boxes"]
+	for _, k := range r.keys(c) {
+		if strings.HasPrefix(k, "box-") {
+			o.Boxes = append(o.Boxes, k)
+		} else if _, boxed := r.host["box-"+k]; !boxed || !ignored {
+			o.Keys = append(o.Keys, k)
+		}
+	}
+	return o, true, nil
 }
 
 func (r restImpl) Survey(c *resource.Ctx, s *restSpec) ([]string, error) {
 	if keys := r.keys(c); !s.Purge && len(keys) > 0 {
 		return []string{strings.Join(keys, ", ")}, nil
+	}
+	if _, ignored := c.Ignored["boxes"]; ignored {
+		return []string{"boxes stay"}, nil
 	}
 	return nil, nil
 }
@@ -60,7 +74,7 @@ func (r restImpl) Create(c *resource.Ctx, s *restSpec, existing *restObserved) (
 }
 
 func (r restImpl) Update(_ *resource.Ctx, _ *restSpec, current restObserved, _ struct{}) error {
-	for _, k := range current.Keys {
+	for _, k := range slices.Concat(current.Keys, current.Boxes) {
 		delete(r.host, k)
 	}
 	return nil
@@ -113,6 +127,31 @@ func TestSurveyor(t *testing.T) {
 	check(f.applyGraph(g), "kv.b:forget rest.r:update", 0)
 	check(f.plan(rest(true)), "", 0)
 	if len(f.host) > 0 {
+		t.Fatalf("left: %v", f.host)
+	}
+}
+
+// TestSurveyorIgnores: a Surveyor knows in every Read what the lifecycle ignores,
+// so what that keeps is neither planned nor drift, and the plan is empty again.
+func TestSurveyorIgnores(t *testing.T) {
+	f := newFixture(t)
+	f.engine.Registry = resource.NewRegistry(resource.Define[restSpec, restObserved, struct{}]("rest", "", false, restImpl{f.host}))
+	r, err := graph.New("rest", "r", restSpec{Purge: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Lifecycle.IgnoreChanges = []string{"boxes"}
+	f.apply(r)
+	f.host["x"], f.host["box-x"], f.host["y"] = "1", "1", "1"
+	notes := []Note{{"rest.r", "boxes stay"}}
+	p := f.apply(r)
+	if got := actions(p); got != "rest.r:update" || !reflect.DeepEqual(p.Changes[0].Diff, []FieldDiff{{Attr: "keys", Old: []any{"y"}}}) || !reflect.DeepEqual(p.Notes, notes) {
+		t.Fatalf("plan %q, %+v, notes %+v", got, p.Changes, p.Notes)
+	}
+	if p = f.plan(r); actions(p) != "" || len(p.Drift) > 0 || !p.Done() {
+		t.Fatalf("not converged: %+v", p)
+	}
+	if len(f.host) != 2 {
 		t.Fatalf("left: %v", f.host)
 	}
 }

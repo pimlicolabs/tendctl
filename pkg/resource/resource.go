@@ -117,7 +117,9 @@ type Ctx struct {
 	// know what it wants must look here: an earlier resource of the run can
 	// have changed that, as by making a file or upgrading an interpreter. What
 	// else differs from the spec by then, an earlier resource of the run
-	// changed, or, since Update's current was read, someone else.
+	// changed, or, since Update's current was read, someone else. The Read and
+	// Survey of a Surveyor find it too, always: what stays because its attribute is
+	// ignored can keep something that another attribute lists.
 	Ignored map[string]any
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
@@ -711,6 +713,10 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	t.update = func(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error {
 		s := spec.(*S)
+		if len(settled) > 0 {
+			c.Ignored = settled
+			defer func() { c.Ignored = nil }()
+		}
 		o, exists, err := impl.Read(c, s)
 		if err != nil {
 			return err
@@ -722,8 +728,6 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 			if o, err = settle(o, settled); err != nil {
 				return fmt.Errorf("%s %s: %w", name, impl.ID(s), err)
 			}
-			c.Ignored = settled
-			defer func() { c.Ignored = nil }()
 		}
 		var d D
 		if len(data) > 0 {
