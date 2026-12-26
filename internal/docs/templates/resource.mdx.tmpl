@@ -55,7 +55,8 @@ those before it do.{{end}}
 {{text .Doc}} In `triggers`: `{{$type}}.<name>.{{.Name}}`.
 
 </Attribute>
-{{end}}{{end}}
+{{end}}{{end}}{{with note .Name}}
+{{.}}{{end}}
 ## Observed attributes
 {{if .Observed}}
 What plans compare with the host, and the names

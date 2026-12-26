@@ -113,6 +113,37 @@ Restarts the unit if it is to run. With `"running"` in `ignore_changes`, a stopp
 
 </Attribute>
 
+## Drop-ins
+
+To change a few settings of a unit that a package installs, add a drop-in: a file
+that ends in `.conf`, in the directory `/etc/systemd/system/<unit>.d`. It takes a
+`directory` and a `file`, and `restarted_by` for the service to run with it:
+
+```hcl
+directory "nginx_drop_ins" {
+  path = "/etc/systemd/system/nginx.service.d"
+}
+
+file "nginx_limits" {
+  path    = "${directory.nginx_drop_ins.path}/limits.conf"
+  content = <<-EOT
+    [Service]
+    LimitNOFILE=65536
+  EOT
+}
+
+systemd_service "nginx" {
+  name         = "nginx"
+  restarted_by = file.nginx_limits
+}
+```
+
+Before tend starts, restarts or reloads a unit, it has systemd read the unit files
+again if a drop-in or the unit's own file changed. No `systemctl daemon-reload`
+is needed. When the drop-in leaves the config, the service restarts without it.
+
+The drop-ins of a unit with [`user`](#user) are in `/etc/systemd/user/<unit>.d`.
+
 ## Observed attributes
 
 What plans compare with the host, and the names
