@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/nss"
 )
 
 func TestReadOSRelease(t *testing.T) {
@@ -81,6 +83,8 @@ func TestLoginUserOutsideEtcPasswd(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
+	defer func(has bool) { nss.HasGetent = has }(nss.HasGetent)
+	nss.HasGetent = true
 	t.Setenv("SUDO_USER", "tend-nss")
 	if u, err := loginUser(); err != nil || u.HomeDir != "/home/nss" {
 		t.Fatalf("loginUser = %+v, %v", u, err)
