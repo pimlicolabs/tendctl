@@ -341,7 +341,7 @@ func TestLaunchdServiceTakenBack(t *testing.T) {
 	}{
 		{name: "nothing was there", err: "launchd does not load", state: "unloaded"},
 		{name: "a program that is not there", say: missing, err: `"/opt/none" did not start, or ended with 78: EX_CONFIG: is it there`, state: "unloaded"},
-		{name: "a job that ran", file: old, loaded: true, err: "log show --last 5m", state: "loaded"},
+		{name: "a job that ran", file: old, loaded: true, err: "/usr/bin/log show --last 5m", state: "loaded"},
 		{name: "a job that did not run", file: old, disabled: true, err: "Input/output error", state: "unloaded disabled"},
 		{name: "a job that ran but was disabled", file: old, loaded: true, disabled: true, err: "Input/output error", state: "loaded disabled"},
 		{name: "a link", link: "../elsewhere", err: "Input/output error", state: "unloaded"},

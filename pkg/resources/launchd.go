@@ -352,7 +352,8 @@ func (j *launchdJob) load(c *resource.Ctx, path string) error {
 		return err
 	}
 	if err != nil {
-		return fmt.Errorf("launchd does not load %s. Its log says why: log show --last 5m --predicate 'process == \"launchd\" AND eventMessage CONTAINS \"%s\"'\n%w", path, j.Name, err)
+		// With its path, as zsh, which Macs log in with, has a log of its own.
+		return fmt.Errorf("launchd does not load %s. Its log says why: /usr/bin/log show --last 5m --predicate 'process == \"launchd\" AND eventMessage CONTAINS \"Bootstrap by\"'\n%w", path, err)
 	}
 	st, err := j.print(c)
 	for deadline := time.Now().Add(launchdStart); err == nil && !st.settled() && time.Now().Before(deadline); st, err = j.print(c) {
