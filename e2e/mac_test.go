@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/pimlicolabs/tendctl/e2e/mac"
+	"github.com/pimlicolabs/tendctl/pkg/engine"
+	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
@@ -247,6 +249,102 @@ func TestMacFacts(t *testing.T) {
 		if h.os.ID != "macos" || h.family != "macos" || h.os.VersionID != version {
 			t.Fatalf("got %+v, want macOS %s", h.os, version)
 		}
+		f, err := h.target.Facts(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		who, err := h.login("id -un; id -gn; echo ~").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := f.User + "\n" + f.Group + "\n" + f.Home + "\n"; got != string(who) {
+			t.Fatalf("login user, group and home: %q, want %q", got, who)
+		}
+	})
+}
+
+// TestMacEnvironment: a command gets the same environment from a run over SSH
+// and from one on the Mac itself, whatever the person who starts that has set. As
+// root it finds programs only where root alone puts them, as the login user
+// Homebrew's first.
+func TestMacEnvironment(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		dir := h.scratch("environment")
+		h.sh("mkdir -m 777 " + dir + "/user") // the user writes there
+		const show = `{ id -un; echo $HOME; pwd; echo $LC_ALL $${LANGUAGE-unset}; umask; echo $PATH; } > `
+		cfg := `
+exec "root" {
+  command = "` + show + dir + `/root"
+  creates = "` + dir + `/root"
+  undo    = "rm ` + dir + `/root"
+}
+exec "user" {
+  command = "` + show + dir + `/user/env"
+  creates = "` + dir + `/user/env"
+  undo    = "rm ` + dir + `/user/env"
+  user    = host.user
+}`
+		who, err := h.login("id -un; echo ~; echo ~").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		const system = "/usr/bin:/bin:/usr/sbin:/sbin\n"
+		check := func(how string) {
+			t.Helper()
+			got := h.sh("cat " + dir + "/root")
+			path, ok := strings.CutPrefix(got, "root\n/var/root\n/private/var/root\nC unset\n0022\n")
+			if !ok || !strings.HasSuffix(path, system) {
+				t.Fatalf("%s, root's environment: %q", how, got)
+			}
+			for _, d := range strings.Split(strings.TrimSpace(path), ":") {
+				if owner := h.sh("stat -c %U " + d); owner != "root\n" {
+					t.Errorf("%s: %s on root's PATH is %s's", how, d, strings.TrimSpace(owner))
+				}
+			}
+			want := string(who) + "C unset\n0022\n/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:" + system
+			if got := h.sh("cat " + dir + "/user/env"); got != want {
+				t.Errorf("%s, the user's environment: %q, want %q", how, got, want)
+			}
+		}
+		h.apply(h.graph(cfg))
+		check("over SSH")
+		h.apply(h.graph(""))
+
+		tend := h.macLocal(dir, "HOME=/nowhere LC_ALL=de_DE.UTF-8 LANGUAGE=de PATH=/opt/homebrew/bin:$PATH")
+		tend(cfg, "apply --yes", "exec.user")
+		check("on the Mac")
+		tend("", "apply --yes", "exec.user")
+	})
+}
+
+// TestMacLinuxType: a type that works on Linux alone is refused with the when to
+// write, and nothing else is planned; with that when it is left out.
+func TestMacLinuxType(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		dir := h.scratch("linux-type")
+		cfg := func(when string) *graph.Graph {
+			return h.graph(`
+apt_package "tree" {
+  ` + when + `
+  name = "tree"
+}
+exec "made" {
+  command = "touch ` + dir + `/made"
+  creates = "` + dir + `/made"
+  undo    = "rm ` + dir + `/made"
+}`)
+		}
+		p := h.plan(cfg(""))
+		want := engine.Problem{Address: "apt_package.tree", Message: `apt_package does not work on macOS: guard it with when = host.os.family != "macos"`}
+		if len(p.Problems) != 1 || p.Problems[0] != want || len(p.Changes) != 0 {
+			t.Fatalf("got %+v", p)
+		}
+		if _, err := h.target.Apply(t.Context(), cfg(""), p, nil); err == nil || !strings.Contains(err.Error(), want.Message) || h.exists(dir+"/made") {
+			t.Fatalf("applied: err = %v", err)
+		}
+		if got := summary(h.apply(cfg(`when = host.os.family != "macos"`))); got != "exec.made:create" {
+			t.Fatalf("got %s", got)
+		}
 	})
 }
 
@@ -273,48 +371,55 @@ func TestMacTools(t *testing.T) {
 	})
 }
 
+// macLocal puts tend in dir and returns a function that runs it on the Mac
+// itself, with sudo as its user does, on the config cfg. Its output must have want
+// in it. env is what the user has set.
+func (h *host) macLocal(dir, env string) func(cfg, args, want string) {
+	h.t.Helper()
+	put := func(path string, content []byte, mode string) {
+		h.t.Helper()
+		cmd := h.root("mkdir -p " + filepath.Dir(path) + " && cat > " + path + " && chmod " + mode + " " + path)
+		cmd.Stdin = bytes.NewReader(content)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			h.t.Fatalf("write %s: %v: %s", path, err, out)
+		}
+	}
+	binary, err := os.ReadFile(agentBinaries["darwin/"+strings.TrimSpace(h.sh("uname -m | sed s/x86_64/amd64/"))])
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	put(dir+"/tend", binary, "0755")
+	return func(cfg, args, want string) {
+		h.t.Helper()
+		put(dir+"/cfg/main.hcl", []byte(cfg), "0644")
+		out, err := h.login("cd " + dir + " && sudo " + env + " ./tend " + args + " -c cfg 2>&1").Output()
+		if err != nil || !strings.Contains(string(out), want) {
+			h.t.Fatalf("tend %s: %v: want %q in\n%s", args, err, want, out)
+		}
+	}
+}
+
 // TestMacLocal applies on the Mac itself, as its user does with sudo.
 func TestMacLocal(t *testing.T) {
 	onHosts(t, macHosts, func(t *testing.T, h *host) {
 		dir := h.scratch("local")
-		put := func(path string, content []byte, mode string) {
-			t.Helper()
-			cmd := h.root("mkdir -p " + filepath.Dir(path) + " && cat > " + path + " && chmod " + mode + " " + path)
-			cmd.Stdin = bytes.NewReader(content)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("write %s: %v: %s", path, err, out)
-			}
-		}
-		binary, err := os.ReadFile(agentBinaries["darwin/"+strings.TrimSpace(h.sh("uname -m | sed s/x86_64/amd64/"))])
-		if err != nil {
-			t.Fatal(err)
-		}
-		put(dir+"/tend", binary, "0755")
-		tend := func(args, want string) {
-			t.Helper()
-			out, err := h.login("cd " + dir + " && sudo ./tend " + args + " 2>&1").Output()
-			if err != nil || !strings.Contains(string(out), want) {
-				t.Fatalf("tend %s: %v: want %q in\n%s", args, err, want, out)
-			}
-		}
+		tend := h.macLocal(dir, "")
 		cfg := `
 exec "made" {
   command = "echo ${host.os.family} > ` + dir + `/made"
   creates = "` + dir + `/made"
   undo    = "rm ` + dir + `/made"
 }`
-		put(dir+"/cfg/main.hcl", []byte(cfg), "0644")
-		tend("apply -c cfg --yes", "exec.made")
+		tend(cfg, "apply --yes", "exec.made")
 		if got := h.sh("cat " + dir + "/made"); got != "macos\n" {
 			t.Fatalf("made: %q", got)
 		}
-		tend("plan -c cfg", "No changes")
+		tend(cfg, "plan", "No changes")
 		// Over SSH tend finds the same state.
 		if out, err := h.tend(h.config(cfg), "plan"); err != nil || !strings.Contains(out, "No changes") {
 			t.Fatalf("over SSH: %v: %s", err, out)
 		}
-		put(dir+"/cfg/main.hcl", nil, "0644")
-		tend("apply -c cfg --yes", "exec.made")
+		tend("", "apply --yes", "exec.made")
 		if h.exists(dir + "/made") {
 			t.Fatal("not undone")
 		}
