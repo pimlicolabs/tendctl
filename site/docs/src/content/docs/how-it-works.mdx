@@ -55,14 +55,23 @@ umask 022. A command run as a user, such as an
 `exec` with `user`, also starts in that user's home and sees only `HOME`,
 `USER`, `LOGNAME`, `PATH`, `LC_ALL` and the variables its resource sets.
 
-On macOS, `PATH` depends on the user. As root, tend runs no program from a
-directory that a user can write, and Homebrew's directories belong to the user
-who installed it. So root's `PATH` has the system's directories (`/usr/bin`,
-`/bin`, `/usr/sbin`, `/sbin`), and before them `/usr/local/bin` and
-`/usr/local/sbin` where only root can write those. A command run as a user has
-Homebrew's first: `/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin` and
-`/usr/local/sbin`. To use what Homebrew installed, set `user`, or write the
-command's full path.
+On macOS, `PATH` depends on the user. As root, tend runs no program that a user
+can write, and Homebrew's directories belong to the user who installed it. So
+root's `PATH` has the system's directories (`/usr/bin`, `/bin`, `/usr/sbin`,
+`/sbin`), and before them `/usr/local/bin` and `/usr/local/sbin` where only root
+can change the programs in those. A link to an app in `/Applications`, such as
+Docker Desktop's `docker`, leads to one that an admin can change without being
+root: with it, the directory is left out.
+
+A command run as the user who owns Homebrew has its directories first:
+`/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin` and `/usr/local/sbin`.
+Another user has them last, after the system's. To use what Homebrew installed,
+set `user`, or write the command's full path.
+
+`git`, `python3`, `make` and more in `/usr/bin` start the program of that name in
+the developer tools that `xcode-select` names. Where a user can write those, as an
+Xcode in `/Applications`, commands that run as root use Apple's Command Line Tools
+instead, through `DEVELOPER_DIR`. `xcode-select --install` installs them.
 
 ## State
 

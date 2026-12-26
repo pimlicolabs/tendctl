@@ -28,7 +28,8 @@ sudo mv tend /usr/local/bin/
 :::note[Running tend on a Mac]
 Releases have no macOS binary. Build one with `go build -o tend ./cmd/tend`, and
 pass the Linux binary to run on the host with
-`--agent-binary linux/amd64=./tend-linux-amd64`.
+`--agent-binary linux/amd64=./tend-linux-amd64`. `tend test` needs one too, for the
+platform of Docker's containers: `linux/arm64` on Apple silicon.
 :::
 
 ## Apply a first config

@@ -109,7 +109,7 @@ func (e gitError) Error() string {
 
 // gitReason matches the lines gitError shows. ssh names a login it refuses as
 // git gave it, which can be user:password@host: that one is not shown.
-var gitReason = regexp.MustCompile(`^(?:(?:fatal|error|remote|ssh|kex_exchange_identification): ` +
+var gitReason = regexp.MustCompile(`^(?:(?:fatal|error|remote|ssh|kex_exchange_identification|xcrun): ` +
 	`|Host key verification failed|No \S+ host key is known for |Host key for |Received disconnect from |Unable to negotiate with |Connection (?:closed|reset|timed out)|Permission denied, |[^\s:@]+@[^\s@]+: Permission denied ` +
 	`|Cloning into '|Please (?:make sure|commit|move) |and the repository exists|Aborting)`)
 

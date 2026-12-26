@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -21,11 +22,8 @@ const (
 	// macRoot holds the scratch directories of the tests on the Mac.
 	macRoot = "/opt/tend-e2e"
 	// macTest is there while a test runs on the Mac, and lets the next one clean
-	// up when that was killed. It holds the undos of the fixtures, each in a file,
-	// and the state that tend had before, or "none". With "began" in it, the state
-	// in macState is the test's.
-	macTest  = macRoot + "/.test"
-	macState = "/var/lib/tend"
+	// up when that was killed. It holds the undos of the fixtures, each in a file.
+	macTest = macRoot + "/.test"
 )
 
 // macTools let the tests' commands say "stat -c" and "sed -i" as on Linux, which
@@ -48,6 +46,9 @@ sed() {
 }
 `
 
+// realState finds the state of the people who use the Mac.
+var realState = regexp.MustCompile(`/var/lib/tend($|[^A-Za-z0-9-])`)
+
 // newMacHost reaches the Mac in TEND_E2E_MAC (an ssh destination), as a user
 // whose sudo asks for no password. People use that Mac too: the test has it
 // alone while it runs, and leaves it as it was, but for tend's own binary in the
@@ -62,15 +63,28 @@ func newMacHost(t *testing.T) *host {
 			Binary:    target.SelfBinary(agentBinaries),
 			Providers: providers,
 		},
-		login:  macSSH(t),
 		shared: true,
 		mac:    true,
 	}
-	h.root = func(command string) *exec.Cmd {
+	run := macSSH(t)
+	careful := func(command string) {
+		t.Helper()
 		if err := mac.Careful(command); err != nil {
 			t.Fatal(err)
 		}
-		return h.login("sudo -n -H /bin/sh -c " + quote(macTools+"cd / && "+command))
+		if realState.MatchString(command) {
+			t.Fatalf("%s: tend's state in a test on the Mac is in h.stateDir(), not in /var/lib/tend", command)
+		}
+	}
+	h.login = func(command string) *exec.Cmd {
+		t.Helper()
+		careful(command)
+		return run(command)
+	}
+	h.root = func(command string) *exec.Cmd {
+		t.Helper()
+		careful(command)
+		return run("sudo -n -H /bin/sh -c " + quote(macTools+"cd / && "+command))
 	}
 	t.Cleanup(func() { h.target.Close() })
 	h.beginMac()
@@ -79,8 +93,7 @@ func newMacHost(t *testing.T) *host {
 	return h
 }
 
-// beginMac removes what a test that was killed left on the Mac, and puts tend's
-// state there aside, so that the test starts without any.
+// beginMac removes what a test that was killed left on the Mac.
 func (h *host) beginMac() {
 	h.t.Helper()
 	if h.exists(macTest) {
@@ -91,8 +104,7 @@ func (h *host) beginMac() {
 		}
 	}
 	h.undo = nil
-	h.sh("umask 022 && mkdir -p " + macRoot + " && mkdir -m 700 " + macTest + ` &&
-if test -e ` + macState + `; then mv ` + macState + ` ` + macTest + `/state; else touch ` + macTest + `/none; fi && touch ` + macTest + `/began`)
+	h.sh("umask 022 && mkdir -p " + macRoot + " && mkdir -m 700 " + macTest)
 }
 
 // lockMac waits until no other test runs on the Mac, and keeps them off it until
@@ -156,15 +168,13 @@ func (h *host) keepUndo(undo string) {
 	h.sh(fmt.Sprintf("printf '%%s\\n' %s > %s/%03d", quote("cd / && "+undo), macTest, len(h.undo)))
 }
 
-// leaveMac removes what a test applied on the Mac, then its fixtures, and puts
-// back the state that tend had there.
+// leaveMac removes what a test applied on the Mac, then its fixtures and its
+// state.
 func (h *host) leaveMac() {
 	h.t.Helper()
 	// Deferred, as the first part ends the test when tend cannot run at all.
 	defer h.undoMac()
-	if h.exists(macTest + "/began") {
-		h.removeApplied()
-	}
+	h.removeApplied()
 }
 
 func (h *host) undoMac() {
@@ -173,9 +183,7 @@ func (h *host) undoMac() {
 for f in $(ls -r | grep '^[0-9]'); do
 	out=$(/bin/sh $f 2>&1) || echo "$(cat $f): $out"
 done
-rm -f began
-if test -e state; then rm -rf ` + macState + ` && mv state ` + macState + `; elif test -e none; then rm -rf ` + macState + `; fi
-cd / && rm -rf ` + macTest + `
+cd / && rm -rf ` + mac.StateDir + ` ` + macTest + `
 rmdir ` + macRoot + ` 2>/dev/null || true`)
 	if err != nil {
 		h.t.Errorf("leave the Mac as it was: %v: %s", err, out)
@@ -310,10 +318,51 @@ exec "user" {
 		check("over SSH")
 		h.apply(h.graph(""))
 
-		tend := h.macLocal(dir, "HOME=/nowhere LC_ALL=de_DE.UTF-8 LANGUAGE=de PATH=/opt/homebrew/bin:$PATH")
+		// A home whose git config is broken: git, which tend runs as itself here,
+		// fails when it reads that one. An exec says nothing of this, as its
+		// environment is made anew.
+		home := dir + "/home"
+		h.sh("mkdir " + home + " && echo '[broken' > " + home + "/.gitconfig && git init -q --bare " + dir + "/app.git")
+		if out, err := h.try("HOME=" + home + " git --git-dir=" + dir + "/app.git rev-parse"); err == nil {
+			t.Fatalf("git does not read the broken config: %s", out)
+		}
+		tend := h.macLocal(dir, "HOME="+home+" LC_ALL=de_DE.UTF-8 LANGUAGE=de PATH=/opt/homebrew/bin:$PATH")
 		tend(cfg, "apply --yes", "exec.user")
 		check("on the Mac")
 		tend("", "apply --yes", "exec.user")
+		tend(`git_bare_repo "app" { path = "`+dir+`/app.git" }`, "plan", "git_bare_repo.app")
+	})
+}
+
+// TestMacManyGroups: macOS keeps 16 groups for a process. A command of a user who
+// is in more can use them all, as after a login.
+func TestMacManyGroups(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		dir := h.scratch("groups")
+		const user = "tend-groups"
+		record := "dscl . -create /Users/" + user
+		h.fixture(record+" UniqueID 5970 && "+record+" PrimaryGroupID 20 && "+record+" UserShell /bin/sh && "+record+" NFSHomeDirectory /var/empty",
+			"dscl . -delete /Users/"+user)
+		var make, undo, want []string
+		for i := range 17 {
+			name, gid, file := fmt.Sprintf("%s-%d", user, i), 5970+i, fmt.Sprintf("%s/%d", dir, i)
+			make = append(make, fmt.Sprintf("dscl . -create /Groups/%s PrimaryGroupID %d && dscl . -append /Groups/%s GroupMembership %s", name, gid, name, user),
+				fmt.Sprintf("echo %d > %s && chown root:%d %s && chmod 640 %s", i, file, gid, file, file))
+			undo = append(undo, "dscl . -delete /Groups/"+name)
+			want = append(want, fmt.Sprint(i))
+		}
+		h.fixture(strings.Join(make, " && "), strings.Join(undo, "; "))
+		h.sh("touch " + dir + "/roots && chmod 640 " + dir + "/roots && mkdir -m 777 " + dir + "/out")
+		h.apply(h.graph(`
+exec "read" {
+  command = "cd ` + dir + ` && { cat $(seq 0 16); cat roots 2>/dev/null || echo not root; } > out/read"
+  creates = "` + dir + `/out/read"
+  undo    = "rm ` + dir + `/out/read"
+  user    = "` + user + `"
+}`))
+		if got := h.sh("cat " + dir + "/out/read"); got != strings.Join(want, "\n")+"\nnot root\n" {
+			t.Fatalf("read as the user: %q", got)
+		}
 	})
 }
 
@@ -444,7 +493,13 @@ exec "outside" {
   creates = "` + macRoot + `/killed-outside"
   undo    = "rm ` + macRoot + `/killed-outside"
 }`)
+		// What people apply there has a state of its own, which no test sees.
+		theirs := func() string { return h.sh("cd /var/lib && ls -lRT tend 2>&1 || true") }
+		before := theirs()
 		h.apply(g)
+		if after := theirs(); after != before || !h.exists(h.stateDir()) {
+			t.Fatalf("the test's state is in /var/lib/tend: %q, before %q", after, before)
+		}
 
 		h.beginMac()
 		if h.exists(dir) || h.exists(macRoot+"/killed-outside") || h.exists(h.home("tend-killed")) || h.root("id tend-killed").Run() == nil {
