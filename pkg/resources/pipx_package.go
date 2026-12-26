@@ -22,7 +22,7 @@ import (
 // environment, for every user or for one.
 type PipxPackageSpec struct {
 	Name        string   `hcl:"name" json:"name" doc:"Package name on the index, which pipx names the application by, such as \"black\". Case and runs of \"-\", \"_\" and \".\" do not matter (PEP 503)."`
-	User        string   `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user: in pipx's home under ~/.local, with its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user: in /opt/pipx, with its commands in /usr/local/bin."`
+	User        string   `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user: in pipx's home, under ~/.local or on a Mac ~/Library/Application Support/pipx, with its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user: in /opt/pipx, with its commands in /usr/local/bin."`
 	Version     string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip writes it, such as \"24.4.2\"; as with ==, \"24.4\" is also 24.4.0. Omit it to accept any version: pipx upgrade is not drift, and a reinstall keeps the version installed."`
 	Source      string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: a URL with a host, such as \"git+https://github.com/psf/black@24.4.2\", or the absolute path of a wheel, sdist or project directory. A changed source reinstalls; set version too when the file at a path can change. Omit it to install from the index; a reinstall keeps the source pipx recorded."`
 	Python      string   `hcl:"python,optional" json:"python,omitempty" doc:"Python to run it on: a command in PATH, such as \"python3.12\", or an absolute path. Omit it for pipx's default, the Python pipx itself runs on; a reinstall keeps the Python it runs on."`
@@ -134,8 +134,10 @@ type pipxImpl struct{}
 
 // PipxPackage manages a Python application pipx installs.
 var PipxPackage = resource.Define[PipxPackageSpec, pipxObserved, struct{}]("pipx_package",
-	"A Python application installed with pipx in its own virtual environment: for one user, with its commands in ~/.local/bin, or for every user, in /opt/pipx with its commands in /usr/local/bin (pipx --global's layout). pipx must be on PATH first. tend manages its version or source when set, its Python when set, whether its dependencies' commands are linked, the packages injected into it, and that it runs: an environment whose Python is gone or was upgraded, or whose commands are no longer linked, is reinstalled. A reinstall changes only what tend manages, keeps links made by hand to its commands, and puts the environment back as it was when it fails. Removing it uninstalls the application, with the packages injected into it.",
+	"A Python application installed with pipx in its own virtual environment: for one user, with its commands in ~/.local/bin, or for every user, in /opt/pipx with its commands in /usr/local/bin (pipx --global's layout). pipx must be on PATH first. On a Mac, set user: root does not run what Homebrew installs, and no shell has ~/.local/bin on PATH by itself. tend manages its version or source when set, its Python when set, whether its dependencies' commands are linked, the packages injected into it, and that it runs: an environment whose Python is gone or was upgraded, or whose commands are no longer linked, is reinstalled. A reinstall changes only what tend manages, keeps links made by hand to its commands, and puts the environment back as it was when it fails. Removing it uninstalls the application, with the packages injected into it.",
 	false, pipxImpl{})
+
+func (pipxImpl) Systems() []string { return linuxAndMacOS }
 
 func (pipxImpl) ID(s *PipxPackageSpec) string {
 	if s.User != "" {

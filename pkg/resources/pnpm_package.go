@@ -21,7 +21,7 @@ import (
 // PnpmPackageSpec is a Node.js package installed globally with pnpm for a
 // user.
 type PnpmPackageSpec struct {
-	User         string `hcl:"user" json:"user" doc:"User whose global package it is: pnpm runs as this user, with PNPM_HOME set to ~/.local/share/pnpm, pnpm's default. Their home directory must exist."`
+	User         string `hcl:"user" json:"user" doc:"User whose global package it is: pnpm runs as this user, with PNPM_HOME set to pnpm's default, ~/.local/share/pnpm or on a Mac ~/Library/pnpm. Their home directory must exist."`
 	Name         string `hcl:"name" json:"name" doc:"Package name on the registry, such as \"typescript\" or \"@biomejs/biome\"."`
 	Version      string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, such as \"5.4.5\". Omit it to accept any version, so upgrades are not drift."`
 	BuildScripts bool   `hcl:"build_scripts,optional" json:"build_scripts,omitempty" doc:"Run the install scripts of the package and its dependencies, as native modules and packages that download a binary need: pnpm 10 and later skip them unless approved. Nothing is recorded in pnpm's config. Only used when tend installs the package."`
@@ -67,8 +67,10 @@ type pnpmPackageImpl struct{}
 
 // PnpmPackage manages a package pnpm installs globally for a user.
 var PnpmPackage = resource.Define[PnpmPackageSpec, pnpmObserved, struct{}]("pnpm_package",
-	"A Node.js package installed globally with pnpm for a user, in pnpm's default home ~/.local/share/pnpm. Its commands go in pnpm's global bin directory, ~/.local/share/pnpm/bin (pnpm 10: ~/.local/share/pnpm), which tend does not put on the user's PATH. pnpm must be installed first: the one in that home, else the one on PATH. Packages for every user are npm_package's. Removing it uninstalls the package. tend neither changes nor removes one that pnpm 11 or later installed in a group with others (pnpm add --global a,b), and fails: pnpm would remove them all.",
+	"A Node.js package installed globally with pnpm for a user, in pnpm's default home: ~/.local/share/pnpm, or on a Mac ~/Library/pnpm. Its commands go in bin there (pnpm 10: in the home itself), which tend does not put on the user's PATH. pnpm must be installed first: the one in that home, else the one on PATH, such as Homebrew's on a Mac. Packages for every user are npm_package's. Removing it uninstalls the package. tend neither changes nor removes one that pnpm 11 or later installed in a group with others (pnpm add --global a,b), and fails: pnpm would remove them all.",
 	false, pnpmPackageImpl{})
+
+func (pnpmPackageImpl) Systems() []string { return linuxAndMacOS }
 
 func (pnpmPackageImpl) ID(s *PnpmPackageSpec) string { return s.User + ": " + s.Name }
 

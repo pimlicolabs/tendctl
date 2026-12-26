@@ -104,8 +104,10 @@ type npmImpl struct{}
 
 // NpmPackage manages a package npm installs globally.
 var NpmPackage = resource.Define[NpmPackageSpec, npmObserved, struct{}]("npm_package",
-	"An npm package installed with npm install --global: for every user, as root, in /usr/local/lib/node_modules with its commands in /usr/local/bin; or for one user, as that user, in ~/.local/lib/node_modules with its commands in ~/.local/bin. Needs npm 7 or later. tend manages its version when set, and that its commands are linked. A change in triggered_by reinstalls it. Removing it uninstalls the package; another program at one of its commands' paths stays.",
+	"An npm package installed with npm install --global: for every user, as root, in /usr/local/lib/node_modules with its commands in /usr/local/bin; or for one user, as that user, in ~/.local/lib/node_modules with its commands in ~/.local/bin. Needs npm 7 or later. On a Mac, set user: root does not run what Homebrew installs, and no shell has ~/.local/bin on PATH by itself. tend manages its version when set, and that its commands are linked. A change in triggered_by reinstalls it. Removing it uninstalls the package; another program at one of its commands' paths stays.",
 	false, npmImpl{})
+
+func (npmImpl) Systems() []string { return linuxAndMacOS }
 
 func (npmImpl) ID(s *NpmPackageSpec) string {
 	if s.User != "" {

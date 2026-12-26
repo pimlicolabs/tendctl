@@ -24,7 +24,7 @@ type PipPackageSpec struct {
 	Version   string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip list shows it, such as \"2.32.3\" or \"1.0rc1\"; as with ==, \"1.0\" is also 1.0.0. Omit it to accept any version, so upgrades are not drift."`
 	Extras    []string `hcl:"extras,optional" json:"extras,omitempty" doc:"Extras to install with it, such as [\"socks\"]: their dependencies are kept installed. Checking them needs pip 22.2 or later in the venv, or uv."`
 	Source    string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL pip accepts, such as \"git+https://github.com/org/app@v1.2.0\". Set version to its version, so that a new source is installed, or list what makes it in triggered_by."`
-	Installer string   `hcl:"installer,optional" json:"installer" doc:"\"pip\" runs the venv's own pip; \"uv\" runs uv pip, with the uv on the agent's PATH, for venvs without pip such as uv venv makes. Default \"pip\"."`
+	Installer string   `hcl:"installer,optional" json:"installer" doc:"\"pip\" runs the venv's own pip; \"uv\" runs uv pip, with the uv on the PATH of the venv's owner, for venvs without pip such as uv venv makes. Default \"pip\"."`
 }
 
 func (s *PipPackageSpec) Normalize() error {
@@ -74,6 +74,8 @@ type pipImpl struct{}
 var PipPackage = resource.Define[PipPackageSpec, pipObserved, struct{}]("pip_package",
 	"A Python package installed in a virtual environment, from the index or from a local file or URL, by pip or uv running as the owner of the environment's directory; never in a system Python, which Debian and Ubuntu protect (PEP 668). A change in triggered_by reinstalls it: list the python_venv there, so a rebuilt environment gets it again. When the environment's pip is a pip_package too, those that run it list it in depends_on. Removing it uninstalls the package and leaves its dependencies. A package that other installed packages or their extras need stays, and so does the pip that other pip_package resources run.",
 	false, pipImpl{})
+
+func (pipImpl) Systems() []string { return linuxAndMacOS }
 
 func (pipImpl) ID(s *PipPackageSpec) string { return s.Venv + ": " + s.Name }
 

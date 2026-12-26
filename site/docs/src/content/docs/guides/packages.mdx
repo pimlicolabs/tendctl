@@ -149,6 +149,14 @@ They need their tool (uv, npm and so on) on the host first. Their commands go in
 those directories: each apply would delete the commands, and the next would put
 them back.
 
+On a Mac these types are for a user: set `user`, such as `host.user`, and have
+the tool installed with Homebrew first (`brew_package`, in `depends_on`).
+Without `user` tend works as root, and root runs nothing from Homebrew's
+directories, because a user can change what is in them. What works for root is what
+macOS brings itself: `python_venv` and `pip_package` with Apple's `python3`, and
+`gem_package` with Apple's Ruby. `~/.local/bin` is not on a Mac's `PATH`: add it in
+the shell's configuration.
+
 A Python application's own dependencies belong in a virtual environment. See
 [`python_venv`](/docs/reference/resources/python_venv/) and
 [`pip_package`](/docs/reference/resources/pip_package/).

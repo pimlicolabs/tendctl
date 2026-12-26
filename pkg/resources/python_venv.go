@@ -23,7 +23,7 @@ import (
 // PythonVenvSpec is a Python virtual environment.
 type PythonVenvSpec struct {
 	Path               string `hcl:"path" json:"path" doc:"Absolute path of the environment, such as \"/opt/app/venv\". Its parent directory must exist, and with user \"root\" be one that no other user can change."`
-	Python             string `hcl:"python,optional" json:"python" doc:"Interpreter to build it with, run as user: a command in PATH, such as \"python3.12\", or an absolute path, such as \"/usr/local/bin/python3.12\" from a uv_python. On the Debian family its venv module is the python3-venv package (python3.X-venv for another version). Default \"python3\"."`
+	Python             string `hcl:"python,optional" json:"python" doc:"Interpreter to build it with, run as user: a command in PATH, such as \"python3.12\", or an absolute path, such as \"/usr/local/bin/python3.12\" from a uv_python. On the Debian family its venv module is the python3-venv package (python3.X-venv for another version). On a Mac python3 is Homebrew's for a user when it is installed, else Apple's, which root always gets. Default \"python3\"."`
 	SystemSitePackages bool   `hcl:"system_site_packages,optional" json:"system_site_packages,omitempty" doc:"Let the environment import the packages installed for the interpreter itself, such as the distribution's python3-* packages, besides its own (include-system-site-packages in pyvenv.cfg)."`
 	User               string `hcl:"user,optional" json:"user" doc:"Owns the environment and everything in it: venv builds it, and pip_package runs pip in it, as this user. For root, its parent directory must be one that no other user can change, and tend leaves only root able to write in the environment's directory before building it. Default \"root\"."`
 }
@@ -76,6 +76,8 @@ type venvImpl struct{}
 var PythonVenv = resource.Define[PythonVenvSpec, venvObserved, placed]("python_venv",
 	"A Python virtual environment, built by the venv module of an interpreter as the one user who owns it. tend manages the Python it is built on, whether it sees the interpreter's own packages, and that the user owns everything in it; its packages are pip_package resources. When that Python changes version, place or build (such as free-threaded or PyPy), by a change of python or an upgrade of the host's Python, or when it is for root and another user owns it or something that Python loads (its pyvenv.cfg, bin or lib), which root would run, tend rebuilds it empty, keeping files other resources manage in it: list it in the triggered_by of its pip_package resources so they install again; without that, the next apply installs them. Removing it deletes the environment with everything in it, but what other resources manage; anything else that has taken its place since, such as a directory without a pyvenv.cfg, stays.",
 	true, venvImpl{})
+
+func (venvImpl) Systems() []string { return linuxAndMacOS }
 
 func (venvImpl) ID(s *PythonVenvSpec) string { return s.Path }
 

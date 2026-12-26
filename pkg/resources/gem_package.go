@@ -67,8 +67,10 @@ type gemImpl struct{}
 
 // GemPackage manages one version of a Ruby gem.
 var GemPackage = resource.Define[GemPackageSpec, gemObserved, struct{}]("gem_package",
-	"One version of a Ruby gem, installed with the distribution's gem command: for every user, as root, where gem installs as root (/var/lib/gems/<ruby version> on the Debian family, /usr/local/share/gems on the RHEL family), with its commands in /usr/local/bin; or for one user, as them, in RubyGems' user directory, with its commands in ~/.local/bin. A version that Ruby or a distribution package already provides counts as installed. tend checks that its files and commands are in place and its native extensions are built for the Ruby that runs, and reinstalls it otherwise. Another program at one of its commands' paths is never overwritten or removed: the install fails, and leaves none of the gems it added. A change in triggered_by reinstalls it. Removing it uninstalls that version, unless other gems depend on it; the dependencies gem installed with it stay, as does what Ruby or a distribution package provides.",
+	"One version of a Ruby gem, installed with the distribution's gem command: for every user, as root, where gem installs as root (/var/lib/gems/<ruby version> on the Debian family, /usr/local/share/gems on the RHEL family, /Library/Ruby/Gems on a Mac), with its commands in /usr/local/bin; or for one user, as them, in RubyGems' user directory, with its commands in ~/.local/bin. On a Mac it is Apple's Ruby: Homebrew leaves its own off PATH. A version that Ruby or a distribution package already provides counts as installed. tend checks that its files and commands are in place and its native extensions are built for the Ruby that runs, and reinstalls it otherwise. Another program at one of its commands' paths is never overwritten or removed: the install fails, and leaves none of the gems it added. A change in triggered_by reinstalls it. Removing it uninstalls that version, unless other gems depend on it; the dependencies gem installed with it stay, as does what Ruby or a distribution package provides.",
 	false, gemImpl{})
+
+func (gemImpl) Systems() []string { return linuxAndMacOS }
 
 func (gemImpl) ID(s *GemPackageSpec) string {
 	id := s.Name + " " + s.Version
