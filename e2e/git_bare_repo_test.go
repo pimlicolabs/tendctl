@@ -677,7 +677,7 @@ git_bare_repo "app" {
 		h.apply(cfg("main"))
 		h.as("tend-alice", "cd "+repo+"/objects && mkdir zz && cd zz && for i in $(seq 3000); do : > f$i; done")
 		h.fixture("rm -f /tmp/tend-stop", "touch /tmp/tend-stop; sleep 2; rm -f /tmp/tend-stop")
-		loop := "cd " + repo + "/objects; while [ ! -e /tmp/tend-stop ]; do mv zz zy; ln -s " + victim + " zz; rm zz; mv zy zz; done"
+		loop := "cd " + repo + "/objects || exit\nwhile [ ! -e /tmp/tend-stop ]; do mv zz zy; ln -s " + victim + " zz; rm zz; mv zy zz; done"
 		if h.mac {
 			h.as("tend-alice", "nohup sh -c "+quote(loop)+" </dev/null >/dev/null 2>&1 &")
 		} else if h.shared {

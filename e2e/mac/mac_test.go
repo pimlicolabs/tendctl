@@ -26,6 +26,7 @@ func TestCareful(t *testing.T) {
 		"rm -f /Library/LaunchDaemons/dev.tend.e2e.x.plist; find -x /opt/tend-e2e -name '*.bak' -delete",
 		"sudo -u tend-op rm /Users/tend-op/f; ls /Users | xargs echo; cd /opt/homebrew; ls",
 		"cat <<EOF > /opt/tend-e2e/x\nrm\nEOF",
+		"su -l tend-op -c 'cd /Users/tend-op || exit\nset -e\nrm -rf w; cd w\nls | cat; mv a b'",
 	} {
 		if err := Careful(ok); err != nil {
 			t.Errorf("%s: %v", ok, err)
@@ -63,6 +64,10 @@ func TestCareful(t *testing.T) {
 		"cd /opt/tend-e2e/x\nrm -rf *",
 		"cd /opt/tend-e2e/x || rm -rf *",
 		"cd /opt/tend-e2e/x & rm -rf *",
+		"cd /opt/homebrew || exit\nrm -rf *",
+		"cd /opt/tend-e2e/x || exit\ncd /opt/homebrew; rm -rf *",
+		"(cd /opt/tend-e2e/x || exit\nrm a); rm -rf Users",
+		"cd /opt/tend-e2e/x || true\nrm -rf *",
 		"(cd /opt/tend-e2e/x && rm a); rm -rf Users",
 		"(cd /opt/tend-e2e/x && rm a) && rm -rf Users",
 		"rm -rf /opt/{tend-e2e,homebrew}",

@@ -173,13 +173,14 @@ archive %q {
 func archiveListing(h *host, dir string) string {
 	h.t.Helper()
 	h.findutils()
-	return h.sh("cd " + dir + " && stat -c '%a %U %G' . && find . -mindepth 1 -printf '%P %y %m %u %g -> %l\\n' | sed 's/ -> $//' | LC_ALL=C sort && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2")
+	return h.sh("cd " + dir + " && stat -c '%a %U %G' . && find . -mindepth 1 -printf '%P %y %m %u %g -> %l\\n' | sed 's/ -> $//' | LC_ALL=C sort") +
+		h.sh("cd " + dir + " && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2")
 }
 
 // manifestOf is the path of the manifest of the archive extracted into dir.
-func manifestOf(dir string) string {
+func manifestOf(h *host, dir string) string {
 	s := sha256.Sum256([]byte(dir))
-	return "/var/lib/tend/data/archive-" + hex.EncodeToString(s[:])[:16] + ".json"
+	return h.stateDir() + "/data/archive-" + hex.EncodeToString(s[:])[:16] + ".json"
 }
 
 // changedDrift returns the "changed" attribute that drift reports for addr.
@@ -241,7 +242,7 @@ share/other.txt f 644 daemon daemon
 		if got := h.sh("stat -c %h " + dir + "/lib/tool"); got != "2\n" {
 			t.Fatalf("lib/tool is not a hard link: %s", got)
 		}
-		if got := h.sh("stat -c %a " + manifestOf(dir)); got != "600\n" {
+		if got := h.sh("stat -c %a " + manifestOf(h, dir)); got != "600\n" {
 			t.Fatalf("manifest mode %s", got)
 		}
 
@@ -293,7 +294,7 @@ share/other.txt f 644 daemon daemon
 		if got := summary(h.apply(h.graph(""))); got != "archive.app:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if h.exists(dir) || h.exists(manifestOf(dir)) {
+		if h.exists(dir) || h.exists(manifestOf(h, dir)) {
 			t.Fatal("not deleted")
 		}
 	})
@@ -453,7 +454,7 @@ func TestArchiveRejects(t *testing.T) {
 			if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("%s: err = %v, want %q", c.name, err, c.want)
 			}
-			if h.exists(path) || h.exists(manifestOf(path)) || h.sh("ls -A "+opt+" | grep tend-extract || true") != "" {
+			if h.exists(path) || h.exists(manifestOf(h, path)) || h.sh("ls -A "+opt+" | grep tend-extract || true") != "" {
 				t.Fatalf("%s: left something", c.name)
 			}
 		}
@@ -497,7 +498,7 @@ func TestArchiveAdopted(t *testing.T) {
 		if got := h.sh("cd " + dir + " && find . -mindepth 1 | LC_ALL=C sort"); got != "./bin\n./conf\n./conf/local.cfg\n./lib\n./lib/written\n./share\n" {
 			t.Fatalf("left:\n%s", got)
 		}
-		if h.exists(manifestOf(dir)) {
+		if h.exists(manifestOf(h, dir)) {
 			t.Fatal("manifest left behind")
 		}
 	})
@@ -910,7 +911,7 @@ func TestArchiveNestedRemoveInner(t *testing.T) {
 		if got := h.sh("cat " + inner + "/index.html"); got != "server's page" {
 			t.Fatalf("index.html: %q", got)
 		}
-		if h.exists(manifestOf(inner)) {
+		if h.exists(manifestOf(h, inner)) {
 			t.Fatal("the application's manifest is left")
 		}
 		h.apply(h.graph(""))

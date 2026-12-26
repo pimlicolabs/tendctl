@@ -96,7 +96,8 @@ To make a test run on both, give it `anyHost.andMac()` and look for what a Mac d
 
 `h.sh`, `h.login` and undos refuse to remove, move or `chmod` a path on the Mac without `tend` in
 it, one in a variable or with a slash at its end, and a relative one unless `cd` and `&&` stand
-before it, and to change or delete a user that is not `tend-...`. That catches slips, not everything:
+before it, or the line `cd <directory> || exit`, with which `h.as` starts in the user's home. They
+also refuse to change or delete a user that is not `tend-...`. That catches slips, not everything:
 nothing in a test may touch the login user, the network, `sudo` or what Homebrew has installed.
 `h.reboot`, `h.daemon` and `h.absent`, and `h.install` of anything else, are for Linux.
 

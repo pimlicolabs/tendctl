@@ -17,9 +17,10 @@ func Careful(line string) error {
 	if strings.Contains(strings.ToLower(line), "tailscale") {
 		return errors.New("the Mac is reached through Tailscale: no test touches that")
 	}
-	own := false // the command is in a directory of a test
+	own := false                       // the command is in a directory of a test
+	entered := enter.MatchString(line) // and so is what follows, as nothing does without it
 	for _, c := range commands(line) {
-		own = own && c.joined
+		own = own && (c.joined || entered)
 		words, piped := program(c.words)
 		if len(words) == 0 {
 			continue
@@ -46,6 +47,7 @@ func Careful(line string) error {
 		switch name {
 		case "cd":
 			own = len(paths) == 1 && ofTests(paths[0], own)
+			entered = entered && own
 			continue
 		case "rm", "rmdir", "unlink", "mv":
 		case "chmod", "chown", "chgrp", "chflags":
@@ -82,6 +84,8 @@ func Careful(line string) error {
 }
 
 var (
+	// enter is a line that ends when the directory it starts with is not there.
+	enter       = regexp.MustCompile(`^cd [^ \n]+ \|\| exit\n`)
 	runsLine    = regexp.MustCompile(`^-[a-z]*c$`)
 	findOptions = regexp.MustCompile(`^-[EHLPXdsx]+$`)
 	// records are what dscl does to a record.
