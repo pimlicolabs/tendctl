@@ -724,12 +724,12 @@ apt_package "cargo_191" {
   name = "cargo-1.91"
 }
 symlink "cargo" {
-  path       = s.bin+"/cargo"
+  path       = "` + s.bin + `/cargo"
   target     = "/usr/bin/cargo-1.91"
   depends_on = [apt_package.cargo_191]
 }
 symlink "rustc" {
-  path       = s.bin+"/rustc"
+  path       = "` + s.bin + `/rustc"
   target     = "/usr/bin/rustc-1.91"
   depends_on = [apt_package.cargo_191]
 }`))
