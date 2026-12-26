@@ -733,7 +733,11 @@ func TestBrewCaskRenamed(t *testing.T) {
 		b.undecided(b.graph(""), "brew_cask.tend-was")
 		b.applies(removed("brew_cask.tend-was", "delete"), "brew_cask.tend-was:delete")
 		b.wantCaskroom("")
-		b.fails(cfg, `the cask tend/e2e/tend-was is called tend/e2e/tend-is now: write name = "tend/e2e/tend-is"`)
+		// Where its app goes is asked for the plan, which says so already.
+		want := `the cask tend/e2e/tend-was is called tend/e2e/tend-is now: write name = "tend/e2e/tend-is"`
+		if _, err := b.target.Plan(t.Context(), b.graph(cfg)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %v, want %q in it", err, want)
+		}
 	})
 }
 
