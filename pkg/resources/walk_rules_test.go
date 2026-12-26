@@ -739,3 +739,170 @@ func TestSwapsRace(t *testing.T) {
 		}
 	}
 }
+
+// racing runs what a user does, again and again, until the test ends or stop is
+// called.
+func racing(t *testing.T, do func()) (stop func()) {
+	t.Helper()
+	var stopped atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stopped.Load() {
+			do()
+		}
+	}()
+	stop = func() { stopped.Store(true); <-done }
+	t.Cleanup(stop)
+	return stop
+}
+
+// ownTree gives a user only what it looked at: not a file of root's that they
+// put in its place meanwhile. That is one that was in their directory before, or,
+// on macOS, a hard link to any file of the host.
+func TestOwnTreeGivesWhatItLookedAt(t *testing.T) {
+	for _, name := range []string{"moved", "linked"} {
+		t.Run(name, func(t *testing.T) {
+			dir := strict(t)
+			mkTree(t, dir, "etc/shadow")
+			repo := userDir(t, filepath.Join(dir, "repo"))
+			obj, secret := filepath.Join(repo, "obj"), filepath.Join(repo, "secret")
+			must(t, os.WriteFile(obj, []byte("x"), 0o444))
+			must(t, os.WriteFile(secret, nil, 0o600))
+			if name == "linked" {
+				must(t, os.Remove(secret))
+				must(t, os.Chmod(filepath.Join(dir, "etc/shadow"), 0o600))
+				must(t, os.Link(filepath.Join(dir, "etc/shadow"), secret))
+			}
+			fi, err := os.Lstat(secret)
+			must(t, err)
+			kept := statOf(fi).Ino
+			racing(t, func() { exchange(obj, secret) })
+			c := &resource.Ctx{Log: func(string) {}}
+			given := 0
+			for start := time.Now(); time.Since(start) < 2*time.Second; {
+				ownTree(c, repo, walkUID, walkUID) // an error names the secret, when it is seen
+				for _, p := range []string{obj, secret} {
+					f, err := os.Open(p)
+					must(t, err)
+					fi, err := f.Stat()
+					must(t, err)
+					if statOf(fi).Uid != 0 {
+						if statOf(fi).Ino == kept {
+							t.Fatalf("root's file is uid %d's", statOf(fi).Uid)
+						}
+						given++
+						must(t, f.Chown(0, 0))
+					}
+					f.Close()
+				}
+			}
+			if given == 0 {
+				t.Error("nothing was ever given: the race tests nothing")
+			}
+		})
+	}
+}
+
+// What only root could have put in a directory is given whatever it is. So the
+// directory must still be root's while ownTree looks at what is in it: once it is
+// the user's, they can put something else there.
+func TestOwnTreeGivesADirectoryLast(t *testing.T) {
+	dir := strict(t)
+	repo := userDir(t, filepath.Join(dir, "repo"))
+	sub, secret := filepath.Join(repo, "sub"), filepath.Join(repo, "z-secret")
+	must(t, os.Mkdir(sub, 0o755))
+	for i := range 300 {
+		must(t, os.WriteFile(filepath.Join(sub, fmt.Sprintf("%03d", i)), nil, 0o600))
+	}
+	must(t, os.WriteFile(secret, nil, 0o600))
+	fi, err := os.Lstat(secret)
+	must(t, err)
+	kept, moved := statOf(fi).Ino, filepath.Join(sub, "zz")
+	c := &resource.Ctx{Log: func(string) {}}
+	for range 20 {
+		must(t, os.WriteFile(moved, nil, 0o600)) // listed when they replace it
+		stop := racing(t, func() {
+			// The kernel lets them do it only then.
+			if fi, err := os.Lstat(sub); err == nil && statOf(fi).Uid == walkUID {
+				os.Rename(secret, moved)
+			}
+		})
+		ownTree(c, repo, walkUID, walkUID) // an error names the secret, when it is seen
+		stop()
+		for _, p := range []string{secret, moved} {
+			if fi, err := os.Lstat(p); err == nil && statOf(fi).Ino == kept && statOf(fi).Uid != 0 {
+				t.Fatalf("root's file is uid %d's", statOf(fi).Uid)
+			}
+		}
+		must(t, os.Chown(sub, 0, 0))
+		entries, err := os.ReadDir(sub)
+		must(t, err)
+		for _, e := range entries {
+			must(t, os.Lchown(filepath.Join(sub, e.Name()), 0, 0))
+		}
+		os.Rename(moved, secret)
+	}
+}
+
+// An error names the path of the config, not that of the temporary file.
+func TestTemporaryFileInNoError(t *testing.T) {
+	f := filepath.Join(t.TempDir(), strings.Repeat("n", 250))
+	_, err := editFile(f, &idMeta{UID: os.Getuid(), GID: os.Getgid(), Mode: 0o600}, "", func([]byte) ([]byte, error) { return []byte("x"), nil })
+	for _, err := range []error{err, writeFile(f, []byte("x"), myMeta(t, "0600"), nil, "")} {
+		if want := "open " + f + ": file name too long"; err == nil || err.Error() != want {
+			t.Errorf("err = %v, want %s", err, want)
+		}
+	}
+}
+
+// A directory that tend takes over from a user is without the ACL that they
+// still set as its owner, and theirs no more.
+func TestTakingADirectoryOver(t *testing.T) {
+	dir := strict(t)
+	home := userDir(t, filepath.Join(dir, "home"))
+	taken := filepath.Join(home, "taken")
+	setsACL := setACLAgain(t, home)
+	cmd := exec.Command("perl", "-e", `$( = 12345; $) = "12345 12345"; $< = $> = 12345; my ($d, $stop) = @ARGV;
+until (-e $stop) { `+setsACL+`; chown 12345, -1, $d; }`, taken, filepath.Join(home, "stop"))
+	cmd.Dir = "/"
+	cmd.Stderr = os.Stderr
+	must(t, cmd.Start())
+	defer func() {
+		must(t, os.WriteFile(filepath.Join(home, "stop"), nil, 0o644))
+		cmd.Wait()
+	}()
+	c := &resource.Ctx{Log: func(string) {}}
+	for start, had := time.Now(), 0; time.Since(start) < 3*time.Second && !t.Failed(); {
+		must(t, os.Mkdir(taken, 0o755))
+		must(t, os.Chown(taken, walkUID, walkUID))
+		for wait := time.Now(); !hasACL(t, taken); {
+			if time.Since(wait) > 5*time.Second {
+				t.Fatal("the user set no ACL: the race tests nothing")
+			}
+		}
+		_, err := convergeDir(c, &DirectorySpec{Path: taken, Mode: "0750", Owner: "root", Group: groupName(0)})
+		must(t, err)
+		if fi, err := os.Lstat(taken); err != nil || statOf(fi).Uid != 0 || hasACL(t, taken) {
+			t.Errorf("after %d: uid %d, an ACL: %v, %v", had, statOf(fi).Uid, hasACL(t, taken), err)
+		}
+		had++
+		must(t, os.Remove(taken))
+	}
+}
+
+// A full disk is an error about the file, not about a descriptor.
+func TestFullDiskError(t *testing.T) {
+	dir := strict(t)
+	small := filepath.Join(dir, "small")
+	smallDisk(t, small)
+	f := filepath.Join(small, "f")
+	must(t, os.WriteFile(f, []byte("a"), 0o644))
+	big := []byte(strings.Repeat("x", 20<<20))
+	_, err := editFile(f, nil, "", func([]byte) ([]byte, error) { return big, nil })
+	for _, err := range []error{err, writeFile(f, big, meta{Mode: "0644", Owner: "root", Group: groupName(0)}, nil, "")} {
+		if !errors.Is(err, syscall.ENOSPC) || err.Error() != "write "+f+": no space left on device" {
+			t.Errorf("err = %v", err)
+		}
+	}
+}

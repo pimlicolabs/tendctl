@@ -367,8 +367,12 @@ func (e *entry) applyDirMeta(d *os.File, m meta) error {
 	if err := refuseLockedFile(d); err != nil {
 		return err
 	}
-	if err := e.dropOthersACLs(d, uid); err != nil {
+	if keep, err := e.keepsACLs(d, uid); err != nil {
 		return err
+	} else if !keep {
+		if err := ownWithoutACLs(d, uid); err != nil {
+			return err
+		}
 	}
 	return applyMeta(d, m)
 }
@@ -383,7 +387,7 @@ func (e *entry) refuseGiveDir(d *os.File, uid, gid int) error {
 	if err := unix.Fstat(int(d.Fd()), &st); err != nil {
 		return &fs.PathError{Op: "fstat", Path: e.path, Err: err}
 	}
-	denied, err := aclDeniesRead(int(d.Fd()), ".")
+	denied, err := aclDeniesRead(d)
 	if err != nil {
 		return err
 	}

@@ -1,12 +1,10 @@
 package resources
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -41,6 +39,25 @@ func letUserWrite(t *testing.T, path string) string {
 // mask lets it.
 func userACL(perm int) string {
 	return acl([3]int{aclUserObj, 7, -1}, [3]int{aclUser, perm, walkUID}, [3]int{aclGroupObj, 0, -1}, [3]int{aclMask, 7, -1}, [3]int{aclOther, 0, -1})
+}
+
+// hasACL reports whether what is at path has an ACL.
+func hasACL(t *testing.T, path string) bool {
+	t.Helper()
+	got, err := getXattrAt(path, "system.posix_acl_access")
+	must(t, err)
+	return got != ""
+}
+
+// setACLAgain is perl that gives the directory $d an ACL that lets walkUID do
+// everything with it: setxattr.
+func setACLAgain(t *testing.T, scratch string) string {
+	t.Helper()
+	if err := setXattrAt(scratch, "system.posix_acl_access", userACL(7)); err != nil {
+		t.Skip(err)
+	}
+	must(t, os.Chmod(scratch, 0o755))
+	return fmt.Sprintf(`my ($n, $a) = ("system.posix_acl_access", pack("H*", "%[2]x")); syscall(%[1]d, $d, $n, $a, length $a, 0)`, unix.SYS_SETXATTR, userACL(7))
 }
 
 // An ACL that a user set on what tend then replaces, takes over or makes in
@@ -132,18 +149,8 @@ func TestRemovalStaysOffMounts(t *testing.T) {
 	}
 }
 
-// A full disk is an error about the file, not about a descriptor.
-func TestFullDiskError(t *testing.T) {
-	dir := strict(t)
-	small := filepath.Join(dir, "small")
-	needMount(t, "tmpfs", small, "tmpfs", 0, "size=64k")
-	f := filepath.Join(small, "f")
-	must(t, os.WriteFile(f, []byte("a"), 0o644))
-	big := []byte(strings.Repeat("x", 200000))
-	_, err := editFile(f, nil, "", func([]byte) ([]byte, error) { return big, nil })
-	for _, err := range []error{err, writeFile(f, big, meta{Mode: "0644", Owner: "root", Group: "root"}, nil, "")} {
-		if !errors.Is(err, syscall.ENOSPC) || err.Error() != "write "+f+": no space left on device" {
-			t.Errorf("err = %v", err)
-		}
-	}
+// smallDisk mounts an empty file system of its own at the directory at path.
+func smallDisk(t *testing.T, path string) {
+	t.Helper()
+	needMount(t, "tmpfs", path, "tmpfs", 0, "size=64k")
 }

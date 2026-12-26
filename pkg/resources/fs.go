@@ -305,6 +305,10 @@ func treeOwners(c *resource.Ctx, root string) ([]string, error) {
 // user who can write a directory in the tree could move a file in, or
 // link one, that root keeps from them. ownTree leaves such an entry as it
 // is, gives uid the rest, and returns an error naming it.
+//
+// What it looks at is what it gives, whatever is at the name by then: it holds
+// the entry open. And a directory goes to uid after what is in it: until then
+// only those can put something there who could before.
 func ownTree(c *resource.Ctx, root string, uid, gid int) error {
 	return ownTreeExcept(c, root, uid, gid, nil)
 }
@@ -317,11 +321,26 @@ func ownTreeExcept(c *resource.Ctx, root string, uid, gid int, keep map[string]b
 	names, primary := map[uint32]string{}, map[uint32]int{}
 	groups := accountGroups(uid, gid)
 	var refused []error
-	err := walkTree(c, root, func(e treeEntry) error {
+	err := walkTreeUp(c, root, func(e treeEntry) error {
 		if int(e.stat.Uid) == uid || keep[e.path] {
 			return nil
 		}
-		if why := refuseGive(e, uid, groups); why != "" {
+		why := refuseGive(e, uid, groups)
+		if why == "" && e.f == nil {
+			var err error
+			if e, err = e.open(); errors.Is(err, unix.EOPNOTSUPP) {
+				why = "it is a socket, which macOS lets nobody open"
+			} else if err != nil {
+				return err
+			} else {
+				defer e.f.Close()
+				if int(e.stat.Uid) == uid {
+					return nil
+				}
+				why = refuseGive(e, uid, groups)
+			}
+		}
+		if why != "" {
 			owner, ok := names[e.stat.Uid]
 			if !ok {
 				owner = userName(e.stat.Uid)
@@ -339,7 +358,7 @@ func ownTreeExcept(c *resource.Ctx, root string, uid, gid int, keep map[string]b
 			}
 			primary[e.stat.Uid] = pg
 		}
-		return e.chown(uid, ownGID(e.stat.Gid, pg, gid))
+		return chownItself(e.f, uid, ownGID(e.stat.Gid, pg, gid))
 	})
 	return errors.Join(append([]error{err}, refused...)...)
 }
@@ -422,19 +441,44 @@ func primaryGID(uid uint32) (int, error) {
 	return strconv.Atoi(u.Gid)
 }
 
-// treeEntry is an entry walkTree visits: its path, its lstat, and chown,
-// which changes the owner and group of the entry itself, never what a link
-// leads to, through the directory that holds it.
+// treeEntry is an entry walkTree visits: its path and its lstat.
 type treeEntry struct {
 	path string
 	stat unix.Stat_t
 	// parent is the directory that holds the entry, as it was before visit
 	// could change it.
 	parent treeDir
+	// f is the entry itself, open, also a link: stat and denied are of that. For
+	// what is no directory it is nil, and denied not known, until open.
+	f *os.File
 	// denied says that an ACL keeps somebody from reading the entry, which its
 	// mode does not show.
 	denied bool
-	chown  func(uid, gid int) error
+}
+
+// treeEntryOf is the entry at path in parent that is open as f.
+func treeEntryOf(f *os.File, path string, parent treeDir) (treeEntry, error) {
+	e := treeEntry{path: path, parent: parent, f: f}
+	if err := unix.Fstat(int(f.Fd()), &e.stat); err != nil {
+		return e, &fs.PathError{Op: "fstat", Path: path, Err: err}
+	}
+	var err error
+	e.denied, err = aclDeniesRead(f)
+	return e, err
+}
+
+// open opens what is at the entry by now, which can be something else than was
+// visited. The caller closes f.
+func (e treeEntry) open() (treeEntry, error) {
+	f, err := (&entry{dir: e.parent.f, name: filepath.Base(e.path), path: e.path}).openItself()
+	if err != nil {
+		return e, err
+	}
+	now, err := treeEntryOf(f, e.path, e.parent)
+	if err != nil {
+		f.Close()
+	}
+	return now, err
 }
 
 // treeDir is a directory that holds an entry that walkTree visits.
@@ -461,8 +505,7 @@ func treeDirOf(f *os.File) (treeDir, error) {
 // followed. It goes through descriptors: root is reached by walkTo, each
 // directory is opened without following a link, and what it holds is reached
 // through it, so the user who owns the tree, swapping a directory for a link
-// while tend walks it as root, never leads the walk, or visit's chown,
-// outside the tree.
+// while tend walks it as root, never leads the walk outside the tree.
 //
 // A path in c.Managed other than root is skipped, with what is under it;
 // root is in c.Managed as the caller's own ID. An entry other than root
@@ -470,6 +513,15 @@ func treeDirOf(f *os.File) (treeDir, error) {
 // skipped: the walk's error, or visit's, is fs.ErrNotExist. So is a
 // directory that is a link or a file by the time it is opened.
 func walkTree(c *resource.Ctx, root string, visit func(e treeEntry) error) error {
+	return walkTreeBy(c, root, false, visit)
+}
+
+// walkTreeUp is walkTree, but visits a directory after what it holds.
+func walkTreeUp(c *resource.Ctx, root string, visit func(e treeEntry) error) error {
+	return walkTreeBy(c, root, true, visit)
+}
+
+func walkTreeBy(c *resource.Ctx, root string, up bool, visit func(e treeEntry) error) error {
 	e, err := walkTo(root)
 	if err != nil {
 		return err
@@ -479,12 +531,12 @@ func walkTree(c *resource.Ctx, root string, visit func(e treeEntry) error) error
 	if err != nil {
 		return err
 	}
-	return walkEntry(c, parent, root, true, visit)
+	return walkEntry(c, parent, root, true, up, visit)
 }
 
 // walkEntry visits p, the entry of parent named by p's last element, and, when
-// it is a directory, everything under it.
-func walkEntry(c *resource.Ctx, parent treeDir, p string, isRoot bool, visit func(e treeEntry) error) error {
+// it is a directory, everything under it, with up before it.
+func walkEntry(c *resource.Ctx, parent treeDir, p string, isRoot, up bool, visit func(e treeEntry) error) error {
 	dirfd := int(parent.f.Fd())
 	gone := func(err error) error {
 		if !isRoot && errors.Is(err, fs.ErrNotExist) {
@@ -497,17 +549,8 @@ func walkEntry(c *resource.Ctx, parent treeDir, p string, isRoot bool, visit fun
 	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return gone(&fs.PathError{Op: "lstat", Path: p, Err: err})
 	}
-	denied, err := aclDeniesRead(dirfd, name)
-	if err != nil {
-		return gone(err)
-	}
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return gone(visit(treeEntry{path: p, stat: st, parent: parent, denied: denied, chown: func(uid, gid int) error {
-			if err := unix.Fchownat(dirfd, name, uid, gid, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-				return &fs.PathError{Op: "lchown", Path: p, Err: err}
-			}
-			return nil
-		}}))
+		return gone(visit(treeEntry{path: p, stat: st, parent: parent}))
 	}
 	d, err := openAt(dirfd, name, unix.O_DIRECTORY, p)
 	if err != nil {
@@ -522,14 +565,14 @@ func walkEntry(c *resource.Ctx, parent treeDir, p string, isRoot bool, visit fun
 	if err != nil {
 		return err
 	}
-	err = gone(visit(treeEntry{path: p, stat: dir.Stat_t, parent: parent, denied: denied, chown: func(uid, gid int) error {
-		if err := unix.Fchown(int(d.Fd()), uid, gid); err != nil {
-			return &fs.PathError{Op: "chown", Path: p, Err: err}
-		}
-		return nil
-	}}))
-	if err != nil {
+	self := treeEntry{path: p, stat: dir.Stat_t, parent: parent, f: d}
+	if self.denied, err = aclDeniesRead(d); err != nil {
 		return err
+	}
+	if !up {
+		if err := gone(visit(self)); err != nil {
+			return err
+		}
 	}
 	names, err := d.Readdirnames(-1)
 	if err != nil {
@@ -541,9 +584,12 @@ func walkEntry(c *resource.Ctx, parent treeDir, p string, isRoot bool, visit fun
 		if c.Managed[q] {
 			continue
 		}
-		if err := walkEntry(c, dir, q, false, visit); err != nil {
+		if err := walkEntry(c, dir, q, false, up, visit); err != nil {
 			return err
 		}
+	}
+	if up {
+		return gone(visit(self))
 	}
 	return nil
 }
