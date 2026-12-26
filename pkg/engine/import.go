@@ -46,7 +46,7 @@ func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 		return nil, err
 	}
 	defer end()
-	e.texts = secretTexts(g, st)
+	e.setTexts(g, st)
 	defer func() { err = e.said(err) }()
 	var current string
 	c := e.newCtx(ctx, &current)
@@ -81,7 +81,7 @@ func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 		if err != nil {
 			return nil, err
 		}
-		e.nameHidden(t, r.Spec, r.Sensitive, t.ID(spec))
+		e.nameHidden(t, addr, r.Spec, r.Sensitive, t.ID(spec))
 		if t.IsSetting(c, spec) {
 			return nil, fmt.Errorf("%s is a setting: tend sets it whatever it was, and there is nothing to import", addr)
 		}
