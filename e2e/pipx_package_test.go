@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,6 +37,8 @@ func pipxEL(h *host, majors ...string) bool {
 func pipxTool(h *host) {
 	h.t.Helper()
 	switch {
+	case h.mac:
+		h.macTool("pipx", "pipx")
 	case pipxPath(h) != "":
 	case h.family == "debian":
 		h.install("pipx")
@@ -51,8 +54,12 @@ func pipxTool(h *host) {
 	}
 }
 
-// pipxPath is where pipx is on the agent's PATH, "" when it is not.
+// pipxPath is where pipx is on the agent's PATH, on the Mac on a user's,
+// "" when it is not.
 func pipxPath(h *host) string {
+	if h.mac {
+		return "/opt/homebrew/bin/pipx"
+	}
 	out, err := h.root("for p in /usr/local/bin/pipx /usr/bin/pipx; do if [ -x $p ]; then echo $p; exit 0; fi; done; exit 1").Output()
 	if err != nil {
 		return ""
@@ -69,10 +76,36 @@ func pipxBy(h *host, user, args string) string {
 	if user == "" {
 		return "cd / && HOME=/root PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin PIPX_MAN_DIR=/usr/local/share/man PIPX_USE_EMOJI=0 " + pipx + " " + args
 	}
+	if h.mac {
+		return "su -l " + user + " -c " + quote("PIPX_USE_EMOJI=0 PIPX_DEFAULT_PYTHON="+pipxMacPython(h)+" "+pipx+" "+args)
+	}
 	if h.root("command -v su").Run() != nil {
 		h.install("util-linux") // the fedora image has only util-linux-core
 	}
 	return "su -l -s /bin/sh " + user + " -c " + quote("PIPX_USE_EMOJI=0 "+pipx+" "+args)
+}
+
+// pipxMacPython is the Python the tests of the Mac run applications on, which it
+// installs for tend-tester. pipx changes no environment whose Python another
+// user owns, and Homebrew's belongs to the user who installed Homebrew.
+func pipxMacPython(h *host) string {
+	h.t.Helper()
+	h.macTool("uv", "uv")
+	dir := h.home("tend-tester") + "/tend-python"
+	if !h.exists(dir) {
+		h.as("tend-tester", "uv python install --quiet --no-bin --install-dir "+dir+" 3.12")
+	}
+	return strings.TrimSpace(h.sh("ls " + dir + "/cpython-3.12-*/bin/python3.12"))
+}
+
+// pipxGraph is h.graph of config, whose pipx_packages run on pipxMacPython on
+// the Mac.
+func pipxGraph(h *host, config string) *graph.Graph {
+	h.t.Helper()
+	if h.mac {
+		config = regexp.MustCompile(`(?m)^pipx_package ".*" \{$`).ReplaceAllString(config, "$0\n  python = \""+pipxMacPython(h)+"\"")
+	}
+	return h.graph(config)
 }
 
 // Hiding pipx from the agent's PATH, and putting it back.
@@ -83,11 +116,15 @@ const (
 
 // pipxVenvOf is the environment of the application name in the pipx home
 // of the user whose home is home ("" for every user): ~/.local/pipx when it
-// exists or pipx 1.0 is to make it, else ~/.local/share/pipx.
+// exists or pipx 1.0 is to make it, else ~/.local/share/pipx, or on a Mac
+// ~/Library/Application Support/pipx: a path to quote for the shell.
 func pipxVenvOf(h *host, home, name string) string {
 	h.t.Helper()
 	if home == "" {
 		return "/opt/pipx/venvs/" + name
+	}
+	if h.mac {
+		return home + "/Library/Application Support/pipx/venvs/" + name
 	}
 	if h.root("test -d "+home+"/.local/pipx || case $("+pipxPath(h)+" --version) in 1.0.*) ;; *) false;; esac").Run() == nil {
 		return home + "/.local/pipx/venvs/" + name
@@ -107,7 +144,7 @@ func pipxRecorded(h *host, venv string) string {
 		} `json:"main_package"`
 		Injected map[string]any `json:"injected_packages"`
 	}
-	if err := json.Unmarshal([]byte(h.sh("cat "+venv+"/pipx_metadata.json")), &m); err != nil {
+	if err := json.Unmarshal([]byte(h.sh("cat "+quote(venv+"/pipx_metadata.json"))), &m); err != nil {
 		h.t.Fatal(err)
 	}
 	return strings.Join(append([]string{m.Main.PackageOrURL, m.Main.PackageVersion}, slices.Sorted(maps.Keys(m.Injected))...), " ")
@@ -122,7 +159,7 @@ func pipxIncludesDeps(h *host, venv string) bool {
 			IncludeDeps bool `json:"include_dependencies"`
 		} `json:"main_package"`
 	}
-	if err := json.Unmarshal([]byte(h.sh("cat "+venv+"/pipx_metadata.json")), &m); err != nil {
+	if err := json.Unmarshal([]byte(h.sh("cat "+quote(venv+"/pipx_metadata.json"))), &m); err != nil {
 		h.t.Fatal(err)
 	}
 	return m.Main.IncludeDeps
@@ -131,26 +168,26 @@ func pipxIncludesDeps(h *host, venv string) bool {
 // pipxSix is the version of six installed in venv.
 func pipxSix(h *host, venv string) string {
 	h.t.Helper()
-	return strings.TrimSpace(h.sh(venv + `/bin/python -c 'import six; print(six.__version__)'`))
+	return strings.TrimSpace(h.sh(quote(venv+"/bin/python") + ` -c 'import six; print(six.__version__)'`))
 }
 
 // pipxBuilt is the Python version venv's pyvenv.cfg says it was built for,
-// as major.minor.
+// as major.minor. uv calls it version_info.
 func pipxBuilt(h *host, venv string) string {
 	h.t.Helper()
-	return strings.TrimSpace(h.sh(`sed -n 's/^version *= *\([0-9]*\.[0-9]*\).*/\1/p' ` + venv + "/pyvenv.cfg"))
+	return strings.TrimSpace(h.sh(`sed -nE 's/^version(_info)? *= *([0-9]*\.[0-9]*).*/\2/p' ` + quote(venv+"/pyvenv.cfg")))
 }
 
 // pipxInode is the inode of a file.
 func pipxInode(h *host, path string) string {
 	h.t.Helper()
-	return strings.TrimSpace(h.sh("stat -c %i " + path))
+	return strings.TrimSpace(h.sh("stat -c %i " + quote(path)))
 }
 
 // pipxPresent reports whether anything is at path, a dangling link
 // included.
 func pipxPresent(h *host, path string) bool {
-	return h.root("test -e "+path+" || test -L "+path).Run() == nil
+	return h.root("test -e "+quote(path)+" || test -L "+quote(path)).Run() == nil
 }
 
 // pipxApplyErr plans and applies g, and returns the apply's error.
@@ -278,10 +315,10 @@ func pipxWheels(h *host) {
 // pipxCow is a pipx_package for pycowsay, with extra attributes.
 func pipxCow(h *host, extra string) *graph.Graph {
 	h.t.Helper()
-	return h.graph(`
+	return pipxGraph(h, `
 pipx_package "cow" {
   name = "pycowsay"
-  ` + extra + `
+  `+extra+`
 }`)
 }
 
@@ -303,30 +340,60 @@ func pipxApplyLogs(h *host, g *graph.Graph) ([]string, error) {
 	return logs, err
 }
 
+// pipxConf writes the configuration with which tend-tester's pipx installs,
+// which goes with their home: pip's, and uv's on the Mac, where pipx finds uv
+// on PATH and installs with that.
+func pipxConf(h *host, pip, uv string) {
+	h.t.Helper()
+	h.as("tend-tester", "mkdir -p ~/.config/pip && printf '[global]\\n"+pip+"\\n' > ~/.config/pip/pip.conf")
+	if h.mac {
+		h.as("tend-tester", "mkdir -p ~/.config/uv && printf '"+uv+"\\n' > ~/.config/uv/uv.toml")
+	}
+}
+
+// pipxRecordedPath is how pipx records the local source path: its links
+// resolved, and the Mac's /var is one.
+func pipxRecordedPath(h *host, path string) string {
+	if h.mac {
+		return "/private" + path
+	}
+	return path
+}
+
+// pipxVenv is the environment of the application name in s.
+func pipxVenv(s langScope, name string) string {
+	s.h.t.Helper()
+	if s.user == "" {
+		return pipxVenvOf(s.h, "", name)
+	}
+	return pipxVenvOf(s.h, s.h.home(s.user), name)
+}
+
 // pipxOptHome registers the removal of /opt/pipx, which pipx makes for
-// every user and keeps, when it is not there yet.
+// every user and keeps, when it is not there yet. The tests of the Mac install
+// for no such user.
 func pipxOptHome(h *host) {
 	h.t.Helper()
-	if !h.exists("/opt/pipx") {
+	if !h.mac && !h.exists("/opt/pipx") {
 		h.fixture("true", "rm -rf /opt/pipx")
 	}
 }
 
 func TestPipxPackageLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
-		const bin = "/home/tester/.local/bin"
-		cfg := func(extra string) *graph.Graph { return pipxCow(h, `user = "tester"`+"\n  "+extra) }
+		h.user("tend-tester")
+		bin := h.home("tend-tester") + "/.local/bin"
+		cfg := func(extra string) *graph.Graph { return pipxCow(h, `user = "tend-tester"`+"\n  "+extra) }
 
 		if got := summary(h.apply(cfg(`version = "0.0.0.1"`))); got != "pipx_package.cow:create" {
 			t.Fatalf("got %s", got)
 		}
-		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
-		if got := h.as("tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
+		venv := pipxVenvOf(h, h.home("tend-tester"), "pycowsay")
+		if got := h.as("tend-tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
 			t.Fatalf("pycowsay: %q", got)
 		}
-		if got := h.sh("readlink " + bin + "/pycowsay; stat -c %U " + venv); got != venv+"/bin/pycowsay\ntester\n" {
+		if got := h.sh("readlink " + bin + "/pycowsay; stat -c %U " + quote(venv)); got != venv+"/bin/pycowsay\ntend-tester\n" {
 			t.Fatalf("link and owner: %q", got)
 		}
 		if got := pipxRecorded(h, venv); got != "pycowsay==0.0.0.1 0.0.0.1" {
@@ -344,7 +411,7 @@ func TestPipxPackageLifecycle(t *testing.T) {
 
 		// Another version installed by hand is drift, and the apply puts
 		// the pinned one back.
-		h.sh(pipxBy(h, "tester", "install --force pycowsay==0.0.0.1"))
+		h.sh(pipxBy(h, "tend-tester", "install --force pycowsay==0.0.0.1"))
 		pipxDrift(h, h.plan(cfg(`version = "0.0.0.2"`)), "pipx_package.cow", "version", "0.0.0.1")
 		h.apply(cfg(`version = "0.0.0.2"`))
 		if got := pipxRecorded(h, venv); got != "pycowsay==0.0.0.2 0.0.0.2" {
@@ -375,13 +442,13 @@ func TestPipxPackageLifecycle(t *testing.T) {
 
 		// A package injected by hand is drift, and the apply leaves only
 		// six.
-		h.sh(pipxBy(h, "tester", "inject pycowsay typing-extensions"))
+		h.sh(pipxBy(h, "tend-tester", "inject pycowsay typing-extensions"))
 		pipxDrift(h, h.plan(cfg(inject)), "pipx_package.cow", "inject", []string{"six", "typing-extensions"})
 		h.apply(cfg(inject))
 		if got := pipxRecorded(h, venv); got != "pycowsay==0.0.0.2 0.0.0.2 six" {
 			t.Fatalf("recorded: %q", got)
 		}
-		if got := h.as("tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
+		if got := h.as("tend-tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
 			t.Fatalf("pycowsay: %q", got)
 		}
 
@@ -398,14 +465,14 @@ func TestPipxPackageLifecycle(t *testing.T) {
 // TestPipxPackageVersionPadded: a version is matched as == does, so
 // "0.0.0.2.0" holds the 0.0.0.2 pip installs, and the plan after is empty.
 func TestPipxPackageVersionPadded(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
-		cfg := pipxCow(h, `user = "tester"`+"\n  "+`version = "0.0.0.2.0"`)
+		h.user("tend-tester")
+		cfg := pipxCow(h, `user = "tend-tester"`+"\n  "+`version = "0.0.0.2.0"`)
 		if got := summary(h.apply(cfg)); got != "pipx_package.cow:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := pipxRecorded(h, pipxVenvOf(h, "/home/tester", "pycowsay")); got != "pycowsay==0.0.0.2.0 0.0.0.2" {
+		if got := pipxRecorded(h, pipxVenvOf(h, h.home("tend-tester"), "pycowsay")); got != "pycowsay==0.0.0.2.0 0.0.0.2" {
 			t.Fatalf("recorded: %q", got)
 		}
 		if p := h.plan(cfg); !p.Empty() {
@@ -420,7 +487,7 @@ func TestPipxPackageVersionPadded(t *testing.T) {
 func TestPipxPackageForEveryUser(t *testing.T) {
 	onHosts(t, dropletToo, func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		pipxOptHome(h)
 		const venv = "/opt/pipx/venvs/pycowsay"
 		if got := summary(h.apply(pipxCow(h, ""))); got != "pipx_package.cow:create" {
@@ -429,8 +496,8 @@ func TestPipxPackageForEveryUser(t *testing.T) {
 		if got := h.sh("readlink /usr/local/bin/pycowsay; stat -c %U " + venv); got != venv+"/bin/pycowsay\nroot\n" {
 			t.Fatalf("link and owner: %q", got)
 		}
-		if got := h.as("tester", "/usr/local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
-			t.Fatalf("pycowsay as tester: %q", got)
+		if got := h.as("tend-tester", "/usr/local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
+			t.Fatalf("pycowsay as the user: %q", got)
 		}
 		pipxLabels(h, "/usr/local/bin/pycowsay")
 		// Not in root's own pipx home.
@@ -474,13 +541,13 @@ func TestPipxPackageForEveryUser(t *testing.T) {
 }
 
 func TestPipxPackageAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
-		cfg := func(extra string) *graph.Graph { return pipxCow(h, `user = "tester"`+"\n  "+extra) }
-		// tester's home goes with the user, and what pipx put there with it.
-		h.fixture(pipxBy(h, "tester", "install pycowsay==0.0.0.1")+" && "+pipxBy(h, "tester", "inject pycowsay typing-extensions"), "")
-		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
+		h.user("tend-tester")
+		cfg := func(extra string) *graph.Graph { return pipxCow(h, `user = "tend-tester"`+"\n  "+extra) }
+		// the user's home goes with the user, and what pipx put there with it.
+		h.fixture(pipxBy(h, "tend-tester", "install pycowsay==0.0.0.1")+" && "+pipxBy(h, "tend-tester", "inject pycowsay typing-extensions"), "")
+		venv := pipxVenvOf(h, h.home("tend-tester"), "pycowsay")
 
 		// Another version and other injected packages: adopted and
 		// converged. Removing it needs a decision; forget leaves it so.
@@ -491,11 +558,11 @@ func TestPipxPackageAdopted(t *testing.T) {
 			t.Fatalf("recorded: %q", got)
 		}
 		h.undecided(h.graph(""), "pipx_package.cow")
-		h.apply(h.graph(removed("pipx_package.cow", "forget")))
+		h.apply(pipxGraph(h, removed("pipx_package.cow", "forget")))
 		if got := pipxRecorded(h, venv); got != "pycowsay==0.0.0.2 0.0.0.2 six" {
 			t.Fatalf("forgotten: %q", got)
 		}
-		if got := h.as("tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
+		if got := h.as("tend-tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
 			t.Fatalf("pycowsay: %q", got)
 		}
 
@@ -508,30 +575,31 @@ func TestPipxPackageAdopted(t *testing.T) {
 		if pipxInode(h, venv+"/pyvenv.cfg") != inode {
 			t.Fatal("adopting it reinstalled it")
 		}
-		if got := summary(h.apply(h.graph(removed("pipx_package.cow", "delete")))); got != "pipx_package.cow:delete" {
+		if got := summary(h.apply(pipxGraph(h, removed("pipx_package.cow", "delete")))); got != "pipx_package.cow:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if pipxPresent(h, venv) || pipxPresent(h, "/home/tester/.local/bin/pycowsay") {
+		if pipxPresent(h, venv) || pipxPresent(h, h.home("tend-tester")+"/.local/bin/pycowsay") {
 			t.Fatal("pycowsay is left")
 		}
 	})
 }
 
 func TestPipxPackageSourceAndDeps(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
+		s := mainScope(h)
 		pipxWheels(h)
 		pipxOptHome(h)
-		const venvs = "/opt/pipx/venvs/"
+		venvs := pipxVenv(s, "")
 		wheel := func(name, version string) string {
 			return pipxWheelDir + "/" + strings.ReplaceAll(name, "-", "_") + "-" + version + "-py3-none-any.whl"
 		}
 		test := func(name, source, version string) *graph.Graph {
-			return h.graph(`
+			return pipxGraph(h, `
 pipx_package "t" {
-  name    = "` + name + `"
-  source  = "` + source + `"
-  version = "` + version + `"
+  name    = "`+name+`"
+  source  = "`+source+`"
+  version = "`+version+`"`+s.attr()+`
 }`)
 		}
 
@@ -539,18 +607,18 @@ pipx_package "t" {
 		if got := summary(h.apply(test("tend-pipx-test", wheel("tend-pipx-test", "1.0"), "1.0"))); got != "pipx_package.t:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("/usr/local/bin/tend-pipx-test"); got != "tend-pipx-test 1.0\n" {
+		if got := s.run(s.bin + "/tend-pipx-test"); got != "tend-pipx-test 1.0\n" {
 			t.Fatalf("1.0: %q", got)
 		}
 		p := h.apply(test("tend-pipx-test", wheel("tend-pipx-test", "2.0"), "2.0"))
 		if _, ok := pipxDiff(p.Changes[0].Diff, "source"); summary(p) != "pipx_package.t:update" || !ok {
 			t.Fatalf("got %s %+v", summary(p), p.Changes[0].Diff)
 		}
-		if got := h.sh("/usr/local/bin/tend-pipx-test"); got != "tend-pipx-test 2.0\n" {
+		if got := s.run(s.bin + "/tend-pipx-test"); got != "tend-pipx-test 2.0\n" {
 			t.Fatalf("2.0: %q", got)
 		}
 		h.apply(h.graph(""))
-		if pipxPresent(h, venvs+"tend-pipx-test") || pipxPresent(h, "/usr/local/bin/tend-pipx-test") {
+		if pipxPresent(h, venvs+"tend-pipx-test") || pipxPresent(h, s.bin+"/tend-pipx-test") {
 			t.Fatal("tend-pipx-test is left")
 		}
 
@@ -569,41 +637,41 @@ version = "`+v.version+`"
 
 [project.scripts]
 tend-pipx-proj = "tend_pipx_proj:main"
-`) + " > pyproject.toml && printf '%s' " + quote("def main():\n    print(\"tend-pipx-proj "+v.version+"\")\n") + " > tend_pipx_proj.py")
+`) + " > pyproject.toml && printf '%s' " + quote("def main():\n    print(\"tend-pipx-proj "+v.version+"\")\n") + " > tend_pipx_proj.py && chown -R " + strings.Fields(s.owner)[0] + " " + quote(project))
 			if got := summary(h.apply(test("Tend_Pipx.Proj", project, v.version))); got != "pipx_package.t:"+v.action {
 				t.Fatalf("got %s", got)
 			}
-			if got := h.sh("/usr/local/bin/tend-pipx-proj"); got != "tend-pipx-proj "+v.version+"\n" {
+			if got := s.run(s.bin + "/tend-pipx-proj"); got != "tend-pipx-proj "+v.version+"\n" {
 				t.Fatalf("%s: %q", v.version, got)
 			}
 		}
 		h.apply(h.graph(""))
-		if pipxPresent(h, venvs+"tend-pipx-proj") || pipxPresent(h, "/usr/local/bin/tend-pipx-proj") {
+		if pipxPresent(h, venvs+"tend-pipx-proj") || pipxPresent(h, s.bin+"/tend-pipx-proj") {
 			t.Fatal("tend-pipx-proj is left")
 		}
 
 		// The commands of its dependencies, with include_deps; without, it
 		// has none, and pipx refuses it: what was there stays.
 		meta := func(deps bool) *graph.Graph {
-			return h.graph(`
+			return pipxGraph(h, `
 pipx_package "m" {
   name         = "tend-pipx-meta"
-  source       = "` + wheel("tend-pipx-meta", "1.0") + `"
-  include_deps = ` + strconv.FormatBool(deps) + `
+  source       = "`+wheel("tend-pipx-meta", "1.0")+`"
+  include_deps = `+strconv.FormatBool(deps)+s.attr()+`
 }`)
 		}
 		h.apply(meta(true))
-		if got := h.sh("readlink /usr/local/bin/pycowsay"); got != venvs+"tend-pipx-meta/bin/pycowsay\n" {
+		if got := h.sh("readlink " + s.bin + "/pycowsay"); got != venvs+"tend-pipx-meta/bin/pycowsay\n" {
 			t.Fatalf("dependency's command: %q", got)
 		}
 		if err := pipxApplyErr(h, meta(false)); err == nil {
 			t.Fatal("no commands, and no error")
 		}
-		if got := h.sh("readlink /usr/local/bin/pycowsay"); got != venvs+"tend-pipx-meta/bin/pycowsay\n" {
+		if got := h.sh("readlink " + s.bin + "/pycowsay"); got != venvs+"tend-pipx-meta/bin/pycowsay\n" {
 			t.Fatalf("not put back: %q", got)
 		}
 		h.apply(h.graph(""))
-		if pipxPresent(h, venvs+"tend-pipx-meta") || pipxPresent(h, "/usr/local/bin/pycowsay") {
+		if pipxPresent(h, venvs+"tend-pipx-meta") || pipxPresent(h, s.bin+"/pycowsay") {
 			t.Fatal("tend-pipx-meta is left")
 		}
 
@@ -614,39 +682,39 @@ pipx_package "m" {
 			"source "+wheel("tend-pipx-test", "1.0")+" holds package tend-pipx-test, not other")
 		pipxFails(h, test("tend-pipx-test", wheel("tend-pipx-test", "1.0"), "2.0"), "pipx_package.t",
 			wheel("tend-pipx-test", "1.0")+" installed version 1.0, not 2.0")
-		for _, p := range []string{venvs + "other", venvs + "tend-pipx-test", "/usr/local/bin/tend-pipx-test"} {
+		for _, p := range []string{venvs + "other", venvs + "tend-pipx-test", s.bin + "/tend-pipx-test"} {
 			if pipxPresent(h, p) {
 				t.Fatalf("%s is left", p)
 			}
 		}
-		h.apply(pipxCow(h, ""))
-		pipxFails(h, h.graph(`
+		h.apply(pipxCow(h, s.attr()))
+		pipxFails(h, pipxGraph(h, `
 pipx_package "cow" {
-  name = "pycowsay"
+  name = "pycowsay"`+s.attr()+`
 }
 pipx_package "m" {
   name         = "tend-pipx-meta"
   source       = "`+wheel("tend-pipx-meta", "1.0")+`"
-  include_deps = true
-}`), "pipx_package.m", "/usr/local/bin/pycowsay is not tend-pipx-meta's command: remove what is there, or the application that provides it")
+  include_deps = true`+s.attr()+`
+}`), "pipx_package.m", s.bin+"/pycowsay is not tend-pipx-meta's command: remove what is there, or the application that provides it")
 		if pipxPresent(h, venvs+"tend-pipx-meta") {
 			t.Fatal("tend-pipx-meta is left")
 		}
-		if got := h.sh("readlink /usr/local/bin/pycowsay"); got != venvs+"pycowsay/bin/pycowsay\n" {
+		if got := h.sh("readlink " + s.bin + "/pycowsay"); got != venvs+"pycowsay/bin/pycowsay\n" {
 			t.Fatalf("pycowsay's command: %q", got)
 		}
 	})
 }
 
 func TestPipxPackageRepairs(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		cfg := func(version string) *graph.Graph {
-			return pipxCow(h, `user = "tester"`+"\n  "+`version = "`+version+`"`+"\n  "+`inject = ["six"]`)
+			return pipxCow(h, `user = "tend-tester"`+"\n  "+`version = "`+version+`"`+"\n  "+`inject = ["six"]`)
 		}
 		h.apply(cfg("0.0.0.2"))
-		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
+		venv := pipxVenvOf(h, h.home("tend-tester"), "pycowsay")
 		built := pipxBuilt(h, venv)
 		// Under SELinux, a rebuild and what a failed one puts back have the
 		// labels of the first install.
@@ -655,7 +723,7 @@ func TestPipxPackageRepairs(t *testing.T) {
 			if !h.selinux() {
 				return ""
 			}
-			return h.sh("stat -c '%n %C' /home/tester/.local/bin /home/tester/.local/bin/pycowsay " + venv + " " + venv + "/bin/pycowsay")
+			return h.sh("stat -c '%n %C' /home/tend-tester/.local/bin /home/tend-tester/.local/bin/pycowsay " + quote(venv) + " " + quote(venv+"/bin/pycowsay"))
 		}
 		installed := labels()
 		works := func() {
@@ -663,7 +731,7 @@ func TestPipxPackageRepairs(t *testing.T) {
 			if got := pipxRecorded(h, venv); got != "pycowsay==0.0.0.2 0.0.0.2 six" {
 				t.Fatalf("recorded: %q", got)
 			}
-			if got := h.as("tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
+			if got := h.as("tend-tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
 				t.Fatalf("pycowsay: %q", got)
 			}
 			if pipxBuilt(h, venv) != built {
@@ -675,19 +743,19 @@ func TestPipxPackageRepairs(t *testing.T) {
 		}
 
 		// Built for another Python than it runs.
-		h.sh(`sed -i 's/^version *=.*/version = 3.1.0/' ` + venv + "/pyvenv.cfg")
+		h.sh(`sed -i -E 's/^version(_info)? *=.*/version = 3.1.0/' ` + quote(venv+"/pyvenv.cfg"))
 		pipxDrift(h, h.plan(cfg("0.0.0.2")), "pipx_package.cow", "problems", []string{"built for Python 3.1, runs " + built})
 		h.apply(cfg("0.0.0.2"))
 		works()
 
 		// Its Python gone.
-		h.sh("ln -sfn /nonexistent " + venv + "/bin/python")
+		h.sh("ln -sfn /nonexistent " + quote(venv+"/bin/python"))
 		pipxDrift(h, h.plan(cfg("0.0.0.2")), "pipx_package.cow", "problems", []string{"its Python is gone: bin/python is a broken link"})
 		h.apply(cfg("0.0.0.2"))
 		works()
 
 		// pipx's metadata gone, as an interrupted install leaves it.
-		h.sh("rm " + venv + "/pipx_metadata.json")
+		h.sh("rm " + quote(venv+"/pipx_metadata.json"))
 		pipxDrift(h, h.plan(cfg("0.0.0.2")), "pipx_package.cow", "problems", []string{venv + " has no readable pipx_metadata.json"})
 		h.apply(cfg("0.0.0.2"))
 		works()
@@ -707,11 +775,11 @@ func TestPipxPackageRepairs(t *testing.T) {
 		}
 
 		// Broken, it is removed all the same, its command too.
-		for _, broken := range []string{"rm " + venv + "/pipx_metadata.json", "ln -sfn /nonexistent " + venv + "/bin/python"} {
+		for _, broken := range []string{"rm " + quote(venv+"/pipx_metadata.json"), "ln -sfn /nonexistent " + quote(venv+"/bin/python")} {
 			h.apply(cfg("0.0.0.2"))
 			h.sh(broken)
 			h.apply(h.graph(""))
-			if pipxPresent(h, venv) || pipxPresent(h, "/home/tester/.local/bin/pycowsay") {
+			if pipxPresent(h, venv) || pipxPresent(h, h.home("tend-tester")+"/.local/bin/pycowsay") {
 				t.Fatalf("%s: pycowsay is left", broken)
 			}
 		}
@@ -721,7 +789,7 @@ func TestPipxPackageRepairs(t *testing.T) {
 func TestPipxPackagePython(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		// Another Python than the default, and one to go back to: python3,
 		// but on EL8 and EL9, whose python3 is too old for pipx's shared
 		// pip, the python3.12 pipx runs on.
@@ -742,13 +810,13 @@ func TestPipxPackagePython(t *testing.T) {
 			if python != "" {
 				python = `python = "` + python + `"`
 			}
-			return pipxCow(h, `user = "tester"`+"\n  "+python)
+			return pipxCow(h, `user = "tend-tester"`+"\n  "+python)
 		}
 
 		if got := summary(h.apply(cfg(other))); got != "pipx_package.cow:create" {
 			t.Fatalf("got %s", got)
 		}
-		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
+		venv := pipxVenvOf(h, h.home("tend-tester"), "pycowsay")
 		if got := pipxBuilt(h, venv); got != version(other) {
 			t.Fatalf("built for %s, not %s", got, version(other))
 		}
@@ -793,7 +861,7 @@ func TestPipxPackageInTheSameApply(t *testing.T) {
 		h.absent("pipx", "epel-release")
 		// The tool of each family in depends_on: the other family's adds
 		// nothing. EL10's pipx is EPEL's.
-		g := h.graph(`
+		g := pipxGraph(h, `
 apt_package "pipx" {
   when = host.os.family == "debian"
   name = "pipx"
@@ -837,43 +905,107 @@ pipx_package "cow" {
 	})
 }
 
-func TestPipxPackageErrors(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+// TestPipxPackageMacDefaultPython: without python, an application of a user who
+// did not install Homebrew runs on Homebrew's Python, where pipx injects nothing.
+// The error says to set python, and that moves the application, also to a Python
+// of the same version.
+func TestPipxPackageMacDefaultPython(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
 		pipxTool(h)
+		h.macTool("uv", "uv")
+		s := mainScope(h)
+		cow := func(extra string) *graph.Graph {
+			return h.graph(`
+pipx_package "cow" {
+  name = "pycowsay"` + s.attr() + extra + `
+}`)
+		}
+		if got := summary(h.apply(cow(""))); got != "pipx_package.cow:create" {
+			t.Fatalf("got %s", got)
+		}
+		venv := pipxVenv(s, "pycowsay")
+		python := func() string { return strings.TrimSpace(h.sh("realpath " + quote(venv+"/bin/python"))) }
+		if got := python(); !strings.HasPrefix(got, "/opt/homebrew/") {
+			t.Fatalf("it runs on %s", got)
+		}
+		owner := strings.TrimSpace(h.sh("stat -c %U " + python()))
+		// The same one by its path is no change.
+		version := pipxBuilt(h, venv)
+		if p := h.plan(cow("  python = \"/opt/homebrew/bin/python" + version + "\"")); !p.Empty() {
+			t.Fatalf("Homebrew's python by its path: %s", summary(p))
+		}
+		err := pipxApplyErr(h, cow(`  inject = ["six"]`))
+		if err == nil || !strings.Contains(err.Error(), owner+" owns the Python that pycowsay runs on: set python to one that tend-tester or root owns, such as a uv_python's") {
+			t.Fatalf("inject: %v", err)
+		}
+
+		// The user's own, of the same version.
+		dir := h.home("tend-tester") + "/tend-python-same"
+		h.as("tend-tester", "uv python install --quiet --no-bin --install-dir "+dir+" "+version)
+		own := strings.TrimSpace(h.sh("ls " + dir + "/cpython-" + version + ".*/bin/python" + version))
+		g := cow("  python = \"" + own + "\"\n  inject = [\"six\"]")
+		p := h.plan(g)
+		if summary(p) != "pipx_package.cow:update" {
+			t.Fatalf("plan: %s", summary(p))
+		}
+		if d, ok := pipxDiff(p.Changes[0].Diff, "python"); !ok || d.Old != version+" ("+owner+" owns it)" || d.New != version {
+			t.Fatalf("diff: %+v", p.Changes[0].Diff)
+		}
+		h.apply(g)
+		if got := python(); !strings.HasPrefix(got, dir+"/") {
+			t.Fatalf("it runs on %s, not on one in %s", got, dir)
+		}
+		pipxSix(h, venv)
+		h.apply(h.graph(""))
+	})
+}
+
+func TestPipxPackageErrors(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		pipxTool(h)
+		s := mainScope(h)
 		pipxOptHome(h)
 
 		// A user without a home directory, and none at all.
-		h.fixture("useradd -M tend-nohome", "userdel tend-nohome")
-		pipxFails(h, pipxCow(h, `user = "tend-nohome"`), "pipx_package.cow",
-			"home directory /home/tend-nohome of tend-nohome does not exist: create it first, with a directory resource in depends_on")
+		if !h.mac {
+			h.fixture("useradd -M tend-nohome", "userdel tend-nohome")
+			pipxFails(h, pipxCow(h, `user = "tend-nohome"`), "pipx_package.cow",
+				"home directory /home/tend-nohome of tend-nohome does not exist: create it first, with a directory resource in depends_on")
+		}
 		pipxFails(h, pipxCow(h, `user = "tend-nobody"`), "pipx_package.cow", "user tend-nobody does not exist")
 
 		// A package without commands: pipx's error, and nothing left.
-		pipxFails(h, h.graph(`
+		pipxFails(h, pipxGraph(h, `
 pipx_package "six" {
-  name = "six"
+  name = "six"`+s.attr()+`
 }`), "pipx_package.six", "No apps associated with package six")
-		if pipxPresent(h, "/opt/pipx/venvs/six") {
+		if pipxPresent(h, pipxVenv(s, "six")) {
 			t.Fatal("six is left")
 		}
 
+		if h.mac {
+			// pipx stays where it is there. Root does not run Homebrew's.
+			pipxFails(h, pipxCow(h, ""), "pipx_package.cow", `root has no pipx: tend runs nothing from Homebrew's directories as root, because a user can change what is in them. Set user, such as user = host.user, and install pipx for that user first, with brew_package "pipx" in depends_on`)
+			return
+		}
+
 		// pipx gone: removing what tend installed needs it, creating too.
-		h.apply(pipxCow(h, ""))
+		h.apply(pipxCow(h, s.attr()))
 		h.fixture(pipxHide, pipxUnhide)
 		if err := pipxApplyErr(h, h.graph("")); err == nil || !strings.Contains(err.Error(),
 			`pipx is needed to remove pipx_package "pycowsay": remove it before pipx (depends_on), or forget it with a removed block (on_remove = "forget")`) {
 			t.Fatalf("err = %v", err)
 		}
-		pipxFails(h, h.graph(`
+		pipxFails(h, pipxGraph(h, `
 pipx_package "cow" {
-  name = "pycowsay"
+  name = "pycowsay"`+s.attr()+`
 }
 pipx_package "black" {
-  name = "black"
+  name = "black"`+s.attr()+`
 }`), "pipx_package.black", "pipx is not installed: install it first, with an apt_package or dnf_package in depends_on")
 		h.sh(pipxUnhide)
 		h.apply(h.graph(""))
-		if pipxPresent(h, "/opt/pipx/venvs/pycowsay") || pipxPresent(h, "/usr/local/bin/pycowsay") {
+		if pipxPresent(h, pipxVenv(s, "pycowsay")) || pipxPresent(h, s.bin+"/pycowsay") {
 			t.Fatal("pycowsay is left")
 		}
 	})
@@ -882,21 +1014,22 @@ pipx_package "black" {
 // A package to inject that the application depends on already: pipx 1.7
 // and later inject nothing and record nothing, and it counts as injected.
 func TestPipxPackageInjectDependency(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
+		s := mainScope(h)
 		pipxWheels(h)
 		pipxOptHome(h)
-		const venv = "/opt/pipx/venvs/tend-pipx-dep"
-		g := h.graph(`
+		venv := pipxVenv(s, "tend-pipx-dep")
+		g := pipxGraph(h, `
 pipx_package "d" {
   name   = "tend-pipx-dep"
-  source = "` + pipxWheelPath("tend-pipx-dep", "1.0") + `"
-  inject = ["six", "typing-extensions"]
+  source = "`+pipxWheelPath("tend-pipx-dep", "1.0")+`"
+  inject = ["six", "typing-extensions"]`+s.attr()+`
 }`)
 		if got := summary(h.apply(g)); got != "pipx_package.d:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh(venv + `/bin/python -c 'import six, typing_extensions; print("ok")'`); got != "ok\n" {
+		if got := h.sh(quote(venv+"/bin/python") + ` -c 'import six, typing_extensions; print("ok")'`); got != "ok\n" {
 			t.Fatalf("not installed: %q", got)
 		}
 		h.apply(h.graph(""))
@@ -909,30 +1042,29 @@ pipx_package "d" {
 // A rebuild that fails, here as the index is out of reach, puts the
 // environment back as it was: nothing is installed again.
 func TestPipxPackageRebuildIndexDown(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		cfg := func(version string) *graph.Graph {
-			return pipxCow(h, `user = "tester"`+"\n  "+`version = "`+version+`"`+"\n  "+`inject = ["six"]`)
+			return pipxCow(h, `user = "tend-tester"`+"\n  "+`version = "`+version+`"`+"\n  "+`inject = ["six"]`)
 		}
 		h.apply(cfg("0.0.0.1"))
-		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
+		venv := pipxVenvOf(h, h.home("tend-tester"), "pycowsay")
 		inode := pipxInode(h, venv+"/pyvenv.cfg")
-		// tester's pip.conf goes with tester's home.
-		h.sh(`mkdir -p /home/tester/.config/pip && printf '[global]\nindex-url = http://127.0.0.1:9/simple\ntimeout = 2\nretries = 0\n' > /home/tester/.config/pip/pip.conf && chown -R tester: /home/tester/.config`)
+		pipxConf(h, `index-url = http://127.0.0.1:9/simple\ntimeout = 2\nretries = 0`, `index-url = "http://127.0.0.1:9/simple"`)
 		if err := pipxApplyErr(h, cfg("0.0.0.2")); err == nil {
 			t.Fatal("installed with the index out of reach")
 		}
 		if got := pipxRecorded(h, venv); got != "pycowsay==0.0.0.1 0.0.0.1 six" || pipxInode(h, venv+"/pyvenv.cfg") != inode {
 			t.Fatalf("not put back as it was: %q", got)
 		}
-		if got := h.as("tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
+		if got := h.as("tend-tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") {
 			t.Fatalf("pycowsay: %q", got)
 		}
 		if got := summary(h.plan(cfg("0.0.0.2"))); got != "pipx_package.cow:update" {
 			t.Fatalf("next plan: %s", got)
 		}
-		h.sh("rm /home/tester/.config/pip/pip.conf")
+		h.as("tend-tester", "rm -r "+h.home("tend-tester")+"/.config")
 		h.apply(cfg("0.0.0.2"))
 		if got := pipxRecorded(h, venv); got != "pycowsay==0.0.0.2 0.0.0.2 six" {
 			t.Fatalf("recorded: %q", got)
@@ -944,17 +1076,17 @@ func TestPipxPackageRebuildIndexDown(t *testing.T) {
 // An adopted application pipx installed with pip arguments, here another
 // place to find it: tend's reinstall keeps them, as pipx recorded them.
 func TestPipxPackageAdoptedPipArgs(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		pipxWheels(h)
-		h.fixture(pipxBy(h, "tester", "install --pip-args='--find-links "+pipxWheelDir+"' tend-pipx-test==1.0"), "")
-		venv := pipxVenvOf(h, "/home/tester", "tend-pipx-test")
-		g := h.graph(`
+		h.fixture(pipxBy(h, "tend-tester", "install --pip-args='--find-links "+pipxWheelDir+"' tend-pipx-test==1.0"), "")
+		venv := pipxVenvOf(h, h.home("tend-tester"), "tend-pipx-test")
+		g := pipxGraph(h, `
 pipx_package "t" {
   name    = "tend-pipx-test"
-  user    = "tester"
-  source  = "` + pipxWheelPath("tend-pipx-test", "2.0") + `"
+  user    = "tend-tester"
+  source  = "`+pipxWheelPath("tend-pipx-test", "2.0")+`"
   version = "2.0"
 }`)
 		if got := summary(h.plan(g)); got != "pipx_package.t:create(adopt)" {
@@ -964,10 +1096,10 @@ pipx_package "t" {
 		if err != nil {
 			t.Fatalf("%v, logs %q", err, logs)
 		}
-		if got := pipxRecorded(h, venv); got != pipxWheelPath("tend-pipx-test", "2.0")+" 2.0" {
+		if got := pipxRecorded(h, venv); got != pipxRecordedPath(h, pipxWheelPath("tend-pipx-test", "2.0"))+" 2.0" {
 			t.Fatalf("recorded as %q", got)
 		}
-		if got := h.as("tester", "~/.local/bin/tend-pipx-test"); got != "tend-pipx-test 2.0\n" {
+		if got := h.as("tend-tester", "~/.local/bin/tend-pipx-test"); got != "tend-pipx-test 2.0\n" {
 			t.Fatalf("tend-pipx-test: %q", got)
 		}
 		// As pipx recorded them: "--find-links /var/tmp/tend-pipx", or
@@ -983,25 +1115,24 @@ pipx_package "t" {
 // A reinstall of an application whose version the spec leaves alone, here
 // for include_deps, installs the version installed, not the index's newest.
 func TestPipxPackageReinstallKeepsVersion(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		pipxWheels(h)
 		const links = "/var/tmp/tend-pipx-links"
 		h.fixture("mkdir -p "+links+" && cp "+pipxWheelPath("tend-pipx-test", "1.0")+" "+links+"/ && chmod -R a+rX "+links, "rm -rf "+links)
-		// tester's pip.conf goes with tester's home.
-		h.sh(`mkdir -p /home/tester/.config/pip && printf '[global]\nfind-links = ` + links + `\n' > /home/tester/.config/pip/pip.conf && chown -R tester: /home/tester/.config`)
-		h.fixture(pipxBy(h, "tester", "install tend-pipx-test"), "")
-		venv := pipxVenvOf(h, "/home/tester", "tend-pipx-test")
+		pipxConf(h, "find-links = "+links, `find-links = ["`+links+`"]`)
+		h.fixture(pipxBy(h, "tend-tester", "install tend-pipx-test"), "")
+		venv := pipxVenvOf(h, h.home("tend-tester"), "tend-pipx-test")
 		if got := pipxRecorded(h, venv); got != "tend-pipx-test 1.0" {
 			t.Fatalf("fixture: %q", got)
 		}
 		cfg := func(extra string) *graph.Graph {
-			return h.graph(`
+			return pipxGraph(h, `
 pipx_package "t" {
   name = "tend-pipx-test"
-  user = "tester"
-  ` + extra + `
+  user = "tend-tester"
+  `+extra+`
 }`)
 		}
 		if got := summary(h.apply(cfg(""))); got != "pipx_package.t:create(adopt)" {
@@ -1028,8 +1159,9 @@ pipx_package "t" {
 // plans, state and logs: tend shows them as "****", also in the log of a
 // reinstall that uses them.
 func TestPipxPackageSourceCredentials(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
+		s := mainScope(h)
 		pipxOptHome(h)
 		pipxWheels(h)
 		h.fixture(`cd `+pipxWheelDir+` && py=$(command -v python3.12 || command -v python3) && (nohup $py -m http.server 8765 --bind 127.0.0.1 </dev/null >/dev/null 2>&1 & echo $! > /var/tmp/tend-pipx-http.pid) && sleep 2`,
@@ -1044,15 +1176,15 @@ func TestPipxPackageSourceCredentials(t *testing.T) {
 				t.Fatalf("%s shows the password: %s", what, js)
 			}
 		}
-		g := h.graph(`
+		g := pipxGraph(h, `
 pipx_package "t" {
   name   = "tend-pipx-test"
-  source = "` + clean + `"
+  source = "`+clean+`"`+s.attr()+`
 }`)
 
 		// Reinstalled by hand with a token: drift, shown without it.
 		h.apply(g)
-		h.sh(pipxBy(h, "", "install --force "+secret))
+		h.sh(pipxBy(h, s.user, "install --force "+secret))
 		p := h.plan(g)
 		noSecret("the drift plan", p)
 		pipxDrift(h, p, "pipx_package.t", "source", shown)
@@ -1060,22 +1192,22 @@ pipx_package "t" {
 		h.apply(h.graph(""))
 
 		// Installed by hand with a token, then adopted.
-		h.fixture(pipxBy(h, "", "install "+secret), pipxBy(h, "", "uninstall tend-pipx-test")+" || true")
+		h.fixture(pipxBy(h, s.user, "install "+secret), pipxBy(h, s.user, "uninstall tend-pipx-test")+" || true")
 		p = h.plan(g)
 		noSecret("the adoption plan", p)
 		if d, ok := pipxDiff(p.Changes[0].Diff, "source"); summary(p) != "pipx_package.t:create(adopt)" || !ok || d.Old != shown {
 			t.Fatalf("adoption: %s %+v", summary(p), p.Changes[0].Diff)
 		}
 		// A spec without source keeps pipx's: the reinstall uses it.
-		logs, err := pipxApplyLogs(h, h.graph(`
+		logs, err := pipxApplyLogs(h, pipxGraph(h, `
 pipx_package "t" {
   name         = "tend-pipx-test"
-  include_deps = true
+  include_deps = true`+s.attr()+`
 }`))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := h.sh("grep -c s3cret /var/lib/tend/state.json || true"); got != "0\n" {
+		if got := h.sh("grep -c s3cret " + h.stateDir() + "/state.json || true"); got != "0\n" {
 			t.Fatalf("state holds the password")
 		}
 		noSecret("the adoption's logs", logs)
@@ -1084,15 +1216,15 @@ pipx_package "t" {
 		}) {
 			t.Fatalf("logs: %q", logs)
 		}
-		if got := pipxRecorded(h, "/opt/pipx/venvs/tend-pipx-test"); got != secret+" 1.0" {
+		if got := pipxRecorded(h, pipxVenv(s, "tend-pipx-test")); got != secret+" 1.0" {
 			t.Fatalf("recorded as %q", got)
 		}
-		logs, err = pipxApplyLogs(h, h.graph(removed("pipx_package.t", "delete")))
+		logs, err = pipxApplyLogs(h, pipxGraph(h, removed("pipx_package.t", "delete")))
 		if err != nil {
 			t.Fatal(err)
 		}
 		noSecret("the removal's logs", logs)
-		if pipxPresent(h, "/opt/pipx/venvs/tend-pipx-test") {
+		if pipxPresent(h, pipxVenv(s, "tend-pipx-test")) {
 			t.Fatal("tend-pipx-test is left")
 		}
 	})
@@ -1102,41 +1234,41 @@ pipx_package "t" {
 // though its environment still has them, also those an adopted application
 // had.
 func TestPipxPackageDropIncludeDeps(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		scopes := bothScopes(h)
 		pipxWheels(h)
 		pipxOptHome(h)
 		dep := pipxWheelPath("tend-pipx-dep", "1.0")
-		cfg := func(user string, deps bool) *graph.Graph {
-			if user != "" {
-				user = "\n  user = \"" + user + "\""
-			}
-			return h.graph(`
+		cfg := func(s langScope, deps bool) *graph.Graph {
+			return pipxGraph(h, `
 pipx_package "d" {
   name         = "tend-pipx-dep"
-  source       = "` + dep + `"
-  include_deps = ` + strconv.FormatBool(deps) + user + `
+  source       = "`+dep+`"
+  include_deps = `+strconv.FormatBool(deps)+s.attr()+`
 }`)
 		}
-		h.apply(cfg("", true))
-		if got := h.sh("readlink /usr/local/bin/pycowsay"); got != "/opt/pipx/venvs/tend-pipx-dep/bin/pycowsay\n" {
-			t.Fatalf("dependency's command: %q", got)
+		for _, s := range scopes {
+			h.apply(cfg(s, true))
+			if got := h.sh("readlink " + s.bin + "/pycowsay"); got != pipxVenv(s, "tend-pipx-dep")+"/bin/pycowsay\n" {
+				t.Fatalf("dependency's command: %q", got)
+			}
+			h.apply(cfg(s, false))
+			if pipxPresent(h, s.bin+"/pycowsay") {
+				t.Fatal("dependency's command still linked")
+			}
+			if got := s.run(s.bin + "/tend-pipx-dep"); got != "tend-pipx-dep 1.0\n" {
+				t.Fatalf("tend-pipx-dep: %q", got)
+			}
+			h.apply(h.graph(""))
 		}
-		h.apply(cfg("", false))
-		if pipxPresent(h, "/usr/local/bin/pycowsay") {
-			t.Fatal("dependency's command still linked")
-		}
-		if got := h.sh("/usr/local/bin/tend-pipx-dep"); got != "tend-pipx-dep 1.0\n" {
-			t.Fatalf("tend-pipx-dep: %q", got)
-		}
-		h.apply(h.graph(""))
 
-		h.fixture(pipxBy(h, "tester", "install --include-deps "+dep), "")
-		if got := summary(h.apply(cfg("tester", false))); got != "pipx_package.d:create(adopt)" {
+		s := scopes[len(scopes)-1] // tend-tester
+		h.fixture(pipxBy(h, "tend-tester", "install --include-deps "+dep), "")
+		if got := summary(h.apply(cfg(s, false))); got != "pipx_package.d:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		if pipxPresent(h, "/home/tester/.local/bin/pycowsay") {
+		if pipxPresent(h, h.home("tend-tester")+"/.local/bin/pycowsay") {
 			t.Fatal("dependency's command still linked")
 		}
 	})
@@ -1146,16 +1278,16 @@ pipx_package "d" {
 // pipx as pipx recorded it: the version pinned by hand, a package injected
 // at a version, the Python.
 func TestPipxPackageAdoptedReinstallKeeps(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
-		h.fixture(pipxBy(h, "tester", "install pycowsay==0.0.0.1"), "")
-		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
+		h.user("tend-tester")
+		h.fixture(pipxBy(h, "tend-tester", "install pycowsay==0.0.0.1"), "")
+		venv := pipxVenvOf(h, h.home("tend-tester"), "pycowsay")
 		built := pipxBuilt(h, venv)
 
 		// Pinned by hand, under a spec without a version that reinstalls it
 		// for include_deps: it stays at 0.0.0.1, not the index's newest.
-		if got := summary(h.apply(pipxCow(h, `user = "tester"`+"\n  "+`include_deps = true`))); got != "pipx_package.cow:create(adopt)" {
+		if got := summary(h.apply(pipxCow(h, `user = "tend-tester"`+"\n  "+`include_deps = true`))); got != "pipx_package.cow:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
 		if got := pipxRecorded(h, venv); got != "pycowsay==0.0.0.1 0.0.0.1" || !pipxIncludesDeps(h, venv) || pipxBuilt(h, venv) != built {
@@ -1164,15 +1296,15 @@ func TestPipxPackageAdoptedReinstallKeeps(t *testing.T) {
 
 		// six injected at a version by hand, a spec that injects six, and
 		// drops include_deps: the reinstall keeps six 1.16.0.
-		h.sh(pipxBy(h, "tester", "inject pycowsay six==1.16.0"))
-		g := pipxCow(h, `user = "tester"`+"\n  "+`version = "0.0.0.1"`+"\n  "+`inject = ["six"]`)
+		h.sh(pipxBy(h, "tend-tester", "inject pycowsay six==1.16.0"))
+		g := pipxCow(h, `user = "tend-tester"`+"\n  "+`version = "0.0.0.1"`+"\n  "+`inject = ["six"]`)
 		if got := summary(h.apply(g)); got != "pipx_package.cow:update" {
 			t.Fatalf("got %s", got)
 		}
 		if got := pipxRecorded(h, venv); got != "pycowsay==0.0.0.1 0.0.0.1 six" || pipxIncludesDeps(h, venv) || pipxSix(h, venv) != "1.16.0" {
 			t.Fatalf("recorded as %q, include_deps %v, six %s", got, pipxIncludesDeps(h, venv), pipxSix(h, venv))
 		}
-		if got := h.as("tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") || pipxBuilt(h, venv) != built {
+		if got := h.as("tend-tester", "~/.local/bin/pycowsay moo"); !strings.Contains(got, "moo") || pipxBuilt(h, venv) != built {
 			t.Fatalf("pycowsay: %q, built for %s", got, pipxBuilt(h, venv))
 		}
 	})
@@ -1181,24 +1313,23 @@ func TestPipxPackageAdoptedReinstallKeeps(t *testing.T) {
 // An adopted application installed with extras ("name[extra]"): a new
 // version keeps them.
 func TestPipxPackageAdoptedExtras(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		pipxWheels(h)
 		const links = "/var/tmp/tend-pipx-extras"
 		h.fixture("mkdir -p "+links+" && cp "+pipxWheelPath("tend-pipx-test", "1.0")+" "+links+"/ && chmod -R a+rX "+links, "rm -rf "+links)
-		// tester's pip.conf goes with tester's home.
-		h.sh(`mkdir -p /home/tester/.config/pip && printf '[global]\nfind-links = ` + links + `\n' > /home/tester/.config/pip/pip.conf && chown -R tester: /home/tester/.config`)
-		h.fixture(pipxBy(h, "tester", "install 'tend-pipx-test[x]'"), "")
-		venv := pipxVenvOf(h, "/home/tester", "tend-pipx-test")
+		pipxConf(h, "find-links = "+links, `find-links = ["`+links+`"]`)
+		h.fixture(pipxBy(h, "tend-tester", "install 'tend-pipx-test[x]'"), "")
+		venv := pipxVenvOf(h, h.home("tend-tester"), "tend-pipx-test")
 		if got := pipxRecorded(h, venv); got != "tend-pipx-test[x] 1.0" {
 			t.Fatalf("fixture: %q", got)
 		}
 		h.sh("cp " + pipxWheelPath("tend-pipx-test", "2.0") + " " + links + "/ && chmod a+r " + links + "/*")
-		g := h.graph(`
+		g := pipxGraph(h, `
 pipx_package "t" {
   name    = "tend-pipx-test"
-  user    = "tester"
+  user    = "tend-tester"
   version = "2.0"
 }`)
 		if got := summary(h.apply(g)); got != "pipx_package.t:create(adopt)" {
@@ -1216,7 +1347,7 @@ pipx_package "t" {
 func TestPipxPackageKeepsPython(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		other := "python3.12"
 		switch {
 		case pipxEL(h, "8", "9"):
@@ -1227,20 +1358,20 @@ func TestPipxPackageKeepsPython(t *testing.T) {
 		// Undone: TestUvToolEveryUser needs a host without python3.11.
 		h.fixture("dnf install -y -q "+other+" >/dev/null", "dnf remove -y -q "+other+" >/dev/null")
 		want := strings.TrimSpace(h.sh(other + ` -c 'import sys; print("%d.%d" % sys.version_info[:2])'`))
-		h.fixture(pipxBy(h, "tester", "install --python "+other+" pycowsay==0.0.0.1"), "")
-		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
+		h.fixture(pipxBy(h, "tend-tester", "install --python "+other+" pycowsay==0.0.0.1"), "")
+		venv := pipxVenvOf(h, h.home("tend-tester"), "pycowsay")
 		if got := pipxBuilt(h, venv); got != want {
 			t.Fatalf("fixture built for %s, not %s", got, want)
 		}
-		g := pipxCow(h, `user = "tester"`+"\n  "+`version = "0.0.0.2"`)
+		g := pipxCow(h, `user = "tend-tester"`+"\n  "+`version = "0.0.0.2"`)
 		if got := summary(h.apply(g)); got != "pipx_package.cow:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
 		if got := pipxBuilt(h, venv); got != want {
 			t.Fatalf("adopted: built for %s, not %s", got, want)
 		}
-		h.sh("rm /home/tester/.local/bin/pycowsay")
-		pipxDrift(h, h.plan(g), "pipx_package.cow", "problems", []string{"/home/tester/.local/bin/pycowsay is missing"})
+		h.sh("rm /home/tend-tester/.local/bin/pycowsay")
+		pipxDrift(h, h.plan(g), "pipx_package.cow", "problems", []string{"/home/tend-tester/.local/bin/pycowsay is missing"})
 		h.apply(g)
 		if got := pipxBuilt(h, venv); got != want {
 			t.Fatalf("repaired: built for %s, not %s", got, want)
@@ -1252,21 +1383,20 @@ func TestPipxPackageKeepsPython(t *testing.T) {
 // sets neither. When that can no longer be installed, the application
 // stays as it was, and the error says which attribute to set.
 func TestPipxPackageKeptUnavailable(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		pipxWheels(h)
 		const links = "/var/tmp/tend-pipx-kept"
 		h.fixture("mkdir -p "+links+" && cp "+pipxWheelPath("tend-pipx-test", "1.0")+" "+links+"/ && chmod -R a+rX "+links, "rm -rf "+links)
-		// tester's pip.conf goes with tester's home.
-		h.sh(`mkdir -p /home/tester/.config/pip && printf '[global]\nfind-links = ` + links + `\n' > /home/tester/.config/pip/pip.conf && chown -R tester: /home/tester/.config`)
-		venv := pipxVenvOf(h, "/home/tester", "tend-pipx-test")
+		pipxConf(h, "find-links = "+links, `find-links = ["`+links+`"]`)
+		venv := pipxVenvOf(h, h.home("tend-tester"), "tend-pipx-test")
 		cfg := func(extra string) *graph.Graph {
-			return h.graph(`
+			return pipxGraph(h, `
 pipx_package "t" {
   name = "tend-pipx-test"
-  user = "tester"
-  ` + extra + `
+  user = "tend-tester"
+  `+extra+`
 }`)
 		}
 		fails := func(g *graph.Graph, want string) {
@@ -1288,24 +1418,24 @@ pipx_package "t" {
 			t.Fatalf("recorded: %q", got)
 		}
 		h.sh("rm " + links + "/* && cp " + pipxWheelPath("tend-pipx-test", "2.0") + " " + links + "/ && chmod a+r " + links + "/*")
-		h.sh("ln -sfn /nonexistent " + venv + "/bin/python")
+		h.sh("ln -sfn /nonexistent " + quote(venv+"/bin/python"))
 		fails(cfg(""), "a reinstall keeps the version installed, 1.0: set version to install another")
 		h.apply(cfg(`version = "2.0"`))
-		if got := h.as("tester", "~/.local/bin/tend-pipx-test"); got != "tend-pipx-test 2.0\n" {
+		if got := h.as("tend-tester", "~/.local/bin/tend-pipx-test"); got != "tend-pipx-test 2.0\n" {
 			t.Fatalf("tend-pipx-test: %q", got)
 		}
 		h.apply(h.graph(""))
 
 		// The wheel a person installed it from has gone.
-		h.fixture("cp "+pipxWheelPath("tend-pipx-test", "1.0")+" /var/tmp/ && "+pipxBy(h, "tester", "install /var/tmp/tend_pipx_test-1.0-py3-none-any.whl"),
+		h.fixture("cp "+pipxWheelPath("tend-pipx-test", "1.0")+" /var/tmp/ && "+pipxBy(h, "tend-tester", "install /var/tmp/tend_pipx_test-1.0-py3-none-any.whl"),
 			"rm -f /var/tmp/tend_pipx_test-1.0-py3-none-any.whl")
 		if got := summary(h.apply(cfg(""))); got != "pipx_package.t:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
 		h.sh("rm /var/tmp/tend_pipx_test-1.0-py3-none-any.whl")
-		fails(cfg("include_deps = true"), "a reinstall keeps the source pipx recorded, /var/tmp/tend_pipx_test-1.0-py3-none-any.whl: set source to install from another")
+		fails(cfg("include_deps = true"), "a reinstall keeps the source pipx recorded, "+pipxRecordedPath(h, "/var/tmp/tend_pipx_test-1.0-py3-none-any.whl")+": set source to install from another")
 		h.apply(cfg("include_deps = true\n  " + `source = "` + pipxWheelPath("tend-pipx-test", "2.0") + `"`))
-		if got := h.as("tester", "~/.local/bin/tend-pipx-test"); got != "tend-pipx-test 2.0\n" {
+		if got := h.as("tend-tester", "~/.local/bin/tend-pipx-test"); got != "tend-pipx-test 2.0\n" {
 			t.Fatalf("tend-pipx-test: %q", got)
 		}
 	})
@@ -1314,31 +1444,32 @@ pipx_package "t" {
 // A person's own links to commands in the environment, which pipx did not
 // make, survive a reinstall, as long as what they lead to does.
 func TestPipxPackageKeepsOwnLinks(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
+		s := mainScope(h)
 		pipxWheels(h)
 		pipxOptHome(h)
 		cfg := func(deps bool, inject string) *graph.Graph {
-			return h.graph(`
+			return pipxGraph(h, `
 pipx_package "d" {
   name         = "tend-pipx-dep"
-  source       = "` + pipxWheelPath("tend-pipx-dep", "1.0") + `"
-  include_deps = ` + strconv.FormatBool(deps) + `
-  inject       = [` + inject + `]
+  source       = "`+pipxWheelPath("tend-pipx-dep", "1.0")+`"
+  include_deps = `+strconv.FormatBool(deps)+`
+  inject       = [`+inject+`]`+s.attr()+`
 }`)
 		}
 		h.apply(cfg(false, `"typing-extensions"`))
-		const bin = "/opt/pipx/venvs/tend-pipx-dep/bin/"
+		bin := pipxVenv(s, "tend-pipx-dep") + "/bin/"
 		// A dependency's command under its own name, and under another; one
 		// to a file the reinstall does not bring back.
-		h.fixture("touch "+bin+"tend-byhand && ln -s "+bin+"pycowsay /usr/local/bin/pycowsay && ln -s "+bin+"pycowsay /usr/local/bin/tend-cow && ln -s "+bin+"tend-byhand /usr/local/bin/tend-byhand",
-			"rm -f /usr/local/bin/pycowsay /usr/local/bin/tend-cow /usr/local/bin/tend-byhand")
+		h.fixture("touch "+quote(bin+"tend-byhand")+" && ln -s "+quote(bin+"pycowsay")+" "+s.bin+"/pycowsay && ln -s "+quote(bin+"pycowsay")+" "+s.bin+"/tend-cow && ln -s "+quote(bin+"tend-byhand")+" "+s.bin+"/tend-byhand",
+			"rm -f "+s.bin+"/pycowsay "+s.bin+"/tend-cow "+s.bin+"/tend-byhand")
 		if p := h.plan(cfg(false, `"typing-extensions"`)); !p.Empty() || p.HasDrift() {
 			t.Fatalf("links by hand: %s", summary(p))
 		}
 		links := func() string {
 			t.Helper()
-			return h.sh("for l in pycowsay tend-cow tend-byhand; do readlink /usr/local/bin/$l || echo none; done")
+			return h.sh("for l in pycowsay tend-cow tend-byhand; do readlink " + s.bin + "/$l || echo none; done")
 		}
 
 		// Dropping an injected package reinstalls it.
@@ -1349,13 +1480,13 @@ pipx_package "d" {
 		if got := links(); got != bin+"pycowsay\n"+bin+"pycowsay\nnone\n" {
 			t.Fatalf("after a reinstall: %q, logs %q", got, logs)
 		}
-		if got := h.sh("/usr/local/bin/tend-cow moo"); !strings.Contains(got, "moo") {
+		if got := s.run(s.bin + "/tend-cow moo"); !strings.Contains(got, "moo") {
 			t.Fatalf("tend-cow: %q", got)
 		}
-		if want := "not linking /usr/local/bin/tend-byhand again: " + bin + "tend-byhand is gone"; !slices.Contains(logs, want) {
+		if want := "not linking " + s.bin + "/tend-byhand again: " + bin + "tend-byhand is gone"; !slices.Contains(logs, want) {
 			t.Fatalf("logs %q, want %q", logs, want)
 		}
-		pipxLabels(h, "/usr/local/bin/pycowsay", "/usr/local/bin/tend-cow")
+		pipxLabels(h, s.bin+"/pycowsay", s.bin+"/tend-cow")
 
 		// With include_deps pycowsay is pipx's link, and goes without it.
 		h.apply(cfg(true, ""))
@@ -1369,19 +1500,19 @@ pipx_package "d" {
 // An attribute the lifecycle ignores keeps what was done to it by hand
 // when a reinstall, or an inject, is for another one.
 func TestPipxPackageIgnored(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		pipxWheels(h)
 		cfg := func(name, ignore, attrs string) *graph.Graph {
-			return h.graph(`
+			return pipxGraph(h, `
 pipx_package "t" {
-  name = "` + name + `"
-  user = "tester"
-  ` + attrs + `
+  name = "`+name+`"
+  user = "tend-tester"
+  `+attrs+`
 
   lifecycle {
-    ignore_changes = ["` + ignore + `"]
+    ignore_changes = ["`+ignore+`"]
   }
 }`)
 		}
@@ -1404,14 +1535,15 @@ pipx_package "t" {
 				t.Fatalf("recorded: %q, include_deps %v; want %q, %v", got, pipxIncludesDeps(h, venv), want, deps)
 			}
 		}
-		cow := pipxVenvOf(h, "/home/tester", "pycowsay")
-		dep := pipxVenvOf(h, "/home/tester", "tend-pipx-dep")
-		test := pipxVenvOf(h, "/home/tester", "tend-pipx-test")
+		script := h.home("tend-tester") + "/.local/bin/pycowsay"
+		cow := pipxVenvOf(h, h.home("tend-tester"), "pycowsay")
+		dep := pipxVenvOf(h, h.home("tend-tester"), "tend-pipx-dep")
+		test := pipxVenvOf(h, h.home("tend-tester"), "tend-pipx-test")
 
 		// The version: include_deps reinstalls at the one by hand, and
 		// injecting leaves it. Changed in the config, it is installed.
 		byHand(cfg("pycowsay", "version", `version = "0.0.0.1"`),
-			pipxBy(h, "tester", "install --force pycowsay==0.0.0.2"),
+			pipxBy(h, "tend-tester", "install --force pycowsay==0.0.0.2"),
 			cfg("pycowsay", "version", `version = "0.0.0.1"`+"\n  include_deps = true"))
 		recorded(cow, "pycowsay==0.0.0.2 0.0.0.2", true)
 		h.apply(cfg("pycowsay", "version", `version = "0.0.0.1"`+"\n  include_deps = true\n  "+`inject = ["six"]`))
@@ -1421,27 +1553,27 @@ pipx_package "t" {
 
 		// What is injected: a new version keeps it.
 		byHand(cfg("pycowsay", "inject", `version = "0.0.0.1"`+"\n  "+`inject = ["six"]`),
-			pipxBy(h, "tester", "inject pycowsay typing-extensions"),
+			pipxBy(h, "tend-tester", "inject pycowsay typing-extensions"),
 			cfg("pycowsay", "inject", `version = "0.0.0.2"`+"\n  "+`inject = ["six"]`))
 		recorded(cow, "pycowsay==0.0.0.2 0.0.0.2 six typing-extensions", false)
 
 		// A script a person put at the command: a new version leaves it.
 		byHand(cfg("pycowsay", "problems", `version = "0.0.0.2"`+"\n  "+`inject = ["six", "typing-extensions"]`),
-			`rm /home/tester/.local/bin/pycowsay && printf '#!/bin/sh\necho mine\n' > /home/tester/.local/bin/pycowsay`,
+			"rm "+script+` && printf '#!/bin/sh\necho mine\n' > `+script,
 			cfg("pycowsay", "problems", `version = "0.0.0.1"`+"\n  "+`inject = ["six", "typing-extensions"]`))
 		recorded(cow, "pycowsay==0.0.0.1 0.0.0.1 six typing-extensions", false)
-		if got := h.sh("cat /home/tester/.local/bin/pycowsay"); !strings.Contains(got, "echo mine") {
+		if got := h.sh("cat " + script); !strings.Contains(got, "echo mine") {
 			t.Fatalf("the script: %q", got)
 		}
-		h.sh("rm /home/tester/.local/bin/pycowsay")
+		h.sh("rm " + script)
 		h.apply(h.graph(""))
 
 		// The source: another wheel, and the version it holds.
 		one, two := pipxWheelPath("tend-pipx-test", "1.0"), pipxWheelPath("tend-pipx-test", "2.0")
 		byHand(cfg("tend-pipx-test", "source", `source = "`+one+`"`),
-			pipxBy(h, "tester", "install --force "+two),
+			pipxBy(h, "tend-tester", "install --force "+two),
 			cfg("tend-pipx-test", "source", `source = "`+one+`"`+"\n  include_deps = true"))
-		recorded(test, two+" 2.0", true)
+		recorded(test, pipxRecordedPath(h, two)+" 2.0", true)
 		h.apply(h.graph(""))
 
 		// Its dependencies' commands: another source keeps them linked.
@@ -1450,10 +1582,10 @@ pipx_package "t" {
 		h.fixture("mkdir -p "+other+" && cp "+wheel+" "+other+"/ && chmod -R a+rX "+other, "rm -rf "+other)
 		moved := strings.Replace(wheel, pipxWheelDir, other, 1)
 		byHand(cfg("tend-pipx-dep", "include_deps", `source = "`+wheel+`"`),
-			pipxBy(h, "tester", "install --force --include-deps "+wheel),
+			pipxBy(h, "tend-tester", "install --force --include-deps "+wheel),
 			cfg("tend-pipx-dep", "include_deps", `source = "`+moved+`"`))
-		recorded(dep, moved+" 1.0", true)
-		if got := h.sh("readlink /home/tester/.local/bin/pycowsay"); got != dep+"/bin/pycowsay\n" {
+		recorded(dep, pipxRecordedPath(h, moved)+" 1.0", true)
+		if got := h.sh("readlink " + script); got != dep+"/bin/pycowsay\n" {
 			t.Fatalf("dependency's command: %q", got)
 		}
 	})
@@ -1464,7 +1596,7 @@ pipx_package "t" {
 func TestPipxPackageIgnoredPython(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		other, spec := "python3.12", "python3"
 		switch {
 		case pipxEL(h, "8", "9"):
@@ -1475,7 +1607,7 @@ func TestPipxPackageIgnoredPython(t *testing.T) {
 		// Undone: TestUvToolEveryUser needs a host without python3.11.
 		h.fixture("dnf install -y -q "+other+" >/dev/null", "dnf remove -y -q "+other+" >/dev/null")
 		cfg := func(version string) *graph.Graph {
-			return pipxCow(h, `user = "tester"
+			return pipxCow(h, `user = "tend-tester"
   python  = "`+spec+`"
   version = "`+version+`"
   lifecycle {
@@ -1483,8 +1615,8 @@ func TestPipxPackageIgnoredPython(t *testing.T) {
   }`)
 		}
 		h.apply(cfg("0.0.0.1"))
-		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
-		h.sh(pipxBy(h, "tester", "reinstall --python "+other+" pycowsay"))
+		venv := pipxVenvOf(h, h.home("tend-tester"), "pycowsay")
+		h.sh(pipxBy(h, "tend-tester", "reinstall --python "+other+" pycowsay"))
 		want := pipxBuilt(h, venv)
 		if "python"+want != other {
 			t.Fatalf("fixture built for %s, not %s", want, other)
@@ -1505,7 +1637,7 @@ func TestPipxPackageIgnoredPython(t *testing.T) {
 func TestPipxPackageIgnoredPythonChangedSince(t *testing.T) {
 	onHosts(t, rhelHosts, func(t *testing.T, h *host) {
 		pipxTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		first, other := "python3", "python3.12"
 		switch {
 		case pipxEL(h, "8", "9"):
@@ -1520,19 +1652,19 @@ func TestPipxPackageIgnoredPythonChangedSince(t *testing.T) {
 			return "printf '#!/bin/sh\\nexec /usr/bin/" + to + " \"$@\"\\n' > " + python + " && chmod 755 " + python
 		}
 		h.fixture("true", "rm -f "+python+" "+changed)
-		venv := pipxVenvOf(h, "/home/tester", "pycowsay")
+		venv := pipxVenvOf(h, h.home("tend-tester"), "pycowsay")
 		for _, tc := range []struct{ attrs, recorded string }{
 			{`version = "0.0.0.1"` + "\n  " + `inject = ["six"]`, "pycowsay==0.0.0.1 0.0.0.1 six"},
 			{`version = "0.0.0.2"`, "pycowsay==0.0.0.2 0.0.0.2"},
 		} {
 			cfg := func(before, after, attrs string) *graph.Graph {
-				return h.graph(before + `
+				return pipxGraph(h, before+`
 pipx_package "cow" {
   name       = "pycowsay"
-  user       = "tester"
-  python     = "` + python + `"
-  depends_on = [` + after + `]
-  ` + attrs + `
+  user       = "tend-tester"
+  python     = "`+python+`"
+  depends_on = [`+after+`]
+  `+attrs+`
   lifecycle {
     ignore_changes = ["python"]
   }

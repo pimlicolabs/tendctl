@@ -107,20 +107,6 @@ func TestDownloadAdoptsPinnedContent(t *testing.T) {
 	r.change(r.plan("a forgotten checksum", r.config("/2", "/1", "")), "url "+r.url+"/1 -> "+r.url+"/2")
 }
 
-// forgetURL makes the record that of an older tend, which did not observe the
-// URL of a pinned download.
-func (w *watched) forgetURL() {
-	w.t.Helper()
-	st, err := w.e.Store.Load()
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	delete(st.Resources["download.x"].Observed, "url")
-	if err := w.e.Store.Save(st); err != nil {
-		w.t.Fatal(err)
-	}
-}
-
 func TestDownloadRecordedWithoutItsURL(t *testing.T) {
 	r := servesReleases(t)
 	src := r.config("/1", "/1", "")

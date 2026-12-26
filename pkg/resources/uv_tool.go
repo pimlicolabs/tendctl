@@ -108,8 +108,10 @@ type uvToolImpl struct{}
 
 // UvTool manages a Python application installed with uv tool install.
 var UvTool = resource.Define[UvToolSpec, uvToolObserved, struct{}]("uv_tool",
-	"A Python application installed with uv tool install, in its own environment: for one user, as them, in ~/.local/share/uv/tools/<name> with its executables in ~/.local/bin, which login shells on both families put on PATH; or for every user, as root, in /opt/uv/tools/<name> with its executables in /usr/local/bin. Needs uv 0.9.2 or later on PATH first. The environment's Python follows uv's rules and the host's uv config, unless python asks for a version. A change in triggered_by reinstalls it. Removing it uninstalls the tool.",
+	"A Python application installed with uv tool install, in its own environment: for one user, as them, in ~/.local/share/uv/tools/<name> with its executables in ~/.local/bin, which login shells on Linux put on PATH; or for every user, as root, in /opt/uv/tools/<name> with its executables in /usr/local/bin. Needs uv 0.9.2 or later on PATH first. On a Mac, set user: root does not run what Homebrew installs, and no shell has ~/.local/bin on PATH by itself. The environment's Python follows uv's rules and the host's uv config, unless python asks for a version. A change in triggered_by reinstalls it. Removing it uninstalls the tool.",
 	false, uvToolImpl{})
+
+func (uvToolImpl) Systems() []string { return linuxAndMacOS }
 
 func (uvToolImpl) ID(s *UvToolSpec) string {
 	if s.User != "" {
@@ -367,7 +369,7 @@ func (uvToolImpl) Read(c *resource.Ctx, s *UvToolSpec) (uvToolObserved, bool, er
 	if err != nil || !ok {
 		return uvToolObserved{}, false, err
 	}
-	v, err := uvVersion(c)
+	v, err := uvVersion(c, sc)
 	if resource.CommandMissing(err) {
 		// The same apply may install uv. A tool that is there already, by
 		// its receipt, is still not tend's.
@@ -380,7 +382,7 @@ func (uvToolImpl) Read(c *resource.Ctx, s *UvToolSpec) (uvToolObserved, bool, er
 	if err != nil {
 		return uvToolObserved{}, false, err
 	}
-	if err := requireVersion(c, "uv", v, uvMinVersion, "uv_tool"); err != nil {
+	if err := requireVersion("uv", v, uvMinVersion, "uv_tool"); err != nil {
 		return uvToolObserved{}, false, err
 	}
 	t, listed, err := listUvTool(c, sc, s.Name)
@@ -551,7 +553,7 @@ func (impl uvToolImpl) Create(c *resource.Ctx, s *UvToolSpec, existing *uvToolOb
 	if err != nil {
 		return struct{}{}, err
 	}
-	if err := checkUv(c, uvMinVersion, "uv_tool"); err != nil {
+	if err := checkUv(c, sc, uvMinVersion, "uv_tool"); err != nil {
 		return struct{}{}, err
 	}
 	// A failed install leaves nothing: uv removes the environment it was
@@ -580,7 +582,7 @@ func (uvToolImpl) Update(c *resource.Ctx, s *UvToolSpec, current uvToolObserved,
 	if err != nil {
 		return err
 	}
-	if err := checkUv(c, uvMinVersion, "uv_tool"); err != nil {
+	if err := checkUv(c, sc, uvMinVersion, "uv_tool"); err != nil {
 		return err
 	}
 	t, listed, err := listUvToolReceipt(c, sc, s.Name)
@@ -605,7 +607,7 @@ func (uvToolImpl) Trigger(c *resource.Ctx, s *UvToolSpec) error {
 	if err != nil {
 		return err
 	}
-	if err := checkUv(c, uvMinVersion, "uv_tool"); err != nil {
+	if err := checkUv(c, sc, uvMinVersion, "uv_tool"); err != nil {
 		return err
 	}
 	t, listed, err := listUvToolReceipt(c, sc, s.Name)
@@ -724,10 +726,10 @@ func (impl uvToolImpl) Delete(c *resource.Ctx, s *UvToolSpec, _ struct{}) error 
 	if err != nil || fi == nil {
 		return err
 	}
-	if err := checkUv(c, uvMinVersion, "uv_tool"); err != nil {
-		if errors.Is(err, errUvMissing) {
-			return fmt.Errorf("uv is needed to remove uv_tool %q: remove it before uv (depends_on), or forget it with a removed block (on_remove = \"forget\")", impl.ID(s))
-		}
+	if _, err := uvVersion(c, sc); resource.CommandMissing(err) {
+		return fmt.Errorf("uv is needed to remove uv_tool %q: remove it before uv (depends_on), or forget it with a removed block (on_remove = \"forget\")", impl.ID(s))
+	}
+	if err := checkUv(c, sc, uvMinVersion, "uv_tool"); err != nil {
 		return err
 	}
 	t, listed, err := listUvTool(c, sc, s.Name)

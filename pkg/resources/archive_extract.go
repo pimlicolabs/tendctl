@@ -14,6 +14,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -23,6 +25,8 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/ulikunitz/xz"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 // Names tend keeps for itself in a directory it extracts into: the new
@@ -345,7 +349,7 @@ func entryPath(name string, strip int) (rel string, ok bool, err error) {
 	if len(parts) == 0 {
 		return "", false, nil
 	}
-	if parts[0] == scratchName || parts[0] == asideName {
+	if resource.SameName(parts[0], scratchName) || resource.SameName(parts[0], asideName) {
 		return "", false, fmt.Errorf("entry %q uses %s, a name tend keeps for itself", name, parts[0])
 	}
 	return strings.Join(parts, "/"), true, nil
@@ -360,6 +364,9 @@ type extraction struct {
 	uid, gid int
 	// types maps each path made to "dir", "file" or "symlink".
 	types map[string]string
+	// names maps each resource.PathKey to the path that the archive has for it
+	// first: on macOS, README and readme are one file.
+	names map[string]string
 	// sums holds files' SHA-256, hashed while they were written.
 	sums map[string]string
 	// dirModes holds directories' modes, set once their entries are in.
@@ -399,7 +406,7 @@ func extract(s *ArchiveSpec, dst *os.Root) (*archiveManifest, error) {
 	defer ar.close()
 
 	x := &extraction{root: dst, source: s.Source, strip: s.StripComponents, uid: uid, gid: gid,
-		types: map[string]string{}, sums: map[string]string{}, dirModes: map[string]fs.FileMode{}}
+		types: map[string]string{}, names: map[string]string{}, sums: map[string]string{}, dirModes: map[string]fs.FileMode{}}
 	for {
 		e, err := ar.next()
 		if errors.Is(err, io.EOF) {
@@ -489,6 +496,22 @@ func (x *extraction) lstat(rel string) (extracted, error) {
 	return e, nil
 }
 
+// named is rel as the archive spells its names first.
+func (x *extraction) named(rel string) string {
+	if x.types[rel] != "" {
+		return rel
+	}
+	if dir, name := path.Split(rel); dir != "" {
+		rel = path.Join(x.named(strings.TrimSuffix(dir, "/")), name)
+	}
+	key := resource.PathKey(filepath.Join(x.root.Name(), rel))
+	if first, ok := x.names[key]; ok {
+		return first
+	}
+	x.names[key] = rel
+	return rel
+}
+
 // add extracts one entry.
 func (x *extraction) add(e archiveEntry) error {
 	rel, ok, err := entryPath(e.name, x.strip)
@@ -498,6 +521,7 @@ func (x *extraction) add(e archiveEntry) error {
 	if !ok {
 		return nil
 	}
+	rel = x.named(rel)
 	// Ancestors are directories this extraction made; missing ones are
 	// made, as tar makes them.
 	for i, c := range rel {
@@ -543,6 +567,7 @@ func (x *extraction) add(e archiveEntry) error {
 		return x.root.Lchown(rel, x.uid, x.gid)
 	case kindHardlink:
 		target, ok, err := entryPath(e.link, x.strip)
+		target = x.named(target)
 		if err != nil || !ok || x.types[target] != "file" {
 			return fmt.Errorf("%s: entry %q links to %q, which is not an earlier file", x.source, e.name, e.link)
 		}

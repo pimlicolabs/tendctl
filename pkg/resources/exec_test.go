@@ -90,7 +90,7 @@ func TestExecScript(t *testing.T) {
 	c := &resource.Ctx{Context: t.Context()}
 	out := filepath.Join(t.TempDir(), "out")
 	s := &ExecSpec{User: me.Username, Env: map[string]string{"OUT": out}, Command: `#!/bin/sh -e
-printf '%s\n' "$0" "$(stat -c %a "$(dirname "$0")")" > "$OUT"
+printf '%s\n' "$0" "$(ls -ld "$(dirname "$0")" | cut -c 1-10)" > "$OUT"
 false
 echo not reached >> "$OUT"
 `}
@@ -102,7 +102,7 @@ echo not reached >> "$OUT"
 		t.Fatal(err)
 	}
 	script, mode, _ := strings.Cut(string(got), "\n")
-	if mode != "700\n" {
+	if mode != "drwx------\n" {
 		t.Errorf("got %q", got)
 	}
 	if _, err := os.Stat(filepath.Dir(script)); !os.IsNotExist(err) {

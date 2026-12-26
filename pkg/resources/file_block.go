@@ -89,6 +89,8 @@ var FileBlock = resource.Define[FileBlockSpec, fileBlockObserved, placed]("file_
 	"A block of lines in a text file, between a begin and an end marker line; the rest of the file is left alone, so packages and people can edit it too. Removing it deletes the block and its markers from the file they were put in. When a symlink on the path is moved to another file, the next apply puts the block there too, and tend no longer cleans up the file the link led to before.",
 	false, fileBlockImpl{})
 
+func (fileBlockImpl) Systems() []string { return linuxAndMacOS }
+
 func (fileBlockImpl) ID(s *FileBlockSpec) string { return s.Path + ": " + s.Marker }
 
 func (fileBlockImpl) EditedFile(s *FileBlockSpec) string { return s.Path }

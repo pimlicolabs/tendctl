@@ -7,11 +7,13 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/pimlicolabs/tendctl/pkg/nss"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -53,7 +55,13 @@ func loginUser() string {
 // entries have. Not there (getent exits 2): exists false, no error. An
 // entry with another field count, or whose first field is not key, is an
 // error.
+//
+// macOS has no getent, and none of the shadow databases: its entries are
+// systemEntry's.
 func getentEntry(c *resource.Ctx, db, key string, fields int) (f []string, exists bool, err error) {
+	if !nss.HasGetent {
+		return systemEntry(db, key)
+	}
 	out, err := c.Exec("getent", db, key)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 2 {
@@ -67,6 +75,34 @@ func getentEntry(c *resource.Ctx, db, key string, fields int) (f []string, exist
 		return nil, false, c.Misread("getent", err)
 	}
 	return f, true, nil
+}
+
+// systemEntry is getentEntry on macOS, where os/user asks the system, which
+// knows the accounts of directory services too. The shell of a user and the
+// members of a group are empty: os/user does not tell them, and only the types
+// user and group, which are Linux's, read them.
+func systemEntry(db, key string) (f []string, exists bool, err error) {
+	switch db {
+	case "passwd":
+		u, err := nss.Lookup(key)
+		if errors.As(err, new(user.UnknownUserError)) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		return []string{u.Username, "*", u.Uid, u.Gid, u.Name, u.HomeDir, ""}, true, nil
+	case "group":
+		g, err := nss.LookupGroup(key)
+		if errors.As(err, new(user.UnknownGroupError)) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		return []string{g.Name, "*", g.Gid, ""}, true, nil
+	}
+	return nil, false, fmt.Errorf("macOS has no %s database", db)
 }
 
 // parseEntry is getentEntry's pure part: out is getent's output, one line.

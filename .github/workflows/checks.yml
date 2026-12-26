@@ -20,6 +20,9 @@ jobs:
       - name: Build for macOS
         # Programs that drive tend from a laptop, like perch, embed these packages.
         run: GOOS=darwin go build ./...
+      - name: Lint for macOS
+        # The vet also compiles the tests, which the build does not.
+        run: GOOS=darwin go vet ./...
       - name: Unit tests
         run: go test ./...
 

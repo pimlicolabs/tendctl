@@ -21,13 +21,19 @@ type DirectorySpec struct {
 	Path           string   `hcl:"path" json:"path" doc:"Absolute path of the directory. Missing parents are created with mode 0755 and the directory's owner and group, and are left in place when the directory is removed."`
 	Mode           string   `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0755\"."`
 	Owner          string   `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
-	Group          string   `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
+	Group          string   `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\", on macOS \"wheel\"."`
 	PurgeUnmanaged bool     `hcl:"purge_unmanaged,optional" json:"purge_unmanaged,omitempty" doc:"Delete every entry in the directory that no resource manages: no file, directory or symlink is at it, and no other resource edits or writes it."`
 	PurgeExclude   []string `hcl:"purge_exclude,optional" json:"purge_exclude,omitempty" doc:"Entries purge_unmanaged keeps although no resource manages them, such as the __pycache__ a Python program writes beside its modules: names, or patterns over names as fileset takes them (*, ?, [abc], {a,b}). They are not shown as unmanaged. Omit it to purge every unmanaged entry."`
 	// Attributes has no omitempty: null (not managed) and [] (none set)
 	// differ.
-	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags, as chattr sets them: any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The directory has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the directory, then sets them again, and to remove it. No path tend manages may be inside an immutable or append-only directory."`
+	Attributes []string `hcl:"attributes,optional" json:"attributes" doc:"Inode flags of Linux, as chattr sets them (macOS has none of them): any of \"immutable\", \"append_only\", \"nodump\" and \"noatime\". The directory has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and append_only to change the directory, then sets them again, and to remove it. No path tend manages may be inside an immutable or append-only directory."`
 	Absent     bool     `hcl:"absent,optional" json:"absent,omitempty" doc:"Make sure no directory is at path: one that is there is deleted with everything in it, whoever made it, and again if it comes back, but never before a plan has listed what is in it: one that comes during an apply is deleted by the next. The plan fails for / and for a directory that holds tend's own state, and when another resource manages something in the directory. An apply fails while a file system is mounted in it. A file or symbolic link at path is an error. Removing the resource then changes nothing."`
+}
+
+func (s *DirectorySpec) HostDefaults(family string) {
+	if s.Group == "" && !s.Absent {
+		s.Group = defaultGroup(family)
+	}
 }
 
 func (s *DirectorySpec) Normalize() error {
@@ -85,6 +91,8 @@ var Directory = resource.Define[DirectorySpec, dirObserved, placed]("directory",
 	"A directory: its permissions, its ownership and, optionally, exactly what it holds. Removing it deletes the directory with everything in it, except what other resources in the config manage, such as an archive at the same path, what the same apply forgets, and the directories that hold either. That fails while a file system is mounted in it, unless a mount in the config mounts it. Use lifecycle { on_remove = \"forget\" } for directories that hold data.",
 	true, dirImpl{})
 
+func (dirImpl) Systems() []string { return linuxAndMacOS }
+
 func (dirImpl) ID(s *DirectorySpec) string { return s.Path }
 
 func (dirImpl) Absent(s *DirectorySpec) bool { return s.Absent }
@@ -92,6 +100,11 @@ func (dirImpl) Absent(s *DirectorySpec) bool { return s.Absent }
 func (dirImpl) DeletesTree() {}
 
 func (dirImpl) Read(c *resource.Ctx, s *DirectorySpec) (dirObserved, bool, error) {
+	if s.Attributes != nil {
+		if err := attributesWork(); err != nil {
+			return dirObserved{}, false, err
+		}
+	}
 	if s.Absent {
 		e, fi, err := unwanted(s.Path, aDirectory)
 		if err != nil || e == nil {
@@ -295,10 +308,6 @@ func removeEmpty(path string) error {
 	return e.removeEmpty()
 }
 
-func (e *entry) removeEmpty() error {
-	return named(unix.Unlinkat(int(e.dir.Fd()), e.name, unix.AT_REMOVEDIR), e.path)
-}
-
 // mkdirParents creates path and its missing parents; the parents get mode
 // 0755 and m's owner and group, so a directory in a home directory does not
 // leave root-owned parents behind. convergeDir sets path's own metadata.
@@ -358,8 +367,12 @@ func (e *entry) applyDirMeta(d *os.File, m meta) error {
 	if err := refuseLockedFile(d); err != nil {
 		return err
 	}
-	if err := e.dropOthersACLs(d, uid); err != nil {
+	if keep, err := e.keepsACLs(d, uid); err != nil {
 		return err
+	} else if !keep {
+		if err := ownWithoutACLs(d, uid); err != nil {
+			return err
+		}
 	}
 	return applyMeta(d, m)
 }
@@ -374,7 +387,11 @@ func (e *entry) refuseGiveDir(d *os.File, uid, gid int) error {
 	if err := unix.Fstat(int(d.Fd()), &st); err != nil {
 		return &fs.PathError{Op: "fstat", Path: e.path, Err: err}
 	}
-	if int(st.Uid) == uid || mayRead(st, uid, accountGroups(uid, gid)) {
+	denied, err := aclDeniesRead(d)
+	if err != nil {
+		return err
+	}
+	if int(st.Uid) == uid || !denied && mayRead(st, uid, accountGroups(uid, gid)) {
 		return nil
 	}
 	empty, err := isEmpty(d)

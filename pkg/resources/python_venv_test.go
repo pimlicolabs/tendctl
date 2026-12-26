@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -191,6 +192,33 @@ func TestSetSystemSite(t *testing.T) {
 	}
 }
 
+// A user can hard-link a file of root's into their environment, so one with
+// another link is neither read nor written there.
+func TestVenvCfgHardLink(t *testing.T) {
+	const secret = "home = /secret\nversion = 3.12.3\n"
+	venv, victim := t.TempDir(), filepath.Join(t.TempDir(), "victim")
+	if os.Getuid() == 0 {
+		must(t, os.Chown(venv, walkUID, walkUID))
+	}
+	must(t, os.WriteFile(victim, []byte(secret), 0o600))
+	must(t, os.Link(victim, filepath.Join(venv, "pyvenv.cfg")))
+	r := openTestVenv(t, venv)
+	cfg, ok, err := readVenvCfg(r)
+	if ok || cfg != (pyvenv{}) || err == nil || !strings.Contains(err.Error(), "pyvenv.cfg has 2 hard links") {
+		t.Errorf("read: %+v, %v, %v", cfg, ok, err)
+	}
+	if err := setSystemSite(r, true); err == nil || !strings.Contains(err.Error(), "pyvenv.cfg has 2 hard links") {
+		t.Errorf("write: %v", err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != secret {
+		t.Errorf("written: %q", b)
+	}
+	must(t, os.Remove(victim))
+	if _, ok, err := readVenvCfg(r); !ok || err != nil {
+		t.Errorf("alone: %v, %v", ok, err)
+	}
+}
+
 func TestRefuseRootWork(t *testing.T) {
 	// Root's builds: refused in a user's directory, not where only root
 	// writes. Another user's are theirs to make.
@@ -272,8 +300,12 @@ func TestHandOverToRoot(t *testing.T) {
 	if err := handOver(openTestVenv(t, dir), root); err != nil {
 		t.Fatal(err)
 	}
+	want := fs.ModeSetgid | 0o755
+	if runtime.GOOS == "darwin" {
+		want = 0o755 // chown clears setgid there, which a directory needs only on Linux
+	}
 	fi, _ := os.Stat(dir)
-	if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 || st.Gid != 0 || fi.Mode()&(fs.ModePerm|fs.ModeSetgid) != fs.ModeSetgid|0o755 {
+	if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 || st.Gid != 0 || fi.Mode()&(fs.ModePerm|fs.ModeSetgid) != want {
 		t.Fatalf("%d:%d %v", st.Uid, st.Gid, fi.Mode())
 	}
 }

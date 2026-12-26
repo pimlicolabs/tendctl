@@ -1,0 +1,49 @@
+package resources
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
+)
+
+// TestSealDirRefusesACLs: no mode limits an ACL on macOS, so one that lets
+// somebody write in the directory where root is to build is refused as much as
+// one that what is made there inherits, and stays. One that lets nobody change
+// it does no harm.
+func TestSealDirRefusesACLs(t *testing.T) {
+	for entry, refused := range map[string]bool{
+		"nobody allow list,add_file,search,add_subdirectory,delete_child": true,
+		"nobody allow writesecurity":                                      true,
+		"nobody allow list,file_inherit,directory_inherit":                true,
+		"nobody allow list,search":                                        false,
+		"everyone deny delete":                                            false,
+	} {
+		dir := t.TempDir()
+		must(t, os.Chmod(dir, 0o755))
+		allow(t, dir, entry)
+		err := sealDir(opened(t, dir), dir)
+		if !refused {
+			must(t, err)
+		} else if err == nil || !strings.HasPrefix(err.Error(), dir+" has an ACL that gives other users access to it, or to what root builds in it: remove it with chmod -N, ") {
+			t.Errorf("%s: err = %v", entry, err)
+		}
+		if acls(t, dir) == "" {
+			t.Errorf("%s: the ACL is gone", entry)
+		}
+		must(t, dropACLs(opened(t, dir))) // one of them denies its removal
+	}
+}
+
+// TestSealInRefusesACLs: so is one on a directory that a rebuild keeps.
+func TestSealInRefusesACLs(t *testing.T) {
+	root := t.TempDir()
+	mkTree(t, root, "pyvenv.cfg", "etc/conf")
+	allow(t, filepath.Join(root, "etc"), "nobody allow add_file")
+	c := &resource.Ctx{Managed: paths(root, "", "etc/conf")}
+	if err := sealIn(c, openTestVenv(t, root), "."); err == nil || !strings.HasPrefix(err.Error(), root+"/etc has an ACL ") {
+		t.Fatalf("err = %v", err)
+	}
+}

@@ -261,16 +261,21 @@ file "f" {
 }
 
 func TestFileKeepsXattrs(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("acl", "attr")
-		h.fixture("printf a > /etc/tend-xattr && chmod 0644 /etc/tend-xattr && setfattr -n user.tend -v kept /etc/tend-xattr && setfacl -m u:nobody:r /etc/tend-xattr",
-			"rm -f /etc/tend-xattr")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		set, get := "setfattr -n user.tend -v kept ", "getfattr --absolute-names --only-values -n user.tend "
+		if h.mac {
+			set, get = "xattr -w user.tend kept ", "printf %s $(xattr -p user.tend /etc/tend-xattr); : "
+		} else {
+			h.install("attr")
+		}
+		h.fixture("printf a > /etc/tend-xattr && chmod 0644 /etc/tend-xattr && "+set+"/etc/tend-xattr", "rm -f /etc/tend-xattr")
+		h.allow("/etc/tend-xattr", false)
 		kept := func() {
 			t.Helper()
-			if got := h.sh("getfattr --absolute-names --only-values -n user.tend /etc/tend-xattr"); got != "kept" {
+			if got := h.sh(get + "/etc/tend-xattr"); got != "kept" {
 				t.Fatalf("user.tend: %q", got)
 			}
-			if got := h.sh("getfacl -p /etc/tend-xattr"); !strings.Contains(got, "user:nobody:r--") {
+			if got := h.acl("/etc/tend-xattr"); !strings.Contains(got, "user:daemon:r--") && !strings.Contains(got, "user:daemon allow read\n") {
 				t.Fatalf("ACL lost: %s", got)
 			}
 		}
@@ -290,6 +295,22 @@ file "f" {
 			t.Fatalf("file: %q", got)
 		}
 
+	})
+}
+
+// TestFileAttributesOnAMac: attributes are Linux's. A Mac's file or directory with
+// them fails the plan, which says so.
+func TestFileAttributesOnAMac(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		for _, typ := range []string{"file", "directory"} {
+			_, err := h.target.Plan(t.Context(), h.graph(typ+` "x" {
+  path       = "/etc/tend-attributes"
+  attributes = ["immutable"]
+}`))
+			if err == nil || !strings.Contains(err.Error(), typ+".x: ") || !strings.Contains(err.Error(), "leave attributes out on macOS") {
+				t.Errorf("%s: err = %v", typ, err)
+			}
+		}
 	})
 }
 
@@ -681,9 +702,9 @@ file "f" {
 // on_remove allows. The file's old path is deleted first, and the directory
 // then with everything in it.
 func TestDirectoryRemovedWhileAdoptedFileMovesOut(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const dir, moved = "/srv/tend-moveout-own", "/srv/tend-moveout-own-moved"
-		h.fixture("true", "rm -rf "+dir+" "+moved)
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		scratch := h.scratch("move-out")
+		dir, moved := scratch+"/own", scratch+"/moved"
 		d := `
 directory "d" {
   path = "` + dir + `"

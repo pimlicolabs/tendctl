@@ -6,8 +6,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // Everybody can read the note of where a download came from.
@@ -23,7 +24,7 @@ func sensitiveDownload(t *testing.T, sum string) {
 	src := "download \"x\" {\n path = \"DIR/f\"\n url = \"" + srv.URL + "/f?sig=${replace(var.s, \" \", \"-\")}\"\n " + sum + "\n OWN}"
 	note := func() string {
 		buf := make([]byte, 1000)
-		n, err := syscall.Getxattr(filepath.Join(w.dir, "f"), "user.tend.url", buf)
+		n, err := unix.Getxattr(filepath.Join(w.dir, "f"), "user.tend.url", buf)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -41,7 +42,7 @@ func sensitiveDownload(t *testing.T, sum string) {
 		t.Errorf("another secret: %s", got)
 	}
 	// An older tend noted the URL in clear, and recorded none with a checksum.
-	if err := syscall.Setxattr(filepath.Join(w.dir, "f"), "user.tend.url", []byte(srv.URL+"/f?sig="+hunter), 0); err != nil {
+	if err := unix.Setxattr(filepath.Join(w.dir, "f"), "user.tend.url", []byte(srv.URL+"/f?sig="+hunter), 0); err != nil {
 		t.Fatal(err)
 	}
 	if sum != "" {
@@ -54,5 +55,19 @@ func sensitiveDownload(t *testing.T, sum string) {
 	w.vars = map[string]string{"s": "x", "p": hunter}
 	if p := w.plan("no mark", strings.ReplaceAll(src, "var.s", "var.p")); len(p.Changes) != 0 {
 		t.Errorf("without the mark: %+v", p)
+	}
+}
+
+// forgetURL makes the record that of an older tend, which did not observe the
+// URL of a pinned download.
+func (w *watched) forgetURL() {
+	w.t.Helper()
+	st, err := w.e.Store.Load()
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	delete(st.Resources["download.x"].Observed, "url")
+	if err := w.e.Store.Save(st); err != nil {
+		w.t.Fatal(err)
 	}
 }

@@ -63,6 +63,7 @@ func TestParseCPythonDir(t *testing.T) {
 		"cpython-3.12.4-linux-x86_64_v3-gnu":   "3.12.4",
 		"cpython-3.10.0-linux-x86_64-musl":     "3.10.0",
 		"cpython-3.13.1-linux-powerpc64le-gnu": "3.13.1",
+		"cpython-3.12.4-macos-aarch64-none":    "3.12.4",
 	} {
 		if got, ok := parseCPythonDir(name); !ok || got != want {
 			t.Errorf("parseCPythonDir(%q) = %q, %v; want %q", name, got, ok, want)
@@ -75,7 +76,8 @@ func TestParseCPythonDir(t *testing.T) {
 		"cpython-3.16.0a3-linux-x86_64-gnu",
 		"pypy-3.10.14-linux-x86_64-gnu",
 		"graalpy-3.11.0-linux-x86_64-gnu",
-		"cpython-3.12.4-macos-aarch64-none",
+		"cpython-3.12-macos-aarch64-none",
+		"cpython-3.12.4-windows-x86_64-none",
 		"cpython-3.12.4-linux-x86_64-gnu.lock",
 		".temp", ".lock", ".gitignore", ".cache",
 	} {
@@ -336,8 +338,8 @@ exit 0
 	onPath(t, accounts)
 	onPath(t, tools)
 	c = &resource.Ctx{Context: context.Background()}
-	// uvVersion runs uv as root: the run already knows it.
-	c.Keep("uv --version", func() (string, error) { return "0.14.0", nil })
+	// The run knows uv's version already.
+	c.Keep(uvVersionKey(u.Username), func() (string, error) { return "0.14.0", nil })
 	return c, u.Username, dir, bin, argsLog, fail
 }
 
@@ -554,7 +556,7 @@ func TestUvPythonOnAFakeUv(t *testing.T) {
 	}
 	// And a create says what to do.
 	if _, _, err := UvPython.Create(&resource.Ctx{Context: context.Background()}, &UvPythonSpec{Version: "3.11", User: me}); err == nil ||
-		err.Error() != "uv is not installed: install it first, with an apt_package or dnf_package in depends_on" {
+		err.Error() != uvTool.missing(me).Error() {
 		t.Errorf("create without uv: %v", err)
 	}
 }

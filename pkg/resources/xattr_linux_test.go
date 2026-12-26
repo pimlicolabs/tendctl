@@ -97,7 +97,7 @@ func TestCopyLinkLabel(t *testing.T) {
 	}
 
 	t.Run("a missing source copies nothing", func(t *testing.T) {
-		if err := copyLinkLabel(filepath.Join(dir, "missing"), dst); err != nil {
+		if err := copyLinkLabel(entryAt(t, filepath.Join(dir, "missing")), entryAt(t, dst)); err != nil {
 			t.Fatal(err)
 		}
 		if got := label(dst); got != "" {
@@ -110,7 +110,7 @@ func TestCopyLinkLabel(t *testing.T) {
 		if err := os.WriteFile(src, nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := copyLinkLabel(src, dst); err != nil {
+		if err := copyLinkLabel(entryAt(t, src), entryAt(t, dst)); err != nil {
 			t.Fatal(err)
 		}
 		if got := label(dst); got != "" {
@@ -123,7 +123,7 @@ func TestCopyLinkLabel(t *testing.T) {
 		if err := os.Symlink("plain", src); err != nil {
 			t.Fatal(err)
 		}
-		if err := copyLinkLabel(src, dst); err != nil {
+		if err := copyLinkLabel(entryAt(t, src), entryAt(t, dst)); err != nil {
 			t.Fatal(err)
 		}
 		if got := label(dst); got != "" {
@@ -149,7 +149,7 @@ func TestCopyLinkLabel(t *testing.T) {
 	}
 
 	t.Run("a label is copied", func(t *testing.T) {
-		if err := copyLinkLabel(labelled(t), dst); err != nil {
+		if err := copyLinkLabel(entryAt(t, labelled(t)), entryAt(t, dst)); err != nil {
 			t.Fatal(err)
 		}
 		if got := label(dst); got != "system_u:object_r:locale_t:s0" {
@@ -158,7 +158,7 @@ func TestCopyLinkLabel(t *testing.T) {
 	})
 
 	t.Run("a failed set is an error", func(t *testing.T) {
-		err := copyLinkLabel(labelled(t), filepath.Join(dir, "missing"))
+		err := copyLinkLabel(entryAt(t, labelled(t)), entryAt(t, filepath.Join(dir, "missing")))
 		if !errors.Is(err, unix.ENOENT) || !strings.HasPrefix(err.Error(), "set the SELinux label of "+filepath.Join(dir, "missing")+": ") {
 			t.Fatalf("err = %v", err)
 		}

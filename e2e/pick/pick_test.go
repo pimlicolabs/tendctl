@@ -22,7 +22,7 @@ var containersDo = []string{
 
 // TestSuite holds the e2e tests to what pick relies on.
 func TestSuite(t *testing.T) {
-	s, err := load("../..")
+	s, err := load("../..", "linux")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,6 +47,11 @@ func TestSuite(t *testing.T) {
 			t.Errorf("%s (%s) has a part for SELinux or systemd, which only a real host runs: give onHosts dropletToo, or droplets when a container runs none of it", name, test.file)
 		}
 	}
+	for _, d := range onMac {
+		if len(s.testsReaching(d)) == 0 {
+			t.Errorf("no test uses %s, by which pick finds the tests of the Mac", d)
+		}
+	}
 	for _, f := range engineFiles {
 		if _, err := os.Stat(filepath.Join("..", f)); err != nil {
 			t.Error(err)
@@ -64,7 +69,7 @@ func TestSuite(t *testing.T) {
 // TestNames holds compare and load to the same names for declarations: pick
 // would miss one they name differently.
 func TestNames(t *testing.T) {
-	s, err := load("../..")
+	s, err := load("../..", "linux")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +86,7 @@ func TestNames(t *testing.T) {
 			t.Fatal(err)
 		}
 		decls := map[string]string{}
-		if err := declarations(decls, f, src); err != nil {
+		if err := declarations(decls, "linux", f, src); err != nil {
 			t.Fatal(err)
 		}
 		for d := range decls {
@@ -96,9 +101,9 @@ func TestNames(t *testing.T) {
 // types are a1 to a9, all of which use resources.all, and only a1 and a2
 // resources.two.
 func TestPick(t *testing.T) {
-	core := "TestA1Lifecycle TestA2 TestA3 TestA4 TestA5 TestA6 TestA7 TestA8 TestA9 TestCancel"
-	// These change no declaration of tend on Linux.
-	same := []string{"comment and layout", "another system's file", "a unit test"}
+	core := "TestA1Lifecycle TestA2 TestA3 TestA4 TestA5 TestA6 TestA7 TestA8 TestA9 TestCancel TestMac"
+	// These change no declaration of tend.
+	same := []string{"comment and layout", "a unit test"}
 	for name, tc := range map[string]struct {
 		file, old, new string // an empty old replaces the file, or adds to one of Go
 		want           string
@@ -117,7 +122,9 @@ func TestPick(t *testing.T) {
 		"what wraps an error":        {"pkg/resources/a.go", "return w.err", "return nil", "TestA1File TestA1Lifecycle TestA1More TestBoth"},
 		"another program":            {"pkg/provider/provider.go", "return 7", "return 77", core},
 		"a tool":                     {"internal/docs/main.go", "println(8)", "println(88)", ""},
-		"another system's file":      {"pkg/engine/engine_darwin.go", "return 6", "return 66", ""},
+		"macOS's file":               {"pkg/engine/engine_darwin.go", "return 6", "return 66", "TestA3 mac TestMac mac"},
+		"what one type uses there":   {"pkg/resources/a_darwin.go", "return 3", "return 33", "TestA3 mac"},
+		"a test of the Mac":          {"e2e/mac_test.go", "t, \"\"", "t, \"a\"", "TestMac"},
 		"a unit test":                {"pkg/engine/engine_test.go", "", "package engine\n\nvar x = 1\n", ""},
 		"a new embedded file":        {"pkg/engine/table.txt", "", "x", core},
 		"go.mod":                     {"go.mod", "go 1.27", "go 1.27.1", core},
@@ -190,7 +197,7 @@ func TestCompare(t *testing.T) {
 		{path: "pkg/x/b.go", new: []byte("package x\n\nfunc moved() {}\n\nconst (\n\ta = 1\n\tb = 2\n)\n")},
 		{path: "pkg/x/c.go", old: []byte("package x\n\nconst (\n\ta = 1\n\tb = 3\n)\n\nfunc (l *list[E]) len() int { return 0 }\n")},
 		{path: "pkg/x/d_linux.go", new: []byte("package x\n\nfunc (l *list[E]) len() int { return 1 }\n")},
-	})
+	}, "linux")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +218,7 @@ func TestLoadSaysWhy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := load(dir); err == nil || !strings.Contains(err.Error(), "malformed go.sum") {
+	if _, err := load(dir, "linux"); err == nil || !strings.Contains(err.Error(), "malformed go.sum") {
 		t.Fatalf("load: %v", err)
 	}
 }

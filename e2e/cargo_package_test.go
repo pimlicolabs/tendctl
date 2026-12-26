@@ -17,6 +17,10 @@ import (
 // stay installed on a shared host.
 func cargoTool(h *host) {
 	h.t.Helper()
+	if h.mac {
+		h.macTool("cargo", "rust")
+		return
+	}
 	if h.root("command -v cargo && command -v git").Run() == nil {
 		return
 	}
@@ -27,17 +31,22 @@ func cargoTool(h *host) {
 	h.install("cargo", "git")
 }
 
-// cargoBy runs cargo as root on the host, from /, as a person would.
-func cargoBy(h *host, args string) {
-	h.t.Helper()
-	h.sh("cd / && cargo " + args)
+// cargoInstall runs cargo install in s, as a person would.
+func cargoInstall(s langScope, args string) {
+	s.h.t.Helper()
+	s.run("cargo install --root " + s.prefix + " " + args)
 }
 
-// cargoInstalled is the version cargo install --list shows for name in
-// root, or "".
-func cargoInstalled(h *host, root, name string) string {
-	h.t.Helper()
-	return strings.TrimSpace(h.sh("cargo install --list --root " + root + " | sed -n 's/^" + name + " v\\([^ :]*\\).*/\\1/p'"))
+// cargoUninstall is the undo of an install of the crate name in s.
+func cargoUninstall(s langScope, name string) string {
+	return "cargo uninstall --root " + s.prefix + " " + name + " >/dev/null 2>&1; true"
+}
+
+// cargoInstalled is the version cargo install --list shows for name in s,
+// or "".
+func cargoInstalled(s langScope, name string) string {
+	s.h.t.Helper()
+	return strings.TrimSpace(s.run("cargo install --list --root " + s.prefix + " | sed -n 's/^" + name + " v\\([^ :]*\\).*/\\1/p'"))
 }
 
 // cargoPresent reports whether anything is at path, a dangling link
@@ -66,20 +75,17 @@ func cargoProblemsIn(v any) []string {
 }
 
 // cargoHello is a cargo_package for helloworld-yliu, a crate without
-// dependencies that builds in seconds, pinned to version unless it is
-// empty, for user unless it is empty.
-func cargoHello(h *host, version, user string) *graph.Graph {
-	h.t.Helper()
+// dependencies that builds in seconds, in s, pinned to version unless it is
+// empty.
+func cargoHello(s langScope, version string) *graph.Graph {
+	s.h.t.Helper()
 	extra := ""
 	if version != "" {
 		extra += "\n  version = \"" + version + "\""
 	}
-	if user != "" {
-		extra += "\n  user    = \"" + user + "\""
-	}
-	return h.graph(`
+	return s.h.graph(`
 cargo_package "hello" {
-  name = "helloworld-yliu"` + extra + `
+  name = "helloworld-yliu"` + extra + s.attr() + `
 }`)
 }
 
@@ -169,47 +175,48 @@ func cargoSays(h *host, bin, want string) {
 }
 
 func TestCargoPackageLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
-		const exe = "/usr/local/bin/helloworld-yliu"
+		s := mainScope(h)
+		exe := s.bin + "/helloworld-yliu"
 
-		if got := summary(h.apply(cargoHello(h, "0.1.0", ""))); got != "cargo_package.hello:create" {
+		if got := summary(h.apply(cargoHello(s, "0.1.0"))); got != "cargo_package.hello:create" {
 			t.Fatalf("got %s", got)
 		}
 		// Executables run by their path: EL's sudo leaves /usr/local/bin
 		// out of PATH on a droplet.
-		if got := h.sh(exe); got != "Hello, world!\n" || cargoInstalled(h, "/usr/local", "helloworld-yliu") != "0.1.0" {
+		if got := h.sh(exe); got != "Hello, world!\n" || cargoInstalled(s, "helloworld-yliu") != "0.1.0" {
 			t.Fatalf("%s: %q", exe, got)
 		}
 
 		// Another version: an update.
-		p := h.apply(cargoHello(h, "0.1.1", ""))
+		p := h.apply(cargoHello(s, "0.1.1"))
 		if got := summary(p); got != "cargo_package.hello:update" || len(p.Changes[0].Diff) != 1 || p.Changes[0].Diff[0].Attr != "version" {
 			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
 		}
-		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.1" {
+		if v := cargoInstalled(s, "helloworld-yliu"); v != "0.1.1" {
 			t.Fatalf("version %q", v)
 		}
 
 		// A version installed by hand is drift, and the apply puts it back.
-		cargoBy(h, "install --root /usr/local helloworld-yliu@0.1.0")
-		p = h.plan(cargoHello(h, "0.1.1", ""))
+		cargoInstall(s, "helloworld-yliu@0.1.0")
+		p = h.plan(cargoHello(s, "0.1.1"))
 		if len(p.Drift) != 1 || len(p.Drift[0].Diff) != 1 || p.Drift[0].Diff[0].Attr != "version" || p.Drift[0].Diff[0].New != "0.1.0" || summary(p) != "cargo_package.hello:update" {
 			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
 		}
-		h.apply(cargoHello(h, "0.1.1", ""))
-		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.1" {
+		h.apply(cargoHello(s, "0.1.1"))
+		if v := cargoInstalled(s, "helloworld-yliu"); v != "0.1.1" {
 			t.Fatalf("version %q", v)
 		}
 
 		// An executable removed by hand is a problem; the apply puts it back.
 		h.sh("rm " + exe)
-		p = h.plan(cargoHello(h, "0.1.1", ""))
+		p = h.plan(cargoHello(s, "0.1.1"))
 		if len(p.Drift) != 1 || p.Drift[0].Diff[0].Attr != "problems" || summary(p) != "cargo_package.hello:update" ||
 			!slices.Equal(cargoProblemsIn(p.Drift[0].Diff[0].New), []string{exe + " is missing"}) {
 			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
 		}
-		h.apply(cargoHello(h, "0.1.1", ""))
+		h.apply(cargoHello(s, "0.1.1"))
 		if got := h.sh(exe); got != "Hello, world!\n" {
 			t.Fatalf("%s: %q", exe, got)
 		}
@@ -222,9 +229,9 @@ cargo_package "hello" {
   version = "0.1.1"
   lifecycle {
     ignore_changes = ["version"]
-  }
+  }` + s.attr() + `
 }`)
-		cargoBy(h, "install --root /usr/local helloworld-yliu@0.1.0")
+		cargoInstall(s, "helloworld-yliu@0.1.0")
 		if got := summary(h.plan(ignored)); got != "" {
 			t.Fatalf("ignored: %s", got)
 		}
@@ -232,24 +239,24 @@ cargo_package "hello" {
 		if got := summary(h.apply(ignored)); got != "cargo_package.hello:update" {
 			t.Fatalf("repair: %s", got)
 		}
-		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.0" || h.sh(exe) != "Hello, world!\n" {
+		if v := cargoInstalled(s, "helloworld-yliu"); v != "0.1.0" || h.sh(exe) != "Hello, world!\n" {
 			t.Fatalf("version %q", v)
 		}
 
 		// Unpinned: no update, and another version is no drift.
-		if got := summary(h.apply(cargoHello(h, "", ""))); got != "" {
+		if got := summary(h.apply(cargoHello(s, ""))); got != "" {
 			t.Fatalf("unpinning: %s", got)
 		}
-		cargoBy(h, "install --root /usr/local helloworld-yliu@0.1.0")
-		if p := h.plan(cargoHello(h, "", "")); !p.Empty() || p.HasDrift() {
+		cargoInstall(s, "helloworld-yliu@0.1.0")
+		if p := h.plan(cargoHello(s, "")); !p.Empty() || p.HasDrift() {
 			t.Fatalf("unpinned: %+v", p)
 		}
 		// A repair keeps the version there: a bare name would upgrade it.
 		h.sh("rm " + exe)
-		if got := summary(h.apply(cargoHello(h, "", ""))); got != "cargo_package.hello:update" {
+		if got := summary(h.apply(cargoHello(s, ""))); got != "cargo_package.hello:update" {
 			t.Fatalf("repair: %s", got)
 		}
-		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.0" || h.sh(exe) != "Hello, world!\n" {
+		if v := cargoInstalled(s, "helloworld-yliu"); v != "0.1.0" || h.sh(exe) != "Hello, world!\n" {
 			t.Fatalf("version %q", v)
 		}
 
@@ -257,48 +264,55 @@ cargo_package "hello" {
 		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if cargoPresent(h, exe) || cargoInstalled(h, "/usr/local", "helloworld-yliu") != "" {
+		if cargoPresent(h, exe) || cargoInstalled(s, "helloworld-yliu") != "" {
 			t.Fatal("helloworld-yliu is left")
 		}
 	})
 }
 
 func TestCargoPackageForAUser(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
-		h.user("tester")
-		const local = "/home/tester/.local"
-		h.as("tester", "true") // su, for the login shell below
-		cfg := cargoHello(h, "0.1.1", "tester")
+		h.user("tend-tester")
+		s := userScope(h, "tend-tester")
+		local := s.prefix
+		cfg := cargoHello(userScope(h, "tend-tester"), "0.1.1")
 		if got := summary(h.apply(cfg)); got != "cargo_package.hello:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("stat -c %U " + local + " " + local + "/bin " + local + "/bin/helloworld-yliu " + local + "/.crates2.json | sort -u"); got != "tester\n" {
+		if got := h.sh("stat -c %U " + local + " " + local + "/bin " + local + "/bin/helloworld-yliu " + local + "/.crates2.json | sort -u"); got != "tend-tester\n" {
 			t.Fatalf("owners: %q", got)
 		}
-		if got := h.sh("su -l tester -c 'command -v helloworld-yliu; helloworld-yliu'"); got != local+"/bin/helloworld-yliu\nHello, world!\n" {
-			t.Fatalf("in tester's login shell: %q", got)
+		if got := s.run(local + "/bin/helloworld-yliu"); got != "Hello, world!\n" {
+			t.Fatalf("the user runs it: %q", got)
 		}
-		if v := cargoInstalled(h, local, "helloworld-yliu"); v != "0.1.1" {
+		// A login shell finds it on Linux. On a Mac no shell looks there by
+		// itself.
+		if !h.mac {
+			if got := h.sh("su -l tend-tester -c 'command -v helloworld-yliu'"); got != local+"/bin/helloworld-yliu\n" {
+				t.Fatalf("in the user's login shell: %q", got)
+			}
+		}
+		if v := cargoInstalled(s, "helloworld-yliu"); v != "0.1.1" {
 			t.Fatalf("version %q", v)
 		}
-		if cargoPresent(h, "/usr/local/bin/helloworld-yliu") || cargoInstalled(h, "/usr/local", "helloworld-yliu") != "" {
+		if cargoPresent(h, "/usr/local/bin/helloworld-yliu") || cargoPresent(h, "/usr/local/.crates2.json") && cargoInstalled(everyScope(h), "helloworld-yliu") != "" {
 			t.Fatal("installed for every user")
 		}
-		// The build directory is gone; the build ran in tester's ~/.cargo.
-		if got := h.sh("ls -A /home/tester/.cargo | grep tend-build || true"); got != "" {
+		// The build directory is gone; the build ran in the user's ~/.cargo.
+		if got := h.sh("ls -A " + h.home("tend-tester") + "/.cargo | grep tend-build || true"); got != "" {
 			t.Fatalf("left in ~/.cargo: %q", got)
 		}
 
 		// An executable removed by hand is drift of the user's resource.
 		h.sh("rm " + local + "/bin/helloworld-yliu")
 		p := h.plan(cfg)
-		if len(p.Drift) != 1 || p.Drift[0].ID != "helloworld-yliu (user tester)" ||
+		if len(p.Drift) != 1 || p.Drift[0].ID != "helloworld-yliu (user tend-tester)" ||
 			!slices.Equal(cargoProblemsIn(p.Drift[0].Diff[0].New), []string{local + "/bin/helloworld-yliu is missing"}) {
 			t.Fatalf("drift: %+v", p.Drift)
 		}
 		h.apply(cfg)
-		if got := h.sh("stat -c %U " + local + "/bin/helloworld-yliu"); got != "tester\n" {
+		if got := h.sh("stat -c %U " + local + "/bin/helloworld-yliu"); got != "tend-tester\n" {
 			t.Fatalf("owner: %q", got)
 		}
 
@@ -306,33 +320,34 @@ func TestCargoPackageForAUser(t *testing.T) {
 		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if cargoPresent(h, local+"/bin/helloworld-yliu") || cargoInstalled(h, local, "helloworld-yliu") != "" || !h.exists(local+"/bin") {
+		if cargoPresent(h, local+"/bin/helloworld-yliu") || cargoInstalled(s, "helloworld-yliu") != "" || !h.exists(local+"/bin") {
 			t.Fatal(h.sh("ls -lA " + local + " " + local + "/bin"))
 		}
 	})
 }
 
 func TestCargoPackageAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
-		const exe = "/usr/local/bin/helloworld-yliu"
-		h.fixture("cd / && cargo install --root /usr/local helloworld-yliu@0.1.0",
-			"cd / && cargo uninstall --root /usr/local helloworld-yliu >/dev/null 2>&1; true")
+		s := mainScope(h)
+		exe := s.bin + "/helloworld-yliu"
+		s.fixture("cargo install --root "+s.prefix+" helloworld-yliu@0.1.0",
+			cargoUninstall(s, "helloworld-yliu"))
 
 		// Unpinned, an adopted crate is left as it is; forget leaves it.
-		before := h.sh("stat -c '%i %Y' " + exe + " /usr/local/.crates2.json")
-		if got := summary(h.apply(cargoHello(h, "", ""))); got != "cargo_package.hello:create(adopt)" {
+		before := h.sh("stat -c '%i %Y' " + exe + " " + s.prefix + "/.crates2.json")
+		if got := summary(h.apply(cargoHello(s, ""))); got != "cargo_package.hello:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
 		h.apply(h.graph(removed("cargo_package.hello", "forget")))
-		if after := h.sh("stat -c '%i %Y' " + exe + " /usr/local/.crates2.json"); after != before || cargoInstalled(h, "/usr/local", "helloworld-yliu") != "0.1.0" {
+		if after := h.sh("stat -c '%i %Y' " + exe + " " + s.prefix + "/.crates2.json"); after != before || cargoInstalled(s, "helloworld-yliu") != "0.1.0" {
 			t.Fatalf("changed: %q, was %q", after, before)
 		}
 
-		if got := summary(h.apply(cargoHello(h, "0.1.1", ""))); got != "cargo_package.hello:create(adopt)" {
+		if got := summary(h.apply(cargoHello(s, "0.1.1"))); got != "cargo_package.hello:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.1" {
+		if v := cargoInstalled(s, "helloworld-yliu"); v != "0.1.1" {
 			t.Fatalf("version %q", v)
 		}
 		// Removing it needs a decision; delete uninstalls it.
@@ -340,26 +355,27 @@ func TestCargoPackageAdopted(t *testing.T) {
 		if got := summary(h.apply(h.graph(removed("cargo_package.hello", "delete")))); got != "cargo_package.hello:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "" || cargoPresent(h, exe) {
+		if v := cargoInstalled(s, "helloworld-yliu"); v != "" || cargoPresent(h, exe) {
 			t.Fatalf("left: version %q", v)
 		}
 	})
 }
 
 func TestCargoPackageGit(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
+		s := mainScope(h)
 		v1, _ := cargoRepo(h)
 		cfg := func(name, git, rest string) *graph.Graph {
 			return h.graph(`
 cargo_package "t" {
   name = "` + name + `"
   git  = "` + git + `"
-  ` + rest + `
+  ` + rest + `` + s.attr() + `
 }`)
 		}
 		const url = "file://" + cargoRepoDir
-		const bin = "/usr/local/bin"
+		bin := s.bin
 
 		// file://localhost/<dir> is the repository cargo records as
 		// file:///<dir>: the install matches it, and the next plan is empty.
@@ -386,7 +402,7 @@ cargo_package "t" {
 		cargoSays(h, bin, "1.0.0 extra none")
 
 		// Reinstalled by hand without them: drift on both, fixed.
-		cargoBy(h, "install --root /usr/local --git "+url+" --rev "+v1+" tend-cargo-test")
+		cargoInstall(s, "--git "+url+" --rev "+v1+" tend-cargo-test")
 		p = h.plan(cfg("tend-cargo-test", url, extra))
 		var attrs []string
 		for _, d := range p.Drift {
@@ -428,7 +444,7 @@ cargo_package "t" {
 				t.Fatalf("err = %v, want %s", err, tc.want)
 			}
 			cargoSays(h, bin, "1.0.0 extra none")
-			if got := cargoInstalled(h, "/usr/local", "other"); got != "" {
+			if got := cargoInstalled(s, "other"); got != "" {
 				t.Fatalf("other installed: %s", got)
 			}
 		}
@@ -436,29 +452,30 @@ cargo_package "t" {
 		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if cargoPresent(h, bin+"/tct") || cargoPresent(h, bin+"/tct2") || cargoInstalled(h, "/usr/local", "tend-cargo-test") != "" {
+		if cargoPresent(h, bin+"/tct") || cargoPresent(h, bin+"/tct2") || cargoInstalled(s, "tend-cargo-test") != "" {
 			t.Fatal("tend-cargo-test is left")
 		}
 	})
 }
 
 func TestCargoPackagePathAndTriggers(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
 		cargoRepo(h)
-		h.user("tester")
-		const bin = "/home/tester/.local/bin"
+		h.user("tend-tester")
+		s := userScope(h, "tend-tester")
+		bin := s.bin
 		crate := `
 cargo_package "t" {
   name     = "tend-cargo-test"
-  user     = "tester"
+  user     = "tend-tester"
   path     = "` + cargoRepoDir + `"
 }`
 		stamp := func(content string) string {
 			return `
 cargo_package "t" {
   name         = "tend-cargo-test"
-  user         = "tester"
+  user         = "tend-tester"
   path         = "` + cargoRepoDir + `"
   triggered_by = [file.stamp]
 }
@@ -467,12 +484,12 @@ file "stamp" {
   content = "` + content + `\n"
 }`
 		}
-		// tester builds root's checkout, which stays as it was.
+		// The user builds root's checkout, which stays as it was.
 		if got := summary(h.apply(h.graph(crate))); got != "cargo_package.t:create" {
 			t.Fatalf("got %s", got)
 		}
 		cargoSays(h, bin, "2.0.0 base none")
-		if got := h.sh("stat -c %U " + bin + "/tct; git -C " + cargoRepoDir + " status --porcelain --ignored"); got != "tester\n" {
+		if got := h.sh("stat -c %U " + bin + "/tct; git -C " + cargoRepoDir + " status --porcelain --ignored"); got != "tend-tester\n" {
 			t.Fatalf("owner, and the checkout's changes: %q", got)
 		}
 
@@ -487,7 +504,7 @@ file "stamp" {
 			return h.graph(`
 cargo_package "t" {
   name    = "tend-cargo-test"
-  user    = "tester"
+  user    = "tend-tester"
   path    = "` + path + `"
   version = "` + version + `"
 }`)
@@ -525,15 +542,16 @@ cargo_package "t" {
 }
 
 func TestCargoPackageRemovedWithExecutableMissing(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
 		cargoRepo(h)
-		h.user("tester")
-		const local = "/home/tester/.local"
+		h.user("tend-tester")
+		s := userScope(h, "tend-tester")
+		local := s.prefix
 		g := h.graph(`
 cargo_package "t" {
   name = "tend-cargo-test"
-  user = "tester"
+  user = "tend-tester"
   git  = "file://` + cargoRepoDir + `"
   tag  = "v2.0.0"
 }`)
@@ -543,14 +561,14 @@ cargo_package "t" {
 		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if cargoPresent(h, local+"/bin/tct") || cargoPresent(h, local+"/bin/tct2") || cargoInstalled(h, local, "tend-cargo-test") != "" {
+		if cargoPresent(h, local+"/bin/tct") || cargoPresent(h, local+"/bin/tct2") || cargoInstalled(s, "tend-cargo-test") != "" {
 			t.Fatal(h.sh("ls -lA " + local + "/bin; cat " + local + "/.crates2.json"))
 		}
 	})
 }
 
 func TestCargoPackageErrors(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		fails := func(g *graph.Graph, want string) {
 			t.Helper()
 			err := cargoApplyErr(h, g)
@@ -563,102 +581,114 @@ func TestCargoPackageErrors(t *testing.T) {
 			}
 		}
 
-		// Without cargo the plan works, and the apply says what to do.
-		if h.root("command -v cargo").Run() != nil {
-			fails(cargoHello(h, "0.1.1", ""), "cargo is not installed: install it first, with an apt_package or dnf_package in depends_on")
+		// Without cargo the plan works, and the apply says what to do. On the
+		// Mac it is Homebrew's, which root does not run.
+		if h.mac {
+			fails(cargoHello(everyScope(h), "0.1.1"), `root has no cargo: tend runs nothing from Homebrew's directories as root, because a user can change what is in them. Set user, such as user = host.user, and install cargo for that user first, with brew_package "rust" in depends_on`)
+		} else if h.root("command -v cargo").Run() != nil {
+			fails(cargoHello(everyScope(h), "0.1.1"), "cargo is not installed: install it first, with an apt_package or dnf_package in depends_on")
 		}
 		cargoTool(h)
+		s := mainScope(h)
 
 		// cargo's own errors: a crate the registry lacks, a library.
 		fails(h.graph(`
 cargo_package "missing" {
-  name = "tend-cargo-no-such-crate-4f1c"
+  name = "tend-cargo-no-such-crate-4f1c"`+s.attr()+`
 }`), "could not find `tend-cargo-no-such-crate-4f1c`")
 		fails(h.graph(`
 cargo_package "itoa" {
   name    = "itoa"
-  version = "1.0.11"
+  version = "1.0.11"`+s.attr()+`
 }`), "because it has no binaries")
-		if got := cargoInstalled(h, "/usr/local", "itoa"); got != "" {
+		if got := cargoInstalled(s, "itoa"); got != "" {
 			t.Fatalf("itoa recorded: %s", got)
 		}
 		fails(h.graph(`
 cargo_package "nodir" {
   name = "tend-cargo-test"
-  path = "/var/tmp/tend-cargo-nosuch"
+  path = "/var/tmp/tend-cargo-nosuch"`+s.attr()+`
 }`), "/var/tmp/tend-cargo-nosuch")
 
 		// An executable another file holds: cargo refuses, and the file
 		// stays.
-		h.fixture("printf keep > /usr/local/bin/helloworld-yliu", "rm -f /usr/local/bin/helloworld-yliu")
-		fails(cargoHello(h, "0.1.1", ""), "already exists in destination")
-		if got := h.sh("cat /usr/local/bin/helloworld-yliu"); got != "keep" || cargoInstalled(h, "/usr/local", "helloworld-yliu") != "" {
-			t.Fatalf("/usr/local/bin/helloworld-yliu: %q", got)
+		s.fixture("mkdir -p "+s.bin+" && printf keep > "+s.bin+"/helloworld-yliu", "rm -f "+s.bin+"/helloworld-yliu")
+		fails(cargoHello(s, "0.1.1"), "already exists in destination")
+		if got := h.sh("cat " + s.bin + "/helloworld-yliu"); got != "keep" || cargoInstalled(s, "helloworld-yliu") != "" {
+			t.Fatalf("%s/helloworld-yliu: %q", s.bin, got)
 		}
-		h.sh("rm /usr/local/bin/helloworld-yliu")
+		h.sh("rm " + s.bin + "/helloworld-yliu")
 
 		// A user without a home, or no user at all.
-		h.fixture("useradd -r -M -d /home/tend-svc tend-svc", "userdel tend-svc")
-		fails(cargoHello(h, "0.1.1", "tend-svc"), "home directory /home/tend-svc of tend-svc does not exist: create it first, with a directory resource in depends_on")
-		fails(cargoHello(h, "0.1.1", "tend-nobody"), "user tend-nobody does not exist")
+		if !h.mac {
+			h.fixture("useradd -r -M -d /home/tend-svc tend-svc", "userdel tend-svc")
+			fails(cargoHello(userScope(h, "tend-svc"), "0.1.1"), "home directory /home/tend-svc of tend-svc does not exist: create it first, with a directory resource in depends_on")
+		}
+		fails(cargoHello(userScope(h, "tend-nobody"), "0.1.1"), "user tend-nobody does not exist")
 
 		// A user whose ~/.local is a link out of the home: tend follows
 		// none, as the doc says, and the plan says why.
-		h.user("tester")
-		const elsewhere = "/var/tmp/tend-tester-local"
-		h.fixture("rm -rf "+elsewhere+" && mkdir "+elsewhere+" && chown tester: "+elsewhere+" && ln -s "+elsewhere+" /home/tester/.local", "rm -rf "+elsewhere)
-		_, err := h.target.Plan(context.Background(), cargoHello(h, "0.1.1", "tester"))
-		if want := "/home/tester/.local/.crates2.json leads outside /home/tester: tend follows only relative links inside the home"; err == nil || !strings.Contains(err.Error(), want) {
+		h.user("tend-away")
+		home, elsewhere := h.home("tend-away"), h.scratch("cargo-local")
+		h.sh("chown tend-away " + elsewhere + " && ln -s " + elsewhere + " " + home + "/.local")
+		_, err := h.target.Plan(context.Background(), cargoHello(userScope(h, "tend-away"), "0.1.1"))
+		if want := home + "/.local/.crates2.json leads outside " + home + ": tend follows only relative links inside the home"; err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v, want %s", err, want)
 		}
 	})
 }
 
 func TestCargoPackageFindsRustup(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
-		h.user("tester")
-		cargo := strings.TrimSpace(h.sh("command -v cargo"))
-		// rustup's cargo in tester's ~/.cargo/bin, standing in: it logs
+		h.user("tend-tester")
+		s, home := userScope(h, "tend-tester"), h.home("tend-tester")
+		cargo := strings.TrimSpace(s.run("command -v cargo"))
+		// rustup's cargo in the user's ~/.cargo/bin, standing in: it logs
 		// its arguments, then runs the distribution's.
-		const log = "/home/tester/.cargo/rustup.log"
+		log := home + "/.cargo/rustup.log"
 		script := "#!/bin/sh\necho \"$*\" >> " + log + "\nexec " + cargo + " \"$@\"\n"
-		h.sh("mkdir -p /home/tester/.cargo/bin && printf '%s' " + quote(script) + " > /home/tester/.cargo/bin/cargo" +
-			" && chmod 755 /home/tester/.cargo/bin/cargo && chown -R tester: /home/tester/.cargo")
+		own := home + "/.cargo/bin/cargo"
+		s.run("mkdir -p " + home + "/.cargo/bin && printf '%s' " + quote(script) + " > " + own + " && chmod 755 " + own)
 
-		h.apply(cargoHello(h, "0.1.1", "tester"))
-		if got := h.sh("cat " + log); !strings.HasPrefix(got, "install --root /home/tester/.local --target-dir /home/tester/.cargo/tend-build ") ||
+		h.apply(cargoHello(userScope(h, "tend-tester"), "0.1.1"))
+		if got := h.sh("cat " + log); !strings.HasPrefix(got, "install --root "+s.prefix+" --target-dir "+home+"/.cargo/tend-build ") ||
 			!strings.HasSuffix(got, " --locked helloworld-yliu@0.1.1\n") || strings.Count(got, "\n") != 1 {
 			t.Fatalf("rustup's cargo ran: %q", got)
 		}
-		// Every user's crate is root's: tester's cargo is not run.
-		h.apply(h.graph(`
+		// Every user's crate is root's: the user's cargo is not run.
+		if !h.mac {
+			h.apply(h.graph(`
 cargo_package "hello" {
   name    = "helloworld-yliu"
   version = "0.1.1"
-  user    = "tester"
+  user    = "tend-tester"
 }
 cargo_package "root" {
   name    = "helloworld-yliu"
   version = "0.1.1"
 }`))
-		if got := strings.Count(h.sh("cat "+log), "\n"); got != 1 {
-			t.Fatalf("tester's cargo ran %d times", got)
+			if got := strings.Count(h.sh("cat "+log), "\n"); got != 1 {
+				t.Fatalf("the user's cargo ran %d times", got)
+			}
 		}
 		// Without it, the cargo on PATH.
-		h.sh("rm /home/tester/.cargo/bin/cargo")
-		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete cargo_package.root:delete" && got != "cargo_package.root:delete cargo_package.hello:delete" {
-			t.Fatalf("got %s", got)
+		h.sh("rm " + own)
+		for _, c := range h.apply(h.graph("")).Changes {
+			if c.Action != engine.Delete {
+				t.Fatalf("got %s of %s", c.Action, c.Address)
+			}
 		}
-		if cargoInstalled(h, "/home/tester/.local", "helloworld-yliu") != "" || cargoInstalled(h, "/usr/local", "helloworld-yliu") != "" {
+		if cargoInstalled(s, "helloworld-yliu") != "" || !h.mac && cargoInstalled(everyScope(h), "helloworld-yliu") != "" {
 			t.Fatal("left installed")
 		}
 	})
 }
 
 func TestCargoPackageOldCargoLockfile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
+		s := mainScope(h)
 		const dir = "/var/tmp/tend-cargo-v4"
 		h.fixture("rm -rf "+dir+" && "+cargoCrate(dir, "4.0.0", 4), "rm -rf "+dir)
 		crate := func(deps string) string {
@@ -666,18 +696,18 @@ func TestCargoPackageOldCargoLockfile(t *testing.T) {
 cargo_package "t" {
   name       = "tend-cargo-test"
   path       = "` + dir + `"
-  depends_on = [` + deps + `]
+  depends_on = [` + deps + `]` + s.attr() + `
 }`
 		}
 		// cargo reads a Cargo.lock of version 4 from 1.78.
-		v := strings.Fields(h.sh("cargo --version"))
+		v := strings.Fields(s.run("cargo --version"))
 		minor := 0
 		if parts := strings.Split(v[1], "."); len(parts) > 1 {
 			minor, _ = strconv.Atoi(parts[1])
 		}
 		if minor >= 78 {
 			h.apply(h.graph(crate("")))
-			cargoSays(h, "/usr/local/bin", "4.0.0 base none")
+			cargoSays(h, s.bin, "4.0.0 base none")
 			return
 		}
 		if h.os.ID != "ubuntu" {
@@ -685,7 +715,7 @@ cargo_package "t" {
 		}
 		cargo := strings.TrimSpace(h.sh("command -v cargo"))
 		err := cargoApplyErr(h, h.graph(crate("")))
-		if want := cargo + " is too old for this crate's Cargo.lock (it needs cargo 1.78 or later): link a newer cargo into /usr/local/bin with a symlink resource, such as Ubuntu's /usr/bin/cargo-1.91, with its rustc-1.91 as /usr/local/bin/rustc, or use rustup"; err == nil || !strings.Contains(err.Error(), want) {
+		if want := cargo + " is too old for this crate's Cargo.lock (it needs cargo 1.78 or later): link a newer cargo into " + s.bin + " with a symlink resource, such as Ubuntu's /usr/bin/cargo-1.91, with its rustc-1.91 as " + s.bin + "/rustc, or use rustup"; err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v", err)
 		}
 		// With Ubuntu's cargo-1.91 and its rustc linked first on PATH.
@@ -694,17 +724,17 @@ apt_package "cargo_191" {
   name = "cargo-1.91"
 }
 symlink "cargo" {
-  path       = "/usr/local/bin/cargo"
+  path       = "` + s.bin + `/cargo"
   target     = "/usr/bin/cargo-1.91"
   depends_on = [apt_package.cargo_191]
 }
 symlink "rustc" {
-  path       = "/usr/local/bin/rustc"
+  path       = "` + s.bin + `/rustc"
   target     = "/usr/bin/rustc-1.91"
   depends_on = [apt_package.cargo_191]
 }`))
-		cargoSays(h, "/usr/local/bin", "4.0.0 base none")
-		if got := h.sh("grep -o '\"rustc\":\"rustc [0-9.]*' /usr/local/.crates2.json"); !strings.HasPrefix(got, `"rustc":"rustc 1.91.`) {
+		cargoSays(h, s.bin, "4.0.0 base none")
+		if got := h.sh("grep -o '\"rustc\":\"rustc [0-9.]*' " + s.prefix + "/.crates2.json"); !strings.HasPrefix(got, `"rustc":"rustc 1.91.`) {
 			t.Fatalf("built by %q", got)
 		}
 	})
@@ -761,9 +791,9 @@ func TestCargoPackageSELinuxLabels(t *testing.T) {
 			t.Skip("needs SELinux")
 		}
 		cargoTool(h)
-		h.user("tester")
+		h.user("tend-tester")
 		const exe = "/usr/local/bin/helloworld-yliu"
-		const userExe = "/home/tester/.local/bin/helloworld-yliu"
+		const userExe = "/home/tend-tester/.local/bin/helloworld-yliu"
 		// A service runs the every-user executable: a confined domain
 		// that a label kept from the build directory would stop.
 		h.apply(h.graph(`
@@ -774,7 +804,7 @@ cargo_package "hello" {
 cargo_package "mine" {
   name    = "helloworld-yliu"
   version = "0.1.1"
-  user    = "tester"
+  user    = "tend-tester"
 }
 systemd_service "hello" {
   name       = "tend-cargo-hello"
@@ -799,11 +829,11 @@ systemd_service "hello" {
 	})
 }
 
-// cargoListed is cargo install --list's versions of name in root, one per
+// cargoListed is cargo install --list's versions of name in s, one per
 // line.
-func cargoListed(h *host, root, name string) string {
-	h.t.Helper()
-	return h.sh("cargo install --list --root " + root + " | sed -n 's/^" + name + " v\\([^ :]*\\).*/\\1/p'")
+func cargoListed(s langScope, name string) string {
+	s.h.t.Helper()
+	return s.run("cargo install --list --root " + s.prefix + " | sed -n 's/^" + name + " v\\([^ :]*\\).*/\\1/p'")
 }
 
 // A version with none of the executables of the one before: cargo keeps
@@ -811,33 +841,34 @@ func cargoListed(h *host, root, name string) string {
 // keeps one install: it uninstalls the old one after its own update, and
 // as a problem when a person's install left it.
 func TestCargoPackageExecutablesRenamed(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
+		s := mainScope(h)
 		const dir = "/var/tmp/tend-cargo-ren"
 		const url = "file://" + dir
-		const bin = "/usr/local/bin"
+		bin := s.bin
 		cargoRepoIn(h, dir, true)
 		// Whatever a failure leaves.
-		h.fixture("true", "cd / && for v in 1.0.0 3.0.0; do cargo uninstall --root /usr/local tend-cargo-test@$v; done >/dev/null 2>&1; true")
+		s.fixture("true", "for v in 1.0.0 3.0.0; do cargo uninstall --root "+s.prefix+" tend-cargo-test@$v; done >/dev/null 2>&1; true")
 		cfg := func(tag string) *graph.Graph {
 			return h.graph(`
 cargo_package "t" {
   name = "tend-cargo-test"
   git  = "` + url + `"
-  tag  = "` + tag + `"
+  tag  = "` + tag + `"` + s.attr() + `
 }`)
 		}
 		byHand := func() {
 			t.Helper()
-			cargoBy(h, "install --root /usr/local --git "+url+" --tag v1.0.0 tend-cargo-test")
-			if got := cargoListed(h, "/usr/local", "tend-cargo-test"); got != "1.0.0\n3.0.0\n" {
+			cargoInstall(s, "--git "+url+" --tag v1.0.0 tend-cargo-test")
+			if got := cargoListed(s, "tend-cargo-test"); got != "1.0.0\n3.0.0\n" {
 				t.Fatalf("installs %q", got)
 			}
 		}
 		// Only 3.0.0, whose tct3 prints its version and no features.
 		only3 := func() {
 			t.Helper()
-			if got := cargoListed(h, "/usr/local", "tend-cargo-test"); got != "3.0.0\n" || cargoPresent(h, bin+"/tct") || cargoPresent(h, bin+"/tct2") || h.sh(bin+"/tct3") != "3.0.0  none\n" {
+			if got := cargoListed(s, "tend-cargo-test"); got != "3.0.0\n" || cargoPresent(h, bin+"/tct") || cargoPresent(h, bin+"/tct2") || h.sh(bin+"/tct3") != "3.0.0  none\n" {
 				t.Fatalf("installs %q: %s", got, h.sh("ls "+bin))
 			}
 		}
@@ -867,7 +898,7 @@ cargo_package "t" {
 		if got := summary(h.apply(h.graph(""))); got != "cargo_package.t:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := cargoListed(h, "/usr/local", "tend-cargo-test"); got != "" || cargoPresent(h, bin+"/tct") || cargoPresent(h, bin+"/tct3") {
+		if got := cargoListed(s, "tend-cargo-test"); got != "" || cargoPresent(h, bin+"/tct") || cargoPresent(h, bin+"/tct3") {
 			t.Fatalf("left: %q", got)
 		}
 	})
@@ -877,17 +908,18 @@ cargo_package "t" {
 // every feature on (--all-features) differs from it, and is drift. tend
 // builds for release, whatever profile a build by hand used.
 func TestCargoPackageAllFeatures(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
+		s := mainScope(h)
 		cargoRepo(h)
 		const url = "file://" + cargoRepoDir
-		const bin = "/usr/local/bin"
-		h.fixture("cd / && cargo install --root /usr/local --git "+url+" --tag v1.0.0 --all-features --debug tend-cargo-test",
-			"cd / && cargo uninstall --root /usr/local tend-cargo-test >/dev/null 2>&1; true")
+		bin := s.bin
+		s.fixture("cargo install --root "+s.prefix+" --git "+url+" --tag v1.0.0 --all-features --debug tend-cargo-test",
+			cargoUninstall(s, "tend-cargo-test"))
 		cargoSays(h, bin, "1.0.0 base,extra none")
 		profileIs := func() string {
 			t.Helper()
-			return h.sh(`grep -o '"tend-cargo-test [^"]*":{[^}]*}' /usr/local/.crates2.json | grep -o '"profile":"[a-z]*"'`)
+			return h.sh(`grep -o '"tend-cargo-test [^"]*":{[^}]*}' ` + s.prefix + `/.crates2.json | grep -o '"profile":"[a-z]*"'`)
 		}
 		// "dev" for cargo 1.75, "debug" for 1.100.
 		if got := profileIs(); got != `"profile":"dev"`+"\n" && got != `"profile":"debug"`+"\n" {
@@ -898,7 +930,7 @@ func TestCargoPackageAllFeatures(t *testing.T) {
 cargo_package "t" {
   name = "tend-cargo-test"
   git  = "` + url + `"
-  tag  = "` + tag + `"
+  tag  = "` + tag + `"` + s.attr() + `
 }`)
 		}
 
@@ -913,7 +945,7 @@ cargo_package "t" {
 		}
 
 		// Rebuilt by hand with every feature: drift, fixed.
-		cargoBy(h, "install --root /usr/local --git "+url+" --tag v2.0.0 --all-features tend-cargo-test")
+		cargoInstall(s, "--git "+url+" --tag v2.0.0 --all-features tend-cargo-test")
 		cargoSays(h, bin, "2.0.0 base,extra none")
 		p := h.plan(cfg("v2.0.0"))
 		if len(p.Drift) != 1 || len(p.Drift[0].Diff) != 1 || p.Drift[0].Diff[0].Attr != "all_features" || summary(p) != "cargo_package.t:update" {
@@ -930,8 +962,9 @@ cargo_package "t" {
 // and logs never show the token: it reads the source
 // without it and builds from there, with git's own credentials.
 func TestCargoPackageAdoptedCredentials(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
+		s := mainScope(h)
 		if h.root("command -v python3").Run() != nil {
 			h.install("python3")
 		}
@@ -942,17 +975,17 @@ func TestCargoPackageAdoptedCredentials(t *testing.T) {
 		// A git server over dumb HTTP, which takes any user and password.
 		// Its shell keeps none of the session's descriptors: bash waits in
 		// it for python, and the session would not end.
-		h.fixture("rm -rf "+srv+" && mkdir -p "+srv+" && git clone -q --bare "+cargoRepoDir+" "+srv+"/r.git && git -C "+srv+"/r.git update-server-info"+
-			" && { (cd "+srv+" && exec python3 -m http.server 18999 --bind 127.0.0.1) </dev/null >/dev/null 2>&1 & }"+
-			" && for i in $(seq 20); do git ls-remote -q http://"+remote+" >/dev/null 2>&1 && break; sleep 0.5; done && git ls-remote -q http://"+remote+" >/dev/null",
+		h.fixture("rm -rf "+srv+" && mkdir -p "+srv+" && git clone -q --bare "+cargoRepoDir+" "+srv+"/r.git && git -C "+srv+"/r.git update-server-info",
 			"pkill -f 'http[.]server 18999'; rm -rf "+srv)
+		s.run("{ (cd " + srv + " && exec python3 -m http.server 18999 --bind 127.0.0.1) </dev/null >/dev/null 2>&1 & }" +
+			" && for i in $(seq 20); do git ls-remote -q http://" + remote + " >/dev/null 2>&1 && break; sleep 0.5; done && git ls-remote -q http://" + remote + " >/dev/null")
 		// git's own fetch, as a private repository needs (and
 		// cargo's own does not speak dumb HTTP).
-		h.fixture("test ! -e /root/.cargo/config.toml && mkdir -p /root/.cargo && printf '[net]\\ngit-fetch-with-cli = true\\n' > /root/.cargo/config.toml",
-			"rm -f /root/.cargo/config.toml")
-		h.fixture("cd / && cargo install -q --root /usr/local --git http://tend:"+secret+"@"+remote+" --tag v1.0.0 tend-cargo-test",
-			"cd / && cargo uninstall --root /usr/local tend-cargo-test >/dev/null 2>&1; true")
-		if got := h.sh("cat /usr/local/.crates2.json"); !strings.Contains(got, secret) {
+		s.fixture("test ! -e ~/.cargo/config.toml && mkdir -p ~/.cargo && printf '[net]\\ngit-fetch-with-cli = true\\n' > ~/.cargo/config.toml",
+			"rm -f ~/.cargo/config.toml")
+		s.fixture("cargo install -q --root "+s.prefix+" --git http://tend:"+secret+"@"+remote+" --tag v1.0.0 tend-cargo-test",
+			cargoUninstall(s, "tend-cargo-test"))
+		if got := h.sh("cat " + s.prefix + "/.crates2.json"); !strings.Contains(got, secret) {
 			t.Fatalf("cargo did not record the token: %s", got)
 		}
 
@@ -960,7 +993,7 @@ func TestCargoPackageAdoptedCredentials(t *testing.T) {
 cargo_package "t" {
   name = "tend-cargo-test"
   git  = "http://` + remote + `"
-  tag  = "v2.0.0"
+  tag  = "v2.0.0"` + s.attr() + `
 }`)
 		p := h.plan(g)
 		if b, _ := json.Marshal(p); strings.Contains(string(b), secret) || summary(p) != "cargo_package.t:create(adopt)" ||
@@ -975,8 +1008,8 @@ cargo_package "t" {
 			}
 		}
 		apply(g)
-		cargoSays(h, "/usr/local/bin", "2.0.0 base none")
-		if got := h.sh("grep -rl " + secret + " /var/lib/tend || true"); got != "" {
+		cargoSays(h, s.bin, "2.0.0 base none")
+		if got := h.sh("grep -rl " + secret + " " + h.stateDir() + " || true"); got != "" {
 			t.Errorf("the state keeps the token: %s", got)
 		}
 		apply(h.graph(removed("cargo_package.t", "delete")))
@@ -997,11 +1030,12 @@ func TestCargoPackageSELinuxRebuilds(t *testing.T) {
 			t.Skip("needs SELinux")
 		}
 		cargoTool(h)
+		s := everyScope(h)
 		const exe = "/usr/local/bin/helloworld-yliu"
 		const dir = "/var/tmp/tend-cargo-se"
 		cargoRepoIn(h, dir, false)
-		h.fixture("cd / && cargo install -q --root /usr/local helloworld-yliu@0.1.0",
-			"cd / && cargo uninstall --root /usr/local helloworld-yliu >/dev/null 2>&1; true")
+		s.fixture("cargo install -q --root "+s.prefix+" helloworld-yliu@0.1.0",
+			cargoUninstall(s, "helloworld-yliu"))
 		runs := func(what, path string) {
 			t.Helper()
 			if got := h.sh("stat -c %C " + path); !strings.Contains(got, ":bin_t:") {
@@ -1046,26 +1080,27 @@ file "stamp" {
 // whose four slashes cargo records as three. Both install, converge and
 // are adopted as written.
 func TestCargoPackageSourcesAsRecorded(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
+		s := mainScope(h)
 		v1, _ := cargoRepo(h)
 		h.sh("git -C " + cargoRepoDir + " tag 'v1.0.0+b' " + v1)
-		const bin = "/usr/local/bin"
-		h.fixture("true", "cd / && cargo uninstall --root /usr/local tend-cargo-test >/dev/null 2>&1; true")
+		bin := s.bin
+		s.fixture("true", cargoUninstall(s, "tend-cargo-test"))
 		// cargo's record, as cargo wrote it: cargo 1.75's install --list
 		// reads the tag back as a URL query, "v1.0.0 b".
 		recorded := func() {
 			t.Helper()
 			key := `"tend-cargo-test 1.0.0 (git+file://` + cargoRepoDir + `?tag=v1.0.0+b#` + v1 + `)"`
-			if h.root("grep -qF "+quote(key)+" /usr/local/.crates2.json").Run() != nil {
-				t.Fatalf("no %s in %s", key, h.sh("cat /usr/local/.crates2.json"))
+			if h.root("grep -qF "+quote(key)+" "+s.prefix+"/.crates2.json").Run() != nil {
+				t.Fatalf("no %s in %s", key, h.sh("cat "+s.prefix+"/.crates2.json"))
 			}
 		}
 		cfg := h.graph(`
 cargo_package "t" {
   name = "tend-cargo-test"
   git  = "file:///` + cargoRepoDir + `"
-  tag  = "v1.0.0+b"
+  tag  = "v1.0.0+b"` + s.attr() + `
 }`)
 		if got := summary(h.apply(cfg)); got != "cargo_package.t:create" {
 			t.Fatalf("got %s", got)
@@ -1077,7 +1112,7 @@ cargo_package "t" {
 		}
 
 		// Installed by hand from that tag: adopted with nothing to change.
-		cargoBy(h, "install -q --root /usr/local --git file://"+cargoRepoDir+" --tag 'v1.0.0+b' tend-cargo-test")
+		cargoInstall(s, "-q --git file://"+cargoRepoDir+" --tag 'v1.0.0+b' tend-cargo-test")
 		p := h.plan(cfg)
 		if got := summary(p); got != "cargo_package.t:create(adopt)" || len(p.Changes[0].Diff) != 0 {
 			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
@@ -1089,7 +1124,7 @@ cargo_package "t" {
   name         = "tend-cargo-test"
   git          = "file:///` + cargoRepoDir + `"
   tag          = "v1.0.0+b"
-  triggered_by = [file.stamp]
+  triggered_by = [file.stamp]` + s.attr() + `
 }
 file "stamp" {
   path    = "/var/tmp/tend-cargo-stamp"
@@ -1104,20 +1139,21 @@ file "stamp" {
 // A version with build metadata names the release cargo installs for it:
 // helloworld-yliu@0.1.1+meta is recorded as 0.1.1.
 func TestCargoPackageVersionMetadata(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
-		h.fixture("cd / && cargo install -q --root /usr/local helloworld-yliu@0.1.0",
-			"cd / && cargo uninstall --root /usr/local helloworld-yliu >/dev/null 2>&1; true")
-		p := h.apply(cargoHello(h, "0.1.1+meta", ""))
+		s := mainScope(h)
+		s.fixture("cargo install -q --root "+s.prefix+" helloworld-yliu@0.1.0",
+			cargoUninstall(s, "helloworld-yliu"))
+		p := h.apply(cargoHello(s, "0.1.1+meta"))
 		if got := summary(p); got != "cargo_package.hello:create(adopt)" || len(p.Changes[0].Diff) != 1 ||
 			p.Changes[0].Diff[0].Old != "0.1.0" || p.Changes[0].Diff[0].New != "0.1.1" {
 			t.Fatalf("got %s %+v", got, p.Changes[0].Diff)
 		}
-		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.1" {
+		if v := cargoInstalled(s, "helloworld-yliu"); v != "0.1.1" {
 			t.Fatalf("version %q", v)
 		}
 		// The same release written without it: no change.
-		if p := h.plan(cargoHello(h, "0.1.1", "")); !p.Empty() || p.HasDrift() {
+		if p := h.plan(cargoHello(s, "0.1.1")); !p.Empty() || p.HasDrift() {
 			t.Fatalf("0.1.1: %s %+v", summary(p), p.Drift)
 		}
 		h.apply(h.graph(removed("cargo_package.hello", "delete")))
@@ -1126,31 +1162,31 @@ func TestCargoPackageVersionMetadata(t *testing.T) {
 
 // A create that cargo completes but whose result tend's check refuses
 // leaves nothing, so that the next plan does not adopt tend's own build; an
-// update leaves the build, which the next apply fixes. tester's rustup cargo
+// update leaves the build, which the next apply fixes. The user's rustup cargo
 // stands in for a build that goes wrong: it runs the distribution's, then,
 // after a build of the tag in ~/tend-break, deletes tct2.
 func TestCargoPackageRefusedBuild(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
 		cargoRepo(h)
-		h.user("tester")
-		const local = "/home/tester/.local"
-		const bin = local + "/bin"
-		cargo := strings.TrimSpace(h.sh("command -v cargo"))
+		h.user("tend-tester")
+		s, home := userScope(h, "tend-tester"), h.home("tend-tester")
+		bin := s.bin
+		cargo := strings.TrimSpace(s.run("command -v cargo"))
 		script := "#!/bin/sh\n" + cargo + " \"$@\" || exit\n" +
-			"b=$(cat /home/tester/tend-break 2>/dev/null) || exit 0\n" +
+			"b=$(cat " + home + "/tend-break 2>/dev/null) || exit 0\n" +
 			"case \" $* \" in *\" --tag $b \"*) rm -f " + bin + "/tct2 ;; esac\n"
-		h.sh("mkdir -p /home/tester/.cargo/bin && printf '%s' " + quote(script) + " > /home/tester/.cargo/bin/cargo" +
-			" && chmod 755 /home/tester/.cargo/bin/cargo && chown -R tester: /home/tester/.cargo")
+		own := home + "/.cargo/bin/cargo"
+		s.run("mkdir -p " + home + "/.cargo/bin && printf '%s' " + quote(script) + " > " + own + " && chmod 755 " + own)
 		breaks := func(tag string) {
 			t.Helper()
-			h.sh("echo " + tag + " > /home/tester/tend-break")
+			h.sh("echo " + tag + " > " + home + "/tend-break")
 		}
 		cfg := func(tag string) *graph.Graph {
 			return h.graph(`
 cargo_package "t" {
   name = "tend-cargo-test"
-  user = "tester"
+  user = "tend-tester"
   git  = "file://` + cargoRepoDir + `"
   tag  = "` + tag + `"
 }`)
@@ -1164,14 +1200,14 @@ cargo_package "t" {
 		says := func(want string) {
 			t.Helper()
 			cargoSays(h, bin, want)
-			if got := cargoListed(h, local, "tend-cargo-test"); got != strings.Fields(want)[0]+"\n" {
+			if got := cargoListed(s, "tend-cargo-test"); got != strings.Fields(want)[0]+"\n" {
 				t.Fatalf("installs %q", got)
 			}
 		}
 
 		breaks("v1.0.0")
 		fails(cfg("v1.0.0"))
-		if got := cargoListed(h, local, "tend-cargo-test"); got != "" || cargoPresent(h, bin+"/tct") {
+		if got := cargoListed(s, "tend-cargo-test"); got != "" || cargoPresent(h, bin+"/tct") {
 			t.Fatalf("left: %q", got)
 		}
 		if got := summary(h.plan(cfg("v1.0.0"))); got != "cargo_package.t:create" {
@@ -1198,13 +1234,14 @@ cargo_package "t" {
 func TestCargoPackageRootCargoLink(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		cargoTool(h)
+		s := everyScope(h)
 		const elsewhere = "/var/tmp/tend-root-cargo"
 		h.fixture("test ! -e /root/.cargo.tend-aside && { test ! -e /root/.cargo || mv /root/.cargo /root/.cargo.tend-aside; } && rm -rf "+elsewhere+" && mkdir "+elsewhere+" && ln -s "+elsewhere+" /root/.cargo",
 			"rm -f /root/.cargo; rm -rf "+elsewhere+"; test ! -e /root/.cargo.tend-aside || mv /root/.cargo.tend-aside /root/.cargo")
-		if got := summary(h.apply(cargoHello(h, "0.1.1", ""))); got != "cargo_package.hello:create" {
+		if got := summary(h.apply(cargoHello(s, "0.1.1"))); got != "cargo_package.hello:create" {
 			t.Fatalf("got %s", got)
 		}
-		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "0.1.1" {
+		if v := cargoInstalled(s, "helloworld-yliu"); v != "0.1.1" {
 			t.Fatalf("version %q", v)
 		}
 		if got := h.sh("ls -A " + elsewhere); strings.Contains(got, "tend-build") {
@@ -1213,7 +1250,7 @@ func TestCargoPackageRootCargoLink(t *testing.T) {
 		if got := summary(h.apply(h.graph(""))); got != "cargo_package.hello:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if v := cargoInstalled(h, "/usr/local", "helloworld-yliu"); v != "" {
+		if v := cargoInstalled(s, "helloworld-yliu"); v != "" {
 			t.Fatalf("left: %q", v)
 		}
 	})
@@ -1230,16 +1267,16 @@ func cargoScript(path string) string {
 // built with all of its executables, which may be others by now; cargo then
 // refuses to overwrite what is not the crate's.
 func TestCargoPackageSomeExecutables(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
 		cargoRepo(h)
-		h.user("tester")
-		const local = "/home/tester/.local"
-		const bin = local + "/bin"
-		// some: tester has tct alone from source, and a script at tct2.
+		h.user("tend-tester")
+		s := userScope(h, "tend-tester")
+		local, bin := s.prefix, s.bin
+		// some: the user has tct alone from source, and a script at tct2.
 		some := func(source string) {
 			t.Helper()
-			h.as("tester", "cd && cargo uninstall -q --root "+local+" tend-cargo-test 2>/dev/null; rm -rf "+bin+"; cp -r "+cargoRepoDir+" src-copy 2>/dev/null; "+
+			h.as("tend-tester", "cd && cargo uninstall -q --root "+local+" tend-cargo-test 2>/dev/null; rm -rf "+bin+"; cp -r "+cargoRepoDir+" src-copy 2>/dev/null; "+
 				"cargo install -q --root "+local+" "+source+" --bin tct tend-cargo-test && "+cargoScript(bin+"/tct2"))
 		}
 		cfg := func(source, build string) *graph.Graph {
@@ -1250,7 +1287,7 @@ file "build" {
 }
 cargo_package "t" {
   name     = "tend-cargo-test"
-  user     = "tester"
+  user     = "tend-tester"
   ` + source + `
   triggered_by = [file.build]
   lifecycle {
@@ -1298,7 +1335,7 @@ cargo_package "t" {
 		kept("an example's repair")
 		h.apply(h.graph(""))
 
-		const path = `path = "/home/tester/src-copy"`
+		path := `path = "` + h.home("tend-tester") + `/src-copy"`
 		refused := func(what, build string) {
 			t.Helper()
 			if err := cargoApplyErr(h, cfg(path, build)); err == nil || !strings.Contains(err.Error(), "binary `tct2` already exists in destination") {
@@ -1335,12 +1372,11 @@ cargo_package "t" {
 // link, is someone else's: a problem the plan shows. An apply that would
 // overwrite it fails and names it, and removal leaves it.
 func TestCargoPackageForeignProgram(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
 		cargoRepo(h)
-		h.user("tester")
-		for user, prefix := range map[string]string{"": "/usr/local", "tester": "/home/tester/.local"} {
-			bin := prefix + "/bin"
+		for _, s := range bothScopes(h) {
+			bin := s.bin
 			cfg := func(tag, build string) *graph.Graph {
 				return h.graph(`
 file "build" {
@@ -1349,7 +1385,7 @@ file "build" {
 }
 cargo_package "t" {
   name         = "tend-cargo-test"
-  user         = "` + user + `"
+  user         = "` + s.user + `"
   git          = "file://` + cargoRepoDir + `"
   tag          = "` + tag + `"
   triggered_by = [file.build]
@@ -1368,7 +1404,7 @@ cargo_package "t" {
 				if err := cargoApplyErr(h, g); err == nil || !strings.Contains(err.Error(), foreign) {
 					t.Fatalf("%s: err = %v", what, err)
 				}
-				if got := h.sh(bin + "/tct"); got != "mine\n" || cargoInstalled(h, prefix, "tend-cargo-test") != "1.0.0" {
+				if got := h.sh(bin + "/tct"); got != "mine\n" || cargoInstalled(s, "tend-cargo-test") != "1.0.0" {
 					t.Fatalf("%s: tct: %q", what, got)
 				}
 			}
@@ -1387,7 +1423,7 @@ cargo_package "t" {
 			h.sh("mv " + bin + "/tend-cargo-mine " + bin + "/tct && ln -sf /usr/bin/env " + bin + "/tct2")
 			before := h.sh("stat -c '%i %a %U' " + bin + "/tct " + bin + "/tct2")
 			h.apply(h.graph(""))
-			if got := h.sh("stat -c '%i %a %U' " + bin + "/tct " + bin + "/tct2"); got != before || cargoInstalled(h, prefix, "tend-cargo-test") != "" {
+			if got := h.sh("stat -c '%i %a %U' " + bin + "/tct " + bin + "/tct2"); got != before || cargoInstalled(s, "tend-cargo-test") != "" {
 				t.Fatalf("%s: %q, was %q", bin, got, before)
 			}
 			if got := h.sh(bin + "/tct; readlink " + bin + "/tct2; ls -A " + bin + " | grep tend || true"); got != "mine\n/usr/bin/env\n" {
@@ -1403,12 +1439,7 @@ cargo_package "t" {
 				h.sh("rm -f " + bin + "/tct " + bin + "/tct2")
 				h.apply(cfg("v1.0.0", "2"))
 				h.sh(script + " && mv " + bin + "/tct " + bin + "/.tend-kept-tct && touch " + bin + "/tct")
-				uninstall := "cargo uninstall -q --root " + prefix + " tend-cargo-test"
-				if user == "" {
-					h.sh(uninstall)
-				} else {
-					h.as(user, uninstall)
-				}
+				s.run("cargo uninstall -q --root " + s.prefix + " tend-cargo-test")
 			}
 			back := func(what string) {
 				t.Helper()
@@ -1433,23 +1464,23 @@ cargo_package "t" {
 // A user's ~/.local/bin may be an absolute link inside their home: removal
 // goes ahead with a script in place of one executable and the other missing.
 func TestCargoPackageLinkedBin(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cargoTool(h)
 		cargoRepo(h)
-		h.user("tester")
-		const bin = "/home/tester/bin"
-		h.as("tester", "cd && mkdir bin .local && ln -s "+bin+" .local/bin")
+		h.user("tend-tester")
+		s, bin := userScope(h, "tend-tester"), h.home("tend-tester")+"/bin"
+		h.as("tend-tester", "cd && mkdir bin .local && ln -s "+bin+" .local/bin")
 		h.apply(h.graph(`
 cargo_package "t" {
   name = "tend-cargo-test"
-  user = "tester"
+  user = "tend-tester"
   git  = "file://` + cargoRepoDir + `"
   tag  = "v1.0.0"
 }`))
 		cargoSays(h, bin, "1.0.0 base none")
 		h.sh(cargoScript(bin+"/tct") + " && rm " + bin + "/tct2")
 		h.apply(h.graph(""))
-		if got := h.sh("ls -A " + bin + "; " + bin + "/tct"); got != "tct\nmine\n" || cargoInstalled(h, "/home/tester/.local", "tend-cargo-test") != "" {
+		if got := h.sh("ls -A " + bin + "; " + bin + "/tct"); got != "tct\nmine\n" || cargoInstalled(s, "tend-cargo-test") != "" {
 			t.Fatalf("%s: %q", bin, got)
 		}
 	})

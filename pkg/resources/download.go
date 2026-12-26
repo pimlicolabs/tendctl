@@ -25,10 +25,16 @@ type DownloadSpec struct {
 	SHA256 string `hcl:"sha256,optional" json:"sha256,omitempty" doc:"Expected SHA-256 of the content, in hex. Set it whenever the source publishes stable content: the download is verified, and a changed file is drift. Change it together with url: a new url whose content has another checksum fails, and the file stays as it is. Without it, the file is downloaded again only when url changes."`
 	Mode   string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0644\"."`
 	Owner  string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
-	Group  string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
+	Group  string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\", on macOS \"wheel\"."`
 }
 
 var hexSHA256 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func (s *DownloadSpec) HostDefaults(family string) {
+	if s.Group == "" {
+		s.Group = defaultGroup(family)
+	}
+}
 
 func (s *DownloadSpec) Normalize() error {
 	if err := checkPath(s.Path); err != nil {
@@ -84,6 +90,8 @@ type downloadImpl struct{}
 var Download = resource.Define[DownloadSpec, downloadObserved, placed]("download",
 	"A file downloaded from a URL, such as a release binary. Removing it deletes the file.",
 	true, downloadImpl{})
+
+func (downloadImpl) Systems() []string { return linuxAndMacOS }
 
 func (downloadImpl) ID(s *DownloadSpec) string { return s.Path }
 
@@ -298,11 +306,11 @@ func fetchOnce(c *resource.Ctx, s *DownloadSpec) (at placed, retry bool, err err
 	if err := e.refuseLocked(); err != nil {
 		return at, false, err
 	}
-	tmp, err := e.temp()
+	tmp, beside, err := e.temp()
 	if err != nil {
 		return at, false, err
 	}
-	defer os.Remove(tmp.Name())
+	defer beside.unlink()
 	defer tmp.Close()
 	h := sha256.New()
 	if _, err := io.Copy(io.MultiWriter(tmp, h), resp.Body); err != nil {
@@ -323,5 +331,5 @@ func fetchOnce(c *resource.Ctx, s *DownloadSpec) (at placed, retry bool, err err
 	if err := tmp.Close(); err != nil {
 		return at, false, named(err, s.Path)
 	}
-	return e.placed(), false, e.rename(tmp.Name())
+	return e.placed(), false, e.rename(beside)
 }

@@ -67,6 +67,9 @@ func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 		if imp.ID != "" && addr != to.String() {
 			return nil, fmt.Errorf("%s has for_each: name one instance, such as %s, to import by id", to, addr)
 		}
+		if t := e.elsewhere[r.Type]; t != nil {
+			return nil, fmt.Errorf("%s: %s", addr, guard(t))
+		}
 		t, ok := e.Registry[r.Type]
 		if !ok {
 			return nil, fmt.Errorf("%s: unknown resource type %q", addr, r.Type)

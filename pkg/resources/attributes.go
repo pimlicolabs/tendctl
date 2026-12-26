@@ -21,9 +21,8 @@ const (
 )
 
 const (
-	lockFlags = FS_IMMUTABLE_FL | FS_APPEND_FL           // the lock bits
-	attrFlags = lockFlags | FS_NODUMP_FL | FS_NOATIME_FL // what attributes manages
-	keptFlags = FS_FL_USER_MODIFIABLE | FS_NOCOW_FL      // what a rewrite keeps
+	attrLocks = FS_IMMUTABLE_FL | FS_APPEND_FL           // the lock bits attributes manages
+	attrFlags = attrLocks | FS_NODUMP_FL | FS_NOATIME_FL // all it manages
 )
 
 // attrTable names the flags attributes manages, in lsattr's order, with
@@ -141,12 +140,12 @@ func replacementFlags(tmp, replaced, managed uint32, empty bool) uint32 {
 // lockWords names the lock bits of flags, as lsattr's letters and in words;
 // what is empty without one.
 func lockWords(flags uint32) (what, letters string) {
-	switch flags & lockFlags {
+	switch flags & attrLocks {
 	case FS_IMMUTABLE_FL:
 		return "immutable", "i"
 	case FS_APPEND_FL:
 		return "append-only", "a"
-	case lockFlags:
+	case attrLocks:
 		return "immutable and append-only", "ia"
 	}
 	return "", ""
@@ -180,7 +179,7 @@ func (e *entry) removeUnlocked(managed bool, remove func() error) error {
 	if !managed {
 		return remove()
 	}
-	f, err := e.openInode()
+	f, err := e.open()
 	if err != nil {
 		return err
 	}

@@ -254,7 +254,8 @@ func TestDirectoryDeletesNoMount(t *testing.T) {
 	}
 	disk := filepath.Join(root, "d/disk")
 	mkTree(t, root, "d/a", "d/disk/precious", "d2/x", "ln>d")
-	mountinfoAt(t, "2 1 0:26 / / rw - ext4 /dev/vda1 rw\n30 2 0:40 / "+disk+" rw - ext4 /dev/vdb1 rw\n")
+	t.Cleanup(func() { listMounts = hostMounts })
+	listMounts = func() ([]mounted, error) { return []mounted{{"/dev/vda1", "/"}, {"/dev/vdb1", disk}}, nil }
 	want := " while /dev/vdb1 is mounted at " + disk + ": unmount it first"
 	for _, path := range []string{"d", "d/disk", "ln/disk"} {
 		made, err := placeOf(filepath.Join(root, path))

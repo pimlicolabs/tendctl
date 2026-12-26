@@ -19,8 +19,10 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
-// DefaultDir is where state, the lock and type data live on a host.
-const DefaultDir = "/var/lib/tend"
+// DefaultDir is where state, the lock and type data live on a host. Only the
+// linker sets another: the e2e tests' tend for the Mac has one of its own
+// (e2e/mac.StateDir).
+var DefaultDir = "/var/lib/tend"
 
 // Version is the state format version. A different version is refused.
 const Version = 1
@@ -373,11 +375,11 @@ func (s Store) Save(st *State) error {
 // time. It fails at once instead of waiting if another run holds it.
 func (s Store) Lock() (unlock func(), err error) {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create state dir: %w", err)
+		return nil, fmt.Errorf("create state dir: %w", needsRoot(err))
 	}
 	f, err := os.OpenFile(filepath.Join(s.Dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("open lock: %w", err)
+		return nil, fmt.Errorf("open lock: %w", needsRoot(err))
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
@@ -390,4 +392,13 @@ func (s Store) Lock() (unlock func(), err error) {
 		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		f.Close()
 	}, nil
+}
+
+// needsRoot adds to err, of a user who may not reach the state, what tend needs:
+// every run starts here, so it is where one without root ends.
+func needsRoot(err error) error {
+	if errors.Is(err, os.ErrPermission) && os.Geteuid() != 0 {
+		return fmt.Errorf("%w: tend needs root, so run it with sudo", err)
+	}
+	return err
 }
