@@ -599,6 +599,25 @@ func TestCommandInterruptedUnits(t *testing.T) {
 	}
 }
 
+// TestCommandCtrlC: a command that asks for it finds the interrupt on its
+// standard input too, which is open and empty until then.
+func TestCommandCtrlC(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	time.AfterFunc(300*time.Millisecond, cancel)
+	cmd := sh(`trap '' INT; head -c 1 | od -An -tx1 | tr -d ' \n'`)
+	cmd.CtrlC = true
+	if out, err := (&Ctx{Context: WithInterrupt(ctx)}).Run(cmd); err != nil || out != "03" {
+		t.Errorf("read %q, %v", out, err)
+	}
+	// One that does not read it ends as ever.
+	cmd = sh("echo done")
+	cmd.CtrlC = true
+	if out, err := (&Ctx{Context: context.Background()}).Run(cmd); err != nil || out != "done\n" {
+		t.Errorf("got %q, %v", out, err)
+	}
+}
+
 // TestCommandInterruptedWhole: of an interrupted command nothing goes on, with
 // its output closed as well, wherever the work is done.
 func TestCommandInterruptedWhole(t *testing.T) {

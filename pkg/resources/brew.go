@@ -122,15 +122,15 @@ const brewLockWait = 10 * time.Minute
 // and leave a package it says it could not install. So the callers look
 // at the host after it.
 func (b *homebrew) run(c *resource.Ctx, args ...string) (string, error) {
-	return b.runEnv(c, nil, args...)
-}
-
-func (b *homebrew) runEnv(c *resource.Ctx, env []string, args ...string) (string, error) {
-	cmd, err := b.command(args, env...)
+	cmd, err := b.command(args)
 	if err != nil {
 		return "", err
 	}
-	c.Logf("brew %s", strings.Join(args, " "))
+	return b.runCommand(c, cmd)
+}
+
+func (b *homebrew) runCommand(c *resource.Ctx, cmd resource.Command) (string, error) {
+	c.Logf("brew %s", strings.Join(cmd.Args, " "))
 	out, err := retryBusy(c, brewLockWait, func(time.Duration) (string, error) { return c.Run(cmd) }, brewLocked)
 	if hint := brewHint(out, cmd.User); err != nil && hint != "" {
 		err = fmt.Errorf("%w\n%s", err, hint)
@@ -142,8 +142,16 @@ func (b *homebrew) runEnv(c *resource.Ctx, env []string, args ...string) (string
 // casks when its copy is older than some minutes, as apt-get update does
 // before an apt_package's install. The rest of brew update does not run: it
 // upgrades Homebrew itself, and moves every tap.
+//
+// A build and a post-install step run on a terminal that brew makes for them,
+// and brew waits for them also when it is interrupted: CtrlC reaches them.
 func (b *homebrew) install(c *resource.Ctx, args ...string) (string, error) {
-	return b.runEnv(c, []string{"HOMEBREW_FORCE_API_AUTO_UPDATE=1"}, append([]string{"install"}, args...)...)
+	cmd, err := b.command(append([]string{"install"}, args...), "HOMEBREW_FORCE_API_AUTO_UPDATE=1")
+	if err != nil {
+		return "", err
+	}
+	cmd.CtrlC = true
+	return b.runCommand(c, cmd)
 }
 
 // brewLocked returns the line of out that says another brew is at work on the
@@ -408,15 +416,20 @@ type cask struct {
 	Formulae, Casks []string
 	// Missing are the paths of its apps that are not where brew put them.
 	Missing []string
-	// Bare says that brew wrote no receipt for it, as before Homebrew 4.4, so
-	// that only its token is known.
+	// Bare says that brew wrote no receipt for it, so that only its token is
+	// known: brew is the last to write it, and did not before Homebrew 4.4.
 	Bare bool
 }
 
 // cask reads the installed cask name; ok is false when it is not installed,
-// also when another tap's of the same name is.
+// also when another tap's of the same name is. One that was renamed is found by
+// its old name too, as a formula is.
 func (b *homebrew) cask(name string) (k cask, ok bool, err error) {
-	k, ok, err = b.readCask(path.Base(name))
+	token, err := b.renamed("Caskroom", path.Base(name))
+	if err != nil {
+		return cask{}, false, err
+	}
+	k, ok, err = b.readCask(token)
 	if err != nil || !ok || !k.Bare && tapOf(k.Name) != tapOf(name) {
 		return cask{}, false, err
 	}
@@ -489,6 +502,11 @@ func (b *homebrew) casks() ([]cask, error) {
 	}
 	var all []cask
 	for _, token := range tokens {
+		if to, err := b.renamed("Caskroom", token); err != nil {
+			return nil, err
+		} else if to != token {
+			continue
+		}
 		k, ok, err := b.readCask(token)
 		if err != nil {
 			return nil, err

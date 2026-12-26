@@ -127,6 +127,7 @@ func TestBrewCask(t *testing.T) {
 "runtime_dependencies":{"formula":[{"full_name":"sqlite"}],"cask":[{"full_name":"tend/e2e/tend-test"}]},
 "uninstall_artifacts":[{"uninstall":[{"quit":"x"}]},{"app":["TendTest.app",{"target":"TendAuto.app"}]}]}`,
 		"Caskroom/tend-auto/1.0/TendTest.app": "-> " + gone,
+		"Caskroom/tend-old":                   "-> tend-auto", // renamed by brew migrate
 		// Without a receipt: installed by an old Homebrew, and a failed install.
 		"Caskroom/bare/.metadata/1.0/20240101000000.000/Casks/bare.rb": "",
 		"Caskroom/failed/.metadata/config.json":                        "{}",
@@ -138,6 +139,7 @@ func TestBrewCask(t *testing.T) {
 		"tend/e2e/tend-test": &test,
 		"tend-test":          nil,
 		"tend-auto":          &auto,
+		"tend-old":           &auto,
 		"bare":               &bare,
 		"user/repo/bare":     &bare,
 		"failed":             nil,

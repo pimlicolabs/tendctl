@@ -312,7 +312,15 @@ func (brewTapImpl) CheckRemovals(c *resource.Ctx, specs []*BrewTapSpec) ([]resou
 	going := slices.Concat(*resource.RunValue[[]string](c, brewPlanned), r.keptOff)
 	casks := slices.Clone(*resource.RunValue[[]string](c, brewCasksPlanned))
 	for _, spec := range c.Declared {
-		if k, ok := spec.(*BrewCaskSpec); ok && k.Absent {
+		s, ok := spec.(*BrewCaskSpec)
+		if !ok || !s.Absent {
+			continue
+		}
+		k, ok, err := b.cask(s.Name)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
 			casks = append(casks, k.Name)
 		}
 	}

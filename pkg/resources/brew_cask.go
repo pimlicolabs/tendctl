@@ -141,20 +141,36 @@ func (brewCaskImpl) Create(c *resource.Ctx, s *BrewCaskSpec, existing *brewCaskO
 		return none, err
 	}
 	defer b.Close()
-	return none, b.installCask(c, s.Name)
+	return none, b.installCask(c, s.Name, false)
 }
 
 // installCask installs a cask that is not installed. brew takes back what it
-// did when that fails.
-func (b *homebrew) installCask(c *resource.Ctx, name string, flags ...string) error {
+// did when that fails, but not when it is interrupted: then it leaves the app,
+// and the cask without a receipt. That is uninstalled, unless an app that was
+// there before is to be adopted: it is not tend's to delete.
+func (b *homebrew) installCask(c *resource.Ctx, name string, adopt bool) error {
 	if err := b.needTap(c, name); err != nil {
 		return err
 	}
-	out, err := b.install(c, append(append([]string{"--cask"}, flags...), name)...)
-	if err != nil {
+	args := []string{"--cask", name}
+	if adopt {
+		args = []string{"--cask", "--adopt", name}
+	}
+	out, err := b.install(c, args...)
+	if err == nil {
+		return b.checkCask(name, true, out)
+	}
+	if adopt {
 		return err
 	}
-	return b.checkCask(name, true, out)
+	k, ok, rerr := b.cask(name)
+	if rerr == nil && ok && k.Bare {
+		rerr = b.uninstallCask(c, k)
+	}
+	if rerr != nil {
+		err = fmt.Errorf("%w; undoing it failed: %w", err, rerr)
+	}
+	return err
 }
 
 // checkCask is an error unless the cask is installed, or is not, after a brew
@@ -188,7 +204,7 @@ func (brewCaskImpl) Update(c *resource.Ctx, s *BrewCaskSpec, current brewCaskObs
 	case s.Absent:
 		return nil
 	case !ok:
-		err := b.installCask(c, s.Name, "--adopt")
+		err := b.installCask(c, s.Name, true)
 		if err != nil && strings.Contains(err.Error(), "is different from the one being installed") {
 			err = fmt.Errorf("%w\nUpdate the app that is there to the cask's version, or remove it, and apply again", err)
 		}
@@ -225,6 +241,12 @@ func (brewCaskImpl) Delete(c *resource.Ctx, s *BrewCaskSpec, _ struct{}) error {
 	if err != nil || !ok {
 		return err
 	}
+	// The config has it by the name that Homebrew gave it since.
+	if to, ok := c.Replacement.(*BrewCaskSpec); ok && !to.Absent && to.Name == k.Name {
+		c.Logf("keeping %s: it is called %s now", s.Name, k.Name)
+		c.Left = true
+		return nil
+	}
 	all, err := b.casks()
 	if err != nil {
 		return err
@@ -254,12 +276,25 @@ const brewCasksPlanned = "brew_cask planned removals"
 // CheckRemovals finds the casks that stay for another one, and notes the
 // others for brew_tap.
 func (brewCaskImpl) CheckRemovals(c *resource.Ctx, specs []*BrewCaskSpec) ([]resource.RemovalCheck, error) {
+	checks := make([]resource.RemovalCheck, len(specs))
+	b, ok, err := openBrew()
+	if err != nil || !ok {
+		return checks, err
+	}
+	defer b.Close()
 	planned := resource.RunValue[[]string](c, brewCasksPlanned)
 	*planned = nil
 	for _, s := range specs {
-		if !s.Absent {
-			*planned = append(*planned, s.Name)
+		if s.Absent {
+			continue
+		}
+		k, ok, err := b.cask(s.Name)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			*planned = append(*planned, k.Name)
 		}
 	}
-	return make([]resource.RemovalCheck, len(specs)), nil
+	return checks, nil
 }
