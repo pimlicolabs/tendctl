@@ -288,6 +288,10 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 		}
 		fmt.Fprintln(w)
 	}
+	if p.Empty() && len(p.Problems) > 0 {
+		fmt.Fprintln(w, "Nothing is planned: the config first has to settle the problems below.")
+		return
+	}
 	if p.Empty() {
 		fmt.Fprintln(w, "No changes: the host matches the config.")
 		if len(p.Unrecorded) > 0 {

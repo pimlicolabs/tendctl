@@ -82,6 +82,8 @@ var Download = resource.Define[DownloadSpec, downloadObserved, placed]("download
 	"A file downloaded from a URL, such as a release binary. Removing it deletes the file.",
 	true, downloadImpl{})
 
+func (downloadImpl) Systems() []string { return linuxAndMacOS }
+
 func (downloadImpl) ID(s *DownloadSpec) string { return s.Path }
 
 func (downloadImpl) OwnedFiles(_ *resource.Ctx, s *DownloadSpec) ([]string, error) {

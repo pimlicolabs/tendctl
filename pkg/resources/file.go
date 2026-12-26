@@ -92,6 +92,8 @@ var File = resource.Define[FileSpec, fileObserved, placed]("file",
 	"A regular file with fixed content. Removing it deletes the file.",
 	true, fileImpl{})
 
+func (fileImpl) Systems() []string { return linuxAndMacOS }
+
 func (fileImpl) ID(s *FileSpec) string { return s.Path }
 
 func (fileImpl) Absent(s *FileSpec) bool { return s.Absent }

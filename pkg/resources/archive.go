@@ -125,6 +125,8 @@ var Archive = resource.Define[ArchiveSpec, archiveObserved, archiveData]("archiv
 
 func (archiveImpl) Refills() {}
 
+func (archiveImpl) Systems() []string { return linuxAndMacOS }
+
 func (archiveImpl) ID(s *ArchiveSpec) string { return s.Path }
 
 func (archiveImpl) Read(c *resource.Ctx, s *ArchiveSpec) (archiveObserved, bool, error) {

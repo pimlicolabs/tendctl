@@ -16,6 +16,8 @@ A missing mount point is created. A changed entry is remounted with its new opti
 
 Removing it unmounts it and deletes its line, and the mount point if tend made it and it is empty; a filesystem in use fails the removal. The unmount of a network share waits 30 seconds at most for a server that does not answer. With `fstab_only`, only the line goes.
 
+Works on Linux.
+
 ## Example
 
 ```hcl

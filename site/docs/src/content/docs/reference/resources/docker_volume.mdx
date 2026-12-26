@@ -16,6 +16,8 @@ Docker cannot change a volume, so the plan fails when one that is there has anot
 
 Removing a volume that holds data needs an `on_remove`, which says whether to delete it.
 
+Works on Linux.
+
 The type is in the `docker` [provider](/docs/guides/providers/), which the
 config has to declare.
 

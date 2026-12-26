@@ -58,6 +58,8 @@ var Exec = resource.Define[ExecSpec, execObserved, struct{}]("exec",
 	"A command that runs once: when its creates path is missing or its unless command fails. Changing the command does not run it again; list resources in triggered_by to run it when they change. Removing it runs undo, or leaves the host as it is with irreversible = true.",
 	false, execImpl{})
 
+func (execImpl) Systems() []string { return linuxAndMacOS }
+
 func (execImpl) ID(s *ExecSpec) string {
 	if s.Creates != "" {
 		return "creates " + s.Creates
