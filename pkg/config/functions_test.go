@@ -254,6 +254,31 @@ func TestJSONDecode(t *testing.T) {
 	}
 }
 
+func TestPlistEncode(t *testing.T) {
+	got, err := call("", "plistencode", cty.ObjectVal(map[string]cty.Value{
+		"b": cty.TupleVal([]cty.Value{cty.NumberIntVal(1), cty.MustParseNumberVal("0.5"), cty.StringVal("x")}),
+		"a": cty.SetVal([]cty.Value{cty.StringVal("z"), cty.StringVal("y")}),
+	}))
+	want := "\t<dict>\n\t\t<key>a</key>\n\t\t<array>\n\t\t\t<string>y</string>\n\t\t\t<string>z</string>\n\t\t</array>\n" +
+		"\t\t<key>b</key>\n\t\t<array>\n\t\t\t<integer>1</integer>\n\t\t\t<real>0.5</real>\n\t\t\t<string>x</string>\n\t\t</array>\n\t</dict>\n</plist>\n"
+	if err != nil || !strings.HasSuffix(got.AsString(), want) {
+		t.Errorf("%#v %v", got, err)
+	}
+	for name, v := range map[string]cty.Value{
+		"a.b is null": cty.ObjectVal(map[string]cty.Value{"a": cty.ObjectVal(map[string]cty.Value{"b": cty.NullVal(cty.DynamicPseudoType)})}),
+		"[0] is null": cty.ListVal([]cty.Value{cty.NullVal(cty.String)}),
+		"null":        cty.NullVal(cty.String),
+	} {
+		if got, err := call("", "plistencode", v); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: %#v %v", name, got, err)
+		}
+	}
+	// As a value from the host while a config is checked.
+	if v, err := call("", "plistencode", cty.ObjectVal(map[string]cty.Value{"a": cty.UnknownVal(cty.String)})); err != nil || v.IsKnown() {
+		t.Errorf("unknown: %#v %v", v, err)
+	}
+}
+
 func TestFileFunctions(t *testing.T) {
 	dir := tree(t, "d:d", "f:text")
 	all := make([]byte, 256)

@@ -58,5 +58,6 @@ func Registry() resource.Registry {
 		SELinuxBoolean,
 		SELinuxFileContext,
 		SELinuxPort,
+		MacOSDefault,
 	)
 }

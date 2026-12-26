@@ -640,6 +640,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		raw = without(raw, t.retired)
 		dec := json.NewDecoder(strings.NewReader(string(raw)))
 		dec.DisallowUnknownFields()
+		dec.UseNumber() // a field of type any keeps a number as it is
 		if err := dec.Decode(s); err != nil {
 			return nil, fmt.Errorf("decode %s spec: %w", name, err)
 		}

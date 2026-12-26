@@ -102,7 +102,7 @@ A complete list has `[]` for this (`groups = []`).
 | the name or path | most types, also where `user` only runs or owns it, and entries of a fixed file (`hosts_entry`) |
 | `<x>`, and `<x> (user <u>)` with a user | things of every user or of one |
 | `<user>: <x>` | things only a user has: a crontab entry, an SSH key |
-| `<path>: <what>` | part of a file the config names; `<venv>: <name>`, a package in an environment |
+| `<path>: <what>` | part of a file the config names; `<venv>: <name>`, a package in an environment; `<domain>: <key>`, a setting of macOS |
 | `8080/tcp`, `rake 13.2.1` | what several attributes identify, as its tool writes them |
 | the type's name | what a host has one of: `hostname`, `firewall` |
 
@@ -131,6 +131,7 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   PostgreSQL that is down, it reports absent with `Ctx.Unseen`: tend then adopts what
   `Create` finds. Without that, tend would take it for its own and delete it unasked,
   and a plan that removes it would take it for gone and leave out what that triggers.
+  Where nothing in an apply lets `Read` look, such as a permission of macOS, it fails.
   `Desired` gives `"<what> (not installed yet)"` for a value it cannot know. `Create`
   fails.
 - `Read` and `Desired` change nothing, also not through a tool that makes directories.
