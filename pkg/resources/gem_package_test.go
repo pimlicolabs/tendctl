@@ -208,18 +208,18 @@ func gemStatesEqual(a, b gemState) bool {
 	return true
 }
 
-func TestGemTool(t *testing.T) {
+func TestRubyMissing(t *testing.T) {
 	missing := &exec.Error{Name: "ruby", Err: exec.ErrNotFound}
 	for _, tc := range []struct {
 		err  error
 		want string
 	}{
-		{missing, "ruby is not installed: install it first, with an apt_package or dnf_package in depends_on"},
-		{errNoRubyGems, `gem is not installed: install it first, with apt_package "ruby" (Debian family) or dnf_package "rubygems" (RHEL family) in depends_on`},
+		{missing, rubyTool.missing("dev").Error()},
+		{errNoRubyGems, gemTool.missing("dev").Error()},
 		{errors.New("exit status 1"), "exit status 1"},
 	} {
-		if got := gemTool(tc.err); got == nil || got.Error() != tc.want {
-			t.Errorf("gemTool(%v) = %v, want %s", tc.err, got, tc.want)
+		if got := rubyMissing(tc.err, "dev"); got == nil || got.Error() != tc.want {
+			t.Errorf("rubyMissing(%v) = %v, want %s", tc.err, got, tc.want)
 		}
 	}
 }

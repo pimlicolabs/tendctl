@@ -1,0 +1,12 @@
+
+	disabled services = {
+		"dev.tend.e2e.launchd.dis" => enabled
+		"dev.tend.e2e.launchd.dis2" => enabled
+		"com.apple.screensharing" => enabled
+		"com.apple.CSCSupportd" => disabled
+		"com.apple.mdmclient.daemon.runatboot" => disabled
+		"com.apple.ftpd" => disabled
+		"com.openssh.sshd" => enabled
+		"sh.brew.caddy" => enabled
+		"dev.tend.e2e.launchd.run" => enabled
+	}

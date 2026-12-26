@@ -37,6 +37,41 @@ func addrs(t *testing.T, s Store) string {
 	return strings.Join(out, " ")
 }
 
+// A user who may not reach the state is told to use sudo, whether tend ran here
+// before or not. Any other failure says nothing of it.
+func TestLockNeedsRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may reach every state")
+	}
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "tend")
+	if err := os.Mkdir(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	const hint = "permission denied: tend needs root, so run it with sudo"
+	if _, err := (Store{Dir: dir}).Lock(); err == nil || !strings.HasSuffix(err.Error(), hint) {
+		t.Errorf("with a state: %v", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := (Store{Dir: dir}).Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if _, err := (Store{Dir: dir}).Lock(); err == nil || strings.Contains(err.Error(), "sudo") {
+		t.Errorf("locked: %v", err)
+	}
+	if err := os.Chmod(parent, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(parent, 0o700)
+	if _, err := (Store{Dir: filepath.Join(parent, "new")}).Lock(); err == nil || !strings.HasSuffix(err.Error(), hint) {
+		t.Errorf("without a state: %v", err)
+	}
+}
+
 func TestCommitAndSave(t *testing.T) {
 	s := Store{Dir: t.TempDir()}
 	st, err := s.Load()

@@ -309,10 +309,21 @@ func (f *fakeSnapd) set(path, body string) {
 	}
 }
 
+// tempSnapdSocket is a path for the socket of a fake snapd. The path of a socket can
+// have 100 bytes or so, and a test's temporary directory on a Mac has more.
+func tempSnapdSocket(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "tend-snapd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return filepath.Join(dir, "snapd.socket")
+}
+
 func newFakeSnapd(t *testing.T) *fakeSnapd {
 	t.Helper()
-	dir := t.TempDir()
-	sock := filepath.Join(dir, "snapd.socket")
+	sock := tempSnapdSocket(t)
 	f := &fakeSnapd{t: t, dir: t.TempDir()}
 	l, err := net.Listen("unix", sock)
 	if err != nil {
@@ -329,7 +340,7 @@ func newFakeSnapd(t *testing.T) *fakeSnapd {
 	srv.Listener = l
 	srv.Start()
 	t.Cleanup(srv.Close)
-	fakeSnapdPaths(t, sock, filepath.Join(dir, "snaps"))
+	fakeSnapdPaths(t, sock, filepath.Join(f.dir, "snaps"))
 	return f
 }
 
@@ -372,7 +383,7 @@ func readArgs(t *testing.T, log string) []string {
 
 func TestSnapPackageRead(t *testing.T) {
 	// No socket: absent, and nothing runs.
-	fakeSnapdPaths(t, filepath.Join(t.TempDir(), "snapd.socket"), t.TempDir())
+	fakeSnapdPaths(t, tempSnapdSocket(t), t.TempDir())
 	var logs []string
 	s := snapSpec(t, `{"name":"hello-world","channel":"latest/edge"}`)
 	if _, ok, err := SnapPackage.Read(snapCtx(&logs), s); ok || err != nil {
@@ -380,7 +391,7 @@ func TestSnapPackageRead(t *testing.T) {
 	}
 
 	// A socket file nobody listens on, as a stopped snapd.socket leaves it.
-	stale := filepath.Join(t.TempDir(), "snapd.socket")
+	stale := tempSnapdSocket(t)
 	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: stale, Net: "unix"})
 	if err != nil {
 		t.Fatal(err)
@@ -517,7 +528,7 @@ func TestSnapPackageUpdate(t *testing.T) {
 }
 
 func TestSnapPackageNeedsSnapd(t *testing.T) {
-	fakeSnapdPaths(t, filepath.Join(t.TempDir(), "snapd.socket"), t.TempDir())
+	fakeSnapdPaths(t, tempSnapdSocket(t), t.TempDir())
 	s := snapSpec(t, `{"name":"xy"}`)
 	var logs []string
 

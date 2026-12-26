@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -37,8 +38,8 @@ func SelfBinary(binaries map[string]string) AgentBinary {
 		if goos == runtime.GOOS && goarch == runtime.GOARCH {
 			return os.Executable()
 		}
-		return "", fmt.Errorf("the host is %s/%s and this tend is %s/%s: pass a tend binary built for %s/%s",
-			goos, goarch, runtime.GOOS, runtime.GOARCH, goos, goarch)
+		return "", fmt.Errorf("the host is %[1]s/%[2]s and this tend is %[3]s/%[4]s: pass a tend built for the host with --agent-binary %[1]s/%[2]s=./tend-%[1]s-%[2]s. In tend's source, this builds it: CGO_ENABLED=0 GOOS=%[1]s GOARCH=%[2]s go build -o tend-%[1]s-%[2]s ./cmd/tend",
+			goos, goarch, runtime.GOOS, runtime.GOARCH)
 	}
 }
 
@@ -66,7 +67,9 @@ type Remote struct {
 	sudo         bool   // sudo took SudoPassword
 }
 
-const remoteDir = "${HOME}/.cache/tend"
+// remoteDir is where tend's files are on the host, as a word of sh to which a name
+// can be added: a home can have spaces in it.
+const remoteDir = `"${HOME}"/.cache/tend`
 
 // prepare makes sure the agent binary is on the host.
 func (r *Remote) prepare(ctx context.Context) error {
@@ -91,7 +94,7 @@ func (r *Remote) prepare(ctx context.Context) error {
 
 	local, err := r.Binary(goos, goarch)
 	if err != nil {
-		return err
+		return fmt.Errorf("%s: %w", r.Transport, err)
 	}
 	bin, err := os.ReadFile(local)
 	if err != nil {
@@ -111,11 +114,16 @@ func (r *Remote) upload(ctx context.Context, path string, bin []byte) error {
 	if _, err := r.output(ctx, "test -x "+path, nil); err == nil {
 		return nil
 	}
-	// cat ends well when the upload is cut short, by a cancel or a broken
-	// connection: only a whole binary gets its name.
+	return r.write(ctx, path, "700", bin)
+}
+
+// write makes the file at path, in remoteDir, with content and mode. cat ends
+// well when its input is cut short, by a cancel or a broken connection: only a
+// whole file gets its name, and nothing stays of another.
+func (r *Remote) write(ctx context.Context, path, mode string, content []byte) error {
 	tmp := path + "." + nonce()
-	_, err := r.output(ctx, fmt.Sprintf("umask 077 && mkdir -p %s && cat > %s && test $(wc -c < %s) -eq %d && chmod 700 %s && mv %s %s || { rm -f %s; exit 1; }",
-		remoteDir, tmp, tmp, len(bin), tmp, tmp, path, tmp), bytes.NewReader(bin))
+	_, err := r.output(ctx, fmt.Sprintf("umask 077 && mkdir -p %s && cat > %s && test $(wc -c < %s) -eq %d && chmod %s %s && mv %s %s || { rm -f %s; exit 1; }",
+		remoteDir, tmp, tmp, len(content), mode, tmp, tmp, path, tmp), bytes.NewReader(content))
 	return err
 }
 
@@ -130,6 +138,10 @@ func nonce() string {
 // nothing: ssh gives up on a host that does not answer without a word.
 const connectionLost = "the connection was closed or the host stopped answering"
 
+// exitMark starts the line that output has the host print after a command, with
+// the command's exit code.
+const exitMark = "tend-exit:"
+
 // clientHidden stands for what the client wrote (Remote.HideClient).
 const clientHidden = "what ssh printed is hidden, because ssh_options has a sensitive value or one from the environment: on a terminal, tend plan and tend apply show it with --show-sensitive"
 
@@ -143,24 +155,35 @@ func (r *Remote) written(stderr *bytes.Buffer) string {
 }
 
 // output runs a command and returns its stdout; a failure includes stderr.
-// No command it runs changes what tend manages: once ctx has ended, a
-// failure says so.
+// The exit code comes in the output: some hosts report every command as
+// successful, such as Tailscale SSH on macOS, and a command that did not run
+// to its end prints none. No command it runs changes what tend manages: once
+// ctx has ended, a failure says so.
 func (r *Remote) output(ctx context.Context, command string, stdin io.Reader) (string, error) {
 	var stdout, stderr bytes.Buffer
-	if err := r.Transport.Run(ctx, command, stdin, &stdout, &stderr); err != nil {
-		if ctx.Err() != nil {
-			return "", fmt.Errorf("%w: nothing was changed", context.Cause(ctx))
+	err := r.Transport.Run(ctx, "("+command+"); echo "+exitMark+"$?", stdin, &stdout, &stderr)
+	out, exit, ended := strings.Cut(stdout.String(), exitMark)
+	if err == nil {
+		switch code, _, _ := strings.Cut(exit, "\n"); {
+		case !ended:
+			err = errors.New("the command did not run to its end")
+		case code != "0":
+			err = fmt.Errorf("exit status %s", code)
+		default:
+			return out, nil
 		}
-		msg := r.written(&stderr)
-		if msg == "" && errors.Is(err, ErrUnreachable) {
-			msg = connectionLost
-		}
-		if msg != "" {
-			return "", fmt.Errorf("%w: %s", err, msg)
-		}
-		return "", err
 	}
-	return stdout.String(), nil
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("%w: nothing was changed", context.Cause(ctx))
+	}
+	msg := r.written(&stderr)
+	if msg == "" && errors.Is(err, ErrUnreachable) {
+		msg = connectionLost
+	}
+	if msg != "" {
+		return "", fmt.Errorf("%w: %s", err, msg)
+	}
+	return "", err
 }
 
 func (r *Remote) Facts(ctx context.Context) (facts.Facts, error) {
@@ -169,12 +192,9 @@ func (r *Remote) Facts(ctx context.Context) (facts.Facts, error) {
 	}
 	// Facts are gathered as the login user, not root: host.user is the
 	// person's account.
-	m, err := r.agent(ctx, r.bin+" agent facts", "", nil)
+	m, err := r.agent(ctx, r.bin+" agent facts", "", func(m *agent.Message) bool { return m.Facts != nil }, nil)
 	if err != nil {
 		return facts.Facts{}, err
-	}
-	if m.Facts == nil {
-		return facts.Facts{}, errors.New("agent sent no facts")
 	}
 	return *m.Facts, nil
 }
@@ -184,9 +204,7 @@ func (r *Remote) Plan(ctx context.Context, g *graph.Graph) (*engine.Plan, error)
 	if err != nil {
 		return nil, err
 	}
-	if m.Plan != nil {
-		m.Plan.Clear = m.Clear
-	}
+	m.Plan.Clear = m.Clear
 	return m.Plan, nil
 }
 
@@ -250,14 +268,16 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 	// can read, and the agent deletes it once read. When there is no agent to
 	// do that, tend does, also after ctx has ended.
 	input := remoteDir + "/input-" + nonce() + ".json"
-	remove := func() {
+	remove := func(err error) error {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		r.output(ctx, "rm -f "+input, nil)
+		if _, left := r.output(ctx, "rm -f "+input, nil); left != nil {
+			return fmt.Errorf("%w\nThe input of the run may still be on the host, in %s: it can hold secrets", err, input)
+		}
+		return err
 	}
-	if _, err := r.output(ctx, fmt.Sprintf("umask 077 && mkdir -p %s && cat > %s", remoteDir, input), bytes.NewReader(raw)); err != nil {
-		remove()
-		return nil, fmt.Errorf("upload input to %s: %w", r.Transport, err)
+	if err := r.write(ctx, input, "600", raw); err != nil {
+		return nil, remove(fmt.Errorf("upload input to %s: %w", r.Transport, err))
 	}
 	cmd := fmt.Sprintf("%s agent %s --input %s", r.bin, command, input)
 	switch {
@@ -267,13 +287,16 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 	default:
 		cmd = "sudo -n " + cmd
 	}
-	m, err := r.agent(ctx, cmd, password, onEvent)
+	answers := func(m *agent.Message) bool { return m.Plan != nil }
+	if command == "import" {
+		answers = func(m *agent.Message) bool { return m.Imported != nil }
+	}
+	m, err := r.agent(ctx, cmd, password, answers, onEvent)
 	if err != nil {
-		remove()
 		if command == "apply" && errors.Is(err, ErrUnreachable) {
-			return nil, fmt.Errorf("%w\nThe apply stops on the host as well, once the host notices: what it does until then is recorded, and the next apply goes on from there", err)
+			err = fmt.Errorf("%w\nThe apply stops on the host as well, once the host notices: what it does until then is recorded, and the next apply goes on from there", err)
 		}
-		return nil, err
+		return nil, remove(err)
 	}
 	return m, nil
 }
@@ -283,17 +306,23 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 // credentials. The empty -p: no prompt on the output.
 const sudoPassword = "sudo -k -S -p '' "
 
+// asksPassword is what sudo -n says when it would have to ask, and what sudo-rs
+// says.
+var asksPassword = regexp.MustCompile(`(?m)^sudo: (a password is required|interactive authentication is required)`)
+
 // stopTimeout is how long an agent has to answer once it is told to stop.
 // Unit tests shorten it.
 var stopTimeout = 30 * time.Second
 
 // agent runs an agent command, forwards its events and returns its final
-// message. password, unless empty, is for the sudo that command starts with.
+// message: an error, or what answers accepts. Anything else on the host can print
+// a line of JSON too. password, unless empty, is for the sudo that command starts
+// with.
 //
 // When ctx ends, the agent is told to stop by the end of its input, and its
 // answer says how far it came. The answer also counts when it is that the
 // command was done.
-func (r *Remote) agent(ctx context.Context, command, password string, onEvent func(engine.Event)) (*agent.Message, error) {
+func (r *Remote) agent(ctx context.Context, command, password string, answers func(*agent.Message) bool, onEvent func(engine.Event)) (*agent.Message, error) {
 	// Pipes of the operating system, which the client gets as they are: with
 	// a reader or a writer in between, the client would be waited for until
 	// that ends too, and the end of tend itself would not close them.
@@ -344,7 +373,9 @@ func (r *Remote) agent(ctx context.Context, command, password string, onEvent fu
 			}
 			continue
 		}
-		last = &m
+		if m.Error != "" || answers(&m) {
+			last = &m
+		}
 	}
 	runErr := <-done
 	switch {
@@ -377,6 +408,8 @@ func (r *Remote) agent(ctx context.Context, command, password string, onEvent fu
 		msg = "the agent exited without an answer"
 	}
 	switch {
+	case password == "" && asksPassword.Match(stderr.Bytes()):
+		return nil, fmt.Errorf("sudo on %s asks for a password: put it in TEND_SUDO_PASSWORD, or in the sudo_password of the host in a fleet file", r.Transport)
 	case ctx.Err() != nil:
 		return nil, fmt.Errorf("%w: agent on %s: %s", context.Cause(ctx), r.Transport, msg)
 	case errors.Is(runErr, ErrUnreachable):

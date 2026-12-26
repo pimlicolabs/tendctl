@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,7 +25,7 @@ type PipPackageSpec struct {
 	Version   string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, as pip list shows it, such as \"2.32.3\" or \"1.0rc1\"; as with ==, \"1.0\" is also 1.0.0. Omit it to accept any version, so upgrades are not drift."`
 	Extras    []string `hcl:"extras,optional" json:"extras,omitempty" doc:"Extras to install with it, such as [\"socks\"]: their dependencies are kept installed. Checking them needs pip 22.2 or later in the venv, or uv."`
 	Source    string   `hcl:"source,optional" json:"source,omitempty" doc:"Install from this instead of the index: the absolute path of a wheel or sdist, such as a download resource's path, or a URL pip accepts, such as \"git+https://github.com/org/app@v1.2.0\". Set version to its version, so that a new source is installed, or list what makes it in triggered_by."`
-	Installer string   `hcl:"installer,optional" json:"installer" doc:"\"pip\" runs the venv's own pip; \"uv\" runs uv pip, with the uv on the agent's PATH, for venvs without pip such as uv venv makes. Default \"pip\"."`
+	Installer string   `hcl:"installer,optional" json:"installer" doc:"\"pip\" runs the venv's own pip; \"uv\" runs uv pip, with the uv on the PATH of the venv's owner, for venvs without pip such as uv venv makes. Default \"pip\"."`
 }
 
 func (s *PipPackageSpec) Normalize() error {
@@ -74,6 +75,8 @@ type pipImpl struct{}
 var PipPackage = resource.Define[PipPackageSpec, pipObserved, struct{}]("pip_package",
 	"A Python package installed in a virtual environment, from the index or from a local file or URL, by pip or uv running as the owner of the environment's directory; never in a system Python, which Debian and Ubuntu protect (PEP 668). A change in triggered_by reinstalls it: list the python_venv there, so a rebuilt environment gets it again. When the environment's pip is a pip_package too, those that run it list it in depends_on. Removing it uninstalls the package and leaves its dependencies. A package that other installed packages or their extras need stays, and so does the pip that other pip_package resources run.",
 	false, pipImpl{})
+
+func (pipImpl) Systems() []string { return linuxAndMacOS }
 
 func (pipImpl) ID(s *PipPackageSpec) string { return s.Venv + ": " + s.Name }
 
@@ -202,13 +205,22 @@ func needVenv(c *resource.Ctx, s *PipPackageSpec) (pipVenv, error) {
 		return pipVenv{}, fmt.Errorf("%s cannot run its packages: %s; rebuild it with python_venv", s.Venv, problem)
 	}
 	if s.Installer == "uv" {
-		if _, err := uvVersion(c); resource.CommandMissing(err) {
-			return pipVenv{}, errUvMissing
+		if _, err := uvVersion(c, v.sc); resource.CommandMissing(err) {
+			return pipVenv{}, uvMissing(runtime.GOOS, v.sc.Owner.Name)
 		} else if err != nil {
 			return pipVenv{}, err
 		}
 	}
 	return v, nil
+}
+
+// uvMissing is the error for a uv that owner, who owns the environment, does
+// not have on the system goos. pip_package has no user to set.
+func uvMissing(goos, owner string) error {
+	if goos == "darwin" && owner == "root" {
+		return uvTool.notForRoot(`Set installer = "pip", or build the environment for a user, with user on its python_venv, and install uv for that user first, with brew_package "uv" in depends_on`)
+	}
+	return uvTool.missingOn(goos, owner)
 }
 
 // tool is how logs name the installer: "pip" or "uv pip".
@@ -372,7 +384,7 @@ func (pipImpl) Read(c *resource.Ctx, s *PipPackageSpec) (pipObserved, bool, erro
 		return pipObserved{}, false, err // the same apply may rebuild the venv
 	}
 	if v.installer == "uv" {
-		if _, err := uvVersion(c); resource.CommandMissing(err) {
+		if _, err := uvVersion(c, v.sc); resource.CommandMissing(err) {
 			return s.readFiles() // the same apply may install uv
 		} else if err != nil {
 			return pipObserved{}, false, err
@@ -718,7 +730,7 @@ func (pipImpl) Delete(c *resource.Ctx, s *PipPackageSpec, _ struct{}) error {
 		return err // such a venv is python_venv's to rebuild, empty
 	}
 	if s.Installer == "uv" {
-		if _, err := uvVersion(c); resource.CommandMissing(err) {
+		if _, err := uvVersion(c, v.sc); resource.CommandMissing(err) {
 			return fmt.Errorf("uv is needed to remove pip_package %q: remove it before uv (depends_on), or forget it with a removed block (on_remove = \"forget\")", pipImpl{}.ID(s))
 		} else if err != nil {
 			return err

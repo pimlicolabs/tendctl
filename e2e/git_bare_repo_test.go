@@ -157,14 +157,15 @@ git_bare_repo "app" {
 }
 
 func TestGitBareRepo(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("git") + "/repos"
+		h.installGit()
 		h.user("tend-git")
-		const repo = "/srv/tend-git/app.git"
+		repo := dir + "/app.git"
 		cfg := func(attrs, extra string) *graph.Graph {
 			return h.graph(`
 directory "git" {
-  path = "/srv/tend-git"
+  path = "` + dir + `"
 }
 git_bare_repo "app" {
   path = "${directory.git.path}/app.git"
@@ -205,7 +206,6 @@ git_bare_repo "app" {
 		// git's warning that HEAD names a branch nobody pushed. Pushes are
 		// not drift.
 		out := h.as("tend-git", `set -e
-rm -rf work clone
 git init -q -b main work
 cd work
 echo one > f
@@ -248,8 +248,10 @@ git -C clone symbolic-ref HEAD`)
 		// Another default branch is an update, also where git opens no bare
 		// repository it is not told of (git 2.38 and later), as what
 		// follows, until the setting goes.
-		const safeBare = "git config --system --unset safe.bareRepository"
-		h.fixture("git config --system safe.bareRepository explicit", safeBare+" || true")
+		safeBare := func(args string) string {
+			return "git config --file " + h.home("root") + "/.gitconfig " + args + " && git config --file " + h.home("tend-git") + "/.gitconfig " + args
+		}
+		h.fixture(safeBare("safe.bareRepository explicit")+" && chown tend-git "+h.home("tend-git")+"/.gitconfig", safeBare("--unset safe.bareRepository")+" || true")
 		g = cfg(`default_branch = "trunk"`, "")
 		p = h.apply(g)
 		if summary(p) != "git_bare_repo.app:update" || akDiff(p.Changes[0].Diff) != "default_branch: main -> trunk" {
@@ -271,7 +273,7 @@ git -C clone symbolic-ref HEAD`)
 			t.Fatalf("HEAD %s", got)
 		}
 		owned()
-		h.sh(safeBare)
+		h.sh(safeBare("--unset safe.bareRepository"))
 
 		// A hook is a file resource, owned by root as file's default: the
 		// repository leaves it to that resource, and a push runs it.
@@ -293,7 +295,7 @@ file "hook" {
 		// Removing what tend created deletes the repository with what was
 		// pushed, and the directory.
 		h.apply(h.graph(""))
-		if h.exists("/srv/tend-git") {
+		if h.exists(dir) {
 			t.Fatal("repository not deleted")
 		}
 	})
@@ -361,19 +363,14 @@ cat clone/f`)
 }
 
 func TestGitBareRepoAdopt(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		srv := h.scratch("adopt")
+		h.installGit()
 		h.user("tend-git")
-		const repo = "/srv/tend-adopt/old.git"
+		repo := srv + "/old.git"
 		// root's repository, with a commit root pushed to master.
-		h.fixture(`set -e
-mkdir /srv/tend-adopt
-git init -q --bare -b master `+repo+`
-w=$(mktemp -d)
-git -C $w init -q -b master
-git -C $w -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m one
-git -C $w push -q `+repo+` master
-rm -rf $w`, "rm -rf /srv/tend-adopt")
+		h.sh("git init -q --bare -b master " + repo)
+		pushOne(h, repo, "master")
 		commit := h.sh("git --git-dir=" + repo + " rev-parse master")
 		g := h.graph(`
 git_bare_repo "old" {
@@ -404,7 +401,9 @@ git_bare_repo "old" {
 		}
 
 		// Removal needs no git.
-		h.absent(gitCore(h))
+		if !h.mac {
+			h.absent(gitCore(h))
+		}
 		h.apply(h.graph(removed("git_bare_repo.old", "delete")))
 		if h.exists(repo) {
 			t.Fatal("repository not deleted")
@@ -415,23 +414,21 @@ git_bare_repo "old" {
 // TestGitBareRepoRefuses: what is at the path and is no bare repository
 // fails the plan, and a create that fails leaves nothing.
 func TestGitBareRepoRefuses(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		srv := h.scratch("refuses")
 		h.findutils()
-		h.install("git")
+		h.installGit()
 		h.user("tend-git")
 		for _, tc := range []struct{ path, fixture, err string }{
-			{"/srv/tend-full", "mkdir /srv/tend-full && echo data > /srv/tend-full/data", "/srv/tend-full exists but is not a git repository: remove it, or choose another path"},
-			{"/srv/tend-empty", "mkdir /srv/tend-empty", "/srv/tend-empty exists but is not a git repository: remove it, or choose another path"},
-			{"/srv/tend-file", "echo data > /srv/tend-file", "/srv/tend-file exists but is not a bare git repository"},
-			{"/srv/tend-link", "ln -s /srv /srv/tend-link", "/srv/tend-link exists but is not a bare git repository"},
-			{"/srv/tend-tree", "git init -q /srv/tend-tree", "/srv/tend-tree exists but is not a git repository: remove it, or choose another path"},
-			{"/srv/tend-tree2/.git", "git init -q /srv/tend-tree2", "/srv/tend-tree2/.git is a work tree's git directory, not a bare repository"},
+			{srv + "/full", "mkdir " + srv + "/full" + " && echo data > " + srv + "/full" + "/data", srv + "/full" + " exists but is not a git repository: remove it, or choose another path"},
+			{srv + "/empty", "mkdir " + srv + "/empty", srv + "/empty" + " exists but is not a git repository: remove it, or choose another path"},
+			{srv + "/file", "echo data > " + srv + "/file", srv + "/file" + " exists but is not a bare git repository"},
+			{srv + "/link", "ln -s " + srv + " " + srv + "/link", srv + "/link" + " exists but is not a bare git repository"},
+			{srv + "/tree", "git init -q " + srv + "/tree", srv + "/tree" + " exists but is not a git repository: remove it, or choose another path"},
+			{srv + "/tree2" + "/.git", "git init -q " + srv + "/tree2", srv + "/tree2" + "/.git is a work tree's git directory, not a bare repository"},
 		} {
-			dir := tc.path
-			if strings.HasSuffix(dir, "/.git") {
-				dir = strings.TrimSuffix(dir, "/.git")
-			}
-			h.fixture(tc.fixture, "rm -rf "+dir)
+			dir := strings.TrimSuffix(tc.path, "/.git")
+			h.sh(tc.fixture)
 			before := h.sh("find " + dir + " -printf '%p %y %U\n'")
 			_, err := h.target.Plan(context.Background(), h.graph(`
 git_bare_repo "x" {
@@ -448,8 +445,8 @@ git_bare_repo "x" {
 
 		// The parent is not created, and a missing user makes nothing.
 		for _, tc := range []struct{ path, user, err string }{
-			{"/srv/tend-nosuch/app.git", "tend-git", "the parent directory of /srv/tend-nosuch/app.git does not exist: create it first, with a directory resource in depends_on"},
-			{"/srv/tend-nouser.git", "tend-nosuch", "user tend-nosuch does not exist"},
+			{srv + "/nosuch/app.git", "tend-git", "the parent directory of " + srv + "/nosuch/app.git does not exist: create it first, with a directory resource in depends_on"},
+			{srv + "/nouser.git", "tend-nosuch", "user tend-nosuch does not exist"},
 		} {
 			g := h.graph(`
 git_bare_repo "x" {
@@ -462,7 +459,7 @@ git_bare_repo "x" {
 			if err := akApplyErr(h, g); err == nil || !strings.Contains(err.Error(), tc.err) {
 				t.Fatalf("%s: err = %v", tc.path, err)
 			}
-			if h.exists(tc.path) || h.exists("/srv/tend-nosuch") {
+			if h.exists(tc.path) || h.exists(srv+"/nosuch") {
 				t.Fatalf("a failed create left %s", tc.path)
 			}
 		}
@@ -470,15 +467,10 @@ git_bare_repo "x" {
 		// A failed adoption changes nothing: root's repository, with what
 		// tend-git pushed in objects and refs, and a user that does not
 		// exist.
-		const found = "/srv/tend-found-fails.git"
-		h.fixture(`set -e
-git init -q --bare -b main `+found+`
-w=$(mktemp -d)
-git -C $w init -q -b main
-git -C $w -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m one
-git -C $w push -q `+found+` main
-rm -rf $w
-chown -R tend-git:tend-git `+found+`/objects `+found+`/refs`, "rm -rf "+found)
+		found := srv + "/found-fails.git"
+		h.sh("git init -q --bare -b main " + found)
+		pushOne(h, found, "main")
+		h.sh("chown -R tend-git:" + h.group("tend-git") + " " + found + "/objects " + found + "/refs")
 		tree := func() string { return h.sh("find " + found + " -printf '%p %U:%G %m\n' | sort") }
 		before := tree()
 		g := h.graph(`
@@ -498,16 +490,16 @@ git_bare_repo "x" {
 
 		// pyinfra's quoting case: the path reaches git as one argument,
 		// never through a shell.
-		const odd = "/srv/tend-git/my repo; whoami.git"
+		odd := srv + "/git" + "/my repo; whoami.git"
 		h.apply(h.graph(`
 directory "git" {
-  path = "/srv/tend-git"
+  path = "` + srv + "/git" + `"
 }
 git_bare_repo "odd" {
   path = "${directory.git.path}/my repo; whoami.git"
   user = "tend-git"
 }`))
-		if got := h.sh("ls /srv/tend-git"); got != "my repo; whoami.git\n" {
+		if got := h.sh("ls " + srv + "/git"); got != "my repo; whoami.git\n" {
 			t.Fatalf("ls: %q", got)
 		}
 		if got := gitHead(h, odd); got != "refs/heads/main" {
@@ -517,7 +509,7 @@ git_bare_repo "odd" {
 			t.Fatalf("not tend-git's: %s", got)
 		}
 		h.apply(h.graph(""))
-		if h.exists("/srv/tend-git") {
+		if h.exists(srv + "/git") {
 			t.Fatal("repository not deleted")
 		}
 	})
@@ -527,12 +519,18 @@ git_bare_repo "odd" {
 // it to main by path, as user; it returns git's output and error.
 func pushAs(h *host, user, repo, msg string) (string, error) {
 	h.t.Helper()
-	h.as(user, "true") // installs su where missing
-	return h.try("su -l -s /bin/sh " + user + " -c " + quote(`set -e
+	return h.try(h.su(user, `set -e
 rm -rf w; git init -q w; cd w
 if git fetch -q `+repo+` main 2>/dev/null; then git reset -q FETCH_HEAD; fi
 git -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m `+msg+`
 git push -q `+repo+` HEAD:main`))
+}
+
+// pushOne pushes a first commit to a branch of repo, as root.
+func pushOne(h *host, repo, branch string) {
+	h.t.Helper()
+	h.sh("cd " + h.scratch("commit") + ` && git init -q w && cd w &&
+git -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m one && git push -q ` + repo + " HEAD:refs/heads/" + branch)
 }
 
 // TestGitBareRepoShared: a shared repository (git init --shared=group,
@@ -541,21 +539,26 @@ git push -q `+repo+` HEAD:main`))
 // and keeps every group, so members keep pushing; an update of
 // default_branch leaves the entries members pushed since theirs.
 func TestGitBareRepoShared(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		repo := h.scratch("shared") + "/app.git"
 		h.findutils()
-		h.install("git")
-		h.fixture("groupadd tend-devs", "groupdel tend-devs")
+		h.installGit()
 		h.user("tend-git")
 		h.user("tend-dev")
-		h.sh("usermod -aG tend-devs tend-git && usermod -aG tend-devs tend-dev")
-		const repo = "/srv/tend-shared.git"
+		if h.mac {
+			h.fixture("dseditgroup -o create tend-devs", "dseditgroup -o delete tend-devs")
+			h.sh("dseditgroup -o edit -a tend-git -t user tend-devs && dseditgroup -o edit -a tend-dev -t user tend-devs")
+		} else {
+			h.fixture("groupadd tend-devs", "groupdel tend-devs")
+			h.sh("usermod -aG tend-devs tend-git && usermod -aG tend-devs tend-dev")
+		}
 		// A member pushes to a repository another account owns only when
 		// safe.directory lists it (git 2.35.2 and later).
-		h.fixture("git config --system --add safe.directory "+repo, "git config --system --unset-all safe.directory '^/srv/tend-shared[.]git$'")
-		h.fixture(`set -e
-git init -q --bare --shared=group -b main `+repo+`
-chgrp -R tend-devs `+repo+`
-find `+repo+` -type d -exec chmod g+ws {} +`, "rm -rf "+repo)
+		h.as("tend-dev", "git config --global --add safe.directory "+repo)
+		h.sh(`set -e
+git init -q --bare --shared=group -b main ` + repo + `
+chgrp -R tend-devs ` + repo + `
+find ` + repo + ` -type d -exec chmod g+ws {} +`)
 		if out, err := pushAs(h, "tend-dev", repo, "one"); err != nil {
 			t.Fatalf("push before adoption: %v: %s", err, out)
 		}
@@ -616,21 +619,15 @@ git_bare_repo "shared" {
 // detached at a commit, is adopted: HEAD names the default branch, and its
 // owner's group goes with the owner.
 func TestGitBareRepoAdoptDetached(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		repo := h.scratch("detached") + "/app.git"
 		h.findutils()
-		h.install("git")
+		h.installGit()
 		h.user("tend-git")
 		h.user("tend-old")
-		const repo = "/srv/tend-detached.git"
-		h.fixture(`set -e
-git init -q --bare -b master `+repo+`
-w=$(mktemp -d)
-git -C $w init -q -b master
-git -C $w -c user.name=tend -c user.email=tend@tend.test commit -q --allow-empty -m one
-git -C $w push -q `+repo+` master
-rm -rf $w
-git --git-dir=`+repo+` update-ref --no-deref HEAD $(git --git-dir=`+repo+` rev-parse master)
-chown -R tend-old:tend-old `+repo, "rm -rf "+repo)
+		h.sh("git init -q --bare -b master " + repo)
+		pushOne(h, repo, "master")
+		h.sh("git --git-dir=" + repo + " update-ref --no-deref HEAD $(git --git-dir=" + repo + " rev-parse master) && chown -R tend-old:" + h.group("tend-old") + " " + repo)
 		commit := strings.TrimSpace(h.sh("cat " + repo + "/HEAD"))
 		g := h.graph(`
 git_bare_repo "old" {
@@ -645,7 +642,7 @@ git_bare_repo "old" {
 		if got := gitHead(h, repo); got != "refs/heads/main" {
 			t.Fatalf("HEAD %s", got)
 		}
-		if got := h.sh("find " + repo + " ! -user tend-git -o ! -group tend-git"); got != "" {
+		if got := h.sh("find " + repo + " ! -user tend-git -o ! -group " + h.group("tend-git")); got != "" {
 			t.Fatalf("not tend-git:tend-git: %s", got)
 		}
 		h.apply(h.graph(removed("git_bare_repo.old", "delete")))
@@ -657,17 +654,19 @@ git_bare_repo "old" {
 // link to a directory of root's files, again and again. Neither a plan's
 // owners nor an apply's chown follows the link.
 func TestGitBareRepoStaysInTheRepository(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		race := h.scratch("race") + "/d"
+		victim := h.scratch("victim")
 		h.findutils()
-		h.install("git")
+		h.installGit()
 		h.user("tend-alice")
 		h.as("tend-alice", "true") // installs su where missing
-		const repo = "/srv/tend-race/app.git"
-		h.fixture("mkdir /srv/tend-victim && cd /srv/tend-victim && for i in $(seq 3000); do : > f$i; done", "rm -rf /srv/tend-victim")
+		repo := race + "/app.git"
+		h.sh("cd " + victim + " && for i in $(seq 3000); do : > f$i; done")
 		cfg := func(branch string) *graph.Graph {
 			return h.graph(`
 directory "d" {
-  path = "/srv/tend-race"
+  path = "` + race + `"
 }
 git_bare_repo "app" {
   path           = "${directory.d.path}/app.git"
@@ -678,8 +677,10 @@ git_bare_repo "app" {
 		h.apply(cfg("main"))
 		h.as("tend-alice", "cd "+repo+"/objects && mkdir zz && cd zz && for i in $(seq 3000); do : > f$i; done")
 		h.fixture("rm -f /tmp/tend-stop", "touch /tmp/tend-stop; sleep 2; rm -f /tmp/tend-stop")
-		loop := "cd " + repo + "/objects; while [ ! -e /tmp/tend-stop ]; do mv zz zy; ln -s /srv/tend-victim zz; rm zz; mv zy zz; done"
-		if h.shared {
+		loop := "cd " + repo + "/objects || exit\nwhile [ ! -e /tmp/tend-stop ]; do mv zz zy; ln -s " + victim + " zz; rm zz; mv zy zz; done"
+		if h.mac {
+			h.as("tend-alice", "nohup sh -c "+quote(loop)+" </dev/null >/dev/null 2>&1 &")
+		} else if h.shared {
 			// A background job would keep the ssh session open on the RHEL
 			// family: a transient unit runs it.
 			h.fixture("systemd-run --quiet --unit=tend-race --uid=tend-alice sh -c "+quote(loop), "systemctl stop tend-race 2>/dev/null; true")
@@ -705,10 +706,10 @@ git_bare_repo "app" {
 			}
 		}
 		h.sh("touch /tmp/tend-stop; sleep 2; rm -f /tmp/tend-stop")
-		escaped := strings.TrimSpace(h.sh("find /srv/tend-victim ! -user root | wc -l"))
+		escaped := strings.TrimSpace(h.sh("find " + victim + " ! -user root | wc -l"))
 		h.apply(h.graph(""))
 		if escaped != "0" {
-			t.Errorf("%s files of /srv/tend-victim, outside the repository, are no longer root's", escaped)
+			t.Errorf("%s files of %s, outside the repository, are no longer root's", escaped, victim)
 		}
 	})
 }
@@ -728,8 +729,9 @@ func gitAtLeast(h *host, minor int) bool {
 // so they run as tend-git, never as root: when an apply moves HEAD back
 // (reference-transaction on symbolic-ref, git 2.46 and later).
 func TestGitBareRepoHooksRunAsItsUser(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("hooks") + "/d"
+		h.installGit()
 		h.user("tend-git")
 		const log = "/tmp/tend-hook-ran"
 		h.fixture("rm -f "+log, "rm -f "+log)
@@ -756,10 +758,10 @@ git --git-dir=`+repo+` config hook.tend-spy.command 'id -un >> `+log+`; true'`)
 			}
 		}
 
-		const repo = "/srv/tend-hooks/app.git"
+		repo := dir + "/app.git"
 		g := h.graph(`
 directory "d" {
-  path = "/srv/tend-hooks"
+  path = "` + dir + `"
 }
 git_bare_repo "app" {
   path = "${directory.d.path}/app.git"
@@ -787,13 +789,15 @@ git_bare_repo "app" {
 // gives tend-git what root pushed, but not that file: it fails, naming
 // it, and the file stays root's.
 func TestGitBareRepoKeepsWhatItsUserMovedIn(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("moved-in") + "/d"
+		drop := h.scratch("moved-in-drop") + "/d"
+		h.installGit()
 		h.user("tend-git")
-		const repo = "/srv/tend-movedin/app.git"
+		repo := dir + "/app.git"
 		g := h.graph(`
 directory "d" {
-  path = "/srv/tend-movedin"
+  path = "` + dir + `"
 }
 git_bare_repo "app" {
   path = "${directory.d.path}/app.git"
@@ -802,8 +806,7 @@ git_bare_repo "app" {
 		h.apply(g)
 		// Fedora's /home is a btrfs subvolume of its own, which no rename
 		// leaves.
-		const drop = "/srv/tend-movedin-drop"
-		h.fixture("install -d -o tend-git "+drop+" && echo s3cret > "+drop+"/tend-secret && chmod 600 "+drop+"/tend-secret", "rm -rf "+drop)
+		h.sh("install -d -o tend-git " + drop + " && echo s3cret > " + drop + "/tend-secret && chmod 600 " + drop + "/tend-secret")
 		h.as("tend-git", "mv "+drop+"/tend-secret "+repo+"/objects/tend-secret")
 		h.sh("echo object > " + repo + "/objects/stray && chmod 444 " + repo + "/objects/stray")
 		p := h.plan(g)
@@ -815,10 +818,10 @@ git_bare_repo "app" {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v, want %q", err, want)
 		}
-		if got := h.sh("stat -c '%U:%G %a' " + repo + "/objects/tend-secret " + repo + "/objects/stray"); got != "root:root 600\ntend-git:tend-git 444\n" {
+		if got := h.sh("cd " + repo + "/objects && stat -c '%U %a' tend-secret && stat -c '%U:%G %a' stray"); got != "root 600\ntend-git:"+h.group("tend-git")+" 444\n" {
 			t.Fatalf("owners: %q", got)
 		}
-		if out, err := h.try("su -l -s /bin/sh tend-git -c 'cat " + repo + "/objects/tend-secret'"); err == nil {
+		if out, err := h.try(h.su("tend-git", "cat "+repo+"/objects/tend-secret")); err == nil {
 			t.Fatalf("tend-git reads root's file: %s", out)
 		}
 		// Removed by hand, the repository converges.
@@ -834,14 +837,15 @@ git_bare_repo "app" {
 // change outside tend. A deleted one is gone; a forgotten one stays, and
 // goes to tend-git.
 func TestGitBareRepoHookLeaves(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("hook-leaves") + "/d"
 		h.findutils()
-		h.install("git")
+		h.installGit()
 		h.user("tend-git")
-		const repo = "/srv/tend-hookleaves/app.git"
+		repo := dir + "/app.git"
 		base := `
 directory "d" {
-  path = "/srv/tend-hookleaves"
+  path = "` + dir + `"
 }
 git_bare_repo "app" {
   path = "${directory.d.path}/app.git"
@@ -888,11 +892,11 @@ file "hook" {
 }`
 		h.apply(h.graph(base + hook))
 		h.apply(h.graph(hook))
-		if got := h.sh("find /srv/tend-hookleaves -type f"); got != repo+"/hooks/post-receive\n" {
+		if got := h.sh("find " + dir + " -type f"); got != repo+"/hooks/post-receive\n" {
 			t.Fatalf("left: %s", got)
 		}
 		h.apply(h.graph(""))
-		h.sh("rm -r /srv/tend-hookleaves")
+		h.sh("rm -r " + dir)
 	})
 }
 
@@ -901,13 +905,14 @@ file "hook" {
 // repository: the plan fails with git's own message, never one that says
 // to remove it.
 func TestGitBareRepoGitCannotOpen(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("cannot-open") + "/d"
+		h.installGit()
 		h.user("tend-git")
-		const repo = "/srv/tend-cannotopen/app.git"
+		repo := dir + "/app.git"
 		g := h.graph(`
 directory "d" {
-  path = "/srv/tend-cannotopen"
+  path = "` + dir + `"
 }
 git_bare_repo "app" {
   path = "${directory.d.path}/app.git"

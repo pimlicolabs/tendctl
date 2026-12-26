@@ -286,7 +286,7 @@ func TestPlanFailures(t *testing.T) {
 		}
 		return open(h)
 	}
-	const failed = "a: connect to a: host unreachable, b: the plan needs decisions:\n\nfile.x: decide, c: the config has errors, d: planned, e: it failed, f: "
+	const failed = "a: connect to a: host unreachable, b: the plan has problems:\n\nfile.x: decide, c: the config has errors, d: planned, e: it failed, f: "
 	results := r.Plan(t.Context())
 	if got := states(results); got != failed+"planned" {
 		t.Error(got)

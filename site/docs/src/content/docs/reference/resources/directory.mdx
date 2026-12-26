@@ -14,6 +14,8 @@ A directory: its permissions, its ownership and, optionally, exactly what it hol
 
 Removing it deletes the directory with everything in it, except what other resources in the config manage, such as an archive at the same path, what the same apply forgets, and the directories that hold either. That fails while a file system is mounted in it, unless a mount in the config mounts it. Use `lifecycle { on_remove = "forget" }` for directories that hold data.
 
+Works on Linux and macOS.
+
 ## Example
 
 ```hcl
@@ -67,7 +69,7 @@ Owning user. Default `"root"`.
 
 ### `group`
 
-Owning group. Default `"root"`.
+Owning group. Default `"root"`, on macOS `"wheel"`.
 
 </Attribute>
 
@@ -91,7 +93,7 @@ Entries `purge_unmanaged` keeps although no resource manages them, such as the `
 
 ### `attributes`
 
-Inode flags, as chattr sets them: any of `"immutable"`, `"append_only"`, `"nodump"` and `"noatime"`. The directory has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and `append_only` to change the directory, then sets them again, and to remove it. No path tend manages may be inside an immutable or append-only directory.
+Inode flags of Linux, as chattr sets them (macOS has none of them): any of `"immutable"`, `"append_only"`, `"nodump"` and `"noatime"`. The directory has exactly those listed, and [] clears them; omit it to leave them as they are. tend lifts immutable and `append_only` to change the directory, then sets them again, and to remove it. No path tend manages may be inside an immutable or append-only directory.
 
 </Attribute>
 

@@ -3,6 +3,7 @@ package resource
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -69,4 +70,36 @@ func TestMadeAt(t *testing.T) {
 			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}
 	}
+}
+
+// portableImpl is madeImpl for these systems.
+type portableImpl struct {
+	madeImpl[struct{}]
+	systems []string
+}
+
+func (p portableImpl) Systems() []string { return p.systems }
+
+// A type works on Linux alone unless it says otherwise, which a provider's
+// cannot.
+func TestSystems(t *testing.T) {
+	plain := Define[struct{}, struct{}, struct{}]("x", "", false, madeImpl[struct{}]{})
+	both := Define[struct{}, struct{}, struct{}]("x", "", false, portableImpl{systems: []string{"linux", "darwin"}})
+	for typ, want := range map[*Type][]string{plain: {"linux"}, both: {"linux", "darwin"}} {
+		if got := typ.Schema().Systems; !slices.Equal(got, want) || !typ.WorksOn("linux") || typ.WorksOn("darwin") != (len(want) == 2) {
+			t.Errorf("works on %v, want %v", got, want)
+		}
+	}
+	if only := plain.CoreOnly(); len(only) != 0 {
+		t.Errorf("a provider cannot have %v", only)
+	}
+	if only := both.CoreOnly(); !slices.Equal(only, []string{"Portable"}) {
+		t.Errorf("a provider cannot have %v, want Portable", only)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("took a system that tend does not know")
+		}
+	}()
+	Define[struct{}, struct{}, struct{}]("x", "", false, portableImpl{systems: []string{"macos"}})
 }

@@ -12,9 +12,11 @@ import Attribute from '~/components/Attribute.astro';
 
 A Python application installed with pipx in its own virtual environment: for one user, with its commands in `~/.local/bin`, or for every user, in `/opt/pipx` with its commands in `/usr/local/bin` (pipx `--global`'s layout).
 
-pipx must be on PATH first. tend manages its version or source when set, its Python when set, whether its dependencies' commands are linked, the packages injected into it, and that it runs: an environment whose Python is gone or was upgraded, or whose commands are no longer linked, is reinstalled. A reinstall changes only what tend manages, keeps links made by hand to its commands, and puts the environment back as it was when it fails.
+pipx must be on PATH first. On a Mac, set user: root does not run what Homebrew installs, and no shell has `~/.local/bin` on PATH by itself. tend manages its version or source when set, its Python when set, whether its dependencies' commands are linked, the packages injected into it, and that it runs: an environment whose Python is gone or was upgraded, or whose commands are no longer linked, is reinstalled. A reinstall changes only what tend manages, keeps links made by hand to its commands, and puts the environment back as it was when it fails.
 
 Removing it uninstalls the application, with the packages injected into it.
+
+Works on Linux and macOS.
 
 ## Example
 
@@ -48,7 +50,7 @@ Package name on the index, which pipx names the application by, such as `"black"
 
 ### `user`
 
-Install it for this user: in pipx's home under `~/.local`, with its commands in `~/.local/bin`. Their home directory must exist. Omit it to install it for every user: in `/opt/pipx`, with its commands in `/usr/local/bin`.
+Install it for this user: in pipx's home, under `~/.local` or on a Mac `~/Library/Application` Support/pipx, with its commands in `~/.local/bin`. Their home directory must exist. Omit it to install it for every user: in `/opt/pipx`, with its commands in `/usr/local/bin`.
 
 </Attribute>
 
@@ -72,7 +74,7 @@ Install from this instead of the index: a URL with a host, such as `"git+https:/
 
 ### `python`
 
-Python to run it on: a command in PATH, such as `"python3.12"`, or an absolute path. Omit it for pipx's default, the Python pipx itself runs on; a reinstall keeps the Python it runs on.
+Python to run it on: a command in PATH, such as `"python3.12"`, or an absolute path. Omit it for pipx's default, the Python pipx itself runs on. On a Mac that is Homebrew's, and for any user but the one who installed Homebrew pipx injects nothing on it: set python to one of the user's own, such as a `uv_python`'s, to use inject. A reinstall keeps the Python it runs on.
 
 </Attribute>
 

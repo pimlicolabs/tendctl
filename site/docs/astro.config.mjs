@@ -15,7 +15,7 @@ export default defineConfig({
 	integrations: [
 		starlight({
 			title: 'tend docs',
-			description: 'Declarative, stateful configuration for Linux hosts in HCL.',
+			description: 'Declarative, stateful configuration for Linux hosts and Macs in HCL.',
 			favicon: '/favicon.svg',
 			social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/pimlicolabs/tendctl' }],
 			head: [
@@ -59,6 +59,7 @@ export default defineConfig({
 						'guides/packages',
 						'guides/users-and-access',
 						'guides/services',
+						'guides/macos',
 						'guides/providers',
 						'guides/docker',
 						'guides/secrets-and-data',

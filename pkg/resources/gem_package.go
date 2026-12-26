@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -17,7 +18,7 @@ import (
 type GemPackageSpec struct {
 	Name    string `hcl:"name" json:"name" doc:"Gem name, such as \"rake\"."`
 	Version string `hcl:"version" json:"version" doc:"Exact version, as gem list shows it, such as \"13.2.1\" or \"2.0.0.rc1\". Other versions may be installed beside it, and the gem's commands run the highest; two versions are two resources. Changing it installs the new version, then removes the old one."`
-	User    string `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user, running gem as them: in RubyGems' user directory (~/.local/share/gem/ruby/..., or ~/.gem/ruby/... when ~/.gem exists), with its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user, as root, with its commands in /usr/local/bin."`
+	User    string `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user, running gem as them: in RubyGems' user directory (~/.local/share/gem/ruby/..., or ~/.gem/ruby/... when ~/.gem exists), with its commands in ~/.local/bin. Their home directory must exist. Omit it to install it for every user, as root, with its commands in /usr/local/bin, which on a Mac only root may be able to change: on an Intel Mac with Homebrew, set user."`
 	Source  string `hcl:"source,optional" json:"source,omitempty" doc:"Install from this .gem file instead of the gem sources, such as a download resource's path. It must hold this gem at this version; its dependencies come from the sources, or from .gem files beside it. List what makes the file in triggered_by, so that a rebuilt file is installed."`
 }
 
@@ -67,8 +68,10 @@ type gemImpl struct{}
 
 // GemPackage manages one version of a Ruby gem.
 var GemPackage = resource.Define[GemPackageSpec, gemObserved, struct{}]("gem_package",
-	"One version of a Ruby gem, installed with the distribution's gem command: for every user, as root, where gem installs as root (/var/lib/gems/<ruby version> on the Debian family, /usr/local/share/gems on the RHEL family), with its commands in /usr/local/bin; or for one user, as them, in RubyGems' user directory, with its commands in ~/.local/bin. A version that Ruby or a distribution package already provides counts as installed. tend checks that its files and commands are in place and its native extensions are built for the Ruby that runs, and reinstalls it otherwise. Another program at one of its commands' paths is never overwritten or removed: the install fails, and leaves none of the gems it added. A change in triggered_by reinstalls it. Removing it uninstalls that version, unless other gems depend on it; the dependencies gem installed with it stay, as does what Ruby or a distribution package provides.",
+	"One version of a Ruby gem, installed with the distribution's gem command: for every user, as root, where gem installs as root (/var/lib/gems/<ruby version> on the Debian family, /usr/local/share/gems on the RHEL family, /Library/Ruby/Gems on a Mac), with its commands in /usr/local/bin; or for one user, as them, in RubyGems' user directory, with its commands in ~/.local/bin. On a Mac it is Apple's Ruby: Homebrew leaves its own off PATH. A version that Ruby or a distribution package already provides counts as installed. tend checks that its files and commands are in place and its native extensions are built for the Ruby that runs, and reinstalls it otherwise. Another program at one of its commands' paths is never overwritten or removed: the install fails, and leaves none of the gems it added. A change in triggered_by reinstalls it. Removing it uninstalls that version, unless other gems depend on it; the dependencies gem installed with it stay, as does what Ruby or a distribution package provides.",
 	false, gemImpl{})
+
+func (gemImpl) Systems() []string { return linuxAndMacOS }
 
 func (gemImpl) ID(s *GemPackageSpec) string {
 	id := s.Name + " " + s.Version
@@ -90,11 +93,10 @@ func (gemImpl) ID(s *GemPackageSpec) string {
 //   - tend-dirs <install> <uninstall dir> <extensions> <libruby soname>:
 //     where gem installs in the scope: the user's Gem.user_dir; for every
 //     user the RHEL family's local gem_dir (operating_system.rb's
-//     default_dirs), else Gem.default_dir; then the same as gem uninstall
-//     resolves it (Gem::Uninstaller's gem_home, or as is while it does not
-//     exist). Extensions is where the RHEL family builds the extensions
-//     of what it installs there, outside it; empty where they go in it.
-//     The soname is empty for a Ruby without libruby.
+//     default_dirs), else Gem.default_dir; then the same as Gem.path names it
+//     (Gem::PathSupport's home). Extensions is where the RHEL family builds
+//     the extensions of what it installs there, outside it; empty where they
+//     go in it. The soname is empty for a Ruby without libruby.
 //   - tend-gem <version> <platform> <in install 0|1> <spec file> <gem dir>
 //     <gem dir state> <extensions missing 0|1> <extension dir> [<command>
 //     <state>]...: each spec of the gem in the scope, read from its file:
@@ -122,11 +124,11 @@ rescue LoadError
   puts "tend-norubygems"
   exit
 end
-require "rubygems/uninstaller"
+require "rubygems/path_support"
 local = Gem.respond_to?(:default_dirs) && Gem.default_dirs[:local]
 system = local && !local[:gem_dir].to_s.empty? ? local[:gem_dir] : Gem.default_dir
 install = scope == "user" ? Gem.user_dir : system
-gone = (Gem::Uninstaller.new(name, install_dir: install).gem_home rescue install)
+gone = Gem::PathSupport.new("GEM_HOME" => install).home
 exts = Gem.respond_to?(:default_ext_dir_for) && Gem.default_ext_dir_for(install) || ""
 so = RbConfig::CONFIG["ENABLE_SHARED"] == "yes" ? RbConfig::CONFIG["LIBRUBY_SONAME"] : ""
 puts ["tend-dirs", install, gone, exts, so].join("\t")
@@ -206,14 +208,13 @@ var (
 // gemState is what the probe read.
 type gemState struct {
 	// Install is where gem installs in the scope, as RubyGems names it.
-	// UninstallDir is the same as gem uninstall resolves the directory it
-	// is given, which is what finds the gem there: RubyGems 3.x resolves
-	// its links and reads the specs from the directory as given, so it
-	// must be given the resolved one; RubyGems 2.7 resolves nothing and
-	// reads them from Gem.path, which names Install. Extensions is where
-	// gem builds their extensions when not in Install (the RHEL family's
-	// /usr/local/lib64/gems/ruby); Soname is libruby's soname, empty for a
-	// Ruby without libruby.
+	// UninstallDir is the same as Gem.path names it: gem uninstall reads the
+	// specs from there, and takes those of the directory it is given.
+	// RubyGems 3.x resolves the links in Gem.path, and 3.0, Apple's, not
+	// those of the directory it is given; RubyGems 2.7 resolves nothing.
+	// Extensions is where gem builds their extensions when not in Install
+	// (the RHEL family's /usr/local/lib64/gems/ruby); Soname is libruby's
+	// soname, empty for a Ruby without libruby.
 	Install, UninstallDir, Extensions, Soname string
 	// Specs are the installed specs of the gem in the scope.
 	Specs []gemSpec
@@ -340,15 +341,21 @@ func gemMissing(err error) bool {
 	return resource.CommandMissing(err) || errors.Is(err, errNoRubyGems)
 }
 
-// gemTool is the error for a missing ruby or RubyGems, else err. RubyGems
-// comes with Ruby on the Debian family, and in the rubygems package, which
-// ruby only recommends, on the RHEL family.
-func gemTool(err error) error {
+var (
+	rubyTool = languageTool{Name: "ruby", Linux: anyLinuxPackage}
+	// RubyGems comes with Ruby on the Debian family, and in the rubygems
+	// package, which ruby only recommends, on the RHEL family.
+	gemTool = languageTool{Name: "gem", Linux: linuxPackages("ruby", "rubygems")}
+)
+
+// rubyMissing is the error for a ruby or RubyGems that user, who runs it, does
+// not have, else err.
+func rubyMissing(err error, user string) error {
 	switch {
 	case errors.Is(err, errNoRubyGems):
-		return fmt.Errorf("gem is not installed: install it first, with apt_package %q (Debian family) or dnf_package %q (RHEL family) in depends_on", "ruby", "rubygems")
+		return gemTool.missing(user)
 	case resource.CommandMissing(err):
-		return fmt.Errorf("ruby is not installed: install it first, with an apt_package or dnf_package in depends_on")
+		return rubyTool.missing(user)
 	}
 	return err
 }
@@ -541,13 +548,13 @@ func gemInstallCommand(sc scope, st gemState, s *GemPackageSpec) resource.Comman
 }
 
 // gemUninstallCommand uninstalls every platform of version, and no other
-// version, from st's install directory. It names the directory as gem
-// uninstall resolves it: in a home reached through a link, RubyGems 3.x finds
-// nothing to uninstall otherwise. With undo, for a version a failed install
-// added, it breaks the gems that depend on it, which go too, and leaves the
-// commands to gemUndo. Otherwise it takes the commands no other version has,
-// and fails rather than break a gem that depends on the version, also when
-// gemrc says --ignore-dependencies.
+// version, from st's install directory. It names the directory as Gem.path
+// does: in a home reached through a link, RubyGems 3.x finds nothing to
+// uninstall otherwise. With undo, for a version a failed install added, it
+// breaks the gems that depend on it, which go too, and leaves the commands to
+// gemUndo. Otherwise it takes the commands no other version has, and fails
+// rather than break a gem that depends on the version, also when gemrc says
+// --ignore-dependencies.
 func gemUninstallCommand(sc scope, st gemState, name, version string, undo bool) resource.Command {
 	args := append([]string{"uninstall"}, gemFlags(sc, st.UninstallDir)...)
 	if undo {
@@ -564,9 +571,16 @@ func gemUninstallCommand(sc scope, st gemState, name, version string, undo bool)
 // waits aside. An install that fails leaves the gems as they were: that copy
 // is put back, and what gem added, dependencies included, is removed.
 func gemInstall(c *resource.Ctx, sc scope, s *GemPackageSpec) error {
+	// On an Intel Mac /usr/local/bin is Homebrew's, whose user could lead root's
+	// writes elsewhere. On Linux root runs programs from it whoever may write it.
+	if runtime.GOOS == "darwin" {
+		if err := refuseRootWork(sc.Bin, sc.Owner.UID); err != nil {
+			return err
+		}
+	}
 	before, err := gemProbe(c, sc, s, s.Source)
 	if err != nil {
-		return gemTool(err)
+		return rubyMissing(err, sc.Owner.Name)
 	}
 	if s.Source != "" && before.Source != s.Name+" "+s.Version {
 		return fmt.Errorf("source %s holds %s, not %s %s", s.Source, before.Source, s.Name, s.Version)
@@ -609,7 +623,7 @@ func gemPut(c *resource.Ctx, sc scope, s *GemPackageSpec, before gemState) error
 		c.Logf("gem install %s %s", s.Name, s.Version)
 	}
 	if _, err := c.Run(gemInstallCommand(sc, before, s)); err != nil {
-		return gemTool(err)
+		return rubyMissing(err, sc.Owner.Name)
 	}
 	// gem builds extensions elsewhere and moves them in, with the build
 	// directory's label: every user's are relabelled by policy. A user's
@@ -670,8 +684,8 @@ func gemAsidePath(path string) string {
 // earlier run left at $2; gemPutBackScript puts $2, when it is there,
 // back at $1, after removing what a failed install left at $1.
 const (
-	gemAsideScript   = `rm -rf -- "$2" && if [ -e "$1" ] || [ -L "$1" ]; then mv -T -- "$1" "$2"; fi`
-	gemPutBackScript = `rm -rf -- "$1" && if [ -e "$2" ] || [ -L "$2" ]; then mv -T -- "$2" "$1"; fi`
+	gemAsideScript   = `rm -rf -- "$2" && if [ -e "$1" ] || [ -L "$1" ]; then mv -- "$1" "$2"; fi`
+	gemPutBackScript = `rm -rf -- "$1" && if [ -e "$2" ] || [ -L "$2" ]; then mv -- "$2" "$1"; fi`
 )
 
 // gemAside moves paths aside, as sc's owner, while gem changes what is at
@@ -871,7 +885,7 @@ func (gemImpl) Trigger(c *resource.Ctx, s *GemPackageSpec) error {
 	}
 	st, err := gemProbe(c, sc, s, "")
 	if err != nil {
-		return gemTool(err)
+		return rubyMissing(err, sc.Owner.Name)
 	}
 	if st.has(s.Version) && len(st.installed(s.Version)) == 0 {
 		c.Logf("%s %s belongs to Ruby or the distribution: nothing to reinstall", s.Name, s.Version)
