@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -53,7 +54,7 @@ func TestACL(t *testing.T) {
 		must(t, err)
 		inherit, err := defaultACL(at)
 		must(t, err)
-		denied, err := aclDeniesRead(int(entryAt(t, d).dir.Fd()), "d")
+		denied, err := aclDeniesRead(at)
 		must(t, err)
 		if change != c.change || inherit != c.inherit || denied != c.denied {
 			t.Errorf("%q: change %v, inherit %v, denied %v", c.entries, change, inherit, denied)
@@ -161,5 +162,96 @@ func TestPlantedACLs(t *testing.T) {
 	}
 	if got := tempFiles(t, home); len(got) > 0 {
 		t.Errorf("left %v", got)
+	}
+}
+
+// What tend makes in a user's directory never has the ACL that it would inherit
+// there, however fast the user sets and drops it: neither a file nor a directory.
+func TestInheritsNoACLInARace(t *testing.T) {
+	dir := strict(t)
+	home := userDir(t, filepath.Join(dir, "home"))
+	allow(t, home, "everyone allow list,search,add_file,read,write,writesecurity,chown,file_inherit,directory_inherit")
+	at, err := os.Open(home)
+	must(t, err)
+	defer at.Close()
+	planted, err := aclOf(at)
+	must(t, err)
+	racing(t, func() { setACL(at, nil); setACL(at, planted) })
+	root := &idMeta{Mode: 0o600}
+	for start, i := time.Now(), 0; time.Since(start) < 3*time.Second && !t.Failed(); i++ {
+		f, d := filepath.Join(home, fmt.Sprint("f", i)), filepath.Join(home, fmt.Sprint("d", i))
+		_, err := editFile(f, root, "", func([]byte) ([]byte, error) { return []byte("secret"), nil })
+		must(t, err)
+		made, err := entryAt(t, d).mkdir(0o700)
+		must(t, err)
+		made.Close()
+		for _, p := range []string{f, d} {
+			if got := acls(t, p); got != "" {
+				t.Errorf("%s, made as number %d, has the ACL %q", p, i, got)
+			}
+			must(t, os.Remove(p))
+		}
+	}
+	if got := tempFiles(t, home); len(got) > 0 {
+		t.Errorf("left %v", got)
+	}
+}
+
+// A user whom the ACL of their directory lets do everything with what is made in
+// it has no moment to use that on what tend makes there: not to change its mode,
+// and not to open a directory, which they could then list for as long as they
+// hold it.
+func TestMadeOutOfReach(t *testing.T) {
+	dir := strict(t)
+	home := userDir(t, filepath.Join(dir, "home"))
+	allow(t, home, "everyone allow list,search,add_file,read,write,writeattr,writesecurity,chown,file_inherit,directory_inherit")
+	const user = `$( = 12345; $) = "12345 12345"; $< = $> = 12345; $| = 1;
+my ($home, @held) = @ARGV;
+print "ready\n";
+until (-e "$home/stop") {
+	opendir(my $h, $home) or die; my @n = grep { !/^\.\.?$/ } readdir $h; closedir $h;
+	for (@n) { chmod 0777, "$home/$_"; my $d; push @held, $d if opendir($d, "$home/$_"); }
+}
+for my $d (@held) { rewinddir $d; print join(" ", grep { !/^\.\.?$/ } readdir $d), "\n"; }`
+	cmd := exec.Command("/usr/bin/perl", "-e", user, home)
+	cmd.Dir = "/"
+	var seen strings.Builder
+	cmd.Stdout, cmd.Stderr = &seen, &seen
+	must(t, cmd.Start())
+	for start, i := time.Now(), 0; time.Since(start) < 4*time.Second && !t.Failed(); i++ {
+		for _, mode := range []os.FileMode{0o700, 0o711} {
+			p := filepath.Join(home, fmt.Sprintf("d%d-%o", i, mode))
+			d, err := entryAt(t, p).mkdir(mode)
+			must(t, err)
+			fi, err := d.Stat()
+			must(t, err)
+			d.Close()
+			if fi.Mode().Perm() != mode || statOf(fi).Uid != 0 {
+				t.Errorf("%s, made with mode %o, has %v and is uid %d's", p, mode, fi.Mode(), statOf(fi).Uid)
+			}
+			must(t, os.WriteFile(filepath.Join(p, "secret"), nil, 0o600))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	must(t, os.WriteFile(filepath.Join(home, "stop"), nil, 0o644))
+	must(t, cmd.Wait())
+	if got := seen.String(); !strings.HasPrefix(got, "ready\n") || strings.Contains(got, "secret") {
+		t.Errorf("the user sees %q", got[:min(len(got), 200)])
+	}
+}
+
+// Who can change a directory of an archive decides on the ACL of what is made in
+// it, also where the archive itself is root's.
+func TestArchiveInheritsNoACLBelow(t *testing.T) {
+	dir := strict(t)
+	app := filepath.Join(dir, "app")
+	allow(t, userDir(t, filepath.Join(app, "d")), "everyone allow read,file_inherit")
+	s := archiveSpec(t, dir, buildTar(t, []tarEntry{{name: "d/key", body: "secret", mode: 0o600}}), 0)
+	s.Path, s.Owner, s.Group = app, "root", "wheel"
+	_, err := archiveImpl{}.Create(archiveCtx(t), s, &archiveObserved{})
+	must(t, err)
+	key := filepath.Join(app, "d/key")
+	if got := asUser(t, "cat "+key); strings.Contains(got, "secret") || acls(t, key) != "" {
+		t.Errorf("read %q, ACL %q", got, acls(t, key))
 	}
 }

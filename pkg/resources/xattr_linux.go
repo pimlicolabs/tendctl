@@ -3,6 +3,7 @@ package resources
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"slices"
 
@@ -41,14 +42,15 @@ func systemXattr(name string, err error) bool { return false }
 func aclLetsChange(f *os.File) (bool, error) { return false, nil }
 
 // aclDeniesRead: on Linux, the mode alone says who may read (mayRead).
-func aclDeniesRead(dirfd int, name string) (bool, error) { return false, nil }
+func aclDeniesRead(f *os.File) (bool, error) { return false, nil }
 
-// dropInherited: the ACL that d, which tend just made at the entry with a mode
+// dropInherited: the ACL that f, which tend just made at the entry with a mode
 // for root alone, inherited lets nobody in: the mode is its mask too.
-func (e *entry) dropInherited(d *os.File) error { return nil }
+func (e *entry) dropInherited(f *os.File, uid int, mode fs.FileMode) error { return nil }
 
-// createAlone is create: as dropInherited, nobody gets in by an inherited ACL.
-func (e *entry) createAlone() (*os.File, error) { return e.create() }
+// makeAlone runs make on the entry: as dropInherited, nobody gets in by an
+// inherited ACL.
+func (e *entry) makeAlone(make func(*entry) (*os.File, error)) (*os.File, error) { return make(e) }
 
 // copyACLs gives dst the ACLs of src: one that dst inherited from its
 // directory's default ACL is removed when src has none.
@@ -79,6 +81,15 @@ func dropACLs(f *os.File) error {
 		}
 	}
 	return nil
+}
+
+// ownWithoutACLs gives the directory f to uid, without ACLs. Who owned it can set
+// one until it is uid's, so they go after that.
+func ownWithoutACLs(f *os.File, uid int) error {
+	if err := f.Chown(uid, -1); err != nil {
+		return err
+	}
+	return dropACLs(f)
 }
 
 // labelXattr is the extended attribute that holds the SELinux label. Unit

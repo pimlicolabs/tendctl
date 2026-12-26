@@ -6,8 +6,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // Everybody can read the note of where a download came from.
@@ -18,7 +19,7 @@ func TestSensitiveDownload(t *testing.T) {
 	src := "download \"x\" {\n path = \"DIR/f\"\n url = \"" + srv.URL + "/f?sig=${replace(var.s, \" \", \"-\")}\"\n OWN}"
 	note := func() string {
 		buf := make([]byte, 1000)
-		n, err := syscall.Getxattr(filepath.Join(w.dir, "f"), "user.tend.url", buf)
+		n, err := unix.Getxattr(filepath.Join(w.dir, "f"), "user.tend.url", buf)
 		if err != nil {
 			t.Fatal(err)
 		}
