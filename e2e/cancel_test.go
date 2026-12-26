@@ -577,13 +577,14 @@ func cancelCtrlC(t *testing.T, h *host, r route) {
 }
 
 // cancelJump: the jump host's ssh, which carries the connection, survives the
-// terminal's Ctrl-C too. The host is its own jump host here.
+// terminal's Ctrl-C too. The host is its own jump host here, and
+// goes to itself by 127.0.0.1: a Mac's sshd ends when it is to go to a name.
 func cancelJump(t *testing.T, h *host, r route) {
 	s, ok := r.transport().(*target.SSH)
 	if !ok {
 		t.Skip("docker exec has no jump host")
 	}
-	jump := "ProxyCommand=ssh -o BatchMode=yes " + strings.Join(s.Options, " ") + " -W %h:%p " + s.Destination
+	jump := "ProxyCommand=ssh -o BatchMode=yes " + strings.Join(s.Options, " ") + " -W 127.0.0.1:%p " + s.Destination
 	cancelCtrlC(t, h, sshRoute(s.Destination, r.password, append(slices.Clone(s.Options), "-o", jump)))
 }
 

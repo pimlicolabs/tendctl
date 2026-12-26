@@ -154,12 +154,16 @@ file "in" {
 		}
 
 		// tend's state is on every host by now.
+		var real string // /var is a link on a Mac
+		if h.mac {
+			real = "/private"
+		}
 		for _, path := range []string{"/var/lib/tend", "/var/lib", "/var"} {
 			planFails(t, h, `
 directory "d" {
   path   = "`+path+`"
   absent = true
-}`, []string{"tend does not delete " + path + ": its own state is in /var/lib/tend"})
+}`, []string{"tend does not delete " + real + path + ": its own state is in /var/lib/tend"})
 		}
 	})
 }
