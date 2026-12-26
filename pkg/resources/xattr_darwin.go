@@ -149,17 +149,10 @@ func aclLetsChange(f *os.File) (bool, error) {
 	return a.has(func(kind, _, rights uint32) bool { return kind == aclPermit && rights&^aclLooks != 0 }), err
 }
 
-// aclDeniesRead reports whether an ACL keeps somebody from reading what is at
-// name in the directory dirfd, whatever its mode says. A link is not followed.
-func aclDeniesRead(dirfd int, name string) (bool, error) {
-	at, err := unix.BytePtrFromString(name)
-	if err != nil {
-		return false, err
-	}
-	a, err := readACL(name, func(list, buf unsafe.Pointer, size uintptr) unix.Errno {
-		_, _, errno := unix.Syscall6(unix.SYS_GETATTRLISTAT, uintptr(dirfd), uintptr(unsafe.Pointer(at)), uintptr(list), uintptr(buf), size, unix.FSOPT_NOFOLLOW)
-		return errno
-	})
+// aclDeniesRead reports whether an ACL keeps somebody from reading what is open
+// as f, whatever its mode says.
+func aclDeniesRead(f *os.File) (bool, error) {
+	a, err := aclOf(f)
 	return a.has(func(kind, _, rights uint32) bool { return kind == aclDeny && rights&aclRead != 0 }), err
 }
 

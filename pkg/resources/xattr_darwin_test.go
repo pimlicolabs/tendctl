@@ -53,7 +53,7 @@ func TestACL(t *testing.T) {
 		must(t, err)
 		inherit, err := defaultACL(at)
 		must(t, err)
-		denied, err := aclDeniesRead(int(entryAt(t, d).dir.Fd()), "d")
+		denied, err := aclDeniesRead(at)
 		must(t, err)
 		if change != c.change || inherit != c.inherit || denied != c.denied {
 			t.Errorf("%q: change %v, inherit %v, denied %v", c.entries, change, inherit, denied)

@@ -41,7 +41,7 @@ func systemXattr(name string, err error) bool { return false }
 func aclLetsChange(f *os.File) (bool, error) { return false, nil }
 
 // aclDeniesRead: on Linux, the mode alone says who may read (mayRead).
-func aclDeniesRead(dirfd int, name string) (bool, error) { return false, nil }
+func aclDeniesRead(f *os.File) (bool, error) { return false, nil }
 
 // dropInherited: the ACL that d, which tend just made at the entry with a mode
 // for root alone, inherited lets nobody in: the mode is its mask too.

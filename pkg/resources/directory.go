@@ -375,7 +375,7 @@ func (e *entry) refuseGiveDir(d *os.File, uid, gid int) error {
 	if err := unix.Fstat(int(d.Fd()), &st); err != nil {
 		return &fs.PathError{Op: "fstat", Path: e.path, Err: err}
 	}
-	denied, err := aclDeniesRead(int(d.Fd()), ".")
+	denied, err := aclDeniesRead(d)
 	if err != nil {
 		return err
 	}

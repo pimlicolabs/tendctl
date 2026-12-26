@@ -12,8 +12,6 @@ import (
 	"strconv"
 	"syscall"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -514,18 +512,15 @@ func (in *installer) source(e *extracted) (*os.File, error) {
 		return nil, in.t.fail(err, e.Path)
 	}
 	defer d.Close()
+	parent, err := treeDirOf(d)
+	if err != nil {
+		return nil, in.t.fail(err, e.Path)
+	}
 	f, err := openAt(int(d.Fd()), name, 0, in.t.path(e.Path))
 	if err != nil {
 		return nil, err
 	}
-	var now treeEntry
-	err = unix.Fstat(int(f.Fd()), &now.stat)
-	if err == nil {
-		now.parent, err = treeDirOf(d)
-	}
-	if err == nil {
-		now.denied, err = aclDeniesRead(int(d.Fd()), name)
-	}
+	now, err := treeEntryOf(f, in.t.path(e.Path), parent)
 	if err != nil {
 		err = in.t.fail(err, e.Path)
 	} else if int(now.stat.Uid) != e.UID {

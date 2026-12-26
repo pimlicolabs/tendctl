@@ -740,6 +740,111 @@ func TestSwapsRace(t *testing.T) {
 	}
 }
 
+// racing runs what a user does, again and again, until the test ends or stop is
+// called.
+func racing(t *testing.T, do func()) (stop func()) {
+	t.Helper()
+	var stopped atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stopped.Load() {
+			do()
+		}
+	}()
+	stop = func() { stopped.Store(true); <-done }
+	t.Cleanup(stop)
+	return stop
+}
+
+// ownTree gives a user only what it looked at: not a file of root's that they
+// put in its place meanwhile. That is one that was in their directory before, or,
+// on macOS, a hard link to any file of the host.
+func TestOwnTreeGivesWhatItLookedAt(t *testing.T) {
+	for _, name := range []string{"moved", "linked"} {
+		t.Run(name, func(t *testing.T) {
+			dir := strict(t)
+			mkTree(t, dir, "etc/shadow")
+			repo := userDir(t, filepath.Join(dir, "repo"))
+			obj, secret := filepath.Join(repo, "obj"), filepath.Join(repo, "secret")
+			must(t, os.WriteFile(obj, []byte("x"), 0o444))
+			must(t, os.WriteFile(secret, nil, 0o600))
+			if name == "linked" {
+				must(t, os.Remove(secret))
+				must(t, os.Chmod(filepath.Join(dir, "etc/shadow"), 0o600))
+				must(t, os.Link(filepath.Join(dir, "etc/shadow"), secret))
+			}
+			fi, err := os.Lstat(secret)
+			must(t, err)
+			kept := statOf(fi).Ino
+			racing(t, func() { exchange(obj, secret) })
+			c := &resource.Ctx{Log: func(string) {}}
+			given := 0
+			for start := time.Now(); time.Since(start) < 2*time.Second; {
+				ownTree(c, repo, walkUID, walkUID) // an error names the secret, when it is seen
+				for _, p := range []string{obj, secret} {
+					f, err := os.Open(p)
+					must(t, err)
+					fi, err := f.Stat()
+					must(t, err)
+					if statOf(fi).Uid != 0 {
+						if statOf(fi).Ino == kept {
+							t.Fatalf("root's file is uid %d's", statOf(fi).Uid)
+						}
+						given++
+						must(t, f.Chown(0, 0))
+					}
+					f.Close()
+				}
+			}
+			if given == 0 {
+				t.Error("nothing was ever given: the race tests nothing")
+			}
+		})
+	}
+}
+
+// What only root could have put in a directory is given whatever it is. So the
+// directory must still be root's while ownTree looks at what is in it: once it is
+// the user's, they can put something else there.
+func TestOwnTreeGivesADirectoryLast(t *testing.T) {
+	dir := strict(t)
+	repo := userDir(t, filepath.Join(dir, "repo"))
+	sub, secret := filepath.Join(repo, "sub"), filepath.Join(repo, "z-secret")
+	must(t, os.Mkdir(sub, 0o755))
+	for i := range 300 {
+		must(t, os.WriteFile(filepath.Join(sub, fmt.Sprintf("%03d", i)), nil, 0o600))
+	}
+	must(t, os.WriteFile(secret, nil, 0o600))
+	fi, err := os.Lstat(secret)
+	must(t, err)
+	kept, moved := statOf(fi).Ino, filepath.Join(sub, "zz")
+	c := &resource.Ctx{Log: func(string) {}}
+	for range 20 {
+		must(t, os.WriteFile(moved, nil, 0o600)) // listed when they replace it
+		stop := racing(t, func() {
+			// The kernel lets them do it only then.
+			if fi, err := os.Lstat(sub); err == nil && statOf(fi).Uid == walkUID {
+				os.Rename(secret, moved)
+			}
+		})
+		ownTree(c, repo, walkUID, walkUID) // an error names the secret, when it is seen
+		stop()
+		for _, p := range []string{secret, moved} {
+			if fi, err := os.Lstat(p); err == nil && statOf(fi).Ino == kept && statOf(fi).Uid != 0 {
+				t.Fatalf("root's file is uid %d's", statOf(fi).Uid)
+			}
+		}
+		must(t, os.Chown(sub, 0, 0))
+		entries, err := os.ReadDir(sub)
+		must(t, err)
+		for _, e := range entries {
+			must(t, os.Lchown(filepath.Join(sub, e.Name()), 0, 0))
+		}
+		os.Rename(moved, secret)
+	}
+}
+
 // An error names the path of the config, not that of the temporary file.
 func TestTemporaryFileInNoError(t *testing.T) {
 	f := filepath.Join(t.TempDir(), strings.Repeat("n", 250))

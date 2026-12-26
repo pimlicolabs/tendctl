@@ -642,11 +642,29 @@ func ownersTree(t *testing.T) (root, outside string, c *resource.Ctx) {
 	return root, outside, c
 }
 
+// chownEntry gives the entry e, held open, to the test's user, as ownTree
+// gives it to another.
+func chownEntry(e treeEntry) error {
+	if e.f == nil {
+		var err error
+		if e, err = e.open(); err != nil {
+			return err
+		}
+		defer e.f.Close()
+	}
+	return chownItself(e.f, os.Getuid(), os.Getgid())
+}
+
 // visited lists the paths walkTree visits under root, relative to it.
 func visited(t *testing.T, c *resource.Ctx, root string) []string {
 	t.Helper()
+	return visitedBy(t, walkTree, c, root)
+}
+
+func visitedBy(t *testing.T, walk func(*resource.Ctx, string, func(treeEntry) error) error, c *resource.Ctx, root string) []string {
+	t.Helper()
 	var got []string
-	err := walkTree(c, root, func(e treeEntry) error {
+	err := walk(c, root, func(e treeEntry) error {
 		rel, _ := filepath.Rel(root, e.path)
 		got = append(got, rel)
 		return nil
@@ -667,6 +685,12 @@ func TestWalkTree(t *testing.T) {
 	want := []string{".", "HEAD", "abs", "dangling", "hooks", "hooks/post-receive.sample", "nested.git.bak", "nested.git.bak/HEAD", "objects", "objects/ab", "objects/ab/cdef", "up"}
 	if got := visited(t, c, root); !slices.Equal(got, want) {
 		t.Errorf("visited %q,\nwant %q", got, want)
+	}
+
+	// walkTreeUp visits the same, a directory after what it holds.
+	up := []string{"HEAD", "abs", "dangling", "hooks/post-receive.sample", "hooks", "nested.git.bak/HEAD", "nested.git.bak", "objects/ab/cdef", "objects/ab", "objects", "up", "."}
+	if got := visitedBy(t, walkTreeUp, c, root); !slices.Equal(got, up) {
+		t.Errorf("up: visited %q,\nwant %q", got, up)
 	}
 
 	// A nil Managed skips nothing.
@@ -709,7 +733,7 @@ func TestWalkTreeSkipsVanishedEntries(t *testing.T) {
 		case "hooks/post-receive.sample":
 			// visit itself meets it gone.
 			os.Remove(p)
-			return e.chown(os.Getuid(), os.Getgid())
+			return chownEntry(e)
 		}
 		return nil
 	})
@@ -737,7 +761,7 @@ func TestWalkTreeSkipsVanishedEntries(t *testing.T) {
 
 // TestWalkTreeStaysInTheTree: the tree's owner swaps a directory the walk
 // is in for a link to a directory outside, which holds the same names.
-// What the walk visits next, and what visit's chown changes, is still in
+// What the walk visits next, and what a visit opens and gives, is still in
 // the tree: it reaches entries through the descriptor of their directory,
 // never through their path.
 func TestWalkTreeStaysInTheTree(t *testing.T) {
@@ -768,7 +792,7 @@ func TestWalkTreeStaysInTheTree(t *testing.T) {
 			}
 		}
 		// A chown to the same owner still changes the change time.
-		return e.chown(os.Getuid(), os.Getgid())
+		return chownEntry(e)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -949,10 +973,10 @@ func TestOwnTree(t *testing.T) {
 		t.Errorf("changed:\n  %s\nwas:\n  %s", strings.Join(after, "\n  "), strings.Join(before, "\n  "))
 	}
 
-	// Another uid: root comes first, and the error names it.
+	// Another uid: the error names what comes first.
 	if os.Getuid() != 0 {
 		err := ownTree(c, root, os.Getuid()+1, os.Getgid())
-		if !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), root) {
+		if !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), filepath.Join(root, "HEAD")) {
 			t.Errorf("chown to another uid: %v", err)
 		}
 	}
