@@ -49,16 +49,17 @@ sed() {
 }
 find() {
 	case " $* " in *" -printf "*) ;; *) command find "$@"; return ;; esac
-	command find "${@:1:$#-2}" -print0 | perl -0 -e '
+	command find "${@:1:$#-2}" -print0 | perl -0 -MTime::HiRes -e '
 		my ($top, $format) = @ARGV;
 		$format =~ s/\\n/\n/g; $format =~ s/\\0/\0/g;
 		while (my $p = <STDIN>) {
 			chomp $p;
-			my @s = lstat $p or die "find on the Mac: $p: $!\n";
+			my @s = Time::HiRes::lstat($p) or die "find on the Mac: $p: $!\n";
+			lstat $p;
 			my %is = (p => $p, P => substr($p, length $top) =~ s{^/}{}r, s => $s[7], l => (readlink $p) // "",
 				m => -l _ ? "777" : sprintf("%o", $s[2] & 07777), u => scalar getpwuid $s[4], g => scalar getgrgid $s[5],
-				U => $s[4], G => $s[5], y => -l _ ? "l" : -d _ ? "d" : -f _ ? "f" : -p _ ? "p" : -S _ ? "s" : "?");
-			print $format =~ s{%(.)}{$is{$1} // die "find on the Mac: no format %$1\n"}ger;
+				U => $s[4], G => $s[5], "C@" => $s[10], y => -l _ ? "l" : -d _ ? "d" : -f _ ? "f" : -p _ ? "p" : -S _ ? "s" : "?");
+			print $format =~ s{%(C@|.)}{$is{$1} // die "find on the Mac: no format %$1\n"}ger;
 		}' "$1" "${@:$#}"
 }
 `
