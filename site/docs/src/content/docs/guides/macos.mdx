@@ -1,0 +1,330 @@
+---
+title: Macs
+description: Manage a Mac, your own or one you reach over SSH, with its files, settings and services.
+---
+
+tend manages a Mac as it manages a Linux host: you plan, you apply, and what leaves
+the config leaves the Mac. It is tested on macOS 27 on Apple silicon. It can be built
+for Intel Macs too, but is not tested there.
+
+## Get tend for a Mac
+
+Releases have no macOS binary yet, so build one from
+[tend's source](https://github.com/pimlicolabs/tendctl). You need Go, and can do
+it on the Mac or on another machine:
+
+```sh
+git clone https://github.com/pimlicolabs/tendctl.git
+cd tendctl
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o tend-darwin-arm64 ./cmd/tend
+```
+
+For an Intel Mac, write `amd64` in place of `arm64`.
+
+## Two ways in
+
+**On the Mac itself,** put the file on your `PATH` as `tend` and run it with `sudo`,
+for a plan too:
+
+```sh
+sudo tend plan  -c dotfiles/
+sudo tend apply -c dotfiles/
+```
+
+`sudo` does not pass on your environment variables:
+[the quickstart](/docs/quickstart/#manage-the-machine-you-are-on) says how to set a
+variable then.
+
+**From another machine,** tend comes over SSH. Turn on Remote Login on the Mac, in
+System Settings under General, Sharing. tend copies itself to the host, and a Linux
+machine's tend does not run on a Mac, so say where the Mac's is:
+
+```sh
+tend apply -c dotfiles/ --host you@mac --agent-binary darwin/arm64=./tend-darwin-arm64
+```
+
+`sudo` on a Mac asks for a password unless you changed that: put it in
+`TEND_SUDO_PASSWORD`. From a Mac to another of the same kind you don't need
+`--agent-binary`. A
+[fleet](/docs/guides/fleets/) can have Macs beside Linux hosts: the flag names a
+platform, so one is enough for all its Apple silicon Macs.
+
+Both ways use the same state, in `/var/lib/tend` on the Mac.
+
+## A run is root's
+
+tend works as root on a Mac too. One config can then hold your own files and the
+system's settings. What it makes belongs to root unless you say otherwise, so give a
+file in your home its owner and group:
+
+```hcl
+file "vimrc" {
+  path    = "${host.home}/.vimrc"
+  content = "set number\n"
+  owner   = host.user
+  group   = host.group
+}
+```
+
+`host.user` is you: the user who ran `sudo`, or the one tend connects as.
+`host.group` is your primary group, `staff` on a Mac. On most Linux hosts it is a
+group with your name, so this file works on both.
+
+Types that have a `user`, such as [`git_repo`](/docs/reference/resources/git_repo/),
+[`exec`](/docs/reference/resources/exec/) and
+[`macos_default`](/docs/reference/resources/macos_default/), take `user = host.user`
+in the same way.
+
+## A small dotfiles config
+
+A directory with two files. The first is your shell's configuration:
+
+```sh title="dotfiles/zshrc"
+export EDITOR=vim
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+source ~/.zsh/zsh-autosuggestions/zsh-autosuggestions.zsh
+```
+
+The second puts it in place, with a zsh plugin, git's configuration and the Dock's:
+
+```hcl title="dotfiles/main.hcl"
+file "zshrc" {
+  path    = "${host.home}/.zshrc"
+  content = file("zshrc")
+  owner   = host.user
+  group   = host.group
+}
+
+directory "zsh" {
+  path  = "${host.home}/.zsh"
+  owner = host.user
+  group = host.group
+}
+
+git_repo "autosuggestions" {
+  url  = "https://github.com/zsh-users/zsh-autosuggestions.git"
+  path = "${directory.zsh.path}/zsh-autosuggestions"
+  tag  = "v0.7.1"
+  user = host.user
+}
+
+git_config "me" {
+  for_each = {
+    "user.name"          = "Ada Lovelace"
+    "user.email"         = "ada@example.com"
+    "init.defaultBranch" = "main"
+  }
+  user  = host.user
+  key   = each.key
+  value = each.value
+}
+
+macos_default "dock" {
+  for_each = {
+    autohide     = true
+    tilesize     = 48
+    show-recents = false
+  }
+  domain   = "com.apple.dock"
+  key      = each.key
+  value    = each.value
+  user     = host.user
+  triggers = exec.restart_dock
+}
+
+# The Dock reads its settings when it starts, and macOS starts it again.
+exec "restart_dock" {
+  command      = "killall Dock || true"
+  unless       = "true" # only when triggered
+  irreversible = true
+}
+```
+
+`git` comes with Apple's Command Line Tools: `xcode-select --install` installs them.
+
+On a Mac you have used for a while, the plan shows what it would overwrite:
+
+```text
+Changes:
+  + file.zshrc (/Users/ada/.zshrc), adopting what is there
+      sha256: "e6653e2b…" → "956e3eb8…"
+        @@ -1 +1,3 @@
+        -export PATH="$HOME/.local/bin:$PATH"
+        +export EDITOR=vim
+        +export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+        +source ~/.zsh/zsh-autosuggestions/zsh-autosuggestions.zsh
+  + directory.zsh (/Users/ada/.zsh)
+  + git_repo.autosuggestions (/Users/ada/.zsh/zsh-autosuggestions)
+  + git_config.me["init.defaultBranch"] (ada: init.defaultBranch)
+  + git_config.me["user.email"] (ada: user.email)
+  + git_config.me["user.name"] (ada: user.name)
+  + macos_default.dock["autohide"] (com.apple.dock: autohide (user ada))
+  + macos_default.dock["show-recents"] (com.apple.dock: show-recents (user ada))
+  + macos_default.dock["tilesize"] (com.apple.dock: tilesize (user ada))
+  + exec.restart_dock (unless true), also triggered by macos_default.dock["autohide"], macos_default.dock["show-recents"], macos_default.dock["tilesize"]
+
+Plan: 10 to create.
+```
+
+tend keeps no copy of the old `.zshrc`, so move the lines you want to keep into yours
+before you apply. [Existing hosts](/docs/guides/existing-hosts/) has more on this.
+
+## What works on a Mac
+
+Every type's page in [the reference](/docs/reference/resources/) says where it works.
+On Linux and macOS:
+
+- Files: `file`, `file_line`, `file_block`, `file_replace`, `directory`, `symlink`,
+  `download`, `archive`. [Files on a Mac](/docs/guides/files/#files-on-a-mac) says what
+  differs.
+- Git: `git_config`, `git_repo`, `git_bare_repo`.
+- Commands: `exec`.
+
+On macOS alone: `macos_default` and `launchd_service`.
+
+The rest are Linux's. On a Mac the plan refuses them, and says what to write:
+
+```text
+Nothing is planned: the config first has to settle the problems below.
+Error: the plan needs decisions:
+
+apt_package.zsh: apt_package does not work on macOS: guard it with when = host.os.family != "macos"
+```
+
+With [`when`](/docs/reference/meta-arguments/#when), one config serves both:
+
+```hcl
+apt_package "zsh" {
+  when = host.os.family == "debian"
+  name = "zsh"
+}
+
+macos_default "key_repeat" {
+  when   = host.os.family == "macos"
+  domain = "NSGlobalDomain"
+  key    = "KeyRepeat"
+  value  = 2
+  user   = host.user
+}
+
+file "zshrc" {
+  path       = "${host.home}/.zshrc"
+  content    = "export EDITOR=vim\n"
+  owner      = host.user
+  group      = host.group
+  depends_on = [apt_package.zsh]
+}
+```
+
+`depends_on` can name the package on a Mac too: a resource that the host skips adds
+nothing.
+
+## Settings
+
+[`macos_default`](/docs/reference/resources/macos_default/) sets what `defaults write`
+sets: one key of one app or of the system. `defaults read com.apple.dock` shows what is
+set now.
+
+- **A value keeps its type.** `true`, `1` and `"1"` are three values, and an app may
+  ignore the wrong one.
+- **Most apps read their settings only when they start.** List an `exec` that ends the
+  app in `triggers`, as for the Dock above.
+- **Removing one that tend set brings the app's own default back.** One that you had set
+  before needs [a decision](/docs/guides/existing-hosts/#removing-what-was-there-before).
+
+## Services
+
+[`launchd_service`](/docs/reference/resources/launchd_service/) is what
+[`systemd_service`](/docs/reference/resources/systemd_service/) is on Linux. With `user`
+it is a job of that user, which runs while they are logged in. Without it, it is the
+system's and runs as root from boot on. This one packs a directory every day at 9:30:
+
+```hcl
+launchd_service "notes" {
+  name = "dev.example.notes"
+  user = host.user
+  plist = plistencode({
+    Label                 = "dev.example.notes"
+    ProgramArguments      = ["/usr/bin/tar", "-czf", "${host.home}/notes.tgz", "-C", host.home, "notes"]
+    StartCalendarInterval = { Hour = 9, Minute = 30 }
+  })
+}
+```
+
+[`plistencode`](/docs/reference/functions/#plistencode) writes the property list that
+launchd reads. `man launchd.plist` lists its keys.
+
+## Homebrew's directories and root
+
+Homebrew's programs belong to the user who installed it, and that user can change them.
+If root ran one, whoever can change it could become root. So **as root, tend looks for
+no program in a directory that a user can write**, and an `exec` without `user` does not
+find what Homebrew installed:
+
+```text
+Error: exec.gopls: sh: exit status 127
+sh: go: command not found
+```
+
+Set `user`, and the command runs as you, with Homebrew's directories first on its `PATH`:
+
+```hcl
+exec "gopls" {
+  command = "go install golang.org/x/tools/gopls@latest"
+  creates = "~/go/bin/gopls"
+  undo    = "rm -f ~/go/bin/gopls"
+  user    = host.user
+}
+```
+
+The same goes for `git_repo`: with `user` it uses Homebrew's git if you have one, and
+without it Apple's. A command that names a full path, such as `/opt/homebrew/bin/go`,
+runs it also as root. That is your choice then. [How it
+works](/docs/how-it-works/#the-environment-commands-run-in) has the whole rule.
+
+## Links in your home
+
+tend follows a symbolic link only if root alone can change it. `/etc`, `/var` and `/tmp`
+are such links on a Mac. A link in your home is not, so if `~/.config` leads to
+`~/dotfiles/config`, a `file` below `~/.config` is an error that names the other path.
+
+This matters if a tool such as GNU Stow links your dotfiles into place. Do one of these:
+
+- Manage the files at the paths where they really are.
+- Let tend write them in your home, as above, and delete the links first.
+- Let tend make the links: a
+  [`symlink`](/docs/reference/resources/symlink/) in your home can lead anywhere.
+
+[Files in users' homes](/docs/guides/files/#files-in-users-homes) has the other rules.
+
+## What macOS keeps from root
+
+Some places are closed to root too. tend's error says which protection it met:
+
+| Where | Why | What to do |
+| --- | --- | --- |
+| `/`, so a new directory such as `/srv` | The system's volume is sealed. | Use `/opt`, `/usr/local` or `/Library`. |
+| `/usr` but for `/usr/local`, `/bin`, `/sbin`, `/System` | System Integrity Protection. | The same. |
+| Desktop, Documents, Downloads and Library in a home, and the settings of some apps | They are private: macOS wants Full Disk Access. | Allow it in System Settings, under Privacy & Security, for the terminal that runs tend, or for remote users in the settings of Remote Login. |
+
+A locked file (Locked in the Finder, or `chflags uchg`) stays as it is until you unlock
+it:
+
+```text
+Error: file.notes: /Users/ada/notes.txt is locked (chflags uchg): unlock it first, with chflags nouchg
+```
+
+Most of these errors come only with the apply: the plan does not check for them.
+
+## What tend does not do on a Mac
+
+- **Users and groups.** `user` and `group` are Linux's. The users that a config names
+  must be there.
+- **Apps from the App Store.**
+- **Secrets from the Keychain.** Pass them in as
+  [variables](/docs/guides/secrets-and-data/).
+- **Privacy permissions,** such as Full Disk Access or Accessibility. macOS lets only a
+  person at the Mac, or a device management service, give those.
+- **Providers.** The types for Docker and PostgreSQL work on Linux alone.
+- **Test a Mac's config in a container.** `tend test` uses Linux containers, so it checks
+  only what the config does on Linux. Use `tend plan` for the rest.

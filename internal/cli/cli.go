@@ -292,7 +292,7 @@ func Root(version string) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "tend",
 		Version:       version,
-		Short:         "Declarative, stateful configuration for Linux hosts",
+		Short:         "Declarative, stateful configuration for Linux hosts and Macs",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}

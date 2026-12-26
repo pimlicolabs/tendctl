@@ -240,6 +240,7 @@ func load(t *testing.T, file, src string, modules map[string]string) *graph.Grap
 		"compose.yaml":      "services: {}\n",
 		"nginx.conf":        "server {\n}\n",
 		"setup.sh":          "#!/bin/bash\n",
+		"zshrc":             "export EDITOR=vim\n",
 		"files/app/run.sh":  "#!/bin/sh\n",
 		"files/app/a/b.txt": "b\n",
 		"secrets/api.key":   "secret\n",

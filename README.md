@@ -6,13 +6,15 @@
 > rebuild before you rely on it. It is provided as is, with no warranty, no
 > security guarantees and no bug bounty. See [SECURITY.md](SECURITY.md).
 
-Declarative, stateful configuration for Linux hosts. Like Terraform, tend
-keeps state: a resource removed from the config is removed from the host.
+Declarative, stateful configuration for Linux hosts and Macs. Like Terraform,
+tend keeps state: a resource removed from the config is removed from the host.
 Unlike Terraform, it manages what is inside a host — files, packages,
 services — and runs on the host itself.
 
 Hosts: Ubuntu 22.04 and later, Debian 13, Fedora 44 and later, CentOS Stream
-9 and 10, AlmaLinux and Rocky Linux 8 to 10.
+9 and 10, AlmaLinux and Rocky Linux 8 to 10; and macOS, tested on version 27 on
+Apple silicon. The [guide for Macs](site/docs/src/content/docs/guides/macos.mdx)
+says what works there.
 
 ```sh
 tend plan  -c config/ --host dev@my-server     # what would change, and what was changed by hand
@@ -57,8 +59,8 @@ directory "data" {
 - Expressions can use `var.<name>`, `local.<name>`, `host.<fact>` (`tend facts`
   lists them, including network interfaces), `<type>.<name>.<attribute>` and
   `module.<name>.<output>`; a reference also orders the two resources.
-  `host.os.family` is `"debian"` or `"rhel"` (Fedora, RHEL and its rebuilds),
-  for `when` on resources that only one family has. `host.selinux` is
+  `host.os.family` is `"debian"`, `"rhel"` (Fedora, RHEL and its rebuilds) or
+  `"macos"`, for `when` on resources that only one family has. `host.selinux` is
   `"enforcing"`, `"permissive"` or `"disabled"`, for
   `when = host.selinux != "disabled"` on resources that need SELinux.
 - A number written for a string attribute is its text (`content = 42` is
