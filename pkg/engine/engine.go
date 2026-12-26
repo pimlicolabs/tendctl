@@ -27,7 +27,7 @@ var ErrPlanChanged = errors.New("the host changed since the plan was made; run p
 // ErrUndecided means the plan has problems only the config can settle, such
 // as what happens to an adopted resource it no longer has, a removal that
 // cannot go ahead, or a type that does not work on this system.
-var ErrUndecided = errors.New("the plan needs decisions")
+var ErrUndecided = errors.New("the plan has problems")
 
 // Event reports apply progress.
 type Event struct {
