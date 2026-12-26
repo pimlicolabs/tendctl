@@ -1033,26 +1033,30 @@ symlink "logs" {
 // path, both of a user the same apply makes: the directory leaves the config,
 // and what the archive put there stays.
 func TestArchiveInADirectoryResource(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const dir = "/opt/tend-e2e-both"
-		h.fixture("true", "rm -rf "+dir+"; userdel tend-e2e-app 2>/dev/null || true")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("both") + "/app"
 		src, sum := putArchive(h, "both.tar", tarOf(t, []archiveEntry{{name: "a", mode: 0o644, body: "a"}}))
-		const user, owner = `
+		user, owner := `
 user "app" {
   name = "tend-e2e-app"
 }`, `owner = user.app.name
   group = user.app.name`
+		if h.mac { // which has no type user
+			h.user("tend-e2e-app")
+			user, owner = "", `owner = "tend-e2e-app"
+  group = "`+h.group("tend-e2e-app")+`"`
+		}
 		if got := summary(h.apply(h.graph(user + `
 directory "d" {
   path = "` + dir + `"
   ` + owner + `
-}` + archiveBlock("app", "${directory.d.path}", src, sum, 0, owner)))); got != "user.app:create directory.d:create archive.app:create" {
+}` + archiveBlock("app", "${directory.d.path}", src, sum, 0, owner)))); strings.TrimPrefix(got, "user.app:create ") != "directory.d:create archive.app:create" {
 			t.Fatalf("got %s", got)
 		}
 		if got := summary(h.apply(h.graph(user + archiveBlock("app", dir, src, sum, 0, owner)))); got != "directory.d:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cat " + dir + "/a && stat -c ' %U:%G' " + dir + "/a"); got != "a tend-e2e-app:tend-e2e-app\n" {
+		if got := h.sh("cat " + dir + "/a && stat -c ' %U:%G' " + dir + "/a"); got != "a tend-e2e-app:"+h.group("tend-e2e-app")+"\n" {
 			t.Fatalf("got %q", got)
 		}
 	})

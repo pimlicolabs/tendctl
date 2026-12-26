@@ -298,6 +298,22 @@ file "f" {
 	})
 }
 
+// TestFileAttributesOnAMac: attributes are Linux's. A Mac's file or directory with
+// them fails the plan, which says so.
+func TestFileAttributesOnAMac(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		for _, typ := range []string{"file", "directory"} {
+			_, err := h.target.Plan(t.Context(), h.graph(typ+` "x" {
+  path       = "/etc/tend-attributes"
+  attributes = ["immutable"]
+}`))
+			if err == nil || !strings.Contains(err.Error(), typ+".x: ") || !strings.Contains(err.Error(), "leave attributes out on macOS") {
+				t.Errorf("%s: err = %v", typ, err)
+			}
+		}
+	})
+}
+
 // canLock reports whether the host lets root set immutable: a VM does, a
 // rootless container does not.
 func canLock(h *host) bool {
