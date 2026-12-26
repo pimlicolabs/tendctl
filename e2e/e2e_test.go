@@ -453,6 +453,36 @@ func (h *host) as(user, cmd string) string {
 	return h.sh("su -l -s /bin/sh " + user + " -c " + quote(cmd))
 }
 
+// allow lets the user daemon do more with path through an ACL: read a file, or
+// write everything that is made in a directory from then on.
+func (h *host) allow(path string, inherit bool) {
+	h.t.Helper()
+	switch {
+	case h.mac && inherit:
+		h.sh("chmod +a 'daemon allow read,write,execute,file_inherit,directory_inherit,only_inherit' " + path)
+	case h.mac:
+		h.sh("chmod +a 'daemon allow read' " + path)
+	default:
+		if h.root("command -v setfacl").Run() != nil {
+			h.install("acl")
+		}
+		if inherit {
+			h.sh("setfacl -d -m u:daemon:rwx " + path)
+		} else {
+			h.sh("setfacl -m u:daemon:r " + path)
+		}
+	}
+}
+
+// acl is the ACL of path, with a line that names daemon when allow gave it one.
+func (h *host) acl(path string) string {
+	h.t.Helper()
+	if h.mac {
+		return h.sh("ls -lde " + path + " | tail -n +2")
+	}
+	return h.sh("getfacl -cp " + path)
+}
+
 // quote quotes s for sh.
 func quote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"

@@ -96,24 +96,20 @@ file_line "b" {
 // Lines that were there are changed, not adopted: removal needs no decision
 // and leaves them. One tend had to add again is its own.
 func TestFileLineChangedLineStays(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-sshd.conf"
 		fileLineFixture(h, path, "#PermitRootLogin prohibit-password\n#PasswordAuthentication yes\nPasswordAuthentication yes\nUsePAM yes\n")
 		h.sh("chmod 0600 " + path)
 		if h.selinux() {
 			h.sh("chcon -t net_conf_t " + path)
 		}
-		// ACLs where the host has the tools, and always on a droplet.
-		acl := h.root("command -v setfacl").Run() == nil
-		if !acl && h.shared {
-			h.install("acl")
-			acl = true
-		}
+		// ACLs where the host has the tools, and always on a droplet and the Mac.
+		acl := h.shared || h.root("command -v setfacl").Run() == nil
 		if acl {
 			t.Log("checking ACLs")
-			h.sh("setfacl -m u:daemon:r " + path)
+			h.allow(path, false)
 		}
-		// With an ACL, the group bits are its mask.
+		// With an ACL on Linux, the group bits are its mask.
 		meta := h.sh("stat -c '%a %U' " + path)
 		kept := func() {
 			t.Helper()
@@ -123,8 +119,8 @@ func TestFileLineChangedLineStays(t *testing.T) {
 			if h.selinux() && !strings.Contains(h.sh("stat -c %C "+path), ":net_conf_t:") {
 				t.Fatalf("label lost: %s", h.sh("stat -c %C "+path))
 			}
-			if acl && !strings.Contains(h.sh("getfacl -p "+path), "user:daemon:r--") {
-				t.Fatalf("ACL lost: %s", h.sh("getfacl -p "+path))
+			if got := h.acl(path); acl && !strings.Contains(got, "user:daemon:r--") && !strings.Contains(got, "user:daemon allow read\n") {
+				t.Fatalf("ACL lost: %s", got)
 			}
 		}
 
@@ -164,7 +160,7 @@ file_line "sshd" {
 }
 
 func TestFileLineAbsent(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-fstab"
 		const orig = "UUID=0a1b / ext4 defaults 0 1\n/swap.img none swap sw 0 0\n#/swap2.img none swap sw 0 0\n"
 		const noSwap = "UUID=0a1b / ext4 defaults 0 1\n#/swap2.img none swap sw 0 0\n"
@@ -230,7 +226,7 @@ file_line "noswap" {
 }
 
 func TestFileLineInputs(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		inputs := []struct {
 			name, orig, attrs, want string
 			// left is the file after removal: without a line tend added.
@@ -260,9 +256,11 @@ func TestFileLineInputs(t *testing.T) {
 		h.fixture("ln -s tend-in-target /etc/tend-in-link", "rm -f /etc/tend-in-link")
 		cfg.WriteString("file_line \"link\" {\npath = \"/etc/tend-in-link\"\nregexp = \"^a=\"\nline = \"a=1\"\n}\n")
 		// A container's /etc/hosts is bind-mounted: it cannot be renamed
-		// over, so it is written in place.
+		// over, so it is written in place. The Mac's is left alone.
 		hosts := h.sh("sha256sum /etc/hosts")
-		cfg.WriteString("file_line \"hosts\" {\npath = \"/etc/hosts\"\nline = \"127.0.0.2 tend-test-host\"\n}\n")
+		if !h.mac {
+			cfg.WriteString("file_line \"hosts\" {\npath = \"/etc/hosts\"\nline = \"127.0.0.2 tend-test-host\"\n}\n")
+		}
 
 		p := h.apply(h.graph(cfg.String()))
 		for _, c := range p.Changes {
@@ -286,7 +284,7 @@ func TestFileLineInputs(t *testing.T) {
 		if got := h.sh("readlink /etc/tend-in-link; cat /etc/tend-in-target"); got != "tend-in-target\na=1\n" {
 			t.Errorf("link: %q", got)
 		}
-		if got := h.sh("tail -n 1 /etc/hosts"); got != "127.0.0.2 tend-test-host\n" {
+		if got := h.sh("tail -n 1 /etc/hosts"); !h.mac && got != "127.0.0.2 tend-test-host\n" {
 			t.Errorf("hosts: %q", got)
 		}
 		if t.Failed() {
@@ -309,19 +307,19 @@ func TestFileLineInputs(t *testing.T) {
 }
 
 func TestFileLineCreateAndValidate(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
-		h.user("tester")
-		const profile = "/home/tester/.tend-profile"
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
+		profile := h.home("tend-tester") + "/.tend-profile"
+		h.user("tend-tester")
 		g := h.graph(`
 file_line "profile" {
-  path   = "/home/tester/.tend-profile"
+  path   = "` + profile + `"
   line   = "export TEND=1"
   create = true
 }`)
 		if got := summary(h.apply(g)); got != "file_line.profile:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("stat -c '%U %G %a' " + profile + "; cat " + profile); got != "tester tester 644\nexport TEND=1\n" {
+		if got := h.sh("stat -c '%U %G %a' " + profile + "; cat " + profile); got != "tend-tester "+h.group("tend-tester")+" 644\nexport TEND=1\n" {
 			t.Fatalf("created: %q", got)
 		}
 		// A new file gets the label the policy gives it there.
@@ -340,13 +338,13 @@ file_line "profile" {
 		h.sh("chmod 0600 " + profile + " && chown daemon " + profile)
 		re := h.graph(`
 file_line "profile" {
-  path   = "/home/tester/.tend-profile"
+  path   = "` + profile + `"
   regexp = "^export TEND="
   line   = "export TEND=1"
   create = true
 }`)
 		h.apply(re)
-		if got := h.sh("stat -c '%U %G %a' " + profile + "; cat " + profile); got != "daemon tester 600\nexport TEND=1\n" {
+		if got := h.sh("stat -c '%U %G %a' " + profile + "; cat " + profile); got != "daemon "+h.group("tend-tester")+" 600\nexport TEND=1\n" {
 			t.Fatalf("replaced: %q", got)
 		}
 		// The file still carries tend's mark, so removal deletes it.
@@ -440,7 +438,7 @@ file_line "two" {
 }
 
 func TestFileLineFileFromAnEarlierResource(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-gen.conf"
 		h.fixture("true", "rm -f "+path)
 		gen := `
@@ -477,7 +475,7 @@ file_line "a" {
 }
 
 func TestFileLineSensitive(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-redis.conf"
 		fileLineFixture(h, path, "bind 127.0.0.1\nrequirepass old-s3cret\n")
 		cfg := func(sensitive bool) *graph.Graph {
@@ -537,7 +535,7 @@ file_line "pass" {
 // diff of the file would show the line as context. That holds when both are
 // applied first, on a change, and while the sensitive one is removed.
 func TestFileLineSensitiveHidesTheFile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-redis-port.conf"
 		fileLineFixture(h, path, "bind 127.0.0.1\nport 6379\nrequirepass old-s3cret\n")
 		const pass = `
@@ -589,7 +587,7 @@ file_line "port" {
 }
 
 func TestFileLineRegexpChange(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-root.conf"
 		fileLineFixture(h, path, "#PermitRootLogin prohibit-password\nPermitRootLogin yes\n")
 		cfg := func(re string) *graph.Graph {
@@ -637,15 +635,12 @@ file_line "root" {
 // A file without an ACL, in a directory with a default ACL, keeps having
 // none: the temp file it is rewritten through inherits one.
 func TestFileLineDefaultACL(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		if h.root("command -v setfacl").Run() != nil {
-			h.install("acl")
-		}
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const dir = "/etc/tend-acldir"
 		const path = dir + "/f.conf"
 		h.fixture("mkdir "+dir+" && printf 'k=1\\n' > "+path+" && chmod 0640 "+path, "rm -rf "+dir)
-		h.sh("setfacl -d -m u:daemon:rwx " + dir)
-		meta := func() string { return h.sh("stat -c '%a' " + path + "; getfacl -cp " + path) }
+		h.allow(dir, true)
+		meta := func() string { return h.sh("stat -c '%a' "+path) + h.acl(path) }
 		before := meta()
 		if strings.Contains(before, "daemon") {
 			t.Fatalf("the fixture has an ACL: %s", before)
@@ -668,7 +663,7 @@ file_line "k" {
 
 // Lines are bytes: the other lines of a file in Latin-1 stay byte for byte.
 func TestFileLineNotUTF8(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const present, absent = "/etc/tend-latin1.conf", "/etc/tend-latin1-absent.conf"
 		// "# café", "b=été" and "d=é" in Latin-1.
 		fileLineFixture(h, present, "a=1\n# caf\xe9\nb=\xe9t\xe9\nc=3\n")
@@ -695,7 +690,7 @@ file_line "d" {
 // missing file switched to a line with create: removal deletes the file
 // that switch made.
 func TestFileLineCreatedFileIsDeleted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const two, switched = "/etc/tend-two.conf", "/etc/tend-switched.conf"
 		h.fixture("true", "rm -f "+two+" "+switched)
 		h.apply(h.graph(`
@@ -777,7 +772,7 @@ file_line "b" {
 // A file tend created and other resources emptied goes with the last one
 // that keeps it, also when that one has no line of its own in it.
 func TestFileLineAbsentDeletesTheCreatedFile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-absent-last.conf"
 		h.fixture("true", "rm -f "+path)
 		const absent = `
@@ -806,7 +801,7 @@ file_line "a" {
 // A line another file_line in the config keeps too stays when the one that
 // added it leaves, or is replaced: it never goes missing in between.
 func TestFileLineAnotherKeepsTheLine(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path, link = "/etc/tend-shared-line.conf", "/etc/tend-shared-line-link.conf"
 		fileLineFixture(h, path, "a\nz\n")
 		h.fixture("ln -s "+path+" "+link, "rm -f "+link)
@@ -860,7 +855,7 @@ file_line "keyed" {
 // line where it is, as the plan shows: a line added at the end again could
 // land in a section it does not belong in, such as sshd's Match.
 func TestFileLineRegexpChangeKeepsThePlace(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-max-auth.conf"
 		const match = "Match User deploy\n  X11Forwarding no\n"
 		cfg := func(name, re, line string) *graph.Graph {
@@ -901,7 +896,7 @@ file_line "` + name + `" {
 // taken it over: an apply that fails before that forgets nothing, and neither
 // does a change of the line by hand. Removing the resource deletes the line.
 func TestFileLineRegexpChangeStaysTends(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-regexp-owner.conf"
 		cfg := func(name, re, line string) *graph.Graph {
 			return h.graph(`
@@ -950,35 +945,36 @@ file_line "` + name + `" {
 	})
 }
 
-// A deploy tool moves the link /srv/tend-app/current to the next release:
+// A deploy tool moves the link current to the next release:
 // removal takes tend's line and block out of the release they were added to,
 // and a setting the next one had stays there.
 func TestFileEditsAfterTheirLinkMoved(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("mkdir -p /srv/tend-app/a /srv/tend-app/b && cd /srv/tend-app && echo name=a > a/app.ini && printf 'name=b\\nlog_level = info\\n' > b/app.ini && ln -s /srv/tend-app/a current", "rm -rf /srv/tend-app")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("app")
+		h.sh("cd " + dir + " && mkdir a b && echo name=a > a/app.ini && printf 'name=b\\nlog_level = info\\n' > b/app.ini && ln -s " + dir + "/a current")
 		line := `
 file_line "level" {
-  path   = "/srv/tend-app/current/app.ini"
+  path   = "` + dir + `/current/app.ini"
   regexp = "^log_level\\s*="
   line   = "log_level = warn"
 }`
 		block := `
 file_block "metrics" {
-  path    = "/srv/tend-app/current/app.ini"
+  path    = "` + dir + `/current/app.ini"
   content = "[metrics]\nenabled = true\n"
 }`
 		files := func(when, a, b string) {
 			t.Helper()
-			if got := h.sh("cat /srv/tend-app/a/app.ini"); got != a {
+			if got := h.sh("cat " + dir + "/a/app.ini"); got != a {
 				t.Errorf("%s: a holds %q, want %q", when, got, a)
 			}
-			if got := h.sh("cat /srv/tend-app/b/app.ini"); got != b {
+			if got := h.sh("cat " + dir + "/b/app.ini"); got != b {
 				t.Errorf("%s: b holds %q, want %q", when, got, b)
 			}
 		}
 		const tends = "log_level = warn\n"
 		blockText := fileBlockBegin + "[metrics]\nenabled = true\n" + fileBlockEnd
-		move := func(to string) { h.sh("ln -sfn /srv/tend-app/" + to + " /srv/tend-app/current") }
+		move := func(to string) { h.sh("ln -sfn " + dir + "/" + to + " " + dir + "/current") }
 
 		// The line, which b has too: it is changed there, not added.
 		h.apply(h.graph(line))
