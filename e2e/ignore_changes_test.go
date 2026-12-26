@@ -293,6 +293,10 @@ func TestDownloadKeepsIgnoredAttributes(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.install("ca-certificates")
 		dir := h.scratch("ignored")
+		cp := "cp -p"
+		if h.mac {
+			cp = "cp -pX" // without the extended attributes, where the URL is
+		}
 		pin := func(version, sum string) string {
 			return `url = "https://raw.githubusercontent.com/junegunn/fzf/v` + version + `/CHANGELOG.md"
   sha256 = "` + sum + `"`
@@ -305,7 +309,7 @@ func TestDownloadKeepsIgnoredAttributes(t *testing.T) {
 		ignoredPairs(h, dir, "download", append(ignoredMeta(h, 0), ignoredAttr{"url",
 			`url = "https://raw.githubusercontent.com/junegunn/fzf/v0.56.3/CHANGELOG.md"`,
 			`url = "https://raw.githubusercontent.com/junegunn/fzf/v0.57.0/CHANGELOG.md"`,
-			"cp -p $p $p.new && printf hand > $p.new && mv $p.new $p", "sha256sum < $p"}))
+			cp + " $p $p.new && printf hand > $p.new && mv $p.new $p", "sha256sum < $p"}))
 	})
 }
 

@@ -586,7 +586,8 @@ func cancelJump(t *testing.T, h *host, r route) {
 		t.Skip("docker exec has no jump host")
 	}
 	jump := "ProxyCommand=ssh -o BatchMode=yes " + strings.Join(s.Options, " ") + " -W 127.0.0.1:%p " + s.Destination
-	cancelCtrlC(t, h, sshRoute(s.Destination, r.password, append(slices.Clone(s.Options), "-o", jump)))
+	r.flags = append(slices.Clone(r.flags), "--ssh-option=-o", "--ssh-option="+jump)
+	cancelCtrlC(t, h, r)
 }
 
 // cancelTwice: tend waits for a command that does not end at an interrupt,

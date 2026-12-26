@@ -95,7 +95,7 @@ To make a test run on both, give it `anyHost.andMac()` and look for what a Mac d
 `h.sh` and undos refuse to remove, move or `chmod` a path on the Mac without `tend` in it, or one
 in a variable, and to delete a user that is not `tend-...`. That catches slips, not everything:
 nothing in a test may touch the login user, the network, `sudo` or what Homebrew has installed.
-`h.reboot`, `h.daemon` and `h.install` are for Linux.
+`h.reboot`, `h.daemon` and `h.absent`, and `h.install` of anything else, are for Linux.
 
 ```sh
 export TEND_E2E_MAC=my-mac
