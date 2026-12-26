@@ -67,15 +67,17 @@ they are.
 
 One test runs there at a time: each takes the lock `~/.cache/tend-e2e/mac.lock` on your machine,
 which holds off other runs too. It finds a Mac on which tend manages nothing, and leaves it as it
-was, also when it fails: tend's own state there is put aside until the test ends. When a test is
-killed, the next one first removes what it left. Only tend's binary stays, in the user's
-`~/.cache/tend`.
+was, also when it fails. The tests' tend is built with a state directory of its own there,
+`h.stateDir()`, so what people apply with theirs is in `/var/lib/tend` and no test touches it. When
+a test is killed, the next one first removes what it left. Only tend's binary stays, in the user's
+`~/.cache/tend`. When the Mac does not answer for some minutes, its tests fail and the others go on.
 
 To make a test run on both, give it `anyHost.andMac()` and look for what a Mac does not have:
 
 | On Linux | For both |
 |---|---|
 | `/srv/tend-x`, `/opt/x`: the root directory of a Mac is sealed | `h.scratch("x")`: `/srv/tend-x`, and `/opt/tend-e2e/x` on the Mac |
+| `/var/lib/tend` | `h.stateDir()` |
 | `/etc/tend-x` | works: use it when the test is about such a path, with a fixture that removes it |
 | `/home/deploy`, `/root` | `h.home("deploy")`, `h.home("root")` |
 | `useradd`, `h.user("deploy")` | `h.user("tend-deploy")`: on the Mac the name must start with `tend-` |
@@ -88,8 +90,9 @@ To make a test run on both, give it `anyHost.andMac()` and look for what a Mac d
 `touch -d '1 day ago'` or `cp --option`. Paths in `/etc`, `/tmp` and `/var` go through a link to
 `/private`.
 
-`h.sh` and undos refuse to remove, move or `chmod` a path on the Mac without `tend` in it, or one
-in a variable, and to delete a user that is not `tend-...`. That catches slips, not everything:
+`h.sh`, `h.login` and undos refuse to remove, move or `chmod` a path on the Mac without `tend` in
+it, one in a variable or with a slash at its end, and a relative one unless `cd` and `&&` stand
+before it, and to change or delete a user that is not `tend-...`. That catches slips, not everything:
 nothing in a test may touch the login user, the network, `sudo` or what Homebrew has installed.
 `h.reboot`, `h.daemon` and `h.install` are for Linux.
 
