@@ -550,11 +550,8 @@ func TestAbsentReplaces(t *testing.T) {
 func TestAbsentDirectoryWithAMount(t *testing.T) {
 	h := newAbsentHost(t)
 	mkTree(t, h.dir, "d/a", "d/disk/")
-	was := mountinfoPath
-	t.Cleanup(func() { mountinfoPath = was })
-	mountinfoPath = filepath.Join(h.dir, "lib/mountinfo")
-	mkTree(t, h.dir, "lib/")
-	must(t, os.WriteFile(mountinfoPath, []byte("36 35 98:0 / "+h.dir+"/d/disk rw - tmpfs tmpfs rw\n"), 0o644))
+	t.Cleanup(func() { listMounts = hostMounts })
+	listMounts = func() ([]mounted, error) { return []mounted{{source: "tmpfs", point: h.dir + "/d/disk"}}, nil }
 	_, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{h.absent("directory", "d", "d")}}, nil)
 	if err == nil || !strings.Contains(err.Error(), "tmpfs is mounted at "+h.dir+"/d/disk: unmount it first") {
 		t.Fatalf("err = %v", err)

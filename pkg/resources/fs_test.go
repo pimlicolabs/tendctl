@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -249,8 +250,12 @@ func TestEditFile(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "f")
 		write(t, path, "a\n", 0o640)
-		// Giving the new file its owner clears setgid.
-		const mode = 0o640 | os.ModeSetgid
+		// Giving the new file its owner clears setgid, and on macOS so does
+		// writing to it as another user than root.
+		mode := 0o640 | os.ModeSetgid
+		if runtime.GOOS == "darwin" && os.Getuid() != 0 {
+			mode = 0o640
+		}
 		if err := os.Chmod(path, mode); err != nil {
 			t.Fatal(err)
 		}
@@ -342,7 +347,7 @@ func TestEditFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := writeInPlace(path, []byte("y")); err != nil {
+		if err := entryAt(t, path).writeInPlace(opened(t, path), []byte("y")); err != nil {
 			t.Fatal(err)
 		}
 		if mine, err := createdByTend(path); err != nil || !mine {
@@ -716,15 +721,16 @@ func TestWalkTreeSkipsVanishedEntries(t *testing.T) {
 		t.Errorf("visited %q,\nwant %q", got, want)
 	}
 
-	// Other errors, and root vanishing, are errors.
+	// Other errors are errors.
 	boom := errors.New("boom")
 	if err := walkTree(c, root, func(treeEntry) error { return boom }); err != boom {
 		t.Errorf("visit's error: %v", err)
 	}
+	// So is root vanishing, but macOS lists a directory that is gone as empty.
 	err = walkTree(c, root, func(treeEntry) error {
 		return os.RemoveAll(root)
 	})
-	if !errors.Is(err, fs.ErrNotExist) {
+	if runtime.GOOS != "darwin" && !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("root gone: %v", err)
 	}
 }
@@ -845,7 +851,7 @@ func TestRefuseGive(t *testing.T) {
 		{"in a directory its group may write", st(0, 0, reg|0o600, 1), st(0, shared, dir|0o2775, 2), user, noRead},
 		{"to root", st(user, group, reg|0o600, 2), st(1001, 1001, dir|0o755, 2), 0, ""},
 	} {
-		e := treeEntry{path: "/r/x", stat: c.entry, parent: c.parent}
+		e := treeEntry{path: "/r/x", stat: c.entry, parent: treeDir{Stat_t: c.parent}}
 		if got := refuseGive(e, c.uid, []int{group, shared}); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}

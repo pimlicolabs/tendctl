@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -895,6 +896,9 @@ sh -c 'trap "" TERM HUP; sleep $TEND_WAIT; true'
 func TestMountTopReadsMountinfo(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root may stat any path")
+	}
+	if runtime.GOOS == "darwin" {
+		t.Skip("mount is Linux's; macOS does not even open a directory that the agent may not search")
 	}
 	dir := t.TempDir()
 	fstabAt(t, filepath.Join(dir, "fstab"))
