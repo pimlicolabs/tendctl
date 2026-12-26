@@ -30,13 +30,20 @@ func TestEstimate(t *testing.T) {
 	if got, want := estimate(jobs, 88, timings), "400 jobs, 2 builders, about 13 min, about $0.20, and up to $0.75 for 2 builders that wait for the next run"; got != want {
 		t.Errorf("containers: %s, want %s", got, want)
 	}
+	// There is one Mac, however much work it has.
+	macs := []test{{name: "Test0", mac: true}, {name: "Test1", mac: true}}
+	timings = map[string]float64{"Test0 mac": 600, "Test1 mac": 600}
+	if got, want := estimate(jobsFor(macs, []string{"mac"}, test.runsOn, timings), 88, timings), "2 jobs, the Mac, about 20 min, about $0.00"; got != want {
+		t.Errorf("the Mac: %s, want %s", got, want)
+	}
 }
 
 func TestJobsWhereTestsBelong(t *testing.T) {
-	tests := []test{{name: "TestAny"}, {name: "TestReal", droplet: true}, {name: "TestBoth", dropletToo: true}, {name: "TestDnf", family: "rhel", dropletToo: true}, {name: "TestDocker", docker: true}}
+	tests := []test{{name: "TestAny"}, {name: "TestReal", droplet: true}, {name: "TestBoth", dropletToo: true}, {name: "TestDnf", family: "rhel", dropletToo: true}, {name: "TestDocker", docker: true},
+		{name: "TestMac", family: "macos", mac: true}, {name: "TestDebianAndMac", family: "debian", mac: true}}
 	// Two images of every full run, one of every full run's real-host tests, and
 	// one of a release.
-	on := []string{"debian-13", "almalinux-10", "ubuntu-26-04", "fedora-44", "debian:13", "fedora:44"}
+	on := []string{"debian-13", "almalinux-10", "ubuntu-26-04", "fedora-44", "debian:13", "fedora:44", "mac"}
 	for _, tc := range []struct {
 		name  string
 		where func(test, string) bool
@@ -48,6 +55,8 @@ func TestJobsWhereTestsBelong(t *testing.T) {
 			"TestBoth: debian-13 almalinux-10 debian:13 fedora:44",
 			"TestDnf: almalinux-10 fedora:44",
 			"TestDocker: debian:13 fedora:44",
+			"TestMac: mac",
+			"TestDebianAndMac: debian:13 mac",
 		}},
 		{"beforeRelease", test.beforeRelease, []string{
 			"TestAny: debian-13 almalinux-10 debian:13 fedora:44",
@@ -55,6 +64,8 @@ func TestJobsWhereTestsBelong(t *testing.T) {
 			"TestBoth: debian-13 almalinux-10 ubuntu-26-04 fedora-44 debian:13 fedora:44",
 			"TestDnf: almalinux-10 fedora-44 fedora:44",
 			"TestDocker: debian:13 fedora:44",
+			"TestMac: mac",
+			"TestDebianAndMac: debian-13 debian:13 mac",
 		}},
 		{"runsOn", test.runsOn, []string{
 			"TestAny: debian-13 almalinux-10 ubuntu-26-04 fedora-44 debian:13 fedora:44",
@@ -62,6 +73,8 @@ func TestJobsWhereTestsBelong(t *testing.T) {
 			"TestBoth: debian-13 almalinux-10 ubuntu-26-04 fedora-44 debian:13 fedora:44",
 			"TestDnf: almalinux-10 fedora-44 fedora:44",
 			"TestDocker: debian:13 fedora:44",
+			"TestMac: mac",
+			"TestDebianAndMac: debian-13 ubuntu-26-04 debian:13 mac",
 		}},
 	} {
 		var got []string
@@ -104,6 +117,14 @@ func TestImagesNamed(t *testing.T) {
 	if want := append([]string{"debian-13", "fedora-45"}, supported(true)...); err != nil || !slices.Equal(got, want) {
 		t.Errorf("%q, %v, want %q", got, err, want)
 	}
+	t.Setenv("TEND_E2E_MAC", "")
+	if got, err := imagesNamed("mac"); err == nil {
+		t.Errorf("without a Mac there is %q", got)
+	}
+	t.Setenv("TEND_E2E_MAC", "somebody@mac")
+	if got, err := imagesNamed("debian:13,mac"); err != nil || !slices.Equal(got, []string{"debian:13", "mac"}) {
+		t.Errorf("with a Mac: %q, %v", got, err)
+	}
 	if got, err := imagesNamed("all,fedora-46"); err == nil {
 		t.Errorf("all in a list names %q", got)
 	}
@@ -124,7 +145,7 @@ func TestNeediest(t *testing.T) {
 
 // Most runs have some of the jobs: the times of the others stay.
 func TestSaveKeepsWhatARunDidNotHave(t *testing.T) {
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	cacheIn(t, t.TempDir())
 	save(timingsFile, map[string]float64{"TestA debian:13": 1, "TestA fedora-45": 2})
 	save(timingsFile, map[string]float64{"TestA debian:13": 3})
 	if got, want := load[float64](timingsFile), map[string]float64{"TestA debian:13": 3, "TestA fedora-45": 2}; !maps.Equal(got, want) {

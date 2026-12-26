@@ -19,6 +19,8 @@ func TestFamilyError(t *testing.T) {
 			`dnf_package works only on the rhel family, and this host is debian 13 (debian family): guard it with when = host.os.family == "rhel"`},
 		{"apt_package", "debian", facts.OS{ID: "fedora", VersionID: "45", Family: "rhel"},
 			`apt_package works only on the debian family, and this host is fedora 45 (rhel family): guard it with when = host.os.family == "debian"`},
+		{"apt_package", "debian", facts.OS{ID: "macos", VersionID: "27.3.1", Family: "macos"},
+			`apt_package works only on the debian family, and this host is macos 27.3.1 (macos family): guard it with when = host.os.family == "debian"`},
 		{"debconf", "debian", facts.OS{ID: "arch", Family: ""},
 			`debconf works only on the debian family, and this host is arch (unknown family): guard it with when = host.os.family == "debian"`},
 		{"dnf_repository", "rhel", facts.OS{ID: "alpine", VersionID: "3.21.0"},

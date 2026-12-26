@@ -210,7 +210,7 @@ exec "between" {
 // TestTriggerDueInTheCLI: plan says what is due and exits 2 for it, in text and
 // as JSON, and an apply of the saved plan runs it, once.
 func TestTriggerDueInTheCLI(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.fixture("rm -f /tmp/tend-due-ran /tmp/tend-due-may", "rm -f /etc/tend-due-conf /tmp/tend-due-ran /tmp/tend-due-may")
 		dir := t.TempDir()
 		tend := func(content string, args ...string) (string, int) {

@@ -12,9 +12,14 @@ import (
 
 // pipPython makes sure the host has a Python with venv support, outside
 // tend, and returns its command: python3, or python3.12 on EL8, whose
-// python3 is 3.6 (pip 9).
+// python3 is 3.6 (pip 9). On the Mac python3 is Apple's, for root and
+// for a user who did not install Homebrew.
 func pipPython(h *host) string {
 	h.t.Helper()
+	if h.mac {
+		pvPython(h)
+		return "python3"
+	}
 	py, pkg := "python3", "python3"
 	switch {
 	case h.family == "debian":
@@ -30,12 +35,16 @@ func pipPython(h *host) string {
 
 // pipVenv makes a virtual environment at path, owned by owner, as a fixture
 // removed with rm -rf. Unless oldPip, a pip below 22.2, which cannot check
-// extras, is upgraded to 24.3.1.
+// extras, is upgraded to 24.3.1. On the Mac pip keeps its cache in it: root's
+// Library/Caches is not the test's to clean.
 func (h *host) pipVenv(path, owner string, oldPip bool) {
 	h.t.Helper()
 	py := pipPython(h)
 	h.fixture("mkdir -p "+path+" && chown "+owner+": "+path, "rm -rf "+path)
 	cmd := py + " -m venv " + path
+	if h.mac {
+		cmd += " && " + pipCache(path)
+	}
 	if !oldPip {
 		cmd += " && " + path + `/bin/python -c 'import pip, sys; sys.exit(tuple(map(int, pip.__version__.split(".")[:2])) < (22, 2))'` +
 			" || " + path + "/bin/python -m pip install -q --disable-pip-version-check pip==24.3.1"
@@ -47,12 +56,17 @@ func (h *host) pipVenv(path, owner string, oldPip bool) {
 	}
 }
 
+// pipCache is a command that has the pip of venv keep its cache in it.
+func pipCache(venv string) string {
+	return `printf '[global]\ncache-dir = ` + venv + `/tend-cache\n' > ` + venv + "/pip.conf"
+}
+
 // pipInstalled is the version of a package installed in venv, as Python's
 // importlib.metadata finds it, or "" when it is not installed.
 func pipInstalled(h *host, venv, name string) string {
 	h.t.Helper()
 	const script = "import importlib.metadata as m, sys\ntry: print(m.version(sys.argv[1]))\nexcept m.PackageNotFoundError: pass"
-	return strings.TrimSpace(h.sh(venv + "/bin/python -c " + quote(script) + " " + name))
+	return strings.TrimSpace(h.sh(venv + "/bin/python -B -c " + quote(script) + " " + name))
 }
 
 // pipHas fails the test unless venv has these packages at these versions,
@@ -111,29 +125,42 @@ func pipWheel(h *host, venv, dir string) string {
 // /usr/local/bin/uv, as fixtures, then makes a venv with it at venv, owned
 // by root. It skips where a uv is there already. uv run as root fills
 // root's cache: it goes at the end when it was not there before.
-func pipUv(h *host, tools, venv string) {
+//
+// On the Mac uv is Homebrew's, which root does not run: the venv is a
+// user's. pipUv returns uv and the owner of the venv.
+func pipUv(h *host, tools, venv string) (uv, owner string) {
 	h.t.Helper()
-	if h.exists("/usr/local/bin/uv") {
-		h.t.Skip("/usr/local/bin/uv is there already")
+	py := pipPython(h)
+	if h.mac {
+		uv, owner = "/opt/homebrew/bin/uv", "tend-tester"
+		h.macTool("uv", "uv")
+		h.user(owner)
+		h.fixture("mkdir "+venv+" && chown "+owner+": "+venv, "rm -rf "+venv)
+		h.as(owner, uv+" venv -q --python "+py+" "+venv)
+		return uv, owner
+	}
+	uv, owner = "/usr/local/bin/uv", "root"
+	if h.exists(uv) {
+		h.t.Skip(uv + " is there already")
 	}
 	if !h.exists("/root/.cache/uv") {
 		h.fixture("true", "rm -rf /root/.cache/uv")
 	}
-	py := pipPython(h)
 	h.pipVenv(tools, "root", false)
 	h.sh(tools + "/bin/python -m pip install -q --disable-pip-version-check uv==0.14.0")
-	h.fixture("ln -s "+tools+"/bin/uv /usr/local/bin/uv", "rm -f /usr/local/bin/uv")
-	h.fixture("/usr/local/bin/uv venv -q --python "+py+" "+venv, "rm -rf "+venv)
+	h.fixture("ln -s "+tools+"/bin/uv "+uv, "rm -f "+uv)
+	h.fixture(uv+" venv -q --python "+py+" "+venv, "rm -rf "+venv)
+	return uv, owner
 }
 
 // TestPipPackageLifecycle: created in a venv of another user, as that
 // user; a version change is an update; a hand change of a pinned version
 // is drift, and of an unpinned one is not; removal uninstalls it.
 func TestPipPackageLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
 		const venv = "/opt/tend-pip-life"
-		h.pipVenv(venv, "tester", false)
+		h.pipVenv(venv, "tend-tester", false)
 		cfg := func(version string) *graph.Graph {
 			return h.graph(`
 pip_package "six" {
@@ -146,7 +173,7 @@ pip_package "six" {
 			t.Fatalf("got %s", got)
 		}
 		pipHas(h, venv, map[string]string{"six": "1.16.0"})
-		if got := h.sh("stat -c %U " + venv + "/lib/python3*/site-packages/six.py"); got != "tester\n" {
+		if got := h.sh("stat -c %U " + venv + "/lib/python3*/site-packages/six.py"); got != "tend-tester\n" {
 			t.Fatalf("six.py is owned by %q", got)
 		}
 
@@ -156,7 +183,7 @@ pip_package "six" {
 		pipHas(h, venv, map[string]string{"six": "1.17.0"})
 
 		// A pinned version changed by hand is drift, put back.
-		h.as("tester", venv+"/bin/python -m pip install -q --disable-pip-version-check six==1.16.0")
+		h.as("tend-tester", venv+"/bin/python -m pip install -q --disable-pip-version-check six==1.16.0")
 		pipDrift(t, h.plan(cfg(`version = "1.17.0"`)), "pip_package.six", "version")
 		h.apply(cfg(`version = "1.17.0"`))
 		pipHas(h, venv, map[string]string{"six": "1.17.0"})
@@ -165,7 +192,7 @@ pip_package "six" {
 		if got := summary(h.apply(cfg(""))); got != "" {
 			t.Fatalf("unpinning: %s", got)
 		}
-		h.as("tester", venv+"/bin/python -m pip install -q --disable-pip-version-check six==1.16.0")
+		h.as("tend-tester", venv+"/bin/python -m pip install -q --disable-pip-version-check six==1.16.0")
 		if p := h.plan(cfg("")); !p.Empty() || p.HasDrift() {
 			t.Fatalf("unpinned downgrade: %s %+v", summary(p), p.Drift)
 		}
@@ -180,7 +207,7 @@ pip_package "six" {
 // TestPipPackageVersionPadded: a version is matched as == does, so "1.16"
 // holds the 1.16.0 pip installs, and the plan after is empty.
 func TestPipPackageVersionPadded(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-padded"
 		h.pipVenv(venv, "root", false)
 		cfg := h.graph(`
@@ -205,7 +232,7 @@ pip_package "six" {
 // TestPipPackageExtras: extras added later install their dependencies; a
 // dependency removed by hand is drift on extras; removal leaves it.
 func TestPipPackageExtras(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-extras"
 		h.pipVenv(venv, "root", false)
 		cfg := func(extras string) *graph.Graph {
@@ -240,7 +267,7 @@ pip_package "urllib3" {
 // names written in any PEP 503 form; removing them needs a decision, which
 // uninstalls one and leaves the other at the version tend installed.
 func TestPipPackageAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-adopt"
 		h.pipVenv(venv, "root", false)
 		h.sh(venv + "/bin/python -m pip install -q --disable-pip-version-check six==1.16.0 junit-xml==1.9")
@@ -268,7 +295,7 @@ pip_package "junit" {
 // TestPipPackageKeepsWhatOthersNeed: removing a package another installed
 // package needs keeps it, and says so.
 func TestPipPackageKeepsWhatOthersNeed(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-keep"
 		h.pipVenv(venv, "root", false)
 		dateutil := `
@@ -290,7 +317,7 @@ pip_package "six" {
 			t.Fatalf("logs %q, want %q", logs, want)
 		}
 		pipHas(h, venv, map[string]string{"six": "1.17.0"})
-		h.sh(venv + "/bin/python -c 'import dateutil.tz'")
+		h.sh(venv + "/bin/python -B -c 'import dateutil.tz'")
 		h.apply(h.graph(""))
 		pipHas(h, venv, map[string]string{"six": "1.17.0", "python-dateutil": ""})
 	})
@@ -300,7 +327,7 @@ pip_package "six" {
 // another installed package require keeps it, though pip show's
 // Required-by leaves extras out, and the apply converges.
 func TestPipPackageKeepsWhatExtrasNeed(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-keepx"
 		h.pipVenv(venv, "root", false)
 		pipKeepsWhatExtrasNeed(h, venv, "pip")
@@ -310,7 +337,7 @@ func TestPipPackageKeepsWhatExtrasNeed(t *testing.T) {
 // TestPipPackageUvKeepsWhatExtrasNeed: the same with installer uv, whose
 // uv pip show leaves extras out too.
 func TestPipPackageUvKeepsWhatExtrasNeed(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-uvkeepx"
 		pipUv(h, "/opt/tend-pip-uvkeepx-tools", venv)
 		pipKeepsWhatExtrasNeed(h, venv, "uv")
@@ -355,7 +382,7 @@ pip_package "pysocks" {
 // last: each needed one is kept while what needs it is installed, then
 // uninstalled after it, in the same apply, also when an extra needs it.
 func TestPipPackageLeaveTogether(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-together"
 		h.pipVenv(venv, "root", false)
 		h.apply(h.graph(`
@@ -404,7 +431,7 @@ pip_package "pysocks" {
 // before those that run it, or the plan fails; so they leave together, pip
 // last. Alone it stays, as they still run it.
 func TestPipPackageLeavesBeforePip(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-self"
 		h.pipVenv(venv, "root", false)
 		// Its extras list pip, which they would keep.
@@ -445,9 +472,15 @@ pip_package "pip" {
 // package leaves the config: nobody is left to run pip as, so it stays,
 // rather than fail every apply from then on.
 func TestPipPackageOwnerGone(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-orphan"
-		h.fixture("useradd tend-orphan", "userdel -r tend-orphan 2>/dev/null || true")
+		remove := "userdel -r tend-orphan 2>/dev/null"
+		if h.mac {
+			h.user("tend-orphan")
+			remove = "sysadminctl -deleteUser tend-orphan"
+		} else {
+			h.fixture("useradd tend-orphan", remove+" || true")
+		}
 		h.pipVenv(venv, "tend-orphan", false)
 		h.apply(h.graph(`
 pip_package "six" {
@@ -455,7 +488,7 @@ pip_package "six" {
   name = "six"
   version = "1.17.0"
 }`))
-		h.sh("userdel -r tend-orphan 2>/dev/null")
+		h.sh(remove)
 		logs := pipApplyLogs(h, h.graph(""))
 		if len(logs) != 1 || !strings.HasPrefix(logs[0], "keeping six: "+venv+" is owned by uid ") {
 			t.Fatalf("logs %q", logs)
@@ -467,7 +500,7 @@ pip_package "six" {
 // TestPipPackageSource: a package from a local wheel; a trigger reinstalls
 // it, which repairs its files.
 func TestPipPackageSource(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-src"
 		h.pipVenv(venv, "root", false)
 		wheel := pipWheel(h, venv, "/opt/tend-pip-src-wheels")
@@ -523,7 +556,7 @@ func pipSdist(h *host, dir, version, value string) string {
 // it: under the same version by the trigger its rebuild fires, under a new
 // version by the update.
 func TestPipPackageSourceRebuilt(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-rebuilt"
 		h.pipVenv(venv, "root", false)
 		pipSourceRebuilt(h, venv, "pip")
@@ -534,7 +567,7 @@ func TestPipPackageSourceRebuilt(t *testing.T) {
 // update: uv refuses an sdist whose file name says another version than
 // its metadata.
 func TestPipPackageUvSourceRebuilt(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-uvrebuilt"
 		pipUv(h, "/opt/tend-pip-uvrebuilt-tools", venv)
 		pipSourceRebuilt(h, venv, "uv")
@@ -567,7 +600,7 @@ pip_package "demo" {
 	}
 	value := func() string {
 		h.t.Helper()
-		return strings.TrimSpace(h.sh(venv + "/bin/python -c 'import tendpipdemo; print(tendpipdemo.VALUE)'"))
+		return strings.TrimSpace(h.sh(venv + "/bin/python -B -c 'import tendpipdemo; print(tendpipdemo.VALUE)'"))
 	}
 	if got := summary(h.apply(cfg("1.0", "v1"))); got != "file.marker:create pip_package.demo:create" {
 		h.t.Fatalf("got %s", got)
@@ -603,7 +636,7 @@ pip_package "demo" {
 // fails in pip; a source of another version is installed, found wrong and
 // uninstalled. Nothing is recorded, and the next plan creates it again.
 func TestPipPackageFailedCreateLeavesNothing(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-fail"
 		h.pipVenv(venv, "root", false)
 		wheel := pipWheel(h, venv, "/opt/tend-pip-fail-wheels")
@@ -660,19 +693,21 @@ pip_package "dateutil" {
 
 // TestPipPackageWithUv: a venv uv made has no pip, so installer pip fails
 // the plan; installer uv works with uv on the agent's PATH, which the same
-// apply links there: until then the packages read as absent.
+// apply links there: until then the packages read as absent. (The test may
+// not make /usr/local/bin on the Mac; the uv of a user there is in the other
+// tests of uv.)
 func TestPipPackageWithUv(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		if h.exists("/usr/local/bin/uv") {
 			t.Skip("/usr/local/bin/uv is there already")
 		}
-		h.user("tester")
+		h.user("tend-tester")
 		py := pipPython(h)
 		const tools, venv = "/opt/tend-pip-uvtools", "/opt/tend-pip-uv"
 		h.pipVenv(tools, "root", false)
 		h.sh(tools + "/bin/python -m pip install -q --disable-pip-version-check uv==0.14.0")
-		h.fixture("mkdir -p "+venv+" && chown tester: "+venv, "rm -rf "+venv)
-		h.as("tester", tools+"/bin/uv venv -q --python "+py+" "+venv)
+		h.fixture("mkdir -p "+venv+" && chown tend-tester: "+venv, "rm -rf "+venv)
+		h.as("tend-tester", tools+"/bin/uv venv -q --python "+py+" "+venv)
 
 		pkgs := func(installer string) string {
 			return `
@@ -706,14 +741,14 @@ symlink "uv" {
 			t.Fatalf("got %s", got)
 		}
 		pipHas(h, venv, map[string]string{"six": "1.16.0", "urllib3": "2.2.3", "PySocks": "1.7.1"})
-		if got := h.sh("stat -c %U " + venv + "/lib/python3*/site-packages/six.py"); got != "tester\n" {
+		if got := h.sh("stat -c %U " + venv + "/lib/python3*/site-packages/six.py"); got != "tend-tester\n" {
 			t.Fatalf("six.py is owned by %q", got)
 		}
 
-		h.as("tester", tools+"/bin/uv pip install -q --python "+venv+"/bin/python six==1.17.0")
+		h.as("tend-tester", tools+"/bin/uv pip install -q --python "+venv+"/bin/python six==1.17.0")
 		pipDrift(t, h.plan(g), "pip_package.six", "version")
 		h.apply(g)
-		h.as("tester", tools+"/bin/uv pip uninstall -q --python "+venv+"/bin/python pysocks")
+		h.as("tend-tester", tools+"/bin/uv pip uninstall -q --python "+venv+"/bin/python pysocks")
 		pipDrift(t, h.plan(g), "pip_package.urllib3", "extras")
 		h.apply(g)
 		pipHas(h, venv, map[string]string{"six": "1.16.0", "PySocks": "1.7.1"})
@@ -746,7 +781,7 @@ pip_package "one" {
 // file changed there leaves uv's cache as it was, and a trigger's
 // reinstall repairs it, as with pip.
 func TestPipPackageUvTriggerRepairs(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv, marker = "/opt/tend-pip-uvtrig", "/opt/tend-pip-uvtrig.marker"
 		pipUv(h, "/opt/tend-pip-uvtrig-tools", venv)
 		h.fixture("true", "rm -f "+marker)
@@ -785,7 +820,7 @@ pip_package "six" {
 // create with the hint and leaves nothing; upgrading pip in the same apply
 // works.
 func TestPipPackageExtrasNeedPip22(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-old"
 		h.pipVenv(venv, "root", true)
 		old := pipInstalled(h, venv, "pip")
@@ -827,7 +862,7 @@ pip_package "pip" {
 // package the index lacks fail the apply, and record nothing; a venv no
 // user owns fails the plan.
 func TestPipPackageErrors(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-err"
 		h.pipVenv(venv, "root", false)
 		err := pipApplyErr(h, h.graph(`
@@ -845,6 +880,18 @@ pip_package "missing" {
 }`))
 		if err == nil || !strings.Contains(err.Error(), "No matching distribution found for tend-no-such-package") {
 			t.Fatalf("missing package: %v", err)
+		}
+		if h.mac {
+			// Homebrew's uv is not for root, and pip_package has no user.
+			err = pipApplyErr(h, h.graph(`
+pip_package "six" {
+  venv      = "`+venv+`"
+  name      = "six"
+  installer = "uv"
+}`))
+			if err == nil || !strings.Contains(err.Error(), "root has no uv: ") || !strings.Contains(err.Error(), `Set installer = "pip", or build the environment for a user, with user on its python_venv, `) {
+				t.Fatalf("root's uv: %v", err)
+			}
 		}
 		if p := h.plan(h.graph("")); !p.Empty() {
 			t.Fatalf("recorded: %s", summary(p))
@@ -867,8 +914,12 @@ pip_package "six" {
 // packages in one apply: the packages read as absent until the venv
 // exists.
 func TestPipPackageVenvOfTheSameApply(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-same"
+		h.user("tend-tester")
+		if h.mac {
+			pipPython(h)
+		}
 		// python3, or python3.12 on EL8, whose python3 is 3.6 (pip 9); the
 		// RHEL family's package has the command's name.
 		py := "python3"
@@ -887,6 +938,7 @@ dnf_package "python" {
 python_venv "app" {
   path       = "` + venv + `"
   python     = "` + py + `"
+  user       = "tend-tester"
   depends_on = [apt_package.venv, dnf_package.python]
 }
 pip_package "app" {
@@ -909,13 +961,23 @@ pip_package "app" {
 	})
 }
 
+// pipMake is a command for a config that makes a venv at venv.
+func pipMake(h *host, venv string) string {
+	h.t.Helper()
+	cmd := pipPython(h) + " -m venv " + venv
+	if h.mac {
+		cmd += " && " + strings.ReplaceAll(pipCache(venv), `\`, `\\`)
+	}
+	return cmd
+}
+
 // TestPipPackageAfterRebuild: a venv rebuilt empty in the apply triggers
 // its packages, which are installed again with their dependencies. (An
 // exec stands for python_venv.)
 func TestPipPackageAfterRebuild(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const venv = "/opt/tend-pip-rebuild"
-		py := pipPython(h)
+		make := pipMake(h, venv)
 		h.fixture("true", "rm -rf "+venv)
 		cfg := func(marker string) *graph.Graph {
 			return h.graph(`
@@ -924,7 +986,7 @@ file "marker" {
   content = "` + marker + `"
 }
 exec "venv" {
-  command      = "rm -rf ` + venv + ` && ` + py + ` -m venv ` + venv + `"
+  command      = "rm -rf ` + venv + ` && ` + make + `"
   creates      = "` + venv + `/pyvenv.cfg"
   undo         = "rm -rf ` + venv + `"
   triggered_by = [file.marker]
@@ -950,7 +1012,7 @@ pip_package "dateutil" {
 		if pipInstalled(h, venv, "six") == "" {
 			t.Fatal("six, python-dateutil's dependency, is missing")
 		}
-		h.sh(venv + "/bin/python -c 'import dateutil.tz'")
+		h.sh(venv + "/bin/python -B -c 'import dateutil.tz'")
 		h.apply(h.graph(""))
 	})
 }
@@ -960,20 +1022,23 @@ pip_package "dateutil" {
 // own, and a package installed first brings another in as a dependency, at
 // its newest version and without its extras.
 func TestPipPackagesAfterRebuild(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) { pipPackagesAfterRebuild(h, "/opt/tend-pip-rebuilt", "pip") })
-}
-
-func TestPipPackagesUvAfterRebuild(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		pipUv(h, "/opt/tend-pip-rebuilt-tools", "/opt/tend-pip-rebuilt-unused")
-		pipPackagesAfterRebuild(h, "/opt/tend-pip-uvrebuilt", "uv")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		pipPackagesAfterRebuild(h, "/opt/tend-pip-rebuilt", "pip", "root")
 	})
 }
 
-func pipPackagesAfterRebuild(h *host, venv, installer string) {
+func TestPipPackagesUvAfterRebuild(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		_, owner := pipUv(h, "/opt/tend-pip-rebuilt-tools", "/opt/tend-pip-rebuilt-unused")
+		pipPackagesAfterRebuild(h, "/opt/tend-pip-uvrebuilt", "uv", owner)
+	})
+}
+
+// pipPackagesAfterRebuild does so with installer in a venv of owner's.
+func pipPackagesAfterRebuild(h *host, venv, installer, owner string) {
 	t := h.t
 	t.Helper()
-	py := pipPython(h)
+	make := pipMake(h, venv)
 	h.fixture("true", "rm -rf "+venv)
 	cfg := func(marker string) *graph.Graph {
 		return h.graph(`
@@ -982,7 +1047,7 @@ file "marker" {
   content = "` + marker + `"
 }
 exec "venv" {
-  command      = "rm -rf ` + venv + ` && ` + py + ` -m venv ` + venv + `"
+  command      = "rm -rf ` + venv + ` && ` + make + ` && chown -R ` + owner + `: ` + venv + `"
   creates      = "` + venv + `/pyvenv.cfg"
   undo         = "rm -rf ` + venv + `"
   triggered_by = [file.marker]
@@ -1028,15 +1093,21 @@ pip_package "urllib3" {
 // the rebuild took it away. It is tend's own from then on, and what comes after
 // it is applied too.
 func TestPipPackageChangedWithItsVenv(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		py := pipPython(h)
-		const venv, other = "/opt/tend-pip-with-venv", "/opt/tend-other-python"
-		h.fixture("mkdir "+other+" && cp \"$(readlink -f \"$(command -v "+py+")\")\" "+other+"/python3", "rm -rf "+venv+" "+other)
+		h.user("tend-tester")
+		const venv = "/opt/tend-pip-with-venv"
+		other := "/opt/homebrew/bin/python3" // on the Mac, where py is Apple's
+		if !h.mac {
+			other = "/opt/tend-other-python/python3"
+			h.fixture("mkdir /opt/tend-other-python && cp \"$(readlink -f \"$(command -v "+py+")\")\" "+other, "rm -rf "+venv+" /opt/tend-other-python")
+		}
 		env := func(python string) string {
 			return `
 python_venv "app" {
   path   = "` + venv + `"
   python = "` + python + `"
+  user   = "tend-tester"
 }`
 		}
 		cfg := func(python, six string) *graph.Graph {
@@ -1055,12 +1126,12 @@ file "after" {
 		}
 		// The environment's own, before tend manages the package: adopted.
 		h.apply(h.graph(env(py)))
-		h.sh(venv + "/bin/python -m pip install -q --disable-pip-version-check six==1.16.0")
+		h.as("tend-tester", venv+"/bin/python -m pip install -q --disable-pip-version-check six==1.16.0")
 		if got := summary(h.apply(cfg(py, "1.16.0"))); got != "pip_package.six:create(adopt) file.after:create" {
 			t.Fatalf("got %s", got)
 		}
 		h.sh("touch " + venv + "/tend-old")
-		if got := summary(h.apply(cfg(other+"/python3", "1.17.0"))); got != "python_venv.app:update pip_package.six:update file.after:update" {
+		if got := summary(h.apply(cfg(other, "1.17.0"))); got != "python_venv.app:update pip_package.six:update file.after:update" {
 			t.Fatalf("got %s", got)
 		}
 		if h.exists(venv + "/tend-old") {
@@ -1071,7 +1142,7 @@ file "after" {
 			t.Fatalf("after: %q", got)
 		}
 		// Removed without a decision.
-		h.apply(h.graph(env(other + "/python3")))
+		h.apply(h.graph(env(other)))
 		pipHas(h, venv, map[string]string{"six": ""})
 		h.apply(h.graph(""))
 	})
@@ -1186,23 +1257,30 @@ pip_package "urllib3" {
 // An attribute the lifecycle ignores keeps what was done to it by hand
 // when an update, or a trigger, installs the package for another one.
 func TestPipPackageIgnored(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) { pipIgnored(h, "/opt/tend-pip-ignored", "pip") })
-}
-
-func TestPipPackageUvIgnored(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		pipUv(h, "/opt/tend-pip-ignored-tools", "/opt/tend-pip-uvignored")
-		pipIgnored(h, "/opt/tend-pip-uvignored", "uv")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		const venv = "/opt/tend-pip-ignored"
+		h.pipVenv(venv, "root", false)
+		pipIgnored(h, venv, "pip", "root", venv+"/bin/python -m pip")
 	})
 }
 
-func pipIgnored(h *host, venv, installer string) {
+func TestPipPackageUvIgnored(t *testing.T) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		const venv = "/opt/tend-pip-uvignored"
+		uv, owner := pipUv(h, "/opt/tend-pip-ignored-tools", venv)
+		pipIgnored(h, venv, "uv", owner, uv+" pip")
+	})
+}
+
+// pipIgnored does so with installer in owner's venv, where pip is the command of
+// its installer.
+func pipIgnored(h *host, venv, installer, owner, pip string) {
 	t := h.t
 	t.Helper()
-	byHand := "/usr/local/bin/uv pip install -q --python " + venv + "/bin/python "
-	if installer == "pip" {
-		h.pipVenv(venv, "root", false)
-		byHand = venv + "/bin/python -m pip install -q --disable-pip-version-check "
+	install, uninstall := " install -q --disable-pip-version-check ", " uninstall -q -y --disable-pip-version-check "
+	if installer == "uv" {
+		to := " -q --python " + venv + "/bin/python "
+		install, uninstall = " install"+to, " uninstall"+to
 	}
 	marker := venv + ".marker"
 	h.fixture("true", "rm -f "+marker)
@@ -1234,7 +1312,7 @@ pip_package "urllib3" {
 
 	// The version, while the extras change, then in a trigger's reinstall.
 	h.apply(cfg("version", "2.2.2", "", "v1"))
-	h.sh(byHand + "urllib3==2.2.3")
+	h.as(owner, pip+install+"urllib3==2.2.3")
 	ignored(cfg("version", "2.2.2", "", "v1"))
 	if got := summary(h.apply(cfg("version", "2.2.2", `"socks"`, "v1"))); got != "pip_package.urllib3:update" {
 		t.Fatalf("got %s", got)
@@ -1250,7 +1328,7 @@ pip_package "urllib3" {
 
 	// The extras, while the version changes, then in a trigger's
 	// reinstall: a dependency removed by hand stays away.
-	h.sh(strings.Replace(byHand, " install -q", " uninstall -q", 1) + map[string]string{"pip": "-y ", "uv": ""}[installer] + "PySocks")
+	h.as(owner, pip+uninstall+"PySocks")
 	ignored(cfg("extras", "2.2.1", `"socks"`, "v2"))
 	if got := summary(h.apply(cfg("extras", "2.2.3", `"socks"`, "v2"))); got != "pip_package.urllib3:update" {
 		t.Fatalf("got %s", got)

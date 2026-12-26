@@ -247,7 +247,8 @@ func archiveConverged(t *testing.T, c *resource.Ctx, s *ArchiveSpec) {
 }
 
 // treeListing describes every entry under root: path, type and mode,
-// owner, and a file's size, mtime and content or a link's target.
+// owner, and a file's size, mtime and content or a link's target. A link has no
+// mode of its own: Linux shows them all as 0777, a Mac by the umask.
 // Directories' times are left out: adding and removing entries moves them.
 func treeListing(t *testing.T, root string) []string {
 	t.Helper()
@@ -258,7 +259,11 @@ func treeListing(t *testing.T, root string) []string {
 		}
 		rel, _ := filepath.Rel(root, p)
 		st := fi.Sys().(*syscall.Stat_t)
-		e := fmt.Sprintf("%s %v %d:%d", rel, fi.Mode(), st.Uid, st.Gid)
+		mode := fi.Mode()
+		if mode&os.ModeSymlink != 0 {
+			mode |= os.ModePerm
+		}
+		e := fmt.Sprintf("%s %v %d:%d", rel, mode, st.Uid, st.Gid)
 		switch {
 		case fi.Mode()&os.ModeSymlink != 0:
 			target, _ := os.Readlink(p)
@@ -744,7 +749,7 @@ func TestArchiveManifest(t *testing.T) {
 	if _, err := createArchive(c, s); err != nil {
 		t.Fatal(err)
 	}
-	p := filepath.Join(c.DataDir, "archive-"+sha256Hex([]byte(s.Path))[:16]+".json")
+	p := filepath.Join(c.DataDir, "archive-"+sha256Hex([]byte(resource.PathKey(s.Path)))[:16]+".json")
 	fi, err := os.Stat(p)
 	if err != nil || fi.Mode() != 0o600 {
 		t.Fatalf("manifest %v, %v", fi, err)

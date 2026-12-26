@@ -22,10 +22,10 @@ import (
 
 // kv is a fake resource type: keys in an in-memory host.
 type kvSpec struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
+	Key   string `hcl:"key" json:"key"`
+	Value string `hcl:"value" json:"value"`
 	// Attributes is optional: an observed attribute only when it is set.
-	Attributes []string `json:"attributes,omitempty"`
+	Attributes []string `hcl:"attributes,optional" json:"attributes,omitempty"`
 }
 
 type kvObserved struct {
@@ -49,6 +49,8 @@ type kvImpl struct {
 	reads  *int
 	onRead func(c *resource.Ctx, s *kvSpec)
 }
+
+func (kvImpl) Systems() []string { return everySystem }
 
 func (k kvImpl) ID(s *kvSpec) string { return s.Key }
 
@@ -2384,6 +2386,8 @@ func (s *lineSpec) shown(v string) string {
 	}
 	return v
 }
+
+func (lineImpl) Systems() []string { return everySystem }
 
 func (l lineImpl) ID(s *lineSpec) string { return s.Key }
 

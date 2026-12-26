@@ -62,6 +62,8 @@ var Exec = resource.Define[ExecSpec, execObserved, struct{}]("exec",
 // KnownByAddress: nothing on the host says which command brought it into its state.
 func (execImpl) KnownByAddress() {}
 
+func (execImpl) Systems() []string { return linuxAndMacOS }
+
 // ID is the check with all that it depends on, as a digest: env can have a secret.
 func (execImpl) ID(s *ExecSpec) string {
 	raw, _ := json.Marshal(ExecSpec{Creates: s.Creates, Unless: s.Unless, User: s.User, Env: s.Env})

@@ -318,19 +318,20 @@ func TestKernelModulePaths(t *testing.T) {
 func modulesAt(t *testing.T) *resource.Ctx {
 	t.Helper()
 	dir := t.TempDir()
-	oldLoad, oldProbe, oldSys, oldModules, oldBoot, oldMeta := modulesLoadDir, modprobeDir, sysModuleDir, kernelModulesDir, bootDir, moduleFileMeta
+	oldLoad, oldProbe, oldSys, oldModules, oldBoot, oldRelease, oldMeta := modulesLoadDir, modprobeDir, sysModuleDir, kernelModulesDir, bootDir, kernelReleasePath, moduleFileMeta
 	modulesLoadDir, modprobeDir, sysModuleDir = dir+"/modules-load.d", dir+"/modprobe.d", dir+"/sys/module"
-	kernelModulesDir, bootDir = dir+"/lib/modules", dir+"/boot"
+	kernelModulesDir, bootDir, kernelReleasePath = dir+"/lib/modules", dir+"/boot", dir+"/osrelease"
 	// tend's files are root's; the test's own user writes them here.
 	moduleFileMeta = myMeta(t, "0644")
 	t.Cleanup(func() {
-		modulesLoadDir, modprobeDir, sysModuleDir, kernelModulesDir, bootDir, moduleFileMeta = oldLoad, oldProbe, oldSys, oldModules, oldBoot, oldMeta
+		modulesLoadDir, modprobeDir, sysModuleDir, kernelModulesDir, bootDir, kernelReleasePath, moduleFileMeta = oldLoad, oldProbe, oldSys, oldModules, oldBoot, oldRelease, oldMeta
 	})
 	for _, d := range []string{modulesLoadDir, modprobeDir, sysModuleDir, kernelModulesDir, bootDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	writeModuleFile(t, kernelReleasePath, "6.12.0-test\n")
 	return &resource.Ctx{Context: context.Background(), DataDir: dir + "/data"}
 }
 

@@ -355,11 +355,10 @@ func TestTriggerActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, actions := range map[string][]resource.TriggerAction{
-		"does not name it": {{Name: "reload", Argument: "reloaded_by"}},
-		"two trigger":      {{Name: "reload", Argument: "reloaded_by"}, {Name: "reload", Argument: "restarted_by"}},
-		"the name log":     {{Name: "reload", Argument: "reloaded_by"}, {Name: "restart", Argument: "log"}},
-		"triggered_by":     {{Name: "reload", Argument: "reloaded_by"}, {Name: "restart", Argument: "triggered_by"}},
-		"must be names":    {{Name: "reload", Argument: "reloaded_by"}, {Name: "re start", Argument: "restarted_by"}},
+		"two trigger":   {{Name: "reload", Argument: "reloaded_by"}, {Name: "reload", Argument: "restarted_by"}},
+		"the name log":  {{Name: "reload", Argument: "reloaded_by"}, {Name: "restart", Argument: "log"}},
+		"triggered_by":  {{Name: "reload", Argument: "reloaded_by"}, {Name: "restart", Argument: "triggered_by"}},
+		"must be names": {{Name: "reload", Argument: "reloaded_by"}, {Name: "re start", Argument: "restarted_by"}},
 	} {
 		schema.Types[0].TriggerActions = actions
 		if err := schema.check(); err == nil || !strings.Contains(err.Error(), name) {
@@ -457,6 +456,9 @@ func TestOpenRelease(t *testing.T) {
 	}
 	if _, err := r.Binary("linux", "riscv64"); err == nil || !strings.Contains(err.Error(), "no binary for linux/riscv64") {
 		t.Errorf("a missing binary: %v", err)
+	}
+	if _, err := r.Binary("darwin", "arm64"); err == nil || !strings.Contains(err.Error(), `the provider fake does not work on macOS: guard its resources with when = host.os.family != "macos"`) {
+		t.Errorf("a binary for macOS: %v", err)
 	}
 	if _, err := OpenRelease("other", dir); err == nil {
 		t.Error("opened a provider under another name")

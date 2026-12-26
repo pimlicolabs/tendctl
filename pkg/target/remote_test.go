@@ -45,6 +45,7 @@ func (s *shell) Run(ctx context.Context, command string, stdin io.Reader, stdout
 		s.before(command)
 	}
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd.Dir = s.home // as ssh starts it
 	cmd.Env = append(os.Environ(), "HOME="+s.home, "PATH="+s.home+"/bin:"+os.Getenv("PATH"))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	cmd.WaitDelay = outputDelay
@@ -136,10 +137,70 @@ func TestAgentAnswerCounts(t *testing.T) {
 	}
 }
 
+// TestAnotherAnswer: a line of JSON that is no answer to the command, whoever
+// printed it, does not count.
+func TestAnotherAnswer(t *testing.T) {
+	const facts, plan, imported = `{"facts":{}}`, `{"plan":{"drift":[],"changes":[]}}`, `{"imported":[{"address":"x"}]}`
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		call   func(r *Remote) error
+		answer string
+	}{
+		"facts":  {func(r *Remote) error { _, err := r.Facts(ctx); return err }, facts},
+		"plan":   {func(r *Remote) error { _, err := r.Plan(ctx, &graph.Graph{}); return err }, plan},
+		"apply":  {func(r *Remote) error { _, err := r.apply(ctx, nil); return err }, plan},
+		"import": {func(r *Remote) error { _, err := r.Import(ctx, &graph.Graph{}, graph.Import{}); return err }, imported},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var others string
+			for _, line := range []string{facts, plan, imported, "{}", "null", "[]"} {
+				if line != tc.answer {
+					others += "echo '" + line + "'; "
+				}
+			}
+			r, _ := fakeRemote(t, others)
+			if err := tc.call(r); err == nil || err.Error() != "agent on testhost: the agent exited without an answer" {
+				t.Errorf("others alone: %v", err)
+			}
+			r, _ = fakeRemote(t, "echo '"+tc.answer+"'; "+others)
+			if err := tc.call(r); err != nil {
+				t.Errorf("the answer, then others: %v", err)
+			}
+		})
+	}
+}
+
+// TestHomes: the login user's home can have any name.
+func TestHomes(t *testing.T) {
+	for _, name := range []string{"John Smith", "a*b", "it's", `a"$x`} {
+		r, s := fakeRemote(t, `[ -f "$4" ] && rm "$4" && echo '{"plan":{"drift":[],"changes":[]}}'`)
+		top, bin := s.home, filepath.Join(s.home, "bin")
+		s.home = filepath.Join(top, name)
+		if err := os.Mkdir(s.home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(bin, filepath.Join(s.home, "bin")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.apply(context.Background(), nil); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if got := s.cached(t); len(got) != 1 {
+			t.Errorf("%s: left in its cache: %q", name, got)
+		}
+		if entries, _ := os.ReadDir(top); len(entries) != 1 {
+			t.Errorf("%s: made beside it: %v", name, entries)
+		}
+		if entries, _ := os.ReadDir(s.home); len(entries) != 2 {
+			t.Errorf("%s: made in it: %v", name, entries)
+		}
+	}
+}
+
 // TestStoppedBeforeTheAgent ends the context at each command that comes
 // before the agent: nothing of the run stays on the host.
 func TestStoppedBeforeTheAgent(t *testing.T) {
-	for _, at := range []string{"uname", "test -x", "cat > ${HOME}/.cache/tend/tend-", "cat > ${HOME}/.cache/tend/input-"} {
+	for _, at := range []string{"uname", "test -x", "cat > " + remoteDir + "/tend-", "cat > " + remoteDir + "/input-"} {
 		t.Run(at, func(t *testing.T) {
 			r, s := fakeRemote(t, `echo '{"error":"the agent ran"}'`)
 			ctx, cancel := context.WithCancelCause(context.Background())
@@ -235,5 +296,91 @@ exit 1`)
 	r.SudoPassword = "right"
 	if _, err := r.apply(context.Background(), nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// blind is a transport that reports every command as successful, as Tailscale
+// SSH does on macOS.
+type blind struct{ Transport }
+
+func (b blind) Run(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error {
+	b.Transport.Run(ctx, command, stdin, stdout, stderr)
+	return nil
+}
+
+// silent runs nothing.
+type silent struct{ *shell }
+
+func (silent) Run(context.Context, string, io.Reader, io.Writer, io.Writer) error { return nil }
+
+// TestExitCodesLost: tend knows what failed on a host that reports every
+// command as successful.
+func TestExitCodesLost(t *testing.T) {
+	const answer = `echo '{"plan":{"drift":[],"changes":[]}}'`
+	for _, tc := range []struct {
+		name, script string
+		host         func(t *testing.T, r *Remote, s *shell)
+		want         string // the start of the error; empty means none
+		left         int    // files in tend's directory on the host
+	}{
+		{"works", answer, nil, "", 2}, // the script does not delete its input
+		{"nothing runs", answer, func(t *testing.T, r *Remote, s *shell) { r.Transport = blind{silent{s}} },
+			"connect to testhost: the command did not run to its end", 0},
+		{"no upload", answer, func(t *testing.T, r *Remote, s *shell) { s.command(t, "mkdir", "echo no space >&2; exit 1") },
+			"upload agent to testhost: exit status 1: no space", 0},
+		{"half an upload", answer, func(t *testing.T, r *Remote, s *shell) { r.Transport = blind{cutShort{s}} },
+			"upload agent to testhost: exit status 1", 0},
+		{"wrong password", answer, func(t *testing.T, r *Remote, s *shell) {
+			s.command(t, "id", "echo 1000")
+			s.command(t, "sudo", "echo wrong >&2; exit 1")
+			r.SudoPassword = "x"
+		}, "sudo on testhost: exit status 1: wrong", 1},
+		{"sudo wants a password", answer, func(t *testing.T, r *Remote, s *shell) {
+			s.command(t, "id", "echo 1000")
+			s.command(t, "sudo", "echo 'sudo: a password is required' >&2; exit 1")
+		}, "sudo on testhost asks for a password: put it in TEND_SUDO_PASSWORD", 1},
+		{"the agent does not start", answer, func(t *testing.T, r *Remote, s *shell) {
+			s.before = func(command string) {
+				if strings.Contains(command, " agent apply") {
+					os.RemoveAll(filepath.Join(s.home, ".cache"))
+				}
+			}
+		}, "agent on testhost: sh: ", 0},
+		{"the agent does not finish", `echo '{"event":{"kind":"start"}}'; echo '{}'; exit 1`, nil,
+			"agent on testhost: the agent exited without an answer", 1},
+		{"the input stays", "exit 1", func(t *testing.T, r *Remote, s *shell) { s.command(t, "rm", "exit 1") },
+			"agent on testhost: the agent exited without an answer\nThe input of the run may still be on the host, in " + remoteDir + "/input-", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, s := fakeRemote(t, tc.script)
+			r.Transport = blind{s}
+			if tc.host != nil {
+				tc.host(t, r, s)
+			}
+			p, err := r.apply(context.Background(), nil)
+			if tc.want == "" && (err != nil || p == nil) || tc.want != "" && (err == nil || !strings.HasPrefix(err.Error(), tc.want)) {
+				t.Errorf("plan %v, err = %v, want %q", p, err, tc.want)
+			}
+			if got := s.cached(t); len(got) != tc.left {
+				t.Errorf("left on the host: %q", got)
+			}
+		})
+	}
+}
+
+// TestSelfBinary: the error says what to build and how to pass it.
+func TestSelfBinary(t *testing.T) {
+	find := SelfBinary(map[string]string{"darwin/arm64": "./tend-mac"})
+	if got, err := find("darwin", "arm64"); err != nil || got != "./tend-mac" {
+		t.Errorf("%q, %v", got, err)
+	}
+	_, err := find("plan9", "arm64")
+	if err == nil {
+		t.Fatal("no error")
+	}
+	for _, want := range []string{"the host is plan9/arm64", "--agent-binary plan9/arm64=./tend-plan9-arm64", "CGO_ENABLED=0 GOOS=plan9 GOARCH=arm64 go build -o tend-plan9-arm64 ./cmd/tend"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("no %q in: %v", want, err)
+		}
 	}
 }

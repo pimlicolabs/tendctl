@@ -15,6 +15,9 @@ import (
 //
 //	Path string `hcl:"path" json:"path" doc:"Absolute path."`
 //	Mode string `hcl:"mode,optional" json:"mode,omitempty" doc:"..."`
+//
+// A field of type any takes every value, and has it as JSON: a list is an
+// []any, a map or object a map[string]any, and a number a json.Number.
 type Field struct {
 	Name     string
 	Index    int
@@ -40,9 +43,12 @@ func Fields(spec reflect.Type) []Field {
 		if slices.Contains(MetaArguments, name) {
 			panic(fmt.Sprintf("spec %s field %s: %q is a meta-argument name", spec.Name(), f.Name, name))
 		}
-		ty, err := gocty.ImpliedType(reflect.Zero(f.Type).Interface())
-		if err != nil {
-			panic(fmt.Sprintf("spec %s field %s: %v", spec.Name(), f.Name, err))
+		ty := cty.DynamicPseudoType
+		if f.Type.Kind() != reflect.Interface {
+			var err error
+			if ty, err = gocty.ImpliedType(reflect.Zero(f.Type).Interface()); err != nil {
+				panic(fmt.Sprintf("spec %s field %s: %v", spec.Name(), f.Name, err))
+			}
 		}
 		out = append(out, Field{
 			Name:     name,
@@ -65,8 +71,10 @@ type Attribute struct {
 
 // TypeSchema describes a resource type for agents and documentation.
 type TypeSchema struct {
-	Name       string      `json:"name"`
-	Doc        string      `json:"doc"`
+	Name string `json:"name"`
+	Doc  string `json:"doc"`
+	// Systems are those the type works on: "linux", "darwin" (macOS).
+	Systems    []string    `json:"systems"`
 	Attributes []Attribute `json:"attributes"`
 	// Observed names the attributes read from the live resource: what plans
 	// compare and what ignore_changes takes.
@@ -79,11 +87,15 @@ type TypeSchema struct {
 // Schema describes the type.
 func (t *Type) Schema() TypeSchema {
 	// A type without attributes, such as firewall, lists none: [], not null.
-	s := TypeSchema{Name: t.Name, Doc: t.Doc, Attributes: []Attribute{}, Observed: []string{}, Triggerable: t.triggered, TriggerActions: t.triggerActions}
+	s := TypeSchema{Name: t.Name, Doc: t.Doc, Systems: t.Systems, Attributes: []Attribute{}, Observed: []string{}, Triggerable: t.triggered, TriggerActions: t.triggerActions}
 	for _, f := range Fields(t.SpecType) {
+		typ := f.Type.FriendlyName()
+		if f.Type == cty.DynamicPseudoType {
+			typ = "any value"
+		}
 		s.Attributes = append(s.Attributes, Attribute{
 			Name:     f.Name,
-			Type:     f.Type.FriendlyName(),
+			Type:     typ,
 			Required: f.Required,
 			Doc:      f.Doc,
 		})

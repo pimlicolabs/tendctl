@@ -274,6 +274,14 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 		}
 		p = p.Clear
 	}
+	if len(p.Notes) > 0 {
+		defer func() {
+			fmt.Fprintln(w, "\nNotes:")
+			for _, n := range p.Notes {
+				fmt.Fprintf(w, "  %s: %s\n", n.Address, n.Message)
+			}
+		}()
+	}
 	if len(p.Forgotten) > 0 {
 		defer fmt.Fprintf(w, "An apply that failed forgot %s. Until one finishes, tend keeps a note of that, so that no removal takes it along.\n", strings.Join(p.Forgotten, ", "))
 	}
@@ -295,6 +303,10 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 			renderDiff(w, d.Diff)
 		}
 		fmt.Fprintln(w)
+	}
+	if p.Empty() && len(p.Problems) > 0 {
+		fmt.Fprintln(w, "Nothing is planned: the config first has to settle the problems below.")
+		return
 	}
 	if p.Empty() {
 		fmt.Fprintln(w, "No changes: the host matches the config.")
@@ -437,13 +449,15 @@ func renderContent(w io.Writer, c engine.Change, diff bool) {
 	}
 }
 
-// values returns both sides of a change, each cut to a line. Long ones that differ
-// only behind the cut, as two versions of a script do, start shortly before that.
+// values returns both sides of a change, each cut to a line, but for a list, which
+// can be of what a purge deletes. Long ones that differ only behind the cut, as two
+// versions of a script do, start shortly before that.
 func values(old, new any) (string, string) {
 	a, b := encoded(old), encoded(new)
 	const most, before = 70, 20
-	cut := func(s string) string {
-		if len(s) > most {
+	whole := func(v any) bool { _, list := v.([]any); return list }
+	cut := func(v any, s string) string {
+		if len(s) > most && !whole(v) {
 			s = strings.ToValidUTF8(s[:most-3], "") + "..."
 		}
 		return s
@@ -452,11 +466,11 @@ func values(old, new any) (string, string) {
 	for same < min(len(a), len(b)) && a[same] == b[same] {
 		same++
 	}
-	if same >= most-3 && a != b {
-		// Both are the JSON of a text, a list or a map: its first character stays.
+	if same >= most-3 && a != b && !whole(old) && !whole(new) {
+		// Both are the JSON of a text or a map: its first character stays.
 		a, b = a[:1]+"..."+strings.ToValidUTF8(a[same-before:], ""), b[:1]+"..."+strings.ToValidUTF8(b[same-before:], "")
 	}
-	return cut(a), cut(b)
+	return cut(old, a), cut(new, b)
 }
 
 func encoded(v any) string {

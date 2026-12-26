@@ -32,6 +32,9 @@ firewall "host" {
 
 `depends_on` can list both packages: the one this host skips adds nothing.
 
+A Mac has Homebrew's packages, and `host.os.family` is `"macos"` there: see
+[Macs](/docs/guides/macos/#homebrew-packages).
+
 ## Third-party repositories
 
 Add the repository with its signing key, kept in your config so that a change to
@@ -148,6 +151,15 @@ They need their tool (uv, npm and so on) on the host first. Their commands go in
 `/usr/local/bin`, or in the user's `~/.local/bin`. Don't set `purge_unmanaged` on
 those directories: each apply would delete the commands, and the next would put
 them back.
+
+On a Mac these types are for a user: set `user`, such as `host.user`, and have
+the tool installed with Homebrew first (`brew_package`, in `depends_on`).
+Without `user` tend works as root, and root runs nothing from Homebrew's
+directories, because a user can change what is in them. What works for root is what
+macOS brings itself: `python_venv` and `pip_package` with Apple's `python3`, and
+`gem_package` with Apple's Ruby, though not on an Intel Mac with Homebrew, where
+`/usr/local/bin` belongs to a user. `~/.local/bin` is not on a Mac's `PATH`: add it in
+the shell's configuration.
 
 A Python application's own dependencies belong in a virtual environment. See
 [`python_venv`](/docs/reference/resources/python_venv/) and

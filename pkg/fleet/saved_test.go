@@ -44,7 +44,7 @@ func TestSaveAndApprove(t *testing.T) {
 	r.results[5].Host.Values["nam"] = Value{}
 	hosts[6].forgot = true
 	const failed = "b: it has no saved plan, because planning it failed: exec.x: no answer, " +
-		"c: the plan needs decisions:\n\nfile.x: decide, d: planned, " +
+		"c: the plan has problems:\n\nfile.x: decide, d: planned, " +
 		"e: it has no saved plan, because planning it failed: the config has errors, " +
 		"f: the config has errors, "
 	const missing = "h: it is not in the saved plan"

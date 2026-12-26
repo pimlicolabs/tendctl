@@ -6,13 +6,15 @@
 > rebuild before you rely on it. It is provided as is, with no warranty, no
 > security guarantees and no bug bounty. See [SECURITY.md](SECURITY.md).
 
-Declarative, stateful configuration for Linux hosts. Like Terraform, tend
-keeps state: a resource removed from the config is removed from the host.
+Declarative, stateful configuration for Linux hosts and Macs. Like Terraform,
+tend keeps state: a resource removed from the config is removed from the host.
 Unlike Terraform, it manages what is inside a host — files, packages,
 services — and runs on the host itself.
 
 Hosts: Ubuntu 22.04 and later, Debian 13, Fedora 44 and later, CentOS Stream
-9 and 10, AlmaLinux and Rocky Linux 8 to 10.
+9 and 10, AlmaLinux and Rocky Linux 8 to 10; and macOS, tested on version 27 on
+Apple silicon. The [guide for Macs](site/docs/src/content/docs/guides/macos.mdx)
+says what works there.
 
 ```sh
 tend plan  -c config/ --host dev@my-server     # what would change, and what was changed by hand
@@ -57,8 +59,8 @@ directory "data" {
 - Expressions can use `var.<name>`, `local.<name>`, `host.<fact>` (`tend facts`
   lists them, including network interfaces), `<type>.<name>.<attribute>` and
   `module.<name>.<output>`; a reference also orders the two resources.
-  `host.os.family` is `"debian"` or `"rhel"` (Fedora, RHEL and its rebuilds),
-  for `when` on resources that only one family has. `host.selinux` is
+  `host.os.family` is `"debian"`, `"rhel"` (Fedora, RHEL and its rebuilds) or
+  `"macos"`, for `when` on resources that only one family has. `host.selinux` is
   `"enforcing"`, `"permissive"` or `"disabled"`, for
   `when = host.selinux != "disabled"` on resources that need SELinux.
 - A number written for a string attribute is its text (`content = 42` is
@@ -81,8 +83,8 @@ directory "data" {
   (a map or a set of strings; `each.key`, `each.value`; instances are
   `type.name["key"]`), `depends_on`, `triggered_by` (react to a change of these
   resources, such as by running a command again; a `systemd_service` has
-  `reloaded_by` and `restarted_by` instead), `triggers` (the same from the other
-  side: have these resources react, as in
+  `reloaded_by` and `restarted_by` instead, a `launchd_service` `restarted_by`),
+  `triggers` (the same from the other side: have these resources react, as in
   `triggers = systemd_service.caddy.reload`), and a `lifecycle` block with
   `prevent_destroy`, `on_remove` (`"delete"` or `"forget"`) and
   `ignore_changes`. The lists take one resource without brackets, and may name a
@@ -96,8 +98,9 @@ directory "data" {
   that left the config.
 - Functions read files next to the config (`file`, `templatefile`, `fileset`)
   and work on strings and collections. Configs cannot define functions.
-- Resource types cover files, packages, language packages, users and access,
-  git, services, system settings, the firewall and SELinux.
+- Resource types cover files, packages, Homebrew, language packages, users and
+  access, git, services (systemd's and macOS's launchd), system settings, macOS
+  settings, the firewall and SELinux.
 - A `provider "docker" {}` block adds the types of a provider, a separate
   program. tend has two, for Docker and PostgreSQL. Releases do not include them
   yet: `scripts/build-provider docker ./tend-docker` builds one, and
@@ -154,17 +157,30 @@ host, reads the state in `/var/lib/tend`, refreshes every resource, plans, and
 applies, saving state after every resource. It stops when the controller is
 cancelled (Ctrl-C) or gone: it interrupts the command it is at, starts nothing
 more and releases the lock. Every command it runs, an
-`exec`'s included, gets systemd's default `PATH`
-(`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), the C
+`exec`'s included, gets the `HOME` of the user it runs as, systemd's default
+`PATH` (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), the C
 locale (`LC_ALL=C`, without `LANGUAGE`) and umask 022, whatever the ssh
-session and sudo pass on, so tools print the same English messages on every
+session and sudo pass on, and also when tend manages the machine it is on. So tools print the same English messages on every
 host, and what they install for every user, such as a language package's
 commands, is readable by every user under a hardened umask too. Commands
 run as a user, root included (an `exec`'s, a `git_repo`'s, the language
 packages' tools), get a clean environment: exactly `HOME`, `USER`,
-`LOGNAME`, that `PATH` and `LC_ALL=C`, plus the resource's own variables,
+`LOGNAME`, `PATH` and `LC_ALL=C`, plus the resource's own variables,
 and start in the user's home (`/` when it is missing). Nothing else of the
 ssh session or sudo reaches them, such as `SUDO_USER` or `XDG_*`.
+
+On macOS, root's `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin`, after
+`/usr/local/bin` and `/usr/local/sbin` where only root can change the programs
+in them: tend, as root, runs no program that a user can write, and Homebrew's
+belong to the user who installed it. One link there to an app in
+`/Applications`, which every admin can write, is enough to leave the directory
+out. A command that runs as the user who owns Homebrew has its directories
+first: `/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin`,
+`/usr/local/sbin`. For another user they come last, so that nobody's `sh` or
+`git` runs as somebody else. `git`, `python3` and `make` in `/usr/bin` start
+those of the selected developer tools: when a user can write these, as an Xcode
+in `/Applications`, root's commands get
+`DEVELOPER_DIR=/Library/Developer/CommandLineTools`.
 
 State records whether tend **created** each resource or **adopted** one that
 was already there, which it recognizes by a stable identity such as a path or
@@ -237,7 +253,7 @@ cmd/tend       the tend binary
 internal/cli   the CLI: flags and rendering only
 internal/docs  generates the documentation's reference pages from the code
 site/          the website: a landing page, and the documentation in site/docs
-e2e/           end-to-end tests on containers and droplets of every distribution
+e2e/           end-to-end tests on containers and droplets of every distribution, and on a Mac
 scripts/       the runner of the e2e tests, and building providers
 ```
 
@@ -254,8 +270,13 @@ install a `tendctl` link to the same binary, for hosts where another `tend`
 is already installed.
 
 Build static (`CGO_ENABLED=0`): the same binary is copied to hosts as the
-agent. To manage a host of another architecture, build for it and pass
-`--agent-binary linux/arm64=./tend-arm64`.
+agent. To manage a host of another system or architecture, build for it and pass
+the binary, such as for a Mac with Apple silicon:
+
+```sh
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o tend-darwin-arm64 ./cmd/tend
+tend plan --host user@mac --agent-binary darwin/arm64=./tend-darwin-arm64
+```
 
 ## Testing
 
@@ -270,7 +291,7 @@ The e2e tests run on machines that `scripts/e2e` makes at DigitalOcean, and remo
 [e2e/README.md](e2e/README.md) says how to write one, which command to use when, and how
 to read the result.
 
-Lint: `gofmt -l . && go vet ./...`.
+Lint: `gofmt -l . && go vet ./... && GOOS=darwin go vet ./...`.
 
 ## Documentation
 

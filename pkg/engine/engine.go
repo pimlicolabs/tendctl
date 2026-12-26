@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/secret"
@@ -24,9 +25,9 @@ import (
 var ErrPlanChanged = errors.New("the host changed since the plan was made; run plan again")
 
 // ErrUndecided means the plan has problems only the config can settle, such
-// as what happens to an adopted resource it no longer has, or a removal that
-// cannot go ahead.
-var ErrUndecided = errors.New("the plan needs decisions")
+// as what happens to an adopted resource it no longer has, a removal that
+// cannot go ahead, or a type that does not work on this system.
+var ErrUndecided = errors.New("the plan has problems")
 
 // Event reports apply progress.
 type Event struct {
@@ -52,6 +53,9 @@ type Engine struct {
 	// same as without it.
 	Reveal bool
 
+	// elsewhere are the types that do not work on this system. A run has them
+	// here, not in Registry, so nothing is asked of them.
+	elsewhere resource.Registry
 	// texts are the sensitive ones of a run, which nothing it says has.
 	texts *secret.Texts
 }
@@ -182,6 +186,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 	// remove deletes or forgets a record, at a step of pl.steps.
 	remove := func(rec *state.Record, step int) error {
 		current = rec.Address
+		hostenv.Refresh()
 		if err := before(rec.Address); err != nil {
 			return err
 		}
@@ -229,6 +234,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		}
 		addr := it.res.Address()
 		current = addr
+		hostenv.Refresh()
 		if err := e.recheck(c, pl, it, changed); err != nil {
 			return pl.plan, stop(failed(addr, err))
 		}
@@ -527,7 +533,11 @@ func (s sight) same(now sight) bool {
 // was, or cannot be read: a next plan can find that nothing is left to do for it.
 func (e *Engine) oweForPart(c *resource.Ctx, st *state.State, pl *planned, it *item) error {
 	addr := it.res.Address()
-	if !pl.listed(st, addr, it.at+1) || (sight{it.live, it.exists, true}).same(seeSpec(c, it.typ, it.spec)) {
+	if !pl.listed(st, addr, it.at+1) {
+		return nil
+	}
+	defer it.surveying(c)()
+	if (sight{it.live, it.exists, true}).same(seeSpec(c, it.typ, it.spec)) {
 		return nil
 	}
 	owe(st, pl, addr, it.at+1)
@@ -761,7 +771,7 @@ func (e *Engine) record(c *resource.Ctx, st *state.State, it *item, own state.Ow
 	// or the next plan would take the resource for one that was there before.
 	defer func(ctx context.Context) { c.Context = ctx }(c.Context)
 	c.Context = context.WithoutCancel(c.Context)
-	live, ok, err := it.typ.Read(c, it.spec)
+	live, ok, err := it.read(c)
 	if err != nil {
 		err = fmt.Errorf("read after apply: %w", err)
 	} else if !ok {

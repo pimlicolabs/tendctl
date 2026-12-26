@@ -96,6 +96,10 @@ func goProxy(h *host) {
 // the RHEL family. It stays installed on a shared host.
 func goTool(h *host) {
 	h.t.Helper()
+	if h.mac {
+		h.macTool("go", "go")
+		return
+	}
 	if h.root("command -v go").Run() == nil {
 		return
 	}
@@ -110,15 +114,11 @@ func goTool(h *host) {
 // whoever runs it.
 const goEnvSet = "go env -w GOPROXY=file://" + goProxyDir + " GONOSUMDB=example.com"
 
-// goEnv sets up root's go configuration, or user's, to build from the
-// test's proxy, as a fixture: a user's goes with their home.
-func goEnv(h *host, user string) {
-	h.t.Helper()
-	if user != "" {
-		h.as(user, goEnvSet)
-		return
-	}
-	h.fixture(goAsRoot(goEnvSet), goAsRoot("go env -u GOPROXY GONOSUMDB"))
+// goEnv sets up the go configuration of s's owner to build from the test's
+// proxy, as a fixture.
+func goEnv(s langScope) {
+	s.h.t.Helper()
+	s.fixture(goEnvSet, "go env -u GOPROXY GONOSUMDB")
 }
 
 // goAsRoot runs a go command as root does, from / with root's home: sudo
@@ -127,23 +127,32 @@ func goAsRoot(cmd string) string {
 	return "cd / && HOME=/root " + cmd
 }
 
-// goSetup gets a host ready for a test: go, the test's proxy, and root's
-// go configuration pointing at it.
-func goSetup(h *host) {
+// goSetup gets a host ready for a test: go, the test's proxy, and the go
+// configuration of the scope that it returns pointing at it.
+func goSetup(h *host) langScope {
 	h.t.Helper()
 	goTool(h)
 	goProxy(h)
-	goEnv(h, "")
+	s := mainScope(h)
+	goEnv(s)
+	return s
 }
 
-// goHello is a go_package "hello" for package, pinned to version unless
+// goInstall runs go install in s, as a person would.
+func goInstall(s langScope, args string) {
+	s.h.t.Helper()
+	s.run("GOBIN=" + s.bin + " go install " + args)
+}
+
+// goHello is a go_package "hello" in s for package, pinned to version unless
 // it is empty, with extra attributes.
-func goHello(h *host, pkg, version, extra string) *graph.Graph {
-	h.t.Helper()
+func goHello(s langScope, pkg, version, extra string) *graph.Graph {
+	s.h.t.Helper()
+	extra += s.attr()
 	if version != "" {
 		extra += "\n  version = \"" + version + "\""
 	}
-	return h.graph(`
+	return s.h.graph(`
 go_package "hello" {
   package = "` + pkg + `"` + extra + `
 }`)
@@ -184,24 +193,32 @@ func goStat(h *host, path string) string {
 	return strings.TrimSpace(h.sh("stat -c '%a %U %G %i %Y' " + path))
 }
 
-// goSum is a file's SHA-256.
+// goSum is a file's checksum.
 func goSum(h *host, path string) string {
 	h.t.Helper()
-	return strings.Fields(h.sh("sha256sum " + path))[0]
+	return h.sh("cksum < " + path)
 }
 
 func TestGoPackageNeedsGo(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.absent("golang-go", "golang")
-		g := goHello(h, "example.com/hello", "v1.0.0", "")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		s := everyScope(h)
+		want := `go is not installed: install it first, with apt_package "golang-go" (Debian family) or dnf_package "golang" (RHEL family) in depends_on`
+		if h.mac {
+			// Homebrew's, which root does not run.
+			goTool(h)
+			want = `root has no go: tend runs nothing from Homebrew's directories as root, because a user can change what is in them. Set user, such as user = host.user, and install go for that user first, with brew_package "go" in depends_on`
+		} else {
+			h.absent("golang-go", "golang")
+		}
+		g := goHello(s, "example.com/hello", "v1.0.0", "")
 		if got := summary(h.plan(g)); got != "go_package.hello:create" {
 			t.Fatalf("got %s", got)
 		}
 		err := goApplyErr(h, g)
-		if want := `go is not installed: install it first, with apt_package "golang-go" (Debian family) or dnf_package "golang" (RHEL family) in depends_on`; err == nil || !strings.Contains(err.Error(), want) {
+		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("got %v", err)
 		}
-		if h.exists("/usr/local/bin/hello") {
+		if s.has("hello") {
 			t.Fatal("/usr/local/bin/hello is there")
 		}
 	})
@@ -252,17 +269,17 @@ go_package "hello" {
 }
 
 func TestGoPackageLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		goSetup(h)
-		const prog = "/usr/local/bin/hello"
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		s := goSetup(h)
+		prog := s.bin + "/hello"
 		const pkg = "example.com/hello"
-		pinned := func(v string) *graph.Graph { return goHello(h, pkg, v, "") }
+		pinned := func(v string) *graph.Graph { return goHello(s, pkg, v, "") }
 
 		if got := summary(h.apply(pinned("v1.0.0"))); got != "go_package.hello:create" {
 			t.Fatalf("got %s", got)
 		}
 		goRuns(h, prog, "hello v1.0.0")
-		if got := goStat(h, prog); !strings.HasPrefix(got, "755 root root ") {
+		if got := goStat(h, prog); !strings.HasPrefix(got, "755 "+s.owner+" ") {
 			t.Fatalf("stat %q", got)
 		}
 
@@ -274,7 +291,7 @@ func TestGoPackageLifecycle(t *testing.T) {
 		goRuns(h, prog, "hello v1.1.0")
 
 		// Rebuilt by hand at another version: drift, put back.
-		h.sh(goAsRoot("GOBIN=/usr/local/bin go install " + pkg + "@v1.0.0"))
+		goInstall(s, ""+pkg+"@v1.0.0")
 		p = h.plan(pinned("v1.1.0"))
 		if d, ok := goDrift(p, "version"); !ok || d.New != "v1.0.0" || summary(p) != "go_package.hello:update" {
 			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
@@ -283,7 +300,7 @@ func TestGoPackageLifecycle(t *testing.T) {
 		goRuns(h, prog, "hello v1.1.0")
 
 		// Replaced by another program: drift, put back.
-		h.sh("cp /bin/true " + prog)
+		h.sh("cp /usr/bin/true " + prog)
 		p = h.plan(pinned("v1.1.0"))
 		if d, ok := goDrift(p, "package"); !ok || d.New != "(not a Go program)" || summary(p) != "go_package.hello:update" {
 			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
@@ -304,7 +321,7 @@ func TestGoPackageLifecycle(t *testing.T) {
 		if got := summary(h.apply(pinned(""))); got != "" {
 			t.Fatalf("unpinning: %s", got)
 		}
-		h.sh(goAsRoot("GOBIN=/usr/local/bin go install " + pkg + "@v1.0.0"))
+		goInstall(s, ""+pkg+"@v1.0.0")
 		if p := h.plan(pinned("")); !p.Empty() || p.HasDrift() {
 			t.Fatalf("unpinned: %+v", p)
 		}
@@ -320,31 +337,31 @@ func TestGoPackageLifecycle(t *testing.T) {
 }
 
 func TestGoPackageForAUser(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		goTool(h)
 		goProxy(h)
-		h.user("tester")
-		goEnv(h, "tester")
-		const prog = "/home/tester/.local/bin/hello"
-		g := goHello(h, "example.com/hello", "", `
-  user = "tester"`)
+		h.user("tend-tester")
+		s, home := userScope(h, "tend-tester"), h.home("tend-tester")
+		goEnv(s)
+		prog := s.bin + "/hello"
+		g := goHello(s, "example.com/hello", "", "")
 
 		if got := summary(h.apply(g)); got != "go_package.hello:create" {
 			t.Fatalf("got %s", got)
 		}
 		// The latest version, tester's, built by them: their caches, in
 		// their home, from their go configuration.
-		if got := strings.TrimSpace(h.as("tester", prog)); got != "hello v1.1.0" {
+		if got := strings.TrimSpace(h.as("tend-tester", prog)); got != "hello v1.1.0" {
 			t.Fatalf("%s prints %q", prog, got)
 		}
-		if got := goStat(h, prog); !strings.HasPrefix(got, "755 tester tester ") {
+		if got := goStat(h, prog); !strings.HasPrefix(got, "755 "+s.owner+" ") {
 			t.Fatalf("stat %q", got)
 		}
-		if got := strings.TrimSpace(h.sh("stat -c %U /home/tester/.local /home/tester/.local/bin /home/tester/go/pkg/mod/cache/download/example.com/hello")); got != "tester\ntester\ntester" {
+		if got := strings.TrimSpace(h.sh("stat -c %U " + s.prefix + " " + s.bin + " " + home + "/go/pkg/mod/cache/download/example.com/hello")); got != "tend-tester\ntend-tester\ntend-tester" {
 			t.Fatalf("owners %q", got)
 		}
 		// A droplet's root may have built hello in an earlier test.
-		if h.exists("/usr/local/bin/hello") || !h.shared && h.exists("/root/go/pkg/mod/cache/download/example.com/hello") {
+		if everyScope(h).has("hello") || !h.shared && h.exists("/root/go/pkg/mod/cache/download/example.com/hello") {
 			t.Fatal("built for every user")
 		}
 
@@ -361,23 +378,23 @@ func TestGoPackageForAUser(t *testing.T) {
 		if got := summary(h.apply(h.graph(""))); got != "go_package.hello:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if h.exists(prog) || !h.exists("/home/tester/.local/bin") {
+		if h.exists(prog) || !h.exists(s.bin) {
 			t.Fatal("not removed, or ~/.local/bin removed with it")
 		}
 	})
 }
 
 func TestGoPackageAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		goSetup(h)
-		const prog = "/usr/local/bin/hello"
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		s := goSetup(h)
+		prog := s.bin + "/hello"
 		const pkg = "example.com/hello"
 
 		// The version asked for, built by hand: adopted as it is, and
 		// forget leaves it.
-		h.fixture(goAsRoot("GOBIN=/usr/local/bin go install "+pkg+"@v1.0.0"), "rm -f "+prog)
+		s.fixture("GOBIN="+s.bin+" go install "+pkg+"@v1.0.0", "rm -f "+prog)
 		stat := goStat(h, prog)
-		if got := summary(h.apply(goHello(h, pkg, "v1.0.0", ""))); got != "go_package.hello:create(adopt)" {
+		if got := summary(h.apply(goHello(s, pkg, "v1.0.0", ""))); got != "go_package.hello:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
 		h.undecided(h.graph(""), "go_package.hello")
@@ -392,7 +409,7 @@ func TestGoPackageAdopted(t *testing.T) {
 			if version == "" {
 				h.sh("printf '#!/bin/sh\\necho mine\\n' > " + prog + " && chmod 0700 " + prog)
 			}
-			if got := summary(h.apply(goHello(h, pkg, version, ""))); got != "go_package.hello:create(adopt)" {
+			if got := summary(h.apply(goHello(s, pkg, version, ""))); got != "go_package.hello:create(adopt)" {
 				t.Fatalf("got %s", got)
 			}
 			goRuns(h, prog, "hello v1.1.0")
@@ -407,45 +424,45 @@ func TestGoPackageAdopted(t *testing.T) {
 }
 
 func TestGoPackageMajorVersionAndCmd(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		goSetup(h)
-		h.apply(goHello(h, "example.com/hello", "v1.0.0", ""))
-		goRuns(h, "/usr/local/bin/hello", "hello v1.0.0")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		s := goSetup(h)
+		h.apply(goHello(s, "example.com/hello", "v1.0.0", ""))
+		goRuns(h, s.bin+"/hello", "hello v1.0.0")
 
 		// /v2 is the same program: an update in place.
-		p := h.apply(goHello(h, "example.com/hello/v2", "v2.0.0", ""))
+		p := h.apply(goHello(s, "example.com/hello/v2", "v2.0.0", ""))
 		if got := summary(p); got != "go_package.hello:update" {
 			t.Fatalf("got %s", got)
 		}
-		goRuns(h, "/usr/local/bin/hello", "hello v2.0.0")
+		goRuns(h, s.bin+"/hello", "hello v2.0.0")
 
 		// Another program: a replace, the new one built, the old one
 		// removed.
-		p = h.apply(goHello(h, "example.com/tools/cmd/greet", "v1.0.0", ""))
-		if got := summary(p); got != "go_package.hello:replace" || p.Changes[0].ID != "greet" || p.Changes[0].OldID != "hello" {
+		p = h.apply(goHello(s, "example.com/tools/cmd/greet", "v1.0.0", ""))
+		if got := summary(p); got != "go_package.hello:replace" || p.Changes[0].ID != s.id("greet") || p.Changes[0].OldID != s.id("hello") {
 			t.Fatalf("got %s %+v", got, p.Changes)
 		}
-		goRuns(h, "/usr/local/bin/greet", "greet v1.0.0")
-		if h.exists("/usr/local/bin/hello") {
-			t.Fatal("/usr/local/bin/hello is left")
+		goRuns(h, s.bin+"/greet", "greet v1.0.0")
+		if s.has("hello") {
+			t.Fatal("hello is left")
 		}
 
 		h.apply(h.graph(""))
-		if h.exists("/usr/local/bin/greet") {
-			t.Fatal("/usr/local/bin/greet is left")
+		if s.has("greet") {
+			t.Fatal("greet is left")
 		}
 	})
 }
 
 func TestGoPackageTags(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		goSetup(h)
-		const prog = "/usr/local/bin/tagged"
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		s := goSetup(h)
+		prog := s.bin + "/tagged"
 		tagged := func(extra string) *graph.Graph {
 			return h.graph(`
 go_package "tagged" {
   package = "example.com/tagged"
-  version = "v1.0.0"` + extra + `
+  version = "v1.0.0"` + extra + s.attr() + `
 }`)
 		}
 		withTags := tagged(`
@@ -456,7 +473,7 @@ go_package "tagged" {
 		goRuns(h, prog, "postgres")
 
 		// Rebuilt by hand without the tag: drift, put back.
-		h.sh(goAsRoot("GOBIN=/usr/local/bin go install example.com/tagged@v1.0.0"))
+		goInstall(s, "example.com/tagged@v1.0.0")
 		goRuns(h, prog, "none")
 		p := h.plan(withTags)
 		if d, ok := goDrift(p, "tags"); !ok || fmt.Sprint(d.New) != "[]" || summary(p) != "go_package.tagged:update" {
@@ -487,7 +504,7 @@ go_package "tagged" {
     ignore_changes = ["tags"]
   }`
 		h.apply(tagged(ignored))
-		h.sh(goAsRoot("GOBIN=/usr/local/bin go install -tags=postgres example.com/tagged@v1.0.0"))
+		goInstall(s, "-tags=postgres example.com/tagged@v1.0.0")
 		h.apply(tagged(`
   tags    = []` + ignored))
 		goRuns(h, prog, "none")
@@ -500,10 +517,10 @@ go_package "tagged" {
 // sets replace them, also when they are none: tags = [], or installed
 // ones a trigger keeps.
 func TestGoPackageGoFlags(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		goSetup(h)
-		h.fixture(goAsRoot("go env -w GOFLAGS=-tags=postgres"), goAsRoot("go env -u GOFLAGS"))
-		const prog = "/usr/local/bin/tagged"
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		s := goSetup(h)
+		s.fixture("go env -w GOFLAGS=-tags=postgres", "go env -u GOFLAGS")
+		prog := s.bin + "/tagged"
 		tagged := func(stamp, extra string) *graph.Graph {
 			return h.graph(`
 file "stamp" {
@@ -512,7 +529,7 @@ file "stamp" {
 }
 go_package "tagged" {
   package = "example.com/tagged"
-  version = "v1.0.0"` + extra + `
+  version = "v1.0.0"` + extra + s.attr() + `
 }`)
 		}
 
@@ -524,7 +541,7 @@ go_package "tagged" {
 			t.Fatalf("got %s", got)
 		}
 		goRuns(h, prog, "none")
-		h.sh(goAsRoot("GOBIN=/usr/local/bin go install example.com/tagged@v1.0.0"))
+		goInstall(s, "example.com/tagged@v1.0.0")
 		goRuns(h, prog, "postgres")
 		p := h.plan(tagged("1", noTags))
 		if d, ok := goDrift(p, "tags"); !ok || fmt.Sprint(d.Old, d.New) != "[] [postgres]" || summary(p) != "go_package.tagged:update" {
@@ -555,7 +572,7 @@ go_package "tagged" {
 
 		// Built by hand without tags, kept by ignore_changes, then rebuilt
 		// by a trigger as installed: with no tags, not GOFLAGS'.
-		h.sh(goAsRoot("GOBIN=/usr/local/bin go install -tags= example.com/tagged@v1.0.0"))
+		goInstall(s, "-tags= example.com/tagged@v1.0.0")
 		held := `
   tags         = ["other"]
   triggered_by = [file.stamp]
@@ -578,9 +595,9 @@ go_package "tagged" {
 }
 
 func TestGoPackageTrigger(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		goSetup(h)
-		const prog = "/usr/local/bin/hello"
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		s := goSetup(h)
+		prog := s.bin + "/hello"
 		cfg := func(stamp string) *graph.Graph {
 			return h.graph(`
 file "stamp" {
@@ -589,11 +606,11 @@ file "stamp" {
 }
 go_package "hello" {
   package      = "example.com/hello"
-  triggered_by = [file.stamp]
+  triggered_by = [file.stamp]` + s.attr() + `
 }`)
 		}
 		// v1.0.0, unpinned: a version older than the latest, v1.1.0.
-		h.apply(goHello(h, "example.com/hello", "v1.0.0", ""))
+		h.apply(goHello(s, "example.com/hello", "v1.0.0", ""))
 		h.apply(cfg("1"))
 		inode := strings.Fields(goStat(h, prog))[3]
 
@@ -611,14 +628,14 @@ go_package "hello" {
 }
 
 func TestGoPackageErrors(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		goSetup(h)
-		const prog = "/usr/local/bin/hello"
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		s := goSetup(h)
+		prog := s.bin + "/hello"
 		// Every config keeps hello, so that no plan removes it.
-		const hello = `
+		hello := `
 go_package "hello" {
   package = "example.com/hello"
-  version = "v1.0.0"
+  version = "v1.0.0"` + s.attr() + `
 }`
 		with := func(src string) *graph.Graph { return h.graph(hello + src) }
 		h.apply(with(""))
@@ -626,7 +643,7 @@ go_package "hello" {
 
 		// A version the proxy does not have: go's message, the program as
 		// it was.
-		if err := goApplyErr(h, goHello(h, "example.com/hello", "v9.9.9", "")); err == nil || !strings.Contains(err.Error(), "example.com/hello@v9.9.9") {
+		if err := goApplyErr(h, goHello(s, "example.com/hello", "v9.9.9", "")); err == nil || !strings.Contains(err.Error(), "example.com/hello@v9.9.9") {
 			t.Fatalf("got %v", err)
 		}
 		if goSum(h, prog) != sum {
@@ -636,20 +653,20 @@ go_package "hello" {
 		// Not a main package, on an empty path: nothing there after.
 		lib := with(`
 go_package "lib" {
-  package = "example.com/lib"
+  package = "example.com/lib"` + s.attr() + `
 }`)
 		if err := goApplyErr(h, lib); err == nil || !strings.Contains(err.Error(), "is not a main package") {
 			t.Fatalf("got %v", err)
 		}
-		if h.exists("/usr/local/bin/lib") {
-			t.Fatal("/usr/local/bin/lib is there")
+		if s.has("lib") {
+			t.Fatal("lib is there")
 		}
 
 		// A compile error over a program there: it stays.
-		h.fixture("cp "+prog+" /usr/local/bin/broken", "rm -f /usr/local/bin/broken")
+		s.fixture("cp "+prog+" "+s.bin+"/broken", "rm -f "+s.bin+"/broken")
 		broken := with(`
 go_package "broken" {
-  package = "example.com/broken"
+  package = "example.com/broken"` + s.attr() + `
 }`)
 		if got := summary(h.plan(broken)); got != "go_package.broken:create(adopt)" {
 			t.Fatalf("got %s", got)
@@ -657,32 +674,34 @@ go_package "broken" {
 		if err := goApplyErr(h, broken); err == nil || !strings.Contains(err.Error(), "undefined") {
 			t.Fatalf("got %v", err)
 		}
-		if goSum(h, "/usr/local/bin/broken") != sum {
-			t.Fatal("/usr/local/bin/broken changed")
+		if goSum(h, s.bin+"/broken") != sum {
+			t.Fatal("broken changed")
 		}
 
 		// A system user without a home: the plan creates, the apply says
 		// why it cannot.
-		h.fixture("useradd -r -M -d /home/tend-svc tend-svc", "userdel tend-svc")
-		svc := with(`
+		if !h.mac {
+			h.fixture("useradd -r -M -d /home/tend-svc tend-svc", "userdel tend-svc")
+			svc := with(`
 go_package "svc" {
   package = "example.com/hello"
   user    = "tend-svc"
 }`)
-		if got := summary(h.plan(svc)); got != "go_package.svc:create" {
-			t.Fatalf("got %s", got)
-		}
-		if err := goApplyErr(h, svc); err == nil || !strings.Contains(err.Error(), "home directory /home/tend-svc of tend-svc does not exist: create it first, with a directory resource in depends_on") {
-			t.Fatalf("got %v", err)
+			if got := summary(h.plan(svc)); got != "go_package.svc:create" {
+				t.Fatalf("got %s", got)
+			}
+			if err := goApplyErr(h, svc); err == nil || !strings.Contains(err.Error(), "home directory /home/tend-svc of tend-svc does not exist: create it first, with a directory resource in depends_on") {
+				t.Fatalf("got %v", err)
+			}
 		}
 
 		// A link at the path fails the plan.
-		h.fixture("ln -s /bin/true /usr/local/bin/greet", "rm -f /usr/local/bin/greet")
+		s.fixture("mkdir -p "+s.bin+" && ln -s /usr/bin/true "+s.bin+"/greet", "rm -f "+s.bin+"/greet")
 		greet := with(`
 go_package "greet" {
-  package = "example.com/tools/cmd/greet"
+  package = "example.com/tools/cmd/greet"` + s.attr() + `
 }`)
-		if _, err := h.target.Plan(context.Background(), greet); err == nil || !strings.Contains(err.Error(), "/usr/local/bin/greet is not a regular file: go_package manages the program go install writes there") {
+		if _, err := h.target.Plan(context.Background(), greet); err == nil || !strings.Contains(err.Error(), s.bin+"/greet is not a regular file: go_package manages the program go install writes there") {
 			t.Fatalf("got %v", err)
 		}
 
@@ -699,26 +718,27 @@ go_package "greet" {
 // TestGoPackageFromTheModuleProxy builds Ansible's test program from
 // the Go module proxy, over the network.
 func TestGoPackageFromTheModuleProxy(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		goTool(h)
-		v := strings.TrimSpace(h.sh(goAsRoot("go env GOVERSION")))
+		s := mainScope(h)
+		v := strings.TrimSpace(s.run("go env GOVERSION"))
 		if minor, err := strconv.Atoi(strings.Split(strings.TrimPrefix(v, "go1."), ".")[0]); err != nil || minor < 19 {
 			t.Skipf("%s: x/tools v0.24.1 needs Go 1.19", v)
 		}
 		g := h.graph(`
 go_package "stringer" {
   package = "golang.org/x/tools/cmd/stringer"
-  version = "v0.24.1"
+  version = "v0.24.1"` + s.attr() + `
 }`)
 		if got := summary(h.apply(g)); got != "go_package.stringer:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("/usr/local/bin/stringer -h 2>&1 || true"); !strings.Contains(got, "stringer") {
+		if got := s.run(s.bin + "/stringer -h 2>&1 || true"); !strings.Contains(got, "stringer") {
 			t.Fatalf("stringer -h: %q", got)
 		}
 		h.apply(h.graph(""))
-		if h.exists("/usr/local/bin/stringer") {
-			t.Fatal("/usr/local/bin/stringer is left")
+		if s.has("stringer") {
+			t.Fatal("stringer is left")
 		}
 	})
 }
@@ -781,26 +801,27 @@ go_package "hello" {
 // TestGoPackageInAPurgedDirectory keeps a user's program from a directory
 // resource that purges ~/.local/bin.
 func TestGoPackageInAPurgedDirectory(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		goTool(h)
 		goProxy(h)
-		h.user("tester")
-		goEnv(h, "tester")
-		h.as("tester", "mkdir -p ~/.local/bin && touch ~/.local/bin/tend-stray")
+		h.user("tend-tester")
+		s := userScope(h, "tend-tester")
+		goEnv(s)
+		h.as("tend-tester", "mkdir -p ~/.local/bin && touch ~/.local/bin/tend-stray")
 		g := h.graph(`
 directory "bin" {
-  path            = "/home/tester/.local/bin"
-  owner           = "tester"
-  group           = "tester"
+  path            = "` + s.bin + `"
+  owner           = "tend-tester"
+  group           = "` + strings.Fields(s.owner)[1] + `"
   purge_unmanaged = true
 }
 go_package "hello" {
   package = "example.com/hello"
-  user    = "tester"
+  user    = "tend-tester"
 }`)
 		h.apply(g)
-		goRuns(h, "/home/tester/.local/bin/hello", "hello v1.1.0")
-		if h.exists("/home/tester/.local/bin/tend-stray") {
+		goRuns(h, s.bin+"/hello", "hello v1.1.0")
+		if s.has("tend-stray") {
 			t.Fatal("tend-stray is left")
 		}
 		h.apply(h.graph(removed("directory.bin", "forget")))
@@ -813,13 +834,13 @@ func TestGoPackageSELinux(t *testing.T) {
 		if !h.selinux() {
 			t.Skip("needs SELinux")
 		}
-		goSetup(h)
-		h.user("tester")
-		goEnv(h, "tester")
-		const prog = "/usr/local/bin/hello"
-		const userProg = "/home/tester/.local/bin/hello"
+		s := goSetup(h)
+		h.user("tend-tester")
+		goEnv(userScope(h, "tend-tester"))
+		prog := s.bin + "/hello"
+		const userProg = "/home/tend-tester/.local/bin/hello"
 		// A program built by hand, with a label of its own, adopted.
-		h.fixture(goAsRoot("GOBIN=/usr/local/bin go install example.com/hello@v1.0.0")+" && chcon -t usr_t "+prog, "rm -f "+prog)
+		s.fixture("GOBIN=/usr/local/bin go install example.com/hello@v1.0.0 && chcon -t usr_t "+prog, "rm -f "+prog)
 		label := strings.TrimSpace(h.sh("stat -c %C " + prog))
 		h.apply(h.graph(`
 go_package "hello" {
@@ -828,7 +849,7 @@ go_package "hello" {
 }
 go_package "mine" {
   package = "example.com/hello"
-  user    = "tester"
+  user    = "tend-tester"
 }`))
 		// The adopted file's label is kept; the user's new one is what
 		// policy gives.
@@ -840,7 +861,7 @@ go_package "mine" {
 		}
 		h.apply(h.graph(removed("go_package.hello", "delete")))
 		// A new program for every user gets /usr/local/bin's: bin_t.
-		h.apply(goHello(h, "example.com/hello", "", ""))
+		h.apply(goHello(s, "example.com/hello", "", ""))
 		if got := h.sh("restorecon -n -v " + prog + "; stat -c %C " + prog); !strings.Contains(got, ":bin_t:") || strings.Contains(got, "Would relabel") {
 			t.Fatalf("label: %s", got)
 		}
@@ -856,19 +877,19 @@ func TestGoPackagePrivateTmpdir(t *testing.T) {
 	onHosts(t, hosts{family: "debian", droplet: true}, func(t *testing.T, h *host) {
 		goTool(h)
 		goProxy(h)
-		h.user("tester")
-		goEnv(h, "tester")
+		h.user("tend-tester")
+		s := userScope(h, "tend-tester")
+		goEnv(s)
 		apt := "export DEBIAN_FRONTEND=noninteractive; apt-get -q -o DPkg::Lock::Timeout=300 "
 		h.fixture(apt+"update >/dev/null && "+apt+"install -y libpam-tmpdir >/dev/null", apt+"purge -y libpam-tmpdir >/dev/null")
 		if got := strings.TrimSpace(h.sh(`echo "$TMPDIR"; stat -c %a "$TMPDIR"`)); got != "/tmp/user/0\n700" {
 			t.Fatalf("root's TMPDIR: %q", got)
 		}
-		g := goHello(h, "example.com/hello", "", `
-  user = "tester"`)
+		g := goHello(s, "example.com/hello", "", "")
 		if got := summary(h.apply(g)); got != "go_package.hello:create" {
 			t.Fatalf("got %s", got)
 		}
-		goRuns(h, "/home/tester/.local/bin/hello", "hello v1.1.0")
+		goRuns(h, s.bin+"/hello", "hello v1.1.0")
 		h.apply(h.graph(""))
 	})
 }
@@ -882,11 +903,11 @@ func TestGoPackageLabelFails(t *testing.T) {
 		if !h.selinux() {
 			t.Skip("needs SELinux")
 		}
-		goSetup(h)
-		const prog = "/usr/local/bin/hello"
+		s := goSetup(h)
+		prog := s.bin + "/hello"
 		const fake = "/usr/local/sbin/restorecon"
 		h.fixture(`printf '#!/bin/sh\necho "restorecon: cannot label" >&2\nexit 1\n' > `+fake+" && chmod 755 "+fake, "rm -f "+fake)
-		g := goHello(h, "example.com/hello", "v1.0.0", "")
+		g := goHello(s, "example.com/hello", "v1.0.0", "")
 		if err := goApplyErr(h, g); err == nil || !strings.Contains(err.Error(), "restorecon: cannot label") {
 			t.Fatalf("got %v", err)
 		}

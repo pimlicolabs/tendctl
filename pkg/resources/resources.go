@@ -22,6 +22,10 @@ func Registry() resource.Registry {
 		SnapPackage,
 		FlatpakRemote,
 		FlatpakPackage,
+		BrewTap,
+		BrewPackage,
+		BrewCask,
+		Homebrew,
 		PythonVenv,
 		PipPackage,
 		PipxPackage,
@@ -41,6 +45,7 @@ func Registry() resource.Registry {
 		GitBareRepo,
 		Exec,
 		SystemdService,
+		LaunchdService,
 		CronJob,
 		CronEnv,
 		SupervisorProgram,
@@ -58,5 +63,6 @@ func Registry() resource.Registry {
 		SELinuxBoolean,
 		SELinuxFileContext,
 		SELinuxPort,
+		MacOSDefault,
 	)
 }

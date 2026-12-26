@@ -14,6 +14,8 @@ A container of the host's Docker Engine.
 
 Docker cannot change most of a container, so a change makes it again from the config, and puts the old one back when the new one does not start; only restart and running change in place. A plan compares every attribute here with the container, also those the config omits, but for `log_driver` and `log_options`. A change of a resource in `triggered_by` makes the container again, as for a file it mounts. Volumes stay when the container is made again or removed, unnamed ones too. For several containers that belong together, use `docker_compose`.
 
+Works on Linux.
+
 The type is in the `docker` [provider](/docs/guides/providers/), which the
 config has to declare.
 

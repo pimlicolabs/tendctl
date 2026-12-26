@@ -60,7 +60,7 @@ func TestReportNamesFailures(t *testing.T) {
 func repo(t *testing.T) (dir string, run func(args ...string) string, write func(string)) {
 	t.Helper()
 	dir = t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	cacheIn(t, t.TempDir())
 	run = func(args ...string) string {
 		t.Helper()
 		out, err := git(dir, []string{"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t"}, args...)
@@ -168,7 +168,7 @@ func TestReportNamesNoFailureWithoutTwoResults(t *testing.T) {
 	}
 	t.Run("its machines went away", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			t.Setenv("XDG_CACHE_HOME", t.TempDir())
+			cacheIn(t, t.TempDir())
 			tries := map[string]int{}
 			f := &farm{run: func(_ context.Context, _ *fakeHost, name string) outcome {
 				tries[name]++
@@ -237,7 +237,7 @@ func TestReportNamesNoFailureWithoutTwoResults(t *testing.T) {
 // A full run counts the new failures of tests that the picker would not have
 // chosen, over the last five that had something to compare with.
 func TestKeepCountsWhatThePickerMissed(t *testing.T) {
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	cacheIn(t, t.TempDir())
 	last := &fullRun{Commit: "0123456789", Results: map[string]result{
 		"Test0 debian-13": {Outcome: passed}, "Test1 debian-13": {Outcome: passed}, "Test2 debian-13": {Outcome: failed}, "Test3 debian-13": {Outcome: passed}, "Test4 debian-13": {Outcome: passed}}}
 	now := time.Now()

@@ -21,7 +21,9 @@ func fakeGetent(t *testing.T, script string) func() []string {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
-	t.Cleanup(found.Clear)
+	has := HasGetent
+	t.Cleanup(func() { HasGetent = has; found.Clear() })
+	HasGetent = true
 	found.Clear()
 	return func() []string {
 		b, _ := os.ReadFile(log)
@@ -117,6 +119,23 @@ echo "tend-new:*:3999000009:3999000009::/:/bin/sh"`)
 	// getent takes a name of digits for a uid: it is still no name.
 	if _, err := Lookup("3999000009"); !errors.Is(err, user.UnknownUserError("3999000009")) {
 		t.Errorf("Lookup of a uid: %v", err)
+	}
+}
+
+// TestNotTheSystemsGetent: on a system without getent, one that somebody put on
+// PATH is not run, which tend would do as root.
+func TestNotTheSystemsGetent(t *testing.T) {
+	calls := fakeGetent(t, directory)
+	HasGetent = false
+	unknown(t)
+	if _, err := Lookup("tend-nss"); !errors.Is(err, user.UnknownUserError("tend-nss")) {
+		t.Errorf("Lookup: %v", err)
+	}
+	if _, err := GroupIDs(&user.User{Username: "root", Uid: "0", Gid: "0"}); err != nil {
+		t.Errorf("GroupIDs: %v", err)
+	}
+	if got := calls(); got[0] != "" {
+		t.Errorf("getent ran: %q", got)
 	}
 }
 

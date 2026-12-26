@@ -131,6 +131,11 @@ func watch(t *testing.T) *watched {
 	w := &watched{t: t, dir: t.TempDir(), vars: map[string]string{"s": hunter}}
 	reg := resources.Registry()
 	reg["fake_note"] = note
+	for name, t := range reg { // what they say of secrets, they say everywhere
+		here := *t
+		here.Systems = everySystem
+		reg[name] = &here
+	}
 	w.e = &Engine{Registry: reg, Store: state.Store{Dir: t.TempDir()}, OnEvent: func(ev Event) {
 		raw, _ := json.Marshal(ev)
 		w.event = append(w.event, string(raw))
@@ -527,6 +532,7 @@ func TestSensitiveHidesNoMore(t *testing.T) {
 // provider does not mark. Its record has that in clear, as every record, and
 // the digest of its own secret.
 func TestSensitiveInProvider(t *testing.T) {
+	providersWork(t)
 	bin, err := os.ReadFile(os.Args[0])
 	if err != nil {
 		t.Fatal(err)

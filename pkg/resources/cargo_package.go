@@ -2,6 +2,8 @@ package resources
 
 import (
 	"debug/elf"
+	"debug/macho"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -172,8 +175,10 @@ type cargoImpl struct{}
 
 // CargoPackage manages a Rust program cargo install builds.
 var CargoPackage = resource.Define[CargoPackageSpec, cargoObserved, struct{}]("cargo_package",
-	"A Rust program installed with cargo install, built from crates.io, a git repository or a local directory: for every user, as root, into /usr/local, with its executables in /usr/local/bin; or for one user, as them, into ~/.local, with its executables in ~/.local/bin. cargo must be installed first: the user's rustup cargo when there is one, else the one on PATH. tend manages its version when set, its source, its features, and that its executables are in place, reading cargo's own records, so plans work before cargo is installed. A change in triggered_by rebuilds it. A script or a link that someone put at the path of one of its executables is a problem the plan shows: a change that would overwrite it fails, and removing the resource leaves it. Another compiled program there cannot be told from the crate's. Removing it uninstalls the crate.",
+	"A Rust program installed with cargo install, built from crates.io, a git repository or a local directory: for every user, as root, into /usr/local, with its executables in /usr/local/bin; or for one user, as them, into ~/.local, with its executables in ~/.local/bin. cargo must be installed first: the user's rustup cargo when there is one, else the one on PATH. On a Mac, set user: root does not run what Homebrew installs, and no shell has ~/.local/bin on PATH by itself. tend manages its version when set, its source, its features, and that its executables are in place, reading cargo's own records, so plans work before cargo is installed. A change in triggered_by rebuilds it. A script or a link that someone put at the path of one of its executables is a problem the plan shows: a change that would overwrite it fails, and removing the resource leaves it. Another compiled program there cannot be told from the crate's. Removing it uninstalls the crate.",
 	false, cargoImpl{})
+
+func (cargoImpl) Systems() []string { return linuxAndMacOS }
 
 func (cargoImpl) ID(s *CargoPackageSpec) string {
 	if s.User != "" {
@@ -373,9 +378,9 @@ func cargoExecutables(sc scope, bins []string) (missing, foreign []string, err e
 	return missing, foreign, nil
 }
 
-// cargoExecutable reports whether anything is at name in b, and whether
-// cargo may have built it: a regular ELF file. cargo records no checksum, so
-// another compiled program cannot be told apart. An empty file counts as
+// cargoExecutable reports whether anything is at name in b, and whether cargo
+// may have built it: a regular, compiled program. cargo records no checksum,
+// so another compiled program cannot be told apart. An empty file counts as
 // nothing: a killed cargoUninstall leaves its placeholders.
 func cargoExecutable(b *os.Root, name string) (there, own bool, err error) {
 	f, err := openNoFollowIn(b, name)
@@ -395,11 +400,21 @@ func cargoExecutable(b *os.Root, name string) (there, own bool, err error) {
 	if fi.Size() == 0 {
 		return false, false, nil
 	}
-	magic := make([]byte, len(elf.ELFMAG))
+	magic := make([]byte, 4)
 	if _, err := io.ReadFull(f, magic); err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return false, false, err
 	}
-	return true, string(magic) == elf.ELFMAG, nil
+	return true, compiledProgram(runtime.GOOS, magic), nil
+}
+
+// compiledProgram reports whether a file that starts with magic, four bytes,
+// is a program a compiler builds for the system goos: ELF, or a Mac's
+// Mach-O for one 64-bit processor, all cargo builds.
+func compiledProgram(goos string, magic []byte) bool {
+	if goos == "darwin" {
+		return binary.LittleEndian.Uint32(magic) == macho.Magic64
+	}
+	return string(magic) == elf.ELFMAG
 }
 
 // cargoProblems lists the executables bins of the crate name that are
@@ -823,12 +838,14 @@ func cargoConverge(s *CargoPackageSpec, current cargoObserved, cur *cargoRecord)
 	return b, expect
 }
 
+var cargoTool = languageTool{Name: "cargo", Linux: anyLinuxPackage, Formula: "rust"}
+
 // findCargo finds the cargo sc's owner runs: rustup's in their
-// ~/.cargo/bin first, then the agent's PATH.
+// ~/.cargo/bin first, then their PATH.
 func findCargo(sc scope) (string, error) {
 	cargo, ok := sc.lookTool("cargo", filepath.Join(sc.Owner.Home, ".cargo", "bin", "cargo"))
 	if !ok {
-		return "", errors.New("cargo is not installed: install it first, with an apt_package or dnf_package in depends_on")
+		return "", cargoTool.missing(sc.Owner.Name)
 	}
 	return cargo, nil
 }

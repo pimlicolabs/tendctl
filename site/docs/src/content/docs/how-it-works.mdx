@@ -47,11 +47,31 @@ not end at the first goes on by itself, and tend does not record what it does.
 
 ### The environment commands run in
 
-What a command does should not depend on who runs tend. Every command gets the
-same `PATH` (`/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/usr/bin`,
-`/sbin`, `/bin`), the C locale and umask 022. A command run as a user, such as an
+What a command does should not depend on who runs tend, or on whether tend came
+over SSH or was started with `sudo` on the machine itself. Every command gets the
+`HOME` of the user it runs as, the same `PATH` (`/usr/local/sbin`,
+`/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`), the C locale and
+umask 022. A command run as a user, such as an
 `exec` with `user`, also starts in that user's home and sees only `HOME`,
 `USER`, `LOGNAME`, `PATH`, `LC_ALL` and the variables its resource sets.
+
+On macOS, `PATH` depends on the user. As root, tend runs no program that a user
+can write, and Homebrew's directories belong to the user who installed it. So
+root's `PATH` has the system's directories (`/usr/bin`, `/bin`, `/usr/sbin`,
+`/sbin`), and before them `/usr/local/bin` and `/usr/local/sbin` where only root
+can change the programs in those. A link to an app in `/Applications`, such as
+Docker Desktop's `docker`, leads to one that an admin can change without being
+root: with it, the directory is left out.
+
+A command run as the user who owns Homebrew has its directories first:
+`/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin` and `/usr/local/sbin`.
+Another user has them last, after the system's. To use what Homebrew installed,
+set `user`, or write the command's full path.
+
+`git`, `python3`, `make` and more in `/usr/bin` start the program of that name in
+the developer tools that `xcode-select` names. Where a user can write those, as an
+Xcode in `/Applications`, commands that run as root use Apple's Command Line Tools
+instead, through `DEVELOPER_DIR`. `xcode-select --install` installs them.
 
 ## State
 
@@ -111,6 +131,10 @@ broke `uv` by hand, a Python that uv installed is removed once the apply has put
 The plan also says what else a removal, or `absent`, takes along, under "takes along". One that
 cannot go ahead, or that would take what the config has to decide about, fails
 the plan before anything changes.
+
+A plan can end with notes: what a resource saw that no apply changes, such as the packages
+that [`homebrew`](/docs/reference/resources/homebrew/) found and nothing in the config
+declares.
 
 ## Drift
 

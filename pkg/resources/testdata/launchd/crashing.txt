@@ -1,0 +1,56 @@
+system/dev.tend.e2e.launchd.crash = {
+	active count = 0
+	path = /Library/LaunchDaemons/dev.tend.e2e.launchd.crash.plist
+	type = LaunchDaemon
+	state = spawn scheduled
+
+	program = /bin/sh
+	arguments = {
+		/bin/sh
+		-c
+		exit 3
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		XPC_SERVICE_NAME => dev.tend.e2e.launchd.crash
+	}
+
+	domain = system
+	minimum runtime = 10
+	exit timeout = 5
+	runs = 1
+	last exit code = 3
+
+	resource coalition = {
+		ID = 27208
+		type = resource
+		state = active
+		active count = 1
+		name = dev.tend.e2e.launchd.crash
+	}
+
+	jetsam coalition = {
+		ID = 27209
+		type = jetsam
+		state = active
+		active count = 1
+		name = dev.tend.e2e.launchd.crash
+	}
+
+	spawn type = daemon (3)
+	jetsam priority = 40
+	jetsam memory limit (active) = (unlimited)
+	jetsam memory limit (inactive) = (unlimited)
+	jetsamproperties category = daemon
+	jetsam thread limit = 32
+	cpumon = default
+	job state = exited
+	sanitizer flags = 0x0
+
+	properties = keepalive | inferred program
+}
