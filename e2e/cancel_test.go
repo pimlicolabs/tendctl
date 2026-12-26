@@ -154,6 +154,7 @@ const slowCommand = "sleep 47 && touch " + cancelDir + "/done"
 // is free, which every plan after it shows.
 func TestCancel(t *testing.T) {
 	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
+		h.fixture("true", "rm -rf "+cancelDir)
 		for name, r := range h.routes() {
 			for _, stage := range []struct {
 				name string
