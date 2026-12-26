@@ -46,7 +46,7 @@ func fileBlockLoadErr(h *host, src string) error {
 }
 
 func TestFileBlockLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.fixture(`printf 'line1\nline2\nline3\n' > /etc/tend-block`, "rm -f /etc/tend-block")
 		cfg := func(content, extra string) *graph.Graph {
 			return h.graph(`

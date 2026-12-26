@@ -358,11 +358,7 @@ func TestRootWorkInAHome(t *testing.T) {
 // installGit and installVenv install git and what python3 -m venv needs.
 func (h *host) installGit() {
 	h.t.Helper()
-	if h.family == "debian" {
-		h.install("git")
-	} else {
-		h.install("git-core")
-	}
+	h.install(gitCore(h))
 }
 
 func (h *host) installVenv() {

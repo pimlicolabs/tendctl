@@ -28,7 +28,7 @@ func fileLineApplyErr(h *host, g *graph.Graph) error {
 }
 
 func TestFileLine(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-line.conf"
 		const orig = "a=1\n# b\nc=3\n"
 		fileLineFixture(h, path, orig)

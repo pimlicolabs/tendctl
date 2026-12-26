@@ -157,14 +157,15 @@ git_bare_repo "app" {
 }
 
 func TestGitBareRepo(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("git") + "/repos"
+		h.installGit()
 		h.user("tend-git")
-		const repo = "/srv/tend-git/app.git"
+		repo := dir + "/app.git"
 		cfg := func(attrs, extra string) *graph.Graph {
 			return h.graph(`
 directory "git" {
-  path = "/srv/tend-git"
+  path = "` + dir + `"
 }
 git_bare_repo "app" {
   path = "${directory.git.path}/app.git"
@@ -205,7 +206,6 @@ git_bare_repo "app" {
 		// git's warning that HEAD names a branch nobody pushed. Pushes are
 		// not drift.
 		out := h.as("tend-git", `set -e
-rm -rf work clone
 git init -q -b main work
 cd work
 echo one > f
@@ -248,8 +248,10 @@ git -C clone symbolic-ref HEAD`)
 		// Another default branch is an update, also where git opens no bare
 		// repository it is not told of (git 2.38 and later), as what
 		// follows, until the setting goes.
-		const safeBare = "git config --system --unset safe.bareRepository"
-		h.fixture("git config --system safe.bareRepository explicit", safeBare+" || true")
+		safeBare := func(args string) string {
+			return "git config --file " + h.home("root") + "/.gitconfig " + args + " && git config --file " + h.home("tend-git") + "/.gitconfig " + args
+		}
+		h.fixture(safeBare("safe.bareRepository explicit")+" && chown tend-git "+h.home("tend-git")+"/.gitconfig", safeBare("--unset safe.bareRepository")+" || true")
 		g = cfg(`default_branch = "trunk"`, "")
 		p = h.apply(g)
 		if summary(p) != "git_bare_repo.app:update" || akDiff(p.Changes[0].Diff) != "default_branch: main -> trunk" {
@@ -271,7 +273,7 @@ git -C clone symbolic-ref HEAD`)
 			t.Fatalf("HEAD %s", got)
 		}
 		owned()
-		h.sh(safeBare)
+		h.sh(safeBare("--unset safe.bareRepository"))
 
 		// A hook is a file resource, owned by root as file's default: the
 		// repository leaves it to that resource, and a push runs it.
@@ -293,7 +295,7 @@ file "hook" {
 		// Removing what tend created deletes the repository with what was
 		// pushed, and the directory.
 		h.apply(h.graph(""))
-		if h.exists("/srv/tend-git") {
+		if h.exists(dir) {
 			t.Fatal("repository not deleted")
 		}
 	})
@@ -362,7 +364,7 @@ cat clone/f`)
 
 func TestGitBareRepoAdopt(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+		h.installGit()
 		h.user("tend-git")
 		const repo = "/srv/tend-adopt/old.git"
 		// root's repository, with a commit root pushed to master.
@@ -417,7 +419,7 @@ git_bare_repo "old" {
 func TestGitBareRepoRefuses(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.findutils()
-		h.install("git")
+		h.installGit()
 		h.user("tend-git")
 		for _, tc := range []struct{ path, fixture, err string }{
 			{"/srv/tend-full", "mkdir /srv/tend-full && echo data > /srv/tend-full/data", "/srv/tend-full exists but is not a git repository: remove it, or choose another path"},
@@ -543,7 +545,7 @@ git push -q `+repo+` HEAD:main`))
 func TestGitBareRepoShared(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.findutils()
-		h.install("git")
+		h.installGit()
 		h.fixture("groupadd tend-devs", "groupdel tend-devs")
 		h.user("tend-git")
 		h.user("tend-dev")
@@ -618,7 +620,7 @@ git_bare_repo "shared" {
 func TestGitBareRepoAdoptDetached(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.findutils()
-		h.install("git")
+		h.installGit()
 		h.user("tend-git")
 		h.user("tend-old")
 		const repo = "/srv/tend-detached.git"
@@ -659,7 +661,7 @@ git_bare_repo "old" {
 func TestGitBareRepoStaysInTheRepository(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.findutils()
-		h.install("git")
+		h.installGit()
 		h.user("tend-alice")
 		h.as("tend-alice", "true") // installs su where missing
 		const repo = "/srv/tend-race/app.git"
@@ -729,7 +731,7 @@ func gitAtLeast(h *host, minor int) bool {
 // (reference-transaction on symbolic-ref, git 2.46 and later).
 func TestGitBareRepoHooksRunAsItsUser(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+		h.installGit()
 		h.user("tend-git")
 		const log = "/tmp/tend-hook-ran"
 		h.fixture("rm -f "+log, "rm -f "+log)
@@ -788,7 +790,7 @@ git_bare_repo "app" {
 // it, and the file stays root's.
 func TestGitBareRepoKeepsWhatItsUserMovedIn(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+		h.installGit()
 		h.user("tend-git")
 		const repo = "/srv/tend-movedin/app.git"
 		g := h.graph(`
@@ -836,7 +838,7 @@ git_bare_repo "app" {
 func TestGitBareRepoHookLeaves(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.findutils()
-		h.install("git")
+		h.installGit()
 		h.user("tend-git")
 		const repo = "/srv/tend-hookleaves/app.git"
 		base := `
@@ -902,7 +904,7 @@ file "hook" {
 // to remove it.
 func TestGitBareRepoGitCannotOpen(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+		h.installGit()
 		h.user("tend-git")
 		const repo = "/srv/tend-cannotopen/app.git"
 		g := h.graph(`

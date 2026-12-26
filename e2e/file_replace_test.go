@@ -38,7 +38,7 @@ func fileReplaceContent(t *testing.T, h *host, path, want string) {
 const fileReplaceSSHD = "Port 22\n#PermitRootLogin prohibit-password\nPasswordAuthentication yes\nUsePAM yes\n"
 
 func TestFileReplaceLifecycle(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-replace.conf"
 		fileReplaceFixture(h, path, fileReplaceSSHD)
 		h.sh("chmod 0640 " + path + " && chown daemon:daemon " + path)

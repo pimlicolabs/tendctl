@@ -28,9 +28,10 @@ const (
 	macState = "/var/lib/tend"
 )
 
-// macTools let the tests' commands say "stat -c" and "sed -i" as on Linux, which
-// a Mac's own tools do not know. Of the formats of stat they know those that the
-// tests use and that say the same on both.
+// macTools let the tests' commands say "stat -c", "sed -i" and "find -printf" as on
+// Linux, which a Mac's own tools do not know. Of the formats of stat and find they
+// know those that the tests use and that say the same on both; find's come last,
+// after one directory. The mode of a link means nothing, and is Linux's 777.
 const macTools = `stat() {
 	links=
 	case $1 in -L) links=-L; shift ;; -Lc) links=-L; shift; set -- -c "$@" ;; esac
@@ -45,6 +46,20 @@ sed() {
 	[ "$1" = -i ] || { command sed "$@"; return; }
 	shift
 	command sed -i '' "$@"
+}
+find() {
+	case " $* " in *" -printf "*) ;; *) command find "$@"; return ;; esac
+	command find "${@:1:$#-2}" -print0 | perl -0 -e '
+		my ($top, $format) = @ARGV;
+		$format =~ s/\\n/\n/g; $format =~ s/\\0/\0/g;
+		while (my $p = <STDIN>) {
+			chomp $p;
+			my @s = lstat $p or die "find on the Mac: $p: $!\n";
+			my %is = (p => $p, P => substr($p, length $top) =~ s{^/}{}r, s => $s[7], l => (readlink $p) // "",
+				m => -l _ ? "777" : sprintf("%o", $s[2] & 07777), u => scalar getpwuid $s[4], g => scalar getgrgid $s[5],
+				U => $s[4], G => $s[5], y => -l _ ? "l" : -d _ ? "d" : -f _ ? "f" : -p _ ? "p" : -S _ ? "s" : "?");
+			print $format =~ s{%(.)}{$is{$1} // die "find on the Mac: no format %$1\n"}ger;
+		}' "$1" "${@:$#}"
 }
 `
 
@@ -360,13 +375,17 @@ func TestMacTools(t *testing.T) {
 			{"[ $(stat -c %Y z) -lt 1000000000 ]", ""},
 			{"sed -i s/one/two/ g && cat g; ls", "two\nf\ng\nl\nz\n"},
 			{"echo x | sed -n s/x/y/p; echo a > f", "y\n"},
+			{"find . ! -name z -printf '%P %y %m %u %g -> %l\\n' | sort", " d 755 root wheel -> \nf f 4640 root wheel -> \ng f 4640 root wheel -> \nl l 777 root wheel -> f\n"},
+			{"find . -name z; find . -name f -printf '%p\\0' | tr '\\0' .", "./z\n./f."},
 		} {
 			if got := h.sh("cd " + dir + " && " + c[0]); got != c[1] {
 				t.Errorf("%s: %q, want %q", c[0], got, c[1])
 			}
 		}
-		if out, err := h.try("stat -c %C " + dir); err == nil {
-			t.Errorf("a format of Linux alone: %q", out)
+		for _, c := range []string{"stat -c %C " + dir, "find " + dir + " -printf %Z"} {
+			if out, err := h.try(c); err == nil {
+				t.Errorf("%s: a format of Linux alone: %q", c, out)
+			}
 		}
 	})
 }

@@ -145,11 +145,11 @@ func zipOf(t *testing.T, entries []archiveEntry, unix bool) []byte {
 	return buf.Bytes()
 }
 
-// putArchive writes an archive to /root/tend-e2e-<name> on the host, as a
+// putArchive writes an archive to tend-e2e-<name> in root's home on the host, as a
 // fixture, and returns its path and SHA-256.
 func putArchive(h *host, name string, b []byte) (path, sum string) {
 	h.t.Helper()
-	path = "/root/tend-e2e-" + name
+	path = h.home("root") + "/tend-e2e-" + name
 	h.fixture("echo "+base64.StdEncoding.EncodeToString(b)+" | base64 -d > "+path, "rm -f "+path)
 	s := sha256.Sum256(b)
 	return path, hex.EncodeToString(s[:])
@@ -202,9 +202,9 @@ func changedDrift(p *engine.Plan, addr string) []string {
 }
 
 func TestArchiveLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("archive") + "/app"
 		h.findutils()
-		const dir = "/opt/tend-e2e-app"
 		v1, v1sum := putArchive(h, "app-1.tgz", gzipOf(tarOf(t, []archiveEntry{
 			{name: "app-1.0/bin/tool", mode: 0o755, body: "#!/bin/sh\necho 1.0\n"},
 			{name: "app-1.0/share/doc.txt", mode: 0o644, body: "docs\n"},
@@ -218,7 +218,7 @@ func TestArchiveLifecycle(t *testing.T) {
 			{name: "app-2.0/share/new.txt", mode: 0o644, body: "new\n"},
 		})))
 		cfg := func(source, sum, owner string) string {
-			return archiveBlock("app", dir, source, sum, 1, `owner = "`+owner+`"`, `group = "`+owner+`"`)
+			return archiveBlock("app", dir, source, sum, 1, `owner = "`+owner+`"`, `group = "`+h.group(owner)+`"`)
 		}
 		g := h.graph(cfg(v1, v1sum, "daemon"))
 		if got := summary(h.apply(g)); got != "archive.app:create" {
@@ -247,9 +247,10 @@ share/other.txt f 644 daemon daemon
 
 		// Changes by hand are drift, each named; the apply puts them back,
 		// and writes nothing through a link in a file's place.
-		hostname := h.sh("cat /etc/hostname")
-		h.sh("cd " + dir + " && echo more >> share/doc.txt && rm bin/tool && chmod 0700 share && chown root:root share/other.txt" +
-			" && chmod 0700 . && chown root . && chgrp -h root share/link && ln -sf /etc/hostname lib/tool")
+		victim := h.scratch("archive-victim") + "/f"
+		h.sh("echo mine > " + victim)
+		h.sh("cd " + dir + " && echo more >> share/doc.txt && rm bin/tool && chmod 0700 share && chown root:" + h.group("root") + " share/other.txt" +
+			" && chmod 0700 . && chown root . && chgrp -h " + h.group("root") + " share/link && ln -sf " + victim + " lib/tool")
 		p := h.plan(g)
 		if got := summary(p); got != "archive.app:update" {
 			t.Fatalf("got %s", got)
@@ -262,8 +263,8 @@ share/other.txt f 644 daemon daemon
 		if got := archiveListing(h, dir); got != listing {
 			t.Fatalf("not put back:\n%s\nwant:\n%s", got, listing)
 		}
-		if got := h.sh("cat /etc/hostname"); got != hostname {
-			t.Fatalf("/etc/hostname: %q, was %q", got, hostname)
+		if got := h.sh("cat " + victim); got != "mine\n" {
+			t.Fatalf("written through a link: %q", got)
 		}
 
 		// What the software writes, and a touch, are no change.
@@ -284,7 +285,7 @@ share/other.txt f 644 daemon daemon
 		if got := summary(h.apply(h.graph(cfg(v2, v2sum, "root")))); got != "archive.app:update" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cd " + dir + " && stat -c %U:%G . bin/tool share share/new.txt logs/a"); got != "root:root\nroot:root\nroot:root\nroot:root\nroot:root\n" {
+		if got := h.sh("cd " + dir + " && stat -c %U:%G . bin/tool share share/new.txt && stat -c %U logs/a"); got != strings.Repeat("root:"+h.group("root")+"\n", 4)+"root\n" {
 			t.Fatalf("owners:\n%s", got)
 		}
 

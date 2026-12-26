@@ -9,8 +9,9 @@ import (
 )
 
 func TestGitConfigLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-git")
+		h.installGit()
 		h.user("tend-git")
 		h.as("tend-git", "git config --global user.name Orig && git config --global user.email orig@tend.test")
 		g := h.graph(`
@@ -38,7 +39,7 @@ git_config "helper" {
 
 		// A value with what git and sed read otherwise, into a file that a link
 		// leads to and that only its user reads.
-		h.sh("cd /home/tend-git && mv .gitconfig real && chmod 600 real && ln -s real .gitconfig")
+		h.sh("cd " + home + " && mv .gitconfig real && chmod 600 real && ln -s real .gitconfig")
 		h.apply(h.graph(`git_config "email" {
   user  = "tend-git"
   key   = "user.email"
@@ -47,7 +48,7 @@ git_config "helper" {
 		if got := set(); got != "user.name=Orig\nuser.email=a \"b\" \\ & / # c\n" {
 			t.Fatalf("config: %q", got)
 		}
-		if got := h.sh("cd /home/tend-git && readlink .gitconfig && stat -c '%a %U' real"); got != "real\n600 tend-git\n" {
+		if got := h.sh("cd " + home + " && readlink .gitconfig && stat -c '%a %U' real"); got != "real\n600 tend-git\n" {
 			t.Fatalf("the file: %q", got)
 		}
 		h.apply(g)
@@ -63,6 +64,11 @@ git_config "helper" {
 			t.Fatalf("deleted: %q", got)
 		}
 
+		if h.mac {
+			h.apply(h.graph(""))
+			return // Apple's git cannot be taken away
+		}
+
 		// git gone: the key cannot be unset while the file that holds it is
 		// there, and is gone with it.
 		h.apply(g)
@@ -71,7 +77,7 @@ git_config "helper" {
 		if want := `git is needed to remove git_config "tend-git: `; err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v", err)
 		}
-		h.sh("rm /home/tend-git/.gitconfig")
+		h.sh("rm " + home + "/.gitconfig")
 		h.apply(h.graph(""))
 	})
 }
@@ -93,7 +99,7 @@ echo local > untracked`)
 
 func TestGitRepoAdopted(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+		h.installGit()
 		gitCheckout(h)
 		const app = "/home/tend-git/app"
 		g := h.graph(`
@@ -128,7 +134,7 @@ git_repo "app" {
 // A remote that is gone fails the plan with git's own reason.
 func TestGitRepoRemoteGone(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+		h.installGit()
 		gitCheckout(h)
 		h.sh("rm -rf /home/tend-git/origin.git")
 		_, err := h.target.Plan(context.Background(), h.graph(`
@@ -149,7 +155,7 @@ git_repo "app" {
 func TestGitRepoReplaced(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		h.findutils()
-		h.install("git")
+		h.installGit()
 		gitCheckout(h)
 		const app, moved = "/home/tend-git/app", "/home/tend-git/moved"
 		cfg := func(path, onRemove string) *graph.Graph {
@@ -200,7 +206,7 @@ file "env" {
 // while an apply changes the other one.
 func TestGitRepoIgnored(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+		h.installGit()
 		h.user("tend-git")
 		h.as("tend-git", `set -e
 git config --global user.name tend
