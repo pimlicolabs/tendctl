@@ -1173,6 +1173,31 @@ exec "env" {
 	})
 }
 
+// TestLocalEnvironment: a run on the host itself gives its commands the
+// environment that the agent does, while the config sees what the person who
+// started it has set. It knows the login user's group.
+func TestLocalEnvironment(t *testing.T) {
+	onHosts(t, anyHost, func(t *testing.T, h *host) {
+		h.fixture("mkdir -p /tmp/tend-local/config", "rm -rf /tmp/tend-local")
+		h.sh(`cat > /tmp/tend-local/config/main.hcl <<'EOF'
+exec "env" {
+  command = "printf '%s|%s|%s|%s|${env("HOME")}|${host.user}:${host.group}' \"$LC_ALL\" \"$${LANGUAGE-unset}\" \"$PATH\" \"$(umask)\" > /tmp/tend-local/env"
+  creates = "/tmp/tend-local/env"
+  undo    = "rm -f /tmp/tend-local/env"
+}
+EOF`)
+		// The binary that found the host's facts.
+		h.sh(`tend=$(ls -t /root/.cache/tend/tend-* /home/*/.cache/tend/tend-* 2>/dev/null | head -n 1)
+umask 027
+HOME=/nowhere LC_ALL=de_DE.UTF-8 LANGUAGE=de PATH=/usr/bin:/bin "$tend" apply -c /tmp/tend-local/config --state-dir /tmp/tend-local/state --yes`)
+		login := strings.TrimSpace(h.sh("echo ${SUDO_USER:-root}"))
+		want := "C|unset|/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin|0022|/nowhere|" + login + ":" + strings.TrimSpace(h.sh("id -gn "+login))
+		if got := h.sh("cat /tmp/tend-local/env"); got != want {
+			t.Fatalf("environment: %q, want %q", got, want)
+		}
+	})
+}
+
 // TestExecCleanEnvironment: a command run as a user, root included, gets
 // exactly HOME, USER, LOGNAME, PATH and LC_ALL=C, then its own variables,
 // and starts in the user's home: nothing of what sudo or the session set

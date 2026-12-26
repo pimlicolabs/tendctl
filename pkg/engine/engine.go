@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/secret"
@@ -181,6 +182,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 	// remove deletes or forgets a record, at a step of pl.steps.
 	remove := func(rec *state.Record, step int) error {
 		current = rec.Address
+		hostenv.Refresh()
 		if err := before(rec.Address); err != nil {
 			return err
 		}
@@ -228,6 +230,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		}
 		addr := it.res.Address()
 		current = addr
+		hostenv.Refresh()
 		if err := e.recheck(c, pl, it, changed); err != nil {
 			return pl.plan, stop(failed(addr, err))
 		}

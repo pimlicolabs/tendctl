@@ -141,7 +141,7 @@ sudo tend plan -c config/
 sudo tend apply -c config/
 ```
 
-`host.user` and `host.home` are still yours, not root's. Two things depend on how
+`host.user`, `host.group` and `host.home` are still yours, not root's. Two things depend on how
 `sudo` is set up:
 
 - It usually drops your environment variables, so a `TEND_VAR_<name>`, or one that

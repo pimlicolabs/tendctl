@@ -24,10 +24,16 @@ type DownloadSpec struct {
 	SHA256 string `hcl:"sha256,optional" json:"sha256,omitempty" doc:"Expected SHA-256 of the content, in hex. Set it whenever the source publishes stable content: the download is verified, and a changed file is drift. Without it, the file is downloaded again only when url changes."`
 	Mode   string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0644\"."`
 	Owner  string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
-	Group  string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
+	Group  string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\", on macOS \"wheel\"."`
 }
 
 var hexSHA256 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func (s *DownloadSpec) HostDefaults(family string) {
+	if s.Group == "" {
+		s.Group = defaultGroup(family)
+	}
+}
 
 func (s *DownloadSpec) Normalize() error {
 	if err := checkPath(s.Path); err != nil {

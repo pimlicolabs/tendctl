@@ -16,7 +16,7 @@ type FileSpec struct {
 	Content string `hcl:"content,optional" json:"content,omitempty" doc:"The file's full content, as UTF-8 text. Use file() or templatefile() to read it from the config directory. With neither content nor content_base64, the file is empty."`
 	Mode    string `hcl:"mode,optional" json:"mode,omitempty" doc:"Permissions as four octal digits. Default \"0644\"."`
 	Owner   string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owning user. Default \"root\"."`
-	Group   string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\"."`
+	Group   string `hcl:"group,optional" json:"group,omitempty" doc:"Owning group. Default \"root\", on macOS \"wheel\"."`
 	// ContentBase64 is decoded by Normalize: bytes() is what is written.
 	ContentBase64 string `hcl:"content_base64,optional" json:"content_base64,omitempty" doc:"The file's full content, base64-encoded, for binary files: use filebase64() to read it from the config directory. Set content or content_base64, not both."`
 	// Sensitive is not observed: it only hides the content in plans.
@@ -38,6 +38,12 @@ func (s *FileSpec) bytes() []byte {
 		return s.decoded
 	}
 	return []byte(s.Content)
+}
+
+func (s *FileSpec) HostDefaults(family string) {
+	if s.Group == "" && !s.Absent {
+		s.Group = defaultGroup(family)
+	}
 }
 
 func (s *FileSpec) Normalize() error {

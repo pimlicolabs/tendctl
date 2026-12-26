@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -215,14 +216,14 @@ func needPnpm(c *resource.Ctx, user string) (pnpm, error) {
 
 // command runs pnpm with args as the user, with pnpmEnv's environment.
 func (p pnpm) command(buildScripts bool, args ...string) resource.Command {
-	return p.sc.command(p.path, args, pnpmEnv(p.home, os.Getenv("PATH"), buildScripts)...)
+	return p.sc.command(p.path, args, pnpmEnv(p.home, hostenv.PathOf(p.sc.Owner.UID), buildScripts)...)
 }
 
 // pnpmEnv is what pnpm needs beyond the clean environment of a user's
 // command: PNPM_HOME, without which pnpm 10 finds no global bin directory,
 // and PATH with the global bin directory first (PNPM_HOME/bin on pnpm 11
 // and later, PNPM_HOME on 10), as pnpm 10 to 12 refuse global changes
-// otherwise; path is the agent's PATH. buildScripts allows every install
+// otherwise; path is that of the user's commands. buildScripts allows every install
 // script for this command alone: pnpm 10 reads npm_config_ variables, 11
 // and later only pnpm_config_ ones. --allow-build would record the
 // approval in the configuration every global package shares.

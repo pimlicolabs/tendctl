@@ -122,8 +122,9 @@ only a missing user; `scope.go` and `home.go` look at the home too.
 ## Tools, daemons and guards
 
 - A type never installs the tool it uses: the config does, in `depends_on`. Tools are
-  found on the agent's `PATH`, after the user's own copy where a tool installs itself in
-  the home (rustup's cargo, pnpm); no attribute says where one is.
+  found on the `PATH` of the user they run as (`pkg/hostenv`), after the user's own copy
+  where a tool installs itself in the home (rustup's cargo, pnpm); no attribute says where
+  one is.
 - One apply installs the tool and what needs it. So while the tool is missing
   (`resource.CommandMissing`), `Read` goes by the thing's files, and reports absent when
   they show nothing. What only the tool or its daemon can tell, such as a role of a
