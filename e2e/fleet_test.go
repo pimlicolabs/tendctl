@@ -289,7 +289,7 @@ func TestFleetCancel(t *testing.T) {
 	onFleet(t, 3, func(t *testing.T, h []*host) {
 		hosts := ""
 		for i, name := range []string{"a", "b", "c"} {
-			h[i].sh("mkdir " + cancelDir)
+			h[i].sh("mkdir -p " + cancelDir)
 			hosts += inContainer(name, h[i], `config = ["./base"]`)
 		}
 		fleet := filepath.Join(writeTree(t, map[string]string{"base/main.hcl": cancelConfig(slowCommand), "fleet.hcl": hosts}), "fleet.hcl")
