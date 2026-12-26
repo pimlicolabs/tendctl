@@ -366,7 +366,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
 		}
 		it := &item{res: r, typ: t, spec: spec, id: t.ID(spec), rec: st.Resources[r.Address()]}
-		e.nameHidden(t, r.Spec, r.Sensitive, it.id)
+		e.nameHidden(t, r.Address(), r.Spec, r.Sensitive, it.id)
 		if it.stored, err = t.Stored(c, r.Spec); err != nil {
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
 		}

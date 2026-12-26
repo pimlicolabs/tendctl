@@ -113,7 +113,7 @@ func (s *SystemdServiceSpec) systemctl(c *resource.Ctx, args ...string) (string,
 // show reads unit properties. With SELinux, systemd denies access to a loaded
 // unit whose file was deleted, until it reads the unit files again.
 func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
-	args := []string{"show", s.Name, "-p", "LoadState,UnitFileState,ActiveState,Type,FragmentPath,NeedDaemonReload"}
+	args := []string{"show", s.Name, "-p", "LoadState,UnitFileState,ActiveState,Type,FragmentPath,Names,DropInPaths,NeedDaemonReload"}
 	out, err := s.systemctl(c, args...)
 	if err != nil && s.User == "" && strings.Contains(resource.Printed(err), "Access denied") {
 		if err := daemonReload(c); err != nil {
@@ -139,13 +139,94 @@ func show(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
 // run what it read before.
 func showReloaded(c *resource.Ctx, s *SystemdServiceSpec) (map[string]string, error) {
 	props, err := show(c, s)
-	if err != nil || props["NeedDaemonReload"] != "yes" {
-		return props, err
+	if err != nil {
+		return nil, err
+	}
+	if props["NeedDaemonReload"] != "yes" {
+		if unread, err := unreadDropIn(c, s, props); err != nil || !unread {
+			return props, err
+		}
 	}
 	if _, err := s.systemctl(c, "daemon-reload"); err != nil {
 		return nil, err
 	}
 	return show(c, s)
+}
+
+// unreadDropIn reports whether the unit with these properties has a drop-in
+// that systemd did not read. systemd 257 and later look on disk for
+// NeedDaemonReload, as this does, and so does 239. Those between look only in
+// the directories that were there when they last read the unit files, and miss
+// a drop-in whose directory is new too.
+func unreadDropIn(c *resource.Ctx, s *SystemdServiceSpec, props map[string]string) (bool, error) {
+	dirs, err := unitPath(c, s)
+	if err != nil {
+		return false, err
+	}
+	var paths []string // the directories of drop-ins, in systemd's order
+	add := func(names ...string) {
+		for _, dir := range dirs {
+			for _, name := range names {
+				paths = append(paths, filepath.Join(dir, name+".d"))
+			}
+		}
+	}
+	add(dropInNames(s.Name)...)
+	for _, alias := range showList(props["Names"]) {
+		add(dropInNames(alias)...)
+	}
+	add(strings.TrimPrefix(filepath.Ext(s.Name), ".")) // for all units of the type
+
+	read := showList(props["DropInPaths"])
+	seen := map[string]bool{} // a file hides those of its name in later directories
+	for _, path := range paths {
+		dir, err := filepath.EvalSymlinks(path) // as DropInPaths has it
+		if err != nil {
+			continue // most are not there, and systemd passes over the others too
+		}
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			name := e.Name()
+			if seen[name] || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".conf") {
+				continue
+			}
+			seen[name] = true
+			if !slices.Contains(read, filepath.Join(dir, name)) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// dropInNames returns the names under which a unit can have a directory of
+// drop-ins, as systemd.unit(5) has them: its own, its template's, and those cut
+// off after a dash, such as a-.service for a-b.service.
+func dropInNames(unit string) []string {
+	names := []string{unit}
+	suffix := filepath.Ext(unit)
+	prefix, instance, _ := strings.Cut(strings.TrimSuffix(unit, suffix), "@")
+	if instance != "" {
+		names = append(names, dropInNames(prefix+"@"+suffix)...)
+		suffix = "@" + instance + suffix
+	}
+	if i := strings.LastIndex(strings.TrimSuffix(prefix, "-"), "-"); i > 0 {
+		names = append(names, dropInNames(prefix[:i+1]+suffix)...)
+	}
+	return names
+}
+
+// unitPath returns the directories that the unit's service manager reads unit
+// files and drop-ins from, the first ones before the others.
+func unitPath(c *resource.Ctx, s *SystemdServiceSpec) ([]string, error) {
+	out, err := s.systemctl(c, "show", "-p", "UnitPath")
+	return showList(strings.TrimPrefix(strings.TrimSpace(out), "UnitPath=")), err
+}
+
+// showList splits a list that systemctl show printed. Newer ones quote an item
+// with a backslash, as in the name of a mount.
+func showList(value string) []string {
+	return strings.Fields(strings.NewReplacer(`"`, "", `\\`, `\`).Replace(value))
 }
 
 // OwnedFiles keeps the unit file a purging directory would otherwise
@@ -168,7 +249,7 @@ func (unitImpl) HidesFile(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) 
 	case ".mount", ".swap", ".slice":
 		return true, nil
 	}
-	out, err := s.systemctl(c, "show", "-p", "UnitPath")
+	dirs, err := unitPath(c, s)
 	if err != nil {
 		return false, err
 	}
@@ -177,7 +258,7 @@ func (unitImpl) HidesFile(c *resource.Ctx, s *SystemdServiceSpec) (bool, error) 
 		names = append(names, prefix+"@"+filepath.Ext(instance))
 	}
 	var paths []string
-	for _, dir := range strings.Fields(strings.TrimPrefix(strings.TrimSpace(out), "UnitPath=")) {
+	for _, dir := range dirs {
 		for _, name := range names {
 			paths = append(paths, filepath.Join(dir, name))
 		}

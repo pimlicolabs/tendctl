@@ -164,3 +164,20 @@ func TestCopyLinkLabel(t *testing.T) {
 		}
 	})
 }
+
+// A URL can be longer than a page. ext4 keeps no such attribute, tmpfs does.
+func TestLongXattr(t *testing.T) {
+	f, err := os.CreateTemp("/dev/shm", "tend-*")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	long := strings.Repeat("a", 5000)
+	if err := setXattr(f, urlXattr, long); err != nil {
+		t.Skip(err)
+	}
+	if got, err := getXattr(f, urlXattr); err != nil || got != long {
+		t.Errorf("got %d bytes, %v", len(got), err)
+	}
+}

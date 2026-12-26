@@ -277,7 +277,7 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 		}
 		marks := hidden[f.Name]
 		if _, given := content.Attributes[f.Name]; !given && marks == nil {
-			if made, err := toJSON(v); err == nil && secrets.InValue(made) {
+			if made, err := toJSON(v); err == nil && secrets.WholeInValue(made) {
 				marks = all // the type made it of the others
 			}
 		}

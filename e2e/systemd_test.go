@@ -582,6 +582,81 @@ systemd_service "timer" {
 	})
 }
 
+// TestSystemdDropIn: a service that tend starts or restarts runs with the
+// drop-ins on disk, also with those whose directories the same apply made: systemd
+// 249 to 256 says that it needs no daemon-reload for them. When no drop-in
+// changed, tend runs none.
+func TestSystemdDropIn(t *testing.T) {
+	onHosts(t, droplets, func(t *testing.T, h *host) {
+		const prefix, own, template = "tend-conf-.service.d", "tend-conf-d@a.service.d", "tend-conf-d@.service.d"
+		// An instance of a package's template, and a service that nothing manages.
+		const unit, other = "tend-conf-d@a.service", "tend-reloaded.service"
+		h.unit("/usr/lib/systemd/system/tend-conf-d@.service", "infinity")
+		h.unit("/etc/systemd/system/"+other, "infinity")
+		h.sh("systemctl start " + other)
+		// Enabled by hand: when tend enables a unit, systemctl runs a daemon-reload.
+		h.fixture("systemctl enable "+unit+" 2>/dev/null", "systemctl disable --now "+unit+" 2>/dev/null")
+
+		// step applies the service with a drop-in in each directory, and
+		// checks that its process has the variables that they set, and no others.
+		step := func(conf, changes string, dirs ...string) {
+			t.Helper()
+			src, sources, want := "", "file.conf", ""
+			for _, dir := range dirs {
+				n := map[string]string{prefix: "0", own: "1", template: "2"}[dir]
+				src += `
+directory "d` + n + `" {
+  path = "/etc/systemd/system/` + dir + `"
+}
+
+file "f` + n + `" {
+  path    = "${directory.d` + n + `.path}/tend` + n + `.conf"
+  content = "[Service]\nEnvironment=TEND` + n + `=yes\n"
+}
+`
+				sources += ", file.f" + n
+				want += "TEND" + n + "=yes\n"
+			}
+			g := h.graph(src + `
+file "conf" {
+  path    = "/etc/tend-conf-d.conf"
+  content = "` + conf + `"
+}
+
+systemd_service "s" {
+  name         = "` + unit + `"
+  restarted_by = [` + sources + `]
+}`)
+			if got := attrSorted(summary(h.apply(g))); got != changes {
+				t.Fatalf("got %s, want %s", got, changes)
+			}
+			if got := h.sh("tr '\\0' '\\n' < /proc/$(systemctl show -p MainPID --value " + unit + ")/environ | grep ^TEND | sort"); got != want {
+				t.Fatalf("after %q the service has %q, want %q", changes, got, want)
+			}
+		}
+
+		// The service is down: tend starts it. Then it runs: tend restarts it.
+		step("1", "directory.d0:create file.conf:create file.f0:create systemd_service.s:create", prefix)
+		step("1", "directory.d1:create file.f1:create systemd_service.s:trigger", prefix, own)
+		step("1", "directory.d2:create file.f2:create systemd_service.s:trigger", prefix, own, template)
+		// One that leaves the config, with its directory, leaves the service too.
+		step("1", "directory.d1:delete file.f1:delete systemd_service.s:trigger", prefix, template)
+
+		// systemd says of another service that it needs a daemon-reload until
+		// somebody runs one.
+		h.sh("echo '# changed' >> /etc/systemd/system/" + other)
+		needs := func() string { return h.sh("systemctl show -p NeedDaemonReload --value " + other) }
+		if got := needs(); got != "yes\n" {
+			t.Fatalf("needs a daemon-reload: %q", got)
+		}
+		step("2", "file.conf:update systemd_service.s:trigger", prefix, template)
+		step("2", "", prefix, template)
+		if got := needs(); got != "yes\n" {
+			t.Fatal("tend ran daemon-reload though no drop-in changed")
+		}
+	})
+}
+
 // lingering makes a user whose service manager runs without a login. logind
 // keeps a deleted user for some seconds after their last session, and starts no
 // manager for a new one with the same uid in that time.
@@ -638,6 +713,24 @@ systemd_service "mine" {
 		h.as("tend-linger", "sed -i s/infinity/10007/ ~/.config/systemd/user/tend-user.service")
 		h.apply(triggered("2"))
 		h.sh("pgrep -u tend-linger -f 'sleep 10007'")
+
+		// So does a new drop-in, in a directory that is new too.
+		h.apply(h.graph(`
+directory "drop_ins" {
+  path = "/etc/systemd/user/tend-user.service.d"
+}
+
+file "drop_in" {
+  path    = "${directory.drop_ins.path}/env.conf"
+  content = "[Service]\nEnvironment=TEND=yes\n"
+}
+
+systemd_service "mine" {
+  name         = "tend-user"
+  user         = "tend-linger"
+  restarted_by = file.drop_in
+}`))
+		h.sh("tr '\\0' '\\n' < /proc/$(pgrep -u tend-linger -f 'sleep 10007')/environ | grep -x TEND=yes")
 
 		h.apply(h.graph(""))
 		if got := userctl(); got != "enabled\nactive\n" {
