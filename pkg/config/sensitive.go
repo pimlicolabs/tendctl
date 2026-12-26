@@ -101,25 +101,36 @@ func follow(v cty.Value) cty.Value {
 	return markTexts(v, false, nil)
 }
 
-// keyMarks returns the marks of the keys of each map and object in v that is
-// sensitive. A key has none of its own, and what is taken out of a map does not
-// have those of all its keys, which are often plain names: they are added where
-// the keys themselves come out.
-func keyMarks(v cty.Value) cty.ValueMarks {
+// ownKeyMarks returns the marks of the keys of v when it is a map or an object
+// that is sensitive as a whole. A key has none of its own, and what is taken out of
+// a map does not have those of all its keys, which are often plain names: they are
+// added where the keys themselves come out. The keys of v say nothing of what is
+// sensitive further in: a host has the same name whatever its variables hold.
+func ownKeyMarks(v cty.Value) cty.ValueMarks {
 	out := cty.ValueMarks{}
 	bare, marks := v.Unmark()
-	if bare.IsNull() || !bare.IsKnown() || !bare.CanIterateElements() {
+	if bare.IsNull() || !bare.IsKnown() || !hasSensitive(marks) || !bare.Type().IsMapType() && !bare.Type().IsObjectType() {
 		return out
 	}
-	keyed := hasSensitive(marks) && (bare.Type().IsMapType() || bare.Type().IsObjectType())
 	for it := bare.ElementIterator(); it.Next(); {
-		k, e := it.Element()
-		if keyed {
-			out[sensitive(k.AsString())] = struct{}{}
-		}
-		if !bare.Type().IsSetType() { // markTexts has seen to those in a set
-			maps.Copy(out, keyMarks(e))
-		}
+		k, _ := it.Element()
+		out[sensitive(k.AsString())] = struct{}{}
+	}
+	return out
+}
+
+// keyMarks is ownKeyMarks of v and of everything in it, for where all of v comes
+// out.
+func keyMarks(v cty.Value) cty.ValueMarks {
+	out := ownKeyMarks(v)
+	bare, _ := v.Unmark()
+	// markTexts has seen to those in a set.
+	if bare.IsNull() || !bare.IsKnown() || !bare.CanIterateElements() || bare.Type().IsSetType() {
+		return out
+	}
+	for it := bare.ElementIterator(); it.Next(); {
+		_, e := it.Element()
+		maps.Copy(out, keyMarks(e))
 	}
 	return out
 }
@@ -198,8 +209,9 @@ var sensitiveFunc = function.New(&function.Spec{
 
 var errSensitiveArgument = errors.New("an argument is sensitive, and is not shown")
 
-// printsKeys are the functions that return the keys of a map, or a text with them.
-var printsKeys = map[string]bool{"format": true, "jsonencode": true, "keys": true, "plistencode": true}
+// printedKeys has, for each function that returns the keys of a map or a text with
+// them, the marks of the keys that it returns of an argument.
+var printedKeys = map[string]func(cty.Value) cty.ValueMarks{"format": keyMarks, "jsonencode": keyMarks, "keys": ownKeyMarks, "plistencode": keyMarks}
 
 // discreet returns f, which configs call by name, with errors that show nothing
 // sensitive, and with the text of what it returns in the marks. An error can quote
@@ -211,9 +223,9 @@ func discreet(name string, f function.Function) function.Function {
 		}
 		return err
 	}, func(args []cty.Value, v cty.Value) cty.Value {
-		if printsKeys[name] {
+		if marks := printedKeys[name]; marks != nil {
 			for _, a := range args {
-				v = v.WithMarks(keyMarks(a))
+				v = v.WithMarks(marks(a))
 			}
 		}
 		if name == "format" && IsSensitive(v) {
@@ -274,73 +286,112 @@ var quotesNoValue = map[string]bool{
 // Evaluate returns the value of expr in ctx, with errors that show nothing
 // sensitive.
 func Evaluate(expr hcl.Expression, ctx *hcl.EvalContext) (cty.Value, hcl.Diagnostics) {
-	restore := markLoops(expr)
+	picks, restore := watch(expr)
 	v, diags := expr.Value(ctx)
 	restore()
 	if diags.HasErrors() {
 		return v, hideValues(diags, expr, ctx)
 	}
-	if picksBySensitive(expr, ctx) {
+	if *picks {
 		v = Sensitive(v)
 	}
 	return v, diags
 }
 
-// markLoops makes each for expression in expr go through a collection that has
-// its marks further in, and the marks of its keys when what it makes has them:
-// HCL gives it no mark for these. The function that it returns undoes this, since
-// HCL finds no variables in an expression of another package.
-func markLoops(expr hcl.Expression) (restore func()) {
-	was := map[*hclsyntax.ForExpr]hclsyntax.Expression{}
+// watch makes expr tell, while it is evaluated, what HCL drops the marks of. Each
+// for expression goes through a collection that has its marks further in, and those
+// of its keys when what it makes has them. And picks says whether something was
+// taken out of another value by a sensitive key: what is taken tells the key.
+// restore undoes this, since HCL finds no variables in an expression of another
+// package.
+func watch(expr hcl.Expression) (picks *bool, restore func()) {
+	picks = new(bool)
+	loops, indexes := map[*hclsyntax.ForExpr]*collection{}, map[*hclsyntax.IndexExpr]*indexKey{}
 	if node, ok := expr.(hclsyntax.Node); ok {
 		hclsyntax.VisitAll(node, func(n hclsyntax.Node) hcl.Diagnostics {
-			if loop, ok := n.(*hclsyntax.ForExpr); ok {
-				was[loop] = loop.CollExpr
+			switch n := n.(type) {
+			case *hclsyntax.ForExpr:
+				loops[n] = &collection{Expression: n.CollExpr, names: map[string]bool{n.ValVar: true}}
+				if n.KeyVar != "" {
+					loops[n].names[n.KeyVar] = true
+					loops[n].keys = reads(n.ValExpr, map[string]bool{n.KeyVar: true})
+				}
+			case *hclsyntax.IndexExpr:
+				indexes[n] = &indexKey{Expression: n.Key, picks: picks}
 			}
 			return nil
 		})
 	}
-	for loop, coll := range was {
-		loop.CollExpr = marked{coll, loop.KeyVar != "" && reads(loop.ValExpr, map[string]bool{loop.KeyVar: true})}
+	readBy := func(expr hcl.Expression) (from []*collection) {
+		for _, c := range loops {
+			if reads(expr, c.names) {
+				from = append(from, c)
+			}
+		}
+		return from
 	}
-	return func() {
-		for loop, coll := range was {
-			loop.CollExpr = coll
+	for _, c := range loops {
+		c.from = readBy(c.Expression)
+	}
+	for _, k := range indexes {
+		k.from = readBy(k.Expression)
+	}
+	// Only now: reads needs all of expr as it was.
+	for loop, c := range loops {
+		loop.CollExpr = c
+	}
+	for index, k := range indexes {
+		index.Key = k
+	}
+	return picks, func() {
+		for loop, c := range loops {
+			loop.CollExpr = c.Expression
+		}
+		for index, k := range indexes {
+			index.Key = k.Expression
 		}
 	}
 }
 
-// marked is the collection of a for expression, for markLoops.
-type marked struct {
+// collection is that of a for expression, for watch.
+type collection struct {
 	hclsyntax.Expression
-	keys bool
+	names map[string]bool // that the for expression gives to what it takes
+	keys  bool            // whether what it makes has the keys
+	from  []*collection   // whose names are read here
+
+	// sensitive is whether the value, as last evaluated, is so as a whole: a key
+	// and an element of a set have no mark of their own that says it.
+	sensitive bool
 }
 
-func (m marked) Value(ctx *hcl.EvalContext) (cty.Value, hcl.Diagnostics) {
-	v, diags := m.Expression.Value(ctx)
-	if v = follow(v); m.keys {
-		v = v.WithMarks(keyMarks(v))
+func (c *collection) Value(ctx *hcl.EvalContext) (cty.Value, hcl.Diagnostics) {
+	v, diags := c.Expression.Value(ctx)
+	v = follow(v)
+	c.sensitive = hasSensitive(v.Marks()) || anySensitive(c.from)
+	if c.keys {
+		v = v.WithMarks(ownKeyMarks(v))
 	}
 	return v, diags
 }
 
-// picksBySensitive reports whether expr takes something out of another value by
-// a sensitive key. What it takes tells the key, but HCL drops the mark of the key
-// of an object.
-func picksBySensitive(expr hcl.Expression, ctx *hcl.EvalContext) bool {
-	node, ok := expr.(hclsyntax.Node)
-	if !ok {
-		return false
+func anySensitive(collections []*collection) bool {
+	return slices.ContainsFunc(collections, func(c *collection) bool { return c.sensitive })
+}
+
+// indexKey is the key of an index expression, for watch.
+type indexKey struct {
+	hclsyntax.Expression
+	from  []*collection // whose names are read here
+	picks *bool
+}
+
+func (k *indexKey) Value(ctx *hcl.EvalContext) (cty.Value, hcl.Diagnostics) {
+	v, diags := k.Expression.Value(ctx)
+	if IsSensitive(v) || anySensitive(k.from) {
+		*k.picks = true
 	}
-	names := loopNames(node, ctx)
-	picks := false
-	hclsyntax.VisitAll(node, func(n hclsyntax.Node) hcl.Diagnostics {
-		if index, ok := n.(*hclsyntax.IndexExpr); ok {
-			picks = picks || readsSensitive(index.Key, ctx) || reads(index.Key, names)
-		}
-		return nil
-	})
-	return picks
+	return v, diags
 }
 
 // loopNames returns the names that for expressions in node give to what they take

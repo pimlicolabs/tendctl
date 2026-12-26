@@ -147,9 +147,14 @@ func each(v any, do func(string)) {
 	}
 }
 
-// InValue reports whether there is a sensitive text in v, a value of JSON.
-func (t *Texts) InValue(v any) bool {
+// InValue is In for v, a value of JSON.
+func (t *Texts) InValue(v any) bool { return inValue(v, t.In) }
+
+// WholeInValue is Whole for v, a value of JSON.
+func (t *Texts) WholeInValue(v any) bool { return inValue(v, t.Whole) }
+
+func inValue(v any, in func(string) bool) bool {
 	found := false
-	each(v, func(text string) { found = found || t.In(text) })
+	each(v, func(text string) { found = found || in(text) })
 	return found
 }

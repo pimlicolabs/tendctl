@@ -191,6 +191,58 @@ exec "reads" {
 	})
 }
 
+// A sensitive text of several lines hides the file that it is written to, and not
+// another one that has a line of it. Of a file that a command wrote with it, only
+// what the config has in clear shows.
+func TestSensitiveLines(t *testing.T) {
+	onFleet(t, 1, func(t *testing.T, h []*host) {
+		const secret = "[global]\nprocess-max=4\npin=12\nrepo-key=" + firstSecret + "\n"
+		dir := writeTree(t, map[string]string{"main.hcl": `
+variable "s" { sensitive = true }
+variable "n" {}
+file "key" {
+  path    = "/etc/tend-lines-key.conf"
+  content = var.s
+}
+file "conf" {
+  path    = "/etc/tend-lines.conf"
+  content = "[global]\nbucket=${var.n}\n"
+}
+exec "env" {
+  command      = "printf '%sport=1\\n' \"$S\" > /etc/tend-lines.env"
+  creates      = "/etc/tend-lines.env"
+  env          = { S = var.s }
+  irreversible = true
+}
+file_line "port" {
+  path       = "/etc/tend-lines.env"
+  regexp     = "^port="
+  line       = "port=${var.n}"
+  depends_on = [exec.env]
+}`})
+		h[0].fixture("true", "rm -f /etc/tend-lines.env")
+		on := func(n, command string, more ...string) []string {
+			return append([]string{command, "-c", dir, "--container", h[0].container(), "--var", "s=" + secret, "--var", "n=" + n}, more...)
+		}
+		quiet(t, 0, on("1", "apply", "--yes")...)
+		h[0].sh("sed -i s/12/13/ /etc/tend-lines-key.conf")
+		out := quiet(t, 0, on("2", "plan")...)
+		has(t, out, "~ file.key (/etc/tend-lines-key.conf)", "content: (sensitive)",
+			"         [global]\n        -bucket=1\n        +bucket=2\n",
+			"         (sensitive)\n         (sensitive)\n         (sensitive)\n        -(sensitive)\n        +port=2\n")
+		saved := filepath.Join(dir, "plan.json")
+		if err := os.WriteFile(saved, []byte(quiet(t, 0, on("2", "plan", "--json")...)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		has(t, quiet(t, 0, on("2", "import", "file.conf")...), "file.conf: tend's own now")
+		has(t, quiet(t, 0, on("2", "apply", "--plan", saved)...), "Apply complete")
+		if got := h[0].sh("cat /etc/tend-lines-key.conf /etc/tend-lines.conf /etc/tend-lines.env"); got != secret+"[global]\nbucket=2\n"+secret+"port=2\n" {
+			t.Fatalf("on the host: %q", got)
+		}
+		has(t, quiet(t, 0, on("2", "plan", "--detailed-exitcode")...), "No changes")
+	})
+}
+
 // A value that the fleet file marks is hidden on every host that gets or reads
 // it, also where the config does not say that it is sensitive.
 func TestFleetSensitive(t *testing.T) {
@@ -228,5 +280,42 @@ func TestFleetSensitive(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("exit %d: %s", code, out)
 		}
+	})
+}
+
+// An object that is sensitive as a whole hides itself on every host, and not the
+// names of the hosts: a config still makes a resource for each.
+func TestFleetSensitiveObject(t *testing.T) {
+	onFleet(t, 2, func(t *testing.T, h []*host) {
+		dir := writeTree(t, map[string]string{
+			"c/main.hcl": `
+variable "key" {}
+file "peer" {
+  for_each = { for n, h in fleet.groups.all : n => fleet.hosts[n].vars.key if n != fleet.host.name }
+  path     = "` + fleetFile + `-${each.key}"
+  content  = "${each.value.id} of ${each.key}\n"
+}
+file "names" {
+  path    = "` + fleetFile + `"
+  content = "${join(" ", keys(fleet.hosts))}\n"
+}
+`,
+			"fleet.hcl": "group \"all\" {\n  config = [\"./c\"]\n  vars = { key = sensitive({ id = \"" + firstSecret + "\" }) }\n}\n" +
+				inContainer("db", h[0], "") + inContainer("web", h[1], ""),
+		})
+		fleet := filepath.Join(dir, "fleet.hcl")
+		quiet(t, 0, "validate", "-f", fleet)
+		has(t, quiet(t, 0, "hosts", "-f", fleet, "--on", "db"), "key = (sensitive)")
+		has(t, quiet(t, 0, "plan", "-f", fleet), `file.peer["db"]`, `file.peer["web"]`, "content: (sensitive)", "Fleet: 2 hosts to change.")
+		quiet(t, 0, "plan", "-f", fleet, "--json")
+		has(t, quiet(t, 0, "apply", "-f", fleet, "--yes"), "Fleet: 2 hosts applied.")
+		for i, peer := range []string{"web", "db"} {
+			if got, want := h[i].sh("cat "+fleetFile+"-"+peer+" "+fleetFile), firstSecret+" of "+peer+"\ndb web\n"; got != want {
+				t.Fatalf("host %d: %q, want %q", i, got, want)
+			}
+		}
+		has(t, quiet(t, 0, "plan", "-f", fleet, "--detailed-exitcode"), "No changes")
+		h[0].sh("echo by hand > " + fleetFile)
+		has(t, quiet(t, 0, "plan", "-f", fleet), "-by hand", "+db web")
 	})
 }

@@ -56,8 +56,10 @@ type Engine struct {
 	// elsewhere are the types that do not work on this system. A run has them
 	// here, not in Registry, so nothing is asked of them.
 	elsewhere resource.Registry
-	// texts are the sensitive ones of a run, which nothing it says has.
+	// texts are the sensitive ones of a run, which nothing it says has, and
+	// given are the resources of its config by address (setTexts).
 	texts *secret.Texts
+	given map[string]graph.Resource
 }
 
 func (e *Engine) emit(ev Event) {
@@ -104,7 +106,7 @@ func (e *Engine) Plan(ctx context.Context, g *graph.Graph) (_ *Plan, err error) 
 		return nil, err
 	}
 	defer end()
-	e.texts = secretTexts(g, st)
+	e.setTexts(g, st)
 	defer func() { err = e.said(err) }()
 	var current string
 	pl, err := e.plan(e.newCtx(ctx, &current), g, st)
@@ -151,7 +153,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		return nil, err
 	}
 	defer end()
-	e.texts = secretTexts(g, st)
+	e.setTexts(g, st)
 	defer func() { err = e.said(err) }()
 	var current string
 	c := e.newCtx(ctx, &current)

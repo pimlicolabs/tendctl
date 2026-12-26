@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"strconv"
@@ -32,6 +33,12 @@ type Texts struct {
 	// find has each text in the forms that it is printed in, and so has has.
 	find []string
 	has  map[string]bool
+	// lines are parts of texts: a line of one with several, and what is right of
+	// a =. One of them can be a plain word, which says nothing where the config
+	// has it in clear: Except leaves those out. Each has its forms.
+	lines map[string][]string
+	// clear has the lines of what Except was given.
+	clear map[string]bool
 	// names maps whole texts, such as the ID of a resource, to what is printed
 	// in their place.
 	names [][2]string
@@ -44,17 +51,52 @@ func New(texts ...string) *Texts {
 	t.Add(texts...)
 	for _, text := range texts {
 		t.Add(urlParts(strings.TrimSpace(text))...)
-		t.Add(assigned(text)...)
+		for _, value := range assigned(text) {
+			t.addLine(value)
+		}
 		if !strings.Contains(strings.TrimSpace(text), "\n") {
 			continue
 		}
 		for line := range strings.Lines(text) {
-			if line = strings.TrimSpace(line); len(line) >= minLine {
-				t.Add(line)
-			}
+			t.addLine(strings.TrimSpace(line))
 		}
 	}
 	return t
+}
+
+func (t *Texts) addLine(text string) {
+	if len(text) < minLine || t.lines[text] != nil {
+		return
+	}
+	if t.lines == nil {
+		t.lines = map[string][]string{}
+	}
+	t.lines[text] = slices.Compact(slices.Sorted(slices.Values(forms(text))))
+}
+
+// Except returns t without the lines that spec, a JSON object, has in clear: in
+// a text or a key that is in none of the sensitive attributes. A text with a whole
+// sensitive one in it does not count: that is still a secret, and so are its lines.
+func (t *Texts) Except(spec json.RawMessage, sensitive []string) *Texts {
+	if t == nil || len(t.lines) == 0 {
+		return t
+	}
+	m, _ := decode(spec).(map[string]any)
+	for _, name := range sensitive {
+		delete(m, name)
+	}
+	out := *t
+	out.lines, out.clear = maps.Clone(t.lines), map[string]bool{}
+	each(m, func(clear string) {
+		if t.Whole(clear) {
+			return
+		}
+		for line := range strings.Lines(clear) {
+			out.clear[strings.TrimSpace(line)] = true
+		}
+		maps.DeleteFunc(out.lines, func(line string, _ []string) bool { return strings.Contains(clear, line) })
+	})
+	return &out
 }
 
 // Add makes t find texts too, but not their lines: such as a script in which
@@ -177,16 +219,34 @@ func (t *Texts) Name(name, shown string) {
 	}
 }
 
-// In reports whether there is a sensitive text in s.
+// In reports whether there is a sensitive text in s, or a line of one.
 func (t *Texts) In(s string) bool {
+	if t.Whole(s) {
+		return true
+	}
+	if t != nil {
+		for _, forms := range t.lines {
+			if slices.ContainsFunc(forms, func(form string) bool { return strings.Contains(s, form) }) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Whole is In for whole texts: one line of a text says nothing.
+func (t *Texts) Whole(s string) bool {
 	return t != nil && slices.ContainsFunc(t.find, func(text string) bool { return strings.Contains(s, text) })
 }
 
-// InDiff reports whether there is a sensitive text in d, a unified diff, which
-// has a character before each line of a text.
-func (t *Texts) InDiff(d string) bool {
-	if t == nil || len(t.find) == 0 {
-		return false
+// Diff returns d, a unified diff, which has a character before each line of a
+// text, as it can be shown: not at all when there is a sensitive text in it. When
+// there is a line of one, the rest of that text can be next to it, changed or
+// written in another way: then only the lines that Except found in clear show,
+// and Shown is in the place of each other one.
+func (t *Texts) Diff(d string) (shown string, ok bool) {
+	if t == nil {
+		return d, true
 	}
 	// The lines of each side, as they follow each other in the file.
 	var old, new strings.Builder
@@ -198,7 +258,25 @@ func (t *Texts) InDiff(d string) bool {
 			new.WriteString(line[1:])
 		}
 	}
-	return t.In(d) || t.In(old.String()) || t.In(new.String())
+	if t.Whole(d) || t.Whole(old.String()) || t.Whole(new.String()) {
+		return "", false
+	}
+	if !t.In(d) {
+		return d, true
+	}
+	var out strings.Builder
+	lines := slices.Collect(strings.Lines(d))
+	for i, line := range lines {
+		// The path of the file is in two lines before the first "@@".
+		file := func(i int) bool {
+			return i >= 0 && i+2 < len(lines) && strings.HasPrefix(lines[i], "--- ") && lines[i+1] == "+++ "+lines[i][4:] && strings.HasPrefix(lines[i+2], "@@ ")
+		}
+		if text := strings.TrimSpace(line[1:]); strings.Contains(" +-", line[:1]) && text != "" && !t.clear[text] && !file(i) && !file(i-1) {
+			line = line[:1] + Shown + "\n"
+		}
+		out.WriteString(line)
+	}
+	return out.String(), true
 }
 
 // Hide returns s with Shown in the place of each sensitive text, and with what is
@@ -228,6 +306,11 @@ func (t *Texts) Hide(s string) string {
 	}
 	for _, text := range t.find {
 		find(text, Shown)
+	}
+	for _, forms := range t.lines {
+		for _, form := range forms {
+			find(form, Shown)
+		}
 	}
 	if len(spans) == 0 {
 		return s

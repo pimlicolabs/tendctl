@@ -120,6 +120,23 @@ func (e *Engine) hidesOutputOf(types resource.Registry, g *graph.Graph, st *stat
 		slices.ContainsFunc(append(allRecords(st), st.Forgotten...), func(rec *state.Record) bool { return holds(rec.Type, rec.Spec, rec.Sensitive) }))
 }
 
+func (e *Engine) setTexts(g *graph.Graph, st *state.State) {
+	e.texts, e.given = secretTexts(g, st), map[string]graph.Resource{}
+	for _, r := range g.Resources {
+		e.given[r.Address()] = r
+	}
+}
+
+// textsFor returns the texts to hide in what the plan says of the resource at
+// addr. The mark on a value of the config decides what is hidden, so a line that
+// the resource has in a value without one, such as "[global]", shows there, also
+// when a sensitive text has that line too. Elsewhere it can be what a host has of
+// that text, which no mark tells.
+func (e *Engine) textsFor(addr string) *secret.Texts {
+	r := e.given[addr]
+	return e.texts.Except(r.Spec, r.Sensitive)
+}
+
 // SecretTexts returns the sensitive texts of a config.
 func SecretTexts(g *graph.Graph) *secret.Texts { return secretTexts(g, &state.State{}) }
 
@@ -199,13 +216,13 @@ func (e *Engine) printed(c *resource.Ctx, it *item, text string, clear bool) str
 	return strings.Join(lines, "\n")
 }
 
-// nameHidden makes e's texts show id, that of a resource of type t, without what
-// is sensitive in its spec. An address has nothing of that.
-func (e *Engine) nameHidden(t *resource.Type, spec json.RawMessage, sensitive []string, id string) {
+// nameHidden makes e's texts show id, that of a resource of type t at addr,
+// without what is sensitive in its spec. An address has nothing of that.
+func (e *Engine) nameHidden(t *resource.Type, addr string, spec json.RawMessage, sensitive []string, id string) {
 	if t.KnownByAddress() {
 		return
 	}
-	e.texts.Name(id, t.ShownID(spec, sensitive, id, e.texts.Hide))
+	e.texts.Name(id, t.ShownID(spec, sensitive, id, e.textsFor(addr).Hide))
 }
 
 // nameRecords is nameHidden for what the state has.
@@ -213,7 +230,7 @@ func (e *Engine) nameRecords(g *graph.Graph, st *state.State) {
 	now := sensitiveNow(g)
 	for _, rec := range append(allRecords(st), st.Forgotten...) {
 		if t, ok := e.Registry[rec.Type]; ok {
-			e.nameHidden(t, rec.Spec, slices.Concat(rec.Sensitive, now[rec.Address]), rec.ID)
+			e.nameHidden(t, rec.Address, rec.Spec, slices.Concat(rec.Sensitive, now[rec.Address]), rec.ID)
 		}
 	}
 }
@@ -222,7 +239,7 @@ func (e *Engine) nameRecords(g *graph.Graph, st *state.State) {
 // config, without the text of a file that is hidden. One that nameRecords knows
 // another text for is as it is: hide puts that there.
 func (e *Engine) shownRecord(c *resource.Ctx, t *resource.Type, rec *state.Record) string {
-	if e.texts.Hide(rec.ID) != rec.ID {
+	if e.textsFor(rec.Address).Hide(rec.ID) != rec.ID {
 		return rec.ID
 	}
 	return t.ConcealID(c, rec)
@@ -253,12 +270,12 @@ func (e *Engine) hide(c *resource.Ctx, pl *planned, st *state.State) error {
 		if id == addr {
 			return id
 		}
-		return e.texts.Hide(id)
+		return e.textsFor(addr).Hide(id)
 	}
 	hideDiff := func(addr string, ds []FieldDiff) error {
-		h := holders[addr]
+		h, texts := holders[addr], e.textsFor(addr)
 		for i, d := range ds { // which no step of an apply reads
-			if !e.hidesAttr(h.typ, h.sensitive, d) {
+			if !hidesAttr(texts, h.typ, h.sensitive, d) {
 				continue
 			}
 			for _, v := range []*any{&ds[i].Old, &ds[i].New} {
@@ -288,17 +305,20 @@ func (e *Engine) hide(c *resource.Ctx, pl *planned, st *state.State) error {
 		if err := hideDiff(ch.Address, ch.Diff); err != nil {
 			return err
 		}
-		texts := func() []string { return append([]string{ch.ID, ch.OldID, ch.TextDiff}, ch.Takes...) }
-		was := texts()
-		ch.ID, ch.OldID = hideID(ch.Address, ch.ID), e.texts.Hide(ch.OldID)
+		said := func() []string { return append([]string{ch.ID, ch.OldID, ch.TextDiff}, ch.Takes...) }
+		was, texts := said(), e.textsFor(ch.Address)
+		ch.ID, ch.OldID = hideID(ch.Address, ch.ID), texts.Hide(ch.OldID)
 		ch.Takes = slices.Clone(ch.Takes)
 		for j, s := range ch.Takes {
 			ch.Takes[j] = e.texts.Hide(s)
 		}
-		if ch.TextDiff != "" && (len(holders[ch.Address].sensitive) > 0 || e.texts.InDiff(ch.TextDiff)) {
-			ch.TextDiff, ch.Sensitive = "", true
+		if ch.TextDiff != "" {
+			var ok bool
+			if ch.TextDiff, ok = texts.Diff(ch.TextDiff); !ok || len(holders[ch.Address].sensitive) > 0 {
+				ch.TextDiff, ch.Sensitive = "", true
+			}
 		}
-		if !slices.Equal(was, texts()) {
+		if !slices.Equal(was, said()) {
 			raw, err := json.Marshal(was)
 			if err != nil {
 				return err
@@ -323,8 +343,8 @@ func (e *Engine) hide(c *resource.Ctx, pl *planned, st *state.State) error {
 // these sensitive attributes. What a type observes under a name of its own, such
 // as the lines of a file, can be made of any of them. A number or a bool there is
 // not: it counts or states something.
-func (e *Engine) hidesAttr(t *resource.Type, sensitive []string, d FieldDiff) bool {
-	if e.texts.InValue(d.Old) || e.texts.InValue(d.New) {
+func hidesAttr(texts *secret.Texts, t *resource.Type, sensitive []string, d FieldDiff) bool {
+	if texts.InValue(d.Old) || texts.InValue(d.New) {
 		return true
 	}
 	if len(sensitive) == 0 || slices.Contains(sensitive, d.Attr) {

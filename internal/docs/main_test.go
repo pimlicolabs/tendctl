@@ -123,6 +123,29 @@ func TestExamples(t *testing.T) {
 	}
 }
 
+// TestNotes loads the configs in the notes, each of which is for a type.
+func TestNotes(t *testing.T) {
+	types, err := docTypes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes, err := sources.ReadDir("notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range notes {
+		typ := strings.TrimSuffix(n.Name(), ".mdx")
+		if !slices.ContainsFunc(types, func(d docType) bool { return d.Name == typ }) {
+			t.Errorf("notes/%s has no resource type", n.Name())
+		}
+		for _, m := range fence.FindAllStringSubmatch(note(typ), -1) {
+			if m[2] == "hcl" {
+				load(t, "main.hcl", m[4], nil)
+			}
+		}
+	}
+}
+
 // fence matches a fenced block, which may be indented in a list: its language,
 // the file that its title names and its text.
 var fence = regexp.MustCompile("(?ms)^( *)```(\\w+)(?: title=\"([^\"]*)\")?[^\n]*\n(.*?)^ *```$")
