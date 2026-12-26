@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"cmp"
 	"context"
 	"path"
 	"slices"
@@ -12,7 +13,8 @@ import (
 )
 
 // gemRuby installs Ruby, with gem, outside tend: the RHEL family's ruby
-// only recommends rubygems. It stays installed on a shared host.
+// only recommends rubygems. It stays installed on a shared host. The Mac's is
+// Apple's.
 func gemRuby(h *host) {
 	h.t.Helper()
 	if h.root("command -v gem").Run() == nil {
@@ -31,6 +33,10 @@ func gemRuby(h *host) {
 // does not pull in.
 func gemBuild(h *host) {
 	h.t.Helper()
+	if h.mac {
+		h.sh("make --version && cc --version") // of the Command Line Tools
+		return
+	}
 	if h.family == "debian" {
 		h.install("ruby", "ruby-dev", "libc6-dev", "gcc", "make")
 	} else {
@@ -51,16 +57,86 @@ func gemUserDir(h *host, user string) string {
 	return h.as(user, `ruby -e 'print Gem.user_dir'`)
 }
 
-// gemBy runs gem as root on the host, as a person would, in dir with the
-// commands in /usr/local/bin: "install" or "uninstall" and its arguments.
-func gemBy(h *host, dir, sub, args string) string {
-	flags := " --no-user-install --install-dir " + dir + " --bindir /usr/local/bin"
+// gemScope is where a test installs, for user or, when that is "", for every
+// user, and run runs a command as them.
+type gemScope struct {
+	user, dir, bin string
+	run            func(cmd string) string
+}
+
+// gemScopeOf is the scope of user, "" for every user.
+func gemScopeOf(h *host, user string) gemScope {
+	h.t.Helper()
+	if user == "" {
+		return gemScope{"", gemDir(h), "/usr/local/bin", h.sh}
+	}
+	return gemScope{user, gemUserDir(h, user), h.home(user) + "/.local/bin", func(cmd string) string {
+		h.t.Helper()
+		return h.as(user, cmd)
+	}}
+}
+
+// gemMain is the scope that most tests use: every user, but on the Mac one that
+// the test makes, whose files go with them. What a test installs for every user
+// there would be in directories that are not the tests'.
+func gemMain(h *host) gemScope {
+	h.t.Helper()
+	gemRuby(h)
+	if !h.mac {
+		return gemScopeOf(h, "")
+	}
+	h.user("tend-tester")
+	return gemScopeOf(h, "tend-tester")
+}
+
+// gemUsers are the scopes that a test goes through: every user, but on the Mac
+// (gemMain), and tend-tester.
+func gemUsers(h *host) []string {
+	if h.mac {
+		return []string{"tend-tester"}
+	}
+	return []string{"", "tend-tester"}
+}
+
+// id is the ID of the gem_package for gem in s.
+func (s gemScope) id(gem string) string {
+	if s.user != "" {
+		gem += " (user " + s.user + ")"
+	}
+	return gem
+}
+
+// pkg is a gem_package called addr for name at version in s.
+func (s gemScope) pkg(addr, name, version, more string) string {
+	return `
+gem_package "` + addr + `" {
+  name    = "` + name + `"
+  version = "` + version + `"
+  user    = "` + s.user + `"
+` + more + `
+}`
+}
+
+// gist is a gem_package for gist at version in s.
+func (s gemScope) gist(h *host, version string) *graph.Graph {
+	h.t.Helper()
+	return h.graph(s.pkg("gist", "gist", version, ""))
+}
+
+// by is a command for root that runs gem as the user of s, as a person would:
+// "install" or "uninstall" and its arguments.
+func (s gemScope) by(sub, args string) string {
+	flags := " --no-user-install --install-dir " + s.dir + " --bindir " + s.bin
 	if sub == "install" {
 		flags += " --no-document"
 	} else {
 		flags += " --executables --all --ignore-dependencies"
 	}
-	return "cd / && gem " + sub + flags + " " + args + " >/dev/null 2>&1"
+	cmd := "cd / && gem " + sub + flags + " " + args + " >/dev/null 2>&1"
+	if s.user != "" {
+		cmd = "su -l " + s.user + " -c " + quote("mkdir -p "+s.bin+" && "+cmd)
+	}
+	return cmd
 }
 
 // gemHas reports whether the spec of name at version is in dir.
@@ -89,16 +165,6 @@ func gemLabels(h *host, paths ...string) {
 // gemExtDir prints the extension directory of the copy of bcrypt 3.1.20
 // in the directory that follows it.
 const gemExtDir = `ruby -e 'print Gem::Specification.find_all_by_name("bcrypt", "3.1.20").find { |s| s.base_dir == ARGV[0] }.extension_dir' -- `
-
-// gemGist is a gem_package for gist at version, for every user.
-func gemGist(h *host, version string) *graph.Graph {
-	h.t.Helper()
-	return h.graph(`
-gem_package "gist" {
-  name    = "gist"
-  version = "` + version + `"
-}`)
-}
 
 // gemApply plans and applies g, and returns what the resources logged
 // and the apply's error.
@@ -136,64 +202,63 @@ func gemDrift(h *host, p *engine.Plan, id string, want ...string) {
 }
 
 func TestGemPackageLifecycle(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
-		gemRuby(h)
-		dir := gemDir(h)
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
+		s := gemMain(h)
 
-		if got := summary(h.apply(gemGist(h, "5.1.0"))); got != "gem_package.gist:create" {
+		if got := summary(h.apply(s.gist(h, "5.1.0"))); got != "gem_package.gist:create" {
 			t.Fatalf("got %s", got)
 		}
 		// Commands run by their path: EL's sudo leaves /usr/local/bin out
 		// of PATH on a droplet.
-		if got := h.sh("/usr/local/bin/gist --version"); got != "gist v5.1.0\n" || !gemHas(h, dir, "gist", "5.1.0") {
+		if got := s.run(s.bin + "/gist --version"); got != "gist v5.1.0\n" || !gemHas(h, s.dir, "gist", "5.1.0") {
 			t.Fatalf("gist --version: %q", got)
 		}
-		gemLabels(h, dir+"/gems/gist-5.1.0", dir+"/specifications/gist-5.1.0.gemspec", "/usr/local/bin/gist")
+		gemLabels(h, s.dir+"/gems/gist-5.1.0", s.dir+"/specifications/gist-5.1.0.gemspec", s.bin+"/gist")
 
 		// Another version is another resource: installed, then the old
 		// one uninstalled.
-		if got := summary(h.apply(gemGist(h, "6.0.0"))); got != "gem_package.gist:replace" {
+		if got := summary(h.apply(s.gist(h, "6.0.0"))); got != "gem_package.gist:replace" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("/usr/local/bin/gist --version"); got != "gist v6.0.0\n" || gemHas(h, dir, "gist", "5.1.0") || !gemHas(h, dir, "gist", "6.0.0") {
-			t.Fatalf("gist --version: %q, %s", got, h.sh("ls "+dir+"/specifications"))
+		if got := s.run(s.bin + "/gist --version"); got != "gist v6.0.0\n" || gemHas(h, s.dir, "gist", "5.1.0") || !gemHas(h, s.dir, "gist", "6.0.0") {
+			t.Fatalf("gist --version: %q, %s", got, h.sh("ls "+s.dir+"/specifications"))
 		}
 
 		// A command removed by hand is a problem, and the apply puts it back.
-		h.sh("rm /usr/local/bin/gist")
-		gemDrift(h, h.plan(gemGist(h, "6.0.0")), "gist 6.0.0", "/usr/local/bin/gist is missing")
-		h.apply(gemGist(h, "6.0.0"))
-		if got := h.sh("/usr/local/bin/gist --version"); got != "gist v6.0.0\n" {
+		h.sh("rm " + s.bin + "/gist")
+		gemDrift(h, h.plan(s.gist(h, "6.0.0")), s.id("gist 6.0.0"), s.bin+"/gist is missing")
+		h.apply(s.gist(h, "6.0.0"))
+		if got := s.run(s.bin + "/gist --version"); got != "gist v6.0.0\n" {
 			t.Fatalf("gist --version: %q", got)
 		}
 
 		// So is a command edited by hand so that it no longer loads gist.
-		h.sh(`sed -i "s/('gist', 'gist', version)/('gist', 'gist', '>= 0')/" /usr/local/bin/gist`)
-		gemDrift(h, h.plan(gemGist(h, "6.0.0")), "gist 6.0.0", "/usr/local/bin/gist is not gist's command")
-		h.apply(gemGist(h, "6.0.0"))
-		if got := h.sh("/usr/local/bin/gist --version"); got != "gist v6.0.0\n" {
+		h.sh(`sed -i "s/('gist', 'gist', version)/('gist', 'gist', '>= 0')/" ` + s.bin + "/gist")
+		gemDrift(h, h.plan(s.gist(h, "6.0.0")), s.id("gist 6.0.0"), s.bin+"/gist is not gist's command")
+		h.apply(s.gist(h, "6.0.0"))
+		if got := s.run(s.bin + "/gist --version"); got != "gist v6.0.0\n" {
 			t.Fatalf("gist --version: %q", got)
 		}
 
 		// So are its files deleted by hand: the command no longer runs.
-		h.sh("rm -rf " + dir + "/gems/gist-6.0.0")
-		if h.root("/usr/local/bin/gist --version").Run() == nil {
-			t.Fatal("gist runs without its files")
+		h.sh("rm -rf " + s.dir + "/gems/gist-6.0.0")
+		if out, err := h.try("su -l " + cmp.Or(s.user, "root") + " -c " + quote(s.bin+"/gist --version")); err == nil {
+			t.Fatalf("gist runs without its files: %s", out)
 		}
-		gemDrift(h, h.plan(gemGist(h, "6.0.0")), "gist 6.0.0", dir+"/gems/gist-6.0.0 is missing")
-		h.apply(gemGist(h, "6.0.0"))
-		if got := h.sh("/usr/local/bin/gist --version"); got != "gist v6.0.0\n" {
+		gemDrift(h, h.plan(s.gist(h, "6.0.0")), s.id("gist 6.0.0"), s.dir+"/gems/gist-6.0.0 is missing")
+		h.apply(s.gist(h, "6.0.0"))
+		if got := s.run(s.bin + "/gist --version"); got != "gist v6.0.0\n" {
 			t.Fatalf("gist --version: %q", got)
 		}
 
 		// Uninstalled by hand, it is gone, and the apply installs it.
-		h.sh(gemBy(h, dir, "uninstall", "-v 6.0.0 gist"))
-		p := h.plan(gemGist(h, "6.0.0"))
+		h.sh(s.by("uninstall", "-v 6.0.0 gist"))
+		p := h.plan(s.gist(h, "6.0.0"))
 		if len(p.Drift) != 1 || !p.Drift[0].Gone || summary(p) != "gem_package.gist:create" {
 			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
 		}
-		h.apply(gemGist(h, "6.0.0"))
-		if got := h.sh("/usr/local/bin/gist --version"); got != "gist v6.0.0\n" {
+		h.apply(s.gist(h, "6.0.0"))
+		if got := s.run(s.bin + "/gist --version"); got != "gist v6.0.0\n" {
 			t.Fatalf("gist --version: %q", got)
 		}
 
@@ -201,35 +266,36 @@ func TestGemPackageLifecycle(t *testing.T) {
 		if got := summary(h.apply(h.graph(""))); got != "gem_package.gist:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if gemHas(h, dir, "gist", "6.0.0") || gemPresent(h, "/usr/local/bin/gist") {
+		if gemHas(h, s.dir, "gist", "6.0.0") || gemPresent(h, s.bin+"/gist") {
 			t.Fatal("gist is left")
 		}
 	})
 }
 
 func TestGemPackageForAUser(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		gemRuby(h)
-		h.user("tester")
-		dir := gemUserDir(h, "tester")
-		if !strings.HasPrefix(dir, "/home/tester/") {
+		h.user("tend-tester")
+		dir := gemUserDir(h, "tend-tester")
+		if !strings.HasPrefix(dir, h.home("tend-tester")+"/") {
 			t.Fatalf("tester's gem directory: %q", dir)
 		}
-		const bin = "/home/tester/.local/bin"
+		bin := h.home("tend-tester") + "/.local/bin"
 		cfg := h.graph(`
 gem_package "gist" {
   name    = "gist"
   version = "5.1.0"
-  user    = "tester"
+  user    = "tend-tester"
 }`)
 		if got := summary(h.apply(cfg)); got != "gem_package.gist:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("stat -c %U " + bin + " " + bin + "/gist " + dir + "/specifications/gist-5.1.0.gemspec " + dir + "/gems/gist-5.1.0 | sort -u"); got != "tester\n" {
+		if got := h.sh("stat -c %U " + bin + " " + bin + "/gist " + dir + "/specifications/gist-5.1.0.gemspec " + dir + "/gems/gist-5.1.0 | sort -u"); got != "tend-tester\n" {
 			t.Fatalf("owners: %q", got)
 		}
-		// tester's login shell, bash, has ~/.local/bin on PATH.
-		if got := h.sh("su -l tester -c 'command -v gist; gist --version'"); got != bin+"/gist\ngist v5.1.0\n" {
+		// tester's login shell, bash, has ~/.local/bin on PATH. A Mac's does not.
+		path := map[bool]string{true: "PATH=~/.local/bin:$PATH; "}[h.mac]
+		if got := h.sh("su -l tend-tester -c '" + path + "command -v gist; gist --version'"); got != bin+"/gist\ngist v5.1.0\n" {
 			t.Fatalf("gist in tester's login shell: %q", got)
 		}
 		if gemPresent(h, "/usr/local/bin/gist") || gemHas(h, gemDir(h), "gist", "5.1.0") {
@@ -238,9 +304,9 @@ gem_package "gist" {
 
 		// A command removed by hand is a problem; the apply puts it back.
 		h.sh("rm " + bin + "/gist")
-		gemDrift(h, h.plan(cfg), "gist 5.1.0 (user tester)", bin+"/gist is missing")
+		gemDrift(h, h.plan(cfg), "gist 5.1.0 (user tend-tester)", bin+"/gist is missing")
 		h.apply(cfg)
-		if got := h.sh("stat -c %U " + bin + "/gist"); got != "tester\n" {
+		if got := h.sh("stat -c %U " + bin + "/gist"); got != "tend-tester\n" {
 			t.Fatalf("owner: %q", got)
 		}
 
@@ -249,57 +315,59 @@ gem_package "gist" {
 			t.Fatalf("got %s", got)
 		}
 		if gemHas(h, dir, "gist", "5.1.0") || gemPresent(h, bin+"/gist") || !h.exists(bin) {
-			t.Fatal(h.sh("ls -lR /home/tester/.local"))
+			t.Fatal(h.sh("ls -lR " + h.home("tend-tester") + "/.local"))
 		}
 	})
 }
 
 func TestGemPackageAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		gemRuby(h)
-		dir := gemDir(h)
-		h.fixture(gemBy(h, dir, "install", "-v 5.1.0 gist"), gemBy(h, dir, "uninstall", "-v 5.1.0 gist")+"; true")
-		spec := dir + "/specifications/gist-5.1.0.gemspec"
-		before := h.sh("stat -c '%i %Y' " + spec + " /usr/local/bin/gist")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		s := gemMain(h)
+		h.fixture(s.by("install", "-v 5.1.0 gist"), s.by("uninstall", "-v 5.1.0 gist")+"; true")
+		spec := s.dir + "/specifications/gist-5.1.0.gemspec"
+		before := h.sh("stat -c '%i %Y' " + spec + " " + s.bin + "/gist")
 
 		// Adopted as it is: nothing installed. forget leaves it.
-		if got := summary(h.apply(gemGist(h, "5.1.0"))); got != "gem_package.gist:create(adopt)" {
+		if got := summary(h.apply(s.gist(h, "5.1.0"))); got != "gem_package.gist:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
 		h.undecided(h.graph(""), "gem_package.gist")
 		h.apply(h.graph(removed("gem_package.gist", "forget")))
-		if after := h.sh("stat -c '%i %Y' " + spec + " /usr/local/bin/gist"); after != before {
+		if after := h.sh("stat -c '%i %Y' " + spec + " " + s.bin + "/gist"); after != before {
 			t.Fatalf("changed: %q, was %q", after, before)
 		}
 
 		// Another version replaces it, which needs a decision too.
-		h.apply(gemGist(h, "5.1.0"))
-		h.undecided(gemGist(h, "6.0.0"), "gem_package.gist")
+		h.apply(s.gist(h, "5.1.0"))
+		h.undecided(s.gist(h, "6.0.0"), "gem_package.gist")
 		if got := summary(h.apply(h.graph(`
 gem_package "gist" {
   name    = "gist"
   version = "6.0.0"
+  user    = "` + s.user + `"
   lifecycle {
     on_remove = "delete"
   }
 }`))); got != "gem_package.gist:replace" {
 			t.Fatalf("got %s", got)
 		}
-		if gemHas(h, dir, "gist", "5.1.0") || h.sh("/usr/local/bin/gist --version") != "gist v6.0.0\n" {
-			t.Fatal(h.sh("ls " + dir + "/specifications"))
+		if gemHas(h, s.dir, "gist", "5.1.0") || s.run(s.bin+"/gist --version") != "gist v6.0.0\n" {
+			t.Fatal(h.sh("ls " + s.dir + "/specifications"))
 		}
 		if got := summary(h.apply(h.graph(""))); got != "gem_package.gist:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if gemHas(h, dir, "gist", "6.0.0") || gemPresent(h, "/usr/local/bin/gist") {
+		if gemHas(h, s.dir, "gist", "6.0.0") || gemPresent(h, s.bin+"/gist") {
 			t.Fatal("gist is left")
 		}
 
 		// A version Ruby itself provides is adopted, for every user and for
 		// one: nothing is installed, and delete leaves it.
-		h.user("tester")
-		json := h.sh(`ruby -e 'print Gem::Specification.find_all_by_name("json").find { |s| s.base_dir != ARGV[0] }.version' -- ` + dir)
-		for _, user := range []string{"", "tester"} {
+		if !h.mac {
+			h.user("tend-tester")
+		}
+		json := h.sh(`ruby -e 'print Gem::Specification.find_all_by_name("json").find { |s| s.base_dir != ARGV[0] }.version' -- ` + s.dir)
+		for _, user := range []string{"", "tend-tester"} {
 			if got := summary(h.apply(h.graph(`
 gem_package "json" {
   name    = "json"
@@ -312,7 +380,7 @@ gem_package "json" {
 			if err != nil || !slices.Contains(logs, "keeping json "+json+": it belongs to Ruby or the distribution") {
 				t.Fatalf("%v; logs: %q", err, logs)
 			}
-			if gemHas(h, dir, "json", json) || gemHas(h, gemUserDir(h, "tester"), "json", json) {
+			if gemHas(h, s.dir, "json", json) || gemHas(h, gemUserDir(h, "tend-tester"), "json", json) {
 				t.Fatalf("json %s installed", json)
 			}
 			if got := h.sh(`ruby -e 'gem "json", ARGV[0]; require "json"; print JSON::VERSION' -- ` + json); got != json {
@@ -323,41 +391,29 @@ gem_package "json" {
 }
 
 func TestGemPackageTwoVersions(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		gemRuby(h)
-		dir := gemDir(h)
-		both := h.graph(`
-gem_package "old" {
-  name    = "gist"
-  version = "5.1.0"
-}
-gem_package "new" {
-  name    = "gist"
-  version = "6.0.0"
-}`)
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		s := gemMain(h)
+		old := s.pkg("old", "gist", "5.1.0", "")
+		both := h.graph(old + s.pkg("new", "gist", "6.0.0", ""))
 		if got := summary(h.apply(both)); got != "gem_package.new:create gem_package.old:create" && got != "gem_package.old:create gem_package.new:create" {
 			t.Fatalf("got %s", got)
 		}
 		// The command runs the highest version, or the one asked for.
-		if got := h.sh("/usr/local/bin/gist --version; /usr/local/bin/gist _5.1.0_ --version"); got != "gist v6.0.0\ngist v5.1.0\n" {
+		if got := s.run(s.bin + "/gist --version; " + s.bin + "/gist _5.1.0_ --version"); got != "gist v6.0.0\ngist v5.1.0\n" {
 			t.Fatalf("gist --version: %q", got)
 		}
 
 		// Removing 6.0.0 keeps the command, which then runs 5.1.0.
-		if got := summary(h.apply(h.graph(`
-gem_package "old" {
-  name    = "gist"
-  version = "5.1.0"
-}`))); got != "gem_package.new:delete" {
+		if got := summary(h.apply(h.graph(old))); got != "gem_package.new:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("/usr/local/bin/gist --version"); got != "gist v5.1.0\n" || gemHas(h, dir, "gist", "6.0.0") {
+		if got := s.run(s.bin + "/gist --version"); got != "gist v5.1.0\n" || gemHas(h, s.dir, "gist", "6.0.0") {
 			t.Fatalf("gist --version: %q", got)
 		}
 		if got := summary(h.apply(h.graph(""))); got != "gem_package.old:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if gemHas(h, dir, "gist", "5.1.0") || gemPresent(h, "/usr/local/bin/gist") {
+		if gemHas(h, s.dir, "gist", "5.1.0") || gemPresent(h, s.bin+"/gist") {
 			t.Fatal("gist is left")
 		}
 	})
@@ -366,9 +422,8 @@ gem_package "old" {
 const gemFiles = "/var/tmp/tend-gem"
 
 func TestGemPackageSource(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		gemRuby(h)
-		dir := gemDir(h)
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		s := gemMain(h)
 		h.fixture("mkdir -p "+gemFiles+" && cd "+gemFiles+" && gem fetch gist -v 5.1.0 >/dev/null 2>&1 && test -s gist-5.1.0.gem", "rm -rf "+gemFiles)
 		const source = gemFiles + "/gist-5.1.0.gem"
 		cfg := func(build string) *graph.Graph {
@@ -380,6 +435,7 @@ file "build" {
 gem_package "gist" {
   name         = "gist"
   version      = "5.1.0"
+  user         = "` + s.user + `"
   source       = "` + source + `"
   triggered_by = [file.build]
 }`)
@@ -388,13 +444,13 @@ gem_package "gist" {
 		if got := summary(h.apply(cfg("1"))); got != "file.build:create gem_package.gist:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("/usr/local/bin/gist --version"); got != "gist v5.1.0\n" || !gemHas(h, dir, "gist", "5.1.0") {
+		if got := s.run(s.bin + "/gist --version"); got != "gist v5.1.0\n" || !gemHas(h, s.dir, "gist", "5.1.0") {
 			t.Fatalf("gist --version: %q", got)
 		}
 
 		// A change in triggered_by installs the file again: what was changed
 		// in the installed gem comes back.
-		lib := dir + "/gems/gist-5.1.0/lib/gist.rb"
+		lib := s.dir + "/gems/gist-5.1.0/lib/gist.rb"
 		h.sh("echo '# changed' >> " + lib)
 		if got := summary(h.apply(cfg("2"))); got != "file.build:update gem_package.gist:trigger" {
 			t.Fatalf("got %s", got)
@@ -406,7 +462,7 @@ gem_package "gist" {
 		if got := summary(h.apply(h.graph(""))); got != "file.build:delete gem_package.gist:delete" && got != "gem_package.gist:delete file.build:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if gemHas(h, dir, "gist", "5.1.0") || gemPresent(h, "/usr/local/bin/gist") {
+		if gemHas(h, s.dir, "gist", "5.1.0") || gemPresent(h, s.bin+"/gist") {
 			t.Fatal("gist is left")
 		}
 
@@ -416,17 +472,12 @@ gem_package "gist" {
 			{"gist", "6.0.0", "source " + source + " holds gist 5.1.0, not gist 6.0.0"},
 			{"other", "5.1.0", "source " + source + " holds gist 5.1.0, not other 5.1.0"},
 		} {
-			g := h.graph(`
-gem_package "gist" {
-  name    = "` + tc.name + `"
-  version = "` + tc.version + `"
-  source  = "` + source + `"
-}`)
+			g := h.graph(s.pkg("gist", tc.name, tc.version, `  source  = "`+source+`"`))
 			if _, err := gemApply(h, g); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %s", err, tc.want)
 			}
-			if gemHas(h, dir, "gist", "5.1.0") || gemHas(h, dir, "gist", "6.0.0") || gemPresent(h, "/usr/local/bin/gist") {
-				t.Fatal(h.sh("ls " + dir + "/specifications"))
+			if gemHas(h, s.dir, "gist", "5.1.0") || gemHas(h, s.dir, "gist", "6.0.0") || gemPresent(h, s.bin+"/gist") {
+				t.Fatal(h.sh("ls " + s.dir + "/specifications"))
 			}
 			if got := summary(h.plan(g)); got != "gem_package.gist:create" {
 				t.Fatalf("next plan: %s", got)
@@ -436,37 +487,48 @@ gem_package "gist" {
 }
 
 func TestGemPackageNativeExtensions(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		gemBuild(h)
-		h.user("tester")
-		cfg := h.graph(`
-gem_package "bcrypt" {
-  name    = "bcrypt"
-  version = "3.1.20"
-}
-gem_package "tester" {
-  name    = "bcrypt"
-  version = "3.1.20"
-  user    = "tester"
-}`)
+		h.user("tend-tester")
+		scopes := map[string]gemScope{"gem_package.tester": gemScopeOf(h, "tend-tester")}
+		if !h.mac {
+			scopes["gem_package.bcrypt"] = gemScopeOf(h, "")
+		}
+		src := ""
+		for addr, s := range scopes {
+			src += s.pkg(strings.TrimPrefix(addr, "gem_package."), "bcrypt", "3.1.20", "")
+		}
+		cfg := h.graph(src)
 		h.apply(cfg)
 		const works = `ruby -e 'require "bcrypt"; print BCrypt::Password.create("x").size'`
-		if h.sh(works) != "60" || h.as("tester", works) != "60" {
-			t.Fatal("bcrypt does not load")
+		loads := func() {
+			t.Helper()
+			for addr, s := range scopes {
+				if got := s.run(works); got != "60" {
+					t.Fatalf("%s: bcrypt does not load: %q", addr, got)
+				}
+			}
 		}
+		loads()
 		// Each copy's extension directory, as its owner sees it.
-		root := h.sh(gemExtDir + gemDir(h))
-		user := h.as("tester", gemExtDir+gemUserDir(h, "tester"))
-		if !strings.HasSuffix(root, "bcrypt-3.1.20") || !strings.HasPrefix(user, "/home/tester/") {
-			t.Fatalf("extension directories %q and %q", root, user)
+		ext := map[string]string{}
+		for addr, s := range scopes {
+			ext[addr] = s.run(gemExtDir + s.dir)
+			if !strings.HasSuffix(ext[addr], "bcrypt-3.1.20") || s.user != "" && !strings.HasPrefix(ext[addr], h.home(s.user)+"/") {
+				t.Fatalf("%s: extension directory %q", addr, ext[addr])
+			}
+			if s.user == "" {
+				gemLabels(h, ext[addr], s.dir+"/gems/bcrypt-3.1.20")
+			}
 		}
-		gemLabels(h, root, gemDir(h)+"/gems/bcrypt-3.1.20")
 
 		// Extensions whose build is not complete are a problem of each
 		// copy; the apply builds them again.
-		h.sh("rm " + root + "/gem.build_complete " + user + "/gem.build_complete")
+		for _, dir := range ext {
+			h.sh("rm " + dir + "/gem.build_complete")
+		}
 		p := h.plan(cfg)
-		if len(p.Drift) != 2 || len(p.Changes) != 2 {
+		if len(p.Drift) != len(scopes) || len(p.Changes) != len(scopes) {
 			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
 		}
 		for _, d := range p.Drift {
@@ -475,25 +537,32 @@ gem_package "tester" {
 			}
 		}
 		h.apply(cfg)
-		if h.sh(works) != "60" || h.as("tester", works) != "60" || !h.exists(root+"/gem.build_complete") {
-			t.Fatal("bcrypt does not load")
+		loads()
+		for addr, dir := range ext {
+			if !h.exists(dir + "/gem.build_complete") {
+				t.Fatalf("%s: extensions not built again", addr)
+			}
 		}
-		if got := summary(h.apply(h.graph(""))); got != "gem_package.bcrypt:delete gem_package.tester:delete" && got != "gem_package.tester:delete gem_package.bcrypt:delete" {
-			t.Fatalf("got %s", got)
+		if p := h.apply(h.graph("")); p.Count(engine.Delete) != len(scopes) || len(p.Changes) != len(scopes) {
+			t.Fatalf("got %s", summary(p))
 		}
-		if h.exists(root) || h.exists(user) {
-			t.Fatal("extensions are left")
+		for addr, dir := range ext {
+			if h.exists(dir) {
+				t.Fatalf("%s: extensions are left", addr)
+			}
 		}
 	})
 }
 
 // A reinstall that fails puts back the copy it replaced: gem deletes a
-// gem's files and extensions before it builds them again.
+// gem's files and extensions before it builds them again. (The test takes make
+// away, which the sealed system of a Mac does not allow, here and in
+// TestGemPackageFailedBuild.)
 func TestGemPackageFailedReinstall(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		gemBuild(h)
-		h.user("tester")
-		dir, udir := gemDir(h), gemUserDir(h, "tester")
+		h.user("tend-tester")
+		dir, udir := gemDir(h), gemUserDir(h, "tend-tester")
 		h.fixture("mkdir -p /var/tmp/tend-gem-build", "rm -rf /var/tmp/tend-gem-build")
 		// Each copy has its own trigger: an apply stops at its first error.
 		cfg := func(build, tbuild string) *graph.Graph {
@@ -514,13 +583,13 @@ gem_package "bcrypt" {
 gem_package "tester" {
   name         = "bcrypt"
   version      = "3.1.20"
-  user         = "tester"
+  user         = "tend-tester"
   triggered_by = [file.tbuild]
 }`)
 		}
 		h.apply(cfg("1", "1"))
 		const works = `ruby -e 'require "bcrypt"; print BCrypt::Password.create("x").size'`
-		if h.sh(works) != "60" || h.as("tester", works) != "60" {
+		if h.sh(works) != "60" || h.as("tend-tester", works) != "60" {
 			t.Fatal("bcrypt does not load")
 		}
 
@@ -545,14 +614,14 @@ gem_package "tester" {
 		if out, err := h.try(works); err != nil || out != "60" {
 			t.Fatalf("every user's bcrypt after the failed reinstall: %s", out)
 		}
-		if got := h.as("tester", works); got != "60" {
+		if got := h.as("tend-tester", works); got != "60" {
 			t.Fatalf("tester's bcrypt after the failed reinstall: %q", got)
 		}
 		if !gemHas(h, dir, "bcrypt", "3.1.20") || !gemHas(h, udir, "bcrypt", "3.1.20") {
 			t.Fatal("a spec is gone")
 		}
 		// Nothing waits aside (the rockylinux:8 image has no find).
-		ext, uext := path.Dir(h.sh(gemExtDir+dir)), path.Dir(h.as("tester", gemExtDir+udir))
+		ext, uext := path.Dir(h.sh(gemExtDir+dir)), path.Dir(h.as("tend-tester", gemExtDir+udir))
 		dirs := strings.Join([]string{dir + "/gems", dir + "/specifications", ext, udir + "/gems", udir + "/specifications", uext}, " ")
 		h.sh("ls -d " + dirs)
 		if got := h.sh("ls -a " + dirs + " | grep tend-replaced || true"); got != "" {
@@ -562,7 +631,7 @@ gem_package "tester" {
 		// With make back, it converges.
 		h.sh("mv " + make + ".tend-off " + make)
 		h.apply(cfg("3", "3"))
-		if h.sh(works) != "60" || h.as("tester", works) != "60" {
+		if h.sh(works) != "60" || h.as("tend-tester", works) != "60" {
 			t.Fatal("bcrypt does not load")
 		}
 	})
@@ -606,10 +675,11 @@ gem_package "root" {
 // A user whose home is reached through a link: RubyGems resolves the link
 // in its own paths, not in Gem.user_dir.
 func TestGemPackageLinkedHome(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		gemRuby(h)
-		h.fixture("mkdir -p /srv/tend-link && useradd -M -d /home/tend-link -s /bin/bash tend-link && ln -s /srv/tend-link /home/tend-link && chown tend-link: /srv/tend-link",
-			"userdel tend-link; rm -rf /home/tend-link /srv/tend-link")
+		h.user("tend-link")
+		home, real := h.home("tend-link"), h.scratch("link")+"/home"
+		h.fixture("mv "+home+" "+real+" && ln -s "+real+" "+home, "rm "+home+" && mv "+real+" "+home)
 		cfg := h.graph(`
 gem_package "gist" {
   name    = "gist"
@@ -622,14 +692,14 @@ gem_package "gist" {
 		if got := h.as("tend-link", "~/.local/bin/gist --version"); got != "gist v5.1.0\n" {
 			t.Fatalf("gist --version: %q", got)
 		}
-		h.sh("rm /srv/tend-link/.local/bin/gist")
-		gemDrift(h, h.plan(cfg), "gist 5.1.0 (user tend-link)", "/home/tend-link/.local/bin/gist is missing")
+		h.sh("rm " + real + "/.local/bin/gist")
+		gemDrift(h, h.plan(cfg), "gist 5.1.0 (user tend-link)", home+"/.local/bin/gist is missing")
 		h.apply(cfg)
 		if got := summary(h.apply(h.graph(""))); got != "gem_package.gist:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if udir := gemUserDir(h, "tend-link"); gemHas(h, udir, "gist", "5.1.0") || h.exists(udir+"/gems/gist-5.1.0") || gemPresent(h, "/home/tend-link/.local/bin/gist") {
-			t.Fatal(h.sh("ls -R /srv/tend-link"))
+		if udir := gemUserDir(h, "tend-link"); gemHas(h, udir, "gist", "5.1.0") || h.exists(udir+"/gems/gist-5.1.0") || gemPresent(h, home+"/.local/bin/gist") {
+			t.Fatal(h.sh("ls -R " + real))
 		}
 	})
 }
@@ -647,9 +717,10 @@ func TestGemPackageGemrc(t *testing.T) {
 			t.Skip("/etc/gemrc is the host's")
 		}
 		h.fixture("printf 'gem: --format-executable --user-install --no-wrappers --force --ignore-dependencies\\nuninstall: --ignore-dependencies\\n' > /etc/gemrc", "rm -f /etc/gemrc")
-		dir := gemDir(h)
+		s := gemScopeOf(h, "")
+		dir := s.dir
 		// tzinfo's dependency stays after the removal (decision 2).
-		h.fixture("true", gemBy(h, dir, "uninstall", "concurrent-ruby"))
+		h.fixture("true", s.by("uninstall", "concurrent-ruby"))
 		cfg := h.graph(`
 gem_package "gist" {
   name    = "gist"
@@ -674,8 +745,8 @@ gem_package "tzinfo" {
 		}
 		// A gem installed by hand needs rack; the undo also removes rack,
 		// which the removal keeps.
-		h.fixture(gemBy(h, dir, "install", "--ignore-dependencies -v 2.1.0 rack-test"),
-			gemBy(h, dir, "uninstall", "-v 2.1.0 rack-test")+"; "+gemBy(h, dir, "uninstall", "-v 2.2.9 rack"))
+		h.fixture(s.by("install", "--ignore-dependencies -v 2.1.0 rack-test"),
+			s.by("uninstall", "-v 2.1.0 rack-test")+"; "+s.by("uninstall", "-v 2.2.9 rack"))
 		logs, err := gemApply(h, h.graph(""))
 		if err != nil {
 			t.Fatal(err)
@@ -695,7 +766,7 @@ func TestGemPackageRubyUpgrade(t *testing.T) {
 			t.Skip("switches Ruby's module stream: rockylinux:9 containers only")
 		}
 		gemBuild(h)
-		h.user("tester")
+		h.user("tend-tester")
 		cfg := h.graph(`
 gem_package "bcrypt" {
   name    = "bcrypt"
@@ -704,7 +775,7 @@ gem_package "bcrypt" {
 gem_package "tester" {
   name    = "bcrypt"
   version = "3.1.20"
-  user    = "tester"
+  user    = "tend-tester"
 }`)
 		h.apply(cfg)
 		h.sh("dnf module reset -y -q ruby && dnf module enable -y -q ruby:3.3 && dnf distro-sync -y -q >/dev/null")
@@ -718,8 +789,8 @@ gem_package "tester" {
 			t.Fatalf("drift: %+v, changes: %s", p.Drift, summary(p))
 		}
 		want := map[string][]string{
-			"bcrypt 3.1.20":               {"extensions built for libruby.so.3.0, not libruby.so.3.3"},
-			"bcrypt 3.1.20 (user tester)": {"extensions are not built"},
+			"bcrypt 3.1.20":                    {"extensions built for libruby.so.3.0, not libruby.so.3.3"},
+			"bcrypt 3.1.20 (user tend-tester)": {"extensions are not built"},
 		}
 		for _, d := range p.Drift {
 			if got := gemProblems(d.Diff[0].New); !slices.Equal(got, want[d.ID]) {
@@ -728,26 +799,21 @@ gem_package "tester" {
 		}
 		h.apply(cfg)
 		const works = `ruby -e 'require "bcrypt"; print BCrypt::Password.create("x").size'`
-		if h.sh(works) != "60" || h.as("tester", works) != "60" {
+		if h.sh(works) != "60" || h.as("tend-tester", works) != "60" {
 			t.Fatal("bcrypt does not load")
 		}
 	})
 }
 
 func TestGemPackageKeepsWhatOthersNeed(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		gemRuby(h)
-		dir := gemDir(h)
-		cfg := h.graph(`
-gem_package "rack" {
-  name    = "rack"
-  version = "2.2.9"
-}`)
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		s := gemMain(h)
+		cfg := h.graph(s.pkg("rack", "rack", "2.2.9", ""))
 		h.apply(cfg)
 		// A gem installed by hand needs it; the undo also removes rack,
 		// which the removal keeps.
-		h.fixture(gemBy(h, dir, "install", "--ignore-dependencies -v 2.1.0 rack-test"),
-			gemBy(h, dir, "uninstall", "-v 2.1.0 rack-test")+"; "+gemBy(h, dir, "uninstall", "-v 2.2.9 rack"))
+		h.fixture(s.by("install", "--ignore-dependencies -v 2.1.0 rack-test"),
+			s.by("uninstall", "-v 2.1.0 rack-test")+"; "+s.by("uninstall", "-v 2.2.9 rack"))
 		logs, err := gemApply(h, h.graph(""))
 		if err != nil {
 			t.Fatal(err)
@@ -755,10 +821,10 @@ gem_package "rack" {
 		if !slices.Contains(logs, "keeping rack 2.2.9: rack-test 2.1.0 needs it") {
 			t.Fatalf("logs: %q", logs)
 		}
-		if !gemHas(h, dir, "rack", "2.2.9") || !gemHas(h, dir, "rack-test", "2.1.0") {
-			t.Fatal(h.sh("ls " + dir + "/specifications"))
+		if !gemHas(h, s.dir, "rack", "2.2.9") || !gemHas(h, s.dir, "rack-test", "2.1.0") {
+			t.Fatal(h.sh("ls " + s.dir + "/specifications"))
 		}
-		if got := h.sh(`ruby -e 'require "rack/test"; print Rack.release'`); got != "2.2.9" {
+		if got := s.run(`ruby -e 'require "rack/test"; print Rack.release'`); got != "2.2.9" {
 			t.Fatalf("rack %q", got)
 		}
 		if p := h.plan(h.graph("")); !p.Empty() || p.HasDrift() {
@@ -768,7 +834,7 @@ gem_package "rack" {
 }
 
 func TestGemPackageErrors(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		fails := func(g *graph.Graph, want string) {
 			t.Helper()
 			_, err := gemApply(h, g)
@@ -783,7 +849,7 @@ func TestGemPackageErrors(t *testing.T) {
 
 		// No Ruby: the plan creates it, the apply says what is missing.
 		if h.root("command -v ruby").Run() != nil {
-			fails(gemGist(h, "5.1.0"), "ruby is not installed: install it first, with an apt_package or dnf_package in depends_on")
+			fails(gemScope{}.gist(h, "5.1.0"), "ruby is not installed: install it first, with an apt_package or dnf_package in depends_on")
 		}
 		// Ruby without RubyGems, which the RHEL family's ruby only
 		// recommends: the same. Fedora's ruby without its weak
@@ -791,33 +857,30 @@ func TestGemPackageErrors(t *testing.T) {
 		if h.family == "rhel" && !h.shared {
 			h.sh("dnf install -y -q --setopt=install_weak_deps=False ruby >/dev/null")
 			if h.root("command -v ruby").Run() == nil && h.root("rpm -q rubygems").Run() != nil {
-				fails(gemGist(h, "5.1.0"), `gem is not installed: install it first, with apt_package "ruby" (Debian family) or dnf_package "rubygems" (RHEL family) in depends_on`)
+				fails(gemScope{}.gist(h, "5.1.0"), `gem is not installed: install it first, with apt_package "ruby" (Debian family) or dnf_package "rubygems" (RHEL family) in depends_on`)
 			}
 		}
-		gemRuby(h)
-		dir := gemDir(h)
+		s := gemMain(h)
 
 		// gem's own error: a gem the sources lack.
-		fails(h.graph(`
-gem_package "missing" {
-  name    = "tend-no-such-gem-4f1c"
-  version = "1.0.0"
-}`), "Could not find a valid gem 'tend-no-such-gem-4f1c' (= 1.0.0)")
+		fails(h.graph(s.pkg("missing", "tend-no-such-gem-4f1c", "1.0.0", "")), "Could not find a valid gem 'tend-no-such-gem-4f1c' (= 1.0.0)")
 
 		// A version gem lists otherwise: what it installed is removed.
-		fails(gemGist(h, "6.0"), "gem installed gist 6.0.0, not 6.0: write version as gem list shows it")
-		if gemHas(h, dir, "gist", "6.0.0") || gemPresent(h, "/usr/local/bin/gist") {
+		fails(s.gist(h, "6.0"), "gem installed gist 6.0.0, not 6.0: write version as gem list shows it")
+		if gemHas(h, s.dir, "gist", "6.0.0") || gemPresent(h, s.bin+"/gist") {
 			t.Fatal("gist 6.0.0 is left")
 		}
 
 		// A user without a home, or no user at all.
-		h.fixture("useradd -r -M -d /home/tend-svc tend-svc", "userdel tend-svc")
-		fails(h.graph(`
+		if !h.mac {
+			h.fixture("useradd -r -M -d /home/tend-svc tend-svc", "userdel tend-svc")
+			fails(h.graph(`
 gem_package "svc" {
   name    = "gist"
   version = "5.1.0"
   user    = "tend-svc"
 }`), "home directory /home/tend-svc of tend-svc does not exist: create it first, with a directory resource in depends_on")
+		}
 		fails(h.graph(`
 gem_package "nobody" {
   name    = "gist"
@@ -832,19 +895,19 @@ gem_package "nobody" {
 // gem's error and leaves nothing, and the removal keeps a program put
 // there after the install.
 func TestGemPackageForeignCommand(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		gemRuby(h)
-		h.user("tester")
-		dir, udir := gemDir(h), gemUserDir(h, "tester")
+		h.user("tend-tester")
+		udir := gemUserDir(h, "tend-tester")
 		user := h.graph(`
 gem_package "gist" {
   name    = "gist"
   version = "5.1.0"
-  user    = "tester"
+  user    = "tend-tester"
 }`)
-		refused := func(g *graph.Graph, path, dir string) {
+		refused := func(g *graph.Graph, command, dir string) {
 			t.Helper()
-			if _, err := gemApply(h, g); err == nil || !strings.Contains(err.Error(), `"gist" from gist conflicts with `+path) {
+			if _, err := gemApply(h, g); err == nil || !strings.Contains(err.Error(), `"gist" from gist conflicts with `+command) {
 				t.Fatalf("err = %v", err)
 			}
 			// Nothing extracted, downloaded or recorded: the next plan
@@ -859,18 +922,20 @@ gem_package "gist" {
 
 		// For every user: RubyGems' own directory for commands is
 		// /usr/local/bin, or /usr/bin on EL8 and EL9.
-		h.fixture("printf keep > /usr/local/bin/gist", "rm -f /usr/local/bin/gist")
-		refused(gemGist(h, "5.1.0"), "/usr/local/bin/gist", dir)
-		if got := h.sh("cat /usr/local/bin/gist"); got != "keep" {
-			t.Fatalf("/usr/local/bin/gist: %q", got)
+		if !h.mac {
+			h.fixture("printf keep > /usr/local/bin/gist", "rm -f /usr/local/bin/gist")
+			refused(gemScope{}.gist(h, "5.1.0"), "/usr/local/bin/gist", gemDir(h))
+			if got := h.sh("cat /usr/local/bin/gist"); got != "keep" {
+				t.Fatalf("/usr/local/bin/gist: %q", got)
+			}
+			h.sh("rm /usr/local/bin/gist")
 		}
-		h.sh("rm /usr/local/bin/gist")
 
 		// For a user, in ~/.local/bin.
-		const mine = "/home/tester/.local/bin/gist"
-		h.as("tester", "mkdir -p ~/.local/bin && printf '#!/bin/sh\\necho mine\\n' > ~/.local/bin/gist && chmod 755 ~/.local/bin/gist")
+		mine := h.home("tend-tester") + "/.local/bin/gist"
+		h.as("tend-tester", "mkdir -p ~/.local/bin && printf '#!/bin/sh\\necho mine\\n' > ~/.local/bin/gist && chmod 755 "+mine)
 		refused(user, mine, udir)
-		if got := h.as("tester", "~/.local/bin/gist"); got != "mine\n" {
+		if got := h.as("tend-tester", "~/.local/bin/gist"); got != "mine\n" {
 			t.Fatalf("%s: %q", mine, got)
 		}
 
@@ -878,16 +943,16 @@ gem_package "gist" {
 		// problem the apply cannot fix, and the removal keeps the program.
 		h.sh("rm " + mine)
 		h.apply(user)
-		h.as("tester", "printf '#!/bin/sh\\necho mine\\n' > ~/.local/bin/gist")
-		gemDrift(h, h.plan(user), "gist 5.1.0 (user tester)", mine+" is not gist's command")
+		h.as("tend-tester", "printf '#!/bin/sh\\necho mine\\n' > ~/.local/bin/gist")
+		gemDrift(h, h.plan(user), "gist 5.1.0 (user tend-tester)", mine+" is not gist's command")
 		if _, err := gemApply(h, user); err == nil || !strings.Contains(err.Error(), `"gist" from gist conflicts with `+mine) {
 			t.Fatalf("err = %v", err)
 		}
 		if got := summary(h.apply(h.graph(""))); got != "gem_package.gist:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if gemHas(h, udir, "gist", "5.1.0") || h.as("tester", "~/.local/bin/gist") != "mine\n" {
-			t.Fatal(h.sh("ls -la /home/tester/.local/bin " + udir + "/specifications"))
+		if gemHas(h, udir, "gist", "5.1.0") || h.as("tend-tester", "~/.local/bin/gist") != "mine\n" {
+			t.Fatal(h.sh("ls -la " + path.Dir(mine) + " " + udir + "/specifications"))
 		}
 	})
 }
@@ -897,12 +962,12 @@ gem_package "gist" {
 func TestGemPackageFailedBuild(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		gemBuild(h)
-		h.user("tester")
+		h.user("tend-tester")
 		make := strings.TrimSpace(h.sh("command -v make"))
 		h.fixture("mv "+make+" "+make+".tend-off", "if test -e "+make+".tend-off; then mv "+make+".tend-off "+make+"; fi")
 		// Where gem builds the extensions of what it installs in a directory.
 		const extensions = `ruby -e 'd = ARGV[0]; print Gem.default_ext_dir_for(d) || File.join(d, "extensions", Gem::Platform.local.to_s, Gem.extension_api_version)' -- `
-		for _, user := range []string{"", "tester"} {
+		for _, user := range []string{"", "tend-tester"} {
 			src, dir, ext := `
 gem_package "bcrypt" {
   name    = "bcrypt"
@@ -949,17 +1014,13 @@ gemspec app 1.0 "s.add_dependency 'tend-gem-native', '1.0'" && chmod -R a+rX .`,
 // installed before it, nor their commands, and keeps the older version of
 // one that was there.
 func TestGemPackageFailedDependency(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		gemRuby(h)
-		h.user("tester")
+		h.user("tend-tester")
 		gemFailing(h)
-		for _, user := range []string{"", "tester"} {
-			src, dir, bin := "", gemDir(h), "/usr/local/bin"
-			run := h.sh
-			if user != "" {
-				src, dir, bin = `user = "`+user+`"`, gemUserDir(h, user), "/home/"+user+"/.local/bin"
-				run = func(cmd string) string { return h.as(user, cmd) }
-			}
+		for _, user := range gemUsers(h) {
+			s := gemScopeOf(h, user)
+			dir, bin, run := s.dir, s.bin, s.run
 			by := " --no-user-install --install-dir " + dir + " --bindir " + bin + " "
 			run("mkdir -p " + bin + " && gem install" + by + "--no-document --local " + gemFiles + "/tend-gem-lib-1.0.gem >/dev/null 2>&1")
 			if user == "" {
@@ -969,13 +1030,7 @@ func TestGemPackageFailedDependency(t *testing.T) {
 				return h.sh("cd " + dir + " && ls -d specifications/* gems/* cache/* extensions/*/*/* /usr/local/lib64/gems/ruby/* " + bin + "/* 2>/dev/null || true")
 			}
 			before := list()
-			g := h.graph(`
-gem_package "app" {
-  name    = "tend-gem-app"
-  version = "1.0"
-  source  = "` + gemFiles + `/tend-gem-app-1.0.gem"
-  ` + src + `
-}`)
+			g := h.graph(s.pkg("app", "tend-gem-app", "1.0", `  source  = "`+gemFiles+`/tend-gem-app-1.0.gem"`))
 			if _, err := gemApply(h, g); err == nil || !strings.Contains(err.Error(), "Failed to build gem native extension") {
 				t.Fatalf("%s: err = %v", user, err)
 			}
@@ -998,7 +1053,7 @@ gem_package "app" {
 func TestGemPackageDistributionCommand(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		gemRuby(h)
-		h.user("tester")
+		h.user("tend-tester")
 		gemFailing(h)
 		distro := "/usr/share/gems"
 		if h.family == "debian" {
@@ -1006,7 +1061,7 @@ func TestGemPackageDistributionCommand(t *testing.T) {
 		}
 		by := " --no-user-install --install-dir " + distro + " --bindir /usr/bin "
 		h.fixture("gem install"+by+"--no-document --local "+gemFiles+"/tend-gem-lib-1.0.gem 2>&1", "gem uninstall"+by+"--executables --all tend-gem-lib")
-		for _, user := range []string{"", "tester"} {
+		for _, user := range []string{"", "tend-tester"} {
 			src, bin, run := "", "/usr/local/bin", h.sh
 			if user != "" {
 				src, bin = `user = "`+user+`"`, "/home/"+user+"/.local/bin"
@@ -1049,17 +1104,19 @@ gem_package "a" {
 // whose ~/.local leads out of it: gem installs as them, through the links,
 // and tend checks their files as them.
 func TestGemPackageLocalLinked(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		gemRuby(h)
-		h.user("tester")
-		h.as("tester", "mkdir -p ~/bin ~/.local && ln -s /home/tester/bin ~/.local/bin")
-		h.fixture("useradd --create-home --shell /bin/bash tend-out && rm -rf /home/tend-out/.local && mkdir -p /srv/tend-out && chown tend-out: /srv/tend-out && ln -s /srv/tend-out /home/tend-out/.local && chown -h tend-out: /home/tend-out/.local",
-			"userdel --remove tend-out; rm -rf /srv/tend-out /home/tend-out")
+		h.user("tend-tester")
+		h.as("tend-tester", "mkdir -p ~/bin ~/.local && ln -s ~/bin ~/.local/bin")
+		h.user("tend-out")
+		home, out := h.home("tend-tester"), h.scratch("out")
+		local := h.home("tend-out") + "/.local"
+		h.sh("chown tend-out: " + out + " && rm -rf " + local + " && ln -s " + out + " " + local + " && chown -h tend-out: " + local)
 		cfg := h.graph(`
 gem_package "tester" {
   name    = "gist"
   version = "5.1.0"
-  user    = "tester"
+  user    = "tend-tester"
 }
 gem_package "out" {
   name    = "gist"
@@ -1069,23 +1126,23 @@ gem_package "out" {
 		if got := summary(h.apply(cfg)); got != "gem_package.out:create gem_package.tester:create" && got != "gem_package.tester:create gem_package.out:create" {
 			t.Fatalf("got %s", got)
 		}
-		for _, u := range []string{"tester", "tend-out"} {
+		for _, u := range []string{"tend-tester", "tend-out"} {
 			if got := h.as(u, "~/.local/bin/gist --version"); got != "gist v5.1.0\n" {
 				t.Fatalf("%s's gist --version: %q", u, got)
 			}
 		}
-		if !h.exists("/home/tester/bin/gist") || !h.exists("/srv/tend-out/bin/gist") {
-			t.Fatal(h.sh("ls -l /home/tester/bin /srv/tend-out/bin"))
+		if !h.exists(home+"/bin/gist") || !h.exists(out+"/bin/gist") {
+			t.Fatal(h.sh("ls -l " + home + "/bin " + out + "/bin"))
 		}
 
 		// A command removed by hand, behind the link, is a problem.
-		h.sh("rm /home/tester/bin/gist")
-		gemDrift(h, h.plan(cfg), "gist 5.1.0 (user tester)", "/home/tester/.local/bin/gist is missing")
+		h.sh("rm " + home + "/bin/gist")
+		gemDrift(h, h.plan(cfg), "gist 5.1.0 (user tend-tester)", home+"/.local/bin/gist is missing")
 		h.apply(cfg)
 
 		h.apply(h.graph(""))
-		for _, u := range []string{"tester", "tend-out"} {
-			if gemHas(h, gemUserDir(h, u), "gist", "5.1.0") || gemPresent(h, "/home/"+u+"/.local/bin/gist") {
+		for _, u := range []string{"tend-tester", "tend-out"} {
+			if gemHas(h, gemUserDir(h, u), "gist", "5.1.0") || gemPresent(h, h.home(u)+"/.local/bin/gist") {
 				t.Fatalf("%s's gist is left", u)
 			}
 		}
@@ -1096,31 +1153,31 @@ gem_package "out" {
 // their gem directory or in ~/bin, is adopted for them: the adoption puts
 // its command in ~/.local/bin, and delete removes both.
 func TestGemPackageAdoptedForAUser(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		gemRuby(h)
-		h.user("tester")
-		h.as("tester", "gem install --user-install --no-document -v 5.1.0 gist >/dev/null 2>&1")
-		udir := gemUserDir(h, "tester")
+		h.user("tend-tester")
+		h.as("tend-tester", "gem install --user-install --no-document -v 5.1.0 gist >/dev/null 2>&1")
+		udir := gemUserDir(h, "tend-tester")
 		// The names of tester's files of gist and commands, but RubyGems'
 		// caches and the directories' own entries (the rockylinux:8 image
 		// has no find).
 		files := func() string {
-			return h.sh(`ruby -e 'puts Dir.glob("**/*", File::FNM_DOTMATCH, base: "/home/tester").grep(/gist|bin\//).reject { |f| f.start_with?(".cache/", ".gem/specs/", ".local/share/gem/specs/") || f.end_with?("/.") }.sort'`)
+			return h.sh(`ruby -e 'puts Dir.glob("**/*", File::FNM_DOTMATCH, base: "` + h.home("tend-tester") + `").grep(/gist|bin\//).reject { |f| f.start_with?(".cache/", ".gem/specs/", ".local/share/gem/specs/") || f.end_with?("/.") }.sort'`)
 		}
 		before := files()
-		if !strings.Contains(before, "gems/gist-5.1.0") || gemPresent(h, "/home/tester/.local/bin/gist") {
+		if !strings.Contains(before, "gems/gist-5.1.0") || gemPresent(h, h.home("tend-tester")+"/.local/bin/gist") {
 			t.Fatalf("tester's own install: %s", before)
 		}
 		cfg := h.graph(`
 gem_package "gist" {
   name    = "gist"
   version = "5.1.0"
-  user    = "tester"
+  user    = "tend-tester"
 }`)
 		if got := summary(h.apply(cfg)); got != "gem_package.gist:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.as("tester", "~/.local/bin/gist --version"); got != "gist v5.1.0\n" {
+		if got := h.as("tend-tester", "~/.local/bin/gist --version"); got != "gist v5.1.0\n" {
 			t.Fatalf("gist --version: %q", got)
 		}
 		if got := summary(h.apply(h.graph(removed("gem_package.gist", "delete")))); got != "gem_package.gist:delete" {
@@ -1174,6 +1231,41 @@ gem_package "gist" {
 		}
 		if h.exists("/home/tend-dev") {
 			t.Fatal("/home/tend-dev is left")
+		}
+	})
+}
+
+// On a Mac a gem for every user is built and installed with Apple's Ruby, in its
+// directory for that. The gem has no command, as those would go in
+// /usr/local/bin, which is not the test's.
+func TestGemPackageMacEveryUser(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		gemBuild(h)
+		h.fixture("mkdir "+gemFiles+" && cd "+gemFiles+` && mkdir lib ext && echo "require 'tend_gem_native'" > lib/tend_gem.rb &&
+echo 'require "mkmf"; create_makefile "tend_gem_native"' > ext/extconf.rb &&
+echo '#include <ruby.h>
+void Init_tend_gem_native(void) { rb_define_global_const("TEND_GEM", INT2FIX(42)); }' > ext/native.c &&
+echo "Gem::Specification.new { |s| s.name = 'tend-gem-mac'; s.version = '1.0'; s.summary = 's'; s.authors = ['a']; s.extensions = ['ext/extconf.rb']; s.files = ['lib/tend_gem.rb', 'ext/extconf.rb', 'ext/native.c'] }" > mac.gemspec &&
+gem build mac.gemspec >/dev/null 2>&1 && test -s tend-gem-mac-1.0.gem`, "rm -rf "+gemFiles)
+		s := gemScopeOf(h, "")
+		if s.dir != "/Library/Ruby/Gems/2.6.0" {
+			t.Fatalf("Apple's Ruby installs in %s", s.dir)
+		}
+		g := h.graph(s.pkg("mac", "tend-gem-mac", "1.0", `  source  = "`+gemFiles+`/tend-gem-mac-1.0.gem"`))
+		if got := summary(h.apply(g)); got != "gem_package.mac:create" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh(`ruby -e 'require "tend_gem"; print TEND_GEM'`); got != "42" {
+			t.Fatalf("the gem: %q", got)
+		}
+		h.sh("rm " + s.dir + "/extensions/*/*/tend-gem-mac-1.0/gem.build_complete")
+		gemDrift(h, h.plan(g), "tend-gem-mac 1.0", "extensions are not built")
+		h.apply(g)
+		if got := summary(h.apply(h.graph(""))); got != "gem_package.mac:delete" {
+			t.Fatalf("got %s", got)
+		}
+		if got := h.sh("cd " + s.dir + " && ls -d */*tend* extensions/*/*/*tend* 2>/dev/null || true"); got != "" {
+			t.Fatalf("left: %s", got)
 		}
 	})
 }

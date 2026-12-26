@@ -430,10 +430,15 @@ func (h *host) user(name string) {
 }
 
 // as runs a shell command as a user, in a login shell from their home, and
-// returns its output.
+// returns its output. On the Mac it finds Homebrew's programs first, as the
+// commands do that tend runs as a user.
 func (h *host) as(user, cmd string) string {
 	h.t.Helper()
 	if h.mac {
+		if user != "root" {
+			cmd = "PATH=/opt/homebrew/bin:$PATH\n" + cmd
+		}
+		cmd = macTools + cmd
 		return h.sh("su -l " + user + " -c " + quote("exec /bin/sh -c "+quote(cmd)))
 	}
 	if h.root("command -v su").Run() != nil {

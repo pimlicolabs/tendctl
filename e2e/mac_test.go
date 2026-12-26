@@ -200,8 +200,23 @@ func (h *host) macUser(name string) {
 	if h.root("head -c 1 '/Library/Application Support/com.apple.TCC/TCC.db' >/dev/null").Run() != nil {
 		h.t.Skipf("%s cannot delete users again: it has no Full Disk Access on the Mac", os.Getenv("TEND_E2E_MAC"))
 	}
+	// macOS shares the user's Public folder, and can leave the group of that,
+	// which every user is in.
+	const group = `com\.apple\.sharepoint\.group\.[0-9]*`
 	h.fixture("sysadminctl -addUser "+name+" -shell /bin/zsh -home "+home+" && createhomedir -c -u "+name+" && "+record+" && test -d "+home,
-		"sysadminctl -deleteUser "+name+"; ! "+record+" && test ! -e "+home)
+		"sysadminctl -deleteUser "+name+`; for g in $(dscl . -list /Groups RealName | sed -n 's/^\(`+group+`\) *`+name+`[^ ]* Public Folder$/\1/p'); do
+	dseditgroup -o delete $g
+done; ! `+record+" && test ! -e "+home)
+}
+
+// macTool fails the test when a program of the Mac is not there, which a person
+// installs with Homebrew: a test installs nothing there, and does not pass
+// without its tool either.
+func (h *host) macTool(program, formula string) {
+	h.t.Helper()
+	if !h.exists("/opt/homebrew/bin/" + program) {
+		h.t.Fatalf("the Mac has no %s, which this test needs: brew install %s", program, formula)
+	}
 }
 
 // TestMacExec takes a command through its life on a Mac: it runs, is changed,

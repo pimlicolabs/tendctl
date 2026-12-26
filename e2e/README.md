@@ -82,11 +82,16 @@ To make a test run on both, give it `anyHost.andMac()` and look for what a Mac d
 | `su -s`, `runuser` | `h.as("tend-deploy", "id")` |
 | the group `root`, or one of the user's own name | `wheel` for root, `staff` for a user: `h.sh("id -gn " + user)` |
 | `stat -c '%a %U'`, `sed -i` | the same: `h.sh` understands them on the Mac, stat with `%a %U %G %u %g %s %h %n %i %Y` |
+| `h.install("npm")` | `h.macTool("npm", "node")`: fails the test until a person has installed the formula there. `h.as` finds Homebrew's programs, `h.sh`, as root, does not |
+| a program for every user, in `/usr/local/bin` | not there: `mainScope(h)` of `language_test.go` is every user on Linux, and `tend-tester` on the Mac |
 | `getent`, `/proc`, `systemctl`, `chattr`, `setfattr` | no: ask `if h.mac` and check it another way, or leave the test on Linux |
 
 `/bin/sh` is an old bash there and the other tools are BSD's: no `mv -T`, `date -d`,
 `touch -d '1 day ago'` or `cp --option`. Paths in `/etc`, `/tmp` and `/var` go through a link to
 `/private`.
+
+Run what a test installed for a user as that user (`h.as`, `s.run`): Python run as root leaves
+caches among their files, which the user cannot remove.
 
 `h.sh` and undos refuse to remove, move or `chmod` a path on the Mac without `tend` in it, or one
 in a variable, and to delete a user that is not `tend-...`. That catches slips, not everything:
