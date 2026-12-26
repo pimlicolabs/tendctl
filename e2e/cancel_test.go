@@ -625,6 +625,7 @@ func cancelKilled(t *testing.T, h *host, r route) {
 
 // wrongPassword: sudo asks again for a password it refuses, and the agent's
 // input, which stays open for as long as a run goes on, has no second one.
+// Without a password tend says where to put it.
 func wrongPassword(t *testing.T, h *host, r route) {
 	if r.password == "" {
 		t.Skip("no sudo")
@@ -639,6 +640,13 @@ func wrongPassword(t *testing.T, h *host, r route) {
 	}
 	t.Log(err)
 	stopsSoon(t, start)
+
+	r.password = ""
+	remote = r.remote()
+	defer remote.Close()
+	if _, err := remote.Plan(context.Background(), h.graph("")); err == nil || !strings.Contains(err.Error(), " asks for a password: put it in TEND_SUDO_PASSWORD") {
+		t.Fatalf("without a password: %v", err)
+	}
 }
 
 // TestCancelPackage ends a run while a package's own install script runs: the

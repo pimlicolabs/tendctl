@@ -337,8 +337,8 @@ func TestExitCodesLost(t *testing.T) {
 		}, "sudo on testhost: exit status 1: wrong", 1},
 		{"sudo wants a password", answer, func(t *testing.T, r *Remote, s *shell) {
 			s.command(t, "id", "echo 1000")
-			s.command(t, "sudo", "echo a password is required >&2; exit 1")
-		}, "agent on testhost: a password is required", 1},
+			s.command(t, "sudo", "echo 'sudo: a password is required' >&2; exit 1")
+		}, "sudo on testhost asks for a password: put it in TEND_SUDO_PASSWORD", 1},
 		{"the agent does not start", answer, func(t *testing.T, r *Remote, s *shell) {
 			s.before = func(command string) {
 				if strings.Contains(command, " agent apply") {

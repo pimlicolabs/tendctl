@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -305,6 +306,10 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 // credentials. The empty -p: no prompt on the output.
 const sudoPassword = "sudo -k -S -p '' "
 
+// asksPassword is what sudo -n says when it would have to ask, and what sudo-rs
+// says.
+var asksPassword = regexp.MustCompile(`(?m)^sudo: (a password is required|interactive authentication is required)`)
+
 // stopTimeout is how long an agent has to answer once it is told to stop.
 // Unit tests shorten it.
 var stopTimeout = 30 * time.Second
@@ -403,6 +408,8 @@ func (r *Remote) agent(ctx context.Context, command, password string, answers fu
 		msg = "the agent exited without an answer"
 	}
 	switch {
+	case password == "" && asksPassword.Match(stderr.Bytes()):
+		return nil, fmt.Errorf("sudo on %s asks for a password: put it in TEND_SUDO_PASSWORD, or in the sudo_password of the host in a fleet file", r.Transport)
 	case ctx.Err() != nil:
 		return nil, fmt.Errorf("%w: agent on %s: %s", context.Cause(ctx), r.Transport, msg)
 	case errors.Is(runErr, ErrUnreachable):
