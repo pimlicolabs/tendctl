@@ -855,3 +855,38 @@ func TestTemporaryFileInNoError(t *testing.T) {
 		}
 	}
 }
+
+// A directory that tend takes over from a user is without the ACL that they
+// still set as its owner, and theirs no more.
+func TestTakingADirectoryOver(t *testing.T) {
+	dir := strict(t)
+	home := userDir(t, filepath.Join(dir, "home"))
+	taken := filepath.Join(home, "taken")
+	setsACL := setACLAgain(t, home)
+	cmd := exec.Command("perl", "-e", `$( = 12345; $) = "12345 12345"; $< = $> = 12345; my ($d, $stop) = @ARGV;
+until (-e $stop) { `+setsACL+`; chown 12345, -1, $d; }`, taken, filepath.Join(home, "stop"))
+	cmd.Dir = "/"
+	cmd.Stderr = os.Stderr
+	must(t, cmd.Start())
+	defer func() {
+		must(t, os.WriteFile(filepath.Join(home, "stop"), nil, 0o644))
+		cmd.Wait()
+	}()
+	c := &resource.Ctx{Log: func(string) {}}
+	for start, had := time.Now(), 0; time.Since(start) < 3*time.Second && !t.Failed(); {
+		must(t, os.Mkdir(taken, 0o755))
+		must(t, os.Chown(taken, walkUID, walkUID))
+		for wait := time.Now(); !hasACL(t, taken); {
+			if time.Since(wait) > 5*time.Second {
+				t.Fatal("the user set no ACL: the race tests nothing")
+			}
+		}
+		_, err := convergeDir(c, &DirectorySpec{Path: taken, Mode: "0750", Owner: "root", Group: groupName(0)})
+		must(t, err)
+		if fi, err := os.Lstat(taken); err != nil || statOf(fi).Uid != 0 || hasACL(t, taken) {
+			t.Errorf("after %d: uid %d, an ACL: %v, %v", had, statOf(fi).Uid, hasACL(t, taken), err)
+		}
+		had++
+		must(t, os.Remove(taken))
+	}
+}

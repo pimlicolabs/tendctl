@@ -1,8 +1,10 @@
 package resources
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -42,4 +44,24 @@ func letUserWrite(t *testing.T, path string) string {
 	t.Helper()
 	allow(t, path, "nobody allow add_file")
 	return "an ACL lets others change"
+}
+
+// hasACL reports whether what is at path has an ACL.
+func hasACL(t *testing.T, path string) bool {
+	t.Helper()
+	var a acl
+	must(t, with(path, func(f *os.File) (err error) { a, err = aclOf(f); return err }))
+	return a != nil
+}
+
+// setACLAgain is perl that gives the directory $d an ACL that lets everybody do
+// everything with it: chmod_extended.
+func setACLAgain(t *testing.T, scratch string) string {
+	t.Helper()
+	d := filepath.Join(scratch, "tend-model")
+	must(t, os.Mkdir(d, 0o755))
+	allow(t, d, "everyone allow list,search,add_file,delete_child,writesecurity,chown")
+	a, err := aclOf(opened(t, d))
+	must(t, err)
+	return fmt.Sprintf(`my $a = pack("H*", "%[2]x"); syscall(%[1]d, $d, 0xffffff9b, 0xffffff9b, 0xffffffff, $a)`, unix.SYS_CHMOD_EXTENDED, []byte(a))
 }

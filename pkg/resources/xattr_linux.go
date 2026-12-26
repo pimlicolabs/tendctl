@@ -83,6 +83,15 @@ func dropACLs(f *os.File) error {
 	return nil
 }
 
+// ownWithoutACLs gives the directory f to uid, without ACLs. Who owned it can set
+// one until it is uid's, so they go after that.
+func ownWithoutACLs(f *os.File, uid int) error {
+	if err := f.Chown(uid, -1); err != nil {
+		return err
+	}
+	return dropACLs(f)
+}
+
 // labelXattr is the extended attribute that holds the SELinux label. Unit
 // tests, which cannot set it, use a user attribute in its place.
 var labelXattr = "security.selinux"

@@ -43,6 +43,25 @@ func userACL(perm int) string {
 	return acl([3]int{aclUserObj, 7, -1}, [3]int{aclUser, perm, walkUID}, [3]int{aclGroupObj, 0, -1}, [3]int{aclMask, 7, -1}, [3]int{aclOther, 0, -1})
 }
 
+// hasACL reports whether what is at path has an ACL.
+func hasACL(t *testing.T, path string) bool {
+	t.Helper()
+	got, err := getXattrAt(path, "system.posix_acl_access")
+	must(t, err)
+	return got != ""
+}
+
+// setACLAgain is perl that gives the directory $d an ACL that lets walkUID do
+// everything with it: setxattr.
+func setACLAgain(t *testing.T, scratch string) string {
+	t.Helper()
+	if err := setXattrAt(scratch, "system.posix_acl_access", userACL(7)); err != nil {
+		t.Skip(err)
+	}
+	must(t, os.Chmod(scratch, 0o755))
+	return fmt.Sprintf(`my ($n, $a) = ("system.posix_acl_access", pack("H*", "%[2]x")); syscall(%[1]d, $d, $n, $a, length $a, 0)`, unix.SYS_SETXATTR, userACL(7))
+}
+
 // An ACL that a user set on what tend then replaces, takes over or makes in
 // their directory grants them nothing, neither afterwards nor while validate
 // runs; root's, and a file's own user's, stay.

@@ -359,8 +359,12 @@ func (e *entry) applyDirMeta(d *os.File, m meta) error {
 	if err := refuseLockedFile(d); err != nil {
 		return err
 	}
-	if err := e.dropOthersACLs(d, uid); err != nil {
+	if keep, err := e.keepsACLs(d, uid); err != nil {
 		return err
+	} else if !keep {
+		if err := ownWithoutACLs(d, uid); err != nil {
+			return err
+		}
 	}
 	return applyMeta(d, m)
 }
