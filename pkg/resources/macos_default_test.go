@@ -2,11 +2,13 @@ package resources
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"os/user"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -94,6 +96,10 @@ func TestMacOSDefaultObserved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	keys, err := domainKeys(domain)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for key, want := range map[string]string{
 		"bool":       `true`,
 		"int":        `5`,
@@ -110,9 +116,9 @@ func TestMacOSDefaultObserved(t *testing.T) {
 		"data":  `"data of 2 bytes, sha256:8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4"`,
 		"large": `18446744073709551615`,
 	} {
-		v, exists, err := defaultIn(domain, key)
-		if err != nil || !exists {
-			t.Errorf("%s: %v %v", key, exists, err)
+		v, exists := keys[key]
+		if !exists {
+			t.Errorf("%s: not there", key)
 			continue
 		}
 		got := asJSON(t, observeDefault(v))
@@ -132,10 +138,10 @@ func TestMacOSDefaultObserved(t *testing.T) {
 			t.Errorf("%s: %#v, want %#v (%v)", key, got, wanted, err)
 		}
 	}
-	if v, exists, err := defaultIn(domain, "Bool"); err != nil || exists {
-		t.Errorf("a key that is not there: %v %v %v", v, exists, err)
+	if v, exists := keys["Bool"]; exists {
+		t.Errorf("a key that is not there: %v", v)
 	}
-	if _, _, err := defaultIn([]byte("nonsense"), "k"); err == nil {
+	if _, err := domainKeys([]byte("nonsense")); err == nil {
 		t.Error("no property list: no error")
 	}
 }
@@ -205,6 +211,83 @@ esac`)
 		if _, err := os.Stat(domain); (err == nil) != (existing != nil) {
 			runs, _ := os.ReadFile(log)
 			t.Errorf("there before: %t, there now: %t, ran:\n%s", existing != nil, err == nil, runs)
+		}
+	}
+}
+
+// TestMacOSDefaultUnreadable: defaults takes a domain that it may not read for
+// an empty one. To tend it is neither gone nor deleted.
+func TestMacOSDefaultUnreadable(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	u, err := user.Current()
+	must(t, err)
+	me, home := u.Username, t.TempDir()
+	fakeAccounts(t, map[string]string{me: home})
+	bin := t.TempDir()
+	onPath(t, bin)
+	fakeTool(t, bin, "defaults", `echo '<plist version="1.0"><dict/></plist>'`)
+	fakeTool(t, bin, "plutil", "cat")
+	fakeTool(t, bin, "ioreg", `echo '      "IOPlatformUUID" = "8EC7FC87-1A46"'`)
+	const container = "Library/Containers/dev.tend.x/Data/"
+	for _, tc := range []struct {
+		file string // in the home, none when empty
+		mode os.FileMode
+		host bool // current_host
+		want string
+	}{
+		{"", 0, false, ""},
+		{"Library/Preferences/dev.tend.x.plist", 0o600, false, ""},
+		{"Library/Preferences/dev.tend.x.plist", 0, false, "Permission denied"},
+		{"Library/Preferences/dev.tend.x.plist", 0, true, ""}, // another domain to macOS
+		{"Library/Preferences/ByHost/dev.tend.x.8EC7FC87-1A46.plist", 0, true, "Permission denied"},
+		{container + "Library/Preferences/dev.tend.x.plist", 0, false, "Permission denied"},
+	} {
+		must(t, os.RemoveAll(filepath.Join(home, "Library")))
+		if tc.file != "" {
+			file := filepath.Join(home, tc.file)
+			must(t, os.MkdirAll(filepath.Dir(file), 0o755))
+			must(t, os.WriteFile(file, nil, 0o600))
+			must(t, os.Chmod(file, tc.mode))
+		}
+		s, err := macosDefault(fmt.Sprintf(`{"domain": "dev.tend.x", "key": "k", "value": 1, "user": %q, "current_host": %t}`, me, tc.host))
+		must(t, err)
+		c := &resource.Ctx{Context: t.Context()}
+		_, exists, readErr := macosDefaultImpl{}.Read(c, s)
+		deleteErr := macosDefaultImpl{}.Delete(c, s, struct{}{})
+		for what, err := range map[string]error{"read": readErr, "delete": deleteErr} {
+			if exists || (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%q, mode %o, current host %t: %s: exists %t, %v, want %q", tc.file, tc.mode, tc.host, what, exists, err, tc.want)
+			}
+		}
+	}
+}
+
+// TestMacOSDefaultManagedPaths: a directory that purges keeps the settings file,
+// also by the spelling that it has on the disk.
+func TestMacOSDefaultManagedPaths(t *testing.T) {
+	home, bin := t.TempDir(), t.TempDir()
+	fakeAccounts(t, map[string]string{"nik": home})
+	onPath(t, bin)
+	fakeTool(t, bin, "ioreg", `echo '      "IOPlatformUUID" = "8EC7FC87-1A46"'`)
+	prefs, container := home+"/Library/Preferences/", home+"/Library/Containers/"
+	must(t, os.MkdirAll(prefs, 0o755))
+	must(t, os.WriteFile(prefs+"com.apple.Dock.plist", nil, 0o600))
+	for spec, want := range map[string][]string{
+		`"domain": "com.apple.loginwindow"`:                           {"/Library/Preferences/com.apple.loginwindow.plist"},
+		`"domain": "/Library/Preferences/a/b"`:                        {"/Library/Preferences/a/b.plist"},
+		`"domain": "NSGlobalDomain"`:                                  {"/Library/Preferences/.GlobalPreferences.plist"},
+		`"domain": "NSGlobalDomain", "user": "nik"`:                   {prefs + ".GlobalPreferences.plist", container + ".GlobalPreferences/Data/Library/Preferences/.GlobalPreferences.plist"},
+		`"domain": "com.apple.dock", "user": "nik"`:                   {prefs + "com.apple.dock.plist", prefs + "com.apple.Dock.plist", container + "com.apple.dock/Data/Library/Preferences/com.apple.dock.plist"},
+		`"domain": "dev.tend.x", "user": "nik", "current_host": true`: {prefs + "ByHost/dev.tend.x.8EC7FC87-1A46.plist", container + "dev.tend.x/Data/Library/Preferences/ByHost/dev.tend.x.8EC7FC87-1A46.plist"},
+		`"domain": "dev.tend.x", "user": "tend-nobody"`:               nil,
+	} {
+		s, err := macosDefault(`{` + spec + `, "key": "k", "value": 1}`)
+		must(t, err)
+		got, err := MacOSDefault.ManagedPaths(&resource.Ctx{Context: t.Context()}, s)
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q (%v)", spec, got, want, err)
 		}
 	}
 }

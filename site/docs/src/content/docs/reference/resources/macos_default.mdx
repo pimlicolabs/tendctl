@@ -12,7 +12,7 @@ import Attribute from '~/components/Attribute.astro';
 
 A setting of macOS or of an app: one key of a domain, as the defaults command reads and writes it.
 
-Most apps read their settings when they start, so a change shows once the app starts again: list this resource in the triggers of an exec that ends it, such as killall Dock. A value that a configuration profile (MDM) forces is not seen here, and wins in the app. Some domains are protected: macOS refuses them unless the program that runs tend has Full Disk Access.
+Most apps read their settings when they start, so a change shows once the app starts again: list this resource in the triggers of an exec that ends it, such as killall Dock. A value that a configuration profile (MDM) forces is not seen here, and wins in the app. Some domains are protected: macOS refuses them unless the program that runs tend has Full Disk Access, and the plan fails without it.
 
 Removing it deletes the key, which brings back the default of macOS or the app.
 

@@ -131,6 +131,7 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   PostgreSQL that is down, it reports absent with `Ctx.Unseen`: tend then adopts what
   `Create` finds. Without that, tend would take it for its own and delete it unasked,
   and a plan that removes it would take it for gone and leave out what that triggers.
+  Where nothing in an apply lets `Read` look, such as a permission of macOS, it fails.
   `Desired` gives `"<what> (not installed yet)"` for a value it cannot know. `Create`
   fails.
 - `Read` and `Desired` change nothing, also not through a tool that makes directories.

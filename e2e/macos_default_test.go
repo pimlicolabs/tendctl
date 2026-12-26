@@ -212,6 +212,55 @@ func TestMacOSDefaultFailures(t *testing.T) {
 	})
 }
 
+// TestMacOSDefaultUnreadable: to defaults, a domain that macOS does not let it
+// read is an empty one. To tend its keys are not deleted: not by hand, and not by
+// a removal that did nothing.
+func TestMacOSDefaultUnreadable(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		domain, defaults := h.domain("unreadable")
+		cfg := macDefault("x", domain, `key = "k"; value = "tend made this"; user = host.user`)
+		g := h.graph(cfg)
+		h.apply(g)
+		file := strings.TrimSpace(h.sh("ls -d /Users/*/Library/Preferences/" + domain + ".plist"))
+		owner := strings.TrimSpace(h.sh("stat -c %U:%G " + file))
+		h.sh("chown root:wheel " + file + " && chmod 600 " + file)
+		if got := defaults("export " + domain + " - | grep -c '<key>' || true"); got != "0\n" {
+			t.Fatalf("defaults still reads the domain: %s keys", got)
+		}
+
+		const want = "macOS does not let "
+		for what, g := range map[string]*graph.Graph{
+			"the resource": g,
+			"a new one":    h.graph(cfg + macDefault("y", domain, `key = "other"; value = 1; user = host.user`)),
+		} {
+			if p, err := h.target.Plan(t.Context(), g); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("the plan of %s: %v, %+v", what, err, p)
+			}
+		}
+		for range 2 { // the record stays, so the second is as the first
+			p := h.plan(h.graph(""))
+			if got := summary(p); got != "macos_default.x:delete" {
+				t.Fatalf("got %s", got)
+			}
+			if _, err := h.target.Apply(t.Context(), h.graph(""), p, nil); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("the removal: %v", err)
+			}
+		}
+		if got := h.sh("plutil -extract k raw -n -o - " + file); got != "tend made this" {
+			t.Errorf("the key: %q", got)
+		}
+
+		h.sh("chown " + owner + " " + file)
+		if p := h.plan(g); len(p.Changes) != 0 || p.HasDrift() {
+			t.Errorf("once it can be read: %s, drift: %+v", summary(p), p.Drift)
+		}
+		h.apply(h.graph(""))
+		if got := defaults("export " + domain + " - | grep -c '<key>' || true"); got != "0\n" {
+			t.Errorf("%s keys left", got)
+		}
+	})
+}
+
 // TestMacOSDefaultOfNewUser: the user and then their home are made in the same
 // apply, and once both are gone nothing is left to delete.
 func TestMacOSDefaultOfNewUser(t *testing.T) {

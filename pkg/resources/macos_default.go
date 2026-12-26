@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -115,7 +118,7 @@ type macosDefaultImpl struct{}
 
 // MacOSDefault manages a key of macOS's settings.
 var MacOSDefault = resource.Define[MacOSDefaultSpec, macosDefaultObserved, struct{}]("macos_default",
-	"A setting of macOS or of an app: one key of a domain, as the defaults command reads and writes it. Most apps read their settings when they start, so a change shows once the app starts again: list this resource in the triggers of an exec that ends it, such as killall Dock. A value that a configuration profile (MDM) forces is not seen here, and wins in the app. Some domains are protected: macOS refuses them unless the program that runs tend has Full Disk Access. Removing it deletes the key, which brings back the default of macOS or the app.",
+	"A setting of macOS or of an app: one key of a domain, as the defaults command reads and writes it. Most apps read their settings when they start, so a change shows once the app starts again: list this resource in the triggers of an exec that ends it, such as killall Dock. A value that a configuration profile (MDM) forces is not seen here, and wins in the app. Some domains are protected: macOS refuses them unless the program that runs tend has Full Disk Access, and the plan fails without it. Removing it deletes the key, which brings back the default of macOS or the app.",
 	false, macosDefaultImpl{})
 
 func (macosDefaultImpl) Systems() []string { return []string{"darwin"} }
@@ -155,7 +158,8 @@ func (s *MacOSDefaultSpec) command(sc scope, verb string, args ...string) resour
 }
 
 // read returns what the host has for s, as plist.Value and the library have it.
-// A domain that does not exist is an empty one to defaults export.
+// To defaults export, a domain that does not exist is an empty one, and so is one
+// that it may not read, which is an error here: nobody can say that the key is gone.
 func (s *MacOSDefaultSpec) read(c *resource.Ctx, sc scope) (v any, exists bool, err error) {
 	out, err := c.Output(s.command(sc, "export", "-"))
 	if err != nil {
@@ -168,17 +172,122 @@ func (s *MacOSDefaultSpec) read(c *resource.Ctx, sc scope) (v any, exists bool, 
 	if out, err = c.Output(convert); err != nil {
 		return nil, false, err
 	}
-	return defaultIn([]byte(out), s.Key)
-}
-
-// defaultIn returns the value of key in a domain, a property list.
-func defaultIn(domain []byte, key string) (v any, exists bool, err error) {
-	var keys map[string]any
-	if _, err := lib.Unmarshal(domain, &keys); err != nil {
+	keys, err := domainKeys([]byte(out))
+	if err != nil {
 		return nil, false, err
 	}
-	v, exists = keys[key]
+	if len(keys) == 0 {
+		if err := s.checkReadable(c, sc); err != nil {
+			return nil, false, err
+		}
+	}
+	v, exists = keys[s.Key]
 	return v, exists, nil
+}
+
+// domainKeys returns the keys of a domain, a property list, with their values.
+func domainKeys(domain []byte) (keys map[string]any, err error) {
+	_, err = lib.Unmarshal(domain, &keys)
+	return keys, err
+}
+
+// checkReadable fails when a settings file of s is there and sc's owner cannot
+// read it: for its mode, or since macOS protects it.
+func (s *MacOSDefaultSpec) checkReadable(c *resource.Ctx, sc scope) error {
+	files, err := s.files(c, sc)
+	if err != nil {
+		return err
+	}
+	out, err := c.Output(sc.command("sh", append([]string{"-c", unreadableScript, "sh"}, files...)))
+	if err != nil {
+		return err
+	}
+	if out = strings.TrimSpace(out); out != "" {
+		return fmt.Errorf("macOS does not let %s read the domain %s: %s. If it is a protected domain, the program that runs tend needs Full Disk Access (System Settings, Privacy & Security)", sc.Owner.Name, s.Domain, out)
+	}
+	return nil
+}
+
+// unreadableScript prints why it cannot read those of the files $@ that are
+// there. Only opening one tells: macOS lets everybody see that a protected file
+// exists. Of what is no file, a FIFO would block head.
+const unreadableScript = `for f; do
+  [ ! -e "$f" ] || [ -f "$f" ] || continue
+  why=$(head -c 1 -- "$f" 2>&1 >/dev/null) && continue
+  case $why in
+  *": No such file or directory" | *": Not a directory") ;;
+  *) printf '%s\n' "$why" ;;
+  esac
+done`
+
+// files returns the files that can hold the domain of s. An app in a sandbox
+// has its settings in its container, and defaults reads and writes them there.
+func (s *MacOSDefaultSpec) files(c *resource.Ctx, sc scope) ([]string, error) {
+	name := s.Domain
+	if name == globalDomain {
+		name = ".GlobalPreferences"
+	}
+	if s.User == "" {
+		if !strings.HasPrefix(name, "/") {
+			name = systemPreferences + "/" + name
+		}
+		return []string{name + ".plist"}, nil
+	}
+	file := name + ".plist"
+	if s.CurrentHost {
+		id, err := macHardwareID(c)
+		if err != nil {
+			return nil, err
+		}
+		file = "ByHost/" + name + "." + id + ".plist"
+	}
+	library := filepath.Join(sc.Owner.Home, "Library")
+	return []string{
+		filepath.Join(library, "Preferences", file),
+		filepath.Join(library, "Containers", name, "Data/Library/Preferences", file),
+	}, nil
+}
+
+var hardwareID = regexp.MustCompile(`"IOPlatformUUID" = "([^"]+)"`)
+
+// macHardwareID is the ID of this Mac, which the names of its settings for the
+// current host have.
+func macHardwareID(c *resource.Ctx) (string, error) {
+	return c.Keep("mac hardware ID", func() (string, error) {
+		out, err := c.Output(resource.Command{Name: "ioreg", Args: []string{"-rd1", "-c", "IOPlatformExpertDevice"}})
+		if err != nil {
+			return "", err
+		}
+		m := hardwareID.FindStringSubmatch(out)
+		if m == nil {
+			return "", errors.New("ioreg does not say the hardware ID of this Mac")
+		}
+		return m[1], nil
+	})
+}
+
+// ManagedPaths keeps the settings file from a directory that purges, also by
+// the spelling it has on the disk: that of who wrote the domain first.
+func (macosDefaultImpl) ManagedPaths(c *resource.Ctx, s *MacOSDefaultSpec) ([]string, error) {
+	sc, ok, err := toolScope(c, s.User)
+	if err != nil || !ok {
+		return nil, err
+	}
+	files, err := s.files(c, sc)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, f := range files {
+		paths = append(paths, f)
+		entries, _ := os.ReadDir(filepath.Dir(f)) // what tend cannot list, it does not purge
+		for _, e := range entries {
+			if n := e.Name(); n != filepath.Base(f) && strings.EqualFold(n, filepath.Base(f)) {
+				paths = append(paths, filepath.Join(filepath.Dir(f), n))
+			}
+		}
+	}
+	return paths, nil
 }
 
 // observeDefault is v, a value of a property list, as plans show and compare
