@@ -36,8 +36,8 @@ const macTools = `stat() {
 	links=
 	case $1 in -L) links=-L; shift ;; -Lc) links=-L; shift; set -- -c "$@" ;; esac
 	[ "$1" = -c ] || { command stat $links "$@"; return; }
-	case $(printf %s "$2" | sed 's/%[aUGughisnY]//g') in *%*) echo "stat on the Mac: no format $2" >&2; return 1 ;; esac
-	format=$(printf %s "$2" | sed 's/%s/%z/g; s/%h/%l/g; s/%n/%N/g; s/%Y/%m/g; s/%U/%Su/g; s/%G/%Sg/g; s/%a/@%Mp%Lp/g')
+	case $(printf %s "$2" | sed 's/%[aUGughisnYZ]//g') in *%*) echo "stat on the Mac: no format $2" >&2; return 1 ;; esac
+	format=$(printf %s "$2" | sed 's/%s/%z/g; s/%h/%l/g; s/%n/%N/g; s/%Y/%m/g; s/%Z/%c/g; s/%U/%Su/g; s/%G/%Sg/g; s/%a/@%Mp%Lp/g')
 	shift 2
 	said=$(command stat $links -f "$format" "$@") || return
 	printf '%s\n' "$said" | command sed 's/@0\{0,1\}//g'
@@ -373,7 +373,7 @@ func TestMacTools(t *testing.T) {
 			{"stat -c '%a %U:%G %s %h' f z", "4640 root:wheel 4 2\n0 daemon:staff 0 1\n"},
 			{"stat -c '%n %u %g' z", "z 1 20\n"},
 			{"stat -Lc %h l; stat -L -c %h l", "2\n2\n"},
-			{"[ $(stat -c %Y z) -lt 1000000000 ]", ""},
+			{"[ $(stat -c %Y z) -lt 1000000000 ] && [ $(stat -c %Z z) -gt 1000000000 ]", ""},
 			{"sed -i s/one/two/ g && cat g; ls", "two\nf\ng\nl\nz\n"},
 			{"echo x | sed -n s/x/y/p; echo a > f", "y\n"},
 			{"find . ! -name z -printf '%P %y %m %u %g -> %l\\n' | sort", " d 755 root wheel -> \nf f 4640 root wheel -> \ng f 4640 root wheel -> \nl l 777 root wheel -> f\n"},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,12 +16,12 @@ import (
 
 // moduleRoot is the directory that the modules of these tests write in. Its
 // file log holds what their commands saw on the host as they ran.
-const moduleRoot = "/srv/tend-modules"
+const moduleRoot = "/opt/tend-e2e/modules"
 
 // moduleHost makes moduleRoot, with the files that a test finds there.
 func moduleHost(h *host, files string) {
 	h.t.Helper()
-	h.fixture("mkdir "+moduleRoot+" && cd "+moduleRoot+" && touch log"+files, "rm -rf "+moduleRoot)
+	h.fixture("mkdir -p "+path.Dir(moduleRoot)+" && mkdir "+moduleRoot+" && cd "+moduleRoot+" && touch log"+files, "rm -rf "+moduleRoot)
 }
 
 // moduleLog is what the commands logged since the last call.
@@ -80,13 +81,13 @@ dnf_package "tree" {
 }
 
 directory "sites" {
-  path            = "/srv/tend-modules/sites"
+  path            = "/opt/tend-e2e/modules/sites"
   purge_unmanaged = true
   depends_on      = [apt_package.tree, dnf_package.tree]
 }
 
 file "conf" {
-  path    = "/srv/tend-modules/server.conf"
+  path    = "/opt/tend-e2e/modules/server.conf"
   content = templatefile("templates/server.tmpl", {
     greeting = var.greeting
     sites    = directory.sites.path
@@ -94,9 +95,9 @@ file "conf" {
 }
 
 exec "reload" {
-  command      = "cd /srv/tend-modules && echo $(cat server.conf) $(ls sites) $(command -v tree > /dev/null && echo with tree) >> log && touch reloaded"
-  creates      = "/srv/tend-modules/reloaded"
-  undo         = "rm -f /srv/tend-modules/reloaded"
+  command      = "cd /opt/tend-e2e/modules && echo $(cat server.conf) $(ls sites) $(command -v tree > /dev/null && echo with tree) >> log && touch reloaded"
+  creates      = "/opt/tend-e2e/modules/reloaded"
+  undo         = "rm -f /opt/tend-e2e/modules/reloaded"
   triggered_by = [file.conf]
 }
 
@@ -115,7 +116,7 @@ const serverTemplate = "${greeting} from ${sites}:"
 // TestModuleWiredToItsCaller: a caller's file goes between two resources of one
 // module, the directory it is in and the command it triggers.
 func TestModuleWiredToItsCaller(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		moduleHost(h, "")
 		cfg := func(greeting, status string) *graph.Graph {
 			// The file comes first: only what its values name orders it.
@@ -129,15 +130,22 @@ file "status" {
 module "server" {
   source   = "./modules/server"
   greeting = "`+greeting+`"
-  package  = true
+  package  = host.os.family != "macos"
 }`, "modules/server/main.hcl", serverModule, "modules/server/templates/server.tmpl", serverTemplate)
 		}
+		// A Mac has neither type of package.
 		pkg := map[string]string{"debian": "apt_package", "rhel": "dnf_package"}[h.family]
-		hasTree := func() bool { return h.root("command -v tree").Run() == nil }
-		h.absent("tree")
+		withTree := ""
+		if !h.mac {
+			withTree = " with tree"
+			h.absent("tree")
+		}
 
 		got := strings.Fields(summary(h.apply(cfg("one", "a"))))
-		want := []string{"module.server." + pkg + ".tree:create", "module.server.directory.sites:create", "file.status:create", "module.server.file.conf:create", "module.server.exec.reload:create"}
+		want := []string{"module.server.directory.sites:create", "file.status:create", "module.server.file.conf:create", "module.server.exec.reload:create"}
+		if !h.mac {
+			want = append(want, "module.server."+pkg+".tree:create")
+		}
 		if !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want))) {
 			t.Fatalf("got %s", got)
 		}
@@ -160,7 +168,7 @@ module "server" {
 		// to, after all of that is on the host.
 		logged := func(greeting string) {
 			t.Helper()
-			if got, want := moduleLog(h), greeting+" from "+moduleRoot+"/sites: status with tree\n"; got != want {
+			if got, want := moduleLog(h), greeting+" from "+moduleRoot+"/sites: status"+withTree+"\n"; got != want {
 				t.Fatalf("logged %q, want %q", got, want)
 			}
 		}
@@ -198,7 +206,7 @@ module "server" {
 		if got := h.sh("ls " + moduleRoot); got != "log\n" {
 			t.Fatalf("left %q", got)
 		}
-		if hasTree() {
+		if !h.mac && h.root("command -v tree").Run() == nil {
 			t.Fatal("the package was not removed")
 		}
 	})
@@ -207,11 +215,11 @@ module "server" {
 // TestModuleMoves: moving resources into a module, renaming its call, giving
 // it copies and moving them between modules leaves the host alone.
 func TestModuleMoves(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		moduleHost(h, "")
 		const files = `
 directory "app" {
-  path = "/srv/tend-modules/app"
+  path = "/opt/tend-e2e/modules/app"
 }
 
 file "conf" {
@@ -222,9 +230,9 @@ file "conf" {
 `
 		const job = `
 exec "job" {
-  command = "echo ran >> /srv/tend-modules/log && touch /srv/tend-modules/done"
-  creates = "/srv/tend-modules/done"
-  undo    = "echo undone >> /srv/tend-modules/log && rm -f /srv/tend-modules/done"
+  command = "echo ran >> /opt/tend-e2e/modules/log && touch /opt/tend-e2e/modules/done"
+  creates = "/opt/tend-e2e/modules/done"
+  undo    = "echo undone >> /opt/tend-e2e/modules/log && rm -f /opt/tend-e2e/modules/done"
 `
 		const app = files + job + "  triggered_by = [file.conf]\n}\n"
 		modules := []string{
@@ -304,7 +312,7 @@ file "vhost" {
 }
 
 directory "www" {
-  path = "/srv/tend-modules/www-${var.name}"
+  path = "/opt/tend-e2e/modules/www-${var.name}"
 }
 
 file "page" {
@@ -316,7 +324,7 @@ file "page" {
 // TestModuleCopies: a key more makes one copy, a key less removes one, and
 // either triggers what the call lists, once.
 func TestModuleCopies(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		moduleHost(h, "")
 		cfg := func(sites string) *graph.Graph {
 			return h.graph(`
@@ -387,22 +395,22 @@ module "site" {
 // something else first. What it adopted needs a decision, which one removed
 // block for the call takes, but for what the module says to forget.
 func TestModuleRemoved(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		moduleHost(h, " && echo mine > theirs")
 		modules := []string{"modules/base/main.hcl", `
 file "base" {
-  path    = "/srv/tend-modules/base"
+  path    = "/opt/tend-e2e/modules/base"
   content = "base"
 }
 
 exec "base" {
-  command    = "touch /srv/tend-modules/base-on"
-  creates    = "/srv/tend-modules/base-on"
-  undo       = "cd /srv/tend-modules && echo base: $(ls) >> log && rm base-on"
+  command    = "touch /opt/tend-e2e/modules/base-on"
+  creates    = "/opt/tend-e2e/modules/base-on"
+  undo       = "cd /opt/tend-e2e/modules && echo base: $(ls) >> log && rm base-on"
   depends_on = [file.base]
 }`, "modules/legacy/main.hcl", `
 directory "app" {
-  path = "/srv/tend-modules/app"
+  path = "/opt/tend-e2e/modules/app"
 }
 
 file "conf" {
@@ -411,21 +419,21 @@ file "conf" {
 }
 
 file "theirs" {
-  path    = "/srv/tend-modules/theirs"
+  path    = "/opt/tend-e2e/modules/theirs"
   content = "tend's"
 }
 
 directory "data" {
-  path = "/srv/tend-modules/data"
+  path = "/opt/tend-e2e/modules/data"
   lifecycle {
     on_remove = "forget"
   }
 }
 
 exec "register" {
-  command    = "touch /srv/tend-modules/legacy-on"
-  creates    = "/srv/tend-modules/legacy-on"
-  undo       = "cd /srv/tend-modules && echo legacy: $(ls . app) >> log && rm legacy-on"
+  command    = "touch /opt/tend-e2e/modules/legacy-on"
+  creates    = "/opt/tend-e2e/modules/legacy-on"
+  undo       = "cd /opt/tend-e2e/modules && echo legacy: $(ls . app) >> log && rm legacy-on"
   depends_on = [file.conf, file.theirs]
 }`}
 		calls := func(when string) *graph.Graph {
@@ -521,12 +529,12 @@ module "legacy" {
 // TestModuleRemovedKeepsDataInside: what the module says to forget stays also
 // when it is in a directory that goes with the call.
 func TestModuleRemovedKeepsDataInside(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.findutils()
 		moduleHost(h, "")
 		h.apply(h.graph(`module "app" { source = "./modules/app" }`, "modules/app/main.hcl", `
 directory "app" {
-  path = "/srv/tend-modules/app"
+  path = "/opt/tend-e2e/modules/app"
 }
 
 file "conf" {
@@ -553,7 +561,7 @@ directory "data" {
 // TestModuleImport: an import block and tend import make what a module finds on
 // the host tend's own, in one copy or in every one.
 func TestModuleImport(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.findutils()
 		moduleHost(h, ` && for s in blog my.shop new; do mkdir $s && echo mine > $s/x && echo mine > $s/y; done`)
 		cfg := func(sites string) []string {
@@ -568,7 +576,7 @@ variable "dir" {}
 
 file "page" {
   for_each = ["x", "y"]
-  path     = "/srv/tend-modules/${var.dir}/${each.key}"
+  path     = "/opt/tend-e2e/modules/${var.dir}/${each.key}"
   content  = "tend's"
 }`}
 		}
@@ -626,9 +634,15 @@ file "page" {
 // are refused by name before anything changes. Declared once in the config that
 // calls them, it is there for both.
 func TestModulesShareAResource(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		moduleHost(h, "")
-		h.absent("tree")
+		typ := map[string]string{"debian": "apt_package", "rhel": "dnf_package"}[h.family]
+		tool, needs := "tree", "apt_package.tree, dnf_package.tree"
+		if h.mac {
+			tool, needs = "sh", "" // no type of package
+		} else {
+			h.absent("tree")
+		}
 		const pkg = `
 apt_package "tree" {
   when = host.os.family == "debian"
@@ -640,24 +654,24 @@ dnf_package "tree" {
   name = "tree"
 }
 `
-		const own = `
+		own := `
 variable "name" {}
 
 file "first" {
-  path    = "/srv/tend-modules/${var.name}"
+  path    = "/opt/tend-e2e/modules/${var.name}"
   content = "x"
 }
 
 exec "tree" {
-  command    = "command -v tree > /srv/tend-modules/${var.name}.tree"
-  creates    = "/srv/tend-modules/${var.name}.tree"
-  undo       = "rm /srv/tend-modules/${var.name}.tree"
+  command    = "command -v ` + tool + ` > /opt/tend-e2e/modules/${var.name}.tree"
+  creates    = "/opt/tend-e2e/modules/${var.name}.tree"
+  undo       = "rm /opt/tend-e2e/modules/${var.name}.tree"
   depends_on = [file.first]
 }
 `
 		const shared = `
 file "shared" {
-  path    = "/srv/tend-modules/shared"
+  path    = "/opt/tend-e2e/modules/shared"
   content = "x"
 }
 `
@@ -681,24 +695,25 @@ module "docker" {
 			if _, err := h.target.Apply(context.Background(), g, nil, nil); err == nil || !strings.Contains(err.Error(), "both manage") {
 				t.Fatalf("apply: %v", err)
 			}
-			if got := h.sh("ls " + moduleRoot); got != "log\n" || h.root("command -v tree").Run() == nil {
+			if got := h.sh("ls " + moduleRoot); got != "log\n" || !h.mac && h.root("command -v tree").Run() == nil {
 				t.Fatalf("a refused apply made %q", got)
 			}
 		}
-		typ := map[string]string{"debian": "apt_package", "rhel": "dnf_package"}[h.family]
-		both := h.graph(calls(""), "modules/m/main.hcl", own+pkg)
-		h.refused(both, "module.caddy."+typ+".tree and module.docker."+typ+".tree both manage "+typ+` "tree": keep one`)
-		untouched(both)
-		both = h.graph(calls(""), "modules/m/main.hcl", own+shared)
-		h.refused(both, `module.caddy.file.shared and module.docker.file.shared both manage file "/srv/tend-modules/shared": keep one`)
+		if !h.mac {
+			both := h.graph(calls(""), "modules/m/main.hcl", own+pkg)
+			h.refused(both, "module.caddy."+typ+".tree and module.docker."+typ+".tree both manage "+typ+` "tree": keep one`)
+			untouched(both)
+		}
+		both := h.graph(calls(""), "modules/m/main.hcl", own+shared)
+		h.refused(both, `module.caddy.file.shared and module.docker.file.shared both manage file "/opt/tend-e2e/modules/shared": keep one`)
 		untouched(both)
 
-		h.apply(h.graph(calls("apt_package.tree, dnf_package.tree")+pkg+shared, "modules/m/main.hcl", own))
+		h.apply(h.graph(calls(needs)+pkg+shared, "modules/m/main.hcl", own))
 		if got := h.sh("cd " + moduleRoot + " && ls && test -s caddy.tree && test -s docker.tree"); got != "caddy\ncaddy.tree\ndocker\ndocker.tree\nlog\nshared\n" {
 			t.Fatalf("made %q", got)
 		}
 		h.apply(h.graph(""))
-		if got := h.sh("ls " + moduleRoot); got != "log\n" || h.root("command -v tree").Run() == nil {
+		if got := h.sh("ls " + moduleRoot); got != "log\n" || !h.mac && h.root("command -v tree").Run() == nil {
 			t.Fatalf("left %q", got)
 		}
 	})
@@ -707,7 +722,7 @@ module "docker" {
 // TestModuleNestedWithAnyKey: copies of modules in modules, whose keys hold
 // what an address is made of, are told apart in plans, in state and in lists.
 func TestModuleNestedWithAnyKey(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		moduleHost(h, "")
 		// Each is also part of a name on the host.
 		const dots, quotes, words = `a.b["c"].file.x`, `"]. '\é`, "two  words\t☃"
@@ -720,13 +735,13 @@ func TestModuleNestedWithAnyKey(t *testing.T) {
 module "outer" {
   source   = "./modules/outer"
   for_each = [`+strings.Join(keys, ", ")+`]
-  dir      = "/srv/tend-modules/${each.key}"
+  dir      = "/opt/tend-e2e/modules/${each.key}"
 }
 
 exec "log" {
-  command      = "cd /srv/tend-modules && ls -d */*/* | wc -l >> log && touch logged"
-  creates      = "/srv/tend-modules/logged"
-  undo         = "rm -f /srv/tend-modules/logged"
+  command      = "cd /opt/tend-e2e/modules && ls -d */*/* | wc -l >> log && touch logged"
+  creates      = "/opt/tend-e2e/modules/logged"
+  undo         = "rm -f /opt/tend-e2e/modules/logged"
   triggered_by = [module.outer]
 }
 `+rest, "modules/outer/main.hcl", `
@@ -875,7 +890,7 @@ module "site" {
   triggers  = module.`+call+`.service.reload
 }`, "modules/site/main.hcl", siteModule, "modules/web/main.hcl", `
 directory "sites" {
-  path = "/srv/tend-modules/sites"
+  path = "/opt/tend-e2e/modules/sites"
 }
 
 systemd_service "web" {
@@ -888,7 +903,7 @@ output "sites_dir" { value = directory.sites.path }
 output "service" { value = systemd_service.web }
 `, "modules/web/web.service", `[Service]
 ExecStart=/usr/bin/sleep infinity
-ExecReload=/bin/sh -c 'cd /srv/tend-modules && echo reload $(cat sites/*) >> log'
+ExecReload=/bin/sh -c 'cd /opt/tend-e2e/modules && echo reload $(cat sites/*) >> log'
 [Install]
 WantedBy=multi-user.target
 `)
