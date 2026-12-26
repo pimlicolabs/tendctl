@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -409,6 +410,12 @@ func TestProbeRealPython(t *testing.T) {
 	v, home, exe, err := probeInterpreter(&resource.Ctx{Context: context.Background()}, python, me.Username)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if python == "/usr/bin/python3" && runtime.GOOS == "darwin" {
+		// Apple's only starts the one of the selected developer tools.
+		out, err := exec.Command("/usr/bin/xcrun", "--find", "python3").Output()
+		must(t, err)
+		python = strings.TrimSpace(string(out))
 	}
 	real, _ := filepath.EvalSymlinks(python)
 	if _, ok := majorMinor(v); !ok || !filepath.IsAbs(home) || exe != real {

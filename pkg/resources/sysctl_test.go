@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -592,6 +593,9 @@ func TestSysctlSecret(t *testing.T) {
 func TestSysctlSecretDropIn(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("the drop-in is root's")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("the drop-in's group is root, which macOS does not have")
 	}
 	const hostKey, configKey = "0badc0de-11111111-22222222-33333333", "44444444-55555555-66666666-77777777"
 	_, proc := sysctlAt(t)
