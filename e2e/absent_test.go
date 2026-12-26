@@ -154,16 +154,24 @@ file "in" {
 		}
 
 		// tend's state is on every host by now.
-		var real string // /var is a link on a Mac
-		if h.mac {
-			real = "/private"
+		// /var is a link on a Mac.
+		state := map[string]string{
+			"/var/lib/tend": "tend does not delete /var/lib/tend: its own state is in /var/lib/tend",
+			"/var/lib":      "tend does not delete /var/lib: its own state is in /var/lib/tend",
+			"/var":          "tend does not delete /var: its own state is in /var/lib/tend",
 		}
-		for _, path := range []string{"/var/lib/tend", "/var/lib", "/var"} {
+		if h.mac {
+			state["/private/var"] = "tend does not delete /private/var: its own state is in /var/lib/tend"
+			state["/var/lib/tend"] = "tend does not delete /private/var/lib/tend: its own state is in /var/lib/tend"
+			state["/var/lib"] = "tend does not delete /private/var/lib: its own state is in /var/lib/tend"
+			state["/var"] = "/var is a symbolic link"
+		}
+		for path, want := range state {
 			planFails(t, h, `
 directory "d" {
   path   = "`+path+`"
   absent = true
-}`, []string{"tend does not delete " + real + path + ": its own state is in /var/lib/tend"})
+}`, []string{want})
 		}
 	})
 }
