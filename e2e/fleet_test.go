@@ -355,6 +355,63 @@ exec "guard" {
 	})
 }
 
+// TestFleetMac has the Mac in a fleet, beside a host that --on leaves out. The
+// flag that names its tend is for a platform, not for a host.
+func TestFleetMac(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		dir := h.scratch("fleet")
+		r := h.route()
+		tree := writeTree(t, map[string]string{
+			"base/main.hcl": `
+variable "text" {}
+file "x" {
+  path    = "` + dir + `/x"
+  content = "${fleet.host.name}: ${var.text} on ${host.os.family}"
+}
+apt_package "tree" {
+  when = host.os.family == "debian"
+  name = "tree"
+}`,
+			"empty/main.hcl": "",
+			"fleet.hcl": fmt.Sprintf(`
+group "macs" {
+  config = ["./base"]
+  vars   = { text = "hello" }
+}
+host "mac-1" {
+  ssh    = %q
+  groups = ["macs"]
+}`, os.Getenv("TEND_E2E_MAC")) + unreachable,
+			"left.hcl": fmt.Sprintf("host \"mac-1\" {\n  ssh    = %q\n  config = [\"./empty\"]\n}\n", os.Getenv("TEND_E2E_MAC")),
+		})
+		// Without --host and the host, which the fleet file has.
+		flags := r.flags[2:]
+		run := func(want int, file string, args ...string) string {
+			t.Helper()
+			out, stderr, code := tend(t, nil, slices.Concat(args, []string{"-f", filepath.Join(tree, file)}, flags)...)
+			if code != want {
+				t.Fatalf("%q: exit %d, want %d: %s%s", args, code, want, out, stderr)
+			}
+			return out
+		}
+		has(t, run(2, "fleet.hcl", "plan", "--on", "macs", "--detailed-exitcode"), "mac-1:\n  Changes:\n    + file.x ("+dir+"/x)\n", "\nFleet: 1 host to change.\n")
+		if h.exists(dir + "/x") {
+			t.Fatal("a plan applied")
+		}
+		// The other host fails, and the Mac is planned all the same.
+		has(t, run(3, "fleet.hcl", "plan"), "+ file.x ("+dir+"/x)\n", "\ngone:\n  Error: connect to 127.0.0.1: host unreachable: ", "\nFleet: 1 host to change, 1 failed.\n")
+		has(t, run(0, "fleet.hcl", "apply", "--on", "macs", "-y"), "mac-1  file.x: create...\n", "\nFleet: 1 host applied.\n")
+		if got := h.sh("cat " + dir + "/x"); got != "mac-1: hello on macos" {
+			t.Fatalf("applied: %q", got)
+		}
+		has(t, run(0, "fleet.hcl", "plan", "--on", "macs", "--detailed-exitcode"), "\nFleet: 1 host matches its config.\n")
+		run(0, "left.hcl", "apply", "-y")
+		if h.exists(dir + "/x") {
+			t.Fatal("not deleted")
+		}
+	})
+}
+
 // A host that ssh reaches, with its own options and a sudo password from the
 // environment, which wins over TEND_SUDO_PASSWORD and is never printed. No
 // command leaves its connection open.
