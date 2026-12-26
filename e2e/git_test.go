@@ -52,6 +52,9 @@ git_config "helper" {
 		if got := h.sh("cd " + home + " && readlink .gitconfig && stat -c '%a %U' real"); got != "real\n600 tend-git\n" {
 			t.Fatalf("the file: %q", got)
 		}
+		if got := h.sh("ls -A " + home + " | grep -e gitconfig -e real"); got != ".gitconfig\nreal\n" {
+			t.Fatalf("copies left: %q", got)
+		}
 		h.apply(g)
 
 		h.undecided(h.graph(""), "git_config.email")
