@@ -1,4 +1,4 @@
-// Command tend declares what is on a Linux host in HCL and keeps it that way.
+// Command tend declares what is on a host in HCL and keeps it that way.
 package main
 
 import (

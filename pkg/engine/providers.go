@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"runtime"
 	"slices"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
@@ -21,7 +22,8 @@ func (e *Engine) providerHost() provider.Host {
 // types, and a function that ends them. Those are the graph's providers and,
 // for a record whose type the config has no provider for any more, the one
 // that last applied it, which the host kept: so a provider can leave the
-// config together with its resources.
+// config together with its resources. Types that do not work on this system are
+// set apart (elsewhere).
 //
 // It fails for a record whose type is nowhere, such as one of a newer tend, so
 // every record of a run has its type. Without it tend can neither delete the
@@ -83,6 +85,7 @@ func (e *Engine) withProviders(g *graph.Graph, st *state.State) (_ *Engine, end 
 			return nil, nil, fmt.Errorf("%s: the provider that last applied it: %w\nDeclare its provider in the config again: then that one is used", rec.Address, err)
 		}
 	}
+	with.setApart(runtime.GOOS)
 	return &with, stop, nil
 }
 

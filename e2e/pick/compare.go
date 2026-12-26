@@ -22,8 +22,9 @@ type changes struct {
 }
 
 // compare finds the declarations that differ. Comments, formatting and the
-// place of a declaration in its package do not count.
-func compare(files []file) (changes, error) {
+// place of a declaration in its package do not count, nor does what goos does
+// not build.
+func compare(files []file, goos string) (changes, error) {
 	var c changes
 	before, after := map[string]string{}, map[string]string{}
 	for _, f := range files {
@@ -34,10 +35,10 @@ func compare(files []file) (changes, error) {
 		if strings.HasSuffix(f.path, "_test.go") && path.Dir(f.path) != "e2e" {
 			continue // a unit test
 		}
-		if err := declarations(before, f.path, f.old); err != nil {
+		if err := declarations(before, goos, f.path, f.old); err != nil {
 			return c, err
 		}
-		if err := declarations(after, f.path, f.new); err != nil {
+		if err := declarations(after, goos, f.path, f.new); err != nil {
 			return c, err
 		}
 	}
@@ -63,16 +64,16 @@ func compare(files []file) (changes, error) {
 }
 
 // declarations adds the package-level declarations of a source file to
-// decls, each with its tokens as text. A file that Linux does not build has
+// decls, each with its tokens as text. A file that goos does not build has
 // none.
-func declarations(decls map[string]string, file string, src []byte) error {
+func declarations(decls map[string]string, goos, file string, src []byte) error {
 	if src == nil {
 		return nil
 	}
-	linux := build.Default
-	linux.GOOS, linux.GOARCH, linux.CgoEnabled = "linux", "amd64", false
-	linux.OpenFile = func(string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(src)), nil }
-	if ok, err := linux.MatchFile(path.Dir(file), path.Base(file)); err != nil || !ok {
+	system := build.Default
+	system.GOOS, system.GOARCH, system.CgoEnabled = goos, "amd64", false
+	system.OpenFile = func(string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(src)), nil }
+	if ok, err := system.MatchFile(path.Dir(file), path.Base(file)); err != nil || !ok {
 		return err
 	}
 	fset := token.NewFileSet()

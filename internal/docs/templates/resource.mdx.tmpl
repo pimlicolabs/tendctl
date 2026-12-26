@@ -12,7 +12,9 @@ import Attribute from '~/components/Attribute.astro';
 
 {{range split .Doc}}{{text .}}
 
-{{end}}{{if .Provider}}The type is in the `{{.Provider}}` [provider](/docs/guides/providers/), which the
+{{end}}Works on {{systems .Systems}}.
+
+{{if .Provider}}The type is in the `{{.Provider}}` [provider](/docs/guides/providers/), which the
 config has to declare.
 
 {{end}}## Example
@@ -41,9 +43,10 @@ an argument of its own{{else if .Triggerable}}, including [`triggered_by`](/docs
 
 What a change to another resource does to this one: list that resource in the
 argument of the action, or name the action in its
-[`triggers`](/docs/reference/meta-arguments/#triggers). When several fire in one
+[`triggers`](/docs/reference/meta-arguments/#triggers).
+{{- if gt (len .TriggerActions) 1}} When several fire in one
 apply, only the last of them in this order runs, once: it does everything that
-those before it do.
+those before it do.{{end}}
 {{$type := .Name}}{{range .TriggerActions}}
 <Attribute type="list of resources">
 

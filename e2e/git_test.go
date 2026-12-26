@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -9,8 +10,9 @@ import (
 )
 
 func TestGitConfigLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-git")
+		h.installGit()
 		h.user("tend-git")
 		h.as("tend-git", "git config --global user.name Orig && git config --global user.email orig@tend.test")
 		g := h.graph(`
@@ -38,7 +40,7 @@ git_config "helper" {
 
 		// A value with what git and sed read otherwise, into a file that a link
 		// leads to and that only its user reads.
-		h.sh("cd /home/tend-git && mv .gitconfig real && chmod 600 real && ln -s real .gitconfig")
+		h.sh("cd " + home + " && mv .gitconfig real && chmod 600 real && ln -s real .gitconfig")
 		h.apply(h.graph(`git_config "email" {
   user  = "tend-git"
   key   = "user.email"
@@ -47,8 +49,11 @@ git_config "helper" {
 		if got := set(); got != "user.name=Orig\nuser.email=a \"b\" \\ & / # c\n" {
 			t.Fatalf("config: %q", got)
 		}
-		if got := h.sh("cd /home/tend-git && readlink .gitconfig && stat -c '%a %U' real"); got != "real\n600 tend-git\n" {
+		if got := h.sh("cd " + home + " && readlink .gitconfig && stat -c '%a %U' real"); got != "real\n600 tend-git\n" {
 			t.Fatalf("the file: %q", got)
+		}
+		if got := h.sh("ls -A " + home + " | grep -e gitconfig -e real"); got != ".gitconfig\nreal\n" {
+			t.Fatalf("copies left: %q", got)
 		}
 		h.apply(g)
 
@@ -63,6 +68,11 @@ git_config "helper" {
 			t.Fatalf("deleted: %q", got)
 		}
 
+		if h.mac {
+			h.apply(h.graph(""))
+			return // Apple's git cannot be taken away
+		}
+
 		// git gone: the key cannot be unset while the file that holds it is
 		// there, and is gone with it.
 		h.apply(g)
@@ -71,7 +81,7 @@ git_config "helper" {
 		if want := `git is needed to remove git_config "tend-git: `; err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v", err)
 		}
-		h.sh("rm /home/tend-git/.gitconfig")
+		h.sh("rm " + home + "/.gitconfig")
 		h.apply(h.graph(""))
 	})
 }
@@ -92,13 +102,14 @@ echo local > untracked`)
 }
 
 func TestGitRepoAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-git")
+		h.installGit()
 		gitCheckout(h)
-		const app = "/home/tend-git/app"
+		app := home + "/app"
 		g := h.graph(`
 git_repo "app" {
-  url  = "/home/tend-git/origin.git"
+  url  = "` + home + `/origin.git"
   path = "` + app + `"
   user = "tend-git"
 }`)
@@ -119,7 +130,7 @@ git_repo "app" {
 			t.Fatalf("got %s", got)
 		}
 		h.apply(h.graph(""))
-		if h.exists(app) || !h.exists("/home/tend-git/origin.git") {
+		if h.exists(app) || !h.exists(home+"/origin.git") {
 			t.Fatal("removal deleted the wrong thing")
 		}
 	})
@@ -127,17 +138,18 @@ git_repo "app" {
 
 // A remote that is gone fails the plan with git's own reason.
 func TestGitRepoRemoteGone(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-git")
+		h.installGit()
 		gitCheckout(h)
-		h.sh("rm -rf /home/tend-git/origin.git")
+		h.sh("rm -rf " + home + "/origin.git")
 		_, err := h.target.Plan(context.Background(), h.graph(`
 git_repo "app" {
-  url  = "/home/tend-git/origin.git"
-  path = "/home/tend-git/app"
+  url  = "`+home+`/origin.git"
+  path = "`+home+`/app"
   user = "tend-git"
 }`))
-		if want := "fatal: '/home/tend-git/origin.git' does not appear to be a git repository"; err == nil || !strings.Contains(err.Error(), want) {
+		if want := "fatal: '" + home + "/origin.git' does not appear to be a git repository"; err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("error %v, want %q in it", err, want)
 		}
 	})
@@ -147,11 +159,12 @@ git_repo "app" {
 // is left or deleted as on_remove says, but what a resource manages in it
 // stays.
 func TestGitRepoReplaced(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-git")
 		h.findutils()
-		h.install("git")
+		h.installGit()
 		gitCheckout(h)
-		const app, moved = "/home/tend-git/app", "/home/tend-git/moved"
+		app, moved := home+"/app", home+"/moved"
 		cfg := func(path, onRemove string) *graph.Graph {
 			return h.graph(`
 file "env" {
@@ -159,13 +172,13 @@ file "env" {
   content = "A=1\n"
 }
 git_repo "app" {
-  url  = "/home/tend-git/origin.git"
+  url  = "` + home + `/origin.git"
   path = "` + path + `"
   user = "tend-git"
   ` + onRemove + `
 }`)
 		}
-		h.sh("install -d -o tend-git -g tend-git " + app + "/config")
+		h.sh("install -d -o tend-git -g " + h.group("tend-git") + " " + app + "/config")
 		for _, on := range []string{"forget", "delete"} {
 			if got := summary(h.apply(cfg(app, ""))); !strings.Contains(got, "git_repo.app:create(adopt)") {
 				t.Fatalf("got %s", got)
@@ -199,8 +212,9 @@ file "env" {
 // TestGitRepoIgnored: an attribute changed by hand and ignored stays as it is
 // while an apply changes the other one.
 func TestGitRepoIgnored(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.install("git")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-git")
+		h.installGit()
 		h.user("tend-git")
 		h.as("tend-git", `set -e
 git config --global user.name tend
@@ -213,7 +227,7 @@ git commit -q --allow-empty -m one
 git commit -q --allow-empty -m two
 git push -q origin main
 cp -r ~/origin.git ~/mirror.git`)
-		const app = "/home/tend-git/app"
+		app := home + "/app"
 		cfg := func(repo, ignore string, late ...string) *graph.Graph {
 			before, after := "", ""
 			if len(late) == 2 {
@@ -221,7 +235,7 @@ cp -r ~/origin.git ~/mirror.git`)
 			}
 			return h.graph(before + `
 git_repo "app" {
-  url  = "/home/tend-git/` + repo + `"
+  url  = "` + home + `/` + repo + `"
   path = "` + app + `"
   user = "tend-git"
   depends_on = [` + after + `]
@@ -233,7 +247,7 @@ git_repo "app" {
 		check := func(repo, commit string) {
 			t.Helper()
 			got := h.as("tend-git", "cd app && git config remote.origin.url && git log -1 --format=%s")
-			if want := "/home/tend-git/" + repo + "\n" + commit + "\n"; got != want {
+			if want := home + "/" + repo + "\n" + commit + "\n"; got != want {
 				t.Fatalf("got %q, want %q", got, want)
 			}
 		}
@@ -255,7 +269,7 @@ git_repo "app" {
 cp -r origin.git third.git
 cd app && git reset -q --hard origin/main
 cd ~/work && git commit -q --allow-empty -m late && git push -q ~/third.git main:next && git reset -q --hard HEAD~1`)
-		late := cfg("third.git", "commit", lateExec("cd /home/tend-git/third.git/refs/heads && cp next main && touch /var/tmp/tend-git-late", "/var/tmp/tend-git-late"), "exec.late")
+		late := cfg("third.git", "commit", lateExec("cd "+home+"/third.git/refs/heads && cp next main && touch /var/tmp/tend-git-late", "/var/tmp/tend-git-late"), "exec.late")
 		h.fixture("true", "rm -f /var/tmp/tend-git-late")
 		applyLate(h, late)
 		check("third.git", "two")
@@ -372,7 +386,7 @@ git_repo "app" {
 func gitOrigin(h *host) (one, two, hidden string) {
 	h.t.Helper()
 	h.user("tend-git")
-	h.sh("chmod 755 /home/tend-git")
+	h.sh("chmod 755 " + h.home("tend-git"))
 	out := h.as("tend-git", `set -e
 git config --global user.name tend
 git config --global user.email tend@tend.test
@@ -397,14 +411,15 @@ git rev-parse 'v1^{commit}' main $hidden`)
 // TestGitRepoPinned: one apply moves a checkout between a branch, a tag and a
 // commit, either way, in place.
 func TestGitRepoPinned(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-git")
 		h.installGit()
 		one, two, hidden := gitOrigin(h)
-		const app = "/home/tend-git/app"
+		app := home + "/app"
 		cfg := func(at, ignore string) *graph.Graph {
 			return h.graph(`
 git_repo "app" {
-  url  = "file:///home/tend-git/origin.git"
+  url  = "file://` + home + `/origin.git"
   path = "` + app + `"
   user = "tend-git"
   ` + at + `
@@ -474,13 +489,13 @@ git_repo "app" {
 
 		// A pinned commit asks the repository nothing once it is there.
 		h.apply(cfg(commit(two), ""))
-		h.sh("mv /home/tend-git/origin.git /home/tend-git/away.git")
+		h.sh("mv " + home + "/origin.git " + home + "/away.git")
 		if p := h.plan(cfg(commit(two), "")); !p.Empty() {
 			t.Fatalf("got %s", summary(p))
 		}
 		h.apply(cfg(commit(one), ""))
 		check(one, "")
-		h.sh("mv /home/tend-git/away.git /home/tend-git/origin.git")
+		h.sh("mv " + home + "/away.git " + home + "/origin.git")
 
 		// Moved by hand, it is put back, or stays when commit is ignored,
 		// until the config names another one.
@@ -496,11 +511,11 @@ git_repo "app" {
 		h.apply(cfg(commit(hidden), `"commit"`))
 		check(hidden, "")
 
-		if _, err := h.target.Plan(context.Background(), cfg(`tag = "gone"`, "")); err == nil || !strings.Contains(err.Error(), "find the commit of tag gone on file:///home/tend-git/origin.git: no tag gone") {
+		if _, err := h.target.Plan(context.Background(), cfg(`tag = "gone"`, "")); err == nil || !strings.Contains(err.Error(), "find the commit of tag gone on file://"+home+"/origin.git: no tag gone") {
 			t.Fatalf("err = %v", err)
 		}
 		missing := strings.Repeat("0", 40)
-		if err := akApplyErr(h, cfg(commit(missing), "")); err == nil || !strings.Contains(err.Error(), "commit "+missing+" is on no branch or tag of file:///home/tend-git/origin.git") {
+		if err := akApplyErr(h, cfg(commit(missing), "")); err == nil || !strings.Contains(err.Error(), "commit "+missing+" is on no branch or tag of file://"+home+"/origin.git") {
 			t.Fatalf("err = %v", err)
 		}
 		check(hidden, "")
@@ -515,38 +530,48 @@ git_repo "app" {
 // directory, where the user could not, and the same apply clones into it. The
 // directory is its resource's: removing the checkout empties it.
 func TestGitRepoInADirectoryResource(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-git")
 		h.installGit()
 		one, _, _ := gitOrigin(h)
-		const app = "/srv/tend-git-app"
-		h.fixture("mkdir -p /srv", "rm -rf "+app)
-		user := `
+		srv := h.scratch("git")
+		app := srv + "/app"
+		// The user is the config's own where tend has the type user.
+		name, group, user := "user.app.name", "user.app.name", `
 user "app" {
   name   = "tend-git-app"
   system = true
-  home   = "` + app + `"
+  home   = "`+app+`"
 }`
+		if h.mac {
+			h.user("tend-git-app")
+			name, group, user = `"tend-git-app"`, strconv.Quote(h.group("tend-git-app")), ""
+		}
 		directory := func(attrs string) string {
 			return `
 directory "app" {
   path  = "` + app + `"
-  owner = user.app.name
-  group = user.app.name
+  owner = ` + name + `
+  group = ` + group + `
   ` + attrs + `
 }`
 		}
 		repo := func(attrs string) string {
 			return `
 git_repo "app" {
-  url  = "file:///home/tend-git/origin.git"
+  url  = "file://` + home + `/origin.git"
   path = "` + app + `"
-  user = user.app.name
+  user = ` + name + `
   ` + attrs + `
 }`
 		}
 		// git refuses a repository that another user owns.
-		h.fixture("cp -r /home/tend-git/origin.git /srv/tend-git-origin.git && chown -R root:root /srv/tend-git-origin.git && git config --system --add safe.directory '*'",
-			"rm -rf /srv/tend-git-origin.git; git config --system --unset-all safe.directory")
+		h.sh("cp -r " + home + "/origin.git " + srv + "/origin.git && chown -R root " + srv + "/origin.git")
+		if h.mac {
+			h.as("tend-git-app", "git config --global --add safe.directory '*'")
+		} else {
+			h.fixture("git config --system --add safe.directory '*'", "git config --system --unset-all safe.directory")
+		}
 		const after = "depends_on = [directory.app]\n"
 		pinned := after + `commit = "` + one + `"`
 		both := func(attrs string) *graph.Graph { return h.graph(user + directory("") + repo(attrs)) }
@@ -563,8 +588,8 @@ git_repo "app" {
 		}
 		const cloned, empty = "tend-git-app 755 .git f", "tend-git-app 755"
 
-		// Without the directory resource, git_repo makes the directory, in /srv
-		// where the user could not, and it is git_repo's: a clone that fails
+		// Without the directory resource, git_repo makes the directory, where the user
+		// could not, and it is git_repo's: a clone that fails
 		// leaves none, and removal deletes it.
 		for _, at := range []string{"", `commit = "` + one + `"`} {
 			if err := akApplyErr(h, h.graph(user+repo(`tag = "gone"`))); err == nil {
@@ -644,7 +669,7 @@ directory "config" {
 
 		// Another's empty directory is not cloned into, unless the same apply
 		// gives it to the user. Neither does root work in the user's.
-		h.sh("chown root:root " + app)
+		h.sh("chown root " + app)
 		if err := akApplyErr(h, h.graph(user+repo(""))); err == nil || !strings.Contains(err.Error(), app+" is empty, but belongs to root, and tend-git-app clones into it: give it to tend-git-app") {
 			t.Fatalf("err = %v", err)
 		}
@@ -655,7 +680,7 @@ directory "config" {
 		want(empty)
 		if err := akApplyErr(h, h.graph(`
 git_repo "app" {
-  url  = "file:///srv/tend-git-origin.git"
+  url  = "file://`+srv+"/origin.git"+`"
   path = "`+app+`"
 }`+user)); err == nil || !strings.Contains(err.Error(), "root does not work in "+app) {
 			t.Fatalf("err = %v", err)

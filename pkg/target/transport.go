@@ -23,6 +23,10 @@ type Transport interface {
 	// gives, and its end, must reach the command while it runs: that is how
 	// a Remote stops its agent. When ctx ends, Run returns soon, whatever
 	// becomes of the command.
+	//
+	// No error does not mean that the command succeeded: a host can report
+	// every command as successful, as Tailscale SSH does on macOS. What it
+	// printed has to show that.
 	Run(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error
 	// String names the host for messages.
 	String() string
@@ -91,7 +95,8 @@ func (s *SSH) args(extra ...string) ([]string, error) {
 }
 
 func (s *SSH) Run(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error {
-	args, err := s.args(s.Destination, "--", command)
+	// The host gives the command to the user's login shell.
+	args, err := s.args(s.Destination, "--", "sh -c "+quote(command))
 	if err != nil {
 		return err
 	}
@@ -115,6 +120,13 @@ func (s *SSH) Run(ctx context.Context, command string, stdin io.Reader, stdout, 
 		return fmt.Errorf("%w: ssh %s: %w", ErrUnreachable, s.Destination, err)
 	}
 	return err
+}
+
+// quote makes one word of s that every login shell reads as s, also fish and
+// csh. fish reads a backslash between single quotes as sh does not, so none
+// stays there.
+func quote(s string) string {
+	return "'" + strings.NewReplacer(`'`, `'\''`, `\`, `'\\'`).Replace(s) + "'"
 }
 
 // connecting is the ssh that opens the shared connection. What it runs for

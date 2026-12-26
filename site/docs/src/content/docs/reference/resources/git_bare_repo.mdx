@@ -16,6 +16,8 @@ tend manages its default branch and that the user owns everything in it, not wha
 
 Removing it deletes the repository with everything pushed to it, but keeps what other resources manage in it: use `lifecycle { prevent_destroy = true }` or `on_remove` = `"forget"` to keep it all.
 
+Works on Linux and macOS.
+
 ## Example
 
 ```hcl

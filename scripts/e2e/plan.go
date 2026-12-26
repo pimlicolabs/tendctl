@@ -24,7 +24,8 @@ const (
 )
 
 // containers is the pool of the tests that run in containers of any image, on
-// builders. The others are named after the image of their droplets.
+// builders. The Mac is another, and the others are named after the image of
+// their droplets.
 const containers = "containers"
 
 // contained reports whether an image is one of a container, such as
@@ -39,7 +40,7 @@ func slots(pool string) int {
 	return 1
 }
 
-// job is one test on one image, of a droplet or of a container.
+// job is one test on one image, of a droplet or of a container, or on the Mac.
 type job struct {
 	test, image string
 	// pool names the machines that can run it.
@@ -62,24 +63,35 @@ func (j *job) String() string { return j.test + " " + j.image }
 
 // runsOn reports whether a test can run on an image.
 func (t test) runsOn(image string) bool {
+	if image == macImage {
+		return t.mac
+	}
 	if contained(image) && t.droplet || !contained(image) && t.docker {
 		return false
 	}
 	return t.family == "" || t.family == family(image)
 }
 
-// belongs reports whether a full run has a test on an image: in containers what
-// they can hold, and on droplets the rest, and what a container holds only in
+// belongs reports whether a full run has a test on an image: in containers and
+// on the Mac what they can hold, and on droplets the rest, and what a container holds only in
 // part, once for each family.
 func (t test) belongs(image string) bool {
-	return t.runsOn(image) && (contained(image) || t.droplet || t.dropletToo && slices.Contains(bothImages, image))
+	return t.runsOn(image) && (renews(poolOf(image)) || t.droplet || t.dropletToo && slices.Contains(bothImages, image))
 }
 
 // beforeRelease reports whether the full run before a release has a test on an
 // image: all that can run there, except that a droplet of hostImages or
 // moreImages leaves out what a container holds as well.
 func (t test) beforeRelease(image string) bool {
-	return t.runsOn(image) && (contained(image) || t.droplet || t.dropletToo || slices.Contains(images, image))
+	return t.runsOn(image) && (renews(poolOf(image)) || t.droplet || t.dropletToo || slices.Contains(images, image))
+}
+
+// poolOf names the machines that run the tests on an image.
+func poolOf(image string) string {
+	if contained(image) {
+		return containers
+	}
+	return image
 }
 
 // jobsFor pairs tests with those of the images where they are to run.
@@ -90,11 +102,7 @@ func jobsFor(tests []test, images []string, where func(test, string) bool, timin
 			if !where(t, image) {
 				continue
 			}
-			pool := image
-			if contained(image) {
-				pool = containers
-			}
-			jobs = append(jobs, &job{test: t.name, image: image, pool: pool})
+			jobs = append(jobs, &job{test: t.name, image: image, pool: poolOf(image)})
 		}
 	}
 	// A test that is new, or new on an image, counts as an average one.
@@ -123,6 +131,9 @@ func (j *job) share() time.Duration { return j.takes / time.Duration(slots(j.poo
 
 // wanted is how many machines of a pool are worth having for this much work.
 func wanted(pool string, work time.Duration) int {
+	if pool == macImage && work > 0 {
+		return 1
+	}
 	per := perDroplet
 	if pool == containers {
 		per = perBuilder
@@ -168,6 +179,8 @@ func estimate(jobs []*job, limit int, timings map[string]float64) string {
 		boot := 100 * time.Second
 		if s, ok := timings["boot "+pool]; ok {
 			boot = seconds(s)
+		} else if pool == macImage {
+			boot = 0
 		}
 		busy := make([]time.Duration, max(1, have[pool])*slots(pool))
 		for i := range busy {
@@ -186,7 +199,7 @@ func estimate(jobs []*job, limit int, timings map[string]float64) string {
 	}
 	// With fewer machines than pools, one pool waits for another.
 	longest = max(longest, sum/time.Duration(max(1, total)))
-	text := fmt.Sprintf("%d jobs, %s, about %d min, about $%.2f", len(jobs), machineCount(total-have[containers], have[containers]), int(math.Ceil(longest.Minutes())), cost)
+	text := fmt.Sprintf("%d jobs, %s, about %d min, about $%.2f", len(jobs), machineCount(have), int(math.Ceil(longest.Minutes())), cost)
 	if n := min(warm, have[containers]); n > 0 {
 		text += fmt.Sprintf(", and up to $%.2f for %d builders that wait for the next run", float64(n)*price(containers, idleAfter+reapEvery), n)
 	}
@@ -194,6 +207,9 @@ func estimate(jobs []*job, limit int, timings map[string]float64) string {
 }
 
 func price(pool string, lived time.Duration) float64 {
+	if pool == macImage {
+		return 0
+	}
 	hour := dropletHour
 	if pool == containers {
 		hour = builderHour
@@ -201,14 +217,25 @@ func price(pool string, lived time.Duration) float64 {
 	return max(dropletLeast, lived.Hours()*hour)
 }
 
-func machineCount(droplets, builders int) string {
-	switch {
-	case builders == 0:
-		return fmt.Sprintf("%d droplets", droplets)
-	case droplets == 0:
-		return fmt.Sprintf("%d builders", builders)
+// machineCount says how many machines there are, by pool.
+func machineCount(have map[string]int) string {
+	droplets := 0
+	for pool, n := range have {
+		if pool != containers && pool != macImage {
+			droplets += n
+		}
 	}
-	return fmt.Sprintf("%d droplets, %d builders", droplets, builders)
+	var parts []string
+	if droplets > 0 || have[containers]+have[macImage] == 0 {
+		parts = append(parts, fmt.Sprintf("%d droplets", droplets))
+	}
+	if n := have[containers]; n > 0 {
+		parts = append(parts, fmt.Sprintf("%d builders", n))
+	}
+	if have[macImage] > 0 {
+		parts = append(parts, "the Mac")
+	}
+	return strings.Join(parts, ", ")
 }
 
 // byLength sorts jobs, the longest first.

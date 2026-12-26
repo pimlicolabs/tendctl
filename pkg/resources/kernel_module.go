@@ -82,6 +82,8 @@ var (
 	// release, and bootDir the kernels' initramfs images.
 	kernelModulesDir = "/lib/modules"
 	bootDir          = "/boot"
+	// kernelReleasePath has the running kernel's release.
+	kernelReleasePath = "/proc/sys/kernel/osrelease"
 )
 
 // moduleLoadPath lists the module for systemd-modules-load at boot.
@@ -626,7 +628,7 @@ func moduleHolders(names []string) string {
 
 // kernelRelease is the running kernel's release, as uname -r prints it.
 func kernelRelease() (string, error) {
-	b, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	b, err := os.ReadFile(kernelReleasePath)
 	return strings.TrimSpace(string(b)), err
 }
 

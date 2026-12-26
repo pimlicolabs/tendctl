@@ -145,11 +145,11 @@ func zipOf(t *testing.T, entries []archiveEntry, unix bool) []byte {
 	return buf.Bytes()
 }
 
-// putArchive writes an archive to /root/tend-e2e-<name> on the host, as a
+// putArchive writes an archive to tend-e2e-<name> in root's home on the host, as a
 // fixture, and returns its path and SHA-256.
 func putArchive(h *host, name string, b []byte) (path, sum string) {
 	h.t.Helper()
-	path = "/root/tend-e2e-" + name
+	path = h.home("root") + "/tend-e2e-" + name
 	h.fixture("echo "+base64.StdEncoding.EncodeToString(b)+" | base64 -d > "+path, "rm -f "+path)
 	s := sha256.Sum256(b)
 	return path, hex.EncodeToString(s[:])
@@ -173,13 +173,14 @@ archive %q {
 func archiveListing(h *host, dir string) string {
 	h.t.Helper()
 	h.findutils()
-	return h.sh("cd " + dir + " && stat -c '%a %U %G' . && find . -mindepth 1 -printf '%P %y %m %u %g -> %l\\n' | sed 's/ -> $//' | LC_ALL=C sort && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2")
+	return h.sh("cd "+dir+" && stat -c '%a %U %G' . && find . -mindepth 1 -printf '%P %y %m %u %g -> %l\\n' | sed 's/ -> $//' | LC_ALL=C sort") +
+		h.sh("cd "+dir+" && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2")
 }
 
 // manifestOf is the path of the manifest of the archive extracted into dir.
-func manifestOf(dir string) string {
+func manifestOf(h *host, dir string) string {
 	s := sha256.Sum256([]byte(dir))
-	return "/var/lib/tend/data/archive-" + hex.EncodeToString(s[:])[:16] + ".json"
+	return h.stateDir() + "/data/archive-" + hex.EncodeToString(s[:])[:16] + ".json"
 }
 
 // changedDrift returns the "changed" attribute that drift reports for addr.
@@ -202,9 +203,9 @@ func changedDrift(p *engine.Plan, addr string) []string {
 }
 
 func TestArchiveLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("archive") + "/app"
 		h.findutils()
-		const dir = "/opt/tend-e2e-app"
 		v1, v1sum := putArchive(h, "app-1.tgz", gzipOf(tarOf(t, []archiveEntry{
 			{name: "app-1.0/bin/tool", mode: 0o755, body: "#!/bin/sh\necho 1.0\n"},
 			{name: "app-1.0/share/doc.txt", mode: 0o644, body: "docs\n"},
@@ -218,7 +219,7 @@ func TestArchiveLifecycle(t *testing.T) {
 			{name: "app-2.0/share/new.txt", mode: 0o644, body: "new\n"},
 		})))
 		cfg := func(source, sum, owner string) string {
-			return archiveBlock("app", dir, source, sum, 1, `owner = "`+owner+`"`, `group = "`+owner+`"`)
+			return archiveBlock("app", dir, source, sum, 1, `owner = "`+owner+`"`, `group = "`+h.group(owner)+`"`)
 		}
 		g := h.graph(cfg(v1, v1sum, "daemon"))
 		if got := summary(h.apply(g)); got != "archive.app:create" {
@@ -241,15 +242,16 @@ share/other.txt f 644 daemon daemon
 		if got := h.sh("stat -c %h " + dir + "/lib/tool"); got != "2\n" {
 			t.Fatalf("lib/tool is not a hard link: %s", got)
 		}
-		if got := h.sh("stat -c %a " + manifestOf(dir)); got != "600\n" {
+		if got := h.sh("stat -c %a " + manifestOf(h, dir)); got != "600\n" {
 			t.Fatalf("manifest mode %s", got)
 		}
 
 		// Changes by hand are drift, each named; the apply puts them back,
 		// and writes nothing through a link in a file's place.
-		hostname := h.sh("cat /etc/hostname")
-		h.sh("cd " + dir + " && echo more >> share/doc.txt && rm bin/tool && chmod 0700 share && chown root:root share/other.txt" +
-			" && chmod 0700 . && chown root . && chgrp -h root share/link && ln -sf /etc/hostname lib/tool")
+		victim := h.scratch("archive-victim") + "/f"
+		h.sh("echo mine > " + victim)
+		h.sh("cd " + dir + " && echo more >> share/doc.txt && rm bin/tool && chmod 0700 share && chown root:" + h.group("root") + " share/other.txt" +
+			" && chmod 0700 . && chown root . && chgrp -h " + h.group("root") + " share/link && ln -sf " + victim + " lib/tool")
 		p := h.plan(g)
 		if got := summary(p); got != "archive.app:update" {
 			t.Fatalf("got %s", got)
@@ -262,8 +264,8 @@ share/other.txt f 644 daemon daemon
 		if got := archiveListing(h, dir); got != listing {
 			t.Fatalf("not put back:\n%s\nwant:\n%s", got, listing)
 		}
-		if got := h.sh("cat /etc/hostname"); got != hostname {
-			t.Fatalf("/etc/hostname: %q, was %q", got, hostname)
+		if got := h.sh("cat " + victim); got != "mine\n" {
+			t.Fatalf("written through a link: %q", got)
 		}
 
 		// What the software writes, and a touch, are no change.
@@ -284,7 +286,7 @@ share/other.txt f 644 daemon daemon
 		if got := summary(h.apply(h.graph(cfg(v2, v2sum, "root")))); got != "archive.app:update" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cd " + dir + " && stat -c %U:%G . bin/tool share share/new.txt logs/a"); got != "root:root\nroot:root\nroot:root\nroot:root\nroot:root\n" {
+		if got := h.sh("cd " + dir + " && stat -c %U:%G . bin/tool share share/new.txt && stat -c %U logs/a"); got != strings.Repeat("root:"+h.group("root")+"\n", 4)+"root\n" {
 			t.Fatalf("owners:\n%s", got)
 		}
 
@@ -292,14 +294,15 @@ share/other.txt f 644 daemon daemon
 		if got := summary(h.apply(h.graph(""))); got != "archive.app:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if h.exists(dir) || h.exists(manifestOf(dir)) {
+		if h.exists(dir) || h.exists(manifestOf(h, dir)) {
 			t.Fatal("not deleted")
 		}
 	})
 }
 
 func TestArchiveFormats(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		opt := h.scratch("formats")
 		h.findutils()
 		bz2, err := os.ReadFile("../pkg/resources/testdata/archive-tree.tar.bz2")
 		if err != nil {
@@ -328,12 +331,12 @@ func TestArchiveFormats(t *testing.T) {
 		var cfg strings.Builder
 		for _, f := range formats {
 			src, sum := putArchive(h, "fmt."+f.name, f.b)
-			cfg.WriteString(archiveBlock(f.name, "/opt/tend-e2e-"+f.name, src, sum, f.strip))
+			cfg.WriteString(archiveBlock(f.name, opt+"/"+f.name, src, sum, f.strip))
 		}
 		fat, fatSum := putArchive(h, "fmt.fat.zip", zipOf(t, []archiveEntry{
 			{name: "DIR/", dir: true}, {name: "DIR/FOO-UNAR.TXT", body: "fat"},
 		}, false))
-		cfg.WriteString(archiveBlock("fat", "/opt/tend-e2e-fat", fat, fatSum, 0))
+		cfg.WriteString(archiveBlock("fat", opt+"/fat", fat, fatSum, 0))
 		// A directory that only its trailing slash marks, as Java's jar and
 		// Go's zip.Writer.Create write them.
 		var slash bytes.Buffer
@@ -351,7 +354,7 @@ func TestArchiveFormats(t *testing.T) {
 			t.Fatal(err)
 		}
 		slashed, slashedSum := putArchive(h, "fmt.slash.zip", slash.Bytes())
-		cfg.WriteString(archiveBlock("slash", "/opt/tend-e2e-slash", slashed, slashedSum, 0, `owner = "nobody"`))
+		cfg.WriteString(archiveBlock("slash", opt+"/slash", slashed, slashedSum, 0, `owner = "nobody"`))
 		misc, miscSum := putArchive(h, "fmt.misc.txz", xzOf(t, tarOf(t, []archiveEntry{
 			{name: "くらとみ/ファイル.txt", mode: 0o644, body: "non-ASCII"},
 			{name: "a b/'q\"$x", mode: 0o644, body: "quotable"},
@@ -359,33 +362,37 @@ func TestArchiveFormats(t *testing.T) {
 			{name: "ro/f", mode: 0o444, body: "read only"},
 			{name: "bin/su", mode: 0o4755, body: "setuid"},
 		})))
-		cfg.WriteString(archiveBlock("misc", "/opt/tend-e2e-misc", misc, miscSum, 0))
+		cfg.WriteString(archiveBlock("misc", opt+"/misc", misc, miscSum, 0))
 		h.apply(h.graph(cfg.String()))
 
-		want := archiveListing(h, "/opt/tend-e2e-tar")
-		if !strings.HasPrefix(want, `755 root root
-bin d 755 root root
-bin/tool f 755 root root
-lib d 750 root root
-lib/data f 600 root root
-share d 755 root root
-share/doc.txt f 644 root root
-share/link l 777 root root -> doc.txt
-`) {
+		want := archiveListing(h, opt+"/tar")
+		if !strings.HasPrefix(want, strings.ReplaceAll(`755 root GROUP
+bin d 755 root GROUP
+bin/tool f 755 root GROUP
+lib d 750 root GROUP
+lib/data f 600 root GROUP
+share d 755 root GROUP
+share/doc.txt f 644 root GROUP
+share/link l 777 root GROUP -> doc.txt
+`, "GROUP", h.group("root"))) {
 			t.Fatalf("tar:\n%s", want)
 		}
 		for _, f := range formats[1:] {
-			if got := archiveListing(h, "/opt/tend-e2e-"+f.name); got != want {
+			if got := archiveListing(h, opt+"/"+f.name); got != want {
 				t.Errorf("%s:\n%s\nwant:\n%s", f.name, got, want)
 			}
 		}
-		if got := h.sh("cd /opt/tend-e2e-fat && find . -mindepth 1 -printf '%P %m\\n' | LC_ALL=C sort"); got != "DIR 755\nDIR/FOO-UNAR.TXT 644\n" {
+		if got := h.sh("cd " + opt + "/fat" + " && find . -mindepth 1 -printf '%P %m\\n' | LC_ALL=C sort"); got != "DIR 755\nDIR/FOO-UNAR.TXT 644\n" {
 			t.Errorf("fat:\n%s", got)
 		}
-		if got := h.sh("stat -c %a /opt/tend-e2e-slash/static && chroot --userspec=nobody / cat /opt/tend-e2e-slash/static/app.css"); got != "755\ncss" {
+		asNobody := "chroot --userspec=nobody / "
+		if h.mac {
+			asNobody = "sudo -u nobody "
+		}
+		if got := h.sh("stat -c %a " + opt + "/slash" + "/static && " + asNobody + "cat " + opt + "/slash" + "/static/app.css"); got != "755\ncss" {
 			t.Errorf("slash:\n%s", got)
 		}
-		if got := h.sh("cd /opt/tend-e2e-misc && find . -mindepth 1 -printf '%P %y %m\\n' | LC_ALL=C sort && cat 'a b/'\\''q\"$x' くらとみ/ファイル.txt"); got != `a b d 755
+		if got := h.sh("cd " + opt + "/misc" + " && find . -mindepth 1 -printf '%P %y %m\\n' | LC_ALL=C sort && cat 'a b/'\\''q\"$x' くらとみ/ファイル.txt"); got != `a b d 755
 a b/'q"$x f 644
 bin d 755
 bin/su f 4755
@@ -400,7 +407,8 @@ quotablenon-ASCII` {
 }
 
 func TestArchiveRejects(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		opt := h.scratch("rejects")
 		random := make([]byte, 1000)
 		for i := range random {
 			random[i] = byte(i*7919 + i/3)
@@ -415,7 +423,7 @@ func TestArchiveRejects(t *testing.T) {
 			want    string
 		}{
 			{name: "sha256", archive: tree, sum: strings.Repeat("0", 64), want: "not the expected " + strings.Repeat("0", 64)},
-			{name: "missing", want: "/root/tend-e2e-bad.missing does not exist: refer to the resource that makes it"},
+			{name: "missing", want: h.home("root") + "/tend-e2e-bad.missing does not exist: refer to the resource that makes it"},
 			{name: "text.gz", archive: gzipOf([]byte("just text\n")), want: "is not a tar or zip archive"},
 			{name: "random", archive: random, want: "is not a tar or zip archive"},
 			{name: "empty", archive: []byte{}, want: "is not a tar or zip archive"},
@@ -427,18 +435,18 @@ func TestArchiveRejects(t *testing.T) {
 				want: `entry "f" is a FIFO, which tend does not extract`},
 			{name: "empty.tar", archive: tarOf(t, nil), want: "holds no entries"},
 			{name: "stripped", archive: tree, strip: 3, want: "holds no entries after removing 3 components"},
-			{name: "parent", archive: tree, path: "/opt/tend-e2e-missing/app",
-				want: "the parent directory of /opt/tend-e2e-missing/app does not exist: create it first, with a directory resource in depends_on"},
+			{name: "parent", archive: tree, path: opt + "/missing/app",
+				want: "the parent directory of " + opt + "/missing/app does not exist: create it first, with a directory resource in depends_on"},
 		}
 		for _, c := range cases {
-			src, sum := "/root/tend-e2e-bad."+c.name, strings.Repeat("a", 64)
+			src, sum := h.home("root")+"/tend-e2e-bad."+c.name, strings.Repeat("a", 64)
 			if c.archive != nil {
 				src, sum = putArchive(h, "bad."+c.name, c.archive)
 			}
 			if c.sum != "" {
 				sum = c.sum
 			}
-			path := "/opt/tend-e2e-bad"
+			path := opt + "/bad"
 			if c.path != "" {
 				path = c.path
 			}
@@ -446,7 +454,7 @@ func TestArchiveRejects(t *testing.T) {
 			if _, err := h.target.Apply(context.Background(), g, h.plan(g), nil); err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("%s: err = %v, want %q", c.name, err, c.want)
 			}
-			if h.exists(path) || h.exists(manifestOf(path)) || h.sh("ls -A /opt | grep tend-extract || true") != "" {
+			if h.exists(path) || h.exists(manifestOf(h, path)) || h.sh("ls -A "+opt+" | grep tend-extract || true") != "" {
 				t.Fatalf("%s: left something", c.name)
 			}
 		}
@@ -457,12 +465,11 @@ func TestArchiveRejects(t *testing.T) {
 // when the archive is deleted, with the directories tend did not make in it
 // and what the archive does not have. Only the extracted entries go.
 func TestArchiveAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("adopted") + "/app"
 		h.findutils()
-		const dir = "/opt/tend-e2e-app"
-		h.fixture("mkdir -p "+dir+"/bin "+dir+"/share "+dir+"/conf && cd "+dir+
-			" && printf old > bin/tool && chmod 0700 bin/tool && printf local > conf/local.cfg && chown daemon:daemon .",
-			"rm -rf "+dir)
+		h.sh("mkdir -p " + dir + "/bin " + dir + "/share " + dir + "/conf && cd " + dir +
+			" && printf old > bin/tool && chmod 0700 bin/tool && printf local > conf/local.cfg && chown daemon:daemon .")
 		src, sum := putArchive(h, "app.tar", tarOf(t, archiveTreeV1))
 		g := h.graph(archiveBlock("app", dir, src, sum, 1))
 		if got := summary(h.apply(g)); got != "archive.app:create(adopt)" {
@@ -491,7 +498,7 @@ func TestArchiveAdopted(t *testing.T) {
 		if got := h.sh("cd " + dir + " && find . -mindepth 1 | LC_ALL=C sort"); got != "./bin\n./conf\n./conf/local.cfg\n./lib\n./lib/written\n./share\n" {
 			t.Fatalf("left:\n%s", got)
 		}
-		if h.exists(manifestOf(dir)) {
+		if h.exists(manifestOf(h, dir)) {
 			t.Fatal("manifest left behind")
 		}
 	})
@@ -501,8 +508,8 @@ func TestArchiveAdopted(t *testing.T) {
 // entries of an archive: the archive writes them only where nothing is,
 // and leaves them to their resources.
 func TestArchiveWithManagedEntries(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const dir = "/opt/tend-e2e-app"
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("managed") + "/app"
 		tree := func(version string) []archiveEntry {
 			return []archiveEntry{
 				{name: "app/bin/tool", mode: 0o755, body: "tool " + version},
@@ -566,37 +573,42 @@ directory "logs" {
 // TestArchiveFromDownload extracts a release a download resource fetches,
 // and upgrades both in one apply.
 func TestArchiveFromDownload(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("download")
+		platform, sums := "linux_amd64", [2]string{"78e96a88cecfbdb3ff65df89cc47c02573407aee0edd08c87e18a8033d498fef", "a3c087a5f40e8bb4d9bfb26faffa094643df111a469646bef53154a54af9ff92"}
+		if h.mac {
+			platform, sums = "darwin_arm64", [2]string{"e626056343fd6814a13ab28b8530f771b80dca7c8393c56b82df4229a7424d63", "b4e1c5322652bc2672c32dc37993f8d501df7aecb3fa9e545a3d80eca8ae9a2f"}
+		}
+		h.sh("mkdir " + dir + "/bin")
 		h.install("ca-certificates")
-		h.fixture("true", "rm -f /usr/local/bin/fzf /var/tmp/tend-e2e-fzf.tgz; rm -rf /opt/tend-e2e-fzf")
 		cfg := func(version, sum string) string {
 			return `
 download "fzf" {
-  url    = "https://github.com/junegunn/fzf/releases/download/v` + version + `/fzf-` + version + `-linux_amd64.tar.gz"
-  path   = "/var/tmp/tend-e2e-fzf.tgz"
+  url    = "https://github.com/junegunn/fzf/releases/download/v` + version + `/fzf-` + version + `-` + platform + `.tar.gz"
+  path   = "` + dir + "/fzf.tgz" + `"
   sha256 = "` + sum + `"
 }
 archive "fzf" {
-  path   = "/opt/tend-e2e-fzf"
+  path   = "` + dir + "/fzf" + `"
   source = download.fzf.path
   sha256 = download.fzf.sha256
 }
 symlink "fzf" {
-  path   = "/usr/local/bin/fzf"
+  path   = "` + dir + "/bin/fzf" + `"
   target = "${archive.fzf.path}/fzf"
 }`
 		}
-		if got := summary(h.apply(h.graph(cfg("0.56.3", "78e96a88cecfbdb3ff65df89cc47c02573407aee0edd08c87e18a8033d498fef")))); got != "download.fzf:create archive.fzf:create symlink.fzf:create" {
+		if got := summary(h.apply(h.graph(cfg("0.56.3", sums[0])))); got != "download.fzf:create archive.fzf:create symlink.fzf:create" {
 			t.Fatalf("got %s", got)
 		}
 		// The archive's owner, uid 501 and group staff, is not kept.
-		if got := h.sh("/usr/local/bin/fzf --version | cut -d' ' -f1; stat -c %U:%G /opt/tend-e2e-fzf/fzf"); got != "0.56.3\nroot:root\n" {
+		if got := h.sh(dir + "/bin/fzf" + " --version | cut -d' ' -f1; stat -c %U:%G " + dir + "/fzf" + "/fzf"); got != "0.56.3\nroot:"+h.group("root")+"\n" {
 			t.Fatalf("fzf: %q", got)
 		}
-		if got := summary(h.apply(h.graph(cfg("0.57.0", "a3c087a5f40e8bb4d9bfb26faffa094643df111a469646bef53154a54af9ff92")))); got != "download.fzf:update archive.fzf:update" {
+		if got := summary(h.apply(h.graph(cfg("0.57.0", sums[1])))); got != "download.fzf:update archive.fzf:update" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("/usr/local/bin/fzf --version | cut -d' ' -f1"); got != "0.57.0\n" {
+		if got := h.sh(dir + "/bin/fzf" + " --version | cut -d' ' -f1"); got != "0.57.0\n" {
 			t.Fatalf("fzf: %q", got)
 		}
 	})
@@ -635,14 +647,15 @@ func TestArchiveSELinuxLabels(t *testing.T) {
 // the name of an entry: an upgrade that drops the entry, and removing an
 // adopted archive, leave that file alone and succeed.
 func TestArchiveLinkInPlaceOfDirectory(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		opt := h.scratch("link")
+		dir, out := opt+"/app", opt+"/out"
 		v1, s1 := putArchive(h, "link1.tar", tarOf(t, []archiveEntry{{name: "lib/old", mode: 0o644, body: "old"}, {name: "bin/tool", mode: 0o755, body: "1"}}))
 		v2, s2 := putArchive(h, "link2.tar", tarOf(t, []archiveEntry{{name: "bin/tool", mode: 0o755, body: "2"}}))
 		for _, c := range []struct{ name, mine string }{
 			{"inside", "mine"},
-			{"outside", "/opt/tend-e2e-link-out"},
+			{"outside", out},
 		} {
-			const dir = "/opt/tend-e2e-link"
 			mine := c.mine
 			if !strings.HasPrefix(mine, "/") {
 				mine = dir + "/" + mine
@@ -656,7 +669,6 @@ func TestArchiveLinkInPlaceOfDirectory(t *testing.T) {
 			}
 
 			// Owned: the upgrade drops lib/old.
-			h.fixture("true", "rm -rf "+dir+" /opt/tend-e2e-link-out")
 			h.apply(h.graph(archiveBlock("l", dir, v1, s1, 0)))
 			h.sh(replace)
 			if got := changedDrift(h.plan(h.graph(archiveBlock("l", dir, v1, s1, 0))), "archive.l"); !slices.Equal(got, []string{"lib: type", "lib/old: missing"}) {
@@ -667,7 +679,7 @@ func TestArchiveLinkInPlaceOfDirectory(t *testing.T) {
 			}
 			intact("upgraded")
 			h.apply(h.graph(""))
-			h.sh("rm -rf " + dir + " /opt/tend-e2e-link-out")
+			h.sh("rm -rf " + dir + " " + out)
 
 			// Adopted: removal deletes the extracted entries.
 			h.sh("mkdir " + dir + " && printf mine > " + dir + "/keep")
@@ -680,7 +692,7 @@ func TestArchiveLinkInPlaceOfDirectory(t *testing.T) {
 			if got := h.sh("cd " + dir + " && ls -A | LC_ALL=C sort && cat keep"); !strings.HasPrefix(got, "keep\n") || strings.Contains(got, "bin") {
 				t.Fatalf("%s: after removal:\n%s", c.name, got)
 			}
-			h.sh("rm -rf " + dir + " /opt/tend-e2e-link-out")
+			h.sh("rm -rf " + dir + " " + out)
 		}
 	})
 }
@@ -688,10 +700,9 @@ func TestArchiveLinkInPlaceOfDirectory(t *testing.T) {
 // TestArchiveMovesIntoItself changes the path to a directory inside the old
 // one: the old archive's removal keeps the new one.
 func TestArchiveMovesIntoItself(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("nest") + "/app"
 		h.findutils()
-		const dir = "/opt/tend-e2e-nest"
-		h.fixture("true", "rm -rf "+dir)
 		src, sum := putArchive(h, "nest.tar", tarOf(t, []archiveEntry{{name: "a", mode: 0o644, body: "a"}}))
 		h.apply(h.graph(archiveBlock("m", dir, src, sum, 0)))
 		if got := summary(h.apply(h.graph(archiveBlock("m", dir+"/v2", src, sum, 0)))); got != "archive.m:replace" {
@@ -709,8 +720,8 @@ func TestArchiveMovesIntoItself(t *testing.T) {
 // application's, so one apply converges and a new server leaves it alone.
 // Removing both leaves nothing.
 func TestArchiveNested(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("true", "rm -rf /opt/tend-e2e-outer")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("nested") + "/outer"
 		server := func(version string) (string, string) {
 			return putArchive(h, "outer-"+version+".tar", tarOf(t, []archiveEntry{
 				{name: "bin/tool", mode: 0o755, body: "tool " + version},
@@ -722,7 +733,7 @@ func TestArchiveNested(t *testing.T) {
 			{name: "app.jsp", mode: 0o644, body: "app"},
 		}))
 		cfg := func(outer, sum string) string {
-			return archiveBlock("outer", "/opt/tend-e2e-outer", outer, sum, 0) +
+			return archiveBlock("outer", dir, outer, sum, 0) +
 				archiveBlock("inner", "${archive.outer.path}/webapps/ROOT", inner, is, 0)
 		}
 		if got := summary(h.apply(h.graph(cfg(server("1"))))); got != "archive.outer:create archive.inner:create" {
@@ -731,11 +742,11 @@ func TestArchiveNested(t *testing.T) {
 		if got := summary(h.apply(h.graph(cfg(server("2"))))); got != "archive.outer:update" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cd /opt/tend-e2e-outer && cat bin/tool webapps/ROOT/index.html"); got != "tool 2app's page" {
+		if got := h.sh("cd " + dir + " && cat bin/tool webapps/ROOT/index.html"); got != "tool 2app's page" {
 			t.Fatalf("after the new server: %q", got)
 		}
 		h.apply(h.graph(""))
-		if h.exists("/opt/tend-e2e-outer") {
+		if h.exists(dir) {
 			t.Fatal("not deleted")
 		}
 	})
@@ -746,7 +757,8 @@ func TestArchiveNested(t *testing.T) {
 // number, and a GNU sparse file (tar --format=gnu -S: "head", a hole to
 // 1 MiB, "tail").
 func TestArchiveOddTars(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		opt := h.scratch("odd")
 		gz, err := base64.StdEncoding.DecodeString("H4sIAAAAAAACA+3QXQrCMAzA8RylR0hrFw/iCQoqKw4ftN7fzg/oEPVB5sP4/6AkJA0t2cv8tDKLY/TrTts4pvVE8d3Ke7NQG6JBNZi4zR/+JpdzSSfn5JgPuaT39771f9rOQ7ORex4n9VulqcfJ7McHngMv+l3aCgAAAAAAWLSS8sAWAAAAAAAAAGB5rpIaidgAKAAA")
 		if err != nil {
 			t.Fatal(err)
@@ -759,11 +771,10 @@ func TestArchiveOddTars(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h.fixture("true", "rm -rf /opt/tend-e2e-bzh /opt/tend-e2e-sparse")
 		bzh, bzhSum := putArchive(h, "bzh.tar", tarOf(t, []archiveEntry{{name: "BZh-notes.txt", mode: 0o644, body: "notes"}}))
 		sp, spSum := putArchive(h, "sparse.tar", sparse)
-		h.apply(h.graph(archiveBlock("bzh", "/opt/tend-e2e-bzh", bzh, bzhSum, 0) + archiveBlock("sparse", "/opt/tend-e2e-sparse", sp, spSum, 0)))
-		if got := h.sh("cat /opt/tend-e2e-bzh/BZh-notes.txt; echo; f=/opt/tend-e2e-sparse/f; stat -c %s $f; head -c 4 $f; tail -c 4 $f; echo; tr -d '\\000' < $f"); got != "notes\n1048580\nheadtail\nheadtail" {
+		h.apply(h.graph(archiveBlock("bzh", opt+"/bzh", bzh, bzhSum, 0) + archiveBlock("sparse", opt+"/sparse", sp, spSum, 0)))
+		if got := h.sh("cat " + opt + "/bzh" + "/BZh-notes.txt; echo; f=" + opt + "/sparse" + "/f; stat -c %s $f; head -c 4 $f; tail -c 4 $f; echo; tr -d '\\000' < $f"); got != "notes\n1048580\nheadtail\nheadtail" {
 			t.Fatalf("got %q", got)
 		}
 		h.apply(h.graph(""))
@@ -825,19 +836,15 @@ func TestArchiveKeepsDirectoryLabels(t *testing.T) {
 // TestArchiveDefaultACL (droplets): a directory's default ACL goes to what
 // an upgrade puts in it, as tar extracting there gives it.
 func TestArchiveDefaultACL(t *testing.T) {
-	onHosts(t, droplets, func(t *testing.T, h *host) {
-		if h.root("command -v setfacl").Run() != nil {
-			h.install("acl")
-		}
-		const dir = "/opt/tend-e2e-acl"
-		h.fixture("true", "rm -rf "+dir)
+	onHosts(t, droplets.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("acl") + "/app"
 		v1, s1 := putArchive(h, "acl1.tar", tarOf(t, []archiveEntry{{name: "www/index.html", mode: 0o644, body: "1"}}))
 		v2, s2 := putArchive(h, "acl2.tar", tarOf(t, []archiveEntry{{name: "www/index.html", mode: 0o644, body: "2"}, {name: "www/new.html", mode: 0o644, body: "2"}}))
 		h.apply(h.graph(archiveBlock("a", dir, v1, s1, 0)))
-		h.sh("setfacl -d -m u:daemon:rwx " + dir + "/www")
+		h.allow(dir+"/www", true)
 		h.apply(h.graph(archiveBlock("a", dir, v2, s2, 0)))
 		for _, f := range []string{"index.html", "new.html"} {
-			if got := h.sh("getfacl -cp " + dir + "/www/" + f); !strings.Contains(got, "user:daemon:rwx") {
+			if got := h.acl(dir + "/www/" + f); !strings.Contains(got, "user:daemon:rwx") && !strings.Contains(got, "user:daemon inherited allow read,write,execute") {
 				t.Errorf("www/%s has no ACL entry for daemon, which www's default ACL gives new files:\n%s", f, got)
 			}
 		}
@@ -886,10 +893,9 @@ func TestArchiveImmutableEntry(t *testing.T) {
 // application replaced, in the same apply. Removing the server then leaves
 // nothing.
 func TestArchiveNestedRemoveInner(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const outer = "/opt/tend-e2e-inner"
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		outer := h.scratch("inner") + "/outer"
 		inner := outer + "/webapps/ROOT"
-		h.fixture("true", "rm -rf "+outer)
 		server, ss := putArchive(h, "inner-outer.tar", tarOf(t, []archiveEntry{
 			{name: "bin/tool", mode: 0o755, body: "tool"},
 			{name: "webapps/ROOT/index.html", mode: 0o644, body: "server's page"},
@@ -905,7 +911,7 @@ func TestArchiveNestedRemoveInner(t *testing.T) {
 		if got := h.sh("cat " + inner + "/index.html"); got != "server's page" {
 			t.Fatalf("index.html: %q", got)
 		}
-		if h.exists(manifestOf(inner)) {
+		if h.exists(manifestOf(h, inner)) {
 			t.Fatal("the application's manifest is left")
 		}
 		h.apply(h.graph(""))
@@ -920,9 +926,8 @@ func TestArchiveNestedRemoveInner(t *testing.T) {
 // depends_on between them: the link goes first, as a path goes before the
 // directory that holds it, and the archive then deletes its directory.
 func TestArchiveRemovesALinkInsideWithIt(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const dir = "/opt/tend-e2e-current"
-		h.fixture("true", "rm -rf "+dir)
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("current") + "/app"
 		src, sum := putArchive(h, "current.tar", tarOf(t, []archiveEntry{{name: "v1/bin/tool", mode: 0o755, body: "tool"}}))
 		h.apply(h.graph(archiveBlock("app", dir, src, sum, 0)))
 		h.apply(h.graph(archiveBlock("app", dir, src, sum, 0) + `
@@ -943,9 +948,8 @@ symlink "current" {
 // archive's entries out of it, a file and another archive, and changes the
 // type of one: the archive's own entries are back after the same apply.
 func TestArchiveTakesBackItsPaths(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const dir = "/opt/tend-e2e-back"
-		h.fixture("true", "rm -rf "+dir+" "+dir+"-*")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("back") + "/app"
 		src, sum := putArchive(h, "back.tar", tarOf(t, []archiveEntry{
 			{name: "etc/app.conf", mode: 0o644, body: "archive's"},
 			{name: "web/index.html", mode: 0o644, body: "archive's"},
@@ -993,16 +997,15 @@ directory "web" {
 // directory, as for a server's logs: one apply makes both, and removing the
 // symlink brings the archive's directory.
 func TestArchiveLeavesASymlinkItsPath(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const dir, logs = "/opt/tend-e2e-logs", "/srv/tend-e2e-logs"
-		h.fixture("mkdir "+logs, "rm -rf "+dir+" "+logs)
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir, logs := h.scratch("logs")+"/app", h.scratch("logs-of-app")
 		tree := func(version string) (string, string) {
 			return putArchive(h, "logs-"+version+".tar", tarOf(t, []archiveEntry{
 				{name: "tool", mode: 0o755, body: version},
 				{name: "logs/README", mode: 0o644, body: version},
 			}))
 		}
-		const link = `
+		link := `
 symlink "logs" {
   path   = "${archive.app.path}/logs"
   target = "` + logs + `"
@@ -1031,26 +1034,30 @@ symlink "logs" {
 // path, both of a user the same apply makes: the directory leaves the config,
 // and what the archive put there stays.
 func TestArchiveInADirectoryResource(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const dir = "/opt/tend-e2e-both"
-		h.fixture("true", "rm -rf "+dir+"; userdel tend-e2e-app 2>/dev/null || true")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("both") + "/app"
 		src, sum := putArchive(h, "both.tar", tarOf(t, []archiveEntry{{name: "a", mode: 0o644, body: "a"}}))
-		const user, owner = `
+		user, owner := `
 user "app" {
   name = "tend-e2e-app"
 }`, `owner = user.app.name
   group = user.app.name`
+		if h.mac { // which has no type user
+			h.user("tend-e2e-app")
+			user, owner = "", `owner = "tend-e2e-app"
+  group = "`+h.group("tend-e2e-app")+`"`
+		}
 		if got := summary(h.apply(h.graph(user + `
 directory "d" {
   path = "` + dir + `"
   ` + owner + `
-}` + archiveBlock("app", "${directory.d.path}", src, sum, 0, owner)))); got != "user.app:create directory.d:create archive.app:create" {
+}` + archiveBlock("app", "${directory.d.path}", src, sum, 0, owner)))); strings.TrimPrefix(got, "user.app:create ") != "directory.d:create archive.app:create" {
 			t.Fatalf("got %s", got)
 		}
 		if got := summary(h.apply(h.graph(user + archiveBlock("app", dir, src, sum, 0, owner)))); got != "directory.d:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cat " + dir + "/a && stat -c ' %U:%G' " + dir + "/a"); got != "a tend-e2e-app:tend-e2e-app\n" {
+		if got := h.sh("cat " + dir + "/a && stat -c ' %U:%G' " + dir + "/a"); got != "a tend-e2e-app:"+h.group("tend-e2e-app")+"\n" {
 			t.Fatalf("got %q", got)
 		}
 	})
@@ -1060,14 +1067,14 @@ directory "d" {
 // written as a number fails the config, where Read, which reports names,
 // would differ from it on every plan.
 func TestArchiveNumericOwner(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		for cfg, want := range map[string]string{
 			`file "n" {
   path    = "/etc/tend-e2e-numeric"
   content = "x"
   owner   = "0"
 }`: `file.n: owner "0" must be a user name, not a uid`,
-			archiveBlock("n", "/opt/tend-e2e-numeric", "/root/tend-e2e-numeric.tar", strings.Repeat("a", 64), 0, `group = "0"`): `archive.n: group "0" must be a group name, not a gid`,
+			archiveBlock("n", "/opt/tend-e2e-numeric", h.home("root")+"/tend-e2e-numeric.tar", strings.Repeat("a", 64), 0, `group = "0"`): `archive.n: group "0" must be a group name, not a gid`,
 		} {
 			dir := t.TempDir()
 			if err := os.WriteFile(filepath.Join(dir, "main.hcl"), []byte(cfg), 0o644); err != nil {

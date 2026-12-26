@@ -6,6 +6,7 @@
 //	go run ./scripts/e2e -run '^TestSysctl'       some tests
 //	go run ./scripts/e2e -on containers           only in containers, or droplets
 //	go run ./scripts/e2e -on fedora-45,debian:13  a droplet and a container image
+//	go run ./scripts/e2e -on mac                  on the Mac in TEND_E2E_MAC
 //	go run ./scripts/e2e -n -run '^TestSysctl'    only print what that takes
 //	go run ./scripts/e2e affected                 the tests that your change needs
 //
@@ -19,6 +20,10 @@
 // on a droplet of each family too. Before a release, with -on all, there are
 // more distributions, and what containers can run also runs on droplets. With
 // images in -on a test runs on every one of them that can run it.
+//
+// Tests of macOS run on the Mac whose ssh destination is in TEND_E2E_MAC. It is
+// not made for the run: a test locks it, against other runs too, and leaves it
+// as it was. Without one the run says how many tests it leaves out.
 //
 // Each test runs in a process of its own on each image: one at a time on a
 // droplet, which the run deletes at the end, and one for each CPU of a builder,
@@ -34,7 +39,8 @@
 // checkout has since it left -base, origin/main by default, and a run is before it
 // when it had the files of a commit from there on back.
 //
-// It needs doctl, signed in to the account that holds the droplets.
+// It needs doctl, signed in to the account that holds the droplets, but for a run
+// on the Mac alone.
 package main
 
 import (
@@ -53,6 +59,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/pimlicolabs/tendctl/e2e/mac"
 )
 
 // Every distribution that tend supports is here, as a droplet image, by the slug
@@ -81,6 +89,9 @@ func supported(containers bool) []string {
 
 // family is the family of an image's distribution, as the tests name it.
 func family(image string) string {
+	if image == macImage {
+		return "macos"
+	}
 	if strings.HasPrefix(image, "ubuntu") || strings.HasPrefix(image, "debian") {
 		return "debian"
 	}
@@ -144,6 +155,10 @@ func imagesNamed(on string) ([]string, error) {
 			named = supported(false)
 		case "containers":
 			named = supported(true)
+		case macImage:
+			if os.Getenv("TEND_E2E_MAC") == "" {
+				return nil, errNoMac
+			}
 		case "all":
 			return nil, errors.New("-on all is the run for a release, and takes no other images beside it")
 		}
@@ -161,7 +176,7 @@ func imagesNamed(on string) ([]string, error) {
 func runTests(ctx context.Context, args []string, affected bool) error {
 	flags := flag.NewFlagSet("e2e", flag.ContinueOnError)
 	pattern := flags.String("run", "", "run the tests whose name matches this `regexp` (default all)")
-	on := flags.String("on", "", "run each test on every one of these `images` that can run it, separated by commas: debian-13 is a droplet, debian:13 a container, droplets and containers are all of a kind, and all alone is what a release needs (default each test where it belongs)")
+	on := flags.String("on", "", "run each test on every one of these `images` that can run it, separated by commas: debian-13 is a droplet, debian:13 a container, droplets and containers are all of a kind, mac is the Mac in TEND_E2E_MAC, and all alone is what a release needs (default each test where it belongs)")
 	most := flags.Int("max", 88, "the most droplets and builders at a time; the account holds 100, for everybody")
 	dry := flags.Bool("n", false, "only print what the run takes")
 	label := flags.String("name", "", "what the names of the droplets start with (default the name of the checkout's directory)")
@@ -180,10 +195,10 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 		return fmt.Errorf("-run: %w", err)
 	}
 	release := *on == "all"
-	chosen, where := normalImages, test.belongs
+	chosen, where := withMac(normalImages), test.belongs
 	switch {
 	case release:
-		chosen, where = releaseImages, test.beforeRelease
+		chosen, where = withMac(releaseImages), test.beforeRelease
 	case *on != "":
 		if chosen, err = imagesNamed(*on); err != nil {
 			return err
@@ -249,10 +264,26 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 	}
 
 	var tests []test
+	noMac := os.Getenv("TEND_E2E_MAC") == "" && (*on == "" || release)
+	without := 0 // tests that would run on a Mac
 	for _, t := range b.tests {
-		if match.MatchString(t.name) && (!affected || slices.Contains(picked, t.name)) {
-			tests = append(tests, t)
+		if !match.MatchString(t.name) || affected && !picks(picked, t.name, macImage) {
+			continue
 		}
+		if t.mac && noMac {
+			without++
+			if t.family == family(macImage) || affected && !slices.Contains(picked, t.name) {
+				continue // it runs nowhere else
+			}
+		}
+		tests = append(tests, t)
+	}
+	if without > 0 {
+		fmt.Printf("%d tests are not run on a Mac: %v\n", without, errNoMac)
+	}
+	if affected {
+		all := where
+		where = func(t test, image string) bool { return all(t, image) && picks(picked, t.name, image) }
 	}
 	timings := load[float64](timingsFile)
 	jobs := jobsFor(tests, chosen, where, timings)
@@ -269,9 +300,16 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 		return nil
 	}
 
-	c, err := newCloud(id, dir, b)
-	if err != nil {
-		return err
+	machines := fleet{mac: &theMac{dest: os.Getenv("TEND_E2E_MAC"), build: b}}
+	if slices.ContainsFunc(jobs, func(j *job) bool { return j.pool != macImage }) {
+		if machines.cloud, err = newCloud(id, dir, b); err != nil {
+			return err
+		}
+	}
+	if slices.ContainsFunc(jobs, func(j *job) bool { return j.pool == macImage }) {
+		if err := mac.Build(ctx, top, machines.mac.dest, b.bin()); err != nil {
+			return err
+		}
 	}
 	fmt.Println("results:", filepath.Join(dir, "results.jsonl"))
 	results, err := os.Create(filepath.Join(dir, "results.jsonl"))
@@ -281,13 +319,18 @@ func runTests(ctx context.Context, args []string, affected bool) error {
 	defer results.Close()
 
 	watching, stopWatching := context.WithCancel(context.Background())
-	go c.watch(watching)
-	r := newRun(c, jobs, *most, dir, os.Stdout, results)
+	if machines.cloud != nil {
+		go machines.watch(watching)
+	}
+	r := newRun(machines, jobs, *most, dir, os.Stdout, results)
 	start := time.Now()
 	stopped := r.run(ctx)
 	stopWatching()
-	c.leaveBuilders()
-	swept := sweep(id)
+	var swept error
+	if machines.cloud != nil {
+		machines.leaveBuilders()
+		swept = sweep(id)
+	}
 	save(timingsFile, r.timings())
 	ok := r.report(tests, full, last, time.Since(start))
 	if full && stopped == nil {

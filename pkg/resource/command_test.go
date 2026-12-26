@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 )
 
 func TestCommandMissing(t *testing.T) {
@@ -142,13 +145,13 @@ func TestOutput(t *testing.T) {
 }
 
 func TestUserEnv(t *testing.T) {
-	got := userEnv("/home/dev", "dev", "/usr/bin:/bin", []string{"X=1", "PATH=/opt/bin"})
+	got := userEnv("/home/dev", "dev", []string{"PATH=/usr/bin:/bin"}, []string{"X=1", "PATH=/opt/bin"})
 	want := []string{"HOME=/home/dev", "USER=dev", "LOGNAME=dev", "PATH=/usr/bin:/bin", "LC_ALL=C", "X=1", "PATH=/opt/bin"}
 	if !slices.Equal(got, want) {
 		t.Errorf("userEnv = %q, want %q", got, want)
 	}
 	want = []string{"HOME=/root", "USER=root", "LOGNAME=root", "PATH=/bin", "LC_ALL=C"}
-	if got := userEnv("/root", "root", "/bin", nil); !slices.Equal(got, want) {
+	if got := userEnv("/root", "root", []string{"PATH=/bin"}, nil); !slices.Equal(got, want) {
 		t.Errorf("userEnv without env = %q, want %q", got, want)
 	}
 }
@@ -372,6 +375,9 @@ func TestSwitchTo(t *testing.T) {
 		t.Errorf("switchTo(%s) = uid %d gid %d, want %s %s", other, cred.Uid, cred.Gid, o.Uid, o.Gid)
 	}
 	gids, _ := o.GroupIds()
+	if runtime.GOOS == "darwin" { // root is in more than a process can have
+		gids = gids[:min(len(gids), 16)]
+	}
 	if len(cred.Groups) != len(gids) {
 		t.Errorf("switchTo(%s) groups %v, want %v", other, cred.Groups, gids)
 	}
@@ -403,9 +409,20 @@ func TestRunAsAnotherUser(t *testing.T) {
 	if out != want {
 		t.Errorf("as nobody: %q, want %q", out, want)
 	}
-	// root as root: no switch, the clean environment, from /root.
+	// Each has the PATH of their own (hostenv.PathOf), and root tend's.
+	uid, _ := strconv.Atoi(u.Uid)
+	for name, want := range map[string]string{"nobody": hostenv.PathOf(uid), "root": os.Getenv("PATH")} {
+		if out, err := c.Output(Command{Name: "sh", Args: []string{"-c", "echo $PATH"}, User: name}); err != nil || out != want+"\n" {
+			t.Errorf("PATH as %s: %q, %v; want %s", name, out, err, want)
+		}
+	}
+	// root as root: no switch, the clean environment, from root's home.
+	root, err := user.Lookup("root")
+	if err != nil {
+		t.Fatal(err)
+	}
 	out, err = c.Output(Command{Name: "sh", Args: []string{"-c", `id -u; echo "$HOME $TEND_AGENT_ONLY"`}, User: "root"})
-	if err != nil || out != "0\n/root \n" {
+	if err != nil || out != "0\n"+root.HomeDir+" \n" {
 		t.Errorf("as root: %q, %v", out, err)
 	}
 }
@@ -582,6 +599,25 @@ func TestCommandInterruptedUnits(t *testing.T) {
 	}
 }
 
+// TestCommandCtrlC: a command that asks for it finds the interrupt on its
+// standard input too, which is open and empty until then.
+func TestCommandCtrlC(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	time.AfterFunc(300*time.Millisecond, cancel)
+	cmd := sh(`trap '' INT; head -c 1 | od -An -tx1 | tr -d ' \n'`)
+	cmd.CtrlC = true
+	if out, err := (&Ctx{Context: WithInterrupt(ctx)}).Run(cmd); err != nil || out != "03" {
+		t.Errorf("read %q, %v", out, err)
+	}
+	// One that does not read it ends as ever.
+	cmd = sh("echo done")
+	cmd.CtrlC = true
+	if out, err := (&Ctx{Context: context.Background()}).Run(cmd); err != nil || out != "done\n" {
+		t.Errorf("got %q, %v", out, err)
+	}
+}
+
 // TestCommandInterruptedWhole: of an interrupted command nothing goes on, with
 // its output closed as well, wherever the work is done.
 func TestCommandInterruptedWhole(t *testing.T) {
@@ -705,5 +741,25 @@ func TestCommandTimeoutInARun(t *testing.T) {
 	defer stop()
 	if _, err := (&Ctx{Context: timed}).Run(sh("true")); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// A command that closed its output and was then stopped has not exited: it is
+// killed at the timeout.
+func TestStoppedCommandIsKilled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	pid := filepath.Join(t.TempDir(), "pid")
+	c := &Ctx{Context: ctx}
+	hung := time.AfterFunc(20*time.Second, func() {
+		b, _ := os.ReadFile(pid)
+		if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+			syscall.Kill(n, syscall.SIGKILL)
+		}
+	})
+	start := time.Now()
+	_, err := c.Exec("sh", "-c", "echo $$ > "+pid+"; exec >&- 2>&-; kill -STOP $$")
+	if !hung.Stop() || err == nil {
+		t.Errorf("returned after %s: %v", time.Since(start), err)
 	}
 }

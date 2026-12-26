@@ -273,6 +273,14 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 		}
 		p = p.Clear
 	}
+	if len(p.Notes) > 0 {
+		defer func() {
+			fmt.Fprintln(w, "\nNotes:")
+			for _, n := range p.Notes {
+				fmt.Fprintf(w, "  %s: %s\n", n.Address, n.Message)
+			}
+		}()
+	}
 	if len(p.Forgotten) > 0 {
 		defer fmt.Fprintf(w, "An apply that failed forgot %s. Until one finishes, tend keeps a note of that, so that no removal takes it along.\n", strings.Join(p.Forgotten, ", "))
 	}
@@ -294,6 +302,10 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 			renderDiff(w, d.Diff)
 		}
 		fmt.Fprintln(w)
+	}
+	if p.Empty() && len(p.Problems) > 0 {
+		fmt.Fprintln(w, "Nothing is planned: the config first has to settle the problems below.")
+		return
 	}
 	if p.Empty() {
 		fmt.Fprintln(w, "No changes: the host matches the config.")
@@ -416,13 +428,15 @@ func renderContent(w io.Writer, c engine.Change, diff bool) {
 	}
 }
 
+// value is v as a diff shows it: shortened, but for a list, which can be of
+// what a purge deletes.
 func value(v any) string {
 	if v == nil {
 		return "(none)"
 	}
 	raw, _ := json.Marshal(v)
 	s := string(raw)
-	if len(s) > 70 {
+	if _, list := v.([]any); len(s) > 70 && !list {
 		s = s[:67] + "..."
 	}
 	return s

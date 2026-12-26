@@ -303,6 +303,10 @@ func (e *Engine) hide(c *resource.Ctx, pl *planned, st *state.State) error {
 		p := &pl.plan.Problems[i]
 		p.Message = e.saidText(p.Message)
 	}
+	for i := range pl.plan.Notes {
+		n := &pl.plan.Notes[i]
+		n.Message = e.texts.Hide(n.Message)
+	}
 	return nil
 }
 
