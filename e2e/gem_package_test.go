@@ -1007,7 +1007,7 @@ gemspec() {
 gemspec lib 1.0 "s.bindir = 'exe'; s.executables = ['tend-gem-lib']; s.files = ['exe/tend-gem-lib']" &&
 gemspec lib 2.0 "s.bindir = 'exe'; s.executables = ['tend-gem-lib', 'tend-gem-only']; s.files = ['exe/tend-gem-lib', 'exe/tend-gem-only']" &&
 gemspec native 1.0 "s.extensions = ['extconf.rb']; s.files = ['extconf.rb']; s.add_dependency 'tend-gem-lib', '2.0'" &&
-gemspec app 1.0 "s.add_dependency 'tend-gem-native', '1.0'" && chmod -R a+rX .`, "rm -rf "+gemFiles)
+gemspec app 1.0 "s.add_dependency 'tend-gem-native', '1.0'" && chmod -R a+rX `+gemFiles, "rm -rf "+gemFiles)
 }
 
 // A create that fails on a dependency leaves none of the dependencies gem
