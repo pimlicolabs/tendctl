@@ -32,6 +32,9 @@ firewall "host" {
 
 `depends_on` can list both packages: the one this host skips adds nothing.
 
+A Mac has Homebrew's packages, and `host.os.family` is `"macos"` there: see
+[Macs](/docs/guides/macos/#homebrew-packages).
+
 ## Third-party repositories
 
 Add the repository with its signing key, kept in your config so that a change to
