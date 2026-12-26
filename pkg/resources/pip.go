@@ -202,8 +202,8 @@ func needVenv(c *resource.Ctx, s *PipPackageSpec) (pipVenv, error) {
 		return pipVenv{}, fmt.Errorf("%s cannot run its packages: %s; rebuild it with python_venv", s.Venv, problem)
 	}
 	if s.Installer == "uv" {
-		if _, err := uvVersion(c); resource.CommandMissing(err) {
-			return pipVenv{}, errUvMissing
+		if _, err := uvVersion(c, v.sc); resource.CommandMissing(err) {
+			return pipVenv{}, uvTool.missing(v.sc.Owner.Name)
 		} else if err != nil {
 			return pipVenv{}, err
 		}
@@ -372,7 +372,7 @@ func (pipImpl) Read(c *resource.Ctx, s *PipPackageSpec) (pipObserved, bool, erro
 		return pipObserved{}, false, err // the same apply may rebuild the venv
 	}
 	if v.installer == "uv" {
-		if _, err := uvVersion(c); resource.CommandMissing(err) {
+		if _, err := uvVersion(c, v.sc); resource.CommandMissing(err) {
 			return s.readFiles() // the same apply may install uv
 		} else if err != nil {
 			return pipObserved{}, false, err
@@ -718,7 +718,7 @@ func (pipImpl) Delete(c *resource.Ctx, s *PipPackageSpec, _ struct{}) error {
 		return err // such a venv is python_venv's to rebuild, empty
 	}
 	if s.Installer == "uv" {
-		if _, err := uvVersion(c); resource.CommandMissing(err) {
+		if _, err := uvVersion(c, v.sc); resource.CommandMissing(err) {
 			return fmt.Errorf("uv is needed to remove pip_package %q: remove it before uv (depends_on), or forget it with a removed block (on_remove = \"forget\")", pipImpl{}.ID(s))
 		} else if err != nil {
 			return err

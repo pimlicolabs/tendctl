@@ -233,6 +233,20 @@ const probeScript = `import os,sys; print("%d.%d" % sys.version_info[:2]); print
 // file, as venv writes it as executable in pyvenv.cfg from 3.11 on.
 const venvProbeScript = probeScript + `; print(os.path.realpath(sys.executable))`
 
+// pythonFormula finds the version in a Python's command, such as
+// /opt/homebrew/bin/python3.13.
+var pythonFormula = regexp.MustCompile(`^python(3\.[0-9]+)$`)
+
+// pythonTool is the interpreter python, a command in PATH or an absolute
+// path.
+func pythonTool(python string) languageTool {
+	formula := "python"
+	if m := pythonFormula.FindStringSubmatch(filepath.Base(python)); m != nil {
+		formula += "@" + m[1]
+	}
+	return languageTool{Name: python, Linux: anyLinuxPackage, Formula: formula}
+}
+
 // probePython runs python as user ("root" for root) and returns its
 // major.minor version. A missing interpreter gives an error that
 // resource.CommandMissing recognises; a missing user one that

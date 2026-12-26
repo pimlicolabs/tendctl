@@ -3,20 +3,15 @@ package resources
 import (
 	"fmt"
 	"strings"
-
-	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 // requireVersion fails when have, the version a tool printed, is older
-// than min, the oldest a type works with. Its result is kept for the run
-// (c.Once, keyed by tool, min and typeName).
-func requireVersion(c *resource.Ctx, tool, have, min, typeName string) error {
-	return c.Once("requireVersion "+tool+" "+min+" "+typeName, func() error {
-		if versionAtLeast(have, min) {
-			return nil
-		}
-		return fmt.Errorf("%s %s is too old: %s needs %s or later", tool, have, typeName, min)
-	})
+// than min, the oldest a type works with.
+func requireVersion(tool, have, min, typeName string) error {
+	if versionAtLeast(have, min) {
+		return nil
+	}
+	return fmt.Errorf("%s %s is too old: %s needs %s or later", tool, have, typeName, min)
 }
 
 // versionAtLeast compares dot-separated versions field by field, each by

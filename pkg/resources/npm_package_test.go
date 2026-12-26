@@ -770,8 +770,7 @@ esac
 func TestCheckNpm(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	c := &resource.Ctx{Context: context.Background()}
-	const missing = `npm is not installed: install it first, with apt_package "npm" (Debian family) or dnf_package "nodejs" (RHEL family) in depends_on`
-	if _, err := checkNpm(c, everyUser); err == nil || err.Error() != missing {
+	if _, err := checkNpm(c, everyUser); err == nil || err.Error() != npmTool.missing("root").Error() {
 		t.Errorf("no npm: %v", err)
 	}
 	if os.Getuid() != 0 {

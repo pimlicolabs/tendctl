@@ -339,15 +339,21 @@ func gemMissing(err error) bool {
 	return resource.CommandMissing(err) || errors.Is(err, errNoRubyGems)
 }
 
-// gemTool is the error for a missing ruby or RubyGems, else err. RubyGems
-// comes with Ruby on the Debian family, and in the rubygems package, which
-// ruby only recommends, on the RHEL family.
-func gemTool(err error) error {
+var (
+	rubyTool = languageTool{Name: "ruby", Linux: anyLinuxPackage}
+	// RubyGems comes with Ruby on the Debian family, and in the rubygems
+	// package, which ruby only recommends, on the RHEL family.
+	gemTool = languageTool{Name: "gem", Linux: linuxPackages("ruby", "rubygems")}
+)
+
+// rubyMissing is the error for a ruby or RubyGems that user, who runs it, does
+// not have, else err.
+func rubyMissing(err error, user string) error {
 	switch {
 	case errors.Is(err, errNoRubyGems):
-		return fmt.Errorf("gem is not installed: install it first, with apt_package %q (Debian family) or dnf_package %q (RHEL family) in depends_on", "ruby", "rubygems")
+		return gemTool.missing(user)
 	case resource.CommandMissing(err):
-		return fmt.Errorf("ruby is not installed: install it first, with an apt_package or dnf_package in depends_on")
+		return rubyTool.missing(user)
 	}
 	return err
 }
@@ -565,7 +571,7 @@ func gemUninstallCommand(sc scope, st gemState, name, version string, undo bool)
 func gemInstall(c *resource.Ctx, sc scope, s *GemPackageSpec) error {
 	before, err := gemProbe(c, sc, s, s.Source)
 	if err != nil {
-		return gemTool(err)
+		return rubyMissing(err, sc.Owner.Name)
 	}
 	if s.Source != "" && before.Source != s.Name+" "+s.Version {
 		return fmt.Errorf("source %s holds %s, not %s %s", s.Source, before.Source, s.Name, s.Version)
@@ -608,7 +614,7 @@ func gemPut(c *resource.Ctx, sc scope, s *GemPackageSpec, before gemState) error
 		c.Logf("gem install %s %s", s.Name, s.Version)
 	}
 	if _, err := c.Run(gemInstallCommand(sc, before, s)); err != nil {
-		return gemTool(err)
+		return rubyMissing(err, sc.Owner.Name)
 	}
 	// gem builds extensions elsewhere and moves them in, with the build
 	// directory's label: every user's are relabelled by policy. A user's
@@ -869,7 +875,7 @@ func (gemImpl) Trigger(c *resource.Ctx, s *GemPackageSpec) error {
 	}
 	st, err := gemProbe(c, sc, s, "")
 	if err != nil {
-		return gemTool(err)
+		return rubyMissing(err, sc.Owner.Name)
 	}
 	if st.has(s.Version) && len(st.installed(s.Version)) == 0 {
 		c.Logf("%s %s belongs to Ruby or the distribution: nothing to reinstall", s.Name, s.Version)

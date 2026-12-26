@@ -299,10 +299,6 @@ func interpreter(c *resource.Ctx, python, user string) (string, error) {
 	return pythonLabel(version, home, executable), nil
 }
 
-func pythonMissing(python string) error {
-	return fmt.Errorf("%s is not installed: install it first, with an apt_package or dnf_package in depends_on", python)
-}
-
 // venvOwner is the account of the user who owns the environment.
 func venvOwner(c *resource.Ctx, user string) (account, error) {
 	a, ok, err := lookupAccount(c, user)
@@ -483,7 +479,7 @@ func convergeVenv(c *resource.Ctx, s *PythonVenvSpec, a account, current venvObs
 		want, err = interpreter(c, s.Python, s.User)
 	}
 	if resource.CommandMissing(err) {
-		return pythonMissing(s.Python)
+		return pythonTool(s.Python).missing(s.User)
 	}
 	if err != nil {
 		return err
@@ -607,7 +603,7 @@ func makeVenv(c *resource.Ctx, s *PythonVenvSpec) error {
 	c.Logf("%s %s", s.Python, strings.Join(args, " "))
 	_, err := c.Run(resource.Command{Name: s.Python, Args: append([]string{"-I"}, args...), User: s.User, Dir: "/"})
 	if resource.CommandMissing(err) {
-		return pythonMissing(s.Python)
+		return pythonTool(s.Python).missing(s.User)
 	}
 	return err
 }

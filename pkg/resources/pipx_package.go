@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -150,17 +151,23 @@ const (
 	pipxGlobalMan  = "/usr/local/share/man"
 )
 
-// pipxHome is where pipx keeps sc's applications: /opt/pipx for every
-// user; for a user, pipx's own default, ~/.local/pipx when that is a
-// directory (pipx 1.0's home, which later versions keep using), else
-// ~/.local/share/pipx.
-func pipxHome(sc scope) string {
+// pipxHome is where pipx keeps sc's applications on this host's system.
+func pipxHome(sc scope) string { return pipxHomeOn(runtime.GOOS, sc) }
+
+// pipxHomeOn is /opt/pipx for every user; for a user, pipx's own default:
+// ~/.local/pipx when that is a directory (pipx 1.0's home, which later
+// versions keep using), else ~/.local/share/pipx, or on a Mac
+// ~/Library/Application Support/pipx.
+func pipxHomeOn(goos string, sc scope) string {
 	if sc.User == "" {
 		return pipxGlobalHome
 	}
 	old := filepath.Join(sc.Prefix, "pipx")
 	if fi, err := os.Stat(old); err == nil && fi.IsDir() {
 		return old
+	}
+	if goos == "darwin" {
+		return filepath.Join(sc.Owner.Home, "Library", "Application Support", "pipx")
 	}
 	return filepath.Join(sc.Prefix, "share", "pipx")
 }
@@ -638,17 +645,19 @@ func parseInstalledPackage(out string) string {
 	return ""
 }
 
-// findPipx finds pipx on the agent's PATH and, when s sets python,
+var pipxTool = languageTool{Name: "pipx", Linux: anyLinuxPackage, Formula: "pipx"}
+
+// findPipx finds pipx on the PATH of sc's owner and, when s sets python,
 // checks that it is installed.
 func findPipx(c *resource.Ctx, sc scope, s *PipxPackageSpec) (string, error) {
 	pipx, ok := sc.lookTool("pipx")
 	if !ok {
-		return "", errors.New("pipx is not installed: install it first, with an apt_package or dnf_package in depends_on")
+		return "", pipxTool.missing(sc.Owner.Name)
 	}
 	if s.Python != "" {
 		_, err := probePython(c, s.Python, sc.Owner.Name)
 		if resource.CommandMissing(err) {
-			return "", fmt.Errorf("%s is not installed: install it first, with an apt_package or dnf_package in depends_on", s.Python)
+			return "", pythonTool(s.Python).missing(sc.Owner.Name)
 		}
 		if err != nil {
 			return "", err

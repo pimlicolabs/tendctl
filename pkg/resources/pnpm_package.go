@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -176,9 +177,16 @@ type pnpm struct {
 	path, home string
 }
 
-// pnpmHome is pnpm's default home in a user's home directory, which
-// pnpm setup also writes.
-func pnpmHome(home string) string { return filepath.Join(home, ".local", "share", "pnpm") }
+var pnpmTool = languageTool{Name: "pnpm", Linux: anyLinuxPackage, Formula: "pnpm"}
+
+// pnpmHome is pnpm's default home in a user's home directory on the system
+// goos, which pnpm setup also writes.
+func pnpmHome(goos, home string) string {
+	if goos == "darwin" {
+		return filepath.Join(home, "Library", "pnpm")
+	}
+	return filepath.Join(home, ".local", "share", "pnpm")
+}
 
 // findPnpm finds the pnpm a user's shell runs once pnpm setup has set up
 // PNPM_HOME: the one in their PNPM_HOME's bin directory (pnpm 11 and
@@ -192,7 +200,7 @@ func findPnpm(sc scope) (p pnpm, ok bool, err error) {
 	if err != nil {
 		return pnpm{}, false, err
 	}
-	home = pnpmHome(home)
+	home = pnpmHome(runtime.GOOS, home)
 	path, ok := sc.lookTool("pnpm", filepath.Join(home, "bin", "pnpm"), filepath.Join(home, "pnpm"))
 	return pnpm{sc: sc, path: path, home: home}, ok, nil
 }
@@ -209,7 +217,7 @@ func needPnpm(c *resource.Ctx, user string) (pnpm, error) {
 		return pnpm{}, err
 	}
 	if !ok {
-		return pnpm{}, errors.New("pnpm is not installed: install it first, with an apt_package or dnf_package in depends_on")
+		return pnpm{}, pnpmTool.missing(sc.Owner.Name)
 	}
 	return p, nil
 }

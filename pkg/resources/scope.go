@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"syscall"
 
 	"github.com/pimlicolabs/tendctl/pkg/hostenv"
@@ -26,9 +27,17 @@ type scope struct {
 
 // everyUser is the scope of user "": root installs in /usr/local.
 var everyUser = scope{
-	Owner:  account{Name: "root", Home: "/root"},
+	Owner:  account{Name: "root", Home: rootHome(runtime.GOOS)},
 	Prefix: "/usr/local",
 	Bin:    "/usr/local/bin",
+}
+
+// rootHome is root's home directory on the system goos.
+func rootHome(goos string) string {
+	if goos == "darwin" {
+		return "/var/root"
+	}
+	return "/root"
 }
 
 // open opens dir, a directory where a tool keeps what it installs in the

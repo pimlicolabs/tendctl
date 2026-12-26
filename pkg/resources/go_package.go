@@ -348,6 +348,8 @@ func goCheckBuilt(pkg string, b goBuild, p goProgram) error {
 	return nil
 }
 
+var goTool = languageTool{Name: "go", Linux: linuxPackages("golang-go", "golang"), Formula: "go"}
+
 // goInstall builds s's program with go install as sc's owner, from their
 // home, with the host's go configuration, into a directory of its own, and
 // puts it in place once it is verified: a failed install leaves the
@@ -355,7 +357,7 @@ func goCheckBuilt(pkg string, b goBuild, p goProgram) error {
 func goInstall(c *resource.Ctx, s *GoPackageSpec, sc scope, b goBuild) error {
 	gobin, ok := sc.lookTool("go")
 	if !ok {
-		return fmt.Errorf("%s is not installed: install it first, with apt_package %q (Debian family) or dnf_package %q (RHEL family) in depends_on", "go", "golang-go", "golang")
+		return goTool.missing(sc.Owner.Name)
 	}
 	if err := goMakeBin(c, sc); err != nil {
 		return err

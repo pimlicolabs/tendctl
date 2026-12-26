@@ -414,34 +414,36 @@ func npmRun(c *resource.Ctx, sc scope, npm, sub string, args ...string) error {
 	return err
 }
 
-// findNpm finds npm on the agent's PATH.
+var npmTool = languageTool{Name: "npm", Linux: linuxPackages("npm", "nodejs"), Formula: "node"}
+
+// findNpm finds npm on the PATH of sc's owner.
 func findNpm(sc scope) (string, error) {
 	npm, ok := sc.lookTool("npm")
 	if !ok {
-		return "", errors.New(`npm is not installed: install it first, with apt_package "npm" (Debian family) or dnf_package "nodejs" (RHEL family) in depends_on`)
+		return "", npmTool.missing(sc.Owner.Name)
 	}
 	return npm, nil
 }
 
-// checkNpm finds npm and checks, once per run, that it is 7 or later: npm
+// checkNpm finds npm and checks that it is 7 or later: npm
 // 6 runs install scripts as nobody under root.
 func checkNpm(c *resource.Ctx, sc scope) (string, error) {
 	npm, err := findNpm(sc)
 	if err != nil {
 		return "", err
 	}
-	return npm, checkNpmVersion(c, npm)
+	return npm, checkNpmVersion(c, sc, npm)
 }
 
-// checkNpmVersion runs npm --version as root once per run and requires 7
-// or later.
-func checkNpmVersion(c *resource.Ctx, npm string) error {
-	return c.Once("npm_package npm version", func() error {
-		out, err := c.Output(everyUser.command(npm, []string{"--version", "--no-update-notifier"}))
+// checkNpmVersion runs npm --version as sc's owner, once per run for each
+// owner, and requires 7 or later.
+func checkNpmVersion(c *resource.Ctx, sc scope, npm string) error {
+	return c.Once("npm_package npm version as "+sc.Owner.Name, func() error {
+		out, err := c.Output(sc.command(npm, []string{"--version", "--no-update-notifier"}))
 		if err != nil {
 			return err
 		}
-		return requireVersion(c, "npm", lastLine(out), "7", "npm_package")
+		return requireVersion("npm", lastLine(out), "7", "npm_package")
 	})
 }
 
