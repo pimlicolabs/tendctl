@@ -29,7 +29,7 @@ type GoPackageSpec struct {
 	Package string   `hcl:"package" json:"package" doc:"Path of the main package to build, such as \"golang.org/x/tools/gopls\" or \"github.com/golang-migrate/migrate/v4/cmd/migrate\". The program is named after its last element, or the one before a major-version suffix such as /v2."`
 	Version string   `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this module version installed, with its \"v\", such as \"v0.20.0\", or a pseudo-version such as \"v0.0.0-20240101000000-abcdefabcdef\". Omit it to install the latest version and accept any version after, so changes by hand are not drift."`
 	Tags    []string `hcl:"tags,optional" json:"tags" doc:"Build tags, such as [\"postgres\"] for golang-migrate's database drivers. When set, the program is built with exactly these, in place of any -tags in GOFLAGS, and must have been, besides the fips140 tag go adds for GOFIPS140; [] builds it with none. Omit it to build with the go configuration's tags, none by default, and accept any."`
-	User    string   `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user, building as them, into ~/.local/bin, which login shells put on PATH. Their home directory must exist. Omit it to install it for every user, building as root, into /usr/local/bin."`
+	User    string   `hcl:"user,optional" json:"user,omitempty" doc:"Install it for this user, building as them, into ~/.local/bin, which login shells on Linux put on PATH. Their home directory must exist. Omit it to install it for every user, building as root, into /usr/local/bin."`
 }
 
 var (
@@ -123,8 +123,10 @@ type goObserved struct {
 type goPackageImpl struct{}
 
 var GoPackage = resource.Define[GoPackageSpec, goObserved, struct{}]("go_package",
-	"A Go program built with go install: for every user, as root, into /usr/local/bin; or for one user, as them, into ~/.local/bin. go must be on PATH first: Go's own archive or a versioned Debian toolchain is linked as /usr/local/bin/go. tend reads the package, version and build tags a program was built from out of the binary itself, so a program replaced or rebuilt by hand shows as drift. The host's Go configuration (go env: GOPROXY, GOPRIVATE, GOTOOLCHAIN) applies. A change in triggered_by rebuilds it. Removing it deletes the program, unless another package's has taken its place.",
+	"A Go program built with go install: for every user, as root, into /usr/local/bin; or for one user, as them, into ~/.local/bin. go must be on PATH first: Go's own archive or a versioned Debian toolchain is linked as /usr/local/bin/go. On a Mac, set user: root does not run what Homebrew installs, and no shell has ~/.local/bin on PATH by itself. tend reads the package, version and build tags a program was built from out of the binary itself, so a program replaced or rebuilt by hand shows as drift. The host's Go configuration (go env: GOPROXY, GOPRIVATE, GOTOOLCHAIN) applies. A change in triggered_by rebuilds it. Removing it deletes the program, unless another package's has taken its place.",
 	false, goPackageImpl{})
+
+func (goPackageImpl) Systems() []string { return linuxAndMacOS }
 
 // ID is the program's file: its name, and whose it is.
 func (goPackageImpl) ID(s *GoPackageSpec) string {
@@ -348,6 +350,8 @@ func goCheckBuilt(pkg string, b goBuild, p goProgram) error {
 	return nil
 }
 
+var goTool = languageTool{Name: "go", Linux: linuxPackages("golang-go", "golang"), Formula: "go"}
+
 // goInstall builds s's program with go install as sc's owner, from their
 // home, with the host's go configuration, into a directory of its own, and
 // puts it in place once it is verified: a failed install leaves the
@@ -355,7 +359,7 @@ func goCheckBuilt(pkg string, b goBuild, p goProgram) error {
 func goInstall(c *resource.Ctx, s *GoPackageSpec, sc scope, b goBuild) error {
 	gobin, ok := sc.lookTool("go")
 	if !ok {
-		return fmt.Errorf("%s is not installed: install it first, with apt_package %q (Debian family) or dnf_package %q (RHEL family) in depends_on", "go", "golang-go", "golang")
+		return goTool.missing(sc.Owner.Name)
 	}
 	if err := goMakeBin(c, sc); err != nil {
 		return err

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/state"
@@ -80,6 +81,11 @@ type Ctx struct {
 	// Forgotten holds the keys of Declared that a forgotten record alone
 	// has: what it describes stays on the host, and no apply changes it.
 	Forgotten map[string]bool
+	// Removing maps "<type> <id>" of every record whose removal deletes what it
+	// describes to the decoded spec of its last apply. No resource in the config
+	// has it, and what looks for such things (Surveyor) leaves it to that
+	// removal.
+	Removing map[string]any
 	// RemovedLast holds "<type> <id>" of every record the plan deletes only
 	// once the resources in the config are applied, such as the old one of a
 	// replaced resource: its removal finds them on the host, as
@@ -122,7 +128,9 @@ type Ctx struct {
 	// know what it wants must look here: an earlier resource of the run can
 	// have changed that, as by making a file or upgrading an interpreter. What
 	// else differs from the spec by then, an earlier resource of the run
-	// changed, or, since Update's current was read, someone else.
+	// changed, or, since Update's current was read, someone else. The Read and
+	// Survey of a Surveyor find it too, always: what stays because its attribute is
+	// ignored can keep something that another attribute lists.
 	Ignored map[string]any
 	// Log reports progress to the person running tend.
 	Log    func(msg string)
@@ -228,6 +236,20 @@ type Impl[S, O, D any] interface {
 	Delete(c *Ctx, s *S, data D) error
 }
 
+// Portable is implemented by types that do not work on Linux alone.
+//
+// Systems returns every system the type works on, by Go's names: "linux",
+// "darwin". On another one the engine refuses its resources, and asks the type
+// nothing.
+type Portable interface{ Systems() []string }
+
+// linuxAlone is what a type works on that is not Portable.
+var linuxAlone = []string{"linux"}
+
+// SystemNames are the systems a type can work on, by Go's names, as people
+// write them.
+var SystemNames = map[string]string{"linux": "Linux", "darwin": "macOS"}
+
 // Setting is implemented by types that set a value the host always has,
 // such as its hostname, or that change text found by a pattern, rather than
 // manage a thing that is there or not. There is nothing to adopt or to
@@ -300,21 +322,23 @@ type Batcher[S any] interface {
 	CreateBatch(c *Ctx, specs []*S) (n int, err error)
 }
 
-// Triggered is implemented by resource types with one trigger action: what
-// they do when a resource listed in their triggered_by changes, such as running
-// a command again.
+// Triggered is implemented by resource types whose one trigger action needs no
+// name: what they do when a resource listed in their triggered_by changes, such
+// as running a command again.
 type Triggered[S any] interface {
 	Trigger(c *Ctx, s *S) error
 }
 
-// MultiTriggered is implemented instead by types with several trigger actions,
-// such as reloading a service and restarting it.
+// NamedTriggers is implemented instead by types that name their trigger
+// actions: those with several, such as reloading a service and restarting it,
+// and one that a config calls the same as such a type's, as a service that can
+// only restart.
 //
 // TriggerActions declares them, the weakest first: each does everything that
 // those before it do. Of those that fire in one apply, only the last in this
 // order runs. Two of which neither covers the other cannot both be actions of
 // one type. Trigger runs the one with the name.
-type MultiTriggered[S any] interface {
+type NamedTriggers[S any] interface {
 	TriggerActions() []TriggerAction
 	Trigger(c *Ctx, s *S, action string) error
 }
@@ -463,6 +487,18 @@ type RemovalCheck struct {
 	Takes []string
 }
 
+// Surveyor is implemented by types whose Read looks for things on the host that
+// no resource in the config declares (Ctx.Declared), other than by their paths,
+// as homebrew does for packages.
+//
+// Survey returns what a person should know of those that an apply leaves there,
+// a line each: the plan shows them as notes, which are no change. The drift of
+// such a type is read with the resources that the last apply had: one that has
+// left the config since is no change outside tend.
+type Surveyor[S any] interface {
+	Survey(c *Ctx, s *S) ([]string, error)
+}
+
 // SecretKeeper is implemented by types whose spec can hide part of a file's
 // content from plans, such as file_block's sensitive.
 //
@@ -529,6 +565,17 @@ type Normalizer interface {
 	Normalize() error
 }
 
+// HostDefaulter is implemented by specs with a default that not every host has
+// in common. Normalize cannot set it: it does not know the host, and a config
+// is read on the machine that tend is started on.
+//
+// HostDefaults sets it where the config sets nothing, before Normalize, for a
+// host of the family that host.os.family says. It is not called while a config
+// is only checked, without a host.
+type HostDefaulter interface {
+	HostDefaults(family string)
+}
+
 // Retirer is implemented by specs that lost attributes an earlier tend had.
 //
 // Retired returns what a config says instead of each. A config that sets one
@@ -545,6 +592,8 @@ type Type struct {
 	// ClaimsPath is true for types whose ID is a filesystem path that they
 	// manage (file, directory, symlink).
 	ClaimsPath bool
+	// Systems are those the type works on, by Go's names (Portable).
+	Systems []string
 	// SpecType is the spec struct; its fields carry hcl and doc tags.
 	SpecType reflect.Type
 	// ObservedType is the struct the type observes the live resource as;
@@ -565,11 +614,13 @@ type Type struct {
 	createBatch func(c *Ctx, specs []any) (int, error)
 	trigger     func(c *Ctx, spec any, action string) error
 	triggered   bool
-	// triggerActions is set for MultiTriggered types, retired for Retirer
+	// triggerActions is set for NamedTriggers types, retired for Retirer
 	// specs.
 	triggerActions []TriggerAction
 	retired        map[string]string
 	preview        func(c *Ctx, spec any) (Preview, error)
+	// survey is set for Surveyor types.
+	survey func(c *Ctx, spec any) ([]string, error)
 	// setting is set for Setting types, match and claim for Matcher types.
 	setting func(c *Ctx, spec any) bool
 	// absent is set for Absenter types.
@@ -609,9 +660,18 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		Name:       name,
 		Doc:        doc,
 		ClaimsPath: claimsPath,
+		Systems:    linuxAlone,
 		SpecType:   reflect.TypeFor[S](),
 
 		ObservedType: reflect.TypeFor[O](),
+	}
+	if p, ok := impl.(Portable); ok {
+		t.Systems = p.Systems()
+		for _, goos := range t.Systems {
+			if SystemNames[goos] == "" {
+				panic(fmt.Sprintf("type %s: works on %q, which is none of SystemNames", name, goos))
+			}
+		}
 	}
 	if r, ok := any(new(S)).(Retirer); ok {
 		t.retired = r.Retired()
@@ -621,6 +681,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		raw = without(raw, t.retired)
 		dec := json.NewDecoder(strings.NewReader(string(raw)))
 		dec.DisallowUnknownFields()
+		dec.UseNumber() // a field of type any keeps a number as it is
 		if err := dec.Decode(s); err != nil {
 			return nil, fmt.Errorf("decode %s spec: %w", name, err)
 		}
@@ -670,6 +731,10 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	}
 	t.update = func(c *Ctx, spec any, data json.RawMessage, settled map[string]any) error {
 		s := spec.(*S)
+		if len(settled) > 0 {
+			c.Ignored = settled
+			defer func() { c.Ignored = nil }()
+		}
 		o, exists, err := impl.Read(c, s)
 		if err != nil {
 			return err
@@ -681,8 +746,6 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 			if o, err = settle(o, settled); err != nil {
 				return fmt.Errorf("%s %s: %w", name, impl.ID(s), err)
 			}
-			c.Ignored = settled
-			defer func() { c.Ignored = nil }()
 		}
 		var d D
 		if len(data) > 0 {
@@ -733,11 +796,14 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	if pv, ok := impl.(Previewer[S]); ok {
 		t.preview = func(c *Ctx, spec any) (Preview, error) { return pv.Preview(c, spec.(*S)) }
 	}
+	if sv, ok := impl.(Surveyor[S]); ok {
+		t.survey = func(c *Ctx, spec any) ([]string, error) { return sv.Survey(c, spec.(*S)) }
+	}
 	if tr, ok := impl.(Triggered[S]); ok {
 		t.triggered = true
 		t.trigger = func(c *Ctx, spec any, _ string) error { return tr.Trigger(c, spec.(*S)) }
 	}
-	if tr, ok := impl.(MultiTriggered[S]); ok {
+	if tr, ok := impl.(NamedTriggers[S]); ok {
 		t.triggered, t.triggerActions = true, tr.TriggerActions()
 		t.trigger = func(c *Ctx, spec any, action string) error { return tr.Trigger(c, spec.(*S), action) }
 		if err := CheckTriggerActions(t.SpecType, t.triggerActions); err != nil {
@@ -829,6 +895,18 @@ func (t *Type) Preview(c *Ctx, spec any) (Preview, error) {
 	return t.preview(c, spec)
 }
 
+// Surveys reports whether the type is a Surveyor.
+func (t *Type) Surveys() bool { return t.survey != nil }
+
+// Survey returns the notes of a Surveyor type, nil for the others.
+func (t *Type) Survey(c *Ctx, spec any) ([]string, error) {
+	if t.survey == nil {
+		return nil, nil
+	}
+	defer t.hiding(c, spec)()
+	return t.survey(c, spec)
+}
+
 // Stored returns raw, a spec from the config, as the state keeps it.
 func (t *Type) Stored(c *Ctx, raw json.RawMessage) (json.RawMessage, error) {
 	if t.stored == nil {
@@ -877,6 +955,9 @@ func (t *Type) CreateBatch(c *Ctx, specs []any) (n int, err error) {
 	defer t.hiding(c, specs...)()
 	return t.createBatch(c, specs)
 }
+
+// WorksOn reports whether the type works on a system, by Go's name (Portable).
+func (t *Type) WorksOn(goos string) bool { return slices.Contains(t.Systems, goos) }
 
 // IsSetting reports whether spec sets a value the host always has (Setting),
 // or keeps something off it (Absenter).

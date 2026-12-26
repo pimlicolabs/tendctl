@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/user"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -57,6 +58,8 @@ type gitConfigImpl struct{}
 var GitConfig = resource.Define[GitConfigSpec, gitConfigObserved, struct{}]("git_config",
 	"A key of a user's global git config, with one value or a list. Removing it unsets the key.",
 	false, gitConfigImpl{})
+
+func (gitConfigImpl) Systems() []string { return linuxAndMacOS }
 
 func (gitConfigImpl) ID(s *GitConfigSpec) string { return s.User + ": " + s.Key }
 
@@ -114,7 +117,7 @@ func asGitError(c *resource.Ctx, err error) error {
 
 // gitReason matches the lines gitError shows. ssh names a login it refuses as
 // git gave it, which can be user:password@host: that one is not shown.
-var gitReason = regexp.MustCompile(`^(?:(?:fatal|error|remote|ssh|kex_exchange_identification): ` +
+var gitReason = regexp.MustCompile(`^(?:(?:fatal|error|remote|ssh|kex_exchange_identification|xcrun): ` +
 	`|Host key verification failed|No \S+ host key is known for |Host key for |Received disconnect from |Unable to negotiate with |Connection (?:closed|reset|timed out)|Permission denied, |[^\s:@]+@[^\s@]+: Permission denied ` +
 	`|Cloning into '|Please (?:make sure|commit|move) |and the repository exists|Aborting)`)
 
@@ -234,9 +237,15 @@ func setGitConfig(c *resource.Ctx, user, key string, values []string) error {
 		}
 		fmt.Fprintf(&script, "s/%s/%s/\n", word, sedText.Replace(gitQuote(v)))
 	}
+	editor := "sed -i --follow-symlinks -f -"
+	if runtime.GOOS == "darwin" {
+		// It follows links, and keeps a copy of the file under a name that ends
+		// in what comes after -i: no copy when that is empty.
+		editor = "sed -i '' -f -"
+	}
 	_, err = c.Output(resource.Command{
 		Name: "git", Args: []string{"config", "--global", "--edit"}, User: user,
-		Env:   []string{"GIT_EDITOR=sed -i --follow-symlinks -f -"},
+		Env:   []string{"GIT_EDITOR=" + editor},
 		Stdin: script.String(),
 	})
 	return asGitError(c, err)
@@ -339,6 +348,8 @@ type gitRepoImpl struct{}
 var GitRepo = resource.Define[GitRepoSpec, gitRepoObserved, gitRepoData]("git_repo",
 	"A git checkout that tracks a branch, or is pinned to a tag or a commit: plan compares it with the branch's latest commit, or the pinned one, and apply fetches and checks it out, refusing to overwrite local changes. For a repository to push to, use git_bare_repo. Removing it deletes the checkout, local changes included, but keeps what other resources manage in it, and the directory itself when that was there, empty, before the clone.",
 	true, gitRepoImpl{})
+
+func (gitRepoImpl) Systems() []string { return linuxAndMacOS }
 
 func (gitRepoImpl) ID(s *GitRepoSpec) string { return s.Path }
 
@@ -735,6 +746,8 @@ type gitBareRepoImpl struct{}
 var GitBareRepo = resource.Define[GitBareRepoSpec, gitBareRepoObserved, placed]("git_bare_repo",
 	"A bare git repository to push to, such as /srv/git/app.git: created empty with git init --bare and owned by one user, as whom people push to it, over SSH (user@host:/srv/git/app.git) or by path. tend manages its default branch and that the user owns everything in it, not what is pushed; its hooks are file resources in its hooks directory. Removing it deletes the repository with everything pushed to it, but keeps what other resources manage in it: use lifecycle { prevent_destroy = true } or on_remove = \"forget\" to keep it all.",
 	true, gitBareRepoImpl{})
+
+func (gitBareRepoImpl) Systems() []string { return linuxAndMacOS }
 
 func (gitBareRepoImpl) ID(s *GitBareRepoSpec) string { return s.Path }
 

@@ -18,7 +18,7 @@ tend facts --host you@server
 
 ### `host.os.id`
 
-Distribution, such as `"ubuntu"` or `"fedora"`.
+Distribution, such as `"ubuntu"` or `"fedora"`; `"macos"` on a Mac.
 
 </Attribute>
 
@@ -26,7 +26,7 @@ Distribution, such as `"ubuntu"` or `"fedora"`.
 
 ### `host.os.version_id`
 
-Release, such as `"24.04"`.
+Release, such as `"24.04"`; on a Mac the version of macOS, such as `"27.3.1"`.
 
 </Attribute>
 
@@ -34,7 +34,7 @@ Release, such as `"24.04"`.
 
 ### `host.os.codename`
 
-Release codename, such as `"noble"`. Empty on the RHEL family.
+Release codename, such as `"noble"`. Empty on the RHEL family and on macOS.
 
 </Attribute>
 
@@ -42,7 +42,7 @@ Release codename, such as `"noble"`. Empty on the RHEL family.
 
 ### `host.os.family`
 
-`"debian"` for Debian and its derivatives, such as Ubuntu; `"rhel"` for Fedora, RHEL and its rebuilds; empty for others.
+`"debian"` for Debian and its derivatives, such as Ubuntu; `"rhel"` for Fedora, RHEL and its rebuilds; `"macos"` for macOS; empty for others.
 
 </Attribute>
 
@@ -67,6 +67,14 @@ The host's name.
 ### `host.user`
 
 The login user: the user tend connects as, or the user who ran sudo for a local run.
+
+</Attribute>
+
+<Attribute type="string">
+
+### `host.group`
+
+The login user's primary group: `"staff"` on a Mac, on most Linux hosts a group of the user's own name.
 
 </Attribute>
 

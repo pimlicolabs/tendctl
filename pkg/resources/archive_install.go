@@ -11,9 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"syscall"
-	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
@@ -61,7 +58,7 @@ func extractNew(c *resource.Ctx, s *ArchiveSpec) (placed, error) {
 		if err := chownDir(d, m.Entries[0].UID, m.Entries[0].GID, fileMode(m.Entries[0].Mode)); err != nil {
 			return err
 		}
-		if err := e.rename(scratch.at()); err != nil {
+		if err := e.rename(scratch); err != nil {
 			removeManifest(c, e.path)
 			return err
 		}
@@ -176,20 +173,22 @@ func install(c *resource.Ctx, s *ArchiveSpec, old *archiveManifest, keep bool) (
 // apply deletes old entries the new manifest m lacks and puts m's entries
 // in place. A file of m gets the modification time it has in the tree.
 func (in *installer) apply(old, m *archiveManifest) error {
+	// The new archive can spell the name of an old one's entry another way.
+	key := func(e extracted) string { return resource.PathKey(in.t.path(e.Path)) }
 	fresh := map[string]bool{}
 	for _, e := range m.Entries {
-		fresh[e.Path] = true
+		fresh[key(e)] = true
 	}
 	was := map[string]*extracted{}
 	if old != nil {
 		for i, e := range old.Entries {
-			was[e.Path] = &old.Entries[i]
+			was[key(e)] = &old.Entries[i]
 		}
 		// Old entries the new archive lacks, children first. One under
 		// something that is no longer a directory is not reached: it is
 		// no longer there to delete.
 		for _, e := range slices.Backward(old.Entries) {
-			if e.Path == "." || fresh[e.Path] || in.others(e.Path) {
+			if e.Path == "." || fresh[key(e)] || in.others(e.Path) {
 				continue
 			}
 			fi, err := in.t.lstat(e.Path)
@@ -228,16 +227,17 @@ func (in *installer) apply(old, m *archiveManifest) error {
 		if err != nil {
 			return err
 		}
-		prev := was[e.Path]
+		prev := was[key(*e)]
 		// found: a directory that no extraction made.
 		found := e.Path != "." && fi != nil && fi.IsDir() && (prev == nil || prev.Found)
 		entry.Found = found && e.Type == "dir"
 		// A symlink resource would refuse an entry at its path, and an absent
 		// one would delete it.
-		if isLink(in.c, in.t.path(e.Path)) || in.c.Absent[in.t.path(e.Path)] || underOthers(in.c, in.t.dir, e.Path, in.t.lstat) {
+		full := in.t.path(resource.OnDiskIn(in.t.dir, e.Path))
+		if isLink(in.c, full) || in.c.Absent[full] || underOthers(in.c, in.t.dir, e.Path, in.t.lstat) {
 			continue
 		}
-		managed := e.Path != "." && in.c.Managed[in.t.path(e.Path)]
+		managed := e.Path != "." && in.c.Managed[full]
 		if in.keep && prev != nil && !managed && !back[e.Path] {
 			if fi == nil {
 				continue
@@ -309,8 +309,8 @@ func (in *installer) apply(old, m *archiveManifest) error {
 // byHand names what was done by hand to e, an entry of the last extraction,
 // which fi describes now, as differences does.
 func (in *installer) byHand(e extracted, fi fs.FileInfo) (kinds []string, err error) {
-	err = in.t.at(e.Path, func(p string) (err error) {
-		kinds, err = differences(e, p, fi, true)
+	err = in.t.at(e.Path, func(at *entry) (err error) {
+		kinds, err = differences(e, at, fi, true)
 		return err
 	})
 	return kinds, in.t.fail(err, e.Path)
@@ -335,8 +335,8 @@ func (in *installer) keepByHand(e *extracted, fi fs.FileInfo, kinds []string) (e
 		case "content":
 			e.edited, theirs = true, true
 		case "target":
-			err = in.t.at(e.Path, func(p string) (err error) {
-				e.Target, err = os.Readlink(p)
+			err = in.t.at(e.Path, func(at *entry) (err error) {
+				e.Target, err = at.readlink()
 				return err
 			})
 		}
@@ -378,8 +378,8 @@ func (in *installer) same(e *extracted, fi fs.FileInfo, prev *extracted) (bool, 
 		want.MTime, quick = prev.MTime, true
 	}
 	var kinds []string
-	err := in.t.at(e.Path, func(p string) (err error) {
-		kinds, err = differences(want, p, fi, quick)
+	err := in.t.at(e.Path, func(at *entry) (err error) {
+		kinds, err = differences(want, at, fi, quick)
 		return err
 	})
 	if err != nil || len(kinds) > 0 {
@@ -418,39 +418,39 @@ func (in *installer) place(e *extracted, taken bool) error {
 		in.dirs = append(in.dirs, *e)
 		return in.t.fail(d.Chown(e.UID, e.GID), e.Path)
 	}
-	d, name, err := in.t.parent(e.Path)
+	at, err := in.t.entry(e.Path)
 	if err != nil {
 		return in.t.fail(err, e.Path)
 	}
-	defer d.Close()
-	tmp := fdPath(d, tempName())
+	defer at.Close()
+	tmp := at.beside(tempName())
 	err = in.make(e, tmp)
 	if err == nil && taken {
 		err = in.setAside(e.Path)
 	}
 	if err == nil {
-		err = in.t.fail(os.Rename(tmp, fdPath(d, name)), e.Path)
+		err = in.t.fail(at.rename(tmp), e.Path)
 	}
 	if err != nil {
-		os.Remove(tmp)
+		tmp.unlink()
 		return err
 	}
 	in.undo = append(in.undo, func() error { return in.t.remove(e.Path) })
 	return nil
 }
 
-// make makes the file or link e at tmp, a path beside e's own: a link with
+// make makes the file or link e at tmp, an entry beside e's own: a link with
 // its target and owner; a file with the content, owner, mode and
 // modification time it has in the scratch directory, or, when it is a hard
 // link of a file placed already with the same owner and mode, as a link to
 // that file. An edited file is made anew, too: whoever had it may still have it
 // open.
-func (in *installer) make(e *extracted, tmp string) error {
+func (in *installer) make(e *extracted, tmp *entry) error {
 	if e.Type == "symlink" {
-		if err := os.Symlink(e.Target, tmp); err != nil {
+		if err := tmp.symlink(e.Target); err != nil {
 			return in.t.fail(err, e.Path)
 		}
-		return in.t.fail(chownLink(tmp, e.UID, e.GID), e.Path)
+		return in.t.fail(tmp.chownLink(e.UID, e.GID), e.Path)
 	}
 	src, err := in.source(e)
 	if err != nil {
@@ -464,9 +464,9 @@ func (in *installer) make(e *extracted, tmp string) error {
 	ino := statOf(sfi).Ino
 	if first := in.placed[ino]; first != nil && first.UID == e.UID && first.GID == e.GID && first.Mode == e.Mode {
 		e.MTime = first.MTime
-		return in.t.fail(in.t.at(first.Path, func(p string) error { return os.Link(p, tmp) }), e.Path)
+		return in.t.fail(in.t.at(first.Path, tmp.hardlink), e.Path)
 	}
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := tmp.createAlone()
 	if err != nil {
 		return in.t.fail(err, e.Path)
 	}
@@ -483,7 +483,7 @@ func (in *installer) make(e *extracted, tmp string) error {
 			return err
 		}
 		// Through the open file, whatever is at tmp by now.
-		if err := os.Chtimes(fdDir(f), time.Time{}, sfi.ModTime()); err != nil {
+		if err := setModTime(f, sfi.ModTime()); err != nil {
 			return err
 		}
 		fi, err := f.Stat()
@@ -512,15 +512,15 @@ func (in *installer) source(e *extracted) (*os.File, error) {
 		return nil, in.t.fail(err, e.Path)
 	}
 	defer d.Close()
+	parent, err := treeDirOf(d)
+	if err != nil {
+		return nil, in.t.fail(err, e.Path)
+	}
 	f, err := openAt(int(d.Fd()), name, 0, in.t.path(e.Path))
 	if err != nil {
 		return nil, err
 	}
-	var now treeEntry
-	err = unix.Fstat(int(f.Fd()), &now.stat)
-	if err == nil {
-		err = unix.Fstat(int(d.Fd()), &now.parent)
-	}
+	now, err := treeEntryOf(f, in.t.path(e.Path), parent)
 	if err != nil {
 		err = in.t.fail(err, e.Path)
 	} else if int(now.stat.Uid) != e.UID {
@@ -589,13 +589,6 @@ func (in *installer) removeDir(rel string, fi fs.FileInfo) error {
 	return nil
 }
 
-// fdPath names the entry name of the open directory d without the
-// directory's path: /proc/self/fd/<n>/<name>.
-func fdPath(d *os.File, name string) string { return fdDir(d) + "/" + name }
-
-// statOf is the stat structure behind fi.
-func statOf(fi fs.FileInfo) *syscall.Stat_t { return fi.Sys().(*syscall.Stat_t) }
-
 // removeExtracted deletes the entries tend extracted into dir, at the entry
 // at, which it did not make, keeping what others manage, directories that
 // were there before, and those that hold what someone else put there.
@@ -642,7 +635,7 @@ func removeMade(c *resource.Ctx, at *entry, dir string) error {
 	if err := removeExcept(c, t, "."); err != nil {
 		return err
 	}
-	if err := os.Remove(at.at()); !notEmpty(err) {
+	if err := at.removeEmpty(); !notEmpty(err) {
 		return named(err, dir)
 	}
 	return nil

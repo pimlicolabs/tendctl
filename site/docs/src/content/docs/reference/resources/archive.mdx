@@ -16,6 +16,8 @@ Every extracted entry gets the given owner and group. tend records what it extra
 
 Removing it deletes a directory tend made with everything in it but what other resources manage there, such as another archive extracted into one of its directories, and fails while a file system is mounted in it; use `lifecycle { on_remove = "forget" }` for directories that hold data. In a directory that was there before, it deletes only the extracted entries.
 
+Works on Linux and macOS.
+
 ## Example
 
 ```hcl
@@ -87,7 +89,7 @@ Owner of the directory and of every extracted entry. Default `"root"`.
 
 ### `group`
 
-Group of the directory and of every extracted entry. Default `"root"`.
+Group of the directory and of every extracted entry. Default `"root"`, on macOS `"wheel"`.
 
 </Attribute>
 

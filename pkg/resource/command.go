@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/nss"
 )
 
@@ -30,8 +33,9 @@ type Command struct {
 	Env   []string
 	Stdin string
 	// User runs the command as that user, with a clean environment: exactly
-	// HOME, USER, LOGNAME, PATH (the agent's) and LC_ALL=C, then Env. The
-	// agent's other variables (SUDO_*, XDG_*, GOFLAGS...) are not passed.
+	// HOME, USER, LOGNAME, what hostenv.EnvOf gives (a PATH, in which Name is
+	// found too) and LC_ALL=C, then Env. The agent's other variables (SUDO_*, XDG_*,
+	// GOFLAGS...) are not passed.
 	// The switch is made only when the user's uid is not tend's own, so
 	// tend running as that user needs no privilege. Empty runs it as tend's
 	// own user, with the agent's environment, then Env.
@@ -42,6 +46,11 @@ type Command struct {
 	// Finish lets the command end by itself when the run is stopped while it
 	// runs, for one that leaves the host broken when it is interrupted.
 	Finish bool
+	// CtrlC also interrupts what the command runs on a terminal of its own, in
+	// another session, that it copies its standard input to, as brew does for a
+	// build: a Ctrl-C arrives there only as the character. The standard input
+	// then stays open and empty until the command ends: it excludes Stdin.
+	CtrlC bool
 	// Units is how many things the command does in one, such as the packages
 	// it installs, when that is more than one: interrupted, it has that many
 	// times as long to end by itself.
@@ -110,7 +119,14 @@ func (c *Ctx) command(cmd Command) (*exec.Cmd, error) {
 			return nil, err
 		}
 		p.Dir = workDir(cmd.Dir, u.HomeDir, true)
-		p.Env = userEnv(u.HomeDir, u.Username, os.Getenv("PATH"), cmd.Env)
+		uid, err := strconv.Atoi(u.Uid)
+		if err != nil {
+			return nil, fmt.Errorf("uid of %s: %w", u.Username, err)
+		}
+		if filepath.Base(cmd.Name) == cmd.Name {
+			p.Path, p.Err = hostenv.LookPath(cmd.Name, uid)
+		}
+		p.Env = userEnv(u.HomeDir, u.Username, hostenv.EnvOf(uid), cmd.Env)
 	}
 	if cmd.Stdin != "" {
 		p.Stdin = strings.NewReader(cmd.Stdin)
@@ -234,6 +250,15 @@ func (c *Ctx) runGroup(p *exec.Cmd, cmd Command, stdout, stderr *bytes.Buffer) e
 		p.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	p.SysProcAttr.Setsid = true
+	var keyboard io.Writer
+	if cmd.CtrlC {
+		in, err := p.StdinPipe()
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		keyboard = in
+	}
 	p.WaitDelay = pipeDelay // for its standard input
 	outPipe, err := p.StdoutPipe()
 	if err != nil {
@@ -245,7 +270,7 @@ func (c *Ctx) runGroup(p *exec.Cmd, cmd Command, stdout, stderr *bytes.Buffer) e
 	} else if pipes[stderr], err = p.StderrPipe(); err != nil {
 		return err
 	}
-	if err := p.Start(); err != nil {
+	if err := start(p); err != nil {
 		return err
 	}
 	var readers sync.WaitGroup
@@ -290,6 +315,9 @@ func (c *Ctx) runGroup(p *exec.Cmd, cmd Command, stdout, stderr *bytes.Buffer) e
 			if !finish {
 				interrupted = true
 				signal(syscall.SIGINT)
+				if keyboard != nil {
+					keyboard.Write([]byte{3}) // an error is the command gone
+				}
 				patience, left = time.After(interruptWait*time.Duration(max(cmd.Units, 1))), exited
 			}
 		case <-left:
@@ -325,6 +353,9 @@ func (c *Ctx) runGroup(p *exec.Cmd, cmd Command, stdout, stderr *bytes.Buffer) e
 // primary gid and supplementary groups. It returns nil when u's uid is
 // tend's own: switching to oneself needs nothing, and as another user than
 // root it would need a privilege tend lacks.
+//
+// macOS takes 16 groups for a process, and refuses more. These are the first 16:
+// start sees to the others.
 func switchTo(u *user.User) (*syscall.SysProcAttr, error) {
 	uid, err := strconv.ParseUint(u.Uid, 10, 32)
 	if err != nil {
@@ -349,22 +380,19 @@ func switchTo(u *user.User) (*syscall.SysProcAttr, error) {
 		}
 		groups = append(groups, uint32(v))
 	}
+	if runtime.GOOS == "darwin" {
+		groups = groups[:min(len(groups), 16)]
+	}
 	return &syscall.SysProcAttr{Credential: &syscall.Credential{
 		Uid: uint32(uid), Gid: uint32(gid), Groups: groups,
 	}}, nil
 }
 
 // userEnv is the whole environment of a command run as a user: HOME, USER,
-// LOGNAME, PATH and LC_ALL=C, then env, whose values win (os/exec keeps the
-// last of a repeated key).
-func userEnv(home, name, path string, env []string) []string {
-	return append([]string{
-		"HOME=" + home,
-		"USER=" + name,
-		"LOGNAME=" + name,
-		"PATH=" + path,
-		"LC_ALL=C",
-	}, env...)
+// LOGNAME, tools (hostenv.EnvOf) and LC_ALL=C, then env, whose values win
+// (os/exec keeps the last of a repeated key).
+func userEnv(home, name string, tools, env []string) []string {
+	return slices.Concat([]string{"HOME=" + home, "USER=" + name, "LOGNAME=" + name}, tools, []string{"LC_ALL=C"}, env)
 }
 
 // workDir is the directory a command starts in: dir when set; else, for a

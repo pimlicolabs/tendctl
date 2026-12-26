@@ -28,6 +28,22 @@ its contract. The rules of this file hold for its types too, with these differen
 - A change to the messages or the schema raises `provider.Protocol`, since tend and a
   provider work together only when theirs are the same.
 
+## Systems
+
+A type works on Linux alone unless it says otherwise, with one method that returns every
+system it works on, by Go's names:
+
+```go
+func (execImpl) Systems() []string { return linuxAndMacOS }
+```
+
+A type of macOS alone returns `[]string{"darwin"}`. On another system the engine refuses a
+resource of the type before it calls any of the type's methods, and the error says which
+`when` to write; a record of it can only be forgotten there. So a type looks at
+`runtime.GOOS` only for what differs between the systems it names. `tend schema` and the
+reference show them. Say that a type works on a system once its tests are green there.
+The types of a provider work on Linux alone.
+
 ## Ownership and removal
 
 tend never saves what was on the host before and never puts it back. The data a record
@@ -53,6 +69,8 @@ one of three kinds, which can depend on the spec:
   the plan needs an `on_remove` also for what tend created (`RemovalCheck.Loses`).
 - The plan says what a removal takes along or why it cannot go ahead (`RemovalChecker`).
   What stays because something needs it is logged.
+- A type that looks for what no resource declares, other than by path (`homebrew`), is a
+  `Surveyor`: the plan notes what stays, and a purge removes only what the plan listed.
 
 `absent = true` keeps a thing off the host. The spec is then a `Setting`: `Read` says it
 exists, and the observation whether the thing is there. Its return is drift, and removing
@@ -86,7 +104,7 @@ A complete list has `[]` for this (`groups = []`).
 | the name or path | most types, also where `user` only runs or owns it, and entries of a fixed file (`hosts_entry`) |
 | `<x>`, and `<x> (user <u>)` with a user | things of every user or of one |
 | `<user>: <x>` | things only a user has: a crontab entry, an SSH key |
-| `<path>: <what>` | part of a file the config names; `<venv>: <name>`, a package in an environment |
+| `<path>: <what>` | part of a file the config names; `<venv>: <name>`, a package in an environment; `<domain>: <key>`, a setting of macOS |
 | `8080/tcp`, `rake 13.2.1` | what several attributes identify, as its tool writes them |
 | the type's name | what a host has one of: `hostname`, `firewall` |
 
@@ -106,14 +124,16 @@ only a missing user; `scope.go` and `home.go` look at the home too.
 ## Tools, daemons and guards
 
 - A type never installs the tool it uses: the config does, in `depends_on`. Tools are
-  found on the agent's `PATH`, after the user's own copy where a tool installs itself in
-  the home (rustup's cargo, pnpm); no attribute says where one is.
+  found on the `PATH` of the user they run as (`pkg/hostenv`), after the user's own copy
+  where a tool installs itself in the home (rustup's cargo, pnpm); no attribute says where
+  one is.
 - One apply installs the tool and what needs it. So while the tool is missing
   (`resource.CommandMissing`), `Read` goes by the thing's files, and reports absent when
   they show nothing. What only the tool or its daemon can tell, such as a role of a
   PostgreSQL that is down, it reports absent with `Ctx.Unseen`: tend then adopts what
   `Create` finds. Without that, tend would take it for its own and delete it unasked,
   and a plan that removes it would take it for gone and leave out what that triggers.
+  Where nothing in an apply lets `Read` look, such as a permission of macOS, it fails.
   `Desired` gives `"<what> (not installed yet)"` for a value it cannot know. `Create`
   fails.
 - `Read` and `Desired` change nothing, also not through a tool that makes directories.
@@ -123,7 +143,7 @@ only a missing user; `scope.go` and `home.go` look at the home too.
   stays down. Go through the daemon where others listen to it (`hostname`), or where it
   would overwrite the files (a running firewalld).
 - What takes effect later, such as at the next boot, is logged and is not drift.
-- `Read` of a type of one family starts with `requireFamily`, of an SELinux type with
+- `Read` of a type of one family of Linux starts with `requireFamily`, of an SELinux type with
   `selinuxEnabled`: the error says which `when` to write.
 - A package of a language tool observes `problems`, sentences on what keeps it from
   working (`<bin>/<cmd> is missing`); desired is none, so any means a reinstall.
@@ -131,10 +151,11 @@ only a missing user; `scope.go` and `home.go` look at the home too.
 ## Trigger actions
 
 - A type that can react to a change implements `Triggered`, and takes `triggered_by`. One
-  that can react in more ways than one implements `MultiTriggered` instead: each action
-  has a name, for `triggers`, and an argument, `<participle>_by`. List them weakest first,
-  where each does all that those before it do: of those that fire in one apply, only the
-  last runs.
+  that can react in more ways than one implements `NamedTriggers` instead: each action has
+  a name, for `triggers`, and an argument, `<participle>_by`. So does a service that can
+  only restart, which then reads as the others do. List the actions weakest first, where
+  each does all that those before it do: of those that fire in one apply, only the last
+  runs.
 - A trigger is owed until its action has run, or until the type itself did what the action
   does. `Create` and `Update` say the latter with `Ctx.Started`: set it when what the
   sources hold has been read, as after a start, and not when it already ran. A `Create`
@@ -183,8 +204,9 @@ One cause reads the same in every type:
 |---|---|
 | No user | `user <u> does not exist` |
 | No home | `home directory <h> of <u> does not exist: create it first, with a directory resource in depends_on` |
-| No parent | `parent directory <d> does not exist: create it first, with a directory resource in depends_on` |
+| No parent | `the parent directory of <path> does not exist: create it first, with a directory resource in depends_on` |
 | No tool | `<tool> is not installed: install it first, with an apt_package or dnf_package in depends_on`, or, when the package names differ, `with apt_package "<a>" (Debian family) or dnf_package "<b>" (RHEL family) in depends_on` |
+| No tool, on a Mac | `<tool> is not installed: install it first, with brew_package "<formula>" in depends_on`; for root, which runs nothing from Homebrew's directories, `root has no <tool>: ...`, which says what to do instead, mostly to set `user` (`language_tool.go`; `pythonMissing` for a Python) |
 | No tool to remove with | `<tool> is needed to remove <type> "<id>": remove it before <tool> (depends_on), or forget it with a removed block (on_remove = "forget")` |
 | Old tool | `<tool> <version> is too old: <type> needs <min> or later` |
 | Excluded attributes | `absent excludes <attributes>` |
@@ -196,7 +218,7 @@ Unit tests touch no host: what `Normalize` accepts and rejects, every parser and
 builder. End-to-end tests are named `Test<Type>...`, which `-run` picks by; types of one
 tool can share a file (`git_test.go`, `systemd_test.go`). They check the plan and the
 host, through its own tools. [e2e/README.md](e2e/README.md) says how to write and run
-them. Every type needs, on each family it supports:
+them. Every type needs, on each family it supports, macOS included:
 
 - create, then an empty plan; an update; a change by hand that shows as drift;
 - removal: a created one is deleted; an adopted one fails the plan, goes with `"delete"`

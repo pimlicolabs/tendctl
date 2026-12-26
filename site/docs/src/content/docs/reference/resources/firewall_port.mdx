@@ -16,6 +16,8 @@ It does not open the port on an interface, or to a source, that firewalld has in
 
 Removing it deletes the rule, saved and live; the plan fails when that is the last rule letting new ssh connections in while the firewall is on and denies the rest, also when the firewall resource leaves the config too, as the firewall then stays on: turn the firewall off first, or keep the rule with `on_remove` = `"forget"`. Rules that leave the config are deleted before new ones are added, so swapping that last rule for another resource's takes two applies.
 
+Works on Linux.
+
 ## Example
 
 ```hcl

@@ -5,13 +5,14 @@ description: Install tend, then plan and apply a first config.
 
 import { Steps } from '@astrojs/starlight/components';
 
-You need a Linux machine to run tend on, and Docker to try a config without
+You need a Linux machine or a Mac to run tend on, and Docker to try a config without
 touching a real host. The hosts tend manages need SSH, and `sudo` unless you
 log in as root. They can run:
 
 - Ubuntu 22.04 and later, or Debian 13
 - Fedora 44 and later, or CentOS Stream 9 and 10
 - AlmaLinux or Rocky Linux 8 to 10
+- macOS, tested on version 27 on Apple silicon: [Macs](/docs/guides/macos/) has a guide of its own
 
 ## Install
 
@@ -26,9 +27,10 @@ sudo mv tend /usr/local/bin/
 `SHA256SUMS`, next to the binaries in the release, has their checksums.
 
 :::note[Running tend on a Mac]
-Releases have no macOS binary. Build one with `go build -o tend ./cmd/tend`, and
-pass the Linux binary to run on the host with
-`--agent-binary linux/amd64=./tend-linux-amd64`.
+Releases have no macOS binary. [Build one](/docs/guides/macos/#get-tend-for-a-mac), and
+for a Linux host pass the Linux binary to run there with
+`--agent-binary linux/amd64=./tend-linux-amd64`. `tend test` needs one too, for the
+platform of Docker's containers: `linux/arm64` on Apple silicon.
 :::
 
 ## Apply a first config
@@ -141,7 +143,7 @@ sudo tend plan -c config/
 sudo tend apply -c config/
 ```
 
-`host.user` and `host.home` are still yours, not root's. Two things depend on how
+`host.user`, `host.group` and `host.home` are still yours, not root's. Two things depend on how
 `sudo` is set up:
 
 - It usually drops your environment variables, so a `TEND_VAR_<name>`, or one that

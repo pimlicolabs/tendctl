@@ -113,8 +113,16 @@ type Drift struct {
 }
 
 // Problem is what the config must settle before the plan can be applied: a
-// decision it needs, or a removal that cannot go ahead.
+// decision it needs, a removal that cannot go ahead, or a type that does not
+// work on this system.
 type Problem struct {
+	Address string `json:"address"`
+	Message string `json:"message"`
+}
+
+// Note is what a resource tells about the host that no apply changes, such as
+// packages that nothing in the config declares.
+type Note struct {
 	Address string `json:"address"`
 	Message string `json:"message"`
 }
@@ -125,6 +133,8 @@ type Plan struct {
 	Drift    []Drift   `json:"drift"`
 	Changes  []Change  `json:"changes"`
 	Problems []Problem `json:"problems,omitempty"`
+	// Notes are for the reader: an approval does not cover them.
+	Notes []Note `json:"notes,omitempty"`
 	// Unrecorded lists the resources that need no change on the host, but
 	// whose record an apply updates, such as with a new on_remove, or drops the
 	// note of a trigger action that was owed to one that left the config.
@@ -257,6 +267,22 @@ type item struct {
 // identity.
 func (it *item) continues() bool { return it.rec != nil && it.rec.ID == it.id }
 
+// read reads the item's resource as it is now.
+func (it *item) read(c *resource.Ctx) (map[string]any, bool, error) {
+	defer it.surveying(c)()
+	return it.typ.Read(c, it.spec)
+}
+
+// surveying gives the operations of a resource.Surveyor on c what the lifecycle
+// ignores, until done is called.
+func (it *item) surveying(c *resource.Ctx) (done func()) {
+	if !it.typ.Surveys() {
+		return func() {}
+	}
+	c.Ignored = it.settled
+	return func() { c.Ignored = nil }
+}
+
 // key is the item's in state.State.Due.
 func (it *item) key() string { return it.typ.Name + " " + it.id }
 
@@ -292,7 +318,7 @@ func (pl *planned) holds(path string) bool {
 	real := resource.RealEntry(path)
 	return slices.ContainsFunc(pl.items, func(it *item) bool {
 		return it.there && !it.absent && slices.ContainsFunc(it.paths, func(p string) bool {
-			return filepath.Base(p) == filepath.Base(real) && resource.RealEntry(p) == real
+			return resource.SameName(filepath.Base(p), filepath.Base(real)) && resource.RealEntry(p) == real
 		})
 	})
 }
@@ -304,6 +330,10 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	ordered, err := g.Order()
 	if err != nil {
 		return nil, err
+	}
+	// With one, the rest is not planned: it may depend on what cannot be here.
+	if problems := e.misplaced(g, st); len(problems) > 0 {
+		return &planned{plan: &Plan{Drift: []Drift{}, Changes: []Change{}, Problems: problems}}, nil
 	}
 
 	// Decode everything first: directories that purge need every managed
@@ -454,7 +484,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// place. Records an item goes on with have its path, so they add nothing,
 	// and neither does one that kept its path clear: its removal deletes
 	// nothing.
-	c.Leaving, c.Absent = map[string]bool{}, map[string]bool{}
+	c.Leaving, c.Absent, c.Removing = map[string]bool{}, map[string]bool{}, map[string]any{}
 	for _, it := range items {
 		for _, p := range it.paths {
 			names.mark(c.Managed, p)
@@ -465,6 +495,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	}
 	for _, rec := range allRecords(st) {
 		t, ok := e.Registry[rec.Type]
+		if key := rec.Type + " " + rec.ID; ok && !forgets(rec) && ids[key] == "" {
+			if spec, err := t.Decode(rec.Spec); err == nil && !t.IsSetting(c, spec) {
+				c.Removing[key] = spec
+			}
+		}
 		if !ok || !t.ClaimsPath || forgets(rec) || e.wasAbsent(rec) || c.Managed[rec.ID] || holds[names.records[rec]] {
 			continue
 		}
@@ -552,11 +587,19 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		// path, what is there now, of the other type, is not read: it will
 		// be gone, unless something forgotten keeps it.
 		prior := it.prior
+		if it.typ.Surveys() && it.continues() { // its Read needs to know
+			if it.desired, err = it.typ.Desired(c, it.spec); err != nil {
+				return nil, fmt.Errorf("%s: %w", addr, err)
+			}
+			it.settled = settled(it.typ.ObservedAttributes(), it.desired, func(attr string) bool {
+				return ignoredUnchanged(it.res.Lifecycle, attr, it.desired, it.rec.Observed)
+			})
+		}
 		deletes := prior != nil && !forgets(prior) && !e.wasAbsent(prior)
 		keeps := deletes && holds[names.records[prior]]
 		if deletes && !keeps {
 			it.live, it.exists, c.Unseen = nil, false, false
-		} else if it.live, it.exists, err = it.typ.Read(c, it.spec); err != nil {
+		} else if it.live, it.exists, err = it.read(c); err != nil {
 			if keeps {
 				err = fmt.Errorf("%w: %s leaves the config, but what is forgotten in %s keeps it", err, prior.Address, prior.ID)
 			}
@@ -677,6 +720,15 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 				return nil, fmt.Errorf("%s: preview: %w", addr, err)
 			}
 			ch.TextDiff, ch.Sensitive, ch.Takes = pv.TextDiff, pv.Sensitive, pv.Takes
+		}
+		done := it.surveying(c)
+		notes, err := it.typ.Survey(c, it.spec)
+		done()
+		if err != nil {
+			return nil, fmt.Errorf("%s: read: %w", addr, err)
+		}
+		for _, n := range notes {
+			p.Notes = append(p.Notes, Note{Address: addr, Message: n})
 		}
 		if it.movedFrom != "" {
 			if it.change == nil {
@@ -1525,7 +1577,8 @@ func takeOver(reg resource.Registry, items []*item, st *state.State) map[*state.
 // and no resource in the config of that type does now, is read again with
 // those paths managed, as the last apply read it: a file whose record is forgotten is
 // the update of a purging directory or of a repository that owns what is in
-// it, not a change outside tend.
+// it, not a change outside tend. So is a resource.Surveyor's when a record
+// leaves the config.
 func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[string]any) (was, now map[string]any, exists bool) {
 	spec, specChanged := it.spec, false
 	if !bytes.Equal(it.rec.Spec, it.stored) {
@@ -1538,11 +1591,13 @@ func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[str
 		}
 	}
 	was, now, exists = it.typ.Conceal(c, spec, it.spec, it.rec.Observed), it.typ.Conceal(c, it.spec, it.spec, it.live), it.exists
-	view := lastView(c, it.id, kept, declared)
+	view := lastView(c, it, kept, declared)
 	if !specChanged && view == c {
 		return
 	}
+	done := it.surveying(view)
 	live, ok, err := it.typ.Read(view, spec)
+	done()
 	if err != nil {
 		return
 	}
@@ -1552,20 +1607,22 @@ func readSince(c *resource.Ctx, it *item, kept map[string]bool, declared map[str
 	return was, it.typ.Conceal(c, spec, it.spec, live), true
 }
 
-// lastView is c with the paths in kept under path managed again and the
-// resources in declared, as the last apply had them, or c itself when kept
-// holds none under path. Nothing leaves the config in that view.
-func lastView(c *resource.Ctx, path string, kept map[string]bool, declared map[string]any) *resource.Ctx {
+// lastView is c with the paths in kept under the item's managed again and the
+// resources in declared, as the last apply had them, or c itself when that is
+// nothing to the item: kept holds none under its path, and it is no
+// resource.Surveyor's or no resource left. Nothing leaves the config in that view.
+func lastView(c *resource.Ctx, it *item, kept map[string]bool, declared map[string]any) *resource.Ctx {
 	var under []string
 	for p := range kept {
-		if strings.HasPrefix(p, path+"/") {
+		if strings.HasPrefix(p, it.id+"/") {
 			under = append(under, p)
 		}
 	}
-	if len(under) == 0 {
+	if len(under) == 0 && (!it.typ.Surveys() || len(declared)+len(c.Forgotten) == 0) {
 		return c
 	}
 	v := *c
+	v.Forgotten, v.Removing = nil, nil
 	v.Managed, v.Leaving, v.Absent, v.Declared = maps.Clone(c.Managed), map[string]bool{}, maps.Clone(c.Absent), maps.Clone(c.Declared)
 	maps.Copy(v.Declared, declared)
 	for _, p := range under {
@@ -1874,7 +1931,10 @@ func diff(from, to map[string]any, skip func(string) bool) []FieldDiff {
 
 // samePlan reports whether two plans describe the same changes.
 func samePlan(a, b *Plan) bool {
-	ra, _ := json.Marshal(a)
-	rb, _ := json.Marshal(b)
-	return string(ra) == string(rb)
+	text := func(p Plan) string {
+		p.Notes = nil
+		raw, _ := json.Marshal(p)
+		return string(raw)
+	}
+	return text(*a) == text(*b)
 }

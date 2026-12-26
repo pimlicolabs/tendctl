@@ -59,6 +59,34 @@ Plan: 4 to create, 4 to replace, 2 to delete, 1 to forget, 1 undecided, 1 to imp
 	}
 }
 
+// Every name of a list is shown, since a purge deletes what is in one. Notes come
+// last, also when nothing changes.
+func TestRenderListsAndNotes(t *testing.T) {
+	var names []any
+	for range 30 {
+		names = append(names, "tool")
+	}
+	p := &engine.Plan{
+		Changes: []engine.Change{{Address: "homebrew.mac", ID: "homebrew", Action: engine.Update, Diff: []engine.FieldDiff{
+			{Attr: "formulae", Old: names}, {Attr: "text", Old: strings.Repeat("x", 100), New: "y"}}}},
+		Notes: []engine.Note{{Address: "homebrew.mac", Message: "a"}, {Address: "homebrew.mac", Message: "b"}},
+	}
+	const notes = "\nNotes:\n  homebrew.mac: a\n  homebrew.mac: b\n"
+	want := "Changes:\n  ~ homebrew.mac (homebrew)\n      formulae: [" + strings.Repeat(`"tool",`, 29) + `"tool"] → (none)` +
+		"\n      text: \"" + strings.Repeat("x", 66) + "... → \"y\"\n\nPlan: 1 to update.\n" + notes
+	var out strings.Builder
+	renderPlan(&out, p)
+	if out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+	p.Changes = nil
+	out.Reset()
+	renderPlan(&out, p)
+	if want := "No changes: the host matches the config.\n" + notes; out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}
+
 // A saved plan is read back as it was, by the kind of apply that it is for.
 func TestReadSaved(t *testing.T) {
 	const one = `{"drift": [], "changes": [{"address": "file.x", "type": "file", "id": "/x", "action": "create"}], "forgotten": ["file.old"]}`
@@ -155,6 +183,15 @@ func TestRenderTriggers(t *testing.T) {
 Plan: 1 to create, 1 to update, 3 to trigger, 1 to move.
 `
 	if out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}
+
+// A plan that stops at problems does not say that the host matches the config.
+func TestRenderProblemsAlone(t *testing.T) {
+	var out strings.Builder
+	renderPlan(&out, &engine.Plan{Problems: []engine.Problem{{Address: "apt_package.x", Message: "does not work here"}}})
+	if want := "Nothing is planned: the config first has to settle the problems below.\n"; out.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
 	}
 }

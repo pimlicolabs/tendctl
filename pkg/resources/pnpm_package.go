@@ -9,17 +9,19 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 // PnpmPackageSpec is a Node.js package installed globally with pnpm for a
 // user.
 type PnpmPackageSpec struct {
-	User         string `hcl:"user" json:"user" doc:"User whose global package it is: pnpm runs as this user, with PNPM_HOME set to ~/.local/share/pnpm, pnpm's default. Their home directory must exist."`
+	User         string `hcl:"user" json:"user" doc:"User whose global package it is: pnpm runs as this user, with PNPM_HOME set to pnpm's default, ~/.local/share/pnpm or on a Mac ~/Library/pnpm. Their home directory must exist."`
 	Name         string `hcl:"name" json:"name" doc:"Package name on the registry, such as \"typescript\" or \"@biomejs/biome\"."`
 	Version      string `hcl:"version,optional" json:"version,omitempty" doc:"Keep exactly this version installed, such as \"5.4.5\". Omit it to accept any version, so upgrades are not drift."`
 	BuildScripts bool   `hcl:"build_scripts,optional" json:"build_scripts,omitempty" doc:"Run the install scripts of the package and its dependencies, as native modules and packages that download a binary need: pnpm 10 and later skip them unless approved. Nothing is recorded in pnpm's config. Only used when tend installs the package."`
@@ -65,8 +67,10 @@ type pnpmPackageImpl struct{}
 
 // PnpmPackage manages a package pnpm installs globally for a user.
 var PnpmPackage = resource.Define[PnpmPackageSpec, pnpmObserved, struct{}]("pnpm_package",
-	"A Node.js package installed globally with pnpm for a user, in pnpm's default home ~/.local/share/pnpm. Its commands go in pnpm's global bin directory, ~/.local/share/pnpm/bin (pnpm 10: ~/.local/share/pnpm), which tend does not put on the user's PATH. pnpm must be installed first: the one in that home, else the one on PATH. Packages for every user are npm_package's. Removing it uninstalls the package. tend neither changes nor removes one that pnpm 11 or later installed in a group with others (pnpm add --global a,b), and fails: pnpm would remove them all.",
+	"A Node.js package installed globally with pnpm for a user, in pnpm's default home: ~/.local/share/pnpm, or on a Mac ~/Library/pnpm. Its commands go in bin there (pnpm 10: in the home itself), which tend does not put on the user's PATH. pnpm must be installed first: the one in that home, else the one on PATH, such as Homebrew's on a Mac. Packages for every user are npm_package's. Removing it uninstalls the package. tend neither changes nor removes one that pnpm 11 or later installed in a group with others (pnpm add --global a,b), and fails: pnpm would remove them all.",
 	false, pnpmPackageImpl{})
+
+func (pnpmPackageImpl) Systems() []string { return linuxAndMacOS }
 
 func (pnpmPackageImpl) ID(s *PnpmPackageSpec) string { return s.User + ": " + s.Name }
 
@@ -175,9 +179,16 @@ type pnpm struct {
 	path, home string
 }
 
-// pnpmHome is pnpm's default home in a user's home directory, which
-// pnpm setup also writes.
-func pnpmHome(home string) string { return filepath.Join(home, ".local", "share", "pnpm") }
+var pnpmTool = languageTool{Name: "pnpm", Linux: anyLinuxPackage, Formula: "pnpm"}
+
+// pnpmHome is pnpm's default home in a user's home directory on the system
+// goos, which pnpm setup also writes.
+func pnpmHome(goos, home string) string {
+	if goos == "darwin" {
+		return filepath.Join(home, "Library", "pnpm")
+	}
+	return filepath.Join(home, ".local", "share", "pnpm")
+}
 
 // findPnpm finds the pnpm a user's shell runs once pnpm setup has set up
 // PNPM_HOME: the one in their PNPM_HOME's bin directory (pnpm 11 and
@@ -191,7 +202,7 @@ func findPnpm(sc scope) (p pnpm, ok bool, err error) {
 	if err != nil {
 		return pnpm{}, false, err
 	}
-	home = pnpmHome(home)
+	home = pnpmHome(runtime.GOOS, home)
 	path, ok := sc.lookTool("pnpm", filepath.Join(home, "bin", "pnpm"), filepath.Join(home, "pnpm"))
 	return pnpm{sc: sc, path: path, home: home}, ok, nil
 }
@@ -208,21 +219,21 @@ func needPnpm(c *resource.Ctx, user string) (pnpm, error) {
 		return pnpm{}, err
 	}
 	if !ok {
-		return pnpm{}, errors.New("pnpm is not installed: install it first, with an apt_package or dnf_package in depends_on")
+		return pnpm{}, pnpmTool.missing(sc.Owner.Name)
 	}
 	return p, nil
 }
 
 // command runs pnpm with args as the user, with pnpmEnv's environment.
 func (p pnpm) command(buildScripts bool, args ...string) resource.Command {
-	return p.sc.command(p.path, args, pnpmEnv(p.home, os.Getenv("PATH"), buildScripts)...)
+	return p.sc.command(p.path, args, pnpmEnv(p.home, hostenv.PathOf(p.sc.Owner.UID), buildScripts)...)
 }
 
 // pnpmEnv is what pnpm needs beyond the clean environment of a user's
 // command: PNPM_HOME, without which pnpm 10 finds no global bin directory,
 // and PATH with the global bin directory first (PNPM_HOME/bin on pnpm 11
 // and later, PNPM_HOME on 10), as pnpm 10 to 12 refuse global changes
-// otherwise; path is the agent's PATH. buildScripts allows every install
+// otherwise; path is that of the user's commands. buildScripts allows every install
 // script for this command alone: pnpm 10 reads npm_config_ variables, 11
 // and later only pnpm_config_ ones. --allow-build would record the
 // approval in the configuration every global package shares.

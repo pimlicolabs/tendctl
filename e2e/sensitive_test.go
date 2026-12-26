@@ -3,6 +3,7 @@ package e2e
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -29,8 +30,14 @@ func quiet(t *testing.T, code int, args ...string) string {
 // A file and an exec with a sensitive value: planned, applied, saved, changed by
 // hand and given another value, and a command that fails with it.
 func TestSensitiveValues(t *testing.T) {
-	onFleet(t, 1, func(t *testing.T, h []*host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		if h.shared && !h.mac {
+			t.Skip("the containers test this family")
+		}
 		const path = "/etc/tend-sensitive.env"
+		// tend test has the container of its image, with no directory of ours.
+		const said = "/var/tmp/tend-sensitive"
+		h.fixture("rm -f "+said, "rm -f "+said)
 		dir := writeTree(t, map[string]string{
 			"ok/main.hcl": `
 variable "s" { sensitive = true }
@@ -40,15 +47,15 @@ file "env" {
   mode    = "0600"
 }
 exec "login" {
-  command      = "printf %s '${var.s}' > /srv/tend-sensitive; echo $T >> /srv/tend-sensitive"
-  unless       = "grep -q '${var.s}' /srv/tend-sensitive"
+  command      = "printf %s '${var.s}' > ` + said + `; echo $T >> ` + said + `"
+  unless       = "grep -q '${var.s}' ` + said + `"
   env          = { T = "env ${var.s}" }
   irreversible = true
 }`,
 			"bad/main.hcl": `
 exec "fails" {
   command      = "echo out ${var.s}; echo err $T >&2; echo '\"${var.s}\"'; exit 3"
-  creates      = "/srv/none-${var.s}"
+  creates      = "/var/tmp/tend-none-${var.s}"
   env          = { T = var.s }
   irreversible = true
 }`,
@@ -59,9 +66,8 @@ file "checked" {
   validate = "cat %s; echo no ${var.s} >&2; false"
 }`,
 		})
-		h[0].fixture("true", "rm -f /srv/tend-sensitive")
 		on := func(command, config, secret string, more ...string) []string {
-			return append([]string{command, "-c", filepath.Join(dir, config), "--container", h[0].container(), "--var", "s=" + secret}, more...)
+			return slices.Concat([]string{command, "-c", filepath.Join(dir, config), "--var", "s=" + secret}, h.route().flags, more)
 		}
 
 		out := quiet(t, 0, on("plan", "ok", firstSecret)...)
@@ -73,24 +79,26 @@ file "checked" {
 		}
 		has(t, quiet(t, 4, on("apply", "ok", secondSecret, "--plan", saved)...), "the host changed since the plan was made")
 		has(t, quiet(t, 0, on("apply", "ok", firstSecret, "--plan", saved)...), "Apply complete")
-		if got := h[0].sh("cat " + path + " /srv/tend-sensitive"); got != "PORT=1\nTOKEN="+firstSecret+"\n"+firstSecret+"env "+firstSecret+"\n" {
+		if got := h.sh("cat " + path + " " + said); got != "PORT=1\nTOKEN="+firstSecret+"\n"+firstSecret+"env "+firstSecret+"\n" {
 			t.Fatalf("on the host: %q", got)
 		}
 		has(t, quiet(t, 0, on("plan", "ok", firstSecret, "--detailed-exitcode")...), "No changes")
 
-		h[0].sh("echo MORE=1 >> " + path)
+		h.sh("echo MORE=1 >> " + path)
 		has(t, quiet(t, 2, on("plan", "ok", firstSecret, "--detailed-exitcode")...), "Changed outside tend", "content: (sensitive)")
 		has(t, quiet(t, 0, on("apply", "ok", secondSecret, "--yes")...), "Apply complete")
-		if got := h[0].sh("cat " + path); got != "PORT=1\nTOKEN="+secondSecret+"\n" {
+		if got := h.sh("cat " + path); got != "PORT=1\nTOKEN="+secondSecret+"\n" {
 			t.Fatalf("on the host: %q", got)
 		}
 
 		has(t, quiet(t, 1, on("apply", "ok", secondSecret, "--yes", "-c", filepath.Join(dir, "bad"))...), "exec.fails: sh: exit status 3 (output hidden)", "--show-sensitive")
 		has(t, quiet(t, 1, on("apply", "ok", secondSecret, "--yes", "-c", filepath.Join(dir, "check"))...), "file.checked", "validate", "exit status 1 (output hidden)")
 
-		// tend test makes a container of its own.
-		out = quiet(t, 0, "test", "-c", filepath.Join(dir, "ok"), "--image", h[0].image(), "--var", "s="+firstSecret)
-		has(t, out, "content: (sensitive)", "Pass: applied")
+		if !h.mac {
+			// tend test makes a container of its own.
+			out = quiet(t, 0, "test", "-c", filepath.Join(dir, "ok"), "--image", h.image(), "--var", "s="+firstSecret)
+			has(t, out, "content: (sensitive)", "Pass: applied")
+		}
 
 		// On a terminal, and only when asked.
 		plan := on("plan", "ok", firstSecret)
