@@ -74,7 +74,13 @@ func (t *tree) entry(rel string) (*entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &entry{dir: d, name: name, path: filepath.Join(t.real, rel), inTree: t.shared}, nil
+	// A directory in a tree of root's can still be another user's.
+	in, err := treeDirOf(d)
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
+	return &entry{dir: d, name: name, path: filepath.Join(t.real, rel), inTree: t.shared != "" || in.acl || !rootsAlone(&in.Stat_t)}, nil
 }
 
 // openDir opens the directory rel, "." being the tree's own.

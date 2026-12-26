@@ -48,9 +48,10 @@ type entry struct {
 	// writable says who besides root can make entries in the entry's own
 	// directory, also in a sticky one; "" when nobody can.
 	writable string
-	// inTree is shared of the tree that the entry is in (tree.entry), which
-	// matters only for the ACL that what is made here inherits.
-	inTree string
+	// inTree says that not only root can change what is in the tree that the
+	// entry is in, or in its own directory there (tree.entry). It matters only
+	// for the ACL that what is made here inherits.
+	inTree bool
 }
 
 // links says which links a walk follows, of those root alone can change.
@@ -372,6 +373,11 @@ func (e *entry) swappedBy() (string, error) {
 // it. One that whoever can write there put in its place is refused: it could
 // hold what is not theirs, and the caller fills it or gives it to someone.
 func (e *entry) mkdir(mode fs.FileMode) (*os.File, error) {
+	return e.makeAlone(func(at *entry) (*os.File, error) { return at.mkdirHere(mode) })
+}
+
+// mkdirHere is mkdir, where the directory first has the rights that it inherits.
+func (e *entry) mkdirHere(mode fs.FileMode) (*os.File, error) {
 	if err := e.act("mkdir", func(dir int) error { return unix.Mkdirat(dir, e.name, uint32(mode.Perm())) }); err != nil {
 		return nil, err
 	}
@@ -382,7 +388,7 @@ func (e *entry) mkdir(mode fs.FileMode) (*os.File, error) {
 	uid, err := e.newOwner(d)
 	if err == nil {
 		// Before it is found empty: nobody can add to it after that.
-		err = e.dropInherited(d)
+		err = e.dropInherited(d, -1, mode)
 	}
 	if err == nil {
 		err = justMade(d, e.path, uid)
@@ -402,12 +408,16 @@ func (e *entry) newOwner(d *os.File) (int, error) {
 	if fi, err := d.Stat(); err != nil || int(statOf(fi).Uid) == me {
 		return me, err
 	}
-	f, tmp, err := e.temp()
+	f, tmp, err := e.tempBy((*entry).create) // createAlone makes a directory, and asks this
 	if err != nil {
 		return 0, err
 	}
 	defer f.Close()
 	defer tmp.unlink()
+	// Whoever the file inherited rights for may have taken it.
+	if err := e.dropInherited(f, me, 0o600); err != nil {
+		return 0, err
+	}
 	fi, err := f.Stat()
 	if err != nil {
 		return 0, err

@@ -111,9 +111,14 @@ func (e *entry) create() (*os.File, error) {
 // dot and contains one, so directories that skip such names, like sudoers.d,
 // never read a half-written file.
 func (e *entry) temp() (f *os.File, tmp *entry, err error) {
+	return e.tempBy((*entry).createAlone)
+}
+
+// tempBy is temp, with create to make the file.
+func (e *entry) tempBy(create func(*entry) (*os.File, error)) (f *os.File, tmp *entry, err error) {
 	for {
 		tmp = e.beside("." + e.name + ".tend-" + rand.Text()[:10])
-		if f, err = tmp.createAlone(); err == nil {
+		if f, err = create(tmp); err == nil {
 			return f, tmp, nil
 		}
 		if !errors.Is(err, fs.ErrExist) {
@@ -121,6 +126,10 @@ func (e *entry) temp() (f *os.File, tmp *entry, err error) {
 		}
 	}
 }
+
+// createAlone is create, where the file gets no rights from its directory that
+// not only root decided on (makeAlone).
+func (e *entry) createAlone() (*os.File, error) { return e.makeAlone((*entry).create) }
 
 // rename moves what is at from onto the entry. Like os.Rename, it replaces no
 // directory, also not an empty one.

@@ -97,24 +97,27 @@ func aclOf(f *os.File) (acl, error) {
 	})
 }
 
-// setACL gives the open file f the ACL a, or none.
-func setACL(f *os.File, a acl) error {
-	const (
-		keepID   = 0xffffff9b // KAUTH_UID_NONE, KAUTH_GID_NONE
-		keepMode = 0xffffffff
-		remove   = 1 // _FILESEC_REMOVE_ACL
-	)
-	var errno unix.Errno
-	if a == nil {
-		_, _, errno = unix.Syscall6(unix.SYS_FCHMOD_EXTENDED, f.Fd(), keepID, keepID, keepMode, remove, 0)
-	} else {
-		_, _, errno = unix.Syscall6(unix.SYS_FCHMOD_EXTENDED, f.Fd(), keepID, keepID, keepMode, uintptr(unsafe.Pointer(&a[0])), 0)
+// What setSecurity leaves as it is.
+const (
+	keepID   = 0xffffff9b // KAUTH_UID_NONE, KAUTH_GID_NONE
+	keepMode = 0xffffffff
+)
+
+// setSecurity gives the open file f an owner, a mode and the ACL a, or none, all
+// at once: nobody can use what the old ones let them in between.
+func setSecurity(f *os.File, uid, mode uint32, a acl) error {
+	sec := uintptr(1) // _FILESEC_REMOVE_ACL
+	if a != nil {
+		sec = uintptr(unsafe.Pointer(&a[0]))
 	}
-	if errno != 0 {
+	if _, _, errno := unix.Syscall6(unix.SYS_FCHMOD_EXTENDED, f.Fd(), uintptr(uid), keepID, uintptr(mode), sec, 0); errno != 0 {
 		return &fs.PathError{Op: "set the ACL of", Path: f.Name(), Err: errno}
 	}
 	return nil
 }
+
+// setACL gives the open file f the ACL a, or none.
+func setACL(f *os.File, a acl) error { return setSecurity(f, keepID, keepMode, a) }
 
 // copyACLs gives dst the ACL of src, or none when src has none.
 func copyACLs(dst, src *os.File) error {
@@ -156,49 +159,66 @@ func aclDeniesRead(f *os.File) (bool, error) {
 	return a.has(func(kind, _, rights uint32) bool { return kind == aclDeny && rights&aclRead != 0 }), err
 }
 
-// takesACL reports whether what is made in the entry's directory inherits an ACL
-// from it that not only root decided on.
-func (e *entry) takesACL() (bool, error) {
-	if e.shared == "" && e.inTree == "" {
-		return false, nil
-	}
-	return defaultACL(e.dir)
-}
+// inheritsOthers reports whether not only root decides which ACL is inherited by
+// what is made in the entry's directory. Whether it has one now tells nothing: it
+// can have another a moment later.
+func (e *entry) inheritsOthers() bool { return e.shared != "" || e.inTree }
 
-// dropInherited takes off d, the directory that tend just made at the entry,
-// the ACL that it inherited from one that not only root decided on.
-func (e *entry) dropInherited(d *os.File) error {
-	if takes, err := e.takesACL(); err != nil || !takes {
+// dropInherited takes from f, which tend just made at the entry, all rights that
+// it inherited where not only root decides on them, and what somebody did with
+// them: it gives it mode, and the owner uid, or leaves that when uid is -1.
+func (e *entry) dropInherited(f *os.File, uid int, mode fs.FileMode) error {
+	if !e.inheritsOthers() {
+		return nil
+	}
+	owner := uint32(keepID)
+	if uid >= 0 {
+		owner = uint32(uid)
+	}
+	// A volume without ACLs, such as ExFAT, has no owners and modes either.
+	if err := setSecurity(f, owner, uint32(mode.Perm()), nil); err != nil && !unsupported(err) {
 		return err
 	}
-	return dropACLs(d)
+	return nil
 }
 
-// createAlone is create, where the file inherits no ACL that not only root
-// decided on. Dropping it from the file afterwards would be late: whom it lets
-// read could have the file open by then, and see what tend writes. So the file
-// is made in a directory that has lost its own, and moved from there.
-func (e *entry) createAlone() (*os.File, error) {
-	if takes, err := e.takesACL(); err != nil || !takes {
-		return e.create()
+// makeAlone runs make for a new file or directory at the entry, where nothing may
+// be, so that it never has an ACL that not only root decided on. Dropping that
+// afterwards would be late: whom it lets read could have the file or directory
+// open by then, and see what tend puts there. So it is made in a directory of
+// root's that has lost its own ACL, and moved from there.
+func (e *entry) makeAlone(make func(*entry) (*os.File, error)) (*os.File, error) {
+	if !e.inheritsOthers() {
+		return make(e)
 	}
-	alone := e.beside(e.name + ".d")
-	d, err := alone.mkdir(0o700)
+	alone := e.beside(tempName())
+	alone.path = e.path // the name that errors give all of it
+	d, err := alone.mkdirHere(0o700)
 	if err != nil {
 		return nil, err
 	}
 	defer d.Close()
 	defer alone.removeEmpty()
-	in := alone.in(d, "f")
-	in.path = e.path // the name that errors give it
-	f, err := in.create()
+	in := &entry{dir: d, name: "new", path: e.path}
+	f, err := make(in)
 	if err != nil {
 		return nil, err
 	}
-	if err := e.rename(in); err != nil {
+	if err := e.renameNew(in); err != nil {
 		f.Close()
 		in.unlink()
 		return nil, err
 	}
 	return f, nil
+}
+
+// renameNew moves what is at from onto the entry, where nothing may be.
+func (e *entry) renameNew(from *entry) error {
+	err := e.act("rename", func(dir int) error {
+		return unix.RenameatxNp(int(from.dir.Fd()), from.name, dir, e.name, unix.RENAME_EXCL)
+	})
+	if unsupported(err) { // on ExFAT and MS-DOS
+		return e.rename(from)
+	}
+	return err
 }
