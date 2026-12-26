@@ -67,17 +67,21 @@ git_config "helper" {
 }
 
 func TestDownload(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		const url = "https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.x86_64"
 		const sum = "8a217c968aba172e0dbf3f34447218dc015bc4d5e59bf51db2f2cd12b7be4f55"
 		// Some images have no CA certificates; real hosts do.
 		h.install("ca-certificates")
-		h.fixture("echo original > /usr/local/bin/ttyd", "rm -f /usr/local/bin/ttyd")
+		path := "/usr/local/bin/tend-ttyd"
+		if h.mac {
+			path = h.scratch("download") + "/tend-ttyd" // there may be no /usr/local/bin
+		}
+		h.fixture("echo original > "+path, "rm -f "+path)
 		cfg := func(extra string) string {
 			return `
 download "ttyd" {
   url  = "` + url + `"
-  path = "/usr/local/bin/ttyd"
+  path = "` + path + `"
   mode = "0755"
   ` + extra + `
 }`
@@ -86,14 +90,14 @@ download "ttyd" {
 		if got := summary(h.apply(pinned)); got != "download.ttyd:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
-		if got := strings.Fields(h.sh("sha256sum /usr/local/bin/ttyd"))[0]; got != sum {
+		if got := strings.Fields(h.sh("sha256sum " + path))[0]; got != sum {
 			t.Fatalf("content %s", got)
 		}
-		if h.selinux() && !strings.Contains(h.sh("stat -c %C /usr/local/bin/ttyd"), ":bin_t:") {
-			t.Fatalf("label: %s", h.sh("stat -c %C /usr/local/bin/ttyd"))
+		if h.selinux() && !strings.Contains(h.sh("stat -c %C "+path), ":bin_t:") {
+			t.Fatalf("label: %s", h.sh("stat -c %C "+path))
 		}
 		// A pinned download notices a changed file.
-		h.sh("echo tampered >> /usr/local/bin/ttyd")
+		h.sh("echo tampered >> " + path)
 		if p := h.plan(pinned); !p.HasDrift() || summary(p) != "download.ttyd:update" {
 			t.Fatalf("tampering not noticed: %+v", p)
 		}
@@ -120,20 +124,20 @@ download "ttyd" {
 		// Removing it needs a decision: forget leaves it, delete deletes it.
 		h.undecided(h.graph(""), "download.ttyd")
 		h.apply(h.graph(removed("download.ttyd", "forget")))
-		if got := strings.Fields(h.sh("sha256sum /usr/local/bin/ttyd"))[0]; got != sum {
+		if got := strings.Fields(h.sh("sha256sum " + path))[0]; got != sum {
 			t.Fatalf("forgotten: content %s", got)
 		}
 		if got := summary(h.apply(pinned)); got != "download.ttyd:create(adopt)" {
 			t.Fatalf("got %s", got)
 		}
 		h.apply(h.graph(removed("download.ttyd", "delete")))
-		if h.exists("/usr/local/bin/ttyd") {
+		if h.exists(path) {
 			t.Fatal("not deleted")
 		}
 		// One tend created goes without a decision.
 		h.apply(pinned)
 		h.apply(h.graph(""))
-		if h.exists("/usr/local/bin/ttyd") {
+		if h.exists(path) {
 			t.Fatal("not deleted")
 		}
 	})
@@ -181,83 +185,85 @@ apt_package "local" {
 }
 
 func TestGitRepo(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		eds := h.home("tend-tester") + "/eds"
 		const repo = "https://github.com/ikaros-labs/expose-dev-server"
-		h.install("git")
-		h.user("tester")
+		h.installGit()
+		h.user("tend-tester")
 		cfg := h.graph(`
 git_repo "eds" {
   url  = "` + repo + `"
-  path = "/home/tester/eds"
-  user = "tester"
+  path = "` + eds + `"
+  user = "tend-tester"
 }`)
 		h.apply(cfg)
-		head := strings.TrimSpace(h.as("tester", "git -C /home/tester/eds rev-parse HEAD"))
-		remote := strings.Fields(h.as("tester", "git ls-remote "+repo+" refs/heads/main"))[0]
-		if head != remote || strings.TrimSpace(h.sh("stat -c %U /home/tester/eds")) != "tester" {
+		head := strings.TrimSpace(h.as("tend-tester", "git -C "+eds+" rev-parse HEAD"))
+		remote := strings.Fields(h.as("tend-tester", "git ls-remote "+repo+" refs/heads/main"))[0]
+		if head != remote || strings.TrimSpace(h.sh("stat -c %U "+eds)) != "tend-tester" {
 			t.Fatalf("checkout at %s, remote at %s", head, remote)
 		}
 		// Moving the checkout away from the branch is drift; apply moves it back.
-		h.as("tester", "git -C /home/tester/eds reset -q --hard HEAD~1")
+		h.as("tend-tester", "git -C "+eds+" reset -q --hard HEAD~1")
 		if p := h.plan(cfg); !p.HasDrift() || summary(p) != "git_repo.eds:update" {
 			t.Fatalf("not noticed: %+v", p)
 		}
 		h.apply(cfg)
 		// When the remote can't be asked (no credentials, no network), the plan
 		// fails instead of planning a change.
-		h.fixture("git config --system url./nonexistent.insteadOf "+repo, "git config --system --unset url./nonexistent.insteadOf || true")
+		h.as("tend-tester", "git config --global url./nonexistent.insteadOf "+repo)
 		if _, err := h.target.Plan(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "find the latest commit of main") {
 			t.Fatalf("plan with an unreachable remote: %v", err)
 		}
-		h.sh("git config --system --unset url./nonexistent.insteadOf")
+		h.as("tend-tester", "git config --global --unset url./nonexistent.insteadOf")
 		h.apply(h.graph(""))
-		if h.exists("/home/tester/eds") {
+		if h.exists(eds) {
 			t.Fatal("checkout not removed")
 		}
 	})
 }
 
 func TestFileValidateAndDirectoryParents(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		conf := h.home("tend-tester") + "/.config"
+		h.user("tend-tester")
 		bad := h.graph(`
 file "checked" {
-  path     = "/etc/checked"
+  path     = "/etc/tend-checked"
   content  = "not good"
   validate = "grep -q ok %s"
 }`)
 		p := h.plan(bad)
-		if _, err := h.target.Apply(context.Background(), bad, p, nil); err == nil || !strings.Contains(err.Error(), "validate /etc/checked") {
+		if _, err := h.target.Apply(context.Background(), bad, p, nil); err == nil || !strings.Contains(err.Error(), "validate /etc/tend-checked") {
 			t.Fatalf("invalid content: %v", err)
 		}
-		if h.exists("/etc/checked") || strings.TrimSpace(h.sh("ls -A /etc | grep -c tend || true")) != "0" {
+		if h.exists("/etc/tend-checked") || strings.TrimSpace(h.sh("ls -A /etc | grep -c tend || true")) != "0" {
 			t.Fatal("invalid content was written or left behind")
 		}
 		h.apply(h.graph(`
 file "checked" {
-  path     = "/etc/checked"
+  path     = "/etc/tend-checked"
   content  = "ok"
   validate = "grep -q ok %s"
 }
 
 directory "deep" {
-  path  = "/home/tester/.config/app/data"
-  owner = "tester"
-  group = "tester"
+  path  = "` + conf + `/app/data"
+  owner = "tend-tester"
+  group = "` + h.group("tend-tester") + `"
   mode  = "0700"
 }`))
-		if got := h.sh("stat -c '%U %a' /home/tester/.config /home/tester/.config/app /home/tester/.config/app/data"); got != "tester 755\ntester 755\ntester 700\n" {
+		if got := h.sh("stat -c '%U %a' " + conf + " " + conf + "/app " + conf + "/app/data"); got != "tend-tester 755\ntend-tester 755\ntend-tester 700\n" {
 			t.Fatalf("parents: %q", got)
 		}
 	})
 }
 
 func TestRemovingAFileInAPurgingDirectory(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cfg := func(files string) string {
 			return `
 directory "d" {
-  path            = "/etc/purged"
+  path            = "/etc/tend-purged"
   purge_unmanaged = true
 }
 
@@ -272,23 +278,23 @@ file "f" {
 		if got := summary(h.apply(h.graph(cfg(`"a"`)))); got != `file.f["b"]:delete` {
 			t.Fatalf("got %s", got)
 		}
-		if h.exists("/etc/purged/b") || !h.exists("/etc/purged/a") {
+		if h.exists("/etc/tend-purged/b") || !h.exists("/etc/tend-purged/a") {
 			t.Fatal("wrong files")
 		}
 	})
 }
 
 func TestPlanShowsTextDiffsAndHidesSensitiveContent(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		cfg := func(page, secret string) string {
 			return `
 file "page" {
-  path    = "/etc/page.txt"
+  path    = "/etc/tend-page.txt"
   content = "title\n` + page + `\nfooter\n"
 }
 
 file "secret" {
-  path      = "/etc/secret.env"
+  path      = "/etc/tend-secret.env"
   content   = "TOKEN=` + secret + `\n"
   mode      = "0600"
   sensitive = true

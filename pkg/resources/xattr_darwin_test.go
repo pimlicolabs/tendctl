@@ -38,6 +38,8 @@ func TestACL(t *testing.T) {
 		{entries: "nobody allow list,file_inherit", inherit: true},
 		{entries: "nobody allow add_file", change: true},
 		{entries: "nobody allow delete_child,directory_inherit", change: true, inherit: true},
+		{entries: "nobody allow add_file,file_inherit,only_inherit", inherit: true},
+		{entries: "nobody deny list,file_inherit,only_inherit", inherit: true},
 		{entries: "nobody allow writesecurity", change: true},
 		{entries: "nobody allow chown", change: true},
 		{entries: "everyone deny delete;nobody allow list;nobody allow add_subdirectory", change: true},

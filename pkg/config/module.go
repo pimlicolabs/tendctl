@@ -123,7 +123,7 @@ func (l *loader) checkInputs(c *moduleCall) {
 // notTriggered says what to write instead of an argument that lists what
 // triggers c.
 func (c *moduleCall) notTriggered(argument string) string {
-	return fmt.Sprintf("%s cannot take %s: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [%s.service]. For a type with several trigger actions, the one to run comes after it: %s.service.reload", c.path(), argument, c.name, c.name)
+	return fmt.Sprintf("%s cannot take %s: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [%s.service]. For a type that names its trigger actions, the one to run comes after it: %s.service.reload", c.path(), argument, c.name, c.name)
 }
 
 // triggerArgument reports whether name is the argument of a trigger action of

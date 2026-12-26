@@ -115,9 +115,13 @@ type run struct {
 	toldFull time.Time
 	errors   int
 	err      error // why the run stops early
-	boots    map[string]time.Duration
-	lived    map[string]time.Duration // by pool
-	cost     float64
+	// macErrors is how many times in a row the Mac did not answer, and macTill
+	// when to try it again.
+	macErrors int
+	macTill   time.Time
+	boots     map[string]time.Duration
+	lived     map[string]time.Duration // by pool
+	cost      float64
 }
 
 func newRun(m machines, jobs []*job, limit int, dir string, out, results io.Writer) *run {
@@ -205,6 +209,9 @@ func (r *run) fill(ctx context.Context) {
 func (r *run) wants() (string, bool) {
 	work, have := map[string]time.Duration{}, map[string]int{}
 	for pool, jobs := range r.queue {
+		if pool == macImage && time.Now().Before(r.macTill) {
+			continue
+		}
 		// First what failed: its droplet has just made room.
 		if r.fresh[pool] < len(r.retries[pool]) {
 			return pool, true
@@ -242,12 +249,18 @@ func (r *run) serve(ctx context.Context, name, pool string) {
 	if err == nil {
 		err = h.boot(ctx)
 		r.mu.Lock()
-		if err == nil {
+		switch {
+		case err == nil && pool == macImage:
+			r.macErrors = 0
+		case err == nil:
 			r.errors = 0
 			if h.ours() {
 				r.boots[pool] = max(r.boots[pool], time.Since(start))
 			}
-		} else if ctx.Err() == nil {
+		case ctx.Err() != nil:
+		case pool == macImage:
+			r.macSilent(err)
+		default:
 			r.trouble(err)
 		}
 		r.mu.Unlock()
@@ -288,6 +301,21 @@ func (r *run) trouble(err error) {
 	if r.errors++; r.errors >= errorLimit && r.err == nil {
 		r.err = fmt.Errorf("no machine came up in %d tries; the last: %w", r.errors, err)
 	}
+}
+
+// macSilent counts a time that the Mac did not answer. There is no other one: after
+// errorLimit of them its tests are lost, and the other jobs go on.
+func (r *run) macSilent(err error) {
+	r.say("%v", err)
+	r.macTill = time.Now().Add(again)
+	if r.macErrors++; r.macErrors < errorLimit {
+		return
+	}
+	for _, j := range r.queue[macImage] {
+		j.reason = cmp.Or(j.reason, err.Error())
+		r.end(j, lost)
+	}
+	r.queue[macImage] = nil
 }
 
 // next takes a job for a machine of a pool, if the machine is fit for one.
@@ -484,6 +512,9 @@ func (r *run) report(tests []test, full bool, last *fullRun, took time.Duration)
 		}
 		if j.result == lost && j.tries > j.lost {
 			fmt.Fprintln(r.out, "         it failed once, and has no second result")
+		}
+		if j.tries == 0 {
+			return // on the Mac, which did not answer
 		}
 		fmt.Fprintf(r.out, "         %s\n         on %s\n", j.log, j.host)
 	}

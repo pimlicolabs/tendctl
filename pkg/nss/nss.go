@@ -7,7 +7,8 @@
 // once a run for each account found. A host without getent has the files only.
 //
 // On macOS, os/user asks the system, also in a static binary, and that knows
-// the accounts of directory services: there is no getent, nor a need for it.
+// the accounts of directory services. There is no getent, so a program of that
+// name on PATH is somebody's own: tend, as root, does not run it.
 package nss
 
 import (
@@ -24,6 +25,10 @@ import (
 	"sync"
 	"time"
 )
+
+// HasGetent says that the system has getent. Unit tests that put their own on
+// PATH set it.
+var HasGetent = runtime.GOOS != "darwin"
 
 // Lookup finds a user by name; user.UnknownUserError: nobody knows it.
 func Lookup(name string) (*user.User, error) {
@@ -179,6 +184,9 @@ func entry(db, key string, fields int) ([]string, error) {
 // getent runs getent and returns what it prints. A directory server that does
 // not answer must not hold up the run for good.
 func getent(db, key string) (string, error) {
+	if !HasGetent {
+		return "", exec.ErrNotFound
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	var stderr bytes.Buffer

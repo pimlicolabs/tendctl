@@ -45,6 +45,7 @@ func (s *shell) Run(ctx context.Context, command string, stdin io.Reader, stdout
 		s.before(command)
 	}
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd.Dir = s.home // as ssh starts it
 	cmd.Env = append(os.Environ(), "HOME="+s.home, "PATH="+s.home+"/bin:"+os.Getenv("PATH"))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	cmd.WaitDelay = outputDelay
@@ -136,10 +137,70 @@ func TestAgentAnswerCounts(t *testing.T) {
 	}
 }
 
+// TestAnotherAnswer: a line of JSON that is no answer to the command, whoever
+// printed it, does not count.
+func TestAnotherAnswer(t *testing.T) {
+	const facts, plan, imported = `{"facts":{}}`, `{"plan":{"drift":[],"changes":[]}}`, `{"imported":[{"address":"x"}]}`
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		call   func(r *Remote) error
+		answer string
+	}{
+		"facts":  {func(r *Remote) error { _, err := r.Facts(ctx); return err }, facts},
+		"plan":   {func(r *Remote) error { _, err := r.Plan(ctx, &graph.Graph{}); return err }, plan},
+		"apply":  {func(r *Remote) error { _, err := r.apply(ctx, nil); return err }, plan},
+		"import": {func(r *Remote) error { _, err := r.Import(ctx, &graph.Graph{}, graph.Import{}); return err }, imported},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var others string
+			for _, line := range []string{facts, plan, imported, "{}", "null", "[]"} {
+				if line != tc.answer {
+					others += "echo '" + line + "'; "
+				}
+			}
+			r, _ := fakeRemote(t, others)
+			if err := tc.call(r); err == nil || err.Error() != "agent on testhost: the agent exited without an answer" {
+				t.Errorf("others alone: %v", err)
+			}
+			r, _ = fakeRemote(t, "echo '"+tc.answer+"'; "+others)
+			if err := tc.call(r); err != nil {
+				t.Errorf("the answer, then others: %v", err)
+			}
+		})
+	}
+}
+
+// TestHomes: the login user's home can have any name.
+func TestHomes(t *testing.T) {
+	for _, name := range []string{"John Smith", "a*b", "it's", `a"$x`} {
+		r, s := fakeRemote(t, `[ -f "$4" ] && rm "$4" && echo '{"plan":{"drift":[],"changes":[]}}'`)
+		top, bin := s.home, filepath.Join(s.home, "bin")
+		s.home = filepath.Join(top, name)
+		if err := os.Mkdir(s.home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(bin, filepath.Join(s.home, "bin")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.apply(context.Background(), nil); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if got := s.cached(t); len(got) != 1 {
+			t.Errorf("%s: left in its cache: %q", name, got)
+		}
+		if entries, _ := os.ReadDir(top); len(entries) != 1 {
+			t.Errorf("%s: made beside it: %v", name, entries)
+		}
+		if entries, _ := os.ReadDir(s.home); len(entries) != 2 {
+			t.Errorf("%s: made in it: %v", name, entries)
+		}
+	}
+}
+
 // TestStoppedBeforeTheAgent ends the context at each command that comes
 // before the agent: nothing of the run stays on the host.
 func TestStoppedBeforeTheAgent(t *testing.T) {
-	for _, at := range []string{"uname", "test -x", "cat > ${HOME}/.cache/tend/tend-", "cat > ${HOME}/.cache/tend/input-"} {
+	for _, at := range []string{"uname", "test -x", "cat > " + remoteDir + "/tend-", "cat > " + remoteDir + "/input-"} {
 		t.Run(at, func(t *testing.T) {
 			r, s := fakeRemote(t, `echo '{"error":"the agent ran"}'`)
 			ctx, cancel := context.WithCancelCause(context.Background())
@@ -288,7 +349,7 @@ func TestExitCodesLost(t *testing.T) {
 		{"the agent does not finish", `echo '{"event":{"kind":"start"}}'; echo '{}'; exit 1`, nil,
 			"agent on testhost: the agent exited without an answer", 1},
 		{"the input stays", "exit 1", func(t *testing.T, r *Remote, s *shell) { s.command(t, "rm", "exit 1") },
-			"agent on testhost: the agent exited without an answer\nThe input of the run may still be on the host, in ${HOME}/.cache/tend/input-", 2},
+			"agent on testhost: the agent exited without an answer\nThe input of the run may still be on the host, in " + remoteDir + "/input-", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, s := fakeRemote(t, tc.script)

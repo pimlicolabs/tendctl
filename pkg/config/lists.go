@@ -97,7 +97,7 @@ func (t target) notTriggered(name string, typ *resource.Type) string {
 		}
 		return msg
 	case t.action == "" && len(actions) > 0:
-		return fmt.Sprintf("%s resources have several trigger actions: say which one %s fires, with %s", b.typ.Name, name, strings.Join(each, " or "))
+		return fmt.Sprintf("%s resources name their trigger actions: say which one %s fires, with %s", b.typ.Name, name, strings.Join(each, " or "))
 	case t.action != "" && len(actions) == 0:
 		return fmt.Sprintf("%s resources have one trigger action, which has no name: write %s, without .%s", b.typ.Name, t, t.action)
 	case t.action != "" && !b.typ.HasTriggerAction(t.action):
@@ -136,7 +136,7 @@ func (b *block) wrongArguments() hcl.Diagnostics {
 			for _, act := range b.typ.TriggerActions() {
 				each = append(each, fmt.Sprintf("in %s to %s", act.Argument, act.Name))
 			}
-			out = append(out, errDiag(fmt.Sprintf("%s resources have several trigger actions, and triggered_by does not say which one to run: list each resource %s", b.typ.Name, strings.Join(each, ", or ")), &a.NameRange))
+			out = append(out, errDiag(fmt.Sprintf("%s resources name their trigger actions, and triggered_by does not say which one to run: list each resource %s", b.typ.Name, strings.Join(each, ", or ")), &a.NameRange))
 		}
 	}
 	return out

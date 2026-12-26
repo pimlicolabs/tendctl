@@ -4,6 +4,7 @@ package secret
 import (
 	"cmp"
 	"encoding/json"
+	"encoding/xml"
 	"net/url"
 	"slices"
 	"strconv"
@@ -85,7 +86,7 @@ func urlParts(text string) []string {
 }
 
 // forms returns text as it is, and as errors and logs quote it: like Go, JSON,
-// a shell, a URL and SQL.
+// a shell, a URL, XML and SQL.
 func forms(text string) []string {
 	quoted := strconv.Quote(text)
 	out := []string{text, quoted[1 : len(quoted)-1], strings.ReplaceAll(text, "'", `'\''`)}
@@ -99,6 +100,9 @@ func forms(text string) []string {
 		out = append(out, strings.TrimSuffix(plain.String(), "\"\n")[1:])
 	}
 	out = append(out, url.PathEscape(text), url.QueryEscape(text), (&url.URL{Path: text}).EscapedPath())
+	var escaped strings.Builder
+	xml.EscapeText(&escaped, []byte(text)) // the builder takes it all
+	out = append(out, escaped.String())
 	// A name, a string, and one that starts with E.
 	return append(out, strings.ReplaceAll(text, `"`, `""`), strings.ReplaceAll(text, "'", "''"),
 		strings.NewReplacer(`\`, `\\`, "'", "''").Replace(text))

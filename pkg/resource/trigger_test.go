@@ -41,17 +41,16 @@ func TestStrongestAction(t *testing.T) {
 	}
 	single := &Type{triggered: true}
 	if got := single.StrongestAction(""); got != "" {
-		t.Errorf("of a type with one: %q", got)
+		t.Errorf("of a type whose one has no name: %q", got)
 	}
 }
 
-func TestDefineRefusesOneNamedAction(t *testing.T) {
-	defer func() {
-		if r := recover(); r == nil || !strings.Contains(r.(string), "type t: a type with one trigger action does not name it") {
-			t.Errorf("panic: %v", r)
-		}
-	}()
-	defineActions(TriggerAction{Name: "a", Argument: "a_by"})
+// A type with one action can name it too.
+func TestOneNamedAction(t *testing.T) {
+	typ := defineActions(TriggerAction{Name: "a", Argument: "a_by"})
+	if got := typ.StrongestAction("a"); got != "a" || !typ.HasTriggerAction("a") || !typ.Triggerable() {
+		t.Errorf("the action is %q", got)
+	}
 }
 
 // A stored spec can have an attribute that the type lost, and no other.

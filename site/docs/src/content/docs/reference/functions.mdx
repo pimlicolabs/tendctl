@@ -245,6 +245,26 @@ merge({ web = 8080, api = 9090 }, { api = 9091 })
 # }
 ```
 
+### `plistencode`
+
+`plistencode(val)`
+
+Returns a value as an XML property list, the format of macOS's settings and of launchd's jobs. A map or object becomes a dict with sorted keys, a list an array, a whole number an integer and any other number a real. Fails on null, which a property list cannot have.
+
+```hcl
+plistencode({ Label = "com.example.backup", RunAtLoad = true })
+# <?xml version="1.0" encoding="UTF-8"?>
+# <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+# <plist version="1.0">
+# 	<dict>
+# 		<key>Label</key>
+# 		<string>com.example.backup</string>
+# 		<key>RunAtLoad</key>
+# 		<true/>
+# 	</dict>
+# </plist>
+```
+
 ### `replace`
 
 `replace(str, substr, replace)`

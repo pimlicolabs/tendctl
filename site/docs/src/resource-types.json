@@ -76,6 +76,7 @@
     "collapsed": true,
     "items": [
       "reference/resources/systemd_service",
+      "reference/resources/launchd_service",
       "reference/resources/supervisor_program",
       "reference/resources/cron_job",
       "reference/resources/cron_env",
@@ -106,6 +107,13 @@
       "reference/resources/selinux_boolean",
       "reference/resources/selinux_file_context",
       "reference/resources/selinux_port"
+    ]
+  },
+  {
+    "label": "macOS",
+    "collapsed": true,
+    "items": [
+      "reference/resources/macos_default"
     ]
   },
   {

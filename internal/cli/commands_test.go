@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -30,5 +31,28 @@ func TestTestCancelled(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(dir, "ran")); string(b) != "rm\n" {
 		t.Errorf("docker then ran %q", b)
+	}
+}
+
+// TestTestAgentBinary: Docker's containers can be of another platform than tend,
+// as on a Mac.
+func TestTestAgentBinary(t *testing.T) {
+	dir := t.TempDir()
+	for name, script := range map[string]string{
+		"docker": `[ "$1" != exec ] || eval "exec env HOME=$DIR sh -c \"\${$#}\""`,
+		"uname":  "echo Linux riscv64",
+		"agent":  `echo '{"error":"this is the agent"}'`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DIR", dir)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if _, _, err := runTend(t, "test"); err == nil || !strings.Contains(err.Error(), "--agent-binary linux/riscv64=") {
+		t.Errorf("without a tend for the container: %v", err)
+	}
+	if _, _, err := runTend(t, "test", "--agent-binary", "linux/riscv64="+dir+"/agent"); err == nil || !strings.Contains(err.Error(), "this is the agent") {
+		t.Errorf("with one: %v", err)
 	}
 }

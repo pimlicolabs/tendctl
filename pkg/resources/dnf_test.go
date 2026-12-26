@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/pkg/nss"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
@@ -175,6 +176,11 @@ func fakeTool(t *testing.T, dir, name, body string) (argsLog string) {
 	script := "#!/bin/sh\necho \"$*\" >> " + argsLog + "\nn=$(wc -l < " + argsLog + ")\nn=$((n))\n" + body
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	if name == "getent" { // which macOS does not have
+		has := nss.HasGetent
+		t.Cleanup(func() { nss.HasGetent = has })
+		nss.HasGetent = true
 	}
 	return argsLog
 }
