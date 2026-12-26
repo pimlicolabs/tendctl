@@ -87,12 +87,17 @@ To make a test run on both, give it `anyHost.andMac()` and look for what a Mac d
 | `setfacl`, `getfacl` | `h.allow(path, inherit)` lets daemon in, `h.acl(path)` shows it |
 | `h.installGit()`, `h.install("ca-certificates")` | the same: the Mac has them |
 | `stat -c '%a %U'`, `sed -i`, `find dir -printf '%P %m'` | the same: `h.sh` understands them on the Mac, stat with `%a %U %G %u %g %s %h %n %i %Y %Z`, find with one directory, `-printf` last and `%p %P %y %m %u %g %U %G %l %s %C@`. The commands of an exec do not have them |
+| `h.install("npm")` | `h.macTool("npm", "node")`: fails the test until a person has installed the formula there. `h.as` finds Homebrew's programs after the system's, `h.sh`, as root, does not |
+| a program for every user, in `/usr/local/bin` | not there: `mainScope(h)` of `language_test.go` is every user on Linux, and `tend-tester` on the Mac |
 | `getent`, `/proc`, `systemctl`, `chattr`, `setfattr` | no: ask `if h.mac` and check it another way, or leave the test on Linux |
 
 `/bin/sh` is an old bash there and the other tools are BSD's: no `mv -T`, `date -d`,
 `touch -d '1 day ago'` or `cp --option`. Paths in `/etc`, `/tmp` and `/var` go through a link to
 `/private`, and what is made in a directory gets its group. `ssh -W` through the Mac's sshd works to
 `127.0.0.1`, not to a name.
+
+Run what a test installed for a user as that user (`h.as`, `s.run`): Python run as root leaves
+caches among their files, which the user cannot remove.
 
 `h.sh`, `h.login` and undos refuse to remove, move or `chmod` a path on the Mac without `tend` in
 it, one in a variable or with a slash at its end, and a relative one unless `cd` and `&&` stand

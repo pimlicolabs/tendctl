@@ -193,6 +193,8 @@ func (h *host) leaveMac() {
 	h.removeApplied()
 }
 
+// undoMac runs the undos of the fixtures, the last one first. Apple's Python
+// keeps the bytecode of what root runs in root's caches.
 func (h *host) undoMac() {
 	h.t.Helper()
 	out, err := h.try(`cd ` + macTest + `
@@ -200,6 +202,7 @@ for f in $(ls -r | grep '^[0-9]'); do
 	out=$(/bin/sh $f 2>&1) || echo "$(cat $f): $out"
 done
 cd / && rm -rf ` + mac.StateDir + ` ` + macTest + `
+rm -rf /var/root/Library/Caches/com.apple.python/opt/tend-*
 rmdir ` + macRoot + ` 2>/dev/null || true`)
 	if err != nil {
 		h.t.Errorf("leave the Mac as it was: %v: %s", err, out)
@@ -220,8 +223,13 @@ func (h *host) macUser(name string) {
 		h.t.Fatalf("user %s is on the Mac already, and is not this test's", name)
 	}
 	h.canDeleteUsers()
+	// macOS shares the user's Public folder, and can leave the group of that,
+	// which every user is in.
+	const group = `com\.apple\.sharepoint\.group\.[0-9]*`
 	h.fixture("sysadminctl -addUser "+name+" -shell /bin/zsh -home "+home+" && createhomedir -c -u "+name+" && "+record+" && test -d "+home,
-		"sysadminctl -deleteUser "+name+"; ! "+record+" && test ! -e "+home)
+		"sysadminctl -deleteUser "+name+`; for g in $(dscl . -list /Groups RealName | sed -n 's/^\(`+group+`\) *`+name+`[^ ]* Public Folder$/\1/p'); do
+	dseditgroup -o delete $g
+done; ! `+record+" && test ! -e "+home)
 }
 
 // canDeleteUsers skips a test that makes a user on the Mac when it could not delete
@@ -231,6 +239,16 @@ func (h *host) canDeleteUsers() {
 	h.t.Helper()
 	if h.root("head -c 1 '/Library/Application Support/com.apple.TCC/TCC.db' >/dev/null").Run() != nil {
 		h.t.Skipf("%s cannot delete users again: it has no Full Disk Access on the Mac", os.Getenv("TEND_E2E_MAC"))
+	}
+}
+
+// macTool fails the test when a program of the Mac is not there, which a person
+// installs with Homebrew: a test installs nothing there, and does not pass
+// without its tool either.
+func (h *host) macTool(program, formula string) {
+	h.t.Helper()
+	if !h.exists("/opt/homebrew/bin/" + program) {
+		h.t.Fatalf("the Mac has no %s, which this test needs: brew install %s", program, formula)
 	}
 }
 

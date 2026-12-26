@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,7 +24,7 @@ import (
 // PythonVenvSpec is a Python virtual environment.
 type PythonVenvSpec struct {
 	Path               string `hcl:"path" json:"path" doc:"Absolute path of the environment, such as \"/opt/app/venv\". Its parent directory must exist, and with user \"root\" be one that no other user can change."`
-	Python             string `hcl:"python,optional" json:"python" doc:"Interpreter to build it with, run as user: a command in PATH, such as \"python3.12\", or an absolute path, such as \"/usr/local/bin/python3.12\" from a uv_python. On the Debian family its venv module is the python3-venv package (python3.X-venv for another version). Default \"python3\"."`
+	Python             string `hcl:"python,optional" json:"python" doc:"Interpreter to build it with, run as user: a command in PATH, such as \"python3.12\", or an absolute path, such as \"/usr/local/bin/python3.12\" from a uv_python. On the Debian family its venv module is the python3-venv package (python3.X-venv for another version). On a Mac python3 is Homebrew's for the user who installed Homebrew, once it has one, and Apple's for root and other users. Default \"python3\"."`
 	SystemSitePackages bool   `hcl:"system_site_packages,optional" json:"system_site_packages,omitempty" doc:"Let the environment import the packages installed for the interpreter itself, such as the distribution's python3-* packages, besides its own (include-system-site-packages in pyvenv.cfg)."`
 	User               string `hcl:"user,optional" json:"user" doc:"Owns the environment and everything in it: venv builds it, and pip_package runs pip in it, as this user. For root, its parent directory must be one that no other user can change, and tend leaves only root able to write in the environment's directory before building it. Default \"root\"."`
 }
@@ -76,6 +77,8 @@ type venvImpl struct{}
 var PythonVenv = resource.Define[PythonVenvSpec, venvObserved, placed]("python_venv",
 	"A Python virtual environment, built by the venv module of an interpreter as the one user who owns it. tend manages the Python it is built on, whether it sees the interpreter's own packages, and that the user owns everything in it; its packages are pip_package resources. When that Python changes version, place or build (such as free-threaded or PyPy), by a change of python or an upgrade of the host's Python, or when it is for root and another user owns it or something that Python loads (its pyvenv.cfg, bin or lib), which root would run, tend rebuilds it empty, keeping files other resources manage in it: list it in the triggered_by of its pip_package resources so they install again; without that, the next apply installs them. Removing it deletes the environment with everything in it, but what other resources manage; anything else that has taken its place since, such as a directory without a pyvenv.cfg, stays.",
 	true, venvImpl{})
+
+func (venvImpl) Systems() []string { return linuxAndMacOS }
 
 func (venvImpl) ID(s *PythonVenvSpec) string { return s.Path }
 
@@ -302,10 +305,6 @@ func interpreter(c *resource.Ctx, python, user string) (string, error) {
 	return pythonLabel(version, home, executable), nil
 }
 
-func pythonMissing(python string) error {
-	return fmt.Errorf("%s is not installed: install it first, with an apt_package or dnf_package in depends_on", python)
-}
-
 // venvOwner is the account of the user who owns the environment.
 func venvOwner(c *resource.Ctx, user string) (account, error) {
 	a, ok, err := lookupAccount(c, user)
@@ -412,17 +411,22 @@ func handOver(r *os.Root, a account) error {
 // is root's, before root builds in it: anything another user put in it
 // while the build runs could be run by it, such as a .pth file in
 // site-packages, which ensurepip's Python runs as root. Its group and
-// other users lose write, as venv's own mode leaves them without it; that
-// also masks the entries of an ACL. A default ACL, which would give them
-// what the build makes in it, is refused rather than removed: someone set
-// it on purpose.
+// other users lose write, as venv's own mode leaves them without it; on Linux
+// that also masks the entries of an ACL. An ACL that would still let them write
+// in it, as on macOS, or would give them what the build makes in it, is refused
+// rather than removed: someone set it on purpose. d is root's already, so nobody
+// whom no ACL lets change it can give it one after this.
 func sealDir(d *os.File, path string) error {
-	acl, err := defaultACL(d)
+	inherited, err := defaultACL(d)
 	if err != nil {
 		return err
 	}
-	if acl {
-		return fmt.Errorf("%s has a default ACL, which would give other users write access to what root builds in it: remove it with setfacl -k, and its parent directory's, which a new directory inherits, or set user to the user the environment is for", path)
+	change, err := aclLetsChange(d)
+	if err != nil {
+		return err
+	}
+	if inherited || change {
+		return fmt.Errorf("%s has "+refusedACL+", and its parent directory's, which a new directory inherits, or set user to the user the environment is for", path)
 	}
 	fi, err := d.Stat()
 	if err != nil || fi.Mode()&0o022 == 0 {
@@ -486,7 +490,7 @@ func convergeVenv(c *resource.Ctx, s *PythonVenvSpec, a account, current venvObs
 		want, err = interpreter(c, s.Python, s.User)
 	}
 	if resource.CommandMissing(err) {
-		return pythonMissing(s.Python)
+		return pythonMissing(s.Python, s.User)
 	}
 	if err != nil {
 		return err
@@ -608,9 +612,12 @@ func makeVenv(c *resource.Ctx, s *PythonVenvSpec) error {
 	}
 	args = append(args, s.Path)
 	c.Logf("%s %s", s.Python, strings.Join(args, " "))
-	_, err := c.Run(resource.Command{Name: s.Python, Args: append([]string{"-I"}, args...), User: s.User, Dir: "/"})
+	err := checkApplePython(c, runtime.GOOS, s.Python, s.User)
+	if err == nil {
+		_, err = c.Run(resource.Command{Name: s.Python, Args: append([]string{"-I"}, args...), User: s.User, Dir: "/"})
+	}
 	if resource.CommandMissing(err) {
-		return pythonMissing(s.Python)
+		return pythonMissing(s.Python, s.User)
 	}
 	return err
 }

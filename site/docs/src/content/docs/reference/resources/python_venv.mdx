@@ -16,7 +16,7 @@ tend manages the Python it is built on, whether it sees the interpreter's own pa
 
 Removing it deletes the environment with everything in it, but what other resources manage; anything else that has taken its place since, such as a directory without a pyvenv.cfg, stays.
 
-Works on Linux.
+Works on Linux and macOS.
 
 ## Example
 
@@ -59,7 +59,7 @@ Absolute path of the environment, such as `"/opt/app/venv"`. Its parent director
 
 ### `python`
 
-Interpreter to build it with, run as user: a command in PATH, such as `"python3.12"`, or an absolute path, such as `"/usr/local/bin/python3.12"` from a `uv_python`. On the Debian family its venv module is the python3-venv package (python3.X-venv for another version). Default `"python3"`.
+Interpreter to build it with, run as user: a command in PATH, such as `"python3.12"`, or an absolute path, such as `"/usr/local/bin/python3.12"` from a `uv_python`. On the Debian family its venv module is the python3-venv package (python3.X-venv for another version). On a Mac python3 is Homebrew's for the user who installed Homebrew, once it has one, and Apple's for root and other users. Default `"python3"`.
 
 </Attribute>
 

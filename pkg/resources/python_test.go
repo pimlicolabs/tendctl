@@ -396,6 +396,44 @@ func TestProbePython(t *testing.T) {
 	}
 }
 
+// TestCheckApplePython: macOS's python3 counts as missing without the tools that
+// it starts, and only that one.
+func TestCheckApplePython(t *testing.T) {
+	me, err := user.Current()
+	if err != nil {
+		t.Skip(err)
+	}
+	c := &resource.Ctx{Context: context.Background()}
+	dir, tools := t.TempDir(), t.TempDir()
+	onPath(t, dir)
+	selected := func(script string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "xcode-select"), []byte("#!/bin/sh\n[ \"$*\" = -p ] || exit 9\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(goos, python string, missing bool) {
+		t.Helper()
+		if err := checkApplePython(c, goos, python, me.Username); resource.CommandMissing(err) != missing || !missing && err != nil {
+			t.Errorf("%s on %s: %v", python, goos, err)
+		}
+	}
+	selected("echo 'xcode-select: error: unable to get active developer directory' >&2; exit 2")
+	check("darwin", applePython, true)
+	check("darwin", "/opt/homebrew/bin/python3", false)
+	check("linux", applePython, false)
+	fakePython(t, dir, "python3", "3.14", "/")
+	check("darwin", "python3", false) // another one, first on PATH
+	// The directory is gone, as after an upgrade of macOS; then it is there.
+	selected("echo " + tools)
+	check("darwin", applePython, true)
+	mkTree(t, tools, "usr/bin/python3")
+	check("darwin", applePython, false)
+	if err := checkApplePython(c, "darwin", "python3", "tend-no-such-user"); err != nil {
+		t.Errorf("no such user: %v", err)
+	}
+}
+
 // TestProbeRealPython runs the probe on the machine's python3, when it has one.
 func TestProbeRealPython(t *testing.T) {
 	python, err := exec.LookPath("python3")

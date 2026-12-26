@@ -450,7 +450,8 @@ func (h *host) group(user string) string {
 }
 
 // as runs a shell command as a user, in a login shell from their home, and
-// returns its output.
+// returns its output. On the Mac it finds Homebrew's programs, after the system's,
+// as the commands do that tend runs as such a user.
 func (h *host) as(user, cmd string) string {
 	h.t.Helper()
 	return h.sh(h.su(user, cmd))
@@ -462,7 +463,11 @@ func (h *host) su(user, cmd string) string {
 	if h.mac {
 		// The cd says to the check of commands whose directory it is. It is a
 		// command of its own: a cmd that ends in & is alone in the background.
-		return "su -l " + user + " -c " + quote("exec /bin/sh -c "+quote("cd "+h.home(user)+" || exit\n"+cmd))
+		in := "cd " + h.home(user) + " || exit\n"
+		if user != "root" {
+			in += "PATH=$PATH:/opt/homebrew/bin\n"
+		}
+		return "su -l " + user + " -c " + quote("exec /bin/sh -c "+quote(in+macTools+cmd))
 	}
 	if h.root("command -v su").Run() != nil {
 		h.install("util-linux") // the fedora image has only util-linux-core

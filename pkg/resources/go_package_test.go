@@ -718,7 +718,7 @@ func TestGoPackageInstallAndRemove(t *testing.T) {
 		t.Errorf("read without go: %+v, %v, %v", current, ok, err)
 	}
 	s.Version = "v1.0.0"
-	if err := g.Update(c, s, current, d); err == nil || !strings.HasPrefix(err.Error(), "go is not installed: install it first") {
+	if err := g.Update(c, s, current, d); err == nil || err.Error() != goTool.missing(name).Error() {
 		t.Errorf("update without go: %v", err)
 	}
 	s.Version = ""
