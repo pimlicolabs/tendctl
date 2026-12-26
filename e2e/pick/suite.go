@@ -44,6 +44,7 @@ var engineFiles = []string{
 	"fleet_test.go",
 	"hidden_file_test.go",
 	"ignore_changes_test.go",
+	"mac_test.go",
 	"nss_test.go",
 	"package_replace_test.go",
 	"resources_test.go",
@@ -149,13 +150,13 @@ type source struct {
 const mode = packages.NeedName | packages.NeedModule | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedSyntax |
 	packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports
 
-// load reads the module at root.
-func load(root string) (*suite, error) {
-	tend, err := read(root, false, "./...")
+// load reads the module at root as goos builds it.
+func load(root, goos string) (*suite, error) {
+	tend, err := read(root, goos, false, "./...")
 	if err != nil {
 		return nil, err
 	}
-	e2e, err := read(root, true, "./e2e")
+	e2e, err := read(root, goos, true, "./e2e")
 	if err != nil {
 		return nil, err
 	}
@@ -210,6 +211,16 @@ func load(root string) (*suite, error) {
 	return s, nil
 }
 
+// onMac are the declarations by which a test says that it runs on the Mac.
+var onMac = []string{"e2e.macHosts", "e2e.hosts.andMac"}
+
+// onlyMac leaves out the tests that do not run on the Mac.
+func (s *suite) onlyMac() {
+	maps.DeleteFunc(s.tests, func(_ string, t *test) bool {
+		return !slices.ContainsFunc(onMac, func(d string) bool { return t.decls[d] })
+	})
+}
+
 // ofTool reports whether a declaration belongs to one of tools.
 func ofTool(decl string) bool {
 	return slices.ContainsFunc(tools, func(dir string) bool { return strings.HasPrefix(decl, dir+".") })
@@ -258,12 +269,12 @@ func (s *source) reach(stop func(decl string) bool, from ...string) map[string]b
 	return seen
 }
 
-// read loads the packages that pattern matches, for Linux, and those with
+// read loads the packages that pattern matches, for goos, and those with
 // their tests when tests is set.
-func read(root string, tests bool, pattern string) (*source, error) {
+func read(root, goos string, tests bool, pattern string) (*source, error) {
 	pkgs, err := packages.Load(&packages.Config{
 		Dir: root, Mode: mode, Tests: tests,
-		Env: append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0"),
+		Env: append(os.Environ(), "GOOS="+goos, "GOARCH=amd64", "CGO_ENABLED=0"),
 	}, pattern)
 	if err != nil {
 		return nil, err

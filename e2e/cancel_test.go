@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -36,7 +35,7 @@ type route struct {
 func (r route) remote() *target.Remote {
 	return &target.Remote{
 		Transport:    r.transport(),
-		Binary:       target.SelfBinary(map[string]string{"linux/" + runtime.GOARCH: agentBinary}),
+		Binary:       target.SelfBinary(agentBinaries),
 		SudoPassword: r.password,
 	}
 }
@@ -52,6 +51,14 @@ func sshRoute(dest, password string, opts []string) route {
 
 // route is the way h.target reaches h.
 func (h *host) route() route {
+	if h.mac {
+		r := sshRoute(os.Getenv("TEND_E2E_MAC"), "", nil)
+		r.cache = "/Users/*/.cache/tend"
+		for platform, file := range agentBinaries {
+			r.flags = append(r.flags, "--agent-binary", platform+"="+file)
+		}
+		return r
+	}
 	if h.shared {
 		return sshRoute(os.Getenv("TEND_E2E_SSH"), os.Getenv("TEND_E2E_SUDO_PASSWORD"), strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS")))
 	}

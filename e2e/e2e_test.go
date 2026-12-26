@@ -1,7 +1,7 @@
 // Package e2e runs tend against real hosts through the SDK, the same path
-// the CLI takes: containers of every supported distribution, and a sandbox
-// droplet for what containers cannot do. Run with TEND_E2E=1; containers
-// need Docker.
+// the CLI takes: containers of every supported distribution, a sandbox
+// droplet for what containers cannot do, and a Mac. Run with TEND_E2E=1;
+// containers need Docker.
 package e2e
 
 import (
@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/e2e/mac"
 	"github.com/pimlicolabs/tendctl/pkg/config"
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
@@ -31,7 +32,12 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
-var agentBinary string
+// agentBinary is tend for the containers and droplets, and agentBinaries is
+// tend for each platform of the hosts, such as "darwin/arm64".
+var (
+	agentBinary   string
+	agentBinaries map[string]string
+)
 
 // providers are the providers a test's config can declare, built from this
 // repository.
@@ -72,6 +78,15 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 	}
+	if dest := os.Getenv("TEND_E2E_MAC"); dest != "" && !shared {
+		if err := mac.Build(context.Background(), "..", dest, dir); err != nil {
+			panic(err)
+		}
+	}
+	if agentBinaries, err = mac.Binaries(dir); err != nil {
+		panic(err)
+	}
+	agentBinaries["linux/"+runtime.GOARCH] = agentBinary
 	code := m.Run()
 	if !shared {
 		os.RemoveAll(dir)
@@ -99,7 +114,8 @@ func testImages() []string {
 
 // hosts says which hosts a test can run on.
 type hosts struct {
-	// family limits the test to hosts of one family, "debian" or "rhel".
+	// family limits the test to hosts of one family, "debian", "rhel" or
+	// "macos".
 	family string
 	// droplet is set when the test needs a real host, such as for systemd,
 	// the kernel or mounts, which containers do not have.
@@ -113,6 +129,14 @@ type hosts struct {
 	// docker gives the test a container in which Docker is installed, and
 	// runs. Such a test does not run on the droplet.
 	docker bool
+	// mac is set when the test runs on the Mac.
+	mac bool
+}
+
+// andMac are the same Linux hosts, and the Mac.
+func (w hosts) andMac() hosts {
+	w.mac = true
+	return w
 }
 
 var (
@@ -123,26 +147,29 @@ var (
 	dropletToo     = hosts{dropletToo: true}
 	rhelDropletToo = hosts{family: "rhel", dropletToo: true}
 	dockerHosts    = hosts{docker: true}
+	macHosts       = hosts{family: "macos", mac: true}
 )
 
 // onHosts runs fn on every host the test can run on: a container of each
-// test image, in parallel, and the droplet in TEND_E2E_SSH when it is set.
-// Each runs as a subtest named after the image, or "droplet". Without a
-// droplet the tests run beside each other too, as every container is a host of
-// its own: go test's -parallel is the number of containers at once. A docker
-// test shares no droplet, so it always runs beside the others.
+// test image, in parallel, the droplet in TEND_E2E_SSH and the Mac in
+// TEND_E2E_MAC, when they are set. Each runs as a subtest named after the image,
+// or "droplet" or "mac". A test that runs only in containers runs beside the
+// others too, as every container is a host of its own: go test's -parallel is
+// the number of containers at once.
 func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 	t.Helper()
-	if where.docker || os.Getenv("TEND_E2E_SSH") == "" {
+	onDroplet := os.Getenv("TEND_E2E_SSH") != "" && !where.docker && where.family != "macos"
+	onMac := os.Getenv("TEND_E2E_MAC") != "" && where.mac
+	if !onDroplet && !onMac {
 		t.Parallel()
 	}
 	ran := false
 	if os.Getenv("TEND_E2E_LIST") == "1" {
 		// scripts/e2e asks where the test can run, and does not run it.
-		fmt.Printf("onHosts: %s family=%q droplet=%t dropletToo=%t docker=%t\n", t.Name(), where.family, where.droplet, where.dropletToo, where.docker)
+		fmt.Printf("onHosts: %s family=%q droplet=%t dropletToo=%t docker=%t mac=%t\n", t.Name(), where.family, where.droplet, where.dropletToo, where.docker, where.mac)
 		t.SkipNow()
 	}
-	if !where.droplet {
+	if !where.droplet && where.family != "macos" {
 		for _, image := range testImages() {
 			ran = true
 			t.Run(imageName(image), func(t *testing.T) {
@@ -160,7 +187,7 @@ func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 			})
 		}
 	}
-	if os.Getenv("TEND_E2E_SSH") != "" && !where.docker {
+	if onDroplet {
 		ran = true
 		// Not parallel: tests on the droplet share its state.
 		t.Run("droplet", func(t *testing.T) {
@@ -171,8 +198,12 @@ func onHosts(t *testing.T, where hosts, fn func(t *testing.T, h *host)) {
 			fn(t, h)
 		})
 	}
+	if onMac {
+		ran = true
+		t.Run("mac", func(t *testing.T) { fn(t, newMacHost(t)) })
+	}
 	if !ran {
-		t.Skip("no host to run on: set TEND_E2E_SSH to a sandbox droplet, or TEND_E2E_IMAGES")
+		t.Skip("no host to run on: set TEND_E2E_SSH to a sandbox droplet, TEND_E2E_MAC to a Mac, or TEND_E2E_IMAGES")
 	}
 }
 
@@ -182,8 +213,8 @@ func imageName(image string) string {
 	return strings.ReplaceAll(path.Base(image), ":", "-")
 }
 
-// host is a host under test: a throwaway container, or a sandbox droplet
-// reached over SSH.
+// host is a host under test: a throwaway container, or a sandbox droplet or
+// the Mac, reached over SSH.
 type host struct {
 	t      *testing.T
 	target target.Target
@@ -192,9 +223,14 @@ type host struct {
 	family string
 	// root builds a command that runs a shell command as root on the host.
 	root func(command string) *exec.Cmd
-	// shared is set for a droplet, which outlives the test: everything the
-	// test applied, and the fixtures it made, are removed afterwards.
+	// login does so as the login user, on the Mac only.
+	login func(command string) *exec.Cmd
+	// shared is set for a droplet and the Mac, which outlive the test:
+	// everything the test applied, and the fixtures it made, are removed
+	// afterwards.
 	shared bool
+	// mac is set for the Mac.
+	mac bool
 	// undo holds the commands that remove fixtures, in the order made.
 	undo []string
 }
@@ -215,7 +251,7 @@ func newHost(t *testing.T, image string, args ...string) *host {
 		t: t,
 		target: &target.Remote{
 			Transport: &target.Docker{Container: name},
-			Binary:    target.SelfBinary(map[string]string{"linux/" + runtime.GOARCH: agentBinary}),
+			Binary:    target.SelfBinary(agentBinaries),
 			Providers: providers,
 		},
 		root: func(command string) *exec.Cmd {
@@ -260,21 +296,7 @@ func newSSHHost(t *testing.T) *host {
 	t.Cleanup(func() {
 		// h.target as it is now: reboot replaces the first one.
 		defer h.target.Close()
-		g := h.graph("")
-		p, err := h.target.Plan(context.Background(), g)
-		if err == nil && len(p.Problems) > 0 {
-			// What the test adopted is its fixtures': their undo removes it.
-			for _, pr := range p.Problems {
-				g.Removed = append(g.Removed, graph.Removed{From: pr.Address, OnRemove: graph.OnRemoveForget})
-			}
-			p, err = h.target.Plan(context.Background(), g)
-		}
-		if err == nil {
-			_, err = h.target.Apply(context.Background(), g, p, nil)
-		}
-		if err != nil {
-			t.Errorf("remove what the test applied: %v", err)
-		}
+		h.removeApplied()
 		for _, cmd := range slices.Backward(h.undo) {
 			if out, err := h.try(cmd); err != nil {
 				t.Errorf("remove fixture: %s: %v: %s", cmd, err, out)
@@ -285,6 +307,25 @@ func newSSHHost(t *testing.T) *host {
 	return h
 }
 
+// removeApplied removes everything that the test applied and left.
+func (h *host) removeApplied() {
+	g := h.graph("")
+	p, err := h.target.Plan(context.Background(), g)
+	if err == nil && len(p.Problems) > 0 {
+		// What the test adopted is its fixtures': their undo removes it.
+		for _, pr := range p.Problems {
+			g.Removed = append(g.Removed, graph.Removed{From: pr.Address, OnRemove: graph.OnRemoveForget})
+		}
+		p, err = h.target.Plan(context.Background(), g)
+	}
+	if err == nil {
+		_, err = h.target.Apply(context.Background(), g, p, nil)
+	}
+	if err != nil {
+		h.t.Errorf("remove what the test applied: %v", err)
+	}
+}
+
 // sshTarget reaches the droplet in TEND_E2E_SSH, with the ssh options in
 // TEND_E2E_SSH_OPTIONS and the sudo password in TEND_E2E_SUDO_PASSWORD.
 func sshTarget() *target.Remote {
@@ -293,7 +334,7 @@ func sshTarget() *target.Remote {
 			Destination: os.Getenv("TEND_E2E_SSH"),
 			Options:     strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS")),
 		},
-		Binary:       target.SelfBinary(map[string]string{"linux/" + runtime.GOARCH: agentBinary}),
+		Binary:       target.SelfBinary(agentBinaries),
 		SudoPassword: os.Getenv("TEND_E2E_SUDO_PASSWORD"),
 		Providers:    providers,
 	}
@@ -335,17 +376,56 @@ func (h *host) try(cmd string) (string, error) {
 // runs undo, if not empty, once the test's resources are removed.
 func (h *host) fixture(cmd, undo string) {
 	h.t.Helper()
-	if h.shared && undo != "" {
+	if h.mac && undo != "" {
+		h.keepUndo(undo)
+	} else if h.shared && undo != "" {
 		h.undo = append(h.undo, undo)
 	}
 	h.sh(cmd)
 }
 
+// scratch makes an empty directory for the test, as a fixture, and returns its
+// path. It and those above it are root's, and nobody else can write in them. A
+// Mac has no /srv, and none can be made there.
+func (h *host) scratch(name string) string {
+	h.t.Helper()
+	if !regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`).MatchString(name) {
+		h.t.Fatalf("scratch directory %q: use lowercase letters, digits and dashes", name)
+	}
+	dir := "/srv/tend-" + name
+	if h.mac {
+		dir = macRoot + "/" + name
+	}
+	if h.exists(dir) {
+		h.t.Fatalf("%s is there already, and is not this test's", dir)
+	}
+	h.fixture("mkdir -p "+path.Dir(dir)+" && mkdir "+dir, "rm -rf "+dir)
+	return dir
+}
+
+// home is the home directory of root, or of a user that h.user made.
+func (h *host) home(user string) string {
+	switch {
+	case user == "root" && h.mac:
+		return "/var/root"
+	case user == "root":
+		return "/root"
+	case h.mac:
+		return "/Users/" + user
+	}
+	return "/home/" + user
+}
+
 // user makes a login user with a home directory, as a fixture. A mailbox that
 // an earlier user of that name left on a shared host goes first: userdel
-// --remove fails on one that is not the user's.
+// --remove fails on one that is not the user's. For a test that runs on the Mac
+// the name starts with "tend-".
 func (h *host) user(name string) {
 	h.t.Helper()
+	if h.mac {
+		h.macUser(name)
+		return
+	}
 	h.fixture("rm -f /var/mail/"+name+" && useradd --create-home --shell /bin/bash "+name, "userdel --remove "+name)
 }
 
@@ -353,6 +433,9 @@ func (h *host) user(name string) {
 // returns its output.
 func (h *host) as(user, cmd string) string {
 	h.t.Helper()
+	if h.mac {
+		return h.sh("su -l " + user + " -c " + quote("exec /bin/sh -c "+quote(cmd)))
+	}
 	if h.root("command -v su").Run() != nil {
 		h.install("util-linux") // the fedora image has only util-linux-core
 	}
@@ -422,10 +505,13 @@ func (h *host) absent(pkgs ...string) {
 
 // reboot reboots the droplet and waits until it is back: ssh answers with
 // a new boot ID, cloud-init has finished, and the facts are read again.
-// Containers do not boot: on one, reboot skips the test. Fixtures made
-// before it are still undone after the test.
+// Containers do not boot: on one, reboot skips the test. The Mac is never
+// rebooted. Fixtures made before it are still undone after the test.
 func (h *host) reboot() {
 	h.t.Helper()
+	if h.mac {
+		h.t.Fatal("no test reboots the Mac")
+	}
 	if !h.shared {
 		h.t.Skip("rebooting needs a droplet")
 	}
@@ -506,6 +592,9 @@ func (h *host) policyModule(name, cil string) {
 // for what they use.
 func (h *host) daemon(unit, cmd string) {
 	h.t.Helper()
+	if h.mac {
+		h.t.Fatal("a Mac has no systemd: h.daemon is for Linux")
+	}
 	if h.root("test -d /run/systemd/system").Run() == nil {
 		var undo []string
 		if h.root("systemctl -q is-enabled "+unit).Run() != nil {
@@ -1037,24 +1126,25 @@ apt_package "coreutils" {
 }
 
 func TestExecLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		marker := h.home("tend-tester") + "/marker"
 		g := h.graph(`
 exec "marker" {
   command = "echo $GREETING > ~/marker"
   creates = "~/marker"
   undo    = "rm ~/marker"
-  user    = "tester"
+  user    = "tend-tester"
   env     = { GREETING = "hi" }
 }`)
 		if got := summary(h.apply(g)); got != "exec.marker:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("stat -c %U /home/tester/marker; cat /home/tester/marker"); got != "tester\nhi\n" {
+		if got := h.sh("stat -c %U " + marker + "; cat " + marker); got != "tend-tester\nhi\n" {
 			t.Fatalf("marker: %q", got)
 		}
 		h.apply(h.graph(""))
-		if h.exists("/home/tester/marker") {
+		if h.exists(marker) {
 			t.Fatal("undo did not run")
 		}
 	})

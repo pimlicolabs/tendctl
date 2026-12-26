@@ -337,10 +337,10 @@ func TestJudge(t *testing.T) {
 }
 
 func TestParseList(t *testing.T) {
-	out := "onHosts: TestA family=\"\" droplet=false dropletToo=false docker=false\nonHosts: TestB family=\"rhel\" droplet=true dropletToo=false docker=false\n" +
-		"onHosts: TestD family=\"\" droplet=false dropletToo=false docker=true\nonHosts: TestE family=\"\" droplet=false dropletToo=true docker=false\nPASS\n"
+	out := "onHosts: TestA family=\"\" droplet=false dropletToo=false docker=false mac=true\nonHosts: TestB family=\"rhel\" droplet=true dropletToo=false docker=false mac=false\n" +
+		"onHosts: TestD family=\"\" droplet=false dropletToo=false docker=true mac=false\nonHosts: TestE family=\"\" droplet=false dropletToo=true docker=false mac=false\nPASS\n"
 	tests, err := parseList(out, []string{"TestA", "TestB", "TestD", "TestE"})
-	if want := []test{{name: "TestA"}, {name: "TestB", family: "rhel", droplet: true}, {name: "TestD", docker: true}, {name: "TestE", dropletToo: true}}; err != nil || !slices.Equal(tests, want) {
+	if want := []test{{name: "TestA", mac: true}, {name: "TestB", family: "rhel", droplet: true}, {name: "TestD", docker: true}, {name: "TestE", dropletToo: true}}; err != nil || !slices.Equal(tests, want) {
 		t.Errorf("%+v, %v", tests, err)
 	}
 	if _, err := parseList(out, []string{"TestA", "TestB", "TestC"}); err == nil || !strings.Contains(err.Error(), "TestC") {

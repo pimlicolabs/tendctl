@@ -234,7 +234,7 @@ cmd/tend       the tend binary
 internal/cli   the CLI: flags and rendering only
 internal/docs  generates the documentation's reference pages from the code
 site/          the website: a landing page, and the documentation in site/docs
-e2e/           end-to-end tests on containers and droplets of every distribution
+e2e/           end-to-end tests on containers and droplets of every distribution, and on a Mac
 scripts/       the runner of the e2e tests, and building providers
 ```
 
@@ -267,7 +267,7 @@ The e2e tests run on machines that `scripts/e2e` makes at DigitalOcean, and remo
 [e2e/README.md](e2e/README.md) says how to write one, which command to use when, and how
 to read the result.
 
-Lint: `gofmt -l . && go vet ./...`.
+Lint: `gofmt -l . && go vet ./... && GOOS=darwin go vet ./...`.
 
 ## Documentation
 
