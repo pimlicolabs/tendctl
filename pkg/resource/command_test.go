@@ -743,3 +743,23 @@ func TestCommandTimeoutInARun(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// A command that closed its output and was then stopped has not exited: it is
+// killed at the timeout.
+func TestStoppedCommandIsKilled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	pid := filepath.Join(t.TempDir(), "pid")
+	c := &Ctx{Context: ctx}
+	hung := time.AfterFunc(20*time.Second, func() {
+		b, _ := os.ReadFile(pid)
+		if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+			syscall.Kill(n, syscall.SIGKILL)
+		}
+	})
+	start := time.Now()
+	_, err := c.Exec("sh", "-c", "echo $$ > "+pid+"; exec >&- 2>&-; kill -STOP $$")
+	if !hung.Stop() || err == nil {
+		t.Errorf("returned after %s: %v", time.Since(start), err)
+	}
+}

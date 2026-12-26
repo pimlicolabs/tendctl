@@ -48,6 +48,10 @@ type entry struct {
 	// writable says who besides root can make entries in the entry's own
 	// directory, also in a sticky one; "" when nobody can.
 	writable string
+	// inTree says that not only root can change what is in the tree that the
+	// entry is in, or in its own directory there (tree.entry). It matters only
+	// for the ACL that what is made here inherits.
+	inTree bool
 }
 
 // links says which links a walk follows, of those root alone can change.
@@ -88,9 +92,9 @@ func walkToRecorded(path string) (*entry, error) { return walk(path, linksNone) 
 const maxWalkLinks = 40
 
 // rootsAlone reports whether nobody but root can change what st describes:
-// a link, or the entries of a directory. An ACL that lets someone write
-// shows in the group's bits, its mask. Unit tests, which mostly run as
-// another user, in /tmp, replace it.
+// a link, or the entries of a directory. An ACL that lets someone write shows
+// in the group's bits, its mask, on Linux; aclLetsChange finds one on macOS.
+// Unit tests, which mostly run as another user, in /tmp, replace it.
 var rootsAlone = func(st *unix.Stat_t) bool {
 	return st.Uid == 0 && (st.Mode&unix.S_IFMT == unix.S_IFLNK || st.Mode&0o022 == 0)
 }
@@ -139,6 +143,7 @@ func walk(path string, follow links) (*entry, error) {
 			todo = todo[1:]
 			continue
 		}
+		name = resource.OnDisk(int(d.f.Fd()), name)
 		if last && follow != linksAll {
 			return at(name), nil
 		}
@@ -164,9 +169,9 @@ func walk(path string, follow links) (*entry, error) {
 		if st.Mode&unix.S_IFMT != unix.S_IFLNK {
 			return nil, &fs.PathError{Op: "open", Path: link, Err: syscall.ENOTDIR}
 		}
-		target, err := os.Readlink(fdPath(d.f, name))
+		target, err := readlinkAt(d.f, name, link)
 		if err != nil {
-			return nil, named(err, link)
+			return nil, err
 		}
 		switch {
 		case follow == linksNone:
@@ -209,20 +214,19 @@ func openWalkDir(d *walkDir, name string) (*walkDir, error) {
 	if err != nil {
 		return nil, err
 	}
-	var st unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
-		f.Close()
-		return nil, &fs.PathError{Op: "fstat", Path: path, Err: err}
-	}
 	next.f = f
-	if rootsAlone(&st) {
+	var sticky bool
+	if next.writable, sticky, err = changedBy(f, path); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if next.writable == "" {
 		return next, nil
 	}
-	next.writable = whoChanges(&st, path)
 	if next.shared == "" {
 		next.shared = next.writable
 	}
-	if next.movable == "" && (st.Uid != 0 || st.Mode&unix.S_ISVTX == 0) {
+	if next.movable == "" && !sticky {
 		next.movable = next.writable
 	}
 	return next, nil
@@ -236,6 +240,8 @@ func whoChanges(st *unix.Stat_t, path string) string {
 		return userName(st.Uid) + " owns " + path
 	case st.Mode&0o002 != 0:
 		return "every user can write " + path
+	case st.Mode&0o020 == 0:
+		return "an ACL lets others change " + path // on macOS, where it does not show in the mode
 	}
 	return "group " + groupName(st.Gid) + ", or an ACL's users, can write " + path
 }
@@ -251,26 +257,7 @@ func pathNames(path string) []string {
 	return names
 }
 
-// openAt opens name in the directory dirfd for reading, with flag, never
-// following a link at name (ELOOP, or ENOTDIR with O_DIRECTORY), nor
-// blocking on a FIFO. path names it in errors.
-func openAt(dirfd int, name string, flag int, path string) (*os.File, error) {
-	flag |= unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
-	fd, err := unix.Openat(dirfd, name, flag, 0)
-	for err == unix.EINTR {
-		fd, err = unix.Openat(dirfd, name, flag, 0)
-	}
-	if err != nil {
-		return nil, &fs.PathError{Op: "open", Path: path, Err: err}
-	}
-	return os.NewFile(uintptr(fd), path), nil
-}
-
 func (e *entry) Close() error { return e.dir.Close() }
-
-// at names the entry through its directory's descriptor, for the calls of os
-// that do not follow a link at the path they get. It holds until e is closed.
-func (e *entry) at() string { return fdPath(e.dir, e.name) }
 
 // beside is another name in e's directory. It shares e.dir: do not close it.
 func (e *entry) beside(name string) *entry {
@@ -286,22 +273,14 @@ func (e *entry) in(d *os.File, name string) *entry {
 	return &b
 }
 
-// lstat describes what is at the entry; nil when nothing is.
-func (e *entry) lstat() (fs.FileInfo, error) {
-	fi, err := lstatPlain(e.at())
-	return fi, named(err, e.path)
-}
-
-// open opens what is at the entry, to read or change it. f is nil when
-// nothing is there, or a link, or a socket. A file with other hard links is
-// refused where someone besides root could have linked it: it can be any
-// file of the host, such as one of root's that they may not read.
+// open opens the regular file or directory at the entry, to read or change
+// it. f is nil when there is none: a device or a FIFO is never opened, as that
+// alone can act or block. A file with other hard links is refused where someone
+// besides root could have linked it: it can be any file of the host, such as
+// one of root's that they may not read.
 func (e *entry) open() (*os.File, error) {
-	f, err := openAt(int(e.dir.Fd()), e.name, 0, e.path)
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) {
-		return nil, nil
-	}
-	if err != nil {
+	f, err := e.peek()
+	if err != nil || f == nil {
 		return nil, err
 	}
 	if err := e.refuseHardLinks(f); err != nil {
@@ -331,29 +310,34 @@ func refuseHardLinks(fi fs.FileInfo, path, who string) error {
 	return nil
 }
 
-// openInode is open for the regular file or directory at the entry. f is nil
-// when there is none: devices and FIFOs are never opened.
-func (e *entry) openInode() (*os.File, error) {
+// peek is open whatever other hard links a file has: only for what says
+// nothing of its content, such as its flags.
+func (e *entry) peek() (*os.File, error) {
 	fi, err := e.lstat()
 	if err != nil || fi == nil || !fi.Mode().IsRegular() && !fi.IsDir() {
 		return nil, err
 	}
-	return e.open()
+	f, err := openAt(int(e.dir.Fd()), e.name, 0, e.path)
+	// Something else can be there by now.
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if fi, err = f.Stat(); err != nil || !fi.Mode().IsRegular() && !fi.IsDir() {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // flags reads the inode flags of the regular file or directory at the
 // entry, whatever other hard links it has. ok is false when there is none,
 // or its filesystem has no flags.
 func (e *entry) flags() (flags uint32, ok bool, err error) {
-	fi, err := e.lstat()
-	if err != nil || fi == nil || !fi.Mode().IsRegular() && !fi.IsDir() {
-		return 0, false, err
-	}
-	f, err := openAt(int(e.dir.Fd()), e.name, 0, e.path)
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
-		return 0, false, nil
-	}
-	if err != nil {
+	f, err := e.peek()
+	if err != nil || f == nil {
 		return 0, false, err
 	}
 	defer f.Close()
@@ -389,14 +373,23 @@ func (e *entry) swappedBy() (string, error) {
 // it. One that whoever can write there put in its place is refused: it could
 // hold what is not theirs, and the caller fills it or gives it to someone.
 func (e *entry) mkdir(mode fs.FileMode) (*os.File, error) {
-	if err := os.Mkdir(e.at(), mode); err != nil {
-		return nil, named(err, e.path)
+	return e.makeAlone(func(at *entry) (*os.File, error) { return at.mkdirHere(mode) })
+}
+
+// mkdirHere is mkdir, where the directory first has the rights that it inherits.
+func (e *entry) mkdirHere(mode fs.FileMode) (*os.File, error) {
+	if err := e.act("mkdir", func(dir int) error { return unix.Mkdirat(dir, e.name, uint32(mode.Perm())) }); err != nil {
+		return nil, err
 	}
 	d, err := e.openAsDir()
 	if err != nil {
 		return nil, err
 	}
 	uid, err := e.newOwner(d)
+	if err == nil {
+		// Before it is found empty: nobody can add to it after that.
+		err = e.dropInherited(d, -1, mode)
+	}
 	if err == nil {
 		err = justMade(d, e.path, uid)
 	}
@@ -415,12 +408,16 @@ func (e *entry) newOwner(d *os.File) (int, error) {
 	if fi, err := d.Stat(); err != nil || int(statOf(fi).Uid) == me {
 		return me, err
 	}
-	f, err := e.temp()
+	f, tmp, err := e.tempBy((*entry).create) // createAlone makes a directory, and asks this
 	if err != nil {
 		return 0, err
 	}
 	defer f.Close()
-	defer os.Remove(f.Name())
+	defer tmp.unlink()
+	// Whoever the file inherited rights for may have taken it.
+	if err := e.dropInherited(f, me, 0o600); err != nil {
+		return 0, err
+	}
 	fi, err := f.Stat()
 	if err != nil {
 		return 0, err
@@ -442,24 +439,45 @@ func justMade(d *os.File, path string, uid int) error {
 	return nil
 }
 
-// temp makes an empty file beside the entry, to be renamed onto it. Its name
-// starts with a dot and contains one, so directories that skip such names,
-// like sudoers.d, never read a half-written file. Its Name is its path
-// through the descriptor, as at's.
-func (e *entry) temp() (*os.File, error) {
-	f, err := os.CreateTemp(fdDir(e.dir), "."+e.name+".tend-*")
-	return f, named(err, e.path)
+// openLink opens the symbolic link tend made at the entry itself, to change its
+// owner or label: by name, the user whose directory it is in could swap it for
+// something else first, such as a hard link to a file of root's.
+func (e *entry) openLink() (*os.File, error) {
+	f, err := e.openItself()
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && (statOf(fi).Nlink != 1 || int(statOf(fi).Uid) != os.Geteuid()) {
+		err = fmt.Errorf("%s was replaced while tend made it", e.path)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
-// rename moves tmp, a path through the descriptor, onto the entry.
-func (e *entry) rename(tmp string) error { return named(os.Rename(tmp, e.at()), e.path) }
+// chownLink sets the owner and group of the symbolic link tend made at the
+// entry, as openLink opens it.
+func (e *entry) chownLink(uid, gid int) error {
+	f, err := e.openLink()
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		return errors.Join(err, fmt.Errorf("%s is not the link tend made", e.path))
+	}
+	return chownItself(f, uid, gid)
+}
 
 // isGone reports whether err says that nothing is at a path, also because
 // something on the way is not a directory.
 func isGone(err error) bool { return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) }
 
-// named gives an error of an operation done through a descriptor the path it
-// was about, in place of /proc/self/fd/<n>.
+// named gives an error of an operation on a file the path it was about, such as
+// the one that a temporary file is to be renamed onto.
 func named(err error, path string) error {
 	var errno syscall.Errno
 	if !errors.As(err, &errno) {
@@ -471,7 +489,7 @@ func named(err error, path string) error {
 	} else if le, ok := errors.AsType[*os.LinkError](err); ok {
 		op = le.Op
 	}
-	return &fs.PathError{Op: op, Path: path, Err: errno}
+	return &fs.PathError{Op: op, Path: path, Err: explained(errno, path)}
 }
 
 // swappable says who besides root could put something else at path, or make
@@ -537,14 +555,23 @@ func writableBy(path string) (string, error) {
 		return "", err
 	}
 	defer d.Close()
+	who, _, err := changedBy(d, path)
+	return who, err
+}
+
+// changedBy says who besides root can change the entries of the directory d,
+// open at path; "" when nobody can. sticky reports that they cannot put
+// something else in place of what root has there.
+func changedBy(d *os.File, path string) (who string, sticky bool, err error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(int(d.Fd()), &st); err != nil {
-		return "", &fs.PathError{Op: "fstat", Path: path, Err: err}
+		return "", false, &fs.PathError{Op: "fstat", Path: path, Err: err}
 	}
-	if rootsAlone(&st) {
-		return "", nil
+	acl, err := aclLetsChange(d)
+	if err != nil || rootsAlone(&st) && !acl {
+		return "", false, err
 	}
-	return whoChanges(&st, path), nil
+	return whoChanges(&st, path), st.Uid == 0 && st.Mode&unix.S_ISVTX != 0 && !acl, nil
 }
 
 // openRoot opens the directory at path, reached as walkToFile reaches it, as
@@ -633,7 +660,7 @@ func madeAt(path string, make func() error) (placed, error) {
 	if err := errors.Join(berr, err); err != nil {
 		return placed{}, err
 	}
-	if after != before {
+	if !resource.SamePath(after.At, before.At) {
 		return placed{}, fmt.Errorf("a link on the way to %s was moved while tend worked there, from %s to %s: apply again, and delete what tend left in the wrong one", path, before.path(path), after.path(path))
 	}
 	return after, nil
@@ -660,7 +687,7 @@ func (d placed) name(path string) string {
 	if d.At == "" {
 		return path
 	}
-	if now, err := placeOf(path); err == nil && now == d {
+	if now, err := placeOf(path); err == nil && resource.SamePath(now.At, d.At) {
 		return path
 	}
 	return d.At

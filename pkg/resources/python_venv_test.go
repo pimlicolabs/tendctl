@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -272,8 +273,12 @@ func TestHandOverToRoot(t *testing.T) {
 	if err := handOver(openTestVenv(t, dir), root); err != nil {
 		t.Fatal(err)
 	}
+	want := fs.ModeSetgid | 0o755
+	if runtime.GOOS == "darwin" {
+		want = 0o755 // chown clears setgid there, which a directory needs only on Linux
+	}
 	fi, _ := os.Stat(dir)
-	if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 || st.Gid != 0 || fi.Mode()&(fs.ModePerm|fs.ModeSetgid) != fs.ModeSetgid|0o755 {
+	if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 || st.Gid != 0 || fi.Mode()&(fs.ModePerm|fs.ModeSetgid) != want {
 		t.Fatalf("%d:%d %v", st.Uid, st.Gid, fi.Mode())
 	}
 }
