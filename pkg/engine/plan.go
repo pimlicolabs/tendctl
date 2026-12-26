@@ -50,8 +50,10 @@ type FieldDiff struct {
 type Change struct {
 	Address string `json:"address"`
 	Type    string `json:"type"`
-	ID      string `json:"id"`
-	Action  Action `json:"action"`
+	// ID is the identity on the host, or Address when there is none
+	// (resource.KnownByAddress).
+	ID     string `json:"id"`
+	Action Action `json:"action"`
 	// Adopt is set on a create or replace when the resource already exists
 	// on the host, and on an update of what was a setting until now.
 	Adopt bool `json:"adopt,omitempty"`
@@ -64,6 +66,9 @@ type Change struct {
 	// Diff then has what is there now, to be deleted, and is empty when nothing
 	// is.
 	Absent bool `json:"absent,omitempty"`
+	// Recorded is set on an update that only tend's records need: the host is as
+	// the changed attributes want it.
+	Recorded bool `json:"recorded,omitempty"`
 	// Ownership is, for a resource that leaves the config, how it came
 	// under tend's management.
 	Ownership state.Ownership `json:"ownership,omitempty"`
@@ -168,7 +173,7 @@ func (p *Plan) Err() error {
 	return fmt.Errorf("%w:%s", ErrUndecided, b.String())
 }
 
-// Empty reports whether the plan changes nothing on the host.
+// Empty reports whether the plan has no changes.
 func (p *Plan) Empty() bool { return len(p.Changes) == 0 }
 
 // Done reports whether an apply would do nothing, not even update the state.
@@ -351,6 +356,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 	// ids maps "<type> <id>" to the address that manages it: two resources
 	// with one identity would rewrite each other on every apply.
 	ids := map[string]string{}
+	e.knowByAddress(g, st)
 	e.nameRecords(g, st)
 	e.setHolds(c, g, st)
 	for _, r := range ordered {
@@ -365,7 +371,7 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		if err := checkTriggerActions(t, r); err != nil {
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
 		}
-		it := &item{res: r, typ: t, spec: spec, id: t.ID(spec), rec: st.Resources[r.Address()]}
+		it := &item{res: r, typ: t, spec: spec, id: identity(t, r.Address(), spec), rec: st.Resources[r.Address()]}
 		e.nameHidden(t, r.Address(), r.Spec, r.Sensitive, it.id)
 		if it.stored, err = t.Stored(c, r.Spec); err != nil {
 			return nil, fmt.Errorf("%s: %w", r.Address(), err)
@@ -720,6 +726,15 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 			}
 		}
 
+		if ds := specChange(it); len(ds) > 0 {
+			if it.change == nil {
+				ch := base
+				ch.Action, ch.Recorded = Update, true
+				it.change = &ch
+			}
+			it.change.Diff = append(it.change.Diff, ds...)
+		}
+
 		if ch := it.change; ch != nil && (ch.Action == Create || ch.Action == Update || ch.Action == Replace) {
 			c.Ignored = it.settled
 			pv, err := it.typ.Preview(c, it.spec)
@@ -970,6 +985,11 @@ func (e *Engine) plan(c *resource.Ctx, g *graph.Graph, st *state.State) (*planne
 		now := see(c, t, rec.Spec)
 		return !e.wasAbsent(rec) && (now.exists || !now.known)
 	}
+	for _, it := range items {
+		if it.change != nil && it.change.Recorded && undoneBefore(it, removals) {
+			it.change.Recorded, it.recreate = false, true
+		}
+	}
 	for i, it := range items {
 		it.at = i
 		for _, rec := range steps[i] {
@@ -1046,7 +1066,7 @@ func (it *item) changesHost() bool {
 	case Create, Replace:
 		return !it.exists || len(diff(it.live, it.desired, nil)) > 0 || it.oldGoes
 	case Update:
-		return true
+		return !it.change.Recorded
 	}
 	return false
 }

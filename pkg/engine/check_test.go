@@ -56,7 +56,7 @@ func TestCheckFailsAfterApply(t *testing.T) {
 // the exec deleted.
 func TestCheckDrift(t *testing.T) {
 	for name, c := range map[string]struct{ check, more, reason, printed string }{
-		"creates":   {`creates = "DIR/made"`, "", "its creates path does not exist", ""},
+		"creates":   {`creates = "DIR/made"`, "", "its creates path DIR/made does not exist", ""},
 		"unless":    {`unless = "echo no DIR/made; test -e DIR/made"`, "", "its unless fails", "no DIR/made"},
 		"quiet":     {`unless = "test -e DIR/made"`, "", "its unless fails", ""},
 		"sensitive": {`unless = "echo $S | rev; test -e DIR/made"`, "env = { S = var.s }", "its unless fails", "(output hidden)"},
@@ -71,7 +71,7 @@ func TestCheckDrift(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := w.plan(name, src)
-		if len(p.Drift) != 1 || !p.Drift[0].Gone || p.Drift[0].Reason != c.reason || p.Drift[0].Printed != strings.ReplaceAll(c.printed, "DIR", w.dir) {
+		if len(p.Drift) != 1 || !p.Drift[0].Gone || p.Drift[0].Reason != strings.ReplaceAll(c.reason, "DIR", w.dir) || p.Drift[0].Printed != strings.ReplaceAll(c.printed, "DIR", w.dir) {
 			t.Errorf("%s: %+v", name, p.Drift)
 		}
 	}
@@ -104,7 +104,7 @@ func TestCheckDrift(t *testing.T) {
 // A check that never passed did not stop to: the plan after the apply that failed
 // says no more than that it fails.
 func TestCheckNeverPassed(t *testing.T) {
-	for check, want := range map[string]string{`unless = "false"`: "its unless fails", `creates = "/none/x"`: "its creates path does not exist"} {
+	for check, want := range map[string]string{`unless = "false"`: "its unless fails", `creates = "/none/x"`: "its creates path /none/x does not exist"} {
 		w := watch(t)
 		src := checked(t, "true", check, "")
 		if _, err := w.e.Apply(context.Background(), w.graph(src), nil); err == nil {

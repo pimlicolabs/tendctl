@@ -199,7 +199,7 @@ func (e *Engine) printed(c *resource.Ctx, it *item, text string, clear bool) str
 	text = strings.TrimSpace(text)
 	switch {
 	case text == "" || clear:
-	case c.Holds[it.key()]:
+	case it.typ.HoldsSensitive(c, it.spec):
 		return resource.OutputHidden
 	default:
 		text = e.texts.Hide(text)
@@ -217,8 +217,11 @@ func (e *Engine) printed(c *resource.Ctx, it *item, text string, clear bool) str
 }
 
 // nameHidden makes e's texts show id, that of a resource of type t at addr,
-// without what is sensitive in its spec.
+// without what is sensitive in its spec. An address has nothing of that.
 func (e *Engine) nameHidden(t *resource.Type, addr string, spec json.RawMessage, sensitive []string, id string) {
+	if t.KnownByAddress() {
+		return
+	}
 	e.texts.Name(id, t.ShownID(spec, sensitive, id, e.textsFor(addr).Hide))
 }
 
@@ -263,6 +266,12 @@ func (e *Engine) hide(c *resource.Ctx, pl *planned, st *state.State) error {
 		}
 		holders[addr] = h
 	}
+	hideID := func(addr, id string) string {
+		if id == addr {
+			return id
+		}
+		return e.textsFor(addr).Hide(id)
+	}
 	hideDiff := func(addr string, ds []FieldDiff) error {
 		h, texts := holders[addr], e.textsFor(addr)
 		for i, d := range ds { // which no step of an apply reads
@@ -286,7 +295,7 @@ func (e *Engine) hide(c *resource.Ctx, pl *planned, st *state.State) error {
 	}
 	for i := range pl.plan.Drift {
 		d := &pl.plan.Drift[i]
-		d.ID, d.Reason = e.textsFor(d.Address).Hide(d.ID), e.texts.Hide(d.Reason)
+		d.ID, d.Reason = hideID(d.Address, d.ID), e.texts.Hide(d.Reason)
 		if err := hideDiff(d.Address, d.Diff); err != nil {
 			return err
 		}
@@ -298,7 +307,7 @@ func (e *Engine) hide(c *resource.Ctx, pl *planned, st *state.State) error {
 		}
 		said := func() []string { return append([]string{ch.ID, ch.OldID, ch.TextDiff}, ch.Takes...) }
 		was, texts := said(), e.textsFor(ch.Address)
-		ch.ID, ch.OldID = texts.Hide(ch.ID), texts.Hide(ch.OldID)
+		ch.ID, ch.OldID = hideID(ch.Address, ch.ID), texts.Hide(ch.OldID)
 		ch.Takes = slices.Clone(ch.Takes)
 		for j, s := range ch.Takes {
 			ch.Takes[j] = e.texts.Hide(s)

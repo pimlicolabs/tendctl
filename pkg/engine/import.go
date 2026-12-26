@@ -50,6 +50,7 @@ func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 	defer func() { err = e.said(err) }()
 	var current string
 	c := e.newCtx(ctx, &current)
+	e.knowByAddress(g, st)
 	e.setHolds(c, g, st)
 	var out []Imported
 	for _, r := range g.Resources {
@@ -81,13 +82,14 @@ func (e *Engine) Import(ctx context.Context, g *graph.Graph, imp graph.Import) (
 		if err != nil {
 			return nil, err
 		}
-		e.nameHidden(t, addr, r.Spec, r.Sensitive, t.ID(spec))
+		id := identity(t, addr, spec)
+		e.nameHidden(t, addr, r.Spec, r.Sensitive, id)
 		if t.IsSetting(c, spec) {
 			return nil, fmt.Errorf("%s is a setting: tend sets it whatever it was, and there is nothing to import", addr)
 		}
 		// A record at the address, or one the resource goes on with after a
 		// rename.
-		i := slices.IndexFunc(allRecords(st), func(rec *state.Record) bool { return rec.Type == r.Type && rec.ID == t.ID(spec) })
+		i := slices.IndexFunc(allRecords(st), func(rec *state.Record) bool { return rec.Type == r.Type && rec.ID == id })
 		pending := i < 0
 		if i >= 0 {
 			allRecords(st)[i].Ownership = state.Owned

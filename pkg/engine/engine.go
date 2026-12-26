@@ -595,6 +595,24 @@ func (e *Engine) applyItem(c *resource.Ctx, st *state.State, pl *planned, it *it
 	switch {
 	case it.recreate, ch.Action == Replace, ch.Action == Create:
 		return e.create(c, st, pl, it, changed)
+	case ch.Recorded:
+		// A new check is asked again, as for one that is new: what this run did
+		// before can have changed the answer. One that stayed the same is not, as
+		// when nothing was changed.
+		if was, err := t.Decode(old.Spec); err != nil || t.ID(was) != t.ID(it.spec) {
+			_, ok, err := t.Read(c, it.spec)
+			if err != nil {
+				return fmt.Errorf("read: %w", err)
+			}
+			if !ok {
+				c.Logf("%s now, so the command runs", c.Unmet.Now)
+				it.recreate = true
+				return e.create(c, st, pl, it, changed)
+			}
+		}
+		if err := e.refreshRecord(st, it); err != nil {
+			return err
+		}
 	case ch.Action == Update:
 		c.Applied, _ = t.Decode(old.Spec)
 		err := t.Update(c, it.spec, old.Data, it.settled)

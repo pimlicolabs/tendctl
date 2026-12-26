@@ -227,7 +227,8 @@ func (c *Ctx) Logf(format string, args ...any) {
 // changes, so O must contain exactly the attributes the resource manages.
 type Impl[S, O, D any] interface {
 	// ID is the resource's identity on the host, such as a path or a unit
-	// name. A changed ID means the resource is replaced.
+	// name. A changed ID means the resource is replaced (but see
+	// KnownByAddress).
 	ID(s *S) string
 	// Read observes the live resource; exists is false when it is absent.
 	Read(c *Ctx, s *S) (o O, exists bool, err error)
@@ -359,6 +360,17 @@ type NamedTriggers[S any] interface {
 	TriggerActions() []TriggerAction
 	Trigger(c *Ctx, s *S, action string) error
 }
+
+// KnownByAddress marks a type whose resources are no thing on the host that has a
+// name, as a command that ran is none. Such a resource is known by its address in
+// the config: it is the same one whatever its attributes say, so it is never
+// replaced, plans show which of them changed, and two can have the same ones. When
+// what it is now to be is not there (Read), Create makes it.
+//
+// Its ID stands for what Read asks. It tells that a resource at a new address is one
+// that was renamed: the one with the same ID whose address left the config. Nothing
+// shows it.
+type KnownByAddress interface{ KnownByAddress() }
 
 // DeleteBeforeReplace marks a type whose old and new identities can overlap
 // on the host. When its ID changes, the old record is removed before the new
@@ -655,6 +667,7 @@ type Type struct {
 	secretPaths         func(c *Ctx, spec any) []string
 	givesContent        func(spec any) ([]byte, string)
 	needs               func(spec any) []Need
+	knownByAddress      bool
 	deleteBeforeReplace bool
 	deleteLast          bool
 	needsSystemd        bool
@@ -857,6 +870,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 	if nd, ok := impl.(Needer[S]); ok {
 		t.needs = func(spec any) []Need { return nd.Needs(spec.(*S)) }
 	}
+	_, t.knownByAddress = impl.(KnownByAddress)
 	_, t.deleteBeforeReplace = impl.(DeleteBeforeReplace)
 	_, t.deleteLast = impl.(DeleteLast)
 	_, t.needsSystemd = impl.(NeedsSystemd)
@@ -935,7 +949,7 @@ func (t *Type) Stored(c *Ctx, raw json.RawMessage) (json.RawMessage, error) {
 // Decode parses and normalizes a spec.
 func (t *Type) Decode(raw json.RawMessage) (any, error) { return t.decode(raw) }
 
-// ID returns the identity of a decoded spec.
+// ID returns the identity of a decoded spec, but for a KnownByAddress type.
 func (t *Type) ID(spec any) string { return t.id(spec) }
 
 // Read observes the live resource.
@@ -1055,6 +1069,10 @@ func (t *Type) Trigger(c *Ctx, spec any, action string) error {
 	defer t.hiding(c, spec)()
 	return t.trigger(c, spec, action)
 }
+
+// KnownByAddress reports whether a resource of the type is known by its address in
+// the config, not by its ID (KnownByAddress).
+func (t *Type) KnownByAddress() bool { return t.knownByAddress }
 
 // DeletesBeforeReplace reports whether a replace removes the old record
 // before the new resource is created (DeleteBeforeReplace).

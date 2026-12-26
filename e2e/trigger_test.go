@@ -249,7 +249,7 @@ exec "reader" {
 		step("2", 1, "exec.reader", "apply", "-y")
 		h.sh("touch /tmp/tend-due-may")
 
-		step("2", 2, "! exec.reader (creates /tmp/tend-due-ran), triggered by file.conf (due since the apply of 20", "plan", "--detailed-exitcode")
+		step("2", 2, "! exec.reader, triggered by file.conf (due since the apply of 20", "plan", "--detailed-exitcode")
 		saved := filepath.Join(dir, "plan.json")
 		out := step("2", 0, `"due":`, "plan", "--json")
 		if err := os.WriteFile(saved, []byte(out), 0o600); err != nil {

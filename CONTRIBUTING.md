@@ -107,6 +107,7 @@ A complete list has `[]` for this (`groups = []`).
 | `<path>: <what>` | part of a file the config names; `<venv>: <name>`, a package in an environment; `<domain>: <key>`, a setting of macOS |
 | `8080/tcp`, `rake 13.2.1` | what several attributes identify, as its tool writes them |
 | the type's name | what a host has one of: `hostname`, `firewall` |
+| its address in the config | what is no thing on the host: `exec` (`KnownByAddress`) |
 
 ## Users
 
