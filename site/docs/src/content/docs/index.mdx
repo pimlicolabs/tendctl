@@ -1,13 +1,13 @@
 ---
 title: Introduction
-description: Declarative, stateful configuration for Linux hosts in HCL.
+description: Declarative, stateful configuration for Linux hosts and Macs in HCL.
 ---
 
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-tend configures Linux hosts from files that describe them. You declare the
-files, packages, users and services a host should have, in HCL; tend shows what
-it would change, then changes it.
+tend configures Linux hosts and Macs from files that describe them. You declare
+the files, packages, users and services a host should have, in HCL; tend shows
+what it would change, then changes it.
 
 ```hcl title="config/main.hcl"
 variable "domain" {}
@@ -49,7 +49,9 @@ itself over SSH and runs there as root.
 It grows with what you manage. A [module](/docs/guides/modules/) describes a part
 of a host once, for any config to call. A [fleet file](/docs/guides/fleets/) lists
 your hosts, and one command plans or applies them all. A
-[provider](/docs/guides/providers/) adds the types for Docker or PostgreSQL.
+[provider](/docs/guides/providers/) adds the types for Docker or PostgreSQL. A
+[Mac](/docs/guides/macos/) can have your dotfiles, its settings and its services from a
+config too.
 
 :::caution[tend is alpha software]
 The config language, state format and CLI can change in any release, with no
@@ -63,6 +65,7 @@ migration path. Try it on hosts you can rebuild before you rely on it.
 	<LinkCard title="How it works" description="State, ownership and drift: what tend remembers and why." href="/docs/how-it-works/" />
 	<LinkCard title="Modules" description="Describe a part of a host once, then use it in any config." href="/docs/guides/modules/" />
 	<LinkCard title="Fleets" description="List your hosts in one file, and plan or apply them together." href="/docs/guides/fleets/" />
+	<LinkCard title="Macs" description="Your dotfiles, settings and services, from a config." href="/docs/guides/macos/" />
 	<LinkCard title="Resource types" description="Every type and attribute, with an example of each." href="/docs/reference/resources/" />
 	<LinkCard title="Command line" description="Commands, flags, environment variables and exit codes." href="/docs/reference/cli/" />
 </CardGrid>
