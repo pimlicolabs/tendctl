@@ -16,7 +16,7 @@ var groups = []struct {
 	{"Language packages", []string{"python_venv", "pip_package", "pipx_package", "uv_tool", "uv_python", "npm_package", "pnpm_package", "gem_package", "cargo_package", "go_package"}},
 	{"Users and access", []string{"user", "group", "authorized_key", "known_host"}},
 	{"Git", []string{"git_config", "git_repo", "git_bare_repo"}},
-	{"Services and commands", []string{"systemd_service", "supervisor_program", "cron_job", "cron_env", "exec"}},
+	{"Services and commands", []string{"systemd_service", "launchd_service", "supervisor_program", "cron_job", "cron_env", "exec"}},
 	{"System", []string{"hostname", "hosts_entry", "timezone", "locale", "system_locale", "sysctl", "kernel_module", "mount", "swap_file"}},
 	{"Firewall and SELinux", []string{"firewall", "firewall_port", "selinux_boolean", "selinux_file_context", "selinux_port"}},
 	{"macOS", []string{"macos_default"}},

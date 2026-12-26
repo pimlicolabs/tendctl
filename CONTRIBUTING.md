@@ -149,10 +149,11 @@ only a missing user; `scope.go` and `home.go` look at the home too.
 ## Trigger actions
 
 - A type that can react to a change implements `Triggered`, and takes `triggered_by`. One
-  that can react in more ways than one implements `MultiTriggered` instead: each action
-  has a name, for `triggers`, and an argument, `<participle>_by`. List them weakest first,
-  where each does all that those before it do: of those that fire in one apply, only the
-  last runs.
+  that can react in more ways than one implements `NamedTriggers` instead: each action has
+  a name, for `triggers`, and an argument, `<participle>_by`. So does a service that can
+  only restart, which then reads as the others do. List the actions weakest first, where
+  each does all that those before it do: of those that fire in one apply, only the last
+  runs.
 - A trigger is owed until its action has run, or until the type itself did what the action
   does. `Create` and `Update` say the latter with `Ctx.Started`: set it when what the
   sources hold has been read, as after a start, and not when it already ran. A `Create`

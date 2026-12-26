@@ -71,7 +71,7 @@ exec "run" {
 }
 `
 
-// What triggers a resource of a type with several actions says which one it
+// What triggers a resource of a type that names its actions says which one it
 // fires, from both sides.
 func TestTriggerActions(t *testing.T) {
 	service := func(lists string) string { return "systemd_service \"s\" {\n name = \"s\"\n" + lists + "\n}\n" }
@@ -198,7 +198,7 @@ func TestTriggerActionErrors(t *testing.T) {
 	const program = "supervisor_program \"p\" {\n name = \"p\"\n command = \"true\"\n signal = \"HUP\"\n}\n"
 	for name, c := range map[string]struct{ src, want string }{
 		"triggered_by on a service": {service("triggered_by = [file.x]"),
-			"main.hcl:3,2-14: systemd_service resources have several trigger actions, and triggered_by does not say which one to run: list each resource in reloaded_by to reload, or in restarted_by to restart"},
+			"main.hcl:3,2-14: systemd_service resources name their trigger actions, and triggered_by does not say which one to run: list each resource in reloaded_by to reload, or in restarted_by to restart"},
 		"triggered_by on a program": {"supervisor_program \"p\" {\n name = \"p\"\n command = \"true\"\n triggered_by = file.x\n}\n",
 			"list each resource in signaled_by to signal, or in restarted_by to restart"},
 		"trigger_action": {service("trigger_action = \"reload\""),
@@ -206,7 +206,7 @@ func TestTriggerActionErrors(t *testing.T) {
 		"trigger_signal": {"supervisor_program \"p\" {\n name = \"p\"\n command = \"true\"\n trigger_signal = \"HUP\"\n}\n",
 			"main.hcl:4,2-16: supervisor_program no longer takes trigger_signal: name the signal in signal, and list what sends it in signaled_by"},
 		"no action": {file("triggers = [systemd_service.each]"),
-			"main.hcl:3,14-34: systemd_service resources have several trigger actions: say which one file.f fires, with systemd_service.each.reload or systemd_service.each.restart"},
+			"main.hcl:3,14-34: systemd_service resources name their trigger actions: say which one file.f fires, with systemd_service.each.reload or systemd_service.each.restart"},
 		"no action, an instance": {file(`triggers = systemd_service.each["a"]`),
 			`with systemd_service.each["a"].reload or systemd_service.each["a"].restart`},
 		"no action, but a key": {file(`triggers = systemd_service.s["reload"]`) + service(""),

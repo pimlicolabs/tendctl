@@ -41,6 +41,7 @@ func Registry() resource.Registry {
 		GitBareRepo,
 		Exec,
 		SystemdService,
+		LaunchdService,
 		CronJob,
 		CronEnv,
 		SupervisorProgram,

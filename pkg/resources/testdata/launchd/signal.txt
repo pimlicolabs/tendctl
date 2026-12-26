@@ -1,0 +1,57 @@
+system/dev.tend.e2e.launchd.sig = {
+	active count = 0
+	path = /Library/LaunchDaemons/dev.tend.e2e.launchd.sig.plist
+	type = LaunchDaemon
+	state = spawn scheduled
+
+	program = /bin/sh
+	arguments = {
+		/bin/sh
+		-c
+		kill -SEGV $$
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		XPC_SERVICE_NAME => dev.tend.e2e.launchd.sig
+	}
+
+	domain = system
+	minimum runtime = 10
+	exit timeout = 5
+	runs = 1
+	successive crashes = 1
+	last terminating signal = Segmentation fault: 11
+
+	resource coalition = {
+		ID = 27214
+		type = resource
+		state = active
+		active count = 1
+		name = dev.tend.e2e.launchd.sig
+	}
+
+	jetsam coalition = {
+		ID = 27215
+		type = jetsam
+		state = active
+		active count = 1
+		name = dev.tend.e2e.launchd.sig
+	}
+
+	spawn type = daemon (3)
+	jetsam priority = 40
+	jetsam memory limit (active) = (unlimited)
+	jetsam memory limit (inactive) = (unlimited)
+	jetsamproperties category = daemon
+	jetsam thread limit = 32
+	cpumon = default
+	job state = exited
+	sanitizer flags = 0x0
+
+	properties = keepalive | inferred program
+}

@@ -1,0 +1,61 @@
+system/dev.tend.e2e.launchd.cal = {
+	active count = 0
+	path = /Library/LaunchDaemons/dev.tend.e2e.launchd.cal.plist
+	type = LaunchDaemon
+	state = not running
+
+	program = /usr/bin/true
+	arguments = {
+		/usr/bin/true
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		XPC_SERVICE_NAME => dev.tend.e2e.launchd.cal
+	}
+
+	domain = system
+	minimum runtime = 10
+	exit timeout = 5
+	runs = 0
+	last exit code = (never exited)
+
+	event triggers = {
+		dev.tend.e2e.launchd.cal.268435472 => {
+			keepalive = 0
+			service = dev.tend.e2e.launchd.cal
+			stream = com.apple.launchd.calendarinterval
+			monitor = com.apple.UserEventAgent-System
+			descriptor = {
+				"Hour" => 4
+			}
+		}
+	}
+
+	event channels = {
+		"com.apple.launchd.calendarinterval" = {
+			port = 0x0
+			active = 0
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 1
+		}
+	}
+
+	spawn type = daemon (3)
+	jetsam priority = 40
+	jetsam memory limit (active) = (unlimited)
+	jetsam memory limit (inactive) = (unlimited)
+	jetsamproperties category = daemon
+	jetsam thread limit = 32
+	cpumon = default
+	job state = uninitialized
+	sanitizer flags = 0x0
+
+	properties = inferred program
+}

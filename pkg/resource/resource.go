@@ -304,21 +304,23 @@ type Batcher[S any] interface {
 	CreateBatch(c *Ctx, specs []*S) (n int, err error)
 }
 
-// Triggered is implemented by resource types with one trigger action: what
-// they do when a resource listed in their triggered_by changes, such as running
-// a command again.
+// Triggered is implemented by resource types whose one trigger action needs no
+// name: what they do when a resource listed in their triggered_by changes, such
+// as running a command again.
 type Triggered[S any] interface {
 	Trigger(c *Ctx, s *S) error
 }
 
-// MultiTriggered is implemented instead by types with several trigger actions,
-// such as reloading a service and restarting it.
+// NamedTriggers is implemented instead by types that name their trigger
+// actions: those with several, such as reloading a service and restarting it,
+// and one that a config calls the same as such a type's, as a service that can
+// only restart.
 //
 // TriggerActions declares them, the weakest first: each does everything that
 // those before it do. Of those that fire in one apply, only the last in this
 // order runs. Two of which neither covers the other cannot both be actions of
 // one type. Trigger runs the one with the name.
-type MultiTriggered[S any] interface {
+type NamedTriggers[S any] interface {
 	TriggerActions() []TriggerAction
 	Trigger(c *Ctx, s *S, action string) error
 }
@@ -577,7 +579,7 @@ type Type struct {
 	createBatch func(c *Ctx, specs []any) (int, error)
 	trigger     func(c *Ctx, spec any, action string) error
 	triggered   bool
-	// triggerActions is set for MultiTriggered types, retired for Retirer
+	// triggerActions is set for NamedTriggers types, retired for Retirer
 	// specs.
 	triggerActions []TriggerAction
 	retired        map[string]string
@@ -757,7 +759,7 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		t.triggered = true
 		t.trigger = func(c *Ctx, spec any, _ string) error { return tr.Trigger(c, spec.(*S)) }
 	}
-	if tr, ok := impl.(MultiTriggered[S]); ok {
+	if tr, ok := impl.(NamedTriggers[S]); ok {
 		t.triggered, t.triggerActions = true, tr.TriggerActions()
 		t.trigger = func(c *Ctx, spec any, action string) error { return tr.Trigger(c, spec.(*S), action) }
 		if err := CheckTriggerActions(t.SpecType, t.triggerActions); err != nil {
