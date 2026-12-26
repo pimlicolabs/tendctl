@@ -1,6 +1,6 @@
 ---
 title: Macs
-description: Manage a Mac, your own or one you reach over SSH, with its files, settings and services.
+description: Manage a Mac, your own or one you reach over SSH, with its files, Homebrew packages, settings and services.
 ---
 
 tend manages a Mac as it manages a Linux host: you plan, you apply, and what leaves
@@ -179,8 +179,12 @@ On Linux and macOS:
   differs.
 - Git: `git_config`, `git_repo`, `git_bare_repo`.
 - Commands: `exec`.
+- Language packages: `python_venv`, `pip_package`, `pipx_package`, `uv_tool`,
+  `uv_python`, `npm_package`, `pnpm_package`, `gem_package`, `cargo_package`,
+  `go_package`.
 
-On macOS alone: `macos_default` and `launchd_service`.
+On macOS alone: `brew_package`, `brew_cask`, `brew_tap`, `homebrew`, `macos_default` and
+`launchd_service`.
 
 The rest are Linux's. On a Mac the plan refuses them, and says what to write:
 
@@ -281,6 +285,79 @@ The same goes for `git_repo`: with `user` it uses Homebrew's git if you have one
 without it Apple's. A command that names a full path, such as `/opt/homebrew/bin/go`,
 runs it also as root. That is your choice then. [How it
 works](/docs/how-it-works/#the-environment-commands-run-in) has the whole rule.
+
+## Homebrew packages
+
+tend uses the Homebrew that is on the Mac, and does not install it: do that first, as
+[brew.sh](https://brew.sh) says. It runs `brew` as the user who owns Homebrew, so these
+types take no `user`:
+
+```hcl
+brew_package "tools" {
+  for_each = toset(["jq", "ripgrep", "uv"])
+  name     = each.key
+}
+
+brew_cask "apps" {
+  for_each = toset(["firefox", "ghostty"])
+  name     = each.key
+}
+
+brew_tap "hashicorp" {
+  name = "hashicorp/tap"
+}
+
+brew_package "terraform" {
+  name       = "hashicorp/tap/terraform"
+  depends_on = [brew_tap.hashicorp]
+}
+```
+
+- **Any version is fine.** tend does not upgrade what is there, and an upgrade by you or
+  by the app itself is no drift. `hold = true` pins a formula, as `brew pin` does.
+- **An app you installed by hand** is adopted when it updates itself or has the cask's
+  version. Otherwise the apply says to update or remove it first.
+- **A cask whose installer wants your password** fails, since tend has none to give.
+  Install that one in a terminal, with `brew install --cask`, and apply again.
+- **Removing a cask** removes the app, and leaves your settings and data.
+
+To see what is installed but in no config, add one
+[`homebrew`](/docs/reference/resources/homebrew/) resource:
+
+```hcl
+homebrew "mac" {}
+```
+
+The plan then ends with what you may have forgotten:
+
+```text
+Notes:
+  homebrew.mac: no resource declares cmake, node, pnpm; purge_unmanaged = true would remove what is listed here
+```
+
+With `purge_unmanaged = true`, an apply uninstalls what the plan listed. Read that list
+well: a program that you need and never declared is on it too.
+
+### Tools for a language
+
+`uv_tool`, `npm_package` and the like need their tool first, and on a Mac that is
+Homebrew's. So set `user`, and depend on the formula:
+
+```hcl
+brew_package "uv" {
+  name = "uv"
+}
+
+uv_tool "ruff" {
+  name       = "ruff"
+  user       = host.user
+  depends_on = [brew_package.uv]
+}
+```
+
+The commands go in `~/.local/bin`, which is not on a Mac's `PATH`: the `.zshrc` above
+adds it. [Packages](/docs/guides/packages/#python-nodejs-ruby-rust-and-go) has more on
+these types.
 
 ## Links in your home
 
