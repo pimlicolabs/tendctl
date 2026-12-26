@@ -91,6 +91,9 @@ To make a test run on both, give it `anyHost.andMac()` and look for what a Mac d
 `h.sh` and undos refuse to remove, move or `chmod` a path on the Mac without `tend` in it, or one
 in a variable, and to delete a user that is not `tend-...`. That catches slips, not everything:
 nothing in a test may touch the login user, the network, `sudo` or what Homebrew has installed.
+A test of Homebrew starts with `brewSetup` ([brew_test.go](brew_test.go)): it makes a tap of
+small packages, `b.brew` runs brew on those alone, and the test fails when anything else of
+Homebrew's changed.
 `h.reboot`, `h.daemon` and `h.install` are for Linux.
 
 ```sh
