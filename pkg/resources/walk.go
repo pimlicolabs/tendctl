@@ -294,20 +294,51 @@ func (e *entry) refuseHardLinks(f *os.File) error {
 	if e.shared == "" {
 		return nil
 	}
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	return refuseHardLinks(fi, e.path, e.shared)
+	return refuseHardLinks(f, e.path, e.shared, e.lstat)
 }
 
-// refuseHardLinks is an error when the file fi, at path, has other hard
-// links; who says who besides root could have made them.
-func refuseHardLinks(fi fs.FileInfo, path, who string) error {
-	if n := statOf(fi).Nlink; fi.Mode().IsRegular() && n > 1 {
+// refuseHardLinks is an error when the regular file f, open at path, has other
+// hard links; who says who besides root could have made them, and look is
+// statThere's.
+func refuseHardLinks(f *os.File, path, who string, look func() (fs.FileInfo, error)) error {
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return err
+	}
+	if fi, err = statThere(f, path, look); err != nil {
+		return err
+	}
+	if n := statOf(fi).Nlink; n > 1 {
 		return fmt.Errorf("%s has %d hard links, and not only root could have made them (%s), so it can be a file from elsewhere: tend, which runs as root, does not touch it; put a copy in its place", path, n, who)
 	}
 	return nil
+}
+
+// statThere describes the open file f while it is at path, where look finds what
+// is there by now, or nothing (nil, or isGone). The number of links that f alone
+// tells says nothing: a user can drop theirs once tend has opened a file of
+// root's, which then has one link again. Nor does look alone: the system finds the
+// name first and counts then. So nothing may have changed since f was looked at,
+// which the time of the last change tells. Linux tells that time in steps of some
+// milliseconds: there fs.protected_hardlinks keeps users from linking such a file.
+func statThere(f *os.File, path string, look func() (fs.FileInfo, error)) (fs.FileInfo, error) {
+	for range 100 {
+		was, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		is, err := look()
+		if err != nil && !isGone(err) {
+			return nil, err
+		}
+		if err != nil || is == nil || statOf(is).Dev != statOf(was).Dev || statOf(is).Ino != statOf(was).Ino {
+			return nil, fmt.Errorf("%s was replaced while tend looked at it", path)
+		}
+		if statOf(is) == statOf(was) {
+			return is, nil
+		}
+	}
+	return nil, fmt.Errorf("%s keeps changing while tend looks at it", path)
 }
 
 // peek is open whatever other hard links a file has: only for what says
@@ -447,7 +478,7 @@ func (e *entry) openLink() (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	fi, err := f.Stat()
+	fi, err := statThere(f, e.path, e.lstat)
 	if err == nil && (statOf(fi).Nlink != 1 || int(statOf(fi).Uid) != os.Geteuid()) {
 		err = fmt.Errorf("%s was replaced while tend made it", e.path)
 	}

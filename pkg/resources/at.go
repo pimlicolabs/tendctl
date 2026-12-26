@@ -192,15 +192,16 @@ func (i *entryInfo) Mode() fs.FileMode {
 
 // inodeStat is what a stat says that fs.FileInfo does not.
 type inodeStat struct {
-	Ino, Nlink uint64
-	Uid, Gid   uint32
+	Dev, Ino, Nlink uint64
+	Uid, Gid        uint32
+	Changed         time.Time // the inode last, such as its number of links
 }
 
 // statOf is what fi, of os or of entry.lstat, says of the inode.
 func statOf(fi fs.FileInfo) inodeStat {
 	if st, ok := fi.Sys().(*unix.Stat_t); ok {
-		return inodeStat{Ino: st.Ino, Nlink: uint64(st.Nlink), Uid: st.Uid, Gid: st.Gid}
+		return inodeStat{Dev: uint64(st.Dev), Ino: st.Ino, Nlink: uint64(st.Nlink), Uid: st.Uid, Gid: st.Gid, Changed: time.Unix(st.Ctim.Unix())}
 	}
 	st := fi.Sys().(*syscall.Stat_t)
-	return inodeStat{Ino: st.Ino, Nlink: uint64(st.Nlink), Uid: st.Uid, Gid: st.Gid}
+	return inodeStat{Dev: uint64(st.Dev), Ino: st.Ino, Nlink: uint64(st.Nlink), Uid: st.Uid, Gid: st.Gid, Changed: changeTime(st)}
 }

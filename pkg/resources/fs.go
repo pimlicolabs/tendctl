@@ -456,13 +456,14 @@ type treeEntry struct {
 	denied bool
 }
 
-// treeEntryOf is the entry at path in parent that is open as f.
+// treeEntryOf is the entry at path in parent that is open as f, and still there.
 func treeEntryOf(f *os.File, path string, parent treeDir) (treeEntry, error) {
 	e := treeEntry{path: path, parent: parent, f: f}
-	if err := unix.Fstat(int(f.Fd()), &e.stat); err != nil {
-		return e, &fs.PathError{Op: "fstat", Path: path, Err: err}
+	fi, err := statThere(f, path, (&entry{dir: parent.f, name: filepath.Base(path), path: path}).lstat)
+	if err != nil {
+		return e, err
 	}
-	var err error
+	e.stat = *fi.Sys().(*unix.Stat_t)
 	e.denied, err = aclDeniesRead(f)
 	return e, err
 }

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -51,6 +52,9 @@ func setModTime(f *os.File, t time.Time) error {
 	}
 	return nil
 }
+
+// changeTime is when the inode was last changed.
+func changeTime(st *syscall.Stat_t) time.Time { return time.Unix(st.Ctimespec.Unix()) }
 
 // mountID is the ID of the mount that f was opened on. macOS mounts a file
 // system in one place, so the device tells.
