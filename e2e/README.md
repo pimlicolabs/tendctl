@@ -82,6 +82,7 @@ To make a test run on both, give it `anyHost.andMac()` and look for what a Mac d
 | `/home/deploy`, `/root` | `h.home("deploy")`, `h.home("root")` |
 | `useradd`, `h.user("deploy")` | `h.user("tend-deploy")`: on the Mac the name must start with `tend-` |
 | `su -s`, `runuser` | `h.as("tend-deploy", "id")` |
+| `h.routes()["ssh"]`, a user whose `sudo` asks for a password | `h.adminRoute("tend-sudo")`, on the Mac alone |
 | the group `root`, or one of the user's own name | `h.group("root")` is `wheel` on the Mac, `h.group("tend-deploy")` is `staff` |
 | the users `mail` and `bin` | `_lp` and `_www`, users and groups; `daemon` is on both |
 | `setfacl`, `getfacl` | `h.allow(path, inherit)` lets daemon in, `h.acl(path)` shows it |

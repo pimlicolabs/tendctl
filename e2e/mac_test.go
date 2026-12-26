@@ -2,9 +2,11 @@ package e2e
 
 import (
 	"bytes"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -538,6 +540,97 @@ exec "made" {
 			t.Fatal("not undone")
 		}
 	})
+}
+
+// TestMacSudoPassword reaches the Mac as most people do: as an admin whose sudo
+// asks for a password, with the login shell that macOS gives and with fish.
+func TestMacSudoPassword(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		h.macTool("fish", "fish")
+		r := h.adminRoute("tend-sudo")
+		dir := h.scratch("sudo")
+		cfg := h.config(`
+file "f" {
+  path    = "` + dir + `/f"
+  content = "it's ${host.user}'s\n"
+  owner   = host.user
+}
+exec "who" {
+  command = "id -un > ` + dir + `/who"
+  creates = "` + dir + `/who"
+  undo    = "rm ` + dir + `/who"
+}`)
+		run := func(t *testing.T, password string, want int, args ...string) string {
+			t.Helper()
+			out, stderr, code := tend(t, []string{"TEND_SUDO_PASSWORD=" + password}, slices.Concat(args, r.flags)...)
+			if code != want || password != "" && strings.Contains(out+stderr, password) {
+				t.Fatalf("%q: exit %d, want %d, and no password in: %s%s", args, code, want, out, stderr)
+			}
+			return out + stderr
+		}
+		for _, shell := range []string{"/bin/zsh", "/opt/homebrew/bin/fish"} {
+			t.Run(path.Base(shell), func(t *testing.T) {
+				sub := *h
+				sub.t = t
+				sub.sh("dscl . -create /Users/tend-sudo UserShell " + shell + " && dscacheutil -flushcache")
+				if got := sub.overSSH(r, "echo $SHELL"); got != shell+"\n" {
+					t.Fatalf("login shell %q, want %s", got, shell)
+				}
+				has(t, run(t, r.password, 0, "plan", "-c", cfg), "+ file.f ("+dir+"/f)", "Plan: 2 to create.")
+				run(t, r.password, 0, "apply", "-y", "-c", cfg)
+				if got := sub.sh("cat " + dir + "/f " + dir + "/who; stat -c %U " + dir + "/f"); got != "it's tend-sudo's\nroot\ntend-sudo\n" {
+					t.Fatalf("applied: %q", got)
+				}
+				has(t, run(t, r.password, 0, "plan", "--detailed-exitcode", "-c", cfg), "No changes")
+				has(t, run(t, "tend-wrong", 1, "plan", "-c", cfg), "Error: sudo on "+r.flags[1]+": exit status 1: ")
+				has(t, run(t, "", 1, "plan", "-c", cfg), "Error: sudo on "+r.flags[1]+" asks for a password: put it in TEND_SUDO_PASSWORD")
+				run(t, r.password, 0, "apply", "-y", "-c", h.config(""))
+				if sub.exists(dir+"/f") || sub.exists(dir+"/who") {
+					t.Fatal("not deleted")
+				}
+				if got := sub.sh("ls " + h.home("tend-sudo") + "/.cache/tend"); strings.Count(got, "\n") != 1 {
+					t.Errorf("more than the agent stays: %s", got)
+				}
+			})
+		}
+	})
+}
+
+// adminRoute makes an admin of the Mac, as a fixture, whose sudo asks for a
+// password, and returns the way in as that user, with a key of the test.
+func (h *host) adminRoute(name string) route {
+	h.t.Helper()
+	h.user(name)
+	password := "tend-" + rand.Text()
+	h.fixture("dscl . -passwd /Users/"+name+" "+password+" && dseditgroup -o edit -a "+name+" -t user admin",
+		"dseditgroup -o edit -d "+name+" -t user admin")
+	key := filepath.Join(h.t.TempDir(), "key")
+	if out, err := exec.Command("ssh-keygen", "-q", "-N", "", "-t", "ed25519", "-f", key).CombinedOutput(); err != nil {
+		h.t.Fatalf("ssh-keygen: %v: %s", err, out)
+	}
+	pub, err := os.ReadFile(key + ".pub")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.as(name, "mkdir -m 700 .ssh && echo "+quote(strings.TrimSpace(string(pub)))+" > .ssh/authorized_keys")
+	dest := os.Getenv("TEND_E2E_MAC")
+	r := sshRoute(name+"@"+dest[strings.LastIndex(dest, "@")+1:], password, []string{"-i", key})
+	for platform, file := range agentBinaries {
+		r.flags = append(r.flags, "--agent-binary", platform+"="+file)
+	}
+	return r
+}
+
+// overSSH runs a command in the login shell of the user of r, over a connection of
+// its own.
+func (h *host) overSSH(r route, command string) string {
+	h.t.Helper()
+	s := r.transport().(*target.SSH)
+	out, err := exec.Command("ssh", slices.Concat([]string{"-o", "BatchMode=yes"}, s.Options, []string{s.Destination, "--", command})...).Output()
+	if err != nil {
+		h.t.Fatalf("%s over SSH to %s: %v: %s", command, s, err, out)
+	}
+	return string(out)
 }
 
 // TestMacAfterAKilledTest: the next test starts on a Mac without anything of one
