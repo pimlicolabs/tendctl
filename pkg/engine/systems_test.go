@@ -91,6 +91,34 @@ func TestTypeOfAnotherSystem(t *testing.T) {
 	}
 }
 
+// A record whose type is nowhere stops the run before that, also here: only a tend
+// that knows the type can say what the removal of the others has to leave.
+func TestRecordOfNoSystem(t *testing.T) {
+	f := newFixture(t)
+	f.engine.Registry["newer"] = f.define("newer", everySystem...)
+	newer := res(t, "n", "k1", "v1")
+	newer.Type = "newer"
+	f.apply(newer)
+	delete(f.engine.Registry, "newer")
+	f.away()
+	there := res(t, "b", "k2", "v2")
+	there.Type = "away"
+	f.calls, f.reads = nil, 0
+
+	g := &graph.Graph{Resources: []graph.Resource{there}}
+	_, planned := f.engine.Plan(context.Background(), g)
+	_, applied := f.engine.Apply(context.Background(), g, nil)
+	_, imported := f.engine.Import(context.Background(), g, graph.Import{To: "away.b"})
+	for _, err := range []error{planned, applied, imported} {
+		if err == nil || !strings.HasPrefix(err.Error(), "newer.n: this tend has no resource type newer") {
+			t.Errorf("err = %v", err)
+		}
+	}
+	if len(f.calls) != 0 || f.reads != 0 {
+		t.Errorf("calls %v, %d reads", f.calls, f.reads)
+	}
+}
+
 // The when that the problem names settles it.
 func TestTypeOfAnotherSystemGuarded(t *testing.T) {
 	f := newFixture(t)
