@@ -261,6 +261,30 @@ func TestMacOSDefaultUnreadable(t *testing.T) {
 	})
 }
 
+// TestMacOSDefaultPurge: a directory that purges keeps the settings files.
+func TestMacOSDefaultPurge(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		dir := "/Library/Preferences/" + macDomain + "purge"
+		h.fixture("test ! -e "+dir, "rm -rf "+dir)
+		cfg := func(value int) *graph.Graph {
+			return h.graph(fmt.Sprintf(`
+directory "d" {
+  path            = %q
+  purge_unmanaged = true
+}
+`, dir) + macDefault("x", dir+"/app", fmt.Sprintf(`key = "k"; value = %d; depends_on = [directory.d]`, value)))
+		}
+		h.apply(cfg(1))
+		h.sh("touch " + dir + "/stray")
+		if got := summary(h.apply(cfg(2))); got != "directory.d:update macos_default.x:update" {
+			t.Errorf("got %s", got)
+		}
+		if got := h.sh("ls " + dir + " && defaults read " + dir + "/app k"); got != "app.plist\n2\n" {
+			t.Errorf("got %q", got)
+		}
+	})
+}
+
 // TestMacOSDefaultOfNewUser: the user and then their home are made in the same
 // apply, and once both are gone nothing is left to delete.
 func TestMacOSDefaultOfNewUser(t *testing.T) {
