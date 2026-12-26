@@ -12,6 +12,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,8 +33,8 @@ type Command struct {
 	Env   []string
 	Stdin string
 	// User runs the command as that user, with a clean environment: exactly
-	// HOME, USER, LOGNAME, PATH (hostenv.PathOf, in which Name is found too)
-	// and LC_ALL=C, then Env. The agent's other variables (SUDO_*, XDG_*,
+	// HOME, USER, LOGNAME, what hostenv.EnvOf gives (a PATH, in which Name is
+	// found too) and LC_ALL=C, then Env. The agent's other variables (SUDO_*, XDG_*,
 	// GOFLAGS...) are not passed.
 	// The switch is made only when the user's uid is not tend's own, so
 	// tend running as that user needs no privilege. Empty runs it as tend's
@@ -118,7 +119,7 @@ func (c *Ctx) command(cmd Command) (*exec.Cmd, error) {
 		if filepath.Base(cmd.Name) == cmd.Name {
 			p.Path, p.Err = hostenv.LookPath(cmd.Name, uid)
 		}
-		p.Env = userEnv(u.HomeDir, u.Username, hostenv.PathOf(uid), cmd.Env)
+		p.Env = userEnv(u.HomeDir, u.Username, hostenv.EnvOf(uid), cmd.Env)
 	}
 	if cmd.Stdin != "" {
 		p.Stdin = strings.NewReader(cmd.Stdin)
@@ -253,7 +254,7 @@ func (c *Ctx) runGroup(p *exec.Cmd, cmd Command, stdout, stderr *bytes.Buffer) e
 	} else if pipes[stderr], err = p.StderrPipe(); err != nil {
 		return err
 	}
-	if err := p.Start(); err != nil {
+	if err := start(p); err != nil {
 		return err
 	}
 	var readers sync.WaitGroup
@@ -334,8 +335,8 @@ func (c *Ctx) runGroup(p *exec.Cmd, cmd Command, stdout, stderr *bytes.Buffer) e
 // tend's own: switching to oneself needs nothing, and as another user than
 // root it would need a privilege tend lacks.
 //
-// macOS takes 16 groups for a process, and refuses more. A user who is in more
-// acts with the first 16, as under sudo -u there.
+// macOS takes 16 groups for a process, and refuses more. These are the first 16:
+// start sees to the others.
 func switchTo(u *user.User) (*syscall.SysProcAttr, error) {
 	uid, err := strconv.ParseUint(u.Uid, 10, 32)
 	if err != nil {
@@ -369,16 +370,10 @@ func switchTo(u *user.User) (*syscall.SysProcAttr, error) {
 }
 
 // userEnv is the whole environment of a command run as a user: HOME, USER,
-// LOGNAME, PATH and LC_ALL=C, then env, whose values win (os/exec keeps the
-// last of a repeated key).
-func userEnv(home, name, path string, env []string) []string {
-	return append([]string{
-		"HOME=" + home,
-		"USER=" + name,
-		"LOGNAME=" + name,
-		"PATH=" + path,
-		"LC_ALL=C",
-	}, env...)
+// LOGNAME, tools (hostenv.EnvOf) and LC_ALL=C, then env, whose values win
+// (os/exec keeps the last of a repeated key).
+func userEnv(home, name string, tools, env []string) []string {
+	return slices.Concat([]string{"HOME=" + home, "USER=" + name, "LOGNAME=" + name}, tools, []string{"LC_ALL=C"}, env)
 }
 
 // workDir is the directory a command starts in: dir when set; else, for a

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -898,6 +899,63 @@ removed {
 		if _, msg := load(t, Options{Dirs: []string{dir}, Facts: testFacts, Providers: testProviders(t)}); !strings.Contains(msg, want) {
 			t.Errorf("%s\ngot %q, want %q", config, msg, want)
 		}
+	}
+}
+
+// An attribute that takes any value keeps what the config gives it, and has it
+// for references.
+func TestAnyValue(t *testing.T) {
+	const block = "macos_default \"x\" {\n domain = \"d\"\n key = \"k\"\n value = %s\n}\n"
+	for value, want := range map[string]string{
+		`true`:                  `true`,
+		`"1"`:                   `"1"`,
+		`9007199254740991`:      `9007199254740991`,
+		`0.1`:                   `0.1`,
+		`[1, "a", [], {}]`:      `[1,"a",[],{}]`,
+		`{ b = true, a = 1.5 }`: `{"a":1.5,"b":true}`,
+		`toset(["b", "a"])`:     `["a","b"]`,
+		`host.user`:             `"dev"`,
+	} {
+		dir := write(t, map[string]string{"main.hcl": fmt.Sprintf(block, value) + "file \"f\" {\n path = \"/f\"\n content = jsonencode(macos_default.x.value)\n}"})
+		g, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts})
+		if errs != "" {
+			t.Errorf("%s: %v", value, errs)
+			continue
+		}
+		var spec struct{ Value, Content json.RawMessage }
+		if err := json.Unmarshal(resourceOf(t, g, "macos_default.x").Spec, &spec); err != nil || string(spec.Value) != want {
+			t.Errorf("%s: spec %s, want %s (%v)", value, spec.Value, want, err)
+		}
+		var content string
+		if err := json.Unmarshal(resourceOf(t, g, "file.f").Spec, &spec); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(spec.Content, &content); err != nil || content != want {
+			t.Errorf("%s: a reference gives %s, want %s (%v)", value, content, want, err)
+		}
+	}
+	for value, want := range map[string]string{
+		`null`:         "value: the value is null",
+		`{ a = null }`: "value: a is null",
+	} {
+		dir := write(t, map[string]string{"main.hcl": fmt.Sprintf(block, value)})
+		if _, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts}); !strings.Contains(errs, want) {
+			t.Errorf("%s: %v, want %s", value, errs, want)
+		}
+	}
+	// Without facts, host.user is not known.
+	dir := write(t, map[string]string{"main.hcl": fmt.Sprintf(block, `{ a = [host.user] }`)})
+	if _, errs := load(t, Options{Dirs: []string{dir}}); errs != "" {
+		t.Errorf("unknown: %v", errs)
+	}
+	// A secret in it hides the whole.
+	dir = write(t, map[string]string{"main.hcl": fmt.Sprintf(block, `{ a = sensitive("hunter-2") }`)})
+	g, errs := load(t, Options{Dirs: []string{dir}, Facts: testFacts})
+	if errs != "" {
+		t.Fatal(errs)
+	}
+	if r := resourceOf(t, g, "macos_default.x"); !slices.Equal(r.Sensitive, []string{"value"}) || !slices.Contains(r.Secrets, "hunter-2") {
+		t.Errorf("sensitive: %v %v", r.Sensitive, r.Secrets)
 	}
 }
 

@@ -38,7 +38,7 @@ type request struct {
 	// Settled is for update, and for trigger, which finds it in
 	// resource.Ctx.Ignored.
 	Settled map[string]any `json:"settled,omitempty"`
-	// Action is for trigger, of a type with several actions.
+	// Action is for trigger, of a type that names its actions.
 	Action string `json:"action,omitempty"`
 	// Specs is for check_removals, as in the state.
 	Specs []json.RawMessage `json:"specs,omitempty"`

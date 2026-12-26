@@ -10,7 +10,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -60,13 +59,13 @@ func loginUser() string {
 // macOS has no getent, and none of the shadow databases: its entries are
 // systemEntry's.
 func getentEntry(c *resource.Ctx, db, key string, fields int) (f []string, exists bool, err error) {
+	if !nss.HasGetent {
+		return systemEntry(db, key)
+	}
 	out, err := c.Exec("getent", db, key)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 2 {
 		return nil, false, nil
-	}
-	if runtime.GOOS == "darwin" && errors.Is(err, exec.ErrNotFound) {
-		return systemEntry(db, key)
 	}
 	if err != nil {
 		return nil, false, err

@@ -24,7 +24,7 @@ import (
 // PythonVenvSpec is a Python virtual environment.
 type PythonVenvSpec struct {
 	Path               string `hcl:"path" json:"path" doc:"Absolute path of the environment, such as \"/opt/app/venv\". Its parent directory must exist, and with user \"root\" be one that no other user can change."`
-	Python             string `hcl:"python,optional" json:"python" doc:"Interpreter to build it with, run as user: a command in PATH, such as \"python3.12\", or an absolute path, such as \"/usr/local/bin/python3.12\" from a uv_python. On the Debian family its venv module is the python3-venv package (python3.X-venv for another version). On a Mac python3 is Homebrew's for a user when it is installed, else Apple's, which root always gets. Default \"python3\"."`
+	Python             string `hcl:"python,optional" json:"python" doc:"Interpreter to build it with, run as user: a command in PATH, such as \"python3.12\", or an absolute path, such as \"/usr/local/bin/python3.12\" from a uv_python. On the Debian family its venv module is the python3-venv package (python3.X-venv for another version). On a Mac python3 is Homebrew's for the user who installed Homebrew, once it has one, and Apple's for root and other users. Default \"python3\"."`
 	SystemSitePackages bool   `hcl:"system_site_packages,optional" json:"system_site_packages,omitempty" doc:"Let the environment import the packages installed for the interpreter itself, such as the distribution's python3-* packages, besides its own (include-system-site-packages in pyvenv.cfg)."`
 	User               string `hcl:"user,optional" json:"user" doc:"Owns the environment and everything in it: venv builds it, and pip_package runs pip in it, as this user. For root, its parent directory must be one that no other user can change, and tend leaves only root able to write in the environment's directory before building it. Default \"root\"."`
 }
@@ -631,7 +631,7 @@ func setSystemSite(r *os.Root, v bool) error {
 	if f == nil {
 		return fmt.Errorf("%s does not exist", path)
 	}
-	_, err = replaceFileIn(r, "pyvenv.cfg", path, f, nil, func(old []byte) ([]byte, error) {
+	_, err = replaceFileIn(r, "pyvenv.cfg", path, f, nil, nil, func(old []byte) ([]byte, error) {
 		return withSystemSite(old, v), nil
 	})
 	return err

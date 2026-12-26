@@ -61,7 +61,9 @@ type Remote struct {
 	sudo         bool   // sudo took SudoPassword
 }
 
-const remoteDir = "${HOME}/.cache/tend"
+// remoteDir is where tend's files are on the host, as a word of sh to which a name
+// can be added: a home can have spaces in it.
+const remoteDir = `"${HOME}"/.cache/tend`
 
 // prepare makes sure the agent binary is on the host.
 func (r *Remote) prepare(ctx context.Context) error {
@@ -170,7 +172,7 @@ func (r *Remote) Facts(ctx context.Context) (facts.Facts, error) {
 	}
 	// Facts are gathered as the login user, not root: host.user is the
 	// person's account.
-	m, err := r.agent(ctx, r.bin+" agent facts", "", nil)
+	m, err := r.agent(ctx, r.bin+" agent facts", "", func(m *agent.Message) bool { return m.Facts != nil }, nil)
 	if err != nil {
 		return facts.Facts{}, err
 	}
@@ -265,7 +267,11 @@ func (r *Remote) run(ctx context.Context, command string, in agent.Input, onEven
 	default:
 		cmd = "sudo -n " + cmd
 	}
-	m, err := r.agent(ctx, cmd, password, onEvent)
+	answers := func(m *agent.Message) bool { return m.Plan != nil }
+	if command == "import" {
+		answers = func(m *agent.Message) bool { return m.Imported != nil }
+	}
+	m, err := r.agent(ctx, cmd, password, answers, onEvent)
 	if err != nil {
 		if command == "apply" && errors.Is(err, ErrUnreachable) {
 			err = fmt.Errorf("%w\nThe apply stops on the host as well, once the host notices: what it does until then is recorded, and the next apply goes on from there", err)
@@ -285,12 +291,14 @@ const sudoPassword = "sudo -k -S -p '' "
 var stopTimeout = 30 * time.Second
 
 // agent runs an agent command, forwards its events and returns its final
-// message. password, unless empty, is for the sudo that command starts with.
+// message: an error, or what answers accepts. Anything else on the host can print
+// a line of JSON too. password, unless empty, is for the sudo that command starts
+// with.
 //
 // When ctx ends, the agent is told to stop by the end of its input, and its
 // answer says how far it came. The answer also counts when it is that the
 // command was done.
-func (r *Remote) agent(ctx context.Context, command, password string, onEvent func(engine.Event)) (*agent.Message, error) {
+func (r *Remote) agent(ctx context.Context, command, password string, answers func(*agent.Message) bool, onEvent func(engine.Event)) (*agent.Message, error) {
 	// Pipes of the operating system, which the client gets as they are: with
 	// a reader or a writer in between, the client would be waited for until
 	// that ends too, and the end of tend itself would not close them.
@@ -341,7 +349,7 @@ func (r *Remote) agent(ctx context.Context, command, password string, onEvent fu
 			}
 			continue
 		}
-		if m.Plan != nil || m.Facts != nil || m.Imported != nil || m.Error != "" {
+		if m.Error != "" || answers(&m) {
 			last = &m
 		}
 	}

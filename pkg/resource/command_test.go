@@ -145,13 +145,13 @@ func TestOutput(t *testing.T) {
 }
 
 func TestUserEnv(t *testing.T) {
-	got := userEnv("/home/dev", "dev", "/usr/bin:/bin", []string{"X=1", "PATH=/opt/bin"})
+	got := userEnv("/home/dev", "dev", []string{"PATH=/usr/bin:/bin"}, []string{"X=1", "PATH=/opt/bin"})
 	want := []string{"HOME=/home/dev", "USER=dev", "LOGNAME=dev", "PATH=/usr/bin:/bin", "LC_ALL=C", "X=1", "PATH=/opt/bin"}
 	if !slices.Equal(got, want) {
 		t.Errorf("userEnv = %q, want %q", got, want)
 	}
 	want = []string{"HOME=/root", "USER=root", "LOGNAME=root", "PATH=/bin", "LC_ALL=C"}
-	if got := userEnv("/root", "root", "/bin", nil); !slices.Equal(got, want) {
+	if got := userEnv("/root", "root", []string{"PATH=/bin"}, nil); !slices.Equal(got, want) {
 		t.Errorf("userEnv without env = %q, want %q", got, want)
 	}
 }

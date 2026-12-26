@@ -23,11 +23,15 @@ type farm struct {
 	limit int
 	// refuse, when set, is asked before a host is made.
 	refuse func(made int) error
+	// silent is set when the Mac does not answer, from macAfter on.
+	silent   bool
+	macAfter time.Duration
 	// found is set when the hosts were there before the run.
 	found bool
 	// run is what a test does on a host; nil passes in a minute.
 	run func(ctx context.Context, h *fakeHost, test string) outcome
 
+	start time.Time
 	mu    sync.Mutex
 	hosts []*fakeHost
 	up    int
@@ -71,6 +75,12 @@ func (h *fakeHost) name() string { return h.id }
 func (h *fakeHost) ours() bool { return !h.found }
 
 func (h *fakeHost) boot(ctx context.Context) error {
+	if h.pool == macImage && h.farm.silent {
+		time.Sleep(200 * time.Millisecond)
+		if h.farm.macAfter == 0 || time.Since(h.farm.start) < h.farm.macAfter {
+			return errors.New("the Mac does not answer")
+		}
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -143,7 +153,7 @@ func testsNamed(n int) []test {
 // green as a full run, and what it printed.
 func play(t *testing.T, ctx context.Context, f *farm, tests []test, on []string, limit int) (r *run, stopped error, green bool, out string) {
 	t.Helper()
-	f.t = t
+	f.t, f.start = t, time.Now()
 	var printed, results bytes.Buffer
 	r = newRun(f, jobsFor(tests, on, test.runsOn, map[string]float64{}), limit, t.TempDir(), &printed, &results)
 	stopped = r.run(ctx)
@@ -308,6 +318,31 @@ func TestRunOnTheMac(t *testing.T) {
 			t.Error("the Mac does not boot for a run")
 		}
 	})
+}
+
+// A Mac that does not answer costs its own tests, and no other. One that comes back
+// soon costs none.
+func TestRunWithoutTheMac(t *testing.T) {
+	for back, want := range map[time.Duration]string{0: "6 passed, 3 failed", 3 * time.Minute: "9 passed, 0 failed"} {
+		synctest.Test(t, func(t *testing.T) {
+			f := &farm{silent: true, macAfter: back, run: func(context.Context, *fakeHost, string) outcome {
+				time.Sleep(4 * time.Minute)
+				return passed
+			}}
+			tests := testsNamed(6)
+			for i := range 3 {
+				tests = append(tests, test{name: fmt.Sprintf("TestMac%d", i), family: "macos", mac: true})
+			}
+			_, err, green, out := play(t, t.Context(), f, tests, []string{"debian-13", "mac"}, 88)
+			if err != nil || green != (back != 0) || !strings.Contains(out, want) {
+				t.Fatalf("back after %s: err %v, green %t\n%s", back, err, green, out)
+			}
+			if tried := strings.Count(out, "does not answer\n"); back == 0 && tried != errorLimit+3 { // and the three tests
+				t.Errorf("%d times:\n%s", tried, out)
+			}
+			t.Log(out)
+		})
+	}
 }
 
 // The rest of the queue does not wait until a test has failed twice.

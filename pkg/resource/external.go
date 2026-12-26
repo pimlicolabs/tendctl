@@ -35,7 +35,7 @@ type Operations interface {
 }
 
 // Traits are what a type does without a call: it has a trigger action
-// (Triggered) or several (MultiTriggered), what it no longer takes (Retirer),
+// (Triggered) or ones with names (NamedTriggers), what it no longer takes (Retirer),
 // and when its removal runs (DeleteBeforeReplace, DeleteLast).
 type Traits struct {
 	Triggerable         bool              `json:"triggerable"`

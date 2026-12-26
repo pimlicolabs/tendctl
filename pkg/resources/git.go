@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/user"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -109,7 +110,7 @@ func (e gitError) Error() string {
 
 // gitReason matches the lines gitError shows. ssh names a login it refuses as
 // git gave it, which can be user:password@host: that one is not shown.
-var gitReason = regexp.MustCompile(`^(?:(?:fatal|error|remote|ssh|kex_exchange_identification): ` +
+var gitReason = regexp.MustCompile(`^(?:(?:fatal|error|remote|ssh|kex_exchange_identification|xcrun): ` +
 	`|Host key verification failed|No \S+ host key is known for |Host key for |Received disconnect from |Unable to negotiate with |Connection (?:closed|reset|timed out)|Permission denied, |[^\s:@]+@[^\s@]+: Permission denied ` +
 	`|Cloning into '|Please (?:make sure|commit|move) |and the repository exists|Aborting)`)
 
@@ -219,9 +220,15 @@ func setGitConfig(c *resource.Ctx, user, key string, values []string) error {
 		}
 		fmt.Fprintf(&script, "s/%s/%s/\n", word, sedText.Replace(gitQuote(v)))
 	}
+	editor := "sed -i --follow-symlinks -f -"
+	if runtime.GOOS == "darwin" {
+		// It follows links, and keeps a copy of the file under a name that ends
+		// in what comes after -i: no copy when that is empty.
+		editor = "sed -i '' -f -"
+	}
 	_, err = c.Output(resource.Command{
 		Name: "git", Args: []string{"config", "--global", "--edit"}, User: user,
-		Env:   []string{"GIT_EDITOR=sed -i --follow-symlinks -f -"},
+		Env:   []string{"GIT_EDITOR=" + editor},
 		Stdin: script.String(),
 	})
 	if err != nil {

@@ -51,7 +51,7 @@ file_line "pass" {
 // other's: the plan of the one that is not sensitive finds the secret among
 // its lines, and shows its SHA-256.
 func TestHiddenFileLineMatchedByAnother(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-hidden-app.env"
 		fileLineFixture(h, path, "A=1\n")
 		g := h.graph(hiddenPass(path) + `
@@ -89,7 +89,7 @@ file_line "host" {
 // A resource that starts or stops hiding a file changes how the plans of the
 // others show it, and is no change of the file: nothing drifts.
 func TestHiddenFileAppearsAndLeaves(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-hidden-turns.env"
 		fileLineFixture(h, path, "PORT=1\nDB_PASSWORD=s3cret\n")
 		others := `
@@ -126,7 +126,7 @@ file_block "b" {
 			quiet("both", both)
 
 			// What was put in by hand meanwhile is the secret's neighbour.
-			h.sh("sed -i 's/^PORT=.*/PORT=s3cret/; s/^B=.*/B=s3cret/; $a MODE=s3cret' " + path)
+			h.sh("sed -i 's/^PORT=.*/PORT=s3cret/; s/^B=.*/B=s3cret/' " + path + " && echo MODE=s3cret >> " + path)
 			out := h.graph(others + leaves)
 			for what, g := range map[string]*graph.Graph{"changed by hand": both, "changed by hand, and the secret leaves": out} {
 				p := h.plan(g)
@@ -142,7 +142,7 @@ file_block "b" {
 			if got := h.sh("grep -c '^DB_PASSWORD=s3cret$' " + path); got != "1\n" {
 				t.Fatalf("the line did not stay: %q", got)
 			}
-			if got := h.sh("grep -rl s3cret /var/lib/tend || true"); got != "" {
+			if got := h.sh("grep -rl s3cret " + h.stateDir() + " || true"); got != "" {
 				t.Fatalf("the state still holds the secret: %q", got)
 			}
 			h.sh("sed -i '/^MODE=/d' " + path)
@@ -154,7 +154,7 @@ file_block "b" {
 // hides it, the plan that replaces or removes the old resource does not show
 // it either.
 func TestHiddenFileOldID(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		for _, tc := range []struct{ name, plain, hidden, removal string }{
 			{"line", `
   line = "DB_PASSWORD=s3cret"`, `
@@ -191,7 +191,7 @@ func TestHiddenFileOldID(t *testing.T) {
 // Errors quote no text of a hidden file: neither the text a regexp matched
 // nor what a validate command printed about it.
 func TestHiddenFileErrors(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-hidden-errors.env"
 		fileLineFixture(h, path, "A=1\nDB_PASSWORD=s3cret\n")
 		h.apply(h.graph(hiddenPass(path)))

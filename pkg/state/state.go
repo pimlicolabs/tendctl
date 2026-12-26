@@ -19,8 +19,10 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 )
 
-// DefaultDir is where state, the lock and type data live on a host.
-const DefaultDir = "/var/lib/tend"
+// DefaultDir is where state, the lock and type data live on a host. Only the
+// linker sets another: the e2e tests' tend for the Mac has one of its own
+// (e2e/mac.StateDir).
+var DefaultDir = "/var/lib/tend"
 
 // Version is the state format version. A different version is refused.
 const Version = 1

@@ -67,36 +67,44 @@ they are.
 
 One test runs there at a time: each takes the lock `~/.cache/tend-e2e/mac.lock` on your machine,
 which holds off other runs too. It finds a Mac on which tend manages nothing, and leaves it as it
-was, also when it fails: tend's own state there is put aside until the test ends. When a test is
-killed, the next one first removes what it left. Only tend's binary stays, in the user's
-`~/.cache/tend`.
+was, also when it fails. The tests' tend is built with a state directory of its own there,
+`h.stateDir()`, so what people apply with theirs is in `/var/lib/tend` and no test touches it. When
+a test is killed, the next one first removes what it left. Only tend's binary stays, in the user's
+`~/.cache/tend`. When the Mac does not answer for some minutes, its tests fail and the others go on.
 
 To make a test run on both, give it `anyHost.andMac()` and look for what a Mac does not have:
 
 | On Linux | For both |
 |---|---|
 | `/srv/tend-x`, `/opt/x`: the root directory of a Mac is sealed | `h.scratch("x")`: `/srv/tend-x`, and `/opt/tend-e2e/x` on the Mac |
+| `/var/lib/tend` | `h.stateDir()` |
 | `/etc/tend-x` | works: use it when the test is about such a path, with a fixture that removes it |
 | `/home/deploy`, `/root` | `h.home("deploy")`, `h.home("root")` |
 | `useradd`, `h.user("deploy")` | `h.user("tend-deploy")`: on the Mac the name must start with `tend-` |
 | `su -s`, `runuser` | `h.as("tend-deploy", "id")` |
-| the group `root`, or one of the user's own name | `wheel` for root, `staff` for a user: `h.sh("id -gn " + user)` |
-| `stat -c '%a %U'`, `sed -i` | the same: `h.sh` understands them on the Mac, stat with `%a %U %G %u %g %s %h %n %i %Y` |
-| `h.install("npm")` | `h.macTool("npm", "node")`: fails the test until a person has installed the formula there. `h.as` finds Homebrew's programs, `h.sh`, as root, does not |
+| the group `root`, or one of the user's own name | `h.group("root")` is `wheel` on the Mac, `h.group("tend-deploy")` is `staff` |
+| the users `mail` and `bin` | `_lp` and `_www`, users and groups; `daemon` is on both |
+| `setfacl`, `getfacl` | `h.allow(path, inherit)` lets daemon in, `h.acl(path)` shows it |
+| `h.installGit()`, `h.install("ca-certificates")` | the same: the Mac has them |
+| `stat -c '%a %U'`, `sed -i`, `find dir -printf '%P %m'` | the same: `h.sh` understands them on the Mac, stat with `%a %U %G %u %g %s %h %n %i %Y %Z`, find with one directory, `-printf` last and `%p %P %y %m %u %g %U %G %l %s %C@`. The commands of an exec do not have them |
+| `h.install("npm")` | `h.macTool("npm", "node")`: fails the test until a person has installed the formula there. `h.as` finds Homebrew's programs after the system's, `h.sh`, as root, does not |
 | a program for every user, in `/usr/local/bin` | not there: `mainScope(h)` of `language_test.go` is every user on Linux, and `tend-tester` on the Mac |
 | `getent`, `/proc`, `systemctl`, `chattr`, `setfattr` | no: ask `if h.mac` and check it another way, or leave the test on Linux |
 
 `/bin/sh` is an old bash there and the other tools are BSD's: no `mv -T`, `date -d`,
 `touch -d '1 day ago'` or `cp --option`. Paths in `/etc`, `/tmp` and `/var` go through a link to
-`/private`.
+`/private`, and what is made in a directory gets its group. `ssh -W` through the Mac's sshd works to
+`127.0.0.1`, not to a name.
 
 Run what a test installed for a user as that user (`h.as`, `s.run`): Python run as root leaves
 caches among their files, which the user cannot remove.
 
-`h.sh` and undos refuse to remove, move or `chmod` a path on the Mac without `tend` in it, or one
-in a variable, and to delete a user that is not `tend-...`. That catches slips, not everything:
+`h.sh`, `h.login` and undos refuse to remove, move or `chmod` a path on the Mac without `tend` in
+it, one in a variable or with a slash at its end, and a relative one unless `cd` and `&&` stand
+before it, or the line `cd <directory> || exit`, with which `h.as` starts in the user's home. They
+also refuse to change or delete a user that is not `tend-...`. That catches slips, not everything:
 nothing in a test may touch the login user, the network, `sudo` or what Homebrew has installed.
-`h.reboot`, `h.daemon` and `h.install` are for Linux.
+`h.reboot`, `h.daemon` and `h.absent`, and `h.install` of anything else, are for Linux.
 
 ```sh
 export TEND_E2E_MAC=my-mac

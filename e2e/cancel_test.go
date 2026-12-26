@@ -104,6 +104,9 @@ ssh-keygen -A >/dev/null && mkdir -p /run/sshd && rm -f /run/nologin && /usr/sbi
 // agents lists the agents that run on the host, and what they run.
 func (h *host) agents() string {
 	h.t.Helper()
+	if h.mac {
+		return strings.TrimSpace(h.sh(`ps -axo command= | grep -E '^[^ ]*/tend-[0-9a-f]+ agent|(^|[ /])sleep 47 *$' || true`))
+	}
 	return strings.TrimSpace(h.sh(`for p in /proc/[0-9]*; do tr '\0' ' ' < $p/cmdline 2>/dev/null; echo; done | grep -E '^[^ ]*/tend-[0-9a-f]+ agent|(^|[ /])sleep 47 *$' || true`))
 }
 
@@ -121,7 +124,7 @@ func (h *host) idle(within time.Duration) {
 	}
 }
 
-const cancelDir = "/srv/tend-cancel"
+const cancelDir = "/opt/tend-e2e/cancel"
 
 // cancelConfig makes a file, runs command for as long as it takes, and makes
 // another file.
@@ -150,7 +153,8 @@ const slowCommand = "sleep 47 && touch " + cancelDir + "/done"
 // the agent stops within seconds, what it had done is recorded, and the lock
 // is free, which every plan after it shows.
 func TestCancel(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
+		h.fixture("true", "rm -rf "+cancelDir)
 		for name, r := range h.routes() {
 			for _, stage := range []struct {
 				name string
@@ -172,7 +176,7 @@ func TestCancel(t *testing.T) {
 				t.Run(name+"/"+stage.name, func(t *testing.T) {
 					sub := *h
 					sub.t = t
-					sub.sh("rm -rf " + cancelDir + " && mkdir " + cancelDir)
+					sub.sh("rm -rf " + cancelDir + " && mkdir -p " + cancelDir)
 					defer func() {
 						sub.sh("rm -rf " + cancelDir)
 						// Nothing it recorded is on the host any more.
@@ -413,6 +417,14 @@ func cancelLost(t *testing.T, h *host, r route) {
 			time.Sleep(time.Second)
 			told = time.Now()
 			// The sshd process of the agent's connection.
+			if h.mac {
+				h.sh(`p=$(ps -axo pid=,command= | grep -E '^ *[0-9]+ [^ ]*/tend-[0-9a-f]+ agent apply' | awk '{ print $1; exit }')
+while [ "${p:-1}" -gt 1 ]; do
+  case $(ps -o command= -p $p) in sshd-session:*) kill -9 $p; exit 0;; esac
+  p=$(ps -o ppid= -p $p | tr -d ' ')
+done; echo "no sshd above an agent"; exit 1`)
+				return
+			}
 			h.sh(`for d in /proc/[0-9]*; do
   tr '\0' ' ' < $d/cmdline 2>/dev/null | grep -qE '^[^ ]*/tend-[0-9a-f]+ agent apply' || continue
   p=${d#/proc/}
@@ -442,7 +454,7 @@ func TestNetworkGone(t *testing.T) {
 		if h.root("command -v nft").Run() != nil {
 			h.install("nftables")
 		}
-		h.fixture("mkdir "+cancelDir, "rm -rf "+cancelDir)
+		h.fixture("mkdir -p "+cancelDir, "rm -rf "+cancelDir)
 
 		dest, password := os.Getenv("TEND_E2E_SSH"), os.Getenv("TEND_E2E_SUDO_PASSWORD")
 		opts := strings.Fields(os.Getenv("TEND_E2E_SSH_OPTIONS"))
@@ -566,14 +578,16 @@ func cancelCtrlC(t *testing.T, h *host, r route) {
 }
 
 // cancelJump: the jump host's ssh, which carries the connection, survives the
-// terminal's Ctrl-C too. The host is its own jump host here.
+// terminal's Ctrl-C too. The host is its own jump host here, and
+// goes to itself by 127.0.0.1: a Mac's sshd ends when it is to go to a name.
 func cancelJump(t *testing.T, h *host, r route) {
 	s, ok := r.transport().(*target.SSH)
 	if !ok {
 		t.Skip("docker exec has no jump host")
 	}
-	jump := "ProxyCommand=ssh -o BatchMode=yes " + strings.Join(s.Options, " ") + " -W %h:%p " + s.Destination
-	cancelCtrlC(t, h, sshRoute(s.Destination, r.password, append(slices.Clone(s.Options), "-o", jump)))
+	jump := "ProxyCommand=ssh -o BatchMode=yes " + strings.Join(s.Options, " ") + " -W 127.0.0.1:%p " + s.Destination
+	r.flags = append(slices.Clone(r.flags), "--ssh-option=-o", "--ssh-option="+jump)
+	cancelCtrlC(t, h, r)
 }
 
 // cancelTwice: tend waits for a command that does not end at an interrupt,

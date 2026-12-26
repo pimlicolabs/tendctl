@@ -1207,7 +1207,7 @@ pipx_package "t" {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := h.sh("grep -c s3cret /var/lib/tend/state.json || true"); got != "0\n" {
+		if got := h.sh("grep -c s3cret " + h.stateDir() + "/state.json || true"); got != "0\n" {
 			t.Fatalf("state holds the password")
 		}
 		noSecret("the adoption's logs", logs)

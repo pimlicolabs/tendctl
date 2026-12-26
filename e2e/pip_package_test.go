@@ -12,8 +12,8 @@ import (
 
 // pipPython makes sure the host has a Python with venv support, outside
 // tend, and returns its command: python3, or python3.12 on EL8, whose
-// python3 is 3.6 (pip 9). On the Mac python3 is Apple's for root, and
-// Homebrew's for a user.
+// python3 is 3.6 (pip 9). On the Mac python3 is Apple's, for root and
+// for a user who did not install Homebrew.
 func pipPython(h *host) string {
 	h.t.Helper()
 	if h.mac {
@@ -1097,7 +1097,7 @@ func TestPipPackageChangedWithItsVenv(t *testing.T) {
 		py := pipPython(h)
 		h.user("tend-tester")
 		const venv = "/opt/tend-pip-with-venv"
-		other := "/usr/bin/python3" // Apple's on the Mac, where py is Homebrew's
+		other := "/opt/homebrew/bin/python3" // on the Mac, where py is Apple's
 		if !h.mac {
 			other = "/opt/tend-other-python/python3"
 			h.fixture("mkdir /opt/tend-other-python && cp \"$(readlink -f \"$(command -v "+py+")\")\" "+other, "rm -rf "+venv+" /opt/tend-other-python")

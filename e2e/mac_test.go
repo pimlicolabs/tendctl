@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -21,22 +22,20 @@ const (
 	// macRoot holds the scratch directories of the tests on the Mac.
 	macRoot = "/opt/tend-e2e"
 	// macTest is there while a test runs on the Mac, and lets the next one clean
-	// up when that was killed. It holds the undos of the fixtures, each in a file,
-	// and the state that tend had before, or "none". With "began" in it, the state
-	// in macState is the test's.
-	macTest  = macRoot + "/.test"
-	macState = "/var/lib/tend"
+	// up when that was killed. It holds the undos of the fixtures, each in a file.
+	macTest = macRoot + "/.test"
 )
 
-// macTools let the tests' commands say "stat -c" and "sed -i" as on Linux, which
-// a Mac's own tools do not know. Of the formats of stat they know those that the
-// tests use and that say the same on both.
+// macTools let the tests' commands say "stat -c", "sed -i" and "find -printf" as on
+// Linux, which a Mac's own tools do not know. Of the formats of stat and find they
+// know those that the tests use and that say the same on both; find's come last,
+// after one directory. The mode of a link means nothing, and is Linux's 777.
 const macTools = `stat() {
 	links=
 	case $1 in -L) links=-L; shift ;; -Lc) links=-L; shift; set -- -c "$@" ;; esac
 	[ "$1" = -c ] || { command stat $links "$@"; return; }
-	case $(printf %s "$2" | sed 's/%[aUGughisnY]//g') in *%*) echo "stat on the Mac: no format $2" >&2; return 1 ;; esac
-	format=$(printf %s "$2" | sed 's/%s/%z/g; s/%h/%l/g; s/%n/%N/g; s/%Y/%m/g; s/%U/%Su/g; s/%G/%Sg/g; s/%a/@%Mp%Lp/g')
+	case $(printf %s "$2" | sed 's/%[aUGughisnYZ]//g') in *%*) echo "stat on the Mac: no format $2" >&2; return 1 ;; esac
+	format=$(printf %s "$2" | sed 's/%s/%z/g; s/%h/%l/g; s/%n/%N/g; s/%Y/%m/g; s/%Z/%c/g; s/%U/%Su/g; s/%G/%Sg/g; s/%a/@%Mp%Lp/g')
 	shift 2
 	said=$(command stat $links -f "$format" "$@") || return
 	printf '%s\n' "$said" | command sed 's/@0\{0,1\}//g'
@@ -46,7 +45,25 @@ sed() {
 	shift
 	command sed -i '' "$@"
 }
+find() {
+	case " $* " in *" -printf "*) ;; *) command find "$@"; return ;; esac
+	command find "${@:1:$#-2}" -print0 | perl -0 -MTime::HiRes -e '
+		my ($top, $format) = @ARGV;
+		$format =~ s/\\n/\n/g; $format =~ s/\\0/\0/g;
+		while (my $p = <STDIN>) {
+			chomp $p;
+			my @s = Time::HiRes::lstat($p) or die "find on the Mac: $p: $!\n";
+			lstat $p;
+			my %is = (p => $p, P => substr($p, length $top) =~ s{^/}{}r, s => $s[7], l => (readlink $p) // "",
+				m => -l _ ? "777" : sprintf("%o", $s[2] & 07777), u => scalar getpwuid $s[4], g => scalar getgrgid $s[5],
+				U => $s[4], G => $s[5], "C@" => $s[10], y => -l _ ? "l" : -d _ ? "d" : -f _ ? "f" : -p _ ? "p" : -S _ ? "s" : "?");
+			print $format =~ s{%(C@|.)}{$is{$1} // die "find on the Mac: no format %$1\n"}ger;
+		}' "$1" "${@:$#}"
+}
 `
+
+// realState finds the state of the people who use the Mac.
+var realState = regexp.MustCompile(`/var/lib/tend($|[^A-Za-z0-9-])`)
 
 // newMacHost reaches the Mac in TEND_E2E_MAC (an ssh destination), as a user
 // whose sudo asks for no password. People use that Mac too: the test has it
@@ -62,15 +79,28 @@ func newMacHost(t *testing.T) *host {
 			Binary:    target.SelfBinary(agentBinaries),
 			Providers: providers,
 		},
-		login:  macSSH(t),
 		shared: true,
 		mac:    true,
 	}
-	h.root = func(command string) *exec.Cmd {
+	run := macSSH(t)
+	careful := func(command string) {
+		t.Helper()
 		if err := mac.Careful(command); err != nil {
 			t.Fatal(err)
 		}
-		return h.login("sudo -n -H /bin/sh -c " + quote(macTools+"cd / && "+command))
+		if realState.MatchString(command) {
+			t.Fatalf("%s: tend's state in a test on the Mac is in h.stateDir(), not in /var/lib/tend", command)
+		}
+	}
+	h.login = func(command string) *exec.Cmd {
+		t.Helper()
+		careful(command)
+		return run(command)
+	}
+	h.root = func(command string) *exec.Cmd {
+		t.Helper()
+		careful(command)
+		return run("sudo -n -H /bin/sh -c " + quote(macTools+"cd / && "+command))
 	}
 	t.Cleanup(func() { h.target.Close() })
 	h.beginMac()
@@ -79,8 +109,7 @@ func newMacHost(t *testing.T) *host {
 	return h
 }
 
-// beginMac removes what a test that was killed left on the Mac, and puts tend's
-// state there aside, so that the test starts without any.
+// beginMac removes what a test that was killed left on the Mac.
 func (h *host) beginMac() {
 	h.t.Helper()
 	if h.exists(macTest) {
@@ -91,8 +120,7 @@ func (h *host) beginMac() {
 		}
 	}
 	h.undo = nil
-	h.sh("umask 022 && mkdir -p " + macRoot + " && mkdir -m 700 " + macTest + ` &&
-if test -e ` + macState + `; then mv ` + macState + ` ` + macTest + `/state; else touch ` + macTest + `/none; fi && touch ` + macTest + `/began`)
+	h.sh("umask 022 && mkdir -p " + macRoot + " && mkdir -m 700 " + macTest)
 }
 
 // lockMac waits until no other test runs on the Mac, and keeps them off it until
@@ -156,15 +184,13 @@ func (h *host) keepUndo(undo string) {
 	h.sh(fmt.Sprintf("printf '%%s\\n' %s > %s/%03d", quote("cd / && "+undo), macTest, len(h.undo)))
 }
 
-// leaveMac removes what a test applied on the Mac, then its fixtures, and puts
-// back the state that tend had there.
+// leaveMac removes what a test applied on the Mac, then its fixtures and its
+// state.
 func (h *host) leaveMac() {
 	h.t.Helper()
 	// Deferred, as the first part ends the test when tend cannot run at all.
 	defer h.undoMac()
-	if h.exists(macTest + "/began") {
-		h.removeApplied()
-	}
+	h.removeApplied()
 }
 
 // undoMac runs the undos of the fixtures, the last one first. Apple's Python
@@ -175,9 +201,7 @@ func (h *host) undoMac() {
 for f in $(ls -r | grep '^[0-9]'); do
 	out=$(/bin/sh $f 2>&1) || echo "$(cat $f): $out"
 done
-rm -f began
-if test -e state; then rm -rf ` + macState + ` && mv state ` + macState + `; elif test -e none; then rm -rf ` + macState + `; fi
-cd / && rm -rf ` + macTest + `
+cd / && rm -rf ` + mac.StateDir + ` ` + macTest + `
 rm -rf /var/root/Library/Caches/com.apple.python/opt/tend-*
 rmdir ` + macRoot + ` 2>/dev/null || true`)
 	if err != nil {
@@ -198,11 +222,7 @@ func (h *host) macUser(name string) {
 	if h.root(record).Run() == nil || h.exists(home) {
 		h.t.Fatalf("user %s is on the Mac already, and is not this test's", name)
 	}
-	// macOS deletes a user only for a process with Full Disk Access, which can
-	// also read this file. The Mac's own SSH server has it, Tailscale's not.
-	if h.root("head -c 1 '/Library/Application Support/com.apple.TCC/TCC.db' >/dev/null").Run() != nil {
-		h.t.Skipf("%s cannot delete users again: it has no Full Disk Access on the Mac", os.Getenv("TEND_E2E_MAC"))
-	}
+	h.canDeleteUsers()
 	// macOS shares the user's Public folder, and can leave the group of that,
 	// which every user is in.
 	const group = `com\.apple\.sharepoint\.group\.[0-9]*`
@@ -210,6 +230,16 @@ func (h *host) macUser(name string) {
 		"sysadminctl -deleteUser "+name+`; for g in $(dscl . -list /Groups RealName | sed -n 's/^\(`+group+`\) *`+name+`[^ ]* Public Folder$/\1/p'); do
 	dseditgroup -o delete $g
 done; ! `+record+" && test ! -e "+home)
+}
+
+// canDeleteUsers skips a test that makes a user on the Mac when it could not delete
+// them again. macOS does that only for a process with Full Disk Access, which can
+// also read this file. The Mac's own SSH server has it, Tailscale's not.
+func (h *host) canDeleteUsers() {
+	h.t.Helper()
+	if h.root("head -c 1 '/Library/Application Support/com.apple.TCC/TCC.db' >/dev/null").Run() != nil {
+		h.t.Skipf("%s cannot delete users again: it has no Full Disk Access on the Mac", os.Getenv("TEND_E2E_MAC"))
+	}
 }
 
 // macTool fails the test when a program of the Mac is not there, which a person
@@ -328,10 +358,51 @@ exec "user" {
 		check("over SSH")
 		h.apply(h.graph(""))
 
-		tend := h.macLocal(dir, "HOME=/nowhere LC_ALL=de_DE.UTF-8 LANGUAGE=de PATH=/opt/homebrew/bin:$PATH")
+		// A home whose git config is broken: git, which tend runs as itself here,
+		// fails when it reads that one. An exec says nothing of this, as its
+		// environment is made anew.
+		home := dir + "/home"
+		h.sh("mkdir " + home + " && echo '[broken' > " + home + "/.gitconfig && git init -q --bare " + dir + "/app.git")
+		if out, err := h.try("HOME=" + home + " git --git-dir=" + dir + "/app.git rev-parse"); err == nil {
+			t.Fatalf("git does not read the broken config: %s", out)
+		}
+		tend := h.macLocal(dir, "HOME="+home+" LC_ALL=de_DE.UTF-8 LANGUAGE=de PATH=/opt/homebrew/bin:$PATH")
 		tend(cfg, "apply --yes", "exec.user")
 		check("on the Mac")
 		tend("", "apply --yes", "exec.user")
+		tend(`git_bare_repo "app" { path = "`+dir+`/app.git" }`, "plan", "git_bare_repo.app")
+	})
+}
+
+// TestMacManyGroups: macOS keeps 16 groups for a process. A command of a user who
+// is in more can use them all, as after a login.
+func TestMacManyGroups(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		dir := h.scratch("groups")
+		const user = "tend-groups"
+		record := "dscl . -create /Users/" + user
+		h.fixture(record+" UniqueID 5970 && "+record+" PrimaryGroupID 20 && "+record+" UserShell /bin/sh && "+record+" NFSHomeDirectory /var/empty",
+			"dscl . -delete /Users/"+user)
+		var make, undo, want []string
+		for i := range 17 {
+			name, gid, file := fmt.Sprintf("%s-%d", user, i), 5970+i, fmt.Sprintf("%s/%d", dir, i)
+			make = append(make, fmt.Sprintf("dscl . -create /Groups/%s PrimaryGroupID %d && dscl . -append /Groups/%s GroupMembership %s", name, gid, name, user),
+				fmt.Sprintf("echo %d > %s && chown root:%d %s && chmod 640 %s", i, file, gid, file, file))
+			undo = append(undo, "dscl . -delete /Groups/"+name)
+			want = append(want, fmt.Sprint(i))
+		}
+		h.fixture(strings.Join(make, " && "), strings.Join(undo, "; "))
+		h.sh("touch " + dir + "/roots && chmod 640 " + dir + "/roots && mkdir -m 777 " + dir + "/out")
+		h.apply(h.graph(`
+exec "read" {
+  command = "cd ` + dir + ` && { cat $(seq 0 16); cat roots 2>/dev/null || echo not root; } > out/read"
+  creates = "` + dir + `/out/read"
+  undo    = "rm ` + dir + `/out/read"
+  user    = "` + user + `"
+}`))
+		if got := h.sh("cat " + dir + "/out/read"); got != strings.Join(want, "\n")+"\nnot root\n" {
+			t.Fatalf("read as the user: %q", got)
+		}
 	})
 }
 
@@ -375,16 +446,20 @@ func TestMacTools(t *testing.T) {
 			{"stat -c '%a %U:%G %s %h' f z", "4640 root:wheel 4 2\n0 daemon:staff 0 1\n"},
 			{"stat -c '%n %u %g' z", "z 1 20\n"},
 			{"stat -Lc %h l; stat -L -c %h l", "2\n2\n"},
-			{"[ $(stat -c %Y z) -lt 1000000000 ]", ""},
+			{"[ $(stat -c %Y z) -lt 1000000000 ] && [ $(stat -c %Z z) -gt 1000000000 ]", ""},
 			{"sed -i s/one/two/ g && cat g; ls", "two\nf\ng\nl\nz\n"},
 			{"echo x | sed -n s/x/y/p; echo a > f", "y\n"},
+			{"find . ! -name z -printf '%P %y %m %u %g -> %l\\n' | sort", " d 755 root wheel -> \nf f 4640 root wheel -> \ng f 4640 root wheel -> \nl l 777 root wheel -> f\n"},
+			{"find . -name z; find . -name f -printf '%p\\0' | tr '\\0' .", "./z\n./f."},
 		} {
 			if got := h.sh("cd " + dir + " && " + c[0]); got != c[1] {
 				t.Errorf("%s: %q, want %q", c[0], got, c[1])
 			}
 		}
-		if out, err := h.try("stat -c %C " + dir); err == nil {
-			t.Errorf("a format of Linux alone: %q", out)
+		for _, c := range []string{"stat -c %C " + dir, "find " + dir + " -printf %Z"} {
+			if out, err := h.try(c); err == nil {
+				t.Errorf("%s: a format of Linux alone: %q", c, out)
+			}
 		}
 	})
 }
@@ -462,7 +537,13 @@ exec "outside" {
   creates = "` + macRoot + `/killed-outside"
   undo    = "rm ` + macRoot + `/killed-outside"
 }`)
+		// What people apply there has a state of its own, which no test sees.
+		theirs := func() string { return h.sh("cd /var/lib && ls -lRT tend 2>&1 || true") }
+		before := theirs()
 		h.apply(g)
+		if after := theirs(); after != before || !h.exists(h.stateDir()) {
+			t.Fatalf("the test's state is in /var/lib/tend: %q, before %q", after, before)
+		}
 
 		h.beginMac()
 		if h.exists(dir) || h.exists(macRoot+"/killed-outside") || h.exists(h.home("tend-killed")) || h.root("id tend-killed").Run() == nil {

@@ -41,6 +41,7 @@ func Registry() resource.Registry {
 		GitBareRepo,
 		Exec,
 		SystemdService,
+		LaunchdService,
 		CronJob,
 		CronEnv,
 		SupervisorProgram,
@@ -58,5 +59,6 @@ func Registry() resource.Registry {
 		SELinuxBoolean,
 		SELinuxFileContext,
 		SELinuxPort,
+		MacOSDefault,
 	)
 }

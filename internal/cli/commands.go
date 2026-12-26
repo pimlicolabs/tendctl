@@ -236,6 +236,7 @@ func testCmd() *cobra.Command {
 		},
 	}
 	f.addConfig(cmd)
+	f.addAgentBinary(cmd)
 	f.addOne(cmd)
 	cmd.Flags().StringVar(&image, "image", "ubuntu:24.04", "container image to test in")
 	cmd.Flags().BoolVar(&keep, "keep", false, "keep the container afterwards")

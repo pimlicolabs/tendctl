@@ -92,11 +92,13 @@ this resource's trigger action runs, once, after all of them:
 - [`docker_image`](/docs/reference/resources/docker_image/) pulls or builds the
   image again.
 
-Two types have several trigger actions. They take an argument for each in place of
+Three types name their trigger actions. They take an argument for each in place of
 `triggered_by`:
 
 - [`systemd_service`](/docs/reference/resources/systemd_service/#trigger-actions)
   reloads the unit for `reloaded_by` and restarts it for `restarted_by`.
+- [`launchd_service`](/docs/reference/resources/launchd_service/#trigger-actions)
+  loads the job again for `restarted_by`.
 - [`supervisor_program`](/docs/reference/resources/supervisor_program/#trigger-actions)
   sends the program a signal for `signaled_by` and restarts it for `restarted_by`.
 
@@ -115,8 +117,8 @@ output of the module.
 ## `triggers`
 
 The same from the other side: the resources that a change to this one triggers.
-Every type takes it, but what it lists must have a trigger action. For a type with
-several, the action follows the resource. A module has none, so name an output of
+Every type takes it, but what it lists must have a trigger action. For a type that
+names its actions, the action follows the resource. A module has none, so name an output of
 it that is a resource, such as `module.caddy.service.reload`.
 
 ```hcl

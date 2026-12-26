@@ -13,12 +13,12 @@ import (
 
 // pvPython installs the host's Python with its venv module, outside tend.
 // It stays installed on a shared host. The Mac has two already: Apple's, which
-// root runs as python3, and Homebrew's, which a user runs.
+// root runs as python3, as does a user who did not install Homebrew, and Homebrew's.
 func pvPython(h *host) {
 	h.t.Helper()
 	switch {
 	case h.mac:
-		h.sh("/usr/bin/python3 -c ''") // Apple's, for root
+		h.sh("/usr/bin/python3 -c ''") // Apple's
 		h.macTool("python3", "python")
 	case h.family == "debian":
 		h.install("python3-venv")
@@ -369,7 +369,7 @@ func TestPythonVenvSwitchesPython(t *testing.T) {
 		alt := "python3.12"
 		switch {
 		case h.mac:
-			alt = "/usr/bin/python3" // Apple's; python3 is Homebrew's
+			alt = "/opt/homebrew/bin/python3" // python3 is Apple's, for who has no Homebrew of their own
 		case pvVersion(h, "python3", "tend-tester") == "3.12":
 			alt = "python3.14"
 		}

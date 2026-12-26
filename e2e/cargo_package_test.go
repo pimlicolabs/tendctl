@@ -1009,7 +1009,7 @@ cargo_package "t" {
 		}
 		apply(g)
 		cargoSays(h, s.bin, "2.0.0 base none")
-		if got := h.sh("grep -rl " + secret + " /var/lib/tend || true"); got != "" {
+		if got := h.sh("grep -rl " + secret + " " + h.stateDir() + " || true"); got != "" {
 			t.Errorf("the state keeps the token: %s", got)
 		}
 		apply(h.graph(removed("cargo_package.t", "delete")))

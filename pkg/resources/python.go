@@ -261,7 +261,7 @@ func checkApplePython(c *resource.Ctx, goos, python, user string) error {
 		return nil
 	}
 	// It names a directory that is gone too, as after an upgrade of macOS.
-	tools, err := c.Output(resource.Command{Name: "xcode-select", Args: []string{"-p"}})
+	tools, err := c.Output(resource.Command{Name: "xcode-select", Args: []string{"-p"}, User: user})
 	if _, none := errors.AsType[*exec.ExitError](err); none && !resource.Interrupted(err) {
 		return fmt.Errorf("%s: no Command Line Tools: %w", python, exec.ErrNotFound)
 	}
