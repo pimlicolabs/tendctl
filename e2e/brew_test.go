@@ -131,8 +131,9 @@ func brewSetup(h *host) *brewHost {
 		return "$(ls " + b.prefix + "/" + dir + " 2>/dev/null | grep -E '^(tend-[a-z]+|hello)$')"
 	}
 	brew := b.prefix + "/bin/brew "
-	h.fixture("true", run("f=\""+names("Cellar")+"\"; [ -z \"$f\" ] || "+brew+"uninstall --formula --force $f >/dev/null")+"\n"+
-		run("c=\""+names("Caskroom")+"\"; [ -z \"$c\" ] || "+brew+"uninstall --cask --force $c >/dev/null")+"\n"+
+	// The casks first: brew keeps the formulae that they need.
+	h.fixture("true", run("c=\""+names("Caskroom")+"\"; [ -z \"$c\" ] || "+brew+"uninstall --cask --force $c >/dev/null")+"\n"+
+		run("f=\""+names("Cellar")+"\"; [ -z \"$f\" ] || "+brew+"uninstall --formula --force $f >/dev/null")+"\n"+
 		"rm -rf /Applications/tend-*.app\n"+
 		run("test ! -d "+b.prefix+"/Library/Taps/tend/homebrew-e2e || { "+brew+"untrust --tap tend/e2e; "+brew+"untap --force tend/e2e; } >/dev/null 2>&1")+"\n"+
 		run(brew+"cleanup --prune=all hello >/dev/null 2>&1")+"\n"+
@@ -845,5 +846,212 @@ func TestBrewTapInUse(t *testing.T) {
 		b.wantCellar("")
 		b.wantCaskroom("")
 		b.wantTap("none")
+	})
+}
+
+// others declares everything that Homebrew has before the test installs
+// anything, by brew's own lists and not by tend's: a purge that a test applies
+// must find nothing by hand but the test's packages. Removing these resources
+// only forgets them.
+func (b *brewHost) others() string {
+	b.t.Helper()
+	list := func(args string) []string {
+		return strings.Fields(b.asSh(b.prefix + "/bin/brew " + args))
+	}
+	formulae := slices.Concat(list("leaves --installed-on-request"), list("list --formula --installed-on-request --full-name"))
+	// What the Mac's people and the way to the Mac cannot do without.
+	installed := list("list --formula")
+	for _, name := range []string{"tailscale", "go"} {
+		if slices.Contains(installed, name) {
+			formulae = append(formulae, name)
+		}
+	}
+	slices.Sort(formulae)
+	pinned := list("list --pinned")
+	var cfg strings.Builder
+	declare := func(typ string, names []string, more func(name string) string) {
+		for i, name := range names {
+			fmt.Fprintf(&cfg, "%s \"other%d\" {\n  name = %q\n  %s\n  lifecycle {\n    on_remove = \"forget\"\n  }\n}\n", typ, i, name, more(name))
+		}
+	}
+	none := func(string) string { return "" }
+	declare("brew_package", slices.Compact(formulae), func(name string) string {
+		return fmt.Sprintf("hold = %t", slices.Contains(pinned, name[strings.LastIndex(name, "/")+1:]))
+	})
+	declare("brew_cask", list("list --cask --full-name"), none)
+	declare("brew_tap", list("tap"), none)
+	return cfg.String()
+}
+
+// homebrewed is a homebrew resource.
+func homebrewed(more string) string { return "homebrew \"mac\" {\n  " + more + "\n}\n" }
+
+// careful plans cfg and fails the test unless the plan leaves alone what is not
+// the test's: such a package may only be adopted, as it is. Then it checks what
+// the plan does to the test's own packages, as "casks: a, formulae: b c" for
+// what is purged, applies this very plan, and checks that the host converged.
+// It returns what the plan notes.
+func (b *brewHost) careful(cfg, changes, purged string) []string {
+	b.t.Helper()
+	g := b.graph(cfg)
+	p := b.plan(g)
+	if err := p.Err(); err != nil {
+		b.t.Fatal(err)
+	}
+	var ours, lists []string
+	for _, c := range p.Changes {
+		switch {
+		case c.Type == "homebrew":
+			for _, d := range c.Diff {
+				names, ok := d.Old.([]any)
+				if !ok || d.New != nil {
+					b.t.Fatalf("homebrew would change %+v", d)
+				}
+				var list []string
+				for _, n := range names {
+					name := fmt.Sprint(n)
+					if !brewTest.MatchString(name) {
+						b.t.Fatalf("NOT APPLIED: the plan removes %s, which is not the test's", name)
+					}
+					list = append(list, name)
+				}
+				lists = append(lists, d.Attr+": "+strings.Join(list, " "))
+			}
+		case !brewTest.MatchString(c.ID):
+			if c.Action != engine.Create || !c.Adopt || len(c.Diff)+len(c.Takes) > 0 {
+				b.t.Fatalf("NOT APPLIED: the plan changes %s, which is not the test's: %+v", c.ID, c)
+			}
+		default:
+			ours = append(ours, c.Address+":"+string(c.Action))
+		}
+		for _, name := range c.Takes {
+			if !brewTest.MatchString(name) {
+				b.t.Fatalf("NOT APPLIED: the plan takes %s along, which is not the test's", name)
+			}
+		}
+	}
+	if got := strings.Join(ours, " "); got != changes {
+		b.t.Fatalf("NOT APPLIED: changes %q, want %q", got, changes)
+	}
+	if got := strings.Join(lists, ", "); got != purged {
+		b.t.Fatalf("NOT APPLIED: purges %q, want %q", got, purged)
+	}
+	if _, err := b.target.Apply(context.Background(), g, p, nil); err != nil {
+		b.t.Fatal(err)
+	}
+	if again := b.plan(g); !again.Empty() || again.HasDrift() {
+		b.t.Fatalf("not converged after apply: %+v", again)
+	}
+	var notes []string
+	for _, n := range p.Notes {
+		if n.Address != "homebrew.mac" {
+			b.t.Fatalf("a note of %s", n.Address)
+		}
+		notes = append(notes, n.Message)
+	}
+	return notes
+}
+
+func (b *brewHost) wantNotes(got []string, want ...string) {
+	b.t.Helper()
+	if !slices.Equal(got, want) {
+		b.t.Fatalf("notes:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// TestHomebrewNotes: without purge_unmanaged the plan says what is there by
+// hand, and an apply leaves it.
+func TestHomebrewNotes(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		b := brewSetup(h)
+		others := b.others()
+		list := others + homebrewed("")
+		b.wantNotes(b.careful(list, "", ""))
+
+		b.tapped()
+		b.brew("install", "--formula", "hello", "tend/e2e/tend-app")
+		b.brew("install", "--cask", "tend/e2e/tend-pair")
+		notes := []string{
+			"no resource declares hello, tend/e2e/tend-app, the cask tend/e2e/tend-pair; purge_unmanaged = true would remove what is listed here",
+			"no resource declares these, but a purge leaves them: the tap tend/e2e (the cask tend/e2e/tend-test is from it)",
+		}
+		b.wantNotes(b.careful(list, "", ""), notes...)
+		b.wantCellar("hello tend-app (tend-lib)")
+		b.wantCaskroom("tend-pair tend-test tend-pair.app tend-test.app")
+		b.wantTap(b.tap + " true")
+
+		// Declared or excluded, they are no longer noted.
+		b.wantNotes(b.careful(list+brewed("brew_package", "hello", "lifecycle {\n    on_remove = \"forget\"\n  }"), "brew_package.hello:create", ""),
+			"no resource declares tend/e2e/tend-app, the cask tend/e2e/tend-pair; purge_unmanaged = true would remove what is listed here", notes[1])
+		b.wantNotes(b.careful(others+homebrewed(`purge_exclude = ["hel*", "tend/*", "tend/e2e/*"]`), "brew_package.hello:forget", ""))
+		b.wantCellar("hello tend-app (tend-lib)")
+	})
+}
+
+// TestHomebrewLifecycle: a purge removes what a person installed, together
+// with what of it needs each other, and nothing that is declared.
+func TestHomebrewLifecycle(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		b := brewSetup(h)
+		others := b.others()
+		purge := others + homebrewed("purge_unmanaged = true")
+		b.wantNotes(b.careful(purge, "", ""))
+
+		b.tapped()
+		b.brew("install", "--formula", "hello", "tend/e2e/tend-app")
+		b.brew("install", "--cask", "tend/e2e/tend-pair", "tend/e2e/tend-needs")
+		if p := b.plan(b.graph(purge)); !p.HasDrift() {
+			t.Fatalf("no drift: %+v", p)
+		}
+		// Dependencies stay, and with them their tap.
+		stays := "no resource declares these, but a purge leaves them: the tap tend/e2e (the cask tend/e2e/tend-test is from it)"
+		b.wantNotes(b.careful(purge, "", "casks: tend/e2e/tend-needs tend/e2e/tend-pair, formulae: hello tend/e2e/tend-app"), stays)
+		b.wantCellar("(tend-lib)")
+		b.wantCaskroom("tend-test tend-test.app")
+		b.brew("uninstall", "--formula", "tend/e2e/tend-lib")
+		b.brew("uninstall", "--cask", "tend/e2e/tend-test")
+		b.wantNotes(b.careful(purge, "", "taps: tend/e2e"))
+		b.wantTap("none")
+
+		// Installed by hand once more, and left alone from now on.
+		b.brew("install", "--formula", "hello")
+		b.wantNotes(b.careful(others, "", ""))
+		b.wantCellar("hello")
+	})
+}
+
+// TestHomebrewKeeps: what a purge leaves on the host, and says so.
+func TestHomebrewKeeps(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		b := brewSetup(h)
+		others := b.others() + brewed("brew_tap", "tend/e2e", "")
+		b.tapped()
+		app := brewed("brew_package", "tend/e2e/tend-app", "")
+		purge := homebrewed("purge_unmanaged = true")
+		b.brew("install", "--formula", "hello", "tend/e2e/tend-lib")
+		b.brew("pin", "hello")
+		stays := func(what string) string { return "no resource declares these, but a purge leaves them: " + what }
+
+		// The config installs what needs one of them.
+		b.careful(others+app, "brew_tap.e2e:create brew_package.tend-app:create", "")
+		b.wantNotes(b.careful(others+app+purge, "", ""), stays("hello (pinned), tend/e2e/tend-lib (tend/e2e/tend-app needs it)"))
+		b.wantCellar("hello tend-app tend-lib")
+		b.brew("unpin", "hello")
+		b.wantNotes(b.careful(others+app+purge, "", "formulae: hello"), stays("tend/e2e/tend-lib (tend/e2e/tend-app needs it)"))
+		b.wantCellar("tend-app tend-lib")
+
+		// The package leaves the config: its own removal takes it, not the purge,
+		// and the next plan has what it needed.
+		g := b.graph(others + purge)
+		p := b.plan(g)
+		if got := summary(p); got != "brew_package.tend-app:delete" || p.HasDrift() {
+			t.Fatalf("NOT APPLIED: %s, %+v", got, p)
+		}
+		if _, err := b.target.Apply(t.Context(), g, p, nil); err != nil {
+			t.Fatal(err)
+		}
+		b.wantCellar("tend-lib")
+		b.wantNotes(b.careful(others+purge, "", "formulae: tend/e2e/tend-lib"))
+		b.wantCellar("")
 	})
 }

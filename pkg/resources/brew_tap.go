@@ -327,6 +327,12 @@ func (brewTapImpl) CheckRemovals(c *resource.Ctx, specs []*BrewTapSpec) ([]resou
 	for _, k := range casks {
 		going = append(going, k, caskNeeds+k)
 	}
+	// So is what homebrew purges.
+	purged := *resource.RunValue[homebrewObserved](c, homebrewPlanned)
+	going = slices.Concat(going, purged.Formulae, purged.Casks)
+	for _, k := range purged.Casks {
+		going = append(going, caskNeeds+k)
+	}
 	for i, s := range specs {
 		stay, unneeded := r.fromTap(s.Name, going)
 		if len(stay) > 0 {

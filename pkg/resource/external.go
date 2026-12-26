@@ -105,6 +105,7 @@ func (t *Type) CoreOnly() []string {
 		{"Batcher", t.createBatch != nil},
 		{"Matcher", t.match != nil},
 		{"Previewer", t.preview != nil},
+		{"Surveyor", t.survey != nil},
 		{"PathKeeper", t.managedPaths != nil},
 		{"FileOwner", t.ownedFiles != nil},
 		{"FileHider", t.hidesFile != nil},

@@ -25,6 +25,7 @@ func Registry() resource.Registry {
 		BrewTap,
 		BrewPackage,
 		BrewCask,
+		Homebrew,
 		PythonVenv,
 		PipPackage,
 		PipxPackage,

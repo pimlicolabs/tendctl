@@ -129,6 +129,10 @@ The plan also says what else a removal, or `absent`, takes along, under "takes a
 cannot go ahead, or that would take what the config has to decide about, fails
 the plan before anything changes.
 
+A plan can end with notes: what a resource saw that no apply changes, such as the packages
+that [`homebrew`](/docs/reference/resources/homebrew/) found and nothing in the config
+declares.
+
 ## Drift
 
 Every plan compares the host with what the last apply left. Differences are

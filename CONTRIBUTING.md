@@ -69,6 +69,8 @@ one of three kinds, which can depend on the spec:
   the plan needs an `on_remove` also for what tend created (`RemovalCheck.Loses`).
 - The plan says what a removal takes along or why it cannot go ahead (`RemovalChecker`).
   What stays because something needs it is logged.
+- A type that looks for what no resource declares, other than by path (`homebrew`), is a
+  `Surveyor`: the plan notes what stays, and a purge removes only what the plan listed.
 
 `absent = true` keeps a thing off the host. The spec is then a `Setting`: `Read` says it
 exists, and the observation whether the thing is there. Its return is drift, and removing

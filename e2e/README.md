@@ -101,6 +101,8 @@ nothing in a test may touch the login user, the network, `sudo` or what Homebrew
 A test of Homebrew starts with `brewSetup` ([brew_test.go](brew_test.go)): it makes a tap of
 small packages, `b.brew` runs brew on those alone, and the test fails when anything else of
 Homebrew's changed.
+One that purges declares all that was there with `b.others`, and applies only through `b.careful`,
+which first fails when the plan names a package that is not the test's.
 `h.reboot`, `h.daemon` and `h.absent`, and `h.install` of anything else, are for Linux.
 
 ```sh

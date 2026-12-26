@@ -33,7 +33,8 @@
     "items": [
       "reference/resources/brew_package",
       "reference/resources/brew_cask",
-      "reference/resources/brew_tap"
+      "reference/resources/brew_tap",
+      "reference/resources/homebrew"
     ]
   },
   {
