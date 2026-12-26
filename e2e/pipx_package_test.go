@@ -905,6 +905,61 @@ pipx_package "cow" {
 	})
 }
 
+// TestPipxPackageMacDefaultPython: without python, an application of a user who
+// did not install Homebrew runs on Homebrew's Python, where pipx injects nothing.
+// The error says to set python, and that moves the application, also to a Python
+// of the same version.
+func TestPipxPackageMacDefaultPython(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		pipxTool(h)
+		h.macTool("uv", "uv")
+		s := mainScope(h)
+		cow := func(extra string) *graph.Graph {
+			return h.graph(`
+pipx_package "cow" {
+  name = "pycowsay"` + s.attr() + extra + `
+}`)
+		}
+		if got := summary(h.apply(cow(""))); got != "pipx_package.cow:create" {
+			t.Fatalf("got %s", got)
+		}
+		venv := pipxVenv(s, "pycowsay")
+		python := func() string { return strings.TrimSpace(h.sh("realpath " + quote(venv+"/bin/python"))) }
+		if got := python(); !strings.HasPrefix(got, "/opt/homebrew/") {
+			t.Fatalf("it runs on %s", got)
+		}
+		owner := strings.TrimSpace(h.sh("stat -c %U " + python()))
+		// The same one by its path is no change.
+		version := pipxBuilt(h, venv)
+		if p := h.plan(cow("  python = \"/opt/homebrew/bin/python" + version + "\"")); !p.Empty() {
+			t.Fatalf("Homebrew's python by its path: %s", summary(p))
+		}
+		err := pipxApplyErr(h, cow(`  inject = ["six"]`))
+		if err == nil || !strings.Contains(err.Error(), owner+" owns the Python that pycowsay runs on: set python to one that tend-tester or root owns, such as a uv_python's") {
+			t.Fatalf("inject: %v", err)
+		}
+
+		// The user's own, of the same version.
+		dir := h.home("tend-tester") + "/tend-python-same"
+		h.as("tend-tester", "uv python install --quiet --no-bin --install-dir "+dir+" "+version)
+		own := strings.TrimSpace(h.sh("ls " + dir + "/cpython-" + version + ".*/bin/python" + version))
+		g := cow("  python = \"" + own + "\"\n  inject = [\"six\"]")
+		p := h.plan(g)
+		if summary(p) != "pipx_package.cow:update" {
+			t.Fatalf("plan: %s", summary(p))
+		}
+		if d, ok := pipxDiff(p.Changes[0].Diff, "python"); !ok || d.Old != version+" ("+owner+" owns it)" || d.New != version {
+			t.Fatalf("diff: %+v", p.Changes[0].Diff)
+		}
+		h.apply(g)
+		if got := python(); !strings.HasPrefix(got, dir+"/") {
+			t.Fatalf("it runs on %s, not on one in %s", got, dir)
+		}
+		pipxSix(h, venv)
+		h.apply(h.graph(""))
+	})
+}
+
 func TestPipxPackageErrors(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		pipxTool(h)

@@ -1334,3 +1334,33 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	}
 	remove(spec(PipxPackageSpec{Name: "other"}))
 }
+
+// TestPipxForeignPython: a Python that neither root nor the application's user
+// owns is told, and what to do when pipx refuses to inject on it.
+func TestPipxForeignPython(t *testing.T) {
+	me := os.Getuid()
+	if me == 0 {
+		t.Skip("root's files are nobody else's")
+	}
+	home := t.TempDir()
+	of := func(uid int) scope {
+		return scope{User: "dev", Owner: account{Name: "dev", UID: uid, Home: home}, Prefix: filepath.Join(home, ".local")}
+	}
+	python := filepath.Join(pipxVenv(of(me), "tool"), "bin", "python")
+	must(t, os.MkdirAll(filepath.Dir(python), 0o755))
+	must(t, os.WriteFile(python, nil, 0o755))
+	refused := errors.New("refused")
+	if got := pipxForeignError(refused, of(me), "tool"); got != refused {
+		t.Errorf("their own: %v", got)
+	}
+	want := "refused\n" + userName(uint32(me)) + " owns the Python that tool runs on: set python to one that dev or root owns, such as a uv_python's"
+	if got := pipxForeignError(refused, of(me+1), "tool"); got.Error() != want || !errors.Is(got, refused) {
+		t.Errorf("another user's: %v, want %s", got, want)
+	}
+	if got := foreignOwner(of(me+1), "/bin/sh"); got != "" {
+		t.Errorf("root's: %q", got)
+	}
+	if got := foreignOwner(of(me+1), filepath.Join(home, "gone")); got != "" {
+		t.Errorf("none: %q", got)
+	}
+}
