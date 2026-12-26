@@ -669,7 +669,7 @@ directory "config" {
 
 		// Another's empty directory is not cloned into, unless the same apply
 		// gives it to the user. Neither does root work in the user's.
-		h.sh("chown root:root " + app)
+		h.sh("chown root " + app)
 		if err := akApplyErr(h, h.graph(user+repo(""))); err == nil || !strings.Contains(err.Error(), app+" is empty, but belongs to root, and tend-git-app clones into it: give it to tend-git-app") {
 			t.Fatalf("err = %v", err)
 		}
