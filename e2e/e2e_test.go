@@ -29,6 +29,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/graph"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 	"github.com/pimlicolabs/tendctl/pkg/target"
 )
 
@@ -414,6 +415,14 @@ func (h *host) home(user string) string {
 		return "/Users/" + user
 	}
 	return "/home/" + user
+}
+
+// stateDir is where tend keeps its state on the host.
+func (h *host) stateDir() string {
+	if h.mac {
+		return mac.StateDir
+	}
+	return state.DefaultDir
 }
 
 // user makes a login user with a home directory, as a fixture. A mailbox that
@@ -1185,6 +1194,11 @@ exec "env" {
   creates = "/tmp/tend-local/env"
   undo    = "rm -f /tmp/tend-local/env"
 }
+file "checked" {
+  path     = "/tmp/tend-local/config/checked"
+  content  = "x"
+  validate = "echo \"$HOME|$LC_ALL|$${LANGUAGE-unset}|$PATH|$(umask)\" > /tmp/tend-local/own; true %s"
+}
 EOF`)
 		// The binary that found the host's facts.
 		h.sh(`tend=$(ls -t /root/.cache/tend/tend-* /home/*/.cache/tend/tend-* 2>/dev/null | head -n 1)
@@ -1194,6 +1208,12 @@ HOME=/nowhere LC_ALL=de_DE.UTF-8 LANGUAGE=de PATH=/usr/bin:/bin "$tend" apply -c
 		want := "C|unset|/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin|0022|/nowhere|" + login + ":" + strings.TrimSpace(h.sh("id -gn "+login))
 		if got := h.sh("cat /tmp/tend-local/env"); got != want {
 			t.Fatalf("environment: %q, want %q", got, want)
+		}
+		// What tend runs as itself has the environment of tend, where that of an
+		// exec is made anew.
+		want = h.home("root") + "|C|unset|/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin|0022\n"
+		if got := h.sh("cat /tmp/tend-local/own"); got != want {
+			t.Fatalf("tend's own environment: %q, want %q", got, want)
 		}
 	})
 }

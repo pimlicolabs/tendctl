@@ -13,7 +13,7 @@ func TestCareful(t *testing.T) {
 	for _, ok := range []string{
 		"cat /etc/hosts; ls /Users",
 		"rm -rf /opt/tend-e2e/x /Users/tend-op/.ssh",
-		"mkdir /opt/tend-e2e/x && cd /opt/tend-e2e/x && rm -r a b && mv c d; chmod 0700 c",
+		"mkdir /opt/tend-e2e/x && cd /opt/tend-e2e/x && rm -r a b && mv c d &&\n chmod 0700 c",
 		"rm -f '/opt/tend-e2e/a b' 2>/dev/null || true",
 		"echo rm -rf /Users >&2",
 		"echo 'rm /etc/hosts' > /opt/tend-e2e/script",
@@ -21,6 +21,10 @@ func TestCareful(t *testing.T) {
 		"find /etc -name hosts; find /opt/tend-e2e -type f -delete",
 		"sysadminctl -deleteUser tend-op 2>&1; dscl . -delete /Users/tend-op",
 		"su -l tend-op -c 'cd /opt/tend-e2e/x && rm f'",
+		"dscl . -create /Users/tend-op UniqueID 5900 && dscl . delete /Groups/tend-g; dscl . -read /Users/customer",
+		"rm -f /Library/LaunchDaemons/dev.tend.e2e.x.plist; find -x /opt/tend-e2e -name '*.bak' -delete",
+		"sudo -u tend-op rm /Users/tend-op/f; ls /Users | xargs echo; cd /opt/homebrew; ls",
+		"cat <<EOF > /opt/tend-e2e/x\nrm\nEOF",
 	} {
 		if err := Careful(ok); err != nil {
 			t.Errorf("%s: %v", ok, err)
@@ -50,6 +54,29 @@ func TestCareful(t *testing.T) {
 		"find /opt/homebrew -exec rm {} +",
 		"sysadminctl -deleteUser customer",
 		"dscl . -delete /Users/customer",
+		"dscl . delete /Users/customer",
+		"dscl . -create /Users/customer UserShell /bin/sh",
+		"dscl /Local/Default -delete /Groups/admin",
+		"cd /opt/tend-e2e/x; rm -rf *",
+		"cd /opt/tend-e2e/x\nrm -rf *",
+		"cd /opt/tend-e2e/x || rm -rf *",
+		"cd /opt/tend-e2e/x & rm -rf *",
+		"(cd /opt/tend-e2e/x && rm a); rm -rf Users",
+		"(cd /opt/tend-e2e/x && rm a) && rm -rf Users",
+		"rm -rf /opt/{tend-e2e,homebrew}",
+		"rm -rf /opt/tend-e2e/ *",
+		"rm -rf /opt/tend-e2e/link/",
+		"chown -R tend-op /opt/tend-e2e/link/",
+		"rm -rf /Users/customer/Library/Extended",
+		"find -x /Users -name '*.bak' -delete",
+		"find -name '*.bak' -delete",
+		"sudo -u tend-op rm -rf /Users/customer/Documents",
+		"nohup time rm -rf /opt/homebrew",
+		"bash -lc 'rm -rf /opt/homebrew'",
+		"eval 'rm -rf /opt/homebrew'",
+		"ls /opt/homebrew | xargs rm -rf",
+		"ls /opt/homebrew | xargs -n 1 rm -rf /opt/tend-e2e/x",
+		"brew uninstall tailscale",
 	} {
 		if Careful(bad) == nil {
 			t.Errorf("%s: not refused", bad)

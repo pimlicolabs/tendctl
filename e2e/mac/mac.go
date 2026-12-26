@@ -52,10 +52,16 @@ func Lock(ctx context.Context) (*os.File, error) {
 	}
 }
 
+// StateDir is where the tests' tend keeps its state on the Mac, instead of in
+// /var/lib/tend: what a person applies there is not in it, and no test removes
+// that.
+const StateDir = "/var/lib/tend-e2e"
+
 // binary is what Build names the tend it makes, after its platform.
 const binary = "tend-darwin-"
 
-// Build builds the tend of the checkout top for the Mac dest, in dir.
+// Build builds the tend of the checkout top for the Mac dest, in dir. Its state on
+// the Mac is in StateDir.
 func Build(ctx context.Context, top, dest, dir string) error {
 	out, err := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", dest, "uname -sm").CombinedOutput()
 	if err != nil {
@@ -70,7 +76,7 @@ func Build(ctx context.Context, top, dest, dir string) error {
 	default:
 		return fmt.Errorf("%s is no Mac: uname says %q", dest, said)
 	}
-	build := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(dir, binary+arch), "./cmd/tend")
+	build := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X github.com/pimlicolabs/tendctl/pkg/state.DefaultDir="+StateDir, "-o", filepath.Join(dir, binary+arch), "./cmd/tend")
 	build.Dir = top
 	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=darwin", "GOARCH="+arch)
 	if out, err := build.CombinedOutput(); err != nil {
