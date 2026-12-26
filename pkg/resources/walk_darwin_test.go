@@ -130,6 +130,8 @@ func TestDroppedHardLinkRace(t *testing.T) {
 	dir := strict(t)
 	mkTree(t, dir, "etc/secret", "etc/readable")
 	secret, readable, link := filepath.Join(dir, "etc/secret"), filepath.Join(dir, "etc/readable"), filepath.Join(dir, "etc/link")
+	// Its text is a pyvenv.cfg too, of which tend shows home.
+	must(t, os.WriteFile(secret, []byte("home = etc/secret\nversion = 3.12\n"), 0o600))
 	must(t, os.Chmod(secret, 0o600))
 	must(t, os.Symlink("readable", link))
 	home := userDir(t, filepath.Join(dir, "home"))
@@ -168,6 +170,10 @@ func TestDroppedHardLinkRace(t *testing.T) {
 		{"launchd", dropped(secret, f), func() (error, error) {
 			j, err := (&launchdJob{LaunchdServiceSpec: &LaunchdServiceSpec{}, dir: r, file: "f"}).read()
 			return leaked(j.content), err
+		}},
+		{"python_venv", dropped(secret, filepath.Join(home, "pyvenv.cfg")), func() (error, error) {
+			cfg, _, err := readVenvCfg(r)
+			return leaked([]byte(cfg.Home)), err
 		}},
 		{"chownLink", dropped(link, l), func() (error, error) {
 			e, err := walkTo(l)

@@ -168,8 +168,8 @@ func openVenv(path string) (*os.Root, error) {
 }
 
 // openVenvCfg opens the pyvenv.cfg of the environment r, not following a
-// link there: its user could point one at any file. f is nil when there is
-// none.
+// link there, nor a hard link that they could have made: its user could point
+// one at any file. f is nil when there is none.
 func openVenvCfg(r *os.Root) (*os.File, error) {
 	path := filepath.Join(r.Name(), "pyvenv.cfg")
 	f, err := openNoFollowIn(r, "pyvenv.cfg")
@@ -184,6 +184,9 @@ func openVenvCfg(r *os.Root) (*os.File, error) {
 	fi, err := f.Stat()
 	if err == nil && !fi.Mode().IsRegular() {
 		err = fmt.Errorf("%s is not a regular file", path)
+	}
+	if err == nil {
+		err = refuseHardLinksIn(r, f, "pyvenv.cfg", path)
 	}
 	if err != nil {
 		f.Close()
