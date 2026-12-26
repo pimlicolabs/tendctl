@@ -319,7 +319,7 @@ output "x" { value = file.x }
 		"provider":            {"module \"m\" {\n source = \"./m\"\n a = 1\n provider = 2\n}", main + `4,2-10: module.m has no variable "provider"`},
 		"missing variable":    {"module \"m\" {\n source = \"./m\"\n}", main + `1,1-11: module.m must set the variable "a", which has no default`},
 		"wrong type":          {"module \"m\" {\n source = \"./m\"\n a = 1\n b = \"x\"\n}", main + `4,6-9: variable "b" must be list(string): list of string required`},
-		"triggered_by":        {"module \"m\" {\n source = \"./m\"\n a = 1\n triggered_by = []\n}", main + `4,2-19: module.m cannot take triggered_by: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [module.m.service]. For a type with several trigger actions, the one to run comes after it: module.m.service.reload`},
+		"triggered_by":        {"module \"m\" {\n source = \"./m\"\n a = 1\n triggered_by = []\n}", main + `4,2-19: module.m cannot take triggered_by: a module has no trigger action. In what should trigger it, set triggers to an output of the module that is a resource, such as triggers = [module.m.service]. For a type that names its trigger actions, the one to run comes after it: module.m.service.reload`},
 		"lifecycle":           {"module \"m\" {\n source = \"./m\"\n a = 1\n lifecycle {}\n}", main + `4,2-11: module.m cannot take lifecycle: set it in the resources of the module`},
 		"other block":         {"module \"m\" {\n source = \"./m\"\n a = 1\n other {}\n}", main + `4,2-7: Unexpected "other" block`},
 		"twice":               {"module \"m\" {\n source = \"./m\"\n a = 1\n}\nmodule \"m\" {\n source = \"./m\"\n a = 1\n}", main + `5,1-11: module "m" is already declared at config/main.hcl:1,1-11`},
@@ -468,6 +468,13 @@ func TestModuleErrors(t *testing.T) {
 	}
 }
 
+// pipeHasPath reports whether a pipe's place in /dev/fd is a file of its own, as
+// on a Mac, and not a link to what is no path, as on Linux.
+func pipeHasPath(pipe *os.File) bool {
+	_, err := filepath.EvalSymlinks(fmt.Sprintf("/dev/fd/%d", pipe.Fd()))
+	return err == nil
+}
+
 func TestModuleReadsItsOwnDirectory(t *testing.T) {
 	const module = "variable \"path\" {}\nfile \"x\" {\n path = \"/x\"\n content = jsonencode(%s)\n}"
 	dir := write(t, map[string]string{
@@ -478,7 +485,7 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 		"config/secret":         "secret",
 		"config/secrets/c.txt":  "c",
 	})
-	// A pipe that tend has open has no path.
+	// A pipe that tend has open has no path on Linux.
 	pipe, end, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -530,6 +537,9 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 	}
 	for expr := range all {
 		want := fmt.Sprintf("config/real/pipe is a link to /dev/fd/%d: ", pipe.Fd())
+		if pipeHasPath(pipe) {
+			want = "pipe is outside the directory of the module, config/real, "
+		}
 		if got, errs := run(expr, "pipe"); !strings.Contains(errs, want) {
 			t.Errorf("%s of a pipe: %s%s, want %s", expr, got, errs, want)
 		}
@@ -570,13 +580,17 @@ func TestLinksToConfigFiles(t *testing.T) {
 	defer pipe.Close()
 	fmt.Fprint(end, "s3cret")
 	end.Close()
+	pipeError := fmt.Sprintf("m/x.hcl is a link to /dev/fd/%d: ", pipe.Fd())
+	if pipeHasPath(pipe) {
+		pipeError = "leads out"
+	}
 	const calls = "module \"m\" { source = \"./m\" }\nmodule \"again\" { source = \"./m\" }\n"
 	for to, want := range map[string]string{
 		"sub/in.hcl":                         "",
 		"../secret.env":                      "leads out",
 		"../secret.hcl":                      "leads out",
-		"/proc/self/environ":                 "leads out",
-		fmt.Sprintf("/dev/fd/%d", pipe.Fd()): fmt.Sprintf("m/x.hcl is a link to /dev/fd/%d: ", pipe.Fd()),
+		"/etc/hosts":                         "leads out",
+		fmt.Sprintf("/dev/fd/%d", pipe.Fd()): pipeError,
 		"nowhere":                            "m/x.hcl is a link to nowhere: ",
 	} {
 		dir := write(t, map[string]string{

@@ -657,13 +657,17 @@ systemd_service "s" {
 	})
 }
 
-// lingering makes a user whose service manager runs without a login.
+// lingering makes a user whose service manager runs without a login. logind
+// keeps a deleted user for some seconds after their last session, and starts no
+// manager for a new one with the same uid in that time.
 func (h *host) lingering(name string) {
 	h.t.Helper()
 	h.user(name)
-	h.fixture(`loginctl enable-linger `+name+`
-uid=$(id -u `+name+`)
-for i in $(seq 30); do test -S /run/user/$uid/systemd/private && break; sleep 1; done`,
+	h.fixture(`uid=$(id -u `+name+`)
+for i in $(seq 30); do test -e /run/systemd/users/$uid || break; sleep 1; done
+loginctl enable-linger `+name+`
+for i in $(seq 30); do test -S /run/user/$uid/systemd/private && exit; sleep 1; done
+echo "no service manager of `+name+` after 30 s" >&2; exit 1`,
 		"loginctl disable-linger "+name+"; loginctl terminate-user "+name+" 2>/dev/null; sleep 1")
 }
 

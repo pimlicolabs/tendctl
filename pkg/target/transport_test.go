@@ -39,7 +39,7 @@ kill -INT $$; echo "$@"
 		t.Fatalf("%v: %s", err, &out)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 3 || strings.TrimSpace(lines[0]) != ownPgid() || lines[1] != "jump host" || !strings.HasSuffix(lines[2], "host -- a  command") {
+	if len(lines) != 3 || strings.TrimSpace(lines[0]) != ownPgid() || lines[1] != "jump host" || !strings.HasSuffix(lines[2], "host -- sh -c 'a  command'") {
 		t.Errorf("got %q in group %s", lines, ownPgid())
 	}
 }
@@ -103,7 +103,7 @@ touch `+s.socket()+"\n")
 			t.Fatal(err)
 		}
 		out, err := os.ReadFile(log)
-		if want := name + " connect\n" + name + " share\n" + name + " host\n"; err != nil || string(out) != want {
+		if want := name + " sh -c 'connect'\n" + name + " sh -c 'share'\n" + name + " host\n"; err != nil || string(out) != want {
 			t.Errorf("in %q: %v, got %q, want %q", dir, err, out, want)
 		}
 	}
@@ -135,6 +135,24 @@ func TestSSHKeepAlive(t *testing.T) {
 			if !strings.Contains(string(out), "\n"+want+"\n") {
 				t.Errorf("with %q, not %q", tc.options, want)
 			}
+		}
+	}
+}
+
+// TestQuote: every login shell gives sh the command as it was, also one that
+// reads quotes and backslashes in its own way. (No command of tend has a "!",
+// which csh expands everywhere.) Those that are not installed here are left out.
+func TestQuote(t *testing.T) {
+	const command = `printf '%s|' "a  b" 'it'"'"'s' '\' '\\' '\'"'" '\n' '$HOME' "\"" '*' '~' '#' '' 'x\'''`
+	const want = `a  b|it's|\|\\|\'|\n|$HOME|"|*|~|#||x\|`
+	for _, shell := range []string{"sh", "bash", "zsh", "dash", "ksh", "fish", "tcsh"} {
+		if _, err := exec.LookPath(shell); err != nil {
+			t.Logf("no %s here", shell)
+			continue
+		}
+		out, err := exec.Command(shell, "-c", "sh -c "+quote(command)).CombinedOutput()
+		if err != nil || string(out) != want {
+			t.Errorf("%s: %v, got %q, want %q", shell, err, out, want)
 		}
 	}
 }

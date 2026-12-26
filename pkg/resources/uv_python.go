@@ -65,8 +65,10 @@ type uvPythonImpl struct{}
 
 // UvPython manages a CPython release that uv installs.
 var UvPython = resource.Define[UvPythonSpec, uvPythonObserved, uvPythonData]("uv_python",
-	"A CPython release installed with uv python install, with its command python3.X: for one user, in ~/.local/share/uv/python with the command in ~/.local/bin, or for every user, in /opt/uv/python with the command in /usr/local/bin. Needs uv 0.8 or later. tend manages that a release of the version is installed and which release the command runs: \"3.12\" accepts any 3.12 release, so uv python upgrade is not drift; \"3.12.4\" keeps the command on exactly that release, and a new pin uninstalls the release the command ran before, unless it was there before tend. Removing it uninstalls every release of the minor version, but not one a uv tool still runs on (in /opt/uv/tools, or the user's ~/.local/share/uv/tools), and deletes the command. A release kept for a uv tool goes in the same apply when that moves the tool to another Python or removes it, and stays when a later one does.",
+	"A CPython release installed with uv python install, with its command python3.X: for one user, in ~/.local/share/uv/python with the command in ~/.local/bin, or for every user, in /opt/uv/python with the command in /usr/local/bin. Needs uv 0.8 or later. On a Mac, set user: root does not run what Homebrew installs, and no shell has ~/.local/bin on PATH by itself. tend manages that a release of the version is installed and which release the command runs: \"3.12\" accepts any 3.12 release, so uv python upgrade is not drift; \"3.12.4\" keeps the command on exactly that release, and a new pin uninstalls the release the command ran before, unless it was there before tend. Removing it uninstalls every release of the minor version, but not one a uv tool still runs on (in /opt/uv/tools, or the user's ~/.local/share/uv/tools), and deletes the command. A release kept for a uv tool goes in the same apply when that moves the tool to another Python or removes it, and stays when a later one does.",
 	false, uvPythonImpl{})
+
+func (uvPythonImpl) Systems() []string { return linuxAndMacOS }
 
 func (uvPythonImpl) ID(s *UvPythonSpec) string {
 	if s.User == "" {
@@ -76,15 +78,16 @@ func (uvPythonImpl) ID(s *UvPythonSpec) string {
 }
 
 // cpythonDir is the name of a release directory uv installs, such as
-// cpython-3.12.4-linux-x86_64-gnu. uv's minor link (cpython-3.12-linux-…),
-// variants (+freethreaded, +debug), pre-releases, other implementations
-// and uv's own files (.lock, .temp) do not match.
-var cpythonDir = regexp.MustCompile(`^cpython-(3\.[0-9]+\.[0-9]+)-linux-[a-z0-9_]+-(gnu|musl)$`)
+// cpython-3.12.4-linux-x86_64-gnu or cpython-3.12.4-macos-aarch64-none. uv's
+// minor link (cpython-3.12-linux-…), variants (+freethreaded, +debug),
+// pre-releases, other implementations and uv's own files (.lock, .temp) do
+// not match.
+var cpythonDir = regexp.MustCompile(`^cpython-(3\.[0-9]+\.[0-9]+)-(linux-[a-z0-9_]+-(gnu|musl)|macos-[a-z0-9_]+-none)$`)
 
 // cpythonMinorLink is the name of uv's link to the newest release of a
 // minor version, such as cpython-3.12-linux-x86_64-gnu, which uv moves to
 // a release that stays when it uninstalls the one it led to.
-var cpythonMinorLink = regexp.MustCompile(`^cpython-(3\.[0-9]+)-linux-[a-z0-9_]+-(gnu|musl)$`)
+var cpythonMinorLink = regexp.MustCompile(`^cpython-(3\.[0-9]+)-(linux-[a-z0-9_]+-(gnu|musl)|macos-[a-z0-9_]+-none)$`)
 
 // parseCPythonDir gives the version of a release directory's name.
 func parseCPythonDir(name string) (version string, ok bool) {
@@ -479,7 +482,7 @@ func (impl uvPythonImpl) Create(c *resource.Ctx, s *UvPythonSpec, existing *uvPy
 
 // uvPythonReady checks that uv can install s in sc.
 func uvPythonReady(c *resource.Ctx, s *UvPythonSpec, sc scope) error {
-	if err := checkUv(c, uvPythonMinUv, "uv_python"); err != nil {
+	if err := checkUv(c, sc, uvPythonMinUv, "uv_python"); err != nil {
 		return err
 	}
 	dir, bin, path := uvPythonPaths(s, sc)

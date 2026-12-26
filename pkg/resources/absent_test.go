@@ -49,6 +49,8 @@ type pkgObserved struct {
 	Version string `json:"version"`
 }
 
+func (p *pkgImpl) Systems() []string { return linuxAndMacOS }
+
 func (p *pkgImpl) ID(s *pkgSpec) string { return s.Name }
 
 func (p *pkgImpl) Read(_ *resource.Ctx, s *pkgSpec) (pkgObserved, bool, error) {
@@ -88,7 +90,7 @@ func newAbsentHost(t *testing.T) *absentHost {
 	must(t, os.Mkdir(h.dir, 0o755))
 	h.pkg = &pkgImpl{t: t, dir: h.dir, installed: map[string]string{}}
 	h.engine = &engine.Engine{
-		Registry: resource.NewRegistry(File, Directory, Symlink, SwapFile, FileLine,
+		Registry: resource.NewRegistry(File, Directory, Symlink, FileLine,
 			resource.Define[pkgSpec, pkgObserved, struct{}]("package", "", false, h.pkg)),
 		Store: state.Store{Dir: filepath.Join(h.dir, "lib/tend")},
 		OnEvent: func(ev engine.Event) {
@@ -415,8 +417,8 @@ func TestAbsentContradictions(t *testing.T) {
 	h.apply("file.data:delete", h.directory("d", "d", ""))
 
 	// What is absent itself, and a name that only starts like it, agree.
-	h.apply("directory.d:update file.f:create swap_file.s:create file.other:create",
-		h.absent("directory", "d", "d"), h.absent("file", "f", "d/keep/f"), h.absent("swap_file", "s", "d/swap"), h.file("other", "data"))
+	h.apply("directory.d:update file.f:create symlink.l:create file.other:create",
+		h.absent("directory", "d", "d"), h.absent("file", "f", "d/keep/f"), h.absent("symlink", "l", "d/link"), h.file("other", "data"))
 	h.has("data link real/")
 }
 
@@ -436,7 +438,7 @@ func TestAbsentKeepsTheState(t *testing.T) {
 
 	c := &resource.Ctx{DataDir: "/var/lib/tend/data"}
 	for path, refused := range map[string]bool{"/": true, "/var": true, "/var/lib/tend": true, "/var/lib/tend/data/x": true, "/var/lib/tend/backups": false, "/var/lib/ten": false, "/opt": false} {
-		if err := refuseTree(c, path); (err != nil) != refused {
+		if err := refuseTree(c, resource.RealFile(path)); (err != nil) != refused {
 			t.Errorf("%s: %v", path, err)
 		}
 	}
@@ -548,11 +550,8 @@ func TestAbsentReplaces(t *testing.T) {
 func TestAbsentDirectoryWithAMount(t *testing.T) {
 	h := newAbsentHost(t)
 	mkTree(t, h.dir, "d/a", "d/disk/")
-	was := mountinfoPath
-	t.Cleanup(func() { mountinfoPath = was })
-	mountinfoPath = filepath.Join(h.dir, "lib/mountinfo")
-	mkTree(t, h.dir, "lib/")
-	must(t, os.WriteFile(mountinfoPath, []byte("36 35 98:0 / "+h.dir+"/d/disk rw - tmpfs tmpfs rw\n"), 0o644))
+	t.Cleanup(func() { listMounts = hostMounts })
+	listMounts = func() ([]mounted, error) { return []mounted{{source: "tmpfs", point: h.dir + "/d/disk"}}, nil }
 	_, err := h.engine.Apply(context.Background(), &graph.Graph{Resources: []graph.Resource{h.absent("directory", "d", "d")}}, nil)
 	if err == nil || !strings.Contains(err.Error(), "tmpfs is mounted at "+h.dir+"/d/disk: unmount it first") {
 		t.Fatalf("err = %v", err)

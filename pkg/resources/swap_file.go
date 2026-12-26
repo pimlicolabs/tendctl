@@ -6,7 +6,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -357,13 +356,13 @@ func makeSwap(c *resource.Ctx, path, size string) error {
 		return err
 	}
 	defer e.Close()
-	f, err := e.temp()
+	f, tmp, err := e.temp()
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	defer os.Remove(f.Name()) // gone once renamed
-	btrfs, err := isBtrfs(fdDir(e.dir))
+	defer tmp.unlink() // gone once renamed
+	btrfs, err := isBtrfs(e.dir)
 	if err != nil {
 		return err
 	}
@@ -384,10 +383,10 @@ func makeSwap(c *resource.Ctx, path, size string) error {
 		return err
 	}
 	// By its own path: only root can put another file there.
-	if _, err := c.Exec("mkswap", e.beside(filepath.Base(f.Name())).path); err != nil {
+	if _, err := c.Exec("mkswap", tmp.path); err != nil {
 		return err
 	}
-	return e.rename(f.Name())
+	return e.rename(tmp)
 }
 
 // writeZeros writes n zero bytes to f, for filesystems without fallocate.

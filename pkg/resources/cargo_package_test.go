@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -559,10 +560,15 @@ func TestCargoConverge(t *testing.T) {
 	}
 }
 
-// cargoELF writes a file that starts as an executable cargo builds does.
-func cargoELF(t *testing.T, path string) {
+// cargoProgram writes a file that starts as an executable cargo builds on
+// this system does.
+func cargoProgram(t *testing.T, path string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte("\x7fELF\x02\x01"), 0o755); err != nil {
+	magic := "\x7fELF\x02\x01"
+	if runtime.GOOS == "darwin" {
+		magic = "\xcf\xfa\xed\xfe\x0c\x00"
+	}
+	if err := os.WriteFile(path, []byte(magic), 0o755); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -573,7 +579,7 @@ func TestCargoProblems(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(sc.Bin, "dir"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		cargoELF(t, filepath.Join(sc.Bin, "a"))
+		cargoProgram(t, filepath.Join(sc.Bin, "a"))
 		for name, content := range map[string]string{"script": "#!/bin/sh\necho mine\n", "short": "x", "empty": ""} {
 			if err := os.WriteFile(filepath.Join(sc.Bin, name), []byte(content), 0o755); err != nil {
 				t.Fatal(err)
@@ -646,7 +652,7 @@ rm a script gone killed`)
 		if fail {
 			npmWriteFile(t, tools+"/fail", "")
 		}
-		cargoELF(t, sc.Bin+"/a")
+		cargoProgram(t, sc.Bin+"/a")
 		npmWriteFile(t, sc.Bin+"/script", "mine")
 		npmWriteFile(t, sc.Bin+"/killed", "")
 		npmWriteFile(t, sc.Bin+"/.tend-kept-killed", "mine too")
@@ -975,7 +981,7 @@ func TestReadCrate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, b := range []string{"x", "x2", "x3"} {
-		cargoELF(t, filepath.Join(sc.Bin, b))
+		cargoProgram(t, filepath.Join(sc.Bin, b))
 	}
 	if err := os.WriteFile(filepath.Join(sc.Prefix, cratesFile), []byte(twice), 0o644); err != nil {
 		t.Fatal(err)
@@ -1014,5 +1020,20 @@ func TestReadCrate(t *testing.T) {
 	}
 	if _, err := readCrate(sc, "x"); err == nil || !strings.HasPrefix(err.Error(), filepath.Join(sc.Prefix, cratesFile)+": ") {
 		t.Errorf("a broken tracker: %v", err)
+	}
+}
+
+func TestCompiledProgram(t *testing.T) {
+	const elf, macho, script = "\x7fELF", "\xcf\xfa\xed\xfe", "#!/b"
+	for _, tc := range []struct {
+		goos, magic string
+		want        bool
+	}{
+		{"linux", elf, true}, {"linux", macho, false}, {"linux", script, false},
+		{"darwin", macho, true}, {"darwin", elf, false}, {"darwin", script, false},
+	} {
+		if got := compiledProgram(tc.goos, []byte(tc.magic)); got != tc.want {
+			t.Errorf("compiledProgram(%s, %q) = %v", tc.goos, tc.magic, got)
+		}
 	}
 }

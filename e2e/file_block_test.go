@@ -46,7 +46,7 @@ func fileBlockLoadErr(h *host, src string) error {
 }
 
 func TestFileBlockLifecycle(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		h.fixture(`printf 'line1\nline2\nline3\n' > /etc/tend-block`, "rm -f /etc/tend-block")
 		cfg := func(content, extra string) *graph.Graph {
 			return h.graph(`
@@ -125,7 +125,7 @@ file_block "b" {
 }
 
 func TestFileBlockAdopted(t *testing.T) {
-	onHosts(t, dropletToo, func(t *testing.T, h *host) {
+	onHosts(t, dropletToo.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-block-adopted"
 		original := "x\n# BEGIN ANSIBLE MANAGED BLOCK\nold\n# END ANSIBLE MANAGED BLOCK\ny\n"
 		h.fixture(`printf 'x\n# BEGIN ANSIBLE MANAGED BLOCK\nold\n# END ANSIBLE MANAGED BLOCK\ny\n' > `+path+
@@ -185,7 +185,7 @@ file_block "ansible" {
 }
 
 func TestFileBlockFileFromAnEarlierResource(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-gen-block.conf"
 		h.fixture("true", "rm -f "+path)
 		gen := `
@@ -217,7 +217,7 @@ file_block "b" {
 }
 
 func TestFileBlockPlacement(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		fixtures := map[string]string{
 			"/etc/tend-block-after":  "line1\nline2\nline3\n",
 			"/etc/tend-block-before": "line1\nline2\nline3\n",
@@ -312,13 +312,14 @@ file_block "two" {
 }
 
 func TestFileBlockCreatesTheFile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.user("tester")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		home := h.home("tend-tester")
+		h.user("tend-tester")
 		g := h.graph(`
 directory "ssh" {
-  path  = "/home/tester/.ssh"
-  owner = "tester"
-  group = "tester"
+  path  = "` + home + `/.ssh"
+  owner = "tend-tester"
+  group = "` + h.group("tend-tester") + `"
   mode  = "0700"
 }
 file_block "config" {
@@ -332,57 +333,57 @@ file_block "config" {
 		}
 		// Its directory's owner and group, 0644; Ansible's chomped-block
 		// test's checksum.
-		if got := h.sh("stat -c '%U %G %a' /home/tester/.ssh/config; sha1sum < /home/tester/.ssh/config"); got != "tester tester 644\n50d49f528a5f7147c7029ed6220c326b1ee2c4ae  -\n" {
+		if got := h.sh("stat -c '%U %G %a' " + home + "/.ssh/config; sha1sum < " + home + "/.ssh/config"); got != "tend-tester "+h.group("tend-tester")+" 644\n50d49f528a5f7147c7029ed6220c326b1ee2c4ae  -\n" {
 			t.Fatalf("file: %q", got)
 		}
 		// Removing it deletes the file it emptied.
 		if got := summary(h.apply(h.graph(`
 directory "ssh" {
-  path  = "/home/tester/.ssh"
-  owner = "tester"
-  group = "tester"
+  path  = "` + home + `/.ssh"
+  owner = "tend-tester"
+  group = "` + h.group("tend-tester") + `"
   mode  = "0700"
 }`))); got != "file_block.config:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("ls -A /home/tester/.ssh"); got != "" {
+		if got := h.sh("ls -A " + home + "/.ssh"); got != "" {
 			t.Fatalf("left: %q", got)
 		}
 		h.apply(h.graph(""))
-		if h.exists("/home/tester/.ssh") {
+		if h.exists(home + "/.ssh") {
 			t.Fatal("directory left")
 		}
 
 		// Without create, a missing file fails the apply.
 		err := fileBlockApplyErr(h, h.graph(`
 file_block "x" {
-  path    = "/home/tester/.tend-block"
+  path    = "`+home+`/.tend-block"
   content = "x"
 }`))
-		if err == nil || !strings.Contains(err.Error(), "/home/tester/.tend-block does not exist: set create = true, or make the resource that provides it run first") {
+		if err == nil || !strings.Contains(err.Error(), home+"/.tend-block does not exist: set create = true, or make the resource that provides it run first") {
 			t.Fatalf("err = %v", err)
 		}
-		if h.exists("/home/tester/.tend-block") {
+		if h.exists(home + "/.tend-block") {
 			t.Fatal("file created")
 		}
 		// tend never creates the parent directory.
 		err = fileBlockApplyErr(h, h.graph(`
 file_block "x" {
-  path    = "/home/tester/.tend-missing/config"
+  path    = "`+home+`/.tend-missing/config"
   create  = true
   content = "x"
 }`))
-		if err == nil || !strings.Contains(err.Error(), "the parent directory of /home/tester/.tend-missing/config does not exist: create it first, with a directory resource in depends_on") {
+		if err == nil || !strings.Contains(err.Error(), "the parent directory of "+home+"/.tend-missing/config does not exist: create it first, with a directory resource in depends_on") {
 			t.Fatalf("err = %v", err)
 		}
-		if h.exists("/home/tester/.tend-missing") {
+		if h.exists(home + "/.tend-missing") {
 			t.Fatal("directory created")
 		}
 	})
 }
 
 func TestFileBlockValidate(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-block-valid"
 		h.fixture(`printf 'a\nb\n' > `+path, "rm -f "+path)
 		cfg := func(content, extra string) *graph.Graph {
@@ -467,7 +468,7 @@ file_block "v" {
 // A new path that leads to the same file goes on with the block. With
 // another file or marker the old block is deleted first.
 func TestFileBlockPathChange(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const target, link = "/etc/tend-block-aliased", "/etc/tend-block-alias"
 		h.fixture("printf 'a\\n' > "+target+" && ln -sfn "+target+" "+link, "rm -f "+target+" "+link)
 		cfg := func(path, extra string) *graph.Graph {
@@ -540,7 +541,7 @@ file_block "b" {
 // A new marker for an adopted block needs a decision about the old one:
 // forget leaves it beside the new block, delete takes it away.
 func TestFileBlockAdoptedIsReplaced(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		for on, want := range map[string]string{"forget": "a\n# BEGIN old\nx\n# END old\n", "delete": "a\n"} {
 			path := "/etc/tend-block-replaced-" + on
 			h.fixture("printf 'a\\n# BEGIN old\\ny\\n# END old\\n' > "+path, "rm -f "+path)
@@ -574,7 +575,7 @@ file_block "b" {
 // A sensitive block's lines are in no plan: it hides the file, so another
 // block's change in it shows as sensitive too, until an apply removes it.
 func TestFileBlockSensitiveNeighbour(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-block-secret"
 		h.fixture("printf 'x\\n' > "+path, "rm -f "+path)
 		secret := `
@@ -629,7 +630,7 @@ file_block "public" {
 }
 
 func TestFileBlockLiteralText(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const html = "<html>\r\n<body>\r\n</body>\r\n</html>\r\n"
 		h.fixture(`printf '<html>\r\n<body>\r\n</body>\r\n</html>\r\n' > /etc/tend-block-html`, "rm -f /etc/tend-block-html")
 		h.fixture("echo x > /etc/tend-block-target && ln -s /etc/tend-block-target /etc/tend-block-link",
@@ -673,7 +674,7 @@ file_block "link" {
 }
 
 func TestFileBlockMalformedMarkers(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-block-bad"
 		h.fixture(`printf 'a\n# BEGIN TEND MANAGED BLOCK\nb\n' > `+path, "rm -f "+path)
 		_, err := h.target.Plan(context.Background(), h.graph(`
@@ -706,10 +707,11 @@ file_block "b" {
 }
 
 func TestFileBlockInPurgedDirectory(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("block-purge") + "/d"
 		g := h.graph(`
 directory "conf" {
-  path            = "/opt/tend-block-purge"
+  path            = "` + dir + `"
   purge_unmanaged = true
 }
 file_block "app" {
@@ -721,22 +723,23 @@ file_block "app" {
 			t.Fatalf("got %s", got)
 		}
 		// The purge keeps the file the block is in, and only that.
-		h.sh("touch /opt/tend-block-purge/stray")
+		h.sh("touch " + dir + "/stray")
 		if got := summary(h.apply(g)); got != "directory.conf:update" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("ls -A /opt/tend-block-purge"); got != "app.conf\n" {
+		if got := h.sh("ls -A " + dir); got != "app.conf\n" {
 			t.Fatalf("directory: %q", got)
 		}
 		h.apply(h.graph(""))
-		if h.exists("/opt/tend-block-purge") {
+		if h.exists(dir) {
 			t.Fatal("directory left")
 		}
 	})
 }
 
 // TestFileBlockInBindMountedFile edits /etc/hosts, which containers
-// bind-mount: a rename onto it fails, so it is written in place.
+// bind-mount: a rename onto it fails, so it is written in place. A Mac has no
+// bind mounts, and its /etc/hosts is not the tests' to change.
 func TestFileBlockInBindMountedFile(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
 		before := h.sh("cat /etc/hosts")
@@ -760,7 +763,7 @@ file_block "hosts" {
 // A file tend created is deleted by the removal that empties it, whichever
 // block created it; a file that was there, even empty, is kept.
 func TestFileBlockCreatedFileGoesLast(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-block-two-created"
 		h.fixture("true", "rm -f "+path)
 		block := func(name string) string {
@@ -824,13 +827,14 @@ file_block "b" {
 // A purging directory keeps the file a block is in when the block's path
 // reaches it through a link, or through a linked directory.
 func TestFileBlockPurgeKeepsLinkedFile(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("mkdir -p /opt/tend-block-purged && printf 'keep=1\\n' > /opt/tend-block-purged/app.conf && printf 'keep=2\\n' > /opt/tend-block-purged/dir.conf"+
-			" && ln -sfn /opt/tend-block-purged/app.conf /etc/tend-block-purged.conf && ln -sfn /opt/tend-block-purged /opt/tend-block-purged-link",
-			"rm -rf /opt/tend-block-purged /opt/tend-block-purged-link /etc/tend-block-purged.conf")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("block-purged") + "/d"
+		h.fixture("mkdir -p "+dir+" && printf 'keep=1\\n' > "+dir+"/app.conf && printf 'keep=2\\n' > "+dir+"/dir.conf"+
+			" && ln -sfn "+dir+"/app.conf /etc/tend-block-purged.conf && ln -sfn "+dir+" "+dir+"-link",
+			"rm -rf "+dir+" "+dir+"-link /etc/tend-block-purged.conf")
 		g := h.graph(`
 directory "conf" {
-  path            = "/opt/tend-block-purged"
+  path            = "` + dir + `"
   purge_unmanaged = true
 }
 file_block "link" {
@@ -839,26 +843,26 @@ file_block "link" {
   depends_on = [directory.conf]
 }
 file_block "dir" {
-  path       = "/opt/tend-block-purged-link/dir.conf"
+  path       = "` + dir + `-link/dir.conf"
   content    = "x=2"
   depends_on = [directory.conf]
 }`)
 		if got := summary(h.apply(g)); got != "directory.conf:create(adopt) file_block.link:create file_block.dir:create" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("cat /opt/tend-block-purged/app.conf /opt/tend-block-purged/dir.conf"); got != "keep=1\n"+fileBlockBegin+"x=1\n"+fileBlockEnd+"keep=2\n"+fileBlockBegin+"x=2\n"+fileBlockEnd {
+		if got := h.sh("cat " + dir + "/app.conf " + dir + "/dir.conf"); got != "keep=1\n"+fileBlockBegin+"x=1\n"+fileBlockEnd+"keep=2\n"+fileBlockBegin+"x=2\n"+fileBlockEnd {
 			t.Fatalf("files: %q", got)
 		}
 		// Only what no resource keeps is purged.
-		h.sh("touch /opt/tend-block-purged/stray")
+		h.sh("touch " + dir + "/stray")
 		if got := summary(h.apply(g)); got != "directory.conf:update" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("ls -A /opt/tend-block-purged"); got != "app.conf\ndir.conf\n" {
+		if got := h.sh("ls -A " + dir); got != "app.conf\ndir.conf\n" {
 			t.Fatalf("directory: %q", got)
 		}
 		h.apply(h.graph(removed("directory.conf", "forget")))
-		if got := h.sh("cat /opt/tend-block-purged/app.conf /opt/tend-block-purged/dir.conf"); got != "keep=1\nkeep=2\n" {
+		if got := h.sh("cat " + dir + "/app.conf " + dir + "/dir.conf"); got != "keep=1\nkeep=2\n" {
 			t.Fatalf("after removal: %q", got)
 		}
 	})
@@ -867,7 +871,7 @@ file_block "dir" {
 // Turning sensitive off hides the plan that does it: the content it
 // replaces was written while hidden.
 func TestFileBlockSensitiveTurnedOff(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const block, file = "/etc/tend-block-sens-off", "/etc/tend-file-sens-off"
 		h.fixture("printf 'a\\n' > "+block, "rm -f "+block+" "+file)
 		cfg := func(sensitive bool, content string) *graph.Graph {
@@ -913,19 +917,20 @@ file "f" {
 // A block in a file reached through a link whose target was deleted since
 // has nothing left to delete: removing it succeeds and leaves the link.
 func TestFileBlockLinkTargetGone(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("mkdir -p /opt/tend-block-gone && printf 'a\\n' > /opt/tend-block-gone/app.conf && ln -sfn /opt/tend-block-gone/app.conf /etc/tend-block-gone.conf",
-			"rm -rf /opt/tend-block-gone /etc/tend-block-gone.conf")
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("block-gone")
+		h.fixture("mkdir -p "+dir+" && printf 'a\\n' > "+dir+"/app.conf && ln -sfn "+dir+"/app.conf /etc/tend-block-gone.conf",
+			"rm -rf "+dir+" /etc/tend-block-gone.conf")
 		h.apply(h.graph(`
 file_block "b" {
   path    = "/etc/tend-block-gone.conf"
   content = "x"
 }`))
-		h.sh("rm /opt/tend-block-gone/app.conf")
+		h.sh("rm " + dir + "/app.conf")
 		if got := summary(h.apply(h.graph(""))); got != "file_block.b:delete" {
 			t.Fatalf("got %s", got)
 		}
-		if got := h.sh("readlink /etc/tend-block-gone.conf"); got != "/opt/tend-block-gone/app.conf\n" {
+		if got := h.sh("readlink /etc/tend-block-gone.conf"); got != dir+"/app.conf\n" {
 			t.Fatalf("link: %q", got)
 		}
 	})
@@ -934,7 +939,7 @@ file_block "b" {
 // A block whose insert_after matches a line inside another block goes
 // after that block, not inside it, where the two would fight.
 func TestFileBlockNeverNests(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-block-nest"
 		h.fixture("printf 'Port 22\\n' > "+path, "rm -f "+path)
 		h.apply(h.graph(`
@@ -964,7 +969,7 @@ file_block "b" {
 // Two blocks that swap markers in one apply: neither block is lost, and
 // removal gives back the file as it was.
 func TestFileBlockSwapMarkers(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		const path = "/etc/tend-block-swap"
 		h.fixture("printf 'a\\n' > "+path, "rm -f "+path)
 		cfg := func(m1, m2 string) *graph.Graph {

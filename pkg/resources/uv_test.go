@@ -64,10 +64,10 @@ func TestParseUvVersion(t *testing.T) {
 	}
 }
 
-// TestUvVersion runs a fake uv as root, as uvVersion does: as root only.
+// TestUvVersion runs a fake uv for every user, so as root: as root only.
 func TestUvVersion(t *testing.T) {
 	if os.Getuid() != 0 {
-		t.Skip("uvVersion runs uv as root")
+		t.Skip("uv for every user runs as root")
 	}
 	c := &resource.Ctx{Context: context.Background()}
 	dir := t.TempDir()
@@ -77,46 +77,46 @@ func TestUvVersion(t *testing.T) {
 	onPath(t, dir)
 
 	// No uv yet: CommandMissing, and not kept.
-	if _, err := uvVersion(c); !resource.CommandMissing(err) {
+	if _, err := uvVersion(c, everyUser); !resource.CommandMissing(err) {
 		t.Fatalf("no uv: %v", err)
 	}
 	args := fakeTool(t, dir, "uv", "echo 'uv 0.14.0 (x86_64-unknown-linux-gnu)'; echo warning >&2\n")
-	if v, err := uvVersion(c); err != nil || v != "0.14.0" {
+	if v, err := uvVersion(c, everyUser); err != nil || v != "0.14.0" {
 		t.Fatalf("uv installed meanwhile: %q, %v", v, err)
 	}
 	// A success is kept for the run.
 	fakeTool(t, dir, "uv", "echo 'uv 0.15.0'\n")
-	if v, err := uvVersion(c); err != nil || v != "0.14.0" {
+	if v, err := uvVersion(c, everyUser); err != nil || v != "0.14.0" {
 		t.Fatalf("second call: %q, %v", v, err)
 	}
 	if got := readLines(t, args); !slices.Equal(got, []string{"--version"}) {
 		t.Fatalf("uv ran %q", got)
 	}
-	if v, err := uvVersion(&resource.Ctx{Context: context.Background()}); err != nil || v != "0.15.0" {
+	if v, err := uvVersion(&resource.Ctx{Context: context.Background()}, everyUser); err != nil || v != "0.15.0" {
 		t.Fatalf("a new run: %q, %v", v, err)
 	}
 	// A failure is returned with uv's output, and not kept.
 	fakeTool(t, dir, "uv", "echo 'uv: broken' >&2; exit 2\n")
 	c = &resource.Ctx{Context: context.Background()}
-	if _, err := uvVersion(c); err == nil || resource.CommandMissing(err) {
+	if _, err := uvVersion(c, everyUser); err == nil || resource.CommandMissing(err) {
 		t.Fatalf("failing uv: %v", err)
 	}
 	fakeTool(t, dir, "uv", "echo 'uv 0.9.2'\n")
-	if v, err := uvVersion(c); err != nil || v != "0.9.2" {
+	if v, err := uvVersion(c, everyUser); err != nil || v != "0.9.2" {
 		t.Fatalf("after a failure: %q, %v", v, err)
 	}
 }
 
 func TestCheckUv(t *testing.T) {
 	c := &resource.Ctx{Context: context.Background()}
-	c.Keep("uv --version", func() (string, error) { return "0.7.22", nil })
-	if err := checkUv(c, "0.8", "uv_python"); err == nil || err.Error() != "uv 0.7.22 is too old: uv_python needs 0.8 or later" {
+	c.Keep(uvVersionKey("root"), func() (string, error) { return "0.7.22", nil })
+	if err := checkUv(c, everyUser, "0.8", "uv_python"); err == nil || err.Error() != "uv 0.7.22 is too old: uv_python needs 0.8 or later" {
 		t.Errorf("0.7.22: %v", err)
 	}
 	for _, v := range []string{"0.8.0", "0.12.7", "0.13.14", "0.14.0", "1.0.0"} {
 		c := &resource.Ctx{Context: context.Background()}
-		c.Keep("uv --version", func() (string, error) { return v, nil })
-		if err := checkUv(c, "0.8", "uv_python"); err != nil {
+		c.Keep(uvVersionKey("root"), func() (string, error) { return v, nil })
+		if err := checkUv(c, everyUser, "0.8", "uv_python"); err != nil {
 			t.Errorf("%s: %v", v, err)
 		}
 	}

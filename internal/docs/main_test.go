@@ -263,6 +263,7 @@ func load(t *testing.T, file, src string, modules map[string]string) *graph.Grap
 		"compose.yaml":      "services: {}\n",
 		"nginx.conf":        "server {\n}\n",
 		"setup.sh":          "#!/bin/bash\n",
+		"zshrc":             "export EDITOR=vim\n",
 		"files/app/run.sh":  "#!/bin/sh\n",
 		"files/app/a/b.txt": "b\n",
 		"secrets/api.key":   "secret\n",
@@ -331,7 +332,12 @@ func loadFleet(t *testing.T, shownFleet block, blocks []block, used map[string]b
 			files[name] = src
 		}
 	}
-	dir := t.TempDir()
+	// The fleet gives its configs' directories by where links lead: a Mac's
+	// temporary directory is reached through one.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	writeFiles(t, dir, files)
 	f, diags := fleet.Load(filepath.Join(dir, fleetFile))
 	if diags.HasErrors() {

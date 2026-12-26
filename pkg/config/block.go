@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -10,6 +11,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
+	"github.com/zclconf/go-cty/cty/function/stdlib"
 	"github.com/zclconf/go-cty/cty/gocty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 
@@ -231,7 +233,7 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 		if v.IsNull() {
 			continue
 		}
-		if err := gocty.FromCtyValue(v, spec.Elem().Field(field.Index).Addr().Interface()); err != nil {
+		if err := toField(v, spec.Elem().Field(field.Index)); err != nil {
 			return nil, none, append(diags, errDiag(typeError(field.Name, field.Type.FriendlyName(), given, err), a.Expr.Range().Ptr()))
 		}
 	}
@@ -245,6 +247,9 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 		return res, cty.ObjectVal(attrs), diags
 	}
 
+	if d, ok := spec.Interface().(resource.HostDefaulter); ok && l.Facts != nil {
+		d.HostDefaults(l.Facts.OS.Family)
+	}
 	raw, err := json.Marshal(spec.Interface())
 	if err != nil {
 		return nil, none, append(diags, errDiag(err.Error(), &b.rng))
@@ -266,13 +271,15 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 	secrets := secret.New(texts...)
 	// References see the normalized spec, defaults included.
 	for _, f := range fields {
-		v, err := gocty.ToCtyValue(reflect.ValueOf(norm).Elem().Field(f.Index).Interface(), f.Type)
+		v, err := fromField(reflect.ValueOf(norm).Elem().Field(f.Index), f.Type)
 		if err != nil {
 			return nil, none, append(diags, errDiag(err.Error(), &b.rng))
 		}
 		marks := hidden[f.Name]
-		if _, given := content.Attributes[f.Name]; !given && marks == nil && secrets.InValue(plain(v)) {
-			marks = all // the type made it of the others
+		if _, given := content.Attributes[f.Name]; !given && marks == nil {
+			if made, err := toJSON(v); err == nil && secrets.InValue(made) {
+				marks = all // the type made it of the others
+			}
 		}
 		if marks != nil {
 			v = v.WithMarks(marks)
@@ -285,15 +292,43 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 	return res, cty.ObjectVal(attrs), diags
 }
 
-// plain returns v, which has no marks, as JSON has it.
-func plain(v cty.Value) any {
+// toJSON returns v, which has no marks and is known, as JSON has it, with each
+// number as a json.Number.
+func toJSON(v cty.Value) (any, error) {
 	raw, err := ctyjson.Marshal(v, v.Type())
 	if err != nil {
-		return nil
+		return nil, err
 	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var out any
-	json.Unmarshal(raw, &out)
-	return out
+	err = dec.Decode(&out)
+	return out, err
+}
+
+// toField sets field, one of a spec, to v, which is of the attribute's type.
+func toField(v cty.Value, field reflect.Value) error {
+	if field.Kind() != reflect.Interface {
+		return gocty.FromCtyValue(v, field.Addr().Interface())
+	}
+	out, err := toJSON(v)
+	if err == nil {
+		field.Set(reflect.ValueOf(out))
+	}
+	return err
+}
+
+// fromField returns what field has, one of a spec whose attribute has the type
+// ty.
+func fromField(field reflect.Value, ty cty.Type) (cty.Value, error) {
+	if field.Kind() != reflect.Interface {
+		return gocty.ToCtyValue(field.Interface(), ty)
+	}
+	raw, err := json.Marshal(field.Interface())
+	if err != nil {
+		return cty.NilVal, err
+	}
+	return stdlib.JSONDecode(cty.StringVal(string(raw)))
 }
 
 // decodeLiteral decodes a meta-argument that must not depend on anything.

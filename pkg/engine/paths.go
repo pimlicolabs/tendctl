@@ -21,8 +21,9 @@ import (
 // other's. Resources that share a directory, such as an archive extracted
 // into a directory resource's, and those that edit part of a file
 // (resource.FileEditor) are fine, as long as they name it by one path: two
-// that lead to it, one through a symlink, always fail, since the IDs of two
-// resources that manage the same thing would differ.
+// that lead to it, one through a symlink, or, on macOS, in another spelling,
+// always fail, since the IDs of two resources that manage the same thing would
+// differ.
 //
 // Links are read as they are now, before any that the apply makes or changes.
 // Two paths that lead to one file through a link it changes pass: they may
@@ -34,7 +35,8 @@ func checkFiles(c *resource.Ctx, items []*item, links *planLinks) error {
 	}
 	at := map[string][]holder{}
 	add := func(real string, h holder) error {
-		for _, other := range at[real] {
+		key := resource.PathKey(real)
+		for _, other := range at[key] {
 			switch {
 			case other.path != h.path:
 				if links.change(other.path, other.edits) || links.change(h.path, h.edits) {
@@ -45,7 +47,7 @@ func checkFiles(c *resource.Ctx, items []*item, links *planLinks) error {
 				return fmt.Errorf("%s and %s both manage %s: keep one", other.addr, h.addr, h.path)
 			}
 		}
-		at[real] = append(at[real], h)
+		at[key] = append(at[key], h)
 		return nil
 	}
 	for _, it := range items {
@@ -303,9 +305,9 @@ func linkedOver(t *resource.Type, rec *state.Record) bool {
 		return false
 	}
 	if t.ClaimsPath {
-		return resource.RealEntry(at) != at
+		return !resource.SamePath(resource.RealEntry(at), at)
 	}
-	return resource.RealFile(at) != at
+	return !resource.SamePath(resource.RealFile(at), at)
 }
 
 // fileRecords returns the records that hold each file, by its
@@ -376,7 +378,7 @@ func (e *Engine) madeFile(c *resource.Ctx, rec *state.Record) bool {
 		return false
 	}
 	at := t.MadeAt(rec.Data)
-	if at != "" && !slices.ContainsFunc(files, func(p string) bool { return resource.RealEntry(p) == at }) {
+	if at != "" && !slices.ContainsFunc(files, func(p string) bool { return resource.SamePath(resource.RealEntry(p), at) }) {
 		return false
 	}
 	live, exists, err := t.Read(c, spec)
@@ -390,7 +392,7 @@ func (e *Engine) madeFile(c *resource.Ctx, rec *state.Record) bool {
 // took the place of what is there does.
 func (pl *planned) notIts(t *resource.Type, rec *state.Record) string {
 	real := recordRealID(t, rec)
-	if was := pl.plan.names.records[rec]; real != was {
+	if was := pl.plan.names.records[rec]; !resource.SamePath(real, was) {
 		// The ID of an edit goes on with text of the file, which may be hidden.
 		if spec, err := t.Decode(rec.Spec); err == nil && !t.ClaimsPath {
 			edit := strings.TrimPrefix(rec.ID, t.EditedFile(spec))
@@ -400,7 +402,7 @@ func (pl *planned) notIts(t *resource.Type, rec *state.Record) string {
 	}
 	for _, it := range pl.items {
 		// Resolving a path keeps its last element.
-		if t.ClaimsPath && filepath.Base(it.id) != filepath.Base(real) {
+		if t.ClaimsPath && !resource.SameName(filepath.Base(it.id), filepath.Base(real)) {
 			continue
 		}
 		if it.there && it.res.Type == rec.Type && realID(it.typ, it.spec, it.id) == real {

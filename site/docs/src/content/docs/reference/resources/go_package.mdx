@@ -12,9 +12,11 @@ import Attribute from '~/components/Attribute.astro';
 
 A Go program built with go install: for every user, as root, into `/usr/local/bin`; or for one user, as them, into `~/.local/bin`.
 
-go must be on PATH first: Go's own archive or a versioned Debian toolchain is linked as `/usr/local/bin/go`. tend reads the package, version and build tags a program was built from out of the binary itself, so a program replaced or rebuilt by hand shows as drift. The host's Go configuration (go env: GOPROXY, GOPRIVATE, GOTOOLCHAIN) applies. A change in `triggered_by` rebuilds it.
+go must be on PATH first: Go's own archive or a versioned Debian toolchain is linked as `/usr/local/bin/go`. On a Mac, set user: root does not run what Homebrew installs, and no shell has `~/.local/bin` on PATH by itself. tend reads the package, version and build tags a program was built from out of the binary itself, so a program replaced or rebuilt by hand shows as drift. The host's Go configuration (go env: GOPROXY, GOPRIVATE, GOTOOLCHAIN) applies. A change in `triggered_by` rebuilds it.
 
 Removing it deletes the program, unless another package's has taken its place.
+
+Works on Linux and macOS.
 
 ## Example
 
@@ -58,7 +60,7 @@ Build tags, such as `["postgres"]` for golang-migrate's database drivers. When s
 
 ### `user`
 
-Install it for this user, building as them, into `~/.local/bin`, which login shells put on PATH. Their home directory must exist. Omit it to install it for every user, building as root, into `/usr/local/bin`.
+Install it for this user, building as them, into `~/.local/bin`, which login shells on Linux put on PATH. Their home directory must exist. Omit it to install it for every user, building as root, into `/usr/local/bin`.
 
 </Attribute>
 

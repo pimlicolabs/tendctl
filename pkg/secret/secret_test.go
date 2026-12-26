@@ -28,6 +28,7 @@ func TestHide(t *testing.T) {
 		{"without its white space", []string{"hunter2\n"}, "got hunter2.", "got (sensitive)."},
 		{"quoted by Go", []string{"a\"b\tc"}, fmt.Sprintf("%q", "a\"b\tc"), `"(sensitive)"`},
 		{"quoted as JSON", []string{"a<b&c"}, `{"x":"a\u003cb\u0026c"}`, `{"x":"(sensitive)"}`},
+		{"quoted as XML", []string{"a<b&'c'"}, "<string>a&lt;b&amp;&#39;c&#39;</string>", "<string>(sensitive)</string>"},
 		{"quoted for a shell", []string{"it's"}, `'it'\''s'`, `'(sensitive)'`},
 		{"a line of a key", []string{key}, "bad line: abcdefghijkl", "bad line: (sensitive)"},
 		{"a short line of a key", []string{key}, "bad line: xyz", "bad line: xyz"},
