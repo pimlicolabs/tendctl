@@ -9,8 +9,9 @@ import (
 // it does not run again, and undo runs only when the config decides so. One
 // that cannot be undone is a setting: its removal needs no decision.
 func TestExecAdopted(t *testing.T) {
-	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		const marker, kept = "/var/lib/tend-exec-marker", "/var/lib/tend-exec-kept"
+	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
+		dir := h.scratch("exec-adopted")
+		marker, kept := dir+"/marker", dir+"/kept"
 		h.fixture("echo before > "+marker+" && echo before > "+kept, "rm -f "+marker+" "+kept)
 		g := h.graph(`
 exec "undone" {

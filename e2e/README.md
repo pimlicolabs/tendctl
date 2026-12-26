@@ -1,6 +1,7 @@
 # End-to-end tests
 
-They run tend on real hosts of every supported distribution and check what it did there.
+They run tend on real hosts of every supported distribution, and on a Mac, and check what it
+did there.
 `go test ./...` leaves them out. Code that touches no host is better tested by a unit
 test; what each resource type needs here is in [CONTRIBUTING.md](../CONTRIBUTING.md#tests).
 
@@ -12,21 +13,21 @@ Beside the other tests of its type, such as in `cron_job_test.go`.
 ```go
 func TestFileOfOneLine(t *testing.T) {
 	onHosts(t, anyHost, func(t *testing.T, h *host) {
-		h.fixture("mkdir /srv/tend-line", "rm -r /srv/tend-line") // made by hand, and its undo
+		dir := h.scratch("line") // an empty directory, which is removed after the test
 		g := h.graph(`
 file "f" {
-  path    = "/srv/tend-line/f"
+  path    = "` + dir + `/f"
   content = "one\n"
 }`)
 		// apply fails the test unless the plan after it is empty.
 		if got := summary(h.apply(g)); got != "file.f:create" {
 			t.Fatalf("plan: %s", got)
 		}
-		if got := h.sh("cat /srv/tend-line/f"); got != "one\n" { // a command as root
+		if got := h.sh("cat " + dir + "/f"); got != "one\n" { // a command as root
 			t.Fatalf("content: %q", got)
 		}
 		h.apply(h.graph("")) // without the resource: tend deletes it
-		if h.exists("/srv/tend-line/f") {
+		if h.exists(dir + "/f") {
 			t.Fatal("not deleted")
 		}
 	})
@@ -42,23 +43,70 @@ second argument of `onHosts` says where the test runs:
 | `dropletToo`, `rhelDropletToo` | a test with a part that containers leave out: SELinux's labels, a service under systemd | the same, and a droplet of Debian 13 and of AlmaLinux 10 (`rhelDropletToo`: only of the second) |
 | `droplets`, `hosts{family: "rhel", droplet: true}` | what no container does: systemd, the kernel, mounts, `h.reboot` | droplets of those, Ubuntu 26.04 and CentOS Stream 10 |
 | `dockerHosts` | the Docker provider | the seven containers, with Docker in them |
+| `macHosts` | what only macOS has | [the Mac](#the-mac) |
+| `anyHost.andMac()`, and so for each of the others | a type that works on both | the same Linux hosts, and the Mac |
 
 A container is new for each test. A droplet is not: tests run on it one after the other,
 in any order, and before a release those of the first two rows do too. So in every test:
 
 - What you make by hand goes through `h.fixture` with an undo, a login user through
-  `h.user`. What tend created is removed after the test by itself. What it adopted is only
-  forgotten: the undo of the fixture deletes it, or puts a setting's value back. The undos
-  come after that, so what one deletes may be gone with tend's directory: use `rm -f`.
+  `h.user`, a directory to work in through `h.scratch`. What tend created is removed after
+  the test by itself. What it adopted is only forgotten: the undo of the fixture deletes it,
+  or puts a setting's value back. The undos come after that, so what one deletes may be gone
+  with tend's directory: use `rm -f`.
 - Use names and paths of your own, with `tend` in them. Do not count on what another
   test left, or on a package being there: `h.install` installs it, and it stays.
   A test that needs a host without a package removes it with `h.absent`.
 - Each test is a process of its own, and has 25 minutes.
 
+## The Mac
+
+There is one, which people use too. `TEND_E2E_MAC` names it: an ssh destination whose user has
+`sudo` without a password. Without it the tests of the Mac are not run, and a run says how many
+they are.
+
+One test runs there at a time: each takes the lock `~/.cache/tend-e2e/mac.lock` on your machine,
+which holds off other runs too. It finds a Mac on which tend manages nothing, and leaves it as it
+was, also when it fails: tend's own state there is put aside until the test ends. When a test is
+killed, the next one first removes what it left. Only tend's binary stays, in the user's
+`~/.cache/tend`.
+
+To make a test run on both, give it `anyHost.andMac()` and look for what a Mac does not have:
+
+| On Linux | For both |
+|---|---|
+| `/srv/tend-x`, `/opt/x`: the root directory of a Mac is sealed | `h.scratch("x")`: `/srv/tend-x`, and `/opt/tend-e2e/x` on the Mac |
+| `/etc/tend-x` | works: use it when the test is about such a path, with a fixture that removes it |
+| `/home/deploy`, `/root` | `h.home("deploy")`, `h.home("root")` |
+| `useradd`, `h.user("deploy")` | `h.user("tend-deploy")`: on the Mac the name must start with `tend-` |
+| `su -s`, `runuser` | `h.as("tend-deploy", "id")` |
+| the group `root`, or one of the user's own name | `wheel` for root, `staff` for a user: `h.sh("id -gn " + user)` |
+| `stat -c '%a %U'`, `sed -i` | the same: `h.sh` understands them on the Mac, stat with `%a %U %G %u %g %s %h %n %i %Y` |
+| `getent`, `/proc`, `systemctl`, `chattr`, `setfattr` | no: ask `if h.mac` and check it another way, or leave the test on Linux |
+
+`/bin/sh` is an old bash there and the other tools are BSD's: no `mv -T`, `date -d`,
+`touch -d '1 day ago'` or `cp --option`. Paths in `/etc`, `/tmp` and `/var` go through a link to
+`/private`.
+
+`h.sh` and undos refuse to remove, move or `chmod` a path on the Mac without `tend` in it, or one
+in a variable, and to delete a user that is not `tend-...`. That catches slips, not everything:
+nothing in a test may touch the login user, the network, `sudo` or what Homebrew has installed.
+`h.reboot`, `h.daemon` and `h.install` are for Linux.
+
+```sh
+export TEND_E2E_MAC=my-mac
+go run ./scripts/e2e -on mac -run '^TestFileOfOneLine$'  # on the Mac alone: needs no doctl
+TEND_E2E=1 TEND_E2E_IMAGES=none go test -count=1 -v -run '^TestFileOfOneLine$' ./e2e/
+```
+
+Tailscale's own SSH server works too, but macOS does not let it delete users: the tests with
+`h.user` are skipped through it.
+
 ## Run them
 
 `scripts/e2e` makes machines at DigitalOcean, as many as the work needs, and removes them.
-It needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in.
+It needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in. With `TEND_E2E_MAC`
+set, each of these runs the tests of the Mac there as well.
 
 | `go run ./scripts/e2e ...` | When | Takes |
 |---|---|---|
@@ -75,12 +123,12 @@ It needs [doctl](https://docs.digitalocean.com/reference/doctl/), signed in.
 - `-on debian:13,fedora-45` picks a container (`:`) and a droplet (`-`); `-on containers`
   and `-on droplets` all of a kind. Every distribution has both, as listed at the top of
   `scripts/e2e/main.go`: `centos-stream-10` and `quay.io/centos/centos:stream10`. A name
-  that is not there is tried as it is.
+  that is not there is tried as it is. `-on mac` is the Mac.
 - `-on all` runs the container tests in containers of all 14, everything on droplets of the
   seven, and on droplets of the others what a container cannot run, or only in part.
 - `affected` runs the tests of the types that the changed functions serve; for the engine,
   and what more than eight types share, a core set. It does not find every surprise, which
-  is why the full run stays.
+  is why the full run stays. For code that only macOS builds it picks tests for the Mac alone.
 
 To go step by step, use containers of your own Docker, or a droplet that you keep:
 
@@ -93,7 +141,7 @@ go run ./scripts/e2e down tend-dev-1
 ## Read the result
 
 It ends with a line for each failure, then the counts, and exit code 1 when it is red. A job
-is one test on one image. One that fails runs again on a fresh host, and is named after both
+is one test on one image. One that fails runs again on a fresh host, or on the Mac, and is named after both
 tries and the last full run before your change:
 
 | Name | Means | Do |

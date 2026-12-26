@@ -21,7 +21,13 @@ type ArchiveSpec struct {
 	SHA256          string `hcl:"sha256" json:"sha256" doc:"SHA-256 of the archive, in hex, such as download.<name>.sha256. It is checked before extracting; changing it extracts the new archive."`
 	StripComponents int    `hcl:"strip_components,optional" json:"strip_components,omitempty" doc:"Leading components to remove from each entry's name, as tar's --strip-components: 1 extracts node-v22.12.0-linux-x64/bin/node as bin/node. Entries left without a name are skipped. Default 0."`
 	Owner           string `hcl:"owner,optional" json:"owner,omitempty" doc:"Owner of the directory and of every extracted entry. Default \"root\"."`
-	Group           string `hcl:"group,optional" json:"group,omitempty" doc:"Group of the directory and of every extracted entry. Default \"root\"."`
+	Group           string `hcl:"group,optional" json:"group,omitempty" doc:"Group of the directory and of every extracted entry. Default \"root\", on macOS \"wheel\"."`
+}
+
+func (s *ArchiveSpec) HostDefaults(family string) {
+	if s.Group == "" {
+		s.Group = defaultGroup(family)
+	}
 }
 
 func (s *ArchiveSpec) Normalize() error {
@@ -124,6 +130,8 @@ var Archive = resource.Define[ArchiveSpec, archiveObserved, archiveData]("archiv
 	true, archiveImpl{})
 
 func (archiveImpl) Refills() {}
+
+func (archiveImpl) Systems() []string { return linuxAndMacOS }
 
 func (archiveImpl) ID(s *ArchiveSpec) string { return s.Path }
 

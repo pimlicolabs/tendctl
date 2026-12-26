@@ -1,10 +1,13 @@
 // Package nss looks up users and groups as the host's name service switch
 // knows them: those of sssd, LDAP or systemd-userdb too. tend is a static
-// binary, in which os/user reads /etc/passwd and /etc/group alone.
+// binary, in which os/user on Linux reads /etc/passwd and /etc/group alone.
 //
 // Each lookup reads those files first, then asks getent. So an account the
 // run just made is seen, and only what the files do not name costs a process,
 // once a run for each account found. A host without getent has the files only.
+//
+// On macOS, os/user asks the system, also in a static binary, and that knows
+// the accounts of directory services: there is no getent, nor a need for it.
 package nss
 
 import (
@@ -14,6 +17,7 @@ import (
 	"fmt"
 	"os/exec"
 	"os/user"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,8 +27,12 @@ import (
 
 // Lookup finds a user by name; user.UnknownUserError: nobody knows it.
 func Lookup(name string) (*user.User, error) {
-	if u, err := user.Lookup(name); err == nil {
-		return u, nil
+	u, err := user.Lookup(name)
+	switch {
+	case err == nil && u.Username != name: // macOS takes "ALICE" and "Alice Smith" too
+		return nil, otherName("user", name, u.Username)
+	case err == nil || failed(err):
+		return u, err
 	}
 	f, err := entry("passwd", name, 7)
 	switch {
@@ -33,7 +41,7 @@ func Lookup(name string) (*user.User, error) {
 	case f == nil || f[0] != name && isID(name): // getent took name for a uid
 		return nil, user.UnknownUserError(name)
 	case f[0] != name:
-		return nil, fmt.Errorf("user %s is called %s on this host: use that name", name, f[0])
+		return nil, otherName("user", name, f[0])
 	}
 	return passwdUser(f), nil
 }
@@ -41,8 +49,8 @@ func Lookup(name string) (*user.User, error) {
 // LookupID finds a user by uid; user.UnknownUserIdError: nobody knows it.
 func LookupID(uid int) (*user.User, error) {
 	id := strconv.Itoa(uid)
-	if u, err := user.LookupId(id); err == nil {
-		return u, nil
+	if u, err := user.LookupId(id); err == nil || failed(err) {
+		return u, err
 	}
 	f, err := entry("passwd", id, 7)
 	if err != nil {
@@ -56,8 +64,12 @@ func LookupID(uid int) (*user.User, error) {
 
 // LookupGroup finds a group by name; user.UnknownGroupError: nobody knows it.
 func LookupGroup(name string) (*user.Group, error) {
-	if g, err := user.LookupGroup(name); err == nil {
-		return g, nil
+	g, err := user.LookupGroup(name)
+	switch {
+	case err == nil && g.Name != name:
+		return nil, otherName("group", name, g.Name)
+	case err == nil || failed(err):
+		return g, err
 	}
 	f, err := entry("group", name, 4)
 	switch {
@@ -66,7 +78,7 @@ func LookupGroup(name string) (*user.Group, error) {
 	case f == nil || f[0] != name && isID(name): // getent took name for a gid
 		return nil, user.UnknownGroupError(name)
 	case f[0] != name:
-		return nil, fmt.Errorf("group %s is called %s on this host: use that name", name, f[0])
+		return nil, otherName("group", name, f[0])
 	}
 	return &user.Group{Gid: f[2], Name: f[0]}, nil
 }
@@ -75,8 +87,8 @@ func LookupGroup(name string) (*user.Group, error) {
 // it.
 func LookupGroupID(gid int) (*user.Group, error) {
 	id := strconv.Itoa(gid)
-	if g, err := user.LookupGroupId(id); err == nil {
-		return g, nil
+	if g, err := user.LookupGroupId(id); err == nil || failed(err) {
+		return g, err
 	}
 	f, err := entry("group", id, 4)
 	if err != nil {
@@ -86,6 +98,23 @@ func LookupGroupID(gid int) (*user.Group, error) {
 		return nil, user.UnknownGroupIdError(id)
 	}
 	return &user.Group{Gid: f[2], Name: f[0]}, nil
+}
+
+// failed reports whether err, of os/user, says that macOS could not answer,
+// rather than that nobody has the account. On Linux getent is still to be asked.
+func failed(err error) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	switch err.(type) {
+	case user.UnknownUserError, user.UnknownUserIdError, user.UnknownGroupError, user.UnknownGroupIdError:
+		return false
+	}
+	return true
+}
+
+func otherName(what, name, real string) error {
+	return fmt.Errorf("%s %s is called %s on this host: use that name", what, name, real)
 }
 
 // GroupIDs lists the gids of the groups u is in, the primary one first. It

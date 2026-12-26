@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/pimlicolabs/tendctl/pkg/state"
@@ -216,6 +217,20 @@ type Impl[S, O, D any] interface {
 	// it. Delete works from state alone: s is the spec as of the last apply.
 	Delete(c *Ctx, s *S, data D) error
 }
+
+// Portable is implemented by types that do not work on Linux alone.
+//
+// Systems returns every system the type works on, by Go's names: "linux",
+// "darwin". On another one the engine refuses its resources, and asks the type
+// nothing.
+type Portable interface{ Systems() []string }
+
+// linuxAlone is what a type works on that is not Portable.
+var linuxAlone = []string{"linux"}
+
+// SystemNames are the systems a type can work on, by Go's names, as people
+// write them.
+var SystemNames = map[string]string{"linux": "Linux", "darwin": "macOS"}
 
 // Setting is implemented by types that set a value the host always has,
 // such as its hostname, or that change text found by a pattern, rather than
@@ -515,6 +530,17 @@ type Normalizer interface {
 	Normalize() error
 }
 
+// HostDefaulter is implemented by specs with a default that not every host has
+// in common. Normalize cannot set it: it does not know the host, and a config
+// is read on the machine that tend is started on.
+//
+// HostDefaults sets it where the config sets nothing, before Normalize, for a
+// host of the family that host.os.family says. It is not called while a config
+// is only checked, without a host.
+type HostDefaulter interface {
+	HostDefaults(family string)
+}
+
 // Retirer is implemented by specs that lost attributes an earlier tend had.
 //
 // Retired returns what a config says instead of each. A config that sets one
@@ -531,6 +557,8 @@ type Type struct {
 	// ClaimsPath is true for types whose ID is a filesystem path that they
 	// manage (file, directory, symlink).
 	ClaimsPath bool
+	// Systems are those the type works on, by Go's names (Portable).
+	Systems []string
 	// SpecType is the spec struct; its fields carry hcl and doc tags.
 	SpecType reflect.Type
 	// ObservedType is the struct the type observes the live resource as;
@@ -593,9 +621,18 @@ func Define[S, O, D any](name, doc string, claimsPath bool, impl Impl[S, O, D]) 
 		Name:       name,
 		Doc:        doc,
 		ClaimsPath: claimsPath,
+		Systems:    linuxAlone,
 		SpecType:   reflect.TypeFor[S](),
 
 		ObservedType: reflect.TypeFor[O](),
+	}
+	if p, ok := impl.(Portable); ok {
+		t.Systems = p.Systems()
+		for _, goos := range t.Systems {
+			if SystemNames[goos] == "" {
+				panic(fmt.Sprintf("type %s: works on %q, which is none of SystemNames", name, goos))
+			}
+		}
 	}
 	if r, ok := any(new(S)).(Retirer); ok {
 		t.retired = r.Retired()
@@ -851,6 +888,9 @@ func (t *Type) Batches() bool { return t.createBatch != nil }
 // CreateBatch makes the resources of the first n specs in one go, ahead of
 // the Create of each, for a Batcher type.
 func (t *Type) CreateBatch(c *Ctx, specs []any) (n int, err error) { return t.createBatch(c, specs) }
+
+// WorksOn reports whether the type works on a system, by Go's name (Portable).
+func (t *Type) WorksOn(goos string) bool { return slices.Contains(t.Systems, goos) }
 
 // IsSetting reports whether spec sets a value the host always has (Setting),
 // or keeps something off it (Absenter).

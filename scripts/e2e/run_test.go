@@ -280,6 +280,36 @@ func TestRunRetriesOnAFreshDroplet(t *testing.T) {
 	}
 }
 
+// There is one Mac: the tests run there one after the other, also those that ran
+// after a failed one, and the second try of that.
+func TestRunOnTheMac(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tries := map[string]int{}
+		f := &farm{found: true, run: func(_ context.Context, h *fakeHost, name string) outcome {
+			time.Sleep(4 * time.Minute)
+			tries[name]++
+			if name == "Test1" || name == "Test2" && tries[name] == 1 {
+				return failed
+			}
+			return passed
+		}}
+		tests := testsNamed(9)
+		for i := range tests {
+			tests[i].mac = true
+		}
+		r, err, green, out := play(t, t.Context(), f, tests, []string{"mac"}, 88)
+		if err != nil || green || !strings.Contains(out, "7 passed, 1 failed, 1 flaky") || !strings.Contains(out, " min, the Mac, 0 droplet-minutes, 0 builder-minutes, $0.00") {
+			t.Fatalf("err %v, green %t\n%s", err, green, out)
+		}
+		if len(f.hosts) != 1 || tries["Test1"] != 2 || tries["Test2"] != 2 {
+			t.Errorf("%d machines, tries %v", len(f.hosts), tries)
+		}
+		if _, ok := r.timings()["boot mac"]; ok {
+			t.Error("the Mac does not boot for a run")
+		}
+	})
+}
+
 // The rest of the queue does not wait until a test has failed twice.
 func TestRunGoesOnWhileATestRunsAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

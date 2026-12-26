@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/nss"
 )
 
@@ -30,8 +32,9 @@ type Command struct {
 	Env   []string
 	Stdin string
 	// User runs the command as that user, with a clean environment: exactly
-	// HOME, USER, LOGNAME, PATH (the agent's) and LC_ALL=C, then Env. The
-	// agent's other variables (SUDO_*, XDG_*, GOFLAGS...) are not passed.
+	// HOME, USER, LOGNAME, PATH (hostenv.PathOf, in which Name is found too)
+	// and LC_ALL=C, then Env. The agent's other variables (SUDO_*, XDG_*,
+	// GOFLAGS...) are not passed.
 	// The switch is made only when the user's uid is not tend's own, so
 	// tend running as that user needs no privilege. Empty runs it as tend's
 	// own user, with the agent's environment, then Env.
@@ -108,7 +111,14 @@ func (c *Ctx) command(cmd Command) (*exec.Cmd, error) {
 			return nil, err
 		}
 		p.Dir = workDir(cmd.Dir, u.HomeDir, true)
-		p.Env = userEnv(u.HomeDir, u.Username, os.Getenv("PATH"), cmd.Env)
+		uid, err := strconv.Atoi(u.Uid)
+		if err != nil {
+			return nil, fmt.Errorf("uid of %s: %w", u.Username, err)
+		}
+		if filepath.Base(cmd.Name) == cmd.Name {
+			p.Path, p.Err = hostenv.LookPath(cmd.Name, uid)
+		}
+		p.Env = userEnv(u.HomeDir, u.Username, hostenv.PathOf(uid), cmd.Env)
 	}
 	if cmd.Stdin != "" {
 		p.Stdin = strings.NewReader(cmd.Stdin)
@@ -323,6 +333,9 @@ func (c *Ctx) runGroup(p *exec.Cmd, cmd Command, stdout, stderr *bytes.Buffer) e
 // primary gid and supplementary groups. It returns nil when u's uid is
 // tend's own: switching to oneself needs nothing, and as another user than
 // root it would need a privilege tend lacks.
+//
+// macOS takes 16 groups for a process, and refuses more. A user who is in more
+// acts with the first 16, as under sudo -u there.
 func switchTo(u *user.User) (*syscall.SysProcAttr, error) {
 	uid, err := strconv.ParseUint(u.Uid, 10, 32)
 	if err != nil {
@@ -346,6 +359,9 @@ func switchTo(u *user.User) (*syscall.SysProcAttr, error) {
 			return nil, fmt.Errorf("groups of %s: %w", u.Username, err)
 		}
 		groups = append(groups, uint32(v))
+	}
+	if runtime.GOOS == "darwin" {
+		groups = groups[:min(len(groups), 16)]
 	}
 	return &syscall.SysProcAttr{Credential: &syscall.Credential{
 		Uid: uint32(uid), Gid: uint32(gid), Groups: groups,

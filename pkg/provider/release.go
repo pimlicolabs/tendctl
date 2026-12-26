@@ -44,6 +44,9 @@ func (r *Release) Types() (resource.Registry, error) {
 
 // Binary returns the path of the provider's binary for a host.
 func (r *Release) Binary(goos, goarch string) (string, error) {
+	if goos == "darwin" { // as every type of a provider (resource.Portable)
+		return "", fmt.Errorf("the provider %s does not work on macOS: guard its resources with when = host.os.family != \"macos\"", r.Schema.Name)
+	}
 	path := filepath.Join(r.Dir, fmt.Sprintf("tend-%s-%s-%s", r.Schema.Name, goos, goarch))
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("provider %s has no binary for %s/%s: %s is missing", r.Schema.Name, goos, goarch, path)

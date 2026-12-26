@@ -1035,7 +1035,7 @@ func pipxMove(c *resource.Ctx, sc scope, src, dst string) error {
 	if _, err := c.Run(sc.command("rm", []string{"-rf", "--", dst})); err != nil {
 		return err
 	}
-	_, err := c.Run(sc.command("mv", []string{"-T", "--", src, dst}))
+	_, err := c.Run(sc.command("mv", []string{"--", src, dst}))
 	return err
 }
 

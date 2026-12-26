@@ -22,7 +22,7 @@ const (
 	passed  outcome = "passed"
 	failed  outcome = "failed"
 	skipped outcome = "skipped"
-	// flaky is a job that failed, and then passed on a fresh host.
+	// flaky is a job that failed, and then passed on a fresh host, or on the Mac.
 	flaky outcome = "flaky"
 	// lost is a try that says nothing: its machine went away, or the way to it.
 	// A job is lost when that leaves it without a result, or with one failure and
@@ -62,8 +62,8 @@ type machines interface {
 }
 
 // host is a machine that runs as many tests at a time as it has slots, once it
-// has booted: a droplet, which the tests share, or a builder, on which each
-// has a container of its own.
+// has booted: a droplet, which the tests share, a builder, on which each has a
+// container of its own, or the Mac.
 type host interface {
 	name() string
 	// ours says that the run made it, and did not find it.
@@ -145,7 +145,7 @@ func (r *run) run(ctx context.Context) error {
 		left, stop := r.left, r.err
 		if time.Since(told) >= 2*time.Minute {
 			told = time.Now()
-			r.say("%d of %d jobs done, %s", len(r.jobs)-left, len(r.jobs), machineCount(r.total-r.alive[containers], r.alive[containers]))
+			r.say("%d of %d jobs done, %s", len(r.jobs)-left, len(r.jobs), machineCount(r.alive))
 		}
 		r.mu.Unlock()
 		if left == 0 || stop != nil {
@@ -255,7 +255,7 @@ func (r *run) serve(ctx context.Context, name, pool string) {
 	work := func(fresh bool) {
 		for j := r.next(h, pool, fresh, err == nil); j != nil; {
 			fit := r.try(ctx, h, j)
-			j = r.next(h, pool, false, fit && (pool == containers || time.Since(start) < useFor))
+			j = r.next(h, pool, false, fit && (renews(pool) || time.Since(start) < useFor))
 		}
 	}
 	var slots sync.WaitGroup
@@ -307,16 +307,15 @@ func (r *run) next(h host, pool string, fresh, fit bool) *job {
 	}
 	j := from[pool][0]
 	from[pool] = from[pool][1:]
-	if pool != containers && j.reason != "" {
+	if !renews(pool) && j.reason != "" {
 		r.retrying[pool]++
 	}
 	return j
 }
 
-// again puts a job back, for a host that no test has used. A container always
-// is one.
+// again puts a job back, for a host that no test has used.
 func (r *run) again(j *job) {
-	if j.reason != "" && j.pool != containers {
+	if j.reason != "" && !renews(j.pool) {
 		r.retries[j.pool] = append(r.retries[j.pool], j)
 	} else {
 		r.queue[j.pool] = slices.Insert(r.queue[j.pool], 0, j)
@@ -347,14 +346,13 @@ func (r *run) try(ctx context.Context, h host, j *job) bool {
 			v.how, v.why = lost, "its machine stopped answering"
 		}
 	}
-	// What failed can have left anything on a droplet, and a container goes with
-	// its test. A machine that lost a test takes no other: see losing.
-	fit := v.how != failed || j.pool == containers
+	// What failed can have left anything on a droplet. A machine that lost a test takes no other: see losing.
+	fit := v.how != failed || renews(j.pool)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	defer r.changed()
-	if j.reason != "" && j.pool != containers {
+	if j.reason != "" && !renews(j.pool) {
 		r.retrying[j.pool]--
 	}
 	json.NewEncoder(r.results).Encode(struct {
@@ -380,7 +378,7 @@ func (r *run) try(ctx context.Context, h host, j *job) bool {
 			r.end(j, v.how)
 			break
 		}
-		r.say("flaky  %s: it passed on a fresh host", j)
+		r.say("flaky  %s: it passed the second time", j)
 		r.recovered(j)
 		r.end(j, flaky)
 	case lost:
@@ -398,7 +396,7 @@ func (r *run) try(ctx context.Context, h host, j *job) bool {
 		r.end(j, lost)
 	case failed:
 		if retry {
-			r.say("FAIL   %s: again on a fresh host", j)
+			r.say("FAIL   %s: a second time", j)
 			r.end(j, failed)
 			break
 		}
@@ -548,15 +546,14 @@ func (r *run) report(tests []test, full bool, last *fullRun, took time.Duration)
 	fmt.Fprintf(r.out, "%d jobs: %d passed, %d failed%s, %d flaky, %d skipped (%d that ran in the last full run), %d not run\n",
 		len(r.jobs), count[passed], red, ofFailed, count[flaky], count[skipped], newSkips, count[""])
 	fmt.Fprintf(r.out, "%d tests: %d ran nowhere\n", len(tests), nowhere)
-	droplets, dropletTime := 0, time.Duration(0)
-	for pool, n := range r.made {
-		if pool != containers {
-			droplets += n
-			dropletTime += r.lived[pool]
+	dropletTime := time.Duration(0)
+	for pool, lived := range r.lived {
+		if pool != containers && pool != macImage {
+			dropletTime += lived
 		}
 	}
 	fmt.Fprintf(r.out, "%s min, %s, %.0f droplet-minutes, %.0f builder-minutes, $%.2f\n",
-		clock(took), machineCount(droplets, r.made[containers]), dropletTime.Minutes(), r.lived[containers].Minutes(), r.cost)
+		clock(took), machineCount(r.made), dropletTime.Minutes(), r.lived[containers].Minutes(), r.cost)
 	if len(failedTests) > 0 {
 		var on []string
 		for _, name := range failedTests {

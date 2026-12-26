@@ -47,11 +47,22 @@ not end at the first goes on by itself, and tend does not record what it does.
 
 ### The environment commands run in
 
-What a command does should not depend on who runs tend. Every command gets the
-same `PATH` (`/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/usr/bin`,
-`/sbin`, `/bin`), the C locale and umask 022. A command run as a user, such as an
+What a command does should not depend on who runs tend, or on whether tend came
+over SSH or was started with `sudo` on the machine itself. Every command gets the
+`HOME` of the user it runs as, the same `PATH` (`/usr/local/sbin`,
+`/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`), the C locale and
+umask 022. A command run as a user, such as an
 `exec` with `user`, also starts in that user's home and sees only `HOME`,
 `USER`, `LOGNAME`, `PATH`, `LC_ALL` and the variables its resource sets.
+
+On macOS, `PATH` depends on the user. As root, tend runs no program from a
+directory that a user can write, and Homebrew's directories belong to the user
+who installed it. So root's `PATH` has the system's directories (`/usr/bin`,
+`/bin`, `/usr/sbin`, `/sbin`), and before them `/usr/local/bin` and
+`/usr/local/sbin` where only root can write those. A command run as a user has
+Homebrew's first: `/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin` and
+`/usr/local/sbin`. To use what Homebrew installed, set `user`, or write the
+command's full path.
 
 ## State
 

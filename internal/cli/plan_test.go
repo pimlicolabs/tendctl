@@ -158,3 +158,12 @@ Plan: 1 to create, 1 to update, 3 to trigger, 1 to move.
 		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
 	}
 }
+
+// A plan that stops at problems does not say that the host matches the config.
+func TestRenderProblemsAlone(t *testing.T) {
+	var out strings.Builder
+	renderPlan(&out, &engine.Plan{Problems: []engine.Problem{{Address: "apt_package.x", Message: "does not work here"}}})
+	if want := "Nothing is planned: the config first has to settle the problems below.\n"; out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}

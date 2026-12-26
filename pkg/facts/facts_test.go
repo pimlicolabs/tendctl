@@ -3,6 +3,7 @@ package facts
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -121,5 +122,29 @@ func TestReadSystemVersion(t *testing.T) {
 	}
 	if _, err := readSystemVersion(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("a missing file is an error")
+	}
+}
+
+func TestGroupName(t *testing.T) {
+	want := "root"
+	if runtime.GOOS == "darwin" {
+		want = "wheel"
+	}
+	if got, err := groupName("0"); err != nil || got != want {
+		t.Errorf("the group of gid 0 = %q, %v; want %q", got, err, want)
+	}
+	if got, err := groupName("3999000009"); err != nil || got != "3999000009" {
+		t.Errorf("a gid without a name = %q, %v", got, err)
+	}
+}
+
+func TestGather(t *testing.T) {
+	t.Setenv("SUDO_USER", "")
+	f, err := Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.User == "" || f.Group == "" || f.Home == "" {
+		t.Errorf("user %q, group %q, home %q", f.User, f.Group, f.Home)
 	}
 }

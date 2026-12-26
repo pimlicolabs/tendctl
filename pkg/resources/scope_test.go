@@ -22,8 +22,14 @@ func fakeAccounts(t *testing.T, homes map[string]string) {
 	dir := t.TempDir()
 	body := "[ \"$1\" = initgroups ] && echo \"$2\" && exit\n[ \"$1\" = passwd ] || exit 1\ncase \"$2\" in\n"
 	uid := 2000
+	me, err := user.Current()
+	must(t, err)
 	for name, home := range homes {
-		body += name + ") echo '" + name + ":x:" + strconv.Itoa(uid) + ":" + strconv.Itoa(uid+1) + "::" + home + ":/bin/sh' ;;\n"
+		id := uid
+		if name == me.Username { // tend runs its commands as itself
+			id = os.Getuid()
+		}
+		body += name + ") echo '" + name + ":x:" + strconv.Itoa(id) + ":" + strconv.Itoa(uid+1) + "::" + home + ":/bin/sh' ;;\n"
 		uid += 10
 	}
 	body += "*) exit 2 ;;\nesac\n"

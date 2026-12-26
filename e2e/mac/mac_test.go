@@ -1,0 +1,88 @@
+package mac
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestCareful(t *testing.T) {
+	for _, ok := range []string{
+		"cat /etc/hosts; ls /Users",
+		"rm -rf /opt/tend-e2e/x /Users/tend-op/.ssh",
+		"mkdir /opt/tend-e2e/x && cd /opt/tend-e2e/x && rm -r a b && mv c d; chmod 0700 c",
+		"rm -f '/opt/tend-e2e/a b' 2>/dev/null || true",
+		"echo rm -rf /Users >&2",
+		"echo 'rm /etc/hosts' > /opt/tend-e2e/script",
+		"chown -R root:wheel /opt/tend-e2e/x; chmod u+w ~/tend-e2e/x",
+		"find /etc -name hosts; find /opt/tend-e2e -type f -delete",
+		"sysadminctl -deleteUser tend-op 2>&1; dscl . -delete /Users/tend-op",
+		"su -l tend-op -c 'cd /opt/tend-e2e/x && rm f'",
+	} {
+		if err := Careful(ok); err != nil {
+			t.Errorf("%s: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		"rm -rf /Users/customer",
+		"rm -rf /opt/tend-e2e/x /opt/homebrew",
+		"rm -rf /opt/tend-e2e/../homebrew",
+		"rm -rf /opt/tend-e2e/$x",
+		"d=/opt; rm -rf $d",
+		"rm -rf Users",
+		"cd /opt/tend-e2e && cd / && rm -rf Users",
+		"cd /opt/tend-e2e/x && rm -rf ../../homebrew",
+		"true && sudo -n rm -rf /etc/hosts",
+		"if test -e /x; then rm /etc/hosts; fi",
+		"(rm /etc/hosts)",
+		"x=$(rm /etc/hosts)",
+		"/bin/rm 2>/dev/null /etc/hosts",
+		`rm "/etc/hosts"`,
+		"sh -c 'cd / && rm etc/hosts'",
+		"su -l tend-op -c 'rm ~/.zshrc'",
+		"mv /etc/hosts /opt/tend-e2e/x",
+		"chmod 0777 /opt/homebrew",
+		"chown -R tend-op ~/.ssh",
+		"find /opt -name x -delete",
+		"find /opt/homebrew -exec rm {} +",
+		"sysadminctl -deleteUser customer",
+		"dscl . -delete /Users/customer",
+	} {
+		if Careful(bad) == nil {
+			t.Errorf("%s: not refused", bad)
+		}
+	}
+}
+
+func TestLock(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
+	first, err := Lock(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := Lock(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a second lock: %v", err)
+	}
+	got := make(chan *os.File)
+	go func() {
+		f, err := Lock(t.Context())
+		if err != nil {
+			t.Error(err)
+		}
+		got <- f
+	}()
+	select {
+	case <-got:
+		t.Fatal("two have the lock")
+	case <-time.After(50 * time.Millisecond):
+	}
+	first.Close()
+	(<-got).Close()
+}

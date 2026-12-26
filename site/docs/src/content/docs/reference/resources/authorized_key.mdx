@@ -16,6 +16,8 @@ Other lines with the same key are deleted; the rest of the file is left alone. T
 
 Removing it deletes the lines with the key, and the file and `~/.ssh` if tend created them and they are left empty; the plan fails rather than delete the last key that logs in root or the user tend connects as. Keys that leave the config are deleted before new ones are added, so swapping that last key takes two applies: one with both keys, one with the new key alone. With `absent = true`, removing it changes no line.
 
+Works on Linux.
+
 ## Example
 
 ```hcl

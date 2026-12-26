@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/pimlicolabs/tendctl/pkg/state"
 )
@@ -55,6 +56,7 @@ func External(name, doc string, spec, observed reflect.Type, traits Traits, ops 
 	return &Type{
 		Name:         name,
 		Doc:          doc,
+		Systems:      linuxAlone,
 		SpecType:     spec,
 		ObservedType: observed,
 
@@ -99,6 +101,7 @@ func (t *Type) CoreOnly() []string {
 		has  bool
 	}{
 		{"a claimed path", t.ClaimsPath},
+		{"Portable", !slices.Equal(t.Systems, linuxAlone)},
 		{"Batcher", t.createBatch != nil},
 		{"Matcher", t.match != nil},
 		{"Previewer", t.preview != nil},

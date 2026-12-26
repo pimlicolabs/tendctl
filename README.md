@@ -154,17 +154,24 @@ host, reads the state in `/var/lib/tend`, refreshes every resource, plans, and
 applies, saving state after every resource. It stops when the controller is
 cancelled (Ctrl-C) or gone: it interrupts the command it is at, starts nothing
 more and releases the lock. Every command it runs, an
-`exec`'s included, gets systemd's default `PATH`
-(`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), the C
+`exec`'s included, gets the `HOME` of the user it runs as, systemd's default
+`PATH` (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), the C
 locale (`LC_ALL=C`, without `LANGUAGE`) and umask 022, whatever the ssh
-session and sudo pass on, so tools print the same English messages on every
+session and sudo pass on, and also when tend manages the machine it is on. So tools print the same English messages on every
 host, and what they install for every user, such as a language package's
 commands, is readable by every user under a hardened umask too. Commands
 run as a user, root included (an `exec`'s, a `git_repo`'s, the language
 packages' tools), get a clean environment: exactly `HOME`, `USER`,
-`LOGNAME`, that `PATH` and `LC_ALL=C`, plus the resource's own variables,
+`LOGNAME`, `PATH` and `LC_ALL=C`, plus the resource's own variables,
 and start in the user's home (`/` when it is missing). Nothing else of the
 ssh session or sudo reaches them, such as `SUDO_USER` or `XDG_*`.
+
+On macOS, root's `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin`, after
+`/usr/local/bin` and `/usr/local/sbin` where only root can write them: tend, as
+root, runs no program from a directory that a user can write, and Homebrew's
+belong to the user who installed it. A command that runs as a user has
+Homebrew's directories first: `/opt/homebrew/bin`, `/opt/homebrew/sbin`,
+`/usr/local/bin`, `/usr/local/sbin`.
 
 State records whether tend **created** each resource or **adopted** one that
 was already there, which it recognizes by a stable identity such as a path or
@@ -234,7 +241,7 @@ cmd/tend       the tend binary
 internal/cli   the CLI: flags and rendering only
 internal/docs  generates the documentation's reference pages from the code
 site/          the website: a landing page, and the documentation in site/docs
-e2e/           end-to-end tests on containers and droplets of every distribution
+e2e/           end-to-end tests on containers and droplets of every distribution, and on a Mac
 scripts/       the runner of the e2e tests, and building providers
 ```
 
@@ -251,8 +258,13 @@ install a `tendctl` link to the same binary, for hosts where another `tend`
 is already installed.
 
 Build static (`CGO_ENABLED=0`): the same binary is copied to hosts as the
-agent. To manage a host of another architecture, build for it and pass
-`--agent-binary linux/arm64=./tend-arm64`.
+agent. To manage a host of another system or architecture, build for it and pass
+the binary, such as for a Mac with Apple silicon:
+
+```sh
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o tend-darwin-arm64 ./cmd/tend
+tend plan --host user@mac --agent-binary darwin/arm64=./tend-darwin-arm64
+```
 
 ## Testing
 
@@ -267,7 +279,7 @@ The e2e tests run on machines that `scripts/e2e` makes at DigitalOcean, and remo
 [e2e/README.md](e2e/README.md) says how to write one, which command to use when, and how
 to read the result.
 
-Lint: `gofmt -l . && go vet ./...`.
+Lint: `gofmt -l . && go vet ./... && GOOS=darwin go vet ./...`.
 
 ## Documentation
 

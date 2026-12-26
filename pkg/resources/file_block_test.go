@@ -84,12 +84,12 @@ func TestFileBlockNormalize(t *testing.T) {
 }
 
 func TestFileBlockID(t *testing.T) {
-	s := blockSpec(t, `{"path":"/etc/ssh/sshd_config","content":"x"}`)
-	if got := FileBlock.ID(s); got != "/etc/ssh/sshd_config: # {mark} TEND MANAGED BLOCK" {
+	s := blockSpec(t, `{"path":"/opt/app/sshd_config","content":"x"}`)
+	if got := FileBlock.ID(s); got != "/opt/app/sshd_config: # {mark} TEND MANAGED BLOCK" {
 		t.Fatalf("id %q", got)
 	}
 	paths, err := FileBlock.ManagedPaths(nil, s)
-	if err != nil || strings.Join(paths, " ") != "/etc/ssh/sshd_config" {
+	if err != nil || strings.Join(paths, " ") != "/opt/app/sshd_config" {
 		t.Fatalf("managed paths %v, %v", paths, err)
 	}
 	// Through a link, or a linked directory, the file the block is in is

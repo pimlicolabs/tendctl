@@ -353,7 +353,9 @@ Mark a secret with [`sensitive`](#sensitive-values) to keep it out of all of the
 
 `--ssh-option` holds for every host that ssh reaches. It comes after the
 [`ssh_options`](#ssh-options) of the file, and relative paths in it start at the fleet
-file. `--agent-binary` and `--provider` hold for the whole run.
+file. `--provider` holds for the whole run. So does `--agent-binary`, which names a
+platform: with `--agent-binary darwin/arm64=./tend-darwin-arm64`, a fleet on a Linux
+machine can have Macs beside its Linux hosts, and each host gets the binary of its own.
 
 `--var`, `--host`, `--container` and `--state-dir` are errors with `-f`, and so is
 `-c`, except for `tend fmt`.

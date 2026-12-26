@@ -891,6 +891,12 @@ host "broken-2" { config = ["./broken"] }`)
 	if err := os.WriteFile(broken, []byte("file \"x\" { paht = host.hostname }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// An error names a config's file by where links lead: a Mac's temporary
+	// directory is reached through one.
+	broken, err := filepath.EvalSymlinks(broken)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	out, stderr, err := runTend(t, "validate", "-f", path)
 	ee, ok := errors.AsType[*exitError](err)
