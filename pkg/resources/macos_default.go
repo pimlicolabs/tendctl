@@ -174,7 +174,7 @@ func (s *MacOSDefaultSpec) read(c *resource.Ctx, sc scope) (v any, exists bool, 
 	}
 	keys, err := domainKeys([]byte(out))
 	if err != nil {
-		return nil, false, err
+		return nil, false, c.Misread("plutil", err)
 	}
 	if len(keys) == 0 {
 		if err := s.checkReadable(c, sc); err != nil {
@@ -203,7 +203,7 @@ func (s *MacOSDefaultSpec) checkReadable(c *resource.Ctx, sc scope) error {
 		return err
 	}
 	if out = strings.TrimSpace(out); out != "" {
-		return fmt.Errorf("macOS does not let %s read the domain %s: %s. If it is a protected domain, the program that runs tend needs Full Disk Access (System Settings, Privacy & Security)", sc.Owner.Name, s.Domain, out)
+		return fmt.Errorf("macOS does not let %s read the domain %s: %s. If it is a protected domain, the program that runs tend needs Full Disk Access (System Settings, Privacy & Security)", sc.Owner.Name, s.Domain, c.Shown(out))
 	}
 	return nil
 }

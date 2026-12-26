@@ -235,12 +235,18 @@ func TestBrewOwner(t *testing.T) {
 
 func TestBrewError(t *testing.T) {
 	_, exit := (&resource.Ctx{Context: t.Context()}).Run(resource.Command{Name: "false"})
-	err := brewFailed(fmt.Errorf("%w\na/b: changed remote from https://bot:s3cret@e.com/x to https://e.com/python@3", exit))
+	c := &resource.Ctx{Context: t.Context()}
+	failed := fmt.Errorf("%w\na/b: changed remote from https://bot:s3cret@e.com/x to https://e.com/python@3", exit)
+	err := brewFailed(c, failed)
 	if got := err.Error(); strings.Contains(got, "s3cret") || !strings.Contains(got, "from https://****@e.com/x to https://e.com/python@3") {
 		t.Errorf("shown: %s", got)
 	}
-	if !refused(err) || brewFailed(nil) != nil {
+	if !refused(err) || brewFailed(c, nil) != nil {
 		t.Errorf("no failure of brew: %v", err)
+	}
+	c.ShowOutput = true
+	if got := brewFailed(c, failed).Error(); !strings.Contains(got, "s3cret") {
+		t.Errorf("asked to show it: %s", got)
 	}
 }
 
@@ -270,7 +276,7 @@ func TestBrewHint(t *testing.T) {
 		{"Warning: Cask 'tend-no-such-cask' is unavailable: No Cask with this name exists.\nError: No casks found for tend-no-such-cask.", ""},
 		{"Error: hello was installed from the tend/e2e tap", ""},
 	} {
-		if got := brewHint(tc.out, "ann"); !strings.HasPrefix(got, tc.want) || tc.want == "" && got != "" {
+		if got := brewHint(&resource.Ctx{}, tc.out, "ann"); !strings.HasPrefix(got, tc.want) || tc.want == "" && got != "" {
 			t.Errorf("%s:\ngot %q, want %q", tc.out, got, tc.want)
 		}
 	}

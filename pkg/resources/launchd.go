@@ -313,12 +313,16 @@ func (st jobState) cannotStart() bool { return st.props["last exit code"] == "78
 // failing says why launchd does not have a loaded job up although it is due,
 // or is "". A job that ended and is not to start again by itself is none of
 // that, whatever its exit code: it had its turn.
-func (st jobState) failing() string {
+func (st jobState) failing(c *resource.Ctx) string {
 	code, signal := st.props["last exit code"], st.props["last terminating signal"]
 	switch {
 	case !st.Loaded || st.props["state"] != "spawn scheduled":
 	case st.cannotStart():
-		return st.notStarted()
+		program := st.props["program"]
+		if c.HideOutput { // the state has this too, so ShowOutput does not count
+			program = resource.OutputHidden
+		}
+		return st.notStarted(program)
 	case signal != "":
 		return "it does not stay up: it was ended by signal " + signal
 	case code != "0" && code != "(never exited)":
@@ -327,8 +331,10 @@ func (st jobState) failing() string {
 	return ""
 }
 
-func (st jobState) notStarted() string {
-	return fmt.Sprintf("%q did not start, or ended with %s: is it there, and executable?", st.props["program"], st.props["last exit code"])
+// notStarted says that launchd did not start the program, which launchctl names:
+// it is a part of the plist.
+func (st jobState) notStarted(program string) string {
+	return fmt.Sprintf("%q did not start, or ended with %s: is it there, and executable?", program, st.props["last exit code"])
 }
 
 // settled reports whether it is known what became of a job that was just
@@ -377,7 +383,7 @@ func (j *launchdJob) load(c *resource.Ctx, path string) error {
 		c.Logf("launchd ignores a part of %s: a key it does not know, or a value of another type than it takes", path)
 	}
 	if st.cannotStart() {
-		return errors.New(st.notStarted())
+		return errors.New(st.notStarted(c.Shown(st.props["program"])))
 	}
 	return nil
 }
@@ -782,7 +788,7 @@ func (launchdImpl) Read(c *resource.Ctx, s *LaunchdServiceSpec) (launchdObserved
 	if st.NoSession {
 		o.Running = *s.Running // decided at the next login
 	}
-	if why := st.failing(); why != "" && *s.Running {
+	if why := st.failing(c); why != "" && *s.Running {
 		o.Problems = append(o.Problems, why)
 	}
 	return o, exists, nil
@@ -879,7 +885,7 @@ func (j *launchdJob) apply(c *resource.Ctx, was jobFile, cur launchdObserved) er
 		if err != nil {
 			return err
 		}
-		again := len(cur.Problems) > 0 && (before.failing() != "" || j.outdated(was, before) != "")
+		again := len(cur.Problems) > 0 && (before.failing(c) != "" || j.outdated(was, before) != "")
 		if err := j.converge(c, path, enabled, running, again); err != nil || !was.unloaded {
 			return err
 		}

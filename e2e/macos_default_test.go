@@ -237,6 +237,12 @@ func TestMacOSDefaultUnreadable(t *testing.T) {
 				t.Errorf("the plan of %s: %v, %+v", what, err, p)
 			}
 		}
+		// Of a sensitive value, what head says of the file is hidden.
+		secret := h.graph(macDefault("x", domain, `key = "k"; value = sensitive("hunter2-One"); user = host.user`))
+		if _, err := h.target.Plan(t.Context(), secret); err == nil || !strings.Contains(err.Error(), " read the domain "+domain+": (output hidden). If it is a protected domain") ||
+			!strings.Contains(err.Error(), "--show-sensitive") {
+			t.Errorf("the plan of a sensitive value: %v", err)
+		}
 		for range 2 { // the record stays, so the second is as the first
 			p := h.plan(h.graph(""))
 			if got := summary(p); got != "macos_default.x:delete" {

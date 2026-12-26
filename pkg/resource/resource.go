@@ -903,6 +903,7 @@ func (t *Type) Survey(c *Ctx, spec any) ([]string, error) {
 	if t.survey == nil {
 		return nil, nil
 	}
+	defer t.hiding(c, spec)()
 	return t.survey(c, spec)
 }
 

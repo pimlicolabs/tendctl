@@ -15,6 +15,7 @@ import (
 	lib "howett.net/plist"
 
 	"github.com/pimlicolabs/tendctl/pkg/resource"
+	"github.com/pimlicolabs/tendctl/pkg/state"
 )
 
 // macosDefault decodes a spec as the engine does.
@@ -262,6 +263,68 @@ func TestMacOSDefaultUnreadable(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestMacOSDefaultHidden: what defaults, plutil and head print is hidden for a
+// setting with a sensitive value, in every operation, and shown for another one.
+func TestMacOSDefaultHidden(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	u, err := user.Current()
+	must(t, err)
+	me, home, bin := u.Username, t.TempDir(), t.TempDir()
+	fakeAccounts(t, map[string]string{me: home})
+	onPath(t, bin)
+	prefs := filepath.Join(home, "Library/Preferences")
+	must(t, os.MkdirAll(prefs, 0o755))
+	// The key is there. This plutil passes it on, and defaults has what it says
+	// of a value in a spelling of its own.
+	const (
+		export  = `echo '<plist version="1.0"><dict><key>k</key><string>TOK3N</string></dict></plist>'`
+		refuses = `echo TOK3N not written >&2; exit 1`
+		empty   = `echo '<plist version="1.0"><dict/></plist>'`
+	)
+	for name, tc := range map[string]struct {
+		defaults, plutil string
+		locked           bool
+		run              func(c *resource.Ctx, spec any) error
+		hidden, shown    string // how the errors end
+	}{
+		"a write that fails": {`case $1 in import) ` + refuses + ` ;; *) ` + empty + ` ;; esac`, "cat", false, func(c *resource.Ctx, spec any) error {
+			_, _, err := MacOSDefault.Create(c, spec)
+			return err
+		}, "defaults: exit status 1 (output hidden)", "defaults: exit status 1\nTOK3N not written"},
+		"a removal that fails": {`case $1 in delete) ` + refuses + ` ;; *) ` + export + ` ;; esac`, "cat", false, func(c *resource.Ctx, spec any) error {
+			return MacOSDefault.Delete(c, &state.Record{ID: MacOSDefault.ID(spec), Spec: json.RawMessage(`{"domain": "dev.tend.x", "key": "k", "value": "tok3n", "user": "` + me + `"}`)})
+		}, "defaults: exit status 1 (output hidden)", "defaults: exit status 1\nTOK3N not written"},
+		"a read that fails":   {export, refuses, false, readDefault, "plutil: exit status 1 (output hidden)", "TOK3N not written"},
+		"no property list":    {export, "echo TOK3N", false, readDefault, "tend cannot read what plutil printed (output hidden)", ""},
+		"a domain it may not": {empty, "cat", true, readDefault, "read the domain dev.tend.x: (output hidden). If it is a protected domain, the program that runs tend needs Full Disk Access (System Settings, Privacy & Security)", "Privacy & Security)"},
+	} {
+		fakeTool(t, bin, "defaults", tc.defaults)
+		fakeTool(t, bin, "plutil", tc.plutil)
+		file := filepath.Join(prefs, "dev.tend.x.plist")
+		must(t, os.RemoveAll(file))
+		if tc.locked {
+			must(t, os.WriteFile(file, nil, 0))
+		}
+		spec, err := macosDefault(`{"domain": "dev.tend.x", "key": "k", "value": "tok3n", "user": "` + me + `"}`)
+		must(t, err)
+		c := &resource.Ctx{Context: t.Context(), Holds: map[string]bool{"macos_default " + MacOSDefault.ID(spec): true}}
+		if err := tc.run(c, spec); err == nil || !strings.HasSuffix(err.Error(), tc.hidden) || strings.Contains(err.Error(), "TOK3N") {
+			t.Errorf("%s: %v, want %s", name, err, tc.hidden)
+		}
+		c = &resource.Ctx{Context: t.Context()}
+		if err := tc.run(c, spec); err == nil || !strings.HasSuffix(err.Error(), tc.shown) || strings.Contains(err.Error(), "hidden") {
+			t.Errorf("%s, of a value that is not sensitive: %v, want %s", name, err, tc.shown)
+		}
+	}
+}
+
+func readDefault(c *resource.Ctx, spec any) error {
+	_, _, err := MacOSDefault.Read(c, spec)
+	return err
 }
 
 // TestMacOSDefaultManagedPaths: a directory that purges keeps the settings file,

@@ -95,7 +95,7 @@ func TestLaunchdJobState(t *testing.T) {
 			t.Errorf("%s: path %q", file, props["path"])
 		}
 		st := jobState{Loaded: true, props: props}
-		if got := st.failing(); !strings.Contains(got, want.failing) || (got == "") != (want.failing == "") {
+		if got := st.failing(&resource.Ctx{}); !strings.Contains(got, want.failing) || (got == "") != (want.failing == "") {
 			t.Errorf("%s: failing %q, want %q", file, got, want.failing)
 		}
 		if got := st.settled(); got != want.settled {

@@ -106,7 +106,8 @@ func (b *homebrew) tap(c *resource.Ctx, name string) (tapInfo, error) {
 	if err != nil {
 		return tapInfo{}, err
 	}
-	return parseTapInfo(out)
+	t, err := parseTapInfo(out)
+	return t, c.Misread("brew", err)
 }
 
 func (brewTapImpl) Read(c *resource.Ctx, s *BrewTapSpec) (brewTapObserved, bool, error) {
@@ -236,7 +237,7 @@ func (b *homebrew) moveTap(c *resource.Ctx, name, to string, trusts bool) error 
 		uerr = b.trust(c, name, true)
 	}
 	if uerr != nil {
-		err = fmt.Errorf("%w; going back to %s failed: %w", err, redactGitURLs(t.Remote), uerr)
+		err = fmt.Errorf("%w; going back to %s failed: %w", err, c.Shown(redactGitURLs(t.Remote)), uerr)
 	}
 	return err
 }

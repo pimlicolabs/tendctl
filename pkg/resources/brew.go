@@ -135,7 +135,7 @@ func (b *homebrew) ask(c *resource.Ctx, env []string, args ...string) (string, e
 		return "", err
 	}
 	out, err := c.Output(cmd)
-	return out, brewFailed(err)
+	return out, brewFailed(c, err)
 }
 
 // brewError is the error of a brew that failed, without the credentials in the
@@ -147,9 +147,11 @@ var brewUserinfo = regexp.MustCompile(`(://)[^\s/]*@`)
 func (e brewError) Error() string { return brewUserinfo.ReplaceAllString(e.err.Error(), "${1}****@") }
 func (e brewError) Unwrap() error { return e.err }
 
-func brewFailed(err error) error {
-	if err == nil {
-		return nil
+// brewFailed makes the error of brew, or nil, a brewError, unless the person
+// running tend asked to see what is hidden.
+func brewFailed(c *resource.Ctx, err error) error {
+	if err == nil || c.ShowOutput {
+		return err
 	}
 	return brewError{err}
 }
@@ -175,8 +177,8 @@ func (b *homebrew) run(c *resource.Ctx, args ...string) (string, error) {
 func (b *homebrew) runCommand(c *resource.Ctx, cmd resource.Command) (string, error) {
 	c.Logf("brew %s", strings.Join(cmd.Args, " "))
 	out, err := retryBusy(c, brewLockWait, func(time.Duration) (string, error) { return c.Run(cmd) }, brewLocked)
-	err = brewFailed(err)
-	if hint := brewHint(out, cmd.User); err != nil && hint != "" {
+	err = brewFailed(c, err)
+	if hint := brewHint(c, out, cmd.User); err != nil && hint != "" {
 		err = fmt.Errorf("%w\n%s", err, hint)
 	}
 	return out, err
@@ -257,9 +259,9 @@ var unknownInTap = regexp.MustCompile(`No available formula with the name "[^"]+
 
 // brewHint says what helps against a failure of brew, whose output is out and
 // which user ran, or is "".
-func brewHint(out, user string) string {
+func brewHint(c *resource.Ctx, out, user string) string {
 	if m := untrustedTap.FindStringSubmatch(out); m != nil {
-		return fmt.Sprintf("To let Homebrew load everything in %s, set trust = true on its brew_tap", m[1])
+		return fmt.Sprintf("To let Homebrew load everything in %s, set trust = true on its brew_tap", c.Shown(m[1]))
 	}
 	switch {
 	case strings.Contains(out, "sudo: a password is required"), strings.Contains(out, "requires sudo, but sudo is unavailable"):

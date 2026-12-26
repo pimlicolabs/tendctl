@@ -27,7 +27,7 @@ func TestFormulaNamed(t *testing.T) {
 		{`{"formulae":[],"casks":[]}`, "x", ""},
 		{`oops`, "x", "brew info: "},
 	} {
-		err := formulaNamed(tc.out, tc.name)
+		err := formulaNamed(&resource.Ctx{}, tc.out, tc.name)
 		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.HasPrefix(err.Error(), tc.want)) {
 			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
 		}

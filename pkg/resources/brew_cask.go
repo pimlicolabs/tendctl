@@ -111,12 +111,12 @@ func (b *homebrew) appsOf(c *resource.Ctx, name string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return caskInfoApps(out, name)
+	return caskInfoApps(c, out, name)
 }
 
 // caskInfoApps reads the apps' paths from what brew info --json=v2 prints for
 // the cask name, and refuses a name that the cask had before.
-func caskInfoApps(out, name string) ([]string, error) {
+func caskInfoApps(c *resource.Ctx, out, name string) ([]string, error) {
 	var info struct {
 		Casks []struct {
 			FullToken string                       `json:"full_token"`
@@ -124,14 +124,15 @@ func caskInfoApps(out, name string) ([]string, error) {
 		} `json:"casks"`
 	}
 	if err := json.Unmarshal([]byte(out), &info); err != nil {
-		return nil, fmt.Errorf("brew info: %w", err)
+		return nil, c.Misread("brew", fmt.Errorf("brew info: %w", err))
 	}
 	if len(info.Casks) == 0 {
 		return nil, nil
 	}
 	k := info.Casks[0]
 	if k.FullToken != name {
-		return nil, fmt.Errorf("the cask %s is called %s now: write name = %q", name, k.FullToken, k.FullToken)
+		is := c.Shown(k.FullToken)
+		return nil, fmt.Errorf("the cask %s is called %s now: write name = %q", name, is, is)
 	}
 	var apps []string
 	for _, a := range k.Artifacts {
@@ -186,7 +187,7 @@ func (b *homebrew) installCask(c *resource.Ctx, name string, adopt bool) error {
 	out, err := b.install(c, name, options...)
 	switch {
 	case err == nil:
-		return b.checkCask(name, true, out)
+		return b.checkCask(c, name, true, out)
 	case adopt:
 		return err // an app that was there before is not tend's to delete
 	}
@@ -210,15 +211,15 @@ func (b *homebrew) dropHalf(c *resource.Ctx, name string, err error) error {
 
 // checkCask is an error unless the cask is installed, or is not, after a brew
 // command that said it was done and printed out.
-func (b *homebrew) checkCask(name string, want bool, out string) error {
+func (b *homebrew) checkCask(c *resource.Ctx, name string, want bool, out string) error {
 	_, ok, err := b.cask(name)
 	switch {
 	case err != nil || ok == want:
 		return err
 	case want:
-		return fmt.Errorf("brew did not install %s:\n%s", name, strings.TrimSpace(out))
+		return fmt.Errorf("brew did not install %s:\n%s", name, c.Shown(strings.TrimSpace(out)))
 	}
-	return fmt.Errorf("brew uninstall left %s:\n%s", name, strings.TrimSpace(out))
+	return fmt.Errorf("brew uninstall left %s:\n%s", name, c.Shown(strings.TrimSpace(out)))
 }
 
 func (brewCaskImpl) Update(c *resource.Ctx, s *BrewCaskSpec, current brewCaskObserved, _ struct{}) error {
@@ -240,7 +241,7 @@ func (brewCaskImpl) Update(c *resource.Ctx, s *BrewCaskSpec, current brewCaskObs
 		return nil
 	case !ok:
 		err := b.installCask(c, s.Name, true)
-		if err != nil && strings.Contains(err.Error(), "is different from the one being installed") {
+		if err != nil && strings.Contains(resource.Printed(err), "is different from the one being installed") {
 			err = fmt.Errorf("%w\nUpdate the app that is there to the cask's version, or remove it, and apply again", err)
 		}
 		return err
@@ -254,11 +255,11 @@ func (brewCaskImpl) Update(c *resource.Ctx, s *BrewCaskSpec, current brewCaskObs
 	if err != nil {
 		return err
 	}
-	if err := b.checkCask(s.Name, true, out); err != nil {
+	if err := b.checkCask(c, s.Name, true, out); err != nil {
 		return err
 	}
 	if k, _, err = b.cask(s.Name); err == nil && len(k.Missing) > 0 {
-		err = fmt.Errorf("brew reinstall did not bring back %s:\n%s", strings.Join(k.Missing, ", "), strings.TrimSpace(out))
+		err = fmt.Errorf("brew reinstall did not bring back %s:\n%s", strings.Join(k.Missing, ", "), c.Shown(strings.TrimSpace(out)))
 	}
 	return err
 }
@@ -283,7 +284,7 @@ func (b *homebrew) uninstallCask(c *resource.Ctx, k cask) error {
 	if err != nil {
 		return err
 	}
-	return b.checkCask(k.Name, false, out)
+	return b.checkCask(c, k.Name, false, out)
 }
 
 // uninstallCasks uninstalls the casks that are installed, each before those that

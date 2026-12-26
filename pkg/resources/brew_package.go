@@ -121,7 +121,7 @@ func (b *homebrew) installFormula(c *resource.Ctx, s *BrewPackageSpec) error {
 	case rerr != nil:
 		return errors.Join(err, rerr)
 	case !ok && err == nil:
-		return fmt.Errorf("brew install did not install %s:\n%s", s.Name, strings.TrimSpace(out))
+		return fmt.Errorf("brew install did not install %s:\n%s", s.Name, c.Shown(strings.TrimSpace(out)))
 	case !ok:
 		return err
 	}
@@ -148,12 +148,12 @@ func (b *homebrew) checkFormula(c *resource.Ctx, name string) error {
 	if err != nil {
 		return err
 	}
-	return formulaNamed(out, name)
+	return formulaNamed(c, out, name)
 }
 
 // formulaNamed is checkFormula's decision, from what brew info --json=v2
 // prints.
-func formulaNamed(out, name string) error {
+func formulaNamed(c *resource.Ctx, out, name string) error {
 	var info struct {
 		Formulae []struct {
 			FullName string   `json:"full_name"`
@@ -161,16 +161,17 @@ func formulaNamed(out, name string) error {
 		} `json:"formulae"`
 	}
 	if err := json.Unmarshal([]byte(out), &info); err != nil {
-		return fmt.Errorf("brew info: %w", err)
+		return c.Misread("brew", fmt.Errorf("brew info: %w", err))
 	}
 	if len(info.Formulae) == 0 || info.Formulae[0].FullName == name {
 		return nil
 	}
 	f := info.Formulae[0]
+	is := c.Shown(f.FullName)
 	if slices.Contains(f.Aliases, path.Base(name)) {
-		return fmt.Errorf("%s is an alias of the formula %s: write name = %q", name, f.FullName, f.FullName)
+		return fmt.Errorf("%s is an alias of the formula %s: write name = %q", name, is, is)
 	}
-	return fmt.Errorf("the formula %s is called %s now: write name = %q", name, f.FullName, f.FullName)
+	return fmt.Errorf("the formula %s is called %s now: write name = %q", name, is, is)
 }
 
 func (brewPackageImpl) Update(c *resource.Ctx, s *BrewPackageSpec, current brewObserved, _ struct{}) error {
@@ -209,7 +210,7 @@ func (b *homebrew) link(c *resource.Ctx, f formula) error {
 	}
 	now, ok, err := b.formula(f.Name)
 	if err == nil && (!ok || now.Unlinked) {
-		err = fmt.Errorf("brew link had no effect on %s:\n%s", f.Name, strings.TrimSpace(out))
+		err = fmt.Errorf("brew link had no effect on %s:\n%s", f.Name, c.Shown(strings.TrimSpace(out)))
 	}
 	return err
 }
@@ -226,7 +227,7 @@ func (b *homebrew) pin(c *resource.Ctx, f formula, pin bool) error {
 	}
 	now, ok, err := b.formula(f.Name)
 	if err == nil && (!ok || now.Pinned != pin) {
-		err = fmt.Errorf("brew %s had no effect on %s:\n%s", verb, f.Name, strings.TrimSpace(out))
+		err = fmt.Errorf("brew %s had no effect on %s:\n%s", verb, f.Name, c.Shown(strings.TrimSpace(out)))
 	}
 	return err
 }
@@ -266,7 +267,7 @@ func (b *homebrew) uninstall(c *resource.Ctx, names []string) error {
 			return err
 		}
 		if ok {
-			return fmt.Errorf("brew uninstall left %s:\n%s", name, strings.TrimSpace(out))
+			return fmt.Errorf("brew uninstall left %s:\n%s", name, c.Shown(strings.TrimSpace(out)))
 		}
 	}
 	return nil

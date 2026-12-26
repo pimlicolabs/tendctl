@@ -147,6 +147,79 @@ func TestProviderOutputHidden(t *testing.T) {
 	}
 }
 
+// The same of a type of macOS, whose programs are not the ones of a command.
+func TestMacOSDefaultOutputHidden(t *testing.T) {
+	bin := t.TempDir()
+	for name, script := range map[string]string{
+		// It prints the value in capitals.
+		"defaults": `case $1 in export) echo '<plist version="1.0"><dict/></plist>' ;; *) echo cannot write "` + strings.ToUpper(hunter) + `"; exit 1 ;; esac`,
+		"plutil":   "cat",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for value, want := range map[string]string{
+		"var.s":             hiddenOutput,
+		"{ token = var.s }": hiddenOutput,
+		`"plain"`:           "\ncannot write " + strings.ToUpper(hunter),
+	} {
+		w := watch(t)
+		src := "macos_default \"x\" {\n domain = \"dev.tend.unit\"\n key = \"k\"\n value = " + value + "\n user = \"" + u.Username + "\"\n}"
+		_, err := w.e.Apply(context.Background(), w.graph(src), nil)
+		if err == nil || err.Error() != "macos_default.x: defaults: exit status 1"+want {
+			t.Errorf("%s: %v", value, err)
+		}
+	}
+}
+
+// nosySpec is that of a fake resource.Surveyor, whose Survey runs a command.
+type nosySpec struct {
+	Word string `hcl:"word" json:"word" doc:"What the command prints reversed."`
+	Exit string `hcl:"exit" json:"exit" doc:"How it ends."`
+}
+
+type nosyImpl struct{}
+
+func (nosyImpl) Systems() []string                                         { return everySystem }
+func (nosyImpl) ID(*nosySpec) string                                       { return "nosy" }
+func (nosyImpl) Setting(*resource.Ctx, *nosySpec) bool                     { return true }
+func (nosyImpl) Desired(*resource.Ctx, *nosySpec) (o struct{}, err error)  { return o, nil }
+func (nosyImpl) Update(*resource.Ctx, *nosySpec, struct{}, struct{}) error { return nil }
+func (nosyImpl) Delete(*resource.Ctx, *nosySpec, struct{}) error           { return nil }
+func (nosyImpl) Read(*resource.Ctx, *nosySpec) (o struct{}, exists bool, err error) {
+	return o, true, nil
+}
+func (nosyImpl) Create(*resource.Ctx, *nosySpec, *struct{}) (d struct{}, err error) { return d, nil }
+func (nosyImpl) Survey(c *resource.Ctx, s *nosySpec) ([]string, error) {
+	out, err := c.Exec("sh", "-c", "echo "+s.Word+" | rev; exit "+s.Exit)
+	return []string{"it says " + c.Shown(strings.TrimSpace(out))}, err
+}
+
+// What a type looks for on the host, and the notes that it gives, are as the rest.
+func TestSurveyOutputHidden(t *testing.T) {
+	for word, want := range map[string]string{"var.s": hiddenOutput, `"plain"`: "\nnialp"} {
+		w := watch(t)
+		w.e.Registry["nosy"] = resource.Define[nosySpec, struct{}, struct{}]("nosy", "", false, nosyImpl{})
+		src := "nosy \"x\" {\n word = " + word + "\n exit = \"EXIT\"\n}"
+		if _, err := w.e.Plan(context.Background(), w.graph(strings.Replace(src, "EXIT", "3", 1))); err == nil || err.Error() != "nosy.x: read: sh: exit status 3"+want {
+			t.Errorf("%s: %v", word, err)
+		}
+		p, err := w.e.Plan(context.Background(), w.graph(strings.Replace(src, "EXIT", "0", 1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "it says" + strings.Replace(want, "\n", " ", 1); word == `"plain"` && p.Notes[0].Message != want || word == "var.s" && p.Notes[0].Message != "it says"+hiddenOutput {
+			t.Errorf("%s: notes %+v", word, p.Notes)
+		}
+	}
+}
+
 // A type that reads a file which holds a sensitive value has it, though the
 // config gives it only the path.
 func TestOutputHiddenByFile(t *testing.T) {
