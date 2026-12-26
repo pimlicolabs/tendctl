@@ -18,6 +18,14 @@ import (
 // everySystem is what the types of these tests work on.
 var everySystem = []string{"linux", "darwin"}
 
+// providersWork skips a test that applies types of a provider where they do not.
+func providersWork(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("the types of a provider work on Linux alone")
+	}
+}
+
 // kvOn is kv for some systems.
 type kvOn struct {
 	kvImpl

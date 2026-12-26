@@ -116,6 +116,7 @@ func TestRevealShowsOutput(t *testing.T) {
 // The output of a provider's command, and of a provider that dies, is hidden
 // when the resource has a secret of the provider's type or a sensitive value.
 func TestProviderOutputHidden(t *testing.T) {
+	providersWork(t)
 	bin, err := os.ReadFile(os.Args[0])
 	if err != nil {
 		t.Fatal(err)
@@ -242,6 +243,7 @@ type readerImpl struct{}
 
 var reader = resource.Define[readerSpec, struct{}, struct{}]("fake_reader", "Reads a file.", false, readerImpl{})
 
+func (readerImpl) Systems() []string       { return everySystem }
 func (readerImpl) ID(s *readerSpec) string { return s.File }
 func (readerImpl) Needs(s *readerSpec) []resource.Need {
 	return []resource.Need{{Type: "file", ID: s.File, What: "which writes the file"}}
@@ -260,6 +262,7 @@ func (readerImpl) Delete(*resource.Ctx, *readerSpec, struct{}) error           {
 // A provider writes what a resource gave it when it works on another one, too:
 // here on the file of one, which another resource hides.
 func TestProviderOutputHiddenLater(t *testing.T) {
+	providersWork(t)
 	bin, err := os.ReadFile(os.Args[0])
 	if err != nil {
 		t.Fatal(err)

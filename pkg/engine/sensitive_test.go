@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -533,9 +532,7 @@ func TestSensitiveHidesNoMore(t *testing.T) {
 // provider does not mark. Its record has that in clear, as every record, and
 // the digest of its own secret.
 func TestSensitiveInProvider(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("the types of a provider work on Linux alone")
-	}
+	providersWork(t)
 	bin, err := os.ReadFile(os.Args[0])
 	if err != nil {
 		t.Fatal(err)
