@@ -199,24 +199,39 @@ func (nosyImpl) Read(*resource.Ctx, *nosySpec) (o struct{}, exists bool, err err
 func (nosyImpl) Create(*resource.Ctx, *nosySpec, *struct{}) (d struct{}, err error) { return d, nil }
 func (nosyImpl) Survey(c *resource.Ctx, s *nosySpec) ([]string, error) {
 	out, err := c.Exec("sh", "-c", "echo "+s.Word+" | rev; exit "+s.Exit)
-	return []string{"it says " + c.Shown(strings.TrimSpace(out))}, err
+	return []string{"it says " + c.Shown(strings.TrimSpace(out)) + " of " + s.Word}, err
 }
 
-// What a type looks for on the host, and the notes that it gives, are as the rest.
+// What a type looks for on the host is hidden as the rest, and so are the notes
+// that it gives: with Reveal, only Clear has them.
 func TestSurveyOutputHidden(t *testing.T) {
-	for word, want := range map[string]string{"var.s": hiddenOutput, `"plain"`: "\nnialp"} {
+	for word, want := range map[string]struct{ fails, note string }{
+		"var.s":   {hiddenOutput, "it says (output hidden) of (sensitive)"},
+		`"plain"`: {"\nnialp", "it says nialp of plain"},
+	} {
 		w := watch(t)
 		w.e.Registry["nosy"] = resource.Define[nosySpec, struct{}, struct{}]("nosy", "", false, nosyImpl{})
 		src := "nosy \"x\" {\n word = " + word + "\n exit = \"EXIT\"\n}"
-		if _, err := w.e.Plan(context.Background(), w.graph(strings.Replace(src, "EXIT", "3", 1))); err == nil || err.Error() != "nosy.x: read: sh: exit status 3"+want {
+		if _, err := w.e.Plan(context.Background(), w.graph(strings.Replace(src, "EXIT", "3", 1))); err == nil || err.Error() != "nosy.x: read: sh: exit status 3"+want.fails {
 			t.Errorf("%s: %v", word, err)
 		}
-		p, err := w.e.Plan(context.Background(), w.graph(strings.Replace(src, "EXIT", "0", 1)))
+		g := w.graph(strings.Replace(src, "EXIT", "0", 1))
+		p, err := w.e.Plan(context.Background(), g)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := "it says" + strings.Replace(want, "\n", " ", 1); word == `"plain"` && p.Notes[0].Message != want || word == "var.s" && p.Notes[0].Message != "it says"+hiddenOutput {
+		if p.Notes[0].Message != want.note {
 			t.Errorf("%s: notes %+v", word, p.Notes)
+		}
+		if word != "var.s" {
+			continue
+		}
+		w.e.Reveal = true
+		if p, err = w.e.Plan(context.Background(), g); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(p.Notes[0].Message, hunter) || p.Clear.Notes[0].Message != "it says terceS-2retnuh of "+hunter {
+			t.Errorf("revealed: notes %+v, in clear %+v", p.Notes, p.Clear.Notes)
 		}
 	}
 }
