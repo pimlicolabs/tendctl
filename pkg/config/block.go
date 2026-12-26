@@ -247,6 +247,9 @@ func (b *block) evalInstance(l *loader, f *frame, it item) (*instance, cty.Value
 		return res, cty.ObjectVal(attrs), diags
 	}
 
+	if d, ok := spec.Interface().(resource.HostDefaulter); ok && l.Facts != nil {
+		d.HostDefaults(l.Facts.OS.Family)
+	}
 	raw, err := json.Marshal(spec.Interface())
 	if err != nil {
 		return nil, none, append(diags, errDiag(err.Error(), &b.rng))

@@ -120,6 +120,16 @@ func leftToAnother(c *resource.Ctx, path string) bool {
 	return true
 }
 
+// defaultGroup is the group of a path whose config names none, on a host of
+// the family: "", for checkMeta's "root", but on macOS "wheel", as the group
+// of gid 0 is called there.
+func defaultGroup(family string) string {
+	if family == "macos" {
+		return "wheel"
+	}
+	return ""
+}
+
 // checkMeta fills in defaults and validates permissions and ownership.
 // Owners and groups are names: Read reports an id that has a name by its
 // name, so a spec that wrote its number would differ on every plan.

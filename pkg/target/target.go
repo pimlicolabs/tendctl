@@ -11,6 +11,7 @@ import (
 	"github.com/pimlicolabs/tendctl/pkg/engine"
 	"github.com/pimlicolabs/tendctl/pkg/facts"
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/resources"
@@ -40,6 +41,10 @@ type Target interface {
 }
 
 // Local manages the machine tend runs on. Managing system paths needs root.
+//
+// Plan, Apply and Import give this process the environment of a run
+// (hostenv.Set). Facts does not: the config is read after it, and env() in it
+// gives what the person who runs tend has set.
 type Local struct {
 	// StateDir defaults to state.DefaultDir.
 	StateDir string
@@ -87,6 +92,9 @@ func (l *Local) engine(g *graph.Graph, onEvent func(engine.Event)) (*engine.Engi
 		dir = state.DefaultDir
 	}
 	bins, err := l.Providers.binaries(g, runtime.GOOS, runtime.GOARCH)
+	if err == nil {
+		err = hostenv.Set()
+	}
 	return &engine.Engine{Registry: resources.Registry(), Store: state.Store{Dir: dir}, OnEvent: onEvent, Providers: bins, Reveal: l.Reveal}, err
 }
 

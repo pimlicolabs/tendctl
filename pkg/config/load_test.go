@@ -18,10 +18,21 @@ import (
 
 var testFacts = &facts.Facts{OS: facts.OS{ID: "ubuntu", VersionID: "24.04"}, Arch: "amd64", User: "dev", Home: "/home/dev"}
 
+// realDir is a new directory by the path that no link is on, as errors in a
+// module name it: a Mac's temporary directory is reached through one.
+func realDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // write creates files in a new directory: name -> content.
 func write(t *testing.T, files map[string]string) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := realDir(t)
 	for name, content := range files {
 		p := filepath.Join(dir, name)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -945,5 +956,58 @@ func TestAnyValue(t *testing.T) {
 	}
 	if r := resourceOf(t, g, "macos_default.x"); !slices.Equal(r.Sensitive, []string{"value"}) || !slices.Contains(r.Secrets, "hunter-2") {
 		t.Errorf("sensitive: %v %v", r.Sensitive, r.Secrets)
+	}
+}
+
+// TestDefaultGroup: no Mac has a group root, and a reference sees the default.
+func TestDefaultGroup(t *testing.T) {
+	dir := write(t, map[string]string{"main.hcl": `
+file "a" {
+  path    = "/etc/a"
+  content = "x"
+}
+file "b" {
+  path    = "/etc/b"
+  content = file.a.group
+}
+directory "c" { path = "/etc/c" }
+download "d" {
+  path = "/etc/d"
+  url  = "https://example.com/d"
+}
+archive "e" {
+  path   = "/etc/e"
+  source = "/etc/d"
+  sha256 = "` + strings.Repeat("0", 64) + `"
+}
+directory "f" {
+  path  = "/etc/f"
+  group = "staff"
+}
+file "g" {
+  path   = "/etc/g"
+  absent = true
+}
+directory "h" {
+  path   = "/etc/h"
+  absent = true
+}
+`})
+	for family, want := range map[string]string{"macos": "wheel", "debian": "root", "rhel": "root"} {
+		g, msg := load(t, Options{Dirs: []string{dir}, Facts: &facts.Facts{OS: facts.OS{Family: family}}})
+		if msg != "" {
+			t.Fatal(msg)
+		}
+		for _, addr := range []string{"file.a", "directory.c", "download.d", "archive.e"} {
+			if got := spec(t, g, addr)["group"]; got != want {
+				t.Errorf("%s: group of %s = %v, want %s", family, addr, got, want)
+			}
+		}
+		if got := spec(t, g, "file.b")["content"]; got != want {
+			t.Errorf("%s: a reference gives %v, want %s", family, got, want)
+		}
+		if got := spec(t, g, "directory.f")["group"]; got != "staff" {
+			t.Errorf("%s: a group that is set = %v", family, got)
+		}
 	}
 }

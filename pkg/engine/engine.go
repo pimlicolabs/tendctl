@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pimlicolabs/tendctl/pkg/graph"
+	"github.com/pimlicolabs/tendctl/pkg/hostenv"
 	"github.com/pimlicolabs/tendctl/pkg/provider"
 	"github.com/pimlicolabs/tendctl/pkg/resource"
 	"github.com/pimlicolabs/tendctl/pkg/secret"
@@ -24,8 +25,8 @@ import (
 var ErrPlanChanged = errors.New("the host changed since the plan was made; run plan again")
 
 // ErrUndecided means the plan has problems only the config can settle, such
-// as what happens to an adopted resource it no longer has, or a removal that
-// cannot go ahead.
+// as what happens to an adopted resource it no longer has, a removal that
+// cannot go ahead, or a type that does not work on this system.
 var ErrUndecided = errors.New("the plan needs decisions")
 
 // Event reports apply progress.
@@ -49,6 +50,9 @@ type Engine struct {
 	// Reveal makes Plan give Plan.Clear as well.
 	Reveal bool
 
+	// elsewhere are the types that do not work on this system. A run has them
+	// here, not in Registry, so nothing is asked of them.
+	elsewhere resource.Registry
 	// texts are the sensitive ones of a run, which nothing it says has.
 	texts *secret.Texts
 }
@@ -178,6 +182,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 	// remove deletes or forgets a record, at a step of pl.steps.
 	remove := func(rec *state.Record, step int) error {
 		current = rec.Address
+		hostenv.Refresh()
 		if err := before(rec.Address); err != nil {
 			return err
 		}
@@ -225,6 +230,7 @@ func (e *Engine) Apply(ctx context.Context, g *graph.Graph, approved *Plan) (_ *
 		}
 		addr := it.res.Address()
 		current = addr
+		hostenv.Refresh()
 		if err := e.recheck(c, pl, it, changed); err != nil {
 			return pl.plan, stop(failed(addr, err))
 		}

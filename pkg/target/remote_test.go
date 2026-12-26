@@ -237,3 +237,89 @@ exit 1`)
 		t.Fatal(err)
 	}
 }
+
+// blind is a transport that reports every command as successful, as Tailscale
+// SSH does on macOS.
+type blind struct{ Transport }
+
+func (b blind) Run(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error {
+	b.Transport.Run(ctx, command, stdin, stdout, stderr)
+	return nil
+}
+
+// silent runs nothing.
+type silent struct{ *shell }
+
+func (silent) Run(context.Context, string, io.Reader, io.Writer, io.Writer) error { return nil }
+
+// TestExitCodesLost: tend knows what failed on a host that reports every
+// command as successful.
+func TestExitCodesLost(t *testing.T) {
+	const answer = `echo '{"plan":{"drift":[],"changes":[]}}'`
+	for _, tc := range []struct {
+		name, script string
+		host         func(t *testing.T, r *Remote, s *shell)
+		want         string // the start of the error; empty means none
+		left         int    // files in tend's directory on the host
+	}{
+		{"works", answer, nil, "", 2}, // the script does not delete its input
+		{"nothing runs", answer, func(t *testing.T, r *Remote, s *shell) { r.Transport = blind{silent{s}} },
+			"connect to testhost: the command did not run to its end", 0},
+		{"no upload", answer, func(t *testing.T, r *Remote, s *shell) { s.command(t, "mkdir", "echo no space >&2; exit 1") },
+			"upload agent to testhost: exit status 1: no space", 0},
+		{"half an upload", answer, func(t *testing.T, r *Remote, s *shell) { r.Transport = blind{cutShort{s}} },
+			"upload agent to testhost: exit status 1", 0},
+		{"wrong password", answer, func(t *testing.T, r *Remote, s *shell) {
+			s.command(t, "id", "echo 1000")
+			s.command(t, "sudo", "echo wrong >&2; exit 1")
+			r.SudoPassword = "x"
+		}, "sudo on testhost: exit status 1: wrong", 1},
+		{"sudo wants a password", answer, func(t *testing.T, r *Remote, s *shell) {
+			s.command(t, "id", "echo 1000")
+			s.command(t, "sudo", "echo a password is required >&2; exit 1")
+		}, "agent on testhost: a password is required", 1},
+		{"the agent does not start", answer, func(t *testing.T, r *Remote, s *shell) {
+			s.before = func(command string) {
+				if strings.Contains(command, " agent apply") {
+					os.RemoveAll(filepath.Join(s.home, ".cache"))
+				}
+			}
+		}, "agent on testhost: sh: ", 0},
+		{"the agent does not finish", `echo '{"event":{"kind":"start"}}'; echo '{}'; exit 1`, nil,
+			"agent on testhost: the agent exited without an answer", 1},
+		{"the input stays", "exit 1", func(t *testing.T, r *Remote, s *shell) { s.command(t, "rm", "exit 1") },
+			"agent on testhost: the agent exited without an answer\nThe input of the run may still be on the host, in ${HOME}/.cache/tend/input-", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, s := fakeRemote(t, tc.script)
+			r.Transport = blind{s}
+			if tc.host != nil {
+				tc.host(t, r, s)
+			}
+			p, err := r.apply(context.Background(), nil)
+			if tc.want == "" && (err != nil || p == nil) || tc.want != "" && (err == nil || !strings.HasPrefix(err.Error(), tc.want)) {
+				t.Errorf("plan %v, err = %v, want %q", p, err, tc.want)
+			}
+			if got := s.cached(t); len(got) != tc.left {
+				t.Errorf("left on the host: %q", got)
+			}
+		})
+	}
+}
+
+// TestSelfBinary: the error says what to build and how to pass it.
+func TestSelfBinary(t *testing.T) {
+	find := SelfBinary(map[string]string{"darwin/arm64": "./tend-mac"})
+	if got, err := find("darwin", "arm64"); err != nil || got != "./tend-mac" {
+		t.Errorf("%q, %v", got, err)
+	}
+	_, err := find("plan9", "arm64")
+	if err == nil {
+		t.Fatal("no error")
+	}
+	for _, want := range []string{"the host is plan9/arm64", "--agent-binary plan9/arm64=./tend-plan9-arm64", "CGO_ENABLED=0 GOOS=plan9 GOARCH=arm64 go build -o tend-plan9-arm64 ./cmd/tend"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("no %q in: %v", want, err)
+		}
+	}
+}

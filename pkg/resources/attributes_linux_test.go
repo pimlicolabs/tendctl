@@ -31,22 +31,6 @@ func mySpec(t *testing.T, path, content, mode string, attrs []string) *FileSpec 
 	return &FileSpec{Path: path, Content: content, Mode: m.Mode, Owner: m.Owner, Group: m.Group, Attributes: attrs}
 }
 
-// converged checks that Read equals Desired, as the plan compares them.
-func converged(t *testing.T, typ *resource.Type, c *resource.Ctx, spec any) {
-	t.Helper()
-	live, ok, err := typ.Read(c, spec)
-	if err != nil || !ok {
-		t.Fatalf("read: %v, %v", ok, err)
-	}
-	want, err := typ.Desired(c, spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(live, want) {
-		t.Fatalf("not converged: %v, want %v", live, want)
-	}
-}
-
 func TestFileAttributesLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	needFlags(t, dir)

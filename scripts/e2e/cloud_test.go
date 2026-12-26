@@ -115,6 +115,14 @@ func fakeDoctl(args []string) {
 	}
 }
 
+// cacheIn puts the home, and with it the cache, in dir. The cache has a variable
+// of its own on Linux alone.
+func cacheIn(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CACHE_HOME", dir)
+}
+
 // account puts the fake doctl on PATH, with an account that holds others'
 // droplets beside ds. The function it returns lists the names there are.
 func account(t *testing.T, ds ...droplet) func() []string {
@@ -131,8 +139,7 @@ func account(t *testing.T, ds ...droplet) func() []string {
 	file := filepath.Join(dir, "account.json")
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	t.Setenv("FAKE_ACCOUNT", file)
-	t.Setenv("HOME", dir)
-	t.Setenv("XDG_CACHE_HOME", dir)
+	cacheIn(t, dir)
 	old := time.Now().Add(-72 * time.Hour)
 	ds = append([]droplet{
 		{ID: 1, Name: "rg-e2e-demo", Tags: []string{"rg-e2e"}, Created: old},
@@ -268,7 +275,7 @@ func TestReapDeletesDropletsWithoutACache(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("XDG_CACHE_HOME", file)
+	cacheIn(t, file)
 	if err := reap(time.Now()); err == nil {
 		t.Error("no error for a cache that is a file")
 	}
@@ -330,10 +337,10 @@ func TestJudge(t *testing.T) {
 }
 
 func TestParseList(t *testing.T) {
-	out := "onHosts: TestA family=\"\" droplet=false dropletToo=false docker=false\nonHosts: TestB family=\"rhel\" droplet=true dropletToo=false docker=false\n" +
-		"onHosts: TestD family=\"\" droplet=false dropletToo=false docker=true\nonHosts: TestE family=\"\" droplet=false dropletToo=true docker=false\nPASS\n"
+	out := "onHosts: TestA family=\"\" droplet=false dropletToo=false docker=false mac=true\nonHosts: TestB family=\"rhel\" droplet=true dropletToo=false docker=false mac=false\n" +
+		"onHosts: TestD family=\"\" droplet=false dropletToo=false docker=true mac=false\nonHosts: TestE family=\"\" droplet=false dropletToo=true docker=false mac=false\nPASS\n"
 	tests, err := parseList(out, []string{"TestA", "TestB", "TestD", "TestE"})
-	if want := []test{{name: "TestA"}, {name: "TestB", family: "rhel", droplet: true}, {name: "TestD", docker: true}, {name: "TestE", dropletToo: true}}; err != nil || !slices.Equal(tests, want) {
+	if want := []test{{name: "TestA", mac: true}, {name: "TestB", family: "rhel", droplet: true}, {name: "TestD", docker: true}, {name: "TestE", dropletToo: true}}; err != nil || !slices.Equal(tests, want) {
 		t.Errorf("%+v, %v", tests, err)
 	}
 	if _, err := parseList(out, []string{"TestA", "TestB", "TestC"}); err == nil || !strings.Contains(err.Error(), "TestC") {

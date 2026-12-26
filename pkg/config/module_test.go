@@ -468,6 +468,13 @@ func TestModuleErrors(t *testing.T) {
 	}
 }
 
+// pipeHasPath reports whether a pipe's place in /dev/fd is a file of its own, as
+// on a Mac, and not a link to what is no path, as on Linux.
+func pipeHasPath(pipe *os.File) bool {
+	_, err := filepath.EvalSymlinks(fmt.Sprintf("/dev/fd/%d", pipe.Fd()))
+	return err == nil
+}
+
 func TestModuleReadsItsOwnDirectory(t *testing.T) {
 	const module = "variable \"path\" {}\nfile \"x\" {\n path = \"/x\"\n content = jsonencode(%s)\n}"
 	dir := write(t, map[string]string{
@@ -478,7 +485,7 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 		"config/secret":         "secret",
 		"config/secrets/c.txt":  "c",
 	})
-	// A pipe that tend has open has no path.
+	// A pipe that tend has open has no path on Linux.
 	pipe, end, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -530,6 +537,9 @@ func TestModuleReadsItsOwnDirectory(t *testing.T) {
 	}
 	for expr := range all {
 		want := fmt.Sprintf("config/real/pipe is a link to /dev/fd/%d: ", pipe.Fd())
+		if pipeHasPath(pipe) {
+			want = "pipe is outside the directory of the module, config/real, "
+		}
 		if got, errs := run(expr, "pipe"); !strings.Contains(errs, want) {
 			t.Errorf("%s of a pipe: %s%s, want %s", expr, got, errs, want)
 		}
@@ -570,13 +580,17 @@ func TestLinksToConfigFiles(t *testing.T) {
 	defer pipe.Close()
 	fmt.Fprint(end, "s3cret")
 	end.Close()
+	pipeError := fmt.Sprintf("m/x.hcl is a link to /dev/fd/%d: ", pipe.Fd())
+	if pipeHasPath(pipe) {
+		pipeError = "leads out"
+	}
 	const calls = "module \"m\" { source = \"./m\" }\nmodule \"again\" { source = \"./m\" }\n"
 	for to, want := range map[string]string{
 		"sub/in.hcl":                         "",
 		"../secret.env":                      "leads out",
 		"../secret.hcl":                      "leads out",
-		"/proc/self/environ":                 "leads out",
-		fmt.Sprintf("/dev/fd/%d", pipe.Fd()): fmt.Sprintf("m/x.hcl is a link to /dev/fd/%d: ", pipe.Fd()),
+		"/etc/hosts":                         "leads out",
+		fmt.Sprintf("/dev/fd/%d", pipe.Fd()): pipeError,
 		"nowhere":                            "m/x.hcl is a link to nowhere: ",
 	} {
 		dir := write(t, map[string]string{
