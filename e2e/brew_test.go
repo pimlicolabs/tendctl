@@ -975,7 +975,10 @@ func TestBrewTapCredentials(t *testing.T) {
 		b.tapped()
 		const token = "tend-t0ken"
 		old := "https://tendbot:" + token + "@127.0.0.1:1/homebrew-e2e.git"
-		b.asSh("git -C " + b.prefix + "/Library/Taps/tend/homebrew-e2e remote set-url origin " + old)
+		setURL := "git -C " + b.prefix + "/Library/Taps/tend/homebrew-e2e remote set-url origin "
+		// brew keeps the trust by the URL: the undo of brewSetup needs the one it had.
+		b.fixture("true", b.asOwner(setURL+b.tap))
+		b.asSh(setURL + old)
 		tap := func(url string) *graph.Graph {
 			return b.graph(brewed("brew_tap", "tend/e2e", fmt.Sprintf("url = %q", url)))
 		}
