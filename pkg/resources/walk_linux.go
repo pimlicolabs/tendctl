@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -48,6 +49,9 @@ func setModTime(f *os.File, t time.Time) error {
 // fdPath is a path of the open file f, whatever is at its name by now, for the
 // calls that take no descriptor.
 func fdPath(f *os.File) string { return fmt.Sprintf("/proc/self/fd/%d", f.Fd()) }
+
+// changeTime is when the inode was last changed.
+func changeTime(st *syscall.Stat_t) time.Time { return time.Unix(st.Ctim.Unix()) }
 
 // mountID is the ID of the mount that f was opened on. st_dev does not tell
 // a bind mount from what is around it, and statx, which has the ID too, only

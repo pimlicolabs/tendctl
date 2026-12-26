@@ -906,3 +906,31 @@ func TestFullDiskError(t *testing.T) {
 		}
 	}
 }
+
+// A file of root's that a user had a hard link to when tend opened it is refused
+// also when they have dropped the link since: it has one link again.
+func TestDroppedHardLink(t *testing.T) {
+	dir := strict(t)
+	mkTree(t, dir, "etc/shadow")
+	home := userDir(t, filepath.Join(dir, "home"))
+	p := filepath.Join(home, "f")
+	must(t, os.Link(filepath.Join(dir, "etc/shadow"), p))
+	e := entryAt(t, p)
+	f, err := e.peek()
+	must(t, err)
+	defer f.Close()
+	must(t, os.Remove(p))
+	r, _, err := openHome(account{Home: home})
+	must(t, err)
+	defer r.Close()
+	parent, err := treeDirOf(e.dir)
+	must(t, err)
+	_, given := treeEntryOf(f, p, parent)
+	for name, err := range map[string]error{
+		"in a directory": e.refuseHardLinks(f), "in a home": refuseHardLinksIn(r, f, "f", p), "in a tree": given,
+	} {
+		if err == nil || !strings.Contains(err.Error(), p+" was replaced") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

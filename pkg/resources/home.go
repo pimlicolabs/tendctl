@@ -107,7 +107,7 @@ func openFileIn(r *os.Root, name, path string) (*os.File, error) {
 		f.Close()
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
-	if err := refuseHardLinksIn(r, fi, path); err != nil {
+	if err := refuseHardLinksIn(r, f, name, path); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -118,15 +118,15 @@ func openFileIn(r *os.Root, name, path string) (*os.File, error) {
 	return f, nil
 }
 
-// refuseHardLinksIn is refuseHardLinks for the file fi at path in r, unless
-// r is root's own, such as /root.
-func refuseHardLinksIn(r *os.Root, fi fs.FileInfo, path string) error {
+// refuseHardLinksIn is refuseHardLinks for the file f, open at name in r, unless
+// r is root's own, such as /root. path names it in errors.
+func refuseHardLinksIn(r *os.Root, f *os.File, name, path string) error {
 	d, err := r.Stat(".")
 	if err != nil {
 		return err
 	}
 	if st := statOf(d); st.Uid != 0 {
-		return refuseHardLinks(fi, path, userName(st.Uid)+" owns "+r.Name())
+		return refuseHardLinks(f, path, userName(st.Uid)+" owns "+r.Name(), func() (fs.FileInfo, error) { return r.Stat(name) })
 	}
 	return nil
 }
@@ -278,7 +278,7 @@ func replaceFileIn(r *os.Root, target, path string, f *os.File, create *idMeta, 
 		if fi, err = f.Stat(); err != nil {
 			return false, err
 		}
-		if err := refuseHardLinksIn(r, fi, path); err != nil {
+		if err := refuseHardLinksIn(r, f, target, path); err != nil {
 			return false, err
 		}
 		if old, err = readAllIn(f, path); err != nil {

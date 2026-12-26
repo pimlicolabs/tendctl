@@ -1,14 +1,18 @@
 package resources
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/pimlicolabs/tendctl/pkg/resource"
 )
 
 // asWalkUID runs the command after it as walkUID, in a shell.
@@ -115,5 +119,94 @@ func TestRemovalStaysOffDisks(t *testing.T) {
 		if strings.HasPrefix(m.point, "/System/Volumes/Data/") || !filepath.IsAbs(m.point) {
 			t.Errorf("a mount at %q", m.point)
 		}
+	}
+}
+
+// A user puts a hard link to a file of root's at a path of tend's, and drops it
+// again, as fast as they can. tend opens it, and by the time it counts the links
+// the file can have one again: it is still not theirs. On Linux the kernel keeps
+// users from making such a link (fs.protected_hardlinks).
+func TestDroppedHardLinkRace(t *testing.T) {
+	dir := strict(t)
+	mkTree(t, dir, "etc/secret", "etc/readable")
+	secret, readable, link := filepath.Join(dir, "etc/secret"), filepath.Join(dir, "etc/readable"), filepath.Join(dir, "etc/link")
+	must(t, os.Chmod(secret, 0o600))
+	must(t, os.Symlink("readable", link))
+	home := userDir(t, filepath.Join(dir, "home"))
+	repo := userDir(t, filepath.Join(home, "repo"))
+	f, l, beside := filepath.Join(home, "f"), filepath.Join(home, "l"), filepath.Join(home, "beside")
+	// A file that ownTree may give, for which they swap the link.
+	obj := filepath.Join(repo, "obj")
+	must(t, os.WriteFile(obj, nil, 0o444))
+	r, _, err := openHome(account{Home: home})
+	must(t, err)
+	defer r.Close()
+
+	c := &resource.Ctx{Log: func(string) {}}
+	hard := func(of, at string) { unix.Linkat(unix.AT_FDCWD, of, unix.AT_FDCWD, at, 0) }
+	dropped := func(of, at string) func() { return func() { hard(of, at); os.Remove(at) } }
+	leaked := func(b []byte) error {
+		if strings.Contains(string(b), "etc/secret") {
+			return errors.New("read root's file")
+		}
+		return nil
+	}
+	given := func(path string) error {
+		fi, err := os.Lstat(path)
+		if err == nil && statOf(fi).Uid != 0 {
+			err = errors.Join(fmt.Errorf("gave %s to uid %d", path, statOf(fi).Uid), os.Lchown(path, 0, 0))
+		}
+		return err
+	}
+	for _, tc := range []struct {
+		name string
+		user func()
+		do   func() (bad, err error)
+	}{
+		{"readText", dropped(secret, f), func() (error, error) { b, _, err := readText(f); return leaked(b), err }},
+		{"readFileIn", dropped(secret, f), func() (error, error) { b, _, err := readFileIn(r, "f"); return leaked(b), err }},
+		{"launchd", dropped(secret, f), func() (error, error) {
+			j, err := (&launchdJob{LaunchdServiceSpec: &LaunchdServiceSpec{}, dir: r, file: "f"}).read()
+			return leaked(j.content), err
+		}},
+		{"chownLink", dropped(link, l), func() (error, error) {
+			e, err := walkTo(l)
+			must(t, err)
+			defer e.Close()
+			err = e.chownLink(walkUID, walkUID)
+			return given(link), err
+		}},
+		{"ownTree", func() {
+			hard(readable, beside)
+			exchange(obj, beside)
+			os.Remove(obj)
+			os.Rename(beside, obj)
+		}, func() (error, error) {
+			err := ownTree(c, repo, walkUID, walkUID)
+			bad := given(readable)
+			os.Lchown(obj, 0, 0)
+			return bad, err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			racing(t, tc.user)
+			calls, bad, refused := 0, 0, 0
+			var why error
+			for start := time.Now(); time.Since(start) < 3*time.Second; calls++ {
+				b, err := tc.do()
+				if b != nil {
+					bad, why = bad+1, b
+				}
+				if err != nil && !isGone(err) {
+					refused++
+				}
+			}
+			t.Logf("%d calls, %d refused", calls, refused)
+			if bad > 0 {
+				t.Errorf("%d of %d times: %v", bad, calls, why)
+			} else if refused == 0 {
+				t.Error("the link was never seen: the race tests nothing")
+			}
+		})
 	}
 }

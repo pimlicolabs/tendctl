@@ -494,13 +494,7 @@ func (j *launchdJob) read() (jobFile, error) {
 	if !fi.Mode().IsRegular() {
 		return jobFile{}, fmt.Errorf("%s was replaced while tend read it", j.path())
 	}
-	// Counted while the name leads to it: a user can drop the name meanwhile, and
-	// a file of root's then has one link again.
-	now, err := j.dir.Lstat(j.file)
-	if err != nil || !os.SameFile(fi, now) {
-		return jobFile{}, fmt.Errorf("%s was replaced while tend read it", j.path())
-	}
-	if err := refuseHardLinksIn(j.dir, now, j.path()); err != nil {
+	if err := refuseHardLinksIn(j.dir, f, j.file, j.path()); err != nil {
 		return jobFile{}, err
 	}
 	file := jobFile{there: true, meta: idMeta{UID: int(statOf(fi).Uid), GID: int(statOf(fi).Gid), Mode: fi.Mode() & permBits}}
