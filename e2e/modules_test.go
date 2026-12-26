@@ -739,7 +739,7 @@ module "outer" {
 }
 
 exec "log" {
-  command      = "cd /opt/tend-e2e/modules && ls -d */*/* | wc -l >> log && touch logged"
+  command      = "cd /opt/tend-e2e/modules && ls -d */*/* | wc -l | tr -d ' ' >> log && touch logged"
   creates      = "/opt/tend-e2e/modules/logged"
   undo         = "rm -f /opt/tend-e2e/modules/logged"
   triggered_by = [module.outer]

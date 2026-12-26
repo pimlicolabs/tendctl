@@ -35,7 +35,9 @@ func TestSensitiveValues(t *testing.T) {
 			t.Skip("the containers test this family")
 		}
 		const path = "/etc/tend-sensitive.env"
-		srv := h.scratch("sensitive")
+		// tend test has the container of its image, with no directory of ours.
+		const said = "/var/tmp/tend-sensitive"
+		h.fixture("rm -f "+said, "rm -f "+said)
 		dir := writeTree(t, map[string]string{
 			"ok/main.hcl": `
 variable "s" { sensitive = true }
@@ -45,15 +47,15 @@ file "env" {
   mode    = "0600"
 }
 exec "login" {
-  command      = "printf %s '${var.s}' > ` + srv + `/said; echo $T >> ` + srv + `/said"
-  unless       = "grep -q '${var.s}' ` + srv + `/said"
+  command      = "printf %s '${var.s}' > ` + said + `; echo $T >> ` + said + `"
+  unless       = "grep -q '${var.s}' ` + said + `"
   env          = { T = "env ${var.s}" }
   irreversible = true
 }`,
 			"bad/main.hcl": `
 exec "fails" {
   command      = "echo out ${var.s}; echo err $T >&2; echo '\"${var.s}\"'; exit 3"
-  creates      = "` + srv + `/none-${var.s}"
+  creates      = "/var/tmp/tend-none-${var.s}"
   env          = { T = var.s }
   irreversible = true
 }`,
@@ -77,7 +79,7 @@ file "checked" {
 		}
 		has(t, quiet(t, 4, on("apply", "ok", secondSecret, "--plan", saved)...), "the host changed since the plan was made")
 		has(t, quiet(t, 0, on("apply", "ok", firstSecret, "--plan", saved)...), "Apply complete")
-		if got := h.sh("cat " + path + " " + srv + "/said"); got != "PORT=1\nTOKEN="+firstSecret+"\n"+firstSecret+"env "+firstSecret+"\n" {
+		if got := h.sh("cat " + path + " " + said); got != "PORT=1\nTOKEN="+firstSecret+"\n"+firstSecret+"env "+firstSecret+"\n" {
 			t.Fatalf("on the host: %q", got)
 		}
 		has(t, quiet(t, 0, on("plan", "ok", firstSecret, "--detailed-exitcode")...), "No changes")

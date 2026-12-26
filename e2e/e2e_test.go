@@ -1289,13 +1289,13 @@ exec "tester" {
 		if h.mac {
 			// Homebrew's directories are a user's: root looks in none of them.
 			path = "/usr/bin:/bin:/usr/sbin:/sbin"
+			userPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:" + path
 			// Where only root can put programs, and somebody made it.
 			for _, dir := range []string{"/usr/local/sbin", "/usr/local/bin"} {
 				if h.exists(dir) && h.sh("stat -c %U "+dir) == "root\n" {
 					path = dir + ":" + path
 				}
 			}
-			userPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:" + path
 		}
 		physical := strings.TrimSpace(h.sh("cd " + root + " && pwd -P"))
 		if got, want := h.sh("cat /tmp/tend-env-root"), physical+"\nHOME="+root+"\nLC_ALL=C\nLOGNAME=root\nPATH="+path+"\nTEND_X=1\nUSER=root\n"; got != want {

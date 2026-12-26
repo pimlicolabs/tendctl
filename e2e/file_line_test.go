@@ -119,8 +119,10 @@ func TestFileLineChangedLineStays(t *testing.T) {
 			if h.selinux() && !strings.Contains(h.sh("stat -c %C "+path), ":net_conf_t:") {
 				t.Fatalf("label lost: %s", h.sh("stat -c %C "+path))
 			}
-			if got := h.acl(path); acl && !strings.Contains(got, "user:daemon:r--") && !strings.Contains(got, "user:daemon allow read\n") {
-				t.Fatalf("ACL lost: %s", got)
+			if acl {
+				if got := h.acl(path); !strings.Contains(got, "user:daemon:r--") && !strings.Contains(got, "user:daemon allow read\n") {
+					t.Fatalf("ACL lost: %s", got)
+				}
 			}
 		}
 
