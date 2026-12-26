@@ -167,11 +167,17 @@ and start in the user's home (`/` when it is missing). Nothing else of the
 ssh session or sudo reaches them, such as `SUDO_USER` or `XDG_*`.
 
 On macOS, root's `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin`, after
-`/usr/local/bin` and `/usr/local/sbin` where only root can write them: tend, as
-root, runs no program from a directory that a user can write, and Homebrew's
-belong to the user who installed it. A command that runs as a user has
-Homebrew's directories first: `/opt/homebrew/bin`, `/opt/homebrew/sbin`,
-`/usr/local/bin`, `/usr/local/sbin`.
+`/usr/local/bin` and `/usr/local/sbin` where only root can change the programs
+in them: tend, as root, runs no program that a user can write, and Homebrew's
+belong to the user who installed it. One link there to an app in
+`/Applications`, which every admin can write, is enough to leave the directory
+out. A command that runs as the user who owns Homebrew has its directories
+first: `/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin`,
+`/usr/local/sbin`. For another user they come last, so that nobody's `sh` or
+`git` runs as somebody else. `git`, `python3` and `make` in `/usr/bin` start
+those of the selected developer tools: when a user can write these, as an Xcode
+in `/Applications`, root's commands get
+`DEVELOPER_DIR=/Library/Developer/CommandLineTools`.
 
 State records whether tend **created** each resource or **adopted** one that
 was already there, which it recognizes by a stable identity such as a path or

@@ -78,31 +78,134 @@ func TestRootsPath(t *testing.T) {
 }
 
 func TestRootsAlone(t *testing.T) {
-	if !rootsAlone("/usr/bin") {
-		t.Error("/usr/bin is not root's alone")
+	const system = "/usr" // on every host, without anybody's programs in it
+	if !rootsAlone(system) {
+		t.Errorf("%s is not root's alone", system)
 	}
 	dir := t.TempDir()
 	link := filepath.Join(dir, "link")
-	if err := os.Symlink("/usr/bin", link); err != nil {
+	if err := os.Symlink(system, link); err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range []string{dir, link, filepath.Join(dir, "missing"), "/usr/bin/env", "/tmp"} {
+	for _, d := range []string{dir, link, filepath.Join(dir, "missing"), "/usr/missing", "/usr/bin/env", "/tmp"} {
 		if rootsAlone(d) {
 			t.Errorf("%s is root's alone", d)
 		}
 	}
 }
 
+func TestOnlyRoots(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink("/usr/bin/env", link); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]bool{
+		"/": true, "/usr/bin/env": true, "/usr/bin/../bin//./env": true, "/usr/missing/x": true,
+		dir: false, dir + "/missing": false, link: false, "/tmp/tend-missing": false, "/usr/bin/env/x": false,
+	} {
+		if got := onlyRoots(path); got != want {
+			t.Errorf("%s: %t", path, got)
+		}
+	}
+}
+
+// TestRootsPrograms: what a link in root's directory leads to counts as well, and
+// every link on the way to it. As root only.
+func TestRootsPrograms(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("making root's files needs root")
+	}
+	top := "/var/tend-hostenv-test" // not in a directory that all can write
+	if runtime.GOOS == "darwin" {
+		top = "/opt/tend-e2e/hostenv-test"
+	}
+	bin, app := top+"/bin", top+"/app"
+	t.Cleanup(func() { os.RemoveAll(top) })
+	for _, dir := range []string{bin, app, bin + "/sub"} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A directory in it holds no program that PATH finds.
+	if err := os.Chown(bin+"/sub", 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	tool, link, second := app+"/tool", bin+"/tool", app+"/second"
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../app/second", link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tool, second); err != nil {
+		t.Fatal(err)
+	}
+	check := func(what string, want bool) {
+		t.Helper()
+		if got := rootsAlone(bin); got != want {
+			t.Errorf("%s: %t", what, got)
+		}
+	}
+	check("links to root's program", true)
+	os.Chown(tool, 1, 1)
+	check("a link to a user's program", false)
+	os.Chown(tool, 0, 0)
+	os.Chmod(app, 0o775)
+	check("a link to a program in a directory that a group can write", false)
+	os.Chmod(app, 0o755)
+	check("root's again", true)
+	os.Remove(tool)
+	check("a link to nothing, where only root can put something", true)
+	os.Chown(app, 1, 1)
+	check("a link to nothing, where a user can", false)
+}
+
 func TestPathOf(t *testing.T) {
 	t.Setenv("PATH", "/x")
-	const other = 3999000001
-	want := "/x"
-	if runtime.GOOS == "darwin" {
-		want = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+	for _, uid := range []int{0, os.Getuid()} {
+		if got := PathOf(uid); got != "/x" {
+			t.Errorf("PathOf(%d) = %q", uid, got)
+		}
 	}
-	for uid, want := range map[int]string{0: "/x", os.Getuid(): "/x", other: want} {
-		if got := PathOf(uid); got != want {
-			t.Errorf("PathOf(%d) = %q, want %q", uid, got, want)
+}
+
+func TestUsersPath(t *testing.T) {
+	const system = "/usr/bin:/bin:/usr/sbin:/sbin"
+	for _, c := range []struct {
+		theirs []string
+		want   string
+	}{
+		{slices.Concat(homebrewDirs, localDirs), "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:" + system},
+		{localDirs, "/usr/local/bin:/usr/local/sbin:" + system + ":/opt/homebrew/bin:/opt/homebrew/sbin"},
+		{nil, system + ":/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin"},
+	} {
+		if got := usersPath(func(dir string) bool { return slices.Contains(c.theirs, dir) }); got != c.want {
+			t.Errorf("with %q: %q, want %q", c.theirs, got, c.want)
+		}
+	}
+}
+
+func TestTheirs(t *testing.T) {
+	dir := t.TempDir()
+	const other = 3999000001
+	for _, c := range []struct {
+		dir  string
+		uid  int
+		want bool
+	}{
+		{dir, os.Getuid(), true}, {dir, other, false}, {dir + "/missing", other, false}, {"/usr/missing/bin", other, true}, {"/usr", other, true},
+	} {
+		if got := theirs(c.dir, c.uid); got != c.want {
+			t.Errorf("%s for %d: %t", c.dir, c.uid, got)
+		}
+	}
+}
+
+func TestDeveloperDir(t *testing.T) {
+	for active, want := range map[string]string{"": "", t.TempDir(): commandLineTools, "/usr": ""} {
+		if got := developerDir(active); got != want {
+			t.Errorf("%q: %q, want %q", active, got, want)
 		}
 	}
 }

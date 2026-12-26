@@ -197,6 +197,7 @@ func TestGitError(t *testing.T) {
 		{"error: Your local changes to the following files would be overwritten by checkout:\n\ta.txt\n\tb.txt\nPlease commit your changes or stash them before you switch branches.\nAborting",
 			"\nerror: Your local changes to the following files would be overwritten by checkout:\n\ta.txt\n\tb.txt\nPlease commit your changes or stash them before you switch branches.\nAborting"},
 		{"\ts3cret", more},
+		{"xcrun: error: missing DEVELOPER_DIR path: /Library/Developer/CommandLineTools", "\nxcrun: error: missing DEVELOPER_DIR path: /Library/Developer/CommandLineTools"},
 		{"error: The following untracked working tree files would be overwritten by checkout:\n\tnode_modules/@types/a.d.ts\nAborting",
 			"\nerror: The following untracked working tree files would be overwritten by checkout:\n\tnode_modules/@types/a.d.ts\nAborting"},
 		{"Host key for [h]:22 has changed and you have requested strict checking.\nReceived disconnect from 192.0.2.1 port 22:2: Too many authentication failures\nUnable to negotiate with 192.0.2.1 port 22: no matching host key type found.",
