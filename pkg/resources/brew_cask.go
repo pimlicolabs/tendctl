@@ -35,6 +35,8 @@ var BrewCask = resource.Define[BrewCaskSpec, brewCaskObserved, struct{}]("brew_c
 	"A Homebrew cask on macOS: an app, a font or another thing that its vendor builds, installed, or with absent kept off the host. tend runs brew as the user who owns Homebrew. Any version is accepted, so an app that updates itself is not drift; one that was deleted by hand is installed again. An app that is there without Homebrew is adopted when Homebrew takes it for the cask's (brew install --cask --adopt): it updates itself, or has the cask's version. A cask whose installer needs root runs sudo as Homebrew's owner, and fails when that asks for a password. Removing the resource uninstalls the cask with its app, and leaves the user's settings and data; the cask stays while another cask needs it.",
 	false, brewCaskImpl{})
 
+func (brewCaskImpl) Systems() []string { return []string{"darwin"} }
+
 func (brewCaskImpl) ID(s *BrewCaskSpec) string { return s.Name }
 
 // Setting: absent keeps a cask off the host, so there is nothing to delete.

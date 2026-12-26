@@ -71,6 +71,8 @@ var BrewTap = resource.Define[BrewTapSpec, brewTapObserved, struct{}]("brew_tap"
 	"A Homebrew tap on macOS: a git repository of formulae and casks beside Homebrew's own, for brew_package and brew_cask resources that refer to it. tend clones it and does not update it: brew update does, which upgrades Homebrew too. Removing it deletes the clone and takes the trust back, after the rest of the config is applied, with the formulae from it that were installed only as dependencies and that nothing needs any more; the plan fails while anything else from the tap stays installed.",
 	false, brewTapImpl{})
 
+func (brewTapImpl) Systems() []string { return []string{"darwin"} }
+
 func (brewTapImpl) ID(s *BrewTapSpec) string { return s.Name }
 
 // DeleteLast: brew does not remove a tap while something from it is installed,

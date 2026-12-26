@@ -42,6 +42,8 @@ var BrewPackage = resource.Define[BrewPackageSpec, brewObserved, struct{}]("brew
 	"A Homebrew formula on macOS, installed, pinned or not, or with absent kept off the host. tend runs brew as the user who owns Homebrew. Any version is accepted, so upgrades are not drift. Removing it uninstalls every version of the formula, pinned or not, and leaves configuration files and the dependencies it brought, which brew autoremove removes. The formulae that need it go too when they were installed only as dependencies, and the plan lists them; when one of them was installed on request, the plan fails until the config forgets this formula or keeps that one absent. The formula stays when a brew_package in the config, a pinned formula or a cask needs it; with absent, it stays uninstalled.",
 	false, brewPackageImpl{})
 
+func (brewPackageImpl) Systems() []string { return []string{"darwin"} }
+
 func (brewPackageImpl) ID(s *BrewPackageSpec) string { return s.Name }
 
 // Setting: absent keeps a formula off the host, so there is nothing to
