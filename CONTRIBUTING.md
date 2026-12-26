@@ -204,7 +204,7 @@ One cause reads the same in every type:
 |---|---|
 | No user | `user <u> does not exist` |
 | No home | `home directory <h> of <u> does not exist: create it first, with a directory resource in depends_on` |
-| No parent | `parent directory <d> does not exist: create it first, with a directory resource in depends_on` |
+| No parent | `the parent directory of <path> does not exist: create it first, with a directory resource in depends_on` |
 | No tool | `<tool> is not installed: install it first, with an apt_package or dnf_package in depends_on`, or, when the package names differ, `with apt_package "<a>" (Debian family) or dnf_package "<b>" (RHEL family) in depends_on` |
 | No tool to remove with | `<tool> is needed to remove <type> "<id>": remove it before <tool> (depends_on), or forget it with a removed block (on_remove = "forget")` |
 | Old tool | `<tool> <version> is too old: <type> needs <min> or later` |

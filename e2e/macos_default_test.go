@@ -201,7 +201,7 @@ func TestMacOSDefaultFailures(t *testing.T) {
 		deeper := h.graph(macDefault("x", dir+"/a", `key = "k"; value = 1`))
 		h.fixture("test ! -e "+dir, "rm -rf "+dir)
 		p := h.plan(deeper)
-		if _, err := h.target.Apply(t.Context(), deeper, p, nil); err == nil || !strings.Contains(err.Error(), "parent directory "+dir+" does not exist: create it first") {
+		if _, err := h.target.Apply(t.Context(), deeper, p, nil); err == nil || !strings.Contains(err.Error(), "the parent directory of "+dir+"/a does not exist: create it first") {
 			t.Errorf("err = %v", err)
 		}
 		h.sh("test ! -e " + dir + " && mkdir -m 755 " + dir)
