@@ -266,7 +266,11 @@ exec "job" {
 			if step.name == "into a module" {
 				out, err := h.tend(h.config(step.src, modules...), "plan")
 				for addr, old := range from {
-					if !strings.Contains(out, "  > "+addr+" (") || !strings.Contains(out, ", moved from "+old+"\n") {
+					known := " (" // what it is on the host, which an exec has not
+					if strings.Contains(addr, "exec.") {
+						known = ","
+					}
+					if !strings.Contains(out, "  > "+addr+known) || !strings.Contains(out, ", moved from "+old+"\n") {
 						t.Errorf("tend plan does not say that %s moved from %s", addr, old)
 					}
 				}
