@@ -1259,7 +1259,7 @@ func TestPipxPackageWithFakePipx(t *testing.T) {
 	os.Remove(filepath.Join(ctl, "fail"))
 	// A Python that is not installed: nothing runs.
 	if err := create(spec(PipxPackageSpec{Name: "tool", Python: "python3.98"})); err == nil ||
-		err.Error() != pythonTool("python3.98").missing(sc.Owner.Name).Error() {
+		err.Error() != pythonMissing("python3.98", sc.Owner.Name).Error() {
 		t.Fatalf("missing python: %v", err)
 	}
 	runs()

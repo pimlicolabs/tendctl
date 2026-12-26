@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -205,12 +206,21 @@ func needVenv(c *resource.Ctx, s *PipPackageSpec) (pipVenv, error) {
 	}
 	if s.Installer == "uv" {
 		if _, err := uvVersion(c, v.sc); resource.CommandMissing(err) {
-			return pipVenv{}, uvTool.missing(v.sc.Owner.Name)
+			return pipVenv{}, uvMissing(runtime.GOOS, v.sc.Owner.Name)
 		} else if err != nil {
 			return pipVenv{}, err
 		}
 	}
 	return v, nil
+}
+
+// uvMissing is the error for a uv that owner, who owns the environment, does
+// not have on the system goos. pip_package has no user to set.
+func uvMissing(goos, owner string) error {
+	if goos == "darwin" && owner == "root" {
+		return uvTool.notForRoot(`Set installer = "pip", or build the environment for a user, with user on its python_venv, and install uv for that user first, with brew_package "uv" in depends_on`)
+	}
+	return uvTool.missingOn(goos, owner)
 }
 
 // tool is how logs name the installer: "pip" or "uv pip".

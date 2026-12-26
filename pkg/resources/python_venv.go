@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -486,7 +487,7 @@ func convergeVenv(c *resource.Ctx, s *PythonVenvSpec, a account, current venvObs
 		want, err = interpreter(c, s.Python, s.User)
 	}
 	if resource.CommandMissing(err) {
-		return pythonTool(s.Python).missing(s.User)
+		return pythonMissing(s.Python, s.User)
 	}
 	if err != nil {
 		return err
@@ -608,9 +609,12 @@ func makeVenv(c *resource.Ctx, s *PythonVenvSpec) error {
 	}
 	args = append(args, s.Path)
 	c.Logf("%s %s", s.Python, strings.Join(args, " "))
-	_, err := c.Run(resource.Command{Name: s.Python, Args: append([]string{"-I"}, args...), User: s.User, Dir: "/"})
+	err := checkApplePython(c, runtime.GOOS, s.Python, s.User)
+	if err == nil {
+		_, err = c.Run(resource.Command{Name: s.Python, Args: append([]string{"-I"}, args...), User: s.User, Dir: "/"})
+	}
 	if resource.CommandMissing(err) {
-		return pythonTool(s.Python).missing(s.User)
+		return pythonMissing(s.Python, s.User)
 	}
 	return err
 }

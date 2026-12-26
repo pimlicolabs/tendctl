@@ -575,6 +575,36 @@ func TestPythonVenvMacACL(t *testing.T) {
 	})
 }
 
+// TestPythonVenvMacPython: what an interpreter that is not there needs, by its
+// name and by its path, which root may run also from Homebrew's directories.
+func TestPythonVenvMacPython(t *testing.T) {
+	onHosts(t, macHosts, func(t *testing.T, h *host) {
+		h.user("tend-tester")
+		dir := h.scratch("venv-python")
+		h.sh("chown tend-tester " + dir)
+		for _, c := range []struct{ user, python, want string }{
+			{"root", "/opt/homebrew/bin/python3.99", `/opt/homebrew/bin/python3.99 is not installed: install it first, with brew_package "python@3.99" in depends_on`},
+			{"root", "/usr/local/bin/python3.99", "/usr/local/bin/python3.99 is not installed: install it first, with what provides it, such as a uv_python, in depends_on"},
+			{"tend-tester", "python3.99", `python3.99 is not installed: install it first, with brew_package "python@3.99" in depends_on`},
+			{"tend-tester", "python", "python is not installed: set python to a command that is, such as "},
+		} {
+			path := dir + "/venv"
+			if c.user == "root" {
+				path = "/opt/tend-e2e/venv-python-root"
+			}
+			err := pvApplyErr(h, h.graph(fmt.Sprintf(`
+python_venv "app" {
+  path   = %q
+  user   = %q
+  python = %q
+}`, path, c.user, c.python)))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%s for %s: err = %v", c.python, c.user, err)
+			}
+		}
+	})
+}
+
 // pvVenv is a python_venv "app" at path for user, on python3.
 func pvVenv(h *host, path, user string, systemSite bool) *graph.Graph {
 	return h.graph(fmt.Sprintf(`

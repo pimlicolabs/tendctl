@@ -881,6 +881,18 @@ pip_package "missing" {
 		if err == nil || !strings.Contains(err.Error(), "No matching distribution found for tend-no-such-package") {
 			t.Fatalf("missing package: %v", err)
 		}
+		if h.mac {
+			// Homebrew's uv is not for root, and pip_package has no user.
+			err = pipApplyErr(h, h.graph(`
+pip_package "six" {
+  venv      = "`+venv+`"
+  name      = "six"
+  installer = "uv"
+}`))
+			if err == nil || !strings.Contains(err.Error(), "root has no uv: ") || !strings.Contains(err.Error(), `Set installer = "pip", or build the environment for a user, with user on its python_venv, `) {
+				t.Fatalf("root's uv: %v", err)
+			}
+		}
 		if p := h.plan(h.graph("")); !p.Empty() {
 			t.Fatalf("recorded: %s", summary(p))
 		}

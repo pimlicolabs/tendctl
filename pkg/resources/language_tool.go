@@ -44,8 +44,14 @@ func (t languageTool) missingOn(goos, user string) error {
 		}
 		install = fmt.Sprintf("brew_package %q", t.Formula)
 		if user == "root" {
-			return fmt.Errorf("root has no %s: tend runs nothing from Homebrew's directories as root, because a user can change what is in them. Set user, such as user = host.user, and install %s for that user first, with %s in depends_on", t.Name, t.Name, install)
+			return t.notForRoot(fmt.Sprintf("Set user, such as user = host.user, and install %s for that user first, with %s in depends_on", t.Name, install))
 		}
 	}
 	return fmt.Errorf("%s is not installed: install it first, with %s in depends_on", t.Name, install)
+}
+
+// notForRoot is the error for a tool of Homebrew's that root would run, with
+// what to do instead.
+func (t languageTool) notForRoot(instead string) error {
+	return fmt.Errorf("root has no %s: tend runs nothing from Homebrew's directories as root, because a user can change what is in them. %s", t.Name, instead)
 }

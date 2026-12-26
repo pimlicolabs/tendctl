@@ -659,7 +659,7 @@ func findPipx(c *resource.Ctx, sc scope, s *PipxPackageSpec) (string, error) {
 	if s.Python != "" {
 		_, err := probePython(c, s.Python, sc.Owner.Name)
 		if resource.CommandMissing(err) {
-			return "", pythonTool(s.Python).missing(sc.Owner.Name)
+			return "", pythonMissing(s.Python, sc.Owner.Name)
 		}
 		if err != nil {
 			return "", err
