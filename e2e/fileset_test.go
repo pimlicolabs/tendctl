@@ -310,7 +310,7 @@ func TestDirectoryMirror(t *testing.T) {
 func TestDirectoryMirrorState(t *testing.T) {
 	onHosts(t, anyHost.andMac(), func(t *testing.T, h *host) {
 		dest := h.scratch("mirror") + "/app"
-		const stateFile = "/var/lib/tend/state.json"
+		stateFile := h.stateDir() + "/state.json"
 		src := t.TempDir()
 		const dirs = 20
 		for i := range dirs {

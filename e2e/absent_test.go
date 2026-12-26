@@ -155,16 +155,16 @@ file "in" {
 
 		// tend's state is on every host by now.
 		// /var is a link on a Mac.
-		state := map[string]string{
-			"/var/lib/tend": "tend does not delete /var/lib/tend: its own state is in /var/lib/tend",
-			"/var/lib":      "tend does not delete /var/lib: its own state is in /var/lib/tend",
-			"/var":          "tend does not delete /var: its own state is in /var/lib/tend",
-		}
+		dirOf := h.stateDir()
+		keeps := func(path string) string { return "tend does not delete " + path + ": its own state is in " + dirOf }
+		state := map[string]string{dirOf: keeps(dirOf), "/var/lib": keeps("/var/lib"), "/var": keeps("/var")}
 		if h.mac {
-			state["/private/var"] = "tend does not delete /private/var: its own state is in /var/lib/tend"
-			state["/var/lib/tend"] = "tend does not delete /private/var/lib/tend: its own state is in /var/lib/tend"
-			state["/var/lib"] = "tend does not delete /private/var/lib: its own state is in /var/lib/tend"
-			state["/var"] = "/var is a symbolic link"
+			state = map[string]string{
+				"/private/var": keeps("/private/var"),
+				dirOf:          keeps("/private" + dirOf),
+				"/var/lib":     keeps("/private/var/lib"),
+				"/var":         "/var is a symbolic link",
+			}
 		}
 		for path, want := range state {
 			planFails(t, h, `

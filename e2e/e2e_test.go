@@ -1308,9 +1308,10 @@ exec "tester" {
 		path := "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 		userPath := path
 		if h.mac {
-			// Homebrew's directories are a user's: root looks in none of them.
+			// Homebrew's directories are another user's: root looks in none of
+			// them, and this user in them last.
 			path = "/usr/bin:/bin:/usr/sbin:/sbin"
-			userPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:" + path
+			userPath = "/usr/local/bin:/usr/local/sbin:" + path + ":/opt/homebrew/bin:/opt/homebrew/sbin"
 			// Where only root can put programs, and somebody made it.
 			for _, dir := range []string{"/usr/local/sbin", "/usr/local/bin"} {
 				if h.exists(dir) && h.sh("stat -c %U "+dir) == "root\n" {

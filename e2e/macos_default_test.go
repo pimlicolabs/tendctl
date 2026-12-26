@@ -370,9 +370,9 @@ func TestPlistEncode(t *testing.T) {
 	onHosts(t, macHosts, func(t *testing.T, h *host) {
 		dir := h.scratch("plist")
 		h.apply(h.graph(`
-exec "plist" {
-  command = "printf %s \"$PLIST\" > ` + dir + `/job.plist"
-  env     = { PLIST = plistencode({
+file "plist" {
+  path    = "` + dir + `/job.plist"
+  content = plistencode({
     Label                = "dev.tend.e2e.job"
     ProgramArguments     = ["/bin/sh", "-c", "echo '<é & \"👍\">'\n\t]]>\r\n"]
     RunAtLoad            = true
@@ -381,9 +381,7 @@ exec "plist" {
     Rate                 = 0.1
     EnvironmentVariables = {}
     WatchPaths           = []
-  }) }
-  creates = "` + dir + `/job.plist"
-  undo    = "rm ` + dir + `/job.plist"
+  })
 }`))
 		if got := h.sh("plutil -lint " + dir + "/job.plist"); got != dir+"/job.plist: OK\n" {
 			t.Fatalf("plutil: %q", got)

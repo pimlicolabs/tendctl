@@ -142,7 +142,7 @@ file_block "b" {
 			if got := h.sh("grep -c '^DB_PASSWORD=s3cret$' " + path); got != "1\n" {
 				t.Fatalf("the line did not stay: %q", got)
 			}
-			if got := h.sh("grep -rl s3cret /var/lib/tend || true"); got != "" {
+			if got := h.sh("grep -rl s3cret " + h.stateDir() + " || true"); got != "" {
 				t.Fatalf("the state still holds the secret: %q", got)
 			}
 			h.sh("sed -i '/^MODE=/d' " + path)
