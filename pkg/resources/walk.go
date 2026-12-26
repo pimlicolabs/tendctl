@@ -92,8 +92,8 @@ const maxWalkLinks = 40
 
 // rootsAlone reports whether nobody but root can change what st describes:
 // a link, or the entries of a directory. An ACL that lets someone write shows
-// in the group's bits, its mask, on Linux; aclLetsChange finds one on macOS. Unit tests, which mostly run as
-// another user, in /tmp, replace it.
+// in the group's bits, its mask, on Linux; aclLetsChange finds one on macOS.
+// Unit tests, which mostly run as another user, in /tmp, replace it.
 var rootsAlone = func(st *unix.Stat_t) bool {
 	return st.Uid == 0 && (st.Mode&unix.S_IFMT == unix.S_IFLNK || st.Mode&0o022 == 0)
 }
