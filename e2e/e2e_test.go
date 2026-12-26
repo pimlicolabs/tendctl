@@ -444,13 +444,19 @@ func (h *host) group(user string) string {
 // returns its output.
 func (h *host) as(user, cmd string) string {
 	h.t.Helper()
+	return h.sh(h.su(user, cmd))
+}
+
+// su is the command by which root runs a shell command as as does.
+func (h *host) su(user, cmd string) string {
+	h.t.Helper()
 	if h.mac {
-		return h.sh("su -l " + user + " -c " + quote("exec /bin/sh -c "+quote(cmd)))
+		return "su -l " + user + " -c " + quote("exec /bin/sh -c "+quote(cmd))
 	}
 	if h.root("command -v su").Run() != nil {
 		h.install("util-linux") // the fedora image has only util-linux-core
 	}
-	return h.sh("su -l -s /bin/sh " + user + " -c " + quote(cmd))
+	return "su -l -s /bin/sh " + user + " -c " + quote(cmd)
 }
 
 // allow lets the user daemon do more with path through an ACL: read a file, or
