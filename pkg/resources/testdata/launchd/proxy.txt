@@ -1,6 +1,6 @@
 gui/501/dev.tend.e2e.launchd.proxy = {
 	active count = 1
-	path = /Users/customer/tend-e2e/launchd/proxy.plist
+	path = /Users/alice/tend-e2e/launchd/proxy.plist
 	type = LaunchAgent
 	state = xpcproxy
 

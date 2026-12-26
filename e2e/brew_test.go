@@ -1065,7 +1065,8 @@ func (b *brewHost) others() string {
 		return strings.Fields(b.asSh(b.prefix + "/bin/brew " + args))
 	}
 	formulae := slices.Concat(list("leaves --installed-on-request"), list("list --formula --installed-on-request --full-name"))
-	// What the Mac's people and the way to the Mac cannot do without.
+	// Many a Mac is reached through the first, and builds its unit tests with the
+	// second: declared also when they came as dependencies.
 	installed := list("list --formula")
 	for _, name := range []string{"tailscale", "go"} {
 		if slices.Contains(installed, name) {

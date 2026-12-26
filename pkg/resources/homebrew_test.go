@@ -327,7 +327,7 @@ func brewOnHost(t *testing.T, files map[string]string) func() string {
 // TestHomebrewPurge removes much at once, which no test on a Mac may do.
 func TestHomebrewPurge(t *testing.T) {
 	formulae, casks := map[string]pkg{
-		"tailscale": {}, "go": {},
+		"wget": {}, "go": {},
 		"node": {pinned: true, needs: []string{"icu"}}, "icu": {},
 		"app": {tap: "a/b", needs: []string{"mid", "lib"}}, "mid": {tap: "a/b", needs: []string{"lib"}}, "lib": {needs: []string{"zlib"}},
 		"zlib": {dep: true},
@@ -340,7 +340,7 @@ func TestHomebrewPurge(t *testing.T) {
 		formulae[name], many = pkg{}, append(many, name)
 	}
 	asked := brewOnHost(t, brewPrefix(formulae, casks, "a/b", "c/d"))
-	c := declaring(t, formulaOf("tailscale"), formulaOf("go"), &BrewCaskSpec{Name: "kept"})
+	c := declaring(t, formulaOf("wget"), formulaOf("go"), &BrewCaskSpec{Name: "kept"})
 	var logged []string
 	c.Log = func(msg string) { logged = append(logged, msg) }
 
@@ -410,7 +410,7 @@ func TestHomebrewPurge(t *testing.T) {
 	for _, e := range left {
 		names = append(names, e.Name())
 	}
-	if want := []string{"go", "icu", "node", "tailscale", "zlib"}; !slices.Equal(names, want) {
+	if want := []string{"go", "icu", "node", "wget", "zlib"}; !slices.Equal(names, want) {
 		t.Fatalf("left %q, want %q", names, want)
 	}
 }

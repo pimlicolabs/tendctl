@@ -7,6 +7,6 @@
 		"com.apple.mdmclient.daemon.runatboot" => disabled
 		"com.apple.ftpd" => disabled
 		"com.openssh.sshd" => enabled
-		"sh.brew.tailscale" => enabled
+		"sh.brew.caddy" => enabled
 		"dev.tend.e2e.launchd.run" => enabled
 	}

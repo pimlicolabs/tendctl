@@ -57,7 +57,7 @@ func TestMacOSDefaultNormalize(t *testing.T) {
 		`{"domain": "-g", "key": "k", "value": 1}`:                                    "must be a name",
 		`{"domain": "~/Library/Preferences/x", "key": "k", "value": 1}`:               "must be a name",
 		`{"domain": "a/b", "key": "k", "value": 1}`:                                   "must be a name",
-		`{"domain": "/Users/nik/Library/Preferences/x", "key": "k", "value": 1}`:      "give the name and user",
+		`{"domain": "/Users/alice/Library/Preferences/x", "key": "k", "value": 1}`:    "give the name and user",
 		`{"domain": "/Library/Preferences/../x", "key": "k", "value": 1}`:             "is not clean",
 		`{"domain": "/Library/Preferences", "key": "k", "value": 1}`:                  "must be a name",
 		`{"domain": "/Library/Preferences/x", "key": "k", "value": 1, "user": "nik"}`: "omit user",

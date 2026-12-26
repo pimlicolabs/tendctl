@@ -11,11 +11,11 @@ import (
 // Careful refuses a shell command that removes, moves or changes the owner or
 // mode of something on the Mac that is not a test's: whose path has no name in it
 // that starts with "tend", or cannot be read off the command, as with a variable.
-// It also refuses any that names Tailscale, through which the Mac is reached. It is
-// there for slips. A command can do harm in ways that it does not see.
+// It also refuses any that names Tailscale, as many a Mac is reached through it. It
+// is there for slips. A command can do harm in ways that it does not see.
 func Careful(line string) error {
 	if strings.Contains(strings.ToLower(line), "tailscale") {
-		return errors.New("the Mac is reached through Tailscale: no test touches that")
+		return errors.New("the Mac may be reached through Tailscale: no test touches that")
 	}
 	own := false                       // the command is in a directory of a test
 	entered := enter.MatchString(line) // and so is what follows, as nothing does without it
