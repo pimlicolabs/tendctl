@@ -1,12 +1,10 @@
 package resources
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -151,18 +149,8 @@ func TestRemovalStaysOffMounts(t *testing.T) {
 	}
 }
 
-// A full disk is an error about the file, not about a descriptor.
-func TestFullDiskError(t *testing.T) {
-	dir := strict(t)
-	small := filepath.Join(dir, "small")
-	needMount(t, "tmpfs", small, "tmpfs", 0, "size=64k")
-	f := filepath.Join(small, "f")
-	must(t, os.WriteFile(f, []byte("a"), 0o644))
-	big := []byte(strings.Repeat("x", 200000))
-	_, err := editFile(f, nil, "", func([]byte) ([]byte, error) { return big, nil })
-	for _, err := range []error{err, writeFile(f, big, meta{Mode: "0644", Owner: "root", Group: "root"}, nil, "")} {
-		if !errors.Is(err, syscall.ENOSPC) || err.Error() != "write "+f+": no space left on device" {
-			t.Errorf("err = %v", err)
-		}
-	}
+// smallDisk mounts an empty file system of its own at the directory at path.
+func smallDisk(t *testing.T, path string) {
+	t.Helper()
+	needMount(t, "tmpfs", path, "tmpfs", 0, "size=64k")
 }

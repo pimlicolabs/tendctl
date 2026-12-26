@@ -890,3 +890,19 @@ until (-e $stop) { `+setsACL+`; chown 12345, -1, $d; }`, taken, filepath.Join(ho
 		must(t, os.Remove(taken))
 	}
 }
+
+// A full disk is an error about the file, not about a descriptor.
+func TestFullDiskError(t *testing.T) {
+	dir := strict(t)
+	small := filepath.Join(dir, "small")
+	smallDisk(t, small)
+	f := filepath.Join(small, "f")
+	must(t, os.WriteFile(f, []byte("a"), 0o644))
+	big := []byte(strings.Repeat("x", 20<<20))
+	_, err := editFile(f, nil, "", func([]byte) ([]byte, error) { return big, nil })
+	for _, err := range []error{err, writeFile(f, big, meta{Mode: "0644", Owner: "root", Group: groupName(0)}, nil, "")} {
+		if !errors.Is(err, syscall.ENOSPC) || err.Error() != "write "+f+": no space left on device" {
+			t.Errorf("err = %v", err)
+		}
+	}
+}
