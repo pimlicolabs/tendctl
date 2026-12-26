@@ -258,8 +258,13 @@ install a `tendctl` link to the same binary, for hosts where another `tend`
 is already installed.
 
 Build static (`CGO_ENABLED=0`): the same binary is copied to hosts as the
-agent. To manage a host of another architecture, build for it and pass
-`--agent-binary linux/arm64=./tend-arm64`.
+agent. To manage a host of another system or architecture, build for it and pass
+the binary, such as for a Mac with Apple silicon:
+
+```sh
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o tend-darwin-arm64 ./cmd/tend
+tend plan --host user@mac --agent-binary darwin/arm64=./tend-darwin-arm64
+```
 
 ## Testing
 
