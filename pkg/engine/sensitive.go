@@ -185,6 +185,37 @@ func hideFiles(c *resource.Ctx, t *resource.Type, spec any, sensitive []string) 
 	}
 }
 
+// The part of what a check printed that a run shows: its last lines, and the start
+// of each.
+const (
+	printedLines = 10
+	printedRunes = 200
+)
+
+// printed returns the end of what the check of an item printed (resource.Unmet),
+// without what is sensitive unless clear is set. That is taken out first: a part
+// of a secret, which the cut can leave, is not found.
+func (e *Engine) printed(c *resource.Ctx, it *item, text string, clear bool) string {
+	text = strings.TrimSpace(text)
+	switch {
+	case text == "" || clear:
+	case c.Holds[it.key()]:
+		return resource.OutputHidden
+	default:
+		text = e.texts.Hide(text)
+	}
+	lines := strings.Split(text, "\n")
+	if n := len(lines) - printedLines; n > 0 {
+		lines = append([]string{"..."}, lines[n:]...)
+	}
+	for i, line := range lines {
+		if r := []rune(line); len(r) > printedRunes {
+			lines[i] = string(r[:printedRunes]) + "..."
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 // nameHidden makes e's texts show id, that of a resource of type t at addr,
 // without what is sensitive in its spec.
 func (e *Engine) nameHidden(t *resource.Type, addr string, spec json.RawMessage, sensitive []string, id string) {
@@ -255,7 +286,7 @@ func (e *Engine) hide(c *resource.Ctx, pl *planned, st *state.State) error {
 	}
 	for i := range pl.plan.Drift {
 		d := &pl.plan.Drift[i]
-		d.ID = e.textsFor(d.Address).Hide(d.ID)
+		d.ID, d.Reason = e.textsFor(d.Address).Hide(d.ID), e.texts.Hide(d.Reason)
 		if err := hideDiff(d.Address, d.Diff); err != nil {
 			return err
 		}

@@ -287,7 +287,14 @@ func renderPlan(w io.Writer, p *engine.Plan) {
 	if p.HasDrift() {
 		fmt.Fprintln(w, "Changed outside tend since the last apply:")
 		for _, d := range p.Drift {
-			if d.Gone {
+			switch {
+			case d.Reason != "":
+				fmt.Fprintf(w, "  ~ %s (%s): %s\n", d.Address, d.ID, d.Reason)
+				if d.Printed != "" {
+					fmt.Fprintf(w, "      it printed:\n%s\n", indent(d.Printed, "        "))
+				}
+				continue
+			case d.Gone:
 				fmt.Fprintf(w, "  - %s (%s) was deleted\n", d.Address, d.ID)
 				continue
 			}

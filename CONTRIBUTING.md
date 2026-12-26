@@ -198,6 +198,9 @@ only a missing user; `scope.go` and `home.go` look at the home too.
 - A command that Ctrl-C stopped gave no answer: check `resource.Interrupted` before you
   take a failure to mean "not there".
 
+- A `Read` that reports absent what nobody can delete, such as an `exec` whose check fails,
+  says in `Ctx.Unmet` how that reads.
+
 One cause reads the same in every type:
 
 | Cause | Message |

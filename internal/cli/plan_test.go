@@ -59,6 +59,29 @@ Plan: 4 to create, 4 to replace, 2 to delete, 1 to forget, 1 undecided, 1 to imp
 	}
 }
 
+// What tend calls absent is not always a thing that was deleted.
+func TestRenderGone(t *testing.T) {
+	var out strings.Builder
+	renderPlan(&out, &engine.Plan{Drift: []engine.Drift{
+		{Address: "file.a", ID: "/a", Gone: true},
+		{Address: "exec.b", ID: "creates /b", Gone: true, Reason: "its creates path does not exist"},
+		{Address: "exec.c", ID: "unless check", Gone: true, Reason: "its unless fails", Printed: "quota is off\nmail too"},
+	}})
+	want := `Changed outside tend since the last apply:
+  - file.a (/a) was deleted
+  ~ exec.b (creates /b): its creates path does not exist
+  ~ exec.c (unless check): its unless fails
+      it printed:
+        quota is off
+        mail too
+
+No changes: the host matches the config.
+`
+	if out.String() != want {
+		t.Errorf("got\n%s\nwant\n%s", out.String(), want)
+	}
+}
+
 // Every name of a list is shown, since a purge deletes what is in one. Notes come
 // last, also when nothing changes.
 func TestRenderListsAndNotes(t *testing.T) {

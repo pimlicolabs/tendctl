@@ -59,7 +59,7 @@ The command has run when this path exists. A leading `~/` is the user's home. Se
 
 ### `unless`
 
-The command has run when this shell command exits 0. Set creates or unless.
+The command has run when this shell command exits 0. Any other exit status means that it has not, also that of a check that could not tell, such as one that asks a service that is down: write one that fails only when the command should run. When it fails after the command has run, plans and errors show the last lines that it printed. Set creates or unless.
 
 </Attribute>
 

@@ -143,6 +143,20 @@ listed first, under "Changed outside tend since the last apply", and the next
 apply overwrites them. To leave an attribute to someone else, list it in
 [`ignore_changes`](/docs/reference/meta-arguments/#ignore_changes).
 
+An [`exec`](/docs/reference/resources/exec/) is listed when its `unless` fails
+or its `creates` path does not exist, and the next apply runs its command again. The
+plan shows the last lines that the `unless` printed, so let it print what it misses:
+
+```text
+Changed outside tend since the last apply:
+  ~ exec.apps (unless nextcloud-apps --check): its unless fails
+      it printed:
+        calendar is off
+```
+
+A check that cannot tell, because a service that it asks is down, fails too, and its
+last lines then say so.
+
 ## Triggers
 
 A service has to reload or restart when a file that it reads changes, and an
