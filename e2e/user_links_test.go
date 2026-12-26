@@ -339,7 +339,11 @@ func TestRootWorkInAHome(t *testing.T) {
 			works["python_venv \"x\" {\n  path = \"%s\"\n}"] = "%s could be swapped for a link while root works in it (%s)"
 			works["swap_file \"x\" {\n  path = \"%s\"\n  size = \"1M\"\n}"] = "%s could be swapped for another file (%s)"
 		}
-		for dir, who := range map[string]string{home + "/x": "tend-alice owns " + home, "/var/tmp/tend-x": "every user can write /var/tmp"} {
+		varTmp := "/var/tmp"
+		if h.mac {
+			varTmp = "/private/var/tmp" // where /var leads there
+		}
+		for dir, who := range map[string]string{home + "/x": "tend-alice owns " + home, "/var/tmp/tend-x": "every user can write " + varTmp} {
 			for cfg, want := range works {
 				if dir != home+"/x" && strings.HasPrefix(cfg, "git_bare_repo") {
 					continue // tend makes the directory itself, and it stays root's
