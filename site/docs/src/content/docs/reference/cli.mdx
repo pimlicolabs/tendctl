@@ -165,6 +165,7 @@ tend test [flags]
 | `-c, --config` | string, repeatable | Config directory; repeat to layer directories into one graph. Default `.` |
 | `--var` | string, repeatable | Set a variable: `--var name=value`, with a list, map or object as JSON (or set `TEND_VAR_name` in the environment) |
 | `--provider` | string, repeatable | Directory with the release of a provider that the config declares: `--provider name=./dir` |
+| `--agent-binary` | string, repeatable | Tend binary for the hosts of another platform than this machine's: `--agent-binary darwin/arm64=./tend-darwin-arm64` for Macs; repeat for more platforms |
 | `-f, --fleet` | string | Take the host, its config and its values from a fleet file |
 | `--on` | string, repeatable | With a fleet file: the host, which must be named |
 | `--image` | string | Container image to test in. Default `ubuntu:24.04` |
