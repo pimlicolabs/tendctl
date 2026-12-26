@@ -195,13 +195,19 @@ func (h *host) macUser(name string) {
 	if h.root(record).Run() == nil || h.exists(home) {
 		h.t.Fatalf("user %s is on the Mac already, and is not this test's", name)
 	}
-	// macOS deletes a user only for a process with Full Disk Access, which can
-	// also read this file. The Mac's own SSH server has it, Tailscale's not.
+	h.canDeleteUsers()
+	h.fixture("sysadminctl -addUser "+name+" -shell /bin/zsh -home "+home+" && createhomedir -c -u "+name+" && "+record+" && test -d "+home,
+		"sysadminctl -deleteUser "+name+"; ! "+record+" && test ! -e "+home)
+}
+
+// canDeleteUsers skips a test that makes a user on the Mac when it could not delete
+// them again. macOS does that only for a process with Full Disk Access, which can
+// also read this file. The Mac's own SSH server has it, Tailscale's not.
+func (h *host) canDeleteUsers() {
+	h.t.Helper()
 	if h.root("head -c 1 '/Library/Application Support/com.apple.TCC/TCC.db' >/dev/null").Run() != nil {
 		h.t.Skipf("%s cannot delete users again: it has no Full Disk Access on the Mac", os.Getenv("TEND_E2E_MAC"))
 	}
-	h.fixture("sysadminctl -addUser "+name+" -shell /bin/zsh -home "+home+" && createhomedir -c -u "+name+" && "+record+" && test -d "+home,
-		"sysadminctl -deleteUser "+name+"; ! "+record+" && test ! -e "+home)
 }
 
 // TestMacExec takes a command through its life on a Mac: it runs, is changed,
