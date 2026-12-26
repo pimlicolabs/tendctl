@@ -1,20 +1,22 @@
 package resource
 
-import (
-	"unsafe"
-
-	"golang.org/x/sys/unix"
-)
+import "golang.org/x/sys/unix"
 
 // awaitExit returns when the child pid has exited, and leaves it to be waited
-// for: until then its pid is not given to another process.
+// for: until then its pid is not given to another process. waitid would do it
+// here too, but it also returns for a process that was only stopped.
 func awaitExit(pid int) {
-	// golang.org/x/sys/unix has no waitid for macOS.
-	const pPID = 1
-	var info [104]byte // siginfo_t
+	queue, err := unix.Kqueue()
+	if err != nil {
+		return
+	}
+	defer unix.Close(queue)
+	exit := make([]unix.Kevent_t, 1)
+	unix.SetKevent(&exit[0], pid, unix.EVFILT_PROC, unix.EV_ADD)
+	exit[0].Fflags = unix.NOTE_EXIT
+	// A process that has exited already is an error here, and no wait.
 	for {
-		_, _, errno := unix.Syscall6(unix.SYS_WAITID, pPID, uintptr(pid), uintptr(unsafe.Pointer(&info[0])), unix.WEXITED|unix.WNOWAIT, 0, 0)
-		if errno != unix.EINTR {
+		if _, err := unix.Kevent(queue, exit, exit, nil); err != unix.EINTR {
 			return
 		}
 	}
